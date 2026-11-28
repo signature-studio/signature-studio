@@ -1,0 +1,3 @@
+# Fruity Love Philter (エフェクト、本体 1・補助 0)。hook: hook 点の表(inputs/plugin-hooks.tsv)の 3 つの RVA(既存の物)。omit: -(setjmp の入口は自動の検出が外す)。Data は data.tsv。
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-love-philter.fruity_love_philter_x64.dll	Plugins\Fruity\Effects\Fruity Love Philter\Fruity Love Philter_x64.dll	本体	388d166420e4816994e6d2263f3df731060cc77a3d742e748881aebba536bfc6	5997056	rva:0x1b8f0,0x38b40,0x38b60	--pdata	-
