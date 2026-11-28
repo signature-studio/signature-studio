@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-blood-overdrive.fruity_blood_overdrive_x64.dll	Plugins\Fruity\Effects\Fruity Blood Overdrive\Fruity Blood Overdrive_x64.dll	本体	f2394c1fa3bbb4373279af7e8ab3415ca0558a89412be9760be9d3b6c7cc5c83	3727360	rva:0x17bc0,0x31ec0,0x31ee0	--pdata	-

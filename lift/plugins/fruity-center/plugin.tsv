@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-center.fruity_center_x64.dll	Plugins\Fruity\Effects\Fruity Center\Fruity Center_x64.dll	本体	ffaf5d072f35388651d1f2f9316e02174fd30fda437a9b8e0917a20f6ab8d1af	3588608	rva:0x17ba0,0x31d50,0x31d70	--pdata	-
