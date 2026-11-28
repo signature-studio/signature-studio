@@ -241,3 +241,11 @@
 260	#1546	プラグインの再生・描画で、間接呼び出しの呼び先が画素・文字の形になって engine が止まる: 書いた場所を特定して直す	Task
 261	#1547	第 2 波で停止の型により束から外した plugin を、(B) の後に入れ直す: 追跡の表と受け入れ	Task
 262	#1548	起動の間のスプラッシュの提示が約 2 fps しか出ない: 毎秒の提示の数を測り、60 fps 以上に上げる	Task
+263	#1549	製品: 起動の時に OPFS の hkcu.log の getSize が失敗すると、engine が error のまま戻らず、同じ page の後続の本が連鎖して落ちる(e2e-full の最新の run で 33 本)	Task
+264	#1550	製品: メニューや F8 から開いた箱(TSpeechForm・TPlugListForm・TWAVRenderForm・TTapTempoForm・TPythonForm)が、Esc・OK・Cancel で閉じない(e2e-full の最新の run で 17 本)	Task
+265	#1551	E2E の plugins: 一覧(Installed)の読みが本の開始位置から始まり、共有の page では一覧が見えないため、282 本が一覧の段で止まる(印の受理の後ろに隠れている)	Task
+266	#1552	ildsp_x64.dll を実モジュールにし直す: ポインタ経由の入口を全て入口にし、デモの曲を開いても止まらない	Task
+267	#1553	tools/plugin-run が、インストゥルメント(generators.*)を名前で解決できる	Task
+268	#1554	opengl32 を WebGL2 へ橋渡しする: FLEX の engine から始める	Task
+269	#1556	パフォーマンス最適化の PR #1555 を、判定を通して取り込む: P3 の A/B(音声の途切れ)で main と比べ、悪化が無い部分から入れる	Task
+270	#1557	PR #1555 の全体を、P3・P2 の A/B と smoke で測る(測定のみ。main には何も入れず、報告だけ commit する)	Task
