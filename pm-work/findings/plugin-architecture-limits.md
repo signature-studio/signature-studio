@@ -154,7 +154,12 @@ SizeOfImage が大きい順(上位 14。単位は B。ratio は SizeOfImage ÷ �
 
 ## 3. 起票と依存
 
-- 下書き 271 = (A)。下書き 272 = (B)。両方 `blocked_by: []`(依頼文の指示)。両方とも `lift/crates/fe-build/src/plugins.rs` と `lift/` の生成の段に触れる。衝突は後から入る方が直す。
+| 下書き | Issue | 題名 | Size | Priority | blocked_by | 親 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 271 | #1558 | (A) プラグインの C 化した部分を、プラグインごとの lazy の wasm に分ける | XL | High | なし | #1322 |
+| 272 | #1559 | (B) プラグインの DLL の像を、使う時に address space へ割り当てる | XL | High | なし | #1322 |
+
+- 両方 `blocked_by: []`(依頼文の指示)。両方とも `lift/crates/fe-build/src/plugins.rs` と `lift/` の生成の段に触れる。衝突は後から入る方が直す。
 - (A) と (B) は、#1545(下書き 259)の `pack_args` と `plugins.rs` に触れる。
 - (B) の 1 回目は、設計の所見までで終えてよい。実装は 2 回目以降。
 
