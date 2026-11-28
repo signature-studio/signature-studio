@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-mute-2.fruity_mute_2_x64.dll	Plugins\Fruity\Effects\Fruity Mute 2\Fruity Mute 2_x64.dll	本体	01d7ec43bf3c8c8177e47b027b7ef269acd14ced757657c930c5596aee0a399b	3692032	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
