@@ -88,8 +88,9 @@ test('the hand-written presets take the marks of their plugin: Fruity Balance an
   assert.equal(mark('preset-serum-2-load.mjs'), EXTERNAL_MARK);
 });
 
-test('no hand-written scenario of plugins/ reads the Plugin database log from the start of the page (databaseLines needs the start)', () => {
-  const bad = fs.readdirSync(pluginsDir).filter((f) => f.endsWith('.mjs') && !f.startsWith('_')).filter((f) => /databaseLines\(guest\)/.test(fs.readFileSync(path.join(pluginsDir, f), 'utf8')));
+test('no scenario reads the Plugin database log from a position: databaseLines reads the page log (the listing is written once per page, Issue #1550)', () => {
+  const smokeDir = path.join(repo, 'tools', 'e2e', 'scenarios', 'smoke');
+  const bad = [pluginsDir, smokeDir].flatMap((dir) => fs.readdirSync(dir).filter((f) => f.endsWith('.mjs') && !f.startsWith('_')).filter((f) => /databaseLines\(guest, /.test(fs.readFileSync(path.join(dir, f), 'utf8'))));
   assert.deepEqual(bad, []);
 });
 
