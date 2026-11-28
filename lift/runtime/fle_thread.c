@@ -15,7 +15,6 @@
 #include <unistd.h>
 #elif defined(__EMSCRIPTEN__)
 #include <unistd.h>
-#include <emscripten.h>
 #endif
 
 #include "fle_runtime.h"
@@ -992,13 +991,6 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *m)
             snprintf(why, sizeof why, "the mutex is held by this guest thread (%s): the libc's mutexes are not recursive, so a release was skipped (rsp %#llx, the return address at it %#llx)",
                      k < 0 ? "not taken through the wrapper" : "taken through the wrapper", (unsigned long long)rsp, (unsigned long long)fle_ld(rsp, 8));
             fle_thread_log_locks("pthread_mutex_lock");
-#ifdef __EMSCRIPTEN__
-            {   /* Issue #1541: the C call stack of the second take. Its rsp and return address are the first take's (the same frame), so this is the path that took the mutex and did not give it back */
-                char cs[2000];
-
-                if (emscripten_get_callstack(EM_LOG_C_STACK | EM_LOG_NO_PATHS, cs, sizeof cs) > 0) fprintf(stderr, "fle: pthread_mutex_lock: the C call stack of the second take:\n%s", cs);
-            }
-#endif
             fle_stop("pthread_mutex_lock", why);
         }
         if (++waits > FLE_MUTEX_WAIT_LIMIT) fle_stop("pthread_mutex_lock", "deadlock: the mutex stays held by another thread");
