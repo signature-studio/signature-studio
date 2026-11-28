@@ -2,8 +2,8 @@
 // A plugin is put in a Mixer insert slot from the Plugin database: a slow double-click selects Insert 1 (its panel with Slot 1..10 appears at the right edge of the Mixer window);
 // a click on Slot 1 opens the picker (More plugins..., Plugin database, Categories / Simple / Tree); the Plugin database item opens the Browser's Plugin database (Installed).
 // The places are fractions of the Mixer window's size (measured at 4k-dpr1: the window is 3436 x 500 guest px). The UI is drawn at the display's scale, so the places follow the window.
-// The insertion is not reachable in this build (#1508, measured at 4k-dpr1): the Installed folder lists names (the engine's enum-dir line) but draws no row, and the
-// picker's More plugins... list (Select effect plugin) shows 0 effects. insertFromDatabase reads the rows from the picture and stops there (no row, no entry).
+// The insertion is not reachable in this build (#1508; Issue #1550, measured at 4k-dpr1 in shard 1/11): the Installed folder lists names (the engine's enum-dir line, read from the
+// page's log) and its rows change the picture, but the entry's row is not located (its place is not measured), so insertFromDatabase stops there (no entry is chosen).
 // Pure parts (the row and the source of a generated scenario) come first; the runtime parts use the page's reads (window table, engine log, picture) and real mouse and key events.
 import { windowTable, openLids, newWindows, pixelHashRegion, guestText } from './common.mjs';
 import { absoluteRect } from './dump.mjs';
@@ -95,10 +95,13 @@ export async function openPluginDatabase(guest) {
   return { opened: true, error: null };
 }
 
-/** the engine's lines about the Plugin database's Installed folder (the listings and the missing paths), from the line `from` on: the scenario's start (the log is kept for the whole page) */
-export async function databaseLines(guest, from) {
-  if (!Number.isInteger(from)) throw new Error('databaseLines needs the engine log length at the start of the scenario (from)');
-  const lines = await guest.ev(`window.__app.engineLog().slice(${from})`);
+/**
+ * the engine's lines about the Plugin database's Installed folder (the listings and the missing paths) in the page's engine log, from the page's start. The engine
+ * writes the Installed listing once per page, at its first Plugin database open (Issue #1550: measured in the shard 1/11 log), so a scenario that starts later
+ * does not see it in its own lines. A page made again has a log of its own.
+ */
+export async function databaseLines(guest) {
+  const lines = await guest.ev(`window.__app.engineLog().filter((l) => l.includes('Plugin database'))`);
   return lines.filter((l) => DB_TEXT.test(l));
 }
 
@@ -146,19 +149,20 @@ export async function hintSaysEmpty(guest) {
 
 /**
  * puts a plugin of the Plugin database into the selected Mixer insert (#1508): the picker's Plugin database item opens the Browser's Installed folder, and the
- * entry is chosen on its row. The rows are read from the picture, and a name only from a drawn row. Returns { ok, notes, results }; results.insert and results.window
- * are written after the choice (null when there is none). In this build the rows are not drawn: ok is false and the notes say so.
+ * entry is chosen on its row. The rows are read from the picture, and a name only from a drawn row. Returns { ok, notes, results }; results.count is the listing (the
+ * page's log, Issue #1550), results.insert = { drawn, located } is the row stage (located is null: the row's place is not measured yet), and results.window is written
+ * after the choice (null when there is none). In this build the entry's row is not located: ok is false and the notes say so.
  */
 export async function insertFromDatabase(guest, name) {
-  const from = await guest.ev('window.__app.engineLog().length');
   const db = await openPluginDatabase(guest);
   const results = { count: null, named: { [name]: false }, insert: null, window: null };
   if (!db.opened) return { ok: false, notes: [`the picker did not open (${db.error})`], results };
-  const lines = await databaseLines(guest, from);
+  const lines = await databaseLines(guest);
   results.count = installedCount(lines);
   const rows = await installedRowsShown(guest);
   results.named = { [name]: rows };
-  const listed = results.count === null ? 'no listing of Installed in the engine log since the scenario started (the listing is written once per page)' : `the Installed folder lists ${results.count} name(s) (the engine's enum-dir line)`;
+  results.insert = { drawn: rows, located: null };
+  const listed = results.count === null ? 'no listing of Installed in the page\'s engine log (the listing is written once per page, at its first Plugin database open)' : `the Installed folder lists ${results.count} name(s) (the engine's enum-dir line)`;
   const notes = [listed, `the rows under Installed: ${rows ? 'drawn' : 'not drawn'}`];
   if (!rows) return { ok: false, notes: [...notes, `no entry for ${name} can be chosen: the Plugin database draws no row`], results };
   return { ok: false, notes: [...notes, `the row of ${name} is not located (its place is not measured yet)`], results };
