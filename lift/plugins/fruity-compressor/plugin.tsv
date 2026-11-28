@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-compressor.fruity_compressor_x64.dll	Plugins\Fruity\Effects\Fruity Compressor\Fruity Compressor_x64.dll	本体	67b6ec3412d7bb4287814de8b1e263d7bee53c5e6c86716248e1dc0875f78359	3722752	rva:0x17e90,0x32050,0x32070	--pdata	-

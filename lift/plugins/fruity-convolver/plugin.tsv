@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-convolver.fruity_convolver_x64.dll	Plugins\Fruity\Effects\Fruity Convolver\Fruity Convolver_x64.dll	本体	e4e66a5234c9770897a8676c3bfde882dd91c8b6238bd7407e030a010ca09c55	6156288	rva:0x1b7b0,0x39310,0x39330	--pdata	-
