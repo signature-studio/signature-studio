@@ -1,0 +1,3 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-multiband-compressor.fruity_multiband_compressor_x64.dll	Plugins\Fruity\Effects\Fruity Multiband Compressor\Fruity Multiband Compressor_x64.dll	本体	9acbc98623e55effd12e76c2819b7d1f4e5cf42b6a3a533d0f5d42a49d7fb098	3852800	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
+effects.fruity-multiband-compressor.comp_eng_x64.dll	Plugins\Fruity\Effects\Fruity Multiband Compressor\comp_eng_x64.dll	補助	d1132a6069d8960de78137f1c289f442cf8fa86e31a649f85f6b667a0489b386	537600	none	--pdata	-
