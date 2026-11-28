@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-free-filter.fruity_free_filter_x64.dll	Plugins\Fruity\Effects\Fruity Free Filter\Fruity Free Filter_x64.dll	本体	ce43a34e28ed6f4803db6060adfce78e073da05566fa829f170b8f3631588ff0	3777536	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
