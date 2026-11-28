@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-formula-controller.fruity_formula_controller_x64.dll	Plugins\Fruity\Effects\Fruity Formula Controller\Fruity Formula Controller_x64.dll	本体	ff96d4f71ca49ce509123e9b986a216268e728c0dff1d95cb1df819ac1376edc	3869696	rva:0x18200,0x32420,0x32440	--pdata	-

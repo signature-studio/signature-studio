@@ -35,11 +35,10 @@ export default {
     const end = await waitProjectOpen(guest, first.title, 120000);
     if (!end.opened) return { ok: false, engineState: end.state, notes: [...notes, 'the default project did not open'] };
     await dismissProblems(guest);
-    const from = await guest.ev('window.__app.engineLog().length');
     const db = await openPluginDatabase(guest);
     if (!db.opened) return { ok: false, engineState: (await guest.state())?.state ?? null, notes: [...notes, `the picker did not open (${db.error})`] };
     await openInstalled(guest);
-    const lines = await databaseLines(guest, from);
+    const lines = await databaseLines(guest);
     const effects = categoryCount(lines, 'Effects');
     const expected = builtinEffectCount(repo);
     const state = (await guest.state())?.state ?? null;
