@@ -40,13 +40,26 @@ export interface RegState {
   close(): void;
 }
 
-/** the access to the file: the browser refuses it while an earlier page's Worker still holds it (a reload), so it is asked again for a few seconds */
-async function acquire(f: StateFile): Promise<SyncAccess> {
+/** the access to the file: the browser refuses it while an earlier page's Worker still holds it (a reload), so it is asked again for a few seconds. A handle that cannot tell
+ *  its size or be read (InvalidStateError, the same code the stores read as "locked": assetstore.ts) is closed and asked again the same way; the bytes are read with the handle */
+async function acquire(f: StateFile, log: (level: 'info' | 'warn', text: string) => void): Promise<{ h: SyncAccess; buf: Uint8Array }> {
   for (let tries = 0; ; tries++) {
+    let h: SyncAccess;
     try {
-      return await f.createSyncAccessHandle();
+      h = await f.createSyncAccessHandle();
     } catch (e) {
       if (tries >= ACQUIRE_TRIES) throw e;
+      await new Promise((r) => setTimeout(r, ACQUIRE_WAIT_MS));
+      continue;
+    }
+    try {
+      const buf = new Uint8Array(h.getSize());
+      if (buf.length > 0) h.read(buf, { at: 0 });
+      return { h, buf };
+    } catch (e) {
+      try { h.close(); } catch { /* not open */ }
+      if (tries >= ACQUIRE_TRIES) throw e;
+      log('info', `the registry file's access handle could not be read (${String((e as Error)?.message ?? e).slice(0, 200)}): it is closed and asked again`);
       await new Promise((r) => setTimeout(r, ACQUIRE_WAIT_MS));
     }
   }
@@ -59,18 +72,16 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
     log('warn', 'the registry is not kept: this browser gives the page no file storage (OPFS)');
     return null;
   }
-  let h: SyncAccess;
+  let h: SyncAccess, buf: Uint8Array;
   try {
     let dir = (await storage.getDirectory()) as StateDir;
     for (const s of REG_STATE_DIR) dir = await dir.getDirectoryHandle(s, { create: true });
-    h = await acquire(await dir.getFileHandle(REG_STATE_FILE, { create: true }));
+    ({ h, buf } = await acquire(await dir.getFileHandle(REG_STATE_FILE, { create: true }), log));
   } catch (e) {
     log('warn', `the registry is not kept: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     return null;
   }
-  const size = h.getSize();
-  const buf = new Uint8Array(size);
-  if (size > 0) h.read(buf, { at: 0 });
+  const size = buf.length;
   const j = new RegJournal();
   const loaded = j.load(buf);
   let bytes = size;
@@ -81,7 +92,13 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
     h.flush();
     bytes = img.length;
   };
-  if (loaded.dropped > 0 || (bytes > COMPACT_MIN && bytes > 2 * j.liveBytes)) rewrite();
+  try {
+    if (loaded.dropped > 0 || (bytes > COMPACT_MIN && bytes > 2 * j.liveBytes)) rewrite();
+  } catch (e) {
+    try { h.close(); } catch { /* not open */ }
+    log('warn', `the registry is not kept: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    return null;
+  }
   const saved = j.image();
   let broken = false, warned = false;
   const refuse = (why: string): false => {
