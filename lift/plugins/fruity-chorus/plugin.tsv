@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-chorus.fruity_chorus_x64.dll	Plugins\Fruity\Effects\Fruity Chorus\Fruity Chorus_x64.dll	本体	ee19a6382a25f772aeb1ff7d2a5551451027732007b53653a45af95012703126	3744256	rva:0x17bf0,0x31da0,0x31dc0	--pdata	-
