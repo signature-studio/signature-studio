@@ -9,10 +9,12 @@ use crate::fx::Eff;
 use crate::ir::{Fun, Term};
 use iced_x86::Mnemonic;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::cell::Cell;
 
-/// The exchange through X[] is on (hybrid with `--hybrid-x`); scalar operations then count as reading the old upper lanes of their destination.
-pub static XMEM: AtomicBool = AtomicBool::new(false);
+// The exchange through X[] is on (hybrid with `--hybrid-x`); scalar operations then count as reading the old upper lanes of their destination.
+thread_local! {
+    pub static XMEM: Cell<bool> = const { Cell::new(false) };
+}
 
 pub const ALLX: u16 = 0xffff;
 /// An indirect callee follows the Windows x64 convention: it reads xmm0..3 and returns xmm0 (the volatile xmm1..5 are dead after the call; xmm6..15 are
