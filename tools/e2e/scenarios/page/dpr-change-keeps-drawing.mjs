@@ -5,6 +5,7 @@ import { dprMoveCase } from '../../lib/page.mjs';
 export default defineScenario({
   id: 'page/dpr-change-keeps-drawing',
   covers: ['page/dpr-change/keeps-drawing'],
+  displays: ['4k-dpr1', '4k-random', 'dpr:1.8'],
   async run(ctx) {
     return dprMoveCase(ctx, 1.75);
   },
