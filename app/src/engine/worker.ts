@@ -231,6 +231,7 @@ function readSettled(ptr: number, max: number): number {
   return (settledView as Int32Array)[(ptr >> 2) + max * RING_REC] ?? 0;
 }
 function inputPoll(ptr: number, max: number): number {
+  noteSwitch();
   deskPoll();   // Issue #1520: before the driver exists too (the start-up): the picture is shown at the scheduler's points
   const d = driver, mem = fruity?.memory;
   if (!ring || !d || !d.ready || !mem) return 0;
@@ -300,6 +301,7 @@ function reportIdle(n: number, nowTicks: number, nextTicks: number, busyMs: numb
 // is not held back by the engine's business, which is what the idle used to do with a compose every 20 ms while nothing moved
 function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
   idleAt = performance.now();
+  if (!startMarked) { startMarked = true; mark('start_counts', { ...startCounts, writes: fruity?.deskWrites() ?? null, sites: fruity?.deskWriteSites() ?? null }); }
   const ck = trace.push(n, nowTicks, nextTicks);
   if (ck) checkpoints.push(ck);
   flushLogs();
@@ -500,6 +502,8 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
   const buf = mem.buffer;   // after the compose: it can grow the memory
   const gen = ptr === 0 ? gate.published : deskScene ? sceneGen(buf, ptr) : deskGen(buf, ptr);
   const changed = ptr !== 0 && gen !== gate.published;
+  startCounts.composes++;
+  if (changed) startCounts.changes++;
   if (changed || frontDirty) syncFront();
   let answers: number[] | undefined;
   if (changed) {
@@ -543,9 +547,23 @@ function sceneOn(): void {
 // Issue #1520: the picture is shown while the engine runs without an idle (a start-up, a long run). The render Worker's question is answered only at the engine's idle, so the scheduler's points
 // (inputPoll) bring the picture up to date too: at most every DESK_POLL_MS, and only when no idle came for that long (at an idle the render Worker's own question does it). A compose waits for a presenter
 // to exist (the shared block says which): the first one must show the whole picture, and nothing composed before it would be shown.
+// Issue #1548: kept at 50 ms. At 8 ms the picture's rate in the start did not move (4 a second both ways, far under the 20 of this cap), and it would add composes while the engine runs without an idle
 const DESK_POLL_MS = 50;
 let deskPollAt = -Infinity;
 let idleAt = -Infinity;
+
+// Issue #1548: the start's counts, before the first idle: the scheduler's points (switches), the longest stretch between two of them (ms), the composes and the composes that changed the picture.
+// They go to the page once, with the first idle (the page's details: start_counts), so that a measurement can read them; nothing here changes what the engine does.
+const startCounts = { switches: 0, gapMaxMs: 0, composes: 0, changes: 0 };
+let lastSwitchAt = -Infinity;
+let startMarked = false;
+function noteSwitch(): void {
+  if (driver?.ready) return;
+  const w = performance.now();
+  if (lastSwitchAt > -Infinity) startCounts.gapMaxMs = Math.max(startCounts.gapMaxMs, w - lastSwitchAt);
+  lastSwitchAt = w;
+  startCounts.switches++;
+}
 function deskPoll(): void {
   const t = performance.now();
   if (t - deskPollAt < DESK_POLL_MS || t - idleAt < DESK_POLL_MS) return;

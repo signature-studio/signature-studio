@@ -147,10 +147,45 @@ static const dwin *find_in(const dwin *list, unsigned n, uint32_t lid)
 static int scene_on;                    /* decision 0240: fle_desk_scene_mode(1) */
 static void scene_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1);
 
+static uint64_t wrote_calls;
+
+uint64_t fle_desk_wrote_count(void)
+{
+    return wrote_calls;
+}
+
+/* Issue #1548 (diagnostic; decides nothing): the first FLE_WRITE_SITES writes, each with the window procedure, the message and the API of the dispatch that makes it, the guest's return address of that API
+ * (fle_win.c fle_win_wrote_site), and the window. The page reads them at the first idle (lift/harness/fruity_idle.c fle_g3_write_site). A record is 56 bytes: proc, ret, lid, msg, api[32]. */
+#define FLE_WRITE_SITES 10
+typedef struct { uint64_t proc; uint64_t ret; uint32_t lid; uint32_t msg; char api[32]; } write_site;
+static write_site wsites[FLE_WRITE_SITES];
+static unsigned wsite_n;
+void fle_win_wrote_site(uint64_t *proc, uint32_t *msg, const char **api, uint64_t *ret) __attribute__((weak));
+
+unsigned fle_desk_write_sites(void)
+{
+    return wsite_n;
+}
+
+const void *fle_desk_write_site(unsigned i)
+{
+    return i < wsite_n ? &wsites[i] : NULL;
+}
+
 void fle_desk_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1)
 {
     const dwin *w;
 
+    wrote_calls++;
+    if (wsite_n < FLE_WRITE_SITES && fle_win_wrote_site) {
+        write_site *s = &wsites[wsite_n++];
+        const char *a = "";
+
+        fle_win_wrote_site(&s->proc, &s->msg, &a, &s->ret);
+        s->lid = lid;
+        strncpy(s->api, a, sizeof s->api - 1);
+        s->api[sizeof s->api - 1] = 0;
+    }
     if (scene_on) {
         scene_wrote(lid, x0, y0, x1, y1);
         return;

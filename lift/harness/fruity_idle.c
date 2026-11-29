@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "a4.h"
+#include "fle_desk.h"
 #include "fle_input.h"
 #include "fle_sys.h"
 #include "fle_thread.h"
@@ -96,6 +97,11 @@ EMSCRIPTEN_KEEPALIVE int fle_g3_display(unsigned w, unsigned h) { return fle_inp
 EMSCRIPTEN_KEEPALIVE int fle_g3_hz(unsigned hz) { return fle_display_hz_put(hz); }
 /* Issue #1402: the number of DwmFlush calls so far (the page reads it at each idle, for the rate the guest is paced at) */
 EMSCRIPTEN_KEEPALIVE double fle_g3_dwm_count(void) { return (double)fle_thread_dwm_flushes(); }
+/* Issue #1548: the number of writes to the windows' surfaces so far (fle_desk_wrote; a write whose pixels did not change counts too) */
+EMSCRIPTEN_KEEPALIVE double fle_g3_wrote_count(void) { return (double)fle_desk_wrote_count(); }
+/* Issue #1548: the sites of the first writes (fle_desk.c): their number, and the address in the linear memory of record i (0 when there is none) */
+EMSCRIPTEN_KEEPALIVE double fle_g3_write_sites(void) { return (double)fle_desk_write_sites(); }
+EMSCRIPTEN_KEEPALIVE uint32_t fle_g3_write_site(unsigned i) { return (uint32_t)(uintptr_t)fle_desk_write_site(i); }
 /* decision 0267 (alpha10): the task bar of the host. fle_g3_taskbar_iconic: the logical window id (lid) of the first task bar button whose window is minimized, 0 when there is none (the page shows its restore button while this is
  * nonzero; the lid is the one of the window table and of the G3 record); fle_g3_taskbar_syscommand: the task bar tells that window a system command (SC_RESTORE 0xF120, SC_MINIMIZE 0xF020, SC_MAXIMIZE 0xF030, SC_CLOSE 0xF060);
  * 1 = queued (the window procedure gets WM_SYSCOMMAND when its thread next retrieves messages), 0 = refused (no such window, not a top-level window, another command, or the event queue is full). */

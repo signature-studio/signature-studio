@@ -235,6 +235,32 @@ export class FruityEngine {
     return (f as () => number)();
   }
 
+  /** Issue #1548 (lift/harness/fruity_idle.c fle_g3_wrote_count): the number of writes to the windows' surfaces so far, or null when the wasm lacks the export. Read at the first idle (start_counts). */
+  deskWrites(): number | null {
+    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_wrote_count;
+    if (typeof f !== 'function') return null;
+    return (f as () => number)();
+  }
+
+  /** Issue #1548 (lift/harness/fruity_idle.c fle_g3_write_site): the first writes to the windows' surfaces, each with the window procedure, the message and the API of the dispatch that made it, the guest's return address of that API, and the window (a record of 56 bytes: proc, ret, lid, msg, api). null when the wasm lacks the exports. */
+  deskWriteSites(): Array<{ proc: number; ret: number; lid: number; msg: number; api: string }> | null {
+    const ex = this.instance?.exports as Record<string, unknown> | undefined;
+    const count = ex?.fle_g3_write_sites, at = ex?.fle_g3_write_site;
+    if (typeof count !== 'function' || typeof at !== 'function' || !this.memory) return null;
+    const buf = this.memory.buffer;
+    const out: Array<{ proc: number; ret: number; lid: number; msg: number; api: string }> = [];
+    for (let i = 0, n = (count as () => number)(); i < n; i++) {
+      const p = (at as (i: number) => number)(i);
+      if (!p) break;
+      const dv = new DataView(buf, p, 56);
+      const name = new Uint8Array(buf, p + 24, 32);
+      let api = '';
+      for (let k = 0; k < 32 && name[k] !== 0; k++) api += String.fromCharCode(name[k] ?? 0);   // not TextDecoder: the memory is shared, and TextDecoder refuses a shared view
+      out.push({ proc: Number(dv.getBigUint64(0, true)), ret: Number(dv.getBigUint64(8, true)), lid: dv.getUint32(16, true), msg: dv.getUint32(20, true), api });
+    }
+    return out;
+  }
+
   /**
    * Decision 0272 (lift/harness/fruity_idle.c, decision 0267): the number of the first window that is minimized and has a taskbar button (0: none), or null when the wasm lacks the taskbar entry
    * (a bundle built before decision 0267: the page then shows nothing). Both exports are needed: a button that cannot act is not shown.

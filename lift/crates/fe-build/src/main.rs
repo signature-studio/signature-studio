@@ -597,6 +597,8 @@ fn engine() -> Result<(), String> {
     let toolchain = toolchain_bin()?;
     let path = env::var("PATH").unwrap_or_default();
     env::set_var("PATH", format!("{toolchain}:{path}"));
+    // Issue #1548: the link's JS step (emcc runs acorn-optimizer with the emsdk's node) died with "JavaScript heap out of memory" at the node default heap limit (4288 MB on the runner); the heap is raised for this build's child processes only
+    if env::var_os("NODE_OPTIONS").is_none() { env::set_var("NODE_OPTIONS", "--max-old-space-size=8192"); }
     for stage in plan(&bin)? {
         let par = if stage.parallel { ", parallel" } else { "" };
         println!("stage {}: {} step(s){par}", stage.name, stage.steps.len());
