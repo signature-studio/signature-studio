@@ -65,7 +65,7 @@ FL が見たパスと要求。ログは `missing-path`・`enum-dir`・`image-rea
 
 ## 5. 変えた物と、その効果
 
-- 追加(コミット): `tools/e2e/scenarios/plugins/find-installed.mjs`(新規 1 件)。効果: 走査の操作を再現し、停止の位置を `fle:` の行で観測できる。今回の結果は `ok` false(停止)。
+- 追加(コミット): `tools/e2e/scenarios/plugins/find-installed.mjs`(新規 1 件)。効果: 走査の操作を再現し、停止の位置を `fle:` の行で観測できる。今回の結果は `ok` false(停止)。この停止を既知の不具合として `expectFail` と `expectStop` に `#1569` と書いた。そのため、単独の実行の行は `accepted true`(exit 0)。非ゲートの全シナリオ実行(`e2e-full.yml`)でも、この行だけは失敗にならない。
 - 試して戻した: 固定の VFS 表に OTT の VST3 の行 1 件(`@lazy-file:plugins/ott.vst3`、sha256 `41a3e2eb…`、3,244,032 B)と、pack.args に PE の `--lazy-file` 1 組。
   - 実測の効果: `GetFileAttributesW … Common Files\VST3\` の missing の行が消えた(存在の確認が通った)。PM の検索パスの表に 3 行目として `VST3  C:\Program Files\Common Files\VST3\` が出た(写真で確認)。停止の位置は変わらず(同じ `DispatchMessageW`、exit 134、「0 plugins」のまま)。
   - 戻した理由: 停止が進まない。さらに、fe-build の seed 段が `@lazy-file:` の行のホスト側ファイル(`lift/out-app/host/plugins/ott.vst3`)を読むので、インストーラが無い時には seed の作成が失敗する。固定の表に入れるなら、インストーラが在る時だけ生成する仕組みが要る(次の Issue)。
