@@ -268,3 +268,4 @@
 287	#1574	プラグインの C 化した部分を、プラグインごとの wasm に分ける(A1): 起動の前の取得量を、プラグインの大きさ・本数に依らなくする	Task
 288	#1575	起動の間と起動後 40 秒の、秒ごとの提示数を測り、約 2 fps の原因を特定する(測定と原因の特定。直しは、原因が小さければ入れる)	Task
 289	#1576	Plugin Manager の走査(Find installed plugins)が `DispatchMessageW` で止まる: 別のスレッドの窓の message を扱わないように、窓の所有スレッドと message の取り出しを、Windows の仕様に直す	Task
+290	#1577	プラグインの C 化した部分を、プラグインごとの wasm に分ける(A1 の段階 S1): Fruity Balance 1 本で、境界(data・stack・tag・export)を通し、engine.wasm が、その 1 本の C 部分の分だけ小さくなる	Task
