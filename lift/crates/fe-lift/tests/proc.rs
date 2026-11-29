@@ -90,6 +90,7 @@ const PRELUDE: &str = r#"
 #include "fle_env.h"
 #include "fle_sys.h"
 #include "fle_proc.h"
+#include "fle_time.h"
 
 uint64_t R[16];
 static uint64_t stk[32];
@@ -235,6 +236,112 @@ fn pseudo_handles_and_process_id() {
             "pid_same 1 nonzero 1 fits32 1",
         ]
     );
+}
+
+// ---- 2b. Error mode, process and thread times, system time adjustment (Issue #1386) ----
+
+#[test]
+fn error_mode_is_the_mode_that_set_error_mode_keeps() {
+    // The pages of SetErrorMode and SetThreadErrorMode: the process mode starts at 0 ("system default"); a call returns the mode it replaced.
+    // GetErrorMode is not on the pages; it answers the mode SetErrorMode would have returned (the same state).
+    let l = lines(
+        "proc-geterrormode",
+        r#"
+    printf("mode %llu\n", U(CALL(fle_imp_GetErrorMode, 0)));
+    CALL(fle_imp_SetErrorMode, 1);
+    printf("mode %llu\n", U(CALL(fle_imp_GetErrorMode, 0)));
+"#,
+    );
+    assert_eq!(l, vec!["mode 0", "mode 1"]);
+}
+
+#[test]
+fn process_and_thread_times_answer_for_the_pseudo_handles() {
+    // MSDN GetProcessTimes / GetThreadTimes: FILETIMEs (100 ns). The creation time is the boot instant plus the clock's start (3600000 ms,
+    // 10000 ticks each), the exit and kernel times are 0, and the user time is the ticks since the start: it grows with the clock (a Sleep of
+    // 2 ms adds 20000 ticks). The return value is nonzero.
+    let l = lines(
+        "proc-times",
+        r#"
+    uint64_t c = 1, e = 1, k = 1, u0 = 1, u1 = 1, c2 = 1, e2 = 1, k2 = 1, u2 = 1;
+    uint64_t ph = CALL(fle_imp_GetCurrentProcess, 0), th = CALL(fle_imp_GetCurrentThread, 0);
+    uint64_t r1 = CALL(fle_imp_GetProcessTimes, ph, A(&c), A(&e), A(&k), A(&u0));
+    CALL(fle_imp_Sleep, 2);
+    uint64_t r2 = CALL(fle_imp_GetThreadTimes, th, A(&c2), A(&e2), A(&k2), A(&u1));
+    uint64_t r3 = CALL(fle_imp_GetProcessTimes, ph, A(&c2), A(&e2), A(&k2), A(&u2));
+    printf("process %llu create %d exit %llu kernel %llu\n", U(r1), c == 132539292000000000ull + 36000000000ull, U(e), U(k));
+    printf("thread %llu same-create %d user-grew %d\n", U(r2), c2 == c, u1 - u0 == 20000);
+    printf("process-again %llu user-now %llu\n", U(r3), U(u2 - u1));
+"#,
+    );
+    assert_eq!(
+        l,
+        [
+            "process 1 create 1 exit 0 kernel 0",
+            "thread 1 same-create 1 user-grew 1",
+            "process-again 1 user-now 0",
+        ]
+    );
+}
+
+#[test]
+fn process_times_stop_for_another_handle_and_a_null_pointer() {
+    let setup = "uint64_t c = 0, e = 0, k = 0, u = 0;";
+    assert_aborts(
+        "proc-times-stop",
+        setup,
+        &[
+            ("other-handle", "CALL(fle_imp_GetProcessTimes, 0x1234, A(&c), A(&e), A(&k), A(&u));"),
+            ("null-user", "CALL(fle_imp_GetProcessTimes, FLE_PSEUDO_PROCESS_HANDLE, A(&c), A(&e), A(&k), 0);"),
+        ],
+    );
+}
+
+/// Issue #1386 (the 11th attempt): GetExitCodeProcess answers the pseudo handle of the current process with STILL_ACTIVE (259). NeedCurrentDirectoryForExePathW
+/// is TRUE unless the variable NoDefaultCurrentDirectoryInExePath is defined (MSDN); the variable is set with SetEnvironmentVariableW here.
+#[test]
+fn exit_code_of_the_pseudo_handle_and_the_current_directory_search_follow_the_page() {
+    let l = lines(
+        "proc-exitcode",
+        r#"
+    uint64_t code = 0, code2 = 0;
+    uint64_t r1 = CALL(fle_imp_GetExitCodeProcess, FLE_PSEUDO_PROCESS_HANDLE, A(&code));
+    uint64_t r2 = CALL(fle_imp_NeedCurrentDirectoryForExePathW, 0);
+    CALL(fle_imp_SetEnvironmentVariableW, A(u"NoDefaultCurrentDirectoryInExePath"), A(u"1"));
+    uint64_t r3 = CALL(fle_imp_NeedCurrentDirectoryForExePathW, 0);
+    uint64_t r4 = CALL(fle_imp_GetExitCodeProcess, FLE_PSEUDO_PROCESS_HANDLE, A(&code2));
+    printf("exit %llu code %llu\n", U(r1), U(code));
+    printf("need-cd %llu defined %llu exit-again %llu code %llu\n", U(r2), U(r3), U(r4), U(code2));
+"#,
+    );
+    assert_eq!(l, ["exit 1 code 259", "need-cd 1 defined 0 exit-again 1 code 259"]);
+}
+
+#[test]
+fn exit_code_stops_for_another_handle_and_a_null_pointer() {
+    assert_aborts(
+        "proc-exitcode-stop",
+        "uint64_t code = 0;",
+        &[
+            ("other-handle", "CALL(fle_imp_GetExitCodeProcess, 0x1234, A(&code));"),
+            ("null-out", "CALL(fle_imp_GetExitCodeProcess, FLE_PSEUDO_PROCESS_HANDLE, 0);"),
+        ],
+    );
+}
+
+#[test]
+fn system_time_adjustment_is_the_tick_with_no_adjustment_in_progress() {
+    // MSDN GetSystemTimeAdjustment: BOOL; the adjustment, the increment (100 ns units) and "disabled" (TRUE: no periodic adjustment). The
+    // increment is the usual 15.625 ms tick (156250 units; the page gives no value of this environment: a choice).
+    let l = lines(
+        "proc-adjust",
+        r#"
+    uint32_t a = 0, i = 0, d = 9;
+    uint64_t r = CALL(fle_imp_GetSystemTimeAdjustment, A(&a), A(&i), A(&d));
+    printf("adjust %u %u %u ret %llu\n", a, i, d, U(r));
+"#,
+    );
+    assert_eq!(l, vec!["adjust 156250 156250 1 ret 1"]);
 }
 
 // ---- 3. SetLastError ----

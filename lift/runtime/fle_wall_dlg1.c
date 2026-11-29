@@ -39,15 +39,35 @@ void fle_imp_WNetGetUniversalNameW(void)
  * the three times and the size are the file's in the volume. The page does not give the serial number, the link count or the file id of this environment: S-dlg1-fileinfo (a CHOICE WITHOUT A SOURCE): serial number
  * 0x464C5601 (one volume), one link, and a file id that is the order in which the files were first asked about (1, 2, ...; high half 0), stable for a file while it exists. An invalid or closed handle fails
  * with ERROR_INVALID_HANDLE (6, as the other file functions: the page names no code). The engine's zip reader calls it before it reads the archive (decision 0178). */
+/* The file id of a node: its place in the order in which the files were first asked about (1, 2, ...; stable while the file exists, S-dlg1-fileinfo).
+ * Shared by GetFileInformationByHandle and GetFileInformationByHandleEx (FileIdInfo), so that both give one file one id. The table grows (Issue
+ * #1386: Python's stat asks about more files than the first 256). */
+static uint64_t dlg1_file_index(const char *api, const void *node)
+{
+    static const void **seen;
+    static unsigned nseen, cap;
+    unsigned i;
+
+    for (i = 0; i < nseen && seen[i] != node; i++) {}
+    if (i == nseen) {
+        if (nseen == cap) {
+            unsigned nc = cap ? cap * 2 : 256;
+            const void **ns = realloc(seen, nc * sizeof *ns);
+            if (!ns) fle_stop(api, "out of memory (the file id table)");
+            seen = ns;
+            cap = nc;
+        }
+        seen[nseen++] = node;
+    }
+    return (uint64_t)i + 1;
+}
+
 void fle_imp_GetFileInformationByHandle(void)
 {
     static const char api[] = "GetFileInformationByHandle";
-    static const void *seen[256];
-    static unsigned nseen;
-    uint64_t out = R[2], ct, at, wt, size;
+    uint64_t out = R[2], ct, at, wt, size, index;
     const void *node;
     uint32_t attrs;
-    unsigned i;
 
     if (out == 0) fle_stop(api, "lpFileInformation is NULL: the page gives no behaviour");
     if (!fle_vfs_file_stat(api, R[1], &node, &attrs, &ct, &at, &wt, &size)) {
@@ -55,11 +75,7 @@ void fle_imp_GetFileInformationByHandle(void)
         R[0] = 0;
         return;
     }
-    for (i = 0; i < nseen && seen[i] != node; i++) {}
-    if (i == nseen) {
-        if (nseen == 256) fle_stop(api, "more than 256 files asked about (a limit of the file id table)");
-        seen[nseen++] = node;
-    }
+    index = dlg1_file_index(api, node);
     fle_st(out + 0, 4, attrs);
     fle_st(out + 4, 8, ct);
     fle_st(out + 12, 8, at);
@@ -69,7 +85,60 @@ void fle_imp_GetFileInformationByHandle(void)
     fle_st(out + 36, 4, (uint32_t)size);
     fle_st(out + 40, 4, 1);
     fle_st(out + 44, 4, 0);
-    fle_st(out + 48, 4, i + 1);
+    fle_st(out + 48, 4, index);
+    R[0] = 1;
+}
+
+/* kernel32!GetFileInformationByHandleEx (Issue #1386: Python's os.stat and os.path.realpath read a file through it). BOOL f(HANDLE hFile rcx,
+ * FILE_INFO_BY_HANDLE_CLASS FileInformationClass edx, LPVOID lpFileInformation r8, DWORD dwBufferSize r9d). The classes answered, with the
+ * sizes of their structures: FileBasicInfo (0, 40 bytes: the four times, then FileAttributes), FileStandardInfo (1, 24 bytes: AllocationSize,
+ * EndOfFile, NumberOfLinks, DeletePending, Directory) and FileAttributeTagInfo (9, 8 bytes: FileAttributes, ReparseTag). The values are those
+ * of GetFileInformationByHandle: the times and the size of the node, one link. The virtual volume keeps no change time (ChangeTime is the last
+ * write time), and the allocation is the size rounded up to a 4096-byte cluster (the page gives no cluster size of this volume: a choice). The
+ * virtual volume has no reparse point: ReparseTag 0. Another class, or a buffer of another size, stops by name (the page names no failure
+ * for a short buffer). An invalid handle fails with ERROR_INVALID_HANDLE (6). */
+void fle_imp_GetFileInformationByHandleEx(void)
+{
+    static const char api[] = "GetFileInformationByHandleEx";
+    uint32_t cls = (uint32_t)R[2], bsize = (uint32_t)R[9];
+    uint64_t out = R[8], ct, at, wt, size;
+    const void *node;
+    uint32_t attrs;
+
+    if (out == 0) fle_stop(api, "lpFileInformation is NULL (not defined by the page)");
+    if (!((cls == 0 && bsize == 40) || (cls == 1 && bsize == 24) || (cls == 9 && bsize == 8) || (cls == 18 && bsize == 24))) {
+        /* Issue #1386: the call of Python's os.stat that names FileIdInfo (18, 24 bytes: st_ino) was the stop of the 10th attempt */
+        char why[192];
+        snprintf(why, sizeof why, "class %u with a buffer of %u bytes is not answered here (only FileBasicInfo 0/40, FileStandardInfo 1/24, FileAttributeTagInfo 9/8 and FileIdInfo 18/24)", cls, bsize);
+        fle_stop(api, why);
+    }
+    if (!fle_vfs_file_stat(api, R[1], &node, &attrs, &ct, &at, &wt, &size)) {
+        fle_set_last_error(FLE_ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (cls == 0) {
+        fle_st(out + 0, 8, ct);
+        fle_st(out + 8, 8, at);
+        fle_st(out + 16, 8, wt);
+        fle_st(out + 24, 8, wt);
+        fle_st(out + 32, 4, attrs);
+    } else if (cls == 1) {
+        fle_st(out + 0, 8, (size + 4095u) & ~UINT64_C(4095));
+        fle_st(out + 8, 8, size);
+        fle_st(out + 16, 4, 1);
+        fle_st(out + 20, 1, 0);
+        fle_st(out + 21, 1, (attrs & 0x10u) ? 1 : 0);
+    } else if (cls == 9) {
+        fle_st(out + 0, 4, attrs);
+        fle_st(out + 4, 4, 0);
+    } else {
+        /* FILE_ID_INFO (MSDN): VolumeSerialNumber (8 bytes), then FileId (16 bytes). The serial is GetFileInformationByHandle's, and the
+         * FileId holds the same index as its nFileIndexLow (the high half 0). */
+        fle_st(out + 0, 8, 0x464C5601u);
+        fle_st(out + 8, 8, dlg1_file_index(api, node));
+        fle_st(out + 16, 8, 0);
+    }
     R[0] = 1;
 }
 

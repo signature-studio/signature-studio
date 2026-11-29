@@ -1,0 +1,4 @@
+# FL Studio の Python 3.12 (#1386 段階 1): インストーラの Shared\Python\python312.dll(inputs/fl-installer-files.tsv の行と同じ sha256 と大きさ)。
+# A helper (補助): a library of the chord progression tool, not a plugin of the Browser (no Plugin database entry), as Shared\Reverb_x64.dll is.
+key	guest	role	sha256	size	hook	args	omit
+python.python312.dll	Shared\Python\python312.dll	補助	0cc4e557972488eb99ea4aeb3d29f3ade974ef3bcd47c211911489a189a0b6f2	7003928	none	--pdata --rva-jumptabs lift/plugins/python312/jumptab.tsv	-

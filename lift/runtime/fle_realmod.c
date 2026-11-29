@@ -36,6 +36,7 @@ typedef struct {
     int headers;        /* PE headers read */
     int program;        /* Issue #1499: an .exe image (no IMAGE_FILE_DLL): started by ShellExecute, never by LoadLibrary */
     char *file;         /* Issue #1499: a program's full path (ASCII), the file it was started from; made at its first start */
+    char *load;         /* Issue #1386: the full path (ASCII) that LoadLibraryW was given; made at the first load, NULL for a name that is not a full path */
 } rm_t;
 
 static rm_t mods[RM_MAX];
@@ -249,6 +250,44 @@ static uint32_t call_dllmain(int idx, uint32_t reason)
     return (uint32_t)fle_call_guest(mods[idx].entry, fle_realmod_table[idx].base, reason, 0, 0);
 }
 
+/* #1386 (the implicit TLS of a real module, Learn: PE format, the .tls section; the loader's share for the first thread): the module gets a TlsAlloc index, which it
+ * stores in the cell that its TLS directory names (AddressOfIndex), and the first thread's slot of that index holds a block with the template (the raw data, then the
+ * zero fill). A module with __declspec(thread) variables (python312.dll: _Py_thread_local) reads them through GS:[0x58] at that index; without this the index stays 0
+ * and the reads take another table's values. The module at WRP1_VST3_BASE has its own setup (harness/two/wrp1_vst3.c), and is left out here. */
+extern uint64_t fle_tls_values[];
+void fle_imp_TlsAlloc(void);
+int wrp1_vst3_range(uint64_t *base, uint64_t *size) __attribute__((weak));
+
+static void module_tls(const char *api, int idx)
+{
+    uint64_t base = fle_realmod_table[idx].base, opt, dir, start, end, idxva, cbva, blk, n, k, vb = 0, vs = 0, saved = R[0];
+    uint32_t zero, slot;
+
+    opt = base + fle_ld(base + 0x3c, 4) + 24;
+    if (fle_ld(opt + 112 + 9 * 8, 4) == 0 || fle_ld(opt + 112 + 9 * 8 + 4, 4) < 0x18) return;
+    if (wrp1_vst3_range && wrp1_vst3_range(&vb, &vs) && base == vb) return;
+    dir = base + fle_ld(opt + 112 + 9 * 8, 4);
+    start = fle_ld(dir, 8);
+    end = fle_ld(dir + 8, 8);
+    idxva = fle_ld(dir + 16, 8);
+    cbva = fle_ld(dir + 24, 8);
+    zero = (uint32_t)fle_ld(dir + 32, 4);
+    if (end < start || idxva == 0) fle_stop(api, "a real module's TLS directory is not usable (the template or the index cell)");
+    fle_imp_TlsAlloc();
+    slot = (uint32_t)R[0];
+    R[0] = saved;
+    if (slot == 0xFFFFFFFFu) fle_stop(api, "a real module's TLS index: TlsAlloc failed");
+    n = (end - start) + zero;
+    blk = (uint64_t)(uintptr_t)calloc(n + 1, 1);
+    if (blk == 0) fle_stop(api, "a real module's TLS block: out of memory");
+    memcpy((void *)(uintptr_t)blk, (const void *)(uintptr_t)start, (size_t)(end - start));
+    fle_tls_values[slot] = blk;
+    fle_st(idxva, 4, slot);
+    fprintf(stderr, "fle: realmod TLS: %s index %u block %#llx (template %llu B, zero %u)\n", fle_realmod_table[idx].name, slot, (unsigned long long)blk,
+            (unsigned long long)(end - start), zero);
+    for (k = 0; k < 8 && cbva && fle_ld(cbva + 8 * k, 8); k++) (void)fle_call_guest(fle_ld(cbva + 8 * k, 8), base, 1, 0, 0);
+}
+
 uint64_t fle_realmod_load(const char *api, int idx)
 {
     rm_t *m = &mods[idx];
@@ -266,6 +305,7 @@ uint64_t fle_realmod_load(const char *api, int idx)
     }
     read_headers(api, idx);
     if (m->program) fle_stop(api, "LoadLibrary of a program (an .exe image of the table): only ShellExecute starts it (fle_realmod_shell_program); loading it as a DLL is not modelled");
+    module_tls(api, idx);
     m->state = ST_LOADING;
     m->refs = 1;
     if (fle_realmod_pre_attach) fle_realmod_pre_attach(base, idx);
@@ -276,6 +316,7 @@ uint64_t fle_realmod_load(const char *api, int idx)
         return 0;
     }
     m->state = ST_LOADED;
+    fprintf(stderr, "realmod: loaded %s\n", fle_realmod_table[idx].name);   /* a record only (#1386): the measurement tool reads it */
     return base;
 }
 
@@ -368,6 +409,7 @@ uint64_t fle_realmod_getproc(const char *api, int idx, const char *name)
                 frva = fle_ld(afunc + 4 * ord, 4);
                 if (frva == 0) fle_stop(api, "an export of a real module has a zero RVA");
                 if (frva >= m->exp_rva && frva < m->exp_rva + m->exp_size) fle_stop(api, "an export forwarder of a real module is not modelled");
+                fprintf(stderr, "fle: realmod GetProcAddress %s %s = %#llx\n", fle_realmod_table[idx].name, name, (unsigned long long)(base + frva));   /* #1386 (a record): the export a guest slot may hold */
                 return base + frva;
             }
         }
@@ -589,4 +631,150 @@ int fle_realmod_program_file(int idx, char *out, unsigned n)
     if (len + 1 > n) return -1;
     memcpy(out, mods[idx].file, len + 1);
     return (int)len;
+}
+
+/* Issue #1386 (GetModuleFileNameW of a real module): the full path that LoadLibraryW was given, when it is a full path of ASCII text ("X:\..."). Windows
+ * answers the path the loader resolved; the export directory's name is not that path (Python's DLL is loaded from Shared\Python\ and is exported as
+ * python312.dll). Made at the first load; a name that is not a full ASCII path keeps NULL, and the export name is used as before. */
+void fle_realmod_set_load_path(int idx, const uint16_t *u, size_t n)
+{
+    size_t i;
+
+    if (idx < 0 || (uint64_t)idx >= fle_realmod_count || mods[idx].load != NULL) return;
+    if (n < 3 || n > 259 || u[1] != ':' || u[2] != '\\') return;
+    for (i = 0; i < n; i++)
+        if (u[i] == 0 || u[i] >= 0x80) return;
+    mods[idx].load = malloc(n + 1);
+    if (mods[idx].load == NULL) fle_stop("LoadLibraryW", "out of memory for the module's path");
+    ascii16(mods[idx].load, n + 1, u, n);
+}
+
+int fle_realmod_load_path(int idx, char *out, unsigned n)
+{
+    size_t len;
+
+    if (idx < 0 || (uint64_t)idx >= fle_realmod_count || mods[idx].load == NULL) return -1;
+    len = strlen(mods[idx].load);
+    if (len + 1 > n) return -1;
+    memcpy(out, mods[idx].load, len + 1);
+    return (int)len;
+}
+
+/* Issue #1386 (the stop record, always printed; fle_addr_fault calls it when it is linked): the registers R[0..15], the 32 words at the guest stack pointer
+ * (a caller's return address is one of them), and each value that the mapped image of a real module holds, with the module, its RVA and the export at or
+ * before that RVA (the nearest named function). Only the values inside a real module are named; the rest are printed as numbers. */
+static void stop_locate(const char *what, uint64_t v)
+{
+    uint64_t i, n = fle_realmod_count;
+
+    if (v >> 32) return;
+    for (i = 0; i < n && i < RM_MAX; i++) {
+        rm_t *m = &mods[i];
+        uint64_t base = fle_realmod_table[i].base, lfanew, opt, size, rva, e, nnames, nfunc, afunc, anames, aord, j, best_rva = 0;
+        char best[96] = "";
+        int have = 0;
+
+        if (!m->headers) continue;
+        lfanew = fle_ld(base + 0x3c, 4);
+        opt = base + lfanew + 24;
+        size = fle_ld(opt + 56, 4);
+        if (v < base || v - base >= size) continue;
+        rva = v - base;
+        fprintf(stderr, "fle: stop record: %s = %#llx is in real module \"%s\" at +%#llx", what, (unsigned long long)v, fle_realmod_table[i].name, (unsigned long long)rva);
+        if (m->exp_rva != 0 && m->exp_size >= 40) {
+            e = base + m->exp_rva;
+            nfunc = fle_ld(e + 20, 4);
+            nnames = fle_ld(e + 24, 4);
+            afunc = base + fle_ld(e + 28, 4);
+            anames = base + fle_ld(e + 32, 4);
+            aord = base + fle_ld(e + 36, 4);
+            for (j = 0; j < nnames; j++) {
+                uint64_t ord = fle_ld(aord + 2 * j, 2), frva;
+                if (ord >= nfunc) continue;
+                frva = fle_ld(afunc + 4 * ord, 4);
+                if (frva <= rva && (!have || frva > best_rva)) {
+                    uint64_t np = base + fle_ld(anames + 4 * j, 4), k;
+                    for (k = 0; k + 1 < sizeof best; k++) {
+                        uint8_t c = (uint8_t)fle_ld(np + k, 1);
+                        if (c == 0) break;
+                        best[k] = (char)c;
+                        best[k + 1] = 0;
+                    }
+                    best_rva = frva;
+                    have = 1;
+                }
+            }
+        }
+        if (have) fprintf(stderr, ", nearest export \"%s\" at +%#llx (%#llx into it)", best, (unsigned long long)best_rva, (unsigned long long)(rva - best_rva));
+        fprintf(stderr, "\n");
+        return;
+    }
+}
+
+/* The last landed exception (fle_seh.c; weak: a build without the SEH unwinder has none). */
+void fle_seh_stop_landed(void) __attribute__((weak));
+
+void fle_realmod_stop_record(uint64_t a)
+{
+    static int busy;
+    uint64_t i, sp;
+
+    if (busy) return;
+    busy = 1;
+    fprintf(stderr, "fle: stop record: faulting address %#llx; registers", (unsigned long long)a);
+    for (i = 0; i < 16; i++) fprintf(stderr, " R%llu=%#llx", (unsigned long long)i, (unsigned long long)R[i]);
+    fprintf(stderr, "\n");
+    if (fle_seh_stop_landed) fle_seh_stop_landed();
+    for (i = 0; i < 16; i++) {
+        char what[8];
+        snprintf(what, sizeof what, "R%llu", (unsigned long long)i);
+        stop_locate(what, R[i]);
+    }
+    sp = R[4];
+    if (!(sp >> 32)) {
+        /* Issue #1386 (diagnostic): the words above the stop's RSP (8 KiB) that hold the value of R1 at the stop, or an address in the main image (FLE_EXE_HANDLE 0x400000 .. 0x2000000:
+         * the return addresses of the guest's calls, as RVAs). */
+        uint64_t p, hits = 0;
+
+        for (p = sp; p < sp + 0x2000u && hits < 96 && !(p >> 32); p += 8) {
+            uint64_t v = fle_ld(p, 8);
+
+            if (v == R[1]) {
+                fprintf(stderr, "fle: stop record: stack at %#llx (+%#llx) = %#llx, the value of R1 at the stop\n", (unsigned long long)p, (unsigned long long)(p - sp), (unsigned long long)v);
+                hits++;
+            } else if (v >= 0x400000u && v < 0x2000000u) {
+                fprintf(stderr, "fle: stop record: stack at %#llx (+%#llx) = %#llx, the main image at RVA %#llx\n", (unsigned long long)p, (unsigned long long)(p - sp), (unsigned long long)v,
+                        (unsigned long long)(v - 0x400000u));
+                hits++;
+                if (fle_ld(v - 6, 1) == 0xff && fle_ld(v - 5, 1) == 0x15) {   /* #1386 (a record): the call before the return address is "call [rip+disp32]" (a slot); its value names the callee */
+                    uint64_t slot = v + (uint64_t)(int64_t)(int32_t)(uint32_t)fle_ld(v - 4, 4), tgt;
+
+                    if (!(slot >> 32)) {
+                        tgt = fle_ld(slot, 8);
+                        fprintf(stderr, "fle: stop record: the call at %#llx is through the slot %#llx, which holds %#llx\n", (unsigned long long)v, (unsigned long long)slot, (unsigned long long)tgt);
+                        stop_locate("the slot's value", tgt);
+                    }
+                }
+            } else if (hits < 96) {
+                /* #1386 (a record): a return address into a real module (the Python frames of the stop), named by its nearest export */
+                char what[48];
+                snprintf(what, sizeof what, "stack at %#llx (+%#llx)", (unsigned long long)p, (unsigned long long)(p - sp));
+                stop_locate(what, v);
+            }
+        }
+    }
+    if (sp >> 32) {
+        fprintf(stderr, "fle: stop record: the stack pointer R4 is above 32 bits; the stack words are not read\n");
+    } else {
+        for (i = 0; i < 32; i++) {
+            uint64_t p = sp + 8 * i, v;
+            char what[24];
+            if (p >> 32) break;
+            v = fle_ld(p, 8);
+            snprintf(what, sizeof what, "stack+%#llx", (unsigned long long)(8 * i));
+            fprintf(stderr, "fle: stop record: %s = %#llx\n", what, (unsigned long long)v);
+            stop_locate(what, v);
+        }
+    }
+    busy = 0;
 }

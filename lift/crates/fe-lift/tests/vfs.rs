@@ -132,6 +132,40 @@ fn host_paths_do_not_exist_in_the_virtual_volume() {
 // ---- CreateFileW ----
 
 #[test]
+fn directory_handle_with_backup_semantics_answers_its_attributes() {
+    // Issue #1386: Python's stat of a directory opens it with FILE_FLAG_BACKUP_SEMANTICS (MSDN CreateFileW: the flag is what allows a handle to a
+    // directory) and reads its attributes. A name with a trailing separator is the same directory (the page's "C:\dir\" form). The directory
+    // attribute is 0x10 (MSDN File Attribute Constants). Without the flag the open fails with 5 (the runtime's rule for a directory, fle_vfs.c).
+    let l = lines(
+        "vfs-dirhandle",
+        &format!(
+            r#"
+    uint64_t h, t;
+    const void *node;
+    uint32_t attrs = 0;
+    uint64_t ct, at, wt, size;
+    int ok;
+    CALL(fle_imp_CreateDirectoryW, {d}, 0);
+    h = CALL(fle_imp_CreateFileW, {d}, 0x80000000u, 7, 0, 3, 0x02000000, 0);
+    printf("open %d\n", h != 0xffffffffffffffffull);
+    ok = fle_vfs_file_stat("CreateFileW", h, &node, &attrs, &ct, &at, &wt, &size);
+    printf("stat %d dir %x\n", ok, attrs & 0x10);
+    CALL(fle_imp_CloseHandle, h);
+    t = CALL(fle_imp_CreateFileW, {dslash}, 0x80000000u, 7, 0, 3, 0x02000000, 0);
+    printf("trail %d\n", t != 0xffffffffffffffffull);
+    CALL(fle_imp_CloseHandle, t);
+    SETLE(0);
+    t = CALL(fle_imp_CreateFileW, {d}, 0x80000000u, 7, 0, 3, 0x80, 0);
+    printf("nobackup %llx %u\n", U(t), LE());
+"#,
+            d = cw("C:\\dir"),
+            dslash = cw("C:\\dir\\"),
+        ),
+    );
+    assert_eq!(l, vec!["open 1", "stat 1 dir 10", "trail 1", "nobackup ffffffffffffffff 5"]);
+}
+
+#[test]
 fn create_file_dispositions_and_last_error() {
     // MSDN CreateFileW, dwCreationDisposition: the table of the five values and their last-error codes.
     let l = lines(
@@ -251,6 +285,28 @@ fn sharing_rules_between_opens() {
     );
 }
 
+#[test]
+fn attribute_only_opens_are_not_checked_against_the_sharing_of_other_handles() {
+    // Python's os.stat (win32_xstat) opens with FILE_READ_ATTRIBUTES and share mode 0. Such an open asks for no data, so no
+    // sharing rule applies: a file that another handle has open (exclusively) can still be stat'ed (MSDN: CreateFileW).
+    let l = lines(
+        "vfs-attr-share",
+        &format!(
+            r#"
+    uint64_t h1, h2;
+    h1 = {excl}; printf("open1 %d\n", h1 != {inv}ull);
+    h2 = {attr}; printf("attr %d\n", h2 != {inv}ull);
+    CALL(fle_imp_CloseHandle, h2);
+    CALL(fle_imp_CloseHandle, h1);
+"#,
+            inv = INVALID_HANDLE,
+            excl = create("C:\\a.bin", GRW, 0, 2, 0x80),
+            attr = create("C:\\a.bin", "0x80u", 0, 3, 0x02200000),
+        ),
+    );
+    assert_eq!(l, ["open1 1", "attr 1"]);
+}
+
 // ---- ReadFile, WriteFile, SetFilePointer, GetFileSize ----
 
 #[test]
@@ -341,6 +397,47 @@ fn get_file_size_high_word_and_error_on_bad_handle() {
         ),
     );
     assert_eq!(l, ["0 0", "ffffffff 1"]);
+}
+
+#[test]
+fn handle_information_keeps_the_inherit_flag_of_a_file_handle() {
+    // MSDN SetHandleInformation / GetHandleInformation: the bits of dwMask take the values of dwFlags, the others keep theirs; a new handle has
+    // no flags (1 = HANDLE_FLAG_INHERIT); a NULL handle and a closed handle fail with ERROR_INVALID_HANDLE (6).
+    let l = lines(
+        "vfs-handleinfo",
+        &format!(
+            r#"
+    uint32_t f = 99;
+    uint64_t r;
+    uint64_t h = {c};
+    r = CALL(fle_imp_GetHandleInformation, h, A(&f)); printf("new %llu %u\n", U(r), f);
+    r = CALL(fle_imp_SetHandleInformation, h, 1, 1); printf("set %llu\n", U(r));
+    f = 99; r = CALL(fle_imp_GetHandleInformation, h, A(&f)); printf("inherit %llu %u\n", U(r), f);
+    r = CALL(fle_imp_SetHandleInformation, h, 1, 0); printf("cleared %llu\n", U(r));
+    f = 99; r = CALL(fle_imp_GetHandleInformation, h, A(&f)); printf("after %llu %u\n", U(r), f);
+    SETLE(0); r = CALL(fle_imp_SetHandleInformation, 0, 1, 1); printf("null %llu %d\n", U(r), LE() != 0);
+    CALL(fle_imp_CloseHandle, h);
+    SETLE(0); r = CALL(fle_imp_GetHandleInformation, h, A(&f)); printf("closed %llu %d\n", U(r), LE() != 0);
+"#,
+            c = create("C:\\hi.bin", GRW, 0, 2, 0x80),
+        ),
+    );
+    assert_eq!(
+        l,
+        ["new 1 0", "set 1", "inherit 1 1", "cleared 1", "after 1 0", "null 0 1", "closed 0 1"]
+    );
+}
+
+#[test]
+fn handle_information_stops_for_the_flags_that_are_not_modelled() {
+    assert_aborts(
+        "vfs-abort-handleinfo",
+        "",
+        &[
+            ("protect-from-close", "CALL(fle_imp_SetHandleInformation, 0x10, 2, 2);"),
+            ("mask-bit-4", "CALL(fle_imp_SetHandleInformation, 0x10, 4, 0);"),
+        ],
+    );
 }
 
 #[test]
@@ -954,7 +1051,8 @@ fn undefined_input_stops_the_run() {
         ("trailing-space", format!("CALL(fle_imp_GetFileAttributesW, {});", cw("C:\\f.txt "))),
         ("trailing-dot", format!("CALL(fle_imp_GetFileAttributesW, {});", cw("C:\\f."))),
         ("path-too-long", format!("CALL(fle_imp_GetFileAttributesW, {});", cw(&long))),
-        ("dir-handle", format!("CALL(fle_imp_CreateFileW, {}, {GR}, 7, 0, 3, 0x02000000, 0);", cw("C:\\dir"))),
+        ("dir-handle-write", format!("CALL(fle_imp_CreateFileW, {}, {GRW}, 7, 0, 3, 0x02000000, 0);", cw("C:\\dir"))),
+        ("trailing-separator-file", format!("CALL(fle_imp_CreateFileW, {}, {GR}, 7, 0, 3, 0x80, 0);", cw("C:\\f.txt\\"))),
         ("read-overlapped", "CALL(fle_imp_ReadFile, h, A(buf), 4, A(&cnt), 1);".into()),
         ("read-null-count", "CALL(fle_imp_ReadFile, h, A(buf), 4, 0, 0);".into()),
         // decision 0126 (wall 95, S-readfile-zero): old: ("read-zero", ReadFile of 0 bytes) stopped; it follows the two rules of the page now (at or beyond the end: ERROR_HANDLE_EOF, before it: success with 0 bytes; tests/wall_fr11.rs)

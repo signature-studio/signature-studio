@@ -5,7 +5,8 @@
  * would have to block (the event is not signaled and the time-out is not 0) stops the run through fle_stop (fle_env.h),
  * because there is no other thread that could ever signal it and the virtual clock (fle_sys.h) is not moved by a wait. A
  * case the Microsoft pages leave open, and every case this runtime does not implement, stops the run too.
- * Threads, mutexes, semaphores, timers, named events, WaitForMultipleObjects and the alertable waits are not implemented. */
+ * Threads, named events, periodic and APC timers, WaitForMultipleObjects and the alertable waits are not implemented here (the waitable
+ * timers without a period or an APC are: fle_imp_CreateWaitableTimerExW and the functions below). */
 #ifndef FLE_EVENT_H
 #define FLE_EVENT_H
 
@@ -27,11 +28,24 @@
 /* kernel32!CreateEventW: HANDLE f(LPSECURITY_ATTRIBUTES, BOOL bManualReset, BOOL bInitialState, LPCWSTR lpName).
  * kernel32!SetEvent, ResetEvent: BOOL f(HANDLE). kernel32!WaitForSingleObject: DWORD f(HANDLE, DWORD dwMilliseconds). */
 void fle_imp_CreateEventW(void);
+void fle_imp_CreateEventA(void);
 void fle_imp_CreateMutexW(void);
 void fle_imp_ReleaseMutex(void);
 void fle_imp_SetEvent(void);
 void fle_imp_ResetEvent(void);
 void fle_imp_WaitForSingleObject(void);
+
+/* kernel32 waitable timers (Issue #1386): CreateWaitableTimerExW(lpAttributes, lpName, dwFlags, dwDesiredAccess), CreateWaitableTimerW(lpAttributes,
+ * bManualReset, lpName), SetWaitableTimerEx(hTimer, lpDueTime, lPeriod, pfnCompletionRoutine, ...), SetWaitableTimer(hTimer, lpDueTime, lPeriod,
+ * pfnCompletionRoutine, lpArgToCompletionRoutine, fResume), CancelWaitableTimer(hTimer). */
+void fle_imp_CreateWaitableTimerExW(void);
+void fle_imp_CreateWaitableTimerW(void);
+void fle_imp_SetWaitableTimerEx(void);
+void fle_imp_SetWaitableTimer(void);
+void fle_imp_CancelWaitableTimer(void);
+
+/* The next due time of an armed timer (the scheduler's, fle_thread.c next_deadline): 1 and *out set when a timer is armed, else 0. */
+int fle_event_next_timer(uint64_t *out);
 
 /* Decision 0122: -1 when `h` is not a live event handle, else its state (0 or 1); with consume != 0 a signaled auto-reset event becomes nonsignaled (the wait of a thread is satisfied by it).
  * fle_thread.c uses it to test the waits of the threads. */

@@ -51,6 +51,8 @@ pub struct Ctx<'a> {
     pub c_mode: bool,
     pub c_imp: &'a HashMap<String, u32>,
     pub c_dispatch: u32,
+    /// Hybrid mode: function index of `c.fle_hyb_unreachable(kind, fva, va)`, the named stop before each `unreachable` (0 = none; see `L::trap_named`)
+    pub unreach: u32,
     /// Hybrid mode: functions that stay on the C path (VA -> index of the import `cf_<va>`) and the address of the register array R[] of the C path.
     pub ext: &'a HashMap<u64, u32>,
     pub hybrid_r: u32,
@@ -413,6 +415,20 @@ impl<'a> L<'a> {
 
     fn trap_depth(&self) -> u32 {
         (self.frames.len() - 1) as u32
+    }
+
+    /// The `unreachable` of a path that the compiled code does not take, named first (Issue #1386): the hybrid calls `c.fle_hyb_unreachable(kind, fva, va)`,
+    /// which prints the site, then the trap follows. kind: 1 a VEX path (va: the instruction), 2 a count above the width of the operand (va: the
+    /// instruction), 3 the trap of a block (va: the block), 4 the dispatch of a block (va: the block), 5 a switch without its case (va: the block), 6 the
+    /// trap block of the function (a failed check: va 0).
+    fn trap_named(&mut self, kind: i32, va: u64) {
+        if self.cx.unreach != 0 {
+            self.c.i32_const(kind);
+            self.c.i64_const(self.f.entry as i64);
+            self.c.i64_const(va as i64);
+            self.c.call(self.cx.unreach);
+        }
+        self.c.unreachable();
     }
 
     /// After an i64 effective address is in local `a`: traps when bits 63:32 are not zero.
@@ -1819,7 +1835,7 @@ impl<'a> L<'a> {
         if crate::flags::is_vex(&i) && !matches!(m, M::Vucomisd | M::Vcomisd | M::Vucomiss | M::Vcomiss) {
             // the machine runs the SSE2 path: this path is never entered; if it is, the run stops here
             self.stats.trapped_vex += 1;
-            self.c.unreachable();
+            self.trap_named(1, va);
             return Ok(());
         }
         if self.cx.gs_ld != 0 && i.memory_segment() == Register::GS {
@@ -2688,7 +2704,7 @@ impl<'a> L<'a> {
                 self.c.i32_gt_u();
                 self.c.if_();
                 self.frames.push(Frame::If);
-                self.c.unreachable();
+                self.trap_named(2, self.cur_va);
                 self.frames.pop();
                 self.c.end();
             }
@@ -5531,7 +5547,7 @@ impl<'a> L<'a> {
                 Ok(())
             }
             Term::Trap => {
-                self.c.unreachable();
+                self.trap_named(3, self.f.blocks[b].start);
                 Ok(())
             }
             Term::Unsup(e) => {
@@ -5677,7 +5693,7 @@ impl<'a> L<'a> {
                         self.frames.pop();
                         self.c.end();
                     }
-                    self.c.unreachable();
+                    self.trap_named(4, self.f.blocks[b].start);
                     return Ok(());
                 }
                 let regular = slot && cases.len() >= 3 && cases.iter().enumerate().all(|(k, c)| c.0 == c0 + 8 * k as u64);
@@ -5717,7 +5733,7 @@ impl<'a> L<'a> {
                         let d = self.br_depth(b, tb)?;
                         self.c.br_if(d);
                     }
-                    self.c.unreachable();
+                    self.trap_named(5, self.f.blocks[b].start);
                 }
                 Ok(())
             }
@@ -6071,7 +6087,7 @@ fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &Ha
         l.c.end();
     }
     l.c.end();
-    l.c.unreachable();
+    l.trap_named(6, 0);
     // run-length encode the locals
     let mut runs: Vec<(u32, Ty)> = Vec::new();
     for &t in &l.locals {

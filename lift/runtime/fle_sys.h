@@ -28,6 +28,9 @@ uint64_t fle_sys_clock_ticks(void);
 /* A yield (SwitchToThread) that found no other thread ready: the clock moves by FLE_YIELD_TICKS (decision 0424). */
 void fle_sys_clock_yield(void);
 
+/* Moves the clock forward to `ticks` (never backward): the scheduler's move to a deadline (decision 0122) and a wait on a waitable timer (Issue #1386). */
+void fle_sys_clock_advance_to(uint64_t ticks);
+
 /* ---- Memory ---- */
 #define FLE_PAGE_SIZE        UINT64_C(4096)
 #define FLE_ALLOC_GRANULARITY UINT64_C(65536)

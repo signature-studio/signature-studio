@@ -19,6 +19,7 @@ int fle_win_api_trace_on(void) __attribute__((weak));
 #include "fle_thread.h"
 #include "fle_realmod.h"
 #include "fle_sys.h"
+#include "fle_time.h"
 
 /* Same rule as the other runtime files: the first caller owns the state, another thread stops the run. */
 static long fle_proc_owner_tid;
@@ -112,6 +113,78 @@ void fle_imp_SetThreadErrorMode(void)
         *set_p = 1;
     }
     R[0] = 1;
+}
+
+/* MSDN does not list GetErrorMode (kernel32 exports it). The mode is the thread's, when the thread set one (SetThreadErrorMode), and the
+ * process's otherwise, as SetThreadErrorMode's page says a thread inherits it. The answer is the one that SetErrorMode would have returned. */
+void fle_imp_GetErrorMode(void)
+{
+    fle_thread_pstate *ps;
+    int set;
+    uint32_t mode;
+
+    fle_proc_check_thread("GetErrorMode");
+    ps = fle_thread_pstate_of ? ({ int ok; fle_thread_pstate_of(FLE_PSEUDO_THREAD_HANDLE, &ok); }) : NULL;
+    set = ps ? ps->error_mode_set : fle_thread_error_mode_set;
+    mode = ps ? ps->error_mode : fle_thread_error_mode;
+    R[0] = set ? mode : fle_proc_error_mode;
+}
+
+/* ---- Process and thread times ----
+ * MSDN GetProcessTimes / GetThreadTimes: BOOL f(HANDLE rcx, LPFILETIME lpCreationTime rdx, LPFILETIME lpExitTime r8, LPFILETIME lpKernelTime r9,
+ * LPFILETIME lpUserTime [rsp+0x28]). The times are FILETIMEs (100 ns). This environment keeps no CPU accounting: the creation time is the
+ * instant the run started (the boot instant plus the virtual clock's start), the exit time is 0 (the page: not defined while the object runs), the
+ * kernel time is 0, and the user time is the virtual clock's ticks since the start (a choice: the only measure of the run). Only the pseudo handle
+ * of the current process or thread is answered; another handle stops by name (no other process or created thread is modelled here). A NULL output
+ * pointer stops by name (the page names no value for it). */
+static void fle_times_answer(const char *api, uint64_t pseudo)
+{
+    uint64_t start = FLE_CLOCK_START_MS * FLE_TICKS_PER_MS;
+    uint64_t pc = R[2], pe = R[8], pk = R[9], pu = fle_ld(R[4] + 0x28, 8);
+
+    fle_proc_check_thread(api);
+    if (R[1] != pseudo) fle_stop(api, "a handle that is not the pseudo handle of the current object (not modelled)");
+    if (pc == 0 || pe == 0 || pk == 0 || pu == 0) fle_stop(api, "an output pointer is NULL (the page names no value for it)");
+    fle_st(pc, 8, FLE_TIME_BOOT_FILETIME + start);
+    fle_st(pe, 8, 0);
+    fle_st(pk, 8, 0);
+    fle_st(pu, 8, fle_sys_clock_ticks() - start);
+    R[0] = 1;
+}
+
+void fle_imp_GetProcessTimes(void)
+{
+    fle_times_answer("GetProcessTimes", FLE_PSEUDO_PROCESS_HANDLE);
+}
+
+void fle_imp_GetThreadTimes(void)
+{
+    fle_times_answer("GetThreadTimes", FLE_PSEUDO_THREAD_HANDLE);
+}
+
+/* MSDN GetExitCodeProcess: BOOL f(HANDLE rcx, LPDWORD rdx). The pseudo handle of the current process is STILL_ACTIVE (259) while the process runs, and it does run. No other
+ * process is created in this environment (CreateProcessW stops by name), so another handle, and a NULL pointer, stop by name. */
+void fle_imp_GetExitCodeProcess(void)
+{
+    uint64_t p = R[2];
+
+    fle_proc_check_thread("GetExitCodeProcess");
+    if (R[1] != FLE_PSEUDO_PROCESS_HANDLE) fle_stop("GetExitCodeProcess", "a handle that is not the pseudo handle of the current process (no other process is created)");
+    if (p == 0) fle_stop("GetExitCodeProcess", "the lpExitCode pointer is NULL (the page names no value for it)");
+    fle_st(p, 4, FLE_STILL_ACTIVE);
+    R[0] = 1;
+}
+
+/* MSDN NeedCurrentDirectoryForExePathW: BOOL f(LPCWSTR ExeName). The answer is FALSE when the environment variable NoDefaultCurrentDirectoryInExePath is defined (its value
+ * does not matter), TRUE otherwise. The name is not read (the page's rule depends on the variable only). */
+void fle_imp_NeedCurrentDirectoryForExePathW(void)
+{
+    static const char name[] = "NoDefaultCurrentDirectoryInExePath";
+    uint16_t w[sizeof name];
+    size_t i;
+
+    for (i = 0; i < sizeof name; i++) w[i] = (uint16_t)(unsigned char)name[i];
+    R[0] = fle_env_get(w) != NULL ? 0 : 1;
 }
 
 /* ---- Priorities ----

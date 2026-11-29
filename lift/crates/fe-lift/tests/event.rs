@@ -552,7 +552,8 @@ fn the_runtime_sources_use_at_most_four_close_hooks() {
     // decision 0122: fle_thread.c registers the fourth hook (the thread handles of CreateThread): the room of fle_vfs.c (4) was then full, a fifth stopped the run
     // (old: 3 = vol, vmap and event one each). Decision 0136: fle_token.c registers the fifth hook (the token handles of OpenProcessToken) and fle_vfs.c has room for 8.
     // decision 0183: fle_wall_wrp1.c registers the sixth hook (the job handles of CreateJobObjectW)
-    assert_eq!(n, 6, "vol, vmap, event, thread, token and job register one hook each");
+    // Issue #1386: fle_sem.c registers the seventh hook (the semaphore handles of CreateSemaphoreA)
+    assert_eq!(n, 7, "vol, vmap, event, thread, token, job and sem register one hook each");
     assert!(n <= 8);
 }
 

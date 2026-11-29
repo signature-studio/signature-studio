@@ -10,6 +10,8 @@ void fle_imp_WNetGetUniversalNameW(void);
  * kernel32!SetEndOfFile: BOOL f(HANDLE hFile rcx). */
 void fle_imp_GetFileInformationByHandle(void);
 void fle_imp_SetEndOfFile(void);
+/* Issue #1386 (Python's os.stat): kernel32!GetFileInformationByHandleEx (classes 0, 1 and 9). */
+void fle_imp_GetFileInformationByHandleEx(void);
 
 /* EXPLORATION ONLY (rows in harness/seeds/dlg1-explore-imports.txt, never in dlg1-imports.txt): msacm32.dll!acmDriverEnum: MMRESULT f(ACMDRIVERENUMCB fnCallback rcx, DWORD_PTR dwInstance rdx, DWORD fdwEnum r8d). */
 void fle_imp_acmDriverEnum(void);

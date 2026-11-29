@@ -55,6 +55,8 @@ int fle_win_has_paint(unsigned idx) __attribute__((weak));
 void fle_audio_poll(void) __attribute__((weak));
 void fle_audio_poll_in_callback(void) __attribute__((weak));
 int fle_audio_next_tick(uint64_t *out) __attribute__((weak));
+/* Issue #1386: the armed waitable timers (fle_event.c) are due times of the scheduler too. Weak: a link without fle_event.c has no timers. */
+int fle_event_next_timer(uint64_t *out) __attribute__((weak));
 /* Decision 0139: real-time pacing with an external audio consumer (the browser's AudioWorklet; fle_audio_ring.h): while a buffer plays, the clock is not moved to the next deadline before that deadline has come in real time. Weak. */
 int fle_audio_paced(void) __attribute__((weak));
 /* Decision 0139: told at every switch (the thread that gives up the processor, the thread that gets it): the browser build measures how long each thread ran between two switches (the mixer's block, the UI thread's frame). Weak. */
@@ -752,6 +754,14 @@ static int next_deadline(uint64_t *out)
         uint64_t due;
 
         if (fle_audio_next_tick(&due) && (!found || due < *out)) {
+            *out = due;
+            found = 1;
+        }
+    }
+    if (fle_event_next_timer) {
+        uint64_t due;
+
+        if (fle_event_next_timer(&due) && (!found || due < *out)) {
             *out = due;
             found = 1;
         }
@@ -1772,6 +1782,20 @@ void fle_imp_ExitThread(void)
 
     if (!nthr || cur == 0) fle_stop("ExitThread", "the first thread (the one that entered the guest) called ExitThread: the process would end (not modelled)");
     thread_finish(code);
+}
+
+/* api-ms-win-crt-runtime-l1-1-0.dll (Issue #1386: Python's _thread starts its threads with it). _beginthreadex(security, stack size, start, arglist,
+ * initflag, thrdaddr) has the arguments of CreateThread in the same places, and returns the handle (0 on failure, the thread id in thrdaddr, a DWORD
+ * on both). Reading: the CRT's per-thread state is not set up, because this runtime has one CRT state for the process. _endthreadex(retcode) ends the
+ * calling thread as ExitThread does. */
+void fle_imp__beginthreadex(void)
+{
+    fle_imp_CreateThread();
+}
+
+void fle_imp__endthreadex(void)
+{
+    fle_imp_ExitThread();
 }
 
 void fle_thread_end_running(uint32_t code)

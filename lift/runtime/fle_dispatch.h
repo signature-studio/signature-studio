@@ -122,10 +122,13 @@ static inline void fle_landing_try(uint64_t va) {
 /* Whether the 8 bytes at a guest address can be read without a fault (fle_thread_wasm.c defines it in a wasm build; a native build has no probe and reads the address). */
 int fle_guest_readable(uint64_t a) __attribute__((weak));
 
+/* The stop record (fle_realmod.c; weak: a build without it has none). */
+void fle_realmod_stop_record(uint64_t a) __attribute__((weak));
+
 /* #1416: the stop of a value that is not a known function entry. The caller is the return address that the guest's call pushed (the word at R[4]: fe-lift's
  * dispatch.rs stores the next VA there before fle_dispatch). The near name is the row of fle_dispatch_table with the largest VA at or below the caller, the lifted
  * name f_<VA> of the function that holds the caller, with the offset. "caller ?" when R[4] is 0 or cannot be read; "near ?" when no row is at or below the caller.
- * The registers go to stderr first, so the message stays the last line. Out of line and cold: it is reached only on a stop. */
+ * The registers go to stderr first, then the stop record (#1386: the stack words named by their module and export), so the message stays the last line. Out of line and cold: it is reached only on a stop. */
 static inline __attribute__((noinline, cold, noreturn)) void fle_dispatch_stop(uint64_t va) {
     char caller[24] = "?", nearname[64] = "?";
     uint64_t sp = R[4];
@@ -157,6 +160,7 @@ static inline __attribute__((noinline, cold, noreturn)) void fle_dispatch_stop(u
             (unsigned long long)R[4], (unsigned long long)R[5], (unsigned long long)R[6], (unsigned long long)R[7],
             (unsigned long long)R[8], (unsigned long long)R[9], (unsigned long long)R[10], (unsigned long long)R[11],
             (unsigned long long)R[12], (unsigned long long)R[13], (unsigned long long)R[14], (unsigned long long)R[15]);
+    if (fle_realmod_stop_record) fle_realmod_stop_record(va);
     fprintf(stderr, "fle: indirect call to %#llx is not a known function entry (caller %s, near %s)\n", (unsigned long long)va, caller, nearname);
     abort();
 }

@@ -131,7 +131,7 @@ shell32.dll ShellExecuteW fle_imp_ShellExecuteW
 kernel32.dll GetPrivateProfileStringW fle_imp_GetPrivateProfileStringW
 # wall ia2-W30: after reading the .url file the Help "Internet links" write the same file (runtime/fle_wall_ia2v.c: the initialization-file writer on the virtual volume)
 kernel32.dll WritePrivateProfileStringW fle_imp_WritePrivateProfileStringW
-# wall ia2-W21: the channel rack's settings icon reaches a delay-loaded kernel32 export (runtime/fle_wall_ia2t.c; the Python312.dll path of LoadLibraryW is answered "not found")
+# wall ia2-W21: the channel rack's settings icon reaches a delay-loaded kernel32 export (runtime/fle_wall_ia2t.c; until #1386 the Python312.dll path of LoadLibraryW was answered "not found", and now it is the real module's path)
 kernel32.dll GetTimeZoneInformationForYear fle_imp_GetTimeZoneInformationForYear
 # wall ia2-W31: the engine's scroll helper (f_825d20) invalidates the region ScrollWindowEx filled (Alt+F7) (runtime/fle_wall_ia2w.c)
 user32.dll InvalidateRgn fle_imp_InvalidateRgn
