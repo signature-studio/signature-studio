@@ -1,6 +1,6 @@
 # fe-build engine の build 時間(Issue #1568)
 
-結論: engine total は、基準 2,636.6 s(約 44 分)から、変更後 1,799.6 s(約 30 分)になった。受け入れの 3,600 s 以下を満たす。engine.wasm の sha256 は基準と一致する(出力は変わっていない)。この runner では、基準の時点で既に 3,600 s の内だった(依頼時点の 60〜110 分の実測より速い日)。変更の効きは、その余裕を増やすこと、直列の段の CPU の使い方を変えたこと。
+結論: engine total は、基準 2,636.6 s(約 44 分)から、変更後 1,799.6 s(約 30 分)になった。受け入れの 3,600 s 以下を満たす。engine.wasm の sha256 は、取り込み前の tree で基準と一致する(出力は変わっていない)。取り込み後の tree(upstream の変更を含む)の sha256 は基準と違う。その違いは upstream 由来(4 を参照)。取り込み後の tree も 1,774.1 s で受け入れの式を通った。この runner では、基準の時点で既に 3,600 s の内だった(依頼時点の 60〜110 分の実測より速い日)。変更の効きは、その余裕を増やすこと、直列の段の CPU の使い方を変えたこと。
 
 ## 1 測り方
 
@@ -8,7 +8,8 @@
 - 基準: (a) を入れた binary(HEAD 1f1f9805 + (a))で、`npm run build --prefix app` → `cargo build --release --locked --manifest-path lift/Cargo.toml` → `rm -rf lift/out-app/b2d-src lift/out-app/gen` → `node tools/place-plugin-dlls.mjs` → `lift/target/release/fe-build engine` を、前景で 1 回。開始 07:01:09 UTC、終了 07:45:06 UTC。段の表は `$RUNNER_TEMP/engine-base.log`。
 - 変更後: (b)(c)を入れた後、受け入れの式の build を、前景で。キャッシュ(`lift/out-app/obj-cache`)は空の状態(冷えた build)。開始 07:51:13 UTC、engine の終了 08:21:14 UTC(30 分)。段の表は `$RUNNER_TEMP/engine.log`。その後の bundle と起動確認は、受け入れの式の残りとして前景で実行した(4 の sha256 と、6 の起動確認の結果は、この run のもの)。
 - runner: 4 vCPU、メモリ 15 GB。
-- 変更の commit: f68d2d97(a)、a90d6bf0(b)、142982fa(c)。
+- 変更の commit: f68d2d97(a)、a90d6bf0(b)、142982fa(c)、所見 1c8495ec。
+- 取り込み後: origin/main を `git pull --no-rebase --no-edit` で取り込んだ(merge 19322f35。衝突なし)。取り込み後の tree で、受け入れの式を、前景で、冷えた状態から再実行: build 09:11 UTC、engine の終了 09:41 UTC(1,774.1 s)、bundle の終了 10:02 UTC、起動確認 engine-idle。段の表は 2 の「取り込み後」の行を見る。
 
 ## 2 段の表
 
@@ -49,6 +50,8 @@
 
 注: 基準と変更後の compile(424 s と 381 s)、lists(151 s と 140 s)の差は、変えていない段の run ごとの揺れ。変えた段は hybrid-n0 と hybrid だけ。
 
+取り込み後の tree(冷えた状態。merge 19322f35。段の値のみ): plugins 0.2、lists 143.0、gen 84.8、compile 414.3、compile-extra 24.4、hybrid-n0 226.5(CPU 95.5 %)、link 323.5、wasm-opt 78.6、hybrid 459.1(CPU 93.7 %)、engine total 1,774.1。
+
 参考(温かいキャッシュの再実行。同じ変更後の binary): plugins 0.2 s、lists 145.2 s、gen 81.4 s、compile 1.8 s(CPU 34 %)、compile-extra 0.4 s、hybrid-n0 213.6 s、link 287.7 s、wasm-opt 77.0 s、hybrid 545.5 s、engine total 1,353.6 s。
 
 ## 3 効いた変更・効かなかった変更
@@ -73,6 +76,7 @@
 
 - 基準: `c0a8c65bb63da76d1ca0790c6482142f16c0a7c3f2e181c9f1ef754e50651c58`
 - 変更後: `c0a8c65bb63da76d1ca0790c6482142f16c0a7c3f2e181c9f1ef754e50651c58`(一致)
+- 取り込み後の tree(merge 19322f35): engine.wasm の sha256 は `3aa8e4c7fbe6d35a32e28d3cbb2b52d951c3c9e402fbbe598f7e16890bfe7fb9`。基準と違う。違いは取り込みで入った upstream の変更による: `git diff 1c8495ec HEAD -- lift` の 26 ファイル(`lift/crates/fe-wasmgen/src/lower.rs` と `lib.rs`、`lift/harness/hyb/n0.args` の `--hybrid-mx` の削除、`hybrid()` の `--hybrid-mx` の削除、`lift/harness/hyb/lists/lowered-fruity_delay2.txt` の追加、runtime の C など)。この所見の sha256 一致は、取り込み前の tree で確かめた。取り込み後の tree で (b)(c) だけを外した基準 build は取っていない(6)。取り込み後の段の値: hybrid-n0 226.5 s、hybrid 459.1 s、compile 414.3 s、link 323.5 s、wasm-opt 78.6 s、engine total 1,774.1 s(冷えた状態)。
 - 補足: (c) で `-MMD -MF` を compile に足した。その object が基準の object と一致することも、個別に確かめた(`lift/runtime/fle_acm.c` の object と、`lift/out-app/gen/src/m1-00.c` の object を、同じ引数で再コンパイルし、基準の object と sha256 が一致)。
 
 ## 5 コンパイルの結果の再利用(c。実装済み。受け入れは冷えた状態で測った)
@@ -95,6 +99,7 @@
 - 再利用の効き: 温かいキャッシュの再実行を 1 回測った(5 を参照)。runner 間の復元(`runs-on/cache`)は未実装で、CI の実時間の効きは未測定。一部だけ入力が変わった run の効きも未測定。
 - 4 本同時のピークのメモリ: 測ったのは単独の 2 モジュールだけ。他は推定。`wasm-opt -Oz` の子プロセスのメモリも未測定。
 - 基準の 60〜110 分: この runner では再現しなかった(基準は 44 分)。依頼時点の実測との差は、runner の日による差と見る。
-- bundle と起動確認(変更後の binary。08:22:50 → 08:45:42 UTC、bundle の exit 0): 起動確認の結果は、state が engine-idle、standIn が false、error が null、elapsedMs が 13,208(20,000 以下)。
+- bundle と起動確認(取り込み前の tree。08:22:50 → 08:45:42 UTC、bundle の exit 0): 起動確認の結果は、state が engine-idle、standIn が false、error が null、elapsedMs が 13,208(20,000 以下)。取り込み後の tree でも、bundle(09:41 → 10:02 UTC)の exit 0、起動確認 engine-idle、standIn false、elapsedMs 10,172。
+- 取り込み後の tree の基準 build(取り込みの内容を入れたまま (b)(c) を外した build)は取っていない。時間の上限のため。取り込み後の sha256 の違いを (b)(c) のせいにしないための切り分けは、この所見では行っていない。
 - 試験: `cargo test -p fe-build` は 35 件すべて通った(`plans_match_recorded_texts`・`the_real_plan_has_its_stages_in_order`を含む。#1540 の 2 件も通った)。`cargo test -p fe-wasmgen --lib`(1 件)と `--bins`(7 件、hybrid の単体試験を含む)も通った。
 - `guard/flags.sh` と `guard/scan.sh` は、変更分に対して 0 件(この所見を書く前に確認。所見を書いた後の scan は、受け入れの式の最後の段)。
