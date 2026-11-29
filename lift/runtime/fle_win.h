@@ -18,7 +18,7 @@
 /* The handle of the i-th window (i = 0, 1, ...) is FLE_WIN_HANDLE_BASE + 4 * (i + 1), never reused (a PROVISIONAL choice, in the
  * way of decisions 0053 and 0054: Learn gives no value for an HWND). The region (1 MiB) lies directly before the one of the
  * virtual screen DCs (fle_gdc.h: 0x7FA90000) and overlaps none of the other virtual handle regions (the GDI objects 0x7FBA0000, the
- * standard cursors 0x7FCA0000, the cursors and icons of the DLL 0x7FDA0000, the monitor 0x7FEA0000; static assertions in fle_win.c).
+ * standard cursors 0x7FCA0000, the cursors and icons of the DLL 0x7FDA0000, the monitor 0x7FFB0000; static assertions in fle_win.c).
  * Below 0x80000000, so that truncation to 32 bits and sign extension give the same 64-bit value (Learn "Interprocess communication":
  * "64-bit versions of Windows use 32-bit handles ... only the lower 32 bits are significant ... Handles that can be shared include
  * ... windows (HWND)"). Never 0. */
@@ -134,6 +134,11 @@ void fle_imp_GetClassLongPtrW(void);   /* Issue #1538: GCLP_HICON only (fle_win.
 void fle_imp_SendMessageW(void);
 void fle_imp_SendMessageA(void);
 void fle_imp_SetClassLongPtrW(void);
+
+/* Issue #1550: user32!IsDialogMessageA and user32!IsDialogMessageW (fle_win.c): the Esc and Enter keys of a window of a dialog send WM_COMMAND (IDCANCEL, or the default push
+ * button's identifier or IDOK) to the dialog, and the message is then processed (TRUE). Every other message is FALSE. */
+void fle_imp_IsDialogMessageA(void);
+void fle_imp_IsDialogMessageW(void);
 
 /* Decision 0119 (PROVISIONAL), wall 11: wtsapi32!WTSRegisterSessionNotification: BOOL f(HWND hWnd rcx, DWORD dwFlags edx) (wtsapi32.dll is virtual module N = 37).
  * dwFlags 0 and 1 are NOTIFY_FOR_THIS_SESSION and NOTIFY_FOR_ALL_SESSIONS in the SDK header (the Learn page names them and gives no number: unconfirmed here). */
@@ -435,6 +440,7 @@ void fle_win_api_trace_set(int on);
 /* C-6 (#1346): the pointer path in the same trace. fle_win_api_trace_on: nonzero while the trace is on. fle_win_trace_wndproc: one wndproc: line for a pointer message (phase "in", "out" with ret, or "def"; nothing for another message).
  * fle_win_trace_query: one window-api: <name> <argument> -> <result> line. */
 int fle_win_api_trace_on(void);
+void fle_win_input_note(const char *what, uint32_t target_lid);
 void fle_win_trace_wndproc(const char *phase, const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t result, int has_result);
 void fle_win_trace_query(const char *name, uint64_t arg, uint64_t result);
 uint32_t fle_win_visible_toplevel_count(void);

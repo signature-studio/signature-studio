@@ -40,13 +40,14 @@
 /* Handles of the cursors loaded from the DLL (decision 0061, a PROVISIONAL choice; no page gives a value):
  * FLE_LI_MODULE_HANDLE_BASE + 4 * (id - FLE_LI_MODULE_FIRST + 1). The region lies directly after the one of the standard cursors
  * (fle_cursor.h: 0x7FCA0000 + 1 MiB = up to 0x7FDA0000), below 0x80000000 for the same reason as there, and does not overlap the one of the virtual
- * GDI objects (fle_gdi.h: 0x7FBA0000), nor the one of the virtual screen DCs (fle_gdc.h: 0x7FA90000). */
+ * GDI objects (fle_gdi.h: 0x7FBA0000), nor the one of the virtual screen DCs (fle_gdc.h: 0x7FA90000). The region is 0x210000 (Issue #1573: 2 MiB
+ * + 64 KiB), up to 0x7FFB0000, where the monitor's region starts (fle_monitor.h). */
 #define FLE_LI_MODULE_HANDLE_BASE UINT64_C(0x7FDA0000)
-#define FLE_LI_REGION_SIZE        UINT64_C(0x00100000)
+#define FLE_LI_REGION_SIZE        UINT64_C(0x00210000)
 
 /* Decision 0104 (PROVISIONAL, a token like the ones above): the cursors loaded from a real module (fle_realmod.h; hInst = its base) have
  * the handle FLE_LI_MODULE_HANDLE_BASE + FLE_LI_REALMOD_STRIDE * (index + 1) + 4 * (id - FLE_LI_MODULE_FIRST + 1), index = the position of the
- * module in fle_realmod_table (at most 16 modules, RM_MAX of fle_realmod.c: the largest handle is base + 0x10018, far below the 1 MiB region), so that two modules' cursors with the same id are two handles. Inside the region. */
+ * module in fle_realmod_table (at most 512 modules, RM_MAX of fle_realmod.c: the largest handle is base + 0x2007FC (index 511, named slot 0x1FF), below the 0x210000 region), so that two modules' cursors with the same id are two handles. Inside the region. */
 #define FLE_LI_REALMOD_STRIDE     UINT64_C(0x00001000)
 
 /* Decision 0125 (PROVISIONAL, S-loadcursor-handle): the cursors that user32!LoadCursorW(hInstance, L"name") loads from the NAMED RT_GROUP_CURSOR entries of a module take the slots

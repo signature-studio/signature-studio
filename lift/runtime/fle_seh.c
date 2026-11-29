@@ -73,8 +73,8 @@ typedef struct {
     uint64_t base, size, pdata;
     uint32_t npdata;
 } img_t;
-/* the exe and the real modules of fle_realmod.c (RM_MAX 192): every image that can be mapped at once (#1537: 12 dropped the 13th image without a word) */
-#define IMG_MAX 193
+/* the exe and the real modules of fle_realmod.c (RM_MAX 512, Issue #1573): every image that can be mapped at once (#1537: 12 dropped the 13th image without a word) */
+#define IMG_MAX 513
 static img_t imgs[IMG_MAX];
 static int nimgs = -1;
 

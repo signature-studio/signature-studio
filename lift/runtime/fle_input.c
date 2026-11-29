@@ -713,8 +713,13 @@ static void translate_key(const hwev *e)
     fle_win_iview v;
     uint32_t vk = e->vk, msg, sc = e->scan, lp;
     int down = e->kind == FLE_IN_KDOWN, alt, prev;
+    char what[48];
 
-    if (!w || !fle_win_input_view(w, &v)) return;
+    snprintf(what, sizeof what, "key %s vk=%#x", down ? "down" : "up", (unsigned)e->vk);
+    if (!w || !fle_win_input_view(w, &v)) {
+        fle_win_input_note(what, 0);
+        return;
+    }
     if (sc == 0) sc = scan_of_vk[e->vk & 0xFFu];
     prev = (key_sync[vk] & 0x80) != 0;
     alt = (key_sync[VK_MENU_] & 0x80) != 0;
@@ -731,6 +736,7 @@ static void translate_key(const hwev *e)
     if (!down) lp |= (1u << 30) | (1u << 31);
     set_key(key_sync, e->vk, down);
     out_push(v.owner, w, msg, vk, lp, e->ticks, e->x, e->y);
+    fle_win_input_note(what, v.lid);
 }
 
 static void translate_one(const hwev *e)
@@ -888,6 +894,7 @@ int fle_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int r
 
             if (!ev_n || guard++ > EV_MAX) return 0;
             if (!ev_thread(&evq[ev_head], &et)) {
+                if (evq[ev_head].kind == FLE_IN_KDOWN || evq[ev_head].kind == FLE_IN_KUP) fle_win_input_note("key event dropped: no target", 0);
                 ev_head = (ev_head + 1u) % EV_MAX;       /* S-no-target: an event for no window is dropped */
                 ev_n--;
                 continue;

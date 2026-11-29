@@ -113,6 +113,20 @@ export async function closeNew(guest, base) {
   return [...pops, ...others];
 }
 
+/**
+ * waits until the top-level windows with these lids are gone from the window table: the table is read every 200 ms, for up to `ms`. An answer (a key) takes effect
+ * later than a fixed wait: the Plugin list closes 1.7 to 5 s after its key (Issue #1550). True when they are gone.
+ */
+export async function waitGone(guest, lids, ms) {
+  const t0 = Date.now();
+  for (;;) {
+    const top = (await windowTable(guest)).top;
+    if (lids.every((l) => !top.some((w) => w.lid === l))) return true;
+    if (Date.now() - t0 >= ms) return false;
+    await sleep(200);
+  }
+}
+
 /** waits (on the window table, every 150 ms) until fewer than `n` windows are new since the baseline, or `ms` pass; true when they are fewer */
 export async function waitFewer(guest, base, n, ms) {
   const t0 = Date.now();

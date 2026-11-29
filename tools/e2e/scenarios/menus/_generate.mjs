@@ -26,6 +26,10 @@ const DIALOG = [
   'view-2', 'view-6', 'view-7', 'view-8', 'view-9', 'view-10',
 ];
 
+/** the windows with no OK control (Issue #1550): OK (Enter) is not an answer of theirs, so the OK scenario expects the window to stay open (Esc closes them). add-1 and file-9-8: a
+ * picture of the box shows no OK button (its buttons are Accept, or Render minimized and Start, and the caption's close); view-8: the earlier trial found no OK control */
+const NO_OK = new Set(['add-1', 'file-9-8', 'view-8']);
+
 /** the items with a submenu, and its number of items (the crash-hunt) */
 const SUBMENU = { 'file-2': 5, 'file-8': 1, 'file-9': 13, 'file-9-9': 2, 'file-9-10': 2, 'add-5': 5, 'view-11': 18, 'view-19': 7 };
 
@@ -101,7 +105,10 @@ function scenariosOf() {
     }
     if (DIALOG.includes(it.slug)) {
       for (const [how, label] of [['ok', 'OK (Enter)'], ['cancel', 'Cancel (Escape)'], ['esc', 'Esc (a click on the caption, then Escape)']]) {
-        add({ ...base, name: `${it.slug}-${how}`, imports: ['dialogAnswer'], body: `return withNote(await dialogAnswer(ctx, ${names}, '${how}'), ${JSON.stringify(note)});`, desc: `${it.names.join(' > ')} opens a window: it is closed by ${label}, and it is gone from the window table after.` });
+        const noOk = how === 'ok' && NO_OK.has(it.slug);
+        const opts = noOk ? ', { noOk: true }' : '';
+        const desc = noOk ? `${it.names.join(' > ')} opens a window with no OK control: Enter does not close it, so it is still in the window table after OK (Enter).` : `${it.names.join(' > ')} opens a window: it is closed by ${label}, and it is gone from the window table after.`;
+        add({ ...base, name: `${it.slug}-${how}`, imports: ['dialogAnswer'], body: `return withNote(await dialogAnswer(ctx, ${names}, '${how}'${opts}), ${JSON.stringify(note)});`, desc });
       }
       add({ ...base, name: `${it.slug}-again`, imports: ['chooseTwice'], body: `return withNote(await chooseTwice(ctx, ${names}), ${JSON.stringify(note)});`, desc: `${it.names.join(' > ')}: the same choice twice (the window closed by Escape between them): the same kind of effect both times.` });
     }

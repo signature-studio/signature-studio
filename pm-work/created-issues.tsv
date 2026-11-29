@@ -266,3 +266,6 @@
 285	#1572	外部プラグイン(Fresh Air・GClip・Kilohearts 系)の入力を調べ、lift の対象の一覧にする: 3 つの zip の中身・各プラグインの PE の形・lift の見込み(測定のみ)	Task
 286	#1573	像の領域を広げる(B1)と、行数の上限を上げる(B5): 外部プラグイン(HeartCore 103 MB ほか)と大きな内蔵プラグインが入る領域にする	Task
 287	#1574	プラグインの C 化した部分を、プラグインごとの wasm に分ける(A1): 起動の前の取得量を、プラグインの大きさ・本数に依らなくする	Task
+288	#1575	起動の間と起動後 40 秒の、秒ごとの提示数を測り、約 2 fps の原因を特定する(測定と原因の特定。直しは、原因が小さければ入れる)	Task
+289	#1576	Plugin Manager の走査(Find installed plugins)が `DispatchMessageW` で止まる: 別のスレッドの窓の message を扱わないように、窓の所有スレッドと message の取り出しを、Windows の仕様に直す	Task
+290	#1577	プラグインの C 化した部分を、プラグインごとの wasm に分ける(A1 の段階 S1): Fruity Balance 1 本で、境界(data・stack・tag・export)を通し、engine.wasm が、その 1 本の C 部分の分だけ小さくなる	Task
