@@ -597,6 +597,24 @@ fn engine_plan_lines(bin: &str, keys: &[String]) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
+/// Issue #1568 (a): the CPU time of this process and of its children it has waited for, in clock ticks (utime, stime, cutime, cstime of /proc/self/stat).
+fn cpu_ticks() -> Result<u64, String> {
+    let text = fs::read_to_string("/proc/self/stat").map_err(|e| format!("/proc/self/stat: {e}"))?;
+    let rest = text.rsplit_once(')').ok_or("/proc/self/stat has no command name")?.1;
+    let mut sum = 0;
+    for field in rest.split_whitespace().skip(11).take(4) {
+        sum += field.parse::<u64>().map_err(|e| format!("/proc/self/stat: {e}"))?;
+    }
+    Ok(sum)
+}
+
+/// The clock ticks per second (`getconf CLK_TCK`).
+fn clock_ticks_per_second() -> Result<f64, String> {
+    let out = Command::new("getconf").arg("CLK_TCK").output().map_err(|e| format!("getconf: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    text.parse::<f64>().map_err(|e| format!("getconf CLK_TCK printed {text:?}: {e}"))
+}
+
 fn engine() -> Result<(), String> {
     let bin = env::current_exe().map_err(|e| e.to_string())?;
     let bin = bin.parent().ok_or("no directory for the binary")?.display().to_string();
@@ -605,10 +623,15 @@ fn engine() -> Result<(), String> {
     env::set_var("PATH", format!("{toolchain}:{path}"));
     // Issue #1548: the link's JS step (emcc runs acorn-optimizer with the emsdk's node) died with "JavaScript heap out of memory" at the node default heap limit (4288 MB on the runner); the heap is raised for this build's child processes only
     if env::var_os("NODE_OPTIONS").is_none() { env::set_var("NODE_OPTIONS", "--max-old-space-size=8192"); }
+    let total_started = std::time::Instant::now();
+    let ticks = clock_ticks_per_second()?;
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let mut table: Vec<(String, f64, f64)> = Vec::new();
     for stage in plan(&bin)? {
         let par = if stage.parallel { ", parallel" } else { "" };
         println!("stage {}: {} step(s){par}", stage.name, stage.steps.len());
         let started = std::time::Instant::now();
+        let cpu_before = cpu_ticks()?;
         if stage.parallel {
             run_parallel(&stage.steps)?;
         } else {
@@ -616,8 +639,16 @@ fn engine() -> Result<(), String> {
                 run(step)?;
             }
         }
-        println!("stage {} took {:.1} s", stage.name, started.elapsed().as_secs_f64());
+        let secs = started.elapsed().as_secs_f64();
+        let cpu_pct = (cpu_ticks()? - cpu_before) as f64 / ticks / (secs * cpus) * 100.0;
+        println!("stage {} took {secs:.1} s, cpu {cpu_pct:.1} %", stage.name);
+        table.push((stage.name, secs, cpu_pct));
     }
+    eprintln!("stage table (cpu % = CPU time / (wall time x {cpus} cpus)):");
+    for (name, secs, cpu_pct) in &table {
+        eprintln!("{name:<72} {secs:>9.1} s {cpu_pct:>7.1} %");
+    }
+    eprintln!("engine total took {:.1} s", total_started.elapsed().as_secs_f64());
     Ok(())
 }
 
