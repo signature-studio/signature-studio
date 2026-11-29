@@ -27,7 +27,7 @@ FL が見たパスと要求。ログは `missing-path`・`enum-dir`・`image-rea
 | `C:\Program Files\Common Files\VST3\` | 存在の確認 | 無い(3)。2 回。OTT の置き場 | — (ここが無いので、この先の列挙は行われない) |
 | `C:\Program Files\Common Files\VST2`・`C:\Program Files\VstPlugins`・VST2 の他の 2 件 | 存在の確認 | 無い | — |
 | `C:\Program Files\CLAP\`・`C:\Program Files\Common Files\CLAP\` | 存在の確認 | 無い | — |
-| 検索パス(PM の「Plugin search paths」) | 表示 | 3 行: FL の Fruity の Effects と Generators、VST(`…\FL Studio 21\Plugins\VST\`)。VST3 の行は無い | — |
+| 検索パス(PM の「Plugin search paths」) | 表示 | 3 行: FL の Fruity の Effects と Generators、VST(`C:\Program Files\Ima…dio 21\Plugins\VST\`。写真では途中で切れている)。VST3 の行は無い | — |
 | `…\Plugin database\Installed\*.*`・`Effects\*.*`・`Generators\*.*` | 列挙(enum-dir) | 件数 4・56・2 で応答 | — |
 | `PluginManager.exe`(窓の本体) | 読み込み(image-read) | 読めた(dll・wasm) | — |
 | ShellExecuteW で PluginManager.exe を起動 | 起動(`-deepscan`) | スレッドとして起動 | — |
@@ -67,7 +67,7 @@ FL が見たパスと要求。ログは `missing-path`・`enum-dir`・`image-rea
 
 - 追加(コミット): `tools/e2e/scenarios/plugins/find-installed.mjs`(新規 1 件)。効果: 走査の操作を再現し、停止の位置を `fle:` の行で観測できる。今回の結果は `ok` false(停止)。この停止を既知の不具合として `expectFail` と `expectStop` に `#1569` と書いた。そのため、単独の実行の行は `accepted true`(exit 0)。非ゲートの全シナリオ実行(`e2e-full.yml`)でも、この行だけは失敗にならない。
 - 試して戻した: 固定の VFS 表に OTT の VST3 の行 1 件(`@lazy-file:plugins/ott.vst3`、sha256 `41a3e2eb…`、3,244,032 B)と、pack.args に PE の `--lazy-file` 1 組。
-  - 実測の効果: `GetFileAttributesW … Common Files\VST3\` の missing の行が消えた(存在の確認が通った)。PM の検索パスの表に 3 行目として `VST3  C:\Program Files\Common Files\VST3\` が出た(写真で確認)。停止の位置は変わらず(同じ `DispatchMessageW`、exit 134、「0 plugins」のまま)。
+  - 実測の効果: `GetFileAttributesW … Common Files\VST3\` の missing の行が消えた(存在の確認が通った)。PM の検索パスの表の 3 行目が、`VST  …\Plugins\VST\` から `VST3  C:\Program Files\Common Files\VST3\` に変わった(写真で確認。変わった理由は確認できない)。停止の位置は変わらず(同じ `DispatchMessageW`、exit 134、「0 plugins」のまま)。
   - 戻した理由: 停止が進まない。さらに、fe-build の seed 段が `@lazy-file:` の行のホスト側ファイル(`lift/out-app/host/plugins/ott.vst3`)を読むので、インストーラが無い時には seed の作成が失敗する。固定の表に入れるなら、インストーラが在る時だけ生成する仕組みが要る(次の Issue)。
   - 一度試した時の失敗: ホスト側ファイルを置かずに行を足すと、`pack-seed.mjs` が `open lift/out-app/host/plugins/ott.vst3` で止まった(ENOENT)。
 - 起動への効果: 上の試行の bundle での boot は `engine-idle`・12,608 ms(戻した後は 13,594 ms)。推定の増加は 0 B(lazy)。
