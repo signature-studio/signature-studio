@@ -83,6 +83,21 @@
 - **実際の build(FLEX を含む)**: 補助 engine_x64.dll の基底は 0x124a0000、engineV2_x64.dll は 0x13e40000、本体 FLEX_x64.dll は 0x14630000。末尾は 0x14B40000 で、`GLOBAL_BASE` 0x3AFD0000 まで約 609 MiB の余裕がある。`fe-build engine` の plugins の段は 0.1 秒で通った。
 - **第 2 波を含む構成**: 整列後の SizeOfImage の合計は 789,905,408 B で、Balance の基底から `GLOBAL_BASE` までの 786,432,000 B を **18,612,224 B 超える**(試験の出力: `the plugins end at 0x3c190000, past GLOBAL_BASE 0x3afd0000`)。補助 2 本だけでも 13,303,808 B 超える。FLEX を入れると、第 2 波は入らなくなる。
 
+## 受け入れの連鎖(この変更: ①・② のみ。FLEX の行は無い。2026-11-29 00:49〜02:36 UTC。runner の値。nproc 4。loadavg 起動時 2.79 1.63 1.46)
+
+- `npm run build --prefix app`・`cargo build --release --locked`: 通る。
+- `cargo test -p fe-lift --test opengl_bridge`: `test result: ok. 2 passed`。red は、`fle_opengl.c` を外した時に `test result: FAILED. 0 passed; 2 failed`(`clang: error: no such file or directory: …/runtime/fle_opengl.c`)。
+- `cargo test -p fe-lift --test wall_ia2`: `test result: ok. 25 passed`(ship6 の順序の試験を含む)。
+- `cargo test -p fe-build`: 32 件通る、2 件落ちる。`plugins::tests::the_sytrus_data_rows_are_the_ones_the_seed_table_had`(left 158、right 109)と `plugins::tests::the_second_wave_with_its_data_fits_the_limits`(`the guest path is not unique`)。どちらも `lift/plugins/` の Data(main の fruity-convolver・fruity-love-philter の data.tsv)に依る。この変更は `lift/plugins`・`lift/crates/fe-build/src` に触れていない。受け入れの式には入っていない。
+- `node tools/place-plugin-dlls.mjs`: `{"placed":0,"present":191,"missing":0,"mismatch":0}`。
+- `fe-build engine`: 完走(exit 0)。00:49〜02:05 UTC(76 分)。hybrid 2,167.0 s。像の領域の超過では止まらなかった(FLEX が無いため)。
+- `fe-build bundle`: 完走(exit 0。02:05〜02:32)。
+- 起動確認 `boot-bundle.mjs`: `state` engine-idle、`standIn` false、`error` null、`elapsedMs` 15,328(20,000 以下。通る)。
+- 流れ A〜D `welcome-flow.mjs`: **通る**。4 本とも `error` null、`state` engine-idle、`standIn` false、`trapped` false、`hostErrors` 0、`opened` true、B と D は `welcomeClosed` true。`elapsedMs` 14,205〜14,490、`preBootBytes` 323,738,154(上限 330,000,000 以下)。`imageReadsAfterIdle` は全て空。
+- `npm test --prefix app`: 通る(80 files passed、1 skipped。1,493 tests passed、10 skipped)。
+
+判定: 受け入れの式は通った(受理)。FLEX は、この build に入っていないので、既定の曲で FLEX は読まれない。FLEX の `plugin-run` の確認は、この Issue では行わない(範囲の外)。
+
 ## 前回の受け入れの連鎖(③ を含む build。2026-11-28 20:19〜22:20 UTC。runner の値。nproc 4。FLEX の行は、この Issue の変更から外した)
 
 - `npm run build --prefix app`・`cargo build --release --locked`: 通る。
@@ -126,6 +141,7 @@
 - ① 済: この表と設計の選択。
 - ② 済: `lift/runtime/fle_opengl.c`・`.h`、試験 `lift/crates/fe-lift/tests/opengl_bridge.rs`、`lift/harness/seeds/ship6-imports.txt` の 13 行(gdi32 の 3 関数、opengl32 の 10 関数)、`wall_ia2.rs` の順序の試験の直し、`engine.txt` の plan(rt 92・total 165)。試験は、`fle_opengl.c` を外すと red(`clang failed`)、入れると green。
 - ③ 外した: FLEX の行(`lift/plugins/flex/plugin.tsv`・`ci/extract-dlls.tsv` の補助 2 行・`inputs/plugin-image-sizes.tsv` の 2 行・`FIRST_WAVE` の FLEX・`plugins.rs` の件数と試験)。差分は `pm-work/findings/flex-rows-1554.md` に残した。この Issue の build には FLEX が入らない。
+- 受け入れ: 式の全項目が通った(上の「受け入れの連鎖」)。
 
 ## 残りの課題(FLEX の Issue が受け持つ)
 
