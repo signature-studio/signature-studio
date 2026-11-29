@@ -409,7 +409,10 @@ void fle_imp_LeaveCriticalSection(void)
     if (s->owner != (fle_thread_current ? fle_thread_current() : 0u))
         STOP("LeaveCriticalSection on a section %#llx that another thread owns (Learn: this may cause another thread to wait indefinitely)\n", (unsigned long long)a);
     s->recursion--;
-    if (s->recursion == 0 && fle_thread_wake_check) fle_thread_wake_check(); /* decision 0122: a thread that waits for this section may take it now */
+    if (s->recursion == 0) {
+        if (fle_thread_wake_cs) fle_thread_wake_cs(a);
+        else if (fle_thread_wake_check) fle_thread_wake_check();
+    } /* decision 0122: a thread that waits for this section may take it now */
 }
 
 void fle_imp_DeleteCriticalSection(void)
