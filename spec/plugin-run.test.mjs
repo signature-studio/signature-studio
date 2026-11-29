@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// spec/plugin-run.test.mjs : tools/plugin-run/run.mjs (Issue #1371)。名前の解決(lift/plugins の効果のフォルダ、大文字・空白・ハイフンを区別しない)、
-// 存在しない名前と効果でない名前で 1 で止まり、標準出力に何も出さないこと、読みの一致(分離 wasm の名前)、.flp の選び方を確かめる。
+// spec/plugin-run.test.mjs : tools/plugin-run/run.mjs (Issue #1371)。名前の解決(lift/plugins の効果とインストゥルメントのフォルダ、大文字・空白・ハイフンを区別しない)、
+// 存在しない名前と本体の行が無い名前で 1 で止まり、標準出力に何も出さないこと、読みの一致(分離 wasm の名前)、.flp の選び方を確かめる。(i) は Issue #1553。
 // (e) は Issue #1524: 場面 (c) の候補(名前の境界、ASCII の内部名も、根の順、小さい順、最大 5 本)、試行の止め方、1 本の判定(passes)、--scene の不明な値(64)。Chrome は使わない。
 // (f) は場面 (d) の flp(tools/plugin-run/flp.mjs): 書き戻しの往復、名前の差し替え(長さの欄と FLdt の長さ、状態の落とし方)。テンプレートの試験は build の出力(lift/out-app)が在るときだけ行う。
 // 一時ディレクトリはリポジトリの中の .tmp-*(git の無視の対象)に作り、終わったら消す。終了コード 0 = 全部通った。
@@ -37,10 +37,11 @@ ok('存在しない名前で終了コード 1', miss.status === 1, `status ${mis
 ok('存在しない名前で標準出力が空', miss.stdout === '', JSON.stringify(miss.stdout));
 ok('存在しない名前の理由が標準エラーに出る', /no effect plug-in named "No Such Plugin"/.test(miss.stderr), miss.stderr.slice(0, 200));
 
-// 2) 効果でない名前(インストゥルメント)も 1 で止まる
-const gen = run([ROOT, 'Sytrus']);
-ok('インストゥルメント(Sytrus)で終了コード 1', gen.status === 1, `status ${gen.status}`);
-ok('インストゥルメントで標準出力が空', gen.stdout === '', JSON.stringify(gen.stdout));
+// 2) 本体の行が無い名前(補助だけのフォルダ。Plugin Manager)も 1 で止まる。Sytrus は解決が通るので、ここでは使わない
+const aux = run([ROOT, 'Plugin Manager']);
+ok('補助だけのフォルダ(Plugin Manager)で終了コード 1', aux.status === 1, `status ${aux.status}`);
+ok('補助だけのフォルダで標準出力が空', aux.stdout === '', JSON.stringify(aux.stdout));
+ok('補助だけのフォルダの理由が標準エラーに出る', /no effect plug-in named "Plugin Manager"/.test(aux.stderr), aux.stderr.slice(0, 200));
 
 // 3) 名前が無いときは使い方の終了コード 64
 const usage = run([ROOT]);
@@ -50,16 +51,19 @@ ok('名前が無いときは終了コード 64', usage.status === 64, `status ${
 ok('keyOf: "Fruity Balance" と "fruity-balance" は同じ', keyOf('Fruity Balance') === keyOf('fruity-balance'));
 ok('keyOf: 大文字と小文字を区別しない', keyOf('FRUITY-FILTER') === keyOf('fruity filter'));
 
-// 5) 効果の行: lift/plugins の本体(role 本体、key effects.*)の行。Balance と Filter が在り、Sytrus(インストゥルメント)は無い
+// 5) 効果の行: lift/plugins の本体(role 本体、key effects.* か generators.*)の行。Balance と Filter が在り、Sytrus(インストゥルメント)も在る
 const rows = effectRows();
 const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
 ok('効果の行に Fruity Balance と Fruity Filter が在る', 'Fruity Balance' in byName && 'Fruity Filter' in byName, JSON.stringify(rows));
 ok('効果の行の stem は DLL の key から .dll を除いたもの', byName['Fruity Balance']?.stem === 'effects.fruity-balance.fruity_balance_x64', JSON.stringify(byName['Fruity Balance']));
-ok('効果の行に、インストゥルメントは無い', rows.every((r) => r.key.startsWith('effects.')));
+ok('効果とインストゥルメントの行だけ(key は effects.* か generators.*)。Sytrus(key generators.sytrus.sytrus_x64.dll)が在る',
+  rows.every((r) => /^(effects|generators)\./.test(r.key)) && byName['Sytrus']?.key === 'generators.sytrus.sytrus_x64.dll', JSON.stringify(byName['Sytrus']));
 
 // 6) 名前の解決
 const got = resolveNames(['Fruity Balance', 'fruity-filter']);
 ok('resolveNames: 2 つの名前が 2 行になる', got.length === 2 && got[0].folder === 'fruity-balance' && got[1].folder === 'fruity-filter', JSON.stringify(got));
+const sy = resolveNames(['Sytrus']);
+ok('resolveNames: インストゥルメント(Sytrus)は 1 行(folder sytrus、key generators.sytrus.sytrus_x64.dll)', sy.length === 1 && sy[0].folder === 'sytrus' && sy[0].key === 'generators.sytrus.sytrus_x64.dll', JSON.stringify(sy));
 let threw = false;
 try { resolveNames(['No Such Plugin']); } catch { threw = true; }
 ok('resolveNames: 存在しない名前は投げる', threw);
@@ -283,6 +287,23 @@ try {
     ok('candidatesFor: 同じ根では、他のプラグインを名指す数が少ない曲が先(大きくても)', JSON.stringify(got) === JSON.stringify(['few.flp', 'many.flp']), JSON.stringify(got));
   } finally {
     fs.rmSync(tmpH, { recursive: true, force: true });
+  }
+}
+
+// (i) the default order of candidatesFor (Issue #1553): the other plug-ins it counts are the effect plug-ins (key effects.*); an instrument's name (Sytrus) does not change the order
+{
+  const tmpI = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-plugin-run.'));
+  try {
+    const u16 = (s) => Buffer.from(s, 'utf16le');
+    const sep = Buffer.alloc(2);
+    const ri = path.join(tmpI, 'ri');
+    fs.mkdirSync(ri, { recursive: true });
+    fs.writeFileSync(path.join(ri, 'small-instr.flp'), Buffer.concat([Buffer.alloc(10), u16('Fruity Delay'), sep, u16('Sytrus')]));
+    fs.writeFileSync(path.join(ri, 'big.flp'), Buffer.concat([Buffer.alloc(500), u16('Fruity Delay')]));
+    const got = (called(candidatesFor, 'Fruity Delay', [ri], 5) ?? []).map((f) => path.basename(f));
+    ok('candidatesFor: 既定の順は、インストゥルメントの名前(Sytrus)で変わらない(小さい方が先)', JSON.stringify(got) === JSON.stringify(['small-instr.flp', 'big.flp']), JSON.stringify(got));
+  } finally {
+    fs.rmSync(tmpI, { recursive: true, force: true });
   }
 }
 
