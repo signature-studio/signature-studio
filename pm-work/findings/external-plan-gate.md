@@ -24,3 +24,12 @@
 - `node spec/external-inputs.test.mjs`: 12 ok、0 FAIL。
 - `bash spec/workflow.test.sh`: 619 ok、FAIL 0(終了コード 0)。
 - `bash guard/scan.sh`(変えた 7 ファイル): 0 件。`bash guard/deploy-lint.sh`: 0 件。
+
+## 追記: `2b72359d`(#1573)が記録を 8 段に戻し、run 46288489274 で再び落ちた
+
+- main の `fe-build の試験` が、run 46288489274 と 46282526189 で落ちた。落ちたのは `tests::plans_match_recorded_texts` の 1 件だけ(run 46288489274 のログ: 34 passed・1 failed)。panic は `main.rs:1171`(external のアサート。この試験の中で最後)。engine・bundle・bundle-no-external・extract の記録は、同じ run で通っていた。
+- 原因: `2b72359d`(#1573 の作業者)が `tests/plan/external.txt` を 8 段に書き換えた。その木には `49e4d6c4`・`0167ab6f` の直しが無く、実際の計画は 8 段(lock の zip 3 件を取る)だった。直しの後の計画は 5 段(`ci/external-installers.txt` の 3 件だけ)。
+- 直し: `external.txt` を `2b72359d^` の内容に戻した(5 段。`cmp` で一致)。5 段は `external_steps()` の出力(mkdir・cp 3 本・check)と一致する。試験 `external_ignores_the_lock_rows_without_a_build_path` も、cp が 3 本で zip の名前を含まないことを求めている。
+- 同じ型の誤りの確認(読みのみ): 記録 `engine.txt`・`bundle.txt`・`bundle-no-external.txt`・`extract.txt`・`upload.txt` に zip の行は無い。`bundle.txt` の pack の版 `b440e13a623a` は、`main.rs` の `SHA` の先頭 12 字と一致する。8 段を想定する記録は他に無い(リポジトリを `8 step` と zip の名前で検索)。`2b72359d` の他の変更(`plugins.rs`・`loadimage.rs`・`monitor.rs`)は計画の記録ではなく、この試験の外。
+- 残った古い記述: `pm-work/findings/image-area-b1.md` の 84〜85 行は「記録を実際の出力(8 段)に直した」と書いている。今の記録は 5 段なので、この記述は誤り。この作業の範囲の外なので直していない。
+- 確認できない物: `cargo test`(規則で、この機械では走らせない)。試験の合否は、直した後の e2e の run で確かめる。
