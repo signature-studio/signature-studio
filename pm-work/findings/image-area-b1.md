@@ -68,13 +68,13 @@
 - 流れ A〜D: 4 行、error null・state engine-idle・standIn false・trapped false・hostErrors 0・opened true・welcomeClosed true(B と D も)。preBootBytes 348,360,329 ≤ 370,000,000(`startup-cap-bytes`)。
 - `plugin-run`(Fruity Balance・Fruity Filter): 2 行。instantiated・processed true、error・engineStop null。
 - `cargo test -p fe-build`(skip の 2 件を除く): 34 passed。`the_second_wave_is_160_dlls_and_fits_the_image_area`・`the_second_wave_with_its_data_fits_the_limits`(手で実行): 2 passed。`start_up_the_measured_data_and_heap_end_below_2_gib`(上界を 799,604,736 に直した): passed。`the_global_base_is_the_one_of_the_link`(INITIAL_MEMORY の検査を足した): passed。`the_row_limits_are_512_and_the_unwinder_holds_one_image_more`(足した): passed。
+- `smoke/file-open-demo`(`tools/e2e/run.mjs --scenarios smoke --only file-open-demo --displays 4k-dpr1,4k-dpr2`): 2 行、error null、各シナリオ ok true、engineStops 0(DPR 1・2 とも)。
 - `npm test --prefix app`: exit 0(app/ は変えていない)。
 - `cargo test -p fe-lift`(期待値を新しい番地に直した 4 ファイル): `monitor` 25 passed、`wall_dec1` 3 passed(RM_MAX 512 の検査)、`plugin_table_capacity` 7 passed、`window` 38 passed、`loadimage` 33 passed(領域 0x210000)。`gdi` 102 passed。`realmod` は **実行できない**: この機械に `x86_64-w64-mingw32-gcc` が無く、`tests/realmod.rs:48` で「cannot run」と止まる(試験の本体に入る前。変更とは無関係の環境の欠け)。
 - `bash guard/scan.sh`: 0 finding(s) in 14 file(s)。
 - `pm-work/findings/image-area-b1.md`(この所見): 存在する。
 
 確認できなかった(理由つき):
-- `smoke/file-open-demo`(DPR 1・2)と `tools/e2e` の npm ci・playwright の導入: 時間の上限(3 時間 15 分)のため、この作業では実行していない。判定の段で確認する。
 - `tools/plugin-run` の変更の前の値: 変更の前の plugin-run は測っていない(変更の後で 2 行とも通った)。
 - `fe-lift` の `tests/realmod.rs` の試験(上の「実行できない」)。判定の段の環境で確認する。
 - 配列の sizeof の正確な値(章 4 の見積り)。
