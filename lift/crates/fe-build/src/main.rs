@@ -448,7 +448,14 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     Ok(stages)
 }
 
+/// Issue #1541: emcc's JS optimizer (acorn, run by node) ran out of node's default heap (about 4 GB) on the engine's JS, after the link. The children of this tool get a larger heap
+/// unless the caller has set NODE_OPTIONS.
+const NODE_HEAP_OPTION: &str = "--max-old-space-size=10240";
+
 fn exec(cmd: &mut Command, label: &str) -> Result<(), String> {
+    if std::env::var_os("NODE_OPTIONS").is_none() {
+        cmd.env("NODE_OPTIONS", NODE_HEAP_OPTION);
+    }
     let status = cmd.status().map_err(|e| format!("{label}: {e}"))?;
     if status.success() {
         Ok(())
