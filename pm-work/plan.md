@@ -89,7 +89,7 @@
   - 案 A: プラグインを別の Worker のホストで動かし、guest の COM 呼び出しを代理する。プラグイン自身の窓を、FL の窓に出しにくい。
   - 案 B: .vst3 を、内蔵のプラグインと同じ形(lift/plugins/<名前>/plugin.tsv・guest のアドレス空間の module・1 プラグイン 1 wasm の lazy)で lift し、FL の VST3 のホストの code が、LoadLibraryW → GetPluginFactory → COM を guest の中で実行する。プラグインの窓は、guest の GDI で描かれる。
   - AVX: cpuid は AVX 無し・OSXSAVE 無しを答える(lift/runtime/fle_cpuid.c)。VEX 系の命令は、リフタが扱わない(vital-read-1338.md に "mnemonic outside minimal set" の行が 228 件)。プラグインが SSE の経路を選ぶかは未確認。
-  - 次の測定: FL の走査(Plugin Manager の Find installed plugins)で、止まる所と欠けている物を表にする。
+  - 次の測定: FL の走査(Plugin Manager の Find installed plugins)で、止まる所と欠けている物を表にする(#1569。#1324 の子。2026-11-29 に起票)。
 - 完了の条件(実測。E2E と画像で確かめる。5 つ全て):
   1. Plugin database の Installed\Effects か Installed\Generators に、Serum 2・OTT・Vital の名前が出る。
   2. Channel Rack で作ったチャンネルを押すと、プラグイン自身の窓が出る(Sampler の UI でない)。
@@ -99,6 +99,7 @@
 - 配信の方針(L-035): 1 プラグイン 1 wasm で、起動後に取る。PE と wasm は、起動前の取得に入れない。
 - 前提: 外部のインストーラは作業ジョブに届く(上の現状)。P3 の確認は、C-2 の後に行う。
 - 受け入れの条件: 上の 5 つ。
+- 依頼者の追加(2026-11-29): Fresh Air・GClip・Kilohearts 系一式を lift の対象に含める(R2 の 3 つの zip。SHA-256 の正は R2 のカスタムメタデータで、extract の段が計算値と照らす。ci/r2-inspect.txt と agent.yml の「入力の調査」)。Issue は下書き 285(pm-work/issue-drafts/wave1ck/)。起票は保留: 判定の cfhex が ci/artifacts.lock の ETag を検出するため、guard/scan.sh の扱いの判断を待つ。
 
 ### C-6 トップバーのコンテキストメニュー
 
