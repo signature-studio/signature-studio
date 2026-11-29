@@ -1,4 +1,4 @@
-// menus/add-1-ok: Add > #1 opens a window: it is closed by OK (Enter), and it is gone from the window table after.
+// menus/add-1-ok: Add > #1 opens a window with no OK control: Enter does not close it, so it is still in the window table after OK (Enter).
 import { defineScenario } from '../../lib/scenario.mjs';
 import { dialogAnswer, withNote } from '../../lib/menus.mjs';
 
@@ -8,6 +8,6 @@ export default defineScenario({
   displays: ['4k-dpr1'],
   expectFail: null,
   async run(ctx) {
-    return withNote(await dialogAnswer(ctx, ["Add","#1"], 'ok'), "displays: 4k-dpr1 (one display for the item set: a scenario takes about 30 s, so 400 and more fit the shards' budget)");
+    return withNote(await dialogAnswer(ctx, ["Add","#1"], 'ok', { noOk: true }), "displays: 4k-dpr1 (one display for the item set: a scenario takes about 30 s, so 400 and more fit the shards' budget)");
   },
 });

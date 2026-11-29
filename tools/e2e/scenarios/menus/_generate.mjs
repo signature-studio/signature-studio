@@ -26,8 +26,9 @@ const DIALOG = [
   'view-2', 'view-6', 'view-7', 'view-8', 'view-9', 'view-10',
 ];
 
-/** the windows with no OK control (Issue #1550): Enter is not an answer of theirs, so the OK scenario expects the window to stay open (Esc closes them: view-8-esc) */
-const NO_OK = new Set(['view-8']);
+/** the windows with no OK control (Issue #1550): OK (Enter) is not an answer of theirs, so the OK scenario expects the window to stay open (Esc closes them). add-1 and file-9-8: a
+ * picture of the box shows no OK button (its buttons are Accept, or Render minimized and Start, and the caption's close); view-8: the earlier trial found no OK control */
+const NO_OK = new Set(['add-1', 'file-9-8', 'view-8']);
 
 /** the items with a submenu, and its number of items (the crash-hunt) */
 const SUBMENU = { 'file-2': 5, 'file-8': 1, 'file-9': 13, 'file-9-9': 2, 'file-9-10': 2, 'add-5': 5, 'view-11': 18, 'view-19': 7 };

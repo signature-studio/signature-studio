@@ -209,18 +209,18 @@ export async function dialogAnswer(ctx, names, how, opts = {}) {
   }
   const lids = obs.dialogs.map((w) => w.lid);
   if (how === 'esc') { await guest.click(dlg.x + dlg.w / 2, dlg.y + 8); await sleep(300); }
-  // Issue #1550: OK is a click on the dialog's OK button (a mouse click), not Enter: the Enter of TSpeechForm and TWAVRenderForm goes to the input control, which keeps the
-  // window open. The Enter is still sent first, and what it does is recorded (enterKeepsOpen). A window with noOk keeps the Enter as its answer.
+  // Issue #1550: OK is a click on the dialog's OK button (a mouse click) when the window table has one: the Enter of the input controls is taken by the input, and the
+  // table has no OK button for TSpeechForm and TWAVRenderForm (their buttons are drawn, and their answers are Accept and Start). The Enter is sent first, and its effect is
+  // recorded (enterKeepsOpen). A window with noOk has no OK control: its Enter is the one answer, and it must leave the window open.
   const okButton = how === 'ok' && opts.noOk !== true ? okButtonOf(mid.table, dlg.lid) : null;
   await answerKey(guest, how);
   // the window is read until it is gone, up to 10 s: the answer takes effect later than a fixed wait (the Plugin list closes 1.7 to 5 s after its key, Issue #1550)
   let gone = await waitGone(guest, lids, FIRST_WAIT_MS);
   let pressed = 1;
   let focus = null;
-  let enterKeepsOpen = null;
   let okClicked = false;
+  const enterKeepsOpen = how === 'ok' ? !gone : null;
   if (okButton !== null) {
-    enterKeepsOpen = !gone;
     if (!gone) {
       const t = await windowTable(guest);
       const btn = okButtonOf(t, dlg.lid);
@@ -231,7 +231,7 @@ export async function dialogAnswer(ctx, names, how, opts = {}) {
       }
       gone = await waitGone(guest, lids, ANSWER_WAIT_MS);
     }
-  } else if (!gone) {
+  } else if (!gone && opts.noOk !== true) {
     // Issue #1550 (a measured order, not a checked cause): the key that reached a control of the dialog (its focus inside the dialog, not the dialog itself) left the window open once,
     // and the same key sent again closes it. The focus is the one the trace gives for the key down; with no key-down line (the trace is capped per engine run, or no key
     // reached a window) it is unknown, and the key is sent again: a window that is still there after 1.5 s has not answered, and the Plugin list's second Escape is harmless
@@ -249,14 +249,14 @@ export async function dialogAnswer(ctx, names, how, opts = {}) {
   const state = await engineState(guest);
   notes.push(`dialog ${winName(dlg)} ${gone ? 'is gone' : 'is still there'} after ${how}`);
   if (pressed === 2) notes.push(`the answer was sent a second time: the window was still there after the first key, whose focus was ${focus === null ? 'not in the trace' : `lid ${focus}`}`);
-  if (how === 'ok' && okButton !== null) {
-    notes.push(enterKeepsOpen ? `OK (Enter) left ${winName(dlg)} open: its input control took the key (Issue #1550)` : `OK (Enter) closed ${winName(dlg)}`);
-    if (okClicked) notes.push(`then the OK button (lid ${okButton.lid}, class ${okButton.cls}) was clicked`);
-  }
+  if (enterKeepsOpen !== null) notes.push(enterKeepsOpen ? `OK (Enter) left ${winName(dlg)} open: its input control took the key (Issue #1550)` : `OK (Enter) closed ${winName(dlg)}`);
+  if (okClicked) notes.push(`then the OK button (lid ${okButton.lid}, class ${okButton.cls}) was clicked`);
   const stays = how === 'ok' && opts.noOk === true;
   if (stays) notes.push(`${winName(dlg)} has no OK control: the answer OK (Enter) must leave it open`);
   if (left.length) notes.push(`still open after the answer: ${left.map(winName).join(', ')}`);
-  const results = { id, dialogs: obs.dialogs.map(winName), answer: how, gone, pressed, focus, trace, enterKeepsOpen, okClicked, okLid: okButton?.lid ?? null };
+  // the dialog's child windows as the table has them (Issue #1550: a window of the table with the text OK is the OK button; the drawn buttons are not in the table)
+  const controls = subtree(mid.table, dlg.lid).slice(0, 40).map((c) => ({ lid: c.lid, cls: c.cls, text: c.text, vis: c.vis, w: c.w, h: c.h }));
+  const results = { id, dialogs: obs.dialogs.map(winName), answer: how, gone, pressed, focus, trace, enterKeepsOpen, okClicked, okLid: okButton?.lid ?? null, controls };
   return { ok: (stays ? !gone : gone) && state === 'engine-idle', engineState: state, notes, results };
 }
 
@@ -272,10 +272,10 @@ async function logLength(guest) {
 
 /**
  * the engine's trace lines (window-API, window procedure messages, input) since the log mark `from`, without the noise (Issue #1550). Past LOG_KEEP the log keeps its
- * last lines and its length stops growing, so the mark is then read as the last 4000 lines (the earlier counting read no line there: a trace of 0 lines).
+ * last lines and its length stops growing, so the mark is then read as the last 20000 lines (a read of the last 4000 gave 0 lines once the log was full).
  */
 async function traceSince(guest, from) {
-  const start = from >= LOG_KEEP ? -4000 : from;
+  const start = from >= LOG_KEEP ? -20000 : from;
   const lines = await guest.ev(`window.__app.engineLog().slice(${Number(start)}).filter((l) => /(window-api|wndproc|input|input-state): /.test(String(l)))`).catch(() => []);
   return lines.map((l) => String(l)).filter((l) => !TRACE_NOISE.test(l));
 }
