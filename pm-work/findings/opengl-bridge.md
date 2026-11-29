@@ -139,7 +139,7 @@
 ## 段の状態(3 回目の試行。PM の決定による範囲)
 
 - ① 済: この表と設計の選択。
-- ② 済: `lift/runtime/fle_opengl.c`・`.h`、試験 `lift/crates/fe-lift/tests/opengl_bridge.rs`、`lift/harness/seeds/ship6-imports.txt` の 13 行(gdi32 の 3 関数、opengl32 の 10 関数)、`wall_ia2.rs` の順序の試験の直し、`engine.txt` の plan(rt 92・total 165)。試験は、`fle_opengl.c` を外すと red(`clang failed`)、入れると green。
+- ② 済: `lift/runtime/fle_opengl.c`・`.h`、試験 `lift/crates/fe-lift/tests/opengl_bridge.rs`、`lift/harness/seeds/ship6-imports.txt` の 12 行(gdi32 の 3 関数、opengl32 の 9 関数)、`wall_ia2.rs` の順序の試験の直し、`engine.txt` の plan(rt 92・total 165)。試験は、`fle_opengl.c` を外すと red(`clang failed`)、入れると green。
 - ③ 外した: FLEX の行(`lift/plugins/flex/plugin.tsv`・`ci/extract-dlls.tsv` の補助 2 行・`inputs/plugin-image-sizes.tsv` の 2 行・`FIRST_WAVE` の FLEX・`plugins.rs` の件数と試験)。差分は `pm-work/findings/flex-rows-1554.md` に残した。この Issue の build には FLEX が入らない。
 - 受け入れ: 式の全項目が通った(上の「受け入れの連鎖」)。
 
