@@ -357,9 +357,9 @@ fn the_rows_are_in_the_table_and_declared_in_the_header() {
 
 #[test]
 fn the_constants_are_the_decided_ones() {
-    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_HANDLE_BASE"), 0x7FEA_0000);
-    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_REGION_SIZE"), 0x10_0000);
-    assert_eq!(H, 0x7FEA_0000 + 4);
+    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_HANDLE_BASE"), 0x7FFB_0000);
+    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_REGION_SIZE"), 0x1_0000);
+    assert_eq!(H, 0x7FFB_0000 + 4);
     // Learn: sizeof(MONITORINFO) = DWORD + 2 RECT + DWORD = 4 + 16 + 16 + 4 = 40; MONITORINFOEXW adds WCHAR szDevice[CCHDEVICENAME = 32] = 64 bytes
     assert_eq!(def_const("fle_monitor.h", "FLE_MONITORINFO_SIZE"), 4 + 16 + 16 + 4);
     assert_eq!(def_const("fle_monitor.h", "FLE_MONITORINFOEXW_SIZE"), 4 + 16 + 16 + 4 + 2 * 32);

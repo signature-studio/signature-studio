@@ -24,9 +24,9 @@ const HOOK_EXISTING: &str = "lift/harness/hooks/fruity-delphi-effect-hook-points
 const XMOD_DIR: &str = "lift/out-app/xmod";
 const N0_ARGS: &str = "lift/harness/hyb/n0.args";
 const ALIGN: u64 = 0x1_0000;
-/// The end of the image area (Issue #1379): Balance's base 0xC1D0000 + 750 MiB, which holds Balance, Filter (Issue #1370) and the 160 second-wave images (748,158,976 B of
-/// SizeOfImage, with 5% to spare). Must be the -sGLOBAL_BASE of link.rsp (the test the_global_base_is_the_one_of_the_link).
-const GLOBAL_BASE: u64 = 0x3AFD_0000;
+/// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): Balance's base 0xC1D0000 up to 0x48000000 (1,207,959,552 B), which holds the
+/// 165 images of the plugins with room for the external DLLs of Issue #1573 (the findings image-area-b1.md). Must be the -sGLOBAL_BASE of link.rsp (the test the_global_base_is_the_one_of_the_link).
+const GLOBAL_BASE: u64 = 0x4800_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
 const LIMITS: [(&str, &str); 3] = [("lift/runtime/fle_realmod.c", "#define RM_MAX "), ("lift/runtime/fle_cursor.c", "#define SHARED_MODULE_REALMODS "), ("lift/harness/two/main_two.c", "MAIN_REAL_MAX = ")];
@@ -1228,6 +1228,18 @@ mod tests {
     fn the_global_base_is_the_one_of_the_link() {
         let link = include_str!("../../../harness/web/link.rsp");
         assert!(link.lines().any(|l| l == format!("-sGLOBAL_BASE={GLOBAL_BASE}")), "link.rsp must have -sGLOBAL_BASE={GLOBAL_BASE}");
+        assert!(link.lines().any(|l| l == format!("-sINITIAL_MEMORY={}", GLOBAL_BASE + 384 * 1024 * 1024)), "link.rsp must have -sINITIAL_MEMORY = GLOBAL_BASE + 384 MiB");
+    }
+
+    /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays; the unwinder's IMG_MAX is the exe
+    /// and the 512 modules). The VirtualQuery table (VQ_MAX_IMAGES) is checked by plugin_table_capacity.rs.
+    #[test]
+    fn the_row_limits_are_512_and_the_unwinder_holds_one_image_more() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+        for (path, needle) in LIMITS {
+            assert_eq!(limit_of(&format!("{root}/{path}"), needle).unwrap(), 512, "{path}");
+        }
+        assert_eq!(limit_of(&format!("{root}/lift/runtime/fle_seh.c"), "#define IMG_MAX ").unwrap(), 513);
     }
 
     /// Issue #1559: the linear memory above GLOBAL_BASE after the welcome flows A to D is 1,778,057,216 B on the runner (1,773,600,768 B at the first idle), so
