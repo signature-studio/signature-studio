@@ -74,16 +74,31 @@
 - 受け入れの条件(案): (a) 目標の全件(後回しの VFX 系を除く)について、inventory の各 DLL に、ci/extract-dlls.tsv の行(SHA-256 つき)と、lift 対象の表の行と、hook 点が在る。(b) 全件が lift・compile・link を通る。(c) 全件が起動確認で通る(state が engine-idle、standIn が false、error が null)。(d) 各種類で 1 件以上が UI から選べる(C-6 の後)。(e) 後回しの VFX 系は、名前の一覧と理由(OpenGL)が計画に在る。(f) 各プラグインの wasm が、起動後のバックグラウンド取得で届き、起動(P1)を遅らせない。
 - 最初の 1 件(配信の方針の試行): 3 件の Fruity(Balance・Filter・Delay 2)のうち、Fruity Balance を案として始める。大きさは未確認。survey-c4 が測って、3 件のうち最も小さい物に替えてよい。lift/harness/hyb/lists/ には Fruity の lowered の一覧が無いので、最初の 1 件は、直接 wasm 化の一覧を作るところから始まる(推定)。
 
-### C-5 外部プラグイン(Serum 2・OTT など)
+### C-5 外部プラグイン(Serum 2・OTT・Vital)
 
-- 現状(コードから):
-  - 入力は ci/artifacts.lock の 3 件(Serum 2・OTT・Vital。R2 の artifact バケット。6〜8 行)。作業ジョブに、このバケットの鍵は無い(.github/workflows/agent.yml の R2_ARTIFACT_* は extract ジョブにだけある。取るのは FL のインストーラだけ)。
-  - 製品の画面からは、プラグインの仕組みを呼んでいない(app/src/plugins は、テストからだけ使われる)。OTT の harness の source と build は、リポジトリに無い(app/src/plugins/ott-host.ts:1〜3 と app/test/unit/plugins-ott.test.ts:2 が指す lift/harness/vst と lift/harness/web/mt1/plugin-worker/build.sh)。
-  - VST3 の link(lift/harness/two/wrp1_vst3.c)は、リンクされたときだけ働く。注釈には「opt-in」とある(lift/runtime/fle_modules.h:82、lift/runtime/fle_ole.c:171)。台帳 L-002 により、既定で有効にする。Serum 2 の native の harness は lift/harness/vst3a/main_vst3a.c にある。
-- 配信の方針(L-035): 外部プラグインも、1 プラグイン 1 wasm で、起動後にバックグラウンドで取る。配るのは、ビルドで lift した wasm と必要な data であり、インストーラ(R2 の artifact)は配らない(推定。survey-c5 で確かめる)。OTT の先例は app/src/plugins/ott-host.ts(1 インスタンス 1 Worker)。
-- 実測が要ること: 入力が無いことの確認と、読み(survey-c5-external-plugins)。入力が無いので、実測は行わない。
-- 前提: 作業ジョブが入力を取る経路を、監査・受付が決める。C-2 の音声の経路が決まってから、プラグインの処理を入れる。
-- 受け入れの条件(案): Serum 2 と OTT が、既定で(オプトイン無しで)読み込まれ、1 ブロックの音声を処理する(実測)。P3 の実測で underrun が 0(n=3)。
+- 依頼者の言葉の要点(2026-11-29 の是正): 作成済みの Serum 2・Vital のチャンネルを押すと、Sampler の UI しか出ない。Plugin database にも Serum 2・Vital の名前が無い。ここ数日この 2 つに何をしていたのかを問われた。
+- 現状(2026-11-29 に確かめた。実測と記録):
+  - 単体の VST3 ホストの wasm(別の Worker)は、Serum 2(#1336)・OTT(#1337)・Vital(#1338)の 1 ブロック(4,096 フレーム)を処理し、非無音の出力を返すところまで実測した(pm-work/findings/serum2-1336.md・c5-ott-1337.md・vital-read-1338.md)。子の Issue は、これで閉じた。
+  - その wasm は FL のゲストに届いていない。app/src/plugins/ の外からの import は 0 件(grep)。Channel Rack と Plugin database からは使えない。
+  - 未接続の内容(c5-ott-1337.md の 4): OTT が guest の VFS に無い(seed の表に VST3 の行が無い)・実モジュールの表(lift/harness/b2d2/modules.tsv)に無い・PE(.vst3)の配信が無い・ブラウザの WorkerHandle が無い・guest の COM 呼び出しの代理が無い。
+  - Plugin database に、外部の項目を作っていない。項目は内蔵の 15 件だけ(lift/crates/fe-build/src/plugins.rs の plugin_db_rows。pm-work/findings/plugin-database-rows.md)。E2E の external-ott・external-serum-2・external-vital は expectFail '#1324' のまま。これを直す Issue は、これまで無かった。
+  - Sampler の UI が出る理由: 記録が無い。推定: FL から VST3 が見えず、代替の表示になった(未検証)。
+  - 入力は作業ジョブまで届く(旧記述の訂正): 外部のインストーラは、extract ジョブが R2 から取ってキャッシュに置く。作業ジョブは同じキャッシュから lift/out-app/external に置き、照合する(.github/workflows/agent.yml の 219〜263 行・588〜611 行。spec/workflow.test.sh の (k) が検査する)。e2e.yml は fe-build external を実行する(49 行)。
+  - 製品のプラグインの処理は、最後に 2026-11-25 に変わった(#1338 の載せ直し)。
+- 設計の論点(未決。次の測定で決める):
+  - 案 A: プラグインを別の Worker のホストで動かし、guest の COM 呼び出しを代理する。プラグイン自身の窓を、FL の窓に出しにくい。
+  - 案 B: .vst3 を、内蔵のプラグインと同じ形(lift/plugins/<名前>/plugin.tsv・guest のアドレス空間の module・1 プラグイン 1 wasm の lazy)で lift し、FL の VST3 のホストの code が、LoadLibraryW → GetPluginFactory → COM を guest の中で実行する。プラグインの窓は、guest の GDI で描かれる。
+  - AVX: cpuid は AVX 無し・OSXSAVE 無しを答える(lift/runtime/fle_cpuid.c)。VEX 系の命令は、リフタが扱わない(vital-read-1338.md に "mnemonic outside minimal set" の行が 228 件)。プラグインが SSE の経路を選ぶかは未確認。
+  - 次の測定: FL の走査(Plugin Manager の Find installed plugins)で、止まる所と欠けている物を表にする。
+- 完了の条件(実測。E2E と画像で確かめる。5 つ全て):
+  1. Plugin database の Installed\Effects か Installed\Generators に、Serum 2・OTT・Vital の名前が出る。
+  2. Channel Rack で作ったチャンネルを押すと、プラグイン自身の窓が出る(Sampler の UI でない)。
+  3. 1 ブロックでなく、再生で音が出る(非無音の区間を測る)。
+  4. P3 の underrun が 0(所定のプロジェクト、Song Mode、n=3。C-2 の後に測る)。
+  5. 各 DPR(1 と 2 など)で、プラグインの窓の描画が荒れない(画像で確かめる)。
+- 配信の方針(L-035): 1 プラグイン 1 wasm で、起動後に取る。PE と wasm は、起動前の取得に入れない。
+- 前提: 外部のインストーラは作業ジョブに届く(上の現状)。P3 の確認は、C-2 の後に行う。
+- 受け入れの条件: 上の 5 つ。
 
 ### C-6 トップバーのコンテキストメニュー
 
