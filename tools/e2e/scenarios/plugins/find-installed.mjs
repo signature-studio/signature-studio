@@ -18,7 +18,8 @@ const FIND_AT = { dx: 156, dy: 49 };
 export default defineScenario({
   id: 'plugins/find-installed',
   covers: [],
-  expectFail: null,
+  expectFail: '#1569',
+  expectStop: '#1569',
   async run({ guest }) {
     await openMenu(guest, 'Options');
     await guest.escape();
