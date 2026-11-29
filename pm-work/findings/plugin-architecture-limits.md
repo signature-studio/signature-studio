@@ -111,6 +111,7 @@ engine-wasm-baseline: 201233791
 ### 1.7 #1574 の測定と判断(HEAD `05fed8b0`。runner の値)
 
 - 変更の前の基準: `engine-wasm-baseline: 201233791`(`lift/out-app/bundle/raw/fl-Oz/manifest.json` の `engine.wasm.size`。`fe-build engine` 2,831.6 秒、`fe-build bundle` 約 31 分。hybrid の出力の `201233791 bytes` と一致) [実測]。
+- 受け入れの式を同じ木で走らせた(HEAD `05fed8b0` の木。製品の変更は無い。所見の変更のみ)。起動確認: elapsedMs 14,372(上限 20,000)。流れ A〜D: preBootBytes 348,360,329 B(4 本とも同じ。上限 `startup-cap-bytes` 370,000,000)。plugin-run(Fruity Balance・Fruity Filter・Sytrus): 3 行とも instantiated・processed が true、error・engineStop が null。`npm test`: 1498 件通過。`scan.sh`: 0 件 [実測]。
 - この木の C 化の部分: C 化の単位を持つ DLL は 33 本、単位 135、C 化の関数 4,671、obj 20,595,534 B、engine 内 5,465,153 B(wasm-opt の前。`link.map` の関数の行の和)。`link.map` の CODE 節は 177,255,326 B で、engine 内の C 部分はその約 3.1% [実測]。
 - 寄与の大きい順(engine 内): Sytrus 271,632 B・Fruity Love Philter 257,428 B・plugin-manager 255,527 B [実測]。1.4 節の 18 本の木では Sytrus・plugin-manager・lameenc だった。Fruity Love Philter は、この木で増えた行。
 - A1 で切り出せる量の見積もり: 5,465,153 B × 0.78(wasm-opt の縮み。1.4 の推定)≈ 4.3 MB。engine.wasm の約 2% [推定]。
