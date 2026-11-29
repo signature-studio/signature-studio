@@ -368,7 +368,7 @@ fn the_handle_regions_are_decided_below_2_gib_and_apart_from_the_other_tables() 
     let base = def_const("fle_loadimage.h", "FLE_LI_MODULE_HANDLE_BASE");
     let size = def_const("fle_loadimage.h", "FLE_LI_REGION_SIZE");
     assert_eq!(base, 0x7FDA_0000);
-    assert_eq!(size, 0x10_0000);
+    assert_eq!(size, 0x21_0000, "512 real modules: 0x1000 per module and the lifted DLL's slot (Issue #1573)");
     assert!(base + size <= 0x8000_0000, "Learn 'Interprocess communication': below 2^31 so truncation and sign extension agree");
     assert!(mod_handle(32762) > base && mod_handle(32767) < base + size);
     let (sb, ss) = (def_const("fle_cursor.h", "FLE_CURSOR_HANDLE_BASE"), def_const("fle_cursor.h", "FLE_CURSOR_REGION_SIZE"));
