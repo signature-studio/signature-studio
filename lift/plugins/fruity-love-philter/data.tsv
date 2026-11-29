@@ -1,0 +1,25 @@
+# Fruity Love Philter の Data(Issue #1478 の宣言の形)。guest・installer: inputs/fl-installer-files.tsv の行と同じ綴り。sha256 と size は、その行の値。23 ファイル・4,728 B。
+guest	installer	sha256	size
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Default.dat	Plugins\Fruity\Effects\Fruity Love Philter\Data\Default.dat	3e4124f9c5892c74d150718554138a998d1d870cf90cde73e9f413b469ac5159	1376
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Beat grid.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Beat grid.fnv	c8451b2cfa801220b8a89efab01818ca83c56f69748ce1233853c82fe8d043bd	192
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pattern 1.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pattern 1.fnv	2167456cc2ed3fb49ec70d05ac5e4501a48d6c8d58e32f75bb42c436caf569d0	160
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pattern 2.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pattern 2.fnv	74e8d98287b0fc3ce52ac0ecbf2c0ad9590903fdcb2070780393139753c19151	176
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pattern 3.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pattern 3.fnv	10b090c1bdf50c35026dd0ff1570f70418475e70e2bda77e94b18f29ba37841e	256
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pulse.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Pulse.fnv	931bb254aa8f32ab1f69ff684a5adf3acd0a0ef332aa0a92313e63268ea880db	160
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Step grid.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Step grid.fnv	13534c87dba01b61a7ac7071e7568b3c27afca75f443f59c470dcc4b806a289e	576
+Plugins\Fruity\Effects\Fruity Love Philter\Data\LFO\1 bar triangle.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\LFO\1 bar triangle.fnv	ea155f3885fac1403848690108df21c14003625e12db9c6d34c7d52eda78eec7	64
+Plugins\Fruity\Effects\Fruity Love Philter\Data\LFO\Default.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\LFO\Default.fnv	b54a23d371cbb62ca02c0c8e6298864f7403a24cfc8745f2f9d49f5c9bd4555d	96
+Plugins\Fruity\Effects\Fruity Love Philter\Data\LFO\Immediate.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\LFO\Immediate.fnv	123f1d39620a91db456b76bf1b0d91d9c6302fcdb343786ff73d96bbe870d6ee	84
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - asymmetry.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - asymmetry.fnv	0f5018572e28dc4c957487709262a13220965c43613906a8267c6c914ea91c29	104
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - default.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - default.fnv	e1bfe87814e9aca427d33d8cd9355dd3703298077e73db610d380d37f6b0d98f	104
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - flat.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - flat.fnv	690959bfcbe079ce51bb37e24127de0bd3590f732bac464c86cfe6ce5d67ca38	80
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - small knee.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Env filter - small knee.fnv	6f303fb90f008d80d1359199fbd208433513b6b2614e99c938e96d99038404fb	128
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Flat (centered).fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Flat (centered).fnv	5b060f5b2acd30569f243d518b71e57f5b6ccbfdd24aaa9547260894ee9e286e	56
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Flat (top).fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Flat (top).fnv	8591c8de3ad378536e241de4d70319f31f1eddd49e1ba8b65db33141b5fab0a4	56
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Modulation - increasing.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Modulation - increasing.fnv	8a92843b8a9602ee1ba61226f892ca2edc1ddda361e64a9e4b4be7d4e167b05a	56
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - default.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - default.fnv	ba76b2f459bdcfa173dfa5dd3190e255e445170a980425552270af643392f62d	56
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - degrade.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - degrade.fnv	8c38d15a25e8a379470e2615902eb122e30c1be473e62dbf1f0842fb8cc7c8f8	304
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - fuzz.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - fuzz.fnv	2aa953cf48d1f8def61954d5dcd2d19d0d72645a6c29a91f08d1d9adf9de3143	428
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - harsh.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - harsh.fnv	949ed3110c04297f759942e8657cee41908f376d73abf3ac02658564831115be	68
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - limiter.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - limiter.fnv	b84abf652cd3e073010148f34c4b2f96a9c09329238f81a03ebd7fd309f243f9	68
+Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - soft sat.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Maps\Waveshaper - soft sat.fnv	c627bb5b4fc46a560918ac2968e0d0a5636b50d94b82a18e80e23395d23fc5cb	80

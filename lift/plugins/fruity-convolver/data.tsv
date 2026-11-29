@@ -1,0 +1,28 @@
+# Fruity Convolver の Data(Issue #1478 の書式)。guest: 取り出しと seed の綴り(インストール先の下の相対のパス)。installer: inputs/fl-installer-files.tsv の行と同じ綴り。sha256 と size は、その行の値。
+guest	installer	sha256	size
+Plugins\Fruity\Effects\Fruity Convolver\Data\Artwork\EQ.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Artwork\EQ.bmp	70cf4f36888b5e5d337cb8695b166c9fa3c68f7ef7bcf71bf3929c54f21f1b97	1592
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - alt.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - alt.fnv	5840b4347a0fdbc0dfe37d2fc372a2d181ea00b1fed6c9073268b729ca225030	152
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - default.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - default.fnv	2bfc38a31bb561b9ad8e499fb3450794bf4d23738ab58bcf67e870ec72b19d6f	104
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - flat.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - flat.fnv	690959bfcbe079ce51bb37e24127de0bd3590f732bac464c86cfe6ce5d67ca38	80
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - narrow.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - narrow.fnv	cd6b4172de298cb3019abd62cd9c0e597164ac3d10588d2900decf64842e8154	152
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - pulse.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - pulse.fnv	222d39ad5b10e61ab9329d61a1d7bea9601ef22e3c62842510d7396dda177247	104
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - triangle.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - triangle.fnv	e1bfe87814e9aca427d33d8cd9355dd3703298077e73db610d380d37f6b0d98f	104
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Denoiser - default.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Denoiser - default.fnv	9ac9185524347a921fc17514f081534a43b0251c542df33f44d23c4cacb5ea37	80
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - asymmetry.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - asymmetry.fnv	0f5018572e28dc4c957487709262a13220965c43613906a8267c6c914ea91c29	104
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - default.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - default.fnv	e1bfe87814e9aca427d33d8cd9355dd3703298077e73db610d380d37f6b0d98f	104
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - flat.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - flat.fnv	690959bfcbe079ce51bb37e24127de0bd3590f732bac464c86cfe6ce5d67ca38	80
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - small knee.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Env filter - small knee.fnv	6f303fb90f008d80d1359199fbd208433513b6b2614e99c938e96d99038404fb	128
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - 15Hz - 18kHz cut.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - 15Hz - 18kHz cut.fnv	669886cb3280f0ed916b04234bd47ab7bb0a1ad09101fdadd06ea2e23a0f1bd0	176
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - 40Hz cut.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - 40Hz cut.fnv	ff6b90f7159223f999f901e3aa43f78e1cfae1f8cbfecc9171cbf278bf33bef1	128
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - default.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - default.fnv	9ac9185524347a921fc17514f081534a43b0251c542df33f44d23c4cacb5ea37	80
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - key points.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\EQ - key points.fnv	9bf9f4b04f24f2b0871a4a90979b5fcffbf2efd794d4bbe2d87567552eba9352	560
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Impulse EQ - default.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Impulse EQ - default.fnv	4a4c2a6080d33fd4a4351c5152ecbc19688e1ee2592afd4ad912f1e4d310e978	80
+Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Spectral mask - default.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Spectral mask - default.fnv	f8b7c7485e602bc88694e0ce37dc5acd94b1f96e27427266bce9a389358e5d11	80
+Plugins\Fruity\Effects\Fruity Convolver\Data\MIDI\GM Drums.txt	Plugins\Fruity\Effects\Fruity Convolver\Data\MIDI\GM Drums.txt	de995b75cee75555b6aa533c4e446d6a9faa5e3d2a6f2acadfc1981c03edc9cb	780
+Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\12dB steps.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\12dB steps.bmp	dac146bd00b7b1d6a4ecc14e5b4f0b5a46e9187142f46cabbf3256189d471e0c	1556
+Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Charcoal.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Charcoal.bmp	ec6c76e608869a5f0937cbfb75ea124fb2fca3dcc8a83fef0484ed0c5220d4b1	1592
+Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Deeper furnace.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Deeper furnace.bmp	041732bd0eb10d8768e5ab7447d1ab52032dd9a960e7620dcef7492856298aaf	1592
+Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Furnace.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Furnace.bmp	7d94276e95bb2e8ea793e78e5352929a95f7a0cf2ff06f8b50758cc73c10217e	1592
+Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Glacier.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Glacier.bmp	c0c98c52c40055e4084af1e15738d6acfefa69f0db7a54a2136907cbd19db168	1592
+Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Temperature.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\Temperature.bmp	418e6f8d1ee03ae2207f87f26cf51ae24933a8896aea82c9dd0e7374bf2c9d39	1592
+Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\The Matrix.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Spectrum gradients\The Matrix.bmp	92085959326de7f2d310b9ff7188e9b621b9b6e43d2f885cae38eb62ca31a09a	1592

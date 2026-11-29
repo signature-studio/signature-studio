@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-7-band-eq.fruity_7_band_eq_x64.dll	Plugins\Fruity\Effects\Fruity 7 Band EQ\Fruity 7 Band EQ_x64.dll	本体	1ed4ae61475c149a2cebc4e9ceea12d319338b263a2e7c3cbf1dd5b6a099b8dd	3670528	rva:0x17bc0,0x31d70,0x31d90	--pdata	-
