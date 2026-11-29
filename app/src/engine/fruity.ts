@@ -38,6 +38,8 @@ export interface FruityModuleOpts {
   /** decision 0280 (lift/harness/web/fruity/fle_idle_lib.js): the scheduler reads the page's input ring itself; the Worker stages the records into `ptr` (8 words each, at most `max`) and returns the count; fleInputDone(ptr, n) is told what the runtime did with them */
   fleInputPoll?: (ptr: number, max: number) => number;
   fleInputDone?: (ptr: number, n: number) => void;
+  /** Issue #1578 (lift/harness/web/fruity/fle_idle_lib.js): a slice end of the engine inside a callback offers the desk's compose; nothing is read from the ring */
+  fleDeskPoll?: () => void;
   /** Issue #1383 (lift/harness/web/fruity/fle_idle_lib.js): the saved records of the registry's HKCU tree, replayed before the guest runs; and the change of one record, which the page keeps */
   fleRegSaved?: () => Uint8Array | null;
   fleRegPut?: (record: Uint8Array) => void;
@@ -82,6 +84,8 @@ export interface FruityHost {
   /** decision 0280: see FruityModuleOpts.fleInputPoll / fleInputDone; absent = the input is taken at the idle only */
   inputPoll?(ptr: number, max: number): number;
   inputDone?(ptr: number, n: number): void;
+  /** Issue #1578: a slice end of the engine inside a callback offers the desk's compose (see FruityModuleOpts.fleDeskPoll) */
+  deskPoll?(): void;
   /** Issue #1383: the page's keeping of the registry's HKCU tree (regstore.ts): the saved records (null: none), and the change of one record; absent = nothing is kept */
   regSaved?(): Uint8Array | null;
   regPut?(record: Uint8Array): void;
@@ -148,6 +152,7 @@ export class FruityEngine {
       fleThreadFailed: (idx, _e, msg) => host.stderr(`[js] ${msg} (guest thread ${idx})`),
       fleXmodLoad: (ptr: number) => xmod.loadAt(ptr),
       ...(host.inputPoll ? { fleInputPoll: (ptr: number, max: number) => host.inputPoll?.(ptr, max) ?? 0, fleInputDone: (ptr: number, n: number) => host.inputDone?.(ptr, n) } : {}),
+      ...(host.deskPoll ? { fleDeskPoll: () => host.deskPoll?.() } : {}),
       ...(host.regSaved ? { fleRegSaved: () => host.regSaved?.() ?? null } : {}),
       ...(host.regPut ? { fleRegPut: (record: Uint8Array) => host.regPut?.(record) } : {}),
       ...(host.fileDlg ? { fleFileDlg: (id: number, request: unknown) => host.fileDlg?.(id, request), fleFileDlgProgress: (id: number, done: number, total: number) => host.fileDlgProgress?.(id, done, total) } : {}),
