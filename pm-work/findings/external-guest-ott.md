@@ -46,11 +46,11 @@ FL が見たパスと要求。ログは `missing-path`・`enum-dir`・`image-rea
 - (c) `GetPluginFactory` まで進むか: **確認できない**(停止が先)。
 - (d) cpuid・xgetbv・VEX 系: 実行時には**未到達**(確認できない)。静的: `lift/runtime/fle_cpuid.c` は leaf 1 の ECX を 0 とし、SSE3・AVX・OSXSAVE を返さない。xgetbv は名前つきの停止(`lift/crates/fe-lift/src/cpuid.rs` 22 行、`fle_xgetbv_stop`)。素の lift で OTT の mnemonic 外が 87 行(`pm-work/findings/c5-ott-1337.md` の 3)。
 
-止まった所の位置: 走査の結果を出す前の、窓のメッセージ。`lift/runtime/fle_win.c` 2407 行の `fle_stop("the message is for a window that another thread owns: the page gives no behaviour")`。
+止まった所の位置: 走査の結果を出す前の、窓のメッセージ。`lift/runtime/fle_win.c` 2407 行の `fle_stop("the message is for a window that another thread owns: the page gives no behaviour")`。この停止点は `pm-work/findings/runtime-stop-sites-classified.tsv` の 1138 行で「(b) 判断保留・残した」と分類済み。止め方を変えるのは設計の選択なので、この Issue では直していない(次の Issue で決める)。
 
 欠けている物(優先順):
 
-1. 走査スレッドの窓メッセージ: 別スレッドが持つ窓への `DispatchMessageW` は、いまは停止にする設計(`fle_win.c` 2407)。走査が完了しない直接の原因。直すのは実行時の挙動の変更(エンジンの作り直し約 50 分)なので、この Issue では直していない。
+1. 走査スレッドの窓メッセージ: 別スレッドが持つ窓への `DispatchMessageW` は、いまは停止にする(`fle_win.c` 2407。分類は「判断保留・残した」)。走査が完了しない直接の原因。止め方を変えると、次の停止(`LoadLibraryW` の先)が見えるはずだが、これは設計の選択と、エンジンの作り直し(数十分)を伴うので、この Issue では直していない。
 2. OTT の VST3 の置き場と PE の VFS 行: `C:\Program Files\Common Files\VST3\OTT.vst3\Contents\x86_64-win\OTT.vst3` の行(lazy の PE)。
 3. OTT の実モジュールの表(`modules.tsv` と realmod の path 表)の行(案 B で要る)。
 4. Plugin database の名前(`lift/plugins/ott/plugin.tsv` の 本体 行。`plugin_db_rows` は内蔵の 15 件だけ)。
