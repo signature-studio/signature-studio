@@ -7,28 +7,47 @@ import type { LazyFileSource } from './lazy-file.ts';
 
 type Fn = () => void;
 
-const u32 = (n: number): number[] => { const out = []; do { const b = n & 127; n >>>= 7; out.push(b | (n ? 128 : 0)); } while (n); return out; };
-const str = (s: string): number[] => { const bytes = new TextEncoder().encode(s); return [...u32(bytes.length), ...bytes]; };
-const section = (id: number, body: number[]): number[] => [id, ...u32(body.length), ...body];
+const lebSize = (v: number): number => { let k = 1; for (let x = v >>> 7; x !== 0; x >>>= 7) k++; return k; };
+const slebSize = (v: number): number => { let k = 0; for (;;) { const b = v & 127; v >>= 7; k++; if (v === 0 && !(b & 64)) return k; } };
 
 // The f_<va> imports use the C ABI: no arguments/results, guest registers in
 // shared memory. A Wasm relay keeps JS frames out of calls that may suspend.
 // Its table is filled when the plugin becomes available, after engine instantiation.
+// The module is written into one buffer (a list of numbers per name cost about a second of the start-up).
 function forwarders(names: string[]): WebAssembly.Module {
-  const bodies = names.flatMap((_, i) => {
-    const slot = u32(i);
-    if (slot[slot.length - 1]! & 64) { slot[slot.length - 1]! |= 128; slot.push(0); } // i32.const uses signed LEB
-    const body = [0, 0x41, ...slot, 0x11, 0, 0, 0x0b];
-    return [...u32(body.length), ...body];
-  });
-  return new WebAssembly.Module(new Uint8Array([
-    0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [1, 0x60, 0, 0]),
-    ...section(2, [1, ...str('env'), ...str('table'), 1, 0x70, 0, ...u32(names.length)]),
-    ...section(3, [...u32(names.length), ...names.map(() => 0)]),
-    ...section(7, [...u32(names.length), ...names.flatMap((name, i) => [...str(name), 0, ...u32(i)])]),
-    ...section(10, [...u32(names.length), ...bodies]),
-  ]));
+  const n = names.length;
+  const text = new TextEncoder().encode(names.join(''));
+  let chars = 0;
+  for (const s of names) chars += s.length;
+  if (text.length !== chars) throw new Error('xmod: an engine import name is not ASCII');
+  let exportBytes = 0, bodyBytes = 0;
+  for (let i = 0; i < n; i++) {
+    const len = names[i]!.length;
+    exportBytes += lebSize(len) + len + 1 + lebSize(i);
+    const body = 6 + slebSize(i);
+    bodyBytes += lebSize(body) + body;
+  }
+  const sec = (content: number): number => 1 + lebSize(content) + content;
+  const importC = 14 + lebSize(n), funcC = lebSize(n) + n, exportC = lebSize(n) + exportBytes, codeC = lebSize(n) + bodyBytes;
+  const size = 8 + 6 + sec(importC) + sec(funcC) + sec(exportC) + sec(codeC);
+  const b = new Uint8Array(size);
+  let p = 0;
+  const byte = (x: number): void => { b[p++] = x; };
+  const u32 = (x: number): void => { do { const v = x & 127; x >>>= 7; byte(v | (x ? 128 : 0)); } while (x); };
+  const sleb = (x: number): void => { for (;;) { const v = x & 127; x >>= 7; if (x === 0 && !(v & 64)) return byte(v); byte(v | 128); } };
+  const str = (s: string): void => { u32(s.length); for (let j = 0; j < s.length; j++) byte(s.charCodeAt(j)); };
+  const section = (id: number, content: number): void => { byte(id); u32(content); };
+  [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0].forEach(byte);
+  section(1, 4); byte(1); byte(0x60); byte(0); byte(0);                       // one type: no parameters, no results
+  section(2, importC); u32(1); str('env'); str('table'); byte(1); byte(0x70); byte(0); u32(n);   // env.table: funcref, at least n
+  section(3, funcC); u32(n); for (let i = 0; i < n; i++) byte(0);
+  section(7, exportC); u32(n);
+  let at = 0;
+  for (let i = 0; i < n; i++) { const len = names[i]!.length; u32(len); for (let j = 0; j < len; j++) byte(text[at++]!); byte(0); u32(i); }
+  section(10, codeC); u32(n);
+  for (let i = 0; i < n; i++) { u32(6 + slebSize(i)); byte(0); byte(0x41); sleb(i); byte(0x11); byte(0); byte(0); byte(0x0b); }
+  if (p !== size) throw new Error('xmod: the forwarders module is not the size its sections say');
+  return new WebAssembly.Module(b);
 }
 
 export class XmodLoader {
@@ -95,5 +114,6 @@ export class XmodLoader {
 export function installXmod(imports: WebAssembly.Imports, module: WebAssembly.Module, loader: XmodLoader): void {
   const env = (imports.env ??= {}) as Record<string, unknown>;
   const names = [...new Set(WebAssembly.Module.imports(module).filter((i) => i.module === 'env' && i.kind === 'function' && i.name.startsWith('f_')).map((i) => i.name))];
-  if (names.length) Object.assign(env, loader.bind(names));
+  // the forwarders are the prototype of env, not copies of its properties (405,737 copies took about a third of a second); the engine's imports are looked up through the prototype
+  if (names.length) Object.setPrototypeOf(env, loader.bind(names));
 }

@@ -292,4 +292,22 @@ sed "s/== 'success'/== 'failure'/" "$FULL" > "$FD/e2e-full.yml"; ok "deploy-lint
 { cat "$FULL"; echo "# $(printf 'x%.0s' $(seq 1 81))"; } > "$FD/e2e-full.yml"; ok "deploy-lint: e2e-full.yml の 81 字の行は見つかる" "$(rc bash "$g/deploy-lint.sh" "$FD/e2e-full.yml")" 1
 { cat "$FULL"; echo "      - run: bash ci/x.sh"; } > "$FD/e2e-full.yml"; ok "deploy-lint: e2e-full.yml のシェルスクリプトの実行は見つかる" "$(rc bash "$g/deploy-lint.sh" "$FD/e2e-full.yml")" 1
 { cat "$FULL"; echo "on: workflow_dispatch"; } > "$FD/e2e-full.yml"; ok "deploy-lint: e2e-full.yml の workflow_dispatch は見つかる" "$(rc bash "$g/deploy-lint.sh" "$FD/e2e-full.yml")" 1
+# ci/artifacts.lock の 4 列目(ETag)は、R2 の object の md5(32 桁の 16 進、または -N つき)で、識別子ではない(依頼者の承認)。その列の値だけを許し、他の列・他のファイル・注釈の行は今まで通り検出する
+LK=$T/lk; mkdir -p "$LK/ci"; e32=$hx; s64="$hx$hx"
+lockfile() { { printf '# 台帳の試験\n'; printf '%s\n' "$@"; } > "$LK/ci/artifacts.lock"; }
+lockfile "$(printf 'installers/Serum.exe\t1313084056\t%s\t%s\tSerum 2 2.1.5 (VST3)' "$s64" "$e32")" "$(printf 'installers/Vital.exe\t41808960\t%s\t%s-20\tVital (VST3)' "$s64" "$e32")"
+( cd "$LK" && ok "cfhex: ci/artifacts.lock の ETag の列(4 列目。32 桁の 16 進、-N つき)は通る" "$(rc bash "$g/scan.sh" ci/artifacts.lock)" 0 )
+lockfile "$(printf 'installers/Vital.exe\t41808960\t%s\t%s\tVital (VST3)' "$e32" "$e32")"
+( cd "$LK" && ok "cfhex: ci/artifacts.lock の 3 列目(SHA-256 の位置)に 32 桁の 16 進があれば、その行を検出する" "$(bash "$g/scan.sh" ci/artifacts.lock 2>/dev/null | tr "\t" " " | paste -sd, -)" "cfhex ci/artifacts.lock:2" )
+lockfile "$(printf 'installers/Vital.exe\t41808960\t%s\t%s\t%s' "$s64" "$e32" "$e32")"
+( cd "$LK" && ok "cfhex: ci/artifacts.lock の 5 列目(用途)に 32 桁の 16 進があれば、その行を検出する" "$(bash "$g/scan.sh" ci/artifacts.lock 2>/dev/null | tr "\t" " " | paste -sd, -)" "cfhex ci/artifacts.lock:2" )
+lockfile "$(printf 'installers/Vital.exe\t41808960\t%s\tETAG:%s\tVital (VST3)' "$s64" "$e32")"
+( cd "$LK" && ok "cfhex: ci/artifacts.lock の 4 列目が ETag の形でない(ETAG: を前に付けた)なら、検出する" "$(rc bash "$g/scan.sh" ci/artifacts.lock)" 1 )
+{ printf '#\tx\ty\t%s\n' "$e32"; } > "$LK/ci/artifacts.lock"
+( cd "$LK" && ok "cfhex: ci/artifacts.lock の注釈の行(#)に 32 桁の 16 進があれば、検出する" "$(rc bash "$g/scan.sh" ci/artifacts.lock)" 1 )
+lockfile "$(printf 'installers/Vital.exe\t41808960\t%s\t%s\tVital (VST3)' "$s64" "$e32")"; printf '%s\n' "$e32" > "$LK/ci/other.txt"
+( cd "$LK" && ok "cfhex: 他のファイル(ci/other.txt)の 32 桁の 16 進は、今まで通り検出する" "$(rc bash "$g/scan.sh" ci/other.txt)" 1 )
+lockfile "$(printf 'installers/Vital.exe\t41808960\t%s\t%s\tVital (VST3)' "$e32" "$e32")"
+( cd "$LK" && ok "cfhex: ETag の列以外に 32 桁の 16 進がある lock と、他のファイルを一緒に見ると、2 件を数える" "$(bash "$g/scan.sh" ci/artifacts.lock ci/other.txt 2>/dev/null | wc -l | tr -d ' ')" 2 )
+( cd "$here/.." && ok "cfhex: リポジトリの ci/artifacts.lock の実物は、ETag の列だけなので 0 件" "$(bash guard/scan.sh ci/artifacts.lock 2>/dev/null | wc -l | tr -d ' ')" 0 )
 [ -e "$T/failed" ] && fail=1; rm -rf "$T"; exit $fail

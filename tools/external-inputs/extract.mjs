@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkDir, externalEntries } from './check.mjs';
+import { checkDir, externalEntries, LIST_FILE } from './check.mjs';
 import { innoFiles } from './inno.mjs';
 import { isPe, peImports } from './pe.mjs';
 import { sevenZipList, sevenZipRead } from './sevenzip.mjs';
@@ -51,7 +51,13 @@ function main(argv) {
     process.stderr.write('usage: tools/external-inputs/extract.mjs DIR OUT [--lock FILE] [--tsv FILE]\n');
     return 64;
   }
-  const entries = externalEntries(fs.readFileSync(lock, 'utf8'));
+  let entries;
+  try {
+    entries = externalEntries(fs.readFileSync(lock, 'utf8'), fs.readFileSync(LIST_FILE, 'utf8'));
+  } catch (e) {
+    process.stderr.write(`${e.message}\n`);
+    return 1;
+  }
   const checked = checkDir(entries, dir);
   if (!checked.ok) {
     process.stdout.write(`${JSON.stringify(checked)}\n`);

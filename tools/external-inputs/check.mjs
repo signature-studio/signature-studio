@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/external-inputs/check.mjs DIR [--lock FILE] : 外部プラグインのインストーラ(ci/artifacts.lock の installers/ の下の、FL Studio 以外の 3 件)を、DIR の中の同じ名前のファイルと照合する。
+// tools/external-inputs/check.mjs DIR [--lock FILE] : 外部プラグインのインストーラ(ci/external-installers.txt の 3 件。それぞれの key が ci/artifacts.lock に在る)を、DIR の中の同じ名前のファイルと照合する。
 // 照合は、大きさを先に、続けて SHA-256 を見る。結果を JSON の 1 行で標準出力に出す: {"ok":真偽,"files":[{"used":説明,"ok":真偽,"reason":"ok|missing|size|sha256"}]}
 // ファイル名とパスは出さない(used は lock の説明の列)。終了コード: 全件が一致すれば 0、どれか違えば 1、使い方の誤りは 64。
 import crypto from 'node:crypto';
@@ -10,12 +10,16 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CHUNK = 1 << 24;
 
-export function externalEntries(lockText) {
-  return lockText.split(/\r\n|\r|\n/)
+export const LIST_FILE = path.join(ROOT, 'ci/external-installers.txt');
+
+/** the rows of the lock whose key is in the list (one key per line, lock order). A key of the list that the lock does not have is an error. */
+export function externalEntries(lockText, listText) {
+  const keys = listText.split(/\r\n|\r|\n/).filter((ln) => ln !== '');
+  const rows = lockText.split(/\r\n|\r|\n/)
     .filter((ln) => ln !== '' && !ln.startsWith('#'))
-    .map((ln) => ln.split('\t'))
-    .filter((c) => c[0].startsWith('installers/') && !path.posix.basename(c[0]).startsWith('flstudio_'))
-    .map((c) => ({ name: path.posix.basename(c[0]), size: Number(c[1]), sha256: c[2], used: c[4] }));
+    .map((ln) => ln.split('\t'));
+  if (!keys.every((k) => rows.some((c) => c[0] === k))) throw new Error('ci/external-installers.txt の key が ci/artifacts.lock に無い');
+  return rows.filter((c) => keys.includes(c[0])).map((c) => ({ name: path.posix.basename(c[0]), size: Number(c[1]), sha256: c[2], used: c[4] }));
 }
 
 function sha256File(file) {
@@ -60,7 +64,14 @@ function main(argv) {
     process.stderr.write('usage: tools/external-inputs/check.mjs DIR [--lock FILE]\n');
     return 64;
   }
-  const result = checkDir(externalEntries(fs.readFileSync(lock, 'utf8')), dir);
+  let entries;
+  try {
+    entries = externalEntries(fs.readFileSync(lock, 'utf8'), fs.readFileSync(LIST_FILE, 'utf8'));
+  } catch (e) {
+    process.stderr.write(`${e.message}\n`);
+    return 1;
+  }
+  const result = checkDir(entries, dir);
   process.stdout.write(`${JSON.stringify(result)}\n`);
   return result.ok ? 0 : 1;
 }

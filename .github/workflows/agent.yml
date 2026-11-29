@@ -10,7 +10,7 @@
 # Project の Status は、start の段が In Progress に、report の段が In Review に移す。その段だけ App の鍵を受け取り、失敗は理由を出して続ける(閉じた Issue は触らない。設計は pm-work/workflow-design.md の「17」)。
 # 起動用の実行ファイル(FL64.exe と FL64 (scaled).exe。ラベル fl-exe)も同じ作りで、取り出しは --file の完全なパスで行い、作業の段で lift/out-app/host-extra/exe に置く(commit はしない)。
 # 抽出物(FL の DLL など)は R2 のキャッシュだけに置き、公開の artifact には置かない。
-# インストーラの一覧(inventory)と外部プラグイン(plugin-external)は、そのラベルの Issue が起動したときだけ、extract の段で取り、R2 のキャッシュに置く。作業の段は、キャッシュから inputs/ と lift/out-app/external/ に置く(commit はしない)。
+# インストーラの一覧(inventory)と外部プラグイン(plugin-external)は、そのラベルの Issue が起動したときだけ、extract の段で取り、R2 のキャッシュに置く。作業の段は、キャッシュから inputs/ と lift/out-app/external/ に置く(commit はしない)。入力の調査(ci/r2-inspect.txt の物。R2 のカスタムメタデータの SHA-256 と照らす)の結果は、plugin-external のときだけ同じ作りで取り、lift/out-app/external-inspect/ に置く。
 # 言語・テーマ・テンプレート・プロジェクト(resources)と内蔵のプラグインの DLL(plugin-builtin)も同じ作りで、取り出した物は、インストール先の相対のパスの木として、作業の段で lift/out-app/host-extra/ に置く。言語等(resources)は例外で、ラベルによらず全ての作業で取り、bundle が読む lift/out-app/host/resources にも置く(seed 表の resources/ の行は、作業の途中で main を取り込むと増え、開始時の抽出の木に無いことがあるため。fe-build bundle が読むのは lift/out-app/host だけ)。一覧は ci/resources-prefixes.txt・ci/plugin-builtin-prefixes.txt(1 行 1 項目。\ で終わる行は接頭辞(その下の全ファイル)、\ で終わらない行は完全なパス。鍵の入力に入る)。
 # 実機のビーコン(ラベル perf-beacons)は、extract が R2 の perf/ から取り、run ごとの鍵(perf-beacons-<run_id>)のキャッシュで work に渡す。公開の artifact には置かない(設計は pm-work/workflow-design.md の「3」)。
 # push が 3 回とも落ちたとき、判定が落ちたとき、および時間切れで取り消されたときは、作業を差分(work.diff)で artifact に残す(取り消しの猶予の約 5 分で終わるよう、保存の段は通信をしない)。同じ Issue の次の run は、それを作業の前に取り込む(判定を通らなかった作業は commit せず、続きから行う。設計は pm-work/workflow-design.md の「4」「7」「13」)。
@@ -231,7 +231,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: ${{ runner.temp }}/external
-          key: external-${{ hashFiles('ci/artifacts.lock', 'tools/external-inputs/check.mjs') }}
+          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
 
       - name: 外部プラグインのインストーラを取り、照合する(キャッシュが無いときだけ)
         if: contains(format(',{0},', needs.select.outputs.labels), ',plugin-external,') && steps.external.outputs.cache-hit != 'true'
@@ -241,9 +241,9 @@ jobs:
         run: |
           export AWS_DEFAULT_REGION=auto AWS_EC2_METADATA_DISABLED=true AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
           mkdir -p "$RUNNER_TEMP/external"
-          awk -F'\t' '$1 ~ /^installers\// && $1 !~ /^installers\/flstudio_/ {print $1}' ci/artifacts.lock | while read -r key; do
+          while read -r key; do
             aws s3 cp "s3://fl-web-artifacts/$key" "$RUNNER_TEMP/external/$(basename "$key")" --endpoint-url "https://${CF_ACCOUNT}.r2.cloudflarestorage.com"
-          done
+          done < ci/external-installers.txt
           node tools/external-inputs/check.mjs "$RUNNER_TEMP/external"
 
       - name: 外部プラグインのインストーラをキャッシュに保存する(取ったときだけ)
@@ -260,7 +260,105 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: ${{ runner.temp }}/external
-          key: external-${{ hashFiles('ci/artifacts.lock', 'tools/external-inputs/check.mjs') }}
+          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+
+      - name: 入力の調査の結果のキャッシュ(R2)(plugin-external の作業だけ。鍵は ci/r2-inspect.txt)
+        if: contains(format(',{0},', needs.select.outputs.labels), ',plugin-external,')
+        id: inspect-cache
+        uses: runs-on/cache/restore@v5
+        env:
+          RUNS_ON_S3_BUCKET_CACHE: fl-web-cache
+          RUNS_ON_S3_BUCKET_ENDPOINT: https://${{ env.CF_ACCOUNT }}.r2.cloudflarestorage.com
+          RUNS_ON_S3_FORCE_PATH_STYLE: "true"
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+        with:
+          path: ${{ runner.temp }}/external-inspect
+          key: r2-inspect-${{ hashFiles('ci/r2-inspect.txt') }}
+
+      - name: 入力の調査(ci/artifacts.lock に無い物を R2 の一覧から選び、取り、SHA-256 をカスタムメタデータと照らす。失敗しても続ける。キャッシュが無いときだけ)
+        if: contains(format(',{0},', needs.select.outputs.labels), ',plugin-external,') && steps.inspect-cache.outputs.cache-hit != 'true'
+        id: inspect
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
+        run: |
+          set -o pipefail
+          trap 'echo "入力の調査: 途中で失敗した(上の行を見る)。キャッシュには保存せず、段は 0 で終える"; exit 0' ERR
+          if [ ! -f ci/r2-inspect.txt ]; then echo "入力の調査: ci/r2-inspect.txt が無いので、何もしない"; exit 0; fi
+          export AWS_DEFAULT_REGION=auto AWS_EC2_METADATA_DISABLED=true AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+          ep="https://${CF_ACCOUNT}.r2.cloudflarestorage.com"
+          out="$RUNNER_TEMP/external-inspect"; work="$RUNNER_TEMP/inspect-in"
+          mkdir -p "$out" "$work"
+          pat=$(sed -n 's/^include: //p' ci/r2-inspect.txt | paste -sd'|' -)
+          test -n "$pat"
+          aws s3api list-objects-v2 --bucket fl-web-artifacts --prefix installers/ --endpoint-url "$ep" --output json < /dev/null | jq -r '.Contents[]?.Key' > "$work/keys.txt"
+          cut -f1 ci/artifacts.lock | grep -v '^#' > "$work/lock-keys.txt"
+          grep -E "$pat" "$work/keys.txt" | grep -vxF -f "$work/lock-keys.txt" > "$work/targets.txt" || true
+          test -s "$work/targets.txt" || { echo "入力の調査: 一致する key が R2 の installers/ に無い(include: $pat)"; exit 0; }
+          while IFS= read -r key; do
+            name=$(basename "$key")
+            info=$(aws s3api head-object --bucket fl-web-artifacts --key "$key" --endpoint-url "$ep" --output json < /dev/null)
+            r2size=$(jq -r '.ContentLength' <<<"$info")
+            etag=$(jq -r '.ETag // ""' <<<"$info" | tr -d '"')
+            mkey=$(jq -r '(.Metadata // {}) | keys[] | select(test("sha[-_]?256"; "i"))' <<<"$info" | head -n 1)
+            meta=$(jq -r --arg k "$mkey" '(.Metadata // {})[$k] // ""' <<<"$info")
+            mshow=$meta; [ "${#meta}" -le 64 ] || mshow="(省略: ${#meta} 字)"
+            meta_list=$(jq -r '(.Metadata // {}) | to_entries[] | "\(.key)\t\(if (.key | test("sha[-_]?256"; "i")) or (((.value | length) <= 64) and ((.key | test("secret|token|pass|credential|auth|sig|key|cookie|session"; "i")) | not)) then .value else "(省略: \(.value | length) 字)" end)"' <<<"$info")
+            aws s3 cp "s3://fl-web-artifacts/$key" "$work/$name" --endpoint-url "$ep" --only-show-errors < /dev/null
+            lsize=$(stat -c %s "$work/$name")
+            lsha=$(sha256sum "$work/$name" | cut -d' ' -f1)
+            if [ -z "$mkey" ]; then m=none; elif [ "${meta,,}" = "$lsha" ]; then m=true; else m=false; fi
+            if [ "$lsize" = "$r2size" ]; then sm=true; else sm=false; fi
+            txt="$out/$name.txt"
+            {
+              echo "key: $key"
+              echo "size-r2: $r2size"
+              echo "size-local: $lsize"
+              echo "size-match: $sm"
+              echo "etag: $etag"
+              echo "sha256-computed: $lsha"
+              echo "sha256-metadata-key: ${mkey:-none}"
+              echo "sha256-metadata: $mshow"
+              echo "sha256-match: $m"
+              echo "metadata:"
+              printf '%s\n' "$meta_list" | sed 's/^/  /'
+              echo "zip-entries:"
+              unzip -l "$work/$name" | tail -n +2 | sed 's/^/  /'
+            } > "$txt"
+            dest="$out/${name%.zip}"
+            unzip -q "$work/$name" -d "$dest"
+            rm -f "$work/$name"
+            find "$dest" -maxdepth 1 -type f \( -iname '*.zip' -o -iname '*.exe' -o -iname '*.msi' \) -print0 | sort -z | while IFS= read -r -d '' f; do
+              echo "nested: ${f#"$out"/}"
+              case "$f" in
+                *.zip|*.ZIP) { unzip -l "$f" | tail -n +2 | sed -n '1,400p' | sed 's/^/  /'; } || echo "  (一覧できない)" ;;
+                *) { command -v 7z > /dev/null && 7z l "$f" | sed -n '1,400p' | sed 's/^/  /'; } || echo "  (7z で一覧できない)" ;;
+              esac
+            done >> "$txt"
+            cat "$txt"
+            if [ "$m" != true ]; then echo "入力の調査: $name の SHA-256 は、カスタムメタデータと一致しない(sha256-match: $m)"; fi
+          done < "$work/targets.txt"
+          echo "made=true" >> "$GITHUB_OUTPUT"
+
+      - name: 入力の調査の結果をキャッシュに保存する(取ったときだけ。調査が通ったときだけ)
+        if: contains(format(',{0},', needs.select.outputs.labels), ',plugin-external,') && steps.inspect-cache.outputs.cache-hit != 'true' && steps.inspect.outputs.made == 'true'
+        uses: runs-on/cache/save@v5
+        env:
+          RUNS_ON_S3_BUCKET_CACHE: fl-web-cache
+          RUNS_ON_S3_BUCKET_ENDPOINT: https://${{ env.CF_ACCOUNT }}.r2.cloudflarestorage.com
+          RUNS_ON_S3_FORCE_PATH_STYLE: "true"
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+        with:
+          path: ${{ runner.temp }}/external-inspect
+          key: r2-inspect-${{ hashFiles('ci/r2-inspect.txt') }}
 
       - name: インストーラの言語・テーマ・テンプレート・プロジェクトのキャッシュ(R2)
         id: resources
@@ -599,7 +697,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: ${{ runner.temp }}/external
-          key: external-${{ hashFiles('ci/artifacts.lock', 'tools/external-inputs/check.mjs') }}
+          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
           fail-on-cache-miss: true
 
       - name: 外部プラグインを lift/out-app/external に置き、照合する(plugin-external の作業だけ)
@@ -609,6 +707,30 @@ jobs:
           mkdir -p lift/out-app/external "$RUNNER_TEMP/out"
           mv "$RUNNER_TEMP/external"/* lift/out-app/external/
           node tools/external-inputs/check.mjs lift/out-app/external | tee "$RUNNER_TEMP/out/external-check.txt"
+
+      - name: 入力の調査の結果を R2 のキャッシュから取る(plugin-external の作業だけ)
+        if: success() && steps.check.outputs.skip != 'true' && contains(format(',{0},', fromJSON(needs.select.outputs.issue_labels)[format('{0}', matrix.issue)]), ',plugin-external,')
+        uses: runs-on/cache/restore@v5
+        env:
+          RUNS_ON_S3_BUCKET_CACHE: fl-web-cache
+          RUNS_ON_S3_BUCKET_ENDPOINT: https://${{ env.CF_ACCOUNT }}.r2.cloudflarestorage.com
+          RUNS_ON_S3_FORCE_PATH_STYLE: "true"
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+        with:
+          path: ${{ runner.temp }}/external-inspect
+          key: r2-inspect-${{ hashFiles('ci/r2-inspect.txt') }}
+          fail-on-cache-miss: true
+
+      - name: 入力の調査の結果を lift/out-app/external-inspect に置く(plugin-external の作業だけ。commit はしない)
+        if: success() && steps.check.outputs.skip != 'true' && contains(format(',{0},', fromJSON(needs.select.outputs.issue_labels)[format('{0}', matrix.issue)]), ',plugin-external,')
+        run: |
+          mkdir -p lift/out-app
+          mv "$RUNNER_TEMP/external-inspect" lift/out-app/external-inspect
+          ls lift/out-app/external-inspect/*.txt > /dev/null
 
       - name: 言語・テーマ・テンプレート・プロジェクトを R2 のキャッシュから取る(全ての作業)
         if: success() && steps.check.outputs.skip != 'true'
