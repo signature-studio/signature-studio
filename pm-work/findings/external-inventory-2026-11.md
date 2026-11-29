@@ -48,6 +48,8 @@ PE の形(objdump と fe-lift の数字。SizeOfImage は像の大きさ):
 
 殻(VST3 の shim)の中の文字列に、共有コアの名前と `LoadLibraryW`・`LoadLibraryExW` がある。殻は共有コアを実行時に開き、音の処理は共有コアが持つ(Kilohearts・Fresh Air の両方)。
 
+`inputs/external-plugins.tsv` の「AVX 系の mnemonic の数」の列は、AVX 系(V で始まる)の mnemonic の種類の数(上の「種類」の数え方)。件数は、この所見の 4 節に書いた。
+
 ## 4. lift の見込み
 
 | 対象 | 見込み | 根拠 |
