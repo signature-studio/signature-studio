@@ -4,7 +4,7 @@
 //!
 //! Expected values are written here from the decision (Microsoft Learn: EnumDisplayMonitors, MONITORENUMPROC, GetMonitorInfoW,
 //! MONITORINFO, The Virtual Screen; decisions 0053 and 0057 for 1920x1080 and the origin), not read back from the C code.
-//! PROVISIONAL (decision 0065): the HMONITOR value 0x7FEA0004, rcWork = rcMonitor, the place of the RECT handed to the callback, and
+//! PROVISIONAL (decision 0065): the HMONITOR value 0x7FFB0004, rcWork = rcMonitor, the place of the RECT handed to the callback, and
 //! the return value of EnumDisplayMonitors when the callback stops the enumeration. The host is Linux: nothing is compared with a real
 //! Windows; no display, monitor, EDID, display server, registry, clock, thread or process is read.
 //!
@@ -271,7 +271,7 @@ fn enum_stops(args: &[&str], needle: &str) -> String {
     o.stderr
 }
 
-const H: u64 = 0x7FEA_0004;
+const H: u64 = 0x7FFB_0004;
 const INIT_HEX: &str = "aaaaaaaaaaaaaaaa28000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// The stop of GetMonitorInfoW: the process is aborted by fle_stop; the driver's SIGABRT handler prints the buffer ("BUF <hex>"), which
@@ -357,9 +357,9 @@ fn the_rows_are_in_the_table_and_declared_in_the_header() {
 
 #[test]
 fn the_constants_are_the_decided_ones() {
-    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_HANDLE_BASE"), 0x7FEA_0000);
-    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_REGION_SIZE"), 0x10_0000);
-    assert_eq!(H, 0x7FEA_0000 + 4);
+    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_HANDLE_BASE"), 0x7FFB_0000);
+    assert_eq!(def_const("fle_monitor.h", "FLE_MONITOR_REGION_SIZE"), 0x1_0000);
+    assert_eq!(H, 0x7FFB_0000 + 4);
     // Learn: sizeof(MONITORINFO) = DWORD + 2 RECT + DWORD = 4 + 16 + 16 + 4 = 40; MONITORINFOEXW adds WCHAR szDevice[CCHDEVICENAME = 32] = 64 bytes
     assert_eq!(def_const("fle_monitor.h", "FLE_MONITORINFO_SIZE"), 4 + 16 + 16 + 4);
     assert_eq!(def_const("fle_monitor.h", "FLE_MONITORINFOEXW_SIZE"), 4 + 16 + 16 + 4 + 2 * 32);
@@ -556,8 +556,8 @@ fn only_the_dword_cbsize_counts_and_the_upper_half_of_the_eight_bytes_is_not_rea
 #[test]
 fn another_monitor_handle_stops_with_a_named_reason_and_writes_nothing() {
     // NULL, a neighbour of the virtual one, the region base, a handle of another table (a cursor, a DC) and a 32-bit truncation
-    for h in [0u64, H - 4, H + 4, H + 1, H - 1, 0x7FEA_0000, 0x7FCA_0004, 0x7FA9_0004, 0x1_7FEA_0004, 0xFFFF_FFFF_7FEA_0004, 1, 0x10001] {
-        gmi_stops(&["gmi", &h.to_string(), "40"], &format!("fle: GetMonitorInfoW: hMonitor {h:#x} is not the virtual monitor 0x7fea0004"));
+    for h in [0u64, H - 4, H + 4, H + 1, H - 1, 0x7FFB_0000, 0x7FCA_0004, 0x7FA9_0004, 0x1_7FFB_0004, 0xFFFF_FFFF_7FFB_0004, 1, 0x10001] {
+        gmi_stops(&["gmi", &h.to_string(), "40"], &format!("fle: GetMonitorInfoW: hMonitor {h:#x} is not the virtual monitor 0x7ffb0004"));
     }
 }
 

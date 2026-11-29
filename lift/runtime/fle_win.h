@@ -18,7 +18,7 @@
 /* The handle of the i-th window (i = 0, 1, ...) is FLE_WIN_HANDLE_BASE + 4 * (i + 1), never reused (a PROVISIONAL choice, in the
  * way of decisions 0053 and 0054: Learn gives no value for an HWND). The region (1 MiB) lies directly before the one of the
  * virtual screen DCs (fle_gdc.h: 0x7FA90000) and overlaps none of the other virtual handle regions (the GDI objects 0x7FBA0000, the
- * standard cursors 0x7FCA0000, the cursors and icons of the DLL 0x7FDA0000, the monitor 0x7FEA0000; static assertions in fle_win.c).
+ * standard cursors 0x7FCA0000, the cursors and icons of the DLL 0x7FDA0000, the monitor 0x7FFB0000; static assertions in fle_win.c).
  * Below 0x80000000, so that truncation to 32 bits and sign extension give the same 64-bit value (Learn "Interprocess communication":
  * "64-bit versions of Windows use 32-bit handles ... only the lower 32 bits are significant ... Handles that can be shared include
  * ... windows (HWND)"). Never 0. */

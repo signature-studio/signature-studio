@@ -17,8 +17,8 @@
 /* fle_vfs.c's file lookup (weak: a link without the virtual volume has no file). */
 extern int fle_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
 
-/* The number of real modules: 192 (Issue #1379: the second wave of plugins, 160 DLLs, makes 170 rows of modules.tsv; 16 before, G9-c step; 8 since decision 0106 until the plugin Fruity Balance made the eighth; decision 0206 measured that a set of 11 images did not fit in 8; the handles of fle_loadimage.h, stride 0x1000 in a 1 MiB region, allow 255). */
-#define RM_MAX 192u
+/* The number of real modules: 512 (Issue #1573: the external plugins need more rows than 192; 192 since Issue #1379: the second wave of plugins, 160 DLLs, makes 170 rows of modules.tsv; 16 before, G9-c step; 8 since decision 0106 until the plugin Fruity Balance made the eighth; decision 0206 measured that a set of 11 images did not fit in 8; the handles of fle_loadimage.h, stride 0x1000 in a 0x210000 region, allow 512). */
+#define RM_MAX 512u
 
 /* No real module unless the link brings its own fle_realmod_table and fle_realmod_count. */
 const fle_realmod_entry fle_realmod_table[] __attribute__((weak)) = { { NULL, 0 } };
@@ -48,7 +48,7 @@ static void table_check(const char *api)
     char why[512]; /* the messages hold a name of 255 characters (Issue #1523) */
 
     if (table_ready) return;
-    if (n > RM_MAX) fle_stop(api, "fle_realmod_count is larger than the 192 real modules this runtime holds");
+    if (n > RM_MAX) fle_stop(api, "fle_realmod_count is larger than the 512 real modules this runtime holds");
     for (i = 0; i < n; i++) {
         const char *name = fle_realmod_table[i].name;
         uint64_t base = fle_realmod_table[i].base;

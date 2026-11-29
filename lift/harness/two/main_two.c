@@ -56,9 +56,9 @@ int fle_xmod_load(const char *dll_path) __attribute__((weak));
 void fle_thread_set_priorities(int on) __attribute__((weak));
 
 /* N real modules: argv[2] is one file or several separated by ':'. One file: the output is the one of the one-module main_two.c.
- * MAIN_REAL_MAX only sizes these arrays. It is larger than the RM_MAX (192) of fle_realmod.c on purpose: more files than the runtime
- * holds are stopped by the runtime (fle_realmod.c table_check, by name), not by a second limit here. */
-enum { MAIN_REAL_MAX = 192 };
+ * MAIN_REAL_MAX only sizes these arrays. It is the RM_MAX (512) of fle_realmod.c (Issue #1573): a file beyond it stops here by name, and the
+ * runtime's own check (fle_realmod.c table_check) stops a table that is too long. */
+enum { MAIN_REAL_MAX = 512 };
 static char *rpath[MAIN_REAL_MAX];
 static int rm_file_of[MAIN_REAL_MAX];   /* #1341: the file (index into rpath) of each table entry, -1 when none */
 static struct timespec t_start;
