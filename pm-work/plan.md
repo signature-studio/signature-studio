@@ -89,7 +89,7 @@
   - 案 A: プラグインを別の Worker のホストで動かし、guest の COM 呼び出しを代理する。プラグイン自身の窓を、FL の窓に出しにくい。
   - 案 B: .vst3 を、内蔵のプラグインと同じ形(lift/plugins/<名前>/plugin.tsv・guest のアドレス空間の module・1 プラグイン 1 wasm の lazy)で lift し、FL の VST3 のホストの code が、LoadLibraryW → GetPluginFactory → COM を guest の中で実行する。プラグインの窓は、guest の GDI で描かれる。
   - AVX: cpuid は AVX 無し・OSXSAVE 無しを答える(lift/runtime/fle_cpuid.c)。VEX 系の命令は、リフタが扱わない(vital-read-1338.md に "mnemonic outside minimal set" の行が 228 件)。プラグインが SSE の経路を選ぶかは未確認。
-  - 次の測定: FL の走査(Plugin Manager の Find installed plugins)で、止まる所と欠けている物を表にする。
+  - 次の測定: FL の走査(Plugin Manager の Find installed plugins)で、止まる所と欠けている物を表にする(#1569。#1324 の子。2026-11-29 に起票)。
 - 完了の条件(実測。E2E と画像で確かめる。5 つ全て):
   1. Plugin database の Installed\Effects か Installed\Generators に、Serum 2・OTT・Vital の名前が出る。
   2. Channel Rack で作ったチャンネルを押すと、プラグイン自身の窓が出る(Sampler の UI でない)。
