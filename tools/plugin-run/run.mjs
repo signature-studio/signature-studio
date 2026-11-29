@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// tools/plugin-run/run.mjs <absolute path to the bundle directory raw/<name>> <plugin name> [<plugin name> ...] [--scene c|d|auto] > plugin-run.jsonl   (Issue #1371; scenes Issue #1524)
-// The effect plug-ins named. A name is a folder of lift/plugins/<name>/ (case, spaces and hyphens do not count: "Fruity Balance" is "fruity-balance").
-// Every main DLL of the folder (role 本体, key effects.*) is checked, one headless Chrome launch per DLL and scene (a new profile, as tools/delivery-split/measure.mjs):
+// tools/plugin-run/run.mjs <absolute path to the bundle directory raw/<name>> <plugin name> [<plugin name> ...] [--scene c|d|auto] > plugin-run.jsonl   (Issue #1371; scenes Issue #1524; instruments Issue #1553)
+// The effect and instrument plug-ins named. A name is a folder of lift/plugins/<name>/ (case, spaces and hyphens do not count: "Fruity Balance" is "fruity-balance", "Sytrus" is "sytrus").
+// Every main DLL of the folder (role 本体, key effects.* or generators.*) is checked, one headless Chrome launch per DLL and scene (a new profile, as tools/delivery-split/measure.mjs):
 //   1. the engine is idle (the page's state engine-idle); elapsedMs is the page's idle mark (ms since the navigation), the same clock as tools/delivery-split/measure.mjs;
 //   2. the scene asks the guest for the plug-in:
 //      scene (c): a project that names it. The candidates are the .flp files whose text holds the plug-in's name at a name boundary, as UTF-16LE or as ASCII (the internal name, the event 201 of a project):
@@ -20,7 +20,7 @@
 //   quantaWhilePlaying and nonSilentQuanta are the rises during the play; outputRms is audio.detail().rms after it. error is set only when the scene failed or the guest did not ask for the plug-in (a failure of the play is in playFailures).
 //   sceneKind is "c" or "d" for the scene that asked for the plug-in (null when none did); sceneFile is the project of scene (c) relative to the repository (null for scene (d) and when none asked); candidatesTried is the number of scene (c)'s projects tried (0 to 5).
 // stderr: the scene's steps, the play's numbers, and on a scene error the last engine lines. A failed scene leaves its screen in .tmp-plugin-run-fail-<name>.png (the name in lower case, spaces as hyphens).
-// Exit: 0 when every error is null, 1 otherwise (a name that is not an effect's folder stops the run before anything starts), 64 for a usage error (nothing on stdout; also a --scene value that is not c, d or auto).
+// Exit: 0 when every error is null, 1 otherwise (a name that is not an effect's or instrument's folder stops the run before anything starts), 64 for a usage error (nothing on stdout; also a --scene value that is not c, d or auto).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,7 +83,7 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** the name as the lookup compares it: case, spaces and hyphens do not count */
 export const keyOf = (s) => String(s).toLowerCase().replace(/[\s-]+/g, '');
 
-/** the effect rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects.; `name` is the plug-in's folder in the guest ("Fruity Balance"), `stem` the DLL's key without .dll */
+/** the effect and instrument rows of lift/plugins: one per main DLL (role 本体) whose key starts with effects. or generators.; `name` is the plug-in's folder in the guest ("Fruity Balance", "Sytrus"), `stem` the DLL's key without .dll */
 export function effectRows(pluginsDir = PLUGINS_DIR) {
   const rows = [];
   for (const folder of fs.readdirSync(pluginsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort()) {
@@ -93,7 +93,7 @@ export function effectRows(pluginsDir = PLUGINS_DIR) {
     const head = lines[0].split('\t');
     for (const l of lines.slice(1)) {
       const r = Object.fromEntries(l.split('\t').map((c, i) => [head[i], c]));
-      if (r.role !== '本体' || !/^effects\./.test(r.key ?? '')) continue;
+      if (r.role !== '本体' || !/^(effects|generators)\./.test(r.key ?? '')) continue;
       const dirs = String(r.guest).split('\\');
       rows.push({ folder, name: dirs.length >= 2 ? dirs[dirs.length - 2] : folder, key: r.key, stem: r.key.replace(/\.dll$/i, '') });
     }
@@ -101,11 +101,11 @@ export function effectRows(pluginsDir = PLUGINS_DIR) {
   return rows;
 }
 
-/** the effect rows of the names given (a name is a folder of lift/plugins); throws when a name is not an effect's folder */
+/** the effect and instrument rows of the names given (a name is a folder of lift/plugins); throws when a name is not an effect's or instrument's folder */
 export function resolveNames(names, rows = effectRows()) {
   return names.flatMap((n) => {
     const hits = rows.filter((r) => keyOf(r.folder) === keyOf(n));
-    if (hits.length === 0) throw new Error(`no effect plug-in named "${n}" (a folder of lift/plugins with an effects.* main DLL)`);
+    if (hits.length === 0) throw new Error(`no effect plug-in named "${n}" (a folder of lift/plugins with an effects.* or generators.* main DLL)`);
     return hits;
   });
 }
@@ -145,9 +145,9 @@ function namedIn(buf, name) {
 }
 
 /** the candidate projects of scene (c) (Issue #1524): the .flp files whose text holds the name at a boundary, as UTF-16LE or as ASCII (the internal name), in root order, then the ones that name fewer
- *  other effect plug-ins first (Issue #1537: a project with many plug-ins stops in one of them, not in the one asked for), then the smaller first (path order on a tie);
+ *  other effect plug-ins first (Issue #1537: a project with many plug-ins stops in one of them, not in the one asked for; the default counts the effects.* rows only, so an instrument's name does not change the order, Issue #1553), then the smaller first (path order on a tie);
  *  a file that another root gives under the same relative path is listed once (the first root's); at most `max` */
-export function candidatesFor(name, roots, max = Infinity, pluginNames = effectRows().map((r) => r.name)) {
+export function candidatesFor(name, roots, max = Infinity, pluginNames = effectRows().filter((r) => r.key.startsWith('effects.')).map((r) => r.name)) {
   const out = [];
   const seen = new Set();
   for (const root of roots) {
