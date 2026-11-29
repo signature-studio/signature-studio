@@ -55,6 +55,18 @@ it('resumes a lazy plugin call that suspends through an engine callback', async 
   expect(events).toEqual(['suspend', 'resume']);
 });
 
+it('refuses an engine import name that is not ASCII (the forwarders are written as bytes of the names)', () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const loader = new XmodLoader('/data', [], () => ({}), () => memory);
+  const name = [...new TextEncoder().encode('f_é')];
+  const module = new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [1, 0x60, 0, 0]),
+    ...section(2, [1, ...str('env'), ...u32(name.length), ...name, 0, 0]),
+  ]));
+  expect(() => installXmod({}, module, loader)).toThrow('not ASCII');
+});
+
 it('forwards slots beyond signed LEB boundaries in a large plugin', () => {
   const names = Array.from({ length: 8193 }, (_, i) => `f_${i.toString(16)}`);
   const plugin = fixture([['c', 'mark']], names.map((name) => [name, 0]));
