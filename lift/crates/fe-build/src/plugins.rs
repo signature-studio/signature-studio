@@ -1230,6 +1230,15 @@ mod tests {
         assert!(link.lines().any(|l| l == format!("-sGLOBAL_BASE={GLOBAL_BASE}")), "link.rsp must have -sGLOBAL_BASE={GLOBAL_BASE}");
     }
 
+    /// Issue #1559: the linear memory above GLOBAL_BASE after the welcome flows A to D is 1,778,057,216 B on the runner (1,773,600,768 B at the first idle), so
+    /// the data and heap are at most 788,398,080 B. Engine addresses above 2 GiB read as negative in the page (worker.ts reads the input ring with `>>`), so a
+    /// GLOBAL_BASE that puts the end past 2 GiB needs that audit first.
+    #[test]
+    fn start_up_the_measured_data_and_heap_end_below_2_gib() {
+        const MEASURED_DATA_AND_HEAP: u64 = 788_398_080;
+        assert!(GLOBAL_BASE + MEASURED_DATA_AND_HEAP < 0x8000_0000, "GLOBAL_BASE + the measured data and heap is past 2 GiB: audit the page's signed reads (app/src/engine/worker.ts) first");
+    }
+
     /// A scratch folder of a test: it is removed before the test and when the test ends (also when it fails).
     struct Scratch(&'static str);
 
