@@ -464,10 +464,12 @@ pub fn add_rc_helpers(m: &mut Module) -> RcHelpers {
 // Dekker's TwoProduct, the double product of a binary32 pair), lane by lane in SIMD.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::cell::Cell;
 
-/// function indices of the helpers in the module being built (set by `install`)
-pub static HELPER: [AtomicU32; 13] = [const { AtomicU32::new(0) }; 13];
+// function indices of the helpers in the module being built (set by `install`; thread-local, so that modules compiled on several threads do not share them)
+thread_local! {
+    pub static HELPER: [Cell<u32>; 13] = [const { Cell::new(0) }; 13];
+}
 pub const H_ADDSUB64: usize = 0;
 pub const H_MUL64: usize = 1;
 pub const H_ADDSUB32: usize = 2;
@@ -483,7 +485,7 @@ pub const H_DIV32: usize = 11;
 pub const H_SQRT32: usize = 12;
 
 pub fn helper(i: usize) -> u32 {
-    HELPER[i].load(Ordering::Relaxed)
+    HELPER.with(|h| h[i].get())
 }
 
 /// adds the eight helpers to the module and records their indices for `lower.rs`
@@ -496,7 +498,7 @@ pub fn install(m: &mut Module) {
     let div32 = m.add_func(ty2(Ty::I32, Ty::I32, Ty::I32), div32_body());
     let sqrt32 = m.add_func(FuncType { params: vec![Ty::I32, Ty::I32], results: vec![Ty::I32, Ty::I32] }, sqrt32_body());
     for (i, v) in [s.addsub64, s.mul64, s.addsub32, s.mul32, p.addps, p.mulps, p.addpd, p.mulpd, cvt, div64, sqrt64, div32, sqrt32].into_iter().enumerate() {
-        HELPER[i].store(v, Ordering::Relaxed);
+        HELPER.with(|h| h[i].set(v));
     }
 }
 
