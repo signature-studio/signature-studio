@@ -704,3 +704,30 @@ fle: CreateFileW: empty path is not defined                      (停止)
 - `cargo test -p fe-lift --no-fail-fast`: 2169 通過、67 失敗。失敗の内訳は、mingw の gcc が無い(`realmod` 16 件 など)、必要なファイルが無い(`authenticode_check` 9 件・`noreturn_audit` 5 件・`wall_fr*` など)、`bsf_bsr_match_host` 1 件(CF の判定。この試行では触っていない)。
 - 共有判定の 1 行(`if (!rd && !wr && !del) return 0;`)を一時的に外すと、失敗は 68 件になる(増えた 1 件は、新しく足した赤の試験 `attribute_only_opens_are_not_checked_against_the_sharing_of_other_handles`)。つまり、67 件は、この試行の変更とは無関係。
 - `guard/scan.sh`: 0 件。`guard/flags.sh HEAD`: 指摘なし。
+
+## 20. 17 回目の試行(PathCchSkipRoot の相対名。停止の原因は、Windows と違う根の返し方。受け入れは通った)
+
+- 開始 20:23 UTC(`date -u`)。前回の差分は作業ツリーに載っていた(この試行の最初に、そのまま commit した)。nproc 4、loadavg 1.06(開始時)。
+- **停止の原因(確定)**: `os._path_splitroot`(CPython 3.12 `Modules/posixmodule.c`)は、`PathCchSkipRoot` が失敗すると `("", 名前)`、成功して根が空なら `(名前, "")` を返す。runtime の `fle_imp_PathCchSkipRoot` は、根の無い相対名(例: `encodings\__init__.pyc`)に `S_OK` と根の長さ 0 を返していた。Windows は `E_INVALIDARG`(Wine の `dlls/kernelbase/path.c` の `get_root_end` が NULL の時、同じ)。このため `_path_join(DIR, "encodings\__init__.pyc")` が、名前を根として扱い、`encodings\__init__.pyc\Program Files\Image-Line\FL Studio 21\Shared\Python`(ドライブ無し)を作った。この名前を zipimport が親へ 1 段ずつ stat して、`""` で止まり、`CreateFileW ""` の停止になった。**シミュレーション(Python 3.14 の `_path_join` の写し。`.tmp-analysis` は消した)で、この文字列が、この返し方でだけ出ることを確かめた**。呼び出し元(`DIR` と `名前` を join する Python の関数)は特定していない。根が直れば、どの呼び出しでも正しい結果になるため、特定は不要と判断した。
+- **直し**(commit `16fed244`): `PathCchSkipRoot` を Wine の `kernelbase` の規則に合わせた(根の無い名前は `E_INVALIDARG` と out = NULL。`\\?\` で、ボリューム・UNC・ドライブのどれでもないものは `E_INVALIDARG`。`\\?\UNC\server\share\` の根は 21 単位。`\\?\C:x` の根は 6 単位。`\\?\Volume{GUID}\` の根は 49 単位。`\\.\` の根は 7 単位)。試験 `path_cch_skip_root_answers_as_windows_does`(`crt_python.rs`、17 行)を先に赤にした(赤: `0 0`・`0 8`・`0 7`・`0 8` などが出た)。直した後、`crt_python` 21 件が通る。
+- **PathCchCombineEx は直していない**: Python 3.12 が呼ぶのは `_Py_join_relfile`(`Modules/getpath.c` の、実行ファイルの記号リンクの解決の段)だけで、普通の起動の経路には出ていない。runtime の版は、Windows と違う点がある(第 2 引数が `\x` の時の扱い、`.`・`..` の正規化、`PathAllocCanonicalize` の経路)。経路に出たら、Wine の `PathAllocCombine` の規則で直す(次の試行の候補)。
+- **結果(この build。runner の値。nproc 4、loadavg 2.24 1.58 1.90)**: `fe-build engine` 21:08 UTC 完了(`engine total took 2203 s`)、`fe-build bundle` rc 0(21:08→21:35)。
+  - 道具(`measure.mjs --tool chord-progression --dprs 1,1.2`):
+    ```
+    {"tool":"chord-progression","dpr":1,"error":null,"engine":"engine-idle","stopped":false,"presentedDelta":63,"pythonLoaded":true,"elapsedMs":11509,"preBootBytes":349553978}
+    {"tool":"chord-progression","dpr":1.2,"error":null,"engine":"engine-idle","stopped":false,"presentedDelta":49,"pythonLoaded":true,"elapsedMs":10761,"preBootBytes":349553978}
+    ```
+  - 直す前(§19 の値): DPR 1 は `"engine":"exited","stopped":true,"presentedDelta":0,"elapsedMs":14926,"preBootBytes":349550917`。`preBootBytes` の増分は +3,061 B(診断の文字列と、切り分けた分岐。内訳は未測定)。
+  - `pythonLoaded` の根拠: `fle: LoadLibraryW "C:\Program Files\Image-Line\FL Studio 21\Shared\Python\Python312.dll" -> 0x13c30000`。`LoadLibraryW` の Python を含む欠落は 0 件。
+  - 停止の経路の変化: 直す前は `CreateFileW ""` の停止。直した後は `fle: PathCchSkipRoot "C:\...\Shared\Python" -> S_OK, root units 3`、`fle: PathCchSkipRoot "python312.zip" -> E_INVALIDARG`、`fle: crt: _wfopen "...\Python312._pth" -> opened` の並びで、zip の読み(`python312.zip`)が繰り返され、`engine-idle` で止まらずに終わった。
+  - 流れ A〜D(`welcome-flow.mjs`。同じ bundle):
+    ```
+    {"flow":"A","error":null,"state":"engine-idle","standIn":false,"trapped":false,"hostErrors":0,"welcomeClosed":true,"opened":true,"elapsedMs":10903,"preBootBytes":349553978}
+    {"flow":"B","error":null,"state":"engine-idle","standIn":false,"trapped":false,"hostErrors":0,"welcomeClosed":true,"opened":true,"elapsedMs":10956,"preBootBytes":349553978}
+    {"flow":"C","error":null,"state":"engine-idle","standIn":false,"trapped":false,"hostErrors":0,"welcomeClosed":true,"opened":true,"elapsedMs":10889,"preBootBytes":349553978}
+    {"flow":"D","error":null,"state":"engine-idle","standIn":false,"trapped":false,"hostErrors":0,"welcomeClosed":true,"opened":true,"elapsedMs":11086,"preBootBytes":349553978}
+    ```
+    直す前(§19)は A・C・D の `trapped` が true だった。これは診断の誤検出(`Trap.NFO`)で、絞った後の版では出ず、今回は全て false。
+  - 受け入れ: 道具の判定、流れ A〜D の判定、`npm test --prefix app`(81 files・1498 件が通り、10 件はスキップ)が、全て 0 で終わった。`guard/scan.sh`: 0 件。`guard/flags.sh origin/main HEAD`: 指摘なし。
+- **判定の基準の食い違い(PM へ)**: 本文の「判定の基準」の散文は `preBootBytes` ≤ 314,368,711 だが、受け入れのコマンドは ≤ 370,000,000 で判定する。この試行の値 349,553,978 は、散文の数字は超え、コマンドの数字の内。
+- **未確認・未実装**: ia2-W21(チャンネルラックの設定アイコン)は未測定。KERNEL32 の未実装は、停止の経路に出ていないため実装していない。`PathCchCombineEx` は上の理由で直していない。`encodings` の後の処理(段階 2 の `Start creating` でのノート作成)は、この試行の範囲外。
