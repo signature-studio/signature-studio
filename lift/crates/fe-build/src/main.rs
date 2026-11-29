@@ -48,6 +48,8 @@ const ENGINE_DIRS: [&str; 10] = ["obj/rt", "obj/h", "obj/fle", "obj/mod", "obj/b
 enum Step {
     Mkdir(Vec<String>),
     Run(Vec<String>),
+    /// a compiler call that makes the object (the second argument is the source, the third the object); its object is kept in OBJ_CACHE_DIR (Issue #1568)
+    Compile(Vec<String>, String, String),
     /// the arguments are the command's, then one argument per line of the file (read when the step runs: the file is generated)
     RunLines(Vec<String>, String),
     /// the arguments are the command's, then the lines of pack.args (read when the step runs; without the external plugins, their lazy files are left out)
@@ -85,6 +87,7 @@ impl Step {
         match self {
             Step::Mkdir(dirs) => format!("mkdir -p {}", dirs.join(" ")),
             Step::Run(argv) => argv.join(" "),
+            Step::Compile(argv, _, _) => argv.join(" "),
             Step::RunLines(argv, file) => format!("{} @lines {file}", argv.join(" ")),
             Step::RunPack(argv, external) => format!("{} @lines {}/pack.args{}", argv.join(" "), plugins::OUT_DIR, if *external { "" } else { ", without the external plugins' lazy files" }),
             Step::RunWords(argv, file) => format!("{} @words {file}", argv.join(" ")),
@@ -142,7 +145,7 @@ fn compile_unit(flags: &str, extra: &[&str], src: &str, obj: &str) -> Step {
     argv.push(src.into());
     argv.push("-o".into());
     argv.push(obj.into());
-    Step::Run(argv)
+    Step::Compile(argv, src.into(), obj.into())
 }
 
 fn hex_len(text: &str) -> usize {
@@ -310,7 +313,7 @@ fn blend2d_compile_steps(units: &[(String, String)]) -> Vec<Step> {
             let mut argv: Vec<String> = vec!["em++".into()];
             argv.extend(BLEND2D_CXX_FLAGS.iter().map(|flag| flag.to_string()));
             argv.extend(["-c".to_string(), src.clone(), "-o".to_string(), obj.clone()]);
-            Step::Run(argv)
+            Step::Compile(argv, src.clone(), obj.clone())
         })
         .collect()
 }
@@ -463,6 +466,121 @@ fn exec(cmd: &mut Command, label: &str) -> Result<(), String> {
     }
 }
 
+/// Issue #1568 (c): the objects of the compile steps (compile_unit, blend2d_compile_steps) are kept here, each under the key of its inputs: the
+/// compiler's version, the arguments (with the contents of their @files), the source's content and the contents of the headers the compile read
+/// (its make dependency file, -MMD). The key without the headers names the list of the headers of the last compile with those inputs (<key>.headers).
+const OBJ_CACHE_DIR: &str = "lift/out-app/obj-cache";
+
+/// The compiler's version line (`emcc --version`), read once per process.
+fn compiler_version() -> Result<&'static str, String> {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(version) = VERSION.get() {
+        return Ok(version.as_str());
+    }
+    let out = Command::new("emcc").arg("--version").output().map_err(|e| format!("emcc --version: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("emcc --version: {}", out.status));
+    }
+    Ok(VERSION.get_or_init(|| String::from_utf8_lossy(&out.stdout).into_owned()).as_str())
+}
+
+/// The SHA-256 digests of the files, in the order of `paths` (an unreadable file is an error).
+fn sha256_files(paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = Command::new("sha256sum").arg("--").args(paths).output().map_err(|e| format!("sha256sum: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("sha256sum: {}", out.status));
+    }
+    let digests: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| line.get(..64).map(String::from)).collect();
+    if digests.len() != paths.len() {
+        return Err(format!("sha256sum printed {} digests for {} files", digests.len(), paths.len()));
+    }
+    Ok(digests)
+}
+
+/// The SHA-256 digest of a text (the text is piped to sha256sum).
+fn sha256_text(text: &str) -> Result<String, String> {
+    let mut child = Command::new("sha256sum").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("sha256sum: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).map_err(|e| format!("sha256sum: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("sha256sum: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("sha256sum: {}", out.status));
+    }
+    String::from_utf8_lossy(&out.stdout).get(..64).map(String::from).ok_or_else(|| "sha256sum printed no digest".to_string())
+}
+
+/// The key of a compile before its headers are known: the compiler, the arguments (with the contents of their @files) and the source's content.
+fn compile_prekey(argv: &[String], src: &str) -> Result<String, String> {
+    let mut text = format!("{}\n", compiler_version()?);
+    for arg in argv {
+        text.push_str(arg);
+        text.push('\n');
+        if let Some(file) = arg.strip_prefix('@') {
+            text.push_str(&fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?);
+            text.push('\n');
+        }
+    }
+    text.push_str(&sha256_files(&[src.to_string()])?[0]);
+    sha256_text(&text)
+}
+
+/// The key of a compile: its prekey and the contents of the headers it read.
+fn compile_key(prekey: &str, headers: &[String]) -> Result<String, String> {
+    let digests = sha256_files(headers)?;
+    let mut text = format!("{prekey}\n");
+    for (header, digest) in headers.iter().zip(&digests) {
+        text.push_str(&format!("{digest} {header}\n"));
+    }
+    sha256_text(&text)
+}
+
+/// The files that the make dependency file of the object `obj` lists after its target (-MMD -MF), with the continuation lines joined. None when
+/// the text has a form that this does not read (an escaped name, another target), so that the compile is not kept.
+fn dep_headers(text: &str, obj: &str) -> Option<Vec<String>> {
+    let joined = text.replace("\\\n", " ");
+    let (target, rest) = joined.split_once(':')?;
+    if target != obj || rest.contains('\\') {
+        return None;
+    }
+    Some(rest.split_whitespace().map(String::from).collect())
+}
+
+/// A compile step with its object kept under the key of its inputs. A hit copies the object and compiles nothing. A miss compiles (with -MMD -MF,
+/// so that the headers it read are known), then keeps the object under the key of those headers. A compile whose headers cannot be read is not kept.
+fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
+    let prekey = compile_prekey(argv, src)?;
+    let headers_file = format!("{OBJ_CACHE_DIR}/{prekey}.headers");
+    if let Ok(text) = fs::read_to_string(&headers_file) {
+        let headers: Vec<String> = text.lines().map(String::from).collect();
+        if let Ok(key) = compile_key(&prekey, &headers) {
+            let entry = format!("{OBJ_CACHE_DIR}/{key}.o");
+            if Path::new(&entry).is_file() {
+                fs::copy(&entry, obj).map_err(|e| format!("{entry} to {obj}: {e}"))?;
+                println!("cache hit: {obj}");
+                return Ok(());
+            }
+        }
+    }
+    fs::create_dir_all(OBJ_CACHE_DIR).map_err(|e| format!("{OBJ_CACHE_DIR}: {e}"))?;
+    let dep_file = format!("{OBJ_CACHE_DIR}/{prekey}.d");
+    let mut with_deps = argv.to_vec();
+    with_deps.extend(["-MMD".to_string(), "-MF".to_string(), dep_file.clone()]);
+    exec(Command::new(&with_deps[0]).args(&with_deps[1..]), &with_deps[0])?;
+    let deps_text = fs::read_to_string(&dep_file).unwrap_or_default();
+    let _ = fs::remove_file(&dep_file);
+    let Some(headers) = dep_headers(&deps_text, obj) else { return Ok(()) };
+    let Ok(key) = compile_key(&prekey, &headers) else { return Ok(()) };
+    let entry = format!("{OBJ_CACHE_DIR}/{key}.o");
+    let part = format!("{entry}.part");
+    fs::copy(obj, &part).map_err(|e| format!("{obj} to {part}: {e}"))?;
+    fs::rename(&part, &entry).map_err(|e| format!("{part} to {entry}: {e}"))?;
+    fs::write(&headers_file, headers.join("\n") + "\n").map_err(|e| format!("{headers_file}: {e}"))
+}
+
 fn copy_dlls() -> Result<(), String> {
     let mut srcs = Vec::new();
     for entry in fs::read_dir(format!("{OUT_APP_DIR}/gen/dll")).map_err(|e| format!("{OUT_APP_DIR}/gen/dll: {e}"))? {
@@ -489,6 +607,7 @@ fn run(step: &Step) -> Result<(), String> {
             Ok(())
         }
         Step::Run(argv) => exec(Command::new(&argv[0]).args(&argv[1..]), &argv[0]),
+        Step::Compile(argv, src, obj) => compile_cached(argv, src, obj),
         Step::RunLines(argv, file) => {
             let mut all = argv.clone();
             all.extend(lines(file)?);
@@ -597,6 +716,24 @@ fn engine_plan_lines(bin: &str, keys: &[String]) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
+/// Issue #1568 (a): the CPU time of this process and of its children it has waited for, in clock ticks (utime, stime, cutime, cstime of /proc/self/stat).
+fn cpu_ticks() -> Result<u64, String> {
+    let text = fs::read_to_string("/proc/self/stat").map_err(|e| format!("/proc/self/stat: {e}"))?;
+    let rest = text.rsplit_once(')').ok_or("/proc/self/stat has no command name")?.1;
+    let mut sum = 0;
+    for field in rest.split_whitespace().skip(11).take(4) {
+        sum += field.parse::<u64>().map_err(|e| format!("/proc/self/stat: {e}"))?;
+    }
+    Ok(sum)
+}
+
+/// The clock ticks per second (`getconf CLK_TCK`).
+fn clock_ticks_per_second() -> Result<f64, String> {
+    let out = Command::new("getconf").arg("CLK_TCK").output().map_err(|e| format!("getconf: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    text.parse::<f64>().map_err(|e| format!("getconf CLK_TCK printed {text:?}: {e}"))
+}
+
 fn engine() -> Result<(), String> {
     let bin = env::current_exe().map_err(|e| e.to_string())?;
     let bin = bin.parent().ok_or("no directory for the binary")?.display().to_string();
@@ -605,10 +742,15 @@ fn engine() -> Result<(), String> {
     env::set_var("PATH", format!("{toolchain}:{path}"));
     // Issue #1548: the link's JS step (emcc runs acorn-optimizer with the emsdk's node) died with "JavaScript heap out of memory" at the node default heap limit (4288 MB on the runner); the heap is raised for this build's child processes only
     if env::var_os("NODE_OPTIONS").is_none() { env::set_var("NODE_OPTIONS", "--max-old-space-size=8192"); }
+    let total_started = std::time::Instant::now();
+    let ticks = clock_ticks_per_second()?;
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let mut table: Vec<(String, f64, f64)> = Vec::new();
     for stage in plan(&bin)? {
         let par = if stage.parallel { ", parallel" } else { "" };
         println!("stage {}: {} step(s){par}", stage.name, stage.steps.len());
         let started = std::time::Instant::now();
+        let cpu_before = cpu_ticks()?;
         if stage.parallel {
             run_parallel(&stage.steps)?;
         } else {
@@ -616,8 +758,16 @@ fn engine() -> Result<(), String> {
                 run(step)?;
             }
         }
-        println!("stage {} took {:.1} s", stage.name, started.elapsed().as_secs_f64());
+        let secs = started.elapsed().as_secs_f64();
+        let cpu_pct = (cpu_ticks()? - cpu_before) as f64 / ticks / (secs * cpus) * 100.0;
+        println!("stage {} took {secs:.1} s, cpu {cpu_pct:.1} %", stage.name);
+        table.push((stage.name, secs, cpu_pct));
     }
+    eprintln!("stage table (cpu % = CPU time / (wall time x {cpus} cpus)):");
+    for (name, secs, cpu_pct) in &table {
+        eprintln!("{name:<72} {secs:>9.1} s {cpu_pct:>7.1} %");
+    }
+    eprintln!("engine total took {:.1} s", total_started.elapsed().as_secs_f64());
     Ok(())
 }
 

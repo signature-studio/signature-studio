@@ -179,8 +179,11 @@ fn call_targets(fun: &Fun) -> Vec<u64> {
     v.into_iter().collect()
 }
 
-/// Hybrid with the C runtime: an indirect call may be a call of a guard thunk (`call [__guard_dispatch_icall_fptr]` with the target in rax; `jmp rax`), so rax is read by it.
-static INDIRECT_READS_RAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Hybrid with the C runtime: an indirect call may be a call of a guard thunk (`call [__guard_dispatch_icall_fptr]` with the target in rax; `jmp rax`), so rax is read by it.
+// Thread-local (Issue #1568): compile() sets it on the thread that compiles the module.
+thread_local! {
+    static INDIRECT_READS_RAX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn first_word(s: &str) -> String {
     // normalise an error message to a reason class
@@ -514,8 +517,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let a = fe_decode::analyze_with_options(&pe, extra, specs, &fe_decode::Options::default())?;
     let entries: BTreeSet<u64> = a.functions.keys().copied().collect();
     let mut rep = Report::default();
-    INDIRECT_READS_RAX.store(conf.c_imports.is_some(), std::sync::atomic::Ordering::Relaxed);
-    xabi::XMEM.store(conf.hybrid_x.is_some(), std::sync::atomic::Ordering::Relaxed);
+    INDIRECT_READS_RAX.with(|x| x.set(conf.c_imports.is_some()));
+    xabi::XMEM.with(|x| x.set(conf.hybrid_x.is_some()));
     wasm::NIMPG.with(|c| c.set(0));
     wasm::TLS_LOCAL.with(|c| c.set(u32::MAX));
     match (conf.tls_ctx, conf.hybrid_r) {   // decision 0234 (mt3, B-prime stage 1): the register page of the C path is thread-local
@@ -1493,7 +1496,7 @@ fn liveness(
                 ir::Term::TailImport(_) | ir::Term::TailIndirect => {
                     let tr = if matches!(bl.term, ir::Term::TailIndirect) { effs[bl.insns.last().unwrap()].reads } else { 0 };
                     let vs = (out_f & !(1 << RAX)) | tr;
-                    let vw = vs | ARG_REGS | if INDIRECT_READS_RAX.load(std::sync::atomic::Ordering::Relaxed) { 1 << RAX } else { 0 };
+                    let vw = vs | ARG_REGS | if INDIRECT_READS_RAX.with(|x| x.get()) { 1 << RAX } else { 0 };
                     ind.push(0);
                     if vs != in_s[b] || vw != in_w[b] {
                         in_s[b] = vs;
@@ -1523,7 +1526,7 @@ fn liveness(
                     ind.push(s);
                     let kill = (1 << RAX) | (1 << 10) | (1 << 11) | ARG_REGS;
                     s = (s & !kill) | effs[&va].reads;
-                    w = (w & !kill) | effs[&va].reads | ARG_REGS | if INDIRECT_READS_RAX.load(std::sync::atomic::Ordering::Relaxed) { 1 << RAX } else { 0 };
+                    w = (w & !kill) | effs[&va].reads | ARG_REGS | if INDIRECT_READS_RAX.with(|x| x.get()) { 1 << RAX } else { 0 };
                     continue;
                 }
                 let mut e = effs[&va];

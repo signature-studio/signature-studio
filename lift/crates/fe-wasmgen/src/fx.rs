@@ -176,7 +176,7 @@ impl Fx {
                     M::Movsd | M::Movss => i.op_kind(1) == OpKind::Register,
                     _ => false,
                 };
-                if weak && !crate::xabi::XMEM.load(std::sync::atomic::Ordering::Relaxed) && i.op_register(0) != i.op_register(1) {
+                if weak && !crate::xabi::XMEM.with(|x| x.get()) && i.op_register(0) != i.op_register(1) {
                     e.xr &= !(1u16 << i.op_register(0).number());
                     e.xd |= 1u16 << i.op_register(0).number();
                 }
