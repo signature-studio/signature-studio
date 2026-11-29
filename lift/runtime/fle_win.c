@@ -333,6 +333,8 @@ static int api_trace;
 static int ptr_depth;   /* C-6 (#1346): > 0 while a pointer message's window procedure runs: the messages and the window calls inside it are traced too */
 void fle_win_api_trace_set(int on) { api_trace = on != 0; }
 int fle_win_api_trace_on(void) { return api_trace; }
+/* Issue #1550 (trace only): the guest return address of the import being run (R[4] points at it; 0 with no guest stack), so that a line names the guest code that asks */
+static uint64_t trace_ra(void) { return R[4] != 0 ? fle_ld(R[4], 8) : 0; }
 
 /* C-6 (#1346): the pointer path in the same trace. The messages named here (the mouse, the cursor, the capture, the focus and the hit test) are written by call_wndproc before and after the
  * window procedure runs, and by fle_input_defproc when DefWindowProc answers them. A message that is not named here is not written. */
@@ -369,6 +371,13 @@ static const char *trace_msg_name(uint32_t msg)
     case 0x0215u: return "WM_CAPTURECHANGED";
     case 0x02A1u: return "WM_MOUSEHOVER";
     case 0x02A3u: return "WM_MOUSELEAVE";
+    case 0x000Au: return "WM_ENABLE";       /* Issue #1550: the key path of a modal window (trace names only) */
+    case 0x001Fu: return "WM_CANCELMODE";
+    case 0x0100u: return "WM_KEYDOWN";
+    case 0x0101u: return "WM_KEYUP";
+    case 0x0102u: return "WM_CHAR";
+    case 0x0104u: return "WM_SYSKEYDOWN";
+    case 0x0111u: return "WM_COMMAND";
     default: return NULL;
     }
 }
@@ -1106,6 +1115,88 @@ void fle_imp_SendMessageA(void)
         break;
     }
     fle_imp_SendMessageW();
+}
+
+/* ---- Issue #1550: user32!IsDialogMessageA and user32!IsDialogMessageW ----
+ * BOOL f(HWND hDlg rcx, LPMSG lpMsg rdx). Learn: "Determines whether a message is intended for the specified dialog box and, if it is, processes the message";
+ * a nonzero return value means that the message was processed, so the caller does not dispatch it. The part modelled here is the one the Esc and Enter keys of a
+ * window of the dialog need: a WM_KEYDOWN whose hwnd is hDlg or one of its descendants (the parent chain of this table) and whose wParam is VK_ESCAPE (0x1B) sends
+ * WM_COMMAND with IDCANCEL (2) to hDlg; VK_RETURN (0x0D) sends WM_COMMAND with the identifier of the default push button, or IDOK (1) when there is none. Every
+ * other message and key is not processed (FALSE): TAB and the arrow keys need the focus model, which is not modelled. MSG on x64 (Learn: the structure): hwnd at 0,
+ * message at 8, wParam at 16. A CHOICE WITHOUT A SOURCE: the default push button is the first live, enabled child of hDlg with the BS_DEFPUSHBUTTON style (1) in its
+ * low four bits, and its identifier is GWLP_ID; DM_GETDEFID is not sent, because a window of a Delphi form is not a dialog procedure and DefWindowProcW does not answer
+ * that message in this model. A NULL lpMsg is a named stop (the page gives no behaviour). The A and W forms are the same here: a key message carries no text. */
+#define FLE_WM_COMMAND        0x0111u
+#define FLE_IDOK              1u
+#define FLE_IDCANCEL          2u
+#define FLE_VK_RETURN         0x0Du
+#define FLE_VK_ESCAPE         0x1Bu
+#define FLE_BS_DEFPUSHBUTTON  0x1u
+
+/* the window h is the dialog dlg or one of its descendants (a live dialog; the parent chain of the table) */
+static int in_dialog(uint64_t h, uint64_t dlg)
+{
+    int64_t i = index_of(h), d = index_of(dlg);
+
+    if (i < 0 || d < 0 || !tab[d].live) return 0;
+    for (; i >= 0; i = tab[i].parent)
+        if (i == d) return 1;
+    return 0;
+}
+
+/* the identifier of the first live, enabled child of dlg with the BS_DEFPUSHBUTTON style; 0 when there is none */
+static int default_button(uint64_t dlg, uint64_t *id)
+{
+    int64_t d = index_of(dlg), k;
+
+    if (d < 0) return 0;
+    for (k = 0; k < (int64_t)tab_n; k++) {
+        if (tab[k].live && tab[k].parent == d && tab[k].enabled && (tab[k].style & 0xFu) == FLE_BS_DEFPUSHBUTTON) {
+            *id = tab[k].wid;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void dialog_message(const char *api)
+{
+    uint64_t dlg = R[1], m = R[2], hwnd, wp, id = FLE_IDOK;
+    uint32_t message;
+
+    if (m == 0) fle_stop(api, "lpMsg is NULL: the page gives no behaviour");
+    hwnd = fle_ld(m, 8);
+    message = (uint32_t)fle_ld(m + 8, 4);
+    wp = fle_ld(m + 16, 8);
+    if (api_trace) fprintf(stderr, "window-api: %s dlg=%#" PRIx64 " hwnd=%#" PRIx64 " msg=%#x wp=%#" PRIx64 " in-dialog=%d\n", api, dlg, hwnd, message, wp, in_dialog(hwnd, dlg));
+    if (message != FLE_WM_KEYDOWN || !in_dialog(hwnd, dlg)) {
+        R[0] = 0;
+        return;
+    }
+    if (wp == FLE_VK_ESCAPE) {
+        id = FLE_IDCANCEL;
+    } else if (wp == FLE_VK_RETURN) {
+        if (!default_button(dlg, &id)) id = FLE_IDOK;
+    } else {
+        R[0] = 0;
+        return;
+    }
+    R[1] = dlg;
+    R[2] = FLE_WM_COMMAND;
+    R[8] = id;
+    R[9] = 0;
+    fle_imp_SendMessageW();
+    R[0] = 1;
+}
+
+void fle_imp_IsDialogMessageA(void)
+{
+    dialog_message("IsDialogMessageA");
+}
+
+void fle_imp_IsDialogMessageW(void)
+{
+    dialog_message("IsDialogMessageW");
 }
 
 /* user32!SetClassLongPtrW: ULONG_PTR f(HWND hWnd rcx, int nIndex rdx, LONG_PTR dwNewLong r8). Learn: "the previous value of the specified
@@ -4307,7 +4398,7 @@ void fle_imp_ShowWindow(void)
     int was, now, was_iconic, was_zoomed;
     uint32_t swp;
 
-    if (api_trace) fprintf(stderr, "window-api: ShowWindow %#" PRIx64 " cmd=%d\n", R[1], cmd);
+    if (api_trace) fprintf(stderr, "window-api: ShowWindow %#" PRIx64 " cmd=%d ra=%#" PRIx64 "\n", R[1], cmd, trace_ra());
     fle_win_check_thread(api);
     if (i < 0) return;
     if (cmd < 0 || cmd > 9) {
@@ -4431,6 +4522,7 @@ void fle_imp_EnableWindow(void)
     fle_win_check_thread(api);
     if (i < 0) return;
     was_disabled = (tab[i].style & FLE_WS_DISABLED) != 0;
+    if (api_trace) fprintf(stderr, "window-api: EnableWindow lid=%u enable=%d was-disabled=%d ra=%#" PRIx64 "\n", (unsigned)tab[i].lid, enable, was_disabled, trace_ra());
     if (enable && was_disabled) {
         tab[i].style &= ~FLE_WS_DISABLED;
         tab[i].enabled = 1;
@@ -4623,6 +4715,7 @@ static void do_activate(const char *api, int64_t i, uint64_t how)
 
     inp_ensure();
     prev = inp[t].active;
+    if (api_trace) fprintf(stderr, "window-api: activate lid=%u prev-lid=%u thread=%u api=%s ra=%#" PRIx64 "\n", (unsigned)tab[i].lid, prev >= 0 ? (unsigned)tab[prev].lid : 0u, t, api, trace_ra());
     if (prev == i) return;
     raise_activated(api, i);
     /* Learn WM_NCACTIVATE / WM_ACTIVATE: the window being deactivated gets WM_NCACTIVATE FALSE and WM_ACTIVATE WA_INACTIVE (lParam = the window being activated); the window being activated gets WM_NCACTIVATE TRUE and
@@ -4634,6 +4727,7 @@ static void do_activate(const char *api, int64_t i, uint64_t how)
     inp[t].active = i;
     /* Learn GetForegroundWindow: "the window with which the user is currently working": the model has one application, so the window that its (foreground) thread activates is the foreground window */
     if (fg_window >= 0 && fg_window < (int64_t)tab_n && tab[fg_window].owner == t) fg_window = i;
+    if (fg_window < 0) fg_window = i;   /* Issue #1550: no foreground window (the last one was destroyed): the window that the thread activates is it, as SetActiveWindow gives it */
     (void)send_to(api, i, FLE_WM_NCACTIVATE, 1, prev >= 0 ? handle_of(prev) : 0);
     (void)send_to(api, i, FLE_WM_ACTIVATE, how, prev >= 0 ? handle_of(prev) : 0);
     /* "If the window is being activated and is not minimized, the DefWindowProc function sets the keyboard focus to the window": done by DefWindowProcW(WM_ACTIVATE) below, not here. */
@@ -4801,6 +4895,8 @@ void fle_imp_SetFocus(void)
     fle_win_check_thread(api);
     inp_ensure();
     prev = inp[t].focus;
+    if (api_trace) fprintf(stderr, "window-api: SetFocus %#" PRIx64 " lid=%u enabled=%d prev-lid=%u ra=%#" PRIx64 "\n", h, h != 0 && live_index(h) >= 0 ? (unsigned)tab[live_index(h)].lid : 0u,
+                           h != 0 && live_index(h) >= 0 ? tab[live_index(h)].enabled : -1, prev >= 0 ? (unsigned)tab[prev].lid : 0u, trace_ra());
     if (h != 0) {
         i = live_index(h);
         if (i < 0) {
@@ -4855,6 +4951,7 @@ void fle_imp_SetActiveWindow(void)
     fle_win_check_thread(api);
     inp_ensure();
     i = win_arg(R[1]);
+    if (api_trace) fprintf(stderr, "window-api: SetActiveWindow %#" PRIx64 " lid=%u enabled=%d ra=%#" PRIx64 "\n", R[1], i >= 0 ? (unsigned)tab[i].lid : 0u, i >= 0 ? tab[i].enabled : -1, trace_ra());
     if (i < 0) return;
     prev = inp[t].active;
     if (tab[i].owner != t) {
@@ -4977,6 +5074,7 @@ void fle_imp_SetForegroundWindow(void)
     unsigned saved;
 
     fle_win_check_thread(api);
+    if (api_trace) fprintf(stderr, "window-api: SetForegroundWindow %#" PRIx64 " ra=%#" PRIx64 "\n", R[1], trace_ra());
     if (i < 0) return;
     r = root_of(i);
     if (!tab[r].enabled || !is_visible(r)) {
@@ -5135,7 +5233,7 @@ void fle_imp_DestroyWindow(void)
     static const char api[] = "DestroyWindow";
     int64_t i = win_arg(R[1]);
 
-    if (api_trace) fprintf(stderr, "window-api: DestroyWindow %#" PRIx64 " index=%lld\n", R[1], (long long)i);   /* Issue #1409: the close (trace line only) */
+    if (api_trace) fprintf(stderr, "window-api: DestroyWindow %#" PRIx64 " index=%lld ra=%#" PRIx64 "\n", R[1], (long long)i, trace_ra());   /* Issue #1409: the close (trace line only) */
 
     fle_win_check_thread(api);
     if (i < 0) return;
@@ -7622,10 +7720,14 @@ uint64_t fle_win_input_key_target(unsigned *thread)
     inp_ensure();
     if (fg_window >= 0 && tab[fg_window].live && tab[fg_window].owner < MAXT) {
         t = tab[fg_window].owner;
-        *thread = t;
-        if (inp[t].focus >= 0 && tab[inp[t].focus].live) return handle_of(inp[t].focus);
-        if (inp[t].active >= 0 && tab[inp[t].active].live) return handle_of(inp[t].active);
-        return 0;
+        if (inp[t].focus >= 0 && tab[inp[t].focus].live) {
+            *thread = t;
+            return handle_of(inp[t].focus);
+        }
+        if (inp[t].active >= 0 && tab[inp[t].active].live && is_enabled_chain(inp[t].active)) {
+            *thread = t;
+            return handle_of(inp[t].active);
+        }
     }
     /* S-key-target-fallback: no window was made the foreground window (SetFocus and SetActiveWindow do not set it in this model): the first thread that has a focus window takes the keys */
     for (t = 0; t < MAXT; t++)
@@ -7633,7 +7735,34 @@ uint64_t fle_win_input_key_target(unsigned *thread)
             *thread = t;
             return handle_of(inp[t].focus);
         }
+    /* Issue #1550: the foreground window is gone (input_window_destroyed) or its thread has neither a focus nor an active window that receives keys: "If no window has the keyboard focus, the
+     * active window receives" (Learn WM_KEYDOWN). A disabled window receives no keys (the owner of a modal dialog is disabled while the dialog is shown): the active window must be enabled */
+    for (t = 0; t < MAXT; t++)
+        if (inp[t].active >= 0 && tab[inp[t].active].live && is_enabled_chain(inp[t].active)) {
+            *thread = t;
+            return handle_of(inp[t].active);
+        }
     return 0;
+}
+
+/* Issue #1550 (the trace, when it is on; at most 800 lines a run): one line of the input state for a key message that the input path makes (fle_input.c translate_key): the logical id of
+ * its target window, and the foreground window, the focus and the active window of the foreground thread (logical ids; 0 when there is none). Nothing here changes the input. */
+void fle_win_input_note(const char *what, uint32_t target_lid)
+{
+    static unsigned notes;
+    unsigned t = 0, gl = 0, fl = 0, al = 0;
+
+    if (!api_trace || notes++ >= 800u) return;
+    inp_ensure();
+    if (fg_window >= 0 && tab[fg_window].live) {
+        gl = tab[fg_window].lid;
+        t = tab[fg_window].owner;
+    }
+    if (t < MAXT) {
+        if (inp[t].focus >= 0 && tab[inp[t].focus].live) fl = tab[inp[t].focus].lid;
+        if (inp[t].active >= 0 && tab[inp[t].active].live) al = tab[inp[t].active].lid;
+    }
+    fprintf(stderr, "input-state: %s target lid=%u fg lid=%u thread=%u focus lid=%u active lid=%u\n", what, (unsigned)target_lid, gl, t, fl, al);
 }
 
 /* Decision 0141 (PROVISIONAL), read-only for the browser front end (fle_appview.c): the live top-level windows in z-order, top first (the order of the list the stop report prints); the text of a window (ASCII, as the report

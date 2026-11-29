@@ -811,6 +811,8 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ("ole32.dll", "StringFromGUID2", "fle_imp_StringFromGUID2", "jmp_imp:StringFromGUID2"),
     ("vcruntime140.dll", "memset", "fle_imp_memset", "jmp_imp:memset"),
     ("api-ms-win-crt-string-l1-1-0.dll", "memset", "fle_imp_memset", "jmp_imp:memset"),
+    ("user32.dll", "IsDialogMessageA", "fle_imp_IsDialogMessageA", "jmp_imp:IsDialogMessageA"),
+    ("user32.dll", "IsDialogMessageW", "fle_imp_IsDialogMessageW", "jmp_imp:IsDialogMessageW"),
 ];
 
 /// First pseudo-VA handed out by GetProcAddress (docs/decisions/0015-virtual-modules.md). Row `k` of

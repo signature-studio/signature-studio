@@ -135,6 +135,11 @@ void fle_imp_SendMessageW(void);
 void fle_imp_SendMessageA(void);
 void fle_imp_SetClassLongPtrW(void);
 
+/* Issue #1550: user32!IsDialogMessageA and user32!IsDialogMessageW (fle_win.c): the Esc and Enter keys of a window of a dialog send WM_COMMAND (IDCANCEL, or the default push
+ * button's identifier or IDOK) to the dialog, and the message is then processed (TRUE). Every other message is FALSE. */
+void fle_imp_IsDialogMessageA(void);
+void fle_imp_IsDialogMessageW(void);
+
 /* Decision 0119 (PROVISIONAL), wall 11: wtsapi32!WTSRegisterSessionNotification: BOOL f(HWND hWnd rcx, DWORD dwFlags edx) (wtsapi32.dll is virtual module N = 37).
  * dwFlags 0 and 1 are NOTIFY_FOR_THIS_SESSION and NOTIFY_FOR_ALL_SESSIONS in the SDK header (the Learn page names them and gives no number: unconfirmed here). */
 #define FLE_NOTIFY_FOR_THIS_SESSION 0u
@@ -435,6 +440,7 @@ void fle_win_api_trace_set(int on);
 /* C-6 (#1346): the pointer path in the same trace. fle_win_api_trace_on: nonzero while the trace is on. fle_win_trace_wndproc: one wndproc: line for a pointer message (phase "in", "out" with ret, or "def"; nothing for another message).
  * fle_win_trace_query: one window-api: <name> <argument> -> <result> line. */
 int fle_win_api_trace_on(void);
+void fle_win_input_note(const char *what, uint32_t target_lid);
 void fle_win_trace_wndproc(const char *phase, const char *api, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t result, int has_result);
 void fle_win_trace_query(const char *name, uint64_t arg, uint64_t result);
 uint32_t fle_win_visible_toplevel_count(void);

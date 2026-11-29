@@ -1658,3 +1658,76 @@ fn the_guests_window_procedures_of_the_classes_the_decision_names() {
     assert_eq!(h(0x13be804, 8), "415bff2500000000");
 }
 
+
+// ---- 9. IsDialogMessageA / W (Issue #1550) ----
+
+const IDM_TOP: &str = r##"
+/* IsDialogMessageW(hDlg, &MSG) with a MSG of hwnd, message, wParam and lParam 0 (the x64 layout: hwnd 0, message 8, wParam 16, lParam 24) */
+static uint64_t idm(uint64_t dlg, uint64_t hwnd, uint64_t msg, uint64_t wp)
+{
+    uint64_t m[6] = { hwnd, msg, wp, 0, 0, 0 };
+    R[1] = dlg;
+    R[2] = A(m);
+    fle_imp_IsDialogMessageW();
+    return R[0];
+}
+/* the messages the window procedures received since ln = 0: WM_COMMAND (0x111) to the dialog or to another window */
+static void cmds(uint64_t dlg)
+{
+    unsigned i;
+    for (i = 0; i < ln; i++)
+        if (lg[i].msg == 0x111) printf("cmd %s wp=%llu lp=%llu\n", lg[i].h == dlg ? "dlg" : "other", U(lg[i].wp), U(lg[i].lp));
+    printf("sent %u\n", ln);
+}
+"##;
+
+#[test]
+fn is_dialog_message_answers_escape_and_enter_of_a_window_of_the_dialog_with_wm_command_and_leaves_the_other_messages() {
+    let o = run_src(
+        "win-isdialog",
+        IDM_TOP,
+        r#"
+    uint64_t dlg, dlg2, child, other;
+    REGP("TDlgTest", VA_REC);
+    REGP("TDlgChild", VA_REC);
+    REGP("TDlgOther", VA_REC);
+    dlg = cw_raw(0x80, S("TDlgTest"), A(empty), 0x80000000u, 0, 0, 0, 0, 0, 0, 0x400000, 0);
+    child = cw_raw(0, S("TDlgChild"), A(empty), 0x50000001u, 0, 0, 10, 10, dlg, 1000, 0x400000, 0);
+    dlg2 = cw_raw(0x80, S("TDlgTest"), A(empty), 0x80000000u, 0, 0, 0, 0, 0, 0, 0x400000, 0);
+    other = cw_raw(0x80, S("TDlgOther"), A(empty), 0x80000000u, 0, 0, 0, 0, 0, 0, 0x400000, 0);
+    printf("made %d %d %d %d\n", dlg != 0, child != 0, dlg2 != 0, other != 0);
+    ln = 0; printf("esc %llu\n", U(idm(dlg, child, 0x100, 0x1B))); cmds(dlg);
+    ln = 0; printf("enter-default %llu\n", U(idm(dlg, child, 0x100, 0x0D))); cmds(dlg);
+    ln = 0; printf("enter-no-default %llu\n", U(idm(dlg2, dlg2, 0x100, 0x0D))); cmds(dlg2);
+    ln = 0; printf("esc-on-dialog %llu\n", U(idm(dlg, dlg, 0x100, 0x1B))); cmds(dlg);
+    ln = 0; printf("keyup %llu\n", U(idm(dlg, child, 0x101, 0x1B))); cmds(dlg);
+    ln = 0; printf("space %llu\n", U(idm(dlg, child, 0x100, 0x20))); cmds(dlg);
+    ln = 0; printf("other-window %llu\n", U(idm(dlg, other, 0x100, 0x1B))); cmds(dlg);
+"#,
+    );
+    assert!(o.ok, "did not exit normally (signal {:?}): {}\n{}", o.signal, o.stderr, o.stdout);
+    assert_eq!(
+        o.stdout.lines().map(|s| s.to_string()).collect::<Vec<_>>(),
+        want(&[
+            "made 1 1 1 1",
+            "esc 1",
+            "cmd dlg wp=2 lp=0",
+            "sent 1",
+            "enter-default 1",
+            "cmd dlg wp=1000 lp=0",
+            "sent 1",
+            "enter-no-default 1",
+            "cmd dlg wp=1 lp=0",
+            "sent 1",
+            "esc-on-dialog 1",
+            "cmd dlg wp=2 lp=0",
+            "sent 1",
+            "keyup 0",
+            "sent 0",
+            "space 0",
+            "sent 0",
+            "other-window 0",
+            "sent 0",
+        ])
+    );
+}
