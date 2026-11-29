@@ -23,6 +23,10 @@ on:
   issue_comment:
     types: [created]
 
+# emcc の acorn-optimizer(node)が既定の heap(約 4 GB)を使い切るため
+# 所見は pm-work/findings/acorn-heap-oom.md
+env: {NODE_OPTIONS: "--max-old-space-size=12288"}
+
 permissions:
   contents: read
 

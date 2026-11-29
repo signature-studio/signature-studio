@@ -4,6 +4,9 @@ on:
     branches: [main]
     paths: [app/**, lift/**, ci/**, guard/**, tools/e2e/**,
       .github/workflows/deploy.yml, .github/workflows/e2e.yml]
+# emcc の acorn-optimizer(node)が既定の heap(約 4 GB)を使い切るため
+# 所見は pm-work/findings/acorn-heap-oom.md
+env: {NODE_OPTIONS: "--max-old-space-size=12288"}
 concurrency: e2e
 jobs:
   build:
