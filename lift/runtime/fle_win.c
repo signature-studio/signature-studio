@@ -140,6 +140,14 @@ static uint64_t tab_n, tab_cap;
 static int64_t fle_win_owner_tid;
 static uint32_t buffered_paint_init_count;     /* decision 0119: BufferedPaintInit calls not yet matched by BufferedPaintUnInit (the latter is not answered) */
 
+/* Issue #1578: the window table is being written, between fle_win_table_begin and fle_win_table_end (the brackets of apply_pos, CreateWindowExW, ShowWindow and destroy_tree: each ends before the
+ * first window procedure that the bracket's function calls). Counted, so that brackets nest. fle_thread.c offers the desk's compose at a slice end of a callback only while this is 0 (a table
+ * half written there would be composed). */
+static unsigned table_writing;
+void fle_win_table_begin(void) { table_writing++; }
+void fle_win_table_end(void) { if (table_writing) table_writing--; }
+unsigned fle_win_table_writing(void) { return table_writing; }
+
 static void fle_win_check_thread(const char *api)
 {
     int64_t tid = (int64_t)fle_host_tid();
@@ -1559,6 +1567,7 @@ void fle_imp_CreateWindowExW(void)
             }
         }
     }
+    fle_win_table_begin();   /* Issue #1578: the new record is written with no window procedure called, until WM_NCCREATE */
     idx = tab_n++;
     memset(&tab[idx], 0, sizeof tab[idx]);
     tab[idx].lid = next_lid++;
@@ -1615,6 +1624,7 @@ void fle_imp_CreateWindowExW(void)
     fle_st(rect + 8, 4, (uint32_t)((int32_t)x + (int32_t)cx));
     fle_st(rect + 12, 4, (uint32_t)((int32_t)y + (int32_t)cy));
     R[4] = cs;
+    fle_win_table_end();
 
     r = call_wndproc(api, tab[idx].wndproc, h, FLE_WM_NCCREATE, 0, cs);
     if (r == 0) {
@@ -3905,6 +3915,7 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
             fle_stop(api, why);
         }
     }
+    fle_win_table_begin();   /* Issue #1578: no window procedure is called until the table is whole (the end before WM_NCCALCSIZE) */
     nafter = fle_ld(wp + 8, 8);
     nx = (int32_t)fle_ld(wp + 16, 4);
     ny = (int32_t)fle_ld(wp + 20, 4);
@@ -4002,6 +4013,7 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
     if (!(zflags & FLE_SWP_NOZORDER) && !(flags & FLE_SWP_NOOWNERZORDER) && !tab[i].msgonly) owner_z_fix(i);
     if (nflags & FLE_SWP_SHOWWINDOW) tab[i].style |= FLE_WS_VISIBLE, tab[i].visible = 1, tab[i].ever_shown = 1;
     if (nflags & FLE_SWP_HIDEWINDOW) tab[i].style &= ~FLE_WS_VISIBLE, tab[i].visible = 0;
+    fle_win_table_end();
     if (sized || (nflags & FLE_SWP_FRAMECHANGED)) {
         /* WM_NCCALCSIZE with wParam FALSE: lParam a RECT, the proposed window rectangle on entry (Learn); the answer must be 0. The window rectangle is in the coordinates of the parent's client area or the screen: the same
          * numbers as the stored position. */
@@ -4467,6 +4479,7 @@ void fle_imp_ShowWindow(void)
             if (change) tab[i].restore_max = restore_max;
         }
         if (was != now || change) {
+            fle_win_table_begin();   /* Issue #1578: the flags of the change are written before WM_SHOWWINDOW (the end below) */
             if (now) {
                 tab[i].style |= FLE_WS_VISIBLE;
                 tab[i].visible = 1;
@@ -4475,6 +4488,7 @@ void fle_imp_ShowWindow(void)
             if (change) swp |= FLE_SWP_FRAMECHANGED;
             if (!do_rect) swp |= FLE_SWP_NOMOVE | FLE_SWP_NOSIZE;
             /* WM_SHOWWINDOW first (the page: it is sent when the visibility state is changed by ShowWindow), then the position change notices */
+            fle_win_table_end();
             if (was != now && cmd != FLE_SW_SHOWNORMAL && !sw_silent) (void)send_to(api, i, FLE_WM_SHOWWINDOW, now ? 1u : 0u, 0);   /* Learn WM_SHOWWINDOW: "not sent ... when the SW_SHOWNORMAL flag is specified in the call to the ShowWindow function" */
             if (!now) {
                 /* decision 0214: the windows around the one that is hidden, while it is still visible; apply_pos takes the snapshot over */
@@ -5197,10 +5211,12 @@ static void destroy_tree(const char *api, int64_t i)
     if (fle_gdc_window_destroyed) fle_gdc_window_destroyed(handle_of(i));
     if (fle_layered_window_destroyed) fle_layered_window_destroyed(handle_of(i));   /* decision 0140 */
     if (fle_raster_window_destroyed && tab[i].parent < 0) fle_raster_window_destroyed(tab[i].lid);     /* decision 0126 (S-surface-life): the surface is that of a top-level window and goes with it */
+    fle_win_table_begin();   /* Issue #1578: the window leaves the z-order and is not live, with no window procedure called in between */
     zl_remove(i);
     tab[i].live = 0;
     tab[i].destroyed = 1;
     tab[i].visible = 0;
+    fle_win_table_end();
     free(tab[i].updr);   /* decision 0247 */
     tab[i].updr = NULL;
 }

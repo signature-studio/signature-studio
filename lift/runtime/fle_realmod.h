@@ -119,6 +119,9 @@ const char *fle_realmod_running_cmdline_a(void) FLE_REALMOD_REF;
 uint64_t fle_realmod_program_image_base(const uint16_t *u, size_t n) FLE_REALMOD_REF;
 /* Issue #1499 (段 B): the full path that the program of real module idx was started from, copied to out (n bytes with the NUL); its length, or -1 when the module is not a program or the path does not fit. */
 int fle_realmod_program_file(int idx, char *out, unsigned n) FLE_REALMOD_REF;
+/* Issue #1386 (GetModuleFileNameW): the full path that LoadLibraryW gave the module (u[0..n), recorded at the first load when it is a full ASCII path), and its copy. */
+void fle_realmod_set_load_path(int idx, const uint16_t *u, size_t n) FLE_REALMOD_REF;
+int fle_realmod_load_path(int idx, char *out, unsigned n) FLE_REALMOD_REF;
 /* Issue #1499 (段 B): the protection of the program's image page at addr..addr+size (0x20 or 0x04), or 0 when the range is not in a program's image. */
 uint32_t fle_realmod_program_protect(uint64_t addr, uint64_t size) FLE_REALMOD_REF;
 

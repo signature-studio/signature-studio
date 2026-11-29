@@ -655,7 +655,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     let no_xplans: HashMap<u64, xabi::XPlan> = HashMap::new();
-    let dry = Ctx { c_mode, c_imp: &c_imp_dry, c_dispatch: 0, ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0 };
+    let dry = Ctx { c_mode, c_imp: &c_imp_dry, c_dispatch: 0, unreach: u32::from(c_mode), ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0 };
     let no_skip: HashSet<u64> = HashSet::new();
     // decision 0185: a function whose dry-run wasm body exceeds the limits of the Config (bytes, locals, bytes x locals) stays on the C path
     let (lim_bytes, lim_locals, lim_cost) = (conf.max_fn_bytes, conf.max_fn_locals, conf.max_fn_cost);
@@ -905,6 +905,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     let c_dispatch = if c_mode { module.import_func("c", "fle_hyb_dispatch", FuncType { params: vec![Ty::I64], results: vec![] }) } else { 0 };
+    // Issue #1386: the named stop before each `unreachable` of the compiled code (lower.rs trap_named): the C runtime prints the site, then the trap follows
+    let c_unreach = if c_mode { module.import_func("c", "fle_hyb_unreachable", FuncType { params: vec![Ty::I32, Ty::I64, Ty::I64], results: vec![] }) } else { 0 };
     let gs_ld = if c_mode { module.import_func("c", "fle_hyb_gs_ld8", FuncType { params: vec![Ty::I64], results: vec![Ty::I64] }) } else { 0 };
     let ti_slice = if typed { module.import_func("c", "fle_hyb_slice", FuncType { params: vec![], results: vec![] }) } else { 0 };
     let loop_slice = if typed_cfg.is_some() && any_loop {
@@ -1064,7 +1066,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         fast_ind_leaves.sort();
         fast_ind_leaves.truncate(4);
     }
-    let cx = Ctx { c_mode, c_imp: &c_imp, c_dispatch, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice };
+    let cx = Ctx { c_mode, c_imp: &c_imp, c_dispatch, unreach: c_unreach, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice };
     let mut rows: Vec<FnRow> = Vec::new();
     for &k in &closed {
         let f = &funs[&k];

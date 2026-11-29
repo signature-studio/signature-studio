@@ -30,6 +30,10 @@ void fle_imp_GetStdHandle(void);
 
 /* kernel32!GetFileType (decision 0238, provisional; it stopped by name before): FILE_TYPE_DISK for an open file of the virtual volume, else FILE_TYPE_UNKNOWN and ERROR_INVALID_HANDLE. */
 void fle_imp_GetFileType(void);
+/* Issue #1386 (the console calls of os, and the volume path of os.path): ERROR_INVALID_HANDLE for GetConsoleScreenBufferInfo and GetNumberOfConsoleInputEvents (no console); GetVolumePathNameW gives "C:\\" (fle_vol.c). */
+void fle_imp_GetConsoleScreenBufferInfo(void);
+void fle_imp_GetNumberOfConsoleInputEvents(void);
+void fle_imp_GetVolumePathNameW(void);
 
 /* Stop by name (decision 0078): kernel32!SetStdHandle, GetConsoleMode, GetConsoleOutputCP, WriteConsoleW. None returns.
  * (FlushFileBuffers, SetFilePointerEx and FindFirstFileExW are answered for the files of the virtual volume since decision 0238: fle_vfs.h.) */

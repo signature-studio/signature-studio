@@ -366,17 +366,31 @@ uint64_t fle_input_next_tick(unsigned thread)
 }
 
 /* ------------------------------------------------------------------------------------------------------------- translation of a raw event into messages */
-/* The messages made for one thread, in order, before the retrieval call picks one (a message that PM_NOREMOVE leaves stays here). */
+/* The messages made from the host's events, in order, before the retrieval calls pick them (a message that PM_NOREMOVE leaves stays here). Each one keeps the thread it is for (th): one event can make
+ * messages for two threads (a MOUSELEAVE for the window the pointer left and a MOUSEMOVE for the window it entered), and each thread takes only its own. */
 #define OUT_MAX 32u
-static struct { fle_tmsg m[OUT_MAX]; unsigned head, n; unsigned thread; } outq;
+static struct { fle_tmsg m[OUT_MAX]; unsigned th[OUT_MAX]; unsigned head, n; } outq;
+
+static unsigned outq_slot(unsigned k) { return (outq.head + k) % OUT_MAX; }
+static unsigned outq_thread(unsigned k) { return outq.th[outq_slot(k)]; }
+static void outq_drop(unsigned k)
+{
+    unsigned j;
+
+    for (j = k; j + 1 < outq.n; j++) {
+        outq.m[outq_slot(j)] = outq.m[outq_slot(j + 1)];
+        outq.th[outq_slot(j)] = outq.th[outq_slot(j + 1)];
+    }
+    outq.n--;
+}
 
 static void out_push(unsigned thread, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t ticks, int32_t px, int32_t py)
 {
     fle_tmsg *m;
 
     if (outq.n >= OUT_MAX) return;
-    outq.thread = thread;
-    m = &outq.m[(outq.head + outq.n) % OUT_MAX];
+    outq.th[outq_slot(outq.n)] = thread;
+    m = &outq.m[outq_slot(outq.n)];
     memset(m, 0, sizeof *m);
     m->hwnd = hwnd;
     m->msg = msg;
@@ -476,7 +490,8 @@ int fle_input_has_event(unsigned thread)
     fle_win_iview v;
     unsigned k;
 
-    if (outq.n && outq.thread == thread) return 1;
+    for (k = 0; k < outq.n; k++)
+        if (outq_thread(k) == thread) return 1;
     for (k = 0; k < TRK_MAX; k++)
         if (trks[k].used && trks[k].hover_due && trks[k].hover_due <= now && fle_win_input_view(trks[k].hwnd, &v) && v.owner == thread) return 1;
     if (!ev_n) return 0;
@@ -888,8 +903,37 @@ int fle_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int r
 
     if (!(qs & FLE_QS_INPUT_BITS)) return 0;
     hover_due(t);
+    if (fmin == 0 && fmax == 0) fmax = 0xFFFFFFFFu;
     for (;;) {
-        if (outq.n == 0) {
+        unsigned mine = 0;
+
+        for (k = 0; k < outq.n; k++) {
+            fle_tmsg *m;
+
+            if (outq_thread(k) != t) continue;
+            mine = 1;
+            m = &outq.m[outq_slot(k)];
+            if (!outq_target_alive(m, t)) {
+                outq_drop(k);
+                k--;
+                continue;
+            }
+            if (m->msg < fmin || m->msg > fmax) continue;
+            if (fh != 0 && fh != UINT64_MAX && m->hwnd != fh) continue;
+            *out = *m;
+            last_consumer = t;
+            if (remove) outq_drop(k);
+            /* decision 0323: the hook runs after the message has left the queue when it is removed (Wine: "if remove is TRUE, remove message first before calling hooks to avoid recursive hook calls") */
+            if (input_hook_swallows(t, out, remove)) {
+                if (!remove) outq_drop(k);
+                k--;
+                continue;
+            }
+            if (remove && (out->msg == FLE_WM_RBUTTONDOWN || out->msg == FLE_WM_RBUTTONUP)) note_rbutton(out);
+            return 1;
+        }
+        if (mine) return 0;
+        {
             unsigned et;
 
             if (!ev_n || guard++ > EV_MAX) return 0;
@@ -912,46 +956,7 @@ int fle_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int r
                 if (e.kind == FLE_IN_SYSCMD) { (void)fle_win_input_send("task-bar", e.hwnd, FLE_WM_SYSCOMMAND, (uint64_t)(uint32_t)e.data, 0); continue; }
                 translate_one(&e);
             }
-            continue;
         }
-        if (outq.thread != t) return 0;
-        if (fmin == 0 && fmax == 0) fmax = 0xFFFFFFFFu;
-        for (k = 0; k < outq.n; k++) {
-            fle_tmsg *m = &outq.m[(outq.head + k) % OUT_MAX];
-
-            if (!outq_target_alive(m, t)) {
-                unsigned j;
-
-                for (j = k; j + 1 < outq.n; j++) outq.m[(outq.head + j) % OUT_MAX] = outq.m[(outq.head + j + 1) % OUT_MAX];
-                outq.n--;
-                k--;
-                continue;
-            }
-            if (m->msg < fmin || m->msg > fmax) continue;
-            if (fh != 0 && fh != UINT64_MAX && m->hwnd != fh) continue;
-            *out = *m;
-            last_consumer = t;
-            if (remove) {
-                unsigned j;
-
-                for (j = k; j + 1 < outq.n; j++) outq.m[(outq.head + j) % OUT_MAX] = outq.m[(outq.head + j + 1) % OUT_MAX];
-                outq.n--;
-            }
-            /* decision 0323: the hook runs after the message has left the queue when it is removed (Wine: "if remove is TRUE, remove message first before calling hooks to avoid recursive hook calls") */
-            if (input_hook_swallows(t, out, remove)) {
-                if (!remove) {
-                    unsigned j;
-
-                    for (j = k; j + 1 < outq.n; j++) outq.m[(outq.head + j) % OUT_MAX] = outq.m[(outq.head + j + 1) % OUT_MAX];
-                    outq.n--;
-                }
-                k--;
-                continue;
-            }
-            if (remove && (out->msg == FLE_WM_RBUTTONDOWN || out->msg == FLE_WM_RBUTTONUP)) note_rbutton(out);
-            return 1;
-        }
-        return 0;
     }
 }
 

@@ -1731,3 +1731,244 @@ fn is_dialog_message_answers_escape_and_enter_of_a_window_of_the_dialog_with_wm_
         ])
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// 4. Two guest threads and the host's mouse (Issue #1576). The real scheduler (fle_thread.c) and the input (fle_input.c) with a second
+//    guest thread that creates its own window. Expected lines are written from the Learn pages: a window's messages go to the thread
+//    that created the window (CreateWindowEx, PostMessage, TrackMouseEvent: WM_MOUSELEAVE to the window that was left), GetMessage
+//    returns the messages of its own thread, DispatchMessage calls the procedure of the window in the context of that thread.
+// ---------------------------------------------------------------------------------------------
+
+/// The runtime files the scheduler and the input need (the list of tests/wall_fr14.rs): fle_win.c and fle_class.c from src_dir(), the others from runtime/.
+const THREAD_FILES: [&str; 23] = [
+    "fle_thread.c", "fle_win.c", "fle_class.c", "fle_event.c", "fle_sys.c", "fle_imports.c", "fle_glob.c", "fle_proc.c", "fle_callback.c", "fle_env.c", "fle_vfs.c", "fle_vmap.c", "fle_vol.c", "fle_host.c",
+    "fle_time.c", "fle_x87ctl.c", "fle_mxcsr.c", "fle_x87.c", "fle_locale.c", "fle_input.c", "fle_comctl.c", "fle_cursor.c", "fle_token.c",
+];
+
+fn thr_objs() -> &'static Vec<PathBuf> {
+    static O: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    O.get_or_init(|| {
+        let dir = work_dir().join(etxt_common::per_process("obj-thr"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut v = Vec::new();
+        for name in THREAD_FILES {
+            let ours = name == "fle_win.c" || name == "fle_class.c";
+            let base = if ours { src_dir() } else { runtime_dir() };
+            let o = dir.join(name.replace(".c", ".o"));
+            clang_c(&base.join(name), &o, ours);
+            v.push(o);
+        }
+        v
+    })
+}
+
+const THR_PRELUDE: &str = r##"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stddef.h>
+#include "fle_runtime.h"
+#include "fle_sse.h"
+#include "fle_dispatch.h"
+#include "fle_imports.h"
+#include "fle_env.h"
+#include "fle_modules.h"
+#include "fle_callback.h"
+#include "fle_class.h"
+#include "fle_sys.h"
+#include "fle_proc.h"
+#include "fle_event.h"
+#include "fle_win.h"
+#include "fle_thread.h"
+#include "fle_input.h"
+#include "fle_cursor.h"
+#include "fle_vfs.h"
+#include "fle_locale.h"
+#include "fle_sysinfo.h"
+#include "fle_x87ctl.h"
+#include "fle_mxcsr.h"
+void fle_imp_Sleep(void);
+void fle_imp_WaitForSingleObject(void);
+void fle_imp_RegisterClassW(void);
+void fle_imp_DefWindowProcW(void);
+void fle_imp__TrackMouseEvent(void);
+void fle_imp_PostMessageW(void);
+
+uint64_t R[16];
+fle_eflags FL;
+fle_xmm X[16];
+static uint64_t stk[0x4000] __attribute__((aligned(4096)));
+#define E0 ((uint64_t)(uintptr_t)stk + 0x10000 + 8)
+#define RET0 UINT64_C(0xdead0000)
+#define U(x) ((unsigned long long)(x))
+#define A(x) ((uint64_t)(uintptr_t)(x))
+#define INF 0xFFFFFFFFu
+#define VISIBLE_POPUP 0x90000000u
+
+#define CALL4(f, a, b, c, d) do { R[1] = (a); R[2] = (b); R[8] = (c); R[9] = (d); R[4] -= 8; fle_st(R[4], 8, 0xAAAA0000); f(); R[4] += 8; } while (0)
+#define CALL5(f, a, b, c, d, e) do { uint64_t sp0_ = R[4]; R[4] = (R[4] - 0x40) & ~UINT64_C(15); R[4] -= 8; fle_st(R[4], 8, 0xAAAA0000); fle_st(R[4] + 0x28, 8, (e)); \
+    R[1] = (a); R[2] = (b); R[8] = (c); R[9] = (d); f(); R[4] = sp0_; } while (0)
+#define CALL6(f, a, b, c, d, e, g) do { uint64_t sp0_ = R[4]; R[4] = (R[4] - 0x40) & ~UINT64_C(15); R[4] -= 8; fle_st(R[4], 8, 0xAAAA0000); fle_st(R[4] + 0x28, 8, (e)); fle_st(R[4] + 0x30, 8, (g)); \
+    R[1] = (a); R[2] = (b); R[8] = (c); R[9] = (d); f(); R[4] = sp0_; } while (0)
+
+typedef struct { uint64_t hwnd; uint32_t msg; uint32_t pad; uint64_t wp, lp; uint32_t time; int32_t ptx, pty; uint32_t priv; } MSGX;
+_Static_assert(sizeof(MSGX) == FLE_MSG_SIZE, "sizeof MSG");
+static uint64_t H_CREATE(uint64_t start, uint64_t param, uint32_t flags, uint64_t ptid) { CALL6(fle_imp_CreateThread, 0, 0, start, param, flags, ptid); return R[0]; }
+static uint32_t W1(uint64_t h, uint32_t ms) { CALL4(fle_imp_WaitForSingleObject, h, ms, 0, 0); return (uint32_t)R[0]; }
+static void SLEEP(uint32_t ms) { CALL4(fle_imp_Sleep, ms, 0, 0, 0); }
+static uint32_t GET(MSGX *m) { CALL4(fle_imp_GetMessageW, A(m), 0, 0, 0); return (uint32_t)R[0]; }
+static uint32_t PEEK(MSGX *m) { CALL5(fle_imp_PeekMessageW, A(m), 0, 0, 0, 1); return (uint32_t)R[0]; }
+static void DISPATCH(MSGX *m) { CALL4(fle_imp_DispatchMessageW, A(m), 0, 0, 0); }
+static uint32_t POST(uint64_t h, uint32_t m, uint64_t wp, uint64_t lp) { CALL4(fle_imp_PostMessageW, h, m, wp, lp); return (uint32_t)R[0]; }
+/* TRACKMOUSEEVENT: cbSize 24, dwFlags at 4, hwndTrack at 8, dwHoverTime at 16 (Learn TRACKMOUSEEVENT) */
+static void TRACK(uint32_t flags, uint64_t h) { uint32_t tm[6]; memset(tm, 0, sizeof tm); tm[0] = 24; tm[1] = flags; memcpy(&tm[2], &h, 8); CALL4(fle_imp__TrackMouseEvent, A(tm), 0, 0, 0); }
+static void pump(void) { MSGX m; while (PEEK(&m)) DISPATCH(&m); }
+"##;
+
+const THR_TOP_WP: &str = r##"
+#define VA_T1 0x1000
+#define VA_WP 0x2000
+static uint64_t g_a, g_b;
+static uint16_t cls_a[] = { 'T', 'A', 0 }, cls_b[] = { 'T', 'B', 0 };
+static const char *nm(uint64_t h) { return h == g_a ? "A" : h == g_b ? "B" : "?"; }
+static void regcls(uint16_t *name)
+{
+    static uint8_t wc[72];
+    uint64_t inst = 0x400000, nmp = A(name), proc = VA_WP, cur = FLE_CURSOR_HANDLE_BASE + 4u;
+    uint32_t style = 0;
+
+    memset(wc, 0, sizeof wc);
+    memcpy(wc, &style, 4);
+    memcpy(wc + 8, &proc, 8);
+    memcpy(wc + 24, &inst, 8);
+    memcpy(wc + 40, &cur, 8);
+    memcpy(wc + 64, &nmp, 8);
+    CALL4(fle_imp_RegisterClassW, A(wc), 0, 0, 0);
+}
+static uint64_t mkwin(uint16_t *cls, uint32_t style, int x, int y, int cx, int cy)
+{
+    uint64_t h, sp0 = R[4];
+    uint16_t empty[1] = { 0 };
+
+    R[4] = (R[4] - 0x80) & ~UINT64_C(15);
+    R[4] -= 8;
+    fle_st(R[4], 8, 0xAAAA0000);
+    fle_st(R[4] + 0x28, 8, (uint32_t)x); fle_st(R[4] + 0x30, 8, (uint32_t)y); fle_st(R[4] + 0x38, 8, (uint32_t)cx); fle_st(R[4] + 0x40, 8, (uint32_t)cy);
+    fle_st(R[4] + 0x48, 8, 0); fle_st(R[4] + 0x50, 8, 0); fle_st(R[4] + 0x58, 8, 0x400000); fle_st(R[4] + 0x60, 8, 0);
+    R[1] = 0; R[2] = A(cls); R[8] = A(empty); R[9] = style;
+    fle_imp_CreateWindowExW();
+    h = R[0];
+    R[4] = sp0;
+    return h;
+}
+/* the window procedure: the creation messages answered as Learn gives; the mouse and the messages the tests print are printed with the thread that runs them */
+static void wndproc(void)
+{
+    uint64_t hw = R[1], msg = R[2], wp = R[8], lp = R[9];
+
+    if (msg == 0x81) { R[0] = 1; return; }
+    if (msg == 0x83 || msg == 0x01) { R[0] = 0; return; }
+    if (msg == 0x84 || msg == 0x20 || msg == 0x21) { CALL4(fle_imp_DefWindowProcW, hw, msg, wp, lp); return; }
+    if (msg == 0x200 || msg == 0x2A3 || msg == 0x8001) printf("%s wndproc %llx thread %u\n", nm(hw), U(msg), fle_thread_current());
+    R[0] = 0;
+}
+"##;
+
+fn thr_top(extra: &str, entries: &[(&str, &str)]) -> String {
+    let mut t = format!("{THR_TOP_WP}{extra}\n");
+    let rows: Vec<String> = entries.iter().map(|(va, f)| format!("{{ {va}, {f} }}")).collect();
+    let mut all = rows;
+    all.push("{ VA_WP, wndproc }".to_string());
+    t += &format!("const fle_fn_entry fle_dispatch_table[] = {{ {} }};\nconst uint64_t fle_dispatch_count = {};\n", all.join(", "), all.len());
+    t
+}
+
+fn run_thr(name: &str, top: &str, body: &str) -> Out {
+    let dir = work_dir();
+    let uname = etxt_common::uniq(name);
+    let c = dir.join(format!("{uname}.c"));
+    let exe = dir.join(&uname);
+    let src = format!(
+        "{THR_PRELUDE}\n{top}\nint main(void)\n{{\n    setvbuf(stdout, NULL, _IONBF, 0);\n    R[4] = E0;\n    fle_st(E0, 8, RET0);\n    fle_teb_set_stack(A(stk), A(stk) + sizeof stk);\n{body}\n    return 0;\n}}\n"
+    );
+    std::fs::write(&c, src).unwrap();
+    let mut cmd = Command::new("clang");
+    cmd.args(["-O0", "-std=gnu11", "-w", "-fPIE", "-pthread", "-I"]).arg(src_dir()).arg("-I").arg(runtime_dir());
+    cmd.arg(manifest().join("tests/support/mutex_real_stub.c"));
+    for o in thr_objs() {
+        cmd.arg(o);
+    }
+    let cc = cmd.arg("-o").arg(&exe).arg(&c).arg("-lm").env("TMPDIR", dir.join("tmp")).output().expect("clang not found");
+    assert!(cc.status.success(), "clang failed for {name}: {}", String::from_utf8_lossy(&cc.stderr));
+    let r = Command::new(&exe).env("TMPDIR", dir.join("tmp")).output().expect("run failed");
+    Out {
+        stdout: String::from_utf8_lossy(&r.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&r.stderr).to_string(),
+        signal: r.status.signal(),
+        ok: r.status.success(),
+    }
+}
+
+#[test]
+fn a_move_across_two_threads_gives_the_leave_to_the_thread_of_the_old_window_and_the_move_to_the_other_thread() {
+    // Learn TRACKMOUSEEVENT: TME_LEAVE on A; the pointer leaves A for B (owned by the second thread): WM_MOUSELEAVE goes to A (the first thread's window) and WM_MOUSEMOVE to B.
+    // Each thread retrieves the message of its own window: the second thread's GetMessageW gets the move, the first thread's PeekMessageW the leave. The window procedure runs in the owner's context.
+    let top = thr_top(
+        "static void t1(void) { MSGX m; g_b = mkwin(cls_b, VISIBLE_POPUP, 500, 100, 200, 200); printf(\"t1 made B\\n\"); GET(&m); printf(\"t1 got %x on %s\\n\", m.msg, nm(m.hwnd)); DISPATCH(&m); R[0] = 0; }",
+        &[("VA_T1", "t1")],
+    );
+    let o = run_thr(
+        "thr-leave",
+        &top,
+        r#"
+    uint64_t th;
+    regcls(cls_a);
+    regcls(cls_b);
+    g_a = mkwin(cls_a, VISIBLE_POPUP, 100, 100, 300, 200);
+    th = H_CREATE(VA_T1, 0, 0, 0);
+    SLEEP(5);
+    fle_input_host_mouse(FLE_IN_MOVE, 150, 150, 0);
+    pump();
+    TRACK(FLE_TME_LEAVE, g_a);
+    fle_input_host_mouse(FLE_IN_MOVE, 600, 200, 0);
+    SLEEP(5);
+    pump();
+    W1(th, INF);
+    printf("end\n");
+"#,
+    );
+    assert!(!o.stderr.contains("another thread owns"), "{}", o.stderr);
+    assert!(o.ok, "stderr: {}\nstdout: {}", o.stderr, o.stdout);
+    assert_eq!(
+        o.stdout.lines().collect::<Vec<_>>(),
+        ["t1 made B", "A wndproc 200 thread 0", "t1 got 200 on B", "B wndproc 200 thread 1", "A wndproc 2a3 thread 0", "end"]
+    );
+}
+
+#[test]
+fn a_post_message_to_a_window_of_another_thread_is_taken_by_its_owner_and_dispatched_in_its_context() {
+    // Learn PostMessageW: the message is put "in the message queue associated with the thread that created the specified window"; the owner's GetMessageW takes it, and DispatchMessageW calls the
+    // window procedure "in the context of the thread that owns the window" (the window procedure's thread here is the second thread's index, 1).
+    let top = thr_top(
+        "static void t1(void) { MSGX m; g_b = mkwin(cls_b, VISIBLE_POPUP, 500, 100, 200, 200); printf(\"t1 made B\\n\"); GET(&m); printf(\"t1 got %x on %s\\n\", m.msg, nm(m.hwnd)); DISPATCH(&m); R[0] = 0; }",
+        &[("VA_T1", "t1")],
+    );
+    let o = run_thr(
+        "thr-post",
+        &top,
+        r#"
+    uint64_t th;
+    regcls(cls_a);
+    regcls(cls_b);
+    g_a = mkwin(cls_a, VISIBLE_POPUP, 100, 100, 300, 200);
+    th = H_CREATE(VA_T1, 0, 0, 0);
+    SLEEP(5);
+    printf("post %u\n", POST(g_b, 0x8001, 5, 6));
+    W1(th, INF);
+    printf("end\n");
+"#,
+    );
+    assert!(o.ok, "stderr: {}\nstdout: {}", o.stderr, o.stdout);
+    assert_eq!(o.stdout.lines().collect::<Vec<_>>(), ["t1 made B", "post 1", "t1 got 8001 on B", "B wndproc 8001 thread 1", "end"]);
+}

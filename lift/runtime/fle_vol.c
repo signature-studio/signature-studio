@@ -238,6 +238,43 @@ void fle_imp_QueryDosDeviceW(void)
     R[0] = (uint32_t)(len + 2);
 }
 
+/* Issue #1386 (the console calls of Python's os module): kernel32!GetConsoleScreenBufferInfo (BOOL f(HANDLE rcx, PCONSOLE_SCREEN_BUFFER_INFO rdx)) and
+ * kernel32!GetNumberOfConsoleInputEvents (BOOL f(HANDLE rcx, LPDWORD rdx)). MSDN: the handle must be a console handle. This run has no console
+ * (GetStdHandle answers NULL) and every other handle is a file or an object of another kind, so the call fails with ERROR_INVALID_HANDLE (6). */
+void fle_imp_GetConsoleScreenBufferInfo(void)
+{
+    fle_vol_check_thread("GetConsoleScreenBufferInfo");
+    fail(6u, 0u);
+}
+
+void fle_imp_GetNumberOfConsoleInputEvents(void)
+{
+    fle_vol_check_thread("GetNumberOfConsoleInputEvents");
+    fail(6u, 0u);
+}
+
+/* Issue #1386 (Python's os.path): kernel32!GetVolumePathNameW, BOOL f(LPCWSTR lpszFileName rcx, LPWSTR lpszVolumePathName rdx, DWORD cchBufferLength r8d).
+ * MSDN: the volume mount point of the path, with its trailing backslash. The one volume is C: (fle_vfs.h). A name with the drive letter C:, or a name
+ * without one (relative, or rooted: the current directory is on C:), gives "C:\" (4 units with the NUL). Another drive letter, a UNC or \\?\ name, an
+ * empty name and a buffer shorter than 4 units stop by name (the page's error for a short buffer is not read here). */
+void fle_imp_GetVolumePathNameW(void)
+{
+    static const char api[] = "GetVolumePathNameW";
+    static const uint16_t vol[] = { 'C', ':', '\\', 0 };
+    uint16_t *s;
+    size_t n = 0;
+
+    fle_vol_check_thread(api);
+    s = fle_w_read_alloc(api, R[1], 259, &n);
+    if (n == 0) fle_stop(api, "empty name is not defined here");
+    if (n >= 2 && s[1] == ':' && fle_w_fold(s[0]) != 'c') fle_stop(api, "a drive letter other than C: (no volume is mounted there)");
+    if (n >= 2 && s[0] == '\\' && s[1] == '\\') fle_stop(api, "UNC and \\\\?\\ names are not implemented");
+    free(s);
+    if ((uint32_t)R[8] < 4u) fle_stop(api, "buffer shorter than 4 units (the page's error for a short buffer is not read here)");
+    fle_w_write(R[2], vol, 4);
+    R[0] = 1;
+}
+
 /* ---- DuplicateHandle ----
  * MSDN (DuplicateHandle). The handles it can make here: for the current process (the pseudo handle of GetCurrentProcess,
  * -1, or a real process handle it issued) as source and as target. A pseudo handle of GetCurrentProcess or

@@ -61,6 +61,8 @@ uint64_t fle_time_now_filetime(void);
 void fle_imp_GetSystemTime(void);
 void fle_imp_GetLocalTime(void);
 void fle_imp_GetSystemTimeAsFileTime(void);
+/* Issue #1386 (Python's time.get_clock_info): kernel32!GetSystemTimeAdjustment: BOOL f(PDWORD rcx, PDWORD rdx, PBOOL r8). fle_time.c. */
+void fle_imp_GetSystemTimeAdjustment(void);
 void fle_imp_GetTickCount64(void);
 
 /* kernel32!GetTimeZoneInformation: DWORD f(LPTIME_ZONE_INFORMATION). rcx. */

@@ -1107,6 +1107,93 @@ fn a_file_handle_truncated_to_32_bits_is_still_the_handle_but_a_stranger_stops_b
 }
 
 #[test]
+fn file_information_by_handle_ex_and_the_final_path_name_answer_for_a_virtual_file() {
+    // Issue #1386 (the 10th attempt): Python's os.stat and os.path.realpath. GetFileInformationByHandleEx (MSDN: FILE_BASIC_INFO 40 bytes,
+    // FILE_STANDARD_INFO 24 bytes, FILE_ATTRIBUTE_TAG_INFO 8 bytes) and GetFinalPathNameByHandleW (MSDN: VOLUME_NAME_DOS gives "\\?\" and the
+    // path; the return value is the length without the NUL, or with it when the buffer is too small, and nothing is written then).
+    let dir = work();
+    let host = dir.join(format!("{}.bin", etxt_common::per_process("dlg1-ex-host")));
+    std::fs::write(&host, b"hello").unwrap();
+    let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    let list = format!("C:\\p\\a.bin\t{}\t{sha}\n", host.display());
+    let (rc, out, err) = vfs_seed_run(
+        "fileinfo-ex",
+        list.as_bytes(),
+        r#"
+    static const uint16_t fa[] = { 'C', ':', '\\', 'p', '\\', 'a', '.', 'b', 'i', 'n', 0 };
+    uint64_t ha = VS_CALL(fle_imp_CreateFileW, VS_A(fa), 0x80000000u, 1, 0, 3, 0x80, 0);
+    uint8_t b[40];
+    uint64_t r;
+    uint32_t attrs = 0, links = 0, tag = 9, info[13];
+    uint64_t wt = 0, ch = 0, alloc = 0, eof = 0;
+    VS_CALL(fle_imp_GetFileInformationByHandle, ha, VS_A(info));
+    memset(b, 0xAA, sizeof b);
+    r = VS_CALL(fle_imp_GetFileInformationByHandleEx, ha, 0, VS_A(b), 40);
+    memcpy(&wt, b + 16, 8);
+    memcpy(&ch, b + 24, 8);
+    memcpy(&attrs, b + 32, 4);
+    printf("basic %llu same-attrs %d change-is-write %d\n", (unsigned long long)r, attrs == info[0], wt == ch);
+    memset(b, 0xAA, sizeof b);
+    r = VS_CALL(fle_imp_GetFileInformationByHandleEx, ha, 1, VS_A(b), 24);
+    memcpy(&alloc, b, 8);
+    memcpy(&eof, b + 8, 8);
+    memcpy(&links, b + 16, 4);
+    printf("standard %llu alloc %llu eof %llu links %u del %u dir %u\n", (unsigned long long)r, (unsigned long long)alloc, (unsigned long long)eof, links, b[20], b[21]);
+    r = VS_CALL(fle_imp_GetFileInformationByHandleEx, ha, 9, VS_A(b), 8);
+    memcpy(&attrs, b, 4);
+    memcpy(&tag, b + 4, 4);
+    printf("tag %llu same-attrs %d reparse %u\n", (unsigned long long)r, attrs == info[0], tag);
+    {
+        /* FileIdInfo (Python's st_ino): the serial and the id of GetFileInformationByHandle (this is the first file asked about: id 1) */
+        uint64_t vs = 0, fid = 0;
+        memset(b, 0xAA, sizeof b);
+        r = VS_CALL(fle_imp_GetFileInformationByHandleEx, ha, 18, VS_A(b), 24);
+        memcpy(&vs, b, 8);
+        memcpy(&fid, b + 8, 8);
+        printf("id %llu serial %llx fileid %llu same %d\n", (unsigned long long)r, (unsigned long long)vs, (unsigned long long)fid, (uint32_t)vs == info[7] && fid == info[12]);
+    }
+    {
+        uint16_t p[32];
+        char s[32];
+        uint64_t n = VS_CALL(fle_imp_GetFinalPathNameByHandleW, ha, 0, 0, 0);
+        int i;
+        printf("final-size %llu\n", (unsigned long long)n);
+        memset(p, 0, sizeof p);
+        n = VS_CALL(fle_imp_GetFinalPathNameByHandleW, ha, VS_A(p), 14, 0);
+        printf("final-short %llu unit0 %x\n", (unsigned long long)n, p[0]);
+        memset(p, 0, sizeof p);
+        n = VS_CALL(fle_imp_GetFinalPathNameByHandleW, ha, VS_A(p), 15, 0);
+        for (i = 0; i < 32; i++) s[i] = (char)p[i];
+        printf("final %llu %s\n", (unsigned long long)n, s);
+    }
+    VS_CALL(fle_imp_CloseHandle, ha);
+    r = VS_CALL(fle_imp_GetFileInformationByHandleEx, ha, 0, VS_A(b), 40);
+    printf("closed %llu err %llu\n", (unsigned long long)r, (unsigned long long)VS_CALL(fle_imp_GetLastError, 0));
+"#,
+    );
+    assert_eq!(rc, 0, "{out} {err}");
+    let l: Vec<&str> = out.lines().skip_while(|s| !s.starts_with("rc ")).skip(1).collect();
+    assert_eq!(
+        l,
+        [
+            // the attributes are those of GetFileInformationByHandle; the change time is the last write time (no change time on the virtual volume)
+            "basic 1 same-attrs 1 change-is-write 1",
+            // AllocationSize: 5 bytes in a 4096-byte cluster; EndOfFile 5; one link; not delete-pending; not a directory
+            "standard 1 alloc 4096 eof 5 links 1 del 0 dir 0",
+            // no reparse point on the virtual volume
+            "tag 1 same-attrs 1 reparse 0",
+            // FileIdInfo: the volume serial of the GetFileInformationByHandle answer, and the file id 1 (the high half 0)
+            "id 1 serial 464c5601 fileid 1 same 1",
+            // "C:\p\a.bin" is 10 units: the DOS form adds "\\?\" (4 units): 14 without the NUL, 15 with it
+            "final-size 15",
+            "final-short 15 unit0 0",
+            r"final 14 \\?\C:\p\a.bin",
+            "closed 0 err 6",
+        ]
+    );
+}
+
+#[test]
 fn get_file_information_by_handle_and_set_end_of_file_work_on_the_volume() {
     let dir = work();
     let host = dir.join(format!("{}.bin", etxt_common::per_process("dlg1-info-host")));

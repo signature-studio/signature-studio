@@ -138,6 +138,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     clipProbe: (id) => post({ t: 'clipboard-probe', id }),      // #1406: the engine's question about the formats asks the page whether there is text
     inputPoll,
     inputDone,
+    deskPoll: deskNotify,
   };
   // the engine reads its packs from the bytes the page loaded (decision 0221: the libc file calls are answered from them)
   const dllPack = hostPackFromBytes(m.assets.dll);
@@ -278,7 +279,7 @@ function clearMoveTimer(): void {
   if (moveFlushTimer !== null) { cancelDeadlineWait(moveFlushTimer); moveFlushTimer = null; }
 }
 function inputPoll(ptr: number, max: number): number {
-  noteSwitch();
+  noteSwitch(true);
   deskPoll();   // Issue #1520: before the driver exists too (the start-up): the picture is shown at the scheduler's points
   const d = driver, mem = fruity?.memory;
   if (!ring || !d || !d.ready || !mem) return 0;
@@ -700,15 +701,26 @@ let idleAt = -Infinity;
 
 // Issue #1548: the start's counts, before the first idle: the scheduler's points (switches), the longest stretch between two of them (ms), the composes and the composes that changed the picture.
 // They go to the page once, with the first idle (the page's details: start_counts), so that a measurement can read them; nothing here changes what the engine does.
-const startCounts = { switches: 0, gapMaxMs: 0, composes: 0, changes: 0 };
-let lastSwitchAt = -Infinity;
+// Issue #1578: the offers of a compose are the scheduler's points and the slice ends inside a callback (deskNotify). gapMaxMs is the longest stretch between two offers of either kind; schedGapMaxMs is the
+// Issue #1548 definition (between two scheduler points only), kept so that the two can be read side by side; offers counts the slice ends that offered.
+const startCounts = { switches: 0, gapMaxMs: 0, schedGapMaxMs: 0, offers: 0, composes: 0, changes: 0 };
+let lastSwitchAt = -Infinity, lastSchedAt = -Infinity;
 let startMarked = false;
-function noteSwitch(): void {
+function noteSwitch(sched: boolean): void {
   if (driver?.ready) return;
   const w = performance.now();
   if (lastSwitchAt > -Infinity) startCounts.gapMaxMs = Math.max(startCounts.gapMaxMs, w - lastSwitchAt);
   lastSwitchAt = w;
+  if (!sched) { startCounts.offers++; return; }
+  if (lastSchedAt > -Infinity) startCounts.schedGapMaxMs = Math.max(startCounts.schedGapMaxMs, w - lastSchedAt);
+  lastSchedAt = w;
   startCounts.switches++;
+}
+/** Issue #1578: a slice end of the engine inside a callback (lift/runtime/fle_thread.c, fle_progress_slice; the runtime asks only while no window table is being written): the same offer as a
+ * scheduler point makes (deskPoll: at most every DESK_POLL_MS). Nothing is read from the input ring and nothing is queued here. */
+function deskNotify(): void {
+  noteSwitch(false);
+  deskPoll();
 }
 function deskPoll(): void {
   const t = performance.now();

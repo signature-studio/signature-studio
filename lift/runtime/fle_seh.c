@@ -389,6 +389,25 @@ static size_t landed_append(char *b, size_t cap, size_t used)
     return rec_put(b, cap, used, "%s]", landed.frames > LANDED_TRAIL ? " ..." : "");
 }
 
+/* #1386 (the stop record, fle_realmod.c calls it when it is linked): the last exception that a landing took, with its class and message, before the stack words; and, when a
+ * dispatch is in progress, the frames that its search has visited (record_append). Prints nothing for a part that has not happened. */
+void fle_seh_stop_landed(void)
+{
+    char b[480];
+    size_t used;
+
+    if (landed.count != 0) {
+        used = landed_append(b, sizeof b, 0);
+        b[used < sizeof b ? used : sizeof b - 1] = 0;
+        fprintf(stderr, "fle: stop record: %s\n", b + (b[0] == ';' ? 2 : 0));
+    }
+    if (fle_seh_cur != NULL && trail_n > 0) {
+        used = record_append(b, sizeof b, 0, 0);
+        b[used < sizeof b ? used : sizeof b - 1] = 0;
+        fprintf(stderr, "fle: stop record: a dispatch in progress (%u frame(s) searched):%s\n", trail_n, b);
+    }
+}
+
 /* ---- the virtual unwind of one frame (Learn: x64 exception handling, "Unwind procedure" and "UNWIND_CODE") ---- */
 static uint32_t ia2_last_code;      /* decision 0191 (diagnostics only): the code and the argument pointer of the RaiseException being dispatched, to name a delay-load failure in the stop below */
 static uint64_t ia2_last_args;
@@ -418,7 +437,7 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
     int first = 1;
     unsigned guard = 0;
     unsigned regf = 0;
-    uint64_t foff = 0;
+    uint64_t foff = 0, fixed_base = 0;
 
     memset(f, 0, sizeof *f);
     f->control_pc = pc;
@@ -457,6 +476,7 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
             if (off <= prolog) stop_at(api, "ControlPc is in the prolog of its function (a return address inside a prolog: not modelled)", pc);
             f->flags = fl;
             f->establisher = regf ? c->g[regf] - foff : rsp;
+            fixed_base = f->establisher;   /* Issue #1386 (①, a record): the fixed allocation's base (the body's RSP, or the frame register less its offset) */
         }
         for (i = 0; i < ncodes; i++) {
             uint16_t slot = ld16(codes + 2ull * i);
@@ -467,6 +487,7 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
             switch (op) {
             case 0: /* UWOP_PUSH_NONVOL */
                 c->g[info] = ld64(rsp);
+                if (info == 13) fprintf(stderr, "fle: seh unwind: frame of %#llx restores R13 = %#llx from the slot %#llx\n", (unsigned long long)f->func, (unsigned long long)c->g[13], (unsigned long long)rsp);
                 rsp += 8;
                 break;
             case 1: /* UWOP_ALLOC_LARGE */
@@ -489,7 +510,11 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
             case 4: /* UWOP_SAVE_NONVOL */
                 v = 8ull * ld16(codes + 2ull * (i + 1));
                 i += 1;
+                if (base_save != fixed_base)   /* Issue #1386 (①, a record): the offset is from the fixed allocation's base (Learn: UWOP_SAVE_NONVOL); the running RSP differs once an allocation or a push of the prolog is undone before this code */
+                    fprintf(stderr, "fle: seh unwind: SAVE_NONVOL of register %u in the frame of %#llx: the running base %#llx, the fixed base %#llx, the slot %#llx (the offset %#llx)\n", (unsigned)info,
+                            (unsigned long long)f->func, (unsigned long long)base_save, (unsigned long long)fixed_base, (unsigned long long)(base_save + v), (unsigned long long)v);
                 c->g[info] = ld64(base_save + v);
+                if (info == 13) fprintf(stderr, "fle: seh unwind: frame of %#llx restores R13 = %#llx from the slot %#llx (SAVE_NONVOL)\n", (unsigned long long)f->func, (unsigned long long)c->g[13], (unsigned long long)(base_save + v));
                 break;
             case 5: /* UWOP_SAVE_NONVOL_FAR */
                 v = (uint64_t)ld16(codes + 2ull * (i + 1)) | ((uint64_t)ld16(codes + 2ull * (i + 2)) << 16);
@@ -641,6 +666,19 @@ void fle_seh_raise(void)
         fle_stop(api, why);
     }
     if (args == 0) n = 0;
+    fprintf(stderr, "fle: seh raise: code %#x, R13 %#llx, R4 %#llx, R5 %#llx, the return address %#llx\n", (unsigned)code, (unsigned long long)R[13], (unsigned long long)R[4], (unsigned long long)R[5], (unsigned long long)ld64(R[4]));
+    if (n >= 1) {   /* #1386 (a record): the class of the exception object (argument 0), which names the failure that raised it */
+        char cls[96];
+        fprintf(stderr, "fle: seh raise: arguments %#llx %#llx %#llx (%u)\n", (unsigned long long)ld64(args), (unsigned long long)(n >= 2 ? ld64(args + 8) : 0),
+                (unsigned long long)(n >= 3 ? ld64(args + 16) : 0), (unsigned)n);
+        if (class_of(ld64(args), cls, sizeof cls)) fprintf(stderr, "fle: seh raise: argument 0 is an object of class %s\n", cls);
+        if (n >= 2 && class_of(ld64(args + 8), cls, sizeof cls)) {   /* #1386: Delphi's exception object is the second argument (a record) */
+            char msg[96];
+
+            fprintf(stderr, "fle: seh raise: argument 1 is an object of class %s\n", cls);
+            if (msg_of(ld64(args + 8), msg, sizeof msg)) fprintf(stderr, "fle: seh raise: argument 1 message \"%s\"\n", msg);
+        }
+    }
     memset(&d, 0, sizeof d);
     for (i = 0; i < 16; i++) d.raise.g[i] = R[i];
     d.raise.rip = ld64(R[4]);
@@ -758,6 +796,7 @@ void fle_seh_unwind_ex(void)
             int32_t disp;
 
             if (is_target) fle_st(rec + 4, 4, ld32(rec + 4) | EXC_TARGET_UNWIND);
+            fprintf(stderr, "fle: seh unwind: handler of the frame at %#llx (establisher %#llx)\n", (unsigned long long)f.control_pc, (unsigned long long)f.establisher);
             ctx_to_guest(ctx, &c);
             make_dc(dc, &f, target_ip, ctx);
             calls++;
@@ -793,6 +832,12 @@ void fle_seh_unwind_ex(void)
             pend.valid = 1;
             pend.c = c;
             pend.rax = retval;
+            /* Issue #1386 (①, a record): the RSP at the raise, the RSP at the landing, and the target frame's stack: its entry RSP (the return slot) plus 8, less its body RSP, is the bytes it took */
+            fprintf(stderr, "fle: seh landing rsp: the raise %#llx, the landing %#llx, the target's entry %#llx, the establisher %#llx, the frame %lld bytes\n", (unsigned long long)d->raise.g[4],
+                    (unsigned long long)c.g[4], (unsigned long long)f.entry_sp, (unsigned long long)f.establisher, (long long)(f.entry_sp + 8 - c.g[4]));
+            fprintf(stderr, "fle: seh landing: target frame %#llx, R13 %#llx, the landing %#llx, the landing RSP %#llx, RBP %#llx, the frame's return slot %#llx (establisher %#llx)\n",
+                    (unsigned long long)f.control_pc, (unsigned long long)c.g[13], (unsigned long long)target_ip, (unsigned long long)c.g[4], (unsigned long long)c.g[5],
+                    (unsigned long long)f.entry_sp, (unsigned long long)f.establisher);
             reg->land_ip = target_ip;
             landed_record(d->code, d->flags, target_ip);
             fle_seh_top = reg;

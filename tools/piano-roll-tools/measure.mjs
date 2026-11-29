@@ -24,6 +24,7 @@
 //   acceptSearch (riff machine: { grid, candidates, tried (the candidates pressed), reopened (the window opened again after a close), pressedAt (the ratios of the candidates whose press changed the window's look), closed ({ fx, fy, notes } of each press that closed the window), popups, warnings, found ({ fx, fy } or null), foundWindows (the top-level windows after the Accept's press) }),
 //   stopLines (the engine's stop lines: "== stop:" (also "returned from entry", which a run that goes on prints too), "fle:", "fruity: exit code", "runtime message:"), windowNew (the top-level windows that appeared with the action: { cls, title, x, y, w, h, visible, painted (its most common colour covers less than 95%), dominantShare, children }; null when none; children: { cls, text, vis, x, y, w, h } with x, y the guest's absolute position),
 //   elapsedMs (the page's timeline: the first idle, in ms from the navigation), preBootBytes (the assetsReport bytes), nproc, loadavg, room (the guest's screen, window.__app.screen.guest),
+//   pythonLoaded (#1386 stage 1: true when the engine's log has the line "realmod: loaded <key>python312.dll" (the key of the plugin, e.g. python.python312.dll), which the runtime writes when LoadLibraryW of the Python DLL returns its handle; false otherwise),
 //   logTail (the last 12 lines of the engine's log, in order: the order of the stop), steps (what the tool did, in order).
 import fs from 'node:fs';
 import os from 'node:os';
@@ -57,6 +58,8 @@ const START_CREATING = { fx: 0.5, fy: 0.847 };
 const ACCEPT_GRID = { cols: 12, rows: 32 };
 const PRESS_HOLD_MS = 120;
 const SETTLE_MS = 250;
+// the engine's line names the real module by its plugin key (lift/plugins/python312/plugin.tsv: python.python312.dll), so the prefix is not fixed
+const PYTHON_LOADED_LINE = /^realmod: loaded (?:[a-z0-9_-]+\.)*python312\.dll$/;
 const ACTION_WAIT_MS = 3000;
 const OPEN_LIMIT_MS = 120000;
 const POLL_MS = 500;
@@ -241,6 +244,7 @@ async function runOnce(bundleDir, tool, dpr, { logFile, shotDir }) {
   const res = {
     tool, dpr, error: null, engine: null, stopped: null, presentedDelta: null, notes: null, noteRects: null, noteColour: null, noteWindow: null, acceptSearch: null,
     notesNote: 'riff machine only: the Accept is searched (acceptSearch); countNotes on the Piano roll window (table rectangle) after the press that closed the window, against the picture before that press; chord-progression: not counted. NOT a count of the notes on this screen: the rule takes a window highlight or background colour (pm-work/findings/riff-accept-1430.md)',
+    pythonLoaded: null,
     missingPaths: [], stopLines: [], windowNew: null, warnings: [], warningBox: null, elapsedMs: null, preBootBytes: null, nproc: os.availableParallelism(), loadavg: null, room: null, logTail: [], logLengthAtItem: null, steps,
   };
   const { out } = await bootBundle(bundleDir, {
@@ -301,6 +305,7 @@ async function runOnce(bundleDir, tool, dpr, { logFile, shotDir }) {
         res.missingPaths = (await evaluate(LOG_FROM(firstLog))).map((l) => l.replace(/^\[err\] /, '')).filter((l) => l.startsWith('missing-path:'));
         res.stopLines = lines.filter((l) => STOP_LINES.test(l));
         res.stopped = ['stopped', 'exited', 'error'].includes(end.state) || lines.some((l) => STOP_LINE.test(l));
+        res.pythonLoaded = lines.some((l) => PYTHON_LOADED_LINE.test(l));
         res.logTail = lines.slice(-12);
         if (logFile) fs.appendFileSync(logFile, `# dpr ${dpr}: the engine's log (${lines.length} lines; logLengthAtItem ${res.logLengthAtItem})\n${lines.join('\n')}\n`);
       };

@@ -33,6 +33,7 @@ fn compile_cli(args: &[String]) -> ExitCode {
     let mut rva_tables_file: Option<String> = None;
     let mut seeds_file: Option<String> = None;
     let mut rel_sites: Option<String> = None;
+    let mut rva_jumptabs: Option<String> = None;
     let mut report: Option<String> = None;
     let mut i = 3;
     while i < args.len() {
@@ -104,6 +105,10 @@ fn compile_cli(args: &[String]) -> ExitCode {
                 rel_sites = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--rva-jumptabs" if i + 1 < args.len() => {
+                rva_jumptabs = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--seeds" if i + 1 < args.len() => {
                 seeds_file = Some(args[i + 1].clone());
                 i += 1;
@@ -150,6 +155,11 @@ fn compile_cli(args: &[String]) -> ExitCode {
     }
     let t0 = std::time::Instant::now();
     let mut specs: Vec<fe_decode::Spec> = fe_decode::jumptab::FLENGINE.iter().chain(fe_decode::jumptab::ILTOOLS_6000000).copied().collect();
+    if let Some(p) = rva_jumptabs {
+        let text = std::fs::read_to_string(&p).expect("rva jumptabs");
+        let base = fe_pe::Pe::parse(&data).expect("pe").optional.image_base;
+        specs.extend(fe_decode::jumptab::rva_table_specs(base, &text).expect("rva jumptabs"));
+    }
     let mut rel_targets: std::collections::HashSet<u64> = std::collections::HashSet::new();
     if let Some(p) = rel_sites {
         let rs = rel_site_specs(&data, &p);

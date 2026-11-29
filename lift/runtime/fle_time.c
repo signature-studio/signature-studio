@@ -193,6 +193,21 @@ void fle_imp_GetSystemTimeAsFileTime(void)
     fle_st(out + 4, 4, ft >> 32);
 }
 
+/* kernel32!GetSystemTimeAdjustment (Issue #1386: Python's time.get_clock_info). BOOL f(PDWORD lpTimeAdjustment rcx, PDWORD lpTimeIncrement rdx,
+ * PBOOL lpTimeAdjustmentDisabled r8); units 100 ns. The virtual clock has no adjustment in progress: the adjustment equals the increment, and the
+ * increment is the usual tick of 15.625 ms (156250 units; a choice, the page gives no value of this environment). No NULL pointer is defined. */
+void fle_imp_GetSystemTimeAdjustment(void)
+{
+    uint64_t adj = fle_need_ptr("GetSystemTimeAdjustment", R[1], "lpTimeAdjustment is NULL (not defined by the page)");
+    uint64_t inc = fle_need_ptr("GetSystemTimeAdjustment", R[2], "lpTimeIncrement is NULL (not defined by the page)");
+    uint64_t dis = fle_need_ptr("GetSystemTimeAdjustment", R[8], "lpTimeAdjustmentDisabled is NULL (not defined by the page)");
+
+    fle_st(adj, 4, 156250);
+    fle_st(inc, 4, 156250);
+    fle_st(dis, 4, 1);
+    R[0] = 1;
+}
+
 /* MSDN GetTickCount64: milliseconds since the system start, 64 bits (no wrap at 2^32). The same virtual clock
  * as GetTickCount (fle_sys.c); that both read one clock is the runtime's choice. */
 void fle_imp_GetTickCount64(void)

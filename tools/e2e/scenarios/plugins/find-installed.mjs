@@ -1,9 +1,11 @@
-// plugins/find-installed (Issue #1569): the Plugin Manager's "Find installed plugins" (the guest scans its plugin folders). It opens the Plugin Manager as
+// plugins/find-installed (Issue #1569, followed by #1576): the Plugin Manager's "Find installed plugins" (the guest scans its plugin folders). It opens the Plugin Manager as
 // plugins/plugin-manager-opens does, clicks the button "Find installed plugins" (its caption is drawn by the window, so the place is the one measured in the
 // picture at 4k-dpr1, FIND_AT, unless a child window has that caption), and waits 8 s. The engine's log from the click on is kept by run.mjs --engine-logs
-// (the fle: lines are the observations). ok: the log has fle: lines after the click and the engine is still engine-idle.
+// (the fle: lines are the observations). ok: the scan finished, that is the built-in plugins' names are in the guest's list (results.listed >= 1) and the engine is still engine-idle.
+// results: listed (the built-in names found in the guest's memory: the list is drawn from it, so this is a count of the names there, not of pixels), fleLines (the fle: lines after
+// the click), dbFiles (the Plugin database files named by the fle: CreateFileW lines after the click, under Installed\, .nfo or .fst; at most 20).
 import { defineScenario } from '../../lib/scenario.mjs';
-import { openMenu, windowTable } from '../../lib/common.mjs';
+import { openMenu, windowTable, guestText } from '../../lib/common.mjs';
 import { absoluteRect } from '../../lib/dump.mjs';
 import { sleep } from '../../lib/flow.mjs';
 
@@ -14,12 +16,15 @@ const WINDOW = /plugin ?manager/i;
 const FIND = /find installed/i;
 /** the button "Find installed plugins" from the window's top-left, measured in the picture at 4k-dpr1 (its caption is drawn by the window, not a child) */
 const FIND_AT = { dx: 156, dy: 49 };
+/** built-in plugins whose names the Plugin database lists (lift/plugins/*\/plugin.tsv) */
+const BUILTIN_NAMES = ['Fruity Balance', 'Fruity Filter', 'Sytrus'];
+const DB_FILE = /fle: CreateFileW.*Installed\\([^\\"\s]+\.(?:nfo|fst))/i;
 
 export default defineScenario({
   id: 'plugins/find-installed',
   covers: [],
   expectFail: '#1569',
-  expectStop: '#1569',
+  expectStop: 'new',
   async run({ guest }) {
     await openMenu(guest, 'Options');
     await guest.escape();
@@ -64,6 +69,14 @@ export default defineScenario({
     const after = await guest.ev(`window.__app.engineLog().slice(${from})`);
     const fle = after.filter((l) => /\bfle: /.test(l));
     const state = (await guest.state())?.state ?? null;
-    return { ok: fle.length > 0 && state === 'engine-idle', engineState: state, notes: [`Options item ${hit}; Plugin Manager ${win.cls} "${win.title}" at ${win.x},${win.y} ${win.w}x${win.h}; clicked guest (${at.x}, ${at.y}) by ${how}; engine ${state} 8 s after the click; log lines after the click: ${after.length}, fle: lines: ${fle.length}`, `visible children: ${captions.join(' | ')}`] };
+    const found = state === 'engine-idle' ? await Promise.all(BUILTIN_NAMES.map((name) => guestText(guest, [name]))) : [];
+    const listed = found.filter((f) => f.best !== null).length;
+    const dbFiles = [...new Set(after.map((l) => DB_FILE.exec(l)?.[1]).filter(Boolean))].slice(0, 20);
+    return {
+      ok: listed >= 1 && state === 'engine-idle',
+      engineState: state,
+      results: { listed, fleLines: fle.length, dbFiles },
+      notes: [`Options item ${hit}; Plugin Manager ${win.cls} "${win.title}" at ${win.x},${win.y} ${win.w}x${win.h}; clicked guest (${at.x}, ${at.y}) by ${how}; engine ${state} 8 s after the click; log lines after the click: ${after.length}, fle: lines: ${fle.length}; built-in names in the guest's memory: ${listed} of ${BUILTIN_NAMES.length}; Plugin database files named after the click: ${dbFiles.length}`, `visible children: ${captions.join(' | ')}`],
+    };
   },
 });
