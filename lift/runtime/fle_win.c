@@ -421,7 +421,13 @@ static uint64_t call_wndproc_fwd(const char *api, uint64_t proc, uint64_t h, uin
     return r;
 }
 
-static uint64_t call_wndproc(const char *api, uint64_t proc, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp)
+/* Issue #1548 (diagnostic; decides nothing): the window procedure, the message and the API of the innermost dispatch to a window procedure (call_wndproc, and the TIMERPROC of a WM_TIMER in dispatch_message).
+ * fle_win_wrote_site gives them with the guest's return address of the running API, for the record of the first writes to the desktop (fle_desk.c). */
+static uint64_t wsite_proc;
+static uint32_t wsite_msg;
+static const char *wsite_api;
+
+static uint64_t call_wndproc_body(const char *api, uint64_t proc, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp)
 {
     uint64_t r;
     int named = api_trace && trace_msg_name(msg) != NULL;
@@ -433,6 +439,30 @@ static uint64_t call_wndproc(const char *api, uint64_t proc, uint64_t h, uint32_
     if (named) ptr_depth--;
     fle_win_trace_wndproc("out", api, h, msg, wp, lp, r, 1);
     return r;
+}
+
+static uint64_t call_wndproc(const char *api, uint64_t proc, uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp)
+{
+    const char *sapi = wsite_api;
+    uint64_t sproc = wsite_proc, r;
+    uint32_t smsg = wsite_msg;
+
+    wsite_api = api;
+    wsite_proc = proc;
+    wsite_msg = msg;
+    r = call_wndproc_body(api, proc, h, msg, wp, lp);
+    wsite_api = sapi;
+    wsite_proc = sproc;
+    wsite_msg = smsg;
+    return r;
+}
+
+void fle_win_wrote_site(uint64_t *proc, uint32_t *msg, const char **api, uint64_t *ret)
+{
+    *proc = wsite_proc;
+    *msg = wsite_msg;
+    *api = wsite_api ? wsite_api : "";
+    *ret = R[4] != 0 && (R[4] >> 32) == 0 ? fle_ld(R[4], 8) : 0;
 }
 
 static int64_t index_of_fwd(uint64_t h) { return index_of(h); }
@@ -2354,8 +2384,18 @@ static void dispatch_message(const char *api, int ansi)
     if (msg == FLE_WM_TIMER && lp != 0) {
         /* Learn WM_TIMER / SetTimer: "DispatchMessage will call the TimerProc callback function specified in the call to the SetTimer" and "the DispatchMessage calls the callback function instead of calling the window
          * procedure when it processes WM_TIMER with a non-NULL lParam"; TIMERPROC(HWND, UINT, UINT_PTR, DWORD): the window, WM_TIMER, the timer id, the milliseconds since the system started (the virtual clock). */
+        const char *sapi = wsite_api;
+        uint64_t sproc = wsite_proc;
+        uint32_t smsg = wsite_msg;
+
+        wsite_api = api;
+        wsite_proc = lp;
+        wsite_msg = FLE_WM_TIMER;
         R[0] = 0;
         (void)fle_call_guest(lp, h, FLE_WM_TIMER, wp, (uint32_t)(clk_now() / FLE_TICKS_PER_MS));
+        wsite_api = sapi;
+        wsite_proc = sproc;
+        wsite_msg = smsg;
         R[0] = 0;
         return;
     }

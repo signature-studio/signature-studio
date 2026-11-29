@@ -1287,6 +1287,18 @@ static void mutex_put(const pthread_mutex_t *m)
     fle_stop("pthread_mutex_lock", "more mutexes held at once than the table keeps");
 }
 
+/* Issue #1541: the libc mutexes the current guest thread holds, and the words at its guest stack pointer (the return addresses of the frames that hold them). A log line only. */
+void fle_thread_log_locks(const char *what)
+{
+    unsigned k, held = 0, j;
+
+    for (k = 0; k < FLE_MUTEX_HOLDERS; k++)
+        if (mutex_held[k].m && mutex_held[k].thread == cur) held++;
+    fprintf(stderr, "fle: %s: thread %u holds %u libc mutex(es); guest stack at rsp:", what, cur, held);
+    for (j = 0; j < 24; j++) fprintf(stderr, " %llx", (unsigned long long)fle_ld(R[4] + 8u * j, 8));
+    fprintf(stderr, "\n");
+}
+
 int __wrap_pthread_mutex_lock(pthread_mutex_t *m)
 {
     unsigned waits = 0;
@@ -1301,6 +1313,7 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *m)
 
             snprintf(why, sizeof why, "the mutex is held by this guest thread (%s): the libc's mutexes are not recursive, so a release was skipped (rsp %#llx, the return address at it %#llx)",
                      k < 0 ? "not taken through the wrapper" : "taken through the wrapper", (unsigned long long)rsp, (unsigned long long)fle_ld(rsp, 8));
+            fle_thread_log_locks("pthread_mutex_lock");
             fle_stop("pthread_mutex_lock", why);
         }
         if (++waits > FLE_MUTEX_WAIT_LIMIT) fle_stop("pthread_mutex_lock", "deadlock: the mutex stays held by another thread");

@@ -231,6 +231,8 @@ void fle_thread_set_idle_stop(int on) FLE_THREAD_REF;
 void fle_thread_preempt_stats(fle_preempt_stats *out) FLE_THREAD_REF;
 /* Prints the thread table, the queues and the virtual clock (the harness report). */
 void fle_thread_report(FILE *f) FLE_THREAD_REF;
+/* Issue #1541: a log line of the libc mutexes the current guest thread holds, and the words at its guest stack pointer. */
+void fle_thread_log_locks(const char *what) FLE_THREAD_REF;
 /* A trace of every switch on stderr (write(2)), for diagnosis. */
 void fle_thread_set_trace(int on) FLE_THREAD_REF;
 int fle_thread_trace_on(void) FLE_THREAD_REF;   /* Issue #1502: the trace is on (the other modules' diagnostic lines follow it) */

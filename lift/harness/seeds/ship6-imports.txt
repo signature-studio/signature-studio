@@ -334,3 +334,16 @@ comctl32.dll ImageList_Write fle_imp_ImageList_Write
 kernel32.dll GetPrivateProfileIntA fle_imp_GetPrivateProfileIntA
 # Issue #1512 (LAMEenc_x64.dll): beWriteInfoTag shows a message box (runtime/fle_wall_ia2.c: the ANSI form of MessageBoxW, no window, the default button is answered, S-ia2-msgbox-default)
 user32.dll MessageBoxA fle_imp_MessageBoxA
+# Issue #1554 step ② (the OpenGL and pixel-format bridge of the FLEX engines, runtime/fle_opengl.c): the initialisation calls of gdi32 (pixel format, SwapBuffers) and opengl32 (wgl context, glGetString, glGetError, glViewport, glClear, glClearColor)
+gdi32.dll ChoosePixelFormat fle_imp_ChoosePixelFormat
+gdi32.dll SetPixelFormat fle_imp_SetPixelFormat
+gdi32.dll SwapBuffers fle_imp_SwapBuffers
+opengl32.dll wglCreateContext fle_imp_wglCreateContext
+opengl32.dll wglMakeCurrent fle_imp_wglMakeCurrent
+opengl32.dll wglGetCurrentContext fle_imp_wglGetCurrentContext
+opengl32.dll wglDeleteContext fle_imp_wglDeleteContext
+opengl32.dll glGetString fle_imp_glGetString
+opengl32.dll glGetError fle_imp_glGetError
+opengl32.dll glViewport fle_imp_glViewport
+opengl32.dll glClear fle_imp_glClear
+opengl32.dll glClearColor fle_imp_glClearColor

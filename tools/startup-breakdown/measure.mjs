@@ -11,7 +11,8 @@
 //   idle          idle − wasm_instantiated: the guest's start-up up to its first idle.
 // stderr (not the JSON): one line per run with the page's marks, the poll's reading, the wasm's split from the assets report, the host imports called from wasm_instantiated to the first idle (imports: the rows of
 // app/src/engine/startup-imports.ts, from the idle mark's detail; null when the page has none), the available parallelism and the loadavg.
-// Usage: node tools/startup-breakdown/measure.mjs <absolute path to the bundle directory raw/<name>> > startup.jsonl   (needs app/node_modules and app/dist).
+// Usage: node tools/startup-breakdown/measure.mjs <absolute path to the bundle directory raw/<name>> [--chrome-arg=<arg>]... > startup.jsonl   (needs app/node_modules and app/dist).
+// --chrome-arg adds one argument to Chrome's command line after ISOLATION (repeatable; none = the same runs as before). The arguments used are on each stderr line (chromeArgs).
 // The temporary directory is inside the repository (.tmp-startup-*) and is removed. Exit 1 when a run failed ("error" set), 2 when no bundle directory is given.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,13 +22,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.mjs';
 import { stageAssets } from '../boot-check/stage-assets.mjs';
 
-if (!process.argv[2]) {
-  process.stderr.write('usage: node tools/startup-breakdown/measure.mjs <absolute path to the bundle directory>\n');
+const CHROME_ARG = '--chrome-arg=';
+const CHROME_ARGS = process.argv.slice(2).filter((a) => a.startsWith(CHROME_ARG)).map((a) => a.slice(CHROME_ARG.length));
+const positional = process.argv.slice(2).filter((a) => !a.startsWith(CHROME_ARG));
+if (!positional[0]) {
+  process.stderr.write('usage: node tools/startup-breakdown/measure.mjs <absolute path to the bundle directory> [--chrome-arg=<arg>]...\n');
   process.exit(2);
 }
 const RUNS = 3;
 const PHASES = ['fetchWasm', 'compileWasm', 'fetchPacks', 'instantiate', 'idle'];
-const bundleDir = path.resolve(process.argv[2]);
+const bundleDir = path.resolve(positional[0]);
 const BUNDLE = path.basename(bundleDir);
 const brDir = path.resolve(bundleDir, '..', '..', 'br', BUNDLE);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -96,7 +100,7 @@ async function oneRun(port, profile, index) {
   const out = { state: null, standIn: null, error: null, navToIdleMs: null, timelineIdle: null, phases: Object.fromEntries(PHASES.map((p) => [p, null])) };
   let chrome = null, cdp = null, polledAt = null, r = null;
   try {
-    chrome = await launchChrome({ profile, extraArgs: ISOLATION });
+    chrome = await launchChrome({ profile, extraArgs: [...ISOLATION, ...CHROME_ARGS] });
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
     const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
@@ -139,6 +143,7 @@ async function oneRun(port, profile, index) {
     else if (chrome) chrome.proc.kill('SIGKILL');
   }
   process.stderr.write(`run ${index}: ${JSON.stringify({
+    chromeArgs: CHROME_ARGS,
     state: out.state,
     navToIdleMs: out.navToIdleMs,
     pollSeenMs: polledAt === null ? null : round(polledAt),

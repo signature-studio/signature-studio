@@ -824,9 +824,9 @@ int main(void)
 fn lameenc_rows_are_appended_to_ship6_and_defined() {
     let ship = std::fs::read_to_string(manifest().join("../../harness/seeds/ship6-imports.txt")).unwrap();
     let rows: Vec<&str> = ship.lines().map(|l| l.split('#').next().unwrap().trim()).filter(|l| !l.is_empty()).collect();
-    let n = rows.len();
-    assert_eq!(rows[n - 2], "kernel32.dll GetPrivateProfileIntA fle_imp_GetPrivateProfileIntA");
-    assert_eq!(rows[n - 1], "user32.dll MessageBoxA fle_imp_MessageBoxA");
+    let at = rows.iter().position(|r| *r == "kernel32.dll GetPrivateProfileIntA fle_imp_GetPrivateProfileIntA").unwrap();
+    assert_eq!(rows[at + 1], "user32.dll MessageBoxA fle_imp_MessageBoxA");
+    assert!(rows[at + 2..].iter().all(|r| r.starts_with("gdi32.dll ") || r.starts_with("opengl32.dll ")), "after the MP3 encoder's two rows, only the rows of Issue #1554 (the OpenGL bridge) are appended");
     let table = std::fs::read_to_string(manifest().join("src/imports_table.rs")).unwrap();
     let header = std::fs::read_to_string(rt().join("fle_wall_ia2.h")).unwrap();
     let ia2 = std::fs::read_to_string(rt().join("fle_wall_ia2.c")).unwrap();
