@@ -54,6 +54,10 @@ int fle_win_has_paint(unsigned idx) __attribute__((weak));
  * a playing buffer reaches a notification offset (0 when none: nothing is due). Weak: a link without the audio files has no device. */
 void fle_audio_poll(void) __attribute__((weak));
 void fle_audio_poll_in_callback(void) __attribute__((weak));
+/* Issue #1578: the desk's offer of a compose at a slice end inside a callback (harness/fruity_idle.c: the page's deskPoll; nothing is read or queued there). fle_win_table_writing (fle_win.c): no offer while the
+ * window table is being written. Weak: a link without them makes no offer. */
+void fle_desk_poll_in_callback(void) __attribute__((weak));
+unsigned fle_win_table_writing(void) __attribute__((weak));
 int fle_audio_next_tick(uint64_t *out) __attribute__((weak));
 /* Decision 0139: real-time pacing with an external audio consumer (the browser's AudioWorklet; fle_audio_ring.h): while a buffer plays, the clock is not moved to the next deadline before that deadline has come in real time. Weak. */
 int fle_audio_paced(void) __attribute__((weak));
@@ -1179,10 +1183,17 @@ int fle_thread_switch(void)
     return schedule();
 }
 
+/* Issue #1578: the slice end inside a callback offers the desk's compose, and nothing else: no switch happens there (the callback's state stays as it is). The offer is made only while no window table is being
+ * written (fle_win_table_begin / fle_win_table_end, fle_win.c): the compose reads the table. */
+static void desk_offer_in_callback(void)
+{
+    if (fle_desk_poll_in_callback && !(fle_win_table_writing && fle_win_table_writing())) fle_desk_poll_in_callback();
+}
+
 /* Decision 0147 (PROVISIONAL). Called by fle_dispatch (fle_dispatch.h) when fle_progress_count reaches fle_progress_limit, i.e. once per slice_dispatches indirect calls of the guest after the first CreateThread.
  * The caller is guest code (never a runtime function: fle_dispatch is reached only from lifted code and from fle_call_guest), so no runtime table is half-updated by the running thread; every register of the
- * guest is in R/X/FL ... and is saved by the switch. Inside a callback of the runtime (a window procedure under DispatchMessageW, an EnumWindows callback ...) the slice is skipped: the runtime function below
- * that guest frame may hold a position in one of its tables. */
+ * guest is in R/X/FL ... and is saved by the switch. Inside a callback of the runtime (a window procedure under DispatchMessageW, an EnumWindows callback ...) the switch is skipped: the runtime function below
+ * that guest frame may hold a position in one of its tables. Issue #1578: there the slice end only offers the desk's compose (desk_offer_in_callback), so that a picture drawn in a callback is shown. */
 void fle_progress_slice(void)
 {
     thr *t;
@@ -1194,6 +1205,7 @@ void fle_progress_slice(void)
     if (fle_callback_depth() > FLE_PREEMPT_MAX_DEPTH) {
         pst.deferred++;
         if (fle_audio_poll_in_callback) fle_audio_poll_in_callback();
+        desk_offer_in_callback();
         return;
     }
     pst.slices++;
