@@ -6,6 +6,7 @@ import { hostPackFromBytes } from './hostfiles.ts';
 import { webView2Message } from './webview2-log.ts';
 import { LazyFileSource } from './lazy-file.ts';
 import { IdleDriver, newDriverStats } from './idle-driver.ts';
+import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-wait.ts';
 import { IdleTrace } from './idle-trace.ts';
 import { ReportThrottle } from './report-throttle.ts';
 import { TaskbarReport } from './taskbar-report.ts';
@@ -153,29 +154,6 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
 // ---- input (decision 0141): the page's raw events reach the IdleDriver; the engine takes them at its idle ----
 let lagCutTicks = 0;
 let lastLagLog = -1e9;
-// the driver's wait for a deadline is Atomics.waitAsync with a timeout on a word that only a cancel notifies (Issue #1397): a setTimeout whose nesting is deeper than five waits at least 4 ms, and the deadlines of
-// the idle chain are nested that way. A cancelled wait resolves at once (the notify) and does nothing when it does.
-interface DeadlineWait { live: boolean; slot: number }
-type WaitAsyncResult = { async: false; value: 'not-equal' | 'timed-out' } | { async: true; value: Promise<'ok' | 'timed-out'> };
-const DEADLINE_SLOTS = 16;
-const deadlineWords = new Int32Array(new SharedArrayBuffer(DEADLINE_SLOTS * 4));
-let nextDeadlineSlot = 0;
-function deadlineWait(fn: () => void, ms: number): DeadlineWait {
-  const slot = nextDeadlineSlot++ & (DEADLINE_SLOTS - 1);
-  const h: DeadlineWait = { live: true, slot };
-  const fire = (): void => { if (h.live) { h.live = false; fn(); } };
-  const expected = Atomics.load(deadlineWords, slot);
-  const w = (Atomics as unknown as { waitAsync(ia: Int32Array, i: number, v: number, t: number): WaitAsyncResult }).waitAsync(deadlineWords, slot, expected, Math.max(0, ms));
-  if (w.async) void w.value.then((v) => { if (v === 'timed-out') fire(); });
-  else if (w.value === 'timed-out') void Promise.resolve().then(fire);
-  return h;
-}
-function cancelDeadlineWait(h: DeadlineWait): void {
-  if (!h.live) return;
-  h.live = false;
-  Atomics.add(deadlineWords, h.slot, 1);
-  Atomics.notify(deadlineWords, h.slot);
-}
 
 /** Issue #1402: the page's last rate of requestAnimationFrame (cmd 'hz'), kept until the driver exists to take it */
 let hzWanted: number | null = null;
