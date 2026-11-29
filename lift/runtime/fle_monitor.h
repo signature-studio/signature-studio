@@ -16,13 +16,13 @@
 #include <stdint.h>
 
 /* The handle of the one virtual monitor (decision 0065, a PROVISIONAL choice): FLE_MONITOR_HANDLE_BASE + 4. No page gives a value
- * for an HMONITOR. The region (1 MiB) lies directly after the one of the cursors loaded from the DLL (fle_loadimage.h: 0x7FDA0000 +
- * 1 MiB = up to 0x7FEA0000) and does not overlap the regions of the virtual GDI objects (fle_gdi.h: 0x7FBA0000), the standard
+ * for an HMONITOR. The region (64 KiB) lies directly after the one of the cursors loaded from the DLL (fle_loadimage.h: 0x7FDA0000 +
+ * 0x210000 = up to 0x7FFB0000, Issue #1573: the 512 real modules need that much) and does not overlap the regions of the virtual GDI objects (fle_gdi.h: 0x7FBA0000), the standard
  * cursors (fle_cursor.h: 0x7FCA0000) or the screen DCs (fle_gdc.h: 0x7FA90000). Below 0x80000000 like those, so that truncation to
  * 32 bits and sign extension give the same 64-bit value (Learn "Interprocess communication" lists windows and GDI objects, not
  * monitors: the same rule is applied by choice). Never 0 (MONITORENUMPROC: "This value will always be non-NULL"). */
-#define FLE_MONITOR_HANDLE_BASE UINT64_C(0x7FEA0000)
-#define FLE_MONITOR_REGION_SIZE UINT64_C(0x00100000)
+#define FLE_MONITOR_HANDLE_BASE UINT64_C(0x7FFB0000)
+#define FLE_MONITOR_REGION_SIZE UINT64_C(0x00010000)
 #define FLE_MONITOR_HANDLE      (FLE_MONITOR_HANDLE_BASE + 4)
 
 /* The monitor rectangle, in virtual-screen coordinates (decision 0065). Learn (The Virtual Screen): the primary monitor contains

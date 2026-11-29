@@ -16,7 +16,7 @@
 _Static_assert(FLE_MONITOR_LEFT == FLE_SM_VIRTUALSCREEN_ORIGIN && FLE_MONITOR_TOP == FLE_SM_VIRTUALSCREEN_ORIGIN,
                "the monitor holds the origin of the virtual screen (decision 0057)");
 _Static_assert(FLE_MONITOR_HANDLE < UINT64_C(0x80000000), "the handle region is below 2 GiB");
-_Static_assert(FLE_MONITOR_HANDLE_BASE >= UINT64_C(0x7FEA0000) && FLE_MONITOR_HANDLE_BASE + FLE_MONITOR_REGION_SIZE <= UINT64_C(0x80000000),
+_Static_assert(FLE_MONITOR_HANDLE_BASE >= UINT64_C(0x7FFB0000) && FLE_MONITOR_HANDLE_BASE + FLE_MONITOR_REGION_SIZE <= UINT64_C(0x80000000),
                "the region lies after the cursor regions and below 2 GiB");
 
 /* RECT: LONG left, top, right, bottom (16 bytes). */

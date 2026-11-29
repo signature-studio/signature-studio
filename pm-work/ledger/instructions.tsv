@@ -94,3 +94,4 @@ L-092	2026-11-29	依頼者(指示)	相応しいタイミングであなたがマ
 L-093	2026-11-29	依頼者(是正)	ちなみに、作成済みのSerum 2やVitalチャンネルを押してもSamplerっぽいUIしか出てこない問題については認識している？ Plugin databaseにもSerum 2やVitalの名前が無いが、あなたはここ数日VitalやSerum 2について一体何を取り組んでいるんだ？	Serum 2・Vital・OTT を、FL のゲストから、内蔵のプラグインと同じ形(Channel Rack で作れ、Plugin database に名前が出て、プラグイン自身の UI が出て、音が出る)で使えるようにする。Sampler の UI が出る不具合を直す。完了は、E2E で確かめる
 L-094	2026-11-29	依頼者(指示)	lift対象に下記プラグインを含めてください。 - Fresh Air - GClip - Kilohearts系一式。R2には既に、 `Fresh Air.Win.zip` `GClipWin64.zip` `Kilohearts Offline Installer.zip` がアップロードされています。	Fresh Air・GClip・Kilohearts 系一式(R2 の Fresh Air.Win.zip・GClipWin64.zip・Kilohearts Offline Installer.zip)を、lift の対象に含める
 L-095	2026-11-29	依頼者(指示)	追記: SHA256ハッシュはR2カスタムメタデータに既に記述済みです。	Fresh Air・GClip・Kilohearts 系の zip の SHA-256 は、R2 のカスタムメタデータを読む。ダウンロードした物の計算値と照らす
+L-096	2026-11-29	依頼者(是正)	あと、起動後10秒間ほど2fpsくらいしか出ていない問題についてはどの程度認識している？	是正: 起動後の約 10 秒の約 2 fps を、時系列で測り、原因を特定して直す。完了は E2E で確かめる
