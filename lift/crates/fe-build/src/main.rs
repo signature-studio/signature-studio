@@ -26,9 +26,9 @@ const R2_BUCKET: &str = "s3://fl-web-assets/";
 const ARTIFACT_BUCKET: &str = "s3://fl-web-artifacts/";
 /// The external plugins' wasm (the lazy files of pack.args whose source is here) is built from the installers (external_present).
 const PLUGINS_DIR: &str = "lift/out-app/plugins/";
-/// The external plugins' installers (keys of ci/artifacts.lock) that `external` takes: the three that plugin_steps builds from. The other rows of the lock
-/// (FL Studio's, and the zips that have no build path yet) are not taken here. A new plugin is added here together with its build in plugin_steps.
-const EXTERNAL_INSTALLERS: [&str; 3] = ["installers/Install_Xfer_Serum2_2.1.5.exe", "installers/Install_Xfer_OTT_137.exe", "installers/VitalInstaller.exe"];
+/// The external plugins' installers (keys of ci/artifacts.lock) that `external` takes, one per line: the three that plugin_steps builds from. The other rows of
+/// the lock are not taken here. tools/external-inputs/check.mjs and the external steps of agent.yml read the same file. A new plugin is added there together with its build in plugin_steps.
+const EXTERNAL_INSTALLERS: &str = include_str!("../../../../ci/external-installers.txt");
 const INSTALLER: &str = "s3://fl-web-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
 const BLEND2D_REV: &str = "a7f947677e85441abe1769586d3bb935b4086a07";
 /// The SHA-256 of the GitHub archive of BLEND2D_REV. GitHub can regenerate an archive, so a mismatch is a failed attempt
@@ -847,7 +847,7 @@ fn bundle() -> Result<(), String> {
 fn external_keys() -> Result<Vec<String>, String> {
     let text = fs::read_to_string("ci/artifacts.lock").map_err(|e| format!("ci/artifacts.lock: {e}"))?;
     let rows = text.lines().filter(|l| !l.starts_with('#') && !l.is_empty());
-    Ok(rows.filter_map(|l| l.split('\t').next()).filter(|k| EXTERNAL_INSTALLERS.iter().any(|installer| installer == k)).map(String::from).collect())
+    Ok(rows.filter_map(|l| l.split('\t').next()).filter(|k| EXTERNAL_INSTALLERS.lines().any(|installer| installer == *k)).map(String::from).collect())
 }
 
 /// The installers into lift/out-app/external, then the check of them against ci/artifacts.lock (the check of build.sh reads all of them).
