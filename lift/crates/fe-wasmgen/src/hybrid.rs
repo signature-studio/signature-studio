@@ -11,6 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// The table of the functions of the engine (names_table), written to the work directory; fe-build copies it to lift/out-app/gen.
 const FUNC_NAMES: &str = "wasm-func-names.tsv";
@@ -19,6 +21,12 @@ struct Module {
     name: String,
     pe: String,
     args: Vec<String>,
+}
+
+/// A module of hybrid after its own steps: its wasm-opt -Oz output, and the file of a separate module (--separate).
+struct Built {
+    oz: PathBuf,
+    separated: Option<PathBuf>,
 }
 
 fn opts(args: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -393,6 +401,37 @@ fn words(path: &str) -> Result<Vec<String>, String> {
     Ok(std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?.split_whitespace().map(str::to_string).collect())
 }
 
+/// The results of `f` on the items, in the order of the items (Issue #1568: the modules are independent, so one worker per core takes the next
+/// module). The first error stops the others, and it is the one returned.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                let Some(item) = items.get(index) else { break };
+                match f(item) {
+                    Ok(r) => {
+                        results.lock().unwrap_or_else(|p| p.into_inner())[index] = Some(r);
+                    }
+                    Err(message) => {
+                        *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+                        next.store(items.len(), Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(message) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(message);
+    }
+    results.into_inner().unwrap_or_else(|p| p.into_inner()).into_iter().map(|r| r.ok_or_else(|| "a module has no result".to_string())).collect()
+}
+
 fn run_tool(name: &str, prog: &str, args: &[String]) -> Result<(), String> {
     let st = Command::new(prog).args(args).status().map_err(|e| format!("{name}: {prog}: {e}"))?;
     if st.success() {
@@ -491,20 +530,22 @@ fn n0(args: &[String]) -> Result<(), String> {
     let work = PathBuf::from(req(&o, "work")?);
     let fixed = words(req(&o, "args")?)?;
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let mut used = BTreeSet::new();
-    for m in &modules {
-        let Some(want) = list_of(&lists, &m.name)? else { continue };
+    let imports = par_map(&modules, |m| -> Result<Vec<String>, String> {
+        let Some(want) = list_of(&lists, &m.name)? else { return Ok(Vec::new()) };
         let list_path = lists.join(format!("lowered-{}.txt", m.name));
         let out = work.join(format!("n0-{}.wasm", m.name));
         let report = work.join(format!("n0-{}.tsv", m.name));
         compile_module(m, &dll_dir, &fixed, &list_path, &out, &report)?;
         check_listed(&m.name, &want, &report)?;
+        let mut c_names = Vec::new();
         for (module, name) in function_imports(&std::fs::read(&out).map_err(|e| e.to_string())?)? {
             if module == "c" {
-                used.insert(name);
+                c_names.push(name);
             }
         }
-    }
+        Ok(c_names)
+    })?;
+    let used: BTreeSet<String> = imports.into_iter().flatten().collect();
     let rsp = req(&o, "out-rsp")?;
     // Issue #1342: a name the link wraps (--wrap, link.rsp) is defined as __wrap_<name>; the export of that wrapper lets a separate module's import reach it (xmod.ts)
     let text: String = used.iter().map(|n| format!("-Wl,--export-if-defined={n}\n-Wl,--export-if-defined=__wrap_{n}\n")).collect();
@@ -560,11 +601,9 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     // instantiates it at the guest's first LoadLibrary of the module (app/src/engine/xmod.ts). Its C imports are the engine's exports.
     let separate: BTreeSet<String> = o.get("separate").map(|s| s.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default();
     let sep_dir = PathBuf::from(o.get("separate-dir").map(String::as_str).unwrap_or("."));
-    let mut ins: Vec<(PathBuf, String)> = Vec::new();
-    let mut separated: Vec<PathBuf> = Vec::new();
-    let mut built: BTreeSet<String> = BTreeSet::new();
-    for m in &modules {
-        let Some(want) = list_of(&lists, &m.name)? else { continue };
+    // Issue #1568: each module's steps (its fe-wasmgen, its wasm-opt -Oz, its separate file) run on the workers; the results are taken in the order of the modules
+    let built_modules = par_map(&modules, |m| -> Result<Option<Built>, String> {
+        let Some(want) = list_of(&lists, &m.name)? else { return Ok(None) };
         let list_path = lists.join(format!("lowered-{}.txt", m.name));
         let raw = dir.join(format!("n-{}.wasm", m.name));
         let oz = dir.join(format!("n-{}.oz.wasm", m.name));
@@ -574,19 +613,30 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         let mut argv = opt_args.clone();
         argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
         run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
-        if separate.contains(&m.name) {
-            let stem = Path::new(&m.pe).file_stem().and_then(|s| s.to_str()).ok_or_else(|| format!("no file stem in {}", m.pe))?;
-            std::fs::create_dir_all(&sep_dir).map_err(|e| format!("{}: {e}", sep_dir.display()))?;
-            let dst = sep_dir.join(format!("{stem}.wasm"));
-            // the shipped module has no names section (as the engine); its names are the table wasm-func-names-<module>.tsv of the work directory
-            let bytes = std::fs::read(&oz).map_err(|e| format!("{}: {e}", oz.display()))?;
-            std::fs::write(work.join(format!("wasm-func-names-{}.tsv", m.name)), names_table(&bytes)?).map_err(|e| format!("wasm-func-names-{}.tsv: {e}", m.name))?;
-            std::fs::write(&dst, without_names(&bytes)?).map_err(|e| format!("{}: {e}", dst.display()))?;
-            separated.push(dst);
-            built.insert(m.name.clone());
-            continue;
+        if !separate.contains(&m.name) {
+            return Ok(Some(Built { oz, separated: None }));
         }
-        ins.push((oz, format!("d{}", m.name)));
+        let stem = Path::new(&m.pe).file_stem().and_then(|s| s.to_str()).ok_or_else(|| format!("no file stem in {}", m.pe))?;
+        std::fs::create_dir_all(&sep_dir).map_err(|e| format!("{}: {e}", sep_dir.display()))?;
+        let dst = sep_dir.join(format!("{stem}.wasm"));
+        // the shipped module has no names section (as the engine); its names are the table wasm-func-names-<module>.tsv of the work directory
+        let bytes = std::fs::read(&oz).map_err(|e| format!("{}: {e}", oz.display()))?;
+        std::fs::write(work.join(format!("wasm-func-names-{}.tsv", m.name)), names_table(&bytes)?).map_err(|e| format!("wasm-func-names-{}.tsv: {e}", m.name))?;
+        std::fs::write(&dst, without_names(&bytes)?).map_err(|e| format!("{}: {e}", dst.display()))?;
+        Ok(Some(Built { oz, separated: Some(dst) }))
+    })?;
+    let mut ins: Vec<(PathBuf, String)> = Vec::new();
+    let mut separated: Vec<PathBuf> = Vec::new();
+    let mut built: BTreeSet<String> = BTreeSet::new();
+    for (m, module) in modules.iter().zip(built_modules) {
+        let Some(module) = module else { continue };
+        match module.separated {
+            Some(dst) => {
+                separated.push(dst);
+                built.insert(m.name.clone());
+            }
+            None => ins.push((module.oz, format!("d{}", m.name))),
+        }
     }
     if let Some(name) = separate.difference(&built).next() {
         return Err(format!("separate module {name} is not a module with a list"));
