@@ -739,7 +739,8 @@ export async function escapeWindow({ guest }, n, cls) {
   await waitFor(async () => (await shown()) || null, 4000);
   const before = await shown();
   await guest.escape();
-  await sleep(800);
+  // the window is read until it is gone, up to 10 s (the answer takes effect later than a fixed wait: Issue #1550)
+  await waitFor(async () => ((await shown()) ? null : true), 10000);
   const after = await shown();
   return { ok: before && !after, engineState: await stateOf(guest), notes: [`F${n}: ${cls} shown ${before}; after Escape shown ${after}`] };
 }

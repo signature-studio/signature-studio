@@ -3,10 +3,17 @@
 // A scenario starts with ensureEngine: when the engine has stopped (exited or error), the page is loaded again, so that one item's stop does not fail the next scenarios of the shard.
 import { clickElement, sleep, waitStable } from './flow.mjs';
 import { clearMissingPlugins } from './file.mjs';
-import { windowTable, newWindows, menuPath, openMenu, menuBarRect, pixelHashRegion, readMenuRows, startProject, guestText, POPUP, MENU_BAR } from './common.mjs';
-import { rootOf } from './dump.mjs';
+import { windowTable, newWindows, menuPath, openMenu, menuBarRect, pixelHashRegion, readMenuRows, startProject, guestText, waitGone, POPUP, MENU_BAR } from './common.mjs';
+import { absoluteRect, rootOf, subtree } from './dump.mjs';
 
 const ESC = { code: 'Escape', key: 'Escape', vk: 27 };
+// Issue #1550: the wait after the first answer key (a window that closes at once is seen here), and the wait for the window to go (the Plugin list closes 1.7 to 5 s after its key)
+const FIRST_WAIT_MS = 1500;
+const ANSWER_WAIT_MS = 10000;
+// the page's engine log keeps the last 50000 lines (app/src/ui/panels.ts EngineLogView): past that its length stops growing, so a mark is no offset into it
+const LOG_KEEP = 50000;
+// the paints (a drop-down repaints many times while a window waits) and the focus reads are left out of the trace: they fill its last lines
+const TRACE_NOISE = /(window-api: (IsWindowVisible|IsWindowEnabled|GetCursorPos|WindowFromPoint|GetPropW|IsWindow|GetWindowRect|GetClientRect|GetFocus|GetActiveWindow|GetSystemMetrics|GetWindowLongPtrW)\b|wndproc: \w+ (DispatchMessageW|CallWindowProcW|BeginPaint|EndPaint) )/;
 
 /**
  * the windows new since `base` are closed by Escape, as common.mjs's closeNew does (the focus on the desktop first); the ones still open are returned.
@@ -178,12 +185,16 @@ export async function chooseItem(ctx, names) {
 }
 
 /**
- * chooses a dialog's item and closes the dialog by `how`: ok (Enter, the dialog's default button), cancel (Escape), esc (a click on the dialog's caption, then Escape).
+ * chooses a dialog's item and closes the dialog by `how`: ok (a click on the dialog's OK button, after Enter), cancel (Escape), esc (a click on the dialog's caption, then Escape).
  * ok: the choice opens a window, and the window is gone from the table after the answer, and the engine is idle.
  */
-export async function dialogAnswer(ctx, names, how) {
+/** `opts.noOk`: the window has no OK control (Issue #1550: TTapTempoForm), so OK (Enter) is not an answer of it and the window must stay open */
+export async function dialogAnswer(ctx, names, how, opts = {}) {
   const { guest } = ctx;
   const pre = await ensureEngine(ctx);
+  // the window-API trace is on from here, so that a dialog that stays shows its messages and the focus of its keys (Issue #1550: traceSince)
+  await guest.ev('window.__app.windowApiTrace(true)');
+  const logFrom = await logLength(guest);
   const before = await snapshot(guest);
   const id = await menuPath(guest, names);
   await sleep(700);
@@ -196,23 +207,105 @@ export async function dialogAnswer(ctx, names, how) {
     await closeNewWindows(guest, before.lids);
     return { ok: false, engineState: await engineState(guest), notes: [...notes, describe(obs), 'no window opened: no dialog to answer'], results: { id, dialogs: [], answer: how } };
   }
-  // the answer goes to the desktop's focus (closeNew does the same before its Escape): an answer that is sent to another focus does not reach the dialog
-  if (how === 'ok') { await guest.focusDesktop(); await guest.key('Enter', 'Enter', 13); }
-  else if (how === 'cancel') { await guest.focusDesktop(); await guest.key(ESC.code, ESC.key, ESC.vk); }
-  else {
-    await guest.click(dlg.x + dlg.w / 2, dlg.y + 8);
-    await sleep(300);
-    await guest.focusDesktop();
-    await guest.key(ESC.code, ESC.key, ESC.vk);
+  const lids = obs.dialogs.map((w) => w.lid);
+  if (how === 'esc') { await guest.click(dlg.x + dlg.w / 2, dlg.y + 8); await sleep(300); }
+  // Issue #1550: OK is a click on the dialog's OK button (a mouse click), not Enter: the Enter of TSpeechForm and TWAVRenderForm goes to the input control, which keeps the
+  // window open. The Enter is still sent first, and what it does is recorded (enterKeepsOpen). A window with noOk keeps the Enter as its answer.
+  const okButton = how === 'ok' && opts.noOk !== true ? okButtonOf(mid.table, dlg.lid) : null;
+  await answerKey(guest, how);
+  // the window is read until it is gone, up to 10 s: the answer takes effect later than a fixed wait (the Plugin list closes 1.7 to 5 s after its key, Issue #1550)
+  let gone = await waitGone(guest, lids, FIRST_WAIT_MS);
+  let pressed = 1;
+  let focus = null;
+  let enterKeepsOpen = null;
+  let okClicked = false;
+  if (okButton !== null) {
+    enterKeepsOpen = !gone;
+    if (!gone) {
+      const t = await windowTable(guest);
+      const btn = okButtonOf(t, dlg.lid);
+      const r = btn !== null ? absoluteRect(t, btn.lid) : null;
+      if (r !== null) {
+        await guest.click(r.x + r.w / 2, r.y + r.h / 2);
+        okClicked = true;
+      }
+      gone = await waitGone(guest, lids, ANSWER_WAIT_MS);
+    }
+  } else if (!gone) {
+    // Issue #1550 (a measured order, not a checked cause): the key that reached a control of the dialog (its focus inside the dialog, not the dialog itself) left the window open once,
+    // and the same key sent again closes it. The focus is the one the trace gives for the key down; with no key-down line (the trace is capped per engine run, or no key
+    // reached a window) it is unknown, and the key is sent again: a window that is still there after 1.5 s has not answered, and the Plugin list's second Escape is harmless
+    focus = keyDownFocus(await traceSince(guest, logFrom));
+    const inControl = focus !== null && focus !== dlg.lid && isInside((await windowTable(guest)).children, focus, dlg.lid);
+    if (inControl || focus === null) {
+      pressed = 2;
+      await answerKey(guest, how);
+    }
+    gone = await waitGone(guest, lids, ANSWER_WAIT_MS);
   }
-  await sleep(900);
-  const after = await snapshot(guest);
-  const gone = obs.dialogs.every((w) => !after.table.top.some((t) => t.lid === w.lid));
+  // the trace is read before the windows are closed (closeNewWindows sends Escape again, which would close the dialog and hide the answer's messages)
+  const trace = gone ? [] : (await traceSince(guest, logFrom)).slice(-400).map((l) => l.slice(0, 180));
   const left = await closeNewWindows(guest, before.lids);
   const state = await engineState(guest);
   notes.push(`dialog ${winName(dlg)} ${gone ? 'is gone' : 'is still there'} after ${how}`);
+  if (pressed === 2) notes.push(`the answer was sent a second time: the window was still there after the first key, whose focus was ${focus === null ? 'not in the trace' : `lid ${focus}`}`);
+  if (how === 'ok' && okButton !== null) {
+    notes.push(enterKeepsOpen ? `OK (Enter) left ${winName(dlg)} open: its input control took the key (Issue #1550)` : `OK (Enter) closed ${winName(dlg)}`);
+    if (okClicked) notes.push(`then the OK button (lid ${okButton.lid}, class ${okButton.cls}) was clicked`);
+  }
+  const stays = how === 'ok' && opts.noOk === true;
+  if (stays) notes.push(`${winName(dlg)} has no OK control: the answer OK (Enter) must leave it open`);
   if (left.length) notes.push(`still open after the answer: ${left.map(winName).join(', ')}`);
-  return { ok: gone && state === 'engine-idle', engineState: state, notes, results: { id, dialogs: obs.dialogs.map(winName), answer: how, gone } };
+  const results = { id, dialogs: obs.dialogs.map(winName), answer: how, gone, pressed, focus, trace, enterKeepsOpen, okClicked, okLid: okButton?.lid ?? null };
+  return { ok: (stays ? !gone : gone) && state === 'engine-idle', engineState: state, notes, results };
+}
+
+/** the OK button of a dialog: the visible child window of the dialog (at any depth) whose text is OK (Issue #1550: the table's child lines); null when there is none */
+export function okButtonOf(table, dlg) {
+  return subtree(table, dlg).find((c) => c.vis && /^&?OK$/i.test(c.text.trim())) ?? null;
+}
+
+/** the engine log's length (the mark of a read since here) */
+async function logLength(guest) {
+  return Number(await guest.ev('window.__app.engineLog().length').catch(() => 0)) || 0;
+}
+
+/**
+ * the engine's trace lines (window-API, window procedure messages, input) since the log mark `from`, without the noise (Issue #1550). Past LOG_KEEP the log keeps its
+ * last lines and its length stops growing, so the mark is then read as the last 4000 lines (the earlier counting read no line there: a trace of 0 lines).
+ */
+async function traceSince(guest, from) {
+  const start = from >= LOG_KEEP ? -4000 : from;
+  const lines = await guest.ev(`window.__app.engineLog().slice(${Number(start)}).filter((l) => /(window-api|wndproc|input|input-state): /.test(String(l)))`).catch(() => []);
+  return lines.map((l) => String(l)).filter((l) => !TRACE_NOISE.test(l));
+}
+
+/** the focus lid of the last key-down the input path sent (fle_win.c fle_win_input_note: `input-state: key down vk=0x1b target lid=N fg lid=N thread=N focus lid=N active lid=N`); null when none */
+export function keyDownFocus(lines) {
+  let focus = null;
+  for (const l of lines) {
+    const m = /input-state: key down vk=\S+ target lid=\d+ fg lid=\d+ thread=\d+ focus lid=(\d+)/.exec(String(l));
+    if (m) focus = Number(m[1]);
+  }
+  return focus;
+}
+
+/** whether window `lid` is `root` or one of its descendants; `children` is the window table's child windows (`lid`, `parent`) */
+export function isInside(children, lid, root) {
+  const parent = new Map(children.map((c) => [c.lid, c.parent]));
+  let cur = lid;
+  for (let k = 0; k < 64 && cur; k++) {
+    if (cur === root) return true;
+    cur = parent.get(cur);
+  }
+  return false;
+}
+
+/** one answer key: OK is Enter, Cancel and Esc are Escape. The key goes to the desktop's focus (closeNew does the same before its Escape): another focus does not reach the dialog */
+async function answerKey(guest, how) {
+  await guest.focusDesktop();
+  if (how === 'ok') await guest.key('Enter', 'Enter', 13);
+  else await guest.key(ESC.code, ESC.key, ESC.vk);
 }
 
 /** the same item twice: the effect of the first choice, the window closed by Escape, the effect of the second choice (the same kind) */

@@ -2,7 +2,7 @@
 // window table (deskDumpBase64) and the picture's hash of a part of a window (pixelHashRegion). The places are the window table's rectangles plus the offsets inside a
 // window (guest px, measured on the 3840 x 2160 guest picture; the guest picture is the same size at every DPR).
 import { absoluteRect, childrenOfClass } from './dump.mjs';
-import { closeNew, newWindows, openLids, pixelHashRegion, windowTable } from './common.mjs';
+import { closeNew, newWindows, openLids, pixelHashRegion, waitGone, windowTable } from './common.mjs';
 import { sleep } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
 
@@ -311,8 +311,7 @@ export async function closeByEscape(guest, key, cls) {
   if (!w) { await closeNew(guest, base); return done(false, {}, [`${key}: no ${cls}`]); }
   await guest.focusDesktop();
   await guest.escape();
-  await sleep(800);
-  const gone = !(await guest.windows()).some((x) => x.lid === w.lid);
+  const gone = await waitGone(guest, [w.lid], 10000);
   await closeNew(guest, base);
   return done(gone, { key, closed: gone }, [`${key} ${cls}: closed by Escape ${gone}`]);
 }
