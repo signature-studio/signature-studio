@@ -205,6 +205,7 @@ export async function dialogAnswer(ctx, names, how, opts = {}) {
   const dlg = obs.dialogs.find((w) => w.cls !== 'TNewCaption') ?? obs.dialogs[0] ?? null;
   if (!dlg) {
     await closeNewWindows(guest, before.lids);
+    await guest.ev('window.__app.windowApiTrace(false)');
     return { ok: false, engineState: await engineState(guest), notes: [...notes, describe(obs), 'no window opened: no dialog to answer'], results: { id, dialogs: [], answer: how } };
   }
   const lids = obs.dialogs.map((w) => w.lid);
@@ -219,8 +220,9 @@ export async function dialogAnswer(ctx, names, how, opts = {}) {
   let pressed = 1;
   let focus = null;
   let okClicked = false;
-  const enterKeepsOpen = how === 'ok' ? !gone : null;
+  let enterKeepsOpen = null;
   if (okButton !== null) {
+    enterKeepsOpen = !gone;
     if (!gone) {
       const t = await windowTable(guest);
       const btn = okButtonOf(t, dlg.lid);
@@ -231,7 +233,10 @@ export async function dialogAnswer(ctx, names, how, opts = {}) {
       }
       gone = await waitGone(guest, lids, ANSWER_WAIT_MS);
     }
-  } else if (!gone && opts.noOk !== true) {
+  } else if (opts.noOk === true) {
+    // the window must stay: it is read for the whole answer time (a window that closes late is not seen as staying after 1.5 s)
+    gone = await waitGone(guest, lids, ANSWER_WAIT_MS);
+  } else if (!gone) {
     // Issue #1550 (a measured order, not a checked cause): the key that reached a control of the dialog (its focus inside the dialog, not the dialog itself) left the window open once,
     // and the same key sent again closes it. The focus is the one the trace gives for the key down; with no key-down line (the trace is capped per engine run, or no key
     // reached a window) it is unknown, and the key is sent again: a window that is still there after 1.5 s has not answered, and the Plugin list's second Escape is harmless
@@ -243,8 +248,11 @@ export async function dialogAnswer(ctx, names, how, opts = {}) {
     }
     gone = await waitGone(guest, lids, ANSWER_WAIT_MS);
   }
+  if (how === 'ok' && okButton === null) enterKeepsOpen = !gone;
   // the trace is read before the windows are closed (closeNewWindows sends Escape again, which would close the dialog and hide the answer's messages)
   const trace = gone ? [] : (await traceSince(guest, logFrom)).slice(-400).map((l) => l.slice(0, 180));
+  // the trace is off again after the answer: on, it fills the engine log (a page's log view is redrawn with each line), and the next scenarios of the page are slow
+  await guest.ev('window.__app.windowApiTrace(false)');
   const left = await closeNewWindows(guest, before.lids);
   const state = await engineState(guest);
   notes.push(`dialog ${winName(dlg)} ${gone ? 'is gone' : 'is still there'} after ${how}`);
