@@ -231,7 +231,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: ${{ runner.temp }}/external
-          key: external-${{ hashFiles('ci/artifacts.lock', 'tools/external-inputs/check.mjs') }}
+          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
 
       - name: 外部プラグインのインストーラを取り、照合する(キャッシュが無いときだけ)
         if: contains(format(',{0},', needs.select.outputs.labels), ',plugin-external,') && steps.external.outputs.cache-hit != 'true'
@@ -241,9 +241,9 @@ jobs:
         run: |
           export AWS_DEFAULT_REGION=auto AWS_EC2_METADATA_DISABLED=true AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
           mkdir -p "$RUNNER_TEMP/external"
-          awk -F'\t' '$1 ~ /^installers\// && $1 !~ /^installers\/flstudio_/ {print $1}' ci/artifacts.lock | while read -r key; do
+          while read -r key; do
             aws s3 cp "s3://fl-web-artifacts/$key" "$RUNNER_TEMP/external/$(basename "$key")" --endpoint-url "https://${CF_ACCOUNT}.r2.cloudflarestorage.com"
-          done
+          done < ci/external-installers.txt
           node tools/external-inputs/check.mjs "$RUNNER_TEMP/external"
 
       - name: 外部プラグインのインストーラをキャッシュに保存する(取ったときだけ)
@@ -260,7 +260,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: ${{ runner.temp }}/external
-          key: external-${{ hashFiles('ci/artifacts.lock', 'tools/external-inputs/check.mjs') }}
+          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
 
       - name: 入力の調査の結果のキャッシュ(R2)(plugin-external の作業だけ。鍵は ci/r2-inspect.txt)
         if: contains(format(',{0},', needs.select.outputs.labels), ',plugin-external,')
@@ -697,7 +697,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: ${{ runner.temp }}/external
-          key: external-${{ hashFiles('ci/artifacts.lock', 'tools/external-inputs/check.mjs') }}
+          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
           fail-on-cache-miss: true
 
       - name: 外部プラグインを lift/out-app/external に置き、照合する(plugin-external の作業だけ)

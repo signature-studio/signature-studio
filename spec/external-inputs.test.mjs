@@ -30,6 +30,7 @@ const LOCK = [
   row('installers/VitalInstaller.exe', VITAL, 'Vital (VST3)'),
 ];
 const FL = `installers/flstudio_win64_26.1.7.5653.exe\t999\t${'0'.repeat(64)}\td41d8\tFL Studio`;
+const EXTRA = row('installers/Extra Archive.zip', Buffer.from('extra archive bytes'), 'Extra archive (zip)');
 
 const T = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-ext-'));
 const run = (args) => spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8' });
@@ -41,7 +42,9 @@ const putDir = (name, files) => {
   return dir;
 };
 const lock = path.join(T, 'artifacts.lock');
-fs.writeFileSync(lock, lockText([FL, ...LOCK]));
+fs.writeFileSync(lock, lockText([FL, ...LOCK, EXTRA]));
+const lockWithoutVital = path.join(T, 'artifacts-without-vital.lock');
+fs.writeFileSync(lockWithoutVital, lockText([FL, LOCK[0], LOCK[1]]));
 const json = (r) => {
   try {
     return JSON.parse(r.stdout.trim());
@@ -58,7 +61,12 @@ try {
   });
   const g = run([good, '--lock', lock]);
   ok('全件が一致するとき、終了コード 0', g.status, 0);
-  ok('全件が一致するとき、JSON の 1 行で ok:true。外部の 3 件だけ(FL は数えない)', [json(g)?.ok, json(g)?.files.length, g.stdout.trim().split('\n').length], [true, 3, 1]);
+  ok('全件が一致するとき、JSON の 1 行で ok:true。一覧の 3 件だけ(FL と、一覧に無い lock の行は数えない)', [json(g)?.ok, json(g)?.files.length, g.stdout.trim().split('\n').length], [true, 3, 1]);
+  ok('一覧(ci/external-installers.txt)の key は、この試験の外部の 3 件と同じ', fs.readFileSync(path.join(ROOT, 'ci/external-installers.txt'), 'utf8').split('\n').filter(Boolean), LOCK.map((r) => r.split('\t')[0]));
+  const extra = run([good, '--lock', lock]);
+  ok('lock に一覧に無い行(zip)が在っても、その行は検査しない(ファイルが無くても終了コード 0)', [extra.status, json(extra)?.files.map((f) => f.used)], [0, ['Serum 2 2.1.5 (VST3)', 'OTT 1.37 (VST3)', 'Vital (VST3)']]);
+  const nolist = run([good, '--lock', lockWithoutVital]);
+  ok('一覧の key が lock に無ければ終了コード 1 で、JSON は出さない(黙って減らさない)', [nolist.status, nolist.stdout.trim()], [1, '']);
   ok('各件の used は lock の説明。reason は ok', json(g)?.files.map((f) => [f.used, f.ok, f.reason]), [
     ['Serum 2 2.1.5 (VST3)', true, 'ok'],
     ['OTT 1.37 (VST3)', true, 'ok'],
