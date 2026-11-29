@@ -1418,13 +1418,14 @@ mod tests {
     }
 
     /// The Sytrus Data (109 files, lift/plugins/sytrus/data.tsv): the rows the shared seed table had (#1414), with the same host files and SHA-256s.
+    /// The checks are on all the Data rows of lift/plugins; the counts are on Sytrus's rows, so another folder's data.tsv does not change them.
     #[test]
     fn the_sytrus_data_rows_are_the_ones_the_seed_table_had() {
         let dlls = read_plugins_from(plugins_dir()).unwrap();
-        let data = read_data_from(plugins_dir()).unwrap();
-        validate_data(&data, &dlls, &installer()).unwrap();
+        let all = read_data_from(plugins_dir()).unwrap();
+        validate_data(&all, &dlls, &installer()).unwrap();
+        let data: Vec<Data> = all.into_iter().filter(|d| d.plugin == "sytrus").collect();
         assert_eq!(data.len(), 109);
-        assert!(data.iter().all(|d| d.plugin == "sytrus"));
         assert_eq!(data.iter().map(|d| d.size).sum::<u64>(), 1_229_971);
         let default = data.iter().find(|d| d.guest.ends_with("\\Data\\Default.dat")).unwrap();
         assert_eq!(default.seed_row(), "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\Fruity\\Generators\\Sytrus\\Data\\Default.dat\t@lazy-file:plugins/Plugins/Fruity/Generators/Sytrus/Data/Default.dat\tadc5842c0d5d63c9dfa93e9ae3f9fb487f656eaafa3e79202ec61c519372430f");
@@ -1464,6 +1465,7 @@ mod tests {
 
     /// The counts of the second wave with the Data (Issue #1478): the lazy files of the manifest, the lazy rows of the seed table (one stream each) and the seed rows
     /// fit the limits that the sources name (manifest.ts maxItems, fle_vfs.c LAZY_MAX_STREAMS, vfs_lazy.h VL_REG_MAX, vfs_seed.h VS_MAX_ENTRIES).
+    /// A file that a folder's data.tsv of lift/plugins has (#1439, #1443) is counted once, by its guest path, as the DLLs are (second_wave_dlls).
     #[test]
     fn the_second_wave_with_its_data_fits_the_limits() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-data");
@@ -1479,7 +1481,8 @@ mod tests {
         let dlls = second_wave_dlls(plugins_dir(), &wave2_dlls(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-count"))).unwrap();
         validate(&dlls).unwrap();
         let mut data = read_data_from(plugins_dir()).unwrap();
-        data.extend(wave);
+        let folder_guests: BTreeSet<String> = data.iter().map(|d| d.guest.to_lowercase()).collect();
+        data.extend(wave.into_iter().filter(|d| !folder_guests.contains(&d.guest.to_lowercase())));
         data.sort_by(|a, b| a.guest.cmp(&b.guest));
         validate_data(&data, &dlls, &installer()).unwrap();
         assert_eq!(data.len(), 660);

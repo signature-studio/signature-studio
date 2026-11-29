@@ -9,7 +9,8 @@
 //   fetchPacks    seed pack and DLL pack together: the later responseEnd − the earlier startTime.
 //   instantiate   wasm_instantiated − engine_start: the Worker's WebAssembly.instantiate (fruity.ts), from the page's start of the engine.
 //   idle          idle − wasm_instantiated: the guest's start-up up to its first idle.
-// stderr (not the JSON): one line per run with the page's marks, the poll's reading, the wasm's split from the assets report, the available parallelism and the loadavg.
+// stderr (not the JSON): one line per run with the page's marks, the poll's reading, the wasm's split from the assets report, the host imports called from wasm_instantiated to the first idle (imports: the rows of
+// app/src/engine/startup-imports.ts, from the idle mark's detail; null when the page has none), the available parallelism and the loadavg.
 // Usage: node tools/startup-breakdown/measure.mjs <absolute path to the bundle directory raw/<name>> > startup.jsonl   (needs app/node_modules and app/dist).
 // The temporary directory is inside the repository (.tmp-startup-*) and is removed. Exit 1 when a run failed ("error" set), 2 when no bundle directory is given.
 import fs from 'node:fs';
@@ -66,6 +67,7 @@ const READ = `(() => {
     seed: entry(m ? m.seedPack : null),
     dll: entry(m ? m.dllPack : null),
     wasmSplit: items.filter((i) => i.kind === 'wasm').map((i) => ({ origin: i.origin, transfer: i.transfer, ms: i.ms })),
+    imports: a && a.details && a.details.idle ? (a.details.idle.imports ?? null) : null,
   };
 })()`;
 
@@ -142,6 +144,7 @@ async function oneRun(port, profile, index) {
     pollSeenMs: polledAt === null ? null : round(polledAt),
     marks: r ? roundMarks(r.marks) : null,
     wasmSplit: r ? r.wasmSplit : null,
+    imports: r ? r.imports : null,
     parallelism: os.availableParallelism(),
     loadavg: os.loadavg().map((x) => x.toFixed(2)),
   })}\n`);
