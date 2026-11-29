@@ -11,7 +11,7 @@ PM の所見(2026-11-29 JST。読んだ HEAD: `afdbeb12`)。下書き 271(A)と 
 
 ## 0. 要点
 
-1. **(A)** 起動の前に取る量のうち、プラグインに依る増えは engine.wasm に入る **[推定。強い]**。engine.wasm には、プラグインの C 化した部分(生成 C のうち、wasm にできなかった関数の本体)がリンクされる **[コード]**。その大きさは **未測定**。記録の「1 本あたり約 83 KB」は 3 本の平均で、「100 本で数十〜百数十 MB」は外挿にすぎない **[推定]**。同じ 83 KB を線形に外挿すると 100 本で約 8 MB。大きな C 部分を持つ本(FLEX の補助。記録で +21.4 MB)が効くかどうかで、桁が変わる。**測ってから決める。**
+1. **(A)** 起動の前に取る量のうち、プラグインに依る増えは engine.wasm に入る **[推定。強い]**。engine.wasm には、プラグインの C 化した部分(生成 C のうち、wasm にできなかった関数の本体)がリンクされる **[コード]**。**測った(1.4。runner の値)**: この木の 18 本の C 化した部分は、71 単位・2,484 関数・obj 合計 10,936,825 B。engine 内の合計は 2,966,180 B(`link.map` の CODE。wasm-opt の前の値)で、link 全体の CODE 177,173,760 B の約 1.7%。寄与の大きい順は Sytrus・plugin-manager・lameenc。記録の「1 本あたり約 83 KB」は 3 本の平均で、「100 本で数十〜百数十 MB」は外挿にすぎない **[推定]**。この木の 18 本では 1 本あたり約 165 KB(engine 内・wasm-opt の前)で、本数が増えても 1 本ごとの寄与は、本体ごとに 150〜270 KB の範囲に収まる。大きな C 部分を持つ本(FLEX の補助。記録で +21.4 MB)は、この木には無く、確かめられない **[未確認]**。
 2. **(B)** 像の領域は固定で、**第 2 波までの 165 行で、残りは 21,889,024 B(2.8%)** **[実測]**。像の基底は生成コードの絶対番地に入るため、像を使う時に割り当てるには、生成の仕組みを基底に依らないように変える必要がある **[コード]**。最も小さい第一歩は GLOBAL_BASE を上げること(要: データとヒープの最大使用量の実測。未測定)。
 3. **数の上限も近い**。固定の 8 行とプラグインの 165 行で 173 行。realmod の上限 192 まで **残り 19 行** **[実測・コード]**。外部のプラグイン 3 本と FLEX の補助で、数行で届く。(B) の設計は、この上限も扱う。
 
@@ -42,26 +42,35 @@ PM の所見(2026-11-29 JST。読んだ HEAD: `afdbeb12`)。下書き 271(A)と 
 
 現在の `lift/plugins/*/plugin.tsv` の 18 行(HEAD `afdbeb12`)。`omit` の数と hook の型は、plugin.tsv の値 [実測]。C 化した部分の大きさは **未測定**(build の出力 `lift/out-app/` がこの機械に無いため)。
 
-| key | 役割 | DLL の大きさ (B) | hook | omit の数 | C 化した部分 (wasm) |
-| --- | --- | ---: | --- | ---: | --- |
-| effects.fruity-balance.fruity_balance_x64.dll | 本体 | 3,718,656 | 既存の 3 点 | 1 | 未測定 |
-| effects.fruity-delay-bank.fruity_delay_bank_x64.dll | 本体 | 3,917,312 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-delay.fruity_delay_x64.dll | 本体 | 3,773,440 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-fast-dist.fruity_fast_dist_x64.dll | 本体 | 3,703,296 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-fast-lp.fruity_fast_lp_x64.dll | 本体 | 3,752,448 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-filter.fruity_filter_x64.dll | 本体 | 3,780,608 | 既存の 3 点 | 0 | 未測定 |
-| effects.fruity-flanger.fruity_flanger_x64.dll | 本体 | 3,716,608 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-flangus.fruity_flangus_x64.dll | 本体 | 3,686,912 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-notebook-2.fruity_notebook_2_x64.dll | 本体 | 3,612,672 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-panomatic.fruity_panomatic_x64.dll | 本体 | 3,759,616 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-parametric-eq.fruity_parametric_eq_x64.dll | 本体 | 3,816,960 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-phaser.fruity_phaser_x64.dll | 本体 | 3,708,928 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-reeverb-2.fruity_reeverb_2_x64.dll | 本体 | 3,831,808 | 個別の 3 点 | 0 | 未測定 |
-| effects.fruity-reeverb.fruity_reeverb_x64.dll | 本体 | 3,714,048 | 個別の 3 点 | 0 | 未測定 |
-| lameenc_x64.dll | 補助 | 465,720 | なし | 0 | 未測定 |
-| plugin-manager.pluginmanager.dll(.exe) | 補助 | 7,158,856 | 個別の 3 点 | 0 | 未測定 |
-| reverb_x64.dll | 補助 | 492,544 | なし | 0 | 未測定 |
-| generators.sytrus.sytrus_x64.dll | 本体 | 6,269,440 | 個別の 3 点 | 1 | 未測定 |
+| key | 役割 | DLL の大きさ (B) | hook | omit の数 | C 化の単位 (m<K>) | C 化の関数 | obj (B) | engine 内 (B) |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| effects.fruity-balance.fruity_balance_x64.dll | 本体 | 3,718,656 | 既存の 3 点 | 1 | 4 (m9) | 138 | 597,064 | 150,641 |
+| effects.fruity-delay-bank.fruity_delay_bank_x64.dll | 本体 | 3,917,312 | 個別の 3 点 | 0 | 4 (m10) | 139 | 599,100 | 152,229 |
+| effects.fruity-delay.fruity_delay_x64.dll | 本体 | 3,773,440 | 個別の 3 点 | 0 | 4 (m11) | 138 | 597,064 | 150,641 |
+| effects.fruity-fast-dist.fruity_fast_dist_x64.dll | 本体 | 3,703,296 | 個別の 3 点 | 0 | 4 (m12) | 138 | 597,064 | 150,641 |
+| effects.fruity-fast-lp.fruity_fast_lp_x64.dll | 本体 | 3,752,448 | 個別の 3 点 | 0 | 4 (m13) | 138 | 597,064 | 150,641 |
+| effects.fruity-filter.fruity_filter_x64.dll | 本体 | 3,780,608 | 既存の 3 点 | 0 | 4 (m14) | 138 | 597,064 | 150,641 |
+| effects.fruity-flanger.fruity_flanger_x64.dll | 本体 | 3,716,608 | 個別の 3 点 | 0 | 4 (m15) | 138 | 597,064 | 150,641 |
+| effects.fruity-flangus.fruity_flangus_x64.dll | 本体 | 3,686,912 | 個別の 3 点 | 0 | 4 (m16) | 138 | 597,064 | 150,641 |
+| effects.fruity-notebook-2.fruity_notebook_2_x64.dll | 本体 | 3,612,672 | 個別の 3 点 | 0 | 4 (m17) | 141 | 603,380 | 155,598 |
+| effects.fruity-panomatic.fruity_panomatic_x64.dll | 本体 | 3,759,616 | 個別の 3 点 | 0 | 4 (m18) | 138 | 597,064 | 150,641 |
+| effects.fruity-parametric-eq.fruity_parametric_eq_x64.dll | 本体 | 3,816,960 | 個別の 3 点 | 0 | 4 (m19) | 139 | 599,100 | 152,229 |
+| effects.fruity-phaser.fruity_phaser_x64.dll | 本体 | 3,708,928 | 個別の 3 点 | 0 | 4 (m20) | 138 | 597,064 | 150,641 |
+| effects.fruity-reeverb-2.fruity_reeverb_2_x64.dll | 本体 | 3,831,808 | 個別の 3 点 | 0 | 4 (m21) | 138 | 597,064 | 150,641 |
+| effects.fruity-reeverb.fruity_reeverb_x64.dll | 本体 | 3,714,048 | 個別の 3 点 | 0 | 4 (m22) | 138 | 597,064 | 150,641 |
+| lameenc_x64.dll | 補助 | 465,720 | なし | 0 | 1 (m24) | 46 | 305,503 | 173,947 |
+| plugin-manager.pluginmanager.dll(.exe) | 補助 | 7,158,856 | 個別の 3 点 | 0 | 6 (m25) | 207 | 931,729 | 255,657 |
+| reverb_x64.dll | 補助 | 492,544 | なし | 0 | 1 (m26) | 81 | 279,399 | 147,548 |
+| generators.sytrus.sytrus_x64.dll | 本体 | 6,269,440 | 個別の 3 点 | 1 | 7 (m23) | 213 | 1,050,910 | 271,921 |
+| **合計(18 本)** | | | | | 71 | 2,484 | 10,936,825 | 2,966,180 |
+
+数え方(この木で測った。runner の値。すべて `lift/out-app/` の build の出力):
+- **C 化の単位**: `lift/out-app/plugins/extra-units.txt` の行のうち `m<K>-` で始まる物。K は `lift/out-app/plugins/modules.tsv` の行番号(1 始まり。8 行の固定の後の 9〜26)。
+- **C 化の関数**: `lift/out-app/hyb/n0-<key>.tsv` の行数(ヘッダを除く。生成の全関数)− `lift/out-app/plugins/lists/lowered-<key>.txt` の行数。status が ok 以外の関数の数と一致する(18 本とも一致)。照合: m9 の C の定義のうち、n0 の表で ok 以外の関数は 138 で、同じ(残りの定義 51 は n0 の表に無い。**未確認**)。
+- **obj**: `lift/out-app/obj/mod/m<K>-*.o` の大きさの和。
+- **engine 内**: `lift/out-app/web/link.map` の CODE 節で、入力が `m<K>-*.o` の関数の大きさの和(`f_<va>` の関数と、各 obj に複製された static inline の helper を含む。helper は 483,764 B(全体)。**wasm-opt の前**の値。最終の engine.wasm は wasm-opt と hybrid の後で、関数ごとの最終の大きさは、名前の無い module からは取れない(未確認)。`flengine6.c.opt.wasm` と `flengine6.wasm` の比は 0.78 で、最終の大きさは概ねこの比で縮むと見込む **[推定]**)。
+- 寄与の大きい順(engine 内): Sytrus 271,921 B・plugin-manager 255,657 B・lameenc 173,947 B。
+- 記録との差: 記録の「単位 98 本、obj 22,077,694 B」は、この木の 71 本・10,936,825 B と一致しない。元の木が違う可能性。**未確認**。
 
 注: この表は現在の木の 18 行。`effector`・`emphasis`・`fl-studio-mobile-rack-fx` は、コミット `be37a971` で main から外れた(#1546 が入れ直す)。**Sytrus は generator。`tools/plugin-run` は effect(`effects.*`)だけを名前で解決する**(`tools/plugin-run/run.mjs` の `resolveNames`。#1553 が直す)。
 
@@ -73,6 +82,8 @@ PM の所見(2026-11-29 JST。読んだ HEAD: `afdbeb12`)。下書き 271(A)と 
 - **A2: C 化した関数を減らす**: fe-wasmgen で wasm にできる関数を増やす。どの関数が C に残るかの理由(report の `status` 列)の表が要る。
 - **A3: A1 と A2 の併用。** どちらが効くかは、1.4 の表(未測定の列)で決める。
 - 注意: A1 でも、生成 C の番地は基底に依存する(2.1)。**A1 は (B) の制限を変えない**。
+- **C 化の理由の内訳 [実測。18 本の合計 2,484 関数の `status` 列]**: atomic RMW(fle_cas・fle_xchg・fle_xadd)が C 経路 **1,291(52.0%)**(`lift/crates/fe-wasmgen/src/lower.rs:1565` が Err を返す)。import が C ランタイムで未対応 **543(21.9%)**(`lower.rs:1447`・`5284`)。メモリの可変ビット番号の bit test 218(8.8%)。hybrid で未選択 86(3.5%)。flag の定義が無い 116(4.7%)。その他 230(Imul 1-byte 52・32-bit addressing 49・RSP 37・sse destination 32・Xgetbv 20・FS/GS 16・Emms 16・8/16-bit rotate 4・Pmulld 3・undecodable 1)。
+- 採る案: **A2 の第 1 段(atomic RMW を wasm の原子命令で下ろす)**。理由: (i) A1 の効き目の上限は、この木の engine 内の 2,966,180 B(wasm-opt の前。最終は概ね 0.78 倍 **[推定]**)で、A1 の境界(import・export・間接表・`__tls_base`・memory・JSPI)の変更は、この量に対して大きい **[判断]**。(ii) A2 の第 1 段は、52% の理由が 1 箇所の拒否(`lower.rs:1565`)なので、境界を変えずに wasm 側で受けられる見込み **[推定。原子命令と共有 memory(スレッド)の扱いは未確認]**。下ろした関数は、プラグインの直接の wasm(lazy)へ移り、起動の前の engine から外れる。残る 543(import 未対応)は C のまま。A1 は、その残りに対してだけ後で検討する。
 
 ### 1.6 測る順序(提案)
 
@@ -80,7 +91,7 @@ PM の所見(2026-11-29 JST。読んだ HEAD: `afdbeb12`)。下書き 271(A)と 
 2. プラグインごとに、C 化した単位の数・関数の数(生成 C の関数 − `lowered-<key>.txt` の行数)・obj の大きさ・wasm の大きさを表にする(1.4 の未測定の列を埋める)。
 3. 寄与の大きい順に、A1 か A2 かを選ぶ。
 
-engine-wasm-baseline: (未測定)
+engine-wasm-baseline: 168070182
 
 ## 2. (B) プラグインの像の領域が固定
 
@@ -166,7 +177,9 @@ SizeOfImage が大きい順(上位 14。単位は B。ratio は SizeOfImage ÷ �
 ## 4. 確認できなかった物(理由つき)
 
 - `.tmp-art/1545/report.md`・`.tmp-art/1554/report.md`: この作業ツリーに無い。記録の数値(4 種の内訳・+21.4 MB・18,612,224 B)は検証していない。
-- 98 単位の obj・wasm の大きさ・プラグインごとの C 化の寄与: `lift/out-app/` が無い(build はこの機械で行わない)。
+- 98 単位の obj・wasm の大きさ・プラグインごとの C 化の寄与: 測った(1.4。runner の値。この木で 71 単位)。98 と 22,077,694 B の記録とは一致せず、元の木の違いは確かめていない。最終の engine.wasm の中の関数ごとの大きさは、名前の無い module からは取れず、未確認(link.map の値は wasm-opt の前)。
+- m9 の C の定義のうち、n0 の表に無い約 51 件(138 件の C 化と別。何の関数かは未確認)。
+- engine.wasm の `engine-wasm-baseline` の値(168,070,182 B)は、変更の前の木の runner の値(`fe-build engine` と `fe-build bundle` の 1 回)。
 - ヒープとデータの最大使用量、memoryBytes の内訳: 測っていない。
 - DLL の本体(セクションの表): リポジトリには `binaries/win64/FLEngine_x64.dll` しか無い。
 - FLEX の補助と Serum 2・OTT・Vital の SizeOfImage: 表に無い。
