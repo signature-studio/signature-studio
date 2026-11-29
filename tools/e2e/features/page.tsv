@@ -79,3 +79,4 @@ page/beacon/periodic	beacon	a beacon is sent every 30 s while the engine runs	at
 page/beacon/display-meter	beacon	the beacon carries the screen meter and the engine's rate	display and hz are present in the snapshot	window.__app.perf.snapshot
 page/start/reaches-idle	start	the start reaches the idle engine	state engine-idle with no error or exit	window.__app.state
 page/start/first-idle-seconds	start	the start's time to the first idle is measured	a number of seconds above 0 (a measurement, the target is in the beacon)	the beacon's startup block
+page/start/splash-presents	start	the start shows every picture the splash draws (no miss)	the presents from the first picture to the first idle are at least 80 % of the composes that changed the picture (Issue #1548; the rates are recorded only)	window.__app.deskStats.presents read at each frame, and details.start_counts.changes

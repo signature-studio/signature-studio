@@ -38,11 +38,10 @@ const BLEND2D_SRC: &str = "lift/out-app/b2d-src/src";
 const BLEND2D_LIB: &str = "lift/out-app/b2d/build/libblend2d.a";
 /// The flags of the em++ line that the upstream CMake build ran for each source, in its order (the line without
 /// the dependency files, the output name and the source).
-const BLEND2D_CXX_FLAGS: [&str; 24] = [
-    "-O2", "-fno-exceptions", "-fno-rtti", "-matomics", "-mbulk-memory", "-O3", "-DNDEBUG", "-std=gnu++11", "-fvisibility=hidden", "-Wall",
-    "-Wextra", "-fno-exceptions", "-fno-rtti", "-fno-math-errno", "-fno-trapping-math", "-fno-finite-math-only", "-mllvm",
-    "--disable-loop-idiom-all", "-fno-threadsafe-statics", "-DBL_STATIC", "-DBL_BUILD_NO_JIT", "-O2", "-fmerge-all-constants",
-    "-ftree-vectorize",
+const BLEND2D_CXX_FLAGS: [&str; 21] = [
+    "-fno-exceptions", "-fno-rtti", "-msimd128", "-matomics", "-mbulk-memory", "-O3", "-DNDEBUG", "-std=gnu++11", "-fvisibility=hidden", "-Wall",
+    "-Wextra", "-fno-exceptions", "-fno-rtti", "-fno-math-errno", "-fno-trapping-math", "-fno-finite-math-only", "-fno-threadsafe-statics",
+    "-DBL_STATIC", "-DBL_BUILD_NO_JIT", "-fmerge-all-constants", "-ftree-vectorize",
 ];
 const ENGINE_DIRS: [&str; 10] = ["obj/rt", "obj/h", "obj/fle", "obj/mod", "obj/b2d", "web", "hyb", "seed", "dll", "bundle"];
 
@@ -448,7 +447,14 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     Ok(stages)
 }
 
+/// Issue #1541: emcc's JS optimizer (acorn, run by node) ran out of node's default heap (about 4 GB) on the engine's JS, after the link. The children of this tool get a larger heap
+/// unless the caller has set NODE_OPTIONS.
+const NODE_HEAP_OPTION: &str = "--max-old-space-size=10240";
+
 fn exec(cmd: &mut Command, label: &str) -> Result<(), String> {
+    if std::env::var_os("NODE_OPTIONS").is_none() {
+        cmd.env("NODE_OPTIONS", NODE_HEAP_OPTION);
+    }
     let status = cmd.status().map_err(|e| format!("{label}: {e}"))?;
     if status.success() {
         Ok(())
@@ -597,6 +603,8 @@ fn engine() -> Result<(), String> {
     let toolchain = toolchain_bin()?;
     let path = env::var("PATH").unwrap_or_default();
     env::set_var("PATH", format!("{toolchain}:{path}"));
+    // Issue #1548: the link's JS step (emcc runs acorn-optimizer with the emsdk's node) died with "JavaScript heap out of memory" at the node default heap limit (4288 MB on the runner); the heap is raised for this build's child processes only
+    if env::var_os("NODE_OPTIONS").is_none() { env::set_var("NODE_OPTIONS", "--max-old-space-size=8192"); }
     for stage in plan(&bin)? {
         let par = if stage.parallel { ", parallel" } else { "" };
         println!("stage {}: {} step(s){par}", stage.name, stage.steps.len());

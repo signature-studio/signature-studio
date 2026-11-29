@@ -57,6 +57,11 @@ const fle_desk_state *fle_desk_compose(void);
 
 /* fle_raster.c calls this (a weak reference: a link list without fle_desk.c leaves it null) after the rectangle r of the surface of top-level window `lid` was written. The rectangle is in surface coordinates. */
 void fle_desk_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1);
+/* Issue #1548: the number of fle_desk_wrote calls so far (the writes to the surfaces of the top-level windows, the same whether or not a pixel changed; the page reads it at the first idle, fle_g3_wrote_count). */
+uint64_t fle_desk_wrote_count(void);
+/* Issue #1548: the number of the first writes whose site is kept, and the address of record i (56 bytes: proc, ret, lid, msg, api[32]; NULL when i is not one of them). */
+unsigned fle_desk_write_sites(void);
+const void *fle_desk_write_site(unsigned i);
 
 /* The picture itself, as a pointer of the host's width (fle_desk_state.pixels is the 32-bit address of the wasm build; a native test needs the full pointer). */
 const uint8_t *fle_desk_picture(void);
@@ -104,6 +109,9 @@ typedef struct {
 
 /* 1: from now on the description is made by fle_desk_scene (and fle_desk_wrote only collects the rectangles); 0: the compositor of fle_desk_compose again. */
 void fle_desk_scene_mode(int on);
+int fle_desk_is_scene_mode(void);
+/* Returns 1 when scene updates, whole/resync flags, or screen dimensions require recomposing a scene frame. */
+int fle_desk_scene_dirty(void);
 /* The description of the picture as the window table is now; the collected rectangles are consumed. Always the same address. */
 const fle_scene *fle_desk_scene(void);
 
