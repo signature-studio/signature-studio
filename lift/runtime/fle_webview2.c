@@ -42,7 +42,10 @@
 #include "fle_env.h"
 #include "fle_callback.h"
 #include "fle_desk.h"
+#include "fle_input.h"
+#include "fle_layered.h"
 #include "fle_ole.h"
+#include "fle_raster.h"
 #include "fle_webview2.h"
 
 uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
@@ -50,6 +53,11 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
 int fle_win_client_origin(uint64_t h, int32_t *ox, int32_t *oy) __attribute__((weak));
 /* Issue #1376 (fle_win.c): the windows painted over window h within [l, r) x [t, b) (screen coordinates), 4 words each into out; weak: a link without fle_win.c has none */
 unsigned fle_win_front_rects(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b, int32_t *out, unsigned cap) __attribute__((weak));
+/* Top-level window z-order, layered attributes, and raster surfaces (weak: minimal native unit tests may link without them). */
+unsigned fle_win_input_toplevels(uint64_t *handles, unsigned max) __attribute__((weak));
+int fle_win_input_view(uint64_t hwnd, fle_win_iview *v) __attribute__((weak));
+int fle_layered_query(uint64_t hwnd, fle_layered_info *out) __attribute__((weak));
+const fle_rsurf *fle_raster_surface_peek(uint32_t lid) __attribute__((weak));
 /* Issue #1483 (fle_win.c): the zero pixels of the client rectangle of window h take the colour rgb in its top-level window's surface; the number given the colour */
 uint64_t fle_win_fill_unpainted(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t rgb) __attribute__((weak));
 
@@ -973,14 +981,101 @@ void fle_imp_CompareBrowserVersions(void)
 /* Issue #1376 / Multi-WebView2 isolation: per-controller front occlusion query:
  * word 0 = -1 when controller `id` is closed or its parent HWND was destroyed (signals host to destroy its iframe immediately);
  * otherwise word 0 = number of windows painted over this controller's screen rect, followed by l, t, r, b quads.
+ * Walks top-level z-order (fle_win_input_toplevels) so popups/menus/dialogs above the controller's root owner are never missed or truncated,
+ * hides the controller when its host HWND is not visible, and clips click-through full-screen layered overlays (WS_EX_LAYERED | WS_EX_TRANSPARENT,
+ * e.g. TTutorialHighlightForm) to their opaque callout/tooltip pixels instead of emitting a full-screen rect that would swallow sibling dialogs.
  * Also detects parent window movement and emits updated put_Bounds so dragged windows never leave their iframe behind. */
-#define WV_FRONT_MAX 64u
+#define WV_FRONT_MAX         64u
+#define WV_TOPLVL_MAX        512u
+#define WV_WS_EX_TRANSPARENT 0x00000020u
 static int32_t front_words[1 + 4 * WV_FRONT_MAX];
+static uint64_t wv_top_hs[WV_TOPLVL_MAX];
+
+static int wv_rect_has(const int32_t *rects, unsigned n, int32_t l, int32_t t, int32_t r, int32_t b)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        if (rects[4u * i] == l && rects[4u * i + 1u] == t && rects[4u * i + 2u] == r && rects[4u * i + 3u] == b) return 1;
+    }
+    return 0;
+}
+
+static void wv_rect_push(int32_t *rects, unsigned *n, unsigned cap, int32_t l, int32_t t, int32_t r, int32_t b)
+{
+    if (l >= r || t >= b || *n >= cap) return;
+    if (wv_rect_has(rects, *n, l, t, r, b)) return;
+    rects[4u * (*n)] = l;
+    rects[4u * (*n) + 1u] = t;
+    rects[4u * (*n) + 2u] = r;
+    rects[4u * (*n) + 3u] = b;
+    (*n)++;
+}
+
+static int wv_scan_transparent_overlay(const fle_rsurf *s, uint32_t const_alpha, int32_t wx0, int32_t wy0,
+                                       int32_t fl, int32_t ft, int32_t fr, int32_t fb,
+                                       int32_t *ol, int32_t *ot, int32_t *or_, int32_t *ob)
+{
+    int64_t sw = (int64_t)s->width, sh = (int64_t)s->height;
+    int64_t ix0, iy0, ix1, iy1;
+    int64_t min_x = sw, min_y = sh, max_x = -1, max_y = -1;
+    uint32_t thresh;
+    int64_t x, y;
+
+    if (!s->bits || s->bpp != 32u || s->width == 0u || s->height == 0u || s->stride < s->width * 4u) return 0;
+    ix0 = (int64_t)fl - (int64_t)wx0;
+    iy0 = (int64_t)ft - (int64_t)wy0;
+    ix1 = (int64_t)fr - (int64_t)wx0;
+    iy1 = (int64_t)fb - (int64_t)wy0;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > sw) ix1 = sw;
+    if (iy1 > sh) iy1 = sh;
+    if (ix0 >= ix1 || iy0 >= iy1) return 0;
+    /* Full-screen tutorial overlays paint a semi-transparent scrim (alpha ~64..128) plus an opaque tooltip card (alpha >= 200);
+     * ignore the translucent scrim so sibling WebView2 faces stay visible while clipping out the opaque callout box cleanly. */
+    thresh = (s->width >= 800u && s->height >= 600u) ? 192u : 128u;
+    for (y = iy0; y < iy1; y += 2) {
+        const uint8_t *row = s->bits + (size_t)y * (size_t)s->stride;
+        for (x = ix0; x < ix1; x += 2) {
+            uint32_t a = row[(size_t)x * 4u + 3u];
+            uint32_t eff = (a * const_alpha) / 255u;
+            if (eff >= thresh) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (max_x < min_x || max_y < min_y) return 0;
+    min_x = min_x > 2 ? min_x - 2 : 0;
+    min_y = min_y > 2 ? min_y - 2 : 0;
+    max_x = max_x + 3 < sw ? max_x + 3 : sw;
+    max_y = max_y + 3 < sh ? max_y + 3 : sh;
+    *ol = (int32_t)((int64_t)wx0 + min_x);
+    *ot = (int32_t)((int64_t)wy0 + min_y);
+    *or_ = (int32_t)((int64_t)wx0 + max_x);
+    *ob = (int32_t)((int64_t)wy0 + max_y);
+    return 1;
+}
+
+static void wv_close_destroyed(wv2_obj *c)
+{
+    c->closed = 1;
+    c->visible = 0;
+    if (c->view != NULL) {
+        c->view->closed = 1;
+        c->view->nav_pending = 0;
+        c->view->loaded = 0;
+    }
+    ctrl_unregister(c);
+}
 
 __attribute__((used)) const int32_t *fle_webview2_front_of(uint32_t id)
 {
-    int32_t ox = 0, oy = 0;
-    unsigned n;
+    int32_t ox = 0, oy = 0, fl, ft, fr, fb;
+    unsigned n = 0;
     wv2_obj *c = ctrl_find(id);
 
     if (c == NULL) {
@@ -988,17 +1083,10 @@ __attribute__((used)) const int32_t *fle_webview2_front_of(uint32_t id)
         return front_words;
     }
     front_words[0] = 0;
-    if (!c->bounds_set || !fle_win_front_rects || !fle_win_client_origin) return front_words;
+    if (!c->bounds_set || !fle_win_client_origin) return front_words;
     if (!fle_win_client_origin(c->hwnd, &ox, &oy)) {
         if (c->origin_known) {
-            c->closed = 1;
-            c->visible = 0;
-            if (c->view != NULL) {
-                c->view->closed = 1;
-                c->view->nav_pending = 0;
-                c->view->loaded = 0;
-            }
-            ctrl_unregister(c);
+            wv_close_destroyed(c);
             front_words[0] = -1;
         }
         return front_words;
@@ -1009,7 +1097,86 @@ __attribute__((used)) const int32_t *fle_webview2_front_of(uint32_t id)
         c->last_oy = oy;
         wemit(c->id, "put_Bounds", "ICoreWebView2Controller", "bounds=%d,%d,%d,%d origin=%d,%d", c->bounds[0], c->bounds[1], c->bounds[2], c->bounds[3], ox, oy);
     }
-    n = fle_win_front_rects(c->hwnd, ox + c->bounds[0], oy + c->bounds[1], ox + c->bounds[2], oy + c->bounds[3], front_words + 1, WV_FRONT_MAX);
+    fl = ox + c->bounds[0];
+    ft = oy + c->bounds[1];
+    fr = ox + c->bounds[2];
+    fb = oy + c->bounds[3];
+    if (fl >= fr || ft >= fb) return front_words;
+
+    if (fle_win_input_toplevels && fle_win_input_view) {
+        fle_win_iview cv;
+        int32_t skip_rects[4 * WV_FRONT_MAX];
+        int32_t child_rects[4 * WV_FRONT_MAX];
+        unsigned ntop, k, nskip = 0, nc;
+
+        if (!fle_win_input_view(c->hwnd, &cv) || !cv.live) {
+            if (c->origin_known) {
+                wv_close_destroyed(c);
+                front_words[0] = -1;
+            }
+            return front_words;
+        }
+        if (!cv.visible) {
+            wv_rect_push(front_words + 1, &n, WV_FRONT_MAX, fl, ft, fr, fb);
+            front_words[0] = (int32_t)n;
+            return front_words;
+        }
+        ntop = fle_win_input_toplevels(wv_top_hs, WV_TOPLVL_MAX);
+        for (k = 0; k < ntop && n < WV_FRONT_MAX; k++) {
+            fle_win_iview tv;
+            fle_layered_info li;
+            const fle_rsurf *s = NULL;
+            int is_layered = 0, is_transparent;
+            int32_t wx0, wy0, ww, wh, wx1, wy1;
+
+            if (wv_top_hs[k] == cv.root) break;
+            if (!fle_win_input_view(wv_top_hs[k], &tv) || !tv.live || !tv.visible) continue;
+            if (fle_layered_query) is_layered = fle_layered_query(wv_top_hs[k], &li) != 0;
+            if (fle_raster_surface_peek) s = fle_raster_surface_peek(tv.lid);
+            wx0 = tv.ox;
+            wy0 = tv.oy;
+            ww = tv.cx;
+            wh = tv.cy;
+            if (s && s->bits && s->bpp == 32u && s->width > 0u && s->height > 0u) {
+                if ((int32_t)s->width > ww) ww = (int32_t)s->width;
+                if ((int32_t)s->height > wh) wh = (int32_t)s->height;
+            }
+            wx1 = wx0 + ww;
+            wy1 = wy0 + wh;
+            if (is_layered && (li.mode == FLE_LAYER_NONE ||
+                               ((li.mode == FLE_LAYER_ULW || (li.mode == FLE_LAYER_SLWA && (li.lwa_flags & FLE_LWA_ALPHA))) && (li.alpha & 0xFFu) == 0u))) {
+                wv_rect_push(skip_rects, &nskip, WV_FRONT_MAX, tv.ox, tv.oy, tv.ox + tv.cx, tv.oy + tv.cy);
+                continue;
+            }
+            if (wx0 >= wx1 || wy0 >= wy1 || wx0 >= fr || wy0 >= fb || wx1 <= fl || wy1 <= ft) continue;
+            is_transparent = (tv.exstyle & (FLE_WS_EX_LAYERED | WV_WS_EX_TRANSPARENT)) == (FLE_WS_EX_LAYERED | WV_WS_EX_TRANSPARENT);
+            if (is_transparent) {
+                wv_rect_push(skip_rects, &nskip, WV_FRONT_MAX, tv.ox, tv.oy, tv.ox + tv.cx, tv.oy + tv.cy);
+                if (is_layered && li.mode == FLE_LAYER_ULW && li.per_pixel && s != NULL) {
+                    int32_t ol = 0, ot = 0, or_ = 0, ob = 0;
+                    if (wv_scan_transparent_overlay(s, li.alpha & 0xFFu, wx0, wy0, fl, ft, fr, fb, &ol, &ot, &or_, &ob)) {
+                        wv_rect_push(front_words + 1, &n, WV_FRONT_MAX, ol, ot, or_, ob);
+                    }
+                }
+                continue;
+            }
+            wv_rect_push(front_words + 1, &n, WV_FRONT_MAX, wx0, wy0, wx1, wy1);
+        }
+        if (fle_win_front_rects && n < WV_FRONT_MAX) {
+            nc = fle_win_front_rects(c->hwnd, fl, ft, fr, fb, child_rects, WV_FRONT_MAX);
+            for (k = 0; k < nc && n < WV_FRONT_MAX; k++) {
+                int32_t cl = child_rects[4u * k], ct = child_rects[4u * k + 1u], cr = child_rects[4u * k + 2u], cb = child_rects[4u * k + 3u];
+                if (cl >= fr || ct >= fb || cr <= fl || cb <= ft) continue;
+                if (wv_rect_has(skip_rects, nskip, cl, ct, cr, cb)) continue;
+                wv_rect_push(front_words + 1, &n, WV_FRONT_MAX, cl, ct, cr, cb);
+            }
+        }
+        front_words[0] = (int32_t)n;
+        return front_words;
+    }
+
+    if (!fle_win_front_rects) return front_words;
+    n = fle_win_front_rects(c->hwnd, fl, ft, fr, fb, front_words + 1, WV_FRONT_MAX);
     front_words[0] = (int32_t)n;
     return front_words;
 }

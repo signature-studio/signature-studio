@@ -10,6 +10,8 @@
 #include "fle_realmod.h"
 #include "fle_wall_ia2.h"
 #include "fle_open_url.h"
+#include "fle_win.h"
+#include "fle_input.h"
 
 /* ---- user32!GetKeyNameTextW (wall ia2-W18) ----
  * Learn (winuser.h, "GetKeyNameTextW function"): lParam "the second parameter of the keyboard message": bits 16-23 the scan code, bit 24 "whether the key is an extended key, such as the right-hand ALT and CTRL
@@ -204,17 +206,296 @@ void fle_imp_ShellExecuteW(void)
     R[0] = 31;
 }
 
-/* ---- ole32!DoDragDrop (wall ia2-W24: dragging a pattern from the playlist's pattern list) ----
- * HRESULT f(LPDATAOBJECT pDataObj rcx, LPDROPSOURCE pDropSource rdx, DWORD dwOKEffects r8d, LPDWORD pdwEffect r9). Learn (ole2.h, "DoDragDrop function"): returns S_OK on success; DRAGDROP_S_DROP 0x00040100 "successful",
- * DRAGDROP_S_CANCEL 0x00040101 "canceled"; "The pdwEffect parameter is set only if the operation is not canceled"; the loop calls IDropTarget::DragEnter / DragOver / DragLeave / Drop and IDropSource::QueryContinueDrag /
- * GiveFeedback. S-ia2-dragdrop-cancel (a CHOICE WITHOUT A SOURCE for what the virtual machine does): the loop is NOT modelled; the call answers DRAGDROP_S_CANCEL at once, as if the user cancelled the drag before the
- * pointer entered any target: no IDropSource or IDropTarget method is called, *pdwEffect is not written (the page: set only if not canceled), the data object is not touched. The drag therefore never completes: dropping
- * a pattern into the playlist does nothing (the engine's state is consistent: it sees a cancelled drag). The loop (the pointer and button state from the host input queue, GiveFeedback, DragOver/Drop on the target
- * registered by RegisterDragDrop) is the next step. */
+/* ---- ole32!DoDragDrop (wall ia2-W24: OLE modal drag-and-drop for Playlist Picker, Browser, and drop targets) ----
+ * HRESULT f(LPDATAOBJECT pDataObj rcx, LPDROPSOURCE pDropSource rdx, DWORD dwOKEffects r8d, LPDWORD pdwEffect r9).
+ * Learn (ole2.h, "DoDragDrop function"): runs a modal drag loop that captures mouse input, resolves the registered
+ * IDropTarget window under the pointer (skipping click-through layered windows like TDragThumbForm), invokes
+ * IDropTarget::DragEnter / DragOver / DragLeave / Drop and IDropSource::GiveFeedback / QueryContinueDrag, dispatches
+ * non-drag messages (WM_PAINT / WM_TIMER / posted app messages) while yielding cooperatively to overlay threads, and
+ * returns DRAGDROP_S_DROP (0x00040100) with *pdwEffect set or DRAGDROP_S_CANCEL (0x00040101) without modifying *pdwEffect. */
+#define FLE_DRAGDROP_S_DROP   0x00040100u
+#define FLE_DRAGDROP_S_CANCEL 0x00040101u
+#define FLE_E_INVALIDARG_HR   0x80070057u
+#define FLE_DROPEFFECT_NONE   0u
+
+#define FLE_MK_LBUTTON_       0x0001u
+#define FLE_MK_RBUTTON_       0x0002u
+#define FLE_MK_SHIFT_         0x0004u
+#define FLE_MK_CONTROL_       0x0008u
+#define FLE_MK_MBUTTON_       0x0010u
+#define FLE_MK_ALT_           0x0020u
+
+extern uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
+extern uint64_t fle_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                                    const uint64_t *extra, unsigned n_extra) __attribute__((weak));
+extern uint64_t fle_ole_dragdrop_target(uint64_t hwnd) __attribute__((weak));
+extern void fle_win_drag_capture(const char *api, int on) __attribute__((weak));
+extern int fle_win_drag_next_msg(const char *api, fle_win_drag_msg *out) __attribute__((weak));
+extern void fle_win_drag_dispatch(const char *api, const fle_win_drag_msg *m) __attribute__((weak));
+extern uint64_t fle_win_input_hit(int32_t x, int32_t y) __attribute__((weak));
+extern int fle_win_input_view(uint64_t h, fle_win_iview *v) __attribute__((weak));
+extern void fle_win_pointer_get(int32_t *x, int32_t *y) __attribute__((weak));
+extern uint64_t fle_input_key_state(uint32_t vk, int async) __attribute__((weak));
+
+typedef struct {
+    uint64_t data_obj;
+    uint64_t drop_src;
+    uint32_t ok_effects;
+    uint64_t cur_hwnd;
+    uint64_t cur_target;
+    uint32_t cur_effect;
+    int32_t last_x, last_y;
+    int have_pos;
+} ole_drag_state;
+
+static uint64_t dd_vt_fn(uint64_t obj, unsigned slot)
+{
+    uint64_t vt = fle_ld(obj, 8);
+
+    return fle_ld(vt + 8u * (uint64_t)slot, 8);
+}
+
+static uint32_t dd_call1(uint64_t obj, unsigned slot)
+{
+    return (uint32_t)fle_call_guest(dd_vt_fn(obj, slot), obj, 0, 0, 0);
+}
+
+static uint32_t dd_query_continue(uint64_t src, int esc, uint32_t ks)
+{
+    return (uint32_t)fle_call_guest(dd_vt_fn(src, 3u), src, esc ? 1u : 0u, ks, 0);
+}
+
+static uint32_t dd_give_feedback(uint64_t src, uint32_t effect)
+{
+    return (uint32_t)fle_call_guest(dd_vt_fn(src, 4u), src, effect, 0, 0);
+}
+
+static uint32_t dd_enter_or_drop(uint64_t target, unsigned slot, uint64_t data_obj, uint32_t ks, uint64_t pt64, uint32_t *eff)
+{
+    uint64_t saved_sp = R[4];
+    uint64_t eff_va = (saved_sp - 16u) & ~UINT64_C(15);
+    uint64_t extra[1];
+    uint32_t hr;
+
+    R[4] = eff_va;
+    fle_st(eff_va, 4, *eff);
+    extra[0] = eff_va;
+    hr = (uint32_t)fle_call_guest_args(dd_vt_fn(target, slot), target, data_obj, ks, pt64, extra, 1u);
+    *eff = (uint32_t)fle_ld(eff_va, 4);
+    R[4] = saved_sp;
+    return hr;
+}
+
+static uint32_t dd_drag_over(uint64_t target, uint32_t ks, uint64_t pt64, uint32_t *eff)
+{
+    uint64_t saved_sp = R[4];
+    uint64_t eff_va = (saved_sp - 16u) & ~UINT64_C(15);
+    uint32_t hr;
+
+    R[4] = eff_va;
+    fle_st(eff_va, 4, *eff);
+    hr = (uint32_t)fle_call_guest(dd_vt_fn(target, 4u), target, ks, pt64, eff_va);
+    *eff = (uint32_t)fle_ld(eff_va, 4);
+    R[4] = saved_sp;
+    return hr;
+}
+
+static uint32_t dd_key_state(void)
+{
+    uint32_t ks = 0;
+
+    if (!fle_input_key_state) return 0;
+    if (fle_input_key_state(0x01u, 0) & 0x8000u) ks |= FLE_MK_LBUTTON_;
+    if (fle_input_key_state(0x02u, 0) & 0x8000u) ks |= FLE_MK_RBUTTON_;
+    if (fle_input_key_state(0x10u, 0) & 0x8000u) ks |= FLE_MK_SHIFT_;
+    if (fle_input_key_state(0x11u, 0) & 0x8000u) ks |= FLE_MK_CONTROL_;
+    if (fle_input_key_state(0x04u, 0) & 0x8000u) ks |= FLE_MK_MBUTTON_;
+    if (fle_input_key_state(0x12u, 0) & 0x8000u) ks |= FLE_MK_ALT_;
+    return ks;
+}
+
+static uint64_t dd_find_target(int32_t x, int32_t y, uint64_t *out_hwnd)
+{
+    uint64_t h;
+    fle_win_iview v;
+    unsigned depth;
+
+    if (out_hwnd) *out_hwnd = 0;
+    if (!fle_win_input_hit || !fle_win_input_view || !fle_ole_dragdrop_target) return 0;
+    h = fle_win_input_hit(x, y);
+    if (h == 0 || !fle_win_input_view(h, &v) || !v.enabled) return 0;
+    for (depth = 0; h != 0 && depth < 64u; depth++) {
+        uint64_t t = fle_ole_dragdrop_target(h);
+
+        if (t != 0) {
+            if (out_hwnd) *out_hwnd = h;
+            return t;
+        }
+        if (!fle_win_input_view(h, &v)) break;
+        h = v.parent;
+    }
+    return 0;
+}
+
+static void dd_update(ole_drag_state *ds, int32_t ptx, int32_t pty, uint32_t ks)
+{
+    uint64_t new_hwnd = 0;
+    uint64_t new_target = dd_find_target(ptx, pty, &new_hwnd);
+    uint64_t pt64 = ((uint64_t)(uint32_t)ptx) | ((uint64_t)(uint32_t)pty << 32);
+
+    if (new_hwnd != ds->cur_hwnd || new_target != ds->cur_target) {
+        if (ds->cur_target != 0) {
+            (void)dd_call1(ds->cur_target, 5u); /* IDropTarget::DragLeave */
+            (void)dd_call1(ds->cur_target, 2u); /* IUnknown::Release */
+        }
+        ds->cur_hwnd = new_hwnd;
+        ds->cur_target = new_target;
+        ds->cur_effect = FLE_DROPEFFECT_NONE;
+        if (ds->cur_target != 0) {
+            uint32_t eff = ds->ok_effects;
+            uint32_t hr;
+
+            (void)dd_call1(ds->cur_target, 1u); /* IUnknown::AddRef */
+            hr = dd_enter_or_drop(ds->cur_target, 3u, ds->data_obj, ks, pt64, &eff);
+            ds->cur_effect = ((int32_t)hr >= 0) ? (eff & ds->ok_effects) : FLE_DROPEFFECT_NONE;
+        }
+    } else if (ds->cur_target != 0) {
+        uint32_t eff = ds->ok_effects;
+        uint32_t hr = dd_drag_over(ds->cur_target, ks, pt64, &eff);
+
+        ds->cur_effect = ((int32_t)hr >= 0) ? (eff & ds->ok_effects) : FLE_DROPEFFECT_NONE;
+    } else {
+        ds->cur_effect = FLE_DROPEFFECT_NONE;
+    }
+    (void)dd_give_feedback(ds->drop_src, ds->cur_effect);
+    ds->last_x = ptx;
+    ds->last_y = pty;
+    ds->have_pos = 1;
+}
+
 void fle_imp_DoDragDrop(void)
 {
-    if (R[2] == 0) fle_stop("DoDragDrop", "pDropSource is NULL: the page gives no behaviour (E_INVALIDARG is a guess)");
-    if (R[9] == 0) fle_stop("DoDragDrop", "pdwEffect is NULL: the page gives no behaviour");
-    R[0] = 0x00040101u;      /* DRAGDROP_S_CANCEL */
+    static const char api[] = "DoDragDrop";
+    static int in_drag;
+    uint64_t data_obj = R[1];
+    uint64_t drop_src = R[2];
+    uint32_t ok_effects = (uint32_t)R[8];
+    uint64_t pdw_effect = R[9];
+    ole_drag_state ds;
+    int32_t ptx = 0, pty = 0;
+    uint32_t ks, qhr, result;
+
+    if (drop_src == 0) fle_stop(api, "pDropSource is NULL: the page gives no behaviour (E_INVALIDARG is a guess)");
+    if (pdw_effect == 0) fle_stop(api, "pdwEffect is NULL: the page gives no behaviour");
+    if (data_obj == 0) {
+        R[0] = FLE_E_INVALIDARG_HR;
+        return;
+    }
+    if (in_drag || !fle_call_guest || !fle_call_guest_args || !fle_ole_dragdrop_target || !fle_win_drag_capture || !fle_win_drag_next_msg || !fle_win_drag_dispatch) {
+        R[0] = FLE_DRAGDROP_S_CANCEL;
+        return;
+    }
+
+    in_drag = 1;
+    memset(&ds, 0, sizeof ds);
+    ds.data_obj = data_obj;
+    ds.drop_src = drop_src;
+    ds.ok_effects = ok_effects;
+
+    fle_win_drag_capture(api, 1);
+    if (fle_win_pointer_get) fle_win_pointer_get(&ptx, &pty);
+    ks = dd_key_state();
+    dd_update(&ds, ptx, pty, ks);
+    qhr = dd_query_continue(drop_src, 0, ks);
+
+    while (qhr == 0) {
+        fle_win_drag_msg m;
+
+        if (!fle_win_drag_next_msg(api, &m)) {
+            qhr = FLE_DRAGDROP_S_CANCEL;
+            break;
+        }
+        if (m.msg == 0x0200u /* WM_MOUSEMOVE */ || m.msg == 0x00A0u /* WM_NCMOUSEMOVE */) {
+            ptx = m.ptx;
+            pty = m.pty;
+            ks = dd_key_state();
+            dd_update(&ds, ptx, pty, ks);
+            qhr = dd_query_continue(drop_src, 0, ks);
+        } else if ((m.msg >= 0x0201u && m.msg <= 0x0209u) || (m.msg >= 0x020Bu && m.msg <= 0x020Eu) || (m.msg >= 0x00A1u && m.msg <= 0x00ADu)) {
+            uint64_t hit_hwnd = 0;
+
+            ptx = m.ptx;
+            pty = m.pty;
+            ks = dd_key_state();
+            (void)dd_find_target(ptx, pty, &hit_hwnd);
+            if (!ds.have_pos || ptx != ds.last_x || pty != ds.last_y || hit_hwnd != ds.cur_hwnd) {
+                uint32_t pre_ks = ks;
+
+                if (m.msg == 0x0202u || m.msg == 0x00A2u) pre_ks |= FLE_MK_LBUTTON_;
+                else if (m.msg == 0x0205u || m.msg == 0x00A5u) pre_ks |= FLE_MK_RBUTTON_;
+                else if (m.msg == 0x0208u || m.msg == 0x00A8u) pre_ks |= FLE_MK_MBUTTON_;
+                dd_update(&ds, ptx, pty, pre_ks);
+            }
+            qhr = dd_query_continue(drop_src, 0, ks);
+        } else if (m.msg == 0x020Au /* WM_MOUSEWHEEL */) {
+            continue;
+        } else if (m.msg >= 0x0100u && m.msg <= 0x0109u) {
+            int is_key_down = (m.msg == 0x0100u || m.msg == 0x0104u);
+            int is_key_up = (m.msg == 0x0101u || m.msg == 0x0105u);
+            int esc = is_key_down && ((m.wp & 0xFFFFu) == 0x1Bu /* VK_ESCAPE */);
+
+            ks = dd_key_state();
+            if (esc) {
+                qhr = dd_query_continue(drop_src, 1, ks);
+            } else if (is_key_down || is_key_up) {
+                dd_update(&ds, ptx, pty, ks);
+                qhr = dd_query_continue(drop_src, 0, ks);
+            }
+        } else if (m.msg == 0x001Fu /* WM_CANCELMODE */) {
+            ks = dd_key_state();
+            qhr = dd_query_continue(drop_src, 1, ks);
+            if (qhr == 0) qhr = FLE_DRAGDROP_S_CANCEL;
+        } else {
+            fle_win_drag_dispatch(api, &m);
+        }
+    }
+
+    fle_win_drag_capture(api, 0);
+
+    if (qhr == FLE_DRAGDROP_S_DROP) {
+        if (ds.cur_target != 0 && ds.cur_effect != FLE_DROPEFFECT_NONE) {
+            uint32_t eff = ok_effects;
+            uint64_t pt64 = ((uint64_t)(uint32_t)ptx) | ((uint64_t)(uint32_t)pty << 32);
+            uint32_t dhr = dd_enter_or_drop(ds.cur_target, 6u, data_obj, ks, pt64, &eff);
+
+            (void)dd_call1(ds.cur_target, 2u); /* IUnknown::Release */
+            ds.cur_target = 0;
+            if ((int32_t)dhr >= 0) {
+                fle_st(pdw_effect, 4, eff & ok_effects);
+                result = FLE_DRAGDROP_S_DROP;
+            } else {
+                fle_st(pdw_effect, 4, FLE_DROPEFFECT_NONE);
+                result = dhr;
+            }
+        } else {
+            if (ds.cur_target != 0) {
+                (void)dd_call1(ds.cur_target, 5u); /* IDropTarget::DragLeave */
+                (void)dd_call1(ds.cur_target, 2u); /* IUnknown::Release */
+                ds.cur_target = 0;
+            }
+            fle_st(pdw_effect, 4, FLE_DROPEFFECT_NONE);
+            result = FLE_DRAGDROP_S_DROP;
+        }
+    } else {
+        if (ds.cur_target != 0) {
+            (void)dd_call1(ds.cur_target, 5u); /* IDropTarget::DragLeave */
+            (void)dd_call1(ds.cur_target, 2u); /* IUnknown::Release */
+            ds.cur_target = 0;
+        }
+        result = qhr;
+    }
+
+    in_drag = 0;
+    R[0] = result;
 }
 

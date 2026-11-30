@@ -3,6 +3,9 @@
 // sent every 1000/120 ms on the wall clock (no catch-up: a frame that takes longer is followed by the next tick). Each frame calls the page's
 // requestAnimationFrame callbacks. achievedFps is what the page's own rAF counter (lib/browser.mjs rafCounter) reads per second: nothing is assumed.
 import { chromium } from 'playwright';
+import { grantPersistentStorage } from './storage-permission.mjs';
+
+export { grantPersistentStorage };
 
 export const DISPLAY = { width: 3840, height: 2160, refreshHzTarget: 120 };
 
@@ -32,32 +35,8 @@ export async function launchBrowser(clock = 'raf', proxyPort) {
   return chromium.launch({ headless: true, args: browserArgs(clock, proxyPort) });
 }
 
-/** Grants standard Chromium persistent-storage permission to an isolated browser context so headless E2E satisfies the pre-boot storage gate with zero product flags. */
-export async function grantPersistentStorage(browserOrCdp, browserContextId, origin) {
-  if (typeof browserOrCdp.send === 'function') {
-    await browserOrCdp.send('Browser.setPermission', {
-      permission: { name: 'persistent-storage' },
-      setting: 'granted',
-      origin,
-      browserContextId,
-    });
-    return;
-  }
-  const browserCdp = await browserOrCdp.newBrowserCDPSession();
-  try {
-    await browserCdp.send('Browser.setPermission', {
-      permission: { name: 'persistent-storage' },
-      setting: 'granted',
-      origin,
-      browserContextId,
-    });
-  } finally {
-    await browserCdp.detach().catch(() => {});
-  }
-}
-
 /** a page of its own (a new context: its own profile, permissions and headers). The viewport is the CSS size of the display at this DPR. */
-export async function newPage(browser, { cssWidth, cssHeight, dpr, origin, token }) {
+export async function newPage(browser, { cssWidth, cssHeight, dpr, origin, token, browserCdp = null }) {
   const context = await browser.newContext({
     viewport: { width: cssWidth, height: cssHeight },
     deviceScaleFactor: dpr,
@@ -67,7 +46,7 @@ export async function newPage(browser, { cssWidth, cssHeight, dpr, origin, token
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
   const { targetInfo } = await cdp.send('Target.getTargetInfo');
-  await grantPersistentStorage(browser, targetInfo.browserContextId, origin);
+  await grantPersistentStorage(browserCdp ?? browser, targetInfo.browserContextId, origin);
   return { context, page, cdp, browserContextId: targetInfo.browserContextId, origin };
 }
 

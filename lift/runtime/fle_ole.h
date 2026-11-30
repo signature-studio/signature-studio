@@ -67,10 +67,14 @@ void fle_ole_il_free(const char *api, uint64_t pidl);
 uint32_t fle_ole_shchange_live(void);
 
 /* Decision 0126 (wall 90, PROVISIONAL; the notes are in fle_ole.c): ole32!RegisterDragDrop: HRESULT f(HWND, LPDROPTARGET) and ole32!RevokeDragDrop: HRESULT f(HWND): the registration of a window of the window table, with IUnknown::AddRef /
- * Release called in the guest. fle_ole_dragdrop_live: the registrations not yet revoked. */
+ * Release called in the guest. fle_ole_dragdrop_live: the registrations not yet revoked. fle_ole_dragdrop_target: the registered IDropTarget pointer for hwnd (0 if not registered). */
 void fle_imp_RegisterDragDrop(void);
 void fle_imp_RevokeDragDrop(void);
 uint32_t fle_ole_dragdrop_live(void);
+uint64_t fle_ole_dragdrop_target(uint64_t hwnd);
+
+/* ole32!ReleaseStgMedium: void f(LPSTGMEDIUM rcx). Releases the storage medium (pUnkForRelease->Release, or GlobalFree/CoTaskMemFree/IUnknown::Release/DeleteObject by tymed) and clears it to TYMED_NULL. */
+void fle_imp_ReleaseStgMedium(void);
 
 /* References of the SHGetMalloc object not yet released (for tests and tools). */
 uint32_t fle_ole_shell_malloc_refs(void);

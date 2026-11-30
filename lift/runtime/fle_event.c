@@ -39,7 +39,16 @@ typedef struct {
     uint8_t is_sem;     /* 1: counting semaphore, 0: event/mutex */
     int32_t sem_count;
     int32_t sem_max;
+    int32_t mutex_name; /* index into mutex_names[], or -1 when unnamed / not a named mutex */
 } ev_ent;
+
+#define MUTEX_NAMES_MAX 64u
+typedef struct {
+    uint16_t *name;
+    size_t len;
+    uint32_t refs;
+} mutex_name_ent;
+static mutex_name_ent mutex_names[MUTEX_NAMES_MAX];
 
 static void ev_consume(ev_ent *e)
 {
@@ -118,6 +127,7 @@ int fle_event_state(uint64_t h)
 static int event_close_hook(uint64_t h)
 {
     int64_t i;
+    uint16_t *dead_name = NULL;
 
     if (!in_event_region(h)) return 0;
     fle_event_check_thread("CloseHandle");
@@ -133,8 +143,20 @@ static int event_close_hook(uint64_t h)
         return 1;
     }
     evs[i].live = 0;
+    if (evs[i].mutex_name >= 0) {
+        int32_t m = evs[i].mutex_name;
+
+        evs[i].mutex_name = -1;
+        if (mutex_names[m].refs > 0u) mutex_names[m].refs--;
+        if (mutex_names[m].refs == 0u) {
+            dead_name = mutex_names[m].name;
+            mutex_names[m].name = NULL;
+            mutex_names[m].len = 0;
+        }
+    }
     evs_live--;
     fle_spin_unlock(&fle_ev_lock);
+    if (dead_name) free(dead_name);
     ev_notify_index(i);
     R[0] = 1;
     return 1;
@@ -211,6 +233,7 @@ static uint64_t ev_make(const char *api, uint32_t manual, uint32_t initial)
     evs[evs_n].is_sem = 0;
     evs[evs_n].sem_count = 0;
     evs[evs_n].sem_max = 0;
+    evs[evs_n].mutex_name = -1;
     sig = evs[evs_n].signaled;
     evs_n++;
     evs_live++;
@@ -236,42 +259,63 @@ void fle_imp_CreateEventW(void)
  * return value is the handle; "If the mutex is a named mutex and the object existed before this function call, the GetLastError function returns ERROR_ALREADY_EXISTS"; lpName NULL makes an unnamed mutex.
  * Modelled as an auto-reset object of the event table (CreateEventW's table), signaled at the start: a wait takes it (WaitForSingleObject) and ReleaseMutex gives it back. READINGS (no page for these):
  * bInitialOwner is not used (the owner's wait succeeds at once, and no other thread waits for a mutex held across a wait: the cooperative threads switch only at waits, a mutex held across one is not
- * modelled); a name is kept for the run (up to MUTEX_NAMES_MAX names), a second creation of a kept name gives a new handle with ERROR_ALREADY_EXISTS (the page's rule, without sharing the object).
+ * modelled); a name is reference-counted across live handles (up to MUTEX_NAMES_MAX active names) and released when its last handle is closed via CloseHandle, so relaunching a program gets a fresh mutex.
  * Stops: lpMutexAttributes not NULL (security is not implemented), a name of 0 units (the page does not say), a name longer than MAX_PATH - 1, a name table that is full. */
-#define MUTEX_NAMES_MAX 64u
-static uint16_t *mutex_names[MUTEX_NAMES_MAX];
-static unsigned mutex_name_n;
-static uint32_t mutex_names_lock;
-
 void fle_imp_CreateMutexW(void)
 {
     static const char api[] = "CreateMutexW";
     uint64_t attrs = R[1], name = R[8];
     uint16_t *nm = NULL;
     size_t nl = 0;
-    unsigned i;
+    uint64_t h;
     int exists = 0;
 
     fle_event_check_thread(api);
     if (attrs != 0) fle_stop(api, "lpMutexAttributes is not NULL (security descriptors and inheritance are not implemented)");
     if (name != 0) {
         nm = fle_w_read_alloc(api, name, 259u, &nl);
-        if (nl == 0) fle_stop(api, "lpName is an empty string: the page does not define it");
-        fle_spin_lock(&mutex_names_lock);
-        for (i = 0; i < mutex_name_n && !exists; i++)
-            exists = fle_w_len(mutex_names[i]) == nl && memcmp(mutex_names[i], nm, nl * sizeof *nm) == 0;
+        if (nl == 0) {
+            free(nm);
+            fle_stop(api, "lpName is an empty string: the page does not define it");
+        }
+    }
+    h = ev_make(api, 0, 1);
+    if (nm != NULL) {
+        unsigned i;
+        int32_t slot = -1, free_slot = -1;
+        int64_t ev_i;
+
+        fle_spin_lock(&fle_ev_lock);
+        for (i = 0; i < MUTEX_NAMES_MAX; i++) {
+            if (mutex_names[i].name == NULL) {
+                if (free_slot < 0) free_slot = (int32_t)i;
+                continue;
+            }
+            if (mutex_names[i].len == nl && memcmp(mutex_names[i].name, nm, nl * sizeof *nm) == 0) {
+                exists = 1;
+                slot = (int32_t)i;
+                mutex_names[i].refs++;
+                break;
+            }
+        }
         if (!exists) {
-            if (mutex_name_n == MUTEX_NAMES_MAX) {
-                fle_spin_unlock(&mutex_names_lock);
+            if (free_slot < 0) {
+                fle_spin_unlock(&fle_ev_lock);
+                free(nm);
                 fle_stop(api, "more named mutexes than the run keeps (MUTEX_NAMES_MAX)");
             }
-            mutex_names[mutex_name_n++] = nm;
+            slot = free_slot;
+            mutex_names[slot].name = nm;
+            mutex_names[slot].len = nl;
+            mutex_names[slot].refs = 1u;
         }
-        fle_spin_unlock(&mutex_names_lock);
+        ev_i = ev_index(h);
+        if (ev_i >= 0) evs[ev_i].mutex_name = slot;
+        fle_spin_unlock(&fle_ev_lock);
         if (exists) free(nm);
     }
-    R[0] = ev_make(api, 0, 1);
-    if (exists) fle_set_last_error(FLE_W32_ERR_ALREADY_EXISTS);
+    R[0] = h;
+    fle_set_last_error(exists ? FLE_W32_ERR_ALREADY_EXISTS : 0u);
 }
 
 /* kernel32!ReleaseMutex: BOOL f(HANDLE hMutex rcx). Learn (ReleaseMutex): "releases ownership of a mutex object"; the return value is nonzero when the function succeeds. Here (see CreateMutexW):

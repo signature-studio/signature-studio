@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeText, resourceOf, webView2Message } from '../../src/engine/webview2-log.ts';
 import {
   buildExternalCard,
+  buildOfflineCard,
   dirOf,
   FACE_ATTR,
   FACE_ID_ATTR,
+  FULLY_OCCLUDED_CLIP,
   faceClipPath,
   faceRect,
   joinPath,
@@ -173,8 +175,19 @@ describe('the face of the Browser panel (Issue #1362)', () => {
     const card = buildExternalCard('https://sounds.image-line.com/?a=1&b="x"');
     expect(card.styles.length).toBe(1);
     expect(card.markup).toContain('id="wv2-open-ext"');
+    expect(card.markup).toContain('ブラウザで開く');
     expect(card.markup).toContain('sounds.image-line.com');
     expect(card.markup).toContain('&amp;b=&quot;x&quot;');
+    expect(card.markup).not.toContain('<script');
+    expect(card.markup).not.toContain('<style');
+    expect(card.markup).not.toMatch(/\sstyle=/i);
+  });
+
+  it('builds a CSP-compliant Signature Studio dark offline card for unnavigated controllers', () => {
+    const card = buildOfflineCard();
+    expect(card.styles.length).toBe(1);
+    expect(card.markup).toContain('Signature Studio');
+    expect(card.markup).toContain('オフラインモード');
     expect(card.markup).not.toContain('<script');
     expect(card.markup).not.toContain('<style');
     expect(card.markup).not.toMatch(/\sstyle=/i);
@@ -305,6 +318,52 @@ describe('multi-WebView2 per-controller isolation', () => {
     expect(root.children[0]!.children[0]!.style.left).toBe('0px');
     expect(root.children[0]!.children[0]!.style.width).toBe('320px');
   });
+
+  it('renders styled offline card immediately on bounds before Navigate and toggles visibility on full occlusion', () => {
+    const root = new FakeNode('div');
+    const loaded = vi.fn();
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded,
+      posted: () => {},
+      log: () => {},
+    });
+
+    face.handle({
+      t: 'webview2',
+      id: 2,
+      op: 'bounds',
+      left: 0,
+      top: 0,
+      right: 470,
+      bottom: 600,
+      originX: 860,
+      originY: 230,
+    });
+    const frame = root.children[0]!.children[0]!;
+    expect(frame.srcdoc).toContain('Signature Studio');
+    expect(frame.srcdoc).toContain('オフラインモード');
+    expect(loaded).not.toHaveBeenCalled();
+
+    // Full occlusion hides iframe via valid CSS inset(100%) + visibility/pointer-events (never Chrome-rejected path(evenodd, ""))
+    face.handle({ t: 'webview2', id: 2, op: 'front', rects: [800, 200, 1400, 900] });
+    expect(frame.style.clipPath).toBe(FULLY_OCCLUDED_CLIP);
+    expect(frame.style.visibility).toBe('hidden');
+    expect(frame.style.pointerEvents).toBe('none');
+
+    // Partial occlusion (e.g. menu or tooltip) keeps iframe visible with valid cutout path
+    face.handle({ t: 'webview2', id: 2, op: 'front', rects: [860, 230, 960, 330] });
+    expect(frame.style.clipPath).toContain('path(evenodd, "M');
+    expect(frame.style.visibility).toBe('');
+    expect(frame.style.pointerEvents).toBe('auto');
+
+    // Uncovering restores full unclipped interactive visibility
+    face.handle({ t: 'webview2', id: 2, op: 'front', rects: [] });
+    expect(frame.style.clipPath).toBe('');
+    expect(frame.style.visibility).toBe('');
+    expect(frame.style.pointerEvents).toBe('auto');
+  });
 });
 
 describe('the part of the face that the windows over it do not cover (Issue #1376)', () => {
@@ -343,8 +402,8 @@ describe('the part of the face that the windows over it do not cover (Issue #137
       }
   });
 
-  it('is empty when a window covers the whole face', () => {
+  it('returns valid inset(100%) when a window covers the whole face (never invalid empty path)', () => {
     expect(subtractBoxes(face, [{ left: -5, top: -5, right: 200, bottom: 200 }])).toEqual([]);
-    expect(faceClipPath(face, [{ left: -5, top: -5, right: 200, bottom: 200 }])).toBe('path(evenodd, "")');
+    expect(faceClipPath(face, [{ left: -5, top: -5, right: 200, bottom: 200 }])).toBe(FULLY_OCCLUDED_CLIP);
   });
 });

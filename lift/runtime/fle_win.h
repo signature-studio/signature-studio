@@ -508,4 +508,16 @@ int fle_win_window_region_box(uint64_t hwnd, int32_t *l, int32_t *t, int32_t *r,
 void fle_win_set_frame_margins(uint64_t hwnd, const int32_t m[4]);
 int fle_win_frame_margins(uint64_t hwnd, int32_t m[4]);
 
+/* Modal OLE drag-and-drop helpers (used by ole32!DoDragDrop in fle_wall_ia2.c): capture routing, cooperative message retrieval, and non-drag message dispatch without clobbering guest LPMSG memory. */
+typedef struct {
+    uint64_t hwnd;
+    uint32_t msg;
+    uint64_t wp, lp;
+    int32_t ptx, pty;
+} fle_win_drag_msg;
+
+void fle_win_drag_capture(const char *api, int on);
+int fle_win_drag_next_msg(const char *api, fle_win_drag_msg *out);
+void fle_win_drag_dispatch(const char *api, const fle_win_drag_msg *m);
+
 #endif

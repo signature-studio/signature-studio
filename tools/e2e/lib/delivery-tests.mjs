@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { bundleObjects, liveDelivery } from './delivery.mjs';
+import { grantPersistentStorage } from './storage-permission.mjs';
 import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS, cacheControlFor } from '../../../app/shared/headers.ts';
 import worker from '../../../app/worker/index.ts';
 import { validateManifest } from '../../../app/src/bundle/manifest.ts';
@@ -179,17 +180,7 @@ export async function ownPage(page, { viewport } = {}) {
   const { targetInfo } = await cdp.send('Target.getTargetInfo');
   const origin = page.url().startsWith('http') ? new URL(page.url()).origin : null;
   if (origin) {
-    const browserCdp = await browser.newBrowserCDPSession();
-    try {
-      await browserCdp.send('Browser.setPermission', {
-        permission: { name: 'persistent-storage' },
-        setting: 'granted',
-        origin,
-        browserContextId: targetInfo.browserContextId,
-      });
-    } finally {
-      await browserCdp.detach().catch(() => {});
-    }
+    await grantPersistentStorage(browser, targetInfo.browserContextId, origin);
   }
   return { page: p, cdp, counts, close: () => context.close().catch(() => {}) };
 }

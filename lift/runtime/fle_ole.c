@@ -498,6 +498,65 @@ uint32_t fle_ole_dragdrop_live(void)
     return n;
 }
 
+uint64_t fle_ole_dragdrop_target(uint64_t hwnd)
+{
+    int k = dragdrop_find(hwnd);
+
+    return k >= 0 ? dragdrop[k].target : 0;
+}
+
+/* ole32!ReleaseStgMedium: void f(LPSTGMEDIUM pmedium rcx).
+ * Win64 STGMEDIUM (24 bytes): DWORD tymed (+0), union handle (+8), IUnknown *pUnkForRelease (+16).
+ * Learn ReleaseStgMedium: if pUnkForRelease is non-NULL, call its IUnknown::Release() and do not free the medium handle directly;
+ * otherwise free by tymed (TYMED_HGLOBAL/TYMED_MFPICT -> GlobalFree, TYMED_FILE -> CoTaskMemFree, TYMED_ISTREAM/TYMED_ISTORAGE -> IUnknown::Release,
+ * TYMED_GDI -> DeleteObject), then clear tymed to TYMED_NULL (0) and pUnkForRelease to NULL. */
+extern void fle_imp_GlobalFree(void) __attribute__((weak));
+extern void fle_imp_DeleteObject(void) __attribute__((weak));
+
+void fle_imp_ReleaseStgMedium(void)
+{
+    static const char api[] = "ReleaseStgMedium";
+    uint64_t pm = R[1];
+    uint32_t tymed;
+    uint64_t handle, punk;
+
+    if (pm == 0) return;
+    tymed = (uint32_t)fle_ld(pm, 4);
+    handle = fle_ld(pm + 8u, 8);
+    punk = fle_ld(pm + 16u, 8);
+    fle_st(pm, 4, 0u);
+    fle_st(pm + 8u, 8, 0u);
+    fle_st(pm + 16u, 8, 0u);
+    if (punk != 0) {
+        dragdrop_unknown(api, punk, 2u);
+        return;
+    }
+    if (handle == 0) return;
+    if (tymed == 1u /* TYMED_HGLOBAL */ || tymed == 32u /* TYMED_MFPICT */) {
+        if (fle_imp_GlobalFree) {
+            uint64_t s0 = R[0], s1 = R[1];
+
+            R[1] = handle;
+            fle_imp_GlobalFree();
+            R[0] = s0;
+            R[1] = s1;
+        }
+    } else if (tymed == 2u /* TYMED_FILE */) {
+        if (fle_pm_del(&tasks, handle)) free((void *)(uintptr_t)handle);
+    } else if (tymed == 4u /* TYMED_ISTREAM */ || tymed == 8u /* TYMED_ISTORAGE */) {
+        dragdrop_unknown(api, handle, 2u);
+    } else if (tymed == 16u /* TYMED_GDI */) {
+        if (fle_imp_DeleteObject) {
+            uint64_t s0 = R[0], s1 = R[1];
+
+            R[1] = handle;
+            fle_imp_DeleteObject();
+            R[0] = s0;
+            R[1] = s1;
+        }
+    }
+}
+
 /* ---- GUID text ----
  * GUID page: Data1 (4 bytes), Data2, Data3 (2 bytes each), Data4[8]; the groups are 8, 4, 4, 4, 12 hex digits.
  * StringFromGUID2/StringFromCLSID/CLSIDFromString pages: the string has the form {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}

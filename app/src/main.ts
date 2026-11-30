@@ -542,8 +542,14 @@ function openExternalUrl(raw: string): void {
     addLog('warn', `blocked unsafe external URL request: ${raw.slice(0, 120)}`);
     return;
   }
-  const opened = window.open(safe, '_blank', 'noopener,noreferrer');
-  if (opened !== null) {
+  const popup = window.open(safe, '_blank');
+  if (popup) {
+    try {
+      popup.opener = null;
+    } catch {
+      /* cross-origin opener isolation already active */
+    }
+    hideOpenUrlBanner();
     addLog('info', `opened external URL in browser: ${safe}`);
     return;
   }

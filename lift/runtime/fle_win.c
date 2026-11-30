@@ -7981,11 +7981,141 @@ unsigned fle_win_taskbar_buttons(fle_taskbar_button *out, unsigned max)
     return c;
 }
 
+static int drag_cap_active;
+static unsigned drag_cap_thread;
+static int64_t drag_cap_idx = -1;
+
+static int64_t drag_pick_win(unsigned t)
+{
+    uint64_t k;
+    int64_t fallback = -1;
+
+    if (t < MAXT && inp[t].active >= 0 && tab[inp[t].active].live && tab[inp[t].active].owner == t) return inp[t].active;
+    if (fg_window >= 0 && tab[fg_window].live && tab[fg_window].owner == t) return fg_window;
+    for (k = 0; k < tab_n; k++) {
+        if (!tab[k].live || tab[k].owner != t || tab[k].msgonly) continue;
+        if (tab[k].parent < 0 && (tab[k].style & FLE_WS_VISIBLE)) return (int64_t)k;
+        if (fallback < 0) fallback = (int64_t)k;
+    }
+    return fallback;
+}
+
+void fle_win_drag_capture(const char *api, int on)
+{
+    unsigned t = cur_thread();
+
+    fle_win_check_thread(api);
+    inp_ensure();
+    if (!on) {
+        drag_cap_active = 0;
+        drag_cap_idx = -1;
+        return;
+    }
+    if (inp[t].capture >= 0 && tab[inp[t].capture].live) {
+        int64_t prev = inp[t].capture;
+
+        inp[t].capture = -1;
+        (void)send_to(api, prev, FLE_WM_CAPTURECHANGED, 0, 0);
+    }
+    drag_cap_thread = t;
+    drag_cap_idx = drag_pick_win(t);
+    drag_cap_active = 1;
+}
+
+int fle_win_drag_next_msg(const char *api, fle_win_drag_msg *out)
+{
+    fle_tqueue *q;
+
+    fle_win_check_thread(api);
+    need_scheduler(api);
+    q = fle_thread_queue(fle_thread_current(), 1);
+    for (;;) {
+        int pos;
+        fle_tmsg m;
+
+        fle_win_process_sent(api);
+        if (fle_thread_queue_lock) fle_thread_queue_lock();
+        pos = fle_thread_queue_find(q, 0, 0, 0);
+        if (pos >= 0) {
+            m = fle_thread_queue_remove(q, pos);
+            q->changebits = 0;
+        }
+        if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+        if (pos >= 0) {
+            action_note_msg(m.msg);
+            out->hwnd = m.hwnd;
+            out->msg = m.msg;
+            out->wp = m.wp;
+            out->lp = m.lp;
+            out->ptx = m.ptx;
+            out->pty = m.pty;
+            return 1;
+        }
+        {
+            fle_tmsg sm;
+
+            if (fle_win_synth_message(fle_thread_current(), 0, 0, 0, 1, 0xFFFFu, &sm)) {
+                action_note_msg(sm.msg);
+                if (fle_thread_queue_lock) fle_thread_queue_lock();
+                q->changebits = 0;
+                if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+                out->hwnd = sm.hwnd;
+                out->msg = sm.msg;
+                out->wp = sm.wp;
+                out->lp = sm.lp;
+                out->ptx = sm.ptx;
+                out->pty = sm.pty;
+                return 1;
+            }
+        }
+        {
+            int has_quit = 0;
+
+            if (fle_thread_queue_lock) fle_thread_queue_lock();
+            has_quit = q->quit != 0;
+            if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+            if (has_quit) return 0;
+        }
+        fle_thread_wait_message(api, 1, 0, 0, 0);
+    }
+}
+
+void fle_win_drag_dispatch(const char *api, const fle_win_drag_msg *m)
+{
+    int64_t i;
+
+    if (!m || m->hwnd == 0) return;
+    if (m->msg == FLE_WM_TIMER && m->lp != 0) {
+        const char *sapi = wsite_api;
+        uint64_t sproc = wsite_proc;
+        uint32_t smsg = wsite_msg;
+
+        wsite_api = api;
+        wsite_proc = m->lp;
+        wsite_msg = FLE_WM_TIMER;
+        (void)fle_call_guest(m->lp, m->hwnd, FLE_WM_TIMER, m->wp, (uint32_t)(clk_now() / FLE_TICKS_PER_MS));
+        wsite_api = sapi;
+        wsite_proc = sproc;
+        wsite_msg = smsg;
+        return;
+    }
+    i = live_index(m->hwnd);
+    if (i < 0 || tab[i].owner != fle_thread_current()) return;
+    (void)call_wndproc(api, tab[i].wndproc, m->hwnd, m->msg, m->wp, m->lp);
+}
+
 uint64_t fle_win_input_capture_any(unsigned *thread)
 {
     unsigned t;
 
     inp_ensure();
+    if (drag_cap_active) {
+        if (drag_cap_idx < 0 || !tab[drag_cap_idx].live) drag_cap_idx = drag_pick_win(drag_cap_thread);
+        if (drag_cap_idx >= 0 && tab[drag_cap_idx].live) {
+            *thread = drag_cap_thread;
+            return handle_of(drag_cap_idx);
+        }
+    }
     for (t = 0; t < MAXT; t++)
         if (inp[t].capture >= 0 && tab[inp[t].capture].live) {
             *thread = t;

@@ -68,12 +68,16 @@ export function subtractBoxes(b: Box, over: Box[]): Box[] {
   return parts.filter((p) => p.right > p.left && p.bottom > p.top);
 }
 
-/** the clip-path of the face (`b`, in the face's own CSS pixels) for the windows `over` painted over it: the parts of the face that they do not cover, as path(evenodd, ...); '' when no window meets the face */
+/** Valid CSS clip-path value that hides a 100%-occluded iframe (Chrome rejects empty path(evenodd, "") and falls back to none). */
+export const FULLY_OCCLUDED_CLIP = 'inset(100%)';
+
+/** the clip-path of the face (`b`, in the face's own CSS pixels) for the windows `over` painted over it: the parts of the face that they do not cover, as path(evenodd, ...); '' when no window meets the face; inset(100%) when fully covered */
 export function faceClipPath(b: Box, over: Box[]): string {
   const hit = over.filter((o) => o.left < b.right && o.right > b.left && o.top < b.bottom && o.bottom > b.top);
   if (hit.length === 0) return '';
   const r = (v: number): number => Math.round(v * 1000) / 1000;
   const parts = subtractBoxes(b, hit);
+  if (parts.length === 0) return FULLY_OCCLUDED_CLIP;
   return `path(evenodd, "${parts.map((p) => `M${r(p.left)} ${r(p.top)}H${r(p.right)}V${r(p.bottom)}H${r(p.left)}Z`).join(' ')}")`;
 }
 
@@ -186,6 +190,19 @@ const EXTERNAL_CARD_CSS = `
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
     text-align: center;
   }
+  .badge {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #f09547;
+    background: rgba(217, 119, 36, 0.16);
+    border: 1px solid rgba(240, 149, 71, 0.35);
+    border-radius: 999px;
+    padding: 3px 10px;
+    margin: 0 0 10px;
+  }
   .host {
     font-size: 14px;
     font-weight: 600;
@@ -226,6 +243,20 @@ const EXTERNAL_CARD_CSS = `
   }
 `;
 
+export const CARD_BACKGROUND = '#181c22';
+
+/** Builds CSP-compliant dark styled offline info card shown before or without an online Navigate URI. */
+export function buildOfflineCard(): { markup: string; styles: string[] } {
+  const markup =
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"></head><body>` +
+    `<div class="card">` +
+    `<div class="badge">Signature Studio</div>` +
+    `<div class="host">オフラインモード</div>` +
+    `<p class="desc">オンラインコンテンツは現在オフラインのため表示できません。外部リンクが開かれた場合はブラウザで開くことができます。</p>` +
+    `</div></body></html>`;
+  return { markup, styles: [EXTERNAL_CARD_CSS] };
+}
+
 /** Builds CSP-compliant markup + CSSOM stylesheet for a non-embeddable external http(s):// WebView2 target. */
 export function buildExternalCard(url: string): { markup: string; styles: string[] } {
   let host = url;
@@ -239,10 +270,11 @@ export function buildExternalCard(url: string): { markup: string; styles: string
   const markup =
     `<!doctype html><html lang="ja"><head><meta charset="utf-8"></head><body>` +
     `<div class="card">` +
+    `<div class="badge">Signature Studio</div>` +
     `<div class="host">${safeHost}</div>` +
     `<p class="desc">このオンラインページはブラウザのセキュリティ制限（COEP / 埋め込み禁止）のためアプリ内に直接表示できません。</p>` +
     `<div class="url" title="${safeUrl}">${safeUrl}</div>` +
-    `<button id="wv2-open-ext" type="button">ブラウザで開く (Open in browser)</button>` +
+    `<button id="wv2-open-ext" type="button">ブラウザで開く</button>` +
     `</div></body></html>`;
   return { markup, styles: [EXTERNAL_CARD_CSS] };
 }
@@ -427,6 +459,7 @@ interface FaceInstance {
   navSeq: number;
   awaitingLoad: boolean;
   hasContent: boolean;
+  useCardBg: boolean;
   externalUrl: string | null;
   styles: string[];
   blobUrls: string[];
@@ -465,6 +498,7 @@ export class WebView2Face {
         navSeq: 0,
         awaitingLoad: false,
         hasContent: false,
+        useCardBg: true,
         externalUrl: null,
         styles: [],
         blobUrls: [],
@@ -579,7 +613,10 @@ export class WebView2Face {
     }
     if (d === inst.clipValue) return;
     inst.clipValue = d;
+    const occluded = d === FULLY_OCCLUDED_CLIP;
     inst.frame.style.clipPath = d;
+    inst.frame.style.visibility = occluded ? 'hidden' : '';
+    inst.frame.style.pointerEvents = occluded ? 'none' : 'auto';
   }
 
   private ensure(inst: FaceInstance): void {
@@ -601,19 +638,27 @@ export class WebView2Face {
     frame.style.border = '0';
     frame.style.margin = '0';
     frame.style.padding = '0';
-    frame.style.background = FACE_BACKGROUND;
+    frame.style.background = CARD_BACKGROUND;
     frame.style.pointerEvents = 'auto';
     frame.addEventListener('load', () => this.onLoad(inst));
     wrap.append(frame);
     this.root.append(wrap);
     inst.wrap = wrap;
     inst.frame = frame;
+    const offline = buildOfflineCard();
+    inst.styles = offline.styles;
+    inst.externalUrl = null;
+    inst.useCardBg = true;
+    inst.hasContent = true;
+    inst.awaitingLoad = false;
+    frame.srcdoc = withStrictDocCsp(offline.markup);
   }
 
   private onLoad(inst: FaceInstance): void {
-    if (!inst.awaitingLoad || !this.faces.has(inst.id)) return;
-    inst.awaitingLoad = false;
+    if (!this.faces.has(inst.id)) return;
     if (inst.frame) this.install(inst, inst.frame);
+    if (!inst.awaitingLoad) return;
+    inst.awaitingLoad = false;
     this.host.loaded(inst.id);
   }
 
@@ -626,7 +671,7 @@ export class WebView2Face {
       return;
     }
     suppressContextMenu(doc);
-    doc.documentElement.style.background = FACE_BACKGROUND;
+    doc.documentElement.style.background = inst.useCardBg ? CARD_BACKGROUND : FACE_BACKGROUND;
     if (inst.styles.length > 0 && typeof win.CSSStyleSheet === 'function') {
       doc.adoptedStyleSheets = inst.styles.map((css) => {
         const sheet = new win.CSSStyleSheet();
@@ -675,7 +720,8 @@ export class WebView2Face {
     const newBlobs: string[] = [];
     let markup = '',
       styles: string[] = [],
-      externalUrl: string | null = null;
+      externalUrl: string | null = null,
+      useCardBg = false;
     if (bytes && resource !== null) {
       const html = new TextDecoder().decode(bytes);
       const refs = await rewriteRefs(
@@ -693,9 +739,12 @@ export class WebView2Face {
       ({ markup, styles } = splitStyles(refs));
     } else {
       const safeExt = isSafeExternalUrl(uri);
+      useCardBg = true;
       if (safeExt !== null) {
         externalUrl = safeExt;
         ({ markup, styles } = buildExternalCard(safeExt));
+      } else {
+        ({ markup, styles } = buildOfflineCard());
       }
     }
     if (seq !== inst.navSeq || !inst.frame || !this.faces.has(inst.id)) {
@@ -706,18 +755,8 @@ export class WebView2Face {
     inst.blobUrls = newBlobs;
     inst.styles = styles;
     inst.externalUrl = externalUrl;
-    if (markup === '' && styles.length === 0) {
-      // Avoid touching sandboxed about:blank contentDocument/contentWindow (which logs "Blocked script execution in 'about:blank'").
-      if (inst.hasContent) {
-        inst.hasContent = false;
-        inst.frame.removeAttribute('srcdoc');
-      }
-      inst.awaitingLoad = false;
-      queueMicrotask(() => {
-        if (seq === inst.navSeq && this.faces.has(inst.id)) this.host.loaded(inst.id);
-      });
-      return;
-    }
+    inst.useCardBg = useCardBg;
+    inst.frame.style.background = useCardBg ? CARD_BACKGROUND : FACE_BACKGROUND;
     inst.hasContent = true;
     inst.awaitingLoad = true;
     inst.frame.srcdoc = withStrictDocCsp(markup);

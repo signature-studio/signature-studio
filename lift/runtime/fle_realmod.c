@@ -27,6 +27,12 @@ const uint64_t fle_realmod_count __attribute__((weak)) = 0;
 enum { ST_NOT_LOADED = 0, ST_LOADING = 1, ST_LOADED = 2 };
 
 typedef struct {
+    uint64_t va;
+    size_t len;
+    uint8_t *data;
+} rm_rw_sec_t;
+
+typedef struct {
     uint64_t entry;     /* VA of AddressOfEntryPoint (DllMain) */
     uint64_t exp_rva;   /* export directory */
     uint64_t exp_size;
@@ -36,6 +42,14 @@ typedef struct {
     int headers;        /* PE headers read */
     int program;        /* Issue #1499: an .exe image (no IMAGE_FILE_DLL): started by ShellExecute, never by LoadLibrary */
     char *file;         /* Issue #1499: a program's full path (ASCII), the file it was started from; made at its first start */
+    int has_tls;        /* PE IMAGE_DIRECTORY_ENTRY_TLS present for a program (.exe) */
+    uint64_t tls_idx_va;/* AddressOfIndex VA in the PE image */
+    size_t tls_raw;     /* EndAddressOfRawData - StartAddressOfRawData */
+    size_t tls_zero;    /* SizeOfZeroFill */
+    uint8_t *tls_template; /* pristine copy of the raw PE TLS template */
+    rm_rw_sec_t *rw_secs;  /* pristine post-load snapshot of writable PE sections for clean program relaunch */
+    unsigned rw_count;
+    uint32_t prog_runs;    /* count of launches of this program */
 } rm_t;
 
 static rm_t mods[RM_MAX];
@@ -169,6 +183,80 @@ int fle_realmod_image_mapped(int idx)
     return idx >= 0 && (uint64_t)idx < fle_realmod_count && (!fle_realmod_map_image || mods[idx].headers);
 }
 
+/* Captures a program's (.exe) PE TLS template and pristine post-load writable sections before its entry point runs. */
+static void program_capture_pristine(const char *api, int idx, uint64_t base, uint64_t lfanew, uint64_t opt)
+{
+    rm_t *m = &mods[idx];
+    uint64_t nt = base + lfanew;
+    uint32_t nrva = (uint32_t)fle_ld(opt + 108, 4);
+    unsigned nsec = (unsigned)fle_ld(nt + 6, 2);
+    unsigned opt_sz = (unsigned)fle_ld(nt + 20, 2);
+    uint64_t sh = nt + 24 + opt_sz;
+    unsigned k;
+
+    if (nrva > 9u) {
+        uint32_t tls_rva = (uint32_t)fle_ld(opt + 184, 4);
+        uint32_t tls_sz = (uint32_t)fle_ld(opt + 188, 4);
+        if (tls_rva != 0u && tls_sz >= 0x28u && tls_rva <= m->size && m->size - tls_rva >= 0x28u) {
+            uint64_t tdir = base + tls_rva;
+            uint64_t start = fle_ld(tdir + 0, 8);
+            uint64_t end = fle_ld(tdir + 8, 8);
+            uint64_t idxva = fle_ld(tdir + 16, 8);
+            uint32_t zfill = (uint32_t)fle_ld(tdir + 32, 4);
+            if (end >= start && start >= base && end <= base + m->size) {
+                size_t raw = (size_t)(end - start);
+                uint8_t *tpl = NULL;
+                if (raw > 0) {
+                    tpl = (uint8_t *)malloc(raw);
+                    if (!tpl) fle_stop(api, "out of memory for program TLS template");
+                    memcpy(tpl, (const void *)fle_addr(start, 1, 0), raw);
+                }
+                m->has_tls = 1;
+                m->tls_idx_va = idxva;
+                m->tls_raw = raw;
+                m->tls_zero = zfill;
+                m->tls_template = tpl;
+            }
+        }
+    }
+
+    if (nsec > 0 && nsec <= 128u) {
+        m->rw_secs = (rm_rw_sec_t *)calloc(nsec, sizeof(*m->rw_secs));
+        if (!m->rw_secs) fle_stop(api, "out of memory for program writable section snapshot table");
+        for (k = 0; k < nsec; k++, sh += 40u) {
+            uint32_t vsize = (uint32_t)fle_ld(sh + 8, 4);
+            uint32_t vaddr = (uint32_t)fle_ld(sh + 12, 4);
+            uint32_t rsize = (uint32_t)fle_ld(sh + 16, 4);
+            uint32_t chars = (uint32_t)fle_ld(sh + 36, 4);
+            size_t len;
+            uint8_t *copy;
+
+            if ((chars & 0x80000000u) == 0u) continue;
+            if (vaddr >= m->size) continue;
+            len = vsize > rsize ? (size_t)vsize : (size_t)rsize;
+            if (len > (size_t)(m->size - vaddr)) len = (size_t)(m->size - vaddr);
+            if (len == 0) continue;
+            copy = (uint8_t *)malloc(len);
+            if (!copy) fle_stop(api, "out of memory for program writable section snapshot");
+            memcpy(copy, (const void *)fle_addr(base + vaddr, 1, 0), len);
+            m->rw_secs[m->rw_count].va = base + vaddr;
+            m->rw_secs[m->rw_count].len = len;
+            m->rw_secs[m->rw_count].data = copy;
+            m->rw_count++;
+        }
+    }
+}
+
+static void program_restore_writable(int idx)
+{
+    const rm_t *m = &mods[idx];
+    unsigned k;
+
+    for (k = 0; k < m->rw_count; k++) {
+        memcpy((void *)fle_addr(m->rw_secs[k].va, 1, 1), m->rw_secs[k].data, m->rw_secs[k].len);
+    }
+}
+
 /* The PE headers of the image that the harness mapped at the base: DOS and NT signatures, PE32+, entry point and export directory. */
 static void read_headers(const char *api, int idx)
 {
@@ -192,6 +280,7 @@ static void read_headers(const char *api, int idx)
     m->exp_size = fle_ld(opt + 116, 4);
     m->size = (uint32_t)fle_ld(opt + 56, 4);
     m->program = (fle_ld(base + lfanew + 22, 2) & 0x2000u) == 0;   /* FileHeader.Characteristics: IMAGE_FILE_DLL 0x2000 is clear for an .exe */
+    if (m->program) program_capture_pristine(api, idx, base, lfanew, opt);
     m->headers = 1;
 }
 
@@ -279,6 +368,10 @@ uint64_t fle_realmod_load(const char *api, int idx)
     return base;
 }
 
+static int program_slot_running(void);
+static void program_tls_attach(int slot);
+static void program_tls_detach(void);
+
 /* Decision 0122 (PM item 6): DLL_THREAD_ATTACH / DLL_THREAD_DETACH to the real modules, in the context of the running thread. Learn (DllMain): DLL_THREAD_ATTACH "The current process is
  * creating a new thread. When this occurs, the system calls the entry-point function of all DLLs currently attached to the process. The call is made in the context of the new thread";
  * DLL_THREAD_DETACH is the same for a thread that exits ("The entry-point function of all attached dynamic-link libraries (DLLs) is invoked with a value indicating that the thread is
@@ -292,11 +385,15 @@ void fle_realmod_thread_notify(uint32_t reason)
 
     table_check("fle_realmod_thread_notify");
     if (reason == 2) {
+        int ps;
         for (i = 0; i < (int)fle_realmod_count; i++)
             if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 2);
+        ps = program_slot_running();
+        if (ps >= 0) program_tls_attach(ps);
     } else {
         for (i = (int)fle_realmod_count - 1; i >= 0; i--)
             if (mods[i].state == ST_LOADED && mods[i].headers) (void)call_dllmain(i, 3);
+        program_tls_detach();
     }
 }
 
@@ -386,16 +483,35 @@ uint64_t fle_realmod_getproc(const char *api, int idx, const char *name)
 #define PROG_STR_MAX 1024u   /* a path, verb or parameter string of ShellExecute at or above this length is not a program's (the call is answered as before) */
 #define PROG_CMD_MAX (2u * PROG_STR_MAX + 8u)   /* the quoted path, a space and the parameters, with the NUL */
 
+typedef struct prog_tls_node {
+    struct prog_tls_node *next;
+    unsigned tidx;
+    void *blk;
+} prog_tls_node_t;
+
 typedef struct {
     int used;                /* the slot is taken: from the start until the thread ends */
     int started;             /* the thread has begun its body: tidx is its index */
     unsigned tidx;
     int idx;                 /* the program's real module */
     uint32_t exit_code;
+    uint64_t th_handle;      /* handle returned by fle_thread_spawn for this running instance */
+    prog_tls_node_t *tls_list; /* per-thread implicit PE .tls blocks allocated for this program */
     uint16_t cw[PROG_CMD_MAX];   /* the command line of the program (GetCommandLineW) */
     char ca[PROG_CMD_MAX];       /* the same, ASCII (GetCommandLineA) */
 } prog_t;
 static prog_t progs[PROG_MAX];
+static unsigned char prog_tls_spin;
+
+static void prog_tls_lock(void)
+{
+    while (__atomic_test_and_set(&prog_tls_spin, __ATOMIC_ACQUIRE)) {}
+}
+
+static void prog_tls_unlock(void)
+{
+    __atomic_clear(&prog_tls_spin, __ATOMIC_RELEASE);
+}
 
 /* The slot of the program whose thread (or descendant thread) is the running one, or -1. */
 static int program_slot_running(void)
@@ -410,6 +526,103 @@ static int program_slot_running(void)
     return -1;
 }
 
+/* Allocates and binds this thread's implicit PE .tls block (slot 0 of gs:[0x58]) for the running .exe program.
+ * Delphi x64 .exe images (such as PluginManager.exe) set _tls_index = 0 and read gs:[0x58][0] for System._GetTls
+ * (exception RaiseList slots, InOutRes, threadvars); leaving slot 0 NULL causes AllocExceptSlot to see slot 0 == NULL
+ * and immediately abort with Delphi Runtime error 231 on the first caught exception. */
+static void program_tls_attach(int slot)
+{
+    const rm_t *m;
+    uint64_t *tbl;
+    size_t total, alloc_sz;
+    uint8_t *blk;
+    prog_tls_node_t *node;
+    unsigned tidx;
+
+    if (slot < 0 || (unsigned)slot >= PROG_MAX || !progs[slot].used) return;
+    m = &mods[progs[slot].idx];
+    if (!m->has_tls || !fle_thread_tls_values) return;
+    tbl = fle_thread_tls_values();
+    if (!tbl) return;
+    tidx = fle_thread_current();
+    prog_tls_lock();
+    for (node = progs[slot].tls_list; node; node = node->next) {
+        if (node->tidx == tidx) {
+            tbl[0] = (uint64_t)(uintptr_t)node->blk;
+            prog_tls_unlock();
+            return;
+        }
+    }
+    prog_tls_unlock();
+
+    total = m->tls_raw + m->tls_zero;
+    if (total < 64u) total = 64u;
+    alloc_sz = (total + 63u) & ~(size_t)63u;
+    blk = (uint8_t *)aligned_alloc(64u, alloc_sz);
+    if (!blk) fle_stop("fle_realmod", "out of memory for program thread TLS block");
+    memset(blk, 0, alloc_sz);
+    if (m->tls_raw > 0 && m->tls_template) memcpy(blk, m->tls_template, m->tls_raw);
+    node = (prog_tls_node_t *)malloc(sizeof(*node));
+    if (!node) {
+        free(blk);
+        fle_stop("fle_realmod", "out of memory for program thread TLS node");
+    }
+    node->tidx = tidx;
+    node->blk = blk;
+    prog_tls_lock();
+    node->next = progs[slot].tls_list;
+    progs[slot].tls_list = node;
+    prog_tls_unlock();
+    tbl[0] = (uint64_t)(uintptr_t)blk;
+}
+
+static void program_tls_detach(void)
+{
+    int slot = program_slot_running();
+    unsigned tidx;
+    prog_tls_node_t **pp, *node;
+    uint64_t *tbl;
+
+    if (slot < 0) return;
+    tidx = fle_thread_current();
+    tbl = fle_thread_tls_values ? fle_thread_tls_values() : NULL;
+    prog_tls_lock();
+    pp = &progs[slot].tls_list;
+    while (*pp) {
+        node = *pp;
+        if (node->tidx == tidx) {
+            *pp = node->next;
+            if (tbl && tbl[0] == (uint64_t)(uintptr_t)node->blk) tbl[0] = 0;
+            prog_tls_unlock();
+            free(node->blk);
+            free(node);
+            return;
+        }
+        pp = &node->next;
+    }
+    prog_tls_unlock();
+}
+
+static void program_tls_free_all(int slot)
+{
+    prog_tls_node_t *list, *next;
+    uint64_t *tbl;
+
+    if (slot < 0 || (unsigned)slot >= PROG_MAX) return;
+    tbl = fle_thread_tls_values ? fle_thread_tls_values() : NULL;
+    prog_tls_lock();
+    list = progs[slot].tls_list;
+    progs[slot].tls_list = NULL;
+    prog_tls_unlock();
+    while (list) {
+        next = list->next;
+        if (tbl && tbl[0] == (uint64_t)(uintptr_t)list->blk) tbl[0] = 0;
+        free(list->blk);
+        free(list);
+        list = next;
+    }
+}
+
 static void program_body(uint64_t slot)
 {
     prog_t *p = &progs[slot];
@@ -417,10 +630,13 @@ static void program_body(uint64_t slot)
     p->tidx = fle_thread_current();
     if (fle_thread_set_prog_slot) fle_thread_set_prog_slot((int)slot);
     p->started = 1;
+    program_tls_attach((int)slot);
     p->exit_code = (uint32_t)fle_call_guest(mods[p->idx].entry, 0, 0, 0, 0);
     if (fle_thread_terminate_prog) fle_thread_terminate_prog((int)slot, p->exit_code);
+    program_tls_free_all((int)slot);
     p->used = 0;
     p->started = 0;
+    p->th_handle = 0;
 }
 
 /* Copies the NUL-terminated UTF-16 string at the guest address p to out (at most cap - 1 units). Returns its length; cap - 1 when it is not shorter than that. */
@@ -497,13 +713,23 @@ int fle_realmod_shell_program(const char *api, uint64_t verb, uint64_t file, uin
         if (mods[idx].file == NULL) fle_stop(api, "out of memory for the program's file name");
         ascii16(mods[idx].file, n + 1, fu, n);
     }
+    for (s = 0; s < (int)PROG_MAX; s++) {
+        if (progs[s].used && progs[s].idx == idx) {
+            *thread = progs[s].th_handle;
+            return 1;
+        }
+    }
     for (s = 0; s < (int)PROG_MAX && progs[s].used; s++) {}
     if (s == (int)PROG_MAX) fle_stop(api, "more programs are running at once than the engine holds (PROG_MAX)");
+    if (mods[idx].prog_runs > 0u) program_restore_writable(idx);
+    mods[idx].prog_runs++;
     progs[s].used = 1;
     progs[s].started = 0;
     progs[s].tidx = 0;
     progs[s].idx = idx;
     progs[s].exit_code = 0;
+    progs[s].th_handle = 0;
+    progs[s].tls_list = NULL;
     {   /* the command line: the quoted path, then the parameters (a space between them unless the parameters begin with one) */
         size_t k = 0, j;
         progs[s].cw[k++] = '"';
@@ -521,6 +747,7 @@ int fle_realmod_shell_program(const char *api, uint64_t verb, uint64_t file, uin
         progs[s].used = 0;
         fle_stop(api, "no thread could be made for the program (the thread table is full)");
     }
+    progs[s].th_handle = h;
     ascii16(shown, sizeof shown, fu, n);
     ascii16(shown_par, sizeof shown_par, pu, pn);
     fprintf(stderr, "fle: %s starts the program \"%s\" as a thread of this engine (verb \"%s\"; parameters \"%s\" are its command line's; the directory is not passed on; S-ia2-program-start)\n",
@@ -536,8 +763,10 @@ void fle_realmod_program_end(uint32_t code)
     if (s < 0) return;
     progs[s].exit_code = code;
     if (fle_thread_terminate_prog) fle_thread_terminate_prog(s, code);
+    program_tls_free_all(s);
     progs[s].used = 0;
     progs[s].started = 0;
+    progs[s].th_handle = 0;
     fle_thread_end_running(code);
 }
 

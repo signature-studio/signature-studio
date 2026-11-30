@@ -152,7 +152,7 @@ async function runLegacy(sc, d, env, budget) {
   let pg = null, clock = null, sampler = null, watch = null, det = null, guest = null;
   const frames = { n: 0, s: 0, presents: 0 };
   try {
-    pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken() });
+    pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken(), browserCdp });
     det = attachDetectors(pg.page);
     guest = new Guest(pg.page, pg.cdp, delivery.origin);
     guest.shots = shotsDir ? path.join(shotsDir, fileTag(d), sc.name) : null;
@@ -238,8 +238,8 @@ async function runLegacy(sc, d, env, budget) {
  * by runRow (Issue #1528); `crashed` is set by the page's crash event, `recreated` marks a page made again (its File > New is checked by its first scenario).
  */
 async function openShared(d, env) {
-  const { browser, delivery } = env;
-  const pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken() });
+  const { browser, browserCdp, delivery } = env;
+  const pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken(), browserCdp });
   const det = attachDetectors(pg.page);
   const guest = new Guest(pg.page, pg.cdp, delivery.origin);
   const sh = { pg, det, guest, clock: null, sampler: null, watch: null, frames: { n: 0, s: 0 }, start: null, crashed: false, recreated: false };
