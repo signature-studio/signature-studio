@@ -72,9 +72,9 @@ ok "guard/ does not reference paths outside repo" "$(grep -nE '\$HOME|~/|systemc
 ( cd "$here/.." && ok "ci/artifacts.lock clean under scan.sh" "$(bash guard/scan.sh ci/artifacts.lock 2>/dev/null | wc -l | tr -d ' ')" 0 )
 
 # 3. flags.sh & judge.sh tests (including Harness V2 --diff-filter=AMD deletion guard, gating-test suppression block, JUDGE_SKIP_REBUILD=1)
-if git var GIT_AUTHOR_IDENT >/dev/null 2>&1; then
-  R=$T/repo; mkdir -p "$R"; git -C "$R" init -q .
-  cm() { git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q --allow-empty -m "$1"; }
+R=$T/repo; mkdir -p "$R"; git -C "$R" init -q .
+git -C "$R" config user.name test; git -C "$R" config user.email test@example.invalid
+cm() { git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q --allow-empty -m "$1"; }
   mkdir -p "$R/lift/runtime" "$R/app/src/files" "$R/tools/e2e/scenarios/smoke"
   printf 'int x;\n' > "$R/lift/runtime/a.c"
   printf 'export const opfs = 1;\n' > "$R/app/src/files/explorer.ts"
@@ -124,16 +124,13 @@ exit "$(cat "$FAKE_T/rc-$n")"
 FAKE
   H=$T/harness; mkdir -p "$H/spec" "$H/tools"
   cp "$fp/fake-spec.sh" "$H/spec/guard.test.sh"; cp "$fp/fake-spec.sh" "$H/spec/workflow.test.sh"
-  printf '1\n' > "$H/tools/x.mjs"; git -C "$H" init -q && git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m base
+  printf '1\n' > "$H/tools/x.mjs"; git -C "$H" init -q && git -C "$H" config user.name test && git -C "$H" config user.email test@example.invalid && git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m base
   HB=$(git -C "$H" rev-parse HEAD)
   printf '2\n' > "$H/tools/x.mjs"; git -C "$H" commit --no-gpg-sign -qam s1
   printf '0\n' > "$T/rc-guard.test.sh"; printf '0\n' > "$T/rc-workflow.test.sh"
   rm -f "$T/spec-runs.log"
   ( cd "$H" && FAKE_NEST=1 FAKE_T="$T" FAKE_G="$g" FAKE_BASE="$HB" bash "$g/judge.sh" "$HB" "$T/task-ok.md" >/dev/null 2>&1; echo "$?" > "$T/jrc" )
   ok "judge: harness edit runs spec/guard.test.sh & spec/workflow.test.sh once without recursion" "$(cat "$T/jrc")/$(wc -l < "$T/spec-runs.log" | tr -d ' ')" "0/2"
-else
-  echo "FAIL git author identity required"; fail=1
-fi
 
 [ -e "$T/failed" ] && fail=1
 exit $fail

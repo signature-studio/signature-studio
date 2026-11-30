@@ -66,21 +66,93 @@ function withStrictDocCsp(markup: string): string {
   return `${meta}${markup}`;
 }
 
-/** the document without its scripts and its event handlers (Issue #1419): scripts and handlers are removed from their tags, the rest of the markup is kept */
+function isWs(ch: string): boolean { return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'; }
+function isAsciiAlpha(ch: string): boolean { const c = ch.charCodeAt(0); return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+function isTagNameChar(ch: string): boolean { const c = ch.charCodeAt(0); return isAsciiAlpha(ch) || (c >= 48 && c <= 57) || ch === '-' || ch === ':' || ch === '_'; }
+
+function stripDangerousAttrs(tag: string): string {
+  const n = tag.length;
+  let i = 1;
+  while (i < n && isTagNameChar(tag[i]!)) i++;
+  let out = tag.slice(0, i);
+  while (i < n) {
+    const wsStart = i;
+    while (i < n && isWs(tag[i]!)) i++;
+    if (i >= n || tag[i] === '>' || (tag[i] === '/' && tag[i + 1] === '>')) {
+      out += tag.slice(i);
+      break;
+    }
+    const nameStart = i;
+    while (i < n && !isWs(tag[i]!) && tag[i] !== '=' && tag[i] !== '>' && tag[i] !== '/') i++;
+    const name = tag.slice(nameStart, i).toLowerCase();
+    let j = i;
+    while (j < n && isWs(tag[j]!)) j++;
+    let val = '';
+    if (j < n && tag[j] === '=') {
+      j++;
+      while (j < n && isWs(tag[j]!)) j++;
+      if (j < n && (tag[j] === '"' || tag[j] === "'")) {
+        const q = tag[j]!;
+        const vStart = ++j;
+        while (j < n && tag[j] !== q) j++;
+        val = tag.slice(vStart, j);
+        if (j < n && tag[j] === q) j++;
+      } else {
+        const vStart = j;
+        while (j < n && !isWs(tag[j]!) && tag[j] !== '>') j++;
+        val = tag.slice(vStart, j);
+      }
+      i = j;
+    }
+    const drop = name.startsWith('on') || ((name === 'href' || name === 'src') && val.trim().toLowerCase().startsWith('javascript:'));
+    if (!drop) out += tag.slice(wsStart, i);
+  }
+  return out;
+}
+
+/** the document without its scripts and its event handlers (Issue #1419): character-tokenized without HTML regexes */
 export function withoutScripts(html: string): string {
-  let out = html;
-  let prev: string;
-  do {
-    prev = out;
-    out = out
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-      .replace(/<script\b[^>]*>/gi, '')
-      .replace(/<[a-z][^>]*>/gi, (tag) =>
-        tag
-          .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
-          .replace(/\s+(?:href|src)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, ''),
-      );
-  } while (out !== prev);
+  const n = html.length;
+  let out = '';
+  let inScript = false;
+  let i = 0;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) {
+      if (!inScript) out += html.slice(i);
+      break;
+    }
+    if (!inScript) out += html.slice(i, lt);
+    let end = lt + 1;
+    let quote = '';
+    while (end < n) {
+      const ch = html[end]!;
+      if (quote) {
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        end++;
+        break;
+      }
+      end++;
+    }
+    const tag = html.slice(lt, end);
+    let p = 1;
+    const isClose = tag[p] === '/';
+    if (isClose) p++;
+    while (p < tag.length && isWs(tag[p]!)) p++;
+    const nameStart = p;
+    while (p < tag.length && isTagNameChar(tag[p]!)) p++;
+    const tagName = tag.slice(nameStart, p).toLowerCase();
+    if (tagName === 'script') {
+      if (isClose) inScript = false;
+      else if (!tag.endsWith('/>')) inScript = true;
+    } else if (!inScript) {
+      out += !isClose && tagName.length > 0 && isAsciiAlpha(tagName[0]!) ? stripDangerousAttrs(tag) : tag;
+    }
+    i = end;
+  }
   return out;
 }
 

@@ -74,7 +74,10 @@ const READ_BYTES = `(() => (window.__app.assetsReport()?.items ?? []).reduce((n,
 const READ_IDLE = `(() => window.__app.timeline.idle ?? null)()`;
 const LOG_ALL = `window.__app.engineLog()`;
 // the text the guest's memory holds near the markers (window.__app.guestText, #1358): the first 60 places only
-const GUEST_TEXT = (markers) => `(async () => { const r = await window.__app.guestText(${JSON.stringify(markers)}, 160); return { memBytes: r.memBytes, best: r.best, near: r.near.slice(0, 60) }; })()`;
+const GUEST_TEXT = (markers) => {
+  const b64 = Buffer.from(JSON.stringify(markers), 'utf8').toString('base64');
+  return `(async () => { const r = await window.__app.guestText(JSON.parse(atob("${b64}")), 160); return { memBytes: r.memBytes, best: r.best, near: r.near.slice(0, 60) }; })()`;
+};
 // the words the Warning box of the riff machine may hold (the guest's text is read only where a marker is found)
 const WARNING_MARKERS = ['Sytrus', 'plugin', 'Plugin', 'missing', 'Missing', 'riff', 'Riff', 'not found', 'Warning'];
 const LOG_FROM = (n) => `window.__app.engineLog().slice(${n})`;
