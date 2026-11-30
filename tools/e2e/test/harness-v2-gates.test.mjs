@@ -4,12 +4,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { shouldCountRequestFailed } from '../lib/detect.mjs';
 import { rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
-import { evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, shiftedRegionDiff } from '../lib/perceptual.mjs';
+import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
 import smokeSet, { ALLOWED_MARKS } from '../scenarios/smoke/index.mjs';
 import r19 from '../scenarios/regression/r19-drag-responsiveness.mjs';
 import r20 from '../scenarios/regression/r20-led-fade-cadence.mjs';
@@ -197,4 +199,62 @@ test('perceptual.mjs: catches drag inertia tail, low active present FPS, top/lef
     }).ok,
     false,
   );
+});
+
+test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/ lazy prefetch while counting real failures', () => {
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:37567/assets/fl-Oz/effects.fruity-panomatic.11840000.wasm',
+      errorText: 'net::ERR_ABORTED',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:37567/assets/fl-Oz/effects.fruity-panomatic.11840000.wasm',
+      errorText: 'net::ERR_FAILED',
+    }),
+    true,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:37567/static/index.js',
+      errorText: 'net::ERR_ABORTED',
+    }),
+    true,
+  );
+});
+
+test('perceptual.mjs: decodePngRgba & meanRgbOfPng decode clipped PNG buffers accurately', () => {
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    return Buffer.concat([len, Buffer.from(type, 'latin1'), data, Buffer.alloc(4)]);
+  };
+  const w = 2, h = 2;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6; // RGBA
+  const raw = Buffer.from([
+    0, 40, 220, 60, 255, 60, 200, 80, 255,
+    0, 40, 220, 60, 255, 60, 200, 80, 255,
+  ]);
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  const decoded = decodePngRgba(png);
+  assert.equal(decoded.width, 2);
+  assert.equal(decoded.height, 2);
+  assert.equal(decoded.rgba.length, 16);
+  assert.deepEqual(meanRgbOfPng(png), { r: 50, g: 210, b: 70 });
+
+  // Software-2D calibrated drag FPS threshold (>=4) vs strict GPU threshold (>=12)
+  assert.equal(evaluateDragResponsiveness({ activePresentFps: 5.8, minActivePresentFps: 4, postDropSamples: [] }).ok, true);
+  assert.equal(evaluateDragResponsiveness({ activePresentFps: 5.8, minActivePresentFps: 12, postDropSamples: [] }).ok, false);
+  assert.equal(evaluateDragResponsiveness({ activePresentFps: 2.5, minActivePresentFps: 4, postDropSamples: [] }).ok, false);
 });

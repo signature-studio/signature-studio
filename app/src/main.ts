@@ -9,7 +9,7 @@ import { sha256Hex } from './bundle/sha256.ts';
 import type { FruityOptions, Manifest } from './bundle/manifest.ts';
 import { EngineClient, type ExitInfo } from './engine/client.ts';
 import { stateAfterFirstPixel } from './engine/start-state.ts';
-import { applyHz, HZ_DEFAULT, measureFrameRate, roundToStandardHz, type FrameHost, type HzMeasurement } from './engine/hz.ts';
+import { applyHz, HZ_DEFAULT, hzEnv, measureFrameRate, roundToStandardHz, type FrameHost, type HzMeasurement } from './engine/hz.ts';
 import { blockingMissing, describeMissing, detectFeatures, type FeatureReport } from './engine/features.ts';
 import { matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './engine/fruity-log.ts';
 import type { AppView } from './engine/appview.ts';
@@ -767,8 +767,9 @@ const client = new EngineClient({
       beacons.firstIdle(); // after the state is "engine-idle": the beacon carries it
       startPendingLazy();  // begin background lazy downloads and OPFS cleanup only after boot reaches first idle
       if (app.screen.asked) followRoom(measureRoom());   // decision 0212: the room may have changed while the engine started
-      // Boot-time rAF measurement runs during WASM compile and can fall back to 60 Hz on 120/240 Hz displays; re-check once idle.
-      if (app.hz.measurement === null || app.hz.measurement.measuredHz === null || app.hz.hz === null || app.hz.hz <= 60) scheduleHzRecheck(250);
+      // Boot-time rAF measurement runs during WASM compile/initial layout and can either fall back to 60 Hz (on high-refresh displays)
+      // or lock a transient startup burst (e.g. 144/300 Hz on 55-60 Hz headless environments); always re-check once idle settles.
+      scheduleHzRecheck(150);
     }
     app.idles.push({ at, busyMs: m.busyMs, n: m.n, now: m.now, next: m.next, dwm: m.dwm ?? null });
     if (app.idles.length > 5000) app.idles.shift();
@@ -838,7 +839,7 @@ function applyHzParam(manifest: Manifest, measured: HzMeasurement | null): void 
 
 // Event-driven refresh rate re-check: measure once at startup and re-measure ONLY on monitor/DPR/resize/visibility changes
 // (eliminates continuous main-thread rAF polling which coalesced pointermove events and added 10-20 ms input latency).
-const HZ_RECHECK_WINDOW_MS = 300;
+const HZ_RECHECK_WINDOW_MS = 350;
 let hzTrackEnabled = false;
 let hzRechecking = false;
 let hzRecheckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -846,7 +847,7 @@ let pointerHzMeasured = false;
 function recheckHz(): void {
   if (!hzTrackEnabled || hzRechecking || document.visibilityState === 'hidden') return;
   hzRechecking = true;
-  void measureFrameRate(hzFrames, { skipIntervals: 2, windowMs: HZ_RECHECK_WINDOW_MS, minIntervals: 10, giveUpMs: 1000 }).then((m) => {
+  void measureFrameRate(hzFrames, { skipIntervals: 3, windowMs: HZ_RECHECK_WINDOW_MS, minIntervals: 12, giveUpMs: 1000 }).then((m) => {
     if (m.measuredHz === null) return;
     pointerHzMeasured = true;
     app.hz.measurement = m;
@@ -854,6 +855,7 @@ function recheckHz(): void {
     if (hz === app.hz.hz) return;
     addLog('info', `display refresh rate ${hz} Hz for the engine (the page's requestAnimationFrame measures ${m.measuredHz.toFixed(1)} Hz now)`);
     app.hz.hz = hz;
+    if (app.manifest) Object.assign(app.manifest.engine.env, hzEnv(hz));
     client.setHz(hz);
   }).finally(() => { hzRechecking = false; });
 }
@@ -871,7 +873,7 @@ function installHzTracking(): void {
   window.addEventListener('resize', () => scheduleHzRecheck());
   window.addEventListener('focus', () => scheduleHzRecheck());
   window.addEventListener('pointerdown', () => {
-    if (!pointerHzMeasured && !hzRechecking && hzRecheckTimer === null && (app.hz.measurement === null || app.hz.measurement.measuredHz === null || app.hz.hz === null || app.hz.hz <= 60)) {
+    if (!pointerHzMeasured && !hzRechecking && hzRecheckTimer === null) {
       scheduleHzRecheck();
     }
   }, { passive: true });
@@ -905,7 +907,7 @@ function startLazy(items: readonly LazyDownload[], store: AssetStore | null, rec
 
 async function boot(): Promise<void> {
   stamp('page_script');
-  const hzMeasuring = measureFrameRate(hzFrames, { windowMs: 250, minIntervals: 10, giveUpMs: 600 });
+  const hzMeasuring = measureFrameRate(hzFrames, { skipIntervals: 5, windowMs: 350, minIntervals: 15, giveUpMs: 900 });
   try {
     setState('loading', 'loading manifest');
     addLog('info', `bundle ${manifestUrl}`);

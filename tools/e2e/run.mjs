@@ -125,16 +125,20 @@ const linesSince = (guest, mark) => guest.ev(`(() => {
   return { lines: L.slice(reloaded ? 0 : ${Number(mark.n)}), reloaded };
 })()`);
 
-/** reads real canvas presented frame count & audio late-write loss directly from window.__app */
+/** reads real canvas presented frame count & audio late-write loss (both cumulative and post-first-idle delta) directly from window.__app */
 const RUNTIME_TELEMETRY = `(() => {
   const a = window.__app;
-  if (!a) return { presents: null, lateWriteLost: 0 };
+  if (!a) return { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
   const p = typeof a.canvasPresentedFrames === 'number'
     ? a.canvasPresentedFrames
     : (a.deskStats && typeof a.deskStats.presents === 'number' ? a.deskStats.presents : null);
   const d = a.audio ? a.audio.detail() : null;
   const lost = d && typeof d.engineLateWriteLost === 'number' ? d.engineLateWriteLost : 0;
-  return { presents: p, lateWriteLost: lost };
+  const base = typeof window.__e2eFirstIdleLateLost === 'number' ? window.__e2eFirstIdleLateLost : null;
+  const settled = window.__e2eFirstIdleFrozen === true
+    || (typeof window.__e2eFirstIdleAt === 'number' && performance.now() - window.__e2eFirstIdleAt >= 1500);
+  const postIdle = base !== null && settled ? Math.max(0, lost - base) : 0;
+  return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
 })()`;
 
 /** one scenario of the older set: a page of its own (the start is the scenario's own) */
@@ -175,13 +179,15 @@ async function runLegacy(sc, d, env, budget) {
     out.clock = env.clock;
     const eng = watch ? await watch.stop() : null;
     out.dumpRetries = guest ? guest.dumpRetries : 0;
-    const tel = pg ? await pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0 })) : { presents: null, lateWriteLost: 0 };
+    const tel = pg ? await pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 })) : { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
     if (typeof tel.presents === 'number') {
       out.canvasPresentedFrames = tel.presents;
       frames.presents = tel.presents;
       if (frames.s > 0) out.presentFps = round2(tel.presents / frames.s);
     }
-    out.engineLateWriteLost = tel.lateWriteLost ?? 0;
+    // Gate runLegacy on post-first-idle audio late-write loss (matching runShared & page-audio.ts underrunQuantaSinceFirstIdle),
+    // excluding cold-boot DirectSound initialization transients before the engine first reaches engine-idle.
+    out.engineLateWriteLost = tel.postIdleLateWriteLost ?? 0;
     const stopped = eng !== null && (eng.stops > 0 || out.engineState === 'error' || out.engineState === 'exited');
     const t = pg ? await toastState(pg.page).catch(() => ({ stuck: 0, ids: [] })) : { stuck: 0, ids: [] };
     out.stuckToasts = t.stuck;

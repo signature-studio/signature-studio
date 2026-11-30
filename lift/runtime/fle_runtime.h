@@ -39,11 +39,16 @@ static inline void *fle_xmm_state_ptr(void) { return fle_xmm_native_ptr ? fle_xm
 #define FLE_CHECK_HI32 1
 #endif
 
+/* Guest NULL-page fault (< 0x10000): dispatches Windows STATUS_ACCESS_VIOLATION (0xC0000005)
+ * through SEH when fle_seh.c is linked and a valid SEH frame is active; falls back to abort(). */
+void fle_seh_raise_av(uint64_t a, unsigned n, int store) __attribute__((weak, noreturn, cold));
+
 #if defined(FLE_CHECK_HI32)
 /* bits 63:32 of a guest address are not zero. Never returns (fle_host.c). */
 void fle_addr_fault(uint64_t a, unsigned n, int store) __attribute__((noreturn, cold));
 
 static inline __attribute__((noreturn, cold, noinline)) void fle_null_fault(uint64_t a, unsigned n, int store) {
+    if (fle_seh_raise_av) fle_seh_raise_av(a, n, store);
     fprintf(stderr, "fle: guest NULL-page access violation at %#llx (%u-byte %s) [fle_null_av]\n",
             (unsigned long long)a, n, store ? "store" : "load");
     abort();

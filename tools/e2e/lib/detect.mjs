@@ -8,13 +8,28 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MAX_DETAILS = 40;
 
+/**
+ * Returns true if a Playwright `requestfailed` event should count toward `failedRequests`.
+ * Intentional `page.reload()` / navigation aborts background lazy `/assets/` prefetches with `net::ERR_ABORTED`;
+ * HTTP 4xx/5xx responses are still caught by `page.on('response')`, and real network errors or non-asset aborts still fail.
+ */
+export function shouldCountRequestFailed({ url = '', errorText = '' } = {}) {
+  if (errorText === 'net::ERR_ABORTED' && /\/assets\//.test(String(url))) return false;
+  return true;
+}
+
 /** page events: attached when the page is made, read at the end */
 export function attachDetectors(page) {
   const d = { pageErrors: 0, consoleErrors: 0, failedRequests: 0, details: [] };
   const note = (s) => { if (d.details.length < MAX_DETAILS) d.details.push(s.slice(0, 300)); };
   page.on('pageerror', (e) => { d.pageErrors++; note(`pageerror: ${String(e?.message ?? e)}`); });
   page.on('console', (m) => { if (m.type() === 'error') { d.consoleErrors++; note(`console.error: ${m.text()} (at ${m.location().url || '-'})`); } });
-  page.on('requestfailed', (r) => { d.failedRequests++; note(`requestfailed: ${r.method()} ${r.url()} ${r.failure()?.errorText ?? ''}`); });
+  page.on('requestfailed', (r) => {
+    const errorText = r.failure()?.errorText ?? '';
+    if (!shouldCountRequestFailed({ url: r.url(), errorText })) return;
+    d.failedRequests++;
+    note(`requestfailed: ${r.method()} ${r.url()} ${errorText}`);
+  });
   page.on('response', (r) => { if (r.status() >= 400) { d.failedRequests++; note(`HTTP ${r.status()}: ${r.url()}`); } });
   return d;
 }
@@ -78,6 +93,28 @@ export const clipboardReads = (page) => page.evaluate(() => (window.__e2eClip ? 
 
 export const permissionStates = (page) => page.evaluate(() => Promise.all(['clipboard-read', 'clipboard-write'].map((n) => navigator.permissions.query({ name: n }).then((p) => p.state, () => 'unknown'))).then(([read, write]) => ({ read, write })));
 
+/**
+ * Records the page-scoped audio `engineLateWriteLost` baseline once the engine reaches `engine-idle`
+ * (allowing 1500 ms after first idle for the trailing 1 Hz aud2-worker telemetry report from cold boot to flush,
+ * matching page-audio.ts `underrunQuantaSinceFirstIdle`). Resets automatically on `page.reload()`.
+ */
+const SYNC_FIRST_IDLE_AUDIO = `(() => {
+  if (window.__e2eFirstIdleFrozen) return;
+  const a = window.__app;
+  if (!a || !a.audio) return;
+  const lost = a.audio.detail()?.engineLateWriteLost;
+  if (typeof lost !== 'number') return;
+  const now = performance.now();
+  if (typeof window.__e2eFirstIdleAt !== 'number') {
+    window.__e2eFirstIdleAt = now;
+    window.__e2eFirstIdleLateLost = lost;
+  } else if (now - window.__e2eFirstIdleAt < 1500) {
+    if (lost > (window.__e2eFirstIdleLateLost ?? 0)) window.__e2eFirstIdleLateLost = lost;
+  } else {
+    window.__e2eFirstIdleFrozen = true;
+  }
+})()`;
+
 /** the engine's state, watched every 250 ms: the stops, and the time the state has been `running` (the longest run of it) */
 export function watchEngine(guest) {
   const w = { stops: 0, stopReason: null, exit: null, runningMs: 0, stuckRunning: false, last: null, error: null };
@@ -96,6 +133,9 @@ export function watchEngine(guest) {
         // this runner has no GPU and the 4K start is slow (DPR 2.86: 24 s to the first idle); a start that never ends is the boot check's (boot-bundle.mjs, tools/boot-hang)
         if (ms > 90000) w.stuckRunning = true;
       } else runStart = null;
+      if (s && s.state === 'engine-idle') {
+        await guest.ev(SYNC_FIRST_IDLE_AUDIO).catch(() => {});
+      }
       if (s && (s.state === 'exited' || s.state === 'error') && (w.last === null || w.last.state !== s.state)) {
         w.stops++;
         w.stopReason = s.exit ? `${s.exit.reason} code ${s.exit.code}: ${s.exit.message}` : (s.error ?? s.state);

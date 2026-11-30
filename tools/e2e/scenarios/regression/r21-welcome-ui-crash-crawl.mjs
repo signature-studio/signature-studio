@@ -16,7 +16,8 @@ const SCENARIO = {
 };
 
 const FUTURE_HOUSE = path.join('Data', 'Demo projects', 'Demo songs', 'Asher Postman - Future House.flp');
-const LOOP_STARTER_CARD = { fx: 0.24, fy: 0.42 };
+// Welcome screen card positions (verified in #230: Loop Starter is at fy ~0.19; Chord Progression ~0.32; Remix a song ~0.44)
+const LOOP_STARTER_CARD = { fx: 0.24, fy: 0.19 };
 const MENU_FRACTIONS = [
   { name: 'FILE', fx: 0.04 },
   { name: 'ADD', fx: 0.25 },
@@ -70,11 +71,14 @@ export default {
           const wNow = (await guest.findWindow((w) => w.cls === WELCOME)) ?? welcome;
           await guest.click(wNow.x + LOOP_STARTER_CARD.fx * wNow.w, wNow.y + LOOP_STARTER_CARD.fy * wNow.h);
           await sleep(2500);
-          // Dismiss any polite dialog (e.g. Python missing dialog) and return to clean state
+          // Dismiss any polite dialog (e.g. Python missing dialog or nested modal) and return to clean state
           await guest.key('Enter', 'Enter', 13);
           await sleep(500);
           await guest.escape();
-          await sleep(500);
+          await sleep(400);
+          await guest.escape();
+          await sleep(400);
+          await closeRemix(guest).catch(() => {});
         });
         if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
         if (await guest.findWindow((w) => w.cls === WELCOME)) {

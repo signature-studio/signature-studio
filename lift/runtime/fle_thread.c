@@ -1189,21 +1189,31 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
     if (fle_audio_poll_in_callback) fle_audio_poll_in_callback();
     now_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
     if (now_ms >= 0.0) {
+        double poll_interval = boot_idle_seen ? 4.0 : 16.0;
+
         if (deep_slice_start_ms < 0.0 || now_ms < deep_slice_start_ms) deep_slice_start_ms = now_ms;
-        if (now_ms - deep_poll_ms >= 4.0) {
+        if (now_ms - deep_poll_ms >= poll_interval) {
+            double before_poll = now_ms;
+
             deep_poll_ms = now_ms;
             vclock_wall_sync(now_ms);
             poll_input_ring_deep();
             poll_waiters();
+            now_ms = fle_audio_now_ms ? fle_audio_now_ms() : before_poll;
+            if (now_ms > before_poll) {
+                /* Exclude host poll/compose duration from both the poll cadence and Thread 0's guest slice budget. */
+                deep_poll_ms = now_ms;
+                deep_slice_start_ms += (now_ms - before_poll);
+            }
         }
         /* At depth == 2 (DispatchMessageW WndProc / LoadLibraryW DllMain, never nested depth >= 3 SetWindowPos->SendMessageW),
-         * allow browser-mode preemption for higher-priority audio threads or boot splash after >= 8 ms continuous run. */
+         * allow browser-mode preemption for higher-priority audio threads or boot splash after >= 24 ms continuous guest run. */
         if (depth == 2u) {
             int o = pick_other();
 
             if (o >= 0) {
                 int hi_prio = prio_of((unsigned)o) > prio_of(cur);
-                int boot_splash = !boot_idle_seen && cur == 0 && (now_ms - deep_slice_start_ms) >= 8.0;
+                int boot_splash = !boot_idle_seen && cur == 0 && (now_ms - deep_slice_start_ms) >= 24.0;
 
                 if (hi_prio || boot_splash) {
                     deep_slice_start_ms = -1.0;

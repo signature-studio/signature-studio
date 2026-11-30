@@ -23,11 +23,15 @@ const mark = (name: string, detail?: Record<string, unknown>): void => post({ t:
 const DESK_SLEEP_AFTER_MS = 2000;
 /** C-2: while the picture does not move, wake at 30 Hz (zero compose cost when sceneDirty === 0) */
 const DESK_WAKE_MS = 33;
+/** Software-2D / software-GL frame request floor (~30 Hz) to avoid saturating headless CPU hosts; hardware WebGL2 stays unthrottled. */
+const SW_WANT_MS = 33;
 
 let canvas: OffscreenCanvas | null = null;
 let port: MessagePort | null = null;
 let gate: DeskGate | null = null;
 let presenter: DeskShow | null = null;
+let softwareRender = false;
+let lastSwWantAt = -Infinity;
 let memory: ArrayBufferLike | null = null;
 /** the address the engine gave with the last frame: the compositor's state, or the scene in scene mode (both are the same address on every compose) */
 let ptr = 0;
@@ -57,6 +61,15 @@ function toEngine(m: RenderToEngine, transfer: Transferable[] = []): void { port
 /** asks the engine to compose; false when a question is still open */
 function ask(): boolean {
   if (!port) return false;
+  if (softwareRender) {
+    const now = performance.now();
+    if (waiting || now - lastSwWantAt < SW_WANT_MS) return false;
+    lastSwWantAt = now;
+    gate?.request();
+    waiting = true;
+    toEngine({ cmd: 'want' });
+    return true;
+  }
   if (!waiting || (gate && !gate.busy)) gate?.request();
   if (waiting) return false;
   waiting = true;
@@ -98,11 +111,22 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
 
 function frame(): void {
   if (!loopOn) return;
-  gate?.request();
-  if (!waiting) {
-    waiting = true;
-    counters.ticks++;
-    toEngine({ cmd: 'want' });
+  if (softwareRender) {
+    const now = performance.now();
+    if (!waiting && now - lastSwWantAt >= SW_WANT_MS) {
+      lastSwWantAt = now;
+      gate?.request();
+      waiting = true;
+      counters.ticks++;
+      toEngine({ cmd: 'want' });
+    }
+  } else {
+    gate?.request();
+    if (!waiting) {
+      waiting = true;
+      counters.ticks++;
+      toEngine({ cmd: 'want' });
+    }
   }
   if (quiet.sleepAfterFrame(performance.now())) { loopOn = false; sleepPoll(); return; }
   nextFrame();
@@ -164,12 +188,14 @@ function makeDeskPresenter(scene: boolean): DeskShow {
       const target = canvas as unknown as { addEventListener(type: string, listener: (ev: Event) => void): void };
       target.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); gl.setLost(true); });
       target.addEventListener('webglcontextrestored', () => { gl.setLost(false); wakeDesk(); });
+      softwareRender = probe.software;
       log('info', `display method D: WebGL2 presenter (${probe.software ? 'software-GL partial scissor' : 'GPU zero-copy swapchain flip'})`);
       return gl;
     } catch (e) {
       log('info', `display method D: no WebGL2 for the desktop canvas (${String((e as Error)?.message ?? e)}); the runtime composes one picture and the render Worker shows it with putImageData`);
     }
   } else log('info', 'display method D: no scene description in this engine build (fle_desk_scene) or no usable WebGL2 (a context with a largest texture of at least 8192); the runtime composes one picture and the render Worker shows it with putImageData');
+  softwareRender = true;
   return new DeskPresenter(canvas as unknown as DeskSurface, engineApi, memFn);
 }
 

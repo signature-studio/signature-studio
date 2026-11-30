@@ -171,9 +171,21 @@ export async function settingsPage(guest, caption) {
   return { st: st0, captions, why: `the page "${caption}" was not reached (captions ${JSON.stringify(captions)})` };
 }
 
+/** retries a compositor dump call while the renderer is mid-frame ("the picture is being shown: ask again") */
+async function retryAskAgain(fn, limitMs = 60000) {
+  for (const t0 = Date.now(); ;) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= limitMs) throw e;
+      await sleep(100);
+    }
+  }
+}
+
 /** the picture: the RGBA bytes with its size (deskDumpBase64 peek); the bytes are the page's compositor picture as it is */
 export async function picture(guest) {
-  const d = await guest.ev('(async () => { const d = await window.__app.deskDumpBase64(true); return { w: d.width, h: d.height, b64: d.base64, windows: d.windows }; })()');
+  const d = await retryAskAgain(() => guest.ev('(async () => { const d = await window.__app.deskDumpBase64(true); return { w: d.width, h: d.height, b64: d.base64, windows: d.windows }; })()'));
   const bytes = Buffer.from(d.b64, 'base64');
   return { w: d.w, h: d.h, bytes, stride: bytes.length / d.h, windows: parseTable(d.windows) };
 }
@@ -226,8 +238,8 @@ export function blankShare(a, r) {
   }
   return total === 0 ? 0 : n / total;
 }
-/** the SHA-256 of the whole picture (the page's own count) */
-export const pictureHash = (guest) => guest.ev('window.__app.deskDumpHash().then((d) => d.sha256)');
+/** the SHA-256 of the whole picture (the page's own count; retries transient "ask again" frame overlap) */
+export const pictureHash = (guest) => retryAskAgain(() => guest.ev('window.__app.deskDumpHash().then((d) => d.sha256)'));
 
 /** the engine's audio numbers (the page's output): the underrun quanta and the quanta played; err is the output's own error (null when none) */
 export const audioNow = (guest) => guest.ev('(() => { const a = window.__app.audio; const d = a ? a.detail() : null; return d ? { ur: d.underrunQuanta, playing: d.quantaWhilePlaying, status: d.status, ctx: d.ctxState, since: d.underrunQuantaSinceFirstIdle, err: d.error } : null; })()');
