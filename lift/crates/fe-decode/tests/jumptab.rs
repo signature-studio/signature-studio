@@ -196,26 +196,3 @@ fn real_dll_four_tables_pass_all_checks() {
         assert!(spans.iter().any(|&(b, e)| *va >= b && *va < e), "new instruction {va:#x} outside the four functions");
     }
 }
-
-#[test]
-fn a_byte_map_selects_the_offset_of_each_index() {
-    // #1386: `movzx eax,[map+rcx]; mov ecx,[table+rax*4]; add rcx,base; jmp rcx`. The map (3 bytes at 0x1030) holds 1, 0, 1: index 0 goes to
-    // entry 1 (0x1024), index 1 to entry 0 (0x1020). The table has max+1 = 2 entries, the map 3.
-    let mut img = build(0x18);
-    img[TEXT_RAW + 0x30..TEXT_RAW + 0x33].copy_from_slice(&[1, 0, 1]);
-    let pe = Pe::parse(&img).unwrap();
-    let sp = [Spec {
-        jmp_va: IB + 0x1000,
-        code: &[0xff, 0xe1],
-        func: (IB + 0x1000, IB + 0x1040),
-        table: IB + 0x1010,
-        count: 3,
-        kind: Kind::Map8Rel32 { base: IB + 0x1010, map: IB + 0x1030 },
-    }];
-    let a = analyze_with_specs(&pe, &[], &sp).unwrap();
-    assert_eq!(a.closure.jumptabs, 1, "{:?}", a.closure.jumptab_rejected);
-    assert!(a.closure.jumptab_rejected.is_empty());
-    let t = &a.jumptabs[&(IB + 0x1000)];
-    assert_eq!(t.select, Select::Target);
-    assert_eq!(t.cases, vec![(IB + 0x1020, IB + 0x1020), (IB + 0x1024, IB + 0x1024)]);
-}

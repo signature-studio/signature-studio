@@ -114,7 +114,6 @@ fn run(
     hle_file: Option<&str>,
     swap_file: Option<&str>,
     prune_file: Option<&str>,
-    rva_jumptabs: Option<&str>,
     seh_handlers: &[u32],
     opts: &fe_decode::Options,
     gopt: &fe_lift::GenOptions,
@@ -153,18 +152,12 @@ fn run(
     let gopt = &gopt;
     // The annotated jumps (decision 0036) name VAs: those of FLEngine at 0x400000, those of ILTools at 0x6000000 (decision 0104) and those of
     // dsp_ippv2 at 0x2000000. An annotation is used only when an unresolved jump sits at its address, so the other images are not affected.
-    let mut specs: Vec<fe_decode::Spec> = fe_decode::jumptab::FLENGINE
+    let specs: Vec<fe_decode::Spec> = fe_decode::jumptab::FLENGINE
         .iter()
         .chain(fe_decode::jumptab::ILTOOLS_6000000)
         .chain(fe_decode::jumptab::DSP_IPPV2_2000000)
         .copied()
         .collect();
-    // #1386: a plugin DLL's annotated jumps (its plugin.tsv args), named by RVA: the image base of this DLL gives their VAs
-    if let Some(p) = rva_jumptabs {
-        let text = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
-        let pe = fe_pe::Pe::parse(&data).map_err(|e| e.to_string())?;
-        specs.extend(fe_decode::jumptab::rva_table_specs(pe.optional.image_base, &text).map_err(|e| format!("{p}: {e}"))?);
-    }
     let st = match split {
         Some(sp) => {
             let mut buf = Vec::new();
@@ -277,10 +270,10 @@ fn lift_main(args: &[String]) -> ExitCode {
     let mut hle_file: Option<&str> = None;
     let mut swap_file: Option<&str> = None;
     let mut prune_file: Option<&str> = None;
-    let mut rva_jumptabs: Option<&str> = None;
     let mut seh_handlers: Vec<u32> = Vec::new();
     let mut split_bytes: Option<usize> = None;
     let mut omit_file: Option<&str> = None;
+    let mut sep_omit_file: Option<&str> = None;
     // The base proof is decision 0094's (reaching definitions).
     let opts = fe_decode::Options::default();
     let gopt = fe_lift::GenOptions::default();
@@ -317,10 +310,6 @@ fn lift_main(args: &[String]) -> ExitCode {
                 prune_file = Some(args[i + 1].as_str());
                 i += 1;
             }
-            "--rva-jumptabs" if i + 1 < args.len() => {
-                rva_jumptabs = Some(args[i + 1].as_str());
-                i += 1;
-            }
             "--extra-imports" if i + 1 < args.len() => {
                 // Decision 0156 (PROVISIONAL): rows appended after the import table; absent, the output is the one without the option.
                 match std::fs::read_to_string(&args[i + 1]).map_err(|e| e.to_string()).and_then(|t| fe_lift::imports_table::set_extra(&t)) {
@@ -350,11 +339,15 @@ fn lift_main(args: &[String]) -> ExitCode {
                 omit_file = Some(args[i + 1].as_str());
                 i += 1;
             }
+            "--separate-omit" if i + 1 < args.len() => {
+                sep_omit_file = Some(args[i + 1].as_str());
+                i += 1;
+            }
             _ => return usage(),
         }
         i += 1;
     }
-    if omit_file.is_some() && split_bytes.is_none() {
+    if (omit_file.is_some() || sep_omit_file.is_some()) && split_bytes.is_none() {
         return usage();
     }
     let omit = match omit_file {
@@ -367,8 +360,18 @@ fn lift_main(args: &[String]) -> ExitCode {
         },
         None => BTreeSet::new(),
     };
-    let split = split_bytes.map(|max_bytes| fe_lift::split::Split { prefix: args[3].as_str(), max_bytes, omit: &omit });
-    match run(&args[2], &args[3], pdata, reloc_seeds, rva_tables, seeds_file, hooks_file, sites_file, hle_file, swap_file, prune_file, rva_jumptabs, &seh_handlers, &opts, &gopt, split.as_ref()) {
+    let sep_omit = match sep_omit_file {
+        Some(p) => match std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}")).and_then(|t| fe_lift::split::parse_omit(&t)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: --separate-omit {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => BTreeSet::new(),
+    };
+    let split = split_bytes.map(|max_bytes| fe_lift::split::Split { prefix: args[3].as_str(), max_bytes, omit: &omit, sep_omit: &sep_omit });
+    match run(&args[2], &args[3], pdata, reloc_seeds, rva_tables, seeds_file, hooks_file, sites_file, hle_file, swap_file, prune_file, &seh_handlers, &opts, &gopt, split.as_ref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

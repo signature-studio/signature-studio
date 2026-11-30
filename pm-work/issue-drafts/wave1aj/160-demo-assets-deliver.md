@@ -22,7 +22,7 @@ project: signature-studio/3
 
 ## 背景
 
-- 段階 1 の出力: `pm-work/findings/demo-assets-inventory.tsv`(列: `demo`・`path`・`bytes`・`sha256`。`path` は一覧の guest の綴りで、インストール先からの相対)。各 `path` は、`ci/resources-prefixes.txt` の完全なパスの行として在る。実物は、次の run の取り出しで `lift/out-app/host-extra/resources/` に、相対パスと同じ木の形で在る。
+- 段階 1 の出力: `pm-work/findings/demo-assets-inventory.tsv`(列: `demo`・`path`・`bytes`・`sha256`。`path` は一覧の guest の綴りで、インストール先からの相対)。各 `path` は、`ci/resources-prefixes.txt` の完全なパスの行として在る。実物は、次の run の取り出しで `lift/out-app/host-extra/resources/` に、相対パスと同じツリーの形で在る。
 - 前回の run の実測(段階 1 の前): DEDZII の一覧に在る素材は 27 件・合計 4,830,812 B。Dance の 12 件と Misc の 9 件は、seed 表の `@lazy-file:` の行で配信済み(段階 1 の差分に含まれる)。残りの 27 件が、この Issue の対象。
 - 配信の仕組み: 起動の後の取得(`@lazy-file:`)。seed 表(`lift/harness/seeds/vfs-seed-idle1.tsv`)の行と、`lift/harness/web/pack.args` の `--lazy-file` の組が要る。ゲストの仮想のファイルシステムに載るのは、この 2 つの行が在る物だけ(`pm-work/workflow-design.md` の「接頭辞で取った物は」)。
 - lazy の上限は `app/src/bundle/manifest.ts` の `maxItems`(128)。段階 1 の時点の件数に 27 を足すと、上限を超える可能性がある。実測で数え、超えるなら上げる(既定の動作として。オプトインを作らない)。
@@ -36,7 +36,7 @@ run 45518902053(00:35〜02:11 UTC。`failed`)の結果。数値は runner の値
 - 読まれた 8 件(196,280 B)は、絶対パスの綴りで要求され、以後は `missing-path` に出ない。
 - 未解決の 19 件(DEDZII の `inventory`。4,634,532 B 分は配信済みだが読まれない)。19 件の要求は、どれも `%FLStudioFactoryData%\Data\Patches\…` の綴り(変数の根)で、`GetFileAttributesW` が「パスが無い」(3)を返す。内訳は Impulses 2 件と Packs 17 件。seed 表と `pack.args` は絶対パスの綴りだけを持つので、一致しない。
 - ゲストは `ExpandEnvironmentStringsW` を呼ばず、環境は起動の時に空。VFS は `%…%` を展開しない。Blocks.flp(テンプレート)の同じ測定は、`inventory` 0・変数の要求 0。
-- Mehran の `inventory` は 0。DEDZII と Mehran の両方で「Problems loading the project」(TMissingPluginsForm。プラグインの欠落)の窓が出る。この Issue の受け入れの外。
+- Mehran の `inventory` は 0。DEDZII と Mehran の両方で「Problems loading the project」(TMissingPluginsForm。プラグインの欠落)のウィンドウが出る。この Issue の受け入れの外。
 - 流れ A〜D は通った(`elapsedMs` 9,083〜9,230、`preBootBytes` 311,137,416)。`npm test --prefix app`: 1,404 passed・10 skipped。
 - `notInInstallerFirst10`(両方共通): 空の綴り、Dance の `Basic 808` 系の `.ZGR` 4 件、`Presets\Plugin database\Installed\.Plugins.ini`、`FLEX.NFO`、`*.*`、`Emphasizer.NFO`、`Windows\Fonts\OpenSans-Regular.ttf`。
 - 決定(PM。下の 3 回目の節で改めた): 変数の根は、ゲストの環境ブロックで展開する(#1412)。この Issue は、#1412 が閉じた後に起動する(blocked by)。19 件の lazy 行は外さない。展開された綴りは、インストール先の絶対パスの行と一致する見込み。一致しなければ、その綴りを報告に書く。
@@ -62,7 +62,7 @@ run 45518902053(00:35〜02:11 UTC。`failed`)の結果。数値は runner の値
 - DEDZII(停止時点): `missingInInventory` 1。その 1 件は `Plugins\Fruity\Generators\Sytrus\Data\Default.dat`(絶対パスの `GetFileAttributesW`。インストーラの一覧に在り、1,832 B・sha256 `adc5842c…`)。この実物は、作業ツリーに無かった(`ci/resources-prefixes.txt` の取り出しは別ジョブ)。その後、#1414 で Sytrus の Data が lazy で配られるようになった(この再開の run で届く見込み)。
 - DEDZII の `rawVariableProbes` 0・`dll` 21・`notInInstaller` 45・`missingDistinct` 67・`inventory` 1。`notInInstallerFirst10` は、空の綴り・Dance の `Basic 808 *.ZGR` 4 件・`Presets\Plugin database\Installed\.Plugins.ini`・`FLEX.NFO`・`*.*`・`Emphasizer.NFO`・`C:\Windows\Fonts\OpenSans-Regular.ttf`。
 - DEDZII は、開く途中で `fle: CreateFileW: empty path is not defined` の行を出して止まる(exit 134。タイトルは「Song info」)。27 行を外した対照でも同じ停止。素材の配信とは無関係。PM の E2E の確認では、File > Open で約 5 秒後に終了コード 134 で止まった。これは #1421(Urgent)で扱う。
-- Mehran(停止時点): `missingInInventory` 0・`dll` 15・`missingDistinct` 33・`notInInstaller` 18・`inventory` 0。`fle: indirect call to 0xb2844c0 is not a known function entry` で止まる(exit 134。Elastique の像の内側)。対照でも同じ。この停止は、#1420 で扱う。
+- Mehran(停止時点): `missingInInventory` 0・`dll` 15・`missingDistinct` 33・`notInInstaller` 18・`inventory` 0。`fle: indirect call to 0xb2844c0 is not a known function entry` で止まる(exit 134。Elastique のイメージの内側)。対照でも同じ。この停止は、#1420 で扱う。
 - 停止の前に、27 件の `Patches` が要求されたかは、ログでは分からない(読み出しを残さない)。missing-path に出ていないことだけ確認した。
 - 流れ A〜D(最終の bundle で単独に実行): 4 行とも error null・engine-idle・standIn false・trapped false・hostErrors 0・opened true。`elapsedMs` 8,780・8,832・8,928・8,838。`preBootBytes` 312,199,811。`npm test --prefix app`: 1,410 件が通る(71 files passed・1 skipped)。
 - 残りの課題: (1) DEDZII の `Default.dat` は、#1414 の配信で届く見込み。届いたら `missingInInventory` が 0 になる。(2) Sytrus の Data の 109 件を足すと、lazy の件数が上限(128)を超えうる。#1414 が件数をどう扱ったかを、この run で確かめる。超えるなら `maxItems` を上げる(既定の動作として)。(3) DEDZII の File > Open の停止と、Mehran の Elastique の停止は、この Issue の受け入れに入れない(上の目標 3)。
@@ -75,7 +75,7 @@ run 45518902053(00:35〜02:11 UTC。`failed`)の結果。数値は runner の値
 - `lift/harness/web/pack.args`(`--lazy-file` の組の形)
 - `app/src/bundle/manifest.ts`(`maxItems`)、`app/scripts/pack-assets.mjs`
 - `tools/p3-audio-probe/measure.mjs`(段階 1 で入った内訳)、`tools/smoke/welcome-flow.mjs`
-- `pm-work/workflow-design.md`(「接頭辞で取った物は」の段落)
+- `pm-work/workflow-design.md`(「接頭辞で取った物は」ステップ落)
 
 ## 測定の定義(3 回目の試行で改めた)
 

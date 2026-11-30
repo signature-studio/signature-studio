@@ -45,8 +45,6 @@ const READ = `(() => {
     idles: a ? a.idles.map((x) => [x.at, x.now]) : [],
     timeOrigin: performance.timeOrigin,
     engineState: a ? a.state : null,
-    // Issue #1578: the start's counts of the compose offers (worker.ts startCounts: gapMaxMs, schedGapMaxMs, switches, offers, composes, changes), written at the first idle
-    startCounts: a && a.details ? a.details.start_counts ?? null : null,
   };
 })()`;
 
@@ -123,7 +121,6 @@ export default defineScenario({
     notes.push(`start (first_pixel ${firstPixel ?? 'none'} to idle ${idle ?? 'none'} ms, whole seconds): presents ${summary(pick(inStart))}`);
     notes.push(`after the idle (to ${WINDOW_S} s): presents ${summary(pick(afterIdle))}`);
     notes.push(`marks: ${JSON.stringify(marks)}; waited for ${WINDOW_S} s: ${waited}; long tasks ${d.longTasks.length} (${d.longTaskError ?? 'observer ok'})`);
-    notes.push(`start counts (Issue #1578): ${JSON.stringify(d.startCounts)}`);
     return {
       ok: rows.length >= WINDOW_S,
       engineState: d.engineState,
@@ -131,8 +128,6 @@ export default defineScenario({
       results: {
         seconds: rows,
         marks,
-        // Issue #1578: the start's compose offers (gapMaxMs: the longest stretch between two offers; schedGapMaxMs: between two scheduler points, the definition before the change)
-        startCounts: d.startCounts,
         engineState: d.engineState,
         waited,
         rafSamples: d.raf.length,

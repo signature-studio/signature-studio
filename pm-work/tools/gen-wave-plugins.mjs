@@ -1,16 +1,16 @@
 #!/usr/bin/env node
-// pm-work/tools/gen-wave-plugins.mjs [--dry-run] [--classes FILE] [--deferred FILE] [--hooks FILE] [--installer FILE] [--template FILE] [--out DIR] [--start NNN] : 第 2 波の下書き(内蔵プラグインのフォルダを 3 つずつ束ねた Issue)を作る。GitHub には書かない(書くのは create-issues.mjs --existing)。
+// pm-work/tools/gen-wave-plugins.mjs [--dry-run] [--classes FILE] [--deferred FILE] [--hooks FILE] [--installer FILE] [--template FILE] [--out DIR] [--start NNN] : 第 2 波の下書き(内蔵プラグインのフォルダを 3 つずつまとめた Issue)を作る。GitHub には書かない(書くのは create-issues.mjs --existing)。
 // 入力: 分類の表(既定 inputs/plugin-classes.tsv)・hook 点の表(inputs/plugin-hooks.tsv)・インストーラのファイルの一覧(inputs/fl-installer-files.tsv。Data の件数だけ)・後回しの一覧(inputs/vfx-deferred.tsv)。
 // 単位はプラグインのフォルダ(Plugins\Fruity\<種別>\<フォルダ>\)。本体と補助の DLL は同じフォルダに在る。
 // 除く: VFX 系のフォルダ(フォルダの DLL に VFX が yes の物が 1 つでも在る)と、lift/plugins/ に既に在る 4 フォルダ(Fruity Balance・Fruity Filter・Fruity Delay 2 = #1369・#1370。Sytrus = #1400)。
-// 束: Effects の束の後に Generators の束。名前順に 3 フォルダずつ(各種類の最後の束だけ端数)。下書き番号は --start(既定 041)から。
-// 段: 束の先頭から 15 束ずつ。段 1 は blocked_by が #1370・#1371 だけ。段 2 は段 1 の先頭 3 束も、段 3 は段 2 の先頭 3 束も blocked_by に足す(同時に走る束を段で抑える)。
+// バッチ: Effects のバッチの後に Generators のバッチ。名前順に 3 フォルダずつ(各種類の最後のバッチだけ端数)。下書き番号は --start(既定 041)から。
+// 段: バッチの先頭から 15 バッチずつ。ステージ 1 は blocked_by が #1370・#1371 だけ。ステージ 2 はステージ 1 の先頭 3 バッチも、ステージ 3 はステージ 2 の先頭 3 バッチも blocked_by に足す(同時に走るバッチを段で抑える)。
 // フォルダの dir: lift/plugins/<dir>/。dir はフォルダの名前を小文字にし、空白をハイフンにしたもの。Effects と Generators で同じ名前の 2 フォルダは、dir を <種別>-<名前> にする。
-// key: <種別の小文字>.<dir>.<DLL の名(小文字。空白は _)>。hook: 本体の 要・既存 は hook 点の表の 3 つの RVA(rva:)、他は none。omit は -(setjmp の入口は #1370 の自動の検出が決める)。args は --pdata。accept は fe-build engine の直前に node tools/place-plugin-dlls.mjs を 1 回入れ、本文の「1 プラグインの入れ方」に、その手順の 1 行を書く(木に無い束の DLL は、受け入れの前に置く)。
-// 本文: テンプレート(既定 pm-work/issue-drafts/wave2-template.md)の @@...@@ を束の内容で置き換える。plugin.tsv の行は、本文の tsv の段に全文で書く。
+// key: <種別の小文字>.<dir>.<DLL の名(小文字。空白は _)>。hook: 本体の 要・既存 は hook 点の表の 3 つの RVA(rva:)、他は none。omit は -(setjmp の入口は #1370 の自動の検出が決める)。args は --pdata。accept は fe-build engine の直前に node tools/place-plugin-dlls.mjs を 1 回入れ、本文の「1 プラグインの入れ方」に、その手順の 1 行を書く(作業ツリーに無いバッチの DLL は、受け入れの前に置く)。
+// 本文: テンプレート(既定 pm-work/issue-drafts/wave2-template.md)の @@...@@ をバッチの内容で置き換える。plugin.tsv の行は、本文の tsv ステップに全文で書く。
 // 拒否(終了コード 1。何も書かない): テンプレートに @@ 以外の未確定の語が在る、本文に #数字 や L-0 が在る、置き換えの後に @@ が残る、後回しと VFX の DLL の集合が違う、第 1 波の 4 フォルダが表に無い、本体の無いフォルダが在る、dir・key・guest が一意でない、禁止の数値が散文に在る(SHA-256 の列を除く)。
 // --dry-run: 件数と段と先頭 5 件を出す。検査は同じに行い、書かない。
-// Data(#1478): 束が持つ Data は、フォルダ直下の <フォルダ>\Data\ の下の DLL でない行(宣言する Data)。その束は、Data の節(lift/plugins/<dir>/data.tsv)・受け入れの件数と missingInInventory・blocked_by(下書き 192 = #1478)を足す。入れ子の Data(Vocodex の Synthesizer\Data\)と VFX の Data は宣言しない。内訳は dry-run が出す。
+// Data(#1478): バッチが持つ Data は、フォルダ直下の <フォルダ>\Data\ の下の DLL でない行(宣言する Data)。そのバッチは、Data の節(lift/plugins/<dir>/data.tsv)・受け入れの件数と missingInInventory・blocked_by(下書き 192 = #1478)を足す。入れ子の Data(Vocodex の Synthesizer\Data\)と VFX の Data は宣言しない。内訳は dry-run が出す。
 // 出力: <出力先>/<NNN>-<effects|generators>-<NN>.md。出力先の同じ形式の古い下書きは消してから書く(他の名前のファイルは残す)。
 // 終了コード: 0 = 生成(--dry-run は検査が通った)、1 = 検査の失敗(理由を標準エラーに出す)、2 = 使い方の誤り。
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -45,7 +45,7 @@ const TSV_HEAD = 'key\tguest\trole\tsha256\tsize\thook\targs\tomit';
 const FORBIDDEN_NUMBERS = /175|168|169|1\.7647/;
 // #1478(Data の宣言の仕組み)の下書き番号(pm-work/created-issues.tsv の 192 = #1478)
 const DATA_DRAFT = '192';
-// #1371(1 本ずつの道具 tools/plugin-run/run.mjs)の下書き番号
+// #1371(1 本ずつのツール tools/plugin-run/run.mjs)の下書き番号
 const TOOL_DRAFT = '127';
 const OUT_NAME = /^\d{3}-(effects|generators)-\d{2}\.md$/;
 

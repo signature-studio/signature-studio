@@ -14,6 +14,7 @@ pub struct Split<'a> {
     pub prefix: &'a str,
     pub max_bytes: usize,
     pub omit: &'a BTreeSet<u64>,
+    pub sep_omit: &'a BTreeSet<u64>,
 }
 
 pub struct Report {
@@ -29,8 +30,25 @@ fn head_hex(l: &str) -> Option<&str> {
     (!h.is_empty() && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(h)
 }
 
+/// The hex part of a prototype line `void f_<hex>(void);`.
+fn proto_hex(l: &str) -> Option<&str> {
+    let h = l.strip_prefix("void f_")?.strip_suffix("(void);")?;
+    (!h.is_empty() && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(h)
+}
+
 /// A prologue line: R, FL and X become extern declarations, each in its guard (what split_bytes.py and lowregs.py make of them).
-fn prologue_line(l: &str, out: &mut String) {
+/// Prototypes of functions in `sep_omit` become static inline dispatch stubs so separate-plugin calls emit zero env.f_<va> imports.
+fn prologue_line(l: &str, sep_omit: &BTreeSet<u64>, out: &mut String) {
+    if !sep_omit.is_empty() {
+        if let Some(h) = proto_hex(l) {
+            if let Ok(va) = u64::from_str_radix(h, 16) {
+                if sep_omit.contains(&va) {
+                    out.push_str(&format!("static inline void f_{h}(void) {{ fle_xmod_call_direct(UINT64_C(0x{h})); }}\n"));
+                    return;
+                }
+            }
+        }
+    }
     let (guard, decl) = if l.starts_with("uint64_t R[16];") {
         ("FLE_LOWREGS", "extern uint64_t R[16];")
     } else if l.starts_with("fle_eflags FL = ") && l.ends_with(';') {
@@ -69,7 +87,7 @@ pub fn write_units(text: &str, sp: &Split) -> Result<Report, String> {
     }
     let mut pro = String::new();
     for l in &lines[..table] {
-        prologue_line(l, &mut pro);
+        prologue_line(l, sp.sep_omit, &mut pro);
     }
     let body = &lines[first_def..];
     let mut starts: Vec<usize> = (0..body.len().saturating_sub(1)).filter(|&i| head_hex(body[i]).is_some() && body[i + 1] == "{").collect();
@@ -123,4 +141,21 @@ pub fn write_units(text: &str, sp: &Split) -> Result<Report, String> {
 fn write_new(path: &str, text: &str) -> Result<(), String> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| format!("{path}: {e}"))?;
     f.write_all(text.as_bytes()).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sep_omit_turns_prologue_proto_into_inline_xmod_stub() {
+        let sep: BTreeSet<u64> = [0xc1d4bd0u64].into_iter().collect();
+        let mut out = String::new();
+        prologue_line("void f_c1d4bd0(void);", &sep, &mut out);
+        prologue_line("void f_c1d4be0(void);", &sep, &mut out);
+        assert_eq!(
+            out,
+            "static inline void f_c1d4bd0(void) { fle_xmod_call_direct(UINT64_C(0xc1d4bd0)); }\nvoid f_c1d4be0(void);\n"
+        );
+    }
 }

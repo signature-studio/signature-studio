@@ -2,7 +2,7 @@
 // tools/fl-installer-extract.mjs INSTALLER OUT_DIR [--file GUEST]... [ENTRY...] : FL Studio のインストーラ(NSIS)が入れるファイルのうち、ENTRY に一致する物を、OUT_DIR の下に、インストール先からの相対のパス(\ を / にして)で書く。
 // ENTRY は、行の形で分ける: \ で終わる物は接頭辞(その下の全ファイル)、\ で終わらない物は完全なパス(--file GUEST と同じ)。ci/resources-prefixes.txt の 1 行は、どちらか 1 つ。
 // 読みは tools/fl-installer-files.mjs と同じ(app/scripts/lib の nsis.mjs と nsis-script.mjs を読むだけ。app/ は変えない)。
-// 接頭辞と完全なパスは、大文字・小文字を区別しない。完全なパスは、インストール先からの完全なパス(根の直下の FL64.exe など)。一致する物が無い接頭辞は標準エラーに警告を出して続ける。一覧に無い完全なパスが 1 つでもあれば、1 で終わり、何も書かない。一致が全く無ければ 1 で終わる。
+// 接頭辞と完全なパスは、大文字・小文字を区別しない。完全なパスは、インストール先からの完全なパス(ルート直下の FL64.exe など)。一致する物が無い接頭辞は標準エラーに警告を出して続ける。一覧に無い完全なパスが 1 つでもあれば、1 で終わり、何も書かない。一致が全く無ければ 1 で終わる。
 // 同じ guest パスが 2 回出たら、後の物を使う(extract-fl.mjs と同じ)。OUT_DIR/MANIFEST.tsv に、guest・bytes・sha256 の表を書く(guest の小文字の順)。
 // 会社名を含む絶対パスは、どちらにも書かない(インストール先の接頭辞を外す)。
 import crypto from 'node:crypto';

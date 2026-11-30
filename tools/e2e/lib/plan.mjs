@@ -96,7 +96,9 @@ export function rowsFor(name, items) {
 
 /** the acceptance of one row of `n` scenario results (the same rule as judge.jq, which the job runs on the output); n defaults to the row's own count */
 export function rowPasses(row, n = row.scenarios?.length) {
-  return row.servedHeadersMatch === true && row.error === null && row.scenarios.length === n && row.scenarios.every(scenarioPasses);
+  const fpsOk = row.display?.achievedFps === undefined || (typeof row.display.achievedFps === 'number' && row.display.achievedFps > 0);
+  const presentOk = row.display?.presentFps == null || (typeof row.display.presentFps === 'number' && row.display.presentFps > 0);
+  return row.servedHeadersMatch === true && row.error === null && fpsOk && presentOk && row.scenarios.length === n && row.scenarios.every(scenarioPasses);
 }
 
 /** the engine stopped in the scenario: its stop report (engineStops > 0), or the engine stayed in `running` for more than 90 s (engineStuckRunning) */
@@ -109,12 +111,14 @@ export const errored = (s) => (s.error ?? null) !== null;
 
 /**
  * the acceptance of one scenario result. A skipped scenario fails; an errored one fails (marked or not: a mark does not hide an error); a page whose DPR is not
- * the declared one fails (dprOk false), marked or not. An unmarked scenario (expectFail null) is ok with no counter. A marked one (a known defect) is judged by
- * its counters only: 0 pageErrors, consoleErrors and failedRequests (its ok and its stuckToasts are not judged), and no engine stop unless it declares the stop
- * (expectStop: '#<Issue>' or 'new').
+ * the declared one fails (dprOk false), marked or not. Any startStalls > 0, engineLateWriteLost > 0, or presentFps <= 0 (when reported) fails.
+ * An unmarked scenario (expectFail null) is ok with no counter. A marked one (a known defect) is judged by its counters only: 0 pageErrors, consoleErrors
+ * and failedRequests (its ok and its stuckToasts are not judged), and no engine stop unless it declares the stop (expectStop: '#<Issue>' or 'new').
  */
 export function scenarioPasses(s) {
   if (s.skipped === true || s.dprOk === false || errored(s)) return false;
+  if ((s.startStalls ?? 0) > 0 || (s.engineLateWriteLost ?? 0) > 0) return false;
+  if (s.presentFps != null && !(typeof s.presentFps === 'number' && s.presentFps > 0)) return false;
   const quiet = s.pageErrors === 0 && s.consoleErrors === 0 && s.failedRequests === 0;
   if ((s.expectFail ?? null) !== null) return quiet && ((s.expectStop ?? null) !== null || !stopped(s));
   return s.ok === true && quiet && s.stuckToasts === 0;
@@ -158,6 +162,7 @@ export function scenarioResult(sc, repeat, d) {
     expectFail: sc.expectFail ?? null, expectStop: sc.expectStop ?? null, expect: sc.expect ?? null,
     ok: false, pageErrors: 0, consoleErrors: 0, stuckToasts: 0, failedRequests: 0, dprOk: null, ms: 0,
     engineState: null, engineStops: 0, engineStuckRunning: false, engineRunningMaxMs: 0, engineStop: null, dumpRetries: 0, beginFrames: 0, beginFrameErrors: 0,
+    canvasPresentedFrames: null, presentFps: null, startStalls: 0, engineLateWriteLost: 0,
     error: null, notes: [], details: [], display: d.name,
   };
 }

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // tools/fe-lift-test.mjs : `cargo test -p fe-lift` の失敗を、lift/crates/fe-lift/tests/known-failures.txt(1 行 1 件: <binary> <試験名>)と比べる。
 // usage: node tools/fe-lift-test.mjs [--test <binary>]... [--known FILE] [--host-dependent FILE] [--strict-known]
-//   --test: その試験の binary だけを走らせる(繰り返せる)。無ければ全体(cargo test -p fe-lift --no-fail-fast と同じ)。
-//   known の試験の失敗は数えて表示し、終了 0。known に無い失敗(試験・途中で止まった binary・known に無い binary の build の失敗)と、走らなかった試験の binary は、終了 1。
-//   host 依存の試験(--host-dependent。既定は tools/fe-lift-host-dependent.txt。host の CPU との比較で、CPU の種類により結果が変わる試験)の失敗は、数えて名前を出すだけで、終了 0。通っても何もしない(「直った」にも数えない)。known と両方に在る行は、host 依存を優先する。
-//   known の行の試験が通ったら「直った」と出す(known の行を消す合図)。--strict-known のとき、直った試験があれば終了 1。
-//   build の失敗(link など)が出ると cargo は他の試験を 1 つも走らせない。そのときは、失敗した binary を除いて、残りを cargo で走らせ直す。
+//   --test: そのテストの binary だけを走らせる(繰り返せる)。無ければ全体(cargo test -p fe-lift --no-fail-fast と同じ)。
+//   known のテストの失敗は数えて表示し、終了 0。known に無い失敗(試験・途中で止まった binary・known に無い binary の build の失敗)と、走らなかったテストの binary は、終了 1。
+//   host 依存のテスト(--host-dependent。既定は tools/fe-lift-host-dependent.txt。host の CPU との比較で、CPU の種類により結果が変わる試験)の失敗は、数えて名前を出すだけで、終了 0。通っても何もしない(「直った」にも数えない)。known と両方に在る行は、host 依存を優先する。
+//   known の行のテストが通ったら「直った」と出す(known の行を消す合図)。--strict-known のとき、直ったテストがあれば終了 1。
+//   build の失敗(link など)が出ると cargo は他のテストを 1 つも走らせない。そのときは、失敗した binary を除いて、残りを cargo で走らせ直す。
 // 終了コード: 0 = 新しい失敗が無い。1 = 新しい失敗・走らなかった試験・内訳の読めない失敗がある。2 = 使い方の誤り。
 // cargo の出力(標準出力と標準エラー)は、一時フォルダ .tmp-fe-lift-test-*(リポジトリの中。終わりに消す)の 1 つのファイルに、出た順に書く。
 import { spawn } from 'node:child_process';
@@ -63,7 +63,7 @@ function newBlock(label) {
   return { label, passed: new Set(), failed: new Set(), resultSeen: false, testFailedLine: false, lines: [] };
 }
 
-// binary の名前。tests/<名前>.rs・tests/<名前>/main.rs は名前そのもの。単体試験は lib と bin、文書の試験は doc
+// binary の名前。tests/<名前>.rs・tests/<名前>/main.rs は名前そのもの。単体テストは lib と bin、文書のテストは doc
 function labelOfRunning(what) {
   const m = /^tests\/(.+)\.rs$/.exec(what);
   if (m) return m[1].endsWith('/main') ? m[1].slice(0, -'/main'.length) : m[1];
@@ -94,7 +94,7 @@ export function loadKnown(text, what = 'known-failures') {
   return keys;
 }
 
-// 失敗した試験の、出力の先頭(---- 名前 stdout ---- の後の 4 行まで)
+// 失敗したテストの、出力の先頭(---- 名前 stdout ---- の後の 4 行まで)
 function detailOf(block, name) {
   const at = block.lines.indexOf(`---- ${name} stdout ----`);
   if (at < 0) return [];
@@ -106,8 +106,8 @@ function detailOf(block, name) {
   return out;
 }
 
-// 判定。runs: [{ status, parsed }](cargo を走らせた回の、終了コードと解析の結果)。expected: 必ず走るべき試験の binary。
-// hostDependent: host 依存の試験の一覧(loadKnown の形)。その試験の失敗は数えるだけで、終了コードに効かない。通っても何もしない(known と両方に在る行も含む)
+// 判定。runs: [{ status, parsed }](cargo を走らせた回の、終了コードと解析の結果)。expected: 必ず走るべきテストの binary。
+// hostDependent: host 依存のテストの一覧(loadKnown の形)。そのテストの失敗は数えるだけで、終了コードに効かない。通っても何もしない(known と両方に在る行も含む)
 export function judge({ runs, known, hostDependent = new Set(), expected = [], strictKnown = false }) {
   const res = { newFailures: [], knownFailed: 0, hostFailed: [], knownBuild: new Set(), fixed: [], passed: 0, ran: new Set(), problems: [], knownTotal: known.size, exitCode: 0 };
   const knownLabels = new Set([...known].map((k) => k.split(' ')[0]));
@@ -227,7 +227,7 @@ function runCargo(args, tmp, seq) {
   });
 }
 
-// 試験の列。tests が空なら全体(cargo test -p fe-lift と同じ呼び出しから始める)。build の失敗が出たら、その binary を除いて残りを走らせ直す
+// テストの列。tests が空なら全体(cargo test -p fe-lift と同じ呼び出しから始める)。build の失敗が出たら、その binary を除いて残りを走らせ直す
 async function runAll(tests, tmp) {
   const full = tests.length === 0;
   const items = full

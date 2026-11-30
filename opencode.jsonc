@@ -5,7 +5,7 @@
   "model": "console-cloudflare-ai-gateway-custom/claude-haiku-5-5",
   "default_agent": "worker",
 
-  // ここに置く deny は、台帳(ledger/instructions.tsv)にある依頼者の指示に対応する物だけ。
+  // ここに置く deny は、指示一覧(ledger/instructions.tsv)にある依頼者の指示に対応する物だけ。
   "policies": [
     // ---- commit の名義を変えない(ledger L-023)
     { "action": "tool.use", "resource": "shell:git config*user.*", "effect": "deny" },
@@ -16,7 +16,7 @@
     { "action": "tool.use", "resource": "shell:*GIT_CONFIG*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:git -c *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:git -C * -c *", "effect": "deny" },
-    // ---- Cloudflare の CLI を使わない(ledger L-010)。依頼者の資格と portal の道具に触れない(ledger L-011)
+    // ---- Cloudflare の CLI を使わない(ledger L-010)。依頼者の資格情報と portal のツールに触れない(ledger L-011)
     { "action": "tool.use", "resource": "shell:wrangler*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:npx wrangler*", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:bunx wrangler*", "effect": "deny" },

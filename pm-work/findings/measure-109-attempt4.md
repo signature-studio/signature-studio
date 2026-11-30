@@ -1,6 +1,6 @@
-実エンジン: fl-Oz(エンジン wasm `e29a730b932d`。受け入れのビルドの後、`boot-bundle.mjs` で `state: engine-idle`・`standIn: false`・`error: null`、`elapsedMs: 8410`)を headless Chrome で起動し、`tools/p3-audio-probe/measure-live.mjs` で段 1〜3 を各 n=3、参考を各 n=3(段 0・125 Hz・8000 Hz・DPR 1)、プロファイルを段 2・3 で測った。出力は受け入れの各回の JSON 1 行と、window 行、判定の行(`CHECK PASS`・`ACCEPT_EXIT=0`)。
+実エンジン: fl-Oz(エンジン wasm `e29a730b932d`。受け入れのビルドの後、`boot-bundle.mjs` で `state: engine-idle`・`standIn: false`・`error: null`、`elapsedMs: 8410`)を headless Chrome で起動し、`tools/p3-audio-probe/measure-live.mjs` でステージ 1〜3 を各 n=3、参考を各 n=3(ステージ 0・125 Hz・8000 Hz・DPR 1)、プロファイルをステージ 2・3 で測った。出力は受け入れの各回の JSON 1 行と、window 行、判定の行(`CHECK PASS`・`ACCEPT_EXIT=0`)。
 
-**判定: 受理**(段 1〜3 の 9 回すべてで、窓の途切れ `last60sUnderruns` が 0、入力の届きが毎秒 1189 以上、段 2・3 の `playing` が true)。
+**判定: 受理**(ステージ 1〜3 の 9 回すべてで、ウィンドウの途切れ `last60sUnderruns` が 0、入力の届きが毎秒 1189 以上、ステージ 2・3 の `playing` が true)。
 音の条件は判定に入れていない。`nonSilentQuanta` は 9 回とも 0(音が出ていない。音の出る測定は #1335 の範囲)。
 
 この報告は 4 回目(この run)。前回(3 回目)の報告は `measure-109-attempt2.md`(ファイル名の番号は旧番号のまま)。

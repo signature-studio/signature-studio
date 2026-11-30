@@ -181,12 +181,13 @@ export class HostFiles {
 
   private cstr(ptr: number): string {
     const { u8 } = this.heap();
-    let end = ptr;
-    while (u8[end] !== 0) end++;
+    const start = ptr >>> 0;
+    let end = start;
+    while (end < u8.length && u8[end] !== 0) end++;
     let ascii = true;
-    for (let i = ptr; i < end; i++) if ((u8[i] as number) >= 0x80) { ascii = false; break; }
-    if (ascii) { let s = ''; for (let i = ptr; i < end; i++) s += String.fromCharCode(u8[i] as number); return s; }
-    return new TextDecoder().decode(u8.slice(ptr, end));   // a copy: TextDecoder refuses a view of shared memory
+    for (let i = start; i < end; i++) if ((u8[i] as number) >= 0x80) { ascii = false; break; }
+    if (ascii) { let s = ''; for (let i = start; i < end; i++) s += String.fromCharCode(u8[i] as number); return s; }
+    return new TextDecoder().decode(u8.slice(start, end));   // a copy: TextDecoder refuses a view of shared memory
   }
 
   private lookup(path: string): { kind: 'file'; file: HostFile } | { kind: 'dir' } | null {
@@ -199,17 +200,18 @@ export class HostFiles {
 
   private writeStat(buf: number, mode: number, size: number, ino: number): void {
     const { dv } = this.heap();
-    dv.setUint32(buf, 1, true);                       // st_dev
-    dv.setUint32(buf + 4, mode, true);
-    dv.setUint32(buf + 8, 1, true);                   // nlink
-    dv.setUint32(buf + 12, 0, true);                  // uid
-    dv.setUint32(buf + 16, 0, true);                  // gid
-    dv.setUint32(buf + 20, 0, true);                  // rdev
-    dv.setBigInt64(buf + 24, BigInt(size), true);
-    dv.setInt32(buf + 32, 4096, true);                // blksize
-    dv.setInt32(buf + 36, Math.ceil(size / 512), true);   // blocks
-    for (const o of [40, 56, 72]) { dv.setBigInt64(buf + o, 0n, true); dv.setUint32(buf + o + 8, 0, true); }   // atime, mtime, ctime: not known
-    dv.setBigInt64(buf + 88, BigInt(ino), true);
+    const p = buf >>> 0;
+    dv.setUint32(p, 1, true);                       // st_dev
+    dv.setUint32(p + 4, mode, true);
+    dv.setUint32(p + 8, 1, true);                   // nlink
+    dv.setUint32(p + 12, 0, true);                  // uid
+    dv.setUint32(p + 16, 0, true);                  // gid
+    dv.setUint32(p + 20, 0, true);                  // rdev
+    dv.setBigInt64(p + 24, BigInt(size), true);
+    dv.setInt32(p + 32, 4096, true);                // blksize
+    dv.setInt32(p + 36, Math.ceil(size / 512), true);   // blocks
+    for (const o of [40, 56, 72]) { dv.setBigInt64(p + o, 0n, true); dv.setUint32(p + o + 8, 0, true); }   // atime, mtime, ctime: not known
+    dv.setBigInt64(p + 88, BigInt(ino), true);
   }
 
   private statPath(path: string, buf: number): number {
@@ -246,14 +248,16 @@ export class HostFiles {
   /** copies into the iov list from `at` (or from the descriptor's position when at is null); returns the byte count or a negative errno */
   private readv(of: OpenFile, iov: number, iovcnt: number, at: number | null): number {
     const { u8, dv } = this.heap();
+    const iovBase = iov >>> 0;
     let pos = at ?? of.pos, total = 0;
     const f = of.file;
     for (let i = 0; i < iovcnt; i++) {
-      const ptr = dv.getUint32(iov + 8 * i, true), len = dv.getUint32(iov + 8 * i + 4, true);
+      const ptr = dv.getUint32(iovBase + 8 * i, true), len = dv.getUint32(iovBase + 8 * i + 4, true);
       if (len === 0) continue;
       const left = f.size - pos;
       if (left <= 0) break;
       const want = Math.min(len, left);
+      if (ptr > u8.length || want > u8.length - ptr) return total === 0 ? -EIO : total;
       let got: number;
       try {
         got = f.source.readInto(u8.subarray(ptr, ptr + want), f.offset + pos);
@@ -309,8 +313,8 @@ export class HostFiles {
         if (!of) return origRead ? origRead(fd, iov, iovcnt, pnum) : EBADF;
         this.touch();
         const n = this.readv(of, iov, iovcnt, null);
-        if (n < 0) { this.heap().dv.setUint32(pnum, 0, true); return -n; }
-        this.heap().dv.setUint32(pnum, n, true);
+        if (n < 0) { this.heap().dv.setUint32(pnum >>> 0, 0, true); return -n; }
+        this.heap().dv.setUint32(pnum >>> 0, n, true);
         return 0;
       },
       fd_pread: (fd: number, iov: number, iovcnt: number, offset: bigint, pnum: number) => {
@@ -319,8 +323,8 @@ export class HostFiles {
         if (offset < 0n) return EINVAL;
         this.touch();
         const n = this.readv(of, iov, iovcnt, Number(offset));
-        if (n < 0) { this.heap().dv.setUint32(pnum, 0, true); return -n; }
-        this.heap().dv.setUint32(pnum, n, true);
+        if (n < 0) { this.heap().dv.setUint32(pnum >>> 0, 0, true); return -n; }
+        this.heap().dv.setUint32(pnum >>> 0, n, true);
         return 0;
       },
       fd_seek: (fd: number, offset: bigint, whence: number, pnew: number) => {
@@ -333,7 +337,7 @@ export class HostFiles {
         const np = base + Number(offset);
         if (np < 0) return EINVAL;
         of.pos = np;
-        this.heap().dv.setBigInt64(pnew, BigInt(np), true);
+        this.heap().dv.setBigInt64(pnew >>> 0, BigInt(np), true);
         return 0;
       },
       fd_close: (fd: number) => {

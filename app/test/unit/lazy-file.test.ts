@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import { Worker } from 'node:worker_threads';
 import { describe, expect, it } from 'vitest';
-import { downloadLazy } from '../../src/bundle/lazy.ts';
+import { downloadLazy, downloadOneLazy, type LazyResult } from '../../src/bundle/lazy.ts';
 import type { LazyRef } from '../../src/bundle/manifest.ts';
 import { HostFiles, installHostFiles } from '../../src/engine/hostfiles.ts';
 import { LazyFileError, LazyFileFeed, LazyFileSource, makeLazyFileShared, type LazyFileShared } from '../../src/engine/lazy-file.ts';
@@ -46,6 +46,33 @@ describe('LazyFileSource: a host file whose bytes may arrive after the engine st
     expect(waits[0]?.[0]).toBe('x.dll');
     expect(waits[0]?.[1]).toBeGreaterThanOrEqual(30);
     await w.terminate();
+  });
+
+  it('fires onNeed once before blocking on an unready slot, and never fires on an already-ready slot', async () => {
+    const data = randomBytes(512);
+    const shared = makeLazyFileShared('de', 'resources/System/Languages/de.moe', data.length);
+    const needed: string[] = [];
+    let feeder: Worker | null = null;
+    const src = new LazyFileSource(shared, {
+      onNeed: (p) => {
+        needed.push(p);
+        void spawnFeeder(shared, new Uint8Array(data), 15).then((w) => { feeder = w; });
+      },
+    });
+    const out = new Uint8Array(data.length);
+    expect(src.readInto(out, 0)).toBe(data.length);
+    expect(needed).toEqual(['resources/System/Languages/de.moe']);
+    expect(Buffer.from(out).equals(data)).toBe(true);
+    // Second read on the now-ready slot must not fire onNeed again.
+    expect(src.readInto(out.subarray(0, 64), 0)).toBe(64);
+    expect(needed.length).toBe(1);
+    if (feeder) await (feeder as Worker).terminate();
+
+    const readyShared = makeLazyFileShared('ready', 'ready.bin', 16);
+    new LazyFileFeed(readyShared).deliver(new Uint8Array(16));
+    const readyNeeded: string[] = [];
+    expect(new LazyFileSource(readyShared, { onNeed: (p) => readyNeeded.push(p) }).readInto(new Uint8Array(16), 0)).toBe(16);
+    expect(readyNeeded).toEqual([]);
   });
 
   it('a download that failed makes the read throw by name (hostfiles answers it with EIO)', async () => {
@@ -150,6 +177,32 @@ describe('downloadLazy: the page side (verified like the start-up assets)', () =
     const [r] = await downloadLazy([{ ref: missing, feed: new LazyFileFeed(sm) }], { baseUrl: base });
     expect(r).toMatchObject({ ok: false });
     expect(r?.message).toContain('HTTP 404');
+  });
+
+  it('deduplicates on-demand downloadOneLazy fetches when downloadLazy runs afterward', async () => {
+    let hitsOne = 0, hitsTwo = 0;
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/a/one.dll') { hitsOne++; res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': body.length }); res.end(body); return; }
+      if (req.url === '/a/two.bin') { hitsTwo++; res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': other.length }); res.end(other); return; }
+      res.writeHead(404); res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const srvBase = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+    try {
+      const r1 = ref('one.dll', '/a/one.dll', body), r2 = ref('two.bin', '/a/two.bin', other);
+      const s1 = makeLazyFileShared(r1.name, r1.path, r1.size), s2 = makeLazyFileShared(r2.name, r2.path, r2.size);
+      const items = [{ ref: r1, feed: new LazyFileFeed(s1) }, { ref: r2, feed: new LazyFileFeed(s2) }];
+      const inFlight = new Map<string, Promise<LazyResult>>();
+      const onDemand = downloadOneLazy(items[1]!, { baseUrl: srvBase });
+      inFlight.set(r2.path, onDemand);
+      expect(await onDemand).toEqual({ name: 'two.bin', ok: true, message: null });
+      const results = await downloadLazy(items, { baseUrl: srvBase }, undefined, inFlight);
+      expect(results).toEqual([{ name: 'one.dll', ok: true, message: null }, { name: 'two.bin', ok: true, message: null }]);
+      expect(hitsOne).toBe(1);
+      expect(hitsTwo).toBe(1);
+    } finally {
+      srv.close();
+    }
   });
 
   it('closes the server', () => { server.close(); });

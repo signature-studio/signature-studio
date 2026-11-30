@@ -11,29 +11,29 @@
 - 製品の作業(ビルド・実行)はこの runner の中だけで行う。読むだけの手順は、その旨を書く。
 - 製品に新しい環境変数・#ifdef・URL パラメータ・ビルド変数を足さない(この task では何も足さない)。
 - Python は使わない。ベンダー名、Cloudflare のアカウント ID・ホスト名・ETag(32 桁の 16 進)、絶対パスを書かない。パスは repo の中の相対パスで書く。
-- commit は環境の git の設定のまま行う(git config・--author・GIT_AUTHOR_*・git -c を使わない)。commit に Claude の行を付けない。ブランチを作らない。push はしない(判定の段が push する)。
+- commit は環境の git の設定のまま行う(git config・--author・GIT_AUTHOR_*・git -c を使わない)。commit に Claude の行を付けない。ブランチを作らない。push はしない(判定ステップが push する)。
 - .git/config、opencode.jsonc、.opencode を読まない。git の内部命令(update-index・hash-object・update-ref・commit-tree・write-tree・bundle・for-each-ref を含む)を使わない。force は使わない。
-- Secrets と Variables は読まない。wrangler と cf の CLI は使わない。R2 の鍵はこの実行には無い。
+- Secrets と Variables は読まない。wrangler と cf の CLI は使わない。R2 のキーはこの実行には無い。
 - sleep、timeout、nohup、disown、末尾の & は使わない。
 - 一時ファイルは repo の中の .tmp-* に置き、終わったら消す。リポジトリの外(/tmp を含む)に書かない。
 
 ## 目的と根拠
-台帳 L-033 の (2): 「画面の描画処理が音声処理を圧迫している。Worker 分離は完了していないのか」。queue/plan.md の C-2 を参照。優先は P3(Song Mode で音が途切れない)。コードの読みでは、エンジン(wasm)・デスクトップの合成と提示・音声の書き込みが、同じ fl-engine の Worker で動く。音声の出力だけが AudioWorklet にある。この task は、スレッドの配置を読みと実測で確かめ、描画の所要が音声の書き込みと同じスレッドで走ることを数字にする。製品は変えない。
+指示一覧 L-033 の (2): 「画面の描画処理が音声処理を圧迫している。Worker 分離は完了していないのか」。queue/plan.md の C-2 を参照。優先は P3(Song Mode で音が途切れない)。コードの読みでは、エンジン(wasm)・デスクトップの合成と提示・音声の書き込みが、同じ fl-engine の Worker で動く。音声の出力だけが AudioWorklet にある。この task は、スレッドの配置を読みと実測で確かめ、描画の所要が音声の書き込みと同じスレッドで走ることを数字にする。製品は変えない。
 
 ## 読む物(実在を確認済み)
 - app/src/engine/client.ts(75 行: fl-engine の Worker を作る。86 行: 描画の canvas を OffscreenCanvas にして渡す)
 - app/src/engine/worker.ts(36〜39 行: 描画の canvas と提示。220〜232 行: エンジンの idle での描画。277 行: エンジンの run。338〜357 行: 描画の rAF の loop。381 行: deskTick)
-- app/src/engine/desk.ts(3 行: 描画の提示の注釈。80 行: compose の呼び出し)
+- app/src/engine/desk.ts(3 行: 描画の提示のコメント。80 行: compose の呼び出し)
 - app/src/audio/page-audio.ts(159 行: AudioWorkletNode の作成)
 - lift/runtime/fle_audio_transport.c(20 行: fle_js_init、54 行: fle_js_publish、108 行: fle_js_wait の実時間の待ち)
 - lift/runtime/fle_thread.h(1〜6 行: ゲストのスレッドは、1 つのホストのスレッドで協調して動く)
-- app/src/engine/chunk-io-worker.ts(先頭の注釈: 別の Worker は I/O の専用)
+- app/src/engine/chunk-io-worker.ts(先頭のコメント: 別の Worker は I/O の専用)
 - app/src/engine/protocol.ts(66 行付近: 描画の統計 desk)と app/src/main.ts(558 行付近: 統計を window.__app.deskStats に入れる)
 - tools/boot-check/boot-bundle.mjs と tools/boot-check/cdp.mjs(起動と CDP の使い方)
 
 ## 先頭の注意(入力)
 - P3 の所定のプロジェクトは runner に無い(依頼者の個人のファイル。tools/verify-kit/tools/scn-p3-mixmove-300.json が開くもの)。したがって、Song Mode の音の途切れ(AudioWorklet の underrun)は、この task では測れない。測れない項目は「未確認」と書く。別のプロジェクトで代用して P3 の数字とみなさない。
-- 実測には engine の bundle が要る。ビルドの段が失敗したら、ここで止め、「実エンジン: 実行なし(ビルドの段: <段の名前>、終了コード <n>)」と報告する。
+- 実測には engine の bundle が要る。ビルドステップが失敗したら、ここで止め、「実エンジン: 実行なし(ビルドステップ: <段の名前>、終了コード <n>)」と報告する。
 
 ## やること
 1. 版と抽出物を確かめる。`grep '^EMSDK_VERSION=' ci/versions.env` の結果と、`find lift/out-app/host -type f | wc -l` の件数を書く。

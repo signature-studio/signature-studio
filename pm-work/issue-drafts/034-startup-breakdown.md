@@ -31,7 +31,7 @@ project: signature-studio/3
 
 ## やること
 
-1. 段の時刻を取る道具 `tools/startup-breakdown/measure.mjs` を作る。段の時刻は、ページの印(stamp)と resource timing から取る。stdout に JSON の 3 行(1 行が 1 回の起動): `{"state","standIn","error","navToIdleMs","timelineIdle","phases":{"fetchWasm","compileWasm","fetchPacks","instantiate","idle"}}`(各段は ms。取れない段は null)。
+1. 段の時刻を取るツール `tools/startup-breakdown/measure.mjs` を作る。段の時刻は、ページの印(stamp)と resource timing から取る。stdout に JSON の 3 行(1 行が 1 回の起動): `{"state","standIn","error","navToIdleMs","timelineIdle","phases":{"fetchWasm","compileWasm","fetchPacks","instantiate","idle"}}`(各段は ms。取れない段は null)。
 2. 3 回の起動で、段の時刻を取る。中央値を出す。
 3. P1 の始まりと終わりを、この Issue の報告で確定する(案: 始まりは navigate、終わりは engine-idle の最初の印)。確定の理由を書く。
 4. 旧の 3 つの測り方の値と、この Issue の値の対応を、表で書く。

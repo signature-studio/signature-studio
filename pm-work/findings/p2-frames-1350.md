@@ -1,6 +1,6 @@
 実エンジン: `npm run build --prefix app`・`cargo build --release --locked`・`fe-build engine`・`fe-build bundle` で fl-Oz を作り(受け入れコマンドの全段が終了コード 0。最後の判定 ACCEPT_EXIT=0)、boot-bundle で engine-idle・standIn false・error null を確認し、`tools/p2-frames/measure.mjs` を DPR 1・1.7647 × 負荷 a・b × n=3 の 12 回実行して、下の JSON の行(付録)を観測した。
 
-# P2 の道具の作り直し(#1350)
+# P2 のツールの作り直し(#1350)
 
 測定の値は、すべて runner の値。この機械とは別枠。nproc = 4。loadavg(1 分値)は各 run の終わりで 4.15〜6.07。Chrome 157.0.8103.78。
 
@@ -8,12 +8,12 @@
 
 | 項目 | 値 | 判定 |
 |---|---|---|
-| 道具の受け入れ(12 回の error・valid・数値の有無) | 12 回すべて error null、valid true、数値あり(付録) | 受理 |
-| 120 fps | この Issue では判定しない(#1351)。ここでは画面の 120 fps は測れていない。runner の表示は headless の既定の上限(動く canvas の試験で約 61 枚/秒。推定: 60 Hz の上限) | 未確認 |
+| ツールの受け入れ(12 回の error・valid・数値の有無) | 12 回すべて error null、valid true、数値あり(付録) | 受理 |
+| 120 fps | この Issue では判定しない(#1351)。ここでは画面の 120 fps は測れていない。runner の表示は headless の既定の上限(動く canvas のテストで約 61 枚/秒。推定: 60 Hz の上限) | 未確認 |
 | 入力から画面の p95 が 17 ms 以下 | この Issue では判定しない(#1351) | (判定の対象外) |
 | 予算の比(`budgetRatioP95`) | この Issue では判定しない(#1351)。値は表 A | (判定の対象外) |
 
-## 1. 変更の前の道具(#1307)の各項目が何を数えていたか
+## 1. 変更の前のツール(#1307)の各項目が何を数えていたか
 
 HEAD(463aab46)の `tools/p2-frames/measure.mjs` をコードで確かめた。
 
@@ -23,43 +23,43 @@ HEAD(463aab46)の `tools/p2-frames/measure.mjs` をコードで確かめた。
 | `rafIntervalP95Ms` | rAF のコールバックの間隔の p95 | 表示の間隔ではない |
 | `inputLatencyP95Ms` | `perf.snapshot().input.eventToRaf` の p95(直近 20 件) | rAF の連鎖が主スレッドを使い続ける負荷の下で測った。engine の応答と負荷を分けられない |
 | `presentsPerS` | `deskStats.presents` の差 ÷ 時間 | 提示の記録だが、入力(File メニューのクリックと Escape)の頻度に従う。描画の能力ではない |
-| 入力と窓 | File メニューのクリックと Escape の繰り返し。窓 1920×1080・DPR 1 | 1000 Hz の入力ではない。部屋は 1836×1056 CSS px ではない |
+| 入力とウィンドウ | File メニューのクリックと Escape の繰り返し。ウィンドウ 1920×1080・DPR 1 | 1000 Hz の入力ではない。ビューポートは 1836×1056 CSS px ではない |
 
 ## 2. 枚数を数える方式: 選んだ物と、試して使えなかった物
 
 - (a) `HeadlessExperimental.beginFrame`(`--enable-begin-frame-control` あり・なし): **使えなかった**。Chrome 157 の `--headless=new` に `HeadlessExperimental` のドメインが無い(`'HeadlessExperimental.enable' wasn't found`)。page の対象と、ブラウザの対象の両方で確かめた。
-- (b) `Tracing`(カテゴリ `viz`、`Display::DrawAndSwap` を数える): **採用**(`presentedPerSec`)。コンポジタが画面に描いた枚数の記録。試験: 待機中の製品の page で 3 秒に 19 件(約 6 枚/秒)、動く canvas の試験(カテゴリを広げた版)で 3 秒に 182 件(約 61 枚/秒)。変化の無い枚数は出ない。ただし、page 自身の UI の再描画も入る(下の (c) との差)。
+- (b) `Tracing`(カテゴリ `viz`、`Display::DrawAndSwap` を数える): **採用**(`presentedPerSec`)。コンポジタが画面に描いた枚数の記録。テスト: 待機中の製品の page で 3 秒に 19 件(約 6 枚/秒)、動く canvas のテスト(カテゴリを広げた版)で 3 秒に 182 件(約 61 枚/秒)。変化の無い枚数は出ない。ただし、page 自身の UI の再描画も入る(下の (c) との差)。
 - (c) engine の提示の記録(`window.__app.deskStats.presents`): **採用(照合用。notes に書く)**。engine が描いた提示。page の UI の再描画は入らない。
-- 採用しなかった物: rAF の回数(#1307 の方式。提示ではない)。表示の上限を外す起動の引数(`--disable-frame-rate-limit`・`--run-all-compositor-stages-before-draw`)。上限を外すと、提示の数は表示ではなく CPU の能力で決まり、rAF の連鎖が主スレッドを使う(#1307 の欠陥の 2 つめ)。この道具は、どちらも使わない。製品に新しい旗・環境変数・URL パラメータを足していない。
+- 採用しなかった物: rAF の回数(#1307 の方式。提示ではない)。表示の上限を外す起動の引数(`--disable-frame-rate-limit`・`--run-all-compositor-stages-before-draw`)。上限を外すと、提示の数は表示ではなく CPU の能力で決まり、rAF の連鎖が主スレッドを使う(#1307 の欠陥の 2 つめ)。このツールは、どちらも使わない。製品に新しいフラグ・環境変数・URL パラメータを足していない。
 
-## 3. 新しい道具の項目(何を数えるか)
+## 3. 新しいツールの項目(何を数えるか)
 
 | 出力 | 数えるもの | 取り方 |
 |---|---|---|
-| `presentedPerSec` | 窓の中の `Display::DrawAndSwap` の件数 ÷ トレースの秒数 | 画面に描かれた枚数(提示の記録) |
+| `presentedPerSec` | ウィンドウの中の `Display::DrawAndSwap` の件数 ÷ トレースの秒数 | 画面に描かれた枚数(提示の記録) |
 | `cpuPerPresentMsP50`・`P95` | 1 秒ごとの renderer プロセスの CPU 時間の増分 ÷ その秒の engine の提示回数。提示が 1 回以上の秒(30 秒の内)の p50・p95 | `SystemInfo.getProcessInfo` の `cpuTime`。主スレッド・Worker(engine と render)・コンポジタを含む。GPU プロセスは含まない |
 | `budgetRatioP95` | `cpuPerPresentMsP95` ÷ 8.333(120 fps の予算) | 代理の指標(下の 4) |
-| `inputToPresentMsP50`・`P95` | 窓の中に engine へ送った入力のうち、提示が答えた物について、DOM イベントの `timeStamp` から、答えた提示(render Worker が描いた時刻)まで | `window.__app.latency.records` の `answers` |
-| `inputRateOk` | page(`document`、capture)が受けた `pointermove` の件数(`getCoalescedEvents` の数の和)が、窓の 30 秒の各 1 秒で 1000 以上 | 送りは CDP の `Input.dispatchMouseEvent`(`mouseMoved`)を、時計に合わせて 1200 Hz |
+| `inputToPresentMsP50`・`P95` | ウィンドウの中に engine へ送った入力のうち、提示が答えた物について、DOM イベントの `timeStamp` から、答えた提示(render Worker が描いた時刻)まで | `window.__app.latency.records` の `answers` |
+| `inputRateOk` | page(`document`、capture)が受けた `pointermove` の件数(`getCoalescedEvents` の数の和)が、ウィンドウの 30 秒の各 1 秒で 1000 以上 | 送りは CDP の `Input.dispatchMouseEvent`(`mouseMoved`)を、時計に合わせて 1200 Hz |
 | `valid` | `presentedPerSec` の枚数(トレース)・提示 1 件以上・`inputRateOk`・数値の全部が揃う | |
 | `notes` | 方式と照合(engine の提示数)・CPU の内訳(スレッド名別)・GPU プロセス・入力の届いた数・page の eventToRaf・engine の累計の compose と put | |
 
-測定の条件: 部屋(`#stage`)は 1836×1056 CSS px(窓 2176×1092 で合う。guest 画面は、DPR 1 で 1836×1056、DPR 1.7647 で 3239×1863。3239 は製品の `chooseGuestScreen` が床で丸めた値)。スタートは Default のプロジェクト。Welcome の窓は既存の操作(X)で閉じる。負荷 a は Playlist の上を 1200 Hz のポインタが楕円を回り、ホイールで 50 ms ごとに 1 目盛りスクロールし、2 秒ごとに Ctrl を押したまま 3 目盛り送る(ズームの効きは画面で確かめていない)。負荷 b は、page の音声の状態行(`#audio-status`)を押して音声を始め、Space で再生し、guest の上部バーのメトロノーム(guest 画素 (750, 19))を押す。メトロノームを押すと既定のプロジェクトが鳴り(非無音の数 `nonSilentQuanta` が 44→682 と増えた)、Mixer のメーターが動く。押さないと無音のまま(`nonSilentQuanta` は 0)。負荷 b のポインタは Mixer の上を回る。
+測定の条件: ビューポート(`#stage`)は 1836×1056 CSS px(ウィンドウ 2176×1092 で合う。guest 画面は、DPR 1 で 1836×1056、DPR 1.7647 で 3239×1863。3239 は製品の `chooseGuestScreen` が床で丸めた値)。スタートは Default のプロジェクト。Welcome のウィンドウは既存の操作(X)で閉じる。負荷 a は Playlist の上を 1200 Hz のポインタが楕円を回り、ホイールで 50 ms ごとに 1 目盛りスクロールし、2 秒ごとに Ctrl を押したまま 3 目盛り送る(ズームの効きは画面で確かめていない)。負荷 b は、page の音声の状態行(`#audio-status`)を押して音声を始め、Space で再生し、guest の上部バーのメトロノーム(guest 画素 (750, 19))を押す。メトロノームを押すと既定のプロジェクトが鳴り(非無音の数 `nonSilentQuanta` が 44→682 と増えた)、Mixer のメーターが動く。押さないと無音のまま(`nonSilentQuanta` は 0)。負荷 b のポインタは Mixer の上を回る。
 
 ## 4. 代理の指標の意味と限界
 
 - `cpuPerPresentMs` は、renderer プロセスの CPU 時間を、その秒の engine の提示で割った値。実機の 120 fps の予算(8.33 ms)に対する比(`budgetRatioP95`)として使う。
 - 含むもの: 主スレッド(入力の処理、desk の受け取り、page の UI)、engine の Worker(guest の周と入力の処理)、render Worker(compose と put)、コンポジタ。含まないもの: GPU プロセス(別プロセス。notes に別記)、ブラウザプロセス(入力の経路とトレース)。
 - 限界(推定を含む):
-  - 実機には GPU がある。put(テクスチャの転送)は GPU 側で軽くなり、compose の一部も GPU 側になる。runner では WebGL2 がソフトウェア描画になる(推定: SwiftShader)。GPU プロセスは窓の間に約 57〜60 秒(約 2 コア分)を使った。この CPU は cpuPerPresentMs に入らないが、4 コアの取り合いで engine の速さに影響しうる(推定)。
+  - 実機には GPU がある。put(テクスチャの転送)は GPU 側で軽くなり、compose の一部も GPU 側になる。runner では WebGL2 がソフトウェア描画になる(推定: SwiftShader)。GPU プロセスはウィンドウの間に約 57〜60 秒(約 2 コア分)を使った。この CPU は cpuPerPresentMs に入らないが、4 コアの取り合いで engine の速さに影響しうる(推定)。
   - CPU は wall 時間ではなく CPU 時間(cpuTime は 10 ms 単位。/proc のスレッドの時間も 1/100 秒の単位)。
   - 提示数は page の `deskStats` から読む(100 ms ごとに更新)ので、1 秒ごとの比には読みの誤差が ±10% 程度ありうる(推定)。p50・p95 は 30 個の 1 秒の値の分布。
   - スレッドの内訳は名前で分けた。`chrome` を主スレッドと見た(推定)。DedicatedWorker は engine と render Worker の合計で、分けられない。
-- 入力の定義: 答えた提示は、入力が画面の変化を起こした物だけ。窓の中に engine へ送った入力は 14,365〜15,558 件で、答えた物は 599〜2,930 件(表 B)。画面を変えない入力(ポインタの移動だけ)には答えが無い。
+- 入力の定義: 答えた提示は、入力が画面の変化を起こした物だけ。ウィンドウの中に engine へ送った入力は 14,365〜15,558 件で、答えた物は 599〜2,930 件(表 B)。画面を変えない入力(ポインタの移動だけ)には答えが無い。
 
 ## 5. 結果(DPR 1・1.7647 × 負荷 a・b、n=3。全 12 回が valid)
 
-表 A(道具の出力の値。窓 30 秒)
+表 A(ツールの出力の値。ウィンドウ 30 秒)
 
 | DPR | 負荷 | n | presentedPerSec | cpuPerPresentMsP50 | cpuPerPresentMsP95 | budgetRatioP95 | inputToPresentMsP50 | inputToPresentMsP95 | valid |
 |---|---|---|---|---|---|---|---|---|---|
@@ -107,14 +107,14 @@ CPU の内訳(各 run の範囲。スレッド名別の 1 提示あたり。note
 ## 6. #1308 の値との差(同じ定義の物だけ)
 
 - `rafFps` 10886.28・120 fps: 定義が違う(rAF の回数 → 提示の記録)。比べない。#1308 の 120 fps は未確認のまま。
-- `inputLatencyP95Ms` 176.225(#1308): page の `eventToRaf` の p95(直近 20 件)。今の値は同じ定義の page の `eventToRaf` の p95(表 B の最後の列。DPR 1: 62〜104 ms、DPR 1.7647: 223〜506 ms)。定義は同じだが、負荷(rAF の連鎖なし。1200 Hz のポインタと Playlist・Mixer の操作)、表示の上限(外していない)、窓(#1308 は 1920×1080・DPR 1)が違う。差の原因は分けられない(推定)。
-- 提示 1 回あたりの compose・put(#1308 の表 1。累計 ÷ 提示): 定義は同じ(`deskStats` の累計 ÷ 提示)。今の値は DPR 1 で compose 1.04〜1.25 ms・put 0.34〜0.46 ms、DPR 1.7647 で compose 1.32〜2.45 ms・put 1.27〜1.81 ms。#1308 の拡大率 2(4.57 Mpx・部屋 1240×921)は compose 4.946 ms・put 5.043 ms。比べられない: 描画の経路が違う(今の runner は WebGL2 の経路で、put は転送だけ・draw は含まない。#1308 の時点の経路は確かめていない)、部屋の大きさも違う。
+- `inputLatencyP95Ms` 176.225(#1308): page の `eventToRaf` の p95(直近 20 件)。今の値は同じ定義の page の `eventToRaf` の p95(表 B の最後の列。DPR 1: 62〜104 ms、DPR 1.7647: 223〜506 ms)。定義は同じだが、負荷(rAF の連鎖なし。1200 Hz のポインタと Playlist・Mixer の操作)、表示の上限(外していない)、ウィンドウ(#1308 は 1920×1080・DPR 1)が違う。差の原因は分けられない(推定)。
+- 提示 1 回あたりの compose・put(#1308 の表 1。累計 ÷ 提示): 定義は同じ(`deskStats` の累計 ÷ 提示)。今の値は DPR 1 で compose 1.04〜1.25 ms・put 0.34〜0.46 ms、DPR 1.7647 で compose 1.32〜2.45 ms・put 1.27〜1.81 ms。#1308 の拡大率 2(4.57 Mpx・ビューポート 1240×921)は compose 4.946 ms・put 5.043 ms。比べられない: 描画の経路が違う(今の runner は WebGL2 の経路で、put は転送だけ・draw は含まない。#1308 の時点の経路は確かめていない)、ビューポートの大きさも違う。
 - `presentsPerS` 4.27(#1308): 入力の操作に従う値で、今の表 B の engine の提示(DPR 1: 415〜438 回/30 秒 ≈ 14/秒、DPR 1.7647: 133〜144 回/30 秒 ≈ 4.5/秒)とは入力の操作が違うため比べない。
 
 ## 7. 入力の届き方(#1349 に効く所)
 
 - ポインタは 1200 Hz で送り、ページの `pointermove` は 1186〜1200 件/秒で届いた(各 1 秒の最小〜中央値。30 秒の全てが 1000 以上)。
-- ページが受けた件数は 30 秒で約 36,000。engine へ送られた入力は 14,365〜15,558 件(約 480〜520 件/秒)。受けた件数の約 2.4 件に 1 件が engine へ入っている(推定: ブラウザが移動を 1 回の呼び出しにまとめて届けたと見る。呼び出しの数は測っていない)。製品の tracker は、呼び出しごとに 1 件の入力を送る。このため、1000 Hz のポインタでも、engine が受け取る入力は約半分になりうる(推定)。#1349 の 1000 Hz の道具は、この点を考慮する必要がある。
+- ページが受けた件数は 30 秒で約 36,000。engine へ送られた入力は 14,365〜15,558 件(約 480〜520 件/秒)。受けた件数の約 2.4 件に 1 件が engine へ入っている(推定: ブラウザが移動を 1 回の呼び出しにまとめて届けたと見る。呼び出しの数は測っていない)。製品の tracker は、呼び出しごとに 1 件の入力を送る。このため、1000 Hz のポインタでも、engine が受け取る入力は約半分になりうる(推定)。#1349 の 1000 Hz のツールは、この点を考慮する必要がある。
 
 ## 8. 未確認・制限
 
@@ -127,11 +127,11 @@ CPU の内訳(各 run の範囲。スレッド名別の 1 提示あたり。note
 
 ## 9. 変えたパス
 
-- `tools/p2-frames/measure.mjs`(書き直し。道具の入口は同じ。引数 `--dpr`・`--load` の既定は 1.7647・a)。
+- `tools/p2-frames/measure.mjs`(書き直し。ツールの入口は同じ。引数 `--dpr`・`--load` の既定は 1.7647・a)。
 - `pm-work/findings/p2-frames-1350.md`(この報告)。
 - `app/`・`lift/`・`ci/` は変えていない(main の `deploy.yml` は動かない)。製品の既定の動作は変えていない。
 
-## 付録: 道具の出力(そのまま。12 回)
+## 付録: ツールの出力(そのまま。12 回)
 
 ```
 {"error":null,"dpr":1,"load":"a","presentedPerSec":17.41,"cpuPerPresentMsP50":77.143,"cpuPerPresentMsP95":165,"budgetRatioP95":19.8,"inputToPresentMsP50":64.565,"inputToPresentMsP95":182.685,"inputRateOk":true,"valid":true,"notes":"the frames counted are Display::DrawAndSwap of the trace category viz in the 30.05 s window: 523 (17.41/s). Cross-check, the engine's own presents: 419 (13.96/s). The display's rate limit of headless Chrome is in force (no frame-rate flag): above that rate nothing can be counted; the 120 fps verdict is not made here (not measured on a display). cpuPerPresentMs: renderer process CPU (cpuTime of SystemInfo.getProcessInfo) in each of 30 seconds over that second's engine presents; 30 seconds had a present; mean 80.883 ms per present over the window (33890 ms / 419). GPU process CPU in the window: 57490 ms (137.208 ms per present; not in cpuPerPresentMs). renderer threads by name over the window (the sum is the renderer's CPU above): DedicatedWorker 26060 ms (62.20 ms per present), chrome 3780 ms (9.02 ms per present), Compositor 2210 ms (5.27 ms per present), ThreadPoolForeg 1310 ms (3.13 ms per present), Realtime AudioW 260 ms (0.62 ms per present), Chrome_ChildIOT 150 ms (0.36 ms per present). the audio output's non-silent quanta: 0 -> 0 in the window (silent: no meter moved). the pointer was sent at 1200/s nominal on an ellipse, 2 turns a second: 36009 sent. The page received (pointermove, getCoalescedEvents) 36004 in the window: per second minimum 1191, median 1200; inputRateOk true (every one of the 30 seconds at 1000 or more). Inputs the page sent to the engine in the window 15098; answered by a present 2636; dropped by the engine 175; latency from the DOM event timeStamp to the present that answered it. load a: the wheel scrolls the Playlist (one notch every 50 ms, 419 notches sent with the zoom bursts), 14 Control+wheel bursts (zoom; whether the picture zoomed is not checked). room (stage) 1836x1056 CSS px at device pixel ratio 1 (the desktop box 1836.0x1056.0); guest screen 1836x1056 device px. Start: the Default project. Chrome Chrome/157.0.8103.78. the page's own input number (decision 0202, eventToRaf: DOM event timeStamp to the next animation frame after the present) over its last 20 answered inputs at the end: p50 17.665 ms, p95 88.64 ms. The engine's cumulative compose 1.147 ms and put 0.448 ms per present (deskStats totals over 434 presents since the engine started, the #1308 table's definition). nproc 4, loadavg 5.62 4.75 3.80 (at the end of the run)."}

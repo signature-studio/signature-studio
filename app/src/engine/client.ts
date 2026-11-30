@@ -48,6 +48,8 @@ export interface ClientEvents {
   clipboardRead?(id: number): void;
   /** #1406: a question about the formats asks whether the operating system's clipboard holds text; answer with EngineClient.clipboardProbeAnswer(id, has) */
   clipboardProbe?(id: number): void;
+  /** on-demand request from the engine Worker for a lazy file whose bytes have not been delivered yet */
+  lazyNeed?(path: string): void;
 }
 
 export class EngineClient {
@@ -177,13 +179,13 @@ export class EngineClient {
     this.worker?.postMessage({ cmd: 'input', seq, tPage, ev } satisfies ToWorker);
   }
   /**
-   * Issue #1397: the Worker is woken once per animation frame that has input, not once per event (a notify on the ring costs the page about as much as a message did): the records of the frame are taken in one pass
+   * Wake the idle engine Worker once per DOM event batch via microtask (coalesces burst pointermove events without adding up to 16.7 ms rAF wait).
    */
   private wakeOnFrame(): void {
     if (this.wakePending || !this.ring) return;
     this.wakePending = true;
     const ring = this.ring;
-    requestAnimationFrame(() => { this.wakePending = false; this.ringStats.wakes += ring.notify(); });
+    queueMicrotask(() => { this.wakePending = false; this.ringStats.wakes += ring.notify(); });
   }
   /**
    * The engine runs synchronously inside its wasm stack, so a running engine cannot be asked to stop: if it is idle (waiting for input) the session is ended,
@@ -250,6 +252,7 @@ export class EngineClient {
       case 'clipboard-write': this.events.clipboardWrite?.(m.text); break;
       case 'clipboard-read': this.events.clipboardRead?.(m.id); break;
       case 'clipboard-probe': this.events.clipboardProbe?.(m.id); break;
+      case 'lazy-need': this.events.lazyNeed?.(m.path); break;
     }
   }
 }

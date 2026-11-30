@@ -1,6 +1,6 @@
 ---
 draft: "155"
-title: "ビーコンに、実機の提示の頻度(直近 10 秒の fps)と、入力から提示までの遅延(p50・p95)を足し、読み手(summary.mjs)の表に出す"
+title: "ビーコンに、実機の提示の頻度(直近 10 秒の fps)と、入力から提示までの遅延(p50・p95)を足し、読み込み側(summary.mjs)の表に出す"
 type: Task
 milestone: "M2 HiDPI と P2 の測定(P2)"
 parent: "005"
@@ -13,7 +13,7 @@ project: signature-studio/3
 
 ## 目的
 
-P2(画面の描画を 120 fps に収める)の最終の判定は、依頼者の実機で行う。runner には GPU が無く、絶対値は実機と違うため、runner の受け入れでは判定できない。実機の利用者のブラウザが送るビーコンに、提示の頻度と、入力から提示までの遅延を残し、読み手の表で見られるようにする。
+P2(画面の描画を 120 fps に収める)の最終の判定は、依頼者の実機で行う。runner には GPU が無く、絶対値は実機と違うため、runner の受け入れでは判定できない。実機の利用者のブラウザが送るビーコンに、提示の頻度と、入力から提示までの遅延を残し、読み込み側の表で見られるようにする。
 
 ## 背景
 
@@ -27,7 +27,7 @@ P2(画面の描画を 120 fps に収める)の最終の判定は、依頼者の�
 
 ## 読む物
 
-- `app/src/perf/beacon.ts`(`DeskBeacon`・`deskBeacon`・`engineRunBeacon`(10 秒の窓の作り方の例)・`BeaconInput`)
+- `app/src/perf/beacon.ts`(`DeskBeacon`・`deskBeacon`・`engineRunBeacon`(10 秒の計測区間の作り方の例)・`BeaconInput`)
 - `app/src/perf/display.ts`(`RECENT_MS`・`raf.recent10s`)、`app/src/perf/stats.ts`(`RECENT_WINDOW_MS`・`eventToRaf` の作り方)
 - `app/shared/perf.ts`(`beaconProblems`: 項目の検査。版 3 の互換)
 - `app/src/engine/render-worker.ts`・`app/src/engine/protocol.ts`(`desk` の統計の報告)
@@ -37,7 +37,7 @@ P2(画面の描画を 120 fps に収める)の最終の判定は、依頼者の�
 ## やること
 
 1. ページが、描画の統計(`desk` の累計)の時刻付きの履歴を、直近 10 秒の分だけ持つ(上限付き)。記録の `desk` に `recent10s: { seconds, presents, presentsPerSec }` を足す。`presentsPerSec` は、直近 10 秒の提示の回数を、実際の秒数で割った値。
-2. 記録の `input` に、直近の窓の `inputToPresentMsP50` と `inputToPresentMsP95` を足す。`eventToRaf` の既存の値を、読みやすい項目として出す(新しい計算を二重に持たない)。
+2. 記録の `input` に、直近のウィンドウの `inputToPresentMsP50` と `inputToPresentMsP95` を足す。`eventToRaf` の既存の値を、読みやすい項目として出す(新しい計算を二重に持たない)。
 3. 記録に `rafIntervalMsP95` を足す(`display.raf.recent10s.p95Ms` と同じ値。二重の計算はしない)。
 4. 版は上げない(項目は任意。古い記録は読める)。`beaconProblems` に、足した項目の型と範囲の検査を足す。
 5. `summary.mjs` の表(「版ごと: DPR・DPI・画面・起動・途切れ・入力・engine の状態」)に、「提示 fps 中央値(直近 10 秒)」「入力 p50 中央値」「入力 p95 中央値」「rAF 間隔 p95 中央値」の列を足し、記録数を出す。個人を特定する値(セッション・アドレス・パス・名前)は出さない(既存の規則)。
@@ -51,7 +51,7 @@ npm test --prefix app && node tools/perf-beacons/summary.mjs tools/perf-beacons/
 ```
 
 判定の基準:
-- 受け入れの 1 行が通る(単体試験・fixture の表に `PerfFpsFixture` が出る・`guard/scan.sh` が 0 件・ビルド・起動確認・流れ A〜D)。
+- 受け入れの 1 行が通る(単体テスト・fixture の表に `PerfFpsFixture` が出る・`guard/scan.sh` が 0 件・ビルド・起動確認・流れ A〜D)。
 - 流れ A〜D の各行: `error` が null、`state` が engine-idle、`standIn` が false、`trapped` が false、`hostErrors` が 0、`opened` が true。流れ B と D は `welcomeClosed` が true。
 - 各行の `elapsedMs` が 12,500 以下、`preBootBytes` が 314,368,711 以下。
 

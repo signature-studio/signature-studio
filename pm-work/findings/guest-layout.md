@@ -9,7 +9,7 @@
 ## 1. 結論
 
 - 採った配置: `GLOBAL_BASE` = 0x3AFD0000(= 0xC1D0000 + 750 MiB)、`INITIAL_MEMORY` = 0x52FD0000(= `GLOBAL_BASE` + 384 MiB。現行と同じ余裕)、`MAXIMUM_MEMORY` = 2 GiB(変えず)。`app/src/perf/stats.ts` の `WASM_MEMORY_LIMIT_BYTES` は既に 2048 × 1024 × 1024 で、`MAXIMUM_MEMORY` と同じなので変えていない。
-- 160 本(と Balance)の像は、`SizeOfImage` を 64 KiB に切り上げた和が 752,025,600 B(Balance 3,866,624 B を含む。160 本だけなら 748,158,976 B)。0xC1D0000 から並べると、末尾は 0x38F00000(955,252,736 B)で、`GLOBAL_BASE` まで 34,406,400 B(32.8 MiB)の余りがある。
+- 160 本(と Balance)のイメージは、`SizeOfImage` を 64 KiB に切り上げた和が 752,025,600 B(Balance 3,866,624 B を含む。160 本だけなら 748,158,976 B)。0xC1D0000 から並べると、末尾は 0x38F00000(955,252,736 B)で、`GLOBAL_BASE` まで 34,406,400 B(32.8 MiB)の余りがある。
 - RSS(判定の値)は、新旧で差が無い(中央値の差 +8.3 MB。基準は +150 MB 以内)。
 - ただし、ヒープの余りは減った(下の 4)。
 
@@ -26,26 +26,26 @@
 - 全 6 回の run: state engine-idle、standIn false、error null、`reads` に Balance の wasm が `requested: true` で在る。
 - boot-check(採る配置、1 回): elapsedMs 9230、engine-idle、standIn false、error null。
 - welcome-flow(採る配置): 流れ A〜D の elapsedMs は 8760 / 8788 / 8846 / 8772、`preBootBytes` は全て 311,124,239(上限 314,368,711 以内)。
-- 注: この bundle の engine は、`lift/plugins/` の 1 本(Balance)と既存の像を載せる。第 2 波の 160 本はまだ engine に入っていない(#1370 以降で足す)。したがって、この測定は「配置の変更だけ」の影響を見ている。160 本の像のバイトは読まれていない。
+- 注: この bundle の engine は、`lift/plugins/` の 1 本(Balance)と既存のイメージを載せる。第 2 波の 160 本はまだ engine に入っていない(#1370 以降で足す)。したがって、この測定は「配置の変更だけ」の影響を見ている。160 本のイメージのバイトは読まれていない。
 
 ## 3. 採った配置と理由
 
-- PM の決定 2 に従った。像の領域は 0xC1D0000 から始め、160 本の `SizeOfImage` の和(748,158,976 B)に 5% の余裕を足して 750 MiB。`GLOBAL_BASE` は領域の末尾(0x3AFD0000 = 989,659,136)。
+- PM の決定 2 に従った。イメージ領域は 0xC1D0000 から始め、160 本の `SizeOfImage` の和(748,158,976 B)に 5% の余裕を足して 750 MiB。`GLOBAL_BASE` は領域の末尾(0x3AFD0000 = 989,659,136)。
 - `INITIAL_MEMORY` は、`GLOBAL_BASE` の上のヒープに現行と同じ 384 MiB の余裕を取った(0x52FD0000 = 1,392,312,320)。
-- 検査: `fe-build` の `assign_bases` は、像の末尾が `GLOBAL_BASE` を超えると止まる(既存)。`plugins::tests::the_second_wave_is_160_dlls_and_fits_the_image_area` で、161 本(Balance と 160 本)が 0xC1D0000 から 64 KiB 単位で、互いに重ならず、`GLOBAL_BASE` の下に入ることを確かめた。SizeOfImage は `inputs/plugin-image-sizes.tsv`(SHA-256 で一致させた 171 本。`tools/plugin-layout/image-sizes.mjs` で作った)から読む。VFX の 11 本は抽出していないので、表に無い(計画の 160 本には要らない)。
+- 検査: `fe-build` の `assign_bases` は、イメージの末尾が `GLOBAL_BASE` を超えると止まる(既存)。`plugins::tests::the_second_wave_is_160_dlls_and_fits_the_image_area` で、161 本(Balance と 160 本)が 0xC1D0000 から 64 KiB 単位で、互いに重ならず、`GLOBAL_BASE` の下に入ることを確かめた。SizeOfImage は `inputs/plugin-image-sizes.tsv`(SHA-256 で一致させた 171 本。`tools/plugin-layout/image-sizes.mjs` で作った)から読む。VFX の 11 本は抽出していないので、表に無い(計画の 160 本には要らない)。
 
 ## 4. ヒープの余りが減った(PM の判断が要る)
 
 - 実測: 採る配置の `engineMemoryBytes` − `GLOBAL_BASE` = 789,250,048 B(752.5 MiB)。現行は 806,027,264 B(768.7 MiB)。ヒープの使用量はほぼ同じ。
 - しかし、`MAXIMUM_MEMORY`(2 GiB = 2,147,483,648 B)までの余りは、現行 1,073,020,928 B(1.0 GiB)から、採る配置 368,574,464 B(0.34 GiB)に減った。ヒープの上限は、2 GiB − `GLOBAL_BASE`(0.92 GiB)= 約 1.16 GB になる。
-- 2 GiB は PM の決定どおり変えていない。余りの扱い(上限を上げるか、像の置き方を変えるか)は PM が決める。
+- 2 GiB は PM の決定どおり変えていない。余りの扱い(上限を上げるか、イメージの置き方を変えるか)は PM が決める。
 
 ## 5. 表の上限(192)
 
 - `lift/runtime/fle_realmod.c`: `RM_MAX` 16 → 192(エラーの文言も 192)。
 - `lift/runtime/fle_cursor.c`: `SHARED_MODULE_REALMODS` 16 → 192。ハンドルの式は index 191 でも 1 MiB の領域の内(`fle_loadimage.h`)。
 - `lift/harness/two/main_two.c`: `MAIN_REAL_MAX` 32 → 192。
-- 生成の段は、`LIMITS`(この 3 つの値)の最小を超えると止まる(既存)。
+- 生成ステップは、`LIMITS`(この 3 つの値)の最小を超えると止まる(既存)。
 
 ## 6. 名前の重複(実装と確認)
 
@@ -62,16 +62,16 @@
   - **未確認(PM の判断)**: `inputs/plugin-classes.tsv` の備考に、47 本(160 本の中)が「名前で参照する同じ組の DLL」として `engine_x64.dll`(18 参照)などを挙げる。参照が素の名前か、フォルダを含むパスかは、表からは決まらない。素の名前なら、この変更の後は見つからない(126)。直す案は、呼び出し元の DLL のフォルダで素の名前を解く、など。直すかどうかは PM が決める。
   - インポート表(列「import した DLL」)には、プラグインの DLL の名前は無い。
 
-## 7. 試験の結果
+## 7. テストの結果
 
 - `cargo test --locked -p fe-build`: 21 passed; 0 failed(`plugins::tests::the_second_wave_is_160_dlls_and_fits_the_image_area` と `the_global_base_is_the_one_of_the_link` を含む)。
 - `cargo test --locked -p fe-lift --test wall_dec1`: 7 passed(`rm_max_is_8` は 192 を pin)。
-- `lift/crates/fe-lift/tests/realmod.rs` は **変えていない**(下の 8 を参照)。その `a_table_that_breaks_the_rules_stops_by_name` の `seventeen-modules` の場合(17 本は「16 を超える」で止まる、と期待)は、RM_MAX 192 では止まらないので、この試験は古くなっている。このマシンでは `x86_64-w64-mingw32-gcc` が無く、動かせなかった。
+- `lift/crates/fe-lift/tests/realmod.rs` は **変えていない**(下の 8 を参照)。その `a_table_that_breaks_the_rules_stops_by_name` の `seventeen-modules` の場合(17 本は「16 を超える」で止まる、と期待)は、RM_MAX 192 では止まらないので、このテストは古くなっている。このマシンでは `x86_64-w64-mingw32-gcc` が無く、動かせなかった。
 
 ## 8. 未確認・PM の判断が要る点
 
-1. **`realmod.rs` の試験が古い**: `lift/crates/fe-lift/tests/realmod.rs` は、`python3` を 4 箇所(139・169・271・394 行)で呼ぶ。`guard/scan.sh` の python 規則(L-008)は、`lift/` の変更ファイルの全行を見るので、このファイルを変えると判定が落ちる(前回の試行と同じ)。そこで、このファイルは HEAD のままにした。`seventeen-modules` の 17 → 193 の更新は、規則の扱いが決まってから入れる。(a) 検証だけの試験に限って python を許す、(b) その試験を書き換える、のどちらか。
-2. **抽出の木の鍵**: `agent.yml`(2 箇所)と `deploy.yml` の抽出の木の鍵は、`lift/plugins/*/plugin.tsv` を読むが、`lift/crates/fe-build/src/plugins.rs`(ホストのパスを決める)は読まない。このままだと、古い木が復元される。そこで `lift/plugins/fruity-balance/plugin.tsv` に説明のコメント行を足した(鍵の入力なので、鍵が変わり、木を取り直す)。根本の対処は、鍵に `lift/crates/fe-build/src/plugins.rs` を足すこと。ただし `spec/workflow.test.sh` が既存の段の内容を変更前と一致させるので、ワークフローは変えなかった(PM の判断)。
+1. **`realmod.rs` のテストが古い**: `lift/crates/fe-lift/tests/realmod.rs` は、`python3` を 4 箇所(139・169・271・394 行)で呼ぶ。`guard/scan.sh` の python 規則(L-008)は、`lift/` の変更ファイルの全行を見るので、このファイルを変えると判定が落ちる(前回の試行と同じ)。そこで、このファイルは HEAD のままにした。`seventeen-modules` の 17 → 193 の更新は、規則の扱いが決まってから入れる。(a) 検証だけの試験に限って python を許す、(b) そのテストを書き換える、のどちらか。
+2. **抽出ツリーのキー**: `agent.yml`(2 箇所)と `deploy.yml` の抽出ツリーのキーは、`lift/plugins/*/plugin.tsv` を読むが、`lift/crates/fe-build/src/plugins.rs`(ホストのパスを決める)は読まない。このままだと、古いツリーが復元される。そこで `lift/plugins/fruity-balance/plugin.tsv` に説明のコメント行を足した(キーの入力なので、キーが変わり、ツリーを取り直す)。根本の対処は、キーに `lift/crates/fe-build/src/plugins.rs` を足すこと。ただし `spec/workflow.test.sh` が既存ステップの内容を変更前と一致させるので、ワークフローは変えなかった(PM の判断)。
 3. **ヒープの余り**(4 の件)。
 4. **素の名前の参照**(6 の件)。
 5. **`lift/harness/web/fruity/link-web.sh`** は、古いヒープの値(INITIAL 671088640)のままである。fe-build の link は `link.rsp` を使うので、engine には効かない。このスクリプトが使われているかは確かめていない。
@@ -81,7 +81,7 @@
 - 6 回の場面(採る配置 3 回・現行 3 回)すべて、終わりの state は engine-idle、`exit` は null、`error` は null。
 - 場面の終わりの log(末尾 25 行と、末尾 60 行の抜粋)に ExitProcess は無い(末尾は `missing-path` の行)。
 - 前回の試行の 12 回すべての「ExitProcess(0) の後に終了コード 134」は、この環境では再現しなかった。原因は未確認(前回と条件が同じか、確かめていない)。#1365・#1372 との関係も未確認。
-- 流れ D の終わりは、「Problems loading the project」の箱が開いたまま(既存の動作。welcome は閉じている)。
+- 流れ D の終わりは、「Problems loading the project」ダイアログが開いたまま(既存の動作。welcome は閉じている)。
 
 ## 10. 起動の停止
 
@@ -90,20 +90,20 @@
 ## 11. 変えた物
 
 - `lift/harness/web/link.rsp`: `-sGLOBAL_BASE=989659136`、`-sINITIAL_MEMORY=1392312320`。
-- `lift/crates/fe-build/src/plugins.rs`: `GLOBAL_BASE` = 0x3AFD0000、`name()` = key、`seed_file()` の名前 = key、`validate()`(ファイル名の一意を外し、key が `.dll` で終わることを加えた)、`read_rows_from` の分割、試験(Balance の期待値の更新、wave2 の 160 本、配置の入る試験。merge の衝突も解いた)。
-- `lift/runtime/fle_realmod.c`、`fle_realmod.h`(注釈)、`fle_cursor.c`、`lift/harness/two/main_two.c`: 表の上限 192。
+- `lift/crates/fe-build/src/plugins.rs`: `GLOBAL_BASE` = 0x3AFD0000、`name()` = key、`seed_file()` の名前 = key、`validate()`(ファイル名の一意を外し、key が `.dll` で終わることを加えた)、`read_rows_from` の分割、テスト(Balance の期待値の更新、wave2 の 160 本、配置の入る試験。merge の衝突も解いた)。
+- `lift/runtime/fle_realmod.c`、`fle_realmod.h`(コメント)、`fle_cursor.c`、`lift/harness/two/main_two.c`: 表の上限 192。
 - `lift/crates/fe-lift/tests/wall_dec1.rs`: `rm_max_is_8` が 192 を pin。
 - `lift/plugins/fruity-balance/plugin.tsv`: 説明のコメント行(8 の 2)。
 - `tools/delivery-split/measure.mjs`: `rssMb`(ブラウザの VmRSS の最大)と `engineMemoryBytes`(参考)を足した。
 - `tools/plugin-layout/wave2-plugins.mjs`: 出力の plugin.tsv を 8 列にした(`omit` は `-`)。
 - `tools/plugin-layout/image-sizes.mjs`(新)、`inputs/plugin-image-sizes.tsv`(新。SizeOfImage の表)。
-- `tools/plugin-layout/make-base.sh`(新): 現行の配置の bundle を、同じ目的物から再リンクして `lift/out-base/` に作る(`lift/out-base/` は git で無視される)。ホストの木と host-extra は `lift/out-app/` へのシンボリックリンク。
+- `tools/plugin-layout/make-base.sh`(新): 現行の配置の bundle を、同じ目的物から再リンクして `lift/out-base/` に作る(`lift/out-base/` は git で無視される)。ホストのツリーと host-extra は `lift/out-app/` へのシンボリックリンク。
 - `pm-work/findings/guest-layout.md`: この報告。
 
 `lift/` と `app/`(`app/` は変えていない)を変えたので、main への push は `deploy.yml` を動かす(報告に書く)。
 
 ## 12. 次にやること(PM)
 
-- 8 の 1(`realmod.rs` の試験の扱い)と 2(抽出の木の鍵)を決める。
-- 4(ヒープの余り)。`MAXIMUM_MEMORY` を上げるか、像の置き方を変えるかを決める。
+- 8 の 1(`realmod.rs` のテストの扱い)と 2(抽出ツリーのキー)を決める。
+- 4(ヒープの余り)。`MAXIMUM_MEMORY` を上げるか、イメージの置き方を変えるかを決める。
 - 6 の未確認(素の名前の参照が、パスか素の名前か)を、`engine_x64.dll` を持つ DLL で確かめる。

@@ -39,9 +39,6 @@ void fle_imp_CloseHandle(void);
 void fle_imp_SetFilePointer(void);
 /* Decision 0238 (load2, PROVISIONAL): answered for the files of the virtual volume (they stopped by name in fle_vol.c, decision 0078, and were answered only by the opt-in harness wraps of decision 0206). */
 void fle_imp_SetFilePointerEx(void);
-/* Issue #1386 (Python's file open): kernel32!SetHandleInformation and GetHandleInformation (the flags of a file of the virtual volume). */
-void fle_imp_SetHandleInformation(void);
-void fle_imp_GetHandleInformation(void);
 void fle_imp_FlushFileBuffers(void);
 void fle_imp_FindFirstFileExW(void);
 void fle_imp_GetFileSize(void);
@@ -57,7 +54,6 @@ void fle_imp_RemoveDirectoryW(void);
 void fle_imp_DeleteFileW(void);
 void fle_imp_CopyFileW(void);
 void fle_imp_MoveFileW(void);
-void fle_imp_MoveFileExW(void);
 void fle_imp_GetFullPathNameW(void);
 void fle_imp_PathCanonicalizeW(void);
 void fle_imp_GetCurrentDirectoryW(void);
@@ -93,16 +89,9 @@ void fle_vfs_add_close_hook(int (*hook)(uint64_t h));
  * ERROR_INVALID_HANDLE). A value that this file system did not issue stops the run. A file of size 0 has data NULL. */
 int fle_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size, unsigned *can_read, unsigned *can_write);
 
-/* #1386: 1 for a name that the diagnostics of Python's start-up stat walk print (a name with "python" or "pyvenv", or with no drive). */
-int fle_vfs_python_walk_name(const char *a);
-
 /* Decision 0178 (PROVISIONAL), for fle_wall_dlg1.c: the node (opaque, stable while the file exists), attributes, creation / last access / last write time (FILETIME ticks) and size of an open file, 0 for an
  * invalid handle; and SetEndOfFile's effect on the file pointer's position (1 done, 0 invalid handle, -1 not opened for writing). */
 int fle_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *attrs, uint64_t *ct, uint64_t *at, uint64_t *wt, uint64_t *size);
-/* Issue #1386 (GetFinalPathNameByHandleW): the path "C:\..." of the open file or directory, as a malloc'd wide string of *units units (no NUL); 0 for an invalid handle. */
-int fle_vfs_handle_name(const char *api, uint64_t h, uint16_t **out, size_t *units);
-/* Issue #1386 (Python's os.path.realpath): kernel32!GetFinalPathNameByHandleW (VOLUME_NAME_DOS). */
-void fle_imp_GetFinalPathNameByHandleW(void);
 int fle_vfs_file_set_end(const char *api, uint64_t h);
 
 /* Decision 0183 (wrp1, PROVISIONAL), for fle_load.c: 1 when the UTF-16 path at the guest address names a FILE of the virtual volume (a directory, a missing file or a missing directory: 0). The same path rules as GetFileAttributesW. */

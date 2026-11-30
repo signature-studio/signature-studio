@@ -1,6 +1,6 @@
 ---
 draft: "211"
-title: "E2E の領域 perf: 起動の時間・描画の fps と遅延・アイドルの CPU・メモリ・マウス 1000 Hz の下の音声の途切れを、基準との比の粗い上限で門にするシナリオを足す"
+title: "E2E の領域 perf: 起動の時間・描画の fps と遅延・アイドルの CPU・メモリ・マウス 1000 Hz の下の音声の途切れを、基準との比の粗い上限でゲートにするシナリオを足す"
 type: Task
 milestone: "M2 HiDPI と P2 の測定(P2)"
 parent: "133"
@@ -17,13 +17,13 @@ project: signature-studio/3
 
 この領域(perf)は、性能の機能を、期待する結果つきのシナリオで確かめる。絶対値ではなく、基準との比の粗い上限で判定する(runner の揺れを考慮する)。最小のシナリオ数は 30 本(`tools/e2e/features/perf.min` と同じ)。目標は次の 2 つ。
 1. 起動・描画・アイドル・メモリ・音声の途切れを、基準との比で判定するシナリオで覆うこと。
-2. 変更の前後の値を、同じ道具(A/B)で比べられること。
+2. 変更の前後の値を、同じツール(A/B)で比べられること。
 
 ## 背景
 
 - #{{199}}(E0)が作る物: `defineScenario`・`run.mjs --area`・`--list`・`--shard`・`--budget`・`--repeat`(起動の 3 回の中央値)・見本 3 本(`tools/e2e/scenarios/perf/`)。E0 が閉じてから始める。
-- 性能の基準(ベースライン)は、この領域の中に置く: `tools/e2e/golden/perf/baseline.tsv`(項目・値・測った時の loadavg・nproc)。基準は、Actions の runner で、同じ道具で測った値から作る。基準の更新は、報告に理由を書いた時だけ。
-- 既存の道具: `tools/boot-check/boot-bundle.mjs`(起動の時間)・`tools/p2-frames/measure.mjs`(描画の fps と遅延)・`tools/p3-audio-probe/`(音声の途切れ)・`tools/perf-beacons/`(実機の値の読み)・`app/src/perf/beacon.ts`(ビーコンの項目)。A/B の方式は #1397 の結果(`pm-work/findings/perf-windows-browser/` の下)。
+- 性能の基準(ベースライン)は、この領域の中に置く: `tools/e2e/golden/perf/baseline.tsv`(項目・値・測った時の loadavg・nproc)。基準は、Actions の runner で、同じツールで測った値から作る。基準の更新は、報告に理由を書いた時だけ。
+- 既存のツール: `tools/boot-check/boot-bundle.mjs`(起動の時間)・`tools/p2-frames/measure.mjs`(描画の fps と遅延)・`tools/p3-audio-probe/`(音声の途切れ)・`tools/perf-beacons/`(実機の値の読み)・`app/src/perf/beacon.ts`(ビーコンの項目)。A/B の方式は #1397 の結果(`pm-work/findings/perf-windows-browser/` の下)。
 - runner の揺れが大きい(GitHub の runner は GPU が無く、4K の起動は約 24 秒)。判定は、絶対値ではなく、基準との比(上限は粗い。例: 1.5 倍)で行う。
 
 ## 読む物
@@ -46,7 +46,7 @@ project: signature-studio/3
    - **アイドルの CPU**(`busyPct`): 操作の無い 60 秒の平均。期待: 基準の比で 1.5 倍以下。
    - **メモリ**: 起動の後と、10 分の後(アイドル)の使用量。期待: 増え続けない(10 分後が、起動の後の 1.3 倍以下)。
    - **マウス 1000 Hz の下の音声の途切れ**: 音が出る状態で、マウスを 1000 Hz の相当の間隔で動かし続けた時の、途切れ(underrun)。期待: 0。
-   - **変更前後の A/B**(#1397 の形): 同じ道具で、2 つの bundle(基準の版と、今の版)を測り、比を出す。期待: 比が上限の内。基準の版は、報告の run の出力から作ったファイルを使う。
+   - **変更前後の A/B**(#1397 の形): 同じツールで、2 つの bundle(基準の版と、今の版)を測り、比を出す。期待: 比が上限の内。基準の版は、報告の run の出力から作ったファイルを使う。
 3. **基準の作り方**: 初回の実行で、基準(`tools/e2e/golden/perf/baseline.tsv`)を作る。測った値・nproc・loadavg(測る前と後)を書く。基準の更新は、報告に理由を書いた時だけ。
 4. **判定**: 各シナリオは `ok` と、測った値(`results`: 中央値・最小・比・nproc・loadavg)を返す。`notes` に、判定の根拠を 1 行で書く。
 5. **表示**: 既定は `['4k-dpr1']`。描画の遅延だけ、乱数の DPR を足す。
@@ -70,7 +70,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg(測る前と後)を添える。値の揺れ(3 回の値)も書く。
 - 「達成」「直った」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
 - 報告に、(a) 追加したシナリオの ID と、各 `covers`、(b) 基準の値(`baseline.tsv`)と、その作り方、(c) 測った値の中央値と比、(d) A/B の比、(e) 印 `expectFail: 'new'` の一覧、(f) 通らなかった物と理由。
-- 比の上限(1.5 倍など)は、runner の揺れの見積もりを報告に書く(同じ道具で 2 回測った差)。
+- 比の上限(1.5 倍など)は、runner の揺れの見積もりを報告に書く(同じツールで 2 回測った差)。
 
 ## 制約
 

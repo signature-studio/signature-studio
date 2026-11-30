@@ -1,0 +1,136 @@
+# App & Harness CI + Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
+name: app-ci
+on:
+  push:
+    branches: [main]
+    paths:
+      - app/**
+      - guard/**
+      - tools/e2e/**
+      - tools/ab/**
+      - tools/harness-v2/**
+      - spec/**
+      - .github/workflows/app-ci.yml
+      - .github/actions/**
+  pull_request:
+    branches: [main]
+    paths:
+      - app/**
+      - guard/**
+      - tools/e2e/**
+      - tools/ab/**
+      - tools/harness-v2/**
+      - spec/**
+      - .github/workflows/app-ci.yml
+      - .github/actions/**
+
+concurrency:
+  group: app-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  tier0-fast:
+    name: Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      engine_changed: ${{ steps.scope.outputs.engine_changed }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Detect whether engine paths changed (delegates Tier-1 E2E & deploy to engine-build)
+        id: scope
+        run: |
+          BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
+          if [ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ patches/ ci/)" ]; then
+            echo "engine_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "engine_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Build & unit-test app (<20s)
+        run: |
+          npm ci --prefix app
+          npm run build --prefix app
+          npm test --prefix app
+      - name: Run Harness V2 guards & unit tests
+        run: |
+          BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
+          bash guard/scan.sh
+          bash guard/flags.sh "$BASE" HEAD
+          bash spec/guard.test.sh
+          bash spec/workflow.test.sh
+          node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs
+      - name: Independent Diff-Reviewer Gate (PR)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pr-spec.md"
+          node tools/harness-v2/diff-review.mjs --base "origin/${{ github.base_ref }}" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict
+      - name: Upload built app/dist for Tier-1 E2E & deploy
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: app-dist-${{ github.sha }}
+          retention-days: 7
+          path: app/dist
+
+  tier1-e2e:
+    name: Tier-1 E2E (${{ matrix.name }}, Reusing Cached WASM)
+    needs: tier0-fast
+    if: needs.tier0-fast.outputs.engine_changed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: smoke-dpr1, args: "--scenarios smoke --displays 4k-dpr1" }
+          - { name: smoke-dpr2, args: "--scenarios smoke --displays 4k-dpr2" }
+          - { name: regression-dpr1, args: "--scenarios regression --displays 4k-dpr1" }
+          - { name: regression-dpr2, args: "--scenarios regression --displays 4k-dpr2" }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+        with:
+          cache-dependency-path: tools/e2e/package-lock.json
+      - uses: $/.github/actions/run-e2e
+        with:
+          e2e-args: ${{ matrix.args }}
+          bundle-key: engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}
+          bundle-restore-keys: |
+            engine-bundle-
+            bundle-
+          bundle-paths: lift/out-app/bundle
+          app-dist-artifact: app-dist-${{ github.sha }}
+          artifact-name: app-e2e-${{ matrix.name }}-${{ github.sha }}
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+
+  deploy:
+    name: Deploy Production Worker (app-only, skips 600 MB R2 upload)
+    needs: [tier0-fast, tier1-e2e]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.tier0-fast.outputs.engine_changed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+      - uses: $/.github/actions/deploy-worker
+        with:
+          sync-r2: "false"
+          app-dist-artifact: app-dist-${{ github.sha }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

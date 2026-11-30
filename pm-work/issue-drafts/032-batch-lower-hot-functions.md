@@ -28,14 +28,14 @@ project: signature-studio/3
 - `lift/harness/hyb/lists/`(モジュール別の一覧。8 件)、`lift/harness/hyb/lowered-all.txt`
 - `lift/harness/seeds/mt4-atomic-functions.tsv`(除外)
 - `pm-work/inputs/lower-rejected.tsv`(落ちた関数の記録)
-- `tools/instr-coverage/measure.mjs`(#{{031}} が作る道具)
+- `tools/instr-coverage/measure.mjs`(#{{031}} が作るツール)
 
 ## やること
 
 1. #{{031}} の内訳から、直接 wasm でない関数のうち、命令数の多い順に、除外を外した塊を選ぶ(塊の大きさは作業者が決め、理由を書く)。
 2. 塊を、モジュール別の一覧と `lowered-all.txt` の末尾に足す。
 3. ビルドと起動確認を行う。通らない場合は、落ちた関数を外し、`lower-rejected.tsv` に理由を書く。
-4. 通った物を、1 つの commit にする。割合(`coveragePct`)が 99 以上で、かつ基準(`baselinePct`)以上であることを、道具の出力で確かめる。
+4. 通った物を、1 つの commit にする。割合(`coveragePct`)が 99 以上で、かつ基準(`baselinePct`)以上であることを、ツールの出力で確かめる。
 
 ## 受け入れ
 

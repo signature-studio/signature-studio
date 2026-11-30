@@ -602,7 +602,7 @@ fn aborts_with(exe: &Path, scenario: &str, must_say: &str) -> Out {
     let o = run_with(exe, scenario);
     assert!(!o.ok, "{scenario}: expected an abort, got stdout {}", o.stdout);
     assert_eq!(o.signal, Some(6), "{scenario}: not SIGABRT: {}", o.stderr);
-    assert!(o.stderr.lines().any(|l| l.starts_with("fle:")), "{scenario}: no fle: message: {}", o.stderr);
+    assert!(o.stderr.starts_with("fle:"), "{scenario}: no fle: message: {}", o.stderr);
     assert!(o.stderr.contains(must_say), "{scenario}: message lacks {must_say:?}: {}", o.stderr);
     assert!(!o.stdout.contains("returned"), "{scenario}: returned");
     o
@@ -846,7 +846,7 @@ fn a_real_blend2d_next_to_a_deferred_qfc_loads_each_its_own_way() {
         "real-stop-deferred-qfc",
         "fle: quickfontcache_x64.dll!FontCache_AcquireFont: the module is installed but not lifted yet (deferred, decision 0096; decision 0086 lifts it later) RCX=0x10 RDX=0x20 R8=0x30 R9=0x40",
     );
-    assert!(o.stderr.lines().last().is_some_and(|l| l.starts_with("fle: quickfontcache_x64.dll!FontCache_AcquireFont")), "{}", o.stderr);
+    assert_eq!(o.stderr.lines().count(), 1);
 }
 
 #[test]

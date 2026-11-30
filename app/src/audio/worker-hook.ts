@@ -15,7 +15,6 @@ const scope = globalThis as unknown as WorkerScope;
 export interface AudioInitMessage { cmd: 'audio-init'; sab: SharedArrayBuffer; cap: number; dataOffset: number; reportMs?: number }
 
 let timer: ReturnType<typeof setInterval> | null = null;
-let sentUnlocks = 0;
 
 export function onAudioMessage(m: unknown, s: WorkerScope = scope): boolean {
   const a = m as Partial<AudioInitMessage> | null;
@@ -33,8 +32,8 @@ export function stopAudioReport(): void {
 function report(s: WorkerScope): void {
   const st = s.fleAudioWorkerState?.();
   if (!st) return;
-  const fresh = st.unlocks.slice(sentUnlocks);
-  sentUnlocks = st.unlocks.length;
+  // Drain in place so fle_audio_transport's 4,000-entry cap never freezes unlock telemetry after ~6 minutes.
+  const fresh = st.unlocks.splice(0);
   s.postMessage({ type: 'aud2-worker', at: performance.timeOrigin + performance.now(), unlocks: fresh, waits: st.waits, publishes: st.publishes, skipped: st.skipped, gapFrames: st.gapFrames, maxWaitDrift: st.maxWaitDrift, rewrite: s.fleAudioRewrite?.() ?? null, pace: s.fleAudioPace?.() ?? null });
 }
 

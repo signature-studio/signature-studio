@@ -2,16 +2,16 @@
 
 - 種別: 測定と変種の比較。**製品は変えていない**(V1 は作業ツリーから戻した。判定は 5 節)。
 - 入力: `pm-work/findings/startup-breakdown-head.md`(2.2 節・3.4 節・5 節の 3 番)。Issue #1567。
-- 数字は、すべて runner の値(並列数 4)。V0 と V1 は同じ build(HEAD の engine・bundle)を使い、同じ道具で、この順に(V0 を先に、V1 を後に)測った。他の所見の値とは比べていない。
+- 数字は、すべて runner の値(並列数 4)。V0 と V1 は同じ build(HEAD の engine・bundle)を使い、同じツールで、この順に(V0 を先に、V1 を後に)測った。他の所見の値とは比べていない。
 
 ## 1. 測り方
 
 - build(HEAD。1 回): `npm run build --prefix app`・`cargo build --release --locked --manifest-path lift/Cargo.toml`・`node tools/place-plugin-dlls.mjs`(`{"placed":0,"present":191,"missing":0,"mismatch":0}`)は、通った。
-  - `lift/target/release/fe-build engine` は、1 回目が 90 分の上限(シェルツールの `timeout` 5400000)で止まった。止まったのは `hybrid` 段の途中(DLL の 31 件まで書けていて、最後の 2 件が未了)。`hybrid` 段の中身は `fe-wasmgen` が 1 回で全部行う(`lift/out-app/plugins/hybrid.cmd` の行を引数にする)ので、段を部分的には再開できない。そこで、同じ引数で `fe-wasmgen` を直接 1 回通し(47 分。終わりは `reverb_x64.dll` の行と `hybrid: 176671333 bytes, 8 direct modules, 33 separate modules` の行)、続けて段の残りの 2 つ(`gen/wasm-func-names.tsv` の複写、`web/engine-glue.js` の作成。後者は `lift/harness/web/glue.sed` を `sed -E` で当てた)を手で行った。`hybrid-n0`・`link`・`wasm-opt` の段は、1 回目の run で完了していた。
+  - `lift/target/release/fe-build engine` は、1 回目が 90 分の上限(シェルツールの `timeout` 5400000)で止まった。止まったのは `hybrid` 段の途中(DLL の 31 件まで書けていて、最後の 2 件が未了)。`hybrid` 段の中身は `fe-wasmgen` が 1 回で全部行う(`lift/out-app/plugins/hybrid.cmd` の行を引数にする)ので、段を部分的には再開できない。そこで、同じ引数で `fe-wasmgen` を直接 1 回通し(47 分。終わりは `reverb_x64.dll` の行と `hybrid: 176671333 bytes, 8 direct modules, 33 separate modules` の行)、続けて段の残りの 2 つ(`gen/wasm-func-names.tsv` の複写、`web/engine-glue.js` の作成。後者は `lift/harness/web/glue.sed` を `sed -E` で当てた)を手で行った。`hybrid-n0`・`link`・`wasm-opt` ステップは、1 回目の run で完了していた。
   - `lift/target/release/fe-build bundle` は、exit 0(05:34 → 06:07 UTC。約 33 分)。
-  - 上の手作業の段の分だけ、受け入れの式(`fe-build engine` を丸ごと行う)とは手順が違う。判定は受け入れの式を全部実行するので、そちらで確かめられる。
+  - 上の手作業ステップの分だけ、受け入れの式(`fe-build engine` を丸ごと行う)とは手順が違う。判定は受け入れの式を全部実行するので、そちらで確かめられる。
 - V0: `app/dist`(HEAD)を `.tmp-dist-v0` に複写した。`node tools/startup-breakdown/measure.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz"` を 1 回(3 起動)。
-- V1: `app/src/main.ts` の変更(3 か所。3 節・5 節)の後に `npm run build --prefix app`。同じ道具で 1 回(3 起動)。
+- V1: `app/src/main.ts` の変更(3 か所。3 節・5 節)の後に `npm run build --prefix app`。同じツールで 1 回(3 起動)。
 - 起動の 3 回は、すべて `engine-idle` に達した(`error` は null)。V1 の 3 回で、idle が、読みの待ち(120 秒)を待たずに来た(3 節)。
 - 負荷: V0 と V1 の間に、plugin-run を含む別の処理は無かった。stderr の loadavg は測定の記録として残っている(所見の数字とは別)。
 

@@ -1,0 +1,47 @@
+# Issue #1395: the MSVC switch tables of ILSvg_x64.dll that end in `jmp reg` after `mov e,[B+I*4+RVA]; add r,B` with B = ImageBase (the entries are RVAs from the ImageBase;
+# the targets are functions of their own, with no .pdata entry). Read by fe-wasmgen and fe-lift --rva-tables (lift/crates/fe-decode/src/relocseeds.rs).
+# Derived from `objdump -d` of the DLL: the 73 `jmp reg` sites, of which 40 tables have a bound check (`cmp` before the `ja`) and are listed with COUNT = bound + 1;
+# the table at 0xefff7 (the memcpy dispatch with `cmp r8,0x10; jbe`) is COUNT 17 from its code. The other 33 `jmp reg` sites are not listed (this extraction did not recognise their table form).
+# Format: RVA COUNT (hex RVA, decimal count).
+0x9d74 16
+0x9db4 54
+0x9e04 31
+0xa5a4 54
+0x17894 7
+0x18644 7
+0x4b48c 7
+0x72134 7
+0x804c8 43
+0x884ec 29
+0x8ad38 6
+0x8b3e8 6
+0x8d5dc 6
+0x8da7c 7
+0x91644 29
+0x9169c 29
+0x916fc 29
+0x9e2b8 6
+0x9e6f4 6
+0x9e8f8 6
+0x9eb64 6
+0x9ee00 6
+0xa2580 7
+0xa46a4 7
+0xa5b7c 6
+0xa70ec 6
+0xa790c 6
+0xa8328 6
+0xafe54 44
+0xb6d70 44
+0xc710c 10
+0xd68a8 59
+0xd847c 58
+0xd8508 18
+0xdf610 36
+0xe09c4 6
+0xe2c48 6
+0xe5790 6
+0xe5be8 8
+0xe96d4 19
+0xefff7 17
+0xf0cfc 17

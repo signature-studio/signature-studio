@@ -13,9 +13,9 @@ project: "signature-studio/3"
 
 ## 目的
 
-`tools/plugin-run/run.mjs` は、効果(key が `effects.` で始まる本体)だけを名前で解決する。インストゥルメント(key が `generators.` で始まる本体)の名前は、`no effect plug-in named "…"` で止まる。第 2 波のインストゥルメントの束(#1463〜#1477 の 15 件)は、受け入れに `plugin-run` を使うので、この道具がインストゥルメントを解決できないと、受け入れが通らない。
+`tools/plugin-run/run.mjs` は、効果(key が `effects.` で始まる本体)だけを名前で解決する。インストゥルメント(key が `generators.` で始まる本体)の名前は、`no effect plug-in named "…"` で止まる。第 2 波のインストゥルメントのバッチ(#1463〜#1477 の 15 件)は、受け入れに `plugin-run` を使うので、このツールがインストゥルメントを解決できないと、受け入れが通らない。
 
-この Issue は道具(`tools/plugin-run`)の直しだけを行う。製品(`lift/`・`app/`)は変えない。FLEX の plugin.tsv(#1544)とは独立。
+この Issue はツール(`tools/plugin-run`)の直しだけを行う。製品(`lift/`・`app/`)は変えない。FLEX の plugin.tsv(#1544)とは独立。
 
 ## 背景
 
@@ -31,20 +31,20 @@ project: "signature-studio/3"
 ## 変えること
 
 1. `tools/plugin-run/run.mjs`
-   - `effectRows()` の判定を上の 1 行にする。関数の名前は変えない(spec が使う)。関数の注釈と、ファイル先頭の `//` の説明(本体の key の説明)を、インストゥルメントも含む内容に直す。
-   - `resolveNames` のエラー文の括弧の中を `(a folder of lift/plugins with an effects.* or generators.* main DLL)` にする。語 `no effect plug-in named` は変えない(試験が使う)。
+   - `effectRows()` の判定を上の 1 行にする。関数の名前は変えない(spec が使う)。関数のコメントと、ファイル先頭の `//` の説明(本体の key の説明)を、インストゥルメントも含む内容に直す。
+   - `resolveNames` のエラー文の括弧の中を `(a folder of lift/plugins with an effects.* or generators.* main DLL)` にする。語 `no effect plug-in named` は変えない(テストが使う)。
    - `candidatesFor` の既定の `pluginNames` を、効果の行(key が `effects.` で始まる)の名前だけから作る。
    - 場面・判定・出力の欄は変えない。
 2. `spec/plugin-run.test.mjs`(先に直して red を確かめる)
    - 「2) インストゥルメント(Sytrus)で終了コード 1」を、「本体の行が無い名前(Plugin Manager)で終了コード 1、標準出力は空、理由に `no effect plug-in named "Plugin Manager"`」に替える。Sytrus は使わない(解決が通ると bundle を読みに行くため)。
    - 「5) 効果の行」の「効果の行に、インストゥルメントは無い」を、「効果とインストゥルメントの行だけ(key は `effects.*` か `generators.*`)。Sytrus(key `generators.sytrus.sytrus_x64.dll`)が在る」に替える。
    - 「6) 名前の解決」に 1 件足す: `resolveNames(['Sytrus'])` が 1 行(folder `sytrus`、key `generators.sytrus.sytrus_x64.dll`)になる。
-   - 1 件足す: `candidatesFor` の既定の順は、インストゥルメントの名前で変わらない。試験の作り方は作業者が決める。例: 同じ根に 2 本の .flp を作る。小さい方は `Fruity Delay` と `Sytrus` の名前を含み、大きい方は `Fruity Delay` だけを含む。効果だけを数えると小さい方が先になり、インストゥルメントも数えると大きい方が先になる。試験は前者を期待する。
+   - 1 件足す: `candidatesFor` の既定の順は、インストゥルメントの名前で変わらない。テストの作り方は作業者が決める。例: 同じルートに 2 本の .flp を作る。小さい方は `Fruity Delay` と `Sytrus` の名前を含み、大きい方は `Fruity Delay` だけを含む。効果だけを数えると小さい方が先になり、インストゥルメントも数えると大きい方が先になる。テストは前者を期待する。
 
 ## やること
 
-1. 試験を先に直して、`node --test spec/plugin-run.test.mjs` が red になることを確かめる(失敗の行を報告に貼る)。
-2. `tools/plugin-run/run.mjs` を直して、試験を green にする。
+1. テストを先に直して、`node --test spec/plugin-run.test.mjs` が red になることを確かめる(失敗の行を報告に貼る)。
+2. `tools/plugin-run/run.mjs` を直して、テストを green にする。
 3. 受け入れを通す(下)。`fe-build engine` は 1 回だけ回す。
 
 ## 受け入れ
@@ -61,7 +61,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - `npm test --prefix app` が通る。
 - 差分: `tools/plugin-run/run.mjs` と `spec/plugin-run.test.mjs` の外に変更が無い。
 
-`instantiated` が false のときは、道具の判定を変えない。Sytrus を要求する .flp が scene (c) の候補に無いのが原因だと考えられる(推定。場面 (d) はインストゥルメントの要求を作れない)。その場合は、stderr の `scene (c) for Sytrus:` の行(候補の一覧)と `plugin-run` の 1 行を報告に貼って止まる。
+`instantiated` が false のときは、ツールの判定を変えない。Sytrus を要求する .flp が scene (c) の候補に無いのが原因だと考えられる(推定。場面 (d) はインストゥルメントの要求を作れない)。その場合は、stderr の `scene (c) for Sytrus:` の行(候補の一覧)と `plugin-run` の 1 行を報告に貼って止まる。
 
 ## 報告の規則
 

@@ -925,7 +925,7 @@ int fle_res_version_block(const char *api, uint64_t *va, uint32_t *size)
     return fle_res_version_block_of(api, FLE_EXE_HANDLE, va, size);
 }
 
-/* Issue #1501 (段 B, S-version-info-program-resource): the same for the image mapped at base (a program of the table, PluginManager.exe, has its own RT_VERSION). */
+/* Issue #1501 (Phase B, S-version-info-program-resource): the same for the image mapped at base (a program of the table, PluginManager.exe, has its own RT_VERSION). */
 int fle_res_version_block_of(const char *api, uint64_t base, uint64_t *va, uint32_t *size)
 {
     res_img im;

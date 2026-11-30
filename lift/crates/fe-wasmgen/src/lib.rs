@@ -72,6 +72,8 @@ pub struct Config {
     pub max_fn_bytes: u64,
     pub max_fn_locals: u64,
     pub max_fn_cost: u64,
+    /// Separate-module pure-WASM dispatch: export one `xmod_call(va: i32, count_progress: i32) -> i32` function instead of individual `f_<va>` exports.
+    pub xmod_dispatch: bool,
 }
 
 /// Decision 0185, 0243: the cost limit (bytes of code x locals) of the lists of the hybrid. The lists of the shipped hybrid were made with 30,000,000 and 50,000,000 is the limit of the 3,879-function list: all of its functions are below it. Decision 0264 (mt3z): 75,000,000. With the flag-definition locals shared (locshare.rs) the Liftoff memory of a large function no longer follows bytes x locals (Blend2D f_4776f60, 1.27 MB: 954 MB with 892 locals, 44 MB with 48; node, eager Liftoff compile), so the product is no longer the quantity the 50,000,000 was chosen against; the functions between 50 and 75 million after the sharing are f_4776f60 (60.4 million) and five dsp functions (68-71 million) that no run executes.
@@ -79,7 +81,7 @@ pub const MAX_FN_COST: u64 = 75_000_000;
 
 impl Default for Config {
     fn default() -> Self {
-        Config { export: None, roots: None, teb: None, names: false, export_funcs: false, adapt_all: false, census: false, hybrid_r: None, hybrid_only: None, c_imports: None, mem_import: None, tls_ctx: None, hybrid_x: None, hybrid_mx: None, hybrid_progress: None, hybrid_dispatch: None, max_fn_bytes: u64::MAX, max_fn_locals: u64::MAX, max_fn_cost: MAX_FN_COST }
+        Config { export: None, roots: None, teb: None, names: false, export_funcs: false, adapt_all: false, census: false, hybrid_r: None, hybrid_only: None, c_imports: None, mem_import: None, tls_ctx: None, hybrid_x: None, hybrid_mx: None, hybrid_progress: None, hybrid_dispatch: None, max_fn_bytes: u64::MAX, max_fn_locals: u64::MAX, max_fn_cost: MAX_FN_COST, xmod_dispatch: false }
     }
 }
 
@@ -225,10 +227,10 @@ fn nocfg_sig() -> Sig {
     Sig { inr: ARG_REGS | (1 << RAX), ins: ARG_REGS | (1 << RAX), out: VOLATILE, rsp: 0 }
 }
 
-fn solve(funs: &BTreeMap<u64, F>, closed: &[u64], nocfg: &BTreeSet<u64>, effs: &HashMap<u64, HashMap<u64, Eff>>, conf: &Config, fx: &mut Fx) -> Solution {
+fn solve(funs: &BTreeMap<u64, F>, closed: &[u64], nocfg: &BTreeSet<u64>, effs: &HashMap<u64, HashMap<u64, Eff>>, extra_called_from_c: &HashSet<u64>, pdata_saved: &HashMap<u64, u16>, conf: &Config, fx: &mut Fx) -> Solution {
     // functions that never return (every path ends in a trap or in a call that does not return): an error handler. What they read of the
     // registers beyond their arguments (a context capture reads all of them) is not a value that matters, and nothing after the call runs.
-    let mut noreturn: HashSet<u64> = closed.iter().copied().filter(|k| !funs[k].fun.blocks.iter().any(|b| matches!(b.term, ir::Term::Ret | ir::Term::TailImport(_) | ir::Term::TailIndirect))).collect();
+    let mut noreturn: HashSet<u64> = closed.iter().copied().filter(|k| !funs[k].fun.blocks.iter().any(|b| matches!(b.term, ir::Term::Ret | ir::Term::TailImport(_) | ir::Term::TailIndirect | ir::Term::Unsup(_)))).collect();
     loop {
         let snapshot = noreturn.clone();
         noreturn.retain(|k| funs[k].fun.blocks.iter().all(|b| match b.term {
@@ -292,7 +294,13 @@ fn solve(funs: &BTreeMap<u64, F>, closed: &[u64], nocfg: &BTreeSet<u64>, effs: &
     let ext: u16 = 1 << RAX;
     let exported = |k: u64| conf.export.as_ref().map_or(false, |s| s.is_empty() || s.contains(&k)) || conf.hybrid_r.is_some();
     // hybrid: what a caller on the C path reads of the results is unknown: a function that such a caller calls returns every register it changes
-    let called_from_c: HashSet<u64> = if conf.hybrid_r.is_some() { funs.values().filter(|f| !f.closed).flat_map(|f| call_targets(&f.fun)).collect() } else { HashSet::new() };
+    let called_from_c: HashSet<u64> = if conf.hybrid_r.is_some() {
+        let mut s: HashSet<u64> = funs.values().filter(|f| !f.closed).flat_map(|f| call_targets(&f.fun)).collect();
+        s.extend(extra_called_from_c.iter().copied());
+        s
+    } else {
+        HashSet::new()
+    };
     let mut sig_iterations = 0;
     for _round in 0..8 {
         let mut new_skip: HashMap<u64, HashSet<u64>> = HashMap::new();
@@ -309,7 +317,8 @@ fn solve(funs: &BTreeMap<u64, F>, closed: &[u64], nocfg: &BTreeSet<u64>, effs: &
                 &|g| rdelta.get(&g).copied().unwrap_or(Some(0)),
                 Some(&mut ev),
             );
-            let (regs, sk) = pres::elision(&ev, pres[&k]);
+            let keep_on_stack = pdata_saved.get(&k).copied().unwrap_or(0);
+            let (regs, sk) = pres::elision(&ev, pres[&k], keep_on_stack);
             new_skip.insert(k, sk);
             new_el.insert(k, regs);
         }
@@ -494,7 +503,7 @@ fn flag_out_of(g: u64, depth: usize, text: &Text, entries: &BTreeSet<u64>, a: &f
     }
     let nodes = ir::traverse(g, text, entries, &a.resolved, &a.jumptabs);
     let gf = ir::build(g, nodes, entries, a, demote);
-    let o = if gf.blocks.len() > FLAGOUT_BLOCKS || gf.nodes.values().any(|n| matches!(n, ir::Node::Bad)) {
+    let o = if gf.blocks.len() > FLAGOUT_BLOCKS || gf.nodes.values().any(|n| matches!(n, ir::Node::Bad)) || gf.blocks.iter().any(|b| matches!(b.term, ir::Term::Unsup(_))) {
         flagout::Out::Unknown
     } else {
         match cfg::analyze(&gf.blocks) {
@@ -509,6 +518,130 @@ fn flag_out_of(g: u64, depth: usize, text: &Text, entries: &BTreeSet<u64>, a: &f
     busy.remove(&g);
     memo.insert(g, o);
     o
+}
+
+/// Direct call and tail-jump targets of an unanalysed entry `u` (from `fe_decode::Analysis`) that land in `want`.
+fn raw_call_targets_into(u: u64, a: &fe_decode::Analysis, entries: &BTreeSet<u64>, want: &BTreeMap<u64, F>, out: &mut HashSet<u64>) {
+    use iced_x86::FlowControl;
+    for &va in a.functions.get(&u).into_iter().flatten() {
+        let Some(i) = a.insns.get(&va) else { continue };
+        let mut add = |t: u64| {
+            if want.contains_key(&t) {
+                out.insert(t);
+            }
+        };
+        match i.flow_control() {
+            FlowControl::Call if ir::is_near(i) => {
+                add(i.near_branch_target());
+                let next = va + i.len() as u64;
+                if next != u && entries.contains(&next) {
+                    add(next);
+                }
+            }
+            FlowControl::IndirectCall => {
+                if let Some(fe_decode::Resolved::Code { target, .. }) = a.resolved.get(&va) {
+                    if entries.contains(target) {
+                        add(*target);
+                    }
+                }
+                let next = va + i.len() as u64;
+                if next != u && entries.contains(&next) {
+                    add(next);
+                }
+            }
+            FlowControl::Next | FlowControl::XbeginXabortXend => {
+                let next = va + i.len() as u64;
+                if next != u && entries.contains(&next) {
+                    add(next);
+                }
+            }
+            FlowControl::UnconditionalBranch if ir::is_near(i) => {
+                let t = i.near_branch_target();
+                if t != u && entries.contains(&t) {
+                    add(t);
+                }
+            }
+            FlowControl::ConditionalBranch if ir::is_near(i) => {
+                let t = i.near_branch_target();
+                if t != u && entries.contains(&t) {
+                    add(t);
+                }
+                let next = va + i.len() as u64;
+                if next != u && entries.contains(&next) {
+                    add(next);
+                }
+            }
+            FlowControl::IndirectBranch => {
+                if let Some(fe_decode::Resolved::Code { target, .. }) = a.resolved.get(&va) {
+                    if *target != u && entries.contains(target) {
+                        add(*target);
+                    }
+                }
+                if let Some(tab) = a.jumptabs.get(&va) {
+                    for &(_, tv) in &tab.cases {
+                        if tv != u && entries.contains(&tv) {
+                            add(tv);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// GPR bitmask of non-volatile registers saved on the guest stack according to each PE `.pdata` RUNTIME_FUNCTION's
+/// UNWIND_CODEs (`UWOP_PUSH_NONVOL`, `UWOP_SAVE_NONVOL`, `UWOP_SAVE_NONVOL_FAR`), following `UNW_FLAG_CHAININFO` chains.
+/// Keeping these saves materialized ensures `fle_seh.c` (`unwind_one`) always reads valid register values on SEH unwind.
+fn pdata_saved_gprs(pe: &Pe<'_>) -> HashMap<u64, u16> {
+    let mut map: HashMap<u64, u16> = HashMap::new();
+    let Ok(table) = pe.function_table() else { return map };
+    for entry in table {
+        let mut mask = 0u16;
+        let mut cur_rva = entry.function.unwind_rva;
+        for _ in 0..64 {
+            let Ok(ui) = pe.unwind_info(cur_rva) else { break };
+            let count = ui.count_of_codes as usize;
+            if let Ok(codes) = pe.slice_at_rva(cur_rva.saturating_add(4), 2 * count) {
+                let mut i = 0usize;
+                while i < count {
+                    let op_info = codes[2 * i + 1];
+                    let op = op_info & 0x0f;
+                    let info = (op_info >> 4) & 0x0f;
+                    match op {
+                        0 => {
+                            mask |= 1u16 << info;
+                            i += 1;
+                        }
+                        1 => i += if info == 0 { 2 } else { 3 },
+                        2 | 3 | 6 | 10 => i += 1,
+                        4 => {
+                            mask |= 1u16 << info;
+                            i += 2;
+                        }
+                        5 => {
+                            mask |= 1u16 << info;
+                            i += 3;
+                        }
+                        7 | 9 => i += 3,
+                        8 => i += 2,
+                        _ => i += 1,
+                    }
+                }
+            }
+            match ui.chained {
+                Some(ch) => cur_rva = ch.unwind_rva,
+                None => break,
+            }
+        }
+        if mask != 0 {
+            let pva = pe.rva_to_va(entry.primary.begin_rva);
+            *map.entry(pva).or_insert(0) |= mask;
+            let fva = pe.rva_to_va(entry.function.begin_rva);
+            *map.entry(fva).or_insert(0) |= mask;
+        }
+    }
+    map
 }
 
 pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Config) -> Result<Compiled, String> {
@@ -542,6 +675,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         let mut flo = None;
         if fun.nodes.values().any(|n| matches!(n, ir::Node::Bad)) {
             err = Some("undecodable or out-of-text instruction".to_string());
+        } else if let Some(u) = fun.blocks.iter().find_map(|b| if let ir::Term::Unsup(e) = &b.term { Some(e.clone()) } else { None }) {
+            err = Some(u);
         } else {
             match cfg::analyze(&fun.blocks) {
                 Err(e) => err = Some(e),
@@ -573,10 +708,38 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         let opaque = cfgo.is_none();
         F { fun, cfg: cfgo, fl: flo, err, callees: vec![], closed: false, direct, opaque }
     };
+    let hybrid = conf.hybrid_r.is_some();
+    let prune_hybrid_only = hybrid && !conf.census && conf.hybrid_only.is_some();
     let none: HashSet<u64> = HashSet::new();
-    for &e in &entries {
-        let f = mk(e, &none, &mut fx, &mut rep);
-        funs.insert(e, f);
+    if prune_hybrid_only {
+        let only = conf.hybrid_only.as_ref().unwrap();
+        let mut work: Vec<u64> = only.iter().copied().filter(|e| entries.contains(e)).collect();
+        work.sort_unstable();
+        while let Some(e) = work.pop() {
+            if funs.contains_key(&e) {
+                continue;
+            }
+            let f = mk(e, &none, &mut fx, &mut rep);
+            for g in call_targets(&f.fun) {
+                if entries.contains(&g) && !funs.contains_key(&g) {
+                    work.push(g);
+                }
+            }
+            funs.insert(e, f);
+        }
+    } else {
+        for &e in &entries {
+            let f = mk(e, &none, &mut fx, &mut rep);
+            funs.insert(e, f);
+        }
+    }
+    let mut extra_called_from_c: HashSet<u64> = HashSet::new();
+    if prune_hybrid_only {
+        for &u in &entries {
+            if !funs.contains_key(&u) {
+                raw_call_targets_into(u, &a, &entries, &funs, &mut extra_called_from_c);
+            }
+        }
     }
     // A jmp that fe-decode resolved to the entry of a function that this backend cannot analyse (opaque) cannot be a tail call of it; it goes back to the lookup of the slot's value at run time
     // (`TailIndirect`, the C path's dispatch in hybrid mode): the engine's IPP dispatch stubs (`mov rax,[slot]; jmp rax`) are of that kind.
@@ -655,7 +818,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     let no_xplans: HashMap<u64, xabi::XPlan> = HashMap::new();
-    let dry = Ctx { c_mode, c_imp: &c_imp_dry, c_dispatch: 0, unreach: u32::from(c_mode), ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0 };
+    let dry = Ctx { c_mode, c_imp: &c_imp_dry, c_dispatch: 0, ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0 };
     let no_skip: HashSet<u64> = HashSet::new();
     // decision 0185: a function whose dry-run wasm body exceeds the limits of the Config (bytes, locals, bytes x locals) stays on the C path
     let (lim_bytes, lim_locals, lim_cost) = (conf.max_fn_bytes, conf.max_fn_locals, conf.max_fn_cost);
@@ -663,6 +826,10 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     for &k in &keys {
         let f = funs.get_mut(&k).unwrap();
         if f.err.is_some() {
+            continue;
+        }
+        if !conf.census && conf.hybrid_only.as_ref().is_some_and(|only| !only.contains(&k)) {
+            f.err = Some("not selected for the new backend (hybrid)".to_string());
             continue;
         }
         let mut st = LowerStats::default();
@@ -707,7 +874,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     // decision 0270b (mt3w): a function whose flags a caller on the C path reads after the call stays on the C path (the wrapper of a direct function writes no flag to `FL`; flagread.rs)
     if conf.hybrid_r.is_some() {
         loop {
-            let c_path: HashSet<u64> = funs.iter().filter(|(_, f)| f.err.is_some()).map(|(&k, _)| k).collect();
+            let c_path: HashSet<u64> = entries.iter().copied().filter(|k| funs.get(k).map_or(true, |f| f.err.is_some())).collect();
             let hit: Vec<u64> = flagread::read_after_call(&a, &c_path).into_iter().filter(|t| funs.get(t).map_or(false, |f| f.err.is_none())).collect();
             if hit.is_empty() {
                 break;
@@ -722,7 +889,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     for f in funs.values_mut() {
         f.closed = f.err.is_none();
     }
-    let hybrid = conf.hybrid_r.is_some();
     // decision 0252 (what decision 0181 had as the opt-in `--opaque-stub`): a function whose flow analysis fails only because a flag is used in a way that has no recipe (`shr r, cl` followed by `jae` or `adc`:
     // the flags depend on cl == 0; a flag merged from such a definition; AF) has no flow graph, so it was opaque and every caller stayed on the C path. It is an ordinary function of the C path all the same: a compiled
     // caller calls it as a stub (the registers of the Windows x64 convention; every XMM passed and returned). A function that reads a flag that is live INTO it, or that cannot be decoded, stays opaque: its caller's flags
@@ -742,7 +908,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         propagate_closed(&mut funs, &conf.roots);
     }
     // which root reasons block the most functions (by reverse reachability over the direct call graph)
-    {
+    if conf.census {
         let mut callers: HashMap<u64, Vec<u64>> = HashMap::new();
         for (&k, f) in &funs {
             for b in &f.fun.blocks {
@@ -780,9 +946,10 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
         rep.blocked = blocked;
     }
+    let pdata_saved: HashMap<u64, u16> = if hybrid { pdata_saved_gprs(&pe) } else { HashMap::new() };
     let sol = loop {
         let closed: Vec<u64> = funs.iter().filter(|(_, f)| if hybrid { !f.opaque && f.cfg.is_some() } else { f.closed }).map(|(&k, _)| k).collect();
-        let sol = solve(&funs, &closed, &nocfg, &effs, conf, &mut fx);
+        let sol = solve(&funs, &closed, &nocfg, &effs, &extra_called_from_c, &pdata_saved, conf, &mut fx);
         rep.pres_iterations += sol.pres_iterations;
         rep.sig_iterations += sol.sig_iterations;
         rep.indirect_violations = sol.violations.len();
@@ -905,10 +1072,9 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     let c_dispatch = if c_mode { module.import_func("c", "fle_hyb_dispatch", FuncType { params: vec![Ty::I64], results: vec![] }) } else { 0 };
-    // Issue #1386: the named stop before each `unreachable` of the compiled code (lower.rs trap_named): the C runtime prints the site, then the trap follows
-    let c_unreach = if c_mode { module.import_func("c", "fle_hyb_unreachable", FuncType { params: vec![Ty::I32, Ty::I64, Ty::I64], results: vec![] }) } else { 0 };
     let gs_ld = if c_mode { module.import_func("c", "fle_hyb_gs_ld8", FuncType { params: vec![Ty::I64], results: vec![Ty::I64] }) } else { 0 };
-    let ti_slice = if typed { module.import_func("c", "fle_hyb_slice", FuncType { params: vec![], results: vec![] }) } else { 0 };
+    let need_slice = typed || (conf.xmod_dispatch && typed_cfg.is_some() && !closed.is_empty());
+    let ti_slice = if need_slice { module.import_func("c", "fle_hyb_slice", FuncType { params: vec![], results: vec![] }) } else { 0 };
     let loop_slice = if typed_cfg.is_some() && any_loop {
         module.import_func("c", "fle_hyb_loop_slice", FuncType { params: vec![], results: vec![] })
     } else {
@@ -1066,7 +1232,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         fast_ind_leaves.sort();
         fast_ind_leaves.truncate(4);
     }
-    let cx = Ctx { c_mode, c_imp: &c_imp, c_dispatch, unreach: c_unreach, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice };
+    let cx = Ctx { c_mode, c_imp: &c_imp, c_dispatch, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice };
     let mut rows: Vec<FnRow> = Vec::new();
     for &k in &closed {
         let f = &funs[&k];
@@ -1348,6 +1514,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     if hybrid {
         let n0 = module.funcs.len();
         let r = hybrid_r as i32;
+        let mut wrappers: Vec<(u64, u32)> = Vec::with_capacity(closed.len());
         for &k in &closed {
             let sg = sigs[&k];
             let res = sg.results();
@@ -1410,7 +1577,112 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             if conf.names {
                 module.names.push((idx, format!("f_{k:x}")));
             }
-            exports.push((format!("f_{k:x}"), idx));
+            if conf.xmod_dispatch {
+                wrappers.push((k, idx));
+            } else {
+                exports.push((format!("f_{k:x}"), idx));
+            }
+        }
+        if conf.xmod_dispatch {
+            // Export one pure-WASM `xmod_call(va: i32, count_progress: i32) -> i32` dispatcher instead of thousands of `f_<va>` exports.
+            let xslot_ft = FuncType { params: vec![Ty::I32, Ty::I32], results: vec![Ty::I32] };
+            let xmod_idx = if wrappers.is_empty() || text_hi <= text_lo {
+                let mut c = Code::new();
+                c.i32_const(0);
+                module.add_func(xslot_ft, Body { locals: vec![], code: c })
+            } else {
+                let xmod_tick = if let (Some((lim, _, _)), Some(pa)) = (typed_cfg, conf.hybrid_progress) {
+                    let mut c = Code::new();
+                    c.local_get(0);
+                    c.if_();
+                    c.i32_const(0);
+                    c.i32_const(0);
+                    c.i64_load(pa);
+                    c.i64_const(1);
+                    c.i64_add();
+                    c.local_tee(1);
+                    c.i64_store(pa);
+                    c.local_get(1);
+                    c.i32_const(0);
+                    c.i64_load(lim);
+                    c.i64_ge_u();
+                    c.if_();
+                    c.call(ti_slice);
+                    c.end();
+                    c.end();
+                    Some(module.add_func(FuncType { params: vec![Ty::I32], results: vec![] }, Body { locals: vec![(1, Ty::I64)], code: c }))
+                } else {
+                    None
+                };
+                let xmod_k = ((wrappers.len() as u32) / 4).max(4).next_power_of_two().trailing_zeros().clamp(2, 14);
+                let m_xmod = 1usize << xmod_k;
+                let xslot_ty = module.type_index(xslot_ft.clone());
+                let xmod_miss = {
+                    let mut c = Code::new();
+                    c.i32_const(0);
+                    module.add_func(xslot_ft.clone(), Body { locals: vec![], code: c })
+                };
+                let slot_of = |va: u64| -> usize { (((va as u32).wrapping_sub(text_lo as u32)).wrapping_mul(0x9E37_79B1) >> (32 - xmod_k)) as usize };
+                let mut buckets: Vec<Vec<(u64, u32)>> = vec![Vec::new(); m_xmod];
+                for &(va, widx) in &wrappers {
+                    buckets[slot_of(va)].push((va, widx));
+                }
+                let mut xtable: Vec<u32> = vec![xmod_miss; m_xmod];
+                for (si, items) in buckets.iter().enumerate() {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let mut c = Code::new();
+                    for &(va, widx) in items {
+                        c.local_get(0);
+                        c.i32_const(va as i32);
+                        c.i32_eq();
+                        c.if_();
+                        if let Some(tk) = xmod_tick {
+                            c.local_get(1);
+                            c.call(tk);
+                        }
+                        c.call(widx);
+                        c.i32_const(1);
+                        c.return_();
+                        c.end();
+                    }
+                    c.i32_const(0);
+                    xtable[si] = module.add_func(xslot_ft.clone(), Body { locals: vec![], code: c });
+                }
+                let xmod_base = module.table_size.unwrap_or(0);
+                module.table_size = Some(xmod_base + m_xmod as u32);
+                module.elems.push((xmod_base, xtable));
+                let span = (text_hi - text_lo) as u32;
+                let mut c = Code::new();
+                c.local_get(0);
+                c.i32_const(text_lo as i32);
+                c.i32_sub();
+                c.local_tee(2);
+                c.i32_const(span as i32);
+                c.i32_ge_u();
+                c.if_();
+                c.i32_const(0);
+                c.return_();
+                c.end();
+                c.local_get(0);
+                c.local_get(1);
+                c.local_get(2);
+                c.i32_const(0x9E37_79B1u32 as i32);
+                c.i32_mul();
+                c.i32_const((32 - xmod_k) as i32);
+                c.i32_shr_u();
+                if xmod_base != 0 {
+                    c.i32_const(xmod_base as i32);
+                    c.i32_add();
+                }
+                c.call_indirect(xslot_ty, 0);
+                module.add_func(xslot_ft, Body { locals: vec![(1, Ty::I32)], code: c })
+            };
+            if conf.names {
+                module.names.push((xmod_idx, "xmod_call".into()));
+            }
+            exports.push(("xmod_call".into(), xmod_idx));
         }
         rep.wrapper_bytes = module.bodies[n0..].iter().map(|b| b.code.len() + 1).sum();
     }
@@ -1426,22 +1698,29 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     rep.module_bytes = wasm.len();
     let mut all_rows: Vec<FnRow> = Vec::new();
     let mut closed_rows: HashMap<u64, FnRow> = rows.into_iter().map(|r| (r.va, r)).collect();
-    for (&k, f) in &funs {
-        if let Some(mut r) = closed_rows.remove(&k) {
-            if conf.census {
-                r.callees = call_targets(&f.fun);
+    for &k in &entries {
+        if let Some(f) = funs.get(&k) {
+            if let Some(mut r) = closed_rows.remove(&k) {
+                if conf.census {
+                    r.callees = call_targets(&f.fun);
+                }
+                all_rows.push(r);
+            } else {
+                let reason = f.err.clone().unwrap_or_else(|| "?".into());
+                let c = rep.reasons.entry(first_word(&reason)).or_insert((0, 0));
+                c.0 += 1;
+                c.1 += f.fun.nodes.len();
+                let mut direct = f.direct.clone();
+                if direct.is_empty() && !reason.starts_with("calls a function") && !reason.starts_with("tail-jumps") {
+                    direct.push(reason.clone());
+                }
+                all_rows.push(FnRow { va: k, insns: f.fun.nodes.len(), native_bytes: f.fun.bytes(), status: reason, direct, callees: if conf.census { call_targets(&f.fun) } else { vec![] }, sig_in: sigs.get(&k).map_or(0, |g| g.inr), sig_out: sigs.get(&k).map_or(0, |g| g.out), ..Default::default() });
             }
-            all_rows.push(r);
         } else {
-            let reason = f.err.clone().unwrap_or_else(|| "?".into());
+            let reason = "not selected for the new backend (hybrid)".to_string();
             let c = rep.reasons.entry(first_word(&reason)).or_insert((0, 0));
             c.0 += 1;
-            c.1 += f.fun.nodes.len();
-            let mut direct = f.direct.clone();
-            if direct.is_empty() && !reason.starts_with("calls a function") && !reason.starts_with("tail-jumps") {
-                direct.push(reason.clone());
-            }
-            all_rows.push(FnRow { va: k, insns: f.fun.nodes.len(), native_bytes: f.fun.bytes(), status: reason, direct, callees: if conf.census { call_targets(&f.fun) } else { vec![] }, sig_in: sigs.get(&k).map_or(0, |g| g.inr), sig_out: sigs.get(&k).map_or(0, |g| g.out), ..Default::default() });
+            all_rows.push(FnRow { va: k, status: reason, ..Default::default() });
         }
     }
     rep.rows = all_rows;
@@ -1472,7 +1751,7 @@ fn liveness(
     let mut in_w = vec![0u16; n];
     let mut calls: Vec<(u64, u16)> = Vec::new();
     let mut ind: Vec<u16> = Vec::new();
-    let sig_of = |g: u64| sigs.get(&g).copied().unwrap_or_default();
+    let sig_of = |g: u64| sigs.get(&g).copied().unwrap_or(Sig { inr: ALL_REGS, ins: ARG_REGS | (1 << RAX), out: VOLATILE, rsp: 0 });
     let mod_of = |g: u64| !pres.get(&g).copied().unwrap_or(0) & ALL_REGS;
     let mut changed = true;
     while changed {
@@ -1670,5 +1949,38 @@ fn xmm_check(f: &F, effs: &HashMap<u64, Eff>) -> Result<(), String> {
     match bad {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn liveness_opaque_tail_callee_uses_conservative_sig() {
+        let blocks = vec![
+            ir::Block { start: 0x1000, insns: vec![], term: ir::Term::Jmp(1), succs: vec![1] },
+            ir::Block { start: 0x2000, insns: vec![], term: ir::Term::Tail(0x2000), succs: vec![] },
+        ];
+        let cfg = cfg::analyze(&blocks).unwrap();
+        let f = F {
+            fun: ir::Fun { entry: 0x1000, nodes: BTreeMap::new(), blocks, demoted: HashSet::new() },
+            cfg: Some(cfg),
+            fl: None,
+            err: None,
+            callees: vec![],
+            closed: false,
+            direct: vec![],
+            opaque: false,
+        };
+        let effs = HashMap::new();
+        let sigs = HashMap::new();
+        let pres = HashMap::new();
+        let noreturn = HashSet::new();
+        let skip = HashSet::new();
+        let (in_w, in_s, calls, _) = liveness(&f, &effs, &sigs, &pres, &noreturn, 1 << RAX, &skip);
+        assert_eq!(in_w, ALL_REGS, "weak liveness must spill all GPRs into an opaque tail callee");
+        assert_eq!(in_s, ARG_REGS | (1 << RAX), "strict liveness must demand Win64 arg regs + rax");
+        assert_eq!(calls, vec![(0x2000, 1 << RAX)]);
     }
 }

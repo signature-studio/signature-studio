@@ -42,6 +42,7 @@ static uint64_t log_ret[LOG_MAX];
 static size_t log_n;
 static char last_msg[512] = "(none)";
 static char full_msg[4096] = "";
+static int last_msg_locked = 0;
 static uint64_t call_limit = HARNESS_MAX_CALLS;
 static size_t depth_max;
 void (*trace_limit_hook)(void) = NULL;
@@ -49,21 +50,48 @@ void (*trace_abort_hook)(void) = NULL;
 int __real_fputs(const char *s, FILE *f);
 static volatile int reporting;
 
-int __wrap_fputs(const char *s, FILE *f) {
+static int is_fatal_msg(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strncmp(s, "fle: warn:", 10) == 0 || strncmp(s, "fle-warns:", 10) == 0 || strncmp(s, "window-api:", 11) == 0 || strncmp(s, "fle-imp ", 8) == 0)
+        return 0;
+    if (strncmp(s, "fle: ", 5) == 0) return 1;
+    if (strstr(s, "not a known function entry") || strstr(s, "unsupported instruction") ||
+        strstr(s, "undefined flag") || strstr(s, "shift count") ||
+        strstr(s, "[fle_addr_hi32]") || strstr(s, "[fle_null_av]") || strstr(s, "is not modeled"))
+        return 1;
+    return 0;
+}
+
+static void record_stderr_msg(const char *s) {
+    if (last_msg_locked || !s || !s[0]) return;
+    if (is_fatal_msg(s)) {
+        snprintf(last_msg, sizeof last_msg, "%s", s);
+        snprintf(full_msg, sizeof full_msg, "%s", s);
+        last_msg_locked = 1;
+        return;
+    }
+    if (strncmp(s, "fle-warns:", 10) == 0 || strncmp(s, "fle: warn:", 10) == 0 ||
+        strncmp(s, "window-api:", 11) == 0 || strncmp(s, "fle-imp ", 8) == 0 || s[0] == '\n')
+        return;
     snprintf(last_msg, sizeof last_msg, "%s", s);
     snprintf(full_msg, sizeof full_msg, "%s", s);
+}
+
+int __wrap_fputs(const char *s, FILE *f) {
+    if (f == stderr) record_stderr_msg(s);
     return __real_fputs(s, f);
 }
 
 int __wrap_fprintf(FILE *f, const char *fmt, ...) {
     va_list ap;
     int r;
-    va_start(ap, fmt);
-    vsnprintf(last_msg, sizeof last_msg, fmt, ap);
-    va_end(ap);
-    va_start(ap, fmt);
-    vsnprintf(full_msg, sizeof full_msg, fmt, ap);
-    va_end(ap);
+    if (f == stderr && !last_msg_locked) {
+        char tmp[4096];
+        va_start(ap, fmt);
+        vsnprintf(tmp, sizeof tmp, fmt, ap);
+        va_end(ap);
+        record_stderr_msg(tmp);
+    }
     va_start(ap, fmt);
     r = vfprintf(f, fmt, ap);
     va_end(ap);
@@ -159,7 +187,7 @@ uint64_t trace_call_count(void) { return calls; }
 
 /* Census accessors (census/census.h), as in trace_native.c. */
 const char *trace_full_message(void) { return full_msg; }
-void trace_message_reset(void) { full_msg[0] = 0; }
+void trace_message_reset(void) { full_msg[0] = 0; last_msg_locked = 0; }
 size_t trace_depth(void) { return depth; }
 size_t trace_depth_max(void) { return depth_max; }
 void trace_set_depth(size_t d) { depth = d; }
@@ -196,6 +224,7 @@ static const char *abort_kind(void) {
     if (strstr(last_msg, "undefined flag")) return "fle_rd (undefined flag read)";
     if (strstr(last_msg, "shift count")) return "fle_bad_count";
     if (strstr(last_msg, "[fle_addr_hi32]")) return "fle_addr_hi32 (guest address above 32 bits, wasm)";
+    if (strstr(last_msg, "[fle_null_av]")) return "fle_null_av (guest NULL-page access violation, wasm)";
     return "(not a runtime message)";
 }
 

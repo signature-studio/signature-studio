@@ -2,11 +2,11 @@
 
 ## 5 回目の試行(受け入れを通した。main の取り込みは次の run に残した)
 
-判定: 受理(受け入れコマンドの終了コード 0。2026-11-24 22:22 → 00:38 UTC の run。1 回目の受け入れは 23:39 UTC に measure の段で落ちた。原因と直しは下)。測定の値は runner の値。この機械とは別枠。nproc = 4。loadavg は起動確認の時点で 1.52 1.30 1.84。
+判定: 受理(受け入れコマンドの終了コード 0。2026-11-24 22:22 → 00:38 UTC の run。1 回目の受け入れは 23:39 UTC に measure ステップで落ちた。原因と直しは下)。測定の値は runner の値。この機械とは別枠。nproc = 4。loadavg は起動確認の時点で 1.52 1.30 1.84。
 
 ### 変えたこと
 
-- 前回の取り込みの衝突(`lift/crates/fe-build/src/main.rs`・`tests/plan/bundle.txt`・`spec/workflow.test.sh`)を解消した(commit 6421e811)。HEAD(main)の版を土台に、`plugin_steps` を OTT と Vital の 2 件にした。bundle の計画は有る時 4 段、無い時は `bundle-no-external.txt` の 2 段。
+- 前回の取り込みの衝突(`lift/crates/fe-build/src/main.rs`・`tests/plan/bundle.txt`・`spec/workflow.test.sh`)を解消した(commit 6421e811)。HEAD(main)の版を土台に、`plugin_steps` を OTT と Vital の 2 件にした。bundle の計画は有る時 4 段階、無い時は `bundle-no-external.txt` の 2 段階。
 - 1 回目の受け入れの落ち: `measure.mjs vital` が `LinkError: Import #9 "env" "fle_clip_host_read"`。main の #1389 で runtime に `fle_clip.c` が入り、plugin の wasm(OTT も)が `fle_clip_host_read`・`fle_clip_host_write` を import するようになったが、`app/src/plugins/ott-host.ts` の `env` に答えが無かった。直し(commit ec1cbc37): `fle_clip_host_read: () => 0`(page の読みは無し。runtime の `os_text_read` は 0 を「文字列なし」で扱う)、`fle_clip_host_write: () => undefined`(書きは捨てる)。
 
 ### 検査
@@ -25,16 +25,16 @@
 
 ### lift・import(この run の生成物から数え直した)
 
-- lift(`--pdata`): 関数 33,567(44 単位)、生成した命令 2,090,660 件、扱えた 1,885,965 件、扱えない 204,695 件(232 種)。前回までと同じ値。
-- `IPPCODE`: 130,738 件のうち扱えた 107,380 件、扱えない 23,358 件(52 種。うち 50 種は AVX・FMA の V* 命令、残りは `Pushfq`・`Fxsave`)。`IPPDATA`: 命令 0 件(データだけ)。この数は前回の記録の値で、この run の log には節ごとの内訳が無い。
+- lift(`--pdata`): 関数 33,567(44 単位)、生成した命令 2,090,660 件、扱えた 1,885,965 件、扱えない 204,695 件(232 種類)。前回までと同じ値。
+- `IPPCODE`: 130,738 件のうち扱えた 107,380 件、扱えない 23,358 件(52 種類。うち 50 種類は AVX・FMA の V* 命令、残りは `Pushfq`・`Fxsave`)。`IPPDATA`: 命令 0 件(データだけ)。この数は前回の記録の値で、この run の log には節ごとの内訳が無い。
 - import: 501 件(序数 16 件を含む)。TABLE と VST の関数を除いた 286 件のうち、runtime の既存の定義が 26 件、`vst_crt.c` の答えが 81 件(関数の定義 48 件と、マクロ(`MATH_*`・`WCT_*`)の 33 件)、名前のある停止が 179 件(一覧は下の「名前のある停止の一覧」)。
 - stub の行(`vst3a_stubs.c`)は 260 件(286 − runtime の 26)。そのうち `vst_crt.c` が答える 81 件を除くと 179 件。
 
 ### main の取り込み(この run の work.diff を、後の commit で main の上に載せ直した)
 
 - origin/main(505ba780)は、この作業の後に 65 件先に進んでいる。取り込む(`git pull --no-rebase`)と 7 件が衝突する: `app/src/plugins/ott-host.ts`・`lift/crates/fe-build/src/main.rs`・`tests/plan/bundle.txt`・`lift/harness/vst/mk_stubs.mjs`・`lift/harness/web/mt1/plugin-worker/main_vst_ext.c`・`lift/harness/web/pack.args`・`spec/workflow.test.sh`。
-- 解消の方針(この run で試して、以下の確かめまで通した。fe-build 19 件・spec 445 件・guard 67 件): main 側を土台にする。(1) `plugin_steps` は `["ott", "serum2", "vital"]`、`bundle.txt` は 5 段(ott・serum2・vital の build.sh、seed、pack)。(2) `pack.args` は serum2 の行の後に vital の行。(3) `ott-host.ts` は main に無い `fle_clip_host_read: () => 0` を足す。(4) `mk_stubs.mjs` は main の序数の判定(`o.answer`)と、こちらの `cstr(api)`。(5) `main_vst_ext.c` は main の版(note-on は main に在る)。(6) spec は manifest の見本に ott・serum2・vital の 3 件、NX の段数は正規表現(`stage bundle: [0-9]* `)、文言は (ott・serum2・vital)。
-- 取り込んだ後の受け入れは、この run では通せなかった。main の #1373(`5395f429`)が `vfs-seed-idle1.tsv` に demo の素材 21 行を足しており、この run の `lift/out-app/host`(古い seed で展開した木)に無い。`fe-build bundle` の `pack-seed.mjs` が `Used by demo projects/DEDZII - NIGHT TERROR/01 DEDZII - NIGHT TERROR - FLEX Croak.ogg` で落ちた。展開は extract の段(インストーラを R2 から取る)でしか作り直せないため、取り込みの後の受け入れは、この run では通せなかった。その後、6 回目の試行で、この解消(上の (1)〜(6))を main の上に載せ直して commit した。載せ直した後の受け入れ(extract の木を作り直す run)は、その commit では実施していない。push 後の deploy(fe-build engine)で確かめる。
+- 解消の方針(この run で試して、以下の確かめまで通した。fe-build 19 件・spec 445 件・guard 67 件): main 側を土台にする。(1) `plugin_steps` は `["ott", "serum2", "vital"]`、`bundle.txt` は 5 段階(ott・serum2・vital の build.sh、seed、pack)。(2) `pack.args` は serum2 の行の後に vital の行。(3) `ott-host.ts` は main に無い `fle_clip_host_read: () => 0` を足す。(4) `mk_stubs.mjs` は main の序数の判定(`o.answer`)と、こちらの `cstr(api)`。(5) `main_vst_ext.c` は main の版(note-on は main に在る)。(6) spec は manifest の見本に ott・serum2・vital の 3 件、NX ステップ数は正規表現(`stage bundle: [0-9]* `)、文言は (ott・serum2・vital)。
+- 取り込んだ後の受け入れは、この run では通せなかった。main の #1373(`5395f429`)が `vfs-seed-idle1.tsv` に demo の素材 21 行を足しており、この run の `lift/out-app/host`(古い seed で展開した木)に無い。`fe-build bundle` の `pack-seed.mjs` が `Used by demo projects/DEDZII - NIGHT TERROR/01 DEDZII - NIGHT TERROR - FLEX Croak.ogg` で落ちた。展開は extract ステップ(インストーラを R2 から取る)でしか作り直せないため、取り込みの後の受け入れは、この run では通せなかった。その後、6 回目の試行で、この解消(上の (1)〜(6))を main の上に載せ直して commit した。載せ直した後の受け入れ(extract のツリーを作り直す run)は、その commit では実施していない。push 後の deploy(fe-build engine)で確かめる。
 
 ## 4 回目の試行(取り込みの衝突を解消して、受け入れを通した)
 
@@ -42,7 +42,7 @@
 
 ### 変えたこと
 
-- 取り込みの衝突(`lift/crates/fe-build/src/main.rs`)を解消した。main の版(外部のインストーラの有無の判定 `external_present`・`external_in`・`pack_args`)を残し、`ott_steps` を `plugin_steps`(OTT と Vital の 2 件を並べる)に変えた。bundle の計画は有る時 4 段(OTT・Vital・seed・pack)、無い時 2 段(`bundle-no-external.txt`)。
+- 取り込みの衝突(`lift/crates/fe-build/src/main.rs`)を解消した。main の版(外部のインストーラの有無の判定 `external_present`・`external_in`・`pack_args`)を残し、`ott_steps` を `plugin_steps`(OTT と Vital の 2 件を並べる)に変えた。bundle の計画は有る時 4 段階(OTT・Vital・seed・pack)、無い時 2 段階(`bundle-no-external.txt`)。
 - `spec/workflow.test.sh` の (v) を、2 件の外部プラグインに合わせた: 段数の正規表現(`stage bundle: [0-9]*`)、`--lazy-file` の全件の削除(`g`)、Vital の作る段と lazy の元の検査を足した。deploy.yml(t) の固定の manifest に `plugins/vital.wasm` を足した(本番の検査は pack.args の全件を manifest で見る)。
 
 ### 検査
@@ -72,7 +72,7 @@
 
 ### 変えたこと
 
-- 衝突の解消: `lift/harness/web/pack.args` は、OTT の行と Vital の行の両方を残した(OTT を先)。`lift/crates/fe-build/tests/plan/bundle.txt` は main の版(OTT の段)に Vital の段を足した(4 段。pack-assets の行に Vital の lazy 行を足した)。
+- 衝突の解消: `lift/harness/web/pack.args` は、OTT の行と Vital の行の両方を残した(OTT を先)。`lift/crates/fe-build/tests/plan/bundle.txt` は main の版(OTT ステップ)に Vital ステップを足した(4 段階。pack-assets の行に Vital の lazy 行を足した)。
 - `lift/crates/fe-build/src/main.rs`: `ott_steps` を `plugin_steps`(OTT と Vital の 2 件を並べる)に変えた。bundle の計画(`bundle_plan_steps`)と実行(`bundle`)の両方が `build.sh vital lift/out-app/external lift/out-app/plugins/vital` を通る。本番の `fe-build bundle` が `plugins/vital.wasm` の元を作る(`spec/workflow.test.sh` の (v) が見る形)。
 - 前回の試行の変更(`vst_crt.c`・`mk_stubs.mjs`・`main_vst_ext.c`・`build.sh`・`seeds/vital.txt`)は、そのまま取り込んだ。
 
@@ -89,15 +89,15 @@
 - 起動確認(`boot.json`): `state` engine-idle、`error` null、`standIn` false、`elapsedMs` 10,371。P1(10 秒以内)は 371 ms 超えた。前回は 10,566。原因は未確認。Vital の wasm は lazy 行で起動後に取るので、起動前に取る量は増えていない(起動時間への影響は測っていない。未確認)。
 - manifest の lazy: `vital.wasm`(`plugins/vital.wasm`)、size 115,538,297 B、br の encodedSize 7,376,525 B、sha256 `f847e7a5227b71a2983825aa2bd4bd608dc482fed0ccc50b0fd0f17097fd78ef`。
 - 到着時刻: 未測定(受け入れの範囲に無い)。
-- OTT の wasm: 同じ bundle の段で作り直した(`build: done lift/out-app/plugins/ott (vst-ext.wasm 27803120 bytes)`)。OTT の 1 ブロックの測定は、この受け入れの範囲に無い(未確認)。Serum 2 は bundle の計画に無いので、作り直していない。
+- OTT の wasm: 同じ bundle ステップで作り直した(`build: done lift/out-app/plugins/ott (vst-ext.wasm 27803120 bytes)`)。OTT の 1 ブロックの測定は、この受け入れの範囲に無い(未確認)。Serum 2 は bundle の計画に無いので、作り直していない。
 
 ### lift(この runner の値。今回の入力で作り直した)
 
-- 関数 33,567(分割 44 単位)、生成 C の命令 2,090,660 件、扱えない命令 204,695 件(232 種)。前回の所見(27,077 関数・204,668 件・229 種)と数が違う。差の原因は未確認。
+- 関数 33,567(分割 44 単位)、生成 C の命令 2,090,660 件、扱えない命令 204,695 件(232 種類)。前回の所見(27,077 関数・204,668 件・229 種類)と数が違う。差の原因は未確認。
 - `.text`(VA 0x2001000〜): 1,959,922 件のうち、扱えない 181,337 件。
-- `IPPCODE`(VA 0x28a6000〜0x29410cd): 130,738 件。扱えた 107,380 件(109 種)、扱えない 23,358 件(52 種)。扱えない 52 種のうち 50 種は AVX・FMA の V* 命令で、残りは `Pushfq` と `Fxsave`。件数の多い順に `Vaddps` 3,182・`Vsubps` 3,182・`Vmulps` 2,724・`Vmovapd` 2,720・`Vsubpd` 1,802・`Vaddpd` 1,802(生成 C の行の数)。
+- `IPPCODE`(VA 0x28a6000〜0x29410cd): 130,738 件。扱えた 107,380 件(109 種類)、扱えない 23,358 件(52 種類)。扱えない 52 種類のうち 50 種類は AVX・FMA の V* 命令で、残りは `Pushfq` と `Fxsave`。件数の多い順に `Vaddps` 3,182・`Vsubps` 3,182・`Vmulps` 2,724・`Vmovapd` 2,720・`Vsubpd` 1,802・`Vaddpd` 1,802(生成 C の行の数)。
 - `IPPDATA`(VA 0x3162000、0x9c0 B): 命令は無い(データだけ)。
-- 扱えない命令の全件(232 種。lift のログの値)は、この文書の末尾の付録。
+- 扱えない命令の全件(232 種類。lift のログの値)は、この文書の末尾の付録。
 
 ### import(`mk_stubs`)
 
@@ -107,11 +107,11 @@
 ### wasm と配信
 
 - `build.sh vital` の出力: `lift/out-app/plugins/vital/vst-ext.wasm` 115,538,297 B。
-- 本番の連鎖: `fe-build bundle` が `build.sh vital` を通し、`pack-assets` が lazy の `plugins/vital.wasm` として束ねる(manifest の lazy に入る)。
+- 本番の連鎖: `fe-build bundle` が `build.sh vital` を通し、`pack-assets` が lazy の `plugins/vital.wasm` としてまとめる(manifest の lazy に入る)。
 
 ### 変えたパス(3 回目)
 
-- `lift/harness/web/pack.args`・`lift/crates/fe-build/tests/plan/bundle.txt`・`lift/crates/fe-build/src/main.rs`(衝突の解消と計画の Vital の段)。
+- `lift/harness/web/pack.args`・`lift/crates/fe-build/tests/plan/bundle.txt`・`lift/crates/fe-build/src/main.rs`(衝突の解消と計画の Vital ステップ)。
 - 前回の試行の変更は、この commit に入る(`vst_crt.c`・`mk_stubs.mjs`・`main_vst_ext.c`・`build.sh`・`seeds/vital.txt`・この文書)。
 
 ## 2 回目の試行の記録
@@ -121,7 +121,7 @@
 
 ## 結論
 
-1. 受け入れの全段が 0 で終わった(2026-11-24 12:30:53 → 13:21:15 UTC。Vital の wasm の段の後に、エンジンと bundle を作った)。
+1. 受け入れの全段が 0 で終わった(2026-11-24 12:30:53 → 13:21:15 UTC。Vital の wasm ステップの後に、エンジンと bundle を作った)。
 2. `vital.json`: `{"plugin":"vital","instantiated":true,"blockFrames":4096,"nonSilent":true,"error":null}`。
 3. `boot.json`: `state` engine-idle、`error` null、`standIn` false。`elapsedMs` は 10,566(10 秒を 0.6 秒超えた。前の試行は 11,345 と 12,376)。
 4. `manifest.json` の `lazy` に `vital.wasm`(`plugins/vital.wasm`、115,536,635 B、br 7,330,260 B)がある。
@@ -153,7 +153,7 @@
 
 ## 実測 3: import の答え
 
-- 受け入れのビルドは `fe-pe` と `fe-decode` と `gen_vst.sh` の段を通る。Vital の import は 501 件(序数 16 件を含む)。`mk_stubs.mjs` が、TABLE・harness の既存の答え(`imports-vst.txt`)・runtime の既存の定義に無い 286 件を作る。
+- 受け入れのビルドは `fe-pe` と `fe-decode` と `gen_vst.sh` ステップを通る。Vital の import は 501 件(序数 16 件を含む)。`mk_stubs.mjs` が、TABLE・harness の既存の答え(`imports-vst.txt`)・runtime の既存の定義に無い 286 件を作る。
 - 内訳: runtime の既存の定義 26 件、`lift/harness/web/mt1/plugin-worker/vst_crt.c` で答えた 81 件、名前のある停止のまま 179 件(下の一覧)。
 - `vst_crt.c` の答え(Vital の import のうち 81 件)の内容:
   - CRT の起動: `_initterm`・`_initterm_e`(関数ポインタの表を `fle_call_guest` で呼ぶ)、onexit の表(`_initialize_onexit_table`・`_register_onexit_function`・`_execute_onexit_table`・`_crt_atexit`、表は増やせる)、`_cexit`・`_configure_narrow_argv`・`_initialize_narrow_environment`・`_callnewh`・`_fpreset`・`_errno`。
@@ -163,7 +163,7 @@
   - RTTI: `__RTDynamicCast`(MSVC x64 の RTTI を読む。非仮想の基底のみ。仮想の基底は名前のある停止)。
   - 時刻: `_ftime64_s`(エポック 0 を返す。実時計は使わない)、`_gmtime64_s`・`_localtime64_s`・`_mktime64`(UTC の算術で書いた。ホストの libc は `_tzset_js` を要するので使わない)。
   - ロケール: `localeconv`(C ロケール)、`iswalnum`・`iswalpha`・`iswdigit`・`iswlower`・`iswspace`・`iswupper`・`towlower`・`towupper`(ホストの `<wctype.h>`)。
-  - 乱数: `rand`・`srand`(UCRT と同じ線形合同法。種 1。`srand` は Vital が import しないので、呼ばれない)。
+  - 乱数: `rand`・`srand`(UCRT と同じ線形合同法。シード 1。`srand` は Vital が import しないので、呼ばれない)。
   - 例外: `__std_exception_copy`・`__std_exception_destroy`(文字列を複製して持つ)。`_CxxThrowException` は巻き戻さないので停止する。停止の表示には投げられた型の名前を出す。
   - kernel32: `ReplaceFileW` は runtime の VFS の `DeleteFileW` と `MoveFileW` で答える(バックアップ付きは名前のある停止)。
 - 答えを置いた理由(設計の判断): 答えは、本物の挙動を写すか、名前のある停止にするかのどちらか。写せないものは停止にした(`vst3a_unanswered` の規則どおり)。
@@ -225,7 +225,7 @@
 7. `onexit: more functions than the table keeps` → 表を増やせるようにした。
 8. `rand`・`__RTDynamicCast`・`towlower`・`_ftime64_s`・`_gmtime64_s`・`localeconv`・`__stdio_common_vswprintf` の未答 → 答えを足した。`_tzset_js` の link 失敗 → 時刻の算術に変えた。
 9. `ReplaceFileW` の未答 → 拒否の答え → 設定の parse が投げた → VFS の `DeleteFileW`・`MoveFileW` で答えた。
-10. `measure` の `nonSilent` が偽(synth にノートが無い)→ イベント入力を持つプラグインに、ブロック 0 でノートオンを送った。
+10. `measure` の `nonSilent` が false(synth にノートが無い)→ イベント入力を持つプラグインに、ブロック 0 でノートオンを送った。
 
 ## 名前のある停止の一覧(179 件、DLL ごと。関数名は生成 C の `fle_imp_<API>`)
 
@@ -255,7 +255,7 @@
 - **winmm.dll** (15): `fle_imp_midiInAddBuffer` `fle_imp_midiInClose` `fle_imp_midiInMessage` `fle_imp_midiInOpen` `fle_imp_midiInPrepareHeader` `fle_imp_midiInReset` `fle_imp_midiInStart` `fle_imp_midiInStop` `fle_imp_midiInUnprepareHeader` `fle_imp_midiOutClose` `fle_imp_midiOutLongMsg` `fle_imp_midiOutMessage` `fle_imp_midiOutPrepareHeader` `fle_imp_midiOutUnprepareHeader` `fle_imp_timeKillEvent`
 - **ws2_32.dll** (2): `fle_imp_freeaddrinfo` `fle_imp_getaddrinfo`
 
-## 付録: 扱えない命令の全件(3 回目の試行の lift のログ。232 種)
+## 付録: 扱えない命令の全件(3 回目の試行の lift のログ。232 種類)
 
 件数は fe-lift のログの値。生成 C の `fle_unsupported` の行の数と一致する(節の区別はしない。IPPCODE の内訳は本文)。
 

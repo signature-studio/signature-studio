@@ -1,6 +1,6 @@
 ---
 draft: "257"
-title: "共有の DLL 4: Elastique_x64.dll を実モジュールにして、既定の曲を開いた時の『Problems loading the project』の箱を消す"
+title: "共有の DLL 4: Elastique_x64.dll を実モジュールにして、既定の曲を開いた時の『Problems loading the project』のボックスを消す"
 type: "Task"
 milestone: "M4 FL に必要な物の配布"
 parent: "012"
@@ -13,13 +13,13 @@ project: "signature-studio/3"
 
 ## 目的
 
-既定の曲(welcome-default)を開くと、今は「Problems loading the project」の箱が出る。engine は止まらないが、利用者には警告が出る。この Issue は、箱の原因と見られる `Shared\elastique_x64.dll`(Elastique)を実モジュールにして、箱を消す。
+既定の曲(welcome-default)を開くと、今は「Problems loading the project」ダイアログが出る。engine は止まらないが、利用者には警告が出る。この Issue は、ボックスの原因と見られる `Shared\elastique_x64.dll`(Elastique)を実モジュールにして、ボックスを消す。
 
 ## 背景
 
 - #1513(WavPack と oggio の実モジュール化)の後、既定の曲を開いた時の見出しが `Problems loading the project` になった(#1513 の報告の実測。起動後の既定の曲の行)。基準は `FL Studio 2026`(#1511 の受け入れ)。
 - 同じ操作で、WavPack の要求の後に、`Shared\Elastique_x64.dll` の存在の確認(`GetFileAttributesW`)が 2 を返す(仮想ボリュームに載っていない)要求が新しく出た(#1513 の報告)。`pm-work/findings/shared-dll-inventory.md` の elastique の行も同じ。
-- **因果は確かめていない。** この DLL の確認の失敗が箱の原因かは、この Issue で確かめる。確かめられなければ、箱の本文から見た欠けている物を報告に書く。
+- **因果は確かめていない。** この DLL の確認の失敗がボックスの原因かは、この Issue で確かめる。確かめられなければ、ボックスの本文から見た欠けている物を報告に書く。
 - 一覧の値(`inputs/fl-installer-files.tsv`): `Shared\elastique_x64.dll`(一覧の綴りは小文字。照合は大文字・小文字を区別しない)・4,997,632 B・依存は ws2_32.dll と kernel32.dll。SHA-256 は、この行の値を使う(本文には書かない)。
 - `ci/extract-dlls.tsv` には、この DLL の行が 2 つ在る。`lift/out-sampledec/elastique_x64.dll`(b2d2 が読む。残す)と、`lift/out-plugins/elastique_x64.dll`(この Issue の plugin.tsv が main に入ったら外す。#1513 で足した)。`spec/workflow.test.sh` の r11 の検査が、この 2 行を見ている。
 - 実モジュールの見本: `lift/plugins/lameenc/plugin.tsv`(補助。args は `--pdata --reloc-seeds --rva-tables` と `rva-tables.txt`。#1512・#1518)。
@@ -44,7 +44,7 @@ test -f lift/plugins/elastique/plugin.tsv && test "$(awk -F'\t' '$2 == "lift/out
 判定の基準:
 - 起動の確認(`boot.json`): engine-idle、`standIn` が false、`elapsedMs` が 20,000 以下。
 - 流れ A〜D の 4 行: `error` が null・`state` が engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。
-- 流れ D の見出し(`title`)が `FL Studio 2026` で始まる。`Problems loading the project` ではない。`opened` は、箱の見出しでも true になる(#1513 の報告の実測)ので、見出しを見る式が要る。流れの出力に `title` の欄が無ければ、`tools/smoke/welcome-flow.mjs` の出力に、終わりの見出し(`end.title`)を `title` として足す。既定の動作で、オプションは作らない。
+- 流れ D の見出し(`title`)が `FL Studio 2026` で始まる。`Problems loading the project` ではない。`opened` は、ボックスの見出しでも true になる(#1513 の報告の実測)ので、見出しを見る式が要る。流れの出力に `title` の欄が無ければ、`tools/smoke/welcome-flow.mjs` の出力に、終わりの見出し(`end.title`)を `title` として足す。既定の動作で、オプションは作らない。
 - `ci/extract-dlls.tsv` に `lift/out-plugins/elastique_x64.dll` の行が無く、`lift/out-sampledec/elastique_x64.dll` の行は在る。
 - `npm test --prefix app` と `cargo test --locked --manifest-path lift/Cargo.toml -p fe-build` が通る。`bash guard/scan.sh` の指摘が 0 件。
 - 差分: `lift/plugins/`・`ci/extract-dlls.tsv`・`spec/workflow.test.sh`・`tools/smoke/welcome-flow.mjs` の外に変更が無い。
@@ -58,14 +58,14 @@ test -f lift/plugins/elastique/plugin.tsv && test "$(awk -F'\t' '$2 == "lift/out
 3. 同じ commit で、表の行を外し、r11 の elastique の検査を直す。
 4. `node tools/place-plugin-dlls.mjs` の後で、`fe-build engine`。`indirect call to 0x… is not a known function entry` が出たら、args に `--pdata --reloc-seeds --rva-tables <file>` を足す(#1518 の仕組み。`rva-tables.txt` の作り方は `lift/plugins/lameenc/` と `lift/plugins/wavpack/` に倣う)。build は 1 回にする。
 5. `tools/smoke/welcome-flow.mjs` の出力に `title` を足す(上の受け入れの注記)。
-6. 流れ D の見出しが `Problems loading the project` のままなら、箱の本文を読み、足りない物を特定する。窓の子の文字は `guestText`(`tools/e2e/lib/common.mjs`)で読む。読み方は `tools/e2e/scenarios/menus/manage-files-order.mjs` に倣う。欠けた物が別の DLL なら、その名前を報告に書いて終える。
+6. 流れ D の見出しが `Problems loading the project` のままなら、ボックスの本文を読み、足りない物を特定する。ウィンドウの子の文字は `guestText`(`tools/e2e/lib/common.mjs`)で読む。読み方は `tools/e2e/scenarios/menus/manage-files-order.mjs` に倣う。欠けた物が別の DLL なら、その名前を報告に書いて終える。
 7. 受け入れを実行し、出力の行を報告に貼る。
 
 ## 報告の規則
 
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値」と書く。
-- 報告に書く: (a) plugin.tsv の hook・args・omit と、その決め方(`fe-pe`・`fe-lift` の出力の行)、(b) `fe-build engine` の elastique の行、(c) 流れ A〜D の 4 行と、流れ D の `title`、(d) 箱が出たかどうか、(e) 因果の結論(確かめた・確かめられなかった)、(f) 受け入れの各段の結果、(g) `spec/workflow.test.sh` を作業ジョブで走らせられたか、その結果。
+- 報告に書く: (a) plugin.tsv の hook・args・omit と、その決め方(`fe-pe`・`fe-lift` の出力の行)、(b) `fe-build engine` の elastique の行、(c) 流れ A〜D の 4 行と、流れ D の `title`、(d) ボックスが出たかどうか、(e) 因果の結論(確かめた・確かめられなかった)、(f) 受け入れの各段の結果、(g) `spec/workflow.test.sh` を作業ジョブで走らせられたか、その結果。
 - 「達成」「直った」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
 
 ## 制約

@@ -52,9 +52,6 @@ pub enum Kind {
     Rel32 { base: u64 },
     /// 1-byte unsigned offsets from `base`: target = base + entry. The jump is `jmp reg`.
     Rel8 { base: u64 },
-    /// #1386: a byte map at `map` (`count` bytes, one per index) names an entry of the 4-byte signed offsets from `base` (target = base + entry).
-    /// The jump is `jmp reg` after `movzx eax,[map+idx]; mov ecx,[table+rax*4]`; the table has max(map)+1 entries.
-    Map8Rel32 { base: u64, map: u64 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -210,39 +207,6 @@ pub const DSP_IPPV2_2000000: &[Spec] = &[Spec {
     kind: Kind::Rel8 { base: 0x27ad527 },
 }];
 
-/// #1386: the annotated jumps of a plugin DLL from a file of RVAs (`--rva-jumptabs FILE` of fe-wasmgen and fe-lift; lift/plugins/<name>/jumptab.tsv). The plan
-/// gives each plugin DLL its base, so the file names RVAs and the VAs are the image base plus the RVA. A header line, then one row per jump, tab separated:
-/// jmp_rva, code (the bytes of the jump, hex and space separated), func_begin_rva and func_end_rva (the span the checks of `resolve` use), table_rva, count,
-/// base_rva (a table of 4-byte signed offsets: target = image base + base_rva + entry; the kind is Rel32). An eighth column, map_rva, when it is not empty,
-/// gives the byte map of the switch (the kind is Map8Rel32; count is then the number of map bytes, and the table has max(map)+1 entries). `#` lines are notes.
-pub fn rva_table_specs(image_base: u64, text: &str) -> Result<Vec<Spec>, String> {
-    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).map_err(|e| format!("{s}: {e}"));
-    let mut out = Vec::new();
-    for (n, l) in text.lines().enumerate().filter(|(_, l)| !l.starts_with('#') && !l.trim().is_empty()).skip(1) {
-        let at = |m: &str| format!("jumptab row line {}: {m}", n + 1);
-        let f: Vec<&str> = l.split('\t').collect();
-        if f.len() < 7 {
-            return Err(at("seven columns expected"));
-        }
-        let code = f[1].split_whitespace().map(|b| u8::from_str_radix(b, 16).map_err(|e| at(&format!("code byte {b}: {e}")))).collect::<Result<Vec<u8>, String>>()?;
-        let count = f[5].trim().parse::<usize>().map_err(|e| at(&format!("count: {e}")))?;
-        let base = image_base + hex(f[6]).map_err(|e| at(&e))?;
-        let kind = match f.get(7).map(|m| m.trim()).filter(|m| !m.is_empty()) {
-            Some(m) => Kind::Map8Rel32 { base, map: image_base + hex(m).map_err(|e| at(&e))? },
-            None => Kind::Rel32 { base },
-        };
-        out.push(Spec {
-            jmp_va: image_base + hex(f[0]).map_err(|e| at(&e))?,
-            code: Box::leak(code.into_boxed_slice()),
-            func: (image_base + hex(f[2]).map_err(|e| at(&e))?, image_base + hex(f[3]).map_err(|e| at(&e))?),
-            table: image_base + hex(f[4]).map_err(|e| at(&e))?,
-            count,
-            kind,
-        });
-    }
-    Ok(out)
-}
-
 fn in_func(s: &Spec, va: u64) -> bool {
     va >= s.func.0 && va < s.func.1
 }
@@ -260,12 +224,9 @@ pub fn resolve(pe: &Pe<'_>, text: &Text<'_>, s: &Spec) -> Result<JumpTable, Stri
         Some(b) if b == s.code => {}
         _ => return Err("jump instruction bytes differ from the annotation".into()),
     }
-    if let Kind::Map8Rel32 { base, map } = s.kind {
-        return resolve_map8(pe, text, s, base, map);
-    }
     let esz: u64 = match s.kind {
         Kind::Abs64 => 8,
-        Kind::Rel32 { .. } | Kind::Map8Rel32 { .. } => 4,
+        Kind::Rel32 { .. } => 4,
         Kind::Rel8 { .. } => 1,
     };
     let size = esz * s.count as u64;
@@ -284,7 +245,7 @@ pub fn resolve(pe: &Pe<'_>, text: &Text<'_>, s: &Spec) -> Result<JumpTable, Stri
                 a.copy_from_slice(&raw[8 * k..8 * k + 8]);
                 (s.table + 8 * k as u64, u64::from_le_bytes(a))
             }
-            Kind::Rel32 { base } | Kind::Map8Rel32 { base, .. } => {
+            Kind::Rel32 { base } => {
                 let mut a = [0u8; 4];
                 a.copy_from_slice(&raw[4 * k..4 * k + 4]);
                 let t = base.wrapping_add(i32::from_le_bytes(a) as i64 as u64);
@@ -302,38 +263,9 @@ pub fn resolve(pe: &Pe<'_>, text: &Text<'_>, s: &Spec) -> Result<JumpTable, Stri
     }
     let select = match s.kind {
         Kind::Abs64 => Select::Slot,
-        Kind::Rel32 { .. } | Kind::Rel8 { .. } | Kind::Map8Rel32 { .. } => Select::Target,
+        Kind::Rel32 { .. } | Kind::Rel8 { .. } => Select::Target,
     };
     Ok(JumpTable { select, cases: cases.into_iter().collect(), origin: Origin::Annotated })
-}
-
-/// #1386: the byte-map form of `Kind::Map8Rel32`. Each map byte (one per index) names an entry of the table, so the cases are the targets of the entries
-/// the map uses. The table has max(map)+1 entries, the map `s.count` bytes; both lie in the annotated function, and every target does.
-fn resolve_map8(pe: &Pe<'_>, text: &Text<'_>, s: &Spec, base: u64, map: u64) -> Result<JumpTable, String> {
-    if s.count == 0 || (text.contains(map) && (!in_func(s, map) || !in_func(s, map + s.count as u64 - 1))) {
-        return Err("map is not inside the annotated function".into());
-    }
-    let mrva = pe.va_to_rva(map).map_err(|e| format!("map address: {e}"))?;
-    let bytes = pe.slice_at_rva(mrva, s.count).map_err(|e| format!("map bytes: {e}"))?;
-    let entries = bytes.iter().copied().max().map_or(0, |m| m as u64 + 1);
-    let size = 4 * entries;
-    if text.contains(s.table) && (!in_func(s, s.table) || !in_func(s, s.table + size - 1)) {
-        return Err("table is not inside the annotated function".into());
-    }
-    let rva = pe.va_to_rva(s.table).map_err(|e| format!("table address: {e}"))?;
-    let raw = pe.slice_at_rva(rva, size as usize).map_err(|e| format!("table bytes: {e}"))?;
-    let mut cases: BTreeMap<u64, u64> = BTreeMap::new();
-    for &b in bytes {
-        let e = b as usize;
-        let mut a = [0u8; 4];
-        a.copy_from_slice(&raw[4 * e..4 * e + 4]);
-        let t = base.wrapping_add(i32::from_le_bytes(a) as i64 as u64);
-        if !text.contains(t) || !in_func(s, t) {
-            return Err(format!("entry {e} target {t:#x} is outside the annotated function or .text"));
-        }
-        cases.insert(t, t);
-    }
-    Ok(JumpTable { select: Select::Target, cases: cases.into_iter().collect(), origin: Origin::Annotated })
 }
 
 /// Longest run of table slots `resolve_stub` accepts. The tables of dsp_ippv2_x64.dll have 6, 7 or 9.

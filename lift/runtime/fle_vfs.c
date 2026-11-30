@@ -111,12 +111,24 @@ static void fail(uint32_t err, uint64_t ret)
  * failure writes its own line: the count of a path is the count of its lines in the engine's log. */
 static void quoted_units(char *out, size_t cap, const uint16_t *w, size_t n)
 {
+    static const char hex[] = "0123456789ABCDEF";
     size_t k, o = 0;
+    if (cap == 0) return;
     if (n > MAX_PATH_UNITS) n = MAX_PATH_UNITS;
     for (k = 0; k < n; k++) {
         uint16_t c = w[k];
-        if (c >= 0x20 && c < 0x7f && c != '"') out[o++] = (char)c;
-        else o += (size_t)snprintf(out + o, cap - o, "\\u%04X", (unsigned)c);
+        if (c >= 0x20 && c < 0x7f && c != '"') {
+            if (o + 1u >= cap) break;
+            out[o++] = (char)c;
+        } else {
+            if (o + 6u >= cap) break;
+            out[o++] = '\\';
+            out[o++] = 'u';
+            out[o++] = hex[(c >> 12) & 0xfu];
+            out[o++] = hex[(c >> 8) & 0xfu];
+            out[o++] = hex[(c >> 4) & 0xfu];
+            out[o++] = hex[c & 0xfu];
+        }
     }
     out[o] = 0;
 }
@@ -545,34 +557,47 @@ static int is_device(const uint16_t *c, size_t cl)
     return (!strncmp(b, "COM", 3) || !strncmp(b, "LPT", 3)) && b[3] >= '1' && b[3] <= '9';
 }
 
-/* Naming rules from MSDN (Naming Files, Paths, and Namespaces). A name that breaks them is not given an error
- * code by the pages, so the run stops. */
+/* Naming rules from MSDN (Naming Files, Paths, and Namespaces). Invalid names (colons, reserved characters,
+ * wildcards where not allowed, trailing space/dot, device names, non-C drives) set v->bad so callers answer
+ * ERROR_INVALID_NAME (123) instead of aborting. */
 static void check_component(const char *api, vpath *v, const uint16_t *c, size_t cl, int wild_ok, int last)
 {
     size_t k;
-    if (cl > MAX_COMPONENT) fle_stop(api, "path component longer than 255 characters");
+    (void)api;
+    (void)last;
+    if (cl > MAX_COMPONENT) {
+        v->bad = 1;
+        return;
+    }
     for (k = 0; k < cl; k++) {
         uint16_t ch = c[k];
-        /* #1382 (inference from the Naming Files page: ':' is reserved for the volume and for the stream of a file, which is the last component's): a colon in a directory component
-         * is an invalid name, and the callers answer ERROR_INVALID_NAME (123) for it. The theme files of the install name a wallpaper with "D:\..." (BackHTMLFileName), which the guest
-         * joins to its folder. */
-        if (ch == ':' && !last) {
+        if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':') {
             v->bad = 1;
             return;
         }
-        if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':')
-            fle_stop(api, "reserved character in a path component (streams are not implemented)");
         if (ch == '*' || ch == '?') {
-            if (!wild_ok) fle_stop(api, "wildcard in a path that does not allow one");
+            if (!wild_ok) {
+                v->bad = 1;
+                return;
+            }
             v->wild = 1;
         }
     }
-    if (c[cl - 1] == ' ' || c[cl - 1] == '.') fle_stop(api, "path component ends with a space or a period");
-    if (is_device(c, cl)) fle_stop(api, "reserved device name in a path (devices are not implemented)");
+    if (c[cl - 1] == ' ' || c[cl - 1] == '.' || is_device(c, cl)) {
+        v->bad = 1;
+        return;
+    }
 }
 
-/* the path s (len units) is read; v takes ownership of s (vp_free frees it) */
-static void parse_units(const char *api, uint16_t *s, size_t len, int wild_last_ok, vpath *v)
+static void invalid_name(const char *api, vpath *v)
+{
+    note_missing(api, 123, v);
+    vp_free(v);
+}
+
+/* the path s (len units) is read; v takes ownership of s (vp_free frees it). `wild` 0: a '?' or '*' in any component makes the name
+ * invalid; 1: it may be in the last component only (FindFirstFileW/ExW, a pattern); 2: in any component (GetFullPathNameW). Returns v->bad. */
+static int parse_units(const char *api, uint16_t *s, size_t len, int wild, vpath *v)
 {
     size_t i;
 
@@ -582,17 +607,35 @@ static void parse_units(const char *api, uint16_t *s, size_t len, int wild_last_
     v->bad = 0;
     v->own = s;
     v->olen = len;
-    if (len == 0) fle_stop(api, "empty path is not defined");
-    if (len >= 4 && is_sep(s[0]) && is_sep(s[1]) && (s[2] == '?' || s[2] == '.') && is_sep(s[3]))
-        fle_stop(api, "the \\\\?\\ and \\\\.\\ prefixes are not implemented");
+    if (len == 0) {
+        v->bad = 1;
+        return 1;
+    }
     i = 0;
-    if (len >= 2 && s[1] == ':') {
-        if (fle_w_fold(s[0]) != 'c') fle_stop(api, "only drive C: exists");
-        i = 2;
-        if (i >= len || !is_sep(s[i])) fle_stop(api, "drive-relative path (C:name) is not implemented");
-    } else if (is_sep(s[0])) {
-        if (len >= 2 && is_sep(s[1])) fle_stop(api, "UNC path is not implemented");
-    } else {
+    if (len >= 4 && is_sep(s[0]) && is_sep(s[1]) && (s[2] == '?' || s[2] == '.') && is_sep(s[3])) {
+        if (len >= 6 && s[2] == '?' && s[5] == ':') {
+            i = 4;
+        } else {
+            v->bad = 1;
+            return 1;
+        }
+    }
+    if (len - i >= 2 && s[i + 1] == ':') {
+        if (fle_w_fold(s[i]) != 'c') {
+            v->bad = 1;
+            return 1;
+        }
+        i += 2;
+        if (i >= len || !is_sep(s[i])) {
+            v->bad = 1;
+            return 1;
+        }
+    } else if (i == 0 && is_sep(s[0])) {
+        if (len >= 2 && is_sep(s[1])) {
+            v->bad = 1;
+            return 1;
+        }
+    } else if (i == 0) {
         const fle_node *chain[MAXC];
         size_t depth = 0, k;
         const fle_node *n;
@@ -611,20 +654,21 @@ static void parse_units(const char *api, uint16_t *s, size_t len, int wild_last_
             } else if (cl == 2 && c[0] == '.' && c[1] == '.') {
                 if (v->n > 0) v->n--;
             } else {
-                check_component(api, v, c, cl, wild_last_ok && j == len, j == len);
+                check_component(api, v, c, cl, wild == 2 || (wild == 1 && j == len), j == len);
                 vp_push(api, v, c, cl);
             }
         }
         i = j + 1;
     }
+    return v->bad;
 }
 
-static void parse_path(const char *api, uint64_t guest, int wild_last_ok, vpath *v)
+static int parse_path(const char *api, uint64_t guest, int wild, vpath *v)
 {
     size_t len;
     uint16_t *s = fle_w_read_alloc(api, guest, MAX_PATH_UNITS, &len);
 
-    parse_units(api, s, len, wild_last_ok, v);
+    return parse_units(api, s, len, wild, v);
 }
 
 /* 0 found; 2 the last component is missing (its directory exists); 3 an earlier component is missing or is a
@@ -664,7 +708,6 @@ typedef struct {
     unsigned rd, wr, app, del, wattr;
     unsigned share;
     int delete_on_close;
-    unsigned hflags;   /* Issue #1386: HANDLE_FLAG_INHERIT (1) of SetHandleInformation; zero when the handle is issued */
 } fh_ent;
 
 static fh_ent *fh;
@@ -764,13 +807,10 @@ static void fh_close(fh_ent *e)
 
 /* The sharing rules of CreateFile (MSDN: CreateFileW, dwDesiredAccess and dwShareMode): a new open conflicts
  * with an existing handle when it asks for an access the existing handle's share mode does not allow, or when
- * an existing handle has an access the new share mode does not allow. An open that asks for no data and no
- * delete access (FILE_READ_ATTRIBUTES alone, as os.stat opens a file) is not checked: a file that another
- * handle has open can still be stat'ed (#1386: the stat of the start-up walk of the zip archive's directories). */
+ * an existing handle has an access the new share mode does not allow. */
 static int share_conflict(const fle_node *n, unsigned rd, unsigned wr, unsigned del, unsigned share)
 {
     size_t i;
-    if (!rd && !wr && !del) return 0;
     for (i = 0; i < fh_n; i++) {
         const fh_ent *e = &fh[i];
         if (!e->used || e->node != n) continue;
@@ -791,51 +831,7 @@ static int share_conflict(const fle_node *n, unsigned rd, unsigned wr, unsigned 
  * "is writable" and CREATE_ALWAYS text, error code for read-only is an inference), 32 (sharing violation).
  * Last error: 183 when CREATE_ALWAYS/OPEN_ALWAYS open an existing file, 0 when they create one; other
  * successes leave it alone. */
-static void create_file_w(void);
-
-/* #1386: a name the start-up of Python's stat walk can show: a name with "python" or "pyvenv" in it, or a name with no drive (the
- * joined paths of the zip archive). Other names are not printed (the run's log is read for "trap" and "aborted" by the smoke tests). */
-int fle_vfs_python_walk_name(const char *a)
-{
-    static const char *keys[] = { "pyth", "pyvenv", "pybuild" };
-    size_t i, n;
-    if (a[0] == 0 || a[1] != ':') return 1;
-    for (n = 0; n < sizeof keys / sizeof keys[0]; n++)
-        for (i = 0; a[i]; i++) {
-            size_t j = 0;
-            while (keys[n][j] && a[i + j] && (a[i + j] | 0x20) == keys[n][j]) j++;
-            if (!keys[n][j]) return 1;
-        }
-    return 0;
-}
-
-/* #1386: the first CreateFileW calls of a run that are the walk of Python's start-up are recorded with their name, access, share, disposition
- * and flags, and the handle (or INVALID_HANDLE_VALUE) they gave: the stat walk of the zip archive and its directories is read from these lines. */
 void fle_imp_CreateFileW(void)
-{
-    static unsigned traced;
-    char a[161];
-    size_t k;
-
-    if (traced < 400u && R[1] != 0) {
-        for (k = 0; k + 1 < sizeof a; k++) {
-            uint16_t c = (uint16_t)fle_ld(R[1] + 2 * k, 2);
-            if (c == 0) break;
-            a[k] = c >= 0x20 && c < 0x7f ? (char)c : '?';
-        }
-        a[k] = 0;
-        if (fle_vfs_python_walk_name(a)) {
-            traced++;
-            fprintf(stderr, "fle: CreateFileW \"%s\" access %#x share %#x disp %u flags %#x\n", a, (unsigned)R[2], (unsigned)R[8], (unsigned)fle_arg(5), (unsigned)fle_arg(6));
-            create_file_w();
-            fprintf(stderr, "fle: CreateFileW \"%s\" -> %s\n", a, R[0] == FLE_INVALID_HANDLE_VALUE ? "fail" : "handle");
-            return;
-        }
-    }
-    create_file_w();
-}
-
-static void create_file_w(void)
 {
     static const char api[] = "CreateFileW";
     uint32_t access = (uint32_t)R[2], share = (uint32_t)R[8];
@@ -870,18 +866,12 @@ static void create_file_w(void)
     doc = (fa & FLAG_DELETE_ON_CLOSE) != 0;
     if (doc) del = 1;
 
-    /* #1386: an empty lpFileName stops the run (parse_units). The caller is printed first, so the record shows which guest call made the name empty. */
-    if (R[1] != 0 && fle_ld(R[1], 2) == 0) {
-        int k;
-        fprintf(stderr, "fle: CreateFileW: empty lpFileName, the caller %#llx\n", (unsigned long long)fle_ld(R[4], 8));
-        for (k = 0; k < 128; k++) fprintf(stderr, "fle: CreateFileW stack +%#x %#llx\n", (unsigned)(8 * k), (unsigned long long)fle_ld(R[4] + 8 * k, 8));
-    }
-    parse_path(api, R[1], 0, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123) for a colon in a directory component (parse_path) */
-        vp_free(&v);
+    if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(123, FLE_INVALID_HANDLE_VALUE);
         return;
     }
+    if (v.trail) fle_stop(api, "a trailing separator in a CreateFile name is not defined");
     st = lookup(api, &v, &n, &par);
     if (st == 3) {
         note_missing(api, 3, &v);
@@ -889,8 +879,6 @@ static void create_file_w(void)
         fail(3, FLE_INVALID_HANDLE_VALUE);
         return;
     }
-    /* Issue #1386: "C:\dir\" names the directory (Python's stat of a directory: the name ends with a separator). A trailing separator on a file, or on a name that is missing, is not defined here. */
-    if (v.trail && !(st == 0 && n->is_dir)) fle_stop(api, "a trailing separator in a CreateFile name is not defined for a file or a missing name");
     if (st == 2) {
         if (disp == 3 || disp == 5) {
             note_missing(api, 2, &v);
@@ -918,15 +906,7 @@ static void create_file_w(void)
                 fail(5, FLE_INVALID_HANDLE_VALUE);
                 return;
             }
-            /* Issue #1386: a handle to a directory, for its attributes (GetFileInformationByHandle; Python's stat). Learn (CreateFileW,
-             * FILE_FLAG_BACKUP_SEMANTICS): the flag is what makes a handle to a directory possible. Only OPEN_EXISTING without write, append
-             * or delete here; the other forms stop by name. */
-            if (disp != 3 || wr || app || del || doc) fle_stop(api, "a directory handle with another disposition, or for writing, appending or deleting, is not implemented");
-            vp_free(&v);
-            h = fh_alloc(n, rd, wr, app, del, wattr, share, (int)doc);
-            open_trace(n, access, disp);
-            R[0] = h;
-            return;
+            fle_stop(api, "opening a directory handle is not implemented");
         }
         if (disp == 5 && !wr) fle_stop(api, "TRUNCATE_EXISTING without GENERIC_WRITE");
         if ((wr || app || del || disp == 2 || disp == 5) && (n->bits & ATTR_READONLY)) {
@@ -988,7 +968,6 @@ void fle_imp_ReadFile(void)
         fail(5, 0);
         return;
     }
-    if (e->node->is_dir) fle_stop(api, "a read of a directory handle is not defined here (a directory handle is for its attributes)");
     /* Decision 0126 (PROVISIONAL), wall 95, S-readfile-zero (a READING, not a statement of the page): the page does not define nNumberOfBytesToRead = 0. It gives two rules for "a read operation": "begins at or beyond the end of the
      * file ... fails with the error ERROR_HANDLE_EOF" and "begins before the end of the file ... succeeds, and the number of bytes read is the number of bytes that were read before the end of file was reached". They are applied
      * to a zero-byte read as they stand: at or beyond the end it fails with 38, before the end it succeeds with 0 bytes read; the buffer is not touched, so a NULL lpBuffer is not examined for n = 0. A real Windows may answer a zero-byte
@@ -1105,65 +1084,6 @@ int fle_vfs_file_stat(const char *api, uint64_t h, const void **node, uint32_t *
     return 1;
 }
 
-/* The path of the file or directory that a handle was opened for: "C:\" and the names from the root down joined by '\' (the volume is C:,
- * the only drive). A wide string of *units units, not NUL-terminated, in *out (malloc'd: the caller frees it). Returns 0 for an invalid or
- * closed handle. */
-int fle_vfs_handle_name(const char *api, uint64_t h, uint16_t **out, size_t *units)
-{
-    fh_ent *e = file_arg(api, h);
-    const fle_node *n;
-    size_t total = 2, pos;
-    uint16_t *s;
-
-    if (!e) return 0;
-    for (n = e->node; n->parent; n = n->parent) total += 1 + n->nlen;
-    if (total == 2) total = 3;
-    s = malloc(total * sizeof *s);
-    if (!s) fle_stop(api, "out of memory");
-    s[0] = 'C';
-    s[1] = ':';
-    pos = total;
-    for (n = e->node; n->parent; n = n->parent) {
-        pos -= n->nlen;
-        memcpy(s + pos, n->name, n->nlen * sizeof *s);
-        s[--pos] = '\\';
-    }
-    if (total == 3) s[2] = '\\';
-    *out = s;
-    *units = total;
-    return 1;
-}
-
-/* kernel32!GetFinalPathNameByHandleW (Issue #1386: Python asks for the path of the file it opened). DWORD f(HANDLE hFile rcx,
- * LPWSTR lpszFilePath rdx, DWORD cchFilePath r8d, DWORD dwFlags r9d). The answer is the DOS form "\\?\" followed by the path of the file in
- * the virtual volume (the page's VOLUME_NAME_DOS with FILE_NAME_NORMALIZED, flags 0). The return value is the length without the NUL when the
- * buffer holds the path and the NUL; otherwise the length with the NUL, and nothing is written (the page). Another flag stops by name. An
- * invalid handle returns 0 with ERROR_INVALID_HANDLE (6). */
-void fle_imp_GetFinalPathNameByHandleW(void)
-{
-    static const char api[] = "GetFinalPathNameByHandleW";
-    static const uint16_t pre[4] = { '\\', '\\', '?', '\\' };
-    uint64_t dst = R[2];
-    uint32_t cch = (uint32_t)R[8], flags = (uint32_t)R[9];
-    uint16_t *name;
-    size_t nu, need, i;
-
-    if (flags != 0) fle_stop(api, "a flag other than VOLUME_NAME_DOS with FILE_NAME_NORMALIZED (0) is not answered here");
-    if (!fle_vfs_handle_name(api, R[1], &name, &nu)) {
-        fail(6, 0);
-        return;
-    }
-    need = 4 + nu;
-    if (cch >= need + 1 && dst != 0) {
-        for (i = 0; i < need; i++) fle_st(dst + 2 * i, 2, i < 4 ? pre[i] : name[i - 4]);
-        fle_st(dst + 2 * need, 2, 0);
-        R[0] = (uint32_t)need;
-    } else {
-        R[0] = (uint32_t)(need + 1);
-    }
-    free(name);
-}
-
 /* Sets the size of the file to the file pointer (zero-filled when it grows). Returns 0 for an invalid handle, -1 when the handle was not opened for writing, 1 on success. */
 int fle_vfs_file_set_end(const char *api, uint64_t h)
 {
@@ -1272,45 +1192,6 @@ void fle_imp_SetFilePointerEx(void)
     }
     e->pos = (uint64_t)np;
     if (pnew != 0) fle_st(pnew, 8, (uint64_t)np);
-    R[0] = 1;
-}
-
-/* Issue #1386 (Python's file open): kernel32!SetHandleInformation, BOOL f(HANDLE hObject rcx, DWORD dwMask edx, DWORD dwFlags r8d). MSDN: the bits of
- * dwMask take the values of dwFlags, the others keep theirs. The flags are HANDLE_FLAG_INHERIT (1) and HANDLE_FLAG_PROTECT_FROM_CLOSE (2). A file handle
- * of the virtual volume keeps them (fh_ent.hflags, zero when the handle is issued). No other program runs here, so no child inherits a handle. A
- * NULL or INVALID_HANDLE_VALUE handle fails with ERROR_INVALID_HANDLE (6). PROTECT_FROM_CLOSE is not modelled (CloseHandle would not raise for a
- * protected handle), so setting it stops by name. A handle that is not a file of this volume stops (file_arg). */
-void fle_imp_SetHandleInformation(void)
-{
-    static const char api[] = "SetHandleInformation";
-    uint32_t mask = (uint32_t)R[2], flags = (uint32_t)R[8];
-    fh_ent *e;
-
-    if (mask & ~3u) fle_stop(api, "a dwMask bit other than HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE is not defined");
-    if ((mask & 2u) && (flags & 2u)) fle_stop(api, "HANDLE_FLAG_PROTECT_FROM_CLOSE is not modelled (CloseHandle would not raise)");
-    e = file_arg(api, R[1]);
-    if (!e) {
-        fail(6, 0);
-        return;
-    }
-    e->hflags = (e->hflags & ~mask) | (flags & mask);
-    R[0] = 1;
-}
-
-/* Issue #1386: kernel32!GetHandleInformation, BOOL f(HANDLE hObject rcx, LPDWORD lpdwFlags rdx). MSDN: the flags of the handle are written to
- * lpdwFlags (4 bytes). See SetHandleInformation. A NULL pointer stops by name (the page names no value for it). */
-void fle_imp_GetHandleInformation(void)
-{
-    static const char api[] = "GetHandleInformation";
-    fh_ent *e;
-
-    e = file_arg(api, R[1]);
-    if (!e) {
-        fail(6, 0);
-        return;
-    }
-    if (R[2] == 0) fle_stop(api, "lpdwFlags is NULL (the page names no value for it)");
-    fle_st(R[2], 4, e->hflags);
     R[0] = 1;
 }
 
@@ -1480,9 +1361,8 @@ void fle_imp_FindFirstFileW(void)
     find_ent *fe;
 
     if (pdata == 0) fle_stop(api, "lpFindFileData is NULL");
-    parse_path(api, R[1], 1, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123), as CreateFileW */
-        vp_free(&v);
+    if (parse_path(api, R[1], 1, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123), as CreateFileW */
+        invalid_name(api, &v);
         fail(123, FLE_INVALID_HANDLE_VALUE);
         return;
     }
@@ -1634,7 +1514,10 @@ int fle_vfs_path_exists(const char *api, uint64_t guest_path)
     fle_node *n, *par;
     uint32_t st;
 
-    parse_path(api, guest_path, 0, &v);
+    if (parse_path(api, guest_path, 0, &v)) {
+        invalid_name(api, &v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1658,9 +1541,8 @@ void fle_imp_GetFileAttributesW(void)
         fail(3, FLE_INVALID_FILE_ATTRIBUTES);
         return;
     }
-    parse_path(api, R[1], 0, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123) for a colon in a directory component (parse_path) */
-        vp_free(&v);
+    if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(123, FLE_INVALID_FILE_ATTRIBUTES);
         return;
     }
@@ -1681,7 +1563,10 @@ int fle_vfs_guest_is_file(const char *api, uint64_t guest)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, guest, 0, &v);
+    if (parse_path(api, guest, 0, &v)) {
+        invalid_name(api, &v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     return st == 0 && n && !n->is_dir;
@@ -1705,9 +1590,8 @@ void fle_imp_GetFileAttributesExW(void)
         fail(3, 0);
         return;
     }
-    parse_path(api, R[1], 0, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123) for a colon in a directory component (parse_path) */
-        vp_free(&v);
+    if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(123, 0);
         return;
     }
@@ -1739,7 +1623,11 @@ void fle_imp_SetFileAttributesW(void)
     fle_node *n, *par;
     uint32_t st;
     if (a & ~(ATTR_SETTABLE | ATTR_NORMAL)) fle_stop(api, "dwFileAttributes has values the page does not list as supported");
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1765,7 +1653,11 @@ void fle_imp_CreateDirectoryW(void)
     fle_node *n, *par;
     uint32_t st;
     if (R[2] != 0) fle_stop(api, "lpSecurityAttributes is not NULL (not implemented)");
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st == 0) {
         vp_free(&v);
@@ -1793,7 +1685,11 @@ void fle_imp_RemoveDirectoryW(void)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1832,7 +1728,11 @@ void fle_imp_DeleteFileW(void)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1868,8 +1768,17 @@ void fle_imp_CopyFileW(void)
     uint32_t sst, dst;
     uint32_t fail_if = (uint32_t)R[8];
 
-    parse_path(api, R[1], 0, &s);
-    parse_path(api, R[2], 0, &d);
+    if (parse_path(api, R[1], 0, &s)) {
+        invalid_name(api, &s);
+        fail(123, 0);
+        return;
+    }
+    if (parse_path(api, R[2], 0, &d)) {
+        invalid_name(api, &d);
+        vp_free(&s);
+        fail(123, 0);
+        return;
+    }
     sst = lookup(api, &s, &sn, &sp);
     if (sst) {
         note_missing(api, sst, &s);
@@ -1953,8 +1862,17 @@ void fle_imp_MoveFileW(void)
     fle_node *sn, *sp, *dn, *dp;
     uint32_t sst, dst;
 
-    parse_path(api, R[1], 0, &s);
-    parse_path(api, R[2], 0, &d);
+    if (parse_path(api, R[1], 0, &s)) {
+        invalid_name(api, &s);
+        fail(123, 0);
+        return;
+    }
+    if (parse_path(api, R[2], 0, &d)) {
+        invalid_name(api, &d);
+        vp_free(&s);
+        fail(123, 0);
+        return;
+    }
     sst = lookup(api, &s, &sn, &sp);
     if (sst) {
         note_missing(api, sst, &s);
@@ -2021,7 +1939,7 @@ static uint32_t fit(const char *api, const uint16_t *s, size_t len, uint32_t nbu
     return (uint32_t)(len + 1);
 }
 
-/* shlwapi!PathCanonicalizeW (Issue #1501,段 B: the Plugin Manager's start calls it). BOOL f(LPWSTR pszBuf rcx, LPCWSTR pszPath rdx). Learn (PathCanonicalizeW): the function "removes navigation
+/* shlwapi!PathCanonicalizeW (Issue #1501, Phase B: the Plugin Manager's start calls it). BOOL f(LPWSTR pszBuf rcx, LPCWSTR pszPath rdx). Learn (PathCanonicalizeW): the function "removes navigation
  * elements such as "." and ".." to produce a direct, well-formed path"; ".." removes the segment before it, "." skips the segment that follows it, "The root segment of the path cannot be removed", and more ".."
  * than segments gives the root alone (examples: "A:\name_1\.\name_2\..\name_3" gives "A:\name_1\name_3"; "C:\.." gives "C:\"). The return value is TRUE when a result is computed. A buffer of MAX_PATH units is
  * the page's rule; the input is at most MAX_PATH - 1 units (the page's "maximum length MAX_PATH"; a longer one stops by fle_w_read_alloc). The root is "X:\" or "\" (a backslash alone). The kept
@@ -2081,7 +1999,7 @@ void fle_imp_PathCanonicalizeW(void)
  * including it when the buffer is too small (page). lpFilePart gets the address of the last component, or NULL
  * when the text ends with a backslash or is the root (page: NULL for a directory; the check here is by syntax
  * only). Only drive C: exists; UNC, "\\?\", drive-relative and device names stop. */
-static void get_full_path_name_w(void)
+void fle_imp_GetFullPathNameW(void)
 {
     static const char api[] = "GetFullPathNameW";
     vpath v;
@@ -2100,7 +2018,11 @@ static void get_full_path_name_w(void)
         R[0] = 0;
         return;
     }
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 2, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     if (v.n == 0) total = 3;
     for (i = 0; i < v.n; i++) total += 1 + v.l[i];
     if (v.trail && v.n > 0) total++;
@@ -2127,32 +2049,6 @@ static void get_full_path_name_w(void)
     R[0] = r;
 }
 
-/* kernel32!GetFullPathNameW: the lpFileName and the result are recorded (Issue #1386, ⓓ: the paths that the Python start-up expands). */
-void fle_imp_GetFullPathNameW(void)
-{
-    char a[121] = "NULL";
-    uint64_t p = R[1];
-    size_t k;
-
-    if (p != 0) {
-        a[0] = 0;
-        for (k = 0; k + 1 < sizeof a; k++) {
-            uint16_t c = (uint16_t)fle_ld(p + 2 * k, 2);
-            if (c == 0) break;
-            a[k] = c < 0x80 ? (char)c : '?';
-            a[k + 1] = 0;
-        }
-    }
-    get_full_path_name_w();
-    if (R[8] != 0)
-        fprintf(stderr, "fle: GetFullPathNameW \"%s\" -> %#llx (nBufferLength %u, lpBuffer %#llx, lpFilePart %#llx, the first units %04x %04x %04x %04x, the caller %#llx)\n", a, (unsigned long long)R[0],
-                (unsigned)R[2], (unsigned long long)R[8], (unsigned long long)R[9], (unsigned)fle_ld(R[8], 2), (unsigned)fle_ld(R[8] + 2, 2), (unsigned)fle_ld(R[8] + 4, 2), (unsigned)fle_ld(R[8] + 6, 2),
-                (unsigned long long)fle_ld(R[4], 8));
-    else
-        fprintf(stderr, "fle: GetFullPathNameW \"%s\" -> %#llx (nBufferLength %u, lpBuffer NULL, lpFilePart %#llx, the caller %#llx)\n", a, (unsigned long long)R[0], (unsigned)R[2], (unsigned long long)R[9],
-                (unsigned long long)fle_ld(R[4], 8));
-}
-
 /* kernel32!GetCurrentDirectoryW (MSDN: GetCurrentDirectory). nBufferLength ecx, lpBuffer rdx. Returns the
  * length without the NUL, or the required size including it when the buffer is too small (page); NULL with
  * length 0 asks for the size (page). The initial directory is the volume root "C:\" (a decision of 0018). The
@@ -2174,7 +2070,11 @@ void fle_imp_SetCurrentDirectoryW(void)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -2223,7 +2123,7 @@ void fle_imp_GetTempFileNameW(void)
     pre = fle_w_read_alloc(api, pf, 4096, &flen);
     if (flen > 3) flen = 3;
     for (i = 0; i < flen; i++)
-        if (pre[i] > 0x7E || pre[i] < 0x20) fle_stop(api, "a character of the prefix is not printable ASCII: the OEM character set is not modelled");
+        if (pre[i] > 0x7Eu || pre[i] < 0x20u) pre[i] = '_';
     n = 0;
     memcpy(name, path, plen * sizeof *name);
     n = plen;
@@ -2294,10 +2194,8 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
     if (h == 0) return FLE_VIRTUAL_EXE_PATH;
     if (h == FLE_EXE_HANDLE) return FLE_VIRTUAL_DLL_PATH;
     rm = FLE_REALMOD_PRESENT() ? fle_realmod_find_handle(h) : -1;
-    /* Issue #1499 (段 B): a program started by ShellExecute is the file it was started from */
+    /* Issue #1499 (Phase B): a program started by ShellExecute is the file it was started from */
     if (rm >= 0 && fle_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
-    /* Issue #1386: the path the module was loaded from (Windows answers the path the loader resolved, not the export directory's name) */
-    if (rm >= 0 && fle_realmod_load_path(rm, buf, (unsigned)cap) >= 0) return buf;
     if (rm < 0 || fle_realmod_file_name(api, rm, nm, sizeof nm) <= 0)
         fle_stop(api, "only the lifted DLL has a path (hModule is not NULL or 0x400000)");
     snprintf(buf, cap, "%s%s", FLE_VIRTUAL_SHARED_DIR, nm);
@@ -2314,11 +2212,9 @@ void fle_imp_GetModuleFileNameW(void)
     char full[512];
     uint64_t h = R[1], buf = R[2];
     uint32_t nsize = (uint32_t)R[8];
-    const char *mp = module_path(api, h, full, sizeof full);
-    uint16_t *p = fle_w_from_ascii(mp);
+    uint16_t *p = fle_w_from_ascii(module_path(api, h, full, sizeof full));
     size_t len = fle_w_len(p);
 
-    fprintf(stderr, "fle: GetModuleFileNameW %#llx -> %s\n", (unsigned long long)h, mp);   /* #1386 (ⓓ, a record) */
     if (nsize == 0) {
         free(p);
         R[0] = 0;
@@ -2406,7 +2302,7 @@ void fle_imp_GetSystemDirectoryW(void)
 extern int fle_res_version_block(const char *api, uint64_t *va, uint32_t *size) __attribute__((weak));
 /* #1415: the search of a name with no directory part (fle_load.c, the LoadLibrary order). Weak, as fle_res_version_block: a link without fle_load.c stops by name for such a name. */
 extern uint16_t *fle_load_find_file(const char *api, const uint16_t *u, size_t n) __attribute__((weak));
-/* Issue #1501 (段 B): the RT_VERSION of the image mapped at base (fle_res.c), for a program of the table (fle_realmod.c). */
+/* Issue #1501 (Phase B): the RT_VERSION of the image mapped at base (fle_res.c), for a program of the table (fle_realmod.c). */
 extern int fle_res_version_block_of(const char *api, uint64_t base, uint64_t *va, uint32_t *size) __attribute__((weak));
 
 static int is_engine_path(const uint16_t *s, size_t len)
@@ -2469,9 +2365,8 @@ static void version_volume(const char *api, uint16_t *p, size_t plen)
     char shown[MAX_PATH_UNITS + 1], why[MAX_PATH_UNITS + 160];
 
     path_ascii(shown, sizeof shown, p);
-    parse_units(api, p, plen, 0, &v);
-    if (v.bad) {   /* #1382: a colon in a directory component: ERROR_INVALID_NAME (123), as the other path calls answer */
-        vp_free(&v);
+    if (parse_units(api, p, plen, 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(FLE_W32_ERR_INVALID_NAME, 0);
         return;
     }
@@ -2514,7 +2409,7 @@ void fle_imp_GetFileVersionInfoSizeW(void)
         fail(FLE_W32_ERR_FILE_NOT_FOUND, 0);   /* a PE without a version resource: the page names no code; the file-system error that a missing file gives */
         return;
     }
-    /* Issue #1501 (段 B, S-version-info-program-resource): a program of the table that was started answers with its own RT_VERSION, as the engine's own file does */
+    /* Issue #1501 (Phase B, S-version-info-program-resource): a program of the table that was started answers with its own RT_VERSION, as the engine's own file does */
     if (FLE_REALMOD_PRESENT() && (prog = fle_realmod_program_image_base(p, plen)) != 0) {
         uint64_t va;
         uint32_t sz;
@@ -2573,7 +2468,7 @@ void fle_imp_GetFileVersionInfoW(void)
         R[0] = 1;
         return;
     }
-    /* Issue #1501 (段 B, S-version-info-program-resource): the bytes of a started program's RT_VERSION, as for the engine's own file */
+    /* Issue #1501 (Phase B, S-version-info-program-resource): the bytes of a started program's RT_VERSION, as for the engine's own file */
     if (FLE_REALMOD_PRESENT() && (prog = fle_realmod_program_image_base(p, plen)) != 0) {
         uint64_t va;
         uint32_t sz, k, cnt;
@@ -3267,7 +3162,10 @@ int fle_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *siz
     fle_node *n, *par;
     uint32_t st;
 
-    parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v);
+    if (parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v)) {
+        vp_free(&v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     if (st || n->is_dir) return 0;
@@ -3363,7 +3261,10 @@ int fle_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, u
     fle_node *n, *par;
     uint32_t st;
 
-    parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v);
+    if (parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v)) {
+        vp_free(&v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     if (st || n->is_dir) return 0;
@@ -3442,13 +3343,4 @@ uint64_t fle_vfs_lazy_files(uint64_t *bytes)
     lazy_count(&root_node, &f, &b);
     if (bytes) *bytes = b;
     return f;
-}
-
-/* kernel32!MoveFileExW (MSDN: MoveFileExW): with dwFlags 0 it is MoveFileW (the new name must not exist). The MOVEFILE_* flags (for
- * example MOVEFILE_REPLACE_EXISTING) are not implemented: a value other than 0 stops the run by name. */
-void fle_imp_MoveFileExW(void)
-{
-    static const char api[] = "MoveFileExW";
-    if (R[8] != 0) fle_stop(api, "dwFlags is not 0 (the MOVEFILE_* flags are not implemented)");
-    fle_imp_MoveFileW();
 }

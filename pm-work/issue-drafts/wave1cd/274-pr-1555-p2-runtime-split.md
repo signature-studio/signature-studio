@@ -27,25 +27,25 @@ project: "signature-studio/3"
 - この Issue が扱うのは **runtime の変更だけ**(`lift/` の C・JS)。app の側は PR の版のまま(app の変更の二分は #{{273}})。
 - 仕組み: engine は `fe-build engine` が C から作り、`fe-build bundle` が bundle にする。app は bundle に入らない。だから、runtime の変種は bundle だけを作り直し、A(PR)と B(変種)の両方に app は `app/`(PR の dist)を使う。
 - 変更の意味(`pm-work/findings/pr-1555-review.md` の 1.3 節。PR の版の行):
-  - (a) UI の順番: `lift/runtime/fle_thread.c` の `pick_ui_pacing`(820 行付近。呼び出しは 959 行付近)。音声の余裕で、UI の枠を 2.4〜4.2 ms の間で決める。
-  - (b) 仮想時計を壁時計へ寄せる: `vclock_wall_sync`(885 行付近。呼び出しは 939 行付近)。
+  - (a) UI の順番: `lift/runtime/fle_thread.c` の `pick_ui_pacing`(820 行付近。呼び出しは 959 行付近)。音声の余裕で、UI のフレームを 2.4〜4.2 ms の間で決める。
+  - (b) 仮想クロックを実時間へ寄せる: `vclock_wall_sync`(885 行付近。呼び出しは 939 行付近)。
   - (c) 起床の通知型: `fle_thread_wake_cs`(485 行付近)・`fle_thread_wake_event`(506 行付近)。`lift/runtime/fle_sys.c` の `LeaveCriticalSection` と `lift/runtime/fle_event.c` の `SetEvent` が、その待ちだけを起こす。
   - (d) `is_dwm`(1416 行付近)。
   - `lift/runtime/fle_thread.h` の後退辺の切り替え(`FLE_LOOP_SLICE_BACKEDGES`。1024 → 4096。98 行付近)と起床の宣言。`lift/harness/web/threads/fle_thread_lib.js` の 4 ms ごとの MessageChannel の返し。
   - 入力: `lift/runtime/fle_input.c` の MOVE のまとめ(148–158 行付近)。
-  - 計時器: `lift/runtime/fle_win.c` の `CM_ACTIONUPDATE`(0xB03F)の 200 ms の間引き(1042–1058 行付近)と、計時器の走査範囲 `timer_hi`(5551 行付近の宣言。`SetTimer`・`fle_win_host_timer` など)。
-  - 起動: `lift/harness/two/main_two.c` の `fle_thread_set_priorities(1)`(318 行付近)と `fle_host_on_idle`(58–72 行付近。固定の番地を読み書きする)。
-  - 音声: `lift/runtime/fle_dsound.c`・`fle_audio_ring.c`・`fle_audio_transport.c`・`fle_audio_transport.h`(P3 に効く。この Issue では P2 の切り分けの第 2 段で戻す)。
+  - タイマー: `lift/runtime/fle_win.c` の `CM_ACTIONUPDATE`(0xB03F)の 200 ms の間引き(1042–1058 行付近)と、タイマーの走査範囲 `timer_hi`(5551 行付近の宣言。`SetTimer`・`fle_win_host_timer` など)。
+  - 起動: `lift/harness/two/main_two.c` の `fle_thread_set_priorities(1)`(318 行付近)と `fle_host_on_idle`(58–72 行付近。固定のアドレスを読み書きする)。
+  - 音声: `lift/runtime/fle_dsound.c`・`fle_audio_ring.c`・`fle_audio_transport.c`・`fle_audio_transport.h`(P3 に効く。この Issue では P2 の切り分けの第 2 段階で戻す)。
   - 描画・生成コード・cflags(`fle_desk.c`・`fle_raster.c`・`fle_gdi.c`・`lower.rs`・`lib.rs`・`fle_x87.c`・cflags)は、この Issue では戻さない。戻して測るのは、この Issue の後の候補。
 - 基準の数値(base と PR)は上の値を参照する。この Issue では base の build はしない。
 
 ## 読む物
 
 - `pm-work/findings/pr-1555-measure.md`(§3 の数値、§7 の判定)と `pm-work/findings/pr-1555-review.md`(§1.3 の群の分け方)。
-- `tools/ab/run.mjs`・`tools/ab/gates.mjs`(冒頭の注釈)。
-- `tools/p2-frames/measure.mjs`・`tools/p3-audio-probe/measure-live.mjs`(冒頭の注釈)。
-- `tools/boot-check/boot-bundle.mjs`(冒頭の注釈。`elapsedMs`)。
-- `.github/workflows/e2e.yml` の build の段(build の順)。
+- `tools/ab/run.mjs`・`tools/ab/gates.mjs`(冒頭のコメント)。
+- `tools/p2-frames/measure.mjs`・`tools/p3-audio-probe/measure-live.mjs`(冒頭のコメント)。
+- `tools/boot-check/boot-bundle.mjs`(冒頭のコメント。`elapsedMs`)。
+- `.github/workflows/e2e.yml` の build ステップ(build の順)。
 - `lift/runtime/fle_thread.c` の (a)〜(d) の場所(上の行を見る)。
 
 ## やること
@@ -58,7 +58,7 @@ project: "signature-studio/3"
 
 ### 1. PR の版を build する(1 回目。全工程)
 
-`.github/workflows/e2e.yml` の build の段の順に行う: `npm ci --prefix app`、`npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`lift/target/release/fe-build endpoint`、`fe-build extract`(host の cache の段と同じ条件)、resources の取り出し、`lift/target/release/fe-build external`、emsdk の準備、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle`。
+`.github/workflows/e2e.yml` の build ステップの順に行う: `npm ci --prefix app`、`npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`lift/target/release/fe-build endpoint`、`fe-build extract`(host の cache ステップと同じ条件)、resources の取り出し、`lift/target/release/fe-build external`、emsdk の準備、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle`。
 
 - 1 回の全工程は、約 60 分から 85 分(#{{270}} の所見の時刻の差からの目安)。
 - build の後、次を控える。
@@ -68,29 +68,29 @@ project: "signature-studio/3"
 
 ### 2. 変種の作り方(runtime の C だけを変える)
 
-変種は、作業の木の runtime の C・JS を戻してから、`fe-build engine` と `fe-build bundle` だけで作る。cargo と npm と extract は、やり直さない(Rust も app も変えないため)。作業の木の戻しは、次の 2 つの道具で行う。
+変種は、作業ツリーの runtime の C・JS を戻してから、`fe-build engine` と `fe-build bundle` だけで作る。cargo と npm と extract は、やり直さない(Rust も app も変えないため)。作業ツリーの戻しは、次の 2 つのツールで行う。
 
 - ファイル単位: `git checkout "$MERGEBASE" -- <path>`。
-- ハンク単位: `git diff "$MERGEBASE" "$PRHEAD" -- <path> > .tmp-<変種>.patch` の出力から、戻すハンクだけを残した patch を作り、`git apply -R .tmp-<変種>.patch` で作業の木に逆向きに当てる(index は変わらない)。
+- ハンク単位: `git diff "$MERGEBASE" "$PRHEAD" -- <path> > .tmp-<変種>.patch` の出力から、戻すハンクだけを残した patch を作り、`git apply -R .tmp-<変種>.patch` で作業ツリーに逆向きに当てる(index は変わらない)。
 
 変種を作るたびに次を行う。
 
-1. 戻しを作業の木に当てる(上の道具)。
+1. 戻しを作業ツリーに当てる(上のツール)。
 2. `lift/target/release/fe-build engine` と `lift/target/release/fe-build bundle`。
 3. `sha256sum lift/out-app/web/engine.wasm` の値が、PR の値と**違う**ことを確かめる。同じなら、C の変更が反映されていない。その時は `rm -rf lift/out-app/b2d-src lift/out-app/gen` をしてから 2 を行い直す。それでも同じなら、その変種は「確認できない」と所見に書き、測らない。
 4. `cp -a lift/out-app/bundle .tmp-bundle-<変種>`(変種の bundle を取っておく)。
-5. R1 の P2 を測って R2 を決めた後、R2a を作る時だけ、作業の木を PR の版へ戻す: `git checkout "$PRHEAD" -- <戻したファイル>`(ファイル単位で戻したもの・ハンク単位で戻したもの、両方を含める)。R2b は R1 の状態を保ったまま追加で戻すので、この戻しはしない。
+5. R1 の P2 を測って R2 を決めた後、R2a を作る時だけ、作業ツリーを PR の版へ戻す: `git checkout "$PRHEAD" -- <戻したファイル>`(ファイル単位で戻したもの・ハンク単位で戻したもの、両方を含める)。R2b は R1 の状態を保ったまま追加で戻すので、この戻しはしない。
 
 build が落ちたら、落ちた行(エラーの行)を所見に書き、その変種は未測定にする。落ちた build を直さない。
 
 変種の定義:
 
-- **R1(thread・起床・入力・計時器の C 側)**: 次を戻す。
+- **R1(thread・起床・入力・タイマーの C 側)**: 次を戻す。
   - ファイル単位(`git checkout "$MERGEBASE" -- <path>`): `lift/runtime/fle_thread.c`(a・b・c・d をすべて)、`lift/runtime/fle_thread.h`、`lift/harness/web/threads/fle_thread_lib.js`、`lift/runtime/fle_event.c`、`lift/runtime/fle_input.c`、`lift/harness/two/main_two.c`。
-  - ハンク単位: `lift/runtime/fle_sys.c` の `LeaveCriticalSection` の起床(412 行付近。`fle_host_protect` の変更は PR のまま残す)、`lift/runtime/fle_win.c` の `CM_ACTIONUPDATE` の 200 ms の間引き(1042–1058 行付近)と、計時器の走査範囲 `timer_hi` のハンク(宣言と、その使用箇所。`fle_win.c` の他の変更は PR のまま残す)。
+  - ハンク単位: `lift/runtime/fle_sys.c` の `LeaveCriticalSection` の起床(412 行付近。`fle_host_protect` の変更は PR のまま残す)、`lift/runtime/fle_win.c` の `CM_ACTIONUPDATE` の 200 ms の間引き(1042–1058 行付近)と、タイマーの走査範囲 `timer_hi` のハンク(宣言と、その使用箇所。`fle_win.c` の他の変更は PR のまま残す)。
   - それ以外(app・描画・音声・生成コード・cflags)は PR のまま。
 - **R2(R1 の結果で、次のどちらか 1 つ)**:
-  - **R2a(R1 で P2 が戻った時)**: 作業の木の R1 のファイル(上のすべて)を `git checkout "$PRHEAD" -- <path>` で PR の版に戻し、`lift/runtime/fle_thread.c` の **(a) だけ** のハンクを逆向きに当てる。(a) の範囲は `git diff "$MERGEBASE" "$PRHEAD" -- lift/runtime/fle_thread.c` を読んで決め、所見に書く(`pick_ui_pacing` の関数と、その呼び出し・関係する変数)。(b)・(c)・(d) と R1 の他のファイルは PR のまま残す。
+  - **R2a(R1 で P2 が戻った時)**: 作業ツリーの R1 のファイル(上のすべて)を `git checkout "$PRHEAD" -- <path>` で PR の版に戻し、`lift/runtime/fle_thread.c` の **(a) だけ** のハンクを逆向きに当てる。(a) の範囲は `git diff "$MERGEBASE" "$PRHEAD" -- lift/runtime/fle_thread.c` を読んで決め、所見に書く(`pick_ui_pacing` の関数と、その呼び出し・関係する変数)。(b)・(c)・(d) と R1 の他のファイルは PR のまま残す。
   - **R2b(R1 で P2 が戻らなかった時)**: R1 の状態のまま、`git checkout "$MERGEBASE" -- lift/runtime/fle_dsound.c lift/runtime/fle_audio_ring.c lift/runtime/fle_audio_transport.c lift/runtime/fle_audio_transport.h` で音声の 4 ファイルを追加で戻す。
 
 ### 3. 測り方と判定
@@ -107,7 +107,7 @@ build が落ちたら、落ちた行(エラーの行)を所見に書き、その
   ```
   node tools/ab/run.mjs p3 "$PWD/.tmp-bundle-pr/raw/fl-Oz" "$PWD/app" "$PWD/.tmp-bundle-<変種>/raw/fl-Oz" "$PWD/app" 3 > .tmp-ab-p3-<変種>.json
   ```
-  関門(道具の判定): `pass` が true。所見の `underrunDelta`・`last60sUnderruns` に、A と B の各 run の値、中央値、A の最大を書く。
+  関門(ツールの判定): `pass` が true。所見の `underrunDelta`・`last60sUnderruns` に、A と B の各 run の値、中央値、A の最大を書く。
 - **起動(最後に作った変種で 1 回)**: `node tools/boot-check/boot-bundle.mjs "$PWD/.tmp-bundle-<変種>/raw/fl-Oz" > .tmp-boot-<変種>.json`。`elapsedMs` を所見の `bootMs` の変種の欄に書く。
 - `run.mjs` の終了コードが 0 でないとき(どれかの関門が落ちた時)は、落ちた関門と、その run の `error`・`inputRateOk` を所見に書く。run の結果は捨てない。
 
@@ -130,9 +130,9 @@ build が落ちたら、落ちた行(エラーの行)を所見に書き、その
 
 ### 5. 所見だけを commit する
 
-- 所見を書き終えたら、`git merge --abort`(merge の状態が無ければ `git reset --hard HEAD`)で PR の取り込みと、作業の木の戻しを捨てる。`.tmp-*` の作業用の物は、自分の物だけ消す。
+- 所見を書き終えたら、`git merge --abort`(merge の状態が無ければ `git reset --hard HEAD`)で PR の取り込みと、作業ツリーの戻しを捨てる。`.tmp-*` の作業用の物は、自分の物だけ消す。
 - `git status --porcelain` が、`?? pm-work/findings/pr-1555-p2-runtime-split.md` の 1 行だけになることを確かめる。
-- `git add -- pm-work/findings/pr-1555-p2-runtime-split.md` の後に commit する(日本語の題名。AI の行・`[skip ci]` を付けない)。push は手で行わない(判定の段が、通ったときだけ push する)。
+- `git add -- pm-work/findings/pr-1555-p2-runtime-split.md` の後に commit する(日本語の題名。AI の行・`[skip ci]` を付けない)。push は手で行わない(判定ステップが、通ったときだけ push する)。
 
 ## 受け入れ
 
@@ -153,9 +153,9 @@ test -f pm-work/findings/pr-1555-p2-runtime-split.md || exit 1 && node -e 'const
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・旗を足さない。計測のための分岐も入れない。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・フラグを足さない。計測のための分岐も入れない。
 - Python と OCR を使わない。
-- main へは、所見だけを commit する。PR の差分・変種の作業の木・patch は commit しない。
+- main へは、所見だけを commit する。PR の差分・変種の作業ツリー・patch は commit しない。
 - `git stash` を使わない。`git add` は所見のパスだけ。ブランチを作らない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author` を使わない。commit・所見に AI の行を付けない。`[skip ci]` を書かない。
 - PR #1555 は閉じない・触らない・ラベルを付けない・マージしない。

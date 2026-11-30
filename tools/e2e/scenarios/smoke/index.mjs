@@ -1,6 +1,10 @@
-// the smoke set, in the order of the output
+// the gating smoke set (Harness V2): zero expectFail allowed (ALLOWED_MARKS = []).
 import start from './start-welcome-default.mjs';
+import welcomeStability from './welcome-close-stability.mjs';
+import opfsFileOpen from './opfs-file-open.mjs';
 import knob from './knob-right-click-permissions.mjs';
+import knobLeftDrag from './knob-left-drag.mjs';
+import playlistDrag from './playlist-drag.mjs';
 import fileOpen from './file-open-demo.mjs';
 import cursorSize from './cursor-size.mjs';
 import pluginManager from './plugin-manager-opens.mjs';
@@ -12,7 +16,24 @@ import clipboardLoad from './clipboard-load-permission.mjs';
 import clipboardNoToast from './clipboard-no-toast.mjs';
 import firstPaint from './first-paint-complete.mjs';
 
-// the marks the smoke set carries (run.mjs refuses any other mark): none (#1499 is done: plugin-manager-opens has no mark)
+// Gating smoke suite allows ZERO suppressions
 export const ALLOWED_MARKS = [];
 
-export default [start, knob, fileOpen, cursorSize, pluginManager, pluginDatabase, pluginDatabaseRows, pageChrome, contextMenuNone, clipboardLoad, clipboardNoToast, firstPaint];
+export default [
+  start,
+  welcomeStability,
+  opfsFileOpen,
+  knob,
+  knobLeftDrag,
+  playlistDrag,
+  fileOpen,
+  cursorSize,
+  pluginManager,
+  pluginDatabase,
+  pluginDatabaseRows,
+  pageChrome,
+  contextMenuNone,
+  clipboardLoad,
+  clipboardNoToast,
+  firstPaint,
+];

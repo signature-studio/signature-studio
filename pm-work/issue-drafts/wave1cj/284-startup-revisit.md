@@ -17,9 +17,9 @@ project: "signature-studio/3"
 
 ## 背景
 
-- 所見 `pm-work/findings/startup-program-cause.md`: 初回の起動で、`(program)`(wasm の遅延コンパイル)は、窓の約 43 %。遅延コンパイルを止めると、コンパイルは前に移り、全体は +2,032 ms 遅くなった(実測)。製品の側に効く見込みがあるのは、再訪で compile の結果を残す形だけ。見込みの上限は、初回の差の式からの推定で 2,937 ms(再訪のみ)。**これは推定で、再訪の値は測っていない。**
+- 所見 `pm-work/findings/startup-program-cause.md`: 初回の起動で、`(program)`(wasm の遅延コンパイル)は、ウィンドウの約 43 %。遅延コンパイルを止めると、コンパイルは前に移り、全体は +2,032 ms 遅くなった(実測)。製品の側に効く見込みがあるのは、再訪で compile の結果を残す形だけ。見込みの上限は、初回の差の式からの推定で 2,937 ms(再訪のみ)。**これは推定で、再訪の値は測っていない。**
 - 所見 `pm-work/findings/startup-breakdown-head.md`: 段の内訳(fetchWasm・compileWasm・instantiate・idle)の値。
-- 測定の道具 `tools/startup-breakdown/measure.mjs` は、起動ごとに別の profile(`profile-<n>`)を作る。ページは、`Target.createBrowserContext` で作った新しい文脈で開く。どちらも、再訪の測定には合わない(下の 2)。
+- 測定ツール `tools/startup-breakdown/measure.mjs` は、起動ごとに別の profile(`profile-<n>`)を作る。ページは、`Target.createBrowserContext` で作った新しいコンテキストで開く。どちらも、再訪の測定には合わない(下の 2)。
 - 配信の HTTP キャッシュ: `app/shared/headers.ts` の `cacheControlFor` は、manifest を `no-cache` にし、パスに版(`v` と数字)か内容の hash(8 桁以上の 16 進)を含む物を `public, max-age=31536000, immutable` にし、その他は `no-cache` にする。本番の配信(`app/worker/index.ts`)と、測定の preview(`app/vite.config.*`・`app/tools/assets-middleware.ts`)が、この値を使うかは確かめる。
 
 ## 読む物
@@ -40,15 +40,15 @@ project: "signature-studio/3"
 
 - 前景で、次の順に行う: `npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`rm -rf lift/out-app/b2d-src lift/out-app/gen`、`node tools/place-plugin-dlls.mjs`、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle`。
 - `fe-build engine` は 90 分を超えることがある。90 分で止まったら、止まった段だけを、所見 `startup-program-cause.md` の 1 節に書いた方法で手で完了させ、その手順を所見に書く。build は 1 回だけ。
-- この Issue の変更は `tools/startup-breakdown/measure.mjs`(計測の道具)だけ。app は変えない。
+- この Issue の変更は `tools/startup-breakdown/measure.mjs`(計測ツール)だけ。app は変えない。
 
-### 2. 測定の道具に、同じ profile で続けて起動する引数を足す
+### 2. 測定ツールに、同じ profile で続けて起動する引数を足す
 
 - `tools/startup-breakdown/measure.mjs` の CLI に `--reuse-profile` を足す。引数が無いときは、今と同じに動く。
 - 有効のとき、1 回の実行の 3 起動が、同じ profile(`profile-shared`)を使う。今は、起動ごとに別の profile を使う。
-- **profile を共有するだけでは足りない。** `oneRun` は、`Target.createBrowserContext` で作った新しい文脈でページを開く。CDP の説明では、この文脈はシークレット(オフレコ)に似たもので、profile のディスクの HTTP キャッシュを使わない見込みが高い。`--reuse-profile` のときは、この文脈を使わず、profile の既定の文脈でページを開くようにする。その文脈で、2 回目の取得がキャッシュから来ることを、実測(下の 3 の `wasmTransfer`)で確かめる。
+- **profile を共有するだけでは足りない。** `oneRun` は、`Target.createBrowserContext` で作った新しいコンテキストでページを開く。CDP の説明では、このコンテキストはシークレット(オフレコ)に似たもので、profile のディスクの HTTP キャッシュを使わない見込みが高い。`--reuse-profile` のときは、このコンテキストを使わず、profile の既定のコンテキストでページを開くようにする。そのコンテキストで、2 回目の取得がキャッシュから来ることを、実測(下の 3 の `wasmTransfer`)で確かめる。
 - stdout の JSON に、`wasmTransfer`(engine wasm の resource timing の `transferSize` と `encodedBodySize`)と、`reuseProfile`(真偽)を足す。取得の経路を、実測で見るため。
-- CLI の変更は、この引数と、上の stdout の項目だけにする。製品の旗・環境変数は足さない。
+- CLI の変更は、この引数と、上の stdout の項目だけにする。製品のフラグ・環境変数は足さない。
 
 ### 3. 測る(9 起動)
 
@@ -77,7 +77,7 @@ project: "signature-studio/3"
 
 ### 7. 所見と commit
 
-- `pm-work/findings/startup-revisit.md` に次の節を書く: 1 測り方(引数・profile の扱い・ページの文脈)、2 1 回目・2 回目・3 回目の表(行頭の `| 1 回目 |`・`| 2 回目 |`・`| 3 回目 |`)、3 配信の条件(URL ごとの表)、4 compileStreaming の結果が再利用される条件(読みと実測)、5 製品の側の直し(見込み)、6 確認できなかった物(理由つき)。
+- `pm-work/findings/startup-revisit.md` に次の節を書く: 1 測り方(引数・profile の扱い・ページのコンテキスト)、2 1 回目・2 回目・3 回目の表(行頭の `| 1 回目 |`・`| 2 回目 |`・`| 3 回目 |`)、3 配信の条件(URL ごとの表)、4 compileStreaming の結果が再利用される条件(読みと実測)、5 製品の側の直し(見込み)、6 確認できなかった物(理由つき)。
 - 最後に `recommend:` の行を 1 つ、行頭に置く。
 
 ## 受け入れ
@@ -102,7 +102,7 @@ test -f pm-work/findings/startup-revisit.md && node -e 'const s=require("fs").re
 ## 制約
 
 - 製品(`app/`・`lift/`・`ci/`)の既定の動作を、測定のためだけに変えない。製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。
-- 計測の道具に足すのは、CLI の引数(`--reuse-profile`)と、stdout の項目(`wasmTransfer`・`reuseProfile`)だけ。
+- 計測ツールに足すのは、CLI の引数(`--reuse-profile`)と、stdout の項目(`wasmTransfer`・`reuseProfile`)だけ。
 - Python と OCR を使わない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author` を使わない。commit に AI の行を付けない。`[skip ci]` を書かない。
 - `git stash` を使わない。ブランチを作らない。一時ファイルは `.tmp-*` に置き、終わったら自分の物だけ消す。

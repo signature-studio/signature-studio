@@ -479,11 +479,14 @@ void fle_imp_RegOpenKeyExW(void)
     free(s);
 }
 
-/* advapi32!RegOpenKeyExA: same, with an ANSI subkey name (the page is the RegOpenKeyExA page). Only ASCII is
- * accepted: the ANSI code page is not modelled, a byte above 0x7F stops. */
+/* advapi32!RegOpenKeyExA: same, with an ANSI subkey name widened via CP1252. */
 void fle_imp_RegOpenKeyExA(void)
 {
     static const char api[] = "RegOpenKeyExA";
+    static const uint16_t cp1252_hi[32] = {
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    };
     uint16_t *s = NULL;
     size_t len = 0;
     if (R[2] != 0) {
@@ -495,8 +498,7 @@ void fle_imp_RegOpenKeyExA(void)
         if (!s) fle_stop(api, "out of memory");
         for (i = 0; i < n; i++) {
             uint8_t c = (uint8_t)fle_ld(R[2] + i, 1);
-            if (c > 0x7f) fle_stop(api, "non-ASCII byte in an ANSI key name (code page not modelled)");
-            s[i] = c;
+            s[i] = (c >= 0x80u && c < 0xA0u) ? cp1252_hi[c - 0x80u] : (uint16_t)c;
         }
         s[n] = 0;
         len = n;

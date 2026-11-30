@@ -20,10 +20,10 @@ docs/ops/fidelity-and-performance.md の P1(ページを開いてから、エン
 2. 版を確かめる。`grep '^EMSDK_VERSION=' ci/versions.env` と `emcc --version` の 1 行目を書く。
 3. ビルドする(この runner の既定の手順。fe-build の endpoint は使わない。配信ではない)。`npm ci --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle`。各コマンドの終了コードと、最後の 3 行の出力を書く。
 4. bundle の場所を確かめる。`ls lift/out-app/bundle/raw/fl-Oz/` の結果を書く(manifest.json が在るか)。
-5. 測る(n=3)。各回で `node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz"` を 1 回ずつ実行する(新しいプロファイル。各回の JSON の 1 行を、そのまま報告に貼る)。1 回の時間の上限は道具の既定に従う。
+5. 測る(n=3)。各回で `node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz"` を 1 回ずつ実行する(新しいプロファイル。各回の JSON の 1 行を、そのまま報告に貼る)。1 回の時間の上限はツールの既定に従う。
 6. 判定する。各回について、timelineIdle(ms)・state・engineKind・error・standIn を読む。standIn が null でない、または error が null でない回は「代役か、失敗」と書き、P1 の数字には入れない。timelineIdle が 10000 以下の回の数を書く。
-7. キャッシュ後の値を分ける。同じプロファイルで 2 回目を測る手順が道具に無ければ、「未確認(キャッシュ後の測り方が道具に無い)」と書く。
-8. 画面を 1 枚保存する。道具が画面を保存しなければ、「未確認(画面の保存の道具が無い)」と書く。保存する場合は、ci/agents/out/0003-engine-p1-measure/ の中に置く。
+7. キャッシュ後の値を分ける。同じプロファイルで 2 回目を測る手順がツールに無ければ、「未確認(キャッシュ後の測り方がツールに無い)」と書く。
+8. 画面を 1 枚保存する。ツールが画面を保存しなければ、「未確認(画面の保存のツールが無い)」と書く。保存する場合は、ci/agents/out/0003-engine-p1-measure/ の中に置く。
 
 ## 出力
 - ci/agents/out/0003-engine-p1-measure/findings.md に、手順 1 から 8 の結果を日本語で書く。各数字に出典の行を付ける。
@@ -33,7 +33,7 @@ docs/ops/fidelity-and-performance.md の P1(ページを開いてから、エン
 ## 禁止と注意
 - 変更は作らない。コードも設定も、ci/agents/out/0003-engine-p1-measure/ の外も変えない。commit も push もしない。
 - 代役・モック・再生・事前に作った画像や録画を、この測定に使わない。
-- wrangler と cf は実行しない。Secrets と Variables は読まない。R2 の鍵はこの実行には無い。
-- ホストの絶対パス、アカウント ID、鍵、URL のホスト名を書かない。パスは $RUNNER_TEMP のような変数名、または repo 内の相対パスで書く。
+- wrangler と cf は実行しない。Secrets と Variables は読まない。R2 のキーはこの実行には無い。
+- ホストの絶対パス、アカウント ID、キー、URL のホスト名を書かない。パスは $RUNNER_TEMP のような変数名、または repo 内の相対パスで書く。
 - この実行の checkout は全履歴。git の結果は、コマンドの出力で示す。
 - sleep、timeout、nohup、末尾の & は使わない。

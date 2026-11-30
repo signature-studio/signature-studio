@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// tools/plugin-classes/plugin-classes.mjs [OUT.tsv] : 内蔵のプラグインの DLL(Plugins\Fruity\Effects\ と Plugins\Fruity\Generators\ の下の kind が dll の行)を、木の中の実物で読み、分類の表を書く(#1343)。
+// tools/plugin-classes/plugin-classes.mjs [OUT.tsv] : 内蔵のプラグインの DLL(Plugins\Fruity\Effects\ と Plugins\Fruity\Generators\ の下の kind が dll の行)を、ツリーの中の実物で読み、分類の表を書く(#1343)。
 // 読む物: inputs/fl-installer-files.tsv(対象の一覧と import)、lift/out-app/host-extra/plugins/(実物と MANIFEST.tsv)、lift/harness/hooks/fruity-delphi-effect-hook-points.txt(hook 点の RVA)。inputs/vfx-deferred.tsv は照合だけに使う。
 // 本体か補助か: 入口は export の CreatePlugInstance。入口を持たない DLL は補助。入口を持つ DLL は、同じ組(Plugins\Fruity\<種別>\<名前>\ の下)の本体(入口と __dbk_fcall_wrapper を持つ)が名前で参照すれば補助(その本体のエンジン)、そうでなければ本体。
-// hook の要否: Delphi 系の印(コンパイラの版の文字列)を持つ DLL は、hook 点の RVA の先頭 5 バイトが Fruity Balance と一致すれば既存、一致しなければ要。印が無ければ不要。
+// hook の要否: Delphi 系マーカー(コンパイラ版文字列)を持つ DLL は、hook 点の RVA の先頭 5 バイトが Fruity Balance と一致すれば既存、一致しなければ要。マーカーが無ければ不要。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -132,8 +132,8 @@ function main(argv) {
     }
     notes.push({
       既存: 'hook 点 3 点の先頭 5 バイトが Fruity Balance と一致(既存)',
-      要: 'Delphi 系の印があるが、hook 点 3 点の先頭 5 バイトが一致しない(要)',
-      不要: 'Delphi 系の印が無い(不要)',
+      要: 'Delphi 系の特徴があるが、hook 点 3 点の先頭 5 バイトが一致しない(要)',
+      不要: 'Delphi 系の特徴が無い(不要)',
     }[hook]);
     return {
       guest: i.f.guest,

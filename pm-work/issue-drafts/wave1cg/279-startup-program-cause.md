@@ -13,19 +13,19 @@ project: "signature-studio/3"
 
 ## 目的
 
-ゲストの起動(`wasm_instantiated` → 最初の idle。中央値 8,286.2 ms)の中で、プロファイルの `(program)`(JS と wasm の枠が無い時間)が 44 % を占める。その原因を、V8 と Chrome の設定の実験で確かめ、製品の側で入れられる直しを、見込みの時間つきで所見に書く。**この Issue は測定のみ。製品は変えない。**
+ゲストの起動(`wasm_instantiated` → 最初の idle。中央値 8,286.2 ms)の中で、プロファイルの `(program)`(JS と wasm のフレームが無い時間)が 44 % を占める。その原因を、V8 と Chrome の設定の実験で確かめ、製品の側で入れられる直しを、見込みの時間つきで所見に書く。**この Issue は測定のみ。製品は変えない。**
 
 ## 背景
 
-- 所見 `pm-work/findings/startup-breakdown-head.md` の 4.2 節(idle の窓 9.33 秒のプロファイル。1 回): `(program)` 4.071 秒(43.6 %)、wasm の関数 4.846 秒(52.0 %)、JS 3.3 %、GC 0.8 %。6 節: `(program)` の原因は未確認。候補は、wasm が JSPI の別のスタックで走り、プロファイラが枠を辿れないこと、または wasm の遅延コンパイル。
+- 所見 `pm-work/findings/startup-breakdown-head.md` の 4.2 節(idle のウィンドウ 9.33 秒のプロファイル。1 回): `(program)` 4.071 秒(43.6 %)、wasm の関数 4.846 秒(52.0 %)、JS 3.3 %、GC 0.8 %。6 節: `(program)` の原因は未確認。候補は、wasm が JSPI の別のスタックで走り、プロファイラがフレームを辿れないこと、または wasm の遅延コンパイル。
 - 4.1 節: 起動の間の host import は 1 起動あたり中央値 360,970 回・約 468 ms(idle の約 5.6 %)。
-- 計測の道具 `tools/startup-breakdown/measure.mjs` は、Chrome の引数を固定している(`ISOLATION`)。V8 の flag は、今はこの道具から変えられない。
+- 計測ツール `tools/startup-breakdown/measure.mjs` は、Chrome の引数を固定している(`ISOLATION`)。V8 の flag は、今はこのツールから変えられない。
 - ユーザーの Chrome の flag は、製品からは変えられない。flag の実験は、原因の確定だけに使う。
 
 ## 読む物
 
 - `pm-work/findings/startup-breakdown-head.md`(全部。特に 1 節・4.2 節・6 節)。
-- `tools/startup-breakdown/measure.mjs`(冒頭の注釈。`ISOLATION`。`oneRun` の `launchChrome`)、`tools/boot-check/cdp.mjs`(`launchChrome` の `extraArgs`)。
+- `tools/startup-breakdown/measure.mjs`(冒頭のコメント。`ISOLATION`。`oneRun` の `launchChrome`)、`tools/boot-check/cdp.mjs`(`launchChrome` の `extraArgs`)。
 - `app/src/bundle/loader.ts`(`loadWasm`。`WebAssembly.compileStreaming`)、`app/src/engine/fruity.ts`(`instantiateWasm`)、`app/src/engine/worker.ts`。
 - `lift/out-app/hyb/wasm-func-names.tsv`(build の出力。wasm の関数の名前の表。プロファイルの名前引きに使う)。
 
@@ -35,11 +35,11 @@ project: "signature-studio/3"
 
 - 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
 
-### 1. 測り道具に、Chrome の引数を渡せるようにする
+### 1. 測りツールに、Chrome の引数を渡せるようにする
 
 - `tools/startup-breakdown/measure.mjs` の CLI に、引数 `--chrome-arg=<引数>`(複数可)を足す。`launchChrome` の `extraArgs` に、既定の `ISOLATION` の後ろに付ける。引数が無ければ、今の動作と同じにする(`ISOLATION` は変えない)。
 - stderr の各行に、使った引数(`chromeArgs`)を出す。
-- `tools/` の変更は、CLI の引数だけにする。製品の旗ではない。commit する。
+- `tools/` の変更は、CLI の引数だけにする。製品のフラグではない。commit する。
 
 ### 2. build(HEAD で 1 回)
 
@@ -52,22 +52,22 @@ project: "signature-studio/3"
 
 - X0: 引数なし(基準)。
 - X1: `--chrome-arg=--js-flags=--no-wasm-lazy-compilation`(wasm の遅延コンパイルをやめる)。
-- X2: `--chrome-arg=--js-flags=--liftoff-only`(最適化の段をやめ、Liftoff だけにする)。
-- X3: `--chrome-arg=--js-flags=--no-liftoff`(Liftoff を切り、最適化の段だけにする)。
+- X2: `--chrome-arg=--js-flags=--liftoff-only`(最適化ステップをやめ、Liftoff だけにする)。
+- X3: `--chrome-arg=--js-flags=--no-liftoff`(Liftoff を切り、最適化ステップだけにする)。
 - X4: 手元の Chrome が受け付ける、wasm の遅延検証・遅延コンパイルの関連の flag を 2 つ以内(例: `--js-flags=--wasm-lazy-validation`)。名前は `google-chrome --help` や `chrome://flags` の一覧で確かめる。受け付ける flag が無ければ、その旨を X4 の行に書く。
 
 flag が効いたかは、測定の値の変化か、`chrome://version` の出力で確かめる。効かなかった行は「効かなかった」と書く。
 
 ### 4. `(program)` の割合の変化(プロファイル。実験ごとに 1 回)
 
-- 所見 4.2 節の方法(Worker の CDP セッションに、サンプリング 500 µs のプロファイラを付ける)で、X0・X1・X2 の idle の窓の内訳(`(program)`・wasm の関数・JS・GC の割合)を取る。効いた X3・X4 も取る。
-- プロファイル付きの実行は、窓が 1 割ほど長い。割合で読む。
+- 所見 4.2 節の方法(Worker の CDP セッションに、サンプリング 500 µs のプロファイラを付ける)で、X0・X1・X2 の idle のウィンドウの内訳(`(program)`・wasm の関数・JS・GC の割合)を取る。効いた X3・X4 も取る。
+- プロファイル付きの実行は、ウィンドウが 1 割ほど長い。割合で読む。
 
 ### 5. 原因を判定する
 
-- (i) wasm の遅延コンパイル: X1 で `(program)` が減り、窓が縮む。
-- (ii) 最適化・Liftoff の段: X2・X3 で窓が変わる。
-- (iii) JSPI の別のスタック: flag で `(program)` が変わらない。この場合は、プロファイラが枠を辿れないことの可能性が高いが、確かめられない。
+- (i) wasm の遅延コンパイル: X1 で `(program)` が減り、ウィンドウが縮む。
+- (ii) 最適化・Liftoff ステップ: X2・X3 でウィンドウが変わる。
+- (iii) JSPI の別のスタック: flag で `(program)` が変わらない。この場合は、プロファイラがフレームを辿れないことの可能性が高いが、確かめられない。
 - 判定は、「(i)」「(ii)」「(iii)」「確認できない」のいずれかを、所見の `原因の判定:` の行に書く。
 
 ### 6. 製品の側の直し(推定。直さない)

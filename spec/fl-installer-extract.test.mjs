@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // spec/fl-installer-extract.test.mjs : tools/fl-installer-extract.mjs(接頭辞に一致する全ファイルを、インストール先の相対のパスで書く)を確かめる。実物のインストーラは使わない。
-// NSIS は合成する(ヘッダは LZMA1 で圧縮する。試験の中の小さな符号化器で作る。ファイルの中身は無圧縮)。spec/fl-installer-files.test.mjs の合成と同じ作り。
+// NSIS は合成する(ヘッダは LZMA1 で圧縮する。テストの中の小さな符号化器で作る。ファイルの中身は無圧縮)。spec/fl-installer-files.test.mjs の合成と同じ作り。
 // 一時ファイルはリポジトリの .tmp-spec-fe-* に作り、終わったら消す。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -28,7 +28,7 @@ try {
   process.exit(1);
 }
 
-// 試験用の符号化器: LZMA1 のリテラルだけ(lc=3 lp=0 pb=2)。終端の印は付けない(復号は長さを指定して読む)
+// テスト用の符号化器: LZMA1 のリテラルだけ(lc=3 lp=0 pb=2)。終端マーカーは付けない(復号は長さを指定して読む)
 function lzmaLiterals(data) {
   const isMatch = new Uint16Array(192).fill(1024);
   const lit = new Uint16Array(0x300 << 3).fill(1024);
@@ -167,7 +167,7 @@ const FILES = [
   ok('selectExact: 指定の無い物は選ばない', m.selectExact(exactList, []), []);
 }
 
-// 2. 合成のインストーラを、道具で読む(CLI)
+// 2. 合成のインストーラを、ツールで読む(CLI)
 const T = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fe-'));
 try {
   const inst = path.join(T, 'installer.exe');
@@ -208,7 +208,7 @@ try {
   ok('CLI: 一致が無い接頭辞は、接頭辞ごとに警告を出す(2 件)', none.stderr.split('\n').filter((l) => l.includes('警告')).length, 2);
   const bad = spawnSync(process.execPath, [TOOL, path.join(T, 'missing.exe'), path.join(T, 'o4'), 'Artwork\\'], { encoding: 'utf8' });
   ok('CLI: インストーラが無ければ 0 以外で終わる', bad.status !== 0, true);
-  // --file GUEST: インストール先の相対の完全なパス(根の直下の物を選ぶ)。接頭辞の規則(\ で終わる)は変えない
+  // --file GUEST: インストール先の相対の完全なパス(ルート直下の物を選ぶ)。接頭辞の規則(\ で終わる)は変えない
   const exactOut = path.join(T, 'o5');
   const exact = spawnSync(process.execPath, [TOOL, inst, exactOut, '--file', 'Program.exe', '--file', 'artwork\\THEMES\\ash.flstheme'], { encoding: 'utf8' });
   ok('CLI --file: 完全なパス(大文字・小文字を区別しない)を指定すれば終了コード 0', exact.status, 0);

@@ -8,7 +8,7 @@
 
 ### 000.1 衝突の解消
 
-- `lift/runtime/fle_dispatch.h`: 前回の側の `fle_dispatch_miss`(と、その中で呼ぶ `fle_dispatch_miss_stack` の宣言)を外した。main の `fle_dispatch_miss` は `fle_dispatch_stop` を呼び、呼び出し元の戻り番地・レジスタ・近い関数名を出す。前回の 8 語の表示は、この情報と同じだった。
+- `lift/runtime/fle_dispatch.h`: 前回の側の `fle_dispatch_miss`(と、その中で呼ぶ `fle_dispatch_miss_stack` の宣言)を外した。main の `fle_dispatch_miss` は `fle_dispatch_stop` を呼び、呼び出し元のリターンアドレス・レジスタ・近い関数名を出す。前回の 8 語の表示は、この情報と同じだった。
 - `lift/runtime/fle_env.c`: 前回の `fle_dispatch_miss_stack`(参照が無くなった)を外し、HEAD の版に戻した。
 
 ### 000.2 受け入れの結果
@@ -18,14 +18,14 @@
 | 起動確認(DPR 1、3 回) | 中央値 ≤ 12,500、3 回とも engine-idle | 13,520 / 13,352 / 12,582(中央値 13,352) | 差し戻し |
 | 切り替え(DPR 1) | 13/13、停止 0、提示が増え、画面が変わる | 13/13、停止 0、`elapsedMs` 12,270 | 受理 |
 | 切り替え(乱数の DPR 2.54) | 同上。上限 12,500 × 2.54 | 13/13、停止 0、14,986 | 受理 |
-| 切り替え(DPR 2.93。`--dpr`) | 同上(参考。上限 36,625) | 13/13、停止 0、18,053。キャンバス 5379×3094、WebGL の文脈は作れた | 受理(参考) |
+| 切り替え(DPR 2.93。`--dpr`) | 同上(参考。上限 36,625) | 13/13、停止 0、18,053。キャンバス 5379×3094、WebGL のコンテキストは作れた | 受理(参考) |
 | 流れ A〜D | 4/4 | 4/4 | 受理 |
 | `npm test` | 通過 | 74 files passed、1455 tests passed | 受理 |
 | `preBootBytes` | ≤ 314,368,711 | 313,191,290 | 受理 |
 
 起動の追加の 3 回(4〜6 回目): 12,326 / 12,319 / 13,382。6 回の中央値は 12,967 ms。
 
-### 000.3 切り替えの表(13 件。提示は `presentsBefore`→`presentsAfter`。背景は主窓の色)
+### 000.3 切り替えの表(13 件。提示は `presentsBefore`→`presentsAfter`。背景はメインウィンドウの色)
 
 | # | テーマ | DPR 1 提示 | DPR 2.54 提示 | DPR 2.93 提示 | 画面 | DPR 1 背景 | DPR 2.54 背景 | DPR 2.93 背景 |
 |---|---|---|---|---|---|---|---|---|
@@ -45,10 +45,10 @@
 
 ### 000.4 停止
 
-- 39 件の切り替え(DPR 1 の 13、2.54 の 13、2.93 の 13)で停止は 0。mutex の再入の停止(試行 3〜4 の段階 3。戻り番地 `0x44633b`、mutex `0x10f5711c`)は出なかった。
-- 差分の mutex の包み(`lift/runtime/fle_thread.c` の `__wrap_pthread_mutex_*`)は、再入を見つけたら戻り番地つきで止めるだけで、解放の経路は直していない。再現しなかったので、解放の経路の特定は未確認。
+- 39 件の切り替え(DPR 1 の 13、2.54 の 13、2.93 の 13)で停止は 0。mutex の再入の停止(試行 3〜4 ステップ階 3。リターンアドレス `0x44633b`、mutex `0x10f5711c`)は出なかった。
+- 差分の mutex の包み(`lift/runtime/fle_thread.c` の `__wrap_pthread_mutex_*`)は、再入を見つけたらリターンアドレスつきで止めるだけで、解放の経路は直していない。再現しなかったので、解放の経路の特定は未確認。
 - DIB の保留の解放(`lift/runtime/fle_gdi.c` の `GF_DELETE_PENDING`)は入っている。
-- 試行 4 の DPR 2.93 の「WebGL で表示されない」は、この run では出なかった(文脈は作れた)。原因は未確認。
+- 試行 4 の DPR 2.93 の「WebGL で表示されない」は、この run では出なかった(コンテキストは作れた)。原因は未確認。
 
 ### 000.5 起動が遅い理由(未確認)
 
@@ -87,13 +87,13 @@ fle: CreateDIBSection: out of memory (guest return address 0x6b9063): live handl
 fruity: exit code 134
 ```
 
-最後の `fle:` の行は、この試行で足した診断(`fle_gdi.c` の `mem_why`。停止の時だけ出る 1 行)。戻り番地 `0x6b9063` は `fle_imp_CreateDIBSection` の呼び出し元(`lift/out-app/gen/wasm-func-names.tsv` で引く。未確認)。
+最後の `fle:` の行は、この試行で足した診断(`fle_gdi.c` の `mem_why`。停止の時だけ出る 1 行)。リターンアドレス `0x6b9063` は `fle_imp_CreateDIBSection` の呼び出し元(`lift/out-app/gen/wasm-func-names.tsv` で引く。未確認)。
 
 ### 00.2 原因(実測と、そこからの推定)
 
 - **実測**: 停止の時、解放の保留の DIB は 0 個(`pending delete 0/0`)。試行 4 の DIB の解放漏れは、この停止の原因ではない(試行 4 の直しで、保留は解放されていた)。
-- **実測**: wasm のリニアメモリの上限は 2 GiB(`link.rsp` の `MAXIMUM_MEMORY`)で、停止の時に 2.14 GB に届いていた。内訳は malloc の使用 1.06 GB(VirtualAlloc の arena 512 MB(`fle_sys.c` の `FLE_VMEM_ARENA_BYTES`。1 回の `aligned_alloc`)、窓の面 108 MB、DIB 96 MB を含む)と、malloc の外の約 0.95 GB。
-- **実測**: malloc の外は、`-sGLOBAL_BASE=989659136`(`link.rsp`)で、静的データとスタック(`__stack_pointer` 1,015,021,888)を約 992 MB より上に置いた分。それより下は、ゲストの固定アドレス(イメージ等)の領域として使う(`fle_lowregs.h` の注釈)。このため、ヒープに使えるのは約 1.1 GB しかない。
+- **実測**: wasm のリニアメモリの上限は 2 GiB(`link.rsp` の `MAXIMUM_MEMORY`)で、停止の時に 2.14 GB に届いていた。内訳は malloc の使用 1.06 GB(VirtualAlloc の arena 512 MB(`fle_sys.c` の `FLE_VMEM_ARENA_BYTES`。1 回の `aligned_alloc`)、ウィンドウサーフェス 108 MB、DIB 96 MB を含む)と、malloc の外の約 0.95 GB。
+- **実測**: malloc の外は、`-sGLOBAL_BASE=989659136`(`link.rsp`)で、静的データとスタック(`__stack_pointer` 1,015,021,888)を約 992 MB より上に置いた分。それより下は、ゲストの固定アドレス(イメージ等)の領域として使う(`fle_lowregs.h` のコメント)。このため、ヒープに使えるのは約 1.1 GB しかない。
 - **推定**: 試行 4 の DPR 2.85 の合格は、この余裕の中の余裕。DPR 2.93 と 2.97 は、同じ位置(切り替え 3 件目)で上限に届く。大きい面(画面の大きさ 5453×3136 ≈ 68 MB)と DIB が、断片化したヒープに入らない(空きは計 49 MB で、24.8 MB の連続した塊が取れない)。
 - **未確認**: 切り替えごとの増加量。`selected 5/96204096`(DC に選ばれたままの DIB が 5 個)が、切り替えで増えるかは測っていない。
 
@@ -101,7 +101,7 @@ fruity: exit code 134
 
 1. `lift/harness/web/link.rsp`: `-sMAXIMUM_MEMORY=2147483648` を `4294967296`(wasm32 の上限の 4 GiB)にする。
 2. `lift/crates/fe-wasmgen/src/lib.rs`: 結合の時に取り込む memory の上限を 32768 → 65536 ページ(C 部分の上限と一致させる。一致しないと `wasm-merge` が `maximal size 65536 is larger than expected maximal size 32768` で失敗する。1 の変更だけの試行の失敗はこれ)。
-3. `app/src/perf/stats.ts`: `WASM_MEMORY_LIMIT_BYTES` を 4096 MB にする(表示の割合の分母)。単体テスト `app/test/unit/perf-beacon.test.ts`・`perf-panel.test.ts` の値を合わせる。`app/src/engine/filedlg.ts` の注釈の「2 GiB」を「4 GiB」にする(384 MiB の上限は変えない)。
+3. `app/src/perf/stats.ts`: `WASM_MEMORY_LIMIT_BYTES` を 4096 MB にする(表示の割合の分母)。単体テスト `app/test/unit/perf-beacon.test.ts`・`perf-panel.test.ts` の値を合わせる。`app/src/engine/filedlg.ts` のコメントの「2 GiB」を「4 GiB」にする(384 MiB の上限は変えない)。
 4. 停止の 1 行(`fle_gdi.c` の `mem_why`・`fle_raster.c` の `fle_raster_mem`)を残す。停止の時だけ出る。
 
 理由: 2 GiB の中で、ゲストの固定の領域と VirtualAlloc の arena と画面サイズの面が、DPR 2.9 以上で上限を超える。上限の引き上げは、製品の設定の変更なので、報告で示す(依頼者の判断の対象)。
@@ -142,7 +142,7 @@ DPR 2.97 の行(停止なし。全件で提示が増え、画面が変わった�
 ### 00.7 試行 5 の差分(報告の対象)
 
 - `lift/harness/web/link.rsp`・`lift/crates/fe-wasmgen/src/lib.rs`: 上限の 4 GiB(`lift/` の変更は `deploy.yml` を動かす)。
-- `app/src/perf/stats.ts`・`app/src/engine/filedlg.ts`・`app/test/unit/perf-beacon.test.ts`・`app/test/unit/perf-panel.test.ts`: 上限の数字と注釈と試験。
+- `app/src/perf/stats.ts`・`app/src/engine/filedlg.ts`・`app/test/unit/perf-beacon.test.ts`・`app/test/unit/perf-panel.test.ts`: 上限の数字とコメントと試験。
 - `lift/runtime/fle_gdi.c`・`fle_raster.c`: 停止の 1 行の診断(`mem_why`・`fle_raster_mem`)。
 - 測定の記録: `pm-work/findings/theme-switch-crash-run.jsonl` に、試行 5 の 3 行(DPR 1、1.26、2.97)を足した。
 
@@ -168,7 +168,7 @@ exit 134(`stopped 134`)。停止の時点の大きいブロック: DIB 7 個・1
 **実測**(診断入りの版の `fle: diag` 行と、大きいブロックの記録。DPR 1 と DPR 2.85 の両方で同じ):
 
 - 切り替え `PPRIIME Dark`・`PPRIIME Light`・`Veela` の 3 つで、24,883,200 bytes(2880×2160×4)の DIB が、切り替えごとに 1 個、解放されずに残った。他のテーマでは増えない。DIB の増え方は DPR に依らない(テーマの画像の大きさ)。
-- 残った DIB の解放の試み: `DeleteObject DIB ... (state 1, sel 1, ret 0x6aff79)`。`sel 1` は、DIB が DC に選ばれたまま削除を呼んだこと。`DeleteObject` は選択中のオブジェクトに 0 を返す(Learn の規則。`fle_imp_DeleteObject`)。戻り番地 `0x6aff79` は関数 `f_6aff60` の `call f_424090`(`DeleteObject`)の直後。`f_6aff60` は、`DeleteObject` の後で `f_424070` を呼び、その後でハンドルの欄を 0 にする(`lift/out-app/gen/src/fle-03.c` の `L_6aff74`〜`L_6affe9`)。
+- 残った DIB の解放の試み: `DeleteObject DIB ... (state 1, sel 1, ret 0x6aff79)`。`sel 1` は、DIB が DC に選ばれたまま削除を呼んだこと。`DeleteObject` は選択中のオブジェクトに 0 を返す(Learn の規則。`fle_imp_DeleteObject`)。リターンアドレス `0x6aff79` は関数 `f_6aff60` の `call f_424090`(`DeleteObject`)の直後。`f_6aff60` は、`DeleteObject` の後で `f_424070` を呼び、その後でハンドルの欄を 0 にする(`lift/out-app/gen/src/fle-03.c` の `L_6aff74`〜`L_6affe9`)。
 - 同じ DIB は、DC を `DeleteDC` で解放した後も残るため、後の `DeleteObject` も 0 を返すことはない(呼ばれない: ハンドルは捨てられている)。
 
 **推定**(強い根拠があるが、未確認):
@@ -181,7 +181,7 @@ exit 134(`stopped 134`)。停止の時点の大きいブロック: DIB 7 個・1
 `lift/runtime/fle_gdi.c`:
 
 - `DeleteObject` の戻り値は Windows どおり 0 のまま(選択中)。ただし、選択中のビットマップには `GF_DELETE_PENDING` を付ける。
-- その DC を `DeleteDC` で解放する時(`dc_destroy`)に、保留のビットマップがもう選択されていなければ、`bitmap_pending_free` で実体(画素)と枠を解放する。
+- その DC を `DeleteDC` で解放する時(`dc_destroy`)に、保留のビットマップがもう選択されていなければ、`bitmap_pending_free` で実体(画素)とフレームを解放する。
 - 解放は `DeleteDC` の時だけにした(`SelectObject` で外す時には解放しない)。外された古いハンドルは、呼び出し側が受け取るので、その時点で消すと意味が変わるため。
 
 理由: ゲストが削除を試みた時点で、ハンドルは捨てられている(`f_6aff60` がハンドルの欄を 0 にする)。Windows ではこの実体が残るが、wasm のヒープには余裕がない。
@@ -205,11 +205,11 @@ exit 134(`stopped 134`)。停止の時点の大きいブロック: DIB 7 個・1
 | 13 | Ultra green | 1720→1733・#3399ff→#222222・変わった | 565→570・#3399ff→#242424・変わった |
 
 - DPR 1: `error` null、`stopped` false、`switched` 13/13、`elapsedMs` 11,691、`preBootBytes` 312,224,801。
-- DPR 2.85: `error` null、`stopped` false、`switched` 13/13、`elapsedMs` **17,807**、`gl.canvas` 5233×3010、`gl.limits` は `maxTexture` 8192・`maxRenderbuffer` 8192・`maxViewport` [8192, 8192]、`contextAtCanvasSize` true(WebGL の文脈は作れる。黒い画面ではない)。
+- DPR 2.85: `error` null、`stopped` false、`switched` 13/13、`elapsedMs` **17,807**、`gl.canvas` 5233×3010、`gl.limits` は `maxTexture` 8192・`maxRenderbuffer` 8192・`maxViewport` [8192, 8192]、`contextAtCanvasSize` true(WebGL のコンテキストは作れる。黒い画面ではない)。
 
 ### 0.5 受け入れの判定(試行 4)
 
-- 道具の 2 行: `error`・`stopped`・`themes`・`switched` は全部一致(DPR 1 と 2.85)。
+- ツールの 2 行: `error`・`stopped`・`themes`・`switched` は全部一致(DPR 1 と 2.85)。
 - 各テーマの `presentsAfter > presentsBefore` と `screenChanged` は全件 true。
 - `preBootBytes` ≤ 314,368,711: 通過(312,224,801)。
 - **`elapsedMs` ≤ 12,500: DPR 1 は通過(11,691)、DPR 2.85 は落ちた(17,807)**。
@@ -217,11 +217,11 @@ exit 134(`stopped 134`)。停止の時点の大きいブロック: DIB 7 個・1
 
 **未確認(差し戻しの理由)**: 起動から `engine-idle` までの時間が、キャンバスの大きさに比例して延びる(DPR 1: 約 11.7 s、DPR 2.85: 17.8 s、DPR 2.93: 17.6 s)。停止とは別の問題で、今回は直していない。受け入れの上限 12.5 s を乱数の DPR(〜3.00)で守るかは、PM の判断が要る(P1 の 10 秒とも関係する)。
 
-### 0.6 段階の整理(試行 4 まで)
+### 0.6 段階階の整理(試行 4 まで)
 
 - 段階 1(`CompareStringOrdinal`): 直した(試行 3)。
 - 段階 2(途中の `:`): 直した(試行 3)。
-- 段階 3(mutex の再入): 原因は試行 3 の `LocalFree`(無効な値の解放が dlmalloc の大域 lock を取ったまま戻る)。試行 4 で、wrapper の再入を「黙って数えて続行」から「停止(戻り番地つき)」に変えた。停止は、試行 4 の 4 回の測定(DPR 1 ×2、DPR 2.85、DPR 2.93)で出なかった。
+- 段階 3(mutex の再入): 原因は試行 3 の `LocalFree`(無効な値の解放が dlmalloc の大域 lock を取ったまま戻る)。試行 4 で、wrapper の再入を「黙って数えて続行」から「停止(リターンアドレスつき)」に変えた。停止は、試行 4 の 4 回の測定(DPR 1 ×2、DPR 2.85、DPR 2.93)で出なかった。
 - 段階 4(新): DIB の解放漏れ(`PPRIIME` 系の切り替え)が、DPR 2.85 以上で wasm の上限に届く。0.3 で直した。
 
 ### 0.7 製品の変更(試行 4)
@@ -231,7 +231,7 @@ exit 134(`stopped 134`)。停止の時点の大きいブロック: DIB 7 個・1
 - `lift/runtime/fle_env.c`・`fle_env.h`・`fle_raster.c`・`fle_imports.c`・`fle_vfs.c`・`fle_glob.*`・`fle_locale.*`・`fle_modules.c`・`fle_dispatch.h`(前回までの変更。診断の行は残る)。
 - `lift/crates/fe-lift/src/imports_table.rs`(`CompareStringOrdinal` の行。衝突は両方の行を残して解消)、`lift/harness/web/link.rsp`(`--wrap` の 2 行)。
 - `lift/` の変更は `deploy.yml` を動かす(報告に書く)。`app/` は変更なし。
-- 測定の道具 `tools/theme-switch/measure.mjs`: タイルはスクロールのつまみのドラッグで押す(13 件とも押せた)。`gl`(キャンバスの大きさ・WebGL の上限)を JSON に出す。
+- 測定ツール `tools/theme-switch/measure.mjs`: タイルはスクロールのつまみのドラッグで押す(13 件とも押せた)。`gl`(キャンバスの大きさ・WebGL の上限)を JSON に出す。
 
 ### 0.8 次にやること
 
@@ -259,7 +259,7 @@ fle:   taken again at: rsp 0x13135c88, the words at it: 0x44633b 0xffffff36fffff
 
 **実測**(バイナリとソースを読んだ結果。この試行の実行で再現はしていない):
 
-- 戻り番地 `0x44633b` は関数 `f_446290`(VA `0x446290`。`objdump -d` で確認)の中の `call 0x4239e0` の直後。`0x4239e0` は import の thunk(`jmp [IAT]`)。`f_446290` は、`FormatMessageW`(`dwFlags` `0x3300|0x800`、`FROM_SYSTEM | IGNORE_INSERTS | ALLOCATE_BUFFER`)を呼び、末尾の空白と `.` を除き、その後 `LocalFree(lpBuffer)` に当たる thunk を呼ぶ。`0x40f97c` は、この関数を呼ぶ `0x40f960` の中の戻り番地。
+- リターンアドレス `0x44633b` は関数 `f_446290`(VA `0x446290`。`objdump -d` で確認)の中の `call 0x4239e0` の直後。`0x4239e0` は import の thunk(`jmp [IAT]`)。`f_446290` は、`FormatMessageW`(`dwFlags` `0x3300|0x800`、`FROM_SYSTEM | IGNORE_INSERTS | ALLOCATE_BUFFER`)を呼び、末尾の空白と `.` を除き、その後 `LocalFree(lpBuffer)` に当たる thunk を呼ぶ。`0x40f97c` は、この関数を呼ぶ `0x40f960` の中のリターンアドレス。
 - runtime: `fle_imp_LocalFree` は `free((void *)R[1])` を呼ぶ(`lift/runtime/fle_imports.c`)。有効なブロックかどうかを見ない。
 - dlmalloc(emscripten の `system/lib/dlmalloc.c`): `USE_LOCKS` の mutex は `pthread_mutex_t`(`MLOCK_T`)。release 版の `USAGE_ERROR_ACTION` は `ABORT` = `__builtin_unreachable()`。不正な解放は、解放の途中で戻り、mutex を解放しないまま進む。
 - したがって、mutex `0x10f5711c` は **dlmalloc の大域 mutex**(libc の pthread。Win32 の CriticalSection や mutex ではない)。前回の決まりの 2(Win32 の再帰の規則)は、この停止には当てはまらない。
@@ -273,7 +273,7 @@ fle:   taken again at: rsp 0x13135c88, the words at it: 0x44633b 0xffffff36fffff
 ## 3. 直した方式(既定の動作。オプトインは作らない)
 
 1. **`LocalFree` は、有効な固定ブロックだけを解放する**(`lift/runtime/fle_glob.c`・`fle_glob.h`・`fle_imports.c`)。`LocalAlloc` と `FormatMessageW`(ALLOCATE_BUFFER)のブロックを、`GlobalAlloc` と同じ固定ブロックの表に登録する(Win32 では、ローカルとグローバルの固定ブロックは同じヒープ)。登録されていない値は解放せず、MSDN の規則どおり `hMem` を返す(失敗の値)。`GetLastError` は `ERROR_INVALID_HANDLE`(6)(ページが番号を書いていないので、推定)。
-2. **mutex の wrapper は、取得の記録を常に動くコードに残さない**(`lift/runtime/fle_thread.c`)。取得ごとの記録(rsp の 4 語)と取得の数の集計を外した。同じ thread の再入は、数を上げるだけ。再入の表示は最初の 4 行まで(rsp と、その位置の戻り番地)。
+2. **mutex の wrapper は、取得の記録を常に動くコードに残さない**(`lift/runtime/fle_thread.c`)。取得ごとの記録(rsp の 4 語)と取得の数の集計を外した。同じ thread の再入は、数を上げるだけ。再入の表示は最初の 4 行まで(rsp と、その位置のリターンアドレス)。
 3. `FormatMessageW` の失敗(テーブルに無い message id)は、最初の 8 回まで診断の行を出す(`fle_imports.c`)。失敗の値の扱いは変えない(decision 0129 のまま)。
 4. 段階 1・2(前回の試行。`CompareStringOrdinal`、途中の成分の `:`)は、そのまま残す。診断の `fle_dispatch_miss_stack`・`missing-proc` も残す。
 
@@ -305,18 +305,18 @@ fle:   taken again at: rsp 0x13135c88, the words at it: 0x44633b 0xffffff36fffff
 
 ## 5. DPR 2.93 の切り分け(受理ではない)
 
-- **「the desktop is not shown with WebGL」は、測定の道具の問題**: 道具が `peek`(GL の画面の読み戻し)を使っていた。製品は WebGL2 で描いている(`gl` の probe: キャンバス 5379×3094 で WebGL2 の文脈が作れ、`MAX_TEXTURE_SIZE` 8192、`MAX_RENDERBUFFER_SIZE` 8192、`MAX_VIEWPORT_DIMS` 8192)。道具は、非 peek の dump に変えた(WebGL の無い表示方式でも読める)。
+- **「the desktop is not shown with WebGL」は、測定ツールの問題**: ツールが `peek`(GL の画面の読み戻し)を使っていた。製品は WebGL2 で描いている(`gl` の probe: キャンバス 5379×3094 で WebGL2 のコンテキストが作れ、`MAX_TEXTURE_SIZE` 8192、`MAX_RENDERBUFFER_SIZE` 8192、`MAX_VIEWPORT_DIMS` 8192)。ツールは、非 peek の dump に変えた(WebGL の無い表示方式でも読める)。
 - **停止の原因は、製品のメモリ**(実測): `fle_gdi.c` の `CreateDIBSection` と `GetDC` の `calloc` が失敗して `fle_stop`。画面サイズのビットマップは 5379×3094×4 ≈ 66 MB。wasm の上限は 2 GiB(`link.rsp` の `MAXIMUM_MEMORY`)。テーマの切り替えで、画面サイズの DIB が解放されずに増える、またはヒープが断片化する(**未確認**。`DeleteObject` は選択中の DIB を解放しない。どの DIB が残るかは測っていない)。
-- **未修正**。ブラウザの上限の問題ではない(文脈は作れている)。直し方は、次の決めが要る: (a) wasm の上限の引き上げ(ビルド変数の変更。製品の設定の変更)、(b) 残る DIB の解放(切り替えの経路の調査)、(c) 画面の大きさの上限(拡大してぼやける。PM の判断)。
+- **未修正**。ブラウザの上限の問題ではない(コンテキストは作れている)。直し方は、次の決めが要る: (a) wasm の上限の引き上げ(ビルド変数の変更。製品の設定の変更)、(b) 残る DIB の解放(切り替えの経路の調査)、(c) 画面の大きさの上限(拡大してぼやける。PM の判断)。
 
-## 6. 測定の道具(`tools/theme-switch/measure.mjs`)
+## 6. 測定ツール(`tools/theme-switch/measure.mjs`)
 
-- タイルの位置: ホイールは DPR 1.23 でグリッドに効かなかった(画素が変わらない。CDP の `deltaY` は、ブラウザ側で DPR で割られ、120 が 97.6 になる。製品の `WheelAccumulator`(100 px = 1 ノッチ、切り捨て)は、0.976 ノッチを捨てる。道具で 100×DPR を送っても効かなかった。**原因は未確認**。製品の `tracker.ts` の挙動の疑い。道具は直さず、ホイールを使わない)。
+- タイルの位置: ホイールは DPR 1.23 でグリッドに効かなかった(画素が変わらない。CDP の `deltaY` は、ブラウザ側で DPR で割られ、120 が 97.6 になる。製品の `WheelAccumulator`(100 px = 1 ノッチ、切り捨て)は、0.976 ノッチを捨てる。ツールで 100×DPR を送っても効かなかった。**原因は未確認**。製品の `tracker.ts` の挙動の疑い。ツールは直さず、ホイールを使わない)。
 - 代わりに、**縦スクロールバーのつまみを中央からドラッグ**して上端・下端へ動かす(クリックと同じ入力経路。DPR に依らず効いた)。上端と下端の画面の差(`scrollShift`、重なり 40% 以上)で最大のずれを測る(DPR 1.23 で 306 px)。Sytrus と Ultra green も押せるようになった。
 - 画面の読み(`dumpNow`): 非 peek。`ask again` は再試行する。
 - 入力の後は、画面が落ち着く(同じ hash が 2 回続く)まで読み直す(描画が遅れるため)。
-- `gl`(キャンバスの大きさ・WebGL2 の上限・文脈の可否)を、1 回の起動で JSON に出す。
-- `--dpr R`(試験用。1 回だけ走らせる。受け入れの既定の動作は変えない)。
+- `gl`(キャンバスの大きさ・WebGL2 の上限・コンテキストの可否)を、1 回の起動で JSON に出す。
+- `--dpr R`(テスト用。1 回だけ走らせる。受け入れの既定の動作は変えない)。
 
 ## 7. 未確認と、次の試行でやること
 

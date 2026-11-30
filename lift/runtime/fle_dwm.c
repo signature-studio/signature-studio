@@ -10,6 +10,7 @@
 #include "fle_thread.h"
 
 void fle_sys_clock_advance_to(uint64_t ticks);   /* fle_sys.c */
+double fle_audio_now_ms(void) __attribute__((weak));   /* fle_audio_transport.c: >= 0 on browser WASM, < 0 or NULL on native */
 
 /* dwmapi!DwmIsCompositionEnabled: HRESULT f(BOOL *pfEnabled rcx). Learn: "Obtains a value that indicates whether Desktop Window Manager (DWM) composition is enabled"; pfEnabled "receives TRUE if DWM composition is
  * enabled; otherwise, FALSE"; S_OK on success. Remarks: "As of Windows 8, DWM composition is always enabled. If an app declares Windows 8 compatibility in their manifest, this function will receive a value of TRUE
@@ -64,9 +65,11 @@ void fle_imp_DwmExtendFrameIntoClientArea(void)
 void fle_imp_DwmGetCompositionTimingInfo(void)
 {
     static const char api[] = "DwmGetCompositionTimingInfo";
-    static uint64_t prev_k;
+    static uint64_t prev_k, prev_flushes;
+    static double prev_wall_ms = -1.0;
     static int have_prev;
-    uint64_t hwnd = R[1], p = R[2], now, hz, k, vb, period, d, qpf = FLE_QPF_HZ;
+    uint64_t hwnd = R[1], p = R[2], now, hz, k, vb, period, d, displayed, dropped = 0, qpf = FLE_QPF_HZ;
+    double wall_ms;
 
     if (hwnd != 0) {   /* Windows 8.1 and later: hwnd must be NULL */
         R[0] = 0x80070057u; /* E_INVALIDARG */
@@ -85,6 +88,26 @@ void fle_imp_DwmGetCompositionTimingInfo(void)
     vb = (k * qpf + (hz - 1u)) / hz;                 /* its tick (the boundary DwmFlush waits for) */
     period = (qpf + hz / 2u) / hz;                   /* the refresh period in ticks, rounded to nearest */
     d = have_prev ? k - prev_k : 0;
+    displayed = d;
+    wall_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
+    if (wall_ms >= 0.0) {
+        uint64_t flushes = fle_thread_dwm_flushes ? fle_thread_dwm_flushes() : 0u;
+
+        if (have_prev && prev_wall_ms >= 0.0 && wall_ms > prev_wall_ms && wall_ms - prev_wall_ms <= 5000.0) {
+            uint64_t wall_d = (uint64_t)((wall_ms - prev_wall_ms) * (double)hz / 1000.0 + 0.5);
+            uint64_t df = flushes >= prev_flushes ? flushes - prev_flushes : 0u;
+            uint64_t ref_d = wall_d > d ? wall_d : d;
+
+            if (df > 0 && df < ref_d) {
+                displayed = df;
+                dropped = ref_d - df;
+            } else if (wall_d > d) {
+                dropped = wall_d - d;
+            }
+        }
+        prev_wall_ms = wall_ms;
+        prev_flushes = flushes;
+    }
     prev_k = k;
     have_prev = 1;
     fle_st(p + 4, 4, hz);          fle_st(p + 8, 4, 1);          /* rateRefresh (UNSIGNED_RATIO: uiNumerator, uiDenominator) */
@@ -103,7 +126,7 @@ void fle_imp_DwmGetCompositionTimingInfo(void)
     fle_st(p + 96, 4, 0);                                        /* cDXPresentConfirmed */
     fle_st(p + 100, 8, k);                                       /* cRefreshConfirmed */
     fle_st(p + 108, 4, k);                                       /* cDXRefreshConfirmed (UINT) */
-    fle_st(p + 112, 8, 0);                                       /* cFramesLate */
+    fle_st(p + 112, 8, dropped);                                 /* cFramesLate */
     fle_st(p + 120, 4, 0);                                       /* cFramesOutstanding (UINT) */
     fle_st(p + 124, 8, k);                                       /* cFrameDisplayed */
     fle_st(p + 132, 8, vb);                                      /* qpcFrameDisplayed */
@@ -112,12 +135,12 @@ void fle_imp_DwmGetCompositionTimingInfo(void)
     fle_st(p + 156, 8, vb);                                      /* qpcFrameComplete */
     fle_st(p + 164, 8, k);                                       /* cFramePending */
     fle_st(p + 172, 8, vb);                                      /* qpcFramePending */
-    fle_st(p + 180, 8, d);                                       /* cFramesDisplayed: the unique frames since the previous call */
-    fle_st(p + 188, 8, d);                                       /* cFramesComplete: the new completed frames since the previous call */
+    fle_st(p + 180, 8, displayed);                               /* cFramesDisplayed: the unique frames since the previous call */
+    fle_st(p + 188, 8, displayed);                               /* cFramesComplete: the new completed frames since the previous call */
     fle_st(p + 196, 8, 0);                                       /* cFramesPending */
     fle_st(p + 204, 8, 0);                                       /* cFramesAvailable */
-    fle_st(p + 212, 8, 0);                                       /* cFramesDropped */
-    fle_st(p + 220, 8, 0);                                       /* cFramesMissed */
+    fle_st(p + 212, 8, dropped);                                 /* cFramesDropped */
+    fle_st(p + 220, 8, dropped);                                 /* cFramesMissed */
     fle_st(p + 228, 8, k + 1u);                                  /* cRefreshNextDisplayed */
     fle_st(p + 236, 8, k + 1u);                                  /* cRefreshNextPresented */
     fle_st(p + 244, 8, k);                                       /* cRefreshesDisplayed: since the virtual boot */

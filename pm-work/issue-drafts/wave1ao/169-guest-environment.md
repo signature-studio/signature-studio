@@ -28,7 +28,7 @@ FL は、素材(サンプル)のパスを `%FLStudioFactoryData%\Data\Patches\�
 - 事実 1(#1403 の 2 回目の試行。run 45518902053): DEDZII の `measure.mjs` で `inventory` が 19。19 件の要求は、すべて `%FLStudioFactoryData%\Data\Patches\…` の綴りで、`GetFileAttributesW` が「パスが無い」(3)を返す。Mehran は 0。Blocks.flp(テンプレート)の測定では、変数の要求は 0 だった。
 - 事実 2(同じ試行のエンジンの記録): ゲストは `ExpandEnvironmentStringsW` を呼んでいない。VFS は `%…%` を展開しない。`lift/runtime/fle_env.c` の `ExpandEnvironmentStringsW` は、見つからない名前を書かれたまま残す(MSDN の振る舞い)。
 - 事実 3(コード): 環境ブロックは `lift/runtime/fle_env.c` の静的な配列(`env_v`・`env_n`)で、起動の時の初期化は無い(空で始まる)。実装は、`GetEnvironmentVariableW`(125 行付近)・`SetEnvironmentVariableW`(153 行付近)・`ExpandEnvironmentStringsW`(202 行付近)・`GetEnvironmentStringsW`(314 行付近)・`FreeEnvironmentStringsW`(347 行付近)・`GetEnvironmentStrings`(403 行付近)・`FreeEnvironmentStringsA`(440 行付近)。`GetEnvironmentVariableA`・`SetEnvironmentVariableA`・`ExpandEnvironmentStringsA` は `lift/runtime` に無い。
-- 事実 4(インストーラ): `lift/harness/seeds/reg-seed-nsis.tsv` の注記では、インストーラのスクリプトが書くレジストリの値は `Software\Image-Line\Shared\Paths` の下だけで、環境変数の鍵は無い。FL の変数がどこから来るかは、実測で決める。
+- 事実 4(インストーラ): `lift/harness/seeds/reg-seed-nsis.tsv` の注記では、インストーラのスクリプトが書くレジストリの値は `Software\Image-Line\Shared\Paths` の下だけで、環境変数のキーは無い。FL の変数がどこから来るかは、実測で決める。
 - 事実 5(仮想の値): `lift/runtime/fle_env.h` の `FLE_VIRTUAL_*`(Windows のディレクトリ `C:\Windows`・`C:\Windows\System32`、ユーザーのプロファイル `C:\Users\user`、ユーザー名 `user`、コンピュータ名 `DESKTOP-0000001`、DLL と EXE のパス)。`SHGetFolderPathW`(`fle_env.c` の 500 行付近)の答えは、これらの値から作られている。初期のブロックの値は、これと一致させる。
 - 関係: #1386 の作業は、UCRT の環境変数の関数(`_wgetenv`・`_putenv`・`_wputenv_s`・`getenv`・`_dupenv_s`)を `lift/runtime/fle_crt.c` に足す。この Issue を書いた時点で、それは main に無い。UCRT の関数も、この Issue と同じブロックを読む形にする。#1386 が main に入る前は、Win32 の API だけを直し、UCRT の関数の扱いを報告に書く。
 
@@ -36,7 +36,7 @@ FL は、素材(サンプル)のパスを `%FLStudioFactoryData%\Data\Patches\�
 
 数値は runner の値(nproc 4、loadavg 1.05 1.17 1.76)。
 
-- 判定は差し戻し。DEDZII(File > Open)の段で止まった。`error` は `timeout 180000 ms: the title of dedzii (the title is "Song info")`、`end.state` は exited。受け入れの他の段は通った(下の行)。作業は work.diff に保存された。次の試行は、`.prior-work.md` の取り込みで差分を載せてから続ける。
+- 判定は差し戻し。DEDZII(File > Open)ステップで止まった。`error` は `timeout 180000 ms: the title of dedzii (the title is "Song info")`、`end.state` は exited。受け入れの他ステップは通った(下の行)。作業は work.diff に保存された。次の試行は、`.prior-work.md` の取り込みで差分を載せてから続ける。
 - 止まり方: 選んだファイルの後に `[err] filedlg: THE SELECTION WAS MADE BY THE PERSON AT THE PAGE (1 item)`、続けて `[err] fle: CreateFileW: empty path is not defined`。最初の呼び出しは `GetFileAttributesW 3 ""`。`fle_filedlg.c` は、選んだパス(`C:\Users\user\Downloads\dedzii.flp`)を空にしていない。空のパスは FL の後続の処理で作られる。どこで作られるかは未確認。
 - HEAD の版(環境の変更なし)でも、同じ DEDZII が同じ位置で止まる。元のファイル名でも同じ。環境の変更が原因ではない。PM の決定で、開く段の判定を受け入れから外した(別の Issue #1421 が扱う)。
 - 観測(起動の時の記録。停止までの全ログ):
@@ -49,8 +49,8 @@ FL は、素材(サンプル)のパスを `%FLStudioFactoryData%\Data\Patches\�
   ```
 - ほかの Set は `FLStudioDownloadsData`(44)・`FLStudioUserCommonConfig`(53)・`FLStudioData`(45)など。`GetEnvironmentStringsW` は 3 回(ブロック 645 バイト)。`GetEnvironmentVariableW` は 6 回で、すべて absent(`LANG` ×4・`CLAP_PATH`・`OneDrive`)。`ExpandEnvironmentStringsW` の記録は上限の 200 に達した。
 - 初期のブロック: `env_std` の 22 件(`SystemRoot`・`SystemDrive`・`windir`・`USERNAME`・`USERPROFILE`・`APPDATA`・`LOCALAPPDATA`・`ProgramData`・`ProgramFiles`・`ProgramFiles(x86)`・`CommonProgramFiles`・`TEMP`・`TMP`・`COMPUTERNAME`・`OS`・`PATH`・`PATHEXT`・`NUMBER_OF_PROCESSORS`・`PROCESSOR_ARCHITECTURE`・`HOMEDRIVE`・`HOMEPATH`・`USERDOMAIN`)。値は `FLE_VIRTUAL_*` と `SHGetFolderPathW` の答えから作る。`OS`(`Windows_NT`)と `PATHEXT` だけは直書き。
-- 試験: `env.rs` は 13 件が通る。新しい 5 件(標準の変数・大文字小文字・一つのブロック・観測の 200 件・SHGetFolderPath との一致)は、HEAD の版で赤になることを確かめた。`k32_dsp.rs`・`wall_b.rs` は、「空のブロック」の前提を標準の並びに直した。両方は `fle_clip_host_read/write` の未定義(#1389)でリンクできないため、リンク条件を一時に緩めて 14 件・13 件が通るのを確かめ、元に戻した。`wall_r2.rs`・`wall_fr3.rs` の失敗は、この変更の外(`fle_clip` のリンク・`archive/harness-attic/a4-multi.sh` の無さ)。
-- 受け入れの他の段: boot は engine-idle・standIn false・error null(`elapsedMs` 12202)。流れ A〜D は 4 行とも条件を満たす(`elapsedMs` 11529・11642・11460・11466、`preBootBytes` 312195974)。`npm test --prefix app` は 1410 件が通り、10 件はスキップ。
+- テスト: `env.rs` は 13 件が通る。新しい 5 件(標準の変数・大文字小文字・一つのブロック・観測の 200 件・SHGetFolderPath との一致)は、HEAD の版で赤になることを確かめた。`k32_dsp.rs`・`wall_b.rs` は、「空のブロック」の前提を標準の並びに直した。両方は `fle_clip_host_read/write` の未定義(#1389)でリンクできないため、リンク条件を一時に緩めて 14 件・13 件が通るのを確かめ、元に戻した。`wall_r2.rs`・`wall_fr3.rs` の失敗は、この変更の外(`fle_clip` のリンク・`archive/harness-attic/a4-multi.sh` の無さ)。
+- 受け入れの他ステップ: boot は engine-idle・standIn false・error null(`elapsedMs` 12202)。流れ A〜D は 4 行とも条件を満たす(`elapsedMs` 11529・11642・11460・11466、`preBootBytes` 312195974)。`npm test --prefix app` は 1410 件が通り、10 件はスキップ。
 - `GetTempPathW` は TMP(`C:\Users\user\AppData\Local\Temp\`)を返すようになった。VFS にそのフォルダは無い。`GetTempFileNameW` は一時ファイルを作らない。作成の失敗の仕方は従来と同じと見られる(エンジン上では未確認)。
 - `measure.mjs` の `envLog` は、`projectReport`(開く段の成功の後)でしか作られない。前回は開く段で止まったため、`envLog` は null だった。直しは「やること」4。
 - 前回の差分は、`tools/p3-audio-probe/measure.mjs` で main の `imageReads`(#1400)と衝突した。両方を残す形で解いてある(差分の中)。
@@ -64,9 +64,9 @@ FL は、素材(サンプル)のパスを `%FLStudioFactoryData%\Data\Patches\�
 - 値(長さと展開の結果から推定。末尾の `\` は無い): `FLStudioFactoryData` = `C:\Program Files\Image-Line\FL Studio 21`、`FLStudioUserData` = `C:\Users\user\Documents\Image-Line\FL Studio`。
 - 展開: `ExpandEnvironmentStringsW` は、`%FLStudioUserData%\…` と `%FLStudioFactoryData%\Data\Demo projects\` を展開する。観測の上限(API ごとに 20 件)が起動の呼び出しで尽きたため、サンプルの展開は記録に残らなかった。上限は 200 に上げる(手順 1)。
 - 生の `%…%` の綴り: `%FLStudioFactoryData%\Data\Patches\…` の 27 件が、`GetFileAttributesW` に「パスが無い」(3)で届く(`variableMissing` に出る)。記録の範囲では、この綴りの前に展開の呼び出しは見えない(上限のため確かではない)。Windows の `GetFileAttributesW` も `%…%` を展開しないので、Windows でも同じ結果になる。FL が絶対パスの探索の後で生の綴りも試す、という FL 自身の探索と読める。この Issue では直さない。
-- 絶対パスの要求: 同じ 27 件のサンプルは、展開後の `C:\Program Files\Image-Line\FL Studio 21\Data\Patches\…` の綴りでも要求され、「パスが無い」で届く。インストーラの一覧(`inputs/fl-installer-files.tsv`)に在り、展開後の木に実物がある。`lift/harness/seeds/vfs-seed-idle1.tsv` に行が無く、配信されていない。これは #1403 の範囲。
-- 試して採らなかった案: `HKCU\Environment` の読みと、その種の行。FL が上書きするので要らない。前回の作業では削除した。
-- 試験: `cargo test -p fe-lift --test env` の 13 件が通る(変更前は 9 件が赤)。`vfs`(23)・`reg`(15)・`window`(37)も通る。`fle_env.c` の文字列を見る試験(`wall_fr3.rs`・`wall_r2.rs`)は、`fle_env.h` の位置に合わせた。
+- 絶対パスの要求: 同じ 27 件のサンプルは、展開後の `C:\Program Files\Image-Line\FL Studio 21\Data\Patches\…` の綴りでも要求され、「パスが無い」で届く。インストーラの一覧(`inputs/fl-installer-files.tsv`)に在り、展開後のツリーに実物がある。`lift/harness/seeds/vfs-seed-idle1.tsv` に行が無く、配信されていない。これは #1403 の範囲。
+- 試して採らなかった案: `HKCU\Environment` の読みと、そのシードの行。FL が上書きするので要らない。前回の作業では削除した。
+- テスト: `cargo test -p fe-lift --test env` の 13 件が通る(変更前は 9 件が赤)。`vfs`(23)・`reg`(15)・`window`(37)も通る。`fle_env.c` の文字列を見るテスト(`wall_fr3.rs`・`wall_r2.rs`)は、`fle_env.h` の位置に合わせた。
 - 既存の失敗(この変更とは無関係): `k32_dsp`・`wall_b`・`wall_e1`・`wall_fr11` などは、`fle_clip_host_read`/`write` が未定義でリンクできない(#1389 以降)。
 - 受け入れの他の値: boot は engine-idle・standIn が false・error が null(`elapsedMs` 12177)。流れ A〜D は 4 行とも基準内(`elapsedMs` 11514〜11901、`preBootBytes` 311145137)。`npm test --prefix app`: 1406 passed・10 skipped。
 - 変更の影響: `GetTempPathW` は TMP を返すようになった(従来は `C:\Windows\`)。その場所に実ファイルを作る処理の挙動は未確認。
@@ -76,7 +76,7 @@ FL は、素材(サンプル)のパスを `%FLStudioFactoryData%\Data\Patches\�
 
 - `lift/runtime/fle_env.c`・`lift/runtime/fle_env.h`
 - `lift/runtime/fle_reg.c`・`lift/harness/reg_seed.h`・`lift/harness/seeds/reg-seed-nsis.tsv`・`lift/harness/seeds/reg-seed-app.tsv`
-- `lift/crates/fe-lift/tests/env.rs`(環境の API の試験の手本)
+- `lift/crates/fe-lift/tests/env.rs`(環境の API のテストの手本)
 - `tools/p3-audio-probe/measure.mjs`(`openProject`・`missingBreakdown`・`rootKind`・`envLog`)、`tools/delivery-split/measure.mjs`
 - `tools/smoke/welcome-flow.mjs`
 - `inputs/fl-installer-files.tsv`(インストーラの一覧。接頭辞を外した相対パス)
@@ -87,10 +87,10 @@ FL は、素材(サンプル)のパスを `%FLStudioFactoryData%\Data\Patches\�
 1. 観測は前回の試行で済んだ(上の節)。前回の差分の記録(`env: <API> "<名前>" <結果> <n>` の行)は、常に動く軽い記録として残す。その上限(`lift/runtime/fle_env.c` の `FLE_ENV_LOG_MAX`。前回は 20)を **200** にする。環境変数と `#ifdef` は足さない。
 2. 実装。環境ブロックを 1 つにする。Set・Get・Expand・GetEnvironmentStrings・UCRT の関数が、同じブロックを読み、書く。Windows と同じ振る舞い(名前は大文字小文字を区別しない・見つからない名前は書かれた通りに残す・Set の NULL は削除・名前に `=` を含むと拒否)は、既存の `fle_env.c` の振る舞いを保つ。
    - 初期のブロック: Windows のセッションの標準の変数を入れる。`SystemRoot`・`SystemDrive`・`windir`・`USERNAME`・`USERPROFILE`・`APPDATA`・`LOCALAPPDATA`・`ProgramData`・`ProgramFiles`・`ProgramFiles(x86)`・`CommonProgramFiles`・`TEMP`・`TMP`・`COMPUTERNAME`・`OS`(`Windows_NT`)・`PATH`・`PATHEXT`・`NUMBER_OF_PROCESSORS`・`PROCESSOR_ARCHITECTURE`・`HOMEDRIVE`・`HOMEPATH`・`USERDOMAIN`。値は `fle_env.h` の `FLE_VIRTUAL_*` と `SHGetFolderPathW` の答えから作り、別の定数の表を持たない。
-   - FL の変数: FL が起動の時に自分で `SetEnvironmentVariableW` で設定する(前回の試行で確認)。そのため、レジストリや種のファイルには入れない。前回の差分に `HKCU\Environment` の読みや種の行が在れば、外す。試験で、FL が設定するのと同じ名前と値を Set し、Get と Expand で読めることを確かめる。
+   - FL の変数: FL が起動の時に自分で `SetEnvironmentVariableW` で設定する(前回の試行で確認)。そのため、レジストリやシードのファイルには入れない。前回の差分に `HKCU\Environment` の読みやシードの行が在れば、外す。テストで、FL が設定するのと同じ名前と値を Set し、Get と Expand で読めることを確かめる。
    - 生の `%…%` の綴りを `GetFileAttributesW` に渡す要求は、この Issue では直さない(FL 自身の探索。素材の配信は #1403)。
-3. 試験(`lift/crates/fe-lift/tests/env.rs`)は、前回の 13 件を保ち、FL が設定する変数の Set→Get→Expand の試験を足す。新しい試験は、実装の前に red を確かめる。`cargo test` で通ることを確かめる。
-4. 測定。DEDZII を File > Open で開き、`tools/p3-audio-probe/measure.mjs` の出力の `envLog` に、FL の 3 つの `SetEnvironmentVariableW` の行と、`ExpandEnvironmentStringsW` の行が出ることを見る。開く段で止まっても(前回の試行で止まった。別の Issue #1421 が扱う)、`envLog` は JSON に出す。`envLog` は今、`projectReport`(開く段が成功した後)でしか作られないので、`openProject` が失敗したときも、起動から今までの engine のログの `env:` の行を `envLog` に入れる。止まった時の `error` は判定に使わない。道具は開く段の失敗では終了コード 0 を返す(#1400 の規則)。`inventory`・`rootStripped` も JSON に出るが、判定には使わない(#1403 の範囲)。
+3. テスト(`lift/crates/fe-lift/tests/env.rs`)は、前回の 13 件を保ち、FL が設定する変数の Set→Get→Expand のテストを足す。新しいテストは、実装の前に red を確かめる。`cargo test` で通ることを確かめる。
+4. 測定。DEDZII を File > Open で開き、`tools/p3-audio-probe/measure.mjs` の出力の `envLog` に、FL の 3 つの `SetEnvironmentVariableW` の行と、`ExpandEnvironmentStringsW` の行が出ることを見る。開く段で止まっても(前回の試行で止まった。別の Issue #1421 が扱う)、`envLog` は JSON に出す。`envLog` は今、`projectReport`(開く段が成功した後)でしか作られないので、`openProject` が失敗したときも、起動から今までの engine のログの `env:` の行を `envLog` に入れる。止まった時の `error` は判定に使わない。ツールは開く段の失敗では終了コード 0 を返す(#1400 の規則)。`inventory`・`rootStripped` も JSON に出るが、判定には使わない(#1403 の範囲)。
 5. 受け入れを通す。通らなければ、作業ツリーを commit して終える。
 
 前回の差分は、`.prior-work.md` の取り込みで作業ツリーに入る。足すのは、上の 4 の `envLog` の直し(開く段が失敗したときも出す)だけ。それ以外の新しい変更は足さない。この Issue は、ほぼ完了している。
@@ -105,7 +105,7 @@ mkdir -p lift/out-app/host/resources && cp -a lift/out-app/host-extra/resources/
 - 起動 1 回で、engine-idle・standIn が false・error が null(boot)。
 - DEDZII の測定(File > Open)で、`envLog` に、`SetEnvironmentVariableW` の `FLStudioFactoryData`・`FLStudioUserData`・`ILSharedData` の各 1 行(`set <n>`)と、`ExpandEnvironmentStringsW` の 1 行(`expanded <n>`)が在る。起動の時の記録で足りる(開く段より前の行)。`error`・`state`・`inventory`・`rootStripped` は判定に使わない。開く段の停止(`error`)は、別の Issue #1421 が扱う。
 - 流れ A〜D(`welcome-flow.mjs`)の 4 行: 各行で `error` が null・`state` が engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。`elapsedMs` が 12,500 以下、`preBootBytes` が 314,368,711 以下。
-- 環境の試験(`cargo test -p fe-lift --test env`)と、単体テスト(`npm test --prefix app`)が通る。
+- 環境のテスト(`cargo test -p fe-lift --test env`)と、単体テスト(`npm test --prefix app`)が通る。
 
 ## 報告の規則
 
@@ -117,8 +117,8 @@ mkdir -p lift/out-app/host/resources && cp -a lift/out-app/host-extra/resources/
 ## 制約
 
 - 禁止されているのは、AI のベンダー名と、Cloudflare の識別子だけ。FL の製品名・インストール先の名前・変数名は、書いてよい。
-- 製品に、新しい環境変数(ビルド・実行を切り替える旗)・`#ifdef`・URL パラメータ・ビルド変数を足さない。ゲストの環境変数は Windows と同じ振る舞いの製品の機能で、オプトインを作らない。
-- 標準の変数の値は、既存の `FLE_VIRTUAL_*` と `SHGetFolderPathW` の答えから作る(別の値の表を持たない)。FL の変数は種に入れない(FL が自分で設定する)。
+- 製品に、新しい環境変数(ビルド・実行を切り替えるフラグ)・`#ifdef`・URL パラメータ・ビルド変数を足さない。ゲストの環境変数は Windows と同じ振る舞いの製品の機能で、オプトインを作らない。
+- 標準の変数の値は、既存の `FLE_VIRTUAL_*` と `SHGetFolderPathW` の答えから作る(別の値の表を持たない)。FL の変数はシードに入れない(FL が自分で設定する)。
 - 名前の規則(訂正): 禁止されているのは、AI のベンダー名(`guard/scan.sh` が検査する)と、Cloudflare の識別子だけ。FL の製品名・`Image-Line` のインストール先・`%FLStudioFactoryData%` などの変数名は、ファイル・Issue の本文に書いてよい(`lift/crates/fe-build/src/plugins.rs` などが既に書いている)。Cloudflare の資源の名前・アカウント ID・ホスト名は書かない。
 - Python と OCR を使わない。
 - sleep・timeout・nohup・末尾の `&` は使わない。一時ファイルは `.tmp-*` に置き、終わったら消す。

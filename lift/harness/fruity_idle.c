@@ -39,6 +39,12 @@ void fle_js_reg_put(const uint8_t *buf, uint32_t len);
 uint32_t fle_js_reg_saved(uint8_t *buf, uint32_t cap);
 void fle_reg_page_put(const uint8_t *buf, uint32_t len) { fle_js_reg_put(buf, len); }
 uint32_t fle_reg_page_saved(uint8_t *buf, uint32_t cap) { return fle_js_reg_saved(buf, cap); }
+/* Issue #1395: CompareStringW's comparisons that the runtime's model does not decide (runtime/fle_locale.c fle_cmp_page; the page's collator, fle_js_collate). */
+int32_t fle_js_collate(uint32_t flags, const uint16_t *s1, uint32_t n1, const uint16_t *s2, uint32_t n2);
+int32_t fle_cmp_page(uint32_t flags, const uint16_t *s1, uint32_t n1, const uint16_t *s2, uint32_t n2) { return fle_js_collate(flags, s1, n1, s2, n2); }
+/* Issue #1395: kernel32!NormalizeString Unicode normalization (runtime/fle_locale.c fle_norm_page; fle_idle_lib.js fle_js_normalize). */
+int32_t fle_js_normalize(uint32_t form, const uint16_t *src, uint32_t src_len, uint16_t *dst, uint32_t dst_cap);
+int32_t fle_norm_page(uint32_t form, const uint16_t *src, uint32_t src_len, uint16_t *dst, uint32_t dst_cap) { return fle_js_normalize(form, src, src_len, dst, dst_cap); }
 
 /* RING-POLL-BEGIN (tests/gpu7_ring_poll.rs cuts the text between these two markers out of this file and compiles it natively with fake imports) */
 /* Decision 0280 (PROVISIONAL): the page's input ring, read by the scheduler. fle_js_input_poll (fle_idle_lib.js; a plain synchronous import) copies up to `max` records of the Worker's ring into `buf` (8 words each: 0 type 1 mouse / 2 key / 3 display, 1 kind, 2..4 the values of the event as for fle_g3_mouse / fle_g3_key / fle_g3_display, 5 the page's sequence number, 6 the answer of the runtime, 7 unused) and returns the count (0 when
@@ -71,11 +77,6 @@ void fle_input_ring_poll(void) {
 
 
 static unsigned idle_no, snap_calls;
-
-/* Issue #1578: a slice end inside a callback of the runtime offers the desk's compose (fle_thread.c fle_progress_slice, which asks only while no window table is being written). The page's deskPoll
- * (the Worker) takes the offer and decides the rate itself; nothing is read from the ring or queued here. The import is fle_idle_lib.js's fle_js_desk_poll (a plain synchronous import). */
-void fle_js_desk_poll(void);
-void fle_desk_poll_in_callback(void) { fle_js_desk_poll(); }
 
 int fle_thread_idle_hook(uint64_t now, uint64_t next, uint64_t *advance_to) {
     double d;

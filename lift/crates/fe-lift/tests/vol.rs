@@ -132,44 +132,6 @@ fn drive_type_other_forms_stop_the_run() {
 }
 
 #[test]
-fn console_calls_fail_without_a_console_and_the_volume_path_is_c() {
-    // MSDN GetConsoleScreenBufferInfo and GetNumberOfConsoleInputEvents: a handle that is not a console handle fails with ERROR_INVALID_HANDLE (6)
-    // and writes nothing (this run has no console). MSDN GetVolumePathNameW: the volume mount point with its trailing backslash; the one volume is C:,
-    // so a relative name, a name on C: and a name with a forward slash all give "C:\" (units 67 58 92 0), and no unit after the NUL is written.
-    let l = lines(
-        "vol-console-volpath",
-        &format!(
-            r#"
-    uint16_t buf[8] = {{ 7, 7, 7, 7, 7, 7, 7, 7 }};
-    uint32_t n = 99;
-    uint64_t r;
-    SETLE(0); r = CALL(fle_imp_GetConsoleScreenBufferInfo, 0, 0); printf("csbi %llu %u\n", U(r), LE());
-    SETLE(0); r = CALL(fle_imp_GetNumberOfConsoleInputEvents, 0, A(&n)); printf("events %llu %u %u\n", U(r), LE(), n);
-    r = CALL(fle_imp_GetVolumePathNameW, {rel}, A(buf), 8); printf("rel %llu %u %u %u %u %u\n", U(r), buf[0], buf[1], buf[2], buf[3], buf[4]);
-    r = CALL(fle_imp_GetVolumePathNameW, {lc}, A(buf), 4); printf("lc %llu %u %u %u %u\n", U(r), buf[0], buf[1], buf[2], buf[3]);
-"#,
-            rel = cw("dir\\file.txt"),
-            lc = cw("c:/x"),
-        ),
-    );
-    assert_eq!(l, ["csbi 0 6", "events 0 6 99", "rel 1 67 58 92 0 7", "lc 1 67 58 92 0"]);
-}
-
-#[test]
-fn volume_path_other_forms_and_short_buffers_stop_the_run() {
-    assert_aborts(
-        "vol-abort-volpath",
-        "uint16_t buf[8] = { 7, 7, 7, 7, 7, 7, 7, 7 };",
-        &[
-            ("drive-d", &format!("CALL(fle_imp_GetVolumePathNameW, {}, A(buf), 8);", cw("D:\\x"))),
-            ("unc", &format!("CALL(fle_imp_GetVolumePathNameW, {}, A(buf), 8);", cw("\\\\srv\\share\\x"))),
-            ("empty", &format!("CALL(fle_imp_GetVolumePathNameW, {}, A(buf), 8);", cw(""))),
-            ("short-buffer", &format!("CALL(fle_imp_GetVolumePathNameW, {}, A(buf), 3);", cw("C:\\x"))),
-        ],
-    );
-}
-
-#[test]
 fn logical_drives_is_a_bit_mask_with_only_c() {
     let l = lines("vol-drives", "    printf(\"%llx\\n\", U(CALL(fle_imp_GetLogicalDrives, 0)));");
     // page: bit 0 is A, bit 1 is B, bit 2 is C

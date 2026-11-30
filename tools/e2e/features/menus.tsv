@@ -1,6 +1,6 @@
 # 機能の表(手で書く)。領域 menus の、一覧(features/generated/menus.tsv)に無い項目: サブメニューの中の項目(Issue #1489)。
 # 一覧の項目(File・Edit・Add・Patterns・View・Options・Tools・Help の 157 件)は、一覧の行に ID がある。この表に同じ ID を書くと、網羅率の重複の検査で落ちる(tools/e2e/test)ので、書かない。
-# expected は crash-hunt(pm-work/findings/crash-hunt-2026-11-25.json。この実行では未確認)の観測。項目の効果は、各シナリオが窓の表で確かめる(scenarios/menus/)。
+# expected は crash-hunt(pm-work/findings/crash-hunt-2026-11-25.json。この実行では未確認)の観測。項目の効果は、各シナリオがウィンドウ一覧で確かめる(scenarios/menus/)。
 id	kind	name	expected	how
 menus/item/file-2-1	item	File > #2 > #1	window: TMsgForm[Confirm]	File (label); Down x 2, Enter; Down x 1, Enter
 menus/item/file-2-2	item	File > #2 > #2	window: TMsgForm[Confirm]	File (label); Down x 2, Enter; Down x 2, Enter

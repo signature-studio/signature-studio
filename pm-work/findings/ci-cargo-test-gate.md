@@ -1,4 +1,4 @@
-# CI の cargo test(fe-build)の門
+# CI の cargo test(fe-build)のゲート
 
 ## 事実
 
@@ -16,7 +16,7 @@
 
 ## skip の理由
 
-- 2 件は、#1540 で報告された、main で落ちる試験。skip の文字列は、`pm-work/issue-drafts/wave1ca/269-perf-pr-1555-import-with-ab.md` の受け入れのコマンドに既に在る(その PR の受け入れを、この 2 件の赤で止めないため)。#1540 は閉じられているが、試験は今も赤の状態で、直ったことは確かめていない。
+- 2 件は、#1540 で報告された、main で落ちる試験。skip の文字列は、`pm-work/issue-drafts/wave1ca/269-perf-pr-1555-import-with-ab.md` の受け入れのコマンドに既に在る(その PR の受け入れを、この 2 件の赤で止めないため)。#1540 は閉じられているが、テストは今も赤の状態で、直ったことは確かめていない。
 - `the_second_wave_is_160_dlls_and_fits_the_image_area`: `File exists` の原因(`write_wave_folders` が既存の folder で `create_dir` を呼ぶ)は、`is_dir` の判定で直っている(コードで確認)。他の赤の有無は未確認。
 - `the_second_wave_with_its_data_fits_the_limits`: 上の 2 で二重が無くなった。直ったかは未確認。
 - 両方が通ったと確かめるまで、skip は外さない。
@@ -25,5 +25,5 @@
 
 - 読みと awk の再現で確認(実行の値ではない): 表の行は 551 件(`wave2_data_tsv` と同じ条件)。convolver 26 行・love-philter 23 行は全部、表に在る(union = 109 + 551 = 660)。3 つの data.tsv の 158 行は、全部 `inputs/fl-installer-files.tsv` の guest・sha256・size と一致する(`validate_data` の installer の検査を通る)。`plugin.tsv` の総行数は 33。試験 `the_second_wave_is_160_dlls_and_fits_the_image_area` の 165 は 33 + 159 − 27 で合う(推定)。
 - **コンパイルを確認できない。** この機械で cargo は走らせていない。型と借用は周りのコードを読んで確かめた。
-- **試験の合否は確認できない。** 直した 2 件を含め、`cargo test -p fe-build` の結果は CI の run で確かめる。
-- **e2e の初回の run で新しい step が落ちたら、PM が直す。** 見込みの原因: debug の build の時間、fresh checkout に無い物を読む試験(main.rs の試験は読んでいない)。`node` を呼ぶ試験は 2 件だけで、どちらも skip の対象(grep で確認)。
+- **テストの合否は確認できない。** 直した 2 件を含め、`cargo test -p fe-build` の結果は CI の run で確かめる。
+- **e2e の初回の run で新しい step が落ちたら、PM が直す。** 見込みの原因: debug の build の時間、fresh checkout に無い物を読むテスト(main.rs のテストは読んでいない)。`node` を呼ぶテストは 2 件だけで、どちらも skip の対象(grep で確認)。

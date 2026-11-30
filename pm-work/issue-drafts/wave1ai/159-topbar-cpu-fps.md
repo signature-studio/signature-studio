@@ -25,7 +25,7 @@ PM の決定(定義): 数値は、実際の値を出す。値を良く見せる�
 
 ## 前回の試行で分かったこと(run 45579415277)
 
-- 判定は差し戻し(失敗の段: 計測の判定。`ACCEPT EXIT 1`)。`cpu.idlePct`・`cpu.playingPct`・`fps.samples[].shown` は null のまま。製品(`app/`・`lift/`・`ci/`)は変えていない。
+- 判定は差し戻し(失敗ステップ: 計測の判定。`ACCEPT EXIT 1`)。`cpu.idlePct`・`cpu.playingPct`・`fps.samples[].shown` は null のまま。製品(`app/`・`lift/`・`ci/`)は変えていない。
 - 段階 1 の判定は通る(K32 の回数 80、標本 40、`zeroMbNew` 0)。
 - 表示の値(作業者が画面で見た。runner の画面は 60 Hz): Frame Rate は DPR 1 で「60」(rAF 60.04・59.90 と一致)。CPU Load は「0」(idle・再生とも)。
 - 忙しい時間は 0.3〜1.3% で、整数の表示では 0 になる。本当の値なので、そのまま出す(低い理由は #1351 の側)。
@@ -35,24 +35,24 @@ PM の決定(定義): 数値は、実際の値を出す。値を良く見せる�
 - 未確認(判定 ② で確かめる): 起動の後に rAF の頻度が変わった時、エンジンの周期が追随するか。`fle_thread.c` は FLE_DWM_HZ を起動時に 1 回だけ読み(read once)、`hz.ts` は起動時に 1 回だけ rAF を測る。
 - 丸め: `roundToStandardHz`(hz.ts)は 60 未満を 60 に丸める。約 30 の rAF では、エンジンの Hz は 60 のまま(推定)。
 - ブランチ #1356 の実機の観測(`pm-work/findings/perf-windows-browser/README.md` の 11 番): rAF を測れない起動時に、エンジンの Hz が 60 のまま固定され、表示が高い Hz になっても追随しなかった(headless の runner では再現しない)。
-- 時計の速さ(`clockRate`): 前々回の記録は全窓 1.000。前回の報告には値が無い。
+- 時計の速さ(`clockRate`): 前々回の記録は全ウィンドウ 1.000。前回の報告には値が無い。
 - 起動(`boot-bundle`): elapsedMs 12,252(直後の負荷の回は 13,273・12,368)。上限 12,500 に近いので、3 回の中央値で判定する。
 - 音声 ×3(`measure.mjs --boot`): quantaDelta 20,672〜20,676(≥ 19,000)。`bootLast60sAt10s`・`70s`・`90s` は全て 0。
 - 流れ A〜D: 4 本とも engine-idle・standIn false・hostErrors 0・opened true。elapsedMs 12,082〜12,355(≤ 12,500)。
 - `npm test --prefix app`: 73 files passed・1 skipped、1,432 tests passed・10 skipped。
-- 止まり(`boot-hang --dprs 1,2.5`): 起動 2 回、hung 0。DPR 2.5 の起動は出力に出ない(前回と同じ。道具の解釈は未確認)。
+- 止まり(`boot-hang --dprs 1,2.5`): 起動 2 回、hung 0。DPR 2.5 の起動は出力に出ない(前回と同じ。ツールの解釈は未確認)。
 - 前回の差分(`work.diff`: `measure.mjs` の `clockRate`・`desk`・`windows`、`pm-work/findings/topbar-cpu-fps-1402.md`)は、`.prior-work.md` で取り込まれる。
 
 ## その 1 つ前の試行で分かったこと(run 45551573330)
 
-- 判定は差し戻し(失敗の段: 判定。③ と ④ が判定できない)。FL の表示の CPU「0」と Frame「120」を、ゲストのメモリから読めなかった。`cpu.idlePct`・`cpu.playingPct`・`fps.samples[].shown` は null のまま。製品(`app/`・`lift/`・`ci/`)は変えていない。runner の値。nproc 4、loadavg 0.77〜1.65。
-- 作業の差分は `work.diff` に保存された(`tools/topbar-metrics/measure.mjs` の `clockRate`・`desk`・`windows` の追加と、`pm-work/findings/topbar-cpu-fps-1402.md`)。次の試行は、`.prior-work.md` で取り込まれた差分を確かめてから続ける。戻り番地を記録する一時の診断は commit していない。
+- 判定は差し戻し(失敗ステップ: 判定。③ と ④ が判定できない)。FL の表示の CPU「0」と Frame「120」を、ゲストのメモリから読めなかった。`cpu.idlePct`・`cpu.playingPct`・`fps.samples[].shown` は null のまま。製品(`app/`・`lift/`・`ci/`)は変えていない。runner の値。nproc 4、loadavg 0.77〜1.65。
+- 作業の差分は `work.diff` に保存された(`tools/topbar-metrics/measure.mjs` の `clockRate`・`desk`・`windows` の追加と、`pm-work/findings/topbar-cpu-fps-1402.md`)。次の試行は、`.prior-work.md` で取り込まれた差分を確かめてから続ける。リターンアドレスを記録する一時の診断は commit していない。
 - 段階 1 の式は通る(回帰なし): K32 の回数 98、最後の値 172,479,892 B(床 164 MiB)、`shownMb` 164、候補に 164 が在る、標本 40 個。
-- 時計の速さ: 窓ごとの `clockRate` は、無操作・再生・DPR の全窓で 1.000。遅れの上限(1 秒)に届いた記録は 0 件。時計は、idle の pacing で既に実時間の速さで進む。
-- 戻り番地(一時の診断。ビルドの関数名の表で引いた): DwmFlush は `f_1e85b70+0x33`(本体の外の像)。仮想の 60 Hz で、1024 → 2048 回が 17.07 s(60.0 回/s)。
+- 時計の速さ: ウィンドウごとの `clockRate` は、無操作・再生・DPR の全ウィンドウで 1.000。遅れの上限(1 秒)に届いた記録は 0 件。時計は、idle の pacing で既に実時間の速さで進む。
+- リターンアドレス(一時の診断。ビルドの関数名の表で引いた): DwmFlush は `f_1e85b70+0x33`(本体の外のイメージ)。仮想の 60 Hz で、1024 → 2048 回が 17.07 s(60.0 回/s)。
 - QPC の候補(未確認): `f_1253800+0x30`・`f_1253840+0x22`(本体の中。QPC の差から比を取る関数。512 回に達したのは仮想 92 s の時点で、約 5.5 回/s)。CPU 表示の候補。`f_442c30+0x14`(256 回)は Frame 表示の候補。どちらも表示の数字との対応は取れていない。
 - GetTickCount と Sleep(0) は本体の外(`f_1e82290+0x40`・`f_1e85fc0+0x36`。待ちの空回し)。timeGetTime は `f_71eaa0+0xd`(本体の中。32 回)。
-- 窓の一覧: 本体の窓 1 つ(タイトル「FL Studio 2026」)だけ。表示の数字は窓の文字ではないので、窓の一覧からは読めない。
+- ウィンドウの一覧: 本体のウィンドウ 1 つ(タイトル「FL Studio 2026」)だけ。表示の数字はウィンドウの文字ではないので、ウィンドウの一覧からは読めない。
 - 文字列の走査: 「0」や「120」だけでは当たりが多すぎ、特定できない。
 - engine の実測(無操作/再生): rAF 59.93/s・59.95/s。合成の依頼(`ticks`)0/s・60.07/s。提示(画面が変わった回数)0/s・11.49/s。合成の時間 0.13 ms/s・9.59 ms/s。
 - 再生の合成の依頼 60/s のうち約 80% は画面の変化なし。合成 1 回は約 0.16 ms で、低い値の原因は合成の時間ではない。変化なしの理由(FL が描かなかったか、合成の世代が変わらなかったか)は未確認。
@@ -61,25 +61,25 @@ PM の決定(定義): 数値は、実際の値を出す。値を良く見せる�
 - 起動: `boot-bundle` で engine-idle・standIn false・error null・elapsedMs 11,197(判定の run は 11,308。≤ 12,500)。
 - 音声 ×3(`measure.mjs --boot`): quantaDelta 20,676・20,675・20,672(≥ 19,000)。`bootLast60sAt70s`・`bootLast60sAt90s`・`bootLast60sAt10s` は全て 0。参考(判定に入らない): `maxRefillStallMs` 821.2・800.0・810.3。
 - 流れ A〜D: 4 本とも engine-idle・standIn false・trapped false・hostErrors 0・opened true。elapsedMs 10,493〜10,653(≤ 12,500)。preBootBytes 311,120,481(≤ 314,385,095)。
-- 止まりの道具(`tools/boot-hang/measure.mjs`): 3 起動、hung 0・rate 0。firstIdleMs 10,378〜10,609。`--dprs 1,2.5` の DPR 2.5 の起動は出力に出なかった(道具の解釈は未確認)。
+- 止まりのツール(`tools/boot-hang/measure.mjs`): 3 起動、hung 0・rate 0。firstIdleMs 10,378〜10,609。`--dprs 1,2.5` の DPR 2.5 の起動は出力に出なかった(ツールの解釈は未確認)。
 - `npm test --prefix app`: 1,406 件が通る(71 files passed・1 skipped)。
 - 前回の報告が PM に要求した点(a)(b)(c)は、下の「決定(PM)」で答えた: (a) DwmFlush を rAF に 1 対 1 で結ぶ。(b) CPU の定義は engine の忙しい時間。(c) Frame の真の値は rAF の頻度。
 
 ## その前の試行で分かったこと(run 45469639595)
 
 - その前の試行は、段階 1(#{{140}})の中で行った(run 45469639595。判定は `failed`)。段階 2 の作業は、まだしていない。以下は、その測定の結果。
-- CPU(Worker の実測。runner の値): 無操作 0.565%・再生 0.456%。Worker の計測は、idle の時刻が絶対時刻なのに、窓の境界が `performance.now()` だったため、窓の中の記録が 0 件だった。両方を絶対時刻に揃え、取れるようになった。
+- CPU(Worker の実測。runner の値): 無操作 0.565%・再生 0.456%。Worker の計測は、idle の時刻が絶対時刻なのに、ウィンドウの境界が `performance.now()` だったため、ウィンドウの中の記録が 0 件だった。両方を絶対時刻に揃え、取れるようになった。
 - Frame(エンジンの提示): 無操作 0.13/s・再生 11.4/s(DPR 1 で 11.6/s、DPR 2.7 で 11.1/s)。提示の数は、engine の DeskCounters の増分 ÷ 実時間。
 - 表示の値の出どころ(未確定): 下段右の CPU「0」(単位なし)と、Frame「120」は、ゲストのメモリの走査で読めていない(周りに数字の文字列が在るだけ)。
 - 呼び出しの記録(FL 本体): 時間の読みは `GetTickCount`・`QueryPerformanceCounter`・`timeGetTime`。QPC の 2 つの差を積んで比を取る関数(FL 側の計時。`f_1253840`)が在り、CPU の値の候補。表示との接続は未確認。
 - `DwmFlush` を呼ぶのは本体の外のモジュール(QuickFontCache の TTimerThread)。仮想の DWM は 60 Hz で、描画は 2 倍(120 回/秒。決定 0166)。表示の「120」がこれかは未確認。
-- 仮想の時計: 時計の読み 1 回で 10 ticks 進み、`DwmFlush` は仮想の枠の境界まで進める(決定 0122・0166)。実時間には連動しない。
-- 道具の状態: `tools/topbar-metrics/measure.mjs` の `cpu.idlePct`・`cpu.playingPct`・`fps.samples` は、前回の版では null のまま。この段階で埋める。
+- 仮想の時計: 時計の読み 1 回で 10 ticks 進み、`DwmFlush` は仮想のフレームの境界まで進める(決定 0122・0166)。実時間には連動しない。
+- ツールの状態: `tools/topbar-metrics/measure.mjs` の `cpu.idlePct`・`cpu.playingPct`・`fps.samples` は、前回の版では null のまま。こステップ階階で埋める。
 
 ## 背景
 
-- 事実 1(時計が仮想): `lift/runtime/fle_sys.h` の 9〜20 行: 時計は 100 ns の目盛りの仮想の時計。時間が進むのは、Sleep、時計の読み、DwmFlush の 3 つだけ。実時間には、そのままでは連動しない。ただし前回の実測では、idle の pacing(`app/src/engine/idle-driver.ts`)によって、窓ごとの速さ(`clockRate`)は 1.000 だった。
-- 事実 2(画面の周期が仮想): `lift/runtime/fle_thread.h` の FLE_DWM_HZ の既定は 60(環境変数で変えられる)。`lift/runtime/fle_thread.c` の `fle_imp_DwmFlush` は、仮想の時計を次の枠の境界まで進める(スレッドが 1 つの時)。決定 0166 の注釈(`fle_thread.h` の 72 行付近): 「the guest's UI cycle follows DwmFlush, measured 2.00x the cycles and the draws at 120」。
+- 事実 1(時計が仮想): `lift/runtime/fle_sys.h` の 9〜20 行: 時計は 100 ns の目盛りの仮想の時計。時間が進むのは、Sleep、時計の読み、DwmFlush の 3 つだけ。実時間には、そのままでは連動しない。ただし前回の実測では、idle の pacing(`app/src/engine/idle-driver.ts`)によって、ウィンドウごとの速さ(`clockRate`)は 1.000 だった。
+- 事実 2(画面の周期が仮想): `lift/runtime/fle_thread.h` の FLE_DWM_HZ の既定は 60(環境変数で変えられる)。`lift/runtime/fle_thread.c` の `fle_imp_DwmFlush` は、仮想の時計を次のフレームの境界まで進める(スレッドが 1 つの時)。決定 0166 のコメント(`fle_thread.h` の 72 行付近): 「the guest's UI cycle follows DwmFlush, measured 2.00x the cycles and the draws at 120」。
 - 事実 3(仮想の時計と実時間の差): `app/src/engine/worker.ts` の `lagCut`(S-clk-maxlag)は、仮想の時計が実時間より遅れすぎた時、その遅れを残す(仮想の時間は飛ばさない)と記録する。
 - 事実 4(忙しい時間): `app/src/engine/worker.ts` の driver の `idle(n, now, next, busyMs, at)` は、1 回の idle の busyMs を受け取る。上部バーには届いていない(推定)。
 - 事実 5(提示の数): engine の提示の回数(presents)は、`app/src/perf/beacon.ts` の DeskCounters と、終了の記録(`app/src/main.ts` の exit)に在る。
@@ -89,18 +89,18 @@ PM の決定(定義): 数値は、実際の値を出す。値を良く見せる�
 ## 決定(PM)
 
 - 4 回目の決定(PM): 数字そのものを自動で読む判定は、やめる。表示の数字は FL が作るので、FL に渡す入力の連鎖(画面の Hz → DwmFlush → 表示)を判定する。
-- 判定 ①(時計): 4 つの窓(無操作・再生・DPR 2 点)の `clockRate` が、すべて 0.95〜1.05。
-- 判定 ②(Hz の追随): FL に渡す画面の Hz(`envHz`)と、DwmFlush の頻度(`dwmPerSec`)が、ページの rAF の頻度(`rafPerSec`)に ±15% で追随する。試験は、native → 約 30 Hz → native の順に rAF を変え、各点を変えてから 10 秒後に読む。
+- 判定 ①(時計): 4 つのウィンドウ(無操作・再生・DPR 2 点)の `clockRate` が、すべて 0.95〜1.05。
+- 判定 ②(Hz の追随): FL に渡す画面の Hz(`envHz`)と、DwmFlush の頻度(`dwmPerSec`)が、ページの rAF の頻度(`rafPerSec`)に ±15% で追随する。テストは、native → 約 30 Hz → native の順に rAF を変え、各点を変えてから 10 秒後に読む。
 - 判定 ③(表示の目視): 作業者が、読み取り直後の画面(PNG)を見て、Frame Rate の表示と rAF が ±15% で一致することを、報告に書く。判定には入れない。
 - 判定 ④(CPU): `cpu.busyIdlePct`・`cpu.busyPct` が数値であること。表示の数字は判定しない(表示は整数で、低い値は本当の値)。
 - 判定 ⑤(起動): 3 回の elapsedMs の中央値が 12,500 以下。音声・流れ・テストは元のまま。
 - 追随しない時の直し(PM): ページが測った rAF の頻度を 2 秒ごとに更新し、エンジンに渡す。既存の FLE_DWM_HZ の経路を使う。新しい環境変数・`#ifdef` は作らない。起動時に測れない時は、ブラウザの目標(120)を保つ。
-- 約 30 Hz の試験で追随させるには、`roundToStandardHz` の 60 未満の丸めを直す(上限 120 の決定 0268 は保つ)。
-- 道具は、FL の設定(View FPS など)を切り替えない。
+- 約 30 Hz のテストで追随させるには、`roundToStandardHz` の 60 未満の丸めを直す(上限 120 の決定 0268 は保つ)。
+- ツールは、FL の設定(View FPS など)を切り替えない。
 - 以下の旧い決定のうち、画面の周期・表示の読み・判定 ③④ は、この 4 回目の決定で置き換える(前回の作業で、表示は既に rAF に一致していた)。
 - 依頼者の指示(上部バーの数字は、実際の値を出す)が、決定 0122・0166(仮想の時計・仮想の DWM)に優先する。
 - 時計: 前回の実測で、時計は既に実時間の速さ(`clockRate` 1.000)で、遅れの上限に届いた記録も無い。FL が見る時計(`QueryPerformanceCounter`・`GetTickCount`・`timeGetTime` など)の結び方を変えるのは、表示が読めた後に、表示の変化で必要と分かった時だけ。音声・起動・流れ・止まりを悪くする変更は入れない。
-- (4 回目で置き換え)画面の周期(`DwmFlush`): 仮想の 60 Hz の枠の境界を使わず、ページの実際の描画の周期(`requestAnimationFrame`)に 1 対 1 で結ぶ。Worker が、ページの rAF の通知を待つ。決定 0166 の「1 回の DwmFlush で UI の周期が 2 回」の記述(`lift/runtime/fle_thread.h` の 72 行付近の注釈)を、読んで確かめる。「120」の表示がこの 2 回の仮定から来るなら、その仮定を外し、DwmFlush 1 回 = 1 周期にする。
+- (4 回目で置き換え)画面の周期(`DwmFlush`): 仮想の 60 Hz のフレームの境界を使わず、ページの実際の描画の周期(`requestAnimationFrame`)に 1 対 1 で結ぶ。Worker が、ページの rAF の通知を待つ。決定 0166 の「1 回の DwmFlush で UI の周期が 2 回」の記述(`lift/runtime/fle_thread.h` の 72 行付近のコメント)を、読んで確かめる。「120」の表示がこの 2 回の仮定から来るなら、その仮定を外し、DwmFlush 1 回 = 1 周期にする。
 - CPU の定義: engine の Worker の忙しい時間 ÷ 実時間(`cpu.busyIdlePct`・`cpu.busyPct`)。合成とページの描画は含まない(FL の CPU Load は、音声の処理の負荷を表す物)。
 - (4 回目で置き換え)判定 ③(CPU): FL の表示値(`cpu.idlePct`・`cpu.playingPct`)が、同じ区間の engine の忙しい時間と、無操作・再生の両方で ±10 ポイント以内(`|表示 − 忙しい時間| ≤ 10`)。前回の「無操作と再生で 1 ポイント以上違う」は外す。表示は整数で、低い値は実際の値が小さいから(0.65% が「0」・1.27% が「1」)。
 - (4 回目で置き換え)判定 ④(Frame): 表示値(`fps.samples[].shown`)が、同じ区間のページの rAF の頻度(`fps.samples[].rafPerSec`)と ±15% 以内。エンジンの提示(`presentsPerSec`)は判定に使わない(FL の UI の周期は、画面が変わらなくても DwmFlush に従って回る)。PM の読み: 表示が 120 になるのは、ページの rAF が 120 の時だけ。
@@ -114,8 +114,8 @@ PM の決定(定義): 数値は、実際の値を出す。値を良く見せる�
 - `app/src/engine/hz.ts`(`measureFrameRate`・`applyHz`・`roundToStandardHz`)・`app/src/perf/display.ts`(`hzFit`)・`lift/runtime/fle_thread.c`(FLE_DWM_HZ を起動時に 1 回読む。4 回目の判定 ② の読む物)
 - `app/src/engine/worker.ts`(`lagCut`・driver の `idle`・`guestText`)・`app/src/engine/client.ts`・`app/src/engine/protocol.ts`・`app/src/main.ts`
 - `app/src/perf/beacon.ts`・`app/src/perf/display.ts`
-- `tools/topbar-metrics/measure.mjs`(段階 1 の道具)・`tools/p2-frames/measure.mjs`・`tools/p3-audio-probe/measure.mjs`(`--boot`)
-- `tools/e2e/lib/browser.mjs`(`launchBrowser(clock)`・120 Hz の BeginFrame)・`lift/runtime/fle_monitor.h`(決定 0166 の注釈)・`lift/runtime/fle_thread.h`(72 行付近の注釈)
+- `tools/topbar-metrics/measure.mjs`(段階 1 のツール)・`tools/p2-frames/measure.mjs`・`tools/p3-audio-probe/measure.mjs`(`--boot`)
+- `tools/e2e/lib/browser.mjs`(`launchBrowser(clock)`・120 Hz の BeginFrame)・`lift/runtime/fle_monitor.h`(決定 0166 のコメント)・`lift/runtime/fle_thread.h`(72 行付近のコメント)
 - `pm-work/findings/topbar-metrics-1391.md`(前回の記録)・`pm-work/findings/p2-frames-1350.md`
 - 前回の差分(`work.diff` の中): `pm-work/findings/topbar-cpu-fps-1402.md`(前回の記録。`.prior-work.md` の取り込みで入る)
 
@@ -123,12 +123,12 @@ PM の決定(定義): 数値は、実際の値を出す。値を良く見せる�
 
 0. 作業ツリーの確認。`.prior-work.md` があれば最初に読む。前回の差分(`tools/topbar-metrics/measure.mjs` の `clockRate`・`desk`・`windows`、`pm-work/findings/topbar-cpu-fps-1402.md`)が取り込まれていることを確かめる。段階 1 が main に在ることを、`git log` で確かめる。
 1. **Hz の追随(判定 ②。受け入れの要)**: `app/src/engine/hz.ts`・`app/src/perf/display.ts`(`hzFit`)・`app/src/main.ts`(`engineEnvHz`)・`lift/runtime/fle_thread.c`(FLE_DWM_HZ を起動時に 1 回読む)を読み、起動の後に rAF の頻度が変わった時に、エンジンの周期が 10 秒以内に追随する経路を確かめる。追随しなければ、上の「4 回目の決定」の直し(2 秒ごとに更新して渡す)を入れる。
-2. **丸め**: `roundToStandardHz` の 60 未満の丸めを直す(約 30 Hz の試験で、30 付近の値をエンジンに渡す)。上限 120 は保つ。直した理由を報告に書く。
-3. **測定の道具**: `tools/topbar-metrics/measure.mjs` に、判定 ② の測定(`hz.steps`)を足す。native → 約 30 Hz → native の順。約 30 Hz は、道具の中だけで、ページの主スレッドの rAF の合間に 16 ms の遅れを入れて作る(製品には入れない)。各点は変えてから 10 秒後に読み、直前 5 秒の rAF の頻度を `rafPerSec` とする。`envHz` は、エンジンの環境に渡している Hz(`engineEnvHz`。FLE_DWM_HZ と FLE_DISPLAYSETTINGS_FREQUENCY の値。EnumDisplaySettings の `dmDisplayFrequency` も同じ値であること)。`dwmPerSec` は、FLE の DwmFlush の回数(呼び出しに数えを 1 つ足す)。
-4. **時計と忙しい時間**: 前回の差分の `clockRate` を、`phases.idle`・`phases.playing`・`fps.samples[]` の 4 窓に出す(判定 ①)。`cpu.busyIdlePct`・`cpu.busyPct` は既存(判定 ④)。
+2. **丸め**: `roundToStandardHz` の 60 未満の丸めを直す(約 30 Hz のテストで、30 付近の値をエンジンに渡す)。上限 120 は保つ。直した理由を報告に書く。
+3. **測定ツール**: `tools/topbar-metrics/measure.mjs` に、判定 ② の測定(`hz.steps`)を足す。native → 約 30 Hz → native の順。約 30 Hz は、ツールの中だけで、ページの主スレッドの rAF の合間に 16 ms の遅れを入れて作る(製品には入れない)。各点は変えてから 10 秒後に読み、直前 5 秒の rAF の頻度を `rafPerSec` とする。`envHz` は、エンジンの環境に渡している Hz(`engineEnvHz`。FLE_DWM_HZ と FLE_DISPLAYSETTINGS_FREQUENCY の値。EnumDisplaySettings の `dmDisplayFrequency` も同じ値であること)。`dwmPerSec` は、FLE の DwmFlush の回数(呼び出しに数えを 1 つ足す)。
+4. **時計と忙しい時間**: 前回の差分の `clockRate` を、`phases.idle`・`phases.playing`・`fps.samples[]` の 4 ウィンドウに出す(判定 ①)。`cpu.busyIdlePct`・`cpu.busyPct` は既存(判定 ④)。
 5. **音声・起動を守る**: 変更の前後で boot-bundle ×3(elapsedMs の中央値)・`measure.mjs --boot` ×3・流れ A〜D を測り、悪化しないことを確かめる。悪化したら、結び方を段階に分ける。
-6. **止まりの道具**(`tools/boot-hang/measure.mjs`。#1393 の道具): main に在れば、同じ判定(止まり 0)で確かめる。無ければ、報告に「確認できない」と書く。
-7. **目視(判定 ③。報告のみ)**: 作業者が、読み取り直後の画面(PNG)を見て、Frame Rate の表示と rAF の一致を、報告に書く。FL の設定を変えて表示を見る場合は、作業者の一時の診断に限り、判定の道具には入れない。
+6. **止まりのツール**(`tools/boot-hang/measure.mjs`。#1393 のツール): main に在れば、同じ判定(止まり 0)で確かめる。無ければ、報告に「確認できない」と書く。
+7. **目視(判定 ③。報告のみ)**: 作業者が、読み取り直後の画面(PNG)を見て、Frame Rate の表示と rAF の一致を、報告に書く。FL の設定を変えて表示を見る場合は、作業者の一時の診断に限り、判定ツールには入れない。
 8. **受け入れ**: 下の「受け入れ」を、そのまま通す。
 
 ## 受け入れ
@@ -141,11 +141,11 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 段階 1 の判定(`memory` の (i) と (ii)。#{{140}} の「判定の基準」と同じ式)が、そのまま通る(回帰)。
 - `error`: null。`cpu.busyIdlePct`・`cpu.busyPct` が数値(判定 ④)。表示の数字は判定しない。旧 ③(表示と忙しい時間の比較)と旧 ④(表示と rAF の比較)は、表示の数字を自動で読めないので外した。
 - 判定 ①(時計): `phases.idle.clockRate`・`phases.playing.clockRate`・`fps.samples[0].clockRate`・`fps.samples[1].clockRate` が、すべて 0.95 以上 1.05 以下。
-- 判定 ②(Hz の追随): `hz.steps` が 3 点(`name` が native・slow・back の順)。各点で `rafPerSec` > 0、`|envHz − rafPerSec| ≤ 0.15 × rafPerSec`、`|dwmPerSec − rafPerSec| ≤ 0.15 × rafPerSec`。試験が効いたこと: `slow` の `rafPerSec` ≤ 0.75 × `native` の `rafPerSec`、`back` の `rafPerSec` ≥ 0.85 × `native` の `rafPerSec`。
+- 判定 ②(Hz の追随): `hz.steps` が 3 点(`name` が native・slow・back の順)。各点で `rafPerSec` > 0、`|envHz − rafPerSec| ≤ 0.15 × rafPerSec`、`|dwmPerSec − rafPerSec| ≤ 0.15 × rafPerSec`。テストが効いたこと: `slow` の `rafPerSec` ≤ 0.75 × `native` の `rafPerSec`、`back` の `rafPerSec` ≥ 0.85 × `native` の `rafPerSec`。
 - 起動(`bootbundle-1`〜`3` の 3 回): 3 回とも error null・engine-idle・standIn false。elapsedMs の中央値が 12,500 以下。
 - 音声(`measure.mjs --boot` の 3 回)・流れ A〜D・`npm test --prefix app`: 元のまま。
-- 判定の式は、合成データで確かめてある(通る組: 時計 1.0・Hz が rAF に追随。落ちる組: 60 のまま rAF 30・追随しない・時計 0.9・試験が効いていない)。
-- 変更の前後の比較(報告に書く): 起動の elapsedMs(中央値)、P3 の 3 回、流れ A〜D の elapsedMs、止まりの道具の結果(main に在る時)。
+- 判定の式は、合成データで確かめてある(通る組: 時計 1.0・Hz が rAF に追随。落ちる組: 60 のまま rAF 30・追随しない・時計 0.9・テストが効いていない)。
+- 変更の前後の比較(報告に書く): 起動の elapsedMs(中央値)、P3 の 3 回、流れ A〜D の elapsedMs、止まりのツールの結果(main に在る時)。
 - 報告に書く値: CPU(`busyPct`)・Frame(各点の `rafPerSec`・`envHz`・`dwmPerSec`)・Memory、各窓の `clockRate`。
 
 ## 報告の規則
@@ -180,8 +180,8 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - #{{138}}・#{{144}}: 同じ engine の経路の作業。直列の順で扱う。
 - #{{149}}(起動の間欠の停止): 流れ A〜D・起動確認が落ちたら、報告に書いて、commit して終える。再試行で続く。この Issue の依存には足さない。
 - #1351(P2 の描画の費用。Frame Rate が低いと出た時の原因の側。この Issue では扱わない)。提示が約 11/s の件は、その後の #1423 とともに、この Issue では扱わない。
-- #{{158}}(P3 の測定に使う demo を決める)・#{{160}}(demo 2 件の素材の配信): 負荷の高い場面(demo の曲の再生)で CPU の表示を検証するのは、別の Issue で行う。この Issue では、現在の道具の再生の状態で判定する。
+- #{{158}}(P3 の測定に使う demo を決める)・#{{160}}(demo 2 件の素材の配信): 負荷の高い場面(demo の曲の再生)で CPU の表示を検証するのは、別の Issue で行う。この Issue では、現在のツールの再生の状態で判定する。
 
 ## 他の Issue との重なり
 
-#{{139}}(マウスカーソル段 1)と、engine から page への通知のメッセージ型を足す変更が、`app/src/engine/protocol.ts` と `app/src/engine/worker.ts` で重なりうる。**足す変更どうしなので、`main` への push で衝突したら、両方の型・handler を残して解く**(片方を消さない)。解いた後、`npm test --prefix app` と受け入れを通す。
+#{{139}}(マウスカーソルステージ 1)と、engine から page への通知のメッセージ型を足す変更が、`app/src/engine/protocol.ts` と `app/src/engine/worker.ts` で重なりうる。**足す変更どうしなので、`main` への push で衝突したら、両方の型・handler を残して解く**(片方を消さない)。解いた後、`npm test --prefix app` と受け入れを通す。

@@ -834,10 +834,6 @@ pub fn resp_wanted<'a>(mut imports: impl Iterator<Item = &'a str>) -> bool {
 /// Without the option nothing below differs from the version without it: `extra()` is empty and every function reads `TABLE` only.
 type ExtraRow = (String, String, &'static str, &'static str);
 static EXTRA: std::sync::OnceLock<Vec<ExtraRow>> = std::sync::OnceLock::new();
-/// Parallel to `EXTRA`: a row with the fourth column `stop` names an import whose runtime function only stops the run by name (Issue #1386).
-/// A call through its IAT slot reaches that function like any row, but GetProcAddress does not answer it (NULL, as for an import without a row),
-/// so a program that probes for the API keeps its fallback.
-static EXTRA_STOP: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
 
 /// The part of an extra-imports line before its comment. A `#` starts a comment when it begins the line or is followed by a space or the end of the line;
 /// `#<n>` is the API of an ordinal import (`d2d1.dll #1 fle_imp_...`: the name fe-decode gives such an import is `d2d1.dll!#1`).
@@ -850,20 +846,17 @@ fn before_comment(raw: &str) -> &str {
 }
 
 /// Parses an extra-imports file: one row per line, `<dll> <API> <runtime function>` (e.g. `kernel32.dll InitializeCriticalSectionEx fle_imp_InitializeCriticalSectionEx`),
-/// with an optional fourth column `stop` (a row that only stops the run by name: see EXTRA_STOP).
 /// `#` starts a comment (see before_comment). A row that is already in `TABLE` or repeated in the file is an error (it would change the meaning of an existing row).
 pub fn set_extra(text: &str) -> Result<usize, String> {
     let mut v: Vec<ExtraRow> = Vec::new();
-    let mut stops: Vec<bool> = Vec::new();
     for (n, raw) in text.lines().enumerate() {
         let line = before_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
         let f: Vec<&str> = line.split_whitespace().collect();
-        let stop = f.len() == 4 && f[3] == "stop";
-        if (f.len() != 3 && !stop) || !f[2].starts_with("fle_imp_") {
-            return Err(format!("line {}: want `<dll> <API> fle_imp_<name> [stop]`", n + 1));
+        if f.len() != 3 || !f[2].starts_with("fle_imp_") {
+            return Err(format!("line {}: want `<dll> <API> fle_imp_<name>`", n + 1));
         }
         let dup = TABLE.iter().any(|(d, a, _, _)| d.eq_ignore_ascii_case(f[0]) && *a == f[1]) || v.iter().any(|(d, a, _, _)| d.eq_ignore_ascii_case(f[0]) && a == f[1]);
         if dup {
@@ -875,11 +868,9 @@ pub fn set_extra(text: &str) -> Result<usize, String> {
             &*Box::leak(f[2].to_string().into_boxed_str()),
             &*Box::leak(format!("jmp_imp:{}", f[1]).into_boxed_str()),
         ));
-        stops.push(stop);
     }
     let n = v.len();
     EXTRA.set(v).map_err(|_| "extra imports already set".to_string())?;
-    let _ = EXTRA_STOP.set(stops);
     Ok(n)
 }
 
@@ -890,11 +881,6 @@ fn extra() -> &'static [ExtraRow] {
 /// Every row in order: `TABLE`, then the extra rows. (dll, API, runtime function, jmp handler)
 fn rows() -> impl Iterator<Item = (&'static str, &'static str, &'static str, &'static str)> {
     TABLE.iter().copied().chain(extra().iter().map(|(d, a, f, h)| (d.as_str(), a.as_str(), *f, *h)))
-}
-
-/// True when GetProcAddress answers row `k` (of `rows()`): every row except a `stop` row of the extra table.
-fn answers_proc(k: usize) -> bool {
-    k < TABLE.len() || !EXTRA_STOP.get().and_then(|s| s.get(k - TABLE.len())).copied().unwrap_or(false)
 }
 
 /// Prototypes, `fle_dispatch_table` (the function entries followed by one pseudo-VA entry per row
@@ -912,9 +898,9 @@ pub fn dispatch_and_resp_tables(entries: &std::collections::BTreeSet<u64>) -> St
     for (k, (_, _, f, _)) in rows().enumerate() {
         s.push_str(&format!("    {{ UINT64_C({:#x}), {f} }},\n", resp_va(k)));
     }
-    s.push_str(&format!("}};\nconst uint64_t fle_dispatch_count = {};\n\n", entries.len() + row_count()));
+    s.push_str(&format!("}};\nconst uint64_t fle_dispatch_count = {};\n\n", entries.len() + resp_count()));
     s.push_str("const fle_resp_entry fle_resp_table[] = {\n");
-    for (k, (dll, name, f, _)) in rows().enumerate().filter(|(k, _)| answers_proc(*k)) {
+    for (k, (dll, name, f, _)) in rows().enumerate() {
         s.push_str(&format!("    {{ \"{}\", \"{name}\", UINT64_C({:#x}), {f} }},\n", dll.to_ascii_lowercase(), resp_va(k)));
     }
     s.push_str(&format!("}};\nconst uint64_t fle_resp_count = {};\n\n", resp_count()));
@@ -925,14 +911,9 @@ fn resp_va(k: usize) -> u64 {
     RESP_VA_BASE + RESP_VA_STEP * (k as u64 + 1)
 }
 
-/// Number of rows of `TABLE` and the extra table (each has a pseudo VA in `fle_dispatch_table`).
-fn row_count() -> usize {
-    TABLE.len() + extra().len()
-}
-
-/// Number of rows in the response table (the size of `fle_resp_table` when emitted): the rows that GetProcAddress answers.
+/// Number of rows in the response table (the size of `fle_resp_table` when emitted).
 pub fn resp_count() -> usize {
-    (0..row_count()).filter(|&k| answers_proc(k)).count()
+    TABLE.len() + extra().len()
 }
 
 /// The runtime function and handler name for `import` (`dll!name`), or None.
@@ -955,25 +936,4 @@ pub fn lookup_call(import: &str) -> Option<(&'static str, &'static str)> {
     let (dll, name) = import.rsplit_once('!')?;
     let k = rows().position(|(d, n, _, _)| d.eq_ignore_ascii_case(dll) && n == name)?;
     Some((rows().nth(k)?.2, call_handlers()[k]))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Issue #1386: a `stop` row is reached through its IAT slot (lookup and lookup_call), has a dispatch entry, and is not in
-    /// fle_resp_table (GetProcAddress answers NULL for it, as for an import without a row). The other extra rows are unchanged.
-    /// The table is process-wide (set once), so this test is the only one that sets it.
-    #[test]
-    fn a_stop_row_is_called_but_not_answered_by_getprocaddress() {
-        assert_eq!(set_extra("kernel32.dll CancelIoEx fle_imp_CancelIoEx stop\nkernel32.dll CopyFile2 fle_imp_CopyFile2 # answered\n"), Ok(2));
-        assert_eq!(lookup("kernel32.dll!CancelIoEx"), Some(("fle_imp_CancelIoEx", "jmp_imp:CancelIoEx")));
-        assert_eq!(lookup_call("KERNEL32.dll!CancelIoEx").map(|r| r.0), Some("fle_imp_CancelIoEx"));
-        let t = dispatch_and_resp_tables(&std::collections::BTreeSet::new());
-        let k = row_count() - 2;
-        assert!(t.contains(&format!("{{ UINT64_C({:#x}), fle_imp_CancelIoEx }}", resp_va(k))), "dispatch entry missing");
-        assert!(!t.contains("\"CancelIoEx\""), "a stop row is in fle_resp_table");
-        assert!(t.contains("{ \"kernel32.dll\", \"CopyFile2\", "), "an answering row is missing from fle_resp_table");
-        assert_eq!(resp_count(), row_count() - 1);
-    }
 }

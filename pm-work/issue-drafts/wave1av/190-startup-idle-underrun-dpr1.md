@@ -27,14 +27,14 @@ project: signature-studio/3
 - この試行の全体の実行は 2 回とも DPR 1 で途切れ 1 件。単独のデバッグの 1 回は 0 件。DPR 2 は 3 回とも 0 件。
 - 1 つ前の試行(run 45548619833)の R18 は、DPR 1 で underrun 0 と記録された。途切れは間欠で、回によって出たり出なかったりする。
 - R17(再生中に、マウスを 1,742 Hz・1,696 Hz で動かす)は、underrun 0。途切れは、無入力の起動の後に出ている。
-- 既存の道具: `tools/p3-audio-probe/measure.mjs --boot` は、起動の後 10 秒の `bootLast60sAt10s` を 3 回の中央値で見る(中央値 30 以下・最大 60 以下が粗い基準)。R18 の基準(途切れ 0)は、それより厳しい。
+- 既存のツール: `tools/p3-audio-probe/measure.mjs --boot` は、起動の後 10 秒の `bootLast60sAt10s` を 3 回の中央値で見る(中央値 30 以下・最大 60 以下が粗い基準)。R18 の基準(途切れ 0)は、それより厳しい。
 - 途切れの時刻(起動からの ms)と、その時の engine の状態は、前回の記録に無い。この Issue で最初に取る。
 
 ## 背景
 
 - 依頼者の規則(「アイドルの音声の途切れは 0」)。台帳 `pm-work/ledger/instructions.tsv` を読む。
-- #1375(閉じている。起動直後の途切れ 段 B。残りの 421 ms の区間(wasm の C++ 描画と C の関数)に切り替え点を入れ、補充の最大の間隔を窓の値にした)。#1352(閉じている。起動の途切れの計測)。
-- #1408(E2E のシナリオ集)の R18 `startup-no-dropout-10s`: 起動して最初の idle の後、10 秒の無入力で、途切れ 0 を求める。R18 には、この Issue の番号の印が付く。この Issue が直ったら、R18 の印を外す。
+- #1375(閉じている。起動直後の途切れ ステージ B。残りの 421 ms の区間(wasm の C++ 描画と C の関数)に切り替え点を入れ、補充の最大の間隔をウィンドウの値にした)。#1352(閉じている。起動の途切れの計測)。
+- #1408(E2E のシナリオ集)の R18 `startup-no-dropout-10s`: 起動して最初の idle の後、10 秒の無入力で、途切れ 0 を求める。R18 には、この Issue の番号の印が付く。この Issue が直ったら、R18 のマークを外す。
 
 ## 読む物
 
@@ -64,7 +64,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 起動確認(`boot.json`)が engine-idle・standIn が false・error が null・elapsedMs が 12,500 以下。
 - 流れ A〜D の 4 行が、`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。
 - `npm test --prefix app` が通る。
-- R18 を 5 回続けて走らせ、5 回とも R18 の `ok` が真(無入力の 10 秒の途切れが 0)。R18 の印(この Issue の番号)を外してから見る。
+- R18 を 5 回続けて走らせ、5 回とも R18 の `ok` が true(無入力の 10 秒の途切れが 0)。R18 の印(この Issue の番号)を外してから見る。
 - `bash guard/scan.sh` が 0 件。
 
 ## 報告の規則
@@ -92,6 +92,6 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 他のタスクとの関係
 
-- blocked_by: #1408(E2E のシナリオ集)。R18 の道具(`tools/e2e/scenarios/regression/`・`run.mjs --only`)は、#1408 が main に入るまで使えない。
+- blocked_by: #1408(E2E のシナリオ集)。R18 のツール(`tools/e2e/scenarios/regression/`・`run.mjs --only`)は、#1408 が main に入るまで使えない。
 - #1375・#1352(閉じている)の直しの続き。音声の経路(`lift/runtime/fle_audio_*.c`)を、#1375 と同じ区間で触る。
-- #1419(Browser の面の console)と #1421(DEDZII の停止)とは別の経路。
+- #1419(Browser サーフェスの console)と #1421(DEDZII の停止)とは別の経路。

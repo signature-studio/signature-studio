@@ -15,12 +15,12 @@ project: "signature-studio/3"
 
 依頼者の指示: 内蔵のプラグインを、起動の後にバックグラウンドで届ける(1 プラグイン 1 wasm)。内蔵のインストゥルメント FLEX を、1 プラグイン 1 wasm で入れる。
 
-FLEX は、既定の曲(welcome-default)が使う内蔵のインストゥルメントである。FLEX が無いと、既定の曲を開いた時に「Problems loading the project」の箱が出る。WavPack(#{{227}})の読み込みが通ると、この箱が出るので、FLEX が無いと WavPack を本番に出せない。
+FLEX は、既定の曲(welcome-default)が使う内蔵のインストゥルメントである。FLEX が無いと、既定の曲を開いた時に「Problems loading the project」ダイアログが出る。WavPack(#{{227}})の読み込みが通ると、このボックスが出るので、FLEX が無いと WavPack を本番に出せない。
 
 ## 背景
 
-- 箱の正体(#{{227}} の作業者の調査): 不足は `Plugins\Fruity\Generators\FLEX\FLEX_x64.dll` と `Plugins\Fruity\Effects\Emphasizer\Emphasizer_x64.dll` の 2 つで、どちらも存在確認が 3(パスが無い)。Emphasizer は #{{043}} が受け持つ。この Issue は FLEX だけを受け持つ。
-- FLEX は、第 2 波のどの束にも無い。理由: `inputs/plugin-classes.tsv` で、FLEX フォルダの DLL 2 本(補助)の VFX 列が `yes`(OpenGL の import)なので、`tools/plugin-layout/wave2-plugins.mjs` がフォルダごと外している。
+- ボックスの正体(#{{227}} の作業者の調査): 不足は `Plugins\Fruity\Generators\FLEX\FLEX_x64.dll` と `Plugins\Fruity\Effects\Emphasizer\Emphasizer_x64.dll` の 2 つで、どちらも存在確認が 3(パスが無い)。Emphasizer は #{{043}} が受け持つ。この Issue は FLEX だけを受け持つ。
+- FLEX は、第 2 波のどのバッチにも無い。理由: `inputs/plugin-classes.tsv` で、FLEX フォルダの DLL 2 本(補助)の VFX 列が `yes`(OpenGL の import)なので、`tools/plugin-layout/wave2-plugins.mjs` がフォルダごと外している。
 - FLEX フォルダの DLL は 3 本(`inputs/fl-installer-files.tsv` と `inputs/plugin-classes.tsv` の行)。
 
 | 役割 | guest | 大きさ | SHA-256 | VFX 列 |
@@ -31,7 +31,7 @@ FLEX は、既定の曲(welcome-default)が使う内蔵のインストゥルメ�
 
 - 範囲: **本体 `FLEX_x64.dll` の 1 本だけ**を `lift/plugins/flex/plugin.tsv` に入れる。補助の 2 本は、この Issue の範囲に入れない。理由は 2 つ。
   1. `inputs/vfx-deferred.tsv` に、2 本とも「opengl32.dll を import」として在る。OpenGL を使う VFX 系は #{{039}} で後から入れる、と決めてある。
-  2. 像の領域(`lift/crates/fe-build/src/plugins.rs` の `GLOBAL_BASE`)が、ほぼ一杯である。`inputs/plugin-image-sizes.tsv` の値から計算すると、第 2 波の 159 本と `lift/plugins/` の既存の行を合わせた 166 本の後の残りは約 17.4 MB(推定)。本体 1 本の SizeOfImage は 5,283,840 B(表の値。64 KiB 単位で 5,308,416 B)で、残りは約 12.1 MB になる。補助 2 本の SizeOfImage は表に無い(VFX の DLL は抽出していない)が、大きさから見て合わせて約 14 MB と推定するので、入らない見込み(推定)。
+  2. イメージ領域(`lift/crates/fe-build/src/plugins.rs` の `GLOBAL_BASE`)が、ほぼ一杯である。`inputs/plugin-image-sizes.tsv` の値から計算すると、第 2 波の 159 本と `lift/plugins/` の既存の行を合わせた 166 本の後の残りは約 17.4 MB(推定)。本体 1 本の SizeOfImage は 5,283,840 B(表の値。64 KiB 単位で 5,308,416 B)で、残りは約 12.1 MB になる。補助 2 本の SizeOfImage は表に無い(VFX の DLL は抽出していない)が、大きさから見て合わせて約 14 MB と推定するので、入らない見込み(推定)。
 - 補助 2 本が無いと、本体 `FLEX_x64.dll` が instantiate できない可能性がある(推定。未確認)。この Issue の作業で確かめる。instantiate が補助の不足で止まったら、止まりの出力を報告に貼って止まる(下の「止まり方」)。補助を入れるかどうかは、報告を見て依頼者が決める。
 - Plugin database の行は、本体の行から build が作る(`plugin_db_rows`)。行を手で足さない。
 - `ci/extract-dlls.tsv` の 143 行(`FLEX_x64.dll` → `plugins/Plugins/Fruity/Generators/FLEX/FLEX_x64.dll`)は残す。Effector と同じ形(既存の行と、`lift/plugins/` の行が並ぶ)。
@@ -51,29 +51,29 @@ generators.flex.flex_x64.dll	Plugins\Fruity\Generators\FLEX\FLEX_x64.dll	本体	
 
 - `hook`: `inputs/plugin-hooks.tsv` の FLEX_x64.dll の行(hook 点 3 つの RVA。確信は高)。手で推測しない。
 - `args`: `--pdata`。`omit`: `-`(setjmp を呼ぶ関数の入口は、#{{126}} で入った自動の検出が決める。手で書かない)。
-- 受け入れの前に `node tools/place-plugin-dlls.mjs` が、本体の DLL を `lift/out-app/host-extra/plugins/` から木に置く。`missing` が出たら、行の `guest`・`sha256` を `inputs/fl-installer-files.tsv` と照らす。
+- 受け入れの前に `node tools/place-plugin-dlls.mjs` が、本体の DLL を `lift/out-app/host-extra/plugins/` からツリーに置く。`missing` が出たら、行の `guest`・`sha256` を `inputs/fl-installer-files.tsv` と照らす。
 
-## 道具の前提(tools/plugin-run)
+## ツールの前提(tools/plugin-run)
 
 - `tools/plugin-run/run.mjs` の `effectRows()` は、key が `effects.` の本体だけを読む(#{{127}} は効果プラグインを対象にした)。FLEX は `generators.` なので、今のままでは `no effect plug-in named "FLEX"` で止まる。
-- 直すのは、この 1 箇所だけ: `effectRows()` の判定を、key が `effects.` か `generators.` で始まる本体(role `本体`)を読む形にする。関数の名前(`effectRows`)は変えない(spec が使う)。ファイル先頭の説明(`//` の行)と、関数の注釈を、インストゥルメントも含む内容に直す。
-- `spec/plugin-run.test.mjs` に、`FLEX` が `resolveNames` で解決されることの試験を 1 件足す(`fruity-balance` と同じ形)。
+- 直すのは、この 1 箇所だけ: `effectRows()` の判定を、key が `effects.` か `generators.` で始まる本体(role `本体`)を読む形にする。関数の名前(`effectRows`)は変えない(spec が使う)。ファイル先頭の説明(`//` の行)と、関数のコメントを、インストゥルメントも含む内容に直す。
+- `spec/plugin-run.test.mjs` に、`FLEX` が `resolveNames` で解決されることのテストを 1 件足す(`fruity-balance` と同じ形)。
 - 場面は scene (c) だけを使う(受け入れで `--scene c` を付ける)。scene (d) は、ミキサーのインサートのプラグインを作り替える場面で、インストゥルメントの要求は作れない。
-- 1 ブロックの処理(`processed`)は、道具の既存の判定(`quantaWhilePlaying` が増える・エンジンの行に失敗が無い・idle に戻る)をそのまま使う。判定を変えない。
+- 1 ブロックの処理(`processed`)は、ツールの既存の判定(`quantaWhilePlaying` が増える・エンジンの行に失敗が無い・idle に戻る)をそのまま使う。判定を変えない。
 
-## fe-build の像の領域(lift/crates/fe-build/src/plugins.rs)
+## fe-build のイメージ領域(lift/crates/fe-build/src/plugins.rs)
 
-FLEX の行が入ると、既存の試験 `the_second_wave_is_160_dlls_and_fits_the_image_area` と `the_second_wave_with_its_data_fits_the_limits` が、次の理由で落ちる: FLEX のフォルダは表(159 本)に無く、先頭の束(`FIRST_WAVE`)にも無いので、`second_wave_dlls` が「the table is out of date」で止まる。ildsp(#{{253}})の行を入れたときと同じ形で、次の 2 箇所だけを直す。
+FLEX の行が入ると、既存の試験 `the_second_wave_is_160_dlls_and_fits_the_image_area` と `the_second_wave_with_its_data_fits_the_limits` が、次の理由で落ちる: FLEX のフォルダは表(159 本)に無く、先頭のバッチ(`FIRST_WAVE`)にも無いので、`second_wave_dlls` が「the table is out of date」で止まる。ildsp(#{{253}})の行を入れたときと同じ形で、次の 2 箇所だけを直す。
 
 1. `first_wave_folder()` の `FIRST_WAVE` に `r"Plugins\Fruity\Generators\FLEX"` を足す(配列の大きさを 8 から 9 に、doc comment に FLEX の Issue 番号を書く)。
-2. その試験の件数: `read_rows_from(&state)` の期待値 166 → 167、`dlls.len()` の期待値 166 → 167。`wave_total` の期待値に、FLEX_x64.dll の 5,308,416 B(5,283,840 B を 64 KiB に切り上げた値)を足す。
+2. そのテストの件数: `read_rows_from(&state)` の期待値 166 → 167、`dlls.len()` の期待値 166 → 167。`wave_total` の期待値に、FLEX_x64.dll の 5,308,416 B(5,283,840 B を 64 KiB に切り上げた値)を足す。
 
-この試験は、#{{254}} の直しが main に入るまで、`File exists` で赤い。この Issue の受け入れには含めない。作業の報告に、この試験の結果(赤か緑か、その出力の行)を書く。
+このテストは、#{{254}} の直しが main に入るまで、`File exists` で赤い。この Issue の受け入れには含めない。作業の報告に、このテストの結果(赤か緑か、その出力の行)を書く。
 
 ## 注意
 
 - 本体 1 本は 5.2 MB。lift が重い。`indirect call to … is not a known function entry` が出たら、`args` に `--pdata --reloc-seeds --rva-tables <file>` を足す(#{{232}} の仕組み。`lift/plugins/lameenc/plugin.tsv` と `rva-tables.txt` の作り方に倣う)。
-- `fe-build` が `GLOBAL_BASE` の超過(`the image area is full`)で止まったら、像の領域に入らないのは補助を含めた行の数、と報告する。補助を外すのは、この Issue の範囲(既に外してある)。
+- `fe-build` が `GLOBAL_BASE` の超過(`the image area is full`)で止まったら、イメージ領域に入らないのは補助を含めた行の数、と報告する。補助を外すのは、この Issue の範囲(既に外してある)。
 
 ## 受け入れ
 
@@ -83,10 +83,10 @@ test -f lift/plugins/flex/plugin.tsv && npm run build --prefix app && cargo buil
 
 判定の基準:
 - 起動の確認(`boot.json`): `state` が engine-idle、`standIn` が false、`error` が null、`elapsedMs` が 20,000 以下(DPR 1)。
-- FLEX の 1 行(道具の出力は 1 行): `instantiated` が true、`processed` が true、`error` が null、`engineStop` が null、`elapsedMs` が 20,000 以下。
+- FLEX の 1 行(ツールの出力は 1 行): `instantiated` が true、`processed` が true、`error` が null、`engineStop` が null、`elapsedMs` が 20,000 以下。
 - 流れ A〜D(`tools/smoke/welcome-flow.mjs`)は 4 行。各行で `error` が null、`state` が engine-idle、`standIn` が false、`trapped` が false、`hostErrors` が 0、`opened` が true、`elapsedMs` が 20,000 以下、`preBootBytes` が 314,368,711 以下。B と D は `welcomeClosed` が true。
 - 差分: `lift/plugins/` の外に変更が無い。ただし、`tools/plugin-run/run.mjs`・`spec/plugin-run.test.mjs`・`lift/crates/fe-build/src/plugins.rs` の 3 箇所は、上の節で許している。
-- 箱の文言(流れ D の見出し `title`)は、この Issue の判定に入れない。Emphasizer(#{{043}})が残る間は、箱が出るので。箱の文言に FLEX の行が無くなったかは、読めたときだけ報告に書く(`tools/e2e/lib/common.mjs` の `guestText`)。
+- ボックスの文言(流れ D の見出し `title`)は、この Issue の判定に入れない。Emphasizer(#{{043}})が残る間は、ボックスが出るので。ボックスの文言に FLEX の行が無くなったかは、読めたときだけ報告に書く(`tools/e2e/lib/common.mjs` の `guestText`)。
 
 ## 止まり方
 
@@ -103,7 +103,7 @@ test -f lift/plugins/flex/plugin.tsv && npm run build --prefix app && cargo buil
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 実測と推定を分ける。「達成」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
-- 報告に書く: (a) 追加した `plugin.tsv` の行の数(本体 1)、(b) `plugin-run` の 1 行の JSON、`elapsedMs` の値、(c) 流れ A〜D の 4 行、(d) 箱の文言が読めたか、(e) 補助 2 本を入れなかったことの確認(`fe-build` の像の領域の出力)、(f) `the_second_wave_is_160_dlls_and_fits_the_image_area` と `the_second_wave_with_its_data_fits_the_limits` の結果、(g) 止まりがあれば、その型と出力の末尾。
+- 報告に書く: (a) 追加した `plugin.tsv` の行の数(本体 1)、(b) `plugin-run` の 1 行の JSON、`elapsedMs` の値、(c) 流れ A〜D の 4 行、(d) ボックスの文言が読めたか、(e) 補助 2 本を入れなかったことの確認(`fe-build` のイメージ領域の出力)、(f) `the_second_wave_is_160_dlls_and_fits_the_image_area` と `the_second_wave_with_its_data_fits_the_limits` の結果、(g) 止まりがあれば、その型と出力の末尾。
 
 ## 制約
 
@@ -125,6 +125,6 @@ test -f lift/plugins/flex/plugin.tsv && npm run build --prefix app && cargo buil
 
 ## 他のタスクとの関係
 
-- 段: 独立(依存は無い)。`lift/crates/fe-build/src/plugins.rs` と `tools/plugin-run/run.mjs` を、他の束も触るかもしれないので、commit の前に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直す。
+- 段: 独立(依存は無い)。`lift/crates/fe-build/src/plugins.rs` と `tools/plugin-run/run.mjs` を、他のバッチも触るかもしれないので、commit の前に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直す。
 - #{{227}}(WavPack)は、この Issue を blocked_by に持つ(起票の後に、依頼者側で設定する)。
-- #{{043}}(Emphasizer)は、箱の残りを受け持つ。この Issue の受け入れには入れない。
+- #{{043}}(Emphasizer)は、ボックスの残りを受け持つ。この Issue の受け入れには入れない。

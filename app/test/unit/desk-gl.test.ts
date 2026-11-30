@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { GL_MIN_TEXTURE_SIZE, GlDeskPresenter, webgl2Usable, SCENE_FLAG_CHANGED, SCENE_FLAG_WHOLE, SCENE_GLASS, SCENE_HEADER_BYTES, SCENE_KEY, SCENE_LAYERED, SCENE_MAGIC, SCENE_MAX_UPDATES, SCENE_MAX_WINDOWS, SCENE_PREMUL, SCENE_UPD_BYTES, SCENE_VERSION, SCENE_WIN_BYTES, readScene, type SceneApi } from '../../src/engine/desk-gl.ts';
+import { GL_MIN_TEXTURE_SIZE, GlDeskPresenter, webgl2Probe, webgl2Usable, SCENE_FLAG_CHANGED, SCENE_FLAG_WHOLE, SCENE_GLASS, SCENE_HEADER_BYTES, SCENE_KEY, SCENE_LAYERED, SCENE_MAGIC, SCENE_MAX_UPDATES, SCENE_MAX_WINDOWS, SCENE_PREMUL, SCENE_UPD_BYTES, SCENE_VERSION, SCENE_WIN_BYTES, readScene, type GlDeskOptions, type SceneApi } from '../../src/engine/desk-gl.ts';
 
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
 const h = fs.readFileSync(path.join(REPO, 'lift/runtime/fle_desk.h'), 'utf8');
@@ -87,13 +87,14 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
   return { gl, calls };
 }
 
-function setup(): { p: GlDeskPresenter; mem: ArrayBuffer; calls: Call[]; surface: { width: number; height: number }; set(o: { flags: number; wins: W[]; upds: U[]; w?: number; h?: number }): void; api: SceneApi & { modes: number[]; resyncs: number } } {
+function setup(opts?: GlDeskOptions): { p: GlDeskPresenter; mem: ArrayBuffer; calls: Call[]; surface: { width: number; height: number }; ctxAttrs: WebGLContextAttributes[]; set(o: { flags: number; wins: W[]; upds: U[]; w?: number; h?: number }): void; api: SceneApi & { modes: number[]; resyncs: number } } {
   const mem = new ArrayBuffer(1 << 20);
   const { gl, calls } = fakeGl();
-  const surface = { width: 1920, height: 1080, getContext: () => gl as never };
+  const ctxAttrs: WebGLContextAttributes[] = [];
+  const surface = { width: 1920, height: 1080, getContext: (_k: string, a?: WebGLContextAttributes) => { if (a) ctxAttrs.push(a); return gl as never; } };
   const api = { modes: [] as number[], resyncs: 0, scene: () => 4096, sceneMode(on: number) { this.modes.push(on); }, resync() { this.resyncs++; }, describe: () => '' };
-  const p = new GlDeskPresenter(surface as never, api, () => mem);
-  return { p, mem, calls, surface, set: (o) => writeScene(mem, 4096, o), api };
+  const p = new GlDeskPresenter(surface as never, api, () => mem, undefined, opts);
+  return { p, mem, calls, surface, ctxAttrs, set: (o) => writeScene(mem, 4096, o), api };
 }
 const names = (calls: Call[]): string[] => calls.map((c) => c[0]);
 
@@ -151,8 +152,24 @@ describe('GlDeskPresenter', () => {
     expect(rects).toEqual([[50, 40, 80, 60], [300, 200, 100, 50]]);
     expect(t.calls.filter((c) => c[0] === 'drawArrays')).toHaveLength(2);
   });
-  it('a written rectangle of windows that did not move: only its screen rectangle is cleared and drawn again (a scissor box; the canvas keeps the rest), every window in its order', () => {
+  it('GPU fast path (default): uses preserveDrawingBuffer: false, single-pass draw without scissor loops, disables BLEND for opaque windows, and skips clear when opaque bottom window covers screen', () => {
     const t = setup();
+    expect(t.ctxAttrs[0]?.preserveDrawingBuffer).toBe(false);
+    const full: W = { lid: 3, x: 0, y: 0, w: 1920, h: 1080, bits: 0x8000, stride: 1920 * 4, fresh: true };
+    const b: W = { lid: 4, x: 50, y: 40, w: 80, h: 60, bits: 0x20000, stride: 320, fresh: true };
+    t.set({ flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE, wins: [full, b], upds: [{ lid: 3, x0: 0, y0: 0, x1: 100, y1: 50 }] });
+    t.p.present();
+    t.set({ flags: 0, wins: [{ ...full, fresh: false }, { ...b, fresh: false }], upds: [{ lid: 3, x0: 7, y0: 9, x1: 17, y1: 12 }] });
+    t.calls.length = 0;
+    expect(t.p.present()).toBe(1);
+    expect(t.calls.filter((c) => c[0] === 'scissor')).toHaveLength(0);
+    expect(t.calls.filter((c) => c[0] === 'clear')).toHaveLength(0);
+    expect(t.calls.filter((c) => c[0] === 'drawArrays')).toHaveLength(2);
+    expect(names(t.calls)).not.toContain('texStorage2D');
+  });
+  it('software GL fallback (partialScissor: true): uses preserveDrawingBuffer: true and draws only written screen rectangles under scissor boxes', () => {
+    const t = setup({ partialScissor: true });
+    expect(t.ctxAttrs[0]?.preserveDrawingBuffer).toBe(true);
     const a: W = { lid: 3, x: 10, y: 20, w: 100, h: 50, bits: 0x8000, stride: 400, fresh: true }, b: W = { lid: 4, x: 50, y: 40, w: 80, h: 60, bits: 0x20000, stride: 320, fresh: true };
     t.set({ flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE, wins: [a, b], upds: [{ lid: 3, x0: 0, y0: 0, x1: 100, y1: 50 }, { lid: 4, x0: 0, y0: 0, x1: 80, y1: 60 }] });
     t.p.present();
@@ -160,7 +177,7 @@ describe('GlDeskPresenter', () => {
     t.calls.length = 0;
     const before = t.p.stats.drawPixels;
     expect(t.p.present()).toBe(1);
-    expect(t.calls.filter((c) => c[0] === 'scissor')).toEqual([['scissor', 17, 1080 - 32, 10, 3]]);   // the written pixels: screen (17, 29) to (27, 32), GL's origin at the bottom
+    expect(t.calls.filter((c) => c[0] === 'scissor')).toEqual([['scissor', 17, 1080 - 32, 10, 3]]);
     expect(t.calls.filter((c) => c[0] === 'clear')).toHaveLength(1);
     expect(t.calls.filter((c) => c[0] === 'drawArrays')).toHaveLength(2);
     expect(names(t.calls)).not.toContain('texStorage2D');
@@ -259,5 +276,16 @@ describe('webgl2Usable (the one condition for choosing WebGL2 over the 2D pictur
     expect(webgl2Usable(() => ({ getContext: () => ctx(GL_MIN_TEXTURE_SIZE - 1) as never }))).toBe(false);
     expect(webgl2Usable(() => ({ getContext: () => ctx(GL_MIN_TEXTURE_SIZE) as never }))).toBe(true);
     expect(webgl2Usable(() => { throw new Error('no OffscreenCanvas'); })).toBe(false);
+  });
+  it('webgl2Probe distinguishes hardware GPUs from CPU software renderers (SwiftShader / llvmpipe)', () => {
+    const mk = (renderer: string): unknown => ({
+      MAX_TEXTURE_SIZE: 0x0d33,
+      RENDERER: 0x1f01,
+      getParameter: (p: number) => (p === 0x0d33 ? 16384 : p === 0x9246 ? renderer : 'WebGL'),
+      getExtension: (n: string) => (n === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 0x9246 } : n === 'WEBGL_lose_context' ? { loseContext: () => {} } : null),
+    });
+    expect(webgl2Probe(() => ({ getContext: () => mk('ANGLE (NVIDIA, NVIDIA GeForce RTX 5080 Direct3D11 vs_5_0 ps_5_0)') as never }))).toEqual({ usable: true, software: false });
+    expect(webgl2Probe(() => ({ getContext: () => mk('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))') as never }))).toEqual({ usable: true, software: true });
+    expect(webgl2Probe(() => ({ getContext: () => mk('llvmpipe (LLVM 19.1.0, 256 bits)') as never }))).toEqual({ usable: true, software: true });
   });
 });

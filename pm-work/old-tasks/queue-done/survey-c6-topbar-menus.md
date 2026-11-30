@@ -11,25 +11,25 @@
 - 製品の作業(ビルド・実行)はこの runner の中だけで行う。読むだけの手順は、その旨を書く。
 - 製品に新しい環境変数・#ifdef・URL パラメータ・ビルド変数を足さない(この task では何も足さない)。
 - Python は使わない。ベンダー名、Cloudflare のアカウント ID・ホスト名・ETag(32 桁の 16 進)、絶対パスを書かない。パスは repo の中の相対パスで書く。
-- commit は環境の git の設定のまま行う(git config・--author・GIT_AUTHOR_*・git -c を使わない)。commit に Claude の行を付けない。ブランチを作らない。push はしない(判定の段が push する)。
+- commit は環境の git の設定のまま行う(git config・--author・GIT_AUTHOR_*・git -c を使わない)。commit に Claude の行を付けない。ブランチを作らない。push はしない(判定ステップが push する)。
 - .git/config、opencode.jsonc、.opencode を読まない。git の内部命令(update-index・hash-object・update-ref・commit-tree・write-tree・bundle・for-each-ref を含む)を使わない。force は使わない。
-- Secrets と Variables は読まない。wrangler と cf の CLI は使わない。R2 の鍵はこの実行には無い。
+- Secrets と Variables は読まない。wrangler と cf の CLI は使わない。R2 のキーはこの実行には無い。
 - sleep、timeout、nohup、disown、末尾の & は使わない。
 - 一時ファイルは repo の中の .tmp-* に置き、終わったら消す。リポジトリの外(/tmp を含む)に書かない。
 
 ## 目的と根拠
-台帳 L-033 の (6): 「Tempo、Song Position、Pattern Selector などトップバーのコンテキストメニューが機能していない」。queue/plan.md の C-6 を参照。コードの読みでは、トップバーの部品はページに無く、FL 本体の部品がエンジンの窓の中で描かれる。右クリックは、ページからエンジンの窓へ WM_CONTEXTMENU として届くが、メニューを出す TrackPopupMenu は何も表示せず閉じる(lift/runtime/fle_crash1_menu.c:600〜615)。この task は、実際に右クリックして、画面とログに何が起きるかを測る。
+指示一覧 L-033 の (6): 「Tempo、Song Position、Pattern Selector などトップバーのコンテキストメニューが機能していない」。queue/plan.md の C-6 を参照。コードの読みでは、トップバーの部品はページに無く、FL 本体の部品がエンジンのウィンドウの中で描かれる。右クリックは、ページからエンジンのウィンドウへ WM_CONTEXTMENU として届くが、メニューを出す TrackPopupMenu は何も表示せず閉じる(lift/runtime/fle_crash1_menu.c:600〜615)。この task は、実際に右クリックして、画面とログに何が起きるかを測る。
 
 ## 読む物(実在を確認済み)
 - app/index.html(23〜27 行: #toolbar の中身。Tab の送り、表示の情報、Stop の 3 つだけ)
 - app/src/input/pointer.ts(68 行: onContext は preventDefault だけ。104 行: contextmenu の登録)
-- lift/runtime/fle_input.c(973〜993 行: 右ボタンを離した時に WM_CONTEXTMENU を窓へ送る)
+- lift/runtime/fle_input.c(973〜993 行: 右ボタンを離した時に WM_CONTEXTMENU をウィンドウへ送る)
 - lift/runtime/fle_crash1_menu.c(600〜615 行: TrackPopupMenu は何も表示しない)と lift/runtime/fle_crash1_menu.h(5 行)
 - tools/boot-check/boot-bundle.mjs と tools/boot-check/cdp.mjs(起動と CDP の使い方)
 
 ## 先頭の注意(入力)
 - 入力は、このリポジトリのビルド物(engine と bundle)だけ。依頼者の個人のファイルは使わない。
-- 実測には engine の bundle が要る。ビルドの段が失敗したら、ここで止め、「実エンジン: 実行なし(ビルドの段: <段の名前>、終了コード <n>)」と報告する。
+- 実測には engine の bundle が要る。ビルドステップが失敗したら、ここで止め、「実エンジン: 実行なし(ビルドステップ: <段の名前>、終了コード <n>)」と報告する。
 
 ## やること
 1. 版と抽出物を確かめる。`grep '^EMSDK_VERSION=' ci/versions.env` の結果と、`find lift/out-app/host -type f | wc -l` の件数を書く。
@@ -50,7 +50,7 @@
   - `## 実測`: 手順 1・2・5・6 の結果(出力の行つき)。部品ごとに、右クリック後の画面の変化(同じ / 違う)、contextmenu が既定の動作を止めたか、ログの末尾の内容を表で書く。
   - `## コードの読み`: 手順 3 の結果と、読む物の要点(パスと行番号つき)。右クリックの経路(ページ → エンジン → TrackPopupMenu)を、順に書く。
   - `## 未確認`: 部品の位置が読めなかったもの、測れなかった項目と理由
-  - `## 次の手順の案`: C-6 の実装の案。TrackPopupMenu がメニューを描画の窓として出し、項目を選んだら WM_COMMAND を返す最初の段(TPM_RETURNCMD を含む)。推定と明記する。
+  - `## 次の手順の案`: C-6 の実装の案。TrackPopupMenu がメニューを描画のウィンドウとして出し、項目を選んだら WM_COMMAND を返す最初ステップ(TPM_RETURNCMD を含む)。推定と明記する。
 - commit する(push はしない)。
 - 最終の応答の 1 行目は「実エンジン: …」で始める。
 

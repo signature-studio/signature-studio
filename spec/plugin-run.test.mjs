@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // spec/plugin-run.test.mjs : tools/plugin-run/run.mjs (Issue #1371)。名前の解決(lift/plugins の効果とインストゥルメントのフォルダ、大文字・空白・ハイフンを区別しない)、
 // 存在しない名前と本体の行が無い名前で 1 で止まり、標準出力に何も出さないこと、読みの一致(分離 wasm の名前)、.flp の選び方を確かめる。(i) は Issue #1553。
-// (e) は Issue #1524: 場面 (c) の候補(名前の境界、ASCII の内部名も、根の順、小さい順、最大 5 本)、試行の止め方、1 本の判定(passes)、--scene の不明な値(64)。Chrome は使わない。
-// (f) は場面 (d) の flp(tools/plugin-run/flp.mjs): 書き戻しの往復、名前の差し替え(長さの欄と FLdt の長さ、状態の落とし方)。テンプレートの試験は build の出力(lift/out-app)が在るときだけ行う。
+// (e) は Issue #1524: 場面 (c) の候補(名前の境界、ASCII の内部名も、ルートの順、小さい順、最大 5 本)、試行の止め方、1 本の判定(passes)、--scene の不明な値(64)。Chrome は使わない。
+// (f) は場面 (d) の flp(tools/plugin-run/flp.mjs): 書き戻しの往復、名前の差し替え(長さの欄と FLdt の長さ、状態の落とし方)。テンプレートのテストは build の出力(lift/out-app)が在るときだけ行う。
 // 一時ディレクトリはリポジトリの中の .tmp-*(git の無視の対象)に作り、終わったら消す。終了コード 0 = 全部通った。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -74,7 +74,7 @@ ok('wasmReadRe: 基底つきの wasm の名前に一致する', re.test('effects
 ok('wasmReadRe: DLL の名前には一致しない', !re.test('effects.fruity-balance.fruity_balance_x64.c1d0000.dll'));
 ok('wasmReadRe: 別の本体には一致しない', !re.test('effects.fruity-filter.fruity_filter_x64.c580000.wasm'));
 
-// 8) .flp の選び方: UTF-16LE の名前を含む物。根の順(host-extra が先)。同じ根では最も小さい物
+// 8) .flp の選び方: UTF-16LE の名前を含む物。ルートの順(host-extra が先)。同じルートでは最も小さい物
 const tmp = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-plugin-run.'));
 try {
   const u16 = (s) => Buffer.from(s, 'utf16le');

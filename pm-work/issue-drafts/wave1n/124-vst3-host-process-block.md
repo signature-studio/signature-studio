@@ -13,11 +13,11 @@ project: signature-studio/3
 
 ## 目的
 
-課題 C-5 の基盤(2 段目)。#{{123}} で READY になった OTT の wasm に、1 ブロックの音声を流し、出力が非無音で NaN・Inf を含まないことを、道具 `tools/plugin-run/measure.mjs` で測る。fe-lift が「最小集合の外」と出した VEX 系の 87 行が、実行の経路に入るかを確かめ、入るなら扱う。
+課題 C-5 の基盤(2 段階目)。#{{123}} で READY になった OTT の wasm に、1 ブロックの音声を流し、出力が非無音で NaN・Inf を含まないことを、ツール `tools/plugin-run/measure.mjs` で測る。fe-lift が「最小集合の外」と出した VEX 系の 87 行が、実行の経路に入るかを確かめ、入るなら扱う。
 
 ## 前提
 
-#{{123}} が閉じている(受理された)こと。READY で止まった wasm と、`measure.mjs`(`instantiated` まで)が在る。この Issue では、その先の process の段と、音声の検査を足す。
+#{{123}} が閉じている(受理された)こと。READY で止まった wasm と、`measure.mjs`(`instantiated` まで)が在る。この Issue では、その先の process ステップと、音声の検査を足す。
 
 ## 前回までの試行で分かったこと
 
@@ -28,7 +28,7 @@ project: signature-studio/3
 
 ## やること
 
-1. process の段を入れる。`IAudioProcessor::process` を、ProcessData(入力と出力の AudioBusBuffers、IParameterChanges、IEventList)で呼ぶ。作り方は `lift/harness/vst3a/main_vst3a.c` の process の段に合わせる。入力は共有メモリの slot(`protocol.ts` の inL・inR)から読み、出力は slot(outL・outR)へ書く。`main_vst_ext.c` の mt1_ext_wait と mt1_ext_done の中で行う。
+1. process ステップを入れる。`IAudioProcessor::process` を、ProcessData(入力と出力の AudioBusBuffers、IParameterChanges、IEventList)で呼ぶ。作り方は `lift/harness/vst3a/main_vst3a.c` の process ステップに合わせる。入力は共有メモリの slot(`protocol.ts` の inL・inR)から読み、出力は slot(outL・outR)へ書く。`main_vst_ext.c` の mt1_ext_wait と mt1_ext_done の中で行う。
 2. 1 ブロック(4096 フレーム、44,100 Hz)を流す。入力は `app/src/plugins/test-signal.ts` の OttTestSignal(決定 0164 の信号)。出力を読み、`nonSilent`(0 でない値が 1 つ以上)を取る。NaN・Inf が 1 つでもあれば、`measure.mjs` は `error` に `non-finite output: <数>` と書く。
 3. VEX 系の扱い: 2 のブロックの trace(`trapped_vex` の数、実行された命令)で、VEX の経路に入るかを確かめる。入るなら、(a) その経路を SSE2 の経路にする(決定 0164 の方式)か、(b) `vex.rs` に足す(公開の仕様。x86-64 の命令の仕様 SDM の Vol. 2 の擬似コード)。どちらにしたかと理由を報告に書く。入らないなら、入らないことを trace の数字で書く。
 4. 参考値(報告に書くだけ。合否には使わない): 40 ブロック × 4096 フレームの out_hash を、`app/test/unit/plugins-ott.test.ts` の期待値 `8104f50e938ccf36` と比べる。一致すれば、決定 0164 の harness と同じ出力。
@@ -53,7 +53,7 @@ bash lift/harness/web/mt1/plugin-worker/build.sh ott "$PWD/lift/out-app/external
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 実測と推定を分ける。「達成」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。
-- 報告に書く: process の段の作り方、VEX 系の trace の数字(`trapped_vex` と、実行された VEX の命令の数)、扱った方式(a か b か、その理由)、measure の JSON の行(そのまま貼る)、変えたパス。
+- 報告に書く: process ステップの作り方、VEX 系の trace の数字(`trapped_vex` と、実行された VEX の命令の数)、扱った方式(a か b か、その理由)、measure の JSON の行(そのまま貼る)、変えたパス。
 
 ## 制約
 

@@ -4,7 +4,7 @@
 
 ## 事実(PM の確認)
 
-- run 46196478978(head b0b5c909、job `build`、step `lift/target/release/fe-build engine`)の link の段で、emscripten の acorn-optimizer(`unsignPointers --closure-friendly --export-es6`、入力 `/tmp/emscripten_temp_*/flengine6.js`)が、node の heap 約 4 GB を使い切って落ちた。`FATAL ERROR: Ineffective mark-compacts near heap limit`(Mark-Compact 4049 MB、220 秒)。`emcc: ... SIGABRT`、`fe-build: emcc: exit status: 1`。
+- run 46196478978(head b0b5c909、job `build`、step `lift/target/release/fe-build engine`)の link ステップで、emscripten の acorn-optimizer(`unsignPointers --closure-friendly --export-es6`、入力 `/tmp/emscripten_temp_*/flengine6.js`)が、node の heap 約 4 GB を使い切って落ちた。`FATAL ERROR: Ineffective mark-compacts near heap limit`(Mark-Compact 4049 MB、220 秒)。`emcc: ... SIGABRT`、`fe-build: emcc: exit status: 1`。
 - 直前の成功は run 46157834747(head 7c9790a1)。以後に main に入ったのは、第 2 波の内蔵プラグイン(#1437・#1438・#1439 ほか)。
 - `agent.yml` の `work` も `fe-build engine` を同じ形で走らせるので、今から始まる作業は同じ段で落ちる。
 
@@ -27,7 +27,7 @@ emscripten の版: 以下は `main` の tools を読んだもの。CI の emsdk 
 
 ## 根本原因の調べ方(この順に計測する)
 
-1. 入力の大きさ: 計測用に一時的な CI の環境変数(製品には入れない)`EMCC_DEBUG_SAVE=1` を `fe-build engine` の段に付け、中間の `flengine6.js` を artifact に残す(acorn-optimizer の失敗メッセージが、このための変数を案内している)。`wc -c`、`grep -c 'function _f_'`、stub の行数と合計バイト、`grep -c 'assert(typeof wasmExports'` を取る。
+1. 入力の大きさ: 計測用に一時的な CI の環境変数(製品には入れない)`EMCC_DEBUG_SAVE=1` を `fe-build engine` ステップに付け、中間の `flengine6.js` を artifact に残す(acorn-optimizer の失敗メッセージが、このための変数を案内している)。`wc -c`、`grep -c 'function _f_'`、stub の行数と合計バイト、`grep -c 'assert(typeof wasmExports'` を取る。
 2. 実際のピーク: 同じ入力に対して `node --max-old-space-size=…` と `/usr/bin/time -v` で最大常駐量を取り、入力のバイト数に対する倍率を出す。倍率が極端なら、terser 経路か入力の異常。
 3. 要因の分離: export 数(exports.rsp)を減らした版と、stub を除いた入力で、ピークがどう変わるかを見る。線形か段階かで、原因が変わる。
 4. 履歴: 成功の 7c9790a1 と失敗の b0b5c909 の間の main を二分して(e2e の build だけ回す)、入力かピークが跳ねた commit を探す。
@@ -41,7 +41,7 @@ emscripten の版: 以下は `main` の tools を読んだもの。CI の emsdk 
 
 ## この作業の結果(計測と内訳。製品は変えていない)
 
-計測の条件: この作業の runner(4 vCPU・15 GB)、emsdk 7.0.0(emcc が使う node は 24.19.0)。`NODE_OPTIONS=--max-old-space-size=12288` のまま、`EMCC_DEBUG=1` を付けた `fe-build engine` を 1 回(全体 59 分。link の段 284 秒、hybrid の段 1785 秒)。中間の `flengine6.js` は emcc が残した物を使い、計測の後に一時の物は消した。
+計測の条件: この作業の runner(4 vCPU・15 GB)、emsdk 7.0.0(emcc が使う node は 24.19.0)。`NODE_OPTIONS=--max-old-space-size=12288` のまま、`EMCC_DEBUG=1` を付けた `fe-build engine` を 1 回(全体 59 分。link ステップ 284 秒、hybrid ステップ 1785 秒)。中間の `flengine6.js` は emcc が残した物を使い、計測の後に一時の物は消した。
 
 flengine6-js-bytes: 65989256
 acorn-max-rss-mb: 7662
@@ -65,7 +65,7 @@ acorn-max-rss-mb: 7662
 | stub の本体(`) {`・`abort('missing function: …')`・`}`・`….stub = true;` の 4 行 × 412,513) | 1,650,052 | 31,734,468 | 48.1% |
 | stub の先頭行(`function _f_<hex>(...args`) | 412,513 | 12,567,130 | 19.0% |
 | `wasmImports` の `f_<hex>: _f_<hex>,` 行 | 412,513 | 11,521,331 | 17.5% |
-| 注釈(`/** @export */` の単独行を含む。`/**`・`*` で始まる行) | 412,686 | 7,842,078 | 11.9% |
+| コメント(`/** @export */` の単独行を含む。`/**`・`*` で始まる行) | 412,686 | 7,842,078 | 11.9% |
 | export の wrapper(`wasmExports[…]` を含む行) | 7,878 | 827,802 | 1.3% |
 | export の assert(`assert(typeof wasmExports…`) | 7,866 | 747,770 | 1.1% |
 | その他 | 10,408 | 716,731 | 1.1% |
@@ -79,19 +79,19 @@ acorn-max-rss-mb: 7662
 | 試した変更 | 結果 |
 | --- | --- |
 | link に `-Wl,--gc-sections` を足す | wasm が同一のバイト列で、import 数は 412,513 のまま。死んだコードからの参照ではなかった。効かない。 |
-| `glue.sed` を掛けた入力(stub と `f_` の行を除く。注釈の単独行 412,571 行は残る)を acorn に通す | 最大常駐量 550,936 KiB(1.5 秒)。stub が常駐量の大半を占めることの測定。 |
+| `glue.sed` を掛けた入力(stub と `f_` の行を除く。コメントの単独行 412,571 行は残る)を acorn に通す | 最大常駐量 550,936 KiB(1.5 秒)。stub が常駐量の大半を占めることの測定。 |
 | `--closure-friendly` を外す(unsignPointers の pass だけ。stub は残す) | 4,799,360 KiB(4,687 MiB)。-O0 では常に付くので、製品では外せない(下の候補 2)。 |
 | `NODE_OPTIONS=--max-old-space-size=4096` で acorn を走らせる | 終了コード 134(JavaScript heap out of memory)。2 分 43 秒。常駐 4,347,432 KiB。 |
 | 同じ link を 4096 の heap で走らせる(emcc の link の呼び出しを再現) | 終了コード 1。`FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory`。2 分 56 秒。常駐 4,355,116 KiB。 |
 
-目標の達成: **届かない**。4096 の heap では link が通らない(上の 2 行)。`fe-build engine` 全体の 4096 での実行は、1 時間掛かるので行っていない。ただし engine の他の段は node を使わない(この作業の log で、acorn の呼び出しは link の 2 回だけ)ので、link の結果が engine の結果になる。目標の 3 GB 以下には、現状の 7,662 MiB から約 60% の削減が要る。
+目標の達成: **届かない**。4096 の heap では link が通らない(上の 2 行)。`fe-build engine` 全体の 4096 での実行は、1 時間掛かるので行っていない。ただし engine の他ステップは node を使わない(この作業の log で、acorn の呼び出しは link の 2 回だけ)ので、link の結果が engine の結果になる。目標の 3 GB 以下には、現状の 7,662 MiB から約 60% の削減が要る。
 
 届かない理由: acorn の常駐量は入力の大きさにほぼ比例し(AST を 1 回の pass で作る)、入力の約 96% が C から hybrid への import の stub。その数は製品の設計(dispatch 表の作り方)から来る。emcc には、未定義の import の JS を出さない設定が無い(jsifier が import ごとに stub を出す。`WEAK_IMPORTS` でも出る)。だから link の設定の変更だけでは届かない。
 
 残った候補(効果の大きさ順。製品の生成物と起動の経路に関わるので、依頼者の判断が要る。この作業では直していない):
 
-1. (根本)dispatch 表の hybrid 側の entry を、link の import にしない(表の値を hybrid の段で埋める、など)。効果の上限は、stub を除いた入力の実測 550,936 KiB。fe-lift(gen-all)と hybrid の両方の変更になる。
-2. `--closure-friendly`: -O0 では必ず付く(link.py で、MINIFY_WHITESPACE が偽のとき MAYBE_CLOSURE_COMPILER が立つ)。外すには -O2 相当の minify が要る(製品の最適化の変更)。効果は unsignPointers の pass で 7,641 → 4,687 MiB(実測)。growableHeap の pass は未計測。
+1. (根本)dispatch 表の hybrid 側の entry を、link の import にしない(表の値を hybrid ステップで埋める、など)。効果の上限は、stub を除いた入力の実測 550,936 KiB。fe-lift(gen-all)と hybrid の両方の変更になる。
+2. `--closure-friendly`: -O0 では必ず付く(link.py で、MINIFY_WHITESPACE がモックのとき MAYBE_CLOSURE_COMPILER が立つ)。外すには -O2 相当の minify が要る(製品の最適化の変更)。効果は unsignPointers の pass で 7,641 → 4,687 MiB(実測)。growableHeap の pass は未計測。
 3. `MAXIMUM_MEMORY` を 2 GiB 以下にする: unsignPointers の pass は消えるが、growableHeap の pass は同じ入力で 7,662 MiB のまま。単独では最大常駐量は下がらない(実測)。heap の設計の変更なので、依頼者の判断。
 4. ASSERTIONS と export の削減: 関連する JS は約 2.4%。exports.rsp の 7,801 名は hybrid の c 側の参照で、減らすには hybrid の依存を変える。単独の効果は小さく、未計測。
 

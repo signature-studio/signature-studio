@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// spec/place-plugin-dlls.test.mjs : tools/place-plugin-dlls.mjs(作業の木に無い lift/plugins の DLL と Data を、内蔵のプラグインの取り出し(lift/out-app/host-extra/plugins)から複写する)を、一時の木で確かめる。
-// 一時の木はリポジトリの中の .tmp-spec-pd-*(git の無視の対象)に作り、終わったら消す。終了コード 0 = 全部通った。
+// spec/place-plugin-dlls.test.mjs : tools/place-plugin-dlls.mjs(作業ツリーに無い lift/plugins の DLL と Data を、内蔵のプラグインの取り出し(lift/out-app/host-extra/plugins)から複写する)を、一時ツリーで確かめる。
+// 一時ツリーはリポジトリの中の .tmp-spec-pd-*(git の無視の対象)に作り、終わったら消す。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -42,7 +42,7 @@ const BLUR_ROW = `${BLUR_GUEST}\t${BLUR_GUEST}\t5840b4347a0fdbc0dfe37d2fc372a2d1
 
 const tmp = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-pd-'));
 let seq = 0;
-// 一時の木。plugins: フォルダ名 → plugin.tsv の中身、data: フォルダ名 → data.tsv の中身、extra: host-extra/plugins の下の相対のパス → 中身(null なら host-extra/plugins を作らない)
+// 一時ツリー。plugins: フォルダ名 → plugin.tsv の中身、data: フォルダ名 → data.tsv の中身、extra: host-extra/plugins の下の相対のパス → 中身(null なら host-extra/plugins を作らない)
 function repo({ plugins = {}, data = {}, extra = null } = {}) {
   const r = path.join(tmp, `r${seq++}`);
   fs.mkdirSync(path.join(r, 'ci'), { recursive: true });
@@ -69,7 +69,7 @@ const run = (r) => {
 };
 
 try {
-  // (a) 無い置き先(取り出しの先と seed の先の 2 つ)へ、取り出しの木から複写する。JSON は 1 行
+  // (a) 無い置き先(取り出しの先と seed の先の 2 つ)へ、取り出しツリーから複写する。JSON は 1 行
   const a = repo({ plugins: { 'alpha-box': alphaTsv() }, extra: { [ALPHA_SRC]: ALPHA } });
   const ra = run(a);
   ok('DLL: 無い置き先(取り出しの先と seed の先)へ、取り出しの木から複写する。JSON は 1 行で placed 1',
@@ -110,12 +110,12 @@ try {
     [rd.code, rd.out, rd.err.split('\n').filter((l) => /missing/.test(l)).length],
     [1, OUT(0, 0, 1, 0), 1]);
 
-  // (e) 取り出しの木(host-extra/plugins)が無い作業(内蔵のプラグインの作業ではない): 置かず、missing に数えて exit 0
+  // (e) 取り出しツリー(host-extra/plugins)が無い作業(内蔵のプラグインの作業ではない): 置かず、missing に数えて exit 0
   const e = repo({ plugins: { 'alpha-box': alphaTsv() } });
   const re = run(e);
   ok('host-extra/plugins が無い作業: 置かず、missing に数えて exit 0', [re.code, re.out], [0, OUT(0, 0, 1, 0)]);
 
-  // (g) 接頭辞の外(Shared\)の DLL は、取り出しの木に無くても missing でなく skipped。exit 0
+  // (g) 接頭辞の外(Shared\)の DLL は、取り出しツリーに無くても missing でなく skipped。exit 0
   const g = repo({
     plugins: { reverb: `${HEADER}\nreverb_x64.dll\tShared\\Reverb_x64.dll\t補助\t${digest(ALPHA)}\t${ALPHA.length}\tnone\t\t-\n` },
     extra: { [ALPHA_SRC]: ALPHA },
@@ -124,7 +124,7 @@ try {
   ok('接頭辞の外の DLL(Shared\\): missing に数えず、skipped と標準エラーに出し、exit 0',
     [rg.code, rg.out, /skipped 1/.test(rg.err)], [0, OUT(0, 0, 0, 0), true]);
 
-  // (f1) Data: 行の綴り。取り出しの木は guest のまま(空白あり)、置き先は plugins/ の下で空白を _ にする。installer の実物の行を使う
+  // (f1) Data: 行の綴り。取り出しツリーは guest のまま(空白あり)、置き先は plugins/ の下で空白を _ にする。installer の実物の行を使う
   const f = repo({
     plugins: { edison: `${HEADER}\neffects.edison.edison_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\Edison_x64.dll\t本体\t${digest(ALPHA)}\t${ALPHA.length}\tnone\t\t-\n` },
     data: { edison: `${DATA_HEADER}\n${BLUR_ROW}` },
@@ -132,7 +132,7 @@ try {
   const rf = mod ? mod.rowsOf(f).filter((r) => r.guest === BLUR_GUEST) : [];
   ok('Data: 行の guest(空白のまま)と、置き先(plugins/ の下で空白を _)', rf.map((r) => [r.guest, r.targets]), [[BLUR_GUEST, [BLUR_HOST]]]);
 
-  // (f2) Data の源は取り出しの木の空白の綴りで探す。中身が違えば mismatch(源は在る。missing ではない)
+  // (f2) Data の源は取り出しツリーの空白の綴りで探す。中身が違えば mismatch(源は在る。missing ではない)
   const f2 = repo({
     plugins: { edison: `${HEADER}\neffects.edison.edison_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\Edison_x64.dll\t本体\t${digest(ALPHA)}\t${ALPHA.length}\tnone\t\t-\n` },
     data: { edison: `${DATA_HEADER}\n${BLUR_ROW}` },
@@ -181,7 +181,7 @@ try {
   const ri = run(i);
   ok('lift/plugins が無ければ、0 件で exit 0', [ri.code, ri.out], [0, OUT(0, 0, 0, 0)]);
 
-  // (k) guest に . や .. の段があれば、源を探さず exit 1(木の外へ出ない)
+  // (k) guest に . や .. ステップがあれば、源を探さず exit 1(ツリーの外へ出ない)
   const k = repo({ plugins: { 'alpha-box': `${HEADER}\n${ALPHA_KEY}\tPlugins\\Fruity\\Effects\\..\\Alpha.dll\t本体\t${digest(ALPHA)}\t${ALPHA.length}\tnone\t\t-\n` }, extra: { [ALPHA_SRC]: ALPHA } });
   const rk = run(k);
   ok('guest に .. の段があれば、exit 1(木の外へ出ない)', [rk.code, /unsafe/.test(rk.err)], [1, true]);

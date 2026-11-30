@@ -4,7 +4,7 @@
 
 ## 測定の条件
 
-- 道具: `tools/missing-paths/measure.mjs`。起動は `tools/boot-check/boot-bundle.mjs` の `bootBundle`(受け入れと同じ起動)。engine-idle の後にログを読む。
+- ツール: `tools/missing-paths/measure.mjs`。起動は `tools/boot-check/boot-bundle.mjs` の `bootBundle`(受け入れと同じ起動)。engine-idle の後にログを読む。
 - 記録: `lift/runtime/fle_vfs.c` の `fle_vfs_note_missing`(VFS の 20 箇所)と `lift/runtime/fle_load.c` の `not_found`(LoadLibrary の 7 箇所)。1 回の失敗で 1 行、engine のログ(stderr)に出る。
 - 行の形: `missing-path: <API> <code> "<path>"`。code は 2(ERROR_FILE_NOT_FOUND)・3(ERROR_PATH_NOT_FOUND)・126(ERROR_MOD_NOT_FOUND)。path は guest が渡した文字列(印字できない文字と引用符は `\uXXXX`)。
 - runner の値(この機械とは別枠): nproc 4、受け入れの開始時の loadavg 0.39 0.27 0.20。
@@ -58,9 +58,9 @@ seed 表(`lift/harness/seeds/vfs-seed-idle1.tsv`)との照合。seed 表に無�
 - デモ: `Data\Demo projects\Demo songs\`(code 2、2 行)。seed 表に無い。
 - 本体: `FLEngine_x64.dll`(code 2、5 行)と `FL64.exe`(GetFileAttributesExW 2)。どちらも seed 表に無い。lift された本体のイメージが volume の外に有るかは、この測定では確かめていない。
 
-## 未確認: 要求の時点で seed 済みの木が見えていない箇所がある
+## 未確認: 要求の時点で seed 済みのツリーが見えていない箇所がある
 
-この測定の欠落には、seed 表の木の中にある物が含まれます。例: `Artwork\Skins\Default` は seed 表に 3 ファイルあるのに、要求の時点で「無い」と返りました。確認のため、同じ道具で 1 回だけ起動し、ログの順序を見ました(一時ファイルで実行し、削除しました。行番号はその起動のもの)。
+この測定の欠落には、seed 表のツリーの中にある物が含まれます。例: `Artwork\Skins\Default` は seed 表に 3 ファイルあるのに、要求の時点で「無い」と返りました。確認のため、同じツールで 1 回だけ起動し、ログの順序を見ました(一時ファイルで実行し、削除しました。行番号はその起動のもの)。
 
 - 行 44〜46: `vfs seed: C:\Program Files\Image-Line\FL Studio 21\Artwork\Skins\Default\...`(seed 済み)
 - 行 268: `vfs seed: done, 246 files, 51 directories created`
@@ -68,7 +68,7 @@ seed 表(`lift/harness/seeds/vfs-seed-idle1.tsv`)との照合。seed 表に無�
 - 行 300: `missing-path: GetFileAttributesW 2 "C:\Program Files\Image-Line"`。code 2 は最後の要素だけが無いことなので、この時点で `C:\Program Files` は有る。つまり、行 299 と 300 の間に `C:\Program Files` が作られたことになる(推定)。
 - 行 336: `missing-path: GetFileAttributesW 2 "C:\Program Files\Image-Line\FL Studio 21\Artwork\Skins\Default"`
 
-読み: 要求の時点の volume は、seed の後の状態と一致していない可能性がある。原因は未確認です。確かめるべきことは次のとおり。(a) seed の後、engine-idle までに、木を消す・作り直す処理が走るか。(b) 要求が見る volume が、seed を置いた物と同じか。(c) survey-c3-fl-resources.md の表題 `in ?trial mode?` と関係するか。
+読み: 要求の時点の volume は、seed の後の状態と一致していない可能性がある。原因は未確認です。確かめるべきことは次のとおり。(a) seed の後、engine-idle までに、ツリーを消す・作り直す処理が走るか。(b) 要求が見る volume が、seed を置いた物と同じか。(c) survey-c3-fl-resources.md の表題 `in ?trial mode?` と関係するか。
 
 この未確認が解けるまで、上の一覧は「要求の時点で volume に無かったパス」として扱います。「FL Studio に必要な物が無い」とは言いません。
 

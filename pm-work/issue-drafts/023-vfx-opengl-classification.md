@@ -52,7 +52,7 @@ node -e 'const fs=require("fs");const inv=fs.readFileSync("inputs/fl-installer-f
 
 - 製品に新しい環境変数・#ifdef・URL パラメータ・ビルド変数を足さない。
 - ベンダー名と Cloudflare の識別子を書かない。
-- Python を製品に使わない。判定は既存の道具か JavaScript で行う。
+- Python を製品に使わない。判定は既存のツールか JavaScript で行う。
 - sleep・timeout・nohup・末尾の `&` は使わない。一時ファイルは `.tmp-*` に置き、終わったら消す。
 
 ## 他のタスクとの関係

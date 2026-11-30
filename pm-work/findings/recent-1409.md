@@ -9,7 +9,7 @@ runner の値(この機械とは別枠。nproc 4、loadavg 1.5〜1.7)。実測�
 - 判定: **受理**(受け入れの (c) の経路)。`positiveControl.fileInVfs` が true、`closeSequence` が配列、`recentCause` が空でない文字列。`recentKept` は false、`recentInSession` は null で、(a)・(b) には当たらない。
 - 目標 1(再読込の後、Recent に開いた曲が出る): **未達**。
 - 目標 2(FL が Recent を書く先の特定): **未確認**。書き側は、開く・保存・Save As・新規・閉じる要求のどれでも、Recent・MRU・`Recent files.scr` への書きを観測しなかった。
-- 保持(journal への載せ): **作らなかった**。書き先が特定できず、Welcome の窓に `TRecentFilesModule` が出る条件も分からないため(受け入れの判定の基準どおり)。
+- 保持(journal への載せ): **作らなかった**。書き先が特定できず、Welcome のウィンドウに `TRecentFilesModule` が出る条件も分からないため(受け入れの判定の基準どおり)。
 - 製品の変更は trace の行だけ(動作は変えない。既定では出ない。window-api trace が有効な時だけ出る)。
 
 ## 1. 陽性の対照(曲のファイルつき。実測)
@@ -36,51 +36,51 @@ runner の値(この機械とは別枠。nproc 4、loadavg 1.5〜1.7)。実測�
 
 閉じる要求(`exitRequest`)から engine の停止まで 252 ms。その区間の 72 行のうち、閉じる に関わる行:
 
-- `wndproc: in DefWindowProcW … lid=14 cls="TFruityLoopsMainForm" … WM_CLOSE` → **閉じる要求の WM_CLOSE は FL のメインの窓に届く**。
+- `wndproc: in DefWindowProcW … lid=14 cls="TFruityLoopsMainForm" … WM_CLOSE` → **閉じる要求の WM_CLOSE は FL のメインウィンドウに届く**。
 - その中で `wndproc: in SendMessageW … cls="TApplication" msg=0xb03f`(応答 0)、`window-api: GetFocus` ×6、`window-api: PostQuitMessage code=0`。
-- `DestroyWindow` は 0 件(窓は破棄されない)。`RegSetValueExW` 0 件。`vfs-kept` 0 件。書き 0。
+- `DestroyWindow` は 0 件(ウィンドウは破棄されない)。`RegSetValueExW` 0 件。`vfs-kept` 0 件。書き 0。
 - 停止の行(harness の `fruity:`): `CreateFruityInstance RETURNED (eax=0)`、`FL64.exe would now call instance->vtable[0](instance) … NOT done in stage 1: recorded only`、`the process ended: visible top-level windows 2 before, 0 after`。
 
-推定(未確認): 閉じる要求は FL のメインの窓の WM_CLOSE まで届き、FL は終了として PostQuitMessage を出す。しかし、この engine の stage 1 は、その後の FL64 の手続き(`instance->vtable[0]` の呼び出しと、その後)を走らせない(記録のみ)。Recent の書き先が、その後の手続きに在るなら、ここでは観測されない。
+推定(未確認): 閉じる要求は FL のメインウィンドウの WM_CLOSE まで届き、FL は終了として PostQuitMessage を出す。しかし、この engine の stage 1 は、その後の FL64 の手続き(`instance->vtable[0]` の呼び出しと、その後)を走らせない(記録のみ)。Recent の書き先が、その後の手続きに在るなら、ここでは観測されない。
 
 ## 4. 書き側(操作ごと。`recentOps`)
 
 | 操作 | 観測 | Recent・MRU・.scr への書き |
 |---|---|---|
 | 開く(Ctrl+O) | 曲の読み(vfs-open)、`SHAddToRecentDocs flags=3 path=…`(Windows の呼び出し。FL の一覧ではない) | なし |
-| 保存(Ctrl+S) | `.flp~`・Backup・`LastSavedBackup`・`.flp` の書き。「Buy FL Studio」の窓(試用版)が出て、閉じた後に書かれる | なし |
-| Save As(Ctrl+Alt+S) | 書き 8 件(保存と同じ。「Buy FL Studio」の窓) | なし |
+| 保存(Ctrl+S) | `.flp~`・Backup・`LastSavedBackup`・`.flp` の書き。「Buy FL Studio」のウィンドウ(試用版)が出て、閉じた後に書かれる | なし |
+| Save As(Ctrl+Alt+S) | 書き 8 件(保存と同じ。「Buy FL Studio」のウィンドウ) | なし |
 | 新規(Ctrl+N) | engine の行 4 件、題名が変わらない(効いたかは未確認) | なし |
 | 閉じる要求 | 72 行、書き 0、252 ms で停止 | なし |
 
 ## 5. Browser の木(描かれない理由の確認)
 
-- 6 つのタブの木の画素は 1 種類(`tabs respond: false`)。Browser の窓は `TEdgeBrowser`(可視)で、WebView2 の面(#1355)。
+- 6 つのタブのツリーの画素は 1 種類(`tabs respond: false`)。Browser ウィンドウは `TEdgeBrowser`(可視)で、WebView2 の面(#1355)。
 - WebView2 の呼び出しは 62 件。曲の名前を含む呼び出しは 0。Browser の tabconfig は無い(上の 2)。
-- 推定(未確認): Browser の一覧は WebView2 の面で描かれるため、この engine では木が出ない。#1483・#1484 の範囲。
+- 推定(未確認): Browser の一覧は WebView2 の面で描かれるため、この engine ではツリーが出ない。#1483・#1484 の範囲。
 
-## 6. 判定の道具(`tools/persist/measure.mjs`)
+## 6. 判定ツール(`tools/persist/measure.mjs`)
 
 - `positiveControl`: `fileInVfs`(3 形すべてで曲を復元)・`moduleShown`・`variants[]`(形ごとの `fileInVfs`・`present`・`projectLines`・`regLines`)。
-- files 段: `closeSequence`(閉じる要求の区間の、窓・書き・停止の行)・`closeLines`(その区間の全行。200 行まで)・`recentCause`(区間の全行から計数して作る 1 行の要約)。
+- files 段: `closeSequence`(閉じる要求の区間の、ウィンドウ・書き・停止の行)・`closeLines`(その区間の全行。200 行まで)・`recentCause`(区間の全行から計数して作る 1 行の要約)。
 - `recentKept`: 再読込の後に `TRecentFilesModule` があり、キャプションが 1 つ以上ある時だけ true(曲の名前では判定しない)。
 
 ## 7. 製品の変更(trace の行だけ。動作は変えない)
 
-- `lift/runtime/fle_win.c`: 窓のメッセージの名前に WM_DESTROY・WM_CLOSE・WM_NCDESTROY を足す(trace の時だけ)。`DestroyWindow`・`PostQuitMessage` の trace 行。
+- `lift/runtime/fle_win.c`: ウィンドウのメッセージの名前に WM_DESTROY・WM_CLOSE・WM_NCDESTROY を足す(trace の時だけ)。`DestroyWindow`・`PostQuitMessage` の trace 行。
 - `lift/runtime/fle_vfs.c`(`vfs-read`・`vfs-attr`)、`fle_reg.c`(`RegOpenKeyExW`・`RegEnumValueW`)、`fle_appfile.c`・`fle_filedlg.c`(`SHAddToRecentDocs`・`SHGetKnownFolderPath`)(前回から。trace の行だけ)。
 
 ## 次の Issue にすべき点
 
-1. **`TRecentFilesModule` を出す条件**: 曲の復元と、MRU・.scr の一覧を入れても出ない(上の 1)。Welcome の窓を作る経路で、このモジュールを作る条件を見る(VCL の生成の trace と、FL64 側の条件)。
+1. **`TRecentFilesModule` を出す条件**: 曲の復元と、MRU・.scr の一覧を入れても出ない(上の 1)。Welcome のウィンドウを作る経路で、このモジュールを作る条件を見る(VCL の生成の trace と、FL64 側の条件)。
 2. **終了の後の FL64 の手続き**: 閉じる要求は WM_CLOSE → PostQuitMessage まで届く(上の 3)。`instance->vtable[0]` の呼び出しと、その後の手続きは、stage 1 の harness では走らせていない(記録のみ)。5 回目(下の 9)で、trace の時だけ呼ぶ probe を試したが、呼び出しは待ちに入って戻らず、positive control を壊したので取り消した。待ちの場所を特定してから、閉じた後の書きを見る。
 3. **Browser の木**: WebView2 の面が描かれない理由(#1483・#1484 の範囲)。
 
 ## 8. 受け入れ(4 回目。最後の版で、受け入れのコマンドを全部通した: 18:12〜18:56 UTC)
 
 - 起動(boot-bundle): `state` engine-idle、`error` null、`standIn` false、`elapsedMs` 8,150。
-- 言語の段: 選ばれた言語は zh(無作為)。`error` null、`elapsedMs` 7,921(12,500 以下)、`preBootBytes` 313,187,106(314,368,711 以下)、`registryKept` true。再読込の後は `compare-string` で停止(CompareStringW が未モデル。#1395 の範囲。error ではない)。
-- ファイルの段: `error` null、`recentKept` false、`recentInSession` null、`bytes` 713,404(104,857,600 以下)、`positiveControl.fileInVfs` true、`closeSequence` 配列(3 行)、`recentCause` あり → (c) の経路で受理。
+- 言語ステップ: 選ばれた言語は zh(無作為)。`error` null、`elapsedMs` 7,921(12,500 以下)、`preBootBytes` 313,187,106(314,368,711 以下)、`registryKept` true。再読込の後は `compare-string` で停止(CompareStringW が未モデル。#1395 の範囲。error ではない)。
+- ファイルステップ: `error` null、`recentKept` false、`recentInSession` null、`bytes` 713,404(104,857,600 以下)、`positiveControl.fileInVfs` true、`closeSequence` 配列(3 行)、`recentCause` あり → (c) の経路で受理。
 - 流れ A〜D(`tools/smoke/welcome-flow.mjs`): 4 つとも `error` null、engine-idle、`opened` true、B と D は `welcomeClosed` true。
 - `npm test --prefix app`: Test Files 74 passed(1 skipped)、Tests 1,455 passed(10 skipped)。
 
@@ -93,8 +93,8 @@ runner の値(この機械とは別枠。nproc 4、loadavg 1.5〜1.7)。実測�
 受け入れの出力(抜粋):
 
 - 起動: `BOOT {"state":"engine-idle","error":null,"standIn":false,"elapsedMs":9232}`
-- 言語の段: 選ばれた言語は ja。`error` null、`elapsedMs` 9,131(12,500 以下)、`preBootBytes` 313,272,621(314,368,711 以下)、`registryKept` true。
-- ファイルの段: `error` null、`recentKept` false、`recentInSession` null、`bytes` 714,049。`positiveControl.fileInVfs` true(3 形すべて)、`closeSequence` は配列(3 行)、`recentCause` = `close: WM_CLOSE reached a window 1 time(s); DestroyWindow 0; PostQuitMessage 1; registry writes 0; file writes 0; shell calls 0; the engine exited after 253 ms (72 lines)`。受け入れの (c) の経路で受理。
+- 言語ステップ: 選ばれた言語は ja。`error` null、`elapsedMs` 9,131(12,500 以下)、`preBootBytes` 313,272,621(314,368,711 以下)、`registryKept` true。
+- ファイルステップ: `error` null、`recentKept` false、`recentInSession` null、`bytes` 714,049。`positiveControl.fileInVfs` true(3 形すべて)、`closeSequence` は配列(3 行)、`recentCause` = `close: WM_CLOSE reached a window 1 time(s); DestroyWindow 0; PostQuitMessage 1; registry writes 0; file writes 0; shell calls 0; the engine exited after 253 ms (72 lines)`。受け入れの (c) の経路で受理。
 - 流れ A〜D: 4 つとも `error` null、`state` engine-idle、`opened` true、B と D は `welcomeClosed` true。
 - `npm test --prefix app`: Test Files 74 passed(1 skipped)、Tests 1,455 passed(10 skipped)。
 

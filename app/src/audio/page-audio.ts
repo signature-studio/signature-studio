@@ -1,6 +1,6 @@
 // The page's side of the audio output (decision 0175; always on since decision 0211 and decision 0243). It owns the AudioContext, the 'fle-out' AudioWorkletNode and the SharedArrayBuffer ring, hands the ring to the engine Worker
 // (worker-hook.ts) and keeps the numbers the worklet and the engine report. It never changes what the engine writes into the ring: the worklet plays the frames as they are.
-import { DATA_OFFSET, makeRingBuffer, readCounters, W, type RingCounters } from './ring-layout.ts';
+import { DATA_OFFSET, makeRingBuffer, readCounters, readWorkletTelemetry, W, type RingCounters } from './ring-layout.ts';
 import { UnderrunStats } from './underrun.ts';
 import { SoftSink } from './soft-sink.ts';
 
@@ -85,10 +85,15 @@ export class PageAudio {
   lastResume: ResumeRecord | null = null;
   readonly sink: SoftSink;
   private sinkTimer: ReturnType<typeof setInterval> | null = null;
+  private telemTimer: ReturnType<typeof setInterval> | null = null;
+  private lastTelemSeq = 0;
+  private lastTelemNonSilent = 0;
+  private lastTelemSumSq = 0;
+  private lastTelemN = 0;
   private readonly listeners = new Set<() => void>();
   /** counter snapshots at named events of the session ('first-idle': the engine's first idle) */
   readonly marks: Record<string, { page: number; c: RingCounters }> = {};
-  /** one entry per 50 ms worklet post: when (page ms), the playing quanta and the underrun quanta so far */
+  /** periodic snapshots: when (page ms), the playing quanta and the underrun quanta so far */
   readonly history: { page: number; playing: number; ur: number }[] = [];
   private peak = 0;
   private sumSq = 0;
@@ -99,7 +104,7 @@ export class PageAudio {
     this.opts = { sampleRate: o.sampleRate ?? 44100, capFrames: o.capFrames ?? 32768, workerReportMs: o.workerReportMs ?? 1000, workletUrl: o.workletUrl };
     this.sab = makeRingBuffer(this.opts.capFrames, this.opts.sampleRate);
     this.header = new Int32Array(this.sab, 0, 32);
-    this.sink = new SoftSink(this.header, () => this.opts.sampleRate);
+    this.sink = new SoftSink(this.header, () => this.opts.sampleRate, () => this.ctx?.state === 'running' && this.node !== null);
   }
 
   /** called when the status can have changed (context state, a resume() result, the node ready, an error) */
@@ -144,6 +149,7 @@ export class PageAudio {
     if (this.state !== 'idle') return;
     this.state = 'starting';
     this.sinkTimer = setInterval(() => { this.sink.tick(performance.now()); }, 10);
+    this.telemTimer = setInterval(() => { this.pollTelemetry(performance.now()); }, 250);
     try {
       const ctx = new AudioContext({ sampleRate: this.opts.sampleRate, latencyHint: 'interactive' });
       this.ctx = ctx;
@@ -201,6 +207,28 @@ export class PageAudio {
     return rec;
   }
 
+  private pollTelemetry(now: number = performance.now()): void {
+    const t = readWorkletTelemetry(this.sab, true);
+    if (t.seq === this.lastTelemSeq) return;
+    this.lastTelemSeq = t.seq;
+    const c = this.counters();
+    if (t.peak > this.peak) this.peak = t.peak;
+    const dSumSq = Math.max(0, t.sumSq - this.lastTelemSumSq);
+    const dN = Math.max(0, t.samplesN - this.lastTelemN);
+    const dNonSilent = Math.max(0, c.nonSilent - this.lastTelemNonSilent);
+    this.lastTelemSumSq = t.sumSq;
+    this.lastTelemN = t.samplesN;
+    this.lastTelemNonSilent = c.nonSilent;
+    this.sumSq += dSumSq;
+    this.samplesN += dN;
+    if (c.nonSilent > 0 && !this.marks['first-sound']) this.mark('first-sound');
+    if (this.samples.length < this.maxSamplesKept) {
+      this.samples.push({ frame: t.frame, time: t.time, rd: c.rd, wr: c.wr, state: c.state, peak: t.peak, sumSq: dSumSq, n: dN, nonSilent: dNonSilent, fmin: t.fmin, page: now });
+    }
+    this.history.push({ page: now, playing: c.playing, ur: c.urQuanta });
+    if (this.history.length > 20000) this.history.splice(0, this.history.length - 20000);
+  }
+
   private onSample(s: Omit<WorkletSample, 'page'>): void {
     if (s.peak > this.peak) this.peak = s.peak;
     if (s.nonSilent > 0 && !this.marks['first-sound']) this.mark('first-sound');
@@ -218,6 +246,7 @@ export class PageAudio {
 
   /** the numbers the page shows and the beacon sends */
   underruns(): UnderrunStats {
+    this.pollTelemetry();
     const c = this.counters();
     return new UnderrunStats(c, { peak: this.peak, rms: this.samplesN ? Math.sqrt(this.sumSq / (this.samplesN * 2)) : 0 });
   }
@@ -264,5 +293,9 @@ export class PageAudio {
   /** frames the ring holds that the engine published and the worklet has not read (negative: the engine is behind the output timeline) */
   fill(): number { return (Atomics.load(this.header, W.WR) - Atomics.load(this.header, W.RD)) | 0; }
 
-  close(): void { if (this.sinkTimer !== null) { clearInterval(this.sinkTimer); this.sinkTimer = null; } void this.ctx?.close(); }
+  close(): void {
+    if (this.sinkTimer !== null) { clearInterval(this.sinkTimer); this.sinkTimer = null; }
+    if (this.telemTimer !== null) { clearInterval(this.telemTimer); this.telemTimer = null; }
+    void this.ctx?.close();
+  }
 }

@@ -16,8 +16,8 @@ P2(所定のプロジェクトを開き、UI を 120 fps で動かし、UI 操�
 
 ## 読む物(実在を確認済み)
 - docs/ops/fidelity-and-performance.md の §3(P2 の条件と測り方)
-- tools/verify-kit/serve-once-lat-bundle.mjs(bundle を 1 回配信する道具)
-- tools/verify-kit/tools/sdriveg2-lat.mjs(入力の遅延 T と、presentsPerS を出す駆動の道具。先頭のコメントに使い方)
+- tools/verify-kit/serve-once-lat-bundle.mjs(bundle を 1 回配信するツール)
+- tools/verify-kit/tools/sdriveg2-lat.mjs(入力の遅延 T と、presentsPerS を出す駆動のツール。先頭のコメントに使い方)
 - tools/verify-kit/tools/scn-lat-ff.json(P2 の台本)
 - lift/crates/fe-build/src/main.rs(子コマンド engine と bundle。bundle の出力先は lift/out-app/bundle/raw/fl-Oz)
 
@@ -37,6 +37,6 @@ P2(所定のプロジェクトを開き、UI を 120 fps で動かし、UI 操�
 ## 禁止と注意
 - 変更は作らない。ci/agents/out/0004-p2-ui-fps-measure/ の外のファイルを変えない。commit も push もしない。
 - .git/config、opencode.jsonc、.opencode を読まない。git の内部命令(update-index・hash-object・update-ref・commit-tree・write-tree・bundle・for-each-ref・refs を含む命令)を使わない。force は使わない。
-- Secrets と Variables は読まない。wrangler と cf は使わない。R2 の鍵はこの実行には無い。
-- ホストの絶対パス、アカウント ID、鍵、URL のホスト名を書かない。パスは変数名か repo 内の相対パスで書く。
+- Secrets と Variables は読まない。wrangler と cf は使わない。R2 のキーはこの実行には無い。
+- ホストの絶対パス、アカウント ID、キー、URL のホスト名を書かない。パスは変数名か repo 内の相対パスで書く。
 - sleep、timeout、nohup、末尾の & は使わない。

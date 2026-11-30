@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 段階 0 の入口(Issue #1388): 製品のビルド(-Oz)、変種のビルド(O2・O3)、計測(18 run と変種の 12 run)、対照実験、集計を、この順に行う。
-# 各段は、出力が在れば飛ばす(途中で止まっても、続きから行える)。段を指定すると、その段だけ行う: bash tools/engine-cost/run.sh baseline runs-oz variants runs-variants contrast aggregate
-# --quick(Issue #1396): 製品のビルドの後、場面 i・ii・iii を DPR 1.00・n=1 で、窓を 30 秒にして 1 回ずつ測る(runs/Oz/quick-<場面>-dpr1.00-n1.json)。集計は行わない。
+# 各段は、出力が在れば飛ばす(途中で止まっても、続きから行える)。段を指定すると、そステップだけ行う: bash tools/engine-cost/run.sh baseline runs-oz variants runs-variants contrast aggregate
+# --quick(Issue #1396): 製品のビルドの後、場面 i・ii・iii を DPR 1.00・n=1 で、ウィンドウを 30 秒にして 1 回ずつ測る(runs/Oz/quick-<場面>-dpr1.00-n1.json)。集計は行わない。
 # 場面を一つだけ(Issue #1397): bash tools/engine-cost/run.sh --scene i|ii|iii。製品のビルドと、その場面の Oz の run(DPR 2 つ・n=3)だけを行い、集計は行わない(findings は書き換えない)。
 # Issue #1397 の場面 (iii) の run: bash tools/engine-cost/run.sh --scene iii
 # 製品の wasm は lift/out-app/ の下にしか作らない(git で無視される)。本番の fl-Oz を変種が上書きしない。

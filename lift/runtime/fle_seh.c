@@ -21,6 +21,10 @@
 
 size_t trace_depth(void) __attribute__((weak));
 void trace_set_depth(size_t d) __attribute__((weak));
+int fle_callback_unwind_frame(uint64_t call_sp, uint64_t *outer_sp, uint64_t keep_g[8], unsigned char keep_x[160]) __attribute__((weak));
+void fle_callback_unwind_to(unsigned new_depth) __attribute__((weak));
+
+void *fle_xmm_native_ptr(void) { return &X[0]; }
 
 /* ---- constants (winnt.h values; the pages name them without numbers except where noted in the decision: S-seh-flag-values) ---- */
 #define EXC_NONCONTINUABLE 0x01u
@@ -288,6 +292,32 @@ static uint64_t guest_stack_base(void)
     return base;
 }
 
+static void guest_stack_bounds(uint64_t cur_sp, uint64_t entry_sp, uint64_t *lo_out, uint64_t *hi_out)
+{
+    const uint8_t *cur = NULL, *teb;
+    uint64_t base = 0, limit = 0;
+
+    if (&fle_teb_cur != NULL) cur = fle_teb_cur;
+    teb = cur ? cur : fle_teb;
+    if (teb) {
+        memcpy(&base, teb + 0x8, sizeof base);
+        memcpy(&limit, teb + 0x10, sizeof limit);
+    }
+    *lo_out = (limit != 0 && limit <= cur_sp) ? limit : cur_sp;
+    *hi_out = (base > entry_sp + 8u) ? base : (entry_sp + 8u);
+}
+
+static int stack_readable(uint64_t a, uint64_t n, uint64_t stk_lo, uint64_t stk_hi)
+{
+    if (a < 0x10000u || a + n < a) return 0;
+    if (a < stk_lo || a + n > stk_hi) return 0;
+    if (fle_guest_readable != NULL) {
+        if (!fle_guest_readable(a)) return 0;
+        if (n > 8u && !fle_guest_readable(a + n - 8u)) return 0;
+    }
+    return 1;
+}
+
 /* Appends the record of the search to b (its text is used bytes long). The stop line keeps 400 bytes (engine.exit.stop.lastFle), so the order is the order of what matters:
  * where the search ended (`ended`: the return address 0 after the last frame, read from the slot of that frame), the last frames (the chain's end, the root of the stack), the
  * classes of the first two arguments (the object of a Delphi exception is the second), and the first frames (TRAIL_HEAD). A frame is ControlPc:r<UNWIND flags> or ControlPc:- (no RUNTIME_FUNCTION). */
@@ -307,7 +337,7 @@ static size_t record_append(char *b, size_t cap, size_t used, int ended)
         for (i = k0; i < trail_n; i++) used = trail_put(b, cap, used, &trail_tail[i % TRAIL_TAIL], i > k0);
         used = rec_put(b, cap, used, "]");
     }
-    for (i = 0; i < 2 && i < trail_nargs; i++) {
+    for (i = 0; i < 2 && i < trail_nargs && trail_args != 0; i++) {
         char cls[120];
 
         if (class_of(ld64(trail_args + 8ull * i), cls, sizeof cls)) used = rec_put(b, cap, used, "; arg%u class %s", i, cls);
@@ -361,7 +391,7 @@ static struct {
 
 static void landed_record(uint32_t code, uint32_t flags, uint64_t land_ip)
 {
-    uint64_t obj = trail_nargs >= 2 ? ld64(trail_args + 8) : 0;
+    uint64_t obj = (code != 0xC0000005u && trail_nargs >= 2 && trail_args != 0) ? ld64(trail_args + 8) : 0;
     unsigned i;
 
     landed.count++;
@@ -389,25 +419,6 @@ static size_t landed_append(char *b, size_t cap, size_t used)
     return rec_put(b, cap, used, "%s]", landed.frames > LANDED_TRAIL ? " ..." : "");
 }
 
-/* #1386 (the stop record, fle_realmod.c calls it when it is linked): the last exception that a landing took, with its class and message, before the stack words; and, when a
- * dispatch is in progress, the frames that its search has visited (record_append). Prints nothing for a part that has not happened. */
-void fle_seh_stop_landed(void)
-{
-    char b[480];
-    size_t used;
-
-    if (landed.count != 0) {
-        used = landed_append(b, sizeof b, 0);
-        b[used < sizeof b ? used : sizeof b - 1] = 0;
-        fprintf(stderr, "fle: stop record: %s\n", b + (b[0] == ';' ? 2 : 0));
-    }
-    if (fle_seh_cur != NULL && trail_n > 0) {
-        used = record_append(b, sizeof b, 0, 0);
-        b[used < sizeof b ? used : sizeof b - 1] = 0;
-        fprintf(stderr, "fle: stop record: a dispatch in progress (%u frame(s) searched):%s\n", trail_n, b);
-    }
-}
-
 /* ---- the virtual unwind of one frame (Learn: x64 exception handling, "Unwind procedure" and "UNWIND_CODE") ---- */
 static uint32_t ia2_last_code;      /* decision 0191 (diagnostics only): the code and the argument pointer of the RaiseException being dispatched, to name a delay-load failure in the stop below */
 static uint64_t ia2_last_args;
@@ -428,8 +439,9 @@ static void stop_at(const char *api, const char *what, uint64_t pc)
     fle_stop(api, why);
 }
 
-/* Unwinds the frame whose context is *c (c->rip = its ControlPc) into its caller's context and describes the frame. `want` is UNW_EHANDLER or UNW_UHANDLER. */
-static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
+/* Unwinds the frame whose context is *c (c->rip = its ControlPc) into its caller's context and describes the frame. `want` is UNW_EHANDLER or UNW_UHANDLER.
+ * When `stop_on_err` is 0 (non-fatal stack probing for hardware access violations), returns 0 on any invalid address/unwind record instead of stopping. */
+static int unwind_one_ex(uctx *c, frame_t *f, uint32_t want, const char *api, int stop_on_err, uint64_t stk_lo, uint64_t stk_hi)
 {
     uint64_t pc = c->rip, rsp = c->g[4], rfa, ui, tail;
     const img_t *im;
@@ -437,25 +449,46 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
     int first = 1;
     unsigned guard = 0;
     unsigned regf = 0;
-    uint64_t foff = 0, fixed_base = 0;
+    uint64_t foff = 0;
 
     memset(f, 0, sizeof *f);
     f->control_pc = pc;
     im = img_of(pc);
     if (!im) {
-        if (pc == FLE_CB_RETURN_ADDRESS)
+        if (pc == FLE_CB_RETURN_ADDRESS) {
+            uint64_t outer_sp = 0, keep_g[8];
+            unsigned char keep_x[10 * 16];
+            if (fle_callback_unwind_frame && fle_callback_unwind_frame(rsp, &outer_sp, keep_g, keep_x) && outer_sp != 0) {
+                if (!stop_on_err && !stack_readable(outer_sp, 8u, stk_lo, stk_hi)) return 0;
+                uint64_t outer_rip = ld64(outer_sp);
+                if (outer_rip != 0 && (outer_rip == FLE_CB_RETURN_ADDRESS || img_of(outer_rip) != NULL)) {
+                    static const unsigned nv[8] = { 3, 5, 6, 7, 12, 13, 14, 15 };
+                    unsigned k;
+                    for (k = 0; k < 8; k++) c->g[nv[k]] = keep_g[k];
+                    for (k = 0; k < 10; k++) memcpy(&c->x[6 + k], keep_x + 16u * k, 16);
+                    f->establisher = outer_sp;
+                    f->entry_sp = outer_sp;
+                    c->rip = outer_rip;
+                    c->g[4] = outer_sp + 8;
+                    return 1;
+                }
+            }
+            if (!stop_on_err) return 0;
             stop_at(api, "the exception reaches the return address of a function that the runtime called (fle_call_guest, a host callback): an exception that crosses a host callback is not modelled (decision 0132)", pc);
+        }
+        if (!stop_on_err) return 0;
         stop_at(api, "ControlPc is in no mapped image, so no unwind data exists for it", pc);
     }
     f->image_base = im->base;
     rfa = find_rf(im, (uint32_t)(pc - im->base));
     if (!rfa) {
         /* Learn: "If the search doesn't find a function table entry, the code is assumed to be part of a leaf function, and RSP directly addresses the return pointer." */
+        if (!stop_on_err && !stack_readable(rsp, 8u, stk_lo, stk_hi)) return 0;
         f->establisher = rsp;
         f->entry_sp = rsp;
         c->rip = ld64(rsp);
         c->g[4] = rsp + 8;
-        return;
+        return 1;
     }
     f->has_rf = 1;
     f->rf_va = rfa;
@@ -464,19 +497,32 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
     off = (uint32_t)(pc - im->base) - begin;
     ui = im->base + (ld32(rfa + 8) & ~1u);
     for (;;) {
-        uint8_t b0 = ld8(ui), prolog = ld8(ui + 1), ncodes = ld8(ui + 2), fr = ld8(ui + 3);
-        uint32_t fl = (uint32_t)(b0 >> 3);
-        uint64_t codes = ui + 4, base_save;
+        uint8_t b0, prolog, ncodes, fr;
+        uint32_t fl;
+        uint64_t codes, base_save;
         unsigned i;
 
-        if ((b0 & 7) != 1) stop_at(api, "unwind info version is not 1 (the EPILOG codes of version 2 are not modelled)", pc);
+        if (!stop_on_err && (ui < im->base || ui + 4u > im->base + im->size)) return 0;
+        b0 = ld8(ui);
+        prolog = ld8(ui + 1);
+        ncodes = ld8(ui + 2);
+        fr = ld8(ui + 3);
+        fl = (uint32_t)(b0 >> 3);
+        codes = ui + 4;
+        if ((b0 & 7) != 1) {
+            if (!stop_on_err) return 0;
+            stop_at(api, "unwind info version is not 1 (the EPILOG codes of version 2 are not modelled)", pc);
+        }
+        if (!stop_on_err && codes + 2ull * ((ncodes + 1u) & ~1u) > im->base + im->size) return 0;
         if (first) {
             regf = fr & 15u;
             foff = 16ull * (fr >> 4);
-            if (off <= prolog) stop_at(api, "ControlPc is in the prolog of its function (a return address inside a prolog: not modelled)", pc);
+            if (off <= prolog) {
+                if (!stop_on_err) return 0;
+                stop_at(api, "ControlPc is in the prolog of its function (a return address inside a prolog: not modelled)", pc);
+            }
             f->flags = fl;
             f->establisher = regf ? c->g[regf] - foff : rsp;
-            fixed_base = f->establisher;   /* Issue #1386 (①, a record): the fixed allocation's base (the body's RSP, or the frame register less its offset) */
         }
         for (i = 0; i < ncodes; i++) {
             uint16_t slot = ld16(codes + 2ull * i);
@@ -486,15 +532,17 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
             base_save = regf ? c->g[regf] - foff : rsp;
             switch (op) {
             case 0: /* UWOP_PUSH_NONVOL */
+                if (!stop_on_err && !stack_readable(rsp, 8u, stk_lo, stk_hi)) return 0;
                 c->g[info] = ld64(rsp);
-                if (info == 13) fprintf(stderr, "fle: seh unwind: frame of %#llx restores R13 = %#llx from the slot %#llx\n", (unsigned long long)f->func, (unsigned long long)c->g[13], (unsigned long long)rsp);
                 rsp += 8;
                 break;
             case 1: /* UWOP_ALLOC_LARGE */
                 if (info == 0) {
+                    if (!stop_on_err && i + 1u >= ncodes) return 0;
                     v = 8ull * ld16(codes + 2ull * (i + 1));
                     i += 1;
                 } else {
+                    if (!stop_on_err && i + 2u >= ncodes) return 0;
                     v = (uint64_t)ld16(codes + 2ull * (i + 1)) | ((uint64_t)ld16(codes + 2ull * (i + 2)) << 16);
                     i += 2;
                 }
@@ -504,40 +552,52 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
                 rsp += 8ull * info + 8;
                 break;
             case 3: /* UWOP_SET_FPREG */
-                if (!regf) stop_at(api, "UWOP_SET_FPREG in an unwind info with no frame register", pc);
+                if (!regf) {
+                    if (!stop_on_err) return 0;
+                    stop_at(api, "UWOP_SET_FPREG in an unwind info with no frame register", pc);
+                }
                 rsp = c->g[regf] - foff;
                 break;
             case 4: /* UWOP_SAVE_NONVOL */
+                if (!stop_on_err && i + 1u >= ncodes) return 0;
                 v = 8ull * ld16(codes + 2ull * (i + 1));
                 i += 1;
-                if (base_save != fixed_base)   /* Issue #1386 (①, a record): the offset is from the fixed allocation's base (Learn: UWOP_SAVE_NONVOL); the running RSP differs once an allocation or a push of the prolog is undone before this code */
-                    fprintf(stderr, "fle: seh unwind: SAVE_NONVOL of register %u in the frame of %#llx: the running base %#llx, the fixed base %#llx, the slot %#llx (the offset %#llx)\n", (unsigned)info,
-                            (unsigned long long)f->func, (unsigned long long)base_save, (unsigned long long)fixed_base, (unsigned long long)(base_save + v), (unsigned long long)v);
+                if (!stop_on_err && !stack_readable(base_save + v, 8u, stk_lo, stk_hi)) return 0;
                 c->g[info] = ld64(base_save + v);
-                if (info == 13) fprintf(stderr, "fle: seh unwind: frame of %#llx restores R13 = %#llx from the slot %#llx (SAVE_NONVOL)\n", (unsigned long long)f->func, (unsigned long long)c->g[13], (unsigned long long)(base_save + v));
                 break;
             case 5: /* UWOP_SAVE_NONVOL_FAR */
+                if (!stop_on_err && i + 2u >= ncodes) return 0;
                 v = (uint64_t)ld16(codes + 2ull * (i + 1)) | ((uint64_t)ld16(codes + 2ull * (i + 2)) << 16);
                 i += 2;
+                if (!stop_on_err && !stack_readable(base_save + v, 8u, stk_lo, stk_hi)) return 0;
                 c->g[info] = ld64(base_save + v);
                 break;
             case 8: /* UWOP_SAVE_XMM128 */
+                if (!stop_on_err && i + 1u >= ncodes) return 0;
                 v = 16ull * ld16(codes + 2ull * (i + 1));
                 i += 1;
+                if (!stop_on_err && !stack_readable(base_save + v, 16u, stk_lo, stk_hi)) return 0;
                 c->x[info] = fle_ldx(base_save + v);
                 break;
             case 9: /* UWOP_SAVE_XMM128_FAR */
+                if (!stop_on_err && i + 2u >= ncodes) return 0;
                 v = (uint64_t)ld16(codes + 2ull * (i + 1)) | ((uint64_t)ld16(codes + 2ull * (i + 2)) << 16);
                 i += 2;
+                if (!stop_on_err && !stack_readable(base_save + v, 16u, stk_lo, stk_hi)) return 0;
                 c->x[info] = fle_ldx(base_save + v);
                 break;
             default:
+                if (!stop_on_err) return 0;
                 stop_at(api, "an unwind code that is not modelled (UWOP_PUSH_MACHFRAME or an EPILOG code)", pc);
             }
         }
         tail = ui + 4 + 2ull * ((ncodes + 1u) & ~1u);
         if (fl & UNW_CHAININFO) {
-            if (++guard > 64) stop_at(api, "unwind info chain longer than 64", pc);
+            if (++guard > 64) {
+                if (!stop_on_err) return 0;
+                stop_at(api, "unwind info chain longer than 64", pc);
+            }
+            if (!stop_on_err && tail + 12u > im->base + im->size) return 0;
             ui = im->base + (ld32(tail + 8) & ~1u);
             first = 0;
             continue;
@@ -546,16 +606,27 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
             if (first) f->flags = fl;
             f->flags = fl;
             if (fl & want) {
+                if (!stop_on_err && tail + 4u > im->base + im->size) return 0;
                 f->handler_va = im->base + ld32(tail);
                 f->data_va = tail + 4;
             }
         }
         break;
     }
+    if (!stop_on_err && !stack_readable(rsp, 8u, stk_lo, stk_hi)) return 0;
     f->entry_sp = rsp;
     c->rip = ld64(rsp);
-    if (rsp + 8 <= c->g[4]) stop_at(api, "the virtual unwind did not move the stack pointer up", pc);
+    if (rsp + 8 <= c->g[4]) {
+        if (!stop_on_err) return 0;
+        stop_at(api, "the virtual unwind did not move the stack pointer up", pc);
+    }
     c->g[4] = rsp + 8;
+    return 1;
+}
+
+static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
+{
+    (void)unwind_one_ex(c, f, want, api, 1, 0, 0);
 }
 
 /* ---- the structures the guest handler reads ---- */
@@ -643,47 +714,21 @@ static void delay_names(uint64_t args, char *dll, size_t dn, char *proc, size_t 
     for (q = 0; pp && q + 1 < pn; q++) { proc[q] = (char)fle_ld(pp + q, 1); proc[q + 1] = 0; if (!proc[q]) break; }
 }
 
-void fle_seh_raise(void)
+static void __attribute__((noreturn)) seh_dispatch_ctx(uint32_t code, uint32_t flags, uint32_t n, uint64_t args_guest,
+                                                       const uint64_t *args_host, const uctx *raise_ctx, const char *api, const char *unhandled_tag)
 {
-    static const char api[] = "RaiseException";
     struct fle_seh_disp d;
     uint8_t recbuf[REC_SIZE + 16], ctxbuf[CTX_SIZE + 16], dcbuf[DC_SIZE + 16];
     uint64_t rec = ((uint64_t)(uintptr_t)recbuf + 15u) & ~UINT64_C(15), ctx = ((uint64_t)(uintptr_t)ctxbuf + 15u) & ~UINT64_C(15),
              dc = ((uint64_t)(uintptr_t)dcbuf + 15u) & ~UINT64_C(15);
-    uint32_t code = (uint32_t)R[1], flags = (uint32_t)R[2], n = (uint32_t)R[8];
-    uint64_t args = R[9], k;
+    uint64_t k, trail_arg_ptr;
     uctx c;
-    unsigned i, frames = 0;
+    unsigned frames = 0;
     size_t used;
-    char why[520];
+    char why[560];
 
-    if (fle_seh_cur) {
-        snprintf(why, sizeof why, "exception code %#x raised while another exception is being dispatched on this thread (collided and nested exceptions are not modelled, decision 0132)", (unsigned)code);
-        fle_stop(api, why);
-    }
-    if (args != 0 && n > EXC_MAXIMUM_PARAMETERS) {
-        snprintf(why, sizeof why, "exception code %#x: %u arguments (the page: the value must not exceed EXCEPTION_MAXIMUM_PARAMETERS = 15)", (unsigned)code, (unsigned)n);
-        fle_stop(api, why);
-    }
-    if (args == 0) n = 0;
-    fprintf(stderr, "fle: seh raise: code %#x, R13 %#llx, R4 %#llx, R5 %#llx, the return address %#llx\n", (unsigned)code, (unsigned long long)R[13], (unsigned long long)R[4], (unsigned long long)R[5], (unsigned long long)ld64(R[4]));
-    if (n >= 1) {   /* #1386 (a record): the class of the exception object (argument 0), which names the failure that raised it */
-        char cls[96];
-        fprintf(stderr, "fle: seh raise: arguments %#llx %#llx %#llx (%u)\n", (unsigned long long)ld64(args), (unsigned long long)(n >= 2 ? ld64(args + 8) : 0),
-                (unsigned long long)(n >= 3 ? ld64(args + 16) : 0), (unsigned)n);
-        if (class_of(ld64(args), cls, sizeof cls)) fprintf(stderr, "fle: seh raise: argument 0 is an object of class %s\n", cls);
-        if (n >= 2 && class_of(ld64(args + 8), cls, sizeof cls)) {   /* #1386: Delphi's exception object is the second argument (a record) */
-            char msg[96];
-
-            fprintf(stderr, "fle: seh raise: argument 1 is an object of class %s\n", cls);
-            if (msg_of(ld64(args + 8), msg, sizeof msg)) fprintf(stderr, "fle: seh raise: argument 1 message \"%s\"\n", msg);
-        }
-    }
     memset(&d, 0, sizeof d);
-    for (i = 0; i < 16; i++) d.raise.g[i] = R[i];
-    d.raise.rip = ld64(R[4]);
-    d.raise.g[4] = R[4] + 8;
-    for (i = 6; i < 16; i++) d.raise.x[i] = X[i];
+    d.raise = *raise_ctx;
     d.rec = rec;
     d.thread = cur_thread();
     d.pass = 1;
@@ -697,14 +742,18 @@ void fle_seh_raise(void)
     fle_st(rec + 0x00, 4, code);                   /* the code as given (S-seh-record-code: bit 28 is not cleared) */
     fle_st(rec + 0x04, 4, flags & EXC_NONCONTINUABLE); /* S-seh-record-flags: EXCEPTION_NONCONTINUABLE only; EXCEPTION_SOFTWARE_ORIGINATE is not set */
     fle_st(rec + 0x08, 8, 0);
-    fle_st(rec + 0x10, 8, d.ret_addr);             /* S-seh-exception-address: the guest's return address after the call of RaiseException */
+    fle_st(rec + 0x10, 8, d.ret_addr);             /* S-seh-exception-address: the guest's return address after the call of RaiseException (or faulting PC) */
     fle_st(rec + 0x18, 4, n);
-    for (k = 0; k < n; k++) fle_st(rec + 0x20 + 8 * k, 8, ld64(args + 8 * k));
+    for (k = 0; k < n; k++) {
+        uint64_t v = args_host ? args_host[k] : ld64(args_guest + 8 * k);
+        fle_st(rec + 0x20 + 8 * k, 8, v);
+    }
 
+    trail_arg_ptr = args_host ? (rec + 0x20u) : args_guest;
     fle_seh_cur = &d;
     ia2_last_code = (uint32_t)code;
-    ia2_last_args = n >= 1 ? args : 0;
-    trail_reset(args, n);
+    ia2_last_args = (n >= 1 && args_host == NULL) ? args_guest : 0;
+    trail_reset(trail_arg_ptr, n);
     c = d.raise;
     for (;;) {
         frame_t f;
@@ -741,15 +790,299 @@ void fle_seh_raise(void)
     }
     snprintf(why, sizeof why, "exception code %#x, flags %#x, %u argument(s) raised; no frame-based handler took it (%u frames searched)", (unsigned)code, (unsigned)flags, (unsigned)n, frames);
     used = strlen(why);
-    if ((code == 0xC06D007Fu || code == 0xC06D007Eu) && n >= 1) {
+    if (unhandled_tag && unhandled_tag[0]) used = rec_put(why, sizeof why, used, "%s", unhandled_tag);
+    if ((code == 0xC06D007Fu || code == 0xC06D007Eu) && n >= 1 && args_host == NULL) {
         char dll[64], proc[96];
 
-        delay_names(args, dll, sizeof dll, proc, sizeof proc);
+        delay_names(args_guest, dll, sizeof dll, proc, sizeof proc);
         used = rec_put(why, sizeof why, used, " [delay-load: dll %.60s proc %.90s]", dll, proc);
     }
     used = landed_append(why, sizeof why, used);
     record_append(why, sizeof why, used, 1);
     fle_stop(api, why);
+    abort();
+}
+
+void fle_seh_raise(void)
+{
+    static const char api[] = "RaiseException";
+    uint32_t code = (uint32_t)R[1], flags = (uint32_t)R[2], n = (uint32_t)R[8];
+    uint64_t args = R[9];
+    uctx rctx;
+    unsigned i;
+    char why[320];
+
+    if (fle_seh_cur) {
+        snprintf(why, sizeof why, "exception code %#x raised while another exception is being dispatched on this thread (collided and nested exceptions are not modelled, decision 0132)", (unsigned)code);
+        fle_stop(api, why);
+    }
+    if (args != 0 && n > EXC_MAXIMUM_PARAMETERS) {
+        snprintf(why, sizeof why, "exception code %#x: %u arguments (the page: the value must not exceed EXCEPTION_MAXIMUM_PARAMETERS = 15)", (unsigned)code, (unsigned)n);
+        fle_stop(api, why);
+    }
+    if (args == 0) n = 0;
+    memset(&rctx, 0, sizeof rctx);
+    for (i = 0; i < 16; i++) rctx.g[i] = R[i];
+    rctx.rip = ld64(R[4]);
+    rctx.g[4] = R[4] + 8;
+    for (i = 6; i < 16; i++) rctx.x[i] = X[i];
+    seh_dispatch_ctx(code, flags, n, args, NULL, &rctx, api, NULL);
+}
+
+/* ---- Hardware NULL-page access violation (STATUS_ACCESS_VIOLATION = 0xC0000005) ---- */
+typedef struct {
+    uint64_t func, rf_end;
+    uint8_t prolog;
+    unsigned regf;
+    uint64_t foff;
+    uint64_t total_alloc;
+    uint64_t alloc_before_fp;
+    int has_fpreg;
+} rf_info_t;
+
+static int rf_frame_info(const img_t *im, uint64_t rfa, rf_info_t *out)
+{
+    uint64_t ui, total_alloc = 0, alloc_before_fp = 0;
+    int first = 1, seen_fp = 0;
+    unsigned guard = 0;
+
+    memset(out, 0, sizeof *out);
+    if (rfa < im->base || rfa + 12u > im->base + im->size) return 0;
+    out->func = im->base + ld32(rfa);
+    out->rf_end = im->base + ld32(rfa + 4);
+    ui = im->base + (ld32(rfa + 8) & ~1u);
+    for (;;) {
+        uint8_t b0, prolog, ncodes, fr;
+        uint64_t codes, tail;
+        unsigned i;
+
+        if (ui < im->base || ui + 4u > im->base + im->size) return 0;
+        b0 = ld8(ui);
+        prolog = ld8(ui + 1);
+        ncodes = ld8(ui + 2);
+        fr = ld8(ui + 3);
+        if ((b0 & 7) != 1) return 0;
+        codes = ui + 4;
+        if (codes + 2ull * ((ncodes + 1u) & ~1u) > im->base + im->size) return 0;
+        if (first) {
+            out->prolog = prolog;
+            out->regf = fr & 15u;
+            out->foff = 16ull * (fr >> 4);
+        }
+        for (i = 0; i < ncodes; i++) {
+            uint16_t slot = ld16(codes + 2ull * i);
+            unsigned op = (slot >> 8) & 15u, info = slot >> 12;
+            uint64_t v = 0;
+
+            switch (op) {
+            case 0: /* UWOP_PUSH_NONVOL */
+                v = 8u;
+                total_alloc += v;
+                if (seen_fp) alloc_before_fp += v;
+                break;
+            case 1: /* UWOP_ALLOC_LARGE */
+                if (info == 0) {
+                    if (i + 1u >= ncodes) return 0;
+                    v = 8ull * ld16(codes + 2ull * (i + 1));
+                    i += 1;
+                } else {
+                    if (i + 2u >= ncodes) return 0;
+                    v = (uint64_t)ld16(codes + 2ull * (i + 1)) | ((uint64_t)ld16(codes + 2ull * (i + 2)) << 16);
+                    i += 2;
+                }
+                total_alloc += v;
+                if (seen_fp) alloc_before_fp += v;
+                break;
+            case 2: /* UWOP_ALLOC_SMALL */
+                v = 8ull * info + 8u;
+                total_alloc += v;
+                if (seen_fp) alloc_before_fp += v;
+                break;
+            case 3: /* UWOP_SET_FPREG */
+                if (!out->regf) return 0;
+                out->has_fpreg = 1;
+                seen_fp = 1;
+                break;
+            case 4: /* UWOP_SAVE_NONVOL */
+            case 8: /* UWOP_SAVE_XMM128 */
+                if (i + 1u >= ncodes) return 0;
+                i += 1;
+                break;
+            case 5: /* UWOP_SAVE_NONVOL_FAR */
+            case 9: /* UWOP_SAVE_XMM128_FAR */
+                if (i + 2u >= ncodes) return 0;
+                i += 2;
+                break;
+            default:
+                return 0;
+            }
+        }
+        tail = ui + 4 + 2ull * ((ncodes + 1u) & ~1u);
+        if ((b0 >> 3) & UNW_CHAININFO) {
+            if (++guard > 64 || tail + 12u > im->base + im->size) return 0;
+            ui = im->base + (ld32(tail + 8) & ~1u);
+            first = 0;
+            continue;
+        }
+        break;
+    }
+    out->total_alloc = total_alloc;
+    out->alloc_before_fp = alloc_before_fp;
+    return 1;
+}
+
+static int av_reaches_reg(const uctx *start, const fle_seh_reg *reg, uint64_t stk_lo, uint64_t stk_hi)
+{
+    uctx tmp = *start;
+    unsigned k;
+
+    for (k = 0; k < 64u; k++) {
+        frame_t tf;
+
+        if (!unwind_one_ex(&tmp, &tf, 0, NULL, 0, stk_lo, stk_hi)) return 0;
+        if (tf.has_rf && tf.func == reg->func && tf.entry_sp == reg->entry_sp) return 1;
+        if (tmp.rip == 0 || tmp.g[4] > reg->entry_sp + 8u) return 0;
+    }
+    return 0;
+}
+
+static int av_try_direct_callee(const uctx *cur, uint64_t call_slot, uint64_t ret_pc, const fle_seh_reg *reg, uint64_t stk_lo, uint64_t stk_hi, uctx *out)
+{
+    const img_t *im_ret = img_of(ret_pc), *im_q;
+    uint64_t q_va, q_rfa, q_probe;
+    int32_t disp;
+    rf_info_t qi;
+    uctx cand, step;
+    frame_t tf;
+
+    if (!im_ret || ret_pc < im_ret->base + 5u) return 0;
+    if (ld8(ret_pc - 5u) != 0xE8u) return 0;
+    disp = (int32_t)ld32(ret_pc - 4u);
+    q_va = (uint64_t)((int64_t)ret_pc + (int64_t)disp);
+    im_q = img_of(q_va);
+    if (!im_q) return 0;
+    q_rfa = find_rf(im_q, (uint32_t)(q_va - im_q->base));
+    if (!q_rfa || !rf_frame_info(im_q, q_rfa, &qi) || qi.func != q_va) return 0;
+    q_probe = q_va + (uint64_t)qi.prolog + 1u;
+    if (q_probe >= qi.rf_end) return 0;
+    cand = *cur;
+    cand.rip = q_probe;
+    step = cand;
+    if (!unwind_one_ex(&step, &tf, 0, NULL, 0, stk_lo, stk_hi)) return 0;
+    if (!tf.has_rf || tf.func != q_va || tf.entry_sp != call_slot || step.rip != ret_pc) return 0;
+    if (!av_reaches_reg(&step, reg, stk_lo, stk_hi)) return 0;
+    *out = cand;
+    return 1;
+}
+
+/* Reconstructs a valid faulting guest context (rip + registers) rooted at the innermost active SEH registration `reg`
+ * so Windows STATUS_ACCESS_VIOLATION (0xC0000005) can unwind through .pdata and reach enclosing except handlers. */
+static int av_recover_ctx(const fle_seh_reg *reg, uctx *out)
+{
+    const img_t *im;
+    uint64_t rfa, p_sp, fp_sp, stk_lo, stk_hi;
+    rf_info_t pi;
+    uctx cur, cand;
+    unsigned i;
+
+    im = img_of(reg->func);
+    if (!im) return 0;
+    rfa = find_rf(im, (uint32_t)(reg->func - im->base));
+    if (!rfa || !rf_frame_info(im, rfa, &pi) || pi.func != reg->func) return 0;
+    if (reg->entry_sp < pi.total_alloc + 0x10000u) return 0;
+    p_sp = reg->entry_sp - pi.total_alloc;
+    fp_sp = reg->entry_sp - pi.alloc_before_fp;
+    if (R[4] > p_sp) return 0;
+    guest_stack_bounds(R[4], reg->entry_sp, &stk_lo, &stk_hi);
+
+    memset(&cur, 0, sizeof cur);
+    for (i = 0; i < 16; i++) cur.g[i] = R[i];
+    for (i = 6; i < 16; i++) cur.x[i] = X[i];
+
+    /* Case A: fault directly inside `reg` itself at its post-prolog stack pointer (e.g. TStemExtractor.Create rep movsq). */
+    if (R[4] == p_sp && reg->func + (uint64_t)pi.prolog + 1u < pi.rf_end) {
+        cand = cur;
+        cand.rip = reg->func + (uint64_t)pi.prolog + 1u;
+        if (av_reaches_reg(&cand, reg, stk_lo, stk_hi)) {
+            *out = cand;
+            return 1;
+        }
+    }
+
+    /* Case B & C: fault inside a callee below `reg` (leaf, non-SEH direct/indirect callee, or host callback). */
+    if (R[4] < p_sp) {
+        uint64_t scan_end = p_sp - 8u;
+        uint64_t scan_lim = (scan_end > R[4] + 8192u) ? (R[4] + 8192u) : scan_end;
+        uint64_t s;
+
+        for (s = R[4]; s <= scan_lim; s += 8u) {
+            uint64_t ret;
+
+            if (!stack_readable(s, 8u, stk_lo, stk_hi)) continue;
+            ret = ld64(s);
+            if (ret != FLE_CB_RETURN_ADDRESS && !img_of(ret)) continue;
+            if (ret != FLE_CB_RETURN_ADDRESS && av_try_direct_callee(&cur, s, ret, reg, stk_lo, stk_hi, out)) return 1;
+            if (ret >= reg->func && ret < pi.rf_end && s != scan_end && s != R[4]) continue;
+            cand = cur;
+            cand.rip = ret;
+            cand.g[4] = s + 8u;
+            if (av_reaches_reg(&cand, reg, stk_lo, stk_hi)) {
+                *out = cand;
+                return 1;
+            }
+        }
+        /* Last-resort callee fallback: resume unwind directly at `reg`'s call return address on [p_sp - 8]. */
+        if (stack_readable(scan_end, 8u, stk_lo, stk_hi)) {
+            uint64_t call_ret = ld64(scan_end);
+
+            if (call_ret > reg->func + (uint64_t)pi.prolog && call_ret < pi.rf_end) {
+                cand = cur;
+                cand.rip = call_ret;
+                cand.g[4] = p_sp;
+                if (pi.has_fpreg) cand.g[pi.regf] = fp_sp + pi.foff;
+                if (av_reaches_reg(&cand, reg, stk_lo, stk_hi)) {
+                    *out = cand;
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* Case D: fault directly inside `reg` after a dynamic stack allocation (frame pointer still intact). */
+    if (pi.has_fpreg && R[pi.regf] - pi.foff == fp_sp && reg->func + (uint64_t)pi.prolog + 1u < pi.rf_end) {
+        cand = cur;
+        cand.rip = reg->func + (uint64_t)pi.prolog + 1u;
+        if (av_reaches_reg(&cand, reg, stk_lo, stk_hi)) {
+            *out = cand;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void fle_seh_raise_av(uint64_t fault_addr, unsigned size, int is_write)
+{
+    static int av_probing;
+
+    if (!av_probing && fle_seh_cur == NULL && fle_seh_top != NULL && fle_seh_top->thread == cur_thread()) {
+        uctx av_ctx;
+        int ok;
+
+        av_probing = 1;
+        ok = av_recover_ctx(fle_seh_top, &av_ctx);
+        av_probing = 0;
+        if (ok) {
+            uint64_t params[2];
+
+            params[0] = is_write ? 1u : 0u;
+            params[1] = fault_addr;
+            fprintf(stderr, "fle: warn: guest NULL-page access violation at %#llx (%u-byte %s) -> raising STATUS_ACCESS_VIOLATION via SEH (rip=%#llx)\n",
+                    (unsigned long long)fault_addr, size, is_write ? "store" : "load", (unsigned long long)av_ctx.rip);
+            seh_dispatch_ctx(0xC0000005u, 0u, 2u, 0u, params, &av_ctx, "AccessViolation", " [fle_null_av]");
+        }
+    }
+    fprintf(stderr, "fle: guest NULL-page access violation at %#llx (%u-byte %s) [fle_null_av]\n",
+            (unsigned long long)fault_addr, size, is_write ? "store" : "load");
     abort();
 }
 
@@ -796,7 +1129,6 @@ void fle_seh_unwind_ex(void)
             int32_t disp;
 
             if (is_target) fle_st(rec + 4, 4, ld32(rec + 4) | EXC_TARGET_UNWIND);
-            fprintf(stderr, "fle: seh unwind: handler of the frame at %#llx (establisher %#llx)\n", (unsigned long long)f.control_pc, (unsigned long long)f.establisher);
             ctx_to_guest(ctx, &c);
             make_dc(dc, &f, target_ip, ctx);
             calls++;
@@ -832,17 +1164,12 @@ void fle_seh_unwind_ex(void)
             pend.valid = 1;
             pend.c = c;
             pend.rax = retval;
-            /* Issue #1386 (①, a record): the RSP at the raise, the RSP at the landing, and the target frame's stack: its entry RSP (the return slot) plus 8, less its body RSP, is the bytes it took */
-            fprintf(stderr, "fle: seh landing rsp: the raise %#llx, the landing %#llx, the target's entry %#llx, the establisher %#llx, the frame %lld bytes\n", (unsigned long long)d->raise.g[4],
-                    (unsigned long long)c.g[4], (unsigned long long)f.entry_sp, (unsigned long long)f.establisher, (long long)(f.entry_sp + 8 - c.g[4]));
-            fprintf(stderr, "fle: seh landing: target frame %#llx, R13 %#llx, the landing %#llx, the landing RSP %#llx, RBP %#llx, the frame's return slot %#llx (establisher %#llx)\n",
-                    (unsigned long long)f.control_pc, (unsigned long long)c.g[13], (unsigned long long)target_ip, (unsigned long long)c.g[4], (unsigned long long)c.g[5],
-                    (unsigned long long)f.entry_sp, (unsigned long long)f.establisher);
             reg->land_ip = target_ip;
             landed_record(d->code, d->flags, target_ip);
             fle_seh_top = reg;
             fle_landing_top = reg->landing;
-            fle_callback_depth_set(reg->cbdepth);
+            if (fle_callback_unwind_to) fle_callback_unwind_to(reg->cbdepth);
+            else fle_callback_depth_set(reg->cbdepth);
             if (trace_set_depth) trace_set_depth(reg->tdepth);
             fle_seh_cur = NULL;
             _longjmp(reg->jb, 1);

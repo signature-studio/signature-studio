@@ -23,9 +23,9 @@ Issue #1411 の作業で作った。入力は `grep -rn 'fle_stop(' lift/runtime
 
 ## 実機の記録との対応
 
-- 指紋 2(RegOpenKeyExW の空の要素。版 2578ea1e23f6、17 記録・2 セッション)は、この Issue で止めなくした(変更前の fle_reg.c:341)。
-- 指紋 5(RaiseException、版 2578ea1e23f6、3 記録・1 セッション)は、表の fle_seh.c の 467 行。戻り番地 0x411e4d の発生元は推定のまま。
-- 指紋 1・3(戻り番地 0x43ba94・0x680e3d2 を含む)は、記録に fle: の行が無く、表の行とは対応させられない(「—」)。
+- フィンガープリント 2(RegOpenKeyExW の空の要素。版 2578ea1e23f6、17 記録・2 セッション)は、この Issue で止めなくした(変更前の fle_reg.c:341)。
+- フィンガープリント 5(RaiseException、版 2578ea1e23f6、3 記録・1 セッション)は、表の fle_seh.c の 467 行。リターンアドレス 0x411e4d の発生元は推定のまま。
+- フィンガープリント 1・3(リターンアドレス 0x43ba94・0x680e3d2 を含む)は、記録に fle: の行が無く、表の行とは対応させられない(「—」)。
 
 ## 直さない
 
@@ -790,7 +790,7 @@ Issue #1411 の作業で作った。入力は `grep -rn 'fle_stop(' lift/runtime
 | lift/runtime/fle_seh.c | 435 | RaiseException [fle_seh_raise] | more than 100000 frames searched (a loop in the virtual unwind) | (a) | — | — |
 | lift/runtime/fle_seh.c | 450 | RaiseException [fle_seh_raise] | (組み立ての文言) the handler of the frame at %#llx returned ExceptionContinueExecution (resuming after a handled exception is not modelled; decision 0132) | (b) | — | — |
 | lift/runtime/fle_seh.c | 453 | RaiseException [fle_seh_raise] | (組み立ての文言) the handler of the frame at %#llx returned the disposition %d (nested and collided exceptions are not modelled) | (b) | — | — |
-| lift/runtime/fle_seh.c | 467 | RaiseException [fle_seh_raise] | (組み立ての文言) exception code %#x, flags %#x, %u argument(s) raised; no frame-based handler took it (%u frames searched) | (b) | — | 指紋 5(RaiseException。3 記録・1 セッション、版 2578ea1e23f6)。戻り番地 0x411e4d の発生元は推定 |
+| lift/runtime/fle_seh.c | 467 | RaiseException [fle_seh_raise] | (組み立ての文言) exception code %#x, flags %#x, %u argument(s) raised; no frame-based handler took it (%u frames searched) | (b) | — | フィンガープリント 5(RaiseException。3 記録・1 セッション、版 2578ea1e23f6)。リターンアドレス 0x411e4d の発生元は推定 |
 | lift/runtime/fle_seh.c | 483 | RtlUnwindEx [fle_seh_unwind_ex] | called with no exception being dispatched on this thread (decision 0132 models RtlUnwindEx only as the continuation of RaiseException) | (b) | — | — |
 | lift/runtime/fle_seh.c | 484 | RtlUnwindEx [fle_seh_unwind_ex] | the exception being dispatched belongs to another guest thread (the unwind would cross a thread switch) | (b) | — | — |
 | lift/runtime/fle_seh.c | 485 | RtlUnwindEx [fle_seh_unwind_ex] | TargetFrame is NULL (an exit unwind is not modelled) | (b) | — | — |

@@ -27,7 +27,7 @@ fle: pthread_mutex_lock: the mutex is held by this guest thread (taken through t
 fle: scheduler: the shadow stack pointer of thread 20 (0x3ca0c220) is outside its region [0x607ff3e0, 0x60fff3e0] (at a switch away from the thread)
 ```
 
-- 取得時と再取得時の **rsp が同じ(0x40b0fe08)**、**スタックの語も同じ**(取得時に書かれた語が、再取得まで変わっていない)。戻り番地 0x12aeeed(`f_12aeec0+45`)と、`f_5264e0`(取得の thunk)の形は、前回の試行と同じ。
+- 取得時と再取得時の **rsp が同じ(0x40b0fe08)**、**スタックの語も同じ**(取得時に書かれた語が、再取得まで変わっていない)。リターンアドレス 0x12aeeed(`f_12aeec0+45`)と、`f_5264e0`(取得の thunk)の形は、前回の試行と同じ。
 - 保持者は **thread 20**(thread 0 は 0 個)。
 - 報告中の再入: 停止の後、同じ行が続く(`report()` の再入。exit code 5 の型)。
 
@@ -48,20 +48,20 @@ fle: scheduler: the shadow stack pointer of thread 20 (0x3ca0c220) is outside it
 
 ### 推定(確認していない)
 
-- 停止 A は、**同じ frame の中で、取得した後に戻らず同じ呼び出し位置へ戻る**形(ループ)と読める。`f_12aeec0+40` の呼び出しから `f_5264e0` を経て wrapper に入り、取得の後、同じ guest の rsp で再び `f_12aeec0+40` に来ている。間に guest の関数の呼び出しが無い(スタックの語が変わっていない)。推定の型: guest の関数に、mutex を取った後で解放しない戻り道(ループの継続)がある。mutex は libc のもの(`pthread_mutex_lock` の import で呼ばれる。guest の DLL か、その thunk)。
+- 停止 A は、**同じ frame の中で、取得した後に戻らず同じ呼び出し位置へ戻る**形(ループ)と読める。`f_12aeec0+40` の呼び出しから `f_5264e0` を経て wrapper に入り、取得の後、同じ guest の rsp で再び `f_12aeec0+40` に来ている。間に guest の関数の呼び出しが無い(スタックの語が変わっていない)。推定の型: guest の関数に、mutex を取った後で解放しない戻り経路(ループの継続)がある。mutex は libc のもの(`pthread_mutex_lock` の import で呼ばれる。guest の DLL か、その thunk)。
 - 停止 B は、同じ thread のループ(または再帰)で C の深さが増えた結果と読める(未確認)。
 - renderer のクラッシュ(前回の 1 回)は、8 run では再現せず、原因は確認できない。
 
 ## 確認できない
 
 - `f_12aeec0` の本体(`lift/out-app/gen/src` に、その VA の命令の行が見つからなかった)。呼び出し元の名前。mutex `0x3c20fb2c` が何の lock か(guest の DLL のどれか)。
-- 停止 A のループの条件(取得の後に、なぜ解放の枝へ行かないか)。
+- 停止 A のループの条件(取得の後に、なぜ解放の分岐へ行かないか)。
 - 停止 B の再帰の元。
 
 ## 次の一手
 
-1. `f_12aeec0` の本体を読む: `lift/out-app/gen/src` に無い。`fe-lift` の出力(`lift/out-app/gen/` の他の場所)か、x86 の逆アセンブルで、0x12aeec0 から 0x12aeef0 を見る。ループの条件と、解放の枝を確かめる。
-2. その後、原因の場所で直す(製品)。既定の `pthread_mutex_lock` の wrapper は、「同じ guest thread が保持する」時に停止を残す(止まりを隠さない)。直しは、ループの解放の枝の扱い、または mutex の種類(再帰として初期化されたか)の扱い。
+1. `f_12aeec0` の本体を読む: `lift/out-app/gen/src` に無い。`fe-lift` の出力(`lift/out-app/gen/` の他の場所)か、x86 の逆アセンブルで、0x12aeec0 から 0x12aeef0 を見る。ループの条件と、解放の分岐を確かめる。
+2. その後、原因の場所で直す(製品)。既定の `pthread_mutex_lock` の wrapper は、「同じ guest thread が保持する」時に停止を残す(止まりを隠さない)。直しは、ループの解放の分岐の扱い、または mutex の種類(再帰として初期化されたか)の扱い。
 3. 受け入れ(3 行の run、8 回の繰り返しで停止 0)。
 
 ## 起票

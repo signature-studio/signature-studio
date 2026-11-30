@@ -70,7 +70,7 @@ void fle_imp_ShellExecuteExW(void)
     if (p == 0) fle_stop(api, "pExecInfo is NULL: the page gives no behaviour");
     if (fle_ld(p, 4) < 112u) fle_stop(api, "cbSize is smaller than the 112 bytes of SHELLEXECUTEINFOW: the page gives no behaviour");
     if (fle_ld(p + 24, 8) == 0) fle_stop(api, "lpFile is NULL: the page gives no behaviour (a class or ID list may be used instead)");
-    /* Issue #1499 (段 B): the table's program is started as a thread of this engine (fle_realmod.c). hProcess is that thread when SEE_MASK_NOCLOSEPROCESS is set, else NULL (Learn). */
+    /* Issue #1499 (Phase B): the table's program is started as a thread of this engine (fle_realmod.c). hProcess is that thread when SEE_MASK_NOCLOSEPROCESS is set, else NULL (Learn). */
     if (FLE_REALMOD_PRESENT() && fle_realmod_shell_program(api, fle_ld(p + 16, 8), fle_ld(p + 24, 8), fle_ld(p + 32, 8), &started)) {
         fle_st(p + 56, 8, 33);
         fle_st(p + 104, 8, (fle_ld(p + 4, 4) & SEE_MASK_NOCLOSEPROCESS) ? started : 0);

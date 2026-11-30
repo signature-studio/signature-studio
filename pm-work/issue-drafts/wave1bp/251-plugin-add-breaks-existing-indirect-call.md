@@ -21,8 +21,8 @@ project: "signature-studio/3"
 
 ## 背景
 
-- 観測 1(#1436 の作業。runner の値。この機械とは別枠): Emphasizer・FL Studio Mobile Rack FX・Frequency Shifter の 3 本を足した木で、既存の `Fruity Balance`・`Fruity Filter` が落ちた。3 本を外した木(ベースライン)では、2 本とも `instantiated` と `processed` が true。3 本を足すと、流れ A〜D も `trapped` になった。FL Studio Mobile Rack FX だけを足した木の停止は `indirect call to 0x59ff676259ff6762 is not a known function entry`(関数の入口でない、ごみの値)。その木では、起動の前に読む量(preBootBytes)も上限を超えた。この値は、この Issue の受け入れの基準にしない(報告に値を書く)。
-- 観測 2(#1435 の作業。runner の値): Edison・Effector・Emphasis の 3 本を足した木で、対照の `Fruity Filter` が `processed` false(`state exited after the play`)。Effector と Emphasis は `indirect call to 0 is not a known function entry`。Edison の停止は別の件(`GetClassLongPtrW` の未対応。#{{252}} が扱う)。
+- 観測 1(#1436 の作業。runner の値。この機械とは別枠): Emphasizer・FL Studio Mobile Rack FX・Frequency Shifter の 3 本を足したツリーで、既存の `Fruity Balance`・`Fruity Filter` が落ちた。3 本を外した木(ベースライン)では、2 本とも `instantiated` と `processed` が true。3 本を足すと、流れ A〜D も `trapped` になった。FL Studio Mobile Rack FX だけを足したツリーの停止は `indirect call to 0x59ff676259ff6762 is not a known function entry`(関数の入口でない、ごみの値)。そのツリーでは、起動の前に読む量(preBootBytes)も上限を超えた。この値は、この Issue の受け入れの基準にしない(報告に値を書く)。
+- 観測 2(#1435 の作業。runner の値): Edison・Effector・Emphasis の 3 本を足したツリーで、対照の `Fruity Filter` が `processed` false(`state exited after the play`)。Effector と Emphasis は `indirect call to 0 is not a known function entry`。Edison の停止は別の件(`GetClassLongPtrW` の未対応。#{{252}} が扱う)。
 - 停止の型: `indirect call to 0 is not a known function entry`。switch 表の飛び先の型(#1413)を直した後も、この型が出る。直接の原因は未確認。観測では、`R[0]` が `0x63736d65`(C++ 例外の経路の疑い。推定)。
 - 上限の候補(作業者が読んで確かめる。確認していない):
   - `lift/runtime/fle_vmap.c` の `IH_MAX_MODS`(今は 512)。#1516 で、この上限が 8 だったため、第 2 波の DLL を 3 本足すと起動の前に止まった。この前例がある。
@@ -60,17 +60,17 @@ effects.fl-studio-mobile-rack-fx.fl_studio_mobile_rack_fx_x64.dll	Plugins\Fruity
 
 再現の手順:
 1. 上の 3 本を書き、受け入れの手順のとおりに `place-plugin-dlls`・`fe-build engine`・`fe-build bundle` を行う。
-2. `node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" "Fruity Balance" "Fruity Filter"` を実行する。3 本を外した木では 2 行とも `processed` が true(#1436 の観測)。3 本を足した木では、`processed` が false になる(同じ観測)。
+2. `node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" "Fruity Balance" "Fruity Filter"` を実行する。3 本を外したツリーでは 2 行とも `processed` が true(#1436 の観測)。3 本を足したツリーでは、`processed` が false になる(同じ観測)。
 
 ## やること
 
-1. 再現する。3 本を足した木で、`Fruity Balance`・`Fruity Filter` の JSON 行と、engine の末尾の行を、報告に貼る。再現しなければ、その出力を報告して止まる。
+1. 再現する。3 本を足したツリーで、`Fruity Balance`・`Fruity Filter` の JSON 行と、engine の末尾の行を、報告に貼る。再現しなければ、その出力を報告して止まる。
 2. 読みで候補を絞る。次の grep で、固定長の表と上限を読む。
    `grep -rnE 'MAX|\[[0-9]+\]' lift/runtime/fle_realmod.c lift/runtime/fle_vmap.c lift/harness/two/main_two.c | head -60`
    溢れている表が特定できたら、表の名前・上限・足した数を、報告に書く。
-3. 足す行の数の実測(直すためではなく、どの数から既存が落ちるかを確かめるため)。3 本から行を減らした木(0・1・2・3 本)で、既存の 2 本が落ちる境目を見る。ビルド 1 回は数十分かかるので、読みで絞った候補に必要な回数だけ行う。行えなかった数は「未確認」と書く。直した後の木には、3 本を入れたままにする。
+3. 足す行の数の実測(直すためではなく、どの数から既存が落ちるかを確かめるため)。3 本から行を減らした木(0・1・2・3 本)で、既存の 2 本が落ちる境目を見る。ビルド 1 回は数十分かかるので、読みで絞った候補に必要な回数だけ行う。行えなかった数は「未確認」と書く。直した後のツリーには、3 本を入れたままにする。
 4. 直す。溢れている表・配列の大きさを、第 2 波の全ての DLL が入る大きさにする。上限を超えたときは、既存の物を黙って壊さず、表の名前と上限を言って止まる(例: `fle: <表の名前> is full (<上限>)`)。上限は定数のままにし、オプションにしない。
-5. 試験を先に赤にする。`lift/crates/fe-lift/tests/plugin_table_capacity.rs`(binary 名 `plugin_table_capacity`)に、直した上限の手前と先の構成を確かめる試験を書く。今の木では、上限を超える構成が既存の物を壊すので赤になる。試験の作り方は作業者が選ぶ。
+5. テストを先に赤にする。`lift/crates/fe-lift/tests/plugin_table_capacity.rs`(binary 名 `plugin_table_capacity`)に、直した上限の手前と先の構成を確かめるテストを書く。今のツリーでは、上限を超える構成が既存の物を壊すので赤になる。テストの作り方は作業者が選ぶ。
 6. 直した後も 3 本を入れたままで、受け入れを通す。既存の 2 本が `processed` true であることを確かめる。
 
 ## 受け入れ
@@ -101,7 +101,7 @@ test -f lift/plugins/effector/plugin.tsv && test -f lift/plugins/emphasis/plugin
 - 禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。FL の製品名・変数名は書いてよい。
 - sleep・timeout のコマンド・nohup・末尾の `&` は使わない。一時ファイルは `.tmp-*` に置き、終わったら消す。
 - `git add` は、変えたファイルを 1 つずつ指定する(`git add -A`・`git add .` は使わない)。
-- 3 本の `plugin.tsv` は、この Issue の commit に含める(判定は commit した木で行う)。
+- 3 本の `plugin.tsv` は、この Issue の commit に含める(判定は commit したツリーで行う)。
 - `lift/` に触れるので、判定が通って push されると、main の `deploy.yml` が動く。報告に書く。
 
 ## 作業の進め方
@@ -115,4 +115,4 @@ test -f lift/plugins/effector/plugin.tsv && test -f lift/plugins/emphasis/plugin
 
 - blocked_by: なし。
 - #1434・#1435・#1436・#1437・#1438・#1439・#1442・#1443・#1444・#1446・#1448 は、この Issue を前提にする。
-- 同じ束の #{{252}}(runtime に無い import の実装)と #{{253}}(共有の DLL の行)と、同じファイルを変えることがあり得る。衝突は、後から入る方が直す。
+- 同じバッチの #{{252}}(runtime に無い import の実装)と #{{253}}(共有の DLL の行)と、同じファイルを変えることがあり得る。衝突は、後から入る方が直す。

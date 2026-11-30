@@ -24,14 +24,14 @@ project: signature-studio/3
 - 事実 1(#1365 の判定。PM の記録): blend2d の GitHub への接続が 133 秒で失敗し、作業が落ちた。
 - 事実 2(#1355 の作業。PM の記録): 取得が 403 で失敗した。取り直すと通った。
 - 今の取得(`lift/crates/fe-build/src/main.rs` の `blend2d_clone`): `git clone` で全履歴を取り、`git -C … checkout` で固定の commit に合わせ、`patch -p1` で `lift/harness/b2d1/b2d3-compop.patch` を当て、`CheckSources` で一覧を検査する。取得の再試行は無く、1 回の失敗で `fe-build engine` が止まる。
-- 固定の値: 版(commit)は `main.rs` の `BLEND2D_REV`(a7f947677e85441abe1769586d3bb935b4086a07)。同じ commit の tarball(GitHub のアーカイブ)の SHA-256 は、`lift/harness/b2d1/build_upstream.sh` の `SHA` の既定値(391a57ad2508ab2291ad04b39b0a82d78473662b6d3029dbaf18de06165ea1f0。計測は 2026-11-03)。この道具は旧の opt-in の道具で、engine の作りには使われない。その取得の形(`curl` で tarball を取り、SHA-256 を検査し、`tar -xzf` で `--strip-components=1` して展開する)を使ってよい。
-- GitHub はアーカイブを作り直すことがあり、同じ commit でも SHA-256 が変わりうる(`build_upstream.sh` の注釈)。
+- 固定の値: 版(commit)は `main.rs` の `BLEND2D_REV`(a7f947677e85441abe1769586d3bb935b4086a07)。同じ commit の tarball(GitHub のアーカイブ)の SHA-256 は、`lift/harness/b2d1/build_upstream.sh` の `SHA` の既定値(391a57ad2508ab2291ad04b39b0a82d78473662b6d3029dbaf18de06165ea1f0。計測は 2026-11-03)。このツールは旧の opt-in のツールで、engine の作りには使われない。その取得の形(`curl` で tarball を取り、SHA-256 を検査し、`tar -xzf` で `--strip-components=1` して展開する)を使ってよい。
+- GitHub はアーカイブを作り直すことがあり、同じ commit でも SHA-256 が変わりうる(`build_upstream.sh` のコメント)。
 
 ## 読む物
 
 - `lift/crates/fe-build/src/main.rs`: 24〜27 行付近(blend2d の定数)、171 行付近(`blend2d_clone`)、237 行付近(`plan` の blend2d の stage)、325 行付近(`exec`)、351 行付近(`run`)、448 行付近(`sha256_hex`。既存。tarball の検査に使える)、602 行付近からのテスト(`plans_match_recorded_texts`)
 - `lift/crates/fe-build/tests/plan/engine.txt`(先頭の `stage blend2d` の 6 行。上のテストが比べる記録)
-- `lift/harness/b2d1/build_upstream.sh`(冒頭の注釈と、`COMMIT`・`SHA`・取得の行。読むだけ)
+- `lift/harness/b2d1/build_upstream.sh`(冒頭のコメントと、`COMMIT`・`SHA`・取得の行。読むだけ)
 - `lift/harness/b2d1/blend2d-sources.txt`・`lift/harness/b2d1/b2d3-compop.patch`(取得の後の処理。読むだけ)
 - `.github/workflows/deploy.yml`(`fe-build engine` を呼ぶ。読むだけ)
 - `.github/workflows/agent.yml` の extract ジョブ(R2 のキャッシュの作り方の例。読むだけ)
@@ -45,7 +45,7 @@ project: signature-studio/3
    - 失敗のたびに、標準エラーに 1 行を出す: 何回目か(`attempt 2/4` の形)、取得元(commit のアーカイブ。秘密を含まない)、エラー(curl の終了の状態と標準エラーの 1 行。SHA-256 の不一致なら、期待の値と得た値)。
    - 4 回とも失敗したら、`fe-build` は失敗で止まる(終了の状態は 0 以外)。
 4. 取得済みの物の再利用: `lift/out-app/` の tarball が在り、SHA-256 が固定の値と一致すれば、取得の試行をしない。展開は毎回やり直す(`lift/out-app/b2d-src` は受け入れの `rm -rf` の対象)。一致しない tarball は捨てて、取り直す。
-5. 取得の処理と待ちの処理を、関数として差し替えられる形にする(試験で、実際には取らず、実際には待たない)。
+5. 取得の処理と待ちの処理を、関数として差し替えられる形にする(テストで、実際には取らず、実際には待たない)。
 6. 記録の更新: `tests/plan/engine.txt` の blend2d の行は、新しい手順に合わせて直してよい。記録の rt の件数の不一致(既存。PM の記録では 91 と 90 で、f4cffe71 以来)は、この Issue の範囲外なので直さない。
 
 ## 受け入れ
@@ -54,7 +54,7 @@ project: signature-studio/3
 cargo test --locked --manifest-path lift/Cargo.toml -p fe-build blend2d_fetch_ && cargo build --release --locked --manifest-path lift/Cargo.toml && rm -rf lift/out-app/b2d-src lift/out-app/gen && lift/target/release/fe-build engine
 ```
 
-試験の名前は `blend2d_fetch_` で始める。次の試験を入れる(偽の取得と偽の待ちを使う。ネットワークを使わない。試験で一時ファイルを作るなら、リポジトリの中の `.tmp-*` に作り、試験の最後に消す。バイト列を受ける形にしてファイルを作らなくてもよい)。
+テストの名前は `blend2d_fetch_` で始める。次のテストを入れる(モックの取得とモックの待ちを使う。ネットワークを使わない。テストで一時ファイルを作るなら、リポジトリの中の `.tmp-*` に作り、テストの最後に消す。バイト列を受ける形にしてファイルを作らなくてもよい)。
 - 2 回失敗して 3 回目に成功する → 全体が成功する。試行は 3 回。待ちは 10 秒・30 秒。
 - 4 回失敗する → 全体が失敗する。試行は 4 回。待ちは 10 秒・30 秒・60 秒。
 - 固定の SHA-256 と一致する tarball が在る → 取得の試行は 0 回。
@@ -62,14 +62,14 @@ cargo test --locked --manifest-path lift/Cargo.toml -p fe-build blend2d_fetch_ &
 
 判定の基準:
 - 試験 `blend2d_fetch_` が全て通る。
-- `fe-build engine` が、GitHub からの実際の取得で通る(受け入れの最後の段)。
+- `fe-build engine` が、GitHub からの実際の取得で通る(受け入れの最終ステップ)。
 - 取得した tarball の SHA-256 が、固定の値と一致する(`sha256sum` の出力を報告に貼る)。
 
 ## 報告の規則
 
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
-- 「直った」と書かず、試験の結果と取得の結果で書く。出力の行を付ける。
-- 報告に書く: 変えたパス(`lift/crates/fe-build/` の中。`lift/` の変更は main への push で `deploy.yml` を動かすので、その旨)、固定した commit と SHA-256、受け入れの `fe-build engine` の取得の試行の回数と、失敗の行(`attempt n/4`)の有無、試験の名前と結果、R2 のキャッシュのための材料(`lift/out-app/` の tarball の名前と、その SHA-256。PM が extract ジョブの鍵を決める)。SHA-256 が一致しなかった場合は、得た値。
+- 「直った」と書かず、テストの結果と取得の結果で書く。出力の行を付ける。
+- 報告に書く: 変えたパス(`lift/crates/fe-build/` の中。`lift/` の変更は main への push で `deploy.yml` を動かすので、その旨)、固定した commit と SHA-256、受け入れの `fe-build engine` の取得の試行の回数と、失敗の行(`attempt n/4`)の有無、テストの名前と結果、R2 のキャッシュのための材料(`lift/out-app/` の tarball の名前と、その SHA-256。PM が extract ジョブのキーを決める)。SHA-256 が一致しなかった場合は、得た値。
 
 ## 制約
 
@@ -82,7 +82,7 @@ cargo test --locked --manifest-path lift/Cargo.toml -p fe-build blend2d_fetch_ &
 ## 作業の進め方
 
 - engine の作り直しは約 35 分。ビルドは、フォアグラウンドで、シェルツールの `timeout` 引数に大きい値(最大 5400000)を渡して待つ。
-- 試験は取得を伴わない単体試験なので速い。先に試験を通してから、engine を作る。
+- テストは取得を伴わない単体テストなので速い。先にテストを通してから、engine を作る。
 - 開始から 4 時間 30 分を過ぎたら、受け入れが通らなくても、作業ツリーを commit して、報告を書いて終える。
 - 作業の最後に、受け入れが通らなくても、作業ツリーを commit する。
 
@@ -95,6 +95,6 @@ cargo test --locked --manifest-path lift/Cargo.toml -p fe-build blend2d_fetch_ &
 
 ## 前回の試行で分かったこと(2 回目の試行の前に)
 
-1 回目の試行(run 45348033333)は、判定が通ったが、main への push で `lift/crates/fe-build/src/main.rs` が衝突した。同じ時間に、deploy の門の廃止(`upload_gated_steps` と `verified`・`root` の読みの削除。commit `669c09f2`)が、同じファイルに入ったため。
+1 回目の試行(run 45348033333)は、判定が通ったが、main への push で `lift/crates/fe-build/src/main.rs` が衝突した。同じ時間に、deploy のゲートの廃止(`upload_gated_steps` と `verified`・`root` の読みの削除。commit `669c09f2`)が、同じファイルに入ったため。
 
-前回の変更(commit `1edc54fa`: blend2d の取得を tarball + SHA-256 照合 + 最大 4 回の再試行(待ち 10・30・60 秒) + 取得済みの再利用に変えた。試験は取得と待ちを差し替えて、ネットワークを使わない)は、作業ツリーに載る(`.prior-work.md`)。**載せる時に `main.rs` が衝突したら、前回の変更の意図を保ち、main の変更(`upload_gated_steps` の削除)を消さずに、解く**。解いた後、`cargo test -p fe-build`(再試行の試験)と受け入れを通す。既存の失敗 `plans_match_recorded_texts`(`engine.txt` の rt の件数 91 と 90)は、範囲外。
+前回の変更(commit `1edc54fa`: blend2d の取得を tarball + SHA-256 照合 + 最大 4 回の再試行(待ち 10・30・60 秒) + 取得済みの再利用に変えた。テストは取得と待ちを差し替えて、ネットワークを使わない)は、作業ツリーに載る(`.prior-work.md`)。**載せる時に `main.rs` が衝突したら、前回の変更の意図を保ち、main の変更(`upload_gated_steps` の削除)を消さずに、解く**。解いた後、`cargo test -p fe-build`(再試行の試験)と受け入れを通す。既存の失敗 `plans_match_recorded_texts`(`engine.txt` の rt の件数 91 と 90)は、範囲外。

@@ -85,20 +85,24 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
   const j = new RegJournal();
   const loaded = j.load(buf);
   let bytes = size;
-  const rewrite = (): void => {
+  const rewrite = (): boolean => {
     const img = j.image();
-    h.truncate(0);
-    h.write(img, { at: 0 });
-    h.flush();
-    bytes = img.length;
+    try {
+      // Write compacted image at offset 0 BEFORE truncating, so QuotaExceededError or I/O failure never wipes hkcu.log to 0 bytes.
+      if (img.length > 0) h.write(img, { at: 0 });
+      h.flush();
+      if (img.length < bytes) {
+        h.truncate(img.length);
+        h.flush();
+      }
+      bytes = img.length;
+      return true;
+    } catch (e) {
+      log('warn', `compacting the registry failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+      return false;
+    }
   };
-  try {
-    if (loaded.dropped > 0 || (bytes > COMPACT_MIN && bytes > 2 * j.liveBytes)) rewrite();
-  } catch (e) {
-    try { h.close(); } catch { /* not open */ }
-    log('warn', `the registry is not kept: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
-    return null;
-  }
+  if (loaded.dropped > 0 || (bytes > COMPACT_MIN && bytes > 2 * j.liveBytes)) rewrite();
   const saved = j.image();
   let broken = false, warned = false;
   const refuse = (why: string): false => {

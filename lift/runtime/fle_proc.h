@@ -53,15 +53,6 @@ void fle_imp_SetLastError(void);
  * kernel32!SetThreadErrorMode: BOOL SetThreadErrorMode(DWORD dwNewMode, LPDWORD lpOldMode). ecx, rdx. */
 void fle_imp_SetErrorMode(void);
 void fle_imp_SetThreadErrorMode(void);
-/* Issue #1386 (Python's time and error handling): kernel32!GetErrorMode: UINT f(void). kernel32!GetProcessTimes: BOOL f(HANDLE rcx, LPFILETIME rdx, LPFILETIME r8,
- * LPFILETIME r9, LPFILETIME [rsp+0x28]). kernel32!GetThreadTimes: the same form for a thread handle. Only the pseudo handles (fle_proc.c). */
-void fle_imp_GetErrorMode(void);
-void fle_imp_GetProcessTimes(void);
-void fle_imp_GetThreadTimes(void);
-/* kernel32!GetExitCodeProcess: BOOL f(HANDLE rcx, LPDWORD rdx). The pseudo handle only (STILL_ACTIVE). kernel32!NeedCurrentDirectoryForExePathW: BOOL f(LPCWSTR rcx): FALSE when
- * NoDefaultCurrentDirectoryInExePath is defined. Both in fle_proc.c. */
-void fle_imp_GetExitCodeProcess(void);
-void fle_imp_NeedCurrentDirectoryForExePathW(void);
 
 /* kernel32!SetPriorityClass: BOOL f(HANDLE, DWORD). rcx, edx. kernel32!SetThreadPriority: BOOL f(HANDLE, int).
  * rcx, edx. Only the pseudo handles are accepted. */

@@ -191,7 +191,7 @@ static void get_module_handle(const char *api, int wide)
     uint64_t i;
 
     if (p == 0) {
-        /* Issue #1499 (段 B): on the thread of a program started by ShellExecute, the file that made the process is the program's image */
+        /* Issue #1499 (Phase B): on the thread of a program started by ShellExecute, the file that made the process is the program's image */
         uint64_t prog = FLE_REALMOD_PRESENT() ? fle_realmod_running_base() : 0;
         R[0] = prog != 0 ? prog : FLE_EXE_HANDLE;
         return;
@@ -377,6 +377,43 @@ void fle_imp_ILFree(void)
     fle_ole_il_free("ILFree", R[1]);
 }
 
+/* Runtime-answered GetProcAddress exports that do not require regenerating fle_resp_table
+ * (pseudo-VA range FLE_RT_PROC_BASE = 0x7FF960000000, step 0x10; dispatched via fle_win_try_thunk). */
+#define FLE_RT_PROC_BASE UINT64_C(0x7FF960000000)
+#define FLE_RT_PROC_STEP UINT64_C(0x10)
+extern void fle_imp_NormalizeString(void) __attribute__((weak));
+
+static void fle_rt_RtlCaptureStackBackTrace(void)
+{
+    /* USHORT RtlCaptureStackBackTrace(ULONG FramesToSkip rcx, ULONG FramesToCapture rdx, PVOID *BackTrace r8, PULONG BackTraceHash r9). */
+    if (R[9] != 0) fle_st(R[9], 4, 0);
+    R[0] = 0;
+}
+
+static uint64_t fle_rt_proc_lookup(const char *mod, const char *name)
+{
+    if (fle_imp_NormalizeString != NULL && strcmp(name, "NormalizeString") == 0 &&
+        (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0))
+        return FLE_RT_PROC_BASE;
+    if (strcmp(name, "RtlCaptureStackBackTrace") == 0 &&
+        (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0 || strcmp(mod, "ntdll.dll") == 0))
+        return FLE_RT_PROC_BASE + FLE_RT_PROC_STEP;
+    return 0;
+}
+
+int fle_modules_try_proc(uint64_t va)
+{
+    if (va == FLE_RT_PROC_BASE && fle_imp_NormalizeString != NULL) {
+        fle_imp_NormalizeString();
+        return 1;
+    }
+    if (va == FLE_RT_PROC_BASE + FLE_RT_PROC_STEP) {
+        fle_rt_RtlCaptureStackBackTrace();
+        return 1;
+    }
+    return 0;
+}
+
 void fle_imp_GetProcAddress(void)
 {
     uint64_t h = R[1], np = R[2], idx, i, n;
@@ -493,6 +530,13 @@ void fle_imp_GetProcAddress(void)
                 R[0] = fle_resp_table[i].va;
                 return;
             }
+        }
+    }
+    {
+        uint64_t rt_va = fle_rt_proc_lookup(mod, name);
+        if (rt_va != 0) {
+            R[0] = rt_va;
+            return;
         }
     }
     fprintf(stderr, "missing-proc: GetProcAddress %s \"%s\" %u\n", mod, name, (unsigned)FLE_ERROR_PROC_NOT_FOUND);

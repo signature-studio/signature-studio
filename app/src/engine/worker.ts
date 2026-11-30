@@ -16,7 +16,7 @@ import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from './filedlg.ts';
 import { osStateKey, osStateOf } from './os-state.ts';
 import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts';
 import { sceneGen } from './desk-gl.ts';
-import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
+import { DeskGate, PRESENTER_IMAGE, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
 import { RingReader, takenAtSchedulerPoint } from '../input/ring.ts';
 import { IN, SC } from '../input/events.ts';
 import { openRegState, REG_STATE_LIMIT, type RegState } from './regstore.ts';
@@ -88,7 +88,7 @@ async function handle(m: ToWorker): Promise<void> {
     case 'guest-text': guestText(m.markers, m.radius); break;
     case 'settings-redraw': if (fruity?.redrawTree(m.lid)) driver?.wake(); break;
     case 'window-api-trace': fruity?.windowApiTrace(m.on); break;
-    case 'hz': hzWanted = m.hz; ensureDriver()?.setHz(m.hz); break;   // Issue #1402: the engine is paced at the page's rate from its next idle
+    case 'hz': hzWanted = m.hz; activeHz = m.hz; ensureDriver()?.setHz(m.hz); break;   // Issue #1402: the engine is paced at the page's rate from its next idle
     case 'webview2-loaded': onWebView2Loaded(); break;
     case 'webview2-message': log('info', `the page posted a message to the engine's WebView2 (${m.json.length} characters): the engine has no WebMessageReceived model yet, so it is not delivered`); break;
     case 'clipboard-text': fruity?.answerClipRead(m.id, m.text); break;   // #1389: the engine waits for this answer (its JSPI import)
@@ -110,6 +110,8 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   port = m.desk.port;
   port.onmessage = (ev: MessageEvent<RenderToEngine>) => onRender(ev.data);
   gate = new DeskGate(m.desk.ctl);
+  const envHz = Number(m.manifest.engine.env?.FLE_DWM_HZ);
+  if (Number.isFinite(envHz) && envHz >= 24 && envHz <= 1000) activeHz = envHz;
   if (!m.assets.glue || !m.assets.dll || !m.assets.seed) throw new Error('the emscripten engine needs the glue, the seed pack and the DLL pack');
   regState = await openRegState(log);
   if (regState) mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
@@ -138,15 +140,18 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     clipProbe: (id) => post({ t: 'clipboard-probe', id }),      // #1406: the engine's question about the formats asks the page whether there is text
     inputPoll,
     inputDone,
-    deskPoll: deskNotify,
   };
   // the engine reads its packs from the bytes the page loaded (decision 0221: the libc file calls are answered from them)
   const dllPack = hostPackFromBytes(m.assets.dll);
   const seedPack = hostPackFromBytes(m.assets.seed);
   mark('pack_source_dll', { how: 'memory' });
   mark('pack_source_seed', { how: 'memory' });
-  // Issue #1314: the lazy files are in the host files from the start; a read that comes before their bytes waits for them (lazy-file.ts)
-  const lazy = (m.assets.lazy ?? []).map((l) => new LazyFileSource(l, { timeoutMs: LAZY_TIMEOUT_MS, onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }) }));
+  // Issue #1314: the lazy files are in the host files from the start; a read that comes before their bytes signals 'lazy-need' immediately and waits for delivery (lazy-file.ts)
+  const lazy = (m.assets.lazy ?? []).map((l) => new LazyFileSource(l, {
+    timeoutMs: LAZY_TIMEOUT_MS,
+    onNeed: (path) => post({ t: 'lazy-need', path }),
+    onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
+  }));
   fruity = await FruityEngine.create(m.manifest, { module: m.assets.module, glue: m.assets.glue, seed: seedPack, dll: dllPack, lazy }, host);
   log('info', `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`);
   post({ t: 'ready', kind: m.manifest.engine.kind });
@@ -158,6 +163,8 @@ let lastLagLog = -1e9;
 
 /** Issue #1402: the page's last rate of requestAnimationFrame (cmd 'hz'), kept until the driver exists to take it */
 let hzWanted: number | null = null;
+let activeHz = 60;
+const movePaceMs = (): number => Math.max(2, Math.min(8, Math.floor(1000 / Math.max(60, activeHz))));
 // the engine instance exists only once run() has instantiated the wasm, so the driver is made at the first idle or the first input
 function ensureDriver(): IdleDriver | null {
   if (driver || !fruity) return driver;
@@ -192,7 +199,9 @@ function ensureDriver(): IdleDriver | null {
       if (deskReady) {
         const seqs = expanded.map((x) => x.seq);
         try {
-          if (!gate?.busy && (gate?.want || performance.now() - lastWantAt >= 50)) deskTick(false, seqs);
+          const now = performance.now();
+          const swBlocked = gate?.presenter === PRESENTER_IMAGE && now - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
+          if (!gate?.busy && !swBlocked && (gate?.want || now - lastWantAt >= 12)) deskTick(false, seqs);
           else pushDeferredAnswers(seqs);
         } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
       }
@@ -213,7 +222,7 @@ function ensureDriver(): IdleDriver | null {
       const at = performance.now();
       if (at - lastLagLog > 5000) { lastLagLog = at; log('warn', `the virtual clock fell ${(lagCutTicks / 10000).toFixed(0)} ms further behind the wall clock than the cap allows (S-clk-maxlag); it stays behind (no virtual time is skipped)`); lagCutTicks = 0; }
     },
-  }, { maxLeadMs: 1, maxLagMs: 10 });
+  }, { maxLeadMs: 1, maxLagMs: 50 });
   if (hzWanted !== null) driver.setHz(hzWanted);
   return driver;
 }
@@ -228,7 +237,20 @@ function onInput(seq: number, tPage: number, ev: import('../input/events.ts').Ra
 // Before: an input waited in the ring until the engine reached an idle (the Worker's event loop ran only then), 133 ms (median, a click during playback) when the mixer is behind real time. Now the runtime takes the records at its next
 // scheduler point and queues them with the functions the exports use; this file stages the records into the runtime's buffer and keeps the books; the answer (a present that changed a pixel) is tried every INLINE_TRY_MS from here
 // too, since the Worker's own turn comes only at the idle. Nothing here calls a wasm export except deskTick (the present), which the idle path calls as well.
-const RING_REC = 8, INLINE_TRY_MS = 4, INLINE_GIVEUP_MS = 150, MOVE_PACE_MS = 8;
+const RING_REC = 8, INLINE_TRY_MS = 4, INLINE_GIVEUP_MS = 150, MID_PAINT_DEFER_MS = 16;
+let midPaintSince = 0;
+function sceneReadyToPresent(api: DeskApi | null): boolean {
+  if (!deskScene || !api?.sceneDirty) return true;
+  const d = api.sceneDirty();
+  if (d === 0) { midPaintSince = 0; return false; }
+  if (d === 2) {
+    const now = performance.now();
+    if (midPaintSince === 0) midPaintSince = now;
+    if (now - midPaintSince < MID_PAINT_DEFER_MS) return false;
+  }
+  midPaintSince = 0;
+  return true;
+}
 type StagedSeq = { seq: number; tPage: number };
 type SchedulableInput = import('../input/events.ts').MouseRaw | import('../input/events.ts').KeyRaw | import('../input/events.ts').DisplayRaw;
 let pendingMove: { ev: import('../input/events.ts').MouseRaw; seqs: StagedSeq[] } | null = null;
@@ -267,28 +289,37 @@ function ensureMemI32(mem: WebAssembly.Memory): Int32Array {
 function readSettled(ptr: number, max: number): number {
   const mem = fruity?.memory;
   if (!mem) return 0;
-  return ensureMemI32(mem)[(ptr >> 2) + max * RING_REC] ?? 0;
+  return ensureMemI32(mem)[(ptr >>> 2) + max * RING_REC] ?? 0;
 }
 function serviceRenderWant(): void {
   if (!deskReady || !gate || !gate.want || gate.busy) return;
+  const mode = gate.presenter;
+  if (mode === PRESENTER_NONE) return;
+  if (mode === PRESENTER_IMAGE) {
+    const swMinMs = driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS;
+    if (performance.now() - lastSwPresentAt < swMinMs) return;
+  }
+  if (mode === PRESENTER_SCENE) sceneOn();
   const api = compositor();
-  if (deskScene && api?.sceneDirty && api.sceneDirty() === 0) return;
+  if (!sceneReadyToPresent(api)) return;
   try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
 }
 function clearMoveTimer(): void {
   if (moveFlushTimer !== null) { cancelDeadlineWait(moveFlushTimer); moveFlushTimer = null; }
 }
 function inputPoll(ptr: number, max: number): number {
-  noteSwitch(true);
-  deskPoll();   // Issue #1520: before the driver exists too (the start-up): the picture is shown at the scheduler's points
+  noteSwitch();
+  sendDeskReady();
+  serviceRenderWant();   // honour render-worker rAF wants during startup (splash) as well as steady state
+  deskPoll();            // fallback during long non-idle runs when rAF want hasn't arrived yet
   const d = driver, mem = fruity?.memory;
   if (!ring || !d || !d.ready || !mem) return 0;
-  if (d.awaitingCount > inlineSettledCount && inlineSince !== 0 && readSettled(ptr, max) === 1) {
+  const settled = readSettled(ptr, max) === 1;
+  if (d.awaitingCount > inlineSettledCount && inlineSince !== 0 && settled) {
     inlineSettledCount = d.awaitingCount;
   }
-  serviceRenderWant();
   if (ring.pending === 0 && pendingMove === null) { if (d.awaitingCount > 0) answerInline(); return 0; }
-  const i32 = ensureMemI32(mem), base = ptr >> 2;
+  const i32 = ensureMemI32(mem), base = ptr >>> 2;
   inlineStaged.length = 0;
   const stage = (ev: SchedulableInput, seqs: StagedSeq[]): void => {
     const o = base + inlineStaged.length * RING_REC;
@@ -305,7 +336,7 @@ function inputPoll(ptr: number, max: number): number {
     drained = true;
     if (e.k === 'mouse' && e.kind === IN.MOVE) {
       if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
-      else { pendingMove.ev = e; pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage }); }
+      else { pendingMove.ev = e; pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage }); d.noteMerged(1); }
       return true;
     }
     const needSlots = pendingMove !== null ? 2 : 1;
@@ -321,7 +352,10 @@ function inputPoll(ptr: number, max: number): number {
   });
   if (pendingMove !== null && inlineStaged.length < max) {
     const now = performance.now();
-    if (now - lastMoveInjectAt >= MOVE_PACE_MS) {
+    const api = compositor();
+    const paintingUnc = deskScene && api?.sceneDirty ? api.sceneDirty() === 2 : false;
+    const elapsed = now - lastMoveInjectAt;
+    if ((!paintingUnc && (settled || elapsed >= movePaceMs())) || elapsed >= MID_PAINT_DEFER_MS) {
       clearMoveTimer();
       stage(pendingMove.ev, pendingMove.seqs);
       pendingMove = null;
@@ -335,7 +369,7 @@ function inputPoll(ptr: number, max: number): number {
 function inputDone(ptr: number, n: number): void {
   const d = driver, mem = fruity?.memory;
   if (!d || !mem) { inlineStaged.length = 0; return; }
-  const i32 = ensureMemI32(mem), base = ptr >> 2, at = nowAbs();
+  const i32 = ensureMemI32(mem), base = ptr >>> 2, at = nowAbs();
   const done: { seq: number; tPage: number; tInject: number; ev: import('../input/events.ts').RawInput }[] = [];
   for (let i = 0; i < n; i++) {
     const st = inlineStaged[i];
@@ -368,13 +402,15 @@ function answerInline(): void {
   if (!d || d.awaitingCount === 0 || !deskReady || inlineSince === 0) return;
   const t = performance.now();
   if (inlineSettledCount === 0) { if (t - inlineSince >= INLINE_GIVEUP_MS) completeInline(false); return; }
-  if (gate?.busy) return;
-  if (gate?.want) {
-    inlineTryAt = t;
-    try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
-  } else if (t - inlineTryAt >= INLINE_TRY_MS && t - lastWantAt >= 50) {
-    inlineTryAt = t;
-    try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+  const swBlocked = gate?.presenter === PRESENTER_IMAGE && t - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
+  if (!gate?.busy && !swBlocked && sceneReadyToPresent(compositor())) {
+    if (gate?.want) {
+      inlineTryAt = t;
+      try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+    } else if (t - inlineTryAt >= INLINE_TRY_MS && t - lastWantAt >= 12) {
+      inlineTryAt = t;
+      try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+    }
   }
   if (d.awaitingCount > 0 && performance.now() - inlineSince >= INLINE_GIVEUP_MS) completeInline(false);
 }
@@ -471,12 +507,8 @@ async function start(): Promise<void> {
   await startFruity(fruity);
 }
 
-/** Issue #1383: the saved registry is closed when the run ends; after an error it is dropped first (the next start begins from the seed: the saved values may be what stopped it) */
-function closeRegState(dropped: boolean): void {
-  if (regState && dropped) {
-    regState.discard();
-    log('warn', 'the engine stopped with an error: the saved registry is dropped, and the next start begins from the seed');
-  }
+/** Issue #1383: close the saved registry cleanly when the run ends; never auto-wipe user state on crash */
+function closeRegState(): void {
   regState?.close();
   regState = null;
 }
@@ -503,7 +535,7 @@ async function startFruity(f: FruityEngine): Promise<void> {
   runEnded = true;
   clearMoveTimer();
   pendingMove = null;
-  closeRegState(result.kind === 'trap' || (result.kind === 'exit' && result.code !== 0));
+  closeRegState();
   stopAudioReport();
   flushLogs();
   try { deskTick(false); } catch (e) { log('error', `final desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
@@ -539,7 +571,7 @@ function drainRing(): void {
     const e = r.ev;
     if (e.k === 'mouse' && e.kind === IN.MOVE) {
       if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
-      else { pendingMove.ev = e; pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage }); }
+      else { pendingMove.ev = e; pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage }); driver?.noteMerged(1); }
       return;
     }
     flushPendingMoveToDriver();
@@ -547,8 +579,9 @@ function drainRing(): void {
   });
   if (pendingMove !== null) {
     const elapsed = performance.now() - lastMoveInjectAt;
-    if (elapsed >= MOVE_PACE_MS || !driver.ready) flushPendingMoveToDriver();
-    else if (moveFlushTimer === null) moveFlushTimer = deadlineWait(() => { moveFlushTimer = null; flushPendingMoveToDriver(); }, Math.max(0.5, MOVE_PACE_MS - elapsed));
+    const pace = movePaceMs();
+    if (driver.isIdle || !driver.ready || elapsed >= pace) flushPendingMoveToDriver();
+    else if (moveFlushTimer === null) moveFlushTimer = deadlineWait(() => { moveFlushTimer = null; flushPendingMoveToDriver(); }, Math.max(0.5, pace - elapsed));
   }
   if (n) deskCounters.ringReads++;
 }
@@ -585,7 +618,11 @@ function onRender(m: RenderToEngine): void {
     case 'want':
       sendDeskReady();
       if (gate && !gate.want) break;
-      else deskTick(true);
+      if (gate?.presenter === PRESENTER_IMAGE) {
+        const swMinMs = driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS;
+        if (performance.now() - lastSwPresentAt < swMinMs) { renderNoChange(); break; }
+      }
+      deskTick(true);
       break;
     case 'resync': compositor()?.resync(); break;
     case 'scene-mode': sceneOn(); break;
@@ -599,7 +636,7 @@ function syncFront(): void {
   const api = compositor(), mem = fruity?.memory;
   frontDirty = false;
   if (!api?.front || !mem) return;
-  const p = api.front();
+  const p = api.front() >>> 0;
   const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
   const n = Math.min(words[0] ?? 0, FRONT_MAX);
   const rects = Array.from(words.subarray(1, 1 + 4 * n));
@@ -613,7 +650,7 @@ function syncFront(): void {
 function deskTick(reply: boolean, seqs?: number[]): boolean {
   const api = compositor(), mem = fruity?.memory;
   if (!api || !mem || !gate) { if (reply) renderNoChange(); return false; }
-  if (gate.busy) { if (reply) renderNoChange(); return false; }
+  if (gate.busy || deskDumpWaiting > 0) { if (reply) renderNoChange(); return false; }
   const settledN = inlineSettledCount;   // decision 0280, L1c: read before the compose: the picture of this compose is composed after it
   const t0 = performance.now();
   const ptr = deskScene && api.scene ? api.scene() : api.compose();
@@ -630,6 +667,7 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
     const now = performance.now();
     gate.clearWant();
     lastWantAt = now;
+    if (gate.presenter === PRESENTER_IMAGE) lastSwPresentAt = now;
     gate.publish(gen);
     framesSent++;
     if (settledN > 0) answers = completeInline(true, settledN);   // decision 0280: the inputs the runtime took inline are answered by the first change that shows something
@@ -695,42 +733,39 @@ function sceneOn(): void {
 // (inputPoll) bring the picture up to date too: at most every DESK_POLL_MS, and only when no idle came for that long (at an idle the render Worker's own question does it). A compose waits for a presenter
 // to exist (the shared block says which): the first one must show the whole picture, and nothing composed before it would be shown.
 // Issue #1548: kept at 50 ms. At 8 ms the picture's rate in the start did not move (4 a second both ways, far under the 20 of this cap), and it would add composes while the engine runs without an idle
-const DESK_POLL_MS = 50;
+const DESK_POLL_MS = 8;
+const DESK_POLL_SW_BOOT_MS = 80;
+const DESK_POLL_SW_ACTIVE_MS = 33;
 let deskPollAt = -Infinity;
+let lastSwPresentAt = -Infinity;
 let idleAt = -Infinity;
 
 // Issue #1548: the start's counts, before the first idle: the scheduler's points (switches), the longest stretch between two of them (ms), the composes and the composes that changed the picture.
 // They go to the page once, with the first idle (the page's details: start_counts), so that a measurement can read them; nothing here changes what the engine does.
-// Issue #1578: the offers of a compose are the scheduler's points and the slice ends inside a callback (deskNotify). gapMaxMs is the longest stretch between two offers of either kind; schedGapMaxMs is the
-// Issue #1548 definition (between two scheduler points only), kept so that the two can be read side by side; offers counts the slice ends that offered.
-const startCounts = { switches: 0, gapMaxMs: 0, schedGapMaxMs: 0, offers: 0, composes: 0, changes: 0 };
-let lastSwitchAt = -Infinity, lastSchedAt = -Infinity;
+const startCounts = { switches: 0, gapMaxMs: 0, composes: 0, changes: 0 };
+let lastSwitchAt = -Infinity;
 let startMarked = false;
-function noteSwitch(sched: boolean): void {
+function noteSwitch(): void {
   if (driver?.ready) return;
   const w = performance.now();
   if (lastSwitchAt > -Infinity) startCounts.gapMaxMs = Math.max(startCounts.gapMaxMs, w - lastSwitchAt);
   lastSwitchAt = w;
-  if (!sched) { startCounts.offers++; return; }
-  if (lastSchedAt > -Infinity) startCounts.schedGapMaxMs = Math.max(startCounts.schedGapMaxMs, w - lastSchedAt);
-  lastSchedAt = w;
   startCounts.switches++;
-}
-/** Issue #1578: a slice end of the engine inside a callback (lift/runtime/fle_thread.c, fle_progress_slice; the runtime asks only while no window table is being written): the same offer as a
- * scheduler point makes (deskPoll: at most every DESK_POLL_MS). Nothing is read from the input ring and nothing is queued here. */
-function deskNotify(): void {
-  noteSwitch(false);
-  deskPoll();
 }
 function deskPoll(): void {
   const t = performance.now();
-  if (t - deskPollAt < DESK_POLL_MS || t - idleAt < DESK_POLL_MS) return;
+  const sw = gate?.presenter === PRESENTER_IMAGE;
+  const pollMs = sw ? (driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS) : DESK_POLL_MS;
+  if (t - deskPollAt < pollMs || t - idleAt < pollMs) return;
   deskPollAt = t;
-  if (!port || !gate || !fruity) return;
+  if (!port || !gate || !fruity || gate.busy) return;
   sendDeskReady();
   const mode = gate.presenter;
   if (!deskReady || mode === PRESENTER_NONE) return;
   if (mode === PRESENTER_SCENE) sceneOn();
+  if (mode === PRESENTER_IMAGE && t - lastSwPresentAt < pollMs) return;
+  const api = compositor();
+  if (!sceneReadyToPresent(api)) return;
   try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
 }
 
@@ -756,7 +791,10 @@ function renderNoChange(): void {
 }
 
 // A test aid (any display method): the compositor is asked for the whole desktop as the window table is now, and the picture is copied out. With display method D the next present shows everything again as well.
-function deskDump(peek: boolean): void {
+const DESK_DUMP_BUSY_RETRIES = 25;
+const DESK_DUMP_RETRY_MS = 16;
+let deskDumpWaiting = 0;
+function deskDump(peek: boolean, retries = 0): void {
   const api = compositor(), mem = fruity?.memory;
   if (!api || !mem) { post({ t: 'desk-dump-error', message: 'this engine build has no desktop compositor' }); return; }
   // peek: the picture as it is (what the render Worker last read), no compose; dump: the whole picture drawn again from the window table (the next present then shows everything)
@@ -765,12 +803,20 @@ function deskDump(peek: boolean): void {
     renderPost({ t: 'read-pixels' });
     return;
   }
-  if (!peek && gate?.busy) { post({ t: 'desk-dump-error', message: 'the picture is being shown: ask again' }); return; }
+  if (!peek && gate?.busy) {
+    if (retries < DESK_DUMP_BUSY_RETRIES) {
+      deskDumpWaiting++;
+      setTimeout(() => { deskDumpWaiting--; deskDump(false, retries + 1); }, DESK_DUMP_RETRY_MS);
+      return;
+    }
+    post({ t: 'desk-dump-error', message: 'the picture is being shown: ask again' });
+    return;
+  }
   let st: DeskState | null = null;
   if (peek) st = deskPtr ? readDeskState(mem.buffer, deskPtr) : null;
   else { api.resync(); deskPtr = api.compose(); st = readDeskState(mem.buffer, deskPtr); }   // the buffer after compose: it can grow the memory (see DeskPresenter.present)
   if (!st) { post({ t: 'desk-dump-error', message: 'the compositor has no picture yet' }); return; }
-  const data = new Uint8Array(mem.buffer, st.pixels, st.height * st.stride).slice().buffer as ArrayBuffer;   // decision 0271: a SharedArrayBuffer's slice() is a SharedArrayBuffer, which cannot be in the transfer list (DataCloneError in Firefox without WebGL); a Uint8Array's slice() copies into a plain ArrayBuffer
+  const data = new Uint8Array(mem.buffer, st.pixels >>> 0, st.height * st.stride).slice().buffer as ArrayBuffer;   // decision 0271: a SharedArrayBuffer's slice() is a SharedArrayBuffer, which cannot be in the transfer list (DataCloneError in Firefox without WebGL); a Uint8Array's slice() copies into a plain ArrayBuffer
   if (!peek) api.resync();
   post({ t: 'desk-dump', width: st.width, height: st.height, data, windows: api.describe() }, [data]);
 }

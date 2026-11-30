@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// spec/fe-lift-test.test.mjs : tools/fe-lift-test.mjs(cargo test -p fe-lift の失敗を lift/crates/fe-lift/tests/known-failures.txt と比べる道具)を試験する。
-// 解析・判定は、cargo の出力の形を写した合成の文字列で試す(cargo は走らせない)。CLI は、偽の cargo(一時フォルダの node の script を PATH の先頭に置く)で、
+// spec/fe-lift-test.test.mjs : tools/fe-lift-test.mjs(cargo test -p fe-lift の失敗を lift/crates/fe-lift/tests/known-failures.txt と比べるツール)を試験する。
+// 解析・判定は、cargo の出力の形を写した合成の文字列で試す(cargo は走らせない)。CLI は、ダミーの cargo(一時フォルダの node の script を PATH の先頭に置く)で、
 // 再実行の順序・終了コード・報告の文言を試す。一時フォルダはリポジトリの中の .tmp-spec-felift-*(終わりに消す)。終了コード 0 = 全て通った。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -41,7 +41,7 @@ function binary(label, rows, opt = {}) {
   if (fails.length || opt.crash) out.push(`error: test failed, to rerun pass \`--test ${label}\``, 'Caused by:', '  process didn\'t exit successfully: `target/debug/deps/x` (signal: 6, SIGABRT: process abort signal)');
   return out.join('\n') + '\n';
 }
-// 合成の出力: 1 件の build の失敗(cargo の行の形。試験の binary は走らない)
+// 合成の出力: 1 件の build の失敗(cargo の行の形。テストの binary は走らない)
 const buildFail = (item) => `error: could not compile \`fe-lift\` (${item}) due to 1 previous error\n`;
 const run = (text, status = text.includes('FAILED') || text.includes('could not compile') ? 101 : 0) => ({ status, parsed: parseCargoOutput(text) });
 
@@ -95,7 +95,7 @@ try {
   ok('report: 既知のビルドの失敗は、その binary が走っていないと書く', rep.some((l) => l.includes('wall_fr8') && l.includes('走らない')), true);
   ok('report: 新しい失敗は、binary と試験の名前を書く', formatReport(r2, { known }).some((l) => l === '新しい失敗: wall_r new_one'), true);
 
-  // CLI(偽の cargo)
+  // CLI(ダミーの cargo)
   const FAKE_DIR = path.join(TMP, 'bin');
   fs.mkdirSync(FAKE_DIR, { recursive: true });
   fs.writeFileSync(path.join(FAKE_DIR, 'package.json'), '{"type":"commonjs"}\n');
@@ -173,7 +173,7 @@ process.exit(bad ? 101 : 0);
   const k = cli([], { all: [...cfgAll, 'lib', 'bin', 'doc'], builds: ['wall_fr8'], passes: {} }, ['wall_fr8 known_one']);
   ok('cli: 全体の実行で build の失敗が既知なら、失敗の binary を除いて残りを再実行する(文書の試験は別の呼び出し)', [k.status, k.calls.length, k.calls[2].includes('--doc'), k.calls[1].includes('wall_fr8'), k.calls[1].includes('--doc')], [0, 3, true, false, false]);
 
-  // host 依存の試験(tools/fe-lift-host-dependent.txt。CPU の種類で結果が変わる試験の一覧)
+  // host 依存のテスト(tools/fe-lift-host-dependent.txt。CPU の種類で結果が変わるテストの一覧)
   const hostDep = loadKnown('# 注釈\n\nwall_r host_one\nwall_fr8 known_two\n', 'fe-lift-host-dependent');
   const hostFailedKeys = (r) => r.hostFailed.map((f) => `${f.label} ${f.name}`);
   const h1 = judge({ runs: [run(binary('wall_r', [['host_one', 'FAILED'], ['ok_a', 'ok']]))], known, hostDependent: hostDep, expected: ['wall_r'] });

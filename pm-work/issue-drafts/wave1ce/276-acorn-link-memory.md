@@ -13,11 +13,11 @@ project: "signature-studio/3"
 
 ## 目的
 
-`fe-build engine` の link の段で、emscripten の acorn-optimizer(node)が heap を使い切る問題の根本原因を計測し、link に入る JS を減らして、必要な memory を減らす。目標は、node の heap の上限を 4 GB に戻しても build が通ること(acorn-optimizer の最大の常駐量が 3 GB 以下)。目標に届かなければ、測った値と届かない理由を所見に書く。
+`fe-build engine` の link ステップで、emscripten の acorn-optimizer(node)が heap を使い切る問題の根本原因を計測し、link に入る JS を減らして、必要な memory を減らす。目標は、node の heap の上限を 4 GB に戻しても build が通ること(acorn-optimizer の最大の常駐量が 3 GB 以下)。目標に届かなければ、測った値と届かない理由を所見に書く。
 
 ## 背景
 
-- main の `e2e` の build が、`fe-build engine` の link の段で落ちた。emscripten の acorn-optimizer(入力は link の出力の `flengine6.js`。`unsignPointers --closure-friendly --export-es6` で動く)が、node の heap 約 4 GB を使い切り、`FATAL ERROR: Ineffective mark-compacts near heap limit` で止まった。`agent.yml` の作業ジョブも同じ段を通るので、同じ失敗が起きうる。
+- main の `e2e` の build が、`fe-build engine` の link ステップで落ちた。emscripten の acorn-optimizer(入力は link の出力の `flengine6.js`。`unsignPointers --closure-friendly --export-es6` で動く)が、node の heap 約 4 GB を使い切り、`FATAL ERROR: Ineffective mark-compacts near heap limit` で止まった。`agent.yml` の作業ジョブも同じ段を通るので、同じ失敗が起きうる。
 - 応急として、`.github/workflows/e2e.yml` と `.github/workflows/agent.yml` のトップレベルに `NODE_OPTIONS: --max-old-space-size=12288` を足した。根本原因ではない。必要量は未計測で、12 GB を超える需要なら同じ失敗が出る。プラグインを足すほど需要が増える見込み。
 - 最終の glue(`engine-glue.js`)は約 2.3 MB しかないのに、acorn-optimizer が 4 GB を超える。入力の `flengine6.js` が glue よりどれだけ大きいかは、未計測。
 - 読んで分かったこと(所見 `pm-work/findings/acorn-heap-oom.md` の「読んで分かったこと」):
@@ -29,11 +29,11 @@ project: "signature-studio/3"
 
 ## 読む物
 
-- `pm-work/findings/acorn-heap-oom.md`(事実・応急の対処・根本原因の調べ方の 4 段階・次の一手)。
-- `.github/workflows/agent.yml` と `.github/workflows/e2e.yml`(冒頭の `env: NODE_OPTIONS` と、`fe-build engine` の段)。
-- `lift/crates/fe-build/src/main.rs`(`engine` の段。emcc の呼び出し。`engine-glue.js` の生成)、`lift/harness/web/glue.sed`。
+- `pm-work/findings/acorn-heap-oom.md`(事実・応急の対処・根本原因の調べ方の 4 段階階・次の一手)。
+- `.github/workflows/agent.yml` と `.github/workflows/e2e.yml`(冒頭の `env: NODE_OPTIONS` と、`fe-build engine` ステップ)。
+- `lift/crates/fe-build/src/main.rs`(`engine` ステップ。emcc の呼び出し。`engine-glue.js` の生成)、`lift/harness/web/glue.sed`。
 - `lift/harness/web/link.rsp`(リンクの引数)、`lift/crates/fe-wasmgen/src/hybrid.rs`(`exports.rsp` の生成)。
-- `tools/smoke/welcome-flow.mjs`・`tools/boot-check/boot-bundle.mjs`(冒頭の注釈)。
+- `tools/smoke/welcome-flow.mjs`・`tools/boot-check/boot-bundle.mjs`(冒頭のコメント)。
 
 ## やること
 
@@ -43,7 +43,7 @@ project: "signature-studio/3"
 
 ### 1. 計測(所見の「根本原因の調べ方」の 1 と 2)
 
-- 入力の大きさ: link の段の中間の `flengine6.js` を残す。emcc 標準の環境変数 `EMCC_DEBUG=1` か `EMCC_DEBUG_SAVE=1` を、`fe-build engine` の実行にだけ付ける。これはビルドの道具の診断で、製品の経路と既定の値には、新しい環境変数を足さない。残ったファイルの大きさ(バイト)を、`flengine6-js-bytes: <整数>` の行として所見に書く。
+- 入力の大きさ: link ステップの中間の `flengine6.js` を残す。emcc 標準の環境変数 `EMCC_DEBUG=1` か `EMCC_DEBUG_SAVE=1` を、`fe-build engine` の実行にだけ付ける。これはビルドのツールの診断で、製品の経路と既定の値には、新しい環境変数を足さない。残ったファイルの大きさ(バイト)を、`flengine6-js-bytes: <整数>` の行として所見に書く。
 - acorn-optimizer の最大の常駐量: emcc の debug の出力に残る acorn-optimizer の呼び出しの行を、`/usr/bin/time -v` で包み、残した中間ファイルに対して再実行する。`Maximum resident set size`(KB)を MB に直した値を、`acorn-max-rss-mb: <整数>` の行として所見に書く。
 - この 2 つの値は、ビルドの log(CI の step の出力)にも残す。
 - 一時の物は `.tmp-*` に置き、終わったら自分の物だけ消す。
@@ -80,12 +80,12 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - 作業の最初に `date -u` を記録する。**3 時間 15 分を過ぎたら**、受け入れが通らなくても、所見を書き、作業ツリーを commit して、報告を書いて終える。
 - build と計測は前景で直接実行し、シェルツールの `timeout` 引数は 5400000 以下にする。背景で起動して、終わりを待たない。`sleep`・`&`・先頭の `timeout` は使わない。
-- 1 段の作業(計測・内訳・直し・所見)が終わるごとに commit する。`git add` は 1 つずつパスを指定する(`git add -A`・`git add .` は使わない)。
+- 1 ステップの作業(計測・内訳・直し・所見)が終わるごとに commit する。`git add` は 1 つずつパスを指定する(`git add -A`・`git add .` は使わない)。
 - 未 commit の変更を残さない。受け入れが通らなくても、作業ツリーを commit する。
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。計測は、emcc 標準の環境変数と、ビルドの道具の診断だけで行う。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。計測は、emcc 標準の環境変数と、ビルドのツールの診断だけで行う。
 - Python と OCR を使わない。
 - 製品の heap の設計(MAXIMUM_MEMORY の変更など)は、製品の動作に関わるので、確かめてから入れる。依頼者の判断が要る変更は、直さず候補として書く。
 - 応急の `NODE_OPTIONS`(12 GB)は、この Issue では外さない。
@@ -98,4 +98,4 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - blocked_by は無い(起動は即時)。
 - #{{035}}(起動の P1)と製品の起動の経路を共有する。この Issue で製品の JS の内容が変わるなら、#{{035}} の測定の前提が変わるので、所見に書く。
-- #{{275}}(起動の段ごとの測定)と並行してよい(それぞれ別のジョブで動く)。
+- #{{275}}(起動ステップごとの測定)と並行してよい(それぞれ別のジョブで動く)。

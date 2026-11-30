@@ -692,7 +692,7 @@ function summarize(state, opts) {
 }
 
 function markdown(sum, date) {
-  const esc = (s) => String(s).replace(/\|/g, '\\|');
+  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
   const code = (s) => `\`${esc(s)}\``;
   const rows = sum.fingerprints.map((f) => `| ${code(f.fingerprint)} | ${f.count} | ${f.results.join(', ')} | ${f.dprs.join(', ')} | ${f.representativePaths.map(code).join('<br>')} |`).join('\n');
   const four = sum.fourFingerprints.map((f) => {
@@ -711,15 +711,15 @@ function markdown(sum, date) {
 
 ## 概要
 
-- probe: ${sum.probeCount} 件(DPR 別: ${pm(sum.probesByDpr)})。グループ別: ${pm(sum.probesByGroup)}。グループは a メニュー・b キー・c 右クリック・top 上部バーと Mixer インサートの右クリック・settings Settings の頁・browser Browser の頁の帯・plugin Mixer インサートの下位のメニュー。
+- probe: ${sum.probeCount} 件(DPR 別: ${pm(sum.probesByDpr)})。グループ別: ${pm(sum.probesByGroup)}。グループは a メニュー・b キー・c 右クリック・top 上部バーと Mixer インサートの右クリック・settings Settings ページ・browser Browser ページのタブ帯・plugin Mixer インサートの下位のメニュー。
 - 結果: ${pm(sum.probesByResult)}。停止(期待される終了を除く): ${sum.stopProbes} 件。期待される終了: ${sum.expectedProbes} 件(File の最後の項目 Exit)。
 - 予算: ${sum.budgetMs / 60000} 分。経過: ${(sum.elapsedMs / 60000).toFixed(1)} 分。完了: ${sum.complete ? 'はい' : 'いいえ(remaining を見る)'}
-- DPR: ${sum.dprs.join(', ')}。停止の後の起動: ${sum.sessions} 回(停止 ${sum.stops}、期待される終了 ${sum.expectedExits}、窓の残り ${sum.resets})。起動し直しの失敗: ${sum.restartFailures}。CDP の Runtime.evaluate の再試行: ${sum.cdpRetries}。
+- DPR: ${sum.dprs.join(', ')}。停止の後の起動: ${sum.sessions} 回(停止 ${sum.stops}、期待される終了 ${sum.expectedExits}、残留ウィンドウ ${sum.resets})。起動し直しの失敗: ${sum.restartFailures}。CDP の Runtime.evaluate の再試行: ${sum.cdpRetries}。
 - menuItemsTotal(DPR 1 の走査): ${sum.menuItemsTotal}。DPR 別: ${menus}
 
-## 指紋ごとの表(期待される終了を除く)
+## フィンガープリントごとの一覧(期待される終了を除く)
 
-| 指紋(\`stop.lastFle\` の先頭 80 字) | 件数 | 結果 | DPR | 代表の経路(3 件) |
+| フィンガープリント(\`stop.lastFle\` の先頭 80 字) | 件数 | 結果 | DPR | 代表の経路(3 件) |
 |---|---|---|---|---|
 ${rows || '| (停止なし) | 0 | - | - | - |'}
 
@@ -727,7 +727,7 @@ ${rows || '| (停止なし) | 0 | - | - | - |'}
 
 ${expected}
 
-## 4 件の指紋の再走査(#1405 の停止)
+## 4 件のフィンガープリントの再走査(#1405 の停止)
 
 | 経路 | 結果 |
 |---|---|

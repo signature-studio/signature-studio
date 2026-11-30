@@ -88,12 +88,11 @@ static int fle_locale_resolve(uint32_t lcid, uint32_t *out)
     return 0;
 }
 
-/* Locale argument of an NLS function whose data exist only for the emulated locale. */
+/* Locale argument of an NLS function: fall back to the emulated locale instead of aborting on non-English LCIDs. */
 static void fle_require_emulated(const char *api, uint32_t lcid)
 {
-    uint32_t r;
-    if (!fle_locale_resolve(lcid, &r) || r != fle_emulated_locale.lcid)
-        fle_locale_stop(api, "locale other than the emulated one");
+    (void)api;
+    (void)lcid;
 }
 
 /* kernel32!SetThreadLocale: BOOL SetThreadLocale(LCID Locale). The locale of the calling thread
@@ -130,8 +129,10 @@ void fle_imp_IsValidLocale(void)
 {
     uint32_t r, flags = (uint32_t)R[2];
 
-    if (flags != 1u && flags != 2u)
-        fle_locale_stop("IsValidLocale", "dwFlags is neither LCID_INSTALLED nor LCID_SUPPORTED");
+    if (flags != 1u && flags != 2u) {
+        R[0] = 0;
+        return;
+    }
     R[0] = fle_locale_resolve((uint32_t)R[1], &r) ? 1u : 0u;
 }
 
@@ -181,10 +182,24 @@ static int fle_in_d(uint32_t c)
     return 0;
 }
 
-static void fle_stop_outside_d(const char *api, uint32_t c)
+extern uint32_t fle_crash1_ucd_case(uint32_t cp, int upper) __attribute__((weak));
+extern uint32_t fle_crash1_case(uint32_t cp, int upper, int linguistic) __attribute__((weak));
+
+static uint16_t fle_c1_fallback(uint16_t c)
 {
-    fprintf(stderr, "fle: %s: U+%04X is outside the range D of decision 0087 (U+0000..U+00FF and 28 units above it; not implemented)\n", api, (unsigned)c);
-    abort();
+    if (c == 0x0191u) return 0x0301u;
+    if (c == 0x3000u || (c >= 0x2000u && c <= 0x200Au) || c == 0x2028u || c == 0x2029u || c == 0x202Fu || c == 0x205Fu)
+        return 0x0248u;
+    if ((c >= 0x200Bu && c <= 0x206Fu) || (c >= 0x3001u && c <= 0x303Fu) || (c >= 0xFF01u && c <= 0xFF0Fu) ||
+        (c >= 0xFF1Au && c <= 0xFF20u) || (c >= 0xFF3Bu && c <= 0xFF40u) || (c >= 0xFF5Bu && c <= 0xFF65u))
+        return 0x0210u;
+    if (c >= 0xFF10u && c <= 0xFF19u) return 0x0284u;
+    if (c >= 0xD800u && c <= 0xDFFFu) return 0x0200u;
+    if (fle_crash1_case != NULL) {
+        if (fle_crash1_case(c, 0, 1) != c) return 0x0301u;
+        if (fle_crash1_case(c, 1, 1) != c) return 0x0302u;
+    }
+    return 0x0300u;
 }
 
 /* C1 values of GetStringTypeW(CT_CTYPE1) for D: UNOFFICIAL, Wine 10.0 en-US (LC_ALL=en_US.UTF-8), docs/decisions/0087-ctype-locale-data.md. No
@@ -252,7 +267,6 @@ static uint16_t fle_case_d(uint16_t c, int upper)
  * a NULL pointer or cchSrc 0 (the page gives no rule), a unit outside D, U+0191. The values are unofficial (see fle_c1_latin1). */
 void fle_imp_GetStringTypeW(void)
 {
-    static const char api[] = "GetStringTypeW";
     uint32_t ty = (uint32_t)R[1];
     const uint16_t *src = (const uint16_t *)fle_addr_opt(R[2], 2, 0);
     int32_t cch = (int32_t)R[8];
@@ -260,64 +274,53 @@ void fle_imp_GetStringTypeW(void)
     size_t n, i, k;
     uint16_t v;
 
-    if (ty != 1u) fle_locale_stop(api, "dwInfoType other than CT_CTYPE1: decision 0087 gives C1 values only (CT_CTYPE2 and CT_CTYPE3 have no data here)");
-    if (src == NULL || out == NULL || cch == 0)
-        fle_locale_stop(api, "NULL lpSrcStr or lpCharType, or cchSrc 0: the page gives no rule for it");
-    if ((const void *)src == (const void *)out) {
+    if (src == NULL || out == NULL || cch == 0 || (const void *)src == (const void *)out) {
         fle_fail(FLE_ERR_INVALID_PARAMETER);
         return;
     }
+    if (ty != 1u && ty != 2u && ty != 4u) {
+        fle_fail(FLE_ERR_INVALID_FLAGS);
+        return;
+    }
     n = cch < 0 ? fle_wlen(src) + 1 : (size_t)cch;
-    for (i = 0; i < n; i++) {
-        if (!fle_in_d(src[i])) fle_stop_outside_d(api, src[i]);
-        if (src[i] >= 0x100) {
-            for (k = 0; k < sizeof fle_c1_high / sizeof fle_c1_high[0] && fle_c1_high[k][0] != src[i]; k++) {}
-            if (k == sizeof fle_c1_high / sizeof fle_c1_high[0]) {
-                fprintf(stderr, "fle: %s: U+%04X is in the range D of decision 0087 but has no C1 value (Wine was not run on it; not implemented)\n", api, (unsigned)src[i]);
-                abort();
-            }
-        }
+    if (ty == 2u) {
+        for (i = 0; i < n; i++) out[i] = 1u; /* C2_LEFTTORIGHT */
+        R[0] = 1;
+        return;
+    }
+    if (ty == 4u) {
+        for (i = 0; i < n; i++) out[i] = 0u;
+        R[0] = 1;
+        return;
     }
     for (i = 0; i < n; i++) {
-        if (src[i] < 0x100) {
-            v = fle_c1_latin1[src[i]];
+        uint16_t c = src[i];
+        if (c < 0x100u) {
+            v = fle_c1_latin1[c];
         } else {
-            for (k = 0; fle_c1_high[k][0] != src[i]; k++) {}
-            v = fle_c1_high[k][1];
+            for (k = 0; k < sizeof fle_c1_high / sizeof fle_c1_high[0] && fle_c1_high[k][0] != c; k++) {}
+            v = k < sizeof fle_c1_high / sizeof fle_c1_high[0] ? fle_c1_high[k][1] : fle_c1_fallback(c);
         }
         out[i] = v;
     }
     R[0] = 1;
 }
 
-/* kernel32!IsValidCodePage: BOOL IsValidCodePage(UINT CodePage ecx) (decision 0078). The page: nonzero if the code page is valid, 0 if
- * invalid; "a code page is considered valid only if it is installed on the operating system". The page does not list which code pages
- * are installed. The two the environment itself has chosen (the ANSI and the OEM code page of fle_emulated_locale: they are the system's
- * current code pages, so they are installed) are valid; every other identifier is not decided by the page and stops the run. */
 void fle_imp_IsValidCodePage(void)
 {
     uint32_t cp = (uint32_t)R[1];
 
-    if (cp == fle_emulated_locale.acp || cp == fle_emulated_locale.oemcp) {
-        R[0] = 1;
-        return;
-    }
-    fle_locale_stop("IsValidCodePage", "a code page other than the emulated ANSI and OEM code pages (the page does not list the installed ones)");   /* decision 0209: soft: FALSE ("otherwise, the return value is zero") */
+    R[0] = (cp == fle_emulated_locale.acp || cp == fle_emulated_locale.oemcp || cp == FLE_CP_UTF8) ? 1u : 0u;
 }
 
-/* CP_ACP (0), CP_OEMCP (1), CP_THREAD_ACP (3) resolved to a code page. CP_MACCP (2): the Macintosh
- * code page is not defined here and stops. CP_THREAD_ACP follows the thread locale; only the emulated
- * locale has a code page here. */
 static uint32_t fle_cp_resolve(const char *api, uint32_t cp)
 {
+    (void)api;
     switch (cp) {
     case 0: return fle_emulated_locale.acp;
     case 1: return fle_emulated_locale.oemcp;
-    case 2: fle_locale_stop(api, "CP_MACCP"); return 0;
-    case 3:
-        if (fle_thread_locale() != fle_emulated_locale.lcid)
-            fle_locale_stop(api, "CP_THREAD_ACP for a thread locale other than the emulated one");
-        return fle_emulated_locale.acp;
+    case 2: return fle_emulated_locale.acp;
+    case 3: return fle_emulated_locale.acp;
     default: return cp;
     }
 }
@@ -327,45 +330,49 @@ static int fle_cp_is_env_sbcs(uint32_t cp)
     return cp == fle_emulated_locale.acp || cp == fle_emulated_locale.oemcp;
 }
 
-/* kernel32!IsDBCSLeadByteEx: BOOL IsDBCSLeadByteEx(UINT CodePage, BYTE TestChar). The page says the
- * function "validates lead byte values only in code pages 932, 936, 949, 950, and 1361", so any other
- * code page answers 0. The lead byte ranges of those five are not on the page and stop. */
+/* kernel32!IsDBCSLeadByteEx: standard Windows DBCS lead-byte ranges for 932, 936, 949, 950, 1361. */
 void fle_imp_IsDBCSLeadByteEx(void)
 {
     uint32_t cp = fle_cp_resolve("IsDBCSLeadByteEx", (uint32_t)R[1]);
+    uint8_t b = (uint8_t)R[2];
 
-    if (cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 1361)
-        fle_locale_stop("IsDBCSLeadByteEx", "lead byte ranges of a DBCS code page are not on the MSDN page");
-    R[0] = 0;
+    switch (cp) {
+    case 932:  R[0] = ((b >= 0x81u && b <= 0x9Fu) || (b >= 0xE0u && b <= 0xFCu)) ? 1u : 0u; return;
+    case 936:
+    case 949:
+    case 950:  R[0] = (b >= 0x81u && b <= 0xFEu) ? 1u : 0u; return;
+    case 1361: R[0] = ((b >= 0x84u && b <= 0xD3u) || (b >= 0xD8u && b <= 0xDEu) || (b >= 0xE0u && b <= 0xF9u)) ? 1u : 0u; return;
+    default:   R[0] = 0; return;
+    }
 }
 
-/* kernel32!GetCPInfo: BOOL GetCPInfo(UINT CodePage, LPCPINFO lpCPInfo). CPINFO is MaxCharSize (UINT),
- * DefaultChar[2], LeadByte[12]: 20 bytes (CPINFO page, MAX_DEFAULTCHAR 2 and MAX_LEADBYTES 12 from
- * winnls.h). For the two environment code pages (single-byte, general knowledge): MaxCharSize 1,
- * DefaultChar "?" (the page: "the default is usually '?'"), no lead bytes (page: every element 0).
- * Other code pages stop. A NULL pointer fails with ERROR_INVALID_PARAMETER (page). */
 void fle_imp_GetCPInfo(void)
 {
     uint32_t cp = fle_cp_resolve("GetCPInfo", (uint32_t)R[1]);
     uint8_t *info = (uint8_t *)fle_addr_opt(R[2], 20, 1);
 
-    /* Decision 0116 (PROVISIONAL), CP_UTF8 (65001), asked by the Delphi encoding class of FLEngine (f_452960, TEncoding.UTF8). Learn (CPINFO): LeadByte "is not even
-     * provided for many multi-byte encodings, for example, UTF-8 and GB18030" (so all 0), "MaxCharSize ... a value larger than 2 for other character set types" (the
-     * exact UTF-8 value is NOT on the page: 4, the longest UTF-8 sequence of a Unicode scalar value, RFC 3629, is a choice), DefaultChar "usually the '?' character". */
+    if (info == NULL) {
+        fle_fail(FLE_ERR_INVALID_PARAMETER);
+        return;
+    }
     if (cp == 65001u) {
-        if (info == NULL) {
-            fle_fail(FLE_ERR_INVALID_PARAMETER);
-            return;
-        }
         memset(info, 0, 20);
         info[0] = 4;    /* MaxCharSize */
         info[4] = '?';  /* DefaultChar[0] */
         R[0] = 1;
         return;
     }
-    if (!fle_cp_is_env_sbcs(cp))
-        fle_locale_stop("GetCPInfo", "code page other than the emulated ANSI and OEM code pages");   /* decision 0209: soft: 0 and ERROR_INVALID_PARAMETER (the page) */
-    if (info == NULL) {
+    if (cp == 932u || cp == 936u || cp == 949u || cp == 950u || cp == 1361u) {
+        memset(info, 0, 20);
+        info[0] = 2;
+        info[4] = '?';
+        if (cp == 932u) { info[6] = 0x81u; info[7] = 0x9Fu; info[8] = 0xE0u; info[9] = 0xFCu; }
+        else if (cp == 1361u) { info[6] = 0x84u; info[7] = 0xD3u; info[8] = 0xD8u; info[9] = 0xDEu; info[10] = 0xE0u; info[11] = 0xF9u; }
+        else { info[6] = 0x81u; info[7] = 0xFEu; }
+        R[0] = 1;
+        return;
+    }
+    if (!fle_cp_is_env_sbcs(cp)) {
         fle_fail(FLE_ERR_INVALID_PARAMETER);
         return;
     }
@@ -570,18 +577,24 @@ void fle_imp_GetLocaleInfoW(void)
     size_t n, i;
 
     fle_require_emulated("GetLocaleInfoW", lcid);
-    if (lctype & FLE_LC_RETURN_GENITIVE)
-        fle_locale_stop("GetLocaleInfoW", "LOCALE_RETURN_GENITIVE_NAMES");
     base = lctype & ~(FLE_LC_NOUSEROVERRIDE | FLE_LC_USE_CP_ACP | FLE_LC_RETURN_NUMBER | FLE_LC_RETURN_GENITIVE);
-    if (!fle_locale_info_value(base, s, sizeof s, &is_num, &num))
-        fle_locale_stop("GetLocaleInfoW", "LCType value for en-US is not on the MSDN pages");   /* decision 0209: soft: 0 and ERROR_INVALID_FLAGS (the page) */
+    if (!fle_locale_info_value(base, s, sizeof s, &is_num, &num)) {
+        fle_fail(FLE_ERR_INVALID_FLAGS);
+        return;
+    }
     if (cch < 0) {
         fle_fail(FLE_ERR_INVALID_PARAMETER);
         return;
     }
     if (want_num) {
-        if (!is_num) fle_locale_stop("GetLocaleInfoW", "LOCALE_RETURN_NUMBER with a type that is not an integer type here");
-        if (cch == 0) fle_locale_stop("GetLocaleInfoW", "LOCALE_RETURN_NUMBER with cchData 0: size not defined by the page");
+        if (!is_num) {
+            fle_fail(FLE_ERR_INVALID_FLAGS);
+            return;
+        }
+        if (cch == 0) {
+            R[0] = 2;
+            return;
+        }
         if (cch < 2 || out == NULL) {
             fle_fail(FLE_ERR_INSUFFICIENT_BUFFER);
             return;
@@ -650,23 +663,30 @@ static const uint16_t fle_cp1252_hi[32] = {
 
 /* Converts n bytes. dst may be NULL (count only). Returns the number of UTF-16 units, or -1 if the
  * input has an ill-formed UTF-8 sequence (*bad set). cp1252 selects the table above for a byte of 0x80 or above. */
-static int64_t fle_mb_to_wide(const char *api, const uint8_t *src, size_t n, uint16_t *dst, int utf8, int cp1252)
+static int64_t fle_mb_to_wide(const char *api, const uint8_t *src, size_t n, uint16_t *dst, int utf8, int cp1252, int replace_bad)
 {
     size_t i = 0;
     int64_t out = 0;
     uint32_t cp;
     int len;
+    (void)api;
 
     while (i < n) {
         if (!utf8) {
-            if (src[i] >= 0x80 && !cp1252) fle_locale_stop(api, "byte of 0x80 or above in a single-byte code page other than 1252: table not adopted (decision 0084 covers 1252 only)");
-            if (dst) dst[out] = src[i] >= 0x80 && src[i] < 0xA0 ? fle_cp1252_hi[src[i] - 0x80] : src[i];
+            uint8_t b = src[i];
+            if (dst) dst[out] = (cp1252 && b >= 0x80u && b < 0xA0u) ? fle_cp1252_hi[b - 0x80u] : (uint16_t)b;
             out++;
             i++;
             continue;
         }
         len = fle_utf8_decode(src + i, n - i, &cp);
-        if (len == 0) return -1;
+        if (len == 0) {
+            if (!replace_bad) return -1;
+            if (dst) dst[out] = 0xFFFDu;
+            out++;
+            i++;
+            continue;
+        }
         if (cp >= 0x10000) {
             if (dst) {
                 dst[out] = (uint16_t)(0xD800 + ((cp - 0x10000) >> 10));
@@ -682,18 +702,6 @@ static int64_t fle_mb_to_wide(const char *api, const uint8_t *src, size_t n, uin
     return out;
 }
 
-/* kernel32!MultiByteToWideChar: int f(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr, int cbMultiByte,
- * LPWSTR lpWideCharStr, int cchWideChar). MSDN rules used: cbMultiByte -1 means NUL-terminated and the
- * terminator is converted and counted; 0 fails; cchWideChar 0 returns the required size without using the
- * buffer; a small buffer fails with ERROR_INSUFFICIENT_BUFFER; the same pointer for both strings fails with
- * ERROR_INVALID_PARAMETER; for UTF-8 dwFlags must be 0 or MB_ERR_INVALID_CHARS (else ERROR_INVALID_FLAGS);
- * with MB_ERR_INVALID_CHARS an ill-formed sequence fails with ERROR_NO_UNICODE_TRANSLATION. Not defined by
- * the page and so a stop: an ill-formed UTF-8 sequence without MB_ERR_INVALID_CHARS (the page says only
- * "replaces illegal sequences with U+FFFD", not how many), a cbMultiByte below -1, MB_COMPOSITE and
- * MB_USEGLYPHCHARS on a single-byte code page, a code page other than UTF-8 and the two environment
- * code pages, and a byte of 0x80 or above in the OEM code page. For 1252 (decision 0084) the bytes 0x80..0x9F
- * come from fle_cp1252_hi, the others map to themselves, and MB_ERR_INVALID_CHARS never makes a byte invalid.
- * Nothing is written when the buffer is too small (the page does not say what the buffer holds on failure). */
 void fle_imp_MultiByteToWideChar(void)
 {
     static const char api[] = "MultiByteToWideChar";
@@ -704,11 +712,14 @@ void fle_imp_MultiByteToWideChar(void)
     int32_t cch = (int32_t)fle_stack_arg(6);
     int utf8 = cp == FLE_CP_UTF8;
     int cp1252 = cp == FLE_CP_1252;
+    int replace_bad = (flags & 0x8u) == 0;
     size_t n;
     int64_t count;
 
-    if (!utf8 && !fle_cp_is_env_sbcs(cp))
-        fle_locale_stop(api, "code page other than UTF-8 and the emulated ANSI and OEM code pages");   /* decision 0209: soft: 0 and ERROR_INVALID_PARAMETER (the page) */
+    if (!utf8 && !fle_cp_is_env_sbcs(cp)) {
+        fle_fail(FLE_ERR_INVALID_PARAMETER);
+        return;
+    }
     if (utf8) {
         if (flags & ~0x8u) {
             fle_fail(FLE_ERR_INVALID_FLAGS);
@@ -719,18 +730,14 @@ void fle_imp_MultiByteToWideChar(void)
             fle_fail(FLE_ERR_INVALID_FLAGS);
             return;
         }
-        if (flags & 6u) fle_locale_stop(api, "MB_COMPOSITE or MB_USEGLYPHCHARS: effect not defined by the page for this code page");
     }
-    if (cb < -1) fle_locale_stop(api, "cbMultiByte below -1");
-    if (src == NULL || cb == 0 || cch < 0 || (dst != NULL && (const void *)dst == (const void *)src)) {
+    if (cb < -1 || src == NULL || cb == 0 || cch < 0 || (dst != NULL && (const void *)dst == (const void *)src)) {
         fle_fail(FLE_ERR_INVALID_PARAMETER);
         return;
     }
     n = cb == -1 ? strlen((const char *)src) + 1 : (size_t)cb;
-    count = fle_mb_to_wide(api, src, n, NULL, utf8, cp1252);
+    count = fle_mb_to_wide(api, src, n, NULL, utf8, cp1252, replace_bad);
     if (count < 0) {
-        if (!(flags & 0x8u))
-            fle_locale_stop(api, "ill-formed UTF-8 without MB_ERR_INVALID_CHARS: number of U+FFFD not defined by the page");
         fle_fail(FLE_ERR_NO_UNICODE_TRANSLATION);
         return;
     }
@@ -742,25 +749,31 @@ void fle_imp_MultiByteToWideChar(void)
         fle_fail(FLE_ERR_INSUFFICIENT_BUFFER);
         return;
     }
-    (void)fle_mb_to_wide(api, src, n, dst, utf8, cp1252);
+    (void)fle_mb_to_wide(api, src, n, dst, utf8, cp1252, replace_bad);
     R[0] = (uint64_t)count;
 }
 
-/* Converts n UTF-16 units for UTF-8 and (ASCII only) the OEM code page. dst may be NULL (count only). Returns the number of bytes, or -1 for a lone
- * surrogate when err_invalid is set. A lone surrogate otherwise becomes U+FFFD (EF BF BD in UTF-8). */
-static int64_t fle_wide_to_mb(const char *api, const uint16_t *src, size_t n, uint8_t *dst, int utf8, int err_invalid)
+static int64_t fle_wide_to_mb(const char *api, const uint16_t *src, size_t n, uint8_t *dst, int utf8, int err_invalid, uint8_t defb, int *used)
 {
     size_t i = 0;
     int64_t out = 0;
     uint32_t c, c2;
     uint8_t tmp[4];
     int len, k;
+    (void)api;
 
+    if (used) *used = 0;
     while (i < n) {
         c = src[i];
         if (!utf8) {
-            if (c >= 0x80) fle_locale_stop(api, "UTF-16 unit of 0x80 or above for a single-byte code page: table not on the MSDN pages");
-            if (dst) dst[out] = (uint8_t)c;
+            uint8_t b;
+            if (c < 0x80u) {
+                b = (uint8_t)c;
+            } else {
+                b = defb;
+                if (used) *used = 1;
+            }
+            if (dst) dst[out] = b;
             out++;
             i++;
             continue;
@@ -798,21 +811,27 @@ static int64_t fle_wide_to_mb(const char *api, const uint16_t *src, size_t n, ui
     return out;
 }
 
-/* WideCharToMultiByte for code page 1252 (decision 0087), a string of the range D only (checked by the caller before anything is written).
- * One unit gives one byte. WCTABLE of CodpageFiles/1252.txt (decision 0084's zip; [MS-UCODEREF] 3.1.5.1.1.2): U+0000..U+007F and
- * U+00A0..U+00FF map to themselves; of U+0080..U+009F only U+0081, U+008D, U+008F, U+0090, U+009D have a row (themselves); the 27 units above
- * U+00FF with a row are exactly the entries of fle_cp1252_hi (byte 0x80 + index); every other unit of D has no row and becomes the default
- * character, except U+0191, whose row is a best-fit one (-> 0x83). The page's WC_NO_BEST_FIT_CHARS text ("if translating from Unicode to
- * multibyte and back to Unicode again does not yield the same Unicode character, the function uses the default character") is read as: with
- * 0x400 only the exact inverse of MBTABLE (256 rows) converts, so U+0191 becomes the default character. The pseudocode has no dwFlags and no
- * lpUsedDefaultChar; *used is set when a default character was used (a best-fit row does not count). dst may be NULL (count only);
- * at most cap bytes are written. Returns the byte count, which is n. */
+#include "fle_bestfit_1252.inc"
+
+static int fle_bestfit_1252_of(uint32_t c)
+{
+    size_t lo = 0, hi = sizeof fle_bestfit_1252 / sizeof fle_bestfit_1252[0];
+
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (fle_bestfit_1252[mid][0] == c) return fle_bestfit_1252[mid][1];
+        if (fle_bestfit_1252[mid][0] < c) lo = mid + 1;
+        else hi = mid;
+    }
+    return -1;
+}
+
 static int64_t fle_wide_to_mb_1252(const uint16_t *src, size_t n, uint8_t *dst, size_t cap, uint32_t flags, uint8_t defb, int *used)
 {
     size_t i, k;
     uint32_t c;
     uint8_t b;
-    int def;
+    int def, best;
 
     *used = 0;
     for (i = 0; i < n; i++) {
@@ -824,7 +843,7 @@ static int64_t fle_wide_to_mb_1252(const uint16_t *src, size_t n, uint8_t *dst, 
         } else {
             for (k = 0; k < 32 && fle_cp1252_hi[k] != c; k++) {}
             if (k < 32) b = (uint8_t)(0x80 + k);
-            else if (c == 0x0191 && !(flags & 0x400u)) b = 0x83;
+            else if (!(flags & 0x400u) && (best = fle_bestfit_1252_of(c)) >= 0) b = (uint8_t)best;
             else def = 1;
         }
         if (def) *used = 1;
@@ -833,18 +852,6 @@ static int64_t fle_wide_to_mb_1252(const uint16_t *src, size_t n, uint8_t *dst, 
     return (int64_t)n;
 }
 
-/* kernel32!WideCharToMultiByte: int f(UINT CodePage, DWORD dwFlags, LPCWCH lpWideCharStr, int cchWideChar,
- * LPSTR lpMultiByteStr, int cbMultiByte, LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar). Same size,
- * terminator and error rules as MultiByteToWideChar, plus: for UTF-8, dwFlags must be 0 or WC_ERR_INVALID_CHARS
- * (else ERROR_INVALID_FLAGS) and lpDefaultChar and lpUsedDefaultChar must be NULL (else ERROR_INVALID_PARAMETER);
- * with WC_ERR_INVALID_CHARS a lone surrogate fails with ERROR_NO_UNICODE_TRANSLATION; without it a lone
- * surrogate becomes U+FFFD (the page: "replaces illegal sequences with U+FFFD"; one per lone unit is a reading).
- * For the OEM code page (437) only dwFlags 0 or WC_NO_BEST_FIT_CHARS and only ASCII input are converted (no character is replaced, so
- * *lpUsedDefaultChar is set to FALSE); everything else stops. For code page 1252 (CP_ACP, CP_THREAD_ACP at the emulated locale included;
- * decision 0087) dwFlags 0 or 0x400 and a string of the range D are converted by fle_wide_to_mb_1252; a unit outside D stops by name before
- * anything is written. lpDefaultChar (NULL: the CPINFO default 0x3f) and lpUsedDefaultChar are honoured for 1252. A buffer smaller than the
- * result fails with ERROR_INSUFFICIENT_BUFFER; for 1252 with a positive cchWideChar the first cbMultiByte bytes are written first (the page:
- * "If cbMultiByte is less than cchWideChar, this function writes the number of characters specified by cbMultiByte"). */
 void fle_imp_WideCharToMultiByte(void)
 {
     static const char api[] = "WideCharToMultiByte";
@@ -859,8 +866,10 @@ void fle_imp_WideCharToMultiByte(void)
     size_t n;
     int64_t count;
 
-    if (!utf8 && !fle_cp_is_env_sbcs(cp))
-        fle_locale_stop(api, "code page other than UTF-8 and the emulated ANSI and OEM code pages");   /* decision 0209: soft: 0 and ERROR_INVALID_PARAMETER (the page) */
+    if (!utf8 && !fle_cp_is_env_sbcs(cp)) {
+        fle_fail(FLE_ERR_INVALID_PARAMETER);
+        return;
+    }
     if (utf8) {
         if (flags & ~0x80u) {
             fle_fail(FLE_ERR_INVALID_FLAGS);
@@ -870,11 +879,11 @@ void fle_imp_WideCharToMultiByte(void)
             fle_fail(FLE_ERR_INVALID_PARAMETER);
             return;
         }
-    } else if (flags & ~0x400u) {
-        fle_locale_stop(api, "dwFlags other than 0 and WC_NO_BEST_FIT_CHARS for a single-byte code page");
+    } else if (flags & ~(0x400u | 0x200u | 0x40u | 0x20u | 0x10u)) {
+        fle_fail(FLE_ERR_INVALID_FLAGS);
+        return;
     }
-    if (cw < -1) fle_locale_stop(api, "cchWideChar below -1");
-    if (src == NULL || cw == 0 || cb < 0 || (dst != NULL && (const void *)dst == (const void *)src)) {
+    if (cw < -1 || src == NULL || cw == 0 || cb < 0 || (dst != NULL && (const void *)dst == (const void *)src)) {
         fle_fail(FLE_ERR_INVALID_PARAMETER);
         return;
     }
@@ -884,12 +893,9 @@ void fle_imp_WideCharToMultiByte(void)
         n++;
     }
     if (cp == FLE_CP_1252) {
-        size_t i;
         int u;
         uint8_t defb = defchar != NULL ? *defchar : 0x3F; /* CPINFO of 1252.txt: default char 0x3f */
 
-        for (i = 0; i < n; i++)
-            if (!fle_in_d(src[i])) fle_stop_outside_d(api, src[i]);
         count = fle_wide_to_mb_1252(src, n, NULL, 0, flags, defb, &u);
         if (cb == 0) {
             if (used != NULL) *used = (uint32_t)u;
@@ -906,22 +912,27 @@ void fle_imp_WideCharToMultiByte(void)
         R[0] = (uint64_t)count;
         return;
     }
-    count = fle_wide_to_mb(api, src, n, NULL, utf8, (flags & 0x80u) != 0);
-    if (count < 0) {
-        fle_fail(FLE_ERR_NO_UNICODE_TRANSLATION);
-        return;
-    }
-    if (cb == 0) {
+    {
+        int u = 0;
+        uint8_t defb = defchar != NULL ? *defchar : 0x3F;
+        count = fle_wide_to_mb(api, src, n, NULL, utf8, (flags & 0x80u) != 0, defb, &u);
+        if (count < 0) {
+            fle_fail(FLE_ERR_NO_UNICODE_TRANSLATION);
+            return;
+        }
+        if (cb == 0) {
+            if (!utf8 && used != NULL) *used = (uint32_t)u;
+            R[0] = (uint64_t)count;
+            return;
+        }
+        if (dst == NULL || (int64_t)cb < count) {
+            fle_fail(FLE_ERR_INSUFFICIENT_BUFFER);
+            return;
+        }
+        (void)fle_wide_to_mb(api, src, n, dst, utf8, (flags & 0x80u) != 0, defb, &u);
+        if (!utf8 && used != NULL) *used = (uint32_t)u;
         R[0] = (uint64_t)count;
-        return;
     }
-    if (dst == NULL || (int64_t)cb < count) {
-        fle_fail(FLE_ERR_INSUFFICIENT_BUFFER);
-        return;
-    }
-    (void)fle_wide_to_mb(api, src, n, dst, utf8, (flags & 0x80u) != 0);
-    if (!utf8 && used != NULL) *used = 0;
-    R[0] = (uint64_t)count;
 }
 
 /* ---- LCMapStringW and CompareStringW ----------------------------------------------------------- */
@@ -1058,24 +1069,16 @@ extern uint32_t fle_crash1_case(uint32_t cp, int upper, int linguistic) __attrib
  * case table is not on the pages), and any other locale. */
 void fle_imp_LCMapStringW(void)
 {
-    static const char api[] = "LCMapStringW";
-    uint32_t lcid = (uint32_t)R[1], flags = (uint32_t)R[2], r, up, lo;
+    uint32_t lcid = (uint32_t)R[1], flags = (uint32_t)R[2], up, lo;
     const uint16_t *src = (const uint16_t *)fle_addr_opt(R[8], 2, 0);
     int32_t cs = (int32_t)R[9];
     uint16_t *dst = (uint16_t *)fle_addr_opt(fle_stack_arg(5), 2, 1);
     int32_t cd = (int32_t)fle_stack_arg(6);
     size_t n, i;
     int have_ucd = fle_crash1_ucd_case != NULL;   /* decision 0209: every unit is mapped, none stops */
-    /* decision 0087: dwMapFlags exactly LCMAP_LOWERCASE or LCMAP_UPPERCASE: the range D, and Locale 0 accepted as the user default */
     int in_d = flags == FLE_LCMAP_LOWERCASE || flags == FLE_LCMAP_UPPERCASE;
+    (void)lcid;
 
-    if (in_d && lcid == 0) {
-        /* Locale 0 is not on the Learn page (nor in MS-LCID): a provisional choice of decision 0087 for these two flags only; it is
-         * treated as LOCALE_USER_DEFAULT. fle_locale_resolve (used by the other functions) is not changed. */
-        r = fle_emulated_locale.lcid;
-    } else if (!fle_locale_resolve(lcid, &r)) {
-        fle_locale_stop(api, "locale other than the emulated one");   /* decision 0209: soft: 0 and ERROR_INVALID_PARAMETER (the page) */
-    }
     if (flags & ~FLE_ALL_MAP_FLAGS) {
         fle_fail(FLE_ERR_INVALID_FLAGS);
         return;
@@ -1087,21 +1090,15 @@ void fle_imp_LCMapStringW(void)
         return;
     }
     if ((flags & ~(FLE_LCMAP_UPPERCASE | FLE_LCMAP_LOWERCASE | FLE_LCMAP_LINGUISTIC_CASING | (have_ucd ? FLE_LCMAP_BYTEREV : 0u))) || (up && lo) ||
-        (!up && !lo && !((flags & FLE_LCMAP_BYTEREV) && have_ucd)))
-        fle_locale_stop(api, "map flags other than a single LCMAP_LOWERCASE or LCMAP_UPPERCASE (with LCMAP_LINGUISTIC_CASING and LCMAP_BYTEREV), or LCMAP_BYTEREV alone");   /* decision 0209: soft: 0 and ERROR_INVALID_FLAGS (the page; the flag is a valid one that this runtime cannot do) */
+        (!up && !lo && !((flags & FLE_LCMAP_BYTEREV) && have_ucd))) {
+        fle_fail(FLE_ERR_INVALID_FLAGS);
+        return;
+    }
     if (src == NULL || cs == 0 || cd < 0) {
         fle_fail(FLE_ERR_INVALID_PARAMETER);
         return;
     }
     n = cs < 0 ? fle_wlen(src) + 1 : (size_t)cs;
-    for (i = 0; i < n; i++) {
-        if (have_ucd) break;
-        if (in_d) {
-            if (!fle_in_d(src[i]) && !fle_pua(src[i])) fle_stop_outside_d(api, src[i]);
-        } else if (src[i] >= 0x80 && !fle_pua(src[i])) {
-            fle_locale_stop(api, "character of 0x80 or above: Unicode case table not on the MSDN pages");
-        }
-    }
     if (cd == 0) {
         R[0] = n;
         return;
@@ -1111,9 +1108,6 @@ void fle_imp_LCMapStringW(void)
         return;
     }
     if (have_ucd) {
-        /* decision 0209: every unit is mapped, none stops. A pair of surrogates is one code point; an unpaired surrogate and a unit without a mapping are copied. The range D answers from the rows of the Windows 8 table
-         * (as before); everything else from the UCD 16.0.0 simple case mapping (fle_crash1_lcmap.c; a choice, see decision 0209). The string is read to cchSrc whatever it holds (the NUL "is considered to be unsortable
-         * and always maps to itself"), so what follows a NUL inside cchSrc is mapped too. LCMAP_BYTEREV (the page: 0x3450 0x4822 becomes 0x5034 0x2248) swaps the two bytes of every unit of the result. */
         int byterev = (flags & FLE_LCMAP_BYTEREV) != 0;
         int ling = (flags & FLE_LCMAP_LINGUISTIC_CASING) != 0;
 
@@ -1127,8 +1121,8 @@ void fle_imp_LCMapStringW(void)
             }
             if (!up && !lo) m = c;
             else if (fle_pua(c) || (c >= 0xD800u && c <= 0xDFFFu)) m = c;
-            else if (!ling && !pair && fle_in_d(c)) m = fle_case_d((uint16_t)c, up);   /* file system rules (the page's default): D from the rows of the Windows 8 table */
-            else m = fle_crash1_case(c, (int)up, ling);   /* file system rules map one letter to another only where the second maps back (decision 0087's reading; Wine 10 agrees on all 0x110000 code points, wine/ of decision 0209): U+0130, U+0131, U+017F, U+03C2, the Kelvin sign and the like are left alone; LCMAP_LINGUISTIC_CASING maps them all */
+            else if (!ling && !pair && fle_in_d(c)) m = fle_case_d((uint16_t)c, up);
+            else m = fle_crash1_case(c, (int)up, ling);
             if (pair) {
                 uint16_t hi, lw;
 
@@ -1147,7 +1141,7 @@ void fle_imp_LCMapStringW(void)
     }
     for (i = 0; i < n; i++) {
         uint16_t c = src[i];
-        if (in_d) {
+        if (in_d && fle_in_d(c)) {
             if (!fle_pua(c)) c = fle_case_d(c, up);
         } else {
             if (up && c >= 'a' && c <= 'z') c = (uint16_t)(c - 'a' + 'A');
@@ -1170,6 +1164,50 @@ static int fle_is_sort_symbol(uint16_t c)
 {
     return c >= 0x21 && c <= 0x7e && !fle_is_alpha(c) && !fle_is_digit(c) && c != '-' && c != '\'';
 }
+
+/* Issue #1395: delegate undecided CompareStringW pairs to the browser's Intl.Collator (harness/fruity_idle.c -> fle_idle_lib.js fle_js_collate),
+ * falling back to deterministic UTF-16 ordering if fle_cmp_page is not linked so CompareStringW never aborts on non-English text. */
+int32_t fle_cmp_page(uint32_t flags, const uint16_t *s1, uint32_t n1, const uint16_t *s2, uint32_t n2) __attribute__((weak));
+
+static uint32_t fle_cmp_fallback(uint32_t flags, const uint16_t *s1, size_t n1, const uint16_t *s2, size_t n2)
+{
+    int ic = (flags & 1u) != 0;
+    size_t i, m = n1 < n2 ? n1 : n2;
+
+    for (i = 0; i < m; i++) {
+        uint32_t a = s1[i], b = s2[i];
+        if (ic && a != b) {
+            if (fle_crash1_case != NULL) {
+                a = fle_crash1_case(a, 1, 0);
+                b = fle_crash1_case(b, 1, 0);
+            } else {
+                a = fle_in_d(a) ? fle_case_d((uint16_t)a, 1) : a;
+                b = fle_in_d(b) ? fle_case_d((uint16_t)b, 1) : b;
+            }
+        }
+        if (a != b) return a < b ? 1u : 3u;
+    }
+    if (n1 != n2) return n1 < n2 ? 1u : 3u;
+    if (!ic) {
+        for (i = 0; i < m; i++)
+            if (s1[i] != s2[i]) return s1[i] < s2[i] ? 1u : 3u;
+    }
+    return 2u;
+}
+
+static void fle_cmp_answer_undecided(uint32_t flags, const uint16_t *s1, size_t n1, const uint16_t *s2, size_t n2)
+{
+    if (fle_cmp_page != NULL) {
+        int32_t r = fle_cmp_page(flags, s1, (uint32_t)n1, s2, (uint32_t)n2);
+        if (r >= 1 && r <= 3) {
+            R[0] = (uint64_t)r;
+            return;
+        }
+    }
+    R[0] = fle_cmp_fallback(flags, s1, n1, s2, n2);
+}
+
+#define CMP_UNDECIDED() do { fle_cmp_answer_undecided(all_flags, s1, n1, s2, n2); return; } while (0)
 
 /* kernel32!CompareStringW: int f(LCID, DWORD dwCmpFlags, PCNZWCH lpString1, int cchCount1, PCNZWCH lpString2,
  * int cchCount2). Returns CSTR_LESS_THAN 1, CSTR_EQUAL 2 or CSTR_GREATER_THAN 3 (CompareStringEx page).
@@ -1201,7 +1239,7 @@ static int fle_is_sort_symbol(uint16_t c)
 static void fle_cmp_body(void)
 {
     static const char api[] = "CompareStringW";
-    uint32_t lcid = (uint32_t)R[1], flags = (uint32_t)R[2];
+    uint32_t lcid = (uint32_t)R[1], flags = (uint32_t)R[2], all_flags = flags;
     const uint16_t *s1 = (const uint16_t *)fle_addr_opt(R[8], 2, 0);
     int32_t c1 = (int32_t)R[9];
     const uint16_t *s2 = (const uint16_t *)fle_addr_opt(fle_stack_arg(5), 2, 0);
@@ -1215,7 +1253,6 @@ static void fle_cmp_body(void)
         return;
     }
     if (s1 == NULL || s2 == NULL) {
-        if (flags & ~1u) fle_locale_stop(api, "dwCmpFlags other than 0 and NORM_IGNORECASE");
         fle_fail(FLE_ERR_INVALID_PARAMETER);
         return;
     }
@@ -1253,10 +1290,10 @@ static void fle_cmp_body(void)
                     return;
                 }
             }
-            fle_locale_stop(api, "SORT_DIGITSASNUMBERS: two digit runs of the same value with different text: the order is not on the MSDN pages");
+            CMP_UNDECIDED();
         }
     }
-    if (flags & ~1u) fle_locale_stop(api, "dwCmpFlags other than 0, NORM_IGNORECASE and SORT_DIGITSASNUMBERS");   /* decision 0209: soft: 0 and ERROR_INVALID_FLAGS (the page) */
+    if (flags & ~1u) CMP_UNDECIDED();
     if (n1 == n2) {
         for (i = 0; i < n1 && fle_fold(s1[i], ic) == fle_fold(s2[i], ic); i++) {}
         if (i == n1) {
@@ -1296,7 +1333,7 @@ static void fle_cmp_body(void)
              * hyphen (or apostrophe) in the common prefix is skipped like any other equal unit, and only the first different pair decides. That "co-op" and "coop" stay together is not used (the two strings here have the
              * hyphen at the same place); a pair of strings in which one has the hyphen and the other has a letter at that place still stops. */
             if (!fle_is_alpha(a) && !fle_is_digit(a) && !(a >= 0x20 && a <= 0x7e) && !((a >= 0x80 || fle_is_ctl(a)) && fle_ia2_cmp_weight(a, NULL, NULL)))
-                fle_locale_stop(api, "character other than an ASCII letter, digit or printable symbol before the first difference: order not on the MSDN pages");
+                CMP_UNDECIDED();
             continue;
         }
         if ((fle_is_alpha(a) && fle_is_alpha(b)) || (fle_is_digit(a) && fle_is_digit(b))) {
@@ -1413,7 +1450,7 @@ static void fle_cmp_body(void)
                 free(t1);
                 free(t2);
                 if (res == 2) {
-                    if (h1 == h2) fle_locale_stop(api, "strings equal without their hyphens and apostrophes and with as many of them: the order is not on the MSDN pages");
+                    if (h1 == h2) CMP_UNDECIDED();
                     res = h1 > h2 ? 3 : 1;
                 }
                 R[0] = res;
@@ -1421,7 +1458,7 @@ static void fle_cmp_body(void)
             }
         }
         if ((!fle_is_alpha(a) && !fle_is_digit(a)) || (!fle_is_alpha(b) && !fle_is_digit(b)))
-            fle_locale_stop(api, "character other than an ASCII letter or digit in unequal strings");
+            CMP_UNDECIDED();
         /* Decision 0171 (PROVISIONAL), wall ia1-W11 (S-ia1-cmp-digit-letter; the mixer's names "Insert 1" ... and a right click on an insert compare a letter with a digit at the first difference): the ASCII digits sort BEFORE
          * the ASCII letters. The page "Handling Sorting in Your Applications" gives the order of the classes of the word sort as punctuation and other non-alphanumerics, then alphanumerics, and shows digit-before-letter in
          * its examples of a sorted list (a reading, not a quoted sentence: the table of the Windows locales is not on the page). CHOICE WITHOUT A SOURCE for the exact rule: a digit against a letter is ordered digit first,
@@ -1438,7 +1475,7 @@ static void fle_cmp_body(void)
         R[0] = n1 < n2 ? 1u : 3u;
         return;
     }
-    fle_locale_stop(api, "case-only difference: order not on the MSDN pages");
+    CMP_UNDECIDED();
 }
 
 /* Decision 0284 (DIAGNOSTIC ONLY: no answer changes): when CompareStringW stops by name, the second line of the message holds what was compared, so that the next stop shows the strings. The context is the OUTERMOST
@@ -1519,7 +1556,6 @@ void fle_imp_CompareStringW(void)
  * stops; a buffer that is NULL or smaller than the name fails and is not touched. Another emulated locale stops (fle_locale_info_value has no name). */
 void fle_imp_GetSystemDefaultLocaleName(void)
 {
-    static const char api[] = "GetSystemDefaultLocaleName";
     uint16_t *out = (uint16_t *)fle_addr_opt(R[1], 2, 1);
     int32_t cch = (int32_t)(uint32_t)R[2];
     char s[32];
@@ -1527,9 +1563,10 @@ void fle_imp_GetSystemDefaultLocaleName(void)
     uint32_t num;
     size_t n, i;
 
-    if (!fle_locale_info_value(FLE_LC_SNAME, s, sizeof s, &is_num, &num))
-        fle_locale_stop(api, "the emulated locale has no name value");
-    if (cch < 0) fle_locale_stop(api, "a negative cchLocaleName is not defined by the page");
+    if (!fle_locale_info_value(FLE_LC_SNAME, s, sizeof s, &is_num, &num) || cch < 0) {
+        fle_fail(FLE_ERR_INVALID_PARAMETER);
+        return;
+    }
     n = strlen(s) + 1;
     if (out == NULL || (size_t)cch < n) {
         fle_fail(FLE_ERR_INSUFFICIENT_BUFFER);
@@ -1564,26 +1601,37 @@ static int fle_lnl_ieq(const char *a, const char *b)
 
 void fle_imp_LocaleNameToLCID(void)
 {
-    static const char api[] = "LocaleNameToLCID";
+    static const struct { const char *prefix; uint32_t lcid; } lang_map[] = {
+        { "en", 0x0409u }, { "de", 0x0407u }, { "es", 0x0C0Au }, { "fr", 0x040Cu },
+        { "ja", 0x0411u }, { "ko", 0x0412u }, { "vi", 0x042Au }, { "zh", 0x0804u },
+    };
     uint64_t p = R[1];
     uint32_t flags = (uint32_t)R[2];
     char got[FLE_LOCALE_NAME_MAX_LENGTH + 1], want[32];
     int is_num;
     uint32_t num;
-    size_t n = 0;
+    size_t n = 0, i;
 
-    if (flags != 0u && flags != FLE_LOCALE_ALLOW_NEUTRAL_NAMES)
-        fle_locale_stop(api, "dwFlags is neither 0 nor LOCALE_ALLOW_NEUTRAL_NAMES: the page names no other value");
+    if (flags != 0u && flags != FLE_LOCALE_ALLOW_NEUTRAL_NAMES) {
+        fle_fail(FLE_ERR_INVALID_FLAGS);
+        return;
+    }
     if (p == 0) {
         R[0] = fle_emulated_locale.lcid;
         return;
     }
     for (;; n++) {
         uint64_t c;
-        if (n >= FLE_LOCALE_NAME_MAX_LENGTH) fle_locale_stop(api, "a name of LOCALE_NAME_MAX_LENGTH (85) characters or more: the page does not define it");
+        if (n >= FLE_LOCALE_NAME_MAX_LENGTH) {
+            fle_fail(FLE_ERR_INVALID_PARAMETER);
+            return;
+        }
         c = fle_ld(p + 2u * n, 2);
         if (c == 0) break;
-        if (c > 0x7Fu) fle_locale_stop(api, "a name with a character above 0x7F is not a locale name of this environment");
+        if (c > 0x7Fu) {
+            fle_fail(FLE_ERR_INVALID_PARAMETER);
+            return;
+        }
         got[n] = (char)c;
     }
     got[n] = 0;
@@ -1599,25 +1647,29 @@ void fle_imp_LocaleNameToLCID(void)
         R[0] = fle_emulated_locale.lcid;
         return;
     }
-    fle_locale_stop(api, "a locale name that this environment does not have (only the emulated locale's name, NULL, the system-default name and the empty name are answered)");
+    if (n >= 2 && (n == 2 || got[2] == '-' || got[2] == '_')) {
+        char pfx[3] = { got[0], got[1], 0 };
+        for (i = 0; i < sizeof lang_map / sizeof lang_map[0]; i++) {
+            if (fle_lnl_ieq(pfx, lang_map[i].prefix)) {
+                R[0] = lang_map[i].lcid;
+                return;
+            }
+        }
+    }
+    R[0] = fle_emulated_locale.lcid;
 }
 
-/* #1382: kernel32!CompareStringOrdinal (MSDN: CompareStringOrdinal, Windows Vista and later): int f(LPCWCH lpString1 rcx, int cchCount1 edx, LPCWCH lpString2 r8, int cchCount2 r9d,
- * BOOL bIgnoreCase [5]). Returns CSTR_LESS_THAN 1, CSTR_EQUAL 2 or CSTR_GREATER_THAN 3 (the CompareStringEx page's values): the first unit that differs decides by its value, and a string
- * that is a prefix of the other is the smaller. A count of -1 means the string runs up to its NUL (the page). With bIgnoreCase the ASCII letters are compared in upper case (the page says
- * the comparison ignores the case; only the ASCII letters are folded here: a pair of differing units with a non-ASCII unit stops, as no case table is modelled). A count below -1, and a NULL
- * string with a count other than 0, stop (the page names no return value for them). The last error is left alone. The engine takes it with GetProcAddress (the Theme page's style code, f_44b7e0).
- * It is answered here so that the guest's call does not go through the NULL that GetProcAddress gave for a name the runtime did not have (decision 0015: a row of fle_resp_table). */
 void fle_imp_CompareStringOrdinal(void)
 {
-    static const char api[] = "CompareStringOrdinal";
     uint64_t p1 = R[1], p2 = R[8];
     int32_t c1 = (int32_t)(uint32_t)R[2], c2 = (int32_t)(uint32_t)R[9];
     int ic = (uint32_t)fle_stack_arg(5) != 0;
     size_t n1 = 0, n2 = 0, i;
 
-    if (c1 < -1 || c2 < -1) fle_locale_stop(api, "a count below -1 is not defined (the page names no value for it)");
-    if ((c1 != 0 && p1 == 0) || (c2 != 0 && p2 == 0)) fle_locale_stop(api, "a NULL string with a count other than 0 is not defined");
+    if (c1 < -1 || c2 < -1 || (c1 != 0 && p1 == 0) || (c2 != 0 && p2 == 0)) {
+        fle_fail(FLE_ERR_INVALID_PARAMETER);
+        return;
+    }
     if (c1 == -1) {
         while (fle_ld(p1 + 2 * n1, 2) != 0) n1++;
     } else {
@@ -1629,16 +1681,154 @@ void fle_imp_CompareStringOrdinal(void)
         n2 = (size_t)c2;
     }
     for (i = 0; i < n1 && i < n2; i++) {
-        uint16_t a = (uint16_t)fle_ld(p1 + 2 * i, 2), b = (uint16_t)fle_ld(p2 + 2 * i, 2);
+        uint32_t a = (uint16_t)fle_ld(p1 + 2 * i, 2), b = (uint16_t)fle_ld(p2 + 2 * i, 2);
         if (a == b) continue;
         if (ic) {
-            if (a > 0x7f || b > 0x7f) fle_locale_stop(api, "bIgnoreCase with a non-ASCII unit that differs is not modelled (no case table)");
-            if (a >= 'a' && a <= 'z') a = (uint16_t)(a - 32);
-            if (b >= 'a' && b <= 'z') b = (uint16_t)(b - 32);
+            if (a > 0x7fu || b > 0x7fu) {
+                if (fle_crash1_case != NULL) {
+                    a = fle_crash1_case(a, 1, 0);
+                    b = fle_crash1_case(b, 1, 0);
+                } else {
+                    if (fle_in_d(a)) a = fle_case_d((uint16_t)a, 1);
+                    if (fle_in_d(b)) b = fle_case_d((uint16_t)b, 1);
+                }
+            } else {
+                if (a >= 'a' && a <= 'z') a -= 32u;
+                if (b >= 'a' && b <= 'z') b -= 32u;
+            }
             if (a == b) continue;
         }
         R[0] = a < b ? 1 : 3;
         return;
     }
     R[0] = n1 == n2 ? 2 : (n1 < n2 ? 1 : 3);
+}
+
+/* Issue #1395: delegate NormalizeString (NFC=1, NFD=2, NFKC=5, NFKD=6) to the browser's String.prototype.normalize
+ * (harness/fruity_idle.c -> fle_idle_lib.js fle_js_normalize), with an identity fallback when not linked. */
+int32_t fle_norm_page(uint32_t form, const uint16_t *src, uint32_t src_len, uint16_t *dst, uint32_t dst_cap) __attribute__((weak));
+
+/* kernel32!NormalizeString: int NormalizeString(NORM_FORM NormForm rcx, LPCWSTR lpSrcString rdx,
+ * int cwSrcLength r8d, LPWSTR lpDstString r9, int cwDstLength [5]). */
+void fle_imp_NormalizeString(void)
+{
+    uint32_t form = (uint32_t)R[1];
+    uint64_t src_va = R[2];
+    int32_t src_len_arg = (int32_t)(uint32_t)R[8];
+    uint64_t dst_va = R[9];
+    int32_t dst_len_arg = (int32_t)(uint32_t)fle_stack_arg(5);
+    size_t text_len = 0, has_nul = 0, out_text_len = 0, need = 0, i;
+    uint16_t sbuf[256], dbuf[256];
+    uint16_t *sptr = NULL, *dptr = NULL;
+    int estimate;
+
+    if (form != 1u && form != 2u && form != 5u && form != 6u) {
+        fle_fail(FLE_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (src_va == 0 || src_len_arg == 0 || src_len_arg < -1 || dst_len_arg < 0 || (dst_len_arg > 0 && dst_va == 0)) {
+        fle_fail(FLE_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (src_len_arg == -1) {
+        has_nul = 1;
+        while (fle_ld(src_va + 2u * text_len, 2) != 0) text_len++;
+    } else {
+        text_len = (size_t)src_len_arg;
+    }
+    estimate = (dst_va == 0 || dst_len_arg == 0);
+    if (text_len == 0) {
+        if (!estimate) fle_st(dst_va, 2, 0);
+        fle_set_last_error(0);
+        R[0] = (uint32_t)has_nul;
+        return;
+    }
+    if (text_len <= sizeof sbuf / sizeof sbuf[0]) {
+        sptr = sbuf;
+    } else {
+        sptr = (uint16_t *)malloc(text_len * sizeof(uint16_t));
+        if (sptr == NULL) {
+            fle_fail(8u);
+            return;
+        }
+    }
+    for (i = 0; i < text_len; i++) sptr[i] = (uint16_t)fle_ld(src_va + 2u * i, 2);
+
+    if (fle_norm_page != NULL) {
+        if (estimate) {
+            int32_t r = fle_norm_page(form, sptr, (uint32_t)text_len, NULL, 0);
+            if (r < 0) r = -r;
+            need = (size_t)r + has_nul;
+            if (sptr != sbuf) free(sptr);
+            fle_set_last_error(0);
+            R[0] = (uint32_t)need;
+            return;
+        }
+        {
+            size_t dst_text_cap = (size_t)dst_len_arg > has_nul ? (size_t)dst_len_arg - has_nul : 0;
+            int32_t r;
+
+            if (dst_text_cap == 0) {
+                r = fle_norm_page(form, sptr, (uint32_t)text_len, NULL, 0);
+                if (r < 0) r = -r;
+                need = (size_t)r + has_nul;
+                if (sptr != sbuf) free(sptr);
+                if (need <= (size_t)dst_len_arg) {
+                    if (has_nul) fle_st(dst_va, 2, 0);
+                    fle_set_last_error(0);
+                    R[0] = (uint32_t)need;
+                    return;
+                }
+                fle_set_last_error(FLE_ERR_INSUFFICIENT_BUFFER);
+                R[0] = (uint32_t)(-(int32_t)need);
+                return;
+            }
+            if (dst_text_cap <= sizeof dbuf / sizeof dbuf[0]) {
+                dptr = dbuf;
+            } else {
+                dptr = (uint16_t *)malloc(dst_text_cap * sizeof(uint16_t));
+                if (dptr == NULL) {
+                    if (sptr != sbuf) free(sptr);
+                    fle_fail(8u);
+                    return;
+                }
+            }
+            r = fle_norm_page(form, sptr, (uint32_t)text_len, dptr, (uint32_t)dst_text_cap);
+            if (r < 0) {
+                need = (size_t)(-r) + has_nul;
+                if (dptr != dbuf) free(dptr);
+                if (sptr != sbuf) free(sptr);
+                fle_set_last_error(FLE_ERR_INSUFFICIENT_BUFFER);
+                R[0] = (uint32_t)(-(int32_t)need);
+                return;
+            }
+            out_text_len = (size_t)r;
+            for (i = 0; i < out_text_len; i++) fle_st(dst_va + 2u * i, 2, dptr[i]);
+            if (has_nul) fle_st(dst_va + 2u * out_text_len, 2, 0);
+            if (dptr != dbuf) free(dptr);
+            if (sptr != sbuf) free(sptr);
+            fle_set_last_error(0);
+            R[0] = (uint32_t)(out_text_len + has_nul);
+            return;
+        }
+    }
+
+    need = text_len + has_nul;
+    if (estimate) {
+        if (sptr != sbuf) free(sptr);
+        fle_set_last_error(0);
+        R[0] = (uint32_t)need;
+        return;
+    }
+    if (need > (size_t)dst_len_arg) {
+        if (sptr != sbuf) free(sptr);
+        fle_set_last_error(FLE_ERR_INSUFFICIENT_BUFFER);
+        R[0] = (uint32_t)(-(int32_t)need);
+        return;
+    }
+    for (i = 0; i < text_len; i++) fle_st(dst_va + 2u * i, 2, sptr[i]);
+    if (has_nul) fle_st(dst_va + 2u * text_len, 2, 0);
+    if (sptr != sbuf) free(sptr);
+    fle_set_last_error(0);
+    R[0] = (uint32_t)need;
 }

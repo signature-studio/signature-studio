@@ -13,11 +13,11 @@ project: signature-studio/3
 
 ## 目的
 
-課題 C-3: 言語パック・テーマ・プロジェクトテンプレートなど、FL Studio 自体が必要とする物を揃える。今の抽出の木は、seed の表と同じ範囲(238 件)しか持たない。インストーラの全件の一覧(#{{013}})と、見つからなかったファイルの記録(#{{016}})を使って、足りない物を入れる。
+課題 C-3: 言語パック・テーマ・プロジェクトテンプレートなど、FL Studio 自体が必要とする物を揃える。今の抽出ツリーは、seed の表と同じ範囲(238 件)しか持たない。インストーラの全件の一覧(#{{013}})と、見つからなかったファイルの記録(#{{016}})を使って、足りない物を入れる。
 
 ## 背景
 
-- 旧の測定(pm-work/findings/survey-c3-fl-resources.md。runner の値): 抽出の木(238 件)と seed の表(ファイル 227 件)は、件数も名前も一致した(missing 0)。分類: 言語 `System\Languages\` は 1 件(`en.svg`、899 B)。テーマ `Artwork\Skins\` は 3 件(343,555 B)。テンプレート `Data\Templates\` はディレクトリの行だけでファイルは 0 件。デモ `Data\Demo projects\` は 1 件(313,356 B)。既定のプロジェクト `Data\System\Empty.flp` は 1 件(46,361 B)。
+- 旧の測定(pm-work/findings/survey-c3-fl-resources.md。runner の値): 抽出ツリー(238 件)と seed の表(ファイル 227 件)は、件数も名前も一致した(missing 0)。分類: 言語 `System\Languages\` は 1 件(`en.svg`、899 B)。テーマ `Artwork\Skins\` は 3 件(343,555 B)。テンプレート `Data\Templates\` はディレクトリの行だけでファイルは 0 件。デモ `Data\Demo projects\` は 1 件(313,356 B)。既定のプロジェクト `Data\System\Empty.flp` は 1 件(46,361 B)。
 - 「全件」は、インストーラの一覧(#{{013}})が出るまで分からない。インストーラの言語とテーマの全件の数は、未確認。
 - seed の表: `lift/harness/seeds/vfs-seed-idle1.tsv`(247 行。guest のパス、抽出先、SHA-256)。seed の pack の作り: `app/scripts/pack-seed.mjs`。抽出: `app/scripts/extract-fl.mjs`(seed の行を抽出先で引き、無ければ終了コード 2 で止まる)。
 - 起動前の取得に入る: seed pack は、起動前の取得(`app/src/main.ts` 714〜717 行)の中。言語・テーマ・テンプレートは、起動前に取る物の区分に入る。
@@ -25,8 +25,8 @@ project: signature-studio/3
 ## 読む物
 
 - `lift/harness/seeds/vfs-seed-idle1.tsv`(件数と形式)、`lift/harness/seeds/vfs-seed-fonts.tsv`
-- `app/scripts/extract-fl.mjs`(69〜98 行: インストール木の引き方と seed の行)
-- `app/scripts/pack-seed.mjs`(1〜8 行の注釈)
+- `app/scripts/extract-fl.mjs`(69〜98 行: インストールツリーの引き方と seed の行)
+- `app/scripts/pack-seed.mjs`(1〜8 行のコメント)
 - `inputs/fl-installer-files.tsv`(#{{013}} の成果物。全件の一覧)
 - `pm-work/findings/missing-paths.md`(#{{016}} の成果物。見つからなかったパス)
 - `pm-work/findings/survey-c3-fl-resources.md`(旧の分類の数字)
@@ -34,7 +34,7 @@ project: signature-studio/3
 ## やること
 
 1. #{{013}} の一覧から、言語(`System\Languages\`)・テーマ(`Artwork\Skins\`)・テンプレート(`Data\Templates\`)・プロジェクト(`Data\System\`・`Data\Demo projects\`)の件数を出す。seed の表の件数と比べ、差の一覧を報告に書く。
-2. 差の物を、抽出と seed に加える。加える方法は、既存の抽出の仕組み(extract の段と seed の表)に従う。新しい経路は作らない。
+2. 差の物を、抽出と seed に加える。加える方法は、既存の抽出の仕組み(extract ステップと seed の表)に従う。新しい経路は作らない。
 3. 起動の確認で、#{{016}} の記録が空であること(見つからなかったパスが 0 件)を確かめる。
 4. 増えた件数と、増えた大きさ(起動前の取得の合計)を、変更の前後で報告に書く。
 
@@ -57,7 +57,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 制約
 
 - 製品に新しい環境変数・#ifdef・URL パラメータ・ビルド変数を足さない。
-- 作業者に依頼者の個人の資格を置かない。インストーラの取得は、R2 の鍵を持つ段だけ。
+- 作業者に依頼者の個人の資格を置かない。インストーラの取得は、R2 のキーを持つ段だけ。
 - ベンダー名と Cloudflare の識別子を書かない。インストール先の既定の値を、表にも報告にも書かない。
 - sleep・timeout・nohup・末尾の `&` は使わない。一時ファイルは `.tmp-*` に置き、終わったら消す。
 

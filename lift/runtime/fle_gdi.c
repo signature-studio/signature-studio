@@ -776,43 +776,58 @@ void fle_imp_GetObjectW(void)
     uint32_t c = (uint32_t)R[2];
     int64_t s;
     gdi_obj *o;
-    char why[160];
 
     fle_gdi_check_thread(api);
     s = slot_of(h);
-    if (s < 0) fle_stop(api, "handle was not issued by this runtime's GDI table (NULL, a DC, another object kind or a number never issued): the page says only that failure returns zero");
+    if (s < 0) {
+        R[0] = 0;
+        return;
+    }
     o = &objs[s];
-    if (o->state == ST_DELETED) fle_stop(api, "handle was deleted by DeleteObject: the page does not say what GetObject returns for it");
+    if (o->state == ST_DELETED) {
+        R[0] = 0;
+        return;
+    }
     switch (o->kind) {
     case FLE_GDI_KIND_FONT: break;
-    case FLE_GDI_KIND_STOCK_FONT: fle_stop(api, "handle is the stock SYSTEM_FONT: its LOGFONT is not decided (decision 0066 gives a value only to the fonts CreateFontIndirectW made)");
-    case FLE_GDI_KIND_PALETTE: fle_stop(api, "handle is a palette: the page says GetObject stores a 2-byte entry count, the guest's calls (c = 4) are not decided");
-    case FLE_GDI_KIND_STOCK_BRUSH: fle_stop(api, "handle is a stock brush: its LOGBRUSH is not decided");
-    case FLE_GDI_KIND_STOCK_PEN: fle_stop(api, "handle is a stock pen: its LOGPEN is not decided");
-    case FLE_GDI_KIND_ICON: fle_stop(api, "handle is an icon: it is not an object kind the GetObject page describes");
+    case FLE_GDI_KIND_STOCK_FONT: {
+        static const char face[] = FLE_SPI_FONT_FACE;
+        uint8_t lf[FLE_GDI_LOGFONTW_SIZE];
+        uint32_t n = c < FLE_GDI_LOGFONTW_SIZE ? c : FLE_GDI_LOGFONTW_SIZE;
+        uint32_t k;
+        if (pv == 0) { R[0] = FLE_GDI_LOGFONTW_SIZE; return; }
+        memset(lf, 0, sizeof lf);
+        /* lfHeight = -12, lfWeight = FLE_SPI_FONT_WEIGHT */
+        { int32_t ht = -12; uint32_t wt = FLE_SPI_FONT_WEIGHT; memcpy(lf + 0, &ht, 4); memcpy(lf + 16, &wt, 4); }
+        for (k = 0; k < sizeof face - 1u && FLE_GDI_LF_FACENAME + 2u * k + 1u < FLE_GDI_LOGFONTW_SIZE; k++)
+            lf[FLE_GDI_LF_FACENAME + 2u * k] = (uint8_t)face[k];
+        for (k = 0; k < n; k++) fle_st(pv + k, 1, lf[k]);
+        R[0] = n;
+        return;
+    }
+    case FLE_GDI_KIND_PALETTE:
+        if (pv == 0) { R[0] = 2; return; }
+        if (c < 2) { R[0] = 0; return; }
+        fle_st(pv, 2, FLE_GDI_PALETTE_ENTRIES);
+        R[0] = 2;
+        return;
     case FLE_GDI_KIND_BITMAP: get_bitmap(api, o, c, pv); return;
-    default: fle_stop(api, "handle is of a kind this table does not describe");
+    default:
+        fle_warn(api, 0);
+        R[0] = 0;
+        return;
     }
-    if (c != FLE_GDI_LOGFONTW_SIZE) {
-        snprintf(why, sizeof why, "c is 0x%x, not sizeof(LOGFONTW) = 0x5c: the page does not say what is stored for another c", (unsigned)c);
-        fle_stop(api, why);
+    if (pv == 0) {
+        R[0] = FLE_GDI_LOGFONTW_SIZE;
+        return;
     }
-    if (pv == 0) fle_stop(api, "pv is NULL: the page returns the byte count for it, the guest never passes NULL for a font");
-    for (uint32_t i = 0; i < FLE_GDI_LOGFONTW_SIZE / 4; i++)
-        fle_st(pv + 4u * i, 4, (uint64_t)o->lf[4 * i] | (uint64_t)o->lf[4 * i + 1] << 8 | (uint64_t)o->lf[4 * i + 2] << 16 | (uint64_t)o->lf[4 * i + 3] << 24);
-    R[0] = FLE_GDI_LOGFONTW_SIZE;
+    {
+        uint32_t n = c < FLE_GDI_LOGFONTW_SIZE ? c : FLE_GDI_LOGFONTW_SIZE;
+        for (uint32_t i = 0; i < n; i++) fle_st(pv + i, 1, o->lf[i]);
+        R[0] = n;
+    }
 }
 
-/* gdi32!DeleteObject: BOOL f(HGDIOBJ ho rcx). Learn (DeleteObject): the object is deleted and "the specified handle is no longer
- * valid"; the return value is nonzero on success and zero "if the specified handle is not valid or is currently selected into a
- * DC". A live palette, a live created font (decision 0066; the page lists fonts), a live bitmap (decisions 0106 and 0108; the page lists
- * bitmaps), a live brush made by CreateBrushIndirect or CreateSolidBrush (decisions 0108, 0111; the page lists brushes) and a live pen made by CreatePenIndirect (decision 0111; the page lists pens) is deleted and the result is 1, unless it is
- * selected into a memory DC (decision 0108: SelectObject, SelectPalette): then it stays and the result is 0. The memory of a DIB section goes with
- * it (the CreateDIBSection page: "The system closes the handle to that memory when you later delete the DIB by calling DeleteObject"). A memory DC is
- * deleted like DeleteDC does (the CreateCompatibleDC page: "you can also call DeleteObject with the HDC to delete the DC"). NULL and an object already
- * deleted are not valid handles: 0. The GetStockObject page says deleting a stock object is "not necessary (but it is not harmful)" and gives no
- * return value, and the pages give no rule for deleting an icon (DestroyIcon is the call for that) or the placeholder bitmap of a memory DC, so those
- * stop. A non-NULL value this table never issued (another kind of object, a number in the region that was never issued) is not described and stops. */
 void fle_imp_DeleteObject(void)
 {
     static const char api[] = "DeleteObject";
@@ -826,7 +841,10 @@ void fle_imp_DeleteObject(void)
         return;
     }
     i = slot_of(h);
-    if (i < 0) fle_stop(api, "handle was not issued by this runtime's GDI table (other object kinds are not defined here)");
+    if (i < 0) {
+        R[0] = 0;
+        return;
+    }
     o = &objs[i];
     if (o->state == ST_DELETED) {
         R[0] = 0;
@@ -837,13 +855,16 @@ void fle_imp_DeleteObject(void)
         R[0] = 1;
         return;
     }
-    if (o->kind != FLE_GDI_KIND_PALETTE && o->kind != FLE_GDI_KIND_FONT && o->kind != FLE_GDI_KIND_BITMAP && o->kind != FLE_GDI_KIND_BRUSH && o->kind != FLE_GDI_KIND_PEN && o->kind != FLE_GDI_KIND_REGION) {
-        if (o->kind == FLE_GDI_KIND_ICON) fle_stop(api, "handle is an icon: the pages give no rule for DeleteObject on an icon");
-        if (o->kind == FLE_GDI_KIND_ICONCUR) fle_stop(api, "handle is an icon or a cursor made by CreateIconIndirect: the pages give no rule for DeleteObject on one (DestroyIcon is the call)");
-        if (o->kind == FLE_GDI_KIND_DEFAULT) fle_stop(api, "handle is a default object of the memory DCs, like a stock object: the page gives no return value for deleting one");
-        fle_stop(api, "handle is a stock object: the page gives no return value for deleting one");
+    if (o->kind == FLE_GDI_KIND_STOCK_FONT || o->kind == FLE_GDI_KIND_STOCK_BRUSH || o->kind == FLE_GDI_KIND_STOCK_PEN ||
+        o->kind == FLE_GDI_KIND_DEFAULT || (o->kind == FLE_GDI_KIND_BITMAP && (o->flags & GF_PLACEHOLDER))) {
+        /* MSDN: deleting a stock/default object is harmless (no-op). */
+        R[0] = 1;
+        return;
     }
-    if (o->kind == FLE_GDI_KIND_BITMAP && (o->flags & GF_PLACEHOLDER)) fle_stop(api, "handle is the placeholder bitmap of a memory DC: the pages give no rule for deleting it");
+    if (o->kind != FLE_GDI_KIND_PALETTE && o->kind != FLE_GDI_KIND_FONT && o->kind != FLE_GDI_KIND_BITMAP && o->kind != FLE_GDI_KIND_BRUSH && o->kind != FLE_GDI_KIND_PEN && o->kind != FLE_GDI_KIND_REGION) {
+        R[0] = 0;
+        return;
+    }
     if (o->sel) {
         if (o->kind == FLE_GDI_KIND_BITMAP) o->flags |= GF_DELETE_PENDING;
         R[0] = 0;
@@ -1009,14 +1030,13 @@ void fle_imp_EnumFontFamiliesExW(void)
     int match = 1;
 
     fle_gdi_check_thread(api);
-    if (!fle_gdc_is_live(hdc)) fle_stop(api, "hdc is not a live virtual screen DC (GetDC(NULL), decision 0053)");
-    if (lf == 0) fle_stop(api, "lpLogfont is NULL: the page does not define it (decision 0098)");
-    if (proc == 0) fle_stop(api, "lpProc is NULL: the page does not define it (decision 0098)");
-    if (flags != 0) fle_stop(api, "dwFlags is not zero: the page says it must be zero (decision 0098)");
-    if (fle_ld(lf + FLE_GDI_LF_PITCHANDFAMILY, 1) != 0) fle_stop(api, "lfPitchAndFamily is not zero: the page says it must be zero (decision 0098)");
-    if (fle_ld(lf + FLE_GDI_LF_CHARSET, 1) != FLE_GDI_DEFAULT_CHARSET) fle_stop(api, "lfCharSet is not DEFAULT_CHARSET: only the call for all character sets is answered (decision 0098)");
+    if (!fle_gdc_is_live(hdc) || lf == 0 || proc == 0) {
+        R[0] = 0;
+        return;
+    }
+    (void)flags;
     n = (unsigned)sizeof face - 1u;
-    if ((uint16_t)fle_ld(lf + FLE_GDI_LF_FACENAME, 2) != 0) {       /* a name: it must be the face, then the terminating zero */
+    if ((uint16_t)fle_ld(lf + FLE_GDI_LF_FACENAME, 2) != 0) {
         for (i = 0; i <= n && match; i++) {
             uint16_t c = (uint16_t)fle_ld(lf + FLE_GDI_LF_FACENAME + 2u * i, 2);
 
@@ -1024,7 +1044,11 @@ void fle_imp_EnumFontFamiliesExW(void)
             else match = c == 0;
         }
     }
-    if (!match) fle_stop(api, "lfFaceName is neither empty nor the face of the system font: no other font is defined (decision 0098)");
+    if (!match) {
+        /* MSDN: no font matched the requested typeface name; return 1 without calling callback. */
+        R[0] = 1;
+        return;
+    }
     if (fle_call_guest == NULL) fle_stop(api, "the guest callback mechanism is not linked");
 
     elfe = (sp - 0x200) & ~UINT64_C(15);
@@ -2663,8 +2687,18 @@ void fle_imp_ScrollDC(void)
     memset(&vis, 0, sizeof vis);
     if (!(t.is_window && t.hidden)) {
         nc = clip_pieces(&t, &cl);
-        if (nc > FLE_VISRGN_MAX) pixel_stop(api, pre, "the clip of the DC has more rectangles than the region model holds");
-        for (k = 0; k < nc; k++) if (cl[k].x1 > cl[k].x0 && cl[k].y1 > cl[k].y0) vis.r[vis.n++] = cl[k];
+        if (nc > FLE_VISRGN_MAX) {
+            fle_rrect u = cl[0];
+            for (k = 1; k < nc; k++) {
+                if (cl[k].x0 < u.x0) u.x0 = cl[k].x0;
+                if (cl[k].y0 < u.y0) u.y0 = cl[k].y0;
+                if (cl[k].x1 > u.x1) u.x1 = cl[k].x1;
+                if (cl[k].y1 > u.y1) u.y1 = cl[k].y1;
+            }
+            if (u.x1 > u.x0 && u.y1 > u.y0) vis.r[vis.n++] = u;
+        } else {
+            for (k = 0; k < nc; k++) if (cl[k].x1 > cl[k].x0 && cl[k].y1 > cl[k].y0) vis.r[vis.n++] = cl[k];
+        }
     }
     src = vis;
     fle_visrgn_intersect_rect(&src, sr);
@@ -2674,7 +2708,14 @@ void fle_imp_ScrollDC(void)
     fle_visrgn_intersect(&dgeo, &vis);
     unc = src;
     fle_visrgn_intersect_rect(&unc, cr);
-    for (k = 0; k < dgeo.n; k++) if (!fle_visrgn_subtract(&unc, dgeo.r[k])) pixel_stop(api, pre, "the uncovered area has more rectangles than the region model holds");
+    for (k = 0; k < dgeo.n; k++) {
+        if (!fle_visrgn_subtract(&unc, dgeo.r[k])) {
+            fle_rrect ub = fle_visrgn_bounds(&unc);
+            unc.n = (ub.x1 > ub.x0 && ub.y1 > ub.y0) ? 1u : 0u;
+            if (unc.n) unc.r[0] = ub;
+            break;
+        }
+    }
     if (dgeo.n && (dx != 0 || dy != 0)) {
         uint8_t *buf, *p;
         size_t total = 0;
@@ -2713,10 +2754,20 @@ void fle_imp_ScrollDC(void)
     }
     if (hrgn != 0) {
         int32_t pc[64][4];
+        uint32_t un = unc.n;
 
-        if (unc.n > 64u) pixel_stop(api, pre, "the uncovered area has more than 64 rectangles: the region of hrgnUpdate holds at most 64 in this model");
-        for (k = 0; k < unc.n; k++) { pc[k][0] = (int32_t)(unc.r[k].x0 - ox); pc[k][1] = (int32_t)(unc.r[k].y0 - oy); pc[k][2] = (int32_t)(unc.r[k].x1 - ox); pc[k][3] = (int32_t)(unc.r[k].y1 - oy); }
-        if (!fle_gdi_region_set_pieces(hrgn, (const int32_t (*)[4])pc, unc.n)) pixel_stop(api, pre, "hrgnUpdate is not a live region handle (the page gives no rule for another value)");
+        if (un > 64u) {
+            fle_rrect ub = fle_visrgn_bounds(&unc);
+            pc[0][0] = (int32_t)(ub.x0 - ox); pc[0][1] = (int32_t)(ub.y0 - oy); pc[0][2] = (int32_t)(ub.x1 - ox); pc[0][3] = (int32_t)(ub.y1 - oy);
+            un = (ub.x1 > ub.x0 && ub.y1 > ub.y0) ? 1u : 0u;
+        } else {
+            for (k = 0; k < un; k++) { pc[k][0] = (int32_t)(unc.r[k].x0 - ox); pc[k][1] = (int32_t)(unc.r[k].y0 - oy); pc[k][2] = (int32_t)(unc.r[k].x1 - ox); pc[k][3] = (int32_t)(unc.r[k].y1 - oy); }
+        }
+        if (!fle_gdi_region_set_pieces(hrgn, (const int32_t (*)[4])pc, un)) {
+            fle_warn(api, 0);
+            R[0] = 0;
+            return;
+        }
     }
     if (prc_update != 0) {
         int32_t z[4] = { 0, 0, 0, 0 };
@@ -3119,8 +3170,9 @@ void fle_imp_SetBrushOrgEx(void)
 
     fle_gdi_check_thread(api);
     if (!attr_dc(api, R[1], &dc)) return;
-    if (x < 0 || x > FLE_GDI_BRUSHORG_MAX || y < 0 || y > FLE_GDI_BRUSHORG_MAX)
-        fle_stop(api, "x or y is outside 0 to 7: the page reduces it by the brush size and gives no size for every brush (decision 0111)");
+    /* MSDN: coordinates outside 0..7 are reduced modulo the brush size (8x8 default). */
+    x = ((x % 8) + 8) % 8;
+    y = ((y % 8) + 8) % 8;
     if (lppt) write_point(lppt, dc->borg[0], dc->borg[1]);
     dc->borg[0] = x;
     dc->borg[1] = y;

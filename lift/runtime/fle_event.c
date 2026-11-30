@@ -17,8 +17,6 @@
 #include "fle_vfs.h"
 #include "fle_event.h"
 #include "fle_thread.h"
-#include "fle_sys.h"
-#include "fle_time.h"
 
 static int64_t fle_event_owner_tid;
 
@@ -40,23 +38,10 @@ typedef struct {
     uint8_t manual;     /* 1: manual-reset, 0: auto-reset */
     uint8_t signaled;
     uint8_t live;       /* 0 once the handle is closed (the object is destroyed with its last handle: one handle here) */
-    uint8_t timer;      /* 1: a waitable timer (CreateWaitableTimerExW, SetWaitableTimerEx): it becomes signaled at `due` */
-    uint8_t armed;      /* 1: a timer that is set and has not fired yet */
-    uint64_t due;       /* the virtual clock (100 ns ticks) at which an armed timer fires */
 } ev_ent;
 
 static ev_ent *evs;
 static uint64_t evs_n, evs_cap, evs_live;
-
-/* An armed timer whose due time the virtual clock has reached becomes signaled, once (Learn SetWaitableTimer: the timer is signaled when its
- * due time arrives). The clock is read here, not moved: the waits move it (fle_imp_WaitForSingleObject, and the scheduler's next time). */
-static void timer_fire(ev_ent *e)
-{
-    if (e->timer && e->armed && fle_sys_clock_ticks() >= e->due) {
-        e->armed = 0;
-        e->signaled = 1;
-    }
-}
 
 /* Decision 0174 (a measurement, G3 harness FLE_G3_LEAKSTATS=1): o[0] evs_n (entries ever used), o[1] evs_live, o[2] evs_cap. */
 void fle_event_table_stats(uint64_t o[3]) { o[0] = evs_n; o[1] = evs_live; o[2] = evs_cap; }
@@ -169,9 +154,6 @@ static uint64_t ev_make(const char *api, uint32_t manual, uint32_t initial)
     evs[evs_n].manual = manual != 0;
     evs[evs_n].signaled = initial != 0;
     evs[evs_n].live = 1;
-    evs[evs_n].timer = 0;
-    evs[evs_n].armed = 0;
-    evs[evs_n].due = 0;
     evs_n++;
     evs_live++;
     ev_trace("create", FLE_EVENT_HANDLE_BASE + 4u * evs_n, evs[evs_n - 1].signaled);
@@ -190,7 +172,7 @@ void fle_imp_CreateEventW(void)
     R[0] = ev_make(api, manual, initial);
 }
 
-/* kernel32!CreateMutexW (Issue #1501,段 B: the Plugin Manager's start creates a mutex). HANDLE f(lpMutexAttributes rcx, BOOL bInitialOwner edx, LPCWSTR lpName r8). Learn (CreateMutexW): the
+/* kernel32!CreateMutexW (Issue #1501, Phase B: the Plugin Manager's start creates a mutex). HANDLE f(lpMutexAttributes rcx, BOOL bInitialOwner edx, LPCWSTR lpName r8). Learn (CreateMutexW): the
  * return value is the handle; "If the mutex is a named mutex and the object existed before this function call, the GetLastError function returns ERROR_ALREADY_EXISTS"; lpName NULL makes an unnamed mutex.
  * Modelled as an auto-reset object of the event table (CreateEventW's table), signaled at the start: a wait takes it (WaitForSingleObject) and ReleaseMutex gives it back. READINGS (no page for these):
  * bInitialOwner is not used (the owner's wait succeeds at once, and no other thread waits for a mutex held across a wait: the cooperative threads switch only at waits, a mutex held across one is not
@@ -300,21 +282,6 @@ void fle_imp_WaitForSingleObject(void)
     e = event_arg(api, R[1], FLE_WAIT_FAILED);
     if (!e) return;
     ev_trace("wait", R[1], ms);
-    if (e->timer && e->armed && !(fle_thread_count && fle_thread_count() > 1)) {
-        /* One thread: nothing else can run, so the wait moves the virtual clock: to the end of the time-out when the due time is later
-         * (WAIT_TIMEOUT), else to the due time (the timer is signaled). With more threads the scheduler moves the clock (next_deadline). */
-        uint64_t now = fle_sys_clock_ticks();
-        uint64_t limit = ms == FLE_WAIT_INFINITE ? UINT64_MAX : now + (uint64_t)ms * FLE_TICKS_PER_MS;
-
-        if (e->due > limit) {
-            fle_sys_clock_advance_to(limit);
-            R[0] = FLE_WAIT_TIMEOUT;
-            ev_trace("done-timeout", R[1], 0);
-            return;
-        }
-        fle_sys_clock_advance_to(e->due);
-    }
-    timer_fire(e);
     if (e->signaled) {
         if (!e->manual) e->signaled = 0;
         R[0] = FLE_WAIT_OBJECT_0;
@@ -350,142 +317,12 @@ int fle_event_host_set(uint64_t h)
     return 1;
 }
 
-/* The scheduler's next time for the timers (fle_thread.c next_deadline, like the audio device's): the smallest due time of an armed timer. A
- * timer whose time has come is fired first, so the time returned is always later than the clock. 1 when a timer is armed, else 0. */
-int fle_event_next_timer(uint64_t *out)
-{
-    uint64_t k;
-    int found = 0;
-
-    for (k = 0; k < evs_n; k++) {
-        timer_fire(&evs[k]);
-        if (!evs[k].live || !evs[k].timer || !evs[k].armed) continue;
-        if (!found || evs[k].due < *out) *out = evs[k].due;
-        found = 1;
-    }
-    return found;
-}
-
 int fle_event_wait_state(uint64_t h, int consume)
 {
     int64_t i = ev_index(h);
 
     if (i < 0 || !evs[i].live) return -1;
-    timer_fire(&evs[i]);
     if (!evs[i].signaled) return 0;
     if (consume && !evs[i].manual) evs[i].signaled = 0;
     return 1;
-}
-
-/* kernel32!CreateEventA (MSDN: CreateEventA): the ANSI form of CreateEventW, with the same arguments. Without a name it is CreateEventW;
- * a name stops the run by name (the ANSI name is not converted here). */
-void fle_imp_CreateEventA(void)
-{
-    static const char api[] = "CreateEventA";
-    if (R[9] != 0) fle_stop(api, "a named event is not implemented");
-    fle_imp_CreateEventW();
-}
-
-/* Waitable timers (Issue #1386: Python's time.sleep and its timed lock wait on one). A timer is an entry of the event table with timer = 1:
- * it is signaled when the virtual clock reaches its due time (timer_fire), and a wait moves the clock to that time (fle_imp_WaitForSingleObject;
- * with more threads the scheduler does, fle_event_next_timer). Learn (CreateWaitableTimerExW): dwFlags CREATE_WAITABLE_TIMER_MANUAL_RESET (1)
- * makes a manual-reset timer, otherwise a synchronization (auto-reset) timer; CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (2) is accepted (the clock is
- * 100 ns here, so the resolution is the same). Readings (no page for these): dwDesiredAccess is not checked (no access rights here).
- * Stops: lpTimerAttributes not NULL (security is not implemented), a name (named timers are not implemented), a flag bit other than the two. */
-#define CREATE_WAITABLE_TIMER_MANUAL_RESET    0x00000001u
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
-
-static uint64_t timer_make(const char *api, uint64_t attrs, uint64_t name, uint32_t flags)
-{
-    uint64_t h;
-
-    fle_event_check_thread(api);
-    if (attrs != 0) fle_stop(api, "lpTimerAttributes is not NULL (security descriptors and inheritance are not implemented)");
-    if (name != 0) fle_stop(api, "a named waitable timer is not implemented");
-    if (flags & ~(CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)) fle_stop(api, "a dwFlags bit other than MANUAL_RESET and HIGH_RESOLUTION is not defined here");
-    h = ev_make(api, flags & CREATE_WAITABLE_TIMER_MANUAL_RESET, 0);
-    evs[ev_index(h)].timer = 1;
-    return h;
-}
-
-/* kernel32!CreateWaitableTimerExW: HANDLE f(lpTimerAttributes rcx, lpTimerName rdx, dwFlags r8d, dwDesiredAccess r9d). */
-void fle_imp_CreateWaitableTimerExW(void)
-{
-    R[0] = timer_make("CreateWaitableTimerExW", R[1], R[2], (uint32_t)R[8]);
-}
-
-/* kernel32!CreateWaitableTimerW: HANDLE f(lpTimerAttributes rcx, BOOL bManualReset edx, lpTimerName r8). The same as the Ex form. */
-void fle_imp_CreateWaitableTimerW(void)
-{
-    R[0] = timer_make("CreateWaitableTimerW", R[1], R[8], (uint32_t)R[2] != 0 ? CREATE_WAITABLE_TIMER_MANUAL_RESET : 0u);
-}
-
-/* The due time of SetWaitableTimer (Learn: a negative lpDueTime is relative, its absolute value in 100 ns units from now; a positive one is an
- * absolute UTC time as a FILETIME). Tick 0 of the virtual clock is FLE_TIME_BOOT_FILETIME (fle_time.h); an absolute time before it is already due. */
-static uint64_t timer_due_tick(int64_t v, uint64_t now)
-{
-    uint64_t rel;
-
-    if (v < 0) {
-        rel = (uint64_t)0 - (uint64_t)v;
-        return rel > UINT64_MAX - now ? UINT64_MAX : now + rel;
-    }
-    return (uint64_t)v > FLE_TIME_BOOT_FILETIME ? (uint64_t)v - FLE_TIME_BOOT_FILETIME : 0;
-}
-
-/* SetWaitableTimer and SetWaitableTimerEx share the first four arguments. Learn: the timer is set again when it is already set; a due time that
- * has come signals it at once. Readings: fResume (SetWaitableTimer) is not used, the virtual machine has no suspended state; the tolerable delay
- * (SetWaitableTimerEx) is not used. Stops: a completion routine (an APC) and a period (lPeriod not 0) are not implemented, lpDueTime is NULL. A
- * handle that is not a timer fails with ERROR_INVALID_HANDLE (6: assumption, as the event functions do; the page names no code). */
-static void timer_set(const char *api, uint64_t h, uint64_t due_ptr, uint32_t period, uint64_t apc)
-{
-    ev_ent *e;
-
-    fle_event_check_thread(api);
-    e = event_arg(api, h, 0);
-    if (!e) return;
-    if (!e->timer) {
-        fail(FLE_W32_ERR_INVALID_HANDLE, 0);
-        return;
-    }
-    if (due_ptr == 0) fle_stop(api, "lpDueTime is NULL");
-    if (apc != 0) fle_stop(api, "a completion routine (APC) is not implemented");
-    if (period != 0) fle_stop(api, "a periodic timer (lPeriod not 0) is not implemented");
-    e->due = timer_due_tick((int64_t)fle_ld(due_ptr, 8), fle_sys_clock_ticks());
-    e->armed = 1;
-    e->signaled = 0;
-    timer_fire(e);
-    R[0] = 1;
-    if (fle_thread_wake_check) fle_thread_wake_check();
-}
-
-/* kernel32!SetWaitableTimerEx: BOOL f(hTimer rcx, lpDueTime rdx, lPeriod r8d, pfnCompletionRoutine r9, lpArgToCompletionRoutine [rsp+0x28],
- * WakeContext [rsp+0x30], TolerableDelay [rsp+0x38]). */
-void fle_imp_SetWaitableTimerEx(void)
-{
-    timer_set("SetWaitableTimerEx", R[1], R[2], (uint32_t)R[8], R[9]);
-}
-
-/* kernel32!SetWaitableTimer: BOOL f(hTimer rcx, lpDueTime rdx, lPeriod r8d, pfnCompletionRoutine r9, lpArgToCompletionRoutine [rsp+0x28], fResume [rsp+0x30]). */
-void fle_imp_SetWaitableTimer(void)
-{
-    timer_set("SetWaitableTimer", R[1], R[2], (uint32_t)R[8], R[9]);
-}
-
-/* kernel32!CancelWaitableTimer: BOOL f(hTimer rcx). Learn: the timer is no longer pending and the return value is nonzero. Reading: its
- * signaled state is kept (the page does not say that the cancel changes it). */
-void fle_imp_CancelWaitableTimer(void)
-{
-    static const char api[] = "CancelWaitableTimer";
-    ev_ent *e;
-
-    fle_event_check_thread(api);
-    e = event_arg(api, R[1], 0);
-    if (!e) return;
-    if (!e->timer) {
-        fail(FLE_W32_ERR_INVALID_HANDLE, 0);
-        return;
-    }
-    e->armed = 0;
-    R[0] = 1;
 }

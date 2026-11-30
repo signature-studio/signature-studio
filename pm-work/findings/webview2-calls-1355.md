@@ -1,6 +1,6 @@
 # #1355 WebView2 の呼び出しの記録(FL が WebView2 に渡す内容)
 
-実エンジン: この runner で `fe-build engine`・`fe-build bundle` を作り、`tools/boot-check/boot-bundle.mjs`・`tools/browser-panel/measure.mjs`・`tools/smoke/welcome-flow.mjs`・`tools/browser-panel/probe-navigate.mjs` を走らせ、エンジンのログ(`window.__app.engineLog()`)の `webview2:` 行と、窓の操作の結果を観測した。ビルドは 6 回(最後の 1 回は、受け入れのコマンドを commit した版でそのまま通したもの。履歴は「8」)。受け入れのコマンドは `ACCEPT_RC=0` で通った。
+実エンジン: この runner で `fe-build engine`・`fe-build bundle` を作り、`tools/boot-check/boot-bundle.mjs`・`tools/browser-panel/measure.mjs`・`tools/smoke/welcome-flow.mjs`・`tools/browser-panel/probe-navigate.mjs` を走らせ、エンジンのログ(`window.__app.engineLog()`)の `webview2:` 行と、ウィンドウの操作の結果を観測した。ビルドは 6 回(最後の 1 回は、受け入れのコマンドを commit した版でそのまま通したもの。履歴は「8」)。受け入れのコマンドは `ACCEPT_RC=0` で通った。
 
 runner の値(この機械とは別枠。nproc 4。loadavg は測定の終わりに出た値)。
 
@@ -101,17 +101,17 @@ put_IsVisible (ICoreWebView2Controller) isVisible=1
 
 ## 3. 完了のハンドラと発火の順序(モデルの仕様。実測は「呼ばれた順」)
 
-- 環境の完了のハンドラ(`Invoke(hr, environment)`)の中で `CreateCoreWebView2Controller(hwnd)` を呼ぶ。コントローラーの完了のハンドラ(`Invoke(hr, controller)`)の中で、`get_CoreWebView2`・`get_Settings`・設定の `put_*`・受け口の `add_*`(21 件)・`put_Bounds` を呼ぶ。`AddHostObjectToScript` は 1 回。
-- コントローラーの完了のハンドラが戻ったあと、モデルが `about:blank` の 4 つのイベントを、登録された受け口へ、この順で呼ぶ: `NavigationStarting` → `SourceChanged` → `ContentLoading` → `NavigationCompleted`(IsSuccess TRUE)。FL の `NavigationStarting` の受け口は、引数の `get_Uri`・`get_RequestHeaders`(空の反復子)を呼んで戻る。`NavigationCompleted` の受け口は `get_IsSuccess`・`get_WebErrorStatus`・`get_Source` を呼ぶ。
+- 環境の完了のハンドラ(`Invoke(hr, environment)`)の中で `CreateCoreWebView2Controller(hwnd)` を呼ぶ。コントローラーの完了のハンドラ(`Invoke(hr, controller)`)の中で、`get_CoreWebView2`・`get_Settings`・設定の `put_*`・ハンドラの `add_*`(21 件)・`put_Bounds` を呼ぶ。`AddHostObjectToScript` は 1 回。
+- コントローラーの完了のハンドラが戻ったあと、モデルが `about:blank` の 4 つのイベントを、登録されたハンドラへ、この順で呼ぶ: `NavigationStarting` → `SourceChanged` → `ContentLoading` → `NavigationCompleted`(IsSuccess TRUE)。FL の `NavigationStarting` のハンドラは、引数の `get_Uri`・`get_RequestHeaders`(空の反復子)を呼んで戻る。`NavigationCompleted` のハンドラは `get_IsSuccess`・`get_WebErrorStatus`・`get_Source` を呼ぶ。
 - 「about:blank の最初の移動に、この 4 つのイベントが当たるか」は、公開の仕様では確かめられない(未確認。仕様の順序だけを使った)。
 
 ## 4. URL・HTML・スクリプト・メッセージの出所
 
 - URL: 起動の経路では `Navigate` は呼ばれない。FL が WebView2 に渡す文字列は、起動では環境の `userData`(`C:\Users\user\AppData\Roaming\Image-Line\Edge\`。FL が組み立てる。組み立ての手続きは未確認)と、`browser=""`(空)だけ。
-- 窓のタブを押すと、`Navigate` が呼ばれる(下の 5)。URL は `file://C:\Program Files\Image-Line\FL Studio 21\System\Internet\error-offline.html`(82 単位)。FL のインストール先の中のファイルで、`inputs/fl-installer-files.tsv` の 26934 行に在る(中身は未取得)。URL は FL が自分のインストール先から組み立てている(組み立ての手続きは未確認)。
+- ウィンドウのタブを押すと、`Navigate` が呼ばれる(下の 5)。URL は `file://C:\Program Files\Image-Line\FL Studio 21\System\Internet\error-offline.html`(82 単位)。FL のインストール先の中のファイルで、`inputs/fl-installer-files.tsv` の 26934 行に在る(中身は未取得)。URL は FL が自分のインストール先から組み立てている(組み立ての手続きは未確認)。
 - HTML: `NavigateToString` は、どの操作でも呼ばれなかった。
 - スクリプト: `ExecuteScript` と `AddScriptToExecuteOnDocumentCreated` は、どの操作でも呼ばれなかった。
-- メッセージ: `PostWebMessageAsJson`・`PostWebMessageAsString` は呼ばれない。`add_WebMessageReceived` で受け口を登録しただけ。FL → ページ、ページ → FL のメッセージは、観測されていない。
+- メッセージ: `PostWebMessageAsJson`・`PostWebMessageAsString` は呼ばれない。`add_WebMessageReceived` でハンドラを登録しただけ。FL → ページ、ページ → FL のメッセージは、観測されていない。
 - ホストのオブジェクト: `AddHostObjectToScript` で、FL の Delphi のオブジェクトを 1 つ渡す(起動の 1 回)。ページのスクリプトが使う経路だが、ページのスクリプトは観測されていない。
 
 ## 5. FL 側の契機(tools/browser-panel/probe-navigate.mjs。試した操作と結果)
@@ -121,17 +121,17 @@ put_IsVisible (ICoreWebView2Controller) isVisible=1
 | 段 | 操作 | webview2 行 | navigate | 観測 |
 | --- | --- | --- | --- | --- |
 | idle30 | 30 秒、入力なし(タイマー・ニュースの取得) | 0 | 0 | 変化なし |
-| escape | Escape(Welcome 窓を閉じる。流れ B と同じ) | 0 | 0 | 「Problems loading the project」の窓が出た(既定のプロジェクトの一部が無いという通知) |
-| dismiss | Escape(その窓を閉じる) | 0 | 0 | 窓が消えた。Browser の領域が見える |
+| escape | Escape(Welcome ウィンドウを閉じる。流れ B と同じ) | 0 | 0 | 「Problems loading the project」のウィンドウが出た(既定のプロジェクトの一部が無いという通知) |
+| dismiss | Escape(そのウィンドウを閉じる) | 0 | 0 | ウィンドウが消えた。Browser の領域が見える |
 | tab 35,125 | 最初のタブのアイコン(波形) | 1 | 0 | `put_IsVisible isVisible=0`(WebView2 を隠す) |
 | tab 91,125 | 2 番目のタブ | 0 | 0 | 変化なし |
 | tab 151,125 | 3 番目のタブ | 0 | 0 | 変化なし |
 | tab 208,125 | 4 番目のタブ | 0 | 0 | 変化なし |
-| tab 267,125 | クラウドのタブ(起動の時点で選ばれている。画面の黒い面) | 5 | **1** | 下の列 |
+| tab 267,125 | クラウドのタブ(起動の時点で選ばれている。画面の黒いサーフェス) | 5 | **1** | 下の列 |
 | tab 325,125 | 星のタブ | 1 | 0 | `put_IsVisible isVisible=0` |
 | f8 | F8 | 0 | 0 | 画面が暗くなり、「Generators」の表示が出た(F8 の意味は未確認) |
 
-クラウドのタブの段の `webview2:` 行(全文):
+クラウドのタブステップの `webview2:` 行(全文):
 
 ```
 put_IsVisible (ICoreWebView2Controller) isVisible=1
@@ -152,14 +152,14 @@ webview2: fire NavigationStarting (ICoreWebView2) uri="file://…error-offline.h
 fle: indirect call: the window procedure 0x15979340 lies in a page of a VirtualAlloc region that is not marked for running code: not called (decision 0119)
 ```
 
-  その直後に、FL が窓のプロシージャ(Delphi の `MakeObjectInstance` の thunk)を呼ぼうとして、そのページはランタイムが実行を許さないため止められた(`lift/runtime/fle_win.c` の `thunk_target`。決定 0119)。どの受け口が呼んだかは未確認(行の順からは `NavigationStarting` の後)。
-- 変更の前は、Browser の窓は WebView2 を持たず、タブを押しても何も起きなかった。最初の版のままだと、利用者がクラウドのタブを押すとエンジンが終わるので、出さない。
+  その直後に、FL がウィンドウのプロシージャ(Delphi の `MakeObjectInstance` の thunk)を呼ぼうとして、そのページはランタイムが実行を許さないため止められた(`lift/runtime/fle_win.c` の `thunk_target`。決定 0119)。どのハンドラが呼んだかは未確認(行の順からは `NavigationStarting` の後)。
+- 変更の前は、Browser ウィンドウは WebView2 を持たず、タブを押しても何も起きなかった。最初の版のままだと、利用者がクラウドのタブを押すとエンジンが終わるので、出さない。
 - 引っ込めた範囲: `Navigate`・`NavigateToString` の後は、イベントを返さない(URL・HTML を記録するだけ。画面は変わらない)。起動の `about:blank` の 4 つのイベントは残す(受け入れが要求する `NavigationCompleted` の発火)。この扱いは CHOICE(作業者の判断)。次の Issue で、thunk の実行の扱い(ランタイムの VirtualAlloc の保護)を先に直すか、イベントを返さない設計を続けるかを決める。
 - 引っ込めたあとの確認: 同じ探索(5 の全段)で、全段 `engine-idle`・最後の状態 `engine-idle`・`error` null。流れ A〜D も通る。
 
 ## 7. WebView2 が無い時の FL の振る舞い(記録。決めない)
 
-- `lift/runtime/fle_load.c` の `fle_load_absent`(decision 0126 wall 86、S-webview2-absent): `webview2loader.dll` を「無い」と扱っていた。FL の `f_be3520` は `LoadLibraryW(L"WebView2Loader.dll")` の NULL を受けて 0 を返す(決定 0126 の記録)。その後 `TEdgeBrowser` は WebView2 の関数を持たないまま生成され、窓は何も描かない(`browser-panel-1355.md` の 1〜3)。
+- `lift/runtime/fle_load.c` の `fle_load_absent`(decision 0126 wall 86、S-webview2-absent): `webview2loader.dll` を「無い」と扱っていた。FL の `f_be3520` は `LoadLibraryW(L"WebView2Loader.dll")` の NULL を受けて 0 を返す(決定 0126 の記録)。その後 `TEdgeBrowser` は WebView2 の関数を持たないまま生成され、ウィンドウは何も描かない(`browser-panel-1355.md` の 1〜3)。
 - 今回の変更で、`webview2loader.dll` は仮想のモジュール(N = 42)になり、`fle_load_absent` から外れた。
 
 ## 8. ビルドの履歴(engine の作り直し。この runner)
@@ -175,9 +175,9 @@ fle: indirect call: the window procedure 0x15979340 lies in a page of a VirtualA
 
 ## 9. 次の Issue(描画)の根拠(推定を含む)
 
-- 起動の経路で、FL が WebView2 に渡すのは「環境、コントローラー、設定、受け口、領域、表示、ホストのオブジェクト」。HTML・スクリプト・メッセージは渡されない(実測)。
-- 黒い面は、選ばれた状態のクラウドのタブの WebView2 の面である(実測: 起動の時点で選ばれ、`Navigate` は起動では呼ばれない)。タブを押すと、FL は `file://…System\Internet\error-offline.html` へ `Navigate` する(実測)。この HTML の中身は未取得。`inputs/fl-installer-files.tsv` に在るので、取得して読める(推定)。
-- 次の Issue で「ページ側の iframe に写す」設計にするなら、(a) `error-offline.html` の中身と、それが読む資源(相対の参照)、(b) クラウドの窓の内容が、オンラインで何を読むか(この runner では通信できないので未確認)、(c) `Navigate` の後のイベントを返すための thunk の扱い(decision 0119)、の 3 点を先に決める必要がある。
+- 起動の経路で、FL が WebView2 に渡すのは「環境、コントローラー、設定、ハンドラ、領域、表示、ホストのオブジェクト」。HTML・スクリプト・メッセージは渡されない(実測)。
+- 黒いサーフェスは、選ばれた状態のクラウドのタブの WebView2 の面である(実測: 起動の時点で選ばれ、`Navigate` は起動では呼ばれない)。タブを押すと、FL は `file://…System\Internet\error-offline.html` へ `Navigate` する(実測)。この HTML の中身は未取得。`inputs/fl-installer-files.tsv` に在るので、取得して読める(推定)。
+- 次の Issue で「ページ側の iframe に写す」設計にするなら、(a) `error-offline.html` の中身と、それが読む資源(相対の参照)、(b) クラウドのウィンドウの内容が、オンラインで何を読むか(この runner では通信できないので未確認)、(c) `Navigate` の後のイベントを返すための thunk の扱い(decision 0119)、の 3 点を先に決める必要がある。
 - 他のタブ(左から 1 番目・星。2〜4 番目は呼び出しが無い)を押すと、クラウドの WebView2 は隠れる(`put_IsVisible 0`)。その中身(「Packs」「Current project」などの一覧)は、WebView2 を通らない FL の描画か、この run では見えていない(推定。未確認)。
 
 ## 10. 未確認
@@ -185,7 +185,7 @@ fle: indirect call: the window procedure 0x15979340 lies in a page of a VirtualA
 - `about:blank` の最初の移動に、4 つのイベントが当たるか(仕様の順序だけを使った)。
 - `ICoreWebView2NavigationStartingEventArgs`・`ICoreWebView2SourceChangedEventArgs`・`ICoreWebView2ContentLoadingEventArgs` の vtable の並び(IDL の順と、作者の記憶。公開のソースでは照合していない)。
 - `ICoreWebView2HttpRequestHeaders`・`ICoreWebView2HttpHeadersCollectionIterator` の vtable は、wailsapp/go-webview2(`pkg/edge`)の定義に従う(公開の参照の型と一致)。
-- `Navigate` 後にイベントを返すと、どの受け口が thunk を呼ぶか(最初の版では `NavigationStarting` の受け口で止まった。他の受け口は試していない)。
+- `Navigate` 後にイベントを返すと、どのハンドラが thunk を呼ぶか(最初の版では `NavigationStarting` のハンドラで止まった。他のハンドラは試していない)。
 - `error-offline.html` の中身と、オンラインの時の内容。
 - F8 の意味(「Generators」の表示)。
 - `elapsedMs` の基準からの増加(7751 → 8678〜8759 ms)の原因。

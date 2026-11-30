@@ -1,6 +1,6 @@
 ---
 draft: "021"
-title: "E 内蔵 Effects の残り(約 87 件。束ねた Sub-Issue は WAVES.md の第 2 波で起票)"
+title: "E 内蔵 Effects の残り(約 87 件。まとめた Sub-Issue は WAVES.md の第 2 波で起票)"
 type: Feature
 milestone: "M5 内蔵のエフェクトとインストゥルメント"
 parent: "018"
@@ -18,7 +18,7 @@ project: signature-studio/3
 ## 背景
 
 - 件数の出どころ: 依頼者の申告(約 90 件。手元の版の数で、lift 対象の版とは ±2 ほど違いうる)。インストーラの一覧(#{{013}})の実数で確かめる。
-- 群の分け方: 子の Sub-Issue は、WAVES.md の第 2 波で、PM が一覧(#{{013}})の中身から 3 件ずつ束ねて起票する。各 Issue の内容(名前・import・hook 点・大きさ)は、束ごとに違うように書く。
+- 群の分け方: 子の Sub-Issue は、WAVES.md の第 2 波で、PM が一覧(#{{013}})の中身から 3 件ずつまとめて起票する。各 Issue の内容(名前・import・hook 点・大きさ)は、バッチごとに違うように書く。
 - 型: #{{015}}(Fruity Balance)と #{{019}}(Filter・Delay 2)で、1 プラグイン 1 wasm の起動後の届け方を確かめる。
 
 ## 完了の条件
@@ -29,7 +29,7 @@ project: signature-studio/3
 
 ## Sub-Issue の一覧
 
-- (起票待ち。WAVES.md の第 2 波で PM が 3 件ずつ束ねて起票する)
+- (起票待ち。WAVES.md の第 2 波で PM が 3 件ずつまとめて起票する)
 
 ## 制約
 

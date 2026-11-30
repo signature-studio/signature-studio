@@ -121,6 +121,7 @@ const uint16_t *fle_load_dll_directory(void) { return dll_dir; }
 
 /* Turns the name (n code units, any above 0x7F becomes '?', which no table name has) into the table spelling:
  * ASCII letters folded to lower case, ".dll" appended when there is no '.', a trailing '.' removed. */
+extern int fle_ia2_path_absent(const uint16_t *u, size_t n) __attribute__((weak));   /* decision 0191: fle_wall_ia2.c; weak: a link without it is as before */
 
 static void normalize(const char *api, const uint16_t *u, size_t n, char *out)
 {
@@ -368,7 +369,6 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
                 not_found(api, u, n);
                 return;
             }
-            fle_realmod_set_load_path(rm, u, n);   /* Issue #1386: GetModuleFileNameW answers the path it was loaded from */
             R[0] = fle_realmod_load(api, rm);
             return;
         }
@@ -467,6 +467,10 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
         not_found(api, u, n);
         return;
     }
+    if (fle_ia2_path_absent != NULL && fle_ia2_path_absent(u, n)) {   /* decision 0191 (opt-in: the layer-4 marker row), wall ia2-W21: see fle_wall_ia2.c */
+        not_found(api, u, n);
+        return;
+    }
     if (name_has_path(u, n)) {   /* decision 0233 */
         load_with_path(api, u, n);
         return;
@@ -541,23 +545,12 @@ uint16_t *fle_load_find_file(const char *api, const uint16_t *u, size_t n)
 
 /* kernel32!LoadLibraryW: lpLibFileName in rcx. Success: the module handle, last error untouched (the page does not
  * say it is cleared). Failure: NULL (page) and ERROR_MOD_NOT_FOUND (see above). */
-/* #1386 (ⓓ, a record): the name of a load and its result (the handle, or 0), always printed. */
-static void trace_load(const char *api, const uint16_t *u, size_t n)
-{
-    char a[LOAD_NAME_MAX + 1];
-    size_t q;
-    for (q = 0; q < n && q < LOAD_NAME_MAX; q++) a[q] = u[q] < 0x80 ? (char)u[q] : '?';
-    a[q] = 0;
-    fprintf(stderr, "fle: %s \"%s\" -> %#llx\n", api, a, (unsigned long long)R[0]);
-}
-
 void fle_imp_LoadLibraryW(void)
 {
     uint16_t buf[LOAD_NAME_MAX + 1];
     size_t n;
     read_wide_name("LoadLibraryW", R[1], buf, &n);
     load_by_name("LoadLibraryW", buf, n);
-    trace_load("LoadLibraryW", buf, n);
 }
 
 /* kernel32!LoadLibraryA: the same with an ANSI name. A byte above 0x7F cannot equal a table name. */
@@ -597,7 +590,6 @@ void fle_imp_LoadLibraryExW(void)
         fle_stop(api, "LOAD_LIBRARY_AS_DATAFILE with LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE (the page says not to)");
     read_wide_name(api, R[1], buf, &n);
     load_by_name(api, buf, n);
-    trace_load(api, buf, n);
 }
 
 /* kernel32!FreeLibrary: hLibModule in rcx. A virtual module handle with a count above one: the count goes down and

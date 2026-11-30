@@ -4,7 +4,7 @@
 
 ## 1. 結論
 
-- **判定: 受理**。受け入れのコマンドの全段が exit 0 で通った(6 節の出力の行)。受け入れは 90 分の制限のため、2 回の shell 呼び出しに分けて行った。1 回目はビルドの段(exit 0、05:25 UTC)、2 回目は場面 (iii) の A/B・集計・live・size・p2・流れ A〜D(exit 0、06:03 UTC)。
+- **判定: 受理**。受け入れのコマンドの全段が exit 0 で通った(6 節の出力の行)。受け入れは 90 分の制限のため、2 回の shell 呼び出しに分けて行った。1 回目はビルドステップ(exit 0、05:25 UTC)、2 回目は場面 (iii) の A/B・集計・live・size・p2・流れ A〜D(exit 0、06:03 UTC)。
 - 場面 (iii) の同じ時間帯の A/B(変更前 = `origin/main`、変更後。交互に n=3)の中央値の比:
   - busy: DPR 1.00 は **0.653**、DPR 1.325 は **0.657**(上限 0.80)
   - E+F: DPR 1.00 は **0.701**、DPR 1.325 は **0.693**(上限 0.80)
@@ -14,11 +14,11 @@
 
 ## 2. 変えたこと(製品の既定の動作。環境変数・`#ifdef`・URL パラメータ・ビルド変数は足していない)
 
-1. 入力 1 件ごとの `wake` の `postMessage` をやめた。page は、入力を共有リングに書いたフレームに 1 回だけ、`requestAnimationFrame` で `Atomics.notify` する(`app/src/engine/client.ts:154-160` の `wakeOnFrame`。`sendInput` の `:144` が呼ぶ)。`wake` の message の型と受け口は `protocol.ts` と `worker.ts` から消した。
+1. 入力 1 件ごとの `wake` の `postMessage` をやめた。page は、入力を共有リングに書いたフレームに 1 回だけ、`requestAnimationFrame` で `Atomics.notify` する(`app/src/engine/client.ts:154-160` の `wakeOnFrame`。`sendInput` の `:144` が呼ぶ)。`wake` の message の型とハンドラは `protocol.ts` と `worker.ts` から消した。
 2. Worker は idle の間、リングの head を `Atomics.waitAsync` で待つ(`app/src/engine/worker.ts:305-309` の `armInputWait`。`onEngineIdle` の `:299` で張り直す。`app/src/input/ring.ts:54-59` の `waitForWrite`。通知は `ring.ts:42` の `notify`)。
 3. idle の期限の待ちを、`setTimeout` から、タイムアウト付きの `Atomics.waitAsync` にした(`worker.ts:150-160` の `deadlineWait`・`cancelDeadlineWait`。`setTimer` は `worker.ts:174`)。4 ms の丸めに頼らない。期限は同時に 1 つだけ(`idle-driver.ts` の `timer` は `resume` で消してから、`onIdle` で置き直す)ので、取り消しの通知で他の期限が早く起きることは無い。
 4. 主スレッドの 1 入力あたりの読み取りを減らした。`performance.timeOrigin` は 1 回だけ読む(`app/src/input/pointer.ts:29`・`app/src/main.ts:403`)。入力の `tPage` は、リスナが始まった時刻 `meta.tListener` を使う(`main.ts:411`)。
-5. 窓の一覧の読み取りで、クラス名とタイトル(96 バイト)が変わらなかった窓は、前の文字列を使う(`app/src/engine/appview.ts:41` の `textCache`、読み取りは `:65-70`)。
+5. ウィンドウの一覧の読み取りで、クラス名とタイトル(96 バイト)が変わらなかったウィンドウは、前の文字列を使う(`app/src/engine/appview.ts:41` の `textCache`、読み取りは `:65-70`)。
 
 方式の理由(候補 (i) と (ii) のどちらか): 候補 (i)(Worker の同期の `Atomics.wait`)は、Worker の event loop を止めて、メッセージと JSPI の処理を遅らせる。候補 (ii)(1 ミリ秒に 1 回の `wake`)は、主スレッドに 1 ms の周期の仕事を増やす。そこで、フレームごとに 1 回の `notify`(候補 (ii) の「1 フレームに 1 回」)と、Worker の `waitAsync` を組み合わせた。トレースで、`notify` のフレームの仕事は 20 秒で約 61 ms(入力 1 件あたり約 2.5 µs)。入力の遅れは最大で 1 フレーム増える(6.2 節の `inputToPresentMsP95` は 72.15 ms で、基準の 182.7 ms より小さい)。
 
@@ -47,12 +47,12 @@ idle の回数は、入力ごとの `wake` が無くなって約 1/4 になっ�
 | a | 入力 1 件ごとの `wake` と `input` の `postMessage`(主スレッド) | 230.9 | 上位に無い | `app/src/engine/client.ts:143`(`wake`)・`:148`(`input`) | `sendInput`(`client.ts:139`) |
 | b | Worker の `postMessage`(`post`。idle の報告と frame の送り) | 126.3 | 22.1 | `app/src/engine/worker.ts:27`(`post`) | `report`・`renderPost` |
 | b' | Worker の `postMessage`(呼び元が無い `(root)`) | 192.3 | 55.2 | 候補は `worker.ts:160` の `turns.port2.postMessage(0)`(yieldTurn)。未確認 | (root) |
-| c | `decode`(`TextDecoder('latin1').decode`。窓のクラス名とタイトルの文字列) | 149.3 | 上位に無い | `app/src/engine/appview.ts:49`(`text`) | `readAppView`(`fruity.ts:309-313`)← `worker.ts:444`(`deskTick`、`:417`) |
+| c | `decode`(`TextDecoder('latin1').decode`。ウィンドウのクラス名とタイトルの文字列) | 149.3 | 上位に無い | `app/src/engine/appview.ts:49`(`text`) | `readAppView`(`fruity.ts:309-313`)← `worker.ts:444`(`deskTick`、`:417`) |
 | d | `setTimeout`(idle の期限の待ち) | 100.1 | 上位に無い | `app/src/engine/worker.ts:158`(`setTimer`) | `idle-driver.ts:205`(期限の待ち) |
 | d' | `clearTimeout` | 68.4 | 上位に無い | `app/src/engine/worker.ts:159`(`clearTimer`) | `idle-driver.ts:216`(`resume`) |
 | e | `getBoundingClientRect`(主スレッド) | 74.0 | 69.0 | `app/src/ui/desktop.ts:43`(`rect`) | `app/src/input/pointer.ts:36`(`at`) |
 
-`decode` の答え: 窓の一覧(`readAppView`)の、クラス名(32 バイト)とタイトル(64 バイト)を、`TextDecoder` で文字列にしていた。入力のたびに窓の状態が変わるので、窓の数だけ毎回読み直していた。変更後は、96 バイトが変わった窓だけ decode する。
+`decode` の答え: ウィンドウの一覧(`readAppView`)の、クラス名(32 バイト)とタイトル(64 バイト)を、`TextDecoder` で文字列にしていた。入力のたびにウィンドウの状態が変わるので、ウィンドウの数だけ毎回読み直していた。変更後は、96 バイトが変わったウィンドウだけ decode する。
 
 ### 3.3 区分 F の内訳(`(program)` の内側のトレースイベント別、20 秒)
 
@@ -78,7 +78,7 @@ Worker(engine の thread):
 | `v8.callFunction` | 146.7 | 62.3 |
 | (トレースの内側のイベントが無い) | 106.0 | 108.7 |
 
-前回の報告の `w.onmessage (client.ts:96)` の 678.8 ms は、行の番号が古い(現在は `client.ts:98`)。今回の非圧縮トレースで、engine の受け口は 659.9 ms(変更前)、144.6 ms(変更後)と確定した。
+前回の報告の `w.onmessage (client.ts:96)` の 678.8 ms は、行の番号が古い(現在は `client.ts:98`)。今回の非圧縮トレースで、engine のハンドラは 659.9 ms(変更前)、144.6 ms(変更後)と確定した。
 
 ### 3.4 Worker の CPU の上位(engine の wasm の関数)
 
@@ -92,13 +92,13 @@ Worker(engine の thread):
 - トレース(20 秒、約 24,000 件): Worker 2,743.6 ms ÷ 23,997 = **114 µs** → 764.3 ms ÷ 23,998 = **32 µs**(−72%)。主スレッド: 162 µs → 104 µs。
 - 計測(場面 (iii)、60 秒、72,000 件。中央値。DPR 1.00): busyMs 14,567.4 ÷ 72,000 = **202 µs** → 9,507.1 ÷ 72,000 = **132 µs**。E+F: 153 µs → 107 µs。
 
-## 5. 計測の方法と道具
+## 5. 計測の方法とツール
 
 - 場面 (iii): `tools/engine-cost/measure.mjs`。welcome を閉じ、t0+30 s から 60 秒、Playlist の上を 1200 Hz で動かす。`busyMs` は、主スレッドと Worker(engine・render)の CPU プロファイルの自己時間の合計(基準と同じ定義)。
 - 変更前: `--app .tmp-base/app`(`git archive origin/main app` を `npm ci`・`npm run build`)。変更後: `app/dist`(既定)。engine の bundle は両方で `lift/out-app/bundle/raw/fl-Oz`。
 - 同じ時間帯の交互: (変更前, 変更後) を、DPR 1.00 と 1.325 の各々で n = 1, 2, 3 の順に測った。12 run の全てが 1 回目で成功(再試行は 0)。
 - 判定: 変更後の busy 中央値 ÷ 変更前の busy 中央値 ≤ 0.80、E+F の中央値の比 ≤ 0.80(DPR ごと)。固定の基準との比は、`lift/out-app/engine-cost/ab/summary.json` の `vsFixedBaseline` に参考として出した。
-- 道具: `tools/engine-cost/run.sh --scene <i|ii|iii>`(場面を指定し、集計は行わない。findings は書き換えない)、`tools/engine-cost/measure.mjs --app`、`tools/engine-cost/trace.mjs`。
+- ツール: `tools/engine-cost/run.sh --scene <i|ii|iii>`(場面を指定し、集計は行わない。findings は書き換えない)、`tools/engine-cost/measure.mjs --app`、`tools/engine-cost/trace.mjs`。
 
 ## 6. 受け入れの結果(最後の run。出力の行)
 
@@ -161,4 +161,4 @@ Worker(engine の thread):
 - 判定: 固定の基準との比を判定から外し、同じ時間帯の変更前との比にした(Issue の本文どおり)。固定の基準との比は参考。
 - 前回の取り込みで衝突した `app/src/engine/appview.ts` は、main 側の `cursor_made`(#1390)のヘッダの説明を残し、前回の `textCache` を入れて解消した。
 - 変更の commit: `9cca3f2d`(コードと衝突の解消)。この報告は、その次の commit。
-- 作業の時刻: 開始 02:57 UTC、ビルド 1 回目の完了 03:47 UTC、場面 (iii) の A/B(変更前後の試行)04:12 UTC、受け入れの最後の段の完了 06:03 UTC。
+- 作業の時刻: 開始 02:57 UTC、ビルド 1 回目の完了 03:47 UTC、場面 (iii) の A/B(変更前後の試行)04:12 UTC、受け入れの最終ステップの完了 06:03 UTC。

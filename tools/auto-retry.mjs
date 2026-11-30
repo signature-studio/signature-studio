@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// tools/auto-retry.mjs count | decide 結論 衝突 印の数 | trigger 番号...
+// tools/auto-retry.mjs count | decide 結論 衝突 マーカー数 | trigger 番号...
 // 作業フロー(.github/workflows/agent.yml)の報告が、main との衝突で push できなかった作業を自動で再試行するかを決め、再試行の起動をする。設計は pm-work/workflow-design.md の「7」。
-// count: 標準入力の、Issue のコメントの JSON の配列から、印の行(MARKER)を含む物の数を出す。印の行は、自動の再試行のたびに報告が書く。
-// decide: 作業ジョブの結論・衝突の有無(true か false)・印の数から、retry か fail を出す。retry は、結論が failure で、衝突があり、印の数が MAX 未満のときだけ。
+// count: 標準入力の、Issue のコメントの JSON の配列から、マーカー行(MARKER)を含む物の数を出す。マーカー行は、自動の再試行のたびに報告が書く。
+// decide: 作業ジョブの結論・衝突の有無(true か false)・マーカー数から、retry か fail を出す。retry は、結論が failure で、衝突があり、マーカー数が MAX 未満のときだけ。
 // trigger 番号...: 各 Issue の running を外す(gh issue edit --remove-label running)。running の変更は App の token で行う(呼び出し側が GH_CONFIG_DIR を渡す)。GITHUB_TOKEN の変更は次の run を起こさないため。
 // 使い方の誤りは 2 で終わる。失敗は理由を標準エラーに出して 1 で終わる。リポジトリは GH_REPO(無ければ GITHUB_REPOSITORY)。
 import { execFileSync } from 'node:child_process';

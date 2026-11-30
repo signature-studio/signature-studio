@@ -4,12 +4,12 @@
 
 測定: `node tools/ab/run.mjs p3 <基準> <変更後> 3` と `node tools/ab/run.mjs p2 <基準> <変更後> 3`(1 組 = 基準 1 run と変更後 1 run。3 組。`--dpr 1.75 --play 1 --hz 1000 --mouse 20 --sound`(p3)、`--dpr 1.75 --load a`(p2))。基準は main の版(675a1537)、変更後は次の変更を入れた版。
 
-- `fle_callback.c` / `.h`: 深度 2 の許可の旗 `depth2_allowed`(`fle_callback_depth2_allowed` / `fle_callback_depth2_allow`)。
-- `fle_thread.c`: `save_ctx` / `load_ctx` で許可の旗をスレッドごとに保存・復元。`fle_progress_slice` は、深度 2 で許可の旗が立つ時だけ、深度 1 と同じに切り替える。`prio_on` の既定を 1 にする。
+- `fle_callback.c` / `.h`: 深度 2 の許可のフラグ `depth2_allowed`(`fle_callback_depth2_allowed` / `fle_callback_depth2_allow`)。
+- `fle_thread.c`: `save_ctx` / `load_ctx` で許可のフラグをスレッドごとに保存・復元。`fle_progress_slice` は、深度 2 で許可のフラグが立つ時だけ、深度 1 と同じに切り替える。`prio_on` の既定を 1 にする。
 - `fle_win.c`: `dispatch_message` が、深度 1 から呼ばれた時だけ、WndProc と TIMERPROC の呼び出しの間に許可を立て、終わったら戻す。
-- `fle_seh.c` / `.h`: SEH の飛び先で、許可の旗を登録の時の値に戻す(深度と同じ扱い)。
+- `fle_seh.c` / `.h`: SEH の飛び先で、許可のフラグを登録の時の値に戻す(深度と同じ扱い)。
 
-変更は `lift/runtime/` の上の 4 組。試験(`wall_fr20`・`wall_fr9t`・`callback`)と起動・流れ A〜D は、変更後で通った(受け入れの前半)。判定の前に、`p3` の 3 組を先に測り、判定が「差し戻し」と決まったので、`p2` を続けて測った。
+変更は `lift/runtime/` の上の 4 組。テスト(`wall_fr20`・`wall_fr9t`・`callback`)と起動・流れ A〜D は、変更後で通った(受け入れの前半)。判定の前に、`p3` の 3 組を先に測り、判定が「差し戻し」と決まったので、`p2` を続けて測った。
 
 ## p3 の 6 回の run(基準 3 run・変更後 3 run。`tools/ab/run.mjs p3`)
 
@@ -42,7 +42,7 @@ gates(`tools/ab/gates.mjs`): 変更後の全 run の pcmRepeat8192 が 0.01 未�
 | 基準 | 1 | 6.31 | 106 | 82.335 | error null |
 | 基準 | 2 | 4.87 | 94 | 93.125 | error null |
 | 基準 | 3 | 6.96 | 86 | 75.945 | error null |
-| 変更後 | 1 | (なし) | (なし) | (なし) | error: `evaluate: Error: the picture is being shown: ask again`(計測の道具が画面の取得で落ちた。製品の停止ではない) |
+| 変更後 | 1 | (なし) | (なし) | (なし) | error: `evaluate: Error: the picture is being shown: ask again`(計測ツールが画面の取得で落ちた。製品の停止ではない) |
 | 変更後 | 2 | (なし) | (なし) | (なし) | error: 同上 |
 | 変更後 | 3 | 10 | 0 | 62.17 | error null |
 
@@ -70,8 +70,8 @@ gates(`tools/ab/gates.mjs`): 変更後の全 run の pcmRepeat8192 が 0.01 未�
 
 p3 の判定: pass が true(全ての gate が PASS)。p2 の判定: pass が true(error null・inputRateOk true・minWindowFps 中央値 7.98 ≥ 0.9 × 7.99)。同じ版どうしでも underrunDelta は 7〜11 の幅で動く(基準 run 1 だけが 7)。この幅が、上の「取り消した版の中央値の判定」(underrun の 8 → 11)が、変更の効果ではなく測定のばらつきの範囲に入り得ることを示す。
 
-## 同じ作業で直した試験と道具(残す)
+## 同じ作業で直した試験とツール(残す)
 
-- fe-lift の試験 `wall_fr20`・`wall_fr9t`・`callback` は、変更の前の main でも link が切れていた(`fle_glob.c` が `fle_imports.c` の `fle_glob_fixed_*` を満たさない。`fle_thread.c` の `__wrap_pthread_mutex_unlock` が `__real_pthread_mutex_unlock` を満たさない。`fle_clip_host_probe` が無い)。試験の link だけを直した(`tests/support/mutex_real_stub.c` を足し、`fle_glob.c` を link に加え、`clip_host_stub.c` に `fle_clip_host_probe` を足した)。
-- `wall_fr20` の「0147 の行は最後の行」の試験は、後から足された行(#1355・#1391・#1382)の数を数えていて、古い前提で落ちていた。0147 の行を名前で探すように直した。`tests/known-failures.txt` から 1 件を消し、`spec/fe-lift-test.test.mjs` の件数を 60 から 59 にした。
+- fe-lift の試験 `wall_fr20`・`wall_fr9t`・`callback` は、変更の前の main でも link が切れていた(`fle_glob.c` が `fle_imports.c` の `fle_glob_fixed_*` を満たさない。`fle_thread.c` の `__wrap_pthread_mutex_unlock` が `__real_pthread_mutex_unlock` を満たさない。`fle_clip_host_probe` が無い)。テストの link だけを直した(`tests/support/mutex_real_stub.c` を足し、`fle_glob.c` を link に加え、`clip_host_stub.c` に `fle_clip_host_probe` を足した)。
+- `wall_fr20` の「0147 の行は最後の行」のテストは、後から足された行(#1355・#1391・#1382)の数を数えていて、古い前提で落ちていた。0147 の行を名前で探すように直した。`tests/known-failures.txt` から 1 件を消し、`spec/fe-lift-test.test.mjs` の件数を 60 から 59 にした。
 - `tools/p3-audio-probe/measure-live.mjs` は、`inputs/p3-project.tsv` の最初の列を、`.flp` の path のときだけ案件として読む。#1401 の行は手順の名前(`default-channel-rack-steps`)で、案件のファイルではないため、起動時の Default の案件を使う。これが無いと `tools/ab/run.mjs p3` と `p2` が、最初の run で止まった。

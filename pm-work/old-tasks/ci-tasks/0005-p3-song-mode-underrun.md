@@ -6,10 +6,10 @@
 - 代役・再生・事前に作った録音や画像を使わない。数字は、この実行で得た実測だけを書く。各数字に、出典の出力の行を付ける。
 - 「達成」「直った」「音が途切れない」と書かない。判定は「受理」「差し戻し」「未確認」のいずれかにする。耳の確認はこの作業では行わない(0 件と書く)。
 
-## 先頭の注意(入力と道具)
+## 先頭の注意(入力とツール)
 - P3 の入力は、docs/ops/fidelity-and-performance.md の P3 が指す所定のプロジェクトである(依頼者の個人のファイル。runner に無い。未確認: runner で取得する手段は無い)。台本 tools/verify-kit/tools/scn-p3-mixmove-300.json が、そのプロジェクトを開くかどうかを、台本の中身で確かめる(開くなら、実行しないで「実エンジン: 実行なし(入力の所定プロジェクトが runner に無い)」と報告して止まる)。
 - 所定のプロジェクトを開かない台本だけを使う場合は、その台本が P3 の条件を満たさないことを報告に書く。
-- 道具の所在(この下書きを書いた時点で確認済み): tools/verify-kit/serve-once-p3-bundle.mjs(bundle の配信)、tools/verify-kit/tools/r635-run.sh(1 回の列。audio-p3.json を出力に集める)、tools/verify-kit/tools/r635-state.sh、tools/verify-kit/tools/p3-recompute-dirs.py(underrun の数を数える検証用。Python は調査・検証に限って使う。製品の経路には入れない)。
+- ツールの所在(この下書きを書いた時点で確認済み): tools/verify-kit/serve-once-p3-bundle.mjs(bundle の配信)、tools/verify-kit/tools/r635-run.sh(1 回の列。audio-p3.json を出力に集める)、tools/verify-kit/tools/r635-state.sh、tools/verify-kit/tools/p3-recompute-dirs.py(underrun の数を数える検証用。Python は調査・検証に限って使う。製品の経路には入れない)。
 
 ## 目的と根拠
 docs/ops/fidelity-and-performance.md の P3(所定のプロジェクトを Song Mode で再生して、音が途切れない。AudioWorklet のリングの枯渇 0。再生時間と消費フレーム数の比)を、runner の headless Chrome で測る。前の測定(R3-1d、R4-3c、R6-35)は、この機械の値であり、runner の値ではない。
@@ -36,6 +36,6 @@ docs/ops/fidelity-and-performance.md の P3(所定のプロジェクトを Song 
 ## 禁止と注意
 - 変更は作らない。ci/agents/out/0005-p3-song-mode-underrun/ の外のファイルを変えない。commit も push もしない。
 - .git/config、opencode.jsonc、.opencode を読まない。git の内部命令(update-index・hash-object・update-ref・commit-tree・write-tree・bundle・for-each-ref・refs を含む命令)を使わない。force は使わない。
-- Secrets と Variables は読まない。wrangler と cf は使わない。R2 の鍵はこの実行には無い。
-- ホストの絶対パス、アカウント ID、鍵、URL のホスト名を書かない。パスは変数名か repo 内の相対パスで書く。
+- Secrets と Variables は読まない。wrangler と cf は使わない。R2 のキーはこの実行には無い。
+- ホストの絶対パス、アカウント ID、キー、URL のホスト名を書かない。パスは変数名か repo 内の相対パスで書く。
 - sleep、timeout、nohup、末尾の & は使わない。

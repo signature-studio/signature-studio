@@ -19,7 +19,7 @@ project: signature-studio/3
 
 ## 背景
 
-- 一覧 `inputs/fl-installer-files.tsv`(guest・bytes・sha256・kind・imports。先頭に注釈 1 行と見出し 1 行。guest は FL Studio の install 先からの相対パス。kind は dll・exe・other のみで、ディレクトリの行は無い)の件数と大きさ:
+- 一覧 `inputs/fl-installer-files.tsv`(guest・bytes・sha256・kind・imports。先頭にコメント 1 行と見出し 1 行。guest は FL Studio の install 先からの相対パス。kind は dll・exe・other のみで、ディレクトリの行は無い)の件数と大きさ:
   - `System\Languages\` 15 件(大きさは一覧に無い)
   - `Artwork\` 80 件(Themes 39・Wallpapers 29・Skins 7・Fonts 5。大きさは一覧に無い)
   - `Data\Templates\` 70 件(30,844,262 B = 29.4 MiB)
@@ -27,13 +27,13 @@ project: signature-studio/3
   - `Data\System\` 1952 件(77,820,758 B = 74.2 MiB)
   - `System\`(Languages を除く)849 件。大きさが一覧に在るのは 55 件(101,585,888 B)だけで、残り 794 件は空
   - `Data\Patches\` 17782 件(657,048,638 B。プリセット)。この Issue の範囲外
-- seed 表 `lift/harness/seeds/vfs-seed-idle1.tsv`(248 行。1 行目は注釈。列は guest・host・SHA-256。ディレクトリの行は host と SHA-256 が `-`)。上の接頭辞の既存の行は、`System\Languages\` が 1(en.svg)、`Artwork\` が 5(Skins\Default 3・Wallpapers 2)、`Data\Templates\` が 2(NFO 1 件と、ディレクトリの行 1)、`Data\Demo projects\` が 2(NewStuff.flp と、ディレクトリの行 1)、`Data\System\` が 5(ファイル 4 件と、ディレクトリの行 1)。
-- 作業ジョブの抽出(`.github/workflows/agent.yml` の resources の段。226〜262 行で取り出し、501〜506 行で `lift/out-app/host-extra/resources/` に置く)。取り出しの接頭辞は `System\Languages\` `Artwork\` `Data\Templates\` `Data\Demo projects\` `Data\System\` `Data\Projects\` の 6 つで、`System\` の残りは含まれない。出力は、一覧の guest を `\` で分けた相対パスのファイルと、`MANIFEST.tsv`(列は guest・bytes・sha256。guest は一覧と同じ書式)。SHA-256 と大きさは、この MANIFEST から取る(推測で書かない)。注意: 接頭辞の一覧は agent.yml にあり、キャッシュの鍵(`hashFiles`)に入らない。接頭辞を増やすなら、キャッシュの鍵が変わるように直す。
-- 抽出(`app/scripts/extract-fl.mjs`): seed 表の行ごとに、guest をインストーラの木で引き、行の SHA-256 と一致したものを、`lift/out-app/host/<host 列>` に書く。一致しない行があれば 2 で止まる。キャッシュの鍵に `vfs-seed-idle1.tsv` が入る。表を変えて push すると、次の run の抽出が新しい表で `lift/out-app/host` を作る。
+- seed 表 `lift/harness/seeds/vfs-seed-idle1.tsv`(248 行。1 行目はコメント。列は guest・host・SHA-256。ディレクトリの行は host と SHA-256 が `-`)。上の接頭辞の既存の行は、`System\Languages\` が 1(en.svg)、`Artwork\` が 5(Skins\Default 3・Wallpapers 2)、`Data\Templates\` が 2(NFO 1 件と、ディレクトリの行 1)、`Data\Demo projects\` が 2(NewStuff.flp と、ディレクトリの行 1)、`Data\System\` が 5(ファイル 4 件と、ディレクトリの行 1)。
+- 作業ジョブの抽出(`.github/workflows/agent.yml` の resources ステップ。226〜262 行で取り出し、501〜506 行で `lift/out-app/host-extra/resources/` に置く)。取り出しの接頭辞は `System\Languages\` `Artwork\` `Data\Templates\` `Data\Demo projects\` `Data\System\` `Data\Projects\` の 6 つで、`System\` の残りは含まれない。出力は、一覧の guest を `\` で分けた相対パスのファイルと、`MANIFEST.tsv`(列は guest・bytes・sha256。guest は一覧と同じ書式)。SHA-256 と大きさは、この MANIFEST から取る(推測で書かない)。注意: 接頭辞の一覧は agent.yml にあり、キャッシュキー(`hashFiles`)に入らない。接頭辞を増やすなら、キャッシュキーが変わるように直す。
+- 抽出(`app/scripts/extract-fl.mjs`): seed 表の行ごとに、guest をインストーラのツリーで引き、行の SHA-256 と一致したものを、`lift/out-app/host/<host 列>` に書く。一致しない行があれば 2 で止まる。キャッシュキーに `vfs-seed-idle1.tsv` が入る。表を変えて push すると、次の run の抽出が新しい表で `lift/out-app/host` を作る。
 - host 列は `lift/out-app/host` からの相対パス。#{{017}} の行(`resources/Data/Templates/Minimal/Basic with limiter/Basic with limiter.nfo`)と同じ形にする: 新しい行の host は `resources/<一覧の相対パス>`(`/` で区切る)。この run では、`lift/out-app/host-extra/resources/` の物を `lift/out-app/host/resources/` にコピーして、ビルドと起動確認に使う(受け入れの 1 行にコピーを含める)。
 - seed パック(`app/scripts/pack-seed.mjs`、`lift/harness/web/seed.args`): 表の host の物を `lift/out-app/host` の下から読み、SHA-256 を表と照合する。guest は大文字・小文字を区別せず 1 回だけ書ける(重複は止まる)。`--lazy HOST` の行はパックに入れず、manifest の `left_out` に書く。`lift/harness/web/pack.args` の `--lazy-file SRC=PATH` は、起動後の取得に入る。
 - 起動時の読み(要確認): `lift/harness/vfs_seed.h` の `vs_run`(481〜498 行)は、表の全てのファイルの行を起動の時に `vs_read_host`(247 行)で読み、SHA-256 を検査する。`--lazy` の行も、この読みに入る。ブラウザでは、取得が終わるまでの読みは `Atomics.wait` で待つ(`app/src/engine/lazy-file.ts` の 1〜5 行)。つまり `--lazy` の行だけでは、起動が待たされうる。#{{015}} では Balance の取得を起動後に移しても起動は前倒しにならず、#{{101}} の背景では、engine が起動の途中で Balance を要求して待ったと書かれている。この読みが待たせていたかは、この Issue で確かめる。
-- 別の遅延の仕組み: 決定 0314 の `@lazy:` の索引(`lift/harness/vfs_lazy.h`。索引の書き手は `app/src/engine/vfs-index.ts`)は、中身を読まずに名前・大きさ・時刻を VFS に置き、読みは要求の時に行う。どちらを使うかは、作業者が測って決める。
+- 別の遅延の仕組み: 決定 0314 の `@lazy:` の索引(`lift/harness/vfs_lazy.h`。索引の書き込み側は `app/src/engine/vfs-index.ts`)は、中身を読まずに名前・大きさ・時刻を VFS に置き、読みは要求の時に行う。どちらを使うかは、作業者が測って決める。
 - 起動: P1(起動 10 秒以内)。今は約 6.4 秒(runner の値。この機械とは別枠)。起動前の取得の合計は 272,181,853 B(復号後。#{{015}} の判定の値)。
 - 起動の記録の限界: `tools/missing-paths/measure.mjs` は、guest が要求して無かったものだけを出す。列挙(`FindFirstFile`)で見えないものは出ない。列挙の件数を出す仕組みが要る(やること 5)。
 
@@ -60,7 +60,7 @@ project: signature-studio/3
 ## 読む物
 
 - `inputs/fl-installer-files.tsv`(一覧)、`lift/harness/seeds/vfs-seed-idle1.tsv`(seed 表)
-- `.github/workflows/agent.yml`(226〜262 行、501〜506 行: resources の段)、`tools/fl-installer-extract.mjs`(出力の書式)
+- `.github/workflows/agent.yml`(226〜262 行、501〜506 行: resources ステップ)、`tools/fl-installer-extract.mjs`(出力の書式)
 - `app/scripts/extract-fl.mjs`、`app/scripts/pack-seed.mjs`、`lift/harness/web/seed.args`、`lift/harness/web/pack.args`
 - `lift/harness/vfs_seed.h`(247〜267 行、481〜498 行)、`lift/harness/vfs_lazy.h`(決定 0314)
 - `app/src/main.ts`(677 行 `startLazy`)、`app/src/engine/lazy-file.ts`
@@ -77,7 +77,7 @@ project: signature-studio/3
    - 対象の全てのディレクトリの行も足す(`<guest>\` と `-` と `-`。例: `Artwork\Themes\DEDZII\`)。
 3. 起動の後に取る物: `Data\Demo projects\*`(46 件。既存の 1 件を含む)を、#{{015}} の `--lazy` の仕組みで、起動の後に取る。`seed.args` の `--lazy` と、`pack.args` の `--lazy-file`(1 件 1 行。件数が多ければ 1 つの pack にまとめてよい)。前回の試行は、`--lazy` の行が起動を待たせたため、表の印 `@lazy-file:` で入れた(前節を見る)。
    - 起動の時の読み(`vs_run`)が、この行で起動を待たせないことを、`tools/delivery-split/measure.mjs` の `fetches`(`startMs`・`endMs`)と `elapsedMs` で確かめる。待たせるなら、起動時の読みを遅らせるか、0314 の `@lazy:` の索引にするかを選び、理由を報告に書く。#{{101}} と同じ読みの経路を使うので、衝突したら pull して直す。
-4. `Data\System\`(1952 件。77.8 MiB)と `System\`(Languages を除く 849 件)は、範囲を作業者が決める。決め方: 起動の記録(列挙の件数のログと missing)と、FL の起動・UI に要る物の実測で判断する。起動に要るものは seed 表に足す(`System\` の残りは抽出の接頭辞の外なので、やること 1 の注意の通り、接頭辞とキャッシュの鍵を直す)。要らないものは足さない。どちらにしたかを、件数と大きさで報告に書く。
+4. `Data\System\`(1952 件。77.8 MiB)と `System\`(Languages を除く 849 件)は、範囲を作業者が決める。決め方: 起動の記録(列挙の件数のログと missing)と、FL の起動・UI に要る物の実測で判断する。起動に要るものは seed 表に足す(`System\` の残りは抽出の接頭辞の外なので、やること 1 の注意の通り、接頭辞とキャッシュキーを直す)。要らないものは足さない。どちらにしたかを、件数と大きさで報告に書く。
 5. 列挙の確認: 起動後に guest が `System\Languages\` と `Artwork\Themes\` を列挙したとき、直下の全件が見えること。engine のログに、列挙したディレクトリと件数を 1 行で常に出す(環境変数・`#ifdef` は作らない。`missing-path:` の行とは別の行の形にする)。報告に、列挙の件数と、一覧から数えた直下の件数を並べる。
 6. 変更の後の起動前の合計(復号後と br)と、elapsedMs の 3 回の値を報告に書く。elapsedMs が 10000 を超えたら、7 を行い、それでも超えるなら 8 を行う。
 7. 起動時の取り込みの費用を下げる(デモ以外を起動後に回す前に行う)。起動時に、seed の表の全行を読んで、各ファイルの SHA-256 を検査し、VFS にコピーする所(`lift/harness/vfs_seed.h` の `vs_run`・`vs_read_host`)を、次のように変える。
@@ -124,5 +124,5 @@ mkdir -p lift/out-app/host/resources && cp -a lift/out-app/host-extra/resources/
 
 - #{{017}}(言語・テーマ・テンプレートの範囲を絞った版。1 件を足して閉じた)の続き。この Issue が、残りを全件入れる。
 - #{{012}}(親。配布の一覧)。
-- #{{014}}(起動の前と後の区分)と #{{015}}・#{{101}}(像と seed の読みを要求の時まで遅らせる)が、同じ読みの経路(`lift/harness/vfs_seed.h`・`app/src/main.ts`)を変えうる。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。
+- #{{014}}(起動の前と後の区分)と #{{015}}・#{{101}}(イメージと seed の読みを要求の時まで遅らせる)が、同じ読みの経路(`lift/harness/vfs_seed.h`・`app/src/main.ts`)を変えうる。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。
 - #{{035}}(起動を 10 秒以内にする)と、起動の前の量は同じ予算を使う。

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// spec/external-inputs.test.mjs : tools/external-inputs/check.mjs(外部プラグインのインストーラの照合)を確かめる。偽の lock と小さな偽のファイルで試す。
+// spec/external-inputs.test.mjs : tools/external-inputs/check.mjs(外部プラグインのインストーラの照合)を確かめる。ダミーの lock と小さなダミーのファイルで試す。
 // 一時ファイルはリポジトリの .tmp-spec-ext-* に作り、終わったら消す。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';

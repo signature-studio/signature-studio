@@ -13,7 +13,7 @@ project: signature-studio/3
 
 ## 目的
 
-内蔵の音源 Sytrus は、読み込みの時に、自分の `Data` フォルダの中身(`Data\Default.dat` など)を読む。このフォルダが VFS に無いため、Sytrus の `CreateFileW` が空のパスを受け、`fle: CreateFileW: empty path is not defined` で止まる。`Data` の 109 件を全部 seed に入れると、boot の段で「more than 512 seed files」で止まる。この Issue は、両方を直し、Sytrus の `Data` を起動の後の取得で配信する。
+内蔵の音源 Sytrus は、読み込みの時に、自分の `Data` フォルダの中身(`Data\Default.dat` など)を読む。このフォルダが VFS に無いため、Sytrus の `CreateFileW` が空のパスを受け、`fle: CreateFileW: empty path is not defined` で止まる。`Data` の 109 件を全部 seed に入れると、boot ステップで「more than 512 seed files」で止まる。この Issue は、両方を直し、Sytrus の `Data` を起動の後の取得で配信する。
 
 目標:
 1. 空のパスの `CreateFileW` の原因を特定し、直す。Sytrus が `Data` の場所を組み立てる経路が、VFS の中の正しいパスを得るようにする。
@@ -22,7 +22,7 @@ project: signature-studio/3
 
 ## 背景
 
-- 事実(#1400 の 2 回目の試行。run 45518902053): `Data\Default.dat`(1,832 B)が無いと、空のパスの `CreateFileW` で止まる。`Default.dat` の 1 件だけを seed に足すと、この停止は消え、次の停止(switch 表。#{{170}} が扱う)が出る。`Data` の 109 件を全部 seed に入れると、boot の段で止まる。
+- 事実(#1400 の 2 回目の試行。run 45518902053): `Data\Default.dat`(1,832 B)が無いと、空のパスの `CreateFileW` で止まる。`Default.dat` の 1 件だけを seed に足すと、この停止は消え、次の停止(switch 表。#{{170}} が扱う)が出る。`Data` の 109 件を全部 seed に入れると、boot ステップで止まる。
 - 一覧: `inputs/fl-installer-files.tsv` の `Plugins\Fruity\Generators\Sytrus\Data\` の下に 109 件・1,229,971 B。ファイル名に空白を含むものが 71 件ある。`Default.dat` の sha256 は `adc5842c…`。
 - 取り出し: `ci/plugin-builtin-prefixes.txt` の `Plugins\Fruity\Generators\` で、Sytrus の `Data` は既に取り出されている(前回の試行で、`host-extra` に在ることを確かめた)。`ci/` を変える必要は、確かめた上で無い時は足さない。
 - 上限: boot の seed は、`lift/harness/vfs_lazy.h` の `VL_REG_MAX`(512。文言「more than %u seed files」は `lift/harness/vfs_seed.h`)。lazy の件数は、`app/src/bundle/manifest.ts` の `maxItems`(128)。`pack-seed` の `--lazy` も 128 件までと、前回の試行で確かめた。
@@ -31,7 +31,7 @@ project: signature-studio/3
 
 ## 読む物
 
-- `lift/harness/seeds/vfs-seed-idle1.tsv`(`@lazy-file:` の行の形と、先頭の注釈 #1345)
+- `lift/harness/seeds/vfs-seed-idle1.tsv`(`@lazy-file:` の行の形と、先頭のコメント #1345)
 - `lift/harness/vfs_seed.h`(`more than %u seed files`)・`lift/harness/vfs_lazy.h`(`VL_REG_MAX`)
 - `app/scripts/pack-seed.mjs`(`--lazy`・`--extra`)・`app/scripts/pack-assets.mjs`・`app/src/bundle/manifest.ts`(`maxItems`)
 - `lift/harness/web/pack.args`
@@ -89,4 +89,4 @@ mkdir -p lift/out-app/host/resources && cp -a lift/out-app/host-extra/resources/
 - blocked_by: #1400(Sytrus の wasm を、起動の後に読み込めるようにする。段階 1)。閉じた後に起動する。
 - #{{170}}(switch 表の飛び先)とは独立。どちらも demo が最後まで開くために要る。
 - #{{160}}(#1403。demo 2 件の素材)と、同じ表(`vfs-seed-idle1.tsv`・`pack.args`)を編集する。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。
-- #1387(Riff machine の窓)は、この Issue と #{{170}} が閉じた後に起動する。
+- #1387(Riff machine のウィンドウ)は、この Issue と #{{170}} が閉じた後に起動する。

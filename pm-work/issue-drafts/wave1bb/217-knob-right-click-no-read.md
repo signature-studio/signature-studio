@@ -55,7 +55,7 @@ project: signature-studio/3
    - FL の形式の問い合わせ(`probe`・`isQuestion` の経路)は、読まない。既存の動きを保つ。
    - メニューの「貼り付け」を選んだ時(`GetClipboardData` で、右クリックの問い合わせでない時)だけ、`readText()` を呼ぶ。`prompt` は許可の確認が出る。`denied` は読まず、理由の表示を 1 件出す。`granted` は読む。
    - Ctrl+V の貼り付けは、既存の経路(`paste` イベントの内容を使う)を変えない。
-3. **E2E**: smoke の `knob-right-click-permissions` と、regression の `clipboard-permission-knob` が、印なしで ok になること。smoke の `knob-right-click-permissions` は main で印が無い(#1482 で外した)。その ok を、この Issue の作業で確かめる。ok にならない時は、この Issue の範囲で直す。
+3. **E2E**: smoke の `knob-right-click-permissions` と、regression の `clipboard-permission-knob` が、マークなしで ok になること。smoke の `knob-right-click-permissions` は main で印が無い(#1482 で外した)。その ok を、この Issue の作業で確かめる。ok にならない時は、この Issue の範囲で直す。
 4. 受け入れを通す。通らなければ、作業ツリーを commit して、報告を書いて終える。
 
 ## 受け入れ
@@ -69,7 +69,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 起動確認(`boot.json`)が engine-idle・standIn が false・elapsedMs が 12,500 以下。
 - 流れ A〜D の 4 行が、`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。
 - `npm test --prefix app` が通る。
-- smoke の `knob-right-click-permissions` と regression の `clipboard-permission-knob` が、2 表示(4k-dpr1・4k-dpr2)の全ての行で、印なし(`expectFail` が null)・`ok` が真・`pageErrors`・`consoleErrors`・`failedRequests`・`stuckToasts` が 0。
+- smoke の `knob-right-click-permissions` と regression の `clipboard-permission-knob` が、2 表示(4k-dpr1・4k-dpr2)の全ての行で、マークなし(`expectFail` が null)・`ok` が true・`pageErrors`・`consoleErrors`・`failedRequests`・`stuckToasts` が 0。
 - `bash guard/scan.sh` が 0 件。
 - 報告に、権限ごと(`prompt`・`denied`・`granted`)の右クリックの読みの回数(`read()`・`readText()` を分けて)、読みを起こしていた経路の特定(上の「やること」の 1)、`granted` の起動・focus の読みを残したかの判断を書く。
 
@@ -84,7 +84,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。オプトインを作らない。テストのための分岐を製品に入れない。
 - 表示(トースト)を、問い合わせの時に出さない。貼り付けの結果としてだけ出す(#1406 の規則)。
-- `app/src/files/select.ts`(開く・保存の窓の橋)と、Copy の経路(`writeText`。#1389)の動作を変えない。
+- `app/src/files/select.ts`(開く・保存のウィンドウのブリッジ)と、Copy の経路(`writeText`。#1389)の動作を変えない。
 - `tools/e2e/judge.jq` と `tools/e2e/run.mjs` の `rowPasses` は変えない。
 - Python と OCR を使わない。禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。FL の製品名・インストール先の名前・変数名は、書いてよい。
 - sleep・timeout のコマンド・nohup・末尾の `&` は使わない。一時ファイルは `.tmp-*` に置き、終わったら消す。

@@ -45,9 +45,9 @@ project: signature-studio/3
 ## やること
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-1. 再現と原因: Chromium で、`canvas`・`#desktop`・iframe の中(Browser の面)・ツールバー・サイドバーで右クリックを行い、出た ブラウザのメニューの項目と、その時の要素(種類・編集の可否・フォーカス・iframe の中か)を記録する。「貼り付け」だけのメニューが出る条件を見つける。見つからなければ、試した条件を報告に書く。
+1. 再現と原因: Chromium で、`canvas`・`#desktop`・iframe の中(Browser サーフェス)・ツールバー・サイドバーで右クリックを行い、出た ブラウザのメニューの項目と、その時の要素(種類・編集の可否・フォーカス・iframe の中か)を記録する。「貼り付け」だけのメニューが出る条件を見つける。見つからなければ、試した条件を報告に書く。
 2. 直す:
-   - (a) `document` の capture 段で、`contextmenu` を、ページの全ての要素で `preventDefault()` する。iframe の中(Browser の面の `about:srcdoc`)では、iframe の window でも抑止する(ウィンドウの中の `contextmenu` は親に届かない)。FL 自身のコンテキストメニューは、ゲストが作るので、ブラウザの物は出さない。
+   - (a) `document` の capture 段で、`contextmenu` を、ページの全ての要素で `preventDefault()` する。iframe の中(Browser サーフェスの `about:srcdoc`)では、iframe の window でも抑止する(ウィンドウの中の `contextmenu` は親に届かない)。FL 自身のコンテキストメニューは、ゲストが作るので、ブラウザの物は出さない。
    - (b) `paste` イベントの経路(`clipboard.ts` の `doc.addEventListener('paste')`・`pasted()`・`pending`)を無くす。Ctrl+V は、keymap で既定の動作を止め(paste イベントを起こさない)、ゲストへ転送する。ゲストの `GetClipboardData` が、`navigator.clipboard.readText()` で答える。
    - (c) 見えない入力要素と、フォールバック(`document.execCommand` など。在れば)を無くす。IME・テキスト入力に必要な入力要素が在れば、クリップボードには使わず、`contextmenu` を抑止し、見えない位置に置く。
    - (d) 権限: ページ読み込み時に `navigator.permissions.query({name:'clipboard-read'})` で状態を読む。`prompt` なら、読み込み時に `navigator.clipboard.readText()` を呼んで、読み取りの許可を求める。`clipboard-write` は、ブラウザがユーザーの操作の時に自動で許可するので、要求しない。読み込み時の要求がブラウザに拒否された時(`NotAllowedError`・ドキュメントにフォーカスが無い等)は、最初のクリック・キーの時に、同じ要求を自動でもう一度行う(ページに案内を出さない)。
@@ -57,7 +57,7 @@ project: signature-studio/3
    - `context-menu-none`: 各表示で、`canvas`・`#desktop`・サイドバー・ツールバーの中の、ランダムな位置で右クリックを 20 回行う。ページ側の計測(`contextmenu` の capture のリスナー)で、`defaultPrevented` が 20 回とも真。
    - `clipboard-load-permission`: 権限 `prompt` の状態で(`Browser.setPermission` を使い、`context.grantPermissions` は使わない)ページを読み込み、最初のクリックの後に、`clipboard-read` の要求が 1 回以上行われる。要求の回数は、`navigator.clipboard.readText` を計測用に包んで数える。
    - `clipboard-no-toast`: 権限 `denied` で、貼り付け・コピーの操作を行い、`role=status`・`role=alert`・`aria-live` の、見える要素が 0。
-   - 既存の `knob-right-click-permissions`(印 `expectFail: '#1406'`)は、印を外す(#1406 は完了。この Issue の期待で見る)。
+   - 既存の `knob-right-click-permissions`(印 `expectFail: '#1406'`)は、マークを外す(#1406 は完了。この Issue の期待で見る)。
 4. 受け入れを通す。通らなければ、作業ツリーを commit して、報告を書いて終える。
 
 ## 受け入れ
@@ -70,7 +70,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 起動確認(`boot.json`)が engine-idle・standIn が false・elapsedMs が 12,500 以下。
 - 流れ A〜D の 4 行が、`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。
 - `npm test --prefix app` が通る。
-- `node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1,4k-dpr2,4k-random` が終了コード 0。`context-menu-none`・`clipboard-load-permission`・`clipboard-no-toast`・`knob-right-click-permissions`(印を外した状態)が、全行で ok。
+- `node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1,4k-dpr2,4k-random` が終了コード 0。`context-menu-none`・`clipboard-load-permission`・`clipboard-no-toast`・`knob-right-click-permissions`(マークを外した状態)が、全行で ok。
 - `paste` イベントの経路が `app/src/` に残っていない(報告に `grep` の結果を書く)。
 
 ## 報告の規則

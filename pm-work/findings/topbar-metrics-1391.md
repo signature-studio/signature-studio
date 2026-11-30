@@ -14,14 +14,14 @@
 
 ## 2. 製品の変更
 
-- `lift/runtime/fle_sysinfo.c`(前回までの差分のまま): `K32GetProcessMemoryInfo`。使用量 = コミットした VirtualAlloc のページ + 生きている HeapAlloc のブロック(`fle_sys_in_use_bytes`)+ 読み込んだ像の SizeOfImage の合計(`fle_vmap_image_bytes`。定数は無い)。呼ぶたびに engine の log へ `memory-usage: K32GetProcessMemoryInfo WorkingSetSize <B>` を 1 行出す(測定の道具だけが読む)。
-- `lift/crates/fe-decode`・`lift/crates/fe-lift`(前回までの差分のまま): 書き込み可能な領域の内容を定数としない(遅延読み込みの枠が自分自身を呼ぶ閉路を止めた)。K32 の 1 行は `imports_table.rs` の末尾。
-- `app/src/engine/worker.ts`(`guestText`。読み取りの道具): 近傍の文字列を、場所(`NEAR_PLACES` = 400)まで、文字コードごとに数える(前回は 24 件で、UTF-16 の表示に届かなかった)。最良の文字列は従来どおり先頭 `TEXT_HITS`(64)の場所から取る(重い走査を増やさない)。
+- `lift/runtime/fle_sysinfo.c`(前回までの差分のまま): `K32GetProcessMemoryInfo`。使用量 = コミットした VirtualAlloc のページ + 生きている HeapAlloc のブロック(`fle_sys_in_use_bytes`)+ 読み込んだイメージの SizeOfImage の合計(`fle_vmap_image_bytes`。定数は無い)。呼ぶたびに engine の log へ `memory-usage: K32GetProcessMemoryInfo WorkingSetSize <B>` を 1 行出す(測定ツールだけが読む)。
+- `lift/crates/fe-decode`・`lift/crates/fe-lift`(前回までの差分のまま): 書き込み可能な領域の内容を定数としない(遅延読み込みのフレームが自分自身を呼ぶ再帰サイクルを止めた)。K32 の 1 行は `imports_table.rs` の末尾。
+- `app/src/engine/worker.ts`(`guestText`。読み取りのツール): 近傍の文字列を、場所(`NEAR_PLACES` = 400)まで、文字コードごとに数える(前回は 24 件で、UTF-16 の表示に届かなかった)。最良の文字列は従来どおり先頭 `TEXT_HITS`(64)の場所から取る(重い走査を増やさない)。
 - 仮想の時計・画面の周期は変えていない。音声への影響は無い。製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数は足していない。
 
 ## 3. 測定(`tools/topbar-metrics/measure.mjs`)
 
-- 標本: Welcome 窓が閉じた後から、1 秒ごと 40 個。各標本で、K32 の回数と最後の値(engine の log)、「N MB」の候補(ASCII と UTF-16LE)、上部バーの帯の画素(desk の上端から 96 CSS px の PNG の sha256)。
+- 標本: Welcome ウィンドウが閉じた後から、1 秒ごと 40 個。各標本で、K32 の回数と最後の値(engine の log)、「N MB」の候補(ASCII と UTF-16LE)、上部バーの帯の画素(desk の上端から 96 CSS px の PNG の sha256)。
 - `memory.candidates`: 全標本と、K32 の後の最後の読み取りの和(重複なし・整数)。
 - `memory.zeroMbNew`: 「0 MB」の候補で、K32 の最初の呼び出しの後の標本に現れた場所の数(その前の標本には無いもの)。
 - `memory.shownMb`: 最後の K32 の MiB の floor が候補に在ればその値。無ければ、±1 の候補がちょうど 1 つの時だけその値。どちらでも無ければ null(推定しない)。
@@ -29,7 +29,7 @@
 
 ## 4. 結果(runner の値)
 
-| 実行 | K32 の回数 | 最後の K32 | floor | candidates | shownMb | zeroMbNew | 窓の中の floor |
+| 実行 | K32 の回数 | 最後の K32 | floor | candidates | shownMb | zeroMbNew | ウィンドウの中の floor |
 |---|---|---|---|---|---|---|---|
 | 1(受け入れ) | 98 | 173,790,612 B | 165 | 165, 166, 167 | 165 | 0 | 165(40 個とも) |
 | 2(`--shots`) | 96 | 173,790,612 B | 165 | 165, 167 | 165 | 0 | 167(40 個とも)。最後の読み取りは 165 |
@@ -39,9 +39,9 @@
 
 ## 5. 未確認
 
-- (ii) 画素の対応: 方式が band のため判定に入っていない。両実行とも、40 秒の窓の中で floor が 1 回も変わらなかったので、時刻の対応は確かめていない(rect の方式でも同じ)。実行 2 では、窓の後に floor が 167 から 165 へ変わった(変わった時刻は未確認)。
+- (ii) 画素の対応: 方式が band のため判定に入っていない。両実行とも、40 秒のウィンドウの中で floor が 1 回も変わらなかったので、時刻の対応は確かめていない(rect の方式でも同じ)。実行 2 では、ウィンドウの後に floor が 167 から 165 へ変わった(変わった時刻は未確認)。
 - 表示の時刻: 実行 2 では、標本の最後の K32 は 167 だが、標本の後の画面は 165 だった。K32 の変化が標本の後に起きたのか、ページの log の見え方が遅れたのかは分からない。
-- `shownMb` の規則: 候補に floor が在れば floor を返す。過去の表示の写し(166・167)が残るため、「候補に在る」は「表示している」の証拠としては弱い。画面との照合は 1 回だけ(実行 2)。
+- `shownMb` の規則: 候補に floor が在れば floor を返す。過去の表示のコピー(166・167)が残るため、「候補に在る」は「表示している」の証拠としては弱い。画面との照合は 1 回だけ(実行 2)。
 - 起動: `boot-bundle` の `elapsedMs` は 12,255 ms(P1 の 10 秒は超えている。流れ A〜D の上限 12,500 ms は満たす)。
 
 ## 6. 回帰
@@ -50,9 +50,9 @@
 - 流れ A〜D(`welcome-flow.mjs`): 4 流れとも engine-idle・standIn false・trapped false・hostErrors 0・opened true。welcomeClosed(B・D)true。最大 elapsedMs 11,364(≤ 12,500)。preBootBytes 311,108,406(≤ 314,385,095)。
 - `cargo test --workspace --no-fail-fast`(lift):
   - 作業ツリー: 2023 件通過・439 件失敗。
-  - HEAD(作業を stash で退避し、同じ試験を実行。後で戻した): 2021 件通過・439 件失敗。
+  - HEAD(作業を stash で退避し、同じテストを実行。後で戻した): 2021 件通過・439 件失敗。
   - 失敗の名前の一覧は両方で同一(diff 0 件)。増えた失敗は無い。
-  - 失敗の原因(両方の共通): 試験の link に無い runtime のファイル(`fle_win_api_trace_on`・`fle_clip_host_read`・`fle_clip_host_write` の未定義参照)、mingw が無い、python が無い、ファイルが無い。
+  - 失敗の原因(両方の共通): テストの link に無い runtime のファイル(`fle_win_api_trace_on`・`fle_clip_host_read`・`fle_clip_host_write` の未定義参照)、mingw が無い、python が無い、ファイルが無い。
   - 差分の 2 件増(通過)は、作業ツリー側の新しい試験。
 - 前回記録の「HEAD 270 件」とは数が違う(この runner では 439 件が HEAD で落ちる。環境の差。未確認)。
 

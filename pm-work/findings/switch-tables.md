@@ -1,6 +1,6 @@
 # #1413 MSVC の switch 表の認識(作業の記録)
 
-実エンジン: `lift/target/release/fe-build engine`(exit 0。hybrid 段 558.0 s)・`fe-build bundle`(exit 0)・`tools/switch-tables/check.mjs`(exit 0。下の 5)・`tools/boot-check/boot-bundle.mjs`(2 回とも engine-idle・standIn false・error null。elapsedMs 14502 と 12458)・`tools/smoke/welcome-flow.mjs`(A〜D の 4 行、すべて合格。elapsedMs 11897〜12146)・`npm test --prefix app`(71 files passed・1413 tests passed・10 skipped)・`tools/p3-audio-probe/measure.mjs`(Synth_dfr - Overcome - Sytrus.flp。`not a known function entry` と `0xc9cf273` は 0 件。止まりは 8 を見る)。値は runner の値。この機械とは別枠(nproc 4)。
+実エンジン: `lift/target/release/fe-build engine`(exit 0。hybrid ステージ 558.0 s)・`fe-build bundle`(exit 0)・`tools/switch-tables/check.mjs`(exit 0。下の 5)・`tools/boot-check/boot-bundle.mjs`(2 回とも engine-idle・standIn false・error null。elapsedMs 14502 と 12458)・`tools/smoke/welcome-flow.mjs`(A〜D の 4 行、すべて合格。elapsedMs 11897〜12146)・`npm test --prefix app`(71 files passed・1413 tests passed・10 skipped)・`tools/p3-audio-probe/measure.mjs`(Synth_dfr - Overcome - Sytrus.flp。`not a known function entry` と `0xc9cf273` は 0 件。止まりは 8 を見る)。値は runner の値。この機械とは別枠(nproc 4)。
 
 ## 1. 0x44f273 の形
 
@@ -23,11 +23,11 @@
 
 ## 2. 基準値(直す前)
 
-`fe-decode jmp-reg FILE`(`lift/crates/fe-decode/src/survey.rs`)で数えた。`analyze_with_pdata`、FLENGINE の注釈は既存のまま。「表の形」は、`jmp reg` の直前の `add rT,B` と、その前の表の読み(`mov eT,[B+I*4+d]` か `movsxd rT,[B+I*4+d]`)の形で決める。`表でない` は、遅延読み込みの戻り(下の 3)など。
+`fe-decode jmp-reg FILE`(`lift/crates/fe-decode/src/survey.rs`)で数えた。`analyze_with_pdata`、FLENGINE のコメントは既存のまま。「表の形」は、`jmp reg` の直前の `add rT,B` と、その前の表の読み(`mov eT,[B+I*4+d]` か `movsxd rT,[B+I*4+d]`)の形で決める。`表でない` は、遅延読み込みの戻り(下の 3)など。
 
 | DLL | 間接の `jmp reg`(到達) | 解決した表 | 認識できない表の形 | 表でない | 誤認識 |
 |---|---|---|---|---|---|
-| FLEngine_x64.dll | 20 | 3(注釈) | 0 | 17 | 0 |
+| FLEngine_x64.dll | 20 | 3(コメント) | 0 | 17 | 0 |
 | Sytrus_x64.dll | 17 | 0 | 3 | 14 | 0 |
 | Balance(fruity_balance) | 15 | 0 | 2 | 13 | 0 |
 | OTT | 未計測(入力が無い。下の 6) | - | - | - | - |
@@ -35,7 +35,7 @@
 形ごと(VA は RVA の値に ImageBase を足したもの。`fe-decode jmp-reg` の `site` 行):
 
 - F1 メモリ上のガード: Sytrus `0x84f271`(W。`msvc_rejected`: `N not derived`)。
-- F2 表相対 `movsxd`・ガードが直前: Sytrus `0x55f666`(N = 0x22)、Balance `0x54a9b6`(N = 0x22)。`msvc_rejected` にも `jumptab_rejected` にも出ず、無言で `Ok(None)` だった。FLEngine の `0x5e5eb6`・`0x5e9ae8`・`0x5f1499` も同じ形で、`FLENGINE` の注釈で手で解決済み(この 3 件は変えない)。
+- F2 表相対 `movsxd`・ガードが直前: Sytrus `0x55f666`(N = 0x22)、Balance `0x54a9b6`(N = 0x22)。`msvc_rejected` にも `jumptab_rejected` にも出ず、無言で `Ok(None)` だった。FLEngine の `0x5e5eb6`・`0x5e9ae8`・`0x5f1499` も同じ形で、`FLENGINE` のコメントで手で解決済み(この 3 件は変えない)。
 - F3 表相対 `movsxd`・ガードと idiom の間に `mov` が 2 つ(scheduled): Sytrus `0x563298`(N = 0x1e。r15 は保存・復帰の `mov r12,r15` ... `mov r15,r12` の後で `lea` の値のまま)、Balance `0x54e5e8`(N = 0x1e。同じ形)。
 - 表でない(other)の 14(Sytrus)・13(Balance)・17(FLEngine): 下の 3。
 
@@ -79,12 +79,12 @@ OTT の VST3 は、`plugin-external` のラベルの Issue でだけ R2 から�
 
 ## 7. 試験
 
-- `lift/crates/fe-decode/tests/switch_tables.rs`: Sytrus 0x44f271・0x55f666・0x563298、Balance 0x54a9b6・0x54e5e8、FLEngine(注釈の 3 件は同じ)。DLL は `SYTRUS_PE`・`BALANCE_PE`・`FLENGINE_PE` か、リポジトリの取り出し先から読む(無ければ skip)。
+- `lift/crates/fe-decode/tests/switch_tables.rs`: Sytrus 0x44f271・0x55f666・0x563298、Balance 0x54a9b6・0x54e5e8、FLEngine(コメントの 3 件は同じ)。DLL は `SYTRUS_PE`・`BALANCE_PE`・`FLENGINE_PE` か、リポジトリの取り出し先から読む(無ければ skip)。
 - `lift/crates/fe-decode/tests/msvc_slot.rs`: 合成の画像で (a) の正の例と負の例。
 - `lift/crates/fe-decode/tests/msvc_switch.rs`: 既存の 72 件が通る(途中で、`MsvcForm` に `rel` を足した 1 箇所の初期化を直した)。
 - `cargo test -p fe-decode`: 全て通る(switch_tables 4・msvc_slot 2・msvc_switch 72 を含む)。
 - `cargo test -p fe-lift --test msvc_switch --test jumptab --test ldst_switch --test seh_rt`: 通る(25・5・4・17)。
-- `cargo test -p fe-lift` の全体: 失敗する 446 件は、直す前(HEAD)と同じ集合(`diff` で同一)。原因は環境: `auth117/mk_signed_pe.py` が無い(追跡されていない)、fe-lift の試験の link に `fle_clip_host_write` の定義が無い(ブラウザ側の定義は `app/src/plugins/ott-host.ts` に在る)、RCPPS の host 比較(この CPU)。この件では直さない。
+- `cargo test -p fe-lift` の全体: 失敗する 446 件は、直す前(HEAD)と同じ集合(`diff` で同一)。原因は環境: `auth117/mk_signed_pe.py` が無い(追跡されていない)、fe-lift のテストの link に `fle_clip_host_write` の定義が無い(ブラウザ側の定義は `app/src/plugins/ott-host.ts` に在る)、RCPPS の host 比較(この CPU)。この件では直さない。
 
 ## 8. デモ(Synth_dfr - Overcome - Sytrus.flp)
 
@@ -99,7 +99,7 @@ OTT の VST3 は、`plugin-external` のラベルの Issue でだけ R2 から�
 ## 9. 未確認・仮定・次の課題
 
 - (c) 基底の証明の仮定(受け入れには入れない。PM が読む): 保存・復帰の循環(ループの中で `mov r12,r15` ... `mov r15,r12` が戻る形)は、(レジスタ, 命令) の組が証明の途中に既に在るとき、その組が成り立つと仮定して読む。論拠: 実行の最初に証明された値と違う値が現れる時点を取る。その値は、その時点の直前の定義から来る。定義が `lea` なら値は合う。定義が証明された複写なら、複写の元の値は、より前の実行の中の値で、最初の違いより前に在るので、仮定した主張に合う。よって最初の違いは無い。これは帰納の形の論拠で、機械による検証ではない。保存・復帰の複写は、F3 の 2 件の r15(Sytrus 0x563298・Balance 0x54e5e8。2 節)で現れる。循環の仮定が、この 2 件の証明で実際に使われたかは確かめていない。
-- 表でない `jmp reg`(Sytrus 14・Balance 13・FLEngine 17)は、判定の道具で件数を出すだけ。実行時の扱いは確かめていない(未確認)。
+- 表でない `jmp reg`(Sytrus 14・Balance 13・FLEngine 17)は、判定ツールで件数を出すだけ。実行時の扱いは確かめていない(未確認)。
 - OTT は入力が無い(未計測)。
 - decision 0430 は、この repo に決定ログが無いので登録していない。番号は、コードの注記と、この文書だけで使う。前回の試行で使った 0110 は、VFS の別件で使用済みだった。
 - 起動の時間(P1 は 10 秒以内): 2 回の boot-check は elapsedMs 14502・12458。前回の run の 8218 とは違う。原因は未確認(runner の負荷、または #1414 の後の配信の影響の可能性)。この run では P1 は満たしていない。流れ A〜D の elapsedMs は 11897〜12146 で、受け入れの上限 12500 の内に在る。

@@ -1,0 +1,119 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Project Crucible — Harness V2 OpenCode configuration template (Haiku-primary token budget).
+  // Permanent dev engine: OpenCode + Claude.
+  // Budget rule: Haiku 5.5 (`worker-standard`) carries 90%+ of all implementation tokens.
+  // Sonnet 5.5 is strictly capped to tiny-token stateless supervision (`intake`, `reviewer`, `watchdog`)
+  // and single-shot retry escalation (`worker-escalated`) — NEVER default worker, NEVER sticky PM session.
+  "model": "console-gateway/claude-haiku-5-5#high",
+  "default_agent": "worker-standard",
+
+  // Mechanical Tier-2 deny boundaries (enforced alongside GitHub Workflow Policy, SHA pinning & branch protection).
+  "policies": [
+    // ---- Never override commit identity (L-023)
+    { "action": "tool.use", "resource": "shell:git config*user.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git -C * config*user.*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git*--author*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*GIT_AUTHOR*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*GIT_COMMITTER*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*GIT_CONFIG*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git -c *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git -C * -c *", "effect": "deny" },
+
+    // ---- Never push directly to main, force-push main, or create tags (PR branches only)
+    { "action": "tool.use", "resource": "shell:git push*main*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push*--tags*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git tag*", "effect": "deny" },
+
+    // ---- Never touch Cloudflare CLI, credentials, auth exports, or portal tools (L-010, L-011)
+    { "action": "tool.use", "resource": "shell:wrangler*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:npx wrangler*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:bunx wrangler*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:cf *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*opencode*auth*export*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*opencode*auth*import*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh secret*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh auth *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh repo delete*", "effect": "deny" },
+    { "action": "tool.use", "resource": "portal_*", "effect": "deny" },
+    { "action": "mcp.use", "resource": "portal", "effect": "deny" },
+
+    // ---- Never manually trigger/rerun workflows or touch unrelated opencode sessions (L-014, L-021)
+    { "action": "tool.use", "resource": "shell:gh workflow run*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh workflow enable*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh run rerun*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:gh api *dispatches*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:opencode api *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*localhost:4096*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*127.0.0.1:4096*", "effect": "deny" }
+  ],
+
+  "permissions": [],
+
+  "agents": {
+    // Default coding worker (Haiku 5.5 #high): carries 90%+ of implementation tokens inside isolated PR branch.
+    // Kept accurate via small scoped issues, fast incremental builds, unfakeable gates, and `.handoff.md`.
+    // Interactive `question` tool is DENIED to eliminate micro-question fatigue (Tier 1 autonomous defaults).
+    "worker-standard": {
+      "description": "Default Haiku 5.5 coding worker (90%+ token share) implementing scoped changes on PR branch agent/issue-N with autonomous Tier-1 defaults. Never asks micro-questions.",
+      "mode": "all",
+      "model": "console-gateway/claude-haiku-5-5#high",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" }
+      ]
+    },
+
+    // Capped Sonnet 5.5 escalation worker: ONLY invoked on retry attempt 2 (with `.handoff.md`) or explicit
+    // `escalate-sonnet` label. Strict low turn/time budget; NEVER default worker.
+    "worker-escalated": {
+      "description": "Capped Sonnet 5.5 retry/escalation worker strictly limited to single-shot root-cause fixes with .handoff.md (never default).",
+      "mode": "all",
+      "model": "console-gateway/claude-sonnet-5-5#high",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" }
+      ]
+    },
+
+    // Stateless Intake agent: tiny-token micro-turn translating owner prompt into behavioral contract (Goal + Non-Goals + Invariants).
+    "intake": {
+      "description": "Tiny-token stateless Sonnet contract writer producing short Goal/Non-Goals/Invariants specs. Read-only on code.",
+      "mode": "primary",
+      "model": "console-gateway/claude-sonnet-5-5#medium",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "app/*", "effect": "deny" },
+        { "action": "edit", "resource": "lift/*", "effect": "deny" },
+        { "action": "edit", "resource": "patches/*", "effect": "deny" },
+        { "action": "edit", "resource": "ci/*", "effect": "deny" },
+        { "action": "edit", "resource": "guard/*", "effect": "deny" },
+        { "action": "edit", "resource": ".github/*", "effect": "deny" }
+      ]
+    },
+
+    // Independent Diff-Reviewer: tiny-token read-only PR audit on short diff + owner spec. Read-only on all code.
+    "reviewer": {
+      "description": "Tiny-token stateless read-only PR auditor verifying scope fidelity, OPFS/test invariants, and zero fake metrics.",
+      "mode": "primary",
+      "model": "console-gateway/claude-sonnet-5-5#medium",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" }
+      ]
+    },
+
+    // Lightweight continuous Watchdog/Auditor (stateless tiny-token checks via reconcile.mjs; replaces $584 sticky PM).
+    "watchdog": {
+      "description": "Tiny-token stateless auditor monitoring PR queue, CI health, and 2-failure circuit breakers (replaces sticky PM). Read-only on code.",
+      "mode": "primary",
+      "model": "console-gateway/claude-sonnet-5-5#medium",
+      "permissions": [
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" }
+      ]
+    },
+
+    "title": { "model": "console-gateway/claude-haiku-5-5#low" },
+    "summary": { "model": "console-gateway/claude-haiku-5-5#low" }
+  }
+}

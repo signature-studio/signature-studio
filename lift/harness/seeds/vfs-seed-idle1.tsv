@@ -653,20 +653,20 @@ C:\Program Files\Image-Line\FL Studio 21\System\Internet\About\Support - Knowled
 C:\Program Files\Image-Line\FL Studio 21\System\Internet\Default news.rss	lift/out-idle1/inputs/install/System/Internet/Default news.rss	d4bc1d95850aa828b7d694a2f7ec94d99a6869461b8e3c521fedbe7a93cb9c34
 C:\Program Files\Image-Line\FL Studio 21\System\Languages\en.svg	lift/out-idle1/inputs/install/System/Languages/en.svg	ede8af9e729b81ffc599e71abf89a7e85414b16fa79afe3aea958debd3ee7712
 C:\Program Files\Image-Line\FL Studio 21\System\Languages\	-	-
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.moe	resources/System/Languages/de.moe	fdd29ebca1be8b4e66aa8cb54aca1e7fb68de2c90cf62ee1cfe2560c1b4e40f0
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.svg	resources/System/Languages/de.svg	44a4580e94ae11037b8983e43e37a220e72f884217dba5b33a94309db2dcd88b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.moe	resources/System/Languages/es.moe	25418b7c2c88001047696247fdccbd9546acd6f9a6b9d9af122a899617ca0390
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.svg	resources/System/Languages/es.svg	e35c6f4b7665e832dfba34f447b8f1320274986f496e8fbfad1acdd7ee8c994b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.moe	resources/System/Languages/fr.moe	04b92c8a5413da0eceb00e8b7ab6e0c29e4f759a856ff90732247b0e4d00de92
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.svg	resources/System/Languages/fr.svg	efbc92e9e937af3b3f44e16793c817e05c1681b171fe9efc88b2df753e7de247
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.moe	resources/System/Languages/ja.moe	b641212716588a8b8f85ec3a447c3ceb74189f3d533871564718083dcb82a46b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.svg	resources/System/Languages/ja.svg	35e785339e19d1ec1987cb9c3d8e66fc97f29a287db0b0b590b8dfdd96d4766b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.moe	resources/System/Languages/ko.moe	0455ca5de00092ff47b757d0714c4d462c95b92172180ff3f865479b6de75823
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.svg	resources/System/Languages/ko.svg	7819689a31bc0a7e942e33139314e020242d13e5e877bfbc3308360ebd45ec3b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.moe	resources/System/Languages/vi.moe	d31c9950046b34d8ac4bd8718eb1b5d90d8054d52c8498937522b1ed63c7d5bc
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.svg	resources/System/Languages/vi.svg	175120e06bb95dda22133758395f352acb46433ff81eee449326db54e78af2c4
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.moe	resources/System/Languages/zh.moe	04b5bcf2dd3fcce3991e988e22d691669f28cac68a0e8d574ba86225a1521bc6
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.svg	resources/System/Languages/zh.svg	18ca2ce0b32339bc93775a3d55d835f3c0a3daad8025e86203694e33057d385d
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.moe	@lazy-file:resources/System/Languages/de.moe	fdd29ebca1be8b4e66aa8cb54aca1e7fb68de2c90cf62ee1cfe2560c1b4e40f0
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.svg	@lazy-file:resources/System/Languages/de.svg	44a4580e94ae11037b8983e43e37a220e72f884217dba5b33a94309db2dcd88b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.moe	@lazy-file:resources/System/Languages/es.moe	25418b7c2c88001047696247fdccbd9546acd6f9a6b9d9af122a899617ca0390
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.svg	@lazy-file:resources/System/Languages/es.svg	e35c6f4b7665e832dfba34f447b8f1320274986f496e8fbfad1acdd7ee8c994b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.moe	@lazy-file:resources/System/Languages/fr.moe	04b92c8a5413da0eceb00e8b7ab6e0c29e4f759a856ff90732247b0e4d00de92
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.svg	@lazy-file:resources/System/Languages/fr.svg	efbc92e9e937af3b3f44e16793c817e05c1681b171fe9efc88b2df753e7de247
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.moe	@lazy-file:resources/System/Languages/ja.moe	b641212716588a8b8f85ec3a447c3ceb74189f3d533871564718083dcb82a46b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.svg	@lazy-file:resources/System/Languages/ja.svg	35e785339e19d1ec1987cb9c3d8e66fc97f29a287db0b0b590b8dfdd96d4766b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.moe	@lazy-file:resources/System/Languages/ko.moe	0455ca5de00092ff47b757d0714c4d462c95b92172180ff3f865479b6de75823
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.svg	@lazy-file:resources/System/Languages/ko.svg	7819689a31bc0a7e942e33139314e020242d13e5e877bfbc3308360ebd45ec3b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.moe	@lazy-file:resources/System/Languages/vi.moe	d31c9950046b34d8ac4bd8718eb1b5d90d8054d52c8498937522b1ed63c7d5bc
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.svg	@lazy-file:resources/System/Languages/vi.svg	175120e06bb95dda22133758395f352acb46433ff81eee449326db54e78af2c4
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.moe	@lazy-file:resources/System/Languages/zh.moe	04b5bcf2dd3fcce3991e988e22d691669f28cac68a0e8d574ba86225a1521bc6
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.svg	@lazy-file:resources/System/Languages/zh.svg	18ca2ce0b32339bc93775a3d55d835f3c0a3daad8025e86203694e33057d385d
 C:\Program Files\Image-Line\FL Studio 21\System\Texts\About\AboutTxt.txt	lift/out-idle1/inputs/install/System/Texts/About/AboutTxt.txt	2e59358cbd85ac611a8fd2296f12adb6ad6ad98f8a5689818d0c0fa5a8c8813c
 C:\Windows\Fonts\msgothic.ttc	lift/harness/seeds/os-fonts/NotoSansCJKjp-subset-msgothic.ttc	1ab00fd8ffe15553c16ef441b6a63e539159d560491c70fbc598d26f470eea69
 C:\Windows\Fonts\arial.ttf	lift/harness/seeds/os-fonts/LiberationSans-Regular.ttf	075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8
@@ -674,38 +674,3 @@ C:\Windows\Fonts\tahoma.ttf	lift/harness/seeds/os-fonts/DejaVuSans.ttf	b4c632e3c
 C:\Windows\Fonts\lucon.ttf	lift/harness/seeds/os-fonts/DejaVuSansMono.ttf	a54dca07c76d6289e717e75e0a58c0128f6d7269ef3faf76417c9d7d3bba37ab
 C:\Program Files\Image-Line\FL Studio 21\Plugins\Fruity\Effects\Fruity Delay 2\Fruity Delay 2_x64.dll	lift/out-idle1/inputs/install/Plugins/Fruity/Effects/Fruity_Delay_2_x64.dll	c4fed60da5034d5c04019a4992563334aa6eb89e2adc211214aaca520ea928fc
 C:\Program Files\Image-Line\FL Studio 21\System\Tools\Plugin Manager\PluginManager.exe	@lazy-file:resources/System/Tools/Plugin Manager/PluginManager.exe	66100a71d04bddf340bc8f56a1823846662ad44f4b422c7059dad4b2eb32f1e7
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\LICENSE.txt	@lazy-file:resources/Shared/Python/LICENSE.txt	e502c6b880ff58d614901495a9009c136539cd0b1e2a2abb8fc00b934c203419
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\Lib\midi.py	@lazy-file:resources/Shared/Python/Lib/midi.py	3bd54ade4642aeea1343b110be36d459969d1c857fa6f3921f3ec16e0ccba2b6
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\Lib\utils.py	@lazy-file:resources/Shared/Python/Lib/utils.py	8a6e974b02a5b381c67c3740d65fafc3d144048ec87c6f79bd2e531db934d64b
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_asyncio.pyd	@lazy-file:resources/Shared/Python/_asyncio.pyd	f8305023f6ad81ddc7124b311e500a58914b05a9b072bf9a6d079ea0f6257793
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_bz2.pyd	@lazy-file:resources/Shared/Python/_bz2.pyd	bd8621fcc901fa1de3961d93184f61ea71068c436794af2a4449738ccf949946
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_ctypes.pyd	@lazy-file:resources/Shared/Python/_ctypes.pyd	543ce9d6dc3693362271a2c6e7d7fc07ad75327e0b0322301dd29886467b0b0e
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_decimal.pyd	@lazy-file:resources/Shared/Python/_decimal.pyd	d4ae192bbd4627fc9487a2c1cd9869d1b461c20cfd338194e87f5cf882bbed12
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_elementtree.pyd	@lazy-file:resources/Shared/Python/_elementtree.pyd	d010cc7519332a8eb4e5125ad57227192de7737db63ec72ffebe0c0737b87d69
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_hashlib.pyd	@lazy-file:resources/Shared/Python/_hashlib.pyd	6c50c9801a5caf0bb52b384f9a0d5a4aa182ca835f293a39e8999cf6edf2f087
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_lzma.pyd	@lazy-file:resources/Shared/Python/_lzma.pyd	22d10e2d6ad3e3ed3c49eb79ab69a81aaa9d16aeca7f948da2fe80877f106c16
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_msi.pyd	@lazy-file:resources/Shared/Python/_msi.pyd	23cc256b559c263581391a50b734a13b021a8b88cea52905559bc77373df0331
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_multiprocessing.pyd	@lazy-file:resources/Shared/Python/_multiprocessing.pyd	5673b594e70d1fdaad3895fc8c3676252b7b675656fb88ef3410bc93bb0e7687
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_overlapped.pyd	@lazy-file:resources/Shared/Python/_overlapped.pyd	2e53cc1bfa6e10a4de7e1f4081c5b952746e2d4fa7f8b9929ad818ce20b2cc9f
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_queue.pyd	@lazy-file:resources/Shared/Python/_queue.pyd	d43dca0e00c3c11329b68177e967cf5240495c4786f5afa76ac4f267c3a5cdb9
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_socket.pyd	@lazy-file:resources/Shared/Python/_socket.pyd	24017d664af20ee3b89514539345caac83eca34825fcf066a23e8a4c99f73e6d
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_sqlite3.pyd	@lazy-file:resources/Shared/Python/_sqlite3.pyd	f3ca1d6b1ab8bb8d6f35a24fc602165e6995e371226e98ffeeed2eeec253c9df
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_ssl.pyd	@lazy-file:resources/Shared/Python/_ssl.pyd	2b6f1b1ac47cb7878b62e8d6bb587052f86ca8145b05a261e855305b9ca3d36c
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_uuid.pyd	@lazy-file:resources/Shared/Python/_uuid.pyd	d462f34aca50d1f37b9ea03036c881ee4452e1fd37e1b303cd6daaecc53e260e
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_wmi.pyd	@lazy-file:resources/Shared/Python/_wmi.pyd	0342916a60a7b39bbd5753d85e1c12a4d6f990499753d467018b21cefa49cf32
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\_zoneinfo.pyd	@lazy-file:resources/Shared/Python/_zoneinfo.pyd	210b90e2a4e2f737144f565c94edf0281ad762c7e1524d291e2f9f6ec7509e27
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\libcrypto-3.dll	@lazy-file:resources/Shared/Python/libcrypto-3.dll	2a234b5aa20c3faecf725bbb54fb33f3d94543f78fa7045408e905593e49960a
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\libffi-8.dll	@lazy-file:resources/Shared/Python/libffi-8.dll	eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\libssl-3.dll	@lazy-file:resources/Shared/Python/libssl-3.dll	41ad1a04ca27a7959579e87fbbda87c93099616a64a0e66260c983381c5570d1
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\pyexpat.pyd	@lazy-file:resources/Shared/Python/pyexpat.pyd	cdc09fbae2f103196215facd50d108be3eff60c8ee5795dcc80bf57a0f120cdf
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\python.cat	@lazy-file:resources/Shared/Python/python.cat	8772231f8543c5b3af1879c2bf6fb46e3e6ea0bbb8cd2e7b2036a64fbf577704
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\python3.dll	@lazy-file:resources/Shared/Python/python3.dll	a5bb3eb6fdfd23e0d8b2e4bccd6016290c013389e06daae6cb83964fa69e2a4f
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\python312._pth	@lazy-file:resources/Shared/Python/python312._pth	2820f241bc9d6810d4db21c21cca3845799367fbdf0199620fb37c86a74b945c
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\python312.zip	@lazy-file:resources/Shared/Python/python312.zip	e9d481503db1bf19e3f72177da6996e1b8bc5bb0628de29d9bedc0051b111975
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\pythonw.exe	@lazy-file:resources/Shared/Python/pythonw.exe	97aa11e01b737866db49ca25f93aa0781948a14ee496b1b56d7893fa01b43467
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\select.pyd	@lazy-file:resources/Shared/Python/select.pyd	74cca85600e7c17ea6532b54842e26d3cae9181287cdf5a4a3c50af4dab785e5
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\sqlite3.dll	@lazy-file:resources/Shared/Python/sqlite3.dll	17d547994008f1626be2877497912687cb3ebd9a407396804310fd12c85aead4
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\unicodedata.pyd	@lazy-file:resources/Shared/Python/unicodedata.pyd	2a50d629895a05b10a262acf333e7a4a31db5cb035b70d14d1a4be1c3e27d309
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\vcruntime140.dll	@lazy-file:resources/Shared/Python/vcruntime140.dll	4d292623516f65c80482081e62d5dadb759dc16e851de5db24c3cbb57b87db83
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\vcruntime140_1.dll	@lazy-file:resources/Shared/Python/vcruntime140_1.dll	a113f192195f245f17389e6ecbed8005990bcb2476ddad33f7c4c6c86327afe5
-C:\Program Files\Image-Line\FL Studio 21\Shared\Python\winsound.pyd	@lazy-file:resources/Shared/Python/winsound.pyd	3a9e2556aa431563a64582549fa273b4b10c4f83ec0f0afdfa6973f2eebbd988

@@ -103,7 +103,8 @@ fn run_case(tag: &str, budget: usize, omit: &[u64]) {
     std::fs::write(&full, text.as_bytes()).expect("write c");
     let omit_set: BTreeSet<u64> = omit.iter().copied().collect();
     let prefix = dir.join(format!("{tag}-new"));
-    let rep = write_units(&text, &Split { prefix: prefix.to_str().unwrap(), max_bytes: budget, omit: &omit_set }).expect("write_units");
+    let empty = BTreeSet::new();
+    let rep = write_units(&text, &Split { prefix: prefix.to_str().unwrap(), max_bytes: budget, omit: &omit_set, sep_omit: &empty }).expect("write_units");
     assert_eq!(rep.functions, 2, "two functions");
     assert_eq!(rep.omitted, omit.len());
     let expected = python_units(&full, &dir, &tag, budget, omit);

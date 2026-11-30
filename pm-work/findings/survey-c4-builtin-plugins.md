@@ -1,4 +1,4 @@
-実エンジン: 実行なし(製品のエンジンは起動しておらず、wasm も作っていない。この task は、リポジトリの表と抽出の木の数え上げ、git の読み、コードの読みだけを行った。このマシンには wasm のファイルが無い)
+実エンジン: 実行なし(製品のエンジンは起動しておらず、wasm も作っていない。この task は、リポジトリの表と抽出ツリーの数え上げ、git の読み、コードの読みだけを行った。このマシンには wasm のファイルが無い)
 
 # survey-c4-builtin-plugins: C-4(内蔵のエフェクトとインストゥルメント)の現状の測定
 
@@ -51,13 +51,13 @@ seed の Plugins\Fruity の行(`grep -n 'Plugins\\Fruity' lift/harness/seeds/vfs
 - `ls lift/harness/hyb/lists` は 8 ファイル(b2d・dsp・elastique・fle・ft・ilt・oggio・qfc)。Fruity の一覧は無い(`ls lift/harness/hyb/lists | grep -ci fruity` → 0)。
 - class 表には elastique と oggio の行が無い(`grep -c 'elastique\|oggio' queue/inputs/lift-function-classes.tsv` → 0)。
 
-### 手順 4: 抽出の木にある DLL
+### 手順 4: 抽出ツリーにある DLL
 
-抽出の木は在った(lift/out-app/host)。`find lift/out-app/host -type f -iname '*.dll' | wc -l` の結果は **14**(`find lift/out-app/host -type f | wc -l` は 238)。
+抽出ツリーは在った(lift/out-app/host)。`find lift/out-app/host -type f -iname '*.dll' | wc -l` の結果は **14**(`find lift/out-app/host -type f | wc -l` は 238)。
 
 `find lift/out-app/host -type f -iname '*.dll' -printf '%s\t%p\n'` の結果(パスは lift/out-app/host/ の後の部分)と、`grep -a -c -i 'opengl32'` の結果(DLL の中に opengl32 の文字列がある行の数。PE の import 表の解析ではない):
 
-| バイト | opengl32 の行数 | 抽出の木の中の相対パス |
+| バイト | opengl32 の行数 | 抽出ツリーの中の相対パス |
 | --- | --- | --- |
 | 22227016 | 1 | binaries/win64/FLEngine_x64.dll |
 | 2065920 | 0 | lift/out-blend2d/Blend2D.dll |
@@ -75,7 +75,7 @@ seed の Plugins\Fruity の行(`grep -n 'Plugins\\Fruity' lift/harness/seeds/vfs
 | 3780608 | 0 | lift/out-idle1/inputs/install/Plugins/Fruity/Effects/Fruity_Filter_x64.dll |
 
 - 14 = FLEngine 1 + 他のモジュール 7(dsp・Blend2D・qfc・freetype・ILTools・oggio・elastique)+ Fruity 3 件 × 2 か所(lift/out-plugins と lift/out-idle1)。
-- `git ls-files lift/out-app` の結果は 0 件。`.gitignore` の 11 行(`lift/out*/`)で除外されている。抽出の木は、このマシンだけの作業用のデータで、git の管理の外。
+- `git ls-files lift/out-app` の結果は 0 件。`.gitignore` の 11 行(`lift/out*/`)で除外されている。抽出ツリーは、このマシンだけの作業用のデータで、git の管理の外。
 
 ## コードの読み
 
@@ -108,14 +108,14 @@ Fruity の 3 件が、どの表と hook 点に在るか:
 - 未確認(メニューが出ない: survey-c6-topbar-menus を参照)。内蔵の一覧を開く手段は、トップバーのコンテキストメニュー(C-6)で、C-6 は機能していない(queue/plan.md 25 行と 95 行)。
 - queue/findings/ は、この task の作成の前は無かった。survey-c6-topbar-menus の結果も、このリポジトリには無い。
 
-### 手順 6: インストーラの全件と R2 の鍵
+### 手順 6: インストーラの全件と R2 のキー
 
-- インストーラの全件の一覧は、このリポジトリにも、この runner の抽出の木にも無い。抽出の木の 14 件は、ci/extract-dlls.tsv の 11 行(FLEngine 1 + 10)と、seed の行から作られる。
-- R2 の鍵の所在(`grep -n 'R2_ARTIFACT' .github/workflows/agent.yml` の結果は 69 行と 70 行。`.github/workflows/agent.yml` で R2 の鍵の行を全部並べた結果は 60・61・69・70・150・151 行):
-  - 69〜70 行: R2_ARTIFACT の鍵。job extract(35〜77 行)だけで使う。
-  - 60〜61 行: R2_CACHE の鍵。job extract の、抽出物のキャッシュ(50 行)。
-  - 150〜151 行: R2_CACHE の鍵。job run(作業ジョブ。78〜236 行)の 141〜151 行「抽出物を R2 のキャッシュから取る」で使う。キーは抽出の木の版(hashFiles。`fail-on-cache-miss: true`)。
-- 訂正: 依頼の文の「作業ジョブから R2 の鍵が使えない」は、そのままでは当てはまらない。作業ジョブは R2 の鍵(キャッシュ用)を持ち、抽出の木を 141〜151 行で取る。ただし、取るのは抽出の木の版で、インストーラの全件ではない。R2 の成果物の鍵(ARTIFACT)は extract だけ。
+- インストーラの全件の一覧は、このリポジトリにも、この runner の抽出ツリーにも無い。抽出ツリーの 14 件は、ci/extract-dlls.tsv の 11 行(FLEngine 1 + 10)と、seed の行から作られる。
+- R2 のキーの所在(`grep -n 'R2_ARTIFACT' .github/workflows/agent.yml` の結果は 69 行と 70 行。`.github/workflows/agent.yml` で R2 のキーの行を全部並べた結果は 60・61・69・70・150・151 行):
+  - 69〜70 行: R2_ARTIFACT のキー。job extract(35〜77 行)だけで使う。
+  - 60〜61 行: R2_CACHE のキー。job extract の、抽出物のキャッシュ(50 行)。
+  - 150〜151 行: R2_CACHE のキー。job run(作業ジョブ。78〜236 行)の 141〜151 行「抽出物を R2 のキャッシュから取る」で使う。キーは抽出ツリーの版(hashFiles。`fail-on-cache-miss: true`)。
+- 訂正: 依頼の文の「作業ジョブから R2 のキーが使えない」は、そのままでは当てはまらない。作業ジョブは R2 のキー(キャッシュ用)を持ち、抽出ツリーを 141〜151 行で取る。ただし、取るのは抽出ツリーの版で、インストーラの全件ではない。R2 の成果物のキー(ARTIFACT)は extract だけ。
 
 ### 手順 7: 1 件を足す手数(履歴)
 
@@ -133,18 +133,18 @@ Fruity の 3 件が、どの表と hook 点に在るか:
 
 (c) real module の定義と表の作られ方:
 - lift/runtime/fle_realmod.h の 5 行: 実モジュールは、リンクが fle_realmod_table で与える名前と base。6 行: 表が無いときは、lift/runtime/fle_realmod.c の弱い定義(20 行: `fle_realmod_table[] __attribute__((weak)) = { { NULL, 0 } }`)で、実モジュールは無い。
-- 表は、ビルドの段で作られる。lift/crates/fe-lift/src/gen_all.rs の 279〜288 行(fn realmod。realmod.c を書く。書く行は 109 行)。入力は lift/harness/b2d2/modules.tsv(lift/harness/b2d2/gen.args の --modules の行)。lift/crates/fe-build/src/main.rs の 242〜243 行(gen 段の gen-all)が呼ぶ。
+- 表は、ビルドステップで作られる。lift/crates/fe-lift/src/gen_all.rs の 279〜288 行(fn realmod。realmod.c を書く。書く行は 109 行)。入力は lift/harness/b2d2/modules.tsv(lift/harness/b2d2/gen.args の --modules の行)。lift/crates/fe-build/src/main.rs の 242〜243 行(gen 段の gen-all)が呼ぶ。
 - 手で書いた表は、試験と harness にだけ在る: lift/harness/two/realmod_table.c の 14 行、lift/crates/fe-lift/tests/wall_q.rs の 99 行など。
 
 (d) 起動引数: lift/harness/web/pack.args の 13 行(--args)と 14 行(値)。値は FLEngine と 10 のモジュール(dsp・Blend2D・quickfontcache・freetype・ILTools・oggio・elastique・Fruity 3 件)。wasm は 1 つ(35 行 --engine-wasm の値は lift/out-app/web/engine.wasm)。lift/crates/fe-build/src/main.rs の pack_step_for は 459〜463 行: argv に `node app/scripts/pack-assets.mjs --version <sha の先頭 12 桁>` と、pack.args の行を並べる。
 
-(e) wasm を分けるなら、変える段: lift/crates/fe-build/src/main.rs の stage。gen(246 行)・compile(290 行。main_two.c に -DFLE_FRUITY=1 が 260 行で既に在る。新しい #ifdef は足さない)・hybrid-n0(295 行。lift/crates/fe-wasmgen)・link(306 行。emcc を 1 回。h_objs・mod・fle・rt の 4 群をまとめる)・wasm-opt(310 行)・hybrid(314 行。lift/crates/fe-wasmgen)。lift/harness/web/fruity/link-web.sh は、1 つの flengine6.wasm を作る別の link(20〜28 行)。どの段を変えても lift/ の変更になる。lift/ に触れる push は main の deploy.yml を動かす(報告に書く)。
+(e) wasm を分けるなら、変える段: lift/crates/fe-build/src/main.rs の stage。gen(246 行)・compile(290 行。main_two.c に -DFLE_FRUITY=1 が 260 行で既に在る。新しい #ifdef は足さない)・hybrid-n0(295 行。lift/crates/fe-wasmgen)・link(306 行。emcc を 1 回。h_objs・mod・fle・rt の 4 群をまとめる)・wasm-opt(310 行)・hybrid(314 行。lift/crates/fe-wasmgen)。lift/harness/web/fruity/link-web.sh は、1 つの flengine6.wasm を作る別の link(20〜28 行)。どステップを変えても lift/ の変更になる。lift/ に触れる push は main の deploy.yml を動かす(報告に書く)。
 
 (f) 先例: app/src/plugins/plugin-client.ts の 1〜2 行(1 つのプラグインの Worker の口)。39 行 class PluginInstance。56 行 static start(makeWorker: () => WorkerHandle, cfg)。1 インスタンス 1 Worker の形。app/src/plugins/ott-host.ts の 1〜2 行: 「lift/harness/vst の、lift 済みのプラグインの emscripten 版の VST3 harness wasm」の host。プラグインごとに 1 つの wasm の先例(外部プラグインの側)。
 
 ## 未確認
 
-- インストーラの全件の数と一覧: runner に無い。抽出の木は 14 件、ci/extract-dlls.tsv は 11 行、seed は 247 行(ゲストが要求したファイル。全件ではない)。作業ジョブの R2 のキャッシュも、同じ抽出の木の版。
+- インストーラの全件の数と一覧: runner に無い。抽出ツリーは 14 件、ci/extract-dlls.tsv は 11 行、seed は 247 行(ゲストが要求したファイル。全件ではない)。作業ジョブの R2 のキャッシュも、同じ抽出ツリーの版。
 - 内蔵の数が 100 を超えるか: 未確認。この実行で数えられたのは Effects 3 件(Fruity Balance・Filter・Delay 2)と、Generators の DLL 0 件。申告の約 141(約 90 + 約 51)は、実測ではない。
 - UI から選べるか: 未確認(メニューが出ない: survey-c6-topbar-menus を参照。C-6 は機能していない)。
 - 大きさと起動(P1): 未確認。この runner には wasm のファイルが無い(`find` で、.wasm の該当は 0 件)。queue/plan.md 72 行の記録(エンジン本体の wasm は 165848536 バイト、圧縮 br で 17510392 バイト。runner の判定の出力の記録)は、この task の実測ではない。
@@ -155,7 +155,7 @@ Fruity の 3 件が、どの表と hook 点に在るか:
 
 ## 次の手順の案
 
-(a) 共通の前提の inventory(C-3 と同じ一覧)から、内蔵の DLL の表を作る。Effects の約 90 と Generators の約 51 を、一覧の件数で確かめる。extract の段は、インストーラのファイルの表(ゲストのパス、抽出先、大きさ、SHA-256、import した DLL の名前)を出す必要がある(queue/plan.md 123 行の定義)。この一覧は、作業ジョブのキャッシュには無いので、extract の段で作る。ci/ の変更になり、push は main の deploy.yml を動かす(報告に書く)。
+(a) 共通の前提の inventory(C-3 と同じ一覧)から、内蔵の DLL の表を作る。Effects の約 90 と Generators の約 51 を、一覧の件数で確かめる。extract ステップは、インストーラのファイルの表(ゲストのパス、抽出先、大きさ、SHA-256、import した DLL の名前)を出す必要がある(queue/plan.md 123 行の定義)。この一覧は、作業ジョブのキャッシュには無いので、extract ステップで作る。ci/ の変更になり、push は main の deploy.yml を動かす(報告に書く)。
 
 (b) 1 DLL につき 1 タスクにする。型を queue/kinds/ に足し(lower.md と同じ形。{{module}} と {{va}} の代わりに DLL の名前を使う)、生成器の入力に一覧を置く(queue/inputs/ に、lift-function-classes.tsv と同じ形の tsv)。1 件を足す手数(推定): 表の 4 行(ci/extract-dlls.tsv、lift/harness/b2d2/modules.tsv、seed、pack.args)。履歴からは測れない(手順 7)。
 
@@ -167,4 +167,4 @@ Fruity の 3 件が、どの表と hook 点に在るか:
 - 直接 wasm の関数は 4374 件。class 表の 12087 行のうち、3130 件が直接 wasm 済み(25.9%)。
 - class 表の残りは 8957 件(推定。class 表が lower の候補の全件だと仮定した場合。モジュール別: fle 6569・ilt 1163・qfc 725・dsp 179・ft 182・b2d 139)。
 - class 表に無い直接 wasm の関数は 1244 件(elastique 165・oggio 46 を含む。class 表に無い理由は未確認)。
-- 内蔵を増やすと、lift と lower の段の時間が増える(推定。queue/plan.md 70 行)。
+- 内蔵を増やすと、lift と lower ステップの時間が増える(推定。queue/plan.md 70 行)。

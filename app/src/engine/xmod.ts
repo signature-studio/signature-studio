@@ -6,9 +6,53 @@
 import type { LazyFileSource } from './lazy-file.ts';
 
 type Fn = () => void;
+type DispatchFn = (va: number, countProgress: number) => number;
 
 const lebSize = (v: number): number => { let k = 1; for (let x = v >>> 7; x !== 0; x >>>= 7) k++; return k; };
 const slebSize = (v: number): number => { let k = 0; for (;;) { const b = v & 127; v >>= 7; k++; if (v === 0 && !(b & 64)) return k; } };
+
+/** Tiny pure-Wasm relay (`(va: i32, count_progress: i32) -> i32`) that loops over loaded separate-plugin `xmod_call` entries in `env.table[0..env.count]` with zero JS frames (JSPI-safe). */
+function dispatcherModule(initialSlots: number): WebAssembly.Module {
+  const u32 = (v: number): number[] => { const out: number[] = []; do { const b = v & 127; v >>>= 7; out.push(b | (v ? 128 : 0)); } while (v); return out; };
+  const str = (s: string): number[] => [...u32(s.length), ...Array.from(s, (c) => c.charCodeAt(0))];
+  const sec = (id: number, body: number[]): number[] => [id, ...u32(body.length), ...body];
+  const body = [
+    1, 2, 0x7f,               // 2 i32 locals: local 2 = i, local 3 = n
+    0x23, 0x00,               // global.get 0 (count)
+    0x21, 0x03,               // local.set 3 (n)
+    0x02, 0x40,               // block $done
+    0x03, 0x40,               //   loop $loop
+    0x20, 0x02,               //     local.get 2 (i)
+    0x20, 0x03,               //     local.get 3 (n)
+    0x4f,                     //     i32.ge_u
+    0x0d, 0x01,               //     br_if 1 ($done)
+    0x20, 0x00,               //     local.get 0 (va)
+    0x20, 0x01,               //     local.get 1 (count_progress)
+    0x20, 0x02,               //     local.get 2 (i)
+    0x11, 0x00, 0x00,         //     call_indirect type=0 table=0
+    0x04, 0x40,               //     if
+    0x41, 0x01,               //       i32.const 1
+    0x0f,                     //       return
+    0x0b,                     //     end
+    0x20, 0x02,               //     local.get 2 (i)
+    0x41, 0x01,               //     i32.const 1
+    0x6a,                     //     i32.add
+    0x21, 0x02,               //     local.set 2 (i)
+    0x0c, 0x00,               //     br 0 ($loop)
+    0x0b,                     //   end loop
+    0x0b,                     // end block
+    0x41, 0x00,               // i32.const 0
+    0x0b,                     // end func
+  ];
+  return new WebAssembly.Module(new Uint8Array([
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...sec(1, [1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+    ...sec(2, [2, ...str('env'), ...str('table'), 0x01, 0x70, 0x00, ...u32(initialSlots), ...str('env'), ...str('count'), 0x03, 0x7f, 0x01]),
+    ...sec(3, [1, 0]),
+    ...sec(7, [1, ...str('dispatch'), 0x00, 0x00]),
+    ...sec(10, [1, ...u32(body.length), ...body]),
+  ]));
+}
 
 // The f_<va> imports use the C ABI: no arguments/results, guest registers in
 // shared memory. A Wasm relay keeps JS frames out of calls that may suspend.
@@ -53,6 +97,8 @@ function forwarders(names: string[]): WebAssembly.Module {
 export class XmodLoader {
   private readonly slots = new Map<string, number>();
   private table: WebAssembly.Table | null = null;
+  private dispatchTable: WebAssembly.Table | null = null;
+  private dispatchCount: WebAssembly.Global | null = null;
   private readonly loaded = new Set<string>();
   private readonly root: string;
   private readonly lazy: LazyFileSource[];
@@ -64,6 +110,16 @@ export class XmodLoader {
     this.lazy = lazy;
     this.engineExports = engineExports;
     this.memory = memory;
+  }
+
+  /** Bind the engine's single pure-Wasm separate-plugin dispatcher (`env.fle_xmod_dispatch_imp`), with zero JS frames. */
+  bindDispatch(): DispatchFn {
+    if (this.dispatchTable) throw new Error('xmod: engine dispatch is already bound');
+    const initial = 512;
+    this.dispatchTable = new WebAssembly.Table({ element: 'anyfunc', initial });
+    this.dispatchCount = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
+    const inst = new WebAssembly.Instance(dispatcherModule(initial), { env: { table: this.dispatchTable, count: this.dispatchCount } });
+    return inst.exports.dispatch as DispatchFn;
   }
 
   /** Bind the engine's imports before it exists, without a JS forwarding frame. Unloaded slots trap. */
@@ -101,19 +157,32 @@ export class XmodLoader {
       c[i.name] = v;
     }
     const inst = new WebAssembly.Instance(mod, { c } as WebAssembly.Imports);
-    for (const [k, v] of Object.entries(inst.exports)) {
-      const slot = this.slots.get(k);
-      if (slot !== undefined && typeof v === 'function') this.table!.set(slot, v);
+    const xmodCall = inst.exports.xmod_call;
+    if (typeof xmodCall === 'function' && this.dispatchTable && this.dispatchCount) {
+      const idx = this.dispatchCount.value as number;
+      if (idx >= this.dispatchTable.length) this.dispatchTable.grow(Math.max(256, this.dispatchTable.length));
+      this.dispatchTable.set(idx, xmodCall);
+      this.dispatchCount.value = idx + 1;
+    }
+    if (this.table) {
+      for (const [k, v] of Object.entries(inst.exports)) {
+        const slot = this.slots.get(k);
+        if (slot !== undefined && typeof v === 'function') this.table.set(slot, v);
+      }
     }
     this.loaded.add(wasmPath);
     return 1;
   }
 }
 
-/** the engine's imports for the separate modules: the supply of every env.f_<va> the engine imports (the glue may hold a placeholder for an undefined symbol; this replaces it). The engine's call of fle_xmod_load reaches loader.loadAt through the Module hook fleXmodLoad (fruity.ts) */
+/** the engine's imports for the separate modules: supplies env.fle_xmod_dispatch_imp (pure-Wasm xmod_call relay) and/or legacy env.f_<va> forwarders. */
 export function installXmod(imports: WebAssembly.Imports, module: WebAssembly.Module, loader: XmodLoader): void {
   const env = (imports.env ??= {}) as Record<string, unknown>;
-  const names = [...new Set(WebAssembly.Module.imports(module).filter((i) => i.module === 'env' && i.kind === 'function' && i.name.startsWith('f_')).map((i) => i.name))];
+  const imps = WebAssembly.Module.imports(module);
+  if (imps.some((i) => i.module === 'env' && i.kind === 'function' && i.name === 'fle_xmod_dispatch_imp')) {
+    env.fle_xmod_dispatch_imp = loader.bindDispatch();
+  }
+  const names = [...new Set(imps.filter((i) => i.module === 'env' && i.kind === 'function' && i.name.startsWith('f_')).map((i) => i.name))];
   // the forwarders are the prototype of env, not copies of its properties (405,737 copies took about a third of a second); the engine's imports are looked up through the prototype
   if (names.length) Object.setPrototypeOf(env, loader.bind(names));
 }

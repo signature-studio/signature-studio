@@ -17,22 +17,22 @@ project: signature-studio/3
 
 依頼者の「まだ非常にクラッシュしやすい」は、この暫定の停止が原因の主な物である。暫定の停止に当たるたびに、engine 全体が止まる。
 
-この Issue は大きいので、段階を分ける。この Issue の段階 1 は、分類の表と、直す API の family の一部である。段階 2 以降は、PM が表を見て family ごとに Issue にする。
+この Issue は大きいので、段階を分ける。この Issue ステップ階 1 は、分類の表と、直す API の family の一部である。段階 2 以降は、PM が表を見て family ごとに Issue にする。
 
 ## 前回の試行で分かったこと(run 45566920650)
 
-- 判定は差し戻し。失敗の段は受け入れの `cargo test -p fe-lift`(全体)。その前の段は全て通った: `npm run build`・`cargo build --release`・`fe-build engine`・`fe-build bundle`・`boot-bundle`(engine-idle・standIn false・elapsedMs 10,338)・流れ A〜D(4 行とも `error` null・engine-idle・standIn false・trapped false・hostErrors 0・opened true。`preBootBytes` 312,193,816 ≤ 314,368,711)・`npm test --prefix app`(72 files・1,417 件が通る)・分類の表の判定・`bash guard/scan.sh`(0 件)。
+- 判定は差し戻し。失敗ステップは受け入れの `cargo test -p fe-lift`(全体)。その前のステップは全て通った: `npm run build`・`cargo build --release`・`fe-build engine`・`fe-build bundle`・`boot-bundle`(engine-idle・standIn false・elapsedMs 10,338)・流れ A〜D(4 行とも `error` null・engine-idle・standIn false・trapped false・hostErrors 0・opened true。`preBootBytes` 312,193,816 ≤ 314,368,711)・`npm test --prefix app`(72 files・1,417 件が通る)・分類の表の判定・`bash guard/scan.sh`(0 件)。
 - `cargo test -p fe-lift` 全体は、この変更の前の HEAD でも落ちる(HEAD で 446 件)。原因は 3 つ。(a) リンクの未解決: `fle_clip_host_read`・`fle_clip_host_write`(#1389 の追加)、`fle_win_api_trace_on`、`fle_vfs_restore_*`(#1385)。(b) この checkout に無い物: `python3` のスクリプト(`mk_signed_pe.py` など)・`archive/harness-attic/`・mingw の gcc。(c) 約 46 の test バイナリが FAILED。
 - この変更で増えた未解決は、`modules.rs` の `fle_warn` の 1 件だけで、`fle_env.c` を足して直した。
-- その後、`6f9cfb95`(試験の link と入力の修正)で、link の退行(`fle_clip_host_*` の試験用の定義 `tests/support/clip_host_stub.c`・`fle_win_api_trace_on` の weak 定義・`oleaut_ole` の `fle_vfs.c`)が直った。cargo test の失敗は 509 から 59 に減り、59 件は `tests/known-failures.txt` に固定された。この変更の試験は、その上で受け入れに含める(下の「受け入れ」)。
-- 試験の red と green。red(先に書いた試験): `null_data_and_null_name_return_the_windows_values_and_warn_once`・`version_info_of_a_name_without_a_directory_fails_with_file_not_found`・`warned_call_counts_are_printed_before_a_stop` の 3 件(旧い停止・件数の行が無い)。green: `reg`(18 件)・`unmodelled_returns`(2 件)・`deferred`(16 件)。`get_proc_address_of_a_real_module_that_is_not_loaded_…` は、red がリンク失敗だった(土台を直した後に green を確かめた)。
+- その後、`6f9cfb95`(テストの link と入力の修正)で、link の退行(`fle_clip_host_*` のテスト用の定義 `tests/support/clip_host_stub.c`・`fle_win_api_trace_on` の weak 定義・`oleaut_ole` の `fle_vfs.c`)が直った。cargo test の失敗は 509 から 59 に減り、59 件は `tests/known-failures.txt` に固定された。この変更のテストは、その上で受け入れに含める(下の「受け入れ」)。
+- テストの red と green。red(先に書いた試験): `null_data_and_null_name_return_the_windows_values_and_warn_once`・`version_info_of_a_name_without_a_directory_fails_with_file_not_found`・`warned_call_counts_are_printed_before_a_stop` の 3 件(旧い停止・件数の行が無い)。green: `reg`(18 件)・`unmodelled_returns`(2 件)・`deferred`(16 件)。`get_proc_address_of_a_real_module_that_is_not_loaded_…` は、red がリンク失敗だった(土台を直した後に green を確かめた)。
 - 分類の内訳: (b) は 1,241 行(題名の 1,261 は作成時の数)。区分: 失敗が正規の結果 699・判断保留 375・止めるべき 167。返り値の規約: NONE 542・BOOL 282・COUNT 145・HANDLE 97・HRESULT 70・ERROR 66・POINTER 21・VOID 18。状態: 直した 5・未了 694・残した 542。
 - 直した 5 行: GetProcAddress(登録されていないモジュール)の NULL(126 回の資料の値)、RegSetValueExW(lpData が NULL で cbData ≠ 0)の 998、RegEnumValueW(名前か個数が NULL)の 87、GetFileVersionInfoSizeW と GetFileVersionInfoW(ディレクトリ部の無い名前)の 0 と FALSE。資料: Wine の `dlls/kernel32/tests/module.c`(2026 年 1 月の版)・`dlls/advapi32/tests/registry.c`(2024 年 12 月の版)・`dlls/kernelbase/version.c`(2026 年 9 月の版)。
 - 警告の行の出力例: `fle: warn: GetProcAddress: not modelled, returned 0 (caller 0xdead0000)`。`fle-warns: {"GetFileVersionInfoSizeW":2,"GetFileVersionInfoW":1}` は、停止の前と、アイドルの報告(64 回に 1 回、件数が変わった時)に出る。
 - ビーコンの `warns`: `app/src/perf/warns.ts` の `warnsOf` が、ログの最後の `fle-warns:` 行から上位 20 件を読む。`shared/perf.ts` の `beaconProblems` は、欄の形を検査する。`warns` の無い古いビーコンも通る。`tools/perf-beacons/summary.mjs` は、両方の記録を読めた。
 - 版情報の 2 行は、探索の順序(#1415)が入るまでの暫定の答え。
 - 確かめられなかった点: `wall_r.rs` と `wall_e1.rs` の期待値は、この環境ではリンクできず、実行していない(同じ形の既存の行に合わせて書いた)。Microsoft の GetFileVersionInfoSizeW の説明は、この回では取り直していない。SHGetFolderPathW の失敗のコードは、資料で確かめられなかったので直していない。
-- 前回の差分(`work.diff`)は、`.prior-work.md` の取り込みで入る。変えたパス: `lift/runtime/fle_env.{c,h}`・`fle_reg.c`・`fle_vfs.c`・`fle_modules.c`・`fle_realmod.{c,h}`・`fle_thread.c`。試験: `lift/crates/fe-lift/tests/reg.rs`・`deferred.rs`・`modules.rs`・`unmodelled_returns.rs`(新規)・`wall_r.rs`・`wall_e1.rs`。`app/shared/perf.ts`・`app/src/main.ts`・`app/src/perf/beacon.ts`・`app/src/perf/warns.ts`(新規)・`app/test/unit/perf-warns.test.ts`(新規)。`pm-work/findings/runtime-stop-sites-classified.{tsv,md}`(新規)。
+- 前回の差分(`work.diff`)は、`.prior-work.md` の取り込みで入る。変えたパス: `lift/runtime/fle_env.{c,h}`・`fle_reg.c`・`fle_vfs.c`・`fle_modules.c`・`fle_realmod.{c,h}`・`fle_thread.c`。テスト: `lift/crates/fe-lift/tests/reg.rs`・`deferred.rs`・`modules.rs`・`unmodelled_returns.rs`(新規)・`wall_r.rs`・`wall_e1.rs`。`app/shared/perf.ts`・`app/src/main.ts`・`app/src/perf/beacon.ts`・`app/src/perf/warns.ts`(新規)・`app/test/unit/perf-warns.test.ts`(新規)。`pm-work/findings/runtime-stop-sites-classified.{tsv,md}`(新規)。
 - `lift/` と `app/` を変えたので、push すると main の `deploy.yml` が動く。
 
 ## 背景
@@ -46,13 +46,13 @@ project: signature-studio/3
 ## 読む物
 
 - `pm-work/findings/runtime-stop-sites.md`(全体。分類の規則と、表の行の形)
-- `pm-work/findings/real-user-stops-2026-11-25.md`(実機の停止の指紋)
-- `pm-work/findings/crash-hunt-2026-11-25.md`・`.json`(道具の停止の指紋)
+- `pm-work/findings/real-user-stops-2026-11-25.md`(実機の停止のフィンガープリント)
+- `pm-work/findings/crash-hunt-2026-11-25.md`・`.json`(ツールの停止のフィンガープリント)
 - `lift/runtime/fle_env.c`(`fle_stop` の定義と、警告の出し方)・`lift/runtime/fle_env.h`
 - `lift/runtime/fle_reg.c`(`#1411` の直し。`ERROR_BAD_PATHNAME` の返し方と、警告の 1 行の形)
-- `lift/crates/fe-lift/tests/reg.rs`(`undefined_input_stops_the_run` の形と、返り値の試験の書き方)
+- `lift/crates/fe-lift/tests/reg.rs`(`undefined_input_stops_the_run` の形と、返り値のテストの書き方)
 - `app/src/perf/beacon.ts`・`app/src/files/usage.ts`・`app/src/perf/exit-message.ts`(ビーコンの型と、停止の文言の扱い)
-- `tools/perf-beacons/summary.mjs`(ビーコンの読み手)
+- `tools/perf-beacons/summary.mjs`(ビーコンの読み込み側)
 
 ## やること
 
@@ -64,17 +64,17 @@ project: signature-studio/3
    - 列は、`ファイル`・`行`・`API`・`止める条件`・`分類`(md からそのまま)・`区分`・`返り値の規約`・`状態` の順。1 行目は見出し。
    - 機械で当たる物は機械で当て、判断が要る物は人が決める。判断の根拠を、表の横の注記(`pm-work/findings/runtime-stop-sites-classified.md` の 1 ページ)に書く。
 2. **資料で返り値を確かめる**。`区分` が `失敗が正規の結果` の API ごとに、Windows の失敗の返り値と `GetLastError` の値を、公開の資料(Microsoft の説明・Wine のテスト `dlls/*/tests`)で確かめる。確かめた資料は、題名と年で書く。確かめられない物は、その API の最も一般的な失敗(例: ファイルの無い `ERROR_FILE_NOT_FOUND`)か `ERROR_CALL_NOT_IMPLEMENTED`(120)を返し、警告を出し、報告に、確かめられなかったことを書く。
-3. **段階 1 の family を直す**。直すのは、次の family のうち、表と実機の記録(`real-user-stops-2026-11-25.md`・道具の `crash-hunt`)に出た API に限る。
+3. **段階 1 の family を直す**。直すのは、次の family のうち、表と実機の記録(`real-user-stops-2026-11-25.md`・ツールの `crash-hunt`)に出た API に限る。
    - ファイル名と版情報(`GetFileVersionInfo*`。`#{{172}}` と重なるので、`#{{172}}` が main に在ればそれを使う)。
-   - レジストリ(`RegOpenKeyExW` 以外の鍵の API。`#1411` で直した `RegOpenKeyExW` とは別の経路)。
+   - レジストリ(`RegOpenKeyExW` 以外のキーの API。`#1411` で直した `RegOpenKeyExW` とは別の経路)。
    - `GetProcAddress` の NULL(失敗の返り値の NULL を返す)。
    - ロケール(`CompareStringW` など。`#1395` の記録に停止が出る)。`#1395` が作業中の場合は、同じ行を二重に変えない。
    - シェルのフォルダ(`SHGetFolderPathW` など)。
-   - 直した API の 1 つずつに、返り値と `GetLastError` の期待値の試験を足す(**先に red で書く**。`lift/crates/fe-lift/tests/` の既存の試験の形を使う)。
+   - 直した API の 1 つずつに、返り値と `GetLastError` の期待値のテストを足す(**先に red で書く**。`lift/crates/fe-lift/tests/` の既存のテストの形を使う)。
 4. **警告の 1 行**。止めずに返り値を返す時は、同じ API の 1 回目だけ、次の形の 1 行を stderr に出す(静的な集合で覚える。2 回目以降は出さない)。
    `fle: warn: <API>: not modelled, returned <値> (caller 0x…)`
-   - `fle_stop` と同じ `fle:` の形にし、`warn` の語を入れる。呼び出し元の番地は、取れる時だけ。
-5. **ビーコンの回数**。警告の対象になった API の呼び出し回数を、API 名ごとに数え、上位 20 件を、ビーコンの `warns`(API 名 → 回数)として載せる。ビーコンの型(`app/src/perf/beacon.ts`)と、作る所(既存の `files` の作り方の近く)を直す。環境変数・旗・URL パラメータを足さない。既存の読み手(`tools/perf-beacons/summary.mjs`)は、この欄を無視しても壊れない形にする(`warns` が無い古いビーコンも読める)。
+   - `fle_stop` と同じ `fle:` の形にし、`warn` の語を入れる。呼び出し元のアドレスは、取れる時だけ。
+5. **ビーコンの回数**。警告の対象になった API の呼び出し回数を、API 名ごとに数え、上位 20 件を、ビーコンの `warns`(API 名 → 回数)として載せる。ビーコンの型(`app/src/perf/beacon.ts`)と、作る所(既存の `files` の作り方の近く)を直す。環境変数・フラグ・URL パラメータを足さない。既存の読み込み側(`tools/perf-beacons/summary.mjs`)は、この欄を無視しても壊れない形にする(`warns` が無い古いビーコンも読める)。
 6. **止める API は残す**。`区分` が `止めるべき` と `判断保留` の行は、止めたままにする(`状態` は `残した`)。
 7. 受け入れを通す。通らなければ、表と、直した family の一覧を commit して終える(段階 1 が終わらなくても、再試行で続く)。
 
@@ -86,11 +86,11 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 判定の基準(全て満たす):
 - 起動確認(`boot.json`)が engine-idle・`standIn` が false・`elapsedMs` が 12,500 以下。
-- `cargo test -p fe-lift --test reg --test deferred --test modules --test unmodelled_returns --test vfs --test env --test wall_r --test wall_e1` が全て通る(直した API ごとの新しい試験を含む)。
-- 受け入れの鎖の `cargo test -p fe-lift`(全体)は判定に使わない。残りの失敗は、`lift/crates/fe-lift/tests/known-failures.txt`(59 件。`6f9cfb95` で固定)に載っている物だけで、この変更とは無関係(入力の不在・archive の欠落・製品の答えの差)。この一覧に無い試験の失敗は、この変更の退行として扱う。
+- `cargo test -p fe-lift --test reg --test deferred --test modules --test unmodelled_returns --test vfs --test env --test wall_r --test wall_e1` が全て通る(直した API ごとの新しいテストを含む)。
+- 受け入れのチェーンの `cargo test -p fe-lift`(全体)は判定に使わない。残りの失敗は、`lift/crates/fe-lift/tests/known-failures.txt`(59 件。`6f9cfb95` で固定)に載っている物だけで、この変更とは無関係(入力の不在・archive の欠落・製品の答えの差)。この一覧に無いテストの失敗は、この変更の退行として扱う。
 - `wall_r`・`wall_e1` の期待値は、前回の試行で、実行せずに書いた物(前回の試行の節)。落ちたら、その行の期待値を、資料で確かめて直す(製品の挙動を期待値に合わせて曲げない)。
 - 流れ A〜D の 4 行の判定(`#1411` と同じ)。
-- `npm test --prefix app` が通る(警告の記録と、ビーコンの `warns` の試験を含む)。
+- `npm test --prefix app` が通る(警告の記録と、ビーコンの `warns` のテストを含む)。
 - `pm-work/findings/runtime-stop-sites-classified.tsv` が在り、`runtime-stop-sites.md` の (b) の行の数と一致する(未分類 0)。各行に `区分`・`返り値の規約`・`状態` が入る。
 - `状態` が `直した` の行が 1 以上あり、全て `区分` が `失敗が正規の結果` である。
 - `bash guard/scan.sh` が 0 件。
@@ -100,16 +100,16 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 「達成」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
-- 報告に書く: 分類の内訳(`区分`ごとの件数と、`返り値の規約` ごとの件数)、直した family と API の一覧、確かめた資料の題名と年、確かめられなかった API とその扱い、試験の red と green の出力、警告の行の出力例(1 API につき 1 回)、`warns` の出力例、流れ A〜D の 4 行、変えたパス(`lift/` と `app/` を変えると main の deploy が動く)。
+- 報告に書く: 分類の内訳(`区分`ごとの件数と、`返り値の規約` ごとの件数)、直した family と API の一覧、確かめた資料の題名と年、確かめられなかった API とその扱い、テストの red と green の出力、警告の行の出力例(1 API につき 1 回)、`warns` の出力例、流れ A〜D の 4 行、変えたパス(`lift/` と `app/` を変えると main の deploy が動く)。
 - 段階 2 以降に残した family を、PM が Issue にできるように、一覧で書く。
 
 ## 段階 2 以降(PM が family ごとに Issue にする)
 
-この Issue の段階 1 の後に残した family。PM が、family ごとに Issue にする(この本文では、作業者は直さない)。
+この Issue ステップ階 1 の後に残した family。PM が、family ごとに Issue にする(この本文では、作業者は直さない)。
 
 - レジストリ: `RegEnumKeyExW` の NULL の名前、`RegDeleteKeyW` の空の名前と NULL、`RegQueryValueExW` の `lpReserved`。資料(Wine の試験)が見つからなかった。
 - シェルのフォルダ: `SHGetFolderPathW` の未対応の CSIDL・`hToken`・`dwFlags`・`pszPath` の NULL。Microsoft の説明(2025 年 7 月の更新)は HRESULT と書くが、失敗のコードは書いていない。
-- ロケール: `CompareStringW`(非 ASCII)。#1395 の範囲なので、この段階では触っていない。
+- ロケール: `CompareStringW`(非 ASCII)。#1395 の範囲なので、こステップ階階では触っていない。
 - 版情報: 空でない名前の探索(#1415)、`lpData` が NULL・`dwLen` が 0 の `GetFileVersionInfoW`、仮想ファイルの版情報。
 - 判断保留 375 行(機能の範囲を決める必要がある物)。
 
@@ -128,7 +128,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - 作業の最初に `date -u` を記録する。4 時間 30 分を過ぎたら、受け入れが通っていなくても、作業ツリーを commit し、報告を書いて終える(ジョブの上限は 5 時間 50 分)。
 - 表(分類)を先に作って commit すると、段階 1 が終わらなくても、次の試行が続きから行える。表の commit を先にする。
-- 再開(この本文の版の試行): 前回の差分(段階 1 の全体)は、`.prior-work.md` の取り込みで作業ツリーに入る。新しい変更は足さない。受け入れの鎖を通して commit して終える。通らない時は、その段の出力を報告に貼る(段階 1 の家族は、この Issue の後に PM が Issue にする)。
+- 再開(この本文の版の試行): 前回の差分(段階 1 の全体)は、`.prior-work.md` の取り込みで作業ツリーに入る。新しい変更は足さない。受け入れのチェーンを通して commit して終える。通らない時は、そステップの出力を報告に貼る(段階 1 の家族は、この Issue の後に PM が Issue にする)。
 - ビルドは約 35 分。フォアグラウンドで直接、シェルツールの `timeout` 引数は最大 5400000(90 分)にする。背景で起動して待たない。
 - 起動の間欠の停止や CDP の timeout で流れ A〜D が落ちたら、その行を報告に書いて commit して終える(再試行で続く)。
 - blend2d の取得(GitHub)が 403 で落ちたら一時的。受け入れは `lift/out-app/b2d-src` を消してから作り直すので、そのまま再試行する。

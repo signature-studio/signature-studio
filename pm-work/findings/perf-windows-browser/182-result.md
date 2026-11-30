@@ -2,7 +2,7 @@
 
 判定: 捨てる
 
-測定: `node tools/ab/run.mjs p2 <基準> <変更後> 3`(1200 Hz の入力、dpr 1.75、load a)。基準は main の版(f6560609)、変更後は `pm-work/findings/perf-windows-browser/patches/05-input-pending-move-coalesce.patch` の版(待ち行列の最後が移動で、新しい入力も移動の時は、最後の件の座標と時刻を置き換える)。基準と変更後を交互に 3 組。6 回すべて error は null、inputRateOk は true。
+測定: `node tools/ab/run.mjs p2 <基準> <変更後> 3`(1200 Hz の入力、dpr 1.75、load a)。基準は main の版(f6560609)、変更後は `pm-work/findings/perf-windows-browser/patches/05-input-pending-move-coalesce.patch` の版(キューの最後が移動で、新しい入力も移動の時は、最後の件の座標と時刻を置き換える)。基準と変更後を交互に 3 組。6 回すべて error は null、inputRateOk は true。
 
 値は前回の試行の run のログの値で、この Issue では測り直していない。変更は `lift/` と `app/` に入れていない。
 
@@ -31,7 +31,7 @@ inputDropped の範囲は、基準 49〜69、変更後 65〜79。重なってい
 
 `tools/p2-frames/measure.mjs` の inputDropped は、次の両方を数える。
 
-- エンジンの待ち行列(512 件)が満杯で捨てた入力(`the input queue is full`・エンジンが拒んだ分)。
+- エンジンのキュー(512 件)が満杯で捨てた入力(`the input queue is full`・エンジンが拒んだ分)。
 - ページ側(`app/src/engine/idle-driver.ts`)が、後の移動に統合した入力(`merged into a later move`)。
 
 この測定は両者を分けていない。ページ側の統合は変更の影響を受けないので、エンジン側の統合で減る分は、この数からは読めない。

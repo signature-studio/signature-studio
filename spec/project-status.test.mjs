@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// spec/project-status.test.mjs : tools/project-status.mjs(起動した Issue の Project の Status を In Progress・In Review に移す)と、.github/workflows/agent.yml の、その段の置き場所・条件・token を、合成の応答と偽の gh で確かめる。
-// 偽の gh(PATH の先頭)は、呼び出しを PSLOG に 1 行ずつ残し、応答は PSFX(合成の fixture の JSON)から返す。実際の GitHub には書かない。一時のフォルダは .tmp-spec-ps-* に作り、終わったら消す。終了コード 0 = 全部通った。
+// spec/project-status.test.mjs : tools/project-status.mjs(起動した Issue の Project の Status を In Progress・In Review に移す)と、.github/workflows/agent.yml の、そステップの置き場所・条件・token を、合成の応答とダミーの gh で確かめる。
+// ダミーの gh(PATH の先頭)は、呼び出しを PSLOG に 1 行ずつ残し、応答は PSFX(合成の fixture の JSON)から返す。実際の GitHub には書かない。一時のフォルダは .tmp-spec-ps-* に作り、終わったら消す。終了コード 0 = 全部通った。
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,7 +20,7 @@ const ok = (name, got, want) => {
   }
 };
 
-// 偽の gh: graphql は、query の中身で応答を決める。REST の本文の取得(--paginate)は comments、書き込み(POST の comments)は記録だけ
+// ダミーの gh: graphql は、query の中身で応答を決める。REST の本文の取得(--paginate)は comments、書き込み(POST の comments)は記録だけ
 const FAKE_GH = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -79,7 +79,7 @@ const ISSUES = {
   14: { id: 'I_14', state: 'CLOSED', items: [{ id: 'PVTI_14', projectId: 'PVT_1' }] },
 };
 
-// 1 回の呼び出し: fixture を書き、tool を偽の gh で動かし、標準出力・終了コード・呼び出しの記録を返す
+// 1 回の呼び出し: fixture を書き、tool をダミーの gh で動かし、標準出力・終了コード・呼び出しの記録を返す
 function tool(name, fixture, args, extraEnv = {}) {
   const dir = path.join(TMP, name);
   fs.mkdirSync(dir, { recursive: true });
@@ -174,11 +174,11 @@ ok('wf(10): 2 つの段は App の鍵(GH_APP_CLIENT_ID・GH_APP_PEM・GH_APP_INS
 ok('wf(10): 2 つの段は、GH_TOKEN(GITHUB_TOKEN)を使わない(Project は App の token で読み書きする)', [JSON.stringify(steps('start')[inProgress]?.env ?? {}).includes('github.token'), JSON.stringify(steps('report')[inReview]?.env ?? {}).includes('github.token')], [false, false]);
 ok('wf(10): 2 つの段は、continue-on-error を持たない(失敗は段の中で理由を出して 0 で終わる)', [steps('start')[inProgress], steps('report')[inReview]].map((s) => 'continue-on-error' in (s ?? {})), [false, false]);
 ok('wf(10): 2 つの段は、道具が落ちたときも exit 0 で終わる(段の最後が exit 0)', [steps('start')[inProgress], steps('report')[inReview]].map((s) => /(^|\n)\s*exit 0\s*$/.test(s.run ?? '')), [true, true]);
-// (11) 作業者の段(opencode)と作業ジョブに、App の鍵・Project の token・道具を渡さない
+// (11) 作業者ステップ(opencode)と作業ジョブに、App の秘密鍵・Project の token・ツールを渡さない
 ok('wf(11): 作業ジョブの段に、Project の道具が無い', steps('work').filter((s) => /project-status/.test(JSON.stringify(s))).map((s) => s.name), []);
 ok('wf(11): 作業者の段の env に、secrets・github.token が無い', JSON.stringify(steps('work').find((s) => s.name === '作業者を 1 回動かす')?.env ?? {}).match(/secrets|github[.]token/) === null, true);
 ok('wf(11): 作業ジョブの env に、secrets・github.token が無い', JSON.stringify(yaml.jobs.work.env ?? {}).match(/secrets|github[.]token/) === null, true);
-// (12) 既存の段の並び(段の名前の順)は変わらず、足した段だけが増える
+// (12) 既存ステップの並び(段の名前の順)は変わらず、足した段だけが増える
 const names = (job) => steps(job).map((s) => s.name);
 ok('wf(12): start の段の名前は、旧版(running を付ける段の後に In Progress の段を 1 つ足しただけ)', names('start').filter((n) => !/^Project の Status/.test(n)).join('|'), [
   'リポジトリを取得する(資格は残さない)',

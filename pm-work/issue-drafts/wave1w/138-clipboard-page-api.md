@@ -18,21 +18,21 @@ project: signature-studio/3
 この Issue の目標は次の 3 つ。
 1. FL の Copy(ゲストの `SetClipboardData` で入った文字列)が、ページの `navigator.clipboard.writeText` で、利用者の OS のクリップボードに入る。文字列は一致する。
 2. 利用者の OS のクリップボードの文字列を、FL の貼り付け(ゲストの `GetClipboardData`)が読める。
-3. `navigator.permissions` で許可の状態を見る。許可されていない時は、FL の画面の中に偽の表示を出さず、ページの表示で理由を示す。engine は止まらない。
+3. `navigator.permissions` で許可の状態を見る。許可されていない時は、FL の画面の中にモックの表示を出さず、ページの表示で理由を示す。engine は止まらない。
 
 ## 背景
 
 - 事実 1(runtime。`lift/runtime/fle_clip.h` の 3〜4 行。決定 0171): 仮想のクリップボード。「One process, one clipboard, no host clipboard」「Nothing is read from or written to the host's clipboard.」。今の実装は、ホストのクリップボードに一切触れない。
 - 事実 2(`lift/runtime/fle_clip.c`): `fle_imp_SetClipboardData` は、形式と handle(ゲストのメモリの HGLOBAL)だけを記録する。文字列の中身は、ページへ渡していない。`fle_imp_GetClipboardData` は、記録した handle を返すだけ。handle が NULL の遅延の描画は `fle_stop`(169 行付近)。合成の形式(CF_TEXT と CF_UNICODETEXT の相互変換など)は `fle_stop`(177 行付近)。
-- 事実 3(HGLOBAL の中身は読める): `lift/runtime/fle_glob.c` の注釈: GMEM_MOVEABLE の handle は GlobalLock で block に変換され、block は host の malloc の領域(ゲストのメモリの外)にある。SetClipboardData の handle の中身は、runtime から読める(GlobalLock の経路を使う)。
+- 事実 3(HGLOBAL の中身は読める): `lift/runtime/fle_glob.c` のコメント: GMEM_MOVEABLE の handle は GlobalLock で block に変換され、block は host の malloc の領域(ゲストのメモリの外)にある。SetClipboardData の handle の中身は、runtime から読める(GlobalLock の経路を使う)。
 - 事実 4(ページ): `navigator.clipboard` の呼び出しは、`app/src/` に無い。`app/src/files/explorer.ts` の Copy・Paste は、ページの中の変数(`clipboard`)で、OS のクリップボードではない。
-- 事実 5(入力の経路): ページの入力は `app/src/engine/protocol.ts` の `cmd: 'input'`(RawInput)で engine に届く。Ctrl+V も、この経路で届く。engine からページへの通知は `app/src/engine/worker.ts` と `app/src/engine/client.ts`、受け口は `app/src/main.ts` の `EngineClient` の各 handler。
-- 事実 6(窓): 「Problems loading the project」の窓(`TMissingPluginsForm`)は、既存の記録に在る(`pm-work/findings/p3-blocks-1335.md`・`pm-work/findings/blocks-samples-1366.md`)。'Copy' を押した時に、ゲストが呼ぶ API の並びは、まだ記録されていない(この Issue で記録する)。
-- Web の仕様の要点(作業者が実測で確かめる): `navigator.clipboard.readText()` は `clipboard-read` の許可が要る。`writeText()` は、文書がフォーカスされていることが要る。`navigator.clipboard` は安全な文脈でのみ使える。`navigator.permissions.query({ name: 'clipboard-read' })` は、`granted`・`prompt`・`denied` のいずれかを返す。
+- 事実 5(入力の経路): ページの入力は `app/src/engine/protocol.ts` の `cmd: 'input'`(RawInput)で engine に届く。Ctrl+V も、この経路で届く。engine からページへの通知は `app/src/engine/worker.ts` と `app/src/engine/client.ts`、ハンドラは `app/src/main.ts` の `EngineClient` の各 handler。
+- 事実 6(ウィンドウ): 「Problems loading the project」のウィンドウ(`TMissingPluginsForm`)は、既存の記録に在る(`pm-work/findings/p3-blocks-1335.md`・`pm-work/findings/blocks-samples-1366.md`)。'Copy' を押した時に、ゲストが呼ぶ API の並びは、まだ記録されていない(この Issue で記録する)。
+- Web の仕様の要点(作業者が実測で確かめる): `navigator.clipboard.readText()` は `clipboard-read` の許可が要る。`writeText()` は、文書がフォーカスされていることが要る。`navigator.clipboard` は安全なコンテキストでのみ使える。`navigator.permissions.query({ name: 'clipboard-read' })` は、`granted`・`prompt`・`denied` のいずれかを返す。
 
 ## 前回の試行で分かったこと(run 45365410794。`failed`)
 
-- 判定は全て通った(commit `a2902894`。`tools/clipboard/measure.mjs` の `copied`・`match`・`pasted`・`deniedHandled` が真。起動・流れ A〜D・`npm test` 1357 件も通った)。落ちたのは **main への push** だけ。衝突は `app/src/engine/protocol.ts` の 1 ファイル(`Automatic merge failed`)。main に先に入った変更と同じ箇所に、このメッセージ型を足したため。
+- 判定は全て通った(commit `a2902894`。`tools/clipboard/measure.mjs` の `copied`・`match`・`pasted`・`deniedHandled` が true。起動・流れ A〜D・`npm test` 1357 件も通った)。落ちたのは **main への push** だけ。衝突は `app/src/engine/protocol.ts` の 1 ファイル(`Automatic merge failed`)。main に先に入った変更と同じ箇所に、このメッセージ型を足したため。
 - 作業ツリーには前回の作業が載る(commit は main には無い。`.prior-work.md` を読む)。
 - 方式(実装済み。動いた):
   - Copy: `SetClipboardData` の handle から文字列を Worker → page へ渡し、page が `navigator.clipboard.writeText` を呼ぶ。
@@ -41,31 +41,31 @@ project: signature-studio/3
   - 権限の拒否や Clipboard API の無さでは、engine は止めない。読みの答えが無ければ 3 秒で NULL を返す。
 - 測定(runner の値): Ctrl+V から page の最初の読みの要求まで `pasteDelayMs` 47 ms と 51 ms(2 回)。Copy は約 1 秒後の読み戻しで一致した。
 - 未確認・未対応: (1) `clipboard-write: denied` の実測(この測定では確かめていない。単体テストだけ)。(2) `EnumClipboardFormats`・`CountClipboardFormats` は OS の文字列を数えない(未対応)。(3) 貼り付けごとに読みが 2 回出る(1 回に減らせば遅れも減る。この版には入れていない)。
-- push で衝突したら: main の版を取り、この Issue の変更だけを取り直し、**両方を残す**。`app/src/engine/protocol.ts`・`app/src/engine/worker.ts` は、#1390・#1391 もメッセージ型を足す。3 者の型を全部残す(どれも削除しない)。衝突の印を 1 つも残さない。
+- push で衝突したら: main の版を取り、この Issue の変更だけを取り直し、**両方を残す**。`app/src/engine/protocol.ts`・`app/src/engine/worker.ts` は、#1390・#1391 もメッセージ型を足す。3 者の型を全部残す(どれも削除しない)。コンフリクトマーカーを 1 つも残さない。
 
 ## 読む物
 
-- `lift/runtime/fle_clip.h`・`lift/runtime/fle_clip.c`(OpenClipboard・CloseClipboard・EmptyClipboard・IsClipboardFormatAvailable・CountClipboardFormats・EnumClipboardFormats・GetClipboardData・SetClipboardData と、注釈の決定 0171)
+- `lift/runtime/fle_clip.h`・`lift/runtime/fle_clip.c`(OpenClipboard・CloseClipboard・EmptyClipboard・IsClipboardFormatAvailable・CountClipboardFormats・EnumClipboardFormats・GetClipboardData・SetClipboardData と、コメントの決定 0171)
 - `lift/runtime/fle_user_nowin.c`(RegisterClipboardFormatW・GetClipboardFormatNameW)・`lift/runtime/fle_glob.c`(GlobalLock・GlobalUnlock・GlobalSize)
 - `app/src/engine/protocol.ts`・`app/src/engine/worker.ts`・`app/src/engine/client.ts`・`app/src/main.ts`(`EngineClient` の handler)
 - `tools/smoke/welcome-flow.mjs`(起動と Welcome の閉じ方。流れ A〜D の受け入れを通す)
-- `tools/p3-audio-probe/measure.mjs`(`openProject`: 既定のプロジェクトを開き、「Problems loading the project」の窓を Ok で閉じる流れ)
-- `tools/feat-c6-popup-menus/measure.mjs`(窓の表と、項目の選び方)・`tools/browser-panel/measure.mjs`(CDP でブラウザを起動する型)
+- `tools/p3-audio-probe/measure.mjs`(`openProject`: 既定のプロジェクトを開き、「Problems loading the project」のウィンドウを Ok で閉じる流れ)
+- `tools/feat-c6-popup-menus/measure.mjs`(ウィンドウ一覧と、項目の選び方)・`tools/browser-panel/measure.mjs`(CDP でブラウザを起動する型)
 - `pm-work/findings/webview2-calls-1355.md`(ゲストの API の呼び出しの記録の方式)
 
 ## やること
 
 0. 呼び出しの記録(測定を先に行う)。
-   - 既定のプロジェクトを開き、「Problems loading the project」の窓を出す。項目をクリックし、'Copy' を押す。その時にゲストが呼ぶ `OpenClipboard`・`EmptyClipboard`・`SetClipboardData`(形式の番号・handle・文字列の中身)・`CloseClipboard` の並びを、既存の記録の仕組み(`webview2-calls-1355.md` の方式)で取る。
+   - 既定のプロジェクトを開き、「Problems loading the project」のウィンドウを出す。項目をクリックし、'Copy' を押す。その時にゲストが呼ぶ `OpenClipboard`・`EmptyClipboard`・`SetClipboardData`(形式の番号・handle・文字列の中身)・`CloseClipboard` の並びを、既存の記録の仕組み(`webview2-calls-1355.md` の方式)で取る。
    - 貼り付け(Ctrl+V)の時の `OpenClipboard`・`IsClipboardFormatAvailable`・`GetClipboardData`(形式)の並びを、同じ方式で取る。
    - 結果を報告に書く。FL が使う形式(CF_UNICODETEXT・CF_TEXT など)は、実測で決める。
 1. 設計(下の案は PM の案で、実測で確かめて選ぶ):
    - Copy: ゲストの `SetClipboardData` が形式を受けた時、handle の中身(GlobalLock 相当)を読み、engine の Worker からページのメインスレッドへ文字列を渡す。ページは `navigator.clipboard.writeText` を呼ぶ。利用者の操作の中で書く必要があれば、ページ側でポインタ・キーのイベントを受けた時に、その処理の中で書く。非同期の遅れで操作の権限が切れないことを実測で確かめる。
-   - Paste: ゲストの `GetClipboardData` は同期で返す。ページの `readText()` は非同期。貼り付けの操作(Ctrl+V・メニューの貼り付け)の前に、ページが読んで engine に渡しておく形を取る。どの時点で読むかは実測で決める(入力を保留する、操作の前の段で読む、など)。入力から貼り付けまでの遅れを測り、報告に書く。入力の遅れを増やさない方式を選ぶ。
-   - 権限: `navigator.permissions.query` で `clipboard-read`・`clipboard-write` の状態を見る。`prompt` の時は、利用者の操作の中で要求する。`denied` の時は、FL の画面の中に偽の表示を出さない。ページの小さな表示(`role="status"` の要素)で理由を示す。Clipboard API が無い時も同じ扱い。engine は止めない(`fle_stop` にしない)。
-   - ホストのクリップボードに触れない、という今の決定 0171 の注釈は、新しい方式に合わせて直す。
+   - Paste: ゲストの `GetClipboardData` は同期で返す。ページの `readText()` は非同期。貼り付けの操作(Ctrl+V・メニューの貼り付け)の前に、ページが読んで engine に渡しておく形を取る。どの時点で読むかは実測で決める(入力を保留する、操作の前のステップで読む、など)。入力から貼り付けまでの遅れを測り、報告に書く。入力の遅れを増やさない方式を選ぶ。
+   - 権限: `navigator.permissions.query` で `clipboard-read`・`clipboard-write` の状態を見る。`prompt` の時は、利用者の操作の中で要求する。`denied` の時は、FL の画面の中にモックの表示を出さない。ページの小さな表示(`role="status"` の要素)で理由を示す。Clipboard API が無い時も同じ扱い。engine は止めない(`fle_stop` にしない)。
+   - ホストのクリップボードに触れない、という今の決定 0171 のコメントは、新しい方式に合わせて直す。
 2. 製品の既定の動作として入れる。オプトイン(環境変数・URL パラメータ・ビルド変数)は作らない。
-3. 測定の道具 `tools/clipboard/measure.mjs`(新規)。CDP の `Browser.grantPermissions`(`clipboardReadWrite`・`clipboardSanitizedWrite`)で許可して開く。許可を `denied` にした版も開き、`deniedHandled` を測る。stdout に JSON を 1 行。項目:
+3. 測定ツール `tools/clipboard/measure.mjs`(新規)。CDP の `Browser.grantPermissions`(`clipboardReadWrite`・`clipboardSanitizedWrite`)で許可して開く。許可を `denied` にした版も開き、`deniedHandled` を測る。stdout に JSON を 1 行。項目:
    - `error`: null、または失敗の理由。
    - `copied`: 'Copy' の後に、ページの `navigator.clipboard.readText()` が値を返した。
    - `match`: その値が、エンジンが `SetClipboardData` に渡した文字列と完全に一致する。

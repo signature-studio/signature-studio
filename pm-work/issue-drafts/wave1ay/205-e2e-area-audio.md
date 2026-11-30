@@ -22,8 +22,8 @@ project: signature-studio/3
 ## 背景
 
 - #{{199}}(E0)が作る物: `defineScenario`・`run.mjs --area`・`--list`・`--shard`・`--budget`・見本 3 本(`tools/e2e/scenarios/audio/`)・`lib/common.mjs` の `audioProbe`。E0 が閉じてから始める。
-- 音の中身を見る道具は、既に在る(`tools/p3-audio-probe/`: `measure.mjs`・`measure-live.mjs`・`gap-report.mjs`・`burst-report.mjs`・`trace-stats.mjs`・`waveform.mjs`・`profile-names.mjs`)。E2E の中では、これを重複させず、`audioProbe` から使う。
-- 音が出る入力は、#{{158}}(#1401)が決める demo を使う(インストーラの素材だけで、非無音の量子が 0 でない物)。Default のプロジェクトにステップを入れて Play する経路も使える(#1401 の結果による)。
+- 音の中身を見るツールは、既に在る(`tools/p3-audio-probe/`: `measure.mjs`・`measure-live.mjs`・`gap-report.mjs`・`burst-report.mjs`・`trace-stats.mjs`・`waveform.mjs`・`profile-names.mjs`)。E2E の中では、これを重複させず、`audioProbe` から使う。
+- 音が出る入力は、#{{158}}(#1401)が決める demo を使う(インストーラの素材だけで、非無音のクォンタムが 0 でない物)。Default のプロジェクトにステップを入れて Play する経路も使える(#1401 の結果による)。
 - 途切れ(underrun)は、Song Mode で音が途切れない(P3)の条件。E2E の中では、再生中と、マウスの移動 1000 Hz の下で、途切れ 0 を確かめる。
 
 ## 読む物
@@ -39,7 +39,7 @@ project: signature-studio/3
 1. **機能の表** `tools/e2e/features/audio.tsv`(手で書く。見出し行は E0 が作る)。機能ごとに 1 行。列は `id`・`kind`・`name`・`expected`・`how`(判定の値の名前)。
 2. **シナリオ**(`tools/e2e/scenarios/audio/`。1 本 1 ファイル)。次の全てを、機能ごとに 1 本以上。
    - 再生の操作: Play・Stop・Pause・Record・Loop・Metronome(オンとオフ)・Tempo の変更(値が変わり、再生の速さが変わる)・Pattern モードと Song モード・拍子の変更・カウントイン(録音の前の拍)。
-   - 音が出る入力(demo か Default のステップ。#1401 の結果による)で Play: 非無音の量子が 0 より大きい(`nonSilentQuanta` > 0)。
+   - 音が出る入力(demo か Default のステップ。#1401 の結果による)で Play: 非無音のクォンタムが 0 より大きい(`nonSilentQuanta` > 0)。
    - 途切れ 0: アイドル・再生中・マウス移動 1000 Hz の下の、それぞれで、途切れ(underrun)が 0。
    - PCM の反復: 同じ音の繰り返し(`pcmRepeat8192` などの項目)が、期待する範囲にある。
    - 出力の遅延: 入力から音までの遅延が、報告の基準の範囲に在る(基準の値は、初回の実測で決めて報告に書く)。
@@ -47,7 +47,7 @@ project: signature-studio/3
    - ミュートとソロ(Channel Rack・Mixer): ミュートで音が 0 になる。ソロで、他のチャンネルの音が消える。
    - Mixer のルーティング: 出力先を変えた時に、音の経路が変わる(音の量の変化で確かめる)。
    - レンダリング(Export の wav): 出力が非無音で、長さが再生の長さと合う。
-   - サンプルレート: 設定の値と、出力の値が一致する(窓の表の値とメモリの文字列で読む)。
+   - サンプルレート: 設定の値と、出力の値が一致する(ウィンドウ一覧の値とメモリの文字列で読む)。
 3. **判定**: 各シナリオは `ok` と、測った値(`results`: `nonSilentQuanta`・途切れの数・`pcmRepeat8192`・振幅・遅延)を返す。`notes` に、判定の根拠を 1 行で書く。音が「鳴った」だけで終わらない。操作の前後で値が変わったことを確かめる。
 4. **表示**: 音の測定は、DPR によらないので、既定は `['4k-dpr1']` だけにしてよい(理由を `notes` に書く)。マウスの移動 1000 Hz の物だけ、乱数の DPR を足す(入力の座標を DPR で換算する)。
 
@@ -77,7 +77,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 領域の作業で作るファイルは、`tools/e2e/scenarios/audio/`・`tools/e2e/features/audio.tsv`・`tools/e2e/lib/audio.mjs`(必要な時だけ)に限る。`tools/p3-audio-probe/` は読むだけ(変えない)。
 - Python を使わない。OCR を使わない。
 - ベンダー名・Cloudflare の識別子(アカウント・バケット・ホスト名・アクセス制御の値)を、ファイルに書かない。
-- 期待値に、実行時の値(DPR・DPI・窓の位置)を定数で書かない。音の基準は、実測で決めて、決め方を報告に書く。
+- 期待値に、実行時の値(DPR・DPI・ウィンドウの位置)を定数で書かない。音の基準は、実測で決めて、決め方を報告に書く。
 - sleep・timeout のコマンド・nohup・末尾の `&` は使わない。待つ時は条件で待つ。一時ファイルは `.tmp-*` に置き、終わったら消す。
 - 製品の作業は Actions で行う。この機械で製品のビルドや測定をしない。GitHub に、Issue・ラベル・コメントを書かない。
 

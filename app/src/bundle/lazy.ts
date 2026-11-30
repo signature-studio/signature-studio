@@ -9,19 +9,31 @@ import type { LazyFileFeed } from '../engine/lazy-file.ts';
 export interface LazyDownload { ref: LazyRef; feed: LazyFileFeed }
 export interface LazyResult { name: string; ok: boolean; /** the LoadError's text, or the reason; null when ok */ message: string | null }
 
-export async function downloadLazy(items: readonly LazyDownload[], opts: LoadOptions, onResult?: (r: LazyResult) => void): Promise<LazyResult[]> {
+export async function downloadOneLazy(item: LazyDownload, opts: LoadOptions, onResult?: (r: LazyResult) => void): Promise<LazyResult> {
+  const { ref, feed } = item;
+  let r: LazyResult;
+  try {
+    feed.deliver(await fetchAsset(ref, ref.path, opts));   // the label is the path (the names of the Data files repeat, Issue #1478)
+    r = { name: ref.name, ok: true, message: null };
+  } catch (e) {
+    feed.fail();
+    r = { name: ref.name, ok: false, message: e instanceof LoadError ? e.describe().what : String((e as Error)?.message ?? e) };
+  }
+  onResult?.(r);
+  return r;
+}
+
+export async function downloadLazy(items: readonly LazyDownload[], opts: LoadOptions, onResult?: (r: LazyResult) => void, existing?: Map<string, Promise<LazyResult>>): Promise<LazyResult[]> {
   const out: LazyResult[] = [];
-  for (const { ref, feed } of items) {
-    let r: LazyResult;
-    try {
-      feed.deliver(await fetchAsset(ref, ref.path, opts));   // the label is the path (the names of the Data files repeat, Issue #1478)
-      r = { name: ref.name, ok: true, message: null };
-    } catch (e) {
-      feed.fail();
-      r = { name: ref.name, ok: false, message: e instanceof LoadError ? e.describe().what : String((e as Error)?.message ?? e) };
+  for (const item of items) {
+    const prev = existing?.get(item.ref.path);
+    if (prev) {
+      out.push(await prev);
+      continue;
     }
-    out.push(r);
-    onResult?.(r);
+    const p = downloadOneLazy(item, opts, onResult);
+    existing?.set(item.ref.path, p);
+    out.push(await p);
   }
   return out;
 }

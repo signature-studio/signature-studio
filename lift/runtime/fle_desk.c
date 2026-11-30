@@ -28,6 +28,7 @@
 /* weak: a unit-test link of this file with a stub window table that has no frame margins and no window regions still links (decision 0244) */
 int fle_win_frame_margins(uint64_t hwnd, int32_t m[4]) __attribute__((weak));
 int fle_win_window_region_box(uint64_t hwnd, int32_t *l, int32_t *t, int32_t *r, int32_t *b) __attribute__((weak));
+int fle_win_has_unc_paint(void) __attribute__((weak));
 
 /* the size of the virtual screen as fle_desk_scene took it (fle_screen.h, decision 0212: a value of the run, and it can change while the engine runs); the origin of the screen is (FLE_MONITOR_LEFT, FLE_MONITOR_TOP).
  * The picture (fle_desk_compose) has the size it was allocated with, PW_ x PH_: the scene may take a new size before a compose follows (Issue #1541), and the picture must not be written with the scene's size. */
@@ -639,33 +640,62 @@ static int sh_get(const dwin *c, uint32_t **out)
     sh_lid[n_sh] = c->lid;
     sh_w[n_sh] = c->w;
     sh_h[n_sh] = c->h;
-    for (y = 0; y < c->h; y++) memcpy(sh_px[n_sh] + (size_t)y * c->w, c->surf->bits + (size_t)y * c->surf->stride, (size_t)c->w * 4u);
+    if (c->surf->stride == (size_t)c->w * 4u) {
+        memcpy(sh_px[n_sh], c->surf->bits, (size_t)c->w * c->h * 4u);
+    } else {
+        for (y = 0; y < c->h; y++) memcpy(sh_px[n_sh] + (size_t)y * c->w, c->surf->bits + (size_t)y * c->surf->stride, (size_t)c->w * 4u);
+    }
     *out = sh_px[n_sh];
     n_sh++;
     return 1;
 }
-/* compares a written rectangle of the surface with the shadow, brings the shadow up to date and returns the bounding rectangle of the pixels that differ (empty: none) */
-static int sh_trim(const dwin *c, uint32_t *sh, fle_desk_rect *r)
+/* compares a written rectangle of the surface with the shadow, brings the shadow up to date, and splits vertically across >= 24 unchanged rows when update slots allow (avoids uploading huge unchanged bands between topbar and mixer meters) */
+#define SH_BAND_SPLIT_GAP 24
+static unsigned sh_trim_bands(const dwin *c, uint32_t *sh, const fle_desk_rect *r, fle_desk_rect *out, unsigned max_out)
 {
+    unsigned n = 0;
+    int active = 0, gap = 0;
     int32_t cx0 = r->x1, cy0 = r->y1, cx1 = r->x0, cy1 = r->y0;
 
+    if (max_out == 0) max_out = 1u;
     for (int32_t y = r->y0; y < r->y1; y++) {
         const uint32_t *s = (const uint32_t *)(const void *)(c->surf->bits + (size_t)y * c->surf->stride);
         uint32_t *d = sh + (size_t)y * c->w;
         int32_t a = r->x0, b = r->x1;
 
-        if (!trim_row(d, s, &a, &b)) continue;
-        if (a < cx0) cx0 = a;
-        if (b > cx1) cx1 = b;
-        if (y < cy0) cy0 = y;
-        cy1 = y + 1;
+        if (!trim_row(d, s, &a, &b)) {
+            if (active) gap++;
+            continue;
+        }
+        if (active && gap >= SH_BAND_SPLIT_GAP && n + 1u < max_out) {
+            out[n].x0 = cx0;
+            out[n].y0 = cy0;
+            out[n].x1 = cx1;
+            out[n].y1 = cy1;
+            n++;
+            active = 0;
+        }
+        if (!active) {
+            cx0 = a;
+            cx1 = b;
+            cy0 = y;
+            cy1 = y + 1;
+            active = 1;
+        } else {
+            if (a < cx0) cx0 = a;
+            if (b > cx1) cx1 = b;
+            cy1 = y + 1;
+        }
+        gap = 0;
     }
-    if (cx0 >= cx1) return 0;
-    r->x0 = cx0;
-    r->x1 = cx1;
-    r->y0 = cy0;
-    r->y1 = cy1;
-    return 1;
+    if (active) {
+        out[n].x0 = cx0;
+        out[n].y0 = cy0;
+        out[n].x1 = cx1;
+        out[n].y1 = cy1;
+        n++;
+    }
+    return n;
 }
 
 static void scene_rect_add(fle_desk_rect *list, unsigned *n, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
@@ -757,7 +787,9 @@ int fle_desk_is_scene_mode(void) { return scene_on; }
 
 EMSCRIPTEN_KEEPALIVE int fle_desk_scene_dirty(void)
 {
-    return n_su != 0 || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h();
+    if (!(n_su != 0 || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
+    if (fle_win_has_unc_paint && fle_win_has_unc_paint()) return 2;
+    return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
@@ -853,24 +885,33 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
 
                     for (unsigned k = 0; k < e->n; k++) {
                         fle_desk_rect r = e->r[k];
+                        fle_desk_rect bands[8];
+                        unsigned rem_slots = (max_for_this > (nu - first_u)) ? (max_for_this - (nu - first_u)) : 1u;
+                        unsigned nb;
 
                         if (r.x1 > (int32_t)c->w) r.x1 = (int32_t)c->w;
                         if (r.y1 > (int32_t)c->h) r.y1 = (int32_t)c->h;
-                        if (r.x0 >= r.x1 || r.y0 >= r.y1 || !sh_trim(c, sh, &r)) continue;
-                        if (nu - first_u < max_for_this && nu < FLE_SCENE_MAX_UPDATES) {
-                            sc.upd[nu].lid = c->lid;
-                            sc.upd[nu].x0 = r.x0;
-                            sc.upd[nu].y0 = r.y0;
-                            sc.upd[nu].x1 = r.x1;
-                            sc.upd[nu].y1 = r.y1;
-                            nu++;
-                        } else if (nu > first_u) {
-                            fle_scene_upd *pu = &sc.upd[nu - 1u];
+                        if (r.x0 >= r.x1 || r.y0 >= r.y1) continue;
+                        if (rem_slots > 8u) rem_slots = 8u;
+                        nb = sh_trim_bands(c, sh, &r, bands, rem_slots);
+                        for (unsigned bi = 0; bi < nb; bi++) {
+                            fle_desk_rect br = bands[bi];
 
-                            if (r.x0 < pu->x0) pu->x0 = r.x0;
-                            if (r.y0 < pu->y0) pu->y0 = r.y0;
-                            if (r.x1 > pu->x1) pu->x1 = r.x1;
-                            if (r.y1 > pu->y1) pu->y1 = r.y1;
+                            if (nu - first_u < max_for_this && nu < FLE_SCENE_MAX_UPDATES) {
+                                sc.upd[nu].lid = c->lid;
+                                sc.upd[nu].x0 = br.x0;
+                                sc.upd[nu].y0 = br.y0;
+                                sc.upd[nu].x1 = br.x1;
+                                sc.upd[nu].y1 = br.y1;
+                                nu++;
+                            } else if (nu > first_u) {
+                                fle_scene_upd *pu = &sc.upd[nu - 1u];
+
+                                if (br.x0 < pu->x0) pu->x0 = br.x0;
+                                if (br.y0 < pu->y0) pu->y0 = br.y0;
+                                if (br.x1 > pu->x1) pu->x1 = br.x1;
+                                if (br.y1 > pu->y1) pu->y1 = br.y1;
+                            }
                         }
                     }
                     break;

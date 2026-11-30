@@ -1,5 +1,5 @@
-# FruityLoopsMainForm(FLEngine_x64.dll のファイル内 20671368)の DFM の、MainMenu の File の列(9〜58 行)。読みの道具: pm-work/findings/manage-files-1521-dfm-read.py。
-# 書式: 名前: クラス [Caption・Action・OnClick の値]。ident は、所有者の公開メソッドの名前(VCL が番地に結ぶ)。Visible=False は、DFM の値(実行時の表示は未確認)。
+# FruityLoopsMainForm(FLEngine_x64.dll のファイル内 20671368)の DFM の、MainMenu の File の列(9〜58 行)。読みのツール: pm-work/findings/manage-files-1521-dfm-read.py。
+# 書式: 名前: クラス [Caption・Action・OnClick の値]。ident は、所有者の公開メソッドの名前(VCL がアドレスに結ぶ)。Visible=False は、DFM の値(実行時の表示は未確認)。
     FileMenu: TQuickMenuItem  [Caption='&File', OnClick=('ident', 'FileMenuClick')]
       NewMenu: TQuickMenuItem  [Action=('ident', 'ShortcutsModule.FileNewAction')]
       TemplatesMenu: TQuickMenuItem  [Caption='New from &template', OnClick=('ident', 'TemplatesMenuClick')]

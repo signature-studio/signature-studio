@@ -25,23 +25,23 @@ project: signature-studio/3
 
 ## 背景
 
-- 今の検査は、自前の CDP の道具(`tools/smoke/welcome-flow.mjs`・`tools/clipboard/measure.mjs` など)で、起動と個々の操作を測っている。ユーザーの操作の網羅、権限、表示が消えるか、4K、120 Hz は、どれも検査していない。そのため、依頼者が実機で見つけた不具合(例: ノブの右クリックで出る権限の表示が消えない。#{{163}})を、今の検査は捕まえられなかった。
+- 今の検査は、自前の CDP のツール(`tools/smoke/welcome-flow.mjs`・`tools/clipboard/measure.mjs` など)で、起動と個々の操作を測っている。ユーザーの操作の網羅、権限、表示が消えるか、4K、120 Hz は、どれも検査していない。そのため、依頼者が実機で見つけた不具合(例: ノブの右クリックで出る権限の表示が消えない。#{{163}})を、今の検査は捕まえられなかった。
 - 本番のサイトは、アクセス制御の裏にあり、作業者の run からは入れない。そこで、本番と同じ配信を、作業者の run の中で立てる。本番の認証の設定の値は、リポジトリに書かない。
 - 作業者の run は GitHub Actions の Linux の runner。GPU は無い。4K・120 Hz の画面は、仮想ディスプレイとブラウザのフレームの制御で模す。模せない時は、模せなかったことを数で出す(`achievedFps`)。隠さない。
-- 道具は Node.js と Playwright で書く。Python は使わない。
-- 既存の部品: `tools/boot-check/boot-bundle.mjs`・`tools/boot-check/cdp.mjs`・`tools/boot-check/stage-assets.mjs`(起動と CDP)、`window.__app.deskDumpBase64(peek)`(FL の窓の表と画素。窓の座標の取得に使う)、`app/src/perf/beacon.ts`(実機のビーコンの項目)。
+- ツールは Node.js と Playwright で書く。Python は使わない。
+- 既存の部品: `tools/boot-check/boot-bundle.mjs`・`tools/boot-check/cdp.mjs`・`tools/boot-check/stage-assets.mjs`(起動と CDP)、`window.__app.deskDumpBase64(peek)`(FL のウィンドウ一覧と画素。ウィンドウの座標の取得に使う)、`app/src/perf/beacon.ts`(実機のビーコンの項目)。
 
 ## 読む物
 
 - `app/worker/index.ts`(Worker の応答・`baseHeaders`・`/assets/*` の配信・`run_worker_first`)・`app/worker/access.ts`(アクセス制御の検証と、テスト用の設定の入口 `ACCESS_CERTS_URL`)・`app/shared/headers.ts`(`ISOLATION_HEADERS`・`PRIVACY_HEADERS`・`CSP`・`cacheControlFor`・`mimeFor`)・`app/wrangler.jsonc`(変数の名前。値は書かない)
 - `.github/workflows/deploy.yml`(本番の配信。bundle と assets を置く手順)
 - `tools/boot-check/boot-bundle.mjs`・`tools/boot-check/cdp.mjs`・`tools/boot-check/stage-assets.mjs`
-- `tools/smoke/welcome-flow.mjs`(起動と Welcome の閉じ方)・`tools/feat-c6-popup-menus/measure.mjs`(窓の表と、メニューの文字列の選び方)・`tools/clipboard/measure.mjs`(権限の設定の仕方)
+- `tools/smoke/welcome-flow.mjs`(起動と Welcome の閉じ方)・`tools/feat-c6-popup-menus/measure.mjs`(ウィンドウ一覧と、メニューの文字列の選び方)・`tools/clipboard/measure.mjs`(権限の設定の仕方)
 - `app/src/main.ts`(`window.__app` の API の全体)・`app/src/perf/beacon.ts`(既存の計測の項目)
 
 ## やること
 
-1. 道具の場所: `tools/e2e/`(新規)。`package.json`(Playwright の版を固定)と `package-lock.json`(commit する)・`run.sh`(入口)・`lib/`(操作の部品と検出)・`scenarios/`(シナリオ)・`serve/`(配信)。
+1. ツールの場所: `tools/e2e/`(新規)。`package.json`(Playwright の版を固定)と `package-lock.json`(commit する)・`run.sh`(入口)・`lib/`(操作の部品と検出)・`scenarios/`(シナリオ)・`serve/`(配信)。
    - 取得: `(cd tools/e2e && npm ci && npx playwright install chromium)`。依存の取得(`--with-deps`)は root が要るので、`sudo -n true` で使えるかを確かめ、使えなければ、ブラウザの取得だけにする。取得は、一時の失敗に強くする(再試行)。
    - 取得が runner で動かない時は、エラーの全文を報告に書く(この Issue はそこで止まる)。
 
@@ -57,7 +57,7 @@ project: signature-studio/3
    - 測る値: `achievedFps`(シナリオの実行中の、rAF の 1 秒あたりの回数の平均。5 秒以上の標本)。120 Hz に届かなければ、届いた値をそのまま出す。`refreshHzTarget` は 120 と出す。FL が見るリフレッシュレート(`EnumDisplaySettings`)を、この実測の間隔に結ぶのは #1402 の仕事で、この Issue では測るだけにする。
 
 4. 本番と同じ配信。
-   - (a) 本番の Worker(`app/worker/index.ts`)を `wrangler dev --local` で立てる。`/assets/*` の中身は、ローカルの R2 に、同じキーで入れる。アクセス制御の検証は、テストの道具の中で、テスト用のチーム名・AUD・署名の鍵を作り、鍵の配布(`ACCESS_CERTS_URL` が指す、ローカルの JWKS)と、テスト用の JWT の署名で通す。製品の設定の値は書き換えない。wrangler の変数の指定は、テストの道具の起動の引数に限る。
+   - (a) 本番の Worker(`app/worker/index.ts`)を `wrangler dev --local` で立てる。`/assets/*` の中身は、ローカルの R2 に、同じキーで入れる。アクセス制御の検証は、テストのツールの中で、テスト用のチーム名・AUD・署名のキーを作り、キーの配布(`ACCESS_CERTS_URL` が指す、ローカルの JWKS)と、テスト用の JWT の署名で通す。製品の設定の値は書き換えない。wrangler の変数の指定は、テストのツールの起動の引数に限る。
    - (b) (a) が立たない時は、同じ Worker のコード(`app/worker/index.ts` の応答)を、ローカルの HTTP サーバーから呼んで返す。
    - どちらを選んだかを報告に書く(JSON の `delivery` に `a` か `b` を出す)。
    - `servedHeadersMatch`: 配信の応答のヘッダーが、`app/shared/headers.ts` の `ISOLATION_HEADERS`・`PRIVACY_HEADERS`・`CSP` の値と全て一致する。`/assets/*` の `Content-Encoding` と `Cache-Control` が、`cacheControlFor` と `app/worker/index.ts` の規則と一致する。
@@ -66,7 +66,7 @@ project: signature-studio/3
    - `click`・`rightClick`・`dblclick`・`key`(Ctrl+V など)・`drag`・`wheel`。
    - `menuPath(['File','Open'])`: メニューの文字列の階層で項目を選ぶ(`tools/feat-c6-popup-menus/` の手順を再利用)。
    - `grantPermissions`・`denyPermissions`・`resetPermissions`・`setClipboard`・`readClipboard`(CDP の `Browser.*`)。
-   - 座標は固定にしない。FL の画面の座標は、`window.__app.deskDumpBase64(true)` の窓の表と画素から取る。
+   - 座標は固定にしない。FL の画面の座標は、`window.__app.deskDumpBase64(true)` のウィンドウ一覧と画素から取る。
 
 6. 検出(各シナリオで全て数える)。
    - ページの `pageerror`・console の `error`・`requestfailed`・HTTP の 4xx と 5xx。
@@ -76,7 +76,7 @@ project: signature-studio/3
 
 7. 最小のシナリオ(`tools/e2e/scenarios/smoke/`)。各シナリオは、`name`・`ok`・`expectFail`(印。無ければ null)と、検出の数を返す。
    - (a) `start-welcome-default`: 起動して、確認ダイアログを「No thanks」で閉じ、Welcome の Default を開く。エンジンが engine-idle になり、プロジェクトが開く。
-   - (b) `knob-right-click-permissions`: Channel Rack の Volume のノブを右クリックする。権限の 3 通り(`prompt`・`denied`・`granted`)で試す。FL の文脈メニューが出る。右クリックの後、`navigator.clipboard.readText`・`read` の呼び出しは 0 回。表示(`role="status"` の要素)は可視にならない。この 1 本は `expectFail: '#{{163}}'`(表示が消えない不具合の検出。#{{163}} が直るまで失敗する。直ったら印を外す)。
+   - (b) `knob-right-click-permissions`: Channel Rack の Volume のノブを右クリックする。権限の 3 通り(`prompt`・`denied`・`granted`)で試す。FL のコンテキストメニューが出る。右クリックの後、`navigator.clipboard.readText`・`read` の呼び出しは 0 回。表示(`role="status"` の要素)は可視にならない。この 1 本は `expectFail: '#{{163}}'`(表示が消えない不具合の検出。#{{163}} が直るまで失敗する。直ったらマークを外す)。
    - (c) `file-open-demo`: File > Open の経路で、インストーラの評価用の demo(曲)を 1 つ開く。エンジンが止まらず、プロジェクトが開く。
 
 8. 出力。stdout に、表示ごとに 1 行の JSON(表示の数 4 行)。形は次の通り。
@@ -93,8 +93,8 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 判定の基準:
 - `run.sh` の終了コードが 0。JSON の行が 4 件(`4k-dpr1`・`4k-dpr2`・`4k-random` の 2 行)。
-- 各行で、`display` の幅と高さが 3840 と 2160、`refreshHzTarget` が 120、`achievedFps` が数。`servedHeadersMatch` が真。シナリオが 3 本。
-- 印(`expectFail`)の無いシナリオは全て `ok` が真で、`pageErrors`・`consoleErrors`・`stuckToasts`・`failedRequests` が 0。印の付いたシナリオ(b)は、結果を報告に書く(失敗は、検出が働いたことの証拠になる)。
+- 各行で、`display` の幅と高さが 3840 と 2160、`refreshHzTarget` が 120、`achievedFps` が数。`servedHeadersMatch` が true。シナリオが 3 本。
+- 印(`expectFail`)の無いシナリオは全て `ok` が trueで、`pageErrors`・`consoleErrors`・`stuckToasts`・`failedRequests` が 0。マーク付きのシナリオ(b)は、結果を報告に書く(失敗は、検出が働いたことの証拠になる)。
 - 取得(`npm ci`・`npx playwright install chromium`)が通る。
 
 ## 報告の規則
@@ -107,8 +107,8 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 制約
 
-- 製品(`app/`・`lift/`)は、この Issue では変えない(読むだけ)。必要な窓の表・計測が既存の API に無い時は、報告に書いて止める。
-- 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。テストのための分岐を製品に入れない。配信のテストの設定は、テストの道具の中で完結させる。
+- 製品(`app/`・`lift/`)は、この Issue では変えない(読むだけ)。必要なウィンドウ一覧・計測が既存の API に無い時は、報告に書いて止める。
+- 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。テストのための分岐を製品に入れない。配信のテストの設定は、テストのツールの中で完結させる。
 - `.github/` は変えない。
 - ベンダー名、Cloudflare の識別子(アカウント・バケット・ホスト名・アクセス制御のチーム名と AUD の値)を、ファイルに書かない。
 - Python を使わない。OCR を使わない。
@@ -128,4 +128,4 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - blocked_by: なし。
 - #{{165}}(シナリオ集)は、この Issue が通った後に、この基盤の上にシナリオを足す。
 - #{{163}}(クリップボードの問い合わせ)は並行で入る。(b) の印は、#{{163}} が直ったら外す。
-- #1377(親)の実機のビーコンとは、別の道具(ビーコンを読まない。ブラウザを動かして検査する)。
+- #1377(親)の実機のビーコンとは、別のツール(ビーコンを読まない。ブラウザを動かして検査する)。

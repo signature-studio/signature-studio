@@ -26,13 +26,6 @@ __attribute__((used, noinline)) uint64_t fle_hyb_gs_ld8(uint64_t off) { return f
 #include <stdio.h>
 #include <stdlib.h>
 
-/* Issue #1386: a path that the compiled code does not take (its `unreachable`) names its site before the trap of the wasm: kind 1 a VEX path, 2 a count above the width of
- * the operand, 3 the trap of a block, 4 the dispatch of a block, 5 a switch without its case (va: the instruction or the block), 6 the trap block of the function (a failed check:
- * va 0). The trap follows the call, so the run stops here as before. */
-__attribute__((used, noinline)) void fle_hyb_unreachable(uint32_t kind, uint64_t fva, uint64_t va) {
-    fprintf(stderr, "fle: unreachable %u in f_%llx at %llx\n", (unsigned)kind, (unsigned long long)fva, (unsigned long long)va);
-}
-
 fle_xmm fle_hyb_buf[4];
 /* crossings between the compiled code and the C path: [0] compiled -> C function, [1] compiled -> C runtime (imports, dispatch), [2] C -> compiled function */
 unsigned long long fle_hyb_cnt[4];

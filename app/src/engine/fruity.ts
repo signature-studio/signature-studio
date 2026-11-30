@@ -16,7 +16,6 @@ import type { DeskApi } from './desk.ts';
 import { HostFiles, type HostFileStats, type HostPack, installHostFiles, SUPPORTED_EMSCRIPTEN, unsupportedImports } from './hostfiles.ts';
 import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
-import { StartupImportCounts } from './startup-imports.ts';
 import { installXmod, XmodLoader } from './xmod.ts';
 
 /** the engine-side Module object (what the glue is given); the glue adds FS, ENV and the idle functions to it */
@@ -38,8 +37,6 @@ export interface FruityModuleOpts {
   /** decision 0280 (lift/harness/web/fruity/fle_idle_lib.js): the scheduler reads the page's input ring itself; the Worker stages the records into `ptr` (8 words each, at most `max`) and returns the count; fleInputDone(ptr, n) is told what the runtime did with them */
   fleInputPoll?: (ptr: number, max: number) => number;
   fleInputDone?: (ptr: number, n: number) => void;
-  /** Issue #1578 (lift/harness/web/fruity/fle_idle_lib.js): a slice end of the engine inside a callback offers the desk's compose; nothing is read from the ring */
-  fleDeskPoll?: () => void;
   /** Issue #1383 (lift/harness/web/fruity/fle_idle_lib.js): the saved records of the registry's HKCU tree, replayed before the guest runs; and the change of one record, which the page keeps */
   fleRegSaved?: () => Uint8Array | null;
   fleRegPut?: (record: Uint8Array) => void;
@@ -84,8 +81,6 @@ export interface FruityHost {
   /** decision 0280: see FruityModuleOpts.fleInputPoll / fleInputDone; absent = the input is taken at the idle only */
   inputPoll?(ptr: number, max: number): number;
   inputDone?(ptr: number, n: number): void;
-  /** Issue #1578: a slice end of the engine inside a callback offers the desk's compose (see FruityModuleOpts.fleDeskPoll) */
-  deskPoll?(): void;
   /** Issue #1383: the page's keeping of the registry's HKCU tree (regstore.ts): the saved records (null: none), and the change of one record; absent = nothing is kept */
   regSaved?(): Uint8Array | null;
   regPut?(record: Uint8Array): void;
@@ -135,7 +130,6 @@ export class FruityEngine {
     const root = this.options.root;
     const hostFiles = new HostFiles(() => this.memory);
     this.hostFiles = hostFiles;
-    const importCounts = new StartupImportCounts();
     // Issue #1342: the separate wasm modules of the real modules (xmod.ts); the engine reaches it through fleXmodLoad and the imports of its f_<va> functions
     const xmod = new XmodLoader(root, assets.lazy ?? [], () => (this.instance?.exports ?? null) as Record<string, unknown> | null, () => this.memory);
     const opts: FruityModuleOpts = {
@@ -148,11 +142,10 @@ export class FruityEngine {
       onAbort: (what) => host.log('error', `the engine aborted: ${String(what)}`),
       onRuntimeInitialized: () => host.mark('main_start'),
       fleProgress: (n) => host.progress?.(n),
-      fleIdle: (n, now, next) => { this.idleSince = performance.now(); if (n === 1) { host.mark('idle', { n, now, next, hostFiles: { ...hostFiles.stats }, imports: importCounts.finish() }); hostFiles.release(); host.mark('host_files_released', { ...hostFiles.stats }); } host.idle(n, now, next); },
+      fleIdle: (n, now, next) => { this.idleSince = performance.now(); if (n === 1) { host.mark('idle', { n, now, next, hostFiles: { ...hostFiles.stats } }); hostFiles.release(); host.mark('host_files_released', { ...hostFiles.stats }); } host.idle(n, now, next); },
       fleThreadFailed: (idx, _e, msg) => host.stderr(`[js] ${msg} (guest thread ${idx})`),
       fleXmodLoad: (ptr: number) => xmod.loadAt(ptr),
       ...(host.inputPoll ? { fleInputPoll: (ptr: number, max: number) => host.inputPoll?.(ptr, max) ?? 0, fleInputDone: (ptr: number, n: number) => host.inputDone?.(ptr, n) } : {}),
-      ...(host.deskPoll ? { fleDeskPoll: () => host.deskPoll?.() } : {}),
       ...(host.regSaved ? { fleRegSaved: () => host.regSaved?.() ?? null } : {}),
       ...(host.regPut ? { fleRegPut: (record: Uint8Array) => host.regPut?.(record) } : {}),
       ...(host.fileDlg ? { fleFileDlg: (id: number, request: unknown) => host.fileDlg?.(id, request), fleFileDlgProgress: (id: number, done: number, total: number) => host.fileDlgProgress?.(id, done, total) } : {}),
@@ -174,7 +167,6 @@ export class FruityEngine {
       instantiateWasm: (imports, done) => {
         void (async () => {
           installHostFiles(imports, hostFiles);
-          importCounts.wrap(imports);   // the start-up's calls of the host imports are counted (startup-imports.ts); the forwarders below are not
           // Issue #1342: a real module's code may be a separate wasm module (xmod.ts): the engine's f_<va> imports for it are supplied here
           installXmod(imports, assets.module, xmod);
           const instance = await WebAssembly.instantiate(assets.module, imports);
@@ -183,7 +175,6 @@ export class FruityEngine {
           if (!(mem instanceof WebAssembly.Memory)) throw new Error('the engine wasm exports no memory');
           this.instance = instance;
           this.memory = mem;
-          importCounts.reset();
           host.mark('wasm_instantiated', { memoryBytes: mem.buffer.byteLength });
           done(instance, assets.module);
         })().catch((e: unknown) => this.fail(e));
@@ -324,7 +315,7 @@ export class FruityEngine {
   pollSaved(): { guestPath: string; size: number; data: Uint8Array } | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (!ex || typeof ex.fle_filedlg_saved_poll !== 'function' || !this.memory) return null;
-    const ptr = (ex.fle_filedlg_saved_poll as () => number)();
+    const ptr = (ex.fle_filedlg_saved_poll as () => number)() >>> 0;
     if (ptr === 0) return null;
     const heap = new Uint8Array(this.memory.buffer);
     let end = ptr;
@@ -350,14 +341,14 @@ export class FruityEngine {
     const mem = this.memory;
     const decoder = new TextDecoder('latin1');
     return {
-      compose: () => compose(),
+      compose: () => compose() >>> 0,
       resync: () => resync(),
-      ...(scene && sceneMode ? { scene: () => scene(), sceneMode: (on: number) => sceneMode(on) } : {}),
+      ...(scene && sceneMode ? { scene: () => scene() >>> 0, sceneMode: (on: number) => sceneMode(on) } : {}),
       ...(sceneDirty ? { sceneDirty: () => sceneDirty() } : {}),
-      ...(front ? { front: () => front() } : {}),
+      ...(front ? { front: () => front() >>> 0 } : {}),
       describe: () => {
         if (!describe) return '';
-        const p = describe(), heap = new Uint8Array(mem.buffer);
+        const p = describe() >>> 0, heap = new Uint8Array(mem.buffer);
         let e = p;
         while (heap[e] !== 0) e++;
         return decoder.decode(unshared(heap.subarray(p, e)));
@@ -371,7 +362,7 @@ export class FruityEngine {
   readAppView(sinceSeq?: number): AppView | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (!ex || typeof ex.fle_av_poll !== 'function' || !this.memory) return null;
-    const ptr = (ex.fle_av_poll as () => number)();
+    const ptr = (ex.fle_av_poll as () => number)() >>> 0;
     return readAppView(this.memory.buffer, ptr, sinceSeq);
   }
 
@@ -379,7 +370,7 @@ export class FruityEngine {
   cursorPicture(handle: number): CursorPictureRead | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (!ex || typeof ex.fle_cursor_picture_poll !== 'function' || !this.memory) return null;
-    const ptr = (ex.fle_cursor_picture_poll as (h: number) => number)(handle >>> 0);
+    const ptr = (ex.fle_cursor_picture_poll as (h: number) => number)(handle >>> 0) >>> 0;
     return readCursorPicture(this.memory.buffer, ptr, handle);
   }
 

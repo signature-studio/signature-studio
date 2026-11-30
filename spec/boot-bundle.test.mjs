@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// spec/boot-bundle.test.mjs : tools/boot-check/boot-bundle.mjs の起動の合成を、合成の結果と偽の起動で確かめる。1 回目は冷たい起動(coldMs)、続く 3 回は温かい起動。elapsedMs は温かい 3 回の中央値(その run の他の項目も、その run の値)、samples は温かい 3 回の elapsedMs を測った順に出す。error は 1 回目の停止、次に温かい 3 回のどれかの停止(1 回でも error・idle でない・STAND-IN なら、その error)。1 回目が 60,000 ms を超えたら「cold boot too slow」。使い方の誤りは終了コード 2。
-// 実際の Chrome は使わない(bootSeries に偽の起動を渡す)。終了コード 0 = 全部通った。
+// spec/boot-bundle.test.mjs : tools/boot-check/boot-bundle.mjs の起動の合成を、合成の結果とダミーの起動で確かめる。1 回目はコールド起動(coldMs)、続く 3 回はウォーム起動。elapsedMs は温かい 3 回の中央値(その run の他の項目も、その run の値)、samples は温かい 3 回の elapsedMs を測った順に出す。error は 1 回目の停止、次に温かい 3 回のどれかの停止(1 回でも error・idle でない・STAND-IN なら、その error)。1 回目が 60,000 ms を超えたら「cold boot too slow」。使い方の誤りは終了コード 2。
+// 実際の Chrome は使わない(bootSeries にダミーの起動を渡す)。終了コード 0 = 全部通った。
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';

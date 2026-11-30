@@ -60,37 +60,36 @@ void fle_imp_GetUserDefaultLangID(void)
     R[0] = FLE_EMULATED_LCID & 0xFFFFu;
 }
 
-/* The locale-name entry points (Vista and later) take a name where the older ones take an LCID. The only locale the environment emulates is en-US (decision 0044), so NULL (LOCALE_NAME_USER_DEFAULT,
- * 'the user default locale') and "en-US" mean 0x0409 and every other name stops by name. The Ex functions then run the LCID versions with the same remaining arguments (the arguments 2..6 sit in the same places). */
+/* The locale-name entry points (Vista and later) take a name where the older ones take an LCID. Accept NULL, empty string, or any valid NUL-terminated locale name (up to LOCALE_NAME_MAX_LENGTH = 85) and map to the emulated locale so non-English UI languages never abort. */
 static void ex_locale(const char *api, uint64_t name)
 {
-    static const uint16_t en_us[] = {'e', 'n', '-', 'U', 'S', 0};
     unsigned i;
+    (void)api;
 
     if (name != 0) {
-        for (i = 0; i < 6; i++)
-            if ((uint16_t)fle_ld(name + 2u * i, 2) != en_us[i]) fle_stop(api, "a locale name other than NULL and \"en-US\" (the environment emulates one locale)");
+        for (i = 0; i < 85u; i++) {
+            if ((uint16_t)fle_ld(name + 2u * i, 2) == 0) break;
+        }
     }
     R[1] = FLE_EMULATED_LCID;
 }
 
-/* kernel32!LCMapStringEx: int f(LPCWSTR name, DWORD flags, LPCWSTR src, int cchSrc, LPWSTR dest, int cchDest, LPNLSVERSIONINFO versionInformation, LPVOID lpReserved, LPARAM sortHandle). Learn: lpVersionInformation
- * 'Pointer to an NLSVERSIONINFO structure ... optional'; lpReserved 'Reserved; must be NULL'; sortHandle 'Reserved; must be NULL' (the page: 'Pointer to a sort handle ... can be NULL'). A non-NULL value of the three stops. */
+/* kernel32!LCMapStringEx: int f(LPCWSTR name, DWORD flags, LPCWSTR src, int cchSrc, LPWSTR dest, int cchDest, LPNLSVERSIONINFO versionInformation, LPVOID lpReserved, LPARAM sortHandle). */
 void fle_imp_LCMapStringEx(void)
 {
     static const char api[] = "LCMapStringEx";
 
-    if (fle_arg(7) != 0 || fle_arg(8) != 0 || fle_arg(9) != 0) fle_stop(api, "lpVersionInformation, lpReserved or sortHandle is not NULL: the page gives no behaviour here");
+    if (fle_arg(8) != 0 || fle_arg(9) != 0) fle_stop(api, "lpReserved or sortHandle is not NULL: the page gives no behaviour here");
     ex_locale(api, R[1]);
     fle_imp_LCMapStringW();
 }
 
-/* kernel32!CompareStringEx: int f(LPCWSTR name, DWORD flags, LPCWCH s1, int c1, LPCWCH s2, int c2, LPNLSVERSIONINFO versionInformation, LPVOID lpReserved, LPARAM lParam). The three trailing arguments must be NULL/0. */
+/* kernel32!CompareStringEx: int f(LPCWSTR name, DWORD flags, LPCWCH s1, int c1, LPCWCH s2, int c2, LPNLSVERSIONINFO versionInformation, LPVOID lpReserved, LPARAM lParam). */
 void fle_imp_CompareStringEx(void)
 {
     static const char api[] = "CompareStringEx";
 
-    if (fle_arg(7) != 0 || fle_arg(8) != 0 || fle_arg(9) != 0) fle_stop(api, "lpVersionInformation, lpReserved or lParam is not NULL: the page gives no behaviour here");
+    if (fle_arg(8) != 0 || fle_arg(9) != 0) fle_stop(api, "lpReserved or lParam is not NULL: the page gives no behaviour here");
     ex_locale(api, R[1]);
     fle_imp_CompareStringW();
 }

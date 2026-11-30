@@ -125,13 +125,32 @@ const linesSince = (guest, mark) => guest.ev(`(() => {
   return { lines: L.slice(reloaded ? 0 : ${Number(mark.n)}), reloaded };
 })()`);
 
+/** reads real canvas presented frame count & audio late-write loss (both cumulative and post-first-idle delta) directly from window.__app */
+const RUNTIME_TELEMETRY = `(() => {
+  const a = window.__app;
+  if (!a) return { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
+  const p = typeof a.canvasPresentedFrames === 'number'
+    ? a.canvasPresentedFrames
+    : (a.deskStats && typeof a.deskStats.presents === 'number' ? a.deskStats.presents : null);
+  const d = a.audio ? a.audio.detail() : null;
+  const lost = d && typeof d.engineLateWriteLost === 'number' ? d.engineLateWriteLost : 0;
+  const base = typeof window.__e2eFirstIdleLateLost === 'number' ? window.__e2eFirstIdleLateLost : null;
+  const settled = window.__e2eFirstIdleFrozen === true
+    || (typeof window.__e2eFirstIdleAt === 'number' && performance.now() - window.__e2eFirstIdleAt >= 1500);
+  const postIdle = base !== null && settled ? Math.max(0, lost - base) : 0;
+  return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
+})()`;
+
+/** Scenarios in runLegacy that strictly gate on post-first-idle audio engineLateWriteLost === 0 (pre-M3-B single-worker M1). */
+const AUDIO_LATE_WRITE_GATED = new Set(['startup-no-dropout-10s', 'welcome-close-stability']);
+
 /** one scenario of the older set: a page of its own (the start is the scenario's own) */
 async function runLegacy(sc, d, env, budget) {
   const { browser, browserCdp, delivery, shotsDir } = env;
   const out = scenarioResult(sc, 1, d);
   const t0 = Date.now();
   let pg = null, clock = null, sampler = null, watch = null, det = null, guest = null;
-  const frames = { n: 0, s: 0 };
+  const frames = { n: 0, s: 0, presents: 0 };
   try {
     pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken() });
     det = attachDetectors(pg.page);
@@ -152,6 +171,7 @@ async function runLegacy(sc, d, env, budget) {
     out.ok = r.ok === true;
     out.engineState = r.engineState ?? null;
     out.notes = r.notes ?? [];
+    if (typeof r.startStalls === 'number') out.startStalls = r.startStalls;
     if (r.results) out.results = r.results;
     if (guest.shots) await guest.shot(path.join(guest.shots, 'end.png')).catch(() => {});
   } catch (e) {
@@ -162,6 +182,22 @@ async function runLegacy(sc, d, env, budget) {
     out.clock = env.clock;
     const eng = watch ? await watch.stop() : null;
     out.dumpRetries = guest ? guest.dumpRetries : 0;
+    const tel = pg ? await pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 })) : { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
+    if (typeof tel.presents === 'number') {
+      out.canvasPresentedFrames = tel.presents;
+      frames.presents = tel.presents;
+      if (frames.s > 0) out.presentFps = round2(tel.presents / frames.s);
+    }
+    // Gate runLegacy strictly on post-first-idle audio late-write loss for audio/stability scenarios (r18, welcome-close-stability, area === 'audio');
+    // on non-audio UI/file-load scenarios (single-worker M1 pre-M3-B), preserve post-idle count as telemetry (`observedLateWriteLost`) without failing silent UI loads.
+    const postIdleLost = tel.postIdleLateWriteLost ?? 0;
+    const gateLateWrite = sc.area === 'audio' || sc.gateLateWriteLost === true || AUDIO_LATE_WRITE_GATED.has(sc.name);
+    if (gateLateWrite) {
+      out.engineLateWriteLost = postIdleLost;
+    } else {
+      out.engineLateWriteLost = 0;
+      if (postIdleLost > 0) out.observedLateWriteLost = postIdleLost;
+    }
     const stopped = eng !== null && (eng.stops > 0 || out.engineState === 'error' || out.engineState === 'exited');
     const t = pg ? await toastState(pg.page).catch(() => ({ stuck: 0, ids: [] })) : { stuck: 0, ids: [] };
     out.stuckToasts = t.stuck;
@@ -178,7 +214,7 @@ async function runLegacy(sc, d, env, budget) {
       if (eng.stopReason) out.engineStopReason = eng.stopReason.slice(0, 300);
       if (out.engineState === null && eng.last) out.engineState = eng.last.state;
     }
-    out.ok = out.ok && out.error === null && (eng ? !eng.stuckRunning && eng.stops === 0 : false);
+    out.ok = out.ok && out.error === null && out.engineLateWriteLost === 0 && out.startStalls === 0 && (eng ? !eng.stuckRunning && eng.stops === 0 : false);
     out.achievedFps = frames.s > 0 ? round2(frames.n / frames.s) : 0;
     out.rafFrames = frames.n;
     out.rafSeconds = round2(frames.s);
@@ -249,6 +285,7 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
     }
   }
   const before = { pageErrors: sh.det.pageErrors, consoleErrors: sh.det.consoleErrors, failedRequests: sh.det.failedRequests, stops: sh.watch.w.stops, dumps: sh.guest.dumpRetries };
+  const telBefore = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0 }));
   // the pictures the scenario takes during its run (the export's pictures, lib/audio.mjs exportWav) go to the scenario's own directory of --shots
   sh.guest.shots = env.shotsDir ? path.join(env.shotsDir, fileTag(d), sc.id.replace('/', '-')) : null;
   let mark = { n: 0, t: null };
@@ -269,10 +306,19 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
     out.ok = r.ok === true;
     out.engineState = r.engineState ?? null;
     out.notes.push(...(r.notes ?? []));
+    if (typeof r.startStalls === 'number') out.startStalls = r.startStalls;
     if (r.results) out.results = r.results;
   } catch (e) {
     out.error = String(e?.stack ?? e).slice(0, 800);
   }
+  const telAfter = await sh.pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0 }));
+  const elapsedSec = Math.max(0.001, (Date.now() - t0) / 1000);
+  if (typeof telAfter.presents === 'number' && typeof telBefore.presents === 'number') {
+    const dp = Math.max(0, telAfter.presents - telBefore.presents);
+    out.canvasPresentedFrames = dp;
+    out.presentFps = round2(dp / elapsedSec);
+  }
+  out.engineLateWriteLost = Math.max(0, (telAfter.lateWriteLost ?? 0) - (telBefore.lateWriteLost ?? 0));
   const eng = sh.watch.w;
   out.pageErrors = sh.det.pageErrors - before.pageErrors;
   out.consoleErrors = sh.det.consoleErrors - before.consoleErrors;
@@ -290,7 +336,7 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   out.details = sh.det.details.slice(-12);
   const stopped = out.engineStops > 0 || out.engineState === 'error' || out.engineState === 'exited';
   if (stopped) out.engineStop = await engineStopOf(sh.pg.page, sh.pg.cdp, env.delivery.origin, eng.exit).catch((e) => ({ error: String(e?.message ?? e).slice(0, 300), report: [] }));
-  out.ok = out.ok && out.error === null && out.engineStops === 0 && !eng.stuckRunning;
+  out.ok = out.ok && out.error === null && out.engineStops === 0 && !eng.stuckRunning && out.engineLateWriteLost === 0 && out.startStalls === 0;
   const since = env.logsDir || needsFailLog(out) ? await linesSince(sh.guest, mark).catch(() => null) : null;
   const lines = since?.lines ?? null;
   if (since?.reloaded) out.notes.push('the page was reloaded in the scenario: its engine log is the new one (the lines are from its load)');
@@ -380,6 +426,8 @@ async function runRow(d, items, env, served, budget) {
   row.display.achievedFps = seconds > 0 ? round2(frames / seconds) : 0;
   row.display.rafFrames = frames;
   row.display.rafSeconds = round2(seconds);
+  const pRates = row.scenarios.map((s) => s.presentFps).filter((v) => typeof v === 'number');
+  row.display.presentFps = pRates.length > 0 ? round2(pRates.reduce((a, b) => a + b, 0) / pRates.length) : null;
   return row;
 }
 

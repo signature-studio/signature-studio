@@ -48,7 +48,7 @@ export function brokenManifestBody(detail: string): string {
 
 /** the 404 for a missing default manifest: says what is missing, not just "not found" */
 export function notDeployedBody(extra = ''): string {
-  return `実エンジンのバンドルが未配置です。\n/assets/manifest.json が見つかりません。実エンジン(emscripten-fruity-v1)のバンドルの manifest.json をここ(FL_ASSETS_DIR の直下、R2 ならキー manifest.json)に置いてください。\n代役で代わりにしてはいけません。\n理由: ${POLICY_DOC}\n${extra}`;
+  return `実エンジンのバンドルが未配置です。\n/assets/manifest.json が見つかりません。実エンジン(emscripten-fruity-v1)のバンドルの manifest.json をここ(FL_ASSETS_DIR の直下、R2 ならキー manifest.json)に置いてください。\nダミー実装で代用してはいけません。\n理由: ${POLICY_DOC}\n${extra}`;
 }
 
 /** decides from the text of the manifest the default path would serve */

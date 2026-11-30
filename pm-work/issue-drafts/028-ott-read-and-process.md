@@ -19,9 +19,9 @@ project: signature-studio/3
 
 - 入力: `lift/out-app/external/` の OTT のインストーラ(`ci/artifacts.lock` の 3 行目。8,397,928 B)。VST3 本体は 3,244,032 B(`inputs/external-plugins.tsv` の OTT の行。SHA-256 の先頭 8965c711…)。
 - 前回の試行(run 45253143948。報告 agent-1337)の結果: 差し戻し。
-  - 受け入れの入力 `$RUNNER_TEMP/external/ott.exe` は存在しない。作業の段が `$RUNNER_TEMP/external/*` を `lift/out-app/external/` へ移すので、その dir は空になる(`.github/workflows/agent.yml` の 569〜575 行)。受け入れは、`lift/out-app/external/` の入力を `build.sh` が取り出す形に直した。
-  - ビルドと起動確認は通った: engine-idle、error null、standIn false、elapsedMs 8,112(判定の段の実行。runner の値)。
-  - OTT の harness が無く、wasm は作れなかった。道具 `tools/plugin-run/measure.mjs` も無い(#{{123}} で作る)。
+  - 受け入れの入力 `$RUNNER_TEMP/external/ott.exe` は存在しない。作業ステップが `$RUNNER_TEMP/external/*` を `lift/out-app/external/` へ移すので、その dir は空になる(`.github/workflows/agent.yml` の 569〜575 行)。受け入れは、`lift/out-app/external/` の入力を `build.sh` が取り出す形に直した。
+  - ビルドと起動確認は通った: engine-idle、error null、standIn false、elapsedMs 8,112(判定ステップの実行。runner の値)。
+  - OTT の harness が無く、wasm は作れなかった。ツール `tools/plugin-run/measure.mjs` も無い(#{{123}} で作る)。
   - 配信の経路は在る: `app/scripts/pack-assets.mjs --lazy-file SRC=PATH`(#{{015}}。manifest の `lazy` に `{name, path, …}` を書く。名前は PATH の末尾)。
 - 既存の型: #{{102}} の仕組み(`fe-wasmgen hybrid --separate`、`lift/harness/hyb/hyb-args.tsv`、`app/src/engine/xmod.ts`)は、engine の中の DLL を別の wasm にし、guest の LoadLibrary の時に instantiate する。プラグインの Worker(`app/src/plugins/`)とは別の型。どちらを既定の経路にするかは、この Issue で決め、理由を報告に書く。
   - 案 A: guest の LoadLibrary の経路から、プラグインの Worker(`app/src/plugins/plugin-client.ts`)を起こす。製品の画面からは、まだ呼ばれていない。

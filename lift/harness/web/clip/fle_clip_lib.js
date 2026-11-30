@@ -10,7 +10,8 @@ addToLibrary({
   $FleClip: { count: 0, pending: new Map(), probes: new Map(), timeoutMs: 3000, maxUnits: 65536 },
   fle_clip_host_write__sig: 'vii',
   fle_clip_host_write: (units, bytes) => {
-    const text = new TextDecoder('utf-16le').decode(HEAPU8.slice(units, units + bytes));
+    const u = units >>> 0, b = bytes >>> 0;
+    const text = new TextDecoder('utf-16le').decode(HEAPU8.slice(u, u + b));
     if (typeof Module['fleClipWrite'] === 'function') Module['fleClipWrite'](text);
   },
   fle_clip_host_read__deps: ['$FleClip', 'malloc'],
@@ -27,7 +28,8 @@ addToLibrary({
         clearTimeout(timer);
         if (typeof text !== 'string' || text.length === 0) { resolve(0); return; }
         const t = text.length > S.maxUnits ? text.slice(0, S.maxUnits) : text;
-        const p = _malloc(2 * (t.length + 1));   // malloc first: it may grow the memory, the view is read after it
+        const p = _malloc(2 * (t.length + 1)) >>> 0;   // malloc first: it may grow the memory, the view is read after it
+        if (!p) { resolve(0); return; }
         for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); HEAPU8[p + 2 * i] = c & 0xff; HEAPU8[p + 2 * i + 1] = c >> 8; }
         HEAPU8[p + 2 * t.length] = 0;
         HEAPU8[p + 2 * t.length + 1] = 0;

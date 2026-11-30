@@ -60,13 +60,102 @@ export function splitStyles(html: string): { markup: string; styles: string[] } 
   return { markup, styles };
 }
 
-/** the document without its scripts and its event handlers (Issue #1419): the frame has no allow-scripts, so it cannot run them, and each one that the page reaches logs
- *  "Blocked script execution" as an error on every load of the document; the handlers are removed from their tags, the rest of the markup is kept */
+function withStrictDocCsp(markup: string): string {
+  const meta = '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'; object-src \'none\'; base-uri \'none\';">';
+  if (/<head\b[^>]*>/i.test(markup)) return markup.replace(/<head\b[^>]*>/i, (m) => `${m}${meta}`);
+  return `${meta}${markup}`;
+}
+
+function isWs(ch: string): boolean { return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'; }
+function isAsciiAlpha(ch: string): boolean { const c = ch.charCodeAt(0); return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+function isTagNameChar(ch: string): boolean { const c = ch.charCodeAt(0); return isAsciiAlpha(ch) || (c >= 48 && c <= 57) || ch === '-' || ch === ':' || ch === '_'; }
+
+function stripDangerousAttrs(tag: string): string {
+  const n = tag.length;
+  let i = 1;
+  while (i < n && isTagNameChar(tag[i]!)) i++;
+  let out = tag.slice(0, i);
+  while (i < n) {
+    const wsStart = i;
+    while (i < n && isWs(tag[i]!)) i++;
+    if (i >= n || tag[i] === '>' || (tag[i] === '/' && tag[i + 1] === '>')) {
+      out += tag.slice(i);
+      break;
+    }
+    const nameStart = i;
+    while (i < n && !isWs(tag[i]!) && tag[i] !== '=' && tag[i] !== '>' && tag[i] !== '/') i++;
+    const name = tag.slice(nameStart, i).toLowerCase();
+    let j = i;
+    while (j < n && isWs(tag[j]!)) j++;
+    let val = '';
+    if (j < n && tag[j] === '=') {
+      j++;
+      while (j < n && isWs(tag[j]!)) j++;
+      if (j < n && (tag[j] === '"' || tag[j] === "'")) {
+        const q = tag[j]!;
+        const vStart = ++j;
+        while (j < n && tag[j] !== q) j++;
+        val = tag.slice(vStart, j);
+        if (j < n && tag[j] === q) j++;
+      } else {
+        const vStart = j;
+        while (j < n && !isWs(tag[j]!) && tag[j] !== '>') j++;
+        val = tag.slice(vStart, j);
+      }
+      i = j;
+    }
+    const v = val.trim().toLowerCase();
+    const badUrl = v.startsWith('javascript:') || v.startsWith('data:') || v.startsWith('vbscript:');
+    const drop = name.startsWith('on') || ((name === 'href' || name === 'src') && badUrl);
+    if (!drop) out += tag.slice(wsStart, i);
+  }
+  return out;
+}
+
+/** the document without its scripts and its event handlers (Issue #1419): character-tokenized without HTML regexes */
 export function withoutScripts(html: string): string {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<script\b[^>]*>/gi, '')
-    .replace(/<[a-z][^>]*>/gi, (tag) => tag.replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/gi, ''));
+  const n = html.length;
+  let out = '';
+  let inScript = false;
+  let i = 0;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) {
+      if (!inScript) out += html.slice(i);
+      break;
+    }
+    if (!inScript) out += html.slice(i, lt);
+    let end = lt + 1;
+    let quote = '';
+    while (end < n) {
+      const ch = html[end]!;
+      if (quote) {
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        end++;
+        break;
+      }
+      end++;
+    }
+    const tag = html.slice(lt, end);
+    let p = 1;
+    const isClose = tag[p] === '/';
+    if (isClose) p++;
+    while (p < tag.length && isWs(tag[p]!)) p++;
+    const nameStart = p;
+    while (p < tag.length && isTagNameChar(tag[p]!)) p++;
+    const tagName = tag.slice(nameStart, p).toLowerCase();
+    if (tagName === 'script') {
+      if (isClose) inScript = false;
+      else if (!tag.endsWith('/>')) inScript = true;
+    } else if (!inScript) {
+      out += !isClose && tagName.length > 0 && isAsciiAlpha(tagName[0]!) ? stripDangerousAttrs(tag) : tag;
+    }
+    i = end;
+  }
+  return out;
 }
 
 /** the document without what the page's CSP (shared/headers.ts: style-src and font-src 'self') stops in the frame: its inline style attributes and its data: fonts (Issue #1419);
@@ -142,6 +231,7 @@ export class WebView2Face {
   private visible = true;
   private navSeq = 0;
   private awaitingLoad = false;
+  private hasContent = false;
   private styles: string[] = [];
   private listeners: ((e: { data: string }) => void)[] = [];
   private readonly root: HTMLElement;
@@ -212,7 +302,6 @@ export class WebView2Face {
     const frame = document.createElement('iframe');
     frame.setAttribute(FACE_ATTR, '1');
     frame.title = 'WebView2';
-    frame.setAttribute('sandbox', 'allow-same-origin');
     frame.style.position = 'absolute';
     frame.style.border = '0';
     frame.style.margin = '0';
@@ -220,7 +309,6 @@ export class WebView2Face {
     frame.style.background = FACE_BACKGROUND;
     frame.style.pointerEvents = 'auto';
     frame.addEventListener('load', () => this.onLoad());
-    frame.srcdoc = '';
     wrap.append(frame);
     this.root.append(wrap);
     this.wrap = wrap;
@@ -228,9 +316,9 @@ export class WebView2Face {
   }
 
   private onLoad(): void {
-    if (this.frame) this.install(this.frame);
     if (!this.awaitingLoad) return;
     this.awaitingLoad = false;
+    if (this.frame) this.install(this.frame);
     this.host.loaded();
   }
 
@@ -239,13 +327,17 @@ export class WebView2Face {
     const win = frame.contentWindow as FaceWindow | null;
     const doc = frame.contentDocument;
     if (!win || !doc) { this.host.log('warn', 'the face has no document to set up'); return; }
-    suppressContextMenu(win);   // Issue #1482: a frame's events do not reach the page's document
+    suppressContextMenu(doc);   // Issue #1482: attach on document so sandboxed about:srcdoc never triggers script-context warnings
     doc.documentElement.style.background = FACE_BACKGROUND;
-    doc.adoptedStyleSheets = this.styles.map((css) => {
-      const sheet = new win.CSSStyleSheet();
-      sheet.replaceSync(css);
-      return sheet;
-    });
+    if (this.styles.length > 0) {
+      doc.adoptedStyleSheets = this.styles.map((css) => {
+        const sheet = new win.CSSStyleSheet();
+        sheet.replaceSync(css);
+        return sheet;
+      });
+    } else if (doc.adoptedStyleSheets.length > 0) {
+      doc.adoptedStyleSheets = [];
+    }
     this.listeners = [];
     win.chrome = {
       webview: {
@@ -279,8 +371,19 @@ export class WebView2Face {
     }
     if (seq !== this.navSeq || !this.frame) return;
     this.styles = styles;
+    if (markup === '' && styles.length === 0) {
+      // Avoid touching sandboxed about:blank contentDocument/contentWindow (which logs "Blocked script execution in 'about:blank'").
+      if (this.hasContent) {
+        this.hasContent = false;
+        this.frame.removeAttribute('srcdoc');
+      }
+      this.awaitingLoad = false;
+      queueMicrotask(() => { if (seq === this.navSeq) this.host.loaded(); });
+      return;
+    }
+    this.hasContent = true;
     this.awaitingLoad = true;
-    this.frame.srcdoc = markup;
+    this.frame.srcdoc = withStrictDocCsp(markup);
   }
 
   /** FL → page: the message reaches the listeners the document added (PostWebMessageAsJson) */

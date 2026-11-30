@@ -44,6 +44,8 @@ export class LazyFileFeed {
 export interface LazyFileSourceOptions {
   /** how long one read may wait for the bytes before it fails (the download is slow, or it has stopped) */
   timeoutMs?: number;
+  /** called once when a read encounters an unready slot (before Atomics.wait) so the page can fetch this file immediately on demand */
+  onNeed?: (path: string) => void;
   /** called once per read that had to wait: the path and how long it waited (ms) */
   onWait?: (path: string, ms: number) => void;
 }
@@ -56,7 +58,9 @@ export class LazyFileSource implements ByteSource {
   private readonly state: Int32Array;
   private readonly data: Uint8Array;
   private readonly timeoutMs: number;
+  private readonly onNeed: LazyFileSourceOptions['onNeed'];
   private readonly onWait: LazyFileSourceOptions['onWait'];
+  private needSent = false;
 
   constructor(shared: LazyFileShared, opts: LazyFileSourceOptions = {}) {
     this.name = shared.name;
@@ -65,6 +69,7 @@ export class LazyFileSource implements ByteSource {
     this.state = new Int32Array(shared.state);
     this.data = new Uint8Array(shared.data);
     this.timeoutMs = opts.timeoutMs ?? 120000;
+    this.onNeed = opts.onNeed;
     this.onWait = opts.onWait;
   }
 
@@ -73,15 +78,23 @@ export class LazyFileSource implements ByteSource {
   readInto(dst: Uint8Array, at: number): number {
     const t0 = performance.now();
     let waited = false;
+    if (Atomics.load(this.state, 0) === LAZY_WAITING && !this.needSent) {
+      this.needSent = true;
+      this.onNeed?.(this.path);
+    }
     while (Atomics.load(this.state, 0) === LAZY_WAITING) {
       waited = true;
       const left = this.timeoutMs - (performance.now() - t0);
       if (left <= 0) throw new LazyFileError(`${this.path}: its bytes did not arrive within ${this.timeoutMs} ms`);
-      Atomics.wait(this.state, 0, LAZY_WAITING, Math.min(left, 1000));
+      try {
+        Atomics.wait(this.state, 0, LAZY_WAITING, Math.min(left, 1000));
+      } catch (e) {
+        throw new LazyFileError(`${this.path}: wait failed (${String((e as Error)?.message ?? e)})`);
+      }
     }
     if (waited) this.onWait?.(this.path, performance.now() - t0);
     if (Atomics.load(this.state, 0) !== LAZY_READY) throw new LazyFileError(`${this.path}: the download failed`);
-    if (at >= this.length || dst.length === 0) return 0;
+    if (at < 0 || at >= this.length || dst.length === 0) return 0;
     const n = Math.min(dst.length, this.length - at);
     dst.set(this.data.subarray(at, at + n));
     return n;

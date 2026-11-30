@@ -15,7 +15,7 @@
 | `npm test --prefix app` | 終了コード 0(1465 passed) | 受理 |
 | `--scenarios smoke`(この run) | 終了コード 0。4 行とも全て ok。`plugin-manager-opens` は既知の xfail(#1499) | 受理 |
 | `--only first-paint-complete --repeat 5` | 終了コード 0。4 行 × 5 回 ok | 受理 |
-| 黒い領域の原因の特定 | 実測の範囲で、窓の矩形と一致するところまで。描いた API は未特定(2 節) | 未確認(一部) |
+| 黒い領域の原因の特定 | 実測の範囲で、ウィンドウ矩形と一致するところまで。描いた API は未特定(2 節) | 未確認(一部) |
 
 ## 1. 再現と修正の前後
 
@@ -37,14 +37,14 @@
 ## 2. 原因(実測と推定を分ける)
 
 実測(前の作業の記録):
-- 黒い領域の矩形は、WebView2 の controller の `put_Bounds` の矩形(親の窓の座標)と一致する。DPR 1: `bounds=0,0,364,2009 origin=0,145`。DPR 2.36(単独実行。engine の log): `bounds=0,0,910,1782 origin=0,362`。どちらも、黒い領域の origin と幅・高さに一致する。
+- 黒い領域の矩形は、WebView2 の controller の `put_Bounds` の矩形(親のウィンドウの座標)と一致する。DPR 1: `bounds=0,0,364,2009 origin=0,145`。DPR 2.36(単独実行。engine の log): `bounds=0,0,910,1782 origin=0,362`。どちらも、黒い領域の origin と幅・高さに一致する。
 - 黒い画素は R・G・B とも 0。その領域は、面の作成の時にゼロで、以後の描画でもゼロのまま。
-- 最初の `BitBlt` は、窓が見えていない時に捨てられた(log: `first drawing call discarded because its window is not visible (decision 0126, S-draw-hidden): BitBlt into the surface of top-level window lid 14`)。
+- 最初の `BitBlt` は、ウィンドウが見えていない時に捨てられた(log: `first drawing call discarded because its window is not visible (decision 0126, S-draw-hidden): BitBlt into the surface of top-level window lid 14`)。
 - 全面の描画(`deskDumpBase64(true)`)でも同じ矩形が黒い。初回の転送(`desk-gl.ts`)の取りこぼしではない。
 
 推定(確かめていない):
-- 黒い領域は「その領域を塗る描画が無かった」もの。WebView2 の代わりの窓は何も描かない(`lift/runtime/fle_webview2.c` の設計)。親の窓の背景の塗りが、この矩形に届いていないと推定する。
-- 候補の一つは、最初の描画(lid 14 への `BitBlt`)が窓が見えていない時に捨てられ、その領域がその後に描き直されなかったこと。一致する徴候だが、確かめていない。描き直しの経路(`ShowWindow` 後の無効化)は読んでいない。根本の直し(捨てた描画の領域を無効化する等)は、この作業では行っていない。
+- 黒い領域は「その領域を塗る描画が無かった」もの。WebView2 の代わりのウィンドウは何も描かない(`lift/runtime/fle_webview2.c` の設計)。親のウィンドウの背景の塗りが、この矩形に届いていないと推定する。
+- 候補の一つは、最初の描画(lid 14 への `BitBlt`)がウィンドウが見えていない時に捨てられ、その領域がその後に描き直されなかったこと。一致する徴候だが、確かめていない。描き直しの経路(`ShowWindow` 後の無効化)は読んでいない。根本の直し(捨てた描画の領域を無効化する等)は、この作業では行っていない。
 - (a) 初回の転送の取りこぼし: 全面の描画でも黒いため、否定的。
 - (b) iframe の黒: 黒い領域の原因ではない。E2E は canvas の画素を読み、iframe は canvas の上に重なる。iframe の色は判定に入らない。ただし、iframe の背景も読み込み前に黒く見えうるため、色は直した(3 節)。
 - (c) 描画のタイミング: 上の「捨てられた最初の描画」が、これに当たる可能性がある。未確認。
@@ -55,7 +55,7 @@
 - `lift/runtime/fle_raster.c`: (2) と (3) を呼ぶ(weak 宣言)。
 - `lift/runtime/fle_webview2.c`: `put_Bounds` で `fle_win_fill_unpainted` を呼ぶ。色は `fle_desk.h` の定数から求める(DPR の値は使わない)。
 - `app/src/ui/webview2-surface.ts`: iframe の背景を `#142028` から `#05070a`(デスクトップの色。`fle_desk.h` の `FLE_DESK_BACKGROUND` と同じ)に変えた。
-- `tools/e2e/lib/picture.mjs`: `blackRegions(pic, min)` を足す。行の長さ(stride)は `decodePicture` の値で読む。試験は `tools/e2e/test/dump-picture.test.mjs`(2 件を追加)。
+- `tools/e2e/lib/picture.mjs`: `blackRegions(pic, min)` を足す。行の長さ(stride)は `decodePicture` の値で読む。テストは `tools/e2e/test/dump-picture.test.mjs`(2 件を追加)。
 - `tools/e2e/scenarios/smoke/first-paint-complete.mjs`(新規)。`tools/e2e/scenarios/smoke/index.mjs` に足す。DPR は `window.devicePixelRatio` から求める。
 - `tools/e2e/run.mjs` の `--repeat`: main に既に在る(`planScenarios`。全部が ok でなければ終了コード 1。`runPasses`)。この作業では変えていない。
 - `tools/e2e/scenarios/smoke/knob-right-click-permissions.mjs`: 前の作業の取り込みで衝突した。この run では main の版(`1dc942df`)を採った。この作業は、そのファイルを変えていない。
@@ -64,9 +64,9 @@
 
 ## 4. smoke の失敗と直し(前の作業)
 
-- 前の作業の 1 回目・2 回目: `knob-right-click-permissions` が、4k-random の行(DPR 2.15 と 2.36)で、3 つの権限の状態の全てで menu false。原因(実測): 試験のクリック点が、メイン窓の左上から guest (406, 145) × DPR で決め打ちだった。DPR 2.36 では、ノブではなく LED の脇を叩いていた。main 側で、校正済みの DPR(1 と 2)だけ menu を要求する形に直されている(この run の版)。
+- 前の作業の 1 回目・2 回目: `knob-right-click-permissions` が、4k-random の行(DPR 2.15 と 2.36)で、3 つの権限の状態の全てで menu false。原因(実測): テストのクリック点が、メインウィンドウの左上から guest (406, 145) × DPR で決め打ちだった。DPR 2.36 では、ノブではなく LED の脇を叩いていた。main 側で、校正済みの DPR(1 と 2)だけ menu を要求する形に直されている(この run の版)。
 - 前の作業の 3 回目: `context-menu-none` が 4k-dpr2 の行で、エンジンが終了コード 134 で止まった(ゲストの未処理の例外。原因は未確認)。この run の smoke では同じ行は ok。
-- 前の作業の main 取り込み後の smoke: `plugin-database-lists-builtins` が ok 偽(前の作業の記録 7 節)。推定: 取り出しの木が古いこと。この run では、`tools/place-plugin-dlls.mjs` を走らせ、ビルドし直した後の smoke で、同じ行は ok。古い木が原因だったかは、確かめていない。
+- 前の作業の main 取り込み後の smoke: `plugin-database-lists-builtins` が ok 偽(前の作業の記録 7 節)。推定: 取り出しツリーが古いこと。この run では、`tools/place-plugin-dlls.mjs` を走らせ、ビルドし直した後の smoke で、同じ行は ok。古いツリーが原因だったかは、確かめていない。
 
 ## 5. 流れ A〜D(この run の値)
 
@@ -75,7 +75,7 @@ A・B・C・D: error null・state engine-idle・standIn false・trapped false・
 ## 6. 限界
 
 - 黒に戻す描画(どの API が書いたか)は未特定。塗った後の書き込みで、結果は消えている(書いた後の塗りだけ残る)。
-- 根本の直し(捨てられた描画の後の描き直し)は行っていない。今の直しは、窓の矩形の中のゼロの画素を塗る対症の処置。
+- 根本の直し(捨てられた描画の後の描き直し)は行っていない。今の直しは、ウィンドウ矩形の中のゼロの画素を塗る対症の処置。
 - 塗る色 #05070a は、画面では非常に暗い色で、見た目はほぼ黒のまま。E2E は完全な黒(0,0,0)を数えるので、基準は満たすが、利用者が暗い面を見る可能性はある。FL のデスクトップの色をそのまま使うという Issue の指定に従った。
 - controller の矩形の中で、FL が本当に黒で描いた画素も、ゼロの画素として塗られる(非ゼロの画素は残る)。
 - 書き込みのたびに、重なる矩形の画素を走査する(矩形の数の上限は 8)。その分の所要は測っていない。smoke の fps は 38〜57(runner の値)。
@@ -86,4 +86,4 @@ A・B・C・D: error null・state engine-idle・standIn false・trapped false・
 
 - 取り込み: `git pull --no-rebase --no-edit origin main`(前の作業の取り込みは、`1dc942df` の merge まで)。衝突は `tools/e2e/scenarios/smoke/knob-right-click-permissions.mjs` の 1 件だけ。main の版を採って解消した(この作業の変更の無いファイル)。
 - 前の作業の差し戻し(main 取り込み後の smoke の 1 件)は、この run で解消した: `tools/place-plugin-dlls.mjs` を走らせ、ビルドし直した後、smoke は 4 行とも全て ok(xfail の 1 件を除く)。
-- 次の run での確認: 木の鍵(`extract-tree-*`)は、main の取り込みで `lift/plugins/*/plugin.tsv` と `ci/extract-dlls.tsv` が変わると変わる。取り込みの後は、作業ツリーの木を作り直してから受け入れを通す。
+- 次の run での確認: ツリーのキー(`extract-tree-*`)は、main の取り込みで `lift/plugins/*/plugin.tsv` と `ci/extract-dlls.tsv` が変わると変わる。取り込みの後は、作業ツリーのツリーを作り直してから受け入れを通す。

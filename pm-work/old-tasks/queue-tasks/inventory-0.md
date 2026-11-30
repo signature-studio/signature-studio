@@ -1,10 +1,10 @@
-# inventory-0: インストーラの全ファイルの一覧を queue/inputs に置く(台帳 L-033。C-3 と C-4 の入力)
+# inventory-0: インストーラの全ファイルの一覧を queue/inputs に置く(指示一覧 L-033。C-3 と C-4 の入力)
 
 mode: script
 run: bash driver/inventory-commit.sh
 
 ## 目的
-作業ジョブは R2 の鍵を持たないので、インストーラの全ファイルの一覧を作れない。extract ジョブ(鍵を持つ)が、インストーラ(ci/artifacts.lock の 1 件目)から一覧を作り、キャッシュ(inventory-<run_id>-<run_attempt>)に入れる。この作業ジョブが、それを $RUNNER_TEMP/inventory/ に復元して、queue/inputs/fl-installer-files.tsv に置き、commit する。C-3(言語パック・テーマ・テンプレート)と C-4(内蔵のエフェクトとインストゥルメントの一覧)の入力になる。読みの根拠は queue/plan.md の「共通の前提: インストーラの一覧」。
+作業ジョブは R2 のキーを持たないので、インストーラの全ファイルの一覧を作れない。extract ジョブ(キーを持つ)が、インストーラ(ci/artifacts.lock の 1 件目)から一覧を作り、キャッシュ(inventory-<run_id>-<run_attempt>)に入れる。この作業ジョブが、それを $RUNNER_TEMP/inventory/ に復元して、queue/inputs/fl-installer-files.tsv に置き、commit する。C-3(言語パック・テーマ・テンプレート)と C-4(内蔵のエフェクトとインストゥルメントの一覧)の入力になる。読みの根拠は queue/plan.md の「共通の前提: インストーラの一覧」。
 
 ## やること(スクリプトが行う。エージェントは動かない)
 1. extract ジョブ(このタスクの run のときだけ)が、インストーラを取り、`node driver/inventory.mjs` で表を作り、キャッシュに保存する。

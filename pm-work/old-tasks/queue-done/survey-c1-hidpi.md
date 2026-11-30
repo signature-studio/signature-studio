@@ -11,26 +11,26 @@
 - 製品の作業(ビルド・実行)はこの runner の中だけで行う。読むだけの手順は、その旨を書く。
 - 製品に新しい環境変数・#ifdef・URL パラメータ・ビルド変数を足さない(この task では何も足さない)。
 - Python は使わない。ベンダー名、Cloudflare のアカウント ID・ホスト名・ETag(32 桁の 16 進)、絶対パスを書かない。パスは repo の中の相対パスで書く。
-- commit は環境の git の設定のまま行う(git config・--author・GIT_AUTHOR_*・git -c を使わない)。commit に Claude の行を付けない。ブランチを作らない。push はしない(判定の段が push する)。
+- commit は環境の git の設定のまま行う(git config・--author・GIT_AUTHOR_*・git -c を使わない)。commit に Claude の行を付けない。ブランチを作らない。push はしない(判定ステップが push する)。
 - .git/config、opencode.jsonc、.opencode を読まない。git の内部命令(update-index・hash-object・update-ref・commit-tree・write-tree・bundle・for-each-ref を含む)を使わない。force は使わない。
-- Secrets と Variables は読まない。wrangler と cf の CLI は使わない。R2 の鍵はこの実行には無い。
+- Secrets と Variables は読まない。wrangler と cf の CLI は使わない。R2 のキーはこの実行には無い。
 - sleep、timeout、nohup、disown、末尾の & は使わない。
 - 一時ファイルは repo の中の .tmp-* に置き、終わったら消す。リポジトリの外(/tmp を含む)に書かない。
 
 ## 目的と根拠
-台帳 L-033 の (1): 「HiDPI に対応しておらず画面がぼやけている」。queue/plan.md の C-1 を参照。コードの読みでは、デスクトップの canvas の描画バッファは guest 画面の画素数で、CSS の大きさと 1:1 である(app/src/ui/desktop.ts:24〜25)。拡大率 2 の画面では、ブラウザがこの canvas を 2 倍に引き伸ばすと推定される。この task は、その現状を runner の headless Chrome で数字にする。製品は変えない。
+指示一覧 L-033 の (1): 「HiDPI に対応しておらず画面がぼやけている」。queue/plan.md の C-1 を参照。コードの読みでは、デスクトップの canvas の描画バッファは guest 画面の画素数で、CSS の大きさと 1:1 である(app/src/ui/desktop.ts:24〜25)。拡大率 2 の画面では、ブラウザがこの canvas を 2 倍に引き伸ばすと推定される。この task は、その現状を runner の headless Chrome で数字にする。製品は変えない。
 
 ## 読む物(実在を確認済み)
 - app/src/ui/desktop.ts(21〜27 行: deskCanvas の canvas.width と canvas.height。45〜52 行: CSS の大きさ)
-- app/src/ui/screen-fit.ts(3〜4 行: 「1 guest pixel = 1 CSS pixel。ブラウザが canvas を devicePixelRatio で拡大する」の注釈。57 行: drawScale)
+- app/src/ui/screen-fit.ts(3〜4 行: 「1 guest pixel = 1 CSS pixel。ブラウザが canvas を devicePixelRatio で拡大する」のコメント。57 行: drawScale)
 - app/src/main.ts(260〜276 行: measureRoom と applyDisplay。303〜304 行: ResizeObserver と dppx の変化)
 - lift/runtime/fle_desk.h(先頭: 画面の大きさ。1920 x 1080 が既定)
 - tools/boot-check/boot-bundle.mjs(bundle を 1 回起動し、JSON を 1 行出す。引数は bundle ディレクトリの絶対パス)と tools/boot-check/cdp.mjs(launchChrome の extraArgs)
-- queue/kinds/lower.md の accept(ビルドの段の正本)
+- queue/kinds/lower.md の accept(ビルドステップの正本)
 
 ## 先頭の注意(入力)
 - 入力は、このリポジトリのビルド物(engine と bundle)だけ。依頼者の個人のファイルは使わない。
-- 実測には engine の bundle が要る。ビルドの段が失敗したら、ここで止め、「実エンジン: 実行なし(ビルドの段: <段の名前>、終了コード <n>)」と報告する。
+- 実測には engine の bundle が要る。ビルドステップが失敗したら、ここで止め、「実エンジン: 実行なし(ビルドステップ: <段の名前>、終了コード <n>)」と報告する。
 
 ## やること
 1. 版と抽出物を確かめる。`grep '^EMSDK_VERSION=' ci/versions.env` の結果と、`find lift/out-app/host -type f | wc -l` の件数を書く。

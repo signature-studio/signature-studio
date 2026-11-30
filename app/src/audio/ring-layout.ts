@@ -24,10 +24,15 @@ export const W = {
   UR_STEADY_RUNS: 25,
   /** longest run after warm-up */
   UR_STEADY_MAXRUN: 26,
+  /** atomic RD owner guard: 0 = none, 1 = AudioWorklet, 2 = SoftSink */
+  RD_OWNER: 27,
 } as const;
 export const MAGIC_VALUE = 0x52414c46;
 export const VERSION_VALUE = 1;
 export const WORDS = 32;
+/** Zero-allocation worklet telemetry block in bytes 128..255 (separate cache lines from RD/WR, before DATA_OFFSET = 256) */
+export const TELEM_OFFSET = 128;
+export const TELEM_F64_OFFSET = 160;
 export const DATA_OFFSET = 256;
 export const STATE_CLOSED = 0;
 export const STATE_OPEN = 1;
@@ -46,7 +51,37 @@ export function makeRingBuffer(capFrames: number, rate: number): SharedArrayBuff
   h[W.MAGIC] = MAGIC_VALUE;
   h[W.VERSION] = VERSION_VALUE;
   h[W.FILL_MIN] = 0x7fffffff;
+  const ti = new Int32Array(sab, TELEM_OFFSET, 8);
+  ti[0] = 0x7fffffff;   // window fmin
   return sab;
+}
+
+export interface WorkletTelemetry {
+  seq: number;
+  peak: number;
+  sumSq: number;
+  samplesN: number;
+  frame: number;
+  time: number;
+  fmin: number | null;
+}
+
+/** Reads the worklet's zero-allocation SAB telemetry block; when `resetWindow` is true, atomically resets the window minimum fill. */
+export function readWorkletTelemetry(sab: SharedArrayBuffer, resetWindow = false): WorkletTelemetry {
+  const ti = new Int32Array(sab, TELEM_OFFSET, 8);
+  const tf32 = new Float32Array(sab, TELEM_OFFSET, 8);
+  const tf64 = new Float64Array(sab, TELEM_F64_OFFSET, 8);
+  const seq = Atomics.load(ti, 1);
+  const fminRaw = resetWindow ? Atomics.exchange(ti, 0, 0x7fffffff) : Atomics.load(ti, 0);
+  return {
+    seq,
+    peak: tf32[2] ?? 0,
+    sumSq: tf64[0] ?? 0,
+    samplesN: tf64[1] ?? 0,
+    frame: tf64[2] ?? 0,
+    time: tf64[3] ?? 0,
+    fmin: fminRaw === 0x7fffffff ? null : fminRaw,
+  };
 }
 
 export interface RingCounters {

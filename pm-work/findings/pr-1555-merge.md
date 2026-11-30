@@ -5,25 +5,25 @@
 - PR の head: `dd00c1fd42dc3fbe54c31e246ac4af5982fb04dc`（`git cat-file -t` は commit。`git fetch origin pull/1555/head` で取得）
 - 基準（PR の base）: `332cbd66ab0639a1157489b5e003896adc62d320`
 - 取り込み前の main: `1cb8947807f24317d564a58e20c8c2d124eeeabf`
-- 段 1（merge commit）: `4390a7bf`（親は 2 つ。真の merge）
-- 段 2（計時器の枠の直し）: `8b54088b`
-- 段 3（この所見）: この所見を含む commit（段 3 の commit の SHA は報告に書く）
+- ステージ 1（merge commit）: `4390a7bf`（親は 2 つ。真の merge）
+- ステージ 2（タイマーフレームの直し）: `8b54088b`
+- ステージ 3（この所見）: この所見を含む commit（ステージ 3 の commit の SHA は報告に書く）
 - 測った時刻（UTC）: build 約 03:15〜04:30（開始の時刻は出力が省略されて確定できない）、起動 04:31、流れ A〜D 04:32〜04:33、`npm test` 04:33、P2 04:34〜04:41、P3 04:41〜04:57、smoke 04:57〜05:13、規則の検査 05:13、`fe-lift` 05:14〜05:16、`fe-build` 05:16。作業の開始は 03:09:56。
 
-## 2. 段 1: 取り込みと除外
+## 2. ステージ 1: 取り込みと除外
 
 - `git merge --no-commit --no-ff dd00c1fd…` は、衝突なしで自動マージできた（衝突 0 件）。
 - 除外（main の版に戻した 6 件）。`git diff --cached --quiet` で main の版と同じことを確かめた。
   - `app/src/engine/desk-gl.ts`・`app/test/unit/desk-gl.test.ts`（P2 の悪化の原因）
   - `app/src/engine/hz.ts`・`app/test/unit/hz.test.ts`（表示 Hz の上限は 120 のまま）
   - `lift/harness/seeds/reg-seed-app.tsv`・`lift/crates/fe-lift/tests/wall_fr3.rs`（製品の既定の設定 3 行と、その試験）
-- `lift/harness/two/main_two.c`: **関数の定義を外し、宣言と呼び出しは残した**。外したのは `fle_host_on_idle`（固定の番地 `0x86b500` の照合、`0x15f7190` の読み、`app + 0x164` への 100 の書き込み）だけ。`void fle_thread_set_priorities(int on) __attribute__((weak));` の宣言と、`main` の `if (fle_thread_set_priorities) fle_thread_set_priorities(1);` は残した。理由: `lift/runtime/fle_thread.c` は `fle_host_on_idle` を weak で宣言し、`if (fle_host_on_idle) fle_host_on_idle();` の形で呼ぶので、定義が無ければ呼ばれないだけで、build は壊れない。
+- `lift/harness/two/main_two.c`: **関数の定義を外し、宣言と呼び出しは残した**。外したのは `fle_host_on_idle`（固定のアドレス `0x86b500` の照合、`0x15f7190` の読み、`app + 0x164` への 100 の書き込み）だけ。`void fle_thread_set_priorities(int on) __attribute__((weak));` の宣言と、`main` の `if (fle_thread_set_priorities) fle_thread_set_priorities(1);` は残した。理由: `lift/runtime/fle_thread.c` は `fle_host_on_idle` を weak で宣言し、`if (fle_host_on_idle) fle_host_on_idle();` の形で呼ぶので、定義が無ければ呼ばれないだけで、build は壊れない。
 - 衝突の解き方について。指示は「main 側で変わっている」と書いていたが、実際には基準から main への差分（`git diff 332cbd66 1cb89478`）に `lift/runtime/`・`app/src/engine/worker.ts`・`lift/crates/fe-build/src/main.rs`・`lift/crates/fe-build/tests/plan/engine.txt` は含まれない。main 側の変更は `app/src/engine/fruity.ts`（`StartupImportCounts` の追加）と、ほかの app・tools・pm-work の資料だった。重なるのは `fruity.ts` だけで、PR の `fle_desk_scene_dirty` の行と main の `StartupImportCounts` の行は、両方残った（重複は無い）。`tsc` で確かめた。
 - merge の差分（追加行）に、`guard/flags.sh` と同じ正規表現を当てて、merge commit の前に 0 件を確かめた。
 
-## 3. 段 2: 計時器の枠（`deadlineWait`）
+## 3. ステージ 2: タイマーフレーム（`deadlineWait`）
 
-**赤**（PR の版を `app/src/engine/deadline-wait.ts` に移し、試験を書いて走らせた。`npx vitest run test/unit/deadline-wait.test.ts`）:
+**赤**（PR の版を `app/src/engine/deadline-wait.ts` に移し、テストを書いて走らせた。`npx vitest run test/unit/deadline-wait.test.ts`）:
 
 ```
  ❯ test/unit/deadline-wait.test.ts (2 tests | 1 failed) 2008ms
@@ -38,7 +38,7 @@ AssertionError: expected -1 to be greater than or equal to 0
       Tests  1 failed | 1 passed (2)
 ```
 
-**直しの内容**（`deadlineWait` の本体だけ。`export` と `cancelDeadlineWait` は PR の版のまま）: `'ok'` で起きたとき、期限（`due`）を過ぎていれば発火し、過ぎていなければ残りの時間で待ち直す（`arm(due - now)`）。取り消し済み（`h.live` が false）の待ちは、待ち直さずに止まる。分岐の旗・環境変数・試験のための分岐は入れていない。
+**直しの内容**（`deadlineWait` の本体だけ。`export` と `cancelDeadlineWait` は PR の版のまま）: `'ok'` で起きたとき、期限（`due`）を過ぎていれば発火し、過ぎていなければ残りの時間で待ち直す（`arm(due - now)`）。取り消し済み（`h.live` が false）の待ちは、待ち直さずに止まる。分岐のフラグ・環境変数・テストのための分岐は入れていない。
 
 直しの diff（PR の版からの差分。`pm-work/findings/pr-1555-measure.md` の 4 節の diff と同じ）:
 
@@ -109,7 +109,7 @@ changed の 3 run（base の 3 run も同じ値）:
 | 4k-dpr1 | 通った（accepted） | 0 件 | ok true（engineStops 0） |
 | 4k-dpr2 | 通った（accepted） | 0 件 | ok true（engineStops 0） |
 
-- 両行とも 12 のシナリオが `ok`。`file-open-demo` は両行で ok。前回の PR の版（SIGABRT で落ちた）と、基準の 4k-dpr1（同じく落ちた）とは結果が違った。**違いの原因は確かめていない**（除外の 4 件と段 2 の影響を分けて測っていない）。
+- 両行とも 12 のシナリオが `ok`。`file-open-demo` は両行で ok。前回の PR の版（SIGABRT で落ちた）と、基準の 4k-dpr1（同じく落ちた）とは結果が違った。**違いの原因は確かめていない**（除外の 4 件とステージ 2 の影響を分けて測っていない）。
 
 ## 8. 流れ A〜D（`tools/smoke/welcome-flow.mjs`）と試験
 
@@ -123,11 +123,11 @@ changed の 3 run（base の 3 run も同じ値）:
 ## 9. 確認できなかった物（理由つき）
 
 - 基準（332cbd66）と、変更後の P2 の比較: この測定の run は両側に同じ版を渡したので、基準の版そのものの値は、この run では測っていない（前の所見 `pr-1555-measure.md` の値を参照するのみ）。
-- 計時器の枠の直しが、P2 の悪化（の一部）を解消したかどうか: 分けて測っていない。P2 の絶対値は閾値を満たしたが、直しの効果は確かめていない。
+- タイマーフレームの直しが、P2 の悪化（の一部）を解消したかどうか: 分けて測っていない。P2 の絶対値は閾値を満たしたが、直しの効果は確かめていない。
 - smoke の `file-open-demo` が前回落ちた原因: 確かめていない。今回の版で通った理由も確かめていない。
 - P1（起動 10 秒）: 12.3 秒で届かない。
 - 表示 Hz の上限（120）を上げるかどうか: 除外したので測っていない（別の Issue）。
-- 音（`fruity_delay2` の Wasm 化と elastique の seed）の耳での確認: 行っていない。道具の数値だけ。
+- 音（`fruity_delay2` の Wasm 化と elastique の seed）の耳での確認: 行っていない。ツールの数値だけ。
 - 流れの終わりの題名 "Problems loading the project": 基準の版での題名は測っていない。
-- `fe-lift` の試験の全件（受け入れの式の 13 以外）と、`fe-build` の `--skip` の 2 件（`the_second_wave_is_160_dlls`・`the_second_wave_with_its_data`）: 走らせていない（受け入れの式の範囲だけ）。前の所見の `fe-lift` の失敗 4 件（`int_ext`・`wall_fr3` の 2 件など）は、今回の 13 の中には無い（確認していない）。
-- 判定の結果（push の有無）は、この所見では書かない（判定は push の段で行われる）。
+- `fe-lift` のテストの全件（受け入れの式の 13 以外）と、`fe-build` の `--skip` の 2 件（`the_second_wave_is_160_dlls`・`the_second_wave_with_its_data`）: 走らせていない（受け入れの式の範囲だけ）。前の所見の `fe-lift` の失敗 4 件（`int_ext`・`wall_fr3` の 2 件など）は、今回の 13 の中には無い（確認していない）。
+- 判定の結果（push の有無）は、この所見では書かない（判定は push ステップで行われる）。

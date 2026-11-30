@@ -24,7 +24,7 @@ project: signature-studio/3
 ## 背景
 
 - 事実 1(`app/src/engine/clipboard.ts` の `PageClipboard.read()`): エンジンの貼り付けの問い合わせ(`IsClipboardFormatAvailable`・`GetClipboardData` など)の度に呼ばれ、`navigator.clipboard.readText()` を呼ぶ。権限が `denied` なら、ページの状態行(`#clipboard-status`・`role="status"`)に理由を出し、次に成功するまで消さない(`say()` が、メッセージを保つ)。
-- 事実 2(PM の観察。作業者が、窓の呼び出しの記録で確かめる): FL は、ノブの右クリックで文脈メニューを作る時に、「貼り付け」を有効にするかを決めるため、クリップボードの形式の有無を問い合わせる(`IsClipboardFormatAvailable`)。そのため、右クリックのたびに `readText()` が走り、許可の確認や拒否の表示が出る。依頼者の観察と合う。
+- 事実 2(PM の観察。作業者が、ウィンドウの呼び出しの記録で確かめる): FL は、ノブの右クリックでコンテキストメニューを作る時に、「貼り付け」を有効にするかを決めるため、クリップボードの形式の有無を問い合わせる(`IsClipboardFormatAvailable`)。そのため、右クリックのたびに `readText()` が走り、許可の確認や拒否の表示が出る。依頼者の観察と合う。
 - 事実 3(設計の誤り): 問い合わせ(形式の有無・個数・列挙)が、中身の読み取りと権限の要求を兼ねている。貼り付けを求めていない操作で、読みと表示が起きる。
 - 事実 4(消えない表示): 表示に、消える条件が無い(次に成功するまで残る)。
 - 事実 5(「空」と答えた場合の帰結): 権限が `prompt` で知っている状態が無い時に「空」と答えると、FL の「貼り付け」が無効になり、利用者は押せない。そのため読み取りの要求(許可の確認)が永久に出ない。だから、この場合は「在る」と答える(下の ①)。
@@ -38,9 +38,9 @@ project: signature-studio/3
 - `app/src/main.ts`(`clipboardRead`・`clipboardWrite` の handler。キーの入力の経路)
 - `app/src/engine/client.ts`・`app/src/engine/worker.ts`・`app/src/engine/protocol.ts`(ゲストの問い合わせの経路と、ページから engine へ文字列を渡す経路)
 - `lift/runtime/fle_clip.c`・`lift/runtime/fle_clip.h`・`lift/harness/web/clip/fle_clip_lib.js`(`IsClipboardFormatAvailable`・`CountClipboardFormats`・`EnumClipboardFormats`・`GetClipboardData` の、今の応答と、ページへの問い合わせの経路)
-- `tools/clipboard/measure.mjs`(#1389 の道具。拡張する)
-- `tools/cursor/measure.mjs`・`tools/e2e/lib/guest.mjs`(ゲストの画素から CSS px への写像と、窓の表の矩形の取り方)
-- `pm-work/findings/clipboard-1389.md`・`pm-work/findings/webview2-calls-1355.md`(窓の呼び出しの記録の方式)
+- `tools/clipboard/measure.mjs`(#1389 のツール。拡張する)
+- `tools/cursor/measure.mjs`・`tools/e2e/lib/guest.mjs`(ゲストの画素から CSS px への写像と、ウィンドウ一覧の矩形の取り方)
+- `pm-work/findings/clipboard-1389.md`・`pm-work/findings/webview2-calls-1355.md`(ウィンドウの呼び出しの記録の方式)
 - `tools/smoke/welcome-flow.mjs`(起動と Welcome の閉じ方)
 
 ## やること
@@ -65,24 +65,24 @@ project: signature-studio/3
    - ⑤ #1389 の Copy(`writeText` の経路)を壊さない。Copy が失敗した時の表示は残してよい(③ の規則に従う)。
    - 使い勝手の帰結(報告に正直に書く): 権限が `prompt` では、FL の「貼り付け」は有効で、押すと許可の確認が出る。`denied` では、メニューの「貼り付け」は無効になる。Ctrl+V は、`denied` でも、`paste` イベントの内容で貼り付く。知っている状態が無い時の答えは、Windows の実際の値とは違う。その差を報告に書く。
 
-2. 測定の道具 `tools/clipboard/measure.mjs` を拡張する(既存の項目 `error`・`copied`・`match` は残す)。
-   - 位置は、固定のゲスト座標と倍率で求めない。FL は DPR によって拡大率の段を選び、配置が段ごとに変わる。位置は、DPR ごとに、次のどちらかで実測する。
-     - (a) 差分: 「Paste value」の行。同じ DPR で、ノブを右クリックして新しく現れたメニューの窓(窓の表の、新しく現れた最上位の窓の矩形)の画素を、権限 `denied`(項目は灰色)と `prompt`(有効)の 2 回で取る。窓の矩形の中で画素が違う行の中央を押す。
+2. 測定ツール `tools/clipboard/measure.mjs` を拡張する(既存の項目 `error`・`copied`・`match` は残す)。
+   - 位置は、固定のゲスト座標と倍率で求めない。FL は DPR によって拡大率ステップを選び、配置が段ごとに変わる。位置は、DPR ごとに、次のどちらかで実測する。
+     - (a) 差分: 「Paste value」の行。同じ DPR で、ノブを右クリックして新しく現れたメニューのウィンドウ(ウィンドウ一覧の、新しく現れた最上位のウィンドウ矩形)の画素を、権限 `denied`(項目は灰色)と `prompt`(有効)の 2 回で取る。ウィンドウ矩形の中で画素が違う行の中央を押す。
      - (b) 差分: ノブ。Channel Rack の Volume のノブを、ホイールで 1 目盛り動かす前後の画素を比べ、変化した矩形の中の、ノブの円形の部品の中心を押す。測定の後、値を元に戻す。
-     - (c) 箱の「FLEX (FL)」の行・Ok・名前の欄(F2 で開く窓)は、窓の表の矩形か、同じ差分で求める。
-     - (d) 上の (a)〜(c) が難しい時は、窓の表の矩形からの相対位置を、窓の大きさの比で換算する。
+     - (c) ボックスの「FLEX (FL)」の行・Ok・名前の欄(F2 で開くウィンドウ)は、ウィンドウ一覧の矩形か、同じ差分で求める。
+     - (d) 上の (a)〜(c) が難しい時は、ウィンドウ一覧の矩形からの相対位置を、ウィンドウの大きさの比で換算する。
      - DPR ごとに 1 回求め、その DPR の 3 件で使う。求めるのに失敗したら、その DPR を 1 回やり直す(1 件の失敗で残りを止めない)。
-   - DPR は、1 と、1.01〜3.00 の乱数 3 点(実行ごとに変わる)の、4 点にする。固定の 2.3 は残さない。部屋の大きさは、前回の差分の方式(1836 × 1056 CSS px)を使ってよい。
+   - DPR は、1 と、1.01〜3.00 の乱数 3 点(実行ごとに変わる)の、4 点にする。固定の 2.3 は残さない。ビューポートの大きさは、前回の差分の方式(1836 × 1056 CSS px)を使ってよい。
    - 権限は `prompt`・`denied`・`granted` の 3 通り。CDP の `Browser.grantPermissions`・`Browser.setPermission`・`Browser.resetPermissions` で作る(headless では、`readText` の許可の確認は実際には出ない。だから状態を作る)。
    - ページに計数の仕掛け(`navigator.clipboard.readText`・`read` の呼び出しと、`paste` イベントの数)を入れる。
    - stdout に JSON を 1 行。`runs` は 12 件(権限 3 通り × DPR 4 点)。各件は次の項目。
      - `permission`: 開始時の権限(`prompt`・`denied`・`granted` のいずれか)
      - `dpr`: DPR
-     - `knobMenuShown`: ノブの右クリックで、FL の文脈メニューが出た
+     - `knobMenuShown`: ノブの右クリックで、FL のコンテキストメニューが出た
      - `knobReadCalls`: ノブの右クリックの間に、`readText`・`read` が呼ばれた数
      - `permissionAfterKnob`: 右クリックの後の `navigator.permissions.query` の状態
      - `knobVisibleAlerts`: 右クリックの後、可視の `role="status"`・`role="alert"`・`aria-live` の要素の数(操作の前から見えていた常設の状態表示は数えない)
-     - `pasteEnabledOnKnob`: 右クリックのメニューの「貼り付け」が有効(エンジンの `IsClipboardFormatAvailable` の答えが真)。`granted` の件では、テストが事前に `writeText` で文字列を入れておく
+     - `pasteEnabledOnKnob`: 右クリックのメニューの「貼り付け」が有効(エンジンの `IsClipboardFormatAvailable` の答えが true)。`granted` の件では、テストが事前に `writeText` で文字列を入れておく
      - `ctrlVMatch`: Ctrl+V で、テストが事前に `writeText` で入れた数字の文字列が、エンジンの `GetClipboardData` に届いて一致した
      - `ctrlVReadCalls`: Ctrl+V の間に、`readText`・`read` が呼ばれた数
      - `pasteEventOnCtrlV`: Ctrl+V の間に、ページで `paste` イベントが出た数
@@ -95,10 +95,10 @@ project: signature-studio/3
      - `toastHasClose`: 表示に閉じるボタンがある(表示が無ければ true)
      - `engineState`: 最後のエンジンの状態
    - 1 件の中の手順: ノブの右クリック → 5 秒待つ(表示と権限の状態を見る)→ Ctrl+V → 5 秒待つ → メニューの「貼り付け」→ 5 秒待つ。`prompt` の件は、メニューの貼り付けの後に `Browser.setPermission` で `granted` にし、もう一度メニューの「貼り付け」をする。
-   - top-level の `copyFailure`: `clipboard-write` を `denied` にして、Problems 箱の「FLEX (FL)」の Copy を選ぶ。項目 `toastShown`・`toastHiddenAfter5s`・`toastHasClose`・`toastCount`。
+   - top-level の `copyFailure`: `clipboard-write` を `denied` にして、Problems ボックスの「FLEX (FL)」の Copy を選ぶ。項目 `toastShown`・`toastHiddenAfter5s`・`toastHasClose`・`toastCount`。
    - 使い方: `node tools/clipboard/measure.mjs <bundle の絶対パス> > clip.json`。終了コードは、JSON が書けたら 0。
 
-3. 流れ A〜D の測定: `tools/smoke/welcome-flow.mjs` を同じ道具で走らせ、4 行(A・B・C・D)が在ること、各行の判定(`error`・`state`・`standIn`・`trapped`・`hostErrors`・`opened`)が通ること、流れ B と D で `welcomeClosed` が真であること。
+3. 流れ A〜D の測定: `tools/smoke/welcome-flow.mjs` を同じツールで走らせ、4 行(A・B・C・D)が在ること、各行の判定(`error`・`state`・`standIn`・`trapped`・`hostErrors`・`opened`)が通ること、流れ B と D で `welcomeClosed` が trueであること。
 
 4. 報告に書く: 呼び出しの記録(0 の並び)、`paste` イベントの有無、採った方式と理由、使い勝手の帰結、`runs` の 12 件の値、`copyFailure`、流れ A〜D の結果、`elapsedMs` と `preBootBytes` の値、下の「既知の限界」の各点。
 
@@ -110,28 +110,28 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 判定の基準(受け入れのコマンドの各段の結果)
 
-- `tools/clipboard/measure.mjs` の JSON: `error` が null・`copied` と `match` が真・`runs` が 12 件・DPR の点が 4 つ(1 と、1.01〜3.00 の 3 点)・権限の 3 通りが各 4 件。
-- 全ての件で、`knobMenuShown` が真・`engineState` が engine-idle・`permissionAfterKnob` が `permission` と同じ・`knobVisibleAlerts` が 0・`ctrlVMatch` が真・`ctrlVReadCalls` が 0・`pasteEventOnCtrlV` が 1・`permissionAfterCtrlV` が `permission` と同じ・`toastHiddenAfter5s` が真・`toastHasClose` が真・`toastCount` が 1 以下。
-- `prompt` の件: `knobReadCalls` が 0・`pasteEnabledOnKnob` が真・`menuPasteReadCalls` が 1 以上・`menuPasteMatch` が真(`Browser.setPermission` の後の貼り付け)・`toastOnMenuPaste` が偽。
-- `denied` の件: `knobReadCalls` が 0・`menuPasteReadCalls` が 0・`toastOnMenuPaste` が真。
-- `granted` の件: `knobReadCalls` が 1 以下・`pasteEnabledOnKnob` が真・`menuPasteMatch` が真・`toastOnMenuPaste` が偽。
-- `copyFailure`: `toastShown` が真・`toastHiddenAfter5s` が真・`toastHasClose` が真・`toastCount` が 1 以下。
-- 流れ A〜D の 4 行が在り、各行が `error` が null・`state` が engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が真。流れ B と D は `welcomeClosed` が真。4 流れの `elapsedMs` の最大が 12,500 以下。`preBootBytes` の最大が 314,368,711 以下。
-- 校正の走査(`--calibration`)の JSON: `calibrations` が 51 件。DPR を並べ直すと 1.00・1.04・…・3.00 で、全件の `ok` が真。通る組と、`ok` が偽の 1 件を含む組は、判定で落ちる(合成データで確かめた)。
+- `tools/clipboard/measure.mjs` の JSON: `error` が null・`copied` と `match` が true・`runs` が 12 件・DPR の点が 4 つ(1 と、1.01〜3.00 の 3 点)・権限の 3 通りが各 4 件。
+- 全ての件で、`knobMenuShown` が true・`engineState` が engine-idle・`permissionAfterKnob` が `permission` と同じ・`knobVisibleAlerts` が 0・`ctrlVMatch` が true・`ctrlVReadCalls` が 0・`pasteEventOnCtrlV` が 1・`permissionAfterCtrlV` が `permission` と同じ・`toastHiddenAfter5s` が true・`toastHasClose` が true・`toastCount` が 1 以下。
+- `prompt` の件: `knobReadCalls` が 0・`pasteEnabledOnKnob` が true・`menuPasteReadCalls` が 1 以上・`menuPasteMatch` が true(`Browser.setPermission` の後の貼り付け)・`toastOnMenuPaste` が false。
+- `denied` の件: `knobReadCalls` が 0・`menuPasteReadCalls` が 0・`toastOnMenuPaste` が true。
+- `granted` の件: `knobReadCalls` が 1 以下・`pasteEnabledOnKnob` が true・`menuPasteMatch` が true・`toastOnMenuPaste` が false。
+- `copyFailure`: `toastShown` が true・`toastHiddenAfter5s` が true・`toastHasClose` が true・`toastCount` が 1 以下。
+- 流れ A〜D の 4 行が在り、各行が `error` が null・`state` が engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。流れ B と D は `welcomeClosed` が true。4 流れの `elapsedMs` の最大が 12,500 以下。`preBootBytes` の最大が 314,368,711 以下。
+- 校正の走査(`--calibration`)の JSON: `calibrations` が 51 件。DPR を並べ直すと 1.00・1.04・…・3.00 で、全件の `ok` が true。通る組と、`ok` がモックの 1 件を含む組は、判定で落ちる(合成データで確かめた)。
 - 単体テスト(`npm test --prefix app`)が通る。
 
 ## 前回の試行で分かったこと(2 回目)
 
-前回の試行(run 45524225325。判定の段で落ちた)の結果。次の作業者は artifact を読めないので、要点をここに書く。
+前回の試行(run 45524225325。判定ステップで落ちた)の結果。次の作業者は artifact を読めないので、要点をここに書く。
 
-- 作業者の受け入れは、DPR 1 と 2.3 の 6 件が全て通った。判定の段で、乱数の DPR が 1.56 の回だけ落ちた。commit は push されていない(判定で落ちたため)。前回の差分は作業者の artifact(`agent-1406`・`work.diff`)に在る。作業ツリーに取り込まれていれば、土台にしてよい。
-- 落ちた内容: DPR 1.56 の回で、`menuPasteMatch` が prompt と granted の両方で偽、denied で `toastOnMenuPaste` が偽。「貼り付け」の項目を押せていなかった。
-- 原因: 位置を、固定のゲスト座標 × 箱の幅から求めた倍率で換算していた。FL は DPR によって拡大率の段を選び、配置が段ごとに変わる。DPR 1.56 は別の段に入る。だから、位置は実測で求める(上の「やること」の 2)。DPR 1 と 2.3 は偶然通った。
+- 作業者の受け入れは、DPR 1 と 2.3 の 6 件が全て通った。判定ステップで、乱数の DPR が 1.56 の回だけ落ちた。commit は push されていない(判定で落ちたため)。前回の差分は作業者の artifact(`agent-1406`・`work.diff`)に在る。作業ツリーに取り込まれていれば、土台にしてよい。
+- 落ちた内容: DPR 1.56 の回で、`menuPasteMatch` が prompt と granted の両方で偽、denied で `toastOnMenuPaste` が false。「貼り付け」の項目を押せていなかった。
+- 原因: 位置を、固定のゲスト座標 × ボックスの幅から求めた倍率で換算していた。FL は DPR によって拡大率ステップを選び、配置が段ごとに変わる。DPR 1.56 は別ステップに入る。だから、位置は実測で求める(上の「やること」の 2)。DPR 1 と 2.3 は偶然通った。
 - 前回の `paste` イベントが出なかった原因: `app/src/input/keymap.ts` の `keyPolicy` が、Ctrl+V の keydown を既定の動作ごと止めていた。前回の差分では、Ctrl+V を転送し、既定の動作を止めない形(`prevent: false`)に直した。直した後は、`pasteEventOnCtrlV` が 1 で、中身は一致した。
 - 右クリックの `GetClipboardData`: FL は、右クリックの時に文字列を数値として解釈できるかで「貼り付け」の有効・無効を決める。英数字の文字列では、`IsClipboardFormatAvailable` が 1 でも無効に描かれた。だから、測定の文字列は数字にする。知っている状態が無い時は、数値の `"0"` を返す(読まない)。
 - `granted` の右クリックでは、形式の一覧のための `navigator.clipboard.read()` が 1 回走る(内容は読まず、確認も出ない)。
 - headless の Chrome では、`readText()` の許可の確認は実際には出ず、失敗して空が返った。許可の状態は `Browser.setPermission` で作る。
-- 測定の道具の直した点: 部屋の大きさを 1836 × 1056 CSS px のまま保つ。ただし、拡大率の段が変わる DPR では、位置の換算が外れる(上の原因)。
+- 測定ツールの直した点: ビューポートの大きさを 1836 × 1056 CSS px のまま保つ。ただし、拡大率ステップが変わる DPR では、位置の換算が外れる(上の原因)。
 - ページ常設の状態表示(`audio-status`・`status`・`taskbar`)は、操作の前から見えているので、表示の数に入れない。
 - 前回の差分は、Copy が失敗した時の表示を残している。この表示も、5 秒で消え、閉じるボタンが在り、重ねないことを、受け入れに入れた。
 - 前回の差分(artifact の `work.diff`)には、`pm-work/findings/clipboard-1406.md`(直す前の記録と、6 件の表)が含まれる。この Issue の報告は、同じ形で、12 件と `copyFailure` を書く。
@@ -140,24 +140,24 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 数値は runner の値(nproc 4。測定の終わりの loadavg 2.02・2.22・2.13)。前回の差分(16 ファイル。`pm-work/findings/clipboard-1406.md` を含む)は、`.prior-work.md` の取り込みで作業ツリーに入る。
 
-- 判定は失敗。失敗の段は、受け入れの `clip.json` の判定。乱数の DPR 1.44 の回だけ落ちた。前の段は全て通った: `npm run build`・`fe-build engine`・`fe-build bundle`・`boot-bundle`(engine-idle・standIn false・elapsedMs 11,231)・`npm test --prefix app`。
+- 判定は失敗。失敗ステップは、受け入れの `clip.json` の判定。乱数の DPR 1.44 の回だけ落ちた。前のステップは全て通った: `npm run build`・`fe-build engine`・`fe-build bundle`・`boot-bundle`(engine-idle・standIn false・elapsedMs 11,231)・`npm test --prefix app`。
 - 落ちた内容: DPR 1.44 の 3 件(prompt・denied・granted)が `error: "no calibration at this DPR"`。校正の行は `calibration {"dpr":1.44,"ok":false}`。ノブは見つかった(`knob` の wheelBox 49x60・ホイールの位置 626,234)が、校正の出力に `row`(メニューの行の差分)が無い。
 - 通った DPR: DPR 1(校正 ok・prompt・denied・granted の全件 ok)、乱数の 1.77(校正 ok・wheelBox 57x61)、1.81(校正 ok・wheelBox 57x61)。`copyFailure` は DPR 1 で通った(`toastShown` true・`toastHiddenAfter5s` true・`toastHasClose` true・`toastCount` 1・`toastEpisodes` [5000])。
 - 作業者の手元の判定(乱数の DPR は 1・1.92・2.53・1.13)は全て通っていた。落ちたのは、この run の乱数の 1.44 だけ。乱数の DPR は実行ごとに変わるので、どの DPR で落ちるかは、run の前には分からない。
-- 1.44 の位置: DPI に換算すると約 138(96 × 1.44 = 138.24)。FL の拡大率の段の境界の近く(推定)。ノブの大きさ(wheelBox)は段で変わる(1.44 で 49x60、1.77 と 1.81 で 57x61)。
+- 1.44 の位置: DPI に換算すると約 138(96 × 1.44 = 138.24)。FL の拡大率ステップの境界の近く(推定)。ノブの大きさ(wheelBox)は段で変わる(1.44 で 49x60、1.77 と 1.81 で 57x61)。
 - 今の差分の方式: 問い合わせは新しい非同期の import `fle_clip_host_probe`(知っている文字列 → denied は無 → granted は形式の一覧 → prompt で知らなければ在る)。FL の `GetClipboardData` は、読まずに答える(知っている文字列。無ければ数値の `"0"`)。Ctrl+V は `app/src/input/keymap.ts` の `keyPolicy` が既定の動作を止めないように直した(直す前は `paste` が 0 回)。
-- 位置: ノブとメニューの行は差分で求める。Ok は子窓の表に無いので、幅の比の式で求め、閉じる操作で窓が消えることを確かめる。名前の欄(F2)は、式の候補で F2 が名前の窓を開けば採る。
+- 位置: ノブとメニューの行は差分で求める。Ok は子ウィンドウ一覧に無いので、幅の比の式で求め、閉じる操作でウィンドウが消えることを確かめる。名前の欄(F2)は、式の候補で F2 が名前のウィンドウを開けば採る。
 - 表示: 同時に 1 つ・5 秒で消える・閉じるボタン・貼り付けと Copy の結果でだけ出る(`copyFailure` の表示も同じ規則で消える)。
 - 作業者の commit は `75168a44`(ローカルのみ。push されていない)。作業者の判定の記録は、`pm-work/findings/clipboard-1406.md` の差分にある。
 - 既知の限界(依頼者の判断): キーボードでメニューを開いた直後の貼り付けは、右クリックの問い合わせと誤認しうる。`granted` の右クリックでは、形式の一覧のための `read()` が 1 回走る(内容は読まず、確認も出ない)。headless では `readText` の許可の確認が出ないので、許可の確認は実機で確かめる。
 
 ## 3 回目の試行でやること(PM の決定)
 
-1. **校正が落ちる理由を特定する**: DPR を 1.00 から 3.00 まで 0.04 刻み(51 点)で、校正だけ(起動と校正。権限の 3 通りは測らない。1 点約 40 秒)走らせ、どの DPR で `ok` が false になるかを表にして、`pm-work/findings/clipboard-1406.md` に書く。走らせる道具は、`tools/clipboard/measure.mjs` に校正だけの走査(`--calibration`)として足す。出力の JSON は `calibrations` の配列で、1 点ごとに `dpr` と `ok` を持つ(51 件)。
-2. **直す**: 失敗する DPR で、ノブの位置とメニューの行を求められるようにする。位置の求め方を、FL の拡大率の段に追随させる(窓の表の窓の矩形の比から)。段の境界では、段ごとの候補を試し、ノブの差分とメニューの窓の矩形の両方で確かめる。
+1. **校正が落ちる理由を特定する**: DPR を 1.00 から 3.00 まで 0.04 刻み(51 点)で、校正だけ(起動と校正。権限の 3 通りは測らない。1 点約 40 秒)走らせ、どの DPR で `ok` が false になるかを表にして、`pm-work/findings/clipboard-1406.md` に書く。走らせるツールは、`tools/clipboard/measure.mjs` に校正だけの走査(`--calibration`)として足す。出力の JSON は `calibrations` の配列で、1 点ごとに `dpr` と `ok` を持つ(51 件)。
+2. **直す**: 失敗する DPR で、ノブの位置とメニューの行を求められるようにする。位置の求め方を、FL の拡大率ステップに追随させる(ウィンドウ一覧のウィンドウ矩形の比から)。段の境界では、段ごとの候補を試し、ノブの差分とメニューのウィンドウ矩形の両方で確かめる。
 3. **受け入れ**: 乱数の DPR 3 点と DPR 1 の 12 件が、元のまま全て通る。加えて、校正の表(`--calibration`)で、全 51 点が `ok`。
 4. この Issue は、ほぼ完了している。再開で、校正を直し、受け入れを通して commit して終える。
-5. 受け入れの鎖は、エンジンの作り直し(約 35 分)・12 件の測定(約 16 分)・校正の走査(約 34 分)を含み、約 90 分ある。作業者は、段ごとに分けて実行してよい。判定は、鎖の全体を 1 回で見る(ジョブの上限は 5 時間 50 分)。
+5. 受け入れのチェーンは、エンジンの作り直し(約 35 分)・12 件の測定(約 16 分)・校正の走査(約 34 分)を含み、約 90 分ある。作業者は、段ごとに分けて実行してよい。判定は、チェーンの全体を 1 回で見る(ジョブの上限は 5 時間 50 分)。
 
 ## 報告の規則
 
@@ -170,7 +170,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
   - `granted` の右クリックでは、形式の一覧のための `read()` が 1 回走る(内容は読まず、確認も出ない)。
   - headless では `readText` の許可の確認が出ないので、許可の確認は、実機での確認が要る。この Issue では確かめていない。
   - Copy が失敗した時の表示は残す(依頼者の指示は「貼り付けの結果としてだけ」だが、Copy の表示は同じ規則で消える)。広げすぎかどうかは、依頼者が判断する。
-  - 位置は、拡大率の段の境界では外れうる。乱数の 3 点は、その境界を必ず踏むとは限らない。
+  - 位置は、拡大率ステップの境界では外れうる。乱数の 3 点は、その境界を必ず踏むとは限らない。
 
 ## 制約
 
@@ -183,7 +183,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 作業の進め方
 
 - 開始の時刻を、最初に `date -u` で記録する。4 時間 30 分を過ぎたら、受け入れが通らなくても、作業ツリーを commit し、報告を書いて終える。
-- 作業ツリーに前回の差分(`.prior-work.md` の取り込み)が在れば、最初に読み、土台にする。前回の製品の変更(Ctrl+V の `keyPolicy`、問い合わせの非同期の import、ページ側の `clipboard.ts`)は残してよい。直すのは、位置の求め方と、測定の道具の項目(上の「やること」の 2)。
+- 作業ツリーに前回の差分(`.prior-work.md` の取り込み)が在れば、最初に読み、土台にする。前回の製品の変更(Ctrl+V の `keyPolicy`、問い合わせの非同期の import、ページ側の `clipboard.ts`)は残してよい。直すのは、位置の求め方と、測定ツールの項目(上の「やること」の 2)。
 - engine の作り直しは約 35 分。1 回の試行で、ビルドは数回まで。実験は、記録と trace をまとめた 1 回のビルドで行う。
 - ビルドは、フォアグラウンドで、シェルツールの `timeout` 引数に 5400000 を渡して待つ。背景で起動して待たない。
 - blend2d の取得(GitHub)が 403 で落ちたら一時的。受け入れのコマンドは `lift/out-app/b2d-src` を消してから作り直すので、そのまま再試行する。

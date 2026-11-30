@@ -13,28 +13,28 @@ project: "signature-studio/3"
 
 ## 目的
 
-依頼者の指示に沿う範囲: FL が読みに行く共有の DLL のうち、日常の機能に要る物を、実モジュールにする。この束は `Shared\EasyFLAC_x64.dll`(FLAC の音声)の 1 本。
+依頼者の指示に沿う範囲: FL が読みに行く共有の DLL のうち、日常の機能に要る物を、実モジュールにする。このバッチは `Shared\EasyFLAC_x64.dll`(FLAC の音声)の 1 本。
 
 ## 背景
 
 - 分類(#{{225}}。`pm-work/findings/shared-dll-inventory.md`)では、日常の機能に要る(a)。FLAC のサンプルの読み込み(demo の曲の中に `.flac` のサンプルが在る: `JL Hat 184 Closed Hat 02.flac`)に要る見込み。
-- 計測では、この DLL の要求は出なかった(未計測)。FLAC の書き出し(`File > #9 > #3`。窓の題名 `Rendering to ?untitled.flac`)は、保存のファイルを 1 つ増やした。読み込みの要求は、この計測の操作には無い。
+- 計測では、この DLL の要求は出なかった(未計測)。FLAC の書き出し(`File > #9 > #3`。ウィンドウの題名 `Rendering to ?untitled.flac`)は、保存のファイルを 1 つ増やした。読み込みの要求は、この計測の操作には無い。
 - 一覧の綴り: `Shared\EasyFLAC_x64.dll`(394,240 B・SHA-256 cd2d670f29381613d496be517d7e90bfcb5c3aae9ee3bf43ccffdf84612bfd69・依存は kernel32)。
 - `ci/extract-dlls.tsv` に行は無い。
-- 要求の操作(どの読み込みで FLAC の DLL を求めるか)は、この下書きの時点で観測していない。束の作業の最初に、FLAC のサンプルを含む曲(demo の中から選ぶ)を開いて、`tools/shared-dll/measure.mjs` の計測の出力で、要求の操作を確かめて報告する。観測できなければ、その旨を書いて止まる(推測で値を決めない)。
+- 要求の操作(どの読み込みで FLAC の DLL を求めるか)は、この下書きの時点で観測していない。バッチの作業の最初に、FLAC のサンプルを含む曲(demo の中から選ぶ)を開いて、`tools/shared-dll/measure.mjs` の計測の出力で、要求の操作を確かめて報告する。観測できなければ、その旨を書いて止まる(推測で値を決めない)。
 
 ## 入れ方
 
 - `lift/plugins/easyflac/plugin.tsv` を 1 つ足す。見出しは 8 列(`key`・`guest`・`role`・`sha256`・`size`・`hook`・`args`・`omit`)、区切りは TAB。
 - key: `easyflac_x64.dll`(bare 名 `EasyFLAC_x64.dll` を小文字にした物。要求が bare 名で来るかは、上の観測で確かめる)。guest は `Shared\EasyFLAC_x64.dll`、role は `補助`。sha256・size は上の値。
-- role を `補助` にする理由: `Shared\` の DLL は Plugin database の項目ではない。入口(export の `CreatePlugInstance`)を持たない DLL は補助(`tools/plugin-classes/plugin-classes.mjs` の定義)。`本体` にすると、`plugin_db_names` がその folder 名 `Shared` を Plugin database の項目名にし、誤った項目を作る。補助の行は Plugin database に項目を作らない。この DLL が入口を持たないことは、束の作業で export を確かめて報告する。
-- `hook`・`omit`・`args`: 手で推測しない。束の作業で `fe-pe`・`fe-lift` の結果から決めて、報告に書く。
-- `ci/extract-dlls.tsv`: 行を足す必要があるかを確かめる(作業の木に取り出されていないなら、足す)。足した場合は、`plugin.tsv` が main に入ったときに外す。注意(確認済み): 抽出の表は `ci/extract-dlls.tsv` の行と `lift/plugins/*/plugin.tsv` の行の和で(`pm-work/workflow-design.md` の抽出の段)、plugin.tsv の行でも抽出される。表の行を足すなら、plugin.tsv と同じ commit で外す。
+- role を `補助` にする理由: `Shared\` の DLL は Plugin database の項目ではない。入口(export の `CreatePlugInstance`)を持たない DLL は補助(`tools/plugin-classes/plugin-classes.mjs` の定義)。`本体` にすると、`plugin_db_names` がその folder 名 `Shared` を Plugin database の項目名にし、誤った項目を作る。補助の行は Plugin database に項目を作らない。この DLL が入口を持たないことは、バッチの作業で export を確かめて報告する。
+- `hook`・`omit`・`args`: 手で推測しない。バッチの作業で `fe-pe`・`fe-lift` の結果から決めて、報告に書く。
+- `ci/extract-dlls.tsv`: 行を足す必要があるかを確かめる(作業ツリーに取り出されていないなら、足す)。足した場合は、`plugin.tsv` が main に入ったときに外す。注意(確認済み): 抽出の表は `ci/extract-dlls.tsv` の行と `lift/plugins/*/plugin.tsv` の行の和で(`pm-work/workflow-design.md` の抽出ステップ)、plugin.tsv の行でも抽出される。表の行を足すなら、plugin.tsv と同じ commit で外す。
 
 ## 前提
 
 - guest が `Shared\...` の 2 要素のため、既存の検査(`lift/crates/fe-build/src/plugins.rs` の `validate`・`plugin_db_names`、`app/scripts/lib/plugin-rows.mjs` の `validate`)は通らない(`validate` は guest を 3 要素以上と求める。`plugin_db_names` は guest の後ろから 2 番目の要素(`Shared`)を Plugin database の名にするため、そのままでは誤った項目を作る)。
-- `plugin_db_names` は、本体の行を 1 つ要求する(本体の行が 0 の folder は、`want one` で落ちる)。補助だけの束を通すには、この要求を直す必要がある。
+- `plugin_db_names` は、本体の行を 1 つ要求する(本体の行が 0 の folder は、`want one` で落ちる)。補助だけのバッチを通すには、この要求を直す必要がある。
 - この 2 点は #{{187}} の作業で直る見込み。#{{187}} の 4 回目の節は、guest の要素数と、role と名の扱いを、両方の検査と同じ commit で直す、と書く。この下書きの時点で #{{187}} は open で、main には無い。main の版で確かめる。直っていなければ、報告して止まる。
 - blocked_by: #{{227}}(WavPack と OGG)が main に入ってから起動する。両方が `ci/extract-dlls.tsv` を触りうるため、順に流す。
 
@@ -53,7 +53,7 @@ test -f lift/plugins/easyflac/plugin.tsv && npm run build --prefix app && cargo 
 
 ## 読む物
 
-- `inputs/shared-dll-requests.tsv`・`pm-work/findings/shared-dll-inventory.md`(この束の入力)
+- `inputs/shared-dll-requests.tsv`・`pm-work/findings/shared-dll-inventory.md`(このバッチの入力)
 - `pm-work/findings/shared-dll-measure.jsonl`(計測の出力。`open-demo` と `file-9-3` の行)
 - `lift/runtime/fle_load.c`(`load_by_name`・`not_found`)・`lift/runtime/fle_realmod.c`
 - `lift/plugins/sytrus/plugin.tsv`(見出しと行の書式)

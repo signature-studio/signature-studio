@@ -26,19 +26,19 @@ export const INSERT_MARK = '#1535';
 export const EXTERNAL_MARK = '#1324';
 
 const STEP_TEXT = {
-  window: ['窓が開く(窓の表のクラス・題名に、プラグインの名前が出る)', 'Mixer の挿入 1 の Slot 1 → picker → Plugin database の項目'],
-  param: ['パラメータを 1 つ変える(窓の画素の SHA-256 が変わる)', '窓の中を縦にドラッグする(40 画素)'],
-  audio: ['音声を処理する(Generators は再生中の非無音の量子が 0 より大きい)', 'Space で再生し、audio.detail().nonSilentQuanta を 2 秒見る'],
+  window: ['ウィンドウが開く(ウィンドウ一覧のクラス・タイトルに、プラグイン名が出る)', 'Mixer の挿入 1 の Slot 1 → picker → Plugin database の項目'],
+  param: ['パラメータを 1 つ変える(ウィンドウのピクセルの SHA-256 が変わる)', 'ウィンドウの中を縦にドラッグする(40 ピクセル)'],
+  audio: ['音声を処理する(Generators は再生中の非無音のクォンタムが 0 より大きい)', 'Space で再生し、audio.detail().nonSilentQuanta を 2 秒見る'],
   stop: ['engine が止まらない(engine-idle のまま)', '手順の後の engine の状態'],
 };
 
 /** the feature rows of the hand-written tools and presets (kind, name, expected, how) */
 const TOOL_FEATURES = [
   ['plugins/window/mixer-slot-picker', 'window', 'Mixer の挿入スロットの picker', 'picker の drop-down が開く(More plugins・Plugin database・表示の切替)', 'Insert 1 を 2 回押し(遅い二度押し) → Slot 1 を押す'],
-  ['plugins/window/plugin-database', 'window', 'Plugin database(Browser の窓)', 'picker の Plugin database の項目で、Browser が Plugin database を出し、engine が Installed を読む', 'picker の項目(DB_ITEM)'],
+  ['plugins/window/plugin-database', 'window', 'Plugin database(Browser ウィンドウ)', 'picker の Plugin database の項目で、Browser が Plugin database を出し、engine が Installed を読む', 'picker の項目(DB_ITEM)'],
   ['plugins/list/plugin-database-entries', 'list', 'Plugin database の件数', 'Installed の一覧の件数が出る(engine の enum-dir の行)', 'Plugin database を開いた後の engine のログ'],
-  ['plugins/select/plugin-database-item', 'select', 'Plugin database の項目を選ぶ', '項目を選ぶと、Browser の画素が変わる', 'Installed の行を押す'],
-  ['plugins/window/plugin-manager', 'window', 'Plugin Manager の窓', 'Options の項目で PluginManager.exe が起動し、Plugin Manager の窓が出る(#1499)', 'Options の項目を順に選ぶ'],
+  ['plugins/select/plugin-database-item', 'select', 'Plugin database の項目を選ぶ', '項目を選ぶと、Browser のピクセルが変わる', 'Installed の行を押す'],
+  ['plugins/window/plugin-manager', 'window', 'Plugin Manager ウィンドウ', 'Options の項目で PluginManager.exe が起動し、Plugin Manager ウィンドウが出る(#1499)', 'Options の項目を順に選ぶ'],
   ['plugins/stop/plugin-manager', 'stop', 'Plugin Manager の起動後の engine', 'Plugin Manager を起動した後、10 秒 engine-idle のまま', 'Options の項目の後'],
   ['plugins/preset/sytrus-load', 'preset', 'Sytrus のプリセットの読み込み', 'プリセットを読み込み、パラメータの値が変わる', 'Plugin database の Sytrus の項目'],
   ['plugins/preset/fruity-balance-load', 'preset', 'Fruity Balance のプリセットの読み込み', 'プリセットを読み込み、パラメータの値が変わる', 'Plugin database の Fruity Balance の項目'],

@@ -10,11 +10,11 @@
 - 前後で差は見えない(範囲が重なる)。負荷の有無でも差は見えない。
 - 測定の目的(分離が圧迫を減らしたか)は、この結果で答えられた。残る要因は次の節の候補。
 
-## 結果(窓 10 秒、各条件 n=3)
+## 結果(ウィンドウ 10 秒、各条件 n=3)
 
-負荷の定義: デスクトップ中央で半径 30 px の円を 50 ms ごとに CDP のマウス移動で動かし、10 秒の窓で続けた。
+負荷の定義: デスクトップ中央で半径 30 px の円を 50 ms ごとに CDP のマウス移動で動かし、10 秒の計測区間で続けた。
 
-| 負荷 | 版 | underrunDelta(窓 10 秒、平均(範囲)) | engineGapFrames 増分(平均(範囲)) | presentsDelta(平均) |
+| 負荷 | 版 | underrunDelta(ウィンドウ 10 秒、平均(範囲)) | engineGapFrames 増分(平均(範囲)) | presentsDelta(平均) |
 |---|---|---|---|---|
 | UI | 前 | 257(199〜301) | 39,298(33,268〜46,580) | 30 |
 | UI | 後 | 267(238〜289) | 51,955(45,170〜55,710) | 27 |
@@ -63,23 +63,23 @@
 
 ## 取れなかった項目
 
-- compose の回数と時間: 道具の JSON に出ないため、確認できない。
+- compose の回数と時間: ツールの JSON に出ないため、確認できない。
 - 書き込みの遅延の分布: JSON には合計と直近 60 秒の値だけがある。`engineSkippedFrames`・`engineLateWrites` は JSON に出ないため、確認できない。
 - quantum ごとのジッタと AudioWorklet の CPU 時間: 取れていない。
 - P3(Song Mode)は判定していない。所定のプロジェクトが無く、全 12 回で `nonSilentQuanta` が 0(無音の出力)。耳の確認も行っていない。
 
 ## 手順
 
-1. 測定の道具は `tools/p3-audio-probe/measure.mjs`(#1303)。`--load ui` は窓の間、ポインタを 50 ms ごとに動かす。`--load none` は動かさない対照。stdout に JSON 1 行、stderr にログ。engineGapFrames の増分は、stderr の from・to の行から取った。
+1. 測定ツールは `tools/p3-audio-probe/measure.mjs`(#1303)。`--load ui` はウィンドウの間、ポインタを 50 ms ごとに動かす。`--load none` は動かさない対照。stdout に JSON 1 行、stderr にログ。engineGapFrames の増分は、stderr の from・to の行から取った。
 2. 分離の後の版(main)は、app と lift をビルドし(`npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`fe-build engine`、`fe-build bundle`)、boot-bundle で起動を確認してから、`--load ui` を 3 回、`--load none` を 3 回測った。
-3. 分離の前の版は、worktree(14fad0bf)で作った。道具は main と `cmp` で同一のものを worktree にコピーして使った(main の道具で前の bundle を測ると、main の app が配信されるため)。FL のバイナリ(`lift/out-app/host`)が worktree に無いので、main の抽出物を symlink で張った。配信された dist に `fl-render`(描画の Worker)が無いことを確かめた(分離の後の dist には在る)。同じ条件で 6 回測った。
+3. 分離の前の版は、worktree(14fad0bf)で作った。ツールは main と `cmp` で同一のものを worktree にコピーして使った(main のツールで前の bundle を測ると、main の app が配信されるため)。FL のバイナリ(`lift/out-app/host`)が worktree に無いので、main の抽出物を symlink で張った。配信された dist に `fl-render`(描画の Worker)が無いことを確かめた(分離の後の dist には在る)。同じ条件で 6 回測った。
 4. 判定: 各回の JSON で、`error` が null、AudioContext が running、`presentsDelta` が 0 より大きい(負荷が効いている)、全 12 回で `nonSilentQuanta` が 0 であることを確かめた。
 5. 後片付け: worktree と一時ファイルを消した。製品のコード(app/・lift/・ci/)は変えていない。
 
 ## 受け入れコマンドとの差
 
-1. `$RUNNER_TEMP` を、リポジトリ内の `.tmp-c2-run` に向けた(AGENTS.md の「リポジトリの外に作らない」)。stderr は、窓の開始値のためにログへ取った。
-2. 分離の前の版は、`measure.mjs` を worktree にコピーして測った。main の道具で前の bundle を測ると、道具が main の app を配信してしまうため。
+1. `$RUNNER_TEMP` を、リポジトリ内の `.tmp-c2-run` に向けた(AGENTS.md の「リポジトリの外に作らない」)。stderr は、ウィンドウの開始値のためにログへ取った。
+2. 分離の前の版は、`measure.mjs` を worktree にコピーして測った。main のツールで前の bundle を測ると、ツールが main の app を配信してしまうため。
 3. worktree には FL のバイナリ(`lift/out-app/host`)が無いので、main の抽出物を symlink で張った。受け入れの手順にはこの張り方が無く、判定の再実行は `error: gen-all: lift/out-app/host/lift/out-ext/dsp_ippv2_x64.dll: No such file or directory` で落ちた(judge の出力)。そのため、Issue に `failed` が付いた。
 4. `--load none` の対照は、Issue の指定に無い追加。残る要因を絞るために取った。
 5. 最後の判定(JSON の検査と `test -s`)は、findings を書いた後に実行し、通った。

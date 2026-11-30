@@ -25,8 +25,9 @@ export interface SceneUpd { lid: number; x0: number; y0: number; x1: number; y1:
 export interface SceneState { width: number; height: number; gen: number; flags: number; background: number; windows: SceneWin[]; updates: SceneUpd[] }
 
 export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | null {
-  if (ptr === 0) return null;
-  const dv = new DataView(buffer, ptr, SCENE_HEADER_BYTES + SCENE_MAX_WINDOWS * SCENE_WIN_BYTES + SCENE_MAX_UPDATES * SCENE_UPD_BYTES);
+  const base = ptr >>> 0;
+  if (base === 0) return null;
+  const dv = new DataView(buffer, base, SCENE_HEADER_BYTES + SCENE_MAX_WINDOWS * SCENE_WIN_BYTES + SCENE_MAX_UPDATES * SCENE_UPD_BYTES);
   if (dv.getUint32(0, true) !== SCENE_MAGIC || dv.getUint32(4, true) !== SCENE_VERSION) return null;
   const nw = Math.min(dv.getUint32(20, true), SCENE_MAX_WINDOWS), nu = Math.min(dv.getUint32(24, true), SCENE_MAX_UPDATES);
   const windows: SceneWin[] = [];
@@ -46,7 +47,7 @@ export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | nu
 
 /** the generation of the scene at `ptr` (the header's gen word); see deskGen (desk.ts) */
 export function sceneGen(buffer: ArrayBufferLike, ptr: number): number {
-  return new DataView(buffer, ptr, SCENE_HEADER_BYTES).getUint32(16, true);
+  return new DataView(buffer, ptr >>> 0, SCENE_HEADER_BYTES).getUint32(16, true);
 }
 
 /** the part of the engine's exports the GL presenter uses (on top of the compositor's resync / describe) */
@@ -119,23 +120,45 @@ void main() {
  * The platform decides; no person, URL or setting does.
  */
 export const GL_MIN_TEXTURE_SIZE = 8192;
-export function webgl2Usable(make: () => { getContext(kind: 'webgl2', attrs?: WebGLContextAttributes): Gl | null }): boolean {
+const SOFTWARE_GL_RE = /swiftshader|llvmpipe|softpipe|software rasterizer|microsoft basic render|lavapipe/i;
+
+export function webgl2Probe(make: () => { getContext(kind: 'webgl2', attrs?: WebGLContextAttributes): Gl | null }): { usable: boolean; software: boolean } {
   try {
     const gl = make().getContext('webgl2', { failIfMajorPerformanceCaveat: true });
-    if (!gl) return false;
+    if (!gl) return { usable: false, software: false };
     const ok = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) >= GL_MIN_TEXTURE_SIZE;
+    let renderer = '';
+    try {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info') as { UNMASKED_RENDERER_WEBGL?: number } | null;
+      if (dbg && typeof dbg.UNMASKED_RENDERER_WEBGL === 'number') {
+        const u = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+        if (typeof u === 'string') renderer = u;
+      }
+      if (!renderer && typeof gl.RENDERER === 'number') {
+        const r = gl.getParameter(gl.RENDERER);
+        if (typeof r === 'string') renderer = r;
+      }
+    } catch { /* probe best-effort */ }
     gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return ok;
-  } catch { return false; }
+    return { usable: ok, software: SOFTWARE_GL_RE.test(renderer) };
+  } catch { return { usable: false, software: false }; }
+}
+
+export function webgl2Usable(make: () => { getContext(kind: 'webgl2', attrs?: WebGLContextAttributes): Gl | null }): boolean {
+  return webgl2Probe(make).usable;
 }
 
 /** the part of the WebGL2 API this file calls: WebGL2RenderingContext satisfies it; a test passes a recorder */
 export type Gl = WebGL2RenderingContext;
 export interface GlSurface { width: number; height: number; getContext(kind: 'webgl2', attrs?: WebGLContextAttributes): Gl | null }
+export interface GlDeskOptions {
+  /** Only enable preserveDrawingBuffer + scissor partial redraw on CPU software GL (SwiftShader/llvmpipe); real GPUs use zero-copy swapchain flip (preserveDrawingBuffer: false). */
+  partialScissor?: boolean;
+}
 
 interface Tex { tex: WebGLTexture; w: number; h: number }
 interface Rect { x0: number; y0: number; x1: number; y1: number }
-/** more written rectangles than this in one present are drawn as their bounding box (one clear and one pass of the windows, not one each) */
+/** more written rectangles than this in one present (software GL path only) are drawn as their bounding box */
 const MERGE_ABOVE = 8;
 
 /** the written rectangles on the screen, clipped to it and without the empty ones */
@@ -151,23 +174,32 @@ export class GlDeskPresenter implements DeskShow {
   private gl: Gl;
   private loc: Record<string, WebGLUniformLocation | null> = {};
   private texs = new Map<number, Tex>();
+  private readonly liveSet = new Set<number>();
+  private readonly winByLid = new Map<number, SceneWin>();
+  private readonly writtenRects: Rect[] = [];
   private lastGen = -1;
+  private lastW = -1;
+  private lastH = -1;
+  private blendOn = true;
   private scene: SceneState | null = null;
   private heap: { buffer: ArrayBufferLike; u8: Uint8Array } | null = null;
   private needDraw = true;
   private lost = false;
+  private readonly partialScissor: boolean;
   private readonly surface: GlSurface;
   private readonly api: SceneApi;
   private readonly memory: () => ArrayBufferLike | null;
   private readonly now: () => number;
 
-  constructor(surface: GlSurface, api: SceneApi, memory: () => ArrayBufferLike | null, now: () => number = () => performance.now()) {
+  constructor(surface: GlSurface, api: SceneApi, memory: () => ArrayBufferLike | null, now: () => number = () => performance.now(), opts?: GlDeskOptions) {
     this.surface = surface;
     this.api = api;
     this.memory = memory;
     this.now = now;
-    // the picture stays in the canvas between two presents (preserveDrawingBuffer), so that a present draws only what was written (present: the rectangles of the windows that changed)
-    const gl = surface.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    this.partialScissor = opts?.partialScissor === true;
+    // Real GPUs: preserveDrawingBuffer: false enables zero-copy swapchain flip; each changed frame draws visible window quads once from GPU textures.
+    // Software GL (SwiftShader/llvmpipe): preserveDrawingBuffer: true + scissor dirty rects avoids full-4K CPU fill.
+    const gl = surface.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: this.partialScissor, powerPreference: 'high-performance' });
     if (!gl) throw new Error('no webgl2 context for the desktop canvas');
     this.gl = gl;
     this.build();
@@ -176,6 +208,8 @@ export class GlDeskPresenter implements DeskShow {
 
   private build(): void {
     const gl = this.gl;
+    this.lastW = -1;
+    this.lastH = -1;
     const sh = (kind: number, src: string): WebGLShader => {
       const s = gl.createShader(kind) as WebGLShader;
       gl.shaderSource(s, src);
@@ -194,6 +228,7 @@ export class GlDeskPresenter implements DeskShow {
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.DITHER);
     gl.enable(gl.BLEND);
+    this.blendOn = true;
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
@@ -202,6 +237,8 @@ export class GlDeskPresenter implements DeskShow {
   /** the canvas lost its context or got it back empty: every texture is made again and uploaded in full at the next present */
   resync(): void {
     this.texs.clear();
+    this.lastW = -1;
+    this.lastH = -1;
     this.needDraw = true;
     this.api.resync();
   }
@@ -221,12 +258,20 @@ export class GlDeskPresenter implements DeskShow {
     const t1 = this.now();
     this.stats.composeMs += t1 - t0;
     if (!sc) return 0;
-    if (this.surface.width !== sc.width || this.surface.height !== sc.height) { this.surface.width = sc.width; this.surface.height = sc.height; this.needDraw = true; this.api.resync(); return this.present(); }
+    if (this.surface.width !== sc.width || this.surface.height !== sc.height) {
+      this.surface.width = sc.width;
+      this.surface.height = sc.height;
+      this.lastW = -1;
+      this.lastH = -1;
+      this.needDraw = true;
+      this.api.resync();
+    }
     const changed = (sc.flags & (SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE)) !== 0;
     if (sc.updates.length === 0 && !changed && !this.needDraw) return 0;
-    const whole = this.needDraw || changed || this.arrangementChanged(sc);
+    const whole = !this.partialScissor || this.needDraw || changed || this.arrangementChanged(sc);
     const gl = this.gl;
-    const live = new Set<number>();
+    const live = this.liveSet;
+    live.clear();
     for (const w of sc.windows) live.add(w.lid);
     for (const [lid, t] of this.texs) if (!live.has(lid)) { gl.deleteTexture(t.tex); this.texs.delete(lid); }
     for (const w of sc.windows) {
@@ -246,23 +291,27 @@ export class GlDeskPresenter implements DeskShow {
     }
     const heap = this.u8();
     let px = 0;
-    const byLid = new Map<number, SceneWin>();
+    const byLid = this.winByLid;
+    byLid.clear();
     for (const w of sc.windows) byLid.set(w.lid, w);
-    const written: Rect[] = [];
+    const written = this.writtenRects;
+    written.length = 0;
+    let unpackRow = -1;
     for (const u of sc.updates) {
       const w = byLid.get(u.lid), t = this.texs.get(u.lid);
       if (!w || !t) continue;
       const cw = u.x1 - u.x0, ch = u.y1 - u.y0;
       if (cw <= 0 || ch <= 0) continue;
       gl.bindTexture(gl.TEXTURE_2D, t.tex);
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, w.stride >> 2);
+      const row = w.stride >> 2;
+      if (row !== unpackRow) { gl.pixelStorei(gl.UNPACK_ROW_LENGTH, row); unpackRow = row; }
       gl.texSubImage2D(gl.TEXTURE_2D, 0, u.x0, u.y0, cw, ch, gl.RGBA, gl.UNSIGNED_BYTE, heap, w.bits + u.y0 * w.stride + u.x0 * 4);
       px += cw * ch;
       this.stats.uploads++;
       this.stats.uploadBytes += cw * ch * 4;
-      written.push({ x0: w.x + u.x0, y0: w.y + u.y0, x1: w.x + u.x1, y1: w.y + u.y1 });
+      if (!whole) written.push({ x0: w.x + u.x0, y0: w.y + u.y0, x1: w.x + u.x1, y1: w.y + u.y1 });
     }
-    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    if (unpackRow !== -1) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
     const t2 = this.now();
     this.stats.drawPixels += this.draw(sc, whole ? null : screenRects(written, sc.width, sc.height));
     const t3 = this.now();
@@ -290,19 +339,39 @@ export class GlDeskPresenter implements DeskShow {
     });
   }
 
-  /** the picture, or only the rectangles of it that were written (rects; each is cleared and drawn under a scissor box, so the rest of the canvas keeps its picture); returns the pixels drawn */
+  private coversScreenOpaque(sc: SceneState): boolean {
+    const w = sc.windows[0];
+    if (!w) return false;
+    const layered = (w.layer & SCENE_LAYERED) !== 0;
+    const glass = !layered && (w.layer & SCENE_GLASS) !== 0;
+    if (glass) return false;
+    const keyed = layered && (w.layer & SCENE_KEY) !== 0;
+    const premul = layered && (w.layer & SCENE_PREMUL) !== 0;
+    const alpha = (w.layer & SCENE_ALPHA) !== 0 ? w.alpha & 255 : 255;
+    if (layered && (alpha !== 255 || keyed || premul)) return false;
+    return w.x <= 0 && w.y <= 0 && w.x + w.w >= sc.width && w.y + w.h >= sc.height && w.cl <= 0 && w.ct <= 0 && w.cr >= w.w && w.cb >= w.h;
+  }
+
+  /** draws all visible window quads once on real GPUs (skipping clear when bottom window covers screen); uses scissor boxes only on software GL */
   private draw(sc: SceneState, rects: Rect[] | null): number {
     const gl = this.gl;
-    gl.viewport(0, 0, sc.width, sc.height);
-    gl.clearColor((sc.background & 255) / 255, ((sc.background >> 8) & 255) / 255, ((sc.background >> 16) & 255) / 255, 1);
-    gl.uniform2f(this.loc.u_screen as WebGLUniformLocation, sc.width, sc.height);
+    if (this.lastW !== sc.width || this.lastH !== sc.height) {
+      this.lastW = sc.width;
+      this.lastH = sc.height;
+      gl.viewport(0, 0, sc.width, sc.height);
+      gl.uniform2f(this.loc.u_screen as WebGLUniformLocation, sc.width, sc.height);
+    }
     gl.activeTexture(gl.TEXTURE0);
     if (rects === null) {
-      gl.disable(gl.SCISSOR_TEST);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (this.partialScissor) gl.disable(gl.SCISSOR_TEST);
+      if (!this.coversScreenOpaque(sc)) {
+        gl.clearColor((sc.background & 255) / 255, ((sc.background >> 8) & 255) / 255, ((sc.background >> 16) & 255) / 255, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
       this.drawWindows(sc);
       return sc.width * sc.height;
     }
+    gl.clearColor((sc.background & 255) / 255, ((sc.background >> 8) & 255) / 255, ((sc.background >> 16) & 255) / 255, 1);
     gl.enable(gl.SCISSOR_TEST);
     let px = 0;
     for (const r of rects) {
@@ -324,6 +393,11 @@ export class GlDeskPresenter implements DeskShow {
       const keyed = layered && (w.layer & SCENE_KEY) !== 0, premul = layered && (w.layer & SCENE_PREMUL) !== 0;
       const alpha = (w.layer & SCENE_ALPHA) !== 0 ? w.alpha & 255 : 255;
       const opaque = !layered || (alpha === 255 && !keyed && !premul);
+      const wantBlend = glass || !opaque;
+      if (wantBlend !== this.blendOn) {
+        if (wantBlend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
+        this.blendOn = wantBlend;
+      }
       gl.bindTexture(gl.TEXTURE_2D, t.tex);
       gl.uniform4f(this.loc.u_rect as WebGLUniformLocation, w.x, w.y, w.w, w.h);
       gl.uniform1i(this.loc.u_mode as WebGLUniformLocation, glass ? 3 : opaque ? 0 : premul ? 2 : 1);

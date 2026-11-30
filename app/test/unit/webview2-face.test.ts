@@ -50,6 +50,7 @@ describe('the face of the Browser panel (Issue #1362)', () => {
     const html = '<body onload="f()"><p onclick="g()">b</p><script>f()</script><script src="x.js"></script><img src="a.png" alt="x" onerror=\'h()\'></body>';
     expect(withoutScripts(html)).toBe('<body><p>b</p><img src="a.png" alt="x"></body>');
     expect(withoutScripts('<p>no script</p>')).toBe('<p>no script</p>');
+    expect(withoutScripts('<a href="javascript:alert(1)">x</a>')).toBe('<a>x</a>');
     expect(withoutScripts('<Script language="Javascript">\ndocument.body.scroll="no"\n</script><form onSubmit="return jumpit()"><input type="text" value="http://"></form>')).toBe('<form><input type="text" value="http://"></form>');
   });
 

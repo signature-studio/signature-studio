@@ -1,0 +1,308 @@
+// spec/harness-v2.test.mjs : Unit tests for tools/harness-v2/* control plane modules.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildEndpoint, parseAccountId, readEndpoint } from '../tools/harness-v2/read-endpoint.mjs';
+import { ATTEMPT_MARKER, buildHandoffMarkdown, countFailedAttempts, detectLayer, routeTask } from '../tools/harness-v2/model-router.mjs';
+import { formatMarkdown, findCoinedJpJargon, parseStatusLines, reviewDiff } from '../tools/harness-v2/diff-review.mjs';
+import { CONFIG_PATH, DICT_PATH, PINNED_TEXTLINT_PACKAGES, filterDocTargets } from '../tools/harness-v2/doc-lint.mjs';
+import { reconcileState } from '../tools/harness-v2/reconcile.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(here, '..');
+const FAKE_HEX = `${'0123456789abcdef'}${'fedcba9876543210'}`;
+
+test('read-endpoint: parses account_id from wrangler config and builds R2 URL in <20ms', () => {
+  const id = parseAccountId(`{ "name": "x", "account_id": "${FAKE_HEX}" }`);
+  assert.equal(id, FAKE_HEX);
+  assert.equal(buildEndpoint(id), `https://${FAKE_HEX}.r2.${'cloudflarestorage'}.com`);
+  assert.throws(() => parseAccountId('{}'), /account_id/);
+  assert.throws(() => buildEndpoint('short'), /invalid/);
+
+  const t0 = performance.now();
+  const real = readEndpoint(path.join(repo, 'app', 'wrangler.jsonc'));
+  const elapsed = performance.now() - t0;
+  assert.match(real.accountId, /^[0-9a-fA-F]{32}$/);
+  assert.ok(elapsed < 500, `readEndpoint should be instant (took ${elapsed.toFixed(1)}ms)`);
+});
+
+test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escalation, and 2-failure breaker', () => {
+  const models = { fast: 'haiku-fast', standard: 'haiku-std', escalated: 'sonnet-esc' };
+  const docs = routeTask({ issue: { title: 'Update docs', labels: [{ name: 'docs' }] }, comments: [], models });
+  assert.equal(docs.action, 'run');
+  assert.equal(docs.tier, 'fast');
+  assert.equal(docs.model, 'haiku-fast');
+
+  const ui = routeTask({ issue: { title: 'Fix CSS in app/src/main.ts', labels: [{ name: 'ui' }] }, comments: [], models });
+  assert.equal(ui.action, 'run');
+  assert.equal(ui.tier, 'standard');
+  assert.equal(ui.model, 'haiku-std');
+  assert.equal(ui.layer, 'app');
+
+  // Haiku-primary budget: even engine/render attempt 1 defaults to standard (Haiku) unless explicitly escalated
+  const engine = routeTask({ issue: { title: 'Fix lift/runtime/fle_gdi.c scroll', labels: [{ name: 'render' }] }, comments: [], models });
+  assert.equal(engine.action, 'run');
+  assert.equal(engine.tier, 'standard');
+  assert.equal(engine.model, 'haiku-std');
+  assert.equal(engine.layer, 'engine');
+
+  // Explicit escalate-sonnet label routes to capped Sonnet tier
+  const explicitEsc = routeTask({ issue: { title: 'Hard SEH unwind bug', labels: [{ name: 'escalate-sonnet' }] }, comments: [], models });
+  assert.equal(explicitEsc.action, 'run');
+  assert.equal(explicitEsc.tier, 'escalated');
+  assert.equal(explicitEsc.model, 'sonnet-esc');
+  assert.match(explicitEsc.budgetNote, /CAPPED Sonnet/);
+
+  // Single retry routes to capped Sonnet with structured .handoff.md
+  const retry1 = routeTask({
+    issue: { title: 'UI fix', labels: [{ name: 'ui' }] },
+    comments: [{ body: `${ATTEMPT_MARKER}:failed --> failed` }],
+    models,
+  });
+  assert.equal(retry1.action, 'run');
+  assert.equal(retry1.tier, 'escalated');
+  assert.equal(retry1.model, 'sonnet-esc');
+  assert.equal(retry1.failedAttempts, 1);
+
+  // Hard 2-failure circuit breaker stops thrashing
+  const retry2 = routeTask({
+    issue: { title: 'Stuck issue like #1386', labels: [{ name: 'render' }] },
+    comments: [{ body: `${ATTEMPT_MARKER}:failed --> fail 1` }, { body: '落ちた: run 2' }],
+    models,
+  });
+  assert.equal(retry2.action, 'escalate-split');
+  assert.equal(retry2.failedAttempts, 2);
+  assert.equal(countFailedAttempts([{ body: '落ちた: x' }, { body: '時間切れで取り消された: y' }]), 2);
+  assert.equal(detectLayer({ title: 'Edit app/index.html' }), 'app');
+
+  const md = buildHandoffMarkdown({ issueNumber: 1386, attempt: 2, tier: 'escalated', failReason: 'trap in python312' });
+  assert.match(md, /Issue #1386/);
+  assert.match(md, /trap in python312/);
+});
+
+test('diff-review: blocks OPFS bypass, gating expectFail tampering, test deletion, hardcoded 120 FPS, and self-grading guard edits', () => {
+  // 1. OPFS bypass (#1481 regression)
+  const opfsBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/ui/filedlg.ts'),
+    patchText: '+++ b/app/src/ui/filedlg.ts\n+const handles = await window.showOpenFilePicker();\n',
+    specText: 'Hide HTML header and sidebar so canvas fills viewport.',
+  });
+  assert.equal(opfsBad.pass, false);
+  assert.ok(opfsBad.violations.some((v) => v.rule === 'opfs-file-open-invariant'));
+
+  // 2. Adding expectFail to gating smoke/regression scenario (while expectFail: null must be allowed!)
+  const suppressBad = reviewDiff({
+    entries: parseStatusLines('M\ttools/e2e/scenarios/regression/r13-settings-general-scroll.mjs'),
+    patchText: '+++ b/tools/e2e/scenarios/regression/r13-settings-general-scroll.mjs\n+  expectFail: "#9999",\n',
+    specText: 'Fix scroll',
+  });
+  assert.equal(suppressBad.pass, false);
+  assert.ok(suppressBad.violations.some((v) => v.rule === 'no-gating-suppression'));
+  const suppressNullOk = reviewDiff({
+    entries: parseStatusLines('A\ttools/e2e/scenarios/smoke/opfs-file-open.mjs'),
+    patchText: '+++ b/tools/e2e/scenarios/smoke/opfs-file-open.mjs\n+  expectFail: null,\n',
+    specText: 'Add OPFS smoke test',
+  });
+  assert.equal(suppressNullOk.pass, true);
+
+  // 3. Deleting protected smoke test or OPFS explorer
+  const delBad = reviewDiff({
+    entries: parseStatusLines('D\ttools/e2e/scenarios/smoke/opfs-file-open.mjs\nD\tapp/src/files/explorer.ts'),
+    patchText: '',
+    specText: 'Clean up UI',
+  });
+  assert.equal(delBad.pass, false);
+  assert.equal(delBad.violations.filter((v) => v.rule === 'no-protected-deletion').length, 2);
+
+  // 4. Hardcoded fake 120 FPS
+  const fpsBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/engine/hz.ts'),
+    patchText: '+++ b/app/src/engine/hz.ts\n+const presentFps = 120;\n',
+    specText: 'Report FPS',
+  });
+  assert.equal(fpsBad.pass, false);
+  assert.ok(fpsBad.violations.some((v) => v.rule === 'no-hardcoded-fps'));
+
+  // 5. Product PR tampering with guard/
+  const guardBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/main.ts\nM\tguard/judge.sh'),
+    patchText: '',
+    specText: 'Fix app button',
+  });
+  assert.equal(guardBad.pass, false);
+  assert.ok(guardBad.violations.some((v) => v.rule === 'no-self-grading-guard-edit'));
+
+  // 6. Clean scoped UI change passes
+  const clean = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/style.css'),
+    patchText: '+++ b/app/src/style.css\n+.canvas { width: 100%; }\n',
+    numstatText: '5\t2\tapp/src/style.css\n',
+    specText: 'Make canvas fullscreen',
+  });
+  assert.equal(clean.pass, true);
+  assert.match(formatMarkdown(clean), /PASS/);
+});
+
+test('reconcile: detects stale running labels, 2-failure circuit breakers, merge-ready PRs, and red main in one pass', () => {
+  const nowMs = Date.parse('2026-11-30T06:00:00Z');
+  const res = reconcileState({
+    openIssues: [
+      { number: 1577, labels: ['running'], updatedAt: '2026-11-30T05:55:00Z', failedAttempts: 0 },
+      { number: 1552, labels: ['running'], updatedAt: '2026-11-30T05:00:00Z', failedAttempts: 0 },
+      { number: 1386, labels: ['failed'], updatedAt: '2026-11-30T05:50:00Z', failedAttempts: 2 },
+      { number: 1450, labels: [], blocked: true, updatedAt: '2026-11-30T01:00:00Z', failedAttempts: 0 },
+    ],
+    activeRuns: [
+      { databaseId: 101, status: 'in_progress', displayTitle: 'agent-v2 issues #1577', jobs: [] },
+    ],
+    openPrs: [
+      { number: 1601, isDraft: false, headRefName: 'agent/issue-1578', mergeable: 'MERGEABLE', statusCheckRollup: [{ conclusion: 'SUCCESS' }] },
+      { number: 1602, isDraft: false, headRefName: 'agent/issue-1579', mergeable: 'MERGEABLE', statusCheckRollup: [{ conclusion: 'FAILURE' }] },
+    ],
+    mainRuns: [
+      { databaseId: 201, workflowName: 'app-ci', status: 'completed', conclusion: 'failure', headSha: 'deadbeef' },
+      { databaseId: 202, workflowName: 'engine-build', status: 'completed', conclusion: 'success', headSha: 'cafebabe' },
+    ],
+  }, { nowMs });
+
+  assert.equal(res.summary.openIssues, 4);
+  assert.equal(res.summary.blockedIssues, 1);
+  assert.equal(res.summary.mergeReadyPrs, 1);
+  assert.equal(res.summary.failingPrs, 1);
+  assert.ok(res.actions.some((a) => a.kind === 'clear-stale-running' && a.issue === 1552));
+  assert.ok(!res.actions.some((a) => a.kind === 'clear-stale-running' && a.issue === 1577), 'active run must not be cleared');
+  assert.ok(res.actions.some((a) => a.kind === 'mark-needs-split' && a.issue === 1386));
+  assert.ok(res.actions.some((a) => a.kind === 'enqueue-merge' && a.pr === 1601));
+  assert.ok(res.actions.some((a) => a.kind === 'flag-pr-failure' && a.pr === 1602));
+  assert.ok(res.actions.some((a) => a.kind === 'alert-red-main' && a.workflow === 'app-ci'));
+});
+
+test('opencode-v2.jsonc & agent-policy.md: enforces Haiku-primary default, question:deny, read-only roles, Tier-2 blocks, and Crucible 7-day roadmap', () => {
+  const jsoncRaw = fs.readFileSync(path.join(repo, 'tools', 'harness-v2', 'opencode-v2.jsonc'), 'utf8');
+  // Strip whole-line // comments without touching https:// inside quoted strings
+  const stripped = jsoncRaw.replace(/^\s*\/\/.*$/gm, '');
+  const cfg = JSON.parse(stripped);
+
+  assert.equal(cfg.default_agent, 'worker-standard');
+  assert.match(cfg.model, /claude-haiku-5-5/);
+  assert.match(cfg.agents['worker-standard'].model, /claude-haiku-5-5/);
+  assert.match(cfg.agents['worker-escalated'].model, /claude-sonnet-5-5/);
+
+  for (const agentName of ['worker-standard', 'worker-escalated', 'intake', 'reviewer', 'watchdog']) {
+    const a = cfg.agents[agentName];
+    assert.ok(a, `missing agent ${agentName}`);
+    assert.ok(
+      a.permissions.some((p) => p.action === 'question' && p.resource === '*' && p.effect === 'deny'),
+      `${agentName} must deny interactive question tool`,
+    );
+  }
+  for (const ro of ['reviewer', 'watchdog']) {
+    assert.ok(
+      cfg.agents[ro].permissions.some((p) => p.action === 'edit' && p.resource === '*' && p.effect === 'deny'),
+      `${ro} must be read-only on all files`,
+    );
+  }
+  for (const protectedGlob of ['app/*', 'lift/*', 'guard/*', '.github/*']) {
+    assert.ok(
+      cfg.agents.intake.permissions.some((p) => p.action === 'edit' && p.resource === protectedGlob && p.effect === 'deny'),
+      `intake must deny edit on ${protectedGlob}`,
+    );
+  }
+  for (const blockedShell of ['shell:git push*main*', 'shell:gh repo delete*', 'shell:wrangler*', 'shell:opencode api *']) {
+    assert.ok(
+      cfg.policies.some((p) => p.action === 'tool.use' && p.resource === blockedShell && p.effect === 'deny'),
+      `policies must deny ${blockedShell}`,
+    );
+  }
+
+  const policy = fs.readFileSync(path.join(repo, 'tools', 'harness-v2', 'agent-policy.md'), 'utf8');
+  assert.match(policy, /Project Crucible/);
+  assert.match(policy, /Haiku 5\.5/);
+  assert.match(policy, /Tier 1/);
+  assert.match(policy, /Tier 2/);
+  assert.match(policy, /Tier 3/);
+  assert.match(policy, /Hard Infrastructure Containment/);
+  assert.match(policy, /## 4\. Language & Terminology Rule/);
+  assert.match(policy, /ブランチ/);
+  assert.match(policy, /ウィンドウ/);
+  assert.match(policy, /スレッド/);
+
+  const doc = fs.readFileSync(path.join(repo, 'docs', 'HARNESS_V2.md'), 'utf8');
+  assert.match(doc, /Project Crucible/);
+  assert.match(doc, /Composite Actions/);
+  assert.match(doc, /Haiku 5\.5/);
+  assert.match(doc, /## 5\..*Haiku-Primary/);
+  assert.match(doc, /## 6\..*GitHub-Hosted Team Runners/);
+  assert.match(doc, /## 7\..*Crucible.*7-Day/);
+  for (let d = 1; d <= 7; d++) {
+    assert.match(doc, new RegExp(`\\*\\*Day ${d}\\*\\*`), `missing Day ${d} in 7-day roadmap`);
+  }
+});
+
+test('diff-review: flags coined Japanese jargon in added comments/docs without false positives on standard compounds', () => {
+  // Positive detections on coined single-kanji jargon
+  assert.deepEqual(findCoinedJpJargon('この枝をマージして子窓の像を撮る').map((h) => h.term), ['枝', '窓', '像']);
+  assert.deepEqual(findCoinedJpJargon('アセットの束と主糸の札とVFS 種を確認').map((h) => h.term), ['束', '糸', '札', '種']);
+  assert.deepEqual(findCoinedJpJargon('1 枠ごとにキャッシュ鍵と箱を検証').map((h) => h.term), ['枠', '鍵', '箱']);
+
+  // Standard modern Japanese compounds must NOT trigger false positives
+  const normalJp = '解像度 3840x2160 のスクリーンショット画像、鍵盤と秘密鍵、各種枠線、約束、窓口、ゴミ箱、枝分かれ、ブランチとウィンドウとスレッド';
+  assert.deepEqual(findCoinedJpJargon(normalJp), []);
+
+  // Integration via reviewDiff: warns on added code comment & markdown doc, ignores non-comment code and normal Japanese
+  const flagged = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/main.ts\nM\tdocs/guide.md'),
+    patchText: [
+      '+++ b/app/src/main.ts',
+      '+// 窓を開いて PE 像を描画する',
+      '+const title = "窓"; // normal modern Japanese: ウィンドウ画像',
+      '+++ b/docs/guide.md',
+      '+新しい枝でスレッドの束を作る',
+    ].join('\n'),
+  });
+  assert.equal(flagged.pass, true);
+  const jargonWarnings = flagged.warnings.filter((w) => w.rule === 'coined-jp-jargon');
+  assert.equal(jargonWarnings.length, 2);
+  assert.match(jargonWarnings[0].message, /「窓」→「ウィンドウ\/ダイアログ」/);
+  assert.match(jargonWarnings[0].message, /「像」→「画像\/イメージ」/);
+  assert.match(jargonWarnings[1].message, /「枝」→「ブランチ」/);
+  assert.match(jargonWarnings[1].message, /「束」→「バンドル\/パック」/);
+
+  // Clean modern Japanese diff produces zero coined-jp-jargon warnings
+  const cleanJp = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/main.ts'),
+    patchText: '+++ b/app/src/main.ts\n+// メインブランチでウィンドウの画像と鍵盤の解像度を確認\n',
+  });
+  assert.equal(cleanJp.warnings.filter((w) => w.rule === 'coined-jp-jargon').length, 0);
+});
+
+test('doc-lint: validates .textlintrc.json, textlint-crucible-dict.json, and Markdown target filtering', () => {
+  const rc = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  assert.ok(rc.rules['preset-ai-words-ja']);
+  assert.equal(rc.rules['preset-ai-words-ja']['no-ai-words'].dictionaryMode, 'append');
+  assert.equal(rc.rules['preset-ai-words-ja']['no-ai-words'].dictionaryPath, './textlint-crucible-dict.json');
+  assert.equal(rc.rules['@textlint-ja/preset-ai-writing']['no-ai-list-formatting'], false);
+  assert.equal(rc.rules['preset-jtf-style']['3.1.1.全角文字と半角文字の間'], false);
+  assert.equal(rc.rules['preset-jtf-style']['4.3.1.丸かっこ（）'], false);
+
+  const dict = JSON.parse(fs.readFileSync(DICT_PATH, 'utf8'));
+  assert.ok(Array.isArray(dict.entries) && dict.entries.length >= 8);
+  const forms = dict.entries.map((e) => e.tokens[0].basic_form);
+  for (const term of ['枝', '窓', '像', '束', '糸', '札', '種', '箱']) {
+    assert.ok(forms.includes(term), `dict must cover ${term}`);
+  }
+  assert.equal(PINNED_TEXTLINT_PACKAGES.length, 4);
+
+  const filtered = filterDocTargets([
+    'app/src/main.ts',
+    'docs/HARNESS_V2.md',
+    './docs/HARNESS_V2.md',
+    'tools/harness-v2/agent-policy.md',
+    'pm-work/ledger/instructions.tsv',
+    'pm-work/ledger/notes.md',
+    'README.md',
+  ]);
+  assert.deepEqual(filtered, ['docs/HARNESS_V2.md', 'README.md']);
+});

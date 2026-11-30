@@ -7,11 +7,11 @@
 - 言語を変えると、エンジンの trace(`window-api:` 行)に次が出た(4 回とも同じ形。言語 de・es・ko・zh)。
   - `RegSetValueExW "HKCU\Software\<ベンダー>\Shared\Language" "Program language" type=1 size=6 value="de?"`(`?` は trace の表記で、NUL 1 文字)
 - 再読込の後の起動で、`RegQueryValueExW "HKCU\Software\<ベンダー>\Shared\Language" "Program Language" -> found type=1 size=6 value="de?"` と読まれた(名前は大文字小文字を区別しない)。4 言語とも、書いた値と同じ値が読まれた(`registryKept`)。
-- ファイルへの書き込み(言語の `.moe` の保存)は、前回の測定では見つからなかった。この測定の道具は、レジストリの行だけを取っている(ファイルの書き込みの trace は未確認)。
+- ファイルへの書き込み(言語の `.moe` の保存)は、前回の測定では見つからなかった。この測定ツールは、レジストリの行だけを取っている(ファイルの書き込みの trace は未確認)。
 
 ## 再起動の案内
 
-- 言語を変えると、「Language change」の窓(`TMsgForm`、トップレベルの新しい窓)が出る。道具はこの窓の題名で判定する(4 回とも `restartPrompted: true`)。
+- 言語を変えると、「Language change」のウィンドウ(`TMsgForm`、トップレベルの新しいウィンドウ)が出る。ツールはこのウィンドウの題名で判定する(4 回とも `restartPrompted: true`)。
 
 ## 再読込の後の停止(実測)
 
@@ -38,33 +38,33 @@
 
 ## 保存の時期と方式
 
-- 値・鍵・削除の都度、`fle_reg.c` の `reg_journal` が 1 件を `fle_reg_page_put`(同期の import)で渡し、Worker が同期のアクセスハンドル(`createSyncAccessHandle`)で追記して flush する。ゲストの呼び出しは、書き終わってから戻る。
+- 値・キー・削除の都度、`fle_reg.c` の `reg_journal` が 1 件を `fle_reg_page_put`(同期の import)で渡し、Worker が同期のアクセスハンドル(`createSyncAccessHandle`)で追記して flush する。ゲストの呼び出しは、書き終わってから戻る。
 - 確認: 変更の後、ページを再読込すると(Worker は作り直される)、保存された値が読まれた。書き終わりは、ページを閉じる前に済んでいる。
 - 起動の前に、`fle_reg_restore_saved` が、保存された記録を seed の値の後に再生する(保存された値が seed の値を上書きする)。再生の間は記録しない。
-- 対象は `HKCU` の木の全て(鍵・値・型・データ)。`HKLM`・`HKCR` などは保存しない。
+- 対象は `HKCU` のツリーの全て(キー・値・型・データ)。`HKLM`・`HKCR` などは保存しない。
 - 保存は利用者のブラウザの中だけ。外へ送らない(ビーコン `app/src/perf/` に値を入れない)。
 
-## ファイル管理の窓での見え方(決定と理由)
+## ファイル管理のウィンドウでの見え方(決定と理由)
 
-- `/fl/state` は `app/src/files/paths.ts` の `PROTECTED_PATHS` に既に在る。ファイル管理の窓では見える。名前の変更・移動・削除の前に、`protectedHit` で確認の問いが出る(`app/src/files/explorer.ts`。止めはしない)。
+- `/fl/state` は `app/src/files/paths.ts` の `PROTECTED_PATHS` に既に在る。ファイル管理のウィンドウでは見える。名前の変更・移動・削除の前に、`protectedHit` で確認の問いが出る(`app/src/files/explorer.ts`。止めはしない)。
 - 理由: 隠すと、利用者が保存の場所を知る手段が無くなる。見せて確認を挟むと、誤って消して設定を失うことを防げる(`/fl/state` の扱いは、既存の `/fl/license` と同じ)。
 
 ## 直した方式と、残っている停止
 
-- 保存: 上の方式(HKCU の木の全て、変更の都度、OPFS の 1 ファイル)。
+- 保存: 上の方式(HKCU のツリーの全て、変更の都度、OPFS の 1 ファイル)。
 - 安全策(暫定): エンジンが異常に終わった回(trap、または非 0 の終了)は、保存を捨てる。捨てないと、言語を変えるたびに起動が止まり続ける。捨てると、言語の選択は失われる(クラッシュした回の設定)。#1395 が直すまでの暫定。
 - 残り: 英語以外の言語で起動すると止まる(ILSvg の欠落と、CompareStringW の未実装)。これは #1395。
 
 ## 受け入れの判定で見えたこと
 
 1. (解消済み)`fe-build bundle` は、インストーラが無いときは `pack.args` の plugins の `--lazy-file`(`lift/out-app/plugins/ott/vst-ext.wasm`)を省く(main の commit 4d73666a)。前の試行(古い main)では、この行で落ちていた。この試行は HEAD 82b38b07 のまま、仮の物を置かずに bundle `de8572dd79ce` を作った。ログに `fe-build: 外部プラグインのインストーラが無いので、省く: lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm` が出た。
-2. 受け入れの言語は乱数で選ぶ。再読込の後の停止(ILSvg・CompareStringW・その他)は、道具が `engineStoppedAfterReload` と `stopReason` に記録し、`error` を立てない。判定は `registryKept`・`restartPrompted`・`defaultReloadState` などを見るので、停止の種類によらず通る(#1395 が直る前でも)。
+2. 受け入れの言語は乱数で選ぶ。再読込の後の停止(ILSvg・CompareStringW・その他)は、ツールが `engineStoppedAfterReload` と `stopReason` に記録し、`error` を立てない。判定は `registryKept`・`restartPrompted`・`defaultReloadState` などを見るので、停止の種類によらず通る(#1395 が直る前でも)。
 
 ## 測定の値(runner の値。この機械とは別枠)
 
 この試行(HEAD 82b38b07。nproc 4、loadavg 2.04・1.42・1.66)の値。
-- 言語 vi: 変更の trace `RegSetValueExW "HKCU\Software\<ベンダー>\Shared\Language" "Program language" type=1 size=6 value="vi?"`、再読込の後 `RegQueryValueExW … "Program Language" -> found type=1 size=6 value="vi?"`(`registryKept` true)。`restartPrompted` true(窓「Language change」)。
-- 再読込の後の停止: `stopReason` `compare-string`(`fle: CompareStringW: lcid=0x400 … string1="M\u1EDD d\u1EA7n"`)。`error` null。道具が回復の起動をして、`recoveredIdle` true。
+- 言語 vi: 変更の trace `RegSetValueExW "HKCU\Software\<ベンダー>\Shared\Language" "Program language" type=1 size=6 value="vi?"`、再読込の後 `RegQueryValueExW … "Program Language" -> found type=1 size=6 value="vi?"`(`registryKept` true)。`restartPrompted` true(ウィンドウ「Language change」)。
+- 再読込の後の停止: `stopReason` `compare-string`(`fle: CompareStringW: lcid=0x400 … string1="M\u1EDD d\u1EA7n"`)。`error` null。ツールが回復の起動をして、`recoveredIdle` true。
 - 既定(英語)の再読込: `defaultReloadState` `engine-idle`(6,195 ms)。
 - `bytes` 1,318 B(変更の後、再読込の前)。`bytesAfterReload` 0 B(停止した回の保存は捨てられる。上の「安全策」)。
 - `preBootBytes` 311,115,470 B(上限 314,368,711 B 以下)。`elapsedMs`(最初の engine-idle まで)7,782 ms(上限 12,500 ms 以下)。

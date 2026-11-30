@@ -257,6 +257,11 @@ static fle_rrect eff_clip(const fle_rsurf *d, const fle_rrect *clip)
 
 /* ---- the operations ---- */
 
+static uint32_t cref_to_bgr0(uint32_t cref)
+{
+    return ((cref >> 16) & 0xFFu) | (cref & 0xFF00u) | ((cref & 0xFFu) << 16);
+}
+
 uint64_t fle_r_rop_rect(const fle_rsurf *d, const fle_rrect *clip, fle_rrect r, uint32_t idx, uint32_t pat)
 {
     fle_rrect c = eff_clip(d, clip);
@@ -265,6 +270,51 @@ uint64_t fle_r_rop_rect(const fle_rsurf *d, const fle_rrect *clip, fle_rrect r, 
 
     fle_r_clip(&r, &c);
     if (fle_r_empty(&r)) return 0;
+    if (d->bpp == 32 && fle_r_direct(d)) {
+        uint32_t w = (uint32_t)(r.x1 - r.x0);
+
+        if (!ud) {
+            uint32_t px = cref_to_bgr0(fle_r_rop3(idx, pat, 0u, 0u));
+
+            for (int64_t y = r.y0; y < r.y1; y++) {
+                uint32_t *row = (uint32_t *)(void *)(fle_r_row(d, (uint32_t)y) + (uint64_t)r.x0 * 4u);
+
+                if (px == 0u) memset(row, 0, (size_t)w * 4u);
+                else for (uint32_t x = 0; x < w; x++) row[x] = px;
+            }
+            return (uint64_t)w * (uint64_t)(r.y1 - r.y0);
+        }
+        if (idx == FLE_R_DSTINVERT_IDX) {
+            for (int64_t y = r.y0; y < r.y1; y++) {
+                uint32_t *row = (uint32_t *)(void *)(fle_r_row(d, (uint32_t)y) + (uint64_t)r.x0 * 4u);
+
+                for (uint32_t x = 0; x < w; x++) row[x] = (~row[x]) & 0x00FFFFFFu;
+            }
+            return (uint64_t)w * (uint64_t)(r.y1 - r.y0);
+        }
+        if (idx == 0x5Au) {   /* PATINVERT: D ^ P */
+            uint32_t px = cref_to_bgr0(pat & 0xFFFFFFu);
+
+            for (int64_t y = r.y0; y < r.y1; y++) {
+                uint32_t *row = (uint32_t *)(void *)(fle_r_row(d, (uint32_t)y) + (uint64_t)r.x0 * 4u);
+
+                for (uint32_t x = 0; x < w; x++) row[x] = (row[x] ^ px) & 0x00FFFFFFu;
+            }
+            return (uint64_t)w * (uint64_t)(r.y1 - r.y0);
+        }
+    } else if (!ud && d->bpp == 24 && fle_r_direct(d)) {
+        uint32_t val = fle_r_rop3(idx, pat, 0u, 0u);
+        uint8_t b0 = (uint8_t)(val >> 16), b1 = (uint8_t)(val >> 8), b2 = (uint8_t)val;
+        uint32_t w = (uint32_t)(r.x1 - r.x0);
+
+        for (int64_t y = r.y0; y < r.y1; y++) {
+            uint8_t *p = fle_r_row(d, (uint32_t)y) + (uint64_t)r.x0 * 3u;
+
+            if ((b0 | b1 | b2) == 0u) memset(p, 0, (size_t)w * 3u);
+            else for (uint32_t x = 0; x < w; x++, p += 3) { p[0] = b0; p[1] = b1; p[2] = b2; }
+        }
+        return (uint64_t)w * (uint64_t)(r.y1 - r.y0);
+    }
     for (int64_t y = r.y0; y < r.y1; y++)
         for (int64_t x = r.x0; x < r.x1; x++) {
             uint32_t dc = ud ? fle_r_get(d, (uint32_t)x, (uint32_t)y) : 0u;
@@ -282,6 +332,20 @@ uint64_t fle_r_mix_rect(const fle_rsurf *d, const fle_rrect *clip, fle_rrect r, 
 
     fle_r_clip(&r, &c);
     if (fle_r_empty(&r) || rop2 == 11u) return 0;
+    if (d->bpp == 32 && fle_r_direct(d) && (rop2 == 1u || rop2 == 6u || rop2 == 7u || rop2 == 13u || rop2 == 16u)) {
+        uint32_t w = (uint32_t)(r.x1 - r.x0);
+        uint32_t px = rop2 == 1u ? 0u : (rop2 == 16u ? 0x00FFFFFFu : cref_to_bgr0(pen & 0xFFFFFFu));
+
+        for (int64_t y = r.y0; y < r.y1; y++) {
+            uint32_t *row = (uint32_t *)(void *)(fle_r_row(d, (uint32_t)y) + (uint64_t)r.x0 * 4u);
+
+            if (rop2 == 1u) memset(row, 0, (size_t)w * 4u);
+            else if (rop2 == 13u || rop2 == 16u) for (uint32_t x = 0; x < w; x++) row[x] = px;
+            else if (rop2 == 6u) for (uint32_t x = 0; x < w; x++) row[x] = (~row[x]) & 0x00FFFFFFu;
+            else for (uint32_t x = 0; x < w; x++) row[x] = (row[x] ^ px) & 0x00FFFFFFu;
+        }
+        return (uint64_t)w * (uint64_t)(r.y1 - r.y0);
+    }
     for (int64_t y = r.y0; y < r.y1; y++)
         for (int64_t x = r.x0; x < r.x1; x++) {
             fle_r_put(d, (uint32_t)x, (uint32_t)y, fle_r_rop2(rop2, pen, fle_r_get(d, (uint32_t)x, (uint32_t)y)));
@@ -980,6 +1044,49 @@ static void ws_fill_view(wsurf *s)
     s->view.bottom_up = 0;
 }
 
+/* Deferred surface retirement queue: keeps recently freed surface backing buffers alive across in-flight render-worker texSubImage2D uploads so window resize/destroy never triggers a UAF, while draining cleanly via atexit. */
+#define SURF_RETIRE_SLOTS 8u
+#define SURF_RETIRE_MAX_BYTES (UINT64_C(32) << 20)
+static uint8_t *retire_ptr[SURF_RETIRE_SLOTS];
+static uint64_t retire_sz[SURF_RETIRE_SLOTS];
+static uint64_t retire_total;
+static unsigned retire_head, retire_tail, retire_count;
+static int retire_atexit_set;
+
+static void retire_drain(void)
+{
+    while (retire_count > 0) {
+        free(retire_ptr[retire_tail]);
+        retire_ptr[retire_tail] = NULL;
+        retire_total -= retire_sz[retire_tail];
+        retire_sz[retire_tail] = 0;
+        retire_tail = (retire_tail + 1u) % SURF_RETIRE_SLOTS;
+        retire_count--;
+    }
+}
+
+static void retire_bits(uint8_t *p, uint64_t bytes)
+{
+    if (!p) return;
+    if (!retire_atexit_set) {
+        retire_atexit_set = 1;
+        atexit(retire_drain);
+    }
+    while (retire_count == SURF_RETIRE_SLOTS || (retire_count >= 2u && retire_total + bytes > SURF_RETIRE_MAX_BYTES)) {
+        free(retire_ptr[retire_tail]);
+        retire_ptr[retire_tail] = NULL;
+        retire_total -= retire_sz[retire_tail];
+        retire_sz[retire_tail] = 0;
+        retire_tail = (retire_tail + 1u) % SURF_RETIRE_SLOTS;
+        retire_count--;
+    }
+    retire_ptr[retire_head] = p;
+    retire_sz[retire_head] = bytes;
+    retire_total += bytes;
+    retire_head = (retire_head + 1u) % SURF_RETIRE_SLOTS;
+    retire_count++;
+}
+
 /* Made on first use; the pixels start as zero bytes (S-surface-init: the pages give no initial content for a window; zero is "black, unused byte 0" and is the colour the evidence rule calls background). A
  * window of another size than the surface it asks for keeps the overlapping pixels (a size change must not erase what was drawn: a choice, S-surface-resize). */
 fle_rsurf *fle_raster_window_surface(uint32_t lid, uint32_t w, uint32_t h)
@@ -998,7 +1105,7 @@ fle_rsurf *fle_raster_window_surface(uint32_t lid, uint32_t w, uint32_t h)
         uint32_t cw = s->w < w ? s->w : w, ch = s->h < h ? s->h : h;
 
         for (uint32_t y = 0; y < ch; y++) memcpy(nb + (uint64_t)y * w * 4u, s->bits + (uint64_t)y * s->w * 4u, (size_t)cw * 4u);
-        free(s->bits);
+        retire_bits(s->bits, (uint64_t)s->w * s->h * 4u);
     } else {
         if (ws_n == ws_cap) {
             uint32_t nc = ws_cap ? ws_cap * 2u : 8u;
@@ -1047,7 +1154,7 @@ void fle_raster_window_destroyed(uint32_t lid)
     wsurf *s = ws_find(lid);
 
     if (!s) return;
-    free(s->bits);
+    retire_bits(s->bits, (uint64_t)s->w * s->h * 4u);
     s->bits = NULL;
     s->live = 0;
 }

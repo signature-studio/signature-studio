@@ -5,8 +5,8 @@
 ## 1. 範囲と方法
 
 - 対象: `inputs/fl-installer-files.tsv` の `Plugins\` の下の kind が dll の行 182 本(すべて `Plugins\Fruity\` の下)。DLL の実物は `lift/out-app/host-extra/plugins/Plugins/` に在る(182 本の実物を読んだ)。
-- 読んだ import: 通常の import 表(IAT の枠は FirstThunk)と、遅延読み込みの import 表(IMAGE_DELAYLOAD_DESCRIPTOR)の両方。遅延の枠は `.data` に在り、fe-decode は名前を解決しない。
-- 参照の有無: 各 DLL の逆アセンブル(`objdump -d`)で、IAT の枠を指す命令(RIP 相対の `# 0x<VA>`。`Slayer_Engine.dll` だけは 32 ビットで絶対アドレス)が 1 つでも在るかを見た。
+- 読んだ import: 通常の import 表(IAT のフレームは FirstThunk)と、遅延読み込みの import 表(IMAGE_DELAYLOAD_DESCRIPTOR)の両方。遅延のフレームは `.data` に在り、fe-decode は名前を解決しない。
+- 参照の有無: 各 DLL の逆アセンブル(`objdump -d`)で、IAT のフレームを指す命令(RIP 相対の `# 0x<VA>`。`Slayer_Engine.dll` だけは 32 ビットで絶対アドレス)が 1 つでも在るかを見た。
 - runtime の有無: `lift/crates/fe-lift/src/imports_table.rs` の TABLE と、プラグインの生成が `--extra-imports` で渡す `lift/harness/seeds/ship6-imports.txt` の行。両方に無いものを「無し」とした(ship6 は TABLE と重ならない。`set_extra` が重複を拒むため)。
 - `Slayer_Engine.dll` は 32 ビット(pei-i386)。製品は x86-64 だけを lift するので、この DLL は対象の外。表には入れた(件数は下の合計に含む)。
 
@@ -15,10 +15,10 @@
 | 項目 | 数 |
 |---|---|
 | DLL の本数(import を持つ) | 182(import を持たない DLL は 0 本) |
-| import の枠の総数 | 83688(通常 78337・遅延 5351) |
+| import のフレームの総数 | 83688(通常 78337・遅延 5351) |
 | 一意の `dll!名前` | 1218 |
 | runtime に在る `dll!名前` | 695 |
-| runtime に無い `dll!名前`(本表の行) | 523(枠で 8723 件:通常 6390・遅延 2333) |
+| runtime に無い `dll!名前`(本表の行) | 523(フレームで 8723 件:通常 6390・遅延 2333) |
 | うち遅延読み込みだけの名前 | 43 |
 | うち通常と遅延の両方の名前 | 4 |
 
@@ -27,43 +27,43 @@
 | 分類 | 状態 | 件数 |
 |---|---|---|
 | (a) 実装する | 実装 | 13 |
-| (a) 実装する | 未実装(窓・ファイル・通信・装置・COM の実体などが要る。名前つきの停止) | 497 |
+| (a) 実装する | 未実装(ウィンドウ・ファイル・通信・装置・COM の実体などが要る。名前つきの停止) | 497 |
 | (b) 字形など、フォントの実物が要る | 名前つきの停止 | 12 |
 | (c) 使われていない | 名前つきの停止 | 1 |
 
-(a) の「未実装」は、Issue の「時間内に終わらない物」に当たる。窓・ファイル・通信などを要求するもの(実装しない)と、純粋な処理だが時間内に書かなかったもの(shlwapi の文字列、imagehlp の PE 読み、CRT の残りなど)を、理由の欄で分けてある。
+(a) の「未実装」は、Issue の「時間内に終わらない物」に当たる。ウィンドウ・ファイル・通信などを要求するもの(実装しない)と、純粋な処理だが時間内に書かなかったもの(shlwapi の文字列、imagehlp の PE 読み、CRT の残りなど)を、理由の欄で分けてある。
 
 ## 3. 実装したもの(13 行。`lift/crates/fe-lift/src/imports_table.rs` の末尾に追加)
 
 | dll!名前 | 実装の場所 | 仕様・注記 |
 |---|---|---|
-| `api-ms-win-crt-string-l1-1-0.dll!memset` | fle_imp_memset (既存の C を表に載せた) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!CreateMutexW` | fle_imp_CreateMutexW (既存の C を表に載せた) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!GetUserDefaultLangID` | fle_imp_GetUserDefaultLangID (新規。en-US の 0x0409) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!OpenFileMappingW` | fle_imp_OpenFileMappingW (既存の C を表に載せた。名前は見つからない) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!ReleaseMutex` | fle_imp_ReleaseMutex (既存の C を表に載せた) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!TryEnterCriticalSection` | fle_imp_TryEnterCriticalSection (新規) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!lstrcatW` | fle_imp_lstrcatW (新規) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!lstrcpyA` | fle_imp_lstrcpyA (新規) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `kernel32.dll!lstrcpynW` | fle_imp_lstrcpynW (新規) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `ole32.dll!StringFromGUID2` | fle_imp_StringFromGUID2 (新規) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `user32.dll!GetClassLongPtrW` | fle_imp_GetClassLongPtrW (新規。GCLP_HICON のみ。他の添字は名前つきの停止) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `vcruntime140.dll!memset` | fle_imp_memset (既存の C を表に載せた) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
-| `winmm.dll!joyGetNumDevs` | fle_imp_joyGetNumDevs (新規。0 台) | 窓・ファイル・通信を要求しない。試験: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `api-ms-win-crt-string-l1-1-0.dll!memset` | fle_imp_memset (既存の C を表に載せた) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!CreateMutexW` | fle_imp_CreateMutexW (既存の C を表に載せた) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!GetUserDefaultLangID` | fle_imp_GetUserDefaultLangID (新規。en-US の 0x0409) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!OpenFileMappingW` | fle_imp_OpenFileMappingW (既存の C を表に載せた。名前は見つからない) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!ReleaseMutex` | fle_imp_ReleaseMutex (既存の C を表に載せた) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!TryEnterCriticalSection` | fle_imp_TryEnterCriticalSection (新規) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!lstrcatW` | fle_imp_lstrcatW (新規) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!lstrcpyA` | fle_imp_lstrcpyA (新規) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `kernel32.dll!lstrcpynW` | fle_imp_lstrcpynW (新規) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `ole32.dll!StringFromGUID2` | fle_imp_StringFromGUID2 (新規) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `user32.dll!GetClassLongPtrW` | fle_imp_GetClassLongPtrW (新規。GCLP_HICON のみ。他の添字は名前つきの停止) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `vcruntime140.dll!memset` | fle_imp_memset (既存の C を表に載せた) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
+| `winmm.dll!joyGetNumDevs` | fle_imp_joyGetNumDevs (新規。0 台) | ウィンドウ・ファイル・通信を要求しない。テスト: `lift/crates/fe-lift/tests/second_wave_imports.rs` |
 
 実装の注記:
 
-- `GetClassLongPtrW` は GCLP_HICON(-14) だけを答える(窓の表と `fle_class.c` のクラスの hIcon。`SetClassLongPtrW` の決定 0119 の読み側)。他の添字は名前つきの停止。窓が表に無いときは 0 と 1400(`SetClassLongPtrW` と同じ選択)。試験は無効な窓だけ。有効な窓の経路は既存の窓の試験(`window.rs`・`wall_fr6.rs`)に任せる。
+- `GetClassLongPtrW` は GCLP_HICON(-14) だけを答える(ウィンドウ一覧と `fle_class.c` のクラスの hIcon。`SetClassLongPtrW` の決定 0119 の読み側)。他の添字は名前つきの停止。ウィンドウが表に無いときは 0 と 1400(`SetClassLongPtrW` と同じ選択)。テストは無効なウィンドウだけ。有効なウィンドウの経路は既存のウィンドウのテスト(`window.rs`・`wall_fr6.rs`)に任せる。
 - `OpenFileMappingW` は、どの名前も見つからないとして 0 と ERROR_FILE_NOT_FOUND(2)。`fle_vmap.c` の既存の実装を表に載せただけ。
 - `CreateMutexW`・`ReleaseMutex`・`memset`(2 つの CRT DLL)は、既存の C を表に載せただけ(`fle_event.c`・`fle_env.c`)。
 - `joyGetNumDevs` は 0 台(ジョイスティックが無い仮想の機械)。`joyGetPosEx`・`joyGetDevCapsA` は未実装。
 
 ## 4. 名前つきの停止(実装しない物)
 
-- 通常の import の枠(`call [枠]` と `jmp [枠]` の thunk)に、表の行が無いとき、生成された C は `fle_unsupported(VA)` の代わりに `fle_import_stop("dll!名前")` を出す。停止の文は `fle: import <dll>!<名前> is not modeled`(`lift/runtime/fle_runtime.h` の `fle_import_stop`)。
-- 場所: `lift/crates/fe-lift/src/lib.rs` の Err の枝(`unmodelled_import`)。統計(`unsupported` の数)は変えない。
+- 通常の import のフレーム(`call [枠]` と `jmp [枠]` の thunk)に、表の行が無いとき、生成された C は `fle_unsupported(VA)` の代わりに `fle_import_stop("dll!名前")` を出す。停止の文は `fle: import <dll>!<名前> is not modeled`(`lift/runtime/fle_runtime.h` の `fle_import_stop`)。
+- 場所: `lift/crates/fe-lift/src/lib.rs` の Err のブランチ(`unmodelled_import`)。統計(`unsupported` の数)は変えない。
 - なぜここか: `lift/crates/fe-wasmgen/src/lower.rs` の `call_indirect` と `TailImport` は、C に無い import を見ると「is not modelled by the C runtime」で関数の lift を諦め、その関数は C の経路に残る。したがって wasm 側では呼ばれず、停止は C の thunk で名前つきに出る。lower.rs は変えていない。
-- 遅延読み込みの枠(本表の遅延だけの名前): fe-decode が枠の名前を解決しないので、名前つきの停止にはならない。GetProcAddress の経路で止まる(既存の挙動のまま)。このため、遅延だけの名前 43 件は、停止の名前ではなく「遅延読み込みの枠」と書いてある。
+- 遅延読み込みのフレーム(本表の遅延だけの名前): fe-decode がフレームの名前を解決しないので、名前つきの停止にはならない。GetProcAddress の経路で止まる(既存の挙動のまま)。このため、遅延だけの名前 43 件は、停止の名前ではなく「遅延読み込みのフレーム」と書いてある。
 - 字形(b): `DrawTextW`(user32)と `GetTextMetricsW`(gdi32)は、表に行が在り、C の中で「not modelled (decision 0111)」と名前つきに止まる(既存。本表の外)。
 
 ## 5. 表(runtime に無い `dll!名前` の全件)
@@ -74,7 +74,7 @@
 | advapi32.dll | `RegCreateKeyA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import advapi32.dll!RegCreateKeyA is not modeled` | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
 | advapi32.dll | `RegCreateKeyExA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import advapi32.dll!RegCreateKeyExA is not modeled` | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
 | advapi32.dll | `RegDeleteKeyA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import advapi32.dll!RegDeleteKeyA is not modeled` | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
-| advapi32.dll | `RegDeleteKeyExW` | 無し | 遅延 | 22/22 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
+| advapi32.dll | `RegDeleteKeyExW` | 無し | 遅延 | 22/22 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
 | advapi32.dll | `RegDeleteValueA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import advapi32.dll!RegDeleteValueA is not modeled` | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
 | advapi32.dll | `RegGetValueA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import advapi32.dll!RegGetValueA is not modeled` | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
 | advapi32.dll | `RegLoadKeyW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import advapi32.dll!RegLoadKeyW is not modeled` | レジストリの A 版。仮想レジストリの W 版と同じ表で作れるが、未実装 |
@@ -98,18 +98,18 @@
 | api-ms-win-crt-runtime-l1-1-0.dll | `_seh_filter_dll` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import api-ms-win-crt-runtime-l1-1-0.dll!_seh_filter_dll is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | api-ms-win-crt-runtime-l1-1-0.dll | `abort` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import api-ms-win-crt-runtime-l1-1-0.dll!abort is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | api-ms-win-crt-runtime-l1-1-0.dll | `terminate` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import api-ms-win-crt-runtime-l1-1-0.dll!terminate is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
-| api-ms-win-crt-string-l1-1-0.dll | `memset` | 無し | 通常 | 134/134 | (a) | 実装 | fle_imp_memset (既存の C を表に載せた) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| api-ms-win-crt-string-l1-1-0.dll | `memset` | 無し | 通常 | 134/134 | (a) | 実装 | fle_imp_memset (既存の C を表に載せた) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | comctl32.dll | `#345` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import comctl32.dll!#345 is not modeled` | 画像リストの描画の実物が要る |
 | comctl32.dll | `ImageList_Copy` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import comctl32.dll!ImageList_Copy is not modeled` | 画像リストの描画の実物が要る |
 | comctl32.dll | `ImageList_GetImageInfo` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import comctl32.dll!ImageList_GetImageInfo is not modeled` | 画像リストの描画の実物が要る |
 | comctl32.dll | `ImageList_LoadImageW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import comctl32.dll!ImageList_LoadImageW is not modeled` | 画像リストの描画の実物が要る |
 | comctl32.dll | `ImageList_ReplaceIcon` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import comctl32.dll!ImageList_ReplaceIcon is not modeled` | 画像リストの描画の実物が要る |
 | comctl32.dll | `ImageList_SetOverlayImage` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import comctl32.dll!ImageList_SetOverlayImage is not modeled` | 画像リストの描画の実物が要る |
-| comdlg32.dll | `ChooseColorW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import comdlg32.dll!ChooseColorW is not modeled` | ダイアログ(窓)が要る |
-| comdlg32.dll | `ChooseFontW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import comdlg32.dll!ChooseFontW is not modeled` | ダイアログ(窓)が要る |
-| comdlg32.dll | `GetOpenFileNameW` | 無し | 通常 | 86/86 | (a) | 未実装 | `fle: import comdlg32.dll!GetOpenFileNameW is not modeled` | ダイアログ(窓)が要る |
-| comdlg32.dll | `GetSaveFileNameW` | 無し | 通常 | 86/86 | (a) | 未実装 | `fle: import comdlg32.dll!GetSaveFileNameW is not modeled` | ダイアログ(窓)が要る |
-| crypt32.dll | `CryptUnprotectData` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import crypt32.dll!CryptUnprotectData is not modeled` | 暗号の実体(DPAPI の鍵)が要る |
+| comdlg32.dll | `ChooseColorW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import comdlg32.dll!ChooseColorW is not modeled` | ダイアログ(ウィンドウ)が要る |
+| comdlg32.dll | `ChooseFontW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import comdlg32.dll!ChooseFontW is not modeled` | ダイアログ(ウィンドウ)が要る |
+| comdlg32.dll | `GetOpenFileNameW` | 無し | 通常 | 86/86 | (a) | 未実装 | `fle: import comdlg32.dll!GetOpenFileNameW is not modeled` | ダイアログ(ウィンドウ)が要る |
+| comdlg32.dll | `GetSaveFileNameW` | 無し | 通常 | 86/86 | (a) | 未実装 | `fle: import comdlg32.dll!GetSaveFileNameW is not modeled` | ダイアログ(ウィンドウ)が要る |
+| crypt32.dll | `CryptUnprotectData` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import crypt32.dll!CryptUnprotectData is not modeled` | 暗号の実体(DPAPI のキー)が要る |
 | d3d11.dll | `D3D11CreateDevice` | 無し | 通常 | 5/5 | (a) | 未実装 | `fle: import d3d11.dll!D3D11CreateDevice is not modeled` | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
 | d3d9.dll | `Direct3DCreate9` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import d3d9.dll!Direct3DCreate9 is not modeled` | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
 | dbghelp.dll | `StackWalk64` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import dbghelp.dll!StackWalk64 is not modeled` | デバッグ情報(PDB などの実物)が要る |
@@ -118,7 +118,7 @@
 | dbghelp.dll | `SymGetLineFromAddr64` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import dbghelp.dll!SymGetLineFromAddr64 is not modeled` | デバッグ情報(PDB などの実物)が要る |
 | dbghelp.dll | `SymGetModuleBase64` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import dbghelp.dll!SymGetModuleBase64 is not modeled` | デバッグ情報(PDB などの実物)が要る |
 | dbghelp.dll | `SymInitialize` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import dbghelp.dll!SymInitialize is not modeled` | デバッグ情報(PDB などの実物)が要る |
-| dinput8.dll | `DirectInput8Create` | 無し | 通常 | 0/2 | (c) | 名前つきの停止 | `fle: import dinput8.dll!DirectInput8Create is not modeled` | この DLL のコードに、この IAT の枠を指す命令が無い。呼ばれない |
+| dinput8.dll | `DirectInput8Create` | 無し | 通常 | 0/2 | (c) | 名前つきの停止 | `fle: import dinput8.dll!DirectInput8Create is not modeled` | この DLL のコードに、この IAT のフレームを指す命令が無い。呼ばれない |
 | dxgi.dll | `CreateDXGIFactory1` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import dxgi.dll!CreateDXGIFactory1 is not modeled` | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
 | gdi32.dll | `AbortDoc` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import gdi32.dll!AbortDoc is not modeled` | 印刷の装置・メタファイルの実物が要る |
 | gdi32.dll | `ChoosePixelFormat` | 無し | 通常 | 9/9 | (a) | 未実装 | `fle: import gdi32.dll!ChoosePixelFormat is not modeled` | OpenGL の描画面が要る |
@@ -150,35 +150,35 @@
 | gdi32.dll | `StartPage` | 無し | 通常 | 41/41 | (a) | 未実装 | `fle: import gdi32.dll!StartPage is not modeled` | 印刷の装置・メタファイルの実物が要る |
 | gdi32.dll | `SwapBuffers` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import gdi32.dll!SwapBuffers is not modeled` | OpenGL の描画面が要る |
 | gdi32.dll | `TextOutW` | 無し | 通常 | 73/73 | (b) | 名前つきの停止 | `fle: import gdi32.dll!TextOutW is not modeled` | フォントの実物(字形・計量)が要る |
-| gdiplus.dll | `GdipAlloc` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipBitmapLockBits` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipBitmapUnlockBits` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipCloneBrush` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipCreateBitmapFromFile` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipCreateBitmapFromFileICM` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeleteBrush` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeleteCachedBitmap` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeleteCustomLineCap` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeleteFont` | 無し | 遅延 | 1/1 | (b) | 名前つきの停止 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | フォントの実物(字形・計量)が要る |
-| gdiplus.dll | `GdipDeleteFontFamily` | 無し | 遅延 | 1/1 | (b) | 名前つきの停止 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | フォントの実物(字形・計量)が要る |
-| gdiplus.dll | `GdipDeleteGraphics` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeleteMatrix` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeletePath` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeletePen` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeleteRegion` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDeleteStringFormat` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDisposeImage` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipDisposeImageAttributes` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipFree` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipGetImageHeight` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdipGetImageWidth` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdiplusShutdown` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
-| gdiplus.dll | `GdiplusStartup` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipAlloc` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipBitmapLockBits` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipBitmapUnlockBits` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipCloneBrush` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipCreateBitmapFromFile` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipCreateBitmapFromFileICM` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeleteBrush` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeleteCachedBitmap` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeleteCustomLineCap` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeleteFont` | 無し | 遅延 | 1/1 | (b) | 名前つきの停止 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | フォントの実物(字形・計量)が要る |
+| gdiplus.dll | `GdipDeleteFontFamily` | 無し | 遅延 | 1/1 | (b) | 名前つきの停止 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | フォントの実物(字形・計量)が要る |
+| gdiplus.dll | `GdipDeleteGraphics` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeleteMatrix` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeletePath` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeletePen` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeleteRegion` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDeleteStringFormat` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDisposeImage` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipDisposeImageAttributes` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipFree` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipGetImageHeight` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdipGetImageWidth` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdiplusShutdown` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
+| gdiplus.dll | `GdiplusStartup` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画の実物(GDI+)が要る |
 | imagehlp.dll | `ImageDirectoryEntryToData` | 無し | 通常 | 36/36 | (a) | 未実装 | `fle: import imagehlp.dll!ImageDirectoryEntryToData is not modeled` | PE 画像の読み取り関数。未実装 |
 | imagehlp.dll | `ImageRvaToVa` | 無し | 通常 | 16/16 | (a) | 未実装 | `fle: import imagehlp.dll!ImageRvaToVa is not modeled` | PE 画像の読み取り関数。未実装 |
-| imm32.dll | `ImmGetCompositionStringW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import imm32.dll!ImmGetCompositionStringW is not modeled` | IME(窓の入力)が要る |
-| imm32.dll | `ImmNotifyIME` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import imm32.dll!ImmNotifyIME is not modeled` | IME(窓の入力)が要る |
-| imm32.dll | `ImmSetCandidateWindow` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import imm32.dll!ImmSetCandidateWindow is not modeled` | IME(窓の入力)が要る |
+| imm32.dll | `ImmGetCompositionStringW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import imm32.dll!ImmGetCompositionStringW is not modeled` | IME(ウィンドウの入力)が要る |
+| imm32.dll | `ImmNotifyIME` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import imm32.dll!ImmNotifyIME is not modeled` | IME(ウィンドウの入力)が要る |
+| imm32.dll | `ImmSetCandidateWindow` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import imm32.dll!ImmSetCandidateWindow is not modeled` | IME(ウィンドウの入力)が要る |
 | iphlpapi.dll | `CancelIPChangeNotify` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import iphlpapi.dll!CancelIPChangeNotify is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | iphlpapi.dll | `ConvertLengthToIpv4Mask` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import iphlpapi.dll!ConvertLengthToIpv4Mask is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | iphlpapi.dll | `GetAdaptersAddresses` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import iphlpapi.dll!GetAdaptersAddresses is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
@@ -197,7 +197,7 @@
 | kernel32.dll | `CreateIoCompletionPort` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!CreateIoCompletionPort is not modeled` | OS の実値が要る(未実装) |
 | kernel32.dll | `CreateJobObjectW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import kernel32.dll!CreateJobObjectW is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `CreateMutexA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!CreateMutexA is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
-| kernel32.dll | `CreateMutexW` | 無し | 通常 | 4/4 | (a) | 実装 | fle_imp_CreateMutexW (既存の C を表に載せた) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| kernel32.dll | `CreateMutexW` | 無し | 通常 | 4/4 | (a) | 実装 | fle_imp_CreateMutexW (既存の C を表に載せた) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | kernel32.dll | `CreateProcessW` | 無し | 通常 | 24/24 | (a) | 未実装 | `fle: import kernel32.dll!CreateProcessW is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `CreateSemaphoreA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import kernel32.dll!CreateSemaphoreA is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `CreateSemaphoreW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!CreateSemaphoreW is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
@@ -225,7 +225,7 @@
 | kernel32.dll | `GetErrorMode` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!GetErrorMode is not modeled` | 例外・デバッグ・装置の経路が要る(未実装) |
 | kernel32.dll | `GetExitCodeProcess` | 無し | 通常 | 27/27 | (a) | 未実装 | `fle: import kernel32.dll!GetExitCodeProcess is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `GetFileAttributesA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!GetFileAttributesA is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
-| kernel32.dll | `GetFinalPathNameByHandleW` | 無し | 遅延 | 32/32 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | ファイル・ボリューム・ディレクトリの実物が要る |
+| kernel32.dll | `GetFinalPathNameByHandleW` | 無し | 遅延 | 32/32 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `GetFullPathNameA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!GetFullPathNameA is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `GetLogicalDriveStringsA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import kernel32.dll!GetLogicalDriveStringsA is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `GetLongPathNameW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!GetLongPathNameW is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
@@ -235,11 +235,11 @@
 | kernel32.dll | `GetQueuedCompletionStatus` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!GetQueuedCompletionStatus is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `GetShortPathNameW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!GetShortPathNameW is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `GetSystemPowerStatus` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!GetSystemPowerStatus is not modeled` | OS の実値が要る(未実装) |
-| kernel32.dll | `GetSystemTimes` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | ロケール・時刻の表が要る(未実装) |
+| kernel32.dll | `GetSystemTimes` | 無し | 遅延 | 1/1 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | ロケール・時刻の表が要る(未実装) |
 | kernel32.dll | `GetTempPathA` | 無し | 通常 | 4/4 | (a) | 未実装 | `fle: import kernel32.dll!GetTempPathA is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `GetThreadTimes` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!GetThreadTimes is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `GetTimeFormatW` | 無し | 通常 | 21/21 | (a) | 未実装 | `fle: import kernel32.dll!GetTimeFormatW is not modeled` | ロケール・時刻の表が要る(未実装) |
-| kernel32.dll | `GetUserDefaultLangID` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_GetUserDefaultLangID (新規。en-US の 0x0409) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| kernel32.dll | `GetUserDefaultLangID` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_GetUserDefaultLangID (新規。en-US の 0x0409) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | kernel32.dll | `GetVolumeInformationA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import kernel32.dll!GetVolumeInformationA is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `GlobalDeleteAtom` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import kernel32.dll!GlobalDeleteAtom is not modeled` | メモリ管理の残り(未実装) |
 | kernel32.dll | `GlobalHandle` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import kernel32.dll!GlobalHandle is not modeled` | メモリ管理の残り(未実装) |
@@ -260,11 +260,11 @@
 | kernel32.dll | `LockFile` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!LockFile is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `LockFileEx` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!LockFileEx is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `MoveFileExW` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!MoveFileExW is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
-| kernel32.dll | `NormalizeString` | 無し | 遅延 | 75/75 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | ロケール・時刻の表が要る(未実装) |
+| kernel32.dll | `NormalizeString` | 無し | 遅延 | 75/75 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | ロケール・時刻の表が要る(未実装) |
 | kernel32.dll | `OpenEventA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!OpenEventA is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `OpenEventW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!OpenEventW is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `OpenFileMappingA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!OpenFileMappingA is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
-| kernel32.dll | `OpenFileMappingW` | 無し | 通常 | 26/26 | (a) | 実装 | fle_imp_OpenFileMappingW (既存の C を表に載せた。名前は見つからない) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| kernel32.dll | `OpenFileMappingW` | 無し | 通常 | 26/26 | (a) | 実装 | fle_imp_OpenFileMappingW (既存の C を表に載せた。名前は見つからない) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | kernel32.dll | `OpenMutexA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!OpenMutexA is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `OpenProcess` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!OpenProcess is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `PeekNamedPipe` | 無し | 通常 | 16/16 | (a) | 未実装 | `fle: import kernel32.dll!PeekNamedPipe is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
@@ -275,7 +275,7 @@
 | kernel32.dll | `QueryFullProcessImageNameA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!QueryFullProcessImageNameA is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `QueueUserAPC` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!QueueUserAPC is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `RegisterWaitForSingleObject` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!RegisterWaitForSingleObject is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
-| kernel32.dll | `ReleaseMutex` | 無し | 通常 | 2/2 | (a) | 実装 | fle_imp_ReleaseMutex (既存の C を表に載せた) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| kernel32.dll | `ReleaseMutex` | 無し | 通常 | 2/2 | (a) | 実装 | fle_imp_ReleaseMutex (既存の C を表に載せた) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | kernel32.dll | `ReleaseSemaphore` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!ReleaseSemaphore is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `RemoveDirectoryA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!RemoveDirectoryA is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `RemoveVectoredExceptionHandler` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!RemoveVectoredExceptionHandler is not modeled` | 例外・デバッグ・装置の経路が要る(未実装) |
@@ -293,42 +293,42 @@
 | kernel32.dll | `SleepConditionVariableCS` | 無し | 通常 | 4/4 | (a) | 未実装 | `fle: import kernel32.dll!SleepConditionVariableCS is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `SleepEx` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!SleepEx is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `TerminateThread` | 無し | 通常 | 4/4 | (a) | 未実装 | `fle: import kernel32.dll!TerminateThread is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
-| kernel32.dll | `TryEnterCriticalSection` | 無し | 通常 | 8/8 | (a) | 実装 | fle_imp_TryEnterCriticalSection (新規) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| kernel32.dll | `TryEnterCriticalSection` | 無し | 通常 | 8/8 | (a) | 実装 | fle_imp_TryEnterCriticalSection (新規) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | kernel32.dll | `UnlockFile` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!UnlockFile is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `UnlockFileEx` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!UnlockFileEx is not modeled` | ファイル・ボリューム・ディレクトリの実物が要る |
 | kernel32.dll | `UnregisterWait` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!UnregisterWait is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `UnregisterWaitEx` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!UnregisterWaitEx is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `WaitForSingleObjectEx` | 無し | 通常 | 17/17 | (a) | 未実装 | `fle: import kernel32.dll!WaitForSingleObjectEx is not modeled` | プロセス・スレッド・待ち合わせ・タイマーの実物が要る |
 | kernel32.dll | `WinExec` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import kernel32.dll!WinExec is not modeled` | OS の実値が要る(未実装) |
-| kernel32.dll | `lstrcatW` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_lstrcatW (新規) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| kernel32.dll | `lstrcatW` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_lstrcatW (新規) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | kernel32.dll | `lstrcmpW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import kernel32.dll!lstrcmpW is not modeled` | OS の実値が要る(未実装) |
-| kernel32.dll | `lstrcpyA` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_lstrcpyA (新規) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
-| kernel32.dll | `lstrcpynW` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_lstrcpynW (新規) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| kernel32.dll | `lstrcpyA` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_lstrcpyA (新規) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
+| kernel32.dll | `lstrcpynW` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_lstrcpynW (新規) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | mpr.dll | `WNetCloseEnum` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import mpr.dll!WNetCloseEnum is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | mpr.dll | `WNetEnumResourceW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import mpr.dll!WNetEnumResourceW is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | mpr.dll | `WNetOpenEnumW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import mpr.dll!WNetOpenEnumW is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | mscoree.dll | `_CorDllMain` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import mscoree.dll!_CorDllMain is not modeled` | 未実装 |
-| msimg32.dll | `AlphaBlend` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
+| msimg32.dll | `AlphaBlend` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
 | msvcp140.dll | `?_Xlength_error@std@@YAXPEBD@Z` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import msvcp140.dll!?_Xlength_error@std@@YAXPEBD@Z is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | msvcp140.dll | `_Thrd_hardware_concurrency` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import msvcp140.dll!_Thrd_hardware_concurrency is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | mswsock.dll | `AcceptEx` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import mswsock.dll!AcceptEx is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | mswsock.dll | `GetAcceptExSockaddrs` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import mswsock.dll!GetAcceptExSockaddrs is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | ole32.dll | `CoCreateGuid` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import ole32.dll!CoCreateGuid is not modeled` | COM の実体が要る |
 | ole32.dll | `CoFreeUnusedLibraries` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import ole32.dll!CoFreeUnusedLibraries is not modeled` | COM の実体が要る |
-| ole32.dll | `CoGetClassObject` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import ole32.dll!CoGetClassObject is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `CoGetInterfaceAndReleaseStream` | 無し | 通常 | 40/40 | (a) | 未実装 | `fle: import ole32.dll!CoGetInterfaceAndReleaseStream is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `CoMarshalInterThreadInterfaceInStream` | 無し | 通常 | 40/40 | (a) | 未実装 | `fle: import ole32.dll!CoMarshalInterThreadInterfaceInStream is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `CreateDataAdviseHolder` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import ole32.dll!CreateDataAdviseHolder is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `CreateILockBytesOnHGlobal` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import ole32.dll!CreateILockBytesOnHGlobal is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `CreateStreamOnHGlobal` | 無し | 通常 | 141/141 | (a) | 未実装 | `fle: import ole32.dll!CreateStreamOnHGlobal is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
+| ole32.dll | `CoGetClassObject` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import ole32.dll!CoGetClassObject is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `CoGetInterfaceAndReleaseStream` | 無し | 通常 | 40/40 | (a) | 未実装 | `fle: import ole32.dll!CoGetInterfaceAndReleaseStream is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `CoMarshalInterThreadInterfaceInStream` | 無し | 通常 | 40/40 | (a) | 未実装 | `fle: import ole32.dll!CoMarshalInterThreadInterfaceInStream is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `CreateDataAdviseHolder` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import ole32.dll!CreateDataAdviseHolder is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `CreateILockBytesOnHGlobal` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import ole32.dll!CreateILockBytesOnHGlobal is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `CreateStreamOnHGlobal` | 無し | 通常 | 141/141 | (a) | 未実装 | `fle: import ole32.dll!CreateStreamOnHGlobal is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
 | ole32.dll | `IsAccelerator` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import ole32.dll!IsAccelerator is not modeled` | COM の実体が要る |
-| ole32.dll | `OleDraw` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import ole32.dll!OleDraw is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `OleGetClipboard` | 無し | 通常 | 41/41 | (a) | 未実装 | `fle: import ole32.dll!OleGetClipboard is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `OleSetMenuDescriptor` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import ole32.dll!OleSetMenuDescriptor is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `ReleaseStgMedium` | 無し | 通常 | 141/141 | (a) | 未実装 | `fle: import ole32.dll!ReleaseStgMedium is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `StgCreateDocfileOnILockBytes` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import ole32.dll!StgCreateDocfileOnILockBytes is not modeled` | COM・OLE の実体(窓・クリップボード・ストレージ)が要る |
-| ole32.dll | `StringFromGUID2` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_StringFromGUID2 (新規) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
-| oleacc.dll | `LresultFromObject` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import oleacc.dll!LresultFromObject is not modeled` | アクセシビリティの窓(オブジェクト)が要る |
+| ole32.dll | `OleDraw` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import ole32.dll!OleDraw is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `OleGetClipboard` | 無し | 通常 | 41/41 | (a) | 未実装 | `fle: import ole32.dll!OleGetClipboard is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `OleSetMenuDescriptor` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import ole32.dll!OleSetMenuDescriptor is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `ReleaseStgMedium` | 無し | 通常 | 141/141 | (a) | 未実装 | `fle: import ole32.dll!ReleaseStgMedium is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `StgCreateDocfileOnILockBytes` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import ole32.dll!StgCreateDocfileOnILockBytes is not modeled` | COM・OLE の実体(ウィンドウ・クリップボード・ストレージ)が要る |
+| ole32.dll | `StringFromGUID2` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_StringFromGUID2 (新規) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
+| oleacc.dll | `LresultFromObject` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import oleacc.dll!LresultFromObject is not modeled` | アクセシビリティのウィンドウ(オブジェクト)が要る |
 | oleaut32.dll | `#149` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import oleaut32.dll!#149 is not modeled` | COM の実体が要る |
 | oleaut32.dll | `#150` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import oleaut32.dll!#150 is not modeled` | COM の実体が要る |
 | oleaut32.dll | `#4` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import oleaut32.dll!#4 is not modeled` | COM の実体が要る |
@@ -421,91 +421,91 @@
 | shlwapi.dll | `StrCatW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import shlwapi.dll!StrCatW is not modeled` | 文字列・パスの純粋な処理。未実装 |
 | shlwapi.dll | `StrCpyW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import shlwapi.dll!StrCpyW is not modeled` | 文字列・パスの純粋な処理。未実装 |
 | shlwapi.dll | `StrStrIA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import shlwapi.dll!StrStrIA is not modeled` | 文字列・パスの純粋な処理。未実装 |
-| user32.dll | `AppendMenuA` | 無し | 通常 | 5/5 | (a) | 未実装 | `fle: import user32.dll!AppendMenuA is not modeled` | メニュー(窓)が要る |
-| user32.dll | `AppendMenuW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!AppendMenuW is not modeled` | メニュー(窓)が要る |
-| user32.dll | `AttachThreadInput` | 無し | 通常 | 29/29 | (a) | 未実装 | `fle: import user32.dll!AttachThreadInput is not modeled` | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `ChangeClipboardChain` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!ChangeClipboardChain is not modeled` | クリップボードの窓が要る |
-| user32.dll | `CharNextExA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!CharNextExA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `CharToOemBuffW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!CharToOemBuffW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `CloseGestureInfoHandle` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `CloseTouchInputHandle` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!CloseTouchInputHandle is not modeled` | 入力(フック・キーボード・タッチ)の窓が要る |
+| user32.dll | `AppendMenuA` | 無し | 通常 | 5/5 | (a) | 未実装 | `fle: import user32.dll!AppendMenuA is not modeled` | メニュー(ウィンドウ)が要る |
+| user32.dll | `AppendMenuW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!AppendMenuW is not modeled` | メニュー(ウィンドウ)が要る |
+| user32.dll | `AttachThreadInput` | 無し | 通常 | 29/29 | (a) | 未実装 | `fle: import user32.dll!AttachThreadInput is not modeled` | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `ChangeClipboardChain` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!ChangeClipboardChain is not modeled` | クリップボードのウィンドウが要る |
+| user32.dll | `CharNextExA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!CharNextExA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `CharToOemBuffW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!CharToOemBuffW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `CloseGestureInfoHandle` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `CloseTouchInputHandle` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!CloseTouchInputHandle is not modeled` | 入力(フック・キーボード・タッチ)のウィンドウが要る |
 | user32.dll | `CopyIcon` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!CopyIcon is not modeled` | アイコン・カーソルの実物が要る |
 | user32.dll | `CopyImage` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!CopyImage is not modeled` | アイコン・カーソルの実物が要る |
-| user32.dll | `CopyRect` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!CopyRect is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `CreateAcceleratorTableW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!CreateAcceleratorTableW is not modeled` | メニュー(窓)が要る |
+| user32.dll | `CopyRect` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!CopyRect is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `CreateAcceleratorTableW` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!CreateAcceleratorTableW is not modeled` | メニュー(ウィンドウ)が要る |
 | user32.dll | `CreateIconFromResource` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!CreateIconFromResource is not modeled` | アイコン・カーソルの実物が要る |
 | user32.dll | `CreateIconFromResourceEx` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import user32.dll!CreateIconFromResourceEx is not modeled` | アイコン・カーソルの実物が要る |
-| user32.dll | `CreateWindowExA` | 無し | 通常 | 18/18 | (a) | 未実装 | `fle: import user32.dll!CreateWindowExA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `DefFrameProcW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!DefFrameProcW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `DefMDIChildProcW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!DefMDIChildProcW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `DefWindowProcA` | 無し | 通常 | 15/15 | (a) | 未実装 | `fle: import user32.dll!DefWindowProcA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `DialogBoxIndirectParamA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!DialogBoxIndirectParamA is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `DialogBoxParamA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!DialogBoxParamA is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `DialogBoxParamW` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!DialogBoxParamW is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `EnableScrollBar` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!EnableScrollBar is not modeled` | スクロールバー(窓)が要る |
-| user32.dll | `EndDialog` | 無し | 通常 | 6/6 | (a) | 未実装 | `fle: import user32.dll!EndDialog is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `EndMenu` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!EndMenu is not modeled` | メニュー(窓)が要る |
-| user32.dll | `EnumDisplaySettingsA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!EnumDisplaySettingsA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `EvaluateProximityToRect` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `FindWindowA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!FindWindowA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `FindWindowExW` | 無し | 通常 | 135/135 | (a) | 未実装 | `fle: import user32.dll!FindWindowExW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetClassInfoExW` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import user32.dll!GetClassInfoExW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetClassLongPtrW` | 無し | 通常 | 134/134 | (a) | 実装 | fle_imp_GetClassLongPtrW (新規。GCLP_HICON のみ。他の添字は名前つきの停止) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
-| user32.dll | `GetClassNameA` | 無し | 通常 | 5/5 | (a) | 未実装 | `fle: import user32.dll!GetClassNameA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetDlgItem` | 無し | 通常 | 79/79 | (a) | 未実装 | `fle: import user32.dll!GetDlgItem is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `GetDpiForWindow` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetDpiForWindow is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetGestureInfo` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `GetQueueStatus` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!GetQueueStatus is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetScrollPos` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!GetScrollPos is not modeled` | スクロールバー(窓)が要る |
-| user32.dll | `GetScrollRange` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!GetScrollRange is not modeled` | スクロールバー(窓)が要る |
-| user32.dll | `GetTouchInputInfo` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetTouchInputInfo is not modeled` | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `GetWindowInfo` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!GetWindowInfo is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetWindowLongA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetWindowLongA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetWindowLongPtrA` | 無し | 通常 | 20/20 | (a) | 未実装 | `fle: import user32.dll!GetWindowLongPtrA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetWindowLongW` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!GetWindowLongW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `GetWindowTextA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetWindowTextA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `InsertMenuA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!InsertMenuA is not modeled` | メニュー(窓)が要る |
-| user32.dll | `IsDialogMessageA` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!IsDialogMessageA is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `IsDialogMessageW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!IsDialogMessageW is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `IsProcessDPIAware` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 窓(ウィンドウ・メッセージの待ち行列)が要る |
+| user32.dll | `CreateWindowExA` | 無し | 通常 | 18/18 | (a) | 未実装 | `fle: import user32.dll!CreateWindowExA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `DefFrameProcW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!DefFrameProcW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `DefMDIChildProcW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!DefMDIChildProcW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `DefWindowProcA` | 無し | 通常 | 15/15 | (a) | 未実装 | `fle: import user32.dll!DefWindowProcA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `DialogBoxIndirectParamA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!DialogBoxIndirectParamA is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `DialogBoxParamA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!DialogBoxParamA is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `DialogBoxParamW` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!DialogBoxParamW is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `EnableScrollBar` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!EnableScrollBar is not modeled` | スクロールバー(ウィンドウ)が要る |
+| user32.dll | `EndDialog` | 無し | 通常 | 6/6 | (a) | 未実装 | `fle: import user32.dll!EndDialog is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `EndMenu` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!EndMenu is not modeled` | メニュー(ウィンドウ)が要る |
+| user32.dll | `EnumDisplaySettingsA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!EnumDisplaySettingsA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `EvaluateProximityToRect` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `FindWindowA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!FindWindowA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `FindWindowExW` | 無し | 通常 | 135/135 | (a) | 未実装 | `fle: import user32.dll!FindWindowExW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetClassInfoExW` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import user32.dll!GetClassInfoExW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetClassLongPtrW` | 無し | 通常 | 134/134 | (a) | 実装 | fle_imp_GetClassLongPtrW (新規。GCLP_HICON のみ。他の添字は名前つきの停止) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
+| user32.dll | `GetClassNameA` | 無し | 通常 | 5/5 | (a) | 未実装 | `fle: import user32.dll!GetClassNameA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetDlgItem` | 無し | 通常 | 79/79 | (a) | 未実装 | `fle: import user32.dll!GetDlgItem is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `GetDpiForWindow` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetDpiForWindow is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetGestureInfo` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `GetQueueStatus` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!GetQueueStatus is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetScrollPos` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!GetScrollPos is not modeled` | スクロールバー(ウィンドウ)が要る |
+| user32.dll | `GetScrollRange` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!GetScrollRange is not modeled` | スクロールバー(ウィンドウ)が要る |
+| user32.dll | `GetTouchInputInfo` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetTouchInputInfo is not modeled` | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `GetWindowInfo` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!GetWindowInfo is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetWindowLongA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetWindowLongA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetWindowLongPtrA` | 無し | 通常 | 20/20 | (a) | 未実装 | `fle: import user32.dll!GetWindowLongPtrA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetWindowLongW` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!GetWindowLongW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `GetWindowTextA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!GetWindowTextA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `InsertMenuA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!InsertMenuA is not modeled` | メニュー(ウィンドウ)が要る |
+| user32.dll | `IsDialogMessageA` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!IsDialogMessageA is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `IsDialogMessageW` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!IsDialogMessageW is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `IsProcessDPIAware` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
 | user32.dll | `LoadCursorA` | 無し | 通常 | 21/21 | (a) | 未実装 | `fle: import user32.dll!LoadCursorA is not modeled` | アイコン・カーソルの実物が要る |
 | user32.dll | `LoadImageA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!LoadImageA is not modeled` | アイコン・カーソルの実物が要る |
-| user32.dll | `MessageBoxA` | 無し | 遅延+通常 | 142/142 | (a) | 未実装 | `fle: import user32.dll!MessageBoxA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `MsgWaitForMultipleObjectsEx` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!MsgWaitForMultipleObjectsEx is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `NotifyWinEvent` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!NotifyWinEvent is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `PackTouchHitTestingProximityEvaluation` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `PeekMessageA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!PeekMessageA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `PostMessageA` | 無し | 通常 | 9/9 | (a) | 未実装 | `fle: import user32.dll!PostMessageA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `RegisterClassA` | 無し | 通常 | 17/17 | (a) | 未実装 | `fle: import user32.dll!RegisterClassA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `RegisterClassExW` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!RegisterClassExW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `RegisterClipboardFormatA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!RegisterClipboardFormatA is not modeled` | クリップボードの窓が要る |
-| user32.dll | `RegisterTouchHitTestingWindow` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `RegisterTouchWindow` | 無し | 遅延+通常 | 137/137 | (a) | 未実装 | `fle: import user32.dll!RegisterTouchWindow is not modeled` | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `SendDlgItemMessageA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!SendDlgItemMessageA is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `SendDlgItemMessageW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!SendDlgItemMessageW is not modeled` | ダイアログ(窓)が要る |
-| user32.dll | `SendInput` | 無し | 通常 | 4/4 | (a) | 未実装 | `fle: import user32.dll!SendInput is not modeled` | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `SendNotifyMessageW` | 無し | 通常 | 4/4 | (a) | 未実装 | `fle: import user32.dll!SendNotifyMessageW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `SetClipboardViewer` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!SetClipboardViewer is not modeled` | クリップボードの窓が要る |
-| user32.dll | `SetGestureConfig` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `SetScrollPos` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!SetScrollPos is not modeled` | スクロールバー(窓)が要る |
-| user32.dll | `SetScrollRange` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!SetScrollRange is not modeled` | スクロールバー(窓)が要る |
-| user32.dll | `SetThreadDpiAwarenessContext` | 無し | 遅延 | 16/16 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `SetThreadDpiHostingBehavior` | 無し | 遅延 | 16/16 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `SetWindowLongA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!SetWindowLongA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `SetWindowLongPtrA` | 無し | 通常 | 19/19 | (a) | 未実装 | `fle: import user32.dll!SetWindowLongPtrA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `SetWindowLongW` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!SetWindowLongW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `SetWindowTextA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!SetWindowTextA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `SetWindowsHookExA` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import user32.dll!SetWindowsHookExA is not modeled` | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `SystemParametersInfoA` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import user32.dll!SystemParametersInfoA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `TrackMouseEvent` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!TrackMouseEvent is not modeled` | 入力(フック・キーボード・タッチ)の窓が要る |
-| user32.dll | `TranslateMDISysAccel` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!TranslateMDISysAccel is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `UnregisterClassA` | 無し | 通常 | 17/17 | (a) | 未実装 | `fle: import user32.dll!UnregisterClassA is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `WindowFromDC` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!WindowFromDC is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| user32.dll | `wsprintfW` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!wsprintfW is not modeled` | 窓(ウィンドウ・メッセージの待ち行列)が要る |
-| uxtheme.dll | `BeginBufferedPaint` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
-| uxtheme.dll | `BufferedPaintSetAlpha` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
-| uxtheme.dll | `BufferedPaintUnInit` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
-| uxtheme.dll | `EndBufferedPaint` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
+| user32.dll | `MessageBoxA` | 無し | 遅延+通常 | 142/142 | (a) | 未実装 | `fle: import user32.dll!MessageBoxA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `MsgWaitForMultipleObjectsEx` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!MsgWaitForMultipleObjectsEx is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `NotifyWinEvent` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!NotifyWinEvent is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `PackTouchHitTestingProximityEvaluation` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `PeekMessageA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!PeekMessageA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `PostMessageA` | 無し | 通常 | 9/9 | (a) | 未実装 | `fle: import user32.dll!PostMessageA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `RegisterClassA` | 無し | 通常 | 17/17 | (a) | 未実装 | `fle: import user32.dll!RegisterClassA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `RegisterClassExW` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!RegisterClassExW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `RegisterClipboardFormatA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!RegisterClipboardFormatA is not modeled` | クリップボードのウィンドウが要る |
+| user32.dll | `RegisterTouchHitTestingWindow` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `RegisterTouchWindow` | 無し | 遅延+通常 | 137/137 | (a) | 未実装 | `fle: import user32.dll!RegisterTouchWindow is not modeled` | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `SendDlgItemMessageA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!SendDlgItemMessageA is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `SendDlgItemMessageW` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!SendDlgItemMessageW is not modeled` | ダイアログ(ウィンドウ)が要る |
+| user32.dll | `SendInput` | 無し | 通常 | 4/4 | (a) | 未実装 | `fle: import user32.dll!SendInput is not modeled` | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `SendNotifyMessageW` | 無し | 通常 | 4/4 | (a) | 未実装 | `fle: import user32.dll!SendNotifyMessageW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `SetClipboardViewer` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!SetClipboardViewer is not modeled` | クリップボードのウィンドウが要る |
+| user32.dll | `SetGestureConfig` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `SetScrollPos` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!SetScrollPos is not modeled` | スクロールバー(ウィンドウ)が要る |
+| user32.dll | `SetScrollRange` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!SetScrollRange is not modeled` | スクロールバー(ウィンドウ)が要る |
+| user32.dll | `SetThreadDpiAwarenessContext` | 無し | 遅延 | 16/16 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `SetThreadDpiHostingBehavior` | 無し | 遅延 | 16/16 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `SetWindowLongA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import user32.dll!SetWindowLongA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `SetWindowLongPtrA` | 無し | 通常 | 19/19 | (a) | 未実装 | `fle: import user32.dll!SetWindowLongPtrA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `SetWindowLongW` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!SetWindowLongW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `SetWindowTextA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!SetWindowTextA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `SetWindowsHookExA` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import user32.dll!SetWindowsHookExA is not modeled` | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `SystemParametersInfoA` | 無し | 通常 | 7/7 | (a) | 未実装 | `fle: import user32.dll!SystemParametersInfoA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `TrackMouseEvent` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import user32.dll!TrackMouseEvent is not modeled` | 入力(フック・キーボード・タッチ)のウィンドウが要る |
+| user32.dll | `TranslateMDISysAccel` | 無し | 通常 | 134/134 | (a) | 未実装 | `fle: import user32.dll!TranslateMDISysAccel is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `UnregisterClassA` | 無し | 通常 | 17/17 | (a) | 未実装 | `fle: import user32.dll!UnregisterClassA is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `WindowFromDC` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import user32.dll!WindowFromDC is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| user32.dll | `wsprintfW` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import user32.dll!wsprintfW is not modeled` | ウィンドウ(ウィンドウ・メッセージのキュー)が要る |
+| uxtheme.dll | `BeginBufferedPaint` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
+| uxtheme.dll | `BufferedPaintSetAlpha` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
+| uxtheme.dll | `BufferedPaintUnInit` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
+| uxtheme.dll | `EndBufferedPaint` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
 | vcruntime140.dll | `_CxxThrowException` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import vcruntime140.dll!_CxxThrowException is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | vcruntime140.dll | `__C_specific_handler` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import vcruntime140.dll!__C_specific_handler is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | vcruntime140.dll | `__CxxDetectRethrow` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import vcruntime140.dll!__CxxDetectRethrow is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
@@ -520,16 +520,16 @@
 | vcruntime140.dll | `__std_exception_destroy` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import vcruntime140.dll!__std_exception_destroy is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | vcruntime140.dll | `__std_type_info_destroy_list` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import vcruntime140.dll!__std_type_info_destroy_list is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
 | vcruntime140.dll | `memmove` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import vcruntime140.dll!memmove is not modeled` | C ランタイムの残り(例外・初期化・ヒープ・終了)。未実装 |
-| vcruntime140.dll | `memset` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_memset (既存の C を表に載せた) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| vcruntime140.dll | `memset` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_memset (既存の C を表に載せた) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | version.dll | `GetFileVersionInfoA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import version.dll!GetFileVersionInfoA is not modeled` | バージョン情報を持つ実ファイルが要る |
 | version.dll | `GetFileVersionInfoSizeA` | 無し | 通常 | 2/2 | (a) | 未実装 | `fle: import version.dll!GetFileVersionInfoSizeA is not modeled` | バージョン情報を持つ実ファイルが要る |
 | version.dll | `VerQueryValueA` | 無し | 通常 | 3/3 | (a) | 未実装 | `fle: import version.dll!VerQueryValueA is not modeled` | バージョン情報を持つ実ファイルが要る |
 | windowscodecs.dll | `WICConvertBitmapSource` | 無し | 遅延+通常 | 141/141 | (a) | 未実装 | `fle: import windowscodecs.dll!WICConvertBitmapSource is not modeled` | 描画・入力の装置(Direct3D、DWM、テーマ、WIC、DirectInput)が要る |
 | winmm.dll | `joyGetDevCapsA` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import winmm.dll!joyGetDevCapsA is not modeled` | 装置(ジョイスティック)の状態が要る |
-| winmm.dll | `joyGetNumDevs` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_joyGetNumDevs (新規。0 台) | 仕様どおりに実装(窓・ファイル・通信を要求しない) |
+| winmm.dll | `joyGetNumDevs` | 無し | 通常 | 1/1 | (a) | 実装 | fle_imp_joyGetNumDevs (新規。0 台) | 仕様どおりに実装(ウィンドウ・ファイル・通信を要求しない) |
 | winmm.dll | `joyGetPosEx` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import winmm.dll!joyGetPosEx is not modeled` | 装置(ジョイスティック)の状態が要る |
-| winmm.dll | `timeKillEvent` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import winmm.dll!timeKillEvent is not modeled` | タイマーの通知(メッセージや窓)が要る |
-| winmm.dll | `timeSetEvent` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import winmm.dll!timeSetEvent is not modeled` | タイマーの通知(メッセージや窓)が要る |
+| winmm.dll | `timeKillEvent` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import winmm.dll!timeKillEvent is not modeled` | タイマーの通知(メッセージやウィンドウ)が要る |
+| winmm.dll | `timeSetEvent` | 無し | 通常 | 8/8 | (a) | 未実装 | `fle: import winmm.dll!timeSetEvent is not modeled` | タイマーの通知(メッセージやウィンドウ)が要る |
 | winspool.drv | `ClosePrinter` | 無し | 通常 | 43/43 | (a) | 未実装 | `fle: import winspool.drv!ClosePrinter is not modeled` | 印刷の装置(プリンタ)が要る |
 | winspool.drv | `DocumentPropertiesW` | 無し | 通常 | 43/43 | (a) | 未実装 | `fle: import winspool.drv!DocumentPropertiesW is not modeled` | 印刷の装置(プリンタ)が要る |
 | winspool.drv | `EnumPrintersW` | 無し | 通常 | 43/43 | (a) | 未実装 | `fle: import winspool.drv!EnumPrintersW is not modeled` | 印刷の装置(プリンタ)が要る |
@@ -592,11 +592,11 @@
 | wsock32.dll | `inet_addr` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import wsock32.dll!inet_addr is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | wsock32.dll | `sendto` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import wsock32.dll!sendto is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
 | wsock32.dll | `socket` | 無し | 通常 | 1/1 | (a) | 未実装 | `fle: import wsock32.dll!socket is not modeled` | ネットワーク・セッション・資源の実物が要る(外の世界) |
-| wtsapi32.dll | `WTSUnRegisterSessionNotification` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みの枠: 名前つきの停止は未対応(GetProcAddress の経路) | ネットワーク・セッション・資源の実物が要る(外の世界) |
+| wtsapi32.dll | `WTSUnRegisterSessionNotification` | 無し | 遅延 | 134/134 | (a) | 未実装 | 遅延読み込みのフレーム: 名前つきの停止は未対応(GetProcAddress の経路) | ネットワーク・セッション・資源の実物が要る(外の世界) |
 
 ## 6. DLL ごと
 
-| DLL(Plugins\ の下) | 枠の数 | runtime に無い枠の数 |
+| DLL(Plugins\ の下) | フレームの数 | runtime に無いフレームの数 |
 |---|---|---|
 | `Plugins\Fruity\Effects\Control Surface\Control Surface_x64.dll` | 636 | 88 |
 | `Plugins\Fruity\Effects\Distructor\Distructor_x64.dll` | 543 | 44 |

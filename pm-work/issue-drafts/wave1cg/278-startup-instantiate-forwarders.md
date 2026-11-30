@@ -17,19 +17,19 @@ project: "signature-studio/3"
 
 ## 背景
 
-- 所見 `pm-work/findings/startup-breakdown-head.md`(HEAD の段の測り直し。9 起動の中央値)。instantiate は **3,446.6 ms**(範囲 3,353.0〜3,724.5 ms)。前の所見の 40 ms から増えた分は、所見 3.3 節のとおり、この組み立てによると見られる(コードの位置とプロファイルからの推定。取得量の増加ではない)。
+- 所見 `pm-work/findings/startup-breakdown-head.md`(HEAD ステップの測り直し。9 起動の中央値)。instantiate は **3,446.6 ms**(範囲 3,353.0〜3,724.5 ms)。前の所見の 40 ms から増えた分は、所見 3.3 節のとおり、この組み立てによると見られる(コードの位置とプロファイルからの推定。取得量の増加ではない)。
 - engine の wasm は、import を 405,795 件持つ。そのうち **405,737 件が `env.f_<va>`**(関数)。残りの 58 件は env と wasi の import(内訳は所見 3.3 節)。
 - 組み立ての流れ: `app/src/engine/fruity.ts` の `instantiateWasm` が、`WebAssembly.instantiate(assets.module, imports)` の前に `installXmod(imports, assets.module, xmod)` を呼ぶ。`app/src/engine/xmod.ts` の `installXmod` は、engine の `f_` の import の名前を全部集め、`XmodLoader.bind(names)` を呼ぶ。`bind` は table を作り、`forwarders(names)` で、名前の数だけの関数(table の slot を呼ぶ)を持つ wasm module を、JS の配列から組み立てる。名前は `str` で 1 つずつ符号化する。
-- Worker の CPU プロファイル(1 回。窓 3.80 秒。所見 4.2 節): `str`(名前の符号化)0.73 秒、`forwarders` 0.64 秒、GC 0.54 秒、`installXmod` 0.45 秒、V8 の forwarder の Instance 0.45 秒、`WebAssembly.instantiate`(import の解決)0.29 秒、`Module.imports` の列挙 0.19 秒、セクション helper 0.14 秒、`new WebAssembly.Module` 0.10 秒。JS と GC の分は窓の約 76 %。
+- Worker の CPU プロファイル(1 回。ウィンドウ 3.80 秒。所見 4.2 節): `str`(名前の符号化)0.73 秒、`forwarders` 0.64 秒、GC 0.54 秒、`installXmod` 0.45 秒、V8 の forwarder の Instance 0.45 秒、`WebAssembly.instantiate`(import の解決)0.29 秒、`Module.imports` の列挙 0.19 秒、セクション helper 0.14 秒、`new WebAssembly.Module` 0.10 秒。JS と GC の分はウィンドウの約 76 %。
 - この仕組みは commit `212eaf59`(2026-11-24)で入った。
-- `f_<va>` の役目(`xmod.ts` の注釈): engine が呼ぶと、table の slot を経由して、その関数の実体へ進む。実体は、使う時に読まれる実モジュール(`fle_xmod_load` → `XmodLoader.loadAt`)。読まれていない slot は trap する。
+- `f_<va>` の役目(`xmod.ts` のコメント): engine が呼ぶと、table の slot を経由して、その関数の実体へ進む。実体は、使う時に読まれる実モジュール(`fle_xmod_load` → `XmodLoader.loadAt`)。読まれていない slot は trap する。
 - この所見は、起動の間にどの `f_<va>` が呼ばれるかを確かめていない(JS の計数では、wasm から wasm への呼び出しを数えられない)。また、**なぜ engine が 405,737 件を import するか**も確かめていない(手順 1 で確かめる)。
 
 ## 読む物
 
 - `pm-work/findings/startup-breakdown-head.md`(3.3 節と 4.2 節)。
 - `app/src/engine/xmod.ts`(全部)、`app/src/engine/fruity.ts`(`instantiateWasm` と、その前後の `importCounts`・`installHostFiles`)、`app/src/engine/startup-imports.ts`、`app/test/unit/xmod.test.ts`。
-- `lift/crates/fe-wasmgen/src/hybrid.rs`(冒頭の注釈。`f_` の名前の生成と `exports.rsp`)、`lift/crates/fe-build/src/plugins.rs`(`XMOD_DIR`)、`lift/crates/fe-build/src/main.rs`(`engine` と `bundle` の段)。
+- `lift/crates/fe-wasmgen/src/hybrid.rs`(冒頭のコメント。`f_` の名前の生成と `exports.rsp`)、`lift/crates/fe-build/src/plugins.rs`(`XMOD_DIR`)、`lift/crates/fe-build/src/main.rs`(`engine` と `bundle` ステップ)。
 - `lift/harness/two/xmod_glue.c`、`lift/harness/two/main_two.c`(`fle_realmod_map_image`)、`lift/harness/web/fruity/fle_idle_lib.js`。
 - `grep -rn xmod lift app --include=*.ts --include=*.rs --include=*.c --include=*.js | head -30` で、他の場所も探す。
 
@@ -42,7 +42,7 @@ project: "signature-studio/3"
 ### 1. 原因を確かめる(直す前)
 
 - 405,795 件の import を、一時の計数スクリプト(`.tmp-*` に置き、終わったら消す)で数える: `f_<va>` の件数、xmod の module が export する名前の件数(`lift/out-app/xmod` の wasm の export)、残りの import の件数。
-- `f_<va>` が engine の wasm に import される仕組みを、`hybrid.rs` と `fe-build` の段で確かめ、所見に 3〜5 行で書く。確かめたことと推定を分けて書く。
+- `f_<va>` が engine の wasm に import される仕組みを、`hybrid.rs` と `fe-build` ステップで確かめ、所見に 3〜5 行で書く。確かめたことと推定を分けて書く。
 - 起動の間に呼ばれる `f_<va>` の数は、JS の計数では数えられない。確かめられなければ、「確認できない」と書く。
 
 ### 2. 設計を決める(所見に、候補ごとの見込みと採否の理由を書く)
@@ -56,16 +56,16 @@ project: "signature-studio/3"
 
 制約:
 
-- JSPI の前提を崩さない: 呼び出しの間に JS の枠を挟まない(forwarder は wasm の関数のままにする)。
+- JSPI の前提を崩さない: 呼び出しの間に JS のフレームを挟まない(forwarder は wasm の関数のままにする)。
 - 実モジュールの遅延の読み込み(使う時に読み、table の slot を埋める)の挙動を変えない。
 - 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。
 
 ### 3. 実装
 
-- 変更の段ごとに commit する。`git add` は 1 つずつパスを指定する。
-- `app/test/unit/xmod.test.ts` を、変えた形に合わせる(試験を弱めない。必要なら増やす)。
+- 変更ステップごとに commit する。`git add` は 1 つずつパスを指定する。
+- `app/test/unit/xmod.test.ts` を、変えた形に合わせる(テストを弱めない。必要なら増やす)。
 
-### 4. 測る(同じ道具で)
+### 4. 測る(同じツールで)
 
 - `node tools/startup-breakdown/measure.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz"` を 1 回(3 起動)。`phases.instantiate` の中央値を所見に書く。基準は所見の 3,446.6 ms(同じ runner の値)。
 - 目標は中央値 1,500 ms 以下。届かなければ、届かない理由と、残りの内訳(V8 の Instance・instantiate・Module の時間)を書く。
@@ -103,11 +103,11 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。
 - Python と OCR を使わない。
-- クラウドの資格情報・アカウントの識別子・ホスト名・鍵を、ファイルと所見に書かない。
+- クラウドの資格情報・アカウントの識別子・ホスト名・キーを、ファイルと所見に書かない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author` を使わない。commit に AI の行を付けない。`[skip ci]` を書かない。
 - `git stash` を使わない。ブランチを作らない。一時ファイルは `.tmp-*` に置き、終わったら自分の物だけ消す。
 
 ## 他のタスクとの関係
 
 - blocked_by は無い(起動は即時)。
-- #{{275}} の所見が入力。#{{279}}(V8 の設定の実験)と #{{280}}(lazy の取得の遅らせ)は、別のジョブで動く。この Issue は `app/src/engine/`・`app/test/unit/` と、`lift/` の build の段を中心に変える。
+- #{{275}} の所見が入力。#{{279}}(V8 の設定の実験)と #{{280}}(lazy の取得の遅らせ)は、別のジョブで動く。この Issue は `app/src/engine/`・`app/test/unit/` と、`lift/` の build ステップを中心に変える。

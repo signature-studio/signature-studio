@@ -251,7 +251,11 @@ export class Explorer {
       if (isOpen) {
         let subs: string[] = [];
         try { subs = await this.fs.subdirs(path); } catch { /* the folder is gone */ }
-        for (const s of subs) await build(joinPath(path, s), depth + 1, into);
+        for (const s of subs) {
+          const child = joinPath(path, s);
+          if (child === '/fl' || child.startsWith('/fl/')) continue;
+          await build(child, depth + 1, into);
+        }
       }
     };
     const frag = document.createDocumentFragment();
@@ -352,8 +356,9 @@ export class Explorer {
     if (this.select) { if (!this.finished) { this.finished = true; this.select.done(null); } } else this.host.close();
   }
 
-  /** a name the dialog shows: a folder always, a file when it passes the selected filter (Open and Save show only the matching files, as the Windows dialog does) */
+  /** a name the dialog shows: hide internal OPFS cache/state folder (/fl), show user folders, and apply the selected file filter */
   private visible(e: FsEntry): boolean {
+    if (e.path === '/fl' || e.path.startsWith('/fl/')) return false;
     if (!this.select) return true;
     if (e.kind === 'directory') return true;
     if (this.select.config.mode === 'folder') return false;

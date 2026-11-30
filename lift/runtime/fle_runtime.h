@@ -19,8 +19,11 @@
 
 #ifdef FLE_LOWREGS
 #include "fle_lowregs.h"
+static inline void *fle_xmm_state_ptr(void) { return fle_ctx + FLE_CTX_X; }
 #else
 extern uint64_t R[16];
+extern void *fle_xmm_native_ptr(void) __attribute__((weak));
+static inline void *fle_xmm_state_ptr(void) { return fle_xmm_native_ptr ? fle_xmm_native_ptr() : NULL; }
 #endif
 
 /* Guest addresses are 64-bit values used as host addresses (identity map). On wasm32 (emscripten) a host address
@@ -36,14 +39,30 @@ extern uint64_t R[16];
 #define FLE_CHECK_HI32 1
 #endif
 
+/* Guest NULL-page fault (< 0x10000): dispatches Windows STATUS_ACCESS_VIOLATION (0xC0000005)
+ * through SEH when fle_seh.c is linked and a valid SEH frame is active; falls back to abort(). */
+void fle_seh_raise_av(uint64_t a, unsigned n, int store) __attribute__((weak, noreturn, cold));
+
 #if defined(FLE_CHECK_HI32)
 /* bits 63:32 of a guest address are not zero. Never returns (fle_host.c). */
 void fle_addr_fault(uint64_t a, unsigned n, int store) __attribute__((noreturn, cold));
+
+static inline __attribute__((noreturn, cold, noinline)) void fle_null_fault(uint64_t a, unsigned n, int store) {
+    if (fle_seh_raise_av) fle_seh_raise_av(a, n, store);
+    fprintf(stderr, "fle: guest NULL-page access violation at %#llx (%u-byte %s) [fle_null_av]\n",
+            (unsigned long long)a, n, store ? "store" : "load");
+    abort();
+}
 #endif
 
 #if defined(FLE_CHECK_HI32)
+/* Single-branch range guard: rejects both the 64 KiB Windows NULL guard region (< 0x10000, preventing silent
+ * reads of Emscripten offset-0 "emsc" bytes into guest state/pixels) and addresses >= 4 GiB. */
 static inline FLE_AI uintptr_t fle_addr(uint64_t a, unsigned n, int store) {
-    if (__builtin_expect((a >> 32) != 0, 0)) fle_addr_fault(a, n, store);
+    if (__builtin_expect((a - UINT64_C(0x10000)) >= UINT64_C(0xFFFF0000), 0)) {
+        if (a < UINT64_C(0x10000)) fle_null_fault(a, n, store);
+        fle_addr_fault(a, n, store);
+    }
     return (uintptr_t)a;
 }
 /* A guest pointer argument that the API may legally receive as NULL (checked after the conversion): NULL is

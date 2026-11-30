@@ -22,7 +22,8 @@ EM_JS(int, fle_js_init, (void), {
   const g = globalThis.fleAudioSab;
   if (!g) { globalThis.__fleAud = null; return 0; }
   const A = { h: new Int32Array(g.sab, 0, 32), d: new Float32Array(g.sab, g.dataOffset, g.cap * 2), cap: g.cap, mask: g.cap - 1, rdHi: 0, rdPrev: 0, rdAt: 0, wr: 0, unlocks: [], publishes: 0, skipped: 0, gapFrames: 0,
-    resolve: null, timer: 0, waits: 0, maxWaitDrift: 0, lastPub: 0, maxPubGap: 0, rdPub: 0, runPub: false };
+    resolve: null, timer: 0, waits: 0, maxWaitDrift: 0, lastPub: 0, maxPubGap: 0, rdPub: 0, runPub: false,
+    waitIa: (typeof SharedArrayBuffer !== 'undefined') ? new Int32Array(new SharedArrayBuffer(4)) : null };
   globalThis.__fleAud = A;
   globalThis.fleAudioWorkerState = () => ({ unlocks: A.unlocks, waits: A.waits, publishes: A.publishes, skipped: A.skipped, gapFrames: A.gapFrames, maxWaitDrift: A.maxWaitDrift, maxPubGapMs: A.maxPubGap });
   globalThis.fleAudioRewrite = () => {
@@ -62,7 +63,7 @@ EM_JS(double, fle_js_rd_age_ms, (void), {
 EM_JS(void, fle_js_publish, (const float *p, unsigned n, double first, unsigned rate), {
   const A = globalThis.__fleAud;
   if (!A) return;
-  const src = new Float32Array(HEAPU8.buffer, p, n * 2);
+  const src = new Float32Array(HEAPU8.buffer, p >>> 0, n * 2);
   const rd = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
   let at = first, k0 = 0;
   if (first + n <= rd) { A.skipped += n; Atomics.add(A.h, 16, n); return; }
@@ -71,13 +72,22 @@ EM_JS(void, fle_js_publish, (const float *p, unsigned n, double first, unsigned 
     let g = at - A.wr;
     A.gapFrames += g;
     if (g > A.cap) g = A.cap;
-    for (let i = 0; i < g; i++) { const q = ((at - g + i) & A.mask) * 2; A.d[q] = 0; A.d[q + 1] = 0; }
+    const gStart = (at - g) & A.mask;
+    const gFirst = Math.min(g, A.cap - gStart);
+    A.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
+    if (gFirst < g) A.d.fill(0, 0, (g - gFirst) * 2);
   }
-  for (let i = k0; i < n; i++) { const q = ((first + i) & A.mask) * 2; A.d[q] = src[2 * i]; A.d[q + 1] = src[2 * i + 1]; }
+  const cnt = n - k0;
+  if (cnt > 0) {
+    const dst = (first + k0) & A.mask;
+    const c1 = Math.min(cnt, A.cap - dst);
+    A.d.set(src.subarray(k0 * 2, (k0 + c1) * 2), dst * 2);
+    if (c1 < cnt) A.d.set(src.subarray((k0 + c1) * 2, n * 2), 0);
+  }
   A.wr = first + n;
   Atomics.store(A.h, 1, A.wr | 0);
   A.publishes++;
-  Atomics.add(A.h, 14, 1); Atomics.add(A.h, 15, n - k0);
+  Atomics.add(A.h, 14, 1); Atomics.add(A.h, 15, cnt);
   const now = performance.now(), rdNow = A.rdHi + (Atomics.load(A.h, 0) >>> 0), running = rdNow > A.rdPub;
   if (A.lastPub > 0 && running && A.runPub && now - A.lastPub > A.maxPubGap) A.maxPubGap = now - A.lastPub;
   A.runPub = running; A.rdPub = rdNow; A.lastPub = now;
@@ -88,11 +98,16 @@ EM_JS(void, fle_js_rewrite, (const float *p, unsigned n, double first, unsigned 
   const A = globalThis.__fleAud;
   if (!A) return;
   const rd = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
-  let from = first > rd + guard ? first : rd + guard;
+  const from = first > rd + guard ? first : rd + guard;
   const end = first + n < A.wr ? first + n : A.wr;
   if (end <= from) return;
-  const src = new Float32Array(HEAPU8.buffer, p, n * 2);
-  for (let i = from; i < end; i++) { const q = (i & A.mask) * 2, k = (i - first) * 2; A.d[q] = src[k]; A.d[q + 1] = src[k + 1]; }
+  const src = new Float32Array(HEAPU8.buffer, p >>> 0, n * 2);
+  const cnt = end - from;
+  const sOff = (from - first) * 2;
+  const dst = from & A.mask;
+  const c1 = Math.min(cnt, A.cap - dst);
+  A.d.set(src.subarray(sOff, sOff + c1 * 2), dst * 2);
+  if (c1 < cnt) A.d.set(src.subarray(sOff + c1 * 2, sOff + cnt * 2), 0);
 });
 EM_JS(void, fle_js_state, (unsigned state, unsigned rate), {
   const A = globalThis.__fleAud;
@@ -109,20 +124,26 @@ EM_JS(void, fle_js_unlock, (double first, unsigned n), {
 EM_JS(void, fle_js_pulse, (double real, double virt, double consumed, double written, unsigned nthr, const double *tot, const double *mx, const double *cnt, int mixer, double uc_n, double uc_sum, double uc_max, double uc_over78), {
   const A = globalThis.__fleAud;
   if (!A) return;
-  const n = Math.min(nthr, 32), t = [];
-  for (let i = 0; i < n; i++) t.push([HEAPF64[(tot >> 3) + i], HEAPF64[(mx >> 3) + i], HEAPF64[(cnt >> 3) + i]]);
+  const n = Math.min(nthr, 32), t = [], t0 = tot >>> 3, m0 = mx >>> 3, c0 = cnt >>> 3;
+  for (let i = 0; i < n; i++) t.push([HEAPF64[t0 + i], HEAPF64[m0 + i], HEAPF64[c0 + i]]);
   self.postMessage({ type: 'audio-pulse', real: real, epoch: performance.timeOrigin + real, virt: virt, consumed: consumed, written: written, threads: t, mixer: mixer, unlockCompute: { n: uc_n, sumMs: uc_sum, maxMs: uc_max, over78: uc_over78 } });
 });
 #ifdef __EMSCRIPTEN__
-/* ASYNC (JSPI): waits ms of real time (the thread's JSPI stack is suspended and the Worker's event loop runs). 2 after the time-out. It does not take part in the page's idle protocol of decision 0136 (fle_idle_wait / fleIdleDeliver:
- * the idle host has the first say, fle_thread.c), so an input event that the page has for the engine waits for the end of this wait or for the idle. */
+/* ASYNC (JSPI): waits ms of real time (the thread's JSPI stack is suspended and the Worker's event loop runs). 2 after the time-out. Uses Atomics.waitAsync when available to avoid browser 4ms nested / 1000ms background timer clamps. */
 EM_ASYNC_JS(int, fle_js_wait, (double ms), {
   const A = globalThis.__fleAud;
   A.waits++;
-  return await new Promise((resolve) => {
-    const t0 = performance.now();
-    setTimeout(() => { const drift = performance.now() - t0 - ms; if (drift > A.maxWaitDrift) A.maxWaitDrift = drift; resolve(2); }, ms);
-  });
+  const t0 = performance.now();
+  const delay = ms > 0 ? ms : 0;
+  if (A.waitIa && typeof Atomics.waitAsync === 'function') {
+    const r = Atomics.waitAsync(A.waitIa, 0, 0, delay);
+    if (r.async) await r.value;
+  } else {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+  const drift = performance.now() - t0 - delay;
+  if (drift > A.maxWaitDrift) A.maxWaitDrift = drift;
+  return 2;
 });
 int fle_tp_can_wait(void) { return 1; }
 uint32_t fle_tp_quantum_frames(void) { return fle_audio_external() ? 128u : 1u; }
