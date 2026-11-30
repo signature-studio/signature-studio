@@ -93,16 +93,30 @@ impl Img {
             w32(b, s + 36, flags);
         };
         sec(&mut b, 0, b".text", TEXT_RVA, 0x800, 0x400, 0x6000_0020);
-        sec(&mut b, 1, b".rdata", RDATA_RVA, 0x400, 0xc00, if self.rdata_writable { 0xc000_0040 } else { 0x4000_0040 });
+        sec(
+            &mut b,
+            1,
+            b".rdata",
+            RDATA_RVA,
+            0x400,
+            0xc00,
+            if self.rdata_writable { 0xc000_0040 } else { 0x4000_0040 },
+        );
         sec(&mut b, 2, b".xdata", XDATA_RVA, 0x200, 0x1000, 0x4000_0040);
         sec(&mut b, 3, b".pdata", PDATA_RVA, 0x200, 0x1200, 0x4000_0040);
         for (rva, bytes) in &self.text {
-            assert!(*rva >= TEXT_RVA && *rva as usize + bytes.len() <= (TEXT_RVA + 0x800) as usize, "text at {rva:#x}");
+            assert!(
+                *rva >= TEXT_RVA && *rva as usize + bytes.len() <= (TEXT_RVA + 0x800) as usize,
+                "text at {rva:#x}"
+            );
             let at = 0x400 + (rva - TEXT_RVA) as usize;
             b[at..at + bytes.len()].copy_from_slice(bytes);
         }
         for (rva, bytes) in &self.rdata {
-            assert!(*rva >= RDATA_RVA && *rva as usize + bytes.len() <= (RDATA_RVA + 0x400) as usize, "rdata at {rva:#x}");
+            assert!(
+                *rva >= RDATA_RVA && *rva as usize + bytes.len() <= (RDATA_RVA + 0x400) as usize,
+                "rdata at {rva:#x}"
+            );
             let at = 0xc00 + (rva - RDATA_RVA) as usize;
             b[at..at + bytes.len()].copy_from_slice(bytes);
         }
@@ -139,7 +153,12 @@ pub struct Asm {
 
 impl Asm {
     pub fn new(at: u32) -> Asm {
-        Asm { at, code: Vec::new(), labels: BTreeMap::new(), fix: Vec::new() }
+        Asm {
+            at,
+            code: Vec::new(),
+            labels: BTreeMap::new(),
+            fix: Vec::new(),
+        }
     }
     pub fn here(&self) -> u32 {
         self.at + self.code.len() as u32
@@ -181,7 +200,8 @@ impl Asm {
     pub fn lea_img(&mut self, b: u8, delta: i32) -> &mut Self {
         let end = self.here() as i64 + 7;
         let d = delta as i64 - end;
-        self.raw(&[0x4c, 0x8d, 0x05 | ((b & 7) << 3)]).raw(&(d as i32).to_le_bytes())
+        self.raw(&[0x4c, 0x8d, 0x05 | ((b & 7) << 3)])
+            .raw(&(d as i32).to_le_bytes())
     }
     pub fn push(&mut self, b: u8) -> &mut Self {
         self.raw(&[0x41, 0x50 | (b & 7)])
@@ -298,6 +318,7 @@ pub enum Lea {
     FromArg,
     /// decision 0094: `test ecx,ecx; je other; lea B,[ImageBase]; jmp join; other: mov B,rcx; join:` the definitions that
     /// reach the jump are a `lea` and a `mov`: not all `lea`
+    #[allow(clippy::enum_variant_names)]
     LeaOrArg,
     /// decision 0094: B is never written (only pushed and popped when `push_pop`): the function entry's B reaches the jump
     Never,
@@ -433,8 +454,22 @@ pub const NOP_9: &[u8] = &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]
 /// `data16 data16 data16 nop word [rax+rax]`: the 12 bytes of Blend2D `f_48a2060` at 0x48a2074
 pub const NOP_12: &[u8] = &[0x66, 0x66, 0x66, 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
 /// the longest x86 instruction: six `66`, a `cs` override, `0f 1f 84` and a 32-bit displacement
-pub const NOP_15: &[u8] = &[0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00];
-pub const ALL_NOPS: &[&[u8]] = &[NOP_1, NOP_2_XCHG_AX_AX, NOP_3, NOP_4, NOP_5, NOP_6, NOP_7, NOP_8, NOP_9, NOP_12, NOP_15];
+pub const NOP_15: &[u8] = &[
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const ALL_NOPS: &[&[u8]] = &[
+    NOP_1,
+    NOP_2_XCHG_AX_AX,
+    NOP_3,
+    NOP_4,
+    NOP_5,
+    NOP_6,
+    NOP_7,
+    NOP_8,
+    NOP_9,
+    NOP_12,
+    NOP_15,
+];
 
 /// Instructions that are not padding (decision 0093 does not allow them between the `ja` and the table idiom).
 pub const MOV_EDX_1: &[u8] = &[0xba, 0x01, 0x00, 0x00, 0x00];
@@ -489,7 +524,12 @@ impl Sw {
     }
     /// (c2): B = r13, `cmp eax,5; ja`, a 6-byte index table over 3 RVA entries
     pub fn c2() -> Sw {
-        Sw { base: 13, two_stage: true, n: 5, ..Sw::c1() }
+        Sw {
+            base: 13,
+            two_stage: true,
+            n: 5,
+            ..Sw::c1()
+        }
     }
 }
 
@@ -563,26 +603,30 @@ pub fn build_switch(at: u32, o: &Sw) -> Built {
     let landing = o.landing || o.pad_landing.is_some();
     match o.guard {
         Guard::Eax => {
-            a.label("guard").cmp_eax(o.n).jcc8(0x77, if landing { "land" } else { "def" });
+            a.label("guard")
+                .cmp_eax(o.n)
+                .jcc8(0x77, if landing { "land" } else { "def" });
         }
         Guard::Rax => {
-            a.label("guard").cmp_rax(o.n).jcc8(0x77, if landing { "land" } else { "def" });
+            a.label("guard")
+                .cmp_rax(o.n)
+                .jcc8(0x77, if landing { "land" } else { "def" });
         }
         Guard::OtherReg => {
-            a.label("guard").cmp_edx(o.n).jcc8(0x77, if landing { "land" } else { "def" });
+            a.label("guard")
+                .cmp_edx(o.n)
+                .jcc8(0x77, if landing { "land" } else { "def" });
         }
         Guard::Missing => {}
     }
     let pad: Vec<u8> = o.pad.iter().flatten().copied().collect();
-    let put_pad = |a: &mut Asm| {
-        match o.pad_landing {
-            Some(k) => {
-                assert!(k < pad.len(), "padland {k} outside the {} padding bytes", pad.len());
-                a.raw(&pad[..k]).label("padland").raw(&pad[k..]);
-            }
-            None => {
-                a.raw(&pad);
-            }
+    let put_pad = |a: &mut Asm| match o.pad_landing {
+        Some(k) => {
+            assert!(k < pad.len(), "padland {k} outside the {} padding bytes", pad.len());
+            a.raw(&pad[..k]).label("padland").raw(&pad[k..]);
+        }
+        None => {
+            a.raw(&pad);
         }
     };
     if o.pad_before_cdqe {
@@ -599,8 +643,7 @@ pub fn build_switch(at: u32, o: &Sw) -> Built {
         a.movzx_eax_byte(b, BYTES);
     }
     a.mov_ecx_table(b, TABLE).add_rcx_b(b).label("jmp").jmp_rcx();
-    let mut kk = 0;
-    for l in ["t0", "t1", "t2"] {
+    for (kk, l) in ["t0", "t1", "t2"].into_iter().enumerate() {
         a.label(l);
         let loops = l == "t2" && (o.side_write == SideWrite::InCaseLoop || o.call_at == CallAt::InCaseLoop);
         if l == "t2" {
@@ -615,12 +658,12 @@ pub fn build_switch(at: u32, o: &Sw) -> Built {
             // back to the guard: a path jump -> t2 -> (write, call) -> jump through the jump's own table
             a.jmp8("guard");
         } else {
-            a.mov_eax(0x100 + kk).jmp8("end");
+            a.mov_eax(0x100 + kk as u32).jmp8("end");
         }
-        kk += 1;
     }
     if landing {
-        a.label("land").jmp8(if o.pad_landing.is_some() { "padland" } else { "idiom" });
+        a.label("land")
+            .jmp8(if o.pad_landing.is_some() { "padland" } else { "idiom" });
     }
     match o.other_jmp {
         OtherJmp::ReachedReg => {
@@ -635,10 +678,23 @@ pub fn build_switch(at: u32, o: &Sw) -> Built {
         OtherJmp::UnguardedSwitch => {
             // the index comes from `and eax,3`: there is no `cmp; ja`, N is not derived (the shape of the `jmp r11` of
             // Blend2D f_48a2060, whose index comes from `shr`)
-            a.label("def").mov_eax_ecx().and_eax_3().mov_ecx_table(b, TABLE2).add_rcx_b(b).label("jmp2").jmp_rcx();
+            a.label("def")
+                .mov_eax_ecx()
+                .and_eax_3()
+                .mov_ecx_table(b, TABLE2)
+                .add_rcx_b(b)
+                .label("jmp2")
+                .jmp_rcx();
         }
         OtherJmp::SecondSwitch => {
-            a.label("def").mov_eax_ecx().cmp_eax(3).jcc8(0x77, "def2").mov_ecx_table(b, TABLE2).add_rcx_b(b).label("jmp2").jmp_rcx();
+            a.label("def")
+                .mov_eax_ecx()
+                .cmp_eax(3)
+                .jcc8(0x77, "def2")
+                .mov_ecx_table(b, TABLE2)
+                .add_rcx_b(b)
+                .label("jmp2")
+                .jmp_rcx();
             a.label("def2").mov_eax(0xdead);
         }
         OtherJmp::TailCall => {
@@ -677,7 +733,11 @@ pub fn build_switch(at: u32, o: &Sw) -> Built {
     let (code, labels) = a.finish();
     let end = at + code.len() as u32;
     let t = |l: &str| labels[l];
-    let mut img = Img { entry: MAIN, no_pdata: o.no_pdata, ..Default::default() };
+    let mut img = Img {
+        entry: MAIN,
+        no_pdata: o.no_pdata,
+        ..Default::default()
+    };
     let bad1 = match o.bad {
         Bad::None => t("t1"),
         Bad::OtherFunction => OTHER_FN,
@@ -726,7 +786,14 @@ pub fn build_switch(at: u32, o: &Sw) -> Built {
         img.chain_parent = Some((at, end, UNW_PLAIN));
     }
     img.pdata.sort();
-    Built { img, labels, table, byte_table, entries, func: (at, end) }
+    Built {
+        img,
+        labels,
+        table,
+        byte_table,
+        entries,
+        func: (at, end),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -892,12 +959,14 @@ impl Asm {
     /// `mov eX,dword [Bs + I*4 + t]` (registers by number 0..=15; SIB with a 32-bit displacement)
     pub fn mov_load(&mut self, x: u8, bs: u8, i: u8, t: u32) -> &mut Self {
         let rex = 0x40 | ((x >> 3) << 2) | ((i >> 3) << 1) | (bs >> 3);
-        self.raw(&[rex, 0x8b, 0x84 | ((x & 7) << 3), 0x80 | ((i & 7) << 3) | (bs & 7)]).raw(&t.to_le_bytes())
+        self.raw(&[rex, 0x8b, 0x84 | ((x & 7) << 3), 0x80 | ((i & 7) << 3) | (bs & 7)])
+            .raw(&t.to_le_bytes())
     }
     /// `movsxd rX,dword [Bs + I*4 + t]`
     pub fn movsxd_load(&mut self, x: u8, bs: u8, i: u8, t: u32) -> &mut Self {
         let rex = 0x48 | ((x >> 3) << 2) | ((i >> 3) << 1) | (bs >> 3);
-        self.raw(&[rex, 0x63, 0x84 | ((x & 7) << 3), 0x80 | ((i & 7) << 3) | (bs & 7)]).raw(&t.to_le_bytes())
+        self.raw(&[rex, 0x63, 0x84 | ((x & 7) << 3), 0x80 | ((i & 7) << 3) | (bs & 7)])
+            .raw(&t.to_le_bytes())
     }
     /// `add rD,rS`
     pub fn add_rr(&mut self, d: u8, s: u8) -> &mut Self {
@@ -975,7 +1044,11 @@ pub fn build_swapped(at: u32, o: &Swp) -> Built {
             a.lea_img(b, 0).call_rva(HELPER);
         }
         SwLea::AtEntryOrArg => {
-            a.lea_img(b, 0).raw(TEST_EDX).jcc8(0x74, "eoa").raw(&mov_to_from_rdx(b)).label("eoa");
+            a.lea_img(b, 0)
+                .raw(TEST_EDX)
+                .jcc8(0x74, "eoa")
+                .raw(&mov_to_from_rdx(b))
+                .label("eoa");
         }
         _ => {}
     }
@@ -1091,7 +1164,8 @@ pub fn build_swapped(at: u32, o: &Swp) -> Built {
         }
         SwIdiom::TwoStage => {
             // movzx edx,byte [rcx + B + BYTES]
-            a.raw(&[0x40 | ((b >> 3) << 1), 0x0f, 0xb6, 0x94, ((b & 7) << 3) | 1]).raw(&BYTES.to_le_bytes());
+            a.raw(&[0x40 | ((b >> 3) << 1), 0x0f, 0xb6, 0x94, ((b & 7) << 3) | 1])
+                .raw(&BYTES.to_le_bytes());
             a.label("load").mov_load(x, b, 2, TABLE);
             a.label("add").add_rr(b, x);
             a.label("jmp").jmp_reg(b);
@@ -1132,7 +1206,11 @@ pub fn build_swapped(at: u32, o: &Swp) -> Built {
     let (code, labels) = a.finish();
     let end = at + code.len() as u32;
     let t = |l: &str| labels[l];
-    let mut img = Img { entry: MAIN, no_pdata: o.no_pdata, ..Default::default() };
+    let mut img = Img {
+        entry: MAIN,
+        no_pdata: o.no_pdata,
+        ..Default::default()
+    };
     let bad1 = match o.bad {
         Bad::None => t("t1"),
         Bad::OtherFunction => OTHER_FN,
@@ -1179,7 +1257,14 @@ pub fn build_swapped(at: u32, o: &Swp) -> Built {
         img.chain_parent = Some((at, end, UNW_PLAIN));
     }
     img.pdata.sort();
-    Built { img, labels, table, byte_table, entries, func: (at, end) }
+    Built {
+        img,
+        labels,
+        table,
+        byte_table,
+        entries,
+        func: (at, end),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1288,7 +1373,12 @@ impl Sch {
             taken: false,
             p: vec![MOV_MEM_RSP_M16_RDX.to_vec()],
             p_call: false,
-            q: vec![SchQ::Lea, SchQ::Raw(NOP_3.to_vec()), SchQ::Raw(NOP_4.to_vec()), SchQ::Raw(CDQE.to_vec())],
+            q: vec![
+                SchQ::Lea,
+                SchQ::Raw(NOP_3.to_vec()),
+                SchQ::Raw(NOP_4.to_vec()),
+                SchQ::Raw(CDQE.to_vec()),
+            ],
             head: Some(3),
             t2: SchT2::Loop,
             t1_loop: false,
@@ -1303,10 +1393,22 @@ impl Sch {
     /// One guard, `lea B` at the entry, `cmp eax,N; <store>; ja def; cdqe` (a store between the `cmp` and the `ja` is what the standard form's
     /// walk back does not accept; with `p` empty this is read by the standard form)
     pub fn simple() -> Sch {
-        Sch { n: 5, n2: 5, entry_lea: true, q: vec![SchQ::Raw(CDQE.to_vec())], head: None, t2: SchT2::Plain, ..Sch::real() }
+        Sch {
+            n: 5,
+            n2: 5,
+            entry_lea: true,
+            q: vec![SchQ::Raw(CDQE.to_vec())],
+            head: None,
+            t2: SchT2::Plain,
+            ..Sch::real()
+        }
     }
     pub fn entries(&self) -> usize {
-        let n = if self.t2 == SchT2::Loop || self.t1_loop { self.n.max(self.n2) } else { self.n };
+        let n = if self.t2 == SchT2::Loop || self.t1_loop {
+            self.n.max(self.n2)
+        } else {
+            self.n
+        };
         n as usize + 1
     }
 }
@@ -1343,7 +1445,8 @@ pub fn build_sched(at: u32, o: &Sch) -> Built {
         for (k, i) in o.p.iter().enumerate() {
             a.label(LBL_P[k]).raw(i);
         }
-        a.label("br").jcc8(if o.taken { 0x76 } else { 0x77 }, if o.taken { "tbl" } else { "def" });
+        a.label("br")
+            .jcc8(if o.taken { 0x76 } else { 0x77 }, if o.taken { "tbl" } else { "def" });
     }
     let def_block = |a: &mut Asm| {
         a.label("def").mov_eax(0xdead);
@@ -1407,7 +1510,9 @@ pub fn build_sched(at: u32, o: &Sch) -> Built {
                 a.call_rva(HELPER).jcc8(0x76, "head");
             }
             _ => {
-                a.cmp_imm(false, 0, o.n2).label(if l == "t2" { "br2" } else { "br1" }).jcc8(o.second_op, "head");
+                a.cmp_imm(false, 0, o.n2)
+                    .label(if l == "t2" { "br2" } else { "br1" })
+                    .jcc8(o.second_op, "head");
             }
         }
         a.mov_eax(0x100 + k as u32);
@@ -1419,7 +1524,10 @@ pub fn build_sched(at: u32, o: &Sch) -> Built {
     let (code, labels) = a.finish();
     let end = at + code.len() as u32;
     let t = |l: &str| labels[l];
-    let mut img = Img { entry: MAIN, ..Default::default() };
+    let mut img = Img {
+        entry: MAIN,
+        ..Default::default()
+    };
     let bad1 = match o.bad {
         Bad::None => t("t1"),
         Bad::OtherFunction => OTHER_FN,
@@ -1457,5 +1565,12 @@ pub fn build_sched(at: u32, o: &Sch) -> Built {
         img.chain_parent = Some((at, end, UNW_PLAIN));
     }
     img.pdata.sort();
-    Built { img, labels, table, byte_table, entries, func: (at, end) }
+    Built {
+        img,
+        labels,
+        table,
+        byte_table,
+        entries,
+        func: (at, end),
+    }
 }

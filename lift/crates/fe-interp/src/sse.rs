@@ -41,12 +41,7 @@ fn from_u16s(w: [u16; 8]) -> [u64; 2] {
 
 #[inline]
 fn to_u32s(x: [u64; 2]) -> [u32; 4] {
-    [
-        x[0] as u32,
-        (x[0] >> 32) as u32,
-        x[1] as u32,
-        (x[1] >> 32) as u32,
-    ]
+    [x[0] as u32, (x[0] >> 32) as u32, x[1] as u32, (x[1] >> 32) as u32]
 }
 
 #[inline]
@@ -135,12 +130,16 @@ fn cmp_f32(a: f32, b: f32, pred: u8) -> u32 {
         2 => a <= b,
         3 => a.is_nan() || b.is_nan(),
         4 => a != b,
-        5 => !(a < b),
-        6 => !(a <= b),
+        5 => a.partial_cmp(&b) != Some(core::cmp::Ordering::Less),
+        6 => matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater) | None),
         7 => !a.is_nan() && !b.is_nan(),
         _ => false,
     };
-    if ok { u32::MAX } else { 0 }
+    if ok {
+        u32::MAX
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -151,12 +150,16 @@ fn cmp_f64(a: f64, b: f64, pred: u8) -> u64 {
         2 => a <= b,
         3 => a.is_nan() || b.is_nan(),
         4 => a != b,
-        5 => !(a < b),
-        6 => !(a <= b),
+        5 => a.partial_cmp(&b) != Some(core::cmp::Ordering::Less),
+        6 => matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater) | None),
         7 => !a.is_nan() && !b.is_nan(),
         _ => false,
     };
-    if ok { u64::MAX } else { 0 }
+    if ok {
+        u64::MAX
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -181,7 +184,7 @@ fn round_f64(v: f64, mode: u32) -> f64 {
 
 #[inline]
 fn f64_to_i32_sse(v: f64) -> i32 {
-    if v.is_nan() || v < -2147483648.0 || v >= 2147483648.0 {
+    if !(-2147483648.0..2147483648.0).contains(&v) {
         i32::MIN
     } else {
         v as i32
@@ -190,7 +193,7 @@ fn f64_to_i32_sse(v: f64) -> i32 {
 
 #[inline]
 fn f64_to_i64_sse(v: f64) -> i64 {
-    if v.is_nan() || v < -9223372036854775808.0 || v >= 9223372036854775808.0 {
+    if !(-9223372036854775808.0..9223372036854775808.0).contains(&v) {
         i64::MIN
     } else {
         v as i64
@@ -199,7 +202,7 @@ fn f64_to_i64_sse(v: f64) -> i64 {
 
 #[inline]
 fn f32_to_i32_sse(v: f32) -> i32 {
-    if v.is_nan() || v < -2147483648.0 || v >= 2147483648.0 {
+    if !(-2147483648.0..2147483648.0).contains(&v) {
         i32::MIN
     } else {
         v as i32
@@ -208,7 +211,7 @@ fn f32_to_i32_sse(v: f32) -> i32 {
 
 #[inline]
 fn f32_to_i64_sse(v: f32) -> i64 {
-    if v.is_nan() || v < -9223372036854775808.0 || v >= 9223372036854775808.0 {
+    if !(-9223372036854775808.0..9223372036854775808.0).contains(&v) {
         i64::MIN
     } else {
         v as i64
@@ -287,7 +290,13 @@ fn exec_pcmpstr(ctx: &mut FleCtx, a_raw: [u64; 2], b_raw: [u64; 2], imm8: u8, ex
             let vb = j < len_b;
             cmp[i][j] = match (va, vb) {
                 (true, true) => match agg {
-                    1 => if (i & 1) == 0 { b[j] >= a[i] } else { b[j] <= a[i] },
+                    1 => {
+                        if (i & 1) == 0 {
+                            b[j] >= a[i]
+                        } else {
+                            b[j] <= a[i]
+                        }
+                    }
                     _ => a[i] == b[j],
                 },
                 (false, true) => agg == 3,
@@ -301,21 +310,21 @@ fn exec_pcmpstr(ctx: &mut FleCtx, a_raw: [u64; 2], b_raw: [u64; 2], imm8: u8, ex
     match agg {
         0 => {
             for j in 0..n {
-                if (0..n).any(|i| cmp[i][j]) {
+                if cmp[..n].iter().any(|row| row[j]) {
                     res1 |= 1u16 << j;
                 }
             }
         }
         1 => {
             for j in 0..n {
-                if (0..n / 2).any(|k| cmp[2 * k][j] && cmp[2 * k + 1][j]) {
+                if cmp[..n - (n & 1)].chunks_exact(2).any(|pair| pair[0][j] && pair[1][j]) {
                     res1 |= 1u16 << j;
                 }
             }
         }
         2 => {
-            for j in 0..n {
-                if cmp[j][j] {
+            for (j, row) in cmp.iter().enumerate().take(n) {
+                if row[j] {
                     res1 |= 1u16 << j;
                 }
             }
@@ -333,7 +342,11 @@ fn exec_pcmpstr(ctx: &mut FleCtx, a_raw: [u64; 2], b_raw: [u64; 2], imm8: u8, ex
     let res2: u16 = match pol {
         1 => (!res1) & mask_n,
         3 => {
-            let valid_b: u16 = if len_b >= 16 { 0xffff } else { ((1u32 << len_b) - 1) as u16 };
+            let valid_b: u16 = if len_b >= 16 {
+                0xffff
+            } else {
+                ((1u32 << len_b) - 1) as u16
+            };
             res1 ^ valid_b
         }
         _ => res1,
@@ -344,17 +357,17 @@ fn exec_pcmpstr(ctx: &mut FleCtx, a_raw: [u64; 2], b_raw: [u64; 2], imm8: u8, ex
             ctx.x[0] = [res2 as u64, 0];
         } else if is_word {
             let mut w = [0u16; 8];
-            for j in 0..8 {
+            for (j, slot) in w.iter_mut().enumerate() {
                 if (res2 & (1 << j)) != 0 {
-                    w[j] = 0xffff;
+                    *slot = 0xffff;
                 }
             }
             ctx.x[0] = from_u16s(w);
         } else {
             let mut bs = [0u8; 16];
-            for j in 0..16 {
+            for (j, slot) in bs.iter_mut().enumerate() {
                 if (res2 & (1 << j)) != 0 {
-                    bs[j] = 0xff;
+                    *slot = 0xff;
                 }
             }
             ctx.x[0] = from_bytes(bs);
@@ -381,8 +394,14 @@ fn exec_pcmpstr(ctx: &mut FleCtx, a_raw: [u64; 2], b_raw: [u64; 2], imm8: u8, ex
 fn mm_idx(r: Register) -> Option<usize> {
     use Register as R;
     Some(match r {
-        R::MM0 => 0, R::MM1 => 1, R::MM2 => 2, R::MM3 => 3,
-        R::MM4 => 4, R::MM5 => 5, R::MM6 => 6, R::MM7 => 7,
+        R::MM0 => 0,
+        R::MM1 => 1,
+        R::MM2 => 2,
+        R::MM3 => 3,
+        R::MM4 => 4,
+        R::MM5 => 5,
+        R::MM6 => 6,
+        R::MM7 => 7,
         _ => return None,
     })
 }
@@ -399,9 +418,7 @@ fn exec_mmx<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn: &I
     use Mnemonic as M;
     let m = insn.mnemonic();
     let w4 = |v: u64| [v as u16, (v >> 16) as u16, (v >> 32) as u16, (v >> 48) as u16];
-    let pk4 = |w: [u16; 4]| {
-        (w[0] as u64) | ((w[1] as u64) << 16) | ((w[2] as u64) << 32) | ((w[3] as u64) << 48)
-    };
+    let pk4 = |w: [u16; 4]| (w[0] as u64) | ((w[1] as u64) << 16) | ((w[2] as u64) << 32) | ((w[3] as u64) << 48);
     match m {
         M::Movd => {
             if let Some(d) = mm_idx(insn.op_register(0)) {
@@ -489,8 +506,20 @@ fn exec_mmx<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn: &I
             let mut a = w4(mm[d]);
             for v in &mut a {
                 *v = match m {
-                    M::Psllw => if c >= 16 { 0 } else { *v << (c as u32) },
-                    M::Psrlw => if c >= 16 { 0 } else { *v >> (c as u32) },
+                    M::Psllw => {
+                        if c >= 16 {
+                            0
+                        } else {
+                            *v << (c as u32)
+                        }
+                    }
+                    M::Psrlw => {
+                        if c >= 16 {
+                            0
+                        } else {
+                            *v >> (c as u32)
+                        }
+                    }
                     _ => ((*v as i16) >> (c.min(15) as u32)) as u16,
                 };
             }
@@ -515,20 +544,30 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
     let rc = (ctx.mxcsr >> 13) & 3;
 
     match m {
-        M::Vzeroupper | M::Vzeroall => return true,
+        M::Vzeroupper | M::Vzeroall => true,
         M::Ldmxcsr => {
             let ea = calc_ea(ctx, insn);
             ctx.mxcsr = host.read_int(ea, 4) as u32;
-            return true;
+            true
         }
         M::Stmxcsr => {
             let ea = calc_ea(ctx, insn);
             host.write_int(ea, 4, ctx.mxcsr as u64);
-            return true;
+            true
         }
 
         // ---- 128-bit moves ----
-        M::Movaps | M::Movapd | M::Movups | M::Movupd | M::Movdqa | M::Movdqu | M::Movntps | M::Movntpd | M::Movntdq | M::Movntdqa | M::Lddqu => {
+        M::Movaps
+        | M::Movapd
+        | M::Movups
+        | M::Movupd
+        | M::Movdqa
+        | M::Movdqu
+        | M::Movntps
+        | M::Movntpd
+        | M::Movntdq
+        | M::Movntdqa
+        | M::Lddqu => {
             if insn.op_kind(0) == OpKind::Memory {
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
                 let ea = calc_ea(ctx, insn);
@@ -538,7 +577,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
                 ctx.x[d] = read_xmm_op(ctx, host, insn, 1);
             }
-            return true;
+            true
         }
         M::Movss => {
             if insn.op_kind(0) == OpKind::Memory {
@@ -553,7 +592,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     ctx.x[d][0] = (ctx.x[d][0] & !0xffff_ffff) | (s[0] & 0xffff_ffff);
                 }
             }
-            return true;
+            true
         }
         M::Movsd => {
             if insn.op_kind(0) == OpKind::Memory {
@@ -568,7 +607,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     ctx.x[d][0] = s[0];
                 }
             }
-            return true;
+            true
         }
         M::Movd => {
             if let Some(d) = xmm_idx(insn.op_register(0)) {
@@ -578,7 +617,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
                 write_op(ctx, host, insn, 0, 4, s[0] & 0xffff_ffff);
             }
-            return true;
+            true
         }
         M::Movq => {
             if insn.op_kind(0) == OpKind::Register && xmm_idx(insn.op_register(0)).is_some() {
@@ -593,7 +632,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
                 write_op(ctx, host, insn, 0, 8, s[0]);
             }
-            return true;
+            true
         }
         M::Movlps | M::Movlpd => {
             if insn.op_kind(0) == OpKind::Memory {
@@ -603,7 +642,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
                 ctx.x[d][0] = host.read_int(calc_ea(ctx, insn), 8);
             }
-            return true;
+            true
         }
         M::Movhps | M::Movhpd => {
             if insn.op_kind(0) == OpKind::Memory {
@@ -613,61 +652,61 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
                 ctx.x[d][1] = host.read_int(calc_ea(ctx, insn), 8);
             }
-            return true;
+            true
         }
         M::Movlhps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
             ctx.x[d][1] = s[0];
-            return true;
+            true
         }
         M::Movhlps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
             ctx.x[d][0] = s[1];
-            return true;
+            true
         }
         M::Movddup => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = read_xmm_op(ctx, host, insn, 1);
             ctx.x[d] = [s[0], s[0]];
-            return true;
+            true
         }
         M::Movsldup => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_u32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_u32s([s[0], s[0], s[2], s[2]]);
-            return true;
+            true
         }
         M::Movshdup => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_u32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_u32s([s[1], s[1], s[3], s[3]]);
-            return true;
+            true
         }
         M::Movmskps => {
             let s = to_u32s(ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)]);
             let mut bits = 0u64;
-            for i in 0..4 {
-                bits |= ((s[i] >> 31) as u64) << i;
+            for (i, &lane) in s.iter().enumerate() {
+                bits |= ((lane >> 31) as u64) << i;
             }
             let _ = write_gpr(ctx, insn.op_register(0), bits);
-            return true;
+            true
         }
         M::Movmskpd => {
             let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
             let bits = (s[0] >> 63) | ((s[1] >> 63) << 1);
             let _ = write_gpr(ctx, insn.op_register(0), bits);
-            return true;
+            true
         }
         M::Pmovmskb => {
             let s = to_bytes(ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)]);
             let mut bits = 0u64;
-            for i in 0..16 {
-                bits |= ((s[i] >> 7) as u64) << i;
+            for (i, &byte) in s.iter().enumerate() {
+                bits |= ((byte >> 7) as u64) << i;
             }
             let _ = write_gpr(ctx, insn.op_register(0), bits);
-            return true;
+            true
         }
 
         // ---- Bitwise ----
@@ -675,25 +714,25 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = read_xmm_op(ctx, host, insn, 1);
             ctx.x[d] = [ctx.x[d][0] ^ s[0], ctx.x[d][1] ^ s[1]];
-            return true;
+            true
         }
         M::Andps | M::Andpd | M::Pand => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = read_xmm_op(ctx, host, insn, 1);
             ctx.x[d] = [ctx.x[d][0] & s[0], ctx.x[d][1] & s[1]];
-            return true;
+            true
         }
         M::Andnps | M::Andnpd | M::Pandn => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = read_xmm_op(ctx, host, insn, 1);
             ctx.x[d] = [(!ctx.x[d][0]) & s[0], (!ctx.x[d][1]) & s[1]];
-            return true;
+            true
         }
         M::Orps | M::Orpd | M::Por => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = read_xmm_op(ctx, host, insn, 1);
             ctx.x[d] = [ctx.x[d][0] | s[0], ctx.x[d][1] | s[1]];
-            return true;
+            true
         }
         M::Ptest => {
             let a = ctx.x[xmm_idx(insn.op_register(0)).unwrap_or(0)];
@@ -704,7 +743,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             ctx.fl[SF] = 0;
             ctx.fl[AF] = 0;
             ctx.fl[PF] = 0;
-            return true;
+            true
         }
 
         // ---- Scalar / Packed FP arithmetic ----
@@ -717,15 +756,27 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 M::Subss => sse_f32_bin(df[0], sf[0], |a, b| a - b),
                 M::Mulss => sse_f32_bin(df[0], sf[0], |a, b| a * b),
                 M::Divss => sse_f32_bin(df[0], sf[0], |a, b| a / b),
-                M::Minss => if df[0] < sf[0] { df[0] } else { sf[0] },
-                M::Maxss => if df[0] > sf[0] { df[0] } else { sf[0] },
+                M::Minss => {
+                    if df[0] < sf[0] {
+                        df[0]
+                    } else {
+                        sf[0]
+                    }
+                }
+                M::Maxss => {
+                    if df[0] > sf[0] {
+                        df[0]
+                    } else {
+                        sf[0]
+                    }
+                }
                 M::Sqrtss => sf[0].sqrt(),
                 M::Rcpss => 1.0f32 / sf[0],
                 M::Rsqrtss => 1.0f32 / sf[0].sqrt(),
                 _ => unreachable!(),
             };
             ctx.x[d] = from_f32s(df);
-            return true;
+            true
         }
         M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Minsd | M::Maxsd | M::Sqrtsd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -736,13 +787,25 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 M::Subsd => sse_f64_bin(df[0], sf[0], |a, b| a - b),
                 M::Mulsd => sse_f64_bin(df[0], sf[0], |a, b| a * b),
                 M::Divsd => sse_f64_bin(df[0], sf[0], |a, b| a / b),
-                M::Minsd => if df[0] < sf[0] { df[0] } else { sf[0] },
-                M::Maxsd => if df[0] > sf[0] { df[0] } else { sf[0] },
+                M::Minsd => {
+                    if df[0] < sf[0] {
+                        df[0]
+                    } else {
+                        sf[0]
+                    }
+                }
+                M::Maxsd => {
+                    if df[0] > sf[0] {
+                        df[0]
+                    } else {
+                        sf[0]
+                    }
+                }
                 M::Sqrtsd => sf[0].sqrt(),
                 _ => unreachable!(),
             };
             ctx.x[d] = from_f64s(df);
-            return true;
+            true
         }
         M::Addps | M::Subps | M::Mulps | M::Divps | M::Minps | M::Maxps | M::Sqrtps | M::Rcpps | M::Rsqrtps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -755,8 +818,20 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     M::Subps => sse_f32_bin(df[i], sf[i], |a, b| a - b),
                     M::Mulps => sse_f32_bin(df[i], sf[i], |a, b| a * b),
                     M::Divps => sse_f32_bin(df[i], sf[i], |a, b| a / b),
-                    M::Minps => if df[i] < sf[i] { df[i] } else { sf[i] },
-                    M::Maxps => if df[i] > sf[i] { df[i] } else { sf[i] },
+                    M::Minps => {
+                        if df[i] < sf[i] {
+                            df[i]
+                        } else {
+                            sf[i]
+                        }
+                    }
+                    M::Maxps => {
+                        if df[i] > sf[i] {
+                            df[i]
+                        } else {
+                            sf[i]
+                        }
+                    }
                     M::Sqrtps => sf[i].sqrt(),
                     M::Rcpps => 1.0f32 / sf[i],
                     M::Rsqrtps => 1.0f32 / sf[i].sqrt(),
@@ -764,7 +839,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 };
             }
             ctx.x[d] = from_f32s(out);
-            return true;
+            true
         }
         M::Addpd | M::Subpd | M::Mulpd | M::Divpd | M::Minpd | M::Maxpd | M::Sqrtpd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -777,14 +852,26 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     M::Subpd => sse_f64_bin(df[i], sf[i], |a, b| a - b),
                     M::Mulpd => sse_f64_bin(df[i], sf[i], |a, b| a * b),
                     M::Divpd => sse_f64_bin(df[i], sf[i], |a, b| a / b),
-                    M::Minpd => if df[i] < sf[i] { df[i] } else { sf[i] },
-                    M::Maxpd => if df[i] > sf[i] { df[i] } else { sf[i] },
+                    M::Minpd => {
+                        if df[i] < sf[i] {
+                            df[i]
+                        } else {
+                            sf[i]
+                        }
+                    }
+                    M::Maxpd => {
+                        if df[i] > sf[i] {
+                            df[i]
+                        } else {
+                            sf[i]
+                        }
+                    }
                     M::Sqrtpd => sf[i].sqrt(),
                     _ => unreachable!(),
                 };
             }
             ctx.x[d] = from_f64s(out);
-            return true;
+            true
         }
         M::Haddps | M::Hsubps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -792,7 +879,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_f32s(read_xmm_op(ctx, host, insn, 1));
             let op = |x: f32, y: f32| if m == M::Haddps { x + y } else { x - y };
             ctx.x[d] = from_f32s([op(a[0], a[1]), op(a[2], a[3]), op(b[0], b[1]), op(b[2], b[3])]);
-            return true;
+            true
         }
         M::Haddpd | M::Hsubpd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -800,21 +887,21 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_f64s(read_xmm_op(ctx, host, insn, 1));
             let op = |x: f64, y: f64| if m == M::Haddpd { x + y } else { x - y };
             ctx.x[d] = from_f64s([op(a[0], a[1]), op(b[0], b[1])]);
-            return true;
+            true
         }
         M::Addsubps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_f32s(ctx.x[d]);
             let b = to_f32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_f32s([a[0] - b[0], a[1] + b[1], a[2] - b[2], a[3] + b[3]]);
-            return true;
+            true
         }
         M::Addsubpd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_f64s(ctx.x[d]);
             let b = to_f64s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_f64s([a[0] - b[0], a[1] + b[1]]);
-            return true;
+            true
         }
         M::Cmpss => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -822,13 +909,13 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let s = to_f32s(read_xmm_op(ctx, host, insn, 1));
             du[0] = cmp_f32(f32::from_bits(du[0]), s[0], insn.immediate8());
             ctx.x[d] = from_u32s(du);
-            return true;
+            true
         }
         M::Cmpsd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_f64s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d][0] = cmp_f64(f64::from_bits(ctx.x[d][0]), s[0], insn.immediate8());
-            return true;
+            true
         }
         M::Cmpps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -841,7 +928,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 cmp_f32(a[2], b[2], p),
                 cmp_f32(a[3], b[3], p),
             ]);
-            return true;
+            true
         }
         M::Cmppd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -849,19 +936,19 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_f64s(read_xmm_op(ctx, host, insn, 1));
             let p = insn.immediate8();
             ctx.x[d] = [cmp_f64(a[0], b[0], p), cmp_f64(a[1], b[1], p)];
-            return true;
+            true
         }
         M::Ucomiss | M::Comiss => {
             let a = f32::from_bits(ctx.x[xmm_idx(insn.op_register(0)).unwrap_or(0)][0] as u32);
             let b = f32::from_bits(read_xmm_op(ctx, host, insn, 1)[0] as u32);
             set_comi(&mut ctx.fl, a.is_nan() || b.is_nan(), a < b, a == b);
-            return true;
+            true
         }
         M::Ucomisd | M::Comisd => {
             let a = f64::from_bits(ctx.x[xmm_idx(insn.op_register(0)).unwrap_or(0)][0]);
             let b = f64::from_bits(read_xmm_op(ctx, host, insn, 1)[0]);
             set_comi(&mut ctx.fl, a.is_nan() || b.is_nan(), a < b, a == b);
-            return true;
+            true
         }
         M::Roundss | M::Roundps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -880,7 +967,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     round_f32(s[3], mode),
                 ]);
             }
-            return true;
+            true
         }
         M::Roundsd | M::Roundpd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -892,7 +979,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             } else {
                 ctx.x[d] = from_f64s([round_f64(s[0], mode), round_f64(s[1], mode)]);
             }
-            return true;
+            true
         }
 
         // ---- Conversions ----
@@ -900,7 +987,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = f32::from_bits(read_xmm_op(ctx, host, insn, 1)[0] as u32);
             ctx.x[d][0] = (s as f64).to_bits();
-            return true;
+            true
         }
         M::Cvtsd2ss => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -908,19 +995,19 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let mut df = to_u32s(ctx.x[d]);
             df[0] = (s as f32).to_bits();
             ctx.x[d] = from_u32s(df);
-            return true;
+            true
         }
         M::Cvtps2pd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_f32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_f64s([s[0] as f64, s[1] as f64]);
-            return true;
+            true
         }
         M::Cvtpd2ps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_f64s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_f32s([s[0] as f32, s[1] as f32, 0.0, 0.0]);
-            return true;
+            true
         }
         M::Cvtsi2ss => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -930,7 +1017,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let mut df = to_u32s(ctx.x[d]);
             df[0] = f.to_bits();
             ctx.x[d] = from_u32s(df);
-            return true;
+            true
         }
         M::Cvtsi2sd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -938,35 +1025,48 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let v = read_op(ctx, host, insn, 1, ssz);
             let f = if ssz == 8 { (v as i64) as f64 } else { (v as i32) as f64 };
             ctx.x[d][0] = f.to_bits();
-            return true;
+            true
         }
         M::Cvttss2si | M::Cvtss2si => {
             let dsz = op_size_bytes(insn, 0);
             let s = f32::from_bits(read_xmm_op(ctx, host, insn, 1)[0] as u32);
             let v = if m == M::Cvttss2si { s.trunc() } else { round_f32(s, rc) };
-            let out = if dsz == 8 { f32_to_i64_sse(v) as u64 } else { f32_to_i32_sse(v) as u32 as u64 };
+            let out = if dsz == 8 {
+                f32_to_i64_sse(v) as u64
+            } else {
+                f32_to_i32_sse(v) as u32 as u64
+            };
             let _ = write_gpr(ctx, insn.op_register(0), out);
-            return true;
+            true
         }
         M::Cvttsd2si | M::Cvtsd2si => {
             let dsz = op_size_bytes(insn, 0);
             let s = f64::from_bits(read_xmm_op(ctx, host, insn, 1)[0]);
             let v = if m == M::Cvttsd2si { s.trunc() } else { round_f64(s, rc) };
-            let out = if dsz == 8 { f64_to_i64_sse(v) as u64 } else { f64_to_i32_sse(v) as u32 as u64 };
+            let out = if dsz == 8 {
+                f64_to_i64_sse(v) as u64
+            } else {
+                f64_to_i32_sse(v) as u32 as u64
+            };
             let _ = write_gpr(ctx, insn.op_register(0), out);
-            return true;
+            true
         }
         M::Cvtdq2ps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_u32s(read_xmm_op(ctx, host, insn, 1));
-            ctx.x[d] = from_f32s([s[0] as i32 as f32, s[1] as i32 as f32, s[2] as i32 as f32, s[3] as i32 as f32]);
-            return true;
+            ctx.x[d] = from_f32s([
+                s[0] as i32 as f32,
+                s[1] as i32 as f32,
+                s[2] as i32 as f32,
+                s[3] as i32 as f32,
+            ]);
+            true
         }
         M::Cvtdq2pd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_u32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_f64s([s[0] as i32 as f64, s[1] as i32 as f64]);
-            return true;
+            true
         }
         M::Cvttps2dq | M::Cvtps2dq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -976,7 +1076,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 f32_to_i32_sse(v) as u32
             };
             ctx.x[d] = from_u32s([cvt(s[0]), cvt(s[1]), cvt(s[2]), cvt(s[3])]);
-            return true;
+            true
         }
         M::Cvttpd2dq | M::Cvtpd2dq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -986,12 +1086,24 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 f64_to_i32_sse(v) as u32
             };
             ctx.x[d] = from_u32s([cvt(s[0]), cvt(s[1]), 0, 0]);
-            return true;
+            true
         }
 
         // ---- Packed integer arithmetic ----
-        M::Paddb | M::Psubb | M::Paddsb | M::Psubsb | M::Paddusb | M::Psubusb
-        | M::Pcmpeqb | M::Pcmpgtb | M::Pminub | M::Pmaxub | M::Pminsb | M::Pmaxsb | M::Pavgb | M::Pabsb => {
+        M::Paddb
+        | M::Psubb
+        | M::Paddsb
+        | M::Psubsb
+        | M::Paddusb
+        | M::Psubusb
+        | M::Pcmpeqb
+        | M::Pcmpgtb
+        | M::Pminub
+        | M::Pmaxub
+        | M::Pminsb
+        | M::Pmaxsb
+        | M::Pavgb
+        | M::Pabsb => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_bytes(ctx.x[d]);
             let b = to_bytes(read_xmm_op(ctx, host, insn, 1));
@@ -1004,8 +1116,20 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     M::Psubsb => sat_i8(a[i] as i8 as i32 - b[i] as i8 as i32),
                     M::Paddusb => a[i].saturating_add(b[i]),
                     M::Psubusb => a[i].saturating_sub(b[i]),
-                    M::Pcmpeqb => if a[i] == b[i] { 0xff } else { 0 },
-                    M::Pcmpgtb => if (a[i] as i8) > (b[i] as i8) { 0xff } else { 0 },
+                    M::Pcmpeqb => {
+                        if a[i] == b[i] {
+                            0xff
+                        } else {
+                            0
+                        }
+                    }
+                    M::Pcmpgtb => {
+                        if (a[i] as i8) > (b[i] as i8) {
+                            0xff
+                        } else {
+                            0
+                        }
+                    }
                     M::Pminub => a[i].min(b[i]),
                     M::Pmaxub => a[i].max(b[i]),
                     M::Pminsb => (a[i] as i8).min(b[i] as i8) as u8,
@@ -1016,11 +1140,26 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 };
             }
             ctx.x[d] = from_bytes(out);
-            return true;
+            true
         }
-        M::Paddw | M::Psubw | M::Paddsw | M::Psubsw | M::Paddusw | M::Psubusw
-        | M::Pmullw | M::Pmulhw | M::Pmulhuw | M::Pcmpeqw | M::Pcmpgtw
-        | M::Pminsw | M::Pmaxsw | M::Pminuw | M::Pmaxuw | M::Pavgw | M::Pabsw | M::Pmulhrsw => {
+        M::Paddw
+        | M::Psubw
+        | M::Paddsw
+        | M::Psubsw
+        | M::Paddusw
+        | M::Psubusw
+        | M::Pmullw
+        | M::Pmulhw
+        | M::Pmulhuw
+        | M::Pcmpeqw
+        | M::Pcmpgtw
+        | M::Pminsw
+        | M::Pmaxsw
+        | M::Pminuw
+        | M::Pmaxuw
+        | M::Pavgw
+        | M::Pabsw
+        | M::Pmulhrsw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u16s(ctx.x[d]);
             let b = to_u16s(read_xmm_op(ctx, host, insn, 1));
@@ -1037,8 +1176,20 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     M::Pmulhw => (((a[i] as i16 as i32) * (b[i] as i16 as i32)) >> 16) as u16,
                     M::Pmulhuw => (((a[i] as u32) * (b[i] as u32)) >> 16) as u16,
                     M::Pmulhrsw => (((((a[i] as i16 as i32) * (b[i] as i16 as i32)) >> 14) + 1) >> 1) as u16,
-                    M::Pcmpeqw => if a[i] == b[i] { 0xffff } else { 0 },
-                    M::Pcmpgtw => if (a[i] as i16) > (b[i] as i16) { 0xffff } else { 0 },
+                    M::Pcmpeqw => {
+                        if a[i] == b[i] {
+                            0xffff
+                        } else {
+                            0
+                        }
+                    }
+                    M::Pcmpgtw => {
+                        if (a[i] as i16) > (b[i] as i16) {
+                            0xffff
+                        } else {
+                            0
+                        }
+                    }
                     M::Pminsw => (a[i] as i16).min(b[i] as i16) as u16,
                     M::Pmaxsw => (a[i] as i16).max(b[i] as i16) as u16,
                     M::Pminuw => a[i].min(b[i]),
@@ -1049,10 +1200,18 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 };
             }
             ctx.x[d] = from_u16s(out);
-            return true;
+            true
         }
-        M::Paddd | M::Psubd | M::Pmulld | M::Pcmpeqd | M::Pcmpgtd
-        | M::Pminsd | M::Pmaxsd | M::Pminud | M::Pmaxud | M::Pabsd => {
+        M::Paddd
+        | M::Psubd
+        | M::Pmulld
+        | M::Pcmpeqd
+        | M::Pcmpgtd
+        | M::Pminsd
+        | M::Pmaxsd
+        | M::Pminud
+        | M::Pmaxud
+        | M::Pabsd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u32s(ctx.x[d]);
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
@@ -1062,8 +1221,20 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     M::Paddd => a[i].wrapping_add(b[i]),
                     M::Psubd => a[i].wrapping_sub(b[i]),
                     M::Pmulld => a[i].wrapping_mul(b[i]),
-                    M::Pcmpeqd => if a[i] == b[i] { u32::MAX } else { 0 },
-                    M::Pcmpgtd => if (a[i] as i32) > (b[i] as i32) { u32::MAX } else { 0 },
+                    M::Pcmpeqd => {
+                        if a[i] == b[i] {
+                            u32::MAX
+                        } else {
+                            0
+                        }
+                    }
+                    M::Pcmpgtd => {
+                        if (a[i] as i32) > (b[i] as i32) {
+                            u32::MAX
+                        } else {
+                            0
+                        }
+                    }
                     M::Pminsd => (a[i] as i32).min(b[i] as i32) as u32,
                     M::Pmaxsd => (a[i] as i32).max(b[i] as i32) as u32,
                     M::Pminud => a[i].min(b[i]),
@@ -1073,7 +1244,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 };
             }
             ctx.x[d] = from_u32s(out);
-            return true;
+            true
         }
         M::Paddq | M::Psubq | M::Pcmpeqq | M::Pcmpgtq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1084,20 +1255,32 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 out[i] = match m {
                     M::Paddq => a[i].wrapping_add(b[i]),
                     M::Psubq => a[i].wrapping_sub(b[i]),
-                    M::Pcmpeqq => if a[i] == b[i] { u64::MAX } else { 0 },
-                    M::Pcmpgtq => if (a[i] as i64) > (b[i] as i64) { u64::MAX } else { 0 },
+                    M::Pcmpeqq => {
+                        if a[i] == b[i] {
+                            u64::MAX
+                        } else {
+                            0
+                        }
+                    }
+                    M::Pcmpgtq => {
+                        if (a[i] as i64) > (b[i] as i64) {
+                            u64::MAX
+                        } else {
+                            0
+                        }
+                    }
                     _ => unreachable!(),
                 };
             }
             ctx.x[d] = out;
-            return true;
+            true
         }
         M::Pmuludq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u32s(ctx.x[d]);
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = [(a[0] as u64) * (b[0] as u64), (a[2] as u64) * (b[2] as u64)];
-            return true;
+            true
         }
         M::Pmuldq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1107,7 +1290,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 ((a[0] as i32 as i64) * (b[0] as i32 as i64)) as u64,
                 ((a[2] as i32 as i64) * (b[2] as i32 as i64)) as u64,
             ];
-            return true;
+            true
         }
         M::Pmaddwd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1120,7 +1303,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 out[i] = p0.wrapping_add(p1) as u32;
             }
             ctx.x[d] = from_u32s(out);
-            return true;
+            true
         }
         M::Psadbw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1129,7 +1312,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let s0: u64 = (0..8).map(|i| a[i].abs_diff(b[i]) as u64).sum();
             let s1: u64 = (8..16).map(|i| a[i].abs_diff(b[i]) as u64).sum();
             ctx.x[d] = [s0, s1];
-            return true;
+            true
         }
 
         // ---- Packed shifts ----
@@ -1139,14 +1322,26 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let mut w = to_u16s(ctx.x[d]);
             for v in &mut w {
                 *v = match m {
-                    M::Psllw => if c >= 16 { 0 } else { *v << (c as u32) },
-                    M::Psrlw => if c >= 16 { 0 } else { *v >> (c as u32) },
+                    M::Psllw => {
+                        if c >= 16 {
+                            0
+                        } else {
+                            *v << (c as u32)
+                        }
+                    }
+                    M::Psrlw => {
+                        if c >= 16 {
+                            0
+                        } else {
+                            *v >> (c as u32)
+                        }
+                    }
                     M::Psraw => ((*v as i16) >> (c.min(15) as u32)) as u16,
                     _ => unreachable!(),
                 };
             }
             ctx.x[d] = from_u16s(w);
-            return true;
+            true
         }
         M::Pslld | M::Psrld | M::Psrad => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1154,14 +1349,26 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let mut u = to_u32s(ctx.x[d]);
             for v in &mut u {
                 *v = match m {
-                    M::Pslld => if c >= 32 { 0 } else { *v << (c as u32) },
-                    M::Psrld => if c >= 32 { 0 } else { *v >> (c as u32) },
+                    M::Pslld => {
+                        if c >= 32 {
+                            0
+                        } else {
+                            *v << (c as u32)
+                        }
+                    }
+                    M::Psrld => {
+                        if c >= 32 {
+                            0
+                        } else {
+                            *v >> (c as u32)
+                        }
+                    }
                     M::Psrad => ((*v as i32) >> (c.min(31) as u32)) as u32,
                     _ => unreachable!(),
                 };
             }
             ctx.x[d] = from_u32s(u);
-            return true;
+            true
         }
         M::Psllq | M::Psrlq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1175,7 +1382,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                     *v >> (c as u32)
                 };
             }
-            return true;
+            true
         }
         M::Pslldq | M::Psrldq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1190,7 +1397,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 }
             }
             ctx.x[d] = from_bytes(out);
-            return true;
+            true
         }
 
         // ---- Shuffles / Unpacks / Packs / Blends ----
@@ -1199,23 +1406,41 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let s = to_u32s(read_xmm_op(ctx, host, insn, 1));
             let imm = insn.immediate8() as usize;
             ctx.x[d] = from_u32s([s[imm & 3], s[(imm >> 2) & 3], s[(imm >> 4) & 3], s[(imm >> 6) & 3]]);
-            return true;
+            true
         }
         M::Pshuflw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_u16s(read_xmm_op(ctx, host, insn, 1));
             let imm = insn.immediate8() as usize;
-            let out = [s[imm & 3], s[(imm >> 2) & 3], s[(imm >> 4) & 3], s[(imm >> 6) & 3], s[4], s[5], s[6], s[7]];
+            let out = [
+                s[imm & 3],
+                s[(imm >> 2) & 3],
+                s[(imm >> 4) & 3],
+                s[(imm >> 6) & 3],
+                s[4],
+                s[5],
+                s[6],
+                s[7],
+            ];
             ctx.x[d] = from_u16s(out);
-            return true;
+            true
         }
         M::Pshufhw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let s = to_u16s(read_xmm_op(ctx, host, insn, 1));
             let imm = insn.immediate8() as usize;
-            let out = [s[0], s[1], s[2], s[3], s[4 + (imm & 3)], s[4 + ((imm >> 2) & 3)], s[4 + ((imm >> 4) & 3)], s[4 + ((imm >> 6) & 3)]];
+            let out = [
+                s[0],
+                s[1],
+                s[2],
+                s[3],
+                s[4 + (imm & 3)],
+                s[4 + ((imm >> 2) & 3)],
+                s[4 + ((imm >> 4) & 3)],
+                s[4 + ((imm >> 6) & 3)],
+            ];
             ctx.x[d] = from_u16s(out);
-            return true;
+            true
         }
         M::Pshufb => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1223,10 +1448,14 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_bytes(read_xmm_op(ctx, host, insn, 1));
             let mut out = [0u8; 16];
             for i in 0..16 {
-                out[i] = if (b[i] & 0x80) != 0 { 0 } else { a[(b[i] & 0x0f) as usize] };
+                out[i] = if (b[i] & 0x80) != 0 {
+                    0
+                } else {
+                    a[(b[i] & 0x0f) as usize]
+                };
             }
             ctx.x[d] = from_bytes(out);
-            return true;
+            true
         }
         M::Shufps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1234,7 +1463,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
             let imm = insn.immediate8() as usize;
             ctx.x[d] = from_u32s([a[imm & 3], a[(imm >> 2) & 3], b[(imm >> 4) & 3], b[(imm >> 6) & 3]]);
-            return true;
+            true
         }
         M::Shufpd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1242,33 +1471,33 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = read_xmm_op(ctx, host, insn, 1);
             let imm = insn.immediate8() as usize;
             ctx.x[d] = [a[imm & 1], b[(imm >> 1) & 1]];
-            return true;
+            true
         }
         M::Unpcklps | M::Punpckldq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u32s(ctx.x[d]);
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_u32s([a[0], b[0], a[1], b[1]]);
-            return true;
+            true
         }
         M::Unpckhps | M::Punpckhdq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u32s(ctx.x[d]);
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
             ctx.x[d] = from_u32s([a[2], b[2], a[3], b[3]]);
-            return true;
+            true
         }
         M::Unpcklpd | M::Punpcklqdq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let b = read_xmm_op(ctx, host, insn, 1);
             ctx.x[d] = [ctx.x[d][0], b[0]];
-            return true;
+            true
         }
         M::Unpckhpd | M::Punpckhqdq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let b = read_xmm_op(ctx, host, insn, 1);
             ctx.x[d] = [ctx.x[d][1], b[1]];
-            return true;
+            true
         }
         M::Punpcklbw | M::Punpckhbw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1281,7 +1510,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 out[2 * i + 1] = b[base + i];
             }
             ctx.x[d] = from_bytes(out);
-            return true;
+            true
         }
         M::Punpcklwd | M::Punpckhwd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1294,33 +1523,45 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 out[2 * i + 1] = b[base + i];
             }
             ctx.x[d] = from_u16s(out);
-            return true;
+            true
         }
         M::Packsswb | M::Packuswb => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u16s(ctx.x[d]);
             let b = to_u16s(read_xmm_op(ctx, host, insn, 1));
-            let sat = |x: u16| if m == M::Packsswb { sat_i8(x as i16 as i32) } else { sat_u8(x as i16 as i32) };
+            let sat = |x: u16| {
+                if m == M::Packsswb {
+                    sat_i8(x as i16 as i32)
+                } else {
+                    sat_u8(x as i16 as i32)
+                }
+            };
             let mut out = [0u8; 16];
             for i in 0..8 {
                 out[i] = sat(a[i]);
                 out[8 + i] = sat(b[i]);
             }
             ctx.x[d] = from_bytes(out);
-            return true;
+            true
         }
         M::Packssdw | M::Packusdw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u32s(ctx.x[d]);
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
-            let sat = |x: u32| if m == M::Packssdw { sat_i16(x as i32) } else { sat_u16(x as i32) };
+            let sat = |x: u32| {
+                if m == M::Packssdw {
+                    sat_i16(x as i32)
+                } else {
+                    sat_u16(x as i32)
+                }
+            };
             let mut out = [0u16; 8];
             for i in 0..4 {
                 out[i] = sat(a[i]);
                 out[4 + i] = sat(b[i]);
             }
             ctx.x[d] = from_u16s(out);
-            return true;
+            true
         }
         M::Palignr => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1337,7 +1578,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 }
             }
             ctx.x[d] = from_bytes(out);
-            return true;
+            true
         }
 
         // ---- SSE4.1 sign/zero extend, extract/insert, blend ----
@@ -1346,20 +1587,28 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_bytes(read_xmm_op(ctx, host, insn, 1));
             let mut out = [0u16; 8];
             for i in 0..8 {
-                out[i] = if m == M::Pmovsxbw { b[i] as i8 as i16 as u16 } else { b[i] as u16 };
+                out[i] = if m == M::Pmovsxbw {
+                    b[i] as i8 as i16 as u16
+                } else {
+                    b[i] as u16
+                };
             }
             ctx.x[d] = from_u16s(out);
-            return true;
+            true
         }
         M::Pmovsxbd | M::Pmovzxbd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let b = to_bytes(read_xmm_op(ctx, host, insn, 1));
             let mut out = [0u32; 4];
             for i in 0..4 {
-                out[i] = if m == M::Pmovsxbd { b[i] as i8 as i32 as u32 } else { b[i] as u32 };
+                out[i] = if m == M::Pmovsxbd {
+                    b[i] as i8 as i32 as u32
+                } else {
+                    b[i] as u32
+                };
             }
             ctx.x[d] = from_u32s(out);
-            return true;
+            true
         }
         M::Pmovsxbq | M::Pmovzxbq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1369,17 +1618,21 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             } else {
                 [b[0] as u64, b[1] as u64]
             };
-            return true;
+            true
         }
         M::Pmovsxwd | M::Pmovzxwd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let w = to_u16s(read_xmm_op(ctx, host, insn, 1));
             let mut out = [0u32; 4];
             for i in 0..4 {
-                out[i] = if m == M::Pmovsxwd { w[i] as i16 as i32 as u32 } else { w[i] as u32 };
+                out[i] = if m == M::Pmovsxwd {
+                    w[i] as i16 as i32 as u32
+                } else {
+                    w[i] as u32
+                };
             }
             ctx.x[d] = from_u32s(out);
-            return true;
+            true
         }
         M::Pmovsxwq | M::Pmovzxwq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1389,7 +1642,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             } else {
                 [w[0] as u64, w[1] as u64]
             };
-            return true;
+            true
         }
         M::Pmovsxdq | M::Pmovzxdq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1399,34 +1652,46 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             } else {
                 [u[0] as u64, u[1] as u64]
             };
-            return true;
+            true
         }
         M::Pextrb => {
             let s = to_bytes(ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)]);
             let v = s[(insn.immediate8() & 15) as usize] as u64;
-            let sz = if insn.op_kind(0) == OpKind::Memory { 1 } else { op_size_bytes(insn, 0) };
+            let sz = if insn.op_kind(0) == OpKind::Memory {
+                1
+            } else {
+                op_size_bytes(insn, 0)
+            };
             write_op(ctx, host, insn, 0, sz, v);
-            return true;
+            true
         }
         M::Pextrw => {
             let s = to_u16s(ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)]);
             let v = s[(insn.immediate8() & 7) as usize] as u64;
-            let sz = if insn.op_kind(0) == OpKind::Memory { 2 } else { op_size_bytes(insn, 0) };
+            let sz = if insn.op_kind(0) == OpKind::Memory {
+                2
+            } else {
+                op_size_bytes(insn, 0)
+            };
             write_op(ctx, host, insn, 0, sz, v);
-            return true;
+            true
         }
         M::Pextrd | M::Extractps => {
             let s = to_u32s(ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)]);
             let v = s[(insn.immediate8() & 3) as usize] as u64;
-            let sz = if insn.op_kind(0) == OpKind::Memory { 4 } else { op_size_bytes(insn, 0) };
+            let sz = if insn.op_kind(0) == OpKind::Memory {
+                4
+            } else {
+                op_size_bytes(insn, 0)
+            };
             write_op(ctx, host, insn, 0, sz, v);
-            return true;
+            true
         }
         M::Pextrq => {
             let s = ctx.x[xmm_idx(insn.op_register(1)).unwrap_or(0)];
             let v = s[(insn.immediate8() & 1) as usize];
             write_op(ctx, host, insn, 0, 8, v);
-            return true;
+            true
         }
         M::Pinsrb => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1434,7 +1699,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let mut b = to_bytes(ctx.x[d]);
             b[(insn.immediate8() & 15) as usize] = v;
             ctx.x[d] = from_bytes(b);
-            return true;
+            true
         }
         M::Pinsrw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1442,7 +1707,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let mut w = to_u16s(ctx.x[d]);
             w[(insn.immediate8() & 7) as usize] = v;
             ctx.x[d] = from_u16s(w);
-            return true;
+            true
         }
         M::Pinsrd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1450,13 +1715,13 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let mut u = to_u32s(ctx.x[d]);
             u[(insn.immediate8() & 3) as usize] = v;
             ctx.x[d] = from_u32s(u);
-            return true;
+            true
         }
         M::Pinsrq => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let v = read_op(ctx, host, insn, 1, 8);
             ctx.x[d][(insn.immediate8() & 1) as usize] = v;
-            return true;
+            true
         }
         M::Blendps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1464,18 +1729,24 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
             let imm = insn.immediate8();
             for i in 0..4 {
-                if (imm & (1 << i)) != 0 { a[i] = b[i]; }
+                if (imm & (1 << i)) != 0 {
+                    a[i] = b[i];
+                }
             }
             ctx.x[d] = from_u32s(a);
-            return true;
+            true
         }
         M::Blendpd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let b = read_xmm_op(ctx, host, insn, 1);
             let imm = insn.immediate8();
-            if (imm & 1) != 0 { ctx.x[d][0] = b[0]; }
-            if (imm & 2) != 0 { ctx.x[d][1] = b[1]; }
-            return true;
+            if (imm & 1) != 0 {
+                ctx.x[d][0] = b[0];
+            }
+            if (imm & 2) != 0 {
+                ctx.x[d][1] = b[1];
+            }
+            true
         }
         M::Blendvps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1483,18 +1754,24 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
             let m0 = to_u32s(ctx.x[0]);
             for i in 0..4 {
-                if (m0[i] & 0x8000_0000) != 0 { a[i] = b[i]; }
+                if (m0[i] & 0x8000_0000) != 0 {
+                    a[i] = b[i];
+                }
             }
             ctx.x[d] = from_u32s(a);
-            return true;
+            true
         }
         M::Blendvpd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let b = read_xmm_op(ctx, host, insn, 1);
             let m0 = ctx.x[0];
-            if (m0[0] >> 63) != 0 { ctx.x[d][0] = b[0]; }
-            if (m0[1] >> 63) != 0 { ctx.x[d][1] = b[1]; }
-            return true;
+            if (m0[0] >> 63) != 0 {
+                ctx.x[d][0] = b[0];
+            }
+            if (m0[1] >> 63) != 0 {
+                ctx.x[d][1] = b[1];
+            }
+            true
         }
         M::Pblendvb => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1502,10 +1779,12 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_bytes(read_xmm_op(ctx, host, insn, 1));
             let m0 = to_bytes(ctx.x[0]);
             for i in 0..16 {
-                if (m0[i] & 0x80) != 0 { a[i] = b[i]; }
+                if (m0[i] & 0x80) != 0 {
+                    a[i] = b[i];
+                }
             }
             ctx.x[d] = from_bytes(a);
-            return true;
+            true
         }
         M::Pblendw => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1513,10 +1792,12 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let b = to_u16s(read_xmm_op(ctx, host, insn, 1));
             let imm = insn.immediate8();
             for i in 0..8 {
-                if (imm & (1 << i)) != 0 { a[i] = b[i]; }
+                if (imm & (1 << i)) != 0 {
+                    a[i] = b[i];
+                }
             }
             ctx.x[d] = from_u16s(a);
-            return true;
+            true
         }
         M::Insertps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1529,11 +1810,13 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             };
             let mut out = to_u32s(ctx.x[d]);
             out[((imm >> 4) & 3) as usize] = val;
-            for i in 0..4 {
-                if (imm & (1 << i)) != 0 { out[i] = 0; }
+            for (i, slot) in out.iter_mut().enumerate() {
+                if (imm & (1 << i)) != 0 {
+                    *slot = 0;
+                }
             }
             ctx.x[d] = from_u32s(out);
-            return true;
+            true
         }
 
         // ---- SSE4.2 string compare ----
@@ -1544,7 +1827,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let explicit = matches!(m, M::Pcmpestri | M::Pcmpestrm);
             let mask_out = matches!(m, M::Pcmpistrm | M::Pcmpestrm);
             exec_pcmpstr(ctx, a, b, imm8, explicit, mask_out);
-            return true;
+            true
         }
 
         // ---- SSSE3 horizontal integer add/sub, SSE3 addsubpd, MMX->XMM cvtpi2ps, FXSAVE/FXRSTOR ----
@@ -1567,15 +1850,21 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 out[i + 4] = op(b[2 * i], b[2 * i + 1]);
             }
             ctx.x[d] = from_u16s(out);
-            return true;
+            true
         }
         M::Phaddd | M::Phsubd => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
             let a = to_u32s(ctx.x[d]);
             let b = to_u32s(read_xmm_op(ctx, host, insn, 1));
-            let op = |x: u32, y: u32| if m == M::Phaddd { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+            let op = |x: u32, y: u32| {
+                if m == M::Phaddd {
+                    x.wrapping_add(y)
+                } else {
+                    x.wrapping_sub(y)
+                }
+            };
             ctx.x[d] = from_u32s([op(a[0], a[1]), op(a[2], a[3]), op(b[0], b[1]), op(b[2], b[3])]);
-            return true;
+            true
         }
         M::Cvtpi2ps => {
             let d = xmm_idx(insn.op_register(0)).unwrap_or(0);
@@ -1587,7 +1876,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             let lo = (s64 as i32 as f32).to_bits() as u64;
             let hi = (((s64 >> 32) as i32) as f32).to_bits() as u64;
             ctx.x[d][0] = lo | (hi << 32);
-            return true;
+            true
         }
         M::Fxsave | M::Fxsave64 => {
             let ea = calc_ea(ctx, insn);
@@ -1601,7 +1890,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 host.write_int(ea.wrapping_add(160 + i * 16), 8, ctx.x[i as usize][0]);
                 host.write_int(ea.wrapping_add(168 + i * 16), 8, ctx.x[i as usize][1]);
             }
-            return true;
+            true
         }
         M::Fxrstor | M::Fxrstor64 => {
             let ea = calc_ea(ctx, insn);
@@ -1610,7 +1899,7 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
                 ctx.x[i as usize][0] = host.read_int(ea.wrapping_add(160 + i * 16), 8);
                 ctx.x[i as usize][1] = host.read_int(ea.wrapping_add(168 + i * 16), 8);
             }
-            return true;
+            true
         }
 
         _ => false,

@@ -103,10 +103,7 @@ pub fn patch_main_dfm(src: &[u8]) -> Result<Vec<u8>, &'static str> {
         if pat.is_empty() || from > s.len() || s.len() - from < pat.len() {
             return None;
         }
-        s[from..]
-            .windows(pat.len())
-            .position(|w| w == pat)
-            .map(|p| from + p)
+        s[from..].windows(pat.len()).position(|w| w == pat).map(|p| from + p)
     }
 
     fn push_pstr(buf: &mut Vec<u8>, s: &str) {
@@ -126,10 +123,13 @@ pub fn patch_main_dfm(src: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     let rev = find_object(src, 4, "TQuickMenuItem", "RevAutoSaveMenu")
         .ok_or("the main form's DFM has no RevAutoSaveMenu item (the copy is not made)")?;
-    let at = find_object(src, rev + 1, "TQuickMenuItem", "N91")
-        .ok_or("the item after RevAutoSaveMenu is not the separator N91 at the expected place (the copy is not made)")?;
+    let at = find_object(src, rev + 1, "TQuickMenuItem", "N91").ok_or(
+        "the item after RevAutoSaveMenu is not the separator N91 at the expected place (the copy is not made)",
+    )?;
     if at < 3 || src[at - 1] != 0 || src[at - 2] != 0 || src[at - 3] != 0 {
-        return Err("the item after RevAutoSaveMenu is not the separator N91 at the expected place (the copy is not made)");
+        return Err(
+            "the item after RevAutoSaveMenu is not the separator N91 at the expected place (the copy is not made)",
+        );
     }
 
     let mut ins = Vec::with_capacity(128);
@@ -172,10 +172,7 @@ pub struct DecodedCursorStats {
 
 /// Pure-Rust bounds-checked `RT_CURSOR` DIB decoder (1, 4, 8, 24, 32 bpp) writing RGBA pixels
 /// top-row-first into `rgba_out`. Checks total size BEFORE reading palette or pixel masks.
-pub fn decode_cursor_dib(
-    cdata: &[u8],
-    rgba_out: &mut [u8],
-) -> Result<DecodedCursorStats, &'static core::ffi::CStr> {
+pub fn decode_cursor_dib(cdata: &[u8], rgba_out: &mut [u8]) -> Result<DecodedCursorStats, &'static core::ffi::CStr> {
     if cdata.len() < 4 + 40 {
         return Err(c"the RT_CURSOR is shorter than its hot spot and BITMAPINFOHEADER");
     }
@@ -206,7 +203,11 @@ pub fn decode_cursor_dib(
         return Err(c"the RT_CURSOR's bit count is not 1, 4, 8, 24 or 32");
     }
     let pal_n = if bpp <= 8 {
-        if clr != 0 { clr } else { 1u32 << bpp }
+        if clr != 0 {
+            clr
+        } else {
+            1u32 << bpp
+        }
     } else {
         0u32
     };
@@ -214,17 +215,11 @@ pub fn decode_cursor_dib(
         return Err(c"the RT_CURSOR's palette has more entries than its bit count");
     }
 
-    let xstride = ((w * bpp + 31) / 32) * 4;
-    let astride = ((w + 31) / 32) * 4;
-    let xoff = 44usize
-        .checked_add((pal_n as usize).checked_mul(4).unwrap_or(usize::MAX))
-        .unwrap_or(usize::MAX);
-    let aoff = xoff
-        .checked_add((xstride as usize).checked_mul(hh as usize).unwrap_or(usize::MAX))
-        .unwrap_or(usize::MAX);
-    let total_need = aoff
-        .checked_add((astride as usize).checked_mul(hh as usize).unwrap_or(usize::MAX))
-        .unwrap_or(usize::MAX);
+    let xstride = (w * bpp).div_ceil(32) * 4;
+    let astride = w.div_ceil(32) * 4;
+    let xoff = 44usize.saturating_add((pal_n as usize).saturating_mul(4));
+    let aoff = xoff.saturating_add((xstride as usize).saturating_mul(hh as usize));
+    let total_need = aoff.saturating_add((astride as usize).saturating_mul(hh as usize));
     if total_need > cdata.len() {
         return Err(c"the RT_CURSOR is shorter than its XOR and AND masks");
     }
@@ -235,9 +230,9 @@ pub fn decode_cursor_dib(
     }
 
     let mut pal = [[0u8; 3]; 256];
-    for i in 0..pal_n as usize {
+    for (i, entry) in pal.iter_mut().enumerate().take(pal_n as usize) {
         let po = 44 + 4 * i;
-        pal[i] = [cdata[po + 2], cdata[po + 1], cdata[po]];
+        *entry = [cdata[po + 2], cdata[po + 1], cdata[po]];
     }
 
     let mut alpha = 0u32;
@@ -372,7 +367,9 @@ impl ResImg {
             return Err(ResStop::Msg("the mapped image is not PE32+"));
         }
         if rd.r64(nt + 24 + 24) != base {
-            return Err(ResStop::Msg("ImageBase of the mapped image is not the address it is mapped at"));
+            return Err(ResStop::Msg(
+                "ImageBase of the mapped image is not the address it is mapped at",
+            ));
         }
         let image_size = rd.r32(nt + 24 + 56);
         let nrva = rd.r32(nt + 24 + 108);
@@ -382,9 +379,18 @@ impl ResImg {
             (0, 0)
         };
         if dir_rva == 0 {
-            return Ok(Self { base, dir: 0, dir_rva: 0, dir_size: 0, image_size });
+            return Ok(Self {
+                base,
+                dir: 0,
+                dir_rva: 0,
+                dir_size: 0,
+                image_size,
+            });
         }
-        if (dir_rva as u64).checked_add(dir_size as u64).map_or(true, |e| e > image_size as u64) {
+        if (dir_rva as u64)
+            .checked_add(dir_size as u64)
+            .is_none_or(|e| e > image_size as u64)
+        {
             return Err(ResStop::Msg("resource directory lies outside the image"));
         }
         Ok(Self {
@@ -398,16 +404,20 @@ impl ResImg {
 
     #[inline]
     pub fn d16<R: PeReader>(&self, rd: &R, off: u64) -> Result<u16, ResStop> {
-        if off.checked_add(2).map_or(true, |e| e > self.dir_size as u64) {
-            return Err(ResStop::Msg("malformed resource directory (offset outside the directory)"));
+        if off.checked_add(2).is_none_or(|e| e > self.dir_size as u64) {
+            return Err(ResStop::Msg(
+                "malformed resource directory (offset outside the directory)",
+            ));
         }
         Ok(rd.r16(self.dir.wrapping_add(off)))
     }
 
     #[inline]
     pub fn d32<R: PeReader>(&self, rd: &R, off: u64) -> Result<u32, ResStop> {
-        if off.checked_add(4).map_or(true, |e| e > self.dir_size as u64) {
-            return Err(ResStop::Msg("malformed resource directory (offset outside the directory)"));
+        if off.checked_add(4).is_none_or(|e| e > self.dir_size as u64) {
+            return Err(ResStop::Msg(
+                "malformed resource directory (offset outside the directory)",
+            ));
         }
         Ok(rd.r32(self.dir.wrapping_add(off)))
     }
@@ -422,7 +432,9 @@ impl ResImg {
             let uoff = o
                 .checked_add(2)
                 .and_then(|v| v.checked_add((j as u64) * 2))
-                .ok_or(ResStop::Msg("malformed resource directory (offset outside the directory)"))?;
+                .ok_or(ResStop::Msg(
+                    "malformed resource directory (offset outside the directory)",
+                ))?;
             if w_fold(self.d16(rd, uoff)?) != w_fold(wc) {
                 return Ok(false);
             }
@@ -440,10 +452,14 @@ impl ResImg {
                     let eoff = base_off
                         .checked_add(16)
                         .and_then(|v| v.checked_add(i.checked_mul(8)?))
-                        .ok_or(ResStop::Msg("malformed resource directory (offset outside the directory)"))?;
+                        .ok_or(ResStop::Msg(
+                            "malformed resource directory (offset outside the directory)",
+                        ))?;
                     let a = self.d32(rd, eoff)?;
                     if (a >> 31) != 0 {
-                        return Err(ResStop::Msg("malformed resource directory (ID entry with the string flag)"));
+                        return Err(ResStop::Msg(
+                            "malformed resource directory (ID entry with the string flag)",
+                        ));
                     }
                     if a == *id {
                         return Ok(Some(self.d32(rd, eoff + 4)?));
@@ -455,10 +471,14 @@ impl ResImg {
                     let eoff = base_off
                         .checked_add(16)
                         .and_then(|v| v.checked_add(i.checked_mul(8)?))
-                        .ok_or(ResStop::Msg("malformed resource directory (offset outside the directory)"))?;
+                        .ok_or(ResStop::Msg(
+                            "malformed resource directory (offset outside the directory)",
+                        ))?;
                     let a = self.d32(rd, eoff)?;
                     if (a >> 31) == 0 {
-                        return Err(ResStop::Msg("malformed resource directory (name entry without the string flag)"));
+                        return Err(ResStop::Msg(
+                            "malformed resource directory (name entry without the string flag)",
+                        ));
                     }
                     if self.name_equal(rd, a, units)? {
                         return Ok(Some(self.d32(rd, eoff + 4)?));
@@ -478,13 +498,17 @@ impl ResImg {
             return Ok(Err(FLE_ERROR_RESOURCE_TYPE_NOT_FOUND));
         };
         if (ft >> 31) == 0 {
-            return Err(ResStop::Msg("malformed resource directory (data entry at the type level)"));
+            return Err(ResStop::Msg(
+                "malformed resource directory (data entry at the type level)",
+            ));
         }
         let Some(fn_) = self.table_find(rd, ft & 0x7fff_ffff, kname)? else {
             return Ok(Err(FLE_ERROR_RESOURCE_NAME_NOT_FOUND));
         };
         if (fn_ >> 31) == 0 {
-            return Err(ResStop::Msg("malformed resource directory (data entry at the name level)"));
+            return Err(ResStop::Msg(
+                "malformed resource directory (data entry at the name level)",
+            ));
         }
         let loff = (fn_ & 0x7fff_ffff) as u64;
         let n = self.d16(rd, loff + 12)? as u32 + self.d16(rd, loff + 14)? as u32;
@@ -492,11 +516,15 @@ impl ResImg {
             return Ok(Err(FLE_ERROR_RESOURCE_LANG_NOT_FOUND));
         }
         if n > 1 {
-            return Err(ResStop::Msg("several language leaves for one (type, name): the language choice is not defined"));
+            return Err(ResStop::Msg(
+                "several language leaves for one (type, name): the language choice is not defined",
+            ));
         }
         let f = self.d32(rd, loff + 20)?;
         if (f >> 31) != 0 {
-            return Err(ResStop::Msg("malformed resource directory (subdirectory at the language level)"));
+            return Err(ResStop::Msg(
+                "malformed resource directory (subdirectory at the language level)",
+            ));
         }
         Ok(Ok(f))
     }
@@ -504,7 +532,10 @@ impl ResImg {
     pub fn leaf_data<R: PeReader>(&self, rd: &R, entry: u32) -> Result<(u64, u32), ResStop> {
         let rva = self.d32(rd, entry as u64)?;
         let sz = self.d32(rd, entry as u64 + 4)?;
-        if (rva as u64).checked_add(sz as u64).map_or(true, |e| e > self.image_size as u64) {
+        if (rva as u64)
+            .checked_add(sz as u64)
+            .is_none_or(|e| e > self.image_size as u64)
+        {
             return Err(ResStop::Msg("resource data lies outside the image"));
         }
         Ok((self.base.wrapping_add(rva as u64), sz))
@@ -518,21 +549,27 @@ impl ResImg {
         for i in 0..nt {
             let ti = self.d32(rd, 20 + 8 * i)?;
             if (ti >> 31) == 0 {
-                return Err(ResStop::Msg("malformed resource directory (data entry at the type level)"));
+                return Err(ResStop::Msg(
+                    "malformed resource directory (data entry at the type level)",
+                ));
             }
             let ti = (ti & 0x7fff_ffff) as u64;
             let nj = self.d16(rd, ti + 12)? as u64 + self.d16(rd, ti + 14)? as u64;
             for j in 0..nj {
                 let nf = self.d32(rd, ti + 20 + 8 * j)?;
                 if (nf >> 31) == 0 {
-                    return Err(ResStop::Msg("malformed resource directory (data entry at the name level)"));
+                    return Err(ResStop::Msg(
+                        "malformed resource directory (data entry at the name level)",
+                    ));
                 }
                 let nf = (nf & 0x7fff_ffff) as u64;
                 let nk = self.d16(rd, nf + 12)? as u64 + self.d16(rd, nf + 14)? as u64;
                 for k in 0..nk {
                     let lf = self.d32(rd, nf + 20 + 8 * k)?;
                     if (lf >> 31) != 0 {
-                        return Err(ResStop::Msg("malformed resource directory (subdirectory at the language level)"));
+                        return Err(ResStop::Msg(
+                            "malformed resource directory (subdirectory at the language level)",
+                        ));
                     }
                     let matched = if !match_data {
                         self.dir.wrapping_add(lf as u64) == value
@@ -558,15 +595,20 @@ impl ResImg {
             return Err(ResStop::Msg("RT_GROUP_CURSOR is shorter than its NEWHEADER"));
         }
         if rd.r16(data) != 0 || rd.r16(data + 2) != 2 {
-            return Err(ResStop::Msg("RT_GROUP_CURSOR NEWHEADER is not (Reserved 0, ResType RES_CURSOR)"));
+            return Err(ResStop::Msg(
+                "RT_GROUP_CURSOR NEWHEADER is not (Reserved 0, ResType RES_CURSOR)",
+            ));
         }
         let count = rd.r16(data + 4) as u64;
-        if count == 0 || 6u64.checked_add(14 * count).map_or(true, |e| e > size as u64) {
+        if count == 0 || 6u64.checked_add(14 * count).is_none_or(|e| e > size as u64) {
             return Err(ResStop::Msg("RT_GROUP_CURSOR ResCount does not fit the resource"));
         }
         for i in 0..count {
             let cid = rd.r16(data + 6 + 14 * i + 12) as u32;
-            if self.find_leaf(rd, &ResKey::Id(RT_CURSOR_ID), &ResKey::Id(cid))?.is_err() {
+            if self
+                .find_leaf(rd, &ResKey::Id(RT_CURSOR_ID), &ResKey::Id(cid))?
+                .is_err()
+            {
                 return Ok(false);
             }
         }
@@ -581,7 +623,9 @@ impl ResImg {
             return Ok(None);
         };
         if (f >> 31) == 0 {
-            return Err(ResStop::Msg("malformed resource directory (data entry at the type level)"));
+            return Err(ResStop::Msg(
+                "malformed resource directory (data entry at the type level)",
+            ));
         }
         let off = (f & 0x7fff_ffff) as u64;
         let n = self.d16(rd, off + 12)? as u32 + self.d16(rd, off + 14)? as u32;
@@ -593,7 +637,9 @@ impl ResImg {
         }
         let f2 = self.d32(rd, off + 20)?;
         if (f2 >> 31) == 0 {
-            return Err(ResStop::Msg("malformed resource directory (data entry at the name level)"));
+            return Err(ResStop::Msg(
+                "malformed resource directory (data entry at the name level)",
+            ));
         }
         let off2 = (f2 & 0x7fff_ffff) as u64;
         let n2 = self.d16(rd, off2 + 12)? as u32 + self.d16(rd, off2 + 14)? as u32;
@@ -601,11 +647,15 @@ impl ResImg {
             return Ok(None);
         }
         if n2 > 1 {
-            return Err(ResStop::Msg("several language leaves for the RT_VERSION: the language choice is not defined"));
+            return Err(ResStop::Msg(
+                "several language leaves for the RT_VERSION: the language choice is not defined",
+            ));
         }
         let e = self.d32(rd, off2 + 20)?;
         if (e >> 31) != 0 {
-            return Err(ResStop::Msg("malformed resource directory (subdirectory at the language level)"));
+            return Err(ResStop::Msg(
+                "malformed resource directory (subdirectory at the language level)",
+            ));
         }
         Ok(Some(self.leaf_data(rd, e)?))
     }
@@ -627,10 +677,12 @@ impl ResImg {
             return Err(ResStop::Msg("RT_GROUP_ICON is shorter than its NEWHEADER"));
         }
         if rd.r16(data) != 0 || rd.r16(data + 2) != 1 {
-            return Err(ResStop::Msg("RT_GROUP_ICON NEWHEADER is not (Reserved 0, ResType RES_ICON)"));
+            return Err(ResStop::Msg(
+                "RT_GROUP_ICON NEWHEADER is not (Reserved 0, ResType RES_ICON)",
+            ));
         }
         let count = rd.r16(data + 4) as u64;
-        if count == 0 || 6u64.checked_add(14 * count).map_or(true, |e| e > size as u64) {
+        if count == 0 || 6u64.checked_add(14 * count).is_none_or(|e| e > size as u64) {
             return Err(ResStop::Msg("RT_GROUP_ICON ResCount does not fit the resource"));
         }
 
@@ -639,8 +691,14 @@ impl ResImg {
         let mut bh = 0u32;
         for i in 0..count {
             let e = data + 6 + 14 * i;
-            let w = match rd.r8(e) as u32 { 0 => 256, v => v };
-            let h = match rd.r8(e + 1) as u32 { 0 => 256, v => v };
+            let w = match rd.r8(e) as u32 {
+                0 => 256,
+                v => v,
+            };
+            let h = match rd.r8(e + 1) as u32 {
+                0 => 256,
+                v => v,
+            };
             if rd.r16(e + 4) != 1 {
                 return Err(ResStop::Msg(
                     "an RT_GROUP_ICON entry has Planes other than 1: the pages do not say how a depth is made of it",
@@ -657,7 +715,9 @@ impl ResImg {
             }
         }
         if best_area == 0 {
-            return Err(ResStop::Msg("every entry of the RT_GROUP_ICON exceeds the requested size: the page gives no rule for it"));
+            return Err(ResStop::Msg(
+                "every entry of the RT_GROUP_ICON exceeds the requested size: the page gives no rule for it",
+            ));
         }
 
         let mut have = false;
@@ -666,8 +726,14 @@ impl ResImg {
         let mut tie = 0u32;
         for i in 0..count {
             let e = data + 6 + 14 * i;
-            let w = match rd.r8(e) as u32 { 0 => 256, v => v };
-            let h = match rd.r8(e + 1) as u32 { 0 => 256, v => v };
+            let w = match rd.r8(e) as u32 {
+                0 => 256,
+                v => v,
+            };
+            let h = match rd.r8(e + 1) as u32 {
+                0 => 256,
+                v => v,
+            };
             if w != bw || h != bh {
                 continue;
             }
@@ -701,7 +767,9 @@ impl ResImg {
         let icon_entry = match self.find_leaf(rd, &ResKey::Id(RT_ICON_ID), &ResKey::Id(bid as u32))? {
             Ok(e) => e,
             Err(_) => {
-                return Err(ResStop::Msg("the RT_ICON that the chosen RT_GROUP_ICON entry names does not exist"));
+                return Err(ResStop::Msg(
+                    "the RT_ICON that the chosen RT_GROUP_ICON entry names does not exist",
+                ));
             }
         };
         let (cdata, csize) = self.leaf_data(rd, icon_entry)?;
@@ -714,7 +782,9 @@ impl ResImg {
             || rd.r32(cdata + 8) != 2 * bh
             || rd.r16(cdata + 14) as u32 != bd
         {
-            return Err(ResStop::Msg("the BITMAPINFOHEADER of the chosen RT_ICON does not agree with the RT_GROUP_ICON entry"));
+            return Err(ResStop::Msg(
+                "the BITMAPINFOHEADER of the chosen RT_ICON does not agree with the RT_GROUP_ICON entry",
+            ));
         }
         Ok(Some([data, bw as u64, bh as u64, bd as u64, bid as u64]))
     }
@@ -733,14 +803,24 @@ mod ffi {
 
     impl PeReader for GuestReader {
         #[inline]
-        fn r8(&self, addr: u64) -> u8 { ld_u8(addr) }
+        fn r8(&self, addr: u64) -> u8 {
+            ld_u8(addr)
+        }
         #[inline]
-        fn r16(&self, addr: u64) -> u16 { ld_u16(addr) }
+        fn r16(&self, addr: u64) -> u16 {
+            ld_u16(addr)
+        }
         #[inline]
-        fn r32(&self, addr: u64) -> u32 { ld_u32(addr) }
+        fn r32(&self, addr: u64) -> u32 {
+            ld_u32(addr)
+        }
         #[inline]
-        fn r64(&self, addr: u64) -> u64 { ld_u64(addr) }
-        fn read_slice(&self, addr: u64, len: usize) -> Vec<u8> { read_guest_bytes(addr, len) }
+        fn r64(&self, addr: u64) -> u64 {
+            ld_u64(addr)
+        }
+        fn read_slice(&self, addr: u64, len: usize) -> Vec<u8> {
+            read_guest_bytes(addr, len)
+        }
     }
 
     static mut DFM_COPY_VA: u64 = 0;
@@ -870,10 +950,16 @@ mod ffi {
         let base = check_module(api, h, true);
         let im = unwrap_res(api, ResImg::open(&GuestReader, base));
         if hres == 0 {
-            stop_str(api, "hResInfo is NULL (the page defines only a handle returned by FindResource)");
+            stop_str(
+                api,
+                "hResInfo is NULL (the page defines only a handle returned by FindResource)",
+            );
         }
         let Some(entry) = unwrap_res(api, im.walk(&GuestReader, false, hres)) else {
-            stop_str(api, "hResInfo is not a resource handle returned by FindResourceW for this module");
+            stop_str(
+                api,
+                "hResInfo is not a resource handle returned by FindResourceW for this module",
+            );
         };
         let (va, mut size) = unwrap_res(api, im.leaf_data(&GuestReader, entry));
         let out_va = dfm_main_data(api, va, &mut size, im.base);
@@ -886,7 +972,10 @@ mod ffi {
         let hres = reg_get(1);
         let im = unwrap_res(api, ResImg::open(&GuestReader, FLE_EXE_HANDLE));
         if hres == 0 {
-            stop_str(api, "hResData is NULL (the page allows only a successful LoadResource result)");
+            stop_str(
+                api,
+                "hResData is NULL (the page allows only a successful LoadResource result)",
+            );
         }
         {
             let _guard = lock_res();
@@ -928,10 +1017,16 @@ mod ffi {
         let base = check_module(api, h, true);
         let im = unwrap_res(api, ResImg::open(&GuestReader, base));
         if hres == 0 {
-            stop_str(api, "hResInfo is NULL (the page defines only a handle returned by FindResource)");
+            stop_str(
+                api,
+                "hResInfo is NULL (the page defines only a handle returned by FindResource)",
+            );
         }
         let Some(entry) = unwrap_res(api, im.walk(&GuestReader, false, hres)) else {
-            stop_str(api, "hResInfo is not a resource handle returned by FindResourceW for this module");
+            stop_str(
+                api,
+                "hResInfo is not a resource handle returned by FindResourceW for this module",
+            );
         };
         let (va, mut size) = unwrap_res(api, im.leaf_data(&GuestReader, entry));
         let _ = dfm_main_data(api, va, &mut size, im.base);
@@ -959,7 +1054,10 @@ mod ffi {
             stop_str(api, "uID above 0xFFFF (STRINGTABLE IDs are 16-bit; not defined)");
         }
         if buf == 0 {
-            stop_str(api, "lpBuffer is NULL (it receives the string or a pointer, not defined as optional)");
+            stop_str(
+                api,
+                "lpBuffer is NULL (it receives the string or a pointer, not defined as optional)",
+            );
         }
         let im = unwrap_res(api, ResImg::open(&GuestReader, base));
         let entry = match unwrap_res(
@@ -1016,7 +1114,11 @@ mod ffi {
     pub extern "C" fn fle_res_cursor_group_ok_at(api: *const u8, base: u64, id: u32) -> i32 {
         let api_s = cstr_to_str(api);
         let im = unwrap_res(api_s, ResImg::open(&GuestReader, base));
-        if unwrap_res(api_s, im.cursor_group_ok(&GuestReader, &ResKey::Id(id))) { 1 } else { 0 }
+        if unwrap_res(api_s, im.cursor_group_ok(&GuestReader, &ResKey::Id(id))) {
+            1
+        } else {
+            0
+        }
     }
 
     #[no_mangle]
@@ -1052,28 +1154,30 @@ mod ffi {
     }
 
     #[no_mangle]
-    pub extern "C" fn fle_cursor_load_named(
-        api: *const u8,
-        inst: u64,
-        name: u64,
-        handle: *mut u64,
-    ) -> i32 {
+    pub extern "C" fn fle_cursor_load_named(api: *const u8, inst: u64, name: u64, handle: *mut u64) -> i32 {
         let api_s = cstr_to_str(api);
         let base = check_module(api_s, inst, false);
         let mut h = FLE_LI_MODULE_HANDLE_BASE;
         if base != FLE_EXE_HANDLE {
             let rm = unsafe {
-                if fle_rt_realmod_present() != 0 { fle_rt_realmod_find_handle(base) } else { -1 }
+                if fle_rt_realmod_present() != 0 {
+                    fle_rt_realmod_find_handle(base)
+                } else {
+                    -1
+                }
             };
             if rm < 0 {
-                stop_str(api_s, "hInstance is neither the lifted DLL nor a real module: not answered (decision 0125)");
+                stop_str(
+                    api_s,
+                    "hInstance is neither the lifted DLL nor a real module: not answered (decision 0125)",
+                );
             }
             h = h.wrapping_add(FLE_LI_REALMOD_STRIDE * (rm as u64 + 1));
         }
         let im = unwrap_res(api_s, ResImg::open(&GuestReader, base));
         let kn = key_from_guest(api_s, name);
         if let ResKey::Id(id) = kn {
-            if id < FLE_LI_MODULE_FIRST || id > FLE_LI_MODULE_LAST {
+            if !(FLE_LI_MODULE_FIRST..=FLE_LI_MODULE_LAST).contains(&id) {
                 stop_str(
                     api_s,
                     "lpCursorName is an ordinal other than 32762..32767: not answered (decision 0125; the guest loads no other ordinal)",
@@ -1111,7 +1215,10 @@ mod ffi {
         for i in 0..nn {
             let a = unwrap_res(api_s, im.d32(&GuestReader, off + 16 + 8 * (i as u64)));
             if (a >> 31) == 0 {
-                stop_str(api_s, "malformed resource directory (name entry without the string flag)");
+                stop_str(
+                    api_s,
+                    "malformed resource directory (name entry without the string flag)",
+                );
             }
             if unwrap_res(api_s, im.name_equal(&GuestReader, a, want)) {
                 found_i = Some(i);
@@ -1129,7 +1236,10 @@ mod ffi {
             return 0;
         }
         if pos >= FLE_LI_NAMED_MAX {
-            stop_str(api_s, "more than 256 named RT_GROUP_CURSOR entries: the handle form has room for 256 (decision 0125)");
+            stop_str(
+                api_s,
+                "more than 256 named RT_GROUP_CURSOR entries: the handle form has room for 256 (decision 0125)",
+            );
         }
         unsafe { *handle = h + 4 * (FLE_LI_NAMED_FIRST as u64 + pos as u64) };
         1
@@ -1143,18 +1253,14 @@ mod ffi {
     }
 
     #[no_mangle]
-    pub extern "C" fn fle_cursor_picture(
-        hnd: u64,
-        out: *mut FleCursorPic,
-        why: *mut *const u8,
-    ) -> i32 {
+    pub extern "C" fn fle_cursor_picture(hnd: u64, out: *mut FleCursorPic, why: *mut *const u8) -> i32 {
         let _guard = lock_res();
         let api = "fle_cursor_picture";
         if hnd < FLE_LI_MODULE_HANDLE_BASE {
             return pic_fail(why, c"the handle is below the handles of the cursors of modules");
         }
         let off = hnd - FLE_LI_MODULE_HANDLE_BASE;
-        if off % 4 != 0 {
+        if !off.is_multiple_of(4) {
             return pic_fail(why, c"the handle is not in the slot of a module cursor");
         }
         let k = (off / FLE_LI_REALMOD_STRIDE) as u32;
@@ -1172,9 +1278,9 @@ mod ffi {
                 fle_rt_realmod_base((k - 1) as i32)
             }
         };
-        let (named, pos, ordinal) = if q >= FLE_LI_NAMED_FIRST && q < FLE_LI_NAMED_FIRST + FLE_LI_NAMED_MAX {
+        let (named, pos, ordinal) = if (FLE_LI_NAMED_FIRST..FLE_LI_NAMED_FIRST + FLE_LI_NAMED_MAX).contains(&q) {
             (1u32, q - FLE_LI_NAMED_FIRST, 0u32)
-        } else if q >= 1 && q <= (FLE_LI_MODULE_LAST - FLE_LI_MODULE_FIRST + 1) {
+        } else if (1..=(FLE_LI_MODULE_LAST - FLE_LI_MODULE_FIRST + 1)).contains(&q) {
             (0u32, 0u32, FLE_LI_MODULE_FIRST + q - 1)
         } else {
             return pic_fail(why, c"the handle is not a cursor that LoadCursorW loaded from a module");
@@ -1198,7 +1304,10 @@ mod ffi {
             let off2 = (f & 0x7fff_ffff) as u64;
             let nn = unwrap_res(api, im.d16(&GuestReader, off2 + 12)) as u32;
             if pos >= nn {
-                return pic_fail(why, c"the name's position is not one of the named RT_GROUP_CURSOR entries");
+                return pic_fail(
+                    why,
+                    c"the name's position is not one of the named RT_GROUP_CURSOR entries",
+                );
             }
             let a = unwrap_res(api, im.d32(&GuestReader, off2 + 16 + 8 * (pos as u64)));
             if (a >> 31) == 0 {
@@ -1216,7 +1325,7 @@ mod ffi {
             let mut j = 0usize;
             while j < n && j < 63 {
                 let u = units[j];
-                out_ref.name[j] = if u >= 0x20 && u < 0x7f { u as u8 } else { b'?' };
+                out_ref.name[j] = if (0x20..0x7f).contains(&u) { u as u8 } else { b'?' };
                 j += 1;
             }
             out_ref.name[j] = 0;
@@ -1234,7 +1343,10 @@ mod ffi {
             return pic_fail(why, c"the RT_GROUP_CURSOR is shorter than its NEWHEADER and one entry");
         }
         if ld_u16(data) != 0 || ld_u16(data + 2) != 2 {
-            return pic_fail(why, c"the RT_GROUP_CURSOR NEWHEADER is not (Reserved 0, ResType RES_CURSOR)");
+            return pic_fail(
+                why,
+                c"the RT_GROUP_CURSOR NEWHEADER is not (Reserved 0, ResType RES_CURSOR)",
+            );
         }
         let cnt = ld_u16(data + 4) as u64;
         if cnt != 1 || 6 + 14 * cnt > size as u64 {
@@ -1274,12 +1386,7 @@ mod ffi {
     }
 
     #[no_mangle]
-    pub extern "C" fn fle_res_version_block_of(
-        api: *const u8,
-        base: u64,
-        va: *mut u64,
-        size: *mut u32,
-    ) -> i32 {
+    pub extern "C" fn fle_res_version_block_of(api: *const u8, base: u64, va: *mut u64, size: *mut u32) -> i32 {
         let api_s = cstr_to_str(api);
         let im = unwrap_res(api_s, ResImg::open(&GuestReader, base));
         match unwrap_res(api_s, im.version_block(&GuestReader)) {
@@ -1352,7 +1459,10 @@ mod tests {
     #[test]
     fn res_key_int_and_hash_decimal_parsing() {
         assert_eq!(parse_res_key(14, None), Ok(ResKey::Id(14)));
-        assert_eq!(parse_res_key(0x10000, Some("#65535".encode_utf16().collect())), Ok(ResKey::Id(65535)));
+        assert_eq!(
+            parse_res_key(0x10000, Some("#65535".encode_utf16().collect())),
+            Ok(ResKey::Id(65535))
+        );
         assert!(parse_res_key(0x10000, Some("#65536".encode_utf16().collect())).is_err());
         assert!(parse_res_key(0x10000, Some("#".encode_utf16().collect())).is_err());
         assert!(parse_res_key(0x10000, Some("#12a".encode_utf16().collect())).is_err());
@@ -1395,7 +1505,9 @@ mod tests {
 
         let patched = patch_main_dfm(&dfm).unwrap();
         assert!(patched.len() > dfm.len());
-        assert!(patched.windows(b"ManageFilesMenu".len()).any(|w| w == b"ManageFilesMenu"));
+        assert!(patched
+            .windows(b"ManageFilesMenu".len())
+            .any(|w| w == b"ManageFilesMenu"));
         assert!(patched.windows(b"Manage files".len()).any(|w| w == b"Manage files"));
         // Verify ManageFilesMenu appears BEFORE N91 and AFTER RevAutoSaveMenu
         let p_rev = patched.windows(15).position(|w| w == b"RevAutoSaveMenu").unwrap();
@@ -1418,7 +1530,7 @@ mod tests {
         dib.extend_from_slice(&1u16.to_le_bytes()); // planes = 1
         dib.extend_from_slice(&32u16.to_le_bytes()); // bpp = 32
         dib.extend_from_slice(&[0u8; 24]); // rest of BITMAPINFOHEADER
-        // Bottom row (y=1): pixel (0,1) transparent, pixel (1,1) opaque red (BGRA: 0,0,255,255)
+                                           // Bottom row (y=1): pixel (0,1) transparent, pixel (1,1) opaque red (BGRA: 0,0,255,255)
         dib.extend_from_slice(&[0, 0, 0, 0, 0, 0, 255, 255]);
         // Top row (y=0): pixel (0,0) semi-blue (255,0,0,128), pixel (1,0) opaque green (0,255,0,255)
         dib.extend_from_slice(&[255, 0, 0, 128, 0, 255, 0, 255]);
@@ -1523,7 +1635,8 @@ mod tests {
             Err(FLE_ERROR_RESOURCE_TYPE_NOT_FOUND)
         );
         assert_eq!(
-            im.find_leaf(&pe, &ResKey::Id(10), &ResKey::Name("NOPE".encode_utf16().collect())).unwrap(),
+            im.find_leaf(&pe, &ResKey::Id(10), &ResKey::Name("NOPE".encode_utf16().collect()))
+                .unwrap(),
             Err(FLE_ERROR_RESOURCE_NAME_NOT_FOUND)
         );
     }

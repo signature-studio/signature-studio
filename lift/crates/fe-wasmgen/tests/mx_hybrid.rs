@@ -77,8 +77,16 @@ fn rng(s: &mut u64) -> u64 {
 fn host_flags(k: usize, b: &[u8; 32]) -> u32 {
     use std::arch::asm;
     let mut csr: u32 = 0x1f80;
-    let (x1, x2): (__m128, __m128d) = unsafe { (std::mem::transmute::<[u8; 16], __m128>(b[16..32].try_into().unwrap()), std::mem::transmute::<[u8; 16], __m128d>(b[16..32].try_into().unwrap())) };
-    let (i32v, i64v) = (i32::from_le_bytes(b[16..20].try_into().unwrap()), i64::from_le_bytes(b[16..24].try_into().unwrap()));
+    let (x1, x2): (__m128, __m128d) = unsafe {
+        (
+            std::mem::transmute::<[u8; 16], __m128>(b[16..32].try_into().unwrap()),
+            std::mem::transmute::<[u8; 16], __m128d>(b[16..32].try_into().unwrap()),
+        )
+    };
+    let (i32v, i64v) = (
+        i32::from_le_bytes(b[16..20].try_into().unwrap()),
+        i64::from_le_bytes(b[16..24].try_into().unwrap()),
+    );
     unsafe {
         asm!("ldmxcsr [{c}]", c = in(reg) &csr, options(nostack));
         let mut d: __m128 = std::mem::transmute::<[u8; 16], __m128>(b[0..16].try_into().unwrap());
@@ -87,14 +95,38 @@ fn host_flags(k: usize, b: &[u8; 32]) -> u32 {
         match k {
             0 => asm!("cvtsi2ss {d}, {i:e}", d = inout(xmm_reg) d, i = in(reg) i32v, options(nostack)),
             1 => asm!("cvtsi2ss {d}, {i}", d = inout(xmm_reg) d, i = in(reg) i64v, options(nostack)),
-            2 => { asm!("cvtsd2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x2, options(nostack)); let _ = r32; }
-            3 => { asm!("cvtsd2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x2, options(nostack)); let _ = r64; }
-            4 => { asm!("cvtss2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x1, options(nostack)); let _ = r32; }
-            6 => { asm!("cvttsd2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x2, options(nostack)); let _ = r32; }
-            7 => { asm!("cvttsd2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x2, options(nostack)); let _ = r64; }
-            8 => { asm!("cvttss2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x1, options(nostack)); let _ = r32; }
-            9 => { asm!("cvttss2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x1, options(nostack)); let _ = r64; }
-            _ => { asm!("cvtss2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x1, options(nostack)); let _ = r64; }
+            2 => {
+                asm!("cvtsd2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x2, options(nostack));
+                let _ = r32;
+            }
+            3 => {
+                asm!("cvtsd2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x2, options(nostack));
+                let _ = r64;
+            }
+            4 => {
+                asm!("cvtss2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x1, options(nostack));
+                let _ = r32;
+            }
+            6 => {
+                asm!("cvttsd2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x2, options(nostack));
+                let _ = r32;
+            }
+            7 => {
+                asm!("cvttsd2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x2, options(nostack));
+                let _ = r64;
+            }
+            8 => {
+                asm!("cvttss2si {r:e}, {x}", r = out(reg) r32, x = in(xmm_reg) x1, options(nostack));
+                let _ = r32;
+            }
+            9 => {
+                asm!("cvttss2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x1, options(nostack));
+                let _ = r64;
+            }
+            _ => {
+                asm!("cvtss2si {r}, {x}", r = out(reg) r64, x = in(xmm_reg) x1, options(nostack));
+                let _ = r64;
+            }
         }
         let _ = d;
         asm!("stmxcsr [{c}]", c = in(reg) &mut csr, options(nostack));
@@ -113,7 +145,9 @@ struct Case {
 
 fn cases() -> Vec<Case> {
     unsafe {
-        let xmm = |b: &[u8; 32], o: usize| -> __m128i { std::mem::transmute::<[u8; 16], __m128i>(b[o..o + 16].try_into().unwrap()) };
+        let xmm = |b: &[u8; 32], o: usize| -> __m128i {
+            std::mem::transmute::<[u8; 16], __m128i>(b[o..o + 16].try_into().unwrap())
+        };
         let _ = xmm;
     }
     fn x(b: &[u8; 32], o: usize) -> __m128 {
@@ -131,28 +165,145 @@ fn cases() -> Vec<Case> {
         o
     }
     vec![
-        Case { name: "cvtsi2ss r32", insn: vec![0xf3, 0x0f, 0x2a, 0xc0], gp_in: true, xmm_out: true, want: |b| unsafe { out_x(_mm_cvtsi32_ss(x(b, 0), i32::from_le_bytes(b[16..20].try_into().unwrap()))) } },
-        Case { name: "cvtsi2ss r64", insn: vec![0xf3, 0x48, 0x0f, 0x2a, 0xc0], gp_in: true, xmm_out: true, want: |b| unsafe { out_x(_mm_cvtsi64_ss(x(b, 0), i64::from_le_bytes(b[16..24].try_into().unwrap()))) } },
-        Case { name: "cvtsd2si r32", insn: vec![0xf2, 0x0f, 0x2d, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvtsd_si32(xd(b, 16)) as u32 as u64) } },
-        Case { name: "cvtsd2si r64", insn: vec![0xf2, 0x48, 0x0f, 0x2d, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvtsd_si64(xd(b, 16)) as u64) } },
-        Case { name: "cvtss2si r32", insn: vec![0xf3, 0x0f, 0x2d, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvtss_si32(x(b, 16)) as u32 as u64) } },
-        Case { name: "cvtss2si r64", insn: vec![0xf3, 0x48, 0x0f, 0x2d, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvtss_si64(x(b, 16)) as u64) } },
-        Case { name: "cvttsd2si r32", insn: vec![0xf2, 0x0f, 0x2c, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvttsd_si32(xd(b, 16)) as u32 as u64) } },
-        Case { name: "cvttsd2si r64", insn: vec![0xf2, 0x48, 0x0f, 0x2c, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvttsd_si64(xd(b, 16)) as u64) } },
-        Case { name: "cvttss2si r32", insn: vec![0xf3, 0x0f, 0x2c, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvttss_si32(x(b, 16)) as u32 as u64) } },
-        Case { name: "cvttss2si r64", insn: vec![0xf3, 0x48, 0x0f, 0x2c, 0xc1], gp_in: false, xmm_out: false, want: |b| unsafe { out_i(_mm_cvttss_si64(x(b, 16)) as u64) } },
+        Case {
+            name: "cvtsi2ss r32",
+            insn: vec![0xf3, 0x0f, 0x2a, 0xc0],
+            gp_in: true,
+            xmm_out: true,
+            want: |b| unsafe {
+                out_x(_mm_cvtsi32_ss(
+                    x(b, 0),
+                    i32::from_le_bytes(b[16..20].try_into().unwrap()),
+                ))
+            },
+        },
+        Case {
+            name: "cvtsi2ss r64",
+            insn: vec![0xf3, 0x48, 0x0f, 0x2a, 0xc0],
+            gp_in: true,
+            xmm_out: true,
+            want: |b| unsafe {
+                out_x(_mm_cvtsi64_ss(
+                    x(b, 0),
+                    i64::from_le_bytes(b[16..24].try_into().unwrap()),
+                ))
+            },
+        },
+        Case {
+            name: "cvtsd2si r32",
+            insn: vec![0xf2, 0x0f, 0x2d, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvtsd_si32(xd(b, 16)) as u32 as u64) },
+        },
+        Case {
+            name: "cvtsd2si r64",
+            insn: vec![0xf2, 0x48, 0x0f, 0x2d, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvtsd_si64(xd(b, 16)) as u64) },
+        },
+        Case {
+            name: "cvtss2si r32",
+            insn: vec![0xf3, 0x0f, 0x2d, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvtss_si32(x(b, 16)) as u32 as u64) },
+        },
+        Case {
+            name: "cvtss2si r64",
+            insn: vec![0xf3, 0x48, 0x0f, 0x2d, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvtss_si64(x(b, 16)) as u64) },
+        },
+        Case {
+            name: "cvttsd2si r32",
+            insn: vec![0xf2, 0x0f, 0x2c, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvttsd_si32(xd(b, 16)) as u32 as u64) },
+        },
+        Case {
+            name: "cvttsd2si r64",
+            insn: vec![0xf2, 0x48, 0x0f, 0x2c, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvttsd_si64(xd(b, 16)) as u64) },
+        },
+        Case {
+            name: "cvttss2si r32",
+            insn: vec![0xf3, 0x0f, 0x2c, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvttss_si32(x(b, 16)) as u32 as u64) },
+        },
+        Case {
+            name: "cvttss2si r64",
+            insn: vec![0xf3, 0x48, 0x0f, 0x2c, 0xc1],
+            gp_in: false,
+            xmm_out: false,
+            want: |b| unsafe { out_i(_mm_cvttss_si64(x(b, 16)) as u64) },
+        },
     ]
 }
 
 fn inputs(n: usize) -> Vec<[u8; 32]> {
     let f64s: [u64; 30] = [
-        0, 1 << 63, 0x3ff0000000000000, 0xbff0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000001, 0x7ff0000000000001, 1, 0x000fffffffffffff, 0x8000000000000001,
-        0x41dfffffffc00000, 0x41e0000000000000, 0xc1e0000000000000, 0xc1e0000000200000, 0x4330000000000000, 0x43e0000000000000, 0xc3e0000000000000, 0x3fe0000000000000, 0x7fefffffffffffff, 0x0010000000000000,
-        0x4004000000000000, 0x400c000000000000, 0xbfe0000000000000, 0x3ff8000000000000, 0x41cfffffffc00000, 0x4320000000000000, 0xc320000000000000, 0x432fffffffffffff,
+        0,
+        1 << 63,
+        0x3ff0000000000000,
+        0xbff0000000000000,
+        0x7ff0000000000000,
+        0xfff0000000000000,
+        0x7ff8000000000000,
+        0xfff8000000000001,
+        0x7ff0000000000001,
+        1,
+        0x000fffffffffffff,
+        0x8000000000000001,
+        0x41dfffffffc00000,
+        0x41e0000000000000,
+        0xc1e0000000000000,
+        0xc1e0000000200000,
+        0x4330000000000000,
+        0x43e0000000000000,
+        0xc3e0000000000000,
+        0x3fe0000000000000,
+        0x7fefffffffffffff,
+        0x0010000000000000,
+        0x4004000000000000,
+        0x400c000000000000,
+        0xbfe0000000000000,
+        0x3ff8000000000000,
+        0x41cfffffffc00000,
+        0x4320000000000000,
+        0xc320000000000000,
+        0x432fffffffffffff,
     ];
     let ints: [u64; 22] = [
-        0, 1, u64::MAX, 0x7fffffff, 0x80000000, 0xffffffff80000000, 0x1000000, 0x1000001, 0xffffffffff000000, 0xfffffffffeffffff, 0x1fffffe, 0x1ffffff, 0x2000001, 0x7fffffffffffffff, 0x8000000000000000,
-        0x20000000000001, 0x1fffffffffffff, 0xffe0000000000001, 0x4000008000000000, 0x4000004000000001, 0x8000008000000001, 12345678,
+        0,
+        1,
+        u64::MAX,
+        0x7fffffff,
+        0x80000000,
+        0xffffffff80000000,
+        0x1000000,
+        0x1000001,
+        0xffffffffff000000,
+        0xfffffffffeffffff,
+        0x1fffffe,
+        0x1ffffff,
+        0x2000001,
+        0x7fffffffffffffff,
+        0x8000000000000000,
+        0x20000000000001,
+        0x1fffffffffffff,
+        0xffe0000000000001,
+        0x4000008000000000,
+        0x4000004000000001,
+        0x8000008000000001,
+        12345678,
     ];
     let mut s = 0x9e3779b97f4a7c15u64;
     let mut v = Vec::new();
@@ -296,17 +447,36 @@ fn hybrid_window_and_c_call_match_the_host_cpu() {
         let w = dir.join("t.wasm");
         std::fs::write(&w, &comp.wasm).unwrap();
         if have("wasm-validate") {
-            let o = Command::new("wasm-validate").arg("--enable-all").arg(&w).output().unwrap();
+            let o = Command::new("wasm-validate")
+                .arg("--enable-all")
+                .arg(&w)
+                .output()
+                .unwrap();
             if !o.status.success() {
-                failures.push(format!("{}: wasm-validate: {}", c.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+                failures.push(format!(
+                    "{}: wasm-validate: {}",
+                    c.name,
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                ));
                 continue;
             }
         }
         for (label, mx) in [("window (PE set)", "1fa0"), ("no window (PE clear)", "1f80")] {
             let outp = dir.join("out.bin");
-            let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).arg(mx).output().unwrap();
+            let o = Command::new("node")
+                .arg(&js)
+                .arg(&w)
+                .arg(&inp)
+                .arg(&outp)
+                .arg(mx)
+                .output()
+                .unwrap();
             if !o.status.success() {
-                failures.push(format!("{} / {label}: node: {}", c.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+                failures.push(format!(
+                    "{} / {label}: node: {}",
+                    c.name,
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                ));
                 continue;
             }
             let slow = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -315,7 +485,16 @@ fn hybrid_window_and_c_call_match_the_host_cpu() {
             for (k, b) in ins.iter().enumerate() {
                 let want = (c.want)(b);
                 let g: [u8; 16] = got[16 * k..16 * k + 16].try_into().unwrap();
-                let eq = if c.xmm_out { (0..4).all(|l| { let (p, q) = (&g[4 * l..4 * l + 4], &want[4 * l..4 * l + 4]); p == q || (f32::from_le_bytes(p.try_into().unwrap()).is_nan() && f32::from_le_bytes(q.try_into().unwrap()).is_nan()) }) } else { g[..8] == want[..8] };
+                let eq = if c.xmm_out {
+                    (0..4).all(|l| {
+                        let (p, q) = (&g[4 * l..4 * l + 4], &want[4 * l..4 * l + 4]);
+                        p == q
+                            || (f32::from_le_bytes(p.try_into().unwrap()).is_nan()
+                                && f32::from_le_bytes(q.try_into().unwrap()).is_nan())
+                    })
+                } else {
+                    g[..8] == want[..8]
+                };
                 if !eq {
                     bad += 1;
                     if first.is_empty() {
@@ -331,7 +510,9 @@ fn hybrid_window_and_c_call_match_the_host_cpu() {
                 let fl = host_flags(idx, b);
                 let fast = sl[k] == 0;
                 let guarded = idx >= 2;
-                let viol = (fast && (fl & 0x3) != 0) || (fast && !guarded && (fl & 0x20) != 0) || (fast && guarded && mx == "1f80");
+                let viol = (fast && (fl & 0x3) != 0)
+                    || (fast && !guarded && (fl & 0x20) != 0)
+                    || (fast && guarded && mx == "1f80");
                 if viol {
                     fbad += 1;
                     if ffirst.is_empty() {
@@ -343,9 +524,20 @@ fn hybrid_window_and_c_call_match_the_host_cpu() {
                 failures.push(format!("{} / {label}: {fbad} inputs took the fast path although the host raises IE/DE/PE or the guard is off; first: {ffirst}", c.name));
             }
             cmps += ins.len();
-            eprintln!("mx_hybrid: {:14} {:22} {} C-path calls of {} inputs, {} differ", c.name, label, slow, ins.len(), bad);
+            eprintln!(
+                "mx_hybrid: {:14} {:22} {} C-path calls of {} inputs, {} differ",
+                c.name,
+                label,
+                slow,
+                ins.len(),
+                bad
+            );
             if bad > 0 {
-                failures.push(format!("{} / {label}: {bad} of {} inputs differ; first: {first}", c.name, ins.len()));
+                failures.push(format!(
+                    "{} / {label}: {bad} of {} inputs differ; first: {first}",
+                    c.name,
+                    ins.len()
+                ));
             }
         }
     }

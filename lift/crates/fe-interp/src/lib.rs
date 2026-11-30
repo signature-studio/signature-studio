@@ -26,22 +26,22 @@ pub const RDI: usize = 7;
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct FleCtx {
-    pub r: [u64; 16],              // +0x000 (128 B)
-    _pad0: [u8; 0x80],             // +0x080 (128 B)
-    pub fl: [u8; 6],               // +0x100 (6 B): [cf, pf, af, zf, sf, of]
-    _pad1: [u8; 0xfa],             // +0x106 (250 B)
-    pub x: [[u64; 2]; 16],         // +0x200 (256 B)
-    pub hyb_buf: [[u64; 2]; 4],    // +0x300 (64 B)
-    pub mxcsr: u32,                // +0x340 (4 B)
-    _pad2: u32,                    // +0x344 (4 B)
-    pub progress_count: u64,       // +0x348 (8 B)
-    pub progress_limit: u64,       // +0x350 (8 B)
-    pub landing_top: u32,          // +0x358 (4 B)
-    _pad3: u32,                    // +0x35c (4 B)
-    pub teb_cur: u32,              // +0x360 (4 B)
-    pub tls_cur: u32,              // +0x364 (4 B)
-    pub cur_tid: u32,              // +0x368 (4 B)
-    _pad4: [u8; 0x94],             // +0x36c (148 B)
+    pub r: [u64; 16],           // +0x000 (128 B)
+    _pad0: [u8; 0x80],          // +0x080 (128 B)
+    pub fl: [u8; 6],            // +0x100 (6 B): [cf, pf, af, zf, sf, of]
+    _pad1: [u8; 0xfa],          // +0x106 (250 B)
+    pub x: [[u64; 2]; 16],      // +0x200 (256 B)
+    pub hyb_buf: [[u64; 2]; 4], // +0x300 (64 B)
+    pub mxcsr: u32,             // +0x340 (4 B)
+    _pad2: u32,                 // +0x344 (4 B)
+    pub progress_count: u64,    // +0x348 (8 B)
+    pub progress_limit: u64,    // +0x350 (8 B)
+    pub landing_top: u32,       // +0x358 (4 B)
+    _pad3: u32,                 // +0x35c (4 B)
+    pub teb_cur: u32,           // +0x360 (4 B)
+    pub tls_cur: u32,           // +0x364 (4 B)
+    pub cur_tid: u32,           // +0x368 (4 B)
+    _pad4: [u8; 0x94],          // +0x36c (148 B)
 }
 
 impl Default for FleCtx {
@@ -91,14 +91,7 @@ pub trait Host {
     fn atomic_cas(&mut self, va: u64, size: u32, expected: u64, desired: u64) -> u64;
     fn atomic_xchg(&mut self, va: u64, size: u32, val: u64) -> u64;
     fn atomic_xadd(&mut self, va: u64, size: u32, val: u64) -> u64;
-    fn atomic_cmpxchg16b(
-        &mut self,
-        va: u64,
-        rax: &mut u64,
-        rdx: &mut u64,
-        rbx: u64,
-        rcx: u64,
-    ) -> bool;
+    fn atomic_cmpxchg16b(&mut self, va: u64, rax: &mut u64, rdx: &mut u64, rbx: u64, rcx: u64) -> bool;
     fn fence(&mut self);
     fn dispatch(&mut self, ctx: &mut FleCtx, va: u64);
     fn gs_ld8(&mut self, ctx: &mut FleCtx, off: u64) -> u64;
@@ -158,11 +151,10 @@ pub fn exec<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H) -> i32 {
             }
             Mnemonic::Call => {
                 let target = match insn.op_kind(0) {
-                    OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16 => {
-                        insn.near_branch_target()
+                    OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16 => insn.near_branch_target(),
+                    OpKind::Register => {
+                        read_gpr(ctx, insn.op_register(0)).unwrap_or_else(|| host.trap(rip, "bad call reg"))
                     }
-                    OpKind::Register => read_gpr(ctx, insn.op_register(0))
-                        .unwrap_or_else(|| host.trap(rip, "bad call reg")),
                     OpKind::Memory => read_mem(ctx, host, &insn, 8),
                     _ => host.trap(rip, "bad call operand"),
                 };
@@ -192,9 +184,9 @@ pub fn exec<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H) -> i32 {
                         host.dispatch(ctx, target);
                         return 0;
                     }
-                    if insn.op_kind(0) == OpKind::Memory && insn.memory_index() != Register::None {
-                        rip = target;
-                    } else if insn.op_kind(0) == OpKind::Register && ctx.r[RSP] < entry_sp {
+                    if (insn.op_kind(0) == OpKind::Memory && insn.memory_index() != Register::None)
+                        || (insn.op_kind(0) == OpKind::Register && ctx.r[RSP] < entry_sp)
+                    {
                         rip = target;
                     } else {
                         host.dispatch(ctx, target);
@@ -207,12 +199,8 @@ pub fn exec<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H) -> i32 {
                 let take = ctx.r[RCX] != 0
                     && match m {
                         Mnemonic::Loop => true,
-                        Mnemonic::Loope => {
-                            rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(rip, "undef ZF")) != 0
-                        }
-                        Mnemonic::Loopne => {
-                            rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(rip, "undef ZF")) == 0
-                        }
+                        Mnemonic::Loope => rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(rip, "undef ZF")) != 0,
+                        Mnemonic::Loopne => rd_flag(&ctx.fl, ZF).unwrap_or_else(|| host.trap(rip, "undef ZF")) == 0,
                         _ => unreachable!(),
                     };
                 rip = if take { insn.near_branch_target() } else { next_rip };
@@ -227,8 +215,7 @@ pub fn exec<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H) -> i32 {
             }
             _ => {
                 if let Some(cc) = jcc_cc(m) {
-                    let cond = eval_cc(&ctx.fl, cc)
-                        .unwrap_or_else(|| host.trap(rip, "undef flag in jcc"));
+                    let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(rip, "undef flag in jcc"));
                     rip = if cond { insn.near_branch_target() } else { next_rip };
                 } else if alu::exec_alu(ctx, host, &insn, rip, &mut df, &mut tsc)
                     || sse::exec_sse(ctx, &mut mm, host, &insn)
@@ -384,16 +371,36 @@ impl Host for LinearHost {
         if (p & ((size as usize) - 1)) == 0 {
             unsafe {
                 match size {
-                    1 => match (*(p as *const AtomicU8)).compare_exchange(expected as u8, desired as u8, Ordering::SeqCst, Ordering::SeqCst) {
+                    1 => match (*(p as *const AtomicU8)).compare_exchange(
+                        expected as u8,
+                        desired as u8,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
                         Ok(v) | Err(v) => v as u64,
                     },
-                    2 => match (*(p as *const AtomicU16)).compare_exchange(expected as u16, desired as u16, Ordering::SeqCst, Ordering::SeqCst) {
+                    2 => match (*(p as *const AtomicU16)).compare_exchange(
+                        expected as u16,
+                        desired as u16,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
                         Ok(v) | Err(v) => v as u64,
                     },
-                    4 => match (*(p as *const AtomicU32)).compare_exchange(expected as u32, desired as u32, Ordering::SeqCst, Ordering::SeqCst) {
+                    4 => match (*(p as *const AtomicU32)).compare_exchange(
+                        expected as u32,
+                        desired as u32,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
                         Ok(v) | Err(v) => v as u64,
                     },
-                    _ => match (*(p as *const AtomicU64)).compare_exchange(expected, desired, Ordering::SeqCst, Ordering::SeqCst) {
+                    _ => match (*(p as *const AtomicU64)).compare_exchange(
+                        expected,
+                        desired,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
                         Ok(v) | Err(v) => v,
                     },
                 }
@@ -450,14 +457,7 @@ impl Host for LinearHost {
         }
     }
 
-    fn atomic_cmpxchg16b(
-        &mut self,
-        va: u64,
-        rax: &mut u64,
-        rdx: &mut u64,
-        rbx: u64,
-        rcx: u64,
-    ) -> bool {
+    fn atomic_cmpxchg16b(&mut self, va: u64, rax: &mut u64, rdx: &mut u64, rbx: u64, rcx: u64) -> bool {
         let _ = self.check_addr(va);
         let _ = self.check_addr(va.wrapping_add(8));
         rmw_lock();

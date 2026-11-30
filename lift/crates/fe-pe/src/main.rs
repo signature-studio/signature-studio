@@ -17,7 +17,11 @@ fn rebase_cmd(path: &str, newbase: &str, out: &str) -> Result<(), String> {
     let (bytes, r) = fe_pe::rebase::rebase(&data, new_base).map_err(|e| format!("{path}: {e}"))?;
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|e| format!("{out}: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out)
+            .map_err(|e| format!("{out}: {e}"))?;
         f.write_all(&bytes).map_err(|e| format!("{out}: {e}"))?;
     }
     println!("old_base            {:#x}", r.old_base);
@@ -34,7 +38,7 @@ fn rebase_cmd(path: &str, newbase: &str, out: &str) -> Result<(), String> {
 /// `pe-init-table`: the A4 unit table (docs/investigations/a4-survey-tool.md). Summary on stdout; with OUT.tsv the
 /// full list is written there (a new file; an existing one is an error).
 fn init_table(pe: &Pe, out: Option<&str>) -> Result<(), String> {
-    use fe_pe::inittable::{UnitKind, INIT_COUNT_VA, INIT_CONTEXT_VA};
+    use fe_pe::inittable::{UnitKind, INIT_CONTEXT_VA, INIT_COUNT_VA};
     let reference = pe.entry_header_reference();
     let header_va = reference.map(|r| r.1).unwrap_or(fe_pe::inittable::INIT_TABLE_HEADER_VA);
     let t = pe.init_table(header_va).map_err(|e| format!("init table: {e}"))?;
@@ -46,13 +50,21 @@ fn init_table(pe: &Pe, out: Option<&str>) -> Result<(), String> {
     println!("header              {:#x}", t.header_va);
     println!("unit_count          {}", t.unit_count);
     println!("units_ptr           {:#x}", t.units_va);
-    println!("runnable            {} (distinct proc {})", t.count(UnitKind::Runnable), t.distinct_procs(UnitKind::Runnable));
+    println!(
+        "runnable            {} (distinct proc {})",
+        t.count(UnitKind::Runnable),
+        t.distinct_procs(UnitKind::Runnable)
+    );
     println!("empty               {}", t.count(UnitKind::Empty));
     println!("noproc              {}", t.count(UnitKind::NoProc));
     println!("unreadable          {}", t.count(UnitKind::Unreadable));
     if let Some(p) = out {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p).map_err(|e| format!("{p}: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+            .map_err(|e| format!("{p}: {e}"))?;
         f.write_all(t.to_tsv().as_bytes()).map_err(|e| format!("{p}: {e}"))?;
         println!("tsv                 {p}");
     }
@@ -83,7 +95,11 @@ fn run(cmd: &str, path: &str, out: Option<&str>) -> Result<(), String> {
             for s in &pe.sections {
                 println!(
                     "  {:<8} va {:#010x} vsize {:#010x} raw {:#010x} rawsize {:#010x} flags {:#010x}",
-                    s.name, s.virtual_address, s.virtual_size, s.pointer_to_raw_data, s.size_of_raw_data,
+                    s.name,
+                    s.virtual_address,
+                    s.virtual_size,
+                    s.pointer_to_raw_data,
+                    s.size_of_raw_data,
                     s.characteristics
                 );
             }
@@ -100,7 +116,12 @@ fn run(cmd: &str, path: &str, out: Option<&str>) -> Result<(), String> {
             println!("import_names     {names}");
             println!("import_ordinals  {ords}");
             for i in &imports {
-                println!("  {} ({} entries, first IAT RVA {:#x})", i.dll, i.entries.len(), i.first_thunk);
+                println!(
+                    "  {} ({} entries, first IAT RVA {:#x})",
+                    i.dll,
+                    i.entries.len(),
+                    i.first_thunk
+                );
             }
         }
         "pe-exports" => {
@@ -154,7 +175,11 @@ fn main() -> ExitCode {
     let ok = if init {
         args.len() == 3 || args.len() == 4
     } else {
-        args.len() == 3 && matches!(args[1].as_str(), "pe-info" | "pe-exports" | "pe-pdata-seeds" | "pe-pdata-info")
+        args.len() == 3
+            && matches!(
+                args[1].as_str(),
+                "pe-info" | "pe-exports" | "pe-pdata-seeds" | "pe-pdata-info"
+            )
     };
     if !ok {
         return usage();

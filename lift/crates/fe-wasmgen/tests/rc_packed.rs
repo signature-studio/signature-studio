@@ -69,7 +69,12 @@ fn lane64(r: &mut Rng, lo: i64, hi: i64, center: i64) -> u64 {
         _ => center - 30 + r.below(61) as i64,
     };
     let z = r.below(14) == 0;
-    ((r.next() & 1) << 63) | (if z { 0 } else { (e.clamp(0, 2047) as u64) << 52 | mant(r, 52) } & 0x7fff_ffff_ffff_ffff)
+    ((r.next() & 1) << 63)
+        | (if z {
+            0
+        } else {
+            (e.clamp(0, 2047) as u64) << 52 | mant(r, 52)
+        } & 0x7fff_ffff_ffff_ffff)
 }
 fn lane32(r: &mut Rng, lo: i64, hi: i64, center: i64) -> u32 {
     let e = match r.below(40) {
@@ -81,7 +86,12 @@ fn lane32(r: &mut Rng, lo: i64, hi: i64, center: i64) -> u32 {
         _ => center - 12 + r.below(25) as i64,
     };
     let z = r.below(14) == 0;
-    (((r.next() & 1) as u32) << 31) | (if z { 0 } else { (e.clamp(0, 255) as u32) << 23 | mant(r, 23) as u32 } & 0x7fff_ffff)
+    (((r.next() & 1) as u32) << 31)
+        | (if z {
+            0
+        } else {
+            (e.clamp(0, 255) as u32) << 23 | mant(r, 23) as u32
+        } & 0x7fff_ffff)
 }
 
 fn in64(x: u64, lo: u64, hi: u64) -> bool {
@@ -99,7 +109,10 @@ fn packed_helpers_match_the_host_cpu() {
         eprintln!("node is missing: skipped");
         return;
     }
-    let n: usize = std::env::var("FLE_RC_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(300_000);
+    let n: usize = std::env::var("FLE_RC_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300_000);
     let mut m = Module::default();
     m.import_memory("env", "mem", 1, None);
     let h = add_rc_packed(&mut m);
@@ -117,7 +130,16 @@ fn packed_helpers_match_the_host_cpu() {
         c.raw(&[0x21, 4]); // local.set 4 (ok)
         c.v128_store(0);
         c.local_get(4);
-        let idx = m.add_func(FuncType { params: vec![Ty::I32; 4], results: vec![Ty::I32] }, Body { locals: vec![(1, Ty::I32)], code: c });
+        let idx = m.add_func(
+            FuncType {
+                params: vec![Ty::I32; 4],
+                results: vec![Ty::I32],
+            },
+            Body {
+                locals: vec![(1, Ty::I32)],
+                code: c,
+            },
+        );
         m.exports.push((format!("w{k}"), 0, idx));
     }
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rc_packed");
@@ -137,8 +159,13 @@ fn packed_helpers_match_the_host_cpu() {
                 2 => (513, 1533, true),
                 _ => (623, 1423, true),
             };
-            let center = if w64 { 1023 } else { 127 } + [0, 0, -300, 300, -20, 20][r.below(6) as usize] * if w64 { 1 } else { 0 };
-            let center = if w64 { center } else { center + [0, 0, -40, 40, -10, 10][r.below(6) as usize] };
+            let center = if w64 { 1023 } else { 127 }
+                + [0, 0, -300, 300, -20, 20][r.below(6) as usize] * if w64 { 1 } else { 0 };
+            let center = if w64 {
+                center
+            } else {
+                center + [0, 0, -40, 40, -10, 10][r.below(6) as usize]
+            };
             let nl = if w64 { 2 } else { 4 };
             let mut ok = true;
             for l in 0..nl {
@@ -163,7 +190,13 @@ fn packed_helpers_match_the_host_cpu() {
                 }
             }
             let op = match kind {
-                0 | 2 => if sub { 1 } else { 0 },
+                0 | 2 => {
+                    if sub {
+                        1
+                    } else {
+                        0
+                    }
+                }
                 _ => 2,
             };
             let exp = host(op, w64, a, b, mx);
@@ -171,7 +204,11 @@ fn packed_helpers_match_the_host_cpu() {
             let mut bp = b;
             if sub {
                 for l in 0..nl {
-                    if w64 { bp[8 * l + 7] ^= 0x80 } else { bp[4 * l + 3] ^= 0x80 }
+                    if w64 {
+                        bp[8 * l + 7] ^= 0x80
+                    } else {
+                        bp[4 * l + 3] ^= 0x80
+                    }
                 }
             }
             buf.extend_from_slice(&kind.to_le_bytes());
@@ -214,9 +251,17 @@ let bad = 0;
 for (let k = 0; k < 4; k++) { const s = stat[k]; console.log('RCPACKED', names[k], 'cases', s.cases, 'ok', s.ok, 'rc1', s.byrc[1], 'rc2', s.byrc[2], 'rc3', s.byrc[3], 'mismatches', s.mism, 'window_disagreements', s.okbad); bad += s.mism + s.okbad; }
 process.exit(bad ? 1 : 0);
 "#;
-    std::fs::File::create(dir.join("run.js")).unwrap().write_all(js.as_bytes()).unwrap();
+    std::fs::File::create(dir.join("run.js"))
+        .unwrap()
+        .write_all(js.as_bytes())
+        .unwrap();
     let out = Command::new("node").arg(dir.join("run.js")).arg(&dir).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     eprintln!("{}", text);
-    assert!(out.status.success(), "node: {} {}", text, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "node: {} {}",
+        text,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

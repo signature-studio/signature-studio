@@ -8,7 +8,11 @@ pub const FLE_UNDEF: u8 = 0xff;
 
 #[inline]
 pub fn mask(w: u32) -> u64 {
-    if w >= 64 { u64::MAX } else { (1u64 << w) - 1 }
+    if w >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << w) - 1
+    }
 }
 
 #[inline]
@@ -43,7 +47,11 @@ pub fn set_undef_all(fl: &mut [u8; 6]) {
 #[inline]
 pub fn rd_flag(fl: &[u8; 6], idx: usize) -> Option<u8> {
     let v = fl[idx];
-    if v == FLE_UNDEF { None } else { Some(v & 1) }
+    if v == FLE_UNDEF {
+        None
+    } else {
+        Some(v & 1)
+    }
 }
 
 pub fn eval_cc(fl: &[u8; 6], cc: u8) -> Option<bool> {
@@ -196,7 +204,11 @@ pub fn op_rol(fl: &mut [u8; 6], w: u32, a: u64, raw_cnt: u64) -> u64 {
         return a;
     }
     let eff = c & (w - 1);
-    let r = if eff == 0 { a } else { ((a << eff) | (a >> (w - eff))) & m };
+    let r = if eff == 0 {
+        a
+    } else {
+        ((a << eff) | (a >> (w - eff))) & m
+    };
     let cf = (r & 1) as u8;
     fl[CF] = cf;
     fl[OF] = if c == 1 { sign_bit(w, r) ^ cf } else { FLE_UNDEF };
@@ -211,10 +223,18 @@ pub fn op_ror(fl: &mut [u8; 6], w: u32, a: u64, raw_cnt: u64) -> u64 {
         return a;
     }
     let eff = c & (w - 1);
-    let r = if eff == 0 { a } else { ((a >> eff) | (a << (w - eff))) & m };
+    let r = if eff == 0 {
+        a
+    } else {
+        ((a >> eff) | (a << (w - eff))) & m
+    };
     let cf = sign_bit(w, r);
     fl[CF] = cf;
-    fl[OF] = if c == 1 { cf ^ (((r >> (w - 2)) & 1) as u8) } else { FLE_UNDEF };
+    fl[OF] = if c == 1 {
+        cf ^ (((r >> (w - 2)) & 1) as u8)
+    } else {
+        FLE_UNDEF
+    };
     r
 }
 
@@ -286,7 +306,11 @@ pub fn op_shld(fl: &mut [u8; 6], w: u32, dst: u64, src: u64, raw_cnt: u64) -> u6
     }
     let (r, cf) = if c <= w {
         let cf = ((dst >> (w - c)) & 1) as u8;
-        let r = if c == w { src } else { ((dst << c) | (src >> (w - c))) & m };
+        let r = if c == w {
+            src
+        } else {
+            ((dst << c) | (src >> (w - c))) & m
+        };
         (r, cf)
     } else {
         // w == 16 and 16 < c <= 31: shift src further left
@@ -295,7 +319,11 @@ pub fn op_shld(fl: &mut [u8; 6], w: u32, dst: u64, src: u64, raw_cnt: u64) -> u6
         ((src << s) & m, cf)
     };
     fl[CF] = cf;
-    fl[OF] = if c == 1 { sign_bit(w, dst) ^ sign_bit(w, r) } else { FLE_UNDEF };
+    fl[OF] = if c == 1 {
+        sign_bit(w, dst) ^ sign_bit(w, r)
+    } else {
+        FLE_UNDEF
+    };
     fl[AF] = FLE_UNDEF;
     set_szp(fl, w, r);
     r
@@ -311,7 +339,11 @@ pub fn op_shrd(fl: &mut [u8; 6], w: u32, dst: u64, src: u64, raw_cnt: u64) -> u6
     }
     let (r, cf) = if c <= w {
         let cf = ((dst >> (c - 1)) & 1) as u8;
-        let r = if c == w { src } else { ((dst >> c) | (src << (w - c))) & m };
+        let r = if c == w {
+            src
+        } else {
+            ((dst >> c) | (src << (w - c))) & m
+        };
         (r, cf)
     } else {
         let s = c - w;
@@ -319,7 +351,11 @@ pub fn op_shrd(fl: &mut [u8; 6], w: u32, dst: u64, src: u64, raw_cnt: u64) -> u6
         (src >> s, cf)
     };
     fl[CF] = cf;
-    fl[OF] = if c == 1 { sign_bit(w, dst) ^ sign_bit(w, r) } else { FLE_UNDEF };
+    fl[OF] = if c == 1 {
+        sign_bit(w, dst) ^ sign_bit(w, r)
+    } else {
+        FLE_UNDEF
+    };
     fl[AF] = FLE_UNDEF;
     set_szp(fl, w, r);
     r

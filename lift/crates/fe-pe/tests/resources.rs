@@ -144,7 +144,10 @@ fn three_level_tree_is_walked_in_directory_order() {
     assert_eq!(leaves[0].type_id, ResourceId::Name("TEXTX".into()));
     assert_eq!(leaves[0].name, ResourceId::Id(5));
     assert_eq!(leaves[0].language, ResourceId::Id(0x409));
-    assert_eq!((leaves[0].size, leaves[0].codepage, leaves[0].data_rva), (6, 1252, RSRC_RVA + 0x300));
+    assert_eq!(
+        (leaves[0].size, leaves[0].codepage, leaves[0].data_rva),
+        (6, 1252, RSRC_RVA + 0x300)
+    );
     assert_eq!(leaves[0].entry_rva, RSRC_RVA + 0x1a0);
     assert_eq!(pe.resource_data(&leaves[0]).unwrap(), b"\x01\x02\x03\x04\x05\x06");
     let tail: Vec<_> = leaves[1..]
@@ -168,11 +171,31 @@ fn strings_follow_the_block_number_rule() {
     let got = pe.strings().unwrap();
     // Block N holds IDs (N - 1) * 16 ..= (N - 1) * 16 + 15; unused slots (zero length) are not returned.
     let want = vec![
-        StringEntry { id: 1, language: 0x409, text: u16s("Hello") },
-        StringEntry { id: 15, language: 0x409, text: vec![b'x' as u16, 0, b'y' as u16] },
-        StringEntry { id: 16, language: 0x409, text: u16s("A") },
-        StringEntry { id: 16, language: 0x804, text: u16s("\u{3042}\u{1F600}") },
-        StringEntry { id: 19, language: 0x804, text: u16s("zz") },
+        StringEntry {
+            id: 1,
+            language: 0x409,
+            text: u16s("Hello"),
+        },
+        StringEntry {
+            id: 15,
+            language: 0x409,
+            text: vec![b'x' as u16, 0, b'y' as u16],
+        },
+        StringEntry {
+            id: 16,
+            language: 0x409,
+            text: u16s("A"),
+        },
+        StringEntry {
+            id: 16,
+            language: 0x804,
+            text: u16s("\u{3042}\u{1F600}"),
+        },
+        StringEntry {
+            id: 19,
+            language: 0x804,
+            text: u16s("zz"),
+        },
     ];
     assert_eq!(got, want);
     // The surrogate pair of U+1F600 is two UTF-16 units: counted as 2 in the length word.
@@ -192,14 +215,24 @@ fn string_block_edges() {
     // A length that runs past the end of the block.
     let mut b = vec![0u8; 42];
     b[0] = 5;
-    assert_eq!(parse_string_block(1, &b).unwrap().len(), 1, "5 units + 15 length words fit into 42 bytes");
+    assert_eq!(
+        parse_string_block(1, &b).unwrap().len(),
+        1,
+        "5 units + 15 length words fit into 42 bytes"
+    );
     let mut b = vec![0u8; 32];
     b[0] = 5;
-    assert!(matches!(parse_string_block(1, &b), Err(PeError::Malformed(_))), "5 units leave no room for 15 length words");
+    assert!(
+        matches!(parse_string_block(1, &b), Err(PeError::Malformed(_))),
+        "5 units leave no room for 15 length words"
+    );
     b[0] = 40;
     assert!(matches!(parse_string_block(1, &b), Err(PeError::Malformed(_))));
     // Block number overflow of (block - 1) * 16.
-    assert!(matches!(parse_string_block(u32::MAX, &[0; 32]), Err(PeError::Malformed(_))));
+    assert!(matches!(
+        parse_string_block(u32::MAX, &[0; 32]),
+        Err(PeError::Malformed(_))
+    ));
     // ID of a string: (block - 1) * 16 + index.
     let blk = string_block(&[(4, "d")]);
     assert_eq!(parse_string_block(100, &blk).unwrap(), vec![(99 * 16 + 4, u16s("d"))]);
@@ -220,19 +253,34 @@ fn no_resource_directory_is_an_empty_list() {
 fn malformed_trees_are_errors_not_panics() {
     // A Name entry without the string flag.
     let img = build(|b| w32(b, rs(0x10), 0x200));
-    assert!(matches!(Pe::parse(&img).unwrap().resources(), Err(PeError::Malformed(_))));
+    assert!(matches!(
+        Pe::parse(&img).unwrap().resources(),
+        Err(PeError::Malformed(_))
+    ));
     // An ID entry with the string flag.
     let img = build(|b| w32(b, rs(0x18), HI | 6));
-    assert!(matches!(Pe::parse(&img).unwrap().resources(), Err(PeError::Malformed(_))));
+    assert!(matches!(
+        Pe::parse(&img).unwrap().resources(),
+        Err(PeError::Malformed(_))
+    ));
     // A data entry where the Type level needs a subdirectory.
     let img = build(|b| w32(b, rs(0x1c), 0x1a0));
-    assert!(matches!(Pe::parse(&img).unwrap().resources(), Err(PeError::Malformed(_))));
+    assert!(matches!(
+        Pe::parse(&img).unwrap().resources(),
+        Err(PeError::Malformed(_))
+    ));
     // A subdirectory at the language level.
     let img = build(|b| w32(b, rs(0x154), HI | 0x100));
-    assert!(matches!(Pe::parse(&img).unwrap().resources(), Err(PeError::Malformed(_))));
+    assert!(matches!(
+        Pe::parse(&img).unwrap().resources(),
+        Err(PeError::Malformed(_))
+    ));
     // An offset outside the resource directory size.
     let img = build(|b| w32(b, rs(0x1c), HI | 0x7f8));
-    assert!(matches!(Pe::parse(&img).unwrap().resources(), Err(PeError::Malformed(_))));
+    assert!(matches!(
+        Pe::parse(&img).unwrap().resources(),
+        Err(PeError::Malformed(_))
+    ));
     // A name string that runs past the directory.
     let img = build(|b| w16(b, rs(0x200), 0x7fff));
     assert!(Pe::parse(&img).unwrap().resources().is_err());
@@ -288,7 +336,18 @@ fn real_dll_resource_tree() {
     let leaves = pe.resources().unwrap();
     let count = |t: u32| leaves.iter().filter(|l| l.type_id == ResourceId::Id(t)).count();
     // Leaves per type (independent Python parser): every name has exactly one language leaf.
-    let want = [(1, 60), (2, 25), (3, 13), (5, 1), (6, 40), (10, 128), (12, 57), (14, 1), (16, 1), (24, 1)];
+    let want = [
+        (1, 60),
+        (2, 25),
+        (3, 13),
+        (5, 1),
+        (6, 40),
+        (10, 128),
+        (12, 57),
+        (14, 1),
+        (16, 1),
+        (24, 1),
+    ];
     for (t, n) in want {
         assert_eq!(count(t), n, "type {t}");
     }
@@ -298,7 +357,10 @@ fn real_dll_resource_tree() {
         .iter()
         .filter(|l| l.type_id == ResourceId::Id(RT_STRING))
         .all(|l| l.language == ResourceId::Id(0)));
-    assert_eq!(leaves.iter().filter(|l| l.language == ResourceId::Id(0x409)).count(), 21 + 11 + 7 + 7 + 1 + 1);
+    assert_eq!(
+        leaves.iter().filter(|l| l.language == ResourceId::Id(0x409)).count(),
+        21 + 11 + 7 + 7 + 1 + 1
+    );
     for l in &leaves {
         assert_eq!(pe.resource_data(l).unwrap().len(), l.size as usize);
     }
@@ -310,15 +372,25 @@ fn real_dll_strings() {
     let pe = Pe::parse(&d).unwrap();
     let strs = pe.strings().unwrap();
     assert_eq!(strs.len(), 625);
-    assert!(strs.windows(2).all(|w| w[0].id < w[1].id), "ordered by ID, no duplicates in a one-language DLL");
-    let get = |id: u32| strs.iter().find(|s| s.id == id).map(|s| String::from_utf16(&s.text).unwrap());
+    assert!(
+        strs.windows(2).all(|w| w[0].id < w[1].id),
+        "ordered by ID, no duplicates in a one-language DLL"
+    );
+    let get = |id: u32| {
+        strs.iter()
+            .find(|s| s.id == id)
+            .map(|s| String::from_utf16(&s.text).unwrap())
+    };
     // Values read by the independent Python parser (block (id >> 4) + 1, index id & 15).
     assert_eq!(get(64896).as_deref(), Some("Set Size Exceeded."));
     assert_eq!(get(64912).as_deref(), Some("Socket is not connected."));
     assert_eq!(get(64921).as_deref(), Some("Directory not empty"));
     assert_eq!(get(64922).as_deref(), Some("Host not found."));
     assert_eq!(get(64923).as_deref(), Some("%s is not a valid service."));
-    assert_eq!(get(64925).as_deref(), Some("The requested IPVersion / Address family is not supported."));
+    assert_eq!(
+        get(64925).as_deref(),
+        Some("The requested IPVersion / Address family is not supported.")
+    );
     assert_eq!(get(64900), None);
 }
 
@@ -328,7 +400,9 @@ fn real_dll_string_blocks_are_blocks_of_sixteen() {
     let pe = Pe::parse(&d).unwrap();
     for l in pe.resources().unwrap() {
         if l.type_id == ResourceId::Id(RT_STRING) {
-            let ResourceId::Id(block) = l.name else { panic!("string block with a name") };
+            let ResourceId::Id(block) = l.name else {
+                panic!("string block with a name")
+            };
             assert!(block >= 1);
             // Every block parses to 16 length-prefixed strings that fit into the data (padding at most 2 bytes
             // is seen in this DLL; the parser itself allows any padding).

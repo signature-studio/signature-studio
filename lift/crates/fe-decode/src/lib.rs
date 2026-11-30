@@ -71,7 +71,10 @@ impl<'a> Text<'a> {
             let bytes = pe
                 .slice_at_rva(s.virtual_address, len)
                 .map_err(|e| format!("{}: {e}", s.name))?;
-            ranges.push(CodeRange { va: pe.rva_to_va(s.virtual_address), bytes });
+            ranges.push(CodeRange {
+                va: pe.rva_to_va(s.virtual_address),
+                bytes,
+            });
         }
         if ranges.is_empty() {
             return Err("no executable section".into());
@@ -82,7 +85,9 @@ impl<'a> Text<'a> {
 
     /// A single range (hand-made bytes in tests).
     pub fn single(va: u64, bytes: &'a [u8]) -> Text<'a> {
-        Text { ranges: vec![CodeRange { va, bytes }] }
+        Text {
+            ranges: vec![CodeRange { va, bytes }],
+        }
     }
 
     pub fn ranges(&self) -> &[CodeRange<'a>] {
@@ -106,7 +111,9 @@ impl<'a> Text<'a> {
     }
 
     pub fn decode(&self, va: u64) -> Decoded {
-        let Some(r) = self.range_at(va) else { return Decoded::OutOfText };
+        let Some(r) = self.range_at(va) else {
+            return Decoded::OutOfText;
+        };
         let off = (va - r.va) as usize;
         let mut d = Decoder::with_ip(64, &r.bytes[off..], va, DecoderOptions::NONE);
         let i = d.decode();
@@ -184,7 +191,10 @@ pub struct Analysis {
 }
 
 fn is_direct_near(i: &Instruction) -> bool {
-    matches!(i.op_kind(0), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64)
+    matches!(
+        i.op_kind(0),
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+    )
 }
 
 /// Issue #1391: the code target that the discovery of the functions follows at an indirect site. A slot in a writable section is not
@@ -257,7 +267,13 @@ pub fn analyze_with_options(pe: &Pe<'_>, extra: &[u64], specs: &[Spec], opts: &O
 /// Same as `analyze_with_options`, with `swap` as the entries of functions that the host implements (decision 0160): each is a function entry
 /// of the closure (it is a seed) whose body is not decoded and whose callees are not followed; a direct jump to one is a tail call to it.
 /// With `swap` empty this is `analyze_with_options`.
-pub fn analyze_with_swap(pe: &Pe<'_>, extra: &[u64], specs: &[Spec], opts: &Options, swap: &BTreeSet<u64>) -> Result<Analysis, String> {
+pub fn analyze_with_swap(
+    pe: &Pe<'_>,
+    extra: &[u64],
+    specs: &[Spec],
+    opts: &Options,
+    swap: &BTreeSet<u64>,
+) -> Result<Analysis, String> {
     analyze_with_prune(pe, extra, specs, opts, swap, &BTreeSet::new(), &BTreeSet::new())
 }
 
@@ -274,7 +290,7 @@ pub fn analyze_with_prune(
     pe: &Pe<'_>,
     extra: &[u64],
     specs: &[Spec],
-    _opts: &Options,   // no member any more (decision 0243: the base proof is one); kept so that the callers do not change
+    _opts: &Options, // no member any more (decision 0243: the base proof is one); kept so that the callers do not change
     swap: &BTreeSet<u64>,
     prune: &BTreeSet<u64>,
     keep_unresolved: &BTreeSet<u64>,
@@ -313,7 +329,11 @@ pub fn analyze_with_prune(
         } else if text.contains(e.va) {
             fn_queue.push_back((e.va, Some(name)));
         } else {
-            cl.seeds_skipped.push(SkippedSeed { name, va: e.va, reason: "export outside .text (data)" });
+            cl.seeds_skipped.push(SkippedSeed {
+                name,
+                va: e.va,
+                reason: "export outside .text (data)",
+            });
         }
     }
     for &v in extra {
@@ -377,8 +397,8 @@ pub fn analyze_with_prune(
                 cl.instructions += 1;
                 *cl.mnemonics.entry(format!("{:?}", i.mnemonic())).or_insert(0) += 1;
                 functions.get_mut(&f).expect("function entry inserted").push(va);
-                insns.insert(va, i.clone());
-                let before = prev.replace(i.clone());
+                insns.insert(va, i);
+                let before = prev.replace(i);
 
                 let next = va + len;
                 match i.flow_control() {
@@ -465,7 +485,12 @@ pub fn analyze_with_prune(
                                 }
                             } else if let Some(form) = jumptab::recognize_stub(&text, va, &i) {
                                 if relocs.is_none() {
-                                    relocs = Some(pe.dir64_relocation_vas().map_err(|e| format!("relocations: {e}"))?.into_iter().collect());
+                                    relocs = Some(
+                                        pe.dir64_relocation_vas()
+                                            .map_err(|e| format!("relocations: {e}"))?
+                                            .into_iter()
+                                            .collect(),
+                                    );
                                 }
                                 match jumptab::resolve_stub(pe, &text, relocs.as_ref().expect("set above"), &form) {
                                     Ok(t) => {
@@ -481,13 +506,20 @@ pub fn analyze_with_prune(
                                 }
                             } else if let Some(form) = jumptab::recognize_inline(va, &text, &i) {
                                 if relocs.is_none() {
-                                    relocs = Some(pe.dir64_relocation_vas().map_err(|e| format!("relocations: {e}"))?.into_iter().collect());
+                                    relocs = Some(
+                                        pe.dir64_relocation_vas()
+                                            .map_err(|e| format!("relocations: {e}"))?
+                                            .into_iter()
+                                            .collect(),
+                                    );
                                 }
                                 let fm = funcmap.get_or_insert_with(|| jumptab::FuncMap::from_pe(pe));
                                 // not an inline table (no `.pdata`, the table is not in the function, no relocated pointers into it): nothing
                                 // is reported, the jump stays unresolved as before
                                 let t = match fm {
-                                    Ok(fm) => jumptab::resolve_inline(pe, fm, relocs.as_ref().expect("set above"), &form, va),
+                                    Ok(fm) => {
+                                        jumptab::resolve_inline(pe, fm, relocs.as_ref().expect("set above"), &form, va)
+                                    }
                                     Err(_) => None,
                                 };
                                 if let Some(t) = t {
@@ -551,7 +583,9 @@ pub fn analyze_with_prune(
                                             }
                                             Err(e) => {
                                                 let e = match strict {
-                                                    Some(first) if e.starts_with("N not derived") => format!("{first} [{e}]"),
+                                                    Some(first) if e.starts_with("N not derived") => {
+                                                        format!("{first} [{e}]")
+                                                    }
                                                     _ => e,
                                                 };
                                                 cl.msvc_rejected.push((va, e));
@@ -583,9 +617,17 @@ pub fn analyze_with_prune(
     // branch is on every path into it. Drop the resolutions whose branch lies on
     // a block leader, and any leader reached by a path that skips the register set.
     for (&va, r) in resolved.iter_mut() {
-        if let Resolved::Code { how: how @ (How::RegConst | How::RegTable), .. } = *r {
+        if let Resolved::Code {
+            how: how @ (How::RegConst | How::RegTable),
+            ..
+        } = *r
+        {
             if block_seen.contains(&va) {
-                let kind = if insns[&va].flow_control() == FlowControl::IndirectCall { "call" } else { "jmp" };
+                let kind = if insns[&va].flow_control() == FlowControl::IndirectCall {
+                    "call"
+                } else {
+                    "jmp"
+                };
                 cl.indirect.demote(kind, how);
                 *r = Resolved::Unresolved;
             }
@@ -601,7 +643,16 @@ pub fn analyze_with_prune(
         let mut swapped_idioms: Vec<(u64, u64, u64, u64)> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::new();
         for (&va, t) in &jumptabs {
-            if let jumptab::Origin::Msvc { function, guard_cmp, guard_ja, from, swapped, entry2, .. } = t.origin {
+            if let jumptab::Origin::Msvc {
+                function,
+                guard_cmp,
+                guard_ja,
+                from,
+                swapped,
+                entry2,
+                ..
+            } = t.origin
+            {
                 match swapped {
                     Some(lo) => {
                         swapped_idioms.push((lo, va, guard_ja, from));
@@ -624,7 +675,11 @@ pub fn analyze_with_prune(
         } else {
             let mut sources: Vec<(u64, u64)> = Vec::new();
             for (&va, i) in &insns {
-                if matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch) && is_direct_near(i) {
+                if matches!(
+                    i.flow_control(),
+                    FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+                ) && is_direct_near(i)
+                {
                     sources.push((va, i.near_branch_target()));
                 }
             }
@@ -639,7 +694,10 @@ pub fn analyze_with_prune(
                 sources.extend(t.cases.iter().map(|&(_, tg)| (va, tg)));
             }
             let mut landings = jumptab::landings_in_idioms(&idioms, sources.iter().copied());
-            landings.extend(jumptab::landings_in_swapped_idioms(&swapped_idioms, sources.iter().copied()));
+            landings.extend(jumptab::landings_in_swapped_idioms(
+                &swapped_idioms,
+                sources.iter().copied(),
+            ));
             (jumptab::foreign_entries(&protected, sources.iter().copied()), landings)
         }
     };
@@ -707,7 +765,13 @@ pub fn analyze_with_prune(
     for v in functions.values_mut() {
         v.sort_unstable();
     }
-    Ok(Analysis { closure: cl, insns, functions, resolved, jumptabs })
+    Ok(Analysis {
+        closure: cl,
+        insns,
+        functions,
+        resolved,
+        jumptabs,
+    })
 }
 
 fn import_slot(i: &Instruction, iat: &HashSet<u64>) -> bool {

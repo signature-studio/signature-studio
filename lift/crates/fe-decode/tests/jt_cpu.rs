@@ -111,16 +111,32 @@ fn build(v: Variant) -> Vec<u8> {
         b[o..o + bytes.len()].copy_from_slice(bytes);
     };
     // S1: movsxd rax,[rip+selA]; lea r10,[rip+tabA]; jmp [r10+rax*8]
-    text(&mut b, 0x1000, &[&[0x48, 0x63, 0x05][..], &rel(0x1007, 0x2000)].concat());
-    text(&mut b, 0x1007, &[&[0x4c, 0x8d, 0x15][..], &rel(0x100e, 0x2010)].concat());
+    text(
+        &mut b,
+        0x1000,
+        &[&[0x48, 0x63, 0x05][..], &rel(0x1007, 0x2000)].concat(),
+    );
+    text(
+        &mut b,
+        0x1007,
+        &[&[0x4c, 0x8d, 0x15][..], &rel(0x100e, 0x2010)].concat(),
+    );
     if v.disp {
         text(&mut b, 0x100e, &[0x41, 0xff, 0x64, 0xc2, 0x08]);
     } else {
         text(&mut b, 0x100e, &[0x41, 0xff, 0x24, 0xc2]);
     }
     // S2: movsxd rcx,[rip+selB]; lea rdx,[rip+tabB]; jmp [rdx+rcx*8]
-    text(&mut b, 0x1020, &[&[0x48, 0x63, 0x0d][..], &rel(0x1027, 0x2004)].concat());
-    text(&mut b, 0x1027, &[&[0x48, 0x8d, 0x15][..], &rel(0x102e, 0x1060)].concat());
+    text(
+        &mut b,
+        0x1020,
+        &[&[0x48, 0x63, 0x0d][..], &rel(0x1027, 0x2004)].concat(),
+    );
+    text(
+        &mut b,
+        0x1027,
+        &[&[0x48, 0x8d, 0x15][..], &rel(0x102e, 0x1060)].concat(),
+    );
     text(&mut b, 0x102e, &[0xff, 0x24, 0xca]);
     // table B (in .text): T2, T0, T2, then T3 without a relocation
     for (k, t) in [0x1120u64, 0x1100, 0x1120, 0x1130].into_iter().enumerate() {
@@ -149,10 +165,22 @@ fn build(v: Variant) -> Vec<u8> {
             _ => [&[0xe8][..], &rel(0x1285, 0x1100)].concat(),
         };
         text(&mut b, 0x1280, &call);
-        let nop: [u8; 11] = if v.s3 == S3::WrongNop { [0x90; 11] } else { [0x66, 0x66, 0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0] };
+        let nop: [u8; 11] = if v.s3 == S3::WrongNop {
+            [0x90; 11]
+        } else {
+            [0x66, 0x66, 0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]
+        };
         text(&mut b, 0x1285, &nop);
-        text(&mut b, 0x1290, &[&[0x48, 0x63, 0x05][..], &rel(0x1297, 0x2000)].concat());
-        text(&mut b, 0x1297, &[&[0x4c, 0x8d, 0x15][..], &rel(0x129e, 0x2048)].concat());
+        text(
+            &mut b,
+            0x1290,
+            &[&[0x48, 0x63, 0x05][..], &rel(0x1297, 0x2000)].concat(),
+        );
+        text(
+            &mut b,
+            0x1297,
+            &[&[0x4c, 0x8d, 0x15][..], &rel(0x129e, 0x2048)].concat(),
+        );
         text(&mut b, 0x129e, &[0x41, 0xff, 0x24, 0xc2]);
     }
     // .data
@@ -165,7 +193,11 @@ fn build(v: Variant) -> Vec<u8> {
     }
     w64(&mut b, d + 0x30, IB + 0x2000);
     if v.s3 != S3::Absent {
-        w64(&mut b, d + 0x40, if v.s3 == S3::WrongValue { IB + 0x1100 } else { S3_INIT });
+        w64(
+            &mut b,
+            d + 0x40,
+            if v.s3 == S3::WrongValue { IB + 0x1100 } else { S3_INIT },
+        );
         w64(&mut b, d + 0x48, IB + 0x1110);
         w64(&mut b, d + 0x50, IB + 0x1130);
         w64(&mut b, d + 0x58, IB + 0x2000);
@@ -177,10 +209,17 @@ fn build(v: Variant) -> Vec<u8> {
     for (k, off) in [0x60u16, 0x68, 0x70, 0].into_iter().enumerate() {
         w16(&mut b, r + 8 + 2 * k, if off == 0 { 0 } else { 0xa000 | off });
     }
-    let mut offs: Vec<u16> = [0x08u16, 0x10, 0x18, 0x20, 0x28, 0x30].into_iter().filter(|&x| !(v.unrelocated_a && x == 0x10)).collect();
+    let mut offs: Vec<u16> = [0x08u16, 0x10, 0x18, 0x20, 0x28, 0x30]
+        .into_iter()
+        .filter(|&x| !(v.unrelocated_a && x == 0x10))
+        .collect();
     if v.s3 != S3::Absent {
         // slot -1 of table C, its two entries, and a relocated pointer to .data after them (not code: the run ends there)
-        offs.extend([0x40u16, 0x48, 0x50, 0x58].into_iter().filter(|&x| !(v.s3 == S3::Unrelocated && x == 0x40)));
+        offs.extend(
+            [0x40u16, 0x48, 0x50, 0x58]
+                .into_iter()
+                .filter(|&x| !(v.s3 == S3::Unrelocated && x == 0x40)),
+        );
     }
     let n = (offs.len() + 1) & !1;
     w32(&mut b, r + 16, 0x2000);
@@ -201,23 +240,51 @@ fn stub_tables_are_read_from_the_relocations() {
     let img = build(Variant::default());
     let pe = Pe::parse(&img).unwrap();
     let a = analyze(&pe).unwrap();
-    assert!(a.closure.jumptab_rejected.is_empty(), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     assert_eq!((a.closure.jumptabs, a.closure.stub_tables), (2, 2));
     assert_eq!(a.resolved[&S1_JMP], Resolved::Unresolved);
     assert_eq!(a.closure.indirect.by_kind["jmp:sel_table"], 2);
-    assert_eq!(a.closure.indirect.by_kind.get("jmp:unresolved").copied().unwrap_or(0), 0);
+    assert_eq!(
+        a.closure.indirect.by_kind.get("jmp:unresolved").copied().unwrap_or(0),
+        0
+    );
 
     let t1 = &a.jumptabs[&S1_JMP];
     assert_eq!(t1.select, Select::Slot);
-    assert_eq!(t1.origin, Origin::Stub { sel_var: IB + 0x2000, table: IB + 0x2010 });
-    let want1: Vec<(u64, u64)> = (0..4u64).map(|k| (IB + 0x2010 + 8 * k, IB + 0x1100 + 0x10 * k)).collect();
-    assert_eq!(t1.cases, want1, "4 entries: not the slot before (0x2008), not the data pointer after (0x2030)");
+    assert_eq!(
+        t1.origin,
+        Origin::Stub {
+            sel_var: IB + 0x2000,
+            table: IB + 0x2010
+        }
+    );
+    let want1: Vec<(u64, u64)> = (0..4u64)
+        .map(|k| (IB + 0x2010 + 8 * k, IB + 0x1100 + 0x10 * k))
+        .collect();
+    assert_eq!(
+        t1.cases, want1,
+        "4 entries: not the slot before (0x2008), not the data pointer after (0x2030)"
+    );
 
     let t2 = &a.jumptabs[&S2_JMP];
-    assert_eq!(t2.origin, Origin::Stub { sel_var: IB + 0x2004, table: IB + 0x1060 });
+    assert_eq!(
+        t2.origin,
+        Origin::Stub {
+            sel_var: IB + 0x2004,
+            table: IB + 0x1060
+        }
+    );
     assert_eq!(
         t2.cases,
-        vec![(IB + 0x1060, IB + 0x1120), (IB + 0x1068, IB + 0x1100), (IB + 0x1070, IB + 0x1120)],
+        vec![
+            (IB + 0x1060, IB + 0x1120),
+            (IB + 0x1068, IB + 0x1100),
+            (IB + 0x1070, IB + 0x1120)
+        ],
         "3 entries: the slot after (0x1078) holds T3 but is not relocated"
     );
 
@@ -230,36 +297,59 @@ fn stub_tables_are_read_from_the_relocations() {
 
 #[test]
 fn a_table_without_a_relocated_first_slot_is_rejected() {
-    let img = build(Variant { unrelocated_a: true, ..Default::default() });
+    let img = build(Variant {
+        unrelocated_a: true,
+        ..Default::default()
+    });
     let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(a.closure.jumptabs, 1);
     assert!(!a.jumptabs.contains_key(&S1_JMP));
     assert!(a.jumptabs.contains_key(&S2_JMP));
     assert_eq!(a.closure.jumptab_rejected.len(), 1, "{:?}", a.closure.jumptab_rejected);
     assert_eq!(a.closure.jumptab_rejected[0].0, S1_JMP);
-    assert!(a.closure.jumptab_rejected[0].1.contains("no relocated code pointer"), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected[0].1.contains("no relocated code pointer"),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     assert_eq!(a.closure.indirect.by_kind["jmp:unresolved"], 1);
 }
 
 #[test]
 fn a_jump_with_a_displacement_is_not_a_stub() {
-    let img = build(Variant { disp: true, ..Default::default() });
+    let img = build(Variant {
+        disp: true,
+        ..Default::default()
+    });
     let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(a.closure.jumptabs, 1);
     assert!(!a.jumptabs.contains_key(&S1_JMP));
-    assert!(a.closure.jumptab_rejected.is_empty(), "not matched, so not rejected: {:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "not matched, so not rejected: {:?}",
+        a.closure.jumptab_rejected
+    );
     assert_eq!(a.closure.indirect.by_kind["jmp:unresolved"], 1);
 }
 
 #[test]
 fn a_branch_into_the_middle_of_the_stub_rejects_it() {
-    let img = build(Variant { jump_into_lea: true, ..Default::default() });
+    let img = build(Variant {
+        jump_into_lea: true,
+        ..Default::default()
+    });
     let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(a.closure.jumptabs, 1);
     assert_eq!(a.closure.stub_tables, 1);
     assert!(!a.jumptabs.contains_key(&S1_JMP));
     assert_eq!(a.closure.jumptab_rejected.len(), 1, "{:?}", a.closure.jumptab_rejected);
-    assert!(a.closure.jumptab_rejected[0].1.contains("a block starts inside the stub"), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected[0]
+            .1
+            .contains("a block starts inside the stub"),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     assert_eq!(a.closure.indirect.by_kind["jmp:unresolved"], 1);
     assert_eq!(a.closure.indirect.by_kind["jmp:sel_table"], 1);
 }
@@ -267,9 +357,17 @@ fn a_branch_into_the_middle_of_the_stub_rejects_it() {
 // ---- decision 0114: the lazy-initialisation slot (index -1) of a selector stub ---------------------------------------------------
 
 fn s3_table(v: S3) -> (fe_decode::Analysis, Vec<(u64, u64)>) {
-    let img = build(Variant { s3: v, ..Default::default() });
+    let img = build(Variant {
+        s3: v,
+        ..Default::default()
+    });
     let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
-    let cases = a.jumptabs.get(&S3_JMP).unwrap_or_else(|| panic!("no table at S3: {:?}", a.closure.jumptab_rejected)).cases.clone();
+    let cases = a
+        .jumptabs
+        .get(&S3_JMP)
+        .unwrap_or_else(|| panic!("no table at S3: {:?}", a.closure.jumptab_rejected))
+        .cases
+        .clone();
     (a, cases)
 }
 
@@ -277,10 +375,28 @@ fn s3_table(v: S3) -> (fe_decode::Analysis, Vec<(u64, u64)>) {
 #[test]
 fn the_init_slot_is_a_case_when_every_condition_holds() {
     let (a, cases) = s3_table(S3::Valid);
-    assert!(a.closure.jumptab_rejected.is_empty(), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     assert_eq!(a.closure.stub_tables, 3);
-    assert_eq!(cases, vec![(IB + 0x2040, S3_INIT), (IB + 0x2048, IB + 0x1110), (IB + 0x2050, IB + 0x1130)], "slot -1, T1, T3; not the relocated pointer to data after them");
-    assert_eq!(a.jumptabs[&S3_JMP].origin, Origin::Stub { sel_var: IB + 0x2000, table: IB + 0x2048 });
+    assert_eq!(
+        cases,
+        vec![
+            (IB + 0x2040, S3_INIT),
+            (IB + 0x2048, IB + 0x1110),
+            (IB + 0x2050, IB + 0x1130)
+        ],
+        "slot -1, T1, T3; not the relocated pointer to data after them"
+    );
+    assert_eq!(
+        a.jumptabs[&S3_JMP].origin,
+        Origin::Stub {
+            sel_var: IB + 0x2000,
+            table: IB + 0x2048
+        }
+    );
     // the init path is a function of the closure (S3 - 16 = `call T0; nop`, which falls into S3), next to main, S1, S2, S3, T0..T3
     assert!(a.functions.contains_key(&S3_INIT));
     assert!(a.functions.contains_key(&S3_START));
@@ -297,9 +413,20 @@ fn the_init_slot_is_not_a_case_when_a_condition_fails() {
         (S3::CallOutside, "the call target is not in code"),
     ] {
         let (a, cases) = s3_table(v);
-        assert_eq!(cases, vec![(IB + 0x2048, IB + 0x1110), (IB + 0x2050, IB + 0x1130)], "{what}: only the two table entries");
-        assert!(a.closure.jumptab_rejected.is_empty(), "{what}: {:?}", a.closure.jumptab_rejected);
-        assert!(!a.functions.contains_key(&S3_INIT), "{what}: S3 - 16 is not made a function");
+        assert_eq!(
+            cases,
+            vec![(IB + 0x2048, IB + 0x1110), (IB + 0x2050, IB + 0x1130)],
+            "{what}: only the two table entries"
+        );
+        assert!(
+            a.closure.jumptab_rejected.is_empty(),
+            "{what}: {:?}",
+            a.closure.jumptab_rejected
+        );
+        assert!(
+            !a.functions.contains_key(&S3_INIT),
+            "{what}: S3 - 16 is not made a function"
+        );
     }
 }
 
@@ -329,20 +456,32 @@ fn read_if_present(env: &str, default: &str) -> Option<Vec<u8>> {
 
 #[test]
 fn flengine_has_no_stub() {
-    let Some(data) = read_if_present("FLENGINE_PE", "../../../binaries/win64/FLEngine_x64.dll") else { return };
+    let Some(data) = read_if_present("FLENGINE_PE", "../../../binaries/win64/FLEngine_x64.dll") else {
+        return;
+    };
     let pe = Pe::parse(&data).unwrap();
     let a = analyze_with_pdata_adjustors(&pe).unwrap();
     assert_eq!(a.closure.stub_tables, 0);
     assert_eq!(a.closure.jumptabs, 4, "only the four annotated tables of decision 0036");
-    assert!(a.closure.jumptab_rejected.is_empty(), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
 }
 
 #[test]
 fn dsp_ippv2_has_434_stubs() {
-    let Some(data) = read_if_present("DSP_IPPV2_PE", "../../out-ext/dsp_ippv2_x64.dll") else { return };
+    let Some(data) = read_if_present("DSP_IPPV2_PE", "../../out-ext/dsp_ippv2_x64.dll") else {
+        return;
+    };
     let pe = Pe::parse(&data).unwrap();
     let a = analyze_with_pdata_adjustors(&pe).unwrap();
-    assert!(a.closure.jumptab_rejected.is_empty(), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     assert_eq!(a.closure.stub_tables, 434);
     // 434 stubs + 8 MSVC switches with a proven base: 1 by decision 0089 (0x1817c69eb in the file's base, `f_1817c6990`), 4
     // more by the reaching definitions of decision 0094 (0x37b25bd, 0x37cc80b, 0x37d9670, 0x37d986a at the base 0x2000000),
@@ -353,11 +492,23 @@ fn dsp_ippv2_has_434_stubs() {
     let mut by_var = std::collections::BTreeMap::new();
     let mut by_len = std::collections::BTreeMap::new();
     for t in a.jumptabs.values().filter(|t| !matches!(t.origin, Origin::Msvc { .. })) {
-        let Origin::Stub { sel_var, .. } = t.origin else { panic!("annotated table in dsp_ippv2") };
+        let Origin::Stub { sel_var, .. } = t.origin else {
+            panic!("annotated table in dsp_ippv2")
+        };
         *by_var.entry(sel_var).or_insert(0usize) += 1;
         *by_len.entry(t.cases.len()).or_insert(0usize) += 1;
     }
-    assert_eq!(by_var, [(0x1_8254_1000u64, 377), (0x1_8254_10a0, 20), (0x1_8254_f270, 4), (0x1_8255_d050, 33)].into_iter().collect());
+    assert_eq!(
+        by_var,
+        [
+            (0x1_8254_1000u64, 377),
+            (0x1_8254_10a0, 20),
+            (0x1_8254_f270, 4),
+            (0x1_8255_d050, 33)
+        ]
+        .into_iter()
+        .collect()
+    );
     // decision 0114: every table has one more case than before, the index -1 (the stub's own `call <init>`): 6/7/9 entries became 7/8/10
     assert_eq!(by_len, [(7usize, 376), (8, 57), (10, 1)].into_iter().collect());
     // the other unresolved jumps stay unresolved (classified in decision 0079, not implemented). `jmp:unresolved`
@@ -374,5 +525,9 @@ fn dsp_ippv2_has_434_stubs() {
     // 549 before decision 0089; the MSVC switches moved register-form jumps out of `jmp:unresolved` (1 by 0089, 4 by 0094, 1 by 0095)
     assert_eq!(a.closure.indirect.by_kind["jmp:unresolved"], 541);
     assert_eq!(a.closure.indirect.by_kind["jmp:msvc_table"], 8);
-    assert_eq!(memory_form - a.closure.stub_tables, 183, "memory-form jumps still unresolved after the 434 stubs");
+    assert_eq!(
+        memory_form - a.closure.stub_tables,
+        183,
+        "memory-form jumps still unresolved after the 434 stubs"
+    );
 }

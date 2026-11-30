@@ -107,17 +107,19 @@ fn same(c: Cmp, a: &[u8; 16], b: &[u8; 16]) -> bool {
     }
 }
 
+type EvalFn = Box<dyn Fn(&[u8; 48]) -> [u8; 16]>;
+
 struct Case {
     name: &'static str,
     code: Vec<u8>,
     cmp: Cmp,
-    want: Box<dyn Fn(&[u8; 48]) -> [u8; 16]>,
+    want: EvalFn,
 }
 
 /// Wrapper: loads xmm0=[rcx], xmm1=[rcx+16], xmm2=[rcx+32], rax=[rcx+16], executes `body`, stores xmm0 -> [rdx] if xmm_out else rax -> [rdx] (or leaves body to store [rdx]).
 fn wrap_xmm(body: &[u8]) -> Vec<u8> {
     let mut c = vec![
-        0x0f, 0x10, 0x01,       // movups xmm0, [rcx]
+        0x0f, 0x10, 0x01, // movups xmm0, [rcx]
         0x0f, 0x10, 0x49, 0x10, // movups xmm1, [rcx+16]
         0x0f, 0x10, 0x51, 0x20, // movups xmm2, [rcx+32]
         0x48, 0x8b, 0x41, 0x10, // mov rax, [rcx+16]
@@ -129,7 +131,7 @@ fn wrap_xmm(body: &[u8]) -> Vec<u8> {
 
 fn wrap_rax(body: &[u8]) -> Vec<u8> {
     let mut c = vec![
-        0x0f, 0x10, 0x01,       // movups xmm0, [rcx]
+        0x0f, 0x10, 0x01, // movups xmm0, [rcx]
         0x0f, 0x10, 0x49, 0x10, // movups xmm1, [rcx+16]
         0x48, 0xb8, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, // movabs rax, 0xaaaaaaaaaaaaaaaa
     ];
@@ -140,7 +142,7 @@ fn wrap_rax(body: &[u8]) -> Vec<u8> {
 
 fn wrap_mem(body: &[u8]) -> Vec<u8> {
     let mut c = vec![
-        0x0f, 0x10, 0x01,       // movups xmm0, [rcx]
+        0x0f, 0x10, 0x01, // movups xmm0, [rcx]
         0x0f, 0x10, 0x49, 0x10, // movups xmm1, [rcx+16]
     ];
     c.extend_from_slice(body);
@@ -173,74 +175,270 @@ unsafe fn build_cases() -> Vec<Case> {
     }
 
     // SSE3 FP + Movddup
-    xmm_case!("movddup xmm", [0xf2, 0x0f, 0x12, 0xc1], Cmp::Bits, |_, b, _| std::mem::transmute(_mm_movedup_pd(to_pd(b))));
-    xmm_case!("movddup m64", [0xf2, 0x0f, 0x12, 0x41, 0x10], Cmp::Bits, |_, b, _| std::mem::transmute(_mm_movedup_pd(to_pd(b))));
-    xmm_case!("haddps", [0xf2, 0x0f, 0x7c, 0xc1], Cmp::F32, |a, b, _| std::mem::transmute(_mm_hadd_ps(to_ps(a), to_ps(b))));
-    xmm_case!("haddpd", [0x66, 0x0f, 0x7c, 0xc1], Cmp::F64, |a, b, _| std::mem::transmute(_mm_hadd_pd(to_pd(a), to_pd(b))));
-    xmm_case!("addsubps", [0xf2, 0x0f, 0xd0, 0xc1], Cmp::F32, |a, b, _| std::mem::transmute(_mm_addsub_ps(to_ps(a), to_ps(b))));
-    xmm_case!("addsubpd", [0x66, 0x0f, 0xd0, 0xc1], Cmp::F64, |a, b, _| std::mem::transmute(_mm_addsub_pd(to_pd(a), to_pd(b))));
+    xmm_case!("movddup xmm", [0xf2, 0x0f, 0x12, 0xc1], Cmp::Bits, |_, b, _| {
+        std::mem::transmute(_mm_movedup_pd(to_pd(b)))
+    });
+    xmm_case!("movddup m64", [0xf2, 0x0f, 0x12, 0x41, 0x10], Cmp::Bits, |_, b, _| {
+        std::mem::transmute(_mm_movedup_pd(to_pd(b)))
+    });
+    xmm_case!("haddps", [0xf2, 0x0f, 0x7c, 0xc1], Cmp::F32, |a, b, _| {
+        std::mem::transmute(_mm_hadd_ps(to_ps(a), to_ps(b)))
+    });
+    xmm_case!("haddpd", [0x66, 0x0f, 0x7c, 0xc1], Cmp::F64, |a, b, _| {
+        std::mem::transmute(_mm_hadd_pd(to_pd(a), to_pd(b)))
+    });
+    xmm_case!("addsubps", [0xf2, 0x0f, 0xd0, 0xc1], Cmp::F32, |a, b, _| {
+        std::mem::transmute(_mm_addsub_ps(to_ps(a), to_ps(b)))
+    });
+    xmm_case!("addsubpd", [0x66, 0x0f, 0xd0, 0xc1], Cmp::F64, |a, b, _| {
+        std::mem::transmute(_mm_addsub_pd(to_pd(a), to_pd(b)))
+    });
 
     // SSSE3 / SSE4.1 packed integer
-    xmm_case!("packusdw", [0x66, 0x0f, 0x38, 0x2b, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_packus_epi32(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmulld", [0x66, 0x0f, 0x38, 0x40, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_mullo_epi32(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmuldq", [0x66, 0x0f, 0x38, 0x28, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_mul_epi32(from_bytes(a), from_bytes(b))));
-    xmm_case!("pminsb", [0x66, 0x0f, 0x38, 0x38, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_min_epi8(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmaxsb", [0x66, 0x0f, 0x38, 0x3c, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_max_epi8(from_bytes(a), from_bytes(b))));
-    xmm_case!("pminuw", [0x66, 0x0f, 0x38, 0x3a, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_min_epu16(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmaxuw", [0x66, 0x0f, 0x38, 0x3e, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_max_epu16(from_bytes(a), from_bytes(b))));
-    xmm_case!("pminsd", [0x66, 0x0f, 0x38, 0x39, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_min_epi32(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmaxsd", [0x66, 0x0f, 0x38, 0x3d, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_max_epi32(from_bytes(a), from_bytes(b))));
-    xmm_case!("pminud", [0x66, 0x0f, 0x38, 0x3b, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_min_epu32(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmaxud", [0x66, 0x0f, 0x38, 0x3f, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_max_epu32(from_bytes(a), from_bytes(b))));
-    xmm_case!("phaddw", [0x66, 0x0f, 0x38, 0x01, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_hadd_epi16(from_bytes(a), from_bytes(b))));
-    xmm_case!("phaddd", [0x66, 0x0f, 0x38, 0x02, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_hadd_epi32(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmaddubsw", [0x66, 0x0f, 0x38, 0x04, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_maddubs_epi16(from_bytes(a), from_bytes(b))));
-    xmm_case!("pmulhrsw", [0x66, 0x0f, 0x38, 0x0b, 0xc1], Cmp::Bits, |a, b, _| to_bytes(_mm_mulhrs_epi16(from_bytes(a), from_bytes(b))));
+    xmm_case!("packusdw", [0x66, 0x0f, 0x38, 0x2b, 0xc1], Cmp::Bits, |a, b, _| {
+        to_bytes(_mm_packus_epi32(from_bytes(a), from_bytes(b)))
+    });
+    xmm_case!("pmulld", [0x66, 0x0f, 0x38, 0x40, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_mullo_epi32(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pmuldq", [0x66, 0x0f, 0x38, 0x28, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_mul_epi32(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pminsb", [0x66, 0x0f, 0x38, 0x38, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_min_epi8(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pmaxsb", [0x66, 0x0f, 0x38, 0x3c, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_max_epi8(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pminuw", [0x66, 0x0f, 0x38, 0x3a, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_min_epu16(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pmaxuw", [0x66, 0x0f, 0x38, 0x3e, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_max_epu16(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pminsd", [0x66, 0x0f, 0x38, 0x39, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_min_epi32(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pmaxsd", [0x66, 0x0f, 0x38, 0x3d, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_max_epi32(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pminud", [0x66, 0x0f, 0x38, 0x3b, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_min_epu32(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pmaxud", [0x66, 0x0f, 0x38, 0x3f, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_max_epu32(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("phaddw", [0x66, 0x0f, 0x38, 0x01, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_hadd_epi16(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("phaddd", [0x66, 0x0f, 0x38, 0x02, 0xc1], Cmp::Bits, |a, b, _| to_bytes(
+        _mm_hadd_epi32(from_bytes(a), from_bytes(b))
+    ));
+    xmm_case!("pmaddubsw", [0x66, 0x0f, 0x38, 0x04, 0xc1], Cmp::Bits, |a, b, _| {
+        to_bytes(_mm_maddubs_epi16(from_bytes(a), from_bytes(b)))
+    });
+    xmm_case!("pmulhrsw", [0x66, 0x0f, 0x38, 0x0b, 0xc1], Cmp::Bits, |a, b, _| {
+        to_bytes(_mm_mulhrs_epi16(from_bytes(a), from_bytes(b)))
+    });
 
     // All 12 Pmovzx* / Pmovsx* (reg + mem)
-    xmm_case!("pmovzxbw r", [0x66, 0x0f, 0x38, 0x30, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu8_epi16(from_bytes(b))));
-    xmm_case!("pmovzxbw m", [0x66, 0x0f, 0x38, 0x30, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu8_epi16(from_bytes(b))));
-    xmm_case!("pmovzxbd r", [0x66, 0x0f, 0x38, 0x31, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu8_epi32(from_bytes(b))));
-    xmm_case!("pmovzxbd m", [0x66, 0x0f, 0x38, 0x31, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu8_epi32(from_bytes(b))));
-    xmm_case!("pmovzxbq r", [0x66, 0x0f, 0x38, 0x32, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu8_epi64(from_bytes(b))));
-    xmm_case!("pmovzxbq m", [0x66, 0x0f, 0x38, 0x32, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu8_epi64(from_bytes(b))));
-    xmm_case!("pmovzxwd r", [0x66, 0x0f, 0x38, 0x33, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu16_epi32(from_bytes(b))));
-    xmm_case!("pmovzxwd m", [0x66, 0x0f, 0x38, 0x33, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu16_epi32(from_bytes(b))));
-    xmm_case!("pmovzxwq r", [0x66, 0x0f, 0x38, 0x34, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu16_epi64(from_bytes(b))));
-    xmm_case!("pmovzxwq m", [0x66, 0x0f, 0x38, 0x34, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu16_epi64(from_bytes(b))));
-    xmm_case!("pmovzxdq r", [0x66, 0x0f, 0x38, 0x35, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu32_epi64(from_bytes(b))));
-    xmm_case!("pmovzxdq m", [0x66, 0x0f, 0x38, 0x35, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepu32_epi64(from_bytes(b))));
-    xmm_case!("pmovsxbw r", [0x66, 0x0f, 0x38, 0x20, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi8_epi16(from_bytes(b))));
-    xmm_case!("pmovsxbw m", [0x66, 0x0f, 0x38, 0x20, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi8_epi16(from_bytes(b))));
-    xmm_case!("pmovsxbd r", [0x66, 0x0f, 0x38, 0x21, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi8_epi32(from_bytes(b))));
-    xmm_case!("pmovsxbd m", [0x66, 0x0f, 0x38, 0x21, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi8_epi32(from_bytes(b))));
-    xmm_case!("pmovsxbq r", [0x66, 0x0f, 0x38, 0x22, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi8_epi64(from_bytes(b))));
-    xmm_case!("pmovsxbq m", [0x66, 0x0f, 0x38, 0x22, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi8_epi64(from_bytes(b))));
-    xmm_case!("pmovsxwd r", [0x66, 0x0f, 0x38, 0x23, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi16_epi32(from_bytes(b))));
-    xmm_case!("pmovsxwd m", [0x66, 0x0f, 0x38, 0x23, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi16_epi32(from_bytes(b))));
-    xmm_case!("pmovsxwq r", [0x66, 0x0f, 0x38, 0x24, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi16_epi64(from_bytes(b))));
-    xmm_case!("pmovsxwq m", [0x66, 0x0f, 0x38, 0x24, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi16_epi64(from_bytes(b))));
-    xmm_case!("pmovsxdq r", [0x66, 0x0f, 0x38, 0x25, 0xc1], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi32_epi64(from_bytes(b))));
-    xmm_case!("pmovsxdq m", [0x66, 0x0f, 0x38, 0x25, 0x41, 0x10], Cmp::Bits, |_, b, _| to_bytes(_mm_cvtepi32_epi64(from_bytes(b))));
+    xmm_case!("pmovzxbw r", [0x66, 0x0f, 0x38, 0x30, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepu8_epi16(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovzxbw m",
+        [0x66, 0x0f, 0x38, 0x30, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepu8_epi16(from_bytes(b)))
+    );
+    xmm_case!("pmovzxbd r", [0x66, 0x0f, 0x38, 0x31, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepu8_epi32(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovzxbd m",
+        [0x66, 0x0f, 0x38, 0x31, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepu8_epi32(from_bytes(b)))
+    );
+    xmm_case!("pmovzxbq r", [0x66, 0x0f, 0x38, 0x32, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepu8_epi64(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovzxbq m",
+        [0x66, 0x0f, 0x38, 0x32, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepu8_epi64(from_bytes(b)))
+    );
+    xmm_case!("pmovzxwd r", [0x66, 0x0f, 0x38, 0x33, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepu16_epi32(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovzxwd m",
+        [0x66, 0x0f, 0x38, 0x33, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepu16_epi32(from_bytes(b)))
+    );
+    xmm_case!("pmovzxwq r", [0x66, 0x0f, 0x38, 0x34, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepu16_epi64(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovzxwq m",
+        [0x66, 0x0f, 0x38, 0x34, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepu16_epi64(from_bytes(b)))
+    );
+    xmm_case!("pmovzxdq r", [0x66, 0x0f, 0x38, 0x35, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepu32_epi64(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovzxdq m",
+        [0x66, 0x0f, 0x38, 0x35, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepu32_epi64(from_bytes(b)))
+    );
+    xmm_case!("pmovsxbw r", [0x66, 0x0f, 0x38, 0x20, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepi8_epi16(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovsxbw m",
+        [0x66, 0x0f, 0x38, 0x20, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepi8_epi16(from_bytes(b)))
+    );
+    xmm_case!("pmovsxbd r", [0x66, 0x0f, 0x38, 0x21, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepi8_epi32(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovsxbd m",
+        [0x66, 0x0f, 0x38, 0x21, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepi8_epi32(from_bytes(b)))
+    );
+    xmm_case!("pmovsxbq r", [0x66, 0x0f, 0x38, 0x22, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepi8_epi64(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovsxbq m",
+        [0x66, 0x0f, 0x38, 0x22, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepi8_epi64(from_bytes(b)))
+    );
+    xmm_case!("pmovsxwd r", [0x66, 0x0f, 0x38, 0x23, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepi16_epi32(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovsxwd m",
+        [0x66, 0x0f, 0x38, 0x23, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepi16_epi32(from_bytes(b)))
+    );
+    xmm_case!("pmovsxwq r", [0x66, 0x0f, 0x38, 0x24, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepi16_epi64(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovsxwq m",
+        [0x66, 0x0f, 0x38, 0x24, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepi16_epi64(from_bytes(b)))
+    );
+    xmm_case!("pmovsxdq r", [0x66, 0x0f, 0x38, 0x25, 0xc1], Cmp::Bits, |_, b, _| {
+        to_bytes(_mm_cvtepi32_epi64(from_bytes(b)))
+    });
+    xmm_case!(
+        "pmovsxdq m",
+        [0x66, 0x0f, 0x38, 0x25, 0x41, 0x10],
+        Cmp::Bits,
+        |_, b, _| to_bytes(_mm_cvtepi32_epi64(from_bytes(b)))
+    );
 
     // Insertps + Blendvps + Blendvpd
-    xmm_case!("insertps r 0x95", [0x66, 0x0f, 0x3a, 0x21, 0xc1, 0x95], Cmp::Bits, |a, b, _| std::mem::transmute(_mm_insert_ps::<0x95>(to_ps(a), to_ps(b))));
-    xmm_case!("insertps m 0x3a", [0x66, 0x0f, 0x3a, 0x21, 0x41, 0x10, 0x3a], Cmp::Bits, |a, b, _| {
-        let m = _mm_load_ss(b.as_ptr() as *const f32);
-        std::mem::transmute(_mm_insert_ps::<0x3a>(to_ps(a), m))
-    });
+    xmm_case!(
+        "insertps r 0x95",
+        [0x66, 0x0f, 0x3a, 0x21, 0xc1, 0x95],
+        Cmp::Bits,
+        |a, b, _| std::mem::transmute(_mm_insert_ps::<0x95>(to_ps(a), to_ps(b)))
+    );
+    xmm_case!(
+        "insertps m 0x3a",
+        [0x66, 0x0f, 0x3a, 0x21, 0x41, 0x10, 0x3a],
+        Cmp::Bits,
+        |a, b, _| {
+            let m = _mm_load_ss(b.as_ptr() as *const f32);
+            std::mem::transmute(_mm_insert_ps::<0x3a>(to_ps(a), m))
+        }
+    );
     // blendvps xmm1, xmm2, xmm0; movaps xmm0, xmm1
-    xmm_case!("blendvps", [0x66, 0x0f, 0x38, 0x14, 0xca, 0x0f, 0x28, 0xc1], Cmp::Bits, |a, b, c| std::mem::transmute(_mm_blendv_ps(to_ps(b), to_ps(c), to_ps(a))));
-    xmm_case!("blendvpd", [0x66, 0x0f, 0x38, 0x15, 0xca, 0x0f, 0x28, 0xc1], Cmp::Bits, |a, b, c| std::mem::transmute(_mm_blendv_pd(to_pd(b), to_pd(c), to_pd(a))));
+    xmm_case!(
+        "blendvps",
+        [0x66, 0x0f, 0x38, 0x14, 0xca, 0x0f, 0x28, 0xc1],
+        Cmp::Bits,
+        |a, b, c| std::mem::transmute(_mm_blendv_ps(to_ps(b), to_ps(c), to_ps(a)))
+    );
+    xmm_case!(
+        "blendvpd",
+        [0x66, 0x0f, 0x38, 0x15, 0xca, 0x0f, 0x28, 0xc1],
+        Cmp::Bits,
+        |a, b, c| std::mem::transmute(_mm_blendv_pd(to_pd(b), to_pd(c), to_pd(a)))
+    );
 
     // Pinsrb / Pinsrw (r64) / Pinsrd / Pinsrq
-    xmm_case!("pinsrb r 9", [0x66, 0x0f, 0x3a, 0x20, 0xc0, 0x09], Cmp::Bits, |a, b, _| to_bytes(_mm_insert_epi8::<9>(from_bytes(a), b[0] as i32)));
-    xmm_case!("pinsrb m 5", [0x66, 0x0f, 0x3a, 0x20, 0x41, 0x10, 0x05], Cmp::Bits, |a, b, _| to_bytes(_mm_insert_epi8::<5>(from_bytes(a), b[0] as i32)));
-    xmm_case!("pinsrw r64 6", [0x66, 0x48, 0x0f, 0xc4, 0xc0, 0x06], Cmp::Bits, |a, b, _| to_bytes(_mm_insert_epi16::<6>(from_bytes(a), u16::from_le_bytes([b[0], b[1]]) as i32)));
-    xmm_case!("pinsrd r 2", [0x66, 0x0f, 0x3a, 0x22, 0xc0, 0x02], Cmp::Bits, |a, b, _| to_bytes(_mm_insert_epi32::<2>(from_bytes(a), i32::from_le_bytes(b[0..4].try_into().unwrap()))));
-    xmm_case!("pinsrd m 3", [0x66, 0x0f, 0x3a, 0x22, 0x41, 0x10, 0x03], Cmp::Bits, |a, b, _| to_bytes(_mm_insert_epi32::<3>(from_bytes(a), i32::from_le_bytes(b[0..4].try_into().unwrap()))));
-    xmm_case!("pinsrq r 1", [0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc0, 0x01], Cmp::Bits, |a, b, _| to_bytes(_mm_insert_epi64::<1>(from_bytes(a), i64::from_le_bytes(b[0..8].try_into().unwrap()))));
-    xmm_case!("pinsrq m 0", [0x66, 0x48, 0x0f, 0x3a, 0x22, 0x41, 0x10, 0x00], Cmp::Bits, |a, b, _| to_bytes(_mm_insert_epi64::<0>(from_bytes(a), i64::from_le_bytes(b[0..8].try_into().unwrap()))));
+    xmm_case!(
+        "pinsrb r 9",
+        [0x66, 0x0f, 0x3a, 0x20, 0xc0, 0x09],
+        Cmp::Bits,
+        |a, b, _| to_bytes(_mm_insert_epi8::<9>(from_bytes(a), b[0] as i32))
+    );
+    xmm_case!(
+        "pinsrb m 5",
+        [0x66, 0x0f, 0x3a, 0x20, 0x41, 0x10, 0x05],
+        Cmp::Bits,
+        |a, b, _| to_bytes(_mm_insert_epi8::<5>(from_bytes(a), b[0] as i32))
+    );
+    xmm_case!(
+        "pinsrw r64 6",
+        [0x66, 0x48, 0x0f, 0xc4, 0xc0, 0x06],
+        Cmp::Bits,
+        |a, b, _| to_bytes(_mm_insert_epi16::<6>(
+            from_bytes(a),
+            u16::from_le_bytes([b[0], b[1]]) as i32
+        ))
+    );
+    xmm_case!(
+        "pinsrd r 2",
+        [0x66, 0x0f, 0x3a, 0x22, 0xc0, 0x02],
+        Cmp::Bits,
+        |a, b, _| to_bytes(_mm_insert_epi32::<2>(
+            from_bytes(a),
+            i32::from_le_bytes(b[0..4].try_into().unwrap())
+        ))
+    );
+    xmm_case!(
+        "pinsrd m 3",
+        [0x66, 0x0f, 0x3a, 0x22, 0x41, 0x10, 0x03],
+        Cmp::Bits,
+        |a, b, _| to_bytes(_mm_insert_epi32::<3>(
+            from_bytes(a),
+            i32::from_le_bytes(b[0..4].try_into().unwrap())
+        ))
+    );
+    xmm_case!(
+        "pinsrq r 1",
+        [0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc0, 0x01],
+        Cmp::Bits,
+        |a, b, _| to_bytes(_mm_insert_epi64::<1>(
+            from_bytes(a),
+            i64::from_le_bytes(b[0..8].try_into().unwrap())
+        ))
+    );
+    xmm_case!(
+        "pinsrq m 0",
+        [0x66, 0x48, 0x0f, 0x3a, 0x22, 0x41, 0x10, 0x00],
+        Cmp::Bits,
+        |a, b, _| to_bytes(_mm_insert_epi64::<0>(
+            from_bytes(a),
+            i64::from_le_bytes(b[0..8].try_into().unwrap())
+        ))
+    );
 
     // Pextrb / Pextrd / Pextrq (reg32, reg64, mem)
     v.push(Case {
@@ -320,12 +518,12 @@ unsafe fn build_cases() -> Vec<Case> {
     v.push(Case {
         name: "popcnt16 + zf",
         code: vec![
-            0x4c, 0x8b, 0x01,                   // mov r8, [rcx]
+            0x4c, 0x8b, 0x01, // mov r8, [rcx]
             0x48, 0xb8, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, // movabs rax, 0x5555...
             0x66, 0xf3, 0x41, 0x0f, 0xb8, 0xc0, // popcnt ax, r8w
-            0x41, 0x0f, 0x94, 0xc1,             // setz r9b
-            0x48, 0x89, 0x02,                   // mov [rdx], rax
-            0x44, 0x88, 0x4a, 0x08,             // mov [rdx+8], r9b
+            0x41, 0x0f, 0x94, 0xc1, // setz r9b
+            0x48, 0x89, 0x02, // mov [rdx], rax
+            0x44, 0x88, 0x4a, 0x08, // mov [rdx+8], r9b
             0xc3,
         ],
         cmp: Cmp::Bits,
@@ -341,13 +539,11 @@ unsafe fn build_cases() -> Vec<Case> {
     v.push(Case {
         name: "popcnt32 + zf",
         code: vec![
-            0x4c, 0x8b, 0x01,                   // mov r8, [rcx]
-            0x48, 0xb8, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-            0xf3, 0x41, 0x0f, 0xb8, 0xc0,       // popcnt eax, r8d
-            0x41, 0x0f, 0x94, 0xc1,             // setz r9b
-            0x48, 0x89, 0x02,
-            0x44, 0x88, 0x4a, 0x08,
-            0xc3,
+            0x4c, 0x8b, 0x01, // mov r8, [rcx]
+            0x48, 0xb8, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0xf3, 0x41, 0x0f, 0xb8,
+            0xc0, // popcnt eax, r8d
+            0x41, 0x0f, 0x94, 0xc1, // setz r9b
+            0x48, 0x89, 0x02, 0x44, 0x88, 0x4a, 0x08, 0xc3,
         ],
         cmp: Cmp::Bits,
         want: Box::new(|inp| {
@@ -361,12 +557,10 @@ unsafe fn build_cases() -> Vec<Case> {
     v.push(Case {
         name: "popcnt64 + zf",
         code: vec![
-            0x4c, 0x8b, 0x01,                   // mov r8, [rcx]
-            0xf3, 0x49, 0x0f, 0xb8, 0xc0,       // popcnt rax, r8
-            0x41, 0x0f, 0x94, 0xc1,             // setz r9b
-            0x48, 0x89, 0x02,
-            0x44, 0x88, 0x4a, 0x08,
-            0xc3,
+            0x4c, 0x8b, 0x01, // mov r8, [rcx]
+            0xf3, 0x49, 0x0f, 0xb8, 0xc0, // popcnt rax, r8
+            0x41, 0x0f, 0x94, 0xc1, // setz r9b
+            0x48, 0x89, 0x02, 0x44, 0x88, 0x4a, 0x08, 0xc3,
         ],
         cmp: Cmp::Bits,
         want: Box::new(|inp| {
@@ -411,12 +605,8 @@ fn m4a_simd_and_popcnt_match_host_cpu() {
     }
     let cases = unsafe { build_cases() };
     let mut s = 0x1234_5678_9abc_def1u64;
-    let mut ins: Vec<[u8; 48]> = Vec::new();
     // Edge-case vectors (zeros, all-ones, signed/unsigned boundaries, float specials)
-    ins.push([0u8; 48]);
-    ins.push([0xffu8; 48]);
-    ins.push([0x80u8; 48]);
-    ins.push([0x7fu8; 48]);
+    let mut ins: Vec<[u8; 48]> = vec![[0u8; 48], [0xffu8; 48], [0x80u8; 48], [0x7fu8; 48]];
     let f32s: [f32; 8] = [0.0, -0.0, 1.0, -2.5, 1e20, -1e-20, f32::INFINITY, f32::NAN];
     for _ in 0..200 {
         let mut blk = [0u8; 48];
@@ -452,7 +642,10 @@ fn m4a_simd_and_popcnt_match_host_cpu() {
 
     let mut failures = Vec::new();
     for (idx, c) in cases.iter().enumerate() {
-        let conf = Config { export_funcs: true, ..Config::default() };
+        let conf = Config {
+            export_funcs: true,
+            ..Config::default()
+        };
         let comp = match compile(&pe(&c.code), &[0x401000], &[], &conf) {
             Ok(x) => x,
             Err(e) => {
@@ -467,9 +660,19 @@ fn m4a_simd_and_popcnt_match_host_cpu() {
         let w = dir.join(format!("c-{idx}.wasm"));
         let outp = dir.join(format!("o-{idx}.bin"));
         std::fs::write(&w, &comp.wasm).unwrap();
-        let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).output().unwrap();
+        let o = Command::new("node")
+            .arg(&js)
+            .arg(&w)
+            .arg(&inp)
+            .arg(&outp)
+            .output()
+            .unwrap();
         if !o.status.success() {
-            failures.push(format!("{}: node failed: {}", c.name, String::from_utf8_lossy(&o.stderr)));
+            failures.push(format!(
+                "{}: node failed: {}",
+                c.name,
+                String::from_utf8_lossy(&o.stderr)
+            ));
             continue;
         }
         let got = std::fs::read(&outp).unwrap();
@@ -477,7 +680,10 @@ fn m4a_simd_and_popcnt_match_host_cpu() {
             let want = (c.want)(blk);
             let g: [u8; 16] = got[16 * k..16 * k + 16].try_into().unwrap();
             if !same(c.cmp, &g, &want) {
-                failures.push(format!("{}: case #{k} mismatch\n  want {:02x?}\n  got  {:02x?}", c.name, want, g));
+                failures.push(format!(
+                    "{}: case #{k} mismatch\n  want {:02x?}\n  got  {:02x?}",
+                    c.name, want, g
+                ));
                 break;
             }
         }
@@ -496,10 +702,10 @@ fn sse3_fp_hybrid_tls_fast_and_slow_match_host() {
     #[target_feature(enable = "sse3")]
     unsafe fn eval(idx: usize, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
         match idx {
-            0 => std::mem::transmute(_mm_hadd_ps(to_ps(a), to_ps(b))),
-            1 => std::mem::transmute(_mm_hadd_pd(to_pd(a), to_pd(b))),
-            2 => std::mem::transmute(_mm_addsub_ps(to_ps(a), to_ps(b))),
-            _ => std::mem::transmute(_mm_addsub_pd(to_pd(a), to_pd(b))),
+            0 => std::mem::transmute::<__m128, [u8; 16]>(_mm_hadd_ps(to_ps(a), to_ps(b))),
+            1 => std::mem::transmute::<__m128d, [u8; 16]>(_mm_hadd_pd(to_pd(a), to_pd(b))),
+            2 => std::mem::transmute::<__m128, [u8; 16]>(_mm_addsub_ps(to_ps(a), to_ps(b))),
+            _ => std::mem::transmute::<__m128d, [u8; 16]>(_mm_addsub_pd(to_pd(a), to_pd(b))),
         }
     }
     let specs: &[(&str, [u8; 4], Cmp)] = &[
@@ -593,8 +799,19 @@ fs.writeFileSync(outF, out);
         std::fs::write(&w, &comp.wasm).unwrap();
         for mx in ["1fa0", "1f80"] {
             let outp = dir.join(format!("{name}-{mx}.bin"));
-            let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).arg(mx).output().unwrap();
-            assert!(o.status.success(), "{name} mx={mx}: {}", String::from_utf8_lossy(&o.stderr));
+            let o = Command::new("node")
+                .arg(&js)
+                .arg(&w)
+                .arg(&inp)
+                .arg(&outp)
+                .arg(mx)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{name} mx={mx}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             let got = std::fs::read(&outp).unwrap();
             for k in 0..vals.len() {
                 let a: [u8; 16] = flat[32 * k..32 * k + 16].try_into().unwrap();

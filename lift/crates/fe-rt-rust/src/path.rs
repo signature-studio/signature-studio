@@ -189,9 +189,7 @@ pub fn parse_path_slices(
             if cl == 1 && comp[0] == b'.' as u16 {
                 // Current directory segment
             } else if cl == 2 && comp[0] == b'.' as u16 && comp[1] == b'.' as u16 {
-                if n > 0 {
-                    n -= 1;
-                }
+                n = n.saturating_sub(1);
             } else {
                 let wild_ok = wild == 2 || (wild == 1 && j == s.len());
                 let (comp_bad, comp_wild) = validate_component(comp, wild_ok);
@@ -204,7 +202,10 @@ pub fn parse_path_slices(
                 if n >= out.len() {
                     return Err(PathError::TooManyComponents);
                 }
-                out[n] = FleRtWSlice { ptr: comp.as_ptr(), len: cl };
+                out[n] = FleRtWSlice {
+                    ptr: comp.as_ptr(),
+                    len: cl,
+                };
                 n += 1;
             }
         }
@@ -219,7 +220,12 @@ pub fn parse_path_slices(
 
 /// C ABI entry point called by `fle_vfs.c:parse_units`.
 /// Returns `0` on success, `1` for invalid Win32 name (`ERROR_INVALID_NAME`), `-1` for component limit overflow.
+///
+/// # Safety
+/// Non-null pointer arguments must be valid for reads/writes of their stated lengths (`s`/`len`,
+/// `cwd`/`cwd_n`, `out`/`out_cap`) and scalar out-pointers (`out_n`, `out_trail`, `out_wild`).
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn fle_rt_path_parse(
     s: *const u16,
     len: usize,
@@ -270,15 +276,25 @@ pub unsafe extern "C" fn fle_rt_path_parse(
 }
 
 /// C ABI entry point called by `fle_vfs.c` host-side component validation.
+///
+/// # Safety
+/// If `c` is non-null and `cl > 0`, `c` must point to `cl` readable `u16` elements.
 #[no_mangle]
 pub unsafe extern "C" fn fle_rt_is_windows_device(c: *const u16, cl: usize) -> i32 {
     if c.is_null() || cl == 0 {
         return 0;
     }
-    if is_windows_device_name(core::slice::from_raw_parts(c, cl)) { 1 } else { 0 }
+    if is_windows_device_name(core::slice::from_raw_parts(c, cl)) {
+        1
+    } else {
+        0
+    }
 }
 
 /// C ABI entry point called by `fle_vfs.c` directory enumeration (`FindFirstFileW`/`ExW`).
+///
+/// # Safety
+/// Non-null `pat`/`name` pointers must be valid for `plen`/`nlen` readable `u16` elements respectively.
 #[no_mangle]
 pub unsafe extern "C" fn fle_rt_wild_match(pat: *const u16, plen: usize, name: *const u16, nlen: usize) -> i32 {
     let p = if pat.is_null() || plen == 0 {
@@ -291,7 +307,11 @@ pub unsafe extern "C" fn fle_rt_wild_match(pat: *const u16, plen: usize, name: *
     } else {
         core::slice::from_raw_parts(name, nlen)
     };
-    if wild_match(p, s) { 1 } else { 0 }
+    if wild_match(p, s) {
+        1
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -309,9 +329,18 @@ mod tests {
         let cwd_bufs: Vec<Vec<u16>> = cwd_parts.iter().map(|c| w(c)).collect();
         let cwd_slices: Vec<FleRtWSlice> = cwd_bufs
             .iter()
-            .map(|b| FleRtWSlice { ptr: b.as_ptr(), len: b.len() })
+            .map(|b| FleRtWSlice {
+                ptr: b.as_ptr(),
+                len: b.len(),
+            })
             .collect();
-        let mut out = vec![FleRtWSlice { ptr: core::ptr::null(), len: 0 }; 640];
+        let mut out = vec![
+            FleRtWSlice {
+                ptr: core::ptr::null(),
+                len: 0
+            };
+            640
+        ];
         let (n, trail, has_wild) = parse_path_slices(&s, wild, &cwd_slices, &mut out)?;
         let comps = (0..n)
             .map(|i| {
@@ -358,7 +387,13 @@ mod tests {
         // Contains astral-plane emoji (surrogate pair U+D83C U+DFB5 = 🎵) + Japanese kanji
         let path = "C:\\Users\\user\\音楽_🎵_トラック\\曲名🎹.flp";
         let s = w(path);
-        let mut out = vec![FleRtWSlice { ptr: core::ptr::null(), len: 0 }; 32];
+        let mut out = vec![
+            FleRtWSlice {
+                ptr: core::ptr::null(),
+                len: 0
+            };
+            32
+        ];
         let (n, trail, wild) = parse_path_slices(&s, 0, &[], &mut out).unwrap();
         assert_eq!(n, 4);
         assert!(!trail);
@@ -389,7 +424,11 @@ mod tests {
             r"C:\Users\bad:stream\file.txt",
             "C:\\Users\\ctrl\x07char",
         ] {
-            assert_eq!(parse_str(bad, 0, &[]), Err(PathError::InvalidName), "expected InvalidName for {bad:?}");
+            assert_eq!(
+                parse_str(bad, 0, &[]),
+                Err(PathError::InvalidName),
+                "expected InvalidName for {bad:?}"
+            );
         }
         // 255-unit component succeeds; 256-unit component fails
         let ok255 = format!(r"C:\{}", "a".repeat(255));
@@ -413,8 +452,14 @@ mod tests {
         assert!(has_wild);
         // Component capacity overflow returns TooManyComponents
         let s = w(r"C:\a\b\c\d");
-        let mut tiny = [FleRtWSlice { ptr: core::ptr::null(), len: 0 }; 3];
-        assert_eq!(parse_path_slices(&s, 0, &[], &mut tiny), Err(PathError::TooManyComponents));
+        let mut tiny = [FleRtWSlice {
+            ptr: core::ptr::null(),
+            len: 0,
+        }; 3];
+        assert_eq!(
+            parse_path_slices(&s, 0, &[], &mut tiny),
+            Err(PathError::TooManyComponents)
+        );
     }
 
     #[test]
@@ -452,14 +497,23 @@ mod tests {
             assert!(parse_str(ok, 0, &[]).is_ok(), "expected Ok for {ok:?}");
         }
         // Repeated slashes & deeply nested 100-level valid path
-        let deep = format!("C:\\\\{}", (0..100).map(|i| format!("d{i}")).collect::<Vec<_>>().join("///"));
+        let deep = format!(
+            "C:\\\\{}",
+            (0..100).map(|i| format!("d{i}")).collect::<Vec<_>>().join("///")
+        );
         let (c, trail, _) = parse_str(&deep, 0, &[]).unwrap();
         assert_eq!(c.len(), 100);
         assert!(!trail);
 
         // Lone UTF-16 surrogate code unit (unpaired 0xD800) preserved verbatim without panic
         let raw_lone: Vec<u16> = vec![b'C' as u16, b':' as u16, b'\\' as u16, 0xD800, b'x' as u16];
-        let mut out = vec![FleRtWSlice { ptr: core::ptr::null(), len: 0 }; 8];
+        let mut out = vec![
+            FleRtWSlice {
+                ptr: core::ptr::null(),
+                len: 0
+            };
+            8
+        ];
         let (n, _, _) = parse_path_slices(&raw_lone, 0, &[], &mut out).unwrap();
         assert_eq!(n, 1);
         let seg = unsafe { core::slice::from_raw_parts(out[0].ptr, out[0].len) };

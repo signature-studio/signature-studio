@@ -6,7 +6,7 @@
 //!    missing the tests fail, with the default path missing they print SKIPPED and pass). The expected numbers were measured
 //!    from the DLL bytes by an independent Python reader (942 / 895 / 46 / 1), not read back from this crate.
 
-use fe_pe::inittable::{UnitKind, INIT_COUNT_VA, INIT_CONTEXT_VA, INIT_TABLE_HEADER_VA};
+use fe_pe::inittable::{UnitKind, INIT_CONTEXT_VA, INIT_COUNT_VA, INIT_TABLE_HEADER_VA};
 use fe_pe::{Pe, PeError};
 use std::path::PathBuf;
 
@@ -164,11 +164,17 @@ fn tsv_has_the_run_rank_of_runnable_units_only() {
 fn entry_lea_gives_the_header() {
     let img = good();
     let pe = Pe::parse(&img).unwrap();
-    assert_eq!(pe.entry_header_reference(), Some((IMAGE_BASE + 0x1002, IMAGE_BASE + 0x1100)));
+    assert_eq!(
+        pe.entry_header_reference(),
+        Some((IMAGE_BASE + 0x1002, IMAGE_BASE + 0x1100))
+    );
     // a backward displacement too (target below the lea)
     let img2 = build(6, IMAGE_BASE + 0x1120, 0x1000);
     let pe2 = Pe::parse(&img2).unwrap();
-    assert_eq!(pe2.entry_header_reference(), Some((IMAGE_BASE + 0x1002, IMAGE_BASE + 0x1000)));
+    assert_eq!(
+        pe2.entry_header_reference(),
+        Some((IMAGE_BASE + 0x1002, IMAGE_BASE + 0x1000))
+    );
 }
 
 #[test]
@@ -192,11 +198,17 @@ fn zero_units_is_an_empty_table() {
 fn a_huge_unit_count_is_refused() {
     let img = build(0x10001, IMAGE_BASE + 0x1120, 0x1100);
     let pe = Pe::parse(&img).unwrap();
-    assert!(matches!(pe.init_table(IMAGE_BASE + 0x1100), Err(PeError::LimitExceeded(_))));
+    assert!(matches!(
+        pe.init_table(IMAGE_BASE + 0x1100),
+        Err(PeError::LimitExceeded(_))
+    ));
     // the limit itself passes the count check and then fails on the table running past the section
     let img = build(0x10000, IMAGE_BASE + 0x1120, 0x1100);
     let pe = Pe::parse(&img).unwrap();
-    assert!(!matches!(pe.init_table(IMAGE_BASE + 0x1100), Err(PeError::LimitExceeded(_))));
+    assert!(!matches!(
+        pe.init_table(IMAGE_BASE + 0x1100),
+        Err(PeError::LimitExceeded(_))
+    ));
 }
 
 #[test]
@@ -238,7 +250,11 @@ fn load() -> Option<Vec<u8>> {
 fn real_dll_counts() {
     let Some(d) = load() else { return };
     let pe = Pe::parse(&d).unwrap();
-    assert_eq!(pe.entry_header_reference(), Some((0x1376858, 0x13768b0)), "DllMain's lea rdx at 0x1376858");
+    assert_eq!(
+        pe.entry_header_reference(),
+        Some((0x1376858, 0x13768b0)),
+        "DllMain's lea rdx at 0x1376858"
+    );
     let t = pe.init_table(0x13768b0).unwrap();
     assert_eq!(t.unit_count, 942);
     assert_eq!(t.units_va, 0x13768e0);
@@ -258,11 +274,25 @@ fn real_dll_known_units() {
     let u = |i: usize| (t.units[i].proc_va, t.units[i].kind);
     assert_eq!(u(0), (0x41e7e0, UnitKind::Runnable));
     assert_eq!(u(1), (0x41ce10, UnitKind::Runnable));
-    assert_eq!(u(17), (0x455790, UnitKind::Runnable), "the unit that the decision 0046 run stopped in");
+    assert_eq!(
+        u(17),
+        (0x455790, UnitKind::Runnable),
+        "the unit that the decision 0046 run stopped in"
+    );
     assert_eq!(u(29), (0x13a9390, UnitKind::Empty));
-    assert_eq!(u(114), (0x623840, UnitKind::Runnable), "the unit in progress at the LoadCursorW stop");
+    assert_eq!(
+        u(114),
+        (0x623840, UnitKind::Runnable),
+        "the unit in progress at the LoadCursorW stop"
+    );
     assert_eq!(u(941), (0, UnitKind::NoProc));
-    assert!(t.units.iter().filter(|u| u.kind == UnitKind::Empty).all(|u| u.proc_va == 0x13a9390), "all 46 empty units share one proc");
+    assert!(
+        t.units
+            .iter()
+            .filter(|u| u.kind == UnitKind::Empty)
+            .all(|u| u.proc_va == 0x13a9390),
+        "all 46 empty units share one proc"
+    );
     // run_rank of unit 114: 111th runnable unit (29, 38, 39, 105 are empty before it: 114 + 1 - 4)
     let tsv = t.to_tsv();
     let line = tsv.lines().find(|l| l.starts_with("114\t")).unwrap();

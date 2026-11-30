@@ -117,22 +117,38 @@ fn run_node(wasm: &[u8], cases: &str, tag: &str) -> Vec<Vec<u64>> {
     std::fs::write(dir.join("t.wasm"), wasm).unwrap();
     std::fs::write(dir.join("cases.json"), cases).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.json")).output().unwrap();
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.json"))
+        .output()
+        .unwrap();
     assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
     let txt = std::fs::read_to_string(dir.join("out.json")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     // each case: its 16 registers, then its `read` words
-    txt.split("{\"regs\":[").skip(1).map(|c| {
-        let re = c.find(']').unwrap();
-        let mut v: Vec<u64> = c[..re].split(',').map(|x| x.trim_matches('"').parse().unwrap()).collect();
-        let rest = &c[re..];
-        let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
-        let me = ms.find(']').unwrap();
-        v.extend(ms[..me].split(',').filter(|x| !x.is_empty()).map(|x| x.trim_matches('"').parse::<u64>().unwrap()));
-        v
-    }).collect()
+    txt.split("{\"regs\":[")
+        .skip(1)
+        .map(|c| {
+            let re = c.find(']').unwrap();
+            let mut v: Vec<u64> = c[..re]
+                .split(',')
+                .map(|x| x.trim_matches('"').parse().unwrap())
+                .collect();
+            let rest = &c[re..];
+            let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
+            let me = ms.find(']').unwrap();
+            v.extend(
+                ms[..me]
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.trim_matches('"').parse::<u64>().unwrap()),
+            );
+            v
+        })
+        .collect()
 }
-
 
 static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -144,12 +160,22 @@ fn compile_one(code: &[u8], share: bool) -> fe_wasmgen::Compiled {
     let c = compile(&pe(&[(0, code)]), &[0x401000], &[], &conf()).unwrap_or_else(|e| panic!("compile: {e}"));
     locshare::LOCSHARE_OFF.store(false, Relaxed);
     locshare::LOCSHARE_VERIFY.store(false, Relaxed);
-    assert!(c.fidx.contains_key(&0x401000), "not lowered: {:?}", c.report.rows.iter().find(|r| r.va == 0x401000).map(|r| r.status.clone()));
+    assert!(
+        c.fidx.contains_key(&0x401000),
+        "not lowered: {:?}",
+        c.report
+            .rows
+            .iter()
+            .find(|r| r.va == 0x401000)
+            .map(|r| r.status.clone())
+    );
     c
 }
 
+type OutTriple = (u64, u64, u64);
+
 /// runs `f_401000` of both builds on every input (rcx, rdx, r8, r9) and returns the rax (index 0), rsi (6) and r9 (9) words of each (only rax is an output of the functions below)
-fn both(code: &[u8], inputs: &[[u64; 4]], tag: &str) -> (Vec<(u64, u64, u64)>, Vec<(u64, u64, u64)>, bool) {
+fn both(code: &[u8], inputs: &[[u64; 4]], tag: &str) -> (Vec<OutTriple>, Vec<OutTriple>, bool) {
     let off = compile_one(code, false);
     let on = compile_one(code, true);
     let cases: Vec<String> = inputs

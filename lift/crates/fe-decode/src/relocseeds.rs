@@ -27,9 +27,16 @@ pub struct RelocSeeds {
 
 pub fn reloc_seeds(pe: &Pe<'_>) -> Result<RelocSeeds, String> {
     let text = Text::from_pe(pe)?;
-    let starts: BTreeSet<u64> = pe.function_start_vas().map_err(|e| format!("pdata: {e}"))?.into_iter().collect();
+    let starts: BTreeSet<u64> = pe
+        .function_start_vas()
+        .map_err(|e| format!("pdata: {e}"))?
+        .into_iter()
+        .collect();
     let slots = pe.dir64_relocation_vas().map_err(|e| format!("reloc: {e}"))?;
-    let mut out = RelocSeeds { slots: slots.len(), ..Default::default() };
+    let mut out = RelocSeeds {
+        slots: slots.len(),
+        ..Default::default()
+    };
     let mut values: BTreeSet<u64> = BTreeSet::new();
     for slot in slots {
         let bytes = pe.va_to_rva(slot).ok().and_then(|rva| pe.slice_at_rva(rva, 8).ok());
@@ -63,9 +70,15 @@ pub fn reloc_pdata_seeds(pe: &Pe<'_>) -> Result<Vec<u64>, String> {
 /// targets are other functions, so the analysis has no function entry for them).
 pub fn rva_tables(text: &str) -> Result<Vec<(u32, usize)>, String> {
     let mut out = Vec::new();
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    for l in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         let f: Vec<&str> = l.split_whitespace().collect();
-        let rva = f.first().and_then(|r| u32::from_str_radix(r.trim_start_matches("0x"), 16).ok());
+        let rva = f
+            .first()
+            .and_then(|r| u32::from_str_radix(r.trim_start_matches("0x"), 16).ok());
         let n = f.get(1).and_then(|n| n.parse::<usize>().ok());
         let (Some(rva), Some(n), 2) = (rva, n, f.len()) else {
             return Err(format!("bad table row: {l}"));
@@ -81,7 +94,9 @@ pub fn rva_table_seeds(pe: &Pe<'_>, tables: &[(u32, usize)]) -> Result<Vec<u64>,
     let base = pe.optional.image_base;
     let mut out = BTreeSet::new();
     for &(rva, n) in tables {
-        let raw = pe.slice_at_rva(rva, 4 * n).map_err(|e| format!("table {rva:#x}: {e}"))?;
+        let raw = pe
+            .slice_at_rva(rva, 4 * n)
+            .map_err(|e| format!("table {rva:#x}: {e}"))?;
         for k in 0..n {
             let v = u32::from_le_bytes(raw[4 * k..4 * k + 4].try_into().unwrap());
             let va = base + v as u64;

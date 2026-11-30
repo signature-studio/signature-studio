@@ -9,6 +9,7 @@
 //!   (table-relative, T = 0x5604f4, N = 0x22).
 //! - 0x563298: `cmp ecx,0x1e; ja; mov eax,-3; mov edi,1; movsxd rcx,[r15+rcx*4]; add rcx,r15; jmp rcx`
 //!   (table-relative, r15 = lea 0x564b08 on every path, N = 0x1e, the guard is in front of the idiom with two instructions between).
+//!
 //! Balance (the same two forms at 0x54a9b6 and 0x54e5e8) and FLEngine (its three annotated tables are unchanged) are checked too.
 
 use fe_decode::{analyze_with_pdata, survey, Origin, Resolved, Select};
@@ -59,10 +60,18 @@ fn sytrus_guard_in_memory_table_at_0x44f271_is_recognised() {
     let (n, rel, cases) = msvc(&a, va);
     assert_eq!((n, rel), (0x1e, false));
     assert!(a.jumptabs[&va].cases.iter().any(|&(_, t)| t == pe.rva_to_va(0x44f273)));
-    assert!(matches!(a.jumptabs[&va].origin, Origin::Msvc { t2: 0x4520d0, .. }), "{:?}", a.jumptabs[&va].origin);
+    assert!(
+        matches!(a.jumptabs[&va].origin, Origin::Msvc { t2: 0x4520d0, .. }),
+        "{:?}",
+        a.jumptabs[&va].origin
+    );
     assert!(cases > 0);
     assert_eq!(a.resolved[&va], Resolved::Unresolved);
-    assert!(a.closure.msvc_rejected.iter().all(|(v, _)| *v != va), "{:?}", a.closure.msvc_rejected);
+    assert!(
+        a.closure.msvc_rejected.iter().all(|(v, _)| *v != va),
+        "{:?}",
+        a.closure.msvc_rejected
+    );
     assert_eq!(s.misrecognized, 0);
 }
 
@@ -82,7 +91,9 @@ fn sytrus_table_relative_movsxd_tables_are_recognised() {
 
 #[test]
 fn balance_table_relative_movsxd_tables_are_recognised() {
-    let Some(data) = load("BALANCE_PE", BALANCE) else { return };
+    let Some(data) = load("BALANCE_PE", BALANCE) else {
+        return;
+    };
     let (pe, a, s) = check_dll(&data);
     assert_eq!(msvc(&a, pe.rva_to_va(0x14a9b6)).0, 0x22);
     assert_eq!(msvc(&a, pe.rva_to_va(0x14e5e8)).0, 0x1e);
@@ -92,7 +103,9 @@ fn balance_table_relative_movsxd_tables_are_recognised() {
 
 #[test]
 fn flengine_annotated_tables_are_unchanged_and_no_table_is_missed() {
-    let Some(data) = load("FLENGINE_PE", FLENGINE) else { return };
+    let Some(data) = load("FLENGINE_PE", FLENGINE) else {
+        return;
+    };
     let (_, a, s) = check_dll(&data);
     assert_eq!(a.jumptabs.values().filter(|t| t.origin == Origin::Annotated).count(), 3);
     assert_eq!(s.unrecognized_table_shape, 0, "{s:?}");

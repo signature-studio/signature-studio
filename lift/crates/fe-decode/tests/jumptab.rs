@@ -94,7 +94,14 @@ fn table_targets_enter_the_closure_and_are_recorded() {
     assert_eq!(a.closure.indirect.by_kind["jmp:unresolved"], 0);
     let t = &a.jumptabs[&(IB + 0x1000)];
     assert_eq!(t.select, Select::Target);
-    assert_eq!(t.cases, vec![(IB + 0x1020, IB + 0x1020), (IB + 0x1024, IB + 0x1024), (IB + 0x1028, IB + 0x1028)]);
+    assert_eq!(
+        t.cases,
+        vec![
+            (IB + 0x1020, IB + 0x1020),
+            (IB + 0x1024, IB + 0x1024),
+            (IB + 0x1028, IB + 0x1028)
+        ]
+    );
 }
 
 #[test]
@@ -106,7 +113,13 @@ fn a_target_outside_the_function_drops_the_table() {
     assert_eq!(a.closure.jumptabs, 0);
     assert_eq!(a.closure.instructions, 1);
     assert_eq!(a.closure.jumptab_rejected.len(), 1);
-    assert!(a.closure.jumptab_rejected[0].1.contains("outside the annotated function"), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected[0]
+            .1
+            .contains("outside the annotated function"),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     assert!(a.jumptabs.is_empty());
 }
 
@@ -149,7 +162,9 @@ fn a_spec_whose_bytes_differ_is_rejected() {
 fn load() -> Option<Vec<u8>> {
     let path = std::env::var("FLENGINE_DLL")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll"));
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll")
+        });
     match std::fs::read(&path) {
         Ok(d) => Some(d),
         Err(_) => {
@@ -166,7 +181,11 @@ fn real_dll_four_tables_pass_all_checks() {
     let with = fe_decode::analyze(&pe).unwrap();
     let without = analyze_with_specs(&pe, &[], &[]).unwrap();
     // seeds of the default closure reach f_40d210 only; the three switch functions are not in it
-    assert!(with.closure.jumptab_rejected.is_empty(), "{:?}", with.closure.jumptab_rejected);
+    assert!(
+        with.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        with.closure.jumptab_rejected
+    );
     assert!(with.jumptabs.contains_key(&0x40d253));
     assert_eq!(with.jumptabs[&0x40d253].cases.len(), 8);
     assert_eq!(with.jumptabs[&0x40d253].select, Select::Slot);
@@ -180,7 +199,11 @@ fn real_dll_four_tables_pass_all_checks() {
         let seeds = fe_decode::pdata_seeds(&pe).unwrap();
         analyze_with_specs(&pe, &seeds, &[]).unwrap()
     };
-    assert!(all.closure.jumptab_rejected.is_empty(), "{:?}", all.closure.jumptab_rejected);
+    assert!(
+        all.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        all.closure.jumptab_rejected
+    );
     assert_eq!(all.closure.jumptabs, 4);
     assert_eq!(all.jumptabs[&0x5e5eb6].cases.len(), 5, "35 entries, 5 distinct targets");
     assert_eq!(all.jumptabs[&0x5e9ae8].cases.len(), 31);
@@ -191,8 +214,16 @@ fn real_dll_four_tables_pass_all_checks() {
     // 3,632 before decision 0102 W3; the 10 instructions of f_40d210's table are in `all0` too now (see the first closure above).
     assert_eq!(all.closure.instructions - all0.closure.instructions, 3_622);
     // every new instruction lies inside one of the four functions
-    let spans = [(0x40d210u64, 0x40d31bu64), (0x5e5860, 0x5e6dd0), (0x5e8da0, 0x5eb3d4), (0x5f05f0, 0x5f167c)];
+    let spans = [
+        (0x40d210u64, 0x40d31bu64),
+        (0x5e5860, 0x5e6dd0),
+        (0x5e8da0, 0x5eb3d4),
+        (0x5f05f0, 0x5f167c),
+    ];
     for va in all.insns.keys().filter(|v| !all0.insns.contains_key(v)) {
-        assert!(spans.iter().any(|&(b, e)| *va >= b && *va < e), "new instruction {va:#x} outside the four functions");
+        assert!(
+            spans.iter().any(|&(b, e)| *va >= b && *va < e),
+            "new instruction {va:#x} outside the four functions"
+        );
     }
 }

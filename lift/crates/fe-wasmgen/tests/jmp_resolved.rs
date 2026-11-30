@@ -66,7 +66,7 @@ fn have(tool: &str) -> bool {
 /// 0x1000: jmp [rip+0x117a] (slot at RVA 0x2180 = 0x401010, in the file range of .pdata); 0x1010: mov dword [rcx],7; ret (a stub that is not a function entry)
 fn code() -> Vec<u8> {
     let mut c = vec![0xff, 0x25, 0x7a, 0x11, 0x00, 0x00];
-    c.extend(std::iter::repeat(0xcc).take(10));
+    c.extend(std::iter::repeat_n(0xcc, 10));
     c.extend([0xc7, 0x01, 0x07, 0x00, 0x00, 0x00, 0xc3]);
     c
 }
@@ -75,9 +75,17 @@ fn code() -> Vec<u8> {
 fn a_jmp_through_a_slot_that_resolves_to_code_is_a_plain_jump() {
     let mut data = pe(&code());
     w64(&mut data, 0x980, 0x401010);
-    let conf = Config { export_funcs: true, ..Config::default() };
+    let conf = Config {
+        export_funcs: true,
+        ..Config::default()
+    };
     let c = compile(&data, &[], &[], &conf).expect("compile");
-    let row = c.report.rows.iter().find(|r| r.va == 0x401000).expect("the function is in the report");
+    let row = c
+        .report
+        .rows
+        .iter()
+        .find(|r| r.va == 0x401000)
+        .expect("the function is in the report");
     assert_eq!(row.status, "ok", "{}", row.status);
     let dir = std::env::temp_dir().join(format!("fe-wasmgen-jmpres-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -108,7 +116,7 @@ fn a_jmp_through_a_slot_that_resolves_to_code_is_a_plain_jump() {
 #[test]
 fn static_calls_call_the_resolved_function_whatever_the_slot_holds() {
     let mut code = vec![0xff, 0x15, 0x7a, 0x11, 0x00, 0x00, 0xc3];
-    code.extend(std::iter::repeat(0xcc).take(9));
+    code.extend(std::iter::repeat_n(0xcc, 9));
     code.extend([0xc7, 0x01, 0x09, 0x00, 0x00, 0x00, 0xc3]);
     let mut data = pe(&code);
     w64(&mut data, 0x980, 0x401010);
@@ -125,7 +133,10 @@ fn static_calls_call_the_resolved_function_whatever_the_slot_holds() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut results = Vec::new();
     {
-        let conf = Config { export_funcs: true, ..Config::default() };
+        let conf = Config {
+            export_funcs: true,
+            ..Config::default()
+        };
         let c = compile(&data, &[], &[], &conf).expect("compile");
         let wasm = dir.join("c1.wasm");
         std::fs::write(&wasm, &c.wasm).unwrap();
@@ -137,7 +148,11 @@ fn static_calls_call_the_resolved_function_whatever_the_slot_holds() {
         )
         .unwrap();
         let o = Command::new("node").arg(&js).arg(&wasm).output().unwrap();
-        results.push(if o.status.success() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { "trap".to_string() });
+        results.push(if o.status.success() {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        } else {
+            "trap".to_string()
+        });
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(results[0], "9", "the resolved function runs; results {results:?}");

@@ -121,7 +121,7 @@ pub fn build(v: Variant) -> Vec<u8> {
         }
         entries.push(0xA000 | (0x00c + 8 * k) as u16);
     }
-    while entries.len() % 2 != 0 {
+    while !entries.len().is_multiple_of(2) {
         entries.push(0);
     }
     let size = 8 + 2 * entries.len() as u32;

@@ -74,7 +74,6 @@ fn rng(s: &mut u64) -> u64 {
     *s
 }
 
-
 struct Form {
     name: &'static str,
     insn: Vec<u8>,
@@ -88,35 +87,90 @@ struct Form {
 fn forms() -> Vec<Form> {
     let mut v = Vec::new();
     for (mem, tail) in [(false, vec![0xc1u8]), (true, vec![0x41, 0x10])] {
-        let nm = |s: &'static str| -> &'static str { Box::leak(format!("{s}{}", if mem { " m128" } else { "" }).into_boxed_str()) };
-        v.push(Form { name: nm("rsqrtps"), insn: [vec![0x0f, 0x52], tail.clone()].concat(), kind: Some(61), imm: 0, sbytes: 16 });
-        v.push(Form { name: nm("rsqrtss"), insn: [vec![0xf3, 0x0f, 0x52], tail.clone()].concat(), kind: Some(62), imm: 0, sbytes: 4 });
-        v.push(Form { name: nm("rcpps"), insn: [vec![0x0f, 0x53], tail.clone()].concat(), kind: Some(63), imm: 0, sbytes: 16 });
+        let nm = |s: &'static str| -> &'static str {
+            Box::leak(format!("{s}{}", if mem { " m128" } else { "" }).into_boxed_str())
+        };
+        v.push(Form {
+            name: nm("rsqrtps"),
+            insn: [vec![0x0f, 0x52], tail.clone()].concat(),
+            kind: Some(61),
+            imm: 0,
+            sbytes: 16,
+        });
+        v.push(Form {
+            name: nm("rsqrtss"),
+            insn: [vec![0xf3, 0x0f, 0x52], tail.clone()].concat(),
+            kind: Some(62),
+            imm: 0,
+            sbytes: 4,
+        });
+        v.push(Form {
+            name: nm("rcpps"),
+            insn: [vec![0x0f, 0x53], tail.clone()].concat(),
+            kind: Some(63),
+            imm: 0,
+            sbytes: 16,
+        });
         for imm in [0u32, 1, 2, 3, 9] {
-            v.push(Form { name: nm("roundps"), insn: [vec![0x66, 0x0f, 0x3a, 0x08], tail.clone(), vec![imm as u8]].concat(), kind: Some(64), imm, sbytes: 16 });
-            v.push(Form { name: nm("roundpd"), insn: [vec![0x66, 0x0f, 0x3a, 0x09], tail.clone(), vec![imm as u8]].concat(), kind: Some(65), imm, sbytes: 16 });
+            v.push(Form {
+                name: nm("roundps"),
+                insn: [vec![0x66, 0x0f, 0x3a, 0x08], tail.clone(), vec![imm as u8]].concat(),
+                kind: Some(64),
+                imm,
+                sbytes: 16,
+            });
+            v.push(Form {
+                name: nm("roundpd"),
+                insn: [vec![0x66, 0x0f, 0x3a, 0x09], tail.clone(), vec![imm as u8]].concat(),
+                kind: Some(65),
+                imm,
+                sbytes: 16,
+            });
         }
-        v.push(Form { name: nm("movsldup"), insn: [vec![0xf3, 0x0f, 0x12], tail.clone()].concat(), kind: None, imm: 0, sbytes: 16 });
-        v.push(Form { name: nm("movshdup"), insn: [vec![0xf3, 0x0f, 0x16], tail.clone()].concat(), kind: None, imm: 0, sbytes: 16 });
+        v.push(Form {
+            name: nm("movsldup"),
+            insn: [vec![0xf3, 0x0f, 0x12], tail.clone()].concat(),
+            kind: None,
+            imm: 0,
+            sbytes: 16,
+        });
+        v.push(Form {
+            name: nm("movshdup"),
+            insn: [vec![0xf3, 0x0f, 0x16], tail.clone()].concat(),
+            kind: None,
+            imm: 0,
+            sbytes: 16,
+        });
     }
     v
 }
 
-fn lane32(b: &[u8], k: usize) -> u32 { u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()) }
-fn lane64(b: &[u8], k: usize) -> u64 { u64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap()) }
+fn lane32(b: &[u8], k: usize) -> u32 {
+    u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap())
+}
+fn lane64(b: &[u8], k: usize) -> u64 {
+    u64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap())
+}
 
 /// what the JS stub of kind `kind` returns for the operands d, s (16 bytes each) and the immediate
 fn stub(kind: u32, d: &[u8], s: &[u8], imm: u32) -> [u8; 16] {
     let mut r = [0u8; 16];
     match kind {
-        61 => (0..4).for_each(|k| r[4 * k..4 * k + 4].copy_from_slice(&(lane32(s, k) ^ (0x1111_1111u32.wrapping_mul(k as u32 + 1))).to_le_bytes())),
+        61 => (0..4).for_each(|k| {
+            r[4 * k..4 * k + 4]
+                .copy_from_slice(&(lane32(s, k) ^ (0x1111_1111u32.wrapping_mul(k as u32 + 1))).to_le_bytes())
+        }),
         62 => {
             r.copy_from_slice(d);
             r[0..4].copy_from_slice(&(lane32(s, 0) ^ 0x3333_3333).to_le_bytes());
         }
-        63 => (0..4).for_each(|k| r[4 * k..4 * k + 4].copy_from_slice(&lane32(s, k).wrapping_add(k as u32 + 7).to_le_bytes())),
-        64 => (0..4).for_each(|k| r[4 * k..4 * k + 4].copy_from_slice(&lane32(s, k).wrapping_add(imm + 100).to_le_bytes())),
-        _ => (0..2).for_each(|k| r[8 * k..8 * k + 8].copy_from_slice(&lane64(s, k).wrapping_add(imm as u64 + 200).to_le_bytes())),
+        63 => (0..4)
+            .for_each(|k| r[4 * k..4 * k + 4].copy_from_slice(&lane32(s, k).wrapping_add(k as u32 + 7).to_le_bytes())),
+        64 => (0..4)
+            .for_each(|k| r[4 * k..4 * k + 4].copy_from_slice(&lane32(s, k).wrapping_add(imm + 100).to_le_bytes())),
+        _ => (0..2).for_each(|k| {
+            r[8 * k..8 * k + 8].copy_from_slice(&lane64(s, k).wrapping_add(imm as u64 + 200).to_le_bytes())
+        }),
     }
     r
 }
@@ -161,7 +215,15 @@ fn the_c_path_forms_marshal_their_operands_and_the_plain_forms_match_the_host() 
         return;
     }
     let mut s = 0x9e3779b97f4a7c15u64;
-    let ins: Vec<[u8; 32]> = (0..200).map(|_| { let mut b = [0u8; 32]; for l in 0..4 { b[8 * l..8 * l + 8].copy_from_slice(&rng(&mut s).to_le_bytes()); } b }).collect();
+    let ins: Vec<[u8; 32]> = (0..200)
+        .map(|_| {
+            let mut b = [0u8; 32];
+            for l in 0..4 {
+                b[8 * l..8 * l + 8].copy_from_slice(&rng(&mut s).to_le_bytes());
+            }
+            b
+        })
+        .collect();
     let dir = std::env::temp_dir().join(format!("fe-wasmgen-conly-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let flat: Vec<u8> = ins.iter().flat_map(|b| b.iter().copied()).collect();
@@ -171,12 +233,21 @@ fn the_c_path_forms_marshal_their_operands_and_the_plain_forms_match_the_host() 
     std::fs::write(&js, JS).unwrap();
     let mut failures: Vec<String> = Vec::new();
     for f in forms() {
-        let mut code: Vec<u8> = vec![0x0f, 0x10, 0x01, 0x0f, 0x10, 0x49, 0x10];   // movups xmm0,[rcx]; movups xmm1,[rcx+16]
+        let mut code: Vec<u8> = vec![0x0f, 0x10, 0x01, 0x0f, 0x10, 0x49, 0x10]; // movups xmm0,[rcx]; movups xmm1,[rcx+16]
         code.extend_from_slice(&f.insn);
-        code.extend_from_slice(&[0x0f, 0x11, 0x02, 0xc3]);                          // movups [rdx],xmm0; ret
+        code.extend_from_slice(&[0x0f, 0x11, 0x02, 0xc3]); // movups [rdx],xmm0; ret
         let mut ci: HashMap<String, String> = HashMap::new();
         ci.insert("dummy".into(), "fle_imp_dummy".into());
-        let conf = Config { hybrid_r: Some(0x2000), tls_ctx: Some(0x2000), hybrid_x: Some(0x2200), hybrid_mx: Some((0x3000, 0x3100)), c_imports: Some(ci), mem_import: Some(("c".into(), "memory".into())), teb: Some(0x1000), ..Config::default() };
+        let conf = Config {
+            hybrid_r: Some(0x2000),
+            tls_ctx: Some(0x2000),
+            hybrid_x: Some(0x2200),
+            hybrid_mx: Some((0x3000, 0x3100)),
+            c_imports: Some(ci),
+            mem_import: Some(("c".into(), "memory".into())),
+            teb: Some(0x1000),
+            ..Config::default()
+        };
         let comp = match compile(&pe(&code), &[], &[], &conf) {
             Ok(x) => x,
             Err(e) => {
@@ -185,23 +256,47 @@ fn the_c_path_forms_marshal_their_operands_and_the_plain_forms_match_the_host() 
             }
         };
         if !comp.fidx.contains_key(&0x401000) {
-            let st = comp.report.rows.iter().find(|r| r.va == 0x401000).map(|r| r.status.clone()).unwrap_or_default();
+            let st = comp
+                .report
+                .rows
+                .iter()
+                .find(|r| r.va == 0x401000)
+                .map(|r| r.status.clone())
+                .unwrap_or_default();
             failures.push(format!("{}: not lowered: {st}", f.name));
             continue;
         }
         let w = dir.join("t.wasm");
         std::fs::write(&w, &comp.wasm).unwrap();
         if have("wasm-validate") {
-            let o = Command::new("wasm-validate").arg("--enable-all").arg(&w).output().unwrap();
+            let o = Command::new("wasm-validate")
+                .arg("--enable-all")
+                .arg(&w)
+                .output()
+                .unwrap();
             if !o.status.success() {
-                failures.push(format!("{}: wasm-validate: {}", f.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+                failures.push(format!(
+                    "{}: wasm-validate: {}",
+                    f.name,
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                ));
                 continue;
             }
         }
         let outp = dir.join("out.bin");
-        let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).output().unwrap();
+        let o = Command::new("node")
+            .arg(&js)
+            .arg(&w)
+            .arg(&inp)
+            .arg(&outp)
+            .output()
+            .unwrap();
         if !o.status.success() {
-            failures.push(format!("{}: node: {}", f.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+            failures.push(format!(
+                "{}: node: {}",
+                f.name,
+                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+            ));
             continue;
         }
         let got = std::fs::read(&outp).unwrap();
@@ -213,34 +308,53 @@ fn the_c_path_forms_marshal_their_operands_and_the_plain_forms_match_the_host() 
                 Some(kind) => {
                     if calls[k] != (kind as i64) * 1000 + f.imm as i64 {
                         bad += 1;
-                        if first.is_empty() { first = format!("call {} (want kind {} imm {})", calls[k], kind, f.imm); }
+                        if first.is_empty() {
+                            first = format!("call {} (want kind {} imm {})", calls[k], kind, f.imm);
+                        }
                         continue;
                     }
                     let mut sv = [0u8; 16];
                     sv[..f.sbytes].copy_from_slice(&sraw[..f.sbytes]);
                     // the C path's function gets the whole 16 bytes of a register source; the scalar form's upper bytes are not defined by the test
-                    if f.sbytes == 4 { sv[4..].copy_from_slice(&sraw[4..]); }
+                    if f.sbytes == 4 {
+                        sv[4..].copy_from_slice(&sraw[4..]);
+                    }
                     stub(kind, d, &sv, f.imm)
                 }
                 None => {
                     if calls[k] != -1 {
                         bad += 1;
-                        if first.is_empty() { first = "the C path was called".into(); }
+                        if first.is_empty() {
+                            first = "the C path was called".into();
+                        }
                         continue;
                     }
                     let x: __m128 = unsafe { std::mem::transmute::<[u8; 16], __m128>(sraw.try_into().unwrap()) };
-                    let r = unsafe { if f.name.starts_with("movsldup") { _mm_moveldup_ps(x) } else { _mm_movehdup_ps(x) } };
+                    let r = unsafe {
+                        if f.name.starts_with("movsldup") {
+                            _mm_moveldup_ps(x)
+                        } else {
+                            _mm_movehdup_ps(x)
+                        }
+                    };
                     unsafe { std::mem::transmute::<__m128, [u8; 16]>(r) }
                 }
             };
             let g: [u8; 16] = got[16 * k..16 * k + 16].try_into().unwrap();
             if g != want {
                 bad += 1;
-                if first.is_empty() { first = format!("in {:02x?} want {:02x?} got {:02x?}", b, want, g); }
+                if first.is_empty() {
+                    first = format!("in {:02x?} want {:02x?} got {:02x?}", b, want, g);
+                }
             }
         }
         if bad > 0 {
-            failures.push(format!("{} (imm {}): {bad} of {} inputs differ; first: {first}", f.name, f.imm, ins.len()));
+            failures.push(format!(
+                "{} (imm {}): {bad} of {} inputs differ; first: {first}",
+                f.name,
+                f.imm,
+                ins.len()
+            ));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -249,5 +363,11 @@ fn the_c_path_forms_marshal_their_operands_and_the_plain_forms_match_the_host() 
 
 /// the one JSON shape of the stub's call log: a flat array of integers
 fn serde_like(t: &str) -> Vec<i64> {
-    t.trim().trim_start_matches('[').trim_end_matches(']').split(',').filter(|x| !x.trim().is_empty()).map(|x| x.trim().parse().unwrap()).collect()
+    t.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .filter(|x| !x.trim().is_empty())
+        .map(|x| x.trim().parse().unwrap())
+        .collect()
 }

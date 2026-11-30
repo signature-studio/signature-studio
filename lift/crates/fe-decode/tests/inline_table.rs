@@ -96,7 +96,11 @@ fn build(v: Variant) -> Vec<u8> {
     if v.no_lea {
         text(&mut b, 0x1000, &[0x49, 0x89, 0xca, 0x90, 0x90, 0x90, 0x90]); // mov r10,rcx; nop x4
     } else {
-        text(&mut b, 0x1000, &[&[0x4c, 0x8d, 0x15][..], &rel(0x1007, lea_target)].concat());
+        text(
+            &mut b,
+            0x1000,
+            &[&[0x4c, 0x8d, 0x15][..], &rel(0x1007, lea_target)].concat(),
+        );
     }
     if v.scale4 {
         text(&mut b, 0x1007, &[0x41, 0xff, 0x64, 0x92, 0x40]); // jmp [r10+rdx*4+0x40]
@@ -105,7 +109,11 @@ fn build(v: Variant) -> Vec<u8> {
     }
     // the table: 9 slots, the tenth (0x1054) is not a pointer into F
     for k in 0..9u32 {
-        let t = if v.foreign_slot5 && k == 5 { 0x1200 } else { 0x1080 + 0x10 * k };
+        let t = if v.foreign_slot5 && k == 5 {
+            0x1200
+        } else {
+            0x1080 + 0x10 * k
+        };
         text(&mut b, 0x100c + 8 * k, &(IB + t as u64).to_le_bytes());
     }
     text(&mut b, 0x1054, &[0x90; 8]);
@@ -147,29 +155,57 @@ fn the_table_is_the_run_of_relocated_pointers_into_the_function() {
     let img = build(Variant::default());
     let pe = Pe::parse(&img).unwrap();
     let a = analyze(&pe).unwrap();
-    assert_eq!((a.closure.jumptabs, a.closure.inline_tables, a.closure.stub_tables, a.closure.msvc_tables), (1, 1, 0, 0), "{:?}", a.closure.jumptab_rejected);
+    assert_eq!(
+        (
+            a.closure.jumptabs,
+            a.closure.inline_tables,
+            a.closure.stub_tables,
+            a.closure.msvc_tables
+        ),
+        (1, 1, 0, 0),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     let t = &a.jumptabs[&JMP];
     assert_eq!(t.select, Select::Slot);
     assert_eq!(t.origin, Origin::Inline { table: IB + 0x100c });
-    let want: Vec<(u64, u64)> = (0..9u64).map(|k| (IB + 0x100c + 8 * k, IB + 0x1080 + 0x10 * k)).collect();
+    let want: Vec<(u64, u64)> = (0..9u64)
+        .map(|k| (IB + 0x100c + 8 * k, IB + 0x1080 + 0x10 * k))
+        .collect();
     assert_eq!(t.cases, want);
     // every target is a decoded block of the closure, and the jump is no longer counted as unresolved
     for (_, tg) in &t.cases {
         assert!(a.insns.contains_key(tg), "{tg:#x}");
     }
-    assert_eq!(a.closure.indirect.by_kind.get("jmp:inline_table"), Some(&1), "{:?}", a.closure.indirect.by_kind);
-    assert_eq!(a.closure.indirect.by_kind.get("jmp:unresolved").copied().unwrap_or(0), 0, "{:?}", a.closure.indirect.by_kind);
+    assert_eq!(
+        a.closure.indirect.by_kind.get("jmp:inline_table"),
+        Some(&1),
+        "{:?}",
+        a.closure.indirect.by_kind
+    );
+    assert_eq!(
+        a.closure.indirect.by_kind.get("jmp:unresolved").copied().unwrap_or(0),
+        0,
+        "{:?}",
+        a.closure.indirect.by_kind
+    );
     assert!(a.closure.jumptab_rejected.is_empty());
 }
 
 #[test]
 fn the_run_ends_at_a_slot_that_is_not_relocated_or_points_out_of_the_function() {
     // a pointer to another function ends the run at 5 slots
-    let img = build(Variant { foreign_slot5: true, ..Default::default() });
+    let img = build(Variant {
+        foreign_slot5: true,
+        ..Default::default()
+    });
     let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(a.jumptabs[&JMP].cases.len(), 5, "{:?}", a.closure.jumptab_rejected);
     // a slot without a relocation ends it at 7
-    let img = build(Variant { unrelocated_slot7: true, ..Default::default() });
+    let img = build(Variant {
+        unrelocated_slot7: true,
+        ..Default::default()
+    });
     let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
     assert_eq!(a.jumptabs[&JMP].cases.len(), 7);
 }
@@ -177,8 +213,20 @@ fn the_run_ends_at_a_slot_that_is_not_relocated_or_points_out_of_the_function() 
 #[test]
 fn a_table_without_a_relocated_first_slot_or_outside_the_function_is_not_recognised_and_nothing_is_reported() {
     for (label, v) in [
-        ("first slot", Variant { unrelocated_first: true, ..Default::default() }),
-        ("outside", Variant { table_outside: true, ..Default::default() }),
+        (
+            "first slot",
+            Variant {
+                unrelocated_first: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "outside",
+            Variant {
+                table_outside: true,
+                ..Default::default()
+            },
+        ),
     ] {
         let img = build(v);
         let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
@@ -186,24 +234,49 @@ fn a_table_without_a_relocated_first_slot_or_outside_the_function_is_not_recogni
         assert!(a.jumptabs.is_empty(), "{label}");
         // `lea B,[rip+k]; jmp [B+I*8+d]` is a common shape that is simply not this form: the other tests of the workspace assert that
         // `jumptab_rejected` stays empty for the real files, so nothing is reported here either
-        assert!(a.closure.jumptab_rejected.is_empty(), "{label}: {:?}", a.closure.jumptab_rejected);
+        assert!(
+            a.closure.jumptab_rejected.is_empty(),
+            "{label}: {:?}",
+            a.closure.jumptab_rejected
+        );
     }
 }
 
 #[test]
 fn other_shapes_are_not_recognised() {
     // no `lea` right before the jump; scale 4
-    for (label, v) in [("no lea", Variant { no_lea: true, ..Default::default() }), ("scale 4", Variant { scale4: true, ..Default::default() })] {
+    for (label, v) in [
+        (
+            "no lea",
+            Variant {
+                no_lea: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "scale 4",
+            Variant {
+                scale4: true,
+                ..Default::default()
+            },
+        ),
+    ] {
         let img = build(v);
         let a = analyze(&Pe::parse(&img).unwrap()).unwrap();
         assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (0, 0), "{label}");
-        assert!(a.closure.jumptab_rejected.is_empty(), "{label}: {:?}", a.closure.jumptab_rejected);
+        assert!(
+            a.closure.jumptab_rejected.is_empty(),
+            "{label}: {:?}",
+            a.closure.jumptab_rejected
+        );
         assert!(a.jumptabs.is_empty(), "{label}");
     }
 }
 
 fn real(env: &str, default: &str) -> Option<Vec<u8>> {
-    let p = std::env::var_os(env).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(default));
+    let p = std::env::var_os(env)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(default));
     match std::fs::read(&p) {
         Ok(d) => Some(d),
         Err(e) => {
@@ -215,16 +288,25 @@ fn real(env: &str, default: &str) -> Option<Vec<u8>> {
 
 #[test]
 fn flengine_has_the_idiom_once_and_it_stays_annotated() {
-    let Some(data) = real("FLENGINE_PE", "../../../binaries/win64/FLEngine_x64.dll") else { return };
+    let Some(data) = real("FLENGINE_PE", "../../../binaries/win64/FLEngine_x64.dll") else {
+        return;
+    };
     let pe = Pe::parse(&data).unwrap();
     let a = analyze(&pe).unwrap();
-    assert_eq!((a.closure.jumptabs, a.closure.inline_tables), (4, 0), "{:?}", a.closure.jumptab_rejected);
+    assert_eq!(
+        (a.closure.jumptabs, a.closure.inline_tables),
+        (4, 0),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     assert_eq!(a.jumptabs[&0x40d253].origin, Origin::Annotated);
 }
 
 #[test]
 fn quickfontcache_has_the_idiom_at_0x40c163() {
-    let Some(data) = real("QFC_PE", "../../out-qfc/quickfontcache_x64.dll") else { return };
+    let Some(data) = real("QFC_PE", "../../out-qfc/quickfontcache_x64.dll") else {
+        return;
+    };
     let pe = Pe::parse(&data).unwrap();
     let a = analyze(&pe).unwrap();
     // the table follows the jump (0x40c168) with 9 slots (index -8..0), as read from objdump: 0x40c168..0x40c1a8

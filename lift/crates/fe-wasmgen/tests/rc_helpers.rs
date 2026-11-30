@@ -98,7 +98,12 @@ fn operand32(r: &mut Rng, lo: i64, hi: i64) -> u32 {
     };
     let m = mant(r, 23);
     let z = r.below(12) == 0;
-    (((r.next() & 1) as u32) << 31) | (if z { 0 } else { (e.clamp(0, 255) as u32) << 23 | m as u32 } & 0x7fff_ffff)
+    (((r.next() & 1) as u32) << 31)
+        | (if z {
+            0
+        } else {
+            (e.clamp(0, 255) as u32) << 23 | m as u32
+        } & 0x7fff_ffff)
 }
 
 fn win64(x: u64, lo: u64, hi: u64) -> bool {
@@ -116,7 +121,10 @@ fn helpers_match_the_host_cpu() {
         eprintln!("node is missing: skipped");
         return;
     }
-    let n: usize = std::env::var("FLE_RC_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(400_000);
+    let n: usize = std::env::var("FLE_RC_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(400_000);
     let mut m = Module::default();
     let h = add_rc_helpers(&mut m);
     m.exports.push(("addsub64".into(), 0, h.addsub64));
@@ -141,12 +149,21 @@ fn helpers_match_the_host_cpu() {
                     }
                     let sub = r.below(2) == 1;
                     // a subtraction passes the second operand with its sign flipped: the helper computes a + b' where b' = -b, the host runs subsd a, b
-                    let (bp, host) = if sub { (b ^ (1 << 63), host64(2, a, b, mx)) } else { (b, host64(0, a, b, mx)) };
+                    let (bp, host) = if sub {
+                        (b ^ (1 << 63), host64(2, a, b, mx))
+                    } else {
+                        (b, host64(0, a, b, mx))
+                    };
                     (a, bp, host, (win64(a, 513, 1533) && win64(bp, 513, 1533)) as u32)
                 }
                 1 => {
                     let (a, b) = (operand64(&mut r, 623, 1423), operand64(&mut r, 623, 1423));
-                    (a, b, host64(1, a, b, mx), (win64(a, 623, 1423) && win64(b, 623, 1423)) as u32)
+                    (
+                        a,
+                        b,
+                        host64(1, a, b, mx),
+                        (win64(a, 623, 1423) && win64(b, 623, 1423)) as u32,
+                    )
                 }
                 2 => {
                     let (a, mut b) = (operand32(&mut r, 65, 189), operand32(&mut r, 65, 189));
@@ -154,12 +171,26 @@ fn helpers_match_the_host_cpu() {
                         b = a ^ (1 << 31);
                     }
                     let sub = r.below(2) == 1;
-                    let (bp, host) = if sub { (b ^ (1 << 31), host32(2, a, b, mx)) } else { (b, host32(0, a, b, mx)) };
-                    (a as u64, bp as u64, host as u64, (win32(a, 65, 189) && win32(bp, 65, 189)) as u32)
+                    let (bp, host) = if sub {
+                        (b ^ (1 << 31), host32(2, a, b, mx))
+                    } else {
+                        (b, host32(0, a, b, mx))
+                    };
+                    (
+                        a as u64,
+                        bp as u64,
+                        host as u64,
+                        (win32(a, 65, 189) && win32(bp, 65, 189)) as u32,
+                    )
                 }
                 _ => {
                     let (a, b) = (operand32(&mut r, 65, 189), operand32(&mut r, 65, 189));
-                    (a as u64, b as u64, host32(1, a, b, mx) as u64, (win32(a, 65, 189) && win32(b, 65, 189)) as u32)
+                    (
+                        a as u64,
+                        b as u64,
+                        host32(1, a, b, mx) as u64,
+                        (win32(a, 65, 189) && win32(b, 65, 189)) as u32,
+                    )
                 }
             };
             buf.extend_from_slice(&kind.to_le_bytes());
@@ -198,11 +229,19 @@ let bad = 0;
 for (let k = 0; k < 4; k++) { const s = stat[k]; console.log('RCHELPER', names[k], 'cases', s.cases, 'ok', s.ok, 'rc1', s.byrc[1], 'rc2', s.byrc[2], 'rc3', s.byrc[3], 'mismatches', s.mism, 'window_disagreements', s.okbad); bad += s.mism + s.okbad; }
 process.exit(bad ? 1 : 0);
 "#;
-    std::fs::File::create(dir.join("run.js")).unwrap().write_all(js.as_bytes()).unwrap();
+    std::fs::File::create(dir.join("run.js"))
+        .unwrap()
+        .write_all(js.as_bytes())
+        .unwrap();
     let out = Command::new("node").arg(dir.join("run.js")).arg(&dir).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     eprintln!("{}", text);
-    assert!(out.status.success(), "node: {} {}", text, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "node: {} {}",
+        text,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Cost of a helper call in a wasm loop against the plain `f64.add` (the RC = 0 inline operation): ns per operation under node, printed, not asserted.
@@ -224,7 +263,10 @@ fn helper_cost_in_a_loop() {
     c.i32_ge_u();
     c.br_if(1);
     // x = 0x3fe0000000000000 | (((i+1) * 0x9e3779b97f4a7c15) >> 12 & 0xfffffffffffff) ; y = 0x3fd0000000000000 | (((i+7) * 0xd1342543de82ef95) >> 12 & 0xfffffffffffff)
-    for (dst, add, mulc, hi) in [(4u32, 1i64, 0x9e3779b97f4a7c15u64 as i64, 0x3fe0000000000000i64), (5, 7, 0xd1342543de82ef95u64 as i64, 0x3fd0000000000000i64)] {
+    for (dst, add, mulc, hi) in [
+        (4u32, 1i64, 0x9e3779b97f4a7c15u64 as i64, 0x3fe0000000000000i64),
+        (5, 7, 0xd1342543de82ef95u64 as i64, 0x3fd0000000000000i64),
+    ] {
         c.local_get(3);
         c.i64_extend_i32_u();
         c.i64_const(add);
@@ -275,7 +317,16 @@ fn helper_cost_in_a_loop() {
     c.end();
     c.end();
     c.local_get(6);
-    let f = m.add_func(FuncType { params: vec![Ty::I32, Ty::I32, Ty::I32], results: vec![Ty::I64] }, Body { locals: vec![(1, Ty::I32), (3, Ty::I64)], code: c });
+    let f = m.add_func(
+        FuncType {
+            params: vec![Ty::I32, Ty::I32, Ty::I32],
+            results: vec![Ty::I64],
+        },
+        Body {
+            locals: vec![(1, Ty::I32), (3, Ty::I64)],
+            code: c,
+        },
+    );
     m.exports.push(("loop".into(), 0, f));
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rc_helpers");
     std::fs::create_dir_all(&dir).unwrap();
@@ -290,7 +341,15 @@ console.log('RCLOOP f64.add inline (RC=0 operation)', base.toFixed(2), 'ns');
 for (const rc of [1, 3]) console.log('RCLOOP helper add rc', rc, t(rc, 1).toFixed(2), 'ns; mul', t(rc, 2).toFixed(2), 'ns');
 "#;
     std::fs::write(dir.join("loop.js"), js).unwrap();
-    let out = Command::new("node").arg(dir.join("loop.js")).arg(&dir).output().unwrap();
-    eprintln!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("node")
+        .arg(dir.join("loop.js"))
+        .arg(&dir)
+        .output()
+        .unwrap();
+    eprintln!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.status.success());
 }

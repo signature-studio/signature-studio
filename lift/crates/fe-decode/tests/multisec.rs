@@ -107,9 +107,15 @@ fn build() -> Vec<u8> {
     // .xdata: UNWIND_INFO version 1, no flags, no codes
     b[0xc00] = 1;
     // .pdata
-    for (k, (begin, end)) in [(0x1000u32, 0x100bu32), (0x2000, 0x2001), (0x2010, 0x2012), (0x2030, 0x2031), (0x4000, 0x4001)]
-        .into_iter()
-        .enumerate()
+    for (k, (begin, end)) in [
+        (0x1000u32, 0x100bu32),
+        (0x2000, 0x2001),
+        (0x2010, 0x2012),
+        (0x2030, 0x2031),
+        (0x4000, 0x4001),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let at = 0xe00 + 12 * k;
         w32(&mut b, at, begin);
@@ -131,8 +137,11 @@ fn build() -> Vec<u8> {
 fn flags_decide_not_the_name() {
     let img = build();
     let pe = Pe::parse(&img).unwrap();
-    let got: Vec<(&str, bool, bool)> =
-        pe.sections.iter().map(|s| (s.name.as_str(), s.is_executable(), s.has_code_content())).collect();
+    let got: Vec<(&str, bool, bool)> = pe
+        .sections
+        .iter()
+        .map(|s| (s.name.as_str(), s.is_executable(), s.has_code_content()))
+        .collect();
     assert_eq!(
         got,
         vec![
@@ -161,7 +170,10 @@ fn text_has_one_range_per_executable_section_in_va_order() {
     // no executable flag: not code, even with IMAGE_SCN_CNT_CODE, and not data either
     assert!(!t.contains(IB + 0x3000) && !t.contains(IB + 0x4000) && !t.contains(IB + 0x6000));
     assert_eq!(t.slice(IB + 0x2000, 2).unwrap(), &[0xc3, 0x00]);
-    assert!(t.slice(IB + 0x21ff, 2).is_none(), "a slice does not cross the end of its range");
+    assert!(
+        t.slice(IB + 0x21ff, 2).is_none(),
+        "a slice does not cross the end of its range"
+    );
 }
 
 #[test]
@@ -221,7 +233,10 @@ fn pdata_seeds_are_the_starts_inside_executable_ranges() {
     let pe = Pe::parse(&img).unwrap();
     // 0x4000 is a .pdata start, but its section has no MEM_EXECUTE
     assert_eq!(pe.function_start_vas().unwrap().len(), 5);
-    assert_eq!(pdata_seeds(&pe).unwrap(), vec![IB + 0x1000, IB + 0x2000, IB + 0x2010, IB + 0x2030]);
+    assert_eq!(
+        pdata_seeds(&pe).unwrap(),
+        vec![IB + 0x1000, IB + 0x2000, IB + 0x2010, IB + 0x2030]
+    );
     let a = analyze_with_pdata(&pe).unwrap();
     let fns: Vec<u64> = a.functions.keys().copied().collect();
     assert_eq!(fns, vec![IB + 0x1000, IB + 0x2000, IB + 0x2010, IB + 0x2030]);

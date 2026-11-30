@@ -29,7 +29,10 @@ fn image(cmp_slot: u32, reload_slot: u32, n: u8) -> (Vec<u8>, u64) {
 
     let mut m = Asm::new(MAIN);
     m.call_rva(AT).ret();
-    let mut img = Img { entry: MAIN, ..Default::default() };
+    let mut img = Img {
+        entry: MAIN,
+        ..Default::default()
+    };
     img.text.push((AT, code));
     img.text.push((MAIN, m.code));
     img.rdata.push((TABLE, u32s(&vec![labels["t0"]; n as usize + 1])));
@@ -48,8 +51,15 @@ fn analyse(bytes: &[u8]) -> fe_decode::Analysis {
 fn the_reloaded_index_from_the_guarded_slot_is_bounded_by_the_guard() {
     let (bytes, jmp) = image(0x88, 0x88, 5);
     let a = analyse(&bytes);
-    let t = a.jumptabs.get(&jmp).unwrap_or_else(|| panic!("not a table: {:?}", a.closure.msvc_rejected));
-    assert!(matches!(t.origin, Origin::Msvc { n: 5, rel: false, .. }), "{:?}", t.origin);
+    let t = a
+        .jumptabs
+        .get(&jmp)
+        .unwrap_or_else(|| panic!("not a table: {:?}", a.closure.msvc_rejected));
+    assert!(
+        matches!(t.origin, Origin::Msvc { n: 5, rel: false, .. }),
+        "{:?}",
+        t.origin
+    );
     assert!(a.closure.msvc_rejected.is_empty(), "{:?}", a.closure.msvc_rejected);
 }
 
@@ -58,6 +68,12 @@ fn the_index_reloaded_from_another_slot_is_not_bounded_by_the_guard() {
     let (bytes, jmp) = image(0x88, 0x90, 5);
     let a = analyse(&bytes);
     assert!(!a.jumptabs.contains_key(&jmp));
-    let msg = a.closure.msvc_rejected.iter().find(|(v, _)| *v == jmp).map(|(_, m)| m.clone()).unwrap_or_default();
+    let msg = a
+        .closure
+        .msvc_rejected
+        .iter()
+        .find(|(v, _)| *v == jmp)
+        .map(|(_, m)| m.clone())
+        .unwrap_or_default();
     assert!(msg.starts_with("N not derived"), "{msg}");
 }

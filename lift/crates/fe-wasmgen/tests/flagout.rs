@@ -5,6 +5,7 @@
 //!   - all five flags a callee defines (`xor eax,eax; ret`: ZF = PF = 1, CF = SF = OF = 0) are read by setcc after the call;
 //!   - a callee that tail-jumps to a function that cannot return (`ud2`) has the summary of its other path;
 //!   - what stays on the C path: a callee whose flags are not known (`cmp rcx,rdx; ret`) and a callee with two `ret`s that leave different ZF.
+//!
 //! Skipped (and passing) when node is missing.
 #![cfg(target_arch = "x86_64")]
 
@@ -120,20 +121,37 @@ fn run_node(wasm: &[u8], cases: &str, tag: &str) -> Vec<Vec<u64>> {
     std::fs::write(dir.join("t.wasm"), wasm).unwrap();
     std::fs::write(dir.join("cases.json"), cases).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.json")).output().unwrap();
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.json"))
+        .output()
+        .unwrap();
     assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
     let txt = std::fs::read_to_string(dir.join("out.json")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     // each case: its 16 registers, then its `read` words
-    txt.split("{\"regs\":[").skip(1).map(|c| {
-        let re = c.find(']').unwrap();
-        let mut v: Vec<u64> = c[..re].split(',').map(|x| x.trim_matches('"').parse().unwrap()).collect();
-        let rest = &c[re..];
-        let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
-        let me = ms.find(']').unwrap();
-        v.extend(ms[..me].split(',').filter(|x| !x.is_empty()).map(|x| x.trim_matches('"').parse::<u64>().unwrap()));
-        v
-    }).collect()
+    txt.split("{\"regs\":[")
+        .skip(1)
+        .map(|c| {
+            let re = c.find(']').unwrap();
+            let mut v: Vec<u64> = c[..re]
+                .split(',')
+                .map(|x| x.trim_matches('"').parse().unwrap())
+                .collect();
+            let rest = &c[re..];
+            let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
+            let me = ms.find(']').unwrap();
+            v.extend(
+                ms[..me]
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.trim_matches('"').parse::<u64>().unwrap()),
+            );
+            v
+        })
+        .collect()
 }
 
 fn lowered(funcs: &[(u32, &[u8])]) -> (fe_wasmgen::Compiled, Vec<u64>) {
@@ -144,12 +162,21 @@ fn lowered(funcs: &[(u32, &[u8])]) -> (fe_wasmgen::Compiled, Vec<u64>) {
 
 fn assert_lowered(comp: &fe_wasmgen::Compiled, keys: &[u64]) {
     for k in keys {
-        assert!(comp.fidx.contains_key(k), "{k:#x} was not lowered (it stays on the C path): {:?}", comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone()));
+        assert!(
+            comp.fidx.contains_key(k),
+            "{k:#x} was not lowered (it stays on the C path): {:?}",
+            comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone())
+        );
     }
 }
 
 fn status(comp: &fe_wasmgen::Compiled, k: u64) -> String {
-    comp.report.rows.iter().find(|r| r.va == k).map(|r| r.status.clone()).unwrap_or_default()
+    comp.report
+        .rows
+        .iter()
+        .find(|r| r.va == k)
+        .map(|r| r.status.clone())
+        .unwrap_or_default()
 }
 
 const RSP: u64 = 0x80000;
@@ -162,7 +189,10 @@ fn case(va: u64, rcx: u64, rdx: u64, rdi: u64) -> String {
 // G: cmp rcx,rdx; jne F; ret; F: ud2
 const G: [u8; 8] = [0x48, 0x39, 0xd1, 0x75, 0x01, 0xc3, 0x0f, 0x0b];
 // C: test edi,edi; jne M; call G; M: je L; mov eax,1; ret; L: mov eax,2; ret      (G at +0x100: the call is at 4, rel32 = 0x100 - 9)
-const C: [u8; 23] = [0x85, 0xff, 0x75, 0x05, 0xe8, 0xf7, 0x00, 0x00, 0x00, 0x74, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3];
+const C: [u8; 23] = [
+    0x85, 0xff, 0x75, 0x05, 0xe8, 0xf7, 0x00, 0x00, 0x00, 0x74, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x02,
+    0x00, 0x00, 0x00, 0xc3,
+];
 
 #[test]
 fn a_flag_read_after_a_call_of_a_function_that_returns_with_zf_set_merges_with_the_path_that_skips_the_call() {
@@ -173,7 +203,13 @@ fn a_flag_read_after_a_call_of_a_function_that_returns_with_zf_set_merges_with_t
     let (comp, keys) = lowered(&[(0, &C), (0x100, &G)]);
     assert_lowered(&comp, &keys);
     // edi = 0 (the low half; the upper half is set in the last two): the call happens (G stops unless rcx = rdx), ZF = 1 from G, `je` taken: eax = 2. edi != 0: the call is skipped, ZF = 0 from the test, `je` not taken: eax = 1
-    let cases = format!("[{},{},{},{}]", case(0x401000, 9, 9, 0), case(0x401000, 1, 2, 5), case(0x401000, 1, 2, 0x1_0000_0003), case(0x401000, 4, 4, 0x1_0000_0000));
+    let cases = format!(
+        "[{},{},{},{}]",
+        case(0x401000, 9, 9, 0),
+        case(0x401000, 1, 2, 5),
+        case(0x401000, 1, 2, 0x1_0000_0003),
+        case(0x401000, 4, 4, 0x1_0000_0000)
+    );
     let r = run_node(&comp.wasm, &cases, "cookie");
     assert_eq!(r[0][0], 2, "edi = 0: through G, ZF = 1");
     assert_eq!(r[1][0], 1, "edi = 5: the call is skipped, ZF = 0");
@@ -192,9 +228,15 @@ const D: [u8; 3] = [0x31, 0xc0, 0xc3];
 fn r_bytes() -> Vec<u8> {
     let mut r = vec![0xe8];
     r.extend_from_slice(&rel(5, 0x100));
-    r.extend_from_slice(&[0x0f, 0x94, 0xc1, 0x0f, 0x92, 0xc2, 0x0f, 0x9a, 0xc3, 0x0f, 0x98, 0xc0, 0x40, 0x0f, 0x90, 0xc6]);
-    r.extend_from_slice(&[0x0f, 0xb6, 0xc0, 0x0f, 0xb6, 0xc9, 0x0f, 0xb6, 0xd2, 0x0f, 0xb6, 0xdb, 0x40, 0x0f, 0xb6, 0xf6]);
-    r.extend_from_slice(&[0x8d, 0x0c, 0x51, 0x8d, 0x0c, 0x99, 0x8d, 0x0c, 0xc1, 0xc1, 0xe6, 0x04, 0x8d, 0x04, 0x31, 0xc3]);
+    r.extend_from_slice(&[
+        0x0f, 0x94, 0xc1, 0x0f, 0x92, 0xc2, 0x0f, 0x9a, 0xc3, 0x0f, 0x98, 0xc0, 0x40, 0x0f, 0x90, 0xc6,
+    ]);
+    r.extend_from_slice(&[
+        0x0f, 0xb6, 0xc0, 0x0f, 0xb6, 0xc9, 0x0f, 0xb6, 0xd2, 0x0f, 0xb6, 0xdb, 0x40, 0x0f, 0xb6, 0xf6,
+    ]);
+    r.extend_from_slice(&[
+        0x8d, 0x0c, 0x51, 0x8d, 0x0c, 0x99, 0x8d, 0x0c, 0xc1, 0xc1, 0xe6, 0x04, 0x8d, 0x04, 0x31, 0xc3,
+    ]);
     r
 }
 
@@ -220,7 +262,10 @@ fn all_five_flags_a_callee_defines_are_read_after_the_call() {
     assert_lowered(&comp, &keys);
     // after the callee's `xor eax,eax`: ZF = 1 (bit 0 of the result), CF = 0 (bit 1), PF = 1 (bit 2), SF = 0 (bit 3), OF = 0 (bit 4). rcx, rdx, rbx, rsi start with a pattern so that a setcc that is not executed shows
     let mut c = case(0x401000, 0xaaaa, 0, 0);
-    c = c.replace("\"regs\":{", "\"regs\":{\"2\":\"43690\",\"3\":\"43690\",\"6\":\"43690\",");
+    c = c.replace(
+        "\"regs\":{",
+        "\"regs\":{\"2\":\"43690\",\"3\":\"43690\",\"6\":\"43690\",",
+    );
     let out = run_node(&comp.wasm, &format!("[{c}]"), "five");
     assert_eq!(out[0][0], 0b00101, "ZF CF PF SF OF = 1 0 1 0 0");
 }
@@ -234,7 +279,11 @@ fn a_known_carry_is_the_input_of_adc_after_the_call() {
     let (set, clear) = (s_bytes(0, 0x100), s_bytes(0x180, 0x200));
     let (comp, keys) = lowered(&[(0, &set), (0x100, &D2), (0x180, &clear), (0x200, &D3)]);
     assert_lowered(&comp, &keys);
-    let out = run_node(&comp.wasm, &format!("[{},{}]", case(0x401000, 1, 2, 0), case(0x401180, 2, 1, 0)), "adc");
+    let out = run_node(
+        &comp.wasm,
+        &format!("[{},{}]", case(0x401000, 1, 2, 0), case(0x401180, 2, 1, 0)),
+        "adc",
+    );
     assert_eq!(out[0][0], 6, "the callee returns with CF = 1: adc eax,0 with eax = 5");
     assert_eq!(out[1][0], 5, "the callee returns with CF = 0");
 }
@@ -282,7 +331,14 @@ fn a_callee_without_a_known_flag_keeps_its_caller_on_the_c_path() {
         let mut c = C.to_vec();
         c[5..9].copy_from_slice(&(0x100i32 - 9).to_le_bytes());
         let (comp, _) = lowered(&[(0, &c), (0x100, &g)]);
-        assert!(!comp.fidx.contains_key(&0x401000), "{name}: the caller reads ZF that the callee leaves unknown: it stays on the C path");
-        assert!(status(&comp, 0x401000).contains("without recipe"), "{name}: {}", status(&comp, 0x401000));
+        assert!(
+            !comp.fidx.contains_key(&0x401000),
+            "{name}: the caller reads ZF that the callee leaves unknown: it stays on the C path"
+        );
+        assert!(
+            status(&comp, 0x401000).contains("without recipe"),
+            "{name}: {}",
+            status(&comp, 0x401000)
+        );
     }
 }

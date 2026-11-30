@@ -16,9 +16,9 @@ use core::fmt::Write as _;
 use crate::abi::{w_eq_ignore_ascii_case, ByteFmt};
 #[cfg(not(test))]
 use crate::abi::{
-    FLE_W32_ERR_ACCESS_DENIED, FLE_W32_ERR_BAD_PATHNAME, FLE_W32_ERR_FILE_NOT_FOUND,
-    FLE_W32_ERR_INVALID_HANDLE, FLE_W32_ERR_INVALID_PARAMETER, FLE_W32_ERR_MORE_DATA,
-    FLE_W32_ERR_NOACCESS, FLE_W32_ERR_NO_MORE_ITEMS, FLE_W32_ERR_SUCCESS,
+    FLE_W32_ERR_ACCESS_DENIED, FLE_W32_ERR_BAD_PATHNAME, FLE_W32_ERR_FILE_NOT_FOUND, FLE_W32_ERR_INVALID_HANDLE,
+    FLE_W32_ERR_INVALID_PARAMETER, FLE_W32_ERR_MORE_DATA, FLE_W32_ERR_NOACCESS, FLE_W32_ERR_NO_MORE_ITEMS,
+    FLE_W32_ERR_SUCCESS,
 };
 
 pub const FLE_REG_KEY_BASE: u64 = 0x7FFA_2000_0000;
@@ -149,7 +149,7 @@ pub fn decode_journal_records(buf: &[u8]) -> Vec<JournalRecord> {
         let Some(kl_bytes) = buf.get(p..p + 4) else { break };
         let kl = u32::from_le_bytes([kl_bytes[0], kl_bytes[1], kl_bytes[2], kl_bytes[3]]) as usize;
         p += 4;
-        if kl % 2 != 0 || kl > buf.len().saturating_sub(p) {
+        if !kl.is_multiple_of(2) || kl > buf.len().saturating_sub(p) {
             break;
         }
         let kp = &buf[p..p + kl];
@@ -158,7 +158,7 @@ pub fn decode_journal_records(buf: &[u8]) -> Vec<JournalRecord> {
         let Some(nl_bytes) = buf.get(p..p + 4) else { break };
         let nl = u32::from_le_bytes([nl_bytes[0], nl_bytes[1], nl_bytes[2], nl_bytes[3]]) as usize;
         p += 4;
-        if nl % 2 != 0 || nl > buf.len().saturating_sub(p) {
+        if !nl.is_multiple_of(2) || nl > buf.len().saturating_sub(p) {
             break;
         }
         let np = &buf[p..p + nl];
@@ -226,7 +226,7 @@ pub enum SplitKeyErr {
     TooManyLevels,
 }
 
-pub fn split_key_path<'a>(s: &'a [u16], max_levels: usize) -> Result<Vec<&'a [u16]>, SplitKeyErr> {
+pub fn split_key_path(s: &[u16], max_levels: usize) -> Result<Vec<&[u16]>, SplitKeyErr> {
     let mut out = Vec::new();
     if s.is_empty() {
         return Ok(out);
@@ -273,8 +273,7 @@ pub const fn sam_valid(sam: u32) -> bool {
 
 #[inline]
 pub const fn sam_both_wow64(sam: u32) -> bool {
-    (sam & (FLE_KEY_WOW64_64KEY | FLE_KEY_WOW64_32KEY))
-        == (FLE_KEY_WOW64_64KEY | FLE_KEY_WOW64_32KEY)
+    (sam & (FLE_KEY_WOW64_64KEY | FLE_KEY_WOW64_32KEY)) == (FLE_KEY_WOW64_64KEY | FLE_KEY_WOW64_32KEY)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -308,6 +307,12 @@ pub struct RegHive {
     clock: u64,
     pub journal_on: bool,
     warned: Vec<Vec<u16>>,
+}
+
+impl Default for RegHive {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RegHive {
@@ -369,12 +374,9 @@ impl RegHive {
 
     pub fn kid_find(&self, par: KeyId, name: &[u16]) -> Option<KeyId> {
         let kids = &self.node(par).kids;
-        for &cid in kids {
-            if w_eq_ignore_ascii_case(&self.node(cid).name, name) {
-                return Some(cid);
-            }
-        }
-        None
+        kids.iter()
+            .find(|&&cid| w_eq_ignore_ascii_case(&self.node(cid).name, name))
+            .copied()
     }
 
     pub fn kid_add(&mut self, par: KeyId, name: &[u16]) -> KeyId {
@@ -398,8 +400,7 @@ impl RegHive {
 
     pub fn val_find_idx(&self, k: KeyId, name: &[u16]) -> Option<usize> {
         let vals = &self.node(k).vals;
-        vals.iter()
-            .position(|v| w_eq_ignore_ascii_case(&v.name, name))
+        vals.iter().position(|v| w_eq_ignore_ascii_case(&v.name, name))
     }
 
     /// Returns the UTF-16 path below HKCU (no leading backslash) if `k` is under HKCU (or HKCU itself).
@@ -464,7 +465,7 @@ impl RegHive {
             return Err(ResolveErr::ForeignHandle);
         }
         let off = h - FLE_REG_KEY_BASE;
-        if off % 4 != 0 {
+        if !off.is_multiple_of(4) {
             return Err(ResolveErr::InvalidHandle);
         }
         let idx = (off / 4 - 1) as usize;
@@ -478,7 +479,11 @@ impl RegHive {
         if (self.handles.len() as u64) + 2 >= FLE_HANDLE_REGION_SIZE / 4 {
             return None;
         }
-        self.handles.push(HandleEntry { used: true, key, access });
+        self.handles.push(HandleEntry {
+            used: true,
+            key,
+            access,
+        });
         self.node_mut(key).opens += 1;
         Some(FLE_REG_KEY_BASE + 4 * (self.handles.len() as u64))
     }
@@ -496,7 +501,7 @@ impl RegHive {
             return Err(ResolveErr::ForeignHandle);
         }
         let off = h - FLE_REG_KEY_BASE;
-        if off % 4 != 0 {
+        if !off.is_multiple_of(4) {
             return Err(ResolveErr::InvalidHandle);
         }
         let idx = (off / 4 - 1) as usize;
@@ -513,13 +518,7 @@ impl RegHive {
     }
 
     /// Sets or overwrites a value on `k`. Returns `(value_index, optional_journal_record)`.
-    pub fn value_set(
-        &mut self,
-        k: KeyId,
-        name: &[u16],
-        val_type: u32,
-        data: Vec<u8>,
-    ) -> (usize, Option<Vec<u8>>) {
+    pub fn value_set(&mut self, k: KeyId, name: &[u16], val_type: u32, data: Vec<u8>) -> (usize, Option<Vec<u8>>) {
         let idx = if let Some(i) = self.val_find_idx(k, name) {
             let v = &mut self.node_mut(k).vals[i];
             v.val_type = val_type;
@@ -641,10 +640,8 @@ impl RegHive {
                         let _ = self.value_remove(k, vi);
                     }
                 }
-                REG_OP_DEL_KEY => {
-                    if k != ROOT_HKCU {
-                        self.key_free(k);
-                    }
+                REG_OP_DEL_KEY if k != ROOT_HKCU => {
+                    self.key_free(k);
                 }
                 _ => {}
             }
@@ -711,9 +708,10 @@ mod ffi {
         match hive.resolve_handle(h) {
             Ok(x) => Some(x),
             Err(ResolveErr::InvalidHandle) => None,
-            Err(ResolveErr::PerfData) => {
-                stop_str("registry", "HKEY_PERFORMANCE_DATA / _TEXT / _NLSTEXT are not implemented")
-            }
+            Err(ResolveErr::PerfData) => stop_str(
+                "registry",
+                "HKEY_PERFORMANCE_DATA / _TEXT / _NLSTEXT are not implemented",
+            ),
             Err(ResolveErr::ForeignHandle) => stop_str(
                 api,
                 "hKey is neither a predefined key nor a handle issued by the virtual registry",
@@ -723,19 +721,18 @@ mod ffi {
 
     fn check_sam_or_stop(api: &str, sam: u32) {
         if !sam_valid(sam) {
-            stop_str(api, "samDesired has bits that are not implemented (generic, MAXIMUM_ALLOWED)");
+            stop_str(
+                api,
+                "samDesired has bits that are not implemented (generic, MAXIMUM_ALLOWED)",
+            );
         }
     }
 
     fn split_key_or_stop<'a>(api: &str, s: &'a [u16], max_levels: usize) -> Vec<&'a [u16]> {
         match split_key_path(s, max_levels) {
             Ok(v) => v,
-            Err(SplitKeyErr::ComponentTooLong) => {
-                stop_str(api, "key name component longer than 255 characters")
-            }
-            Err(SplitKeyErr::TooManyLevels) => {
-                stop_str(api, "key path has more levels than the page allows per call")
-            }
+            Err(SplitKeyErr::ComponentTooLong) => stop_str(api, "key name component longer than 255 characters"),
+            Err(SplitKeyErr::TooManyLevels) => stop_str(api, "key path has more levels than the page allows per call"),
         }
     }
 
@@ -752,7 +749,7 @@ mod ffi {
         if ra == FLE_CB_RETURN_ADDRESS {
             b.push_str("\" (caller: fle_call_guest)\n");
         } else {
-            let _ = write!(b, "\" (caller 0x{:x})\n", ra);
+            let _ = writeln!(b, "\" (caller 0x{:x})", ra);
         }
         stderr_write(&b.0);
     }
@@ -809,15 +806,7 @@ mod ffi {
         stderr_write(&b.0);
     }
 
-    fn open_common(
-        hive: &mut RegHive,
-        api: &str,
-        hkey: u64,
-        sub: &[u16],
-        options: u32,
-        sam: u32,
-        pout: u64,
-    ) {
+    fn open_common(hive: &mut RegHive, api: &str, hkey: u64, sub: &[u16], options: u32, sam: u32, pout: u64) {
         if options != 0 {
             stop_str(api, "ulOptions is not 0 (REG_OPTION_OPEN_LINK is not implemented)");
         }
@@ -920,7 +909,7 @@ mod ffi {
             }
             b.push_str("\" \"");
             b.push_trace_units(&sub, KEY_NAME_MAX * TREE_DEPTH_MAX);
-            let _ = write!(b, "\" -> {}\n", reg_get(0) as u32);
+            let _ = writeln!(b, "\" -> {}", reg_get(0) as u32);
             stderr_write(&b.0);
         }
     }
@@ -956,9 +945,10 @@ mod ffi {
             Err(ResolveErr::InvalidHandle) => {
                 ret(FLE_W32_ERR_INVALID_HANDLE);
             }
-            Err(ResolveErr::PerfData) => {
-                stop_str("registry", "HKEY_PERFORMANCE_DATA / _TEXT / _NLSTEXT are not implemented")
-            }
+            Err(ResolveErr::PerfData) => stop_str(
+                "registry",
+                "HKEY_PERFORMANCE_DATA / _TEXT / _NLSTEXT are not implemented",
+            ),
             Err(ResolveErr::ForeignHandle) => stop_str(
                 api,
                 "hKey is neither a predefined key nor a handle issued by the virtual registry",
@@ -1076,7 +1066,10 @@ mod ffi {
             stop_str(api, "Reserved is not 0");
         }
         if !type_ok(vtype) {
-            stop_str(api, "value type is not implemented (REG_DWORD_BIG_ENDIAN, REG_LINK, others)");
+            stop_str(
+                api,
+                "value type is not implemented (REG_DWORD_BIG_ENDIAN, REG_LINK, others)",
+            );
         }
         if cb as usize > VALUE_DATA_MAX {
             stop_str(api, "value larger than 1 MiB");
@@ -1087,12 +1080,12 @@ mod ffi {
             return;
         }
         if vtype == FLE_REG_SZ || vtype == FLE_REG_EXPAND_SZ {
-            if cb < 2 || cb % 2 != 0 || ld_u16(pd.wrapping_add(cb as u64 - 2)) != 0 {
+            if cb < 2 || !cb.is_multiple_of(2) || ld_u16(pd.wrapping_add(cb as u64 - 2)) != 0 {
                 stop_str(api, "string data is not NUL-terminated within cbData");
             }
         } else if vtype == FLE_REG_MULTI_SZ {
             if cb < 4
-                || cb % 2 != 0
+                || !cb.is_multiple_of(2)
                 || ld_u16(pd.wrapping_add(cb as u64 - 2)) != 0
                 || ld_u16(pd.wrapping_add(cb as u64 - 4)) != 0
             {
@@ -1287,7 +1280,7 @@ mod ffi {
             let mut b = ByteFmt::with_capacity(192);
             b.push_str("window-api: RegEnumValueW \"");
             hive.format_trace_path(k, &mut b);
-            let _ = write!(b, "\" #{} of {}\n", idx, hive.node(k).vals.len());
+            let _ = writeln!(b, "\" #{} of {}", idx, hive.node(k).vals.len());
             stderr_write(&b.0);
         }
         if (acc & FLE_KEY_QUERY_VALUE) == 0 {
@@ -1326,7 +1319,10 @@ mod ffi {
             stop_str(api, "lpReserved is not NULL");
         }
         if psec != 0 {
-            stop_str(api, "lpcbSecurityDescriptor is not NULL (security descriptors are not modelled)");
+            stop_str(
+                api,
+                "lpcbSecurityDescriptor is not NULL (security descriptors are not modelled)",
+            );
         }
         let hive = unsafe { hive_mut() };
         let Some((k, acc, _)) = key_arg(hive, api, hkey) else {
@@ -1371,13 +1367,27 @@ mod ffi {
                 maxval = dl;
             }
         }
-        if arg(5) != 0 { st_u32(arg(5), kn.kids.len() as u32); }
-        if arg(6) != 0 { st_u32(arg(6), maxsub); }
-        if arg(7) != 0 { st_u32(arg(7), 0); }
-        if arg(8) != 0 { st_u32(arg(8), kn.vals.len() as u32); }
-        if arg(9) != 0 { st_u32(arg(9), maxval_name); }
-        if arg(10) != 0 { st_u32(arg(10), maxval); }
-        if arg(12) != 0 { st_u64(arg(12), kn.wt); }
+        if arg(5) != 0 {
+            st_u32(arg(5), kn.kids.len() as u32);
+        }
+        if arg(6) != 0 {
+            st_u32(arg(6), maxsub);
+        }
+        if arg(7) != 0 {
+            st_u32(arg(7), 0);
+        }
+        if arg(8) != 0 {
+            st_u32(arg(8), kn.vals.len() as u32);
+        }
+        if arg(9) != 0 {
+            st_u32(arg(9), maxval_name);
+        }
+        if arg(10) != 0 {
+            st_u32(arg(10), maxval);
+        }
+        if arg(12) != 0 {
+            st_u64(arg(12), kn.wt);
+        }
         ret(FLE_W32_ERR_SUCCESS);
     }
 
@@ -1539,10 +1549,22 @@ mod tests {
 
         // Create nested HKCU keys with UTF-16 surrogate pair + CJK
         let k_sw = h1.kid_add(ROOT_HKCU, &w("Software"));
-        log.extend_from_slice(&encode_journal_record(REG_OP_KEY, &h1.hkcu_relative_path(k_sw).unwrap(), &[], 0, &[]));
+        log.extend_from_slice(&encode_journal_record(
+            REG_OP_KEY,
+            &h1.hkcu_relative_path(k_sw).unwrap(),
+            &[],
+            0,
+            &[],
+        ));
         let k_il = h1.kid_add(k_sw, &w("Image-Line"));
         let k_sub = h1.kid_add(k_il, &w("プロジェクト🎹"));
-        log.extend_from_slice(&encode_journal_record(REG_OP_KEY, &h1.hkcu_relative_path(k_sub).unwrap(), &[], 0, &[]));
+        log.extend_from_slice(&encode_journal_record(
+            REG_OP_KEY,
+            &h1.hkcu_relative_path(k_sub).unwrap(),
+            &[],
+            0,
+            &[],
+        ));
 
         // Set DWORD, REG_SZ, and delete one value
         let (_, rec1) = h1.value_set(k_sub, &w("DPI"), FLE_REG_DWORD, 144u32.to_le_bytes().to_vec());
@@ -1560,9 +1582,27 @@ mod tests {
         log.extend_from_slice(&rec4.unwrap());
 
         // Add user file records (op 5, 7, 6)
-        log.extend_from_slice(&encode_journal_record(REG_OP_DIR_MAKE, &w(r"C:\Users\user\Projects"), &[], 0, &[]));
-        log.extend_from_slice(&encode_journal_record(REG_OP_FILE_PUT, &w(r"C:\Users\user\Projects\a.flp"), &[], 0, b"FLhd\x06\x00"));
-        log.extend_from_slice(&encode_journal_record(REG_OP_FILE_DEL, &w(r"C:\Users\user\Projects\old.flp"), &[], 0, &[]));
+        log.extend_from_slice(&encode_journal_record(
+            REG_OP_DIR_MAKE,
+            &w(r"C:\Users\user\Projects"),
+            &[],
+            0,
+            &[],
+        ));
+        log.extend_from_slice(&encode_journal_record(
+            REG_OP_FILE_PUT,
+            &w(r"C:\Users\user\Projects\a.flp"),
+            &[],
+            0,
+            b"FLhd\x06\x00",
+        ));
+        log.extend_from_slice(&encode_journal_record(
+            REG_OP_FILE_DEL,
+            &w(r"C:\Users\user\Projects\old.flp"),
+            &[],
+            0,
+            &[],
+        ));
 
         // Replay into fresh hive
         let mut h2 = RegHive::new();
@@ -1571,7 +1611,9 @@ mod tests {
             file_ops.push((op, String::from_utf16_lossy(key), data.to_vec()));
         });
 
-        let k2 = h2.hkcu_path_key(&w("software\\IMAGE-LINE\\プロジェクト🎹"), false).unwrap();
+        let k2 = h2
+            .hkcu_path_key(&w("software\\IMAGE-LINE\\プロジェクト🎹"), false)
+            .unwrap();
         let dpi = &h2.node(k2).vals[h2.val_find_idx(k2, &w("dpi")).unwrap()];
         assert_eq!(dpi.val_type, FLE_REG_DWORD);
         assert_eq!(dpi.data, 144u32.to_le_bytes());
@@ -1582,7 +1624,14 @@ mod tests {
 
         assert_eq!(file_ops.len(), 3);
         assert_eq!(file_ops[0].0, REG_OP_DIR_MAKE);
-        assert_eq!(file_ops[1], (REG_OP_FILE_PUT, r"C:\Users\user\Projects\a.flp".into(), b"FLhd\x06\x00".to_vec()));
+        assert_eq!(
+            file_ops[1],
+            (
+                REG_OP_FILE_PUT,
+                r"C:\Users\user\Projects\a.flp".into(),
+                b"FLhd\x06\x00".to_vec()
+            )
+        );
         assert_eq!(file_ops[2].0, REG_OP_FILE_DEL);
     }
 
@@ -1642,7 +1691,10 @@ mod tests {
         assert_eq!(split_key_path(&long_seg, 32), Err(SplitKeyErr::ComponentTooLong));
         // > 32 levels rejected for CreateKey
         let deep = w(&(0..33).map(|_| "a").collect::<Vec<_>>().join("\\"));
-        assert_eq!(split_key_path(&deep, CREATE_LEVELS_MAX), Err(SplitKeyErr::TooManyLevels));
+        assert_eq!(
+            split_key_path(&deep, CREATE_LEVELS_MAX),
+            Err(SplitKeyErr::TooManyLevels)
+        );
 
         // Handle lifecycle: open, resolve, close, double-close -> InvalidHandle
         let mut hive = RegHive::new();
@@ -1676,8 +1728,20 @@ mod tests {
         // Journal trying to delete HKCU root (empty key) or missing key/value must not crash or wipe HKCU
         let mut log = Vec::new();
         log.extend_from_slice(&encode_journal_record(REG_OP_DEL_KEY, &[], &[], 0, &[]));
-        log.extend_from_slice(&encode_journal_record(REG_OP_DEL_KEY, &w("Software\\NoSuch"), &[], 0, &[]));
-        log.extend_from_slice(&encode_journal_record(REG_OP_DEL_VALUE, &w("Software\\App"), &w("NoSuch"), 0, &[]));
+        log.extend_from_slice(&encode_journal_record(
+            REG_OP_DEL_KEY,
+            &w("Software\\NoSuch"),
+            &[],
+            0,
+            &[],
+        ));
+        log.extend_from_slice(&encode_journal_record(
+            REG_OP_DEL_VALUE,
+            &w("Software\\App"),
+            &w("NoSuch"),
+            0,
+            &[],
+        ));
         hive.replay_journal(&log, |_, _, _| {});
         assert!(hive.hkcu_path_key(&w("Software\\App"), false).is_some());
     }

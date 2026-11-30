@@ -63,7 +63,11 @@ fn modules_of(text: &str) -> Result<Vec<Module>, String> {
             return Err(format!("a line without the DLL file: {l}"));
         }
         let args = f[2..].join(" ").split_whitespace().map(str::to_string).collect();
-        out.push(Module { name: f[0].to_string(), pe: f[1].to_string(), args });
+        out.push(Module {
+            name: f[0].to_string(),
+            pe: f[1].to_string(),
+            args,
+        });
     }
     Ok(out)
 }
@@ -88,8 +92,19 @@ fn list_of(dir: &Path, name: &str) -> Result<Option<Vec<u64>>, String> {
 }
 
 /// One module through the one-module fe-wasmgen (when `list` is Some, uses `--hybrid-only`; when None, Zero-Clift mode compiles all functions with `--interp-fallback`).
-fn compile_module(m: &Module, dll_dir: &Path, extra: &[String], list: Option<&Path>, out: &Path, report: &Path) -> Result<(), String> {
-    let mut argv: Vec<String> = vec!["fe-wasmgen".into(), dll_dir.join(&m.pe).display().to_string(), out.display().to_string()];
+fn compile_module(
+    m: &Module,
+    dll_dir: &Path,
+    extra: &[String],
+    list: Option<&Path>,
+    out: &Path,
+    report: &Path,
+) -> Result<(), String> {
+    let mut argv: Vec<String> = vec![
+        "fe-wasmgen".into(),
+        dll_dir.join(&m.pe).display().to_string(),
+        out.display().to_string(),
+    ];
     argv.extend(m.args.iter().cloned());
     argv.extend(extra.iter().cloned());
     if let Some(lp) = list {
@@ -123,14 +138,28 @@ fn check_listed(name: &str, list: &[u64], report: &Path) -> Result<(), String> {
     }
     let want: BTreeSet<u64> = list.iter().copied().collect();
     let missing: Vec<u64> = want.difference(&ok).copied().collect();
-    println!("{name}: listed {}, emitted ok {}, listed but not emitted {}, emitted but not listed {}", want.len(), want.intersection(&ok).count(), missing.len(), ok.difference(&want).count());
+    println!(
+        "{name}: listed {}, emitted ok {}, listed but not emitted {}, emitted but not listed {}",
+        want.len(),
+        want.intersection(&ok).count(),
+        missing.len(),
+        ok.difference(&want).count()
+    );
     if missing.is_empty() {
         return Ok(());
     }
     for v in missing.iter().take(8) {
-        println!("  not emitted: 0x{v:x}: {}", why.get(v).map(String::as_str).unwrap_or("not in the report of fe-wasmgen"));
+        println!(
+            "  not emitted: 0x{v:x}: {}",
+            why.get(v)
+                .map(String::as_str)
+                .unwrap_or("not in the report of fe-wasmgen")
+        );
     }
-    Err(format!("fe-wasmgen did not emit the listed functions of {name} ({} of them)", missing.len()))
+    Err(format!(
+        "fe-wasmgen did not emit the listed functions of {name} ({} of them)",
+        missing.len()
+    ))
 }
 
 fn leb(b: &[u8], i: &mut usize) -> Result<u64, String> {
@@ -164,7 +193,9 @@ fn function_imports(b: &[u8]) -> Result<Vec<(String, String)>, String> {
             for _ in 0..n {
                 let name_of = |j: &mut usize| -> Result<String, String> {
                     let l = leb(b, j)? as usize;
-                    let s = std::str::from_utf8(b.get(*j..*j + l).ok_or("truncated import")?).map_err(|e| e.to_string())?.to_string();
+                    let s = std::str::from_utf8(b.get(*j..*j + l).ok_or("truncated import")?)
+                        .map_err(|e| e.to_string())?
+                        .to_string();
                     *j += l;
                     Ok(s)
                 };
@@ -228,8 +259,16 @@ fn sections(b: &[u8]) -> Result<Vec<Section<'_>>, String> {
         let id = b[i];
         i += 1;
         let size = leb(b, &mut i)? as usize;
-        let end = i.checked_add(size).filter(|&e| e <= b.len()).ok_or("truncated section")?;
-        out.push(Section { id, start, end, body: &b[i..end] });
+        let end = i
+            .checked_add(size)
+            .filter(|&e| e <= b.len())
+            .ok_or("truncated section")?;
+        out.push(Section {
+            id,
+            start,
+            end,
+            body: &b[i..end],
+        });
         i = end;
     }
     Ok(out)
@@ -239,14 +278,20 @@ fn sections(b: &[u8]) -> Result<Vec<Section<'_>>, String> {
 fn name_section(body: &[u8]) -> Result<Option<&[u8]>, String> {
     let mut i = 0;
     let n = leb(body, &mut i)? as usize;
-    Ok(if body.get(i..i + n) == Some(&b"name"[..]) { Some(&body[i + n..]) } else { None })
+    Ok(if body.get(i..i + n) == Some(&b"name"[..]) {
+        Some(&body[i + n..])
+    } else {
+        None
+    })
 }
 
 /// The names of the functions (the subsection 1 of the names section), by function index.
 fn function_names(b: &[u8]) -> Result<BTreeMap<u32, String>, String> {
     let mut out = BTreeMap::new();
     for s in sections(b)? {
-        let Some(mut rest) = (if s.id == 0 { name_section(s.body)? } else { None }) else { continue };
+        let Some(mut rest) = (if s.id == 0 { name_section(s.body)? } else { None }) else {
+            continue;
+        };
         while !rest.is_empty() {
             let id = rest[0];
             let mut i = 1;
@@ -260,7 +305,8 @@ fn function_names(b: &[u8]) -> Result<BTreeMap<u32, String>, String> {
             for _ in 0..leb(sub, &mut j)? {
                 let idx = leb(sub, &mut j)? as u32;
                 let l = leb(sub, &mut j)? as usize;
-                let name = std::str::from_utf8(sub.get(j..j + l).ok_or("truncated function name")?).map_err(|e| e.to_string())?;
+                let name = std::str::from_utf8(sub.get(j..j + l).ok_or("truncated function name")?)
+                    .map_err(|e| e.to_string())?;
                 j += l;
                 out.insert(idx, name.to_string());
             }
@@ -343,7 +389,9 @@ fn function_exports(b: &[u8]) -> Result<Vec<String>, String> {
         let mut i = 0;
         for _ in 0..leb(body, &mut i)? {
             let l = leb(body, &mut i)? as usize;
-            let name = std::str::from_utf8(body.get(i..i + l).ok_or("truncated export")?).map_err(|e| e.to_string())?.to_string();
+            let name = std::str::from_utf8(body.get(i..i + l).ok_or("truncated export")?)
+                .map_err(|e| e.to_string())?
+                .to_string();
             i += l;
             let kind = *body.get(i).ok_or("truncated export")?;
             i += 1;
@@ -384,7 +432,9 @@ fn find_addr(map: &str, name: &str, shape: [&str; 3]) -> Option<u64> {
 
 fn link_addrs(map_path: &str) -> Result<Addrs, String> {
     let map = std::fs::read_to_string(map_path).map_err(|e| format!("{map_path}: {e}"))?;
-    let get = |name: &str, shape: [&str; 3]| find_addr(&map, name, shape).ok_or_else(|| format!("an address is missing in the link map: {name}"));
+    let get = |name: &str, shape: [&str; 3]| {
+        find_addr(&map, name, shape).ok_or_else(|| format!("an address is missing in the link map: {name}"))
+    };
     Ok(Addrs {
         teb: get("fle_teb", ["hex", "hex", "hex"])?,
         dispatch_hook: get("fle_dispatch_hook", ["hex", "hex", "dig"])?,
@@ -393,7 +443,11 @@ fn link_addrs(map_path: &str) -> Result<Addrs, String> {
 }
 
 fn words(path: &str) -> Result<Vec<String>, String> {
-    Ok(std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?.split_whitespace().map(str::to_string).collect())
+    Ok(std::fs::read_to_string(path)
+        .map_err(|e| format!("{path}: {e}"))?
+        .split_whitespace()
+        .map(str::to_string)
+        .collect())
 }
 
 /// The results of `f` on the items, in the order of the items (Issue #1568: the modules are independent, so one worker per core takes the next
@@ -403,7 +457,10 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, String> + 
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
     let failed: Mutex<Option<String>> = Mutex::new(None);
     // Cap concurrent fe-wasmgen/wasm-opt workers at 16 to avoid SMT/allocator thrashing on 32T+ CPUs while saturating 8-16 physical cores.
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(16).min(items.len().max(1));
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(16)
+        .min(items.len().max(1));
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
@@ -425,86 +482,23 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, String> + 
     if let Some(message) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(message);
     }
-    results.into_inner().unwrap_or_else(|p| p.into_inner()).into_iter().map(|r| r.ok_or_else(|| "a module has no result".to_string())).collect()
+    results
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .into_iter()
+        .map(|r| r.ok_or_else(|| "a module has no result".to_string()))
+        .collect()
 }
 
 fn run_tool(name: &str, prog: &str, args: &[String]) -> Result<(), String> {
-    let st = Command::new(prog).args(args).status().map_err(|e| format!("{name}: {prog}: {e}"))?;
+    let st = Command::new(prog)
+        .args(args)
+        .status()
+        .map_err(|e| format!("{name}: {prog}: {e}"))?;
     if st.success() {
         Ok(())
     } else {
         Err(format!("{name} failed ({st})"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn link_map_addresses_follow_the_shapes_of_the_shell() {
-        let map = "    1000    40    8 fle_teb\n    2200 0 40 fle_hyb_buf\n    3000 40 4 fle_mxcsr\n";
-        assert_eq!(find_addr(map, "fle_teb", ["hex", "hex", "hex"]), Some(0x1000));
-        assert_eq!(find_addr(map, "fle_hyb_buf", ["hex", "0", "40"]), Some(0x2200));
-        assert_eq!(find_addr(map, "fle_teb", ["hex", "hex", "4"]), None);
-        assert_eq!(find_addr(map, "fle_mxcsr", ["hex", "hex", "4"]), Some(0x3000));
-    }
-
-    #[test]
-    fn function_imports_are_read_in_order_with_their_modules() {
-        let b: Vec<u8> = [
-            b"\0asm\x01\0\0\0".as_slice(),
-            &[0x02, 0x16, 0x02],
-            &[0x01, b'c', 0x02, b'f', b'1', 0x00, 0x00],
-            &[0x03, b'e', b'n', b'v', 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, 0x01],
-        ]
-        .concat();
-        assert_eq!(function_imports(&b).unwrap(), vec![("c".to_string(), "f1".to_string())]);
-    }
-
-    fn sec(id: u8, body: &[u8]) -> Vec<u8> {
-        [&[id, body.len() as u8][..], body].concat()
-    }
-
-    #[test]
-    fn names_table_lists_every_function_and_the_names_section_is_dropped() {
-        let sub: Vec<u8> = [&[2u8, 1, 4][..], b"f_40", &[2, 18][..], b"fle_progress_slice"].concat();
-        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
-        let imp = sec(2, &[&[1u8, 1][..], b"c", &[2], b"f1", &[0, 0]].concat());
-        let module = [&b"\0asm\x01\0\0\0"[..], &sec(1, &[1, 0x60, 0, 0]), &imp, &sec(3, &[2, 0, 0]), &names].concat();
-        let table = names_table(&module).unwrap();
-        assert_eq!(table, "index\tkind\tva\tname\n0\timport\t\tc.f1\n1\tf\t0x40\tf_40\n2\tc\t\tfle_progress_slice\n");
-        assert_eq!(without_names(&module).unwrap(), [&b"\0asm\x01\0\0\0"[..], &sec(1, &[1, 0x60, 0, 0]), &imp, &sec(3, &[2, 0, 0])].concat());
-    }
-
-    #[test]
-    fn a_defined_function_without_a_name_is_a_c_function_named_by_its_index() {
-        let sub: Vec<u8> = [&[1u8, 1, 4][..], b"f_40"].concat();
-        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
-        let module = [&b"\0asm\x01\0\0\0"[..], &sec(1, &[1, 0x60, 0, 0]), &sec(3, &[2, 0, 0]), &names].concat();
-        assert_eq!(names_table(&module).unwrap(), "index\tkind\tva\tname\n0\tc\t\tunnamed_0\n1\tf\t0x40\tf_40\n");
-    }
-
-    #[test]
-    fn a_name_that_wasm_opt_renamed_keeps_its_lift_name() {
-        let sub: Vec<u8> = [&[2u8, 0, 4][..], b"f_40", &[1, 9][..], b"f_40_5688"].concat();
-        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
-        let module = [&b"\0asm\x01\0\0\0"[..], &sec(1, &[1, 0x60, 0, 0]), &sec(3, &[2, 0, 0]), &names].concat();
-        assert_eq!(names_table(&module).unwrap(), "index\tkind\tva\tname\n0\tf\t0x40\tf_40\n1\tf\t0x40\tf_40\n");
-    }
-
-    /// Issue #1395: a module row's arguments are its row's (the `--rva-tables FILE` of a plugin row is one argument pair, as the row gives it).
-    #[test]
-    fn the_module_rows_keep_the_arguments_of_their_row_and_the_rva_table_pair() {
-        let m = modules_of("effects.x.x_x64.dll\teffects.x.x_x64.6800000.dll\t--pdata --reloc-seeds --rva-tables lift/plugins/x/rva-tables.txt\n").unwrap();
-        assert_eq!(m[0].pe, "effects.x.x_x64.6800000.dll");
-        assert_eq!(m[0].args, ["--pdata", "--reloc-seeds", "--rva-tables", "lift/plugins/x/rva-tables.txt"]);
-    }
-
-    #[test]
-    fn function_exports_are_the_function_entries_of_the_export_section() {
-        let b: Vec<u8> = [b"\0asm\x01\0\0\0".as_slice(), &[0x07, 0x0b, 0x02, 0x03, b'f', b'_', b'1', 0x00, 0x00, 0x01, b'm', 0x02, 0x00]].concat();
-        assert_eq!(function_exports(&b).unwrap(), vec!["f_1".to_string()]);
     }
 }
 
@@ -527,7 +521,9 @@ fn n0(args: &[String]) -> Result<(), String> {
     let fixed = words(req(&o, "args")?)?;
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let imports = par_map(&modules, |m| -> Result<Vec<String>, String> {
-        let Some(want) = list_of(&lists, &m.name)? else { return Ok(Vec::new()) };
+        let Some(want) = list_of(&lists, &m.name)? else {
+            return Ok(Vec::new());
+        };
         let list_path = lists.join(format!("lowered-{}.txt", m.name));
         let out = work.join(format!("n0-{}.wasm", m.name));
         let report = work.join(format!("n0-{}.tsv", m.name));
@@ -546,7 +542,10 @@ fn n0(args: &[String]) -> Result<(), String> {
     used.insert("fle_hyb_slice".to_string());
     let rsp = req(&o, "out-rsp")?;
     // Issue #1342: a name the link wraps (--wrap, link.rsp) is defined as __wrap_<name>; the export of that wrapper lets a separate module's import reach it (xmod.ts)
-    let text: String = used.iter().map(|n| format!("-Wl,--export-if-defined={n}\n-Wl,--export-if-defined=__wrap_{n}\n")).collect();
+    let text: String = used
+        .iter()
+        .map(|n| format!("-Wl,--export-if-defined={n}\n-Wl,--export-if-defined=__wrap_{n}\n"))
+        .collect();
     std::fs::write(rsp, text).map_err(|e| format!("{rsp}: {e}"))?;
     println!("exports.rsp: {} names", used.len());
     Ok(())
@@ -597,7 +596,10 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     extra.extend(fixed);
     // Issue #1342: the modules of --separate are not merged. Each is written to --separate-dir as <DLL stem>.wasm, and the page
     // instantiates it at the guest's first LoadLibrary of the module (app/src/engine/xmod.ts). Its C imports are the engine's exports.
-    let separate: BTreeSet<String> = o.get("separate").map(|s| s.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let separate: BTreeSet<String> = o
+        .get("separate")
+        .map(|s| s.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
     let sep_dir = PathBuf::from(o.get("separate-dir").map(String::as_str).unwrap_or("."));
     // Content-addressed per-module cache (keyed by fe-wasmgen exe + DLL + args + referenced sidecar files + wasm-opt args).
     let cache_dir = work.join("cache");
@@ -606,7 +608,11 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         .ok()
         .and_then(|p| std::fs::metadata(p).ok())
         .map(|md| {
-            let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            let mt = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
             format!("{}:{}", md.len(), mt)
         })
         .unwrap_or_default();
@@ -656,7 +662,9 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         let is_sep = separate.contains(&m.name);
         let mut mod_extra = extra.clone();
         if let Some(lists_dir) = &lists {
-            let Some(want) = list_of(lists_dir, &m.name)? else { return Ok(None) };
+            let Some(want) = list_of(lists_dir, &m.name)? else {
+                return Ok(None);
+            };
             let list_path = lists_dir.join(format!("lowered-{}.txt", m.name));
             if is_sep {
                 mod_extra.push("--xmod-dispatch".into());
@@ -707,14 +715,24 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         if !is_sep {
             return Ok(Some(Built { oz, separated: None }));
         }
-        let stem = Path::new(&m.pe).file_stem().and_then(|s| s.to_str()).ok_or_else(|| format!("no file stem in {}", m.pe))?;
+        let stem = Path::new(&m.pe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("no file stem in {}", m.pe))?;
         std::fs::create_dir_all(&sep_dir).map_err(|e| format!("{}: {e}", sep_dir.display()))?;
         let dst = sep_dir.join(format!("{stem}.wasm"));
         // the shipped module has no names section (as the engine); its names are the table wasm-func-names-<module>.tsv of the work directory
         let bytes = std::fs::read(&oz).map_err(|e| format!("{}: {e}", oz.display()))?;
-        std::fs::write(work.join(format!("wasm-func-names-{}.tsv", m.name)), names_table(&bytes)?).map_err(|e| format!("wasm-func-names-{}.tsv: {e}", m.name))?;
+        std::fs::write(
+            work.join(format!("wasm-func-names-{}.tsv", m.name)),
+            names_table(&bytes)?,
+        )
+        .map_err(|e| format!("wasm-func-names-{}.tsv: {e}", m.name))?;
         std::fs::write(&dst, without_names(&bytes)?).map_err(|e| format!("{}: {e}", dst.display()))?;
-        Ok(Some(Built { oz, separated: Some(dst) }))
+        Ok(Some(Built {
+            oz,
+            separated: Some(dst),
+        }))
     })?;
     let mut ins: Vec<(PathBuf, String)> = Vec::new();
     let mut separated: Vec<PathBuf> = Vec::new();
@@ -755,7 +773,15 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         argv.extend(["-o".into(), direct.display().to_string()]);
         run_tool("wasm-merge of the direct modules", merge_bin, &argv)?;
         let mut argv = features;
-        argv.extend(["--rename-export-conflicts".into(), direct.display().to_string(), "env".into(), c_part.to_string(), "c".into(), "-o".into(), merged.display().to_string()]);
+        argv.extend([
+            "--rename-export-conflicts".into(),
+            direct.display().to_string(),
+            "env".into(),
+            c_part.to_string(),
+            "c".into(),
+            "-o".into(),
+            merged.display().to_string(),
+        ]);
         run_tool("wasm-merge into the C part", merge_bin, &argv)?;
     }
     let bytes = std::fs::read(&merged).map_err(|e| e.to_string())?;
@@ -764,7 +790,9 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         return Err(format!("the merged module still imports c.{bad}"));
     }
     // Issue #1342: a lifted function of a separate module is the one import of env that the merged module keeps (the page supplies it)
-    let c_exports: BTreeSet<String> = function_exports(&std::fs::read(c_part).map_err(|e| format!("{c_part}: {e}"))?)?.into_iter().collect();
+    let c_exports: BTreeSet<String> = function_exports(&std::fs::read(c_part).map_err(|e| format!("{c_part}: {e}"))?)?
+        .into_iter()
+        .collect();
     let mut provided: BTreeSet<String> = BTreeSet::new();
     for dst in &separated {
         let b = std::fs::read(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
@@ -773,21 +801,162 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                 return Err(format!("the separate module {} imports {m}.{n}: a separate module imports only the C part (module c), so no call reaches another separate module", dst.display()));
             }
             if !c_exports.contains(&n) && !c_exports.contains(&format!("__wrap_{n}")) {
-                return Err(format!("the separate module {} imports c.{n}, which the C part does not export", dst.display()));
+                return Err(format!(
+                    "the separate module {} imports c.{n}, which the C part does not export",
+                    dst.display()
+                ));
             }
         }
         let exps = function_exports(&b)?;
         if !exps.iter().any(|n| n == "xmod_call" || n.starts_with("f_")) {
-            return Err(format!("the separate module {} exports neither xmod_call nor f_<va>", dst.display()));
+            return Err(format!(
+                "the separate module {} exports neither xmod_call nor f_<va>",
+                dst.display()
+            ));
         }
         provided.extend(exps.into_iter().filter(|n| n.starts_with("f_")));
     }
-    if let Some((m, bad)) = imps.iter().find(|(m, n)| (m == "env" || m.starts_with('d')) && ((n.starts_with("f_") && !provided.contains(n)) || n.starts_with("direct_call_") || n.starts_with("direct_seh_body_"))) {
+    if let Some((m, bad)) = imps.iter().find(|(m, n)| {
+        (m == "env" || m.starts_with('d'))
+            && ((n.starts_with("f_") && !provided.contains(n))
+                || n.starts_with("direct_call_")
+                || n.starts_with("direct_seh_body_"))
+    }) {
         return Err(format!("the merged module still imports {m}.{bad}"));
     }
     std::fs::write(work.join(FUNC_NAMES), names_table(&bytes)?).map_err(|e| format!("{FUNC_NAMES}: {e}"))?;
     let shipped = without_names(&bytes)?;
     std::fs::write(&out, &shipped).map_err(|e| format!("{}: {e}", out.display()))?;
-    println!("hybrid: {} bytes, {} direct modules, {} separate modules, the function names in {}", shipped.len(), ins.len(), separated.len(), work.join(FUNC_NAMES).display());
+    println!(
+        "hybrid: {} bytes, {} direct modules, {} separate modules, the function names in {}",
+        shipped.len(),
+        ins.len(),
+        separated.len(),
+        work.join(FUNC_NAMES).display()
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_map_addresses_follow_the_shapes_of_the_shell() {
+        let map = "    1000    40    8 fle_teb\n    2200 0 40 fle_hyb_buf\n    3000 40 4 fle_mxcsr\n";
+        assert_eq!(find_addr(map, "fle_teb", ["hex", "hex", "hex"]), Some(0x1000));
+        assert_eq!(find_addr(map, "fle_hyb_buf", ["hex", "0", "40"]), Some(0x2200));
+        assert_eq!(find_addr(map, "fle_teb", ["hex", "hex", "4"]), None);
+        assert_eq!(find_addr(map, "fle_mxcsr", ["hex", "hex", "4"]), Some(0x3000));
+    }
+
+    #[test]
+    fn function_imports_are_read_in_order_with_their_modules() {
+        let b: Vec<u8> = [
+            b"\0asm\x01\0\0\0".as_slice(),
+            &[0x02, 0x16, 0x02],
+            &[0x01, b'c', 0x02, b'f', b'1', 0x00, 0x00],
+            &[
+                0x03, b'e', b'n', b'v', 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, 0x01,
+            ],
+        ]
+        .concat();
+        assert_eq!(function_imports(&b).unwrap(), vec![("c".to_string(), "f1".to_string())]);
+    }
+
+    fn sec(id: u8, body: &[u8]) -> Vec<u8> {
+        [&[id, body.len() as u8][..], body].concat()
+    }
+
+    #[test]
+    fn names_table_lists_every_function_and_the_names_section_is_dropped() {
+        let sub: Vec<u8> = [&[2u8, 1, 4][..], b"f_40", &[2, 18][..], b"fle_progress_slice"].concat();
+        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
+        let imp = sec(2, &[&[1u8, 1][..], b"c", &[2], b"f1", &[0, 0]].concat());
+        let module = [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &imp,
+            &sec(3, &[2, 0, 0]),
+            &names,
+        ]
+        .concat();
+        let table = names_table(&module).unwrap();
+        assert_eq!(
+            table,
+            "index\tkind\tva\tname\n0\timport\t\tc.f1\n1\tf\t0x40\tf_40\n2\tc\t\tfle_progress_slice\n"
+        );
+        assert_eq!(
+            without_names(&module).unwrap(),
+            [
+                &b"\0asm\x01\0\0\0"[..],
+                &sec(1, &[1, 0x60, 0, 0]),
+                &imp,
+                &sec(3, &[2, 0, 0])
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn a_defined_function_without_a_name_is_a_c_function_named_by_its_index() {
+        let sub: Vec<u8> = [&[1u8, 1, 4][..], b"f_40"].concat();
+        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
+        let module = [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(3, &[2, 0, 0]),
+            &names,
+        ]
+        .concat();
+        assert_eq!(
+            names_table(&module).unwrap(),
+            "index\tkind\tva\tname\n0\tc\t\tunnamed_0\n1\tf\t0x40\tf_40\n"
+        );
+    }
+
+    #[test]
+    fn a_name_that_wasm_opt_renamed_keeps_its_lift_name() {
+        let sub: Vec<u8> = [&[2u8, 0, 4][..], b"f_40", &[1, 9][..], b"f_40_5688"].concat();
+        let names = sec(0, &[&[4u8][..], b"name", &[1, sub.len() as u8][..], &sub].concat());
+        let module = [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(3, &[2, 0, 0]),
+            &names,
+        ]
+        .concat();
+        assert_eq!(
+            names_table(&module).unwrap(),
+            "index\tkind\tva\tname\n0\tf\t0x40\tf_40\n1\tf\t0x40\tf_40\n"
+        );
+    }
+
+    /// Issue #1395: a module row's arguments are its row's (the `--rva-tables FILE` of a plugin row is one argument pair, as the row gives it).
+    #[test]
+    fn the_module_rows_keep_the_arguments_of_their_row_and_the_rva_table_pair() {
+        let m = modules_of("effects.x.x_x64.dll\teffects.x.x_x64.6800000.dll\t--pdata --reloc-seeds --rva-tables lift/plugins/x/rva-tables.txt\n").unwrap();
+        assert_eq!(m[0].pe, "effects.x.x_x64.6800000.dll");
+        assert_eq!(
+            m[0].args,
+            [
+                "--pdata",
+                "--reloc-seeds",
+                "--rva-tables",
+                "lift/plugins/x/rva-tables.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn function_exports_are_the_function_entries_of_the_export_section() {
+        let b: Vec<u8> = [
+            b"\0asm\x01\0\0\0".as_slice(),
+            &[
+                0x07, 0x0b, 0x02, 0x03, b'f', b'_', b'1', 0x00, 0x00, 0x01, b'm', 0x02, 0x00,
+            ],
+        ]
+        .concat();
+        assert_eq!(function_exports(&b).unwrap(), vec!["f_1".to_string()]);
+    }
 }

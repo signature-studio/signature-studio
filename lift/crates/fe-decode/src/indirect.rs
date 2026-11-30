@@ -109,7 +109,12 @@ impl<'r, 'a> Resolver<'r, 'a> {
             }
         }
         let leaders = dataflow::leaders(text);
-        Ok(Resolver { pe, text, imports, leaders })
+        Ok(Resolver {
+            pe,
+            text,
+            imports,
+            leaders,
+        })
     }
 
     fn read_u64(&self, va: u64) -> Option<u64> {
@@ -171,7 +176,9 @@ impl<'r, 'a> Resolver<'r, 'a> {
     /// that starts at `block`. `prev` is the decoded instruction ending at `va`.
     pub fn resolve(&self, block: u64, va: u64, i: &Instruction, prev: Option<&Instruction>) -> Resolved {
         match self.resolve_local(block, va, i, prev) {
-            Resolved::Unresolved => dataflow::resolve(self.pe, self.text, &self.imports, &self.leaders, block, va, i).resolved,
+            Resolved::Unresolved => {
+                dataflow::resolve(self.pe, self.text, &self.imports, &self.leaders, block, va, i).resolved
+            }
             r => r,
         }
     }
@@ -187,9 +194,7 @@ impl<'r, 'a> Resolver<'r, 'a> {
                     return Resolved::Unresolved;
                 }
                 match self.reg_val(block, va, prev, base) {
-                    Some(Val::Const(c)) => {
-                        self.through_slot(c.wrapping_add(i.memory_displacement64()), How::RegTable)
-                    }
+                    Some(Val::Const(c)) => self.through_slot(c.wrapping_add(i.memory_displacement64()), How::RegTable),
                     _ => Resolved::Unresolved,
                 }
             }
@@ -199,7 +204,10 @@ impl<'r, 'a> Resolver<'r, 'a> {
                     return Resolved::Unresolved;
                 }
                 match self.reg_val(block, va, prev, r) {
-                    Some(Val::Const(v)) if self.text.contains(v) => Resolved::Code { target: v, how: How::RegConst },
+                    Some(Val::Const(v)) if self.text.contains(v) => Resolved::Code {
+                        target: v,
+                        how: How::RegConst,
+                    },
                     Some(Val::Import(slot)) => match self.imports.get(&slot) {
                         Some(name) => Resolved::Import { name: name.clone() },
                         None => Resolved::Unresolved,
@@ -342,12 +350,41 @@ mod tests {
         assert_eq!(fns, vec![IB + 0x1000, f2, f3]);
         assert_eq!(a.closure.instructions, 11);
 
-        assert_eq!(a.resolved[&(IB + 0x1000)], Resolved::Code { target: f2, how: How::RipTable });
-        assert_eq!(a.resolved[&(IB + 0x1006)], Resolved::Import { name: "k.dll!Fn".into() });
-        assert_eq!(a.resolved[&(IB + 0x1013)], Resolved::Code { target: f3, how: How::RegConst });
-        assert_eq!(a.resolved[&(IB + 0x101c)], Resolved::Code { target: f2, how: How::RegTable });
+        assert_eq!(
+            a.resolved[&(IB + 0x1000)],
+            Resolved::Code {
+                target: f2,
+                how: How::RipTable
+            }
+        );
+        assert_eq!(
+            a.resolved[&(IB + 0x1006)],
+            Resolved::Import {
+                name: "k.dll!Fn".into()
+            }
+        );
+        assert_eq!(
+            a.resolved[&(IB + 0x1013)],
+            Resolved::Code {
+                target: f3,
+                how: How::RegConst
+            }
+        );
+        assert_eq!(
+            a.resolved[&(IB + 0x101c)],
+            Resolved::Code {
+                target: f2,
+                how: How::RegTable
+            }
+        );
         assert_eq!(a.resolved[&(IB + 0x101f)], Resolved::Unresolved);
-        assert_eq!(a.resolved[&(IB + 0x1021)], Resolved::Code { target: IB + 0x1030, how: How::RipTable });
+        assert_eq!(
+            a.resolved[&(IB + 0x1021)],
+            Resolved::Code {
+                target: IB + 0x1030,
+                how: How::RipTable
+            }
+        );
 
         let s = &a.closure.indirect;
         assert_eq!(s.by_kind["call:rip_table"], 1);
@@ -393,9 +430,11 @@ mod tests {
     /// Counts on the real DLL (`$FLENGINE_DLL`, else the repo copy). Skipped when absent.
     #[test]
     fn real_dll_resolution_counts() {
-        let path = std::env::var("FLENGINE_DLL").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll")
-        });
+        let path = std::env::var("FLENGINE_DLL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll")
+            });
         let Ok(data) = std::fs::read(&path) else {
             eprintln!("skip: {} not found", path.display());
             return;
@@ -403,7 +442,10 @@ mod tests {
         let pe = Pe::parse(&data).unwrap();
         let a = analyze(&pe).unwrap();
         let s = &a.closure.indirect;
-        eprintln!("functions {}  instructions {}", a.closure.functions, a.closure.instructions);
+        eprintln!(
+            "functions {}  instructions {}",
+            a.closure.functions, a.closure.instructions
+        );
         for (k, v) in &s.by_kind {
             eprintln!("  {k:<22} {v}");
         }
@@ -411,7 +453,13 @@ mod tests {
             eprintln!("  iat {k} {v}");
         }
         let total: usize = s.by_kind.values().sum();
-        assert_eq!(total, a.closure.import_calls + a.closure.indirect_calls_other + a.closure.import_jumps + a.closure.indirect_jumps_other);
+        assert_eq!(
+            total,
+            a.closure.import_calls
+                + a.closure.indirect_calls_other
+                + a.closure.import_jumps
+                + a.closure.indirect_jumps_other
+        );
         assert_eq!(total, a.resolved.len());
     }
 
@@ -439,7 +487,10 @@ mod tests {
         let pe = Pe::parse(&b).unwrap();
         let a = analyze(&pe).unwrap();
         assert_eq!(a.resolved[&(IB + 0x1009)], Resolved::Unresolved);
-        assert_eq!(a.closure.indirect.by_kind.get("call:reg_const").copied().unwrap_or(0), 0);
+        assert_eq!(
+            a.closure.indirect.by_kind.get("call:reg_const").copied().unwrap_or(0),
+            0
+        );
         assert_eq!(a.closure.indirect.by_kind["call:unresolved"], 1);
     }
 
@@ -453,6 +504,9 @@ mod tests {
             crate::Decoded::Ok(i) => i,
             _ => panic!("decode"),
         };
-        assert_eq!(r.resolve(IB + 0x1013, IB + 0x1013, &call_rax, None), Resolved::Unresolved);
+        assert_eq!(
+            r.resolve(IB + 0x1013, IB + 0x1013, &call_rax, None),
+            Resolved::Unresolved
+        );
     }
 }

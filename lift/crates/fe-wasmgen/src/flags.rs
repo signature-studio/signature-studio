@@ -93,7 +93,6 @@ pub fn opsize0(i: &Instruction) -> u8 {
 
 /// Decision 0164 (OTT pilot): VEX/EVEX instructions are the CPUID-selected alternative paths of the MSVC code (AVX/FMA); the machine runs the SSE2 path. With this switch they are
 /// compiled as `unreachable` (the compare instructions as what they are), so that a function that has such a path can be compiled.
-
 pub fn is_vex(i: &Instruction) -> bool {
     use iced_x86::EncodingKind as E;
     matches!(i.code().encoding(), E::VEX | E::EVEX | E::XOP)
@@ -101,7 +100,12 @@ pub fn is_vex(i: &Instruction) -> bool {
 
 pub fn classify(i: &Instruction) -> Kind {
     let n = i.op_count();
-    if is_vex(i) && !matches!(i.mnemonic(), Mnemonic::Vucomisd | Mnemonic::Vcomisd | Mnemonic::Vucomiss | Mnemonic::Vcomiss) {
+    if is_vex(i)
+        && !matches!(
+            i.mnemonic(),
+            Mnemonic::Vucomisd | Mnemonic::Vcomisd | Mnemonic::Vucomiss | Mnemonic::Vcomiss
+        )
+    {
         return Kind::Dead;
     }
     match i.mnemonic() {
@@ -115,11 +119,16 @@ pub fn classify(i: &Instruction) -> Kind {
         Mnemonic::Neg => Kind::Neg,
         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => Kind::BitTest,
         Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Popcnt | Mnemonic::Cmpxchg16b => Kind::BitScan,
-        Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip | Mnemonic::Mul | Mnemonic::Ptest => Kind::FlagMask,
+        Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip | Mnemonic::Mul | Mnemonic::Ptest => {
+            Kind::FlagMask
+        }
         Mnemonic::Rcr => {
             let cnt = if n == 1 {
                 Some(1u8)
-            } else if matches!(i.op_kind(1), OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64) {
+            } else if matches!(
+                i.op_kind(1),
+                OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+            ) {
                 Some(i.immediate(1) as u8)
             } else {
                 None
@@ -134,17 +143,37 @@ pub fn classify(i: &Instruction) -> Kind {
                         1 => (raw & 31) % 9,
                         _ => 0,
                     };
-                    if c > 0 && c <= w * 8 { Kind::FlagMask } else { Kind::Opaque }
+                    if c > 0 && c <= w * 8 {
+                        Kind::FlagMask
+                    } else {
+                        Kind::Opaque
+                    }
                 }
                 None => Kind::Opaque,
             }
         }
-        Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomisd | Mnemonic::Vcomisd | Mnemonic::Vucomiss | Mnemonic::Vcomiss => Kind::FCmp,
-        Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq | Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsq => Kind::Sub,
+        Mnemonic::Ucomisd
+        | Mnemonic::Comisd
+        | Mnemonic::Ucomiss
+        | Mnemonic::Comiss
+        | Mnemonic::Vucomisd
+        | Mnemonic::Vcomisd
+        | Mnemonic::Vucomiss
+        | Mnemonic::Vcomiss => Kind::FCmp,
+        Mnemonic::Scasb
+        | Mnemonic::Scasw
+        | Mnemonic::Scasd
+        | Mnemonic::Scasq
+        | Mnemonic::Cmpsb
+        | Mnemonic::Cmpsw
+        | Mnemonic::Cmpsq => Kind::Sub,
         Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {
             let cnt = if n == 1 {
                 Some(1u8)
-            } else if matches!(i.op_kind(1), OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64) {
+            } else if matches!(
+                i.op_kind(1),
+                OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+            ) {
                 Some(i.immediate(1) as u8)
             } else {
                 None
@@ -164,11 +193,16 @@ pub fn classify(i: &Instruction) -> Kind {
                         }
                     }
                 }
-                None if i.op_count() == 2 && i.op_kind(1) == OpKind::Register && i.op_register(1) == iced_x86::Register::CL => match i.mnemonic() {
-                    Mnemonic::Shr => Kind::ShrV,
-                    Mnemonic::Sar => Kind::SarV,
-                    _ => Kind::ShlV,
-                },
+                None if i.op_count() == 2
+                    && i.op_kind(1) == OpKind::Register
+                    && i.op_register(1) == iced_x86::Register::CL =>
+                {
+                    match i.mnemonic() {
+                        Mnemonic::Shr => Kind::ShrV,
+                        Mnemonic::Sar => Kind::SarV,
+                        _ => Kind::ShlV,
+                    }
+                }
                 None => Kind::Opaque,
             }
         }
@@ -207,7 +241,12 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx) -> Result<FlagInfo, String> {
 }
 
 /// `known(callee)`: the flags that the function at `callee` returns with (decision 0270, `flagout::summary`)
-pub fn analyze_with(f: &Fun, cfg: &Cfg, fx: &mut Fx, known: &dyn Fn(u64) -> Option<(u8, u8)>) -> Result<FlagInfo, String> {
+pub fn analyze_with(
+    f: &Fun,
+    cfg: &Cfg,
+    fx: &mut Fx,
+    known: &dyn Fn(u64) -> Option<(u8, u8)>,
+) -> Result<FlagInfo, String> {
     let mut info = FlagInfo::default();
     // definitions
     for b in &f.blocks {
@@ -216,15 +255,54 @@ pub fn analyze_with(f: &Fun, cfg: &Cfg, fx: &mut Fx, known: &dyn Fn(u64) -> Opti
             let e = fx.eff(i);
             let is_call = i.mnemonic() == Mnemonic::Call;
             if e.flags_w != 0 || is_call {
-                let k_out = if is_call && matches!(i.op0_kind(), OpKind::NearBranch64) { known(i.near_branch_target()) } else { None };
-                let kind = if let Some((m, v)) = k_out { Kind::Known(m, v) } else if is_call { Kind::Opaque } else { classify(i) };
-                let (modified, defined) = if let Some((m, _)) = k_out { (ALL_FLAGS, m) } else if is_call { (ALL_FLAGS, 0) } else { (e.flags_w, e.flags_def) };
+                let k_out = if is_call && matches!(i.op0_kind(), OpKind::NearBranch64) {
+                    known(i.near_branch_target())
+                } else {
+                    None
+                };
+                let kind = if let Some((m, v)) = k_out {
+                    Kind::Known(m, v)
+                } else if is_call {
+                    Kind::Opaque
+                } else {
+                    classify(i)
+                };
+                let (modified, defined) = if let Some((m, _)) = k_out {
+                    (ALL_FLAGS, m)
+                } else if is_call {
+                    (ALL_FLAGS, 0)
+                } else {
+                    (e.flags_w, e.flags_def)
+                };
                 let id = info.defs.len() as u32;
                 info.def_of.insert(va, id);
                 // a kind the recipes cover defines exactly the flags that the instruction writes
-                let weak = !is_call && (i.has_rep_prefix() || i.has_repne_prefix() || matches!(kind, Kind::ShlV | Kind::ShrV | Kind::SarV));
-                let w = if kind == Kind::FCmp { if matches!(i.mnemonic(), Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Vucomisd | Mnemonic::Vcomisd) { 8 } else { 4 } } else { opsize0(i) };
-                info.defs.push(Def { va, kind, w, modified, defined, need_save: false, mat: 0, weak });
+                let weak = !is_call
+                    && (i.has_rep_prefix()
+                        || i.has_repne_prefix()
+                        || matches!(kind, Kind::ShlV | Kind::ShrV | Kind::SarV));
+                let w = if kind == Kind::FCmp {
+                    if matches!(
+                        i.mnemonic(),
+                        Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Vucomisd | Mnemonic::Vcomisd
+                    ) {
+                        8
+                    } else {
+                        4
+                    }
+                } else {
+                    opsize0(i)
+                };
+                info.defs.push(Def {
+                    va,
+                    kind,
+                    w,
+                    modified,
+                    defined,
+                    need_save: false,
+                    mat: 0,
+                    weak,
+                });
             }
         }
     }
@@ -240,12 +318,12 @@ pub fn analyze_with(f: &Fun, cfg: &Cfg, fx: &mut Fx, known: &dyn Fn(u64) -> Opti
         let _ = fx;
         if let Some(&id) = info.def_of.get(&va) {
             let d = &info.defs[id as usize];
-            for k in 0..6 {
+            for (k, slot) in st.iter_mut().enumerate() {
                 if d.modified & (1 << k) != 0 {
                     if !d.weak {
-                        st[k].clear();
+                        slot.clear();
                     }
-                    st[k].insert(id);
+                    slot.insert(id);
                 }
             }
         }
@@ -315,18 +393,29 @@ pub fn analyze_with(f: &Fun, cfg: &Cfg, fx: &mut Fx, known: &dyn Fn(u64) -> Opti
                         }
                         let def = &info.defs[d as usize];
                         if def.kind == Kind::Opaque || def.defined & flag == 0 || recipe_flags(def.kind) & flag == 0 {
-                            return Err(format!("flag read from a definition without recipe: {} {:?} flag {flag:#x} @ {va:#x}", mn(f, def.va), def.kind));
+                            return Err(format!(
+                                "flag read from a definition without recipe: {} {:?} flag {flag:#x} @ {va:#x}",
+                                mn(f, def.va),
+                                def.kind
+                            ));
                         }
                         srcs[k] = Some(Src::Def(d));
                         need_save.push(d);
                     } else {
                         for &d in set {
                             if d == ENTRY {
-                                return Err(format!("reads a flag that is live into the function on one path @ {va:#x}"));
+                                return Err(format!(
+                                    "reads a flag that is live into the function on one path @ {va:#x}"
+                                ));
                             }
                             let def = &info.defs[d as usize];
-                            if def.kind == Kind::Opaque || def.defined & flag == 0 || recipe_flags(def.kind) & flag == 0 {
-                                return Err(format!("flag merge from a definition without recipe: {} {:?} flag {flag:#x} @ {va:#x}", mn(f, def.va), def.kind));
+                            if def.kind == Kind::Opaque || def.defined & flag == 0 || recipe_flags(def.kind) & flag == 0
+                            {
+                                return Err(format!(
+                                    "flag merge from a definition without recipe: {} {:?} flag {flag:#x} @ {va:#x}",
+                                    mn(f, def.va),
+                                    def.kind
+                                ));
                             }
                             mat.push((d, flag));
                         }

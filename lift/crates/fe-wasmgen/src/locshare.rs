@@ -22,7 +22,7 @@ pub static LOCSHARE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub const NO_SLOT: u32 = u32::MAX;
 
 fn words(n: usize) -> usize {
-    (n + 63) / 64
+    n.div_ceil(64)
 }
 
 fn test(b: &[u64], i: usize) -> bool {
@@ -35,7 +35,13 @@ fn set(b: &mut [u64], i: usize) {
 
 /// The slot of each definition (indexed by definition id; `NO_SLOT` for a definition that nothing reads and that is not saved) and the number of slots.
 /// `key` classifies the type of the pair of locals: definitions with different keys never share.
-pub fn assign<K: Eq>(f: &Fun, preds: &[Vec<usize>], reachable: &[bool], fl: &FlagInfo, key: impl Fn(u32) -> K) -> (Vec<u32>, usize) {
+pub fn assign<K: Eq>(
+    f: &Fun,
+    preds: &[Vec<usize>],
+    reachable: &[bool],
+    fl: &FlagInfo,
+    key: impl Fn(u32) -> K,
+) -> (Vec<u32>, usize) {
     let n = f.blocks.len();
     let w = words(n);
     let mut block_of: HashMap<u64, usize> = HashMap::new();
@@ -116,7 +122,10 @@ pub fn assign<K: Eq>(f: &Fun, preds: &[Vec<usize>], reachable: &[bool], fl: &Fla
         let si = match found {
             Some(si) => si,
             None => {
-                slots.push(Slot { key: k, live: vec![0u64; w] });
+                slots.push(Slot {
+                    key: k,
+                    live: vec![0u64; w],
+                });
                 slots.len() - 1
             }
         };
@@ -157,10 +166,14 @@ pub fn verify(f: &Fun, preds: &[Vec<usize>], fl: &FlagInfo, slot_of: &[u32]) -> 
             }
             let dva = fl.defs[d as usize].va;
             let clash = |va: u64| -> Option<u32> {
-                writers.get(&va).and_then(|w| w.iter().copied().find(|&e| e != d && slot_of[e as usize] == slot))
+                writers
+                    .get(&va)
+                    .and_then(|w| w.iter().copied().find(|&e| e != d && slot_of[e as usize] == slot))
             };
             if let Some(e) = clash(rva) {
-                return Err(format!("reader {rva:#x} of def {d} (slot {slot}) is also the definition {e} of the same slot"));
+                return Err(format!(
+                    "reader {rva:#x} of def {d} (slot {slot}) is also the definition {e} of the same slot"
+                ));
             }
             let mut entered: Vec<bool> = vec![false; f.blocks.len()];
             let mut work: Vec<(usize, usize)> = vec![(rb, rk)];
@@ -173,7 +186,9 @@ pub fn verify(f: &Fun, preds: &[Vec<usize>], fl: &FlagInfo, slot_of: &[u32]) -> 
                         break;
                     }
                     if let Some(e) = clash(va) {
-                        return Err(format!("def {e} at {va:#x} writes slot {slot} between def {d} ({dva:#x}) and its reader {rva:#x}"));
+                        return Err(format!(
+                            "def {e} at {va:#x} writes slot {slot} between def {d} ({dva:#x}) and its reader {rva:#x}"
+                        ));
                     }
                 }
                 if !ended {

@@ -1,33 +1,84 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use crate::flags::{
-    div_i128_i64, div_u128_u64, eval_cc, mask, mul_i64_wide, mul_u64_wide, op_add, op_dec, op_inc,
-    op_logic, op_rcl, op_rcr, op_rol, op_ror, op_sar, op_shl, op_shld, op_shr, op_shrd, op_sub,
-    rd_flag, set_undef_all, sext, AF, CF, FLE_UNDEF, OF, PF, SF, ZF,
+    div_i128_i64, div_u128_u64, eval_cc, mask, mul_i64_wide, mul_u64_wide, op_add, op_dec, op_inc, op_logic, op_rcl,
+    op_rcr, op_rol, op_ror, op_sar, op_shl, op_shld, op_shr, op_shrd, op_sub, rd_flag, set_undef_all, sext, AF, CF,
+    FLE_UNDEF, OF, PF, SF, ZF,
 };
-use crate::{FleCtx, Host, RAX, RBX, RCX, RDI, RDX, RSI, RSP, RBP};
+use crate::{FleCtx, Host, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP};
 
 /// Returns (gpr_index 0..16, size_bytes 1|2|4|8, shift_bits 0|8).
 pub fn gpr_info(r: Register) -> Option<(usize, u32, u32)> {
     use Register as R;
     Some(match r {
-        R::AL => (0, 1, 0),   R::CL => (1, 1, 0),   R::DL => (2, 1, 0),   R::BL => (3, 1, 0),
-        R::SPL => (4, 1, 0),  R::BPL => (5, 1, 0),  R::SIL => (6, 1, 0),  R::DIL => (7, 1, 0),
-        R::R8L => (8, 1, 0),  R::R9L => (9, 1, 0),  R::R10L => (10, 1, 0), R::R11L => (11, 1, 0),
-        R::R12L => (12, 1, 0), R::R13L => (13, 1, 0), R::R14L => (14, 1, 0), R::R15L => (15, 1, 0),
-        R::AH => (0, 1, 8),   R::CH => (1, 1, 8),   R::DH => (2, 1, 8),   R::BH => (3, 1, 8),
-        R::AX => (0, 2, 0),   R::CX => (1, 2, 0),   R::DX => (2, 2, 0),   R::BX => (3, 2, 0),
-        R::SP => (4, 2, 0),   R::BP => (5, 2, 0),   R::SI => (6, 2, 0),   R::DI => (7, 2, 0),
-        R::R8W => (8, 2, 0),  R::R9W => (9, 2, 0),  R::R10W => (10, 2, 0), R::R11W => (11, 2, 0),
-        R::R12W => (12, 2, 0), R::R13W => (13, 2, 0), R::R14W => (14, 2, 0), R::R15W => (15, 2, 0),
-        R::EAX => (0, 4, 0),  R::ECX => (1, 4, 0),  R::EDX => (2, 4, 0),  R::EBX => (3, 4, 0),
-        R::ESP => (4, 4, 0),  R::EBP => (5, 4, 0),  R::ESI => (6, 4, 0),  R::EDI => (7, 4, 0),
-        R::R8D => (8, 4, 0),  R::R9D => (9, 4, 0),  R::R10D => (10, 4, 0), R::R11D => (11, 4, 0),
-        R::R12D => (12, 4, 0), R::R13D => (13, 4, 0), R::R14D => (14, 4, 0), R::R15D => (15, 4, 0),
-        R::RAX => (0, 8, 0),  R::RCX => (1, 8, 0),  R::RDX => (2, 8, 0),  R::RBX => (3, 8, 0),
-        R::RSP => (4, 8, 0),  R::RBP => (5, 8, 0),  R::RSI => (6, 8, 0),  R::RDI => (7, 8, 0),
-        R::R8 => (8, 8, 0),   R::R9 => (9, 8, 0),   R::R10 => (10, 8, 0), R::R11 => (11, 8, 0),
-        R::R12 => (12, 8, 0), R::R13 => (13, 8, 0), R::R14 => (14, 8, 0), R::R15 => (15, 8, 0),
+        R::AL => (0, 1, 0),
+        R::CL => (1, 1, 0),
+        R::DL => (2, 1, 0),
+        R::BL => (3, 1, 0),
+        R::SPL => (4, 1, 0),
+        R::BPL => (5, 1, 0),
+        R::SIL => (6, 1, 0),
+        R::DIL => (7, 1, 0),
+        R::R8L => (8, 1, 0),
+        R::R9L => (9, 1, 0),
+        R::R10L => (10, 1, 0),
+        R::R11L => (11, 1, 0),
+        R::R12L => (12, 1, 0),
+        R::R13L => (13, 1, 0),
+        R::R14L => (14, 1, 0),
+        R::R15L => (15, 1, 0),
+        R::AH => (0, 1, 8),
+        R::CH => (1, 1, 8),
+        R::DH => (2, 1, 8),
+        R::BH => (3, 1, 8),
+        R::AX => (0, 2, 0),
+        R::CX => (1, 2, 0),
+        R::DX => (2, 2, 0),
+        R::BX => (3, 2, 0),
+        R::SP => (4, 2, 0),
+        R::BP => (5, 2, 0),
+        R::SI => (6, 2, 0),
+        R::DI => (7, 2, 0),
+        R::R8W => (8, 2, 0),
+        R::R9W => (9, 2, 0),
+        R::R10W => (10, 2, 0),
+        R::R11W => (11, 2, 0),
+        R::R12W => (12, 2, 0),
+        R::R13W => (13, 2, 0),
+        R::R14W => (14, 2, 0),
+        R::R15W => (15, 2, 0),
+        R::EAX => (0, 4, 0),
+        R::ECX => (1, 4, 0),
+        R::EDX => (2, 4, 0),
+        R::EBX => (3, 4, 0),
+        R::ESP => (4, 4, 0),
+        R::EBP => (5, 4, 0),
+        R::ESI => (6, 4, 0),
+        R::EDI => (7, 4, 0),
+        R::R8D => (8, 4, 0),
+        R::R9D => (9, 4, 0),
+        R::R10D => (10, 4, 0),
+        R::R11D => (11, 4, 0),
+        R::R12D => (12, 4, 0),
+        R::R13D => (13, 4, 0),
+        R::R14D => (14, 4, 0),
+        R::R15D => (15, 4, 0),
+        R::RAX => (0, 8, 0),
+        R::RCX => (1, 8, 0),
+        R::RDX => (2, 8, 0),
+        R::RBX => (3, 8, 0),
+        R::RSP => (4, 8, 0),
+        R::RBP => (5, 8, 0),
+        R::RSI => (6, 8, 0),
+        R::RDI => (7, 8, 0),
+        R::R8 => (8, 8, 0),
+        R::R9 => (9, 8, 0),
+        R::R10 => (10, 8, 0),
+        R::R11 => (11, 8, 0),
+        R::R12 => (12, 8, 0),
+        R::R13 => (13, 8, 0),
+        R::R14 => (14, 8, 0),
+        R::R15 => (15, 8, 0),
         _ => return None,
     })
 }
@@ -35,10 +86,22 @@ pub fn gpr_info(r: Register) -> Option<(usize, u32, u32)> {
 pub fn xmm_idx(r: Register) -> Option<usize> {
     use Register as R;
     Some(match r {
-        R::XMM0 => 0,   R::XMM1 => 1,   R::XMM2 => 2,   R::XMM3 => 3,
-        R::XMM4 => 4,   R::XMM5 => 5,   R::XMM6 => 6,   R::XMM7 => 7,
-        R::XMM8 => 8,   R::XMM9 => 9,   R::XMM10 => 10, R::XMM11 => 11,
-        R::XMM12 => 12, R::XMM13 => 13, R::XMM14 => 14, R::XMM15 => 15,
+        R::XMM0 => 0,
+        R::XMM1 => 1,
+        R::XMM2 => 2,
+        R::XMM3 => 3,
+        R::XMM4 => 4,
+        R::XMM5 => 5,
+        R::XMM6 => 6,
+        R::XMM7 => 7,
+        R::XMM8 => 8,
+        R::XMM9 => 9,
+        R::XMM10 => 10,
+        R::XMM11 => 11,
+        R::XMM12 => 12,
+        R::XMM13 => 13,
+        R::XMM14 => 14,
+        R::XMM15 => 15,
         _ => return None,
     })
 }
@@ -147,10 +210,22 @@ pub fn write_op<H: Host>(ctx: &mut FleCtx, host: &mut H, insn: &Instruction, op:
 pub fn jcc_cc(m: Mnemonic) -> Option<u8> {
     use Mnemonic as M;
     Some(match m {
-        M::Jo => 0x0,  M::Jno => 0x1, M::Jb => 0x2,  M::Jae => 0x3,
-        M::Je => 0x4,  M::Jne => 0x5, M::Jbe => 0x6, M::Ja => 0x7,
-        M::Js => 0x8,  M::Jns => 0x9, M::Jp => 0xa,  M::Jnp => 0xb,
-        M::Jl => 0xc,  M::Jge => 0xd, M::Jle => 0xe, M::Jg => 0xf,
+        M::Jo => 0x0,
+        M::Jno => 0x1,
+        M::Jb => 0x2,
+        M::Jae => 0x3,
+        M::Je => 0x4,
+        M::Jne => 0x5,
+        M::Jbe => 0x6,
+        M::Ja => 0x7,
+        M::Js => 0x8,
+        M::Jns => 0x9,
+        M::Jp => 0xa,
+        M::Jnp => 0xb,
+        M::Jl => 0xc,
+        M::Jge => 0xd,
+        M::Jle => 0xe,
+        M::Jg => 0xf,
         _ => return None,
     })
 }
@@ -158,10 +233,22 @@ pub fn jcc_cc(m: Mnemonic) -> Option<u8> {
 fn setcc_cc(m: Mnemonic) -> Option<u8> {
     use Mnemonic as M;
     Some(match m {
-        M::Seto => 0x0,  M::Setno => 0x1, M::Setb => 0x2,  M::Setae => 0x3,
-        M::Sete => 0x4,  M::Setne => 0x5, M::Setbe => 0x6, M::Seta => 0x7,
-        M::Sets => 0x8,  M::Setns => 0x9, M::Setp => 0xa,  M::Setnp => 0xb,
-        M::Setl => 0xc,  M::Setge => 0xd, M::Setle => 0xe, M::Setg => 0xf,
+        M::Seto => 0x0,
+        M::Setno => 0x1,
+        M::Setb => 0x2,
+        M::Setae => 0x3,
+        M::Sete => 0x4,
+        M::Setne => 0x5,
+        M::Setbe => 0x6,
+        M::Seta => 0x7,
+        M::Sets => 0x8,
+        M::Setns => 0x9,
+        M::Setp => 0xa,
+        M::Setnp => 0xb,
+        M::Setl => 0xc,
+        M::Setge => 0xd,
+        M::Setle => 0xe,
+        M::Setg => 0xf,
         _ => return None,
     })
 }
@@ -169,10 +256,22 @@ fn setcc_cc(m: Mnemonic) -> Option<u8> {
 fn cmov_cc(m: Mnemonic) -> Option<u8> {
     use Mnemonic as M;
     Some(match m {
-        M::Cmovo => 0x0,  M::Cmovno => 0x1, M::Cmovb => 0x2,  M::Cmovae => 0x3,
-        M::Cmove => 0x4,  M::Cmovne => 0x5, M::Cmovbe => 0x6, M::Cmova => 0x7,
-        M::Cmovs => 0x8,  M::Cmovns => 0x9, M::Cmovp => 0xa,  M::Cmovnp => 0xb,
-        M::Cmovl => 0xc,  M::Cmovge => 0xd, M::Cmovle => 0xe, M::Cmovg => 0xf,
+        M::Cmovo => 0x0,
+        M::Cmovno => 0x1,
+        M::Cmovb => 0x2,
+        M::Cmovae => 0x3,
+        M::Cmove => 0x4,
+        M::Cmovne => 0x5,
+        M::Cmovbe => 0x6,
+        M::Cmova => 0x7,
+        M::Cmovs => 0x8,
+        M::Cmovns => 0x9,
+        M::Cmovp => 0xa,
+        M::Cmovnp => 0xb,
+        M::Cmovl => 0xc,
+        M::Cmovge => 0xd,
+        M::Cmovle => 0xe,
+        M::Cmovg => 0xf,
         _ => return None,
     })
 }
@@ -208,10 +307,7 @@ fn is_string_op(insn: &Instruction) -> bool {
             | OpKind::MemorySegDI
     ) || matches!(
         insn.op_kind(1),
-        OpKind::MemoryESRDI
-            | OpKind::MemoryESEDI
-            | OpKind::MemorySegRSI
-            | OpKind::MemorySegESI
+        OpKind::MemoryESRDI | OpKind::MemoryESEDI | OpKind::MemorySegRSI | OpKind::MemorySegESI
     )
 }
 
@@ -227,10 +323,7 @@ fn exec_string<H: Host>(ctx: &mut FleCtx, host: &mut H, insn: &Instruction, df: 
     let a32 = matches!(
         insn.op_kind(0),
         OpKind::MemoryESEDI | OpKind::MemorySegESI | OpKind::MemorySegEDI
-    ) || matches!(
-        insn.op_kind(1),
-        OpKind::MemoryESEDI | OpKind::MemorySegESI
-    );
+    ) || matches!(insn.op_kind(1), OpKind::MemoryESEDI | OpKind::MemorySegESI);
     let rep = insn.has_rep_prefix() || insn.has_repe_prefix();
     let repne = insn.has_repne_prefix();
     let has_rep = rep || repne;
@@ -324,11 +417,26 @@ pub fn exec_alu<H: Host>(
     if is_string_op(insn)
         && matches!(
             m,
-            M::Movsb | M::Movsw | M::Movsd | M::Movsq
-                | M::Stosb | M::Stosw | M::Stosd | M::Stosq
-                | M::Scasb | M::Scasw | M::Scasd | M::Scasq
-                | M::Cmpsb | M::Cmpsw | M::Cmpsd | M::Cmpsq
-                | M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq
+            M::Movsb
+                | M::Movsw
+                | M::Movsd
+                | M::Movsq
+                | M::Stosb
+                | M::Stosw
+                | M::Stosd
+                | M::Stosq
+                | M::Scasb
+                | M::Scasw
+                | M::Scasd
+                | M::Scasq
+                | M::Cmpsb
+                | M::Cmpsw
+                | M::Cmpsd
+                | M::Cmpsq
+                | M::Lodsb
+                | M::Lodsw
+                | M::Lodsd
+                | M::Lodsq
         )
     {
         exec_string(ctx, host, insn, *df);
@@ -336,9 +444,18 @@ pub fn exec_alu<H: Host>(
     }
 
     match m {
-        M::Nop | M::Fnop | M::Pause | M::Endbr64 | M::Endbr32
-        | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchnta | M::Prefetchw
-        | M::Clflush | M::Clflushopt => {}
+        M::Nop
+        | M::Fnop
+        | M::Pause
+        | M::Endbr64
+        | M::Endbr32
+        | M::Prefetcht0
+        | M::Prefetcht1
+        | M::Prefetcht2
+        | M::Prefetchnta
+        | M::Prefetchw
+        | M::Clflush
+        | M::Clflushopt => {}
         M::Mfence | M::Lfence | M::Sfence => host.fence(),
         M::Clc => ctx.fl[CF] = 0,
         M::Stc => ctx.fl[CF] = 1,
@@ -475,20 +592,34 @@ pub fn exec_alu<H: Host>(
         }
         M::Pushfq => {
             let mut f = 0x202u64; // bit 1 always 1, IF=1
-            if ctx.fl[CF] == 1 { f |= 1 << 0; }
-            if ctx.fl[PF] == 1 { f |= 1 << 2; }
-            if ctx.fl[AF] == 1 { f |= 1 << 4; }
-            if ctx.fl[ZF] == 1 { f |= 1 << 6; }
-            if ctx.fl[SF] == 1 { f |= 1 << 7; }
-            if *df { f |= 1 << 10; }
-            if ctx.fl[OF] == 1 { f |= 1 << 11; }
+            if ctx.fl[CF] == 1 {
+                f |= 1 << 0;
+            }
+            if ctx.fl[PF] == 1 {
+                f |= 1 << 2;
+            }
+            if ctx.fl[AF] == 1 {
+                f |= 1 << 4;
+            }
+            if ctx.fl[ZF] == 1 {
+                f |= 1 << 6;
+            }
+            if ctx.fl[SF] == 1 {
+                f |= 1 << 7;
+            }
+            if *df {
+                f |= 1 << 10;
+            }
+            if ctx.fl[OF] == 1 {
+                f |= 1 << 11;
+            }
             ctx.r[RSP] = ctx.r[RSP].wrapping_sub(8);
             host.write_int(ctx.r[RSP], 8, f);
         }
         M::Popfq => {
             let f = host.read_int(ctx.r[RSP], 8);
             ctx.r[RSP] = ctx.r[RSP].wrapping_add(8);
-            ctx.fl[CF] = ((f >> 0) & 1) as u8;
+            ctx.fl[CF] = (f & 1) as u8;
             ctx.fl[PF] = ((f >> 2) & 1) as u8;
             ctx.fl[AF] = ((f >> 4) & 1) as u8;
             ctx.fl[ZF] = ((f >> 6) & 1) as u8;
@@ -498,16 +629,26 @@ pub fn exec_alu<H: Host>(
         }
         M::Lahf => {
             let mut ah = 0x02u64;
-            if ctx.fl[CF] == 1 { ah |= 1 << 0; }
-            if ctx.fl[PF] == 1 { ah |= 1 << 2; }
-            if ctx.fl[AF] == 1 { ah |= 1 << 4; }
-            if ctx.fl[ZF] == 1 { ah |= 1 << 6; }
-            if ctx.fl[SF] == 1 { ah |= 1 << 7; }
+            if ctx.fl[CF] == 1 {
+                ah |= 1 << 0;
+            }
+            if ctx.fl[PF] == 1 {
+                ah |= 1 << 2;
+            }
+            if ctx.fl[AF] == 1 {
+                ah |= 1 << 4;
+            }
+            if ctx.fl[ZF] == 1 {
+                ah |= 1 << 6;
+            }
+            if ctx.fl[SF] == 1 {
+                ah |= 1 << 7;
+            }
             ctx.r[RAX] = (ctx.r[RAX] & !0xff00) | (ah << 8);
         }
         M::Sahf => {
             let ah = (ctx.r[RAX] >> 8) & 0xff;
-            ctx.fl[CF] = ((ah >> 0) & 1) as u8;
+            ctx.fl[CF] = (ah & 1) as u8;
             ctx.fl[PF] = ((ah >> 2) & 1) as u8;
             ctx.fl[AF] = ((ah >> 4) & 1) as u8;
             ctx.fl[ZF] = ((ah >> 6) & 1) as u8;
@@ -580,10 +721,8 @@ pub fn exec_alu<H: Host>(
                 M::Sar => op_sar(&mut ctx.fl, w, a, cnt),
                 M::Rol => op_rol(&mut ctx.fl, w, a, cnt),
                 M::Ror => op_ror(&mut ctx.fl, w, a, cnt),
-                M::Rcl => op_rcl(&mut ctx.fl, w, a, cnt)
-                    .unwrap_or_else(|| host.trap(rip, "undef CF in rcl")),
-                M::Rcr => op_rcr(&mut ctx.fl, w, a, cnt)
-                    .unwrap_or_else(|| host.trap(rip, "undef CF in rcr")),
+                M::Rcl => op_rcl(&mut ctx.fl, w, a, cnt).unwrap_or_else(|| host.trap(rip, "undef CF in rcl")),
+                M::Rcr => op_rcr(&mut ctx.fl, w, a, cnt).unwrap_or_else(|| host.trap(rip, "undef CF in rcr")),
                 _ => unreachable!(),
             };
             write_op(ctx, host, insn, 0, sz, r);
@@ -694,14 +833,18 @@ pub fn exec_alu<H: Host>(
                     let num = ctx.r[RAX] & 0xffff;
                     let q = num / d;
                     let r = num % d;
-                    if q > 0xff { host.trap(rip, "div8 overflow"); }
+                    if q > 0xff {
+                        host.trap(rip, "div8 overflow");
+                    }
                     ctx.r[RAX] = (ctx.r[RAX] & !0xffff) | (q & 0xff) | ((r & 0xff) << 8);
                 }
                 2 => {
                     let num = ((ctx.r[RDX] & 0xffff) << 16) | (ctx.r[RAX] & 0xffff);
                     let q = num / d;
                     let r = num % d;
-                    if q > 0xffff { host.trap(rip, "div16 overflow"); }
+                    if q > 0xffff {
+                        host.trap(rip, "div16 overflow");
+                    }
                     ctx.r[RAX] = (ctx.r[RAX] & !0xffff) | (q & 0xffff);
                     ctx.r[RDX] = (ctx.r[RDX] & !0xffff) | (r & 0xffff);
                 }
@@ -709,13 +852,15 @@ pub fn exec_alu<H: Host>(
                     let num = ((ctx.r[RDX] & 0xffff_ffff) << 32) | (ctx.r[RAX] & 0xffff_ffff);
                     let q = num / d;
                     let r = num % d;
-                    if q > 0xffff_ffff { host.trap(rip, "div32 overflow"); }
+                    if q > 0xffff_ffff {
+                        host.trap(rip, "div32 overflow");
+                    }
                     ctx.r[RAX] = (q as u32) as u64;
                     ctx.r[RDX] = (r as u32) as u64;
                 }
                 _ => {
-                    let (q, r) = div_u128_u64(ctx.r[RDX], ctx.r[RAX], d)
-                        .unwrap_or_else(|| host.trap(rip, "div64 overflow"));
+                    let (q, r) =
+                        div_u128_u64(ctx.r[RDX], ctx.r[RAX], d).unwrap_or_else(|| host.trap(rip, "div64 overflow"));
                     ctx.r[RAX] = q;
                     ctx.r[RDX] = r;
                 }
@@ -762,8 +907,8 @@ pub fn exec_alu<H: Host>(
                     ctx.r[RDX] = (r as i32 as u32) as u64;
                 }
                 _ => {
-                    let (q, r) = div_i128_i64(ctx.r[RDX], ctx.r[RAX], d)
-                        .unwrap_or_else(|| host.trap(rip, "idiv64 overflow"));
+                    let (q, r) =
+                        div_i128_i64(ctx.r[RDX], ctx.r[RAX], d).unwrap_or_else(|| host.trap(rip, "idiv64 overflow"));
                     ctx.r[RAX] = q as u64;
                     ctx.r[RDX] = r as u64;
                 }
@@ -962,14 +1107,12 @@ pub fn exec_alu<H: Host>(
 
         _ => {
             if let Some(cc) = setcc_cc(m) {
-                let cond = eval_cc(&ctx.fl, cc)
-                    .unwrap_or_else(|| host.trap(rip, "undef flag in setcc"));
+                let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(rip, "undef flag in setcc"));
                 write_op(ctx, host, insn, 0, 1, cond as u64);
                 return true;
             }
             if let Some(cc) = cmov_cc(m) {
-                let cond = eval_cc(&ctx.fl, cc)
-                    .unwrap_or_else(|| host.trap(rip, "undef flag in cmovcc"));
+                let cond = eval_cc(&ctx.fl, cc).unwrap_or_else(|| host.trap(rip, "undef flag in cmovcc"));
                 let dst = insn.op_register(0);
                 let sz = dst.size() as u32;
                 let src = read_op(ctx, host, insn, 1, sz);

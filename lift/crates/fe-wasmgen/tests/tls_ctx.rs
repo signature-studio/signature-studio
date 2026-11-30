@@ -151,7 +151,11 @@ fn want(b: &[u8; 32]) -> [u8; 16] {
 /// compiles A / T / g in the given form and returns the number of differing inputs out of `n` and a description of the first one
 fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, String), String> {
     let (t_at, g_at) = (0x100usize, 0x200usize);
-    let t = if form == "call" { code_t_call(t_at, g_at) } else { code_t_tail(t_at, g_at) };
+    let t = if form == "call" {
+        code_t_call(t_at, g_at)
+    } else {
+        code_t_tail(t_at, g_at)
+    };
     let funcs = vec![(0usize, code_a(t_at)), (t_at, t), (g_at, code_g())];
     let mut ci: HashMap<String, String> = HashMap::new();
     ci.insert("dummy".into(), "fle_imp_dummy".into());
@@ -166,16 +170,29 @@ fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, St
         hybrid_only: Some(HashSet::from([0x401000u64])),
         ..Config::default()
     };
-    let comp = compile(&pe(&funcs), &[0x401000, 0x401000 + t_at as u64, 0x401000 + g_at as u64], &[], &conf).map_err(|e| format!("compile: {e}"))?;
+    let comp = compile(
+        &pe(&funcs),
+        &[0x401000, 0x401000 + t_at as u64, 0x401000 + g_at as u64],
+        &[],
+        &conf,
+    )
+    .map_err(|e| format!("compile: {e}"))?;
     if !comp.fidx.contains_key(&0x401000) {
         return Err("A not lowered".into());
     }
     let w = dir.join(format!("t-{form}.wasm"));
     std::fs::write(&w, &comp.wasm).unwrap();
     if have("wasm-validate") {
-        let o = Command::new("wasm-validate").arg("--enable-all").arg(&w).output().unwrap();
+        let o = Command::new("wasm-validate")
+            .arg("--enable-all")
+            .arg(&w)
+            .output()
+            .unwrap();
         if !o.status.success() {
-            return Err(format!("wasm-validate: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+            return Err(format!(
+                "wasm-validate: {}",
+                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+            ));
         }
     }
     let mut flat: Vec<u8> = Vec::new();
@@ -187,9 +204,19 @@ fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, St
     let js = dir.join("run.cjs");
     std::fs::write(&js, JS).unwrap();
     let outp = dir.join(format!("out-{form}.bin"));
-    let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).arg(format!("{:x}", 0x401000 + t_at)).output().unwrap();
+    let o = Command::new("node")
+        .arg(&js)
+        .arg(&w)
+        .arg(&inp)
+        .arg(&outp)
+        .arg(format!("{:x}", 0x401000 + t_at))
+        .output()
+        .unwrap();
     if !o.status.success() {
-        return Err(format!("node: {}", String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>()));
+        return Err(format!(
+            "node: {}",
+            String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>()
+        ));
     }
     let got = std::fs::read(&outp).unwrap();
     let (mut bad, mut first) = (0, String::new());
@@ -235,7 +262,10 @@ fn the_tls_form_gives_the_host_cpus_answer() {
     for form in ["call", "tail"] {
         match run(form, &dir, &ins) {
             Ok((0, _)) => {}
-            Ok((bad, first)) => failures.push(format!("{form}: {bad} of {} inputs differ from the host CPU; first: {first}", ins.len())),
+            Ok((bad, first)) => failures.push(format!(
+                "{form}: {bad} of {} inputs differ from the host CPU; first: {first}",
+                ins.len()
+            )),
             Err(e) => failures.push(format!("{form}: {e}")),
         }
     }
@@ -246,12 +276,38 @@ fn the_tls_form_gives_the_host_cpus_answer() {
 #[test]
 fn tls_ctx_needs_hybrid_r_and_single_thread_hybrid_r_works() {
     let pe = pe(&[(0, vec![0xc3])]);
-    let base = || Config { hybrid_x: Some(0x2200), mem_import: Some(("c".into(), "memory".into())), ..Config::default() };
-    let e = compile(&pe, &[0x401000], &[], &Config { tls_ctx: Some(0x40), ..base() }).err().expect("tls_ctx without hybrid_r must fail");
+    let base = || Config {
+        hybrid_x: Some(0x2200),
+        mem_import: Some(("c".into(), "memory".into())),
+        ..Config::default()
+    };
+    let e = compile(
+        &pe,
+        &[0x401000],
+        &[],
+        &Config {
+            tls_ctx: Some(0x40),
+            ..base()
+        },
+    )
+    .err()
+    .expect("tls_ctx without hybrid_r must fail");
     assert!(e.contains("--tls-ctx needs --hybrid-r"), "{e}");
-    let comp = compile(&pe, &[0x401000], &[], &Config { hybrid_r: Some(0x2000), ..base() }).expect("single-threaded hybrid_r without tls_ctx must compile");
+    let comp = compile(
+        &pe,
+        &[0x401000],
+        &[],
+        &Config {
+            hybrid_r: Some(0x2000),
+            ..base()
+        },
+    )
+    .expect("single-threaded hybrid_r without tls_ctx must compile");
     assert!(comp.fidx.contains_key(&0x401000));
-    assert!(!comp.wasm.windows(10).any(|w| w == b"__tls_base"), "single-threaded hybrid_r must not import __tls_base");
+    assert!(
+        !comp.wasm.windows(10).any(|w| w == b"__tls_base"),
+        "single-threaded hybrid_r must not import __tls_base"
+    );
 }
 
 /// Regression test for mx_cvtsi2sd slow path under non-zero __tls_base:
@@ -265,11 +321,7 @@ fn cvtsi2sd_i64_slow_path_uses_tls_buf() {
     }
     // mov rax, [rcx]; movups xmm0, [rcx+16]; cvtsi2sd xmm0, rax; movups [rdx], xmm0; ret
     let code: Vec<u8> = vec![
-        0x48, 0x8b, 0x01,
-        0x0f, 0x10, 0x41, 0x10,
-        0xf2, 0x48, 0x0f, 0x2a, 0xc0,
-        0x0f, 0x11, 0x02,
-        0xc3,
+        0x48, 0x8b, 0x01, 0x0f, 0x10, 0x41, 0x10, 0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0x0f, 0x11, 0x02, 0xc3,
     ];
     let mut ci: HashMap<String, String> = HashMap::new();
     ci.insert("dummy".into(), "fle_imp_dummy".into());
@@ -376,8 +428,18 @@ fs.writeFileSync(outF, out);
 "#;
     let js = dir.join("run.cjs");
     std::fs::write(&js, js_code).unwrap();
-    let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).output().unwrap();
-    assert!(o.status.success(), "node failed: {}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new("node")
+        .arg(&js)
+        .arg(&w)
+        .arg(&inp)
+        .arg(&outp)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     let got = std::fs::read(&outp).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     for (k, &v) in vals.iter().enumerate() {

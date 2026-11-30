@@ -14,7 +14,9 @@ const BASE_896_FUNCTIONS: usize = 8_427;
 fn load() -> Option<Vec<u8>> {
     let path = std::env::var("FLENGINE_DLL")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll"));
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll")
+        });
     match std::fs::read(&path) {
         Ok(d) => Some(d),
         Err(_) => {
@@ -45,7 +47,10 @@ fn pdata_closure_has_no_decode_failures_and_contains_every_start() {
     assert_eq!(a.closure.functions, PDATA_FUNCTIONS);
     assert_eq!(a.closure.instructions, PDATA_INSTRUCTIONS);
     for v in pdata_seeds(&pe).unwrap() {
-        assert!(a.functions.contains_key(&v), "pdata start {v:#x} is not a closure function");
+        assert!(
+            a.functions.contains_key(&v),
+            "pdata start {v:#x} is not a closure function"
+        );
     }
 }
 

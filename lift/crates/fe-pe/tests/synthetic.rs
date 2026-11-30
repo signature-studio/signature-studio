@@ -177,7 +177,13 @@ fn imports_names_ordinals_and_iat_slots() {
     assert_eq!(im[0].original_first_thunk, 0x1300);
     assert_eq!(im[0].first_thunk, 0x1340);
     assert_eq!(im[0].entries.len(), 2);
-    assert_eq!(im[0].entries[0].symbol, ImportSymbol::Name { hint: 7, name: "Foo".into() });
+    assert_eq!(
+        im[0].entries[0].symbol,
+        ImportSymbol::Name {
+            hint: 7,
+            name: "Foo".into()
+        }
+    );
     assert_eq!(im[0].entries[0].iat_rva, 0x1340);
     assert_eq!(im[0].entries[0].iat_va, IMAGE_BASE + 0x1340);
     assert_eq!(im[0].entries[1].symbol, ImportSymbol::Ordinal(0x10));
@@ -185,7 +191,13 @@ fn imports_names_ordinals_and_iat_slots() {
     assert_eq!(im[1].dll, "b.dll");
     assert_eq!(im[1].original_first_thunk, 0);
     assert_eq!(im[1].entries.len(), 1);
-    assert_eq!(im[1].entries[0].symbol, ImportSymbol::Name { hint: 1, name: "Bar".into() });
+    assert_eq!(
+        im[1].entries[0].symbol,
+        ImportSymbol::Name {
+            hint: 1,
+            name: "Bar".into()
+        }
+    );
     assert_eq!(im[1].entries[0].iat_va, IMAGE_BASE + 0x1360);
 }
 
@@ -210,8 +222,14 @@ fn rva_mapping_and_bounds() {
     assert_eq!(pe.rva_to_offset(0x2000), Err(PeError::RvaNotFileBacked(0x2000)));
     assert_eq!(pe.rva_to_offset(0x2fff), Err(PeError::RvaNotFileBacked(0x2fff)));
     // VA outside the image
-    assert_eq!(pe.va_to_offset(IMAGE_BASE - 1), Err(PeError::VaOutOfImage(IMAGE_BASE - 1)));
-    assert_eq!(pe.va_to_offset(IMAGE_BASE + 0x1_0000_0000), Err(PeError::VaOutOfImage(IMAGE_BASE + 0x1_0000_0000)));
+    assert_eq!(
+        pe.va_to_offset(IMAGE_BASE - 1),
+        Err(PeError::VaOutOfImage(IMAGE_BASE - 1))
+    );
+    assert_eq!(
+        pe.va_to_offset(IMAGE_BASE + 0x1_0000_0000),
+        Err(PeError::VaOutOfImage(IMAGE_BASE + 0x1_0000_0000))
+    );
     assert_eq!(pe.va_to_offset(u64::MAX), Err(PeError::VaOutOfImage(u64::MAX)));
     // a range must not run past the end of its section's file bytes
     assert!(pe.slice_at_rva(0x17f8, 8).is_ok());
@@ -251,7 +269,10 @@ fn rejects_lfanew_out_of_file_without_overflow() {
     for v in [FILE_LEN as u32, u32::MAX, u32::MAX - 3] {
         let mut img = build();
         w32(&mut img, 0x3c, v);
-        assert!(matches!(Pe::parse(&img).err(), Some(PeError::Truncated { .. })), "lfanew={v:#x}");
+        assert!(
+            matches!(Pe::parse(&img).err(), Some(PeError::Truncated { .. })),
+            "lfanew={v:#x}"
+        );
     }
 }
 
@@ -259,7 +280,10 @@ fn rejects_lfanew_out_of_file_without_overflow() {
 fn every_header_truncation_is_an_error_not_a_panic() {
     let img = build();
     for len in 0..HEADERS_END {
-        assert!(Pe::parse(&img[..len]).is_err(), "prefix of {len} bytes unexpectedly parsed");
+        assert!(
+            Pe::parse(&img[..len]).is_err(),
+            "prefix of {len} bytes unexpectedly parsed"
+        );
     }
     assert!(Pe::parse(&img[..HEADERS_END]).is_ok());
 }

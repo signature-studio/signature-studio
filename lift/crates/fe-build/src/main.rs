@@ -48,7 +48,9 @@ const RUST_RT_FORCE_SYMS: [&str; 15] = [
     "fle_rt_is_windows_device",
 ];
 const INTERP_LIB: &str = "lift/crates/fe-interp/target/wasm32-unknown-unknown/release/libfe_interp.a";
-const ENGINE_DIRS: [&str; 10] = ["obj/rt", "obj/h", "obj/fle", "obj/mod", "obj/b2d", "web", "hyb", "seed", "dll", "bundle"];
+const ENGINE_DIRS: [&str; 10] = [
+    "obj/rt", "obj/h", "obj/fle", "obj/mod", "obj/b2d", "web", "hyb", "seed", "dll", "bundle",
+];
 
 enum Step {
     Mkdir(Vec<String>),
@@ -119,7 +121,11 @@ fn stem(path: &str) -> &str {
 fn rt_sources() -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for entry in fs::read_dir("lift/runtime").map_err(|e| format!("lift/runtime: {e}"))? {
-        let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
+        let name = entry
+            .map_err(|e| e.to_string())?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
         if name.starts_with("fle_") && name.ends_with(".c") {
             names.push(format!("lift/runtime/{name}"));
         }
@@ -143,10 +149,20 @@ fn plan(bin: &str) -> Result<Vec<Stage>, String> {
 /// The stages of the Zero-Clift engine build.
 fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
     let fe_wasmgen = format!("{bin}/fe-wasmgen");
-    let mut stages = vec![Stage { name: "plugins".into(), steps: vec![Step::Generate(true)], parallel: false }];
-    stages.push(Stage { name: "interp".into(), steps: vec![Step::BuildInterp], parallel: false });
+    let mut stages = vec![Stage {
+        name: "plugins".into(),
+        steps: vec![Step::Generate(true)],
+        parallel: false,
+    }];
+    stages.push(Stage {
+        name: "interp".into(),
+        steps: vec![Step::BuildInterp],
+        parallel: false,
+    });
 
-    let mut gen_steps = vec![Step::Mkdir(ENGINE_DIRS.iter().map(|dir| format!("{OUT_APP_DIR}/{dir}")).collect())];
+    let mut gen_steps = vec![Step::Mkdir(
+        ENGINE_DIRS.iter().map(|dir| format!("{OUT_APP_DIR}/{dir}")).collect(),
+    )];
     let gen_args = vec![
         fe_wasmgen.clone(),
         "gen-tables".into(),
@@ -169,9 +185,16 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
     ];
     gen_steps.push(Step::Run(gen_args));
     gen_steps.push(Step::CopyDlls);
-    stages.push(Stage { name: "gen".into(), steps: gen_steps, parallel: false });
+    stages.push(Stage {
+        name: "gen".into(),
+        steps: gen_steps,
+        parallel: false,
+    });
 
-    let (rt_flags, h_flags) = (format!("{HARNESS_DIR}/web/cflags-rt.args"), format!("{HARNESS_DIR}/web/cflags-h.args"));
+    let (rt_flags, h_flags) = (
+        format!("{HARNESS_DIR}/web/cflags-rt.args"),
+        format!("{HARNESS_DIR}/web/cflags-h.args"),
+    );
     let unit_flags = format!("{HARNESS_DIR}/web/cflags-u.args");
     let mut compile = Vec::new();
     let mut rt_objs = Vec::new();
@@ -195,7 +218,11 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
     compile.push(compile_unit(&unit_flags, &[], &common, &common_obj));
     let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.c");
     compile.push(Step::Compile(
-        vec!["clang".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), b2d_swap.clone()],
+        vec![
+            "clang".into(),
+            format!("@{HARNESS_DIR}/web/cflags-b2d.args"),
+            b2d_swap.clone(),
+        ],
         b2d_swap,
         format!("{OUT_APP_DIR}/obj/b2d/b2d_swap.o"),
     ));
@@ -223,8 +250,17 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
         "-C".into(),
         "strip=debuginfo".into(),
     ]));
-    let name = format!("compile (rt {}, h {}, common 1, b2d 1, rust 1; total {})", rt_objs.len(), h_objs.len(), compile.len());
-    stages.push(Stage { name, steps: compile, parallel: true });
+    let name = format!(
+        "compile (rt {}, h {}, common 1, b2d 1, rust 1; total {})",
+        rt_objs.len(),
+        h_objs.len(),
+        compile.len()
+    );
+    stages.push(Stage {
+        name,
+        steps: compile,
+        parallel: true,
+    });
 
     let mut link_argv = vec!["wasm-ld".into(), format!("@{HARNESS_DIR}/web/link.rsp")];
     link_argv.extend(sorted(h_objs));
@@ -238,11 +274,22 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
 
     let mut wasm_opt_argv = vec!["wasm-opt".to_string()];
     wasm_opt_argv.extend(lines(&format!("{HARNESS_DIR}/web/wasm-opt-c.cmd"))?);
-    stages.push(Stage { name: "wasm-opt".into(), steps: vec![Step::Run(wasm_opt_argv)], parallel: false });
+    stages.push(Stage {
+        name: "wasm-opt".into(),
+        steps: vec![Step::Run(wasm_opt_argv)],
+        parallel: false,
+    });
 
     let hybrid_cmd = format!("{}/hybrid.cmd", plugins::OUT_DIR);
     let func_names = format!("{OUT_APP_DIR}/hyb/wasm-func-names.tsv");
-    stages.push(Stage { name: "hybrid".into(), steps: vec![Step::RunLines(vec![fe_wasmgen], hybrid_cmd), Step::Copy(func_names, format!("{OUT_APP_DIR}/gen/wasm-func-names.tsv"))], parallel: false });
+    stages.push(Stage {
+        name: "hybrid".into(),
+        steps: vec![
+            Step::RunLines(vec![fe_wasmgen], hybrid_cmd),
+            Step::Copy(func_names, format!("{OUT_APP_DIR}/gen/wasm-func-names.tsv")),
+        ],
+        parallel: false,
+    });
     Ok(stages)
 }
 
@@ -266,11 +313,16 @@ fn compiler_version() -> Result<&'static str, String> {
     if let Some(version) = VERSION.get() {
         return Ok(version.as_str());
     }
-    let out = Command::new("clang").arg("--version").output().map_err(|e| format!("clang --version: {e}"))?;
+    let out = Command::new("clang")
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("clang --version: {e}"))?;
     if !out.status.success() {
         return Err(format!("clang --version: {}", out.status));
     }
-    Ok(VERSION.get_or_init(|| String::from_utf8_lossy(&out.stdout).into_owned()).as_str())
+    Ok(VERSION
+        .get_or_init(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .as_str())
 }
 
 /// Injects the discovered wasm sysroot flags right after the compiler binary name (`clang` / `clang++`).
@@ -290,28 +342,48 @@ fn sha256_files(paths: &[String]) -> Result<Vec<String>, String> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let out = Command::new("sha256sum").arg("--").args(paths).output().map_err(|e| format!("sha256sum: {e}"))?;
+    let out = Command::new("sha256sum")
+        .arg("--")
+        .args(paths)
+        .output()
+        .map_err(|e| format!("sha256sum: {e}"))?;
     if !out.status.success() {
         return Err(format!("sha256sum: {}", out.status));
     }
-    let digests: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| line.get(..64).map(String::from)).collect();
+    let digests: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.get(..64).map(String::from))
+        .collect();
     if digests.len() != paths.len() {
-        return Err(format!("sha256sum printed {} digests for {} files", digests.len(), paths.len()));
+        return Err(format!(
+            "sha256sum printed {} digests for {} files",
+            digests.len(),
+            paths.len()
+        ));
     }
     Ok(digests)
 }
 
 /// The SHA-256 digest of a text (the text is piped to sha256sum).
 fn sha256_text(text: &str) -> Result<String, String> {
-    let mut child = Command::new("sha256sum").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("sha256sum: {e}"))?;
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sha256sum: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).map_err(|e| format!("sha256sum: {e}"))?;
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("sha256sum: {e}"))?;
     }
     let out = child.wait_with_output().map_err(|e| format!("sha256sum: {e}"))?;
     if !out.status.success() {
         return Err(format!("sha256sum: {}", out.status));
     }
-    String::from_utf8_lossy(&out.stdout).get(..64).map(String::from).ok_or_else(|| "sha256sum printed no digest".to_string())
+    String::from_utf8_lossy(&out.stdout)
+        .get(..64)
+        .map(String::from)
+        .ok_or_else(|| "sha256sum printed no digest".to_string())
 }
 
 /// The key of a compile before its headers are known: the compiler, the arguments (with the contents of their @files) and the source's content.
@@ -374,8 +446,12 @@ fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
     exec(Command::new(&with_deps[0]).args(&with_deps[1..]), &with_deps[0])?;
     let deps_text = fs::read_to_string(&dep_file).unwrap_or_default();
     let _ = fs::remove_file(&dep_file);
-    let Some(headers) = dep_headers(&deps_text, obj) else { return Ok(()) };
-    let Ok(key) = compile_key(&prekey, &headers) else { return Ok(()) };
+    let Some(headers) = dep_headers(&deps_text, obj) else {
+        return Ok(());
+    };
+    let Ok(key) = compile_key(&prekey, &headers) else {
+        return Ok(());
+    };
     let entry = format!("{OBJ_CACHE_DIR}/{key}.o");
     let part = format!("{entry}.part");
     fs::copy(obj, &part).map_err(|e| format!("{obj} to {part}: {e}"))?;
@@ -395,7 +471,10 @@ fn build_interp() -> Result<(), String> {
         "--manifest-path",
         "lift/crates/fe-interp/Cargo.toml",
     ]);
-    cmd.env("RUSTFLAGS", "-C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C panic=abort");
+    cmd.env(
+        "RUSTFLAGS",
+        "-C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C panic=abort",
+    );
     exec(&mut cmd, "cargo build fe-interp")
 }
 
@@ -429,7 +508,17 @@ fn link_wasm(argv: &[String], exports_rsp: &str) -> Result<(), String> {
     all.push(INTERP_LIB.into());
     all.push(crtbegin.display().to_string());
     all.push(format!("-L{}", lib_dir.display()));
-    all.extend(["-lstubs", "-lc-mt", "-ldlmalloc-mt", "-lemcc-legacysjlj-mt", "-lclang_rt.builtins-mt"].into_iter().map(String::from));
+    all.extend(
+        [
+            "-lstubs",
+            "-lc-mt",
+            "-ldlmalloc-mt",
+            "-lemcc-legacysjlj-mt",
+            "-lclang_rt.builtins-mt",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
     exec(Command::new(&all[0]).args(&all[1..]), &all[0])
 }
 
@@ -442,10 +531,13 @@ fn copy_dlls() -> Result<(), String> {
         }
     }
     srcs.sort();
-    srcs.push(PathBuf::from(format!("{OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll")));
+    srcs.push(PathBuf::from(format!(
+        "{OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll"
+    )));
     for src in srcs {
         let name = src.file_name().ok_or("no file name")?;
-        fs::copy(&src, Path::new(&format!("{OUT_APP_DIR}/dll")).join(name)).map_err(|e| format!("{}: {e}", src.display()))?;
+        fs::copy(&src, Path::new(&format!("{OUT_APP_DIR}/dll")).join(name))
+            .map_err(|e| format!("{}: {e}", src.display()))?;
     }
     Ok(())
 }
@@ -483,7 +575,9 @@ fn run(step: &Step) -> Result<(), String> {
             if let Some(dir) = Path::new(to).parent() {
                 fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
             }
-            fs::copy(from, to).map(|_| ()).map_err(|e| format!("copy {from} to {to}: {e}"))
+            fs::copy(from, to)
+                .map(|_| ())
+                .map_err(|e| format!("copy {from} to {to}: {e}"))
         }
     }
 }
@@ -515,10 +609,13 @@ fn run_parallel(steps: &[Step]) -> Result<(), String> {
 /// Checks PATH directly for `clang` + `wasm-ld` first; falls back to `<emcc dir>/../bin` for runners that only expose `emcc`.
 fn toolchain_bin() -> Result<PathBuf, String> {
     let path = env::var("PATH").unwrap_or_default();
-    if let Some(dir) = env::split_paths(&path).find(|dir| dir.join("clang").is_file() && dir.join("wasm-ld").is_file()) {
+    if let Some(dir) = env::split_paths(&path).find(|dir| dir.join("clang").is_file() && dir.join("wasm-ld").is_file())
+    {
         return Ok(fs::canonicalize(&dir).unwrap_or(dir));
     }
-    let emcc_dir = env::split_paths(&path).find(|dir| dir.join("emcc").is_file()).ok_or("clang/wasm-ld (or emcc) is not on PATH")?;
+    let emcc_dir = env::split_paths(&path)
+        .find(|dir| dir.join("emcc").is_file())
+        .ok_or("clang/wasm-ld (or emcc) is not on PATH")?;
     let bin = emcc_dir.join("../bin");
     if bin.join("clang").is_file() && bin.join("wasm-ld").is_file() {
         Ok(fs::canonicalize(&bin).unwrap_or(bin))
@@ -580,9 +677,13 @@ fn cpu_ticks() -> Result<u64, String> {
 
 /// The clock ticks per second (`getconf CLK_TCK`).
 fn clock_ticks_per_second() -> Result<f64, String> {
-    let out = Command::new("getconf").arg("CLK_TCK").output().map_err(|e| format!("getconf: {e}"))?;
+    let out = Command::new("getconf")
+        .arg("CLK_TCK")
+        .output()
+        .map_err(|e| format!("getconf: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    text.parse::<f64>().map_err(|e| format!("getconf CLK_TCK printed {text:?}: {e}"))
+    text.parse::<f64>()
+        .map_err(|e| format!("getconf CLK_TCK printed {text:?}: {e}"))
 }
 
 fn engine() -> Result<(), String> {
@@ -622,12 +723,17 @@ fn engine() -> Result<(), String> {
 }
 
 fn sha256_hex(path: &str) -> Result<String, String> {
-    let out = Command::new("sha256sum").arg(path).output().map_err(|e| format!("sha256sum: {e}"))?;
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("sha256sum: {e}"))?;
     if !out.status.success() {
         return Err(format!("sha256sum {path}: {}", out.status));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.get(..64).map(String::from).ok_or_else(|| format!("sha256sum {path}: no digest"))
+    text.get(..64)
+        .map(String::from)
+        .ok_or_else(|| format!("sha256sum {path}: no digest"))
 }
 
 #[cfg(test)]
@@ -639,13 +745,19 @@ fn stage_lines(name: &str, steps: &[Step]) -> Vec<String> {
 }
 
 fn seed_step() -> Step {
-    Step::RunWords(vec!["node".into(), "app/scripts/pack-seed.mjs".into()], format!("{}/seed.args", plugins::OUT_DIR))
+    Step::RunWords(
+        vec!["node".into(), "app/scripts/pack-seed.mjs".into()],
+        format!("{}/seed.args", plugins::OUT_DIR),
+    )
 }
 
 /// The arguments of pack.args (one per line; plugins::generate writes it). Without the external plugins' installers (`external` false),
 /// the --lazy-file of a plugin's wasm (its source under lift/out-app/plugins/) is left out, and each one is said on stderr.
 fn pack_args(external: bool) -> Result<Vec<String>, String> {
-    Ok(keep_lazies(&lines(&format!("{}/pack.args", plugins::OUT_DIR))?, external))
+    Ok(keep_lazies(
+        &lines(&format!("{}/pack.args", plugins::OUT_DIR))?,
+        external,
+    ))
 }
 
 fn keep_lazies(args: &[String], external: bool) -> Vec<String> {
@@ -654,7 +766,10 @@ fn keep_lazies(args: &[String], external: bool) -> Vec<String> {
     while i < args.len() {
         let plugin = args[i] == "--lazy-file" && args.get(i + 1).is_some_and(|v| v.starts_with(PLUGINS_DIR));
         if plugin && !external {
-            eprintln!("fe-build: 外部プラグインのインストーラが無いので、省く: {}", args[i + 1]);
+            eprintln!(
+                "fe-build: 外部プラグインのインストーラが無いので、省く: {}",
+                args[i + 1]
+            );
             i += 2;
         } else {
             kept.push(args[i].clone());
@@ -667,7 +782,15 @@ fn keep_lazies(args: &[String], external: bool) -> Vec<String> {
 /// The pack step for the engine with the sha256 `sha` (its first 12 digits name the version). Its lazy files are the lines of pack.args,
 /// read when the step runs (the offline page is one of them when it is there).
 fn pack_step_for(sha: &str, external: bool) -> Step {
-    Step::RunPack(vec!["node".into(), "app/scripts/pack-assets.mjs".into(), "--version".into(), sha[..12].into()], external)
+    Step::RunPack(
+        vec![
+            "node".into(),
+            "app/scripts/pack-assets.mjs".into(),
+            "--version".into(),
+            sha[..12].into(),
+        ],
+        external,
+    )
 }
 
 #[cfg(test)]
@@ -692,7 +815,11 @@ fn bundle() -> Result<(), String> {
 fn external_keys() -> Result<Vec<String>, String> {
     let text = fs::read_to_string("ci/artifacts.lock").map_err(|e| format!("ci/artifacts.lock: {e}"))?;
     let rows = text.lines().filter(|l| !l.starts_with('#') && !l.is_empty());
-    Ok(rows.filter_map(|l| l.split('\t').next()).filter(|k| EXTERNAL_INSTALLERS.lines().any(|installer| installer == *k)).map(String::from).collect())
+    Ok(rows
+        .filter_map(|l| l.split('\t').next())
+        .filter(|k| EXTERNAL_INSTALLERS.lines().any(|installer| installer == *k))
+        .map(String::from)
+        .collect())
 }
 
 /// The installers into lift/out-app/external, then the check of them against ci/artifacts.lock (the check of build.sh reads all of them).
@@ -701,9 +828,18 @@ fn external_steps() -> Result<Vec<Step>, String> {
     let mut steps = vec![Step::Mkdir(vec![dir.clone()])];
     for key in external_keys()? {
         let name = key.rsplit('/').next().unwrap_or(&key).to_string();
-        steps.push(aws_step(&["s3", "cp", &format!("{ARTIFACT_BUCKET}{key}"), &format!("{dir}/{name}")]));
+        steps.push(aws_step(&[
+            "s3",
+            "cp",
+            &format!("{ARTIFACT_BUCKET}{key}"),
+            &format!("{dir}/{name}"),
+        ]));
     }
-    steps.push(Step::Run(vec!["node".into(), "tools/external-inputs/check.mjs".into(), dir]));
+    steps.push(Step::Run(vec![
+        "node".into(),
+        "tools/external-inputs/check.mjs".into(),
+        dir,
+    ]));
     Ok(steps)
 }
 
@@ -716,7 +852,10 @@ fn external() -> Result<(), String> {
 
 /// The file names of the external plugins' installers (the names that `external` gives them in lift/out-app/external).
 fn external_names() -> Result<Vec<String>, String> {
-    Ok(external_keys()?.iter().map(|key| key.rsplit('/').next().unwrap_or(key).to_string()).collect())
+    Ok(external_keys()?
+        .iter()
+        .map(|key| key.rsplit('/').next().unwrap_or(key).to_string())
+        .collect())
 }
 
 /// Whether the external plugins' installers are in lift/out-app/external (`external` puts them there).
@@ -730,7 +869,11 @@ fn external_in(dir: &str, names: &[String]) -> Result<bool, String> {
     if !names.iter().any(|name| Path::new(dir).join(name).is_file()) {
         return Ok(false);
     }
-    run(&Step::Run(vec!["node".into(), "tools/external-inputs/check.mjs".into(), dir.into()]))?;
+    run(&Step::Run(vec![
+        "node".into(),
+        "tools/external-inputs/check.mjs".into(),
+        dir.into(),
+    ]))?;
     Ok(true)
 }
 
@@ -763,7 +906,16 @@ fn upload_sync_steps() -> Vec<Step> {
     let br_dir = format!("{OUT_APP_DIR}/bundle/br");
     let raw_dir = format!("{OUT_APP_DIR}/bundle/raw");
     vec![
-        aws_step(&["s3", "sync", &br_dir, R2_BUCKET, "--content-encoding", "br", "--cache-control", "max-age=31536000, immutable"]),
+        aws_step(&[
+            "s3",
+            "sync",
+            &br_dir,
+            R2_BUCKET,
+            "--content-encoding",
+            "br",
+            "--cache-control",
+            "max-age=31536000, immutable",
+        ]),
         aws_step(&["s3", "sync", &raw_dir, R2_BUCKET, "--cache-control", "no-cache"]),
     ]
 }
@@ -773,7 +925,16 @@ fn upload_sync_steps() -> Vec<Step> {
 fn upload_manifest_step() -> Step {
     let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json");
     let manifest_key = format!("{R2_BUCKET}manifest.json");
-    aws_step(&["s3", "cp", &manifest_file, &manifest_key, "--cache-control", "no-cache", "--content-type", "application/json"])
+    aws_step(&[
+        "s3",
+        "cp",
+        &manifest_file,
+        &manifest_key,
+        "--cache-control",
+        "no-cache",
+        "--content-type",
+        "application/json",
+    ])
 }
 
 fn upload() -> Result<(), String> {
@@ -785,12 +946,21 @@ fn upload() -> Result<(), String> {
 
 fn endpoint() -> Result<(), String> {
     let text = fs::read_to_string("app/wrangler.jsonc").map_err(|e| format!("app/wrangler.jsonc: {e}"))?;
-    let line = text.lines().find(|l| l.contains("\"account_id\"")).ok_or("app/wrangler.jsonc has no account_id")?;
+    let line = text
+        .lines()
+        .find(|l| l.contains("\"account_id\""))
+        .ok_or("app/wrangler.jsonc has no account_id")?;
     let account = line.split('"').nth(3).ok_or("account_id has no value")?;
     let url = format!("https://{account}.r2.cloudflarestorage.com");
     let path = env::var("GITHUB_ENV").map_err(|_| "GITHUB_ENV is not set (this runs in GitHub Actions)".to_string())?;
-    let mut env_file = fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
-    writeln!(env_file, "AWS_ENDPOINT_URL={url}").and_then(|_| writeln!(env_file, "RUNS_ON_S3_BUCKET_ENDPOINT={url}")).map_err(|e| format!("{path}: {e}"))
+    let mut env_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    writeln!(env_file, "AWS_ENDPOINT_URL={url}")
+        .and_then(|_| writeln!(env_file, "RUNS_ON_S3_BUCKET_ENDPOINT={url}"))
+        .map_err(|e| format!("{path}: {e}"))
 }
 
 fn extract_steps() -> Vec<Step> {
@@ -852,7 +1022,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_steps, keep_lazies, plan, plugins, stage_lines, upload_manifest_step, upload_sync_steps};
+    use super::{
+        bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_steps, keep_lazies,
+        plan, plugins, stage_lines, upload_manifest_step, upload_sync_steps,
+    };
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -864,7 +1037,9 @@ mod tests {
 
     impl Scratch {
         fn new(name: &str) -> Scratch {
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(format!(".tmp-fe-build-{name}"));
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join(format!(".tmp-fe-build-{name}"));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("scratch directory");
             Scratch(dir)
@@ -891,7 +1066,11 @@ mod tests {
     fn the_real_plan_has_its_stages_in_order() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         std::env::set_current_dir(&root).expect("the repository root");
-        let names: Vec<String> = plan("<bin>").expect("plan").iter().map(|s| s.name.split(" (").next().unwrap_or_default().to_string()).collect();
+        let names: Vec<String> = plan("<bin>")
+            .expect("plan")
+            .iter()
+            .map(|s| s.name.split(" (").next().unwrap_or_default().to_string())
+            .collect();
         assert_eq!(
             names,
             ["plugins", "interp", "gen", "compile", "link", "wasm-opt", "hybrid"]
@@ -909,30 +1088,56 @@ mod tests {
     #[test]
     fn plans_match_recorded_texts() {
         at_root();
-        let dummies: Vec<String> = plugins::read_plugins_from("lift/crates/fe-build/tests/plugins").expect("the dummy plugins").into_iter().map(|d| d.key).collect();
+        let dummies: Vec<String> = plugins::read_plugins_from("lift/crates/fe-build/tests/plugins")
+            .expect("the dummy plugins")
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
         let engine = engine_plan_lines("<bin>", &dummies).expect("engine plan");
         assert_eq!(engine.join("\n") + "\n", include_str!("../tests/plan/engine.txt"));
         let bundle = bundle_plan_steps(SHA, true);
-        assert_eq!(stage_lines("bundle", &bundle).join("\n") + "\n", include_str!("../tests/plan/bundle.txt"));
+        assert_eq!(
+            stage_lines("bundle", &bundle).join("\n") + "\n",
+            include_str!("../tests/plan/bundle.txt")
+        );
         let bundle = bundle_plan_steps(SHA, false);
-        assert_eq!(stage_lines("bundle", &bundle).join("\n") + "\n", include_str!("../tests/plan/bundle-no-external.txt"));
-        assert_eq!(stage_lines("extract", &extract_steps()).join("\n") + "\n", include_str!("../tests/plan/extract.txt"));
-        assert_eq!(stage_lines("external", &external_steps().expect("external plan")).join("\n") + "\n", include_str!("../tests/plan/external.txt"));
+        assert_eq!(
+            stage_lines("bundle", &bundle).join("\n") + "\n",
+            include_str!("../tests/plan/bundle-no-external.txt")
+        );
+        assert_eq!(
+            stage_lines("extract", &extract_steps()).join("\n") + "\n",
+            include_str!("../tests/plan/extract.txt")
+        );
+        assert_eq!(
+            stage_lines("external", &external_steps().expect("external plan")).join("\n") + "\n",
+            include_str!("../tests/plan/external.txt")
+        );
     }
 
     #[test]
     fn external_lazy_files_are_left_out_without_their_installers() {
         let lazy = |v: &str| [String::from("--lazy-file"), v.to_string()];
-        let args: Vec<String> = [lazy("lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm"), lazy("lift/out-app/xmod/a.wasm=a.wasm")].concat();
+        let args: Vec<String> = [
+            lazy("lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm"),
+            lazy("lift/out-app/xmod/a.wasm=a.wasm"),
+        ]
+        .concat();
         assert_eq!(keep_lazies(&args, true), args);
-        assert_eq!(keep_lazies(&args, false), lazy("lift/out-app/xmod/a.wasm=a.wasm").to_vec());
+        assert_eq!(
+            keep_lazies(&args, false),
+            lazy("lift/out-app/xmod/a.wasm=a.wasm").to_vec()
+        );
     }
 
     #[test]
     fn external_absent_leaves_the_plugins_out() {
         at_root();
         let dir = Scratch::new("external-absent");
-        assert_eq!(external_in(&dir.dir(), &external_names().expect("ci/artifacts.lock")), Ok(false));
+        assert_eq!(
+            external_in(&dir.dir(), &external_names().expect("ci/artifacts.lock")),
+            Ok(false)
+        );
     }
 
     #[test]
@@ -946,19 +1151,32 @@ mod tests {
     #[test]
     fn external_ignores_the_lock_rows_without_a_build_path() {
         at_root();
-        assert_eq!(external_names().expect("ci/artifacts.lock"), ["Install_Xfer_Serum2_2.1.5.exe", "Install_Xfer_OTT_137.exe", "VitalInstaller.exe"]);
+        assert_eq!(
+            external_names().expect("ci/artifacts.lock"),
+            [
+                "Install_Xfer_Serum2_2.1.5.exe",
+                "Install_Xfer_OTT_137.exe",
+                "VitalInstaller.exe"
+            ]
+        );
         let plan = stage_lines("external", &external_steps().expect("external plan")).join("\n");
         assert_eq!(plan.matches("aws s3 cp").count(), 3);
         assert!(!plan.contains("Kilohearts") && !plan.contains("Fresh Air") && !plan.contains("GClip"));
         let dir = Scratch::new("external-zip-only");
         fs::write(dir.path("Kilohearts Offline Installer.zip"), EMPTY).expect("the zip");
-        assert_eq!(external_in(&dir.dir(), &external_names().expect("ci/artifacts.lock")), Ok(false));
+        assert_eq!(
+            external_in(&dir.dir(), &external_names().expect("ci/artifacts.lock")),
+            Ok(false)
+        );
     }
 
     #[test]
     fn upload_plan_matches_recorded_text() {
         let mut upload = upload_sync_steps();
         upload.push(upload_manifest_step());
-        assert_eq!(stage_lines("upload", &upload).join("\n") + "\n", include_str!("../tests/plan/upload.txt"));
+        assert_eq!(
+            stage_lines("upload", &upload).join("\n") + "\n",
+            include_str!("../tests/plan/upload.txt")
+        );
     }
 }

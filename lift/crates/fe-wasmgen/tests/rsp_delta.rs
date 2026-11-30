@@ -4,6 +4,7 @@
 //!     call site adds the 8 afterwards), the stack slots P writes are the ones E reads, and rbx comes back from the slot;
 //!   - a caller G of a `ret 16` function F (stdcall: the callee pops two pushed arguments) is balanced and computes with the right stack;
 //!   - what stays on the C path: a function whose RSP is not a constant (`sub rsp, rax`), and a function whose exits disagree.
+//!
 //! Skipped (and passing) when node is missing.
 #![cfg(target_arch = "x86_64")]
 
@@ -119,20 +120,37 @@ fn run_node(wasm: &[u8], cases: &str, tag: &str) -> Vec<Vec<u64>> {
     std::fs::write(dir.join("t.wasm"), wasm).unwrap();
     std::fs::write(dir.join("cases.json"), cases).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.json")).output().unwrap();
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.json"))
+        .output()
+        .unwrap();
     assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
     let txt = std::fs::read_to_string(dir.join("out.json")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     // each case: its 16 registers, then its `read` words
-    txt.split("{\"regs\":[").skip(1).map(|c| {
-        let re = c.find(']').unwrap();
-        let mut v: Vec<u64> = c[..re].split(',').map(|x| x.trim_matches('"').parse().unwrap()).collect();
-        let rest = &c[re..];
-        let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
-        let me = ms.find(']').unwrap();
-        v.extend(ms[..me].split(',').filter(|x| !x.is_empty()).map(|x| x.trim_matches('"').parse::<u64>().unwrap()));
-        v
-    }).collect()
+    txt.split("{\"regs\":[")
+        .skip(1)
+        .map(|c| {
+            let re = c.find(']').unwrap();
+            let mut v: Vec<u64> = c[..re]
+                .split(',')
+                .map(|x| x.trim_matches('"').parse().unwrap())
+                .collect();
+            let rest = &c[re..];
+            let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
+            let me = ms.find(']').unwrap();
+            v.extend(
+                ms[..me]
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.trim_matches('"').parse::<u64>().unwrap()),
+            );
+            v
+        })
+        .collect()
 }
 
 fn lowered(funcs: &[(u32, &[u8])]) -> (fe_wasmgen::Compiled, Vec<u64>) {
@@ -142,8 +160,13 @@ fn lowered(funcs: &[(u32, &[u8])]) -> (fe_wasmgen::Compiled, Vec<u64>) {
 }
 
 // P: push rbx; sub rsp,0x20; mov rbx,rdx; mov [rsp+8],rcx; lea rax,[rdx+1]; jmp E        E: mov rcx,[rsp+8]; add rax,rcx; add rsp,0x20; pop rbx; ret
-const P: [u8; 22] = [0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd3, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x01, 0xe9, 0xea, 0x00, 0x00, 0x00];
-const E: [u8; 15] = [0x48, 0x8b, 0x4c, 0x24, 0x08, 0x48, 0x01, 0xc8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x90];
+const P: [u8; 22] = [
+    0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd3, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x01, 0xe9, 0xea,
+    0x00, 0x00, 0x00,
+];
+const E: [u8; 15] = [
+    0x48, 0x8b, 0x4c, 0x24, 0x08, 0x48, 0x01, 0xc8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x90,
+];
 
 #[test]
 fn a_jmp_into_a_shared_epilogue_balances_the_jumping_function_and_both_are_compiled() {
@@ -153,7 +176,11 @@ fn a_jmp_into_a_shared_epilogue_balances_the_jumping_function_and_both_are_compi
     }
     let (comp, keys) = lowered(&[(0, &P), (0x100, &E)]);
     for k in &keys {
-        assert!(comp.fidx.contains_key(k), "{k:#x} was not lowered (it stays on the C path): {:?}", comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone()));
+        assert!(
+            comp.fidx.contains_key(k),
+            "{k:#x} was not lowered (it stays on the C path): {:?}",
+            comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone())
+        );
     }
     let rsp = 0x80000u64;
     // regs: rax = 0 (index 0), rcx = 5 (1), rdx = 7 (2), rbx = 0x1111 (3), rsp (4)
@@ -175,7 +202,10 @@ fn a_jmp_into_a_shared_epilogue_balances_the_jumping_function_and_both_are_compi
 
 // G: sub rsp,0x28; mov rax,rdx; push rax; mov rax,rcx; push rax; call F; mov qword [rsp+8],0x77; add rsp,0x28; ret        F: mov rax,[rsp+8]; add rax,[rsp+16]; ret 16
 // (the arguments are pushed from rax, not straight from rcx / rdx: a `push` of a register that still holds its entry value is taken for a save of that register and left out when nothing restores it)
-const G: [u8; 31] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xd0, 0x50, 0x48, 0x89, 0xc8, 0x50, 0xe8, 0xef, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24, 0x08, 0x77, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+const G: [u8; 31] = [
+    0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xd0, 0x50, 0x48, 0x89, 0xc8, 0x50, 0xe8, 0xef, 0x00, 0x00, 0x00, 0x48, 0xc7,
+    0x44, 0x24, 0x08, 0x77, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+];
 const F: [u8; 11] = [0x48, 0x8b, 0x44, 0x24, 0x08, 0x48, 0x03, 0x44, 0x24, 0x10, 0xc2];
 
 #[test]
@@ -189,14 +219,24 @@ fn a_callee_that_pops_its_arguments_moves_the_callers_rsp_by_k() {
     f.extend_from_slice(&[0x10, 0x00]);
     let (comp, keys) = lowered(&[(0, &G), (0x100, &f)]);
     for k in &keys {
-        assert!(comp.fidx.contains_key(k), "{k:#x} was not lowered (it stays on the C path): {:?}", comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone()));
+        assert!(
+            comp.fidx.contains_key(k),
+            "{k:#x} was not lowered (it stays on the C path): {:?}",
+            comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone())
+        );
     }
     let rsp = 0x80000u64;
     let cases = format!("[{{\"fn\":\"f_401000\",\"regs\":{{\"1\":\"30\",\"2\":\"12\",\"4\":\"{rsp}\"}},\"read\":[{}]}},{{\"fn\":\"f_401100\",\"regs\":{{\"4\":\"{rsp}\"}},\"mem\":[[{},1],[{},2]],\"read\":[]}}]", rsp - 0x20, rsp + 8, rsp + 16);
     let r = run_node(&comp.wasm, &cases, "stdcall");
-    assert_eq!(r[0][0], 42, "G: rax = rcx + rdx through the callee that pops its arguments");
+    assert_eq!(
+        r[0][0], 42,
+        "G: rax = rcx + rdx through the callee that pops its arguments"
+    );
     assert_eq!(r[0][4], rsp, "G: R[4] at the entry value");
-    assert_eq!(r[0][16], 0x77, "G: the store [rsp+8] after the call is at entry - 0x20, which needs the caller's RSP moved by the callee's 16");
+    assert_eq!(
+        r[0][16], 0x77,
+        "G: the store [rsp+8] after the call is at entry - 0x20, which needs the caller's RSP moved by the callee's 16"
+    );
     assert_eq!(r[1][0], 3, "F alone");
     assert_eq!(r[1][4], rsp + 16, "F: R[4] after `ret 16` (the call site adds the 8)");
 }
@@ -209,12 +249,18 @@ fn a_variable_rsp_or_exits_that_disagree_stay_on_the_c_path() {
     let disagree: Vec<u8> = vec![0x48, 0x85, 0xc9, 0x74, 0x01, 0xc3, 0x48, 0x83, 0xc4, 0x08, 0xc3];
     for (name, code) in [("variable", variable), ("disagree", disagree)] {
         let comp = compile(&pe(&[(0, &code)]), &[0x401000], &[], &conf()).unwrap();
-        assert!(!comp.fidx.contains_key(&0x401000), "{name}: the function stays on the C path");
+        assert!(
+            !comp.fidx.contains_key(&0x401000),
+            "{name}: the function stays on the C path"
+        );
     }
 }
 
 // H: mov eax,0x1020; call CS; sub rsp,rax; mov [rsp+8],rcx; mov rax,[rsp+8]; add rsp,0x1020; ret        CS (the stack probe __chkstk: preserves rax, balanced): ret
-const H: [u8; 31] = [0xb8, 0x20, 0x10, 0x00, 0x00, 0xe8, 0xf6, 0x00, 0x00, 0x00, 0x48, 0x29, 0xc4, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x48, 0x81, 0xc4, 0x20, 0x10, 0x00, 0x00, 0xc3];
+const H: [u8; 31] = [
+    0xb8, 0x20, 0x10, 0x00, 0x00, 0xe8, 0xf6, 0x00, 0x00, 0x00, 0x48, 0x29, 0xc4, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48,
+    0x8b, 0x44, 0x24, 0x08, 0x48, 0x81, 0xc4, 0x20, 0x10, 0x00, 0x00, 0xc3,
+];
 
 #[test]
 fn sub_rsp_rax_after_mov_eax_imm_and_a_stack_probe_is_a_constant_frame() {
@@ -224,10 +270,17 @@ fn sub_rsp_rax_after_mov_eax_imm_and_a_stack_probe_is_a_constant_frame() {
     }
     let (comp, keys) = lowered(&[(0, &H), (0x100, &[0xc3])]);
     for k in &keys {
-        assert!(comp.fidx.contains_key(k), "{k:#x} was not lowered (it stays on the C path): {:?}", comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone()));
+        assert!(
+            comp.fidx.contains_key(k),
+            "{k:#x} was not lowered (it stays on the C path): {:?}",
+            comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone())
+        );
     }
     let rsp = 0x80000u64;
-    let cases = format!("[{{\"fn\":\"f_401000\",\"regs\":{{\"1\":\"4660\",\"4\":\"{rsp}\"}},\"read\":[{}]}}]", rsp - 0x1020 + 8);
+    let cases = format!(
+        "[{{\"fn\":\"f_401000\",\"regs\":{{\"1\":\"4660\",\"4\":\"{rsp}\"}},\"read\":[{}]}}]",
+        rsp - 0x1020 + 8
+    );
     let r = run_node(&comp.wasm, &cases, "chkstk");
     assert_eq!(r[0][0], 0x1234, "rax read back from the slot in the 0x1020-byte frame");
     assert_eq!(r[0][4], rsp, "R[4] at the entry value");
@@ -243,7 +296,10 @@ fn a_register_that_is_not_a_known_constant_still_makes_rsp_variable() {
 }
 
 // P2: test rcx,rcx; jz L; push rbx; sub rsp,0x20; mov [rsp+8],rcx; lea rax,[rdx+5]; jmp E; L: xor eax,eax; ret     (one exit is a `ret` at 0, the other is the jmp into E at -0x28 + 0x28: they agree)
-const P2: [u8; 27] = [0x48, 0x85, 0xc9, 0x74, 0x13, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x05, 0xe9, 0xe8, 0x00, 0x00, 0x00, 0x31, 0xc0, 0xc3];
+const P2: [u8; 27] = [
+    0x48, 0x85, 0xc9, 0x74, 0x13, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8d, 0x42, 0x05,
+    0xe9, 0xe8, 0x00, 0x00, 0x00, 0x31, 0xc0, 0xc3,
+];
 
 #[test]
 fn a_function_with_a_plain_ret_and_a_jmp_into_the_shared_epilogue_is_balanced() {
@@ -253,10 +309,16 @@ fn a_function_with_a_plain_ret_and_a_jmp_into_the_shared_epilogue_is_balanced() 
     }
     let (comp, keys) = lowered(&[(0, &P2), (0x100, &E)]);
     for k in &keys {
-        assert!(comp.fidx.contains_key(k), "{k:#x} was not lowered (it stays on the C path): {:?}", comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone()));
+        assert!(
+            comp.fidx.contains_key(k),
+            "{k:#x} was not lowered (it stays on the C path): {:?}",
+            comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone())
+        );
     }
     let rsp = 0x80000u64;
-    let case = |rcx: u64| format!("{{\"fn\":\"f_401000\",\"regs\":{{\"0\":\"99\",\"1\":\"{rcx}\",\"2\":\"7\",\"3\":\"4369\",\"4\":\"{rsp}\"}},\"read\":[]}}");
+    let case = |rcx: u64| {
+        format!("{{\"fn\":\"f_401000\",\"regs\":{{\"0\":\"99\",\"1\":\"{rcx}\",\"2\":\"7\",\"3\":\"4369\",\"4\":\"{rsp}\"}},\"read\":[]}}")
+    };
     let r = run_node(&comp.wasm, &format!("[{},{}]", case(0), case(5)), "p2");
     assert_eq!(r[0][0], 0, "rcx = 0: the plain ret path, eax = 0");
     assert_eq!(r[0][4], rsp, "rcx = 0: R[4] at the entry value");

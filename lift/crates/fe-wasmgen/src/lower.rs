@@ -36,7 +36,10 @@ impl Sig {
     pub fn func_type(&self) -> crate::wasm::FuncType {
         let mut params = vec![Ty::I64];
         params.extend(self.params().iter().map(|_| Ty::I64));
-        crate::wasm::FuncType { params, results: self.results().iter().map(|_| Ty::I64).collect() }
+        crate::wasm::FuncType {
+            params,
+            results: self.results().iter().map(|_| Ty::I64).collect(),
+        }
     }
 }
 
@@ -205,8 +208,47 @@ pub static MX_FORCE_SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// Instruction forms whose window rule needs the guard (RC = 0, PE and PM set).
 fn mx_guarded(m: Mnemonic) -> bool {
     use Mnemonic as M;
-    matches!(m, M::Addss | M::Addsd | M::Subss | M::Subsd | M::Mulss | M::Mulsd | M::Divss | M::Divsd | M::Sqrtss | M::Sqrtsd | M::Sqrtps | M::Sqrtpd | M::Cvtsd2ss | M::Cvtpd2ps | M::Cvttpd2dq | M::Cvtpd2dq | M::Cvttsd2si | M::Cvttss2si | M::Cvtsd2si | M::Cvtss2si)
-        || matches!(m, M::Addps | M::Subps | M::Mulps | M::Divps | M::Addpd | M::Subpd | M::Mulpd | M::Divpd | M::Haddps | M::Haddpd | M::Addsubps | M::Addsubpd | M::Cvttps2dq | M::Cvtps2dq | M::Roundss | M::Roundsd)
+    matches!(
+        m,
+        M::Addss
+            | M::Addsd
+            | M::Subss
+            | M::Subsd
+            | M::Mulss
+            | M::Mulsd
+            | M::Divss
+            | M::Divsd
+            | M::Sqrtss
+            | M::Sqrtsd
+            | M::Sqrtps
+            | M::Sqrtpd
+            | M::Cvtsd2ss
+            | M::Cvtpd2ps
+            | M::Cvttpd2dq
+            | M::Cvtpd2dq
+            | M::Cvttsd2si
+            | M::Cvttss2si
+            | M::Cvtsd2si
+            | M::Cvtss2si
+    ) || matches!(
+        m,
+        M::Addps
+            | M::Subps
+            | M::Mulps
+            | M::Divps
+            | M::Addpd
+            | M::Subpd
+            | M::Mulpd
+            | M::Divpd
+            | M::Haddps
+            | M::Haddpd
+            | M::Addsubps
+            | M::Addsubpd
+            | M::Cvttps2dq
+            | M::Cvtps2dq
+            | M::Roundss
+            | M::Roundsd
+    )
 }
 
 /// decision 0181 (--mx-packed): the SSE forms of `sse_x2`
@@ -214,17 +256,115 @@ fn is_sse_x2(m: Mnemonic) -> bool {
     use Mnemonic as M;
     matches!(
         m,
-        M::Andnps | M::Andnpd | M::Pandn | M::Unpcklps | M::Unpckhps | M::Unpcklpd | M::Unpckhpd | M::Movlhps | M::Movhlps | M::Movlps | M::Movlpd | M::Movhps | M::Movhpd | M::Shufps | M::Shufpd
-            | M::Pshufd | M::Pshuflw | M::Pshufhw | M::Punpckldq | M::Punpcklwd | M::Punpckhdq | M::Punpckhwd | M::Punpckhbw | M::Pcmpeqb | M::Pcmpeqw | M::Pcmpeqd | M::Pcmpgtb | M::Pcmpgtw
-            | M::Pcmpgtd | M::Psrlw | M::Psraw | M::Psllw | M::Psrld | M::Psrad | M::Pslld | M::Packuswb | M::Packsswb | M::Packssdw | M::Packusdw | M::Pmuludq | M::Pmuldq | M::Movmskps | M::Movmskpd | M::Pmovmskb
-            | M::Pextrb | M::Pextrw | M::Pextrd | M::Pextrq
-            | M::Psrlq | M::Psllq | M::Paddusb | M::Paddusw | M::Psubusb | M::Psubusw | M::Paddsb | M::Paddsw | M::Psubsb | M::Psubsw | M::Pmullw | M::Pmulhw | M::Pmulhuw | M::Pmaddwd | M::Pmulld
-            | M::Pavgb | M::Pavgw | M::Pminub | M::Pmaxub | M::Pminsw | M::Pmaxsw | M::Pminsb | M::Pmaxsb | M::Pminuw | M::Pmaxuw | M::Pminsd | M::Pmaxsd | M::Pminud | M::Pmaxud
-            | M::Psadbw | M::Pinsrb | M::Pinsrw | M::Pinsrd | M::Pinsrq | M::Pshufb | M::Palignr | M::Pabsb | M::Pabsw | M::Pabsd
-            | M::Movsldup | M::Movshdup | M::Movddup
-            | M::Phaddd | M::Phaddw | M::Pmaddubsw | M::Pmulhrsw | M::Insertps | M::Blendvps | M::Blendvpd
-            | M::Pmovzxbw | M::Pmovzxbd | M::Pmovzxbq | M::Pmovzxwd | M::Pmovzxwq | M::Pmovzxdq
-            | M::Pmovsxbw | M::Pmovsxbd | M::Pmovsxbq | M::Pmovsxwd | M::Pmovsxwq | M::Pmovsxdq
+        M::Andnps
+            | M::Andnpd
+            | M::Pandn
+            | M::Unpcklps
+            | M::Unpckhps
+            | M::Unpcklpd
+            | M::Unpckhpd
+            | M::Movlhps
+            | M::Movhlps
+            | M::Movlps
+            | M::Movlpd
+            | M::Movhps
+            | M::Movhpd
+            | M::Shufps
+            | M::Shufpd
+            | M::Pshufd
+            | M::Pshuflw
+            | M::Pshufhw
+            | M::Punpckldq
+            | M::Punpcklwd
+            | M::Punpckhdq
+            | M::Punpckhwd
+            | M::Punpckhbw
+            | M::Pcmpeqb
+            | M::Pcmpeqw
+            | M::Pcmpeqd
+            | M::Pcmpgtb
+            | M::Pcmpgtw
+            | M::Pcmpgtd
+            | M::Psrlw
+            | M::Psraw
+            | M::Psllw
+            | M::Psrld
+            | M::Psrad
+            | M::Pslld
+            | M::Packuswb
+            | M::Packsswb
+            | M::Packssdw
+            | M::Packusdw
+            | M::Pmuludq
+            | M::Pmuldq
+            | M::Movmskps
+            | M::Movmskpd
+            | M::Pmovmskb
+            | M::Pextrb
+            | M::Pextrw
+            | M::Pextrd
+            | M::Pextrq
+            | M::Psrlq
+            | M::Psllq
+            | M::Paddusb
+            | M::Paddusw
+            | M::Psubusb
+            | M::Psubusw
+            | M::Paddsb
+            | M::Paddsw
+            | M::Psubsb
+            | M::Psubsw
+            | M::Pmullw
+            | M::Pmulhw
+            | M::Pmulhuw
+            | M::Pmaddwd
+            | M::Pmulld
+            | M::Pavgb
+            | M::Pavgw
+            | M::Pminub
+            | M::Pmaxub
+            | M::Pminsw
+            | M::Pmaxsw
+            | M::Pminsb
+            | M::Pmaxsb
+            | M::Pminuw
+            | M::Pmaxuw
+            | M::Pminsd
+            | M::Pmaxsd
+            | M::Pminud
+            | M::Pmaxud
+            | M::Psadbw
+            | M::Pinsrb
+            | M::Pinsrw
+            | M::Pinsrd
+            | M::Pinsrq
+            | M::Pshufb
+            | M::Palignr
+            | M::Pabsb
+            | M::Pabsw
+            | M::Pabsd
+            | M::Movsldup
+            | M::Movshdup
+            | M::Movddup
+            | M::Phaddd
+            | M::Phaddw
+            | M::Pmaddubsw
+            | M::Pmulhrsw
+            | M::Insertps
+            | M::Blendvps
+            | M::Blendvpd
+            | M::Pmovzxbw
+            | M::Pmovzxbd
+            | M::Pmovzxbq
+            | M::Pmovzxwd
+            | M::Pmovzxwq
+            | M::Pmovzxdq
+            | M::Pmovsxbw
+            | M::Pmovsxbd
+            | M::Pmovsxbq
+            | M::Pmovsxwd
+            | M::Pmovsxwq
+            | M::Pmovsxdq
     )
 }
 
@@ -458,7 +598,8 @@ impl<'a> L<'a> {
     /// Pushes the i32 guest address of the memory operand and returns the constant offset for the memarg.
     fn mem_addr(&mut self, i: &Instruction) -> R<u32> {
         self.stats.mem_ops += 1;
-        if i.memory_segment() == Register::GS && i.memory_base() == Register::None && i.memory_index() == Register::None {
+        if i.memory_segment() == Register::GS && i.memory_base() == Register::None && i.memory_index() == Register::None
+        {
             if let Some(t) = self.cx.opts.teb {
                 let d = i.memory_displacement64();
                 self.c.i32_const((t as u64).wrapping_add(d) as u32 as i32);
@@ -478,7 +619,9 @@ impl<'a> L<'a> {
         }
         let base = i.memory_base();
         let idx = i.memory_index();
-        if (base != Register::None && !matches!(base.size(), 4 | 8)) || (idx != Register::None && !matches!(idx.size(), 4 | 8)) {
+        if (base != Register::None && !matches!(base.size(), 4 | 8))
+            || (idx != Register::None && !matches!(idx.size(), 4 | 8))
+        {
             return Err("16-bit addressing".into());
         }
         let disp = i.memory_displacement64() as i64;
@@ -549,7 +692,9 @@ impl<'a> L<'a> {
         }
         let base = i.memory_base();
         let idx = i.memory_index();
-        if (base != Register::None && !matches!(base.size(), 4 | 8)) || (idx != Register::None && !matches!(idx.size(), 4 | 8)) {
+        if (base != Register::None && !matches!(base.size(), 4 | 8))
+            || (idx != Register::None && !matches!(idx.size(), 4 | 8))
+        {
             return Err("16-bit addressing".into());
         }
         let addr32 = (base != Register::None && base.size() == 4) || (idx != Register::None && idx.size() == 4);
@@ -617,8 +762,14 @@ impl<'a> L<'a> {
                 self.load(size, off);
                 Ok(())
             }
-            OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate16 | OpKind::Immediate32
-            | OpKind::Immediate32to64 | OpKind::Immediate64 => {
+            OpKind::Immediate8
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate32to64
+            | OpKind::Immediate64 => {
                 let v = i.immediate(n);
                 if size >= 8 {
                     self.c.i64_const(v as i64);
@@ -705,8 +856,16 @@ impl<'a> L<'a> {
             return x;
         }
         let w = self.fl.defs[id as usize].w as usize;
-        let t = if matches!(self.fl.defs[id as usize].kind, Kind::BitTest | Kind::FlagMask) { Ty::I32 } else { ty_of(w) };
-        let s = self.slot_of.get(id as usize).copied().unwrap_or(crate::locshare::NO_SLOT);
+        let t = if matches!(self.fl.defs[id as usize].kind, Kind::BitTest | Kind::FlagMask) {
+            Ty::I32
+        } else {
+            ty_of(w)
+        };
+        let s = self
+            .slot_of
+            .get(id as usize)
+            .copied()
+            .unwrap_or(crate::locshare::NO_SLOT);
         let (a, b) = match self.slot_loc.get(&s) {
             Some(&x) if s != crate::locshare::NO_SLOT => x,
             _ => {
@@ -795,7 +954,13 @@ impl<'a> L<'a> {
                 self.mask_small(w);
             }
             Kind::Shl(_) | Kind::Shr(_) | Kind::Sar(_) | Kind::ShlV | Kind::ShrV | Kind::SarV => self.c.local_get(sb),
-            Kind::BitTest | Kind::BitScan | Kind::FCmp | Kind::Dead | Kind::Opaque | Kind::Known(..) | Kind::FlagMask => unreachable!(),
+            Kind::BitTest
+            | Kind::BitScan
+            | Kind::FCmp
+            | Kind::Dead
+            | Kind::Opaque
+            | Kind::Known(..)
+            | Kind::FlagMask => unreachable!(),
         }
     }
 
@@ -821,7 +986,11 @@ impl<'a> L<'a> {
             return Ok(());
         }
         let (sa, sb) = self.def_locals(id);
-        let sc = if matches!(d.kind, Kind::Adc | Kind::Sbb | Kind::ShlV | Kind::ShrV | Kind::SarV) { self.cin_local(id) } else { NONE };
+        let sc = if matches!(d.kind, Kind::Adc | Kind::Sbb | Kind::ShlV | Kind::ShrV | Kind::SarV) {
+            self.cin_local(id)
+        } else {
+            NONE
+        };
         let w = d.w as usize;
         if d.kind == Kind::Dead {
             self.c.i32_const(0);
@@ -850,10 +1019,22 @@ impl<'a> L<'a> {
             let unordered = |s: &mut Self| {
                 for l in [sa, sb] {
                     s.c.local_get(l);
-                    if dbl { s.c.raw(&[0xbf]) } else { s.c.raw(&[0xbe]) } // f64/f32.reinterpret
+                    if dbl {
+                        s.c.raw(&[0xbf])
+                    } else {
+                        s.c.raw(&[0xbe])
+                    } // f64/f32.reinterpret
                     s.c.local_get(l);
-                    if dbl { s.c.raw(&[0xbf]) } else { s.c.raw(&[0xbe]) }
-                    if dbl { s.c.raw(&[0x62]) } else { s.c.raw(&[0x5c]) } // f64.ne / f32.ne
+                    if dbl {
+                        s.c.raw(&[0xbf])
+                    } else {
+                        s.c.raw(&[0xbe])
+                    }
+                    if dbl {
+                        s.c.raw(&[0x62])
+                    } else {
+                        s.c.raw(&[0x5c])
+                    } // f64.ne / f32.ne
                 }
                 s.c.i32_or();
             };
@@ -862,9 +1043,17 @@ impl<'a> L<'a> {
                 ZF | CF => {
                     unordered(self);
                     self.c.local_get(sa);
-                    if dbl { self.c.raw(&[0xbf]) } else { self.c.raw(&[0xbe]) }
+                    if dbl {
+                        self.c.raw(&[0xbf])
+                    } else {
+                        self.c.raw(&[0xbe])
+                    }
                     self.c.local_get(sb);
-                    if dbl { self.c.raw(&[0xbf]) } else { self.c.raw(&[0xbe]) }
+                    if dbl {
+                        self.c.raw(&[0xbf])
+                    } else {
+                        self.c.raw(&[0xbe])
+                    }
                     // ZF: a == b, CF: a < b
                     match (flag, dbl) {
                         (ZF, true) => self.c.raw(&[0x61]),
@@ -914,10 +1103,18 @@ impl<'a> L<'a> {
                     // a < b, or a == b with a borrow in
                     self.c.local_get(sa);
                     self.c.local_get(sb);
-                    if w == 8 { self.c.i64_lt_u() } else { self.c.i32_lt_u() }
+                    if w == 8 {
+                        self.c.i64_lt_u()
+                    } else {
+                        self.c.i32_lt_u()
+                    }
                     self.c.local_get(sa);
                     self.c.local_get(sb);
-                    if w == 8 { self.c.i64_eq() } else { self.c.i32_eq() }
+                    if w == 8 {
+                        self.c.i64_eq()
+                    } else {
+                        self.c.i32_eq()
+                    }
                     self.c.local_get(sc);
                     self.c.i32_and();
                     self.c.i32_or();
@@ -927,10 +1124,18 @@ impl<'a> L<'a> {
                         // r < a, or r == a with a carry in
                         self.push_r(&d, sa, sb, sc);
                         self.c.local_get(sa);
-                        if w == 8 { self.c.i64_lt_u() } else { self.c.i32_lt_u() }
+                        if w == 8 {
+                            self.c.i64_lt_u()
+                        } else {
+                            self.c.i32_lt_u()
+                        }
                         self.push_r(&d, sa, sb, sc);
                         self.c.local_get(sa);
-                        if w == 8 { self.c.i64_eq() } else { self.c.i32_eq() }
+                        if w == 8 {
+                            self.c.i64_eq()
+                        } else {
+                            self.c.i32_eq()
+                        }
                         self.c.local_get(sc);
                         self.c.i32_and();
                         self.c.i32_or();
@@ -1023,8 +1228,6 @@ impl<'a> L<'a> {
                     let getb = |s: &mut Self| {
                         if b_is_one {
                             s.const_t(w, 1)
-                        } else if d.kind == Kind::Neg {
-                            s.c.local_get(sb)
                         } else {
                             s.c.local_get(sb)
                         }
@@ -1105,11 +1308,11 @@ impl<'a> L<'a> {
         // one definition for all flags: direct forms
         let mut single: Option<u32> = Option::None;
         let mut same = true;
-        for k in 0..6 {
+        for (k, &src) in srcs.iter().enumerate() {
             if need & (1 << k) != 0 {
-                match srcs[k] {
+                match src {
                     Some(Src::Def(d)) => {
-                        if single.map_or(false, |x| x != d) {
+                        if single.is_some_and(|x| x != d) {
                             same = false;
                         }
                         single = Some(d);
@@ -1207,9 +1410,17 @@ impl<'a> L<'a> {
                     _ => return Ok(false),
                 };
                 self.c.local_get(sa);
-                if dbl { self.c.raw(&[0xbf]) } else { self.c.raw(&[0xbe]) }
+                if dbl {
+                    self.c.raw(&[0xbf])
+                } else {
+                    self.c.raw(&[0xbe])
+                }
                 self.c.local_get(sb);
-                if dbl { self.c.raw(&[0xbf]) } else { self.c.raw(&[0xbe]) }
+                if dbl {
+                    self.c.raw(&[0xbf])
+                } else {
+                    self.c.raw(&[0xbe])
+                }
                 self.c.raw(&[op]);
                 if neg {
                     self.c.i32_eqz();
@@ -1377,8 +1588,16 @@ impl<'a> L<'a> {
             self.stats.callees.push(tgt);
             return Ok(());
         }
-        let sig = *self.cx.sigs.get(&tgt).ok_or_else(|| format!("callee {tgt:#x} has no signature"))?;
-        let fi = *self.cx.fidx.get(&tgt).ok_or_else(|| format!("callee {tgt:#x} not compiled"))?;
+        let sig = *self
+            .cx
+            .sigs
+            .get(&tgt)
+            .ok_or_else(|| format!("callee {tgt:#x} has no signature"))?;
+        let fi = *self
+            .cx
+            .fidx
+            .get(&tgt)
+            .ok_or_else(|| format!("callee {tgt:#x} not compiled"))?;
         self.flush_rsp();
         let rl = self.reg_loc(RSP);
         if self.cx.ext.contains_key(&tgt) {
@@ -1567,23 +1786,63 @@ impl<'a> L<'a> {
         let bt = self.tmp(Ty::I32);
         let br = self.tmp(Ty::I32);
         let bb = self.tmp(Ty::I32);
-        self.c.local_get(pa32); self.c.i32_load(0); self.c.local_set(al);
-        self.c.local_get(pa32); self.c.i32_load(4); self.c.local_set(at);
-        self.c.local_get(pa32); self.c.i32_load(8); self.c.local_set(ar);
-        self.c.local_get(pa32); self.c.i32_load(12); self.c.local_set(ab);
-        self.c.local_get(pb32); self.c.i32_load(0); self.c.local_set(bl);
-        self.c.local_get(pb32); self.c.i32_load(4); self.c.local_set(bt);
-        self.c.local_get(pb32); self.c.i32_load(8); self.c.local_set(br);
-        self.c.local_get(pb32); self.c.i32_load(12); self.c.local_set(bb);
+        self.c.local_get(pa32);
+        self.c.i32_load(0);
+        self.c.local_set(al);
+        self.c.local_get(pa32);
+        self.c.i32_load(4);
+        self.c.local_set(at);
+        self.c.local_get(pa32);
+        self.c.i32_load(8);
+        self.c.local_set(ar);
+        self.c.local_get(pa32);
+        self.c.i32_load(12);
+        self.c.local_set(ab);
+        self.c.local_get(pb32);
+        self.c.i32_load(0);
+        self.c.local_set(bl);
+        self.c.local_get(pb32);
+        self.c.i32_load(4);
+        self.c.local_set(bt);
+        self.c.local_get(pb32);
+        self.c.i32_load(8);
+        self.c.local_set(br);
+        self.c.local_get(pb32);
+        self.c.i32_load(12);
+        self.c.local_set(bb);
 
         let ql = self.tmp(Ty::I32);
         let qt = self.tmp(Ty::I32);
         let qr = self.tmp(Ty::I32);
         let qb = self.tmp(Ty::I32);
-        self.c.local_get(al); self.c.local_get(bl); self.c.local_get(al); self.c.local_get(bl); self.c.i32_gt_s(); self.c.select(); self.c.local_set(ql);
-        self.c.local_get(at); self.c.local_get(bt); self.c.local_get(at); self.c.local_get(bt); self.c.i32_gt_s(); self.c.select(); self.c.local_set(qt);
-        self.c.local_get(ar); self.c.local_get(br); self.c.local_get(ar); self.c.local_get(br); self.c.i32_lt_s(); self.c.select(); self.c.local_set(qr);
-        self.c.local_get(ab); self.c.local_get(bb); self.c.local_get(ab); self.c.local_get(bb); self.c.i32_lt_s(); self.c.select(); self.c.local_set(qb);
+        self.c.local_get(al);
+        self.c.local_get(bl);
+        self.c.local_get(al);
+        self.c.local_get(bl);
+        self.c.i32_gt_s();
+        self.c.select();
+        self.c.local_set(ql);
+        self.c.local_get(at);
+        self.c.local_get(bt);
+        self.c.local_get(at);
+        self.c.local_get(bt);
+        self.c.i32_gt_s();
+        self.c.select();
+        self.c.local_set(qt);
+        self.c.local_get(ar);
+        self.c.local_get(br);
+        self.c.local_get(ar);
+        self.c.local_get(br);
+        self.c.i32_lt_s();
+        self.c.select();
+        self.c.local_set(qr);
+        self.c.local_get(ab);
+        self.c.local_get(bb);
+        self.c.local_get(ab);
+        self.c.local_get(bb);
+        self.c.i32_lt_s();
+        self.c.select();
+        self.c.local_set(qb);
 
         let ra = self.reg_loc(RAX);
         self.c.local_get(qr);
@@ -1594,15 +1853,27 @@ impl<'a> L<'a> {
         self.c.i32_gt_s();
         self.c.i32_and();
         self.c.if_();
-        self.c.local_get(pd32); self.c.local_get(ql); self.c.i32_store(0);
-        self.c.local_get(pd32); self.c.local_get(qt); self.c.i32_store(4);
-        self.c.local_get(pd32); self.c.local_get(qr); self.c.i32_store(8);
-        self.c.local_get(pd32); self.c.local_get(qb); self.c.i32_store(12);
+        self.c.local_get(pd32);
+        self.c.local_get(ql);
+        self.c.i32_store(0);
+        self.c.local_get(pd32);
+        self.c.local_get(qt);
+        self.c.i32_store(4);
+        self.c.local_get(pd32);
+        self.c.local_get(qr);
+        self.c.i32_store(8);
+        self.c.local_get(pd32);
+        self.c.local_get(qb);
+        self.c.i32_store(12);
         self.c.i64_const(1);
         self.c.local_set(ra);
         self.c.else_();
-        self.c.local_get(pd32); self.c.i64_const(0); self.c.i64_store(0);
-        self.c.local_get(pd32); self.c.i64_const(0); self.c.i64_store(8);
+        self.c.local_get(pd32);
+        self.c.i64_const(0);
+        self.c.i64_store(0);
+        self.c.local_get(pd32);
+        self.c.i64_const(0);
+        self.c.i64_store(8);
         self.c.i64_const(0);
         self.c.local_set(ra);
         self.c.end();
@@ -1803,7 +2074,13 @@ impl<'a> L<'a> {
                     self.typed_indirect(tt, ret);
                 }
             } else {
-                self.c_stub(self.cx.c_dispatch, Some(tt), Some(va + i.len() as u64), &[1, 2, 8, 9, 0], &[0]);
+                self.c_stub(
+                    self.cx.c_dispatch,
+                    Some(tt),
+                    Some(va + i.len() as u64),
+                    &[1, 2, 8, 9, 0],
+                    &[0],
+                );
             }
             return Ok(());
         }
@@ -1876,13 +2153,16 @@ impl<'a> L<'a> {
         use Mnemonic as M;
         let m = i.mnemonic();
         let flags_def = self.fl.def_of.get(&va).copied();
-        if i.has_lock_prefix() || m == M::Cmpxchg16b || (matches!(m, M::Xadd | M::Cmpxchg | M::Xchg) && (i.op_kind(0) == OpKind::Memory || i.op_kind(1) == OpKind::Memory)) {
-            if !self.cx.single_thread_rmw || m == M::Cmpxchg16b {
-                if !self.cx.c_mode {
-                    return Err("atomic read-modify-write stays on the C path (fle_cas, fle_xchg, fle_xadd)".into());
-                }
-                return self.atomic_rmw(&i, va, flags_def);
+        if (i.has_lock_prefix()
+            || m == M::Cmpxchg16b
+            || (matches!(m, M::Xadd | M::Cmpxchg | M::Xchg)
+                && (i.op_kind(0) == OpKind::Memory || i.op_kind(1) == OpKind::Memory)))
+            && (!self.cx.single_thread_rmw || m == M::Cmpxchg16b)
+        {
+            if !self.cx.c_mode {
+                return Err("atomic read-modify-write stays on the C path (fle_cas, fle_xchg, fle_xadd)".into());
             }
+            return self.atomic_rmw(&i, va, flags_def);
         }
         if crate::flags::is_vex(&i) && !matches!(m, M::Vucomisd | M::Vcomisd | M::Vucomiss | M::Vcomiss) {
             // the machine runs the SSE2 path: this path is never entered; if it is, the run stops here
@@ -1892,7 +2172,14 @@ impl<'a> L<'a> {
         }
         if self.cx.gs_ld != 0 && i.memory_segment() == Register::GS {
             // the TEB of the C path is not memory that can be read (see fle_hyb_gs_ld8): only the 64-bit load from a fixed offset is lowered
-            if m == M::Mov && i.op_kind(0) == OpKind::Register && i.op_register(0).size() == 8 && i.op_kind(1) == OpKind::Memory && i.memory_base() == Register::None && i.memory_index() == Register::None && i.memory_size().size() == 8 {
+            if m == M::Mov
+                && i.op_kind(0) == OpKind::Register
+                && i.op_register(0).size() == 8
+                && i.op_kind(1) == OpKind::Memory
+                && i.memory_base() == Register::None
+                && i.memory_index() == Register::None
+                && i.memory_size().size() == 8
+            {
                 self.c.i64_const(i.memory_displacement64() as i64);
                 self.c.call(self.cx.gs_ld);
                 return self.set_reg(i.op_register(0));
@@ -1934,7 +2221,11 @@ impl<'a> L<'a> {
                     self.c.simd_lane(if dbl { 0x1d } else { 0x1b }, 0);
                 } else {
                     let off = self.mem_addr(&i)?;
-                    if dbl { self.c.i64_load(off) } else { self.c.i32_load(off) }
+                    if dbl {
+                        self.c.i64_load(off)
+                    } else {
+                        self.c.i32_load(off)
+                    }
                 }
                 self.c.local_set(sb);
                 if self.mx_fid() {
@@ -1985,24 +2276,117 @@ impl<'a> L<'a> {
                 let mat = self.fl.defs[id as usize].mat;
                 self.materialize(Some(id), mat)
             }
-            M::Nop | M::Fnop | M::Pause | M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw | M::Sfence | M::Mfence | M::Lfence | M::Cld => {
-                Ok(())
-            }
+            M::Nop
+            | M::Fnop
+            | M::Pause
+            | M::Prefetchnta
+            | M::Prefetcht0
+            | M::Prefetcht1
+            | M::Prefetcht2
+            | M::Prefetchw
+            | M::Sfence
+            | M::Mfence
+            | M::Lfence
+            | M::Cld => Ok(()),
             m2 if is_sse_x2(m2) => self.sse_x2(&i),
             M::Movsd if i.code() == iced_x86::Code::Movsd_m32_m32 => self.string_op(&i, va, flags_def),
-            M::Movups | M::Movaps | M::Movdqa | M::Movdqu | M::Movapd | M::Movupd | M::Lddqu | M::Movsd | M::Movss | M::Addps | M::Subps | M::Mulps | M::Divps | M::Addpd
-            | M::Subpd | M::Mulpd | M::Divpd | M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Addss | M::Subss | M::Mulss | M::Divss | M::Xorps | M::Xorpd | M::Pxor
-            | M::Andps | M::Andpd | M::Pand | M::Orps | M::Orpd | M::Por | M::Sqrtsd | M::Cvtss2sd | M::Cvtsd2ss | M::Cvtsi2sd | M::Cvtsi2ss => self.sse(&i),
-            M::Movd | M::Movq | M::Movntps | M::Movntdq | M::Movntpd | M::Cvtdq2ps | M::Cvtdq2pd | M::Cvtps2pd | M::Cvtpd2ps | M::Cvttpd2dq | M::Cvtpd2dq | M::Sqrtpd | M::Sqrtps | M::Sqrtss
-            | M::Maxsd | M::Minsd | M::Maxss | M::Minss | M::Maxpd | M::Minpd | M::Maxps | M::Minps | M::Paddb | M::Paddw | M::Paddd | M::Paddq | M::Psubb | M::Psubw | M::Psubd
-            | M::Psubq | M::Psrlq | M::Psllq | M::Psrldq | M::Pslldq | M::Punpcklbw | M::Punpcklqdq | M::Punpckhqdq => self.sse_ext(&i),
+            M::Movups
+            | M::Movaps
+            | M::Movdqa
+            | M::Movdqu
+            | M::Movapd
+            | M::Movupd
+            | M::Lddqu
+            | M::Movsd
+            | M::Movss
+            | M::Addps
+            | M::Subps
+            | M::Mulps
+            | M::Divps
+            | M::Addpd
+            | M::Subpd
+            | M::Mulpd
+            | M::Divpd
+            | M::Addsd
+            | M::Subsd
+            | M::Mulsd
+            | M::Divsd
+            | M::Addss
+            | M::Subss
+            | M::Mulss
+            | M::Divss
+            | M::Xorps
+            | M::Xorpd
+            | M::Pxor
+            | M::Andps
+            | M::Andpd
+            | M::Pand
+            | M::Orps
+            | M::Orpd
+            | M::Por
+            | M::Sqrtsd
+            | M::Cvtss2sd
+            | M::Cvtsd2ss
+            | M::Cvtsi2sd
+            | M::Cvtsi2ss => self.sse(&i),
+            M::Movd
+            | M::Movq
+            | M::Movntps
+            | M::Movntdq
+            | M::Movntpd
+            | M::Cvtdq2ps
+            | M::Cvtdq2pd
+            | M::Cvtps2pd
+            | M::Cvtpd2ps
+            | M::Cvttpd2dq
+            | M::Cvtpd2dq
+            | M::Sqrtpd
+            | M::Sqrtps
+            | M::Sqrtss
+            | M::Maxsd
+            | M::Minsd
+            | M::Maxss
+            | M::Minss
+            | M::Maxpd
+            | M::Minpd
+            | M::Maxps
+            | M::Minps
+            | M::Paddb
+            | M::Paddw
+            | M::Paddd
+            | M::Paddq
+            | M::Psubb
+            | M::Psubw
+            | M::Psubd
+            | M::Psubq
+            | M::Psrlq
+            | M::Psllq
+            | M::Psrldq
+            | M::Pslldq
+            | M::Punpcklbw
+            | M::Punpcklqdq
+            | M::Punpckhqdq => self.sse_ext(&i),
             M::Cmpsd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => self.sse_ext(&i),
-            M::Cmpps | M::Cmppd | M::Cmpss if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => self.sse_cmp(&i),
-            M::Roundss | M::Roundsd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => self.sse_round(&i),
-            M::Roundps | M::Roundpd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => self.sse_roundp(&i),
-            M::Cvttps2dq | M::Cvtps2dq if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => self.sse_cvtps2dq(&i, m == M::Cvtps2dq),
-            M::Rsqrtps | M::Rsqrtss | M::Rcpps if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => self.sse_recip(&i),
-            M::Haddps | M::Haddpd | M::Addsubps | M::Addsubpd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => self.sse3_fp(&i),
+            M::Cmpps | M::Cmppd | M::Cmpss if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
+                self.sse_cmp(&i)
+            }
+            M::Roundss | M::Roundsd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
+                self.sse_round(&i)
+            }
+            M::Roundps | M::Roundpd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
+                self.sse_roundp(&i)
+            }
+            M::Cvttps2dq | M::Cvtps2dq if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
+                self.sse_cvtps2dq(&i, m == M::Cvtps2dq)
+            }
+            M::Rsqrtps | M::Rsqrtss | M::Rcpps if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
+                self.sse_recip(&i)
+            }
+            M::Haddps | M::Haddpd | M::Addsubps | M::Addsubpd
+                if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() =>
+            {
+                self.sse3_fp(&i)
+            }
             M::Cvttsd2si => self.cvttsd2si(&i, false, false),
             M::Cvttss2si => self.cvttsd2si(&i, true, false),
             M::Cvtsd2si => self.cvttsd2si(&i, false, true),
@@ -2188,7 +2572,11 @@ impl<'a> L<'a> {
                 self.store(size, off);
                 Ok(())
             }
-            M::Xchg if i.op_kind(0) == OpKind::Register && i.op_kind(1) == OpKind::Register && i.op_register(0) == i.op_register(1) => {
+            M::Xchg
+                if i.op_kind(0) == OpKind::Register
+                    && i.op_kind(1) == OpKind::Register
+                    && i.op_register(0) == i.op_register(1) =>
+            {
                 // On x86-64, 32-bit `xchg r32, r32` (0x87 /r) zero-extends the upper 32 bits to 64 bits; 8/16/64-bit self-xchg is a no-op.
                 let r = i.op_register(0);
                 if r.size() == 4 {
@@ -2341,7 +2729,9 @@ impl<'a> L<'a> {
                 }
                 self.set_reg(dst)
             }
-            M::Add | M::Sub | M::And | M::Or | M::Xor | M::Cmp | M::Test | M::Adc | M::Sbb => self.alu(&i, va, flags_def),
+            M::Add | M::Sub | M::And | M::Or | M::Xor | M::Cmp | M::Test | M::Adc | M::Sbb => {
+                self.alu(&i, va, flags_def)
+            }
             M::Xchg => self.xchg(&i),
             M::Xadd => self.xadd(&i, flags_def),
             M::Cmpxchg => self.cmpxchg(&i, flags_def),
@@ -2349,9 +2739,20 @@ impl<'a> L<'a> {
             M::Bsf | M::Bsr => self.bit_scan(&i, va, flags_def),
             M::Popcnt => self.popcnt(&i, va, flags_def),
             M::Mul | M::Div | M::Idiv => self.muldiv(&i, va),
-            M::Movsb | M::Movsw | M::Movsq | M::Stosb | M::Stosw | M::Stosd | M::Stosq | M::Scasb | M::Scasw | M::Scasd | M::Scasq | M::Cmpsb | M::Cmpsw | M::Cmpsq => {
-                self.string_op(&i, va, flags_def)
-            }
+            M::Movsb
+            | M::Movsw
+            | M::Movsq
+            | M::Stosb
+            | M::Stosw
+            | M::Stosd
+            | M::Stosq
+            | M::Scasb
+            | M::Scasw
+            | M::Scasd
+            | M::Scasq
+            | M::Cmpsb
+            | M::Cmpsw
+            | M::Cmpsq => self.string_op(&i, va, flags_def),
             M::Inc | M::Dec | M::Neg | M::Not => self.unary(&i, va, flags_def),
             M::Shl | M::Sal | M::Shr | M::Sar => self.shift(&i, va, flags_def),
             M::Rcr => self.rcr(&i, va, flags_def),
@@ -2405,7 +2806,12 @@ impl<'a> L<'a> {
                         let off = self.mem_addr(&i)?;
                         self.load(8, off);
                     }
-                    k if flags::opsize0(&i) == 8 && matches!(k, OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate8 | OpKind::Immediate32) => {
+                    k if flags::opsize0(&i) == 8
+                        && matches!(
+                            k,
+                            OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate8 | OpKind::Immediate32
+                        ) =>
+                    {
                         self.c.i64_const(i.immediate(0) as i64);
                     }
                     _ => return Err("push operand".into()),
@@ -2523,11 +2929,21 @@ impl<'a> L<'a> {
         if same_reg {
             self.const_t(size, 0);
         } else {
-            if need_save && matches!(kind, Some(Kind::Sub) | Some(Kind::Add) | Some(Kind::Adc) | Some(Kind::Sbb)) {
+            if need_save
+                && matches!(
+                    kind,
+                    Some(Kind::Sub) | Some(Kind::Add) | Some(Kind::Adc) | Some(Kind::Sbb)
+                )
+            {
                 self.c.local_tee(sa);
             }
             self.get_op(i, 1, size)?;
-            if need_save && matches!(kind, Some(Kind::Sub) | Some(Kind::Add) | Some(Kind::Adc) | Some(Kind::Sbb)) {
+            if need_save
+                && matches!(
+                    kind,
+                    Some(Kind::Sub) | Some(Kind::Add) | Some(Kind::Adc) | Some(Kind::Sbb)
+                )
+            {
                 self.c.local_tee(sb);
             }
             match m {
@@ -2561,7 +2977,10 @@ impl<'a> L<'a> {
                     self.op_sub(size)
                 }
             }
-            if matches!(m, Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp | Mnemonic::Adc | Mnemonic::Sbb) {
+            if matches!(
+                m,
+                Mnemonic::Add | Mnemonic::Sub | Mnemonic::Cmp | Mnemonic::Adc | Mnemonic::Sbb
+            ) {
                 self.mask_small(size);
             }
         }
@@ -2958,12 +3377,23 @@ impl<'a> L<'a> {
                 }
                 self.materialize(def, mat)
             }
-            Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Neg | Mnemonic::Not => {
+            Mnemonic::Add
+            | Mnemonic::Sub
+            | Mnemonic::And
+            | Mnemonic::Or
+            | Mnemonic::Xor
+            | Mnemonic::Inc
+            | Mnemonic::Dec
+            | Mnemonic::Neg
+            | Mnemonic::Not => {
                 if i.op_kind(0) != OpKind::Memory {
                     return Err(format!("lock {m:?} non-memory"));
                 }
                 let a32 = push_addr64(self)?;
-                let is_bin = matches!(m, Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor);
+                let is_bin = matches!(
+                    m,
+                    Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor
+                );
                 let rhs = if is_bin {
                     let r = self.tmp(ty);
                     self.get_op(i, 1, size)?;
@@ -3330,7 +3760,13 @@ impl<'a> L<'a> {
         };
         let kind = def.map(|id| self.fl.defs[id as usize].kind);
         let imm_count = i.op_count() == 1 || matches!(i.op_kind(1), OpKind::Immediate8);
-        let cnt = if i.op_count() == 1 { 1u64 } else if imm_count { i.immediate(1) } else { 0 };
+        let cnt = if i.op_count() == 1 {
+            1u64
+        } else if imm_count {
+            i.immediate(1)
+        } else {
+            0
+        };
         let mask = if size == 8 { 63 } else { 31 };
         if imm_count && (cnt & mask) == 0 {
             return Ok(()); // count 0: no change at all
@@ -3352,17 +3788,25 @@ impl<'a> L<'a> {
             _ => (NONE, NONE),
         };
         let mut off = 0;
-        let mut t_addr = NONE;
         if dst_mem {
             off = self.mem_addr(i)?;
-            t_addr = self.tmp(Ty::I32);
+            let t_addr = self.tmp(Ty::I32);
             self.c.local_tee(t_addr);
             self.c.local_get(t_addr);
             self.load(size, off);
         } else {
             self.get_op(i, 0, size)?;
         }
-        if matches!(kind, Some(Kind::Shl(_)) | Some(Kind::Shr(_)) | Some(Kind::Sar(_)) | Some(Kind::ShlV) | Some(Kind::ShrV) | Some(Kind::SarV)) && need_save {
+        if matches!(
+            kind,
+            Some(Kind::Shl(_))
+                | Some(Kind::Shr(_))
+                | Some(Kind::Sar(_))
+                | Some(Kind::ShlV)
+                | Some(Kind::ShrV)
+                | Some(Kind::SarV)
+        ) && need_save
+        {
             self.c.local_tee(sa);
         }
         // sar on 8/16 bits needs the sign
@@ -3398,7 +3842,17 @@ impl<'a> L<'a> {
             (_, false) => self.c.i32_shr_s(),
         }
         self.mask_small(size);
-        if need_save && matches!(kind, Some(Kind::Shl(_)) | Some(Kind::Shr(_)) | Some(Kind::Sar(_)) | Some(Kind::ShlV) | Some(Kind::ShrV) | Some(Kind::SarV)) {
+        if need_save
+            && matches!(
+                kind,
+                Some(Kind::Shl(_))
+                    | Some(Kind::Shr(_))
+                    | Some(Kind::Sar(_))
+                    | Some(Kind::ShlV)
+                    | Some(Kind::ShrV)
+                    | Some(Kind::SarV)
+            )
+        {
             self.c.local_tee(sb);
         }
         if dst_mem {
@@ -3686,12 +4140,17 @@ impl<'a> L<'a> {
             M::Movsd | M::Stosd | M::Scasd => 4,
             _ => 8,
         };
-        if matches!(i.memory_segment(), Register::FS | Register::GS) || (0..i.op_count()).any(|k| matches!(i.op_kind(k), OpKind::MemoryESEDI | OpKind::MemorySegESI)) {
+        if matches!(i.memory_segment(), Register::FS | Register::GS)
+            || (0..i.op_count()).any(|k| matches!(i.op_kind(k), OpKind::MemoryESEDI | OpKind::MemorySegESI))
+        {
             return Err("string instruction with a segment or 32-bit addressing".into());
         }
         let rep = i.has_rep_prefix();
         let repne = i.has_repne_prefix();
-        let cmp = matches!(m, M::Scasb | M::Scasw | M::Scasd | M::Scasq | M::Cmpsb | M::Cmpsw | M::Cmpsq);
+        let cmp = matches!(
+            m,
+            M::Scasb | M::Scasw | M::Scasd | M::Scasq | M::Cmpsb | M::Cmpsw | M::Cmpsq
+        );
         if repne && !cmp {
             return Err("REPNE on movs/stos".into());
         }
@@ -3711,7 +4170,10 @@ impl<'a> L<'a> {
         let rax = self.reg_loc(RAX);
         let isrep = rep || repne;
         let bits = n as i64;
-        let uses_si = matches!(m, M::Movsb | M::Movsw | M::Movsd | M::Movsq | M::Cmpsb | M::Cmpsw | M::Cmpsq);
+        let uses_si = matches!(
+            m,
+            M::Movsb | M::Movsw | M::Movsd | M::Movsq | M::Cmpsb | M::Cmpsw | M::Cmpsq
+        );
         // stos with REP of bytes: one bulk fill
         if isrep && m == M::Stosb {
             self.c.local_get(rdi);
@@ -3808,7 +4270,11 @@ impl<'a> L<'a> {
                 self.c.local_get(sa);
                 self.c.local_get(sb);
                 if n == 8 {
-                    if repne { self.c.i64_eq() } else { self.c.i64_ne() }
+                    if repne {
+                        self.c.i64_eq()
+                    } else {
+                        self.c.i64_ne()
+                    }
                 } else if repne {
                     self.c.i32_eq()
                 } else {
@@ -3913,7 +4379,10 @@ impl<'a> L<'a> {
         if i.op_kind(0) != OpKind::Register && i.op_kind(0) != OpKind::Memory {
             return Err("sse operand".into());
         }
-        let is_move = matches!(m, M::Movups | M::Movaps | M::Movdqa | M::Movdqu | M::Movapd | M::Movupd | M::Lddqu | M::Movsd | M::Movss);
+        let is_move = matches!(
+            m,
+            M::Movups | M::Movaps | M::Movdqa | M::Movdqu | M::Movapd | M::Movupd | M::Lddqu | M::Movsd | M::Movss
+        );
         let scalar_d = matches!(m, M::Movsd | M::Addsd | M::Subsd | M::Mulsd | M::Divsd);
         let scalar_s = matches!(m, M::Movss | M::Addss | M::Subss | M::Mulss | M::Divss);
         // destination memory: store
@@ -3950,7 +4419,13 @@ impl<'a> L<'a> {
             self.c.local_set(d);
             return Ok(());
         }
-        let src_x = if let Some(l) = self.src_ov { Some(l) } else if src_is_reg && i.op_register(1).is_xmm() { Some(self.xmm_loc(i.op_register(1).number())) } else { None };
+        let src_x = if let Some(l) = self.src_ov {
+            Some(l)
+        } else if src_is_reg && i.op_register(1).is_xmm() {
+            Some(self.xmm_loc(i.op_register(1).number()))
+        } else {
+            None
+        };
         if is_move {
             if scalar_d || scalar_s {
                 if !src_is_reg {
@@ -3993,7 +4468,11 @@ impl<'a> L<'a> {
                 }
                 None => {
                     let off = self.mem_addr(i)?;
-                    if double_src { self.c.f64_load(off) } else { self.c.f32_load(off) }
+                    if double_src {
+                        self.c.f64_load(off)
+                    } else {
+                        self.c.f32_load(off)
+                    }
                 }
             }
             match m {
@@ -4007,7 +4486,11 @@ impl<'a> L<'a> {
         }
         if m == M::Cvtsi2ss {
             // decision 0169: the exact lowering (round to nearest even, MXCSR in the default state); the window version is mx_cvtsi2ss
-            let sz = if i.op_kind(1) == OpKind::Register { i.op_register(1).size() } else { i.memory_size().size() };
+            let sz = if i.op_kind(1) == OpKind::Register {
+                i.op_register(1).size()
+            } else {
+                i.memory_size().size()
+            };
             self.c.local_get(d);
             self.get_op(i, 1, sz)?;
             if sz == 8 {
@@ -4020,7 +4503,11 @@ impl<'a> L<'a> {
             return Ok(());
         }
         if m == M::Cvtsi2sd {
-            let sz = if i.op_kind(1) == OpKind::Register { i.op_register(1).size() } else { i.memory_size().size() };
+            let sz = if i.op_kind(1) == OpKind::Register {
+                i.op_register(1).size()
+            } else {
+                i.memory_size().size()
+            };
             self.c.local_get(d);
             self.get_op(i, 1, sz)?;
             if sz == 8 {
@@ -4255,10 +4742,24 @@ impl<'a> L<'a> {
         use Mnemonic as M;
         let m = i.mnemonic();
         match m {
-            M::Addps | M::Subps | M::Mulps | M::Divps | M::Addpd | M::Subpd | M::Mulpd | M::Divpd | M::Sqrtps | M::Maxpd | M::Minpd | M::Maxps | M::Minps => {
+            M::Addps
+            | M::Subps
+            | M::Mulps
+            | M::Divps
+            | M::Addpd
+            | M::Subpd
+            | M::Mulpd
+            | M::Divpd
+            | M::Sqrtps
+            | M::Maxpd
+            | M::Minpd
+            | M::Maxps
+            | M::Minps => {
                 return Some(self.mx_packed(i));
             }
-            M::Haddps | M::Haddpd | M::Addsubps | M::Addsubpd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
+            M::Haddps | M::Haddpd | M::Addsubps | M::Addsubpd
+                if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() =>
+            {
                 return Some(self.mx_sse3_fp(i));
             }
             M::Roundss | M::Roundsd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
@@ -4276,17 +4777,19 @@ impl<'a> L<'a> {
             M::Cvtdq2ps => return Some(self.mx_cvtdq2ps(i)),
             // decision 0252: the reciprocal / reciprocal square root approximations are a table of the hardware (the C path's fle_lg_rsqrt_f32 / fle_lg_rsqrtps / fle_i2_rcpps have it): always the C path's function,
             // which raises no MXCSR flag; ROUNDPS / ROUNDPD (the packed forms of mx_round): the C path's function, which may set PE
-            M::Rsqrtps | M::Rsqrtss | M::Rcpps | M::Roundps | M::Roundpd if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() => {
+            M::Rsqrtps | M::Rsqrtss | M::Rcpps | M::Roundps | M::Roundpd
+                if i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm() =>
+            {
                 return Some(self.mx_c_only(i));
             }
             _ => {}
         }
         // (kind of the C function, operand is double, guard needed, window kind)
         enum W {
-            Arith,    // add sub mul div: both lane-0 operands in the arithmetic window
-            Sqrt,     // positive window of the source
-            Ord,      // both lane-0 operands ordinary (zero or normal)
-            CvtFrom,  // one lane-0 source with a window [lo, hi] (+ zero)
+            Arith,   // add sub mul div: both lane-0 operands in the arithmetic window
+            Sqrt,    // positive window of the source
+            Ord,     // both lane-0 operands ordinary (zero or normal)
+            CvtFrom, // one lane-0 source with a window [lo, hi] (+ zero)
         }
         let (kind, dbl, guard, w): (i32, bool, bool, W) = match m {
             M::Addss => (0, false, true, W::Arith),
@@ -4335,7 +4838,11 @@ impl<'a> L<'a> {
         if matches!(w, W::Arith) {
             let is_div = matches!(m, M::Divss | M::Divsd);
             let is_mul = matches!(m, M::Mulss | M::Mulsd);
-            let rc_wrap = self.mx_rcl != NONE && matches!(m, M::Addss | M::Addsd | M::Subss | M::Subsd | M::Mulss | M::Mulsd | M::Divss | M::Divsd);
+            let rc_wrap = self.mx_rcl != NONE
+                && matches!(
+                    m,
+                    M::Addss | M::Addsd | M::Subss | M::Subsd | M::Mulss | M::Mulsd | M::Divss | M::Divsd
+                );
             let ty = if dbl { Ty::I64 } else { Ty::I32 };
             let bd = self.tmp(ty);
             let rb = self.tmp(ty);
@@ -4825,7 +5332,11 @@ impl<'a> L<'a> {
 
     /// i32 on the stack: every lane of the v128 locals `a` and `b` is ordinary (zero, normal or infinite: no NaN, no denormal)
     fn mx_pk_ord(&mut self, a: u32, b: u32, dbl: bool) {
-        let h = if dbl { crate::rcgen::MX_PK_ORD_F64 } else { crate::rcgen::MX_PK_ORD_F32 };
+        let h = if dbl {
+            crate::rcgen::MX_PK_ORD_F64
+        } else {
+            crate::rcgen::MX_PK_ORD_F32
+        };
         self.c.local_get(a);
         self.c.local_get(b);
         self.c.call(crate::rcgen::mx_helper(h));
@@ -4960,7 +5471,11 @@ impl<'a> L<'a> {
         self.c.local_set(sv);
         let dbl = matches!(m, M::Haddpd | M::Addsubpd);
         let refresh = self.mx_rcl != NONE;
-        let chk_h = if dbl { crate::rcgen::MX_PK_ADD_OK_F64 } else { crate::rcgen::MX_PK_ADD_OK_F32 };
+        let chk_h = if dbl {
+            crate::rcgen::MX_PK_ADD_OK_F64
+        } else {
+            crate::rcgen::MX_PK_ADD_OK_F32
+        };
         let rv = self.tmp(Ty::V128);
         self.stats.mx_checked_ops += 1;
         match m {
@@ -5025,9 +5540,11 @@ impl<'a> L<'a> {
                 self.c.local_get(sv);
                 self.c.simd(if dbl { 0xf0 } else { 0xe4 });
                 if dbl {
-                    self.c.simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31]);
+                    self.c
+                        .simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31]);
                 } else {
-                    self.c.simd_shuffle([0, 1, 2, 3, 20, 21, 22, 23, 8, 9, 10, 11, 28, 29, 30, 31]);
+                    self.c
+                        .simd_shuffle([0, 1, 2, 3, 20, 21, 22, 23, 8, 9, 10, 11, 28, 29, 30, 31]);
                 }
                 self.c.local_set(rv);
                 self.c.local_get(d);
@@ -5090,9 +5607,11 @@ impl<'a> L<'a> {
                 self.c.local_get(sv);
                 self.c.simd(if dbl { 0xf0 } else { 0xe4 });
                 if dbl {
-                    self.c.simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31]);
+                    self.c
+                        .simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31]);
                 } else {
-                    self.c.simd_shuffle([0, 1, 2, 3, 20, 21, 22, 23, 8, 9, 10, 11, 28, 29, 30, 31]);
+                    self.c
+                        .simd_shuffle([0, 1, 2, 3, 20, 21, 22, 23, 8, 9, 10, 11, 28, 29, 30, 31]);
                 }
                 self.c.local_set(d);
             }
@@ -5101,7 +5620,11 @@ impl<'a> L<'a> {
     }
 
     fn emit_cmp_body(&mut self, dbl: bool, scalar: bool, pred: i32, d: u32, sv: u32) {
-        let (eq, ne, lt, le) = if dbl { (0x47, 0x48, 0x49, 0x4b) } else { (0x41, 0x42, 0x43, 0x45) };
+        let (eq, ne, lt, le) = if dbl {
+            (0x47, 0x48, 0x49, 0x4b)
+        } else {
+            (0x41, 0x42, 0x43, 0x45)
+        };
         let unord = |s: &mut Self| {
             s.c.local_get(d);
             s.c.local_get(d);
@@ -5223,10 +5746,14 @@ impl<'a> L<'a> {
         let pred = imm & 7;
         let d = self.xmm_loc(i.op_register(0).number());
         let sv = self.tmp(Ty::V128);
-        self.src_vec(i, 1, match m {
-            M::Cmpps | M::Cmppd => 16,
-            _ => 4,
-        })?;
+        self.src_vec(
+            i,
+            1,
+            match m {
+                M::Cmpps | M::Cmppd => 16,
+                _ => 4,
+            },
+        )?;
         self.c.local_set(sv);
         let dbl = m == M::Cmppd;
         let kind = match m {
@@ -5316,7 +5843,22 @@ impl<'a> L<'a> {
         }
         self.c.else_();
         self.mx_put(1, |s| s.c.local_get(sv));
-        self.mx_call(if !trunc { 35 + 2 * single as i32 + wide as i32 } else if single { if wide { 24 } else { 23 } } else if wide { 22 } else { 21 }, 0);
+        self.mx_call(
+            if !trunc {
+                35 + 2 * single as i32 + wide as i32
+            } else if single {
+                if wide {
+                    24
+                } else {
+                    23
+                }
+            } else if wide {
+                22
+            } else {
+                21
+            },
+            0,
+        );
         self.mx_get_i64();
         if !wide {
             self.c.i32_wrap_i64();
@@ -5365,7 +5907,11 @@ impl<'a> L<'a> {
 
     /// CVTSI2SD xmm, r/m32 is exact; from 64 bits it is exact for |i| <= 2^53
     fn mx_cvtsi2sd(&mut self, i: &Instruction) -> Option<R<()>> {
-        let sz = if i.op_kind(1) == OpKind::Register { i.op_register(1).size() } else { i.memory_size().size() };
+        let sz = if i.op_kind(1) == OpKind::Register {
+            i.op_register(1).size()
+        } else {
+            i.memory_size().size()
+        };
         if sz != 8 {
             return None;
         }
@@ -5406,7 +5952,11 @@ impl<'a> L<'a> {
     /// CVTSI2SS xmm, r32/m32/r64/m64 (decision 0169). |v| <= 2^24 converts exactly (no rounding, no flag, whatever MXCSR says: the same range as the exact case of fle_mx_cvtsi2ss32/64 in
     /// runtime/fle_mxcsr_cvt.h); any other value goes to the C path's function (kinds 33 / 34 of fle_hyb_mx), which rounds and sets PE as the generated C does.
     fn mx_cvtsi2ss(&mut self, i: &Instruction) -> R<()> {
-        let sz = if i.op_kind(1) == OpKind::Register { i.op_register(1).size() } else { i.memory_size().size() };
+        let sz = if i.op_kind(1) == OpKind::Register {
+            i.op_register(1).size()
+        } else {
+            i.memory_size().size()
+        };
         let is64 = sz == 8;
         let d = self.xmm_loc(i.op_register(0).number());
         let v = self.tmp(if is64 { Ty::I64 } else { Ty::I32 });
@@ -5490,7 +6040,11 @@ impl<'a> L<'a> {
         self.c.if_();
         self.frames.push(Frame::If);
         self.mx_bypass = true;
-        let r = if matches!(m, M::Cvttpd2dq | M::Cvtpd2dq) { self.sse_ext(i) } else { self.sse_or_ext(i) };
+        let r = if matches!(m, M::Cvttpd2dq | M::Cvtpd2dq) {
+            self.sse_ext(i)
+        } else {
+            self.sse_or_ext(i)
+        };
         self.mx_bypass = false;
         r?;
         self.c.else_();
@@ -5518,7 +6072,10 @@ impl<'a> L<'a> {
         use Mnemonic as M;
         let m = i.mnemonic();
         if i.op_kind(0) == OpKind::Memory {
-            if matches!(m, M::Pextrb | M::Pextrw | M::Pextrd | M::Pextrq) && i.op_kind(1) == OpKind::Register && i.op_register(1).is_xmm() {
+            if matches!(m, M::Pextrb | M::Pextrw | M::Pextrd | M::Pextrq)
+                && i.op_kind(1) == OpKind::Register
+                && i.op_register(1).is_xmm()
+            {
                 let x = self.xmm_loc(i.op_register(1).number());
                 let off = self.mem_addr(i)?;
                 let imm = i.immediate8();
@@ -5543,13 +6100,17 @@ impl<'a> L<'a> {
                 }
                 return Ok(());
             }
-            if !matches!(m, M::Movlps | M::Movlpd | M::Movhps | M::Movhpd) || i.op_kind(1) != OpKind::Register || !i.op_register(1).is_xmm() {
+            if !matches!(m, M::Movlps | M::Movlpd | M::Movhps | M::Movhpd)
+                || i.op_kind(1) != OpKind::Register
+                || !i.op_register(1).is_xmm()
+            {
                 return Err(format!("{m:?} store form"));
             }
             let x = self.xmm_loc(i.op_register(1).number());
             let off = self.mem_addr(i)?;
             self.c.local_get(x);
-            self.c.simd_lane(0x1d, if matches!(m, M::Movhps | M::Movhpd) { 1 } else { 0 });
+            self.c
+                .simd_lane(0x1d, if matches!(m, M::Movhps | M::Movhpd) { 1 } else { 0 });
             self.c.i64_store(off);
             return Ok(());
         }
@@ -5619,7 +6180,8 @@ impl<'a> L<'a> {
                 self.c.local_get(d);
                 let off = self.mem_addr(i)?;
                 self.c.i64_load(off);
-                self.c.simd_lane(0x1e, if matches!(m, M::Movhps | M::Movhpd) { 1 } else { 0 });
+                self.c
+                    .simd_lane(0x1e, if matches!(m, M::Movhps | M::Movhpd) { 1 } else { 0 });
                 self.c.local_set(d);
             }
             M::Movlhps | M::Movhlps => {
@@ -5629,13 +6191,23 @@ impl<'a> L<'a> {
                 self.c.local_get(d);
                 self.src_vec(i, 1, 16)?;
                 if m == M::Movlhps {
-                    self.c.simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
+                    self.c
+                        .simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
                 } else {
-                    self.c.simd_shuffle([24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15]);
+                    self.c
+                        .simd_shuffle([24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15]);
                 }
                 self.c.local_set(d);
             }
-            M::Unpcklps | M::Unpckhps | M::Unpcklpd | M::Unpckhpd | M::Punpckldq | M::Punpcklwd | M::Punpckhdq | M::Punpckhwd | M::Punpckhbw => {
+            M::Unpcklps
+            | M::Unpckhps
+            | M::Unpcklpd
+            | M::Unpckhpd
+            | M::Punpckldq
+            | M::Punpcklwd
+            | M::Punpckhdq
+            | M::Punpckhwd
+            | M::Punpckhbw => {
                 self.c.local_get(d);
                 self.src_vec(i, 1, 16)?;
                 let sh = match m {
@@ -5653,7 +6225,12 @@ impl<'a> L<'a> {
             M::Shufps => {
                 self.c.local_get(d);
                 self.src_vec(i, 1, 16)?;
-                let sh = cat([l32(false, imm & 3), l32(false, (imm >> 2) & 3), l32(true, (imm >> 4) & 3), l32(true, (imm >> 6) & 3)]);
+                let sh = cat([
+                    l32(false, imm & 3),
+                    l32(false, (imm >> 2) & 3),
+                    l32(true, (imm >> 4) & 3),
+                    l32(true, (imm >> 6) & 3),
+                ]);
                 self.c.simd_shuffle(sh);
                 self.c.local_set(d);
             }
@@ -5709,7 +6286,24 @@ impl<'a> L<'a> {
                 self.c.local_get(t);
                 self.c.local_get(t);
                 let o: u8 = if m == M::Movsldup { 0 } else { 4 };
-                self.c.simd_shuffle([o, o + 1, o + 2, o + 3, o, o + 1, o + 2, o + 3, o + 8, o + 9, o + 10, o + 11, o + 8, o + 9, o + 10, o + 11]);
+                self.c.simd_shuffle([
+                    o,
+                    o + 1,
+                    o + 2,
+                    o + 3,
+                    o,
+                    o + 1,
+                    o + 2,
+                    o + 3,
+                    o + 8,
+                    o + 9,
+                    o + 10,
+                    o + 11,
+                    o + 8,
+                    o + 9,
+                    o + 10,
+                    o + 11,
+                ]);
                 self.c.local_set(d);
             }
             M::Movddup => {
@@ -5821,8 +6415,31 @@ impl<'a> L<'a> {
                 self.c.local_set(d);
             }
             // decision 0227 (packed integer forms; every one is a lane-wise integer function, so the wasm SIMD instruction of the same definition gives the same bits)
-            M::Paddusb | M::Paddusw | M::Psubusb | M::Psubusw | M::Paddsb | M::Paddsw | M::Psubsb | M::Psubsw | M::Pmullw | M::Pmaddwd | M::Pmulld
-            | M::Pavgb | M::Pavgw | M::Pminub | M::Pmaxub | M::Pminsw | M::Pmaxsw | M::Pminsb | M::Pmaxsb | M::Pminuw | M::Pmaxuw | M::Pminsd | M::Pmaxsd | M::Pminud | M::Pmaxud => {
+            M::Paddusb
+            | M::Paddusw
+            | M::Psubusb
+            | M::Psubusw
+            | M::Paddsb
+            | M::Paddsw
+            | M::Psubsb
+            | M::Psubsw
+            | M::Pmullw
+            | M::Pmaddwd
+            | M::Pmulld
+            | M::Pavgb
+            | M::Pavgw
+            | M::Pminub
+            | M::Pmaxub
+            | M::Pminsw
+            | M::Pmaxsw
+            | M::Pminsb
+            | M::Pmaxsb
+            | M::Pminuw
+            | M::Pmaxuw
+            | M::Pminsd
+            | M::Pmaxsd
+            | M::Pminud
+            | M::Pmaxud => {
                 self.c.local_get(d);
                 self.src_vec(i, 1, 16)?;
                 self.c.simd(match m {
@@ -5866,7 +6483,8 @@ impl<'a> L<'a> {
                 self.c.local_get(d);
                 self.c.local_get(s);
                 self.c.simd(hi);
-                self.c.simd_shuffle([2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]);
+                self.c
+                    .simd_shuffle([2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]);
                 self.c.local_set(d);
             }
             M::Psadbw => {
@@ -5886,7 +6504,8 @@ impl<'a> L<'a> {
                 let t = self.tmp(Ty::V128);
                 self.c.local_set(t);
                 self.c.local_get(t);
-                self.c.v128_const([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+                self.c
+                    .v128_const([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
                 self.c.simd(0x4e);
                 self.c.local_get(t);
                 self.c.i32_const(32);
@@ -5976,10 +6595,12 @@ impl<'a> L<'a> {
                 self.c.local_set(p_hi);
                 self.c.local_get(p_lo);
                 self.c.local_get(p_hi);
-                self.c.simd_shuffle([0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]);
+                self.c
+                    .simd_shuffle([0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]);
                 self.c.local_get(p_lo);
                 self.c.local_get(p_hi);
-                self.c.simd_shuffle([2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]);
+                self.c
+                    .simd_shuffle([2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]);
                 self.c.simd(0x8f); // i16x8.add_sat_s
                 self.c.local_set(d);
             }
@@ -5999,11 +6620,22 @@ impl<'a> L<'a> {
                     self.c.i32_const(1);
                     self.c.simd(0xac); // i32x4.shr_s
                 }
-                self.c.simd_shuffle([0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]);
+                self.c
+                    .simd_shuffle([0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]);
                 self.c.local_set(d);
             }
-            M::Pmovzxbw | M::Pmovzxbd | M::Pmovzxbq | M::Pmovzxwd | M::Pmovzxwq | M::Pmovzxdq
-            | M::Pmovsxbw | M::Pmovsxbd | M::Pmovsxbq | M::Pmovsxwd | M::Pmovsxwq | M::Pmovsxdq => {
+            M::Pmovzxbw
+            | M::Pmovzxbd
+            | M::Pmovzxbq
+            | M::Pmovzxwd
+            | M::Pmovzxwq
+            | M::Pmovzxdq
+            | M::Pmovsxbw
+            | M::Pmovsxbd
+            | M::Pmovsxbq
+            | M::Pmovsxwd
+            | M::Pmovsxwq
+            | M::Pmovsxdq => {
                 let (w, steps): (u32, &[u32]) = match m {
                     M::Pmovzxbw => (8, &[0x89]),
                     M::Pmovsxbw => (8, &[0x87]),
@@ -6098,15 +6730,15 @@ impl<'a> L<'a> {
                     if n < 16 {
                         self.src_vec(i, 1, 16)?;
                         self.c.local_get(d);
-                        for k in 0..16usize {
-                            sh[k] = (n + k) as u8;
+                        for (k, lane) in sh.iter_mut().enumerate() {
+                            *lane = (n + k) as u8;
                         }
                     } else {
                         self.c.local_get(d);
                         self.c.v128_const([0; 16]);
-                        for k in 0..16usize {
+                        for (k, lane) in sh.iter_mut().enumerate() {
                             let q = n - 16 + k;
-                            sh[k] = if q < 16 { q as u8 } else { 16 };
+                            *lane = if q < 16 { q as u8 } else { 16 };
                         }
                     }
                     self.c.simd_shuffle(sh);
@@ -6211,7 +6843,11 @@ impl<'a> L<'a> {
                     self.c.simd_lane(if wide { 0x1d } else { 0x1b }, 0);
                 } else {
                     let off = self.mem_addr(i)?;
-                    if wide { self.c.i64_load(off) } else { self.c.i32_load(off) }
+                    if wide {
+                        self.c.i64_load(off)
+                    } else {
+                        self.c.i32_load(off)
+                    }
                 }
                 self.c.simd_lane(if wide { 0x1e } else { 0x1c }, 0);
                 self.c.local_set(d);
@@ -6246,11 +6882,13 @@ impl<'a> L<'a> {
                 self.c.simd(0x4e);
                 // the 64-bit lane masks to 32-bit lanes 0 and 1, lanes 2 and 3 are zero
                 self.c.v128_const([0; 16]);
-                self.c.simd_shuffle([0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 16, 17, 18, 19]);
+                self.c
+                    .simd_shuffle([0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 16, 17, 18, 19]);
                 let ok = self.tmp(Ty::V128);
                 self.c.local_set(ok);
                 // result = ok ? truncated : (lanes 0,1 = 0x80000000, lanes 2,3 = 0)
-                self.c.v128_const([0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
+                self.c
+                    .v128_const([0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
                 // stack: trunc, bad-const; bitselect(a=trunc, b=const, mask=ok) = (trunc & ok) | (const & ~ok)
                 let cst = self.tmp(Ty::V128);
                 self.c.local_set(cst);
@@ -6282,11 +6920,13 @@ impl<'a> L<'a> {
                 self.c.simd(0x4e);
                 // the 64-bit lane masks to 32-bit lanes 0 and 1, lanes 2 and 3 are zero
                 self.c.v128_const([0; 16]);
-                self.c.simd_shuffle([0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 16, 17, 18, 19]);
+                self.c
+                    .simd_shuffle([0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 16, 17, 18, 19]);
                 let ok = self.tmp(Ty::V128);
                 self.c.local_set(ok);
                 // result = ok ? truncated : (lanes 0,1 = 0x80000000, lanes 2,3 = 0)
-                self.c.v128_const([0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
+                self.c
+                    .v128_const([0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
                 // stack: trunc, bad-const; bitselect(a=trunc, b=const, mask=ok) = (trunc & ok) | (const & ~ok)
                 let cst = self.tmp(Ty::V128);
                 self.c.local_set(cst);
@@ -6369,9 +7009,13 @@ impl<'a> L<'a> {
                 }
                 let n = (i.immediate8() as usize).min(16);
                 let mut sh = [0u8; 16];
-                for k in 0..16usize {
-                    sh[k] = if m == M::Psrldq {
-                        if k + n < 16 { (k + n) as u8 } else { 16 }
+                for (k, lane) in sh.iter_mut().enumerate() {
+                    *lane = if m == M::Psrldq {
+                        if k + n < 16 {
+                            (k + n) as u8
+                        } else {
+                            16
+                        }
                     } else if k >= n {
                         (k - n) as u8
                     } else {
@@ -6481,7 +7125,10 @@ impl<'a> L<'a> {
         }
         let raw = if i.op_count() == 1 {
             1u8
-        } else if matches!(i.op_kind(1), OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64) {
+        } else if matches!(
+            i.op_kind(1),
+            OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+        ) {
             i.immediate(1) as u8
         } else {
             return Err("rcr variable count".into());
@@ -6750,7 +7397,11 @@ impl<'a> L<'a> {
                 let d = self.mm_loc(i.op_register(0).number());
                 match m {
                     M::Pxor | M::Por | M::Pand => {
-                        let op = match m { M::Pxor => 0x51, M::Por => 0x50, _ => 0x4e };
+                        let op = match m {
+                            M::Pxor => 0x51,
+                            M::Por => 0x50,
+                            _ => 0x4e,
+                        };
                         self.c.local_get(d);
                         self.mm_src(i, 1)?;
                         self.c.simd(op);
@@ -6759,7 +7410,8 @@ impl<'a> L<'a> {
                     M::Punpcklbw => {
                         self.c.local_get(d);
                         self.mm_src(i, 1)?;
-                        self.c.simd_shuffle([0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]);
+                        self.c
+                            .simd_shuffle([0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]);
                         self.c.local_set(d);
                     }
                     M::Pshufw => {
@@ -6778,13 +7430,36 @@ impl<'a> L<'a> {
                         self.c.simd_shuffle(sh);
                         self.c.local_set(d);
                     }
-                    M::Paddb | M::Paddw | M::Paddd | M::Paddsb | M::Paddsw | M::Paddusb | M::Paddusw
-                    | M::Psubb | M::Psubw | M::Psubd | M::Psubsb | M::Psubsw | M::Psubusb | M::Psubusw | M::Pmullw => {
+                    M::Paddb
+                    | M::Paddw
+                    | M::Paddd
+                    | M::Paddsb
+                    | M::Paddsw
+                    | M::Paddusb
+                    | M::Paddusw
+                    | M::Psubb
+                    | M::Psubw
+                    | M::Psubd
+                    | M::Psubsb
+                    | M::Psubsw
+                    | M::Psubusb
+                    | M::Psubusw
+                    | M::Pmullw => {
                         let op = match m {
-                            M::Paddb => 0x6e, M::Paddw => 0x8e, M::Paddd => 0xae,
-                            M::Paddsb => 0x6f, M::Paddsw => 0x8f, M::Paddusb => 0x70, M::Paddusw => 0x90,
-                            M::Psubb => 0x71, M::Psubw => 0x91, M::Psubd => 0xb1,
-                            M::Psubsb => 0x72, M::Psubsw => 0x92, M::Psubusb => 0x73, M::Psubusw => 0x93,
+                            M::Paddb => 0x6e,
+                            M::Paddw => 0x8e,
+                            M::Paddd => 0xae,
+                            M::Paddsb => 0x6f,
+                            M::Paddsw => 0x8f,
+                            M::Paddusb => 0x70,
+                            M::Paddusw => 0x90,
+                            M::Psubb => 0x71,
+                            M::Psubw => 0x91,
+                            M::Psubd => 0xb1,
+                            M::Psubsb => 0x72,
+                            M::Psubsw => 0x92,
+                            M::Psubusb => 0x73,
+                            M::Psubusw => 0x93,
                             _ => 0x95,
                         };
                         self.c.local_get(d);
@@ -6808,7 +7483,11 @@ impl<'a> L<'a> {
                         } else {
                             self.c.local_get(d);
                             self.c.i32_const(cnt);
-                            self.c.simd(match m { M::Psllw => 0x8b, M::Psrlw => 0x8d, _ => 0x8c });
+                            self.c.simd(match m {
+                                M::Psllw => 0x8b,
+                                M::Psrlw => 0x8d,
+                                _ => 0x8c,
+                            });
                         }
                         self.c.local_set(d);
                     }
@@ -6819,13 +7498,15 @@ impl<'a> L<'a> {
                         self.c.i32_const(16);
                         self.c.simd(0xad);
                         self.c.v128_const([0; 16]);
-                        self.c.simd_shuffle([0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23]);
+                        self.c
+                            .simd_shuffle([0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23]);
                         self.c.local_set(d);
                     }
                     M::Packuswb | M::Packsswb => {
                         self.c.local_get(d);
                         self.mm_src(i, 1)?;
-                        self.c.simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
+                        self.c
+                            .simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
                         self.c.v128_const([0; 16]);
                         self.c.simd(if m == M::Packuswb { 0x66 } else { 0x65 });
                         self.c.local_set(d);
@@ -7054,7 +7735,11 @@ impl<'a> L<'a> {
                 self.c.local_set(lo);
                 self.c.local_get(rax);
                 self.c.local_get(src);
-                self.c.call(if m == Mnemonic::Mul { self.cx.mulhu } else { self.cx.mulhs });
+                self.c.call(if m == Mnemonic::Mul {
+                    self.cx.mulhu
+                } else {
+                    self.cx.mulhs
+                });
                 self.c.local_set(rdx);
                 self.c.local_get(lo);
                 self.c.local_set(rax);
@@ -7217,7 +7902,11 @@ impl<'a> L<'a> {
         for (k, &va) in insns.iter().enumerate() {
             let i = self.f.insn(va);
             // the terminator instruction is handled by the caller
-            let is_term = k + 1 == n && matches!(self.f.blocks[b].term, Term::Jcc { .. } | Term::Jcz { .. } | Term::Ret | Term::Switch { .. } | Term::Trap)
+            let is_term = k + 1 == n
+                && matches!(
+                    self.f.blocks[b].term,
+                    Term::Jcc { .. } | Term::Jcz { .. } | Term::Ret | Term::Switch { .. } | Term::Trap
+                )
                 || (k + 1 == n && i.mnemonic() == Mnemonic::Jmp);
             if is_term {
                 break;
@@ -7461,7 +8150,8 @@ impl<'a> L<'a> {
                     self.c.unreachable();
                     return Ok(());
                 }
-                let regular = slot && cases.len() >= 3 && cases.iter().enumerate().all(|(k, c)| c.0 == c0 + 8 * k as u64);
+                let regular =
+                    slot && cases.len() >= 3 && cases.iter().enumerate().all(|(k, c)| c.0 == c0 + 8 * k as u64);
                 self.stats.switches += 1;
                 if regular {
                     self.stats.switch_br_table += 1;
@@ -7614,7 +8304,11 @@ impl<'a> L<'a> {
     }
 
     fn do_tree(&mut self, x: usize) -> R<()> {
-        let mut ys: Vec<usize> = self.cfg.children[x].iter().copied().filter(|&y| self.cfg.is_merge[y]).collect();
+        let mut ys: Vec<usize> = self.cfg.children[x]
+            .iter()
+            .copied()
+            .filter(|&y| self.cfg.is_merge[y])
+            .collect();
         ys.sort_by(|a, b| self.cfg.num[*b].cmp(&self.cfg.num[*a]));
         if self.cfg.is_header[x] {
             self.c.loop_();
@@ -7664,7 +8358,10 @@ const CPUID_LEAF1_EDX: u32 = (1 << 0) | (1 << 8) | (1 << 15) | (1 << 23) | (1 <<
 enum Cnd {
     Cc(ConditionCode),
     /// `jrcxz` (wide) / `jecxz`: the branch is made when (r|e)cx is zero; neg: the negation
-    Z { wide: bool, neg: bool },
+    Z {
+        wide: bool,
+        neg: bool,
+    },
 }
 
 impl Cnd {
@@ -7746,15 +8443,34 @@ fn cmov_cc(m: Mnemonic) -> Option<ConditionCode> {
 }
 
 /// Lowers one function. The body has the parameters of `sig` (rsp, then the registers of `sig.inr`).
-pub fn lower(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &HashSet<u64>, stats: &mut LowerStats) -> R<Body> {
+pub fn lower(
+    f: &Fun,
+    cfg: &Cfg,
+    fl: &FlagInfo,
+    sig: Sig,
+    cx: &Ctx<'_>,
+    skip: &HashSet<u64>,
+    stats: &mut LowerStats,
+) -> R<Body> {
     let r = lower_fn(f, cfg, fl, sig, cx, skip, stats);
-    crate::wasm::TLS_LOCAL.with(|c| c.set(u32::MAX));   // decision 0234 (mt3): the cached `__tls_base` local belongs to the function just lowered
+    crate::wasm::TLS_LOCAL.with(|c| c.set(u32::MAX)); // decision 0234 (mt3): the cached `__tls_base` local belongs to the function just lowered
     r
 }
 
-fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &HashSet<u64>, stats: &mut LowerStats) -> R<Body> {
+fn lower_fn(
+    f: &Fun,
+    cfg: &Cfg,
+    fl: &FlagInfo,
+    sig: Sig,
+    cx: &Ctx<'_>,
+    skip: &HashSet<u64>,
+    stats: &mut LowerStats,
+) -> R<Body> {
     let params = sig.params();
-    let leaf_mmx_ok = !f.blocks.iter().any(|b| matches!(b.term, Term::Tail(_) | Term::TailImport(_) | Term::TailIndirect))
+    let leaf_mmx_ok = !f
+        .blocks
+        .iter()
+        .any(|b| matches!(b.term, Term::Tail(_) | Term::TailImport(_) | Term::TailIndirect))
         && !f.nodes.values().any(|n| {
             matches!(
                 n,
@@ -7786,7 +8502,11 @@ fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &Ha
         } else {
             let reachable: Vec<bool> = cfg.num.iter().map(|&n| n != usize::MAX).collect();
             let (slots, _) = crate::locshare::assign(f, &cfg.preds, &reachable, fl, |id| {
-                if matches!(fl.defs[id as usize].kind, Kind::BitTest | Kind::FlagMask) { Ty::I32 } else { ty_of(fl.defs[id as usize].w as usize) }
+                if matches!(fl.defs[id as usize].kind, Kind::BitTest | Kind::FlagMask) {
+                    Ty::I32
+                } else {
+                    ty_of(fl.defs[id as usize].w as usize)
+                }
             });
             if crate::locshare::LOCSHARE_VERIFY.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Err(e) = crate::locshare::verify(f, &cfg.preds, fl, &slots) {
@@ -7800,7 +8520,11 @@ fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &Ha
         mat_loc: [NONE; 6],
         pending_rsp: 0,
         cur_va: 0,
-        xp: if cx.hybrid_x != 0 { cx.xplans.get(&f.entry) } else { None },
+        xp: if cx.hybrid_x != 0 {
+            cx.xplans.get(&f.entry)
+        } else {
+            None
+        },
         xsite: None,
         mx_guard: NONE,
         mx_rcl: NONE,
@@ -7838,7 +8562,11 @@ fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &Ha
     if let Some(xp) = l.xp {
         l.xreload(xp.entry);
     }
-    if l.mx_fid() && f.nodes.values().any(|n| matches!(n, crate::ir::Node::Insn(i) if mx_guarded(i.mnemonic()))) {
+    if l.mx_fid()
+        && f.nodes
+            .values()
+            .any(|n| matches!(n, crate::ir::Node::Insn(i) if mx_guarded(i.mnemonic())))
+    {
         l.mx_guard = l.new_local(Ty::I32);
         l.mx_rcl = l.new_local(Ty::I32);
         l.mx_guard_refresh();
@@ -7881,5 +8609,8 @@ fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &Ha
             _ => runs.push((1, t)),
         }
     }
-    Ok(Body { locals: runs, code: l.c })
+    Ok(Body {
+        locals: runs,
+        code: l.c,
+    })
 }

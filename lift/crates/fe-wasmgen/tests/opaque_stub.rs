@@ -6,7 +6,6 @@
 #![cfg(target_arch = "x86_64")]
 
 use fe_wasmgen::{compile, Config};
-use std::arch::x86_64::*;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
@@ -142,22 +141,59 @@ fn a_caller_of_a_function_without_a_flag_recipe_is_lowered_and_calls_it_as_a_stu
         ..Config::default()
     };
     let comp = compile(&pe(&funcs), &[0x401000, 0x401000 + t_at as u64], &[], &conf).expect("compile");
-    assert!(comp.fidx.contains_key(&0x401000), "A is lowered although its callee T has no flow graph: {:?}", comp.report.rows.iter().find(|r| r.va == 0x401000).map(|r| r.status.clone()));
-    let tstatus = comp.report.rows.iter().find(|r| r.va == 0x401000 + t_at as u64).map(|r| r.status.clone()).unwrap_or_default();
+    assert!(
+        comp.fidx.contains_key(&0x401000),
+        "A is lowered although its callee T has no flow graph: {:?}",
+        comp.report
+            .rows
+            .iter()
+            .find(|r| r.va == 0x401000)
+            .map(|r| r.status.clone())
+    );
+    let tstatus = comp
+        .report
+        .rows
+        .iter()
+        .find(|r| r.va == 0x401000 + t_at as u64)
+        .map(|r| r.status.clone())
+        .unwrap_or_default();
     assert!(!tstatus.is_empty(), "T is in the report");
     let dir = std::env::temp_dir().join(format!("fe-wasmgen-opq-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let w = dir.join("t.wasm");
     std::fs::write(&w, &comp.wasm).unwrap();
     if have("wasm-validate") {
-        let o = Command::new("wasm-validate").arg("--enable-all").arg(&w).output().unwrap();
-        assert!(o.status.success(), "wasm-validate: {}", String::from_utf8_lossy(&o.stderr));
+        let o = Command::new("wasm-validate")
+            .arg("--enable-all")
+            .arg(&w)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "wasm-validate: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
     }
     let mut s = 0x9e3779b97f4a7c15u64;
-    let mut ins: Vec<(u32, u32)> = vec![(0xffff_ffff, 1), (0xffff_fffe, 1), (1, 1), (0x8000_0000, 2), (0x8000_0001, 2), (0, 5), (0x1234_5678, 4), (0xffff_ffff, 0xffff_ffff), (0xffff_ffff, 33), (0x7fff_ffff, 32 + 7)];
+    let mut ins: Vec<(u32, u32)> = vec![
+        (0xffff_ffff, 1),
+        (0xffff_fffe, 1),
+        (1, 1),
+        (0x8000_0000, 2),
+        (0x8000_0001, 2),
+        (0, 5),
+        (0x1234_5678, 4),
+        (0xffff_ffff, 0xffff_ffff),
+        (0xffff_ffff, 33),
+        (0x7fff_ffff, 32 + 7),
+    ];
     for _ in 0..2000 {
         let v = rng(&mut s) as u32;
-        let c = if rng(&mut s) % 2 == 0 { rng(&mut s) as u32 } else { (rng(&mut s) % 31) as u32 + 1 };
+        let c = if rng(&mut s).is_multiple_of(2) {
+            rng(&mut s) as u32
+        } else {
+            (rng(&mut s) % 31) as u32 + 1
+        };
         ins.push((v, c));
     }
     let mut flat: Vec<u8> = Vec::new();
@@ -170,8 +206,19 @@ fn a_caller_of_a_function_without_a_flag_recipe_is_lowered_and_calls_it_as_a_stu
     let js = dir.join("run.cjs");
     std::fs::write(&js, JS).unwrap();
     let outp = dir.join("out.bin");
-    let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).arg(format!("{:x}", 0x401000 + t_at)).output().unwrap();
-    assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>());
+    let o = Command::new("node")
+        .arg(&js)
+        .arg(&w)
+        .arg(&inp)
+        .arg(&outp)
+        .arg(format!("{:x}", 0x401000 + t_at))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node: {}",
+        String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>()
+    );
     let got = std::fs::read(&outp).unwrap();
     let mut bad = Vec::new();
     for (k, (v, c)) in ins.iter().enumerate() {
@@ -183,5 +230,11 @@ fn a_caller_of_a_function_without_a_flag_recipe_is_lowered_and_calls_it_as_a_stu
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(bad.is_empty(), "{} of {} differ; first: {:?}", bad.len(), ins.len(), bad.first());
+    assert!(
+        bad.is_empty(),
+        "{} of {} differ; first: {:?}",
+        bad.len(),
+        ins.len(),
+        bad.first()
+    );
 }

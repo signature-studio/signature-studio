@@ -72,13 +72,18 @@ pub fn parse_hook_points(text: &str, pe: &Pe<'_>) -> Result<Vec<HookPoint>, Stri
         let sec = pe
             .sections
             .iter()
-            .find(|s| rva >= s.virtual_address && rva < s.virtual_address.saturating_add(s.virtual_size.max(s.size_of_raw_data)))
+            .find(|s| {
+                rva >= s.virtual_address
+                    && rva < s.virtual_address.saturating_add(s.virtual_size.max(s.size_of_raw_data))
+            })
             .ok_or_else(|| format!("hook {va:#x}: not in any section"))?;
         let ch = sec.characteristics;
         if (ch & (SCN_EXECUTE | SCN_READ | SCN_WRITE)) != (SCN_EXECUTE | SCN_READ) {
             return Err(format!("hook {va:#x}: section characteristics {ch:#x} not RX"));
         }
-        let code = pe.slice_at_rva(rva, HOOK_LEN).map_err(|e| format!("hook {va:#x}: {e}"))?;
+        let code = pe
+            .slice_at_rva(rva, HOOK_LEN)
+            .map_err(|e| format!("hook {va:#x}: {e}"))?;
         if code[0] == 0xe9 {
             return Err(format!("hook {va:#x} already starts with 0xe9"));
         }
@@ -86,7 +91,11 @@ pub fn parse_hook_points(text: &str, pe: &Pe<'_>) -> Result<Vec<HookPoint>, Stri
         for (k, &b) in code.iter().take(HOOK_LEN).enumerate() {
             orig5 |= (b as u64) << (8 * k);
         }
-        out.push(HookPoint { va, orig5, prot: PAGE_EXECUTE_READ });
+        out.push(HookPoint {
+            va,
+            orig5,
+            prot: PAGE_EXECUTE_READ,
+        });
     }
     for w in out.windows(2) {
         if w[1].va - w[0].va < HOOK_LEN as u64 {
@@ -131,7 +140,10 @@ pub fn parse_site_overrides(text: &str, image_base: u64) -> Result<Vec<SiteOverr
         }
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() != 5 || f[1] != "store32" {
-            return Err(format!("override line {}: expected `ADDR store32 REG[+/-DISP] EXPECT NEW`", n + 1));
+            return Err(format!(
+                "override line {}: expected `ADDR store32 REG[+/-DISP] EXPECT NEW`",
+                n + 1
+            ));
         }
         let va = parse_addr(f[0], image_base).map_err(|e| format!("override line {}: {e}", n + 1))?;
         let (rname, disp) = match f[2].find(['+', '-']) {
@@ -142,10 +154,21 @@ pub fn parse_site_overrides(text: &str, image_base: u64) -> Result<Vec<SiteOverr
                 (&f[2][..k], if f[2].as_bytes()[k] == b'-' { -d } else { d })
             }
         };
-        let reg = REGS.iter().position(|&r| r == rname).ok_or_else(|| format!("override line {}: unknown reg {rname:?}", n + 1))?;
-        let expect = u32::try_from(parse_hex(f[3]).map_err(|e| format!("override line {}: {e}", n + 1))?).map_err(|_| "expect > u32")?;
-        let new = u32::try_from(parse_hex(f[4]).map_err(|e| format!("override line {}: {e}", n + 1))?).map_err(|_| "new > u32")?;
-        out.push(SiteOverride { va, reg, disp, expect, new });
+        let reg = REGS
+            .iter()
+            .position(|&r| r == rname)
+            .ok_or_else(|| format!("override line {}: unknown reg {rname:?}", n + 1))?;
+        let expect = u32::try_from(parse_hex(f[3]).map_err(|e| format!("override line {}: {e}", n + 1))?)
+            .map_err(|_| "expect > u32")?;
+        let new = u32::try_from(parse_hex(f[4]).map_err(|e| format!("override line {}: {e}", n + 1))?)
+            .map_err(|_| "new > u32")?;
+        out.push(SiteOverride {
+            va,
+            reg,
+            disp,
+            expect,
+            new,
+        });
     }
     Ok(out)
 }

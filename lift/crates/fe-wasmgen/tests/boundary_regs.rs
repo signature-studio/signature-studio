@@ -102,14 +102,23 @@ const G: [u8; 8] = [0x48, 0x39, 0xd1, 0x75, 0x01, 0xc3, 0x0f, 0x0b];
 ///   test edi,edi; jne M; call G; M: je L; mov eax,1; jmp D; L: mov eax,2; D:
 ///   movaps xmm6,[rsp+0x20]; movaps xmm7,[rsp+0x30]; add rsp,0x40; pop rdi; pop rsi; pop rbx; ret
 fn code_f(g: usize) -> Vec<u8> {
-    let mut c: Vec<u8> = vec![0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40, 0x0f, 0x29, 0x74, 0x24, 0x20, 0x0f, 0x29, 0x7c, 0x24, 0x30];
-    c.extend_from_slice(&[0x48, 0x89, 0xcb, 0x48, 0x89, 0xd6, 0x66, 0x48, 0x0f, 0x6e, 0xf3, 0x66, 0x48, 0x0f, 0x6e, 0xfe, 0x48, 0x8d, 0x3c, 0x33]);
+    let mut c: Vec<u8> = vec![
+        0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40, 0x0f, 0x29, 0x74, 0x24, 0x20, 0x0f, 0x29, 0x7c, 0x24, 0x30,
+    ];
+    c.extend_from_slice(&[
+        0x48, 0x89, 0xcb, 0x48, 0x89, 0xd6, 0x66, 0x48, 0x0f, 0x6e, 0xf3, 0x66, 0x48, 0x0f, 0x6e, 0xfe, 0x48, 0x8d,
+        0x3c, 0x33,
+    ]);
     c.extend_from_slice(&[0x85, 0xff, 0x75, 0x05, 0xe8]);
     let n = c.len();
     c.extend_from_slice(&rel(n + 4, g));
     // M: je L (L is after mov eax,1 (5 bytes) and jmp D (2 bytes))
-    c.extend_from_slice(&[0x74, 0x07, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x05, 0xb8, 0x02, 0x00, 0x00, 0x00]);
-    c.extend_from_slice(&[0x0f, 0x28, 0x74, 0x24, 0x20, 0x0f, 0x28, 0x7c, 0x24, 0x30, 0x48, 0x83, 0xc4, 0x40, 0x5f, 0x5e, 0x5b, 0xc3]);
+    c.extend_from_slice(&[
+        0x74, 0x07, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x05, 0xb8, 0x02, 0x00, 0x00, 0x00,
+    ]);
+    c.extend_from_slice(&[
+        0x0f, 0x28, 0x74, 0x24, 0x20, 0x0f, 0x28, 0x7c, 0x24, 0x30, 0x48, 0x83, 0xc4, 0x40, 0x5f, 0x5e, 0x5b, 0xc3,
+    ]);
     c
 }
 
@@ -165,19 +174,41 @@ fn run_node(wasm: &[u8], cases: &str, g: u64, mode: &str, tag: &str) -> Vec<Ret>
     std::fs::write(dir.join("t.wasm"), wasm).unwrap();
     std::fs::write(dir.join("cases.json"), cases).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.json")).arg(format!("{g:x}")).arg(mode).output().unwrap();
-    assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr).chars().take(600).collect::<String>());
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.json"))
+        .arg(format!("{g:x}"))
+        .arg(mode)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node: {}",
+        String::from_utf8_lossy(&o.stderr).chars().take(600).collect::<String>()
+    );
     let txt = std::fs::read_to_string(dir.join("out.json")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     // the JSON is [{"regs":[..],"x":[..],"fl":[..],"gcalls":n},..]
-    let nums = |s: &str| -> Vec<u64> { s.split(',').filter(|v| !v.is_empty()).map(|v| v.trim_matches('"').parse().unwrap()).collect() };
+    let nums = |s: &str| -> Vec<u64> {
+        s.split(',')
+            .filter(|v| !v.is_empty())
+            .map(|v| v.trim_matches('"').parse().unwrap())
+            .collect()
+    };
     let mut v = Vec::new();
     for item in txt.split("{\"regs\":[").skip(1) {
         let (regs, rest) = item.split_once("],\"x\":[").unwrap();
         let (x, rest) = rest.split_once("],\"fl\":[").unwrap();
         let (fl, rest) = rest.split_once("],\"gcalls\":").unwrap();
         let g = rest.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap();
-        v.push(Ret { regs: nums(regs), x: nums(x), fl: nums(fl).iter().map(|&b| b as u8).collect(), gcalls: g });
+        v.push(Ret {
+            regs: nums(regs),
+            x: nums(x),
+            fl: nums(fl).iter().map(|&b| b as u8).collect(),
+            gcalls: g,
+        });
     }
     v
 }
@@ -185,7 +216,16 @@ fn run_node(wasm: &[u8], cases: &str, g: u64, mode: &str, tag: &str) -> Vec<Ret>
 const ENTRY_RSP: u64 = 0x80000;
 
 fn cases(fn_va: u64, args: &[(u64, u64)]) -> String {
-    let cs: [(usize, u64); 8] = [(3, 0x1111_1111_1111_1111), (5, 0x2222_2222_2222_2222), (6, 0x3333_3333_3333_3333), (7, 0x4444_4444_4444_4444), (12, 0x5555_5555_5555_5555), (13, 0x6666_6666_6666_6666), (14, 0x7777_7777_7777_7777), (15, 0x8888_8888_8888_8888)];
+    let cs: [(usize, u64); 8] = [
+        (3, 0x1111_1111_1111_1111),
+        (5, 0x2222_2222_2222_2222),
+        (6, 0x3333_3333_3333_3333),
+        (7, 0x4444_4444_4444_4444),
+        (12, 0x5555_5555_5555_5555),
+        (13, 0x6666_6666_6666_6666),
+        (14, 0x7777_7777_7777_7777),
+        (15, 0x8888_8888_8888_8888),
+    ];
     let mut items: Vec<String> = Vec::new();
     for &(a, b) in args {
         let mut regs: Vec<String> = cs.iter().map(|(r, v)| format!("\"{r}\":\"{v}\"")).collect();
@@ -198,7 +238,16 @@ fn cases(fn_va: u64, args: &[(u64, u64)]) -> String {
 }
 
 fn check_boundary(r: &Ret, what: &str) {
-    for (reg, v) in [(3usize, 0x1111_1111_1111_1111u64), (5, 0x2222_2222_2222_2222), (6, 0x3333_3333_3333_3333), (7, 0x4444_4444_4444_4444), (12, 0x5555_5555_5555_5555), (13, 0x6666_6666_6666_6666), (14, 0x7777_7777_7777_7777), (15, 0x8888_8888_8888_8888)] {
+    for (reg, v) in [
+        (3usize, 0x1111_1111_1111_1111u64),
+        (5, 0x2222_2222_2222_2222),
+        (6, 0x3333_3333_3333_3333),
+        (7, 0x4444_4444_4444_4444),
+        (12, 0x5555_5555_5555_5555),
+        (13, 0x6666_6666_6666_6666),
+        (14, 0x7777_7777_7777_7777),
+        (15, 0x8888_8888_8888_8888),
+    ] {
         assert_eq!(r.regs[reg], v, "{what}: callee-saved R[{reg}] after the return");
     }
     assert_eq!(r.regs[4], ENTRY_RSP, "{what}: R[4] after the return");
@@ -207,8 +256,16 @@ fn check_boundary(r: &Ret, what: &str) {
         let hi = 0xbbbb_0000_0000_0000u64 | i;
         // the sentinels are 0xaaaa0000_000<i> written as BigInt('0xaaaa0000' + hex4(i)) = 0xaaaa0000_0000_000i
         let _ = (lo, hi);
-        assert_eq!(r.x[2 * i as usize], u64::from_str_radix(&format!("aaaa0000{:04x}", i), 16).unwrap(), "{what}: X[{i}] low half after the return");
-        assert_eq!(r.x[2 * i as usize + 1], u64::from_str_radix(&format!("bbbb0000{:04x}", i), 16).unwrap(), "{what}: X[{i}] high half after the return");
+        assert_eq!(
+            r.x[2 * i as usize],
+            u64::from_str_radix(&format!("aaaa0000{:04x}", i), 16).unwrap(),
+            "{what}: X[{i}] low half after the return"
+        );
+        assert_eq!(
+            r.x[2 * i as usize + 1],
+            u64::from_str_radix(&format!("bbbb0000{:04x}", i), 16).unwrap(),
+            "{what}: X[{i}] high half after the return"
+        );
     }
 }
 
@@ -223,30 +280,63 @@ fn the_registers_the_stack_pointer_and_xmm6_to_15_come_back_and_the_je_reads_the
     let args: [(u64, u64); 5] = [(0, 0), (0x8000_0000, 0x8000_0000), (7, 7), (1, 2), (5, 0x1_0000_0000)];
     // F takes `je` into the path eax = 2 exactly when (rcx + rdx) low half is 0 (G is called then and needs rcx = rdx)
     let want = |a: u64, b: u64| if (a.wrapping_add(b) as u32) == 0 { 2u64 } else { 1 };
-    let ok_args: Vec<(u64, u64)> = args.iter().copied().filter(|&(a, b)| (a.wrapping_add(b) as u32) != 0 || a == b).collect();
+    let ok_args: Vec<(u64, u64)> = args
+        .iter()
+        .copied()
+        .filter(|&(a, b)| (a.wrapping_add(b) as u32) != 0 || a == b)
+        .collect();
     let (f_va, g_va) = (0x401000 + f_at as u64, 0x401000 + g_at as u64);
     // (1) F direct, G on the C path, truthful and lying FL
     for mode in ["truth", "lie"] {
-        let comp = compile(&pe(&[(0, &f), (g_at as u32, &G)]), &[f_va, g_va], &[], &conf(&[f_va])).unwrap_or_else(|e| panic!("compile: {e}"));
-        assert!(comp.fidx.contains_key(&f_va), "F is not lowered: {:?}", comp.report.rows.iter().find(|r| r.va == f_va).map(|r| r.status.clone()));
-        assert!(comp.report.rows.iter().any(|r| r.va == g_va && r.status.contains("not selected")), "G stays on the C path");
+        let comp = compile(&pe(&[(0, &f), (g_at as u32, &G)]), &[f_va, g_va], &[], &conf(&[f_va]))
+            .unwrap_or_else(|e| panic!("compile: {e}"));
+        assert!(
+            comp.fidx.contains_key(&f_va),
+            "F is not lowered: {:?}",
+            comp.report.rows.iter().find(|r| r.va == f_va).map(|r| r.status.clone())
+        );
+        assert!(
+            comp.report
+                .rows
+                .iter()
+                .any(|r| r.va == g_va && r.status.contains("not selected")),
+            "G stays on the C path"
+        );
         let out = run_node(&comp.wasm, &cases(f_va, &ok_args), g_va, mode, &format!("c{mode}"));
         for (k, &(a, b)) in ok_args.iter().enumerate() {
             let r = &out[k];
             assert_eq!(r.regs[0] as u32, want(a, b) as u32, "{mode}: rax for ({a:#x}, {b:#x})");
             check_boundary(r, &format!("C-path G, FL {mode}, ({a:#x}, {b:#x})"));
-            assert_eq!(r.gcalls, (want(a, b) == 2) as u64, "{mode}: G is called exactly when the test path is skipped");
+            assert_eq!(
+                r.gcalls,
+                (want(a, b) == 2) as u64,
+                "{mode}: G is called exactly when the test path is skipped"
+            );
         }
     }
     // (2) F and G both direct: FL is exactly as it was before
-    let comp = compile(&pe(&[(0, &f), (g_at as u32, &G)]), &[f_va, g_va], &[], &conf(&[f_va, g_va])).unwrap();
+    let comp = compile(
+        &pe(&[(0, &f), (g_at as u32, &G)]),
+        &[f_va, g_va],
+        &[],
+        &conf(&[f_va, g_va]),
+    )
+    .unwrap();
     assert!(comp.fidx.contains_key(&f_va) && comp.fidx.contains_key(&g_va));
     let out = run_node(&comp.wasm, &cases(f_va, &ok_args), g_va, "none", "dd");
     for (k, &(a, b)) in ok_args.iter().enumerate() {
         let r = &out[k];
-        assert_eq!(r.regs[0] as u32, want(a, b) as u32, "direct G: rax for ({a:#x}, {b:#x})");
+        assert_eq!(
+            r.regs[0] as u32,
+            want(a, b) as u32,
+            "direct G: rax for ({a:#x}, {b:#x})"
+        );
         check_boundary(r, &format!("direct G, ({a:#x}, {b:#x})"));
-        assert_eq!(r.fl, vec![0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47], "direct F and G do not write FL");
+        assert_eq!(
+            r.fl,
+            vec![0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47],
+            "direct F and G do not write FL"
+        );
     }
 }
 
@@ -261,5 +351,9 @@ fn the_wrapper_of_a_direct_function_leaves_the_flags_of_the_c_path_as_they_were(
     let comp = compile(&pe(&[(0, &G)]), &[g_va], &[], &conf(&[g_va])).unwrap();
     assert!(comp.fidx.contains_key(&g_va));
     let out = run_node(&comp.wasm, &cases(g_va, &[(9, 9)]), g_va, "none", "wrap");
-    assert_eq!(out[0].fl, vec![0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47], "the wrapper writes no flag byte: ZF after `f_<G>` is the one before it");
+    assert_eq!(
+        out[0].fl,
+        vec![0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47],
+        "the wrapper writes no flag byte: ZF after `f_<G>` is the one before it"
+    );
 }

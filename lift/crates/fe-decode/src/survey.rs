@@ -37,15 +37,27 @@ pub fn report(pe: &Pe<'_>, a: &Analysis) -> Result<(Vec<String>, Summary), Strin
             };
             for &(_, tg) in &t.cases {
                 let inside = match function {
-                    Some(f) => pe.va_to_rva(tg).ok().and_then(|r| fm.function_at(r)).is_some_and(|(p, _)| p == f),
+                    Some(f) => pe
+                        .va_to_rva(tg)
+                        .ok()
+                        .and_then(|r| fm.function_at(r))
+                        .is_some_and(|(p, _)| p == f),
                     None => true,
                 };
-                let within = a.insns.range(..tg).next_back().is_some_and(|(&p, i)| p + i.len() as u64 > tg);
+                let within = a
+                    .insns
+                    .range(..tg)
+                    .next_back()
+                    .is_some_and(|(&p, i)| p + i.len() as u64 > tg);
                 if !inside || !a.insns.contains_key(&tg) || within {
                     s.misrecognized += 1;
                 }
             }
-            lines.push(format!("site {va:#x} rva {rva:#x} resolved {} cases {}", t.kind_key(), t.cases.len()));
+            lines.push(format!(
+                "site {va:#x} rva {rva:#x} resolved {} cases {}",
+                t.kind_key(),
+                t.cases.len()
+            ));
             continue;
         }
         if *r != Resolved::Unresolved {

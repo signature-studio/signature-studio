@@ -127,16 +127,33 @@ fn set_pdata(b: &mut [u8], entries: &[(u32, u32, u32)]) {
 }
 
 fn r(begin: u32, end: u32, unwind: u32) -> RuntimeFunction {
-    RuntimeFunction { begin_rva: begin, end_rva: end, unwind_rva: unwind }
+    RuntimeFunction {
+        begin_rva: begin,
+        end_rva: end,
+        unwind_rva: unwind,
+    }
 }
 
 #[test]
 fn runtime_functions_are_read_in_file_order() {
-    let img = build(3, |b| set_pdata(b, &[(0x1200, 0x1240, 0x2000), (0x1000, 0x1010, 0x2010), (0x1100, 0x1180, 0x2000)]));
+    let img = build(3, |b| {
+        set_pdata(
+            b,
+            &[
+                (0x1200, 0x1240, 0x2000),
+                (0x1000, 0x1010, 0x2010),
+                (0x1100, 0x1180, 0x2000),
+            ],
+        )
+    });
     let pe = Pe::parse(&img).unwrap();
     assert_eq!(
         pe.runtime_functions().unwrap(),
-        vec![r(0x1200, 0x1240, 0x2000), r(0x1000, 0x1010, 0x2010), r(0x1100, 0x1180, 0x2000)]
+        vec![
+            r(0x1200, 0x1240, 0x2000),
+            r(0x1000, 0x1010, 0x2010),
+            r(0x1100, 0x1180, 0x2000)
+        ]
     );
 }
 
@@ -152,7 +169,9 @@ fn no_exception_directory_is_empty() {
 
 #[test]
 fn directory_size_must_be_a_multiple_of_12() {
-    let mut img = build(2, |b| set_pdata(b, &[(0x1000, 0x1010, 0x2000), (0x1100, 0x1180, 0x2000)]));
+    let mut img = build(2, |b| {
+        set_pdata(b, &[(0x1000, 0x1010, 0x2000), (0x1100, 0x1180, 0x2000)])
+    });
     w32(&mut img, LFANEW + 24 + 116 + 8 * 3, 25);
     let pe = Pe::parse(&img).unwrap();
     assert!(matches!(pe.runtime_functions(), Err(PeError::Malformed(_))));
@@ -243,7 +262,10 @@ fn chained_entries_are_not_function_starts() {
     assert_eq!(t[2].primary, r(0x1100, 0x1180, 0x2000));
     assert_eq!(t[0].primary, t[0].function);
     assert_eq!(pe.function_starts().unwrap(), vec![0x1000, 0x1100]);
-    assert_eq!(pe.function_start_vas().unwrap(), vec![IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1100]);
+    assert_eq!(
+        pe.function_start_vas().unwrap(),
+        vec![IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1100]
+    );
 }
 
 #[test]
@@ -261,7 +283,10 @@ fn multi_level_chain_resolves_to_the_primary() {
 fn chain_cycle_is_a_limit_error_not_a_hang() {
     let img = build(1, |b| set_pdata(b, &[(0x1400, 0x1420, 0x20c0)]));
     let pe = Pe::parse(&img).unwrap();
-    assert_eq!(pe.function_table(), Err(PeError::LimitExceeded("unwind info chain length")));
+    assert_eq!(
+        pe.function_table(),
+        Err(PeError::LimitExceeded("unwind info chain length"))
+    );
 }
 
 #[test]
@@ -269,7 +294,12 @@ fn function_starts_are_sorted_and_deduplicated() {
     let img = build(4, |b| {
         set_pdata(
             b,
-            &[(0x1300, 0x1310, 0x2000), (0x1000, 0x1010, 0x2000), (0x1300, 0x1310, 0x2000), (0x1100, 0x1110, 0x2000)],
+            &[
+                (0x1300, 0x1310, 0x2000),
+                (0x1000, 0x1010, 0x2000),
+                (0x1300, 0x1310, 0x2000),
+                (0x1100, 0x1110, 0x2000),
+            ],
         )
     });
     let pe = Pe::parse(&img).unwrap();
@@ -279,16 +309,32 @@ fn function_starts_are_sorted_and_deduplicated() {
 #[test]
 fn function_entry_is_chained_only_with_a_parent() {
     let f = r(0x10, 0x20, 0x30);
-    let e = FunctionEntry { function: f, parent: None, primary: f };
+    let e = FunctionEntry {
+        function: f,
+        parent: None,
+        primary: f,
+    };
     assert!(!e.is_chained());
-    let e = FunctionEntry { function: f, parent: Some(r(1, 2, 3)), primary: r(1, 2, 3) };
+    let e = FunctionEntry {
+        function: f,
+        parent: Some(r(1, 2, 3)),
+        primary: r(1, 2, 3),
+    };
     assert!(e.is_chained());
 }
 
 #[test]
 fn truncated_images_do_not_panic() {
     let img = build(4, |b| {
-        set_pdata(b, &[(0x1000, 0x1010, 0x2010), (0x1100, 0x1180, 0x2000), (0x1500, 0x1520, 0x2040), (0x1600, 0x1620, 0x2060)])
+        set_pdata(
+            b,
+            &[
+                (0x1000, 0x1010, 0x2010),
+                (0x1100, 0x1180, 0x2000),
+                (0x1500, 0x1520, 0x2040),
+                (0x1600, 0x1620, 0x2060),
+            ],
+        )
     });
     for len in [0usize, 0x100, 0x3ff, 0x400, 0x500, 0x600, 0x610, 0x7ff] {
         if let Ok(pe) = Pe::parse(&img[..len]) {
@@ -330,7 +376,9 @@ fn real_dll_runtime_functions() {
     assert_eq!(*rfs.last().unwrap(), r(0xf768a0, 0xf768ae, 0x11dfb18));
     // all inside .text (RVA 0x1000, size 0xfa34b0), strictly ascending, no overlap, none empty
     let text_end = 0x1000 + 0xfa34b0;
-    assert!(rfs.iter().all(|e| e.begin_rva >= 0x1000 && e.end_rva <= text_end && e.begin_rva < e.end_rva));
+    assert!(rfs
+        .iter()
+        .all(|e| e.begin_rva >= 0x1000 && e.end_rva <= text_end && e.begin_rva < e.end_rva));
     assert!(rfs.windows(2).all(|w| w[0].begin_rva < w[1].begin_rva));
     assert!(rfs.windows(2).all(|w| w[0].end_rva <= w[1].begin_rva));
     let uw: std::collections::BTreeSet<u32> = rfs.iter().map(|e| e.unwind_rva).collect();
@@ -349,7 +397,10 @@ fn real_dll_unwind_flags_and_no_chains() {
         assert_eq!(u.version, 1);
         *by_flags.entry(u.flags).or_insert(0usize) += 1;
     }
-    assert_eq!(by_flags.into_iter().collect::<Vec<_>>(), vec![(0u8, 46_979usize), (2, 8_021), (3, 2_816)]);
+    assert_eq!(
+        by_flags.into_iter().collect::<Vec<_>>(),
+        vec![(0u8, 46_979usize), (2, 8_021), (3, 2_816)]
+    );
     assert!(t.iter().all(|e| !e.is_chained() && e.primary == e.function));
 }
 

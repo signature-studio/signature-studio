@@ -106,15 +106,41 @@ fn build() -> Vec<u8> {
     let call = |from: u32, to: u32| cat(&[&[0xe8], &rel(from + 5, to)]);
     let lea_rip = |at: u32, to: u32| cat(&[&[0x48, 0x8d, 0x05], &rel(at + 7, to)]);
     let code: Vec<(u32, Vec<u8>)> = vec![
-        (0x1000, cat(&[&call(0x1000, 0x1020), &call(0x1005, 0x1040), &call(0x100a, 0x1050), &call(0x100f, 0x1090), &call(0x1014, 0x1200), &[0xc3]])),
-        (0x1020, cat(&[&[0x48, 0x8b, 0x05], &rel(0x1027, 0x1380), &[0x31, 0xc9, 0xff, 0xd0, 0xc3]])),
+        (
+            0x1000,
+            cat(&[
+                &call(0x1000, 0x1020),
+                &call(0x1005, 0x1040),
+                &call(0x100a, 0x1050),
+                &call(0x100f, 0x1090),
+                &call(0x1014, 0x1200),
+                &[0xc3],
+            ]),
+        ),
+        (
+            0x1020,
+            cat(&[
+                &[0x48, 0x8b, 0x05],
+                &rel(0x1027, 0x1380),
+                &[0x31, 0xc9, 0xff, 0xd0, 0xc3],
+            ]),
+        ),
         (0x1040, vec![0xff, 0x51, 0x08, 0xc3]),
-        (0x1050, cat(&[&lea_rip(0x1050, 0x1080), &[0x90, 0x90, 0xff, 0xd0, 0xc3]])),
+        (
+            0x1050,
+            cat(&[&lea_rip(0x1050, 0x1080), &[0x90, 0x90, 0xff, 0xd0, 0xc3]]),
+        ),
         (0x1070, vec![0xeb, 0xe6, 0xc3]),
         (0x1080, vec![0xc3]),
-        (0x1090, cat(&[&lea_rip(0x1090, 0x1080), &call(0x1097, 0x1040), &[0xff, 0xd0, 0xc3]])),
+        (
+            0x1090,
+            cat(&[&lea_rip(0x1090, 0x1080), &call(0x1097, 0x1040), &[0xff, 0xd0, 0xc3]]),
+        ),
         (0x1130, vec![0xc3]),
-        (0x1200, cat(&[&lea_rip(0x1200, 0x1300), &[0x48, 0x83, 0xc0, 0x10, 0xff, 0xd0, 0xc3]])),
+        (
+            0x1200,
+            cat(&[&lea_rip(0x1200, 0x1300), &[0x48, 0x83, 0xc0, 0x10, 0xff, 0xd0, 0xc3]]),
+        ),
         (0x1310, vec![0xc3]),
     ];
     for (rva, bytes) in &code {
@@ -138,11 +164,23 @@ fn synthetic_cases_have_exact_outcomes() {
     let by_va: BTreeMap<u64, &dataflow::Record> = log.iter().map(|r| (r.va, r)).collect();
 
     // Constant arithmetic after a lea: only the dataflow resolver sees the add.
-    assert_eq!(resolved_at(&a, IB + 0x120b), Resolved::Code { target: IB + 0x1310, how: How::RegConst });
+    assert_eq!(
+        resolved_at(&a, IB + 0x120b),
+        Resolved::Code {
+            target: IB + 0x1310,
+            how: How::RegConst
+        }
+    );
     assert_eq!(by_va[&(IB + 0x120b)].verdict.class, Class::Arith);
 
     // File-content read through a rip slot, then an indirect call through the register.
-    assert_eq!(resolved_at(&a, IB + 0x1029), Resolved::Code { target: IB + 0x1130, how: How::RegTable });
+    assert_eq!(
+        resolved_at(&a, IB + 0x1029),
+        Resolved::Code {
+            target: IB + 0x1130,
+            how: How::RegTable
+        }
+    );
     assert_eq!(by_va[&(IB + 0x1029)].verdict.class, Class::Mem);
 
     // Direct call target: a leader, so no register value is trusted here.
@@ -159,7 +197,11 @@ fn synthetic_cases_have_exact_outcomes() {
 
     let total: usize = a.resolved.len();
     assert_eq!(total, 5, "indirect transfers in the synthetic image");
-    let code = a.resolved.values().filter(|r| matches!(r, Resolved::Code { .. })).count();
+    let code = a
+        .resolved
+        .values()
+        .filter(|r| matches!(r, Resolved::Code { .. }))
+        .count();
     assert_eq!(code, 2);
 }
 
@@ -170,7 +212,10 @@ fn leaders_include_branch_targets_and_fallthrough() {
     let text = Text::from_pe(&pe).unwrap();
     let l = leaders(&text);
     assert!(l.contains(&(IB + 0x1058)), "target of jmp at 0x1070");
-    assert!(l.contains(&(IB + 0x1040)), "target of call at 0x1005 (direct call target)");
+    assert!(
+        l.contains(&(IB + 0x1040)),
+        "target of call at 0x1005 (direct call target)"
+    );
     assert!(!l.contains(&(IB + 0x1057)));
 }
 
@@ -181,7 +226,11 @@ fn stores_to_slots_before_branch_are_not_trusted() {
     let mut img = build();
     let t = |rva: u32| TEXT_RAW + (rva - TEXT_RVA) as usize;
     // 0x1020: mov rax,[rip+0x1380] (7) ; mov [rdx],rcx (48 89 0a, 3) ; xor ecx,ecx ; call rax
-    let bytes = cat(&[&[0x48, 0x8b, 0x05], &rel(0x1027, 0x1380), &[0x48, 0x89, 0x0a, 0x31, 0xc9, 0xff, 0xd0, 0xc3]]);
+    let bytes = cat(&[
+        &[0x48, 0x8b, 0x05],
+        &rel(0x1027, 0x1380),
+        &[0x48, 0x89, 0x0a, 0x31, 0xc9, 0xff, 0xd0, 0xc3],
+    ]);
     img[t(0x1020)..t(0x1020) + bytes.len()].copy_from_slice(&bytes);
     let pe = Pe::parse(&img).unwrap();
     let _ = take_log();
@@ -199,7 +248,9 @@ fn stores_to_slots_before_branch_are_not_trusted() {
 fn real_dll_breakdown() {
     let path = std::env::var("FLENGINE_DLL")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll"));
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll")
+        });
     let Ok(data) = std::fs::read(&path) else {
         eprintln!("skip: {} not found", path.display());
         return;
@@ -218,14 +269,25 @@ fn real_dll_breakdown() {
             Resolved::Import { .. } => "import".into(),
             Resolved::Unresolved => "unresolved".into(),
         };
-        *dec.entry(format!("{} {k} [{}]", if r.is_call { "call" } else { "jmp" }, r.verdict.why)).or_insert(0) += 1;
+        *dec.entry(format!(
+            "{} {k} [{}]",
+            if r.is_call { "call" } else { "jmp" },
+            r.verdict.why
+        ))
+        .or_insert(0) += 1;
     }
     eprintln!("dataflow decisions {}", log.len());
     for (k, v) in &dec {
         eprintln!("  {v:>7}  {k}");
     }
 
-    let iat: HashSet<u64> = pe.imports().unwrap().iter().flat_map(|i| i.entries.iter()).map(|e| e.iat_va).collect();
+    let iat: HashSet<u64> = pe
+        .imports()
+        .unwrap()
+        .iter()
+        .flat_map(|i| i.entries.iter())
+        .map(|e| e.iat_va)
+        .collect();
     let mut info = InstructionInfoFactory::new();
     let mut cls: BTreeMap<String, usize> = BTreeMap::new();
     let mut root_detail: BTreeMap<String, usize> = BTreeMap::new();
@@ -236,11 +298,24 @@ fn real_dll_breakdown() {
         }
         total += 1;
         let i = &a.insns[&va];
-        let kind = if i.flow_control() == FlowControl::IndirectCall { "call" } else { "jmp" };
-        let c = if i.op_kind(0) == OpKind::Memory && i.is_ip_rel_memory_operand() {
-            if iat.contains(&i.ip_rel_memory_address()) { "c:iat" } else { "c:rip_slot" }.to_string()
+        let kind = if i.flow_control() == FlowControl::IndirectCall {
+            "call"
         } else {
-            let base = if i.op_kind(0) == OpKind::Register { i.op_register(0) } else { i.memory_base() };
+            "jmp"
+        };
+        let c = if i.op_kind(0) == OpKind::Memory && i.is_ip_rel_memory_operand() {
+            if iat.contains(&i.ip_rel_memory_address()) {
+                "c:iat"
+            } else {
+                "c:rip_slot"
+            }
+            .to_string()
+        } else {
+            let base = if i.op_kind(0) == OpKind::Register {
+                i.op_register(0)
+            } else {
+                i.memory_base()
+            };
             let body = block_body(&a.insns, &lead, va);
             let rt = root(&body, base, &mut info, 0);
             *root_detail.entry(format!("{rt:?}")).or_insert(0) += 1;
@@ -256,7 +331,10 @@ fn real_dll_breakdown() {
     for (k, v) in &root_detail {
         eprintln!("  {v:>7}  {k}");
     }
-    assert_eq!(total, a.resolved.values().filter(|r| **r == Resolved::Unresolved).count());
+    assert_eq!(
+        total,
+        a.resolved.values().filter(|r| **r == Resolved::Unresolved).count()
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,7 +348,10 @@ enum Root {
 }
 
 fn writes(a: OpAccess) -> bool {
-    matches!(a, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+    matches!(
+        a,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
 }
 
 /// Root of the register's definition inside `body`, following `mov reg,reg` and
@@ -282,8 +363,17 @@ fn root(body: &[&Instruction], r: Register, info: &mut InstructionInfoFactory, d
     let mut reg = r.full_register();
     let mut end = body.len();
     loop {
-        let Some(k) = body[..end].iter().rposition(|d| info.info(d).used_registers().iter().any(|u| writes(u.access()) && u.register().full_register() == reg)) else {
-            return if matches!(reg, Register::RCX | Register::RDX | Register::R8 | Register::R9) { Root::Arg } else { Root::Other("entry_non_arg".into()) };
+        let Some(k) = body[..end].iter().rposition(|d| {
+            info.info(d)
+                .used_registers()
+                .iter()
+                .any(|u| writes(u.access()) && u.register().full_register() == reg)
+        }) else {
+            return if matches!(reg, Register::RCX | Register::RDX | Register::R8 | Register::R9) {
+                Root::Arg
+            } else {
+                Root::Other("entry_non_arg".into())
+            };
         };
         let d = body[k];
         if matches!(d.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
@@ -292,7 +382,9 @@ fn root(body: &[&Instruction], r: Register, info: &mut InstructionInfoFactory, d
         let dst_reg = d.op_count() > 0 && d.op_kind(0) == OpKind::Register;
         return match d.mnemonic() {
             Mnemonic::Lea if d.is_ip_rel_memory_operand() => Root::Const,
-            Mnemonic::Mov if dst_reg && matches!(d.op_kind(1), OpKind::Immediate32to64 | OpKind::Immediate64) => Root::Const,
+            Mnemonic::Mov if dst_reg && matches!(d.op_kind(1), OpKind::Immediate32to64 | OpKind::Immediate64) => {
+                Root::Const
+            }
             Mnemonic::Mov if dst_reg && d.op_kind(1) == OpKind::Register => {
                 reg = d.op_register(1).full_register();
                 end = k;

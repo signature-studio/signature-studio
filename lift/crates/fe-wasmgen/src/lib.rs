@@ -277,7 +277,12 @@ const VOLATILE: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (0xf << 8);
 
 /// decision 0252: the signature of a function without a flow graph that a compiled caller calls as a stub (see `abi_helper`): it takes its arguments in rcx, rdx, r8, r9 (and rax), returns the volatile registers and preserves the others
 fn nocfg_sig() -> Sig {
-    Sig { inr: ARG_REGS | (1 << RAX), ins: ARG_REGS | (1 << RAX), out: VOLATILE, rsp: 0 }
+    Sig {
+        inr: ARG_REGS | (1 << RAX),
+        ins: ARG_REGS | (1 << RAX),
+        out: VOLATILE,
+        rsp: 0,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,16 +303,30 @@ fn solve(
 ) -> Solution {
     // functions that never return (every path ends in a trap or in a call that does not return): an error handler. What they read of the
     // registers beyond their arguments (a context capture reads all of them) is not a value that matters, and nothing after the call runs.
-    let mut noreturn: HashSet<u64> = closed.iter().copied().filter(|k| !funs[k].fun.blocks.iter().any(|b| matches!(b.term, ir::Term::Ret | ir::Term::TailImport(_) | ir::Term::TailIndirect | ir::Term::Unsup(_)))).collect();
+    let mut noreturn: HashSet<u64> = closed
+        .iter()
+        .copied()
+        .filter(|k| {
+            !funs[k].fun.blocks.iter().any(|b| {
+                matches!(
+                    b.term,
+                    ir::Term::Ret | ir::Term::TailImport(_) | ir::Term::TailIndirect | ir::Term::Unsup(_)
+                )
+            })
+        })
+        .collect();
     for &p in prune_entries {
         noreturn.insert(p);
     }
     loop {
         let snapshot = noreturn.clone();
-        noreturn.retain(|k| prune_entries.contains(k) || funs[k].fun.blocks.iter().all(|b| match b.term {
-            ir::Term::Tail(g) => snapshot.contains(&g),
-            _ => true,
-        }));
+        noreturn.retain(|k| {
+            prune_entries.contains(k)
+                || funs[k].fun.blocks.iter().all(|b| match b.term {
+                    ir::Term::Tail(g) => snapshot.contains(&g),
+                    _ => true,
+                })
+        });
         if noreturn.len() == snapshot.len() {
             break;
         }
@@ -315,7 +334,14 @@ fn solve(
     // preserved registers: greatest fixpoint
     let mut pres: HashMap<u64, u16> = closed.iter().map(|&k| (k, ALL_REGS)).collect();
     for &k in nocfg {
-        pres.insert(k, if prune_entries.contains(&k) { ALL_REGS } else { ALL_REGS & !VOLATILE });
+        pres.insert(
+            k,
+            if prune_entries.contains(&k) {
+                ALL_REGS
+            } else {
+                ALL_REGS & !VOLATILE
+            },
+        );
     }
     // decision 0261: where RSP is after a function returns, relative to its entry value (`pres::PresResult::delta`): Some(0) for the ordinary function, Some(k) for a shared epilogue that is entered by a jmp
     // from the frame of another function (its callers and the functions that jump to it account for k), None: not a constant. Starts at Some(0) for every function and is recomputed until nothing changes (a function that jumps to a shared epilogue whose k is not known yet looks unbalanced in the first rounds).
@@ -327,7 +353,22 @@ fn solve(
         let mut dupdates: Vec<(u64, Option<i64>)> = Vec::new();
         for &k in closed {
             let f = &funs[&k];
-            let r = pres::analyze_with_setjmp(&f.fun, f.cfg.as_ref().unwrap(), fx, &|g| if noreturn.contains(&g) { Some(ALL_REGS) } else { pres.get(&g).copied() }, &|_| 0, &|g| rdelta.get(&g).copied().unwrap_or(Some(0)), setjmp_landings, None);
+            let r = pres::analyze_with_setjmp(
+                &f.fun,
+                f.cfg.as_ref().unwrap(),
+                fx,
+                &|g| {
+                    if noreturn.contains(&g) {
+                        Some(ALL_REGS)
+                    } else {
+                        pres.get(&g).copied()
+                    }
+                },
+                &|_| 0,
+                &|g| rdelta.get(&g).copied().unwrap_or(Some(0)),
+                setjmp_landings,
+                None,
+            );
             let np = r.pres & pres[&k];
             if np != pres[&k] {
                 updates.push((k, np));
@@ -350,7 +391,22 @@ fn solve(
     let mut unbalanced: Vec<u64> = Vec::new();
     for &k in closed {
         let f = &funs[&k];
-        let r = pres::analyze_with_setjmp(&f.fun, f.cfg.as_ref().unwrap(), fx, &|g| if noreturn.contains(&g) { Some(ALL_REGS) } else { pres.get(&g).copied() }, &|_| 0, &|g| rdelta.get(&g).copied().unwrap_or(Some(0)), setjmp_landings, None);
+        let r = pres::analyze_with_setjmp(
+            &f.fun,
+            f.cfg.as_ref().unwrap(),
+            fx,
+            &|g| {
+                if noreturn.contains(&g) {
+                    Some(ALL_REGS)
+                } else {
+                    pres.get(&g).copied()
+                }
+            },
+            &|_| 0,
+            &|g| rdelta.get(&g).copied().unwrap_or(Some(0)),
+            setjmp_landings,
+            None,
+        );
         // the RSP offset must be a constant that all exits agree on (and, once the fixpoint has settled, the same as the one the callers use)
         if r.delta.is_none() || r.delta != rdelta[&k] {
             unbalanced.push(k);
@@ -371,15 +427,31 @@ fn solve(
     }
     let mut skip: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut elided: HashMap<u64, u16> = HashMap::new();
-    let mut sigs: HashMap<u64, Sig> = closed.iter().map(|&k| (k, Sig { rsp: rdelta[&k].unwrap_or(0), ..Sig::default() })).collect();
+    let mut sigs: HashMap<u64, Sig> = closed
+        .iter()
+        .map(|&k| {
+            (
+                k,
+                Sig {
+                    rsp: rdelta[&k].unwrap_or(0),
+                    ..Sig::default()
+                },
+            )
+        })
+        .collect();
     for &k in nocfg {
         sigs.insert(k, nocfg_sig());
     }
     let ext: u16 = 1 << RAX;
-    let exported = |k: u64| conf.export.as_ref().map_or(false, |s| s.is_empty() || s.contains(&k)) || conf.hybrid_r.is_some();
+    let exported =
+        |k: u64| conf.export.as_ref().is_some_and(|s| s.is_empty() || s.contains(&k)) || conf.hybrid_r.is_some();
     // hybrid: what a caller on the C path reads of the results is unknown: a function that such a caller calls returns every register it changes
     let called_from_c: HashSet<u64> = if conf.hybrid_r.is_some() {
-        let mut s: HashSet<u64> = funs.values().filter(|f| !f.closed).flat_map(|f| call_targets(&f.fun)).collect();
+        let mut s: HashSet<u64> = funs
+            .values()
+            .filter(|f| !f.closed)
+            .flat_map(|f| call_targets(&f.fun))
+            .collect();
         s.extend(extra_called_from_c.iter().copied());
         s
     } else {
@@ -396,13 +468,29 @@ fn solve(
                 &f.fun,
                 f.cfg.as_ref().unwrap(),
                 fx,
-                &|g| if noreturn.contains(&g) { Some(ALL_REGS) } else { pres.get(&g).copied() },
-                &|g| if noreturn.contains(&g) { ARG_REGS } else { sigs.get(&g).map_or(ALL_REGS, |s| s.inr) },
+                &|g| {
+                    if noreturn.contains(&g) {
+                        Some(ALL_REGS)
+                    } else {
+                        pres.get(&g).copied()
+                    }
+                },
+                &|g| {
+                    if noreturn.contains(&g) {
+                        ARG_REGS
+                    } else {
+                        sigs.get(&g).map_or(ALL_REGS, |s| s.inr)
+                    }
+                },
                 &|g| rdelta.get(&g).copied().unwrap_or(Some(0)),
                 setjmp_landings,
                 Some(&mut ev),
             );
-            let keep_on_stack = if force_keep_stack.contains(&k) { ALL_REGS } else { pdata_saved.get(&k).copied().unwrap_or(0) };
+            let keep_on_stack = if force_keep_stack.contains(&k) {
+                ALL_REGS
+            } else {
+                pdata_saved.get(&k).copied().unwrap_or(0)
+            };
             let (regs, sk) = pres::elision(&ev, pres[&k], keep_on_stack);
             new_skip.insert(k, sk);
             new_el.insert(k, regs);
@@ -426,14 +514,30 @@ fn solve(
                 let want = demand.get(&k).copied().unwrap_or(0) | if exported(k) { ext } else { 0 } | if called_from_c.contains(&k) { ALL_REGS } else { 0 }
                     // decision 0264 (mt3z): a function that leaves RSP above its entry value is a continuation entry of another frame; whoever enters it (a jmp the module does not show, a dispatch) expects the registers it pops
                     | if rdelta[&k] != Some(0) { ALL_REGS } else { 0 };
-                let extra_out = if force_abi_ext.contains(&k) || seh_entries.contains(&k) { VOLATILE } else { 0 };
-                let extra_in = if force_abi_ext.contains(&k) { ARG_REGS | (1 << RAX) } else { 0 };
+                let extra_out = if force_abi_ext.contains(&k) || seh_entries.contains(&k) {
+                    VOLATILE
+                } else {
+                    0
+                };
+                let extra_in = if force_abi_ext.contains(&k) {
+                    ARG_REGS | (1 << RAX)
+                } else {
+                    0
+                };
                 let out = (modm & want & ALL_REGS) | sigs[&k].out | extra_out;
                 // an output that the function does not define on some path is live into it (the return reads it), so no extra term is needed
                 let inr = new_in[&k].0 | sigs[&k].inr | extra_in;
                 let ins = (new_in[&k].1 | sigs[&k].ins | extra_in) & inr;
                 if out != sigs[&k].out || inr != sigs[&k].inr || ins != sigs[&k].ins {
-                    sigs.insert(k, Sig { inr, ins, out, ..sigs[&k] });
+                    sigs.insert(
+                        k,
+                        Sig {
+                            inr,
+                            ins,
+                            out,
+                            ..sigs[&k]
+                        },
+                    );
                     changed = true;
                 }
             }
@@ -458,7 +562,17 @@ fn solve(
             violations.push((k, bad));
         }
     }
-    Solution { pres, skip, elided, sigs, violations, unbalanced, noreturn, pres_iterations, sig_iterations }
+    Solution {
+        pres,
+        skip,
+        elided,
+        sigs,
+        violations,
+        unbalanced,
+        noreturn,
+        pres_iterations,
+        sig_iterations,
+    }
 }
 
 /// decision 0252: is `fun` (which has no flow graph) an ordinary function of the Windows x64 convention for its callers? The compiled caller of a stub passes rcx, rdx, r8, r9 and rax and takes the volatile registers
@@ -557,7 +671,11 @@ fn propagate_closed(funs: &mut BTreeMap<u64, F>, roots: &Option<HashSet<u64>>) {
     }
     if let Some(roots) = roots {
         let mut keep: HashSet<u64> = HashSet::new();
-        let mut work: Vec<u64> = roots.iter().copied().filter(|r| funs.get(r).map_or(false, |f| f.closed)).collect();
+        let mut work: Vec<u64> = roots
+            .iter()
+            .copied()
+            .filter(|r| funs.get(r).is_some_and(|f| f.closed))
+            .collect();
         while let Some(x) = work.pop() {
             if keep.insert(x) {
                 work.extend(funs[&x].callees.iter().copied());
@@ -583,7 +701,17 @@ const FLAGOUT_DEPTH: usize = 4;
 const FLAGOUT_BLOCKS: usize = 64;
 
 #[allow(clippy::too_many_arguments)]
-fn flag_out_of(g: u64, depth: usize, text: &Text, entries: &BTreeSet<u64>, a: &fe_decode::Analysis, demote: &HashSet<u64>, fx: &mut Fx, memo: &mut HashMap<u64, flagout::Out>, busy: &mut HashSet<u64>) -> flagout::Out {
+fn flag_out_of(
+    g: u64,
+    depth: usize,
+    text: &Text,
+    entries: &BTreeSet<u64>,
+    a: &fe_decode::Analysis,
+    demote: &HashSet<u64>,
+    fx: &mut Fx,
+    memo: &mut HashMap<u64, flagout::Out>,
+    busy: &mut HashSet<u64>,
+) -> flagout::Out {
     if let Some(o) = memo.get(&g) {
         return *o;
     }
@@ -592,15 +720,33 @@ fn flag_out_of(g: u64, depth: usize, text: &Text, entries: &BTreeSet<u64>, a: &f
     }
     let nodes = ir::traverse(g, text, entries, &a.resolved, &a.jumptabs);
     let gf = ir::build(g, nodes, entries, a, demote);
-    let o = if gf.blocks.len() > FLAGOUT_BLOCKS || gf.nodes.values().any(|n| matches!(n, ir::Node::Bad)) || gf.blocks.iter().any(|b| matches!(b.term, ir::Term::Unsup(_))) {
+    let o = if gf.blocks.len() > FLAGOUT_BLOCKS
+        || gf.nodes.values().any(|n| matches!(n, ir::Node::Bad))
+        || gf.blocks.iter().any(|b| matches!(b.term, ir::Term::Unsup(_)))
+    {
         flagout::Out::Unknown
     } else {
         match cfg::analyze(&gf.blocks) {
             Err(_) => flagout::Out::Unknown,
             Ok(gc) => {
-                let import_at = |va: u64| if let Some(fe_decode::Resolved::Import { name }) = a.resolved.get(&va) { Some(name.clone()) } else { None };
-                let mut callee = |t: u64, fx: &mut Fx| flag_out_of(t, depth - 1, text, entries, a, demote, fx, memo, busy);
-                flagout::summary(&gf, &gc, fx, &mut flagout::Env { callee: &mut callee, import_at: &import_at })
+                let import_at = |va: u64| {
+                    if let Some(fe_decode::Resolved::Import { name }) = a.resolved.get(&va) {
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                };
+                let mut callee =
+                    |t: u64, fx: &mut Fx| flag_out_of(t, depth - 1, text, entries, a, demote, fx, memo, busy);
+                flagout::summary(
+                    &gf,
+                    &gc,
+                    fx,
+                    &mut flagout::Env {
+                        callee: &mut callee,
+                        import_at: &import_at,
+                    },
+                )
             }
         }
     };
@@ -610,7 +756,13 @@ fn flag_out_of(g: u64, depth: usize, text: &Text, entries: &BTreeSet<u64>, a: &f
 }
 
 /// Direct call and tail-jump targets of an unanalysed entry `u` (from `fe_decode::Analysis`) that land in `want`.
-fn raw_call_targets_into(u: u64, a: &fe_decode::Analysis, entries: &BTreeSet<u64>, want: &BTreeMap<u64, F>, out: &mut HashSet<u64>) {
+fn raw_call_targets_into(
+    u: u64,
+    a: &fe_decode::Analysis,
+    entries: &BTreeSet<u64>,
+    want: &BTreeMap<u64, F>,
+    out: &mut HashSet<u64>,
+) {
     use iced_x86::FlowControl;
     for &va in a.functions.get(&u).into_iter().flatten() {
         let Some(i) = a.insns.get(&va) else { continue };
@@ -740,7 +892,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let swap_set: BTreeSet<u64> = swap_map.keys().copied().collect();
     let hle_map: HashMap<u64, String> = conf.hle_entries.iter().cloned().collect();
     let hook_map: HashMap<u64, u64> = conf.hook_points.iter().copied().collect();
-    let site_ov_map: HashMap<u64, hooks::SiteOverride> = conf.site_overrides.iter().map(|s| (s.va, s.clone())).collect();
+    let site_ov_map: HashMap<u64, hooks::SiteOverride> =
+        conf.site_overrides.iter().map(|s| (s.va, s.clone())).collect();
     let seh_landings = if !conf.seh_handlers.is_empty() {
         fe_decode::seh::delphi_landings(&pe, &conf.seh_handlers)?
     } else {
@@ -755,7 +908,15 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let a = if swap_set.is_empty() && conf.prune_vas.is_empty() && conf.prune_unresolved.is_empty() {
         fe_decode::analyze_with_options(&pe, &all_extra, specs, &fe_decode::Options::default())?
     } else {
-        fe_decode::analyze_with_prune(&pe, &all_extra, specs, &fe_decode::Options::default(), &swap_set, &conf.prune_vas, &conf.prune_unresolved)?
+        fe_decode::analyze_with_prune(
+            &pe,
+            &all_extra,
+            specs,
+            &fe_decode::Options::default(),
+            &swap_set,
+            &conf.prune_vas,
+            &conf.prune_unresolved,
+        )?
     };
     for &ov_va in site_ov_map.keys() {
         if !a.insns.contains_key(&ov_va) {
@@ -775,7 +936,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     xabi::XMEM.with(|x| x.set(conf.hybrid_x.is_some()));
     wasm::NIMPG.with(|c| c.set(0));
     wasm::TLS_LOCAL.with(|c| c.set(u32::MAX));
-    match (conf.tls_ctx, conf.hybrid_r) {   // decision 0234 (mt3, B-prime stage 1): the register page of the C path is thread-local
+    match (conf.tls_ctx, conf.hybrid_r) {
+        // decision 0234 (mt3, B-prime stage 1): the register page of the C path is thread-local
         (Some(off), Some(rb)) => {
             wasm::TLS_RB.with(|c| c.set(rb));
             wasm::TLS_OFF.with(|c| c.set(off));
@@ -789,10 +951,38 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let mut funs: BTreeMap<u64, F> = BTreeMap::new();
     let mk = |e: u64, demote: &HashSet<u64>, fx: &mut Fx, rep: &mut Report| -> F {
         if swap_map.contains_key(&e) {
-            return F { fun: ir::Fun { entry: e, nodes: BTreeMap::new(), blocks: vec![], demoted: HashSet::new() }, cfg: None, fl: None, err: Some("swap entry".into()), callees: vec![], closed: false, direct: vec![], opaque: false };
+            return F {
+                fun: ir::Fun {
+                    entry: e,
+                    nodes: BTreeMap::new(),
+                    blocks: vec![],
+                    demoted: HashSet::new(),
+                },
+                cfg: None,
+                fl: None,
+                err: Some("swap entry".into()),
+                callees: vec![],
+                closed: false,
+                direct: vec![],
+                opaque: false,
+            };
         }
         if prune_entries.contains(&e) {
-            return F { fun: ir::Fun { entry: e, nodes: BTreeMap::new(), blocks: vec![], demoted: HashSet::new() }, cfg: None, fl: None, err: Some("pruned entry".into()), callees: vec![], closed: false, direct: vec![], opaque: false };
+            return F {
+                fun: ir::Fun {
+                    entry: e,
+                    nodes: BTreeMap::new(),
+                    blocks: vec![],
+                    demoted: HashSet::new(),
+                },
+                cfg: None,
+                fl: None,
+                err: Some("pruned entry".into()),
+                callees: vec![],
+                closed: false,
+                direct: vec![],
+                opaque: false,
+            };
         }
         let nodes = ir::traverse(e, &text, &entries, &a.resolved, &a.jumptabs);
         let fun = ir::build(e, nodes, &entries, &a, demote);
@@ -801,7 +991,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         let mut flo = None;
         if fun.nodes.values().any(|n| matches!(n, ir::Node::Bad)) {
             err = Some("undecodable or out-of-text instruction".to_string());
-        } else if let Some(u) = fun.blocks.iter().find_map(|b| if let ir::Term::Unsup(e) = &b.term { Some(e.clone()) } else { None }) {
+        } else if let Some(u) = fun.blocks.iter().find_map(|b| {
+            if let ir::Term::Unsup(e) = &b.term {
+                Some(e.clone())
+            } else {
+                None
+            }
+        }) {
             err = Some(u);
         } else {
             match cfg::analyze(&fun.blocks) {
@@ -816,7 +1012,16 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                     for g in call_targets(&fun) {
                         flag_out_of(g, FLAGOUT_DEPTH, &text, &entries, &a, demote, fx, &mut memo, &mut busy);
                     }
-                    let known: HashMap<u64, (u8, u8)> = memo.iter().filter_map(|(g, o)| if let flagout::Out::Flags(m, v) = o { Some((*g, (*m, *v))) } else { None }).collect();
+                    let known: HashMap<u64, (u8, u8)> = memo
+                        .iter()
+                        .filter_map(|(g, o)| {
+                            if let flagout::Out::Flags(m, v) = o {
+                                Some((*g, (*m, *v)))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     flags::analyze_with(&fun, &c, fx, &|g| known.get(&g).copied())
                 }) {
                     Err(e) => err = Some(e),
@@ -832,7 +1037,16 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
         let direct: Vec<String> = err.iter().cloned().collect();
         let opaque = cfgo.is_none();
-        F { fun, cfg: cfgo, fl: flo, err, callees: vec![], closed: false, direct, opaque }
+        F {
+            fun,
+            cfg: cfgo,
+            fl: flo,
+            err,
+            callees: vec![],
+            closed: false,
+            direct,
+            opaque,
+        }
     };
     let hybrid = conf.hybrid_r.is_some();
     let prune_hybrid_only = hybrid && !conf.census && conf.hybrid_only.is_some();
@@ -877,7 +1091,9 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             for b in &f.fun.blocks {
                 if let ir::Term::Jmp(t) = b.term {
                     if let (Some(&last), ir::Term::Tail(g)) = (b.insns.last(), &f.fun.blocks[t].term) {
-                        if f.fun.insn(last).flow_control() == iced_x86::FlowControl::IndirectBranch && opaque.contains(g) {
+                        if f.fun.insn(last).flow_control() == iced_x86::FlowControl::IndirectBranch
+                            && opaque.contains(g)
+                        {
                             d.insert(last);
                         }
                     }
@@ -901,14 +1117,21 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         use iced_x86::{Mnemonic as M, OpKind, Register};
         let mut inline_targets: HashMap<u64, ir::Fun> = HashMap::new();
         for (&t, f) in &funs {
-            if !f.err.as_deref().map_or(false, |e| e.starts_with("reads a flag that is live into the function")) {
+            if !f
+                .err
+                .as_deref()
+                .is_some_and(|e| e.starts_with("reads a flag that is live into the function"))
+            {
                 continue;
             }
             if f.fun.nodes.is_empty() || f.fun.nodes.len() > 32 {
                 continue;
             }
             let ok_blocks = f.fun.blocks.iter().all(|b| {
-                matches!(b.term, ir::Term::Jmp(_) | ir::Term::Jcc { .. } | ir::Term::Jcz { .. } | ir::Term::Ret)
+                matches!(
+                    b.term,
+                    ir::Term::Jmp(_) | ir::Term::Jcc { .. } | ir::Term::Jcz { .. } | ir::Term::Ret
+                )
             });
             if !ok_blocks {
                 continue;
@@ -922,7 +1145,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                 if i.memory_base() == Register::RSP || i.memory_index() == Register::RSP {
                     return false;
                 }
-                !(0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Register && fx::gpr(i.op_register(op)) == Some(fx::RSP))
+                !(0..i.op_count())
+                    .any(|op| i.op_kind(op) == OpKind::Register && fx::gpr(i.op_register(op)) == Some(fx::RSP))
             });
             if ok_insns {
                 inline_targets.insert(t, f.fun.clone());
@@ -942,9 +1166,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                     continue;
                 }
                 let mut fun = funs[&ek].fun.clone();
-                let mut site_id: u64 = 0;
                 let mut changed = false;
-                for _ in 0..16 {
+                for site_id in 1_u64..=16 {
                     let mut found: Option<(usize, usize, u64, u64)> = None;
                     for (bi, b) in fun.blocks.iter().enumerate() {
                         for (pos, &va) in b.insns.iter().enumerate() {
@@ -963,7 +1186,6 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                         }
                     }
                     let Some((bi, pos, call_va, tgt)) = found else { break };
-                    site_id += 1;
                     let callee = &inline_targets[&tgt];
                     let call_next = if let Some(ir::Node::Insn(ci)) = fun.nodes.get(&call_va) {
                         call_va + ci.len() as u64
@@ -976,7 +1198,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                     fun.blocks[bi].insns.pop(); // remove call_va
                     let cont_start = after_insns.first().copied().unwrap_or(call_next);
                     let cont_bi = fun.blocks.len();
-                    fun.blocks.push(ir::Block { start: cont_start, insns: after_insns, term: orig_term, succs: vec![] });
+                    fun.blocks.push(ir::Block {
+                        start: cont_start,
+                        insns: after_insns,
+                        term: orig_term,
+                        succs: vec![],
+                    });
                     let callee_base = fun.blocks.len();
                     let map_va = |orig: u64| -> u64 { (1u64 << 62) | (site_id << 32) | (orig & 0xffff_ffff) };
                     for (&ova, node) in &callee.nodes {
@@ -986,8 +1213,16 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                         let mut nins: Vec<u64> = cb.insns.iter().map(|&v| map_va(v)).collect();
                         let nterm = match cb.term {
                             ir::Term::Jmp(x) => ir::Term::Jmp(callee_base + x),
-                            ir::Term::Jcc { cc, taken, fall } => ir::Term::Jcc { cc, taken: callee_base + taken, fall: callee_base + fall },
-                            ir::Term::Jcz { wide, taken, fall } => ir::Term::Jcz { wide, taken: callee_base + taken, fall: callee_base + fall },
+                            ir::Term::Jcc { cc, taken, fall } => ir::Term::Jcc {
+                                cc,
+                                taken: callee_base + taken,
+                                fall: callee_base + fall,
+                            },
+                            ir::Term::Jcz { wide, taken, fall } => ir::Term::Jcz {
+                                wide,
+                                taken: callee_base + taken,
+                                fall: callee_base + fall,
+                            },
                             ir::Term::Ret => {
                                 if let Some(ret_va) = nins.pop() {
                                     fun.nodes.remove(&ret_va);
@@ -996,7 +1231,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                             }
                             _ => unreachable!(),
                         };
-                        fun.blocks.push(ir::Block { start: map_va(cb.start), insns: nins, term: nterm, succs: vec![] });
+                        fun.blocks.push(ir::Block {
+                            start: map_va(cb.start),
+                            insns: nins,
+                            term: nterm,
+                            succs: vec![],
+                        });
                     }
                     fun.blocks[bi].term = ir::Term::Jmp(callee_base);
                     changed = true;
@@ -1008,7 +1248,11 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                     b.succs = match &b.term {
                         ir::Term::Jmp(x) => vec![*x],
                         ir::Term::Jcc { taken, fall, .. } | ir::Term::Jcz { taken, fall, .. } => {
-                            if taken == fall { vec![*taken] } else { vec![*taken, *fall] }
+                            if taken == fall {
+                                vec![*taken]
+                            } else {
+                                vec![*taken, *fall]
+                            }
                         }
                         ir::Term::Switch { cases, .. } => {
                             let mut v: Vec<usize> = cases.iter().map(|c| c.1).collect();
@@ -1040,17 +1284,34 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         module.import_global("c", "__tls_base");
     }
     if let Some((m, n)) = &conf.mem_import {
-        if conf.tls_ctx.is_some() { module.import_memory_shared(m, n, 1, 65536); } else { module.import_memory(m, n, 1, None); }
+        if conf.tls_ctx.is_some() {
+            module.import_memory_shared(m, n, 1, 65536);
+        } else {
+            module.import_memory(m, n, 1, None);
+        }
     } else {
         let name = if conf.hybrid_r.is_some() { "memory" } else { "mem" };
-        if conf.tls_ctx.is_some() { module.import_memory_shared("env", name, 1, 65536); } else { module.import_memory("env", name, 1, None); }
+        if conf.tls_ctx.is_some() {
+            module.import_memory_shared("env", name, 1, 65536);
+        } else {
+            module.import_memory("env", name, 1, None);
+        }
     }
-    let ui = FuncType { params: vec![Ty::I64; 6], results: vec![Ty::I64] };
+    let ui = FuncType {
+        params: vec![Ty::I64; 6],
+        results: vec![Ty::I64],
+    };
     let ui_ty = module.type_index(ui.clone());
     let import_sites: HashMap<u64, String> = a
         .resolved
         .iter()
-        .filter_map(|(&va, r)| if let fe_decode::Resolved::Import { name } = r { Some((va, name.clone())) } else { None })
+        .filter_map(|(&va, r)| {
+            if let fe_decode::Resolved::Import { name } = r {
+                Some((va, name.clone()))
+            } else {
+                None
+            }
+        })
         .collect();
     let no_names: HashMap<String, u32> = HashMap::new();
     let mut effs: HashMap<u64, HashMap<u64, Eff>> = HashMap::new();
@@ -1074,7 +1335,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let c_mode = conf.c_imports.is_some();
     let single_thread_rmw = conf.hybrid_r.is_some() && conf.tls_ctx.is_none();
     let tls_shared = conf.tls_ctx.is_some();
-    let mut c_imp_dry: HashMap<String, u32> = conf.c_imports.iter().flat_map(|m| m.keys()).map(|n| (n.clone(), 0u32)).collect();
+    let mut c_imp_dry: HashMap<String, u32> = conf
+        .c_imports
+        .iter()
+        .flat_map(|m| m.keys())
+        .map(|n| (n.clone(), 0u32))
+        .collect();
     if c_mode {
         // decision 0259: the x87 helpers of the C runtime (any of them may be asked for in the dry run; the real module imports the ones that are used)
         for (n, _, _) in lower::x87::HELPERS {
@@ -1082,7 +1348,53 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     let no_xplans: HashMap<u64, xabi::XPlan> = HashMap::new();
-    let dry = Ctx { c_mode, single_thread_rmw, tls_shared, c_imp: &c_imp_dry, c_dispatch: 0, ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0, hyb_cas: 0, hyb_xchg: 0, hyb_xadd: 0, hyb_cmpxchg16b: 0, site_overrides: &site_ov_map, site_store32: 0, setjmp_landings: &setjmp_landings, landing_run: 0 };
+    let dry = Ctx {
+        c_mode,
+        single_thread_rmw,
+        tls_shared,
+        c_imp: &c_imp_dry,
+        c_dispatch: 0,
+        ext: &no_ext,
+        hybrid_r: 0,
+        sigs: &empty_sigs,
+        fidx: &empty_idx,
+        opts: &opts,
+        dry: true,
+        ui_ty,
+        text_lo: text_lo as u32,
+        mulhu: 0,
+        mulhs: 0,
+        import_sites: &import_sites,
+        import_idx: &no_names,
+        mx_window: c_mode && conf.hybrid_mx.is_some(),
+        mx_slow_i64: 0,
+        census: conf.census,
+        hybrid_x: 0,
+        xplans: &no_xplans,
+        mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 },
+        mx_buf: 0,
+        mx_hyb: 0,
+        mx_ld: if c_mode { 1 } else { 0 },
+        mx_st: if c_mode { 1 } else { 0 },
+        x87_ld: if c_mode { 1 } else { 0 },
+        x87_st: if c_mode { 1 } else { 0 },
+        progress_addr: 0,
+        gs_ld: if c_mode { 1 } else { 0 },
+        ti_helper: 0,
+        fast_ind_leaves: &[],
+        ti_limit: 0,
+        ti_landing: 0,
+        ti_hook: 0,
+        loop_slice: 0,
+        hyb_cas: 0,
+        hyb_xchg: 0,
+        hyb_xadd: 0,
+        hyb_cmpxchg16b: 0,
+        site_overrides: &site_ov_map,
+        site_store32: 0,
+        setjmp_landings: &setjmp_landings,
+        landing_run: 0,
+    };
     let no_skip: HashSet<u64> = HashSet::new();
     // decision 0185: a function whose dry-run wasm body exceeds the limits of the Config (bytes, locals, bytes x locals) stays on the C path
     let (lim_bytes, lim_locals, lim_cost) = (conf.max_fn_bytes, conf.max_fn_locals, conf.max_fn_cost);
@@ -1097,11 +1409,23 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             continue;
         }
         let mut st = LowerStats::default();
-        match lower::lower(&f.fun, f.cfg.as_ref().unwrap(), f.fl.as_ref().unwrap(), Sig::default(), &dry, &no_skip, &mut st) {
-            Ok(body) if st.insn_errors.is_empty() && {
-                let (nb, nl) = (body.code.len() as u64, body.locals.iter().map(|r| r.0 as u64).sum::<u64>());
-                nb > lim_bytes || nl > lim_locals || nb * nl > lim_cost
-            } =>
+        match lower::lower(
+            &f.fun,
+            f.cfg.as_ref().unwrap(),
+            f.fl.as_ref().unwrap(),
+            Sig::default(),
+            &dry,
+            &no_skip,
+            &mut st,
+        ) {
+            Ok(body)
+                if st.insn_errors.is_empty() && {
+                    let (nb, nl) = (
+                        body.code.len() as u64,
+                        body.locals.iter().map(|r| r.0 as u64).sum::<u64>(),
+                    );
+                    nb > lim_bytes || nl > lim_locals || nb * nl > lim_cost
+                } =>
             {
                 let (nb, nl) = (body.code.len(), body.locals.iter().map(|r| r.0 as u64).sum::<u64>());
                 let e = format!("over the size limit (hybrid): {} wasm bytes, {} locals", nb, nl);
@@ -1115,7 +1439,11 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                 f.err = Some(st.insn_errors.keys().next().unwrap().clone());
                 f.direct = st.insn_errors.keys().cloned().collect();
             }
-            Ok(_) => match if conf.hybrid_x.is_some() { Ok(()) } else { xmm_check(f, &effs[&k]) } {
+            Ok(_) => match if conf.hybrid_x.is_some() {
+                Ok(())
+            } else {
+                xmm_check(f, &effs[&k])
+            } {
                 Ok(()) => f.callees = st.callees.clone(),
                 Err(e) => {
                     f.direct = vec![e.clone()];
@@ -1138,14 +1466,24 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     // decision 0270b (mt3w): a function whose flags a caller on the C path reads after the call stays on the C path (the wrapper of a direct function writes no flag to `FL`; flagread.rs)
     if conf.hybrid_r.is_some() {
         loop {
-            let c_path: HashSet<u64> = entries.iter().copied().filter(|k| funs.get(k).map_or(true, |f| f.err.is_some())).collect();
-            let hit: Vec<u64> = flagread::read_after_call(&a, &c_path).into_iter().filter(|t| funs.get(t).map_or(false, |f| f.err.is_none())).collect();
+            let c_path: HashSet<u64> = entries
+                .iter()
+                .copied()
+                .filter(|k| funs.get(k).is_none_or(|f| f.err.is_some()))
+                .collect();
+            let hit: Vec<u64> = flagread::read_after_call(&a, &c_path)
+                .into_iter()
+                .filter(|t| funs.get(t).is_some_and(|f| f.err.is_none()))
+                .collect();
             if hit.is_empty() {
                 break;
             }
             for t in hit {
                 let f = funs.get_mut(&t).unwrap();
-                f.err = Some("flags are read after a call of it by a caller on the C path (they do not cross the C wrapper)".to_string());
+                f.err = Some(
+                    "flags are read after a call of it by a caller on the C path (they do not cross the C wrapper)"
+                        .to_string(),
+                );
                 f.direct = vec![f.err.clone().unwrap()];
             }
         }
@@ -1168,7 +1506,15 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     }
     if hybrid {
         for (k, f) in funs.iter_mut() {
-            if f.opaque && f.cfg.is_none() && f.err.as_deref().map_or(false, |e| e.starts_with("flag read from a definition without recipe") || e.starts_with("flag merge from a definition without recipe") || e.starts_with("reads AF")) && abi_helper(&f.fun, &mut fx) {
+            if f.opaque
+                && f.cfg.is_none()
+                && f.err.as_deref().is_some_and(|e| {
+                    e.starts_with("flag read from a definition without recipe")
+                        || e.starts_with("flag merge from a definition without recipe")
+                        || e.starts_with("reads AF")
+                })
+                && abi_helper(&f.fun, &mut fx)
+            {
                 f.opaque = false;
                 nocfg.insert(*k);
             }
@@ -1177,7 +1523,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     // Special entries whose wrappers cross the C/interp boundary or run hooks/HLE/SEH.
     let setjmp_callers: HashSet<u64> = funs
         .iter()
-        .filter(|(_, f)| f.fun.blocks.iter().any(|b| matches!(b.term, ir::Term::Tail(g) if setjmp_landings.contains(&g))))
+        .filter(|(_, f)| {
+            f.fun
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, ir::Term::Tail(g) if setjmp_landings.contains(&g)))
+        })
         .map(|(&k, _)| k)
         .collect();
     let mut force_keep_stack: HashSet<u64> = setjmp_callers.clone();
@@ -1213,7 +1564,8 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         let mut blocked: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
         for (&k, f) in &funs {
             let Some(e) = &f.err else { continue };
-            if e.starts_with("calls a function") || e.starts_with("tail-jumps") || e.starts_with("not in the selection") {
+            if e.starts_with("calls a function") || e.starts_with("tail-jumps") || e.starts_with("not in the selection")
+            {
                 continue;
             }
             let mut seen: HashSet<u64> = HashSet::new();
@@ -1235,8 +1587,26 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     }
     let pdata_saved: HashMap<u64, u16> = if hybrid { pdata_saved_gprs(&pe) } else { HashMap::new() };
     let sol = loop {
-        let closed: Vec<u64> = funs.iter().filter(|(_, f)| if hybrid { !f.opaque && f.cfg.is_some() } else { f.closed }).map(|(&k, _)| k).collect();
-        let sol = solve(&funs, &closed, &nocfg, &effs, &extra_called_from_c, &pdata_saved, &force_keep_stack, &force_abi_ext, &seh_entries, &prune_entries, &setjmp_landings, conf, &mut fx);
+        let closed: Vec<u64> = funs
+            .iter()
+            .filter(|(_, f)| if hybrid { !f.opaque && f.cfg.is_some() } else { f.closed })
+            .map(|(&k, _)| k)
+            .collect();
+        let sol = solve(
+            &funs,
+            &closed,
+            &nocfg,
+            &effs,
+            &extra_called_from_c,
+            &pdata_saved,
+            &force_keep_stack,
+            &force_abi_ext,
+            &seh_entries,
+            &prune_entries,
+            &setjmp_landings,
+            conf,
+            &mut fx,
+        );
         rep.pres_iterations += sol.pres_iterations;
         rep.sig_iterations += sol.sig_iterations;
         rep.indirect_violations = sol.violations.len();
@@ -1268,13 +1638,16 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     if conf.interp_fallback {
         for &sc in &setjmp_callers {
             if !closed_set.contains(&sc) {
-                eprintln!("warning: setjmp caller {sc:#x} was not compiled ({:?})", funs.get(&sc).and_then(|f| f.err.as_deref()));
+                eprintln!(
+                    "warning: setjmp caller {sc:#x} was not compiled ({:?})",
+                    funs.get(&sc).and_then(|f| f.err.as_deref())
+                );
             }
         }
     }
     rep.noreturn = sol.noreturn.len();
     let (pres, skip, elided, sigs) = (&sol.pres, &sol.skip, &sol.elided, &sol.sigs);
-    let exported = |k: u64| conf.export.as_ref().map_or(false, |s| s.is_empty() || s.contains(&k));
+    let exported = |k: u64| conf.export.as_ref().is_some_and(|s| s.is_empty() || s.contains(&k));
     let mut xplans: HashMap<u64, xabi::XPlan> = HashMap::new();
     let mut xsums: HashMap<u64, xabi::XSum> = HashMap::new();
     if conf.hybrid_x.is_some() {
@@ -1294,7 +1667,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                 || hle_map.contains_key(&k)
                 || setjmp_landings.contains(&k)
             {
-                sums.insert(k, xabi::XSum { xin: xabi::ALLX, xw: xabi::ALLX });
+                sums.insert(
+                    k,
+                    xabi::XSum {
+                        xin: xabi::ALLX,
+                        xw: xabi::ALLX,
+                    },
+                );
             }
         }
         for (&k, x) in &sums {
@@ -1308,7 +1687,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     // decision 0285: which of the lowered functions fit the uniform indirect-call signature (the predicate of the standalone adapters below, plus: no XMM register read or written, also by the callees; no stack popped by the callee)
     let fit_why = |k: u64| -> Vec<String> {
         let mut why: Vec<String> = Vec::new();
-        if seh_entries.contains(&k) || hook_map.contains_key(&k) || hle_map.contains_key(&k) || setjmp_callers.contains(&k) || setjmp_landings.contains(&k) {
+        if seh_entries.contains(&k)
+            || hook_map.contains_key(&k)
+            || hle_map.contains_key(&k)
+            || setjmp_callers.contains(&k)
+            || setjmp_landings.contains(&k)
+        {
             why.push("special wrapper (SEH/hook/HLE/setjmp)".to_string());
             return why;
         }
@@ -1324,19 +1708,31 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             why.push("pops the stack".to_string());
         }
         match xsums.get(&k) {
-            Some(x) if x.xin != 0 || (x.xw & !crate::xabi::IMP_W) != 0 => why.push(format!("xmm in {:#06x} written {:#06x}", x.xin, x.xw)),
+            Some(x) if x.xin != 0 || (x.xw & !crate::xabi::IMP_W) != 0 => {
+                why.push(format!("xmm in {:#06x} written {:#06x}", x.xin, x.xw))
+            }
             Some(_) => {}
             None => why.push("xmm unknown (no hybrid-x summary)".to_string()),
         }
         why
     };
-    let fit_map: HashMap<u64, Vec<String>> = if c_mode { closed.iter().map(|&k| (k, fit_why(k))).collect() } else { HashMap::new() };
-    let typed_cfg: Option<(u32, u32, u32)> = conf.hybrid_dispatch.filter(|_| c_mode && conf.hybrid_progress.is_some() && conf.hybrid_x.is_some());
+    let fit_map: HashMap<u64, Vec<String>> = if c_mode {
+        closed.iter().map(|&k| (k, fit_why(k))).collect()
+    } else {
+        HashMap::new()
+    };
+    let typed_cfg: Option<(u32, u32, u32)> = conf
+        .hybrid_dispatch
+        .filter(|_| c_mode && conf.hybrid_progress.is_some() && conf.hybrid_x.is_some());
     let any_loop = closed.iter().any(|k| {
         let cfg = funs[k].cfg.as_ref().unwrap();
         !cfg.reducible || cfg.is_header.iter().any(|&h| h)
     });
-    let mut fit: Vec<u64> = closed.iter().copied().filter(|k| fit_map.get(k).map_or(false, |w| w.is_empty())).collect();
+    let mut fit: Vec<u64> = closed
+        .iter()
+        .copied()
+        .filter(|k| fit_map.get(k).is_some_and(|w| w.is_empty()))
+        .collect();
     fit.sort();
     // a module whose lowered functions hold no indirect call gets nothing (no helper, no adapters, no table)
     let n_ind_sites: usize = closed
@@ -1359,37 +1755,111 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         for n in names {
             if c_mode {
                 let key = n.rsplit('!').next().unwrap_or(&n).to_string();
-                let map_key = if conf.c_imports.as_ref().is_some_and(|m| m.contains_key(&n)) { n.clone() } else { key.clone() };
-                if !c_imp.contains_key(&map_key) {
-                    let sym = conf.c_imports.as_ref().and_then(|m| m.get(&map_key)).cloned().unwrap_or_else(|| format!("fle_imp_{key}"));
-                    let idx = module.import_func("c", &sym, FuncType { params: vec![], results: vec![] });
-                    c_imp.insert(map_key, idx);
-                }
+                let map_key = if conf.c_imports.as_ref().is_some_and(|m| m.contains_key(&n)) {
+                    n.clone()
+                } else {
+                    key.clone()
+                };
+                c_imp.entry(map_key.clone()).or_insert_with(|| {
+                    let sym = conf
+                        .c_imports
+                        .as_ref()
+                        .and_then(|m| m.get(&map_key))
+                        .cloned()
+                        .unwrap_or_else(|| format!("fle_imp_{key}"));
+                    module.import_func(
+                        "c",
+                        &sym,
+                        FuncType {
+                            params: vec![],
+                            results: vec![],
+                        },
+                    )
+                });
                 continue;
             }
-            let idx = module.import_func("env", &format!("imp_{n}"), FuncType { params: vec![Ty::I64; 5], results: vec![Ty::I64] });
+            let idx = module.import_func(
+                "env",
+                &format!("imp_{n}"),
+                FuncType {
+                    params: vec![Ty::I64; 5],
+                    results: vec![Ty::I64],
+                },
+            );
             import_idx.insert(n, idx);
         }
     }
     if c_mode {
         // decision 0259: the C runtime's x87 functions that the instructions of the compiled functions call (imported only by a module that has such instructions)
-        let used = lower::x87::helpers_of(closed.iter().flat_map(|k| funs[k].fun.nodes.values()).filter_map(|n| match n {
-            ir::Node::Insn(i) => Some(i),
-            _ => None,
-        }));
+        let used = lower::x87::helpers_of(closed.iter().flat_map(|k| funs[k].fun.nodes.values()).filter_map(
+            |n| match n {
+                ir::Node::Insn(i) => Some(i),
+                _ => None,
+            },
+        ));
         for name in used {
             let (params, results) = lower::x87::signature(name).expect("a planned helper has a signature");
-            let idx = module.import_func("c", name, FuncType { params: params.to_vec(), results: results.to_vec() });
+            let idx = module.import_func(
+                "c",
+                name,
+                FuncType {
+                    params: params.to_vec(),
+                    results: results.to_vec(),
+                },
+            );
             c_imp.insert(name.to_string(), idx);
         }
     }
-    let dispatch_name: Option<&str> = conf.dispatch_export.as_deref().or(if conf.xmod_dispatch { Some("xmod_call") } else { None });
-    let c_dispatch = if c_mode { module.import_func("c", "fle_hyb_dispatch", FuncType { params: vec![Ty::I64], results: vec![] }) } else { 0 };
-    let gs_ld = if c_mode { module.import_func("c", "fle_hyb_gs_ld8", FuncType { params: vec![Ty::I64], results: vec![Ty::I64] }) } else { 0 };
+    let dispatch_name: Option<&str> =
+        conf.dispatch_export
+            .as_deref()
+            .or(if conf.xmod_dispatch { Some("xmod_call") } else { None });
+    let c_dispatch = if c_mode {
+        module.import_func(
+            "c",
+            "fle_hyb_dispatch",
+            FuncType {
+                params: vec![Ty::I64],
+                results: vec![],
+            },
+        )
+    } else {
+        0
+    };
+    let gs_ld = if c_mode {
+        module.import_func(
+            "c",
+            "fle_hyb_gs_ld8",
+            FuncType {
+                params: vec![Ty::I64],
+                results: vec![Ty::I64],
+            },
+        )
+    } else {
+        0
+    };
     let need_slice = typed || (dispatch_name.is_some() && typed_cfg.is_some() && !entries.is_empty());
-    let ti_slice = if need_slice { module.import_func("c", "fle_hyb_slice", FuncType { params: vec![], results: vec![] }) } else { 0 };
+    let ti_slice = if need_slice {
+        module.import_func(
+            "c",
+            "fle_hyb_slice",
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+        )
+    } else {
+        0
+    };
     let loop_slice = if typed_cfg.is_some() && any_loop {
-        module.import_func("c", "fle_hyb_loop_slice", FuncType { params: vec![], results: vec![] })
+        module.import_func(
+            "c",
+            "fle_hyb_loop_slice",
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+        )
     } else {
         0
     };
@@ -1398,10 +1868,31 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let need_mx_ctl = c_mode && closed.iter().any(|k| funs[k].fun.nodes.values().any(|n| matches!(n, ir::Node::Insn(i) if matches!(i.mnemonic(), iced_x86::Mnemonic::Ldmxcsr | iced_x86::Mnemonic::Stmxcsr))));
     if (conf.hybrid_mx.is_some() || need_mx_ctl) && c_mode {
         // MXCSR of the C path: ldmxcsr/stmxcsr and (when enabled) the slow path of the window go to its functions
-        mx_ld = module.import_func("c", "fle_mxcsr_load", FuncType { params: vec![Ty::I64], results: vec![] });
-        mx_st = module.import_func("c", "fle_mxcsr_store", FuncType { params: vec![Ty::I64], results: vec![] });
+        mx_ld = module.import_func(
+            "c",
+            "fle_mxcsr_load",
+            FuncType {
+                params: vec![Ty::I64],
+                results: vec![],
+            },
+        );
+        mx_st = module.import_func(
+            "c",
+            "fle_mxcsr_store",
+            FuncType {
+                params: vec![Ty::I64],
+                results: vec![],
+            },
+        );
         if mx_cfg.is_some() {
-            mx_hyb = module.import_func("c", "fle_hyb_mx", FuncType { params: vec![Ty::I32, Ty::I32], results: vec![] });
+            mx_hyb = module.import_func(
+                "c",
+                "fle_hyb_mx",
+                FuncType {
+                    params: vec![Ty::I32, Ty::I32],
+                    results: vec![],
+                },
+            );
         }
     }
     // the x87 control word (fnstcw / fldcw) is state of the C path (fle_x87.c): the direct code calls its two helpers, imported only when a function of the module has one of the instructions
@@ -1432,65 +1923,167 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             }
         }
         if need_cas {
-            hyb_cas = module.import_func("c", "fle_hyb_cas", FuncType { params: vec![Ty::I64, Ty::I32, Ty::I64, Ty::I64], results: vec![Ty::I64] });
+            hyb_cas = module.import_func(
+                "c",
+                "fle_hyb_cas",
+                FuncType {
+                    params: vec![Ty::I64, Ty::I32, Ty::I64, Ty::I64],
+                    results: vec![Ty::I64],
+                },
+            );
         }
         if need_xchg {
-            hyb_xchg = module.import_func("c", "fle_hyb_xchg", FuncType { params: vec![Ty::I64, Ty::I32, Ty::I64], results: vec![Ty::I64] });
+            hyb_xchg = module.import_func(
+                "c",
+                "fle_hyb_xchg",
+                FuncType {
+                    params: vec![Ty::I64, Ty::I32, Ty::I64],
+                    results: vec![Ty::I64],
+                },
+            );
         }
         if need_xadd {
-            hyb_xadd = module.import_func("c", "fle_hyb_xadd", FuncType { params: vec![Ty::I64, Ty::I32, Ty::I64], results: vec![Ty::I64] });
+            hyb_xadd = module.import_func(
+                "c",
+                "fle_hyb_xadd",
+                FuncType {
+                    params: vec![Ty::I64, Ty::I32, Ty::I64],
+                    results: vec![Ty::I64],
+                },
+            );
         }
         if need_cas16 {
-            hyb_cmpxchg16b = module.import_func("c", "fle_hyb_cmpxchg16b", FuncType { params: vec![Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64], results: vec![Ty::I32] });
+            hyb_cmpxchg16b = module.import_func(
+                "c",
+                "fle_hyb_cmpxchg16b",
+                FuncType {
+                    params: vec![Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64],
+                    results: vec![Ty::I32],
+                },
+            );
         }
     }
     // Special C runtime helpers (imported only when needed by this module in c_mode)
     let mut swap_imps: HashMap<u64, u32> = HashMap::new();
     let mut hle_imps: HashMap<u64, u32> = HashMap::new();
-    let (mut interp_call, mut seh_run, mut landing_run, mut prune_stop, mut hook_target, mut site_store32) = (0, 0, 0, 0, 0, 0);
+    let (mut interp_call, mut seh_run, mut landing_run, mut prune_stop, mut hook_target, mut site_store32) =
+        (0, 0, 0, 0, 0, 0);
     let interp_entries: Vec<u64> = if conf.interp_fallback && hybrid {
-        entries.iter().copied().filter(|k| !closed_set.contains(k) && !swap_map.contains_key(k) && !prune_entries.contains(k)).collect()
+        entries
+            .iter()
+            .copied()
+            .filter(|k| !closed_set.contains(k) && !swap_map.contains_key(k) && !prune_entries.contains(k))
+            .collect()
     } else {
         vec![]
     };
     if c_mode {
         for &(va, ref name) in &conf.swap_entries {
             if entries.contains(&va) {
-                let idx = module.import_func("c", &format!("fle_swap_{name}"), FuncType { params: vec![], results: vec![] });
+                let idx = module.import_func(
+                    "c",
+                    &format!("fle_swap_{name}"),
+                    FuncType {
+                        params: vec![],
+                        results: vec![],
+                    },
+                );
                 swap_imps.insert(va, idx);
             }
         }
         for &(va, ref name) in &conf.hle_entries {
             if entries.contains(&va) {
-                let idx = module.import_func("c", &format!("fle_hle_{name}"), FuncType { params: vec![], results: vec![Ty::I32] });
+                let idx = module.import_func(
+                    "c",
+                    &format!("fle_hle_{name}"),
+                    FuncType {
+                        params: vec![],
+                        results: vec![Ty::I32],
+                    },
+                );
                 hle_imps.insert(va, idx);
             }
         }
         if !interp_entries.is_empty() {
-            interp_call = module.import_func("c", "fle_interp_call", FuncType { params: vec![Ty::I64], results: vec![] });
+            interp_call = module.import_func(
+                "c",
+                "fle_interp_call",
+                FuncType {
+                    params: vec![Ty::I64],
+                    results: vec![],
+                },
+            );
         }
         if !seh_entries.is_empty() {
-            seh_run = module.import_func("c", "fle_seh_run", FuncType { params: vec![Ty::I64], results: vec![] });
+            seh_run = module.import_func(
+                "c",
+                "fle_seh_run",
+                FuncType {
+                    params: vec![Ty::I64],
+                    results: vec![],
+                },
+            );
         }
         if !setjmp_callers.is_empty() && closed.iter().any(|k| setjmp_callers.contains(k)) {
-            landing_run = module.import_func("c", "fle_landing_run", FuncType { params: vec![Ty::I64], results: vec![] });
+            landing_run = module.import_func(
+                "c",
+                "fle_landing_run",
+                FuncType {
+                    params: vec![Ty::I64],
+                    results: vec![],
+                },
+            );
         }
         if !prune_entries.is_empty() {
-            prune_stop = module.import_func("c", "fle_prune_stop", FuncType { params: vec![Ty::I64], results: vec![] });
+            prune_stop = module.import_func(
+                "c",
+                "fle_prune_stop",
+                FuncType {
+                    params: vec![Ty::I64],
+                    results: vec![],
+                },
+            );
         }
         if !hook_map.is_empty() {
-            hook_target = module.import_func("c", "fle_hook_target", FuncType { params: vec![Ty::I64, Ty::I64], results: vec![Ty::I64] });
+            hook_target = module.import_func(
+                "c",
+                "fle_hook_target",
+                FuncType {
+                    params: vec![Ty::I64, Ty::I64],
+                    results: vec![Ty::I64],
+                },
+            );
         }
         if !site_ov_map.is_empty() {
-            site_store32 = module.import_func("c", "fle_site_store32", FuncType { params: vec![Ty::I64, Ty::I64, Ty::I32, Ty::I32], results: vec![] });
+            site_store32 = module.import_func(
+                "c",
+                "fle_site_store32",
+                FuncType {
+                    params: vec![Ty::I64, Ty::I64, Ty::I32, Ty::I32],
+                    results: vec![],
+                },
+            );
         }
     }
     rep.imports = import_idx.len();
     // hybrid mode: external/special callees (`ext_idx`) are invoked through R[]/X[] (zero c.f_<va> imports when `interp_fallback` is true)
     let hybrid_r = conf.hybrid_r.unwrap_or(0);
-    let used_ext: HashSet<u64> = funs.values().filter(|f| f.closed).flat_map(|f| call_targets(&f.fun)).collect();
+    let used_ext: HashSet<u64> = funs
+        .values()
+        .filter(|f| f.closed)
+        .flat_map(|f| call_targets(&f.fun))
+        .collect();
     let ext: Vec<u64> = if hybrid && !conf.interp_fallback {
-        funs.iter().filter(|(k, f)| !f.opaque && !f.closed && used_ext.contains(k) && !swap_map.contains_key(k) && !prune_entries.contains(k)).map(|(&k, _)| k).collect()
+        funs.iter()
+            .filter(|(k, f)| {
+                !f.opaque
+                    && !f.closed
+                    && used_ext.contains(k)
+                    && !swap_map.contains_key(k)
+                    && !prune_entries.contains(k)
+            })
+            .map(|(&k, _)| k)
+            .collect()
     } else {
         vec![]
     };
@@ -1499,10 +2092,21 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         ext_idx.insert(va, idx);
     }
     for &k in &ext {
-        let idx = module.import_func("c", &format!("f_{k:x}"), FuncType { params: vec![], results: vec![] });
+        let idx = module.import_func(
+            "c",
+            &format!("f_{k:x}"),
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+        );
         ext_idx.insert(k, idx);
     }
-    rep.ext = if conf.interp_fallback { interp_entries.len() } else { ext.len() };
+    rep.ext = if conf.interp_fallback {
+        interp_entries.len()
+    } else {
+        ext.len()
+    };
     // MXCSR window / x86 integer-indefinite helpers (host functions) and the global that says MXCSR is in the default state
     let need_cvtt = closed.iter().any(|k| funs[k].fun.nodes.values().any(|n| matches!(n, ir::Node::Insn(i) if matches!(i.mnemonic(), iced_x86::Mnemonic::Cvttsd2si | iced_x86::Mnemonic::Cvttss2si | iced_x86::Mnemonic::Cvtsd2si | iced_x86::Mnemonic::Cvtss2si))));
     let mut mx_slow_i64 = 0;
@@ -1516,7 +2120,10 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         debug_assert_eq!(module.globals.len(), 3);
         module.globals.push((4096, None));
     }
-    let h2 = FuncType { params: vec![Ty::I64, Ty::I64], results: vec![Ty::I64] };
+    let h2 = FuncType {
+        params: vec![Ty::I64, Ty::I64],
+        results: vec![Ty::I64],
+    };
     let mulhu = module.add_func(h2.clone(), mulhu_body(false));
     let mulhs = module.add_func(h2, mulhu_body(true));
     if need_mx_helpers {
@@ -1549,7 +2156,16 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         c.i64_const(0x8000_0000);
         c.end();
         c.end();
-        mx_slow_i64 = module.add_func(FuncType { params: vec![Ty::I32, Ty::F64, Ty::F64], results: vec![Ty::I64] }, Body { locals: vec![], code: c });
+        mx_slow_i64 = module.add_func(
+            FuncType {
+                params: vec![Ty::I32, Ty::F64, Ty::F64],
+                results: vec![Ty::I64],
+            },
+            Body {
+                locals: vec![],
+                code: c,
+            },
+        );
     }
     // decision 0181: the directed-rounding helpers (hybrid mode) + outlined MXCSR window/cold helpers
     if c_mode {
@@ -1559,11 +2175,18 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     // decision 0285: the shared helper of the typed indirect call: landing / hook / pseudo-VA checks, then the table of adapters (hashed by the target)
-    let ut_ft = FuncType { params: vec![Ty::I64; 7], results: vec![Ty::I32, Ty::I64] };
+    let ut_ft = FuncType {
+        params: vec![Ty::I64; 7],
+        results: vec![Ty::I32, Ty::I64],
+    };
     let mut ti_k = 0u32;
     let ti_helper = if typed {
         let (_lim, landing, hook) = typed_cfg.unwrap();
-        ti_k = (8 * fit.len() as u32).max(16).next_power_of_two().trailing_zeros().min(16);
+        ti_k = (8 * fit.len() as u32)
+            .max(16)
+            .next_power_of_two()
+            .trailing_zeros()
+            .min(16);
         let ut_idx = module.type_index(ut_ft.clone());
         let mut c = Code::new();
         let l_off = c.tls_or_abs(0x358, landing);
@@ -1593,12 +2216,21 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         c.i32_const((32 - ti_k) as i32);
         c.i32_shr_u();
         c.call_indirect(ut_idx, 0);
-        module.add_func(ut_ft.clone(), Body { locals: vec![], code: c })
+        module.add_func(
+            ut_ft.clone(),
+            Body {
+                locals: vec![],
+                code: c,
+            },
+        )
     } else {
         0
     };
     // Emit pre-body () -> () stubs for pruned entries, SEH entries, uncompiled interp fallbacks, and compiled hook/HLE entries so direct calls route through ext_idx.
-    let void_ft = FuncType { params: vec![], results: vec![] };
+    let void_ft = FuncType {
+        params: vec![],
+        results: vec![],
+    };
     let mut interp_stubs: HashMap<u64, u32> = HashMap::new();
     if hybrid {
         for &k in &prune_entries {
@@ -1606,7 +2238,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             c.i64_const(k as i64);
             c.call(prune_stop);
             c.unreachable();
-            let idx = module.add_func(void_ft.clone(), Body { locals: vec![], code: c });
+            let idx = module.add_func(
+                void_ft.clone(),
+                Body {
+                    locals: vec![],
+                    code: c,
+                },
+            );
             if conf.names {
                 module.names.push((idx, format!("f_{k:x}")));
             }
@@ -1619,7 +2257,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             let mut c = Code::new();
             c.i64_const(k as i64);
             c.call(seh_run);
-            let idx = module.add_func(void_ft.clone(), Body { locals: vec![], code: c });
+            let idx = module.add_func(
+                void_ft.clone(),
+                Body {
+                    locals: vec![],
+                    code: c,
+                },
+            );
             if conf.names {
                 module.names.push((idx, format!("f_{k:x}")));
             }
@@ -1700,8 +2344,12 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                     && ins.op_register(0) == iced_x86::Register::EAX
                     && ins.op_kind(1) == iced_x86::OpKind::Memory
                     && matches!(ins.memory_segment(), iced_x86::Register::None | iced_x86::Register::DS)
-                    && ((ins.memory_base() == iced_x86::Register::RCX && ins.memory_index() == iced_x86::Register::RCX && ins.memory_index_scale() == 1)
-                        || (ins.memory_base() == iced_x86::Register::None && ins.memory_index() == iced_x86::Register::RCX && ins.memory_index_scale() == 2))
+                    && ((ins.memory_base() == iced_x86::Register::RCX
+                        && ins.memory_index() == iced_x86::Register::RCX
+                        && ins.memory_index_scale() == 1)
+                        || (ins.memory_base() == iced_x86::Register::None
+                            && ins.memory_index() == iced_x86::Register::RCX
+                            && ins.memory_index_scale() == 2))
                 {
                     if let Ok(disp) = i32::try_from(ins.memory_displacement64() as i64) {
                         fast_ind_leaves.push((k, disp));
@@ -1712,12 +2360,66 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         fast_ind_leaves.sort();
         fast_ind_leaves.truncate(4);
     }
-    let cx = Ctx { c_mode, single_thread_rmw, tls_shared, c_imp: &c_imp, c_dispatch, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice, hyb_cas, hyb_xchg, hyb_xadd, hyb_cmpxchg16b, site_overrides: &site_ov_map, site_store32, setjmp_landings: &setjmp_landings, landing_run };
+    let cx = Ctx {
+        c_mode,
+        single_thread_rmw,
+        tls_shared,
+        c_imp: &c_imp,
+        c_dispatch,
+        ext: &ext_idx,
+        hybrid_r,
+        sigs,
+        fidx: &fidx,
+        opts: &opts,
+        dry: false,
+        ui_ty,
+        text_lo: text_lo as u32,
+        mulhu,
+        mulhs,
+        import_sites: &import_sites,
+        import_idx: &import_idx,
+        mx_window: c_mode && conf.hybrid_mx.is_some(),
+        mx_slow_i64,
+        census: false,
+        hybrid_x: conf.hybrid_x.unwrap_or(0),
+        xplans: &xplans,
+        mx_addr: mx_cfg.map_or(0, |m| m.0),
+        mx_buf: mx_cfg.map_or(0, |m| m.1),
+        mx_hyb,
+        mx_ld,
+        mx_st,
+        x87_ld,
+        x87_st,
+        progress_addr: conf.hybrid_progress.unwrap_or(0),
+        gs_ld,
+        ti_helper,
+        fast_ind_leaves: &fast_ind_leaves,
+        ti_limit,
+        ti_landing,
+        ti_hook,
+        loop_slice,
+        hyb_cas,
+        hyb_xchg,
+        hyb_xadd,
+        hyb_cmpxchg16b,
+        site_overrides: &site_ov_map,
+        site_store32,
+        setjmp_landings: &setjmp_landings,
+        landing_run,
+    };
     let mut rows: Vec<FnRow> = Vec::new();
     for &k in &closed {
         let f = &funs[&k];
         let mut st = LowerStats::default();
-        let body = lower::lower(&f.fun, f.cfg.as_ref().unwrap(), f.fl.as_ref().unwrap(), sigs[&k], &cx, &skip[&k], &mut st);
+        let body = lower::lower(
+            &f.fun,
+            f.cfg.as_ref().unwrap(),
+            f.fl.as_ref().unwrap(),
+            sigs[&k],
+            &cx,
+            &skip[&k],
+            &mut st,
+        );
         match body {
             Ok(b) => {
                 let size = b.code.len();
@@ -1751,10 +2453,17 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                     indirect: String::new(),
                 });
             }
-            Err(e) => return Err(format!("internal: closed function {k:#x} failed in the real lowering: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "internal: closed function {k:#x} failed in the real lowering: {e}"
+                ))
+            }
         }
     }
-    rep.code_bytes = module.bodies[n_helpers as usize..].iter().map(|b| b.code.len() + 1).sum();
+    rep.code_bytes = module.bodies[n_helpers as usize..]
+        .iter()
+        .map(|b| b.code.len() + 1)
+        .sum();
     if typed {
         // decision 0285: one adapter per fitting function (key check, progress count and slice as fle_dispatch does after a lookup that hit, then the typed body), a bucket for the functions that share a slot, `miss` for the empty slots
         let (lim, _landing, _hook) = typed_cfg.unwrap();
@@ -1764,7 +2473,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             let mut c = Code::new();
             c.i32_const(0);
             c.i64_const(0);
-            module.add_func(ut_ft.clone(), Body { locals: vec![], code: c })
+            module.add_func(
+                ut_ft.clone(),
+                Body {
+                    locals: vec![],
+                    code: c,
+                },
+            )
         };
         let mut adapters: HashMap<u64, u32> = HashMap::new();
         for &k in &fit {
@@ -1814,14 +2529,22 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                 Some(j) => c.local_get(7 + j as u32),
                 None => c.local_get(5),
             }
-            let idx = module.add_func(ut_ft.clone(), Body { locals: vec![(res.len() as u32 + 1, Ty::I64)], code: c });
+            let idx = module.add_func(
+                ut_ft.clone(),
+                Body {
+                    locals: vec![(res.len() as u32 + 1, Ty::I64)],
+                    code: c,
+                },
+            );
             if conf.names {
                 module.names.push((idx, format!("ia_{k:x}")));
             }
             adapters.insert(k, idx);
         }
         let m = 1usize << ti_k;
-        let slot = |va: u64| -> usize { (((va as u32).wrapping_sub(text_lo as u32)).wrapping_mul(0x9E37_79B1) >> (32 - ti_k)) as usize };
+        let slot = |va: u64| -> usize {
+            (((va as u32).wrapping_sub(text_lo as u32)).wrapping_mul(0x9E37_79B1) >> (32 - ti_k)) as usize
+        };
         let mut slots: Vec<Vec<u64>> = vec![Vec::new(); m];
         for &k in &fit {
             slots[slot(k)].push(k);
@@ -1851,7 +2574,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                     }
                     c.i32_const(0);
                     c.i64_const(0);
-                    table[si] = module.add_func(ut_ft.clone(), Body { locals: vec![(1, Ty::I32), (1, Ty::I64)], code: c });
+                    table[si] = module.add_func(
+                        ut_ft.clone(),
+                        Body {
+                            locals: vec![(1, Ty::I32), (1, Ty::I64)],
+                            code: c,
+                        },
+                    );
                     n_buckets += 1;
                     max_bucket = max_bucket.max(n);
                 }
@@ -1860,7 +2589,11 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         module.table_size = Some(m as u32);
         module.elems = vec![(0, table)];
         rep.indirect_adapters = fit.len();
-        rep.adapter_bytes = module.bodies[n_before..].iter().map(|b| b.code.len() + 1).sum::<usize>() + 3 * m;
+        rep.adapter_bytes = module.bodies[n_before..]
+            .iter()
+            .map(|b| b.code.len() + 1)
+            .sum::<usize>()
+            + 3 * m;
         rep.typed_slots = m;
         rep.typed_buckets = n_buckets;
         rep.typed_max_bucket = max_bucket;
@@ -1899,10 +2632,14 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         if (real_in & !fits != 0 && !conf.adapt_all) || pres[&k] & CALLEE_SAVED != CALLEE_SAVED {
             rep.nonconforming += 1;
             if real_in & !fits != 0 {
-                *rep.nonconf_reasons.entry(format!("reads {:#06x}", real_in & !fits)).or_insert(0) += 1;
+                *rep.nonconf_reasons
+                    .entry(format!("reads {:#06x}", real_in & !fits))
+                    .or_insert(0) += 1;
             }
             if pres[&k] & CALLEE_SAVED != CALLEE_SAVED {
-                *rep.nonconf_reasons.entry(format!("does not preserve {:#06x}", !pres[&k] & CALLEE_SAVED)).or_insert(0) += 1;
+                *rep.nonconf_reasons
+                    .entry(format!("does not preserve {:#06x}", !pres[&k] & CALLEE_SAVED))
+                    .or_insert(0) += 1;
             }
             continue;
         }
@@ -1927,7 +2664,11 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             Some(j) => c.local_get(6 + j as u32),
             None => c.local_get(5),
         }
-        let locals = if res.is_empty() { vec![] } else { vec![(res.len() as u32, Ty::I64)] };
+        let locals = if res.is_empty() {
+            vec![]
+        } else {
+            vec![(res.len() as u32, Ty::I64)]
+        };
         let idx = module.add_func(ui.clone(), Body { locals, code: c });
         if conf.names {
             module.names.push((idx, format!("ia_{k:x}")));
@@ -1947,7 +2688,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         c.call(ext_idx[&k]);
         let o = c.reg_base(r as u32);
         c.i64_load(o);
-        let idx = module.add_func(ui.clone(), Body { locals: vec![], code: c });
+        let idx = module.add_func(
+            ui.clone(),
+            Body {
+                locals: vec![],
+                code: c,
+            },
+        );
         if conf.names {
             module.names.push((idx, format!("ia_{k:x}")));
         }
@@ -1964,7 +2711,10 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let mut exports: Vec<(String, u32)> = Vec::new();
     let n_before_test = module.funcs.len();
     if conf.export.is_some() {
-        let u = FuncType { params: vec![Ty::I64; 16], results: vec![Ty::I64; 16] };
+        let u = FuncType {
+            params: vec![Ty::I64; 16],
+            results: vec![Ty::I64; 16],
+        };
         for &k in &closed {
             if !exported(k) {
                 continue;
@@ -1982,7 +2732,13 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             for r in 0..16 {
                 c.local_get(r);
             }
-            let idx = module.add_func(u.clone(), Body { locals: vec![], code: c });
+            let idx = module.add_func(
+                u.clone(),
+                Body {
+                    locals: vec![],
+                    code: c,
+                },
+            );
             if conf.names {
                 module.names.push((idx, format!("t_{k:x}")));
             }
@@ -2080,7 +2836,16 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                 c.call(ti_slice);
                 c.end();
                 c.end();
-                Some(module.add_func(FuncType { params: vec![Ty::I32], results: vec![] }, Body { locals: vec![(1, Ty::I64)], code: c }))
+                Some(module.add_func(
+                    FuncType {
+                        params: vec![Ty::I32],
+                        results: vec![],
+                    },
+                    Body {
+                        locals: vec![(1, Ty::I64)],
+                        code: c,
+                    },
+                ))
             } else {
                 None
             };
@@ -2135,18 +2900,36 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                 if direct.is_empty() && !reason.starts_with("calls a function") && !reason.starts_with("tail-jumps") {
                     direct.push(reason.clone());
                 }
-                all_rows.push(FnRow { va: k, insns: f.fun.nodes.len(), native_bytes: f.fun.bytes(), status: reason, direct, callees: if conf.census { call_targets(&f.fun) } else { vec![] }, sig_in: sigs.get(&k).map_or(0, |g| g.inr), sig_out: sigs.get(&k).map_or(0, |g| g.out), ..Default::default() });
+                all_rows.push(FnRow {
+                    va: k,
+                    insns: f.fun.nodes.len(),
+                    native_bytes: f.fun.bytes(),
+                    status: reason,
+                    direct,
+                    callees: if conf.census { call_targets(&f.fun) } else { vec![] },
+                    sig_in: sigs.get(&k).map_or(0, |g| g.inr),
+                    sig_out: sigs.get(&k).map_or(0, |g| g.out),
+                    ..Default::default()
+                });
             }
         } else {
             let reason = "not selected for the new backend (hybrid)".to_string();
             let c = rep.reasons.entry(first_word(&reason)).or_insert((0, 0));
             c.0 += 1;
-            all_rows.push(FnRow { va: k, status: reason, ..Default::default() });
+            all_rows.push(FnRow {
+                va: k,
+                status: reason,
+                ..Default::default()
+            });
         }
     }
     rep.rows = all_rows;
     let fidx_out: BTreeMap<u64, u32> = fidx.into_iter().collect();
-    Ok(Compiled { wasm, report: rep, fidx: fidx_out })
+    Ok(Compiled {
+        wasm,
+        report: rep,
+        fidx: fidx_out,
+    })
 }
 
 /// Emits a `() -> ()` wrapper loading `R[]` -> `body_idx` -> storing `R[]`, with optional hook-point and HLE entry guards.
@@ -2164,7 +2947,9 @@ fn emit_body_wrapper(
     let r = hybrid_r as i32;
     let res = sg.results();
     let rsp_local = res.len() as u32;
-    let cs: Vec<usize> = (0..16).filter(|&x| (CALLEE_SAVED & (1 << x)) != 0 && x != RSP && !res.contains(&x)).collect();
+    let cs: Vec<usize> = (0..16)
+        .filter(|&x| (CALLEE_SAVED & (1 << x)) != 0 && x != RSP && !res.contains(&x))
+        .collect();
     let n_i64 = res.len() as u32 + 1 + cs.len() as u32;
     let hk_local = n_i64;
     let total_i64 = n_i64 + if hook.is_some() { 1 } else { 0 };
@@ -2233,7 +3018,13 @@ fn emit_body_wrapper(
         locals.push((1, Ty::I32));
         wasm::TLS_LOCAL.with(|x| x.set(u32::MAX));
     }
-    let idx = module.add_func(FuncType { params: vec![], results: vec![] }, Body { locals, code: c });
+    let idx = module.add_func(
+        FuncType {
+            params: vec![],
+            results: vec![],
+        },
+        Body { locals, code: c },
+    );
     if let Some(nm) = name {
         module.names.push((idx, nm));
     }
@@ -2251,7 +3042,9 @@ fn emit_sig_trampoline(module: &mut Module, body_ty: u32, sg: Sig, hybrid_r: u32
     let r = hybrid_r as i32;
     let res = sg.results();
     let rsp_local = 1 + res.len() as u32;
-    let cs: Vec<usize> = (0..16).filter(|&x| (CALLEE_SAVED & (1 << x)) != 0 && x != RSP && !res.contains(&x)).collect();
+    let cs: Vec<usize> = (0..16)
+        .filter(|&x| (CALLEE_SAVED & (1 << x)) != 0 && x != RSP && !res.contains(&x))
+        .collect();
     let total_i64 = res.len() as u32 + 1 + cs.len() as u32;
     let tls = wasm::TLS_ON.with(|x| x.get()) != 0;
     let tb = 1 + total_i64;
@@ -2300,35 +3093,74 @@ fn emit_sig_trampoline(module: &mut Module, body_ty: u32, sg: Sig, hybrid_r: u32
         locals.push((1, Ty::I32));
         wasm::TLS_LOCAL.with(|x| x.set(u32::MAX));
     }
-    module.add_func(FuncType { params: vec![Ty::I32], results: vec![] }, Body { locals, code: c })
+    module.add_func(
+        FuncType {
+            params: vec![Ty::I32],
+            results: vec![],
+        },
+        Body { locals, code: c },
+    )
 }
 
 /// Emits an O(1) hash-table dispatcher function.
 /// - `with_mode = true`: `(va: i32, mode: i32) -> i32` (`mode=0` call, `mode=1` progress tick + call, `mode=2` query presence only).
 /// - `with_mode = false`: `(va: i32) -> i32` (used for `fle_direct_seh_body`).
-fn emit_dispatch_table(module: &mut Module, entries: &[(u64, DispatchTarget)], text_lo: u64, text_hi: u64, tick: Option<u32>, with_mode: bool) -> u32 {
+fn emit_dispatch_table(
+    module: &mut Module,
+    entries: &[(u64, DispatchTarget)],
+    text_lo: u64,
+    text_hi: u64,
+    tick: Option<u32>,
+    with_mode: bool,
+) -> u32 {
     let ft = if with_mode {
-        FuncType { params: vec![Ty::I32, Ty::I32], results: vec![Ty::I32] }
+        FuncType {
+            params: vec![Ty::I32, Ty::I32],
+            results: vec![Ty::I32],
+        }
     } else {
-        FuncType { params: vec![Ty::I32], results: vec![Ty::I32] }
+        FuncType {
+            params: vec![Ty::I32],
+            results: vec![Ty::I32],
+        }
     };
     if entries.is_empty() {
         let mut c = Code::new();
         c.i32_const(0);
-        return module.add_func(ft, Body { locals: vec![], code: c });
+        return module.add_func(
+            ft,
+            Body {
+                locals: vec![],
+                code: c,
+            },
+        );
     }
     let lo = entries.iter().map(|&(v, _)| v).fold(text_lo, u64::min);
-    let hi = entries.iter().map(|&(v, _)| v.saturating_add(1)).fold(text_hi, u64::max);
+    let hi = entries
+        .iter()
+        .map(|&(v, _)| v.saturating_add(1))
+        .fold(text_hi, u64::max);
     let span = (hi - lo) as u32;
-    let k = ((entries.len() as u32) / 4).max(4).next_power_of_two().trailing_zeros().clamp(2, 15);
+    let k = ((entries.len() as u32) / 4)
+        .max(4)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(2, 15);
     let m = 1usize << k;
     let slot_ty = module.type_index(ft.clone());
     let miss = {
         let mut c = Code::new();
         c.i32_const(0);
-        module.add_func(ft.clone(), Body { locals: vec![], code: c })
+        module.add_func(
+            ft.clone(),
+            Body {
+                locals: vec![],
+                code: c,
+            },
+        )
     };
-    let slot_of = |va: u64| -> usize { (((va as u32).wrapping_sub(lo as u32)).wrapping_mul(0x9E37_79B1) >> (32 - k)) as usize };
+    let slot_of =
+        |va: u64| -> usize { (((va as u32).wrapping_sub(lo as u32)).wrapping_mul(0x9E37_79B1) >> (32 - k)) as usize };
     let mut buckets: Vec<Vec<(u64, DispatchTarget)>> = vec![Vec::new(); m];
     for &(va, tgt) in entries {
         buckets[slot_of(va)].push((va, tgt));
@@ -2369,7 +3201,13 @@ fn emit_dispatch_table(module: &mut Module, entries: &[(u64, DispatchTarget)], t
             c.end();
         }
         c.i32_const(0);
-        table[si] = module.add_func(ft.clone(), Body { locals: vec![], code: c });
+        table[si] = module.add_func(
+            ft.clone(),
+            Body {
+                locals: vec![],
+                code: c,
+            },
+        );
     }
     let base = module.table_size.unwrap_or(0);
     module.table_size = Some(base + m as u32);
@@ -2400,7 +3238,13 @@ fn emit_dispatch_table(module: &mut Module, entries: &[(u64, DispatchTarget)], t
         c.i32_add();
     }
     c.call_indirect(slot_ty, 0);
-    module.add_func(ft, Body { locals: vec![(1, Ty::I32)], code: c })
+    module.add_func(
+        ft,
+        Body {
+            locals: vec![(1, Ty::I32)],
+            code: c,
+        },
+    )
 }
 
 /// Backward liveness of the registers of one function. Returns the registers live at entry, for each direct call or tail call the registers
@@ -2426,7 +3270,14 @@ fn liveness(
     let mut in_w = vec![0u16; n];
     let mut calls: Vec<(u64, u16)> = Vec::new();
     let mut ind: Vec<u16> = Vec::new();
-    let sig_of = |g: u64| sigs.get(&g).copied().unwrap_or(Sig { inr: ALL_REGS, ins: ARG_REGS | (1 << RAX), out: VOLATILE, rsp: 0 });
+    let sig_of = |g: u64| {
+        sigs.get(&g).copied().unwrap_or(Sig {
+            inr: ALL_REGS,
+            ins: ARG_REGS | (1 << RAX),
+            out: VOLATILE,
+            rsp: 0,
+        })
+    };
     let mod_of = |g: u64| !pres.get(&g).copied().unwrap_or(0) & ALL_REGS;
     let mut changed = true;
     while changed {
@@ -2450,9 +3301,19 @@ fn liveness(
                     continue;
                 }
                 ir::Term::TailImport(_) | ir::Term::TailIndirect => {
-                    let tr = if matches!(bl.term, ir::Term::TailIndirect) { effs[bl.insns.last().unwrap()].reads } else { 0 };
+                    let tr = if matches!(bl.term, ir::Term::TailIndirect) {
+                        effs[bl.insns.last().unwrap()].reads
+                    } else {
+                        0
+                    };
                     let vs = (out_f & !(1 << RAX)) | tr;
-                    let vw = vs | ARG_REGS | if INDIRECT_READS_RAX.with(|x| x.get()) { 1 << RAX } else { 0 };
+                    let vw = vs
+                        | ARG_REGS
+                        | if INDIRECT_READS_RAX.with(|x| x.get()) {
+                            1 << RAX
+                        } else {
+                            0
+                        };
                     ind.push(0);
                     if vs != in_s[b] || vw != in_w[b] {
                         in_s[b] = vs;
@@ -2461,7 +3322,10 @@ fn liveness(
                     }
                     continue;
                 }
-                _ => bl.succs.iter().fold((0u16, 0u16), |a, &x| (a.0 | in_s[x], a.1 | in_w[x])),
+                _ => bl
+                    .succs
+                    .iter()
+                    .fold((0u16, 0u16), |a, &x| (a.0 | in_s[x], a.1 | in_w[x])),
             };
             for &va in bl.insns.iter().rev() {
                 let i = f.fun.insn(va);
@@ -2482,7 +3346,14 @@ fn liveness(
                     ind.push(s);
                     let kill = (1 << RAX) | (1 << 10) | (1 << 11) | ARG_REGS;
                     s = (s & !kill) | effs[&va].reads;
-                    w = (w & !kill) | effs[&va].reads | ARG_REGS | if INDIRECT_READS_RAX.with(|x| x.get()) { 1 << RAX } else { 0 };
+                    w = (w & !kill)
+                        | effs[&va].reads
+                        | ARG_REGS
+                        | if INDIRECT_READS_RAX.with(|x| x.get()) {
+                            1 << RAX
+                        } else {
+                            0
+                        };
                     continue;
                 }
                 let mut e = effs[&va];
@@ -2586,7 +3457,10 @@ fn mulhu_body(signed: bool) -> Body {
         c.i64_and();
         c.i64_sub();
     }
-    Body { locals: vec![(6, Ty::I64)], code: c }
+    Body {
+        locals: vec![(6, Ty::I64)],
+        code: c,
+    }
 }
 
 /// XMM registers are v128 locals of the function and no XMM value crosses a function boundary: none may be live into the function or live
@@ -2634,12 +3508,27 @@ mod tests {
     #[test]
     fn liveness_opaque_tail_callee_uses_conservative_sig() {
         let blocks = vec![
-            ir::Block { start: 0x1000, insns: vec![], term: ir::Term::Jmp(1), succs: vec![1] },
-            ir::Block { start: 0x2000, insns: vec![], term: ir::Term::Tail(0x2000), succs: vec![] },
+            ir::Block {
+                start: 0x1000,
+                insns: vec![],
+                term: ir::Term::Jmp(1),
+                succs: vec![1],
+            },
+            ir::Block {
+                start: 0x2000,
+                insns: vec![],
+                term: ir::Term::Tail(0x2000),
+                succs: vec![],
+            },
         ];
         let cfg = cfg::analyze(&blocks).unwrap();
         let f = F {
-            fun: ir::Fun { entry: 0x1000, nodes: BTreeMap::new(), blocks, demoted: HashSet::new() },
+            fun: ir::Fun {
+                entry: 0x1000,
+                nodes: BTreeMap::new(),
+                blocks,
+                demoted: HashSet::new(),
+            },
             cfg: Some(cfg),
             fl: None,
             err: None,
@@ -2654,8 +3543,15 @@ mod tests {
         let noreturn = HashSet::new();
         let skip = HashSet::new();
         let (in_w, in_s, calls, _) = liveness(&f, &effs, &sigs, &pres, &noreturn, 1 << RAX, &skip);
-        assert_eq!(in_w, ALL_REGS, "weak liveness must spill all GPRs into an opaque tail callee");
-        assert_eq!(in_s, ARG_REGS | (1 << RAX), "strict liveness must demand Win64 arg regs + rax");
+        assert_eq!(
+            in_w, ALL_REGS,
+            "weak liveness must spill all GPRs into an opaque tail callee"
+        );
+        assert_eq!(
+            in_s,
+            ARG_REGS | (1 << RAX),
+            "strict liveness must demand Win64 arg regs + rax"
+        );
         assert_eq!(calls, vec![(0x2000, 1 << RAX)]);
     }
 }

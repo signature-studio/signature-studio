@@ -6,7 +6,7 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use crate::alu::calc_ea;
-use crate::flags::{eval_cc, CF, OF, PF, SF, AF, ZF};
+use crate::flags::{eval_cc, AF, CF, OF, PF, SF, ZF};
 use crate::{FleCtx, Host, RAX};
 
 const ADD: u32 = 0;
@@ -67,7 +67,9 @@ mod stub {
     pub unsafe fn fle_x87_com_st(i: u32, pops: u32, unordered: u32) {}
     pub unsafe fn fle_x87_com_m(a: u64, size: u32, pop: u32) {}
     pub unsafe fn fle_x87_com_i(a: u64, size: u32, pop: u32) {}
-    pub unsafe fn fle_x87_comi(i: u32, pop: u32, unordered: u32) -> u32 { 0 }
+    pub unsafe fn fle_x87_comi(i: u32, pop: u32, unordered: u32) -> u32 {
+        0
+    }
     pub unsafe fn fle_x87_ftst() {}
     pub unsafe fn fle_x87_fxam() {}
     pub unsafe fn fle_x87_fxch(i: u32) {}
@@ -82,7 +84,9 @@ mod stub {
     pub unsafe fn fle_x87_store_cw(a: u64) {}
     pub unsafe fn fle_x87_load_cw(a: u64) {}
     pub unsafe fn fle_x87_store_sw(a: u64) {}
-    pub unsafe fn fle_x87_sw() -> u16 { 0 }
+    pub unsafe fn fle_x87_sw() -> u16 {
+        0
+    }
     pub unsafe fn fle_x87_clex() {}
     pub unsafe fn fle_x87_init() {}
 }
@@ -91,7 +95,11 @@ use stub::*;
 
 fn st_idx(insn: &Instruction, op: u32) -> u32 {
     let r = insn.op_register(op);
-    if r.is_st() { r as u32 - Register::ST0 as u32 } else { 0 }
+    if r.is_st() {
+        r as u32 - Register::ST0 as u32
+    } else {
+        0
+    }
 }
 
 fn sti_op(insn: &Instruction) -> u32 {
@@ -102,7 +110,7 @@ fn sti_op(insn: &Instruction) -> u32 {
     }
 }
 
-fn exec_arith<H: Host>(ctx: &mut FleCtx, insn: &Instruction, op: u32, pop: bool, int_mem: bool) {
+fn exec_arith(ctx: &mut FleCtx, insn: &Instruction, op: u32, pop: bool, int_mem: bool) {
     unsafe {
         if insn.op_count() > 0 && insn.op_kind(0) == OpKind::Memory {
             let ea = calc_ea(ctx, insn);
@@ -159,12 +167,12 @@ pub fn exec_x87<H: Host>(ctx: &mut FleCtx, _host: &mut H, insn: &Instruction) ->
                 let trunc = (m == M::Fisttp) as u32;
                 fle_x87_fist(calc_ea(ctx, insn), insn.memory_size().size() as u32, pop, trunc);
             }
-            M::Fadd | M::Faddp | M::Fiadd => exec_arith::<H>(ctx, insn, ADD, m == M::Faddp, m == M::Fiadd),
-            M::Fsub | M::Fsubp | M::Fisub => exec_arith::<H>(ctx, insn, SUB, m == M::Fsubp, m == M::Fisub),
-            M::Fsubr | M::Fsubrp | M::Fisubr => exec_arith::<H>(ctx, insn, SUBR, m == M::Fsubrp, m == M::Fisubr),
-            M::Fmul | M::Fmulp | M::Fimul => exec_arith::<H>(ctx, insn, MUL, m == M::Fmulp, m == M::Fimul),
-            M::Fdiv | M::Fdivp | M::Fidiv => exec_arith::<H>(ctx, insn, DIV, m == M::Fdivp, m == M::Fidiv),
-            M::Fdivr | M::Fdivrp | M::Fidivr => exec_arith::<H>(ctx, insn, DIVR, m == M::Fdivrp, m == M::Fidivr),
+            M::Fadd | M::Faddp | M::Fiadd => exec_arith(ctx, insn, ADD, m == M::Faddp, m == M::Fiadd),
+            M::Fsub | M::Fsubp | M::Fisub => exec_arith(ctx, insn, SUB, m == M::Fsubp, m == M::Fisub),
+            M::Fsubr | M::Fsubrp | M::Fisubr => exec_arith(ctx, insn, SUBR, m == M::Fsubrp, m == M::Fisubr),
+            M::Fmul | M::Fmulp | M::Fimul => exec_arith(ctx, insn, MUL, m == M::Fmulp, m == M::Fimul),
+            M::Fdiv | M::Fdivp | M::Fidiv => exec_arith(ctx, insn, DIV, m == M::Fdivp, m == M::Fidiv),
+            M::Fdivr | M::Fdivrp | M::Fidivr => exec_arith(ctx, insn, DIVR, m == M::Fdivrp, m == M::Fidivr),
             M::Fcom | M::Fcomp | M::Fcompp | M::Fucom | M::Fucomp | M::Fucompp => {
                 let unordered = matches!(m, M::Fucom | M::Fucomp | M::Fucompp) as u32;
                 let pops = match m {
@@ -179,7 +187,11 @@ pub fn exec_x87<H: Host>(ctx: &mut FleCtx, _host: &mut H, insn: &Instruction) ->
                 }
             }
             M::Ficom | M::Ficomp => {
-                fle_x87_com_i(calc_ea(ctx, insn), insn.memory_size().size() as u32, (m == M::Ficomp) as u32);
+                fle_x87_com_i(
+                    calc_ea(ctx, insn),
+                    insn.memory_size().size() as u32,
+                    (m == M::Ficomp) as u32,
+                );
             }
             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
                 let pop = matches!(m, M::Fcomip | M::Fucomip) as u32;

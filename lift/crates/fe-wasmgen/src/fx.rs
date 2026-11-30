@@ -8,7 +8,7 @@ pub const RCX: usize = 1;
 pub const RDX: usize = 2;
 
 /// The mask of general registers other than RSP (RSP is a parameter of every function and is not tracked by the liveness).
-pub const ALL_REGS: u16 = 0xffff & !(1 << RSP);
+pub const ALL_REGS: u16 = !(1 << RSP);
 
 pub const CF: u8 = 1;
 pub const PF: u8 = 2;
@@ -92,9 +92,17 @@ pub struct Fx {
     fac: InstructionInfoFactory,
 }
 
+impl Default for Fx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Fx {
     pub fn new() -> Self {
-        Fx { fac: InstructionInfoFactory::new() }
+        Fx {
+            fac: InstructionInfoFactory::new(),
+        }
     }
 
     /// True when the instruction writes RSP other than through push/pop/call/ret.
@@ -104,7 +112,8 @@ impl Fx {
             return false;
         }
         self.fac.info(i).used_registers().iter().any(|ur| {
-            gpr(ur.register()) == Some(RSP) && !matches!(ur.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess)
+            gpr(ur.register()) == Some(RSP)
+                && !matches!(ur.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess)
         })
     }
 
@@ -185,14 +194,32 @@ impl Fx {
         // idioms that do not depend on the old value of the register
         {
             use Mnemonic as M;
-            let dst32 = i.op_count() == 2 && i.op_kind(0) == OpKind::Register && i.op_register(0).size() >= 4 && gpr(i.op_register(0)).map_or(false, |n| n != RSP);
+            let dst32 = i.op_count() == 2
+                && i.op_kind(0) == OpKind::Register
+                && i.op_register(0).size() >= 4
+                && gpr(i.op_register(0)).is_some_and(|n| n != RSP);
             if dst32 {
                 let bit = 1u16 << gpr(i.op_register(0)).unwrap();
                 let same = i.op_kind(1) == OpKind::Register && i.op_register(0) == i.op_register(1);
-                let imm = matches!(i.op_kind(1), OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64);
-                let all_ones = imm && (if i.op_register(0).size() == 8 { i.immediate(1) == u64::MAX } else { i.immediate(1) as u32 == u32::MAX });
+                let imm = matches!(
+                    i.op_kind(1),
+                    OpKind::Immediate8
+                        | OpKind::Immediate8to32
+                        | OpKind::Immediate8to64
+                        | OpKind::Immediate32
+                        | OpKind::Immediate32to64
+                );
+                let all_ones = imm
+                    && (if i.op_register(0).size() == 8 {
+                        i.immediate(1) == u64::MAX
+                    } else {
+                        i.immediate(1) as u32 == u32::MAX
+                    });
                 let zero = imm && i.immediate(1) == 0;
-                if (matches!(i.mnemonic(), M::Xor | M::Sub) && same) || (i.mnemonic() == M::Or && all_ones) || (i.mnemonic() == M::And && zero) {
+                if (matches!(i.mnemonic(), M::Xor | M::Sub) && same)
+                    || (i.mnemonic() == M::Or && all_ones)
+                    || (i.mnemonic() == M::And && zero)
+                {
                     e.reads &= !bit;
                     e.defs |= bit;
                 }
@@ -200,7 +227,8 @@ impl Fx {
         }
         e.flags_r = map_flags(i.rflags_read());
         e.flags_w = map_flags(i.rflags_modified());
-        e.flags_def = map_flags(i.rflags_written() | i.rflags_cleared() | i.rflags_set()) & !map_flags(i.rflags_undefined());
+        e.flags_def =
+            map_flags(i.rflags_written() | i.rflags_cleared() | i.rflags_set()) & !map_flags(i.rflags_undefined());
         e
     }
 }
@@ -211,11 +239,16 @@ pub fn xmm_full_write(i: &Instruction) -> bool {
     use Mnemonic as M;
     match i.mnemonic() {
         M::Movups | M::Movaps | M::Movdqa | M::Movdqu | M::Movapd | M::Movupd | M::Lddqu => true,
-        M::Cvtdq2ps | M::Cvtdq2pd | M::Cvtps2pd | M::Cvtpd2ps | M::Cvttpd2dq | M::Cvtpd2dq | M::Sqrtpd | M::Sqrtps => i.op_kind(0) == OpKind::Register,
+        M::Cvtdq2ps | M::Cvtdq2pd | M::Cvtps2pd | M::Cvtpd2ps | M::Cvttpd2dq | M::Cvtpd2dq | M::Sqrtpd | M::Sqrtps => {
+            i.op_kind(0) == OpKind::Register
+        }
         M::Movd | M::Movq => i.op_kind(0) == OpKind::Register && i.op_register(0).is_xmm(),
         M::Movsd | M::Movss => i.op_count() == 2 && i.op_kind(1) == OpKind::Memory,
         M::Xorps | M::Xorpd | M::Pxor | M::Psubb | M::Psubd => {
-            i.op_count() == 2 && i.op_kind(0) == OpKind::Register && i.op_kind(1) == OpKind::Register && i.op_register(0) == i.op_register(1)
+            i.op_count() == 2
+                && i.op_kind(0) == OpKind::Register
+                && i.op_kind(1) == OpKind::Register
+                && i.op_register(0) == i.op_register(1)
         }
         _ => false,
     }

@@ -222,7 +222,11 @@ fn rcr_mul_ptest_match_architecture() {
         .arg(&w3)
         .output()
         .unwrap();
-    assert!(o3.status.success(), "ptest node: {}", String::from_utf8_lossy(&o3.stderr));
+    assert!(
+        o3.status.success(),
+        "ptest node: {}",
+        String::from_utf8_lossy(&o3.stderr)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -321,7 +325,10 @@ fn inline_tiny_live_flag_helper_compiles_caller() {
         0xc3, // ret
     ];
     let comp = compile(&pe_multi(&[(0, &caller), (0x20, &helper)]), &[], &[], &hyb_conf()).unwrap();
-    assert!(comp.fidx.contains_key(&0x401000), "caller of live-flag helper must compile natively!");
+    assert!(
+        comp.fidx.contains_key(&0x401000),
+        "caller of live-flag helper must compile natively!"
+    );
     let dir = std::env::temp_dir().join(format!("fe-wasmgen-inline-fl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let w = dir.join("inl.wasm");
@@ -349,7 +356,11 @@ fn inline_tiny_live_flag_helper_compiles_caller() {
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(o.status.success(), "inline-fl node: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "inline-fl node: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
 }
 
 #[test]
@@ -398,5 +409,9 @@ fn tls_shared_atomic_rmw_uses_native_wasm_atomics_for_aligned_and_fallback_for_m
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(o.status.success(), "atomic-rmw node: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "atomic-rmw node: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
 }

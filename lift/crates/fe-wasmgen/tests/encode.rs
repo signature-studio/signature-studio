@@ -38,22 +38,40 @@ fn encodes_a_tiny_module() {
     c.local_get(0);
     c.local_get(1);
     c.i64_add();
-    let idx = m.add_func(FuncType { params: vec![Ty::I64, Ty::I64], results: vec![Ty::I64] }, Body { locals: vec![], code: c });
+    let idx = m.add_func(
+        FuncType {
+            params: vec![Ty::I64, Ty::I64],
+            results: vec![Ty::I64],
+        },
+        Body {
+            locals: vec![],
+            code: c,
+        },
+    );
     m.exports.push(("add".into(), 0, idx));
     let b = m.encode();
     assert_eq!(&b[..8], [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
     // type section: one type (params i64 i64, result i64)
     assert_eq!(&b[8..17], [0x01, 0x07, 0x01, 0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e]);
     // the code section ends the module: id, size, 1 body, body size, 0 local runs, local.get 0, local.get 1, i64.add, end
-    assert_eq!(&b[b.len() - 11..], [0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x7c, 0x0b]);
+    assert_eq!(
+        &b[b.len() - 11..],
+        [0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x7c, 0x0b]
+    );
 }
 
 #[test]
 fn type_indices_are_shared() {
     let mut m = Module::default();
-    let t = FuncType { params: vec![Ty::I32], results: vec![] };
+    let t = FuncType {
+        params: vec![Ty::I32],
+        results: vec![],
+    };
     let a = m.type_index(t.clone());
     let b = m.type_index(t);
-    let c = m.type_index(FuncType { params: vec![], results: vec![Ty::I64] });
+    let c = m.type_index(FuncType {
+        params: vec![],
+        results: vec![Ty::I64],
+    });
     assert_eq!((a, b, c), (0, 0, 1));
 }

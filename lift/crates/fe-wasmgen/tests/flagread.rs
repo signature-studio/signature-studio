@@ -102,7 +102,9 @@ fn caller(at: usize, target: usize, tail: &[u8]) -> Vec<u8> {
     c
 }
 /// je over `mov eax,1; ret`, then `mov eax,2; ret`
-const JE: [u8; 15] = [0x74, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3, 0x90];
+const JE: [u8; 15] = [
+    0x74, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3, 0x90,
+];
 /// test eax,eax; then the same
 fn test_je() -> Vec<u8> {
     let mut t = vec![0x85, 0xc0];
@@ -111,22 +113,43 @@ fn test_je() -> Vec<u8> {
 }
 
 fn status(comp: &fe_wasmgen::Compiled, k: u64) -> String {
-    comp.report.rows.iter().find(|r| r.va == k).map(|r| r.status.clone()).unwrap_or_default()
+    comp.report
+        .rows
+        .iter()
+        .find(|r| r.va == k)
+        .map(|r| r.status.clone())
+        .unwrap_or_default()
 }
 const KEPT: &str = "flags are read after a call of it by a caller on the C path";
 
 #[test]
 fn a_callee_whose_flags_a_c_path_caller_reads_stays_on_the_c_path() {
     let c = caller(0, T_AT, &JE);
-    let comp = compile(&pe(&[(0, c), (T_AT as u32, code_t())]), &[BASE, BASE + T_AT as u64], &[], &conf(&[BASE + T_AT as u64])).unwrap();
-    assert!(status(&comp, BASE + T_AT as u64).contains(KEPT), "(a) T: {}", status(&comp, BASE + T_AT as u64));
+    let comp = compile(
+        &pe(&[(0, c), (T_AT as u32, code_t())]),
+        &[BASE, BASE + T_AT as u64],
+        &[],
+        &conf(&[BASE + T_AT as u64]),
+    )
+    .unwrap();
+    assert!(
+        status(&comp, BASE + T_AT as u64).contains(KEPT),
+        "(a) T: {}",
+        status(&comp, BASE + T_AT as u64)
+    );
     assert!(!status(&comp, BASE).contains(KEPT), "the caller is not the callee");
 }
 
 #[test]
 fn a_callee_is_compiled_when_the_caller_writes_a_flag_before_it_reads_one() {
     let c = caller(0, T_AT, &test_je());
-    let comp = compile(&pe(&[(0, c), (T_AT as u32, code_t())]), &[BASE, BASE + T_AT as u64], &[], &conf(&[BASE + T_AT as u64])).unwrap();
+    let comp = compile(
+        &pe(&[(0, c), (T_AT as u32, code_t())]),
+        &[BASE, BASE + T_AT as u64],
+        &[],
+        &conf(&[BASE + T_AT as u64]),
+    )
+    .unwrap();
     assert_eq!(status(&comp, BASE + T_AT as u64), "ok", "(b) T");
 }
 
@@ -135,23 +158,57 @@ fn the_flags_that_a_callee_hands_on_keep_the_function_that_produced_them_on_the_
     // (c) X: call T; ret       C-path caller: call X; je
     let x = caller(X_AT, T_AT, &[0xc3]);
     let c = caller(0, X_AT, &JE);
-    let comp = compile(&pe(&[(0, c), (X_AT as u32, x), (T_AT as u32, code_t())]), &[BASE, BASE + X_AT as u64, BASE + T_AT as u64], &[], &conf(&[BASE + X_AT as u64, BASE + T_AT as u64])).unwrap();
-    assert!(status(&comp, BASE + X_AT as u64).contains(KEPT), "(c) X: {}", status(&comp, BASE + X_AT as u64));
-    assert!(status(&comp, BASE + T_AT as u64).contains(KEPT), "(c) T: {}", status(&comp, BASE + T_AT as u64));
+    let comp = compile(
+        &pe(&[(0, c), (X_AT as u32, x), (T_AT as u32, code_t())]),
+        &[BASE, BASE + X_AT as u64, BASE + T_AT as u64],
+        &[],
+        &conf(&[BASE + X_AT as u64, BASE + T_AT as u64]),
+    )
+    .unwrap();
+    assert!(
+        status(&comp, BASE + X_AT as u64).contains(KEPT),
+        "(c) X: {}",
+        status(&comp, BASE + X_AT as u64)
+    );
+    assert!(
+        status(&comp, BASE + T_AT as u64).contains(KEPT),
+        "(c) T: {}",
+        status(&comp, BASE + T_AT as u64)
+    );
     // (d) X: jmp T
     let mut x = vec![0xe9];
     x.extend_from_slice(&rel(X_AT + 5, T_AT));
     let c = caller(0, X_AT, &JE);
-    let comp = compile(&pe(&[(0, c), (X_AT as u32, x), (T_AT as u32, code_t())]), &[BASE, BASE + X_AT as u64, BASE + T_AT as u64], &[], &conf(&[BASE + X_AT as u64, BASE + T_AT as u64])).unwrap();
-    assert!(status(&comp, BASE + X_AT as u64).contains(KEPT), "(d) X: {}", status(&comp, BASE + X_AT as u64));
-    assert!(status(&comp, BASE + T_AT as u64).contains(KEPT), "(d) T: {}", status(&comp, BASE + T_AT as u64));
+    let comp = compile(
+        &pe(&[(0, c), (X_AT as u32, x), (T_AT as u32, code_t())]),
+        &[BASE, BASE + X_AT as u64, BASE + T_AT as u64],
+        &[],
+        &conf(&[BASE + X_AT as u64, BASE + T_AT as u64]),
+    )
+    .unwrap();
+    assert!(
+        status(&comp, BASE + X_AT as u64).contains(KEPT),
+        "(d) X: {}",
+        status(&comp, BASE + X_AT as u64)
+    );
+    assert!(
+        status(&comp, BASE + T_AT as u64).contains(KEPT),
+        "(d) T: {}",
+        status(&comp, BASE + T_AT as u64)
+    );
 }
 
 #[test]
 fn a_compiled_caller_reads_the_flags_of_a_compiled_callee_from_its_summary() {
     // (e) both selected: the caller is compiled (decision 0270: the callee's ZF = 1 is a constant), so no site is on the C path
     let c = caller(0, T_AT, &JE);
-    let comp = compile(&pe(&[(0, c), (T_AT as u32, code_t())]), &[BASE, BASE + T_AT as u64], &[], &conf(&[BASE, BASE + T_AT as u64])).unwrap();
+    let comp = compile(
+        &pe(&[(0, c), (T_AT as u32, code_t())]),
+        &[BASE, BASE + T_AT as u64],
+        &[],
+        &conf(&[BASE, BASE + T_AT as u64]),
+    )
+    .unwrap();
     assert_eq!(status(&comp, BASE), "ok", "(e) caller");
     assert_eq!(status(&comp, BASE + T_AT as u64), "ok", "(e) callee");
 }
@@ -161,7 +218,21 @@ fn a_caller_that_cannot_be_compiled_is_a_c_path_caller_even_when_it_is_selected(
     // (f) the caller is selected but the flags it reads have no summary (the callee leaves them to a run-time `cmp`): the caller cannot be compiled, so it is a C-path caller and the callee stays
     let t = vec![0x48, 0x39, 0xd1, 0xc3];
     let c = caller(0, T_AT, &JE);
-    let comp = compile(&pe(&[(0, c), (T_AT as u32, t)]), &[BASE, BASE + T_AT as u64], &[], &conf(&[BASE, BASE + T_AT as u64])).unwrap();
-    assert!(!status(&comp, BASE).starts_with("ok"), "(f) caller: {}", status(&comp, BASE));
-    assert!(status(&comp, BASE + T_AT as u64).contains(KEPT), "(f) callee: {}", status(&comp, BASE + T_AT as u64));
+    let comp = compile(
+        &pe(&[(0, c), (T_AT as u32, t)]),
+        &[BASE, BASE + T_AT as u64],
+        &[],
+        &conf(&[BASE, BASE + T_AT as u64]),
+    )
+    .unwrap();
+    assert!(
+        !status(&comp, BASE).starts_with("ok"),
+        "(f) caller: {}",
+        status(&comp, BASE)
+    );
+    assert!(
+        status(&comp, BASE + T_AT as u64).contains(KEPT),
+        "(f) callee: {}",
+        status(&comp, BASE + T_AT as u64)
+    );
 }

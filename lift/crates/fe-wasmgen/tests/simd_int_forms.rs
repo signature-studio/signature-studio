@@ -126,7 +126,7 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 }
 
 /// applies the mutation to the wasm bytes; false when it found nothing to change
-fn mutate(w: &mut Vec<u8>, m: Mut) -> bool {
+fn mutate(w: &mut [u8], m: Mut) -> bool {
     match m {
         Mut::Op(from, to) => {
             let mut a = vec![0xfd];
@@ -177,10 +177,31 @@ fn mutate(w: &mut Vec<u8>, m: Mut) -> bool {
 
 const S8: [u8; 12] = [0, 1, 2, 0x3f, 0x7e, 0x7f, 0x80, 0x81, 0xc0, 0xfe, 0xff, 0x55];
 const S16: [u16; 24] = [
-    0, 1, 2, 3, 0xff, 0x100, 0x101, 0x7f, 0x80, 0x7ffe, 0x7fff, 0x8000, 0x8001, 0xfffe, 0xffff, 0x1234, 0xedcc, 0x5555, 0xaaaa, 0x00ff, 0xff00, 0x4000, 0xc000, 0x8080,
+    0, 1, 2, 3, 0xff, 0x100, 0x101, 0x7f, 0x80, 0x7ffe, 0x7fff, 0x8000, 0x8001, 0xfffe, 0xffff, 0x1234, 0xedcc, 0x5555,
+    0xaaaa, 0x00ff, 0xff00, 0x4000, 0xc000, 0x8080,
 ];
-const S32: [u32; 16] = [0, 1, 2, 31, 32, 33, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0xfffffffe, 0x0000ffff, 0xffff0000, 0x00010001, 0x7fff7fff, 0x80008000];
-const S64: [u64; 16] = [0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 0x1_0000_0000, u64::MAX];
+const S32: [u32; 16] = [
+    0, 1, 2, 31, 32, 33, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0xfffffffe, 0x0000ffff, 0xffff0000,
+    0x00010001, 0x7fff7fff, 0x80008000,
+];
+const S64: [u64; 16] = [
+    0,
+    1,
+    2,
+    7,
+    8,
+    15,
+    16,
+    17,
+    31,
+    32,
+    33,
+    63,
+    64,
+    65,
+    0x1_0000_0000,
+    u64::MAX,
+];
 
 /// the inputs: boundary sets first (every pair of byte values, every pair of boundary 16-bit values, 32-bit values, shift counts), then `n` random vectors, half of them with lanes drawn from the boundary values
 fn inputs(n: usize) -> Vec<[u8; 32]> {
@@ -244,9 +265,9 @@ fn inputs(n: usize) -> Vec<[u8; 32]> {
                 b[8 * k..8 * k + 8].copy_from_slice(&rng(&mut s).to_le_bytes());
             }
         } else {
-            for l in 0..32 {
+            for byte in &mut b {
                 let x = rng(&mut s);
-                b[l] = match x % 3 {
+                *byte = match x % 3 {
                     0 => S8[((x >> 8) % 12) as usize],
                     1 => (S16[((x >> 8) % 24) as usize] >> (8 * ((x >> 20) & 1))) as u8,
                     _ => (x >> 16) as u8,
@@ -283,12 +304,28 @@ unsafe fn h_pabsd(_a: __m128i, b: __m128i) -> __m128i {
 
 macro_rules! c {
     ($name:expr, $insn:expr, $mut:expr, $f:expr) => {
-        Case { name: $name, pre: vec![], insn: $insn.to_vec(), xmm_out: true, lanes16: false, mutation: $mut, want: Box::new(|a, b| to_bytes(unsafe { $f(a, b) })) }
+        Case {
+            name: $name,
+            pre: vec![],
+            insn: $insn.to_vec(),
+            xmm_out: true,
+            lanes16: false,
+            mutation: $mut,
+            want: Box::new(|a, b| to_bytes(unsafe { $f(a, b) })),
+        }
     };
 }
 macro_rules! c16 {
     ($name:expr, $insn:expr, $mut:expr, $f:expr) => {
-        Case { name: $name, pre: vec![], insn: $insn.to_vec(), xmm_out: true, lanes16: true, mutation: $mut, want: Box::new(|a, b| to_bytes(unsafe { $f(a, b) })) }
+        Case {
+            name: $name,
+            pre: vec![],
+            insn: $insn.to_vec(),
+            xmm_out: true,
+            lanes16: true,
+            mutation: $mut,
+            want: Box::new(|a, b| to_bytes(unsafe { $f(a, b) })),
+        }
     };
 }
 
@@ -298,113 +335,415 @@ fn cases() -> Vec<Case> {
     #[allow(unused_unsafe)]
     unsafe {
         // ---- saturating, multiply, average, min/max, sum of absolute differences (new in decision 0227)
-        v.push(c!("paddusb", [0x66, 0x0f, 0xdc, 0xc1], Op(0x70, 0x6f), |a, b| _mm_adds_epu8(a, b)));
-        v.push(c16!("paddusw", [0x66, 0x0f, 0xdd, 0xc1], Op(0x90, 0x8f), |a, b| _mm_adds_epu16(a, b)));
-        v.push(c!("psubusb", [0x66, 0x0f, 0xd8, 0xc1], Op(0x73, 0x72), |a, b| _mm_subs_epu8(a, b)));
-        v.push(c16!("psubusw", [0x66, 0x0f, 0xd9, 0xc1], Op(0x93, 0x92), |a, b| _mm_subs_epu16(a, b)));
-        v.push(c!("paddsb", [0x66, 0x0f, 0xec, 0xc1], Op(0x6f, 0x70), |a, b| _mm_adds_epi8(a, b)));
-        v.push(c16!("paddsw", [0x66, 0x0f, 0xed, 0xc1], Op(0x8f, 0x90), |a, b| _mm_adds_epi16(a, b)));
-        v.push(c!("psubsb", [0x66, 0x0f, 0xe8, 0xc1], Op(0x72, 0x73), |a, b| _mm_subs_epi8(a, b)));
-        v.push(c16!("psubsw", [0x66, 0x0f, 0xe9, 0xc1], Op(0x92, 0x93), |a, b| _mm_subs_epi16(a, b)));
-        v.push(c16!("pmullw", [0x66, 0x0f, 0xd5, 0xc1], Op(0x95, 0x91), |a, b| _mm_mullo_epi16(a, b)));
-        v.push(c16!("pmulhw", [0x66, 0x0f, 0xe5, 0xc1], Op(0xbc, 0xbe), |a, b| _mm_mulhi_epi16(a, b)));
-        v.push(c16!("pmulhuw", [0x66, 0x0f, 0xe4, 0xc1], Op(0xbe, 0xbc), |a, b| _mm_mulhi_epu16(a, b)));
-        v.push(c!("pmaddwd", [0x66, 0x0f, 0xf5, 0xc1], Op(0xba, 0xb5), |a, b| _mm_madd_epi16(a, b)));
-        v.push(c!("pavgb", [0x66, 0x0f, 0xe0, 0xc1], Op(0x7b, 0x77), |a, b| _mm_avg_epu8(a, b)));
-        v.push(c16!("pavgw", [0x66, 0x0f, 0xe3, 0xc1], Op(0x9b, 0x97), |a, b| _mm_avg_epu16(a, b)));
-        v.push(c!("pminub", [0x66, 0x0f, 0xda, 0xc1], Op(0x77, 0x79), |a, b| _mm_min_epu8(a, b)));
-        v.push(c!("pmaxub", [0x66, 0x0f, 0xde, 0xc1], Op(0x79, 0x77), |a, b| _mm_max_epu8(a, b)));
-        v.push(c16!("pminsw", [0x66, 0x0f, 0xea, 0xc1], Op(0x96, 0x98), |a, b| _mm_min_epi16(a, b)));
-        v.push(c16!("pmaxsw", [0x66, 0x0f, 0xee, 0xc1], Op(0x98, 0x96), |a, b| _mm_max_epi16(a, b)));
-        v.push(c!("psadbw", [0x66, 0x0f, 0xf6, 0xc1], Op(0x73, 0x71), |a, b| _mm_sad_epu8(a, b)));
+        v.push(c!("paddusb", [0x66, 0x0f, 0xdc, 0xc1], Op(0x70, 0x6f), |a, b| {
+            _mm_adds_epu8(a, b)
+        }));
+        v.push(c16!("paddusw", [0x66, 0x0f, 0xdd, 0xc1], Op(0x90, 0x8f), |a, b| {
+            _mm_adds_epu16(a, b)
+        }));
+        v.push(c!("psubusb", [0x66, 0x0f, 0xd8, 0xc1], Op(0x73, 0x72), |a, b| {
+            _mm_subs_epu8(a, b)
+        }));
+        v.push(c16!("psubusw", [0x66, 0x0f, 0xd9, 0xc1], Op(0x93, 0x92), |a, b| {
+            _mm_subs_epu16(a, b)
+        }));
+        v.push(c!("paddsb", [0x66, 0x0f, 0xec, 0xc1], Op(0x6f, 0x70), |a, b| {
+            _mm_adds_epi8(a, b)
+        }));
+        v.push(c16!("paddsw", [0x66, 0x0f, 0xed, 0xc1], Op(0x8f, 0x90), |a, b| {
+            _mm_adds_epi16(a, b)
+        }));
+        v.push(c!("psubsb", [0x66, 0x0f, 0xe8, 0xc1], Op(0x72, 0x73), |a, b| {
+            _mm_subs_epi8(a, b)
+        }));
+        v.push(c16!("psubsw", [0x66, 0x0f, 0xe9, 0xc1], Op(0x92, 0x93), |a, b| {
+            _mm_subs_epi16(a, b)
+        }));
+        v.push(c16!("pmullw", [0x66, 0x0f, 0xd5, 0xc1], Op(0x95, 0x91), |a, b| {
+            _mm_mullo_epi16(a, b)
+        }));
+        v.push(c16!("pmulhw", [0x66, 0x0f, 0xe5, 0xc1], Op(0xbc, 0xbe), |a, b| {
+            _mm_mulhi_epi16(a, b)
+        }));
+        v.push(c16!("pmulhuw", [0x66, 0x0f, 0xe4, 0xc1], Op(0xbe, 0xbc), |a, b| {
+            _mm_mulhi_epu16(a, b)
+        }));
+        v.push(c!("pmaddwd", [0x66, 0x0f, 0xf5, 0xc1], Op(0xba, 0xb5), |a, b| {
+            _mm_madd_epi16(a, b)
+        }));
+        v.push(c!("pavgb", [0x66, 0x0f, 0xe0, 0xc1], Op(0x7b, 0x77), |a, b| {
+            _mm_avg_epu8(a, b)
+        }));
+        v.push(c16!("pavgw", [0x66, 0x0f, 0xe3, 0xc1], Op(0x9b, 0x97), |a, b| {
+            _mm_avg_epu16(a, b)
+        }));
+        v.push(c!("pminub", [0x66, 0x0f, 0xda, 0xc1], Op(0x77, 0x79), |a, b| {
+            _mm_min_epu8(a, b)
+        }));
+        v.push(c!("pmaxub", [0x66, 0x0f, 0xde, 0xc1], Op(0x79, 0x77), |a, b| {
+            _mm_max_epu8(a, b)
+        }));
+        v.push(c16!("pminsw", [0x66, 0x0f, 0xea, 0xc1], Op(0x96, 0x98), |a, b| {
+            _mm_min_epi16(a, b)
+        }));
+        v.push(c16!("pmaxsw", [0x66, 0x0f, 0xee, 0xc1], Op(0x98, 0x96), |a, b| {
+            _mm_max_epi16(a, b)
+        }));
+        v.push(c!("psadbw", [0x66, 0x0f, 0xf6, 0xc1], Op(0x73, 0x71), |a, b| {
+            _mm_sad_epu8(a, b)
+        }));
         // memory sources ([rcx+16] holds the second input)
-        v.push(c!("psubusb m128", [0x66, 0x0f, 0xd8, 0x41, 0x10], Op(0x73, 0x72), |a, b| _mm_subs_epu8(a, b)));
-        v.push(c!("pmulhw m128", [0x66, 0x0f, 0xe5, 0x41, 0x10], Op(0xbc, 0xbe), |a, b| _mm_mulhi_epi16(a, b)));
-        v.push(c!("pmulhuw m128", [0x66, 0x0f, 0xe4, 0x41, 0x10], Op(0xbe, 0xbc), |a, b| _mm_mulhi_epu16(a, b)));
-        v.push(c!("psadbw m128", [0x66, 0x0f, 0xf6, 0x41, 0x10], Op(0x73, 0x71), |a, b| _mm_sad_epu8(a, b)));
-        v.push(c!("pavgb m128", [0x66, 0x0f, 0xe0, 0x41, 0x10], Op(0x7b, 0x77), |a, b| _mm_avg_epu8(a, b)));
-        v.push(c!("paddusb m128", [0x66, 0x0f, 0xdc, 0x41, 0x10], Op(0x70, 0x6f), |a, b| _mm_adds_epu8(a, b)));
+        v.push(c!(
+            "psubusb m128",
+            [0x66, 0x0f, 0xd8, 0x41, 0x10],
+            Op(0x73, 0x72),
+            |a, b| _mm_subs_epu8(a, b)
+        ));
+        v.push(c!(
+            "pmulhw m128",
+            [0x66, 0x0f, 0xe5, 0x41, 0x10],
+            Op(0xbc, 0xbe),
+            |a, b| _mm_mulhi_epi16(a, b)
+        ));
+        v.push(c!(
+            "pmulhuw m128",
+            [0x66, 0x0f, 0xe4, 0x41, 0x10],
+            Op(0xbe, 0xbc),
+            |a, b| _mm_mulhi_epu16(a, b)
+        ));
+        v.push(c!(
+            "psadbw m128",
+            [0x66, 0x0f, 0xf6, 0x41, 0x10],
+            Op(0x73, 0x71),
+            |a, b| _mm_sad_epu8(a, b)
+        ));
+        v.push(c!(
+            "pavgb m128",
+            [0x66, 0x0f, 0xe0, 0x41, 0x10],
+            Op(0x7b, 0x77),
+            |a, b| _mm_avg_epu8(a, b)
+        ));
+        v.push(c!(
+            "paddusb m128",
+            [0x66, 0x0f, 0xdc, 0x41, 0x10],
+            Op(0x70, 0x6f),
+            |a, b| _mm_adds_epu8(a, b)
+        ));
         // 64-bit shifts by an xmm count (the low 64 bits of the source) and by an immediate
-        v.push(c!("psrlq xmm", [0x66, 0x0f, 0xd3, 0xc1], Op(0xcd, 0xcb), |a, b| _mm_srl_epi64(a, b)));
-        v.push(c!("psllq xmm", [0x66, 0x0f, 0xf3, 0xc1], Op(0xcb, 0xcd), |a, b| _mm_sll_epi64(a, b)));
-        v.push(c!("psrlq 1", [0x66, 0x0f, 0x73, 0xd0, 0x01], Op(0xcd, 0xcb), |a, _b| _mm_srli_epi64::<1>(a)));
-        v.push(c!("psrlq 33", [0x66, 0x0f, 0x73, 0xd0, 0x21], Op(0xcd, 0xcb), |a, _b| _mm_srli_epi64::<33>(a)));
-        v.push(c!("psrlq 64", [0x66, 0x0f, 0x73, 0xd0, 0x40], Mut::Const(0, 1), |a, _b| _mm_srli_epi64::<64>(a)));
-        v.push(c!("psllq 7", [0x66, 0x0f, 0x73, 0xf0, 0x07], Op(0xcb, 0xcd), |a, _b| _mm_slli_epi64::<7>(a)));
-        v.push(c!("psllq 63", [0x66, 0x0f, 0x73, 0xf0, 0x3f], Op(0xcb, 0xcd), |a, _b| _mm_slli_epi64::<63>(a)));
-        v.push(c!("psllq 200", [0x66, 0x0f, 0x73, 0xf0, 0xc8], Mut::Const(0, 1), |a, _b| _mm_slli_epi64::<200>(a)));
+        v.push(c!("psrlq xmm", [0x66, 0x0f, 0xd3, 0xc1], Op(0xcd, 0xcb), |a, b| {
+            _mm_srl_epi64(a, b)
+        }));
+        v.push(c!("psllq xmm", [0x66, 0x0f, 0xf3, 0xc1], Op(0xcb, 0xcd), |a, b| {
+            _mm_sll_epi64(a, b)
+        }));
+        v.push(c!(
+            "psrlq 1",
+            [0x66, 0x0f, 0x73, 0xd0, 0x01],
+            Op(0xcd, 0xcb),
+            |a, _b| _mm_srli_epi64::<1>(a)
+        ));
+        v.push(c!(
+            "psrlq 33",
+            [0x66, 0x0f, 0x73, 0xd0, 0x21],
+            Op(0xcd, 0xcb),
+            |a, _b| _mm_srli_epi64::<33>(a)
+        ));
+        v.push(c!(
+            "psrlq 64",
+            [0x66, 0x0f, 0x73, 0xd0, 0x40],
+            Mut::Const(0, 1),
+            |a, _b| _mm_srli_epi64::<64>(a)
+        ));
+        v.push(c!(
+            "psllq 7",
+            [0x66, 0x0f, 0x73, 0xf0, 0x07],
+            Op(0xcb, 0xcd),
+            |a, _b| _mm_slli_epi64::<7>(a)
+        ));
+        v.push(c!(
+            "psllq 63",
+            [0x66, 0x0f, 0x73, 0xf0, 0x3f],
+            Op(0xcb, 0xcd),
+            |a, _b| _mm_slli_epi64::<63>(a)
+        ));
+        v.push(c!(
+            "psllq 200",
+            [0x66, 0x0f, 0x73, 0xf0, 0xc8],
+            Mut::Const(0, 1),
+            |a, _b| _mm_slli_epi64::<200>(a)
+        ));
         // memory sources of the forms that were reached only through a register before ([rcx+16] holds the second input)
-        v.push(c!("psrlq m128", [0x66, 0x0f, 0xd3, 0x41, 0x10], Op(0xcd, 0xcb), |a, b| _mm_srl_epi64(a, b)));
-        v.push(c!("pslld m128", [0x66, 0x0f, 0xf2, 0x41, 0x10], Op(0xab, 0xad), |a, b| _mm_sll_epi32(a, b)));
-        v.push(c!("pshufd m128", [0x66, 0x0f, 0x70, 0x41, 0x10, 0x1b], Shuf(0), |_a, b| _mm_shuffle_epi32::<0x1b>(b)));
-        v.push(c!("packuswb m128", [0x66, 0x0f, 0x67, 0x41, 0x10], Op(0x66, 0x65), |a, b| _mm_packus_epi16(a, b)));
-        v.push(c!("pmaddwd m128", [0x66, 0x0f, 0xf5, 0x41, 0x10], Op(0xba, 0xb5), |a, b| _mm_madd_epi16(a, b)));
-        v.push(c!("punpcklwd m128", [0x66, 0x0f, 0x61, 0x41, 0x10], Shuf(2), |a, b| _mm_unpacklo_epi16(a, b)));
+        v.push(c!(
+            "psrlq m128",
+            [0x66, 0x0f, 0xd3, 0x41, 0x10],
+            Op(0xcd, 0xcb),
+            |a, b| _mm_srl_epi64(a, b)
+        ));
+        v.push(c!(
+            "pslld m128",
+            [0x66, 0x0f, 0xf2, 0x41, 0x10],
+            Op(0xab, 0xad),
+            |a, b| _mm_sll_epi32(a, b)
+        ));
+        v.push(c!(
+            "pshufd m128",
+            [0x66, 0x0f, 0x70, 0x41, 0x10, 0x1b],
+            Shuf(0),
+            |_a, b| _mm_shuffle_epi32::<0x1b>(b)
+        ));
+        v.push(c!(
+            "packuswb m128",
+            [0x66, 0x0f, 0x67, 0x41, 0x10],
+            Op(0x66, 0x65),
+            |a, b| _mm_packus_epi16(a, b)
+        ));
+        v.push(c!(
+            "pmaddwd m128",
+            [0x66, 0x0f, 0xf5, 0x41, 0x10],
+            Op(0xba, 0xb5),
+            |a, b| _mm_madd_epi16(a, b)
+        ));
+        v.push(c!("punpcklwd m128", [0x66, 0x0f, 0x61, 0x41, 0x10], Shuf(2), |a, b| {
+            _mm_unpacklo_epi16(a, b)
+        }));
         // pinsrw: from a general register (eax loaded from [rcx+16]) and from memory
-        let mut p = c!("pinsrw eax 0", [0x66, 0x0f, 0xc4, 0xc0, 0x00], Lane, |a, b| _mm_insert_epi16::<0>(a, *(&b as *const __m128i as *const i32)));
+        let mut p = c!("pinsrw eax 0", [0x66, 0x0f, 0xc4, 0xc0, 0x00], Lane, |a, b| {
+            _mm_insert_epi16::<0>(a, *(&b as *const __m128i as *const i32))
+        });
         p.pre = vec![0x8b, 0x41, 0x10];
         v.push(p);
-        let mut p = c!("pinsrw eax 5", [0x66, 0x0f, 0xc4, 0xc0, 0x05], Lane, |a, b| _mm_insert_epi16::<5>(a, *(&b as *const __m128i as *const i32)));
+        let mut p = c!("pinsrw eax 5", [0x66, 0x0f, 0xc4, 0xc0, 0x05], Lane, |a, b| {
+            _mm_insert_epi16::<5>(a, *(&b as *const __m128i as *const i32))
+        });
         p.pre = vec![0x8b, 0x41, 0x10];
         v.push(p);
-        v.push(c!("pinsrw m16 3", [0x66, 0x0f, 0xc4, 0x41, 0x10, 0x03], Lane, |a, b| _mm_insert_epi16::<3>(a, *(&b as *const __m128i as *const u16) as i32)));
-        v.push(c!("pinsrw m16 15", [0x66, 0x0f, 0xc4, 0x41, 0x10, 0x0f], Lane, |a, b| _mm_insert_epi16::<7>(a, *(&b as *const __m128i as *const u16) as i32)));
+        v.push(c!(
+            "pinsrw m16 3",
+            [0x66, 0x0f, 0xc4, 0x41, 0x10, 0x03],
+            Lane,
+            |a, b| _mm_insert_epi16::<3>(a, *(&b as *const __m128i as *const u16) as i32)
+        ));
+        v.push(c!(
+            "pinsrw m16 15",
+            [0x66, 0x0f, 0xc4, 0x41, 0x10, 0x0f],
+            Lane,
+            |a, b| _mm_insert_epi16::<7>(a, *(&b as *const __m128i as *const u16) as i32)
+        ));
         // SSSE3
-        v.push(c!("pshufb", [0x66, 0x0f, 0x38, 0x00, 0xc1], Const(0x8f, 0xff), |a, b| h_pshufb(a, b)));
-        v.push(c!("pshufb m128", [0x66, 0x0f, 0x38, 0x00, 0x41, 0x10], Const(0x8f, 0xff), |a, b| h_pshufb(a, b)));
-        v.push(c!("palignr 3", [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x03], Shuf(0), |a, b| h_palignr::<3>(a, b)));
-        v.push(c!("palignr 8", [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x08], Shuf(0), |a, b| h_palignr::<8>(a, b)));
-        v.push(c!("palignr 16", [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x10], Shuf(0), |a, b| h_palignr::<16>(a, b)));
-        v.push(c!("palignr 21", [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x15], Shuf(0), |a, b| h_palignr::<21>(a, b)));
-        v.push(c!("palignr 32", [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x20], Const(0, 1), |a, b| h_palignr::<32>(a, b)));
-        v.push(c!("palignr m128 5", [0x66, 0x0f, 0x3a, 0x0f, 0x41, 0x10, 0x05], Shuf(0), |a, b| h_palignr::<5>(a, b)));
-        v.push(c!("pabsb", [0x66, 0x0f, 0x38, 0x1c, 0xc1], Op(0x60, 0x61), |a, b| h_pabsb(a, b)));
-        v.push(c16!("pabsw", [0x66, 0x0f, 0x38, 0x1d, 0xc1], Op(0x80, 0x81), |a, b| h_pabsw(a, b)));
-        v.push(c!("pabsd", [0x66, 0x0f, 0x38, 0x1e, 0xc1], Op(0xa0, 0xa1), |a, b| h_pabsd(a, b)));
+        v.push(c!(
+            "pshufb",
+            [0x66, 0x0f, 0x38, 0x00, 0xc1],
+            Const(0x8f, 0xff),
+            |a, b| h_pshufb(a, b)
+        ));
+        v.push(c!(
+            "pshufb m128",
+            [0x66, 0x0f, 0x38, 0x00, 0x41, 0x10],
+            Const(0x8f, 0xff),
+            |a, b| h_pshufb(a, b)
+        ));
+        v.push(c!(
+            "palignr 3",
+            [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x03],
+            Shuf(0),
+            |a, b| h_palignr::<3>(a, b)
+        ));
+        v.push(c!(
+            "palignr 8",
+            [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x08],
+            Shuf(0),
+            |a, b| h_palignr::<8>(a, b)
+        ));
+        v.push(c!(
+            "palignr 16",
+            [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x10],
+            Shuf(0),
+            |a, b| h_palignr::<16>(a, b)
+        ));
+        v.push(c!(
+            "palignr 21",
+            [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x15],
+            Shuf(0),
+            |a, b| h_palignr::<21>(a, b)
+        ));
+        v.push(c!(
+            "palignr 32",
+            [0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x20],
+            Const(0, 1),
+            |a, b| h_palignr::<32>(a, b)
+        ));
+        v.push(c!(
+            "palignr m128 5",
+            [0x66, 0x0f, 0x3a, 0x0f, 0x41, 0x10, 0x05],
+            Shuf(0),
+            |a, b| h_palignr::<5>(a, b)
+        ));
+        v.push(c!("pabsb", [0x66, 0x0f, 0x38, 0x1c, 0xc1], Op(0x60, 0x61), |a, b| {
+            h_pabsb(a, b)
+        }));
+        v.push(c16!("pabsw", [0x66, 0x0f, 0x38, 0x1d, 0xc1], Op(0x80, 0x81), |a, b| {
+            h_pabsw(a, b)
+        }));
+        v.push(c!("pabsd", [0x66, 0x0f, 0x38, 0x1e, 0xc1], Op(0xa0, 0xa1), |a, b| {
+            h_pabsd(a, b)
+        }));
         // ---- the forms that decision 0181 added behind --mx-packed (andn, unpack, shuffle, half moves, integer compare, shifts, pack, pmuludq), now also behind --sse-int
-        v.push(c!("pandn", [0x66, 0x0f, 0xdf, 0xc1], Op(0x4f, 0x4e), |a, b| _mm_andnot_si128(a, b)));
-        v.push(c!("punpckldq", [0x66, 0x0f, 0x62, 0xc1], Shuf(4), |a, b| _mm_unpacklo_epi32(a, b)));
-        v.push(c!("punpcklwd", [0x66, 0x0f, 0x61, 0xc1], Shuf(2), |a, b| _mm_unpacklo_epi16(a, b)));
-        v.push(c!("punpckhdq", [0x66, 0x0f, 0x6a, 0xc1], Shuf(4), |a, b| _mm_unpackhi_epi32(a, b)));
-        v.push(c!("punpckhwd", [0x66, 0x0f, 0x69, 0xc1], Shuf(2), |a, b| _mm_unpackhi_epi16(a, b)));
-        v.push(c!("punpckhbw", [0x66, 0x0f, 0x68, 0xc1], Shuf(1), |a, b| _mm_unpackhi_epi8(a, b)));
-        v.push(c!("pshufd 0x1b", [0x66, 0x0f, 0x70, 0xc1, 0x1b], Shuf(0), |_a, b| _mm_shuffle_epi32::<0x1b>(b)));
-        v.push(c!("pshufd 0x4e", [0x66, 0x0f, 0x70, 0xc1, 0x4e], Shuf(0), |_a, b| _mm_shuffle_epi32::<0x4e>(b)));
-        v.push(c!("pshufd 0x00", [0x66, 0x0f, 0x70, 0xc1, 0x00], Shuf(4), |_a, b| _mm_shuffle_epi32::<0x00>(b)));
-        v.push(c!("pshuflw 0x1b", [0xf2, 0x0f, 0x70, 0xc1, 0x1b], Shuf(0), |_a, b| _mm_shufflelo_epi16::<0x1b>(b)));
-        v.push(c!("pshuflw 0xe1", [0xf2, 0x0f, 0x70, 0xc1, 0xe1], Shuf(2), |_a, b| _mm_shufflelo_epi16::<0xe1>(b)));
-        v.push(c!("pshufhw 0x1b", [0xf3, 0x0f, 0x70, 0xc1, 0x1b], Shuf(8), |_a, b| _mm_shufflehi_epi16::<0x1b>(b)));
-        v.push(c!("pcmpeqb", [0x66, 0x0f, 0x74, 0xc1], Op(0x23, 0x24), |a, b| _mm_cmpeq_epi8(a, b)));
-        v.push(c16!("pcmpeqw", [0x66, 0x0f, 0x75, 0xc1], Op(0x2d, 0x2e), |a, b| _mm_cmpeq_epi16(a, b)));
-        v.push(c!("pcmpeqd", [0x66, 0x0f, 0x76, 0xc1], Op(0x37, 0x38), |a, b| _mm_cmpeq_epi32(a, b)));
-        v.push(c!("pcmpgtb", [0x66, 0x0f, 0x64, 0xc1], Op(0x27, 0x28), |a, b| _mm_cmpgt_epi8(a, b)));
-        v.push(c16!("pcmpgtw", [0x66, 0x0f, 0x65, 0xc1], Op(0x31, 0x32), |a, b| _mm_cmpgt_epi16(a, b)));
-        v.push(c!("pcmpgtd", [0x66, 0x0f, 0x66, 0xc1], Op(0x3b, 0x3c), |a, b| _mm_cmpgt_epi32(a, b)));
-        v.push(c!("psrlw 3", [0x66, 0x0f, 0x71, 0xd0, 0x03], Op(0x8d, 0x8c), |a, _b| _mm_srli_epi16::<3>(a)));
-        v.push(c!("psrlw 16", [0x66, 0x0f, 0x71, 0xd0, 0x10], Const(0, 1), |a, _b| _mm_srli_epi16::<16>(a)));
-        v.push(c!("psraw 5", [0x66, 0x0f, 0x71, 0xe0, 0x05], Op(0x8c, 0x8d), |a, _b| _mm_srai_epi16::<5>(a)));
-        v.push(c!("psraw 40", [0x66, 0x0f, 0x71, 0xe0, 0x28], Op(0x8c, 0x8d), |a, _b| _mm_srai_epi16::<40>(a)));
-        v.push(c!("psllw 7", [0x66, 0x0f, 0x71, 0xf0, 0x07], Op(0x8b, 0x8d), |a, _b| _mm_slli_epi16::<7>(a)));
-        v.push(c!("psrld 3", [0x66, 0x0f, 0x72, 0xd0, 0x03], Op(0xad, 0xac), |a, _b| _mm_srli_epi32::<3>(a)));
-        v.push(c!("psrad 9", [0x66, 0x0f, 0x72, 0xe0, 0x09], Op(0xac, 0xad), |a, _b| _mm_srai_epi32::<9>(a)));
-        v.push(c!("pslld 13", [0x66, 0x0f, 0x72, 0xf0, 0x0d], Op(0xab, 0xad), |a, _b| _mm_slli_epi32::<13>(a)));
-        v.push(c!("psrlw xmm", [0x66, 0x0f, 0xd1, 0xc1], Op(0x8d, 0x8c), |a, b| _mm_srl_epi16(a, b)));
-        v.push(c!("psrld xmm", [0x66, 0x0f, 0xd2, 0xc1], Op(0xad, 0xac), |a, b| _mm_srl_epi32(a, b)));
-        v.push(c!("psraw xmm", [0x66, 0x0f, 0xe1, 0xc1], Op(0x8c, 0x8d), |a, b| _mm_sra_epi16(a, b)));
-        v.push(c!("psrad xmm", [0x66, 0x0f, 0xe2, 0xc1], Op(0xac, 0xad), |a, b| _mm_sra_epi32(a, b)));
-        v.push(c!("psllw xmm", [0x66, 0x0f, 0xf1, 0xc1], Op(0x8b, 0x8d), |a, b| _mm_sll_epi16(a, b)));
-        v.push(c!("pslld xmm", [0x66, 0x0f, 0xf2, 0xc1], Op(0xab, 0xad), |a, b| _mm_sll_epi32(a, b)));
-        v.push(c!("packuswb", [0x66, 0x0f, 0x67, 0xc1], Op(0x66, 0x65), |a, b| _mm_packus_epi16(a, b)));
-        v.push(c!("packsswb", [0x66, 0x0f, 0x63, 0xc1], Op(0x65, 0x66), |a, b| _mm_packs_epi16(a, b)));
-        v.push(c!("packssdw", [0x66, 0x0f, 0x6b, 0xc1], Op(0x85, 0x86), |a, b| _mm_packs_epi32(a, b)));
-        v.push(c!("pmuludq", [0x66, 0x0f, 0xf4, 0xc1], Op(0xd5, 0xd1), |a, b| _mm_mul_epu32(a, b)));
-        v.push(c!("movlhps", [0x0f, 0x16, 0xc1], Shuf(8), |a, b| to_bytes_ps(_mm_movelh_ps(f(a), f(b)))));
-        v.push(c!("movhlps", [0x0f, 0x12, 0xc1], Shuf(0), |a, b| to_bytes_ps(_mm_movehl_ps(f(a), f(b)))));
-        v.push(c!("unpcklps", [0x0f, 0x14, 0xc1], Shuf(4), |a, b| to_bytes_ps(_mm_unpacklo_ps(f(a), f(b)))));
-        v.push(c!("shufps 0x1b", [0x0f, 0xc6, 0xc1, 0x1b], Shuf(0), |a, b| to_bytes_ps(_mm_shuffle_ps::<0x1b>(f(a), f(b)))));
-        v.push(c!("shufps 0xb1", [0x0f, 0xc6, 0xc1, 0xb1], Shuf(8), |a, b| to_bytes_ps(_mm_shuffle_ps::<0xb1>(f(a), f(b)))));
-        v.push(c!("unpcklpd", [0x66, 0x0f, 0x14, 0xc1], Shuf(8), |a, b| to_bytes_pd(_mm_unpacklo_pd(d(a), d(b)))));
-        v.push(c!("shufpd 1", [0x66, 0x0f, 0xc6, 0xc1, 0x01], Shuf(0), |a, b| to_bytes_pd(_mm_shuffle_pd::<1>(d(a), d(b)))));
+        v.push(c!("pandn", [0x66, 0x0f, 0xdf, 0xc1], Op(0x4f, 0x4e), |a, b| {
+            _mm_andnot_si128(a, b)
+        }));
+        v.push(c!("punpckldq", [0x66, 0x0f, 0x62, 0xc1], Shuf(4), |a, b| {
+            _mm_unpacklo_epi32(a, b)
+        }));
+        v.push(c!("punpcklwd", [0x66, 0x0f, 0x61, 0xc1], Shuf(2), |a, b| {
+            _mm_unpacklo_epi16(a, b)
+        }));
+        v.push(c!("punpckhdq", [0x66, 0x0f, 0x6a, 0xc1], Shuf(4), |a, b| {
+            _mm_unpackhi_epi32(a, b)
+        }));
+        v.push(c!("punpckhwd", [0x66, 0x0f, 0x69, 0xc1], Shuf(2), |a, b| {
+            _mm_unpackhi_epi16(a, b)
+        }));
+        v.push(c!("punpckhbw", [0x66, 0x0f, 0x68, 0xc1], Shuf(1), |a, b| {
+            _mm_unpackhi_epi8(a, b)
+        }));
+        v.push(c!("pshufd 0x1b", [0x66, 0x0f, 0x70, 0xc1, 0x1b], Shuf(0), |_a, b| {
+            _mm_shuffle_epi32::<0x1b>(b)
+        }));
+        v.push(c!("pshufd 0x4e", [0x66, 0x0f, 0x70, 0xc1, 0x4e], Shuf(0), |_a, b| {
+            _mm_shuffle_epi32::<0x4e>(b)
+        }));
+        v.push(c!("pshufd 0x00", [0x66, 0x0f, 0x70, 0xc1, 0x00], Shuf(4), |_a, b| {
+            _mm_shuffle_epi32::<0x00>(b)
+        }));
+        v.push(c!("pshuflw 0x1b", [0xf2, 0x0f, 0x70, 0xc1, 0x1b], Shuf(0), |_a, b| {
+            _mm_shufflelo_epi16::<0x1b>(b)
+        }));
+        v.push(c!("pshuflw 0xe1", [0xf2, 0x0f, 0x70, 0xc1, 0xe1], Shuf(2), |_a, b| {
+            _mm_shufflelo_epi16::<0xe1>(b)
+        }));
+        v.push(c!("pshufhw 0x1b", [0xf3, 0x0f, 0x70, 0xc1, 0x1b], Shuf(8), |_a, b| {
+            _mm_shufflehi_epi16::<0x1b>(b)
+        }));
+        v.push(c!("pcmpeqb", [0x66, 0x0f, 0x74, 0xc1], Op(0x23, 0x24), |a, b| {
+            _mm_cmpeq_epi8(a, b)
+        }));
+        v.push(c16!("pcmpeqw", [0x66, 0x0f, 0x75, 0xc1], Op(0x2d, 0x2e), |a, b| {
+            _mm_cmpeq_epi16(a, b)
+        }));
+        v.push(c!("pcmpeqd", [0x66, 0x0f, 0x76, 0xc1], Op(0x37, 0x38), |a, b| {
+            _mm_cmpeq_epi32(a, b)
+        }));
+        v.push(c!("pcmpgtb", [0x66, 0x0f, 0x64, 0xc1], Op(0x27, 0x28), |a, b| {
+            _mm_cmpgt_epi8(a, b)
+        }));
+        v.push(c16!("pcmpgtw", [0x66, 0x0f, 0x65, 0xc1], Op(0x31, 0x32), |a, b| {
+            _mm_cmpgt_epi16(a, b)
+        }));
+        v.push(c!("pcmpgtd", [0x66, 0x0f, 0x66, 0xc1], Op(0x3b, 0x3c), |a, b| {
+            _mm_cmpgt_epi32(a, b)
+        }));
+        v.push(c!(
+            "psrlw 3",
+            [0x66, 0x0f, 0x71, 0xd0, 0x03],
+            Op(0x8d, 0x8c),
+            |a, _b| _mm_srli_epi16::<3>(a)
+        ));
+        v.push(c!("psrlw 16", [0x66, 0x0f, 0x71, 0xd0, 0x10], Const(0, 1), |a, _b| {
+            _mm_srli_epi16::<16>(a)
+        }));
+        v.push(c!(
+            "psraw 5",
+            [0x66, 0x0f, 0x71, 0xe0, 0x05],
+            Op(0x8c, 0x8d),
+            |a, _b| _mm_srai_epi16::<5>(a)
+        ));
+        v.push(c!(
+            "psraw 40",
+            [0x66, 0x0f, 0x71, 0xe0, 0x28],
+            Op(0x8c, 0x8d),
+            |a, _b| _mm_srai_epi16::<40>(a)
+        ));
+        v.push(c!(
+            "psllw 7",
+            [0x66, 0x0f, 0x71, 0xf0, 0x07],
+            Op(0x8b, 0x8d),
+            |a, _b| _mm_slli_epi16::<7>(a)
+        ));
+        v.push(c!(
+            "psrld 3",
+            [0x66, 0x0f, 0x72, 0xd0, 0x03],
+            Op(0xad, 0xac),
+            |a, _b| _mm_srli_epi32::<3>(a)
+        ));
+        v.push(c!(
+            "psrad 9",
+            [0x66, 0x0f, 0x72, 0xe0, 0x09],
+            Op(0xac, 0xad),
+            |a, _b| _mm_srai_epi32::<9>(a)
+        ));
+        v.push(c!(
+            "pslld 13",
+            [0x66, 0x0f, 0x72, 0xf0, 0x0d],
+            Op(0xab, 0xad),
+            |a, _b| _mm_slli_epi32::<13>(a)
+        ));
+        v.push(c!("psrlw xmm", [0x66, 0x0f, 0xd1, 0xc1], Op(0x8d, 0x8c), |a, b| {
+            _mm_srl_epi16(a, b)
+        }));
+        v.push(c!("psrld xmm", [0x66, 0x0f, 0xd2, 0xc1], Op(0xad, 0xac), |a, b| {
+            _mm_srl_epi32(a, b)
+        }));
+        v.push(c!("psraw xmm", [0x66, 0x0f, 0xe1, 0xc1], Op(0x8c, 0x8d), |a, b| {
+            _mm_sra_epi16(a, b)
+        }));
+        v.push(c!("psrad xmm", [0x66, 0x0f, 0xe2, 0xc1], Op(0xac, 0xad), |a, b| {
+            _mm_sra_epi32(a, b)
+        }));
+        v.push(c!("psllw xmm", [0x66, 0x0f, 0xf1, 0xc1], Op(0x8b, 0x8d), |a, b| {
+            _mm_sll_epi16(a, b)
+        }));
+        v.push(c!("pslld xmm", [0x66, 0x0f, 0xf2, 0xc1], Op(0xab, 0xad), |a, b| {
+            _mm_sll_epi32(a, b)
+        }));
+        v.push(c!("packuswb", [0x66, 0x0f, 0x67, 0xc1], Op(0x66, 0x65), |a, b| {
+            _mm_packus_epi16(a, b)
+        }));
+        v.push(c!("packsswb", [0x66, 0x0f, 0x63, 0xc1], Op(0x65, 0x66), |a, b| {
+            _mm_packs_epi16(a, b)
+        }));
+        v.push(c!("packssdw", [0x66, 0x0f, 0x6b, 0xc1], Op(0x85, 0x86), |a, b| {
+            _mm_packs_epi32(a, b)
+        }));
+        v.push(c!("pmuludq", [0x66, 0x0f, 0xf4, 0xc1], Op(0xd5, 0xd1), |a, b| {
+            _mm_mul_epu32(a, b)
+        }));
+        v.push(c!("movlhps", [0x0f, 0x16, 0xc1], Shuf(8), |a, b| to_bytes_ps(
+            _mm_movelh_ps(f(a), f(b))
+        )));
+        v.push(c!("movhlps", [0x0f, 0x12, 0xc1], Shuf(0), |a, b| to_bytes_ps(
+            _mm_movehl_ps(f(a), f(b))
+        )));
+        v.push(c!("unpcklps", [0x0f, 0x14, 0xc1], Shuf(4), |a, b| to_bytes_ps(
+            _mm_unpacklo_ps(f(a), f(b))
+        )));
+        v.push(c!(
+            "shufps 0x1b",
+            [0x0f, 0xc6, 0xc1, 0x1b],
+            Shuf(0),
+            |a, b| to_bytes_ps(_mm_shuffle_ps::<0x1b>(f(a), f(b)))
+        ));
+        v.push(c!(
+            "shufps 0xb1",
+            [0x0f, 0xc6, 0xc1, 0xb1],
+            Shuf(8),
+            |a, b| to_bytes_ps(_mm_shuffle_ps::<0xb1>(f(a), f(b)))
+        ));
+        v.push(c!("unpcklpd", [0x66, 0x0f, 0x14, 0xc1], Shuf(8), |a, b| to_bytes_pd(
+            _mm_unpacklo_pd(d(a), d(b))
+        )));
+        v.push(c!("shufpd 1", [0x66, 0x0f, 0xc6, 0xc1, 0x01], Shuf(0), |a, b| {
+            to_bytes_pd(_mm_shuffle_pd::<1>(d(a), d(b)))
+        }));
         let gp = |name: &'static str, insn: &[u8], m: Mut, f: fn(__m128i, __m128i) -> u64| Case {
             name,
             pre: vec![],
@@ -418,9 +757,21 @@ fn cases() -> Vec<Case> {
                 o
             }),
         };
-        v.push(gp("movmskps", &[0x0f, 0x50, 0xc0], Op(0xa4, 0xc4), |a, _b| unsafe { _mm_movemask_ps(_mm_castsi128_ps(a)) as u32 as u64 }));
-        v.push(gp("pmovmskb", &[0x66, 0x0f, 0xd7, 0xc0], Op(0x64, 0x63), |a, _b| unsafe { _mm_movemask_epi8(a) as u32 as u64 }));
-        v.push(gp("pextrw 5", &[0x66, 0x0f, 0xc5, 0xc0, 0x05], Op(0x19, 0x18), |a, _b| unsafe { _mm_extract_epi16::<5>(a) as u32 as u64 }));
+        v.push(gp("movmskps", &[0x0f, 0x50, 0xc0], Op(0xa4, 0xc4), |a, _b| unsafe {
+            _mm_movemask_ps(_mm_castsi128_ps(a)) as u32 as u64
+        }));
+        v.push(gp(
+            "pmovmskb",
+            &[0x66, 0x0f, 0xd7, 0xc0],
+            Op(0x64, 0x63),
+            |a, _b| unsafe { _mm_movemask_epi8(a) as u32 as u64 },
+        ));
+        v.push(gp(
+            "pextrw 5",
+            &[0x66, 0x0f, 0xc5, 0xc0, 0x05],
+            Op(0x19, 0x18),
+            |a, _b| unsafe { _mm_extract_epi16::<5>(a) as u32 as u64 },
+        ));
     }
     v
 }
@@ -457,7 +808,10 @@ fn code_of(c: &Case) -> Vec<u8> {
 }
 
 fn lower(c: &Case) -> Result<Vec<u8>, String> {
-    let conf = Config { export_funcs: true, ..Config::default() };
+    let conf = Config {
+        export_funcs: true,
+        ..Config::default()
+    };
     let comp = compile(&pe(&code_of(c)), &[], &[], &conf).map_err(|e| format!("{}: compile: {e}", c.name))?;
     if !comp.fidx.contains_key(&0x401000) {
         return Err(format!("{}: not lowered", c.name));
@@ -495,13 +849,30 @@ impl Work {
         if have("wasm-validate") {
             let o = Command::new("wasm-validate").arg(&w).output().unwrap();
             if !o.status.success() {
-                return Err(format!("wasm-validate: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+                return Err(format!(
+                    "wasm-validate: {}",
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                ));
             }
         }
         let outp = self.dir.join("out.bin");
-        let o = Command::new("node").arg(self.dir.join("run.cjs")).arg(&w).arg(inp).arg(&outp).output().unwrap();
+        let o = Command::new("node")
+            .arg(self.dir.join("run.cjs"))
+            .arg(&w)
+            .arg(inp)
+            .arg(&outp)
+            .output()
+            .unwrap();
         if !o.status.success() {
-            return Err(format!("node: {}", String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("Error") || l.contains("error")).take(2).collect::<Vec<_>>().join(" / ")));
+            return Err(format!(
+                "node: {}",
+                String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .filter(|l| l.contains("Error") || l.contains("error"))
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ));
         }
         Ok(std::fs::read(&outp).unwrap())
     }
@@ -525,7 +896,13 @@ fn compare(c: &Case, ins: &[[u8; 32]], got: &[u8]) -> (usize, String) {
         if !ok {
             bad += 1;
             if first.is_empty() {
-                first = format!("in {:02x?} {:02x?} want {:02x?} got {:02x?}", &b[..16], &b[16..], want, g);
+                first = format!(
+                    "in {:02x?} {:02x?} want {:02x?} got {:02x?}",
+                    &b[..16],
+                    &b[16..],
+                    want,
+                    g
+                );
             }
         }
     }
@@ -533,7 +910,10 @@ fn compare(c: &Case, ins: &[[u8; 32]], got: &[u8]) -> (usize, String) {
 }
 
 fn n_random() -> usize {
-    std::env::var("FE_SIMD_N").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000)
+    std::env::var("FE_SIMD_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100_000)
 }
 
 #[test]
@@ -559,7 +939,11 @@ fn simd_int_forms_match_the_host_cpu() {
             Ok(got) => {
                 let (bad, first) = compare(c, &ins, &got);
                 if bad > 0 {
-                    failures.push(format!("{}: {bad} of {} inputs differ; first: {first}", c.name, ins.len()));
+                    failures.push(format!(
+                        "{}: {bad} of {} inputs differ; first: {first}",
+                        c.name,
+                        ins.len()
+                    ));
                 } else {
                     eprintln!("simd_int {:<16} {} inputs identical to the host CPU", c.name, ins.len());
                 }
@@ -567,7 +951,11 @@ fn simd_int_forms_match_the_host_cpu() {
             Err(e) => failures.push(format!("{}: {e}", c.name)),
         }
     }
-    eprintln!("simd_int_forms: {} instruction forms x {} inputs compared with the host CPU", cs.len(), ins.len());
+    eprintln!(
+        "simd_int_forms: {} instruction forms x {} inputs compared with the host CPU",
+        cs.len(),
+        ins.len()
+    );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
@@ -600,14 +988,21 @@ fn simd_int_mutants_are_detected() {
                 if bad == 0 {
                     failures.push(format!("{}: the broken lowering is NOT detected", c.name));
                 } else {
-                    eprintln!("simd_int mutant {:<16} detected by {bad} of {} inputs", c.name, ins.len());
+                    eprintln!(
+                        "simd_int mutant {:<16} detected by {bad} of {} inputs",
+                        c.name,
+                        ins.len()
+                    );
                 }
             }
             // a broken body that no longer validates is also a detection, but we want the runtime comparison: report it
             Err(e) => failures.push(format!("{}: mutant did not run: {e}", c.name)),
         }
     }
-    eprintln!("simd_int_mutants: {} instruction forms, each lowered code broken once and the comparison run", cs.len());
+    eprintln!(
+        "simd_int_mutants: {} instruction forms, each lowered code broken once and the comparison run",
+        cs.len()
+    );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
@@ -680,7 +1075,10 @@ fn simd_int_every_16bit_lane_pair_matches_the_host_cpu() {
     let w = Work::new("e");
     std::fs::write(w.dir.join("run16.cjs"), DRIVER16).unwrap();
     let mut failures: Vec<String> = Vec::new();
-    for c in cases().into_iter().filter(|c| c.lanes16 && only.as_deref().map_or(true, |o| o == c.name)) {
+    for c in cases()
+        .into_iter()
+        .filter(|c| c.lanes16 && only.as_deref().is_none_or(|o| o == c.name))
+    {
         let wasm = match lower(&c) {
             Ok(x) => x,
             Err(e) => {
@@ -691,17 +1089,36 @@ fn simd_int_every_16bit_lane_pair_matches_the_host_cpu() {
         let wp = w.dir.join("t16.wasm");
         std::fs::write(&wp, &wasm).unwrap();
         let t0 = std::time::Instant::now();
-        let o = Command::new("node").arg(w.dir.join("run16.cjs")).arg(&wp).arg(a_from.to_string()).arg(a_to.to_string()).output().unwrap();
+        let o = Command::new("node")
+            .arg(w.dir.join("run16.cjs"))
+            .arg(&wp)
+            .arg(a_from.to_string())
+            .arg(a_to.to_string())
+            .output()
+            .unwrap();
         if !o.status.success() {
-            failures.push(format!("{}: node: {}", c.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+            failures.push(format!(
+                "{}: node: {}",
+                c.name,
+                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+            ));
             continue;
         }
         let got = String::from_utf8_lossy(&o.stdout).trim().to_string();
         let want = host_digest16(&c, a_from, a_to);
         let pairs = (a_to - a_from) as u64 * 65536;
-        eprintln!("simd_int16 {:<10} {} ordered 16-bit pairs: digest wasm {got} host {want} {} ({:.1} s)", c.name, pairs, if got == want { "IDENTICAL" } else { "DIFFERENT" }, t0.elapsed().as_secs_f64());
+        eprintln!(
+            "simd_int16 {:<10} {} ordered 16-bit pairs: digest wasm {got} host {want} {} ({:.1} s)",
+            c.name,
+            pairs,
+            if got == want { "IDENTICAL" } else { "DIFFERENT" },
+            t0.elapsed().as_secs_f64()
+        );
         if got != want {
-            failures.push(format!("{}: digest of {pairs} pairs differs: wasm {got} host {want}", c.name));
+            failures.push(format!(
+                "{}: digest of {pairs} pairs differs: wasm {got} host {want}",
+                c.name
+            ));
         }
         // the digest must be able to see a broken lowering: the same run over the mutated wasm has to give another digest
         let mut mw = wasm.clone();
@@ -711,11 +1128,24 @@ fn simd_int_every_16bit_lane_pair_matches_the_host_cpu() {
         }
         let mp = w.dir.join("t16m.wasm");
         std::fs::write(&mp, &mw).unwrap();
-        let o = Command::new("node").arg(w.dir.join("run16.cjs")).arg(&mp).arg(a_from.to_string()).arg(a_to.to_string()).output().unwrap();
+        let o = Command::new("node")
+            .arg(w.dir.join("run16.cjs"))
+            .arg(&mp)
+            .arg(a_from.to_string())
+            .arg(a_to.to_string())
+            .output()
+            .unwrap();
         let mgot = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        eprintln!("simd_int16 {:<10} mutant digest {mgot} {}", c.name, if mgot != want { "DETECTED" } else { "NOT DETECTED" });
+        eprintln!(
+            "simd_int16 {:<10} mutant digest {mgot} {}",
+            c.name,
+            if mgot != want { "DETECTED" } else { "NOT DETECTED" }
+        );
         if mgot == want {
-            failures.push(format!("{}: the broken lowering gives the digest of the host CPU", c.name));
+            failures.push(format!(
+                "{}: the broken lowering gives the digest of the host CPU",
+                c.name
+            ));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));

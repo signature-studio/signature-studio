@@ -183,7 +183,10 @@ fn step32(c: &mut Code, rc: u32, sb: u32, esg: u32, nz: u32, ssg: u32) {
 }
 
 fn ty2(a: Ty, b: Ty, r: Ty) -> FuncType {
-    FuncType { params: vec![a, b, Ty::I32], results: vec![r, Ty::I32] }
+    FuncType {
+        params: vec![a, b, Ty::I32],
+        results: vec![r, Ty::I32],
+    }
 }
 
 fn addsub64_body() -> Body {
@@ -251,7 +254,10 @@ fn addsub64_body() -> Body {
     c.end();
     c.local_get(3);
     c.i32_const(1);
-    Body { locals: vec![(5, Ty::I64), (5, Ty::F64)], code: c }
+    Body {
+        locals: vec![(5, Ty::I64), (5, Ty::F64)],
+        code: c,
+    }
 }
 
 fn mul64_body() -> Body {
@@ -316,7 +322,10 @@ fn mul64_body() -> Body {
     c.local_set(4);
     step64(&mut c, 2, 3, 4, 5, 6, 7);
     c.i32_const(1);
-    Body { locals: vec![(5, Ty::I64), (9, Ty::F64)], code: c }
+    Body {
+        locals: vec![(5, Ty::I64), (9, Ty::F64)],
+        code: c,
+    }
 }
 
 fn addsub32_body() -> Body {
@@ -395,7 +404,10 @@ fn addsub32_body() -> Body {
     c.end();
     c.local_get(3);
     c.i32_const(1);
-    Body { locals: vec![(8, Ty::I32)], code: c }
+    Body {
+        locals: vec![(8, Ty::I32)],
+        code: c,
+    }
 }
 
 fn mul32_body() -> Body {
@@ -444,7 +456,10 @@ fn mul32_body() -> Body {
     c.local_set(7);
     step32(&mut c, 2, 3, 6, 7, 5);
     c.i32_const(1);
-    Body { locals: vec![(5, Ty::I32), (1, Ty::I64), (2, Ty::F64)], code: c }
+    Body {
+        locals: vec![(5, Ty::I32), (1, Ty::I64), (2, Ty::F64)],
+        code: c,
+    }
 }
 
 /// Adds the four helpers to `m` and returns their function indices.
@@ -453,7 +468,12 @@ pub fn add_rc_helpers(m: &mut Module) -> RcHelpers {
     let mul64 = m.add_func(ty2(Ty::I64, Ty::I64, Ty::I64), mul64_body());
     let addsub32 = m.add_func(ty2(Ty::I32, Ty::I32, Ty::I32), addsub32_body());
     let mul32 = m.add_func(ty2(Ty::I32, Ty::I32, Ty::I32), mul32_body());
-    RcHelpers { addsub64, mul64, addsub32, mul32 }
+    RcHelpers {
+        addsub64,
+        mul64,
+        addsub32,
+        mul32,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -468,7 +488,7 @@ use std::cell::Cell;
 
 // function indices of the helpers in the module being built (set by `install`; thread-local, so that modules compiled on several threads do not share them)
 thread_local! {
-    pub static HELPER: [Cell<u32>; 13] = [const { Cell::new(0) }; 13];
+    pub static HELPER: [Cell<u32>; 13] = const { [const { Cell::new(0) }; 13] };
 }
 pub const H_ADDSUB64: usize = 0;
 pub const H_MUL64: usize = 1;
@@ -492,12 +512,35 @@ pub fn helper(i: usize) -> u32 {
 pub fn install(m: &mut Module) {
     let s = add_rc_helpers(m);
     let p = add_rc_packed(m);
-    let cvt = m.add_func(FuncType { params: vec![Ty::I64, Ty::I32], results: vec![Ty::I32, Ty::I32] }, cvtsd2ss_body());
+    let cvt = m.add_func(
+        FuncType {
+            params: vec![Ty::I64, Ty::I32],
+            results: vec![Ty::I32, Ty::I32],
+        },
+        cvtsd2ss_body(),
+    );
     let div64 = m.add_func(ty2(Ty::I64, Ty::I64, Ty::I64), div64_body());
-    let sqrt64 = m.add_func(FuncType { params: vec![Ty::I64, Ty::I32], results: vec![Ty::I64, Ty::I32] }, sqrt64_body());
+    let sqrt64 = m.add_func(
+        FuncType {
+            params: vec![Ty::I64, Ty::I32],
+            results: vec![Ty::I64, Ty::I32],
+        },
+        sqrt64_body(),
+    );
     let div32 = m.add_func(ty2(Ty::I32, Ty::I32, Ty::I32), div32_body());
-    let sqrt32 = m.add_func(FuncType { params: vec![Ty::I32, Ty::I32], results: vec![Ty::I32, Ty::I32] }, sqrt32_body());
-    for (i, v) in [s.addsub64, s.mul64, s.addsub32, s.mul32, p.addps, p.mulps, p.addpd, p.mulpd, cvt, div64, sqrt64, div32, sqrt32].into_iter().enumerate() {
+    let sqrt32 = m.add_func(
+        FuncType {
+            params: vec![Ty::I32, Ty::I32],
+            results: vec![Ty::I32, Ty::I32],
+        },
+        sqrt32_body(),
+    );
+    for (i, v) in [
+        s.addsub64, s.mul64, s.addsub32, s.mul32, p.addps, p.mulps, p.addpd, p.mulpd, cvt, div64, sqrt64, div32, sqrt32,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         HELPER.with(|h| h[i].set(v));
     }
 }
@@ -536,17 +579,83 @@ struct Lw {
     w64: bool,
 }
 impl Lw {
-    fn shl(&self) -> u32 { if self.w64 { 0xcb } else { 0xab } }
-    fn shr_s(&self) -> u32 { if self.w64 { 0xcc } else { 0xac } }
-    fn add(&self) -> u32 { if self.w64 { 0xce } else { 0xae } }
-    fn sub(&self) -> u32 { if self.w64 { 0xd1 } else { 0xb1 } }
-    fn eq(&self) -> u32 { if self.w64 { 0xd6 } else { 0x37 } }
-    fn fne(&self) -> u32 { if self.w64 { 0x48 } else { 0x42 } }
-    fn all_true(&self) -> u32 { if self.w64 { 0xc3 } else { 0xa3 } }
-    fn fadd(&self) -> u32 { if self.w64 { 0xf0 } else { 0xe4 } }
-    fn fsub(&self) -> u32 { if self.w64 { 0xf1 } else { 0xe5 } }
-    fn sh(&self) -> i32 { if self.w64 { 63 } else { 31 } }
-    fn splat(&self, v: u64) -> [u8; 16] { if self.w64 { splat64(v) } else { splat32(v as u32) } }
+    fn shl(&self) -> u32 {
+        if self.w64 {
+            0xcb
+        } else {
+            0xab
+        }
+    }
+    fn shr_s(&self) -> u32 {
+        if self.w64 {
+            0xcc
+        } else {
+            0xac
+        }
+    }
+    fn add(&self) -> u32 {
+        if self.w64 {
+            0xce
+        } else {
+            0xae
+        }
+    }
+    fn sub(&self) -> u32 {
+        if self.w64 {
+            0xd1
+        } else {
+            0xb1
+        }
+    }
+    fn eq(&self) -> u32 {
+        if self.w64 {
+            0xd6
+        } else {
+            0x37
+        }
+    }
+    fn fne(&self) -> u32 {
+        if self.w64 {
+            0x48
+        } else {
+            0x42
+        }
+    }
+    fn all_true(&self) -> u32 {
+        if self.w64 {
+            0xc3
+        } else {
+            0xa3
+        }
+    }
+    fn fadd(&self) -> u32 {
+        if self.w64 {
+            0xf0
+        } else {
+            0xe4
+        }
+    }
+    fn fsub(&self) -> u32 {
+        if self.w64 {
+            0xf1
+        } else {
+            0xe5
+        }
+    }
+    fn sh(&self) -> i32 {
+        if self.w64 {
+            63
+        } else {
+            31
+        }
+    }
+    fn splat(&self, v: u64) -> [u8; 16] {
+        if self.w64 {
+            splat64(v)
+        } else {
+            splat32(v as u32)
+        }
+    }
 }
 
 /// v128 mask on the stack: lanes of local `x` that are zero or have a biased exponent in [lo, hi]; `t` is a v128 scratch local
@@ -582,7 +691,11 @@ fn pk_zero(c: &mut Code, lw: &Lw, x: u32) {
 fn pk_pos_norm_or_zero(c: &mut Code, lw: &Lw, x: u32) {
     // positive normal (sign=0, exp in [1, EMAX]) OR +-0.0
     c.local_get(x);
-    let (lo, n) = if lw.w64 { (1u64 << 52, 2046u64 << 52) } else { (1u64 << 23, 254u64 << 23) };
+    let (lo, n) = if lw.w64 {
+        (1u64 << 52, 2046u64 << 52)
+    } else {
+        (1u64 << 23, 254u64 << 23)
+    };
     c.v128_const(lw.splat(lo));
     c.simd(lw.sub());
     if lw.w64 {
@@ -622,7 +735,17 @@ fn pk_window_or_return(c: &mut Code, lw: &Lw, a: u32, b: u32, t: u32, lo: u64, h
 
 /// v128 on the stack := s + delta, delta = the step of the sign-magnitude bits of `s` (local) by the lanes where the mask of the mode applies. `m3`, `m1`, `m2` push the mask
 /// (all ones in a lane that needs the step) for RC = 3 (toward zero: -1), RC = 1 (down) and RC = 2 (up): the formulas of fle_mxr_step. `sg` is a v128 scratch local.
-fn pk_step(c: &mut Code, lw: &Lw, rc: u32, s: u32, sg: u32, m3: impl FnOnce(&mut Code), m1: impl FnOnce(&mut Code), m2: impl FnOnce(&mut Code)) {
+#[allow(clippy::too_many_arguments)]
+fn pk_step(
+    c: &mut Code,
+    lw: &Lw,
+    rc: u32,
+    s: u32,
+    sg: u32,
+    m3: impl FnOnce(&mut Code),
+    m1: impl FnOnce(&mut Code),
+    m2: impl FnOnce(&mut Code),
+) {
     c.local_get(s);
     c.local_get(rc);
     c.i32_const(3);
@@ -660,7 +783,10 @@ fn pk_step(c: &mut Code, lw: &Lw, rc: u32, s: u32, sg: u32, m3: impl FnOnce(&mut
 }
 
 fn pkty() -> FuncType {
-    FuncType { params: vec![Ty::V128, Ty::V128, Ty::I32], results: vec![Ty::V128, Ty::I32] }
+    FuncType {
+        params: vec![Ty::V128, Ty::V128, Ty::I32],
+        results: vec![Ty::V128, Ty::I32],
+    }
 }
 
 /// addps/addpd: params 0 a, 1 b, 2 rc; v128 locals 3 s, 4 v, 5 e, 6 t, 7 sg, 8 u
@@ -753,7 +879,10 @@ fn addp_body(w64: bool) -> Body {
     c.end();
     c.local_get(8);
     c.i32_const(1);
-    Body { locals: vec![(6, Ty::V128)], code: c }
+    Body {
+        locals: vec![(6, Ty::V128)],
+        code: c,
+    }
 }
 
 /// mulpd: Dekker's TwoProduct; params 0 a, 1 b, 2 rc; v128 locals 3 s(P), 4.. ah, al, bh, bl, t, e, sg, u
@@ -840,7 +969,10 @@ fn mulpd_body() -> Body {
     c.local_set(u);
     c.local_get(u);
     c.i32_const(1);
-    Body { locals: vec![(9, Ty::V128)], code: c }
+    Body {
+        locals: vec![(9, Ty::V128)],
+        code: c,
+    }
 }
 
 /// mulps: the exact double product of the lane pairs against the binary32 result; params 0 a, 1 b, 2 rc; v128 locals 3 dl, 4 dh, 5 s, 6 pl, 7 ph, 8 t, 9 sg, 10 u
@@ -899,11 +1031,23 @@ fn mulps_body() -> Body {
         }
         c.simd_shuffle(pack);
     };
-    pk_step(&mut c, &lw, 2, s, sg, |c| mk(c, 0x49, true), |c| mk(c, 0x49, false), |c| mk(c, 0x4a, false));
+    pk_step(
+        &mut c,
+        &lw,
+        2,
+        s,
+        sg,
+        |c| mk(c, 0x49, true),
+        |c| mk(c, 0x49, false),
+        |c| mk(c, 0x4a, false),
+    );
     c.local_set(u);
     c.local_get(u);
     c.i32_const(1);
-    Body { locals: vec![(8, Ty::V128)], code: c }
+    Body {
+        locals: vec![(8, Ty::V128)],
+        code: c,
+    }
 }
 
 pub fn add_rc_packed(m: &mut Module) -> RcPacked {
@@ -911,7 +1055,12 @@ pub fn add_rc_packed(m: &mut Module) -> RcPacked {
     let mulps = m.add_func(pkty(), mulps_body());
     let addpd = m.add_func(pkty(), addp_body(true));
     let mulpd = m.add_func(pkty(), mulpd_body());
-    RcPacked { addps, mulps, addpd, mulpd }
+    RcPacked {
+        addps,
+        mulps,
+        addpd,
+        mulpd,
+    }
 }
 
 /// for `lower.rs`: v128 mask on the stack of the lanes of local `x` that are zero or have a biased exponent in [lo, hi] (`t`: a v128 scratch local)
@@ -995,7 +1144,10 @@ fn cvtsd2ss_body() -> Body {
     c.local_set(5);
     step32(&mut c, 1, 2, 4, 5, 3);
     c.i32_const(1);
-    Body { locals: vec![(4, Ty::I32), (1, Ty::I64), (2, Ty::F64)], code: c }
+    Body {
+        locals: vec![(4, Ty::I32), (1, Ty::I64), (2, Ty::F64)],
+        code: c,
+    }
 }
 
 /// zero-excluding window test of the bits in local `t`: biased exponent in [lo, hi] (i32 on the stack)
@@ -1104,7 +1256,10 @@ fn div64_body() -> Body {
     c.local_set(4);
     step64(&mut c, 2, 3, 4, 5, 6, 7);
     c.i32_const(1);
-    Body { locals: vec![(5, Ty::I64), (11, Ty::F64)], code: c }
+    Body {
+        locals: vec![(5, Ty::I64), (11, Ty::F64)],
+        code: c,
+    }
 }
 
 /// rc_sqrt64(b, rc): +-0 or 2^-400 <= x <= 2^400 (positive: the sign bit is part of the test)
@@ -1168,7 +1323,10 @@ fn sqrt64_body() -> Body {
     c.local_set(3);
     step64(&mut c, 1, 2, 3, 4, 5, 6);
     c.i32_const(1);
-    Body { locals: vec![(5, Ty::I64), (8, Ty::F64)], code: c }
+    Body {
+        locals: vec![(5, Ty::I64), (8, Ty::F64)],
+        code: c,
+    }
 }
 
 /// masks esg / nz (i32 locals) from the binary64 error bits in the i64 local `eb`
@@ -1231,7 +1389,10 @@ fn div32_body() -> Body {
     masks32_from64(&mut c, 7, 5, 6);
     step32(&mut c, 2, 3, 5, 6, 4);
     c.i32_const(1);
-    Body { locals: vec![(4, Ty::I32), (1, Ty::I64), (1, Ty::F64)], code: c }
+    Body {
+        locals: vec![(4, Ty::I32), (1, Ty::I64), (1, Ty::F64)],
+        code: c,
+    }
 }
 
 /// rc_sqrt32(b, rc): +0 / -0 or a positive number in 2^-62..2^62; q = (float)sqrt((double)b), r = (double)b - (double)q * (double)q
@@ -1255,7 +1416,13 @@ fn sqrt32_body() -> Body {
     c.return_();
     c.end();
     c.local_get(0);
-    c.raw(&[F32_REINTERPRET_I32, F64_PROMOTE_F32, F64_SQRT, F32_DEMOTE_F64, I32_REINTERPRET_F32]);
+    c.raw(&[
+        F32_REINTERPRET_I32,
+        F64_PROMOTE_F32,
+        F64_SQRT,
+        F32_DEMOTE_F64,
+        I32_REINTERPRET_F32,
+    ]);
     c.local_set(2);
     c.local_get(0);
     c.raw(&[F32_REINTERPRET_I32, F64_PROMOTE_F32]);
@@ -1270,7 +1437,10 @@ fn sqrt32_body() -> Body {
     masks32_from64(&mut c, 6, 4, 5);
     step32(&mut c, 1, 2, 4, 5, 3);
     c.i32_const(1);
-    Body { locals: vec![(4, Ty::I32), (1, Ty::I64), (1, Ty::F64)], code: c }
+    Body {
+        locals: vec![(4, Ty::I32), (1, Ty::I64), (1, Ty::F64)],
+        code: c,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,7 +1453,7 @@ fn sqrt32_body() -> Body {
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    pub static MX_HELPER: [Cell<u32>; 12] = [const { Cell::new(0) }; 12];
+    pub static MX_HELPER: [Cell<u32>; 12] = const { [const { Cell::new(0) }; 12] };
 }
 pub const MX_SLOW_V128: usize = 0;
 pub const MX_COLD_RC: usize = 1;
@@ -1316,7 +1486,10 @@ fn mx_slow_v128_body(mx_buf: u32, mx_hyb: u32) -> Body {
     c.call(mx_hyb);
     let off2 = c.tls_or_abs(0x320, mx_buf + 32);
     c.v128_load(off2);
-    Body { locals: vec![], code: c }
+    Body {
+        locals: vec![],
+        code: c,
+    }
 }
 
 /// Packed binary op full-normal input + safe-normal/valid-zero result check.
@@ -1366,7 +1539,10 @@ fn mx_pk_arith_ok_body(dbl: bool, mode: u8) -> Body {
     }
     mask_and(&mut c);
     mask_all(&mut c, dbl);
-    Body { locals: vec![(1, Ty::V128)], code: c }
+    Body {
+        locals: vec![(1, Ty::V128)],
+        code: c,
+    }
 }
 
 fn mx_pk_sqrt_ok_body(dbl: bool) -> Body {
@@ -1375,7 +1551,10 @@ fn mx_pk_sqrt_ok_body(dbl: bool) -> Body {
     let mut c = Code::new();
     pk_pos_norm_or_zero(&mut c, &lw, 0);
     mask_all(&mut c, dbl);
-    Body { locals: vec![], code: c }
+    Body {
+        locals: vec![],
+        code: c,
+    }
 }
 
 fn mx_pk_ord_body(dbl: bool) -> Body {
@@ -1385,7 +1564,10 @@ fn mx_pk_ord_body(dbl: bool) -> Body {
     ord_mask(&mut c, dbl, 1, 2);
     mask_and(&mut c);
     mask_all(&mut c, dbl);
-    Body { locals: vec![(1, Ty::V128)], code: c }
+    Body {
+        locals: vec![(1, Ty::V128)],
+        code: c,
+    }
 }
 
 fn mx_cold_rc_body(slow_fn: u32) -> Body {
@@ -1399,7 +1581,12 @@ fn mx_cold_rc_body(slow_fn: u32) -> Body {
     c.i32_lt_u();
     c.if_();
     // Scalar binary 32-bit: 0=addss, 2=subss, 4=mulss, 6=divss
-    for &(kind, h, sub) in &[(0, H_ADDSUB32, false), (2, H_ADDSUB32, true), (4, H_MUL32, false), (6, H_DIV32, false)] {
+    for &(kind, h, sub) in &[
+        (0, H_ADDSUB32, false),
+        (2, H_ADDSUB32, true),
+        (4, H_MUL32, false),
+        (6, H_DIV32, false),
+    ] {
         c.local_get(0);
         c.i32_const(kind);
         c.i32_eq();
@@ -1426,7 +1613,12 @@ fn mx_cold_rc_body(slow_fn: u32) -> Body {
         c.end();
     }
     // Scalar binary 64-bit: 1=addsd, 3=subsd, 5=mulsd, 7=divsd
-    for &(kind, h, sub) in &[(1, H_ADDSUB64, false), (3, H_ADDSUB64, true), (5, H_MUL64, false), (7, H_DIV64, false)] {
+    for &(kind, h, sub) in &[
+        (1, H_ADDSUB64, false),
+        (3, H_ADDSUB64, true),
+        (5, H_MUL64, false),
+        (7, H_DIV64, false),
+    ] {
         c.local_get(0);
         c.i32_const(kind);
         c.i32_eq();
@@ -1453,7 +1645,11 @@ fn mx_cold_rc_body(slow_fn: u32) -> Body {
         c.end();
     }
     // Scalar unary: 8=sqrtss (i32->i32), 9=sqrtsd (i64->i64), 15=cvtsd2ss (i64->i32)
-    for &(kind, h, src64, res64) in &[(8, H_SQRT32, false, false), (9, H_SQRT64, true, true), (15, H_CVTSD2SS, true, false)] {
+    for &(kind, h, src64, res64) in &[
+        (8, H_SQRT32, false, false),
+        (9, H_SQRT64, true, true),
+        (15, H_CVTSD2SS, true, false),
+    ] {
         c.local_get(0);
         c.i32_const(kind);
         c.i32_eq();
@@ -1509,20 +1705,38 @@ fn mx_cold_rc_body(slow_fn: u32) -> Body {
     c.local_get(2);
     c.local_get(3);
     c.call(slow_fn);
-    Body { locals: vec![(2, Ty::I32), (1, Ty::I64), (1, Ty::V128)], code: c }
+    Body {
+        locals: vec![(2, Ty::I32), (1, Ty::I64), (1, Ty::V128)],
+        code: c,
+    }
 }
 
 /// Installs the MXCSR cold-path & packed full-normal helpers (requires `install(m)` first).
 pub fn install_mx_helpers(m: &mut Module, _mx_addr: u32, mx_buf: u32, mx_hyb: u32) {
-    let ft_vvv_i = FuncType { params: vec![Ty::V128, Ty::V128, Ty::V128], results: vec![Ty::I32] };
-    let ft_vv_i = FuncType { params: vec![Ty::V128, Ty::V128], results: vec![Ty::I32] };
-    let ft_v_i = FuncType { params: vec![Ty::V128], results: vec![Ty::I32] };
+    let ft_vvv_i = FuncType {
+        params: vec![Ty::V128, Ty::V128, Ty::V128],
+        results: vec![Ty::I32],
+    };
+    let ft_vv_i = FuncType {
+        params: vec![Ty::V128, Ty::V128],
+        results: vec![Ty::I32],
+    };
+    let ft_v_i = FuncType {
+        params: vec![Ty::V128],
+        results: vec![Ty::I32],
+    };
     let slow_v128 = m.add_func(
-        FuncType { params: vec![Ty::I32, Ty::I32, Ty::V128, Ty::V128], results: vec![Ty::V128] },
+        FuncType {
+            params: vec![Ty::I32, Ty::I32, Ty::V128, Ty::V128],
+            results: vec![Ty::V128],
+        },
         mx_slow_v128_body(mx_buf, mx_hyb),
     );
     let cold_rc = m.add_func(
-        FuncType { params: vec![Ty::I32, Ty::I32, Ty::V128, Ty::V128, Ty::I32], results: vec![Ty::V128] },
+        FuncType {
+            params: vec![Ty::I32, Ty::I32, Ty::V128, Ty::V128, Ty::I32],
+            results: vec![Ty::V128],
+        },
         mx_cold_rc_body(slow_v128),
     );
     let pk_add_f32 = m.add_func(ft_vvv_i.clone(), mx_pk_arith_ok_body(false, 0));
@@ -1536,9 +1750,18 @@ pub fn install_mx_helpers(m: &mut Module, _mx_addr: u32, mx_buf: u32, mx_hyb: u3
     let pk_ord_f32 = m.add_func(ft_vv_i.clone(), mx_pk_ord_body(false));
     let pk_ord_f64 = m.add_func(ft_vv_i, mx_pk_ord_body(true));
     for (i, v) in [
-        slow_v128, cold_rc,
-        pk_add_f32, pk_add_f64, pk_mul_f32, pk_mul_f64, pk_div_f32, pk_div_f64,
-        pk_sqrt_f32, pk_sqrt_f64, pk_ord_f32, pk_ord_f64,
+        slow_v128,
+        cold_rc,
+        pk_add_f32,
+        pk_add_f64,
+        pk_mul_f32,
+        pk_mul_f64,
+        pk_div_f32,
+        pk_div_f64,
+        pk_sqrt_f32,
+        pk_sqrt_f64,
+        pk_ord_f32,
+        pk_ord_f64,
     ]
     .into_iter()
     .enumerate()
@@ -1546,5 +1769,3 @@ pub fn install_mx_helpers(m: &mut Module, _mx_addr: u32, mx_buf: u32, mx_hyb: u3
         MX_HELPER.with(|h| h[i].set(v));
     }
 }
-
-

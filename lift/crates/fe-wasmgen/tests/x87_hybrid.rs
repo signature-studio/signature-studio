@@ -5,6 +5,7 @@
 //!      argument written ADDR; an encoding that the lifted C does not take is not taken by the direct wasm either; the forms that only the lifted C takes (FCOMI, FUCOMI, FCMOV, FNSTCW, FLDCW) are exactly those listed;
 //!   2. the code that is generated: the effective address (base + index * scale + displacement) reaches the helper, the arguments come in order, FNSTSW AX merges the 16 bits into RAX, FWAIT emits nothing, and a module
 //!      imports only the helpers its instructions call (run under node with recording stubs).
+//!
 //! Skipped (and passing) when node is missing, or the host is not x86-64.
 #![cfg(target_arch = "x86_64")]
 
@@ -47,7 +48,10 @@ fn every_x87_helper_is_exercised_across_x87_encodings() {
         }
     }
     let all: BTreeSet<String> = helper_names().into_iter().map(String::from).collect();
-    assert_eq!(helpers_seen, all, "every helper is the answer for at least one encoding");
+    assert_eq!(
+        helpers_seen, all,
+        "every helper is the answer for at least one encoding"
+    );
     assert!(ok > 150, "lowered {ok} encodings");
     assert!(err > 100, "rejected {err} encodings");
 }
@@ -167,7 +171,13 @@ fn run_node(wasm: &[u8], cases: &str, tag: &str) -> String {
     std::fs::write(dir.join("t.wasm"), wasm).unwrap();
     std::fs::write(dir.join("cases.json"), cases).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.json")).output().unwrap();
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.json"))
+        .output()
+        .unwrap();
     assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
     let txt = std::fs::read_to_string(dir.join("out.json")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -176,7 +186,10 @@ fn run_node(wasm: &[u8], cases: &str, tag: &str) -> String {
 
 fn wasm_of(code: &[u8]) -> Vec<u8> {
     let comp = compile(&pe(code), &[], &[], &conf()).unwrap_or_else(|e| panic!("compile: {e}"));
-    assert!(comp.fidx.contains_key(&0x401000), "the function was not lowered (it stays on the C path): {code:02x?}");
+    assert!(
+        comp.fidx.contains_key(&0x401000),
+        "the function was not lowered (it stays on the C path): {code:02x?}"
+    );
     comp.wasm
 }
 
@@ -201,7 +214,8 @@ fn the_effective_address_and_the_arguments_reach_the_helpers_in_order_and_fnstsw
     ];
     let wasm = wasm_of(&code);
     // regs: rax = 1, rdi = 0x40000, rsi = 3
-    let case = |sw: u32| format!("{{\"regs\":{{\"0\":\"1234605616436508552\",\"6\":\"3\",\"7\":\"262144\"}},\"sw\":{sw}}}");
+    let case =
+        |sw: u32| format!("{{\"regs\":{{\"0\":\"1234605616436508552\",\"6\":\"3\",\"7\":\"262144\"}},\"sw\":{sw}}}");
     let txt = run_node(&wasm, &format!("[{},{}]", case(0x3a80), case(0xdead_0001)), "order");
     // the recorded calls of the first case, in order
     let want = "[[\"fle_x87_fld_m\",262184,8],[\"fle_x87_fst_m\",262176,4,1],[\"fle_x87_arith_st\",3,0,3,0],[\"fle_x87_arith_st\",0,2,0,1],[\"fle_x87_fild\",262144,2],[\"fle_x87_sw\"],[\"fle_x87_store_sw\",262192],[\"fle_x87_fld_const\",0]]";
@@ -213,7 +227,8 @@ fn the_effective_address_and_the_arguments_reach_the_helpers_in_order_and_fnstsw
 }
 
 #[test]
-fn a_module_imports_only_the_helpers_its_instructions_call_and_a_function_with_a_form_left_to_the_c_path_is_not_lowered() {
+fn a_module_imports_only_the_helpers_its_instructions_call_and_a_function_with_a_form_left_to_the_c_path_is_not_lowered(
+) {
     // fld1; fstp qword [rdi]; ret   -> imports fld_const and fst_m only
     let code: Vec<u8> = vec![0xd9, 0xe8, 0xdd, 0x1f, 0xc3];
     let wasm = wasm_of(&code);
@@ -225,17 +240,31 @@ fn a_module_imports_only_the_helpers_its_instructions_call_and_a_function_with_a
         }
     }
     names.sort();
-    assert_eq!(names, vec!["fle_x87_fld_const".to_string(), "fle_x87_fst_m".to_string()]);
+    assert_eq!(
+        names,
+        vec!["fle_x87_fld_const".to_string(), "fle_x87_fst_m".to_string()]
+    );
     // a module without x87 imports none of them
     let plain: Vec<u8> = vec![0x48, 0x89, 0xf8, 0xc3]; // mov rax, rdi; ret
     let w2 = wasm_of(&plain);
-    assert!(!helper_names().iter().any(|h| w2.windows(h.len()).any(|w| w == h.as_bytes())), "a module without x87 imports no x87 helper");
+    assert!(
+        !helper_names()
+            .iter()
+            .any(|h| w2.windows(h.len()).any(|w| w == h.as_bytes())),
+        "a module without x87 imports no x87 helper"
+    );
     // fucomi st0, st(1); fcmovb st0, st(1); emms; ret: lowered directly via fle_x87_comi, fle_x87_fcmov, and fle_hyb_emms
     let fcomi: Vec<u8> = vec![0xdb, 0xe9, 0xda, 0xc1, 0x0f, 0x77, 0xc3];
     let comp = compile(&pe(&fcomi), &[], &[], &conf()).unwrap();
-    assert!(comp.fidx.contains_key(&0x401000), "FUCOMI + FCMOVB + EMMS must lower directly");
+    assert!(
+        comp.fidx.contains_key(&0x401000),
+        "FUCOMI + FCMOVB + EMMS must lower directly"
+    );
     // fprem; ret: transcendental / remainder form remains on the fallback path
     let fprem: Vec<u8> = vec![0xd9, 0xf8, 0xc3];
     let comp2 = compile(&pe(&fprem), &[], &[], &conf()).unwrap();
-    assert!(!comp2.fidx.contains_key(&0x401000), "a function with FPREM stays on the fallback path");
+    assert!(
+        !comp2.fidx.contains_key(&0x401000),
+        "a function with FPREM stays on the fallback path"
+    );
 }

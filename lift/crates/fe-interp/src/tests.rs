@@ -43,8 +43,8 @@ impl MockHost {
 
 impl Host for MockHost {
     fn read_code(&self, va: u64, dst: &mut [u8; 15]) -> usize {
-        for i in 0..15 {
-            dst[i] = *self.mem.get(&(va + i as u64)).unwrap_or(&0);
+        for (i, byte) in dst.iter_mut().enumerate() {
+            *byte = *self.mem.get(&(va + i as u64)).unwrap_or(&0);
         }
         15
     }
@@ -85,14 +85,7 @@ impl Host for MockHost {
         old
     }
 
-    fn atomic_cmpxchg16b(
-        &mut self,
-        va: u64,
-        rax: &mut u64,
-        rdx: &mut u64,
-        rbx: u64,
-        rcx: u64,
-    ) -> bool {
+    fn atomic_cmpxchg16b(&mut self, va: u64, rax: &mut u64, rdx: &mut u64, rbx: u64, rcx: u64) -> bool {
         let lo = self.read_int(va, 8);
         let hi = self.read_int(va + 8, 8);
         if lo == *rax && hi == *rdx {
@@ -152,13 +145,13 @@ fn test_gpr_subregs_movzx_movsx_bswap_signext() {
     // mov al, 0xaa; mov ah, 0xbb; mov ecx, eax (zero-ext!); movsx rdx, cl;
     // movzx r8d, ax; bswap rcx; cdq; cqo; ret
     let code: &[u8] = &[
-        0xb0, 0xaa,             // mov al, 0xaa
-        0xb4, 0xbb,             // mov ah, 0xbb
-        0x89, 0xc1,             // mov ecx, eax
+        0xb0, 0xaa, // mov al, 0xaa
+        0xb4, 0xbb, // mov ah, 0xbb
+        0x89, 0xc1, // mov ecx, eax
         0x48, 0x0f, 0xbe, 0xd1, // movsx rdx, cl
         0x44, 0x0f, 0xb7, 0xc0, // movzx r8d, ax
-        0x48, 0x0f, 0xc9,       // bswap rcx
-        0xc3,                   // ret
+        0x48, 0x0f, 0xc9, // bswap rcx
+        0xc3, // ret
     ];
     host.load_bytes(CODE_BASE, code);
     assert_eq!(exec(&mut ctx, CODE_BASE, &mut host), 0);
@@ -180,11 +173,11 @@ fn test_alu_flags_add_adc_sub_sbb_inc_dec_neg() {
     // add rax, rbx (wraps -> CF=1, ZF=1); adc rdx, 0 (-> 6, CF=0);
     // stc; inc rdx (-> 7, CF STILL 1!); dec rdx (-> 6, CF STILL 1!); neg rdx (-> -6, CF=1, SF=1); ret
     let code: &[u8] = &[
-        0x48, 0x01, 0xd8,       // add rax, rbx
+        0x48, 0x01, 0xd8, // add rax, rbx
         0x48, 0x83, 0xd2, 0x00, // adc rdx, 0
-        0xf9,                   // stc
-        0x48, 0xff, 0xc2,       // inc rdx
-        0x48, 0xff, 0xca,       // dec rdx
+        0xf9, // stc
+        0x48, 0xff, 0xc2, // inc rdx
+        0x48, 0xff, 0xca, // dec rdx
         0xc3,
     ];
     host.load_bytes(CODE_BASE, code);
@@ -209,11 +202,14 @@ fn test_alu_flags_add_adc_sub_sbb_inc_dec_neg() {
     // 128-bit subtract with borrow: (RDX:RAX) - (0:2) where RAX=1, RDX=10 -> RAX=-1, RDX=9
     ctx.r[RAX] = 1;
     ctx.r[RDX] = 10;
-    host.load_bytes(CODE_BASE, &[
-        0x48, 0x83, 0xe8, 0x02, // sub rax, 2
-        0x48, 0x83, 0xda, 0x00, // sbb rdx, 0
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x48, 0x83, 0xe8, 0x02, // sub rax, 2
+            0x48, 0x83, 0xda, 0x00, // sbb rdx, 0
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], u64::MAX);
     assert_eq!(ctx.r[RDX], 9);
@@ -255,11 +251,14 @@ fn test_rcr_rcl_and_double_shifts() {
     // Test SHLD/SHRD 64-bit
     ctx.r[RAX] = 0x1234_5678_9abc_def0;
     ctx.r[RDX] = 0xfedc_ba98_7654_3210;
-    host.load_bytes(CODE_BASE, &[
-        0x48, 0x0f, 0xa4, 0xd0, 0x04, // shld rax, rdx, 4
-        0x48, 0x0f, 0xac, 0xd0, 0x04, // shrd rax, rdx, 4
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x48, 0x0f, 0xa4, 0xd0, 0x04, // shld rax, rdx, 4
+            0x48, 0x0f, 0xac, 0xd0, 0x04, // shrd rax, rdx, 4
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], 0x0234_5678_9abc_def0);
 }
@@ -290,12 +289,15 @@ fn test_imul8_mul_div_idiv() {
     // 64-bit MUL + 64-bit DIV roundtrip
     ctx.r[RAX] = 0x1000_0000_0000_0003;
     ctx.r[RCX] = 0x20;
-    host.load_bytes(CODE_BASE, &[
-        0x48, 0xf7, 0xe1, // mul rcx  -> RDX:RAX = 0x2 : 0x0000_0000_0000_0060
-        0x48, 0x83, 0xc0, 0x07, // add rax, 7
-        0x48, 0xf7, 0xf1, // div rcx  -> RAX = 0x1000_0000_0000_0003, RDX = 7
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x48, 0xf7, 0xe1, // mul rcx  -> RDX:RAX = 0x2 : 0x0000_0000_0000_0060
+            0x48, 0x83, 0xc0, 0x07, // add rax, 7
+            0x48, 0xf7, 0xf1, // div rcx  -> RAX = 0x1000_0000_0000_0003, RDX = 7
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], 0x1000_0000_0000_0003);
     assert_eq!(ctx.r[RDX], 7);
@@ -303,11 +305,14 @@ fn test_imul8_mul_div_idiv() {
     // 64-bit signed IDIV with negative dividend (-100 / 7 = -14 rem -2)
     ctx.r[RAX] = (-100i64) as u64;
     ctx.r[RCX] = 7;
-    host.load_bytes(CODE_BASE, &[
-        0x48, 0x99,       // cqo
-        0x48, 0xf7, 0xf9, // idiv rcx
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x48, 0x99, // cqo
+            0x48, 0xf7, 0xf9, // idiv rcx
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX] as i64, -14);
     assert_eq!(ctx.r[RDX] as i64, -2);
@@ -322,12 +327,15 @@ fn test_cmov_setcc_jcc_loop() {
     // 32-bit CMOVcc FALSE must still zero-extend upper 32 bits!
     ctx.r[RAX] = 0xaaaa_bbbb_1234_5678;
     ctx.r[RCX] = 0x9999_8888;
-    host.load_bytes(CODE_BASE, &[
-        0x31, 0xd2,             // xor edx, edx (ZF=1)
-        0x0f, 0x45, 0xc1,       // cmovne eax, ecx (FALSE!)
-        0x0f, 0x94, 0xc2,       // sete dl -> dl = 1
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x31, 0xd2, // xor edx, edx (ZF=1)
+            0x0f, 0x45, 0xc1, // cmovne eax, ecx (FALSE!)
+            0x0f, 0x94, 0xc2, // sete dl -> dl = 1
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], 0x0000_0000_1234_5678);
     assert_eq!(ctx.r[RDX], 1);
@@ -335,11 +343,14 @@ fn test_cmov_setcc_jcc_loop() {
     // Sum 1..=10 using LOOP
     ctx.r[RAX] = 0;
     ctx.r[RCX] = 10;
-    host.load_bytes(CODE_BASE, &[
-        0x48, 0x01, 0xc8, // add rax, rcx
-        0xe2, 0xfb,       // loop -5
-        0xc3,             // ret
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x48, 0x01, 0xc8, // add rax, rcx
+            0xe2, 0xfb, // loop -5
+            0xc3, // ret
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], 55);
     assert_eq!(ctx.r[RCX], 0);
@@ -445,12 +456,15 @@ fn test_unbalanced_rsp_continuations_and_pic_call() {
 
     // 2) Unbalanced stack-alloc helper: pop r10; sub rsp, 0x40; push r10; ret
     // Under fle_dispatch ABI, caller adds +8, so callee returns with RSP = entry_sp - 0x40!
-    host.load_bytes(CODE_BASE, &[
-        0x41, 0x5a,             // pop r10
-        0x48, 0x83, 0xec, 0x40, // sub rsp, 0x40
-        0x41, 0x52,             // push r10
-        0xc3,                   // ret
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x41, 0x5a, // pop r10
+            0x48, 0x83, 0xec, 0x40, // sub rsp, 0x40
+            0x41, 0x52, // push r10
+            0xc3, // ret
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RSP], entry_sp - 0x40);
     assert_eq!(host.read_int(ctx.r[RSP], 8), ENTRY_RET);
@@ -458,26 +472,32 @@ fn test_unbalanced_rsp_continuations_and_pic_call() {
     // 3) Unbalanced stack-alloc via jmp reg: pop r10; sub rsp, 0x30; jmp r10
     ctx.r[RSP] = entry_sp;
     host.write_int(entry_sp, 8, ENTRY_RET);
-    host.load_bytes(CODE_BASE, &[
-        0x41, 0x5a,             // pop r10
-        0x48, 0x83, 0xec, 0x30, // sub rsp, 0x30
-        0x41, 0xff, 0xe2,       // jmp r10 (== ENTRY_RET!)
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x41, 0x5a, // pop r10
+            0x48, 0x83, 0xec, 0x30, // sub rsp, 0x30
+            0x41, 0xff, 0xe2, // jmp r10 (== ENTRY_RET!)
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RSP], entry_sp - 0x30);
 
     // 4) Dynamic stack alignment + leave; ret + PIC call $+5; pop rax
     ctx.r[RSP] = entry_sp;
     host.write_int(entry_sp, 8, ENTRY_RET);
-    host.load_bytes(CODE_BASE, &[
-        0x55,                   // push rbp
-        0x48, 0x89, 0xe5,       // mov rbp, rsp
-        0x48, 0x83, 0xe4, 0xe0, // and rsp, -32
-        0xe8, 0x00, 0x00, 0x00, 0x00, // call $+5
-        0x58,                   // pop rax -> CODE_BASE + 13
-        0xc9,                   // leave
-        0xc3,                   // ret
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x55, // push rbp
+            0x48, 0x89, 0xe5, // mov rbp, rsp
+            0x48, 0x83, 0xe4, 0xe0, // and rsp, -32
+            0xe8, 0x00, 0x00, 0x00, 0x00, // call $+5
+            0x58, // pop rax -> CODE_BASE + 13
+            0xc9, // leave
+            0xc3, // ret
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], CODE_BASE + 13);
     assert_eq!(ctx.r[RSP], entry_sp);
@@ -518,14 +538,17 @@ fn test_cmpxchg16b_and_lock_atomics() {
     ctx.r[RDI] = DATA_BASE + 0x20;
     ctx.r[RAX] = 100;
     ctx.r[RCX] = 25;
-    host.load_bytes(CODE_BASE, &[
-        0xf0, 0x0f, 0xc1, 0x0f, // lock xadd [rdi], ecx -> [rdi]=125, ecx=100
-        0x87, 0x0f,             // xchg [rdi], ecx -> [rdi]=100, ecx=125
-        0xf0, 0x0f, 0xb1, 0x0f, // lock cmpxchg [rdi], ecx (eax=100==100 -> [rdi]=125, ZF=1)
-        0xf0, 0x83, 0x07, 0x05, // lock add dword ptr [rdi], 5 -> 130
-        0x0f, 0xae, 0xf0,       // mfence
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0xf0, 0x0f, 0xc1, 0x0f, // lock xadd [rdi], ecx -> [rdi]=125, ecx=100
+            0x87, 0x0f, // xchg [rdi], ecx -> [rdi]=100, ecx=125
+            0xf0, 0x0f, 0xb1, 0x0f, // lock cmpxchg [rdi], ecx (eax=100==100 -> [rdi]=125, ZF=1)
+            0xf0, 0x83, 0x07, 0x05, // lock add dword ptr [rdi], 5 -> 130
+            0x0f, 0xae, 0xf0, // mfence
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(host.read_int(DATA_BASE + 0x20, 4), 130);
     assert_eq!(ctx.r[RCX], 125);
@@ -563,11 +586,14 @@ fn test_bt_bts_btr_btc_mem_reg_signed_offset() {
 
     // 3) bts [rdi], eax with eax = 33 -> sets dword[2] bit 1, CF=0; then btc [rdi], 33 (imm8 -> bit 1 of dword[1]!)
     ctx.r[RAX] = 33;
-    host.load_bytes(CODE_BASE, &[
-        0x0f, 0xab, 0x07,       // bts [rdi], eax -> dword[2] |= 2
-        0x0f, 0xba, 0x3f, 0x21, // btc dword ptr [rdi], 33 -> imm8 masked to 1 -> dword[1] ^= 2!
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x0f, 0xab, 0x07, // bts [rdi], eax -> dword[2] |= 2
+            0x0f, 0xba, 0x3f, 0x21, // btc dword ptr [rdi], 33 -> imm8 masked to 1 -> dword[1] ^= 2!
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(host.read_int(DATA_BASE + 0x18, 4), 0x0a);
     assert_eq!(host.read_int(DATA_BASE + 0x14, 4), 0x02);
@@ -579,14 +605,17 @@ fn test_bitscan_tzcnt_lzcnt_popcnt() {
     let mut ctx = FleCtx::default();
     host.init_stack(&mut ctx);
     ctx.r[RCX] = 0x0010_0040;
-    host.load_bytes(CODE_BASE, &[
-        0x48, 0x0f, 0xbc, 0xc1,       // bsf rax, rcx -> 6
-        0x48, 0x0f, 0xbd, 0xd1,       // bsr rdx, rcx -> 20
-        0xf3, 0x48, 0x0f, 0xb8, 0xd9, // popcnt rbx, rcx -> 2
-        0xf3, 0x48, 0x0f, 0xbc, 0xf1, // tzcnt rsi, rcx -> 6
-        0xf3, 0x48, 0x0f, 0xbd, 0xf9, // lzcnt rdi, rcx -> 43
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x48, 0x0f, 0xbc, 0xc1, // bsf rax, rcx -> 6
+            0x48, 0x0f, 0xbd, 0xd1, // bsr rdx, rcx -> 20
+            0xf3, 0x48, 0x0f, 0xb8, 0xd9, // popcnt rbx, rcx -> 2
+            0xf3, 0x48, 0x0f, 0xbc, 0xf1, // tzcnt rsi, rcx -> 6
+            0xf3, 0x48, 0x0f, 0xbd, 0xf9, // lzcnt rdi, rcx -> 43
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], 6);
     assert_eq!(ctx.r[RDX], 20);
@@ -651,15 +680,18 @@ fn test_gs_read_cpuid_rdtsc() {
     host.gs.insert(0x30, 0x0040_0000);
     host.gs.insert(0x58, 0x0040_2000);
 
-    host.load_bytes(CODE_BASE, &[
-        0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // mov rax, gs:[0x30]
-        0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0x00, 0x00, 0x00, // mov rcx, gs:[0x58]
-        0x48, 0x89, 0xc6, // mov rsi, rax
-        0x48, 0x89, 0xcf, // mov rdi, rcx
-        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
-        0x0f, 0xa2,       // cpuid
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // mov rax, gs:[0x30]
+            0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0x00, 0x00, 0x00, // mov rcx, gs:[0x58]
+            0x48, 0x89, 0xc6, // mov rsi, rax
+            0x48, 0x89, 0xcf, // mov rdi, rcx
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0x0f, 0xa2, // cpuid
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RSI], 0x0040_0000);
     assert_eq!(ctx.r[RDI], 0x0040_2000);
@@ -700,13 +732,16 @@ fn test_sse_scalar_packed_fp_cvt_and_mxcsr() {
     ctx.x[1] = [1.25f64.to_bits(), 4.0f64.to_bits()];
     // addpd xmm0, xmm1 -> [4.75, 2.0]; ucomisd xmm0, xmm1 (4.75 > 1.25 -> CF=0,ZF=0,PF=0);
     // cvttsd2si eax, xmm0 (-> 4); cvtsd2si edx, xmm0 (-> 5 round-nearest-even); ret
-    host.load_bytes(CODE_BASE, &[
-        0x66, 0x0f, 0x58, 0xc1, // addpd xmm0, xmm1
-        0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
-        0xf2, 0x0f, 0x2c, 0xc0, // cvttsd2si eax, xmm0
-        0xf2, 0x0f, 0x2d, 0xd0, // cvtsd2si edx, xmm0
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x66, 0x0f, 0x58, 0xc1, // addpd xmm0, xmm1
+            0x66, 0x0f, 0x2e, 0xc1, // ucomisd xmm0, xmm1
+            0xf2, 0x0f, 0x2c, 0xc0, // cvttsd2si eax, xmm0
+            0xf2, 0x0f, 0x2d, 0xd0, // cvtsd2si edx, xmm0
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(f64::from_bits(ctx.x[0][0]), 4.75);
     assert_eq!(f64::from_bits(ctx.x[0][1]), 2.0);
@@ -718,12 +753,15 @@ fn test_sse_scalar_packed_fp_cvt_and_mxcsr() {
     host.write_int(DATA_BASE, 4, 0x3f80);
     ctx.r[RDI] = DATA_BASE;
     ctx.x[0][0] = (-1.2f64).to_bits();
-    host.load_bytes(CODE_BASE, &[
-        0x0f, 0xae, 0x17,       // ldmxcsr [rdi]
-        0xf2, 0x0f, 0x2d, 0xc0, // cvtsd2si eax, xmm0
-        0x0f, 0xae, 0x5f, 0x04, // stmxcsr [rdi+4]
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x0f, 0xae, 0x17, // ldmxcsr [rdi]
+            0xf2, 0x0f, 0x2d, 0xc0, // cvtsd2si eax, xmm0
+            0x0f, 0xae, 0x5f, 0x04, // stmxcsr [rdi+4]
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX] as u32 as i32, -2);
     assert_eq!(host.read_int(DATA_BASE + 4, 4), 0x3f80);
@@ -733,7 +771,10 @@ fn test_sse_scalar_packed_fp_cvt_and_mxcsr() {
     ctx.x[1][0] = 1.0f64.to_bits();
     host.load_bytes(CODE_BASE, &[0x66, 0x0f, 0x2e, 0xc1, 0xc3]);
     exec(&mut ctx, CODE_BASE, &mut host);
-    assert_eq!((ctx.fl[CF], ctx.fl[ZF], ctx.fl[PF], ctx.fl[OF], ctx.fl[SF], ctx.fl[AF]), (1, 1, 1, 0, 0, 0));
+    assert_eq!(
+        (ctx.fl[CF], ctx.fl[ZF], ctx.fl[PF], ctx.fl[OF], ctx.fl[SF], ctx.fl[AF]),
+        (1, 1, 1, 0, 0, 0)
+    );
 }
 
 #[test]
@@ -745,13 +786,16 @@ fn test_sse_packed_int_pshufb_palignr_pextr_pinsr_vzeroupper() {
     // XMM0 = bytes 0..16, XMM1 = [15, 14, 0x80, 0, ...]
     ctx.x[0] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
     ctx.x[1] = [0x0302_0100_0080_0e0f, 0x8080_8080_8080_8080];
-    host.load_bytes(CODE_BASE, &[
-        0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0, xmm1
-        0x66, 0x0f, 0x3a, 0x14, 0xc0, 0x01, // pextrb eax, xmm0, 1 -> 0x0e
-        0x66, 0x0f, 0x3a, 0x14, 0xc2, 0x02, // pextrb edx, xmm0, 2 -> 0x00 (high bit set in mask!)
-        0xc5, 0xf8, 0x77,             // vzeroupper
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x66, 0x0f, 0x38, 0x00, 0xc1, // pshufb xmm0, xmm1
+            0x66, 0x0f, 0x3a, 0x14, 0xc0, 0x01, // pextrb eax, xmm0, 1 -> 0x0e
+            0x66, 0x0f, 0x3a, 0x14, 0xc2, 0x02, // pextrb edx, xmm0, 2 -> 0x00 (high bit set in mask!)
+            0xc5, 0xf8, 0x77, // vzeroupper
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RAX], 0x0e);
     assert_eq!(ctx.r[RDX], 0x00);
@@ -759,11 +803,14 @@ fn test_sse_packed_int_pshufb_palignr_pextr_pinsr_vzeroupper() {
     // PALIGNR xmm0, xmm1, 4 -> takes bytes[4..20] of (xmm0 << 128 | xmm1)
     ctx.x[0] = [0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918];
     ctx.x[1] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
-    host.load_bytes(CODE_BASE, &[
-        0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x04, // palignr xmm0, xmm1, 4
-        0x66, 0x0f, 0xd7, 0xc0,             // pmovmskb eax, xmm0
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x04, // palignr xmm0, xmm1, 4
+            0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.x[0][0], 0x0b0a_0908_0706_0504);
     assert_eq!(ctx.x[0][1], 0x1312_1110_0f0e_0d0c);
@@ -791,7 +838,10 @@ fn test_pcmpistri_equal_any_ranges_equal_each_ordered() {
     host.load_bytes(CODE_BASE, &[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x00, 0xc3]);
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RCX], 7);
-    assert_eq!((ctx.fl[CF], ctx.fl[ZF], ctx.fl[SF], ctx.fl[OF], ctx.fl[AF], ctx.fl[PF]), (1, 1, 1, 0, 0, 0));
+    assert_eq!(
+        (ctx.fl[CF], ctx.fl[ZF], ctx.fl[SF], ctx.fl[OF], ctx.fl[AF], ctx.fl[PF]),
+        (1, 1, 1, 0, 0, 0)
+    );
 
     // 2) Ranges (imm8 = 0x04): range=['0','9'], haystack="abc7def" -> digit at index 3
     ctx.x[0] = pack16(b"09");
@@ -839,13 +889,16 @@ fn test_mmx_pshufw_and_emms() {
     host.init_stack(&mut ctx);
     ctx.r[RAX] = 0x4444_3333_2222_1111;
     // movq mm0, rax; pshufw mm1, mm0, 0x1b (reverse 4 words); movq rdx, mm1; emms; ret
-    host.load_bytes(CODE_BASE, &[
-        0x48, 0x0f, 0x6e, 0xc0,       // movq mm0, rax
-        0x0f, 0x70, 0xc8, 0x1b,       // pshufw mm1, mm0, 0x1b
-        0x48, 0x0f, 0x7e, 0xca,       // movq rdx, mm1
-        0x0f, 0x77,                   // emms
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x48, 0x0f, 0x6e, 0xc0, // movq mm0, rax
+            0x0f, 0x70, 0xc8, 0x1b, // pshufw mm1, mm0, 0x1b
+            0x48, 0x0f, 0x7e, 0xca, // movq rdx, mm1
+            0x0f, 0x77, // emms
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.r[RDX], 0x1111_2222_3333_4444);
 }
@@ -861,9 +914,9 @@ fn test_nested_interpreted_calls_and_shared_epilogue() {
 
     // Callee at 0x10_2000: push rbx; sub rsp, 0x10; mov rbx, rcx; lea rax, [rbx + rbx*2]; jmp 0x10_3000
     let mut callee = vec![
-        0x53,                   // push rbx
+        0x53, // push rbx
         0x48, 0x83, 0xec, 0x10, // sub rsp, 0x10
-        0x48, 0x89, 0xcb,       // mov rbx, rcx
+        0x48, 0x89, 0xcb, // mov rbx, rcx
         0x48, 0x8d, 0x04, 0x5b, // lea rax, [rbx + rbx*2]
     ];
     let jmp_disp = (0x10_3000i64 - (0x10_2000i64 + callee.len() as i64 + 5)) as i32;
@@ -906,11 +959,14 @@ fn test_sse_packed_shifts_and_large_counts() {
     ctx.x[0] = [0x8000_0010_0000_0005, 0xffff_ff00_1234_5678];
     ctx.x[1] = [0x0000_0001_0000_0000, 0]; // 2^32 (must NOT wrap to 0!)
     ctx.x[2] = [0x8000_0010_0000_0005, 0xffff_ff00_1234_5678];
-    host.load_bytes(CODE_BASE, &[
-        0x66, 0x0f, 0xf2, 0xc1, // pslld xmm0, xmm1 -> all zeros
-        0x66, 0x0f, 0xe2, 0xd1, // psrad xmm2, xmm1 -> sign-filled per lane
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0x66, 0x0f, 0xf2, 0xc1, // pslld xmm0, xmm1 -> all zeros
+            0x66, 0x0f, 0xe2, 0xd1, // psrad xmm2, xmm1 -> sign-filled per lane
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.x[0], [0, 0]);
     assert_eq!(ctx.x[2], [0xffff_ffff_0000_0000, 0xffff_ffff_0000_0000]);
@@ -927,11 +983,14 @@ fn test_sse_min_max_nan_and_neg_zero_semantics() {
     ctx.x[1] = [(0.0f32).to_bits() as u64, 0];
     ctx.x[2] = [f32::NAN.to_bits() as u64, 0];
     ctx.x[3] = [(5.0f32).to_bits() as u64, 0];
-    host.load_bytes(CODE_BASE, &[
-        0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
-        0xf3, 0x0f, 0x5d, 0xd3, // minss xmm2, xmm3
-        0xc3,
-    ]);
+    host.load_bytes(
+        CODE_BASE,
+        &[
+            0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
+            0xf3, 0x0f, 0x5d, 0xd3, // minss xmm2, xmm3
+            0xc3,
+        ],
+    );
     exec(&mut ctx, CODE_BASE, &mut host);
     assert_eq!(ctx.x[0][0] as u32, 0.0f32.to_bits()); // +0.0 (bit 31 = 0)
     assert_eq!(ctx.x[2][0] as u32, 5.0f32.to_bits());

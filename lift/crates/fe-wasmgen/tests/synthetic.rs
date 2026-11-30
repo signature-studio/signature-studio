@@ -90,7 +90,10 @@ fn have(tool: &str) -> bool {
 #[test]
 fn k3_compiles_validates_and_computes_the_reference_result() {
     let data = pe(K3);
-    let conf = Config { export_funcs: true, ..Config::default() };
+    let conf = Config {
+        export_funcs: true,
+        ..Config::default()
+    };
     let c = compile(&data, &[], &[], &conf).expect("compile");
     assert_eq!(&c.wasm[..4], b"\0asm");
     let ok = c.report.rows.iter().filter(|r| r.status == "ok").count();
@@ -103,7 +106,11 @@ fn k3_compiles_validates_and_computes_the_reference_result() {
     std::fs::write(&wasm, &c.wasm).unwrap();
     if have("wasm-validate") {
         let o = Command::new("wasm-validate").arg(&wasm).output().unwrap();
-        assert!(o.status.success(), "wasm-validate: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            o.status.success(),
+            "wasm-validate: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
     } else {
         eprintln!("SKIPPED wasm-validate: not installed");
     }
@@ -138,6 +145,9 @@ fn k3_compiles_validates_and_computes_the_reference_result() {
     let o = Command::new("node").arg(&js).arg(&wasm).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
-    let got: Vec<u32> = String::from_utf8_lossy(&o.stdout).split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let got: Vec<u32> = String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
     assert_eq!(got, want);
 }

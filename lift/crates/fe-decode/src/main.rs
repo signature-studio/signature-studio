@@ -28,7 +28,11 @@ fn run(path: &str, mnemonics: bool, pdata: bool, adjustors: bool, reloc: bool) -
     let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let pe = Pe::parse(&data).map_err(|e| format!("{path}: {e}"))?;
     let text = Text::from_pe(&pe)?;
-    let rs = if reloc { Some(relocseeds::reloc_seeds(&pe)?) } else { None };
+    let rs = if reloc {
+        Some(relocseeds::reloc_seeds(&pe)?)
+    } else {
+        None
+    };
     let a = match (&rs, pdata, adjustors) {
         (None, true, true) => analyze_with_pdata_adjustors(&pe)?,
         (None, true, false) => analyze_with_pdata(&pe)?,
@@ -60,7 +64,10 @@ fn run(path: &str, mnemonics: bool, pdata: bool, adjustors: bool, reloc: bool) -
         println!("reloc_seeds        {}", r.seeds.len());
         println!("reloc_not_function {}", r.not_function.len());
     }
-    println!("entry_va           {:#x}", pe.rva_to_va(pe.optional.address_of_entry_point));
+    println!(
+        "entry_va           {:#x}",
+        pe.rva_to_va(pe.optional.address_of_entry_point)
+    );
     println!("seeds_code         {}", c.seeds_code.len());
     for (n, v) in &c.seeds_code {
         println!("  {n:<28} {v:#x}");

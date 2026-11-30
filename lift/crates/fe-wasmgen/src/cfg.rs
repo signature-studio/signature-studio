@@ -106,7 +106,17 @@ pub fn analyze(blocks: &[Block]) -> Result<Cfg, String> {
     for &b in rpo.iter().skip(1) {
         children[idom[b]].push(b);
     }
-    let mut cfg = Cfg { n, preds, rpo, num, idom, children, is_header: vec![false; n], is_merge: vec![false; n], reducible: true };
+    let mut cfg = Cfg {
+        n,
+        preds,
+        rpo,
+        num,
+        idom,
+        children,
+        is_header: vec![false; n],
+        is_merge: vec![false; n],
+        reducible: true,
+    };
     for &u in &cfg.rpo.clone() {
         for &v in &blocks[u].succs {
             if cfg.num[v] <= cfg.num[u] {
@@ -126,7 +136,7 @@ pub fn analyze(blocks: &[Block]) -> Result<Cfg, String> {
             }
         }
     }
-    for y in 0..n {
+    for (y, &is_forced) in forced.iter().enumerate() {
         if cfg.num[y] == usize::MAX {
             continue;
         }
@@ -136,7 +146,7 @@ pub fn analyze(blocks: &[Block]) -> Result<Cfg, String> {
                 fwd += 1;
             }
         }
-        cfg.is_merge[y] = fwd >= 2 || (forced[y] && y != 0);
+        cfg.is_merge[y] = fwd >= 2 || (is_forced && y != 0);
     }
     Ok(cfg)
 }

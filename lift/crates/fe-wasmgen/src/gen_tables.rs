@@ -47,7 +47,8 @@ fn read_modules(path: &str) -> Result<Vec<ModRow>, String> {
         if f.len() != 5 {
             return Err(format!("{path}:{}: want 5 TAB-separated fields", no + 1));
         }
-        let base = u64::from_str_radix(f[2].trim_start_matches("0x"), 16).map_err(|_| format!("{path}:{}: bad base {}", no + 1, f[2]))?;
+        let base = u64::from_str_radix(f[2].trim_start_matches("0x"), 16)
+            .map_err(|_| format!("{path}:{}: bad base {}", no + 1, f[2]))?;
         mods.push(ModRow {
             name: f[0].to_string(),
             src: f[1].to_string(),
@@ -112,7 +113,8 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
     let mut swaps = Vec::new();
     for p in flag_values(args, "--swap-entries") {
         let t = fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
-        swaps.extend(fe_wasmgen::hooks::parse_named_entries(&t, base).map_err(|e| format!("{pe_filename} ({p}): {e}"))?);
+        swaps
+            .extend(fe_wasmgen::hooks::parse_named_entries(&t, base).map_err(|e| format!("{pe_filename} ({p}): {e}"))?);
     }
     let mut hles = Vec::new();
     for p in flag_values(args, "--hle-entries") {
@@ -132,7 +134,15 @@ fn inspect_pe(pe_filename: String, bytes: &[u8], args: &[String]) -> Result<ModM
             }
         }
     }
-    Ok(ModMeta { pe_filename, base, size_of_image, hooks, swaps, hles, iat_rows })
+    Ok(ModMeta {
+        pe_filename,
+        base,
+        size_of_image,
+        hooks,
+        swaps,
+        hles,
+        iat_rows,
+    })
 }
 
 fn run(argv: &[String]) -> Result<(), String> {
@@ -140,7 +150,10 @@ fn run(argv: &[String]) -> Result<(), String> {
     let (mut extra_rows, mut c_imports, mut out_rsp) = (None, None, None);
     let mut i = 0;
     while i < argv.len() {
-        let v = argv.get(i + 1).ok_or_else(|| format!("{} needs a value\n{USAGE}", argv[i]))?.clone();
+        let v = argv
+            .get(i + 1)
+            .ok_or_else(|| format!("{} needs a value\n{USAGE}", argv[i]))?
+            .clone();
         match argv[i].as_str() {
             "--modules" => modules = Some(v),
             "--fle-args" => fle_args = Some(v),
@@ -195,7 +208,10 @@ fn run(argv: &[String]) -> Result<(), String> {
     let metas: Mutex<Vec<Option<ModMeta>>> = Mutex::new((0..total).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let failed: Mutex<Option<String>> = Mutex::new(None);
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(16).min(total);
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(16)
+        .min(total);
     let fle_path = format!("{host}/binaries/win64/FLEngine_x64.dll");
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -255,7 +271,7 @@ fn run(argv: &[String]) -> Result<(), String> {
             rows.insert(va, sym.clone());
             swap_syms.insert(sym);
         }
-        for &(_, ref name) in &m.hles {
+        for (_, name) in &m.hles {
             hle_syms.insert(format!("fle_hle_{name}"));
         }
         for &(va, ref sym) in &m.iat_rows {
@@ -273,7 +289,8 @@ fn run(argv: &[String]) -> Result<(), String> {
         if parts.len() != 2 {
             return Err(format!("{extra_rows_path}:{}: want `<0xVA> <name>`", no + 1));
         }
-        let va = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16).map_err(|_| format!("{extra_rows_path}:{}: bad VA", no + 1))?;
+        let va = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16)
+            .map_err(|_| format!("{extra_rows_path}:{}: bad VA", no + 1))?;
         rows.insert(va, parts[1].to_string());
     }
     // Append response table pseudo-VAs from imports_table (by reusing dispatch_and_resp_tables output cleanly)
@@ -300,17 +317,28 @@ fn run(argv: &[String]) -> Result<(), String> {
             }
         }
     }
-    let resp_start = resp_lines.iter().position(|l| l.starts_with("const fle_resp_entry fle_resp_table[] = {")).ok_or("no fle_resp_table")?;
-    let resp_end = (resp_start..resp_lines.len()).find(|&k| resp_lines[k].starts_with("const uint64_t fle_resp_count")).ok_or("no fle_resp_count")?;
+    let resp_start = resp_lines
+        .iter()
+        .position(|l| l.starts_with("const fle_resp_entry fle_resp_table[] = {"))
+        .ok_or("no fle_resp_table")?;
+    let resp_end = (resp_start..resp_lines.len())
+        .find(|&k| resp_lines[k].starts_with("const uint64_t fle_resp_count"))
+        .ok_or("no fle_resp_count")?;
     let resp_block = resp_lines[resp_start..=resp_end].join("\n");
 
     // Map core module PE filenames -> (hyb_name, base, end)
     let meta_by_pe: BTreeMap<&str, &ModMeta> = metas.iter().map(|m| (m.pe_filename.as_str(), m)).collect();
     let core_pe_set: BTreeSet<&str> = core_list.iter().map(|(_, p)| p.as_str()).collect();
-    let xmod_min: Option<u64> = metas.iter().filter(|m| !core_pe_set.contains(m.pe_filename.as_str())).map(|m| m.base).min();
+    let xmod_min: Option<u64> = metas
+        .iter()
+        .filter(|m| !core_pe_set.contains(m.pe_filename.as_str()))
+        .map(|m| m.base)
+        .min();
     let mut core_ranges: Vec<(String, u64, u64)> = Vec::new();
     for (hyb_name, pe_file) in &core_list {
-        let m = meta_by_pe.get(pe_file.as_str()).ok_or_else(|| format!("core module {hyb_name} ({pe_file}) not found in modules.tsv"))?;
+        let m = meta_by_pe
+            .get(pe_file.as_str())
+            .ok_or_else(|| format!("core module {hyb_name} ({pe_file}) not found in modules.tsv"))?;
         core_ranges.push((hyb_name.clone(), m.base, m.base + m.size_of_image));
     }
 
@@ -340,7 +368,10 @@ fn run(argv: &[String]) -> Result<(), String> {
         }
         s += &format!("static const fle_hook_point fle_hook_points_{:x}[] = {{\n", m.base);
         for p in &m.hooks {
-            s += &format!("    {{ UINT64_C({:#x}), UINT64_C({:#x}), {:#x} }},\n", p.va, p.orig5, p.prot);
+            s += &format!(
+                "    {{ UINT64_C({:#x}), UINT64_C({:#x}), {:#x} }},\n",
+                p.va, p.orig5, p.prot
+            );
         }
         s += "};\n";
         s += &format!(
@@ -415,7 +446,10 @@ fn run(argv: &[String]) -> Result<(), String> {
     }
     exported.extend(swap_syms);
     exported.extend(hle_syms);
-    let rsp_text: String = exported.iter().map(|n| format!("-Wl,--export-if-defined={n}\n-Wl,--export-if-defined=__wrap_{n}\n")).collect();
+    let rsp_text: String = exported
+        .iter()
+        .map(|n| format!("-Wl,--export-if-defined={n}\n-Wl,--export-if-defined=__wrap_{n}\n"))
+        .collect();
     fs::write(&out_rsp_path, rsp_text).map_err(|e| format!("{out_rsp_path}: {e}"))?;
 
     let hook_mods = metas.iter().filter(|m| !m.hooks.is_empty()).count();
