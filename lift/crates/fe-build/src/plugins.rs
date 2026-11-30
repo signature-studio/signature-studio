@@ -26,7 +26,7 @@ const XMOD_DIR: &str = "lift/out-app/xmod";
 const N0_ARGS: &str = "lift/harness/hyb/n0.args";
 const ALIGN: u64 = 0x1_0000;
 /// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): Balance's base 0xC1D0000 up to 0x48000000 (1,207,959,552 B), which holds the
-/// 165 images of the plugins with room for the external DLLs of Issue #1573 (the findings image-area-b1.md). Must be the -sGLOBAL_BASE of link.rsp (the test the_global_base_is_the_one_of_the_link).
+/// 165 images of the plugins with room for the external DLLs of Issue #1573 (the findings image-area-b1.md). Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
 const GLOBAL_BASE: u64 = 0x4800_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
@@ -1245,8 +1245,8 @@ mod tests {
     #[test]
     fn the_global_base_is_the_one_of_the_link() {
         let link = include_str!("../../../harness/web/link.rsp");
-        assert!(link.lines().any(|l| l == format!("-sGLOBAL_BASE={GLOBAL_BASE}")), "link.rsp must have -sGLOBAL_BASE={GLOBAL_BASE}");
-        assert!(link.lines().any(|l| l == format!("-sINITIAL_MEMORY={}", GLOBAL_BASE + 384 * 1024 * 1024)), "link.rsp must have -sINITIAL_MEMORY = GLOBAL_BASE + 384 MiB");
+        assert!(link.lines().any(|l| l == format!("--global-base={GLOBAL_BASE}")), "link.rsp must have --global-base={GLOBAL_BASE}");
+        assert!(link.lines().any(|l| l == format!("--initial-memory={}", GLOBAL_BASE + 384 * 1024 * 1024)), "link.rsp must have --initial-memory = GLOBAL_BASE + 384 MiB");
     }
 
     /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays; the unwinder's IMG_MAX is the exe

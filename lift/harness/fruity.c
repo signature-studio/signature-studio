@@ -24,7 +24,6 @@
 /* Decision 0128 (PROVISIONAL): the wasm build of the FRUITY-on harness (build_nmod_wasm.sh FRUITY=1). What is native-only here (signals, alarm, process_vm_readv, backtrace) has a wasm form below under this
  * macro: a runtime abort reaches report() through trace_abort_hook (harness/wasm/trace_fruity.c), the wall limit is tested every 2^20 lifted entries in the entry hook, a guest address is read after a bounds
  * check against the linear memory. A native build does not see any of it (this file's native object is unchanged by the edit). */
-#include <emscripten.h>
 #else
 #include <sys/uio.h>
 #ifdef __GLIBC__
@@ -84,8 +83,9 @@ static size_t depth_at_start;
 static struct timespec t_start;
 #ifdef __EMSCRIPTEN__
 static uint64_t wall_tick;
-/* Decision 0128: a sign of life for the browser's page (Module.fleProgress is set by the Worker; absent under node): every 2^22 lifted entries since the call began. 32 calls in the measured run. */
-EM_JS(void, fle_js_progress, (double entries), { if (typeof Module !== 'undefined' && typeof Module.fleProgress === 'function') Module.fleProgress(entries); });
+/* Decision 0128: a sign of life for the browser's page (env.fle_js_progress in wasm-runtime.ts): every 2^22 lifted entries since the call began. */
+__attribute__((import_module("env"), import_name("fle_js_progress")))
+extern void fle_js_progress(double entries);
 static void on_wall_limit(void);
 void fruity_surface_stop_event(void);
 void fruity_surface_first_event_check(void);

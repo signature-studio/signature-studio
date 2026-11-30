@@ -1,1 +1,1 @@
--std=gnu11 -Oz -w -fno-builtin-fprintf -fno-builtin-fputs -ffp-contract=off -fno-fast-math -sSUPPORT_LONGJMP=wasm -Ilift/runtime -msimd128 -matomics -mbulk-memory
+--target=wasm32-unknown-emscripten -fignore-exceptions -mllvm -combiner-global-alias-analysis=false -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh -mllvm -disable-lsr -std=gnu11 -Oz -w -fno-builtin-fprintf -fno-builtin-fputs -ffp-contract=off -fno-fast-math -Ilift/runtime -msimd128 -matomics -mbulk-memory

@@ -225,10 +225,10 @@ if (!isMainThread) {
     const cacheDir = (cacheArg === 'off' || cacheArg === 'none') ? null : path.resolve(cacheArg ?? path.join(path.dirname(out), '.br-cache'));
     const jobs = Math.max(1, Number(args.jobs ?? os.availableParallelism()));
 
-    for (const k of ['name', 'version', 'engine-wasm', 'glue', 'seed-pack', 'dll-dir', 'host-files', 'args']) if (!args[k]) throw new Error(`--${k} is required`);
+    for (const k of ['name', 'version', 'engine-wasm', 'seed-pack', 'dll-dir', 'host-files', 'args']) if (!args[k]) throw new Error(`--${k} is required`);
     const { name, version, description } = args;
     const wasmSrc = path.resolve(args['engine-wasm']);
-    const glueSrc = path.resolve(args.glue);
+    const glueSrc = args.glue ? path.resolve(args.glue) : null;
     const seedFile = path.resolve(args['seed-pack']);
     const dllDir = path.resolve(args['dll-dir']);
 
@@ -276,7 +276,7 @@ if (!isMainThread) {
     };
 
     const wasmIdx = queueEmit(wasmSrc, 'engine', 'wasm', false);
-    const glueIdx = queueEmit(glueSrc, 'engine-glue', 'js', false);
+    const glueIdx = glueSrc ? queueEmit(glueSrc, 'engine-glue', 'js', false) : -1;
     const seedIdx = queueEmit(seedFile, 'seed', 'flpack', false);
     const dllIdx = queueEmit(dllPackPath, 'dll', 'flpack', false);
     const lazyMeta = [];
@@ -298,7 +298,7 @@ if (!isMainThread) {
 
     const wasm = emitted[wasmIdx].ref;
     const options = {
-      glue: emitted[glueIdx].ref,
+      ...(glueIdx >= 0 ? { glue: emitted[glueIdx].ref } : {}),
       root: args.root ?? '/data',
       hostFilesAbi: args['host-files'],
       ...(hints.first !== undefined ? { hints: { firstPixelSeconds: Number(hints.first), ...(hints.stop !== undefined ? { stopSeconds: Number(hints.stop) } : {}), ...(hints.variant ? { variant: hints.variant } : {}) } } : {}),

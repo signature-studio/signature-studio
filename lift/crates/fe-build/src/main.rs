@@ -39,9 +39,9 @@ const BLEND2D_ATTEMPTS: usize = 4;
 const BLEND2D_WAITS: [Duration; 3] = [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
 const BLEND2D_SRC: &str = "lift/out-app/b2d-src/src";
 const BLEND2D_LIB: &str = "lift/out-app/b2d/build/libblend2d.a";
-/// The flags of the em++ line that the upstream CMake build ran for each source, in its order (the line without
-/// the dependency files, the output name and the source).
-const BLEND2D_CXX_FLAGS: [&str; 21] = [
+/// The flags of the clang++ line for each Blend2D source, in order (the line without the dependency files, the output name and the source).
+const BLEND2D_CXX_FLAGS: [&str; 27] = [
+    "--target=wasm32-unknown-emscripten", "-fignore-exceptions", "-mllvm", "-combiner-global-alias-analysis=false", "-mllvm", "-disable-lsr",
     "-fno-exceptions", "-fno-rtti", "-msimd128", "-matomics", "-mbulk-memory", "-O3", "-DNDEBUG", "-std=gnu++11", "-fvisibility=hidden", "-Wall",
     "-Wextra", "-fno-exceptions", "-fno-rtti", "-fno-math-errno", "-fno-trapping-math", "-fno-finite-math-only", "-fno-threadsafe-statics",
     "-DBL_STATIC", "-DBL_BUILD_NO_JIT", "-fmerge-all-constants", "-ftree-vectorize",
@@ -53,6 +53,8 @@ enum Step {
     Run(Vec<String>),
     /// a compiler call that makes the object (the second argument is the source, the third the object); its object is kept in OBJ_CACHE_DIR (Issue #1568)
     Compile(Vec<String>, String, String),
+    /// bare wasm-ld link: base argv (wasm-ld + @link.rsp + fixed objs), exports.rsp (stripped of -Wl,), extra-objs list file; sysroot crt & static libs appended at run time
+    Link(Vec<String>, String, String),
     /// the arguments are the command's, then one argument per line of the file (read when the step runs: the file is generated)
     RunLines(Vec<String>, String),
     /// the arguments are the command's, then the lines of pack.args (read when the step runs; without the external plugins, their lazy files are left out)
@@ -66,7 +68,6 @@ enum Step {
     CheckSources(String),
     CopyDlls,
     Copy(String, String),
-    Glue,
     /// the plugin tables under lift/out-app/plugins (with the bases when true)
     Generate(bool),
     /// the direct list of one plugin DLL (key, the engine's bin directory)
@@ -91,6 +92,7 @@ impl Step {
             Step::Mkdir(dirs) => format!("mkdir -p {}", dirs.join(" ")),
             Step::Run(argv) => argv.join(" "),
             Step::Compile(argv, _, _) => argv.join(" "),
+            Step::Link(argv, exports_rsp, extra_objs) => format!("{} @exports {exports_rsp} @words {extra_objs}", argv.join(" ")),
             Step::RunLines(argv, file) => format!("{} @lines {file}", argv.join(" ")),
             Step::RunPack(argv, external) => format!("{} @lines {}/pack.args{}", argv.join(" "), plugins::OUT_DIR, if *external { "" } else { ", without the external plugins' lazy files" }),
             Step::RunWords(argv, file) => format!("{} @words {file}", argv.join(" ")),
@@ -101,7 +103,6 @@ impl Step {
             Step::CheckSources(list_file) => format!("check {list_file} against the .cpp files under {BLEND2D_SRC}"),
             Step::CopyDlls => format!("copy {OUT_APP_DIR}/gen/dll/*.dll and {OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll to {OUT_APP_DIR}/dll/"),
             Step::Copy(from, to) => format!("copy {from} to {to}"),
-            Step::Glue => format!("glue {OUT_APP_DIR}/web/flengine6.js -> {OUT_APP_DIR}/web/engine-glue.js (the two rules of {HARNESS_DIR}/web/glue.sed)"),
             Step::Generate(with_bases) => format!("plugins: tables under {} from lift/plugins/*/plugin.tsv (bases: {with_bases})", plugins::OUT_DIR),
             Step::PluginList(key, _) => format!("list {key}: fe-pe rebase, fe-wasmgen report, hook points and omit VAs left out"),
             Step::MergeLists => format!("merge {}/lists into {}/lowered-all.txt", plugins::OUT_DIR, plugins::OUT_DIR),
@@ -143,62 +144,12 @@ fn rt_sources() -> Result<Vec<String>, String> {
 }
 
 fn compile_unit(flags: &str, extra: &[&str], src: &str, obj: &str) -> Step {
-    let mut argv: Vec<String> = vec!["emcc".into(), "-c".into(), format!("@{flags}")];
+    let mut argv: Vec<String> = vec!["clang".into(), "-c".into(), format!("@{flags}")];
     argv.extend(extra.iter().map(|s| s.to_string()));
     argv.push(src.into());
     argv.push("-o".into());
     argv.push(obj.into());
     Step::Compile(argv, src.into(), obj.into())
-}
-
-fn hex_len(text: &str) -> usize {
-    text.bytes().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count()
-}
-
-/// `^ *function _f_[0-9a-f]+\(\.\.\.args` (the start of a range of glue.sed).
-fn is_fn_start(line: &str) -> bool {
-    let Some(after_prefix) = line.trim_start_matches(' ').strip_prefix("function _f_") else { return false };
-    let digits = hex_len(after_prefix);
-    digits > 0 && after_prefix[digits..].starts_with("(...args")
-}
-
-/// `^ *(\/\*\* @export \*\/ )?f_[0-9a-f]+: _f_[0-9a-f]+,$` (a line glue.sed deletes).
-fn is_export_line(line: &str) -> bool {
-    let body = line.trim_start_matches(' ');
-    let body = body.strip_prefix("/** @export */ ").unwrap_or(body);
-    let Some(after_f) = body.strip_prefix("f_") else { return false };
-    let id_digits = hex_len(after_f);
-    if id_digits == 0 {
-        return false;
-    }
-    let Some(after_colon) = after_f[id_digits..].strip_prefix(": _f_") else { return false };
-    let value_digits = hex_len(after_colon);
-    value_digits > 0 && &after_colon[value_digits..] == ","
-}
-
-/// `sed -E -f lift/harness/web/glue.sed`: the range from a function start to the line with `stub = true;` (both
-/// lines are deleted), then the export lines. The start line itself is not tested against the end.
-fn glue(text: &str) -> String {
-    let mut out = String::new();
-    let mut in_range = false;
-    for line in text.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        if in_range {
-            if body.contains("stub = true;") {
-                in_range = false;
-            }
-            continue;
-        }
-        if is_fn_start(body) {
-            in_range = true;
-            continue;
-        }
-        if is_export_line(body) {
-            continue;
-        }
-        out.push_str(line);
-    }
-    out
 }
 
 /// The sources of Blend2D in the order of the upstream build (the list is data; CheckSources compares it with the tree).
@@ -313,7 +264,7 @@ fn blend2d_compile_steps(units: &[(String, String)]) -> Vec<Step> {
     units
         .iter()
         .map(|(src, obj)| {
-            let mut argv: Vec<String> = vec!["em++".into()];
+            let mut argv: Vec<String> = vec!["clang++".into()];
             argv.extend(BLEND2D_CXX_FLAGS.iter().map(|flag| flag.to_string()));
             argv.extend(["-c".to_string(), src.clone(), "-o".to_string(), obj.clone()]);
             Step::Compile(argv, src.clone(), obj.clone())
@@ -322,9 +273,9 @@ fn blend2d_compile_steps(units: &[(String, String)]) -> Vec<Step> {
 }
 
 fn blend2d_archive_steps(units: &[(String, String)]) -> Vec<Step> {
-    let mut emar_args: Vec<String> = vec!["emar".into(), "qc".into(), BLEND2D_LIB.into()];
-    emar_args.extend(units.iter().map(|(_, obj)| obj.clone()));
-    vec![Step::RemoveFile(BLEND2D_LIB.into()), Step::Run(emar_args), Step::Run(vec!["emranlib".into(), BLEND2D_LIB.into()])]
+    let mut ar_args: Vec<String> = vec!["llvm-ar".into(), "qcs".into(), BLEND2D_LIB.into()];
+    ar_args.extend(units.iter().map(|(_, obj)| obj.clone()));
+    vec![Step::RemoveFile(BLEND2D_LIB.into()), Step::Run(ar_args)]
 }
 
 fn check_blend2d_sources(list_file: &str) -> Result<(), String> {
@@ -417,7 +368,7 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     gen_objs.push(obj_path);
     let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.cpp");
     compile.push(Step::Compile(
-        vec!["emcc".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), b2d_swap.clone()],
+        vec!["clang++".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), b2d_swap.clone()],
         b2d_swap,
         format!("{OUT_APP_DIR}/obj/b2d/b2d_swap.o"),
     ));
@@ -438,7 +389,7 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     hybrid_n0_argv.extend(lines(&hybrid_n0_file)?);
     stages.push(Stage { name: "hybrid-n0".into(), steps: vec![Step::Run(hybrid_n0_argv)], parallel: false });
 
-    let mut link_argv = vec!["emcc".into(), format!("@{HARNESS_DIR}/web/link.rsp"), format!("@{OUT_APP_DIR}/exports.rsp")];
+    let mut link_argv = vec!["wasm-ld".into(), format!("@{HARNESS_DIR}/web/link.rsp")];
     for group in [
         &h_objs,
         &gen_objs.iter().filter(|o| o.contains("/obj/mod/")).cloned().collect(),
@@ -447,7 +398,11 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     ] {
         link_argv.extend(sorted(group.clone()));
     }
-    stages.push(Stage { name: "link".into(), steps: vec![Step::RunWords(link_argv, plugins::EXTRA_OBJS.into())], parallel: false });
+    stages.push(Stage {
+        name: "link".into(),
+        steps: vec![Step::Link(link_argv, format!("{OUT_APP_DIR}/exports.rsp"), plugins::EXTRA_OBJS.into())],
+        parallel: false,
+    });
 
     let mut wasm_opt_argv = vec!["wasm-opt".to_string()];
     wasm_opt_argv.extend(lines(&format!("{HARNESS_DIR}/web/wasm-opt-c.cmd"))?);
@@ -455,18 +410,11 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
 
     let hybrid_cmd = format!("{}/hybrid.cmd", plugins::OUT_DIR);
     let func_names = format!("{OUT_APP_DIR}/hyb/wasm-func-names.tsv");
-    stages.push(Stage { name: "hybrid".into(), steps: vec![Step::RunLines(vec![fe_wasmgen], hybrid_cmd), Step::Copy(func_names, format!("{OUT_APP_DIR}/gen/wasm-func-names.tsv")), Step::Glue], parallel: false });
+    stages.push(Stage { name: "hybrid".into(), steps: vec![Step::RunLines(vec![fe_wasmgen], hybrid_cmd), Step::Copy(func_names, format!("{OUT_APP_DIR}/gen/wasm-func-names.tsv"))], parallel: false });
     Ok(stages)
 }
 
-/// Issue #1541: emcc's JS optimizer (acorn, run by node) ran out of node's default heap (about 4 GB) on the engine's JS, after the link. The children of this tool get a larger heap
-/// unless the caller has set NODE_OPTIONS.
-const NODE_HEAP_OPTION: &str = "--max-old-space-size=10240";
-
 fn exec(cmd: &mut Command, label: &str) -> Result<(), String> {
-    if std::env::var_os("NODE_OPTIONS").is_none() {
-        cmd.env("NODE_OPTIONS", NODE_HEAP_OPTION);
-    }
     let status = cmd.status().map_err(|e| format!("{label}: {e}"))?;
     if status.success() {
         Ok(())
@@ -480,17 +428,29 @@ fn exec(cmd: &mut Command, label: &str) -> Result<(), String> {
 /// (its make dependency file, -MMD). The key without the headers names the list of the headers of the last compile with those inputs (<key>.headers).
 const OBJ_CACHE_DIR: &str = "lift/out-app/obj-cache";
 
-/// The compiler's version line (`emcc --version`), read once per process.
+/// The compiler's version line (`clang --version`), read once per process.
 fn compiler_version() -> Result<&'static str, String> {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(version) = VERSION.get() {
         return Ok(version.as_str());
     }
-    let out = Command::new("emcc").arg("--version").output().map_err(|e| format!("emcc --version: {e}"))?;
+    let out = Command::new("clang").arg("--version").output().map_err(|e| format!("clang --version: {e}"))?;
     if !out.status.success() {
-        return Err(format!("emcc --version: {}", out.status));
+        return Err(format!("clang --version: {}", out.status));
     }
     Ok(VERSION.get_or_init(|| String::from_utf8_lossy(&out.stdout).into_owned()).as_str())
+}
+
+/// Injects the discovered wasm sysroot flags right after the compiler binary name (`clang` / `clang++`).
+fn with_sysroot(argv: &[String]) -> Result<Vec<String>, String> {
+    let sysroot = sysroot_dir()?;
+    let mut out = Vec::with_capacity(argv.len() + 3);
+    out.push(argv[0].clone());
+    out.push(format!("--sysroot={}", sysroot.display()));
+    out.push("-Xclang".into());
+    out.push("-iwithsysroot/include/compat".into());
+    out.extend_from_slice(&argv[1..]);
+    Ok(out)
 }
 
 /// The SHA-256 digests of the files, in the order of `paths` (an unreadable file is an error).
@@ -561,7 +521,8 @@ fn dep_headers(text: &str, obj: &str) -> Option<Vec<String>> {
 /// A compile step with its object kept under the key of its inputs. A hit copies the object and compiles nothing. A miss compiles (with -MMD -MF,
 /// so that the headers it read are known), then keeps the object under the key of those headers. A compile whose headers cannot be read is not kept.
 fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
-    let prekey = compile_prekey(argv, src)?;
+    let full_argv = with_sysroot(argv)?;
+    let prekey = compile_prekey(&full_argv, src)?;
     let headers_file = format!("{OBJ_CACHE_DIR}/{prekey}.headers");
     if let Ok(text) = fs::read_to_string(&headers_file) {
         let headers: Vec<String> = text.lines().map(String::from).collect();
@@ -576,7 +537,7 @@ fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
     }
     fs::create_dir_all(OBJ_CACHE_DIR).map_err(|e| format!("{OBJ_CACHE_DIR}: {e}"))?;
     let dep_file = format!("{OBJ_CACHE_DIR}/{prekey}.d");
-    let mut with_deps = argv.to_vec();
+    let mut with_deps = full_argv;
     with_deps.extend(["-MMD".to_string(), "-MF".to_string(), dep_file.clone()]);
     exec(Command::new(&with_deps[0]).args(&with_deps[1..]), &with_deps[0])?;
     let deps_text = fs::read_to_string(&dep_file).unwrap_or_default();
@@ -588,6 +549,34 @@ fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
     fs::copy(obj, &part).map_err(|e| format!("{obj} to {part}: {e}"))?;
     fs::rename(&part, &entry).map_err(|e| format!("{part} to {entry}: {e}"))?;
     fs::write(&headers_file, headers.join("\n") + "\n").map_err(|e| format!("{headers_file}: {e}"))
+}
+
+/// Bare wasm-ld link: strips `-Wl,` from `exports.rsp` into a response file, appends extra plugin objects and the
+/// non-debug sysroot CRT/runtime archives, and invokes `wasm-ld` directly (zero `emcc`, zero JS glue).
+fn link_wasm(argv: &[String], exports_rsp: &str, extra_objs_file: &str) -> Result<(), String> {
+    let sysroot = sysroot_dir()?;
+    let lib_dir = sysroot.join("lib/wasm32-emscripten");
+    let crtbegin = lib_dir.join("crtbegin-mt.o");
+    if !crtbegin.is_file() {
+        return Err(format!("missing sysroot crtbegin: {}", crtbegin.display()));
+    }
+    let raw_exports = fs::read_to_string(exports_rsp).map_err(|e| format!("{exports_rsp}: {e}"))?;
+    let ld_exports: String = raw_exports
+        .split_whitespace()
+        .map(|tok| tok.strip_prefix("-Wl,").unwrap_or(tok))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let ld_exports_path = format!("{OUT_APP_DIR}/web/exports-ld.rsp");
+    fs::write(&ld_exports_path, ld_exports).map_err(|e| format!("{ld_exports_path}: {e}"))?;
+
+    let mut all = argv.to_vec();
+    all.push(format!("@{ld_exports_path}"));
+    all.extend(words(extra_objs_file)?);
+    all.push(crtbegin.display().to_string());
+    all.push(format!("-L{}", lib_dir.display()));
+    all.extend(["-lstubs", "-lc-mt", "-ldlmalloc-mt", "-lemcc-legacysjlj-mt", "-lclang_rt.builtins-mt"].into_iter().map(String::from));
+    exec(Command::new(&all[0]).args(&all[1..]), &all[0])
 }
 
 fn copy_dlls() -> Result<(), String> {
@@ -617,6 +606,7 @@ fn run(step: &Step) -> Result<(), String> {
         }
         Step::Run(argv) => exec(Command::new(&argv[0]).args(&argv[1..]), &argv[0]),
         Step::Compile(argv, src, obj) => compile_cached(argv, src, obj),
+        Step::Link(argv, exports_rsp, extra_objs) => link_wasm(argv, exports_rsp, extra_objs),
         Step::RunLines(argv, file) => {
             let mut all = argv.clone();
             all.extend(lines(file)?);
@@ -663,11 +653,6 @@ fn run(step: &Step) -> Result<(), String> {
             }
             fs::copy(from, to).map(|_| ()).map_err(|e| format!("copy {from} to {to}: {e}"))
         }
-        Step::Glue => {
-            let from = format!("{OUT_APP_DIR}/web/flengine6.js");
-            let text = fs::read_to_string(&from).map_err(|e| format!("{from}: {e}"))?;
-            fs::write(format!("{OUT_APP_DIR}/web/engine-glue.js"), glue(&text)).map_err(|e| format!("engine-glue.js: {e}"))
-        }
     }
 }
 
@@ -705,12 +690,48 @@ fn run_parallel(steps: &[Step]) -> Result<(), String> {
     }
 }
 
-/// The emsdk's own tools (wasm-opt, ...) sit next to emcc's directory: `<emcc dir>/../bin`. They go first on PATH, so
-/// that wasm-opt is the emsdk's version and not the system's one.
-fn toolchain_bin() -> Result<String, String> {
+/// Locates the LLVM/WebAssembly toolchain bin directory (`clang`, `clang++`, `llvm-ar`, `wasm-ld`, `wasm-opt`).
+/// Checks PATH directly for `clang` + `wasm-ld` first; falls back to `<emcc dir>/../bin` for runners that only expose `emcc`.
+fn toolchain_bin() -> Result<PathBuf, String> {
     let path = env::var("PATH").unwrap_or_default();
-    let emcc_dir = env::split_paths(&path).find(|dir| dir.join("emcc").is_file()).ok_or("emcc is not on PATH")?;
-    Ok(emcc_dir.join("../bin").display().to_string())
+    if let Some(dir) = env::split_paths(&path).find(|dir| dir.join("clang").is_file() && dir.join("wasm-ld").is_file()) {
+        return Ok(fs::canonicalize(&dir).unwrap_or(dir));
+    }
+    let emcc_dir = env::split_paths(&path).find(|dir| dir.join("emcc").is_file()).ok_or("clang/wasm-ld (or emcc) is not on PATH")?;
+    let bin = emcc_dir.join("../bin");
+    if bin.join("clang").is_file() && bin.join("wasm-ld").is_file() {
+        Ok(fs::canonicalize(&bin).unwrap_or(bin))
+    } else {
+        Err(format!("clang/wasm-ld not found in {}", bin.display()))
+    }
+}
+
+/// Derives the wasm32 sysroot from the discovered LLVM toolchain bin directory (no extra env vars).
+fn sysroot_dir() -> Result<&'static Path, String> {
+    static SYSROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = SYSROOT.get() {
+        return Ok(dir.as_path());
+    }
+    let bin = toolchain_bin()?;
+    let mut roots = vec![bin.clone()];
+    if let Ok(real_clang) = fs::canonicalize(bin.join("clang")) {
+        if let Some(parent) = real_clang.parent() {
+            let p = parent.to_path_buf();
+            if p != bin {
+                roots.push(p);
+            }
+        }
+    }
+    for root in &roots {
+        for rel in ["../emscripten/cache/sysroot", "../share/wasi-sysroot"] {
+            let cand = root.join(rel);
+            if cand.join("include").is_dir() && cand.join("lib").is_dir() {
+                let resolved = fs::canonicalize(&cand).unwrap_or(cand);
+                return Ok(SYSROOT.get_or_init(|| resolved).as_path());
+            }
+        }
+    }
+    Err(format!("wasm sysroot not found relative to {}", bin.display()))
 }
 
 #[cfg(test)]
@@ -748,9 +769,8 @@ fn engine() -> Result<(), String> {
     let bin = bin.parent().ok_or("no directory for the binary")?.display().to_string();
     let toolchain = toolchain_bin()?;
     let path = env::var("PATH").unwrap_or_default();
-    env::set_var("PATH", format!("{toolchain}:{path}"));
-    // Issue #1548: the link's JS step (emcc runs acorn-optimizer with the emsdk's node) died with "JavaScript heap out of memory" at the node default heap limit (4288 MB on the runner); the heap is raised for this build's child processes only
-    if env::var_os("NODE_OPTIONS").is_none() { env::set_var("NODE_OPTIONS", "--max-old-space-size=8192"); }
+    env::set_var("PATH", format!("{}:{path}", toolchain.display()));
+    let _ = sysroot_dir()?;
     let total_started = std::time::Instant::now();
     let ticks = clock_ticks_per_second()?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
@@ -1013,7 +1033,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{blend2d_fetch_with, bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_steps, glue, keep_lazies, plan, plugins, stage_lines, upload_manifest_step, upload_sync_steps};
+    use super::{blend2d_fetch_with, bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_steps, keep_lazies, plan, plugins, stage_lines, upload_manifest_step, upload_sync_steps};
     use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1133,13 +1153,6 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(calls.get() >= 1);
         assert_eq!(fs::read(&tarball).expect("the tarball"), EMPTY);
-    }
-
-    #[test]
-    fn glue_matches_sed() {
-        let input = include_str!("../tests/glue-in.js");
-        let expected = include_str!("../tests/glue-sed.js");
-        assert_eq!(glue(input), expected);
     }
 
     /// The engine plan for the two fixed dummy plugins (tests/plugins), so that the recorded text does not change when a plugin is added.

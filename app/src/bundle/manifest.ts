@@ -56,9 +56,10 @@ export interface FruityHints {
  *    engine.env its environment. The glue was linked with -sFILESYSTEM=0 by the Emscripten named in `hostFilesAbi` and the page answers the file calls from the pack bytes (src/engine/hostfiles.ts).
  */
 export interface FruityOptions {
-  glue: AssetRef;
+  /** Optional legacy Emscripten glue reference (omitted in zero-Emscripten Crucible bundles). */
+  glue?: AssetRef;
   root: string;
-  /** the Emscripten that linked the glue ("emscripten-6.0.12"); the page refuses a version whose system-call layer it was not written for */
+  /** System-call / host-file ABI tag ("crucible-wasm-v1" or legacy "emscripten-6.0.12"). */
   hostFilesAbi: string;
   hints?: FruityHints;
   stopNotes?: StopNote[];
@@ -140,10 +141,10 @@ export const MANIFEST_SCHEMA: Schema = {
 const fruityAssetSchema: Schema = { type: 'object', required: ['url', 'size', 'sha256', 'compression'], additionalProperties: false, properties: assetProps };
 
 export const FRUITY_OPTIONS_SCHEMA: Schema = {
-  type: 'object', required: ['glue', 'root', 'hostFilesAbi'], additionalProperties: false,
+  type: 'object', required: ['root', 'hostFilesAbi'], additionalProperties: false,
   properties: {
     glue: fruityAssetSchema,
-    hostFilesAbi: { type: 'string', pattern: '^emscripten-[0-9]+\\.[0-9]+\\.[0-9]+$', maxLength: 32 },
+    hostFilesAbi: { type: 'string', pattern: '^(crucible-wasm-v[0-9]+|emscripten-[0-9]+\\.[0-9]+\\.[0-9]+)$', maxLength: 32 },
     root: { type: 'string', pattern: '^/(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+(/(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+)*$', maxLength: 256 },
     hints: {
       type: 'object', required: ['firstPixelSeconds'], additionalProperties: false,

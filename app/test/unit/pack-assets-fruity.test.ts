@@ -63,7 +63,7 @@ describe('pack-assets.mjs', () => {
     const o = m.engine.options as FruityOptions;
     expect(m.engine.kind).toBe('emscripten-fruity-v1');
     expect(o.glue).toMatchObject({ size: glue.length, sha256: sha(glue), compression: 'br' });
-    expect(o.glue.url).toMatch(/^\/assets\/fl-x\/engine-glue\.[0-9a-f]{12}\.js$/);
+    expect(o.glue?.url).toMatch(/^\/assets\/fl-x\/engine-glue\.[0-9a-f]{12}\.js$/);
     expect(o.root).toBe('/data');
     expect(o.hostFilesAbi).toBe('emscripten-6.0.12');
     expect(m.engine.desk).toBeUndefined();
@@ -116,10 +116,14 @@ describe('pack-assets.mjs', () => {
     expect(r.stdout).toContain('nothing was uploaded');
   });
 
-  it('refuses to build without the glue', () => {
-    const bad = run([], 'out-noglue');
-    expect(bad.status).not.toBe(0);
-    expect(bad.stderr).toContain('--glue is required');
+  it('builds a zero-Emscripten bundle without --glue (omitting engine.options.glue and emitting 3 br assets)', () => {
+    const ok = run(['--host-files', 'crucible-wasm-v1', '--args', '/data/FLEngine_x64.dll'], 'out-noglue');
+    expect(ok.status, ok.stderr).toBe(0);
+    const nm = JSON.parse(fs.readFileSync(path.join(tmp, 'out-noglue', 'raw', 'fl-x', 'manifest.json'), 'utf8'));
+    expect(validateManifest(nm).ok).toBe(true);
+    expect(nm.engine.options.glue).toBeUndefined();
+    expect(nm.engine.options.hostFilesAbi).toBe('crucible-wasm-v1');
+    expect(fs.readdirSync(path.join(tmp, 'out-noglue', 'br', 'fl-x'))).toHaveLength(3);
   });
 
   it('writes the lazy list (Issue #1314): empty by default', () => {

@@ -1,0 +1,1158 @@
+// Zero-Emscripten TypeScript WebAssembly runtime loader for the lifted FL Studio engine (Project Crucible M2).
+// Replaces the 2.4 MB Emscripten JS glue (engine-glue.js), Blob URL dynamic import, all 4 lift/harness/web/*_lib.js
+// JS libraries, and all 10+ EM_JS/EM_ASYNC_JS audio/progress/surface blocks with direct WebAssembly.instantiate,
+// strict >>> 0 unsigned-pointer safety up to 4 GiB shared memory, and zero 0x0 stack-cookie scribble.
+
+import { installHostFiles, type HostFiles } from './hostfiles.ts';
+import { installXmod, type XmodLoader } from './xmod.ts';
+
+export const DEFAULT_INITIAL_PAGES = 24576; // 1.5 GiB (1610612736 / 65536)
+export const DEFAULT_MAX_PAGES = 65536;     // 4.0 GiB (4294967296 / 65536)
+const WASM_PAGE_BYTES = 65536;
+const DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
+const EBADF = 8;
+const ESPIPE = 70;
+const ENOTTY = 59;
+const ENOSYS = 52;
+const TIOCGWINSZ = 0x5413;
+const CLIP_TIMEOUT_MS = 3000;
+const CLIP_MAX_UNITS = 65536;
+const FILEDLG_MAX_BYTES = 256 * 1024 * 1024;
+const THREAD_YIELD_MS = 4;
+
+/** Thrown by proc_exit / exit to unwind the active JSPI stack cleanly without triggering a trap. */
+export class WasmExitStatus extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`Program terminated with exit(${status})`);
+    this.name = 'ExitStatus';
+    this.status = status | 0;
+  }
+}
+
+export interface WasmMemoryOptions {
+  initial?: number;
+  maximum?: number;
+  shared?: boolean;
+}
+
+export interface WasmRuntimeOptions {
+  args: readonly string[];
+  env: Readonly<Record<string, string>>;
+  hostFiles: HostFiles;
+  xmod: XmodLoader;
+  stdout: (line: string) => void;
+  stderr: (line: string) => void;
+  log: (level: 'info' | 'warn' | 'error', text: string) => void;
+  onExit: (code: number) => void;
+  onRuntimeInitialized: () => void;
+  onIdle: (n: number, nowTicks: number, nextTicks: number) => void;
+  onThreadFailed: (idx: number, err: unknown, msg: string) => void;
+  onProgress?: (entries: number) => void;
+  onSurfaceEvent?: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number) => void;
+  inputPoll?: (ptr: number, max: number) => number;
+  inputDone?: (ptr: number, n: number) => void;
+  regSaved?: () => Uint8Array | null;
+  regPut?: (record: Uint8Array) => void;
+  fileDlg?: (id: number, request: unknown) => void;
+  fileDlgProgress?: (id: number, done: number, total: number) => void;
+  clipWrite?: (text: string) => void;
+  clipRead?: (id: number) => void;
+  clipProbe?: (id: number) => void;
+  memoryOptions?: WasmMemoryOptions;
+}
+
+export interface ThreadStats {
+  switches: number;
+  starts: number;
+  ends: number;
+  failed: { idx: number; exit?: number; error?: string } | null;
+}
+
+interface AudioState {
+  h: Int32Array;
+  d: Float32Array;
+  cap: number;
+  mask: number;
+  rdHi: number;
+  rdPrev: number;
+  rdAt: number;
+  wr: number;
+  unlocks: { first: number; n: number; t: number }[];
+  publishes: number;
+  skipped: number;
+  gapFrames: number;
+  waits: number;
+  maxWaitDrift: number;
+  lastPub: number;
+  maxPubGap: number;
+  rdPub: number;
+  runPub: boolean;
+  waitIa: Int32Array | null;
+}
+
+interface FileDlgPending {
+  id: number;
+  result: number;
+  answered: boolean;
+}
+
+interface FileDlgAnswerItem {
+  role?: string;
+  path?: string;
+  file?: File;
+}
+
+interface FileDlgAnswerShape {
+  ok?: boolean;
+  typeIndex?: number;
+  items?: FileDlgAnswerItem[];
+}
+
+interface AudioGlobalScope {
+  fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+  fleAudioWorkerState?: () => {
+    unlocks: { first: number; n: number; t: number }[];
+    waits: number;
+    publishes: number;
+    skipped: number;
+    gapFrames: number;
+    maxWaitDrift: number;
+    maxPubGapMs: number;
+  };
+  fleAudioRewrite?: () => Record<string, number>;
+  fleAudioPace?: () => Record<string, number>;
+  postMessage?: (msg: unknown) => void;
+}
+
+interface JspiWebAssembly {
+  Suspending?: new <T extends (...args: never[]) => Promise<unknown>>(fn: T) => T;
+  promising?: <T extends (...args: never[]) => unknown>(fn: T) => (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>>;
+}
+
+function wrapSuspending<T extends (...args: never[]) => Promise<unknown>>(fn: T): T {
+  const jspi = WebAssembly as unknown as JspiWebAssembly;
+  return typeof jspi.Suspending === 'function' ? new jspi.Suspending(fn) : fn;
+}
+
+function wrapPromising<T extends (...args: never[]) => unknown>(fn: T): (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>> {
+  const jspi = WebAssembly as unknown as JspiWebAssembly;
+  if (typeof jspi.promising === 'function') return jspi.promising(fn);
+  return async (...args: Parameters<T>): Promise<Awaited<ReturnType<T>>> => await (fn(...args) as Promise<Awaited<ReturnType<T>>>);
+}
+
+/** True when this JS engine supports WebAssembly JSPI (Suspending + promising). */
+export function hasJspi(): boolean {
+  const jspi = WebAssembly as unknown as JspiWebAssembly;
+  return typeof jspi.Suspending === 'function' && typeof jspi.promising === 'function';
+}
+
+export class WasmRuntime {
+  memory: WebAssembly.Memory | null = null;
+  instance: WebAssembly.Instance | null = null;
+  readonly imports: WebAssembly.Imports;
+
+  private readonly opts: WasmRuntimeOptions;
+  private readonly enc = new TextEncoder();
+  private readonly decOut = new TextDecoder();
+  private readonly decErr = new TextDecoder();
+  private readonly decUtf8 = new TextDecoder();
+  private readonly decUtf16 = new TextDecoder('utf-16le');
+  private readonly collators = new Map<string, Intl.Collator>();
+  private readonly maxPages: number;
+  private readonly initialPages: number;
+  private readonly sharedMemory: boolean;
+
+  private cachedBuf: ArrayBufferLike | null = null;
+  private cachedU8: Uint8Array = new Uint8Array(0);
+  private cachedDv: DataView = new DataView(new ArrayBuffer(0));
+  private stdoutBuf = '';
+  private stderrBuf = '';
+  private tlsInitialized = false;
+  private exitNotified = false;
+
+  // Idle suspension state (fle_idle_wait)
+  private idleCount = 0;
+  private idleResolve: ((code: number) => void) | null = null;
+
+  // Cooperative JSPI thread switcher state (fle_thread_wasm.c)
+  private readonly thrSp: number[] = [];
+  private readonly thrResume: ((() => void) | null)[] = [];
+  private readonly thrStarted: boolean[] = [];
+  private thrEntry: ((idx: number) => Promise<void>) | null = null;
+  private thrSwitches = 0;
+  private thrStarts = 0;
+  private thrEnds = 0;
+  private thrFailed: { idx: number; exit?: number; error?: unknown } | null = null;
+  private thrLastYield = 0;
+  private thrCh: MessageChannel | null = null;
+  private thrPendingTo = -1;
+  private thrPendingSp = 0;
+
+  // Clipboard async state
+  private clipCount = 0;
+  private readonly clipPending = new Map<number, (text: string | null) => void>();
+  private readonly clipProbes = new Map<number, (has: boolean) => void>();
+
+  // File dialog async state
+  private fileDlgCount = 0;
+  private fileDlgPending: FileDlgPending | null = null;
+  private fileDlgAnswerFn: ((id: number, answer: unknown) => boolean) | null = null;
+
+  // Audio SAB transport state (undefined = uninitialized, null = no SAB)
+  private audState: AudioState | null | undefined = undefined;
+
+  constructor(opts: WasmRuntimeOptions) {
+    this.opts = opts;
+    this.initialPages = opts.memoryOptions?.initial ?? DEFAULT_INITIAL_PAGES;
+    this.maxPages = opts.memoryOptions?.maximum ?? DEFAULT_MAX_PAGES;
+    this.sharedMemory = opts.memoryOptions?.shared ?? true;
+    this.imports = this.buildImports();
+  }
+
+  private views(): { buf: ArrayBufferLike; u8: Uint8Array; dv: DataView } {
+    const mem = this.memory;
+    if (!mem) throw new Error('wasm-runtime: memory is not attached yet');
+    const buf = mem.buffer;
+    if (buf !== this.cachedBuf || this.cachedU8.byteLength !== buf.byteLength) {
+      this.cachedBuf = buf;
+      this.cachedU8 = new Uint8Array(buf);
+      this.cachedDv = new DataView(buf);
+    }
+    return { buf, u8: this.cachedU8, dv: this.cachedDv };
+  }
+
+  private exports(): Record<string, unknown> {
+    if (!this.instance) throw new Error('wasm-runtime: instance is not attached yet');
+    return this.instance.exports as Record<string, unknown>;
+  }
+
+  private callMalloc(size: number): number {
+    const fn = this.exports().malloc as ((n: number) => number) | undefined;
+    if (typeof fn !== 'function') throw new Error('wasm-runtime: export malloc is missing');
+    return fn(size >>> 0) >>> 0;
+  }
+
+  private callFree(ptr: number): void {
+    const fn = this.exports().free as ((p: number) => void) | undefined;
+    if (typeof fn === 'function' && ptr !== 0) fn(ptr >>> 0);
+  }
+
+  private stackRestore(sp: number): void {
+    const ex = this.exports();
+    const fn = ex._emscripten_stack_restore as ((p: number) => void) | undefined;
+    if (typeof fn === 'function') {
+      fn(sp >>> 0);
+      return;
+    }
+    const g = ex.__stack_pointer;
+    if (g instanceof WebAssembly.Global) {
+      g.value = sp >>> 0;
+      return;
+    }
+    throw new Error('wasm-runtime: neither _emscripten_stack_restore nor __stack_pointer export is available');
+  }
+
+  private readCStr(ptr: number): string {
+    const p = ptr >>> 0;
+    if (p === 0) return '';
+    const { u8 } = this.views();
+    let end = p;
+    while (end < u8.length && u8[end] !== 0) end++;
+    return this.decUtf8.decode(u8.slice(p, end));
+  }
+
+  private writeCStringMalloc(text: string): number {
+    const encoded = this.enc.encode(text);
+    const p = this.callMalloc(encoded.length + 1);
+    if (!p) return 0;
+    const { u8 } = this.views();
+    u8.set(encoded, p);
+    u8[p + encoded.length] = 0;
+    return p;
+  }
+
+  private notifyExit(code: number): void {
+    if (this.exitNotified) return;
+    this.exitNotified = true;
+    this.flushStreams();
+    this.opts.onExit(code | 0);
+  }
+
+  private triggerExit(code: number): never {
+    const status = code | 0;
+    this.notifyExit(status);
+    throw new WasmExitStatus(status);
+  }
+
+  flushStreams(): void {
+    if (this.stdoutBuf.length > 0) {
+      const rest = this.stdoutBuf;
+      this.stdoutBuf = '';
+      this.opts.stdout(rest);
+    }
+    if (this.stderrBuf.length > 0) {
+      const rest = this.stderrBuf;
+      this.stderrBuf = '';
+      this.opts.stderr(rest);
+    }
+  }
+
+  /** Instantiates `module` directly via WebAssembly.instantiate with zero Emscripten glue. */
+  async instantiate(module: WebAssembly.Module): Promise<{ instance: WebAssembly.Instance; memory: WebAssembly.Memory }> {
+    const modImports = WebAssembly.Module.imports(module);
+    const importsMemory = modImports.some((i) => i.module === 'env' && i.name === 'memory' && i.kind === 'memory');
+    const env = this.imports.env as Record<string, unknown>;
+    if (importsMemory) {
+      const mem = new WebAssembly.Memory({
+        initial: this.initialPages,
+        maximum: this.maxPages,
+        shared: this.sharedMemory,
+      });
+      this.memory = mem;
+      env.memory = mem;
+    }
+    installHostFiles(this.imports, this.opts.hostFiles);
+    installXmod(this.imports, module, this.opts.xmod);
+    const instance = await WebAssembly.instantiate(module, this.imports);
+    const ex = instance.exports as Record<string, unknown>;
+    const mem = this.memory ?? (ex.memory instanceof WebAssembly.Memory ? ex.memory : null);
+    if (!mem) throw new Error('the engine wasm neither imports nor exports a WebAssembly.Memory');
+    this.instance = instance;
+    this.memory = mem;
+    return { instance, memory: mem };
+  }
+
+  /** Runs stack/TLS init, global constructors, and main() under WebAssembly.promising. */
+  async run(): Promise<number> {
+    const ex = this.exports();
+    const stackInit = ex.emscripten_stack_init as (() => void) | undefined;
+    if (typeof stackInit === 'function') stackInit();
+
+    const ctors = ex.__wasm_call_ctors as (() => void) | undefined;
+    if (typeof ctors === 'function') ctors();
+
+    // Bare wasm-ld fallback when libc-mt's _emscripten_init_main_thread_js was not invoked by ctors.
+    if (!this.tlsInitialized && typeof ex.__wasm_init_tls === 'function') {
+      const sizeGlobal = ex.__tls_size;
+      const alignGlobal = ex.__tls_align;
+      const tlsSize = sizeGlobal instanceof WebAssembly.Global ? Number(sizeGlobal.value) >>> 0 : 0;
+      const tlsAlign = alignGlobal instanceof WebAssembly.Global ? Math.max(16, Number(alignGlobal.value) >>> 0) : 16;
+      if (tlsSize > 0) {
+        const raw = this.callMalloc(tlsSize + tlsAlign);
+        const aligned = ((raw + tlsAlign - 1) & ~(tlsAlign - 1)) >>> 0;
+        (ex.__wasm_init_tls as (p: number) => void)(aligned);
+        this.tlsInitialized = true;
+      }
+    }
+
+    this.opts.onRuntimeInitialized();
+
+    const mainExport = (ex.__main_argc_argv ?? ex.main) as ((argc: number, argv: number) => number) | undefined;
+    if (typeof mainExport !== 'function') {
+      this.flushStreams();
+      return 0;
+    }
+
+    const argvList = ['./this.program', ...this.opts.args];
+    const stackAlloc = ex._emscripten_stack_alloc as ((n: number) => number) | undefined;
+    const hasAlloc = typeof stackAlloc === 'function' || typeof ex.malloc === 'function';
+    let argc = 0;
+    let argvPtr = 0;
+    if (hasAlloc) {
+      const allocArg = (n: number): number => (typeof stackAlloc === 'function' ? stackAlloc(n) >>> 0 : this.callMalloc(n));
+      argvPtr = allocArg((argvList.length + 1) * 4);
+      for (let i = 0; i < argvList.length; i++) {
+        const encoded = this.enc.encode(`${argvList[i]}\0`);
+        const p = allocArg(encoded.length);
+        const { u8, dv } = this.views();
+        u8.set(encoded, p);
+        dv.setUint32(argvPtr + i * 4, p, true);
+      }
+      this.views().dv.setUint32(argvPtr + argvList.length * 4, 0, true);
+      argc = argvList.length;
+    }
+
+    const promisingMain = wrapPromising(mainExport);
+    try {
+      const rc = await promisingMain(argc, argvPtr);
+      const fflush = ex.fflush as ((s: number) => number) | undefined;
+      if (typeof fflush === 'function') {
+        try { fflush(0); } catch { /* ignore */ }
+      }
+      this.flushStreams();
+      return rc | 0;
+    } finally {
+      this.dispose();
+    }
+  }
+
+  enterIdle(nowTicks: number, nextTicks: number): Promise<number> {
+    this.idleCount++;
+    const n = this.idleCount;
+    return new Promise<number>((resolve) => {
+      this.idleResolve = resolve;
+      this.opts.onIdle(n, nowTicks, nextTicks);
+    });
+  }
+
+  deliverIdle(code: number): boolean {
+    const r = this.idleResolve;
+    this.idleResolve = null;
+    if (r) {
+      r(code);
+      return true;
+    }
+    return false;
+  }
+
+  isIdleWaiting(): boolean {
+    return this.idleResolve !== null;
+  }
+
+  answerFileDlg(id: number, answer: unknown): boolean {
+    return this.fileDlgAnswerFn ? this.fileDlgAnswerFn(id, answer) : false;
+  }
+
+  answerClipRead(id: number, text: string | null): void {
+    const f = this.clipPending.get(id);
+    if (f) f(text);
+  }
+
+  answerClipProbe(id: number, has: boolean): void {
+    const f = this.clipProbes.get(id);
+    if (f) f(has);
+  }
+
+  threadStats(): ThreadStats {
+    return {
+      switches: this.thrSwitches,
+      starts: this.thrStarts,
+      ends: this.thrEnds,
+      failed: this.thrFailed
+        ? {
+            idx: this.thrFailed.idx,
+            ...(this.thrFailed.exit !== undefined ? { exit: this.thrFailed.exit } : {}),
+            ...(this.thrFailed.error !== undefined ? { error: String(this.thrFailed.error) } : {}),
+          }
+        : null,
+    };
+  }
+
+  dispose(): void {
+    if (this.thrCh) {
+      this.thrCh.port1.onmessage = null;
+      this.thrCh.port1.close();
+      this.thrCh.port2.close();
+      this.thrCh = null;
+    }
+  }
+
+  // ---- Internal helpers for cooperative JSPI threads ----
+
+  private threadHandover(to: number, spNew: number): void {
+    if (this.thrFailed) return;
+    const sp = spNew >>> 0;
+    if (!this.thrStarted[to]) {
+      this.thrStarted[to] = true;
+      this.thrStarts++;
+      this.stackRestore(sp);
+      const entry = this.thrEntry;
+      if (!entry) {
+        this.threadFail(to, new Error('fle_wasm_thread_entry is not initialized'));
+        return;
+      }
+      entry(to).then(
+        () => this.threadFail(to, new Error('fle_wasm_thread_entry returned (a thread body never returns)')),
+        (e: unknown) => this.threadEnded(to, e),
+      );
+    } else {
+      const r = this.thrResume[to];
+      this.thrResume[to] = null;
+      if (!r) {
+        this.threadFail(to, new Error(`hand-over to thread ${to}, which is not suspended in a switch`));
+        return;
+      }
+      this.stackRestore(this.thrSp[to] ?? 0);
+      r();
+    }
+  }
+
+  private threadEnded(idx: number, e: unknown): void {
+    const ex = e as { fleThreadExit?: boolean; to?: number; sp?: number } | null;
+    if (ex && ex.fleThreadExit) {
+      this.thrEnds++;
+      this.threadHandover(ex.to ?? 0, ex.sp ?? 0);
+      return;
+    }
+    this.threadFail(idx, e);
+  }
+
+  private threadFail(idx: number, e: unknown): void {
+    const ex = e as { name?: string; status?: number; stack?: string } | null;
+    if (ex && ex.name === 'ExitStatus') {
+      const status = typeof ex.status === 'number' ? ex.status : 0;
+      if (!this.thrFailed) this.thrFailed = { idx, exit: status };
+      this.notifyExit(status);
+      return;
+    }
+    if (!this.thrFailed) this.thrFailed = { idx, error: e };
+    const msg = `fle thread ${idx} failed: ${ex?.stack ? ex.stack.split('\n').slice(0, 3).join(' | ') : String(e)}`;
+    this.opts.onThreadFailed(idx, e, msg);
+  }
+
+  // ---- Internal helper for audio SAB transport ----
+
+  private audioInit(): number {
+    if (this.audState !== undefined) return this.audState ? 1 : 0;
+    const scope = globalThis as unknown as AudioGlobalScope;
+    const g = scope.fleAudioSab;
+    if (!g) {
+      this.audState = null;
+      return 0;
+    }
+    const A: AudioState = {
+      h: new Int32Array(g.sab, 0, 32),
+      d: new Float32Array(g.sab, g.dataOffset, g.cap * 2),
+      cap: g.cap,
+      mask: g.cap - 1,
+      rdHi: 0,
+      rdPrev: 0,
+      rdAt: 0,
+      wr: 0,
+      unlocks: [],
+      publishes: 0,
+      skipped: 0,
+      gapFrames: 0,
+      waits: 0,
+      maxWaitDrift: 0,
+      lastPub: 0,
+      maxPubGap: 0,
+      rdPub: 0,
+      runPub: false,
+      waitIa: typeof SharedArrayBuffer !== 'undefined' ? new Int32Array(new SharedArrayBuffer(4)) : null,
+    };
+    this.audState = A;
+    scope.fleAudioWorkerState = () => ({
+      unlocks: A.unlocks,
+      waits: A.waits,
+      publishes: A.publishes,
+      skipped: A.skipped,
+      gapFrames: A.gapFrames,
+      maxWaitDrift: A.maxWaitDrift,
+      maxPubGapMs: A.maxPubGap,
+    });
+    scope.fleAudioRewrite = () => {
+      const f = this.instance?.exports.fle_audio_rewrite_stat as ((i: number) => number) | undefined;
+      const names = ['events', 'applied', 'lost'] as const;
+      const o: Record<string, number> = {};
+      if (typeof f === 'function') for (let i = 0; i < names.length; i++) o[names[i]!] = f(i);
+      return o;
+    };
+    scope.fleAudioPace = () => {
+      const f = this.instance?.exports.fle_audio_pace_stat as ((i: number) => number) | undefined;
+      const names = ['waits', 'waitMs', 'late', 'lateMs', 'lateMaxMs', 'stretchMaxMs', 'stretchOver20', 'stretchOver50', 'stretchOver78'] as const;
+      const o: Record<string, number> = {};
+      if (typeof f === 'function') for (let i = 0; i < names.length; i++) o[names[i]!] = f(i);
+      return o;
+    };
+    return 1;
+  }
+
+  // ---- Build full WebAssembly.Imports object (env + wasi_snapshot_preview1) ----
+
+  private buildImports(): WebAssembly.Imports {
+    const envEntries = (): Uint8Array[] =>
+      Object.entries(this.opts.env).map(([k, v]) => this.enc.encode(`${k}=${v}\0`));
+    const argEntries = (): Uint8Array[] =>
+      ['./this.program', ...this.opts.args].map((a) => this.enc.encode(`${a}\0`));
+
+    // 6 JSPI WebAssembly.Suspending imports
+    const fleWasmThreadSwitch = wrapSuspending((from: number, to: number, spNow: number, spNew: number): Promise<void> => {
+      this.thrSp[from] = spNow >>> 0;
+      this.thrSwitches++;
+      const nextSp = spNew >>> 0;
+      return new Promise<void>((resolve) => {
+        this.thrResume[from] = resolve;
+        const now = performance.now();
+        if (this.thrCh && this.thrPendingTo < 0 && now - this.thrLastYield >= THREAD_YIELD_MS) {
+          this.thrLastYield = now;
+          this.thrPendingTo = to;
+          this.thrPendingSp = nextSp;
+          (this.thrCh.port1 as unknown as { ref?: () => void }).ref?.();
+          this.thrCh.port2.postMessage(0);
+        } else {
+          queueMicrotask(() => this.threadHandover(to, nextSp));
+        }
+      });
+    });
+
+    const fleIdleWait = wrapSuspending((nowTicks: number, nextTicks: number): Promise<number> => this.enterIdle(nowTicks, nextTicks));
+
+    const fleClipHostRead = wrapSuspending((): Promise<number> => {
+      const id = ++this.clipCount;
+      return new Promise<number>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const done = (text: string | null): void => {
+          if (!this.clipPending.has(id)) return;
+          this.clipPending.delete(id);
+          if (timer !== null) clearTimeout(timer);
+          if (typeof text !== 'string' || text.length === 0) { resolve(0); return; }
+          const t = text.length > CLIP_MAX_UNITS ? text.slice(0, CLIP_MAX_UNITS) : text;
+          const p = this.callMalloc(2 * (t.length + 1));
+          if (!p) { resolve(0); return; }
+          const { u8 } = this.views();
+          for (let i = 0; i < t.length; i++) {
+            const c = t.charCodeAt(i);
+            u8[p + 2 * i] = c & 0xff;
+            u8[p + 2 * i + 1] = c >>> 8;
+          }
+          u8[p + 2 * t.length] = 0;
+          u8[p + 2 * t.length + 1] = 0;
+          resolve(p);
+        };
+        this.clipPending.set(id, done);
+        timer = setTimeout(() => done(null), CLIP_TIMEOUT_MS);
+        if (this.opts.clipRead) this.opts.clipRead(id);
+        else done(null);
+      });
+    });
+
+    const fleClipHostProbe = wrapSuspending((): Promise<number> => {
+      const id = ++this.clipCount;
+      return new Promise<number>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const done = (has: boolean): void => {
+          if (!this.clipProbes.has(id)) return;
+          this.clipProbes.delete(id);
+          if (timer !== null) clearTimeout(timer);
+          resolve(has === true ? 1 : 0);
+        };
+        this.clipProbes.set(id, done);
+        timer = setTimeout(() => done(false), CLIP_TIMEOUT_MS);
+        if (this.opts.clipProbe) this.opts.clipProbe(id);
+        else done(false);
+      });
+    });
+
+    const fleFiledlgHostPoll = wrapSuspending(async (): Promise<number> => {
+      if (this.fileDlgPending && !this.fileDlgPending.result) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      if (!this.fileDlgPending || !this.fileDlgPending.result) return 0;
+      const p = this.fileDlgPending.result >>> 0;
+      this.fileDlgPending = null;
+      return p;
+    });
+
+    const fleJsWait = wrapSuspending(async (ms: number): Promise<number> => {
+      const A = this.audState;
+      const delay = ms > 0 ? ms : 0;
+      const t0 = performance.now();
+      if (A) A.waits++;
+      const waitAsync = (Atomics as unknown as {
+        waitAsync?: (ia: Int32Array, idx: number, val: number, ms?: number) => { async: boolean; value: Promise<string> };
+      }).waitAsync;
+      if (A?.waitIa && typeof waitAsync === 'function') {
+        const r = waitAsync(A.waitIa, 0, 0, delay);
+        if (r.async) await r.value;
+      } else {
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      }
+      if (A) {
+        const drift = performance.now() - t0 - delay;
+        if (drift > A.maxWaitDrift) A.maxWaitDrift = drift;
+      }
+      return 2;
+    });
+
+    const env: Record<string, unknown> = {
+      // ---- Cooperative JSPI thread switcher ----
+      fle_wasm_thread_init: (): void => {
+        if (this.thrEntry) return;
+        const rawEntry = this.exports().fle_wasm_thread_entry as ((idx: number) => void) | undefined;
+        if (typeof rawEntry !== 'function') throw new Error('wasm-runtime: export fle_wasm_thread_entry is missing');
+        this.thrEntry = wrapPromising(rawEntry);
+        this.thrStarted[0] = true;
+        this.thrLastYield = performance.now();
+        if (typeof MessageChannel === 'function') {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => {
+            (ch.port1 as unknown as { unref?: () => void }).unref?.();
+            const to = this.thrPendingTo;
+            const sp = this.thrPendingSp;
+            this.thrPendingTo = -1;
+            if (to >= 0) this.threadHandover(to, sp);
+          };
+          const p1 = ch.port1 as unknown as { unref?: () => void };
+          const p2 = ch.port2 as unknown as { unref?: () => void };
+          p1.unref?.();
+          p2.unref?.();
+          this.thrCh = ch;
+        }
+      },
+      fle_wasm_thread_switch: fleWasmThreadSwitch,
+      fle_wasm_thread_slot_new: (idx: number): void => {
+        this.thrStarted[idx] = false;
+        this.thrResume[idx] = null;
+      },
+      fle_wasm_thread_exit: (to: number, spNew: number): never => {
+        throw { fleThreadExit: true, to, sp: spNew >>> 0 };
+      },
+
+      // ---- Idle, input ring, registry, locale, xmod, progress, surface ----
+      fle_idle_wait: fleIdleWait,
+      fle_js_input_poll: (buf: number, max: number): number => (this.opts.inputPoll ? this.opts.inputPoll(buf >>> 0, max) : 0),
+      fle_js_input_done: (buf: number, n: number): void => { this.opts.inputDone?.(buf >>> 0, n); },
+      fle_js_xmod_load: (ptr: number): number => this.opts.xmod.loadAt(ptr >>> 0),
+      fle_js_reg_put: (buf: number, len: number): void => {
+        if (!this.opts.regPut) return;
+        const p = buf >>> 0;
+        const n = len >>> 0;
+        this.opts.regPut(this.views().u8.slice(p, p + n));
+      },
+      fle_js_reg_saved: (buf: number, cap: number): number => {
+        const d = this.opts.regSaved?.() ?? null;
+        if (!d) return 0;
+        const p = buf >>> 0;
+        const c = cap >>> 0;
+        if (p !== 0 && c >= d.length) this.views().u8.set(d, p);
+        return d.length;
+      },
+      fle_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {
+        const ic = (flags & 1) !== 0;
+        const ins = (flags & 2) !== 0;
+        const opt: Intl.CollatorOptions = {
+          usage: 'sort',
+          sensitivity: ic && ins ? 'base' : ic ? 'accent' : ins ? 'case' : 'variant',
+          ignorePunctuation: (flags & 4) !== 0,
+          numeric: (flags & 8) !== 0,
+        };
+        const key = `${opt.sensitivity}|${opt.ignorePunctuation ? 1 : 0}|${opt.numeric ? 1 : 0}`;
+        let coll = this.collators.get(key);
+        if (!coll) {
+          coll = new Intl.Collator('en-US', opt);
+          this.collators.set(key, coll);
+        }
+        const { u8 } = this.views();
+        const a1 = p1 >>> 0;
+        const a2 = p2 >>> 0;
+        const l1 = n1 >>> 0;
+        const l2 = n2 >>> 0;
+        const s1 = this.decUtf16.decode(u8.slice(a1, a1 + 2 * l1));
+        const s2 = this.decUtf16.decode(u8.slice(a2, a2 + 2 * l2));
+        const cmp = coll.compare(s1, s2);
+        return cmp < 0 ? 1 : cmp > 0 ? 3 : 2;
+      },
+      fle_js_normalize: (form: number, srcPtr: number, srcLen: number, dstPtr: number, dstCap: number): number => {
+        const name = form === 1 ? 'NFC' : form === 2 ? 'NFD' : form === 5 ? 'NFKC' : form === 6 ? 'NFKD' : null;
+        if (!name) return 0;
+        const sp = srcPtr >>> 0;
+        const sl = srcLen >>> 0;
+        if (sl === 0) return 0;
+        const { u8 } = this.views();
+        let s = '';
+        for (let i = 0; i < sl; i++) {
+          const o = sp + i * 2;
+          s += String.fromCharCode((u8[o] ?? 0) | ((u8[o + 1] ?? 0) << 8));
+        }
+        const out = s.normalize(name);
+        const ol = out.length;
+        const dp = dstPtr >>> 0;
+        const dc = dstCap >>> 0;
+        if (dp !== 0 && dc > 0) {
+          if (ol > dc) return -(ol | 0);
+          for (let i = 0; i < ol; i++) {
+            const ch = out.charCodeAt(i);
+            const o = dp + i * 2;
+            u8[o] = ch & 0xff;
+            u8[o + 1] = ch >>> 8;
+          }
+        }
+        return ol | 0;
+      },
+      fle_js_progress: (entries: number): void => { this.opts.onProgress?.(entries); },
+      fle_js_surface_event: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number): void => {
+        this.opts.onSurfaceEvent?.(kind, lid >>> 0, pixels >>> 0, w >>> 0, h >>> 0, stride >>> 0);
+      },
+
+      // ---- Clipboard ----
+      fle_clip_host_write: (units: number, bytes: number): void => {
+        if (!this.opts.clipWrite) return;
+        const u = units >>> 0;
+        const b = bytes >>> 0;
+        this.opts.clipWrite(this.decUtf16.decode(this.views().u8.slice(u, u + b)));
+      },
+      fle_clip_host_read: fleClipHostRead,
+      fle_clip_host_probe: fleClipHostProbe,
+
+      // ---- File dialog ----
+      fle_filedlg_host_pick: (requestJsonPtr: number): number => {
+        const request: unknown = JSON.parse(this.readCStr(requestJsonPtr));
+        if (this.fileDlgPending) return this.writeCStringMalloc('CANCEL');
+        const id = ++this.fileDlgCount;
+        const pending: FileDlgPending = { id, result: 0, answered: false };
+        const done = (text: string): void => { pending.result = this.writeCStringMalloc(text); };
+        this.fileDlgPending = pending;
+        this.fileDlgAnswerFn = (answerId: number, rawAnswer: unknown): boolean => {
+          if (this.fileDlgPending !== pending || pending.id !== answerId || pending.answered) return false;
+          pending.answered = true;
+          const answer = rawAnswer as FileDlgAnswerShape | null;
+          void (async () => {
+            if (!answer || !answer.ok || !Array.isArray(answer.items) || answer.items.length === 0) {
+              done('CANCEL');
+              return;
+            }
+            const lines = ['OK'];
+            if (typeof answer.typeIndex === 'number' && Number.isInteger(answer.typeIndex) && answer.typeIndex >= 1) {
+              lines.push(`TYPE\t${answer.typeIndex}`);
+            }
+            const blocks: number[] = [];
+            const fail = (): void => {
+              for (const b of blocks) this.callFree(b);
+              blocks.length = 0;
+              done('CANCEL');
+            };
+            try {
+              let total = 0;
+              let read = 0;
+              for (const it of answer.items) total += it.file ? it.file.size : 0;
+              for (const it of answer.items) {
+                if (
+                  !it ||
+                  (it.role !== 'R' && it.role !== 'E' && it.role !== 'S' && it.role !== 'D') ||
+                  typeof it.path !== 'string' ||
+                  /[\t\r\n\u0000]/.test(it.path)
+                ) {
+                  fail();
+                  return;
+                }
+                if (it.role === 'S' || it.role === 'D') {
+                  lines.push(`${it.role}\t0\t0\t${it.path}`);
+                  continue;
+                }
+                const file = it.file;
+                if (!file || file.size > FILEDLG_MAX_BYTES) { fail(); return; }
+                const size = file.size;
+                const ptr = size > 0 ? this.callMalloc(size) : 0;
+                if (size > 0 && ptr === 0) { fail(); return; }
+                if (ptr) blocks.push(ptr);
+                const reader = file.stream().getReader();
+                let off = 0;
+                for (;;) {
+                  const { done: eof, value } = await reader.read();
+                  if (eof) break;
+                  if (off + value.length > size) { fail(); return; }
+                  this.views().u8.set(value, ptr + off);
+                  off += value.length;
+                  read += value.length;
+                  this.opts.fileDlgProgress?.(id, read, total);
+                }
+                if (off !== size) { fail(); return; }
+                lines.push(`${it.role}\t${ptr}\t${size}\t${it.path}`);
+              }
+              done(lines.join('\n'));
+            } catch {
+              fail();
+            }
+          })().catch(() => done('CANCEL'));
+          return true;
+        };
+        if (this.opts.fileDlg) this.opts.fileDlg(id, request);
+        else done('CANCEL');
+        return 0;
+      },
+      fle_filedlg_host_poll: fleFiledlgHostPoll,
+
+      // ---- Audio SAB transport ----
+      fle_js_init: (): number => this.audioInit(),
+      fle_js_consumed: (): number => {
+        const A = this.audState;
+        if (!A) return 0;
+        const lo = Atomics.load(A.h, 0) >>> 0;
+        if (lo < A.rdPrev) A.rdHi += 4294967296;
+        if (lo !== A.rdPrev) A.rdAt = performance.now();
+        A.rdPrev = lo;
+        return A.rdHi + lo;
+      },
+      fle_js_rd_age_ms: (): number => {
+        const A = this.audState;
+        if (!A || !A.rdAt) return 0;
+        const d = performance.now() - A.rdAt;
+        return d < 0 ? 0 : d > 2.6 ? 2.6 : d;
+      },
+      fle_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
+        const A = this.audState;
+        if (!A) return;
+        const n = nRaw >>> 0;
+        const src = new Float32Array(this.views().buf, p >>> 0, n * 2);
+        const rd = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
+        let at = first;
+        let k0 = 0;
+        if (first + n <= rd) {
+          A.skipped += n;
+          Atomics.add(A.h, 16, n);
+          return;
+        }
+        if (first < rd) {
+          const late = rd - first;
+          k0 = late;
+          at = rd;
+          A.skipped += late;
+          Atomics.add(A.h, 16, late);
+        }
+        if (at > A.wr) {
+          let g = at - A.wr;
+          A.gapFrames += g;
+          if (g > A.cap) g = A.cap;
+          const gStart = (at - g) & A.mask;
+          const gFirst = Math.min(g, A.cap - gStart);
+          A.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
+          if (gFirst < g) A.d.fill(0, 0, (g - gFirst) * 2);
+        }
+        const cnt = n - k0;
+        if (cnt > 0) {
+          const dst = (first + k0) & A.mask;
+          const c1 = Math.min(cnt, A.cap - dst);
+          A.d.set(src.subarray(k0 * 2, (k0 + c1) * 2), dst * 2);
+          if (c1 < cnt) A.d.set(src.subarray((k0 + c1) * 2, n * 2), 0);
+        }
+        A.wr = first + n;
+        Atomics.store(A.h, 1, A.wr | 0);
+        A.publishes++;
+        Atomics.add(A.h, 14, 1);
+        Atomics.add(A.h, 15, cnt);
+        const now = performance.now();
+        const rdNow = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
+        const running = rdNow > A.rdPub;
+        if (A.lastPub > 0 && running && A.runPub && now - A.lastPub > A.maxPubGap) A.maxPubGap = now - A.lastPub;
+        A.runPub = running;
+        A.rdPub = rdNow;
+        A.lastPub = now;
+      },
+      fle_js_rewrite: (p: number, nRaw: number, first: number, guardRaw: number): void => {
+        const A = this.audState;
+        if (!A) return;
+        const n = nRaw >>> 0;
+        const guard = guardRaw >>> 0;
+        const rd = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
+        const from = first > rd + guard ? first : rd + guard;
+        const end = first + n < A.wr ? first + n : A.wr;
+        if (end <= from) return;
+        const src = new Float32Array(this.views().buf, p >>> 0, n * 2);
+        const cnt = end - from;
+        const sOff = (from - first) * 2;
+        const dst = from & A.mask;
+        const c1 = Math.min(cnt, A.cap - dst);
+        A.d.set(src.subarray(sOff, sOff + c1 * 2), dst * 2);
+        if (c1 < cnt) A.d.set(src.subarray(sOff + c1 * 2, sOff + cnt * 2), 0);
+      },
+      fle_js_state: (state: number, rate: number): void => {
+        const A = this.audState;
+        if (!A) return;
+        Atomics.store(A.h, 3, rate >>> 0);
+        Atomics.store(A.h, 2, state >>> 0);
+      },
+      fle_js_now: (): number => performance.now(),
+      fle_js_unlock: (first: number, n: number): void => {
+        const A = this.audState;
+        if (!A) return;
+        if (A.unlocks.length < 4000) A.unlocks.push({ first, n: n >>> 0, t: performance.timeOrigin + performance.now() });
+      },
+      fle_js_pulse: (
+        real: number,
+        virt: number,
+        consumed: number,
+        written: number,
+        nthr: number,
+        tot: number,
+        mx: number,
+        cnt: number,
+        mixer: number,
+        ucN: number,
+        ucSum: number,
+        ucMax: number,
+        ucOver78: number,
+      ): void => {
+        const A = this.audState;
+        if (!A) return;
+        const count = Math.min(nthr >>> 0, 32);
+        const { buf } = this.views();
+        const fTot = new Float64Array(buf, tot >>> 0, count);
+        const fMx = new Float64Array(buf, mx >>> 0, count);
+        const fCnt = new Float64Array(buf, cnt >>> 0, count);
+        const t: [number, number, number][] = [];
+        for (let i = 0; i < count; i++) t.push([fTot[i] ?? 0, fMx[i] ?? 0, fCnt[i] ?? 0]);
+        const scope = globalThis as unknown as AudioGlobalScope;
+        scope.postMessage?.({
+          type: 'audio-pulse',
+          real,
+          epoch: performance.timeOrigin + real,
+          virt,
+          consumed,
+          written,
+          threads: t,
+          mixer,
+          unlockCompute: { n: ucN, sumMs: ucSum, maxMs: ucMax, over78: ucOver78 },
+        });
+      },
+      fle_js_wait: fleJsWait,
+      __asyncjs__fle_js_wait: fleJsWait,
+
+      // ---- Minimal libc / Emscripten runtime shims ----
+      exit: (code: number): never => this.triggerExit(code),
+      _abort_js: (): never => { throw new Error('wasm abort'); },
+      abort: (): never => { throw new Error('wasm abort'); },
+      __assert_fail: (cond: number, file: number, line: number, func: number): never => {
+        throw new Error(`Assertion failed: ${this.readCStr(cond)}, at: ${this.readCStr(file)}:${line} (${this.readCStr(func)})`);
+      },
+      emscripten_get_now: (): number => performance.now(),
+      emscripten_date_now: (): number => Date.now(),
+      emscripten_get_heap_max: (): number => Math.min(this.maxPages * WASM_PAGE_BYTES, 4294901760),
+      emscripten_resize_heap: (requestedSize: number): number => {
+        const mem = this.memory;
+        if (!mem) return 0;
+        const want = requestedSize >>> 0;
+        const maxBytes = this.maxPages * WASM_PAGE_BYTES;
+        if (want > maxBytes) return 0;
+        const oldBytes = mem.buffer.byteLength;
+        if (want <= oldBytes) return 1;
+        const growStep = Math.min(oldBytes, 128 * 1024 * 1024);
+        const target = Math.min(maxBytes, Math.ceil(Math.max(want, oldBytes + growStep) / WASM_PAGE_BYTES) * WASM_PAGE_BYTES);
+        const deltaPages = Math.ceil((target - oldBytes) / WASM_PAGE_BYTES);
+        try {
+          mem.grow(deltaPages);
+          return 1;
+        } catch {
+          return 0;
+        }
+      },
+      emscripten_notify_memory_growth: (_idx: number): void => { /* views refresh lazily in views() */ },
+      _emscripten_throw_longjmp: (): never => { throw new Error('wasm longjmp: unexpected JS unwind'); },
+      emscripten_exit_with_live_runtime: (): never => this.triggerExit(0),
+      emscripten_num_logical_cores: (): number => (typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4),
+      emscripten_check_blocking_allowed: (): void => { /* dedicated Worker allows Atomics.wait */ },
+      _emscripten_init_main_thread_js: (tb: number): void => {
+        const ex = this.exports();
+        const initThread = ex._emscripten_thread_init as ((tb: number, isMain: number, isRt: number, canBlock: number, stackSize: number, prof: number) => void) | undefined;
+        if (typeof initThread === 'function') initThread(tb >>> 0, 0, 1, 1, DEFAULT_STACK_SIZE, 0);
+        const initTls = ex._emscripten_tls_init as (() => void) | undefined;
+        if (typeof initTls === 'function') initTls();
+        this.tlsInitialized = true;
+      },
+      _emscripten_thread_set_strongref: (_thread: number, _isStrong: number): void => { /* no-op */ },
+      _emscripten_thread_mailbox_await: (_pthreadPtr: number): void => { /* no-op */ },
+      _emscripten_receive_on_main_thread_js: (): number => 0,
+      _emscripten_notify_mailbox_postmessage: (_target: number, _curr: number): void => { /* no-op */ },
+      __pthread_create_js: (): number => ENOSYS,
+      _emscripten_thread_cleanup: (_thread: number): void => { /* no-op */ },
+      __syscall_fcntl64: (): number => 0,
+      __syscall_ioctl: (fd: number, op: number): number => ((fd === 1 || fd === 2) && (op >>> 0) === TIOCGWINSZ ? 0 : -ENOTTY),
+      __syscall_fstat64: (fd: number, buf: number): number => {
+        if (fd < 0 || fd > 2) return -EBADF;
+        const { dv } = this.views();
+        const p = buf >>> 0;
+        for (let i = 0; i < 96; i += 4) dv.setUint32(p + i, 0, true);
+        dv.setUint32(p + 4, 0o020620, true); // S_IFCHR | 0620
+        dv.setUint32(p + 8, 1, true);
+        dv.setInt32(p + 32, 4096, true);
+        return 0;
+      },
+    };
+
+    const wasi: Record<string, unknown> = {
+      proc_exit: (code: number): never => this.triggerExit(code),
+      clock_time_get: (id: number, _precision: bigint, ptime: number): number => {
+        const ns = id === 0
+          ? BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6))
+          : BigInt(Math.round(performance.now() * 1e6));
+        this.views().dv.setBigUint64(ptime >>> 0, ns, true);
+        return 0;
+      },
+      fd_write: (fd: number, iov: number, iovcnt: number, pnum: number): number => {
+        if (fd !== 1 && fd !== 2) return EBADF;
+        const { u8, dv } = this.views();
+        const base = iov >>> 0;
+        const dec = fd === 1 ? this.decOut : this.decErr;
+        let written = 0;
+        let chunk = '';
+        for (let i = 0; i < iovcnt; i++) {
+          const p = dv.getUint32(base + i * 8, true);
+          const l = dv.getUint32(base + i * 8 + 4, true);
+          if (l > 0) {
+            chunk += dec.decode(u8.slice(p, p + l), { stream: true });
+            written += l;
+          }
+        }
+        if (fd === 1) {
+          this.stdoutBuf += chunk;
+          for (let nl = this.stdoutBuf.indexOf('\n'); nl >= 0; nl = this.stdoutBuf.indexOf('\n')) {
+            const line = this.stdoutBuf.slice(0, nl);
+            this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+            this.opts.stdout(line);
+          }
+        } else {
+          this.stderrBuf += chunk;
+          for (let nl = this.stderrBuf.indexOf('\n'); nl >= 0; nl = this.stderrBuf.indexOf('\n')) {
+            const line = this.stderrBuf.slice(0, nl);
+            this.stderrBuf = this.stderrBuf.slice(nl + 1);
+            this.opts.stderr(line);
+          }
+        }
+        dv.setUint32(pnum >>> 0, written, true);
+        return 0;
+      },
+      fd_read: (): number => EBADF,
+      fd_pread: (): number => EBADF,
+      fd_seek: (): number => ESPIPE,
+      fd_close: (fd: number): number => (fd >= 0 && fd < 3 ? 0 : EBADF),
+      environ_sizes_get: (pcount: number, pbufSize: number): number => {
+        const list = envEntries();
+        const bytes = list.reduce((acc, b) => acc + b.length, 0);
+        const { dv } = this.views();
+        dv.setUint32(pcount >>> 0, list.length, true);
+        dv.setUint32(pbufSize >>> 0, bytes, true);
+        return 0;
+      },
+      environ_get: (penviron: number, pbuf: number): number => {
+        const list = envEntries();
+        const { u8, dv } = this.views();
+        const pp = penviron >>> 0;
+        let b = pbuf >>> 0;
+        for (let i = 0; i < list.length; i++) {
+          const bytes = list[i]!;
+          dv.setUint32(pp + i * 4, b, true);
+          u8.set(bytes, b);
+          b += bytes.length;
+        }
+        return 0;
+      },
+      args_sizes_get: (pcount: number, pbufSize: number): number => {
+        const list = argEntries();
+        const bytes = list.reduce((acc, b) => acc + b.length, 0);
+        const { dv } = this.views();
+        dv.setUint32(pcount >>> 0, list.length, true);
+        dv.setUint32(pbufSize >>> 0, bytes, true);
+        return 0;
+      },
+      args_get: (pargv: number, pbuf: number): number => {
+        const list = argEntries();
+        const { u8, dv } = this.views();
+        const pp = pargv >>> 0;
+        let b = pbuf >>> 0;
+        for (let i = 0; i < list.length; i++) {
+          const bytes = list[i]!;
+          dv.setUint32(pp + i * 4, b, true);
+          u8.set(bytes, b);
+          b += bytes.length;
+        }
+        return 0;
+      },
+    };
+
+    return {
+      env: env as WebAssembly.ModuleImports,
+      wasi_snapshot_preview1: wasi as WebAssembly.ModuleImports,
+    };
+  }
+}

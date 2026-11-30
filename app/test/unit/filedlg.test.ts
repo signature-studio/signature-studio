@@ -188,15 +188,15 @@ describe('the protocol between the page and the Worker', () => {
       expect(logs.some((l) => /file dialog 2/.test(l))).toBe(true);
     } finally { g.Worker = saved; }
   });
-  it('FruityEngine: the hooks exist only when the host has a file dialog; pollSaved is null for an engine without the export', async () => {
+  it('FruityEngine: file dialog host hook is optional; pollSaved is null for an engine without the export', async () => {
     const mk = (withDlg: boolean) => {
-      const host = { mark: () => undefined, stdout: () => undefined, stderr: () => undefined, log: () => undefined, surfaceEvent: () => undefined, idle: () => undefined, ...(withDlg ? { fileDlg: () => undefined } : {}) };
-      const m = { schema: 1, bundle: { name: 'f', version: '1' }, engine: { kind: 'emscripten-fruity-v1', wasm: { url: '/e', size: 1, sha256: 'a'.repeat(64), compression: 'identity' }, args: [], env: {}, options: { glue: { url: '/g', size: 1, sha256: 'a'.repeat(64), compression: 'identity' }, root: '/data', hostFilesAbi: 'emscripten-6.0.12' } }, seedPack: null, dllPack: null };
-      return WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])).then((module) => FruityEngine.create(m as never, { module, glue: new Uint8Array(0), seed: hostPackFromBytes(buildPack([])), dll: hostPackFromBytes(buildPack([])) }, host, async () => (async () => ({}))));
+      const host = { mark: () => undefined, stdout: () => undefined, stderr: () => undefined, log: () => undefined, idle: () => undefined, ...(withDlg ? { fileDlg: () => undefined } : {}) };
+      const m = { schema: 1, bundle: { name: 'f', version: '1' }, engine: { kind: 'emscripten-fruity-v1', wasm: { url: '/e', size: 1, sha256: 'a'.repeat(64), compression: 'identity' }, args: [], env: {}, options: { root: '/data', hostFilesAbi: 'crucible-wasm-v1' } }, seedPack: null, dllPack: null };
+      return WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])).then((module) => FruityEngine.create(m as never, { module, seed: hostPackFromBytes(buildPack([])), dll: hostPackFromBytes(buildPack([])) }, host));
     };
     const a = await mk(true), b = await mk(false);
-    expect(typeof a.opts.fleFileDlg).toBe('function');
-    expect(b.opts.fleFileDlg).toBeUndefined();
+    expect(typeof (a.runtime.imports.env as Record<string, unknown>).fle_filedlg_host_pick).toBe('function');
+    expect(typeof (b.runtime.imports.env as Record<string, unknown>).fle_filedlg_host_pick).toBe('function');
     expect(a.pollSaved()).toBeNull();
     expect(a.answerFileDlg(1, { ok: false })).toBe(false);
   });

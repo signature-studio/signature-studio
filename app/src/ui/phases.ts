@@ -55,7 +55,7 @@ export function stageRows(tl: Timeline, ctx: StageContext): StageRow[] {
     const upto = end ?? ctx.now;
     const run = upto - eStart;
     const hint = ctx.hintFirstPixelS !== undefined && first === null ? ` · the bundle expects the first pixel about ${ctx.hintFirstPixelS.toFixed(0)} s after the engine starts` : '';
-    engineDetail = `${end !== null ? 'ran' : 'running'} ${s(run)}${mainStart !== null ? ` (main() began at ${s(mainStart)})` : ' (glue, wasm instantiation, files)'}${hint}`;
+    engineDetail = `${end !== null ? 'ran' : 'running'} ${s(run)}${mainStart !== null ? ` (main() began at ${s(mainStart)})` : ' (wasm instantiation, files)'}${hint}`;
   }
   const engine = row('engine', 'Engine running', eStart, end, engineDetail, true);
   const firstPixel = row('first-pixel', 'First pixel', eStart, first, first !== null ? `at ${s(first)}${eStart !== null ? ` (${s(first - eStart)} after the engine started)` : ''}` : '', eStart !== null && end === null);

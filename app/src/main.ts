@@ -4,7 +4,7 @@ import { attachDesktopInput } from './input/pointer.ts';
 import { suppressContextMenu } from './input/context-menu.ts';
 import { describeRaw, IN, type RawInput } from './input/events.ts';
 import { TaskbarRestore } from './ui/taskbar.ts';
-import { fetchAsset, fetchManifest, hashModeOfThisBrowser, loadPack, loadWasm, LoadError, type LoadedPack, type Progress } from './bundle/loader.ts';
+import { fetchManifest, hashModeOfThisBrowser, loadPack, loadWasm, LoadError, type LoadedPack, type Progress } from './bundle/loader.ts';
 import { sha256Hex } from './bundle/sha256.ts';
 import type { FruityOptions, Manifest } from './bundle/manifest.ts';
 import { EngineClient, type ExitInfo } from './engine/client.ts';
@@ -171,8 +171,8 @@ const addLog = (level: string, text: string): void => {
   logEl.scrollTop = logEl.scrollHeight;
 };
 const timeline = new Timeline();
-// Issue #1520: the start's downloads, in the modal that is in the page from the first paint and is removed just before the engine starts
-const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack', 'engine glue'];
+// Issue #1520 / Crucible M2: zero-Emscripten start-up downloads (no engine-glue.js), in the modal removed just before the engine starts
+const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack'];
 const loading = new LoadingModal($('loading-modal'), new ProgressView($('progress'), START_ASSETS));
 const engineLog = new EngineLogView($('engine-log'), $('log-count'));
 let hintFirstPixelS: number | undefined;
@@ -944,7 +944,7 @@ async function boot(): Promise<void> {
     const recorder = new AssetsRecorder(store ? 'on' : 'none', hashModeOfThisBrowser());
     const base = location.href;
     assetsRecorder = recorder;
-    const refs: [string, AssetRef][] = [['engine wasm', manifest.engine.wasm], ['seed pack', manifest.seedPack], ['DLL pack', manifest.dllPack], ['engine glue', fopts.glue]];
+    const refs: [string, AssetRef][] = [['engine wasm', manifest.engine.wasm], ['seed pack', manifest.seedPack], ['DLL pack', manifest.dllPack]];
     // Issue #1314: the lazy files are not part of the start-up downloads above; their shared buffers exist before the Worker does (the engine reads them through its host files)
     const lazyRefs = manifest.lazy ?? [];
     const lazyShared = lazyRefs.map((r) => makeLazyFileShared(r.name, r.path, r.size));
@@ -953,11 +953,10 @@ async function boot(): Promise<void> {
     for (const r of lazyRefs) recorder.expect(r.path, r, base);
     const keep: AssetRef[] = [...refs.map(([, r]) => r), ...lazyRefs];
     const opts = { onProgress, store, onTrace: recorder.trace };
-    const [module, seed, dll, glue]: [WebAssembly.Module, LoadedPack, LoadedPack, Uint8Array] = await Promise.all([
+    const [module, seed, dll]: [WebAssembly.Module, LoadedPack, LoadedPack] = await Promise.all([
       loadWasm(manifest.engine.wasm, 'engine wasm', opts).then((m) => { stamp('compile_done'); return m; }),
       loadPack(manifest.seedPack, 'seed pack', opts),
       loadPack(manifest.dllPack, 'DLL pack', opts),
-      fetchAsset(fopts.glue, 'engine glue', opts),
     ]);
     stamp('download_done');
     applyHzParam(manifest, await hzMeasuring);
@@ -965,7 +964,7 @@ async function boot(): Promise<void> {
     setState('loaded', 'starting engine');
     loading.close();   // start workers immediately without an artificial 2-rAF modal stall
     stamp('modal_removed');
-    await client.init(manifest, { module, seed: seed.bytes, glue, dll: dll.bytes, lazy: lazyShared });
+    await client.init(manifest, { module, seed: seed.bytes, dll: dll.bytes, lazy: lazyShared });
     stamp('worker_ready');
     setState('running', 'engine starting');
     stamp('engine_start');
