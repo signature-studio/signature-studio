@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fe-pe", "crates/fe-decode", "crates/fe-lift", "crates/fe-wasmgen", "crates/fe-build"]
+members = ["crates/fe-pe", "crates/fe-decode", "crates/fe-lift", "crates/fe-wasmgen", "crates/fe-build", "crates/fe-rt-rust"]
 resolver = "2"
 
 [workspace.package]

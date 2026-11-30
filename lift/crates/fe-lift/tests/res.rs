@@ -235,13 +235,28 @@ fn run_with(name: &str, image: &PathBuf, body: &str) -> Out {
          if (image_load(argv[1], &img, err, sizeof err) != 0) {{ fprintf(stderr, \"load: %s\\n\", err); return 3; }}\n{body}\n    return 0;\n}}\n"
     );
     std::fs::write(&c, src).unwrap();
+    let rust_lib = {
+        static LIB: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        LIB.get_or_init(|| {
+            let lift = manifest().join("../..");
+            let status = Command::new("cargo")
+                .args(["rustc", "--release", "--offline", "--manifest-path"])
+                .arg(lift.join("Cargo.toml"))
+                .args(["-p", "fe-rt-rust", "--lib", "--", "-C", "panic=abort", "-C", "codegen-units=1"])
+                .status()
+                .expect("cargo rustc fe-rt-rust");
+            assert!(status.success(), "building native libfe_rt_rust.a failed");
+            lift.join("target/release/libfe_rt_rust.a")
+        })
+        .clone()
+    };
     let mut cmd = Command::new("clang");
     cmd.args(["-O0", "-std=gnu11", "-w", "-fno-builtin", "-fPIE", "-I"]).arg(&rd).arg("-I").arg(&rt).arg("-I").arg(&harness);
-    for f in ["fle_env.c", "fle_imports.c", "fle_glob.c", "fle_modules.c", "fle_string.c"] {
+    for f in ["fle_env.c", "fle_imports.c", "fle_glob.c", "fle_modules.c", "fle_string.c", "fle_rust_bridge.c"] {
         cmd.arg(rt.join(f));
     }
-    cmd.arg(rd.join("fle_res.c")).arg(harness.join("image.c"));
-    let cc = cmd.arg("-o").arg(&exe).arg(&c).env("TMPDIR", dir.join("tmp")).output().expect("clang not found");
+    cmd.arg(harness.join("image.c")).arg(&c).arg(&rust_lib).args(["-lpthread", "-o"]).arg(&exe);
+    let cc = cmd.env("TMPDIR", dir.join("tmp")).output().expect("clang not found");
     assert!(cc.status.success(), "clang failed for {name}: {}", String::from_utf8_lossy(&cc.stderr));
     let r = Command::new(&exe).arg(image).env("TMPDIR", dir.join("tmp")).output().expect("run failed");
     use std::os::unix::process::ExitStatusExt;

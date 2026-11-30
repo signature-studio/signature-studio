@@ -29,6 +29,24 @@ const PLUGINS_DIR: &str = "lift/out-app/plugins/";
 /// the lock are not taken here. tools/external-inputs/check.mjs and the external steps of agent.yml read the same file. A new plugin is added there together with its build in plugin_steps.
 const EXTERNAL_INSTALLERS: &str = include_str!("../../../../ci/external-installers.txt");
 const INSTALLER: &str = "s3://fl-web-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
+const RUST_RT_LIB: &str = "lift/target/wasm32-unknown-unknown/release/libfe_rt_rust.a";
+const RUST_RT_FORCE_SYMS: [&str; 15] = [
+    "fle_reg_restore_saved",
+    "fle_kept_file_put",
+    "fle_kept_file_del",
+    "fle_kept_dir_make",
+    "fle_cursor_picture",
+    "fle_cursor_load_named",
+    "fle_icon_group_pick",
+    "fle_res_version_block",
+    "fle_res_version_block_of",
+    "fle_res_cursor_group_ok",
+    "fle_res_cursor_group_ok_at",
+    "fle_imp_LockResource",
+    "fle_rt_path_parse",
+    "fle_rt_wild_match",
+    "fle_rt_is_windows_device",
+];
 const ENGINE_DIRS: [&str; 10] = ["obj/rt", "obj/h", "obj/fle", "obj/mod", "obj/b2d", "web", "hyb", "seed", "dll", "bundle"];
 
 enum Step {
@@ -187,6 +205,30 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
         b2d_swap,
         format!("{OUT_APP_DIR}/obj/b2d/b2d_swap.o"),
     ));
+    compile.push(Step::Run(vec![
+        "cargo".into(),
+        "rustc".into(),
+        "--release".into(),
+        "--locked".into(),
+        "--target".into(),
+        "wasm32-unknown-unknown".into(),
+        "--manifest-path".into(),
+        "lift/Cargo.toml".into(),
+        "-p".into(),
+        "fe-rt-rust".into(),
+        "--lib".into(),
+        "--".into(),
+        "-C".into(),
+        "target-feature=+atomics,+bulk-memory,+mutable-globals".into(),
+        "-C".into(),
+        "opt-level=s".into(),
+        "-C".into(),
+        "panic=abort".into(),
+        "-C".into(),
+        "codegen-units=1".into(),
+        "-C".into(),
+        "strip=debuginfo".into(),
+    ]));
     let fle_count = gen_objs.iter().filter(|o| o.contains("/obj/fle/")).count();
     let mod_count = gen_objs.len() - fle_count;
     let name = format!(
@@ -386,8 +428,14 @@ fn link_wasm(argv: &[String], exports_rsp: &str, extra_objs_file: &str) -> Resul
     fs::write(&ld_exports_path, ld_exports).map_err(|e| format!("{ld_exports_path}: {e}"))?;
 
     let mut all = argv.to_vec();
+    all.push("--no-check-features".into());
     all.push(format!("@{ld_exports_path}"));
     all.extend(words(extra_objs_file)?);
+    for sym in RUST_RT_FORCE_SYMS {
+        all.push("-u".into());
+        all.push(sym.into());
+    }
+    all.push(RUST_RT_LIB.into());
     all.push(crtbegin.display().to_string());
     all.push(format!("-L{}", lib_dir.display()));
     all.extend(["-lstubs", "-lc-mt", "-ldlmalloc-mt", "-lemcc-legacysjlj-mt", "-lclang_rt.builtins-mt"].into_iter().map(String::from));

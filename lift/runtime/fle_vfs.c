@@ -494,15 +494,20 @@ typedef struct {
     int bad;         /* #1382: a colon in a directory component (not the drive, not a stream of the last component): the name is not valid (ERROR_INVALID_NAME) */
 } vpath;
 
-static int is_sep(uint16_t c) { return c == '\\' || c == '/'; }
+typedef struct {
+    const uint16_t *ptr;
+    size_t len;
+} fle_rt_wslice;
 
-static void vp_push(const char *api, vpath *v, const uint16_t *p, size_t l)
-{
-    if (v->n >= MAXC) fle_stop(api, "path has too many components");
-    v->p[v->n] = p;
-    v->l[v->n] = l;
-    v->n++;
-}
+extern int32_t fle_rt_path_parse(
+    const uint16_t *s, size_t len, int32_t wild,
+    const fle_rt_wslice *cwd, size_t cwd_n,
+    fle_rt_wslice *out, size_t out_cap, size_t *out_n,
+    int32_t *out_trail, int32_t *out_wild);
+extern int32_t fle_rt_wild_match(const uint16_t *pat, size_t plen, const uint16_t *name, size_t nlen);
+extern int32_t fle_rt_is_windows_device(const uint16_t *c, size_t cl);
+
+static int is_sep(uint16_t c) { return c == '\\' || c == '/'; }
 
 static void vp_free(vpath *v)
 {
@@ -525,56 +530,7 @@ static void note_listing(const vpath *v, size_t count)
 
 static int is_device(const uint16_t *c, size_t cl)
 {
-    char b[5];
-    size_t n = 0, i;
-    while (n < cl && c[n] != '.') n++;
-    while (n > 0 && c[n - 1] == ' ') n--;
-    if (n != 3 && n != 4) return 0;
-    for (i = 0; i < n; i++) {
-        uint16_t f = fle_w_fold(c[i]);
-        if (i == 3 && (c[i] == 0xB9 || c[i] == 0xB2 || c[i] == 0xB3)) {
-            b[i] = '1';
-        } else if (f > 0x7f) {
-            return 0;
-        } else {
-            b[i] = (char)(f >= 'a' && f <= 'z' ? f - 32 : f);
-        }
-    }
-    b[n] = 0;
-    if (n == 3) return !strcmp(b, "CON") || !strcmp(b, "PRN") || !strcmp(b, "AUX") || !strcmp(b, "NUL");
-    return (!strncmp(b, "COM", 3) || !strncmp(b, "LPT", 3)) && b[3] >= '1' && b[3] <= '9';
-}
-
-/* Naming rules from MSDN (Naming Files, Paths, and Namespaces). Invalid names (colons, reserved characters,
- * wildcards where not allowed, trailing space/dot, device names, non-C drives) set v->bad so callers answer
- * ERROR_INVALID_NAME (123) instead of aborting. */
-static void check_component(const char *api, vpath *v, const uint16_t *c, size_t cl, int wild_ok, int last)
-{
-    size_t k;
-    (void)api;
-    (void)last;
-    if (cl > MAX_COMPONENT) {
-        v->bad = 1;
-        return;
-    }
-    for (k = 0; k < cl; k++) {
-        uint16_t ch = c[k];
-        if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':') {
-            v->bad = 1;
-            return;
-        }
-        if (ch == '*' || ch == '?') {
-            if (!wild_ok) {
-                v->bad = 1;
-                return;
-            }
-            v->wild = 1;
-        }
-    }
-    if (c[cl - 1] == ' ' || c[cl - 1] == '.' || is_device(c, cl)) {
-        v->bad = 1;
-        return;
-    }
+    return fle_rt_is_windows_device(c, cl) != 0;
 }
 
 static void invalid_name(const char *api, vpath *v)
@@ -587,7 +543,11 @@ static void invalid_name(const char *api, vpath *v)
  * invalid; 1: it may be in the last component only (FindFirstFileW/ExW, a pattern); 2: in any component (GetFullPathNameW). Returns v->bad. */
 static int parse_units(const char *api, uint16_t *s, size_t len, int wild, vpath *v)
 {
-    size_t i;
+    const fle_node *chain[MAXC];
+    fle_rt_wslice cwd_slices[MAXC], out_slices[MAXC];
+    size_t depth = 0, out_n = 0, k;
+    int32_t trail = 0, has_wild = 0, rc;
+    const fle_node *n;
 
     v->n = 0;
     v->trail = 0;
@@ -595,60 +555,25 @@ static int parse_units(const char *api, uint16_t *s, size_t len, int wild, vpath
     v->bad = 0;
     v->own = s;
     v->olen = len;
-    if (len == 0) {
+    for (n = cwd_node; n->parent && depth < MAXC; n = n->parent) chain[depth++] = n;
+    for (k = 0; k < depth; k++) {
+        cwd_slices[k].ptr = chain[depth - 1 - k]->name;
+        cwd_slices[k].len = chain[depth - 1 - k]->nlen;
+    }
+    rc = fle_rt_path_parse(s, len, (int32_t)wild, cwd_slices, depth, out_slices, MAXC, &out_n, &trail, &has_wild);
+    if (rc < 0) fle_stop(api, "path has too many components");
+    if (rc != 0) {
         v->bad = 1;
         return 1;
     }
-    i = 0;
-    if (len >= 4 && is_sep(s[0]) && is_sep(s[1]) && (s[2] == '?' || s[2] == '.') && is_sep(s[3])) {
-        if (len >= 6 && s[2] == '?' && s[5] == ':') {
-            i = 4;
-        } else {
-            v->bad = 1;
-            return 1;
-        }
+    for (k = 0; k < out_n; k++) {
+        v->p[k] = out_slices[k].ptr;
+        v->l[k] = out_slices[k].len;
     }
-    if (len - i >= 2 && s[i + 1] == ':') {
-        if (fle_w_fold(s[i]) != 'c') {
-            v->bad = 1;
-            return 1;
-        }
-        i += 2;
-        if (i >= len || !is_sep(s[i])) {
-            v->bad = 1;
-            return 1;
-        }
-    } else if (i == 0 && is_sep(s[0])) {
-        if (len >= 2 && is_sep(s[1])) {
-            v->bad = 1;
-            return 1;
-        }
-    } else if (i == 0) {
-        const fle_node *chain[MAXC];
-        size_t depth = 0, k;
-        const fle_node *n;
-        for (n = cwd_node; n->parent; n = n->parent) chain[depth++] = n;
-        for (k = depth; k-- > 0;) vp_push(api, v, chain[k]->name, chain[k]->nlen);
-    }
-    v->trail = is_sep(s[len - 1]);
-    while (i < len) {
-        size_t j = i, cl;
-        while (j < len && !is_sep(s[j])) j++;
-        cl = j - i;
-        if (cl > 0) {
-            const uint16_t *c = s + i;
-            if (cl == 1 && c[0] == '.') {
-                /* current directory */
-            } else if (cl == 2 && c[0] == '.' && c[1] == '.') {
-                if (v->n > 0) v->n--;
-            } else {
-                check_component(api, v, c, cl, wild == 2 || (wild == 1 && j == len), j == len);
-                vp_push(api, v, c, cl);
-            }
-        }
-        i = j + 1;
-    }
-    return v->bad;
+    v->n = out_n;
+    v->trail = trail != 0;
+    v->wild = has_wild != 0;
+    return 0;
 }
 
 static int parse_path(const char *api, uint64_t guest, int wild, vpath *v)
@@ -1295,26 +1220,7 @@ static void fill_find_data(uint64_t dst, const find_item *it)
 
 static int glob(const uint16_t *p, size_t pl, const uint16_t *s, size_t sl)
 {
-    while (pl) {
-        if (*p == '*') {
-            size_t k;
-            while (pl && *p == '*') {
-                p++;
-                pl--;
-            }
-            if (!pl) return 1;
-            for (k = 0; k <= sl; k++)
-                if (glob(p, pl, s + k, sl - k)) return 1;
-            return 0;
-        }
-        if (!sl) return 0;
-        if (*p != '?' && fle_w_fold(*p) != fle_w_fold(*s)) return 0;
-        p++;
-        pl--;
-        s++;
-        sl--;
-    }
-    return sl == 0;
+    return fle_rt_wild_match(p, pl, s, sl) != 0;
 }
 
 static void item_push(find_item **items, size_t *n, size_t *cap, const fle_node *node, const uint16_t *name, size_t nl)

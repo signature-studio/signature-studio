@@ -84,7 +84,7 @@ fn issued_handles_are_in_their_region_distinct_and_multiples_of_four() {
 
 #[test]
 fn runtime_never_uses_host_file_environment_or_registry_apis() {
-    for f in ["fle_vfs.c", "fle_reg.c", "fle_env.c"] {
+    for f in ["fle_vfs.c", "fle_rust_bridge.c", "fle_env.c", "../crates/fe-rt-rust/src/reg.rs", "../crates/fe-rt-rust/src/res.rs", "../crates/fe-rt-rust/src/path.rs"] {
         let t = std::fs::read_to_string(runtime_dir().join(f)).unwrap();
         for bad in [
             "fopen", "getenv", "opendir", "readdir", "char **environ", "<unistd.h>", "<fcntl.h>", "<dirent.h>", "<sys/stat.h>",

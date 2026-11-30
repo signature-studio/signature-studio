@@ -28,6 +28,10 @@ name = "fe-pe"
 version = "0.1.0"
 
 [[package]]
+name = "fe-rt-rust"
+version = "0.1.0"
+
+[[package]]
 name = "fe-wasmgen"
 version = "0.1.0"
 dependencies = [
