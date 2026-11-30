@@ -40,7 +40,12 @@ export interface DriverHost {
   /** runs `fn` in a LATER task of the event loop without the nested-timer clamp (the Worker: a MessageChannel). Absent: setTimer(fn, 0) */
   yieldTurn?(fn: () => void): void;
 }
-export interface Injected { seq: number; tPage: number; tInject: number; ev: RawInput }
+export interface Injected {
+  seq: number;
+  tPage: number;
+  tInject: number;
+  ev: RawInput;
+}
 export interface DriverHooks {
   /** the events handed to the engine at one idle (before it is resumed) */
   injected?(list: Injected[]): void;
@@ -53,15 +58,46 @@ export interface DriverHooks {
   lagCut?(ticks: number): void;
 }
 export interface DriverStats {
-  injected: number; rejected: number; dropped: number; droppedBeforeIdle: number; merged: number; overflow: number; idleCount: number;
+  injected: number;
+  rejected: number;
+  dropped: number;
+  droppedBeforeIdle: number;
+  merged: number;
+  overflow: number;
+  idleCount: number;
   /** deadlines delivered (any way) */
-  deadlineWakes: number; clockMovedTicks: number;
+  deadlineWakes: number;
+  clockMovedTicks: number;
   /** deadlines delivered in the same turn as the idle, after a bounce of the event loop, and after a timer */
-  chained: number; bounces: number; timerWakes: number;
+  chained: number;
+  bounces: number;
+  timerWakes: number;
   /** times the lag was cut at maxLagMs (and the virtual ms cut in ticks), times a lead was cut, the largest lag seen at an idle (ticks) */
-  lagCuts: number; lagCutTicks: number; leadCuts: number; maxLagTicks: number; maxLeadTicks: number;
+  lagCuts: number;
+  lagCutTicks: number;
+  leadCuts: number;
+  maxLagTicks: number;
+  maxLeadTicks: number;
 }
-export const newDriverStats = (): DriverStats => ({ injected: 0, rejected: 0, dropped: 0, droppedBeforeIdle: 0, merged: 0, overflow: 0, idleCount: 0, deadlineWakes: 0, clockMovedTicks: 0, chained: 0, bounces: 0, timerWakes: 0, lagCuts: 0, lagCutTicks: 0, leadCuts: 0, maxLagTicks: 0, maxLeadTicks: 0 });
+export const newDriverStats = (): DriverStats => ({
+  injected: 0,
+  rejected: 0,
+  dropped: 0,
+  droppedBeforeIdle: 0,
+  merged: 0,
+  overflow: 0,
+  idleCount: 0,
+  deadlineWakes: 0,
+  clockMovedTicks: 0,
+  chained: 0,
+  bounces: 0,
+  timerWakes: 0,
+  lagCuts: 0,
+  lagCutTicks: 0,
+  leadCuts: 0,
+  maxLagTicks: 0,
+  maxLeadTicks: 0,
+});
 export interface DriverOptions {
   /** virtual ms per wall ms while the engine is idle (default 1) */
   rate?: number;
@@ -108,11 +144,19 @@ export class IdleDriver {
     this.turnBudgetMs = opts.turnBudgetMs ?? 4;
   }
 
-  get ready(): boolean { return this.started; }
-  get isIdle(): boolean { return this.idle !== null; }
-  get queued(): number { return this.queue.length; }
+  get ready(): boolean {
+    return this.started;
+  }
+  get isIdle(): boolean {
+    return this.idle !== null;
+  }
+  get queued(): number {
+    return this.queue.length;
+  }
   /** input events the engine has been given and has not yet finished with (decision 0182: the idle that ends them is the one at which the window list must be read) */
-  get awaitingCount(): number { return this.awaiting.length; }
+  get awaitingCount(): number {
+    return this.awaiting.length;
+  }
 
   /** a raw event from the page */
   submit(ev: RawInput, seq: number, tPage: number): 'dropped' | 'applied' | 'queued' {
@@ -122,7 +166,11 @@ export class IdleDriver {
       this.hooks.dropped?.(seq, 'the engine has not reached its first idle: input is dropped');
       return 'dropped';
     }
-    if (this.idle) { this.turnStart = this.host.now(); this.apply([{ ev, seq, tPage }]); return 'applied'; }
+    if (this.idle) {
+      this.turnStart = this.host.now();
+      this.apply([{ ev, seq, tPage }]);
+      return 'applied';
+    }
     const last = this.queue[this.queue.length - 1];
     if (last && ev.k === 'mouse' && ev.kind === IN.MOVE && last.ev.k === 'mouse' && last.ev.kind === IN.MOVE) {
       this.hooks.dropped?.(last.seq, 'merged into a later move');
@@ -174,29 +222,53 @@ export class IdleDriver {
     this.stats.idleCount++;
     this.idle = { n, now: nowTicks, next: nextTicks, wall: at };
     if (!this.anchor) this.anchor = { wall: at, ticks: nowTicks };
-    if (this.awaiting.length) { this.hooks.processed?.(this.awaiting, at); this.awaiting = []; }
+    if (this.awaiting.length) {
+      this.hooks.processed?.(this.awaiting, at);
+      this.awaiting = [];
+    }
     this.hooks.idle?.(n, nowTicks, nextTicks, this.lastResumeAt === null ? null : at - this.lastResumeAt, at);
-    if (this.pendingHz !== null) { const hz = this.pendingHz; this.pendingHz = null; this.engine.hz?.(hz); }
-    if (this.queue.length) { this.apply(this.queue.splice(0)); return; }
+    if (this.pendingHz !== null) {
+      const hz = this.pendingHz;
+      this.pendingHz = null;
+      this.engine.hz?.(hz);
+    }
+    if (this.queue.length) {
+      this.apply(this.queue.splice(0));
+      return;
+    }
     this.arm();
   }
 
   /** Issue #1402: the page measured a new rate of requestAnimationFrame: the engine takes it at its next idle (its frames follow it from then on). The last one put before the idle wins. */
-  setHz(hz: number): void { this.pendingHz = hz; }
+  setHz(hz: number): void {
+    this.pendingHz = hz;
+  }
 
   /** ends the session (the engine's fle_idle_wait returns < 0) */
-  end(): boolean { this.turnStart = this.host.now(); return this.resume(-1, 'end'); }
+  end(): boolean {
+    this.turnStart = this.host.now();
+    return this.resume(-1, 'end');
+  }
 
   /** Issue #1362: the engine waits and something outside its input has changed (a WebView2 page has loaded): it is resumed (code 0: the engine looks at what changed). False when it is not waiting. */
-  wake(): boolean { return this.idle !== null && this.resume(0, 'page'); }
+  wake(): boolean {
+    return this.idle !== null && this.resume(0, 'page');
+  }
 
   /** where the wall clock says the virtual clock should be at wall instant `w`, kept within [now - maxLead, now + maxLag] (the anchor is moved when it is cut) */
   private target(w: number, now: number): number {
     const a = this.anchor as { wall: number; ticks: number };
     const raw = a.ticks + (w - a.wall) * TICKS_PER_MS * this.rate;
     let t = raw;
-    if (raw > now + this.maxLagTicks) { t = now + this.maxLagTicks; this.stats.lagCuts++; this.stats.lagCutTicks += raw - t; this.hooks.lagCut?.(raw - t); }
-    else if (raw < now - this.maxLeadTicks) { t = now - this.maxLeadTicks; this.stats.leadCuts++; }
+    if (raw > now + this.maxLagTicks) {
+      t = now + this.maxLagTicks;
+      this.stats.lagCuts++;
+      this.stats.lagCutTicks += raw - t;
+      this.hooks.lagCut?.(raw - t);
+    } else if (raw < now - this.maxLeadTicks) {
+      t = now - this.maxLeadTicks;
+      this.stats.leadCuts++;
+    }
     if (t !== raw) this.anchor = { wall: w, ticks: t };
     if (t - now > this.stats.maxLagTicks) this.stats.maxLagTicks = t - now;
     if (now - t > this.stats.maxLeadTicks) this.stats.maxLeadTicks = now - t;
@@ -211,7 +283,12 @@ export class IdleDriver {
     const t = this.target(w, i.now);
     if (i.next <= t) {
       // the wall clock has reached this deadline: deliver it now, in this turn while the budget lasts, else after a turn of the event loop
-      if (w - this.turnStart < this.turnBudgetMs) { this.stats.chained++; this.stats.deadlineWakes++; this.resume(i.next, 'deadline'); return; }
+      if (w - this.turnStart < this.turnBudgetMs) {
+        this.stats.chained++;
+        this.stats.deadlineWakes++;
+        this.resume(i.next, 'deadline');
+        return;
+      }
       this.stats.bounces++;
       const go = (): void => {
         if (!this.idle || this.idle.n !== n) return;
@@ -219,7 +296,8 @@ export class IdleDriver {
         this.stats.deadlineWakes++;
         this.resume(i.next, 'deadline');
       };
-      if (this.host.yieldTurn) this.host.yieldTurn(go); else this.host.setTimer(go, 0);
+      if (this.host.yieldTurn) this.host.yieldTurn(go);
+      else this.host.setTimer(go, 0);
       return;
     }
     const waitMs = (i.next - t) / TICKS_PER_MS / this.rate;
@@ -234,7 +312,10 @@ export class IdleDriver {
   }
 
   private resume(code: number, why: ResumeWhy): boolean {
-    if (this.timer !== null) { this.host.clearTimer(this.timer); this.timer = null; }
+    if (this.timer !== null) {
+      this.host.clearTimer(this.timer);
+      this.timer = null;
+    }
     this.idle = null;
     const at = this.host.now();
     this.lastResumeAt = at;
@@ -246,9 +327,14 @@ export class IdleDriver {
   private moveClock(): void {
     const i = this.idle;
     if (!i) return;
-    let t = this.anchor ? this.target(this.host.now(), i.now) : i.now + (this.host.now() - i.wall) * TICKS_PER_MS * this.rate;
+    let t = this.anchor
+      ? this.target(this.host.now(), i.now)
+      : i.now + (this.host.now() - i.wall) * TICKS_PER_MS * this.rate;
     if (i.next > 0 && t > i.next) t = i.next;
-    if (t > i.now) { this.engine.clockTo(t); this.stats.clockMovedTicks += t - i.now; }
+    if (t > i.now) {
+      this.engine.clockTo(t);
+      this.stats.clockMovedTicks += t - i.now;
+    }
   }
 
   private apply(list: { ev: RawInput; seq: number; tPage: number }[]): void {
@@ -256,11 +342,30 @@ export class IdleDriver {
     const done: Injected[] = [];
     for (const it of list) {
       const e = it.ev;
-      const r = e.k === 'mouse' ? this.engine.mouse(e.kind, e.x, e.y, e.data) : e.k === 'key' ? this.engine.key(e.kind, e.vk, e.scan, e.ext) : e.k === 'syscmd' ? (this.engine.syscommand ? this.engine.syscommand(e.lid, e.cmd) : 0) : this.engine.display ? this.engine.display(e.width, e.height) : 0;
-      if (r === 1) { this.stats.injected++; done.push({ seq: it.seq, tPage: it.tPage, tInject: this.host.now(), ev: e }); }
-      else { this.stats.rejected++; this.hooks.dropped?.(it.seq, 'the engine refused the event (its input queue is full)'); }
+      const r =
+        e.k === 'mouse'
+          ? this.engine.mouse(e.kind, e.x, e.y, e.data)
+          : e.k === 'key'
+            ? this.engine.key(e.kind, e.vk, e.scan, e.ext)
+            : e.k === 'syscmd'
+              ? this.engine.syscommand
+                ? this.engine.syscommand(e.lid, e.cmd)
+                : 0
+              : this.engine.display
+                ? this.engine.display(e.width, e.height)
+                : 0;
+      if (r === 1) {
+        this.stats.injected++;
+        done.push({ seq: it.seq, tPage: it.tPage, tInject: this.host.now(), ev: e });
+      } else {
+        this.stats.rejected++;
+        this.hooks.dropped?.(it.seq, 'the engine refused the event (its input queue is full)');
+      }
     }
-    if (done.length === 0) { if (this.timer === null) this.arm(); return; }
+    if (done.length === 0) {
+      if (this.timer === null) this.arm();
+      return;
+    }
     this.awaiting.push(...done);
     this.hooks.injected?.(done);
     this.resume(0, 'input');

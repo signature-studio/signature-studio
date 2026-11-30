@@ -4,31 +4,56 @@ import { createHash } from 'node:crypto';
 import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 
-export interface Raw { status: number; headers: http.IncomingHttpHeaders; body: Buffer }
+export interface Raw {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+}
 
 // node:http, not fetch: fetch would decode Content-Encoding and hide the stored bytes
 export function rawGet(url: string, headers: Record<string, string> = {}, method = 'GET'): Promise<Raw> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
-    const req = http.request({ host: u.hostname, port: u.port, path: u.pathname + u.search, method, headers: { 'accept-encoding': 'identity', ...headers } }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (c: Buffer) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
-    });
+    const req = http.request(
+      {
+        host: u.hostname,
+        port: u.port,
+        path: u.pathname + u.search,
+        method,
+        headers: { 'accept-encoding': 'identity', ...headers },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+        );
+      },
+    );
     req.on('error', reject);
     req.end();
   });
 }
 
 // the request line is sent exactly as given: `new URL` would resolve `.` / `..` / `%2e` segments before the server ever saw them (decision 0152 tests the server's own normalization)
-export function rawGetPath(base: string, rawPath: string, headers: Record<string, string> = {}, method = 'GET'): Promise<Raw> {
+export function rawGetPath(
+  base: string,
+  rawPath: string,
+  headers: Record<string, string> = {},
+  method = 'GET',
+): Promise<Raw> {
   return new Promise((resolve, reject) => {
     const u = new URL(base);
-    const req = http.request({ host: u.hostname, port: u.port, path: rawPath, method, headers: { 'accept-encoding': 'identity', ...headers } }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (c: Buffer) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
-    });
+    const req = http.request(
+      { host: u.hostname, port: u.port, path: rawPath, method, headers: { 'accept-encoding': 'identity', ...headers } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+        );
+      },
+    );
     req.on('error', reject);
     req.end();
   });
@@ -60,7 +85,15 @@ export function assetSuite(label: string, base: () => string, opts: { brVariantI
 
     it('Range: first, middle and last bytes come back as 206 with the right Content-Range and the right bytes', async () => {
       const n = FIXTURE.blob.length;
-      for (const [hdr, s, e] of [['bytes=0-0', 0, 0], ['bytes=0-99', 0, 99], ['bytes=1000-1999', 1000, 1999], [`bytes=${n - 1}-${n - 1}`, n - 1, n - 1], [`bytes=${n - 10}-`, n - 10, n - 1], ['bytes=-10', n - 10, n - 1], [`bytes=99990-999999`, 99990, n - 1]] as [string, number, number][]) {
+      for (const [hdr, s, e] of [
+        ['bytes=0-0', 0, 0],
+        ['bytes=0-99', 0, 99],
+        ['bytes=1000-1999', 1000, 1999],
+        [`bytes=${n - 1}-${n - 1}`, n - 1, n - 1],
+        [`bytes=${n - 10}-`, n - 10, n - 1],
+        ['bytes=-10', n - 10, n - 1],
+        [`bytes=99990-999999`, 99990, n - 1],
+      ] as [string, number, number][]) {
         const r = await rawGet(url('blob.bin'), { range: hdr });
         expect(r.status, hdr).toBe(206);
         expect(r.headers['content-range'], hdr).toBe(`bytes ${s}-${e}/${n}`);
@@ -186,8 +219,11 @@ export function assetSuite(label: string, base: () => string, opts: { brVariantI
     it('the whole object read in pieces by Range adds up to the object (what a resumed download does)', async () => {
       const n = FIXTURE.blob.length;
       const parts: Buffer[] = [];
-      for (let s = 0; s < n; s += 33_333) parts.push((await rawGet(url('blob.bin'), { range: `bytes=${s}-${Math.min(n, s + 33_333) - 1}` })).body);
-      expect(createHash('sha256').update(Buffer.concat(parts)).digest('hex')).toBe(createHash('sha256').update(FIXTURE.blob).digest('hex'));
+      for (let s = 0; s < n; s += 33_333)
+        parts.push((await rawGet(url('blob.bin'), { range: `bytes=${s}-${Math.min(n, s + 33_333) - 1}` })).body);
+      expect(createHash('sha256').update(Buffer.concat(parts)).digest('hex')).toBe(
+        createHash('sha256').update(FIXTURE.blob).digest('hex'),
+      );
     });
   });
 }

@@ -221,7 +221,11 @@ export function createHost(opts: HostOptions): Host {
       environ_sizes_get: (pc: number, pb: number): number => {
         const d = dv();
         d.setUint32(pc, opts.env.length, true);
-        d.setUint32(pb, opts.env.reduce((s, e) => s + enc.encode(e).length + 1, 0), true);
+        d.setUint32(
+          pb,
+          opts.env.reduce((s, e) => s + enc.encode(e).length + 1, 0),
+          true,
+        );
         return 0;
       },
       environ_get: (pp: number, pb: number): number => {

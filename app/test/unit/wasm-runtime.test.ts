@@ -6,7 +6,11 @@ import { XmodLoader } from '../../src/engine/xmod.ts';
 const u32 = (v: number): number[] => {
   const out: number[] = [];
   let x = v >>> 0;
-  do { const b = x & 127; x >>>= 7; out.push(b | (x ? 128 : 0)); } while (x);
+  do {
+    const b = x & 127;
+    x >>>= 7;
+    out.push(b | (x ? 128 : 0));
+  } while (x);
   return out;
 };
 const sleb = (v: number): number[] => {
@@ -30,35 +34,64 @@ function makeSharedMemModule(): WebAssembly.Module {
   // Bump pointer stored at memory[4096]; malloc(n) returns old ptr and advances by (n+15)&~15
   // Note: address 0..4095 is intentionally never touched to verify zero 0x0 "emsc" scribble!
   const mallocBody = [
-    1, 1, 0x7f,               // local 1: cur
-    0x41, ...sleb(4096),      // addr 4096
-    0x28, 0x02, 0x00,         // i32.load
-    0x21, 0x01,               // local.set 1
-    0x20, 0x01,               // if cur == 0 -> cur = 8192
-    0x45,                     // i32.eqz
-    0x04, 0x40,
-    0x41, ...sleb(8192),
-    0x21, 0x01,
+    1,
+    1,
+    0x7f, // local 1: cur
+    0x41,
+    ...sleb(4096), // addr 4096
+    0x28,
+    0x02,
+    0x00, // i32.load
+    0x21,
+    0x01, // local.set 1
+    0x20,
+    0x01, // if cur == 0 -> cur = 8192
+    0x45, // i32.eqz
+    0x04,
+    0x40,
+    0x41,
+    ...sleb(8192),
+    0x21,
+    0x01,
     0x0b,
-    0x41, ...sleb(4096),
-    0x20, 0x01,
-    0x20, 0x00,
-    0x41, 0x0f, 0x6a,         // n + 15
-    0x41, 0x70, 0x71,         // & -16
-    0x6a,                     // cur + aligned
-    0x36, 0x02, 0x00,         // i32.store
-    0x20, 0x01,               // return cur
+    0x41,
+    ...sleb(4096),
+    0x20,
+    0x01,
+    0x20,
+    0x00,
+    0x41,
+    0x0f,
+    0x6a, // n + 15
+    0x41,
+    0x70,
+    0x71, // & -16
+    0x6a, // cur + aligned
+    0x36,
+    0x02,
+    0x00, // i32.store
+    0x20,
+    0x01, // return cur
     0x0b,
   ];
   const mainBody = [0, 0x41, 0x00, 0x0b];
-  return new WebAssembly.Module(new Uint8Array([
-    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    ...sec(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
-    ...sec(2, [1, ...str('env'), ...str('memory'), 0x02, 0x03, 2, 4]), // shared memory min=2 max=4
-    ...sec(3, [2, 0, 1]),
-    ...sec(7, [2, ...str('malloc'), 0, 0, ...str('__main_argc_argv'), 0, 1]),
-    ...sec(10, [2, ...u32(mallocBody.length), ...mallocBody, ...u32(mainBody.length), ...mainBody]),
-  ]));
+  return new WebAssembly.Module(
+    new Uint8Array([
+      0,
+      0x61,
+      0x73,
+      0x6d,
+      1,
+      0,
+      0,
+      0,
+      ...sec(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+      ...sec(2, [1, ...str('env'), ...str('memory'), 0x02, 0x03, 2, 4]), // shared memory min=2 max=4
+      ...sec(3, [2, 0, 1]),
+      ...sec(7, [2, ...str('malloc'), 0, 0, ...str('__main_argc_argv'), 0, 1]),
+      ...sec(10, [2, ...u32(mallocBody.length), ...mallocBody, ...u32(mainBody.length), ...mainBody]),
+    ]),
+  );
 }
 
 function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime>[0]> = {}) {
@@ -70,7 +103,12 @@ function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime
   let memRef: WebAssembly.Memory | null = null;
   let exRef: Record<string, unknown> | null = null;
   const hostFiles = new HostFiles(() => memRef);
-  const xmod = new XmodLoader('/data', [], () => exRef, () => memRef);
+  const xmod = new XmodLoader(
+    '/data',
+    [],
+    () => exRef,
+    () => memRef,
+  );
   const rt = new WasmRuntime({
     args: ['/data/FLEngine_x64.dll'],
     env: { FLE_DWM_HZ: '240', LANG: 'en-US' },
@@ -104,7 +142,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     const rc = await rt.run();
     expect(rc).toBe(0);
     // Verify bytes 0..15 were never scribbled with Emscripten's "emsc" stack cookie
-    expect([...new Uint8Array(memory.buffer, 0, 16)]).toEqual(new Array(16).fill(0));
+    expect([...new Uint8Array(memory.buffer, 0, 16)]).toEqual(Array.from({ length: 16 }, () => 0));
   });
 
   it('implements WASI fd_write line buffering on stdout/stderr, environ_*, clock_time_get, and proc_exit', async () => {
@@ -243,25 +281,40 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     };
     const body = [
       0,
-      0x44, ...f64Bytes(123.0),
-      0x44, ...f64Bytes(456.0),
-      0x10, 0x00, // call env.fle_idle_wait
-      0xaa,       // i32.trunc_f64_s
+      0x44,
+      ...f64Bytes(123.0),
+      0x44,
+      ...f64Bytes(456.0),
+      0x10,
+      0x00, // call env.fle_idle_wait
+      0xaa, // i32.trunc_f64_s
       0x0b,
     ];
-    const mod = new WebAssembly.Module(new Uint8Array([
-      0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-      ...sec(1, [2, 0x60, 2, 0x7c, 0x7c, 1, 0x7c, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
-      ...sec(2, [1, ...str('env'), ...str('fle_idle_wait'), 0, 0]),
-      ...sec(3, [1, 1]),
-      ...sec(5, [1, 0, 1]),
-      ...sec(7, [2, ...str('memory'), 2, 0, ...str('__main_argc_argv'), 0, 1]),
-      ...sec(10, [1, ...u32(body.length), ...body]),
-    ]));
+    const mod = new WebAssembly.Module(
+      new Uint8Array([
+        0,
+        0x61,
+        0x73,
+        0x6d,
+        1,
+        0,
+        0,
+        0,
+        ...sec(1, [2, 0x60, 2, 0x7c, 0x7c, 1, 0x7c, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+        ...sec(2, [1, ...str('env'), ...str('fle_idle_wait'), 0, 0]),
+        ...sec(3, [1, 1]),
+        ...sec(5, [1, 0, 1]),
+        ...sec(7, [2, ...str('memory'), 2, 0, ...str('__main_argc_argv'), 0, 1]),
+        ...sec(10, [1, ...u32(body.length), ...body]),
+      ]),
+    );
     const { rt, idles, attachRefs } = makeRuntime();
     await attachRefs(mod);
     let done = false;
-    const p = rt.run().then((rc) => { done = true; return rc; });
+    const p = rt.run().then((rc) => {
+      done = true;
+      return rc;
+    });
     await Promise.resolve();
     expect(done).toBe(false);
     expect(idles).toEqual([[1, 123, 456]]);

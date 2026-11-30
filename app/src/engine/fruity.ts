@@ -10,14 +10,23 @@ import type { FruityOptions, Manifest } from '../bundle/manifest.ts';
 import { type AppView, readAppView } from './appview.ts';
 import { type CursorPictureRead, readCursorPicture } from './cursor-picture.ts';
 import type { DeskApi } from './desk.ts';
-import { HostFiles, type HostFileStats, type HostPack, isSupportedHostFilesAbi, SUPPORTED_HOST_FILES_ABI, unsupportedImports } from './hostfiles.ts';
+import {
+  HostFiles,
+  type HostFileStats,
+  type HostPack,
+  isSupportedHostFilesAbi,
+  SUPPORTED_HOST_FILES_ABI,
+  unsupportedImports,
+} from './hostfiles.ts';
 import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
 import { hasJspi, WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
 import { XmodLoader } from './xmod.ts';
 
 /** decision 0234: TextDecoder, ImageData and Blob refuse a view of a SharedArrayBuffer (Chrome 156, Firefox 158); a view of a shared memory is copied first (nothing happens for an ordinary memory) */
-export function unshared<T extends Uint8Array>(v: T): T { return typeof SharedArrayBuffer !== 'undefined' && v.buffer instanceof SharedArrayBuffer ? (v.slice() as T) : v; }
+export function unshared<T extends Uint8Array>(v: T): T {
+  return typeof SharedArrayBuffer !== 'undefined' && v.buffer instanceof SharedArrayBuffer ? (v.slice() as T) : v;
+}
 
 export interface FruityHost {
   /** a named instant of the start-up (wasm_instantiated, files_ready, main_start, idle, exit ...) */
@@ -86,7 +95,12 @@ export class FruityEngine {
     const hostFiles = new HostFiles(() => this.memory);
     this.hostFiles = hostFiles;
     // Issue #1342: the separate wasm modules of the real modules (xmod.ts); the engine reaches it through fle_js_xmod_load and env.fle_xmod_dispatch_imp
-    const xmod = new XmodLoader(root, assets.lazy ?? [], () => (this.instance?.exports ?? null) as Record<string, unknown> | null, () => this.memory);
+    const xmod = new XmodLoader(
+      root,
+      assets.lazy ?? [],
+      () => (this.instance?.exports ?? null) as Record<string, unknown> | null,
+      () => this.memory,
+    );
     this.runtime = new WasmRuntime({
       args: [...manifest.engine.args],
       env: { ...manifest.engine.env },
@@ -119,7 +133,9 @@ export class FruityEngine {
       ...(host.regSaved ? { regSaved: () => host.regSaved?.() ?? null } : {}),
       ...(host.regPut ? { regPut: (record: Uint8Array) => host.regPut?.(record) } : {}),
       ...(host.fileDlg ? { fileDlg: (id: number, request: unknown) => host.fileDlg?.(id, request) } : {}),
-      ...(host.fileDlgProgress ? { fileDlgProgress: (id: number, done: number, total: number) => host.fileDlgProgress?.(id, done, total) } : {}),
+      ...(host.fileDlgProgress
+        ? { fileDlgProgress: (id: number, done: number, total: number) => host.fileDlgProgress?.(id, done, total) }
+        : {}),
       ...(host.clipWrite ? { clipWrite: (text: string) => host.clipWrite?.(text) } : {}),
       ...(host.clipRead ? { clipRead: (id: number) => host.clipRead?.(id) } : {}),
       ...(host.clipProbe ? { clipProbe: (id: number) => host.clipProbe?.(id) } : {}),
@@ -132,31 +148,56 @@ export class FruityEngine {
     const o = manifest.engine.options as unknown as FruityOptions;
     const abi = o.hostFilesAbi;
     if (!isSupportedHostFilesAbi(abi)) {
-      throw new Error(`This bundle's engine was linked by ${abi || 'an unknown ABI'}; the page's file calls (src/engine/hostfiles.ts) are written for ${SUPPORTED_HOST_FILES_ABI.join(', ')}. Rebuild the bundle or update hostfiles.ts.`);
+      throw new Error(
+        `This bundle's engine was linked by ${abi || 'an unknown ABI'}; the page's file calls (src/engine/hostfiles.ts) are written for ${SUPPORTED_HOST_FILES_ABI.join(', ')}. Rebuild the bundle or update hostfiles.ts.`,
+      );
     }
     const bad = unsupportedImports(assets.module);
     if (bad.length) {
-      throw new Error(`The engine wasm imports ${bad.join(', ')} from the system-call layer; src/engine/hostfiles.ts neither implements nor knows these to be harmless (it implements the read-only file calls only).`);
+      throw new Error(
+        `The engine wasm imports ${bad.join(', ')} from the system-call layer; src/engine/hostfiles.ts neither implements nor knows these to be harmless (it implements the read-only file calls only).`,
+      );
     }
     return new FruityEngine(manifest, assets, host);
   }
 
   /** what the engine has asked of the host files so far */
-  get hostFileStats(): HostFileStats { return { ...this.hostFiles.stats }; }
+  get hostFileStats(): HostFileStats {
+    return { ...this.hostFiles.stats };
+  }
 
-  get canSuspend(): boolean { return hasJspi(); }
+  get canSuspend(): boolean {
+    return hasJspi();
+  }
 
   /** the engine's exports for input (lift/harness/fruity_idle.c) as a typed object, or null when the wasm has none (a bundle built before decision 0136) */
   get inputApi(): EngineInput | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_g3_mouse !== 'function' || typeof ex.fle_g3_key !== 'function' || typeof ex.fle_g3_clock_to !== 'function') return null;
+    if (
+      !ex ||
+      typeof ex.fle_g3_mouse !== 'function' ||
+      typeof ex.fle_g3_key !== 'function' ||
+      typeof ex.fle_g3_clock_to !== 'function'
+    )
+      return null;
     const mouse = ex.fle_g3_mouse as (a: number, b: number, c: number, d: number) => number;
     const key = ex.fle_g3_key as (a: number, b: number, c: number, d: number) => number;
     const clk = ex.fle_g3_clock_to as (t: number) => void;
-    const display = typeof ex.fle_g3_display === 'function' ? (ex.fle_g3_display as (w: number, h: number) => number) : null;
-    const syscmd = typeof ex.fle_g3_taskbar_iconic === 'function' && typeof ex.fle_g3_taskbar_syscommand === 'function' ? (ex.fle_g3_taskbar_syscommand as (lid: number, cmd: number) => number) : null;
+    const display =
+      typeof ex.fle_g3_display === 'function' ? (ex.fle_g3_display as (w: number, h: number) => number) : null;
+    const syscmd =
+      typeof ex.fle_g3_taskbar_iconic === 'function' && typeof ex.fle_g3_taskbar_syscommand === 'function'
+        ? (ex.fle_g3_taskbar_syscommand as (lid: number, cmd: number) => number)
+        : null;
     const hz = typeof ex.fle_g3_hz === 'function' ? (ex.fle_g3_hz as (hz: number) => number) : null;
-    return { mouse: (k, x, y, d) => mouse(k, x, y, d), key: (k, vk, sc, e) => key(k, vk, sc, e), clockTo: (t) => clk(t), ...(display ? { display: (w: number, h: number) => display(w, h) } : {}), ...(syscmd ? { syscommand: (lid: number, cmd: number) => syscmd(lid, cmd) } : {}), ...(hz ? { hz: (v: number) => hz(v) } : {}) };
+    return {
+      mouse: (k, x, y, d) => mouse(k, x, y, d),
+      key: (k, vk, sc, e) => key(k, vk, sc, e),
+      clockTo: (t) => clk(t),
+      ...(display ? { display: (w: number, h: number) => display(w, h) } : {}),
+      ...(syscmd ? { syscommand: (lid: number, cmd: number) => syscmd(lid, cmd) } : {}),
+      ...(hz ? { hz: (v: number) => hz(v) } : {}),
+    };
   }
 
   /** Issue #1402 (lift/harness/fruity_idle.c fle_g3_dwm_count): the number of DwmFlush calls so far, or null when the wasm has no such export. Read at each idle (the rate the guest is paced at, as the page sees it). */
@@ -176,7 +217,8 @@ export class FruityEngine {
   /** Issue #1548 (lift/harness/fruity_idle.c fle_g3_write_site): the first writes to the windows' surfaces, each with the window procedure, the message and the API of the dispatch that made it, the guest's return address of that API, and the window (a record of 56 bytes: proc, ret, lid, msg, api). null when the wasm lacks the exports. */
   deskWriteSites(): Array<{ proc: number; ret: number; lid: number; msg: number; api: string }> | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    const count = ex?.fle_g3_write_sites, at = ex?.fle_g3_write_site;
+    const count = ex?.fle_g3_write_sites,
+      at = ex?.fle_g3_write_site;
     if (typeof count !== 'function' || typeof at !== 'function' || !this.memory) return null;
     const buf = this.memory.buffer;
     const out: Array<{ proc: number; ret: number; lid: number; msg: number; api: string }> = [];
@@ -186,8 +228,14 @@ export class FruityEngine {
       const dv = new DataView(buf, p, 56);
       const name = new Uint8Array(buf, p + 24, 32);
       let api = '';
-      for (let k = 0; k < 32 && name[k] !== 0; k++) api += String.fromCharCode(name[k] ?? 0);   // not TextDecoder: the memory is shared, and TextDecoder refuses a shared view
-      out.push({ proc: Number(dv.getBigUint64(0, true)), ret: Number(dv.getBigUint64(8, true)), lid: dv.getUint32(16, true), msg: dv.getUint32(20, true), api });
+      for (let k = 0; k < 32 && name[k] !== 0; k++) api += String.fromCharCode(name[k] ?? 0); // not TextDecoder: the memory is shared, and TextDecoder refuses a shared view
+      out.push({
+        proc: Number(dv.getBigUint64(0, true)),
+        ret: Number(dv.getBigUint64(8, true)),
+        lid: dv.getUint32(16, true),
+        msg: dv.getUint32(20, true),
+        api,
+      });
     }
     return out;
   }
@@ -198,7 +246,8 @@ export class FruityEngine {
    */
   taskbarIconic(): number | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_g3_taskbar_iconic !== 'function' || typeof ex.fle_g3_taskbar_syscommand !== 'function') return null;
+    if (!ex || typeof ex.fle_g3_taskbar_iconic !== 'function' || typeof ex.fle_g3_taskbar_syscommand !== 'function')
+      return null;
     return (ex.fle_g3_taskbar_iconic as () => number)() >>> 0;
   }
 
@@ -211,7 +260,7 @@ export class FruityEngine {
 
   /** C-6 (#1310, a test aid): the engine's window-API trace on or off (fle_g3_window_api_trace, lift/harness/fruity_idle.c); false when the wasm has no such export */
   windowApiTrace(on: boolean): boolean {
-    this.traceOn = on;   // kept for the start: a trace asked before the engine runs is on from its first instruction
+    this.traceOn = on; // kept for the start: a trace asked before the engine runs is on from its first instruction
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (!ex || typeof ex.fle_g3_window_api_trace !== 'function') return false;
     (ex.fle_g3_window_api_trace as (on: number) => void)(on ? 1 : 0);
@@ -219,7 +268,9 @@ export class FruityEngine {
   }
 
   /** decision 0212: the wasm has the export that tells the guest the display changed (a bundle built before screen1 has none) */
-  get hasDisplay(): boolean { return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_display === 'function'; }
+  get hasDisplay(): boolean {
+    return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_display === 'function';
+  }
 
   /** #1384 (a test aid): the window `lid` and its visible descendants are drawn again at the engine's next message loop (fle_g3_redraw_tree); false when the wasm has no such export */
   redrawTree(lid: number): boolean {
@@ -238,13 +289,19 @@ export class FruityEngine {
   }
 
   /** decision 0193: hands the person's answer to the suspended engine; false when the engine is not waiting for this dialog */
-  answerFileDlg(id: number, answer: unknown): boolean { return this.runtime.answerFileDlg(id, answer); }
+  answerFileDlg(id: number, answer: unknown): boolean {
+    return this.runtime.answerFileDlg(id, answer);
+  }
 
   /** #1389: hands the operating system's clipboard text (or null: none) to the suspended engine; the runtime ignores an id it does not wait for */
-  answerClipRead(id: number, text: string | null): void { this.runtime.answerClipRead(id, text); }
+  answerClipRead(id: number, text: string | null): void {
+    this.runtime.answerClipRead(id, text);
+  }
 
   /** #1406: hands the answer to a question about the formats (whether the clipboard holds text) to the suspended engine */
-  answerClipProbe(id: number, has: boolean): void { this.runtime.answerClipProbe(id, has); }
+  answerClipProbe(id: number, has: boolean): void {
+    this.runtime.answerClipProbe(id, has);
+  }
 
   /** decision 0193: the next Save target the engine has finished writing (fle_filedlg_saved_poll of lift/runtime/fle_filedlg.c), or null; the bytes are copied */
   pollSaved(): { guestPath: string; size: number; data: Uint8Array } | null {
@@ -258,7 +315,8 @@ export class FruityEngine {
     const line = new TextDecoder().decode(unshared(heap.subarray(ptr, end)));
     const m = /^(\d+)\t(\d+)\t(.+)$/.exec(line);
     if (!m) return null;
-    const size = Number(m[1]), at = Number(m[2]);
+    const size = Number(m[1]),
+      at = Number(m[2]);
     if (at + size > heap.length) return null;
     return { guestPath: m[3] as string, size, data: heap.slice(at, at + size) };
   }
@@ -266,11 +324,14 @@ export class FruityEngine {
   /** decision 0223: the desktop compositor's exports (lift/runtime/fle_desk.c), or null when the wasm has none */
   get deskApi(): DeskApi | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_desk_compose !== 'function' || typeof ex.fle_desk_resync !== 'function' || !this.memory) return null;
-    const compose = ex.fle_desk_compose as () => number, resync = ex.fle_desk_resync as () => void;
+    if (!ex || typeof ex.fle_desk_compose !== 'function' || typeof ex.fle_desk_resync !== 'function' || !this.memory)
+      return null;
+    const compose = ex.fle_desk_compose as () => number,
+      resync = ex.fle_desk_resync as () => void;
     const describe = typeof ex.fle_desk_describe === 'function' ? (ex.fle_desk_describe as () => number) : null;
     const scene = typeof ex.fle_desk_scene === 'function' ? (ex.fle_desk_scene as () => number) : null;
-    const sceneMode = typeof ex.fle_desk_scene_mode === 'function' ? (ex.fle_desk_scene_mode as (on: number) => void) : null;
+    const sceneMode =
+      typeof ex.fle_desk_scene_mode === 'function' ? (ex.fle_desk_scene_mode as (on: number) => void) : null;
     const sceneDirty = typeof ex.fle_desk_scene_dirty === 'function' ? (ex.fle_desk_scene_dirty as () => number) : null;
     const front = typeof ex.fle_webview2_front === 'function' ? (ex.fle_webview2_front as () => number) : null;
     const mem = this.memory;
@@ -283,7 +344,8 @@ export class FruityEngine {
       ...(front ? { front: () => front() >>> 0 } : {}),
       describe: () => {
         if (!describe) return '';
-        const p = describe() >>> 0, heap = new Uint8Array(mem.buffer);
+        const p = describe() >>> 0,
+          heap = new Uint8Array(mem.buffer);
         let e = p;
         while (heap[e] !== 0) e++;
         return decoder.decode(unshared(heap.subarray(p, e)));
@@ -291,7 +353,9 @@ export class FruityEngine {
     };
   }
 
-  get hasAppView(): boolean { return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.fle_av_poll === 'function'; }
+  get hasAppView(): boolean {
+    return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.fle_av_poll === 'function';
+  }
 
   /** what fle_av_poll() (lift/runtime/fle_appview.c, decision 0141) says now; null when the wasm has no such export or the structure does not match */
   readAppView(sinceSeq?: number): AppView | null {
@@ -309,14 +373,22 @@ export class FruityEngine {
     return readCursorPicture(this.memory.buffer, ptr, handle);
   }
 
-  get idle(): boolean { return this.runtime.isIdleWaiting(); }
-  get idleStartedAt(): number | null { return this.idleSince; }
+  get idle(): boolean {
+    return this.runtime.isIdleWaiting();
+  }
+  get idleStartedAt(): number | null {
+    return this.idleSince;
+  }
 
   /** resumes an idle engine: < 0 ends the session, 0 = input was queued (or only the clock moved), > 0 = move the virtual clock to that many ticks (decision 0136) */
-  deliver(code: number): boolean { return this.runtime.deliverIdle(code); }
+  deliver(code: number): boolean {
+    return this.runtime.deliverIdle(code);
+  }
 
   /** ends an idle engine (fle_idle_wait returns < 0: the session ends; decision 0136 - decision 0128's 0 now means "events queued") */
-  endIdle(): boolean { return this.deliver(-1); }
+  endIdle(): boolean {
+    return this.deliver(-1);
+  }
 
   run(): Promise<FruityExit> {
     return new Promise<FruityExit>((resolve) => {
@@ -329,7 +401,9 @@ export class FruityEngine {
           resolve(x);
         }
       };
-      this.onExitHook = (code) => { setTimeout(() => finish({ kind: 'exit', code }), 0); };
+      this.onExitHook = (code) => {
+        setTimeout(() => finish({ kind: 'exit', code }), 0);
+      };
       void (async () => {
         const { instance, memory } = await this.runtime.instantiate(this.assets.module);
         this.instance = instance;
@@ -343,8 +417,16 @@ export class FruityEngine {
         const seed = this.hostFiles.mountPack(root, this.assets.seed, true);
         // Issue #1314: a lazy file is persistent (hostfiles.ts addPersistent), so the release at the first idle does not take it away
         for (const f of this.assets.lazy ?? []) this.hostFiles.addPersistent(`${root}/${f.path}`, f);
-        if (this.traceOn) this.windowApiTrace(true);   // #1347: the trace asked before the start is on from the first instruction
-        this.host.mark('files_ready', { how: 'packs-v1', dllFiles: dll.files, dllBytes: dll.bytes, seedFiles: seed.files, seedBytes: seed.bytes, lazyFiles: this.assets.lazy?.length ?? 0, ms: +(performance.now() - t0).toFixed(1) });
+        if (this.traceOn) this.windowApiTrace(true); // #1347: the trace asked before the start is on from the first instruction
+        this.host.mark('files_ready', {
+          how: 'packs-v1',
+          dllFiles: dll.files,
+          dllBytes: dll.bytes,
+          seedFiles: seed.files,
+          seedBytes: seed.bytes,
+          lazyFiles: this.assets.lazy?.length ?? 0,
+          ms: +(performance.now() - t0).toFixed(1),
+        });
 
         await this.runtime.run();
         finish(this.exitCode === null ? { kind: 'returned', code: null } : { kind: 'exit', code: this.exitCode });
@@ -362,10 +444,19 @@ export class FruityEngine {
 
 /** what a thrown error from the engine's start-up means for the user: out of memory is told apart from the rest */
 export function classifyEngineError(message: string): { what: string; kind: 'oom' | 'jspi' | 'compile' | 'other' } {
-  if (/out of memory|could not allocate memory|Array buffer allocation failed|WebAssembly\.Memory\(\)|RangeError: Invalid typed array length|memory access out of bounds.*grow|Cannot enlarge memory/i.test(message)) {
-    return { kind: 'oom', what: `the browser ran out of memory while starting the engine (the engine needs about 1 GB of WebAssembly memory plus the compiled module): ${message.split('\n')[0]}` };
+  if (
+    /out of memory|could not allocate memory|Array buffer allocation failed|WebAssembly\.Memory\(\)|RangeError: Invalid typed array length|memory access out of bounds.*grow|Cannot enlarge memory/i.test(
+      message,
+    )
+  ) {
+    return {
+      kind: 'oom',
+      what: `the browser ran out of memory while starting the engine (the engine needs about 1 GB of WebAssembly memory plus the compiled module): ${message.split('\n')[0]}`,
+    };
   }
-  if (/Suspending|promising|JSPI|suspendable/i.test(message)) return { kind: 'jspi', what: `WebAssembly JSPI failed: ${message.split('\n')[0]}` };
-  if (/CompileError|LinkError/.test(message)) return { kind: 'compile', what: `the engine wasm could not be instantiated: ${message.split('\n')[0]}` };
+  if (/Suspending|promising|JSPI|suspendable/i.test(message))
+    return { kind: 'jspi', what: `WebAssembly JSPI failed: ${message.split('\n')[0]}` };
+  if (/CompileError|LinkError/.test(message))
+    return { kind: 'compile', what: `the engine wasm could not be instantiated: ${message.split('\n')[0]}` };
   return { kind: 'other', what: message.split('\n')[0] ?? message };
 }

@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { fileRecord, RECENT_KEY, RECENT_MAX, recentAfterOpen, recentListOf, recordBytes, utf16Bytes } from '../../src/engine/recent.ts';
+import {
+  fileRecord,
+  RECENT_KEY,
+  RECENT_MAX,
+  recentAfterOpen,
+  recentListOf,
+  recordBytes,
+  utf16Bytes,
+} from '../../src/engine/recent.ts';
 import { parseRecord, RegJournal, type RegRecord, REG_OP } from '../../src/engine/reg-journal.ts';
 
 const whole = (b: Uint8Array): RegRecord => {

@@ -16,90 +16,181 @@ const XMOD_SYNC_WORDS = 1024;
 type Fn = () => void;
 type DispatchFn = (va: number, countProgress: number) => number;
 
-const lebSize = (v: number): number => { let k = 1; for (let x = v >>> 7; x !== 0; x >>>= 7) k++; return k; };
-const slebSize = (v: number): number => { let k = 0; for (;;) { const b = v & 127; v >>= 7; k++; if (v === 0 && !(b & 64)) return k; } };
+const lebSize = (v: number): number => {
+  let k = 1;
+  for (let x = v >>> 7; x !== 0; x >>>= 7) k++;
+  return k;
+};
+const slebSize = (v: number): number => {
+  let k = 0;
+  for (;;) {
+    const b = v & 127;
+    v >>= 7;
+    k++;
+    if (v === 0 && !(b & 64)) return k;
+  }
+};
 
 /** Pure-Wasm O(1) page-indexed relay (`(va: i32, count_progress: i32) -> i32`) with zero JS frames (JSPI-safe).
  * Maps 64 KiB VA pages (`env.mem`, 32,768 u16 entries covering `0..2 GiB`) directly to `slot + 1` in `env.table`,
  * falling back to linear scan ONLY when `env.fallback > 0` (non-PE synthetic modules in tests). */
 function dispatcherModule(initialSlots: number): WebAssembly.Module {
-  const u32 = (v: number): number[] => { const out: number[] = []; do { const b = v & 127; v >>>= 7; out.push(b | (v ? 128 : 0)); } while (v); return out; };
+  const u32 = (v: number): number[] => {
+    const out: number[] = [];
+    do {
+      const b = v & 127;
+      v >>>= 7;
+      out.push(b | (v ? 128 : 0));
+    } while (v);
+    return out;
+  };
   const str = (s: string): number[] => [...u32(s.length), ...Array.from(s, (c) => c.charCodeAt(0))];
   const sec = (id: number, body: number[]): number[] => [id, ...u32(body.length), ...body];
   const body = [
-    1, 2, 0x7f,               // 2 i32 locals: local 2 = idx/i, local 3 = n
-    0x20, 0x00,               // local.get 0 (va)
-    0x41, 0x00,               // i32.const 0
-    0x4e,                     // i32.ge_s ((va >>> 0) < 0x80000000)
-    0x04, 0x40,               // if
-    0x20, 0x00,               //   local.get 0 (va)
-    0x41, 0x10,               //   i32.const 16
-    0x76,                     //   i32.shr_u (page = va >>> 16)
-    0x41, 0x01,               //   i32.const 1
-    0x74,                     //   i32.shl (byte offset = page << 1)
-    0x2f, 0x01, 0x00,         //   i32.load16_u align=1 offset=0
-    0x22, 0x02,               //   local.tee 2 (slot + 1, or 0)
-    0x04, 0x40,               //   if
-    0x20, 0x00,               //     local.get 0 (va)
-    0x20, 0x01,               //     local.get 1 (count_progress)
-    0x20, 0x02,               //     local.get 2 (slot + 1)
-    0x41, 0x01,               //     i32.const 1
-    0x6b,                     //     i32.sub (slot)
-    0x11, 0x00, 0x00,         //     call_indirect type=0 table=0
-    0x04, 0x40,               //     if
-    0x41, 0x01,               //       i32.const 1
-    0x0f,                     //       return
-    0x0b,                     //     end
-    0x0b,                     //   end
-    0x0b,                     // end
-    0x23, 0x01,               // global.get 1 (fallback)
-    0x45,                     // i32.eqz
-    0x04, 0x40,               // if
-    0x41, 0x00,               //   i32.const 0
-    0x0f,                     //   return
-    0x0b,                     // end
-    0x41, 0x00,               // i32.const 0
-    0x21, 0x02,               // local.set 2 (i = 0)
-    0x23, 0x00,               // global.get 0 (count)
-    0x21, 0x03,               // local.set 3 (n)
-    0x02, 0x40,               // block $done
-    0x03, 0x40,               //   loop $loop
-    0x20, 0x02,               //     local.get 2 (i)
-    0x20, 0x03,               //     local.get 3 (n)
-    0x4f,                     //     i32.ge_u
-    0x0d, 0x01,               //     br_if 1 ($done)
-    0x20, 0x00,               //     local.get 0 (va)
-    0x20, 0x01,               //     local.get 1 (count_progress)
-    0x20, 0x02,               //     local.get 2 (i)
-    0x11, 0x00, 0x00,         //     call_indirect type=0 table=0
-    0x04, 0x40,               //     if
-    0x41, 0x01,               //       i32.const 1
-    0x0f,                     //       return
-    0x0b,                     //     end
-    0x20, 0x02,               //     local.get 2 (i)
-    0x41, 0x01,               //     i32.const 1
-    0x6a,                     //     i32.add
-    0x21, 0x02,               //     local.set 2 (i)
-    0x0c, 0x00,               //     br 0 ($loop)
-    0x0b,                     //   end loop
-    0x0b,                     // end block
-    0x41, 0x00,               // i32.const 0
-    0x0b,                     // end func
+    1,
+    2,
+    0x7f, // 2 i32 locals: local 2 = idx/i, local 3 = n
+    0x20,
+    0x00, // local.get 0 (va)
+    0x41,
+    0x00, // i32.const 0
+    0x4e, // i32.ge_s ((va >>> 0) < 0x80000000)
+    0x04,
+    0x40, // if
+    0x20,
+    0x00, //   local.get 0 (va)
+    0x41,
+    0x10, //   i32.const 16
+    0x76, //   i32.shr_u (page = va >>> 16)
+    0x41,
+    0x01, //   i32.const 1
+    0x74, //   i32.shl (byte offset = page << 1)
+    0x2f,
+    0x01,
+    0x00, //   i32.load16_u align=1 offset=0
+    0x22,
+    0x02, //   local.tee 2 (slot + 1, or 0)
+    0x04,
+    0x40, //   if
+    0x20,
+    0x00, //     local.get 0 (va)
+    0x20,
+    0x01, //     local.get 1 (count_progress)
+    0x20,
+    0x02, //     local.get 2 (slot + 1)
+    0x41,
+    0x01, //     i32.const 1
+    0x6b, //     i32.sub (slot)
+    0x11,
+    0x00,
+    0x00, //     call_indirect type=0 table=0
+    0x04,
+    0x40, //     if
+    0x41,
+    0x01, //       i32.const 1
+    0x0f, //       return
+    0x0b, //     end
+    0x0b, //   end
+    0x0b, // end
+    0x23,
+    0x01, // global.get 1 (fallback)
+    0x45, // i32.eqz
+    0x04,
+    0x40, // if
+    0x41,
+    0x00, //   i32.const 0
+    0x0f, //   return
+    0x0b, // end
+    0x41,
+    0x00, // i32.const 0
+    0x21,
+    0x02, // local.set 2 (i = 0)
+    0x23,
+    0x00, // global.get 0 (count)
+    0x21,
+    0x03, // local.set 3 (n)
+    0x02,
+    0x40, // block $done
+    0x03,
+    0x40, //   loop $loop
+    0x20,
+    0x02, //     local.get 2 (i)
+    0x20,
+    0x03, //     local.get 3 (n)
+    0x4f, //     i32.ge_u
+    0x0d,
+    0x01, //     br_if 1 ($done)
+    0x20,
+    0x00, //     local.get 0 (va)
+    0x20,
+    0x01, //     local.get 1 (count_progress)
+    0x20,
+    0x02, //     local.get 2 (i)
+    0x11,
+    0x00,
+    0x00, //     call_indirect type=0 table=0
+    0x04,
+    0x40, //     if
+    0x41,
+    0x01, //       i32.const 1
+    0x0f, //       return
+    0x0b, //     end
+    0x20,
+    0x02, //     local.get 2 (i)
+    0x41,
+    0x01, //     i32.const 1
+    0x6a, //     i32.add
+    0x21,
+    0x02, //     local.set 2 (i)
+    0x0c,
+    0x00, //     br 0 ($loop)
+    0x0b, //   end loop
+    0x0b, // end block
+    0x41,
+    0x00, // i32.const 0
+    0x0b, // end func
   ];
-  return new WebAssembly.Module(new Uint8Array([
-    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    ...sec(1, [1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
-    ...sec(2, [
-      4,
-      ...str('env'), ...str('table'), 0x01, 0x70, 0x00, ...u32(initialSlots),
-      ...str('env'), ...str('mem'), 0x02, 0x01, 0x01, 0x01,
-      ...str('env'), ...str('count'), 0x03, 0x7f, 0x01,
-      ...str('env'), ...str('fallback'), 0x03, 0x7f, 0x01,
+  return new WebAssembly.Module(
+    new Uint8Array([
+      0,
+      0x61,
+      0x73,
+      0x6d,
+      1,
+      0,
+      0,
+      0,
+      ...sec(1, [1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+      ...sec(2, [
+        4,
+        ...str('env'),
+        ...str('table'),
+        0x01,
+        0x70,
+        0x00,
+        ...u32(initialSlots),
+        ...str('env'),
+        ...str('mem'),
+        0x02,
+        0x01,
+        0x01,
+        0x01,
+        ...str('env'),
+        ...str('count'),
+        0x03,
+        0x7f,
+        0x01,
+        ...str('env'),
+        ...str('fallback'),
+        0x03,
+        0x7f,
+        0x01,
+      ]),
+      ...sec(3, [1, 0]),
+      ...sec(7, [1, ...str('dispatch'), 0x00, 0x00]),
+      ...sec(10, [1, ...u32(body.length), ...body]),
     ]),
-    ...sec(3, [1, 0]),
-    ...sec(7, [1, ...str('dispatch'), 0x00, 0x00]),
-    ...sec(10, [1, ...u32(body.length), ...body]),
-  ]));
+  );
 }
 
 // The f_<va> imports use the C ABI: no arguments/results, guest registers in
@@ -112,7 +203,8 @@ function forwarders(names: string[]): WebAssembly.Module {
   let chars = 0;
   for (const s of names) chars += s.length;
   if (text.length !== chars) throw new Error('xmod: an engine import name is not ASCII');
-  let exportBytes = 0, bodyBytes = 0;
+  let exportBytes = 0,
+    bodyBytes = 0;
   for (let i = 0; i < n; i++) {
     const len = names[i]!.length;
     exportBytes += lebSize(len) + len + 1 + lebSize(i);
@@ -120,24 +212,78 @@ function forwarders(names: string[]): WebAssembly.Module {
     bodyBytes += lebSize(body) + body;
   }
   const sec = (content: number): number => 1 + lebSize(content) + content;
-  const importC = 14 + lebSize(n), funcC = lebSize(n) + n, exportC = lebSize(n) + exportBytes, codeC = lebSize(n) + bodyBytes;
+  const importC = 14 + lebSize(n),
+    funcC = lebSize(n) + n,
+    exportC = lebSize(n) + exportBytes,
+    codeC = lebSize(n) + bodyBytes;
   const size = 8 + 6 + sec(importC) + sec(funcC) + sec(exportC) + sec(codeC);
   const b = new Uint8Array(size);
   let p = 0;
-  const byte = (x: number): void => { b[p++] = x; };
-  const u32 = (x: number): void => { do { const v = x & 127; x >>>= 7; byte(v | (x ? 128 : 0)); } while (x); };
-  const sleb = (x: number): void => { for (;;) { const v = x & 127; x >>= 7; if (x === 0 && !(v & 64)) return byte(v); byte(v | 128); } };
-  const str = (s: string): void => { u32(s.length); for (let j = 0; j < s.length; j++) byte(s.charCodeAt(j)); };
-  const section = (id: number, content: number): void => { byte(id); u32(content); };
+  const byte = (x: number): void => {
+    b[p++] = x;
+  };
+  const u32 = (x: number): void => {
+    do {
+      const v = x & 127;
+      x >>>= 7;
+      byte(v | (x ? 128 : 0));
+    } while (x);
+  };
+  const sleb = (x: number): void => {
+    for (;;) {
+      const v = x & 127;
+      x >>= 7;
+      if (x === 0 && !(v & 64)) return byte(v);
+      byte(v | 128);
+    }
+  };
+  const str = (s: string): void => {
+    u32(s.length);
+    for (let j = 0; j < s.length; j++) byte(s.charCodeAt(j));
+  };
+  const section = (id: number, content: number): void => {
+    byte(id);
+    u32(content);
+  };
   [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0].forEach(byte);
-  section(1, 4); byte(1); byte(0x60); byte(0); byte(0);                       // one type: no parameters, no results
-  section(2, importC); u32(1); str('env'); str('table'); byte(1); byte(0x70); byte(0); u32(n);   // env.table: funcref, at least n
-  section(3, funcC); u32(n); for (let i = 0; i < n; i++) byte(0);
-  section(7, exportC); u32(n);
+  section(1, 4);
+  byte(1);
+  byte(0x60);
+  byte(0);
+  byte(0); // one type: no parameters, no results
+  section(2, importC);
+  u32(1);
+  str('env');
+  str('table');
+  byte(1);
+  byte(0x70);
+  byte(0);
+  u32(n); // env.table: funcref, at least n
+  section(3, funcC);
+  u32(n);
+  for (let i = 0; i < n; i++) byte(0);
+  section(7, exportC);
+  u32(n);
   let at = 0;
-  for (let i = 0; i < n; i++) { const len = names[i]!.length; u32(len); for (let j = 0; j < len; j++) byte(text[at++]!); byte(0); u32(i); }
-  section(10, codeC); u32(n);
-  for (let i = 0; i < n; i++) { u32(6 + slebSize(i)); byte(0); byte(0x41); sleb(i); byte(0x11); byte(0); byte(0); byte(0x0b); }
+  for (let i = 0; i < n; i++) {
+    const len = names[i]!.length;
+    u32(len);
+    for (let j = 0; j < len; j++) byte(text[at++]!);
+    byte(0);
+    u32(i);
+  }
+  section(10, codeC);
+  u32(n);
+  for (let i = 0; i < n; i++) {
+    u32(6 + slebSize(i));
+    byte(0);
+    byte(0x41);
+    sleb(i);
+    byte(0x11);
+    byte(0);
+    byte(0);
+    byte(0x0b);
+  }
   if (p !== size) throw new Error('xmod: the forwarders module is not the size its sections say');
   return new WebAssembly.Module(b);
 }
@@ -194,7 +340,10 @@ export class XmodLoader {
     const mod = new WebAssembly.Module(code);
     const c: Record<string, unknown> = {};
     for (const i of WebAssembly.Module.imports(mod)) {
-      if (i.module !== 'c') throw new Error(`xmod: ${wasmPath} imports ${i.module}.${i.name}; only the engine's exports (module c) are supplied`);
+      if (i.module !== 'c')
+        throw new Error(
+          `xmod: ${wasmPath} imports ${i.module}.${i.name}; only the engine's exports (module c) are supplied`,
+        );
       // the link wraps some imports (link.rsp --wrap): a reference to the name goes to its __wrap_ function, as in the engine
       const v = ex[i.name] ?? ex[`__wrap_${i.name}`];
       if (v === undefined) throw new Error(`xmod: ${wasmPath} imports c.${i.name}, which the engine does not export`);
@@ -246,7 +395,12 @@ export class XmodLoader {
     this.dispatchCount = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
     this.dispatchFallback = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
     const inst = new WebAssembly.Instance(dispatcherModule(initial), {
-      env: { table: this.dispatchTable, mem: this.dispatchPages, count: this.dispatchCount, fallback: this.dispatchFallback },
+      env: {
+        table: this.dispatchTable,
+        mem: this.dispatchPages,
+        count: this.dispatchCount,
+        fallback: this.dispatchFallback,
+      },
     });
     return inst.exports.dispatch as DispatchFn;
   }
@@ -318,7 +472,11 @@ export function installXmod(imports: WebAssembly.Imports, module: WebAssembly.Mo
   if (imps.some((i) => i.module === 'env' && i.kind === 'function' && i.name === 'fle_xmod_dispatch_imp')) {
     env.fle_xmod_dispatch_imp = loader.bindDispatch();
   }
-  const names = [...new Set(imps.filter((i) => i.module === 'env' && i.kind === 'function' && i.name.startsWith('f_')).map((i) => i.name))];
+  const names = [
+    ...new Set(
+      imps.filter((i) => i.module === 'env' && i.kind === 'function' && i.name.startsWith('f_')).map((i) => i.name),
+    ),
+  ];
   // the forwarders are the prototype of env, not copies of its properties (405,737 copies took about a third of a second); the engine's imports are looked up through the prototype
   if (names.length) Object.setPrototypeOf(env, loader.bind(names));
 }

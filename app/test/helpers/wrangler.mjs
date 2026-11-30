@@ -9,7 +9,13 @@ import { freePort, run, start, wranglerEnv } from './proc.mjs';
 import { claimsFor, makeKey, signJwt } from './jwt.ts';
 
 export const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const CFG = JSON.parse(fs.readFileSync(path.join(APP, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '').replace(/,(\s*[}\]])/g, '$1'));
+const CFG = JSON.parse(
+  fs
+    .readFileSync(path.join(APP, 'wrangler.jsonc'), 'utf8')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\s\/\/ .*$/gm, '')
+    .replace(/,(\s*[}\]])/g, '$1'),
+);
 export const BUCKET = CFG.r2_buckets.find((b) => b.binding === 'ASSETS_BUCKET').bucket_name;
 export const PERF_BUCKET = CFG.r2_buckets.find((b) => b.binding === 'PERF_BUCKET').bucket_name; // decision 0224: the beacon bucket (binding PERF_BUCKET)
 const bin = (n) => path.join(APP, 'node_modules/.bin', n);
@@ -23,7 +29,17 @@ export function workDirOf(name) {
 
 // puts one object into the local R2 bucket (persisted under workDir/state, which `wrangler dev --persist-to` then reads)
 export async function putObject(workDir, key, file, { contentType, contentEncoding, cacheControl } = {}) {
-  const args = ['r2', 'object', 'put', `${BUCKET}/${key}`, '--local', '--persist-to', path.join(workDir, 'state'), '--file', file];
+  const args = [
+    'r2',
+    'object',
+    'put',
+    `${BUCKET}/${key}`,
+    '--local',
+    '--persist-to',
+    path.join(workDir, 'state'),
+    '--file',
+    file,
+  ];
   if (contentType) args.push('--content-type', contentType);
   if (contentEncoding) args.push('--content-encoding', contentEncoding);
   if (cacheControl) args.push('--cache-control', cacheControl);
@@ -32,7 +48,16 @@ export async function putObject(workDir, key, file, { contentType, contentEncodi
 
 // removes one object from the local R2 bucket (the dev server reads the same persisted state, so it sees the change on its next request)
 export async function deleteObject(workDir, key) {
-  const args = ['r2', 'object', 'delete', `${BUCKET}/${key}`, '--local', '--persist-to', path.join(workDir, 'state'), '--force'];
+  const args = [
+    'r2',
+    'object',
+    'delete',
+    `${BUCKET}/${key}`,
+    '--local',
+    '--persist-to',
+    path.join(workDir, 'state'),
+    '--force',
+  ];
   await run(bin('wrangler'), args, { cwd: APP, env: wranglerEnv(workDir), label: `r2 object delete ${key}` });
 }
 
@@ -44,7 +69,14 @@ export function listLocalKeys(workDir, prefix = 'perf/') {
   for (const f of fs.readdirSync(dir)) {
     if (!f.endsWith('.sqlite') || f === 'metadata.sqlite') continue;
     const db = new DatabaseSync(path.join(dir, f), { readOnly: true });
-    try { for (const r of db.prepare('SELECT key, size, http_metadata FROM _mf_objects WHERE key LIKE ? ORDER BY key').all(`${prefix}%`)) out.push({ key: r.key, size: r.size, contentType: JSON.parse(r.http_metadata ?? '{}').contentType ?? null }); } finally { db.close(); }
+    try {
+      for (const r of db
+        .prepare('SELECT key, size, http_metadata FROM _mf_objects WHERE key LIKE ? ORDER BY key')
+        .all(`${prefix}%`))
+        out.push({ key: r.key, size: r.size, contentType: JSON.parse(r.http_metadata ?? '{}').contentType ?? null });
+    } finally {
+      db.close();
+    }
   }
   return out;
 }
@@ -58,8 +90,13 @@ export async function getPerfObject(workDir, key) {
     const db = new DatabaseSync(path.join(dir, f), { readOnly: true });
     try {
       const row = db.prepare('SELECT blob_id FROM _mf_objects WHERE key = ?').get(key);
-      if (row?.blob_id) { const blob = path.join(workDir, 'state', 'v3', 'r2', PERF_BUCKET, 'blobs', row.blob_id); return fs.existsSync(blob) ? fs.readFileSync(blob, 'utf8') : null; }
-    } finally { db.close(); }
+      if (row?.blob_id) {
+        const blob = path.join(workDir, 'state', 'v3', 'r2', PERF_BUCKET, 'blobs', row.blob_id);
+        return fs.existsSync(blob) ? fs.readFileSync(blob, 'utf8') : null;
+      }
+    } finally {
+      db.close();
+    }
   }
   return null;
 }
@@ -71,7 +108,8 @@ export const ACCESS_TEAM = 'test-team.example.com';
 export const ACCESS_AUD = 'aud-tag-0123456789abcdef';
 
 export async function startAccessKeys() {
-  const key = await makeKey('kid-current'), stranger = await makeKey('kid-current');
+  const key = await makeKey('kid-current'),
+    stranger = await makeKey('kid-current');
   const now = Math.floor(Date.now() / 1000);
   const tokens = {
     valid: await signJwt(key, claimsFor(ACCESS_TEAM, ACCESS_AUD, now)),
@@ -83,9 +121,20 @@ export async function startAccessKeys() {
   };
   const port = await freePort();
   let hits = 0;
-  const server = http.createServer((req, res) => { hits++; res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ keys: [key.jwk] })); });
+  const server = http.createServer((req, res) => {
+    hits++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ keys: [key.jwk] }));
+  });
   await new Promise((r) => server.listen(port, '127.0.0.1', r));
-  return { team: ACCESS_TEAM, aud: ACCESS_AUD, certsUrl: `http://127.0.0.1:${port}/cdn-cgi/access/certs`, tokens, hits: () => hits, stop: () => new Promise((r) => server.close(r)) };
+  return {
+    team: ACCESS_TEAM,
+    aud: ACCESS_AUD,
+    certsUrl: `http://127.0.0.1:${port}/cdn-cgi/access/certs`,
+    tokens,
+    hits: () => hits,
+    stop: () => new Promise((r) => server.close(r)),
+  };
 }
 
 export async function startAccessProxy(targetUrl, token) {
@@ -93,12 +142,28 @@ export async function startAccessProxy(targetUrl, token) {
   const port = await freePort();
   const server = http.createServer((req, res) => {
     const headers = { ...req.headers, host: target.host, 'cf-access-jwt-assertion': token };
-    const up = http.request({ host: target.hostname, port: target.port, path: req.url, method: req.method, headers }, (r) => { res.writeHead(r.statusCode ?? 502, r.headers); r.pipe(res); });
-    up.on('error', (e) => { if (!res.headersSent) res.writeHead(502); res.end(String(e)); });
+    const up = http.request(
+      { host: target.hostname, port: target.port, path: req.url, method: req.method, headers },
+      (r) => {
+        res.writeHead(r.statusCode ?? 502, r.headers);
+        r.pipe(res);
+      },
+    );
+    up.on('error', (e) => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end(String(e));
+    });
     req.pipe(up);
   });
   await new Promise((r) => server.listen(port, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${port}`, stop: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    stop: () =>
+      new Promise((r) => {
+        server.closeAllConnections();
+        server.close(r);
+      }),
+  };
 }
 
 // opts.config: another wrangler config (decision 0224: a Worker WITHOUT the PERF_BUCKET binding)
@@ -107,16 +172,42 @@ export async function startAccessProxy(targetUrl, token) {
 export async function startWorker(workDir, vars = {}, opts = {}) {
   const port = await freePort();
   const inspector = await freePort();
-  const keys = opts.unconfigured ? null : (opts.keys ?? await startAccessKeys());
-  const all = keys ? { ACCESS_TEAM_DOMAIN: keys.team, ACCESS_AUD: keys.aud, ACCESS_CERTS_URL: keys.certsUrl, ...vars } : { ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '', ...vars };
-  const args = ['dev', '--local', ...(opts.config ? ['--config', opts.config] : []), '--ip', '127.0.0.1', '--port', String(port), '--inspector-port', String(inspector), '--persist-to', path.join(workDir, 'state')];
+  const keys = opts.unconfigured ? null : (opts.keys ?? (await startAccessKeys()));
+  const all = keys
+    ? { ACCESS_TEAM_DOMAIN: keys.team, ACCESS_AUD: keys.aud, ACCESS_CERTS_URL: keys.certsUrl, ...vars }
+    : { ACCESS_TEAM_DOMAIN: '', ACCESS_AUD: '', ...vars };
+  const args = [
+    'dev',
+    '--local',
+    ...(opts.config ? ['--config', opts.config] : []),
+    '--ip',
+    '127.0.0.1',
+    '--port',
+    String(port),
+    '--inspector-port',
+    String(inspector),
+    '--persist-to',
+    path.join(workDir, 'state'),
+  ];
   for (const [k, v] of Object.entries(all)) args.push('--var', `${k}:${v}`);
-  const w = start(bin('wrangler'), args, { cwd: APP, env: wranglerEnv(workDir), ready: /Ready on http/, label: 'wrangler dev' });
+  const w = start(bin('wrangler'), args, {
+    cwd: APP,
+    env: wranglerEnv(workDir),
+    ready: /Ready on http/,
+    label: 'wrangler dev',
+  });
   await w.ready;
   const directUrl = `http://127.0.0.1:${port}`;
   const proxy = keys ? await startAccessProxy(directUrl, keys.tokens.valid) : null;
   return {
-    url: proxy ? proxy.url : directUrl, directUrl, keys, output: w.output,
-    stop: async () => { await proxy?.stop(); await w.stop(); if (keys && !opts.keys) await keys.stop(); },
+    url: proxy ? proxy.url : directUrl,
+    directUrl,
+    keys,
+    output: w.output,
+    stop: async () => {
+      await proxy?.stop();
+      await w.stop();
+      if (keys && !opts.keys) await keys.stop();
+    },
   };
 }

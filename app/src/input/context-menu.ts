@@ -5,5 +5,11 @@
 
 /** cancels the browser's context menu for every element under `target` (the document of the page, or the window of a frame) */
 export function suppressContextMenu(target: Pick<EventTarget, 'addEventListener'>): void {
-  target.addEventListener('contextmenu', (e) => { e.preventDefault(); }, true);
+  target.addEventListener(
+    'contextmenu',
+    (e) => {
+      e.preventDefault();
+    },
+    true,
+  );
 }

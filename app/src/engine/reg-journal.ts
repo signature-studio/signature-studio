@@ -60,11 +60,14 @@ export class RegJournal {
   private size = 0;
 
   /** the bytes of the live records */
-  get liveBytes(): number { return this.size; }
+  get liveBytes(): number {
+    return this.size;
+  }
 
   /** the records of `buf`, in order; a record cut short at the end is left out (`dropped`: the bytes that were left out) */
   load(buf: Uint8Array): { records: number; dropped: number } {
-    let at = 0, records = 0;
+    let at = 0,
+      records = 0;
     while (at < buf.length) {
       const r = parseRecord(buf, at);
       if (r === null) break;
@@ -87,15 +90,17 @@ export class RegJournal {
       this.set(dirId(r.key), r.bytes);
     } else if (r.op === REG_OP.fileDel) {
       // the file or the directory tree at the path leaves the live set (the deletion itself is not kept: nothing is seeded under the profile)
-      const f = fileId(r.key), d = dirId(r.key);
-      for (const id of [...this.live.keys()]) {
+      const f = fileId(r.key),
+        d = dirId(r.key);
+      for (const id of Array.from(this.live.keys())) {
         if (id === f || id === d || id.startsWith(`${f}\\`) || id.startsWith(`${d}\\`)) this.delete(id);
       }
     } else {
       // the key and what is under it leave the live set; the deletion of the key itself stays as a record
-      const k = fold(r.key), own = keyId(r.key);
+      const k = fold(r.key),
+        own = keyId(r.key);
       const under = [`k\u0000${k}\\`, `v\u0000${k}\\`, `v\u0000${k}\u0000`];
-      for (const id of [...this.live.keys()]) {
+      for (const id of Array.from(this.live.keys())) {
         if (id === own || under.some((p) => id.startsWith(p))) this.delete(id);
       }
       this.set(own, r.bytes);

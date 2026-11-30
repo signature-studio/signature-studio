@@ -30,7 +30,8 @@ const TIME_ORIGIN = performance.timeOrigin;
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
 const post = (m: FromWorker, transfer: Transferable[] = []): void => self.postMessage(m, transfer);
 const log = (level: 'info' | 'warn' | 'error', text: string): void => post({ t: 'log', level, text });
-const mark = (name: string, detail?: Record<string, unknown>): void => post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
+const mark = (name: string, detail?: Record<string, unknown>): void =>
+  post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
 
 /** Issue #1314: how long a read of a lazy file waits for its bytes before it fails (lazy-file.ts) */
 const LAZY_TIMEOUT_MS = 120000;
@@ -78,30 +79,72 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
 
 async function handle(m: ToWorker): Promise<void> {
   switch (m.cmd) {
-    case 'init': await init(m); break;
-    case 'start': void start(); break;
-    case 'end-idle': if (fruity && !(driver ? driver.end() : fruity.endIdle())) log('warn', 'the engine is not idle: nothing to end'); break;
-    case 'input': onInput(m.seq, m.tPage, m.ev); break;
-    case 'filedlg-answer': onFileDlgAnswer(m.id, m.answer); break;
-    case 'desk-dump': deskDump(false); break;
-    case 'desk-peek': deskDump(true); break;
-    case 'guest-text': guestText(m.markers, m.radius); break;
-    case 'settings-redraw': if (fruity?.redrawTree(m.lid)) driver?.wake(); break;
-    case 'window-api-trace': fruity?.windowApiTrace(m.on); break;
-    case 'hz': hzWanted = m.hz; activeHz = m.hz; ensureDriver()?.setHz(m.hz); break;   // Issue #1402: the engine is paced at the page's rate from its next idle
-    case 'webview2-loaded': onWebView2Loaded(); break;
-    case 'webview2-message': log('info', `the page posted a message to the engine's WebView2 (${m.json.length} characters): the engine has no WebMessageReceived model yet, so it is not delivered`); break;
-    case 'clipboard-text': fruity?.answerClipRead(m.id, m.text); break;   // #1389: the engine waits for this answer (its JSPI import)
-    case 'exit-request': onExitRequest(); break;
-    case 'clipboard-probe-answer': fruity?.answerClipProbe(m.id, m.has); break;   // #1406: the engine waits for this answer (a question about the formats)
-    case 'ping': post({ t: 'pong', id: m.id }); break;
+    case 'init':
+      await init(m);
+      break;
+    case 'start':
+      void start();
+      break;
+    case 'end-idle':
+      if (fruity && !(driver ? driver.end() : fruity.endIdle())) log('warn', 'the engine is not idle: nothing to end');
+      break;
+    case 'input':
+      onInput(m.seq, m.tPage, m.ev);
+      break;
+    case 'filedlg-answer':
+      onFileDlgAnswer(m.id, m.answer);
+      break;
+    case 'desk-dump':
+      deskDump(false);
+      break;
+    case 'desk-peek':
+      deskDump(true);
+      break;
+    case 'guest-text':
+      guestText(m.markers, m.radius);
+      break;
+    case 'settings-redraw':
+      if (fruity?.redrawTree(m.lid)) driver?.wake();
+      break;
+    case 'window-api-trace':
+      fruity?.windowApiTrace(m.on);
+      break;
+    case 'hz':
+      hzWanted = m.hz;
+      activeHz = m.hz;
+      ensureDriver()?.setHz(m.hz);
+      break; // Issue #1402: the engine is paced at the page's rate from its next idle
+    case 'webview2-loaded':
+      onWebView2Loaded();
+      break;
+    case 'webview2-message':
+      log(
+        'info',
+        `the page posted a message to the engine's WebView2 (${m.json.length} characters): the engine has no WebMessageReceived model yet, so it is not delivered`,
+      );
+      break;
+    case 'clipboard-text':
+      fruity?.answerClipRead(m.id, m.text);
+      break; // #1389: the engine waits for this answer (its JSPI import)
+    case 'exit-request':
+      onExitRequest();
+      break;
+    case 'clipboard-probe-answer':
+      fruity?.answerClipProbe(m.id, m.has);
+      break; // #1406: the engine waits for this answer (a question about the formats)
+    case 'ping':
+      post({ t: 'pong', id: m.id });
+      break;
   }
 }
 
 // Issue #1362: the page's face has loaded the document of a Navigate. The engine's page event is set, and the engine is woken if it waits: its idle fires the navigation's events (fle_wv2_pump)
 function onWebView2Loaded(): void {
   if (!fruity) return;
-  if (!fruity.wv2Loaded()) { log('warn', 'this engine build has no WebView2 page export (fle_g3_wv2_loaded): the navigation is not completed'); return; }
+  if (!fruity.wv2Loaded()) {
+    log('warn', 'this engine build has no WebView2 page export (fle_g3_wv2_loaded): the navigation is not completed');
+    return;
+  }
   driver?.wake();
 }
 
@@ -118,14 +161,16 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   recentList = regState ? recentListOf(regState.saved) : [];
   const host: FruityHost = {
     regSaved: () => regState?.saved ?? null,
-    regPut: (record) => { regState?.put(record); },
+    regPut: (record) => {
+      regState?.put(record);
+    },
     mark,
     stdout: (line) => pushLog('out', line),
     stderr: (line) => {
       pushLog('err', line);
-      const r = IMAGE_READ.exec(line);   // Issue #1341: the read of a real module's image, with the page's time (the line's own clock is the engine's)
+      const r = IMAGE_READ.exec(line); // Issue #1341: the read of a real module's image, with the page's time (the line's own clock is the engine's)
       if (r) mark('image_read', { name: r[1], requested: r[2] === '1' });
-      const w = webView2Message(line);   // Issue #1362: what the WebView2 model was asked, for the page's face of the Browser panel
+      const w = webView2Message(line); // Issue #1362: what the WebView2 model was asked, for the page's face of the Browser panel
       if (w) {
         if (w.op === 'bounds' || w.op === 'visible') frontDirty = true;
         post(w);
@@ -133,14 +178,19 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     },
     log,
     idle: onEngineIdle,
-    fileDlg: (id, request) => { mark('filedlg_request', { id }); post({ t: 'filedlg-request', id, request: request as FileDlgRequest }); },
+    fileDlg: (id, request) => {
+      mark('filedlg_request', { id });
+      post({ t: 'filedlg-request', id, request: request as FileDlgRequest });
+    },
     fileDlgProgress: (id, done, total) => post({ t: 'filedlg-progress', id, done, total }),
-    clipWrite: (text) => post({ t: 'clipboard-write', text }),   // #1389: the engine's Copy goes to the page
-    clipRead: (id) => post({ t: 'clipboard-read', id }),        // #1389: the engine's Paste asks the page for the clipboard text
-    clipProbe: (id) => post({ t: 'clipboard-probe', id }),      // #1406: the engine's question about the formats asks the page whether there is text
+    clipWrite: (text) => post({ t: 'clipboard-write', text }), // #1389: the engine's Copy goes to the page
+    clipRead: (id) => post({ t: 'clipboard-read', id }), // #1389: the engine's Paste asks the page for the clipboard text
+    clipProbe: (id) => post({ t: 'clipboard-probe', id }), // #1406: the engine's question about the formats asks the page whether there is text
     inputPoll,
     inputDone,
-    onOsWake: () => { driver?.wake(); },
+    onOsWake: () => {
+      driver?.wake();
+    },
     deskPoll: deskNotify,
   };
   // the engine reads its packs from the bytes the page loaded (decision 0221: the libc file calls are answered from them)
@@ -149,13 +199,19 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   mark('pack_source_dll', { how: 'memory' });
   mark('pack_source_seed', { how: 'memory' });
   // Issue #1314: the lazy files are in the host files from the start; a read that comes before their bytes signals 'lazy-need' immediately and waits for delivery (lazy-file.ts)
-  const lazy = (m.assets.lazy ?? []).map((l) => new LazyFileSource(l, {
-    timeoutMs: LAZY_TIMEOUT_MS,
-    onNeed: (path) => post({ t: 'lazy-need', path }),
-    onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
-  }));
+  const lazy = (m.assets.lazy ?? []).map(
+    (l) =>
+      new LazyFileSource(l, {
+        timeoutMs: LAZY_TIMEOUT_MS,
+        onNeed: (path) => post({ t: 'lazy-need', path }),
+        onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
+      }),
+  );
   fruity = await FruityEngine.create(m.manifest, { module: m.assets.module, seed: seedPack, dll: dllPack, lazy }, host);
-  log('info', `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`);
+  log(
+    'info',
+    `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`,
+  );
   post({ t: 'ready', kind: m.manifest.engine.kind });
 }
 
@@ -175,63 +231,95 @@ function ensureDriver(): IdleDriver | null {
   // a MessageChannel turn has no nested-timer clamp (setTimeout nested more than 5 deep waits at least 4 ms); one bounce is pending at a time
   const turns = new MessageChannel();
   let bounce: (() => void) | null = null;
-  turns.port1.onmessage = () => { const f = bounce; bounce = null; f?.(); };
-  driver = new IdleDriver(input, {
-    deliver: (code) => fruity?.deliver(code) ?? false,
-    now: () => nowAbs(),
-    setTimer: (fn, ms) => deadlineWait(fn, ms),
-    clearTimer: (h) => cancelDeadlineWait(h as DeadlineWait),
-    yieldTurn: (fn) => { bounce = fn; turns.port2.postMessage(0); },
-  }, {
-    processed: (list, tIdle) => {
-      inlineSettledCount = 0;
-      inlineSince = 0;
-      flushLogs();
-      const expanded: { seq: number; tPage: number; tInject: number; tIdle: number }[] = [];
-      for (const x of list) {
-        const extra = mergedMoveSeqs.get(x.seq);
-        if (extra) {
-          mergedMoveSeqs.delete(x.seq);
-          for (const m of extra) expanded.push({ seq: m.seq, tPage: m.tPage, tInject: x.tInject, tIdle });
+  turns.port1.onmessage = () => {
+    const f = bounce;
+    bounce = null;
+    f?.();
+  };
+  driver = new IdleDriver(
+    input,
+    {
+      deliver: (code) => fruity?.deliver(code) ?? false,
+      now: () => nowAbs(),
+      setTimer: (fn, ms) => deadlineWait(fn, ms),
+      clearTimer: (h) => cancelDeadlineWait(h as DeadlineWait),
+      yieldTurn: (fn) => {
+        bounce = fn;
+        turns.port2.postMessage(0);
+      },
+    },
+    {
+      processed: (list, tIdle) => {
+        inlineSettledCount = 0;
+        inlineSince = 0;
+        flushLogs();
+        const expanded: { seq: number; tPage: number; tInject: number; tIdle: number }[] = [];
+        for (const x of list) {
+          const extra = mergedMoveSeqs.get(x.seq);
+          if (extra) {
+            mergedMoveSeqs.delete(x.seq);
+            for (const m of extra) expanded.push({ seq: m.seq, tPage: m.tPage, tInject: x.tInject, tIdle });
+          }
+          expanded.push({ seq: x.seq, tPage: x.tPage, tInject: x.tInject, tIdle });
         }
-        expanded.push({ seq: x.seq, tPage: x.tPage, tInject: x.tInject, tIdle });
-      }
-      post({ t: 'input-done', items: expanded });
-      // decision 0223: what the engine drew in answer to the input is shown now when the render Worker wants a frame or after a brief quiet gap; otherwise attach seqs to the next rAF present to avoid mid-rAF duplicate uploads
-      if (deskReady) {
-        const seqs = expanded.map((x) => x.seq);
-        try {
-          const now = performance.now();
-          const swBlocked = gate?.presenter === PRESENTER_IMAGE && now - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
-          if (!gate?.busy && !swBlocked && (gate?.want || now - lastWantAt >= 12)) deskTick(false, seqs);
-          else pushDeferredAnswers(seqs);
-        } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
-      }
+        post({ t: 'input-done', items: expanded });
+        // decision 0223: what the engine drew in answer to the input is shown now when the render Worker wants a frame or after a brief quiet gap; otherwise attach seqs to the next rAF present to avoid mid-rAF duplicate uploads
+        if (deskReady) {
+          const seqs = expanded.map((x) => x.seq);
+          try {
+            const now = performance.now();
+            const swBlocked = gate?.presenter === PRESENTER_IMAGE && now - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
+            if (!gate?.busy && !swBlocked && (gate?.want || now - lastWantAt >= 12)) deskTick(false, seqs);
+            else pushDeferredAnswers(seqs);
+          } catch (e) {
+            log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+          }
+        }
+      },
+      dropped: (seq, reason) => {
+        const extra = mergedMoveSeqs.get(seq);
+        if (extra) {
+          mergedMoveSeqs.delete(seq);
+          for (const m of extra) post({ t: 'input-dropped', seq: m.seq, reason });
+        }
+        post({ t: 'input-dropped', seq, reason });
+      },
+      resumed: (_code, abs, why) => {
+        if (reports.resume(why)) post({ t: 'resume', abs, why });
+      },
+      // reported here, before the driver decides what the engine does next: the page must see this idle before the resume that may follow it at once (decision 0170: the next deadline is often already due)
+      idle: (n, now, next, busyMs, at) => {
+        reportIdle(n, now, next, busyMs, at);
+      },
+      lagCut: (ticks) => {
+        lagCutTicks += ticks;
+        const at = performance.now();
+        if (at - lastLagLog > 5000) {
+          lastLagLog = at;
+          log(
+            'warn',
+            `the virtual clock fell ${(lagCutTicks / 10000).toFixed(0)} ms further behind the wall clock than the cap allows (S-clk-maxlag); it stays behind (no virtual time is skipped)`,
+          );
+          lagCutTicks = 0;
+        }
+      },
     },
-    dropped: (seq, reason) => {
-      const extra = mergedMoveSeqs.get(seq);
-      if (extra) {
-        mergedMoveSeqs.delete(seq);
-        for (const m of extra) post({ t: 'input-dropped', seq: m.seq, reason });
-      }
-      post({ t: 'input-dropped', seq, reason });
-    },
-    resumed: (_code, abs, why) => { if (reports.resume(why)) post({ t: 'resume', abs, why }); },
-    // reported here, before the driver decides what the engine does next: the page must see this idle before the resume that may follow it at once (decision 0170: the next deadline is often already due)
-    idle: (n, now, next, busyMs, at) => { reportIdle(n, now, next, busyMs, at); },
-    lagCut: (ticks) => {
-      lagCutTicks += ticks;
-      const at = performance.now();
-      if (at - lastLagLog > 5000) { lastLagLog = at; log('warn', `the virtual clock fell ${(lagCutTicks / 10000).toFixed(0)} ms further behind the wall clock than the cap allows (S-clk-maxlag); it stays behind (no virtual time is skipped)`); lagCutTicks = 0; }
-    },
-  }, { maxLeadMs: 1, maxLagMs: 50 });
+    { maxLeadMs: 1, maxLagMs: 50 },
+  );
   if (hzWanted !== null) driver.setHz(hzWanted);
   return driver;
 }
 
 function onInput(seq: number, tPage: number, ev: import('../input/events.ts').RawInput): void {
   ensureDriver();
-  if (!driver) { post({ t: 'input-dropped', seq, reason: 'this engine build has no input exports (it was built before decision 0136)' }); return; }
+  if (!driver) {
+    post({
+      t: 'input-dropped',
+      seq,
+      reason: 'this engine build has no input exports (it was built before decision 0136)',
+    });
+    return;
+  }
   driver.submit(ev, seq, tPage);
 }
 
@@ -239,12 +327,18 @@ function onInput(seq: number, tPage: number, ev: import('../input/events.ts').Ra
 // Before: an input waited in the ring until the engine reached an idle (the Worker's event loop ran only then), 133 ms (median, a click during playback) when the mixer is behind real time. Now the runtime takes the records at its next
 // scheduler point and queues them with the functions the exports use; this file stages the records into the runtime's buffer and keeps the books; the answer (a present that changed a pixel) is tried every INLINE_TRY_MS from here
 // too, since the Worker's own turn comes only at the idle. Nothing here calls a wasm export except deskTick (the present), which the idle path calls as well.
-const RING_REC = 8, INLINE_TRY_MS = 4, INLINE_GIVEUP_MS = 150, MID_PAINT_DEFER_MS = 16;
+const RING_REC = 8,
+  INLINE_TRY_MS = 4,
+  INLINE_GIVEUP_MS = 150,
+  MID_PAINT_DEFER_MS = 16;
 let midPaintSince = 0;
 function sceneReadyToPresent(api: DeskApi | null): boolean {
   if (!deskScene || !api?.sceneDirty) return true;
   const d = api.sceneDirty();
-  if (d === 0) { midPaintSince = 0; return false; }
+  if (d === 0) {
+    midPaintSince = 0;
+    return false;
+  }
   if (d === 2) {
     const now = performance.now();
     if (midPaintSince === 0) midPaintSince = now;
@@ -254,7 +348,10 @@ function sceneReadyToPresent(api: DeskApi | null): boolean {
   return true;
 }
 type StagedSeq = { seq: number; tPage: number };
-type SchedulableInput = import('../input/events.ts').MouseRaw | import('../input/events.ts').KeyRaw | import('../input/events.ts').DisplayRaw;
+type SchedulableInput =
+  | import('../input/events.ts').MouseRaw
+  | import('../input/events.ts').KeyRaw
+  | import('../input/events.ts').DisplayRaw;
 let pendingMove: { ev: import('../input/events.ts').MouseRaw; seqs: StagedSeq[] } | null = null;
 let lastMoveInjectAt = 0;
 let moveFlushTimer: DeadlineWait | null = null;
@@ -283,9 +380,14 @@ function takeDeferredAnswers(now: number): number[] | undefined {
 // decision 0280, L1c (PROVISIONAL): which present may answer an inline input. The runtime writes fle_input_settled() into the word after the records (fruity_idle.c): 1 = the guest has taken every event the page sent out of its queue, has retrieved every message made of
 // them, and the thread that did waits in its message loop again. An input is answered only by a present that was started after a scheduler point that reported 1 (the picture then holds what the guest drew for it); a present before that, which shows
 // only another change (the playhead), does not answer. No class name, no window kind.
-let inlineSettledCount = 0, memI32Buf: ArrayBuffer | null = null, memI32View: Int32Array | null = null;
+let inlineSettledCount = 0,
+  memI32Buf: ArrayBuffer | null = null,
+  memI32View: Int32Array | null = null;
 function ensureMemI32(mem: WebAssembly.Memory): Int32Array {
-  if (memI32Buf !== mem.buffer) { memI32Buf = mem.buffer; memI32View = new Int32Array(memI32Buf); }
+  if (memI32Buf !== mem.buffer) {
+    memI32Buf = mem.buffer;
+    memI32View = new Int32Array(memI32Buf);
+  }
   return memI32View as Int32Array;
 }
 function readSettled(ptr: number, max: number): number {
@@ -304,41 +406,75 @@ function serviceRenderWant(): void {
   if (mode === PRESENTER_SCENE) sceneOn();
   const api = compositor();
   if (!sceneReadyToPresent(api)) return;
-  try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+  try {
+    deskTick(false);
+  } catch (e) {
+    log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+  }
 }
 function clearMoveTimer(): void {
-  if (moveFlushTimer !== null) { cancelDeadlineWait(moveFlushTimer); moveFlushTimer = null; }
+  if (moveFlushTimer !== null) {
+    cancelDeadlineWait(moveFlushTimer);
+    moveFlushTimer = null;
+  }
 }
 function inputPoll(ptr: number, max: number): number {
   noteSwitch(true);
   sendDeskReady();
-  serviceRenderWant();   // honour render-worker rAF wants during startup (splash) as well as steady state
-  deskPoll();            // fallback during long non-idle runs when rAF want hasn't arrived yet
-  const d = driver, mem = fruity?.memory;
+  serviceRenderWant(); // honour render-worker rAF wants during startup (splash) as well as steady state
+  deskPoll(); // fallback during long non-idle runs when rAF want hasn't arrived yet
+  const d = driver,
+    mem = fruity?.memory;
   if (!ring || !d || !d.ready || !mem) return 0;
   const settled = readSettled(ptr, max) === 1;
   if (d.awaitingCount > inlineSettledCount && inlineSince !== 0 && settled) {
     inlineSettledCount = d.awaitingCount;
   }
-  if (ring.pending === 0 && pendingMove === null) { if (d.awaitingCount > 0) answerInline(); return 0; }
-  const i32 = ensureMemI32(mem), base = ptr >>> 2;
+  if (ring.pending === 0 && pendingMove === null) {
+    if (d.awaitingCount > 0) answerInline();
+    return 0;
+  }
+  const i32 = ensureMemI32(mem),
+    base = ptr >>> 2;
   inlineStaged.length = 0;
   const stage = (ev: SchedulableInput, seqs: StagedSeq[]): void => {
     const o = base + inlineStaged.length * RING_REC;
-    if (ev.k === 'mouse') { i32[o] = 1; i32[o + 1] = ev.kind; i32[o + 2] = ev.x; i32[o + 3] = ev.y; i32[o + 4] = ev.data; }
-    else if (ev.k === 'key') { i32[o] = 2; i32[o + 1] = ev.kind; i32[o + 2] = ev.vk; i32[o + 3] = ev.scan; i32[o + 4] = ev.ext; }
-    else { i32[o] = 3; i32[o + 1] = ev.kind; i32[o + 2] = ev.width; i32[o + 3] = ev.height; i32[o + 4] = 0; }
-    i32[o + 5] = seqs[seqs.length - 1]!.seq; i32[o + 6] = 0; i32[o + 7] = 0;
+    if (ev.k === 'mouse') {
+      i32[o] = 1;
+      i32[o + 1] = ev.kind;
+      i32[o + 2] = ev.x;
+      i32[o + 3] = ev.y;
+      i32[o + 4] = ev.data;
+    } else if (ev.k === 'key') {
+      i32[o] = 2;
+      i32[o + 1] = ev.kind;
+      i32[o + 2] = ev.vk;
+      i32[o + 3] = ev.scan;
+      i32[o + 4] = ev.ext;
+    } else {
+      i32[o] = 3;
+      i32[o + 1] = ev.kind;
+      i32[o + 2] = ev.width;
+      i32[o + 3] = ev.height;
+      i32[o + 4] = 0;
+    }
+    i32[o + 5] = seqs[seqs.length - 1]!.seq;
+    i32[o + 6] = 0;
+    i32[o + 7] = 0;
     inlineStaged.push({ ev, seqs });
   };
   let drained = false;
   ring.drainN(Infinity, (r) => {
     const e = r.ev;
-    if (!takenAtSchedulerPoint(e)) return false;   // syscmd and any later kind stay in the ring (with what follows them) for the IdleDriver at the next idle
+    if (!takenAtSchedulerPoint(e)) return false; // syscmd and any later kind stay in the ring (with what follows them) for the IdleDriver at the next idle
     drained = true;
     if (e.k === 'mouse' && e.kind === IN.MOVE) {
       if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
-      else { pendingMove.ev = e; pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage }); d.noteMerged(1); }
+      else {
+        pendingMove.ev = e;
+        pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage });
+        d.noteMerged(1);
+      }
       return true;
     }
     const needSlots = pendingMove !== null ? 2 : 1;
@@ -365,13 +501,19 @@ function inputPoll(ptr: number, max: number): number {
     }
   }
   if (drained) deskCounters.ringReads++;
-  if (inlineStaged.length === 0 && d.awaitingCount > 0) answerInline();   // a record that stays in the ring (a syscmd waiting for the idle) must not stop the answers of the inputs taken before it
+  if (inlineStaged.length === 0 && d.awaitingCount > 0) answerInline(); // a record that stays in the ring (a syscmd waiting for the idle) must not stop the answers of the inputs taken before it
   return inlineStaged.length;
 }
 function inputDone(ptr: number, n: number): void {
-  const d = driver, mem = fruity?.memory;
-  if (!d || !mem) { inlineStaged.length = 0; return; }
-  const i32 = ensureMemI32(mem), base = ptr >>> 2, at = nowAbs();
+  const d = driver,
+    mem = fruity?.memory;
+  if (!d || !mem) {
+    inlineStaged.length = 0;
+    return;
+  }
+  const i32 = ensureMemI32(mem),
+    base = ptr >>> 2,
+    at = nowAbs();
   const done: { seq: number; tPage: number; tInject: number; ev: import('../input/events.ts').RawInput }[] = [];
   for (let i = 0; i < n; i++) {
     const st = inlineStaged[i];
@@ -383,7 +525,10 @@ function inputDone(ptr: number, n: number): void {
     }
   }
   inlineStaged.length = 0;
-  if (done.length > 0) { if (d.awaitingCount === 0) inlineSince = performance.now(); d.injectedInline(done); }
+  if (done.length > 0) {
+    if (d.awaitingCount === 0) inlineSince = performance.now();
+    d.injectedInline(done);
+  }
 }
 // the answer to the inputs the runtime took inline: the first compose that changed a pixel after the injection, by whichever path made it (this function, the render Worker's question: deskTick calls completeInline when it changes
 // something and inputs await); this function tries a compose every INLINE_TRY_MS, and after INLINE_GIVEUP_MS without a change the inputs are finished without an answer (an input that changes no pixel)
@@ -403,15 +548,26 @@ function answerInline(): void {
   const d = driver;
   if (!d || d.awaitingCount === 0 || !deskReady || inlineSince === 0) return;
   const t = performance.now();
-  if (inlineSettledCount === 0) { if (t - inlineSince >= INLINE_GIVEUP_MS) completeInline(false); return; }
+  if (inlineSettledCount === 0) {
+    if (t - inlineSince >= INLINE_GIVEUP_MS) completeInline(false);
+    return;
+  }
   const swBlocked = gate?.presenter === PRESENTER_IMAGE && t - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
   if (!gate?.busy && !swBlocked && sceneReadyToPresent(compositor())) {
     if (gate?.want) {
       inlineTryAt = t;
-      try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+      try {
+        deskTick(false);
+      } catch (e) {
+        log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+      }
     } else if (t - inlineTryAt >= INLINE_TRY_MS && t - lastWantAt >= 12) {
       inlineTryAt = t;
-      try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+      try {
+        deskTick(false);
+      } catch (e) {
+        log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+      }
     }
   }
   if (d.awaitingCount > 0 && performance.now() - inlineSince >= INLINE_GIVEUP_MS) completeInline(false);
@@ -421,14 +577,35 @@ function answerInline(): void {
 function reportIdle(n: number, nowTicks: number, nextTicks: number, busyMs: number | null, abs: number): void {
   if (!reports.idle(n, abs)) return;
   const caps = { input: driver !== null, appview: fruity?.hasAppView ?? false, display: fruity?.hasDisplay ?? false };
-  post({ t: 'idle', n, now: nowTicks, next: nextTicks, busyMs, abs, caps, stats: driver?.stats ?? { ...newDriverStats(), idleCount: n }, queued: driver?.queued ?? 0, ...(checkpoints.length ? { trace: checkpoints.splice(0) } : {}), memBytes: curMemory()?.buffer.byteLength, dwm: fruity?.dwmFlushes() ?? null, ...(fruity?.hostFileStats ? { hostFiles: fruity.hostFileStats } : {}) });
+  post({
+    t: 'idle',
+    n,
+    now: nowTicks,
+    next: nextTicks,
+    busyMs,
+    abs,
+    caps,
+    stats: driver?.stats ?? { ...newDriverStats(), idleCount: n },
+    queued: driver?.queued ?? 0,
+    ...(checkpoints.length ? { trace: checkpoints.splice(0) } : {}),
+    memBytes: curMemory()?.buffer.byteLength,
+    dwm: fruity?.dwmFlushes() ?? null,
+    ...(fruity?.hostFileStats ? { hostFiles: fruity.hostFileStats } : {}),
+  });
 }
 
 // the engine is waiting: then let the driver decide (give queued input, or wait for the engine's next deadline). The picture is not composed here (C-2): the render Worker asks for it (onRender 'want'), and its own frame loop
 // is not held back by the engine's business, which is what the idle used to do with a compose every 20 ms while nothing moved
 function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
   idleAt = performance.now();
-  if (!startMarked) { startMarked = true; mark('start_counts', { ...startCounts, writes: fruity?.deskWrites() ?? null, sites: fruity?.deskWriteSites() ?? null }); }
+  if (!startMarked) {
+    startMarked = true;
+    mark('start_counts', {
+      ...startCounts,
+      writes: fruity?.deskWrites() ?? null,
+      sites: fruity?.deskWriteSites() ?? null,
+    });
+  }
   const ck = trace.push(n, nowTicks, nextTicks);
   if (ck) checkpoints.push(ck);
   flushLogs();
@@ -447,9 +624,14 @@ function onEngineIdle(n: number, nowTicks: number, nextTicks: number): void {
 // when it returns, so a record written while the engine runs is taken at the next idle, as before
 let inputWaiting = false;
 function armInputWait(): void {
-  if (inputWaiting || !ring || !driver) return;   // without a driver nothing takes the records: a wait for them would return at once, again and again
+  if (inputWaiting || !ring || !driver) return; // without a driver nothing takes the records: a wait for them would return at once, again and again
   inputWaiting = true;
-  void ring.waitForWrite().then(() => { inputWaiting = false; deskCounters.wakes++; drainRing(); armInputWait(); });
+  void ring.waitForWrite().then(() => {
+    inputWaiting = false;
+    deskCounters.wakes++;
+    drainRing();
+    armInputWait();
+  });
 }
 
 // ---- decision 0193: the engine's file dialogs. The engine is suspended in Show() (JSPI) while the page asks the person; the answer arrives as a message, the library reads the File into the engine's memory and resumes it ----
@@ -470,13 +652,18 @@ function keepOpened(items: FileDlgItem[]): void {
   if (!regState || !item || !item.file || item.file.size === 0 || item.file.size > REG_STATE_LIMIT) return;
   const state = regState;
   const path = item.path;
-  void item.file.arrayBuffer().then((buf) => {
-    if (regState !== state) return;
-    state.put(fileRecord(path, new Uint8Array(buf)));
-    const next = recentAfterOpen(recentList, path);
-    recentList = next.list;
-    for (const r of next.records) state.put(r);
-  }).catch((e: unknown) => log('warn', `the project is not kept for the next start: ${String((e as Error)?.message ?? e).slice(0, 200)}`));
+  void item.file
+    .arrayBuffer()
+    .then((buf) => {
+      if (regState !== state) return;
+      state.put(fileRecord(path, new Uint8Array(buf)));
+      const next = recentAfterOpen(recentList, path);
+      recentList = next.list;
+      for (const r of next.records) state.put(r);
+    })
+    .catch((e: unknown) =>
+      log('warn', `the project is not kept for the next start: ${String((e as Error)?.message ?? e).slice(0, 200)}`),
+    );
 }
 // at the engine's idle: a Save target whose file the engine has finished writing goes to the page as a copy (never to a server; the page offers it as a download)
 function pollSavedFiles(): void {
@@ -484,7 +671,9 @@ function pollSavedFiles(): void {
     const f = fruity.pollSaved();
     if (!f) return;
     const name = f.guestPath.slice(f.guestPath.lastIndexOf('\\') + 1);
-    post({ t: 'saved-file', guestPath: f.guestPath, name, size: f.size, data: f.data.buffer as ArrayBuffer }, [f.data.buffer as ArrayBuffer]);
+    post({ t: 'saved-file', guestPath: f.guestPath, name, size: f.size, data: f.data.buffer as ArrayBuffer }, [
+      f.data.buffer as ArrayBuffer,
+    ]);
   }
 }
 
@@ -496,7 +685,10 @@ function pushLog(stream: 'out' | 'err', line: string): void {
   if (flushTimer === null) flushTimer = setTimeout(flushLogs, 100);
 }
 function flushLogs(): void {
-  if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
   for (const stream of ['out', 'err'] as const) {
     if (pending[stream].length === 0) continue;
     post({ t: 'engine-log', stream, lines: pending[stream] });
@@ -525,7 +717,10 @@ function onExitRequest(): void {
   if (exitSent || runEnded || !fruity) return;
   const lid = fruity.mainWindow();
   const d = ensureDriver();
-  if (!lid || !d) { log('info', 'the page is left: the engine has no FL main window to close'); return; }
+  if (!lid || !d) {
+    log('info', 'the page is left: the engine has no FL main window to close');
+    return;
+  }
   exitSent = true;
   d.submit({ k: 'syscmd', kind: IN.SYSCMD, lid, cmd: SC.CLOSE }, EXIT_SEQ, nowAbs());
   mark('exit_request', { lid });
@@ -540,16 +735,38 @@ async function startFruity(f: FruityEngine): Promise<void> {
   closeRegState();
   stopAudioReport();
   flushLogs();
-  try { deskTick(false); } catch (e) { log('error', `final desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+  try {
+    deskTick(false);
+  } catch (e) {
+    log('error', `final desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+  }
   const drawn = framesSent;
   mark('worker_done', { memoryBytes: curMemory()?.buffer.byteLength ?? null, drawn, hostFiles: f.hostFileStats });
   if (result.kind === 'trap') {
     const c = classifyEngineError(result.message);
-    post({ t: 'exit', reason: 'trap', code: -1, message: `${c.what} (${c.kind})\n${result.message.slice(0, 1200)}`, presents: drawn });
+    post({
+      t: 'exit',
+      reason: 'trap',
+      code: -1,
+      message: `${c.what} (${c.kind})\n${result.message.slice(0, 1200)}`,
+      presents: drawn,
+    });
   } else if (result.kind === 'exit' && result.code !== 0) {
-    post({ t: 'exit', reason: 'stopped', code: result.code, message: `the engine exited with code ${result.code}`, presents: drawn });
+    post({
+      t: 'exit',
+      reason: 'stopped',
+      code: result.code,
+      message: `the engine exited with code ${result.code}`,
+      presents: drawn,
+    });
   } else {
-    post({ t: 'exit', reason: 'finished', code: result.code ?? 0, message: result.kind === 'returned' ? 'Module() returned without an exit code' : 'the engine exited with code 0', presents: drawn });
+    post({
+      t: 'exit',
+      reason: 'finished',
+      code: result.code ?? 0,
+      message: result.kind === 'returned' ? 'Module() returned without an exit code' : 'the engine exited with code 0',
+      presents: drawn,
+    });
   }
 }
 
@@ -573,7 +790,11 @@ function drainRing(): void {
     const e = r.ev;
     if (e.k === 'mouse' && e.kind === IN.MOVE) {
       if (pendingMove === null) pendingMove = { ev: e, seqs: [{ seq: r.seq, tPage: r.tPage }] };
-      else { pendingMove.ev = e; pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage }); driver?.noteMerged(1); }
+      else {
+        pendingMove.ev = e;
+        pendingMove.seqs.push({ seq: r.seq, tPage: r.tPage });
+        driver?.noteMerged(1);
+      }
       return;
     }
     flushPendingMoveToDriver();
@@ -583,7 +804,14 @@ function drainRing(): void {
     const elapsed = performance.now() - lastMoveInjectAt;
     const pace = movePaceMs();
     if (driver.isIdle || !driver.ready || elapsed >= pace) flushPendingMoveToDriver();
-    else if (moveFlushTimer === null) moveFlushTimer = deadlineWait(() => { moveFlushTimer = null; flushPendingMoveToDriver(); }, Math.max(0.5, pace - elapsed));
+    else if (moveFlushTimer === null)
+      moveFlushTimer = deadlineWait(
+        () => {
+          moveFlushTimer = null;
+          flushPendingMoveToDriver();
+        },
+        Math.max(0.5, pace - elapsed),
+      );
   }
   if (n) deskCounters.ringReads++;
 }
@@ -595,13 +823,18 @@ let lastOs = '';
 let lastTitle = '';
 const taskbarReport = new TaskbarReport();
 
-function renderPost(m: EngineToRender, transfer: Transferable[] = []): void { port?.postMessage(m, transfer); }
+function renderPost(m: EngineToRender, transfer: Transferable[] = []): void {
+  port?.postMessage(m, transfer);
+}
 
 /** the compositor's API (decision 0223; scene: decision 0240), once the wasm is instantiated */
 function compositor(): DeskApi | null {
   if (deskApi) return deskApi;
   deskApi = fruity?.deskApi ?? null;
-  if (!deskApi && fruity?.instance && !deskMissingLogged) { deskMissingLogged = true; log('error', 'display method D: this engine build has no desktop compositor'); }
+  if (!deskApi && fruity?.instance && !deskMissingLogged) {
+    deskMissingLogged = true;
+    log('error', 'display method D: this engine build has no desktop compositor');
+  }
   return deskApi;
 }
 
@@ -622,20 +855,36 @@ function onRender(m: RenderToEngine): void {
       if (gate && !gate.want) break;
       if (gate?.presenter === PRESENTER_IMAGE) {
         const swMinMs = driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS;
-        if (performance.now() - lastSwPresentAt < swMinMs) { renderNoChange(); break; }
+        if (performance.now() - lastSwPresentAt < swMinMs) {
+          renderNoChange();
+          break;
+        }
       }
       deskTick(true);
       break;
-    case 'resync': compositor()?.resync(); break;
-    case 'scene-mode': sceneOn(); break;
-    case 'pixels': { const d = pendingDump; pendingDump = null; if (d !== null) post({ t: 'desk-dump', width: m.width, height: m.height, data: m.data, windows: d }, [m.data]); break; }
-    case 'pixels-error': pendingDump = null; post({ t: 'desk-dump-error', message: m.message }); break;
+    case 'resync':
+      compositor()?.resync();
+      break;
+    case 'scene-mode':
+      sceneOn();
+      break;
+    case 'pixels': {
+      const d = pendingDump;
+      pendingDump = null;
+      if (d !== null) post({ t: 'desk-dump', width: m.width, height: m.height, data: m.data, windows: d }, [m.data]);
+      break;
+    }
+    case 'pixels-error':
+      pendingDump = null;
+      post({ t: 'desk-dump-error', message: m.message });
+      break;
   }
 }
 
 /** Issue #1376: the windows painted over the WebView2 face (fle_webview2_front), sent to the page when the list differs from the last one sent */
 function syncFront(): void {
-  const api = compositor(), mem = fruity?.memory;
+  const api = compositor(),
+    mem = fruity?.memory;
   frontDirty = false;
   if (!api?.front || !mem) return;
   const p = api.front() >>> 0;
@@ -650,15 +899,22 @@ function syncFront(): void {
 
 /** one compose (the picture brought up to date) and the hand-over to the render Worker: when the picture changed, it is told, with the inputs this change answers (`seqs`, and the inline ones); `reply`: the render Worker asked, so it is answered even when nothing changed. True when the picture changed */
 function deskTick(reply: boolean, seqs?: number[]): boolean {
-  const api = compositor(), mem = fruity?.memory;
-  if (!api || !mem || !gate) { if (reply) renderNoChange(); return false; }
-  if (gate.busy || deskDumpWaiting > 0) { if (reply) renderNoChange(); return false; }
-  const settledN = inlineSettledCount;   // decision 0280, L1c: read before the compose: the picture of this compose is composed after it
+  const api = compositor(),
+    mem = fruity?.memory;
+  if (!api || !mem || !gate) {
+    if (reply) renderNoChange();
+    return false;
+  }
+  if (gate.busy || deskDumpWaiting > 0) {
+    if (reply) renderNoChange();
+    return false;
+  }
+  const settledN = inlineSettledCount; // decision 0280, L1c: read before the compose: the picture of this compose is composed after it
   const t0 = performance.now();
   const ptr = deskScene && api.scene ? api.scene() : api.compose();
   pendingComposeMs += performance.now() - t0;
   deskPtr = ptr;
-  const buf = mem.buffer;   // after the compose: it can grow the memory
+  const buf = mem.buffer; // after the compose: it can grow the memory
   const gen = ptr === 0 ? gate.published : deskScene ? sceneGen(buf, ptr) : deskGen(buf, ptr);
   const changed = ptr !== 0 && gen !== gate.published;
   startCounts.composes++;
@@ -672,7 +928,7 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
     if (gate.presenter === PRESENTER_IMAGE) lastSwPresentAt = now;
     gate.publish(gen);
     framesSent++;
-    if (settledN > 0) answers = completeInline(true, settledN);   // decision 0280: the inputs the runtime took inline are answered by the first change that shows something
+    if (settledN > 0) answers = completeInline(true, settledN); // decision 0280: the inputs the runtime took inline are answered by the first change that shows something
     const deferred = takeDeferredAnswers(now);
     if (deferred) answers = answers ? [...answers, ...deferred] : deferred;
     if (seqs) answers = answers ? [...answers, ...seqs] : seqs;
@@ -681,10 +937,23 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
   }
   if (changed || reply) {
     const shared = buf instanceof SharedArrayBuffer ? buf : null;
-    if (!shared && !sharedWarned) { sharedWarned = true; log('error', 'the engine memory is not shared: the render Worker cannot read the picture from it'); }
+    if (!shared && !sharedWarned) {
+      sharedWarned = true;
+      log('error', 'the engine memory is not shared: the render Worker cannot read the picture from it');
+    }
     const sendBuf = shared !== null && shared !== lastSentSharedBuf ? shared : null;
     if (sendBuf) lastSentSharedBuf = sendBuf;
-    renderPost({ t: 'frame', changed, gen: gate.published, ptr, ...(sendBuf ? { buffer: sendBuf } : {}), composeMs: pendingComposeMs, ringReads: deskCounters.ringReads, wakes: deskCounters.wakes, ...(answers && answers.length > 0 ? { answers } : {}) });
+    renderPost({
+      t: 'frame',
+      changed,
+      gen: gate.published,
+      ptr,
+      ...(sendBuf ? { buffer: sendBuf } : {}),
+      composeMs: pendingComposeMs,
+      ringReads: deskCounters.ringReads,
+      wakes: deskCounters.wakes,
+      ...(answers && answers.length > 0 ? { answers } : {}),
+    });
     pendingComposeMs = 0;
   }
   if (fruity) {
@@ -728,7 +997,10 @@ function cursorPicSig(p: CursorPictureMsg): string {
 /** decision 0240: the scene mode is on, once (the render Worker's WebGL2 presenter reads the description, not the picture) */
 function sceneOn(): void {
   const api = compositor();
-  if (api && api.scene && api.sceneMode && !deskScene) { api.sceneMode(1); deskScene = true; }
+  if (api && api.scene && api.sceneMode && !deskScene) {
+    api.sceneMode(1);
+    deskScene = true;
+  }
 }
 
 // Issue #1520: the picture is shown while the engine runs without an idle (a start-up, a long run). The render Worker's question is answered only at the engine's idle, so the scheduler's points
@@ -745,14 +1017,18 @@ let idleAt = -Infinity;
 // Issue #1578: the offers of a compose are the scheduler's points and the slice ends inside a callback (deskNotify). gapMaxMs is the longest stretch between two offers of either kind; schedGapMaxMs is the
 // Issue #1548 definition (between two scheduler points only), kept so that the two can be read side by side; offers counts the slice ends that offered.
 const startCounts = { switches: 0, gapMaxMs: 0, schedGapMaxMs: 0, offers: 0, composes: 0, changes: 0 };
-let lastSwitchAt = -Infinity, lastSchedAt = -Infinity;
+let lastSwitchAt = -Infinity,
+  lastSchedAt = -Infinity;
 let startMarked = false;
 function noteSwitch(sched: boolean): void {
   if (driver?.ready) return;
   const w = performance.now();
   if (lastSwitchAt > -Infinity) startCounts.gapMaxMs = Math.max(startCounts.gapMaxMs, w - lastSwitchAt);
   lastSwitchAt = w;
-  if (!sched) { startCounts.offers++; return; }
+  if (!sched) {
+    startCounts.offers++;
+    return;
+  }
   if (lastSchedAt > -Infinity) startCounts.schedGapMaxMs = Math.max(startCounts.schedGapMaxMs, w - lastSchedAt);
   lastSchedAt = w;
   startCounts.switches++;
@@ -778,14 +1054,24 @@ function deskPoll(): void {
   if (mode === PRESENTER_IMAGE && t - lastSwPresentAt < pollMs) return;
   const api = compositor();
   if (!sceneReadyToPresent(api)) return;
-  try { deskTick(false); } catch (e) { log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`); }
+  try {
+    deskTick(false);
+  } catch (e) {
+    log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+  }
 }
 
 /** #1392: the picture of a cursor the guest loaded from one of its modules or made with CreateIconIndirect, read now (before the osstate that names the handle, which is posted when the key changes: a handle number can be made again for another cursor, so it is not kept) */
 function sendCursorPicture(f: FruityEngine, handle: number, shared: boolean): void {
   const p = f.cursorPicture(handle);
-  if (p === null) { post({ t: 'cursorpic', handle, why: 'this engine build has no cursor picture export', picture: null }); return; }
-  if (!p.ok || p.picture === null) { post({ t: 'cursorpic', handle, why: p.why, picture: null }); return; }
+  if (p === null) {
+    post({ t: 'cursorpic', handle, why: 'this engine build has no cursor picture export', picture: null });
+    return;
+  }
+  if (!p.ok || p.picture === null) {
+    post({ t: 'cursorpic', handle, why: p.why, picture: null });
+    return;
+  }
   if (shared) {
     sentSharedCursors.add(handle);
   } else {
@@ -794,12 +1080,24 @@ function sendCursorPicture(f: FruityEngine, handle: number, shared: boolean): vo
     if (sentMadeCursorSig.size >= 256) sentMadeCursorSig.clear();
     sentMadeCursorSig.set(handle, sig);
   }
-  post({ t: 'cursorpic', handle, why: '', picture: p.picture }, p.picture.raw ? [p.picture.rgba, p.picture.raw] : [p.picture.rgba]);
+  post(
+    { t: 'cursorpic', handle, why: '', picture: p.picture },
+    p.picture.raw ? [p.picture.rgba, p.picture.raw] : [p.picture.rgba],
+  );
 }
 
 /** the answer to a question that found the picture busy: nothing changed (the render Worker's last picture is the one it has) */
 function renderNoChange(): void {
-  if (port && gate) renderPost({ t: 'frame', changed: false, gen: gate.published, ptr: deskPtr, composeMs: 0, ringReads: deskCounters.ringReads, wakes: deskCounters.wakes });
+  if (port && gate)
+    renderPost({
+      t: 'frame',
+      changed: false,
+      gen: gate.published,
+      ptr: deskPtr,
+      composeMs: 0,
+      ringReads: deskCounters.ringReads,
+      wakes: deskCounters.wakes,
+    });
 }
 
 // A test aid (any display method): the compositor is asked for the whole desktop as the window table is now, and the picture is copied out. With display method D the next present shows everything again as well.
@@ -807,10 +1105,15 @@ const DESK_DUMP_BUSY_RETRIES = 25;
 const DESK_DUMP_RETRY_MS = 16;
 let deskDumpWaiting = 0;
 function deskDump(peek: boolean, retries = 0): void {
-  const api = compositor(), mem = fruity?.memory;
-  if (!api || !mem) { post({ t: 'desk-dump-error', message: 'this engine build has no desktop compositor' }); return; }
+  const api = compositor(),
+    mem = fruity?.memory;
+  if (!api || !mem) {
+    post({ t: 'desk-dump-error', message: 'this engine build has no desktop compositor' });
+    return;
+  }
   // peek: the picture as it is (what the render Worker last read), no compose; dump: the whole picture drawn again from the window table (the next present then shows everything)
-  if (peek && deskScene) {   // decision 0240: with WebGL the picture 'as it is' is the scene drawn again from the textures the browser holds: the render Worker reads it back, the answer comes as 'pixels'
+  if (peek && deskScene) {
+    // decision 0240: with WebGL the picture 'as it is' is the scene drawn again from the textures the browser holds: the render Worker reads it back, the answer comes as 'pixels'
     pendingDump = api.describe();
     renderPost({ t: 'read-pixels' });
     return;
@@ -818,7 +1121,10 @@ function deskDump(peek: boolean, retries = 0): void {
   if (!peek && gate?.busy) {
     if (retries < DESK_DUMP_BUSY_RETRIES) {
       deskDumpWaiting++;
-      setTimeout(() => { deskDumpWaiting--; deskDump(false, retries + 1); }, DESK_DUMP_RETRY_MS);
+      setTimeout(() => {
+        deskDumpWaiting--;
+        deskDump(false, retries + 1);
+      }, DESK_DUMP_RETRY_MS);
       return;
     }
     post({ t: 'desk-dump-error', message: 'the picture is being shown: ask again' });
@@ -826,9 +1132,16 @@ function deskDump(peek: boolean, retries = 0): void {
   }
   let st: DeskState | null = null;
   if (peek) st = deskPtr ? readDeskState(mem.buffer, deskPtr) : null;
-  else { api.resync(); deskPtr = api.compose(); st = readDeskState(mem.buffer, deskPtr); }   // the buffer after compose: it can grow the memory (see DeskPresenter.present)
-  if (!st) { post({ t: 'desk-dump-error', message: 'the compositor has no picture yet' }); return; }
-  const data = new Uint8Array(mem.buffer, st.pixels >>> 0, st.height * st.stride).slice().buffer as ArrayBuffer;   // decision 0271: a SharedArrayBuffer's slice() is a SharedArrayBuffer, which cannot be in the transfer list (DataCloneError in Firefox without WebGL); a Uint8Array's slice() copies into a plain ArrayBuffer
+  else {
+    api.resync();
+    deskPtr = api.compose();
+    st = readDeskState(mem.buffer, deskPtr);
+  } // the buffer after compose: it can grow the memory (see DeskPresenter.present)
+  if (!st) {
+    post({ t: 'desk-dump-error', message: 'the compositor has no picture yet' });
+    return;
+  }
+  const data = new Uint8Array(mem.buffer, st.pixels >>> 0, st.height * st.stride).slice().buffer as ArrayBuffer; // decision 0271: a SharedArrayBuffer's slice() is a SharedArrayBuffer, which cannot be in the transfer list (DataCloneError in Firefox without WebGL); a Uint8Array's slice() copies into a plain ArrayBuffer
   if (!peek) api.resync();
   post({ t: 'desk-dump', width: st.width, height: st.height, data, windows: api.describe() }, [data]);
 }
@@ -844,7 +1157,8 @@ const NEAR_PLACES = 400;
 const NEAR_RUNS = 200;
 
 const textUnit = (wide: boolean): number => (wide ? 2 : 1);
-const textChar = (b: Uint8Array, p: number, wide: boolean): number => (wide ? (b[p] ?? 0) | ((b[p + 1] ?? 0) << 8) : (b[p] ?? 0));
+const textChar = (b: Uint8Array, p: number, wide: boolean): number =>
+  wide ? (b[p] ?? 0) | ((b[p + 1] ?? 0) << 8) : (b[p] ?? 0);
 const isText = (c: number): boolean => (c >= 0x20 && c <= 0x7e) || c === 0x09 || c === 0x0a || c === 0x0d;
 
 /** the places (byte offsets) of `s` in the memory, as ASCII or as UTF-16LE, at most `limit`: the first byte is found by indexOf and the rest compared */
@@ -872,7 +1186,8 @@ function findPlaces(b: Uint8Array, s: string, wide: boolean, limit: number): num
 /** the printable run [start, end) through the place [at, at + len), at most TEXT_REACH bytes each way */
 function textBounds(b: Uint8Array, at: number, len: number, wide: boolean): [number, number] {
   const u = textUnit(wide);
-  let s = at, e = at + len;
+  let s = at,
+    e = at + len;
   while (at - s < TEXT_REACH && s - u >= 0 && isText(textChar(b, s - u, wide))) s -= u;
   while (e - at < TEXT_REACH && e + u <= b.length && isText(textChar(b, e, wide))) e += u;
   return [s, e];
@@ -904,7 +1219,10 @@ function runsNear(b: Uint8Array, at: number, radius: number, wide: boolean): str
 
 function guestText(markers: string[], radius: number): void {
   const mem = fruity?.memory;
-  if (!mem) { post({ t: 'desk-dump-error', message: 'the engine has no memory to read yet' }); return; }
+  if (!mem) {
+    post({ t: 'desk-dump-error', message: 'the engine has no memory to read yet' });
+    return;
+  }
   const b = new Uint8Array(mem.buffer);
   let best = null as GuestTextBest | null;
   const near: GuestTextNear[] = [];
@@ -916,8 +1234,17 @@ function guestText(markers: string[], radius: number): void {
       for (const [i, at] of places.entries()) {
         if (i < TEXT_HITS) {
           const [s, e] = textBounds(b, at, marker.length * textUnit(wide), wide);
-          const lines = decodeText(b, s, e, wide).split(/\r\n|\r|\n/).filter((l) => l.length > 0);
-          if (best === null || lines.length > best.lineCount) best = { marker, enc, offset: at, lineCount: lines.length, lines: lines.slice(0, TEXT_LINES).map((l) => l.slice(0, TEXT_LINE_MAX)) };
+          const lines = decodeText(b, s, e, wide)
+            .split(/\r\n|\r|\n/)
+            .filter((l) => l.length > 0);
+          if (best === null || lines.length > best.lineCount)
+            best = {
+              marker,
+              enc,
+              offset: at,
+              lineCount: lines.length,
+              lines: lines.slice(0, TEXT_LINES).map((l) => l.slice(0, TEXT_LINE_MAX)),
+            };
         }
         if (radius > 0) near.push({ marker, enc, offset: at, runs: runsNear(b, at, radius, wide) });
       }

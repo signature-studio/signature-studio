@@ -11,7 +11,16 @@
 //                   has no value here (it is not in n, p50 or p95) and is counted in `late` / `noAnswer` instead. A press, or a move with a button down, may be answered by a later repaint (within 500 ms): it counts as `answered`.
 //                   Decision 0205: an input whose visible change came after the engine's first idle ('late') is counted apart as lateVisible and, with the answered ones, as eventToRafWithLate (the first candidate for the P2 verdict).
 //   listener -> put  version 2's definition, kept next to it under its own name (ui/latency.ts toAnyFrame): from the page's listener (tPage) to the putImageData of the same frame. 10-25 ms smaller than the one above (decision 0194).
-import { percentile, STAGE_KEYS, toAnyFrame, toEventRaf, toLateRaf, stagesOf, type LatencyRecord, type Stages } from '../ui/latency.ts';
+import {
+  percentile,
+  STAGE_KEYS,
+  toAnyFrame,
+  toEventRaf,
+  toLateRaf,
+  stagesOf,
+  type LatencyRecord,
+  type Stages,
+} from '../ui/latency.ts';
 
 /** the numbers the page compares its measurements with (docs/milestones/performance-targets.md) */
 export const TARGETS = { startupSeconds: 10, updatesPerSecond: 120, inputToUpdateP95Ms: 17 } as const;
@@ -23,10 +32,20 @@ export const WASM_MEMORY_LIMIT_BYTES = 4096 * 1024 * 1024;
 export const RECENT_WINDOW_MS = 10_000;
 export const LATENCY_LAST = 20;
 
-export interface IntervalStats { n: number; intervalMedianMs: number | null; intervalP95Ms: number | null; perSecond: number | null }
+export interface IntervalStats {
+  n: number;
+  intervalMedianMs: number | null;
+  intervalP95Ms: number | null;
+  perSecond: number | null;
+}
 
 /** `times` ascending; `now` and `observedSince` on the same clock (observedSince null: unknown, no rate) */
-export function intervalStats(times: readonly number[], now: number, observedSince: number | null, windowMs = RECENT_WINDOW_MS): IntervalStats {
+export function intervalStats(
+  times: readonly number[],
+  now: number,
+  observedSince: number | null,
+  windowMs = RECENT_WINDOW_MS,
+): IntervalStats {
   const inWin = times.filter((t) => t > now - windowMs && t <= now);
   const gaps: number[] = [];
   for (let i = 1; i < inWin.length; i++) gaps.push((inWin[i] as number) - (inWin[i - 1] as number));
@@ -41,16 +60,31 @@ export function intervalStats(times: readonly number[], now: number, observedSin
 }
 
 /** n of the last events that have the measure, the quantiles over them (nearest rank), and those values, oldest first (at most LATENCY_LAST) */
-export interface LatencyStat { n: number; p50Ms: number | null; p95Ms: number | null; maxMs: number | null; lastMs: number[] }
+export interface LatencyStat {
+  n: number;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  maxMs: number | null;
+  lastMs: number[];
+}
 /** the median and the 95th percentile of each stage (ms) over the events of eventToRaf; the medians do not add up to the median of the sum */
-export interface StageStats { n: number; p50: Stages; p95: Stages }
+export interface StageStats {
+  n: number;
+  p50: Stages;
+  p95: Stages;
+}
 
 export interface InputLatencyStats {
   /** events the page sent / the engine processed / that were dropped or merged / still waiting */
-  sent: number; processed: number; dropped: number; pending: number;
+  sent: number;
+  processed: number;
+  dropped: number;
+  pending: number;
   /** decision 0205: of the processed events, those with an answer frame (in the processing window, or a held input's later repaint) / with no answer but a frame within 150 ms after / with no frame soon enough (a button released, a move over a
    *  place that does not react: these are the events that changed no pixel). processed = answered + late + noAnswer + (those still within their wait). */
-  answered: number; late: number; noAnswer: number;
+  answered: number;
+  late: number;
+  noAnswer: number;
   /** decision 0202, the P2 number: event.timeStamp -> the next animation frame after the answer was drawn */
   eventToRaf: LatencyStat;
   /** version 2's number, kept: the page's listener -> the answer's putImageData */
@@ -71,10 +105,29 @@ const round3 = (x: number): number => Math.round(x * 1000) / 1000;
 function latencyStat(values: readonly number[], last: number): LatencyStat {
   const lastMs = values.slice(-last).map(round3);
   const sorted = [...lastMs].sort((a, b) => a - b);
-  return { n: lastMs.length, p50Ms: percentile(sorted, 50), p95Ms: percentile(sorted, 95), maxMs: sorted.length ? (sorted[sorted.length - 1] as number) : null, lastMs };
+  return {
+    n: lastMs.length,
+    p50Ms: percentile(sorted, 50),
+    p95Ms: percentile(sorted, 95),
+    maxMs: sorted.length ? (sorted[sorted.length - 1] as number) : null,
+    lastMs,
+  };
 }
 
-export function inputLatencyStats(records: readonly LatencyRecord[], totals: { sent: number; processed: number; dropped: number; pending: number; answered: number; late: number; noAnswer: number }, last = LATENCY_LAST, framesAreChanges = false): InputLatencyStats {
+export function inputLatencyStats(
+  records: readonly LatencyRecord[],
+  totals: {
+    sent: number;
+    processed: number;
+    dropped: number;
+    pending: number;
+    answered: number;
+    late: number;
+    noAnswer: number;
+  },
+  last = LATENCY_LAST,
+  framesAreChanges = false,
+): InputLatencyStats {
   const old: number[] = [];
   const fresh: number[] = [];
   const lateV: number[] = [];
@@ -85,18 +138,38 @@ export function inputLatencyStats(records: readonly LatencyRecord[], totals: { s
     const v = toAnyFrame(r);
     if (v !== null) old.push(v);
     const e = toEventRaf(r);
-    if (e !== null) { fresh.push(e); staged.push(stagesOf(r)); both.push(e); }
+    if (e !== null) {
+      fresh.push(e);
+      staged.push(stagesOf(r));
+      both.push(e);
+    }
     const l = toLateRaf(r);
-    if (l !== null && framesAreChanges) { lateV.push(l); both.push(l); }
+    if (l !== null && framesAreChanges) {
+      lateV.push(l);
+      both.push(l);
+    }
   }
   const eventToRaf = latencyStat(fresh, last);
   const used = staged.slice(-eventToRaf.n).filter((x): x is Stages => x !== null);
   const q = (p: number): Stages => {
     const o = {} as Record<string, number>;
-    for (const k of STAGE_KEYS) o[k] = round3(percentile(used.map((x) => x[k]).sort((a, b) => a - b), p) as number);
+    for (const k of STAGE_KEYS)
+      o[k] = round3(
+        percentile(
+          used.map((x) => x[k]).sort((a, b) => a - b),
+          p,
+        ) as number,
+      );
     return o as unknown as Stages;
   };
-  return { ...totals, eventToRaf, listenerToPut: latencyStat(old, last), lateVisible: framesAreChanges ? latencyStat(lateV, last) : null, eventToRafWithLate: framesAreChanges ? latencyStat(both, last) : null, stages: used.length ? { n: used.length, p50: q(50), p95: q(95) } : null };
+  return {
+    ...totals,
+    eventToRaf,
+    listenerToPut: latencyStat(old, last),
+    lateVisible: framesAreChanges ? latencyStat(lateV, last) : null,
+    eventToRafWithLate: framesAreChanges ? latencyStat(both, last) : null,
+    stages: used.length ? { n: used.length, p50: q(50), p95: q(95) } : null,
+  };
 }
 
 /** keeps the instants of the updates and of the engine's idles (bounded), and since when the rate is observed */
@@ -107,15 +180,32 @@ export class PerfRecorder {
   private idleTotal = 0;
   private since: number | null = null;
   private readonly cap: number;
-  constructor(cap = 4096) { this.cap = cap; }
+  constructor(cap = 4096) {
+    this.cap = cap;
+  }
 
   /** the engine starts at `at`: the rates are counted from here */
-  start(at: number): void { this.since = at; }
-  update(at: number): void { this.updateTotal++; this.updates.push(at); if (this.since === null) this.since = at; if (this.updates.length > this.cap * 2) this.updates.splice(0, this.updates.length - this.cap); }
+  start(at: number): void {
+    this.since = at;
+  }
+  update(at: number): void {
+    this.updateTotal++;
+    this.updates.push(at);
+    if (this.since === null) this.since = at;
+    if (this.updates.length > this.cap * 2) this.updates.splice(0, this.updates.length - this.cap);
+  }
   /** an idle report at `at`; `count` idles happened since the previous report (decision 0170: the Worker reports at most every 40 ms, the total stays exact, the times are those of the reports) */
-  idle(at: number, count = 1): void { this.idleTotal += count; this.idles.push(at); if (this.idles.length > this.cap * 2) this.idles.splice(0, this.idles.length - this.cap); }
+  idle(at: number, count = 1): void {
+    this.idleTotal += count;
+    this.idles.push(at);
+    if (this.idles.length > this.cap * 2) this.idles.splice(0, this.idles.length - this.cap);
+  }
 
-  snapshot(now: number): { updates: { total: number; recent: IntervalStats }; idles: { total: number; recent: IntervalStats }; observedSince: number | null } {
+  snapshot(now: number): {
+    updates: { total: number; recent: IntervalStats };
+    idles: { total: number; recent: IntervalStats };
+    observedSince: number | null;
+  } {
     return {
       updates: { total: this.updateTotal, recent: intervalStats(this.updates, now, this.since) },
       idles: { total: this.idleTotal, recent: intervalStats(this.idles, now, this.since) },

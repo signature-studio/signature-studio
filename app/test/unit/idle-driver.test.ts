@@ -1,7 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { IN, type RawInput } from '../../src/input/events.ts';
 import { IdleDriver, TICKS_PER_MS, type Injected } from '../../src/engine/idle-driver.ts';
-
 
 // a fake engine (records the calls), a fake host (a clock the test moves, timers it fires by hand)
 function rig(opts: { maxQueue?: number; rate?: number; mouseResult?: number } = {}) {
@@ -17,30 +16,76 @@ function rig(opts: { maxQueue?: number; rate?: number; mouseResult?: number } = 
   const idles: (number | null)[] = [];
   const d = new IdleDriver(
     {
-      mouse: (k, x, y, data) => { calls.push(`mouse ${k} ${x} ${y} ${data}`); return opts.mouseResult ?? 1; },
-      key: (k, vk, sc, e) => { calls.push(`key ${k} ${vk.toString(16)} ${sc.toString(16)} ${e}`); return 1; },
-      clockTo: (ticks) => { calls.push(`clock ${ticks}`); },
-      hz: (hz) => { calls.push(`hz ${hz}`); return 1; },
+      mouse: (k, x, y, data) => {
+        calls.push(`mouse ${k} ${x} ${y} ${data}`);
+        return opts.mouseResult ?? 1;
+      },
+      key: (k, vk, sc, e) => {
+        calls.push(`key ${k} ${vk.toString(16)} ${sc.toString(16)} ${e}`);
+        return 1;
+      },
+      clockTo: (ticks) => {
+        calls.push(`clock ${ticks}`);
+      },
+      hz: (hz) => {
+        calls.push(`hz ${hz}`);
+        return 1;
+      },
     },
     {
-      deliver: (code) => { delivered.push(code); const w = waiting; waiting = false; return w; },
+      deliver: (code) => {
+        delivered.push(code);
+        const w = waiting;
+        waiting = false;
+        return w;
+      },
       now: () => t,
-      setTimer: (fn, ms) => { const o = { fn, ms, id: nextId++, live: true }; timers.push(o); return o; },
-      clearTimer: (h) => { (h as { live: boolean }).live = false; },
+      setTimer: (fn, ms) => {
+        const o = { fn, ms, id: nextId++, live: true };
+        timers.push(o);
+        return o;
+      },
+      clearTimer: (h) => {
+        (h as { live: boolean }).live = false;
+      },
     },
-    { injected: (l) => injected.push(l), processed: (l, at) => processed.push({ n: l.length, at }), dropped: (s, r) => dropped.push([s, r]), idle: (_n, _a, _b, busy) => idles.push(busy) },
+    {
+      injected: (l) => injected.push(l),
+      processed: (l, at) => processed.push({ n: l.length, at }),
+      dropped: (s, r) => dropped.push([s, r]),
+      idle: (_n, _a, _b, busy) => idles.push(busy),
+    },
     { ...opts },
   );
-  const idle = (n: number, now: number, next: number): void => { waiting = true; d.onIdle(n, now, next); };
+  const idle = (n: number, now: number, next: number): void => {
+    waiting = true;
+    d.onIdle(n, now, next);
+  };
   const live = () => timers.filter((x) => x.live);
-  return { d, calls, delivered, timers, live, idle, advance: (ms: number) => { t += ms; }, injected, processed, dropped, idles, setNow: (v: number) => { t = v; } };
+  return {
+    d,
+    calls,
+    delivered,
+    timers,
+    live,
+    idle,
+    advance: (ms: number) => {
+      t += ms;
+    },
+    injected,
+    processed,
+    dropped,
+    idles,
+    setNow: (v: number) => {
+      t = v;
+    },
+  };
 }
 const move = (x: number, y: number): RawInput => ({ k: 'mouse', kind: IN.MOVE, x, y, data: 0 });
 const down = (x: number, y: number): RawInput => ({ k: 'mouse', kind: IN.BDOWN, x, y, data: 0 });
 const kd: RawInput = { k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 0 };
 
-describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
-
+describe("IdleDriver: the engine's idle in wall-clock mode", () => {
   it('drops input that arrives before the first idle (S-input-before-idle) and says so', () => {
     const r = rig();
     expect(r.d.submit(move(1, 1), 1, 0)).toBe('dropped');
@@ -52,11 +97,11 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
 
   it('at an idle with a deadline it waits (real time = virtual time at rate 1) and resumes the engine at the deadline, in ticks', () => {
     const r = rig();
-    r.idle(1, 36_000_000_000, 36_000_160_000);        // 16 ms away
+    r.idle(1, 36_000_000_000, 36_000_160_000); // 16 ms away
     expect(r.live()).toHaveLength(1);
     expect(r.live()[0]?.ms).toBeCloseTo(16, 6);
     r.live()[0]?.fn();
-    expect(r.delivered).toEqual([36_000_160_000]);    // > 0: move the virtual clock to that many ticks
+    expect(r.delivered).toEqual([36_000_160_000]); // > 0: move the virtual clock to that many ticks
     expect(r.d.stats.deadlineWakes).toBe(1);
   });
 
@@ -75,7 +120,7 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
   it('input at an idle is given at once: the clock moves by the wall time since the idle began, the event is queued in the engine, the engine resumes with 0, the timer is cancelled', () => {
     const r = rig();
     r.idle(1, 1_000_000, 1_000_000 + 100 * TICKS_PER_MS);
-    r.advance(30);                                    // 30 ms of wall time in the idle
+    r.advance(30); // 30 ms of wall time in the idle
     expect(r.d.submit(down(958, 599), 7, 5)).toBe('applied');
     expect(r.calls).toEqual([`clock ${1_000_000 + 30 * TICKS_PER_MS}`, 'mouse 2 958 599 0']);
     expect(r.delivered).toEqual([0]);
@@ -84,7 +129,7 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
     expect(r.injected[0]?.[0]).toMatchObject({ seq: 7, tPage: 5 });
   });
 
-  it('the clock never passes the engine\'s next deadline (it would skip it)', () => {
+  it("the clock never passes the engine's next deadline (it would skip it)", () => {
     const r = rig();
     r.idle(1, 0, 10 * TICKS_PER_MS);
     r.advance(500);
@@ -102,10 +147,10 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
   it('input while the engine is busy is queued in order, consecutive moves merged into the last (S-move-merge), and given at the next idle', () => {
     const r = rig();
     r.idle(1, 0, 0);
-    r.d.submit(move(0, 0), 1, 0);                      // applied (idle) ...
-    expect(r.d.isIdle).toBe(false);                    // ... so the engine is busy now
+    r.d.submit(move(0, 0), 1, 0); // applied (idle) ...
+    expect(r.d.isIdle).toBe(false); // ... so the engine is busy now
     expect(r.d.submit(move(1, 1), 2, 0)).toBe('queued');
-    expect(r.d.submit(move(2, 2), 3, 0)).toBe('queued');   // merged: replaces seq 2
+    expect(r.d.submit(move(2, 2), 3, 0)).toBe('queued'); // merged: replaces seq 2
     expect(r.d.submit(down(2, 2), 4, 0)).toBe('queued');
     expect(r.d.submit(move(3, 3), 5, 0)).toBe('queued');
     expect(r.d.queued).toBe(3);
@@ -147,14 +192,14 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
     r.idle(2, 0, 0);
     expect(r.processed).toEqual([{ n: 1, at: 1370 }]);
     r.idle(3, 0, 0);
-    expect(r.processed).toHaveLength(1);              // reported once
+    expect(r.processed).toHaveLength(1); // reported once
   });
 
   it('how long the engine ran between a resume and the next idle is reported (the frame time)', () => {
     const r = rig();
     r.idle(1, 0, 16 * TICKS_PER_MS);
     r.advance(16);
-    r.live()[0]?.fn();                                // resumes at t = 1016
+    r.live()[0]?.fn(); // resumes at t = 1016
     r.advance(370);
     r.idle(2, 0, 16 * TICKS_PER_MS);
     expect(r.idles).toEqual([null, 370]);
@@ -166,7 +211,7 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
     r.d.submit(move(1, 1), 1, 0);
     expect(r.d.stats.rejected).toBe(1);
     expect(r.delivered).toEqual([]);
-    expect(r.live()).toHaveLength(1);                 // the deadline timer is still armed
+    expect(r.live()).toHaveLength(1); // the deadline timer is still armed
     expect(r.dropped.at(-1)?.[0]).toBe(1);
   });
 
@@ -182,7 +227,7 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
     const r = rig();
     r.idle(1, 0, 10 * TICKS_PER_MS);
     const t1 = r.timers[0];
-    r.d.submit(kd, 1, 0);                              // cancels it and resumes
+    r.d.submit(kd, 1, 0); // cancels it and resumes
     r.idle(2, 0, 0);
     t1?.fn();
     expect(r.delivered).toEqual([0]);
@@ -191,7 +236,10 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
   it('decision 0280: inputs the runtime took inline are kept as awaiting; the idle that follows answers (processed) the ones not taken away; the clock is not moved', () => {
     const r = rig();
     r.idle(1, 0, 0);
-    r.d.injectedInline([{ seq: 5, tPage: 1000, tInject: 1003, ev: down(1, 2) }, { seq: 6, tPage: 1001, tInject: 1003, ev: kd }]);
+    r.d.injectedInline([
+      { seq: 5, tPage: 1000, tInject: 1003, ev: down(1, 2) },
+      { seq: 6, tPage: 1001, tInject: 1003, ev: kd },
+    ]);
     expect(r.d.awaitingCount).toBe(2);
     expect(r.calls.filter((c) => c.startsWith('clock'))).toEqual([]);
     expect(r.d.stats.injected).toBe(2);
@@ -208,7 +256,10 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
   it('takeAwaiting(count) consumes only the oldest count items and leaves newer inline inputs awaiting', () => {
     const r = rig();
     r.idle(1, 0, 0);
-    r.d.injectedInline([{ seq: 1, tPage: 1000, tInject: 1001, ev: move(1, 1) }, { seq: 2, tPage: 1001, tInject: 1001, ev: move(2, 2) }]);
+    r.d.injectedInline([
+      { seq: 1, tPage: 1000, tInject: 1001, ev: move(1, 1) },
+      { seq: 2, tPage: 1001, tInject: 1001, ev: move(2, 2) },
+    ]);
     r.d.injectedInline([{ seq: 3, tPage: 1005, tInject: 1006, ev: move(3, 3) }]);
     expect(r.d.awaitingCount).toBe(3);
     expect(r.d.takeAwaiting(0)).toEqual([]);
@@ -225,7 +276,26 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
     let nextId = 1;
     const d = new IdleDriver(
       { mouse: () => 1, key: () => 1, clockTo: () => {} },
-      { deliver: () => true, now: () => t, setTimer: (fn, ms) => { const o = { fn: () => { o.live = false; fn(); }, ms, id: nextId++, live: true }; timers.push(o); return o; }, clearTimer: (h) => { (h as { live: boolean }).live = false; } },
+      {
+        deliver: () => true,
+        now: () => t,
+        setTimer: (fn, ms) => {
+          const o = {
+            fn: () => {
+              o.live = false;
+              fn();
+            },
+            ms,
+            id: nextId++,
+            live: true,
+          };
+          timers.push(o);
+          return o;
+        },
+        clearTimer: (h) => {
+          (h as { live: boolean }).live = false;
+        },
+      },
       {},
       { maxLeadMs: 1 },
     );
@@ -243,7 +313,7 @@ describe('IdleDriver: the engine\'s idle in wall-clock mode', () => {
   });
 });
 
-describe('IdleDriver: the page\'s rate of requestAnimationFrame (Issue #1402)', () => {
+describe("IdleDriver: the page's rate of requestAnimationFrame (Issue #1402)", () => {
   it('a rate set between two idles is put into the engine at the next idle, once, before the engine is resumed', () => {
     const r = rig();
     r.idle(1, 100, 0);

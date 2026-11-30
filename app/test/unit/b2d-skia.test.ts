@@ -91,25 +91,54 @@ function makeFakeSurface(): {
     lineCap: 'butt',
     lineJoin: 'miter',
     miterLimit: 4,
-    save(): void { ops.push({ op: 'save', args: [] }); },
-    restore(): void { ops.push({ op: 'restore', args: [] }); },
-    setTransform(a, b, c, d, e, f): void { ops.push({ op: 'setTransform', args: [a, b, c, d, e, f] }); },
-    beginPath(): void { ops.push({ op: 'beginPath', args: [] }); },
-    moveTo(x, y): void { ops.push({ op: 'moveTo', args: [x, y] }); },
-    lineTo(x, y): void { ops.push({ op: 'lineTo', args: [x, y] }); },
-    quadraticCurveTo(cpx, cpy, x, y): void { ops.push({ op: 'quadraticCurveTo', args: [cpx, cpy, x, y] }); },
-    bezierCurveTo(c1x, c1y, c2x, c2y, x, y): void { ops.push({ op: 'bezierCurveTo', args: [c1x, c1y, c2x, c2y, x, y] }); },
-    arc(x, y, r, s, e, ccw): void { ops.push({ op: 'arc', args: [x, y, r, s, e, ccw] }); },
-    ellipse(cx, cy, rx, ry, rot, s, e, ccw): void { ops.push({ op: 'ellipse', args: [cx, cy, rx, ry, rot, s, e, ccw] }); },
-    rect(x, y, w, h): void { ops.push({ op: 'rect', args: [x, y, w, h] }); },
-    closePath(): void { ops.push({ op: 'closePath', args: [] }); },
-    clip(rule): void { ops.push({ op: 'clip', args: [rule] }); },
+    save(): void {
+      ops.push({ op: 'save', args: [] });
+    },
+    restore(): void {
+      ops.push({ op: 'restore', args: [] });
+    },
+    setTransform(a, b, c, d, e, f): void {
+      ops.push({ op: 'setTransform', args: [a, b, c, d, e, f] });
+    },
+    beginPath(): void {
+      ops.push({ op: 'beginPath', args: [] });
+    },
+    moveTo(x, y): void {
+      ops.push({ op: 'moveTo', args: [x, y] });
+    },
+    lineTo(x, y): void {
+      ops.push({ op: 'lineTo', args: [x, y] });
+    },
+    quadraticCurveTo(cpx, cpy, x, y): void {
+      ops.push({ op: 'quadraticCurveTo', args: [cpx, cpy, x, y] });
+    },
+    bezierCurveTo(c1x, c1y, c2x, c2y, x, y): void {
+      ops.push({ op: 'bezierCurveTo', args: [c1x, c1y, c2x, c2y, x, y] });
+    },
+    arc(x, y, r, s, e, ccw): void {
+      ops.push({ op: 'arc', args: [x, y, r, s, e, ccw] });
+    },
+    ellipse(cx, cy, rx, ry, rot, s, e, ccw): void {
+      ops.push({ op: 'ellipse', args: [cx, cy, rx, ry, rot, s, e, ccw] });
+    },
+    rect(x, y, w, h): void {
+      ops.push({ op: 'rect', args: [x, y, w, h] });
+    },
+    closePath(): void {
+      ops.push({ op: 'closePath', args: [] });
+    },
+    clip(rule): void {
+      ops.push({ op: 'clip', args: [rule] });
+    },
     clearRect(x, y, w, h): void {
       ops.push({ op: 'clearRect', args: [x, y, w, h] });
       for (let yy = 0; yy < h && yy < curH; yy++) {
         for (let xx = 0; xx < w && xx < curW; xx++) {
           const i = (yy * curW + xx) * 4;
-          buf[i] = 0; buf[i + 1] = 0; buf[i + 2] = 0; buf[i + 3] = 0;
+          buf[i] = 0;
+          buf[i + 1] = 0;
+          buf[i + 2] = 0;
+          buf[i + 3] = 0;
         }
       }
     },
@@ -215,16 +244,28 @@ function makeFakeSurface(): {
     factory(w: number, h: number): B2dSurface {
       resize(w, h);
       return {
-        get width(): number { return curW; },
-        set width(v: number) { resize(v, curH); },
-        get height(): number { return curH; },
-        set height(v: number) { resize(curW, v); },
-        getContext(): B2dCanvas2D { return ctx; },
+        get width(): number {
+          return curW;
+        },
+        set width(v: number) {
+          resize(v, curH);
+        },
+        get height(): number {
+          return curH;
+        },
+        set height(v: number) {
+          resize(curW, v);
+        },
+        getContext(): B2dCanvas2D {
+          return ctx;
+        },
       };
     },
     ops,
     putCalls: () => putCount,
-    setPixelFill: (rgba) => { fillColor = rgba; },
+    setPixelFill: (rgba) => {
+      fillColor = rgba;
+    },
   };
 }
 
@@ -316,11 +357,11 @@ describe('b2d-skia', () => {
   it('maps all 7 FL Studio BLCompOps plus CLEAR and handles DST_COPY as no-op', () => {
     const flOps: [number, GlobalCompositeOperation][] = [
       [0, 'source-over'], // SRC_OVER
-      [1, 'copy'],        // SRC_COPY
-      [12, 'lighter'],    // PLUS
-      [15, 'multiply'],   // MULTIPLY
-      [16, 'screen'],     // SCREEN
-      [17, 'overlay'],    // OVERLAY
+      [1, 'copy'], // SRC_COPY
+      [12, 'lighter'], // PLUS
+      [15, 'multiply'], // MULTIPLY
+      [16, 'screen'], // SCREEN
+      [17, 'overlay'], // OVERLAY
       [25, 'hard-light'], // HARD_LIGHT
     ];
     for (const [op, expected] of flOps) {
@@ -347,9 +388,18 @@ describe('b2d-skia', () => {
       const fake = makeFakeSurface();
       const r = new B2dSkiaRenderer(fake.factory);
       writeCmd(dv, 0, {
-        dstPtr: 0x1000, stride: 64, targetW: 16, targetH: 16,
-        compOp, bx0: 0, by0: 0, bx1: 16, by1: 16,
-        geomType: B2D_GEOM_RECTD, geomPtr: rectPtr, rgba32: 0xccff8844,
+        dstPtr: 0x1000,
+        stride: 64,
+        targetW: 16,
+        targetH: 16,
+        compOp,
+        bx0: 0,
+        by0: 0,
+        bx1: 16,
+        by1: 16,
+        geomType: B2D_GEOM_RECTD,
+        geomPtr: rectPtr,
+        rgba32: 0xccff8844,
       });
       r.flush(u8, dv, 0);
       const fills = fake.ops.filter((o) => o.op === 'fill');
@@ -361,9 +411,17 @@ describe('b2d-skia', () => {
     const fakeNoop = makeFakeSurface();
     const rNoop = new B2dSkiaRenderer(fakeNoop.factory);
     writeCmd(dv, 0, {
-      dstPtr: 0x1000, stride: 64, targetW: 16, targetH: 16,
-      compOp: B2D_COMP_DST_COPY, bx0: 0, by0: 0, bx1: 16, by1: 16,
-      geomType: B2D_GEOM_RECTD, geomPtr: rectPtr,
+      dstPtr: 0x1000,
+      stride: 64,
+      targetW: 16,
+      targetH: 16,
+      compOp: B2D_COMP_DST_COPY,
+      bx0: 0,
+      by0: 0,
+      bx1: 16,
+      by1: 16,
+      geomType: B2D_GEOM_RECTD,
+      geomPtr: rectPtr,
     });
     rNoop.flush(u8, dv, 0);
     expect(rNoop.flushes).toBe(0);
@@ -373,9 +431,17 @@ describe('b2d-skia', () => {
     const fakeClear = makeFakeSurface();
     const rClear = new B2dSkiaRenderer(fakeClear.factory);
     writeCmd(dv, 0, {
-      dstPtr: 0x1000, stride: 64, targetW: 16, targetH: 16,
-      compOp: B2D_COMP_CLEAR, bx0: 0, by0: 0, bx1: 16, by1: 16,
-      geomType: B2D_GEOM_RECTD, geomPtr: rectPtr,
+      dstPtr: 0x1000,
+      stride: 64,
+      targetW: 16,
+      targetH: 16,
+      compOp: B2D_COMP_CLEAR,
+      bx0: 0,
+      by0: 0,
+      bx1: 16,
+      by1: 16,
+      geomType: B2D_GEOM_RECTD,
+      geomPtr: rectPtr,
     });
     rClear.flush(u8, dv, 0);
     expect(fakeClear.ops.filter((o) => o.op === 'fill')[0]!.compOp).toBe('destination-out');
@@ -394,9 +460,18 @@ describe('b2d-skia', () => {
     const fakeOpaque = makeFakeSurface();
     const r1 = new B2dSkiaRenderer(fakeOpaque.factory);
     writeCmd(dv, 0, {
-      dstPtr: 0x1000, stride: 64, targetW: 16, targetH: 16,
-      compOp: B2D_COMP_SRC_COPY, bx0: 2, by0: 2, bx1: 14, by1: 14,
-      geomType: B2D_GEOM_CIRCLE, geomPtr: circlePtr, rgba32: 0xff112233,
+      dstPtr: 0x1000,
+      stride: 64,
+      targetW: 16,
+      targetH: 16,
+      compOp: B2D_COMP_SRC_COPY,
+      bx0: 2,
+      by0: 2,
+      bx1: 14,
+      by1: 14,
+      geomType: B2D_GEOM_CIRCLE,
+      geomPtr: circlePtr,
+      rgba32: 0xff112233,
     });
     r1.flush(u8, dv, 0);
     const fillsOpaque = fakeOpaque.ops.filter((o) => o.op === 'fill');
@@ -407,9 +482,18 @@ describe('b2d-skia', () => {
     const fakeTrans = makeFakeSurface();
     const r2 = new B2dSkiaRenderer(fakeTrans.factory);
     writeCmd(dv, 0, {
-      dstPtr: 0x1000, stride: 64, targetW: 16, targetH: 16,
-      compOp: B2D_COMP_SRC_COPY, bx0: 2, by0: 2, bx1: 14, by1: 14,
-      geomType: B2D_GEOM_CIRCLE, geomPtr: circlePtr, rgba32: 0x80ff0000,
+      dstPtr: 0x1000,
+      stride: 64,
+      targetW: 16,
+      targetH: 16,
+      compOp: B2D_COMP_SRC_COPY,
+      bx0: 2,
+      by0: 2,
+      bx1: 14,
+      by1: 14,
+      geomType: B2D_GEOM_CIRCLE,
+      geomPtr: circlePtr,
+      rgba32: 0x80ff0000,
     });
     r2.flush(u8, dv, 0);
     const fillsTrans = fakeTrans.ops.filter((o) => o.op === 'fill');
@@ -438,12 +522,21 @@ describe('b2d-skia', () => {
     const fakeLin = makeFakeSurface();
     const rLin = new B2dSkiaRenderer(fakeLin.factory);
     writeCmd(dv, 0, {
-      dstPtr: 0x2000, stride: 128, targetW: 32, targetH: 32,
-      bx0: 4, by0: 6, bx1: 28, by1: 20,
-      styleType: B2D_OBJ_GRADIENT, gradType: B2D_GRAD_LINEAR,
-      gradNStops: 2, gradStopsPtr: stopsPtr,
+      dstPtr: 0x2000,
+      stride: 128,
+      targetW: 32,
+      targetH: 32,
+      bx0: 4,
+      by0: 6,
+      bx1: 28,
+      by1: 20,
+      styleType: B2D_OBJ_GRADIENT,
+      gradType: B2D_GRAD_LINEAR,
+      gradNStops: 2,
+      gradStopsPtr: stopsPtr,
       gradVals: [0, 0, 20, 10, 0, 0],
-      geomType: B2D_GEOM_ROUND_RECT, geomPtr: rrPtr,
+      geomType: B2D_GEOM_ROUND_RECT,
+      geomPtr: rrPtr,
       fin: [1, 0, 0, 1, 5, 7],
     });
     rLin.flush(u8, dv, 0);
@@ -461,12 +554,21 @@ describe('b2d-skia', () => {
     const fakeRad = makeFakeSurface();
     const rRad = new B2dSkiaRenderer(fakeRad.factory);
     writeCmd(dv, 0, {
-      dstPtr: 0x2000, stride: 128, targetW: 32, targetH: 32,
-      bx0: 0, by0: 0, bx1: 32, by1: 32,
-      styleType: B2D_OBJ_GRADIENT, gradType: B2D_GRAD_RADIAL,
-      gradNStops: 2, gradStopsPtr: stopsPtr,
+      dstPtr: 0x2000,
+      stride: 128,
+      targetW: 32,
+      targetH: 32,
+      bx0: 0,
+      by0: 0,
+      bx1: 32,
+      by1: 32,
+      styleType: B2D_OBJ_GRADIENT,
+      gradType: B2D_GRAD_RADIAL,
+      gradNStops: 2,
+      gradStopsPtr: stopsPtr,
       gradVals: [16, 16, 12, 14, 15, 2],
-      geomType: B2D_GEOM_ROUND_RECT, geomPtr: rrPtr,
+      geomType: B2D_GEOM_ROUND_RECT,
+      geomPtr: rrPtr,
       // Distinct gradMat vs fin triggers transformed geometry into gradient space
       fin: [2, 0, 0, 2, 4, 4],
       gradMat: [1, 0, 0, 1, 0, 0],
@@ -480,12 +582,21 @@ describe('b2d-skia', () => {
     const fakeConic = makeFakeSurface();
     const rConic = new B2dSkiaRenderer(fakeConic.factory);
     writeCmd(dv, 0, {
-      dstPtr: 0x2000, stride: 128, targetW: 32, targetH: 32,
-      bx0: 0, by0: 0, bx1: 32, by1: 32,
-      styleType: B2D_OBJ_GRADIENT, gradType: B2D_GRAD_CONIC,
-      gradNStops: 2, gradStopsPtr: stopsPtr,
+      dstPtr: 0x2000,
+      stride: 128,
+      targetW: 32,
+      targetH: 32,
+      bx0: 0,
+      by0: 0,
+      bx1: 32,
+      by1: 32,
+      styleType: B2D_OBJ_GRADIENT,
+      gradType: B2D_GRAD_CONIC,
+      gradNStops: 2,
+      gradStopsPtr: stopsPtr,
       gradVals: [16, 16, 0.5, 2, 0, 0],
-      geomType: B2D_GEOM_ROUND_RECT, geomPtr: rrPtr,
+      geomType: B2D_GEOM_ROUND_RECT,
+      geomPtr: rrPtr,
     });
     rConic.flush(u8, dv, 0);
     expect(fakeConic.ops.find((o) => o.op === 'createConicGradient')?.args).toEqual([0.5, 16, 16]);
@@ -503,9 +614,17 @@ describe('b2d-skia', () => {
     // MOVE(0,0), ON(10,0), QUAD(15,5)->ON(10,10), CONIC(5,15)+WEIGHT(0.7071)+ON(0,10), CUBIC(1,2)+CUBIC(3,4)+ON(5,6), CLOSE
     const cmds = [0, 1, 2, 1, 3, 6, 1, 4, 4, 1, 5];
     const vtxs: [number, number][] = [
-      [0, 0], [10, 0], [15, 5], [10, 10],
-      [5, 15], [Math.SQRT1_2, Number.NaN], [0, 10],
-      [1, 2], [3, 4], [5, 6], [0, 0],
+      [0, 0],
+      [10, 0],
+      [15, 5],
+      [10, 10],
+      [5, 15],
+      [Math.SQRT1_2, Number.NaN],
+      [0, 10],
+      [1, 2],
+      [3, 4],
+      [5, 6],
+      [0, 0],
     ];
     for (let i = 0; i < cmds.length; i++) {
       u8[cmdsPtr + i] = cmds[i]!;
@@ -517,8 +636,14 @@ describe('b2d-skia', () => {
     const r = new B2dSkiaRenderer(fake.factory);
     writeCmd(dv, 0, {
       flags: B2D_CMD_FLAG_STROKE | B2D_CMD_FLAG_CLIPPED,
-      dstPtr: 0x2000, stride: 128, targetW: 32, targetH: 32,
-      bx0: 2, by0: 3, bx1: 22, by1: 23,
+      dstPtr: 0x2000,
+      stride: 128,
+      targetW: 32,
+      targetH: 32,
+      bx0: 2,
+      by0: 3,
+      bx1: 22,
+      by1: 23,
       strokeCap: 2, // round
       strokeJoin: 3, // bevel
       strokeWidth: 2.5,
@@ -556,10 +681,17 @@ describe('b2d-skia', () => {
     dv.setFloat64(piePtr + 32, 0, true);
     dv.setFloat64(piePtr + 40, Math.PI * 0.5, true);
     writeCmd(dv, 0, {
-      dstPtr: 0x2000, stride: 128, targetW: 32, targetH: 32,
-      bx0: 0, by0: 0, bx1: 20, by1: 20,
+      dstPtr: 0x2000,
+      stride: 128,
+      targetW: 32,
+      targetH: 32,
+      bx0: 0,
+      by0: 0,
+      bx1: 20,
+      by1: 20,
       fillRule: 1, // evenodd
-      geomType: B2D_GEOM_PIE, geomPtr: piePtr,
+      geomType: B2D_GEOM_PIE,
+      geomPtr: piePtr,
     });
     r.flush(u8, dv, 0);
     expect(fake.ops.filter((o) => o.op === 'clip')).toHaveLength(beforeClipCount);
@@ -576,8 +708,14 @@ describe('b2d-skia', () => {
 
     writeCmd(dv, 0, {
       flags: B2D_CMD_FLAG_FILL_ALL | B2D_CMD_FLAG_OPAQUE_COVER,
-      dstPtr: 0x1000, stride: 32, targetW: 8, targetH: 8,
-      bx0: 2, by0: 2, bx1: 6, by1: 6,
+      dstPtr: 0x1000,
+      stride: 32,
+      targetW: 8,
+      targetH: 8,
+      bx0: 2,
+      by0: 2,
+      bx1: 6,
+      by1: 6,
       rgba32: 0xff0a141e,
     });
     r.flush(u8, dv, 0);
@@ -601,10 +739,16 @@ describe('b2d-skia', () => {
     const dstPtr = base + 3 * 16;
 
     // Seed sentinel pixel at (0,0) = row 3 in memory -> untouched when bbox is [1..3, 1..3]
-    u8[dstPtr] = 0xaa; u8[dstPtr + 1] = 0xbb; u8[dstPtr + 2] = 0xcc; u8[dstPtr + 3] = 0xff;
+    u8[dstPtr] = 0xaa;
+    u8[dstPtr + 1] = 0xbb;
+    u8[dstPtr + 2] = 0xcc;
+    u8[dstPtr + 3] = 0xff;
     // Seed semi-transparent premul BGRA pixel at (1,1): straight (200, 100, 50, 128) -> premul (100, 50, 25, 128)
-    const p11 = (dstPtr + 1 * stride) + 1 * 4;
-    u8[p11] = 25; u8[p11 + 1] = 50; u8[p11 + 2] = 100; u8[p11 + 3] = 128;
+    const p11 = dstPtr + 1 * stride + 1 * 4;
+    u8[p11] = 25;
+    u8[p11 + 1] = 50;
+    u8[p11 + 2] = 100;
+    u8[p11 + 3] = 128;
 
     const img = new Uint8ClampedArray(2 * 2 * 4);
     uploadBbox(u8, dstPtr, stride, B2D_FMT_PRGB32, 1, 1, 2, 2, img);
@@ -616,18 +760,27 @@ describe('b2d-skia', () => {
     expect(img[3]).toBe(128);
 
     // Write back and confirm exact premul BGRA preservation & sentinel untouched
-    u8[p11] = 0; u8[p11 + 1] = 0; u8[p11 + 2] = 0; u8[p11 + 3] = 0;
+    u8[p11] = 0;
+    u8[p11 + 1] = 0;
+    u8[p11 + 2] = 0;
+    u8[p11 + 3] = 0;
     downloadBbox(img, u8, dstPtr, stride, B2D_FMT_PRGB32, 1, 1, 2, 2);
     expect([u8[p11], u8[p11 + 1], u8[p11 + 2], u8[p11 + 3]]).toEqual([25, 50, 100, 128]);
     expect([u8[dstPtr], u8[dstPtr + 1], u8[dstPtr + 2], u8[dstPtr + 3]]).toEqual([0xaa, 0xbb, 0xcc, 0xff]);
 
     // XRGB32 forces alpha=255 on upload and premultiplies + forces alpha=255 on download
     const xBase = 0x300;
-    u8[xBase] = 10; u8[xBase + 1] = 20; u8[xBase + 2] = 30; u8[xBase + 3] = 0x00;
+    u8[xBase] = 10;
+    u8[xBase + 1] = 20;
+    u8[xBase + 2] = 30;
+    u8[xBase + 3] = 0x00;
     const xImg = new Uint8ClampedArray(4);
     uploadBbox(u8, xBase, 4, B2D_FMT_XRGB32, 0, 0, 1, 1, xImg);
     expect([...xImg]).toEqual([30, 20, 10, 255]);
-    xImg[0] = 200; xImg[1] = 100; xImg[2] = 50; xImg[3] = 128;
+    xImg[0] = 200;
+    xImg[1] = 100;
+    xImg[2] = 50;
+    xImg[3] = 128;
     downloadBbox(xImg, u8, xBase, 4, B2D_FMT_XRGB32, 0, 0, 1, 1);
     expect([u8[xBase], u8[xBase + 1], u8[xBase + 2], u8[xBase + 3]]).toEqual([25, 50, 100, 255]);
 
@@ -653,9 +806,16 @@ describe('b2d-skia', () => {
     const fakeBox = makeFakeSurface();
     const rBox = new B2dSkiaRenderer(fakeBox.factory);
     writeCmd(dvb, 0, {
-      dstPtr: 0x800, stride: 128, targetW: 32, targetH: 32,
-      bx0: 0, by0: 0, bx1: 16, by1: 24,
-      geomType: B2D_GEOM_BOXI, geomPtr: boxPtr,
+      dstPtr: 0x800,
+      stride: 128,
+      targetW: 32,
+      targetH: 32,
+      bx0: 0,
+      by0: 0,
+      bx1: 16,
+      by1: 24,
+      geomType: B2D_GEOM_BOXI,
+      geomPtr: boxPtr,
     });
     rBox.flush(u8b, dvb, 0);
     expect(fakeBox.ops.find((o) => o.op === 'rect')?.args).toEqual([2, 5, 8, 15]);

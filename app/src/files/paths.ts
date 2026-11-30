@@ -33,7 +33,8 @@ export function baseName(p: string): string {
 }
 
 export function isInside(path: string, ancestor: string): boolean {
-  const a = splitPath(ancestor), p = splitPath(path);
+  const a = splitPath(ancestor),
+    p = splitPath(path);
   return p.length >= a.length && a.every((s, i) => s === p[i]);
 }
 
@@ -42,11 +43,13 @@ export function nameProblem(name: string): string | null {
   if (name === '') return 'The name is empty.';
   if (name === '.' || name === '..') return `"${name}" is not a name.`;
   if (name.length > MAX_NAME) return `The name is longer than ${MAX_NAME} characters.`;
+  // oxlint-disable-next-line eslint/no-control-regex -- Win32 filename validation rejects U+0000..U+001F
   const m = name.match(/[<>:"|?*\\/\u0000-\u001f]/);
-  if (m) return `A name cannot contain ${m[0] < ' ' ? 'a control character' : `"${m[0]}"`}. (The engine's Windows rules apply here.)`;
+  if (m)
+    return `A name cannot contain ${m[0] < ' ' ? 'a control character' : `"${m[0]}"`}. (The engine's Windows rules apply here.)`;
   if (/[ .]$/.test(name)) return 'A name cannot end with a space or a dot (Windows would drop it).';
   if (DEVICE.test(name)) return `"${name}" is a reserved device name on Windows.`;
-  if (!isValidComponent(name)) return 'The engine\'s virtual volume would not accept this name.';
+  if (!isValidComponent(name)) return "The engine's virtual volume would not accept this name.";
   return null;
 }
 
@@ -63,7 +66,10 @@ export function safeRelative(raw: string): { parts: string[]; changed: boolean }
   const parts: string[] = [];
   let changed = slashed.startsWith('/');
   for (const s of slashed.split('/')) {
-    if (s === '' || s === '.') { changed = changed || s === '.'; continue; }
+    if (s === '' || s === '.') {
+      changed = changed || s === '.';
+      continue;
+    }
     if (s === '..') return null;
     const [n, c] = sanitizeName(s);
     if (c) changed = true;
@@ -96,8 +102,12 @@ export function extOf(name: string): string {
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   const u = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let v = n / 1024, i = 0;
-  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  let v = n / 1024,
+    i = 0;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
   return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${u[i]}`;
 }
 

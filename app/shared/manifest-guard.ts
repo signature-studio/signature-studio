@@ -20,7 +20,10 @@ export function logicalKey(decodedRel: string): string {
   const out: string[] = [];
   for (const seg of s.split('/')) {
     if (seg === '' || seg === '.') continue;
-    if (seg === '..') { out.pop(); continue; }
+    if (seg === '..') {
+      out.pop();
+      continue;
+    }
     out.push(seg);
   }
   if (s.endsWith('/') || s.endsWith('/.') || s.endsWith('/..')) return out.join('/').toLowerCase() + '/';
@@ -38,7 +41,10 @@ const short = (s: string, n = 64): string => (s.length > n ? s.slice(0, n) + '..
 export const REFUSED_HEAD = 'このパスは実エンジンのバンドル専用です。';
 
 export function notRealEngineRefusal(kind: string | null): string {
-  const what = kind === null ? 'engine.kind が読めません' : `engine.kind "${short(kind)}" は実エンジンの種類(${REAL_ENGINE_KINDS.join(', ')})ではありません`;
+  const what =
+    kind === null
+      ? 'engine.kind が読めません'
+      : `engine.kind "${short(kind)}" は実エンジンの種類(${REAL_ENGINE_KINDS.join(', ')})ではありません`;
   return `${REFUSED_HEAD}\n/assets/manifest.json: ${what}。\n理由: ${POLICY_DOC}\n`;
 }
 
@@ -55,9 +61,20 @@ export function notDeployedBody(extra = ''): string {
 export function judgeManifestText(text: string): Verdict {
   let json: unknown;
   // the position only: V8's message quotes a piece of the text, and the content of a file that is not a manifest is not echoed
-  try { json = JSON.parse(text); } catch (e) { const pos = /position (\d+)/.exec(String((e as Error)?.message ?? ''))?.[1]; return { ok: false, status: 500, body: brokenManifestBody(`JSON として読めません${pos ? `: 位置 ${pos}` : ''}`) }; }
-  const engine = typeof json === 'object' && json !== null && !Array.isArray(json) ? (json as { engine?: unknown }).engine : undefined;
-  const kind = typeof engine === 'object' && engine !== null && !Array.isArray(engine) ? (engine as { kind?: unknown }).kind : undefined;
+  try {
+    json = JSON.parse(text);
+  } catch (e) {
+    const pos = /position (\d+)/.exec(String((e as Error)?.message ?? ''))?.[1];
+    return { ok: false, status: 500, body: brokenManifestBody(`JSON として読めません${pos ? `: 位置 ${pos}` : ''}`) };
+  }
+  const engine =
+    typeof json === 'object' && json !== null && !Array.isArray(json)
+      ? (json as { engine?: unknown }).engine
+      : undefined;
+  const kind =
+    typeof engine === 'object' && engine !== null && !Array.isArray(engine)
+      ? (engine as { kind?: unknown }).kind
+      : undefined;
   if (typeof kind !== 'string') return { ok: false, status: 409, body: notRealEngineRefusal(null) };
   if (!REAL_ENGINE_KINDS.includes(kind)) return { ok: false, status: 409, body: notRealEngineRefusal(kind) };
   return { ok: true, kind };
@@ -66,6 +83,10 @@ export function judgeManifestText(text: string): Verdict {
 /** same, from bytes (UTF-8; TextDecoder drops a BOM) */
 export function judgeManifestBytes(bytes: Uint8Array): Verdict {
   let text: string;
-  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes); } catch { return { ok: false, status: 500, body: brokenManifestBody('UTF-8 として読めません') }; }
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    return { ok: false, status: 500, body: brokenManifestBody('UTF-8 として読めません') };
+  }
   return judgeManifestText(text);
 }

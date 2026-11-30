@@ -19,7 +19,8 @@ export function parseRange(header: string | null | undefined, size: number): Ran
   const a = r[1] ?? '';
   const b = r[2] ?? '';
   if (a === '' && b === '') return { kind: 'none' };
-  if (a.length > MAX_DIGITS || b.length > MAX_DIGITS) return a === '' ? { kind: 'partial', start: 0, end: size - 1 } : { kind: 'unsatisfiable' };
+  if (a.length > MAX_DIGITS || b.length > MAX_DIGITS)
+    return a === '' ? { kind: 'partial', start: 0, end: size - 1 } : { kind: 'unsatisfiable' };
   if (a === '') {
     const n = Number(b);
     if (n === 0 || size === 0) return { kind: 'unsatisfiable' };

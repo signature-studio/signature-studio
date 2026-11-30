@@ -24,7 +24,16 @@ export interface AssetItem {
   origin: ReportOrigin;
   store: StoreState;
   fail: AssetFail | null;
-  ms: { headers: number; read: number; hash: number; copy: number; parse: number; store: number; total: number; compile: number | null };
+  ms: {
+    headers: number;
+    read: number;
+    hash: number;
+    copy: number;
+    parse: number;
+    store: number;
+    total: number;
+    compile: number | null;
+  };
 }
 
 export interface AssetsReport {
@@ -37,24 +46,41 @@ export interface AssetsReport {
   clean: CleanResult | null;
 }
 
-const KIND_OF_LABEL: Record<string, AssetKind> = { 'engine wasm': 'wasm', 'DLL pack': 'dll', 'seed pack': 'seed', 'engine glue': 'glue' };
+const KIND_OF_LABEL: Record<string, AssetKind> = {
+  'engine wasm': 'wasm',
+  'DLL pack': 'dll',
+  'seed pack': 'seed',
+  'engine glue': 'glue',
+};
 const ORDER: AssetKind[] = ['wasm', 'dll', 'seed', 'glue'];
 const FAILS = new Set<string>(['unsupported', 'quota', 'security', 'locked', 'io', 'other', 'verify', 'busy']);
 const ms = (n: number): number => Math.max(0, Math.round(n));
 
 /** the resource timing of one asset URL, or null (the entry is gone, or the browser does not list it) */
-export interface ResourceFacts { transfer: number; encoded: number; delivery: string }
+export interface ResourceFacts {
+  transfer: number;
+  encoded: number;
+  delivery: string;
+}
 export type ResourceLookup = (absUrl: string) => ResourceFacts | null;
 
-export function resourceLookupFromPerformance(perf: Pick<Performance, 'getEntriesByName'> = performance): ResourceLookup {
+export function resourceLookupFromPerformance(
+  perf: Pick<Performance, 'getEntriesByName'> = performance,
+): ResourceLookup {
   return (url) => {
-    const e = perf.getEntriesByName(url, 'resource').pop() as (PerformanceResourceTiming & { deliveryType?: string }) | undefined;
+    const e = perf.getEntriesByName(url, 'resource').pop() as
+      | (PerformanceResourceTiming & { deliveryType?: string })
+      | undefined;
     return e ? { transfer: e.transferSize, encoded: e.encodedBodySize, delivery: e.deliveryType ?? '' } : null;
   };
 }
 
 /** where a network-path asset really came from: the browser says 'cache' for a response served from its HTTP cache (also after a header-only revalidation); without that field, no transferred byte means the cache */
-export function classifyNetwork(f: ResourceFacts | null): { origin: 'network' | 'http-cache'; wire: number | null; transfer: number | null } {
+export function classifyNetwork(f: ResourceFacts | null): {
+  origin: 'network' | 'http-cache';
+  wire: number | null;
+  transfer: number | null;
+} {
   if (!f) return { origin: 'network', wire: null, transfer: null };
   const cache = f.delivery === 'cache' || (f.delivery === '' && f.transfer === 0 && f.encoded > 0);
   return { origin: cache ? 'http-cache' : 'network', wire: f.encoded, transfer: f.transfer };
@@ -70,28 +96,49 @@ export class AssetsRecorder {
   private readonly refOf = new Map<string, { url: string; size: number }>();
   /** true: the loader's original path ran (no stored copy, JS hash while the bytes arrive), which makes no trace; the report then lists the assets from the manifest and the browser's resource timing only */
   private readonly legacy: boolean;
-  constructor(store: 'on' | 'off' | 'none', hash: HashMode, legacy = false) { this.store = store; this.hash = hash; this.legacy = legacy; }
+  constructor(store: 'on' | 'off' | 'none', hash: HashMode, legacy = false) {
+    this.store = store;
+    this.hash = hash;
+    this.legacy = legacy;
+  }
 
   /** the loader's onTrace; a second call for the same asset (the background write ended) replaces the first */
-  trace = (t: AssetTrace): void => { this.traces.set(t.label, t); for (const w of this.waiters.slice()) w(); };
+  trace = (t: AssetTrace): void => {
+    this.traces.set(t.label, t);
+    for (const w of this.waiters.slice()) w();
+  };
   /** the manifest's SHA-256 of an asset, for the 8-digit prefix */
   expect(label: string, ref: { url: string; size: number; sha256: string }, base?: string): void {
     this.shaOf.set(label, ref.sha256);
     this.refOf.set(label, { url: base ? new URL(ref.url, base).href : ref.url, size: ref.size });
   }
-  setStorage(s: StoreStats | null): void { this.storage = s; }
-  setClean(c: CleanResult | null): void { this.clean = c; }
-  get size(): number { return this.traces.size; }
+  setStorage(s: StoreStats | null): void {
+    this.storage = s;
+  }
+  setClean(c: CleanResult | null): void {
+    this.clean = c;
+  }
+  get size(): number {
+    return this.traces.size;
+  }
   private waiters: (() => void)[] = [];
-  private pending(): boolean { for (const t of this.traces.values()) if (t.store === 'writing') return true; return false; }
+  private pending(): boolean {
+    for (const t of this.traces.values()) if (t.store === 'writing') return true;
+    return false;
+  }
   /** resolves when no asset is being written to the stored copy any more (at most `maxMs`, so that a hung disk cannot hold the clean-up for ever) */
   writesSettled(maxMs = 120_000): Promise<void> {
     if (!this.pending()) return Promise.resolve();
     return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(t);
+        this.waiters = this.waiters.filter((w) => w !== check);
+        resolve();
+      };
       const t = setTimeout(done, maxMs);
-      const self = this;
-      function done(): void { clearTimeout(t); self.waiters = self.waiters.filter((w) => w !== check); resolve(); }
-      const check = (): void => { if (!self.pending()) done(); };
+      const check = (): void => {
+        if (!this.pending()) done();
+      };
       this.waiters.push(check);
     });
   }
@@ -105,15 +152,53 @@ export class AssetsRecorder {
   report(lookup: ResourceLookup): AssetsReport {
     const items: AssetItem[] = [];
     const traces = [...this.traces.values()];
-    if (this.legacy) for (const [label, r] of this.refOf) if (!this.traces.has(label)) traces.push({ label, url: r.url, bytes: r.size, origin: 'network', hash: 'js-stream', store: 'off', fail: null, headersMs: 0, readMs: 0, hashMs: 0, copyMs: 0, storeMs: 0, totalMs: 0, compileMs: null, parseMs: 0 });
+    if (this.legacy)
+      for (const [label, r] of this.refOf)
+        if (!this.traces.has(label))
+          traces.push({
+            label,
+            url: r.url,
+            bytes: r.size,
+            origin: 'network',
+            hash: 'js-stream',
+            store: 'off',
+            fail: null,
+            headersMs: 0,
+            readMs: 0,
+            hashMs: 0,
+            copyMs: 0,
+            storeMs: 0,
+            totalMs: 0,
+            compileMs: null,
+            parseMs: 0,
+          });
     for (const t of traces) {
       const kind = KIND_OF_LABEL[t.label];
       if (!kind) continue;
-      const net = t.origin === 'network' ? classifyNetwork(lookup(t.url)) : { origin: 'storage-cache' as const, wire: null, transfer: null };
+      const net =
+        t.origin === 'network'
+          ? classifyNetwork(lookup(t.url))
+          : { origin: 'storage-cache' as const, wire: null, transfer: null };
       const fail = t.fail !== null && FAILS.has(t.fail) ? (t.fail as AssetFail) : t.fail === null ? null : 'other';
       items.push({
-        kind, sha: (this.shaOf.get(t.label) ?? '').slice(0, 8).padEnd(8, '0'), bytes: t.bytes, wire: net.wire, transfer: net.transfer, origin: net.origin, store: t.store, fail,
-        ms: { headers: ms(t.headersMs), read: ms(t.readMs), hash: ms(t.hashMs), copy: ms(t.copyMs), parse: ms(t.parseMs), store: ms(t.storeMs), total: ms(t.totalMs), compile: t.compileMs === null ? null : ms(t.compileMs) },
+        kind,
+        sha: (this.shaOf.get(t.label) ?? '').slice(0, 8).padEnd(8, '0'),
+        bytes: t.bytes,
+        wire: net.wire,
+        transfer: net.transfer,
+        origin: net.origin,
+        store: t.store,
+        fail,
+        ms: {
+          headers: ms(t.headersMs),
+          read: ms(t.readMs),
+          hash: ms(t.hashMs),
+          copy: ms(t.copyMs),
+          parse: ms(t.parseMs),
+          store: ms(t.storeMs),
+          total: ms(t.totalMs),
+          compile: t.compileMs === null ? null : ms(t.compileMs),
+        },
       });
     }
     items.sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
@@ -125,10 +210,20 @@ export class AssetsRecorder {
 export function assetLines(r: AssetsReport): string[] {
   const mib = (n: number): string => `${(n / 1048576).toFixed(1)} MiB`;
   const sec = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(1)} s` : `${n} ms`);
-  const from: Record<ReportOrigin, string> = { network: 'the network', 'http-cache': "the browser's HTTP cache", 'storage-cache': "the page's own stored copy (OPFS)" };
+  const from: Record<ReportOrigin, string> = {
+    network: 'the network',
+    'http-cache': "the browser's HTTP cache",
+    'storage-cache': "the page's own stored copy (OPFS)",
+  };
   return r.items.map((i) => {
-    const wire = i.transfer === null ? '' : i.transfer === 0 ? ', no byte transferred' : `, ${mib(i.transfer)} transferred`;
-    const st = i.store === 'off' ? '' : i.store === 'hit' ? '' : `; stored copy: ${i.store}${i.fail ? ` (${i.fail})` : ''}${i.ms.store ? ` ${sec(i.ms.store)}` : ''}`;
+    const wire =
+      i.transfer === null ? '' : i.transfer === 0 ? ', no byte transferred' : `, ${mib(i.transfer)} transferred`;
+    const st =
+      i.store === 'off'
+        ? ''
+        : i.store === 'hit'
+          ? ''
+          : `; stored copy: ${i.store}${i.fail ? ` (${i.fail})` : ''}${i.ms.store ? ` ${sec(i.ms.store)}` : ''}`;
     return `${i.kind} ${mib(i.bytes)} from ${from[i.origin]}${wire}: read ${sec(i.ms.read)}, hash ${sec(i.ms.hash)} (${r.hash === 'subtle' ? 'WebCrypto' : 'JS'}), copy ${sec(i.ms.copy)}${i.ms.parse ? `, pack index ${sec(i.ms.parse)}` : ''}${i.ms.compile !== null ? `, compiled at ${sec(i.ms.compile)}` : ''}${st}`;
   });
 }

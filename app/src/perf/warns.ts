@@ -13,10 +13,15 @@ export function warnsOf(lines: readonly string[]): Record<string, number> {
     const l = (lines[i] as string).replace(/^\[err\] ?/, '');
     if (!l.startsWith(WARNS_LINE)) continue;
     let o: unknown;
-    try { o = JSON.parse(l.slice(WARNS_LINE.length)); } catch { return {}; }
+    try {
+      o = JSON.parse(l.slice(WARNS_LINE.length));
+    } catch {
+      return {};
+    }
     if (typeof o !== 'object' || o === null || Array.isArray(o)) return {};
     const entries: [string, number][] = [];
-    for (const [k, v] of Object.entries(o as Record<string, unknown>)) if (API_NAME.test(k) && typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) entries.push([k, v]);
+    for (const [k, v] of Object.entries(o as Record<string, unknown>))
+      if (API_NAME.test(k) && typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) entries.push([k, v]);
     entries.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     return Object.fromEntries(entries.slice(0, WARNS_TOP));
   }

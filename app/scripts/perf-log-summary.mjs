@@ -24,17 +24,28 @@ export function readStoredObjects(dir) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const usage = 'usage: node scripts/perf-log-summary.mjs <perf-log.jsonl> | --dir <directory of stored beacons> [--json] [--machine tailnet|loopback|lan|other|workers|all]';
+  const usage =
+    'usage: node scripts/perf-log-summary.mjs <perf-log.jsonl> | --dir <directory of stored beacons> [--json] [--machine tailnet|loopback|lan|other|workers|all]';
   const di = process.argv.indexOf('--dir');
   const file = di > 0 ? null : process.argv[2];
-  if (di > 0 ? !process.argv[di + 1] || process.argv[di + 1].startsWith('--') : !file || file.startsWith('--')) { console.error(usage); process.exit(2); }
+  if (di > 0 ? !process.argv[di + 1] || process.argv[di + 1].startsWith('--') : !file || file.startsWith('--')) {
+    console.error(usage);
+    process.exit(2);
+  }
   const mi = process.argv.indexOf('--machine');
   let text;
   if (di > 0) {
     const dir = process.argv[di + 1];
-    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) { console.error(`not a directory: ${dir}`); process.exit(2); }
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+      console.error(`not a directory: ${dir}`);
+      process.exit(2);
+    }
     text = joinStoredObjects(readStoredObjects(dir));
   } else text = fs.readFileSync(file, 'utf8');
   const s = summarize(text);
-  console.log(process.argv.includes('--json') ? JSON.stringify(s, null, 2) : format(s, { machine: mi > 0 ? process.argv[mi + 1] : 'all' }));
+  console.log(
+    process.argv.includes('--json')
+      ? JSON.stringify(s, null, 2)
+      : format(s, { machine: mi > 0 ? process.argv[mi + 1] : 'all' }),
+  );
 }

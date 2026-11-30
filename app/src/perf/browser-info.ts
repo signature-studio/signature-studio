@@ -30,26 +30,36 @@ export interface BrowserGlobals {
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const bool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
 
-interface GlLike { getExtension(n: string): { UNMASKED_RENDERER_WEBGL: number } | null; getParameter(p: number): unknown }
+interface GlLike {
+  getExtension(n: string): { UNMASKED_RENDERER_WEBGL: number } | null;
+  getParameter(p: number): unknown;
+}
 
 /** the GPU renderer string (WEBGL_debug_renderer_info), or null where WebGL or the extension is missing. A throw-away canvas; its context is released again. */
 export function webglRenderer(doc: BrowserGlobals['document']): string | null {
   try {
     if (!doc) return null;
     const canvas = doc.createElement('canvas');
-    const gl = (canvas.getContext('webgl') ?? canvas.getContext('experimental-webgl')) as (GlLike & { getExtension(n: string): unknown }) | null;
+    const gl = (canvas.getContext('webgl') ?? canvas.getContext('experimental-webgl')) as
+      | (GlLike & { getExtension(n: string): unknown })
+      | null;
     if (!gl) return null;
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const r = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null;
     (gl.getExtension('WEBGL_lose_context') as { loseContext?: () => void } | null)?.loseContext?.();
     return typeof r === 'string' && r !== '' ? r.slice(0, 200) : null;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
 export function collectBrowserInfo(g: BrowserGlobals): BrowserInfo {
   const mem = g.performance?.memory;
-  const used = num(mem?.usedJSHeapSize), total = num(mem?.totalJSHeapSize), limit = num(mem?.jsHeapSizeLimit);
-  const w = num(g.screen?.width), h = num(g.screen?.height);
+  const used = num(mem?.usedJSHeapSize),
+    total = num(mem?.totalJSHeapSize),
+    limit = num(mem?.jsHeapSizeLimit);
+  const w = num(g.screen?.width),
+    h = num(g.screen?.height);
   return {
     hardwareConcurrency: num(g.navigator?.hardwareConcurrency),
     deviceMemoryGB: num(g.navigator?.deviceMemory),
@@ -59,7 +69,10 @@ export function collectBrowserInfo(g: BrowserGlobals): BrowserInfo {
     crossOriginIsolated: bool(g.crossOriginIsolated),
     isSecureContext: bool(g.isSecureContext),
     webglRenderer: webglRenderer(g.document),
-    jsHeap: used !== null && total !== null && limit !== null ? { usedBytes: used, totalBytes: total, limitBytes: limit } : null,
+    jsHeap:
+      used !== null && total !== null && limit !== null
+        ? { usedBytes: used, totalBytes: total, limitBytes: limit }
+        : null,
   };
 }
 
@@ -86,7 +99,8 @@ export interface ClientGlobals {
   location?: { hostname?: string };
 }
 
-export const PHYSICAL_CORES_REASON = 'navigator.hardwareConcurrency counts logical processors (hyper-threads included); the web platform exposes no physical core count';
+export const PHYSICAL_CORES_REASON =
+  'navigator.hardwareConcurrency counts logical processors (hyper-threads included); the web platform exposes no physical core count';
 
 /** name and version out of a user agent string (S-cbeacon1-ua: the order matters: Edge, Opera and Headless Chrome also say "Chrome", Chrome also says "Safari") */
 export function parseBrowser(ua: string, platformHint?: string): ClientInfo['browser'] {
@@ -95,12 +109,40 @@ export function parseBrowser(ua: string, platformHint?: string): ClientInfo['bro
     if (!m) return null;
     const parts = (m[1] ?? '').split('.');
     const major = Number(parts[0]);
-    return { name, version: parts.length >= 2 ? `${parts[0]}.${parts[1]}` : (parts[0] ?? null), major: Number.isFinite(major) ? major : null, os: null, headless: /HeadlessChrome/.test(ua) };
+    return {
+      name,
+      version: parts.length >= 2 ? `${parts[0]}.${parts[1]}` : (parts[0] ?? null),
+      major: Number.isFinite(major) ? major : null,
+      os: null,
+      headless: /HeadlessChrome/.test(ua),
+    };
   };
-  const b = pick(/Edg(?:e|A|iOS)?\/([\d.]+)/, 'Edge') ?? pick(/OPR\/([\d.]+)/, 'Opera') ?? pick(/Firefox\/([\d.]+)/, 'Firefox') ?? pick(/(?:HeadlessChrome|Chrome|CriOS)\/([\d.]+)/, 'Chrome')
-    ?? pick(/Version\/([\d.]+).*Safari\//, 'Safari') ?? { name: 'unknown', version: null, major: null, os: null, headless: false };
-  const os = platformHint ? platformHint.slice(0, 30)
-    : /Windows NT/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) ? 'iOS' : /Mac OS X|Macintosh/.test(ua) ? 'macOS' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux|X11/.test(ua) ? 'Linux' : null;
+  const b = pick(/Edg(?:e|A|iOS)?\/([\d.]+)/, 'Edge') ??
+    pick(/OPR\/([\d.]+)/, 'Opera') ??
+    pick(/Firefox\/([\d.]+)/, 'Firefox') ??
+    pick(/(?:HeadlessChrome|Chrome|CriOS)\/([\d.]+)/, 'Chrome') ??
+    pick(/Version\/([\d.]+).*Safari\//, 'Safari') ?? {
+      name: 'unknown',
+      version: null,
+      major: null,
+      os: null,
+      headless: false,
+    };
+  const os = platformHint
+    ? platformHint.slice(0, 30)
+    : /Windows NT/.test(ua)
+      ? 'Windows'
+      : /Android/.test(ua)
+        ? 'Android'
+        : /iPhone|iPad|iPod/.test(ua)
+          ? 'iOS'
+          : /Mac OS X|Macintosh/.test(ua)
+            ? 'macOS'
+            : /CrOS/.test(ua)
+              ? 'ChromeOS'
+              : /Linux|X11/.test(ua)
+                ? 'Linux'
+                : null;
   return { ...b, os };
 }
 
@@ -115,9 +157,15 @@ export function hostKind(hostname: string | undefined): ClientInfo['page']['host
 
 export function collectClientInfo(g: ClientGlobals): ClientInfo {
   const ua = String(g.navigator?.userAgent ?? '');
-  const w = num(g.innerWidth), h = num(g.innerHeight);
+  const w = num(g.innerWidth),
+    h = num(g.innerHeight);
   return {
-    browser: parseBrowser(ua, typeof g.navigator?.userAgentData?.platform === 'string' && g.navigator.userAgentData.platform !== '' ? g.navigator.userAgentData.platform : undefined),
+    browser: parseBrowser(
+      ua,
+      typeof g.navigator?.userAgentData?.platform === 'string' && g.navigator.userAgentData.platform !== ''
+        ? g.navigator.userAgentData.platform
+        : undefined,
+    ),
     colorDepth: num(g.screen?.colorDepth),
     viewport: w !== null && h !== null ? { width: w, height: h } : null,
     page: { secure: bool(g.isSecureContext), hostKind: hostKind(g.location?.hostname) },

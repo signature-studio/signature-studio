@@ -4,7 +4,9 @@
 // (fle_desk_resync, decision 0223).
 
 /** the part of HTMLCanvasElement / OffscreenCanvas that is used */
-export interface ContextLossTarget { addEventListener(type: 'contextlost' | 'contextrestored', listener: (ev: Event) => void): void }
+export interface ContextLossTarget {
+  addEventListener(type: 'contextlost' | 'contextrestored', listener: (ev: Event) => void): void;
+}
 
 export interface ContextLossHooks {
   /** the context was lost; the canvas is drawn on no longer until `restored` */
@@ -19,6 +21,9 @@ export interface ContextLossHooks {
  * (about 19 s watched, with the event cancelled). Whether Chrome restores only a cancelled event was not tested.
  */
 export function watchContextLoss(target: ContextLossTarget, hooks: ContextLossHooks): void {
-  target.addEventListener('contextlost', (ev) => { ev.preventDefault(); hooks.lost(); });
+  target.addEventListener('contextlost', (ev) => {
+    ev.preventDefault();
+    hooks.lost();
+  });
   target.addEventListener('contextrestored', () => hooks.restored());
 }

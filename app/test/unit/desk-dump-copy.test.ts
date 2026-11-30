@@ -5,7 +5,9 @@ import { describe, expect, it } from 'vitest';
 // new Uint8Array(sab, start, length).slice().buffer is a plain ArrayBuffer that can be transferred. This test pins the two facts the one-line change relies on.
 describe('copying pixels out of the shared wasm memory for a transfer', () => {
   const sab = new SharedArrayBuffer(64);
-  new Uint8Array(sab).forEach((_, i, a) => { a[i] = i; });
+  new Uint8Array(sab).forEach((_, i, a) => {
+    a[i] = i;
+  });
   it('SharedArrayBuffer.slice stays shared (so it cannot be transferred)', () => {
     const s = sab.slice(8, 16);
     expect(s instanceof SharedArrayBuffer).toBe(true);

@@ -24,11 +24,13 @@ import { pluginRows } from './lib/plugin-rows.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PLUGINS = 'lift/plugins';
 const REPO_ROWS = 'lift/harness/seeds/os-fonts/';
-const LAZY_FILE = '@lazy-file:';   // Issue #1345: the host field of a row the page serves after the start (the file is still extracted)
+const LAZY_FILE = '@lazy-file:'; // Issue #1345: the host field of a row the page serves after the start (the file is still extracted)
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
 function rows(file) {
-  return fs.readFileSync(file, 'utf8').split(/\r\n|\r|\n/)
+  return fs
+    .readFileSync(file, 'utf8')
+    .split(/\r\n|\r|\n/)
     .filter((ln) => ln.trim() !== '' && !ln.startsWith('#'))
     .map((ln) => ln.split('\t'));
 }
@@ -46,7 +48,9 @@ function main(argv) {
   }
   const [instFile, rootArg] = argv;
   const opt = (k) => (argv.includes(k) ? argv[argv.indexOf(k) + 1] : undefined);
-  const dlls = opt('--dlls'), seed = opt('--seed'), manifest = opt('--manifest');
+  const dlls = opt('--dlls'),
+    seed = opt('--seed'),
+    manifest = opt('--manifest');
   const root = path.resolve(rootArg);
   let extra;
   try {
@@ -62,7 +66,9 @@ function main(argv) {
     const entries = extractFiles(hdr, parseBlocks(hdr).blocks);
     const ds = info.dataStart;
     for (const [name, rel, want] of [...rows(dlls), ...extra.extract]) {
-      const cands = [...new Set(entries.filter(([, n]) => n.toLowerCase().endsWith(name.toLowerCase())).map(([, , off]) => off))].sort((a, b) => a - b);
+      const cands = [
+        ...new Set(entries.filter(([, n]) => n.toLowerCase().endsWith(name.toLowerCase())).map(([, , off]) => off)),
+      ].sort((a, b) => a - b);
       let ok = false;
       for (const off of cands) {
         const data = streamFile(inst, ds, off);
@@ -109,7 +115,9 @@ function main(argv) {
       const lines = [...written.keys()].sort().map((rel) => `${written.get(rel)}  ${rel}\n`);
       fs.writeFileSync(manifest, lines.join(''));
     }
-    console.log(`extract_fl: ${written.size - n} DLL(s) + ${n} seed file(s) written under ${root}, all SHA-256 verified`);
+    console.log(
+      `extract_fl: ${written.size - n} DLL(s) + ${n} seed file(s) written under ${root}, all SHA-256 verified`,
+    );
     return 0;
   } finally {
     inst.close();

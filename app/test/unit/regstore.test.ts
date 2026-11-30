@@ -5,7 +5,12 @@ import { REG_OP } from '../../src/engine/reg-journal.ts';
 
 // the saved registry's file as the browser gives it through createSyncAccessHandle: `modes` says for each access in turn whether its getSize throws
 // (InvalidStateError: the handle is no longer valid), the last mode repeats. The bytes of the file are `file.data`.
-class DomErr extends Error { constructor(name: string, message = name) { super(message); this.name = name; } }
+class DomErr extends Error {
+  constructor(name: string, message = name) {
+    super(message);
+    this.name = name;
+  }
+}
 
 type Mode = 'ok' | 'broken';
 interface Handle {
@@ -25,8 +30,14 @@ function fakeFile(modes: Mode[], data: Uint8Array) {
     const mode = modes[Math.min(handles.length, modes.length - 1)] ?? 'ok';
     const h: Handle = {
       closed: false,
-      getSize() { if (mode === 'broken') throw new DomErr('InvalidStateError', 'getSize failed'); return file.data.length; },
-      read(buf, o) { buf.set(file.data.subarray(o.at, o.at + buf.length)); return buf.length; },
+      getSize() {
+        if (mode === 'broken') throw new DomErr('InvalidStateError', 'getSize failed');
+        return file.data.length;
+      },
+      read(buf, o) {
+        buf.set(file.data.subarray(o.at, o.at + buf.length));
+        return buf.length;
+      },
       write(buf, o) {
         const next = new Uint8Array(Math.max(file.data.length, o.at + buf.length));
         next.set(file.data);
@@ -34,9 +45,15 @@ function fakeFile(modes: Mode[], data: Uint8Array) {
         file.data = next;
         return buf.length;
       },
-      truncate(size) { file.data = file.data.slice(0, size); },
-      flush() { /* the bytes are in the file already */ },
-      close() { h.closed = true; },
+      truncate(size) {
+        file.data = file.data.slice(0, size);
+      },
+      flush() {
+        /* the bytes are in the file already */
+      },
+      close() {
+        h.closed = true;
+      },
     };
     handles.push(h);
     return h;
@@ -51,7 +68,8 @@ function fakeFile(modes: Mode[], data: Uint8Array) {
   return { file, handles, root: { getDirectory: async () => dir } };
 }
 
-const value = (name: string, text: string): Uint8Array => recordBytes(REG_OP.value, 'Software\\Example', name, 1, utf16Bytes(text));
+const value = (name: string, text: string): Uint8Array =>
+  recordBytes(REG_OP.value, 'Software\\Example', name, 1, utf16Bytes(text));
 
 afterEach(() => {
   vi.useRealTimers();

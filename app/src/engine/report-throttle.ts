@@ -9,7 +9,9 @@ export class ReportThrottle {
   private pageSaysIdle = true;
   private lastIdleN = 0;
   private readonly minGapMs: number;
-  constructor(minGapMs = 40) { this.minGapMs = minGapMs; }
+  constructor(minGapMs = 40) {
+    this.minGapMs = minGapMs;
+  }
 
   /** should the idle number `n` at instant `at` (ms) be reported? */
   idle(n: number, at: number): boolean {
@@ -27,5 +29,7 @@ export class ReportThrottle {
   }
 
   /** the idle number of the last reported idle (0: none yet) */
-  get reportedN(): number { return this.lastIdleN; }
+  get reportedN(): number {
+    return this.lastIdleN;
+  }
 }

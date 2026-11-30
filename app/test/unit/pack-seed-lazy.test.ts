@@ -12,23 +12,29 @@ afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
 
 const root = path.join(tmp, 'host');
-const alpha = Buffer.from('alpha-bytes'), beta = Buffer.from('beta-bytes-2');
+const alpha = Buffer.from('alpha-bytes'),
+  beta = Buffer.from('beta-bytes-2');
 fs.mkdirSync(path.join(root, 'lift', 'idle'), { recursive: true });
 fs.writeFileSync(path.join(root, 'lift', 'idle', 'alpha.bin'), alpha);
 fs.writeFileSync(path.join(root, 'lift', 'idle', 'beta.bin'), beta);
-const list = (betaSha: string) => `# a list\nC:\\app\\alpha.bin\tlift/idle/alpha.bin\t${sha(alpha)}\nC:\\app\\beta.bin\tlift/idle/beta.bin\t${betaSha}\n`;
+const list = (betaSha: string) =>
+  `# a list\nC:\\app\\alpha.bin\tlift/idle/alpha.bin\t${sha(alpha)}\nC:\\app\\beta.bin\tlift/idle/beta.bin\t${betaSha}\n`;
 const tsv = path.join(tmp, 'list.tsv');
 fs.writeFileSync(tsv, list(sha(beta)));
 const badTsv = path.join(tmp, 'bad-list.tsv');
 fs.writeFileSync(badTsv, list(sha(alpha)));
 
 const pack = (out: string, extra: string[] = [], listFile = tsv) =>
-  spawnSync(process.execPath, [SCRIPT, '--root', root, '--tsv', listFile, '--out', out, ...extra], { encoding: 'utf8' });
+  spawnSync(process.execPath, [SCRIPT, '--root', root, '--tsv', listFile, '--out', out, ...extra], {
+    encoding: 'utf8',
+  });
 /** the guest paths of the files in a FLSEEDP1 pack */
 const packed = (file: string): string[] => {
   const buf = fs.readFileSync(file);
   const n = buf.readUInt32LE(8);
-  return (JSON.parse(buf.subarray(12, 12 + n).toString('utf8')) as { files: { path: string }[] }).files.map((f) => f.path);
+  return (JSON.parse(buf.subarray(12, 12 + n).toString('utf8')) as { files: { path: string }[] }).files.map(
+    (f) => f.path,
+  );
 };
 
 describe('pack-seed.mjs --lazy (Issue #1315)', () => {
@@ -45,7 +51,9 @@ describe('pack-seed.mjs --lazy (Issue #1315)', () => {
     expect(r.status, r.stderr).toBe(0);
     expect(packed(out)).toEqual(['seed/list.tsv', 'seed/lift/idle/alpha.bin']);
     const man = JSON.parse(fs.readFileSync(`${out}.manifest.json`, 'utf8'));
-    expect(man.left_out).toEqual([{ path: 'seed/lift/idle/beta.bin', host: 'lift/idle/beta.bin', size: beta.length, sha256: sha(beta) }]);
+    expect(man.left_out).toEqual([
+      { path: 'seed/lift/idle/beta.bin', host: 'lift/idle/beta.bin', size: beta.length, sha256: sha(beta) },
+    ]);
     expect(man.files_checked_against_list_sha256).toBe(2);
   });
 

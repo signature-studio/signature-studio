@@ -14,14 +14,22 @@ export interface DriveRequest {
   silence?: boolean;
 }
 
-const g = globalThis as unknown as { postMessage(m: unknown): void; onmessage: ((e: { data: DriveRequest }) => void) | null };
+const g = globalThis as unknown as {
+  postMessage(m: unknown): void;
+  onmessage: ((e: { data: DriveRequest }) => void) | null;
+};
 g.onmessage = (e) => {
   const m = e.data;
   if (m.type !== 'drive') return;
   try {
     const eps = m.sabs.map((s) => new SlotEndpoint(s, m.frames));
     const sigs = eps.map(() => new OttTestSignal({ scale: m.scale, silence: m.silence }));
-    const res: DriveResult = drive(eps, { blocks: m.blocks, periodMs: m.periodMs, topology: m.topology, signal: (k, n, l, r) => sigs[k]!.next(n, l, r) });
+    const res: DriveResult = drive(eps, {
+      blocks: m.blocks,
+      periodMs: m.periodMs,
+      topology: m.topology,
+      signal: (k, n, l, r) => sigs[k]!.next(n, l, r),
+    });
     g.postMessage({ type: 'driven', res });
   } catch (err) {
     g.postMessage({ type: 'error', error: String(err instanceof Error ? (err.stack ?? err.message) : err) });

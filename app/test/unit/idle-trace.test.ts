@@ -5,7 +5,11 @@ describe('IdleTrace (decision 0170): a fingerprint of the time the guest lives t
   const run = (every: number, f: (n: number) => [number, number], count: number) => {
     const t = new IdleTrace(every);
     const out: { n: number; hash: number }[] = [];
-    for (let n = 1; n <= count; n++) { const [now, next] = f(n); const c = t.push(n, now, next); if (c) out.push(c); }
+    for (let n = 1; n <= count; n++) {
+      const [now, next] = f(n);
+      const c = t.push(n, now, next);
+      if (c) out.push(c);
+    }
     return out;
   };
   const clock = (n: number): [number, number] => [36_000_000_000 + n * 10_000, 36_000_000_000 + (n + 1) * 10_000];

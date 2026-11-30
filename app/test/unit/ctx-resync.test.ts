@@ -5,18 +5,30 @@ import { watchContextLoss, type ContextLossTarget } from '../../src/engine/ctx-r
 
 class FakeTarget implements ContextLossTarget {
   readonly listeners = new Map<string, ((ev: Event) => void)[]>();
-  addEventListener(type: 'contextlost' | 'contextrestored', fn: (ev: Event) => void): void { this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]); }
+  addEventListener(type: 'contextlost' | 'contextrestored', fn: (ev: Event) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+  }
   fire(type: 'contextlost' | 'contextrestored'): { prevented: boolean } {
     let prevented = false;
-    const ev = { type, preventDefault: () => { prevented = true; } } as unknown as Event;
+    const ev = {
+      type,
+      preventDefault: () => {
+        prevented = true;
+      },
+    } as unknown as Event;
     for (const f of this.listeners.get(type) ?? []) f(ev);
-    return { get prevented() { return prevented; } };
+    return {
+      get prevented() {
+        return prevented;
+      },
+    };
   }
 }
 
 describe('watchContextLoss', () => {
   it('cancels contextlost (Chrome restores a 2D context only then) and tells the hooks; contextrestored is not cancelled', () => {
-    const t = new FakeTarget(), calls: string[] = [];
+    const t = new FakeTarget(),
+      calls: string[] = [];
     watchContextLoss(t, { lost: () => calls.push('lost'), restored: () => calls.push('restored') });
     expect(t.fire('contextlost').prevented).toBe(true);
     expect(calls).toEqual(['lost']);

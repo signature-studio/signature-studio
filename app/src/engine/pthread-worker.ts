@@ -64,7 +64,8 @@ interface WorkerAudioState {
 function makeAudioState(g: PthreadAudioSab | null): WorkerAudioState | null {
   if (!g) return null;
   const h = new Int32Array(g.sab, 0, 32);
-  const hasIn = g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number';
+  const hasIn =
+    g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number';
   const ih = hasIn ? new Int32Array(g.inSab!, 0, 16) : null;
   return {
     h,
@@ -80,7 +81,7 @@ function makeAudioState(g: PthreadAudioSab | null): WorkerAudioState | null {
     inR: hasIn ? new Float32Array(g.inSab!, g.inDataOffset! + g.inCap! * 4, g.inCap!) : null,
     inCap: hasIn ? g.inCap! : 0,
     inMask: hasIn ? g.inCap! - 1 : 0,
-    inRd: ih ? (Atomics.load(ih, 0) >>> 0) : 0,
+    inRd: ih ? Atomics.load(ih, 0) >>> 0 : 0,
   };
 }
 
@@ -151,11 +152,15 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     fle_wasm_thread_init: (): void => {},
     fle_wasm_thread_switch: (): void => {},
     fle_wasm_thread_slot_new: (): void => {},
-    fle_wasm_thread_exit: (): never => { throw new Error('fle_wasm_thread_exit called on OS worker'); },
+    fle_wasm_thread_exit: (): never => {
+      throw new Error('fle_wasm_thread_exit called on OS worker');
+    },
 
     // ---- OS worker spawn / wake / xmod sync ----
     fle_wasm_os_thread_spawn: (): number => 0,
-    fle_wasm_os_wake_main: (): void => { self.postMessage({ t: 'wake' }); },
+    fle_wasm_os_wake_main: (): void => {
+      self.postMessage({ t: 'wake' });
+    },
     fle_js_xmod_sync: (): number => xmodLoader.syncFromShared(),
     fle_js_xmod_load: (ptr: number): number => xmodLoader.loadAt(ptr >>> 0),
 
@@ -251,9 +256,12 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       const rdLo = Atomics.load(aud.h, W.RD) >>> 0;
       const rd = aud.rdHi + rdLo;
       const wrLo = Atomics.load(aud.h, W.WR) >>> 0;
-      const sharedWr = (wrLo < rdLo && rdLo - wrLo > 0x80000000)
-        ? aud.rdHi + 4294967296 + wrLo
-        : (wrLo > rdLo && wrLo - rdLo > 0x80000000 ? Math.max(0, aud.rdHi - 4294967296 + wrLo) : aud.rdHi + wrLo);
+      const sharedWr =
+        wrLo < rdLo && rdLo - wrLo > 0x80000000
+          ? aud.rdHi + 4294967296 + wrLo
+          : wrLo > rdLo && wrLo - rdLo > 0x80000000
+            ? Math.max(0, aud.rdHi - 4294967296 + wrLo)
+            : aud.rdHi + wrLo;
       if (sharedWr > aud.wr) aud.wr = sharedWr;
       let at = first;
       let k0 = 0;
@@ -298,9 +306,12 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       const rdLo = Atomics.load(aud.h, W.RD) >>> 0;
       const rd = aud.rdHi + rdLo;
       const wrLo = Atomics.load(aud.h, W.WR) >>> 0;
-      const sharedWr = (wrLo < rdLo && rdLo - wrLo > 0x80000000)
-        ? aud.rdHi + 4294967296 + wrLo
-        : (wrLo > rdLo && wrLo - rdLo > 0x80000000 ? Math.max(0, aud.rdHi - 4294967296 + wrLo) : aud.rdHi + wrLo);
+      const sharedWr =
+        wrLo < rdLo && rdLo - wrLo > 0x80000000
+          ? aud.rdHi + 4294967296 + wrLo
+          : wrLo > rdLo && wrLo - rdLo > 0x80000000
+            ? Math.max(0, aud.rdHi - 4294967296 + wrLo)
+            : aud.rdHi + wrLo;
       if (sharedWr > aud.wr) aud.wr = sharedWr;
       let at = first;
       let k0 = 0;
@@ -421,11 +432,19 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     },
 
     // ---- Minimal libc / Emscripten runtime shims ----
-    exit: (code: number): never => { throw new Error(`OS worker exit(${code | 0})`); },
-    _abort_js: (): never => { throw new Error('OS worker wasm abort'); },
-    abort: (): never => { throw new Error('OS worker wasm abort'); },
+    exit: (code: number): never => {
+      throw new Error(`OS worker exit(${code | 0})`);
+    },
+    _abort_js: (): never => {
+      throw new Error('OS worker wasm abort');
+    },
+    abort: (): never => {
+      throw new Error('OS worker wasm abort');
+    },
     __assert_fail: (cond: number, file: number, line: number, func: number): never => {
-      throw new Error(`OS worker assertion failed: ${readCStr(cond)}, at: ${readCStr(file)}:${line} (${readCStr(func)})`);
+      throw new Error(
+        `OS worker assertion failed: ${readCStr(cond)}, at: ${readCStr(file)}:${line} (${readCStr(func)})`,
+      );
     },
     emscripten_get_now: (): number => performance.now(),
     emscripten_date_now: (): number => Date.now(),
@@ -437,7 +456,10 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       const oldBytes = memory.buffer.byteLength;
       if (want <= oldBytes) return 1;
       const growStep = Math.min(oldBytes, 128 * 1024 * 1024);
-      const target = Math.min(maxBytes, Math.ceil(Math.max(want, oldBytes + growStep) / WASM_PAGE_BYTES) * WASM_PAGE_BYTES);
+      const target = Math.min(
+        maxBytes,
+        Math.ceil(Math.max(want, oldBytes + growStep) / WASM_PAGE_BYTES) * WASM_PAGE_BYTES,
+      );
       const deltaPages = Math.ceil((target - oldBytes) / WASM_PAGE_BYTES);
       try {
         memory.grow(deltaPages);
@@ -447,9 +469,14 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       }
     },
     emscripten_notify_memory_growth: (): void => {},
-    _emscripten_throw_longjmp: (): never => { throw new Error('OS worker wasm longjmp: unexpected JS unwind'); },
-    emscripten_exit_with_live_runtime: (): never => { throw new Error('OS worker exit_with_live_runtime'); },
-    emscripten_num_logical_cores: (): number => (typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4),
+    _emscripten_throw_longjmp: (): never => {
+      throw new Error('OS worker wasm longjmp: unexpected JS unwind');
+    },
+    emscripten_exit_with_live_runtime: (): never => {
+      throw new Error('OS worker exit_with_live_runtime');
+    },
+    emscripten_num_logical_cores: (): number =>
+      typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4,
     emscripten_check_blocking_allowed: (): void => {},
     _emscripten_init_main_thread_js: (): void => {},
     _emscripten_thread_set_strongref: (): void => {},
@@ -459,7 +486,8 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     __pthread_create_js: (): number => ENOSYS,
     _emscripten_thread_cleanup: (): void => {},
     __syscall_fcntl64: (): number => 0,
-    __syscall_ioctl: (fd: number, op: number): number => ((fd === 1 || fd === 2) && (op >>> 0) === TIOCGWINSZ ? 0 : -ENOTTY),
+    __syscall_ioctl: (fd: number, op: number): number =>
+      (fd === 1 || fd === 2) && op >>> 0 === TIOCGWINSZ ? 0 : -ENOTTY,
     __syscall_fstat64: (fd: number, buf: number): number => {
       if (fd < 0 || fd > 2) return -EBADF;
       const { dv } = views();
@@ -473,11 +501,14 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
   };
 
   const wasi: Record<string, unknown> = {
-    proc_exit: (code: number): never => { throw new Error(`OS worker proc_exit(${code | 0})`); },
+    proc_exit: (code: number): never => {
+      throw new Error(`OS worker proc_exit(${code | 0})`);
+    },
     clock_time_get: (id: number, _precision: bigint, ptime: number): number => {
-      const ns = id === 0
-        ? BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6))
-        : BigInt(Math.round(performance.now() * 1e6));
+      const ns =
+        id === 0
+          ? BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6))
+          : BigInt(Math.round(performance.now() * 1e6));
       views().dv.setBigUint64(ptime >>> 0, ns, true);
       return 0;
     },
@@ -548,7 +579,9 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     } else if (ex.__stack_pointer instanceof WebAssembly.Global) {
       ex.__stack_pointer.value = cStackTop >>> 0;
     }
-    const threadInit = ex._emscripten_thread_init as ((tb: number, isMain: number, isRt: number, canBlock: number, stackSize: number, prof: number) => void) | undefined;
+    const threadInit = ex._emscripten_thread_init as
+      | ((tb: number, isMain: number, isRt: number, canBlock: number, stackSize: number, prof: number) => void)
+      | undefined;
     if (typeof threadInit === 'function') threadInit(pthreadPtr >>> 0, 0, 0, 1, 0, 0);
     const initTls = ex.__wasm_init_tls as ((p: number) => void) | undefined;
     if (typeof initTls === 'function') initTls(tlsPtr >>> 0);

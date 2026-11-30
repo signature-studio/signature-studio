@@ -12,16 +12,37 @@ export const FACE_ATTR = 'data-fl-webview2';
 /** what the face shows where its document has no background: the desktop's colour (fle_desk.h FLE_DESK_BACKGROUND, Issue #1483: the face is laid over the desktop, so it has the desktop's colour and no other until its page is loaded) */
 export const FACE_BACKGROUND = '#05070a';
 
-export interface FaceBounds { left: number; top: number; right: number; bottom: number }
-export interface FaceRect { left: number; top: number; width: number; height: number }
+export interface FaceBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+export interface FaceRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 
 /** the face's rectangle in CSS pixels: the controller's bounds (guest pixels, from its window's client origin on the guest's screen) at `scale` CSS pixels per guest pixel */
 export function faceRect(b: FaceBounds, origin: { x: number; y: number } | null, scale: number): FaceRect {
-  const ox = origin?.x ?? 0, oy = origin?.y ?? 0;
-  return { left: (ox + b.left) * scale, top: (oy + b.top) * scale, width: (b.right - b.left) * scale, height: (b.bottom - b.top) * scale };
+  const ox = origin?.x ?? 0,
+    oy = origin?.y ?? 0;
+  return {
+    left: (ox + b.left) * scale,
+    top: (oy + b.top) * scale,
+    width: (b.right - b.left) * scale,
+    height: (b.bottom - b.top) * scale,
+  };
 }
 
-export interface Box { left: number; top: number; right: number; bottom: number }
+export interface Box {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
 
 /** the parts of `b` that no box of `over` covers: disjoint boxes, none of them empty (Issue #1376: the face minus the windows painted over it) */
 export function subtractBoxes(b: Box, over: Box[]): Box[] {
@@ -29,8 +50,12 @@ export function subtractBoxes(b: Box, over: Box[]): Box[] {
   for (const o of over) {
     const next: Box[] = [];
     for (const p of parts) {
-      if (o.left >= p.right || o.right <= p.left || o.top >= p.bottom || o.bottom <= p.top) { next.push(p); continue; }
-      const top = Math.max(o.top, p.top), bottom = Math.min(o.bottom, p.bottom);
+      if (o.left >= p.right || o.right <= p.left || o.top >= p.bottom || o.bottom <= p.top) {
+        next.push(p);
+        continue;
+      }
+      const top = Math.max(o.top, p.top),
+        bottom = Math.min(o.bottom, p.bottom);
       if (o.top > p.top) next.push({ left: p.left, top: p.top, right: p.right, bottom: o.top });
       if (o.bottom < p.bottom) next.push({ left: p.left, top: o.bottom, right: p.right, bottom: p.bottom });
       if (o.left > p.left) next.push({ left: p.left, top: top, right: o.left, bottom: bottom });
@@ -61,14 +86,23 @@ export function splitStyles(html: string): { markup: string; styles: string[] } 
 }
 
 function withStrictDocCsp(markup: string): string {
-  const meta = '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'; object-src \'none\'; base-uri \'none\';">';
+  const meta =
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'; base-uri 'none';\">";
   if (/<head\b[^>]*>/i.test(markup)) return markup.replace(/<head\b[^>]*>/i, (m) => `${m}${meta}`);
   return `${meta}${markup}`;
 }
 
-function isWs(ch: string): boolean { return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'; }
-function isAsciiAlpha(ch: string): boolean { const c = ch.charCodeAt(0); return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
-function isTagNameChar(ch: string): boolean { const c = ch.charCodeAt(0); return isAsciiAlpha(ch) || (c >= 48 && c <= 57) || ch === '-' || ch === ':' || ch === '_'; }
+function isWs(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+function isAsciiAlpha(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+function isTagNameChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return isAsciiAlpha(ch) || (c >= 48 && c <= 57) || ch === '-' || ch === ':' || ch === '_';
+}
 
 function stripDangerousAttrs(tag: string): string {
   const n = tag.length;
@@ -181,7 +215,12 @@ export function joinPath(dir: string, rel: string): string {
 }
 
 /** the references of the document (src and href attributes, url(...) of its styles) that name a resource of the bundle: each becomes a blob: URL made by `url`; the others are left as they are */
-export async function rewriteRefs(html: string, dir: string, resource: (path: string) => Promise<Uint8Array | null>, url: (bytes: Uint8Array, path: string) => string): Promise<string> {
+export async function rewriteRefs(
+  html: string,
+  dir: string,
+  resource: (path: string) => Promise<Uint8Array | null>,
+  url: (bytes: Uint8Array, path: string) => string,
+): Promise<string> {
   const attr = /(\s(?:src|href)=)(["'])([^"']*)\2/gi;
   const css = /url\((["']?)([^"')]*)\1\)/gi;
   const rels = new Set<string>();
@@ -256,18 +295,35 @@ export class WebView2Face {
         this.ensure();
         if (this.wrap) this.wrap.style.display = this.visible ? '' : 'none';
         break;
-      case 'front': this.front = m.rects; this.clip(); break;
-      case 'navigate': void this.navigate(m.resource); break;
-      case 'post': this.send(m.json); break;
-      case 'exec': this.host.log('info', `the engine runs a script in WebView2 (${m.script.length} characters): the page does not run it`); break;
+      case 'front':
+        this.front = m.rects;
+        this.clip();
+        break;
+      case 'navigate':
+        void this.navigate(m.resource);
+        break;
+      case 'post':
+        this.send(m.json);
+        break;
+      case 'exec':
+        this.host.log(
+          'info',
+          `the engine runs a script in WebView2 (${m.script.length} characters): the page does not run it`,
+        );
+        break;
     }
   }
 
   /** the desktop was laid out again: the scale may have changed */
-  relayout(): void { this.place(); this.clip(); }
+  relayout(): void {
+    this.place();
+    this.clip();
+  }
 
   /** the windows painted over the face (Issue #1376, a test aid): their rectangles, l, t, r, b each, in the guest's pixels */
-  frontRects(): number[] { return this.front.slice(); }
+  frontRects(): number[] {
+    return this.front.slice();
+  }
 
   /** Issue #1376: the face shows the part of its rectangle that no window painted over it covers; the rest is the canvas's, which draws those windows. The clip-path is written only when it changes */
   private clip(): void {
@@ -326,8 +382,11 @@ export class WebView2Face {
   private install(frame: HTMLIFrameElement): void {
     const win = frame.contentWindow as FaceWindow | null;
     const doc = frame.contentDocument;
-    if (!win || !doc) { this.host.log('warn', 'the face has no document to set up'); return; }
-    suppressContextMenu(doc);   // Issue #1482: attach on document so sandboxed about:srcdoc never triggers script-context warnings
+    if (!win || !doc) {
+      this.host.log('warn', 'the face has no document to set up');
+      return;
+    }
+    suppressContextMenu(doc); // Issue #1482: attach on document so sandboxed about:srcdoc never triggers script-context warnings
     doc.documentElement.style.background = FACE_BACKGROUND;
     if (this.styles.length > 0) {
       doc.adoptedStyleSheets = this.styles.map((css) => {
@@ -342,8 +401,12 @@ export class WebView2Face {
     win.chrome = {
       webview: {
         postMessage: (m: unknown) => this.host.posted(typeof m === 'string' ? m : JSON.stringify(m)),
-        addEventListener: (type: string, fn: (e: { data: string }) => void) => { if (type === 'message') this.listeners.push(fn); },
-        removeEventListener: (_type: string, fn: (e: { data: string }) => void) => { this.listeners = this.listeners.filter((g) => g !== fn); },
+        addEventListener: (type: string, fn: (e: { data: string }) => void) => {
+          if (type === 'message') this.listeners.push(fn);
+        },
+        removeEventListener: (_type: string, fn: (e: { data: string }) => void) => {
+          this.listeners = this.listeners.filter((g) => g !== fn);
+        },
       },
     };
   }
@@ -363,10 +426,16 @@ export class WebView2Face {
     const seq = ++this.navSeq;
     const bytes = resource === null ? null : await this.host.resource(resource);
     if (seq !== this.navSeq || !this.frame) return;
-    let markup = '', styles: string[] = [];
+    let markup = '',
+      styles: string[] = [];
     if (bytes && resource !== null) {
       const html = new TextDecoder().decode(bytes);
-      const refs = await rewriteRefs(withoutCspBlocked(withoutScripts(html)), dirOf(resource), (p) => this.host.resource(p), (b) => URL.createObjectURL(new Blob([b.slice().buffer as ArrayBuffer], { type: 'application/octet-stream' })));
+      const refs = await rewriteRefs(
+        withoutCspBlocked(withoutScripts(html)),
+        dirOf(resource),
+        (p) => this.host.resource(p),
+        (b) => URL.createObjectURL(new Blob([b.slice().buffer as ArrayBuffer], { type: 'application/octet-stream' })),
+      );
       ({ markup, styles } = splitStyles(refs));
     }
     if (seq !== this.navSeq || !this.frame) return;
@@ -378,7 +447,9 @@ export class WebView2Face {
         this.frame.removeAttribute('srcdoc');
       }
       this.awaitingLoad = false;
-      queueMicrotask(() => { if (seq === this.navSeq) this.host.loaded(); });
+      queueMicrotask(() => {
+        if (seq === this.navSeq) this.host.loaded();
+      });
       return;
     }
     this.hasContent = true;

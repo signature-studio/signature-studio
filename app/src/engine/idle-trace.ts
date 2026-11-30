@@ -6,19 +6,26 @@ const mix = (h: number, x: number): number => Math.imul(h ^ (x >>> 0), PRIME) >>
 const lo = (v: number): number => v % 4294967296;
 const hi = (v: number): number => Math.floor(v / 4294967296);
 
-export interface TraceCheckpoint { n: number; hash: number }
+export interface TraceCheckpoint {
+  n: number;
+  hash: number;
+}
 
 export class IdleTrace {
   private h = 0x811c9dc5;
   private readonly every: number;
-  constructor(every = 500) { this.every = every; }
+  constructor(every = 500) {
+    this.every = every;
+  }
 
   /** folds the idle `n` in; returns the checkpoint when `n` is a multiple of `every` */
   push(n: number, nowTicks: number, nextTicks: number): TraceCheckpoint | null {
     let h = this.h;
     h = mix(h, n);
-    h = mix(h, lo(nowTicks)); h = mix(h, hi(nowTicks));
-    h = mix(h, lo(nextTicks)); h = mix(h, hi(nextTicks));
+    h = mix(h, lo(nowTicks));
+    h = mix(h, hi(nowTicks));
+    h = mix(h, lo(nextTicks));
+    h = mix(h, hi(nextTicks));
     this.h = h;
     return n % this.every === 0 ? { n, hash: h } : null;
   }

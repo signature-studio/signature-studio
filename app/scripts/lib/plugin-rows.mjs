@@ -28,7 +28,8 @@ function parsePlugin(plugin, text) {
     const at = (m) => new Error(`${plugin}/plugin.tsv line ${i + 1}: ${m}`);
     const f = line.split('\t');
     if (!header) {
-      if (f.join('\t') !== COLUMNS.join('\t')) throw at('the header must be key, guest, role, sha256, size, hook, args, omit (TAB separated)');
+      if (f.join('\t') !== COLUMNS.join('\t'))
+        throw at('the header must be key, guest, role, sha256, size, hook, args, omit (TAB separated)');
       header = true;
       return;
     }
@@ -38,9 +39,11 @@ function parsePlugin(plugin, text) {
     if (!/^[0-9]+$/.test(size) || Number(size) <= 0) throw at('size must be a positive integer');
     if (!['none', 'existing'].includes(hook)) {
       const rvas = /^rva:(.*)$/.exec(hook)?.[1].split(',') ?? [];
-      if (rvas.length !== 3 || !rvas.every((v) => /^(0x)?[0-9a-fA-F]+$/.test(v.trim()))) throw at(`hook ${hook}: want none, existing or rva:0x..,0x..,0x..`);
+      if (rvas.length !== 3 || !rvas.every((v) => /^(0x)?[0-9a-fA-F]+$/.test(v.trim())))
+        throw at(`hook ${hook}: want none, existing or rva:0x..,0x..,0x..`);
     }
-    if (omit !== '-' && !omit.split(',').every((v) => /^(0x)?[0-9a-fA-F]+$/.test(v))) throw at(`omit ${omit}: want - or comma separated hex RVAs`);
+    if (omit !== '-' && !omit.split(',').every((v) => /^(0x)?[0-9a-fA-F]+$/.test(v)))
+      throw at(`omit ${omit}: want - or comma separated hex RVAs`);
     out.push({ plugin, key, guest, sha256 });
   });
   if (!header) throw new Error(`${plugin}/plugin.tsv: no header`);
@@ -51,16 +54,21 @@ function parsePlugin(plugin, text) {
 // The checks of plugins.rs validate(): the keys (the realmod names, and the stems of the rebased files) and the guest paths are unique;
 // the file names need not be (Issue #1379: 18 DLLs are engine_x64.dll).
 function validate(dlls) {
-  const keys = new Set(), guests = new Set();
+  const keys = new Set(),
+    guests = new Set();
   for (const d of dlls) {
     const at = (m) => new Error(`plugin ${d.plugin} (${d.key}): ${m}`);
     const base = d.guest.split('\\').pop();
-    if (!/^[a-z0-9._-]+$/.test(d.key)) throw at('the key is lower case letters, digits, \'.\', \'-\' and \'_\' only');
-    if (!d.key.endsWith('.dll')) throw at('the key ends with .dll (it is the realmod name and the stem of the rebased file)');
+    if (!/^[a-z0-9._-]+$/.test(d.key)) throw at("the key is lower case letters, digits, '.', '-' and '_' only");
+    if (!d.key.endsWith('.dll'))
+      throw at('the key ends with .dll (it is the realmod name and the stem of the rebased file)');
     if (keys.has(d.key)) throw at('the key is not unique');
     keys.add(d.key);
     const parts = d.guest.split('\\').length;
-    if ((parts < 3 && !(parts === 2 && d.guest.startsWith('Shared\\'))) || d.guest.includes('/')) throw at('the guest path is Plugins\\...\\file (backslashes, at least three parts) or Shared\\file (Issue #1429)');
+    if ((parts < 3 && !(parts === 2 && d.guest.startsWith('Shared\\'))) || d.guest.includes('/'))
+      throw at(
+        'the guest path is Plugins\\...\\file (backslashes, at least three parts) or Shared\\file (Issue #1429)',
+      );
     if (guests.has(d.guest.toLowerCase())) throw at('the guest path is not unique');
     guests.add(d.guest.toLowerCase());
     if (!/\.(dll|exe)$/.test(base.toLowerCase())) throw at('the file is not a DLL or an .exe');
@@ -77,7 +85,8 @@ function parseData(plugin, text) {
     const at = (m) => new Error(`${plugin}/data.tsv line ${i + 1}: ${m}`);
     const f = line.split('\t');
     if (!header) {
-      if (f.join('\t') !== DATA_COLUMNS.join('\t')) throw at('the header must be guest, installer, sha256, size (TAB separated)');
+      if (f.join('\t') !== DATA_COLUMNS.join('\t'))
+        throw at('the header must be guest, installer, sha256, size (TAB separated)');
       header = true;
       return;
     }
@@ -111,17 +120,25 @@ function dataHost(guest) {
 function validateData(data, dlls) {
   if (data.length === 0) return;
   const list = installerRows();
-  const guests = new Set(dlls.map((d) => d.guest.toLowerCase())), hosts = new Set();
+  const guests = new Set(dlls.map((d) => d.guest.toLowerCase())),
+    hosts = new Set();
   for (const d of data) {
     const at = (m) => new Error(`plugin ${d.plugin} (${d.guest}): ${m}`);
     const parts = d.guest.split('\\');
-    if (!d.guest.startsWith(DATA_PREFIX) || !/^Plugins\\Fruity\\(Effects|Generators)\\/.test(d.guest) || parts.length < 6 || parts[4] !== 'Data' || d.guest.includes('/')) {
-      throw at('the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... (the folder\'s own Data)');
+    if (
+      !d.guest.startsWith(DATA_PREFIX) ||
+      !/^Plugins\\Fruity\\(Effects|Generators)\\/.test(d.guest) ||
+      parts.length < 6 ||
+      parts[4] !== 'Data' ||
+      d.guest.includes('/')
+    ) {
+      throw at("the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... (the folder's own Data)");
     }
     if (d.guest.toLowerCase().endsWith('.dll')) throw at('a DLL is a row of plugin.tsv, not of data.tsv');
     const row = list.get(d.installer);
     if (!row) throw at(`installer ${d.installer}: not a row of inputs/fl-installer-files.tsv`);
-    if (d.installer.toLowerCase() !== d.guest.toLowerCase()) throw at('the installer path is the guest path (the same spelling, case-insensitive)');
+    if (d.installer.toLowerCase() !== d.guest.toLowerCase())
+      throw at('the installer path is the guest path (the same spelling, case-insensitive)');
     if (!/^[0-9a-f]{64}$/.test(d.sha256)) throw at('sha256 is 64 lower case hex digits');
     if (row.sha256 !== d.sha256) throw at('sha256 is not the one of the installer list');
     if (row.size !== d.size) throw at(`size ${d.size}: the installer list says ${row.size}`);
@@ -137,10 +154,15 @@ function validateData(data, dlls) {
 // The host path is named by the key (plugins.rs host_file, seed_file); the installer name is the file's name in lower case (installer_name).
 // A row whose file is an .exe (Issue #1499) is extracted, but it has no seed row here: its VFS row is the fixed seed table's (plugins.rs seed_table).
 function readPlugins(dir) {
-  const folders = fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isDirectory()).sort();
-  const dlls = [], data = [];
+  const folders = fs
+    .readdirSync(dir)
+    .filter((f) => fs.statSync(path.join(dir, f)).isDirectory())
+    .sort();
+  const dlls = [],
+    data = [];
   for (const folder of folders) {
-    if (!/^[a-z0-9-]+$/.test(folder)) throw new Error(`${dir}/${folder}: the folder name is lower case letters, digits and '-' only`);
+    if (!/^[a-z0-9-]+$/.test(folder))
+      throw new Error(`${dir}/${folder}: the folder name is lower case letters, digits and '-' only`);
     dlls.push(...parsePlugin(folder, fs.readFileSync(path.join(dir, folder, 'plugin.tsv'), 'utf8')));
     const file = path.join(dir, folder, 'data.tsv');
     if (fs.existsSync(file)) data.push(...parseData(folder, fs.readFileSync(file, 'utf8')));
@@ -160,10 +182,12 @@ export function pluginRows(dir) {
   return {
     extract: dlls.map((d) => [d.guest.split('\\').pop().toLowerCase(), `${HOST_ROOT}/${d.key}`, d.sha256]),
     seed: [
-      ...dlls.filter((d) => !isExe(d.guest)).map((d) => {
-        const parts = d.guest.split('\\');
-        return [GUEST_ROOT + d.guest, [SEED_ROOT, ...parts.slice(0, -2), d.key].join('/'), d.sha256];
-      }),
+      ...dlls
+        .filter((d) => !isExe(d.guest))
+        .map((d) => {
+          const parts = d.guest.split('\\');
+          return [GUEST_ROOT + d.guest, [SEED_ROOT, ...parts.slice(0, -2), d.key].join('/'), d.sha256];
+        }),
       ...data.map((d) => [GUEST_ROOT + d.guest, `${LAZY_FILE}${dataHost(d.guest)}`, d.sha256]),
     ],
   };
@@ -173,5 +197,7 @@ export function pluginRows(dir) {
 // the resources' file too (its VFS row is the fixed seed table's), so a missing extraction is placed from the resources (tools/place-plugin-dlls.mjs).
 export function pluginExes(dir) {
   if (!fs.existsSync(dir)) return [];
-  return readPlugins(dir).dlls.filter((d) => isExe(d.guest)).map((d) => ({ host: `${HOST_ROOT}/${d.key}`, guest: d.guest, sha256: d.sha256 }));
+  return readPlugins(dir)
+    .dlls.filter((d) => isExe(d.guest))
+    .map((d) => ({ host: `${HOST_ROOT}/${d.key}`, guest: d.guest, sha256: d.sha256 }));
 }

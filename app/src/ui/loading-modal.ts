@@ -12,14 +12,18 @@ export class LoadingModal {
     this.rows = rows;
   }
 
-  get open(): boolean { return this.isOpen; }
+  get open(): boolean {
+    return this.isOpen;
+  }
 
   update(p: Progress, note = ''): void {
     if (this.isOpen) this.rows.update(p, note);
   }
 
   /** the bars' values (0 to 1) by label */
-  values(): { label: string; value: number }[] { return this.rows.values(); }
+  values(): { label: string; value: number }[] {
+    return this.rows.values();
+  }
 
   /** removes the modal from the DOM; once it is closed, it stays closed (an error or the start may both ask) */
   close(): void {

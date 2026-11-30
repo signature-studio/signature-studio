@@ -2,7 +2,15 @@ import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { explainCompileError, fetchAsset, fetchManifest, loadPack, loadWasm, LoadError, type Progress } from '../../src/bundle/loader.ts';
+import {
+  explainCompileError,
+  fetchAsset,
+  fetchManifest,
+  loadPack,
+  loadWasm,
+  LoadError,
+  type Progress,
+} from '../../src/bundle/loader.ts';
 import type { AssetRef } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 
@@ -14,12 +22,47 @@ const wasm = (() => {
   const imp = [1, ...name('env'), ...name('memory'), 2, 0, 1];
   const exp = [1, ...name('convert'), 0, 0];
   const body = [0, 0x0b];
-  return Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 2, ...u(imp.length), ...imp, 3, 2, 1, 0, 7, ...u(exp.length), ...exp, 10, body.length + 2, 1, body.length, ...body]);
+  return Buffer.from([
+    0,
+    0x61,
+    0x73,
+    0x6d,
+    1,
+    0,
+    0,
+    0,
+    1,
+    4,
+    1,
+    0x60,
+    0,
+    0,
+    2,
+    ...u(imp.length),
+    ...imp,
+    3,
+    2,
+    1,
+    0,
+    7,
+    ...u(exp.length),
+    ...exp,
+    10,
+    body.length + 2,
+    1,
+    body.length,
+    ...body,
+  ]);
 })();
 const big = randomBytes(3_000_000); // several network chunks
 const pack = Buffer.from(buildPack([{ path: 'a.txt', data: new TextEncoder().encode('hello') }]));
 
-interface Route { body: Buffer; headers?: Record<string, string>; status?: number; slow?: boolean }
+interface Route {
+  body: Buffer;
+  headers?: Record<string, string>;
+  status?: number;
+  slow?: boolean;
+}
 let routes: Record<string, Route>;
 let server: http.Server;
 let base = '';
@@ -27,10 +70,19 @@ let base = '';
 beforeAll(async () => {
   routes = {
     '/w/ok.wasm': { body: wasm, headers: { 'Content-Type': 'application/wasm' } },
-    '/w/gz.wasm': { body: zlib.gzipSync(wasm), headers: { 'Content-Type': 'application/wasm', 'Content-Encoding': 'gzip' } },
-    '/w/br.wasm': { body: zlib.brotliCompressSync(wasm), headers: { 'Content-Type': 'application/wasm', 'Content-Encoding': 'br' } },
+    '/w/gz.wasm': {
+      body: zlib.gzipSync(wasm),
+      headers: { 'Content-Type': 'application/wasm', 'Content-Encoding': 'gzip' },
+    },
+    '/w/br.wasm': {
+      body: zlib.brotliCompressSync(wasm),
+      headers: { 'Content-Type': 'application/wasm', 'Content-Encoding': 'br' },
+    },
     '/w/stored.wasm.gz': { body: zlib.gzipSync(wasm), headers: { 'Content-Type': 'application/gzip' } },
-    '/w/garbage.wasm': { body: Buffer.from('this is not a wasm module at all'), headers: { 'Content-Type': 'application/wasm' } },
+    '/w/garbage.wasm': {
+      body: Buffer.from('this is not a wasm module at all'),
+      headers: { 'Content-Type': 'application/wasm' },
+    },
     '/d/big.bin': { body: big, headers: { 'Content-Type': 'application/octet-stream' } },
     '/d/big.bin.gz': { body: zlib.gzipSync(big), headers: { 'Content-Type': 'application/gzip' } },
     '/d/seed.flpack': { body: pack },
@@ -40,21 +92,43 @@ beforeAll(async () => {
   };
   server = http.createServer((req, res) => {
     const r = routes[req.url ?? ''];
-    if (!r) { res.writeHead(404); res.end(); return; }
+    if (!r) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     res.writeHead(r.status ?? 200, { ...r.headers, 'Content-Length': r.body.length });
     // dribble the body in 64 KiB pieces so that progress is reported more than once
     let at = 0;
-    const next = (): void => { if (at >= r.body.length) { res.end(); return; } res.write(r.body.subarray(at, at + 65536)); at += 65536; setImmediate(next); };
+    const next = (): void => {
+      if (at >= r.body.length) {
+        res.end();
+        return;
+      }
+      res.write(r.body.subarray(at, at + 65536));
+      at += 65536;
+      setImmediate(next);
+    };
     next();
   });
   await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
-afterAll(() => { server.close(); });
+afterAll(() => {
+  server.close();
+});
 
-const ref = (url: string, body: Buffer, compression: AssetRef['compression'] = 'identity', over: Partial<AssetRef> = {}): AssetRef => ({ url, size: body.length, sha256: sha(body), compression, ...over });
+const ref = (
+  url: string,
+  body: Buffer,
+  compression: AssetRef['compression'] = 'identity',
+  over: Partial<AssetRef> = {},
+): AssetRef => ({ url, size: body.length, sha256: sha(body), compression, ...over });
 const expectLoadError = async (p: Promise<unknown>, stage: string, text: string): Promise<LoadError> => {
-  const e = await p.then(() => null, (x: unknown) => x);
+  const e = await p.then(
+    () => null,
+    (x: unknown) => x,
+  );
   expect(e, 'should have failed').toBeInstanceOf(LoadError);
   const le = e as LoadError;
   expect(le.stage).toBe(stage);
@@ -87,14 +161,26 @@ describe('fetchAsset', () => {
   });
 
   it('refuses a SHA-256 that differs from the manifest', async () => {
-    const e = await expectLoadError(fetchAsset(ref('/d/big.bin', big, 'identity', { sha256: '0'.repeat(64) }), 'big', { baseUrl: base }), 'verify', 'SHA-256 mismatch');
+    const e = await expectLoadError(
+      fetchAsset(ref('/d/big.bin', big, 'identity', { sha256: '0'.repeat(64) }), 'big', { baseUrl: base }),
+      'verify',
+      'SHA-256 mismatch',
+    );
     expect(e.message).toContain(sha(big));
     expect(e.url).toContain('/d/big.bin');
   });
 
   it('refuses a size that differs from the manifest - too large and too small', async () => {
-    await expectLoadError(fetchAsset(ref('/d/big.bin', big, 'identity', { size: big.length + 10 }), 'big', { baseUrl: base }), 'verify', 'size mismatch');
-    await expectLoadError(fetchAsset(ref('/d/big.bin', big, 'identity', { size: 1000 }), 'big', { baseUrl: base }), 'verify', 'size mismatch');
+    await expectLoadError(
+      fetchAsset(ref('/d/big.bin', big, 'identity', { size: big.length + 10 }), 'big', { baseUrl: base }),
+      'verify',
+      'size mismatch',
+    );
+    await expectLoadError(
+      fetchAsset(ref('/d/big.bin', big, 'identity', { size: 1000 }), 'big', { baseUrl: base }),
+      'verify',
+      'size mismatch',
+    );
   });
 
   it('reports HTTP errors with the status and the URL', async () => {
@@ -103,14 +189,29 @@ describe('fetchAsset', () => {
 
   it('refuses a URL on another origin before any request is made', async () => {
     let called = false;
-    const spy = (async () => { called = true; return new Response('x'); }) as unknown as typeof fetch;
-    await expectLoadError(fetchAsset(ref('http://evil.example/x', Buffer.from('x')), 'x', { baseUrl: base, fetchImpl: spy }), 'fetch', 'another origin');
-    await expectLoadError(fetchAsset(ref('//evil.example/x', Buffer.from('x')), 'x', { baseUrl: base, fetchImpl: spy }), 'fetch', 'another origin');
+    const spy = (async () => {
+      called = true;
+      return new Response('x');
+    }) as unknown as typeof fetch;
+    await expectLoadError(
+      fetchAsset(ref('http://evil.example/x', Buffer.from('x')), 'x', { baseUrl: base, fetchImpl: spy }),
+      'fetch',
+      'another origin',
+    );
+    await expectLoadError(
+      fetchAsset(ref('//evil.example/x', Buffer.from('x')), 'x', { baseUrl: base, fetchImpl: spy }),
+      'fetch',
+      'another origin',
+    );
     expect(called).toBe(false);
   });
 
   it('reports a connection that cannot be made', async () => {
-    await expectLoadError(fetchAsset(ref('/x', Buffer.from('x')), 'x', { baseUrl: 'http://127.0.0.1:1/' }), 'fetch', 'request failed');
+    await expectLoadError(
+      fetchAsset(ref('/x', Buffer.from('x')), 'x', { baseUrl: 'http://127.0.0.1:1/' }),
+      'fetch',
+      'request failed',
+    );
   });
 });
 
@@ -120,7 +221,10 @@ describe('loadWasm (streaming compile)', () => {
     expect(WebAssembly.Module.exports(m).map((e) => e.name)).toEqual(['convert']);
   });
   it('compiles a module the server sent with Content-Encoding gzip / br (the HTTP client decodes it)', async () => {
-    for (const [url, c] of [['/w/gz.wasm', 'gzip'], ['/w/br.wasm', 'br']] as const) {
+    for (const [url, c] of [
+      ['/w/gz.wasm', 'gzip'],
+      ['/w/br.wasm', 'br'],
+    ] as const) {
       const m = await loadWasm(ref(url, wasm, c), 'engine', { baseUrl: base });
       expect(WebAssembly.Module.imports(m)[0]).toMatchObject({ module: 'env', name: 'memory' });
     }
@@ -130,60 +234,103 @@ describe('loadWasm (streaming compile)', () => {
     expect(WebAssembly.Module.exports(m)).toHaveLength(1);
   });
   it('a SHA-256 mismatch is reported as such, not as a CompileError, and no module is returned', async () => {
-    await expectLoadError(loadWasm(ref('/w/ok.wasm', wasm, 'identity', { sha256: 'f'.repeat(64) }), 'engine', { baseUrl: base }), 'verify', 'SHA-256 mismatch');
+    await expectLoadError(
+      loadWasm(ref('/w/ok.wasm', wasm, 'identity', { sha256: 'f'.repeat(64) }), 'engine', { baseUrl: base }),
+      'verify',
+      'SHA-256 mismatch',
+    );
   });
   it('a size mismatch is reported', async () => {
-    await expectLoadError(loadWasm(ref('/w/ok.wasm', wasm, 'identity', { size: wasm.length + 1 }), 'engine', { baseUrl: base }), 'verify', 'size mismatch');
+    await expectLoadError(
+      loadWasm(ref('/w/ok.wasm', wasm, 'identity', { size: wasm.length + 1 }), 'engine', { baseUrl: base }),
+      'verify',
+      'size mismatch',
+    );
   });
   it('when the one buffer for the whole module cannot be allocated, the module is compiled from the verifying stream: a SHA-256 that differs from the manifest is refused there too, the right one compiles', async () => {
     // only the first allocation of exactly the manifest's size fails (what a browser that is out of memory does for the 300-670 MB engine module); the stream path does not allocate by size
     let armed = false;
-    const Failing = new Proxy(Uint8Array, { construct(target, args, newTarget) {
-      if (armed && args.length === 1 && args[0] === wasm.length) { armed = false; throw new RangeError('Array buffer allocation failed'); }
-      return Reflect.construct(target, args, newTarget);
-    } });
+    const Failing = new Proxy(Uint8Array, {
+      construct(target, args, newTarget) {
+        if (armed && args.length === 1 && args[0] === wasm.length) {
+          armed = false;
+          throw new RangeError('Array buffer allocation failed');
+        }
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
     vi.stubGlobal('Uint8Array', Failing);
     try {
       armed = true;
-      const wrong = await loadWasm(ref('/w/ok.wasm', wasm, 'identity', { sha256: 'e'.repeat(64) }), 'engine', { baseUrl: base }).then(() => null, (x: unknown) => x);
+      const wrong = await loadWasm(ref('/w/ok.wasm', wasm, 'identity', { sha256: 'e'.repeat(64) }), 'engine', {
+        baseUrl: base,
+      }).then(
+        () => null,
+        (x: unknown) => x,
+      );
       expect(armed, 'the allocation of the one buffer was tried and failed').toBe(false);
-      expect(wrong, 'no module is returned for bytes that are not the manifest\'s').toBeInstanceOf(LoadError);
+      expect(wrong, "no module is returned for bytes that are not the manifest's").toBeInstanceOf(LoadError);
       expect((wrong as LoadError).stage).toBe('verify');
       expect((wrong as LoadError).message).toContain('SHA-256 mismatch');
       armed = true;
       const m = await loadWasm(ref('/w/ok.wasm', wasm), 'engine', { baseUrl: base });
       expect(armed).toBe(false);
       expect(WebAssembly.Module.exports(m).map((e) => e.name)).toEqual(['convert']);
-    } finally { vi.unstubAllGlobals(); }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
   it('bytes that are not wasm (but match the manifest) are a compile error that names the URL', async () => {
     const g = routes['/w/garbage.wasm']!.body;
-    const e = await expectLoadError(loadWasm(ref('/w/garbage.wasm', g), 'engine', { baseUrl: base }), 'compile', 'compileStreaming failed');
+    const e = await expectLoadError(
+      loadWasm(ref('/w/garbage.wasm', g), 'engine', { baseUrl: base }),
+      'compile',
+      'compileStreaming failed',
+    );
     expect(e.url).toContain('/w/garbage.wasm');
   });
 });
 
-describe('fetchManifest: the server\'s explanation of an error status is shown as it is (decision 0152)', () => {
-  const REFUSAL = 'このパスは実エンジンのバンドル専用です。\n/assets/manifest.json の engine.kind は "unknown-engine-kind-v0" です(ダミー実装)。\n理由: docs/policies/progress-integrity.md\n';
+describe("fetchManifest: the server's explanation of an error status is shown as it is (decision 0152)", () => {
+  const REFUSAL =
+    'このパスは実エンジンのバンドル専用です。\n/assets/manifest.json の engine.kind は "unknown-engine-kind-v0" です(ダミー実装)。\n理由: docs/policies/progress-integrity.md\n';
   const NOT_THERE = '実エンジンのバンドルが未配置です。\n/assets/manifest.json が見つかりません。\n';
   it('409 with a plain-text body: the message is "HTTP 409 Conflict", a newline, and the body, unchanged', async () => {
-    routes['/m/refused'] = { body: Buffer.from(REFUSAL), status: 409, headers: { 'Content-Type': 'text/plain; charset=utf-8' } };
+    routes['/m/refused'] = {
+      body: Buffer.from(REFUSAL),
+      status: 409,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    };
     const e = await expectLoadError(fetchManifest('/m/refused', { baseUrl: base }), 'manifest', 'HTTP 409');
     expect(e.message).toBe('HTTP 409 Conflict\n' + REFUSAL.trim());
     expect(e.describe().what).toContain('このパスは実エンジンのバンドル専用です');
     expect(e.describe().where).toContain('/m/refused');
   });
-  it('404 with a plain-text body: the body says the real engine\'s bundle is not in place', async () => {
-    routes['/m/absent'] = { body: Buffer.from(NOT_THERE), status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } };
-    const e = await expectLoadError(fetchManifest('/m/absent', { baseUrl: base }), 'manifest', '実エンジンのバンドルが未配置です');
+  it("404 with a plain-text body: the body says the real engine's bundle is not in place", async () => {
+    routes['/m/absent'] = {
+      body: Buffer.from(NOT_THERE),
+      status: 404,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    };
+    const e = await expectLoadError(
+      fetchManifest('/m/absent', { baseUrl: base }),
+      'manifest',
+      '実エンジンのバンドルが未配置です',
+    );
     expect(e.message.startsWith('HTTP 404')).toBe(true);
   });
   it('an error page that is not plain text (HTML) is not copied into the message; neither is an empty body', async () => {
-    routes['/m/html'] = { body: Buffer.from('<html><body>Bad gateway</body></html>'), status: 502, headers: { 'Content-Type': 'text/html' } };
+    routes['/m/html'] = {
+      body: Buffer.from('<html><body>Bad gateway</body></html>'),
+      status: 502,
+      headers: { 'Content-Type': 'text/html' },
+    };
     const e = await expectLoadError(fetchManifest('/m/html', { baseUrl: base }), 'manifest', 'HTTP 502');
     expect(e.message).toBe('HTTP 502 Bad Gateway');
     routes['/m/empty'] = { body: Buffer.alloc(0), status: 404, headers: { 'Content-Type': 'text/plain' } };
-    expect((await expectLoadError(fetchManifest('/m/empty', { baseUrl: base }), 'manifest', 'HTTP 404')).message).toBe('HTTP 404 Not Found');
+    expect((await expectLoadError(fetchManifest('/m/empty', { baseUrl: base }), 'manifest', 'HTTP 404')).message).toBe(
+      'HTTP 404 Not Found',
+    );
   });
   it('a very long explanation is cut at 2000 characters', async () => {
     routes['/m/long'] = { body: Buffer.from('x'.repeat(9000)), status: 500, headers: { 'Content-Type': 'text/plain' } };
@@ -192,7 +339,11 @@ describe('fetchManifest: the server\'s explanation of an error status is shown a
   });
   it('the explanation is only for the manifest: a failing big asset keeps its short message', async () => {
     routes['/d/refused.bin'] = { body: Buffer.from(REFUSAL), status: 409, headers: { 'Content-Type': 'text/plain' } };
-    const e = await expectLoadError(fetchAsset(ref('/d/refused.bin', Buffer.from('x')), 'x', { baseUrl: base }), 'fetch', 'HTTP 409');
+    const e = await expectLoadError(
+      fetchAsset(ref('/d/refused.bin', Buffer.from('x')), 'x', { baseUrl: base }),
+      'fetch',
+      'HTTP 409',
+    );
     expect(e.message).toBe('HTTP 409 Conflict');
   });
 });
@@ -203,11 +354,25 @@ describe('loadPack and fetchManifest', () => {
     expect(new TextDecoder().decode(p.files.get('a.txt')?.data)).toBe('hello');
   });
   it('a pack whose bytes match the manifest but are not a pack is a pack error', async () => {
-    await expectLoadError(loadPack({ ...ref('/d/notapack.flpack', routes['/d/notapack.flpack']!.body), format: 'flpack1' }, 'seed', { baseUrl: base }), 'pack', 'not a valid flpack1 pack');
+    await expectLoadError(
+      loadPack({ ...ref('/d/notapack.flpack', routes['/d/notapack.flpack']!.body), format: 'flpack1' }, 'seed', {
+        baseUrl: base,
+      }),
+      'pack',
+      'not a valid flpack1 pack',
+    );
   });
   it('fetchManifest lists the schema errors', async () => {
-    routes['/m/bad.json'] = { body: Buffer.from(JSON.stringify({ schema: 1, bundle: { name: 'x' }, engine: {}, seedPack: null, dllPack: null })) };
-    const e = await expectLoadError(fetchManifest('/m/bad.json', { baseUrl: base }), 'manifest', 'does not match schema 1');
+    routes['/m/bad.json'] = {
+      body: Buffer.from(
+        JSON.stringify({ schema: 1, bundle: { name: 'x' }, engine: {}, seedPack: null, dllPack: null }),
+      ),
+    };
+    const e = await expectLoadError(
+      fetchManifest('/m/bad.json', { baseUrl: base }),
+      'manifest',
+      'does not match schema 1',
+    );
     expect(e.message).toContain('/bundle/version');
     expect(e.message).toContain('/engine/kind');
   });
@@ -218,13 +383,16 @@ describe('loadPack and fetchManifest', () => {
   });
 });
 
-
 describe('explainCompileError', () => {
   it('says "out of memory" for the errors V8 throws when it cannot allocate', () => {
-    expect(explainCompileError(new RangeError('WebAssembly.compileStreaming(): Out of memory: Cannot allocate Wasm module'))).toMatch(/ran out of memory while compiling the engine wasm/);
+    expect(
+      explainCompileError(new RangeError('WebAssembly.compileStreaming(): Out of memory: Cannot allocate Wasm module')),
+    ).toMatch(/ran out of memory while compiling the engine wasm/);
     expect(explainCompileError(new RangeError('Array buffer allocation failed'))).toMatch(/ran out of memory/);
   });
   it('keeps every other message as it is', () => {
-    expect(explainCompileError(new Error('CompileError: expected magic word'))).toBe('WebAssembly.compileStreaming failed: Error: CompileError: expected magic word');
+    expect(explainCompileError(new Error('CompileError: expected magic word'))).toBe(
+      'WebAssembly.compileStreaming failed: Error: CompileError: expected magic word',
+    );
   });
 });

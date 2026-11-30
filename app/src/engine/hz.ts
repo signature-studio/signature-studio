@@ -15,10 +15,14 @@ export const STANDARD_HZ: readonly number[] = [30, 60, 75, 90, 120, 144, 165, 18
 /** S-hz-round: the nearest standard rate by ratio (|ln(hz / s)|); at or below the lowest standard (30) and at or above the highest (300) the end value */
 export function roundToStandardHz(measured: number): number {
   if (!(measured > 0) || !Number.isFinite(measured)) return HZ_DEFAULT;
-  let best = STANDARD_HZ[0] as number, bestD = Infinity;
+  let best = STANDARD_HZ[0] as number,
+    bestD = Infinity;
   for (const s of STANDARD_HZ) {
     const d = Math.abs(Math.log(measured / s));
-    if (d < bestD) { bestD = d; best = s; }
+    if (d < bestD) {
+      bestD = d;
+      best = s;
+    }
   }
   return best;
 }
@@ -55,7 +59,10 @@ export interface HzMeasurement {
 
 /** Measures the page's frame rate: the median of the intervals between frame timestamps over `windowMs`, after `skipIntervals`. The median keeps a few late frames (the page's own start-up work) from moving the answer. */
 export function measureFrameRate(host: FrameHost, opts: MeasureOptions = {}): Promise<HzMeasurement> {
-  const skip = opts.skipIntervals ?? 5, windowMs = opts.windowMs ?? HZ_WINDOW_MS, minN = opts.minIntervals ?? 20, giveUp = opts.giveUpMs ?? 4000;
+  const skip = opts.skipIntervals ?? 5,
+    windowMs = opts.windowMs ?? HZ_WINDOW_MS,
+    minN = opts.minIntervals ?? 20,
+    giveUp = opts.giveUpMs ?? 4000;
   return new Promise((resolve) => {
     let done = false;
     const stamps: number[] = [];
@@ -67,23 +74,45 @@ export function measureFrameRate(host: FrameHost, opts: MeasureOptions = {}): Pr
       for (let i = 1; i < stamps.length; i++) iv.push((stamps[i] as number) - (stamps[i - 1] as number));
       const used = iv.slice(skip);
       if (used.length < minN) {
-        resolve({ measuredHz: null, intervals: used.length, hz: HZ_DEFAULT, note: `only ${used.length} frame intervals were seen (at least ${minN} are needed; a hidden tab or a browser that stops animation frames does this): ${HZ_DEFAULT} Hz` });
+        resolve({
+          measuredHz: null,
+          intervals: used.length,
+          hz: HZ_DEFAULT,
+          note: `only ${used.length} frame intervals were seen (at least ${minN} are needed; a hidden tab or a browser that stops animation frames does this): ${HZ_DEFAULT} Hz`,
+        });
         return;
       }
       const sorted = used.slice().sort((a, b) => a - b);
       const mid = sorted.length >> 1;
-      const median = sorted.length % 2 ? (sorted[mid] as number) : ((sorted[mid - 1] as number) + (sorted[mid] as number)) / 2;
-      if (!(median > 0)) { resolve({ measuredHz: null, intervals: used.length, hz: HZ_DEFAULT, note: `the median frame interval was ${median} ms: ${HZ_DEFAULT} Hz` }); return; }
+      const median =
+        sorted.length % 2 ? (sorted[mid] as number) : ((sorted[mid - 1] as number) + (sorted[mid] as number)) / 2;
+      if (!(median > 0)) {
+        resolve({
+          measuredHz: null,
+          intervals: used.length,
+          hz: HZ_DEFAULT,
+          note: `the median frame interval was ${median} ms: ${HZ_DEFAULT} Hz`,
+        });
+        return;
+      }
       const measuredHz = 1000 / median;
       const hz = roundToStandardHz(measuredHz);
-      resolve({ measuredHz, intervals: used.length, hz, note: `${used.length} frame intervals, median ${median.toFixed(2)} ms = ${measuredHz.toFixed(1)} Hz, rounded to ${hz} Hz` });
+      resolve({
+        measuredHz,
+        intervals: used.length,
+        hz,
+        note: `${used.length} frame intervals, median ${median.toFixed(2)} ms = ${measuredHz.toFixed(1)} Hz, rounded to ${hz} Hz`,
+      });
     };
     const timer = host.setTimer(finish, giveUp);
     const tick = (t: number): void => {
       if (done) return;
       stamps.push(t);
       const first = stamps[skip];
-      if (first !== undefined && t - first >= windowMs && stamps.length - 1 - skip >= minN) { finish(); return; }
+      if (first !== undefined && t - first >= windowMs && stamps.length - 1 - skip >= minN) {
+        finish();
+        return;
+      }
       host.frame(tick);
     };
     host.frame(tick);
@@ -102,9 +131,16 @@ export interface HzApplied {
 export function applyHz(measured: HzMeasurement | null, env: Record<string, string>): HzApplied {
   const lines: HzApplied['lines'] = [];
   const hz = measured ? measured.hz : HZ_DEFAULT;
-  if (measured) lines.push({ level: measured.measuredHz === null ? 'warn' : 'info', text: `display refresh rate: ${measured.note}` });
+  if (measured)
+    lines.push({
+      level: measured.measuredHz === null ? 'warn' : 'info',
+      text: `display refresh rate: ${measured.note}`,
+    });
   else lines.push({ level: 'warn', text: `display refresh rate: no measurement: ${HZ_DEFAULT} Hz` });
   Object.assign(env, hzEnv(hz));
-  lines.push({ level: 'info', text: `display refresh rate ${hz} Hz for the engine (FLE_DWM_HZ=${hz}, FLE_DISPLAYSETTINGS_FREQUENCY=${hz})` });
+  lines.push({
+    level: 'info',
+    text: `display refresh rate ${hz} Hz for the engine (FLE_DWM_HZ=${hz}, FLE_DISPLAYSETTINGS_FREQUENCY=${hz})`,
+  });
   return { hz, warning: null, lines };
 }

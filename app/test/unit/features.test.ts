@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { blockingMissing, describeMissing, detectFeatures, type FeatureEnv } from '../../src/engine/features.ts';
 
 const fn = () => undefined;
-const full = (): FeatureEnv => ({ WebAssembly: { Suspending: fn, promising: fn, compileStreaming: fn, validate: () => true, Tag: fn }, Worker: fn, OffscreenCanvas: fn });
+const full = (): FeatureEnv => ({
+  WebAssembly: { Suspending: fn, promising: fn, compileStreaming: fn, validate: () => true, Tag: fn },
+  Worker: fn,
+  OffscreenCanvas: fn,
+});
 
 describe('detectFeatures', () => {
   it('passes for a browser that has everything', () => {
@@ -39,7 +43,9 @@ describe('detectFeatures', () => {
 
   it('survives a validate that throws and a missing WebAssembly object', () => {
     const env = full();
-    env.WebAssembly!.validate = () => { throw new Error('boom'); };
+    env.WebAssembly!.validate = () => {
+      throw new Error('boom');
+    };
     expect(detectFeatures(env).missing[0]!.detail).toContain('validate threw');
     const none = detectFeatures({});
     expect(none.ok).toBe(false);

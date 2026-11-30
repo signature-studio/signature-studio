@@ -30,7 +30,8 @@ export class Installer {
 
 function findFirstHeader(inst) {
   const chunk = 1 << 24;
-  let pos = 0, prev = Buffer.alloc(0);
+  let pos = 0,
+    prev = Buffer.alloc(0);
   while (pos < inst.size) {
     const b = inst.read(pos, Math.min(chunk, inst.size - pos));
     const d = Buffer.concat([prev, b]);
@@ -46,15 +47,17 @@ function findFirstHeader(inst) {
 export function readHeader(inst) {
   const fhOff = findFirstHeader(inst);
   const fh = inst.read(fhOff, 28);
-  const infHdrLen = fh.readUInt32LE(20), totalLen = fh.readUInt32LE(24);
-  let pos = fhOff + 28, skipped = 0;
+  const infHdrLen = fh.readUInt32LE(20),
+    totalLen = fh.readUInt32LE(24);
+  let pos = fhOff + 28,
+    skipped = 0;
   while (inst.read(pos, 4).readUInt32LE(0) === 0) {
     pos += 4;
     skipped += 4;
     if (skipped > 64) throw new Error('too much zero padding after firstheader');
   }
   const word = inst.read(pos, 4).readUInt32LE(0);
-  if ((word >>> 31) === 0) throw new Error(`header is not LZMA-compressed (word=${word.toString(16)})`);
+  if (word >>> 31 === 0) throw new Error(`header is not LZMA-compressed (word=${word.toString(16)})`);
   const clen = word & 0x7fffffff;
   const hdr = lzmaDecode(inst.read(pos + 4, 5), inst.read(pos + 9, clen - 5), infHdrLen);
   if (hdr.length !== infHdrLen) throw new Error(`header inflated to ${hdr.length}, expected ${infHdrLen}`);
@@ -116,6 +119,6 @@ export function extractFiles(hdr, blocks) {
 export function streamFile(inst, dataStart, offset) {
   const word = inst.read(dataStart + offset, 4).readUInt32LE(0);
   const clen = word & 0x7fffffff;
-  if ((word >>> 31) === 0) return inst.read(dataStart + offset + 4, clen);
+  if (word >>> 31 === 0) return inst.read(dataStart + offset + 4, clen);
   return lzmaDecode(inst.read(dataStart + offset + 4, 5), inst.read(dataStart + offset + 9, clen - 5));
 }

@@ -12,15 +12,15 @@ import { sanitizeEngineText } from './exit-message.ts';
 import { detectFeatures, type FeatureEnv } from '../engine/features.ts';
 
 export type FailureKind =
-  | 'feature-missing'        // the feature check named something the browser lacks (JSPI, exception handling, Worker, OffscreenCanvas ...)
-  | 'no-shared-memory'       // no SharedArrayBuffer (the page is not cross-origin isolated)
-  | 'load-failed'            // the manifest or an asset could not be fetched / compiled
-  | 'boot-exception'         // another exception while the page was starting
-  | 'engine-error'           // the engine Worker reported an error, or raised one
-  | 'engine-trap'            // the engine trapped
-  | 'page-error'             // an uncaught error of the page
-  | 'unhandled-rejection'    // an unhandled promise rejection of the page
-  | 'no-first-idle'          // FAILURE_STALL_MS after the page started there is no first idle, no error and no end
+  | 'feature-missing' // the feature check named something the browser lacks (JSPI, exception handling, Worker, OffscreenCanvas ...)
+  | 'no-shared-memory' // no SharedArrayBuffer (the page is not cross-origin isolated)
+  | 'load-failed' // the manifest or an asset could not be fetched / compiled
+  | 'boot-exception' // another exception while the page was starting
+  | 'engine-error' // the engine Worker reported an error, or raised one
+  | 'engine-trap' // the engine trapped
+  | 'page-error' // an uncaught error of the page
+  | 'unhandled-rejection' // an unhandled promise rejection of the page
+  | 'no-first-idle' // FAILURE_STALL_MS after the page started there is no first idle, no error and no end
   | 'left-before-first-idle'; // the page was left (pagehide) before the first idle, with no error and no end
 
 /** how long the start may take before it is reported as stuck (the target of P1 is 10 s; a slow network can take longer, and the report says which step was the last: it is a report, not a verdict) */
@@ -58,13 +58,21 @@ export interface CapabilityEnv extends FeatureEnv {
 const flag = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
 
 function releaseGl(gl: GlContextLike): void {
-  try { (gl?.getExtension?.('WEBGL_lose_context') as { loseContext?: () => void } | null | undefined)?.loseContext?.(); } catch { /* the probe is over */ }
+  try {
+    (gl?.getExtension?.('WEBGL_lose_context') as { loseContext?: () => void } | null | undefined)?.loseContext?.();
+  } catch {
+    /* the probe is over */
+  }
 }
 
 /** the booleans of the capabilities the engine's start depends on; never throws */
 export function detectCapabilities(env: CapabilityEnv = globalThis as unknown as CapabilityEnv): Capabilities {
   let f: ReturnType<typeof detectFeatures> | null = null;
-  try { f = detectFeatures(env); } catch { /* every feature below is then false */ }
+  try {
+    f = detectFeatures(env);
+  } catch {
+    /* every feature below is then false */
+  }
   const ok = (prefix: string): boolean => f?.features.find((x) => x.name.startsWith(prefix))?.ok === true;
   let webgl2: boolean | null = null;
   try {
@@ -73,15 +81,22 @@ export function detectCapabilities(env: CapabilityEnv = globalThis as unknown as
       webgl2 = !!gl;
       releaseGl(gl);
     }
-  } catch { webgl2 = null; }
+  } catch {
+    webgl2 = null;
+  }
   let offscreenWebgl2: boolean | null = null;
   try {
     if (typeof env.OffscreenCanvas === 'function') {
-      const gl = new (env.OffscreenCanvas as new (w: number, h: number) => { getContext(id: string): unknown })(1, 1).getContext('webgl2') as GlContextLike;
+      const gl = new (env.OffscreenCanvas as new (w: number, h: number) => { getContext(id: string): unknown })(
+        1,
+        1,
+      ).getContext('webgl2') as GlContextLike;
       offscreenWebgl2 = !!gl;
       releaseGl(gl);
     }
-  } catch { offscreenWebgl2 = null; }
+  } catch {
+    offscreenWebgl2 = null;
+  }
   return {
     crossOriginIsolated: flag(env.crossOriginIsolated),
     secureContext: flag(env.isSecureContext),
@@ -109,7 +124,11 @@ export interface FailureFacts {
   timeline: Record<string, number>;
   state: string;
 }
-export interface FailureDetail { stage?: string | null; where?: string | null; message?: string | null }
+export interface FailureDetail {
+  stage?: string | null;
+  where?: string | null;
+  message?: string | null;
+}
 
 export interface FailureBeacon {
   v: 3;
@@ -118,7 +137,16 @@ export interface FailureBeacon {
   reason: 'failure';
   pageMs: number;
   visibility: string | null;
-  failure: { kind: FailureKind; stage: string | null; where: string; message: string; elapsedMs: number; state: string; lastStep: { name: string; ms: number } | null; capabilities: Capabilities };
+  failure: {
+    kind: FailureKind;
+    stage: string | null;
+    where: string;
+    message: string;
+    elapsedMs: number;
+    state: string;
+    lastStep: { name: string; ms: number } | null;
+    capabilities: Capabilities;
+  };
   browser: BrowserInfo;
   client: ClientInfo | null;
   bundle: { name: string | null; version: string | null; engineKind: string | null };
@@ -128,15 +156,28 @@ export interface FailureBeacon {
 /** the last step of the start-up timeline that was reached (the largest stamp), or null */
 export function lastStep(timeline: Record<string, number>): { name: string; ms: number } | null {
   let best: { name: string; ms: number } | null = null;
-  for (const [name, ms] of Object.entries(timeline)) if (typeof ms === 'number' && Number.isFinite(ms) && (best === null || ms >= best.ms)) best = { name, ms: Math.round(ms) };
+  for (const [name, ms] of Object.entries(timeline))
+    if (typeof ms === 'number' && Number.isFinite(ms) && (best === null || ms >= best.ms))
+      best = { name, ms: Math.round(ms) };
   return best;
 }
 
-export function buildFailureBeacon(kind: FailureKind, detail: FailureDetail, facts: FailureFacts, capabilities: Capabilities): FailureBeacon {
+export function buildFailureBeacon(
+  kind: FailureKind,
+  detail: FailureDetail,
+  facts: FailureFacts,
+  capabilities: Capabilities,
+): FailureBeacon {
   const timeline: Record<string, number> = {};
-  for (const [k, v] of Object.entries(facts.timeline)) if (typeof v === 'number' && Number.isFinite(v)) timeline[k.slice(0, 40)] = Math.round(v);
+  for (const [k, v] of Object.entries(facts.timeline))
+    if (typeof v === 'number' && Number.isFinite(v)) timeline[k.slice(0, 40)] = Math.round(v);
   return {
-    v: 3, seq: facts.seq, sid: facts.sid, reason: 'failure', pageMs: facts.pageMs, visibility: facts.visibility,
+    v: 3,
+    seq: facts.seq,
+    sid: facts.sid,
+    reason: 'failure',
+    pageMs: facts.pageMs,
+    visibility: facts.visibility,
     failure: {
       kind,
       stage: detail.stage ? sanitizeEngineText(detail.stage, 40) : null,
@@ -147,7 +188,10 @@ export function buildFailureBeacon(kind: FailureKind, detail: FailureDetail, fac
       lastStep: lastStep(timeline),
       capabilities,
     },
-    browser: facts.browser, client: facts.client, bundle: facts.bundle, timeline,
+    browser: facts.browser,
+    client: facts.client,
+    bundle: facts.bundle,
+    timeline,
   };
 }
 
@@ -161,11 +205,13 @@ export interface FailureDeps {
 export class FailureReporter {
   private readonly sent = new Set<FailureKind>();
   private readonly deps: FailureDeps;
-  constructor(deps: FailureDeps) { this.deps = deps; }
+  constructor(deps: FailureDeps) {
+    this.deps = deps;
+  }
   /** true: a report was sent (the POST was started and finished without an exception); false: it was not (already sent for this kind, or something failed, silently) */
   async report(kind: FailureKind, detail: FailureDetail = {}): Promise<boolean> {
     if (this.sent.has(kind)) return false;
-    this.sent.add(kind);   // before anything can fail: a report that throws is not tried again
+    this.sent.add(kind); // before anything can fail: a report that throws is not tried again
     try {
       const text = JSON.stringify(buildFailureBeacon(kind, detail, this.deps.facts(), this.deps.capabilities()));
       await this.deps.post(text);
@@ -174,7 +220,9 @@ export class FailureReporter {
       return false;
     }
   }
-  has(kind: FailureKind): boolean { return this.sent.has(kind); }
+  has(kind: FailureKind): boolean {
+    return this.sent.has(kind);
+  }
 }
 
 export const postFailure = (text: string): Promise<SendResult> => postBeacon(text);
@@ -194,17 +242,32 @@ export interface FailureHost {
 const text = (v: unknown): string => {
   if (typeof v === 'string') return v;
   const m = (v as { message?: unknown } | null | undefined)?.message;
-  return typeof m === 'string' ? m : v === undefined || v === null ? '' : String(v);
+  if (typeof m === 'string') return m;
+  if (v === undefined || v === null) return '';
+  if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint' || typeof v === 'symbol')
+    return String(v);
+  try {
+    return JSON.stringify(v) ?? '';
+  } catch {
+    return '';
+  }
 };
 
 /**
  * Arms the three triggers the big beacon does not have: the stall timer (no first idle, no error, no end after `stallMs`), the pagehide before the first idle, and the page's uncaught errors and rejections.
  * Returns a function that disarms the timer (the listeners stay: they are the page's life long).
  */
-export function installFailureWatch(host: FailureHost, reporter: FailureReporter, state: FailureWatchState, stallMs = FAILURE_STALL_MS): () => void {
+export function installFailureWatch(
+  host: FailureHost,
+  reporter: FailureReporter,
+  state: FailureWatchState,
+  stallMs = FAILURE_STALL_MS,
+): () => void {
   const timer = host.setTimer(() => {
     if (state.reachedIdle() || state.failed() || state.ended()) return;
-    void reporter.report('no-first-idle', { message: `no first idle ${Math.round(stallMs / 1000)} s after the page started` });
+    void reporter.report('no-first-idle', {
+      message: `no first idle ${Math.round(stallMs / 1000)} s after the page started`,
+    });
   }, stallMs);
   host.listen('pagehide', () => {
     if (state.reachedIdle() || state.failed() || state.ended()) return;

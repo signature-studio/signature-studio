@@ -8,7 +8,9 @@ async function firedAfter(cancelFirst: boolean): Promise<number> {
   for (let i = 0; i < 15; i++) others.push(deadlineWait(() => {}, 10000));
   let firedAt = -1;
   const t0 = performance.now();
-  const live = deadlineWait(() => { firedAt = performance.now() - t0; }, 50);
+  const live = deadlineWait(() => {
+    firedAt = performance.now() - t0;
+  }, 50);
   expect(live.slot).toBe(first.slot);
   if (cancelFirst) cancelDeadlineWait(first);
   await new Promise((r) => setTimeout(r, 1000));

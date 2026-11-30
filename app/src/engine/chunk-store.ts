@@ -7,7 +7,10 @@ export interface ChunkStore {
 }
 
 export class ChunkStoreError extends Error {
-  constructor(what: string) { super(what); this.name = 'ChunkStoreError'; }
+  constructor(what: string) {
+    super(what);
+    this.name = 'ChunkStoreError';
+  }
 }
 
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -45,10 +48,19 @@ export class FetchChunkStore implements ChunkStore {
       if (k > 0) this.retries++;
       try {
         const r = await this.fetchFn(`${this.base}vfs/${sha}.chk`, k === 0 ? {} : { cache: 'reload' });
-        if (!r.ok) { last = `HTTP ${r.status}`; continue; }
+        if (!r.ok) {
+          last = `HTTP ${r.status}`;
+          continue;
+        }
         const b = new Uint8Array(await r.arrayBuffer());
-        if (b.length !== length) { last = `${b.length} bytes, the index says ${length}`; continue; }
-        if ((await sha256Hex(b)) !== sha) { last = 'the bytes do not hash to the name of the object'; continue; }
+        if (b.length !== length) {
+          last = `${b.length} bytes, the index says ${length}`;
+          continue;
+        }
+        if ((await sha256Hex(b)) !== sha) {
+          last = 'the bytes do not hash to the name of the object';
+          continue;
+        }
         this.fetched++;
         this.bytes += b.length;
         return b;

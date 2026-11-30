@@ -48,7 +48,17 @@ async function permissionState(name: ClipboardPermission): Promise<string> {
 }
 
 export class PageClipboard {
-  readonly state: ClipboardState = { readPermission: 'unknown', writePermission: 'unknown', writes: 0, reads: 0, probes: 0, lastWritten: null, lastRead: null, lastReadAt: null, refusal: null };
+  readonly state: ClipboardState = {
+    readPermission: 'unknown',
+    writePermission: 'unknown',
+    writes: 0,
+    reads: 0,
+    probes: 0,
+    lastWritten: null,
+    lastRead: null,
+    lastReadAt: null,
+    refusal: null,
+  };
   /** the text the page knows: a read's text, a Copy's text (null: none yet) */
   private known: string | null = null;
   private lastButton: { button: number; at: number } | null = null;
@@ -59,10 +69,34 @@ export class PageClipboard {
 
   /** the page's listeners: the right button's release (the question's clock), a press or key that ends a question, and the window's focus */
   attach(win: Window): void {
-    win.addEventListener('pointerdown', (e) => { this.lastButton = null; this.rightDown = e.button === 2; if (!this.rightDown) void this.firstAction(); }, true);
-    win.addEventListener('pointerup', (e) => { this.lastButton = { button: e.button, at: performance.now() }; this.rightDown = false; }, true);
-    win.addEventListener('keydown', () => { this.lastButton = null; void this.firstAction(); }, true);
-    win.addEventListener('focus', () => { void this.onFocus(); });
+    win.addEventListener(
+      'pointerdown',
+      (e) => {
+        this.lastButton = null;
+        this.rightDown = e.button === 2;
+        if (!this.rightDown) void this.firstAction();
+      },
+      true,
+    );
+    win.addEventListener(
+      'pointerup',
+      (e) => {
+        this.lastButton = { button: e.button, at: performance.now() };
+        this.rightDown = false;
+      },
+      true,
+    );
+    win.addEventListener(
+      'keydown',
+      () => {
+        this.lastButton = null;
+        void this.firstAction();
+      },
+      true,
+    );
+    win.addEventListener('focus', () => {
+      void this.onFocus();
+    });
   }
 
   /** at the page's load: the state of 'clipboard-read'; under 'prompt' or 'granted' readText is called (under 'prompt' the browser asks the person) */
@@ -84,9 +118,15 @@ export class PageClipboard {
     this.state.writes++;
     this.state.lastWritten = text;
     const api = navigator.clipboard;
-    if (!api || typeof api.writeText !== 'function') { this.state.refusal = NO_API; return; }
+    if (!api || typeof api.writeText !== 'function') {
+      this.state.refusal = NO_API;
+      return;
+    }
     this.state.writePermission = await permissionState('clipboard-write');
-    if (this.state.writePermission === 'denied') { this.state.refusal = WRITE_DENIED; return; }
+    if (this.state.writePermission === 'denied') {
+      this.state.refusal = WRITE_DENIED;
+      return;
+    }
     try {
       await api.writeText(text);
       this.known = text;
@@ -116,9 +156,16 @@ export class PageClipboard {
       return (await permissionState('clipboard-read')) === 'denied' ? null : PLACEHOLDER;
     }
     const api = navigator.clipboard;
-    if (!api || typeof api.readText !== 'function') { this.state.refusal = NO_API; return null; }
+    if (!api || typeof api.readText !== 'function') {
+      this.state.refusal = NO_API;
+      return null;
+    }
     this.state.readPermission = await permissionState('clipboard-read');
-    if (this.state.readPermission === 'denied') { this.state.lastRead = null; this.state.refusal = READ_DENIED; return null; }
+    if (this.state.readPermission === 'denied') {
+      this.state.lastRead = null;
+      this.state.refusal = READ_DENIED;
+      return null;
+    }
     try {
       const text = await api.readText();
       this.state.lastRead = text;
@@ -134,7 +181,9 @@ export class PageClipboard {
 
   /** the last button released was the right one, a moment ago, and no press or key came since: the engine asks for the text as FL's right-click menu does */
   private isQuestion(): boolean {
-    return this.lastButton !== null && this.lastButton.button === 2 && performance.now() - this.lastButton.at < QUESTION_MS;
+    return (
+      this.lastButton !== null && this.lastButton.button === 2 && performance.now() - this.lastButton.at < QUESTION_MS
+    );
   }
 
   /** readText: the answer is the text the page knows. false: the browser refused it (the reason is kept) */

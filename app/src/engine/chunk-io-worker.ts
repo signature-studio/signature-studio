@@ -5,13 +5,24 @@ import { FetchChunkStore } from './chunk-store.ts';
 import { serveChunkIo, type ChunkIoShared } from './chunk-io.ts';
 import type { VfsStream } from './vfs-index.ts';
 
-export interface ChunkIoStart { type: 'start'; shared: ChunkIoShared; streams: VfsStream[]; base: string }
+export interface ChunkIoStart {
+  type: 'start';
+  shared: ChunkIoShared;
+  streams: VfsStream[];
+  base: string;
+}
 export type ChunkIoReply = { type: 'ready' } | { type: 'done'; served: number } | { type: 'error'; message: string };
 
-const scope = self as unknown as { onmessage: ((e: MessageEvent<ChunkIoStart>) => void) | null; postMessage(m: ChunkIoReply): void };
+const scope = self as unknown as {
+  onmessage: ((e: MessageEvent<ChunkIoStart>) => void) | null;
+  postMessage(m: ChunkIoReply): void;
+};
 scope.onmessage = (e) => {
   const m = e.data;
   if (m.type !== 'start') return;
   scope.postMessage({ type: 'ready' });
-  serveChunkIo(m.shared, m.streams, new FetchChunkStore(m.base)).then((served) => scope.postMessage({ type: 'done', served }), (err: unknown) => scope.postMessage({ type: 'error', message: String((err as Error)?.stack ?? err) }));
+  serveChunkIo(m.shared, m.streams, new FetchChunkStore(m.base)).then(
+    (served) => scope.postMessage({ type: 'done', served }),
+    (err: unknown) => scope.postMessage({ type: 'error', message: String((err as Error)?.stack ?? err) }),
+  );
 };

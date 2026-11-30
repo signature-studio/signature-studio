@@ -2,8 +2,22 @@
 // that this front end adds for its own counting (decision 0175). The engine never reads or writes words 17 and up. All counters are Int32 words read and written with Atomics; the frame counters are modulo 2^32.
 // Float32 data follows at DATA_OFFSET: interleaved L R, `cap` frames.
 export const W = {
-  RD: 0, WR: 1, STATE: 2, RATE: 3, CAP: 4, MAGIC: 5, VERSION: 6,
-  Q_TOTAL: 8, Q_PLAYING: 9, UR_QUANTA: 10, UR_FRAMES: 11, FILL_MIN: 12, FILL_MAX: 13, PUBLISHES: 14, PUBLISHED_FRAMES: 15, SKIPPED_FRAMES: 16,
+  RD: 0,
+  WR: 1,
+  STATE: 2,
+  RATE: 3,
+  CAP: 4,
+  MAGIC: 5,
+  VERSION: 6,
+  Q_TOTAL: 8,
+  Q_PLAYING: 9,
+  UR_QUANTA: 10,
+  UR_FRAMES: 11,
+  FILL_MIN: 12,
+  FILL_MAX: 13,
+  PUBLISHES: 14,
+  PUBLISHED_FRAMES: 15,
+  SKIPPED_FRAMES: 16,
   /** decision 0175: episodes (maximal runs of consecutive underrun quanta) */
   UR_RUNS: 17,
   /** the longest run, in quanta */
@@ -47,7 +61,8 @@ export const QUANTUM = 128;
 export const ringBytes = (capFrames: number): number => DATA_OFFSET + capFrames * 2 * 4;
 
 export function makeRingBuffer(capFrames: number, rate: number): SharedArrayBuffer {
-  if (capFrames < 1024 || (capFrames & (capFrames - 1)) !== 0) throw new Error(`the ring capacity must be a power of two of at least 1024 frames (got ${capFrames})`);
+  if (capFrames < 1024 || (capFrames & (capFrames - 1)) !== 0)
+    throw new Error(`the ring capacity must be a power of two of at least 1024 frames (got ${capFrames})`);
   const sab = new SharedArrayBuffer(ringBytes(capFrames));
   const h = new Int32Array(sab, 0, WORDS);
   h[W.CAP] = capFrames;
@@ -56,7 +71,7 @@ export function makeRingBuffer(capFrames: number, rate: number): SharedArrayBuff
   h[W.VERSION] = VERSION_VALUE;
   h[W.FILL_MIN] = 0x7fffffff;
   const ti = new Int32Array(sab, TELEM_OFFSET, 8);
-  ti[0] = 0x7fffffff;   // window fmin
+  ti[0] = 0x7fffffff; // window fmin
   return sab;
 }
 
@@ -89,22 +104,58 @@ export function readWorkletTelemetry(sab: SharedArrayBuffer, resetWindow = false
 }
 
 export interface RingCounters {
-  rd: number; wr: number; state: number; rate: number;
-  quanta: number; playing: number;
-  urQuanta: number; urFrames: number; urRuns: number; urMaxRun: number; urCurRun: number;
-  nonSilent: number; urStartup: number; warm: boolean; urFirstAfterWarm: number; urSteady: number; urSteadyRuns: number; urSteadyMaxRun: number;
-  fillMin: number; fillMax: number; publishes: number; publishedFrames: number; skippedFrames: number;
+  rd: number;
+  wr: number;
+  state: number;
+  rate: number;
+  quanta: number;
+  playing: number;
+  urQuanta: number;
+  urFrames: number;
+  urRuns: number;
+  urMaxRun: number;
+  urCurRun: number;
+  nonSilent: number;
+  urStartup: number;
+  warm: boolean;
+  urFirstAfterWarm: number;
+  urSteady: number;
+  urSteadyRuns: number;
+  urSteadyMaxRun: number;
+  fillMin: number;
+  fillMax: number;
+  publishes: number;
+  publishedFrames: number;
+  skippedFrames: number;
 }
 
 export function readCounters(h: Int32Array): RingCounters {
   const g = (i: number): number => Atomics.load(h, i);
   const fmin = g(W.FILL_MIN);
   return {
-    rd: g(W.RD) >>> 0, wr: g(W.WR) >>> 0, state: g(W.STATE), rate: g(W.RATE),
-    quanta: g(W.Q_TOTAL), playing: g(W.Q_PLAYING),
-    urQuanta: g(W.UR_QUANTA), urFrames: g(W.UR_FRAMES), urRuns: g(W.UR_RUNS), urMaxRun: g(W.UR_MAXRUN), urCurRun: g(W.UR_CURRUN),
-    nonSilent: g(W.NONSILENT_Q), urStartup: g(W.UR_STARTUP), warm: g(W.WARM) === 1, urFirstAfterWarm: g(W.UR_FIRST_AFTER_WARM), urSteady: g(W.UR_STEADY), urSteadyRuns: g(W.UR_STEADY_RUNS), urSteadyMaxRun: g(W.UR_STEADY_MAXRUN),
-    fillMin: fmin === 0x7fffffff ? 0 : fmin, fillMax: g(W.FILL_MAX), publishes: g(W.PUBLISHES), publishedFrames: g(W.PUBLISHED_FRAMES), skippedFrames: g(W.SKIPPED_FRAMES),
+    rd: g(W.RD) >>> 0,
+    wr: g(W.WR) >>> 0,
+    state: g(W.STATE),
+    rate: g(W.RATE),
+    quanta: g(W.Q_TOTAL),
+    playing: g(W.Q_PLAYING),
+    urQuanta: g(W.UR_QUANTA),
+    urFrames: g(W.UR_FRAMES),
+    urRuns: g(W.UR_RUNS),
+    urMaxRun: g(W.UR_MAXRUN),
+    urCurRun: g(W.UR_CURRUN),
+    nonSilent: g(W.NONSILENT_Q),
+    urStartup: g(W.UR_STARTUP),
+    warm: g(W.WARM) === 1,
+    urFirstAfterWarm: g(W.UR_FIRST_AFTER_WARM),
+    urSteady: g(W.UR_STEADY),
+    urSteadyRuns: g(W.UR_STEADY_RUNS),
+    urSteadyMaxRun: g(W.UR_STEADY_MAXRUN),
+    fillMin: fmin === 0x7fffffff ? 0 : fmin,
+    fillMax: g(W.FILL_MAX),
+    publishes: g(W.PUBLISHES),
+    publishedFrames: g(W.PUBLISHED_FRAMES),
+    skippedFrames: g(W.SKIPPED_FRAMES),
   };
 }
 

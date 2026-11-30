@@ -1,0 +1,19 @@
+no_tty: true
+
+pre-commit:
+  parallel: true
+  skip:
+    - merge
+    - rebase
+  commands:
+    app-fmt:
+      root: app/
+      glob: "*.{ts,tsx,js,mjs,cjs,json,css}"
+      run: ./node_modules/.bin/oxfmt --check {staged_files}
+    app-lint:
+      root: app/
+      glob: "*.{ts,tsx,js,mjs}"
+      run: npm run lint
+    lift-fmt:
+      glob: "lift/**/*.rs"
+      run: rustfmt --edition 2021 --config-path lift/rustfmt.toml --check {staged_files}

@@ -36,6 +36,7 @@ function makeWorkletWithInput(cap = 4096, inCap = 1024, rate = 44100) {
     port = { onmessage: null as ((ev: MessageEvent) => void) | null, postMessage() {} };
   }
   let Registered: new (o: unknown) => WorkletProc = undefined as never;
+  // oxlint-disable-next-line typescript/no-implied-eval -- AudioWorklet script loaded into synthetic global scope in unit test
   const fn = new Function(
     'AudioWorkletProcessor',
     'registerProcessor',
@@ -46,7 +47,14 @@ function makeWorkletWithInput(cap = 4096, inCap = 1024, rate = 44100) {
     Object.defineProperty(globalThis, 'currentTime', { get: () => scope.currentTime, configurable: true });
     ${WORKLET_SRC}`,
   );
-  fn(Base, (_n: string, c: new (o: unknown) => WorkletProc) => { Registered = c; }, rate, scope);
+  fn(
+    Base,
+    (_n: string, c: new (o: unknown) => WorkletProc) => {
+      Registered = c;
+    },
+    rate,
+    scope,
+  );
   const proc = new Registered({
     processorOptions: { sab, dataOffset: DATA_OFFSET, cap, inSab, inCap, inDataOffset: IN_DATA_OFFSET },
   });
@@ -133,7 +141,14 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     const sab = makeRingBuffer(cap, 44100);
     const inSab = makeInputRingBuffer(inCap, 44100);
     const g = globalThis as unknown as {
-      fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; inSab: SharedArrayBuffer; inCap: number; inDataOffset: number };
+      fleAudioSab?: {
+        sab: SharedArrayBuffer;
+        cap: number;
+        dataOffset: number;
+        inSab: SharedArrayBuffer;
+        inCap: number;
+        inDataOffset: number;
+      };
     };
     const prev = g.fleAudioSab;
     g.fleAudioSab = { sab, cap, dataOffset: DATA_OFFSET, inSab, inCap, inDataOffset: IN_DATA_OFFSET };
@@ -255,7 +270,9 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
         onRuntimeInitialized: () => {},
         onIdle: () => {},
         onThreadFailed: () => {},
-        onOsWake: () => { osWakes++; },
+        onOsWake: () => {
+          osWakes++;
+        },
         memoryOptions: { initial: 4, maximum: 4, shared: false },
       });
       rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });

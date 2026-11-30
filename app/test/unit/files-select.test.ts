@@ -1,16 +1,52 @@
 import { describe, expect, it } from 'vitest';
-import { configOf, filtersOf, guestPathOfOpfs, matchesFilter, opfsPathOfGuestFolder, pickProject, planOpen, saveExtension, type SiblingFile } from '../../src/files/select.ts';
+import {
+  configOf,
+  filtersOf,
+  guestPathOfOpfs,
+  matchesFilter,
+  opfsPathOfGuestFolder,
+  pickProject,
+  planOpen,
+  saveExtension,
+  type SiblingFile,
+} from '../../src/files/select.ts';
 import type { FileDlgRequest } from '../../src/engine/filedlg.ts';
 
 // the two requests the real engine made (docs/investigations/fpick1/tables/engine-requests.json: File > Open, and Ctrl+R Export)
 const OPEN: FileDlgRequest = {
-  save: false, options: 536875008, filterIndex: 6, title: null, okLabel: null, fileName: null, defaultExt: '.flp', folder: 'C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Projects',
-  filters: [['FL Studio song file (*.flp)', '*.flp'], ['Zipped song file (*.zip)', '*.zip'], ['MIDI file (*.mid;*.midi)', '*.mid;*.midi'], ['FL Studio Mobile song file (*.flm)', '*.flm'],
-    ['BeatCreator groove file (*.zgr)', '*.zgr'], ['Supported song files (*.flp;*.zip;*.mid;*.midi;*.flm;*.zgr)', '*.flp;*.zip;*.mid;*.midi;*.flm;*.zgr']],
+  save: false,
+  options: 536875008,
+  filterIndex: 6,
+  title: null,
+  okLabel: null,
+  fileName: null,
+  defaultExt: '.flp',
+  folder: 'C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Projects',
+  filters: [
+    ['FL Studio song file (*.flp)', '*.flp'],
+    ['Zipped song file (*.zip)', '*.zip'],
+    ['MIDI file (*.mid;*.midi)', '*.mid;*.midi'],
+    ['FL Studio Mobile song file (*.flm)', '*.flm'],
+    ['BeatCreator groove file (*.zgr)', '*.zgr'],
+    ['Supported song files (*.flp;*.zip;*.mid;*.midi;*.flm;*.zgr)', '*.flp;*.zip;*.mid;*.midi;*.flm;*.zgr'],
+  ],
 };
 const SAVE: FileDlgRequest = {
-  save: true, options: 536870914, filterIndex: 3, title: null, okLabel: null, fileName: 'Sampler.wav', defaultExt: '.wav', folder: 'C:\\Users\\user\\Downloads\\Sampler-project',
-  filters: [['FL Studio song file (*.flp)', '*.flp'], ['Zipped song file (*.zip)', '*.zip'], ['Microsoft wave file (*.wav)', '*.wav'], ['MPEG 3 audio file (*.mp3)', '*.mp3'], ['Ogg Vorbis audio file (*.ogg)', '*.ogg']],
+  save: true,
+  options: 536870914,
+  filterIndex: 3,
+  title: null,
+  okLabel: null,
+  fileName: 'Sampler.wav',
+  defaultExt: '.wav',
+  folder: 'C:\\Users\\user\\Downloads\\Sampler-project',
+  filters: [
+    ['FL Studio song file (*.flp)', '*.flp'],
+    ['Zipped song file (*.zip)', '*.zip'],
+    ['Microsoft wave file (*.wav)', '*.wav'],
+    ['MPEG 3 audio file (*.mp3)', '*.mp3'],
+    ['Ogg Vorbis audio file (*.ogg)', '*.ogg'],
+  ],
 };
 
 describe('filters', () => {
@@ -40,14 +76,28 @@ describe('filters', () => {
 });
 
 describe('configOf', () => {
-  it('Open: no file name, project filter, the engine\'s folder is only a note (it is not an OPFS folder)', () => {
+  it("Open: no file name, project filter, the engine's folder is only a note (it is not an OPFS folder)", () => {
     const c = configOf(OPEN, '/Last');
-    expect(c).toMatchObject({ mode: 'open', title: 'Open', okLabel: 'Open', fileName: '', multi: false, overwritePrompt: false, startDir: '/Last' });
+    expect(c).toMatchObject({
+      mode: 'open',
+      title: 'Open',
+      okLabel: 'Open',
+      fileName: '',
+      multi: false,
+      overwritePrompt: false,
+      startDir: '/Last',
+    });
     expect(c.note).toContain('Projects');
   });
-  it('Save: the engine\'s suggested name, overwrite prompt from FOS_OVERWRITEPROMPT, start in the mapped folder', () => {
+  it("Save: the engine's suggested name, overwrite prompt from FOS_OVERWRITEPROMPT, start in the mapped folder", () => {
     const c = configOf(SAVE, '/Last');
-    expect(c).toMatchObject({ mode: 'save', okLabel: 'Save', fileName: 'Sampler.wav', overwritePrompt: true, startDir: '/Sampler-project' });
+    expect(c).toMatchObject({
+      mode: 'save',
+      okLabel: 'Save',
+      fileName: 'Sampler.wav',
+      overwritePrompt: true,
+      startDir: '/Sampler-project',
+    });
   });
   it('Save without a name gets Untitled + the default extension; FOS_PICKFOLDERS = folder; FOS_ALLOWMULTISELECT = multi', () => {
     expect(configOf({ ...SAVE, fileName: null }, '/').fileName).toBe('Untitled.wav');
@@ -71,7 +121,11 @@ describe('guest paths (provisional mapping of stage 2)', () => {
   });
 });
 
-const sib = (dir: string, name: string, size = 10): SiblingFile => ({ name, path: (dir === '/' ? '' : dir) + '/' + name, size });
+const sib = (dir: string, name: string, size = 10): SiblingFile => ({
+  name,
+  path: (dir === '/' ? '' : dir) + '/' + name,
+  size,
+});
 
 describe('planOpen', () => {
   const dir = '/serina';
@@ -81,7 +135,10 @@ describe('planOpen', () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.value.items.map((i) => [i.role, i.guest])).toEqual([
-      ['R', 'C:\\Users\\user\\Downloads\\serina\\song.flp'], ['E', 'C:\\Users\\user\\Downloads\\serina\\kick.wav'], ['E', 'C:\\Users\\user\\Downloads\\serina\\snare.WAV']]);
+      ['R', 'C:\\Users\\user\\Downloads\\serina\\song.flp'],
+      ['E', 'C:\\Users\\user\\Downloads\\serina\\kick.wav'],
+      ['E', 'C:\\Users\\user\\Downloads\\serina\\snare.WAV'],
+    ]);
     expect(r.value.note).toBe('');
   });
   it('a MIDI file or a wav is alone', () => {
@@ -98,13 +155,16 @@ describe('planOpen', () => {
     const big = planOpen([sib(dir, 'song.flp')], () => [sib(dir, 'huge.wav', 300 * 1048576)]);
     expect(big.ok && big.value.items.length).toBe(1);
   });
-  it('refuses a chosen file over the volume\'s limit', () => {
+  it("refuses a chosen file over the volume's limit", () => {
     const r = planOpen([sib(dir, 'big.flp', 300 * 1048576)], () => []);
     expect(r.ok).toBe(false);
   });
   it('several chosen files (multi-select) keep their own folders', () => {
     const r = planOpen([sib('/a', 'x.mid'), sib('/b', 'y.mid')], () => []);
-    expect(r.ok && r.value.items.map((i) => i.guest)).toEqual(['C:\\Users\\user\\Downloads\\a\\x.mid', 'C:\\Users\\user\\Downloads\\b\\y.mid']);
+    expect(r.ok && r.value.items.map((i) => i.guest)).toEqual([
+      'C:\\Users\\user\\Downloads\\a\\x.mid',
+      'C:\\Users\\user\\Downloads\\b\\y.mid',
+    ]);
   });
 });
 

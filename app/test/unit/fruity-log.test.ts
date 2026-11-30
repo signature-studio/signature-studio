@@ -25,7 +25,7 @@ const STOP = [
 describe('summarizeEngineLog', () => {
   const s = summarizeEngineLog(STOP);
 
-  it('finds the stop line, the engine\'s own words and the exit code', () => {
+  it("finds the stop line, the engine's own words and the exit code", () => {
     expect(s.stopLine).toBe('== stop: SIGABRT (runtime abort, see runtime message)');
     expect(s.runtimeMessage).toContain('RaiseException: exception code 0xeedfade');
     expect(s.runtimeMessage).toContain('stopped here');
@@ -34,39 +34,87 @@ describe('summarizeEngineLog', () => {
 
   it('reads the surface reports with their SHA-256', () => {
     expect(s.surfaces.map((x) => x.event)).toEqual(['first-non-background-pixel', 'stop']);
-    expect(s.surfaces[1]).toMatchObject({ lid: 13, width: 1930, height: 1092, stride: 7720, nonzero: 1917816, rgbaSha256: SHA });
+    expect(s.surfaces[1]).toMatchObject({
+      lid: 13,
+      width: 1930,
+      height: 1092,
+      stride: 7720,
+      nonzero: 1917816,
+      rgbaSha256: SHA,
+    });
   });
 
   it('reads the window table: lid, class, title, position, size, visibility, relation', () => {
     expect(s.windows).toHaveLength(4);
-    expect(s.windows[0]).toMatchObject({ lid: 13, className: 'TFLMain', title: 'FL Studio', x: -5, y: -6, width: 1930, height: 1092, visible: true, relation: 'owner 0' });
-    expect(s.windows[1]).toMatchObject({ lid: 50, className: 'TQuickControlBar', title: '', x: 5, y: 6, width: 1920, height: 82, relation: 'parent 0x7f990034' });
-    expect(s.windows[2]).toMatchObject({ lid: 44, className: 'TQuickTabSelector', width: 196, height: 24, visible: false, relation: 'parent 0x7f9900ac' }); // "exstyle 0" has no 0x
+    expect(s.windows[0]).toMatchObject({
+      lid: 13,
+      className: 'TFLMain',
+      title: 'FL Studio',
+      x: -5,
+      y: -6,
+      width: 1930,
+      height: 1092,
+      visible: true,
+      relation: 'owner 0',
+    });
+    expect(s.windows[1]).toMatchObject({
+      lid: 50,
+      className: 'TQuickControlBar',
+      title: '',
+      x: 5,
+      y: 6,
+      width: 1920,
+      height: 82,
+      relation: 'parent 0x7f990034',
+    });
+    expect(s.windows[2]).toMatchObject({
+      lid: 44,
+      className: 'TQuickTabSelector',
+      width: 196,
+      height: 24,
+      visible: false,
+      relation: 'parent 0x7f9900ac',
+    }); // "exstyle 0" has no 0x
     expect(s.windows[3]).toMatchObject({ lid: 54, visible: false, relation: 'owner 0x7f990034' });
   });
 
   it('reads the thread table', () => {
     expect(s.threadSummary).toContain('threads: 3');
-    expect(s.threads.map((t) => [t.index, t.state])).toEqual([[0, 'running'], [1, 'done (handle closed)'], [2, 'waiting']]);
+    expect(s.threads.map((t) => [t.index, t.state])).toEqual([
+      [0, 'running'],
+      [1, 'done (handle closed)'],
+      [2, 'waiting'],
+    ]);
   });
 
   it('uses the LAST table when the engine printed the table several times', () => {
     const two = [
-      'window table: 1 entries, 1 live', '    handle 0x1 lid 1 class "A" title "" rect (0, 0, 1 x 1) style 0x0 exstyle 0x0 owner 0 visible 1 enabled 1 z 0 thread 0',
-      'window table: 2 entries, 2 live', '    handle 0x2 lid 2 class "B" title "" rect (0, 0, 2 x 2) style 0x0 exstyle 0x0 owner 0 visible 1 enabled 1 z 0 thread 0',
+      'window table: 1 entries, 1 live',
+      '    handle 0x1 lid 1 class "A" title "" rect (0, 0, 1 x 1) style 0x0 exstyle 0x0 owner 0 visible 1 enabled 1 z 0 thread 0',
+      'window table: 2 entries, 2 live',
+      '    handle 0x2 lid 2 class "B" title "" rect (0, 0, 2 x 2) style 0x0 exstyle 0x0 owner 0 visible 1 enabled 1 z 0 thread 0',
       '    handle 0x3 lid 3 class "C" title "" rect (0, 0, 3 x 3) style 0x0 exstyle 0x0 owner 0 visible 1 enabled 1 z 1 thread 0',
     ];
     expect(summarizeEngineLog(two).windows.map((w) => w.lid)).toEqual([2, 3]);
   });
 
   it('ignores lines it does not know and survives an empty log', () => {
-    expect(summarizeEngineLog(['hello', '', 'handle but not a table row'])).toMatchObject({ windows: [], threads: [], surfaces: [], exitCode: null, runtimeMessage: '' });
+    expect(summarizeEngineLog(['hello', '', 'handle but not a table row'])).toMatchObject({
+      windows: [],
+      threads: [],
+      surfaces: [],
+      exitCode: null,
+      runtimeMessage: '',
+    });
     expect(summarizeEngineLog([])).toMatchObject({ stopLine: '' });
   });
 });
 
 describe('matchStopNotes', () => {
-  const notes = [{ contains: 'RaiseException: exception code 0xeedfade', note: 'wall 16' }, { contains: 'something else', note: 'other' }];
+  const notes = [
+    { contains: 'RaiseException: exception code 0xeedfade', note: 'wall 16' },
+    { contains: 'something else', note: 'other' },
+  ];
   it('returns the notes whose text is in the message', () => {
     expect(matchStopNotes('fle: RaiseException: exception code 0xeedfade, flags 0x1', notes)).toEqual(['wall 16']);
   });

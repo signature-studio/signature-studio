@@ -10,7 +10,7 @@ import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { installXmod, type XmodLoader } from './xmod.ts';
 
 export const DEFAULT_INITIAL_PAGES = 24576; // 1.5 GiB (1610612736 / 65536)
-export const DEFAULT_MAX_PAGES = 65536;     // 4.0 GiB (4294967296 / 65536)
+export const DEFAULT_MAX_PAGES = 65536; // 4.0 GiB (4294967296 / 65536)
 const WASM_PAGE_BYTES = 65536;
 const DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
 const EBADF = 8;
@@ -121,7 +121,14 @@ interface FileDlgAnswerShape {
 }
 
 interface AudioGlobalScope {
-  fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; inSab?: SharedArrayBuffer; inCap?: number; inDataOffset?: number };
+  fleAudioSab?: {
+    sab: SharedArrayBuffer;
+    cap: number;
+    dataOffset: number;
+    inSab?: SharedArrayBuffer;
+    inCap?: number;
+    inDataOffset?: number;
+  };
   fleAudioWorkerState?: () => {
     unlocks: { first: number; n: number; t: number }[];
     waits: number;
@@ -138,7 +145,9 @@ interface AudioGlobalScope {
 
 interface JspiWebAssembly {
   Suspending?: new <T extends (...args: never[]) => Promise<unknown>>(fn: T) => T;
-  promising?: <T extends (...args: never[]) => unknown>(fn: T) => (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>>;
+  promising?: <T extends (...args: never[]) => unknown>(
+    fn: T,
+  ) => (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>>;
 }
 
 function wrapSuspending<T extends (...args: never[]) => Promise<unknown>>(fn: T): T {
@@ -146,10 +155,13 @@ function wrapSuspending<T extends (...args: never[]) => Promise<unknown>>(fn: T)
   return typeof jspi.Suspending === 'function' ? new jspi.Suspending(fn) : fn;
 }
 
-function wrapPromising<T extends (...args: never[]) => unknown>(fn: T): (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>> {
+function wrapPromising<T extends (...args: never[]) => unknown>(
+  fn: T,
+): (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>>> {
   const jspi = WebAssembly as unknown as JspiWebAssembly;
   if (typeof jspi.promising === 'function') return jspi.promising(fn);
-  return async (...args: Parameters<T>): Promise<Awaited<ReturnType<T>>> => await (fn(...args) as Promise<Awaited<ReturnType<T>>>);
+  return async (...args: Parameters<T>): Promise<Awaited<ReturnType<T>>> =>
+    await (fn(...args) as Promise<Awaited<ReturnType<T>>>);
 }
 
 /** True when this JS engine supports WebAssembly JSPI (Suspending + promising). */
@@ -317,7 +329,9 @@ export class WasmRuntime {
   }
 
   /** Instantiates `module` directly via WebAssembly.instantiate with zero Emscripten glue. */
-  async instantiate(module: WebAssembly.Module): Promise<{ instance: WebAssembly.Instance; memory: WebAssembly.Memory }> {
+  async instantiate(
+    module: WebAssembly.Module,
+  ): Promise<{ instance: WebAssembly.Instance; memory: WebAssembly.Memory }> {
     this.compiledModule = module;
     const modImports = WebAssembly.Module.imports(module);
     const importsMemory = modImports.some((i) => i.module === 'env' && i.name === 'memory' && i.kind === 'memory');
@@ -379,7 +393,8 @@ export class WasmRuntime {
     let argc = 0;
     let argvPtr = 0;
     if (hasAlloc) {
-      const allocArg = (n: number): number => (typeof stackAlloc === 'function' ? stackAlloc(n) >>> 0 : this.callMalloc(n));
+      const allocArg = (n: number): number =>
+        typeof stackAlloc === 'function' ? stackAlloc(n) >>> 0 : this.callMalloc(n);
       argvPtr = allocArg((argvList.length + 1) * 4);
       for (let i = 0; i < argvList.length; i++) {
         const encoded = this.enc.encode(`${argvList[i]}\0`);
@@ -397,7 +412,11 @@ export class WasmRuntime {
       const rc = await promisingMain(argc, argvPtr);
       const fflush = ex.fflush as ((s: number) => number) | undefined;
       if (typeof fflush === 'function') {
-        try { fflush(0); } catch { /* ignore */ }
+        try {
+          fflush(0);
+        } catch {
+          /* ignore */
+        }
       }
       this.flushStreams();
       return rc | 0;
@@ -452,7 +471,16 @@ export class WasmRuntime {
         ? {
             idx: this.thrFailed.idx,
             ...(this.thrFailed.exit !== undefined ? { exit: this.thrFailed.exit } : {}),
-            ...(this.thrFailed.error !== undefined ? { error: String(this.thrFailed.error) } : {}),
+            ...(this.thrFailed.error !== undefined
+              ? {
+                  error:
+                    this.thrFailed.error instanceof Error
+                      ? this.thrFailed.error.message
+                      : typeof this.thrFailed.error === 'string'
+                        ? this.thrFailed.error
+                        : JSON.stringify(this.thrFailed.error),
+                }
+              : {}),
           }
         : null,
     };
@@ -460,7 +488,11 @@ export class WasmRuntime {
 
   dispose(): void {
     for (const w of this.osWorkers.values()) {
-      try { w.terminate(); } catch { /* ignore */ }
+      try {
+        w.terminate();
+      } catch {
+        /* ignore */
+      }
     }
     this.osWorkers.clear();
     if (this.thrCh) {
@@ -475,13 +507,28 @@ export class WasmRuntime {
     return this.osWorkerSpawns;
   }
 
-  private spawnOsWorker(tid: number, cStackTop: number, tlsPtr: number, pthreadPtr: number, doneFutexPtr: number): number {
-    if (typeof Worker !== 'function' || !this.compiledModule || !this.memory || !(this.memory.buffer instanceof SharedArrayBuffer)) {
+  private spawnOsWorker(
+    tid: number,
+    cStackTop: number,
+    tlsPtr: number,
+    pthreadPtr: number,
+    doneFutexPtr: number,
+  ): number {
+    if (
+      typeof Worker !== 'function' ||
+      !this.compiledModule ||
+      !this.memory ||
+      !(this.memory.buffer instanceof SharedArrayBuffer)
+    ) {
       return 0;
     }
     const prev = this.osWorkers.get(tid);
     if (prev) {
-      try { prev.terminate(); } catch { /* ignore */ }
+      try {
+        prev.terminate();
+      } catch {
+        /* ignore */
+      }
       this.osWorkers.delete(tid);
     }
     const scope = globalThis as unknown as AudioGlobalScope;
@@ -497,7 +544,10 @@ export class WasmRuntime {
         }
       : null;
     // NOTE (decision 0189): keep `new Worker(new URL('./pthread-worker.ts', import.meta.url), ...)` as ONE expression for Vite worker bundling.
-    const w = new Worker(new URL('./pthread-worker.ts', import.meta.url), { type: 'module', name: `fl-pthread-${tid}` });
+    const w = new Worker(new URL('./pthread-worker.ts', import.meta.url), {
+      type: 'module',
+      name: `fl-pthread-${tid}`,
+    });
     w.onmessage = (ev: MessageEvent<{ t?: string; tid?: number; line?: string; message?: string }>) => {
       const m = ev.data;
       if (!m || typeof m !== 'object') return;
@@ -622,10 +672,14 @@ export class WasmRuntime {
       runPub: false,
       waitIa: typeof SharedArrayBuffer !== 'undefined' ? new Int32Array(new SharedArrayBuffer(4)) : null,
       ih: g.inSab instanceof SharedArrayBuffer ? new Int32Array(g.inSab, 0, 16) : null,
-      inL: g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
-        ? new Float32Array(g.inSab, g.inDataOffset, g.inCap) : null,
-      inR: g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
-        ? new Float32Array(g.inSab, g.inDataOffset + g.inCap * 4, g.inCap) : null,
+      inL:
+        g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
+          ? new Float32Array(g.inSab, g.inDataOffset, g.inCap)
+          : null,
+      inR:
+        g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
+          ? new Float32Array(g.inSab, g.inDataOffset + g.inCap * 4, g.inCap)
+          : null,
       inCap: typeof g.inCap === 'number' ? g.inCap : 0,
       inMask: typeof g.inCap === 'number' ? g.inCap - 1 : 0,
       inRd: 0,
@@ -649,7 +703,17 @@ export class WasmRuntime {
     };
     scope.fleAudioPace = () => {
       const f = this.instance?.exports.fle_audio_pace_stat as ((i: number) => number) | undefined;
-      const names = ['waits', 'waitMs', 'late', 'lateMs', 'lateMaxMs', 'stretchMaxMs', 'stretchOver20', 'stretchOver50', 'stretchOver78'] as const;
+      const names = [
+        'waits',
+        'waitMs',
+        'late',
+        'lateMs',
+        'lateMaxMs',
+        'stretchMaxMs',
+        'stretchOver20',
+        'stretchOver50',
+        'stretchOver78',
+      ] as const;
       const o: Record<string, number> = {};
       if (typeof f === 'function') for (let i = 0; i < names.length; i++) o[names[i]!] = f(i);
       return o;
@@ -662,30 +726,33 @@ export class WasmRuntime {
   private buildImports(): WebAssembly.Imports {
     const envEntries = (): Uint8Array[] =>
       Object.entries(this.opts.env).map(([k, v]) => this.enc.encode(`${k}=${v}\0`));
-    const argEntries = (): Uint8Array[] =>
-      ['./this.program', ...this.opts.args].map((a) => this.enc.encode(`${a}\0`));
+    const argEntries = (): Uint8Array[] => ['./this.program', ...this.opts.args].map((a) => this.enc.encode(`${a}\0`));
 
     // 6 JSPI WebAssembly.Suspending imports
-    const fleWasmThreadSwitch = wrapSuspending((from: number, to: number, spNow: number, spNew: number): Promise<void> => {
-      this.thrSp[from] = spNow >>> 0;
-      this.thrSwitches++;
-      const nextSp = spNew >>> 0;
-      return new Promise<void>((resolve) => {
-        this.thrResume[from] = resolve;
-        const now = performance.now();
-        if (this.thrCh && this.thrPendingTo < 0 && now - this.thrLastYield >= THREAD_YIELD_MS) {
-          this.thrLastYield = now;
-          this.thrPendingTo = to;
-          this.thrPendingSp = nextSp;
-          (this.thrCh.port1 as unknown as { ref?: () => void }).ref?.();
-          this.thrCh.port2.postMessage(0);
-        } else {
-          queueMicrotask(() => this.threadHandover(to, nextSp));
-        }
-      });
-    });
+    const fleWasmThreadSwitch = wrapSuspending(
+      (from: number, to: number, spNow: number, spNew: number): Promise<void> => {
+        this.thrSp[from] = spNow >>> 0;
+        this.thrSwitches++;
+        const nextSp = spNew >>> 0;
+        return new Promise<void>((resolve) => {
+          this.thrResume[from] = resolve;
+          const now = performance.now();
+          if (this.thrCh && this.thrPendingTo < 0 && now - this.thrLastYield >= THREAD_YIELD_MS) {
+            this.thrLastYield = now;
+            this.thrPendingTo = to;
+            this.thrPendingSp = nextSp;
+            (this.thrCh.port1 as unknown as { ref?: () => void }).ref?.();
+            this.thrCh.port2.postMessage(0);
+          } else {
+            queueMicrotask(() => this.threadHandover(to, nextSp));
+          }
+        });
+      },
+    );
 
-    const fleIdleWait = wrapSuspending((nowTicks: number, nextTicks: number): Promise<number> => this.enterIdle(nowTicks, nextTicks));
+    const fleIdleWait = wrapSuspending((nowTicks: number, nextTicks: number): Promise<number> =>
+      this.enterIdle(nowTicks, nextTicks),
+    );
 
     const fleClipHostRead = wrapSuspending((): Promise<number> => {
       const id = ++this.clipCount;
@@ -695,10 +762,16 @@ export class WasmRuntime {
           if (!this.clipPending.has(id)) return;
           this.clipPending.delete(id);
           if (timer !== null) clearTimeout(timer);
-          if (typeof text !== 'string' || text.length === 0) { resolve(0); return; }
+          if (typeof text !== 'string' || text.length === 0) {
+            resolve(0);
+            return;
+          }
           const t = text.length > CLIP_MAX_UNITS ? text.slice(0, CLIP_MAX_UNITS) : text;
           const p = this.callMalloc(2 * (t.length + 1));
-          if (!p) { resolve(0); return; }
+          if (!p) {
+            resolve(0);
+            return;
+          }
           const { u8 } = this.views();
           for (let i = 0; i < t.length; i++) {
             const c = t.charCodeAt(i);
@@ -748,9 +821,16 @@ export class WasmRuntime {
       const delay = ms > 0 ? ms : 0;
       const t0 = performance.now();
       if (A) A.waits++;
-      const waitAsync = (Atomics as unknown as {
-        waitAsync?: (ia: Int32Array, idx: number, val: number, ms?: number) => { async: boolean; value: Promise<string> };
-      }).waitAsync;
+      const waitAsync = (
+        Atomics as unknown as {
+          waitAsync?: (
+            ia: Int32Array,
+            idx: number,
+            val: number,
+            ms?: number,
+          ) => { async: boolean; value: Promise<string> };
+        }
+      ).waitAsync;
       if (A?.waitIa && typeof waitAsync === 'function') {
         const r = waitAsync(A.waitIa, 0, 0, delay);
         if (r.async) await r.value;
@@ -797,14 +877,24 @@ export class WasmRuntime {
       fle_wasm_thread_exit: (to: number, spNew: number): never => {
         throw { fleThreadExit: true, to, sp: spNew >>> 0 };
       },
-      fle_wasm_os_thread_spawn: (idx: number, cstackTop: number, tlsPtr: number, pthreadPtr: number, doneFutexPtr: number): number =>
-        this.spawnOsWorker(idx >>> 0, cstackTop >>> 0, tlsPtr >>> 0, pthreadPtr >>> 0, doneFutexPtr >>> 0),
-      fle_wasm_os_wake_main: (): void => { this.opts.onOsWake?.(); },
+      fle_wasm_os_thread_spawn: (
+        idx: number,
+        cstackTop: number,
+        tlsPtr: number,
+        pthreadPtr: number,
+        doneFutexPtr: number,
+      ): number => this.spawnOsWorker(idx >>> 0, cstackTop >>> 0, tlsPtr >>> 0, pthreadPtr >>> 0, doneFutexPtr >>> 0),
+      fle_wasm_os_wake_main: (): void => {
+        this.opts.onOsWake?.();
+      },
 
       // ---- Idle, input ring, registry, locale, xmod, progress, surface ----
       fle_idle_wait: fleIdleWait,
-      fle_js_input_poll: (buf: number, max: number): number => (this.opts.inputPoll ? this.opts.inputPoll(buf >>> 0, max) : 0),
-      fle_js_input_done: (buf: number, n: number): void => { this.opts.inputDone?.(buf >>> 0, n); },
+      fle_js_input_poll: (buf: number, max: number): number =>
+        this.opts.inputPoll ? this.opts.inputPoll(buf >>> 0, max) : 0,
+      fle_js_input_done: (buf: number, n: number): void => {
+        this.opts.inputDone?.(buf >>> 0, n);
+      },
       fle_js_xmod_load: (ptr: number): number => this.opts.xmod.loadAt(ptr >>> 0),
       fle_js_xmod_sync: (): number => this.opts.xmod.syncFromShared(),
       fle_js_reg_put: (buf: number, len: number): void => {
@@ -873,8 +963,12 @@ export class WasmRuntime {
         }
         return ol | 0;
       },
-      fle_js_progress: (entries: number): void => { this.opts.onProgress?.(entries); },
-      fle_js_desk_poll: (): void => { this.opts.onDeskPoll?.(); },
+      fle_js_progress: (entries: number): void => {
+        this.opts.onProgress?.(entries);
+      },
+      fle_js_desk_poll: (): void => {
+        this.opts.onDeskPoll?.();
+      },
       fle_js_surface_event: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number): void => {
         this.opts.onSurfaceEvent?.(kind, lid >>> 0, pixels >>> 0, w >>> 0, h >>> 0, stride >>> 0);
       },
@@ -899,7 +993,9 @@ export class WasmRuntime {
         if (this.fileDlgPending) return this.writeCStringMalloc('CANCEL');
         const id = ++this.fileDlgCount;
         const pending: FileDlgPending = { id, result: 0, answered: false };
-        const done = (text: string): void => { pending.result = this.writeCStringMalloc(text); };
+        const done = (text: string): void => {
+          pending.result = this.writeCStringMalloc(text);
+        };
         this.fileDlgPending = pending;
         this.fileDlgAnswerFn = (answerId: number, rawAnswer: unknown): boolean => {
           if (this.fileDlgPending !== pending || pending.id !== answerId || pending.answered) return false;
@@ -929,6 +1025,7 @@ export class WasmRuntime {
                   !it ||
                   (it.role !== 'R' && it.role !== 'E' && it.role !== 'S' && it.role !== 'D') ||
                   typeof it.path !== 'string' ||
+                  // oxlint-disable-next-line eslint/no-control-regex -- reject NUL/tab/newline in seed TSV path
                   /[\t\r\n\u0000]/.test(it.path)
                 ) {
                   fail();
@@ -939,23 +1036,35 @@ export class WasmRuntime {
                   continue;
                 }
                 const file = it.file;
-                if (!file || file.size > FILEDLG_MAX_BYTES) { fail(); return; }
+                if (!file || file.size > FILEDLG_MAX_BYTES) {
+                  fail();
+                  return;
+                }
                 const size = file.size;
                 const ptr = size > 0 ? this.callMalloc(size) : 0;
-                if (size > 0 && ptr === 0) { fail(); return; }
+                if (size > 0 && ptr === 0) {
+                  fail();
+                  return;
+                }
                 if (ptr) blocks.push(ptr);
                 const reader = file.stream().getReader();
                 let off = 0;
                 for (;;) {
                   const { done: eof, value } = await reader.read();
                   if (eof) break;
-                  if (off + value.length > size) { fail(); return; }
+                  if (off + value.length > size) {
+                    fail();
+                    return;
+                  }
                   this.views().u8.set(value, ptr + off);
                   off += value.length;
                   read += value.length;
                   this.opts.fileDlgProgress?.(id, read, total);
                 }
-                if (off !== size) { fail(); return; }
+                if (off !== size) {
+                  fail();
+                  return;
+                }
                 lines.push(`${it.role}\t${ptr}\t${size}\t${it.path}`);
               }
               done(lines.join('\n'));
@@ -996,9 +1105,12 @@ export class WasmRuntime {
         const rdLo = Atomics.load(A.h, 0) >>> 0;
         const rd = A.rdHi + rdLo;
         const wrLo = Atomics.load(A.h, 1) >>> 0;
-        const sharedWr = (wrLo < rdLo && rdLo - wrLo > 0x80000000)
-          ? A.rdHi + 4294967296 + wrLo
-          : (wrLo > rdLo && wrLo - rdLo > 0x80000000 ? Math.max(0, A.rdHi - 4294967296 + wrLo) : A.rdHi + wrLo);
+        const sharedWr =
+          wrLo < rdLo && rdLo - wrLo > 0x80000000
+            ? A.rdHi + 4294967296 + wrLo
+            : wrLo > rdLo && wrLo - rdLo > 0x80000000
+              ? Math.max(0, A.rdHi - 4294967296 + wrLo)
+              : A.rdHi + wrLo;
         if (sharedWr > A.wr) A.wr = sharedWr;
         let at = first;
         let k0 = 0;
@@ -1054,9 +1166,12 @@ export class WasmRuntime {
         const rdLo = Atomics.load(A.h, 0) >>> 0;
         const rd = A.rdHi + rdLo;
         const wrLo = Atomics.load(A.h, 1) >>> 0;
-        const sharedWr = (wrLo < rdLo && rdLo - wrLo > 0x80000000)
-          ? A.rdHi + 4294967296 + wrLo
-          : (wrLo > rdLo && wrLo - rdLo > 0x80000000 ? Math.max(0, A.rdHi - 4294967296 + wrLo) : A.rdHi + wrLo);
+        const sharedWr =
+          wrLo < rdLo && rdLo - wrLo > 0x80000000
+            ? A.rdHi + 4294967296 + wrLo
+            : wrLo > rdLo && wrLo - rdLo > 0x80000000
+              ? Math.max(0, A.rdHi - 4294967296 + wrLo)
+              : A.rdHi + wrLo;
         if (sharedWr > A.wr) A.wr = sharedWr;
         let at = first;
         let k0 = 0;
@@ -1185,7 +1300,8 @@ export class WasmRuntime {
       fle_js_unlock: (first: number, n: number): void => {
         const A = this.audState;
         if (!A) return;
-        if (A.unlocks.length < 4000) A.unlocks.push({ first, n: n >>> 0, t: performance.timeOrigin + performance.now() });
+        if (A.unlocks.length < 4000)
+          A.unlocks.push({ first, n: n >>> 0, t: performance.timeOrigin + performance.now() });
       },
       fle_js_pulse: (
         real: number,
@@ -1248,10 +1364,16 @@ export class WasmRuntime {
 
       // ---- Minimal libc / Emscripten runtime shims ----
       exit: (code: number): never => this.triggerExit(code),
-      _abort_js: (): never => { throw new Error('wasm abort'); },
-      abort: (): never => { throw new Error('wasm abort'); },
+      _abort_js: (): never => {
+        throw new Error('wasm abort');
+      },
+      abort: (): never => {
+        throw new Error('wasm abort');
+      },
       __assert_fail: (cond: number, file: number, line: number, func: number): never => {
-        throw new Error(`Assertion failed: ${this.readCStr(cond)}, at: ${this.readCStr(file)}:${line} (${this.readCStr(func)})`);
+        throw new Error(
+          `Assertion failed: ${this.readCStr(cond)}, at: ${this.readCStr(file)}:${line} (${this.readCStr(func)})`,
+        );
       },
       emscripten_get_now: (): number => performance.now(),
       emscripten_date_now: (): number => Date.now(),
@@ -1265,7 +1387,10 @@ export class WasmRuntime {
         const oldBytes = mem.buffer.byteLength;
         if (want <= oldBytes) return 1;
         const growStep = Math.min(oldBytes, 128 * 1024 * 1024);
-        const target = Math.min(maxBytes, Math.ceil(Math.max(want, oldBytes + growStep) / WASM_PAGE_BYTES) * WASM_PAGE_BYTES);
+        const target = Math.min(
+          maxBytes,
+          Math.ceil(Math.max(want, oldBytes + growStep) / WASM_PAGE_BYTES) * WASM_PAGE_BYTES,
+        );
         const deltaPages = Math.ceil((target - oldBytes) / WASM_PAGE_BYTES);
         try {
           mem.grow(deltaPages);
@@ -1274,27 +1399,45 @@ export class WasmRuntime {
           return 0;
         }
       },
-      emscripten_notify_memory_growth: (_idx: number): void => { /* views refresh lazily in views() */ },
-      _emscripten_throw_longjmp: (): never => { throw new Error('wasm longjmp: unexpected JS unwind'); },
+      emscripten_notify_memory_growth: (_idx: number): void => {
+        /* views refresh lazily in views() */
+      },
+      _emscripten_throw_longjmp: (): never => {
+        throw new Error('wasm longjmp: unexpected JS unwind');
+      },
       emscripten_exit_with_live_runtime: (): never => this.triggerExit(0),
-      emscripten_num_logical_cores: (): number => (typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4),
-      emscripten_check_blocking_allowed: (): void => { /* dedicated Worker allows Atomics.wait */ },
+      emscripten_num_logical_cores: (): number =>
+        typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4,
+      emscripten_check_blocking_allowed: (): void => {
+        /* dedicated Worker allows Atomics.wait */
+      },
       _emscripten_init_main_thread_js: (tb: number): void => {
         const ex = this.exports();
-        const initThread = ex._emscripten_thread_init as ((tb: number, isMain: number, isRt: number, canBlock: number, stackSize: number, prof: number) => void) | undefined;
+        const initThread = ex._emscripten_thread_init as
+          | ((tb: number, isMain: number, isRt: number, canBlock: number, stackSize: number, prof: number) => void)
+          | undefined;
         if (typeof initThread === 'function') initThread(tb >>> 0, 0, 1, 1, DEFAULT_STACK_SIZE, 0);
         const initTls = ex._emscripten_tls_init as (() => void) | undefined;
         if (typeof initTls === 'function') initTls();
         this.tlsInitialized = true;
       },
-      _emscripten_thread_set_strongref: (_thread: number, _isStrong: number): void => { /* no-op */ },
-      _emscripten_thread_mailbox_await: (_pthreadPtr: number): void => { /* no-op */ },
+      _emscripten_thread_set_strongref: (_thread: number, _isStrong: number): void => {
+        /* no-op */
+      },
+      _emscripten_thread_mailbox_await: (_pthreadPtr: number): void => {
+        /* no-op */
+      },
       _emscripten_receive_on_main_thread_js: (): number => 0,
-      _emscripten_notify_mailbox_postmessage: (_target: number, _curr: number): void => { /* no-op */ },
+      _emscripten_notify_mailbox_postmessage: (_target: number, _curr: number): void => {
+        /* no-op */
+      },
       __pthread_create_js: (): number => ENOSYS,
-      _emscripten_thread_cleanup: (_thread: number): void => { /* no-op */ },
+      _emscripten_thread_cleanup: (_thread: number): void => {
+        /* no-op */
+      },
       __syscall_fcntl64: (): number => 0,
-      __syscall_ioctl: (fd: number, op: number): number => ((fd === 1 || fd === 2) && (op >>> 0) === TIOCGWINSZ ? 0 : -ENOTTY),
+      __syscall_ioctl: (fd: number, op: number): number =>
+        (fd === 1 || fd === 2) && op >>> 0 === TIOCGWINSZ ? 0 : -ENOTTY,
       __syscall_fstat64: (fd: number, buf: number): number => {
         if (fd < 0 || fd > 2) return -EBADF;
         const { dv } = this.views();
@@ -1310,9 +1453,10 @@ export class WasmRuntime {
     const wasi: Record<string, unknown> = {
       proc_exit: (code: number): never => this.triggerExit(code),
       clock_time_get: (id: number, _precision: bigint, ptime: number): number => {
-        const ns = id === 0
-          ? BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6))
-          : BigInt(Math.round(performance.now() * 1e6));
+        const ns =
+          id === 0
+            ? BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6))
+            : BigInt(Math.round(performance.now() * 1e6));
         this.views().dv.setBigUint64(ptime >>> 0, ns, true);
         return 0;
       },

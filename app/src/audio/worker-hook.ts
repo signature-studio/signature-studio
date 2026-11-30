@@ -3,8 +3,22 @@
 // The same listener posts, every `reportMs`, the engine's own audio counters (fleAudioWorkerState / fleAudioPace of that EM_JS) with the Unlock times since the last post. It does not touch the engine's idle
 // protocol: it only reads, from timer turns of the Worker's event loop. Imported by worker.ts for its side effect (one line).
 interface WorkerScope {
-  fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; inSab?: SharedArrayBuffer; inCap?: number; inDataOffset?: number };
-  fleAudioWorkerState?: () => { unlocks: { first: number; n: number; t: number }[]; waits: number; publishes: number; skipped: number; gapFrames: number; maxWaitDrift: number };
+  fleAudioSab?: {
+    sab: SharedArrayBuffer;
+    cap: number;
+    dataOffset: number;
+    inSab?: SharedArrayBuffer;
+    inCap?: number;
+    inDataOffset?: number;
+  };
+  fleAudioWorkerState?: () => {
+    unlocks: { first: number; n: number; t: number }[];
+    waits: number;
+    publishes: number;
+    skipped: number;
+    gapFrames: number;
+    maxWaitDrift: number;
+  };
   fleAudioPace?: () => Record<string, number>;
   fleAudioRewrite?: () => Record<string, number>;
   postMessage(m: unknown): void;
@@ -28,7 +42,11 @@ let timer: ReturnType<typeof setInterval> | null = null;
 export function onAudioMessage(m: unknown, s: WorkerScope = scope): boolean {
   const a = m as Partial<AudioInitMessage> | null;
   if (!a || a.cmd !== 'audio-init' || !(a.sab instanceof SharedArrayBuffer)) return false;
-  const cfg: NonNullable<WorkerScope['fleAudioSab']> = { sab: a.sab, cap: a.cap as number, dataOffset: a.dataOffset as number };
+  const cfg: NonNullable<WorkerScope['fleAudioSab']> = {
+    sab: a.sab,
+    cap: a.cap as number,
+    dataOffset: a.dataOffset as number,
+  };
   if (a.inSab instanceof SharedArrayBuffer && typeof a.inCap === 'number' && typeof a.inDataOffset === 'number') {
     cfg.inSab = a.inSab;
     cfg.inCap = a.inCap;
@@ -41,7 +59,10 @@ export function onAudioMessage(m: unknown, s: WorkerScope = scope): boolean {
 
 /** decision 0222 (optional): the engine returned (FL's main form was closed): its exports must not be called any more (the runtime aborts a call after exit), so the report ends with it */
 export function stopAudioReport(): void {
-  if (timer !== null) { clearInterval(timer); timer = null; }
+  if (timer !== null) {
+    clearInterval(timer);
+    timer = null;
+  }
 }
 
 function report(s: WorkerScope): void {
@@ -49,7 +70,20 @@ function report(s: WorkerScope): void {
   if (!st) return;
   // Drain in place so fle_audio_transport's 4,000-entry cap never freezes unlock telemetry after ~6 minutes.
   const fresh = st.unlocks.splice(0);
-  s.postMessage({ type: 'aud2-worker', at: performance.timeOrigin + performance.now(), unlocks: fresh, waits: st.waits, publishes: st.publishes, skipped: st.skipped, gapFrames: st.gapFrames, maxWaitDrift: st.maxWaitDrift, rewrite: s.fleAudioRewrite?.() ?? null, pace: s.fleAudioPace?.() ?? null });
+  s.postMessage({
+    type: 'aud2-worker',
+    at: performance.timeOrigin + performance.now(),
+    unlocks: fresh,
+    waits: st.waits,
+    publishes: st.publishes,
+    skipped: st.skipped,
+    gapFrames: st.gapFrames,
+    maxWaitDrift: st.maxWaitDrift,
+    rewrite: s.fleAudioRewrite?.() ?? null,
+    pace: s.fleAudioPace?.() ?? null,
+  });
 }
 
-scope.addEventListener?.('message', (ev: MessageEvent) => { onAudioMessage(ev.data); });
+scope.addEventListener?.('message', (ev: MessageEvent) => {
+  onAudioMessage(ev.data);
+});

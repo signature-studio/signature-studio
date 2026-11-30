@@ -3,7 +3,8 @@
 import type { Progress } from '../bundle/loader.ts';
 import { transferSpeed } from './phases.ts';
 
-export const formatSize = (n: number): string => (n >= 1048576 ? `${(n / 1048576).toFixed(n >= 10 * 1048576 ? 0 : 1)} MiB` : `${(n / 1024).toFixed(1)} KiB`);
+export const formatSize = (n: number): string =>
+  n >= 1048576 ? `${(n / 1048576).toFixed(n >= 10 * 1048576 ? 0 : 1)} MiB` : `${(n / 1024).toFixed(1)} KiB`;
 
 /** the share of an asset that has arrived, 0 to 1 (a finished asset is 1; an asset of no known size is 0 until it is finished) */
 export function fractionOf(p: Pick<Progress, 'loaded' | 'total' | 'done'>): number {
@@ -13,7 +14,10 @@ export function fractionOf(p: Pick<Progress, 'loaded' | 'total' | 'done'>): numb
 }
 
 export class ProgressView {
-  private readonly rows = new Map<string, { bar: HTMLProgressElement; text: HTMLSpanElement; first: { loaded: number; at: number } | undefined }>();
+  private readonly rows = new Map<
+    string,
+    { bar: HTMLProgressElement; text: HTMLSpanElement; first: { loaded: number; at: number } | undefined }
+  >();
   private readonly list: HTMLElement;
   constructor(list: HTMLElement, labels: readonly string[] = []) {
     this.list = list;
@@ -21,10 +25,16 @@ export class ProgressView {
   }
 
   // a row the page already has (the start-up's four are in index.html, so they are there before the script runs) is used; else a row is made
-  private row(label: string): { bar: HTMLProgressElement; text: HTMLSpanElement; first: { loaded: number; at: number } | undefined } {
+  private row(label: string): {
+    bar: HTMLProgressElement;
+    text: HTMLSpanElement;
+    first: { loaded: number; at: number } | undefined;
+  } {
     let r = this.rows.get(label);
     if (r) return r;
-    let li = Array.from(this.list.children).find((c) => (c as HTMLElement).dataset.label === label) as HTMLElement | undefined;
+    let li = Array.from(this.list.children).find((c) => (c as HTMLElement).dataset.label === label) as
+      | HTMLElement
+      | undefined;
     if (!li) {
       li = document.createElement('li');
       li.dataset.label = label;

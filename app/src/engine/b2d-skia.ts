@@ -3,7 +3,7 @@
 // Maintains synchronous pixel coherency with guest x86-64 memory over only the cropped draw bbox [bx0..bx1, by0..by1].
 
 export const B2D_CMD_MAGIC = 0x43443242; // 'B2DC'
-export const B2D_CMD_SIZE = 0x138;       // 312 bytes
+export const B2D_CMD_SIZE = 0x138; // 312 bytes
 
 export const B2D_CMD_FLAG_STROKE = 1 << 0;
 export const B2D_CMD_FLAG_CLIPPED = 1 << 1;
@@ -122,45 +122,55 @@ function defaultSurfaceFactory(width: number, height: number): B2dSurface {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('b2d-skia: OffscreenCanvas 2D context unavailable');
   return {
-    get width(): number { return canvas.width; },
-    set width(v: number) { canvas.width = v; },
-    get height(): number { return canvas.height; },
-    set height(v: number) { canvas.height = v; },
-    getContext(): B2dCanvas2D { return ctx as unknown as B2dCanvas2D; },
+    get width(): number {
+      return canvas.width;
+    },
+    set width(v: number) {
+      canvas.width = v;
+    },
+    get height(): number {
+      return canvas.height;
+    },
+    set height(v: number) {
+      canvas.height = v;
+    },
+    getContext(): B2dCanvas2D {
+      return ctx as unknown as B2dCanvas2D;
+    },
   };
 }
 
 /** Exact mapping of Blend2D BLCompOp (0..28) -> HTML5 Canvas 2D globalCompositeOperation. */
 export const BL_COMP_OP_TO_CANVAS: readonly GlobalCompositeOperation[] = [
-  'source-over',      // 0  BL_COMP_OP_SRC_OVER
-  'copy',             // 1  BL_COMP_OP_SRC_COPY (handled specially for bounded geometry)
-  'source-in',        // 2  BL_COMP_OP_SRC_IN
-  'source-out',       // 3  BL_COMP_OP_SRC_OUT
-  'source-atop',      // 4  BL_COMP_OP_SRC_ATOP
+  'source-over', // 0  BL_COMP_OP_SRC_OVER
+  'copy', // 1  BL_COMP_OP_SRC_COPY (handled specially for bounded geometry)
+  'source-in', // 2  BL_COMP_OP_SRC_IN
+  'source-out', // 3  BL_COMP_OP_SRC_OUT
+  'source-atop', // 4  BL_COMP_OP_SRC_ATOP
   'destination-over', // 5  BL_COMP_OP_DST_OVER
-  'source-over',      // 6  BL_COMP_OP_DST_COPY (no-op, filtered before draw)
-  'destination-in',   // 7  BL_COMP_OP_DST_IN
-  'destination-out',  // 8  BL_COMP_OP_DST_OUT
+  'source-over', // 6  BL_COMP_OP_DST_COPY (no-op, filtered before draw)
+  'destination-in', // 7  BL_COMP_OP_DST_IN
+  'destination-out', // 8  BL_COMP_OP_DST_OUT
   'destination-atop', // 9  BL_COMP_OP_DST_ATOP
-  'xor',              // 10 BL_COMP_OP_XOR
-  'destination-out',  // 11 BL_COMP_OP_CLEAR (handled specially as bounded erase)
-  'lighter',          // 12 BL_COMP_OP_PLUS
-  'difference',       // 13 BL_COMP_OP_MINUS
-  'multiply',         // 14 BL_COMP_OP_MODULATE
-  'multiply',         // 15 BL_COMP_OP_MULTIPLY
-  'screen',           // 16 BL_COMP_OP_SCREEN
-  'overlay',          // 17 BL_COMP_OP_OVERLAY
-  'darken',           // 18 BL_COMP_OP_DARKEN
-  'lighten',          // 19 BL_COMP_OP_LIGHTEN
-  'color-dodge',      // 20 BL_COMP_OP_COLOR_DODGE
-  'color-burn',       // 21 BL_COMP_OP_COLOR_BURN
-  'color-burn',       // 22 BL_COMP_OP_LINEAR_BURN
-  'hard-light',       // 23 BL_COMP_OP_LINEAR_LIGHT
-  'hard-light',       // 24 BL_COMP_OP_PIN_LIGHT
-  'hard-light',       // 25 BL_COMP_OP_HARD_LIGHT
-  'soft-light',       // 26 BL_COMP_OP_SOFT_LIGHT
-  'difference',       // 27 BL_COMP_OP_DIFFERENCE
-  'exclusion',        // 28 BL_COMP_OP_EXCLUSION
+  'xor', // 10 BL_COMP_OP_XOR
+  'destination-out', // 11 BL_COMP_OP_CLEAR (handled specially as bounded erase)
+  'lighter', // 12 BL_COMP_OP_PLUS
+  'difference', // 13 BL_COMP_OP_MINUS
+  'multiply', // 14 BL_COMP_OP_MODULATE
+  'multiply', // 15 BL_COMP_OP_MULTIPLY
+  'screen', // 16 BL_COMP_OP_SCREEN
+  'overlay', // 17 BL_COMP_OP_OVERLAY
+  'darken', // 18 BL_COMP_OP_DARKEN
+  'lighten', // 19 BL_COMP_OP_LIGHTEN
+  'color-dodge', // 20 BL_COMP_OP_COLOR_DODGE
+  'color-burn', // 21 BL_COMP_OP_COLOR_BURN
+  'color-burn', // 22 BL_COMP_OP_LINEAR_BURN
+  'hard-light', // 23 BL_COMP_OP_LINEAR_LIGHT
+  'hard-light', // 24 BL_COMP_OP_PIN_LIGHT
+  'hard-light', // 25 BL_COMP_OP_HARD_LIGHT
+  'soft-light', // 26 BL_COMP_OP_SOFT_LIGHT
+  'difference', // 27 BL_COMP_OP_DIFFERENCE
+  'exclusion', // 28 BL_COMP_OP_EXCLUSION
 ];
 
 function mapLineCap(cap: number): CanvasLineCap {
@@ -303,7 +313,16 @@ function makeTransformedTarget(inner: B2dPathTarget, rel: Mat6): B2dPathTarget {
     arc(x: number, y: number, r: number, start: number, end: number, ccw?: boolean): void {
       this.ellipse(x, y, r, r, 0, start, end, ccw);
     },
-    ellipse(cx: number, cy: number, rx: number, ry: number, rot: number, start: number, end: number, ccw?: boolean): void {
+    ellipse(
+      cx: number,
+      cy: number,
+      rx: number,
+      ry: number,
+      rot: number,
+      start: number,
+      end: number,
+      ccw?: boolean,
+    ): void {
       // Sample elliptic arc into cubic Beziers so arbitrary affine `rel` maps cleanly.
       let sweep = end - start;
       if (ccw) {
@@ -339,14 +358,7 @@ function makeTransformedTarget(inner: B2dPathTarget, rel: Mat6): B2dPathTarget {
         const [d0x, d0y] = evalDer(a0);
         const [p1x, p1y] = evalPt(a1);
         const [d1x, d1y] = evalDer(a1);
-        inner.bezierCurveTo(
-          p0x + alpha * d0x,
-          p0y + alpha * d0y,
-          p1x - alpha * d1x,
-          p1y - alpha * d1y,
-          p1x,
-          p1y,
-        );
+        inner.bezierCurveTo(p0x + alpha * d0x, p0y + alpha * d0y, p1x - alpha * d1x, p1y - alpha * d1y, p1x, p1y);
         a0 = a1;
         p0x = p1x;
         p0y = p1y;
@@ -371,7 +383,15 @@ function makeTransformedTarget(inner: B2dPathTarget, rel: Mat6): B2dPathTarget {
   };
 }
 
-function emitRoundRect(target: B2dPathTarget, x: number, y: number, w: number, h: number, rxRaw: number, ryRaw: number): void {
+function emitRoundRect(
+  target: B2dPathTarget,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rxRaw: number,
+  ryRaw: number,
+): void {
   if (w <= 0 || h <= 0) return;
   const rx = Math.max(0, Math.min(Math.abs(rxRaw), w * 0.5));
   const ry = Math.max(0, Math.min(Math.abs(ryRaw), h * 0.5));

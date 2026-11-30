@@ -64,7 +64,8 @@ class RangeDecoder {
   }
 
   reverseTree(probs, base, n) {
-    let m = 1, sym = 0;
+    let m = 1,
+      sym = 0;
     for (let i = 0; i < n; i++) {
       const b = this.bit(probs, base + m);
       m = (m << 1) | b;
@@ -107,10 +108,18 @@ export function lzmaDecode(props, src, limit = Infinity) {
   const rc = new RangeDecoder(src);
   const lit = probs(0x300 << (lc + lp));
   const M = { slot: probs(256), pos: probs(115), align: probs(16) };
-  const isMatch = probs(192), isRep = probs(12), isRepG0 = probs(12), isRepG1 = probs(12), isRepG2 = probs(12), isRep0Long = probs(192);
-  const lenC = lenCoder(), repLenC = lenCoder();
-  const pbMask = (1 << pb) - 1, lpMask = (1 << lp) - 1;
-  let out = Buffer.alloc(1 << 16), n = 0;
+  const isMatch = probs(192),
+    isRep = probs(12),
+    isRepG0 = probs(12),
+    isRepG1 = probs(12),
+    isRepG2 = probs(12),
+    isRep0Long = probs(192);
+  const lenC = lenCoder(),
+    repLenC = lenCoder();
+  const pbMask = (1 << pb) - 1,
+    lpMask = (1 << lp) - 1;
+  let out = Buffer.alloc(1 << 16),
+    n = 0;
   const put = (b) => {
     if (n === out.length) {
       const g = Buffer.alloc(out.length * 2);
@@ -119,7 +128,11 @@ export function lzmaDecode(props, src, limit = Infinity) {
     }
     out[n++] = b;
   };
-  let state = 0, rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
+  let state = 0,
+    rep0 = 0,
+    rep1 = 0,
+    rep2 = 0,
+    rep3 = 0;
   while (n < limit) {
     const posState = n & pbMask;
     if (rc.bit(isMatch, (state << 4) + posState) === 0) {

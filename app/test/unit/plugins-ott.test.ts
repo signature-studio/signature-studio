@@ -17,11 +17,18 @@ const PERIOD = (4096 / 44100) * 1000;
 
 async function config(extra: Partial<PluginConfig> = {}): Promise<PluginConfig> {
   const module = await WebAssembly.compile(fs.readFileSync(path.join(dir, 'vst-ext.wasm')));
-  const files = { '/ott.vst3': new Uint8Array(fs.readFileSync(path.join(dir, 'ott.vst3'))), '/seed.tsv': new Uint8Array(fs.readFileSync(path.join(dir, 'seed.tsv'))) };
+  const files = {
+    '/ott.vst3': new Uint8Array(fs.readFileSync(path.join(dir, 'ott.vst3'))),
+    '/seed.tsv': new Uint8Array(fs.readFileSync(path.join(dir, 'seed.tsv'))),
+  };
   return { module, files, pluginPath: '/ott.vst3', maxBlocks: 4096, ...extra };
 }
 
-async function runScenario(cfg: PluginConfig, opts: { scale?: number; silence?: boolean }, blocks = 40): Promise<string | undefined> {
+async function runScenario(
+  cfg: PluginConfig,
+  opts: { scale?: number; silence?: boolean },
+  blocks = 40,
+): Promise<string | undefined> {
   const p = await PluginInstance.start(nodePluginWorker, cfg);
   const sig = new OttTestSignal(opts);
   const l = new Float32Array(4096);
@@ -59,7 +66,12 @@ describe.skipIf(!have)('four instances at once', () => {
     const cfg = await config();
     const ps = await Promise.all([0, 1, 2, 3].map(() => PluginInstance.start(nodePluginWorker, cfg)));
     const sigs = ps.map(() => new OttTestSignal());
-    const res = drive(ps, { blocks: 40, periodMs: 0, topology: 'fanout', signal: (k, n, l, r) => sigs[k]!.next(n, l, r) });
+    const res = drive(ps, {
+      blocks: 40,
+      periodMs: 0,
+      topology: 'fanout',
+      signal: (k, n, l, r) => sigs[k]!.next(n, l, r),
+    });
     expect(res.latencyMs.length).toBe(40);
     const out = await Promise.all(ps.map((p) => p.stop()));
     expect(out.map((o) => o.result['out_hash'])).toEqual(Array(4).fill('8104f50e938ccf36'));
@@ -70,10 +82,17 @@ describe.skipIf(!have)('four instances at once', () => {
     const ps = await Promise.all([0, 1, 2, 3].map(() => PluginInstance.start(nodePluginWorker, cfg)));
     const sigs = ps.map(() => new OttTestSignal());
     const blocks = 120;
-    const res = drive(ps, { blocks, periodMs: PERIOD, topology: 'fanout', signal: (k, n, l, r) => sigs[k]!.next(n, l, r) });
+    const res = drive(ps, {
+      blocks,
+      periodMs: PERIOD,
+      topology: 'fanout',
+      signal: (k, n, l, r) => sigs[k]!.next(n, l, r),
+    });
     await Promise.all(ps.map((p) => p.stop()));
     const sorted = [...res.latencyMs].sort((a, b) => a - b);
-    console.log(`paced x4: p50 ${sorted[blocks >> 1]!.toFixed(2)} ms, p99 ${sorted[Math.floor(blocks * 0.99)]!.toFixed(2)} ms, max ${sorted[blocks - 1]!.toFixed(2)} ms, late blocks ${res.late.length}`);
+    console.log(
+      `paced x4: p50 ${sorted[blocks >> 1]!.toFixed(2)} ms, p99 ${sorted[Math.floor(blocks * 0.99)]!.toFixed(2)} ms, max ${sorted[blocks - 1]!.toFixed(2)} ms, late blocks ${res.late.length}`,
+    );
     if (process.env['MT1_RT_STRICT'] !== '0') expect(res.late).toEqual([]);
   }, 60000);
 });
@@ -82,7 +101,12 @@ describe.skipIf(!have)('pre-roll', () => {
   it('moves the first-block cost out of the first real block, and what it does to the output is measured, not assumed', async () => {
     const first: Record<string, number> = {};
     const hashes: Record<string, string | undefined> = {};
-    for (const [name, extra] of [['none', {}], ['preroll8-keep', { preroll: 8, prerollReset: 0 }], ['preroll8-resetProc', { preroll: 8, prerollReset: 1 }], ['preroll8-resetActive', { preroll: 8, prerollReset: 2 }]] as const) {
+    for (const [name, extra] of [
+      ['none', {}],
+      ['preroll8-keep', { preroll: 8, prerollReset: 0 }],
+      ['preroll8-resetProc', { preroll: 8, prerollReset: 1 }],
+      ['preroll8-resetActive', { preroll: 8, prerollReset: 2 }],
+    ] as const) {
       const p = await PluginInstance.start(nodePluginWorker, await config(extra));
       const sig = new OttTestSignal();
       const l = new Float32Array(4096);

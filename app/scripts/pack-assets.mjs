@@ -27,15 +27,36 @@ import { isMainThread, parentPort, threadId, Worker } from 'node:worker_threads'
 import zlib from 'node:zlib';
 
 const INCOMPRESSIBLE_EXTS = new Set([
-  'ogg', 'flac', 'wv', 'mp3', 'mp4', 'm4a', 'aac', 'opus',
-  'png', 'jpg', 'jpeg', 'webp', 'avif', 'gif',
-  'zip', 'gz', 'zst', 'br', '7z', 'xz',
+  'ogg',
+  'flac',
+  'wv',
+  'mp3',
+  'mp4',
+  'm4a',
+  'aac',
+  'opus',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'avif',
+  'gif',
+  'zip',
+  'gz',
+  'zst',
+  'br',
+  '7z',
+  'xz',
 ]);
 
-const sha256File = (f) => new Promise((res, rej) => {
-  const h = crypto.createHash('sha256');
-  fs.createReadStream(f).on('data', (d) => h.update(d)).on('end', () => res(h.digest('hex'))).on('error', rej);
-});
+const sha256File = (f) =>
+  new Promise((res, rej) => {
+    const h = crypto.createHash('sha256');
+    fs.createReadStream(f)
+      .on('data', (d) => h.update(d))
+      .on('end', () => res(h.digest('hex')))
+      .on('error', rej);
+  });
 
 async function compressFile(src, dst, quality, size) {
   const t = zlib.createBrotliCompress({
@@ -77,20 +98,33 @@ async function runEmitTask(task) {
         fs.copyFileSync(brFile, cachePart);
         fs.renameSync(cachePart, cacheFile);
       } catch {
-        try { fs.rmSync(cachePart, { force: true }); } catch { /* ignore */ }
+        try {
+          fs.rmSync(cachePart, { force: true });
+        } catch {
+          /* ignore */
+        }
       }
     }
   }
   const brSha = await sha256File(brFile);
   const relBrPath = path.relative(outDir, brFile).split(path.sep).join('/');
   // Issue #1373: a # in a name would end the URL's path at the fragment, so the URL writes # % ? as escapes (the file keeps its name)
-  const ref = { url: urlBase + fname.replace(/[%#?]/g, (c) => encodeURIComponent(c)), size, sha256: sha, compression: 'br', encodedSize: encSize };
+  const ref = {
+    url: urlBase + fname.replace(/[%#?]/g, (c) => encodeURIComponent(c)),
+    size,
+    sha256: sha,
+    compression: 'br',
+    encodedSize: encSize,
+  };
   return { idx, ref, relBrPath, brSha, cached };
 }
 
 if (!isMainThread) {
   parentPort.on('message', async (task) => {
-    if (task === null) { parentPort.close(); return; }
+    if (task === null) {
+      parentPort.close();
+      return;
+    }
     try {
       parentPort.postMessage({ ok: true, result: await runEmitTask(task) });
     } catch (e) {
@@ -104,11 +138,17 @@ if (!isMainThread) {
       const t = argv[i];
       if (!t.startsWith('--')) throw new Error(`unexpected argument ${t}`);
       const k = t.slice(2);
-      if (k === 'help') { a.flags.add(k); continue; }
+      if (k === 'help') {
+        a.flags.add(k);
+        continue;
+      }
       const v = argv[++i];
       if (v === undefined) throw new Error(`--${k} needs a value`);
-      if (k === 'env') { const j = v.indexOf('='); if (j < 1) throw new Error('--env K=V'); a.env[v.slice(0, j)] = v.slice(j + 1); }
-      else if (k === 'stop-note' || k === 'lazy-dll' || k === 'lazy-file') (a[k] ??= []).push(v);
+      if (k === 'env') {
+        const j = v.indexOf('=');
+        if (j < 1) throw new Error('--env K=V');
+        a.env[v.slice(0, j)] = v.slice(j + 1);
+      } else if (k === 'stop-note' || k === 'lazy-dll' || k === 'lazy-file') (a[k] ??= []).push(v);
       else a[k] = v;
     }
     return a;
@@ -118,14 +158,20 @@ if (!isMainThread) {
     for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((x, y) => (x.name < y.name ? -1 : 1))) {
       const full = path.join(dir, e.name);
       if (e.isDirectory()) walk(full, base, out);
-      else if (e.isFile()) out.push({ path: path.relative(base, full).split(path.sep).join('/'), data: new Uint8Array(fs.readFileSync(full)) });
+      else if (e.isFile())
+        out.push({
+          path: path.relative(base, full).split(path.sep).join('/'),
+          data: new Uint8Array(fs.readFileSync(full)),
+        });
     }
     return out;
   }
 
   function parseKv(text) {
     const o = {};
-    for (const part of String(text ?? '').split(',').filter(Boolean)) {
+    for (const part of String(text ?? '')
+      .split(',')
+      .filter(Boolean)) {
       const j = part.indexOf('=');
       if (j < 1) throw new Error(`bad key=value list: ${text}`);
       o[part.slice(0, j)] = part.slice(j + 1);
@@ -157,7 +203,13 @@ if (!isMainThread) {
       let active = nWorkers;
       const workers = [];
       const stopAll = () => {
-        for (const w of workers) { try { w.terminate(); } catch { /* ignore */ } }
+        for (const w of workers) {
+          try {
+            w.terminate();
+          } catch {
+            /* ignore */
+          }
+        }
       };
       const feed = (w) => {
         if (failed) return;
@@ -212,7 +264,15 @@ if (!isMainThread) {
 
     const args = parseArgs(process.argv.slice(2));
     if (args.flags.has('help') || !args.out) {
-      console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1).filter((l, i, all) => all.slice(0, i + 1).every((x) => x.startsWith('//'))).map((l) => l.slice(3)).join('\n'));
+      console.log(
+        fs
+          .readFileSync(fileURLToPath(import.meta.url), 'utf8')
+          .split('\n')
+          .slice(1)
+          .filter((l, i, all) => all.slice(0, i + 1).every((x) => x.startsWith('//')))
+          .map((l) => l.slice(3))
+          .join('\n'),
+      );
       process.exit(args.flags.has('help') ? 0 : 2);
     }
     const out = path.resolve(args.out);
@@ -222,10 +282,14 @@ if (!isMainThread) {
     const quality = Number(args['brotli-quality'] ?? 5);
     const lazyQualityOpt = args['lazy-quality'] !== undefined ? Number(args['lazy-quality']) : undefined;
     const cacheArg = args['cache-dir'];
-    const cacheDir = (cacheArg === 'off' || cacheArg === 'none') ? null : path.resolve(cacheArg ?? path.join(path.dirname(out), '.br-cache'));
+    const cacheDir =
+      cacheArg === 'off' || cacheArg === 'none'
+        ? null
+        : path.resolve(cacheArg ?? path.join(path.dirname(out), '.br-cache'));
     const jobs = Math.max(1, Number(args.jobs ?? os.availableParallelism()));
 
-    for (const k of ['name', 'version', 'engine-wasm', 'seed-pack', 'dll-dir', 'host-files', 'args']) if (!args[k]) throw new Error(`--${k} is required`);
+    for (const k of ['name', 'version', 'engine-wasm', 'seed-pack', 'dll-dir', 'host-files', 'args'])
+      if (!args[k]) throw new Error(`--${k} is required`);
     const { name, version, description } = args;
     const wasmSrc = path.resolve(args['engine-wasm']);
     const glueSrc = args.glue ? path.resolve(args.glue) : null;
@@ -233,7 +297,10 @@ if (!isMainThread) {
     const dllDir = path.resolve(args['dll-dir']);
 
     // decision 0223 (desk2): the page shows the engine through the runtime's desktop compositor and has no other way, so a wasm without it is not a bundle
-    if (!wasmHasDesk(wasmSrc)) throw new Error('this engine wasm does not export the desktop compositor (fle_desk_compose, fle_desk_resync): build the runtime with fle_desk.c');
+    if (!wasmHasDesk(wasmSrc))
+      throw new Error(
+        'this engine wasm does not export the desktop compositor (fle_desk_compose, fle_desk_resync): build the runtime with fle_desk.c',
+      );
     // a seed pack in the FLSEEDP1 format (app/scripts/pack-seed.mjs, decision 0134): named in the manifest as it is
     const magic = fs.readFileSync(seedFile).subarray(0, 8).toString('latin1');
     if (magic !== 'FLSEEDP1') throw new Error(`${seedFile} is not an FLSEEDP1 pack (magic ${JSON.stringify(magic)})`);
@@ -249,14 +316,16 @@ if (!isMainThread) {
     const dllAll = walk(dllDir);
     // Issue #1314: the --lazy-dll files are not in the DLL pack (they are downloaded after the engine has started)
     const lazyNames = args['lazy-dll'] ?? [];
-    for (const n of lazyNames) if (!dllAll.some((f) => f.path === n)) throw new Error(`--lazy-dll ${n}: no such file in --dll-dir ${dllDir}`);
+    for (const n of lazyNames)
+      if (!dllAll.some((f) => f.path === n)) throw new Error(`--lazy-dll ${n}: no such file in --dll-dir ${dllDir}`);
     const dllFiles = dllAll.filter((f) => !lazyNames.includes(f.path));
 
     const lazyFileSpecs = [];
     for (const t of args['lazy-file'] ?? []) {
       const j = t.indexOf('=');
       if (j < 1 || j === t.length - 1) throw new Error('--lazy-file SRC=PATH');
-      const src = path.resolve(t.slice(0, j)), p = t.slice(j + 1);
+      const src = path.resolve(t.slice(0, j)),
+        p = t.slice(j + 1);
       if (!fs.existsSync(src)) throw new Error(`--lazy-file ${t.slice(0, j)}: no such file`);
       lazyFileSpecs.push({ src, p });
     }
@@ -282,11 +351,19 @@ if (!isMainThread) {
     const lazyMeta = [];
     for (const n of lazyNames) {
       const ext = path.extname(n);
-      lazyMeta.push({ name: n, path: n, idx: queueEmit(path.join(dllDir, n), path.basename(n, ext), ext.slice(1) || 'bin', true) });
+      lazyMeta.push({
+        name: n,
+        path: n,
+        idx: queueEmit(path.join(dllDir, n), path.basename(n, ext), ext.slice(1) || 'bin', true),
+      });
     }
     for (const { src, p } of lazyFileSpecs) {
       const ext = path.extname(p);
-      lazyMeta.push({ name: path.basename(p), path: p, idx: queueEmit(src, path.basename(p, ext), ext.slice(1) || 'bin', true) });
+      lazyMeta.push({
+        name: path.basename(p),
+        path: p,
+        idx: queueEmit(src, path.basename(p, ext), ext.slice(1) || 'bin', true),
+      });
     }
 
     let emitted;
@@ -301,7 +378,15 @@ if (!isMainThread) {
       ...(glueIdx >= 0 ? { glue: emitted[glueIdx].ref } : {}),
       root: args.root ?? '/data',
       hostFilesAbi: args['host-files'],
-      ...(hints.first !== undefined ? { hints: { firstPixelSeconds: Number(hints.first), ...(hints.stop !== undefined ? { stopSeconds: Number(hints.stop) } : {}), ...(hints.variant ? { variant: hints.variant } : {}) } } : {}),
+      ...(hints.first !== undefined
+        ? {
+            hints: {
+              firstPixelSeconds: Number(hints.first),
+              ...(hints.stop !== undefined ? { stopSeconds: Number(hints.stop) } : {}),
+              ...(hints.variant ? { variant: hints.variant } : {}),
+            },
+          }
+        : {}),
       ...(stopNotes.length ? { stopNotes } : {}),
     };
     const seedPack = { ...emitted[seedIdx].ref, format: 'flseedp1' };
@@ -311,8 +396,16 @@ if (!isMainThread) {
     const manifest = {
       schema: 1,
       bundle: { name, version, created: new Date().toISOString(), ...(description ? { description } : {}) },
-      engine: { kind: 'emscripten-fruity-v1', wasm, args: args.args.split(/\s+/).filter(Boolean), env: args.env, options },
-      seedPack, dllPack, lazy,
+      engine: {
+        kind: 'emscripten-fruity-v1',
+        wasm,
+        args: args.args.split(/\s+/).filter(Boolean),
+        env: args.env,
+        options,
+      },
+      seedPack,
+      dllPack,
+      lazy,
     };
     const v = validateManifest(manifest);
     if (!v.ok) throw new Error('the manifest this script built is invalid:\n' + formatErrors(v.errors));
@@ -323,24 +416,37 @@ if (!isMainThread) {
     // checksums of every file of the directory (SHA256SUMS itself excluded), reusing worker-computed digests
     const knownShas = new Map();
     for (const r of emitted) knownShas.set(r.relBrPath, r.brSha);
-    const relFiles = fs.readdirSync(out, { recursive: true }).map((f) => String(f).split(path.sep).join('/')).sort();
+    const relFiles = fs
+      .readdirSync(out, { recursive: true })
+      .map((f) => String(f).split(path.sep).join('/'))
+      .sort();
     const sums = [];
     for (const rel of relFiles) {
       const full = path.join(out, rel);
       if (rel === 'SHA256SUMS' || !fs.statSync(full).isFile()) continue;
-      const digest = knownShas.get(rel) ?? await sha256File(full);
+      const digest = knownShas.get(rel) ?? (await sha256File(full));
       sums.push(`${digest}  ${rel}`);
     }
     fs.writeFileSync(path.join(out, 'SHA256SUMS'), sums.join('\n') + '\n');
 
     const hits = emitted.filter((r) => r.cached).length;
-    console.log(`bundle ${name} ${version} -> ${out} (${emitted.length} files, ${hits} cache hits, ${Math.min(jobs, emitted.length)} workers)`);
-    console.log(`  engine wasm  ${wasm.size} B  sha256 ${wasm.sha256}  stored as ${wasm.compression}${wasm.encodedSize ? ` (${wasm.encodedSize} B)` : ''}`);
+    console.log(
+      `bundle ${name} ${version} -> ${out} (${emitted.length} files, ${hits} cache hits, ${Math.min(jobs, emitted.length)} workers)`,
+    );
+    console.log(
+      `  engine wasm  ${wasm.size} B  sha256 ${wasm.sha256}  stored as ${wasm.compression}${wasm.encodedSize ? ` (${wasm.encodedSize} B)` : ''}`,
+    );
     console.log(`  seed pack    ${seedPack.size} B  sha256 ${seedPack.sha256}  ${seedPack.format}`);
     console.log(`  dll pack     ${dllPack.size} B  sha256 ${dllPack.sha256}  ${dllFiles.length} files`);
-    for (const l of lazy) console.log(`  lazy         ${l.size} B  sha256 ${l.sha256}  ${l.name} (after the engine starts)`);
-    console.log(`  upload       ${path.join(out, 'br')} (Content-Encoding br) and ${path.join(out, 'raw')} (manifest.json); nothing was uploaded`);
+    for (const l of lazy)
+      console.log(`  lazy         ${l.size} B  sha256 ${l.sha256}  ${l.name} (after the engine starts)`);
+    console.log(
+      `  upload       ${path.join(out, 'br')} (Content-Encoding br) and ${path.join(out, 'raw')} (manifest.json); nothing was uploaded`,
+    );
   }
 
-  main().catch((e) => { console.error(String(e.message ?? e)); process.exit(1); });
+  main().catch((e) => {
+    console.error(String(e.message ?? e));
+    process.exit(1);
+  });
 }
