@@ -280,13 +280,11 @@ static size_t trail_put(char *b, size_t cap, size_t used, const trail_ent *e, in
 /* The StackBase of the running guest thread (NT_TIB.StackBase at TEB + 8, fle_callback.c reads the same TEB; 0 when no TEB is linked). A return address 0 read far below the base
  * is in the middle of the stack (a bad unwind); one at the top of the stack is the root of the thread. */
 extern uint8_t fle_teb[] __attribute__((weak));
-extern uint8_t *fle_teb_cur __attribute__((weak));
 static uint64_t guest_stack_base(void)
 {
-    const uint8_t *cur = NULL, *teb;
+    const uint8_t *cur = fle_teb_cur, *teb;
     uint64_t base = 0;
 
-    if (&fle_teb_cur != NULL) cur = fle_teb_cur;
     teb = cur ? cur : fle_teb;
     if (teb) memcpy(&base, teb + 0x8, sizeof base);
     return base;
@@ -682,7 +680,7 @@ void fle_seh_enter(fle_seh_reg *r, uint64_t func)
     fle_seh_top = r;
 }
 
-static struct {
+static _Thread_local struct {
     int valid;
     uctx c;
     uint64_t rax;
@@ -1167,6 +1165,11 @@ void fle_seh_unwind_ex(void)
             reg->land_ip = target_ip;
             landed_record(d->code, d->flags, target_ip);
             fle_seh_top = reg;
+            {
+                uint32_t dropped = 0;
+                for (fle_landing *lx = fle_landing_top; lx && lx != reg->landing; lx = lx->prev) dropped++;
+                if (dropped) __atomic_fetch_sub(&fle_landing_active, dropped, __ATOMIC_RELEASE);
+            }
             fle_landing_top = reg->landing;
             if (fle_callback_unwind_to) fle_callback_unwind_to(reg->cbdepth);
             else fle_callback_depth_set(reg->cbdepth);
@@ -1182,4 +1185,38 @@ void fle_seh_unwind_ex(void)
             fle_stop(api, why);
         }
     }
+}
+
+int fle_direct_seh_body(uint32_t va) __attribute__((weak));
+
+__attribute__((used, noinline)) void fle_seh_run(uint64_t func_va)
+{
+    fle_seh_reg sr;
+
+    fle_seh_enter(&sr, func_va);
+    if (FLE_SEH_SETJMP(&sr) == 0) {
+        if ((func_va >> 32) == 0 && fle_direct_seh_body && fle_direct_seh_body((uint32_t)func_va)) {
+            /* direct wasm body ran */
+        } else if (fle_interp_call) {
+            fle_interp_call(func_va);
+        } else {
+            fle_dispatch_stop(func_va);
+        }
+    } else {
+        fle_seh_land(&sr);
+    }
+    fle_seh_leave(&sr);
+}
+
+__attribute__((used, noinline)) void fle_landing_run(uint64_t land_va)
+{
+    fle_landing lj;
+
+    fle_landing_push(&lj, land_va, R[4]);
+    if (FLE_LANDING_SETJMP(&lj) == 0) {
+        fle_dispatch_nolanding(land_va);
+    } else {
+        fle_dispatch_nolanding(land_va);
+    }
+    fle_landing_pop(&lj);
 }

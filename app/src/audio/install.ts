@@ -11,19 +11,33 @@ let installFailure: string | null = null;
 
 /** why the page has no audio output, or null when it has one: what the browser lacks (the ring is a SharedArrayBuffer, the output an AudioWorklet), or the error of the construction */
 export function audioOffReason(win: Window & typeof globalThis = window): string | null {
-  if (typeof win.SharedArrayBuffer === 'undefined') return 'no SharedArrayBuffer (the page is not cross-origin isolated)';
+  if (typeof win.SharedArrayBuffer === 'undefined')
+    return 'no SharedArrayBuffer (the page is not cross-origin isolated)';
   if (typeof win.AudioContext === 'undefined') return 'no AudioContext';
   if (typeof win.AudioWorkletNode === 'undefined') return 'no AudioWorklet';
   return installFailure;
 }
 
 /** the events whose handlers the browsers count as a user activation (Chrome, Firefox, Safari differ in the list; resume() on one that does not count is harmless) */
-export const GESTURE_EVENTS = ['pointerdown', 'pointerup', 'mousedown', 'click', 'keydown', 'keyup', 'touchend'] as const;
+export const GESTURE_EVENTS = [
+  'pointerdown',
+  'pointerup',
+  'mousedown',
+  'click',
+  'keydown',
+  'keyup',
+  'touchend',
+] as const;
 
 export function installAudio(win: Window & typeof globalThis = window): PageAudio | null {
   if (audioOffReason(win) !== null) return null;
   let audio: PageAudio;
-  try { audio = new PageAudio({ sampleRate: AUDIO.sampleRate, capFrames: AUDIO.capFrames, workletUrl }); } catch (e) { installFailure = String((e as Error)?.message ?? e).slice(0, 200); return null; }
+  try {
+    audio = new PageAudio({ sampleRate: AUDIO.sampleRate, capFrames: AUDIO.capFrames, workletUrl });
+  } catch (e) {
+    installFailure = String((e as Error)?.message ?? e).slice(0, 200);
+    return null;
+  }
   const Orig = win.Worker;
   class AudioWorkerCtor extends Orig {
     constructor(url: string | URL, o?: WorkerOptions) {
@@ -32,12 +46,16 @@ export function installAudio(win: Window & typeof globalThis = window): PageAudi
         this.postMessage(audio.initMessage());
         audio.watch(this);
         // the AudioContext is made for a page that has an engine only (a page whose manifest failed has none), and after the client has gone on with the engine's start-up: the first AudioContext of a page costs the main thread tens of ms (76 ms measured, decision 0211)
-        win.setTimeout(() => { void audio.start(); }, 0);
+        win.setTimeout(() => {
+          void audio.start();
+        }, 0);
       }
     }
   }
   win.Worker = AudioWorkerCtor as unknown as typeof Worker;
-  const gesture = (): void => { void audio.resume(); };
+  const gesture = (): void => {
+    void audio.resume();
+  };
   for (const t of GESTURE_EVENTS) win.addEventListener(t, gesture, { capture: true, passive: true });
   return audio;
 }

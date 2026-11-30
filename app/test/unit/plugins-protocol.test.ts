@@ -1,7 +1,18 @@
 // The plugin Worker protocol (src/plugins/protocol.ts), decision 0173 S1: layout, the Atomics handshake in both waiting styles, timeouts, quit. No wasm, no assets.
 import { Worker } from 'node:worker_threads';
 import { describe, expect, it } from 'vitest';
-import { CMD, HEADER_BYTES, Slot, W, beginBlock, requestQuit, slotBytes, waitResponse, waitResponseAsync, readOutput } from '../../src/plugins/protocol.ts';
+import {
+  CMD,
+  HEADER_BYTES,
+  Slot,
+  W,
+  beginBlock,
+  requestQuit,
+  slotBytes,
+  waitResponse,
+  waitResponseAsync,
+  readOutput,
+} from '../../src/plugins/protocol.ts';
 import { OttTestSignal } from '../../src/plugins/test-signal.ts';
 
 function spawnEcho(slot: Slot): Worker {
@@ -87,7 +98,14 @@ describe('request / response', () => {
     const ws = slots.map(spawnEcho);
     const l = new Float32Array(128).fill(1);
     for (let b = 0; b < 200; b++) {
-      const seqs = slots.map((s, k) => beginBlock(s, l.map((v) => v * (k + 1)), l, 128));
+      const seqs = slots.map((s, k) =>
+        beginBlock(
+          s,
+          l.map((v) => v * (k + 1)),
+          l,
+          128,
+        ),
+      );
       for (let k = 3; k >= 0; k--) expect(waitResponse(slots[k]!, seqs[k]!, 5000)).toBe(true);
       expect(slots[2]!.outL[0]).toBe(1.5);
     }

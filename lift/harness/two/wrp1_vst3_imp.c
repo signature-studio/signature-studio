@@ -160,12 +160,14 @@ void __wrap_fle_imp_RtlPcToFileHeader(void)
 
 /* S-vst3a-srw-try: TryAcquireSRWLockExclusive must answer FALSE for a held lock (Learn); the runtime stops by name when a held lock is acquired. The four Acquire/Release functions are wrapped to keep a copy of
  * "address -> mode, count"; TryAcquire answers 0 when the copy says held, otherwise it takes the lock through the runtime and answers 1. */
+#include "fle_futex.h"
 void __real_fle_imp_AcquireSRWLockExclusive(void);
 void __real_fle_imp_ReleaseSRWLockExclusive(void);
 void __real_fle_imp_AcquireSRWLockShared(void);
 void __real_fle_imp_ReleaseSRWLockShared(void);
 static struct { uint64_t addr; int ex; unsigned sh; } srw_held[256];
 static int srw_n;
+static uint32_t srw_wrap_lock;
 static int srw_find(uint64_t a) { for (int i = 0; i < srw_n; i++) if (srw_held[i].addr == a && (srw_held[i].ex || srw_held[i].sh)) return i; return -1; }
 static int srw_slot(uint64_t a)
 {
@@ -176,11 +178,11 @@ static int srw_slot(uint64_t a)
     srw_held[srw_n].addr = a; srw_held[srw_n].ex = 0; srw_held[srw_n].sh = 0;
     return srw_n++;
 }
-void __wrap_fle_imp_AcquireSRWLockExclusive(void) { uint64_t a = R[1]; __real_fle_imp_AcquireSRWLockExclusive(); srw_held[srw_slot(a)].ex = 1; }
-void __wrap_fle_imp_ReleaseSRWLockExclusive(void) { uint64_t a = R[1]; __real_fle_imp_ReleaseSRWLockExclusive(); { int i = srw_find(a); if (i >= 0) srw_held[i].ex = 0; } }
-void __wrap_fle_imp_AcquireSRWLockShared(void) { uint64_t a = R[1]; __real_fle_imp_AcquireSRWLockShared(); srw_held[srw_slot(a)].sh++; }
-void __wrap_fle_imp_ReleaseSRWLockShared(void) { uint64_t a = R[1]; __real_fle_imp_ReleaseSRWLockShared(); { int i = srw_find(a); if (i >= 0 && srw_held[i].sh) srw_held[i].sh--; } }
-int vst3a_srw_is_held(uint64_t a) { return srw_find(a) >= 0; }
+void __wrap_fle_imp_AcquireSRWLockExclusive(void) { uint64_t a = R[1]; __real_fle_imp_AcquireSRWLockExclusive(); fle_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].ex = 1; fle_spin_unlock(&srw_wrap_lock); }
+void __wrap_fle_imp_ReleaseSRWLockExclusive(void) { uint64_t a = R[1]; fle_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0) srw_held[i].ex = 0; } fle_spin_unlock(&srw_wrap_lock); __real_fle_imp_ReleaseSRWLockExclusive(); }
+void __wrap_fle_imp_AcquireSRWLockShared(void) { uint64_t a = R[1]; __real_fle_imp_AcquireSRWLockShared(); fle_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].sh++; fle_spin_unlock(&srw_wrap_lock); }
+void __wrap_fle_imp_ReleaseSRWLockShared(void) { uint64_t a = R[1]; fle_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0 && srw_held[i].sh) srw_held[i].sh--; } fle_spin_unlock(&srw_wrap_lock); __real_fle_imp_ReleaseSRWLockShared(); }
+int vst3a_srw_is_held(uint64_t a) { int r; fle_spin_lock(&srw_wrap_lock); r = srw_find(a) >= 0; fle_spin_unlock(&srw_wrap_lock); return r; }
 
 /* ---- LoadLibrary* in the VST3 build (ported from harness/vst3a/vst_env3a.c; S-vst-apiset, S-vst-gfx-absent, S-vst3a-loadlib-path) ----
  * Called from the --wrap of fle_imp_LoadLibraryW / ExW / A (tools/wrp1_wraps.c) with R[1] = the name; kind 0 = W, 1 = ExW, 2 = A. Returns 1 when it answered (R[0], last error set).

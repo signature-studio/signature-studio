@@ -13,10 +13,12 @@ describe('decision 0222 with the desktop compositor (decision 0223): the desktop
     const w = read('src/engine/worker.ts');
     const i = w.indexOf('const result = await f.run();');
     expect(i).toBeGreaterThan(0);
-    const after = w.slice(i, i + 600);
+    const after = w.slice(i, i + 1000);
     expect(after).toContain('deskTick(false)');
-    expect(after.indexOf('deskTick(false)')).toBeLessThan(after.indexOf("post({ t: 'exit'"));
-    expect(after).toMatch(/\n  try \{ deskTick\(false\); \}/); // at the level of the function: not inside a condition on how the engine ended
+    const exitIdx = after.search(/post\(\{\s*t:\s*'exit'/);
+    expect(exitIdx).toBeGreaterThan(0);
+    expect(after.indexOf('deskTick(false)')).toBeLessThan(exitIdx);
+    expect(after).toMatch(/\n  try \{\s*deskTick\(false\);\s*\}/); // at the level of the function: not inside a condition on how the engine ended
     expect(w).not.toContain('pollAppView');
   });
 });

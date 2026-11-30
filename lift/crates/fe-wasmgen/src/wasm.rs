@@ -63,16 +63,16 @@ pub struct Code {
 }
 
 use std::cell::Cell;
-/// Decision 0234 (mt3, B-prime stage 1; the only form since decision 0243 layer e): the register file R/FL/X of the C path is the thread-local block `fle_ctx` of the C part. TLS_ON != 0 (the module has a C part: `hybrid_r`, with `tls_ctx`) means every access to the
-/// register page (addresses TLS_RB .. TLS_RB + 0x300) is `global.get <the imported __tls_base>` + a memarg offset (address - TLS_RB + TLS_OFF). NIMPG = the number of imported
-/// globals (1 with it): the globals this module defines come after them. Off (all 0): the module has no C part and no register page.
+// Decision 0234 (mt3, B-prime stage 1; the only form since decision 0243 layer e): the register file R/FL/X of the C path is the thread-local block `fle_ctx` of the C part. TLS_ON != 0 (the module has a C part: `hybrid_r`, with `tls_ctx`) means every access to the
+// register page (addresses TLS_RB .. TLS_RB + 0x300) is `global.get <the imported __tls_base>` + a memarg offset (address - TLS_RB + TLS_OFF). NIMPG = the number of imported
+// globals (1 with it): the globals this module defines come after them. Off (all 0): the module has no C part and no register page.
 // (thread-local: a compile runs on one thread, and the tests compile on many at once.) TLS_LOCAL: the local that the function being lowered keeps `__tls_base` in (u32::MAX = none: the global is read).
 thread_local! {
-    pub static TLS_ON: Cell<u32> = Cell::new(0);
-    pub static TLS_RB: Cell<u32> = Cell::new(0);
-    pub static TLS_OFF: Cell<u32> = Cell::new(0);
-    pub static NIMPG: Cell<u32> = Cell::new(0);
-    pub static TLS_LOCAL: Cell<u32> = Cell::new(u32::MAX);
+    pub static TLS_ON: Cell<u32> = const { Cell::new(0) };
+    pub static TLS_RB: Cell<u32> = const { Cell::new(0) };
+    pub static TLS_OFF: Cell<u32> = const { Cell::new(0) };
+    pub static NIMPG: Cell<u32> = const { Cell::new(0) };
+    pub static TLS_LOCAL: Cell<u32> = const { Cell::new(u32::MAX) };
 }
 fn nimpg() -> u32 {
     NIMPG.with(|c| c.get())
@@ -80,7 +80,7 @@ fn nimpg() -> u32 {
 
 macro_rules! simple {
     ($($name:ident = $op:expr),* $(,)?) => {
-        $(pub fn $name(&mut self) { self.b.push($op); })*
+        $(#[allow(clippy::should_implement_trait)] pub fn $name(&mut self) { self.b.push($op); })*
     };
 }
 
@@ -90,6 +90,9 @@ impl Code {
     }
     pub fn len(&self) -> usize {
         self.b.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.b.is_empty()
     }
     pub fn global_get(&mut self, i: u32) {
         self.b.push(0x23);
@@ -104,8 +107,12 @@ impl Code {
         self.b.push(0x23);
         uleb(&mut self.b, 0);
     }
-    /// Pushes the base operand for an access to the register page at address `a` and returns the memarg offset of the load/store that follows it: `global.get <__tls_base>` (or the local that keeps it) and `a - TLS_RB + TLS_OFF`.
+    /// Pushes the base operand for an access to the register page at address `a` and returns the memarg offset of the load/store that follows it: `global.get <__tls_base>` (or the local that keeps it) and `a - TLS_RB + TLS_OFF`, or `i32.const 0` + `a` when single-threaded (`TLS_ON == 0`).
     pub fn reg_base(&mut self, a: u32) -> u32 {
+        if TLS_ON.with(|c| c.get()) == 0 {
+            self.i32_const(0);
+            return a;
+        }
         let l = TLS_LOCAL.with(|c| c.get());
         if l == u32::MAX {
             self.tls_base_get();
@@ -113,6 +120,22 @@ impl Code {
             self.local_get(l);
         }
         a - TLS_RB.with(|c| c.get()) + TLS_OFF.with(|c| c.get())
+    }
+    /// Pushes the base operand for a per-thread field in `fle_ctx[0x400]` (when TLS_ON != 0, offset `ctx_field_off` relative to `fle_ctx`;
+    /// otherwise absolute `abs_addr` with base `i32.const 0`) and returns the memarg offset for the load/store that follows.
+    pub fn tls_or_abs(&mut self, ctx_field_off: u32, abs_addr: u32) -> u32 {
+        if TLS_ON.with(|c| c.get()) != 0 {
+            let l = TLS_LOCAL.with(|c| c.get());
+            if l == u32::MAX {
+                self.tls_base_get();
+            } else {
+                self.local_get(l);
+            }
+            TLS_OFF.with(|c| c.get()) + ctx_field_off
+        } else {
+            self.i32_const(0);
+            abs_addr
+        }
     }
     pub fn local_get(&mut self, i: u32) {
         self.b.push(0x20);
@@ -284,6 +307,36 @@ impl Code {
     pub fn memory_copy(&mut self) {
         self.b.extend_from_slice(&[0xfc, 0x0a, 0x00, 0x00]);
     }
+    pub fn atomic_rmw_add(&mut self, size: usize) {
+        let (op, align) = match size {
+            1 => (0x20u8, 0u8),
+            2 => (0x21u8, 1u8),
+            4 => (0x1eu8, 2u8),
+            8 => (0x1fu8, 3u8),
+            _ => unreachable!(),
+        };
+        self.b.extend_from_slice(&[0xfe, op, align, 0x00]);
+    }
+    pub fn atomic_rmw_xchg(&mut self, size: usize) {
+        let (op, align) = match size {
+            1 => (0x43u8, 0u8),
+            2 => (0x44u8, 1u8),
+            4 => (0x41u8, 2u8),
+            8 => (0x42u8, 3u8),
+            _ => unreachable!(),
+        };
+        self.b.extend_from_slice(&[0xfe, op, align, 0x00]);
+    }
+    pub fn atomic_rmw_cmpxchg(&mut self, size: usize) {
+        let (op, align) = match size {
+            1 => (0x4au8, 0u8),
+            2 => (0x4bu8, 1u8),
+            4 => (0x48u8, 2u8),
+            8 => (0x49u8, 3u8),
+            _ => unreachable!(),
+        };
+        self.b.extend_from_slice(&[0xfe, op, align, 0x00]);
+    }
     pub fn raw(&mut self, bytes: &[u8]) {
         self.b.extend_from_slice(bytes);
     }
@@ -298,9 +351,15 @@ pub struct Import {
 pub enum ImportKind {
     Func(u32),
     /// min pages; `shared` (decision 0234, opt-in `--mem-shared`): the import is declared shared (limits flag 0x03, a maximum is required); false for every module that was made before
-    Memory { min: u32, max: Option<u32>, shared: bool },
+    Memory {
+        min: u32,
+        max: Option<u32>,
+        shared: bool,
+    },
     /// a funcref table (decision 0169: the C part's `__indirect_function_table`, for the inline dispatch); min elements
-    Table { min: u32 },
+    Table {
+        min: u32,
+    },
     /// decision 0234 (mt3, B-prime stage 1): a mutable i32 global (the C part's `__tls_base`)
     Global,
 }
@@ -340,7 +399,11 @@ impl Module {
 
     pub fn import_func(&mut self, module: &str, nm: &str, t: FuncType) -> u32 {
         let ti = self.type_index(t);
-        self.imports.push(Import { module: module.into(), name: nm.into(), kind: ImportKind::Func(ti) });
+        self.imports.push(Import {
+            module: module.into(),
+            name: nm.into(),
+            kind: ImportKind::Func(ti),
+        });
         let n = self.n_imported_funcs;
         self.n_imported_funcs += 1;
         n
@@ -348,21 +411,45 @@ impl Module {
 
     /// decision 0234 (mt3, B-prime stage 1): imports a mutable i32 global; it is global index 0 (the defined globals are shifted by NIMPG)
     pub fn import_global(&mut self, module: &str, nm: &str) {
-        self.imports.push(Import { module: module.into(), name: nm.into(), kind: ImportKind::Global });
+        self.imports.push(Import {
+            module: module.into(),
+            name: nm.into(),
+            kind: ImportKind::Global,
+        });
         NIMPG.with(|c| c.set(1));
     }
 
     pub fn import_table(&mut self, module: &str, nm: &str, min: u32) {
-        self.imports.push(Import { module: module.into(), name: nm.into(), kind: ImportKind::Table { min } });
+        self.imports.push(Import {
+            module: module.into(),
+            name: nm.into(),
+            kind: ImportKind::Table { min },
+        });
     }
 
     pub fn import_memory(&mut self, module: &str, nm: &str, min: u32, max: Option<u32>) {
-        self.imports.push(Import { module: module.into(), name: nm.into(), kind: ImportKind::Memory { min, max, shared: false } });
+        self.imports.push(Import {
+            module: module.into(),
+            name: nm.into(),
+            kind: ImportKind::Memory {
+                min,
+                max,
+                shared: false,
+            },
+        });
     }
 
     /// decision 0234: a shared memory import (the C part of a build with -matomics and a shared memory); `max` is in pages and is part of the type
     pub fn import_memory_shared(&mut self, module: &str, nm: &str, min: u32, max: u32) {
-        self.imports.push(Import { module: module.into(), name: nm.into(), kind: ImportKind::Memory { min, max: Some(max), shared: true } });
+        self.imports.push(Import {
+            module: module.into(),
+            name: nm.into(),
+            kind: ImportKind::Memory {
+                min,
+                max: Some(max),
+                shared: true,
+            },
+        });
     }
 
     /// Adds a defined function; returns its function index (imports counted).
@@ -468,7 +555,12 @@ impl Module {
         }
         // export
         let mut p = Vec::new();
-        let gl_exports: Vec<(String, u32)> = self.globals.iter().enumerate().filter_map(|(i, (_, n))| n.clone().map(|n| (n, i as u32 + nimpg()))).collect();
+        let gl_exports: Vec<(String, u32)> = self
+            .globals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, n))| n.clone().map(|n| (n, i as u32 + nimpg())))
+            .collect();
         uleb(&mut p, (self.exports.len() + gl_exports.len()) as u64);
         for (n, i) in &gl_exports {
             name(&mut p, n);

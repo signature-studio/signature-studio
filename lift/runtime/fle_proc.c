@@ -20,15 +20,9 @@ int fle_win_api_trace_on(void) __attribute__((weak));
 #include "fle_realmod.h"
 #include "fle_sys.h"
 
-/* Same rule as the other runtime files: the first caller owns the state, another thread stops the run. */
-static long fle_proc_owner_tid;
-
 static void fle_proc_check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (fle_proc_owner_tid == 0) fle_proc_owner_tid = tid;
-    if (tid != fle_proc_owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 /* MSDN GetCurrentProcess: the pseudo handle is "currently (HANDLE)-1". */

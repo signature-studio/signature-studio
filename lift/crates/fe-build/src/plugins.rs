@@ -9,40 +9,50 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 pub const PLUGINS_DIR: &str = "lift/plugins";
 pub const OUT_DIR: &str = "lift/out-app/plugins";
-/// The sources and the objects of the plugins' units (gen's units that the fixed lists do not name), one per line: written by the units step.
-pub const EXTRA_UNITS: &str = "lift/out-app/plugins/extra-units.txt";
-pub const EXTRA_OBJS: &str = "lift/out-app/plugins/extra-objs.txt";
-pub const SEPARATE_VAS: &str = "lift/out-app/plugins/separate-vas.txt";
 const HOST_DIR: &str = "lift/out-app/host";
 const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/fruity-delphi-effect-hook-points.txt";
 const XMOD_DIR: &str = "lift/out-app/xmod";
-const N0_ARGS: &str = "lift/harness/hyb/n0.args";
 const ALIGN: u64 = 0x1_0000;
 /// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): Balance's base 0xC1D0000 up to 0x48000000 (1,207,959,552 B), which holds the
-/// 165 images of the plugins with room for the external DLLs of Issue #1573 (the findings image-area-b1.md). Must be the -sGLOBAL_BASE of link.rsp (the test the_global_base_is_the_one_of_the_link).
+/// 165 images of the plugins with room for the external DLLs of Issue #1573 (the findings image-area-b1.md). Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
 const GLOBAL_BASE: u64 = 0x4800_0000;
 const FLENGINE_PE: &str = "binaries/win64/FLEngine_x64.dll";
 /// The sizes that bound the number of modules (realmods): the runtime's table, the handles of the cursor, and the harness's arrays.
-const LIMITS: [(&str, &str); 3] = [("lift/runtime/fle_realmod.c", "#define RM_MAX "), ("lift/runtime/fle_cursor.c", "#define SHARED_MODULE_REALMODS "), ("lift/harness/two/main_two.c", "MAIN_REAL_MAX = ")];
+const LIMITS: [(&str, &str); 3] = [
+    ("lift/runtime/fle_realmod.c", "#define RM_MAX "),
+    ("lift/runtime/fle_cursor.c", "#define SHARED_MODULE_REALMODS "),
+    ("lift/harness/two/main_two.c", "MAIN_REAL_MAX = "),
+];
 const FIXED_EXTRACT: &str = "ci/extract-dlls.tsv";
 const FIXED_SEED: &str = "lift/harness/seeds/vfs-seed-idle1.tsv";
 /// The Plugin database of the user's data (Issue #1484): the Browser lists the entries of its Installed folder. One `<name>.nfo` per built-in plugin
 /// is put there from the plugins' rows; the files are made in the host tree (`PLUGIN_DB_HOST`, under HOST_DIR) for the seed pack.
 const PLUGIN_DB_ROOT: &str = "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\";
-const PLUGIN_DB_GUEST: &str = concat!("C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\", "Installed\\");
+const PLUGIN_DB_GUEST: &str = concat!(
+    "C:\\Users\\user\\Documents\\Image-Line\\FL Studio\\Presets\\Plugin database\\",
+    "Installed\\"
+);
 /// The Installed folder's own .nfo files (Issue #1535): FL probes `Installed\Effects` and `Installed\Generators` after the Installed folder lists its names, and the
 /// entries are the `<name>.nfo` and `<name>.fst` of their category folder. Each pair is (the guest path under PLUGIN_DB_ROOT, the seed's host file: the installer's own).
 const PLUGIN_DB_NODE_NFO: [(&str, &str); 3] = [
-    ("Installed.nfo", "lift/out-idle1/inputs/install/Data/Patches/Plugin database/Installed.nfo"),
-    ("Installed\\Effects.nfo", "lift/out-idle1/inputs/install/Data/Patches/Plugin database/Effects.nfo"),
-    ("Installed\\Generators.nfo", "lift/out-idle1/inputs/install/Data/Patches/Plugin database/Generators.nfo"),
+    (
+        "Installed.nfo",
+        "lift/out-idle1/inputs/install/Data/Patches/Plugin database/Installed.nfo",
+    ),
+    (
+        "Installed\\Effects.nfo",
+        "lift/out-idle1/inputs/install/Data/Patches/Plugin database/Effects.nfo",
+    ),
+    (
+        "Installed\\Generators.nfo",
+        "lift/out-idle1/inputs/install/Data/Patches/Plugin database/Generators.nfo",
+    ),
 ];
 const PLUGIN_DB_HOST: &str = "lift/out-plugindb";
 const FIXED_SEED_ARGS: &str = "lift/harness/web/seed.args";
@@ -50,7 +60,6 @@ const FIXED_MODULES: &str = "lift/harness/b2d2/modules.tsv";
 const FIXED_HYB_ARGS: &str = "lift/harness/hyb/hyb-args.tsv";
 const FIXED_HYBRID_CMD: &str = "lift/harness/hyb/hybrid.cmd";
 const FIXED_PACK_ARGS: &str = "lift/harness/web/pack.args";
-const FIXED_LISTS: &str = "lift/harness/hyb/lists";
 const INSTALLER_LIST: &str = "inputs/fl-installer-files.tsv";
 const COLUMNS: [&str; 8] = ["key", "guest", "role", "sha256", "size", "hook", "args", "omit"];
 const DATA_COLUMNS: [&str; 4] = ["guest", "installer", "sha256", "size"];
@@ -149,7 +158,9 @@ pub fn parse_plugin(plugin: &str, text: &str) -> Result<Vec<Dll>, String> {
         let f: Vec<&str> = line.split('\t').collect();
         if !header {
             if f.as_slice() != COLUMNS {
-                return Err(at("the header must be key, guest, role, sha256, size, hook, args (TAB separated)"));
+                return Err(at(
+                    "the header must be key, guest, role, sha256, size, hook, args (TAB separated)",
+                ));
             }
             header = true;
             continue;
@@ -162,11 +173,29 @@ pub fn parse_plugin(plugin: &str, text: &str) -> Result<Vec<Dll>, String> {
             "補助" => false,
             other => return Err(at(&format!("role {other}: want 本体 or 補助"))),
         };
-        let size = f[4].parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| at("size must be a positive integer"))?;
+        let size = f[4]
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| at("size must be a positive integer"))?;
         let hook = parse_hook(f[5]).map_err(|e| at(&e))?;
-        let args = if f[6].trim().is_empty() { vec!["--pdata".to_string()] } else { f[6].split_whitespace().map(String::from).collect() };
+        let args = if f[6].trim().is_empty() {
+            vec!["--pdata".to_string()]
+        } else {
+            f[6].split_whitespace().map(String::from).collect()
+        };
         let omit = rvas_or_none(f[7]).map_err(|e| at(&format!("omit: {e}")))?;
-        out.push(Dll { plugin: plugin.to_string(), key: f[0].to_string(), guest: f[1].to_string(), main, sha256: f[3].to_string(), size, hook, args, omit });
+        out.push(Dll {
+            plugin: plugin.to_string(),
+            key: f[0].to_string(),
+            guest: f[1].to_string(),
+            main,
+            sha256: f[3].to_string(),
+            size,
+            hook,
+            args,
+            omit,
+        });
     }
     if !header {
         return Err(format!("{plugin}/plugin.tsv: no header"));
@@ -201,7 +230,12 @@ impl Data {
 
     /// the seed row of the file: the guest path, the host field with `@lazy-file:`, the SHA-256
     pub fn seed_row(&self) -> String {
-        format!("{}\t{LAZY_FILE}{}\t{}", self.guest_path(), self.host_file(), self.sha256)
+        format!(
+            "{}\t{LAZY_FILE}{}\t{}",
+            self.guest_path(),
+            self.host_file(),
+            self.sha256
+        )
     }
 }
 
@@ -228,8 +262,18 @@ pub fn parse_data(plugin: &str, text: &str) -> Result<Vec<Data>, String> {
         if !f[3].bytes().all(|b| b.is_ascii_digit()) {
             return Err(at("size must be a positive integer"));
         }
-        let size = f[3].parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| at("size must be a positive integer"))?;
-        out.push(Data { plugin: plugin.to_string(), guest: f[0].to_string(), installer: f[1].to_string(), sha256: f[2].to_string(), size });
+        let size = f[3]
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| at("size must be a positive integer"))?;
+        out.push(Data {
+            plugin: plugin.to_string(),
+            guest: f[0].to_string(),
+            installer: f[1].to_string(),
+            sha256: f[2].to_string(),
+            size,
+        });
     }
     if !header {
         return Err(format!("{plugin}/data.tsv: no header"));
@@ -262,9 +306,16 @@ pub fn validate_data(data: &[Data], dlls: &[Dll], list: &BTreeMap<String, (u64, 
     for d in data {
         let at = |m: &str| format!("plugin {} ({}): {m}", d.plugin, d.guest);
         let parts: Vec<&str> = d.guest.split('\\').collect();
-        let own = parts.len() >= 6 && parts[0] == "Plugins" && parts[1] == "Fruity" && matches!(parts[2], "Effects" | "Generators") && parts[4] == "Data" && !d.guest.contains('/');
+        let own = parts.len() >= 6
+            && parts[0] == "Plugins"
+            && parts[1] == "Fruity"
+            && matches!(parts[2], "Effects" | "Generators")
+            && parts[4] == "Data"
+            && !d.guest.contains('/');
         if !own {
-            return Err(at("the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... (the folder's own Data)"));
+            return Err(at(
+                "the guest path is Plugins\\Fruity\\<kind>\\<folder>\\Data\\... (the folder's own Data)",
+            ));
         }
         if d.guest.to_lowercase().ends_with(".dll") {
             return Err(at("a DLL is a row of plugin.tsv, not of data.tsv"));
@@ -273,9 +324,16 @@ pub fn validate_data(data: &[Data], dlls: &[Dll], list: &BTreeMap<String, (u64, 
             return Err(at(&format!("installer {}: not a row of {INSTALLER_LIST}", d.installer)));
         };
         if d.installer.to_lowercase() != d.guest.to_lowercase() {
-            return Err(at("the installer path is the guest path (the same spelling, case-insensitive)"));
+            return Err(at(
+                "the installer path is the guest path (the same spelling, case-insensitive)",
+            ));
         }
-        if d.sha256.len() != 64 || !d.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if d.sha256.len() != 64
+            || !d
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(at("sha256 is 64 lower case hex digits"));
         }
         if *sha != d.sha256 {
@@ -299,7 +357,10 @@ fn parse_hook(text: &str) -> Result<Hook, String> {
         "none" => Ok(Hook::None),
         "existing" => Ok(Hook::Existing),
         t if t.starts_with("rva:") => {
-            let rvas = t["rva:".len()..].split(',').map(hex).collect::<Result<Vec<u64>, String>>()?;
+            let rvas = t["rva:".len()..]
+                .split(',')
+                .map(hex)
+                .collect::<Result<Vec<u64>, String>>()?;
             if rvas.len() != 3 {
                 return Err(format!("hook {t}: three RVAs are wanted"));
             }
@@ -321,16 +382,14 @@ fn rvas_or_none(text: &str) -> Result<Vec<u64>, String> {
     text.split(',').map(hex).collect()
 }
 
-/// The VAs of a plugins.tsv column (`vas_text`): comma separated hex, or `-` for none.
-fn vas_of(text: &str) -> Result<BTreeSet<u64>, String> {
-    Ok(rvas_or_none(text)?.into_iter().collect())
-}
-
 fn vas_text(vas: &[u64]) -> String {
     if vas.is_empty() {
         return "-".to_string();
     }
-    vas.iter().map(|v| format!("0x{v:x}")).collect::<Vec<String>>().join(",")
+    vas.iter()
+        .map(|v| format!("0x{v:x}"))
+        .collect::<Vec<String>>()
+        .join(",")
 }
 
 /// The longest key (Issue #1523): the real module's name in main_two.c is held in a 256 byte buffer (`want`) with its NUL, so a key of 255
@@ -338,7 +397,10 @@ fn vas_text(vas: &[u64]) -> String {
 const KEY_MAX: usize = 255;
 
 fn valid_key(key: &str) -> bool {
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
 }
 
 /// The checks of the rows of all plugins: the keys (they are the realmod names) and the installer paths must be unique and well formed, and the
@@ -354,7 +416,9 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
             return Err(at(&format!("the key is {KEY_MAX} characters at most (the real module name is held in a {} byte buffer of main_two.c)", KEY_MAX + 1)));
         }
         if !d.key.ends_with(".dll") {
-            return Err(at("the key ends with .dll (it is the realmod name and the stem of the rebased file)"));
+            return Err(at(
+                "the key ends with .dll (it is the realmod name and the stem of the rebased file)",
+            ));
         }
         if !keys.insert(d.key.clone()) {
             return Err(at("the key is not unique"));
@@ -370,7 +434,12 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
         if !file.ends_with(".dll") && !file.ends_with(".exe") {
             return Err(at("the file is not a DLL or an .exe"));
         }
-        if d.sha256.len() != 64 || !d.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if d.sha256.len() != 64
+            || !d
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(at("sha256 is 64 lower case hex digits"));
         }
     }
@@ -378,7 +447,10 @@ pub fn validate(dlls: &[Dll]) -> Result<(), String> {
 }
 
 fn valid_folder(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// All plugin rows of a plugins folder, sorted by key, after the checks.
@@ -399,7 +471,9 @@ fn plugin_folders(dir: &str) -> Result<Vec<String>, String> {
     }
     folders.sort();
     if let Some(folder) = folders.iter().find(|f| !valid_folder(f)) {
-        return Err(format!("{dir}/{folder}: the folder name is lower case letters, digits and '-' only"));
+        return Err(format!(
+            "{dir}/{folder}: the folder name is lower case letters, digits and '-' only"
+        ));
     }
     Ok(folders)
 }
@@ -502,7 +576,9 @@ pub fn assign_bases(static_end: u64, sizes: &[u64]) -> Result<Vec<u64>, String> 
         cur += align_up(*size, ALIGN);
     }
     if cur > GLOBAL_BASE {
-        return Err(format!("the plugins end at {cur:#x}, past GLOBAL_BASE {GLOBAL_BASE:#x} (the image area is full)"));
+        return Err(format!(
+            "the plugins end at {cur:#x}, past GLOBAL_BASE {GLOBAL_BASE:#x} (the image area is full)"
+        ));
     }
     Ok(out)
 }
@@ -532,7 +608,9 @@ pub fn pe_image(data: &[u8]) -> Result<(u64, u64), String> {
 fn size_of_image(host_rel: &str) -> Result<u64, String> {
     let path = format!("{HOST_DIR}/{host_rel}");
     let data = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    pe_image(&data).map(|(_, size)| size).map_err(|e| format!("{path}: {e}"))
+    pe_image(&data)
+        .map(|(_, size)| size)
+        .map_err(|e| format!("{path}: {e}"))
 }
 
 fn read_text(path: &str) -> Result<String, String> {
@@ -544,7 +622,11 @@ fn read_text(path: &str) -> Result<String, String> {
 }
 
 fn fixed_rows(path: &str) -> Result<Vec<Vec<String>>, String> {
-    Ok(read_text(path)?.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).map(|l| l.split('\t').map(String::from).collect()).collect())
+    Ok(read_text(path)?
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| l.split('\t').map(String::from).collect())
+        .collect())
 }
 
 /// The hook points of a DLL as VAs at its base (lists stage: these are left out of the direct list).
@@ -599,11 +681,23 @@ pub fn module_row(d: &Dll, base: u64, hook: Option<&str>) -> String {
     }
     args.push("--extra-imports".into());
     args.push(EXTRA_IMPORTS.into());
-    format!("{}\t{}\t0x{:x}\t{}\t{}", d.name(), d.host_file(), base, args.join(" "), d.suffix())
+    format!(
+        "{}\t{}\t0x{:x}\t{}\t{}",
+        d.name(),
+        d.host_file(),
+        base,
+        args.join(" "),
+        d.suffix()
+    )
 }
 
-pub fn hyb_row(d: &Dll, base: u64) -> String {
-    format!("{}\t{}\t{}", d.key, d.rebased(base), d.args.join(" "))
+pub fn hyb_row(d: &Dll, base: u64, hook: Option<&str>) -> String {
+    let mut args = d.args.clone();
+    if let Some(h) = hook {
+        args.push("--hook-points".into());
+        args.push(h.into());
+    }
+    format!("{}\t{}\t{}", d.key, d.rebased(base), args.join(" "))
 }
 
 pub fn extract_row(d: &Dll) -> String {
@@ -629,7 +723,10 @@ pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<String>, String> {
             continue;
         }
         if mains.len() != 1 {
-            return Err(format!("{plugin}/plugin.tsv: {} rows of 本体, want one (the plugin's Plugin database entry is its main DLL)", mains.len()));
+            return Err(format!(
+                "{plugin}/plugin.tsv: {} rows of 本体, want one (the plugin's Plugin database entry is its main DLL)",
+                mains.len()
+            ));
         }
         let parts: Vec<&str> = mains[0].guest.split('\\').collect();
         if parts.len() < 3 {
@@ -637,7 +734,9 @@ pub fn plugin_db_names(dlls: &[Dll]) -> Result<Vec<String>, String> {
         }
         let name = parts[parts.len() - 2];
         if name.is_empty() || name.chars().any(|c| "\\/:*?\"<>|".contains(c)) || !names.insert(name.to_string()) {
-            return Err(format!("{plugin}/plugin.tsv: the Plugin database name {name} is empty, not a file name, or another plugin's"));
+            return Err(format!(
+                "{plugin}/plugin.tsv: the Plugin database name {name} is empty, not a file name, or another plugin's"
+            ));
         }
     }
     Ok(names.into_iter().collect())
@@ -662,20 +761,34 @@ fn plugin_db_rows(names: &[String], categories: &BTreeMap<String, String>) -> Re
     fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
     let mut rows = Vec::new();
     for (rel_guest, host) in PLUGIN_DB_NODE_NFO {
-        rows.push(format!("{PLUGIN_DB_ROOT}{rel_guest}\t{host}\t{}", crate::sha256_hex(&format!("{HOST_DIR}/{host}"))?));
+        rows.push(format!(
+            "{PLUGIN_DB_ROOT}{rel_guest}\t{host}\t{}",
+            crate::sha256_hex(&format!("{HOST_DIR}/{host}"))?
+        ));
     }
     for name in names {
-        let category = categories.get(name).ok_or_else(|| format!("{name}: no category folder (Effects or Generators) in its main DLL's path"))?;
+        let category = categories
+            .get(name)
+            .ok_or_else(|| format!("{name}: no category folder (Effects or Generators) in its main DLL's path"))?;
         if category != "Effects" && category != "Generators" {
-            return Err(format!("{name}: the category folder {category} is neither Effects nor Generators"));
+            return Err(format!(
+                "{name}: the category folder {category} is neither Effects nor Generators"
+            ));
         }
         let nfo = format!("{PLUGIN_DB_HOST}/{category}/{name}.nfo");
         let fst = format!("{PLUGIN_DB_HOST}/{category}/{name}.fst");
-        fs::create_dir_all(format!("{HOST_DIR}/{PLUGIN_DB_HOST}/{category}")).map_err(|e| format!("{category}: {e}"))?;
+        fs::create_dir_all(format!("{HOST_DIR}/{PLUGIN_DB_HOST}/{category}"))
+            .map_err(|e| format!("{category}: {e}"))?;
         write(&format!("{HOST_DIR}/{nfo}"), &format!("Tip={name}\r\n"))?;
         write(&format!("{HOST_DIR}/{fst}"), "")?;
-        rows.push(format!("{PLUGIN_DB_GUEST}{category}\\{name}.nfo\t{nfo}\t{}", crate::sha256_hex(&format!("{HOST_DIR}/{nfo}"))?));
-        rows.push(format!("{PLUGIN_DB_GUEST}{category}\\{name}.fst\t{fst}\t{}", crate::sha256_hex(&format!("{HOST_DIR}/{fst}"))?));
+        rows.push(format!(
+            "{PLUGIN_DB_GUEST}{category}\\{name}.nfo\t{nfo}\t{}",
+            crate::sha256_hex(&format!("{HOST_DIR}/{nfo}"))?
+        ));
+        rows.push(format!(
+            "{PLUGIN_DB_GUEST}{category}\\{name}.fst\t{fst}\t{}",
+            crate::sha256_hex(&format!("{HOST_DIR}/{fst}"))?
+        ));
     }
     Ok(rows)
 }
@@ -684,7 +797,10 @@ fn plugin_db_rows(names: &[String], categories: &BTreeMap<String, String>) -> Re
 /// then the Data files of the plugins (one --lazy-file each: the host file, and its path under seed/).
 pub fn pack_args(fixed: &str, dlls: &[(&Dll, u64)], data: &[Data]) -> Result<String, String> {
     let mut lines: Vec<String> = fixed.lines().map(String::from).collect();
-    let at = lines.iter().position(|l| l == "--args").ok_or("pack.args has no --args line")?;
+    let at = lines
+        .iter()
+        .position(|l| l == "--args")
+        .ok_or("pack.args has no --args line")?;
     let value = lines.get_mut(at + 1).ok_or("pack.args: --args has no value")?;
     for (d, base) in dlls {
         value.push_str(&format!(":/data/{}", d.rebased(*base)));
@@ -739,7 +855,10 @@ fn seed_copies(tree: &str, dlls: &[Dll]) -> Result<(), String> {
         let host = format!("{tree}/{}", d.host_file());
         let got = crate::sha256_hex(&host)?;
         if got != d.sha256 {
-            return Err(format!("{host}: SHA-256 {got}, expected {} (the plugin row of {})", d.sha256, d.key));
+            return Err(format!(
+                "{host}: SHA-256 {got}, expected {} (the plugin row of {})",
+                d.sha256, d.key
+            ));
         }
         if let Some(dir) = Path::new(&seed).parent() {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -779,19 +898,10 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     }
     write(&format!("{OUT_DIR}/vfs-seed-idle1.tsv"), &idle1)?;
     seed_copies(HOST_DIR, &dlls)?;
-    let lists = format!("{OUT_DIR}/lists");
-    let _ = fs::remove_dir_all(&lists);
-    fs::create_dir_all(&lists).map_err(|e| format!("{lists}: {e}"))?;
-    for entry in fs::read_dir(FIXED_LISTS).map_err(|e| format!("{FIXED_LISTS}: {e}"))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("lowered-") && name.ends_with(".txt") {
-            fs::copy(entry.path(), format!("{lists}/{name}")).map_err(|e| format!("{name}: {e}"))?;
-        }
-    }
 
     let fixed = fixed_rows(FIXED_MODULES)?;
-    let (fe_base, fe_size) = pe_image(&fs::read(format!("{HOST_DIR}/{FLENGINE_PE}")).map_err(|e| format!("{FLENGINE_PE}: {e}"))?)?;
+    let (fe_base, fe_size) =
+        pe_image(&fs::read(format!("{HOST_DIR}/{FLENGINE_PE}")).map_err(|e| format!("{FLENGINE_PE}: {e}"))?)?;
     let mut static_end = fe_base + fe_size;
     let mut fixed_names = BTreeSet::new();
     for row in &fixed {
@@ -802,11 +912,19 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         static_end = static_end.max(base + align_up(size_of_image(&row[1])?, ALIGN));
         fixed_names.insert(row[0].clone());
     }
-    let sizes = dlls.iter().map(|d| size_of_image(&d.host_file())).collect::<Result<Vec<u64>, String>>()?;
+    let sizes = dlls
+        .iter()
+        .map(|d| size_of_image(&d.host_file()))
+        .collect::<Result<Vec<u64>, String>>()?;
     let bases = assign_bases(static_end, &sizes)?;
     for d in &dlls {
         if fixed_names.contains(&d.name()) {
-            return Err(format!("plugin {} ({}): the file name {} is a fixed module's", d.plugin, d.key, d.name()));
+            return Err(format!(
+                "plugin {} ({}): the file name {} is a fixed module's",
+                d.plugin,
+                d.key,
+                d.name()
+            ));
         }
     }
     let mut limit = usize::MAX;
@@ -815,7 +933,10 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         limit = limit.min(n);
     }
     if fixed.len() + dlls.len() > limit {
-        return Err(format!("{} modules, the runtime holds {limit} (the limits of {LIMITS:?})", fixed.len() + dlls.len()));
+        return Err(format!(
+            "{} modules, the runtime holds {limit} (the limits of {LIMITS:?})",
+            fixed.len() + dlls.len()
+        ));
     }
 
     let seeds = read_seeds_from(PLUGINS_DIR)?;
@@ -823,7 +944,11 @@ pub fn generate(with_base: bool) -> Result<(), String> {
         return Err(format!("seeds.tsv: the key {key} is not the key of a plugin DLL"));
     }
     for (d, base) in dlls.iter_mut().zip(bases.iter().copied()) {
-        let rows: String = seeds.iter().filter(|(k, _)| *k == d.key).map(|(_, rva)| format!("0x{:x}\n", base + rva)).collect();
+        let rows: String = seeds
+            .iter()
+            .filter(|(k, _)| *k == d.key)
+            .map(|(_, rva)| format!("0x{:x}\n", base + rva))
+            .collect();
         if rows.is_empty() {
             continue;
         }
@@ -840,10 +965,18 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     for (d, base) in &pairs {
         let hook = hook_file(d)?;
         modules.push_str(&format!("{}\n", module_row(d, *base, hook.as_deref())));
-        hyb.push_str(&format!("{}\n", hyb_row(d, *base)));
+        hyb.push_str(&format!("{}\n", hyb_row(d, *base, hook.as_deref())));
         let hooks = vas_text(&hook_vas(d, *base)?);
         let omit = vas_text(&d.omit.iter().map(|r| base + r).collect::<Vec<u64>>());
-        plan.push_str(&format!("{}\t{}\t{}\t{}\t0x{:x}\t{}\t{hooks}\t{omit}\n", d.key, d.name(), d.rebased(*base), d.host_file(), base, d.args.join(" ")));
+        plan.push_str(&format!(
+            "{}\t{}\t{}\t{}\t0x{:x}\t{}\t{hooks}\t{omit}\n",
+            d.key,
+            d.name(),
+            d.rebased(*base),
+            d.host_file(),
+            base,
+            d.args.join(" ")
+        ));
     }
     write(&format!("{OUT_DIR}/modules.tsv"), &modules)?;
     write(&format!("{OUT_DIR}/hyb-args.tsv"), &hyb)?;
@@ -857,180 +990,41 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     write(&format!("{OUT_DIR}/hybrid.cmd"), &hybrid_cmd)?;
     let mut pack = pack_args(&read_text(FIXED_PACK_ARGS)?, &pairs, &data)?;
     if Path::new(super::OFFLINE_PAGE_SRC).is_file() {
-        pack.push_str(&format!("--lazy-file\n{}={}\n", super::OFFLINE_PAGE_SRC, super::OFFLINE_PAGE_PATH));
+        pack.push_str(&format!(
+            "--lazy-file\n{}={}\n",
+            super::OFFLINE_PAGE_SRC,
+            super::OFFLINE_PAGE_PATH
+        ));
     }
     write(&format!("{OUT_DIR}/pack.args"), &pack)?;
-    println!("plugins: {} DLLs, {} data files; bases {}", dlls.len(), data.len(), bases.iter().map(|b| format!("0x{b:x}")).collect::<Vec<_>>().join(" "));
+    println!(
+        "plugins: {} DLLs, {} data files; bases {}",
+        dlls.len(),
+        data.len(),
+        bases.iter().map(|b| format!("0x{b:x}")).collect::<Vec<_>>().join(" ")
+    );
     Ok(())
 }
 
 fn limit_of(path: &str, needle: &str) -> Result<usize, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let line = text.lines().find(|l| l.contains(needle)).ok_or_else(|| format!("{path}: no line with {needle:?}"))?;
-    let digits: String = line[line.find(needle).unwrap_or(0) + needle.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<usize>().map_err(|_| format!("{path}: no number after {needle:?}"))
-}
-
-/// The direct list of a DLL: the functions fe-wasmgen emitted ok, without the left-out VAs (the hook points and the omit VAs).
-fn direct_list(ok: &BTreeSet<u64>, left_out: &BTreeSet<u64>) -> Vec<u64> {
-    ok.iter().copied().filter(|v| !left_out.contains(v)).collect()
-}
-
-/// The argv of the lists stage's fe-wasmgen: the rebased DLL, the wasm, the row's arguments (plugin.tsv's args, as they are: the paths are the
-/// repository root's), the N0 arguments, and the report.
-fn list_argv(bin: &str, rebased: &str, wasm: &str, args: &str, n0: &str, report: &str) -> Vec<String> {
-    let mut argv = vec![format!("{bin}/fe-wasmgen"), rebased.to_string(), wasm.to_string()];
-    argv.extend(args.split_whitespace().map(String::from));
-    argv.extend(n0.split_whitespace().map(String::from));
-    argv.extend(["--report".to_string(), report.to_string()]);
-    argv
-}
-
-/// The lists stage (one plugin DLL): the DLL rebased at its base, then the fe-wasmgen report of it (the direct functions: the ones
-/// that are emitted, `status` ok), without the hook points and the omit VAs. The result is lists/lowered-<key>.txt.
-pub fn run_list(key: &str, bin: &str) -> Result<(), String> {
-    let text = read_text(&format!("{OUT_DIR}/plugins.tsv"))?;
-    let row: Vec<&str> = text.lines().map(|l| l.split('\t').collect::<Vec<&str>>()).find(|f| f[0] == key).ok_or_else(|| format!("{key}: not in {OUT_DIR}/plugins.tsv"))?;
-    let (rebased_name, host, base_hex, args, hooks, omit) = (row[2], row[3], row[4], row[5], row[6], row[7]);
-    let work = format!("{OUT_DIR}/work");
-    fs::create_dir_all(&work).map_err(|e| format!("{work}: {e}"))?;
-    let rebased = format!("{work}/{rebased_name}");
-    let _ = fs::remove_file(&rebased);
-    run_cmd(&[format!("{bin}/fe-pe"), "rebase".into(), format!("{HOST_DIR}/{host}"), base_hex.into(), rebased.clone()], "fe-pe rebase")?;
-    let setjmp = setjmp_entries(bin, &rebased)?;
-    let wasm = format!("{work}/{key}.wasm");
-    let report = format!("{work}/{key}.tsv");
-    let n0 = fs::read_to_string(N0_ARGS).map_err(|e| format!("{N0_ARGS}: {e}"))?;
-    run_cmd(&list_argv(bin, &rebased, &wasm, args, &n0, &report), "fe-wasmgen")?;
-    let ok = report_ok(&fs::read_to_string(&report).map_err(|e| format!("{report}: {e}"))?)?;
-    let mut omit = vas_of(omit)?;
-    omit.extend(setjmp);
-    if let Some(va) = omit.iter().find(|v| !ok.contains(v)) {
-        return Err(format!("{key}: the omit VA {va:#x} is not emitted ok (the omit column of plugin.tsv does not name a direct function)"));
-    }
-    let mut left_out = vas_of(hooks)?;
-    left_out.extend(omit.iter().copied());
-    let listed = direct_list(&ok, &left_out);
-    if listed.is_empty() {
-        return Err(format!("{key}: fe-wasmgen emitted no function"));
-    }
-    let out: String = listed.iter().map(|v| format!("0x{v:x}\n")).collect();
-    let path = format!("{OUT_DIR}/lists/lowered-{key}.txt");
-    write(&path, &out)?;
-    println!("list {key}: emitted ok {}, left out {} (omit {}), listed {}", ok.len(), ok.iter().filter(|v| left_out.contains(v)).count(), omit.len(), listed.len());
-    Ok(())
-}
-
-/// The VAs of the functions a fe-wasmgen report shows as emitted (column 8 is the status; the first column the VA).
-fn report_ok(text: &str) -> Result<BTreeSet<u64>, String> {
-    let mut ok = BTreeSet::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f[0] == "va" || f.len() < 8 {
-            continue;
-        }
-        if f[7] == "ok" {
-            ok.insert(hex(f[0])?);
-        }
-    }
-    Ok(ok)
-}
-
-/// The union of the lists in lists/ (the fixed ones and the plugins'): the omit list of gen-all (lowered-all.txt),
-/// plus separate-vas.txt containing only the VAs of the separate plugin modules (dispatched via pure-WASM xmod_call).
-pub fn merge_lists() -> Result<(), String> {
-    let lists = format!("{OUT_DIR}/lists");
-    let mut sep_keys: BTreeSet<String> = BTreeSet::new();
-    if let Ok(text) = fs::read_to_string(format!("{OUT_DIR}/plugins.tsv")) {
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            if let Some(k) = line.split('\t').next() {
-                sep_keys.insert(format!("lowered-{k}.txt"));
-            }
-        }
-    }
-    let mut all = BTreeMap::new();
-    let mut sep = BTreeMap::new();
-    for entry in fs::read_dir(&lists).map_err(|e| format!("{lists}: {e}"))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        let is_sep = sep_keys.contains(&fname);
-        let text = fs::read_to_string(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let va = hex(line.split_whitespace().next().unwrap_or(""))?;
-            all.insert(va, ());
-            if is_sep {
-                sep.insert(va, ());
-            }
-        }
-    }
-    let out: String = all.keys().map(|v| format!("0x{v:x}\n")).collect();
-    write(&format!("{OUT_DIR}/lowered-all.txt"), &out)?;
-    let sep_out: String = sep.keys().map(|v| format!("0x{v:x}\n")).collect();
-    write(SEPARATE_VAS, &sep_out)?;
-    println!("lowered-all: {} VAs ({} separate-plugin VAs)", all.len(), sep.len());
-    Ok(())
-}
-
-/// The units the lift wrote (lift/out-app/gen/src/*.c). Every unit of the compile lists must be written. A unit that the lists do not name
-/// must be a plugin's unit (`m<K>-<NN>.c`, the module of a plugin, design (13)): it is compiled too, after the lists. Returns those units.
-pub fn check_units(listed: &[String]) -> Result<Vec<String>, String> {
-    let mut found = BTreeSet::new();
-    for entry in fs::read_dir("lift/out-app/gen/src").map_err(|e| format!("lift/out-app/gen/src: {e}"))? {
-        let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".c") && name != "common.c" {
-            found.insert(name);
-        }
-    }
-    check_gen_units(listed, &found)
-}
-
-/// check_units on the names of the units gen wrote (`found`: the .c files of lift/out-app/gen/src without common.c).
-fn check_gen_units(listed: &[String], found: &BTreeSet<String>) -> Result<Vec<String>, String> {
-    let want: BTreeSet<String> = listed.iter().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-    let absent: Vec<&String> = want.difference(found).collect();
-    if !absent.is_empty() {
-        return Err(format!("the units of the compile lists are not written by gen: {absent:?}"));
-    }
-    let extra: Vec<String> = found.difference(&want).cloned().collect();
-    if let Some(name) = extra.iter().find(|n| !is_plugin_unit(n)) {
-        return Err(format!("gen wrote {name}, which the compile lists do not name and which is not a plugin unit (m<K>-<NN>.c)"));
-    }
-    Ok(extra)
-}
-
-/// `m<K>-<NN>.c`: the unit NN of the module K (the modules of the plugins come after the fixed ones).
-fn is_plugin_unit(name: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix('m').and_then(|r| r.strip_suffix(".c")).and_then(|r| r.split_once('-')).is_some_and(|(k, n)| digits(k) && digits(n))
-}
-
-/// The VAs of the functions that call the guest's setjmp (fe-decode setjmp-entries on the rebased DLL, the VAs of the report). Their landings are
-/// registered by the C code, so they are left out of the direct list with the `omit` column (Issue #1370: the automatic part of it).
-fn setjmp_entries(bin: &str, rebased: &str) -> Result<BTreeSet<u64>, String> {
-    let text = run_output(&[format!("{bin}/fe-decode"), "setjmp-entries".into(), rebased.into()], "fe-decode setjmp-entries")?;
-    text.lines().filter(|l| !l.trim().is_empty()).map(hex).collect()
-}
-
-fn run_output(argv: &[String], label: &str) -> Result<String, String> {
-    let out = Command::new(&argv[0]).args(&argv[1..]).output().map_err(|e| format!("{label}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{label}: {}", out.status));
-    }
-    String::from_utf8(out.stdout).map_err(|e| format!("{label}: {e}"))
-}
-
-fn run_cmd(argv: &[String], label: &str) -> Result<(), String> {
-    let status = Command::new(&argv[0]).args(&argv[1..]).status().map_err(|e| format!("{label}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{label}: {status}"))
-    }
+    let line = text
+        .lines()
+        .find(|l| l.contains(needle))
+        .ok_or_else(|| format!("{path}: no line with {needle:?}"))?;
+    let digits: String = line[line.find(needle).unwrap_or(0) + needle.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits
+        .parse::<usize>()
+        .map_err(|_| format!("{path}: no number after {needle:?}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     const BALANCE: &str = include_str!("../../../plugins/fruity-balance/plugin.tsv");
 
@@ -1042,14 +1036,19 @@ mod tests {
     /// character key is a name the engine has (the Formula Controller's stem is 63 characters, the Multiband Compressor's 67).
     #[test]
     fn a_key_of_255_characters_at_most_is_a_realmod_name() {
-        let row = |key: &str| format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\n{key}\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t本体\t{}\t10\tnone\t\t-\n", "a".repeat(64));
+        let row = |key: &str| {
+            format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\n{key}\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t本体\t{}\t10\tnone\t\t-\n", "a".repeat(64))
+        };
         let key = |len: usize| {
             let stem = "effects.fruity-formula-controller.";
             format!("{stem}{}.dll", "f".repeat(len - stem.len() - 4))
         };
         assert_eq!(key(100).len(), 100);
         for len in [100, 255] {
-            assert!(validate(&parse_plugin("x", &row(&key(len))).unwrap()).is_ok(), "a key of {len} characters");
+            assert!(
+                validate(&parse_plugin("x", &row(&key(len))).unwrap()).is_ok(),
+                "a key of {len} characters"
+            );
         }
         let err = validate(&parse_plugin("x", &row(&key(256))).unwrap()).unwrap_err();
         assert!(err.contains("the key is 255 characters at most"), "{err}");
@@ -1061,11 +1060,23 @@ mod tests {
         assert_eq!(d.name(), "effects.fruity-balance.fruity_balance_x64.dll");
         assert_eq!(d.installer_name(), "fruity balance_x64.dll");
         assert_eq!(extract_row(&d), "fruity balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\ta399cbe060ec3002a920f62fdcc2a2fb36bb1f3918281e01cdd5fc70724b8064");
-        assert_eq!(d.seed_file(), "lift/out-idle1/inputs/install/Plugins/Fruity/Effects/effects.fruity-balance.fruity_balance_x64.dll");
+        assert_eq!(
+            d.seed_file(),
+            "lift/out-idle1/inputs/install/Plugins/Fruity/Effects/effects.fruity-balance.fruity_balance_x64.dll"
+        );
         assert_eq!(seed_row(&d), "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\tlift/out-idle1/inputs/install/Plugins/Fruity/Effects/effects.fruity-balance.fruity_balance_x64.dll\ta399cbe060ec3002a920f62fdcc2a2fb36bb1f3918281e01cdd5fc70724b8064");
-        assert_eq!(d.suffix(), "plugins/fruity/effects/fruity balance/fruity balance_x64.dll");
+        assert_eq!(
+            d.suffix(),
+            "plugins/fruity/effects/fruity balance/fruity balance_x64.dll"
+        );
         assert_eq!(module_row(&d, 0x6800000, Some("lift/harness/hooks/fruity-delphi-effect-hook-points.txt")), "effects.fruity-balance.fruity_balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\t0x6800000\t--pdata --hook-points lift/harness/hooks/fruity-delphi-effect-hook-points.txt --extra-imports lift/harness/seeds/ship6-imports.txt\tplugins/fruity/effects/fruity balance/fruity balance_x64.dll");
-        assert_eq!(hyb_row(&d, 0x6800000), format!("{}\teffects.fruity-balance.fruity_balance_x64.6800000.dll\t--pdata", d.key));
+        assert_eq!(
+            hyb_row(&d, 0x6800000, None),
+            format!(
+                "{}\teffects.fruity-balance.fruity_balance_x64.6800000.dll\t--pdata",
+                d.key
+            )
+        );
         assert_eq!(d.hook, Hook::Existing);
         assert_eq!(d.omit, vec![0x2c13a0]);
     }
@@ -1080,13 +1091,24 @@ mod tests {
 
     #[test]
     fn the_filter_row_is_the_installer_file_and_its_entry_is_found_by_setjmp_entries() {
-        let d = parse_plugin("fruity-filter", include_str!("../../../plugins/fruity-filter/plugin.tsv")).unwrap().remove(0);
+        let d = parse_plugin(
+            "fruity-filter",
+            include_str!("../../../plugins/fruity-filter/plugin.tsv"),
+        )
+        .unwrap()
+        .remove(0);
         assert_eq!(d.name(), "effects.fruity-filter.fruity_filter_x64.dll");
         assert_eq!(d.installer_name(), "fruity filter_x64.dll");
-        assert_eq!(d.sha256, "f4801444224236132b61983b7b81d0d3f89395085a1dc5430653a5edb7273d6c");
+        assert_eq!(
+            d.sha256,
+            "f4801444224236132b61983b7b81d0d3f89395085a1dc5430653a5edb7273d6c"
+        );
         assert_eq!(d.size, 3780608);
         assert_eq!(d.hook, Hook::Existing);
-        assert!(d.omit.is_empty(), "the entry 0x2cdf20 comes from fe-decode setjmp-entries (run_list), not from the omit column");
+        assert!(
+            d.omit.is_empty(),
+            "the entry 0x2cdf20 comes from fe-decode setjmp-entries (run_list), not from the omit column"
+        );
     }
 
     #[test]
@@ -1094,7 +1116,10 @@ mod tests {
         let rows = parse_seeds("reverb", include_str!("../../../plugins/reverb/seeds.tsv")).unwrap();
         assert_eq!(rows.len(), 28);
         assert!(rows.iter().all(|(k, _)| k == "reverb_x64.dll"));
-        assert!(rows.contains(&("reverb_x64.dll".to_string(), 0x17ef0)), "the first entry of the function table at RVA 0x628d0");
+        assert!(
+            rows.contains(&("reverb_x64.dll".to_string(), 0x17ef0)),
+            "the first entry of the function table at RVA 0x628d0"
+        );
         let mut distinct: Vec<u64> = rows.iter().map(|(_, r)| *r).collect();
         distinct.sort_unstable();
         distinct.dedup();
@@ -1144,14 +1169,27 @@ mod tests {
 
     #[test]
     fn the_hook_points_of_balance_are_the_three_of_the_delphi_runtime() {
-        let rvas = rvas_of_hook_file(include_str!("../../../harness/hooks/fruity-delphi-effect-hook-points.txt")).unwrap();
-        assert_eq!(rvas.iter().map(|r| 0x6800000 + r).collect::<Vec<u64>>(), vec![0x6817bc0, 0x6831d70, 0x6831d90]);
+        let rvas = rvas_of_hook_file(include_str!(
+            "../../../harness/hooks/fruity-delphi-effect-hook-points.txt"
+        ))
+        .unwrap();
+        assert_eq!(
+            rvas.iter().map(|r| 0x6800000 + r).collect::<Vec<u64>>(),
+            vec![0x6817bc0, 0x6831d70, 0x6831d90]
+        );
     }
 
     #[test]
     fn fixture_plugins_read_in_key_order_and_their_bases_follow_the_fixed_end() {
         let dlls = read_plugins_from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugins")).unwrap();
-        assert_eq!(dlls.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["effects.dummy-one.dummy_one_x64.dll", "effects.dummy-two.dummy_two_x64.dll", "generators.dummy-two.engine_x64.dll"]);
+        assert_eq!(
+            dlls.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(),
+            [
+                "effects.dummy-one.dummy_one_x64.dll",
+                "effects.dummy-two.dummy_two_x64.dll",
+                "generators.dummy-two.engine_x64.dll"
+            ]
+        );
         assert_eq!(dlls[2].hook, Hook::Rva(vec![0x17bc0, 0x31d70, 0x31d90]));
         assert_eq!(dlls[2].args, vec!["--pdata".to_string()]);
         assert_eq!(dlls[2].omit, vec![0x5000]);
@@ -1164,7 +1202,9 @@ mod tests {
     #[test]
     fn bad_rows_stop_the_plugins() {
         let good = "key\tguest\trole\tsha256\tsize\thook\targs\tomit\n";
-        let row = |k: &str, role: &str, sha: &str, size: &str, hook: &str| format!("{good}{k}\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t{role}\t{sha}\t{size}\t{hook}\t\t-\n");
+        let row = |k: &str, role: &str, sha: &str, size: &str, hook: &str| {
+            format!("{good}{k}\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t{role}\t{sha}\t{size}\t{hook}\t\t-\n")
+        };
         let sha = "a".repeat(64);
         assert!(parse_plugin("x", &row("a.b", "本体", &sha, "10", "none")).is_ok());
         assert!(parse_plugin("x", &row("a.b", "主", &sha, "10", "none")).is_err());
@@ -1181,8 +1221,13 @@ mod tests {
 
     #[test]
     fn the_omit_column_is_rvas_or_a_dash_and_the_row_has_eight_fields() {
-        let row = |omit: &str| format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\na.b\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t本体\t{}\t10\tnone\t\t{omit}\n", "a".repeat(64));
-        assert_eq!(parse_plugin("x", &row("0x2c13a0,0x10")).unwrap()[0].omit, vec![0x2c13a0, 0x10]);
+        let row = |omit: &str| {
+            format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\na.b\tPlugins\\Fruity\\Effects\\X\\X_x64.dll\t本体\t{}\t10\tnone\t\t{omit}\n", "a".repeat(64))
+        };
+        assert_eq!(
+            parse_plugin("x", &row("0x2c13a0,0x10")).unwrap()[0].omit,
+            vec![0x2c13a0, 0x10]
+        );
         assert!(parse_plugin("x", &row("-")).unwrap()[0].omit.is_empty());
         assert!(parse_plugin("x", &row("")).is_err());
         assert!(parse_plugin("x", &row("zz")).is_err());
@@ -1193,51 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn the_plugins_units_are_the_mk_nn_names_beyond_the_fixed_lists() {
-        assert!(is_plugin_unit("m11-06.c"));
-        assert!(is_plugin_unit("m10-00.c"));
-        assert!(!is_plugin_unit("fle-acm.c"));
-        assert!(!is_plugin_unit("m11-06.o"));
-        assert!(!is_plugin_unit("mx-00.c"));
-    }
-
-    /// Issue #1525: a plugin of two DLLs (a main DLL and a helper) gets the module numbers K and K+1 after the fixed modules (the rows of
-    /// lift/harness/b2d2/modules.tsv), in the order of the keys. gen writes units 00..03 of the main module and unit 00 of the helper (as the
-    /// Edison run of #1435 did). The listed units are those of the fixed modules, so the check passes, and the plugin's units are the extra ones.
-    #[test]
-    fn the_units_of_a_two_dll_plugin_are_extra_units_and_the_listed_ones_still_stop() {
-        let sha = "a".repeat(64);
-        let text = format!(
-            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.edison.edison_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\Edison_x64.dll\t本体\t{sha}\t10\tnone\t\t-\neffects.edison.testdll_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\TestDll_x64.dll\t補助\t{sha}\t20\tnone\t\t-\n"
-        );
-        let mut keys: Vec<String> = parse_plugin("edison", &text).unwrap().into_iter().map(|d| d.key).collect();
-        keys.sort();
-        assert_eq!(keys, ["effects.edison.edison_x64.dll", "effects.edison.testdll_x64.dll"]);
-        let fixed = include_str!("../../../harness/b2d2/modules.tsv").lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
-        let (main, helper) = (fixed + 1, fixed + 2);
-        let listed: Vec<String> = include_str!("../../../harness/two/plain-units.txt").split_whitespace().chain(include_str!("../../../harness/two/ai-units.txt").split_whitespace()).map(String::from).collect();
-        let module_of = |k: usize| format!("m{k}-");
-        let mut written: BTreeSet<String> = listed
-            .iter()
-            .map(|p| p.rsplit('/').next().unwrap_or_default().to_string())
-            .filter(|u| !u.starts_with(&module_of(main)) && !u.starts_with(&module_of(helper)))
-            .collect();
-        written.extend((0..4).map(|n| format!("m{main}-{n:02}.c")));
-        written.insert(format!("m{helper}-00.c"));
-        let extra = check_gen_units(&listed, &written).unwrap();
-        let mut expected: Vec<String> = (0..4).map(|n| format!("m{main}-{n:02}.c")).chain([format!("m{helper}-00.c")]).collect();
-        expected.sort();
-        assert_eq!(extra, expected);
-        written.remove("m1-00.c");
-        assert!(check_gen_units(&listed, &written).is_err(), "a listed unit that gen does not write must still stop the build");
-    }
-
-    #[test]
-    fn the_omit_vas_leave_the_direct_list() {
-        let ok: BTreeSet<u64> = [0x10, 0x20, 0x30].into_iter().collect();
-        let left_out = vas_of("0x20,0x99").unwrap();
-        assert_eq!(direct_list(&ok, &left_out), vec![0x10, 0x30]);
-        assert_eq!(direct_list(&ok, &vas_of("-").unwrap()), vec![0x10, 0x20, 0x30]);
+    fn vas_text_formats_hex_list_or_dash() {
         assert_eq!(vas_text(&[0x2c13a0, 0x6ac13a0]), "0x2c13a0,0x6ac13a0");
         assert_eq!(vas_text(&[]), "-");
     }
@@ -1245,8 +1246,15 @@ mod tests {
     #[test]
     fn the_global_base_is_the_one_of_the_link() {
         let link = include_str!("../../../harness/web/link.rsp");
-        assert!(link.lines().any(|l| l == format!("-sGLOBAL_BASE={GLOBAL_BASE}")), "link.rsp must have -sGLOBAL_BASE={GLOBAL_BASE}");
-        assert!(link.lines().any(|l| l == format!("-sINITIAL_MEMORY={}", GLOBAL_BASE + 384 * 1024 * 1024)), "link.rsp must have -sINITIAL_MEMORY = GLOBAL_BASE + 384 MiB");
+        assert!(
+            link.lines().any(|l| l == format!("--global-base={GLOBAL_BASE}")),
+            "link.rsp must have --global-base={GLOBAL_BASE}"
+        );
+        assert!(
+            link.lines()
+                .any(|l| l == format!("--initial-memory={}", GLOBAL_BASE + 384 * 1024 * 1024)),
+            "link.rsp must have --initial-memory = GLOBAL_BASE + 384 MiB"
+        );
     }
 
     /// Issue #1573: the rows of modules.tsv may be 512 (the realmod table, the cursor handles, the main's arrays; the unwinder's IMG_MAX is the exe
@@ -1257,7 +1265,10 @@ mod tests {
         for (path, needle) in LIMITS {
             assert_eq!(limit_of(&format!("{root}/{path}"), needle).unwrap(), 512, "{path}");
         }
-        assert_eq!(limit_of(&format!("{root}/lift/runtime/fle_seh.c"), "#define IMG_MAX ").unwrap(), 513);
+        assert_eq!(
+            limit_of(&format!("{root}/lift/runtime/fle_seh.c"), "#define IMG_MAX ").unwrap(),
+            513
+        );
     }
 
     /// Issue #1559: the linear memory above GLOBAL_BASE after the welcome flows A to D is 1,778,057,216 B on the runner (1,773,600,768 B at the first idle), so
@@ -1267,7 +1278,12 @@ mod tests {
     #[test]
     fn start_up_the_measured_data_and_heap_end_below_2_gib() {
         const MEASURED_DATA_AND_HEAP: u64 = 799_604_736;
-        assert!(GLOBAL_BASE + MEASURED_DATA_AND_HEAP < 0x8000_0000, "GLOBAL_BASE + the measured data and heap is past 2 GiB: audit the page's signed reads (app/src/engine/worker.ts) first");
+        const {
+            assert!(
+                GLOBAL_BASE + MEASURED_DATA_AND_HEAP < 0x8000_0000,
+                "GLOBAL_BASE + the measured data and heap is past 2 GiB: audit the page's signed reads (app/src/engine/worker.ts) first"
+            );
+        }
     }
 
     /// A scratch folder of a test: it is removed before the test and when the test ends (also when it fails).
@@ -1304,7 +1320,10 @@ mod tests {
     /// `<kind>.<kind>-<folder>.<file>`, so the keys differ, and the guest paths are the same. A folder that the copy has already (lift/plugins
     /// has 12 of the wave's folders since Issue #1440) is kept as it is: it is the same folder.
     fn write_wave_folders(table: &str, state: &str) {
-        let folders: Vec<String> = fs::read_dir(table).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let folders: Vec<String> = fs::read_dir(table)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         let name_of = |folder: &str| folder.split_once('-').unwrap().1.to_string();
         for folder in &folders {
             let kind = folder.split_once('-').unwrap().0;
@@ -1325,7 +1344,20 @@ mod tests {
             match line.split_once('\t') {
                 Some((key, rest)) if key != "key" => {
                     let guest = rest.split('\t').next().unwrap_or_default();
-                    let file: String = guest.rsplit('\\').next().unwrap_or_default().to_lowercase().chars().map(|c| if matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-') { c } else { '_' }).collect();
+                    let file: String = guest
+                        .rsplit('\\')
+                        .next()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| {
+                            if matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
                     out.push_str(&format!("{kind}.{dir}.{file}\t{rest}\n"));
                 }
                 _ => out.push_str(&format!("{line}\n")),
@@ -1342,26 +1374,45 @@ mod tests {
     fn the_second_wave_is_160_dlls_and_fits_the_image_area() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-plugins");
         let _scratch = Scratch::new(root);
-        let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/plugin-layout/wave2-plugins.mjs");
+        let tool = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tools/plugin-layout/wave2-plugins.mjs"
+        );
         let table = format!("{root}/table");
-        assert!(Command::new("node").args([tool, table.as_str()]).status().expect("node").success());
+        assert!(Command::new("node")
+            .args([tool, table.as_str()])
+            .status()
+            .expect("node")
+            .success());
         let wave = read_rows_from(&table).unwrap();
         assert_eq!(wave.len(), 159);
         assert_eq!(wave.iter().filter(|d| d.main).count(), 131);
         assert_eq!(wave.iter().map(|d| d.size).sum::<u64>(), 602_251_576);
         let state = format!("{root}/state");
-        copy_dir(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")), Path::new(&state));
+        copy_dir(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")),
+            Path::new(&state),
+        );
         write_wave_folders(&table, &state);
-        let has_ilsvg = read_rows_from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")).unwrap().iter().any(|d| d.plugin == "ilsvg");
+        let has_ilsvg = read_rows_from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins"))
+            .unwrap()
+            .iter()
+            .any(|d| d.plugin == "ilsvg");
         let want_dlls = 165 + usize::from(has_ilsvg);
         assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's .exe, LAMEenc, optional ILSvg) and the wave's 159 rows");
         let stale = format!("{root}/stale");
         fs::create_dir_all(format!("{stale}/old")).unwrap();
         fs::write(format!("{stale}/old/plugin.tsv"), format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.old.old_x64.dll\tPlugins\\Fruity\\Effects\\Old\\Old_x64.dll\t本体\t{}\t10\tnone\t\t-\n", "a".repeat(64))).unwrap();
-        assert!(second_wave_dlls(&stale, &wave).unwrap_err().contains("out of date"), "a row that is neither in the table nor in the first wave's folders must stop the test");
+        assert!(
+            second_wave_dlls(&stale, &wave).unwrap_err().contains("out of date"),
+            "a row that is neither in the table nor in the first wave's folders must stop the test"
+        );
         let sizes_text = include_str!("../../../../inputs/plugin-image-sizes.tsv");
         let image_of = |d: &Dll| -> u64 {
-            let line = sizes_text.lines().find(|l| l.split('\t').next() == Some(d.sha256.as_str())).unwrap_or_else(|| panic!("{}: no SizeOfImage row", d.key));
+            let line = sizes_text
+                .lines()
+                .find(|l| l.split('\t').next() == Some(d.sha256.as_str()))
+                .unwrap_or_else(|| panic!("{}: no SizeOfImage row", d.key));
             line.split('\t').nth(2).unwrap().parse().unwrap()
         };
         for plugins in [state.as_str(), concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")] {
@@ -1370,10 +1421,21 @@ mod tests {
             let sizes: Vec<u64> = dlls.iter().map(image_of).collect();
             let bases = assign_bases(0xC1CF000, &sizes).expect("the images fit below GLOBAL_BASE");
             assert_eq!(bases[0], 0xC1D0000);
-            let wave_total: u64 = dlls.iter().filter(|d| d.plugin != "fruity-balance" && d.plugin != "fruity-filter" && d.plugin != "ilsvg" && !d.is_exe()).map(|d| align_up(image_of(d), ALIGN)).sum();
+            let wave_total: u64 = dlls
+                .iter()
+                .filter(|d| {
+                    d.plugin != "fruity-balance" && d.plugin != "fruity-filter" && d.plugin != "ilsvg" && !d.is_exe()
+                })
+                .map(|d| align_up(image_of(d), ALIGN))
+                .sum();
             assert_eq!(wave_total, 748_158_976 + 524_288 + 720_896, "the wave's 748,158,976 B, Reverb's 516,096 B (aligned: 524,288) and LAMEenc's 671,744 B (aligned: 720,896) of SizeOfImage");
             for pair in bases.windows(2).zip(sizes.iter()) {
-                assert!(pair.0[1] >= pair.0[0] + align_up(*pair.1, ALIGN), "the images at {:#x} and {:#x} overlap", pair.0[0], pair.0[1]);
+                assert!(
+                    pair.0[1] >= pair.0[0] + align_up(*pair.1, ALIGN),
+                    "the images at {:#x} and {:#x} overlap",
+                    pair.0[0],
+                    pair.0[1]
+                );
             }
             assert!(bases.iter().all(|b| b % ALIGN == 0));
             assert!(*bases.last().unwrap() + align_up(*sizes.last().unwrap(), ALIGN) <= GLOBAL_BASE);
@@ -1386,12 +1448,23 @@ mod tests {
     fn second_wave_dlls(plugins: &str, table: &[Dll]) -> Result<Vec<Dll>, String> {
         let rows = read_rows_from(plugins)?;
         let table_guests: BTreeSet<String> = table.iter().map(|d| d.guest.to_lowercase()).collect();
-        if let Some(d) = rows.iter().find(|d| !table_guests.contains(&d.guest.to_lowercase()) && !first_wave_folder(&d.guest)) {
-            return Err(format!("{plugins}: {} ({}) is neither in the table nor in the first wave's folders: the table is out of date", d.key, d.guest));
+        if let Some(d) = rows
+            .iter()
+            .find(|d| !table_guests.contains(&d.guest.to_lowercase()) && !first_wave_folder(&d.guest))
+        {
+            return Err(format!(
+                "{plugins}: {} ({}) is neither in the table nor in the first wave's folders: the table is out of date",
+                d.key, d.guest
+            ));
         }
         let folder_guests: BTreeSet<String> = rows.iter().map(|d| d.guest.to_lowercase()).collect();
         let mut dlls = rows;
-        dlls.extend(table.iter().filter(|d| !folder_guests.contains(&d.guest.to_lowercase())).cloned());
+        dlls.extend(
+            table
+                .iter()
+                .filter(|d| !folder_guests.contains(&d.guest.to_lowercase()))
+                .cloned(),
+        );
         dlls.sort_by(|a, b| a.key.cmp(&b.key));
         validate(&dlls)?;
         Ok(dlls)
@@ -1401,7 +1474,16 @@ mod tests {
     /// Reverb_x64.dll (Issue #1429, a helper of Sytrus in Shared) is in lift/plugins too, and not in the table. The Plugin Manager's .exe (Issue #1499)
     /// is in lift/plugins too, and not in the table. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 8] = [r"Plugins\Fruity\Effects\Fruity Balance", r"Plugins\Fruity\Effects\Fruity Filter", r"Plugins\Fruity\Effects\Fruity Delay 2", r"Plugins\Fruity\Generators\Sytrus", r"Shared\Reverb_x64.dll", r"System\Tools\Plugin Manager\PluginManager.exe", r"Shared\LAMEenc_x64.dll", r"Shared\ILSvg_x64.dll"];
+        const FIRST_WAVE: [&str; 8] = [
+            r"Plugins\Fruity\Effects\Fruity Balance",
+            r"Plugins\Fruity\Effects\Fruity Filter",
+            r"Plugins\Fruity\Effects\Fruity Delay 2",
+            r"Plugins\Fruity\Generators\Sytrus",
+            r"Shared\Reverb_x64.dll",
+            r"System\Tools\Plugin Manager\PluginManager.exe",
+            r"Shared\LAMEenc_x64.dll",
+            r"Shared\ILSvg_x64.dll",
+        ];
         let folder = guest.split('\\').take(4).collect::<Vec<&str>>().join("\\");
         FIRST_WAVE.iter().any(|f| f.eq_ignore_ascii_case(&folder))
     }
@@ -1422,7 +1504,11 @@ mod tests {
     const BLUR_SHA: &str = "5840b4347a0fdbc0dfe37d2fc372a2d181ea00b1fed6c9073268b729ca225030";
 
     fn installer() -> BTreeMap<String, (u64, String)> {
-        installer_list(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../inputs/fl-installer-files.tsv")).unwrap()
+        installer_list(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../inputs/fl-installer-files.tsv"
+        ))
+        .unwrap()
     }
 
     fn plugins_dir() -> &'static str {
@@ -1441,13 +1527,33 @@ mod tests {
         let pack = pack_args("--args\nx\n", &[], &data).unwrap();
         assert!(pack.ends_with("--lazy-file\nlift/out-app/host/plugins/Plugins/Fruity/Effects/Edison/Data/Maps/Blur_-_alt.fnv=seed/plugins/Plugins/Fruity/Effects/Edison/Data/Maps/Blur_-_alt.fnv\n"));
         let refused = |text: String| validate_data(&parse_data("edison", &text).unwrap(), &[], &installer()).is_err();
-        assert!(refused(format!("{head}{guest}\t{guest}\t{}\t152\n", "a".repeat(64))), "a sha256 that the list does not have");
-        assert!(refused(format!("{head}{guest}\t{guest}\t{BLUR_SHA}\t153\n")), "a size that the list does not have");
-        assert!(refused(format!("{head}{guest}\tPlugins\\Fruity\\Effects\\Edison\\Data\\Maps\\Other.fnv\t{BLUR_SHA}\t152\n")), "an installer row that is not the guest path");
+        assert!(
+            refused(format!("{head}{guest}\t{guest}\t{}\t152\n", "a".repeat(64))),
+            "a sha256 that the list does not have"
+        );
+        assert!(
+            refused(format!("{head}{guest}\t{guest}\t{BLUR_SHA}\t153\n")),
+            "a size that the list does not have"
+        );
+        assert!(
+            refused(format!(
+                "{head}{guest}\tPlugins\\Fruity\\Effects\\Edison\\Data\\Maps\\Other.fnv\t{BLUR_SHA}\t152\n"
+            )),
+            "an installer row that is not the guest path"
+        );
         assert!(refused(format!("{head}Plugins\\Fruity\\Effects\\Edison\\Data\\Scripts\\Examples\\testdll_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\Data\\Scripts\\Examples\\testdll_x64.dll\t{BLUR_SHA}\t152\n")), "a DLL");
-        assert!(parse_data("edison", "guest\tinstaller\tsha256\n").is_err(), "a header of 3 columns");
-        assert!(parse_data("edison", &format!("{head}{guest}\t{guest}\t{BLUR_SHA}\t0\n")).is_err(), "a size of 0");
-        assert!(validate_data(&[data[0].clone(), data[0].clone()], &[], &installer()).is_err(), "a guest path listed twice");
+        assert!(
+            parse_data("edison", "guest\tinstaller\tsha256\n").is_err(),
+            "a header of 3 columns"
+        );
+        assert!(
+            parse_data("edison", &format!("{head}{guest}\t{guest}\t{BLUR_SHA}\t0\n")).is_err(),
+            "a size of 0"
+        );
+        assert!(
+            validate_data(&[data[0].clone(), data[0].clone()], &[], &installer()).is_err(),
+            "a guest path listed twice"
+        );
     }
 
     /// The Sytrus Data (109 files, lift/plugins/sytrus/data.tsv): the rows the shared seed table had (#1414), with the same host files and SHA-256s.
@@ -1469,17 +1575,33 @@ mod tests {
     fn wave2_data_tsv() -> String {
         let classes = include_str!("../../../../inputs/plugin-classes.tsv");
         let list = include_str!("../../../../inputs/fl-installer-files.tsv");
-        let first_wave = ["Plugins\\Fruity\\Effects\\Fruity Balance", "Plugins\\Fruity\\Effects\\Fruity Filter", "Plugins\\Fruity\\Effects\\Fruity Delay 2", "Plugins\\Fruity\\Generators\\Sytrus"];
+        let first_wave = [
+            "Plugins\\Fruity\\Effects\\Fruity Balance",
+            "Plugins\\Fruity\\Effects\\Fruity Filter",
+            "Plugins\\Fruity\\Effects\\Fruity Delay 2",
+            "Plugins\\Fruity\\Generators\\Sytrus",
+        ];
         let folder = |path: &str| path.split('\\').take(4).collect::<Vec<&str>>().join("\\");
-        let vfx: BTreeSet<String> = classes.lines().skip(1).filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            (f.get(8) == Some(&"yes")).then(|| folder(f[0]))
-        }).collect();
+        let vfx: BTreeSet<String> = classes
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f.get(8) == Some(&"yes")).then(|| folder(f[0]))
+            })
+            .collect();
         let mut out = String::from("guest\tinstaller\tsha256\tsize\n");
-        for line in list.lines().filter(|l| !l.starts_with('#') && !l.starts_with("guest\t")) {
+        for line in list
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("guest\t"))
+        {
             let f: Vec<&str> = line.split('\t').collect();
             let p: Vec<&str> = f[0].split('\\').collect();
-            let own = p.len() >= 6 && p[0] == "Plugins" && p[1] == "Fruity" && p[4] == "Data" && !f[0].to_lowercase().ends_with(".dll");
+            let own = p.len() >= 6
+                && p[0] == "Plugins"
+                && p[1] == "Fruity"
+                && p[4] == "Data"
+                && !f[0].to_lowercase().ends_with(".dll");
             if own && !vfx.contains(&folder(f[0])) && !first_wave.contains(&folder(f[0]).as_str()) {
                 out.push_str(&format!("{}\t{}\t{}\t{}\n", f[0], f[0], f[2], f[1]));
             }
@@ -1488,7 +1610,10 @@ mod tests {
     }
 
     fn wave2_dlls(dir: &str) -> Vec<Dll> {
-        let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/plugin-layout/wave2-plugins.mjs");
+        let tool = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tools/plugin-layout/wave2-plugins.mjs"
+        );
         let _ = fs::remove_dir_all(dir);
         assert!(Command::new("node").args([tool, dir]).status().expect("node").success());
         let wave = read_rows_from(dir);
@@ -1511,31 +1636,72 @@ mod tests {
         assert_eq!(wave.len(), 551);
         assert_eq!(wave.iter().map(|d| d.size).sum::<u64>(), 9_438_441);
 
-        let dlls = second_wave_dlls(plugins_dir(), &wave2_dlls(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-count"))).unwrap();
+        let dlls = second_wave_dlls(
+            plugins_dir(),
+            &wave2_dlls(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-wave2-count")),
+        )
+        .unwrap();
         validate(&dlls).unwrap();
         let mut data = read_data_from(plugins_dir()).unwrap();
         let folder_guests: BTreeSet<String> = data.iter().map(|d| d.guest.to_lowercase()).collect();
-        data.extend(wave.into_iter().filter(|d| !folder_guests.contains(&d.guest.to_lowercase())));
+        data.extend(
+            wave.into_iter()
+                .filter(|d| !folder_guests.contains(&d.guest.to_lowercase())),
+        );
         data.sort_by(|a, b| a.guest.cmp(&b.guest));
         validate_data(&data, &dlls, &installer()).unwrap();
         assert_eq!(data.len(), 660);
 
-        let fixed_seed = read_text(concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/seeds/vfs-seed-idle1.tsv")).unwrap();
+        let fixed_seed = read_text(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../harness/seeds/vfs-seed-idle1.tsv"
+        ))
+        .unwrap();
         let seed = seed_table(&fixed_seed, &dlls, &data);
         let plugins: BTreeSet<&str> = dlls.iter().map(|d| d.plugin.as_str()).collect();
-        let seed_rows = seed.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count() + plugins.len();
-        let lazy_rows = seed.lines().filter(|l| l.split('\t').nth(1).is_some_and(|h| h.starts_with(LAZY_FILE))).count();
+        let seed_rows = seed
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .count()
+            + plugins.len();
+        let lazy_rows = seed
+            .lines()
+            .filter(|l| l.split('\t').nth(1).is_some_and(|h| h.starts_with(LAZY_FILE)))
+            .count();
         let pairs: Vec<(&Dll, u64)> = dlls.iter().map(|d| (d, 0u64)).collect();
         let fixed_pack = read_text(concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/web/pack.args")).unwrap();
         let pack = pack_args(&fixed_pack, &pairs, &data).unwrap();
-        let lazy_items = pack.lines().filter(|l| *l == "--lazy-dll" || *l == "--lazy-file").count() + 1;
+        let lazy_items = pack
+            .lines()
+            .filter(|l| *l == "--lazy-dll" || *l == "--lazy-file")
+            .count()
+            + 1;
 
-        let streams = limit_of(concat!(env!("CARGO_MANIFEST_DIR"), "/../../runtime/fle_vfs.c"), "#define LAZY_MAX_STREAMS ").unwrap();
-        let reg = limit_of(concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/vfs_lazy.h"), "#define VL_REG_MAX ").unwrap();
-        let entries = limit_of(concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/vfs_seed.h"), "#define VS_MAX_ENTRIES ").unwrap();
-        let items = limit_of(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../app/src/bundle/manifest.ts"), "lazy: { type: 'array', maxItems: ").unwrap();
+        let streams = limit_of(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../runtime/fle_vfs.c"),
+            "#define LAZY_MAX_STREAMS ",
+        )
+        .unwrap();
+        let reg = limit_of(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/vfs_lazy.h"),
+            "#define VL_REG_MAX ",
+        )
+        .unwrap();
+        let entries = limit_of(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/vfs_seed.h"),
+            "#define VS_MAX_ENTRIES ",
+        )
+        .unwrap();
+        let items = limit_of(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../../app/src/bundle/manifest.ts"),
+            "lazy: { type: 'array', maxItems: ",
+        )
+        .unwrap();
         eprintln!("plugins: with the second wave's Data: lazy items {lazy_items} of {items}; seed rows {seed_rows} of {entries}; lazy rows {lazy_rows} of {} streams", streams.min(reg));
-        assert!(lazy_rows <= streams.min(reg), "the lazy rows of the seed table are one stream each");
+        assert!(
+            lazy_rows <= streams.min(reg),
+            "the lazy rows of the seed table are one stream each"
+        );
         assert!(seed_rows <= entries, "the seed table's rows");
         assert!(lazy_items <= items, "the lazy files of the manifest");
     }
@@ -1560,32 +1726,50 @@ mod tests {
         fs::write(&seed, "kept").unwrap();
         fs::write(&host, "xyz").unwrap();
         seed_copies(&tree, &dlls).unwrap();
-        assert_eq!(fs::read_to_string(&seed).unwrap(), "kept", "a seed file that is there is not touched");
+        assert_eq!(
+            fs::read_to_string(&seed).unwrap(),
+            "kept",
+            "a seed file that is there is not touched"
+        );
         fs::remove_file(&seed).unwrap();
         let err = seed_copies(&tree, &dlls).unwrap_err();
         assert!(err.contains("SHA-256") && err.contains(d.key.as_str()), "{err}");
-        assert!(!Path::new(&seed).exists(), "a host file with another SHA-256 is not copied");
+        assert!(
+            !Path::new(&seed).exists(),
+            "a host file with another SHA-256 is not copied"
+        );
         let exe = parse_plugin("pm", &format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\npm.pluginmanager.dll\tSystem\\Tools\\Plugin Manager\\PluginManager.exe\t補助\t{sha_abc}\t3\tnone\t\t-\n")).unwrap();
         seed_copies(&tree, &exe).unwrap();
-        assert!(!Path::new(&format!("{tree}/{}", exe[0].seed_file())).exists(), "an .exe has no seed row, so no seed file");
+        assert!(
+            !Path::new(&format!("{tree}/{}", exe[0].seed_file())).exists(),
+            "an .exe has no seed row, so no seed file"
+        );
     }
 
-    /// Issue #1395 (the args of a plugin row): `--reloc-seeds` and `--rva-tables FILE` reach fe-lift (module_row, gen-all), the hybrid's
-    /// fe-wasmgen (hyb_row) and the lists stage's fe-wasmgen (list_argv), with the table's path as the row gives it (the repository root).
+    /// Issue #1395 (the args of a plugin row): `--reloc-seeds` and `--rva-tables FILE` reach module_row and hyb_row, with the table's path as the row gives it (the repository root).
     #[test]
-    fn the_rva_table_args_of_a_row_reach_fe_lift_the_hybrid_and_the_lists_stage() {
+    fn the_rva_table_args_of_a_row_reach_module_and_hybrid() {
         let text = format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\nreal.lame.lame_x64.dll\tPlugins\\Fruity\\Effects\\Lame\\Lame_x64.dll\t本体\t{}\t10\tnone\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt\t-\n", "a".repeat(64));
         let d = parse_plugin("lame", &text).unwrap().remove(0);
-        let want = ["--pdata", "--reloc-seeds", "--rva-tables", "lift/plugins/lame/rva-tables.txt"];
+        let want = [
+            "--pdata",
+            "--reloc-seeds",
+            "--rva-tables",
+            "lift/plugins/lame/rva-tables.txt",
+        ];
         assert_eq!(d.args, want);
         let row = module_row(&d, 0x6800000, None);
-        assert!(row.contains("\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt --extra-imports "), "{row}");
-        assert_eq!(hyb_row(&d, 0x6800000), format!("{}\t{}\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt", d.key, d.rebased(0x6800000)));
-        let n0 = include_str!("../../../harness/hyb/n0.args");
-        let argv = list_argv("lift/out-app/plugins/work", "lift/out-app/plugins/work/x.6800000.dll", "lift/out-app/plugins/work/x.wasm", &d.args.join(" "), n0, "r.tsv");
-        assert_eq!(argv[0], "lift/out-app/plugins/work/fe-wasmgen");
-        assert!(argv.windows(want.len()).any(|w| w.iter().map(String::as_str).eq(want)), "{argv:?}");
-        assert_eq!(argv.last().map(String::as_str), Some("r.tsv"));
-        assert_eq!(argv.iter().filter(|a| a.as_str() == "--report").count(), 1);
+        assert!(
+            row.contains("\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt --extra-imports "),
+            "{row}"
+        );
+        assert_eq!(
+            hyb_row(&d, 0x6800000, None),
+            format!(
+                "{}\t{}\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt",
+                d.key,
+                d.rebased(0x6800000)
+            )
+        );
     }
 }

@@ -17,13 +17,31 @@
 #include "fle_ai.h"
 #include "fle_flags.h"
 
+/* Per-worker OS thread identity (1 on dedicated OS Web Worker pthreads, 0 on cooperative worker 0). */
+_Thread_local int fle_is_os_worker __attribute__((weak)) = 0;
+
 #ifdef FLE_LOWREGS
 #include "fle_lowregs.h"
 static inline void *fle_xmm_state_ptr(void) { return fle_ctx + FLE_CTX_X; }
 #else
+struct fle_landing;
 extern uint64_t R[16];
 extern void *fle_xmm_native_ptr(void) __attribute__((weak));
 static inline void *fle_xmm_state_ptr(void) { return fle_xmm_native_ptr ? fle_xmm_native_ptr() : NULL; }
+__attribute__((weak)) uint32_t fle_mxcsr_native = 0x1F80;
+__attribute__((weak)) uint64_t fle_progress_count_native = 0;
+__attribute__((weak)) uint64_t fle_progress_limit_native = UINT64_MAX;
+__attribute__((weak)) struct fle_landing *fle_landing_top_native = 0;
+__attribute__((weak)) uint8_t *fle_teb_cur_native = 0;
+__attribute__((weak)) uint64_t *fle_tls_cur_native = 0;
+__attribute__((weak)) uint32_t fle_cur_tid_native = 0;
+#define fle_mxcsr          fle_mxcsr_native
+#define fle_progress_count fle_progress_count_native
+#define fle_progress_limit fle_progress_limit_native
+#define fle_landing_top    fle_landing_top_native
+#define fle_teb_cur        fle_teb_cur_native
+#define fle_tls_cur        fle_tls_cur_native
+#define fle_cur_tid        fle_cur_tid_native
 #endif
 
 /* Guest addresses are 64-bit values used as host addresses (identity map). On wasm32 (emscripten) a host address

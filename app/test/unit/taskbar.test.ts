@@ -11,13 +11,22 @@ import { TaskbarReport } from '../../src/engine/taskbar-report.ts';
 
 class FakeButton extends EventTarget implements RestoreButton {
   hidden: boolean | string = true;
-  click(): void { if (!this.hidden) this.dispatchEvent(new Event('click')); }   // a hidden button gets no click (display: none)
+  click(): void {
+    if (!this.hidden) this.dispatchEvent(new Event('click'));
+  } // a hidden button gets no click (display: none)
 }
 function make() {
   const button = new FakeButton();
   const sent: RawInput[] = [];
   let focused = 0;
-  const t = new TaskbarRestore(button, { send: (ev) => { sent.push(ev); }, focusDesktop: () => { focused++; } });
+  const t = new TaskbarRestore(button, {
+    send: (ev) => {
+      sent.push(ev);
+    },
+    focusDesktop: () => {
+      focused++;
+    },
+  });
   return { button, t, sent, focused: () => focused };
 }
 
@@ -40,7 +49,9 @@ describe('TaskbarRestore', () => {
   });
   it('is one button: a repeated report changes nothing, a report of another window moves it, 0 hides it again (not shown twice)', () => {
     const { button, t, sent } = make();
-    t.update(5); t.update(5); t.update(5);
+    t.update(5);
+    t.update(5);
+    t.update(5);
     expect(t.window).toBe(5);
     expect(button.hidden).toBe(false);
     t.update(9);
@@ -56,7 +67,8 @@ describe('TaskbarRestore', () => {
   it('a press while the engine has not reported the restore yet may be repeated: each press is one SC_RESTORE (the engine restores a restored window to itself)', () => {
     const { button, t, sent } = make();
     t.update(3);
-    button.click(); button.click();
+    button.click();
+    button.click();
     expect(sent.length).toBe(2);
     expect(t.presses).toBe(2);
   });
@@ -86,7 +98,9 @@ describe('TaskbarReport (what the Worker posts)', () => {
   });
   it('posts only a change: the first 0 is what the page assumes already, a window is posted once, its restore (0) is posted once', () => {
     const r = new TaskbarReport();
-    expect([r.next(0), r.next(0), r.next(7), r.next(7), r.next(7), r.next(0), r.next(0), r.next(9), r.next(4)]).toEqual([null, null, 7, null, null, 0, null, 9, 4]);
+    expect([r.next(0), r.next(0), r.next(7), r.next(7), r.next(7), r.next(0), r.next(0), r.next(9), r.next(4)]).toEqual(
+      [null, null, 7, null, null, 0, null, 9, 4],
+    );
   });
   it('a tick of a build whose answer goes null in between does not forget what was said', () => {
     const r = new TaskbarReport();
@@ -100,15 +114,44 @@ describe('the syscmd event on the IdleDriver road (decision 0272: the same road 
     let waiting = true;
     const delivered: number[] = [];
     const engine: EngineInput = {
-      mouse: () => 1, key: () => 1, clockTo: (t) => { calls.push(`clock ${t}`); },
-      ...(withSyscommand ? { syscommand: (lid: number, cmd: number) => { calls.push(`syscmd ${lid} ${cmd.toString(16)}`); return 1; } } : {}),
+      mouse: () => 1,
+      key: () => 1,
+      clockTo: (t) => {
+        calls.push(`clock ${t}`);
+      },
+      ...(withSyscommand
+        ? {
+            syscommand: (lid: number, cmd: number) => {
+              calls.push(`syscmd ${lid} ${cmd.toString(16)}`);
+              return 1;
+            },
+          }
+        : {}),
     };
     const dropped: string[] = [];
-    const d = new IdleDriver(engine, {
-      deliver: (code) => { delivered.push(code); const w = waiting; waiting = false; return w; },
-      now: () => 1000, setTimer: () => 0, clearTimer: () => undefined,
-    }, { dropped: (_s, r) => { dropped.push(r); } });
-    const idle = (n: number): void => { waiting = true; d.onIdle(n, n * 10000, 0); };
+    const d = new IdleDriver(
+      engine,
+      {
+        deliver: (code) => {
+          delivered.push(code);
+          const w = waiting;
+          waiting = false;
+          return w;
+        },
+        now: () => 1000,
+        setTimer: () => 0,
+        clearTimer: () => undefined,
+      },
+      {
+        dropped: (_s, r) => {
+          dropped.push(r);
+        },
+      },
+    );
+    const idle = (n: number): void => {
+      waiting = true;
+      d.onIdle(n, n * 10000, 0);
+    };
     return { d, calls, delivered, dropped, idle };
   }
   const press: RawInput = { k: 'syscmd', kind: IN.SYSCMD, lid: 6, cmd: SC.RESTORE };
@@ -122,7 +165,7 @@ describe('the syscmd event on the IdleDriver road (decision 0272: the same road 
   it('is queued while the engine is busy and given at the next idle', () => {
     const r = rig(true);
     r.idle(1);
-    r.d.submit({ k: 'mouse', kind: IN.MOVE, x: 1, y: 1, data: 0 }, 1, 0);   // the engine is resumed and busy now
+    r.d.submit({ k: 'mouse', kind: IN.MOVE, x: 1, y: 1, data: 0 }, 1, 0); // the engine is resumed and busy now
     expect(r.d.submit(press, 2, 0)).toBe('queued');
     expect(r.calls.filter((c) => c.startsWith('syscmd'))).toEqual([]);
     r.idle(2);
@@ -155,7 +198,7 @@ describe('the markup (index.html, style.css)', () => {
     expect(m?.[2]).toMatch(/\bhidden\b/);
     expect((m?.[3] ?? '').trim().length).toBeGreaterThan(0);
   });
-  it('the button floats over the desktop and takes no room: it cannot change the room the screen is fitted into (no feedback into the guest\'s display size)', () => {
+  it("the button floats over the desktop and takes no room: it cannot change the room the screen is fitted into (no feedback into the guest's display size)", () => {
     expect(css).toMatch(/body\.screen-fit #taskbar \{[^}]*position: absolute;/);
     // no rule gives the button a display value: [hidden] keeps working
     expect(/#taskbar-restore[^{]*\{[^}]*display\s*:/.test(css)).toBe(false);

@@ -31,7 +31,15 @@ export interface InitMessage {
 
 export type WorkerOut =
   | { type: 'ready'; id: number; initMs: number; prerollLine: string | null }
-  | { type: 'done'; id: number; rc: number; served: number; result: Record<string, string>; lines: string[]; missing: string[] }
+  | {
+      type: 'done';
+      id: number;
+      rc: number;
+      served: number;
+      result: Record<string, string>;
+      lines: string[];
+      missing: string[];
+    }
   | { type: 'error'; id: number; error: string; lines: string[] };
 
 interface Port {
@@ -46,7 +54,10 @@ async function openPort(): Promise<Port> {
     if (!p) throw new Error('plugin-worker must run as a worker_threads Worker');
     return { post: (m) => p.postMessage(m), onMessage: (cb) => p.on('message', cb) };
   }
-  const g = globalThis as unknown as { postMessage(m: unknown): void; onmessage: ((e: { data: unknown }) => void) | null };
+  const g = globalThis as unknown as {
+    postMessage(m: unknown): void;
+    onmessage: ((e: { data: unknown }) => void) | null;
+  };
   return {
     post: (m) => g.postMessage(m),
     onMessage: (cb) => {
@@ -78,7 +89,21 @@ async function run(port: Port, m: InitMessage, tail: string[]): Promise<void> {
   let tBlock = 0;
   const host = createHost({
     files: m.files,
-    args: [m.pluginPath, '--ext', '--blocks', String(m.maxBlocks), '--frames', String(m.frames), '--rate', String(m.sampleRate), '--preroll', String(m.preroll), '--preroll-reset', String(m.prerollReset), ...m.extraArgs],
+    args: [
+      m.pluginPath,
+      '--ext',
+      '--blocks',
+      String(m.maxBlocks),
+      '--frames',
+      String(m.frames),
+      '--rate',
+      String(m.sampleRate),
+      '--preroll',
+      String(m.preroll),
+      '--preroll-reset',
+      String(m.prerollReset),
+      ...m.extraArgs,
+    ],
     env: m.env,
     print: (l) => {
       tail.push(l.length > 200 ? l.slice(0, 200) : l);

@@ -25,10 +25,17 @@ export interface ByteSource {
 export class MemorySource implements ByteSource {
   bytes: Uint8Array;
   private readonly length: number;
-  constructor(bytes: Uint8Array) { this.bytes = bytes; this.length = bytes.length; }
-  get size(): number { return this.length; }
+  constructor(bytes: Uint8Array) {
+    this.bytes = bytes;
+    this.length = bytes.length;
+  }
+  get size(): number {
+    return this.length;
+  }
   /** lets go of the bytes (the pack can be freed); a later read returns 0 bytes */
-  close(): void { this.bytes = new Uint8Array(0); }
+  close(): void {
+    this.bytes = new Uint8Array(0);
+  }
   readInto(dst: Uint8Array, at: number): number {
     if (at >= this.bytes.length) return 0;
     const n = Math.min(dst.length, this.bytes.length - at);
@@ -38,21 +45,70 @@ export class MemorySource implements ByteSource {
 }
 
 /** where a member of a pack is: `offset` counts from the start of the pack's source */
-export interface PackMember { offset: number; size: number; sha256: string }
-export interface HostPack { source: ByteSource; format: PackFormat; members: ReadonlyMap<string, PackMember> }
+export interface PackMember {
+  offset: number;
+  size: number;
+  sha256: string;
+}
+export interface HostPack {
+  source: ByteSource;
+  format: PackFormat;
+  members: ReadonlyMap<string, PackMember>;
+}
 
-const EACCES = 2, EBADF = 8, EINVAL = 28, EIO = 29, EISDIR = 31, ENOENT = 44, EMFILE = 33, ESPIPE = 70, ENOTDIR = 54;
-const O_ACCMODE = 3, O_CREAT = 0o100, O_TRUNC = 0o1000, O_DIRECTORY = 0o200000;
+const EACCES = 2,
+  EBADF = 8,
+  EINVAL = 28,
+  EIO = 29,
+  EISDIR = 31,
+  ENOENT = 44,
+  EMFILE = 33,
+  ESPIPE = 70,
+  ENOTDIR = 54;
+const O_ACCMODE = 3,
+  O_CREAT = 0o100,
+  O_TRUNC = 0o1000,
+  O_DIRECTORY = 0o200000;
 const AT_FDCWD = -100;
-const S_IFDIR = 0o040000, S_IFREG = 0o100000;
-const FIRST_FD = 3, MAX_FDS = 1024;
+const S_IFDIR = 0o040000,
+  S_IFREG = 0o100000;
+const FIRST_FD = 3,
+  MAX_FDS = 1024;
 
 /** the Emscripten versions whose system-call ABI (struct stat layout, errno numbers, import names) this file implements */
 export const SUPPORTED_EMSCRIPTEN: readonly string[] = ['6.0.12'];
+/** all hostFilesAbi identifiers accepted by the zero-Emscripten runtime and legacy bundles */
+export const SUPPORTED_HOST_FILES_ABI: readonly string[] = [
+  'crucible-wasm-v1',
+  ...SUPPORTED_EMSCRIPTEN.map((v) => `emscripten-${v}`),
+];
+export function isSupportedHostFilesAbi(abi: string): boolean {
+  return SUPPORTED_HOST_FILES_ABI.includes(abi);
+}
 /** the imports this file replaces */
-export const HANDLED_IMPORTS: readonly string[] = ['__syscall_openat', '__syscall_stat64', '__syscall_lstat64', '__syscall_newfstatat', '__syscall_fstat64', 'fd_read', 'fd_pread', 'fd_seek', 'fd_close'];
-/** system-call imports that the glue's own function answers and that touch no host file (stdout / stderr, fcntl and ioctl on a descriptor of a stream, the environment, the clock, exit) */
-const HARMLESS_IMPORTS: readonly string[] = ['fd_write', '__syscall_fcntl64', '__syscall_ioctl', 'proc_exit', 'clock_time_get', 'environ_sizes_get', 'environ_get'];
+export const HANDLED_IMPORTS: readonly string[] = [
+  '__syscall_openat',
+  '__syscall_stat64',
+  '__syscall_lstat64',
+  '__syscall_newfstatat',
+  '__syscall_fstat64',
+  'fd_read',
+  'fd_pread',
+  'fd_seek',
+  'fd_close',
+];
+/** system-call imports that the runtime answers and that touch no host file (stdout / stderr, fcntl and ioctl on a descriptor of a stream, argv/environ, the clock, exit) */
+const HARMLESS_IMPORTS: readonly string[] = [
+  'fd_write',
+  '__syscall_fcntl64',
+  '__syscall_ioctl',
+  'proc_exit',
+  'clock_time_get',
+  'environ_sizes_get',
+  'environ_get',
+  'args_sizes_get',
+  'args_get',
+];
 
 /** the imports of the engine wasm from the system-call layer (__syscall_*, fd_*, path_*, sock_*) that are neither handled nor known to be harmless: a bundle that has any is refused by name */
 export function unsupportedImports(module: WebAssembly.Module): string[] {
@@ -65,20 +121,41 @@ export function unsupportedImports(module: WebAssembly.Module): string[] {
 }
 
 export class HostFilesUnsupported extends Error {
-  constructor(what: string) { super(`The engine asked its host files for something they do not do: ${what}. The host files are the read-only packs of the bundle (app/src/engine/hostfiles.ts).`); this.name = 'HostFilesUnsupported'; }
+  constructor(what: string) {
+    super(
+      `The engine asked its host files for something they do not do: ${what}. The host files are the read-only packs of the bundle (app/src/engine/hostfiles.ts).`,
+    );
+    this.name = 'HostFilesUnsupported';
+  }
 }
 
-interface HostFile { source: ByteSource; offset: number; size: number; ino: number; persistent?: boolean }
-interface OpenFile { file: HostFile; pos: number }
+interface HostFile {
+  source: ByteSource;
+  offset: number;
+  size: number;
+  ino: number;
+  persistent?: boolean;
+}
+interface OpenFile {
+  file: HostFile;
+  pos: number;
+}
 
 export interface HostFileStats {
-  opens: number; failedOpens: number; stats: number; reads: number; bytes: number; closes: number; seeks: number;
+  opens: number;
+  failedOpens: number;
+  stats: number;
+  reads: number;
+  bytes: number;
+  closes: number;
+  seeks: number;
   /** reads that a source could not answer (a lazy chunk that could not be fetched): the call returned EIO */
   readErrors: number;
   /** milliseconds spent inside the replaced system calls (the copy of the bytes included) */
   callMs: number;
   /** performance.now() of the first and the last call (null: none yet) */
-  firstAt: number | null; lastAt: number | null;
+  firstAt: number | null;
+  lastAt: number | null;
   /** distinct files opened */
   filesOpened: number;
 }
@@ -96,16 +173,36 @@ export class HostFiles {
   private u8: Uint8Array = new Uint8Array(0);
   private dv: DataView = new DataView(new ArrayBuffer(0));
   private nextIno = 1;
-  readonly stats: HostFileStats = { opens: 0, failedOpens: 0, stats: 0, reads: 0, bytes: 0, closes: 0, seeks: 0, readErrors: 0, callMs: 0, firstAt: null, lastAt: null, filesOpened: 0 };
+  readonly stats: HostFileStats = {
+    opens: 0,
+    failedOpens: 0,
+    stats: 0,
+    reads: 0,
+    bytes: 0,
+    closes: 0,
+    seeks: 0,
+    readErrors: 0,
+    callMs: 0,
+    firstAt: null,
+    lastAt: null,
+    filesOpened: 0,
+  };
 
-  constructor(memory: () => WebAssembly.Memory | null) { this.memory = memory; }
+  constructor(memory: () => WebAssembly.Memory | null) {
+    this.memory = memory;
+  }
 
-  get fileCount(): number { return this.files.size; }
-  has(path: string): boolean { return this.files.has(normalize(path)); }
+  get fileCount(): number {
+    return this.files.size;
+  }
+  has(path: string): boolean {
+    return this.files.has(normalize(path));
+  }
 
   /** makes every member of the pack visible as `root/<member path>`; `persistent`: the members survive release() (see addPersistent) */
   mountPack(root: string, pack: HostPack, persistent = false): { files: number; bytes: number } {
-    let n = 0, bytes = 0;
+    let n = 0,
+      bytes = 0;
     for (const [p, m] of pack.members) {
       this.add(`${root}/${p}`, pack.source, m.offset, m.size, persistent);
       n++;
@@ -118,7 +215,10 @@ export class HostFiles {
     const p = normalize(path);
     if (!p.startsWith('/') || p === '/') throw new Error(`host file path ${JSON.stringify(path)} must be absolute`);
     if (this.files.has(p)) throw new Error(`host file ${p} is added twice`);
-    if (offset < 0 || size < 0 || offset + size > source.size) throw new Error(`host file ${p}: ${size} bytes at ${offset} run past the end of the source (${source.size} bytes)`);
+    if (offset < 0 || size < 0 || offset + size > source.size)
+      throw new Error(
+        `host file ${p}: ${size} bytes at ${offset} run past the end of the source (${source.size} bytes)`,
+      );
     this.files.set(p, { source, offset, size, ino: this.nextIno++, ...(persistent ? { persistent: true } : {}) });
     for (let i = p.indexOf('/', 1); i > 0; i = p.indexOf('/', i + 1)) this.dirs.add(p.slice(0, i));
   }
@@ -145,24 +245,33 @@ export class HostFiles {
    */
   release(): void {
     if (this.released) return;
-    for (const [p, f] of this.files) if (!f.persistent) this.knownPaths.add(p);   // decision 0314: a persistent file is not 'known to be gone'
+    for (const [p, f] of this.files) if (!f.persistent) this.knownPaths.add(p); // decision 0314: a persistent file is not 'known to be gone'
     this.released = true;
     this.closeWhere((f) => !f.persistent);
   }
-  get isReleased(): boolean { return this.released; }
+  get isReleased(): boolean {
+    return this.released;
+  }
 
   /** forgets every file and closes the sources (the pack bytes can be freed); later opens fail with ENOENT */
-  close(): void { this.closeWhere(() => true); }
+  close(): void {
+    this.closeWhere(() => true);
+  }
 
   /** forgets the files for which `drop` is true and closes their sources (a source that a kept file also uses stays open); descriptors of the dropped files are closed */
   private closeWhere(drop: (f: HostFile) => boolean): void {
-    const sources = new Set<ByteSource>(), kept = new Set<ByteSource>();
+    const sources = new Set<ByteSource>(),
+      kept = new Set<ByteSource>();
     for (const [p, f] of this.files) {
-      if (drop(f)) { sources.add(f.source); this.files.delete(p); } else kept.add(f.source);
+      if (drop(f)) {
+        sources.add(f.source);
+        this.files.delete(p);
+      } else kept.add(f.source);
     }
     this.dirs.clear();
     this.dirs.add('/');
-    for (const p of this.files.keys()) for (let i = p.indexOf('/', 1); i > 0; i = p.indexOf('/', i + 1)) this.dirs.add(p.slice(0, i));
+    for (const p of this.files.keys())
+      for (let i = p.indexOf('/', 1); i > 0; i = p.indexOf('/', i + 1)) this.dirs.add(p.slice(0, i));
     for (let fd = 0; fd < this.fds.length; fd++) {
       const of = this.fds[fd];
       if (of && drop(of.file)) this.fds[fd] = undefined;
@@ -170,12 +279,20 @@ export class HostFiles {
     for (const s of sources) if (!kept.has(s)) s.close?.();
   }
 
-  private touch(): void { const t = performance.now(); if (this.stats.firstAt === null) this.stats.firstAt = t; this.stats.lastAt = t; }
+  private touch(): void {
+    const t = performance.now();
+    if (this.stats.firstAt === null) this.stats.firstAt = t;
+    this.stats.lastAt = t;
+  }
 
   private heap(): { u8: Uint8Array; dv: DataView } {
     const mem = this.memory();
     if (!mem) throw new Error('the engine memory is not there yet');
-    if (mem.buffer !== this.buf) { this.buf = mem.buffer; this.u8 = new Uint8Array(mem.buffer); this.dv = new DataView(mem.buffer); }
+    if (mem.buffer !== this.buf || this.u8.byteLength !== mem.buffer.byteLength) {
+      this.buf = mem.buffer;
+      this.u8 = new Uint8Array(mem.buffer);
+      this.dv = new DataView(mem.buffer);
+    }
     return { u8: this.u8, dv: this.dv };
   }
 
@@ -185,9 +302,17 @@ export class HostFiles {
     let end = start;
     while (end < u8.length && u8[end] !== 0) end++;
     let ascii = true;
-    for (let i = start; i < end; i++) if ((u8[i] as number) >= 0x80) { ascii = false; break; }
-    if (ascii) { let s = ''; for (let i = start; i < end; i++) s += String.fromCharCode(u8[i] as number); return s; }
-    return new TextDecoder().decode(u8.slice(start, end));   // a copy: TextDecoder refuses a view of shared memory
+    for (let i = start; i < end; i++)
+      if ((u8[i] as number) >= 0x80) {
+        ascii = false;
+        break;
+      }
+    if (ascii) {
+      let s = '';
+      for (let i = start; i < end; i++) s += String.fromCharCode(u8[i] as number);
+      return s;
+    }
+    return new TextDecoder().decode(u8.slice(start, end)); // a copy: TextDecoder refuses a view of shared memory
   }
 
   private lookup(path: string): { kind: 'file'; file: HostFile } | { kind: 'dir' } | null {
@@ -201,16 +326,19 @@ export class HostFiles {
   private writeStat(buf: number, mode: number, size: number, ino: number): void {
     const { dv } = this.heap();
     const p = buf >>> 0;
-    dv.setUint32(p, 1, true);                       // st_dev
+    dv.setUint32(p, 1, true); // st_dev
     dv.setUint32(p + 4, mode, true);
-    dv.setUint32(p + 8, 1, true);                   // nlink
-    dv.setUint32(p + 12, 0, true);                  // uid
-    dv.setUint32(p + 16, 0, true);                  // gid
-    dv.setUint32(p + 20, 0, true);                  // rdev
+    dv.setUint32(p + 8, 1, true); // nlink
+    dv.setUint32(p + 12, 0, true); // uid
+    dv.setUint32(p + 16, 0, true); // gid
+    dv.setUint32(p + 20, 0, true); // rdev
     dv.setBigInt64(p + 24, BigInt(size), true);
-    dv.setInt32(p + 32, 4096, true);                // blksize
-    dv.setInt32(p + 36, Math.ceil(size / 512), true);   // blocks
-    for (const o of [40, 56, 72]) { dv.setBigInt64(p + o, 0n, true); dv.setUint32(p + o + 8, 0, true); }   // atime, mtime, ctime: not known
+    dv.setInt32(p + 32, 4096, true); // blksize
+    dv.setInt32(p + 36, Math.ceil(size / 512), true); // blocks
+    for (const o of [40, 56, 72]) {
+      dv.setBigInt64(p + o, 0n, true);
+      dv.setUint32(p + o + 8, 0, true);
+    } // atime, mtime, ctime: not known
     dv.setBigInt64(p + 88, BigInt(ino), true);
   }
 
@@ -227,18 +355,43 @@ export class HostFiles {
   private openat(dirfd: number, pathPtr: number, flags: number): number {
     this.touch();
     const path = this.cstr(pathPtr);
-    if (!path.startsWith('/') && dirfd !== AT_FDCWD) { this.stats.failedOpens++; throw new HostFilesUnsupported(`opening ${path} relative to the directory descriptor ${dirfd}`); }
-    if (this.released && this.knownPaths.has(normalize(path))) { this.stats.failedOpens++; throw new HostFilesUnsupported(`opening ${path} after the host files were released (at the engine's first idle the files that are not persistent are let go)`); }
+    if (!path.startsWith('/') && dirfd !== AT_FDCWD) {
+      this.stats.failedOpens++;
+      throw new HostFilesUnsupported(`opening ${path} relative to the directory descriptor ${dirfd}`);
+    }
+    if (this.released && this.knownPaths.has(normalize(path))) {
+      this.stats.failedOpens++;
+      throw new HostFilesUnsupported(
+        `opening ${path} after the host files were released (at the engine's first idle the files that are not persistent are let go)`,
+      );
+    }
     const r = this.lookup(path);
-    if ((flags & O_ACCMODE) !== 0 || (flags & (O_CREAT | O_TRUNC)) !== 0) { this.stats.failedOpens++; throw new HostFilesUnsupported(`opening ${path} for writing, creating or truncating (open flags 0x${flags.toString(16)})`); }
-    if (!r) { this.stats.failedOpens++; return -ENOENT; }
-    if (r.kind === 'dir') { this.stats.failedOpens++; return (flags & O_DIRECTORY) !== 0 ? -EACCES : -EISDIR; }
-    if ((flags & O_DIRECTORY) !== 0) { this.stats.failedOpens++; return -ENOTDIR; }
+    if ((flags & O_ACCMODE) !== 0 || (flags & (O_CREAT | O_TRUNC)) !== 0) {
+      this.stats.failedOpens++;
+      throw new HostFilesUnsupported(
+        `opening ${path} for writing, creating or truncating (open flags 0x${flags.toString(16)})`,
+      );
+    }
+    if (!r) {
+      this.stats.failedOpens++;
+      return -ENOENT;
+    }
+    if (r.kind === 'dir') {
+      this.stats.failedOpens++;
+      return (flags & O_DIRECTORY) !== 0 ? -EACCES : -EISDIR;
+    }
+    if ((flags & O_DIRECTORY) !== 0) {
+      this.stats.failedOpens++;
+      return -ENOTDIR;
+    }
     let fd = FIRST_FD;
     while (this.fds[fd] !== undefined) fd++;
-    if (fd >= MAX_FDS) { this.stats.failedOpens++; return -EMFILE; }
+    if (fd >= MAX_FDS) {
+      this.stats.failedOpens++;
+      return -EMFILE;
+    }
     this.fds[fd] = { file: r.file, pos: 0 };
-    this.fdNames[fd] = normalize(path);   // the name stays after the descriptor is closed: a later call on it says what the descriptor was
+    this.fdNames[fd] = normalize(path); // the name stays after the descriptor is closed: a later call on it says what the descriptor was
     this.stats.opens++;
     this.opened.add(normalize(path));
     this.stats.filesOpened = this.opened.size;
@@ -249,10 +402,12 @@ export class HostFiles {
   private readv(of: OpenFile, iov: number, iovcnt: number, at: number | null): number {
     const { u8, dv } = this.heap();
     const iovBase = iov >>> 0;
-    let pos = at ?? of.pos, total = 0;
+    let pos = at ?? of.pos,
+      total = 0;
     const f = of.file;
     for (let i = 0; i < iovcnt; i++) {
-      const ptr = dv.getUint32(iovBase + 8 * i, true), len = dv.getUint32(iovBase + 8 * i + 4, true);
+      const ptr = dv.getUint32(iovBase + 8 * i, true),
+        len = dv.getUint32(iovBase + 8 * i + 4, true);
       if (len === 0) continue;
       const left = f.size - pos;
       if (left <= 0) break;
@@ -261,7 +416,8 @@ export class HostFiles {
       let got: number;
       try {
         got = f.source.readInto(u8.subarray(ptr, ptr + want), f.offset + pos);
-      } catch (e) {   // decision 0314: a lazy chunk that could not be fetched. The call fails with EIO (the engine's reader answers it by name); an engine that gets the bytes it asked for never sees this
+      } catch (e) {
+        // decision 0314: a lazy chunk that could not be fetched. The call fails with EIO (the engine's reader answers it by name); an engine that gets the bytes it asked for never sees this
         this.stats.readErrors++;
         this.lastReadError = String((e as Error)?.message ?? e);
         if (total === 0) return -EIO;
@@ -279,24 +435,36 @@ export class HostFiles {
 
   /** the functions to put over the glue's imports: `orig` is the imports object the glue made (its functions are called for descriptors this table does not own) */
   overrides(orig: Record<string, unknown>): Record<string, Fn> {
-    const o = (name: string): ((...a: unknown[]) => unknown) | undefined => (typeof orig[name] === 'function' ? (orig[name] as (...a: unknown[]) => unknown) : undefined);
+    const o = (name: string): ((...a: unknown[]) => unknown) | undefined =>
+      typeof orig[name] === 'function' ? (orig[name] as (...a: unknown[]) => unknown) : undefined;
     // a descriptor below 3 is the glue's (stdin, stdout, stderr); a higher one that this table did not hand out (or has closed) is a bug of the caller: stop by name
     const owned = (fd: number, what: string): OpenFile | undefined => {
       if (fd < FIRST_FD) return undefined;
       const of = this.fds[fd];
-      if (!of) throw new HostFilesUnsupported(`${what} on descriptor ${fd}, which was never opened or has been closed${this.fdNames[fd] ? ` (it was opened for ${this.fdNames[fd]})` : ''}`);
+      if (!of)
+        throw new HostFilesUnsupported(
+          `${what} on descriptor ${fd}, which was never opened or has been closed${this.fdNames[fd] ? ` (it was opened for ${this.fdNames[fd]})` : ''}`,
+        );
       return of;
     };
-    const origRead = o('fd_read'), origPread = o('fd_pread'), origSeek = o('fd_seek'), origClose = o('fd_close'), origFstat = o('__syscall_fstat64');
+    const origRead = o('fd_read'),
+      origPread = o('fd_pread'),
+      origSeek = o('fd_seek'),
+      origClose = o('fd_close'),
+      origFstat = o('__syscall_fstat64');
     const fns: Record<string, (...a: never[]) => unknown> = {
       __syscall_openat: (dirfd: number, path: number, flags: number) => this.openat(dirfd, path, flags),
       __syscall_stat64: (path: number, buf: number) => this.statPath(this.cstr(path), buf),
       __syscall_lstat64: (path: number, buf: number) => this.statPath(this.cstr(path), buf),
       __syscall_newfstatat: (dirfd: number, path: number, buf: number, flags: number) => {
         const p = this.cstr(path);
-        if (p === '' && (flags & 0x1000) !== 0) {   // AT_EMPTY_PATH: stat of the descriptor
+        if (p === '' && (flags & 0x1000) !== 0) {
+          // AT_EMPTY_PATH: stat of the descriptor
           const of = owned(dirfd, 'fstatat(AT_EMPTY_PATH)');
-          if (of) { this.writeStat(buf, S_IFREG | 0o444, of.file.size, of.file.ino); return 0; }
+          if (of) {
+            this.writeStat(buf, S_IFREG | 0o444, of.file.size, of.file.ino);
+            return 0;
+          }
           return -EBADF;
         }
         return this.statPath(p, buf);
@@ -313,7 +481,10 @@ export class HostFiles {
         if (!of) return origRead ? origRead(fd, iov, iovcnt, pnum) : EBADF;
         this.touch();
         const n = this.readv(of, iov, iovcnt, null);
-        if (n < 0) { this.heap().dv.setUint32(pnum >>> 0, 0, true); return -n; }
+        if (n < 0) {
+          this.heap().dv.setUint32(pnum >>> 0, 0, true);
+          return -n;
+        }
         this.heap().dv.setUint32(pnum >>> 0, n, true);
         return 0;
       },
@@ -323,7 +494,10 @@ export class HostFiles {
         if (offset < 0n) return EINVAL;
         this.touch();
         const n = this.readv(of, iov, iovcnt, Number(offset));
-        if (n < 0) { this.heap().dv.setUint32(pnum >>> 0, 0, true); return -n; }
+        if (n < 0) {
+          this.heap().dv.setUint32(pnum >>> 0, 0, true);
+          return -n;
+        }
         this.heap().dv.setUint32(pnum >>> 0, n, true);
         return 0;
       },
@@ -349,9 +523,17 @@ export class HostFiles {
         return 0;
       },
     };
-    for (const k of Object.keys(fns)) {   // the time inside each call is counted (decision 0221: is the replacement slow in some browser?)
+    for (const k of Object.keys(fns)) {
+      // the time inside each call is counted (decision 0221: is the replacement slow in some browser?)
       const fn = fns[k] as (...a: unknown[]) => unknown;
-      fns[k] = ((...a: unknown[]) => { const t = performance.now(); try { return fn(...a); } finally { this.stats.callMs += performance.now() - t; } }) as (...a: never[]) => unknown;
+      fns[k] = ((...a: unknown[]) => {
+        const t = performance.now();
+        try {
+          return fn(...a);
+        } finally {
+          this.stats.callMs += performance.now() - t;
+        }
+      }) as (...a: never[]) => unknown;
     }
     return fns;
   }
@@ -393,16 +575,24 @@ export function readPackIndex(source: ByteSource): { format: PackFormat; members
   const text = new Uint8Array(hl);
   if (source.readInto(text, 12) < hl) throw new HostPackError('the index could not be read whole');
   let idx: { version?: unknown; files?: unknown };
-  try { idx = JSON.parse(new TextDecoder().decode(text)) as typeof idx; } catch (e) { throw new HostPackError(`the index is not JSON: ${String(e)}`); }
-  if (format === 'flseedp1' && idx.version !== 1) throw new HostPackError(`unsupported flseedp1 version ${String(idx.version)}`);
+  try {
+    idx = JSON.parse(new TextDecoder().decode(text)) as typeof idx;
+  } catch (e) {
+    throw new HostPackError(`the index is not JSON: ${String(e)}`);
+  }
+  if (format === 'flseedp1' && idx.version !== 1)
+    throw new HostPackError(`unsupported flseedp1 version ${String(idx.version)}`);
   if (!Array.isArray(idx.files)) throw new HostPackError('the index has no "files" array');
   const base = 12 + hl;
   const members = new Map<string, PackMember>();
   for (const e of idx.files as Record<string, unknown>[]) {
     const { path, offset, size, sha256 } = e as { path: unknown; offset: unknown; size: unknown; sha256: unknown };
-    if (typeof path !== 'string' || !isRelativePackPath(path)) throw new HostPackError(`bad path ${JSON.stringify(path)}`);
-    if (!Number.isInteger(offset) || !Number.isInteger(size) || (offset as number) < 0 || (size as number) < 0) throw new HostPackError(`${path}: bad offset/size`);
-    if (base + (offset as number) + (size as number) > source.size) throw new HostPackError(`${path}: runs past the end of the pack`);
+    if (typeof path !== 'string' || !isRelativePackPath(path))
+      throw new HostPackError(`bad path ${JSON.stringify(path)}`);
+    if (!Number.isInteger(offset) || !Number.isInteger(size) || (offset as number) < 0 || (size as number) < 0)
+      throw new HostPackError(`${path}: bad offset/size`);
+    if (base + (offset as number) + (size as number) > source.size)
+      throw new HostPackError(`${path}: runs past the end of the pack`);
     if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) throw new HostPackError(`${path}: bad sha256`);
     if (members.has(path)) throw new HostPackError(`duplicate path ${path}`);
     members.set(path, { offset: base + (offset as number), size: size as number, sha256 });
@@ -415,4 +605,6 @@ export function hostPackFromSource(source: ByteSource): HostPack {
   return { source, format, members };
 }
 
-export function hostPackFromBytes(bytes: Uint8Array): HostPack { return hostPackFromSource(new MemorySource(bytes)); }
+export function hostPackFromBytes(bytes: Uint8Array): HostPack {
+  return hostPackFromSource(new MemorySource(bytes));
+}

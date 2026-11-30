@@ -53,7 +53,11 @@ fn mem_rcx(i: &Instruction, disp: i64) -> bool {
 }
 
 fn is_store(i: &Instruction, disp: i64, reg: Register) -> bool {
-    i.mnemonic() == Mnemonic::Mov && i.op_count() == 2 && mem_rcx(i, disp) && i.op_kind(1) == OpKind::Register && i.op1_register() == reg
+    i.mnemonic() == Mnemonic::Mov
+        && i.op_count() == 2
+        && mem_rcx(i, disp)
+        && i.op_kind(1) == OpKind::Register
+        && i.op1_register() == reg
 }
 
 /// Whether the function at `va` is the guest's `setjmp`: the shape of the module comment, reached directly or behind at most two
@@ -76,7 +80,9 @@ pub fn is_setjmp_entry(text: &Text<'_>, va: u64) -> bool {
             _ => return false,
         };
         match decode_at(text, jmp_at) {
-            Some(j) if j.mnemonic() == Mnemonic::Jmp && j.op_kind(0) == OpKind::NearBranch64 => at = j.near_branch_target(),
+            Some(j) if j.mnemonic() == Mnemonic::Jmp && j.op_kind(0) == OpKind::NearBranch64 => {
+                at = j.near_branch_target()
+            }
             _ => return false,
         }
     }
@@ -129,7 +135,13 @@ fn setjmp_body(text: &Text<'_>, va: u64) -> bool {
             && i.op_kind(1) == OpKind::Register
             && i.op0_register() == Register::EAX
             && i.op1_register() == Register::EAX;
-        if matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::IndirectBranch | FlowControl::Call) {
+        if matches!(
+            i.flow_control(),
+            FlowControl::UnconditionalBranch
+                | FlowControl::ConditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Call
+        ) {
             return false;
         }
     }
@@ -149,7 +161,11 @@ pub struct Landing {
 /// `omit` list takes them (Issue #1370): their code is lifted in C, where the landing is registered, not as a direct wasm function.
 pub fn caller_entries(functions: &BTreeMap<u64, Vec<u64>>, landings: &BTreeMap<u64, Landing>) -> BTreeSet<u64> {
     let calls: BTreeSet<u64> = landings.values().map(|l| l.call_va).collect();
-    functions.iter().filter(|(_, vas)| vas.iter().any(|va| calls.contains(va))).map(|(&entry, _)| entry).collect()
+    functions
+        .iter()
+        .filter(|(_, vas)| vas.iter().any(|va| calls.contains(va)))
+        .map(|(&entry, _)| entry)
+        .collect()
 }
 
 /// Every landing of the instructions `insns` (the closure of a run), keyed by its VA (the return address of the `call`).

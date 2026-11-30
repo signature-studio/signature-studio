@@ -8,21 +8,40 @@
 import { BTN, IN, SCREEN, type RawInput } from './events.ts';
 import { keyInfo, type KeyInfo } from './keymap.ts';
 
-export interface ViewRect { left: number; top: number; width: number; height: number }
+export interface ViewRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 
 /** the engine's screen position (integers, clamped to the virtual screen) under a CSS client position of the desktop view; `inside` says whether the position was on the view at all */
-export function clientToScreen(clientX: number, clientY: number, rect: ViewRect, screen: { width: number; height: number } = SCREEN): { x: number; y: number; inside: boolean } {
+export function clientToScreen(
+  clientX: number,
+  clientY: number,
+  rect: ViewRect,
+  screen: { width: number; height: number } = SCREEN,
+): { x: number; y: number; inside: boolean } {
   if (!(rect.width > 0) || !(rect.height > 0)) return { x: 0, y: 0, inside: false };
-  const fx = (clientX - rect.left) / rect.width, fy = (clientY - rect.top) / rect.height;
+  const fx = (clientX - rect.left) / rect.width,
+    fy = (clientY - rect.top) / rect.height;
   const inside = fx >= 0 && fx < 1 && fy >= 0 && fy < 1;
   const clamp = (f: number, max: number): number => Math.max(0, Math.min(max - 1, Math.floor(f * max)));
   return { x: clamp(fx, screen.width), y: clamp(fy, screen.height), inside };
 }
 
 /** DOM `buttons` mask bit -> engine button (BTN_*) */
-const MASK_BUTTONS: readonly [number, number][] = [[1, BTN.L], [2, BTN.R], [4, BTN.M]];
+const MASK_BUTTONS: readonly [number, number][] = [
+  [1, BTN.L],
+  [2, BTN.R],
+  [4, BTN.M],
+];
 
-export interface PointerFact { x: number; y: number; buttons: number }
+export interface PointerFact {
+  x: number;
+  y: number;
+  buttons: number;
+}
 
 export class InputTracker {
   private mask = 0;
@@ -30,10 +49,16 @@ export class InputTracker {
   private lastY = -1;
   private readonly held = new Map<string, KeyInfo>();
   private readonly emit: (e: RawInput) => void;
-  constructor(emit: (e: RawInput) => void) { this.emit = emit; }
+  constructor(emit: (e: RawInput) => void) {
+    this.emit = emit;
+  }
 
-  get buttonsDown(): number { return this.mask; }
-  get keysDown(): string[] { return [...this.held.keys()]; }
+  get buttonsDown(): number {
+    return this.mask;
+  }
+  get keysDown(): string[] {
+    return [...this.held.keys()];
+  }
 
   private move(x: number, y: number): void {
     if (x === this.lastX && y === this.lastY) return;
@@ -48,13 +73,17 @@ export class InputTracker {
     const now = p.buttons & 7;
     const changed = now ^ this.mask;
     if (changed === 0) return;
-    for (const [bit, btn] of MASK_BUTTONS) if ((changed & bit) && !(now & bit)) this.emit({ k: 'mouse', kind: IN.BUP, x: p.x, y: p.y, data: btn });
-    for (const [bit, btn] of MASK_BUTTONS) if ((changed & bit) && (now & bit)) this.emit({ k: 'mouse', kind: IN.BDOWN, x: p.x, y: p.y, data: btn });
+    for (const [bit, btn] of MASK_BUTTONS)
+      if (changed & bit && !(now & bit)) this.emit({ k: 'mouse', kind: IN.BUP, x: p.x, y: p.y, data: btn });
+    for (const [bit, btn] of MASK_BUTTONS)
+      if (changed & bit && now & bit) this.emit({ k: 'mouse', kind: IN.BDOWN, x: p.x, y: p.y, data: btn });
     this.mask = now;
   }
 
   /** pointercancel: the pointer will send nothing more, so every button the engine believes down is released where the pointer last was */
-  pointerCancel(): void { this.pointer({ x: Math.max(0, this.lastX), y: Math.max(0, this.lastY), buttons: 0 }); }
+  pointerCancel(): void {
+    this.pointer({ x: Math.max(0, this.lastX), y: Math.max(0, this.lastY), buttons: 0 });
+  }
 
   wheel(x: number, y: number, delta: number): void {
     if (delta === 0) return;
@@ -81,7 +110,8 @@ export class InputTracker {
 
   /** the desktop lost the focus (blur, hidden tab, window deactivated): release every key (last pressed first) and every button */
   releaseAll(): void {
-    for (const [, k] of [...this.held.entries()].reverse()) this.emit({ k: 'key', kind: IN.KUP, vk: k.vk, scan: k.scan, ext: k.ext ? 1 : 0 });
+    for (const [, k] of [...this.held.entries()].reverse())
+      this.emit({ k: 'key', kind: IN.KUP, vk: k.vk, scan: k.scan, ext: k.ext ? 1 : 0 });
     this.held.clear();
     if (this.mask !== 0) this.pointerCancel();
   }
@@ -92,7 +122,9 @@ export class WheelAccumulator {
   private rest = 0;
   private lastAt = -Infinity;
   private readonly resetMs: number;
-  constructor(resetMs = 1000) { this.resetMs = resetMs; }
+  constructor(resetMs = 1000) {
+    this.resetMs = resetMs;
+  }
   add(deltaY: number, deltaMode: number, at: number): number {
     if (!Number.isFinite(deltaY) || deltaY === 0) return 0;
     if (at - this.lastAt > this.resetMs) this.rest = 0;
@@ -103,7 +135,7 @@ export class WheelAccumulator {
     this.rest += step;
     const q = this.rest / 120;
     const nearest = Math.round(q);
-    const whole = (Math.abs(q - nearest) < 1e-6 ? nearest : Math.trunc(q)) * 120 || 0;   // (|| 0: no negative zero)
+    const whole = (Math.abs(q - nearest) < 1e-6 ? nearest : Math.trunc(q)) * 120 || 0; // (|| 0: no negative zero)
     this.rest -= whole;
     if (Math.abs(this.rest) < 1e-6) this.rest = 0;
     return whole;

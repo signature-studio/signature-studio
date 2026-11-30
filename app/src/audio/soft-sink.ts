@@ -64,7 +64,11 @@ export class SoftSink {
     const exact = (dt * this.rate()) / 1000 + this.carry;
     const n = Math.floor(exact);
     this.carry = exact - n;
-    if (n > 0) { Atomics.add(h, W.RD, n); this.frames += n; this.ticksMoved++; }
+    if (n > 0) {
+      Atomics.add(h, W.RD, n);
+      this.frames += n;
+      this.ticksMoved++;
+    }
     return n;
   }
 }

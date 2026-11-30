@@ -32,6 +32,12 @@ fn the_entries_that_are_code_are_the_seeds_ascending_and_once() {
     .build();
     let pe = Pe::parse(&img).unwrap();
     // 0x5000 is in .pdata (no MEM_EXECUTE), 0xfff is in the header: neither is a seed
-    assert_eq!(rva_table_seeds(&pe, &[(RDATA_RVA, 6)]).unwrap(), vec![IB + 0x1010, IB + 0x1020, IB + 0x1040]);
-    assert!(rva_table_seeds(&pe, &[(0x9000, 4)]).is_err(), "a table that is not in the file");
+    assert_eq!(
+        rva_table_seeds(&pe, &[(RDATA_RVA, 6)]).unwrap(),
+        vec![IB + 0x1010, IB + 0x1020, IB + 0x1040]
+    );
+    assert!(
+        rva_table_seeds(&pe, &[(0x9000, 4)]).is_err(),
+        "a table that is not in the file"
+    );
 }

@@ -8,8 +8,8 @@ use crate::cfg::Cfg;
 use crate::fx::Eff;
 use crate::ir::{Fun, Term};
 use iced_x86::Mnemonic;
-use std::collections::HashMap;
 use std::cell::Cell;
+use std::collections::HashMap;
 
 // The exchange through X[] is on (hybrid with `--hybrid-x`); scalar operations then count as reading the old upper lanes of their destination.
 thread_local! {
@@ -76,7 +76,14 @@ fn call_info(env: &Env, fun: &Fun, va: u64) -> (u16, u16) {
 /// callees before they are written: the summary `xin`). The two live sets differ for registers that the function only passes through to a callee (a trampoline `sub rsp; call g;
 /// add rsp; ret` that never touches xmm0 while g reads it): the function does not hold them (no entry load, no store), but its callers must store them before calling it.
 /// With `plan`, records the store and reload sets of every call.
-pub fn df(fun: &Fun, cfg: &Cfg, effs: &HashMap<u64, Eff>, own: u16, env: &Env, mut plan: Option<&mut XPlan>) -> (u16, u16, u16) {
+pub fn df(
+    fun: &Fun,
+    cfg: &Cfg,
+    effs: &HashMap<u64, Eff>,
+    own: u16,
+    env: &Env,
+    mut plan: Option<&mut XPlan>,
+) -> (u16, u16, u16) {
     let n = fun.blocks.len();
     let mut live_in = vec![0u16; n];
     let mut pass_in = vec![0u16; n];
@@ -91,7 +98,10 @@ pub fn df(fun: &Fun, cfg: &Cfg, effs: &HashMap<u64, Eff>, own: u16, env: &Env, m
                 Term::TailIndirect => (own, own | IND_IN),
                 Term::TailImport(_) => (own, own | IMP_IN),
                 Term::Tail(g) => (own, own | env.sums.get(g).map_or(ALLX, |s| s.xin)),
-                _ => (bl.succs.iter().fold(0u16, |a, &x| a | live_in[x]), bl.succs.iter().fold(0u16, |a, &x| a | pass_in[x])),
+                _ => (
+                    bl.succs.iter().fold(0u16, |a, &x| a | live_in[x]),
+                    bl.succs.iter().fold(0u16, |a, &x| a | pass_in[x]),
+                ),
             };
             match &bl.term {
                 Term::Tail(g) => xw |= env.sums.get(g).map_or(ALLX, |s| s.xw),
@@ -132,7 +142,10 @@ pub fn df(fun: &Fun, cfg: &Cfg, effs: &HashMap<u64, Eff>, own: u16, env: &Env, m
 }
 
 /// Whole-program summaries of every function with a flow graph; the others (opaque) read and write everything.
-pub fn summaries(funs: &HashMap<u64, (&Fun, &Cfg, &HashMap<u64, Eff>)>, imports: &HashMap<u64, String>) -> HashMap<u64, XSum> {
+pub fn summaries(
+    funs: &HashMap<u64, (&Fun, &Cfg, &HashMap<u64, Eff>)>,
+    imports: &HashMap<u64, String>,
+) -> HashMap<u64, XSum> {
     let mut sums: HashMap<u64, XSum> = HashMap::new();
     let owns: HashMap<u64, u16> = funs.iter().map(|(&k, &(f, _, e))| (k, own_of(f, e))).collect();
     for (&k, &o) in &owns {
@@ -149,7 +162,10 @@ pub fn summaries(funs: &HashMap<u64, (&Fun, &Cfg, &HashMap<u64, Eff>)>, imports:
             let (f, c, e) = funs[&k];
             let env = Env { sums: &sums, imports };
             let (_, xw, xin) = df(f, c, e, owns[&k], &env, None);
-            let ns = XSum { xin: xin | sums[&k].xin, xw: xw | sums[&k].xw };
+            let ns = XSum {
+                xin: xin | sums[&k].xin,
+                xw: xw | sums[&k].xw,
+            };
             if ns != sums[&k] {
                 sums.insert(k, ns);
                 changed = true;
@@ -162,10 +178,19 @@ pub fn summaries(funs: &HashMap<u64, (&Fun, &Cfg, &HashMap<u64, Eff>)>, imports:
     sums
 }
 
-pub fn plan(fun: &Fun, cfg: &Cfg, effs: &HashMap<u64, Eff>, sums: &HashMap<u64, XSum>, imports: &HashMap<u64, String>) -> XPlan {
+pub fn plan(
+    fun: &Fun,
+    cfg: &Cfg,
+    effs: &HashMap<u64, Eff>,
+    sums: &HashMap<u64, XSum>,
+    imports: &HashMap<u64, String>,
+) -> XPlan {
     let own = own_of(fun, effs);
     let env = Env { sums, imports };
-    let mut p = XPlan { own, ..Default::default() };
+    let mut p = XPlan {
+        own,
+        ..Default::default()
+    };
     let (entry, _, _) = df(fun, cfg, effs, own, &env, Some(&mut p));
     p.entry = entry;
     p

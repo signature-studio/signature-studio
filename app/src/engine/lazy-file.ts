@@ -7,17 +7,28 @@
 
 import type { ByteSource } from './hostfiles.ts';
 
-export const LAZY_WAITING = 0, LAZY_READY = 1, LAZY_FAILED = 2;
+export const LAZY_WAITING = 0,
+  LAZY_READY = 1,
+  LAZY_FAILED = 2;
 
 /** what the page makes for one lazy file and hands to the engine Worker (the buffers are shared, not transferred) */
-export interface LazyFileShared { name: string; path: string; size: number; state: SharedArrayBuffer; data: SharedArrayBuffer }
+export interface LazyFileShared {
+  name: string;
+  path: string;
+  size: number;
+  state: SharedArrayBuffer;
+  data: SharedArrayBuffer;
+}
 
 export function makeLazyFileShared(name: string, path: string, size: number): LazyFileShared {
   return { name, path, size, state: new SharedArrayBuffer(4), data: new SharedArrayBuffer(size) };
 }
 
 export class LazyFileError extends Error {
-  constructor(message: string) { super(message); this.name = 'LazyFileError'; }
+  constructor(message: string) {
+    super(message);
+    this.name = 'LazyFileError';
+  }
 }
 
 /** the page's end: the bytes of one lazy file, once they are verified */
@@ -30,7 +41,8 @@ export class LazyFileFeed {
   }
   /** the bytes first, then the state: a reader that sees READY sees the bytes */
   deliver(bytes: Uint8Array): void {
-    if (bytes.length !== this.data.length) throw new Error(`${bytes.length} bytes for a lazy file of ${this.data.length}`);
+    if (bytes.length !== this.data.length)
+      throw new Error(`${bytes.length} bytes for a lazy file of ${this.data.length}`);
     this.data.set(bytes);
     Atomics.store(this.state, 0, LAZY_READY);
     Atomics.notify(this.state, 0);
@@ -54,6 +66,7 @@ export interface LazyFileSourceOptions {
 export class LazyFileSource implements ByteSource {
   readonly name: string;
   readonly path: string;
+  readonly shared: LazyFileShared;
   private readonly length: number;
   private readonly state: Int32Array;
   private readonly data: Uint8Array;
@@ -65,6 +78,7 @@ export class LazyFileSource implements ByteSource {
   constructor(shared: LazyFileShared, opts: LazyFileSourceOptions = {}) {
     this.name = shared.name;
     this.path = shared.path;
+    this.shared = shared;
     this.length = shared.size;
     this.state = new Int32Array(shared.state);
     this.data = new Uint8Array(shared.data);
@@ -73,7 +87,9 @@ export class LazyFileSource implements ByteSource {
     this.onWait = opts.onWait;
   }
 
-  get size(): number { return this.length; }
+  get size(): number {
+    return this.length;
+  }
 
   readInto(dst: Uint8Array, at: number): number {
     const t0 = performance.now();

@@ -18,7 +18,8 @@ function crc32(parts: Uint8Array[]): number {
 }
 
 function adler32(data: Uint8Array): number {
-  let a = 1, b = 0;
+  let a = 1,
+    b = 0;
   for (let i = 0; i < data.length; i++) {
     a = (a + (data[i] ?? 0)) % 65521;
     b = (b + a) % 65521;
@@ -47,7 +48,8 @@ function zlibStored(raw: Uint8Array): Uint8Array {
   out[p++] = 0x78;
   out[p++] = 0x01;
   for (let i = 0; i < blocks; i++) {
-    const start = i * 65535, len = Math.min(65535, raw.length - start);
+    const start = i * 65535,
+      len = Math.min(65535, raw.length - start);
     out[p++] = i === blocks - 1 ? 1 : 0;
     out[p++] = len & 0xff;
     out[p++] = len >>> 8;
@@ -62,7 +64,8 @@ function zlibStored(raw: Uint8Array): Uint8Array {
 
 /** the PNG file (8-bit RGBA, colour type 6) of a width x height picture given as width * height * 4 bytes, the top row first */
 export function encodePngRgba(width: number, height: number, rgba: Uint8Array): Uint8Array {
-  if (rgba.length !== width * height * 4) throw new Error(`encodePngRgba: ${rgba.length} bytes for ${width} x ${height}`);
+  if (rgba.length !== width * height * 4)
+    throw new Error(`encodePngRgba: ${rgba.length} bytes for ${width} x ${height}`);
   const row = width * 4;
   const raw = new Uint8Array((row + 1) * height);
   for (let y = 0; y < height; y++) raw.set(rgba.subarray(y * row, (y + 1) * row), y * (row + 1) + 1);
@@ -71,11 +74,19 @@ export function encodePngRgba(width: number, height: number, rgba: Uint8Array): 
   ihdr.set(be32(height), 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
-  const parts = [Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10), chunk('IHDR', ihdr), chunk('IDAT', zlibStored(raw)), chunk('IEND', new Uint8Array(0))];
+  const parts = [
+    Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlibStored(raw)),
+    chunk('IEND', new Uint8Array(0)),
+  ];
   const total = parts.reduce((n, p) => n + p.length, 0);
   const out = new Uint8Array(total);
   let p = 0;
-  for (const part of parts) { out.set(part, p); p += part.length; }
+  for (const part of parts) {
+    out.set(part, p);
+    p += part.length;
+  }
   return out;
 }
 

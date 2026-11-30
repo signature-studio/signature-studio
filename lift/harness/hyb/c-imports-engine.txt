@@ -1,6 +1,6 @@
 acmMetrics
-AcquireSRWLockExclusive
-AcquireSRWLockShared
+AcquireSRWLockExclusive=__wrap_fle_imp_AcquireSRWLockExclusive
+AcquireSRWLockShared=__wrap_fle_imp_AcquireSRWLockShared
 AddAtomW
 AdjustWindowRectEx
 AngleArc
@@ -233,7 +233,7 @@ GetMessageW
 GetModuleFileNameA
 GetModuleFileNameW
 GetModuleHandleA
-GetModuleHandleExW
+GetModuleHandleExW=__wrap_fle_imp_GetModuleHandleExW
 GetModuleHandleW
 GetMonitorInfoW
 GetNativeSystemInfo
@@ -454,8 +454,8 @@ RegQueryValueExW
 RegSetValueExW
 ReleaseCapture
 ReleaseDC
-ReleaseSRWLockExclusive
-ReleaseSRWLockShared
+ReleaseSRWLockExclusive=__wrap_fle_imp_ReleaseSRWLockExclusive
+ReleaseSRWLockShared=__wrap_fle_imp_ReleaseSRWLockShared
 RemoveDirectoryW
 RemovePropW
 ResetEvent
@@ -466,7 +466,7 @@ RevokeDragDrop
 RoundRect
 RtlCaptureContext
 RtlLookupFunctionEntry
-RtlPcToFileHeader
+RtlPcToFileHeader=__wrap_fle_imp_RtlPcToFileHeader
 RtlUnwindEx
 RtlVirtualUnwind
 SafeArrayAccessData
@@ -687,3 +687,15 @@ OpenFileMappingW
 TextOutW
 CreateMutexW
 ReleaseMutex
+SignalObjectAndWait
+MessageBoxW
+GetFileSizeEx
+GetUserDefaultLCID
+LCMapStringEx
+CompareStringEx
+EnumSystemLocalesW
+CreateFileA
+LCMapStringA
+GetStringTypeA
+WriteConsoleA
+ReadConsoleW

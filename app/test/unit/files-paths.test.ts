@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { PROTECTED_PATHS, protectedHit, baseName, extOf, formatBytes, isInside, joinPath, nameProblem, normalizePath, parentOf, safeRelative, sanitizeName, splitPath, uniqueName } from '../../src/files/paths.ts';
+import {
+  PROTECTED_PATHS,
+  protectedHit,
+  baseName,
+  extOf,
+  formatBytes,
+  isInside,
+  joinPath,
+  nameProblem,
+  normalizePath,
+  parentOf,
+  safeRelative,
+  sanitizeName,
+  splitPath,
+  uniqueName,
+} from '../../src/files/paths.ts';
 
 describe('paths', () => {
   it('normalises, joins and splits', () => {
@@ -17,8 +32,42 @@ describe('paths', () => {
     expect(isInside('/a', '/a')).toBe(true);
   });
   it('rejects names that Windows would not keep', () => {
-    for (const n of ['', '.', '..', 'a/b', 'a\\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'x\u0001', 'name ', 'name.', 'CON', 'nul.txt', 'com1', 'LPT9.wav', 'a'.repeat(256)]) expect(nameProblem(n), JSON.stringify(n)).not.toBeNull();
-    for (const n of ['a', 'a b.wav', '日本語 サンプル.wav', 'x (2).flp', 'CONSOLE', 'com10', '.hidden', 'a.b.c', '[fadr.com] Vocals - x.wav', 'a'.repeat(255)]) expect(nameProblem(n), JSON.stringify(n)).toBeNull();
+    for (const n of [
+      '',
+      '.',
+      '..',
+      'a/b',
+      'a\\b',
+      'a:b',
+      'a*b',
+      'a?b',
+      'a"b',
+      'a<b',
+      'a>b',
+      'a|b',
+      'x\u0001',
+      'name ',
+      'name.',
+      'CON',
+      'nul.txt',
+      'com1',
+      'LPT9.wav',
+      'a'.repeat(256),
+    ])
+      expect(nameProblem(n), JSON.stringify(n)).not.toBeNull();
+    for (const n of [
+      'a',
+      'a b.wav',
+      '日本語 サンプル.wav',
+      'x (2).flp',
+      'CONSOLE',
+      'com10',
+      '.hidden',
+      'a.b.c',
+      '[fadr.com] Vocals - x.wav',
+      'a'.repeat(255),
+    ])
+      expect(nameProblem(n), JSON.stringify(n)).toBeNull();
   });
   it('makes outside names acceptable and says whether it changed them', () => {
     expect(sanitizeName('a:b*c.wav')).toEqual(['a_b_c.wav', true]);

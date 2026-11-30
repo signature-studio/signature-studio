@@ -1,6 +1,21 @@
 // Decision 0192: the screen-side meters (src/perf/display.ts). Everything is driven with made-up timestamps / a fake host: 60 / 120 / 144 Hz, jitter, a hidden stretch, one long stall, canvas draws between frames.
 import { describe, expect, it } from 'vitest';
-import { ArrayQ, DisplayMeter, RAF_RANGE_MS, DisplayMonitor, EventTimingMeter, Hist, LongTaskMeter, RAF_BIN_EDGES_MS, binCounts, hzClass, hzFit, summarizeRaf, type DisplayHost, type PerfEntryLike } from '../../src/perf/display.ts';
+import {
+  ArrayQ,
+  DisplayMeter,
+  RAF_RANGE_MS,
+  DisplayMonitor,
+  EventTimingMeter,
+  Hist,
+  LongTaskMeter,
+  RAF_BIN_EDGES_MS,
+  binCounts,
+  hzClass,
+  hzFit,
+  summarizeRaf,
+  type DisplayHost,
+  type PerfEntryLike,
+} from '../../src/perf/display.ts';
 import { beaconProblems } from '../../shared/perf.ts';
 
 const T0 = 1_700_000_000_000;
@@ -8,19 +23,33 @@ const T0 = 1_700_000_000_000;
 /** a deterministic pseudo-random in [-1, 1) (a small LCG; the tests need jitter, not randomness) */
 function rng(seed: number): () => number {
   let x = seed >>> 0;
-  return () => { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; return x / 2 ** 31 - 1; };
+  return () => {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    return x / 2 ** 31 - 1;
+  };
 }
 
 /** ticks at `hz` for `seconds` starting at `from`; returns the time of the last tick */
 function feed(m: DisplayMeter, hz: number, seconds: number, from: number, jitterMs = 0, seed = 1): number {
-  const r = rng(seed), period = 1000 / hz, n = Math.round(seconds * hz);
+  const r = rng(seed),
+    period = 1000 / hz,
+    n = Math.round(seconds * hz);
   let t = from;
-  for (let i = 0; i < n; i++) { t = from + i * period + (jitterMs ? r() * jitterMs : 0); m.tick(t); }
+  for (let i = 0; i < n; i++) {
+    t = from + i * period + (jitterMs ? r() * jitterMs : 0);
+    m.tick(t);
+  }
   return t;
 }
 
 describe('estimating the display rate from requestAnimationFrame intervals', () => {
-  it.each([[60, 16.67], [120, 8.33], [144, 6.94], [75, 13.33], [240, 4.17]])('a steady %d Hz is estimated as %d Hz (to 0.5%) over the last 10 s and since the start', (hz) => {
+  it.each([
+    [60, 16.67],
+    [120, 8.33],
+    [144, 6.94],
+    [75, 13.33],
+    [240, 4.17],
+  ])('a steady %d Hz is estimated as %d Hz (to 0.5%) over the last 10 s and since the start', (hz) => {
     const m = new DisplayMeter();
     m.start(T0, true);
     const last = feed(m, hz, 20, T0);
@@ -49,7 +78,10 @@ describe('estimating the display rate from requestAnimationFrame intervals', () 
     const m = new DisplayMeter();
     m.start(T0, true);
     let t = T0;
-    for (let i = 0; i < 2000; i++) { t += i % 20 < 3 ? 1000 / 120 : 1000 / 60; m.tick(t); }
+    for (let i = 0; i < 2000; i++) {
+      t += i % 20 < 3 ? 1000 / 120 : 1000 / 60;
+      m.tick(t);
+    }
     const w = m.snapshot(t, true).raf.total;
     expect(Math.abs((w.hz as number) - 60)).toBeLessThan(0.5);
     expect(Math.abs((w.peakHz as number) - 120)).toBeLessThan(1);
@@ -61,7 +93,10 @@ describe('estimating the display rate from requestAnimationFrame intervals', () 
     const m = new DisplayMeter();
     m.start(T0, true);
     let t = T0;
-    for (let i = 0; i < 2000; i++) { t += i % 10 < 7 ? 1000 / 120 : 1000 / 60; m.tick(t); }
+    for (let i = 0; i < 2000; i++) {
+      t += i % 10 < 7 ? 1000 / 120 : 1000 / 60;
+      m.tick(t);
+    }
     const w = m.snapshot(t, true).raf.total;
     expect(Math.abs((w.hz as number) - 120)).toBeLessThan(1);
     expect(w.slow).toBe(600);
@@ -177,7 +212,10 @@ describe('estimating the display rate from requestAnimationFrame intervals', () 
   it('ignores the same timestamp twice and time going back', () => {
     const m = new DisplayMeter();
     m.start(T0, true);
-    m.tick(T0 + 10); m.tick(T0 + 10); m.tick(T0 + 5); m.tick(T0 + 26.67);
+    m.tick(T0 + 10);
+    m.tick(T0 + 10);
+    m.tick(T0 + 5);
+    m.tick(T0 + 26.67);
     expect(m.snapshot(T0 + 30, true).raf.total.n).toBe(1);
   });
 });
@@ -209,7 +247,9 @@ describe('the bins and the quantiles', () => {
   });
   it('Hist ignores NaN, negative and infinite values', () => {
     const h = new Hist(0.05, 50);
-    h.add(NaN); h.add(-1); h.add(Infinity);
+    h.add(NaN);
+    h.add(-1);
+    h.add(Infinity);
     expect(h.n).toBe(0);
   });
   it('summarizeRaf: slow = longer than 1.5 x the median; over12p5 = longer than 12.5 ms whatever the median is', () => {
@@ -227,11 +267,19 @@ describe('the bins and the quantiles', () => {
 
 describe('the canvas side: was the canvas really updated in each screen frame?', () => {
   /** frames at `screenHz`, `drawHz` draws a second spread evenly in between */
-  function run(screenHz: number, drawHz: number, seconds: number, opts: { drawMs?: number; transit?: number } = {}): { m: DisplayMeter; last: number } {
+  function run(
+    screenHz: number,
+    drawHz: number,
+    seconds: number,
+    opts: { drawMs?: number; transit?: number } = {},
+  ): { m: DisplayMeter; last: number } {
     const m = new DisplayMeter();
     m.start(T0, true);
-    const end = seconds * 1000, tickP = 1000 / screenHz, drawP = 1000 / drawHz;
-    let nextDraw = drawP / 2, last = T0;
+    const end = seconds * 1000,
+      tickP = 1000 / screenHz,
+      drawP = 1000 / drawHz;
+    let nextDraw = drawP / 2,
+      last = T0;
     for (let k = 1; k * tickP <= end; k++) {
       const t = T0 + k * tickP;
       while (nextDraw <= k * tickP - 1e-6) {
@@ -291,17 +339,22 @@ describe('the canvas side: was the canvas really updated in each screen frame?',
   it('a frame with no known post time has no transit; a negative difference between the two clocks is 0, not a negative time', () => {
     const m = new DisplayMeter();
     m.start(T0, true);
-    m.received(); m.draw(T0 + 1, T0 + 1.5, undefined);
-    m.received(); m.draw(T0 + 2, T0 + 2.5, T0 + 9);
-    m.tick(T0 + 16); m.tick(T0 + 32);
+    m.received();
+    m.draw(T0 + 1, T0 + 1.5, undefined);
+    m.received();
+    m.draw(T0 + 2, T0 + 2.5, T0 + 9);
+    m.tick(T0 + 16);
+    m.tick(T0 + 32);
     const c = m.snapshot(T0 + 40, true).canvas!.recent10s;
     expect(c.transitMs).toEqual({ n: 1, p50: 0, p95: 0, max: 0 });
     expect(c.drawMs?.n).toBe(2);
   });
-  it('received counts every frame message, drawn only the ones that were drawn; the page can tell the Worker\'s own numbers (dedupe) next to them', () => {
+  it("received counts every frame message, drawn only the ones that were drawn; the page can tell the Worker's own numbers (dedupe) next to them", () => {
     const m = new DisplayMeter();
     m.start(T0, true);
-    m.received(); m.received(); m.received();
+    m.received();
+    m.received();
+    m.received();
     m.draw(T0, T0 + 1, undefined);
     const c = m.snapshot(T0 + 10, true, { sent: 100, omitted: 900 }).canvas!;
     expect(c.received).toBe(3);
@@ -319,9 +372,13 @@ describe('the canvas side: was the canvas really updated in each screen frame?',
     m.start(T0, true);
     m.tick(T0 + 16.67);
     m.setVisible(false, T0 + 20);
-    for (let i = 0; i < 50; i++) { m.received(); m.draw(T0 + 30 + i, T0 + 30.5 + i, undefined); }
+    for (let i = 0; i < 50; i++) {
+      m.received();
+      m.draw(T0 + 30 + i, T0 + 30.5 + i, undefined);
+    }
     m.setVisible(true, T0 + 5000);
-    m.tick(T0 + 5010); m.tick(T0 + 5026.67);
+    m.tick(T0 + 5010);
+    m.tick(T0 + 5026.67);
     const c = m.snapshot(T0 + 5030, true).canvas!;
     expect(c.total.freshTicks).toBe(0);
     expect(c.drawn).toBe(50);
@@ -339,7 +396,12 @@ describe('long tasks and slow input events', () => {
     l.add(T0 + 40_000, 300);
     const s = l.snapshot(T0 + 50_000);
     expect(s).toMatchObject({ supported: true, total: 4, maxMs: 300, sinceIdle: 2, maxSinceIdleMs: 300, recent30s: 1 });
-    expect(new LongTaskMeter().snapshot(T0)).toMatchObject({ supported: false, total: 0, maxMs: null, sinceIdle: null });
+    expect(new LongTaskMeter().snapshot(T0)).toMatchObject({
+      supported: false,
+      total: 0,
+      maxMs: null,
+      sinceIdle: null,
+    });
   });
   it('a long task that started BEFORE the first idle but was delivered after it (the observer is asynchronous) is not "since the first idle"', () => {
     const l = new LongTaskMeter();
@@ -353,7 +415,13 @@ describe('long tasks and slow input events', () => {
   it('slow events: input delay and duration quantiles, and the first input', () => {
     const e = new EventTimingMeter();
     e.supported = true;
-    for (let i = 0; i < 20; i++) e.add({ name: 'pointermove', startTime: 100 * i, processingStart: 100 * i + (i + 1), duration: 16 + 8 * (i % 3) });
+    for (let i = 0; i < 20; i++)
+      e.add({
+        name: 'pointermove',
+        startTime: 100 * i,
+        processingStart: 100 * i + (i + 1),
+        duration: 16 + 8 * (i % 3),
+      });
     e.addFirstInput({ name: 'pointerdown', startTime: 10, processingStart: 14.4, duration: 24 });
     const s = e.snapshot(500);
     expect(s.slow).toBe(20);
@@ -361,7 +429,12 @@ describe('long tasks and slow input events', () => {
     expect(s.delayMs).toEqual({ n: 20, p50: 10, p95: 19, max: 20 });
     expect(s.durationMs?.max).toBe(32);
     expect(s.firstInput).toEqual({ name: 'pointerdown', delayMs: 4.4, durationMs: 24 });
-    expect(new EventTimingMeter().snapshot(0)).toMatchObject({ supported: false, slow: 0, delayMs: null, firstInput: null });
+    expect(new EventTimingMeter().snapshot(0)).toMatchObject({
+      supported: false,
+      slow: 0,
+      delayMs: null,
+      firstInput: null,
+    });
   });
 });
 
@@ -373,32 +446,61 @@ describe('the monitor wired to a fake browser', () => {
     visCbs: ((v: boolean) => void)[] = [];
     observers = new Map<string, { opts: Record<string, unknown>; cb: (e: PerfEntryLike[]) => void }>();
     supported = new Set(['longtask', 'event', 'first-input']);
-    now(): number { return T0 + this.t; }
-    timeOrigin(): number { return T0; }
-    requestFrame(cb: (t: number) => void): void { this.cbs.push(cb); }
+    now(): number {
+      return T0 + this.t;
+    }
+    timeOrigin(): number {
+      return T0;
+    }
+    requestFrame(cb: (t: number) => void): void {
+      this.cbs.push(cb);
+    }
     timers: { id: number; at: number; cb: () => void }[] = [];
     nextTimer = 1;
-    setTimer(cb: () => void, ms: number): unknown { const id = this.nextTimer++; this.timers.push({ id, at: this.t + ms, cb }); return id; }
-    clearTimer(handle: unknown): void { this.timers = this.timers.filter((x) => x.id !== handle); }
-    isVisible(): boolean { return this.vis; }
-    onVisibility(cb: (v: boolean) => void): void { this.visCbs.push(cb); }
-    observe(type: string, opts: Record<string, unknown>, cb: (e: PerfEntryLike[]) => void): boolean { if (!this.supported.has(type)) return false; this.observers.set(type, { opts, cb }); return true; }
+    setTimer(cb: () => void, ms: number): unknown {
+      const id = this.nextTimer++;
+      this.timers.push({ id, at: this.t + ms, cb });
+      return id;
+    }
+    clearTimer(handle: unknown): void {
+      this.timers = this.timers.filter((x) => x.id !== handle);
+    }
+    isVisible(): boolean {
+      return this.vis;
+    }
+    onVisibility(cb: (v: boolean) => void): void {
+      this.visCbs.push(cb);
+    }
+    observe(type: string, opts: Record<string, unknown>, cb: (e: PerfEntryLike[]) => void): boolean {
+      if (!this.supported.has(type)) return false;
+      this.observers.set(type, { opts, cb });
+      return true;
+    }
     /** one vsync: runs the callbacks that were asked for (only while the page is visible) */
     vsync(periodMs: number): void {
       this.t += periodMs;
       // the timers that are due run first, in order (a timer is a task of its own, before the frame)
-      for (;;) { const due = this.timers.filter((x) => x.at <= this.t).sort((a, b) => a.at - b.at)[0]; if (!due) break; this.timers = this.timers.filter((x) => x !== due); due.cb(); }
+      for (;;) {
+        const due = this.timers.filter((x) => x.at <= this.t).sort((a, b) => a.at - b.at)[0];
+        if (!due) break;
+        this.timers = this.timers.filter((x) => x !== due);
+        due.cb();
+      }
       if (!this.vis) return;
       const run = this.cbs.splice(0);
       for (const cb of run) cb(this.t);
     }
-    setVis(v: boolean): void { this.vis = v; for (const c of this.visCbs) c(v); }
+    setVis(v: boolean): void {
+      this.vis = v;
+      for (const c of this.visCbs) c(v);
+    }
   }
   it('start() asks for frames and observers once; an observer type the browser lacks is "not supported", not an error', () => {
     const h = new Fake();
     h.supported.delete('longtask');
     const m = new DisplayMonitor(h, { mode: 'continuous' });
-    m.start(); m.start();
+    m.start();
+    m.start();
     expect(h.cbs).toHaveLength(1);
     expect(h.visCbs).toHaveLength(1);
     expect(m.longTasks.supported).toBe(false);
@@ -417,7 +519,9 @@ describe('the monitor wired to a fake browser', () => {
     h.vsync(1000 / 120);
     for (let i = 0; i < 600; i++) h.vsync(1000 / 120);
     h.observers.get('longtask')?.cb([{ name: 'self', entryType: 'longtask', startTime: 2000, duration: 88 }]);
-    h.observers.get('event')?.cb([{ name: 'pointerdown', entryType: 'event', startTime: 3000, processingStart: 3006, duration: 32 }]);
+    h.observers
+      .get('event')
+      ?.cb([{ name: 'pointerdown', entryType: 'event', startTime: 3000, processingStart: 3006, duration: 32 }]);
     const s = m.snapshot(true, 12);
     expect(Math.abs((s.raf.total.hz as number) - 120)).toBeLessThan(0.7);
     expect(s.raf.total.slow).toBe(0);
@@ -447,7 +551,17 @@ describe('the monitor wired to a fake browser', () => {
 });
 
 describe('hzClass', () => {
-  it.each([[59.9, 60], [60.2, 60], [74.8, 75], [119.8, 120], [143.9, 144], [165.2, 165], [239, 240]])('%d Hz is the %d Hz class', (hz, c) => { expect(hzClass(hz)).toBe(c); });
+  it.each([
+    [59.9, 60],
+    [60.2, 60],
+    [74.8, 75],
+    [119.8, 120],
+    [143.9, 144],
+    [165.2, 165],
+    [239, 240],
+  ])('%d Hz is the %d Hz class', (hz, c) => {
+    expect(hzClass(hz)).toBe(c);
+  });
   it('nothing near a common rate, or below 50 Hz (throttled), has no class', () => {
     expect(hzClass(49)).toBeNull();
     expect(hzClass(30)).toBeNull();
@@ -456,16 +570,25 @@ describe('hzClass', () => {
   });
 });
 
-describe('hzFit: does the engine\'s rate fit the screen?', () => {
-  const raf = (hz: number, peak = hz, n = 600) => ({ recent10s: { n, hz, peakHz: peak } as never, sinceIdle: { n, hz, peakHz: peak } as never, total: { n, hz, peakHz: peak } as never, binEdgesMs: [] });
-  const facts = (engineHz: number, envSet = true) => ({ engineEnvHz: envSet ? engineHz : null, engineHz, autoMeasuredHz: null });
+describe("hzFit: does the engine's rate fit the screen?", () => {
+  const raf = (hz: number, peak = hz, n = 600) => ({
+    recent10s: { n, hz, peakHz: peak } as never,
+    sinceIdle: { n, hz, peakHz: peak } as never,
+    total: { n, hz, peakHz: peak } as never,
+    binEdgesMs: [],
+  });
+  const facts = (engineHz: number, envSet = true) => ({
+    engineEnvHz: envSet ? engineHz : null,
+    engineHz,
+    autoMeasuredHz: null,
+  });
   it('120 Hz on a screen that serves 60 frames a second: the screen is the limit', () => {
     const r = hzFit(facts(120), raf(60));
     expect(r.fit).toBe('display-slower');
     expect(r.ratio).toBe(2);
     expect(r.note).toContain('最大 60 fps');
   });
-  it('the engine\'s 60 on a 120 Hz screen: the engine does not use the screen', () => {
+  it("the engine's 60 on a 120 Hz screen: the engine does not use the screen", () => {
     const r = hzFit(facts(60, false), raf(120));
     expect(r.fit).toBe('engine-slower');
     expect(r.note).toContain('120 Hz');
@@ -485,14 +608,23 @@ describe('hzFit: does the engine\'s rate fit the screen?', () => {
     expect(hzFit(facts(60), raf(60, 60, 10)).fit).toBe('unknown');
   });
   it('prefers the window since the first idle when it has enough intervals, else the whole run', () => {
-    const r = hzFit(facts(60), { recent10s: { n: 600, hz: 60, peakHz: 60 } as never, sinceIdle: { n: 300, hz: 120, peakHz: 120 } as never, total: { n: 900, hz: 80, peakHz: 120 } as never, binEdgesMs: [] });
+    const r = hzFit(facts(60), {
+      recent10s: { n: 600, hz: 60, peakHz: 60 } as never,
+      sinceIdle: { n: 300, hz: 120, peakHz: 120 } as never,
+      total: { n: 900, hz: 80, peakHz: 120 } as never,
+      binEdgesMs: [],
+    });
     expect(r.basis).toBe('since-idle');
     expect(r.rafHz).toBe(120);
-    const r2 = hzFit(facts(60), { recent10s: { n: 600, hz: 60, peakHz: 60 } as never, sinceIdle: { n: 10, hz: 30, peakHz: 30 } as never, total: { n: 900, hz: 60, peakHz: 60 } as never, binEdgesMs: [] });
+    const r2 = hzFit(facts(60), {
+      recent10s: { n: 600, hz: 60, peakHz: 60 } as never,
+      sinceIdle: { n: 10, hz: 30, peakHz: 30 } as never,
+      total: { n: 900, hz: 60, peakHz: 60 } as never,
+      binEdgesMs: [],
+    });
     expect(r2.basis).toBe('total');
   });
 });
-
 
 // ---- decision 0202: the rAF is asked for in bursts, not all the time ----
 
@@ -505,25 +637,52 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     visCbs: ((v: boolean) => void)[] = [];
     timers: { id: number; at: number; cb: () => void }[] = [];
     nextTimer = 1;
-    now(): number { return T0 + this.t; }
-    timeOrigin(): number { return T0; }
-    requestFrame(cb: (t: number) => void): void { this.asked++; this.cbs.push(cb); }
-    setTimer(cb: () => void, ms: number): unknown { const id = this.nextTimer++; this.timers.push({ id, at: this.t + ms, cb }); return id; }
-    clearTimer(handle: unknown): void { this.timers = this.timers.filter((x) => x.id !== handle); }
-    isVisible(): boolean { return this.vis; }
-    onVisibility(cb: (v: boolean) => void): void { this.visCbs.push(cb); }
-    observe(): boolean { return false; }
+    now(): number {
+      return T0 + this.t;
+    }
+    timeOrigin(): number {
+      return T0;
+    }
+    requestFrame(cb: (t: number) => void): void {
+      this.asked++;
+      this.cbs.push(cb);
+    }
+    setTimer(cb: () => void, ms: number): unknown {
+      const id = this.nextTimer++;
+      this.timers.push({ id, at: this.t + ms, cb });
+      return id;
+    }
+    clearTimer(handle: unknown): void {
+      this.timers = this.timers.filter((x) => x.id !== handle);
+    }
+    isVisible(): boolean {
+      return this.vis;
+    }
+    onVisibility(cb: (v: boolean) => void): void {
+      this.visCbs.push(cb);
+    }
+    observe(): boolean {
+      return false;
+    }
     vsync(periodMs: number): void {
       this.t += periodMs;
-      for (;;) { const due = this.timers.filter((x) => x.at <= this.t).sort((a, b) => a.at - b.at)[0]; if (!due) break; this.timers = this.timers.filter((x) => x !== due); due.cb(); }
+      for (;;) {
+        const due = this.timers.filter((x) => x.at <= this.t).sort((a, b) => a.at - b.at)[0];
+        if (!due) break;
+        this.timers = this.timers.filter((x) => x !== due);
+        due.cb();
+      }
       if (!this.vis) return;
       const run = this.cbs.splice(0);
       for (const cb of run) cb(this.t);
     }
     /** `seconds` of 60 Hz screen */
-    run(seconds: number): void { for (let i = 0; i < seconds * 60; i++) this.vsync(1000 / 60); }
+    run(seconds: number): void {
+      for (let i = 0; i < seconds * 60; i++) this.vsync(1000 / 60);
+    }
   }
-  const B = 2000, P = 60_000;
+  const B = 2000,
+    P = 60_000;
 
   it('the default is burst mode: a burst at the start, one at the first idle, then one every 60 s; between bursts nothing asks for a frame', () => {
     const h = new Fake();
@@ -531,13 +690,13 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     expect(m.mode).toBe('burst');
     m.start();
     expect(m.rafLoopRunning).toBe(true);
-    h.run(2.2);                                    // the start burst (2 s) is over
+    h.run(2.2); // the start burst (2 s) is over
     expect(m.rafLoopRunning).toBe(false);
     const asked = h.asked;
-    h.run(6);                                      // 6 quiet seconds: no frame asked for at all
+    h.run(6); // 6 quiet seconds: no frame asked for at all
     expect(h.asked).toBe(asked);
     expect(h.cbs).toHaveLength(0);
-    m.markIdle();                                  // the first idle: another burst
+    m.markIdle(); // the first idle: another burst
     expect(m.rafLoopRunning).toBe(true);
     h.run(2.2);
     expect(m.rafLoopRunning).toBe(false);
@@ -545,14 +704,14 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     expect(snap.mode).toBe('burst');
     expect(snap.burst).toEqual({ onMs: B, periodMs: P, count: 2 });
     expect(snap.rafSupported).toBe(true);
-    h.run(58);                                     // 60 s after the first idle: the periodic burst
+    h.run(58); // 60 s after the first idle: the periodic burst
     h.run(0.1);
     expect(m.snapshot(true, 0).burst?.count).toBe(3);
     expect(m.rafLoopRunning).toBe(true);
     h.run(2.2);
     expect(m.rafLoopRunning).toBe(false);
   });
-  it('only the burst\'s own intervals are counted: the gap between two bursts is not a slow frame, and the rate divides by the observed seconds', () => {
+  it("only the burst's own intervals are counted: the gap between two bursts is not a slow frame, and the rate divides by the observed seconds", () => {
     const h = new Fake();
     const m = new DisplayMonitor(h);
     m.start();
@@ -565,7 +724,7 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     expect(s.raf.total.maxMs).toBeLessThan(20);
     expect(s.raf.total.slow).toBe(0);
     expect(Math.abs((s.raf.total.hz as number) - 60)).toBeLessThan(0.7);
-    expect(Math.abs((s.raf.total.perSecond as number) - 60)).toBeLessThan(1.5);   // callbacks per OBSERVED second, not per second of the page
+    expect(Math.abs((s.raf.total.perSecond as number) - 60)).toBeLessThan(1.5); // callbacks per OBSERVED second, not per second of the page
     expect(Math.abs((s.raf.sinceIdle?.perSecond as number) - 60)).toBeLessThan(1.5);
   });
   it('recent10s is the latest burst, however long ago it was; the next burst replaces it', () => {
@@ -578,9 +737,9 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     expect(a.raf.recent10s.n).toBeGreaterThan(100);
     expect(Math.abs((a.raf.recent10s.hz as number) - 60)).toBeLessThan(0.7);
     expect(Math.abs((a.raf.recent10s.perSecond as number) - 60)).toBeLessThan(1.5);
-    h.run(40);                                      // the periodic burst at 60 s has come and gone
+    h.run(40); // the periodic burst at 60 s has come and gone
     const b = m.snapshot(true, 0);
-    expect(a.burst?.count).toBe(1);                 // the start and the first idle at the same instant: one burst
+    expect(a.burst?.count).toBe(1); // the start and the first idle at the same instant: one burst
     expect(b.burst?.count).toBe(2);
     expect(b.raf.total.n).toBeGreaterThan(a.raf.total.n + 100);
   });
@@ -598,25 +757,27 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
     m.start();
     h.run(1.5);
     m.markIdle();
-    h.run(1.9);                                     // 3.4 s after the start: the burst was extended to 2 s after the idle (3.5 s)
+    h.run(1.9); // 3.4 s after the start: the burst was extended to 2 s after the idle (3.5 s)
     expect(m.rafLoopRunning).toBe(true);
     h.run(0.3);
     expect(m.rafLoopRunning).toBe(false);
-    expect(m.snapshot(true, 0).burst?.count).toBe(1);   // one burst, not two
+    expect(m.snapshot(true, 0).burst?.count).toBe(1); // one burst, not two
   });
   it('a hidden tab during a burst: no ticks, no interval across the hidden stretch', () => {
     const h = new Fake();
     const m = new DisplayMonitor(h);
     m.start();
     h.run(0.5);
-    h.vis = false; for (const c of h.visCbs) c(false);
+    h.vis = false;
+    for (const c of h.visCbs) c(false);
     h.run(1);
-    h.vis = true; for (const c of h.visCbs) c(true);
+    h.vis = true;
+    for (const c of h.visCbs) c(true);
     h.run(2);
     const s = m.snapshot(true, 0);
     expect(s.raf.total.maxMs).toBeLessThan(20);
   });
-  it('continuous mode is still a loop all the time (decision 0192\'s behaviour, kept for comparison): a frame asked for at every vsync', () => {
+  it("continuous mode is still a loop all the time (decision 0192's behaviour, kept for comparison): a frame asked for at every vsync", () => {
     const h = new Fake();
     const m = new DisplayMonitor(h, { mode: 'continuous' });
     m.start();
@@ -628,16 +789,44 @@ describe('the monitor in burst mode (decision 0202): no requestAnimationFrame ou
   it('a burst-mode snapshot passes the beacon shape check; the mode and the burst block are checked', () => {
     const h = new Fake();
     const m = new DisplayMonitor(h);
-    m.start(); m.markIdle(); h.run(5);
+    m.start();
+    m.markIdle();
+    h.run(5);
     const display = JSON.parse(JSON.stringify(m.snapshot(true, 0)));
     expect(beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display, hz: null, client: null })).toEqual([]);
-    const bad = (mutate: (d: any) => void): string => { const d = JSON.parse(JSON.stringify(display)); mutate(d); return beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display: d, hz: null, client: null }).join('\n'); };
-    expect(bad((d) => { d.mode = 'sometimes'; })).toContain('display.mode');
-    expect(bad((d) => { delete d.burst; })).toContain('display.burst');
-    expect(bad((d) => { d.burst.onMs = 90_000; })).toContain('longer than its period');
-    expect(bad((d) => { d.burst.count = 1.5; })).toContain('whole number');
-    expect(bad((d) => { d.mode = 'continuous'; })).toContain('only a burst-mode record has it');
-    const old = JSON.parse(JSON.stringify(display)); delete old.mode; delete old.burst;
-    expect(beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display: old, hz: null, client: null })).toEqual([]);   // a version 2 record has neither
+    const bad = (mutate: (d: any) => void): string => {
+      const d = JSON.parse(JSON.stringify(display));
+      mutate(d);
+      return beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display: d, hz: null, client: null }).join('\n');
+    };
+    expect(
+      bad((d) => {
+        d.mode = 'sometimes';
+      }),
+    ).toContain('display.mode');
+    expect(
+      bad((d) => {
+        delete d.burst;
+      }),
+    ).toContain('display.burst');
+    expect(
+      bad((d) => {
+        d.burst.onMs = 90_000;
+      }),
+    ).toContain('longer than its period');
+    expect(
+      bad((d) => {
+        d.burst.count = 1.5;
+      }),
+    ).toContain('whole number');
+    expect(
+      bad((d) => {
+        d.mode = 'continuous';
+      }),
+    ).toContain('only a burst-mode record has it');
+    const old = JSON.parse(JSON.stringify(display));
+    delete old.mode;
+    delete old.burst;
+    expect(beaconProblems({ v: 2, sid: 'a1b2c3d4e5f6', display: old, hz: null, client: null })).toEqual([]); // a version 2 record has neither
   });
 });

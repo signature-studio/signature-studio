@@ -23,7 +23,14 @@ export class LoadError extends Error {
 }
 
 /** `at` is performance.now() (ms since the navigation started) when the progress was reported */
-export interface Progress { label: string; url: string; loaded: number; total: number; done: boolean; at: number }
+export interface Progress {
+  label: string;
+  url: string;
+  loaded: number;
+  total: number;
+  done: boolean;
+  at: number;
+}
 /** decision 0220: how the SHA-256 of an asset is computed. 'js-stream': incrementally in JS while the bytes arrive (a browser without WebCrypto). 'subtle': once, over all the bytes, with WebCrypto (native), before the asset is used. */
 export type HashMode = 'js-stream' | 'subtle';
 export type AssetOrigin = 'network' | 'storage-cache';
@@ -96,20 +103,29 @@ const hasEncoding = (res: Response): boolean => {
 function resolveSameOrigin(url: string, baseUrl: string | undefined, stage: LoadStage): string {
   const base = baseUrl ?? (typeof location !== 'undefined' ? location.href : 'http://localhost/');
   const u = new URL(url, base);
-  if (u.origin !== new URL(base).origin) throw new LoadError(stage, url, `refusing to fetch from another origin (${u.origin})`);
+  if (u.origin !== new URL(base).origin)
+    throw new LoadError(stage, url, `refusing to fetch from another origin (${u.origin})`);
   return u.href;
 }
 
 /** the plain-text explanation a server sent with an error status (the refusal of a manifest of another kind at the default manifest path, decision 0152), or '' */
 async function explanationOf(res: Response): Promise<string> {
   if (!/^text\/plain/i.test(res.headers.get('content-type') ?? '')) return '';
-  try { return (await res.text()).trim().slice(0, 2000); } catch { return ''; }
+  try {
+    return (await res.text()).trim().slice(0, 2000);
+  } catch {
+    return '';
+  }
 }
 
 async function fetchChecked(url: string, stage: LoadStage, opts: LoadOptions, explain = false): Promise<Response> {
   const f = opts.fetchImpl ?? fetch;
   let res: Response;
-  try { res = await f(url, { signal: opts.signal ?? null, ...(opts.cache ? { cache: opts.cache } : {}) }); } catch (e) { throw new LoadError(stage, url, `request failed: ${String(e)}`, { cause: e }); }
+  try {
+    res = await f(url, { signal: opts.signal ?? null, ...(opts.cache ? { cache: opts.cache } : {}) });
+  } catch (e) {
+    throw new LoadError(stage, url, `request failed: ${String(e)}`, { cause: e });
+  }
   if (!res.ok) {
     const why = explain ? await explanationOf(res) : '';
     throw new LoadError(stage, url, `HTTP ${res.status} ${res.statusText}`.trim() + (why ? `\n${why}` : ''));
@@ -122,7 +138,11 @@ export async function fetchManifest(url: string, opts: LoadOptions = {}): Promis
   const abs = resolveSameOrigin(url, opts.baseUrl, 'manifest');
   const res = await fetchChecked(abs, 'manifest', opts, true);
   let json: unknown;
-  try { json = JSON.parse(await res.text()); } catch (e) { throw new LoadError('manifest', abs, `not valid JSON: ${String(e)}`, { cause: e }); }
+  try {
+    json = JSON.parse(await res.text());
+  } catch (e) {
+    throw new LoadError('manifest', abs, `not valid JSON: ${String(e)}`, { cause: e });
+  }
   const r = validateManifest(json);
   if (!r.ok) throw new LoadError('manifest', abs, `manifest does not match schema 1:\n${formatErrors(r.errors)}`);
   return r.manifest;
@@ -135,14 +155,29 @@ export interface VerifiedStream {
 }
 
 // Wraps the decoded body: counts bytes (progress), hashes them, and ERRORS the stream at its end if the size or SHA-256 differs from the manifest.
-export function verifyingStream(body: ReadableStream<Uint8Array>, ref: AssetRef, url: string, label: string, onProgress?: (p: Progress) => void): VerifiedStream {
+export function verifyingStream(
+  body: ReadableStream<Uint8Array>,
+  ref: AssetRef,
+  url: string,
+  label: string,
+  onProgress?: (p: Progress) => void,
+): VerifiedStream {
   const reader = body.getReader();
   const sha = new Sha256();
   let loaded = 0;
   let settle!: { resolve: () => void; reject: (e: unknown) => void };
-  const verified = new Promise<void>((resolve, reject) => { settle = { resolve, reject }; });
-  verified.catch(() => { /* observed by the caller; keep Node from reporting an unhandled rejection when only the stream error is awaited */ });
-  const fail = (controller: ReadableStreamDefaultController<Uint8Array>, stage: LoadStage, message: string, cause?: unknown): void => {
+  const verified = new Promise<void>((resolve, reject) => {
+    settle = { resolve, reject };
+  });
+  verified.catch(() => {
+    /* observed by the caller; keep Node from reporting an unhandled rejection when only the stream error is awaited */
+  });
+  const fail = (
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    stage: LoadStage,
+    message: string,
+    cause?: unknown,
+  ): void => {
     const err = new LoadError(stage, url, message, cause === undefined ? undefined : { cause });
     settle.reject(err);
     controller.error(err);
@@ -151,23 +186,44 @@ export function verifyingStream(body: ReadableStream<Uint8Array>, ref: AssetRef,
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       let r: ReadableStreamReadResult<Uint8Array>;
-      try { r = await reader.read(); } catch (e) { fail(controller, 'fetch', `the transfer broke after ${loaded} bytes: ${String(e)}`, e); return; }
+      try {
+        r = await reader.read();
+      } catch (e) {
+        fail(controller, 'fetch', `the transfer broke after ${loaded} bytes: ${String(e)}`, e);
+        return;
+      }
       if (r.done) {
-        if (loaded !== ref.size) { fail(controller, 'verify', `size mismatch: manifest says ${ref.size} bytes, received ${loaded}`); return; }
+        if (loaded !== ref.size) {
+          fail(controller, 'verify', `size mismatch: manifest says ${ref.size} bytes, received ${loaded}`);
+          return;
+        }
         const got = toHex(sha.digest());
-        if (got !== ref.sha256) { fail(controller, 'verify', `SHA-256 mismatch: manifest ${ref.sha256}, received ${got}`); return; }
+        if (got !== ref.sha256) {
+          fail(controller, 'verify', `SHA-256 mismatch: manifest ${ref.sha256}, received ${got}`);
+          return;
+        }
         onProgress?.({ label, url, loaded, total: ref.size, done: true, at: performance.now() });
         settle.resolve();
         controller.close();
         return;
       }
       loaded += r.value.length;
-      if (loaded > ref.size) { fail(controller, 'verify', `size mismatch: more than the ${ref.size} bytes the manifest says (at least ${loaded})`); return; }
+      if (loaded > ref.size) {
+        fail(
+          controller,
+          'verify',
+          `size mismatch: more than the ${ref.size} bytes the manifest says (at least ${loaded})`,
+        );
+        return;
+      }
       sha.update(r.value);
       onProgress?.({ label, url, loaded, total: ref.size, done: false, at: performance.now() });
       controller.enqueue(r.value);
     },
-    cancel(reason) { settle.reject(new LoadError('fetch', url, `cancelled: ${String(reason)}`)); return reader.cancel(reason); },
+    cancel(reason) {
+      settle.reject(new LoadError('fetch', url, `cancelled: ${String(reason)}`));
+      return reader.cancel(reason);
+    },
   });
   return { stream, verified };
 }
@@ -177,8 +233,17 @@ function decodedBody(res: Response, ref: AssetRef, url: string): ReadableStream<
   const body = res.body as ReadableStream<Uint8Array>;
   if (hasEncoding(res) || ref.compression === 'identity') return body;
   const fmt = ref.compression === 'gzip' ? 'gzip' : 'brotli';
-  try { return body.pipeThrough(new DecompressionStream(fmt as CompressionFormat) as unknown as ReadableWritablePair<Uint8Array, Uint8Array>); } catch (e) {
-    throw new LoadError('decode', url, `this browser cannot decode ${ref.compression} with DecompressionStream (and the server sent no Content-Encoding): ${String(e)}`, { cause: e });
+  try {
+    return body.pipeThrough(
+      new DecompressionStream(fmt as CompressionFormat) as unknown as ReadableWritablePair<Uint8Array, Uint8Array>,
+    );
+  } catch (e) {
+    throw new LoadError(
+      'decode',
+      url,
+      `this browser cannot decode ${ref.compression} with DecompressionStream (and the server sent no Content-Encoding): ${String(e)}`,
+      { cause: e },
+    );
   }
 }
 
@@ -188,13 +253,19 @@ export async function fetchAsset(ref: AssetRef, label: string, opts: LoadOptions
 
 export async function loadWasm(ref: AssetRef, label: string, opts: LoadOptions = {}): Promise<WebAssembly.Module> {
   // all the decoded bytes are kept in one buffer (for the WebCrypto digest and the stored copy): if the browser cannot allocate it, the wasm is streamed and nothing is kept
-  try { return (await acquire(ref, label, opts, true)).module as WebAssembly.Module; } catch (e) { if (!(e instanceof BufferUnavailable)) throw e; }
+  try {
+    return (await acquire(ref, label, opts, true)).module as WebAssembly.Module;
+  } catch (e) {
+    if (!(e instanceof BufferUnavailable)) throw e;
+  }
   const url = resolveSameOrigin(ref.url, opts.baseUrl, 'fetch');
   const res = await fetchChecked(url, 'fetch', opts);
   const vs = verifyingStream(decodedBody(res, ref, url), ref, url, label, opts.onProgress);
   const wasmResponse = new Response(vs.stream, { headers: { 'Content-Type': 'application/wasm' } });
   let mod: WebAssembly.Module;
-  try { mod = await WebAssembly.compileStreaming(wasmResponse); } catch (e) {
+  try {
+    mod = await WebAssembly.compileStreaming(wasmResponse);
+  } catch (e) {
     // the verifying stream errors itself on a size / SHA-256 mismatch: report that, not the CompileError that follows from it
     await vs.verified;
     if (e instanceof LoadError) throw e;
@@ -207,7 +278,8 @@ export async function loadWasm(ref: AssetRef, label: string, opts: LoadOptions =
 /** what a failed WebAssembly.compileStreaming means: running out of memory is told apart (the engine module is 300-670 MB and its compiled code is held in the browser as well) */
 export function explainCompileError(e: unknown): string {
   const m = String((e as Error)?.message ?? e);
-  if (/out of memory|could not allocate|allocation failed|Cannot allocate/i.test(m)) return `the browser ran out of memory while compiling the engine wasm (close other tabs, or use a smaller build such as the Oz variant): ${m}`;
+  if (/out of memory|could not allocate|allocation failed|Cannot allocate/i.test(m))
+    return `the browser ran out of memory while compiling the engine wasm (close other tabs, or use a smaller build such as the Oz variant): ${m}`;
   return `WebAssembly.compileStreaming failed: ${String(e)}`;
 }
 
@@ -226,10 +298,18 @@ export async function loadPack(ref: PackRef, label: string, opts: LoadOptions = 
     const t = now();
     // on the new path the SHA-256 of the whole pack (WebCrypto or JS, against the manifest) has been checked above, and it covers the index and every member: hashing each member again in JS (about the same work again) adds nothing
     const files = parsePack(bytes, { verifyFiles: false, format: ref.format });
-    if (trace) { trace.parseMs = now() - t; opts.onTrace?.({ ...trace }); }
+    if (trace) {
+      trace.parseMs = now() - t;
+      opts.onTrace?.({ ...trace });
+    }
     return { files, bytes };
   } catch (e) {
-    throw new LoadError('pack', ref.url, `${label} is not a valid ${ref.format} pack: ${String((e as Error).message ?? e)}`, { cause: e });
+    throw new LoadError(
+      'pack',
+      ref.url,
+      `${label} is not a valid ${ref.format} pack: ${String((e as Error).message ?? e)}`,
+      { cause: e },
+    );
   }
 }
 
@@ -239,7 +319,8 @@ export async function loadPack(ref: PackRef, label: string, opts: LoadOptions = 
 //   2. otherwise the network: one read loop hands each decoded chunk to (a) the WebAssembly.compileStreaming stream, (b) the one buffer, (c) the JS hash ('js-stream') and (d) the storage writer, and the asset
 //      is released to the caller only after the size and the SHA-256 matched. The stored copy is committed after that (a file that was not committed does not exist).
 const now = (): number => performance.now();
-const hasSubtle = (): boolean => typeof crypto !== 'undefined' && !!crypto.subtle && typeof crypto.subtle.digest === 'function';
+const hasSubtle = (): boolean =>
+  typeof crypto !== 'undefined' && !!crypto.subtle && typeof crypto.subtle.digest === 'function';
 /** how this browser hashes the assets: WebCrypto once over all the bytes, else in JS while they arrive */
 export const hashModeOfThisBrowser = (): HashMode => (hasSubtle() ? 'subtle' : 'js-stream');
 
@@ -257,20 +338,53 @@ const STORE_BLOCK = 4 * 1024 * 1024;
 /** the one-buffer path could not allocate its buffer (wasm only: the original streaming path is used instead) */
 class BufferUnavailable extends Error {}
 
-interface Acquired { bytes?: Uint8Array; module?: WebAssembly.Module; trace?: AssetTrace }
+interface Acquired {
+  bytes?: Uint8Array;
+  module?: WebAssembly.Module;
+  trace?: AssetTrace;
+}
 
 async function acquire(ref: AssetRef, label: string, opts: LoadOptions, wasm: boolean): Promise<Acquired> {
   const url = resolveSameOrigin(ref.url, opts.baseUrl, 'fetch');
   const mode: HashMode = hashModeOfThisBrowser();
   const t0 = now();
-  const tr: AssetTrace = { label, url, bytes: ref.size, origin: 'network', hash: mode === 'subtle' && hasSubtle() ? 'subtle' : 'js-stream', store: opts.store ? 'skipped' : 'off', fail: null, headersMs: 0, readMs: 0, hashMs: 0, copyMs: 0, storeMs: 0, totalMs: 0, compileMs: null, parseMs: 0 };
-  const emit = (): void => { tr.totalMs = now() - t0; opts.onTrace?.({ ...tr }); };
+  const tr: AssetTrace = {
+    label,
+    url,
+    bytes: ref.size,
+    origin: 'network',
+    hash: mode === 'subtle' && hasSubtle() ? 'subtle' : 'js-stream',
+    store: opts.store ? 'skipped' : 'off',
+    fail: null,
+    headersMs: 0,
+    readMs: 0,
+    hashMs: 0,
+    copyMs: 0,
+    storeMs: 0,
+    totalMs: 0,
+    compileMs: null,
+    parseMs: 0,
+  };
+  const emit = (): void => {
+    tr.totalMs = now() - t0;
+    opts.onTrace?.({ ...tr });
+  };
   if (opts.store) {
     let stored: Awaited<ReturnType<AssetCache['get']>> = null;
-    try { stored = await opts.store.get(ref); } catch (e) { tr.store = 'failed'; tr.fail = failCode(e); }
+    try {
+      stored = await opts.store.get(ref);
+    } catch (e) {
+      tr.store = 'failed';
+      tr.fail = failCode(e);
+    }
     if (stored) {
       const r = await fromStore(stored, ref, label, url, wasm, opts, tr, t0);
-      if (r) { tr.origin = 'storage-cache'; tr.store = 'hit'; emit(); return { ...r, trace: tr }; }
+      if (r) {
+        tr.origin = 'storage-cache';
+        tr.store = 'hit';
+        emit();
+        return { ...r, trace: tr };
+      }
       tr.origin = 'network';
       tr.store = 'skipped';
       tr.fail = 'verify';
@@ -278,7 +392,14 @@ async function acquire(ref: AssetRef, label: string, opts: LoadOptions, wasm: bo
       await opts.store.discard(ref).catch(() => {});
     }
   }
-  try { const r = await fromNetwork(ref, label, url, wasm, opts, tr, t0); emit(); return { ...r, trace: tr }; } catch (e) { emit(); throw e; }
+  try {
+    const r = await fromNetwork(ref, label, url, wasm, opts, tr, t0);
+    emit();
+    return { ...r, trace: tr };
+  } catch (e) {
+    emit();
+    throw e;
+  }
 }
 
 const failCode = (e: unknown): string => {
@@ -287,16 +408,36 @@ const failCode = (e: unknown): string => {
   if (n === 'SecurityError' || n === 'NotAllowedError') return 'security';
   if (n === 'NoModificationAllowedError' || n === 'InvalidStateError') return 'locked';
   if (n === 'TypeError' || n === 'NotSupportedError') return 'unsupported';
-  if (n === 'NotFoundError' || n === 'NotReadableError' || n === 'AbortError' || n === 'UnknownError' || n === 'EncodingError') return 'io';
+  if (
+    n === 'NotFoundError' ||
+    n === 'NotReadableError' ||
+    n === 'AbortError' ||
+    n === 'UnknownError' ||
+    n === 'EncodingError'
+  )
+    return 'io';
   return 'other';
 };
 
-async function fromStore(file: { size: number; arrayBuffer(): Promise<ArrayBuffer> }, ref: AssetRef, label: string, url: string, wasm: boolean, opts: LoadOptions, tr: AssetTrace, t0: number): Promise<Acquired | null> {
+async function fromStore(
+  file: { size: number; arrayBuffer(): Promise<ArrayBuffer> },
+  ref: AssetRef,
+  label: string,
+  url: string,
+  wasm: boolean,
+  opts: LoadOptions,
+  tr: AssetTrace,
+  t0: number,
+): Promise<Acquired | null> {
   opts.onProgress?.({ label, url, loaded: 0, total: ref.size, done: false, at: now() });
   const t1 = now();
   tr.headersMs = t1 - t0;
   let buf: Uint8Array;
-  try { buf = new Uint8Array(await file.arrayBuffer()); } catch { return null; }
+  try {
+    buf = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    return null;
+  }
   tr.readMs = now() - t1;
   if (buf.length !== ref.size) return null;
   // Content-addressed OPFS cache entry (<sha256>.<ext>) is only committed after full network SHA-256 verification:
@@ -317,27 +458,67 @@ async function fromStore(file: { size: number; arrayBuffer(): Promise<ArrayBuffe
   return wasm ? { module: module as WebAssembly.Module } : { bytes: buf };
 }
 
-async function fromNetwork(ref: AssetRef, label: string, url: string, wasm: boolean, opts: LoadOptions, tr: AssetTrace, t0: number): Promise<Acquired> {
+async function fromNetwork(
+  ref: AssetRef,
+  label: string,
+  url: string,
+  wasm: boolean,
+  opts: LoadOptions,
+  tr: AssetTrace,
+  t0: number,
+): Promise<Acquired> {
   const res = await fetchChecked(url, 'fetch', opts);
   const tHeaders = now();
   tr.headersMs = tHeaders - t0;
   const reader = decodedBody(res, ref, url).getReader();
   let buf: Uint8Array;
-  try { buf = new Uint8Array(ref.size); } catch (e) { void res.body?.cancel().catch(() => {}); if (wasm) throw new BufferUnavailable(String(e)); throw new LoadError('fetch', url, `could not allocate ${ref.size} bytes for the asset: ${String(e)}`, { cause: e }); }
+  try {
+    buf = new Uint8Array(ref.size);
+  } catch (e) {
+    void res.body?.cancel().catch(() => {});
+    if (wasm) throw new BufferUnavailable(String(e));
+    throw new LoadError('fetch', url, `could not allocate ${ref.size} bytes for the asset: ${String(e)}`, { cause: e });
+  }
   const sha = tr.hash === 'js-stream' ? new Sha256() : null;
   let loaded = 0;
   let compileCtl!: ReadableStreamDefaultController<Uint8Array>;
-  const compileStream = wasm ? new ReadableStream<Uint8Array>({ start(c) { compileCtl = c; } }) : null;
+  const compileStream = wasm
+    ? new ReadableStream<Uint8Array>({
+        start(c) {
+          compileCtl = c;
+        },
+      })
+    : null;
   let compiled: Promise<WebAssembly.Module> | null = null;
-  if (compileStream) { compiled = WebAssembly.compileStreaming(new Response(compileStream, { headers: { 'Content-Type': 'application/wasm' } })); compiled.catch(() => { /* observed below */ }); }
+  if (compileStream) {
+    compiled = WebAssembly.compileStreaming(
+      new Response(compileStream, { headers: { 'Content-Type': 'application/wasm' } }),
+    );
+    compiled.catch(() => {
+      /* observed below */
+    });
+  }
 
   // storage writer: blocks of STORE_BLOCK bytes of `buf`, written in order without making the read loop wait
   let writer: AssetWriter | null = null;
   let writeChain: Promise<void> = Promise.resolve();
   let writeFailed: unknown = null;
-  let storeStart = 0, flushed = 0;
+  let storeStart = 0,
+    flushed = 0;
   if (opts.store) {
-    try { writer = await opts.store.begin(ref); if (writer) { tr.store = 'writing'; storeStart = now(); } else { tr.store = 'skipped'; tr.fail = 'busy'; } } catch (e) { tr.store = 'failed'; tr.fail = failCode(e); }
+    try {
+      writer = await opts.store.begin(ref);
+      if (writer) {
+        tr.store = 'writing';
+        storeStart = now();
+      } else {
+        tr.store = 'skipped';
+        tr.fail = 'busy';
+      }
+    } catch (e) {
+      tr.store = 'failed';
+      tr.fail = failCode(e);
+    }
   }
   const flush = (upTo: number): void => {
     if (!writer || writeFailed !== null || upTo <= flushed) return;
@@ -345,12 +526,21 @@ async function fromNetwork(ref: AssetRef, label: string, url: string, wasm: bool
     const part = buf.slice(flushed, upTo);
     flushed = upTo;
     const w = writer;
-    writeChain = writeChain.then(() => (writeFailed === null ? w.write(part) : undefined)).catch((e: unknown) => { writeFailed = e; });
+    writeChain = writeChain
+      .then(() => (writeFailed === null ? w.write(part) : undefined))
+      .catch((e: unknown) => {
+        writeFailed = e;
+      });
   };
   const dropWriter = async (): Promise<void> => {
-    const w = writer; writer = null;
+    const w = writer;
+    writer = null;
     if (!w) return;
-    try { await writeChain; } catch { /* reported through writeFailed */ }
+    try {
+      await writeChain;
+    } catch {
+      /* reported through writeFailed */
+    }
     await w.abort().catch(() => {});
   };
   const fail = async (stage: LoadStage, message: string, cause?: unknown): Promise<never> => {
@@ -364,16 +554,25 @@ async function fromNetwork(ref: AssetRef, label: string, url: string, wasm: bool
   let at = 0;
   for (;;) {
     let r: ReadableStreamReadResult<Uint8Array>;
-    try { r = await reader.read(); } catch (e) { return fail('fetch', `the transfer broke after ${loaded} bytes: ${String(e)}`, e); }
+    try {
+      r = await reader.read();
+    } catch (e) {
+      return fail('fetch', `the transfer broke after ${loaded} bytes: ${String(e)}`, e);
+    }
     if (r.done) break;
     const c = r.value;
     loaded += c.length;
-    if (loaded > ref.size) return fail('verify', `size mismatch: more than the ${ref.size} bytes the manifest says (at least ${loaded})`);
+    if (loaded > ref.size)
+      return fail('verify', `size mismatch: more than the ${ref.size} bytes the manifest says (at least ${loaded})`);
     const tc = now();
     buf.set(c, at);
     at += c.length;
     tr.copyMs += now() - tc;
-    if (sha) { const th = now(); sha.update(c); tr.hashMs += now() - th; }
+    if (sha) {
+      const th = now();
+      sha.update(c);
+      tr.hashMs += now() - th;
+    }
     compileCtl?.enqueue(c);
     if (writer && at - flushed >= STORE_BLOCK) flush(at);
     opts.onProgress?.({ label, url, loaded, total: ref.size, done: false, at: now() });
@@ -383,11 +582,25 @@ async function fromNetwork(ref: AssetRef, label: string, url: string, wasm: bool
   if (loaded !== ref.size) return fail('verify', `size mismatch: manifest says ${ref.size} bytes, received ${loaded}`);
   compileCtl?.close();
   let hex: string;
-  if (sha) { const th = now(); hex = toHex(sha.digest()); tr.hashMs += now() - th; } else { const h = await digestHex(buf, 'subtle'); hex = h.hex; tr.hashMs = h.ms; }
+  if (sha) {
+    const th = now();
+    hex = toHex(sha.digest());
+    tr.hashMs += now() - th;
+  } else {
+    const h = await digestHex(buf, 'subtle');
+    hex = h.hex;
+    tr.hashMs = h.ms;
+  }
   if (hex !== ref.sha256) return fail('verify', `SHA-256 mismatch: manifest ${ref.sha256}, received ${hex}`);
   let module: WebAssembly.Module | undefined;
   if (compiled) {
-    try { module = await compiled; tr.compileMs = now() - t0; } catch (e) { await dropWriter(); throw new LoadError('compile', url, explainCompileError(e), { cause: e }); }
+    try {
+      module = await compiled;
+      tr.compileMs = now() - t0;
+    } catch (e) {
+      await dropWriter();
+      throw new LoadError('compile', url, explainCompileError(e), { cause: e });
+    }
   }
   opts.onProgress?.({ label, url, loaded, total: ref.size, done: true, at: now() });
   if (writer) {
@@ -401,7 +614,8 @@ async function fromNetwork(ref: AssetRef, label: string, url: string, wasm: bool
         await w.commit();
         tr.store = 'stored';
       } catch (e) {
-        tr.store = 'failed'; tr.fail = failCode(e);
+        tr.store = 'failed';
+        tr.fail = failCode(e);
         await w.abort().catch(() => {});
       }
       tr.storeMs = now() - storeStart;

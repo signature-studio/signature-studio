@@ -66,7 +66,6 @@ fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok()
 }
 
-
 #[derive(Clone, Copy)]
 enum Cmp {
     Bits,
@@ -99,11 +98,41 @@ fn rng(s: &mut u64) -> u64 {
 
 fn inputs(n: usize) -> Vec<[u8; 32]> {
     let f64s: [u64; 34] = [
-        0, 1 << 63, 0x3ff0000000000000, 0xbff0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000001, 0x7ff0000000000001, 1, 0x000fffffffffffff, 0x8000000000000001,
-        0x41dfffffffc00000, 0x41e0000000000000, 0xc1e0000000000000, 0xc1e0000000200000, 0x4330000000000000, 0x43e0000000000000, 0xc3e0000000000000, 0x3fe0000000000000, 0x7fefffffffffffff,
-        0x0010000000000000, 0x4024000000000000, 0xc024000000000000,
+        0,
+        1 << 63,
+        0x3ff0000000000000,
+        0xbff0000000000000,
+        0x7ff0000000000000,
+        0xfff0000000000000,
+        0x7ff8000000000000,
+        0xfff8000000000001,
+        0x7ff0000000000001,
+        1,
+        0x000fffffffffffff,
+        0x8000000000000001,
+        0x41dfffffffc00000,
+        0x41e0000000000000,
+        0xc1e0000000000000,
+        0xc1e0000000200000,
+        0x4330000000000000,
+        0x43e0000000000000,
+        0xc3e0000000000000,
+        0x3fe0000000000000,
+        0x7fefffffffffffff,
+        0x0010000000000000,
+        0x4024000000000000,
+        0xc024000000000000,
         // decision 0252: ties and the neighbours of the 2^31 boundary for the rounding conversions (1.5, 2.5, -0.5, 0.5 - ulp, 0.5 + ulp, 2^31 - 0.5, below it, -2^31 - 0.5, either side of it)
-        0x3ff8000000000000, 0x4004000000000000, 0xbfe0000000000000, 0x3fdfffffffffffff, 0x3fe0000000000001, 0x41dfffffffe00000, 0x41dfffffffdfffff, 0xc1e0000000100000, 0xc1e00000000fffff, 0xc1e0000000100001,
+        0x3ff8000000000000,
+        0x4004000000000000,
+        0xbfe0000000000000,
+        0x3fdfffffffffffff,
+        0x3fe0000000000001,
+        0x41dfffffffe00000,
+        0x41dfffffffdfffff,
+        0xc1e0000000100000,
+        0xc1e00000000fffff,
+        0xc1e0000000100001,
     ];
     let mut s = 0x9e3779b97f4a7c15u64;
     let mut v = Vec::new();
@@ -146,7 +175,13 @@ fn same(c: Cmp, a: &[u8; 16], b: &[u8; 16]) -> bool {
 
 macro_rules! op2 {
     ($name:expr, $insn:expr, $cmp:expr, $f:expr) => {
-        Case { name: $name, insn: $insn.to_vec(), xmm_out: true, cmp: $cmp, want: Box::new(|a, b| to_bytes(unsafe { $f(a, b) })) }
+        Case {
+            name: $name,
+            insn: $insn.to_vec(),
+            xmm_out: true,
+            cmp: $cmp,
+            want: Box::new(|a, b| to_bytes(unsafe { $f(a, b) })),
+        }
     };
 }
 
@@ -154,69 +189,304 @@ fn cases() -> Vec<Case> {
     let mut v: Vec<Case> = Vec::new();
     #[allow(unused_unsafe)]
     unsafe {
-        v.push(op2!("cvtdq2ps", [0x0f, 0x5b, 0xc1], Cmp::F32, |_a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtepi32_ps(b))));
-        v.push(op2!("cvtdq2pd", [0xf3, 0x0f, 0xe6, 0xc1], Cmp::F64, |_a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtepi32_pd(b))));
-        v.push(op2!("cvtps2pd", [0x0f, 0x5a, 0xc1], Cmp::F64, |_a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtps_pd(_mm_castsi128_ps(b)))));
-        v.push(op2!("cvtpd2ps", [0x66, 0x0f, 0x5a, 0xc1], Cmp::F32, |_a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtpd_ps(_mm_castsi128_pd(b)))));
-        v.push(op2!("cvttpd2dq", [0x66, 0x0f, 0xe6, 0xc1], Cmp::Bits, |_a: __m128i, b: __m128i| _mm_cvttpd_epi32(_mm_castsi128_pd(b))));
+        v.push(op2!(
+            "cvtdq2ps",
+            [0x0f, 0x5b, 0xc1],
+            Cmp::F32,
+            |_a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtepi32_ps(b))
+        ));
+        v.push(op2!(
+            "cvtdq2pd",
+            [0xf3, 0x0f, 0xe6, 0xc1],
+            Cmp::F64,
+            |_a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtepi32_pd(b))
+        ));
+        v.push(op2!(
+            "cvtps2pd",
+            [0x0f, 0x5a, 0xc1],
+            Cmp::F64,
+            |_a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtps_pd(_mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "cvtpd2ps",
+            [0x66, 0x0f, 0x5a, 0xc1],
+            Cmp::F32,
+            |_a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtpd_ps(_mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "cvttpd2dq",
+            [0x66, 0x0f, 0xe6, 0xc1],
+            Cmp::Bits,
+            |_a: __m128i, b: __m128i| _mm_cvttpd_epi32(_mm_castsi128_pd(b))
+        ));
         // decision 0252: the plain lowering rounds to nearest even (the host runs with the default MXCSR); a NaN or a value whose rounded form does not fit gives 0x80000000
-        v.push(op2!("cvtpd2dq", [0xf2, 0x0f, 0xe6, 0xc1], Cmp::Bits, |_a: __m128i, b: __m128i| _mm_cvtpd_epi32(_mm_castsi128_pd(b))));
-        v.push(op2!("sqrtpd", [0x66, 0x0f, 0x51, 0xc1], Cmp::F64, |_a: __m128i, b: __m128i| _mm_castpd_si128(_mm_sqrt_pd(_mm_castsi128_pd(b)))));
-        v.push(op2!("sqrtps", [0x0f, 0x51, 0xc1], Cmp::F32, |_a: __m128i, b: __m128i| _mm_castps_si128(_mm_sqrt_ps(_mm_castsi128_ps(b)))));
-        v.push(op2!("sqrtss", [0xf3, 0x0f, 0x51, 0xc1], Cmp::F32, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_move_ss(_mm_castsi128_ps(a), _mm_sqrt_ss(_mm_castsi128_ps(b))))));
-        v.push(op2!("maxsd", [0xf2, 0x0f, 0x5f, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_max_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("minsd", [0xf2, 0x0f, 0x5d, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_min_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("maxss", [0xf3, 0x0f, 0x5f, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_max_ss(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))));
-        v.push(op2!("minss", [0xf3, 0x0f, 0x5d, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_min_ss(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))));
-        v.push(op2!("maxpd", [0x66, 0x0f, 0x5f, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_max_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("minpd", [0x66, 0x0f, 0x5d, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_min_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("maxps", [0x0f, 0x5f, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_max_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))));
-        v.push(op2!("minps", [0x0f, 0x5d, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_min_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))));
-        v.push(op2!("paddb", [0x66, 0x0f, 0xfc, 0xc1], Cmp::Bits, |a, b| _mm_add_epi8(a, b)));
-        v.push(op2!("paddw", [0x66, 0x0f, 0xfd, 0xc1], Cmp::Bits, |a, b| _mm_add_epi16(a, b)));
-        v.push(op2!("paddd", [0x66, 0x0f, 0xfe, 0xc1], Cmp::Bits, |a, b| _mm_add_epi32(a, b)));
-        v.push(op2!("paddq", [0x66, 0x0f, 0xd4, 0xc1], Cmp::Bits, |a, b| _mm_add_epi64(a, b)));
-        v.push(op2!("psubb", [0x66, 0x0f, 0xf8, 0xc1], Cmp::Bits, |a, b| _mm_sub_epi8(a, b)));
-        v.push(op2!("psubw", [0x66, 0x0f, 0xf9, 0xc1], Cmp::Bits, |a, b| _mm_sub_epi16(a, b)));
-        v.push(op2!("psubd", [0x66, 0x0f, 0xfa, 0xc1], Cmp::Bits, |a, b| _mm_sub_epi32(a, b)));
-        v.push(op2!("psubq", [0x66, 0x0f, 0xfb, 0xc1], Cmp::Bits, |a, b| _mm_sub_epi64(a, b)));
-        v.push(op2!("punpcklbw", [0x66, 0x0f, 0x60, 0xc1], Cmp::Bits, |a, b| _mm_unpacklo_epi8(a, b)));
-        v.push(op2!("punpcklqdq", [0x66, 0x0f, 0x6c, 0xc1], Cmp::Bits, |a, b| _mm_unpacklo_epi64(a, b)));
-        v.push(op2!("punpckhqdq", [0x66, 0x0f, 0x6d, 0xc1], Cmp::Bits, |a, b| _mm_unpackhi_epi64(a, b)));
-        v.push(op2!("movq xmm,xmm", [0xf3, 0x0f, 0x7e, 0xc1], Cmp::Bits, |_a, b| _mm_move_epi64(b)));
-        v.push(op2!("psrlq 3", [0x66, 0x0f, 0x73, 0xd0, 0x03], Cmp::Bits, |a, _b| _mm_srli_epi64::<3>(a)));
-        v.push(op2!("psrlq 63", [0x66, 0x0f, 0x73, 0xd0, 0x3f], Cmp::Bits, |a, _b| _mm_srli_epi64::<63>(a)));
-        v.push(op2!("psrlq 64", [0x66, 0x0f, 0x73, 0xd0, 0x40], Cmp::Bits, |a, _b| _mm_srli_epi64::<64>(a)));
-        v.push(op2!("psllq 5", [0x66, 0x0f, 0x73, 0xf0, 0x05], Cmp::Bits, |a, _b| _mm_slli_epi64::<5>(a)));
-        v.push(op2!("psrldq 3", [0x66, 0x0f, 0x73, 0xd8, 0x03], Cmp::Bits, |a, _b| _mm_srli_si128::<3>(a)));
-        v.push(op2!("psrldq 15", [0x66, 0x0f, 0x73, 0xd8, 0x0f], Cmp::Bits, |a, _b| _mm_srli_si128::<15>(a)));
-        v.push(op2!("pslldq 4", [0x66, 0x0f, 0x73, 0xf8, 0x04], Cmp::Bits, |a, _b| _mm_slli_si128::<4>(a)));
-        v.push(op2!("cmpsd 0", [0xf2, 0x0f, 0xc2, 0xc1, 0x00], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmpeq_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cmpsd 1", [0xf2, 0x0f, 0xc2, 0xc1, 0x01], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmplt_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cmpsd 2", [0xf2, 0x0f, 0xc2, 0xc1, 0x02], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmple_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cmpsd 3", [0xf2, 0x0f, 0xc2, 0xc1, 0x03], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmpunord_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cmpsd 4", [0xf2, 0x0f, 0xc2, 0xc1, 0x04], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmpneq_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cmpsd 5", [0xf2, 0x0f, 0xc2, 0xc1, 0x05], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmpnlt_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cmpsd 6", [0xf2, 0x0f, 0xc2, 0xc1, 0x06], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmpnle_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cmpsd 7", [0xf2, 0x0f, 0xc2, 0xc1, 0x07], Cmp::Bits, |a, b| _mm_castpd_si128(_mm_cmpord_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
+        v.push(op2!(
+            "cvtpd2dq",
+            [0xf2, 0x0f, 0xe6, 0xc1],
+            Cmp::Bits,
+            |_a: __m128i, b: __m128i| _mm_cvtpd_epi32(_mm_castsi128_pd(b))
+        ));
+        v.push(op2!(
+            "sqrtpd",
+            [0x66, 0x0f, 0x51, 0xc1],
+            Cmp::F64,
+            |_a: __m128i, b: __m128i| _mm_castpd_si128(_mm_sqrt_pd(_mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "sqrtps",
+            [0x0f, 0x51, 0xc1],
+            Cmp::F32,
+            |_a: __m128i, b: __m128i| _mm_castps_si128(_mm_sqrt_ps(_mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "sqrtss",
+            [0xf3, 0x0f, 0x51, 0xc1],
+            Cmp::F32,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_move_ss(
+                _mm_castsi128_ps(a),
+                _mm_sqrt_ss(_mm_castsi128_ps(b))
+            ))
+        ));
+        v.push(op2!(
+            "maxsd",
+            [0xf2, 0x0f, 0x5f, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_max_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "minsd",
+            [0xf2, 0x0f, 0x5d, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_min_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "maxss",
+            [0xf3, 0x0f, 0x5f, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_max_ss(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "minss",
+            [0xf3, 0x0f, 0x5d, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_min_ss(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "maxpd",
+            [0x66, 0x0f, 0x5f, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_max_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "minpd",
+            [0x66, 0x0f, 0x5d, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_min_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "maxps",
+            [0x0f, 0x5f, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_max_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "minps",
+            [0x0f, 0x5d, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_min_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))
+        ));
+        v.push(op2!("paddb", [0x66, 0x0f, 0xfc, 0xc1], Cmp::Bits, |a, b| _mm_add_epi8(
+            a, b
+        )));
+        v.push(op2!(
+            "paddw",
+            [0x66, 0x0f, 0xfd, 0xc1],
+            Cmp::Bits,
+            |a, b| _mm_add_epi16(a, b)
+        ));
+        v.push(op2!(
+            "paddd",
+            [0x66, 0x0f, 0xfe, 0xc1],
+            Cmp::Bits,
+            |a, b| _mm_add_epi32(a, b)
+        ));
+        v.push(op2!(
+            "paddq",
+            [0x66, 0x0f, 0xd4, 0xc1],
+            Cmp::Bits,
+            |a, b| _mm_add_epi64(a, b)
+        ));
+        v.push(op2!("psubb", [0x66, 0x0f, 0xf8, 0xc1], Cmp::Bits, |a, b| _mm_sub_epi8(
+            a, b
+        )));
+        v.push(op2!(
+            "psubw",
+            [0x66, 0x0f, 0xf9, 0xc1],
+            Cmp::Bits,
+            |a, b| _mm_sub_epi16(a, b)
+        ));
+        v.push(op2!(
+            "psubd",
+            [0x66, 0x0f, 0xfa, 0xc1],
+            Cmp::Bits,
+            |a, b| _mm_sub_epi32(a, b)
+        ));
+        v.push(op2!(
+            "psubq",
+            [0x66, 0x0f, 0xfb, 0xc1],
+            Cmp::Bits,
+            |a, b| _mm_sub_epi64(a, b)
+        ));
+        v.push(op2!("punpcklbw", [0x66, 0x0f, 0x60, 0xc1], Cmp::Bits, |a, b| {
+            _mm_unpacklo_epi8(a, b)
+        }));
+        v.push(op2!("punpcklqdq", [0x66, 0x0f, 0x6c, 0xc1], Cmp::Bits, |a, b| {
+            _mm_unpacklo_epi64(a, b)
+        }));
+        v.push(op2!("punpckhqdq", [0x66, 0x0f, 0x6d, 0xc1], Cmp::Bits, |a, b| {
+            _mm_unpackhi_epi64(a, b)
+        }));
+        v.push(op2!("movq xmm,xmm", [0xf3, 0x0f, 0x7e, 0xc1], Cmp::Bits, |_a, b| {
+            _mm_move_epi64(b)
+        }));
+        v.push(op2!("psrlq 3", [0x66, 0x0f, 0x73, 0xd0, 0x03], Cmp::Bits, |a, _b| {
+            _mm_srli_epi64::<3>(a)
+        }));
+        v.push(op2!("psrlq 63", [0x66, 0x0f, 0x73, 0xd0, 0x3f], Cmp::Bits, |a, _b| {
+            _mm_srli_epi64::<63>(a)
+        }));
+        v.push(op2!("psrlq 64", [0x66, 0x0f, 0x73, 0xd0, 0x40], Cmp::Bits, |a, _b| {
+            _mm_srli_epi64::<64>(a)
+        }));
+        v.push(op2!("psllq 5", [0x66, 0x0f, 0x73, 0xf0, 0x05], Cmp::Bits, |a, _b| {
+            _mm_slli_epi64::<5>(a)
+        }));
+        v.push(op2!("psrldq 3", [0x66, 0x0f, 0x73, 0xd8, 0x03], Cmp::Bits, |a, _b| {
+            _mm_srli_si128::<3>(a)
+        }));
+        v.push(op2!("psrldq 15", [0x66, 0x0f, 0x73, 0xd8, 0x0f], Cmp::Bits, |a, _b| {
+            _mm_srli_si128::<15>(a)
+        }));
+        v.push(op2!("pslldq 4", [0x66, 0x0f, 0x73, 0xf8, 0x04], Cmp::Bits, |a, _b| {
+            _mm_slli_si128::<4>(a)
+        }));
+        v.push(op2!("cmpsd 0", [0xf2, 0x0f, 0xc2, 0xc1, 0x00], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmpeq_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
+        v.push(op2!("cmpsd 1", [0xf2, 0x0f, 0xc2, 0xc1, 0x01], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmplt_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
+        v.push(op2!("cmpsd 2", [0xf2, 0x0f, 0xc2, 0xc1, 0x02], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmple_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
+        v.push(op2!("cmpsd 3", [0xf2, 0x0f, 0xc2, 0xc1, 0x03], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmpunord_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
+        v.push(op2!("cmpsd 4", [0xf2, 0x0f, 0xc2, 0xc1, 0x04], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmpneq_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
+        v.push(op2!("cmpsd 5", [0xf2, 0x0f, 0xc2, 0xc1, 0x05], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmpnlt_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
+        v.push(op2!("cmpsd 6", [0xf2, 0x0f, 0xc2, 0xc1, 0x06], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmpnle_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
+        v.push(op2!("cmpsd 7", [0xf2, 0x0f, 0xc2, 0xc1, 0x07], Cmp::Bits, |a, b| {
+            _mm_castpd_si128(_mm_cmpord_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        }));
         // integer to float (decision 0169): the integer comes from the second input (`mov eax/rax,[rcx+16]` is part of the form), the destination keeps its upper lanes
-        v.push(op2!("cvtsi2ss r32", [0x8b, 0x41, 0x10, 0xf3, 0x0f, 0x2a, 0xc0], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi32_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si32(b)))));
-        v.push(op2!("cvtsi2ss r64", [0x48, 0x8b, 0x41, 0x10, 0xf3, 0x48, 0x0f, 0x2a, 0xc0], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi64_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si64(b)))));
-        v.push(op2!("cvtsi2sd r32", [0x8b, 0x41, 0x10, 0xf2, 0x0f, 0x2a, 0xc0], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi32_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si32(b)))));
-        v.push(op2!("cvtsi2sd r64", [0x48, 0x8b, 0x41, 0x10, 0xf2, 0x48, 0x0f, 0x2a, 0xc0], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi64_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si64(b)))));
+        v.push(op2!(
+            "cvtsi2ss r32",
+            [0x8b, 0x41, 0x10, 0xf3, 0x0f, 0x2a, 0xc0],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi32_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si32(b)))
+        ));
+        v.push(op2!(
+            "cvtsi2ss r64",
+            [0x48, 0x8b, 0x41, 0x10, 0xf3, 0x48, 0x0f, 0x2a, 0xc0],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi64_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si64(b)))
+        ));
+        v.push(op2!(
+            "cvtsi2sd r32",
+            [0x8b, 0x41, 0x10, 0xf2, 0x0f, 0x2a, 0xc0],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi32_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si32(b)))
+        ));
+        v.push(op2!(
+            "cvtsi2sd r64",
+            [0x48, 0x8b, 0x41, 0x10, 0xf2, 0x48, 0x0f, 0x2a, 0xc0],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi64_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si64(b)))
+        ));
         // 0x721280 of the engine (the function the bisection of the hybrid ends in): REX.W-prefixed cvtsd2ss/cvtss2sd (the hardware ignores W), xmm8 as destination and source
-        v.push(op2!("cvtsd2ss", [0xf2, 0x0f, 0x5a, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsd_ss(_mm_castsi128_ps(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cvtsd2ss rex.W", [0xf2, 0x48, 0x0f, 0x5a, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsd_ss(_mm_castsi128_ps(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("cvtss2sd", [0xf3, 0x0f, 0x5a, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtss_sd(_mm_castsi128_pd(a), _mm_castsi128_ps(b)))));
-        v.push(op2!("cvtss2sd rex.W", [0xf3, 0x48, 0x0f, 0x5a, 0xc1], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtss_sd(_mm_castsi128_pd(a), _mm_castsi128_ps(b)))));
-        v.push(op2!("cvtsd2ss xmm8,xmm1", [0x44, 0x0f, 0x28, 0xc0, 0xf2, 0x44, 0x0f, 0x5a, 0xc1, 0x41, 0x0f, 0x28, 0xc0], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsd_ss(_mm_castsi128_ps(a), _mm_castsi128_pd(b)))));
-        v.push(op2!("mulss xmm0,xmm8", [0x44, 0x0f, 0x28, 0xc1, 0xf3, 0x41, 0x0f, 0x59, 0xc0], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_mul_ss(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))));
-        v.push(op2!("subsd xmm0,[mem]", [0xf2, 0x0f, 0x5c, 0x41, 0x10], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_sub_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))));
+        v.push(op2!(
+            "cvtsd2ss",
+            [0xf2, 0x0f, 0x5a, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsd_ss(_mm_castsi128_ps(a), _mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "cvtsd2ss rex.W",
+            [0xf2, 0x48, 0x0f, 0x5a, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsd_ss(_mm_castsi128_ps(a), _mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "cvtss2sd",
+            [0xf3, 0x0f, 0x5a, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtss_sd(_mm_castsi128_pd(a), _mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "cvtss2sd rex.W",
+            [0xf3, 0x48, 0x0f, 0x5a, 0xc1],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtss_sd(_mm_castsi128_pd(a), _mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "cvtsd2ss xmm8,xmm1",
+            [0x44, 0x0f, 0x28, 0xc0, 0xf2, 0x44, 0x0f, 0x5a, 0xc1, 0x41, 0x0f, 0x28, 0xc0],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsd_ss(_mm_castsi128_ps(a), _mm_castsi128_pd(b)))
+        ));
+        v.push(op2!(
+            "mulss xmm0,xmm8",
+            [0x44, 0x0f, 0x28, 0xc1, 0xf3, 0x41, 0x0f, 0x59, 0xc0],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_mul_ss(_mm_castsi128_ps(a), _mm_castsi128_ps(b)))
+        ));
+        v.push(op2!(
+            "subsd xmm0,[mem]",
+            [0xf2, 0x0f, 0x5c, 0x41, 0x10],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_sub_sd(_mm_castsi128_pd(a), _mm_castsi128_pd(b)))
+        ));
         // the memory-operand forms (the engine has `cvtsi2ss xmm0, dword [rbx+0x1c]` at 0x812b20)
-        v.push(op2!("cvtsi2ss m32", [0xf3, 0x0f, 0x2a, 0x41, 0x10], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi32_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si32(b)))));
-        v.push(op2!("cvtsi2ss m64", [0xf3, 0x48, 0x0f, 0x2a, 0x41, 0x10], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi64_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si64(b)))));
-        v.push(op2!("cvtsi2sd m32", [0xf2, 0x0f, 0x2a, 0x41, 0x10], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi32_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si32(b)))));
-        v.push(op2!("cvtsi2sd m64", [0xf2, 0x48, 0x0f, 0x2a, 0x41, 0x10], Cmp::Bits, |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi64_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si64(b)))));
+        v.push(op2!(
+            "cvtsi2ss m32",
+            [0xf3, 0x0f, 0x2a, 0x41, 0x10],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi32_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si32(b)))
+        ));
+        v.push(op2!(
+            "cvtsi2ss m64",
+            [0xf3, 0x48, 0x0f, 0x2a, 0x41, 0x10],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castps_si128(_mm_cvtsi64_ss(_mm_castsi128_ps(a), _mm_cvtsi128_si64(b)))
+        ));
+        v.push(op2!(
+            "cvtsi2sd m32",
+            [0xf2, 0x0f, 0x2a, 0x41, 0x10],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi32_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si32(b)))
+        ));
+        v.push(op2!(
+            "cvtsi2sd m64",
+            [0xf2, 0x48, 0x0f, 0x2a, 0x41, 0x10],
+            Cmp::Bits,
+            |a: __m128i, b: __m128i| _mm_castpd_si128(_mm_cvtsi64_sd(_mm_castsi128_pd(a), _mm_cvtsi128_si64(b)))
+        ));
         // results in a general register (stored as 8 bytes)
         let gp = |name: &'static str, insn: &[u8], f: fn(__m128i, __m128i) -> u64| Case {
             name,
@@ -229,12 +499,24 @@ fn cases() -> Vec<Case> {
                 o
             }),
         };
-        v.push(gp("cvttss2si r32", &[0xf3, 0x0f, 0x2c, 0xc1], |_a, b| unsafe { _mm_cvttss_si32(_mm_castsi128_ps(b)) as u32 as u64 }));
-        v.push(gp("cvttss2si r64", &[0xf3, 0x48, 0x0f, 0x2c, 0xc1], |_a, b| unsafe { _mm_cvttss_si64(_mm_castsi128_ps(b)) as u64 }));
-        v.push(gp("cvttsd2si r32", &[0xf2, 0x0f, 0x2c, 0xc1], |_a, b| unsafe { _mm_cvttsd_si32(_mm_castsi128_pd(b)) as u32 as u64 }));
-        v.push(gp("cvttsd2si r64", &[0xf2, 0x48, 0x0f, 0x2c, 0xc1], |_a, b| unsafe { _mm_cvttsd_si64(_mm_castsi128_pd(b)) as u64 }));
-        v.push(gp("movd r32,xmm", &[0x66, 0x0f, 0x7e, 0xc0], |a, _b| unsafe { _mm_cvtsi128_si32(a) as u32 as u64 }));
-        v.push(gp("movq r64,xmm", &[0x66, 0x48, 0x0f, 0x7e, 0xc0], |a, _b| unsafe { _mm_cvtsi128_si64(a) as u64 }));
+        v.push(gp("cvttss2si r32", &[0xf3, 0x0f, 0x2c, 0xc1], |_a, b| unsafe {
+            _mm_cvttss_si32(_mm_castsi128_ps(b)) as u32 as u64
+        }));
+        v.push(gp("cvttss2si r64", &[0xf3, 0x48, 0x0f, 0x2c, 0xc1], |_a, b| unsafe {
+            _mm_cvttss_si64(_mm_castsi128_ps(b)) as u64
+        }));
+        v.push(gp("cvttsd2si r32", &[0xf2, 0x0f, 0x2c, 0xc1], |_a, b| unsafe {
+            _mm_cvttsd_si32(_mm_castsi128_pd(b)) as u32 as u64
+        }));
+        v.push(gp("cvttsd2si r64", &[0xf2, 0x48, 0x0f, 0x2c, 0xc1], |_a, b| unsafe {
+            _mm_cvttsd_si64(_mm_castsi128_pd(b)) as u64
+        }));
+        v.push(gp("movd r32,xmm", &[0x66, 0x0f, 0x7e, 0xc0], |a, _b| unsafe {
+            _mm_cvtsi128_si32(a) as u32 as u64
+        }));
+        v.push(gp("movq r64,xmm", &[0x66, 0x48, 0x0f, 0x7e, 0xc0], |a, _b| unsafe {
+            _mm_cvtsi128_si64(a) as u64
+        }));
     }
     v
 }
@@ -273,7 +555,10 @@ fn sse_forms_match_the_host_cpu() {
             code.extend_from_slice(&[0x48, 0x89, 0x02]); // mov [rdx],rax
         }
         code.push(0xc3);
-        let conf = Config { export_funcs: true, ..Config::default() };
+        let conf = Config {
+            export_funcs: true,
+            ..Config::default()
+        };
         let comp = match compile(&pe(&code), &[], &[], &conf) {
             Ok(x) => x,
             Err(e) => {
@@ -290,14 +575,28 @@ fn sse_forms_match_the_host_cpu() {
         if have("wasm-validate") {
             let o = Command::new("wasm-validate").arg(&w).output().unwrap();
             if !o.status.success() {
-                failures.push(format!("{}: wasm-validate: {}", c.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+                failures.push(format!(
+                    "{}: wasm-validate: {}",
+                    c.name,
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                ));
                 continue;
             }
         }
         let outp = dir.join("out.bin");
-        let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).output().unwrap();
+        let o = Command::new("node")
+            .arg(&js)
+            .arg(&w)
+            .arg(&inp)
+            .arg(&outp)
+            .output()
+            .unwrap();
         if !o.status.success() {
-            failures.push(format!("{}: node: {}", c.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+            failures.push(format!(
+                "{}: node: {}",
+                c.name,
+                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+            ));
             continue;
         }
         let got = std::fs::read(&outp).unwrap();
@@ -308,20 +607,38 @@ fn sse_forms_match_the_host_cpu() {
             let bb = from_bytes(b[16..].try_into().unwrap());
             let want = (c.want)(a, bb);
             let g: [u8; 16] = got[16 * k..16 * k + 16].try_into().unwrap();
-            let ok = if c.xmm_out { same(c.cmp, &g, &want) } else { g[..8] == want[..8] };
+            let ok = if c.xmm_out {
+                same(c.cmp, &g, &want)
+            } else {
+                g[..8] == want[..8]
+            };
             if !ok {
                 bad += 1;
                 if first.is_empty() {
-                    first = format!("in {:02x?} {:02x?} want {:02x?} got {:02x?}", &b[..16], &b[16..], want, g);
+                    first = format!(
+                        "in {:02x?} {:02x?} want {:02x?} got {:02x?}",
+                        &b[..16],
+                        &b[16..],
+                        want,
+                        g
+                    );
                 }
             }
         }
         if bad > 0 {
-            failures.push(format!("{}: {bad} of {} inputs differ; first: {first}", c.name, ins.len()));
+            failures.push(format!(
+                "{}: {bad} of {} inputs differ; first: {first}",
+                c.name,
+                ins.len()
+            ));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::io::stdout().flush();
-    eprintln!("sse_forms: {} instruction forms x {} inputs compared with the host CPU", cases().len(), ins.len());
+    eprintln!(
+        "sse_forms: {} instruction forms x {} inputs compared with the host CPU",
+        cases().len(),
+        ins.len()
+    );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

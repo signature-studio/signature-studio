@@ -83,7 +83,7 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
 });
 
 test('diff-review: blocks OPFS bypass, gating expectFail tampering, test deletion, hardcoded 120 FPS, and self-grading guard edits', () => {
-  // 1. OPFS bypass (#1481 regression)
+  // 1. OPFS bypass (#1481 regression), while pure formatting of pre-existing input.click() must not false-positive
   const opfsBad = reviewDiff({
     entries: parseStatusLines('M\tapp/src/ui/filedlg.ts'),
     patchText: '+++ b/app/src/ui/filedlg.ts\n+const handles = await window.showOpenFilePicker();\n',
@@ -91,6 +91,12 @@ test('diff-review: blocks OPFS bypass, gating expectFail tampering, test deletio
   });
   assert.equal(opfsBad.pass, false);
   assert.ok(opfsBad.violations.some((v) => v.rule === 'opfs-file-open-invariant'));
+  const opfsReformatOk = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/ui/filedlg.ts'),
+    patchText: '+++ b/app/src/ui/filedlg.ts\n-const go = () => { input.click(); };\n+const go = () => {\n+  input.click();\n+};\n',
+    specText: 'Format app/ files with oxfmt.',
+  });
+  assert.equal(opfsReformatOk.pass, true);
 
   // 2. Adding expectFail to gating smoke/regression scenario (while expectFail: null must be allowed!)
   const suppressBad = reviewDiff({

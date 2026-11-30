@@ -12,7 +12,20 @@ export const SLOT_VERSION = 1;
 export const HEADER_WORDS = 32;
 export const HEADER_BYTES = HEADER_WORDS * 4;
 
-export const W = { MAGIC: 0, VERSION: 1, MAX_FRAMES: 2, REQ: 3, RESP: 4, CMD: 5, FRAMES: 6, STATE: 7, BLOCK: 8, PROC_US: 9, WAKE_US: 10, ERR: 11 } as const;
+export const W = {
+  MAGIC: 0,
+  VERSION: 1,
+  MAX_FRAMES: 2,
+  REQ: 3,
+  RESP: 4,
+  CMD: 5,
+  FRAMES: 6,
+  STATE: 7,
+  BLOCK: 8,
+  PROC_US: 9,
+  WAKE_US: 10,
+  ERR: 11,
+} as const;
 export const CMD = { NONE: 0, PROCESS: 1, QUIT: 2 } as const;
 export const STATE = { CREATED: 0, LOADING: 1, PREROLL: 2, READY: 3, RUNNING: 4, STOPPED: 5, FAILED: 6 } as const;
 
@@ -49,9 +62,11 @@ export class Slot {
 
   static attach(sab: SharedArrayBuffer): Slot {
     const h = new Int32Array(sab, 0, HEADER_WORDS);
-    if (Atomics.load(h, W.MAGIC) !== SLOT_MAGIC || Atomics.load(h, W.VERSION) !== SLOT_VERSION) throw new Error('not a plugin slot (magic/version)');
+    if (Atomics.load(h, W.MAGIC) !== SLOT_MAGIC || Atomics.load(h, W.VERSION) !== SLOT_VERSION)
+      throw new Error('not a plugin slot (magic/version)');
     const maxFrames = Atomics.load(h, W.MAX_FRAMES);
-    if (sab.byteLength !== slotBytes(maxFrames)) throw new Error(`plugin slot size ${sab.byteLength} does not match maxFrames ${maxFrames}`);
+    if (sab.byteLength !== slotBytes(maxFrames))
+      throw new Error(`plugin slot size ${sab.byteLength} does not match maxFrames ${maxFrames}`);
     return new Slot(sab, maxFrames);
   }
 
@@ -63,9 +78,12 @@ export class Slot {
   }
 }
 
-type WaitAsyncResult = { async: false; value: 'not-equal' | 'timed-out' } | { async: true; value: Promise<'ok' | 'timed-out'> };
+type WaitAsyncResult =
+  | { async: false; value: 'not-equal' | 'timed-out' }
+  | { async: true; value: Promise<'ok' | 'timed-out'> };
 const waitAsyncFn = (): ((ia: Int32Array, i: number, v: number, t?: number) => WaitAsyncResult) =>
-  (Atomics as unknown as { waitAsync: (ia: Int32Array, i: number, v: number, t?: number) => WaitAsyncResult }).waitAsync;
+  (Atomics as unknown as { waitAsync: (ia: Int32Array, i: number, v: number, t?: number) => WaitAsyncResult })
+    .waitAsync;
 
 // ---- host side ----
 

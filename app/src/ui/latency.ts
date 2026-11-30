@@ -118,27 +118,60 @@ export class LatencyTracker {
   constructor(keep = 400, opts: LatencyOptions = {}) {
     this.keep = keep;
     this.framesAreChanges = opts.framesAreChanges === true;
-    this.rafImpl = opts.raf !== undefined ? opts.raf : typeof requestAnimationFrame === 'function' ? (cb) => { requestAnimationFrame(() => cb()); } : null;
+    this.rafImpl =
+      opts.raf !== undefined
+        ? opts.raf
+        : typeof requestAnimationFrame === 'function'
+          ? (cb) => {
+              requestAnimationFrame(() => cb());
+            }
+          : null;
     this.clock = opts.now ?? (() => performance.timeOrigin + performance.now());
   }
 
   sent(seq: number, tPage: number, ev: RawInput, from = '', meta: InputMeta | null = null): void {
     // an event.timeStamp is used only when it can be on the page's clock: not after the listener started, and not long before the page sent the event
-    const usable = meta !== null && Number.isFinite(meta.tEvent) && Number.isFinite(meta.tListener) && meta.tEvent <= meta.tListener && tPage - meta.tEvent <= EVENT_STAMP_MAX_AGE_MS;
+    const usable =
+      meta !== null &&
+      Number.isFinite(meta.tEvent) &&
+      Number.isFinite(meta.tListener) &&
+      meta.tEvent <= meta.tListener &&
+      tPage - meta.tEvent <= EVENT_STAMP_MAX_AGE_MS;
     let held = false;
     if (ev.k === 'mouse') {
-      if (ev.kind === IN.BDOWN) { this.buttons.add(ev.data); held = true; }
-      else if (ev.kind === IN.BUP) this.buttons.delete(ev.data);
+      if (ev.kind === IN.BDOWN) {
+        this.buttons.add(ev.data);
+        held = true;
+      } else if (ev.kind === IN.BUP) this.buttons.delete(ev.data);
       else if (ev.kind === IN.MOVE) held = this.buttons.size > 0;
     }
     const r: LatencyRecord = {
-      seq, desc: describeRaw(ev), kind: ev.kind, from, tPage, tEvent: usable ? (meta as InputMeta).tEvent : null, tListener: usable ? Math.min((meta as InputMeta).tListener, tPage) : null,
-      tInject: null, tIdle: null, held, outcome: null, lateFrame: null, frames: {}, answers: {}, dropped: null,
+      seq,
+      desc: describeRaw(ev),
+      kind: ev.kind,
+      from,
+      tPage,
+      tEvent: usable ? (meta as InputMeta).tEvent : null,
+      tListener: usable ? Math.min((meta as InputMeta).tListener, tPage) : null,
+      tInject: null,
+      tIdle: null,
+      held,
+      outcome: null,
+      lateFrame: null,
+      frames: {},
+      answers: {},
+      dropped: null,
     };
     this.records.push(r);
     this.bySeq.set(seq, r);
     this.sentCount++;
-    if (this.records.length > this.keep) { const old = this.records.shift(); if (old) { this.bySeq.delete(old.seq); this.decide(old, 'none'); } }
+    if (this.records.length > this.keep) {
+      const old = this.records.shift();
+      if (old) {
+        this.bySeq.delete(old.seq);
+        this.decide(old, 'none');
+      }
+    }
   }
 
   done(items: readonly { seq: number; tPage: number; tInject: number; tIdle: number }[]): void {
@@ -186,11 +219,18 @@ export class LatencyTracker {
       if (postedAt < r.tInject) continue;
       if (postedAt - r.tInject > STREAM_MS + LATE_MS) break;
       if (postedAt <= r.tIdle + IN_WINDOW_MARGIN_MS && (r.outcome === null || r.outcome === 'window')) {
-        if (r.frames[lid] === undefined) { r.frames[lid] = at; r.answers[lid] = f; credited = true; }
+        if (r.frames[lid] === undefined) {
+          r.frames[lid] = at;
+          r.answers[lid] = f;
+          credited = true;
+        }
         if (r.outcome === null) this.decide(r, 'window');
       }
     }
-    for (const r of [...this.waiting]) { const o = this.lateFrame(r, f); if (o === 'stream' || o === 'late') credited = true; }
+    for (const r of this.waiting.slice()) {
+      const o = this.lateFrame(r, f);
+      if (o === 'stream' || o === 'late') credited = true;
+    }
     this.expire();
     if (credited || this.mayBeAnswered(at)) this.armRaf();
   }
@@ -207,7 +247,10 @@ export class LatencyTracker {
     for (const seq of seqs) {
       const r = this.bySeq.get(seq);
       if (!r || r.tInject === null || r.tIdle === null || r.outcome === 'window' || r.outcome === 'stream') continue;
-      if (r.frames[lid] === undefined) { r.frames[lid] = at; r.answers[lid] = f; }
+      if (r.frames[lid] === undefined) {
+        r.frames[lid] = at;
+        r.answers[lid] = f;
+      }
       this.setAnswered(r);
       credited = true;
     }
@@ -238,22 +281,32 @@ export class LatencyTracker {
       r.frames[f.lid] = f.at;
       r.answers[f.lid] = f;
       o = 'stream';
-    } else if (!r.held && f.postedAt <= end + LATE_MS) { o = 'late'; r.lateFrame = f; }
+    } else if (!r.held && f.postedAt <= end + LATE_MS) {
+      o = 'late';
+      r.lateFrame = f;
+    }
     this.decide(r, o);
     return o;
   }
 
   private creditSeen(r: LatencyRecord): void {
-    const tInject = r.tInject as number, end = (r.tIdle as number) + IN_WINDOW_MARGIN_MS;
+    const tInject = r.tInject as number,
+      end = (r.tIdle as number) + IN_WINDOW_MARGIN_MS;
     for (const f of this.seen) {
       if (f.postedAt < tInject || f.postedAt > end) continue;
-      if (r.frames[f.lid] === undefined) { r.frames[f.lid] = f.at; r.answers[f.lid] = f; }
+      if (r.frames[f.lid] === undefined) {
+        r.frames[f.lid] = f.at;
+        r.answers[f.lid] = f;
+      }
     }
   }
 
   private decide(r: LatencyRecord, outcome: Exclude<Outcome, null>): void {
     if (r.outcome !== null) return;
-    if (r.tIdle === null) { r.outcome = outcome; return; }          // trimmed before it was processed: not counted
+    if (r.tIdle === null) {
+      r.outcome = outcome;
+      return;
+    } // trimmed before it was processed: not counted
     r.outcome = outcome;
     if (outcome === 'window' || outcome === 'stream') this.answeredCount++;
     else if (outcome === 'late') this.lateCount++;
@@ -266,7 +319,7 @@ export class LatencyTracker {
   private expire(): void {
     if (this.waiting.length === 0) return;
     const now = this.clock();
-    for (const r of [...this.waiting]) {
+    for (const r of this.waiting.slice()) {
       if (r.outcome !== null || r.tIdle === null || r.tInject === null) continue;
       const until = r.held ? r.tInject + STREAM_MS : r.tIdle + IN_WINDOW_MARGIN_MS + LATE_MS;
       if (now > until) this.decide(r, 'none');
@@ -303,47 +356,103 @@ export class LatencyTracker {
   /** decision 0205: the processed inputs by how they were answered, as of now (a waiting input whose wait is over counts as unanswered). processed = answered + late + noAnswer + awaiting. */
   get outcomes(): { answered: number; late: number; noAnswer: number; awaiting: number } {
     this.expire();
-    return { answered: this.answeredCount, late: this.lateCount, noAnswer: this.noAnswerCount, awaiting: this.waiting.length };
+    return {
+      answered: this.answeredCount,
+      late: this.lateCount,
+      noAnswer: this.noAnswerCount,
+      awaiting: this.waiting.length,
+    };
   }
   /** the counters of the beacon's `input` block (perf/stats.ts InputLatencyStats) */
-  totals(): { sent: number; processed: number; dropped: number; pending: number; answered: number; late: number; noAnswer: number } {
+  totals(): {
+    sent: number;
+    processed: number;
+    dropped: number;
+    pending: number;
+    answered: number;
+    late: number;
+    noAnswer: number;
+  } {
     const o = this.outcomes;
-    return { sent: this.sentCount, processed: this.doneCount, dropped: this.droppedCount, pending: this.pending, answered: o.answered, late: o.late, noAnswer: o.noAnswer };
+    return {
+      sent: this.sentCount,
+      processed: this.doneCount,
+      dropped: this.droppedCount,
+      pending: this.pending,
+      answered: o.answered,
+      late: o.late,
+      noAnswer: o.noAnswer,
+    };
   }
 
   /** events sent and neither processed nor dropped (waiting in the Worker's message queue, its own queue or the engine's) */
-  get pending(): number { return this.sentCount - this.doneCount - this.droppedCount; }
-  get sentTotal(): number { return this.sentCount; }
-  get processedTotal(): number { return this.doneCount; }
-  get droppedTotal(): number { return this.droppedCount; }
-  get last(): LatencyRecord | null { return this.lastProcessed; }
+  get pending(): number {
+    return this.sentCount - this.doneCount - this.droppedCount;
+  }
+  get sentTotal(): number {
+    return this.sentCount;
+  }
+  get processedTotal(): number {
+    return this.doneCount;
+  }
+  get droppedTotal(): number {
+    return this.droppedCount;
+  }
+  get last(): LatencyRecord | null {
+    return this.lastProcessed;
+  }
 
   /** p50 / p95 / max of `pick(record)` over the records for which it gives a number */
-  summary(pick: (r: LatencyRecord) => number | null, filter: (r: LatencyRecord) => boolean = () => true): { n: number; p50: number | null; p95: number | null; max: number | null } {
-    const v = this.records.filter((r) => r.dropped === null && filter(r)).map(pick).filter((x): x is number => x !== null).sort((a, b) => a - b);
-    return { n: v.length, p50: percentile(v, 50), p95: percentile(v, 95), max: v.length ? (v[v.length - 1] as number) : null };
+  summary(
+    pick: (r: LatencyRecord) => number | null,
+    filter: (r: LatencyRecord) => boolean = () => true,
+  ): { n: number; p50: number | null; p95: number | null; max: number | null } {
+    const v = this.records
+      .filter((r) => r.dropped === null && filter(r))
+      .map(pick)
+      .filter((x): x is number => x !== null)
+      .sort((a, b) => a - b);
+    return {
+      n: v.length,
+      p50: percentile(v, 50),
+      p95: percentile(v, 95),
+      max: v.length ? (v[v.length - 1] as number) : null,
+    };
   }
 }
 
 /** event handled by the page -> engine idle again */
 export const toProcessed = (r: LatencyRecord): number | null => (r.tIdle === null ? null : r.tIdle - r.tPage);
 /** event handled by the page -> first frame of window `lid` drawn on the page */
-export const toFrame = (lid: number) => (r: LatencyRecord): number | null => (r.frames[lid] === undefined ? null : (r.frames[lid] as number) - r.tPage);
+export const toFrame =
+  (lid: number) =>
+  (r: LatencyRecord): number | null =>
+    r.frames[lid] === undefined ? null : (r.frames[lid] as number) - r.tPage;
 /** the first frame of ANY window: version 2's 'input -> update' (decision 0202 calls it listenerToPut) */
-export const toAnyFrame = (r: LatencyRecord): number | null => { const v = Object.values(r.frames); return v.length ? Math.min(...v) - r.tPage : null; };
+export const toAnyFrame = (r: LatencyRecord): number | null => {
+  const v = Object.values(r.frames);
+  return v.length ? Math.min(...v) - r.tPage : null;
+};
 
 /** the answer's frame that was followed by an animation frame first (the earliest such one) */
 function firstAnswer(r: LatencyRecord): SeenFrame | null {
   let best: SeenFrame | null = null;
-  for (const f of Object.values(r.answers)) if (f.raf !== null && f.raf >= 0 && (best === null || f.raf < (best.raf as number))) best = f;
+  for (const f of Object.values(r.answers))
+    if (f.raf !== null && f.raf >= 0 && (best === null || f.raf < (best.raf as number))) best = f;
   return best;
 }
 
 /** decision 0202: the event's own timeStamp -> the start of the first requestAnimationFrame callback after the answer's frame was drawn (null: no usable timeStamp, no answer yet, or no animation frame soon enough) */
-export const toEventRaf = (r: LatencyRecord): number | null => { const f = firstAnswer(r); return f === null || r.tEvent === null ? null : (f.raf as number) - r.tEvent; };
+export const toEventRaf = (r: LatencyRecord): number | null => {
+  const f = firstAnswer(r);
+  return f === null || r.tEvent === null ? null : (f.raf as number) - r.tEvent;
+};
 
 /** decision 0205: a 'late' input's first later frame (within LATE_MS after the window), event.timeStamp -> the next animation frame after it was drawn. NOT an answer and not in the P2 number: it is shown beside it, because it may be a delayed repaint for this input */
-export const toLateRaf = (r: LatencyRecord): number | null => { const f = r.outcome === 'late' ? r.lateFrame : null; return f === null || f.raf === null || f.raf < 0 || r.tEvent === null ? null : f.raf - r.tEvent; };
+export const toLateRaf = (r: LatencyRecord): number | null => {
+  const f = r.outcome === 'late' ? r.lateFrame : null;
+  return f === null || f.raf === null || f.raf < 0 || r.tEvent === null ? null : f.raf - r.tEvent;
+};
 
 /**
  * The stages that add up to eventToRaf (ms). `toWorker` (page -> the engine took the event; includes the Worker's queue) and `fromWorker` (the Worker posted the frame -> the page's handler) cross from one thread's clock to the other's
@@ -368,5 +477,13 @@ export const STAGE_KEYS = ['s0', 's0b', 'toWorker', 'worker', 'fromWorker', 'put
 export function stagesOf(r: LatencyRecord): Stages | null {
   const f = firstAnswer(r);
   if (f === null || r.tEvent === null || r.tListener === null || r.tInject === null) return null;
-  return { s0: r.tListener - r.tEvent, s0b: r.tPage - r.tListener, toWorker: r.tInject - r.tPage, worker: f.postedAt - r.tInject, fromWorker: f.receivedAt - f.postedAt, put: f.at - f.receivedAt, raf: (f.raf as number) - f.at };
+  return {
+    s0: r.tListener - r.tEvent,
+    s0b: r.tPage - r.tListener,
+    toWorker: r.tInject - r.tPage,
+    worker: f.postedAt - r.tInject,
+    fromWorker: f.receivedAt - f.postedAt,
+    put: f.at - f.receivedAt,
+    raf: (f.raf as number) - f.at,
+  };
 }

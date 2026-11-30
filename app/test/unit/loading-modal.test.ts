@@ -13,16 +13,27 @@ class FakeEl {
   textContent = '';
   value = 0;
   max = 0;
-  constructor(tag: string) { this.tag = tag; }
-  append(...kids: FakeEl[]): void { for (const k of kids) { k.remove(); k.parent = this; this.children.push(k); } }
-  setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+  append(...kids: FakeEl[]): void {
+    for (const k of kids) {
+      k.remove();
+      k.parent = this;
+      this.children.push(k);
+    }
+  }
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, v);
+  }
   remove(): void {
     if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
     this.parent = null;
   }
   /** true when the element is in the tree under the body */
   inBody(): boolean {
-    for (let e: FakeEl | null = this; e; e = e.parent) if (e.tag === 'body') return true;
+    if (this.tag === 'body') return true;
+    for (let e: FakeEl | null = this.parent; e; e = e.parent) if (e.tag === 'body') return true;
     return false;
   }
 }
@@ -33,10 +44,19 @@ beforeEach(() => {
   body = new FakeEl('body');
   (globalThis as Record<string, unknown>).document = { createElement: (tag: string) => new FakeEl(tag) };
 });
-afterEach(() => { (globalThis as Record<string, unknown>).document = saved; });
+afterEach(() => {
+  (globalThis as Record<string, unknown>).document = saved;
+});
 
 const ASSETS = ['engine wasm', 'seed pack', 'DLL pack', 'engine glue'];
-const p = (label: string, loaded: number, total: number, done = false, at = 0): Progress => ({ label, url: `/x/${label}`, loaded, total, done, at });
+const p = (label: string, loaded: number, total: number, done = false, at = 0): Progress => ({
+  label,
+  url: `/x/${label}`,
+  loaded,
+  total,
+  done,
+  at,
+});
 
 /** a row as index.html has it: a list item with its label, a span and a progressbar */
 function staticRow(label: string): FakeEl {
@@ -55,7 +75,11 @@ function modalInPage(): { root: FakeEl; list: FakeEl; modal: LoadingModal } {
   for (const label of ASSETS) list.append(staticRow(label));
   root.append(list);
   body.append(root);
-  return { root, list, modal: new LoadingModal(root as unknown as HTMLElement, new ProgressView(list as unknown as HTMLElement, ASSETS)) };
+  return {
+    root,
+    list,
+    modal: new LoadingModal(root as unknown as HTMLElement, new ProgressView(list as unknown as HTMLElement, ASSETS)),
+  };
 }
 
 describe('the start-up modal (Issue #1520)', () => {

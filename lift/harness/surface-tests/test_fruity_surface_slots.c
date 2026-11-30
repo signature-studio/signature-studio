@@ -19,6 +19,7 @@ static uint32_t pix[NLID + 1][16];
 static int alive[NLID + 1];
 static const fle_rsurf *at_address[NLID + 1];   /* when set, the window's view is this address instead of its own struct (a freed view's address handed out again) */
 
+void fle_js_surface_event(int kind, unsigned lid, unsigned pixels, unsigned w, unsigned h, unsigned stride) { (void)kind; (void)lid; (void)pixels; (void)w; (void)h; (void)stride; }
 static const fle_rsurf *view_for(uint32_t lid) { return at_address[lid] ? at_address[lid] : &views[lid]; }
 const fle_rsurf *fle_raster_surface_peek(uint32_t lid) { return lid >= 1 && lid <= NLID && alive[lid] ? view_for(lid) : NULL; }
 int fle_raster_evidence_seen(void) { return 0; }

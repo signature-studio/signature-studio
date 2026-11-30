@@ -10,11 +10,12 @@ const SCENARIO = {
   // #1406 is closed on main (dd03d8c1: the right click raises no notice that stays); a closed issue is not a mark. A notice that stays is counted as stuckToasts
   expectFail: null,
 };
-// the parts at DPR 1 (guest px): the click point, the part's box, the menu item (from the menu's top-left corner); the same numbers as tools/topbar-parts
+// the parts at DPR 1 (guest px): the click point, the part's box, the menu item (from the menu's top-left corner).
+// Pattern Selector is lid 76 (624..768, inner pill 644..746); (616, 58) previously hit Snap [ Line > ] (lid 73) and relied on Blend2D +-1 dither noise.
 const PARTS = [
   { name: 'Tempo', at: { x: 462, y: 20 }, box: { x0: 437, y0: 8, x1: 491, y1: 33 }, item: { dx: 198, dy: 112 } },
   { name: 'Song Position', at: { x: 566, y: 20 }, box: { x0: 500, y0: 4, x1: 629, y1: 37 }, item: { dx: 84, dy: 46 } },
-  { name: 'Pattern Selector', at: { x: 616, y: 58 }, box: { x0: 592, y0: 48, x1: 639, y1: 76 }, item: { dx: 123, dy: 234 } },
+  { name: 'Pattern Selector', at: { x: 700, y: 58 }, box: { x0: 644, y0: 48, x1: 746, y1: 76 }, item: { dx: 123, dy: 234 } },
 ];
 
 export default {

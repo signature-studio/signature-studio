@@ -85,7 +85,14 @@ impl InitTable {
             } else {
                 "-".to_string()
             };
-            s.push_str(&format!("{}\t{:#x}\t{}\t{:#x}\t{}\n", u.index, u.proc_va, u.kind.name(), u.second_va, r));
+            s.push_str(&format!(
+                "{}\t{:#x}\t{}\t{:#x}\t{}\n",
+                u.index,
+                u.proc_va,
+                u.kind.name(),
+                u.second_va,
+                r
+            ));
         }
         s
     }
@@ -125,9 +132,19 @@ impl<'a> Pe<'a> {
                     Err(_) => UnitKind::Unreadable,
                 }
             };
-            units.push(Unit { index: i, proc_va, second_va, kind });
+            units.push(Unit {
+                index: i,
+                proc_va,
+                second_va,
+                kind,
+            });
         }
-        Ok(InitTable { header_va, unit_count, units_va, units })
+        Ok(InitTable {
+            header_va,
+            unit_count,
+            units_va,
+            units,
+        })
     }
 
     /// The header VA that the entry point's code loads with `lea rdx,[rip+disp32]` (48 8D 15), found in the first

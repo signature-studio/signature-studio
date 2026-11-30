@@ -8,7 +8,16 @@ export function renderWindows(tbody: HTMLElement, countEl: HTMLElement, windows:
     const tr = document.createElement('tr');
     tr.dataset.lid = String(w.lid);
     tr.dataset.visible = w.visible ? '1' : '0';
-    for (const text of [String(w.lid), w.className, w.title, `${w.x}, ${w.y}`, `${w.width} x ${w.height}`, w.visible ? 'yes' : 'no', w.enabled ? 'yes' : 'no', String(w.z)]) {
+    for (const text of [
+      String(w.lid),
+      w.className,
+      w.title,
+      `${w.x}, ${w.y}`,
+      `${w.width} x ${w.height}`,
+      w.visible ? 'yes' : 'no',
+      w.enabled ? 'yes' : 'no',
+      String(w.z),
+    ]) {
       const td = document.createElement('td');
       td.textContent = text;
       tr.append(td);
@@ -18,9 +27,16 @@ export function renderWindows(tbody: HTMLElement, countEl: HTMLElement, windows:
   tbody.replaceChildren(frag);
 }
 
-export function renderThreads(pre: HTMLElement, countEl: HTMLElement, summary: string, threads: readonly EngineThread[]): void {
+export function renderThreads(
+  pre: HTMLElement,
+  countEl: HTMLElement,
+  summary: string,
+  threads: readonly EngineThread[],
+): void {
   countEl.textContent = String(threads.length);
-  pre.textContent = [summary, ...threads.map((t) => `thread ${t.index}  id ${t.id}  ${t.state}`)].filter((l) => l !== '').join('\n');
+  pre.textContent = [summary, ...threads.map((t) => `thread ${t.index}  id ${t.id}  ${t.state}`)]
+    .filter((l) => l !== '')
+    .join('\n');
 }
 
 /** the engine's printed lines: all of them are kept for the summary, the panel shows the last `shown` */
@@ -30,7 +46,12 @@ export class EngineLogView {
   private readonly count: HTMLElement;
   private readonly shown: number;
   private readonly keep: number;
-  constructor(pre: HTMLElement, count: HTMLElement, shown = 1500, keep = 50000) { this.pre = pre; this.count = count; this.shown = shown; this.keep = keep; }
+  constructor(pre: HTMLElement, count: HTMLElement, shown = 1500, keep = 50000) {
+    this.pre = pre;
+    this.count = count;
+    this.shown = shown;
+    this.keep = keep;
+  }
 
   add(stream: 'out' | 'err', lines: readonly string[]): void {
     for (const l of lines) this.lines.push(stream === 'err' ? `[err] ${l}` : l);

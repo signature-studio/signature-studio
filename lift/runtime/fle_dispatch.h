@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "fle_runtime.h"
 
 typedef struct {
     uint64_t va;
@@ -16,6 +17,7 @@ typedef struct {
 
 extern const fle_fn_entry fle_dispatch_table[];
 extern const uint64_t fle_dispatch_count;
+extern _Thread_local int fle_is_os_worker __attribute__((weak));
 
 /* Census hook (docs/decisions/0097-census-diagnostic.md). A diagnostic harness may set it to take over the call of a function that
  * fle_dispatch found: the hook gets the target VA and the function and must call the function itself. NULL (the default, and the
@@ -29,12 +31,7 @@ __attribute__((weak)) fle_dispatch_hook_fn fle_dispatch_hook = 0;
  * decision 0119), and 0 for anything else, which still stops below. The generated code is not changed: the hook is in the one function that every unresolved indirect call already ends in. */
 int fle_win_try_thunk(uint64_t va) __attribute__((weak));
 
-/* Decision 0147 (PROVISIONAL): the progress counter of the deterministic pseudo-preemption of the cooperative threads (fle_thread.c). Every indirect call that fle_dispatch finds is one unit of guest progress (an
- * indirect call is a guest instruction, so the count is the same for native, wasm, -O0 and -O2; the entry count of the instrumented builds is not). fle_thread.c arms the limit at the first CreateThread and, when the
- * count reaches it, fle_progress_slice() moves the virtual clock by one slice and lets a thread whose time has come run. Unarmed (the limit is UINT64_MAX, a link without fle_thread.c has no slice function) the
- * only effect is the increment. The definitions are weak in every translation unit that includes this header (the same way as fle_dispatch_hook above), the slice function is weak like fle_win_try_thunk. */
-__attribute__((weak)) uint64_t fle_progress_count = 0;
-__attribute__((weak)) uint64_t fle_progress_limit = UINT64_MAX;
+/* Decision 0147 (PROVISIONAL): fle_progress_count and fle_progress_limit live in fle_ctx (+0x348 / +0x350) on wasm32 (fle_lowregs.h) and fle_runtime.h natively. */
 void fle_progress_slice(void) __attribute__((weak));
 
 /* #1352: a back edge of the lifted code (a goto back, which fe-lift puts in front of fle_loop_tick()) is a switch point too, for the loops that make no indirect call. It is counted in
@@ -67,7 +64,7 @@ static inline void fle_jumptab_miss(uint64_t jmp_va, uint64_t sel) {
 /* Decision 0132: the newest registration of a function with an except landing (fle_seh.h); a decision-0100 landing remembers it, so that its longjmp drops the
  * registrations of the C frames it discards. */
 struct fle_seh_reg;
-__attribute__((weak)) struct fle_seh_reg *fle_seh_top = 0;
+_Thread_local __attribute__((weak)) struct fle_seh_reg *fle_seh_top = 0;
 
 typedef struct fle_landing {
     struct fle_landing *prev;
@@ -79,33 +76,32 @@ typedef struct fle_landing {
 
 #define FLE_LANDING_SETJMP(l) _setjmp((l)->jb)
 
-#ifdef FLE_LOWREGS
-#include "fle_lowregs.h"
-#else
-extern uint64_t R[16];
-#endif
-__attribute__((weak)) fle_landing *fle_landing_top = 0;
-
+/* Global non-TLS atomic count of active setjmp landings across all workers. */
+__attribute__((weak)) uint32_t fle_landing_active = 0;
 static inline void fle_landing_push(fle_landing *l, uint64_t va, uint64_t sp) {
     l->prev = fle_landing_top;
     l->va = va;
     l->sp = sp;
     l->seh = fle_seh_top;
     fle_landing_top = l;
+    __atomic_fetch_add(&fle_landing_active, 1u, __ATOMIC_RELEASE);
 }
 
 static inline void fle_landing_pop(fle_landing *l) {
     fle_landing_top = l->prev;
+    __atomic_fetch_sub(&fle_landing_active, 1u, __ATOMIC_RELEASE);
 }
 
 /* Returns when no live landing is registered at `va`; jumps to the newest one whose rsp is R[4]; stops when there is one at `va` but none with
  * that rsp (a longjmp to a frame whose stack is not the one restored). */
 static inline void fle_landing_try(uint64_t va) {
     fle_landing *l;
+    uint32_t dropped = 0;
     int seen = 0;
-    for (l = fle_landing_top; l; l = l->prev) {
+    for (l = fle_landing_top; l; l = l->prev, dropped++) {
         if (l->va != va) continue;
         if (l->sp == R[4]) {
+            if (dropped) __atomic_fetch_sub(&fle_landing_active, dropped, __ATOMIC_RELEASE);
             fle_landing_top = l;
             fle_seh_top = l->seh;
             _longjmp(l->jb, 1);
@@ -162,8 +158,15 @@ static inline __attribute__((noinline, cold, noreturn)) void fle_dispatch_stop(u
 }
 
 /* A value that is not a known function entry. Stop instead of guessing (except the thunk above). */
+void fle_interp_call(uint64_t va) __attribute__((weak));
+int fle_vmap_is_exec_image(uint64_t va) __attribute__((weak));
+
 static inline void fle_dispatch_miss(uint64_t va) {
     if (fle_win_try_thunk && fle_win_try_thunk(va)) return;
+    if (fle_interp_call && fle_vmap_is_exec_image && fle_vmap_is_exec_image(va)) {
+        fle_interp_call(va);
+        return;
+    }
     fle_dispatch_stop(va);
 }
 
@@ -182,7 +185,7 @@ typedef struct {
     uint64_t va;
     void (*fn)(void);
 } fle_dispatch_line;
-__attribute__((weak)) fle_dispatch_line fle_dispatch_cache[1u << FLE_DISPATCH_CACHE_BITS];
+_Thread_local __attribute__((weak)) fle_dispatch_line fle_dispatch_cache[1u << FLE_DISPATCH_CACHE_BITS];
 
 /* The binary search of the old fle_dispatch: the row whose va is exactly `va`, or NULL. Fills the cache line of a found row that has a function. */
 static inline __attribute__((noinline)) const fle_fn_entry *fle_dispatch_find(uint64_t va) {
@@ -205,20 +208,35 @@ static inline __attribute__((noinline)) const fle_fn_entry *fle_dispatch_find(ui
 }
 
 
-/* Pure-WASM separate-plugin dispatch (xmod.ts): returns 1 if a loaded separate plugin owns `va` and executed it, 0 otherwise.
- * `count_progress` is 1 for indirect calls (fle_dispatch) and 0 for direct C->plugin calls. Weak so native builds need not define it. */
+/* Pure-WASM core-module and separate-plugin dispatch: returns 1 if a module owns `va` (and executed it when count_progress is 0 or 1;
+ * count_progress == 2 is a query-only presence check that returns 1 without executing). Weak so native builds need not define them. */
+int fle_direct_call(uint32_t va, int count_progress) __attribute__((weak));
 int fle_xmod_dispatch(uint32_t va, int count_progress) __attribute__((weak));
+int fle_xmod_sync(void) __attribute__((weak));
+void fle_interp_call(uint64_t va) __attribute__((weak));
 
 static inline void fle_xmod_call_direct(uint64_t va) {
-    if ((va >> 32) == 0 && fle_xmod_dispatch && fle_xmod_dispatch((uint32_t)va, 0)) return;
+    if ((va >> 32) == 0 && fle_xmod_dispatch) {
+        if (fle_xmod_dispatch((uint32_t)va, 0)) return;
+        if (fle_xmod_sync && fle_xmod_sync() && fle_xmod_dispatch((uint32_t)va, 0)) return;
+    }
     fle_dispatch_stop(va);
 }
 
-/* The one place where every indirect call of the guest ends (the progress counter and the slice call below are counted by wall_fr20): landing, lookup of the function (cache + binary search, or the old binary search alone
- * with FLE_DISPATCH_BSEARCH), progress counter, hook, call. */
-static inline void fle_dispatch(uint64_t va) {
+static inline int fle_dispatch_has(uint64_t va) {
+    if ((va >> 32) == 0 && fle_direct_call && fle_direct_call((uint32_t)va, 2)) return 1;
+    if ((va >> 32) == 0 && fle_xmod_dispatch && fle_xmod_dispatch((uint32_t)va, 2)) return 1;
+    return fle_dispatch_find(va) != 0;
+}
+
+/* The one place where every indirect call of the guest ends (the progress counter and the slice call below are counted by wall_fr20): landing, lookup of the function (cache + O(1) direct wasm / xmod / binary search), progress counter, hook, call. */
+static inline void fle_dispatch_core(uint64_t va, int check_landing, int count_progress) {
     void (*fn)(void);
-    if (__builtin_expect(fle_landing_top != 0, 0)) fle_landing_try(va);
+    if (check_landing && __builtin_expect(fle_landing_top != 0, 0)) fle_landing_try(va);
+    if ((va >> 32) == 0) {
+        if (fle_direct_call && fle_direct_call((uint32_t)va, count_progress)) return;
+        if (fle_xmod_dispatch && fle_xmod_dispatch((uint32_t)va, count_progress)) return;
+    }
     {
         const fle_dispatch_line *e = &fle_dispatch_cache[FLE_DISPATCH_CACHE_HASH(va)];
         if (__builtin_expect(e->va == va && e->fn != 0, 1)) {
@@ -226,14 +244,14 @@ static inline void fle_dispatch(uint64_t va) {
         } else {
             const fle_fn_entry *row = fle_dispatch_find(va);
             if (!row) {
-                if ((va >> 32) == 0 && fle_xmod_dispatch && fle_xmod_dispatch((uint32_t)va, 1)) return;
+                if ((va >> 32) == 0 && fle_xmod_dispatch && fle_xmod_sync && fle_xmod_sync() && fle_xmod_dispatch((uint32_t)va, count_progress)) return;
                 fle_dispatch_miss(va);
                 return;
             }
             fn = row->fn;
         }
     }
-    if (__builtin_expect(++fle_progress_count >= fle_progress_limit, 0) && fle_progress_slice) fle_progress_slice();
+    if (count_progress && __builtin_expect(!fle_is_os_worker && ++fle_progress_count >= fle_progress_limit, 0) && fle_progress_slice) fle_progress_slice();
     if (fle_dispatch_hook) {
         fle_dispatch_hook(va, fn);
         return;
@@ -241,15 +259,23 @@ static inline void fle_dispatch(uint64_t va) {
     fn();
 }
 
+static inline void fle_dispatch(uint64_t va) {
+    fle_dispatch_core(va, 1, 1);
+}
+
+static inline void fle_dispatch_nolanding(uint64_t va) {
+    fle_dispatch_core(va, 0, 0);
+}
+
 static inline void fle_loop_tick(void) {
-    if (__builtin_expect(++fle_loop_count >= fle_loop_limit, 0) && fle_loop_slice) fle_loop_slice();
+    if (__builtin_expect(!fle_is_os_worker && ++fle_loop_count >= fle_loop_limit, 0) && fle_loop_slice) fle_loop_slice();
 }
 
 /* #1393: the back edge of a spin-wait (a loop with a pause, fe-lift). A spinning thread waits for another thread to release what it holds: inside a callback it gives the processor after a long spin
  * (fle_spin_slice, FLE_SPIN_DEEP_BACKEDGES); fle_loop_slice keeps the depth rule for every other loop. Counted in fle_loop_count like fle_loop_tick. */
 void fle_spin_slice(void) __attribute__((weak));
 static inline void fle_spin_tick(void) {
-    if (__builtin_expect(++fle_loop_count >= fle_loop_limit, 0) && fle_spin_slice) fle_spin_slice();
+    if (__builtin_expect(!fle_is_os_worker && ++fle_loop_count >= fle_loop_limit, 0) && fle_spin_slice) fle_spin_slice();
 }
 
 #endif

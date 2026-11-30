@@ -13,18 +13,35 @@
 import type { ChunkStore } from './chunk-store.ts';
 import type { VfsStream } from './vfs-index.ts';
 
-export const STATE = 0, STREAM = 1, CHUNK = 2, LENGTH = 3, CODE = 4;
-export const IDLE = 0, REQUEST = 1, REPLY = 2, ERROR = 3, CLOSE = 4;
+export const STATE = 0,
+  STREAM = 1,
+  CHUNK = 2,
+  LENGTH = 3,
+  CODE = 4;
+export const IDLE = 0,
+  REQUEST = 1,
+  REPLY = 2,
+  ERROR = 3,
+  CLOSE = 4;
 export const CTRL_WORDS = 8;
 
-export const ERR_STORE = 1, ERR_LENGTH = 2, ERR_REQUEST = 3;
+export const ERR_STORE = 1,
+  ERR_LENGTH = 2,
+  ERR_REQUEST = 3;
 
 export class ChunkIoError extends Error {
   readonly code: number;
-  constructor(code: number, what: string) { super(`The lazy install tree could not fetch a chunk: ${what}.`); this.name = 'ChunkIoError'; this.code = code; }
+  constructor(code: number, what: string) {
+    super(`The lazy install tree could not fetch a chunk: ${what}.`);
+    this.name = 'ChunkIoError';
+    this.code = code;
+  }
 }
 
-export interface ChunkIoShared { ctrl: SharedArrayBuffer; data: SharedArrayBuffer }
+export interface ChunkIoShared {
+  ctrl: SharedArrayBuffer;
+  data: SharedArrayBuffer;
+}
 
 export function makeChunkIoShared(maxChunk: number): ChunkIoShared {
   return { ctrl: new SharedArrayBuffer(CTRL_WORDS * 4), data: new SharedArrayBuffer(maxChunk) };
@@ -60,7 +77,11 @@ export class SabChunkClient implements ChunkClient {
   fetchChunk(stream: number, chunk: number): Uint8Array {
     const c = this.ctrl;
     const t0 = performance.now();
-    if (Atomics.load(c, STATE) !== IDLE) throw new ChunkIoError(ERR_REQUEST, 'the I/O channel is not idle (a request is already in flight or the channel is closed)');
+    if (Atomics.load(c, STATE) !== IDLE)
+      throw new ChunkIoError(
+        ERR_REQUEST,
+        'the I/O channel is not idle (a request is already in flight or the channel is closed)',
+      );
     Atomics.store(c, STREAM, stream);
     Atomics.store(c, CHUNK, chunk);
     Atomics.store(c, STATE, REQUEST);
@@ -71,7 +92,7 @@ export class SabChunkClient implements ChunkClient {
       if (s !== REQUEST) break;
       const left = deadline - performance.now();
       if (left <= 0) {
-        Atomics.compareExchange(c, STATE, REQUEST, CLOSE);   // the channel is dead from now on: a late reply of the I/O Worker is not taken for the next request's
+        Atomics.compareExchange(c, STATE, REQUEST, CLOSE); // the channel is dead from now on: a late reply of the I/O Worker is not taken for the next request's
         throw new ChunkIoError(ERR_STORE, `no reply for stream ${stream} chunk ${chunk} in ${this.timeoutMs} ms`);
       }
       Atomics.wait(c, STATE, REQUEST, Math.min(left, 1000));
@@ -110,7 +131,11 @@ export function chunkLength(s: VfsStream, chunk: number): number {
  * The I/O Worker's loop. Serves requests until the engine side closes the channel. `store` gives the decoded bytes of a chunk; their length is checked here against the index (a chunk of the wrong size is an error, not a short read).
  * Returns the number of requests it served.
  */
-export async function serveChunkIo(shared: ChunkIoShared, streams: readonly VfsStream[], store: ChunkStore): Promise<number> {
+export async function serveChunkIo(
+  shared: ChunkIoShared,
+  streams: readonly VfsStream[],
+  store: ChunkStore,
+): Promise<number> {
   const c = new Int32Array(shared.ctrl);
   const data = new Uint8Array(shared.data);
   let served = 0;
@@ -121,8 +146,10 @@ export async function serveChunkIo(shared: ChunkIoShared, streams: readonly VfsS
       Atomics.wait(c, STATE, s);
       s = Atomics.load(c, STATE);
     }
-    const si = Atomics.load(c, STREAM), ci = Atomics.load(c, CHUNK);
-    let code = 0, len = 0;
+    const si = Atomics.load(c, STREAM),
+      ci = Atomics.load(c, CHUNK);
+    let code = 0,
+      len = 0;
     const st = streams[si];
     if (!st || ci < 0 || ci >= st.chunks.length) code = ERR_REQUEST;
     else {
@@ -130,14 +157,22 @@ export async function serveChunkIo(shared: ChunkIoShared, streams: readonly VfsS
         const want = chunkLength(st, ci);
         const bytes = await store.get(st.chunks[ci] as string, st.coding, want);
         if (bytes.length !== want || bytes.length > data.length) code = ERR_LENGTH;
-        else { data.set(bytes); len = bytes.length; }
+        else {
+          data.set(bytes);
+          len = bytes.length;
+        }
       } catch {
         code = ERR_STORE;
       }
     }
-    if (Atomics.load(c, STATE) !== REQUEST) continue;   // the engine gave up (timeout) or closed while the fetch ran: nobody waits for this reply
-    if (code) { Atomics.store(c, CODE, code); Atomics.store(c, STATE, ERROR); }
-    else { Atomics.store(c, LENGTH, len); Atomics.store(c, STATE, REPLY); }
+    if (Atomics.load(c, STATE) !== REQUEST) continue; // the engine gave up (timeout) or closed while the fetch ran: nobody waits for this reply
+    if (code) {
+      Atomics.store(c, CODE, code);
+      Atomics.store(c, STATE, ERROR);
+    } else {
+      Atomics.store(c, LENGTH, len);
+      Atomics.store(c, STATE, REPLY);
+    }
     Atomics.notify(c, STATE);
     served++;
   }

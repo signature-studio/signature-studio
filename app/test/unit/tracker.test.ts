@@ -2,12 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { BTN, IN, type RawInput } from '../../src/input/events.ts';
 import { clientToScreen, InputTracker, WheelAccumulator } from '../../src/input/tracker.ts';
 
-const rig = () => { const out: RawInput[] = []; return { out, t: new InputTracker((e) => out.push(e)) }; };
+const rig = () => {
+  const out: RawInput[] = [];
+  return { out, t: new InputTracker((e) => out.push(e)) };
+};
 const M = (kind: number, x: number, y: number, data = 0): RawInput => ({ k: 'mouse', kind: kind as 1, x, y, data });
 
-describe('clientToScreen: CSS position on the desktop view -> the engine\'s integer screen position', () => {
-  const rect = { left: 100, top: 50, width: 960, height: 540 };   // half size
-  it('scales by the view\'s size (half-size view: 2 screen px per CSS px) and floors', () => {
+describe("clientToScreen: CSS position on the desktop view -> the engine's integer screen position", () => {
+  const rect = { left: 100, top: 50, width: 960, height: 540 }; // half size
+  it("scales by the view's size (half-size view: 2 screen px per CSS px) and floors", () => {
     expect(clientToScreen(100, 50, rect)).toEqual({ x: 0, y: 0, inside: true });
     expect(clientToScreen(100 + 479, 50 + 299, rect)).toEqual({ x: 958, y: 598, inside: true });
     expect(clientToScreen(100 + 479.9, 50 + 299.9, rect)).toEqual({ x: 959, y: 599, inside: true });
@@ -17,7 +20,11 @@ describe('clientToScreen: CSS position on the desktop view -> the engine\'s inte
     expect(clientToScreen(100, 50, rect).y).toBe(0);
   });
   it('the 958,599 of the G3 measurement is reached from a 1:1 view', () => {
-    expect(clientToScreen(10 + 958, 20 + 599, { left: 10, top: 20, width: 1920, height: 1080 })).toEqual({ x: 958, y: 599, inside: true });
+    expect(clientToScreen(10 + 958, 20 + 599, { left: 10, top: 20, width: 1920, height: 1080 })).toEqual({
+      x: 958,
+      y: 599,
+      inside: true,
+    });
   });
   it('clamps outside positions to the virtual screen and says they were outside (pointer capture keeps sending them)', () => {
     expect(clientToScreen(-500, -500, rect)).toEqual({ x: 0, y: 0, inside: false });
@@ -49,11 +56,14 @@ describe('InputTracker: pointer', () => {
     expect(out).toHaveLength(1);
   });
   it('the DOM `buttons` mask: 2 is the RIGHT button and 4 the MIDDLE button (the DOM `button` numbers them the other way round)', () => {
-    const a = rig(); a.t.pointer({ x: 1, y: 1, buttons: 2 });
+    const a = rig();
+    a.t.pointer({ x: 1, y: 1, buttons: 2 });
     expect(a.out[1]).toEqual(M(IN.BDOWN, 1, 1, BTN.R));
-    const b = rig(); b.t.pointer({ x: 1, y: 1, buttons: 4 });
+    const b = rig();
+    b.t.pointer({ x: 1, y: 1, buttons: 4 });
     expect(b.out[1]).toEqual(M(IN.BDOWN, 1, 1, BTN.M));
-    const c = rig(); c.t.pointer({ x: 1, y: 1, buttons: 1 });
+    const c = rig();
+    c.t.pointer({ x: 1, y: 1, buttons: 1 });
     expect(c.out[1]).toEqual(M(IN.BDOWN, 1, 1, BTN.L));
   });
   it('a second button pressed while the first is held (arrives as a move with a changed mask) is a down of that button only', () => {
@@ -66,7 +76,7 @@ describe('InputTracker: pointer', () => {
     t.pointer({ x: 3, y: 3, buttons: 2 });
     expect(out).toEqual([M(IN.BUP, 3, 3, BTN.L)]);
   });
-  it('the back / forward buttons (mask 8, 16) are not the engine\'s', () => {
+  it("the back / forward buttons (mask 8, 16) are not the engine's", () => {
     const { out, t } = rig();
     t.pointer({ x: 0, y: 0, buttons: 8 });
     expect(out.filter((e) => e.k === 'mouse' && e.kind === IN.BDOWN)).toHaveLength(0);
@@ -100,16 +110,25 @@ describe('InputTracker: keys', () => {
     const { out, t } = rig();
     expect(t.keyDown('Space')).toBe(true);
     expect(t.keyUp('Space')).toBe(true);
-    expect(out).toEqual([{ k: 'key', kind: IN.KDOWN, vk: 0x20, scan: 0x39, ext: 0 }, { k: 'key', kind: IN.KUP, vk: 0x20, scan: 0x39, ext: 0 }]);
+    expect(out).toEqual([
+      { k: 'key', kind: IN.KDOWN, vk: 0x20, scan: 0x39, ext: 0 },
+      { k: 'key', kind: IN.KUP, vk: 0x20, scan: 0x39, ext: 0 },
+    ]);
   });
   it('Enter is 0xd / 0x1c and the keypad Enter is extended', () => {
     const { out, t } = rig();
-    t.keyDown('Enter'); t.keyDown('NumpadEnter');
-    expect(out).toEqual([{ k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 0 }, { k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 1 }]);
+    t.keyDown('Enter');
+    t.keyDown('NumpadEnter');
+    expect(out).toEqual([
+      { k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 0 },
+      { k: 'key', kind: IN.KDOWN, vk: 0xd, scan: 0x1c, ext: 1 },
+    ]);
   });
   it('an auto-repeat is another key down (the engine derives the previous-state bit from its own state)', () => {
     const { out, t } = rig();
-    t.keyDown('KeyA'); t.keyDown('KeyA'); t.keyDown('KeyA');
+    t.keyDown('KeyA');
+    t.keyDown('KeyA');
+    t.keyDown('KeyA');
     expect(out.filter((e) => e.k === 'key' && e.kind === IN.KDOWN)).toHaveLength(3);
     expect(t.keysDown).toEqual(['KeyA']);
   });
@@ -118,7 +137,12 @@ describe('InputTracker: keys', () => {
     t.keyDown('ShiftLeft');
     t.pointer({ x: 2, y: 2, buttons: 1 });
     t.keyUp('ShiftLeft');
-    expect(out.map((e) => (e.k === 'key' ? `key${e.kind}:${e.vk.toString(16)}` : `m${e.kind}`))).toEqual(['key5:a0', 'm1', 'm2', 'key6:a0']);
+    expect(out.map((e) => (e.k === 'key' ? `key${e.kind}:${e.vk.toString(16)}` : `m${e.kind}`))).toEqual([
+      'key5:a0',
+      'm1',
+      'm2',
+      'key6:a0',
+    ]);
   });
   it('an unknown code is not sent', () => {
     const { out, t } = rig();
@@ -128,15 +152,21 @@ describe('InputTracker: keys', () => {
   });
   it('losing the focus releases every held key (last pressed first) and every held button', () => {
     const { out, t } = rig();
-    t.keyDown('ControlLeft'); t.keyDown('KeyC'); t.pointer({ x: 8, y: 8, buttons: 1 });
+    t.keyDown('ControlLeft');
+    t.keyDown('KeyC');
+    t.pointer({ x: 8, y: 8, buttons: 1 });
     out.length = 0;
     t.releaseAll();
-    expect(out).toEqual([{ k: 'key', kind: IN.KUP, vk: 0x43, scan: 0x2e, ext: 0 }, { k: 'key', kind: IN.KUP, vk: 0xa2, scan: 0x1d, ext: 0 }, M(IN.BUP, 8, 8, BTN.L)]);
+    expect(out).toEqual([
+      { k: 'key', kind: IN.KUP, vk: 0x43, scan: 0x2e, ext: 0 },
+      { k: 'key', kind: IN.KUP, vk: 0xa2, scan: 0x1d, ext: 0 },
+      M(IN.BUP, 8, 8, BTN.L),
+    ]);
     expect(t.keysDown).toEqual([]);
     expect(t.buttonsDown).toBe(0);
     out.length = 0;
     t.releaseAll();
-    expect(out).toHaveLength(0);   // nothing held: nothing sent
+    expect(out).toHaveLength(0); // nothing held: nothing sent
   });
 });
 
@@ -158,6 +188,6 @@ describe('WheelAccumulator', () => {
   it('the remainder is forgotten after a pause', () => {
     const w = new WheelAccumulator(300);
     expect(w.add(60, 0, 0)).toBe(0);
-    expect(w.add(60, 0, 1000)).toBe(0);   // 60 + 60 would be a notch, but the first 60 is a second old
+    expect(w.add(60, 0, 1000)).toBe(0); // 60 + 60 would be a notch, but the first 60 is a second old
   });
 });

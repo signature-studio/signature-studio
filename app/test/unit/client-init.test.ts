@@ -11,18 +11,35 @@ class FakeWorker {
   onmessageerror: unknown = null;
   readonly url: unknown;
   readonly opts: unknown;
-  constructor(url: unknown, opts: unknown) { this.url = url; this.opts = opts; }
-  postMessage(m: ToWorker | ToRender): void { sent.push(m); }
-  terminate(): void { /* nothing */ }
+  constructor(url: unknown, opts: unknown) {
+    this.url = url;
+    this.opts = opts;
+  }
+  postMessage(m: ToWorker | ToRender): void {
+    sent.push(m);
+  }
+  terminate(): void {
+    /* nothing */
+  }
 }
 const g = globalThis as unknown as { Worker?: unknown; queueMicrotask?: (cb: () => void) => void };
 const original = g.Worker;
-afterEach(() => { g.Worker = original; sent.length = 0; });
+afterEach(() => {
+  g.Worker = original;
+  sent.length = 0;
+});
 
 const manifest = { engine: { kind: 'emscripten-fruity-v1', env: {} } } as unknown as Manifest;
-const assets = { module: {} as WebAssembly.Module, seed: new Uint8Array(0), glue: new Uint8Array(0), dll: new Uint8Array(0) };
+const assets = {
+  module: {} as WebAssembly.Module,
+  seed: new Uint8Array(0),
+  glue: new Uint8Array(0),
+  dll: new Uint8Array(0),
+};
 const events = { log: () => undefined, exit: () => undefined, error: () => undefined };
-const canvasOf = (transfer: () => unknown = () => ({})) => ({ deskCanvas: () => ({ transferControlToOffscreen: transfer }) as unknown as HTMLCanvasElement });
+const canvasOf = (transfer: () => unknown = () => ({})) => ({
+  deskCanvas: () => ({ transferControlToOffscreen: transfer }) as unknown as HTMLCanvasElement,
+});
 
 describe('EngineClient.init message', () => {
   it('a full ring does not lose the event: it goes as a message', () => {
@@ -40,7 +57,14 @@ describe('EngineClient.init message', () => {
   it('the render Worker is handed the desktop canvas (transferred); the engine Worker gets the input ring and the link to the render Worker (C-2)', () => {
     g.Worker = FakeWorker;
     const transferred: unknown[] = [];
-    void new EngineClient({ ...events, ...canvasOf(() => { const o = { offscreen: true }; transferred.push(o); return o; }) }).init(manifest, assets);
+    void new EngineClient({
+      ...events,
+      ...canvasOf(() => {
+        const o = { offscreen: true };
+        transferred.push(o);
+        return o;
+      }),
+    }).init(manifest, assets);
     const r = sent[0] as Extract<ToRender, { cmd: 'init' }>;
     expect(r.cmd).toBe('init');
     expect(r.desk.canvas).toBe(transferred[0]);
@@ -56,7 +80,9 @@ describe('EngineClient.init message', () => {
     g.Worker = FakeWorker;
     const wakes: (() => void)[] = [];
     const origMicrotask = g.queueMicrotask;
-    g.queueMicrotask = (cb: () => void) => { wakes.push(cb); };
+    g.queueMicrotask = (cb: () => void) => {
+      wakes.push(cb);
+    };
     try {
       const c = new EngineClient({ ...events, ...canvasOf() });
       void c.init(manifest, assets);
@@ -66,10 +92,10 @@ describe('EngineClient.init message', () => {
       c.sendInput(1, 100, ev);
       c.sendInput(2, 101, ev);
       expect(sent.length).toBe(0);
-      expect(new Int32Array(init.desk.ring)[0]).toBe(2);   // HEAD: both records are in the ring
-      expect(wakes.length).toBe(1);                        // one wake for the batch, not one per event
+      expect(new Int32Array(init.desk.ring)[0]).toBe(2); // HEAD: both records are in the ring
+      expect(wakes.length).toBe(1); // one wake for the batch, not one per event
       wakes[0]?.();
-      expect(c.ringStats.wakes).toBe(0);                   // no Worker waits in this test: nobody is woken
+      expect(c.ringStats.wakes).toBe(0); // no Worker waits in this test: nobody is woken
       c.sendInput(3, 102, ev);
       expect(wakes.length).toBe(2);
     } finally {

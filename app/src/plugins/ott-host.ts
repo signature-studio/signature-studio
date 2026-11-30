@@ -114,13 +114,15 @@ export function createHost(opts: HostOptions): Host {
       },
       fle_js_init: () => 0,
       fle_js_now: () => 0,
-      fle_js_consumed: () => 0n,
-      fle_js_unlock: () => 0,
-      fle_js_state: () => 0,
+      fle_js_consumed: () => 0,
+      fle_js_rd_age_ms: () => 0,
+      fle_js_unlock: () => undefined,
+      fle_js_state: () => undefined,
       fle_js_lead_ms: () => 0,
-      fle_js_publish: () => 0,
+      fle_js_publish: () => undefined,
       fle_js_rewrite: () => undefined,
       fle_js_pulse: () => undefined,
+      fle_js_wait: () => 2,
       fle_clip_host_read: () => 0,
       // #1406: a question about the formats has no page here: no text
       fle_clip_host_probe: () => 0,
@@ -219,7 +221,11 @@ export function createHost(opts: HostOptions): Host {
       environ_sizes_get: (pc: number, pb: number): number => {
         const d = dv();
         d.setUint32(pc, opts.env.length, true);
-        d.setUint32(pb, opts.env.reduce((s, e) => s + enc.encode(e).length + 1, 0), true);
+        d.setUint32(
+          pb,
+          opts.env.reduce((s, e) => s + enc.encode(e).length + 1, 0),
+          true,
+        );
         return 0;
       },
       environ_get: (pp: number, pb: number): number => {

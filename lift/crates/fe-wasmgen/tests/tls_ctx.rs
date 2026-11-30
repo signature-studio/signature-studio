@@ -122,8 +122,8 @@ for (const i of WebAssembly.Module.imports(m)) {
 }
 // the C path's T + g: reads X[0] from memory, as the C path does, and leaves (double)(float)xmm0 at 0x20000 (where the compiled code cannot overwrite it by storing its own registers at its return)
 imports.c['f_'+tva]=()=>{ dv.setFloat64(0x20000,dv.getFloat32(XB,true),true); };
-dv.setUint32(0x3000,0x1fa0,true); // MXCSR in the state the window needs
-imports.c.fle_hyb_mx=(kind)=>{ if(kind!==0) throw new Error('kind '+kind); const B=0x3100; u8.copyWithin(B+32,B,B+16); dv.setFloat32(B+32, dv.getFloat32(B,true)+dv.getFloat32(B+16,true), true); }; // the C path's addss (fle_hyb_mx kind 0) for operands outside the window
+dv.setUint32(RB+0x340,0x1fa0,true); // MXCSR in the state the window needs
+imports.c.fle_hyb_mx=(kind)=>{ if(kind!==0) throw new Error('kind '+kind); const B=RB+0x300; u8.copyWithin(B+32,B,B+16); dv.setFloat32(B+32, dv.getFloat32(B,true)+dv.getFloat32(B+16,true), true); }; // the C path's addss (fle_hyb_mx kind 0) for operands outside the window
 const inst=new WebAssembly.Instance(m,imports);
 const inp=fs.readFileSync(inF); const n=inp.length/32; const out=Buffer.alloc(16*n);
 for (let k=0;k<n;k++){
@@ -151,7 +151,11 @@ fn want(b: &[u8; 32]) -> [u8; 16] {
 /// compiles A / T / g in the given form and returns the number of differing inputs out of `n` and a description of the first one
 fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, String), String> {
     let (t_at, g_at) = (0x100usize, 0x200usize);
-    let t = if form == "call" { code_t_call(t_at, g_at) } else { code_t_tail(t_at, g_at) };
+    let t = if form == "call" {
+        code_t_call(t_at, g_at)
+    } else {
+        code_t_tail(t_at, g_at)
+    };
     let funcs = vec![(0usize, code_a(t_at)), (t_at, t), (g_at, code_g())];
     let mut ci: HashMap<String, String> = HashMap::new();
     ci.insert("dummy".into(), "fle_imp_dummy".into());
@@ -166,16 +170,29 @@ fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, St
         hybrid_only: Some(HashSet::from([0x401000u64])),
         ..Config::default()
     };
-    let comp = compile(&pe(&funcs), &[0x401000, 0x401000 + t_at as u64, 0x401000 + g_at as u64], &[], &conf).map_err(|e| format!("compile: {e}"))?;
+    let comp = compile(
+        &pe(&funcs),
+        &[0x401000, 0x401000 + t_at as u64, 0x401000 + g_at as u64],
+        &[],
+        &conf,
+    )
+    .map_err(|e| format!("compile: {e}"))?;
     if !comp.fidx.contains_key(&0x401000) {
         return Err("A not lowered".into());
     }
     let w = dir.join(format!("t-{form}.wasm"));
     std::fs::write(&w, &comp.wasm).unwrap();
     if have("wasm-validate") {
-        let o = Command::new("wasm-validate").arg("--enable-all").arg(&w).output().unwrap();
+        let o = Command::new("wasm-validate")
+            .arg("--enable-all")
+            .arg(&w)
+            .output()
+            .unwrap();
         if !o.status.success() {
-            return Err(format!("wasm-validate: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+            return Err(format!(
+                "wasm-validate: {}",
+                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+            ));
         }
     }
     let mut flat: Vec<u8> = Vec::new();
@@ -187,9 +204,19 @@ fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, St
     let js = dir.join("run.cjs");
     std::fs::write(&js, JS).unwrap();
     let outp = dir.join(format!("out-{form}.bin"));
-    let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).arg(format!("{:x}", 0x401000 + t_at)).output().unwrap();
+    let o = Command::new("node")
+        .arg(&js)
+        .arg(&w)
+        .arg(&inp)
+        .arg(&outp)
+        .arg(format!("{:x}", 0x401000 + t_at))
+        .output()
+        .unwrap();
     if !o.status.success() {
-        return Err(format!("node: {}", String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>()));
+        return Err(format!(
+            "node: {}",
+            String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>()
+        ));
     }
     let got = std::fs::read(&outp).unwrap();
     let (mut bad, mut first) = (0, String::new());
@@ -235,7 +262,10 @@ fn the_tls_form_gives_the_host_cpus_answer() {
     for form in ["call", "tail"] {
         match run(form, &dir, &ins) {
             Ok((0, _)) => {}
-            Ok((bad, first)) => failures.push(format!("{form}: {bad} of {} inputs differ from the host CPU; first: {first}", ins.len())),
+            Ok((bad, first)) => failures.push(format!(
+                "{form}: {bad} of {} inputs differ from the host CPU; first: {first}",
+                ins.len()
+            )),
             Err(e) => failures.push(format!("{form}: {e}")),
         }
     }
@@ -244,11 +274,183 @@ fn the_tls_form_gives_the_host_cpus_answer() {
 }
 
 #[test]
-fn hybrid_r_and_tls_ctx_need_each_other() {
+fn tls_ctx_needs_hybrid_r_and_single_thread_hybrid_r_works() {
     let pe = pe(&[(0, vec![0xc3])]);
-    let base = || Config { hybrid_x: Some(0x2200), mem_import: Some(("c".into(), "memory".into())), ..Config::default() };
-    let e = compile(&pe, &[0x401000], &[], &Config { hybrid_r: Some(0x2000), ..base() }).err().expect("hybrid_r without tls_ctx must fail");
-    assert!(e.contains("--hybrid-r needs --tls-ctx"), "{e}");
-    let e = compile(&pe, &[0x401000], &[], &Config { tls_ctx: Some(0x40), ..base() }).err().expect("tls_ctx without hybrid_r must fail");
+    let base = || Config {
+        hybrid_x: Some(0x2200),
+        mem_import: Some(("c".into(), "memory".into())),
+        ..Config::default()
+    };
+    let e = compile(
+        &pe,
+        &[0x401000],
+        &[],
+        &Config {
+            tls_ctx: Some(0x40),
+            ..base()
+        },
+    )
+    .err()
+    .expect("tls_ctx without hybrid_r must fail");
     assert!(e.contains("--tls-ctx needs --hybrid-r"), "{e}");
+    let comp = compile(
+        &pe,
+        &[0x401000],
+        &[],
+        &Config {
+            hybrid_r: Some(0x2000),
+            ..base()
+        },
+    )
+    .expect("single-threaded hybrid_r without tls_ctx must compile");
+    assert!(comp.fidx.contains_key(&0x401000));
+    assert!(
+        !comp.wasm.windows(10).any(|w| w == b"__tls_base"),
+        "single-threaded hybrid_r must not import __tls_base"
+    );
+}
+
+/// Regression test for mx_cvtsi2sd slow path under non-zero __tls_base:
+/// when |i64| > 2^53 (e.g. Delphi SysUtils.FloatToDecimal 10^17..10^18), cvtsi2sd calls fle_hyb_mx(30)
+/// and must read the result from __tls_base + tls_ctx + 0x320, NOT absolute address 0x320.
+#[test]
+fn cvtsi2sd_i64_slow_path_uses_tls_buf() {
+    if !have("node") {
+        eprintln!("SKIPPED node: not installed");
+        return;
+    }
+    // mov rax, [rcx]; movups xmm0, [rcx+16]; cvtsi2sd xmm0, rax; movups [rdx], xmm0; ret
+    let code: Vec<u8> = vec![
+        0x48, 0x8b, 0x01, 0x0f, 0x10, 0x41, 0x10, 0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0x0f, 0x11, 0x02, 0xc3,
+    ];
+    let mut ci: HashMap<String, String> = HashMap::new();
+    ci.insert("dummy".into(), "fle_imp_dummy".into());
+    let conf = Config {
+        hybrid_r: Some(0x2000),
+        hybrid_x: Some(0x2200),
+        hybrid_mx: Some((0x3000, 0x3100)),
+        c_imports: Some(ci),
+        mem_import: Some(("c".into(), "memory".into())),
+        teb: Some(0x1000),
+        tls_ctx: Some(0x40),
+        hybrid_only: Some(HashSet::from([0x401000u64])),
+        ..Config::default()
+    };
+    let comp = compile(&pe(&[(0usize, code)]), &[0x401000], &[], &conf).expect("compile");
+    assert!(comp.fidx.contains_key(&0x401000), "function not lowered");
+    let vals: &[i64] = &[
+        0,
+        1,
+        -1,
+        42,
+        -42,
+        (1i64 << 53) - 1,
+        -(1i64 << 53) + 1,
+        1i64 << 53,
+        (1i64 << 53) + 1,
+        -(1i64 << 53) - 1,
+        100_000_000_000_000_000,  // 10^17 (FloatToDecimal)
+        -100_000_000_000_000_000, // -10^17
+        999_999_999_999_999_999,  // ~10^18
+        i64::MAX,
+        i64::MIN,
+        0x1234_5678_9abc_def1,
+    ];
+    let dir = std::env::temp_dir().join(format!("fe-wasmgen-tls-cvtsi2sd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = dir.join("t.wasm");
+    std::fs::write(&w, &comp.wasm).unwrap();
+    let mut flat = Vec::with_capacity(vals.len() * 32);
+    for (k, &v) in vals.iter().enumerate() {
+        let mut blk = [0u8; 32];
+        blk[0..8].copy_from_slice(&v.to_le_bytes());
+        // distinctive upper 64 bits in xmm0 that must be preserved by cvtsi2sd
+        blk[16..24].copy_from_slice(&0xdeadbeef_cafebabeu64.to_le_bytes());
+        blk[24..32].copy_from_slice(&(0x11223344_55667700u64 | k as u64).to_le_bytes());
+        flat.extend_from_slice(&blk);
+    }
+    let inp = dir.join("in.bin");
+    std::fs::write(&inp, &flat).unwrap();
+    let outp = dir.join("out.bin");
+    let js_code = r#"
+const fs=require('fs');
+const [wasmF, inF, outF] = process.argv.slice(2);
+const TLSBASE = 0x30000, OFF = 0x40;
+const RB = TLSBASE + OFF, BUF = RB + 0x300;
+const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
+const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
+const m=new WebAssembly.Module(fs.readFileSync(wasmF));
+const imports={c:{memory:mem, __tls_base: new WebAssembly.Global({value:'i32', mutable:true}, TLSBASE)}};
+for (const i of WebAssembly.Module.imports(m)) {
+  if (i.kind!=='function') continue;
+  imports[i.module]=imports[i.module]||{};
+  imports[i.module][i.name]=()=>{ throw new Error('unexpected call of '+i.module+'.'+i.name); };
+}
+let slow=0;
+function i64ToF64Rne(v) {
+  if (v === 0n) return 0.0;
+  const neg = v < 0n;
+  let a = neg ? -v : v;
+  const len = a.toString(2).length;
+  let mant = a, sh = 0;
+  if (len > 53) {
+    sh = len - 53;
+    mant = a >> BigInt(sh);
+    const rem = a & ((1n << BigInt(sh)) - 1n);
+    const half = 1n << BigInt(sh - 1);
+    if (rem > half || (rem === half && (mant & 1n) === 1n)) mant += 1n;
+  }
+  const f = Number(mant) * Math.pow(2, sh);
+  return neg ? -f : f;
+}
+imports.c.fle_hyb_mx=(kind)=>{
+  if (kind !== 30) throw new Error('unexpected kind ' + kind);
+  slow++;
+  u8.copyWithin(BUF+32, BUF, BUF+16);
+  const v = dv.getBigInt64(BUF+16, true);
+  dv.setFloat64(BUF+32, i64ToF64Rne(v), true);
+};
+dv.setUint32(RB+0x340, 0x1fa0, true);
+const inst=new WebAssembly.Instance(m,imports);
+const inp=fs.readFileSync(inF); const n=inp.length/32; const out=Buffer.alloc(16*n);
+for (let k=0;k<n;k++){
+  u8.fill(0, 0x300, 0x340); // poison low absolute region
+  u8.set(inp.subarray(32*k,32*k+32), 0x10000);
+  u8.fill(0, 0x20000, 0x20010);
+  dv.setBigUint64(RB+8*4, 0x80000n, true);
+  dv.setBigUint64(RB+8*1, 0x10000n, true);
+  dv.setBigUint64(RB+8*2, 0x20000n, true);
+  inst.exports.f_401000();
+  out.set(u8.subarray(0x20000, 0x20010), 16*k);
+}
+if (slow < 8) throw new Error('expected slow path calls for |v| > 2^53, got ' + slow);
+fs.writeFileSync(outF, out);
+"#;
+    let js = dir.join("run.cjs");
+    std::fs::write(&js, js_code).unwrap();
+    let o = Command::new("node")
+        .arg(&js)
+        .arg(&w)
+        .arg(&inp)
+        .arg(&outp)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let got = std::fs::read(&outp).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    for (k, &v) in vals.iter().enumerate() {
+        let mut init = [0u8; 16];
+        init[0..8].copy_from_slice(&0xdeadbeef_cafebabeu64.to_le_bytes());
+        init[8..16].copy_from_slice(&(0x11223344_55667700u64 | k as u64).to_le_bytes());
+        let want: [u8; 16] = unsafe {
+            let d: __m128d = std::mem::transmute(init);
+            std::mem::transmute(_mm_cvtsi64_sd(d, v))
+        };
+        let g: [u8; 16] = got[16 * k..16 * k + 16].try_into().unwrap();
+        assert_eq!(g, want, "cvtsi2sd mismatch for v={v} (0x{:x})", v as u64);
+    }
 }

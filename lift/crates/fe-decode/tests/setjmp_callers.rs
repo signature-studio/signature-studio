@@ -8,7 +8,9 @@ use fe_pe::Pe;
 use std::path::PathBuf;
 
 fn load(rel: &str) -> Option<Vec<u8>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out-app/host-extra/plugins/Plugins/Fruity/Effects").join(rel);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../out-app/host-extra/plugins/Plugins/Fruity/Effects")
+        .join(rel);
     match std::fs::read(&path) {
         Ok(d) => Some(d),
         Err(e) => {
@@ -20,7 +22,10 @@ fn load(rel: &str) -> Option<Vec<u8>> {
 
 #[test]
 fn the_setjmp_caller_of_each_fruity_delphi_plugin_is_its_entry() {
-    for (rel, entry_rva) in [("Fruity Balance/Fruity Balance_x64.dll", 0x2c13a0u64), ("Fruity Filter/Fruity Filter_x64.dll", 0x2cdf20)] {
+    for (rel, entry_rva) in [
+        ("Fruity Balance/Fruity Balance_x64.dll", 0x2c13a0u64),
+        ("Fruity Filter/Fruity Filter_x64.dll", 0x2cdf20),
+    ] {
         let Some(d) = load(rel) else { continue };
         let pe = Pe::parse(&d).unwrap();
         let text = Text::from_pe(&pe).unwrap();
@@ -28,6 +33,10 @@ fn the_setjmp_caller_of_each_fruity_delphi_plugin_is_its_entry() {
         let l = landings(&text, &a.insns);
         assert_eq!(l.len(), 1, "{rel}: {l:?}");
         let want = pe.optional.image_base + entry_rva;
-        assert_eq!(caller_entries(&a.functions, &l).into_iter().collect::<Vec<u64>>(), vec![want], "{rel}");
+        assert_eq!(
+            caller_entries(&a.functions, &l).into_iter().collect::<Vec<u64>>(),
+            vec![want],
+            "{rel}"
+        );
     }
 }

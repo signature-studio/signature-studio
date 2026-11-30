@@ -75,9 +75,33 @@ fn rng(s: &mut u64) -> u64 {
     *s
 }
 
-
 #[derive(Clone, Copy, PartialEq)]
-enum Cls { P32, P64Add, P64Mul, S32Add, S32Div, S32Sqrt, S64Add, S64Mul, S64Div, S64Sqrt, Cvt, Ps2Dq, Pd2Dq }
+enum Cls {
+    P32Add,
+    P32Sub,
+    P32Mul,
+    P32Div,
+    P32Sqrt,
+    P64Add,
+    P64Sub,
+    P64Mul,
+    P64Div,
+    P64Sqrt,
+    S32Add,
+    S32Sub,
+    S32Mul,
+    S32Div,
+    S32Sqrt,
+    S64Add,
+    S64Sub,
+    S64Mul,
+    S64Div,
+    S64Sqrt,
+    Cvt,
+    CvtPd2Ps,
+    Ps2Dq,
+    Pd2Dq,
+}
 
 struct Case {
     name: &'static str,
@@ -99,53 +123,354 @@ macro_rules! host2 {
 
 fn cases() -> Vec<Case> {
     vec![
-        Case { name: "addps", insn: vec![0x0f, 0x58, 0xc1], cls: Cls::P32, host: host2!("addps {0}, {1}") },
-        Case { name: "subps", insn: vec![0x0f, 0x5c, 0xc1], cls: Cls::P32, host: host2!("subps {0}, {1}") },
-        Case { name: "mulps", insn: vec![0x0f, 0x59, 0xc1], cls: Cls::P32, host: host2!("mulps {0}, {1}") },
-        Case { name: "addpd", insn: vec![0x66, 0x0f, 0x58, 0xc1], cls: Cls::P64Add, host: host2!("addpd {0}, {1}") },
-        Case { name: "subpd", insn: vec![0x66, 0x0f, 0x5c, 0xc1], cls: Cls::P64Add, host: host2!("subpd {0}, {1}") },
-        Case { name: "mulpd", insn: vec![0x66, 0x0f, 0x59, 0xc1], cls: Cls::P64Mul, host: host2!("mulpd {0}, {1}") },
-        Case { name: "addss", insn: vec![0xf3, 0x0f, 0x58, 0xc1], cls: Cls::S32Add, host: host2!("addss {0}, {1}") },
-        Case { name: "subss", insn: vec![0xf3, 0x0f, 0x5c, 0xc1], cls: Cls::S32Add, host: host2!("subss {0}, {1}") },
-        Case { name: "mulss", insn: vec![0xf3, 0x0f, 0x59, 0xc1], cls: Cls::S32Add, host: host2!("mulss {0}, {1}") },
-        Case { name: "divss", insn: vec![0xf3, 0x0f, 0x5e, 0xc1], cls: Cls::S32Div, host: host2!("divss {0}, {1}") },
-        Case { name: "sqrtss", insn: vec![0xf3, 0x0f, 0x51, 0xc1], cls: Cls::S32Sqrt, host: host2!("sqrtss {0}, {1}") },
-        Case { name: "addsd", insn: vec![0xf2, 0x0f, 0x58, 0xc1], cls: Cls::S64Add, host: host2!("addsd {0}, {1}") },
-        Case { name: "subsd", insn: vec![0xf2, 0x0f, 0x5c, 0xc1], cls: Cls::S64Add, host: host2!("subsd {0}, {1}") },
-        Case { name: "mulsd", insn: vec![0xf2, 0x0f, 0x59, 0xc1], cls: Cls::S64Mul, host: host2!("mulsd {0}, {1}") },
-        Case { name: "divsd", insn: vec![0xf2, 0x0f, 0x5e, 0xc1], cls: Cls::S64Div, host: host2!("divsd {0}, {1}") },
-        Case { name: "sqrtsd", insn: vec![0xf2, 0x0f, 0x51, 0xc1], cls: Cls::S64Sqrt, host: host2!("sqrtsd {0}, {1}") },
-        Case { name: "cvtsd2ss", insn: vec![0xf2, 0x0f, 0x5a, 0xc1], cls: Cls::Cvt, host: host2!("cvtsd2ss {0}, {1}") },
+        Case {
+            name: "addps",
+            insn: vec![0x0f, 0x58, 0xc1],
+            cls: Cls::P32Add,
+            host: host2!("addps {0}, {1}"),
+        },
+        Case {
+            name: "subps",
+            insn: vec![0x0f, 0x5c, 0xc1],
+            cls: Cls::P32Sub,
+            host: host2!("subps {0}, {1}"),
+        },
+        Case {
+            name: "mulps",
+            insn: vec![0x0f, 0x59, 0xc1],
+            cls: Cls::P32Mul,
+            host: host2!("mulps {0}, {1}"),
+        },
+        Case {
+            name: "divps",
+            insn: vec![0x0f, 0x5e, 0xc1],
+            cls: Cls::P32Div,
+            host: host2!("divps {0}, {1}"),
+        },
+        Case {
+            name: "sqrtps",
+            insn: vec![0x0f, 0x51, 0xc1],
+            cls: Cls::P32Sqrt,
+            host: host2!("sqrtps {0}, {1}"),
+        },
+        Case {
+            name: "addpd",
+            insn: vec![0x66, 0x0f, 0x58, 0xc1],
+            cls: Cls::P64Add,
+            host: host2!("addpd {0}, {1}"),
+        },
+        Case {
+            name: "subpd",
+            insn: vec![0x66, 0x0f, 0x5c, 0xc1],
+            cls: Cls::P64Sub,
+            host: host2!("subpd {0}, {1}"),
+        },
+        Case {
+            name: "mulpd",
+            insn: vec![0x66, 0x0f, 0x59, 0xc1],
+            cls: Cls::P64Mul,
+            host: host2!("mulpd {0}, {1}"),
+        },
+        Case {
+            name: "divpd",
+            insn: vec![0x66, 0x0f, 0x5e, 0xc1],
+            cls: Cls::P64Div,
+            host: host2!("divpd {0}, {1}"),
+        },
+        Case {
+            name: "sqrtpd",
+            insn: vec![0x66, 0x0f, 0x51, 0xc1],
+            cls: Cls::P64Sqrt,
+            host: host2!("sqrtpd {0}, {1}"),
+        },
+        Case {
+            name: "addss",
+            insn: vec![0xf3, 0x0f, 0x58, 0xc1],
+            cls: Cls::S32Add,
+            host: host2!("addss {0}, {1}"),
+        },
+        Case {
+            name: "subss",
+            insn: vec![0xf3, 0x0f, 0x5c, 0xc1],
+            cls: Cls::S32Sub,
+            host: host2!("subss {0}, {1}"),
+        },
+        Case {
+            name: "mulss",
+            insn: vec![0xf3, 0x0f, 0x59, 0xc1],
+            cls: Cls::S32Mul,
+            host: host2!("mulss {0}, {1}"),
+        },
+        Case {
+            name: "divss",
+            insn: vec![0xf3, 0x0f, 0x5e, 0xc1],
+            cls: Cls::S32Div,
+            host: host2!("divss {0}, {1}"),
+        },
+        Case {
+            name: "sqrtss",
+            insn: vec![0xf3, 0x0f, 0x51, 0xc1],
+            cls: Cls::S32Sqrt,
+            host: host2!("sqrtss {0}, {1}"),
+        },
+        Case {
+            name: "addsd",
+            insn: vec![0xf2, 0x0f, 0x58, 0xc1],
+            cls: Cls::S64Add,
+            host: host2!("addsd {0}, {1}"),
+        },
+        Case {
+            name: "subsd",
+            insn: vec![0xf2, 0x0f, 0x5c, 0xc1],
+            cls: Cls::S64Sub,
+            host: host2!("subsd {0}, {1}"),
+        },
+        Case {
+            name: "mulsd",
+            insn: vec![0xf2, 0x0f, 0x59, 0xc1],
+            cls: Cls::S64Mul,
+            host: host2!("mulsd {0}, {1}"),
+        },
+        Case {
+            name: "divsd",
+            insn: vec![0xf2, 0x0f, 0x5e, 0xc1],
+            cls: Cls::S64Div,
+            host: host2!("divsd {0}, {1}"),
+        },
+        Case {
+            name: "sqrtsd",
+            insn: vec![0xf2, 0x0f, 0x51, 0xc1],
+            cls: Cls::S64Sqrt,
+            host: host2!("sqrtsd {0}, {1}"),
+        },
+        Case {
+            name: "cvtsd2ss",
+            insn: vec![0xf2, 0x0f, 0x5a, 0xc1],
+            cls: Cls::Cvt,
+            host: host2!("cvtsd2ss {0}, {1}"),
+        },
+        Case {
+            name: "cvtpd2ps",
+            insn: vec![0x66, 0x0f, 0x5a, 0xc1],
+            cls: Cls::CvtPd2Ps,
+            host: host2!("cvtpd2ps {0}, {1}"),
+        },
         // decision 0252: the conversions that follow MXCSR.RC; the compiled path is the RC = 0 window (nearest even, PE set, PM masked), every other state calls the C path
-        Case { name: "cvtps2dq", insn: vec![0x66, 0x0f, 0x5b, 0xc1], cls: Cls::Ps2Dq, host: host2!("cvtps2dq {0}, {1}") },
-        Case { name: "cvtpd2dq", insn: vec![0xf2, 0x0f, 0xe6, 0xc1], cls: Cls::Pd2Dq, host: host2!("cvtpd2dq {0}, {1}") },
+        Case {
+            name: "cvtps2dq",
+            insn: vec![0x66, 0x0f, 0x5b, 0xc1],
+            cls: Cls::Ps2Dq,
+            host: host2!("cvtps2dq {0}, {1}"),
+        },
+        Case {
+            name: "cvtpd2dq",
+            insn: vec![0xf2, 0x0f, 0xe6, 0xc1],
+            cls: Cls::Pd2Dq,
+            host: host2!("cvtpd2dq {0}, {1}"),
+        },
     ]
 }
 
-fn l32(b: &[u8], k: usize) -> u32 { u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()) }
-fn l64(b: &[u8], k: usize) -> u64 { u64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap()) }
-fn win32f(x: u32, lo: u32, hi: u32, zero: bool) -> bool { let t = x & 0x7fff_ffff; (zero && t == 0) || ((t >> 23) >= lo && (t >> 23) <= hi) }
-fn w64f(x: u64, lo: u64, hi: u64, zero: bool) -> bool { let t = x & 0x7fff_ffff_ffff_ffff; (zero && t == 0) || ((t >> 52) >= lo && (t >> 52) <= hi) }
-fn pos32(x: u32) -> bool { (x >> 31 == 0 && win32f(x, 65, 189, true)) || (x << 1 == 0) }
-fn pos64(x: u64, lo: u64, hi: u64) -> bool { (x >> 63 == 0 && w64f(x, lo, hi, true)) || (x << 1 == 0) }
+fn l32(b: &[u8], k: usize) -> u32 {
+    u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap())
+}
+fn l64(b: &[u8], k: usize) -> u64 {
+    u64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap())
+}
+fn win32f(x: u32, lo: u32, hi: u32, zero: bool) -> bool {
+    let t = x & 0x7fff_ffff;
+    (zero && t == 0) || ((t >> 23) >= lo && (t >> 23) <= hi)
+}
+fn w64f(x: u64, lo: u64, hi: u64, zero: bool) -> bool {
+    let t = x & 0x7fff_ffff_ffff_ffff;
+    (zero && t == 0) || ((t >> 52) >= lo && (t >> 52) <= hi)
+}
+fn pos32(x: u32, lo: u32, hi: u32) -> bool {
+    (x >> 31 == 0 && win32f(x, lo, hi, true)) || (x << 1 == 0)
+}
+fn pos64(x: u64, lo: u64, hi: u64) -> bool {
+    (x >> 63 == 0 && w64f(x, lo, hi, true)) || (x << 1 == 0)
+}
+fn ok32_add(a: u32, b: u32, sub: bool) -> bool {
+    if !win32f(a, 1, 254, true) || !win32f(b, 1, 254, true) {
+        return false;
+    }
+    let r = if sub {
+        f32::from_bits(a) - f32::from_bits(b)
+    } else {
+        f32::from_bits(a) + f32::from_bits(b)
+    };
+    win32f(r.to_bits(), 2, 254, true)
+}
+fn ok32_mul(a: u32, b: u32) -> bool {
+    if !win32f(a, 1, 254, true) || !win32f(b, 1, 254, true) {
+        return false;
+    }
+    let r = f32::from_bits(a) * f32::from_bits(b);
+    win32f(r.to_bits(), 2, 254, false) || (a << 1 == 0) || (b << 1 == 0)
+}
+fn ok32_div(a: u32, b: u32) -> bool {
+    if !win32f(a, 1, 254, true) || !win32f(b, 1, 254, false) {
+        return false;
+    }
+    let r = f32::from_bits(a) / f32::from_bits(b);
+    win32f(r.to_bits(), 2, 254, false) || (a << 1 == 0)
+}
+fn ok64_add(a: u64, b: u64, sub: bool) -> bool {
+    if !w64f(a, 1, 2046, true) || !w64f(b, 1, 2046, true) {
+        return false;
+    }
+    let r = if sub {
+        f64::from_bits(a) - f64::from_bits(b)
+    } else {
+        f64::from_bits(a) + f64::from_bits(b)
+    };
+    w64f(r.to_bits(), 2, 2046, true)
+}
+fn ok64_mul(a: u64, b: u64) -> bool {
+    if !w64f(a, 1, 2046, true) || !w64f(b, 1, 2046, true) {
+        return false;
+    }
+    let r = f64::from_bits(a) * f64::from_bits(b);
+    w64f(r.to_bits(), 2, 2046, false) || (a << 1 == 0) || (b << 1 == 0)
+}
+fn ok64_div(a: u64, b: u64) -> bool {
+    if !w64f(a, 1, 2046, true) || !w64f(b, 1, 2046, false) {
+        return false;
+    }
+    let r = f64::from_bits(a) / f64::from_bits(b);
+    w64f(r.to_bits(), 2, 2046, false) || (a << 1 == 0)
+}
 
 /// does the compiled code stay out of the C path for the operands a (destination) and b (source) with RC `rc` (guard on)?
 fn in_window(c: Cls, rc: u32, a: &[u8], b: &[u8]) -> bool {
-    let (mlo, mhi) = if rc == 0 { (513, 1533) } else { (623, 1423) };
+    let rc0 = rc == 0;
     match c {
-        Cls::P32 => (0..4).all(|k| win32f(l32(a, k), 65, 189, true) && win32f(l32(b, k), 65, 189, true)),
-        Cls::P64Add => (0..2).all(|k| w64f(l64(a, k), 513, 1533, true) && w64f(l64(b, k), 513, 1533, true)),
-        Cls::P64Mul => (0..2).all(|k| w64f(l64(a, k), mlo, mhi, true) && w64f(l64(b, k), mlo, mhi, true)),
-        Cls::S32Add => win32f(l32(a, 0), 65, 189, true) && win32f(l32(b, 0), 65, 189, true),
-        Cls::S32Div => win32f(l32(a, 0), 65, 189, true) && win32f(l32(b, 0), 65, 189, false),
-        Cls::S32Sqrt => pos32(l32(b, 0)),
-        Cls::S64Add => w64f(l64(a, 0), 513, 1533, true) && w64f(l64(b, 0), 513, 1533, true),
-        Cls::S64Mul => w64f(l64(a, 0), mlo, mhi, true) && w64f(l64(b, 0), mlo, mhi, true),
-        Cls::S64Div => w64f(l64(a, 0), mlo, mhi, true) && w64f(l64(b, 0), mlo, mhi, false),
-        Cls::S64Sqrt => pos64(l64(b, 0), mlo, mhi),
-        Cls::Cvt => w64f(l64(b, 0), 923, 1123, true),
-        Cls::Ps2Dq => rc == 0 && (0..4).all(|k| win32f(l32(b, k), 1, 157, true)),
-        Cls::Pd2Dq => rc == 0 && (0..2).all(|k| w64f(l64(b, k), 513, 1053, true)),
+        Cls::P32Add => {
+            if rc0 {
+                (0..4).all(|k| ok32_add(l32(a, k), l32(b, k), false))
+            } else {
+                (0..4).all(|k| win32f(l32(a, k), 65, 189, true) && win32f(l32(b, k), 65, 189, true))
+            }
+        }
+        Cls::P32Sub => {
+            if rc0 {
+                (0..4).all(|k| ok32_add(l32(a, k), l32(b, k), true))
+            } else {
+                (0..4).all(|k| win32f(l32(a, k), 65, 189, true) && win32f(l32(b, k), 65, 189, true))
+            }
+        }
+        Cls::P32Mul => {
+            if rc0 {
+                (0..4).all(|k| ok32_mul(l32(a, k), l32(b, k)))
+            } else {
+                (0..4).all(|k| win32f(l32(a, k), 65, 189, true) && win32f(l32(b, k), 65, 189, true))
+            }
+        }
+        Cls::P32Div => rc0 && (0..4).all(|k| ok32_div(l32(a, k), l32(b, k))),
+        Cls::P32Sqrt => rc0 && (0..4).all(|k| pos32(l32(b, k), 1, 254)),
+        Cls::P64Add => {
+            if rc0 {
+                (0..2).all(|k| ok64_add(l64(a, k), l64(b, k), false))
+            } else {
+                (0..2).all(|k| w64f(l64(a, k), 513, 1533, true) && w64f(l64(b, k), 513, 1533, true))
+            }
+        }
+        Cls::P64Sub => {
+            if rc0 {
+                (0..2).all(|k| ok64_add(l64(a, k), l64(b, k), true))
+            } else {
+                (0..2).all(|k| w64f(l64(a, k), 513, 1533, true) && w64f(l64(b, k), 513, 1533, true))
+            }
+        }
+        Cls::P64Mul => {
+            if rc0 {
+                (0..2).all(|k| ok64_mul(l64(a, k), l64(b, k)))
+            } else {
+                (0..2).all(|k| w64f(l64(a, k), 623, 1423, true) && w64f(l64(b, k), 623, 1423, true))
+            }
+        }
+        Cls::P64Div => rc0 && (0..2).all(|k| ok64_div(l64(a, k), l64(b, k))),
+        Cls::P64Sqrt => rc0 && (0..2).all(|k| pos64(l64(b, k), 1, 2046)),
+        Cls::S32Add => {
+            if rc0 {
+                ok32_add(l32(a, 0), l32(b, 0), false)
+            } else {
+                win32f(l32(a, 0), 65, 189, true) && win32f(l32(b, 0), 65, 189, true)
+            }
+        }
+        Cls::S32Sub => {
+            if rc0 {
+                ok32_add(l32(a, 0), l32(b, 0), true)
+            } else {
+                win32f(l32(a, 0), 65, 189, true) && win32f(l32(b, 0), 65, 189, true)
+            }
+        }
+        Cls::S32Mul => {
+            if rc0 {
+                ok32_mul(l32(a, 0), l32(b, 0))
+            } else {
+                win32f(l32(a, 0), 65, 189, true) && win32f(l32(b, 0), 65, 189, true)
+            }
+        }
+        Cls::S32Div => {
+            if rc0 {
+                ok32_div(l32(a, 0), l32(b, 0))
+            } else {
+                win32f(l32(a, 0), 65, 189, true) && win32f(l32(b, 0), 65, 189, false)
+            }
+        }
+        Cls::S32Sqrt => {
+            if rc0 {
+                pos32(l32(b, 0), 1, 254)
+            } else {
+                pos32(l32(b, 0), 65, 189)
+            }
+        }
+        Cls::S64Add => {
+            if rc0 {
+                ok64_add(l64(a, 0), l64(b, 0), false)
+            } else {
+                w64f(l64(a, 0), 513, 1533, true) && w64f(l64(b, 0), 513, 1533, true)
+            }
+        }
+        Cls::S64Sub => {
+            if rc0 {
+                ok64_add(l64(a, 0), l64(b, 0), true)
+            } else {
+                w64f(l64(a, 0), 513, 1533, true) && w64f(l64(b, 0), 513, 1533, true)
+            }
+        }
+        Cls::S64Mul => {
+            if rc0 {
+                ok64_mul(l64(a, 0), l64(b, 0))
+            } else {
+                w64f(l64(a, 0), 623, 1423, true) && w64f(l64(b, 0), 623, 1423, true)
+            }
+        }
+        Cls::S64Div => {
+            if rc0 {
+                ok64_div(l64(a, 0), l64(b, 0))
+            } else {
+                w64f(l64(a, 0), 623, 1423, true) && w64f(l64(b, 0), 623, 1423, false)
+            }
+        }
+        Cls::S64Sqrt => {
+            if rc0 {
+                pos64(l64(b, 0), 1, 2046)
+            } else {
+                pos64(l64(b, 0), 623, 1423)
+            }
+        }
+        Cls::Cvt => w64f(
+            l64(b, 0),
+            if rc0 { 898 } else { 923 },
+            if rc0 { 1149 } else { 1123 },
+            true,
+        ),
+        Cls::CvtPd2Ps => rc0 && (0..2).all(|k| w64f(l64(b, k), 898, 1149, true)),
+        Cls::Ps2Dq => rc0 && (0..4).all(|k| win32f(l32(b, k), 1, 157, true)),
+        Cls::Pd2Dq => rc0 && (0..2).all(|k| w64f(l64(b, k), 1, 1052, true)),
     }
 }
 
@@ -161,14 +486,26 @@ fn gen_inputs(n: usize) -> Vec<[u8; 32]> {
             let w = match (x >> 8) % 10 {
                 0 => 0u64,
                 1 => rng(&mut s),
-                2 => (rng(&mut s) & 0x8000_0000_8000_0000) | (((rng(&mut s) % 40) + 100) << 23) | (((rng(&mut s) % 40) + 100) << 55) | (rng(&mut s) & 0x007f_ffff_007f_ffff),
+                2 => {
+                    (rng(&mut s) & 0x8000_0000_8000_0000)
+                        | (((rng(&mut s) % 40) + 100) << 23)
+                        | (((rng(&mut s) % 40) + 100) << 55)
+                        | (rng(&mut s) & 0x007f_ffff_007f_ffff)
+                }
                 _ => {
                     let e64 = 1023 - 30 + rng(&mut s) % 61 - if mode == 0 { 0 } else { (rng(&mut s) % 3) * 200 };
                     ((rng(&mut s) & 1) << 63) | (e64 << 52) | (rng(&mut s) & 0xf_ffff_ffff_ffff)
                 }
             };
             // singles in the common range for the packed single forms: re-make the lanes from exponents 127 +- 20
-            let w = if mode == 1 { let e = |s: &mut u64| (127 - 20 + rng(s) % 41) as u32; let (e0, e1) = (e(&mut s), e(&mut s)); ((((rng(&mut s) as u32) & 0x807f_ffff) | (e1 << 23)) as u64) << 32 | (((rng(&mut s) as u32) & 0x807f_ffff) | (e0 << 23)) as u64 } else { w };
+            let w = if mode == 1 {
+                let e = |s: &mut u64| (127 - 20 + rng(s) % 41) as u32;
+                let (e0, e1) = (e(&mut s), e(&mut s));
+                ((((rng(&mut s) as u32) & 0x807f_ffff) | (e1 << 23)) as u64) << 32
+                    | (((rng(&mut s) as u32) & 0x807f_ffff) | (e0 << 23)) as u64
+            } else {
+                w
+            };
             b[8 * l..8 * l + 8].copy_from_slice(&w.to_le_bytes());
         }
         v.push(b);
@@ -179,20 +516,108 @@ fn gen_inputs(n: usize) -> Vec<[u8; 32]> {
 /// decision 0252: the edge values of the integer conversions as the source operand (the second 16 bytes): ties, just below and above a tie, the 2^31 boundary on both sides, NaN, infinity, a denormal, tiny values
 fn special_inputs() -> Vec<[u8; 32]> {
     let f32s: Vec<u32> = [
-        0.0f32, -0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999997, -0.49999997, 0.50000006, -0.50000006, 8388607.5, -8388607.5, 8388608.0, 16777215.0, 1.0e-30, -1.0e-30, 1.0, -1.0, 2147483520.0, -2147483520.0,
-        1073741824.0, -1073741824.0, 1.0e-40, -1.0e-40, 3.0e9, -3.0e9, 2147483648.0, -2147483648.0, 2147483904.0, -2147483904.0,
+        0.0f32,
+        -0.0,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        0.49999997,
+        -0.49999997,
+        0.50000006,
+        -0.50000006,
+        8388607.5,
+        -8388607.5,
+        8388608.0,
+        16777215.0,
+        1.0e-30,
+        -1.0e-30,
+        1.0,
+        -1.0,
+        2147483520.0,
+        -2147483520.0,
+        1073741824.0,
+        -1073741824.0,
+        1.0e-40,
+        -1.0e-40,
+        3.0e9,
+        -3.0e9,
+        2147483648.0,
+        -2147483648.0,
+        2147483904.0,
+        -2147483904.0,
+        1.92e-20,
+        -1.92e-20,
+        1.0e-25,
+        -1.0e-25,
+        4.0e-38,
+        f32::MIN_POSITIVE,
+        2.0 * f32::MIN_POSITIVE,
+        f32::MAX,
     ]
     .iter()
     .map(|x| x.to_bits())
-    .chain([0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0000, 0xff80_0000, 0x7f80_0001, 0x0000_0001, 0x807f_ffff])
+    .chain([
+        0x7fc0_0000u32,
+        0xffc0_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7f80_0001,
+        0x0000_0001,
+        0x807f_ffff,
+    ])
     .collect();
     let f64s: Vec<u64> = [
-        0.0f64, -0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999999999999994, -0.49999999999999994, 0.5000000000000001, 2147483647.5, 2147483647.4999998, 2147483647.0, -2147483647.5, -2147483648.0, -2147483648.5,
-        -2147483648.4999995, -2147483648.5000005, 2147483648.0, -2147483649.0, 2147483647.5000005, 4294967296.0, 1.0e-3, -1.0e-3, 1.0e-300, -1.0e-300, 1.0e300, 4503599627370496.5, 1073741823.5,
+        0.0f64,
+        -0.0,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        0.49999999999999994,
+        -0.49999999999999994,
+        0.5000000000000001,
+        2147483647.5,
+        2147483647.4999998,
+        2147483647.0,
+        -2147483647.5,
+        -2147483648.0,
+        -2147483648.5,
+        -2147483648.4999995,
+        -2147483648.5000005,
+        2147483648.0,
+        -2147483649.0,
+        2147483647.5000005,
+        4294967296.0,
+        1.0e-3,
+        -1.0e-3,
+        1.0e-300,
+        -1.0e-300,
+        1.0e300,
+        4503599627370496.5,
+        1073741823.5,
+        1.0e-200,
+        -1.0e-200,
+        1.0e-305,
+        f64::MIN_POSITIVE,
+        2.0 * f64::MIN_POSITIVE,
+        f64::MAX,
     ]
     .iter()
     .map(|x| x.to_bits())
-    .chain([0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0000, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff0_0000_0000_0001, 1, 0x800f_ffff_ffff_ffff])
+    .chain([
+        0x7ff8_0000_0000_0000u64,
+        0xfff8_0000_0000_0000,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff0_0000_0000_0001,
+        1,
+        0x800f_ffff_ffff_ffff,
+    ])
     .collect();
     let mut v = Vec::new();
     let mut s = 0x1234_5678_9abc_def1u64;
@@ -224,7 +649,7 @@ const fs=require('fs');
 const [wasmF, inF, outF, mxcsr] = process.argv.slice(2);
 const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
 const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
-const MXA=0x3000, BUF=0x3100;
+const MXA=0x2340, BUF=0x2300;
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
 const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
 for (const i of WebAssembly.Module.imports(m)) { if (i.kind!=='function') continue; imports[i.module]=imports[i.module]||{}; imports[i.module][i.name]=()=>{ throw new Error('unexpected call of '+i.module+'.'+i.name); }; }
@@ -265,7 +690,16 @@ fn rc_wiring_matches_the_host_cpu() {
         code.extend_from_slice(&[0x0f, 0x11, 0x02, 0xc3]);
         let mut ci: HashMap<String, String> = HashMap::new();
         ci.insert("dummy".into(), "fle_imp_dummy".into());
-        let conf = Config { hybrid_r: Some(0x2000), tls_ctx: Some(0x2000), hybrid_x: Some(0x2200), hybrid_mx: Some((0x3000, 0x3100)), c_imports: Some(ci), mem_import: Some(("c".into(), "memory".into())), teb: Some(0x1000), ..Config::default() };
+        let conf = Config {
+            hybrid_r: Some(0x2000),
+            tls_ctx: Some(0x2000),
+            hybrid_x: Some(0x2200),
+            hybrid_mx: Some((0x3000, 0x3100)),
+            c_imports: Some(ci),
+            mem_import: Some(("c".into(), "memory".into())),
+            teb: Some(0x1000),
+            ..Config::default()
+        };
         let comp = match compile(&pe(&code), &[], &[], &conf) {
             Ok(x) => x,
             Err(e) => {
@@ -280,18 +714,45 @@ fn rc_wiring_matches_the_host_cpu() {
         let w = dir.join("t.wasm");
         std::fs::write(&w, &comp.wasm).unwrap();
         if have("wasm-validate") {
-            let o = Command::new("wasm-validate").arg("--enable-all").arg(&w).output().unwrap();
+            let o = Command::new("wasm-validate")
+                .arg("--enable-all")
+                .arg(&w)
+                .output()
+                .unwrap();
             if !o.status.success() {
-                failures.push(format!("{}: wasm-validate: {}", c.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+                failures.push(format!(
+                    "{}: wasm-validate: {}",
+                    c.name,
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                ));
                 continue;
             }
         }
-        // MXCSR: all exceptions masked, RC 0..3, FTZ/DAZ on for rc 3 and 1, PE set (guard on) or clear
-        for (label, mx, rc, guard) in [("rc0 PE", "1fa0", 0u32, true), ("rc1 PE", "3fa0", 1, true), ("rc2 PE", "5fa0", 2, true), ("rc3 PE ftz daz", "ffe0", 3, true), ("rc3 no PE", "ff80", 3, false), ("rc0 no PE", "1f80", 0, false)] {
+        // MXCSR: all exceptions masked, RC 0..3, FTZ/DAZ on for rc0 (FL Studio's 0x9fe0!), rc3 and rc1, PE set (guard on) or clear
+        for (label, mx, rc, guard) in [
+            ("rc0 PE", "1fa0", 0u32, true),
+            ("rc0 PE ftz daz", "9fe0", 0, true),
+            ("rc1 PE", "3fa0", 1, true),
+            ("rc2 PE", "5fa0", 2, true),
+            ("rc3 PE ftz daz", "ffe0", 3, true),
+            ("rc3 no PE", "ff80", 3, false),
+            ("rc0 no PE", "1f80", 0, false),
+        ] {
             let outp = dir.join("out.bin");
-            let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).arg(mx).output().unwrap();
+            let o = Command::new("node")
+                .arg(&js)
+                .arg(&w)
+                .arg(&inp)
+                .arg(&outp)
+                .arg(mx)
+                .output()
+                .unwrap();
             if !o.status.success() {
-                failures.push(format!("{} / {label}: node: {}", c.name, String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+                failures.push(format!(
+                    "{} / {label}: node: {}",
+                    c.name,
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                ));
                 continue;
             }
             let got = std::fs::read(&outp).unwrap();
@@ -302,9 +763,16 @@ fn rc_wiring_matches_the_host_cpu() {
                 let fast_expected = win && guard;
                 if (sl[k] == 0) != fast_expected {
                     sbad += 1;
-                    if first.is_empty() { first = format!("path: in {:02x?} expected {} got {}", b, if fast_expected { "compiled" } else { "C path" }, if sl[k] == 0 { "compiled" } else { "C path" }); }
+                    if first.is_empty() {
+                        first = format!(
+                            "path: in {:02x?} expected {} got {}",
+                            b,
+                            if fast_expected { "compiled" } else { "C path" },
+                            if sl[k] == 0 { "compiled" } else { "C path" }
+                        );
+                    }
                 }
-                if fast_expected && sl[k] == 0 {
+                if sl[k] == 0 {
                     fast_total += 1;
                     let a: __m128 = unsafe { std::mem::transmute::<[u8; 16], __m128>(b[..16].try_into().unwrap()) };
                     let bb: __m128 = unsafe { std::mem::transmute::<[u8; 16], __m128>(b[16..].try_into().unwrap()) };
@@ -320,17 +788,22 @@ fn rc_wiring_matches_the_host_cpu() {
                     let g: [u8; 16] = got[16 * k..16 * k + 16].try_into().unwrap();
                     if g != want {
                         bad += 1;
-                        if first.is_empty() { first = format!("value: in {:02x?} want {:02x?} got {:02x?}", b, want, g); }
+                        if first.is_empty() {
+                            first = format!("value: in {:02x?} want {:02x?} got {:02x?}", b, want, g);
+                        }
                     }
                 }
             }
             if bad + sbad > 0 {
-                failures.push(format!("{} / {label}: {bad} values and {sbad} paths differ; first: {first}", c.name));
+                failures.push(format!(
+                    "{} / {label}: {bad} values and {sbad} paths differ; first: {first}",
+                    c.name
+                ));
             }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    eprintln!("mx_rc_wire: {} instruction forms x 6 MXCSR states x {} inputs; {} compiled-path results compared with the host CPU", cases().len(), ins.len(), cmp_total);
+    eprintln!("mx_rc_wire: {} instruction forms x 7 MXCSR states x {} inputs; {} compiled-path results compared with the host CPU", cases().len(), ins.len(), cmp_total);
     let _ = fast_total;
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

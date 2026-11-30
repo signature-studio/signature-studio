@@ -97,7 +97,8 @@ const T3: [u8; 7] = [0x48, 0x89, 0xcb, 0x48, 0x89, 0xd8, 0xc3];
 const T4: [u8; 11] = [0x66, 0x48, 0x0f, 0x6e, 0xc1, 0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3];
 // F: push rbx; sub rsp,0x20; mov rbx,r9; mov rax,rcx; mov rcx,rdx; mov rdx,r8; call rax; add rax,rbx; add rsp,0x20; pop rbx; ret      F(target, a, b, c) = target(a, b) + c
 const F: [u8; 30] = [
-    0x53, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x89, 0xcb, 0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x4c, 0x89, 0xc2, 0xff, 0xd0, 0x48, 0x01, 0xd8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x90, 0x90,
+    0x53, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x89, 0xcb, 0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x4c, 0x89, 0xc2, 0xff, 0xd0,
+    0x48, 0x01, 0xd8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x90, 0x90,
 ];
 const F_RET: u64 = 19; // the offset of the instruction after `call rax`
 const ENTRY_RSP: u64 = 0x80000;
@@ -108,7 +109,7 @@ const [wasmF, casesF, outF, t3, t4] = process.argv.slice(2);
 const mem = new WebAssembly.Memory({ initial: 16, maximum: 32768, shared: true });
 const dv = new DataView(mem.buffer);
 const m = new WebAssembly.Module(fs.readFileSync(wasmF));
-const R = 0x2000, FL = 0x2100, X = 0x2200, PC = 0x3300, LIM = 0x3308, LAND = 0x3310, HOOK = 0x3318;
+const R = 0x2000, FL = 0x2100, X = 0x2200, PC = 0x2348, LIM = 0x2350, LAND = 0x2358, HOOK = 0x3318;
 let dispatches = 0, slices = 0, unknown = 0, inst;
 const imports = { c: { memory: mem, __tls_base: new WebAssembly.Global({ value: 'i32', mutable: true }, 0) } };
 for (const i of WebAssembly.Module.imports(m)) {
@@ -207,11 +208,28 @@ fn run_node(wasm: &[u8], f_va: u64, cases: &[Case], t3: u64, t4: u64, tag: &str)
     }
     std::fs::write(dir.join("cases.json"), format!("[{}]", items.join(","))).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.txt")).arg(format!("{t3:x}")).arg(format!("{t4:x}")).output().unwrap();
-    assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr).chars().take(800).collect::<String>());
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.txt"))
+        .arg(format!("{t3:x}"))
+        .arg(format!("{t4:x}"))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node: {}",
+        String::from_utf8_lossy(&o.stderr).chars().take(800).collect::<String>()
+    );
     let txt = std::fs::read_to_string(dir.join("out.txt")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let nums = |s: &str| -> Vec<u64> { s.split(',').filter(|v| !v.is_empty()).map(|v| v.parse().unwrap()).collect() };
+    let nums = |s: &str| -> Vec<u64> {
+        s.split(',')
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse().unwrap())
+            .collect()
+    };
     let mut v = Vec::new();
     for item in txt.split("\n--\n") {
         let mut m: HashMap<&str, &str> = HashMap::new();
@@ -236,20 +254,44 @@ fn run_node(wasm: &[u8], f_va: u64, cases: &[Case], t3: u64, t4: u64, tag: &str)
 
 fn build(dispatch: bool) -> (Vec<u8>, u64, [u64; 4], fe_wasmgen::Compiled) {
     let offs: [u32; 5] = [0, 0x100, 0x120, 0x140, 0x160];
-    let img = pe(&[(offs[0], &F), (offs[1], &T1), (offs[2], &T2), (offs[3], &T3), (offs[4], &T4)]);
+    let img = pe(&[
+        (offs[0], &F),
+        (offs[1], &T1),
+        (offs[2], &T2),
+        (offs[3], &T3),
+        (offs[4], &T4),
+    ]);
     let vas: Vec<u64> = offs.iter().map(|o| 0x401000 + *o as u64).collect();
-    let comp = compile(&img, &vas, &[], &conf(&[vas[0], vas[1], vas[2]], dispatch)).unwrap_or_else(|e| panic!("compile: {e}"));
+    let comp =
+        compile(&img, &vas, &[], &conf(&[vas[0], vas[1], vas[2]], dispatch)).unwrap_or_else(|e| panic!("compile: {e}"));
     (comp.wasm.clone(), vas[0], [vas[1], vas[2], vas[3], vas[4]], comp)
 }
 
 fn case(target: u64, a: u64, b: u64, c: u64) -> Case {
-    Case { target, a, b, c, landing: 0, hook: 0, count: 100, limit: 1_000_000, fnva: None }
+    Case {
+        target,
+        a,
+        b,
+        c,
+        landing: 0,
+        hook: 0,
+        count: 100,
+        limit: 1_000_000,
+        fnva: None,
+    }
 }
 
 /// everything the caller can observe, except what the two paths may leave differently in the volatile registers and in the scratch words of the C part
 fn observed(r: &Ret) -> (Vec<u64>, Vec<u64>, Vec<u8>, u64, u64, u64) {
     let keep = [0usize, 3, 4, 5, 6, 7, 12, 13, 14, 15];
-    (keep.iter().map(|&i| r.regs[i]).collect(), r.x[12..32].to_vec(), r.fl.clone(), r.count, r.slices, r.retslot)
+    (
+        keep.iter().map(|&i| r.regs[i]).collect(),
+        r.x[12..32].to_vec(),
+        r.fl.clone(),
+        r.count,
+        r.slices,
+        r.retslot,
+    )
 }
 
 #[test]
@@ -259,7 +301,14 @@ fn a_fitting_target_is_called_without_the_dispatch_and_everything_else_is_as_thr
         return;
     }
     let (wasm, f_va, [t1, t2, t3, t4], comp) = build(true);
-    let fit = |va: u64| comp.report.rows.iter().find(|r| r.va == va).map(|r| r.indirect.clone()).unwrap_or_default();
+    let fit = |va: u64| {
+        comp.report
+            .rows
+            .iter()
+            .find(|r| r.va == va)
+            .map(|r| r.indirect.clone())
+            .unwrap_or_default()
+    };
     assert!(fit(f_va).starts_with("nofit: xmm"), "F holds an indirect call: the callees it may reach read and write XMM registers, it is not a fitting target ({})", fit(f_va));
     assert_eq!(fit(t1), "fit");
     assert_eq!(fit(t2), "fit");
@@ -268,7 +317,13 @@ fn a_fitting_target_is_called_without_the_dispatch_and_everything_else_is_as_thr
     // T3 and T4 are not in the hybrid list here, so they are not lowered: they stay on the C path (the mock dispatch)
     let ret = f_va + F_RET;
     let mut cases: Vec<Case> = Vec::new();
-    for (t, a, b) in [(t1, 5u64, 0u64), (t1, 0x7fff_ffff, 0), (t1, 0x1_0000_0003, 0), (t2, 10, 20), (t2, u64::MAX, 2)] {
+    for (t, a, b) in [
+        (t1, 5u64, 0u64),
+        (t1, 0x7fff_ffff, 0),
+        (t1, 0x1_0000_0003, 0),
+        (t2, 10, 20),
+        (t2, u64::MAX, 2),
+    ] {
         cases.push(case(t, a, b, 1000));
     }
     let mut slow = cases.clone();
@@ -281,8 +336,14 @@ fn a_fitting_target_is_called_without_the_dispatch_and_everything_else_is_as_thr
     for k in 0..n {
         let (ty, sl) = (&out[k], &out[n + k]);
         let what = format!("case {k} (target {:#x})", cases[k].target);
-        assert_eq!(ty.dispatches, 0, "{what}: the typed call does not use the dispatch of the C path");
-        assert_eq!(sl.dispatches, 1, "{what}: with the landing set the call goes through the dispatch");
+        assert_eq!(
+            ty.dispatches, 0,
+            "{what}: the typed call does not use the dispatch of the C path"
+        );
+        assert_eq!(
+            sl.dispatches, 1,
+            "{what}: with the landing set the call goes through the dispatch"
+        );
         assert_eq!(observed(ty), observed(sl), "{what}: the typed and the dispatched call leave the same rax, callee-saved registers, R[4], X[6..15], flags, count, slices and return address");
         assert_eq!(ty.count, cases[k].count + 1, "{what}: the progress count");
         assert_eq!(ty.unknown + sl.unknown, 0, "{what}");
@@ -292,15 +353,38 @@ fn a_fitting_target_is_called_without_the_dispatch_and_everything_else_is_as_thr
     assert_eq!(out[0].regs[0], lea(5) + 1000);
     assert_eq!(out[1].regs[0], lea(0x7fff_ffff) + 1000);
     assert_eq!(out[2].regs[0], lea(0x1_0000_0003) + 1000);
-    assert_eq!(out[3].regs[0], 10 + 20 + 20 + 1000, "T2 adds rcx, rdx and r8 (F leaves r8 = b)");
-    assert_eq!(out[4].regs[0], u64::MAX.wrapping_add(2).wrapping_add(2).wrapping_add(1000));
-    assert_eq!(out[0].retslot, ret, "the return address of the call is on the guest stack");
+    assert_eq!(
+        out[3].regs[0],
+        10 + 20 + 20 + 1000,
+        "T2 adds rcx, rdx and r8 (F leaves r8 = b)"
+    );
+    assert_eq!(
+        out[4].regs[0],
+        u64::MAX.wrapping_add(2).wrapping_add(2).wrapping_add(1000)
+    );
+    assert_eq!(
+        out[0].retslot, ret,
+        "the return address of the call is on the guest stack"
+    );
     // the callee-saved registers and X[6..15] have the values they had; R[4] is the entry value
-    for (reg, v) in [(3usize, 0x1111_1111_1111_1111u64), (5, 0x2222_2222_2222_2222), (6, 0x3333_3333_3333_3333), (7, 0x4444_4444_4444_4444), (12, 0x5555_5555_5555_5555), (13, 0x6666_6666_6666_6666), (14, 0x7777_7777_7777_7777), (15, 0x8888_8888_8888_8888)] {
+    for (reg, v) in [
+        (3usize, 0x1111_1111_1111_1111u64),
+        (5, 0x2222_2222_2222_2222),
+        (6, 0x3333_3333_3333_3333),
+        (7, 0x4444_4444_4444_4444),
+        (12, 0x5555_5555_5555_5555),
+        (13, 0x6666_6666_6666_6666),
+        (14, 0x7777_7777_7777_7777),
+        (15, 0x8888_8888_8888_8888),
+    ] {
         assert_eq!(out[0].regs[reg], v, "callee-saved R[{reg}]");
     }
     assert_eq!(out[0].regs[4], ENTRY_RSP);
-    assert_eq!(out[0].fl, vec![0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47], "no flag byte is written");
+    assert_eq!(
+        out[0].fl,
+        vec![0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47],
+        "no flag byte is written"
+    );
 }
 
 #[test]
@@ -310,20 +394,44 @@ fn a_target_off_the_table_the_landing_the_hook_a_pseudo_va_and_the_slice_limit_b
         return;
     }
     let (wasm, f_va, [t1, _t2, t3, t4], _) = build(true);
-    let mut cs: Vec<Case> = Vec::new();
     // 0: T3 (C path: clobbers rbx in the mock; F's own rbx is a wasm local and comes back)    1: T4    2: pseudo-VA target    3: hook set    4: slice at the limit    5: just below the limit
-    cs.push(case(t3, 9, 0, 1000));
-    cs.push(case(t4, 9, 0, 1000));
-    cs.push(case(0x7ff9_0000_1000, 0, 0, 1000));
-    cs.push(Case { hook: 1, ..case(t1, 4, 0, 1000) });
-    cs.push(Case { count: 100, limit: 101, ..case(t1, 4, 0, 1000) });
-    cs.push(Case { count: 100, limit: 102, ..case(t1, 4, 0, 1000) });
-    // 6: the same as 4 with the landing set (the path of before)
-    cs.push(Case { count: 100, limit: 101, landing: 1, ..case(t1, 4, 0, 1000) });
-    // 7: a caller on the C path: it calls the wrapper `f_<T1>` (R[1] = 21), which neither counts nor looks anything up
-    cs.push(Case { fnva: Some(t1), ..case(21, 0, 0, 0) });
+    let cs: Vec<Case> = vec![
+        case(t3, 9, 0, 1000),
+        case(t4, 9, 0, 1000),
+        case(0x7ff9_0000_1000, 0, 0, 1000),
+        Case {
+            hook: 1,
+            ..case(t1, 4, 0, 1000)
+        },
+        Case {
+            count: 100,
+            limit: 101,
+            ..case(t1, 4, 0, 1000)
+        },
+        Case {
+            count: 100,
+            limit: 102,
+            ..case(t1, 4, 0, 1000)
+        },
+        // 6: the same as 4 with the landing set (the path of before)
+        Case {
+            count: 100,
+            limit: 101,
+            landing: 1,
+            ..case(t1, 4, 0, 1000)
+        },
+        // 7: a caller on the C path: it calls the wrapper `f_<T1>` (R[1] = 21), which neither counts nor looks anything up
+        Case {
+            fnva: Some(t1),
+            ..case(21, 0, 0, 0)
+        },
+    ];
     let out = run_node(&wasm, f_va, &cs, t3, t4, "slow");
-    assert_eq!((out[7].dispatches, out[7].count, out[7].regs[0]), (0, 100, 43), "the wrapper of a fitting function called from the C path: rax = 2 * 21 + 1, no dispatch, no count");
+    assert_eq!(
+        (out[7].dispatches, out[7].count, out[7].regs[0]),
+        (0, 100, 43),
+        "the wrapper of a fitting function called from the C path: rax = 2 * 21 + 1, no dispatch, no count"
+    );
     assert_eq!(out[0].dispatches, 1, "T3 is not in the table: the dispatch");
     assert_eq!(out[0].regs[0], 9 + 1000);
     assert_eq!(out[1].dispatches, 1, "T4 touches XMM0: not in the table");
@@ -332,11 +440,28 @@ fn a_target_off_the_table_the_landing_the_hook_a_pseudo_va_and_the_slice_limit_b
     assert_eq!(out[2].unknown, 1);
     assert_eq!(out[3].dispatches, 1, "the census hook is set: the dispatch");
     assert_eq!(out[3].regs[0], ((4u64 << 1) + 1) + 1000);
-    assert_eq!((out[4].dispatches, out[4].slices, out[4].count), (0, 1, 101), "the typed call counts once and takes the slice at the limit, without the dispatch");
-    assert_eq!((out[5].dispatches, out[5].slices, out[5].count), (0, 0, 101), "below the limit: no slice");
-    assert_eq!((out[6].dispatches, out[6].slices, out[6].count), (1, 1, 101), "through the dispatch: the same count and the same slice");
+    assert_eq!(
+        (out[4].dispatches, out[4].slices, out[4].count),
+        (0, 1, 101),
+        "the typed call counts once and takes the slice at the limit, without the dispatch"
+    );
+    assert_eq!(
+        (out[5].dispatches, out[5].slices, out[5].count),
+        (0, 0, 101),
+        "below the limit: no slice"
+    );
+    assert_eq!(
+        (out[6].dispatches, out[6].slices, out[6].count),
+        (1, 1, 101),
+        "through the dispatch: the same count and the same slice"
+    );
     for (k, v) in out.iter().enumerate() {
-        for (reg, x) in [(5usize, 0x2222_2222_2222_2222u64), (6, 0x3333_3333_3333_3333), (7, 0x4444_4444_4444_4444), (12, 0x5555_5555_5555_5555)] {
+        for (reg, x) in [
+            (5usize, 0x2222_2222_2222_2222u64),
+            (6, 0x3333_3333_3333_3333),
+            (7, 0x4444_4444_4444_4444),
+            (12, 0x5555_5555_5555_5555),
+        ] {
             assert_eq!(v.regs[reg], x, "case {k}: callee-saved R[{reg}]");
         }
         assert_eq!(v.regs[4], ENTRY_RSP, "case {k}: R[4]");
@@ -370,9 +495,17 @@ fn a_hundred_random_calls_of_the_fitting_targets_give_the_same_values_through_th
     let out = run_node(&wasm, f_va, &all, 0, 0, "rnd");
     for (k, c) in cases.iter().enumerate() {
         let (ty, sl) = (&out[k], &out[100 + k]);
-        let want = if c.target == t1 { ((c.a << 1).wrapping_add(1) & 0xffff_ffff).wrapping_add(c.c) } else { c.a.wrapping_add(c.b).wrapping_add(c.b).wrapping_add(c.c) };
+        let want = if c.target == t1 {
+            ((c.a << 1).wrapping_add(1) & 0xffff_ffff).wrapping_add(c.c)
+        } else {
+            c.a.wrapping_add(c.b).wrapping_add(c.b).wrapping_add(c.c)
+        };
         assert_eq!(ty.regs[0], want, "case {k}: rax");
-        assert_eq!(observed(ty), observed(sl), "case {k}: the typed and the dispatched call differ");
+        assert_eq!(
+            observed(ty),
+            observed(sl),
+            "case {k}: the typed and the dispatched call differ"
+        );
         assert_eq!((ty.dispatches, sl.dispatches), (0, 1), "case {k}");
     }
 }
@@ -385,8 +518,24 @@ fn without_the_dispatch_addresses_the_module_has_no_table_and_calls_the_dispatch
     assert_eq!(comp_off.report.indirect_adapters, 0);
     assert_eq!(comp_off.report.typed_slots, 0);
     // the diagnostic column is there in both
-    assert!(comp_off.report.rows.iter().find(|r| r.va == f_va).unwrap().indirect.starts_with("nofit: xmm"));
-    assert_eq!(comp_off.report.rows.iter().find(|r| r.va == f_va + 0x100).unwrap().indirect, "fit");
+    assert!(comp_off
+        .report
+        .rows
+        .iter()
+        .find(|r| r.va == f_va)
+        .unwrap()
+        .indirect
+        .starts_with("nofit: xmm"));
+    assert_eq!(
+        comp_off
+            .report
+            .rows
+            .iter()
+            .find(|r| r.va == f_va + 0x100)
+            .unwrap()
+            .indirect,
+        "fit"
+    );
     let _ = (wasm_on, wasm_off);
     // determinism: the same input gives the same bytes
     let (wasm_again, ..) = build(true);

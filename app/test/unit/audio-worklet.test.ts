@@ -2,33 +2,77 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { DATA_OFFSET, makeRingBuffer, readCounters, readWorkletTelemetry, W, ringBytes, STATE_OPEN, STATE_PLAYING } from '../../src/audio/ring-layout.ts';
+import {
+  DATA_OFFSET,
+  makeRingBuffer,
+  readCounters,
+  readWorkletTelemetry,
+  W,
+  ringBytes,
+  STATE_OPEN,
+  STATE_PLAYING,
+} from '../../src/audio/ring-layout.ts';
 import { UnderrunStats } from '../../src/audio/underrun.ts';
 
 // The real AudioWorkletProcessor source (src/audio/fle-out.worklet.js) is evaluated here with a minimal AudioWorkletGlobalScope, and process() is driven with a scripted ring. Nothing is re-implemented in the test:
 // what it checks is what the worklet counts.
-const SRC = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/audio/fle-out.worklet.js'), 'utf8');
-const CAP = 4096, RATE = 44100;
+const SRC = fs.readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/audio/fle-out.worklet.js'),
+  'utf8',
+);
+const CAP = 4096,
+  RATE = 44100;
 
-interface Proc { process(inputs: unknown[], outputs: Float32Array[][]): boolean; port: { posted: Record<string, number>[] } }
-function makeProc(): { proc: Proc; sab: SharedArrayBuffer; h: Int32Array; d: Float32Array; scope: { currentFrame: number; currentTime: number } } {
+interface Proc {
+  process(inputs: unknown[], outputs: Float32Array[][]): boolean;
+  port: { posted: Record<string, number>[] };
+}
+function makeProc(): {
+  proc: Proc;
+  sab: SharedArrayBuffer;
+  h: Int32Array;
+  d: Float32Array;
+  scope: { currentFrame: number; currentTime: number };
+} {
   const sab = makeRingBuffer(CAP, RATE);
   const scope = { currentFrame: 0, currentTime: 0 };
-  class Base { port = { posted: [] as Record<string, number>[], postMessage(m: Record<string, number>) { this.posted.push(m); } }; }
+  class Base {
+    port = {
+      posted: [] as Record<string, number>[],
+      postMessage(m: Record<string, number>) {
+        this.posted.push(m);
+      },
+    };
+  }
   let Registered: new (o: unknown) => Proc = undefined as never;
   // currentFrame / currentTime are globals of the worklet scope: provide them as getters on a function scope object through `with`-free code by wrapping the source
-  const wrapped = new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', 'scope', `
+  // oxlint-disable-next-line typescript/no-implied-eval -- AudioWorklet script loaded into synthetic global scope in unit test
+  const wrapped = new Function(
+    'AudioWorkletProcessor',
+    'registerProcessor',
+    'sampleRate',
+    'scope',
+    `
     Object.defineProperty(globalThis, 'currentFrame', { get: () => scope.currentFrame, configurable: true });
     Object.defineProperty(globalThis, 'currentTime', { get: () => scope.currentTime, configurable: true });
-    ${SRC}`);
-  wrapped(Base, (_name: string, c: new (o: unknown) => Proc) => { Registered = c; }, RATE, scope);
+    ${SRC}`,
+  );
+  wrapped(
+    Base,
+    (_name: string, c: new (o: unknown) => Proc) => {
+      Registered = c;
+    },
+    RATE,
+    scope,
+  );
   const proc = new Registered({ processorOptions: { sab, dataOffset: DATA_OFFSET, cap: CAP } });
   return { proc, sab, h: new Int32Array(sab, 0, 32), d: new Float32Array(sab, DATA_OFFSET, CAP * 2), scope };
 }
 
 /** one quantum of 128 frames; the clock advances like the audio thread's */
 function quantum(t: ReturnType<typeof makeProc>): { L: Float32Array; R: Float32Array } {
-  const L = new Float32Array(128), R = new Float32Array(128);
+  const L = new Float32Array(128),
+    R = new Float32Array(128);
   t.proc.process([], [[L, R]]);
   t.scope.currentFrame += 128;
   t.scope.currentTime = t.scope.currentFrame / RATE;
@@ -37,17 +81,34 @@ function quantum(t: ReturnType<typeof makeProc>): { L: Float32Array; R: Float32A
 /** the engine publishes `n` frames starting at the current WR, with value v (L) and -v (R) */
 function publish(t: ReturnType<typeof makeProc>, n: number, v: number): void {
   const wr = Atomics.load(t.h, W.WR) >>> 0;
-  for (let i = 0; i < n; i++) { const p = ((wr + i) & (CAP - 1)) * 2; t.d[p] = v; t.d[p + 1] = -v; }
+  for (let i = 0; i < n; i++) {
+    const p = ((wr + i) & (CAP - 1)) * 2;
+    t.d[p] = v;
+    t.d[p + 1] = -v;
+  }
   Atomics.store(t.h, W.WR, (wr + n) | 0);
 }
-const set = (t: ReturnType<typeof makeProc>, state: number): void => { Atomics.store(t.h, W.STATE, state); };
-const stats = (t: ReturnType<typeof makeProc>): UnderrunStats => new UnderrunStats(readCounters(t.h), { peak: 0, rms: 0 });
+const set = (t: ReturnType<typeof makeProc>, state: number): void => {
+  Atomics.store(t.h, W.STATE, state);
+};
+const stats = (t: ReturnType<typeof makeProc>): UnderrunStats =>
+  new UnderrunStats(readCounters(t.h), { peak: 0, rms: 0 });
 
 describe('the AudioWorklet counts what the output lacked (decision 0175)', () => {
-  it('ring layout: the size of the ring and the header words the engine\'s own JavaScript uses (RD 0, WR 1, STATE 2) are where decision 0139 put them', () => {
+  it("ring layout: the size of the ring and the header words the engine's own JavaScript uses (RD 0, WR 1, STATE 2) are where decision 0139 put them", () => {
     expect(ringBytes(CAP)).toBe(256 + CAP * 8);
     expect([W.RD, W.WR, W.STATE, W.RATE, W.CAP, W.MAGIC, W.VERSION]).toEqual([0, 1, 2, 3, 4, 5, 6]);
-    expect([W.Q_TOTAL, W.Q_PLAYING, W.UR_QUANTA, W.UR_FRAMES, W.FILL_MIN, W.FILL_MAX, W.PUBLISHES, W.PUBLISHED_FRAMES, W.SKIPPED_FRAMES]).toEqual([8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    expect([
+      W.Q_TOTAL,
+      W.Q_PLAYING,
+      W.UR_QUANTA,
+      W.UR_FRAMES,
+      W.FILL_MIN,
+      W.FILL_MAX,
+      W.PUBLISHES,
+      W.PUBLISHED_FRAMES,
+      W.SKIPPED_FRAMES,
+    ]).toEqual([8, 9, 10, 11, 12, 13, 14, 15, 16]);
     expect(() => makeRingBuffer(1000, RATE)).toThrow();
   });
 
@@ -93,13 +154,13 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect(c.urFrames).toBe(1);
     expect(o.L[126]).toBe(0.5);
     expect(o.L[127]).toBe(0);
-    expect(c.urSteady).toBe(1);   // warm after the first complete quantum
+    expect(c.urSteady).toBe(1); // warm after the first complete quantum
   });
 
   it('the output is a timeline: RD advances by 128 on an underrun too, and frames published late for a passed position are not played', () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
-    for (let i = 0; i < 5; i++) quantum(t);   // nothing published: 5 underruns, all warm-up
+    for (let i = 0; i < 5; i++) quantum(t); // nothing published: 5 underruns, all warm-up
     expect(readCounters(t.h).rd).toBe(640);
     const c = readCounters(t.h);
     expect(c.urQuanta).toBe(5);
@@ -114,9 +175,10 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
   it('warm-up: the underruns before the first complete quantum are counted apart; after it every underrun is a steady one', () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
-    quantum(t); quantum(t);                    // 2 startup underruns
+    quantum(t);
+    quantum(t); // 2 startup underruns
     publish(t, 256, 0.1);
-    quantum(t);                                // here WR = 256 and RD = 256: the engine published for frames the output has passed -> underrun too
+    quantum(t); // here WR = 256 and RD = 256: the engine published for frames the output has passed -> underrun too
     const c1 = readCounters(t.h);
     expect(c1.urStartup).toBe(3);
     // the engine catches up: it publishes ahead of the output timeline
@@ -131,21 +193,24 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     const t = makeProc();
     set(t, STATE_PLAYING);
     publish(t, 4000, 0.1);
-    for (let i = 0; i < 6; i++) quantum(t);   // 6 complete
+    for (let i = 0; i < 6; i++) quantum(t); // 6 complete
     // drain: no more frames; then a run of 3 underruns
     const rd = Atomics.load(t.h, W.RD) >>> 0;
     Atomics.store(t.h, W.WR, rd | 0);
     for (let i = 0; i < 3; i++) quantum(t);
     let c = readCounters(t.h);
-    expect([c.urQuanta, c.urRuns, c.urMaxRun, c.urCurRun, c.urSteady, c.urSteadyRuns, c.urSteadyMaxRun]).toEqual([3, 1, 3, 3, 3, 1, 3]);
-    expect(c.urFirstAfterWarm).toBe(7);        // the 7th quantum of the playing state
+    expect([c.urQuanta, c.urRuns, c.urMaxRun, c.urCurRun, c.urSteady, c.urSteadyRuns, c.urSteadyMaxRun]).toEqual([
+      3, 1, 3, 3, 3, 1, 3,
+    ]);
+    expect(c.urFirstAfterWarm).toBe(7); // the 7th quantum of the playing state
     publish(t, 4000, 0.1);
     for (let i = 0; i < 4; i++) quantum(t);
     c = readCounters(t.h);
     expect(c.urCurRun).toBe(0);
     // a second, shorter run
     Atomics.store(t.h, W.WR, (Atomics.load(t.h, W.RD) >>> 0) | 0);
-    quantum(t); quantum(t);
+    quantum(t);
+    quantum(t);
     publish(t, 4000, 0.1);
     quantum(t);
     c = readCounters(t.h);
@@ -168,7 +233,7 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     const telem = readWorkletTelemetry(t.sab, false);
     expect(telem.peak).toBe(0.5);
     expect(telem.samplesN).toBe(256);
-    expect(telem.sumSq).toBeCloseTo(2 * 0.25 * 128, 6);   // L = 0.5 and R = -0.5 over 128 frames
+    expect(telem.sumSq).toBeCloseTo(2 * 0.25 * 128, 6); // L = 0.5 and R = -0.5 over 128 frames
     expect(Atomics.load(t.h, W.RD_OWNER)).toBe(1);
   });
 
@@ -176,7 +241,7 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     const t = makeProc();
     set(t, STATE_PLAYING);
     for (let i = 0; i < 3; i++) quantum(t);
-    expect(readCounters(t.h).fillMin).toBe(-256);   // the signed fill at the three quanta: 0, -128, -256
+    expect(readCounters(t.h).fillMin).toBe(-256); // the signed fill at the three quanta: 0, -128, -256
     expect(readCounters(t.h).fillMax).toBe(0);
   });
 
@@ -184,13 +249,13 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     const t = makeProc();
     set(t, STATE_PLAYING);
     publish(t, 1000, 0.1);
-    quantum(t);                       // fill 1000
+    quantum(t); // fill 1000
     expect(readWorkletTelemetry(t.sab, true).fmin).toBe(1000);
     publish(t, 400, 0.1);
-    quantum(t);                       // fill 1272
-    quantum(t);                       // fill 1144
+    quantum(t); // fill 1272
+    quantum(t); // fill 1144
     expect(readWorkletTelemetry(t.sab, true).fmin).toBe(1144);
-    quantum(t);                       // fill 1016
+    quantum(t); // fill 1016
     expect(readWorkletTelemetry(t.sab, true).fmin).toBe(1016);
     expect(t.proc.port.posted.length).toBe(0);
   });
@@ -198,16 +263,20 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
   it('capture: on request the worklet copies N frames from the first non-zero sample on, once, and says whether every frame of them was there', () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
-    const port = t.proc.port as unknown as { onmessage: (ev: { data: unknown }) => void; posted: Record<string, unknown>[] };
+    const port = t.proc.port as unknown as {
+      onmessage: (ev: { data: unknown }) => void;
+      posted: Record<string, unknown>[];
+    };
     port.onmessage({ data: { cmd: 'capture', frames: 200 } });
-    publish(t, 128, 0);               // silence first
+    publish(t, 128, 0); // silence first
     quantum(t);
     publish(t, 64, 0);
-    publish(t, 64, 0.5);              // the first 64 frames of this quantum are silent, then 0.5
+    publish(t, 64, 0.5); // the first 64 frames of this quantum are silent, then 0.5
     quantum(t);
-    expect(port.posted.some((m) => m.capture)).toBe(false);   // 64 of 200 frames so far
+    expect(port.posted.some((m) => m.capture)).toBe(false); // 64 of 200 frames so far
     publish(t, 256, 0.25);
-    quantum(t); quantum(t);
+    quantum(t);
+    quantum(t);
     const cap = port.posted.filter((m) => m.capture);
     expect(cap.length).toBe(1);
     const buf = cap[0]!.capture as Float32Array;
@@ -220,44 +289,52 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect(cap[0]!.validFrames).toBe(200);
     expect(cap[0]!.firstFrame).toBe(128 + 64);
     for (let i = 0; i < 4; i++) quantum(t);
-    expect(port.posted.filter((m) => m.capture).length).toBe(1);   // once
+    expect(port.posted.filter((m) => m.capture).length).toBe(1); // once
   });
 
   it('capture: a missing frame inside the stretch makes it invalid', () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
-    const port = t.proc.port as unknown as { onmessage: (ev: { data: unknown }) => void; posted: Record<string, unknown>[] };
+    const port = t.proc.port as unknown as {
+      onmessage: (ev: { data: unknown }) => void;
+      posted: Record<string, unknown>[];
+    };
     port.onmessage({ data: { cmd: 'capture', frames: 300 } });
     publish(t, 128, 0.5);
     quantum(t);
-    quantum(t);                        // nothing published: an underrun inside the stretch
+    quantum(t); // nothing published: an underrun inside the stretch
     publish(t, 1000, 0.5);
-    quantum(t); quantum(t);
+    quantum(t);
+    quantum(t);
     const cap = port.posted.filter((m) => m.capture);
     expect(cap.length).toBe(1);
     expect(cap[0]!.valid).toBe(false);
-    expect(cap[0]!.validFrames).toBe(128);   // the first quantum was complete; the frames after the missing ones are not aligned
+    expect(cap[0]!.validFrames).toBe(128); // the first quantum was complete; the frames after the missing ones are not aligned
   });
 
-  it('capture with timeline (decision 0211): the frames the engine had not delivered are copied as silence, so the copy keeps the output\'s time axis; it is still marked invalid', () => {
+  it("capture with timeline (decision 0211): the frames the engine had not delivered are copied as silence, so the copy keeps the output's time axis; it is still marked invalid", () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
-    const port = t.proc.port as unknown as { onmessage: (ev: { data: unknown }) => void; posted: Record<string, unknown>[] };
+    const port = t.proc.port as unknown as {
+      onmessage: (ev: { data: unknown }) => void;
+      posted: Record<string, unknown>[];
+    };
     port.onmessage({ data: { cmd: 'capture', frames: 512, timeline: true } });
     publish(t, 128, 0.5);
-    quantum(t);                        // frames 0..127: sound
-    quantum(t);                        // frames 128..255: missing (silence on the time axis)
-    publish(t, 384, 0.25);             // the engine is late: positions 128..511, of which 128..255 have been played already
-    quantum(t); quantum(t);            // frames 256..511: sound again
+    quantum(t); // frames 0..127: sound
+    quantum(t); // frames 128..255: missing (silence on the time axis)
+    publish(t, 384, 0.25); // the engine is late: positions 128..511, of which 128..255 have been played already
+    quantum(t);
+    quantum(t); // frames 256..511: sound again
     const cap = port.posted.filter((m) => m.capture);
     expect(cap.length).toBe(1);
     const buf = cap[0]!.capture as Float32Array;
     expect(buf.length).toBe(1024);
     expect(buf[0]).toBe(0.5);
     expect(buf[2 * 127]).toBe(0.5);
-    expect(buf[2 * 128]).toBe(0);      // the gap
+    expect(buf[2 * 128]).toBe(0); // the gap
     expect(buf[2 * 255]).toBe(0);
-    expect(buf[2 * 256]).toBe(0.25);   // aligned with the time axis, not shifted into the gap
+    expect(buf[2 * 256]).toBe(0.25); // aligned with the time axis, not shifted into the gap
     expect(buf[2 * 511]).toBe(0.25);
     expect(cap[0]!.valid).toBe(false);
     expect(cap[0]!.validFrames).toBe(128);

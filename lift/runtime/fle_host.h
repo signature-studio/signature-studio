@@ -25,7 +25,7 @@
 #define FLE_HOST_WASM_TID 1L
 static inline long fle_host_tid(void)
 {
-    return FLE_HOST_WASM_TID;
+    return fle_is_os_worker ? (long)(1000u + fle_cur_tid) : FLE_HOST_WASM_TID;
 }
 #else
 #include <sys/syscall.h>

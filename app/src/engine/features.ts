@@ -5,8 +5,16 @@
 //  - Worker + OffscreenCanvas: the engine runs in a module Worker and shows the desktop on an OffscreenCanvas there (decisions 0223 and desk2: the only display method of the real engine; the page draws nothing).
 // The function takes the global object as a parameter so that the unit tests can describe a browser that lacks one of them.
 
-export interface Feature { name: string; ok: boolean; detail: string }
-export interface FeatureReport { ok: boolean; features: Feature[]; missing: Feature[] }
+export interface Feature {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+export interface FeatureReport {
+  ok: boolean;
+  features: Feature[];
+  missing: Feature[];
+}
 
 export interface FeatureEnv {
   WebAssembly?: Partial<Record<'Suspending' | 'promising' | 'compileStreaming' | 'validate' | 'Tag', unknown>>;
@@ -15,25 +23,57 @@ export interface FeatureEnv {
 }
 
 // (module (func try catch_all end)) in the legacy exception encoding: magic, version, type section (func () -> ()), function section, code section with `try (0x06) 0x40 catch_all (0x19) end end`
-const LEGACY_EH_PROBE = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 8, 1, 6, 0, 0x06, 0x40, 0x19, 0x0b, 0x0b]);
+const LEGACY_EH_PROBE = new Uint8Array([
+  0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 8, 1, 6, 0, 0x06, 0x40, 0x19, 0x0b, 0x0b,
+]);
 
-function has(v: unknown): boolean { return typeof v === 'function'; }
+function has(v: unknown): boolean {
+  return typeof v === 'function';
+}
 
 export function detectFeatures(env: FeatureEnv = globalThis as unknown as FeatureEnv): FeatureReport {
   const wa = env.WebAssembly;
   const jspi = !!wa && has(wa.Suspending) && has(wa.promising);
-  const missingJspi = [!wa || !has(wa.Suspending) ? 'WebAssembly.Suspending' : '', !wa || !has(wa.promising) ? 'WebAssembly.promising' : ''].filter(Boolean).join(' and ');
+  const missingJspi = [
+    !wa || !has(wa.Suspending) ? 'WebAssembly.Suspending' : '',
+    !wa || !has(wa.promising) ? 'WebAssembly.promising' : '',
+  ]
+    .filter(Boolean)
+    .join(' and ');
   let eh = false;
   let ehDetail = 'WebAssembly.validate is not available';
   if (wa && has(wa.validate)) {
-    try { eh = (wa.validate as (b: Uint8Array) => boolean)(LEGACY_EH_PROBE); ehDetail = eh ? 'a module with try/catch_all validates' : 'a module with try/catch_all (legacy exception handling) does not validate'; } catch (e) { ehDetail = `validate threw: ${String(e)}`; }
+    try {
+      eh = (wa.validate as (b: Uint8Array) => boolean)(LEGACY_EH_PROBE);
+      ehDetail = eh
+        ? 'a module with try/catch_all validates'
+        : 'a module with try/catch_all (legacy exception handling) does not validate';
+    } catch (e) {
+      ehDetail = `validate threw: ${String(e)}`;
+    }
   }
   const features: Feature[] = [
-    { name: 'JSPI (WebAssembly JavaScript Promise Integration)', ok: jspi, detail: jspi ? 'WebAssembly.Suspending and WebAssembly.promising exist' : `${missingJspi} ${missingJspi.includes(' and ') ? 'are' : 'is'} missing; the engine switches its guest threads and waits on stack switching and cannot run without it` },
-    { name: 'WebAssembly.compileStreaming', ok: !!wa && has(wa.compileStreaming), detail: wa && has(wa.compileStreaming) ? 'present' : 'missing; the engine wasm is compiled while it downloads' },
+    {
+      name: 'JSPI (WebAssembly JavaScript Promise Integration)',
+      ok: jspi,
+      detail: jspi
+        ? 'WebAssembly.Suspending and WebAssembly.promising exist'
+        : `${missingJspi} ${missingJspi.includes(' and ') ? 'are' : 'is'} missing; the engine switches its guest threads and waits on stack switching and cannot run without it`,
+    },
+    {
+      name: 'WebAssembly.compileStreaming',
+      ok: !!wa && has(wa.compileStreaming),
+      detail: wa && has(wa.compileStreaming) ? 'present' : 'missing; the engine wasm is compiled while it downloads',
+    },
     { name: 'WebAssembly exception handling (legacy encoding)', ok: eh, detail: ehDetail },
     { name: 'module Worker', ok: has(env.Worker), detail: has(env.Worker) ? 'present' : 'Worker is missing' },
-    { name: 'OffscreenCanvas', ok: has(env.OffscreenCanvas), detail: has(env.OffscreenCanvas) ? 'present' : 'missing; the engine is shown on an OffscreenCanvas in its Worker and there is no other way to show it' },
+    {
+      name: 'OffscreenCanvas',
+      ok: has(env.OffscreenCanvas),
+      detail: has(env.OffscreenCanvas)
+        ? 'present'
+        : 'missing; the engine is shown on an OffscreenCanvas in its Worker and there is no other way to show it',
+    },
   ];
   const missing = features.filter((f) => !f.ok);
   return { ok: missing.length === 0, features, missing };

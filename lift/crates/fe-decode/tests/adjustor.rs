@@ -56,11 +56,23 @@ fn everything_else_is_not_a_thunk() {
         assert_eq!(decode_thunk(&text(b), 0x1000), Err(Reject::NotAThunk), "{what}");
     }
     // four adjusting instructions: more than the three allowed
-    let b = [0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0xe9, 0, 0, 0, 0];
-    assert_eq!(decode_thunk(&text(&b), 0x1000), Err(Reject::NotAThunk), "four adjusting instructions");
+    let b = [
+        0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0xe9, 0, 0, 0, 0,
+    ];
+    assert_eq!(
+        decode_thunk(&text(&b), 0x1000),
+        Err(Reject::NotAThunk),
+        "four adjusting instructions"
+    );
     // a thunk that runs past the 16-byte window is cut off, so it is not a thunk
-    let b = [0x48, 0x81, 0xc1, 1, 0, 0, 0, 0x48, 0x81, 0xc1, 1, 0, 0, 0, 0x48, 0x81, 0xc1, 1, 0, 0, 0, 0xe9, 0, 0, 0, 0];
-    assert_eq!(decode_thunk(&text(&b), 0x1000), Err(Reject::NotAThunk), "longer than 16 bytes");
+    let b = [
+        0x48, 0x81, 0xc1, 1, 0, 0, 0, 0x48, 0x81, 0xc1, 1, 0, 0, 0, 0x48, 0x81, 0xc1, 1, 0, 0, 0, 0xe9, 0, 0, 0, 0,
+    ];
+    assert_eq!(
+        decode_thunk(&text(&b), 0x1000),
+        Err(Reject::NotAThunk),
+        "longer than 16 bytes"
+    );
     assert_eq!(decode_thunk(&text(&[0x90]), 0x2000), Err(Reject::NotInText));
 }
 
@@ -96,7 +108,11 @@ fn the_three_thunks_of_the_stop_point_are_adjustor_seeds() {
     for (va, target) in [(0x403579u64, 0x41c180u64), (0x403582, 0x41c1a0), (0x40358b, 0x41c1b0)] {
         assert!(seeds.contains(&va), "{va:#x}");
         let a = classify(&pe, va).unwrap();
-        assert_eq!((a.target, a.pre, a.len, a.shape.as_str()), (target, 1, 9, "add+jmp"), "{va:#x}");
+        assert_eq!(
+            (a.target, a.pre, a.len, a.shape.as_str()),
+            (target, 1, 9, "add+jmp"),
+            "{va:#x}"
+        );
     }
     // not in .pdata: not a start, not inside a range (so no pdata seed names them)
     let p = pdata_seeds(&pe).unwrap();
@@ -124,7 +140,12 @@ fn adjustor_seed_set_is_602_ascending_add_thunks_to_pdata_starts() {
     assert!(all.windows(2).all(|w| w[0].va < w[1].va));
     let p = pdata_seeds(&pe).unwrap();
     for a in &all {
-        assert!(p.binary_search(&a.target).is_ok(), "{:#x} -> {:#x} is not a pdata start", a.va, a.target);
+        assert!(
+            p.binary_search(&a.target).is_ok(),
+            "{:#x} -> {:#x} is not a pdata start",
+            a.va,
+            a.target
+        );
         assert!(p.binary_search(&a.va).is_err(), "{:#x} is a pdata start", a.va);
         assert_eq!((a.pre, a.shape.as_str()), (1, "add+jmp"), "{:#x}", a.va);
         assert!(a.len == 9 || a.len == 12, "{:#x} len {}", a.va, a.len);
@@ -150,7 +171,12 @@ fn closure_with_adjustors_has_no_bad_decode_and_grows_by_the_thunks_only() {
     let seeds = adjustor_seeds(&pe).unwrap();
     assert_eq!(adj.closure.seeds_code.len() - base.closure.seeds_code.len(), THUNKS);
     assert_eq!(adj.closure.functions - base.closure.functions, THUNKS);
-    let new_fns: Vec<u64> = adj.functions.keys().copied().filter(|v| !base.functions.contains_key(v)).collect();
+    let new_fns: Vec<u64> = adj
+        .functions
+        .keys()
+        .copied()
+        .filter(|v| !base.functions.contains_key(v))
+        .collect();
     assert_eq!(new_fns, seeds, "the new functions are the thunks and nothing else");
     // two instructions each (add, jmp), and every old instruction is kept
     assert_eq!(adj.closure.instructions - base.closure.instructions, 2 * THUNKS);

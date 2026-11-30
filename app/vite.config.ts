@@ -13,8 +13,14 @@ const perfLog = perfLogPath(process.env);
 function flAssets(): Plugin {
   return {
     name: 'fl-assets',
-    configureServer(server) { server.middlewares.use(perfMiddleware(perfLog)); server.middlewares.use(assetsMiddleware(assetsDir)); },
-    configurePreviewServer(server) { server.middlewares.use(perfMiddleware(perfLog)); server.middlewares.use(assetsMiddleware(assetsDir)); },
+    configureServer(server) {
+      server.middlewares.use(perfMiddleware(perfLog));
+      server.middlewares.use(assetsMiddleware(assetsDir));
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(perfMiddleware(perfLog));
+      server.middlewares.use(assetsMiddleware(assetsDir));
+    },
   };
 }
 
@@ -26,7 +32,13 @@ const allowedHosts = ['.ts.net'];
 export default defineConfig({
   plugins: [flAssets()],
   worker: { format: 'es' },
-  build: { target: 'es2023', assetsDir: 'static', sourcemap: false, assetsInlineLimit: 0, modulePreload: { polyfill: false } },
+  build: {
+    target: 'es2023',
+    assetsDir: 'static',
+    sourcemap: false,
+    assetsInlineLimit: 0,
+    modulePreload: { polyfill: false },
+  },
   server: { host: '127.0.0.1', port: 5173, strictPort: false, headers, allowedHosts, fs: { strict: true } },
   // the preview server serves the production build, so it also carries the Content-Security-Policy of the Worker
   preview: { host: '127.0.0.1', port: 4173, headers: { ...headers, 'Content-Security-Policy': CSP }, allowedHosts },

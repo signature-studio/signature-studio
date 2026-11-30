@@ -8,10 +8,18 @@ import { assetSuite, rawGet, rawGetPath, type Raw } from '../helpers/asset-suite
 import { MANIFEST_REAL, MANIFEST_UNKNOWN_KIND, NOT_DEPLOYED_WORDS, REFUSAL_WORDS } from '../helpers/fixtures.ts';
 import { deleteObject, getPerfObject, listLocalKeys, putObject } from '../helpers/wrangler.mjs';
 
-const need = (n: string): string => { const v = process.env[n]; if (!v) throw new Error(`${n} is not set: run these tests with "npm run test:worker"`); return v; };
-const DEV = need('WORKER_DEV_URL'), ACCESS = need('WORKER_ACCESS_URL'), CLOSED = need('WORKER_CLOSED_URL');
-const GUARD = need('WORKER_GUARD_URL'), GUARD_WORK = need('WORKER_GUARD_WORK');
-const DEV_WORK = need('WORKER_DEV_WORK'), NOPERF = need('WORKER_NOPERF_URL');
+const need = (n: string): string => {
+  const v = process.env[n];
+  if (!v) throw new Error(`${n} is not set: run these tests with "npm run test:worker"`);
+  return v;
+};
+const DEV = need('WORKER_DEV_URL'),
+  ACCESS = need('WORKER_ACCESS_URL'),
+  CLOSED = need('WORKER_CLOSED_URL');
+const GUARD = need('WORKER_GUARD_URL'),
+  GUARD_WORK = need('WORKER_GUARD_WORK');
+const DEV_WORK = need('WORKER_DEV_WORK'),
+  NOPERF = need('WORKER_NOPERF_URL');
 const tokens = JSON.parse(fs.readFileSync(need('WORKER_TOKENS'), 'utf8')) as Record<string, string>;
 
 assetSuite('Worker + local R2 (behind the test Access proxy)', () => DEV, { brVariantIsSibling: false });
@@ -46,7 +54,8 @@ describe('Worker (behind the test Access proxy): the app and its headers', () =>
 });
 
 describe('Worker with Access validation on', () => {
-  const get = (path: string, token?: string) => rawGet(`${ACCESS}${path}`, token ? { 'cf-access-jwt-assertion': token } : {});
+  const get = (path: string, token?: string) =>
+    rawGet(`${ACCESS}${path}`, token ? { 'cf-access-jwt-assertion': token } : {});
   it('a valid token reaches the app and the R2 objects', async () => {
     expect((await get('/', tokens.valid)).status).toBe(200);
     const r = await get('/assets/blob.bin', tokens.valid);
@@ -56,12 +65,15 @@ describe('Worker with Access validation on', () => {
     expect((await get('/')).status).toBe(403);
     expect((await get('/assets/blob.bin')).status).toBe(403);
   });
-  it.each(['wrongAud', 'wrongIss', 'expired', 'forged', 'noneAlg'])('a %s token: 403, and the body does not leak object data', async (name) => {
-    const r = await get('/assets/blob.bin', tokens[name]);
-    expect(r.status).toBe(403);
-    expect(r.body.length).toBeLessThan(400);
-    expect(r.headers['cross-origin-opener-policy']).toBe('same-origin');
-  });
+  it.each(['wrongAud', 'wrongIss', 'expired', 'forged', 'noneAlg'])(
+    'a %s token: 403, and the body does not leak object data',
+    async (name) => {
+      const r = await get('/assets/blob.bin', tokens[name]);
+      expect(r.status).toBe(403);
+      expect(r.body.length).toBeLessThan(400);
+      expect(r.headers['cross-origin-opener-policy']).toBe('same-origin');
+    },
+  );
   it('403 says why (aud) so the operator can fix the configuration', async () => {
     expect((await get('/', tokens.wrongAud)).body.toString()).toContain('aud');
   });
@@ -70,7 +82,10 @@ describe('Worker with Access validation on', () => {
     expect((await get('/', 'a.b.c')).status).toBe(403);
   });
   it('the R2 suite also passes behind Access with a valid token (Range and ETag are unaffected)', async () => {
-    const r = await rawGet(`${ACCESS}/assets/blob.bin`, { 'cf-access-jwt-assertion': tokens.valid ?? '', range: 'bytes=10-19' });
+    const r = await rawGet(`${ACCESS}/assets/blob.bin`, {
+      'cf-access-jwt-assertion': tokens.valid ?? '',
+      range: 'bytes=10-19',
+    });
     expect(r.status).toBe(206);
     expect(r.headers['content-range']).toMatch(/^bytes 10-19\//);
   });
@@ -86,23 +101,28 @@ describe('Worker as shipped (no team domain / AUD): fails closed', () => {
   });
 });
 
-
 // ---- decision 0152: the default manifest (R2 key manifest.json) is for the real engine's bundle only ----
 describe('Worker + local R2: the default manifest is for the real engine only (decision 0152)', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'web1-wguard-'));
-  afterAll(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+  afterAll(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
   const text = (r: Raw): string => r.body.toString('utf8');
-  const words = (r: Raw, ws: string[]): void => { for (const w of ws) expect(text(r), w).toContain(w); };
+  const words = (r: Raw, ws: string[]): void => {
+    for (const w of ws) expect(text(r), w).toContain(w);
+  };
   let n = 0;
   const put = async (key: string, body: string | Buffer, opts: { contentEncoding?: string } = {}): Promise<void> => {
     const f = path.join(tmp, `o${n++}`);
     fs.writeFileSync(f, body);
     await putObject(GUARD_WORK, key, f, { contentType: 'application/json', ...opts });
   };
-  const clear = async (...keys: string[]): Promise<void> => { for (const k of keys) await deleteObject(GUARD_WORK, k).catch(() => undefined); };
+  const clear = async (...keys: string[]): Promise<void> => {
+    for (const k of keys) await deleteObject(GUARD_WORK, k).catch(() => undefined);
+  };
   const get = (p: string, h: Record<string, string> = {}, m = 'GET'): Promise<Raw> => rawGetPath(GUARD, p, h, m);
 
-  it('(b) the real engine\'s manifest: 200 with the stored bytes (the dev instance, whose R2 holds one), also with a query string; HEAD, Range and If-None-Match work', async () => {
+  it("(b) the real engine's manifest: 200 with the stored bytes (the dev instance, whose R2 holds one), also with a query string; HEAD, Range and If-None-Match work", async () => {
     const r = await rawGet(`${DEV}/assets/manifest.json`);
     expect(r.status).toBe(200);
     expect(text(r)).toBe(MANIFEST_REAL);
@@ -115,7 +135,7 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
     expect((await rawGet(`${DEV}/assets/manifest.json`, { range: 'bytes=99999-' })).status).toBe(416);
   });
 
-  it('(c) nothing stored: 404 whose body says that the real engine\'s bundle is not in place (GET, HEAD, with a query)', async () => {
+  it("(c) nothing stored: 404 whose body says that the real engine's bundle is not in place (GET, HEAD, with a query)", async () => {
     for (const p of ['/assets/manifest.json', '/assets/manifest.json?x=1']) {
       const r = await get(p);
       expect(r.status, p).toBe(404);
@@ -127,7 +147,7 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
     expect(text(await get('/assets/x/manifest.json'))).toBe('not found: /assets/x/manifest.json');
   });
 
-  it('(a) a stand-in at the default key: 409 with the PM\'s words, for GET, HEAD, Range, If-None-Match and a query; none of its content', async () => {
+  it("(a) a stand-in at the default key: 409 with the PM's words, for GET, HEAD, Range, If-None-Match and a query; none of its content", async () => {
     await put('manifest.json', MANIFEST_UNKNOWN_KIND);
     const r = await get('/assets/manifest.json');
     expect(r.status).toBe(409);
@@ -138,17 +158,35 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
     expect(text(r)).not.toContain('"schema"');
     expect(r.headers.etag).toBeUndefined();
     expect((await get('/assets/manifest.json', {}, 'HEAD')).status).toBe(409);
-    for (const h of [{ range: 'bytes=0-9' }, { 'if-none-match': '*' }, { 'if-range': '"x"', range: 'bytes=0-1' }, { 'accept-encoding': 'br, gzip' }] as Record<string, string>[]) {
+    for (const h of [
+      { range: 'bytes=0-9' },
+      { 'if-none-match': '*' },
+      { 'if-range': '"x"', range: 'bytes=0-1' },
+      { 'accept-encoding': 'br, gzip' },
+    ] as Record<string, string>[]) {
       const x = await get('/assets/manifest.json', h);
       expect(x.status, JSON.stringify(h)).toBe(409);
       expect(text(x)).not.toContain('"schema"');
     }
-    for (const q of ['?x=1', '?bundle=/assets/manifest.json', '?']) expect((await get(`/assets/manifest.json${q}`)).status, q).toBe(409);
+    for (const q of ['?x=1', '?bundle=/assets/manifest.json', '?'])
+      expect((await get(`/assets/manifest.json${q}`)).status, q).toBe(409);
   });
 
   it('(f) the ways around it do not work: //, ./, %2e, %2e%2e, percent-encoded letters, a path from another prefix: never 200 and never the stand-in', async () => {
-    for (const p of ['/assets//manifest.json', '/assets///manifest.json', '/assets/./manifest.json', '/assets/%2e/manifest.json', '/assets/%2E/manifest.json', '/assets/x/../manifest.json', '/assets/x/%2e%2e/manifest.json',
-      '/assets/%6danifest.json', '/assets/manifest%2ejson', '/assets/%6d%61%6e%69%66%65%73%74%2e%6a%73%6f%6e', '/assets/../assets/manifest.json', '/assets/a/b/../../manifest.json']) {
+    for (const p of [
+      '/assets//manifest.json',
+      '/assets///manifest.json',
+      '/assets/./manifest.json',
+      '/assets/%2e/manifest.json',
+      '/assets/%2E/manifest.json',
+      '/assets/x/../manifest.json',
+      '/assets/x/%2e%2e/manifest.json',
+      '/assets/%6danifest.json',
+      '/assets/manifest%2ejson',
+      '/assets/%6d%61%6e%69%66%65%73%74%2e%6a%73%6f%6e',
+      '/assets/../assets/manifest.json',
+      '/assets/a/b/../../manifest.json',
+    ]) {
       const r = await get(p);
       expect(r.status, p).not.toBe(200);
       expect([409, 400, 404], p).toContain(r.status);
@@ -176,7 +214,11 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
       await put('manifest.json', body);
       const r = await get('/assets/manifest.json');
       expect(r.status, JSON.stringify(body)).toBe(500);
-      words(r, ['/assets/manifest.json が壊れています', 'JSON として読めません', 'docs/policies/progress-integrity.md']);
+      words(r, [
+        '/assets/manifest.json が壊れています',
+        'JSON として読めません',
+        'docs/policies/progress-integrity.md',
+      ]);
       expect(text(r), 'the content of the file is not echoed').not.toContain('ZZQ');
     }
   });
@@ -201,7 +243,9 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
     const ok = await get('/assets/manifest.json');
     expect(ok.status).toBe(200);
     // the local workerd may hand the client the decoded body when it did not ask for gzip; either way the bytes are the real manifest
-    expect((ok.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(ok.body) : ok.body).toString()).toBe(MANIFEST_REAL);
+    expect((ok.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(ok.body) : ok.body).toString()).toBe(
+      MANIFEST_REAL,
+    );
     await put('manifest.json', Buffer.from('not gzip at all'), { contentEncoding: 'gzip' });
     const bad = await get('/assets/manifest.json');
     expect(bad.status).toBe(500);
@@ -236,22 +280,42 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
   });
 });
 
-
 // ---- decision 0152 / 0224: POST /__perf on the Worker: checked like the dev server checks it; a beacon that passes is stored as ONE object of the local R2 (PERF_BUCKET), under perf/<UTC date>/<sid>-<seq>.json ----
-const post = (base: string, body: string | Buffer, headers: Record<string, string> = {}, method = 'POST', path = '/__perf'): Promise<Raw> => new Promise((resolve, reject) => {
-  const u = new URL(base);
-  const req = http.request({ host: u.hostname, port: u.port, path, method, agent: false, headers: { 'content-type': 'application/json', ...headers } }, (res) => {
-    const ch: Buffer[] = [];
-    res.on('data', (c: Buffer) => ch.push(c));
-    res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(ch) }));
+const post = (
+  base: string,
+  body: string | Buffer,
+  headers: Record<string, string> = {},
+  method = 'POST',
+  path = '/__perf',
+): Promise<Raw> =>
+  new Promise((resolve, reject) => {
+    const u = new URL(base);
+    const req = http.request(
+      {
+        host: u.hostname,
+        port: u.port,
+        path,
+        method,
+        agent: false,
+        headers: { 'content-type': 'application/json', ...headers },
+      },
+      (res) => {
+        const ch: Buffer[] = [];
+        res.on('data', (c: Buffer) => ch.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(ch) }));
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
   });
-  req.on('error', reject);
-  req.end(body);
-});
-const utcDays = (): string[] => { const a = new Date().toISOString().slice(0, 10); return [a, new Date(Date.now() + 5000).toISOString().slice(0, 10)]; };
+const utcDays = (): string[] => {
+  const a = new Date().toISOString().slice(0, 10);
+  return [a, new Date(Date.now() + 5000).toISOString().slice(0, 10)];
+};
 const perfKeys = (): string[] => listLocalKeys(DEV_WORK).map((k) => k.key);
 let sidCounter = 0;
-const newSid = (): string => (Date.now().toString(16) + (sidCounter++).toString(16).padStart(4, '0') + 'abcdef').slice(0, 12);
+const newSid = (): string =>
+  (Date.now().toString(16) + (sidCounter++).toString(16).padStart(4, '0') + 'abcdef').slice(0, 12);
 
 describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes is stored as one object (decision 0224)', () => {
   it('a beacon: 204, no body, X-Perf-Stored: yes, isolation headers, no-store; one object perf/<UTC date>/<sid>-<seq>.json, one JSONL line {t, remote: "workers", perf}', async () => {
@@ -281,15 +345,36 @@ describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes i
   });
   it('keeps neither the IP address, nor the Access identity, nor a cookie, nor the token: only the time, "workers" and the beacon', async () => {
     const sid = newSid();
-    const r = await post(DEV, JSON.stringify({ v: 3, seq: 0, sid }), { 'cf-connecting-ip': '203.0.113.77', 'x-forwarded-for': '198.51.100.23', 'cf-access-authenticated-user-email': 'someone.private@example.invalid', 'cf-access-jwt-assertion': 'aaa.bbb.ccc', cookie: 'CF_Authorization=SECRETCOOKIEVALUE', authorization: 'Bearer SECRETBEARER', 'user-agent': 'UA-THAT-IS-NOT-IN-THE-BEACON' });
+    const r = await post(DEV, JSON.stringify({ v: 3, seq: 0, sid }), {
+      'cf-connecting-ip': '203.0.113.77',
+      'x-forwarded-for': '198.51.100.23',
+      'cf-access-authenticated-user-email': 'someone.private@example.invalid',
+      'cf-access-jwt-assertion': 'aaa.bbb.ccc',
+      cookie: 'CF_Authorization=SECRETCOOKIEVALUE',
+      authorization: 'Bearer SECRETBEARER',
+      'user-agent': 'UA-THAT-IS-NOT-IN-THE-BEACON',
+    });
     expect(r.headers['x-perf-stored']).toBe('yes');
-    const key = listLocalKeys(DEV_WORK).map((k) => k.key).find((k) => k.includes(sid)) as string;
+    const key = listLocalKeys(DEV_WORK)
+      .map((k) => k.key)
+      .find((k) => k.includes(sid)) as string;
     const text = (await getPerfObject(DEV_WORK, key)) as string;
-    for (const secret of ['203.0.113.77', '198.51.100.23', 'someone.private', 'example.invalid', 'aaa.bbb.ccc', 'SECRETCOOKIEVALUE', 'SECRETBEARER', 'UA-THAT-IS-NOT-IN-THE-BEACON']) expect(text).not.toContain(secret);
+    for (const secret of [
+      '203.0.113.77',
+      '198.51.100.23',
+      'someone.private',
+      'example.invalid',
+      'aaa.bbb.ccc',
+      'SECRETCOOKIEVALUE',
+      'SECRETBEARER',
+      'UA-THAT-IS-NOT-IN-THE-BEACON',
+    ])
+      expect(text).not.toContain(secret);
   });
   it('a sid that is not 12 hex digits does not reach the key: nosid-<random>, under perf/, never a path the page chose', async () => {
     const before = new Set(perfKeys());
-    for (const [i, sid] of ['../../assets/manifest.json', 'UPPERCASE123', 'x'.repeat(200)].entries()) expect((await post(DEV, JSON.stringify({ v: 3, seq: i, sid }))).headers['x-perf-stored']).toBe('yes');
+    for (const [i, sid] of ['../../assets/manifest.json', 'UPPERCASE123', 'x'.repeat(200)].entries())
+      expect((await post(DEV, JSON.stringify({ v: 3, seq: i, sid }))).headers['x-perf-stored']).toBe('yes');
     expect((await post(DEV, JSON.stringify({ v: 1, probe: 'no sid at all' }))).headers['x-perf-stored']).toBe('yes');
     const added = perfKeys().filter((k) => !before.has(k));
     expect(added).toHaveLength(4);
@@ -307,7 +392,10 @@ describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes i
       [await post(DEV, '{"a":1}', { 'sec-fetch-site': 'cross-site' }), 403],
       [await post(DEV, '', {}, 'GET'), 405],
     ];
-    for (const [r, status] of refusals) { expect(r.status).toBe(status); expect(r.headers['x-perf-stored']).toBe('no'); }
+    for (const [r, status] of refusals) {
+      expect(r.status).toBe(status);
+      expect(r.headers['x-perf-stored']).toBe('no');
+    }
     expect(refusals[6]?.[0].headers.allow).toBe('POST');
     expect(perfKeys().length).toBe(before);
   });
@@ -315,14 +403,29 @@ describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes i
     const before = perfKeys().length;
     const u = new URL(DEV);
     const status = await new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => { req.destroy(); reject(new Error('no answer within 8 s: the Worker kept reading')); }, 8000);
-      const req = http.request({ host: u.hostname, port: u.port, path: '/__perf', method: 'POST', agent: false, headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' } }, (res) => {
-        clearTimeout(timer);
-        res.resume();
-        resolve(res.statusCode ?? 0);
+      const timer = setTimeout(() => {
         req.destroy();
+        reject(new Error('no answer within 8 s: the Worker kept reading'));
+      }, 8000);
+      const req = http.request(
+        {
+          host: u.hostname,
+          port: u.port,
+          path: '/__perf',
+          method: 'POST',
+          agent: false,
+          headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+        },
+        (res) => {
+          clearTimeout(timer);
+          res.resume();
+          resolve(res.statusCode ?? 0);
+          req.destroy();
+        },
+      );
+      req.on('error', () => {
+        /* destroyed after the answer */
       });
-      req.on('error', () => { /* destroyed after the answer */ });
       req.write('{"p":"' + 'x'.repeat(17000)); // never ended
     });
     expect(status).toBe(413);
@@ -343,10 +446,14 @@ describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes i
   });
   it('behind Access, a beacon with a valid token is stored, and neither the token nor the e-mail address of its claims is', async () => {
     const sid = newSid();
-    const r = await post(ACCESS, JSON.stringify({ v: 3, seq: 1, sid }), { 'cf-access-jwt-assertion': tokens.valid ?? '' });
+    const r = await post(ACCESS, JSON.stringify({ v: 3, seq: 1, sid }), {
+      'cf-access-jwt-assertion': tokens.valid ?? '',
+    });
     expect(r.status).toBe(204);
     expect(r.headers['x-perf-stored']).toBe('yes');
-    const key = listLocalKeys(DEV_WORK).map((k) => k.key).find((k) => k.includes(sid)) as string;
+    const key = listLocalKeys(DEV_WORK)
+      .map((k) => k.key)
+      .find((k) => k.includes(sid)) as string;
     const text = (await getPerfObject(DEV_WORK, key)) as string;
     expect(text).not.toContain('owner@example.invalid');
     expect(text).not.toContain((tokens.valid ?? 'x').slice(0, 40));
@@ -363,10 +470,21 @@ describe('Worker (dev mode): POST /__perf is checked, and a beacon that passes i
 });
 
 describe('Worker (dev mode): GET /__perf/summary', () => {
-  const get = (q = '', headers: Record<string, string> = {}, base = DEV, method = 'GET') => rawGetPath(base, `/__perf/summary${q}`, headers, method);
+  const get = (q = '', headers: Record<string, string> = {}, base = DEV, method = 'GET') =>
+    rawGetPath(base, `/__perf/summary${q}`, headers, method);
   it('is text with the isolation headers and no-store; it counts the beacons the Worker stored, as "workers" records', async () => {
     const sid = newSid();
-    await post(DEV, JSON.stringify({ v: 3, seq: 0, sid, reason: 'exit', bundle: { name: 'fl', version: '1', engineKind: 'emscripten-fruity-v1', standIn: false }, startup: { firstIdleSeconds: 4.5 } }));
+    await post(
+      DEV,
+      JSON.stringify({
+        v: 3,
+        seq: 0,
+        sid,
+        reason: 'exit',
+        bundle: { name: 'fl', version: '1', engineKind: 'emscripten-fruity-v1', standIn: false },
+        startup: { firstIdleSeconds: 4.5 },
+      }),
+    );
     const r = await get('?rows=all');
     expect(r.status).toBe(200);
     expect(String(r.headers['content-type'])).toContain('text/plain');
@@ -379,14 +497,15 @@ describe('Worker (dev mode): GET /__perf/summary', () => {
     expect(body).toMatch(/ workers {2}#0 exit /);
     expect(body).toContain('workers (through Cloudflare Workers, behind Access)');
   });
-  it('?format=json is the library\'s summary with the window; ?days / ?rows / ?machine are checked (400), HEAD is 200 without a body, POST is 405', async () => {
+  it("?format=json is the library's summary with the window; ?days / ?rows / ?machine are checked (400), HEAD is 200 without a body, POST is 405", async () => {
     const j = await get('?format=json&days=3');
     expect(j.status).toBe(200);
     expect(String(j.headers['content-type'])).toContain('application/json');
     const o = JSON.parse(j.body.toString());
     expect(o.window.dates).toHaveLength(3);
     expect(o.summary.rows.every((x: { remote: string }) => x.remote === 'workers')).toBe(true);
-    for (const q of ['?days=0', '?days=181', '?days=x', '?rows=-1', '?machine=nope']) expect((await get(q)).status, q).toBe(400);
+    for (const q of ['?days=0', '?days=181', '?days=x', '?rows=-1', '?machine=nope'])
+      expect((await get(q)).status, q).toBe(400);
     const h = await get('', {}, DEV, 'HEAD');
     expect(h.status).toBe(200);
     expect(h.body.length).toBe(0);

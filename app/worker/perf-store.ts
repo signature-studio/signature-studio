@@ -7,7 +7,11 @@ export interface PerfPutBucket {
   put(key: string, value: string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>;
 }
 
-export async function storeBeacon(bucket: PerfPutBucket | undefined, value: Record<string, unknown>, now: Date = new Date()): Promise<boolean> {
+export async function storeBeacon(
+  bucket: PerfPutBucket | undefined,
+  value: Record<string, unknown>,
+  now: Date = new Date(),
+): Promise<boolean> {
   if (!bucket) return false;
   const key = perfObjectKey(value, now, crypto.randomUUID().replaceAll('-', '').slice(0, 8));
   try {

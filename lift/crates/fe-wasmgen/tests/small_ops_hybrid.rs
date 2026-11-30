@@ -77,7 +77,6 @@ fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok()
 }
 
-
 fn conf() -> Config {
     let mut ci: HashMap<String, String> = HashMap::new();
     ci.insert("dummy".into(), "fle_imp_dummy".into());
@@ -96,7 +95,10 @@ fn conf() -> Config {
 /// the wasm of the function at 0x401000 that holds `code`
 fn wasm_of(code: &[u8]) -> Vec<u8> {
     let comp = compile(&pe(code), &[], &[], &conf()).unwrap_or_else(|e| panic!("compile: {e}"));
-    assert!(comp.fidx.contains_key(&0x401000), "the function was not lowered (it stays on the C path): {code:02x?}");
+    assert!(
+        comp.fidx.contains_key(&0x401000),
+        "the function was not lowered (it stays on the C path): {code:02x?}"
+    );
     comp.wasm
 }
 
@@ -143,7 +145,13 @@ fn run_node(wasm: &[u8], cases: &str, tag: &str) -> serde_like::Out {
     std::fs::write(dir.join("t.wasm"), wasm).unwrap();
     std::fs::write(dir.join("cases.json"), cases).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.json")).output().unwrap();
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.json"))
+        .output()
+        .unwrap();
     assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
     let txt = std::fs::read_to_string(dir.join("out.json")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -164,10 +172,17 @@ mod serde_like {
         pub out: Vec<Case>,
     }
     fn strs(s: &str) -> Vec<String> {
-        s.split('"').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, t)| t.to_string()).collect()
+        s.split('"')
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, t)| t.to_string())
+            .collect()
     }
     fn nums(s: &str) -> Vec<u64> {
-        s.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect()
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse().unwrap())
+            .collect()
     }
     pub fn parse(t: &str) -> Out {
         let names_s = &t[t.find("\"names\":[").unwrap() + 9..];
@@ -191,7 +206,13 @@ mod serde_like {
             let mem = nums(&ms[..ms.find(']').unwrap()]).iter().map(|&x| x as u32).collect();
             let md = &rest[rest.find("\"memd\":[").unwrap() + 8..];
             let memd = nums(&md[..md.find(']').unwrap()]).iter().map(|&x| x as u32).collect();
-            out.push(Case { regs, cw, calls, mem, memd });
+            out.push(Case {
+                regs,
+                cw,
+                calls,
+                mem,
+                memd,
+            });
         }
         Out { names, out }
     }
@@ -207,7 +228,16 @@ fn skip() -> bool {
 
 fn cases_json(list: &[(u64, u64)]) -> String {
     // (rax, rcx) pairs; the other registers hold garbage
-    let v: Vec<String> = list.iter().map(|&(a, c)| format!("{{\"regs\":{{\"0\":\"{a}\",\"1\":\"{c}\",\"2\":\"{}\",\"3\":\"{}\"}}}}", 0xdead_beef_u64 << 20, 0x1234_5678_9abc_u64)).collect();
+    let v: Vec<String> = list
+        .iter()
+        .map(|&(a, c)| {
+            format!(
+                "{{\"regs\":{{\"0\":\"{a}\",\"1\":\"{c}\",\"2\":\"{}\",\"3\":\"{}\"}}}}",
+                0xdead_beef_u64 << 20,
+                0x1234_5678_9abc_u64
+            )
+        })
+        .collect();
     format!("[{}]", v.join(","))
 }
 
@@ -221,7 +251,20 @@ fn jrcxz_and_jecxz_branch_on_rcx_and_on_ecx_only() {
     // xor eax,eax; j(r|e)cxz +5; mov eax,1; ret
     let jrcxz: Vec<u8> = vec![0x31, 0xc0, 0xe3, 0x05, 0xb8, 1, 0, 0, 0, 0xc3];
     let jecxz: Vec<u8> = vec![0x31, 0xc0, 0x67, 0xe3, 0x05, 0xb8, 1, 0, 0, 0, 0xc3];
-    let vals: Vec<u64> = vec![0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000, 0x1_0000_0001, 0xffff_ffff_0000_0000, u64::MAX, 0x100, 0x1_0000];
+    let vals: Vec<u64> = vec![
+        0,
+        1,
+        2,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x1_0000_0000,
+        0x1_0000_0001,
+        0xffff_ffff_0000_0000,
+        u64::MAX,
+        0x100,
+        0x1_0000,
+    ];
     let cases = cases_json(&vals.iter().map(|&c| (0x1111_1111_1111_1111u64, c)).collect::<Vec<_>>());
     for (name, code, wide) in [("jrcxz", jrcxz, true), ("jecxz", jecxz, false)] {
         let r = run_node(&wasm_of(&code), &cases, name);
@@ -252,11 +295,19 @@ fn a_caller_reads_back_the_result_of_a_c_path_function_that_holds_a_jecxz() {
     let vals: Vec<u64> = vec![0, 1, 5, 0x7fff_ffff, 0xffff_ffff, 0x1_0000_0000, 0x1_0000_0005];
     let cases = cases_json(&vals.iter().map(|&v| (0x1234_5678_9abc_def0u64, v)).collect::<Vec<_>>());
     let r = run_node(&comp.wasm, &cases, "caller-jecxz");
-    assert!(r.names.iter().any(|n| n == "c.f_401100"), "the callee is not selected: the caller calls it through the C path's function: {:?}", r.names);
+    assert!(
+        r.names.iter().any(|n| n == "c.f_401100"),
+        "the callee is not selected: the caller calls it through the C path's function: {:?}",
+        r.names
+    );
     for (k, &v) in vals.iter().enumerate() {
         let ecx = v & 0xffff_ffff;
         let callee_eax = if ecx == 0 { 0 } else { (ecx + 1) & 0xffff_ffff };
-        assert_eq!(r.out[k].regs[0], (callee_eax + 1) & 0xffff_ffff, "rcx={v:#x}: eax after the call and add eax,1");
+        assert_eq!(
+            r.out[k].regs[0],
+            (callee_eax + 1) & 0xffff_ffff,
+            "rcx={v:#x}: eax after the call and add eax,1"
+        );
     }
 }
 
@@ -266,7 +317,9 @@ fn jecxz_as_the_header_of_a_loop_counts_down_ecx() {
         return;
     }
     // xor eax,eax; L: jecxz done; inc eax; dec ecx; jmp L; nop; nop; done: ret
-    let code: Vec<u8> = vec![0x31, 0xc0, 0x67, 0xe3, 0x08, 0xff, 0xc0, 0xff, 0xc9, 0xeb, 0xf7, 0x90, 0x90, 0xc3];
+    let code: Vec<u8> = vec![
+        0x31, 0xc0, 0x67, 0xe3, 0x08, 0xff, 0xc0, 0xff, 0xc9, 0xeb, 0xf7, 0x90, 0x90, 0xc3,
+    ];
     let vals: Vec<u64> = vec![0, 1, 2, 3, 7, 100, 1000, 0x1_0000_0000, 0x1_0000_0003];
     let cases = cases_json(&vals.iter().map(|&c| (0u64, c)).collect::<Vec<_>>());
     let r = run_node(&wasm_of(&code), &cases, "jecxz-loop");
@@ -292,14 +345,24 @@ fn cpuid_c_reference(leaves: &[(u64, u64)]) -> Vec<[u64; 4]> {
         rt.join("fle_cpuid.c").display()
     );
     std::fs::write(dir.join("c.c"), src).unwrap();
-    let cc = Command::new("clang").args(["-O0", "-std=gnu11", "-w", "-I"]).arg(&rt).arg("-o").arg(dir.join("c")).arg(dir.join("c.c")).output().expect("clang");
+    let cc = Command::new("clang")
+        .args(["-O0", "-std=gnu11", "-w", "-I"])
+        .arg(&rt)
+        .arg("-o")
+        .arg(dir.join("c"))
+        .arg(dir.join("c.c"))
+        .output()
+        .expect("clang");
     assert!(cc.status.success(), "clang: {}", String::from_utf8_lossy(&cc.stderr));
     let o = Command::new(dir.join("c")).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    String::from_utf8_lossy(&o.stdout).lines().map(|l| {
-        let v: Vec<u64> = l.split(' ').map(|x| x.parse().unwrap()).collect();
-        [v[0], v[1], v[2], v[3]]
-    }).collect()
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| {
+            let v: Vec<u64> = l.split(' ').map(|x| x.parse().unwrap()).collect();
+            [v[0], v[1], v[2], v[3]]
+        })
+        .collect()
 }
 
 #[test]
@@ -308,7 +371,26 @@ fn cpuid_gives_what_the_c_function_gives() {
         return;
     }
     let mut leaves: Vec<(u64, u64)> = vec![];
-    for l in [0u64, 1, 2, 3, 4, 5, 6, 7, 0xb, 0xd, 0x14, 0x15, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0x8000_0008, 0xc000_0000, 0xffff_ffff] {
+    for l in [
+        0u64,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        0xb,
+        0xd,
+        0x14,
+        0x15,
+        0x7fff_ffff,
+        0x8000_0000,
+        0x8000_0001,
+        0x8000_0008,
+        0xc000_0000,
+        0xffff_ffff,
+    ] {
         for hi in [0u64, 0xdead_beef_0000_0000] {
             leaves.push((hi | l, 0));
             leaves.push((hi | l, 0x1_0000_0003));
@@ -322,7 +404,11 @@ fn cpuid_gives_what_the_c_function_gives() {
     for (k, &(a, c)) in leaves.iter().enumerate() {
         let g = &r.out[k];
         // the C function: R[0] = eax, R[3] = ebx, R[1] = ecx, R[2] = edx (each a 32-bit value)
-        assert_eq!([g.regs[0], g.memd[0] as u64, g.memd[1] as u64, g.memd[2] as u64], want[k], "cpuid leaf {a:#x} ecx {c:#x}");
+        assert_eq!(
+            [g.regs[0], g.memd[0] as u64, g.memd[1] as u64, g.memd[2] as u64],
+            want[k],
+            "cpuid leaf {a:#x} ecx {c:#x}"
+        );
     }
 }
 
@@ -338,16 +424,28 @@ fn fldcw_then_fnstcw_round_trips_every_control_word_through_the_c_helpers() {
     let base = 0x40000u64;
     let mut cases = Vec::new();
     for v in 0..65536u32 {
-        cases.push(format!("{{\"regs\":{{\"1\":\"{base}\"}},\"mem\":[[{},{v}]],\"read\":[{}]}}", base + 8, base + 0x10));
+        cases.push(format!(
+            "{{\"regs\":{{\"1\":\"{base}\"}},\"mem\":[[{},{v}]],\"read\":[{}]}}",
+            base + 8,
+            base + 0x10
+        ));
     }
     let r = run_node(&wasm_of(&code), &format!("[{}]", cases.join(",")), "x87cw");
-    assert!(r.names.iter().any(|n| n == "c.fle_x87_load_cw") && r.names.iter().any(|n| n == "c.fle_x87_store_cw"), "the helpers are imported: {:?}", r.names);
-    for v in 0..65536u32 {
+    assert!(
+        r.names.iter().any(|n| n == "c.fle_x87_load_cw") && r.names.iter().any(|n| n == "c.fle_x87_store_cw"),
+        "the helpers are imported: {:?}",
+        r.names
+    );
+    for (v, c) in r.out.iter().enumerate().take(65536) {
+        let v = v as u32;
         let want = (v & 0x1F3F) | 0x40;
-        let c = &r.out[v as usize];
         assert_eq!(c.mem[0], want, "control word {v:#06x}: stored");
         assert_eq!(c.cw, want, "control word {v:#06x}: state");
-        assert_eq!(c.calls, vec![("load".to_string(), base + 8), ("store".to_string(), base + 0x10)], "control word {v:#06x}: the calls (effective addresses)");
+        assert_eq!(
+            c.calls,
+            vec![("load".to_string(), base + 8), ("store".to_string(), base + 0x10)],
+            "control word {v:#06x}: the calls (effective addresses)"
+        );
     }
 }
 
@@ -359,11 +457,20 @@ fn fnstcw_stores_the_initial_control_word_and_the_effective_address_is_base_inde
     // fnstcw [rcx+rdx*2+4]; ret
     let a: Vec<u8> = vec![0xd9, 0x7c, 0x51, 0x04, 0xc3];
     let cases = "[{\"regs\":{\"1\":\"262144\",\"2\":\"100\"},\"read\":[262348]},{\"regs\":{\"1\":\"262144\",\"2\":\"0\"},\"read\":[262148]}]";
-    for (name, code) in [("fnstcw", a)] {
+    {
+        let (name, code) = ("fnstcw", a);
         let r = run_node(&wasm_of(&code), cases, name);
         assert_eq!(r.out[0].mem[0], 0x037F, "{name}: the initial control word");
-        assert_eq!(r.out[0].calls, vec![("store".to_string(), 262144 + 200 + 4)], "{name}: effective address rcx+rdx*2+4");
-        assert_eq!(r.out[1].calls, vec![("store".to_string(), 262144 + 4)], "{name}: effective address with rdx = 0");
+        assert_eq!(
+            r.out[0].calls,
+            vec![("store".to_string(), 262144 + 200 + 4)],
+            "{name}: effective address rcx+rdx*2+4"
+        );
+        assert_eq!(
+            r.out[1].calls,
+            vec![("store".to_string(), 262144 + 4)],
+            "{name}: effective address with rdx = 0"
+        );
     }
 }
 
@@ -373,11 +480,20 @@ fn fldcw_and_fnstcw_with_an_absolute_address() {
         return;
     }
     // fldcw [0x41000]; fnstcw [0x41010]; ret
-    let code: Vec<u8> = vec![0xd9, 0x2c, 0x25, 0x00, 0x10, 0x04, 0x00, 0xd9, 0x3c, 0x25, 0x10, 0x10, 0x04, 0x00, 0xc3];
-    let r = run_node(&wasm_of(&code), "[{\"mem\":[[266240,2431]],\"read\":[266256]}]", "x87abs");
+    let code: Vec<u8> = vec![
+        0xd9, 0x2c, 0x25, 0x00, 0x10, 0x04, 0x00, 0xd9, 0x3c, 0x25, 0x10, 0x10, 0x04, 0x00, 0xc3,
+    ];
+    let r = run_node(
+        &wasm_of(&code),
+        "[{\"mem\":[[266240,2431]],\"read\":[266256]}]",
+        "x87abs",
+    );
     let want = (2431u32 & 0x1F3F) | 0x40;
     assert_eq!(r.out[0].mem[0], want);
-    assert_eq!(r.out[0].calls, vec![("load".to_string(), 0x41000), ("store".to_string(), 0x41010)]);
+    assert_eq!(
+        r.out[0].calls,
+        vec![("load".to_string(), 0x41000), ("store".to_string(), 0x41010)]
+    );
 }
 
 #[test]
@@ -386,14 +502,27 @@ fn the_helpers_are_imported_only_by_a_module_that_has_the_instructions() {
         return;
     }
     let r = run_node(&wasm_of(&[0x31, 0xc0, 0xc3]), "[{}]", "nox87");
-    assert!(!r.names.iter().any(|n| n.contains("x87")), "no x87 control word instruction, no helper import: {:?}", r.names);
+    assert!(
+        !r.names.iter().any(|n| n.contains("x87")),
+        "no x87 control word instruction, no helper import: {:?}",
+        r.names
+    );
 }
 
 #[test]
 fn the_stub_here_is_what_fle_x87ctl_c_does() {
     // the JS stub implements (v & 0x1F3F) | 0x40 and the store of the control word; pin the C text so that a change there fails this test
-    let t = std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/fle_x87ctl.c")).unwrap();
-    assert!(t.contains("fle_x87.cw = (uint16_t)((v & 0x1F3Fu) | 0x0040u);"), "load_cw changed");
+    let t = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/fle_x87ctl.c"),
+    )
+    .unwrap();
+    assert!(
+        t.contains("fle_x87.cw = (uint16_t)((v & 0x1F3Fu) | 0x0040u);"),
+        "load_cw changed"
+    );
     assert!(t.contains("fle_st(a, 2, fle_x87.cw);"), "store_cw changed");
-    assert!(t.contains("fle_x87_state fle_x87 = { 0x037F"), "the initial control word changed");
+    assert!(
+        t.contains("fle_x87_state fle_x87 = { 0x037F"),
+        "the initial control word changed"
+    );
 }

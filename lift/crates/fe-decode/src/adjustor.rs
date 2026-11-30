@@ -99,13 +99,22 @@ pub fn decode_thunk(text: &Text<'_>, va: u64) -> Result<Adjustor, Reject> {
             return Err(Reject::NotAThunk);
         }
         if i.flow_control() == FlowControl::UnconditionalBranch {
-            let direct = matches!(i.op_kind(0), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16);
+            let direct = matches!(
+                i.op_kind(0),
+                OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+            );
             if !direct || shape.is_empty() {
                 return Err(Reject::NotAThunk);
             }
             let len = (i.next_ip() - va) as usize;
             shape.push("jmp");
-            return Ok(Adjustor { va, target: i.near_branch_target(), pre: shape.len() - 1, len, shape: shape.join("+") });
+            return Ok(Adjustor {
+                va,
+                target: i.near_branch_target(),
+                pre: shape.len() - 1,
+                len,
+                shape: shape.join("+"),
+            });
         }
         match is_adjusting(&i) {
             Some(s) if shape.len() < MAX_PRE => shape.push(s),
@@ -122,7 +131,11 @@ struct Pdata {
 
 impl Pdata {
     fn load(pe: &Pe<'_>) -> Result<Pdata, String> {
-        let starts: BTreeSet<u64> = pe.function_start_vas().map_err(|e| format!("pdata: {e}"))?.into_iter().collect();
+        let starts: BTreeSet<u64> = pe
+            .function_start_vas()
+            .map_err(|e| format!("pdata: {e}"))?
+            .into_iter()
+            .collect();
         let mut ranges: Vec<(u64, u64)> = pe
             .runtime_functions()
             .map_err(|e| format!("pdata: {e}"))?
@@ -273,7 +286,12 @@ pub fn decode_vcall_thunk(text: &Text<'_>, va: u64) -> Result<VcallThunk, Reject
                 }
                 let len = (i.next_ip() - va) as usize;
                 shape.push("jmp");
-                return Ok(VcallThunk { va, len, pre: shape.len() - 2, shape: shape.join("+") });
+                return Ok(VcallThunk {
+                    va,
+                    len,
+                    pre: shape.len() - 2,
+                    shape: shape.join("+"),
+                });
             }
         }
     }
@@ -364,5 +382,9 @@ pub fn classify_vcall(pe: &Pe<'_>, va: u64) -> Result<VcallThunk, Reject> {
 /// starts, the 0051 thunks, the seeds file), made with the specs and options the run itself will use. A thunk that is already an entry, or that
 /// a function of that closure flows into, is left out.
 pub fn vcall_seeds(pe: &Pe<'_>, base: &crate::Analysis) -> Result<Vec<u64>, String> {
-    Ok(vcall_thunks(pe)?.into_iter().map(|t| t.va).filter(|v| !base.insns.contains_key(v)).collect())
+    Ok(vcall_thunks(pe)?
+        .into_iter()
+        .map(|t| t.va)
+        .filter(|v| !base.insns.contains_key(v))
+        .collect())
 }

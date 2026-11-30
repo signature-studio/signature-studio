@@ -14,7 +14,7 @@ typedef struct {
     uint16_t tw; /* tag word */
 } fle_x87_state;
 
-extern fle_x87_state fle_x87;
+extern _Thread_local fle_x87_state fle_x87;
 
 /* FNSTCW m16: writes the control word to the 16-bit location at address a. */
 void fle_x87_store_cw(uint64_t a);

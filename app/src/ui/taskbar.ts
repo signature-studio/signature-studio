@@ -33,10 +33,16 @@ export class TaskbarRestore {
   }
 
   /** the engine's number of the minimized window the button restores (0: no button) */
-  get window(): number { return this.lid; }
-  get shown(): boolean { return !this.button.hidden; }
+  get window(): number {
+    return this.lid;
+  }
+  get shown(): boolean {
+    return !this.button.hidden;
+  }
   /** how many times the button restored (sent the system command) */
-  get presses(): number { return this.pressed; }
+  get presses(): number {
+    return this.pressed;
+  }
 
   /** the Worker's report: the first minimized window with a taskbar button is now `lid` (0: none) */
   update(lid: number): void {
@@ -46,7 +52,9 @@ export class TaskbarRestore {
   }
 
   /** the engine has ended: nobody is left to restore anything */
-  clear(): void { this.update(NO_WINDOW); }
+  clear(): void {
+    this.update(NO_WINDOW);
+  }
 
   private press(): void {
     if (this.lid === NO_WINDOW) return;

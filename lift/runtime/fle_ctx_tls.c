@@ -4,9 +4,13 @@
  * On native this file is empty. */
 #ifdef __EMSCRIPTEN__
 #include "fle_runtime.h"   /* FLE_LOWREGS (the wasm target), fle_lowregs.h, fle_flags.h */
-/* The flags start undefined (FLE_UNDEF = 0xff in each of the six bytes of fle_eflags), as the initial FL of the generated C does for the native arrays; here it is the initialised TLS image, so every thread (instance) starts so. */
+/* Initialized TLS image: FL = FLE_UNDEF (0xff x 6), fle_mxcsr = 0x1F80, fle_progress_limit = UINT64_MAX; all other fields zero. */
 _Thread_local unsigned char fle_ctx[FLE_CTX_SIZE] __attribute__((aligned(64), used)) = {
     [FLE_CTX_FL + 0] = 0xff, [FLE_CTX_FL + 1] = 0xff, [FLE_CTX_FL + 2] = 0xff, [FLE_CTX_FL + 3] = 0xff, [FLE_CTX_FL + 4] = 0xff, [FLE_CTX_FL + 5] = 0xff,
+    [FLE_CTX_MXCSR + 0] = 0x80, [FLE_CTX_MXCSR + 1] = 0x1f,
+    [FLE_CTX_PROGRESS_LIMIT + 0] = 0xff, [FLE_CTX_PROGRESS_LIMIT + 1] = 0xff, [FLE_CTX_PROGRESS_LIMIT + 2] = 0xff, [FLE_CTX_PROGRESS_LIMIT + 3] = 0xff,
+    [FLE_CTX_PROGRESS_LIMIT + 4] = 0xff, [FLE_CTX_PROGRESS_LIMIT + 5] = 0xff, [FLE_CTX_PROGRESS_LIMIT + 6] = 0xff, [FLE_CTX_PROGRESS_LIMIT + 7] = 0xff,
 };
 _Static_assert(sizeof(fle_eflags) == 6, "fle_ctx_tls.c: the six flag bytes");
+_Static_assert(FLE_CTX_SIZE == 0x400, "fle_ctx_tls.c: 1024-byte TLS block");
 #endif

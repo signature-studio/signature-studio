@@ -207,6 +207,45 @@ pub const DSP_IPPV2_2000000: &[Spec] = &[Spec {
     kind: Kind::Rel8 { base: 0x27ad527 },
 }];
 
+/// Annotated switch table in Blend2D.4700000.dll (`0x4774590..0x4775e1c`): after `cmp edx, 0x15; ja`,
+/// `movzx ebx, [rsi+r13+0x1d4a88]; cmp rbx, 0xff; jne 0x477463b` proves `1 <= rsi <= 21` (entry 0 is 0xff),
+/// and after `call 0x4772c00` (which preserves callee-saved `rsi`), `lea eax, [rsi-1]; mov eax, [r13+rax*4+0x75dc8]; add rax, r13; jmp rax`
+/// dispatches across 21 in-function RVAs at `0x4775dc8`.
+pub const BLEND2D_4700000: &[Spec] = &[
+    Spec {
+        jmp_va: 0x4770ea7,
+        code: &[0x41, 0xff, 0xe1],
+        func: (0x4770e50, 0x4771560),
+        table: 0x4771508,
+        count: 14,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+    Spec {
+        jmp_va: 0x4771e23,
+        code: &[0xff, 0xe1],
+        func: (0x4771dd0, 0x4771f10),
+        table: 0x4771ec0,
+        count: 6,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+    Spec {
+        jmp_va: 0x477462c,
+        code: &[0xff, 0xe1],
+        func: (0x4774590, 0x4775e1c),
+        table: 0x4775d98,
+        count: 6,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+    Spec {
+        jmp_va: 0x4774697,
+        code: &[0xff, 0xe0],
+        func: (0x4774590, 0x4775e1c),
+        table: 0x4775dc8,
+        count: 21,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+];
+
 fn in_func(s: &Spec, va: u64) -> bool {
     va >= s.func.0 && va < s.func.1
 }
@@ -236,7 +275,9 @@ pub fn resolve(pe: &Pe<'_>, text: &Text<'_>, s: &Spec) -> Result<JumpTable, Stri
         return Err("table is not inside the annotated function".into());
     }
     let rva = pe.va_to_rva(s.table).map_err(|e| format!("table address: {e}"))?;
-    let raw = pe.slice_at_rva(rva, size as usize).map_err(|e| format!("table bytes: {e}"))?;
+    let raw = pe
+        .slice_at_rva(rva, size as usize)
+        .map_err(|e| format!("table bytes: {e}"))?;
     let mut cases: BTreeMap<u64, u64> = BTreeMap::new();
     for k in 0..s.count {
         let (case, target) = match s.kind {
@@ -257,7 +298,9 @@ pub fn resolve(pe: &Pe<'_>, text: &Text<'_>, s: &Spec) -> Result<JumpTable, Stri
             }
         };
         if !text.contains(target) || !in_func(s, target) {
-            return Err(format!("entry {k} target {target:#x} is outside the annotated function or .text"));
+            return Err(format!(
+                "entry {k} target {target:#x} is outside the annotated function or .text"
+            ));
         }
         cases.insert(case, target);
     }
@@ -265,7 +308,11 @@ pub fn resolve(pe: &Pe<'_>, text: &Text<'_>, s: &Spec) -> Result<JumpTable, Stri
         Kind::Abs64 => Select::Slot,
         Kind::Rel32 { .. } | Kind::Rel8 { .. } => Select::Target,
     };
-    Ok(JumpTable { select, cases: cases.into_iter().collect(), origin: Origin::Annotated })
+    Ok(JumpTable {
+        select,
+        cases: cases.into_iter().collect(),
+        origin: Origin::Annotated,
+    })
 }
 
 /// Longest run of table slots `resolve_stub` accepts. The tables of dsp_ippv2_x64.dll have 6, 7 or 9.
@@ -323,7 +370,11 @@ pub fn recognize_stub(text: &Text<'_>, va: u64, jmp: &Instruction) -> Option<Stu
         }
         _ => return None,
     };
-    Some(StubForm { sel_var: mov.ip_rel_memory_address(), table: lea.ip_rel_memory_address(), start: va - 14 })
+    Some(StubForm {
+        sel_var: mov.ip_rel_memory_address(),
+        table: lea.ip_rel_memory_address(),
+        start: va - 14,
+    })
 }
 
 /// Reads the table of a recognised stub. Entry `k` is the 8 bytes at `table + 8k`; the entries are the run of
@@ -356,7 +407,14 @@ pub fn resolve_stub(pe: &Pe<'_>, text: &Text<'_>, relocs: &HashSet<u64>, f: &Stu
     if let Some(first) = stub_init_slot(pe, text, relocs, f) {
         cases.insert(0, first);
     }
-    Ok(JumpTable { select: Select::Slot, cases, origin: Origin::Stub { sel_var: f.sel_var, table: f.table } })
+    Ok(JumpTable {
+        select: Select::Slot,
+        cases,
+        origin: Origin::Stub {
+            sel_var: f.sel_var,
+            table: f.table,
+        },
+    })
 }
 
 /// The lazy-initialisation path of a selector stub (decision 0114): while the selector variable still holds its initial value
@@ -439,7 +497,9 @@ pub fn recognize_inline(va: u64, text: &Text<'_>, jmp: &Instruction) -> Option<I
                 && i.op_kind(1) == OpKind::Memory
                 && i.is_ip_rel_memory_operand() =>
         {
-            Some(InlineForm { table: i.ip_rel_memory_address() })
+            Some(InlineForm {
+                table: i.ip_rel_memory_address(),
+            })
         }
         _ => None,
     }
@@ -454,10 +514,20 @@ pub fn recognize_inline(va: u64, text: &Text<'_>, jmp: &Instruction) -> Option<I
 /// annotated jump or a selector stub, which name the table themselves.
 /// The lifted jump is a `switch` on the effective address (`Select::Slot`): an address outside the run stops in
 /// `fle_jumptab_miss`, so a run longer than the guards allow only adds cases that are never taken.
-pub fn resolve_inline(pe: &Pe<'_>, fm: &FuncMap, relocs: &HashSet<u64>, f: &InlineForm, jmp_va: u64) -> Option<JumpTable> {
+pub fn resolve_inline(
+    pe: &Pe<'_>,
+    fm: &FuncMap,
+    relocs: &HashSet<u64>,
+    f: &InlineForm,
+    jmp_va: u64,
+) -> Option<JumpTable> {
     let jmp_rva = pe.va_to_rva(jmp_va).ok()?;
     let (_, pieces) = fm.function_at(jmp_rva)?;
-    let inside = |va: u64| pieces.iter().any(|&(b, e)| va >= pe.rva_to_va(b) && va < pe.rva_to_va(e));
+    let inside = |va: u64| {
+        pieces
+            .iter()
+            .any(|&(b, e)| va >= pe.rva_to_va(b) && va < pe.rva_to_va(e))
+    };
     if !inside(f.table) {
         return None;
     }
@@ -480,7 +550,11 @@ pub fn resolve_inline(pe: &Pe<'_>, fm: &FuncMap, relocs: &HashSet<u64>, f: &Inli
     if cases.is_empty() || cases.len() == STUB_MAX_ENTRIES {
         return None;
     }
-    Some(JumpTable { select: Select::Slot, cases, origin: Origin::Inline { table: f.table } })
+    Some(JumpTable {
+        select: Select::Slot,
+        cases,
+        origin: Origin::Inline { table: f.table },
+    })
 }
 
 /// After the closure: the `lea` in front of the jump was decoded in sequence into it. A block that starts at the `jmp` is not
@@ -499,12 +573,18 @@ pub fn verify(t: &JumpTable, insns: &BTreeMap<u64, Instruction>) -> Result<(), S
 
 /// Same as `verify`, with the targets for which `stubbed` answers true left out: a function entry whose body is not decoded on purpose (a pruned function,
 /// decision 0168) has no instruction at its address; the table still reaches it as a call of the stub that stops the run (it is a function entry of the closure).
-pub fn verify_except(t: &JumpTable, insns: &BTreeMap<u64, Instruction>, stubbed: &dyn Fn(u64) -> bool) -> Result<(), String> {
+pub fn verify_except(
+    t: &JumpTable,
+    insns: &BTreeMap<u64, Instruction>,
+    stubbed: &dyn Fn(u64) -> bool,
+) -> Result<(), String> {
     for &(_, tg) in &t.cases {
         if stubbed(tg) {
             continue;
         }
-        let i = insns.get(&tg).ok_or_else(|| format!("target {tg:#x} is not a decoded instruction start"))?;
+        let i = insns
+            .get(&tg)
+            .ok_or_else(|| format!("target {tg:#x} is not a decoded instruction start"))?;
         if let Some((&pva, p)) = insns.range(..tg).next_back() {
             if pva + p.len() as u64 > tg {
                 return Err(format!("target {tg:#x} lies inside the instruction at {pva:#x}"));
@@ -512,7 +592,9 @@ pub fn verify_except(t: &JumpTable, insns: &BTreeMap<u64, Instruction>, stubbed:
         }
         if let Some((&nva, _)) = insns.range(tg + 1..).next() {
             if nva < tg + i.len() as u64 {
-                return Err(format!("an instruction at {nva:#x} starts inside the instruction at target {tg:#x}"));
+                return Err(format!(
+                    "an instruction at {nva:#x} starts inside the instruction at target {tg:#x}"
+                ));
             }
         }
     }
@@ -560,8 +642,10 @@ pub struct FuncMap {
 impl FuncMap {
     pub fn from_pe(pe: &Pe<'_>) -> Result<FuncMap, String> {
         let table = pe.function_table().map_err(|e| format!(".pdata: {e}"))?;
-        let mut entries: Vec<(u32, u32, u32)> =
-            table.iter().map(|e| (e.function.begin_rva, e.function.end_rva, e.primary.begin_rva)).collect();
+        let mut entries: Vec<(u32, u32, u32)> = table
+            .iter()
+            .map(|e| (e.function.begin_rva, e.function.end_rva, e.primary.begin_rva))
+            .collect();
         entries.sort_unstable();
         entries.dedup();
         let mut pieces: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
@@ -679,7 +763,10 @@ pub struct SwapForm {
 /// The one instruction of the closure that ends exactly at `at` (`insns` holds what the closure decoded going forward).
 /// `Ok(None)`: none. `Err`: two overlapping decodings end there.
 fn prev_insn(insns: &BTreeMap<u64, Instruction>, at: u64) -> Result<Option<&Instruction>, String> {
-    let mut it = insns.range(at.saturating_sub(15)..at).map(|(_, i)| i).filter(|i| i.next_ip() == at);
+    let mut it = insns
+        .range(at.saturating_sub(15)..at)
+        .map(|(_, i)| i)
+        .filter(|i| i.next_ip() == at);
     let first = it.next();
     if it.next().is_some() {
         return Err(format!("two overlapping instructions of the closure end at {at:#x}"));
@@ -688,7 +775,10 @@ fn prev_insn(insns: &BTreeMap<u64, Instruction>, at: u64) -> Result<Option<&Inst
 }
 
 fn is_near_direct(i: &Instruction) -> bool {
-    matches!(i.op_kind(0), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64)
+    matches!(
+        i.op_kind(0),
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+    )
 }
 
 /// A padding `nop` (decision 0093): `Mnemonic::Nop` (`90`, `66 90` = `xchg ax,ax`, the multi-byte `0f 1f /0` with `66`
@@ -699,7 +789,12 @@ pub fn is_padding_nop(i: &Instruction) -> bool {
     if i.mnemonic() != Mnemonic::Nop {
         return false;
     }
-    let writes = |a: OpAccess| matches!(a, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite);
+    let writes = |a: OpAccess| {
+        matches!(
+            a,
+            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        )
+    };
     let mut factory = InstructionInfoFactory::new();
     let info = factory.info(i);
     i.rflags_modified() == 0
@@ -841,12 +936,18 @@ fn byte_load(i: &Instruction, x: Register, b: Register) -> Option<(Register, u32
 /// This is the form of decisions 0089 and 0093 (`add rT,B`). `recognize_msvc` tries it first and, when it finds no table
 /// idiom (`Ok(None)`), the swapped form of decision 0095 (`recognize_msvc_swapped`); a result of the first (also `Err`)
 /// is never changed by the second.
-pub fn recognize_msvc_standard(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: &Instruction) -> Result<Option<MsvcForm>, String> {
+pub fn recognize_msvc_standard(
+    insns: &BTreeMap<u64, Instruction>,
+    va: u64,
+    jmp: &Instruction,
+) -> Result<Option<MsvcForm>, String> {
     if jmp.mnemonic() != Mnemonic::Jmp || jmp.op_kind(0) != OpKind::Register || !jmp.op0_register().is_gpr64() {
         return Ok(None);
     }
     let rt = jmp.op0_register();
-    let Some(add) = prev_insn(insns, va)? else { return Ok(None) };
+    let Some(add) = prev_insn(insns, va)? else {
+        return Ok(None);
+    };
     if !(add.mnemonic() == Mnemonic::Add
         && add.op_count() == 2
         && add.op0_kind() == OpKind::Register
@@ -858,7 +959,9 @@ pub fn recognize_msvc_standard(insns: &BTreeMap<u64, Instruction>, va: u64, jmp:
         return Ok(None);
     }
     let b = add.op1_register();
-    let Some(ld) = prev_insn(insns, add.ip())? else { return Ok(None) };
+    let Some(ld) = prev_insn(insns, add.ip())? else {
+        return Ok(None);
+    };
     // decision 0430: the table-relative load `movsxd rT,[B+I*4]` (no two-stage form, the table starts at B)
     let (idx, t2, rel) = match table_load(ld, rt, b) {
         Some((idx, t2)) => (idx, t2, false),
@@ -915,7 +1018,11 @@ pub fn recognize_msvc_standard(insns: &BTreeMap<u64, Instruction>, va: u64, jmp:
     };
     let imm_op = matches!(
         cmp.op1_kind(),
-        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64
+        OpKind::Immediate8
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32
+            | OpKind::Immediate32to64
     );
     let slot_guard = match &reload {
         // the reloaded index is compared in its slot: `cmp dword [M],imm` on the same 32-bit slot
@@ -925,7 +1032,7 @@ pub fn recognize_msvc_standard(insns: &BTreeMap<u64, Instruction>, va: u64, jmp:
                 && cmp.op0_kind() == OpKind::Memory
                 && cmp.memory_size().size() == 4
                 && imm_op
-                && mem_key(&cmp) == mem_key(r)
+                && mem_key(cmp) == mem_key(r)
         }
         None => {
             cmp.mnemonic() == Mnemonic::Cmp
@@ -940,11 +1047,28 @@ pub fn recognize_msvc_standard(insns: &BTreeMap<u64, Instruction>, va: u64, jmp:
         return Err("N not derived: no `cmp idx,imm` right before the `ja`".into());
     }
     let imm = cmp.immediate(1);
-    let n = if reload.is_some() || cmp.op0_register().size() == 4 { imm & 0xffff_ffff } else { imm };
+    let n = if reload.is_some() || cmp.op0_register().size() == 4 {
+        imm & 0xffff_ffff
+    } else {
+        imm
+    };
     if n >= MSVC_MAX_ENTRIES {
-        return Err(format!("N not derived: the bound {n:#x} allows {MSVC_MAX_ENTRIES} or more entries"));
+        return Err(format!(
+            "N not derived: the bound {n:#x} allows {MSVC_MAX_ENTRIES} or more entries"
+        ));
     }
-    Ok(Some(MsvcForm { first, from: ja.next_ip(), guard_ja: ja.ip(), guard_cmp: cmp.ip(), base: b, n, t1, t2, swapped: None, rel }))
+    Ok(Some(MsvcForm {
+        first,
+        from: ja.next_ip(),
+        guard_ja: ja.ip(),
+        guard_cmp: cmp.ip(),
+        base: b,
+        n,
+        t1,
+        t2,
+        swapped: None,
+        rel,
+    }))
 }
 
 /// `jmp rT` at `va` is the end of an MSVC switch idiom of either form: the one of decisions 0089 and 0093 or, if that finds
@@ -952,7 +1076,11 @@ pub fn recognize_msvc_standard(insns: &BTreeMap<u64, Instruction>, va: u64, jmp:
 /// there but N is not derived or a condition on its instructions fails. The closure calls the two forms itself
 /// (`recognize_msvc_standard`, `recognize_msvc_swapped`) because the swapped form belongs to the base proof by reaching
 /// definitions only (the base proof of decision 0094).
-pub fn recognize_msvc(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: &Instruction) -> Result<Option<MsvcForm>, String> {
+pub fn recognize_msvc(
+    insns: &BTreeMap<u64, Instruction>,
+    va: u64,
+    jmp: &Instruction,
+) -> Result<Option<MsvcForm>, String> {
     match recognize_msvc_standard(insns, va, jmp)? {
         Some(f) => Ok(Some(f)),
         None => recognize_msvc_swapped(insns, va, jmp),
@@ -968,7 +1096,9 @@ pub fn idiom_shape(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: &Instructio
         return false;
     }
     let rt = jmp.op0_register();
-    let Ok(Some(add)) = prev_insn(insns, va) else { return false };
+    let Ok(Some(add)) = prev_insn(insns, va) else {
+        return false;
+    };
     if !(add.mnemonic() == Mnemonic::Add
         && add.op_count() == 2
         && add.op0_kind() == OpKind::Register
@@ -980,7 +1110,9 @@ pub fn idiom_shape(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: &Instructio
         return false;
     }
     let b = add.op1_register();
-    let Ok(Some(ld)) = prev_insn(insns, add.ip()) else { return false };
+    let Ok(Some(ld)) = prev_insn(insns, add.ip()) else {
+        return false;
+    };
     table_load(ld, rt, b).is_some() || table_load_rel(ld, rt, b).is_some()
 }
 
@@ -991,12 +1123,18 @@ pub fn idiom_shape(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: &Instructio
 /// `cmp; ja` and the idiom, or between the `cmp` and the `ja`, or the idiom has more than one way in. The result is a
 /// `MsvcForm` with `swapped: Some(SwapForm { scheduled: true, .. })` and the placeholders `n`, `from`, `guard_ja`, `guard_cmp`
 /// of 0: `resolve_msvc` derives them from the CFG of the function (`derive_scheduled_guard`). `Ok(None)`: no standard idiom.
-pub fn recognize_msvc_scheduled(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: &Instruction) -> Result<Option<MsvcForm>, String> {
+pub fn recognize_msvc_scheduled(
+    insns: &BTreeMap<u64, Instruction>,
+    va: u64,
+    jmp: &Instruction,
+) -> Result<Option<MsvcForm>, String> {
     if jmp.mnemonic() != Mnemonic::Jmp || jmp.op_kind(0) != OpKind::Register || !jmp.op0_register().is_gpr64() {
         return Ok(None);
     }
     let rt = jmp.op0_register();
-    let Some(add) = prev_insn(insns, va)? else { return Ok(None) };
+    let Some(add) = prev_insn(insns, va)? else {
+        return Ok(None);
+    };
     if !(add.mnemonic() == Mnemonic::Add
         && add.op_count() == 2
         && add.op0_kind() == OpKind::Register
@@ -1008,7 +1146,9 @@ pub fn recognize_msvc_scheduled(insns: &BTreeMap<u64, Instruction>, va: u64, jmp
         return Ok(None);
     }
     let b = add.op1_register();
-    let Some(ld) = prev_insn(insns, add.ip())? else { return Ok(None) };
+    let Some(ld) = prev_insn(insns, add.ip())? else {
+        return Ok(None);
+    };
     let (idx, t2, rel) = match table_load(ld, rt, b) {
         Some((idx, t2)) => (idx, t2, false),
         None => match table_load_rel(ld, rt, b) {
@@ -1032,18 +1172,29 @@ pub fn recognize_msvc_scheduled(insns: &BTreeMap<u64, Instruction>, va: u64, jmp
         n: 0,
         t1,
         t2,
-        swapped: Some(SwapForm { load: first, add: add.ip(), index: i0, scheduled: true }),
+        swapped: Some(SwapForm {
+            load: first,
+            add: add.ip(),
+            index: i0,
+            scheduled: true,
+        }),
         rel,
     }))
 }
 
 fn writes(a: OpAccess) -> bool {
-    matches!(a, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+    matches!(
+        a,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
 }
 
 /// Whether `i` writes the register `r` (any part of it; implicit writes included, as `iced_x86` reports them).
 fn writes_gpr(info: &mut InstructionInfoFactory, i: &Instruction, r: Register) -> bool {
-    info.info(i).used_registers().iter().any(|u| u.register().is_gpr() && u.register().full_register() == r && writes(u.access()))
+    info.info(i)
+        .used_registers()
+        .iter()
+        .any(|u| u.register().is_gpr() && u.register().full_register() == r && writes(u.access()))
 }
 
 /// An instruction that may sit inside the swapped idiom (decision 0095): it does not change the control flow
@@ -1057,7 +1208,9 @@ fn swap_gap_ok(info: &mut InstructionInfoFactory, i: &Instruction, regs: &[Regis
     if inf.used_memory().iter().any(|m| writes(m.access())) {
         return false;
     }
-    !inf.used_registers().iter().any(|u| u.register().is_gpr() && regs.contains(&u.register().full_register()))
+    !inf.used_registers()
+        .iter()
+        .any(|u| u.register().is_gpr() && regs.contains(&u.register().full_register()))
 }
 
 /// The swapped form of decision 0095, read backwards from `jmp B` at `va` (B = the jump register):
@@ -1075,7 +1228,11 @@ fn swap_gap_ok(info: &mut InstructionInfoFactory, i: &Instruction, regs: &[Regis
 /// it B, X and I are untouched. The guard (N) is not looked for here: it is derived by `resolve_msvc` (`MsvcForm::swapped`).
 /// `Ok(None)`: the walk back from the jump does not reach an `add B,rX` and a `mov eX,[B+I*4+T2]` within the limit; `Err`: the
 /// load and the `add` are there but an instruction between them is not allowed.
-pub fn recognize_msvc_swapped(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: &Instruction) -> Result<Option<MsvcForm>, String> {
+pub fn recognize_msvc_swapped(
+    insns: &BTreeMap<u64, Instruction>,
+    va: u64,
+    jmp: &Instruction,
+) -> Result<Option<MsvcForm>, String> {
     if jmp.mnemonic() != Mnemonic::Jmp || jmp.op_kind(0) != OpKind::Register || !jmp.op0_register().is_gpr64() {
         return Ok(None);
     }
@@ -1087,7 +1244,9 @@ pub fn recognize_msvc_swapped(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: 
     let mut after: Vec<&Instruction> = Vec::new();
     let mut cur = va;
     let add = loop {
-        let Some(p) = prev_insn(insns, cur)? else { return Ok(None) };
+        let Some(p) = prev_insn(insns, cur)? else {
+            return Ok(None);
+        };
         if p.mnemonic() == Mnemonic::Add
             && p.op_count() == 2
             && p.op0_kind() == OpKind::Register
@@ -1109,7 +1268,9 @@ pub fn recognize_msvc_swapped(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: 
     let mut between: Vec<&Instruction> = Vec::new();
     cur = add.ip();
     let (ld, idx, t2) = loop {
-        let Some(p) = prev_insn(insns, cur)? else { return Ok(None) };
+        let Some(p) = prev_insn(insns, cur)? else {
+            return Ok(None);
+        };
         if let Some((idx, t2)) = table_load(p, x, b) {
             break (p, idx, t2);
         }
@@ -1137,7 +1298,12 @@ pub fn recognize_msvc_swapped(insns: &BTreeMap<u64, Instruction>, va: u64, jmp: 
         n: 0,
         t1: None,
         t2,
-        swapped: Some(SwapForm { load: ld.ip(), add: add.ip(), index: idx, scheduled: false }),
+        swapped: Some(SwapForm {
+            load: ld.ip(),
+            add: add.ip(),
+            index: idx,
+            scheduled: false,
+        }),
         rel: false,
     }))
 }
@@ -1167,7 +1333,11 @@ fn negate_cc(cc: ConditionCode) -> Option<ConditionCode> {
 fn falls_through(i: &Instruction) -> bool {
     matches!(
         i.flow_control(),
-        FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall | FlowControl::ConditionalBranch | FlowControl::XbeginXabortXend
+        FlowControl::Next
+            | FlowControl::Call
+            | FlowControl::IndirectCall
+            | FlowControl::ConditionalBranch
+            | FlowControl::XbeginXabortXend
     )
 }
 
@@ -1187,14 +1357,21 @@ fn falls_through(i: &Instruction) -> bool {
 /// Anything else is `N not derived`. Branches that the sweep does not see (an unresolved indirect jump of the function that
 /// lands there) are not predecessors here; the closure's own sources are checked after it (`landings_in_swapped_idioms`).
 fn derive_swapped_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<SwapGuard, String> {
-    let nd = |why: String| -> Result<SwapGuard, String> { Err(format!("N not derived (swapped form, decision 0095): {why}")) };
+    let nd = |why: String| -> Result<SwapGuard, String> {
+        Err(format!("N not derived (swapped form, decision 0095): {why}"))
+    };
     let ins = &sw.insns;
-    let load = sw.index_of(s.load).ok_or_else(|| format!("the table load {:#x} does not decode in the sweep", s.load))?;
+    let load = sw
+        .index_of(s.load)
+        .ok_or_else(|| format!("the table load {:#x} does not decode in the sweep", s.load))?;
     let idx = s.index;
     let mut info = InstructionInfoFactory::new();
     // direct branches and direct calls: a call into the table block is a way in that is not the guard's branch
     let enters = |i: &Instruction| {
-        matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call) && is_near_direct(i)
+        matches!(
+            i.flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call
+        ) && is_near_direct(i)
     };
     let mut branch_targets: HashSet<u64> = HashSet::new();
     for i in ins {
@@ -1203,7 +1380,9 @@ fn derive_swapped_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<SwapG
         }
     }
     // `k` falls straight into `k + 1`
-    let straight = |k: usize| k + 1 < ins.len() && ins[k].flow_control() == FlowControl::Next && ins[k].next_ip() == ins[k + 1].ip();
+    let straight = |k: usize| {
+        k + 1 < ins.len() && ins[k].flow_control() == FlowControl::Next && ins[k].next_ip() == ins[k + 1].ip()
+    };
 
     // (a) the table block: back from the load while the instruction before falls straight into it and nothing branches to it
     let mut p = load;
@@ -1261,7 +1440,11 @@ fn derive_swapped_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<SwapG
     let mut j = bri;
     let cmp = loop {
         if j == 0 || !straight(j - 1) || branch_targets.contains(&ins[j].ip()) {
-            return nd(format!("no `cmp {idx:?},imm` sets the flags of the `{:?}` at {:#x} in its own block", br.mnemonic(), br.ip()));
+            return nd(format!(
+                "no `cmp {idx:?},imm` sets the flags of the `{:?}` at {:#x} in its own block",
+                br.mnemonic(),
+                br.ip()
+            ));
         }
         j -= 1;
         let i = &ins[j];
@@ -1272,24 +1455,46 @@ fn derive_swapped_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<SwapG
             && i.op0_register().full_register() == idx
             && matches!(
                 i.op1_kind(),
-                OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64
+                OpKind::Immediate8
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32
+                    | OpKind::Immediate32to64
             )
         {
             break i;
         }
         if i.rflags_modified() != 0 {
-            return nd(format!("the flags of the `{:?}` at {:#x} are last written by the `{:?}` at {:#x}, not by a `cmp {idx:?},imm`", br.mnemonic(), br.ip(), i.mnemonic(), i.ip()));
+            return nd(format!(
+                "the flags of the `{:?}` at {:#x} are last written by the `{:?}` at {:#x}, not by a `cmp {idx:?},imm`",
+                br.mnemonic(),
+                br.ip(),
+                i.mnemonic(),
+                i.ip()
+            ));
         }
         if writes_gpr(&mut info, i, idx) {
-            return nd(format!("{idx:?} is written at {:#x}, between the `cmp` and the `{:?}` at {:#x}", i.ip(), br.mnemonic(), br.ip()));
+            return nd(format!(
+                "{idx:?} is written at {:#x}, between the `cmp` and the `{:?}` at {:#x}",
+                i.ip(),
+                br.mnemonic(),
+                br.ip()
+            ));
         }
     };
     // (c) from the first instruction of the table block to the load
     if let Some(w) = ins[p..load].iter().find(|i| writes_gpr(&mut info, i, idx)) {
-        return nd(format!("{idx:?} is written at {:#x}, between the guard's branch and the table load", w.ip()));
+        return nd(format!(
+            "{idx:?} is written at {:#x}, between the guard's branch and the table load",
+            w.ip()
+        ));
     }
     let imm = cmp.immediate(1);
-    let imm = if cmp.op0_register().size() == 4 { imm & 0xffff_ffff } else { imm };
+    let imm = if cmp.op0_register().size() == 4 {
+        imm & 0xffff_ffff
+    } else {
+        imm
+    };
     let n = if below {
         match imm.checked_sub(1) {
             Some(n) => n,
@@ -1301,7 +1506,13 @@ fn derive_swapped_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<SwapG
     if n >= MSVC_MAX_ENTRIES {
         return nd(format!("the bound {n:#x} allows {MSVC_MAX_ENTRIES} or more entries"));
     }
-    Ok(SwapGuard { cmp: cmp.ip(), br: br.ip(), from: sip, lo: ins[q].ip(), n })
+    Ok(SwapGuard {
+        cmp: cmp.ip(),
+        br: br.ip(),
+        from: sip,
+        lo: ins[q].ip(),
+        n,
+    })
 }
 
 /// One way into a scheduled idiom (decision 0109): an unsigned conditional branch and the `cmp I,imm` that decides it.
@@ -1347,6 +1558,54 @@ fn sext_source(i: &Instruction, cur: Register) -> Option<Register> {
     }
 }
 
+/// 32-bit register-to-register copy `mov eD, eS`: zero-extends into the 64-bit destination and preserves
+/// an unsigned 32-bit bound `eS <= N` (`N < 4096`) even if upper 32 bits of `rS` were nonzero.
+fn mov_copy_source(i: &Instruction, cur: Register) -> Option<Register> {
+    if i.mnemonic() == Mnemonic::Mov
+        && i.op_count() == 2
+        && i.op0_kind() == OpKind::Register
+        && i.op0_register().size() == 4
+        && i.op0_register().full_register() == cur
+        && i.op1_kind() == OpKind::Register
+        && i.op1_register().size() == 4
+    {
+        Some(i.op1_register().full_register())
+    } else {
+        None
+    }
+}
+
+/// Checks whether `cur` holds an unmodified copy of `src` immediately before `ins[cmp_idx]`
+/// (walking straight-line instructions in the same basic block, up to 8 instructions back).
+fn copied_from_before(
+    ins: &[Instruction],
+    targets: &BTreeMap<u64, Vec<usize>>,
+    info: &mut InstructionInfoFactory,
+    cmp_idx: usize,
+    cur: Register,
+    src: Register,
+) -> bool {
+    let mut k = cmp_idx;
+    for _ in 0..8 {
+        if k == 0
+            || ins[k - 1].flow_control() != FlowControl::Next
+            || ins[k - 1].next_ip() != ins[k].ip()
+            || targets.contains_key(&ins[k].ip())
+        {
+            return false;
+        }
+        k -= 1;
+        let p = &ins[k];
+        if sext_source(p, cur) == Some(src) || mov_copy_source(p, cur) == Some(src) {
+            return true;
+        }
+        if writes_gpr(info, p, cur) || writes_gpr(info, p, src) {
+            return false;
+        }
+    }
+    false
+}
+
 /// The `cmp I,imm` that decides the conditional branch `ins[kb]` on the edge into the idiom (`taken`: the edge is the branch's
 /// target; else its fall-through), as `derive_swapped_guard` reads it (decision 0095, item 2): the edge must be the unsigned
 /// `I <= N` side (`ja` not taken, `jbe` taken, `jae` not taken, `jb` taken: `jb imm` gives N = imm - 1); the instructions from the
@@ -1384,7 +1643,11 @@ fn sched_find_cmp(
             || ins[j - 1].next_ip() != ins[j].ip()
             || targets.contains_key(&ins[j].ip())
         {
-            return Err(format!("no `cmp {cur:?},imm` sets the flags of the `{:?}` at {:#x} in its own block", br.mnemonic(), br.ip()));
+            return Err(format!(
+                "no `cmp {cur:?},imm` sets the flags of the `{:?}` at {:#x} in its own block",
+                br.mnemonic(),
+                br.ip()
+            ));
         }
         j -= 1;
         let i = &ins[j];
@@ -1392,14 +1655,23 @@ fn sched_find_cmp(
             && i.op_count() == 2
             && i.op0_kind() == OpKind::Register
             && matches!(i.op0_register().size(), 4 | 8)
-            && i.op0_register().full_register() == cur
+            && (i.op0_register().full_register() == cur
+                || copied_from_before(ins, targets, info, j, cur, i.op0_register().full_register()))
             && matches!(
                 i.op1_kind(),
-                OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64
+                OpKind::Immediate8
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32
+                    | OpKind::Immediate32to64
             )
         {
             let imm = i.immediate(1);
-            let imm = if i.op0_register().size() == 4 { imm & 0xffff_ffff } else { imm };
+            let imm = if i.op0_register().size() == 4 {
+                imm & 0xffff_ffff
+            } else {
+                imm
+            };
             let n = if below {
                 match imm.checked_sub(1) {
                     Some(n) => n,
@@ -1411,7 +1683,12 @@ fn sched_find_cmp(
             if n >= MSVC_MAX_ENTRIES {
                 return Err(format!("the bound {n:#x} allows {MSVC_MAX_ENTRIES} or more entries"));
             }
-            return Ok(SchedEntry { cmp: i.ip(), br: br.ip(), at: 0, n });
+            return Ok(SchedEntry {
+                cmp: i.ip(),
+                br: br.ip(),
+                at: 0,
+                n,
+            });
         }
         if i.rflags_modified() != 0 {
             return Err(format!(
@@ -1456,14 +1733,20 @@ fn sched_find_cmp(
 /// closure's own sources are checked after it (`landings_in_swapped_idioms`, with the second entry allowed).
 fn derive_scheduled_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<SchedGuard, String> {
     let ins = &sw.insns;
-    let mut p =
-        sw.index_of(s.load).ok_or_else(|| format!("the first instruction of the idiom {:#x} does not decode in the sweep", s.load))?;
+    let mut p = sw.index_of(s.load).ok_or_else(|| {
+        format!(
+            "the first instruction of the idiom {:#x} does not decode in the sweep",
+            s.load
+        )
+    })?;
     let mut info = InstructionInfoFactory::new();
     // direct branches and direct calls by target: a call into the idiom is a way in that is not a guard
     let mut targets: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (k, i) in ins.iter().enumerate() {
-        if matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call)
-            && is_near_direct(i)
+        if matches!(
+            i.flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call
+        ) && is_near_direct(i)
         {
             targets.entry(i.near_branch_target()).or_default().push(k);
         }
@@ -1475,7 +1758,9 @@ fn derive_scheduled_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<Sch
     for _ in 0..MSVC_SCHED_WALK {
         let at = ins[p].ip();
         if at == entry_va {
-            return Err(sched_nd(format!("the walk reaches the function entry {entry_va:#x}, a way in that bounds nothing")));
+            return Err(sched_nd(format!(
+                "the walk reaches the function entry {entry_va:#x}, a way in that bounds nothing"
+            )));
         }
         lo = lo.min(at);
         for &kb in targets.get(&at).map(Vec::as_slice).unwrap_or(&[]) {
@@ -1498,23 +1783,60 @@ fn derive_scheduled_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<Sch
         let pr = &ins[p - 1];
         match pr.flow_control() {
             FlowControl::ConditionalBranch => {
-                let mut e = sched_find_cmp(ins, &targets, &mut info, p - 1, false, cur).map_err(sched_nd)?;
-                e.at = at;
-                entries.push(e);
-                done = true;
-                break;
+                match sched_find_cmp(ins, &targets, &mut info, p - 1, false, cur) {
+                    Ok(mut e) => {
+                        e.at = at;
+                        entries.push(e);
+                        done = true;
+                        break;
+                    }
+                    Err(err) => {
+                        // A non-bounding equality branch (`je`/`jne`) exiting out of a single-entry fall-through chain
+                        // (e.g. Blend2D's `cmp rbx, 0xff; jne` between `cmp edx, N; ja` and the table load)
+                        // preserves any dominating guard above it.
+                        if entries.is_empty()
+                            && !targets.contains_key(&at)
+                            && matches!(pr.condition_code(), ConditionCode::e | ConditionCode::ne)
+                            && !writes_gpr(&mut info, pr, cur)
+                        {
+                            p -= 1;
+                            continue;
+                        }
+                        return Err(sched_nd(err));
+                    }
+                }
             }
             FlowControl::Next => {
                 if writes_gpr(&mut info, pr, cur) {
-                    match sext_source(pr, cur) {
-                        Some(src) => cur = src,
-                        None => {
-                            return Err(sched_nd(format!(
-                                "{cur:?} is written at {:#x} (`{:?}`) on the way into the idiom and that is not a sign extension of the checked index",
-                                pr.ip(),
-                                pr.mnemonic()
-                            )))
+                    if let Some(src) = sext_source(pr, cur) {
+                        cur = src;
+                    } else if let Some(src) = mov_copy_source(pr, cur) {
+                        // Accept `mov cur, src` in the gap only when it is immediately preceded by an unsigned guard on `src`
+                        // (e.g. Blend2D `cmp edi, 5; ja ...; mov eax, edi; lea rdi, [rip+...]`).
+                        if p >= 2
+                            && !targets.contains_key(&pr.ip())
+                            && ins[p - 2].next_ip() == pr.ip()
+                            && ins[p - 2].flow_control() == FlowControl::ConditionalBranch
+                        {
+                            if let Ok(mut e) = sched_find_cmp(ins, &targets, &mut info, p - 2, false, src) {
+                                e.at = pr.ip();
+                                lo = lo.min(pr.ip());
+                                entries.push(e);
+                                done = true;
+                                break;
+                            }
                         }
+                        return Err(sched_nd(format!(
+                            "{cur:?} is written at {:#x} (`{:?}`) on the way into the idiom and that is not a sign extension of the checked index",
+                            pr.ip(),
+                            pr.mnemonic()
+                        )));
+                    } else {
+                        return Err(sched_nd(format!(
+                            "{cur:?} is written at {:#x} (`{:?}`) on the way into the idiom and that is not a sign extension of the checked index",
+                            pr.ip(),
+                            pr.mnemonic()
+                        )));
                     }
                 }
                 p -= 1;
@@ -1529,7 +1851,9 @@ fn derive_scheduled_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<Sch
         }
     }
     if !done {
-        return Err(sched_nd(format!("the walk back from the idiom does not end in {MSVC_SCHED_WALK} instructions")));
+        return Err(sched_nd(format!(
+            "the walk back from the idiom does not end in {MSVC_SCHED_WALK} instructions"
+        )));
     }
     entries.sort_by_key(|e| (e.at, e.br));
     entries.dedup_by_key(|e| (e.br, e.at));
@@ -1537,10 +1861,18 @@ fn derive_scheduled_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<Sch
         return Err(sched_nd("no way into the idiom is a guard"));
     }
     if entries.len() > MSVC_SCHED_GUARDS {
-        return Err(sched_nd(format!("{} ways into the idiom; at most {MSVC_SCHED_GUARDS} are read", entries.len())));
+        return Err(sched_nd(format!(
+            "{} ways into the idiom; at most {MSVC_SCHED_GUARDS} are read",
+            entries.len()
+        )));
     }
     let n = entries.iter().map(|e| e.n).max().expect("not empty");
-    Ok(SchedGuard { n, lo, first: entries[0], second: entries.get(1).copied() })
+    Ok(SchedGuard {
+        n,
+        lo,
+        first: entries[0],
+        second: entries.get(1).copied(),
+    })
 }
 
 /// The reason text of `derive_scheduled_guard`; `lib.rs` recognises the prefix `N not derived` to keep the older reason of
@@ -1550,7 +1882,10 @@ fn sched_nd(why: impl std::fmt::Display) -> String {
 }
 
 fn volatile(r: Register) -> bool {
-    matches!(r, Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11)
+    matches!(
+        r,
+        Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
+    )
 }
 
 /// The edges of the CFG of a sweep (decision 0090; decision 0094 uses the same ones): fall-through (a call falls through), direct
@@ -1559,9 +1894,15 @@ fn volatile(r: Register) -> bool {
 fn cfg_succ(sw: &Sweep, k: usize, jmp: usize, targets: &[u64]) -> Vec<usize> {
     let i = &sw.insns[k];
     let next = sw.index_of(i.next_ip());
-    let direct = if is_near_direct(i) { sw.index_of(i.near_branch_target()) } else { None };
+    let direct = if is_near_direct(i) {
+        sw.index_of(i.near_branch_target())
+    } else {
+        None
+    };
     match i.flow_control() {
-        FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall | FlowControl::XbeginXabortXend => next.into_iter().collect(),
+        FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall | FlowControl::XbeginXabortXend => {
+            next.into_iter().collect()
+        }
         FlowControl::UnconditionalBranch => direct.into_iter().collect(),
         FlowControl::ConditionalBranch => direct.into_iter().chain(next).collect(),
         FlowControl::IndirectBranch if k == jmp => targets.iter().filter_map(|&t| sw.index_of(t)).collect(),
@@ -1628,7 +1969,17 @@ fn prove_base_reaching_defs(
     site_va: u64,
     expect: Option<u64>,
 ) -> Result<u64, String> {
-    prove_value(sw, entry_va, b, jmp_va, targets, site_va, expect, expect, &mut Vec::new())
+    prove_value(
+        sw,
+        entry_va,
+        b,
+        jmp_va,
+        targets,
+        site_va,
+        expect,
+        expect,
+        &mut Vec::new(),
+    )
 }
 
 /// The most copies that `prove_value` nests (decision 0430): a `mov B,S` takes the value of S at that instruction.
@@ -1654,22 +2005,38 @@ fn prove_value(
 ) -> Result<u64, String> {
     const ENTRY: usize = usize::MAX;
     let n = sw.insns.len();
-    let entry = sw.index_of(entry_va).ok_or_else(|| format!("the function entry {entry_va:#x} does not decode in the sweep"))?;
-    let jmp = sw.index_of(jmp_va).ok_or_else(|| format!("the jump {jmp_va:#x} does not decode in the sweep"))?;
-    let site = sw.index_of(site_va).ok_or_else(|| format!("the instruction {site_va:#x} does not decode in the sweep"))?;
-    let site_name = if site_va == jmp_va { "the jump" } else { "the table load of the swapped form" };
+    let entry = sw
+        .index_of(entry_va)
+        .ok_or_else(|| format!("the function entry {entry_va:#x} does not decode in the sweep"))?;
+    let jmp = sw
+        .index_of(jmp_va)
+        .ok_or_else(|| format!("the jump {jmp_va:#x} does not decode in the sweep"))?;
+    let site = sw
+        .index_of(site_va)
+        .ok_or_else(|| format!("the instruction {site_va:#x} does not decode in the sweep"))?;
+    let site_name = if site_va == jmp_va {
+        "the jump"
+    } else {
+        "the table load of the swapped form"
+    };
     let caller_saved = volatile(b);
-    let is_push = |i: &Instruction| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Register && i.op0_register() == b;
+    let is_push =
+        |i: &Instruction| i.mnemonic() == Mnemonic::Push && i.op0_kind() == OpKind::Register && i.op0_register() == b;
     // a `pop B` is a restore (not a write) only when the function also has a `push B` that saved it
     let saved = sw.insns.iter().any(is_push);
     let mut info = InstructionInfoFactory::new();
     let mut defs: Vec<Option<Def>> = vec![None; n];
     for (k, i) in sw.insns.iter().enumerate() {
-        if is_push(i) || (saved && i.mnemonic() == Mnemonic::Pop && i.op0_kind() == OpKind::Register && i.op0_register() == b) {
+        if is_push(i)
+            || (saved && i.mnemonic() == Mnemonic::Pop && i.op0_kind() == OpKind::Register && i.op0_register() == b)
+        {
             continue;
         }
         if caller_saved && matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
-            defs[k] = Some(Def { kind: DefKind::Call, kills: true });
+            defs[k] = Some(Def {
+                kind: DefKind::Call,
+                kills: true,
+            });
             continue;
         }
         let (mut wrote, mut kills) = (false, false);
@@ -1767,11 +2134,25 @@ fn prove_value(
         Some(d) if !d.is_empty() => d,
         _ => return Err(format!("{site_name} is not reached from the function entry {entry_va:#x} on the CFG, so no definition of {b:?} is known to reach it (decision 0094)")),
     };
-    let first = |kind: DefKind| reaching.iter().copied().filter(|&d| d != ENTRY).find(|&d| defs[d].is_some_and(|x| x.kind == kind));
+    let first = |kind: DefKind| {
+        reaching
+            .iter()
+            .copied()
+            .filter(|&d| d != ENTRY)
+            .find(|&d| defs[d].is_some_and(|x| x.kind == kind))
+    };
     if let Some(d) = first(DefKind::Write) {
         let i = &sw.insns[d];
-        let what = if i.mnemonic() == Mnemonic::Lea { "a `lea` of an address other than the ImageBase".to_string() } else { format!("`{:?}`", i.mnemonic()) };
-        let rule = if expect.is_some() { "with rip+d = ImageBase (decision 0094)" } else { "(decision 0430)" };
+        let what = if i.mnemonic() == Mnemonic::Lea {
+            "a `lea` of an address other than the ImageBase".to_string()
+        } else {
+            format!("`{:?}`", i.mnemonic())
+        };
+        let rule = if expect.is_some() {
+            "with rip+d = ImageBase (decision 0094)"
+        } else {
+            "(decision 0430)"
+        };
         return Err(format!(
             "the definition of {b:?} at {:#x} ({what}) reaches {site_name} (directly, or through another indirect jump of the function, which lands anywhere) and is not `lea {b:?},[rip+d]` {rule}",
             i.ip()
@@ -1799,17 +2180,26 @@ fn prove_value(
         Some(w) => w,
         None => match direct.len() {
             1 => *direct.iter().next().expect("one value"),
-            n => return Err(format!("the `lea` definitions of {b:?} that reach {site_name} load {n} different addresses (decision 0430)")),
+            n => {
+                return Err(format!(
+                "the `lea` definitions of {b:?} that reach {site_name} load {n} different addresses (decision 0430)"
+            ))
+            }
         },
     };
     if hyp.len() >= COPY_DEPTH {
-        return Err(format!("the copies of {b:?} before {site_name} are followed {COPY_DEPTH} deep (decision 0430)"));
+        return Err(format!(
+            "the copies of {b:?} before {site_name} are followed {COPY_DEPTH} deep (decision 0430)"
+        ));
     }
     hyp.push((b, site_va));
     for &d in reaching.iter().filter(|&&d| d != ENTRY) {
         match defs[d].map(|x| x.kind) {
             Some(DefKind::Lea(v)) if v != want => {
-                return Err(format!("the `lea` at {:#x} loads {v:#x}, not {want:#x} (decision 0430)", sw.insns[d].ip()));
+                return Err(format!(
+                    "the `lea` at {:#x} loads {v:#x}, not {want:#x} (decision 0430)",
+                    sw.insns[d].ip()
+                ));
             }
             Some(DefKind::Move(src)) => {
                 let at = sw.insns[d].ip();
@@ -1817,7 +2207,11 @@ fn prove_value(
                     continue;
                 }
                 if let Err(e) = prove_value(sw, entry_va, src, jmp_va, targets, at, None, Some(want), hyp) {
-                    let rule = if expect.is_some() { "with rip+d = ImageBase (decision 0094)" } else { "(decision 0430)" };
+                    let rule = if expect.is_some() {
+                        "with rip+d = ImageBase (decision 0094)"
+                    } else {
+                        "(decision 0430)"
+                    };
                     return Err(format!(
                         "the definition of {b:?} at {at:#x} (`Mov`) reaches {site_name} (directly, or through another indirect jump of the function, which lands anywhere) and is not `lea {b:?},[rip+d]` {rule}: {src:?} is not proven at that copy ({e})"
                     ));
@@ -1832,7 +2226,14 @@ fn prove_value(
 
 /// The base proof of decisions 0089, 1(a) and 0094: the definitions of B that reach the jump are all `lea B,[rip+d]` with rip+d = ImageBase
 /// (`prove_base_reaching_defs`). `verify_msvc` adds the checks that rest on the closure. `targets` is the own table of the jump (an edge set for the CFG).
-pub fn prove_base(pe: &Pe<'_>, sw: &Sweep, entry_va: u64, b: Register, jmp_va: u64, targets: &[u64]) -> Result<(), String> {
+pub fn prove_base(
+    pe: &Pe<'_>,
+    sw: &Sweep,
+    entry_va: u64,
+    b: Register,
+    jmp_va: u64,
+    targets: &[u64],
+) -> Result<(), String> {
     if !b.is_gpr64() || b == Register::RSP {
         return Err("the base register is not a general 64-bit register".into());
     }
@@ -1841,16 +2242,26 @@ pub fn prove_base(pe: &Pe<'_>, sw: &Sweep, entry_va: u64, b: Register, jmp_va: u
 
 /// Reads the tables of `f` and returns the distinct target VAs (ImageBase + RVA) in ascending order, or why they are not
 /// all inside the function `pieces`, in an executable section and at a decodable address (decision 0089, 1(c), 1(d)).
-fn read_msvc_targets(pe: &Pe<'_>, text: &Text<'_>, fm: &FuncMap, pieces: &[(u32, u32)], f: &MsvcForm) -> Result<Vec<u64>, String> {
+fn read_msvc_targets(
+    pe: &Pe<'_>,
+    text: &Text<'_>,
+    fm: &FuncMap,
+    pieces: &[(u32, u32)],
+    f: &MsvcForm,
+) -> Result<Vec<u64>, String> {
     let count = match f.t1 {
         Some(t1) => {
-            let bytes = pe.slice_at_rva(t1, f.n as usize + 1).map_err(|e| format!("index byte table: {e}"))?;
+            let bytes = pe
+                .slice_at_rva(t1, f.n as usize + 1)
+                .map_err(|e| format!("index byte table: {e}"))?;
             *bytes.iter().max().expect("N + 1 bytes") as usize + 1
         }
         None => f.n as usize + 1,
     };
-    let raw = pe.slice_at_rva(f.t2, 4 * count).map_err(|e| format!("RVA table ({count} entries): {e}"))?;
-    let rvas: std::collections::BTreeSet<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let raw = pe
+        .slice_at_rva(f.t2, 4 * count)
+        .map_err(|e| format!("RVA table ({count} entries): {e}"))?;
+    let rvas: std::collections::BTreeSet<u32> = raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let mut outside: Vec<String> = Vec::new();
     for &r in &rvas {
         let va = pe.rva_to_va(r);
@@ -1864,7 +2275,10 @@ fn read_msvc_targets(pe: &Pe<'_>, text: &Text<'_>, fm: &FuncMap, pieces: &[(u32,
             Some((p, _)) => format!("in the function at {:#x}", pe.rva_to_va(p)),
             None => "in no .pdata function".to_string(),
         };
-        outside.push(format!("{va:#x} ({what}{})", if text.contains(va) { "" } else { ", not executable" }));
+        outside.push(format!(
+            "{va:#x} ({what}{})",
+            if text.contains(va) { "" } else { ", not executable" }
+        ));
     }
     if !outside.is_empty() {
         let shown: Vec<&str> = outside.iter().take(8).map(String::as_str).collect();
@@ -1882,17 +2296,35 @@ fn read_msvc_targets(pe: &Pe<'_>, text: &Text<'_>, fm: &FuncMap, pieces: &[(u32,
 /// The targets of a table-relative switch (decision 0430): entry k (k in 0..=N) is the signed 32-bit offset of its target from
 /// `base`, the VA the table starts at. The checks are those of `read_msvc_targets`: each target lies in the pieces of the function,
 /// in an executable section, and decodes. Returns the distinct target VAs, ascending.
-fn read_rel_targets(pe: &Pe<'_>, text: &Text<'_>, pieces: &[(u32, u32)], base: u64, n: u64) -> Result<Vec<u64>, String> {
+fn read_rel_targets(
+    pe: &Pe<'_>,
+    text: &Text<'_>,
+    pieces: &[(u32, u32)],
+    base: u64,
+    n: u64,
+) -> Result<Vec<u64>, String> {
     let count = n as usize + 1;
     let rva = pe.va_to_rva(base).map_err(|e| format!("table address: {e}"))?;
-    let raw = pe.slice_at_rva(rva, 4 * count).map_err(|e| format!("table ({count} entries): {e}"))?;
-    let vas: BTreeSet<u64> =
-        raw.chunks_exact(4).map(|c| base.wrapping_add(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64 as u64)).collect();
+    let raw = pe
+        .slice_at_rva(rva, 4 * count)
+        .map_err(|e| format!("table ({count} entries): {e}"))?;
+    let vas: BTreeSet<u64> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| base.wrapping_add(i32::from_le_bytes(c) as i64 as u64))
+        .collect();
     let mut outside: Vec<String> = Vec::new();
     for &va in &vas {
-        let inside = pe.va_to_rva(va).is_ok_and(|r| pieces.iter().any(|&(b, e)| r >= b && r < e)) && text.contains(va);
+        let inside = pe
+            .va_to_rva(va)
+            .is_ok_and(|r| pieces.iter().any(|&(b, e)| r >= b && r < e))
+            && text.contains(va);
         if !inside {
-            outside.push(format!("{va:#x}{}", if text.contains(va) { "" } else { " (not executable)" }));
+            outside.push(format!(
+                "{va:#x}{}",
+                if text.contains(va) { "" } else { " (not executable)" }
+            ));
             continue;
         }
         if !matches!(text.decode(va), Decoded::Ok(_)) {
@@ -1953,13 +2385,15 @@ pub fn resolve_msvc(
     jmp_va: u64,
 ) -> Result<JumpTable, String> {
     let jmp_rva = pe.va_to_rva(jmp_va).map_err(|e| e.to_string())?;
-    let (primary, pieces) = fm.function_at(jmp_rva).ok_or("the jump is not inside a .pdata function")?;
+    let (primary, pieces) = fm
+        .function_at(jmp_rva)
+        .ok_or("the jump is not inside a .pdata function")?;
     let entry_va = pe.rva_to_va(primary);
     if !pieces.iter().any(|&(b, e)| primary >= b && primary < e) {
         return Err("the function entry is not inside one of its .pdata pieces".into());
     }
-    if !sweeps.contains_key(&primary) {
-        sweeps.insert(primary, Sweep::build(pe, text, pieces)?);
+    if let std::collections::btree_map::Entry::Vacant(e) = sweeps.entry(primary) {
+        e.insert(Sweep::build(pe, text, pieces)?);
     }
     let sw = &sweeps[&primary];
     // the swapped form (decision 0095): N comes from the guard's branch on the edge into the table block, read from the CFG of
@@ -1972,14 +2406,31 @@ pub fn resolve_msvc(
                 let g = derive_scheduled_guard(sw, entry_va, &s)?;
                 let f1 = g.first;
                 (
-                    MsvcForm { n: g.n, from: f1.at, guard_ja: f1.br, guard_cmp: f1.cmp, ..*f },
+                    MsvcForm {
+                        n: g.n,
+                        from: f1.at,
+                        guard_ja: f1.br,
+                        guard_cmp: f1.cmp,
+                        ..*f
+                    },
                     Some(g.lo),
                     s.load,
                     g.second.map(|e| (e.br, e.at)),
                 )
             } else {
                 let g = derive_swapped_guard(sw, entry_va, &s)?;
-                (MsvcForm { n: g.n, from: g.from, guard_ja: g.br, guard_cmp: g.cmp, ..*f }, Some(g.lo), s.load, None)
+                (
+                    MsvcForm {
+                        n: g.n,
+                        from: g.from,
+                        guard_ja: g.br,
+                        guard_cmp: g.cmp,
+                        ..*f
+                    },
+                    Some(g.lo),
+                    s.load,
+                    None,
+                )
             }
         }
     };
@@ -1997,7 +2448,15 @@ pub fn resolve_msvc(
     } else {
         let targets = read_msvc_targets(pe, text, fm, pieces, &form);
         if swapped.is_some() {
-            prove_base_reaching_defs(sw, entry_va, form.base, jmp_va, targets.as_deref().unwrap_or(&[]), site, Some(pe.optional.image_base))?;
+            prove_base_reaching_defs(
+                sw,
+                entry_va,
+                form.base,
+                jmp_va,
+                targets.as_deref().unwrap_or(&[]),
+                site,
+                Some(pe.optional.image_base),
+            )?;
         } else {
             prove_base(pe, sw, entry_va, form.base, jmp_va, targets.as_deref().unwrap_or(&[]))?;
         }
@@ -2008,7 +2467,9 @@ pub fn resolve_msvc(
         scheduled_tables_are_read_only(pe, &form)?;
     }
     if let Some(t) = targets.iter().find(|&&t| !sw.is_start(t)) {
-        return Err(format!("target {t:#x} is not an instruction start on the linear sweep of the function"));
+        return Err(format!(
+            "target {t:#x} is not an instruction start on the linear sweep of the function"
+        ));
     }
     Ok(JumpTable {
         select: Select::Target,
@@ -2035,6 +2496,7 @@ pub fn resolve_msvc(
 ///   proof rests, has an instruction;
 /// - the closure attributed the jump to the entry of its own function (the entry block, with the `lea`, ran first), and no
 ///   other closure function starts inside the function's pieces (such an entry could reach the jump without it).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_msvc(
     jmp_va: u64,
     from: u64,
@@ -2046,17 +2508,31 @@ pub fn verify_msvc(
     sw: &Sweep,
 ) -> Result<(), String> {
     if !functions.get(&entry_va).is_some_and(|v| v.contains(&jmp_va)) {
-        return Err(format!("the jump was first reached from another closure function, not from the function entry {entry_va:#x}"));
+        return Err(format!(
+            "the jump was first reached from another closure function, not from the function entry {entry_va:#x}"
+        ));
     }
     match (insns.get(&guard.0), insns.get(&guard.1)) {
-        (Some(ja), Some(cmp)) if ja.mnemonic() == Mnemonic::Ja && ja.next_ip() == from && cmp.mnemonic() == Mnemonic::Cmp && cmp.next_ip() == guard.0 => {}
-        _ => return Err("the closure did not decode the guard `cmp; ja` in front of the switch idiom as recognised".into()),
+        (Some(ja), Some(cmp))
+            if ja.mnemonic() == Mnemonic::Ja
+                && ja.next_ip() == from
+                && cmp.mnemonic() == Mnemonic::Cmp
+                && cmp.next_ip() == guard.0 => {}
+        _ => {
+            return Err(
+                "the closure did not decode the guard `cmp; ja` in front of the switch idiom as recognised".into(),
+            )
+        }
     }
     let mut va = from;
     loop {
-        let i = insns.get(&va).ok_or_else(|| format!("the instruction at {va:#x} in front of the jump was not decoded in sequence"))?;
+        let i = insns
+            .get(&va)
+            .ok_or_else(|| format!("the instruction at {va:#x} in front of the jump was not decoded in sequence"))?;
         if va != from && leaders.contains(&va) {
-            return Err(format!("a block starts at {va:#x}, inside the switch idiom (a branch lands between its instructions)"));
+            return Err(format!(
+                "a block starts at {va:#x}, inside the switch idiom (a branch lands between its instructions)"
+            ));
         }
         if va == jmp_va {
             break;
@@ -2068,10 +2544,14 @@ pub fn verify_msvc(
     }
     for &(b, e) in &sw.pieces {
         if let Some((&bad, _)) = insns.range(b..e).find(|(&k, _)| !sw.is_start(k)) {
-            return Err(format!("the closure decoded an instruction at {bad:#x} that is not on the linear sweep of its function"));
+            return Err(format!(
+                "the closure decoded an instruction at {bad:#x} that is not on the linear sweep of its function"
+            ));
         }
         if let Some((&other, _)) = functions.range(b..e).find(|(&k, _)| k != entry_va) {
-            return Err(format!("another closure function starts at {other:#x} inside the function {entry_va:#x}"));
+            return Err(format!(
+                "another closure function starts at {other:#x} inside the function {entry_va:#x}"
+            ));
         }
     }
     Ok(())
@@ -2087,6 +2567,7 @@ pub fn verify_msvc(
 ///   starts at any of them after the first (a branch landing between them would arrive without the guard having run);
 /// - the same two checks on the function as `verify_msvc`: every instruction the closure decoded inside the pieces starts where
 ///   the linear sweep has one, and no other closure function starts inside the pieces.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_msvc_swapped(
     jmp_va: u64,
     from: u64,
@@ -2104,6 +2585,7 @@ pub fn verify_msvc_swapped(
 /// `verify_msvc_swapped` with a second way into the run (decision 0109): `extra` is the address that the second guard's branch
 /// lands on (`Origin::Msvc::entry2`), the head of the loop in a loop-rotated switch. A block starts there by design, so it is
 /// not an error; every other block start inside the run still is.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_msvc_swapped_entries(
     jmp_va: u64,
     from: u64,
@@ -2117,7 +2599,9 @@ pub fn verify_msvc_swapped_entries(
     sw: &Sweep,
 ) -> Result<(), String> {
     if !functions.get(&entry_va).is_some_and(|v| v.contains(&jmp_va)) {
-        return Err(format!("the jump was first reached from another closure function, not from the function entry {entry_va:#x}"));
+        return Err(format!(
+            "the jump was first reached from another closure function, not from the function entry {entry_va:#x}"
+        ));
     }
     let start = match (insns.get(&guard.0), insns.get(&guard.1)) {
         (Some(br), Some(cmp))
@@ -2137,9 +2621,13 @@ pub fn verify_msvc_swapped_entries(
     };
     let mut va = start;
     loop {
-        let i = insns.get(&va).ok_or_else(|| format!("the instruction at {va:#x} in front of the jump was not decoded in sequence"))?;
+        let i = insns
+            .get(&va)
+            .ok_or_else(|| format!("the instruction at {va:#x} in front of the jump was not decoded in sequence"))?;
         if va != start && leaders.contains(&va) && Some(va) != extra {
-            return Err(format!("a block starts at {va:#x}, inside the swapped switch idiom (a branch lands between its instructions)"));
+            return Err(format!(
+                "a block starts at {va:#x}, inside the swapped switch idiom (a branch lands between its instructions)"
+            ));
         }
         if va == jmp_va {
             break;
@@ -2151,10 +2639,14 @@ pub fn verify_msvc_swapped_entries(
     }
     for &(b, e) in &sw.pieces {
         if let Some((&bad, _)) = insns.range(b..e).find(|(&k, _)| !sw.is_start(k)) {
-            return Err(format!("the closure decoded an instruction at {bad:#x} that is not on the linear sweep of its function"));
+            return Err(format!(
+                "the closure decoded an instruction at {bad:#x} that is not on the linear sweep of its function"
+            ));
         }
         if let Some((&other, _)) = functions.range(b..e).find(|(&k, _)| k != entry_va) {
-            return Err(format!("another closure function starts at {other:#x} inside the function {entry_va:#x}"));
+            return Err(format!(
+                "another closure function starts at {other:#x} inside the function {entry_va:#x}"
+            ));
         }
     }
     Ok(())
@@ -2192,7 +2684,10 @@ pub fn foreign_entries(
 /// is not a source). A source `(src, tgt)` with `lo <= tgt <= jmp` that is not `(branch, from)` is an entry that skips the
 /// guard (padding `nop`s in front of the table block are inside the range: a branch to one of them runs into the block
 /// without the guard). Returns, per jump, the first offending pair.
-pub fn landings_in_swapped_idioms(ranges: &[(u64, u64, u64, u64)], sources: impl Iterator<Item = (u64, u64)>) -> BTreeMap<u64, (u64, u64)> {
+pub fn landings_in_swapped_idioms(
+    ranges: &[(u64, u64, u64, u64)],
+    sources: impl Iterator<Item = (u64, u64)>,
+) -> BTreeMap<u64, (u64, u64)> {
     let mut sorted: Vec<(u64, u64, u64, u64)> = ranges.to_vec();
     sorted.sort_unstable();
     let longest = sorted.iter().map(|r| r.1 - r.0).max().unwrap_or(0);
@@ -2215,7 +2710,10 @@ pub fn landings_in_swapped_idioms(ranges: &[(u64, u64, u64, u64)], sources: impl
 /// source `(src, tgt)` with `tgt` in `(guard cmp, jump]` is an entry that skips the guard (the fall-through of the guard's
 /// `ja` is not a source, it is the only way in). `ranges` is `(after, jmp)` per table: an instruction start `a` is inside
 /// when `after < a <= jmp`. Returns, per jump, the first offending pair.
-pub fn landings_in_idioms(ranges: &[(u64, u64)], sources: impl Iterator<Item = (u64, u64)>) -> BTreeMap<u64, (u64, u64)> {
+pub fn landings_in_idioms(
+    ranges: &[(u64, u64)],
+    sources: impl Iterator<Item = (u64, u64)>,
+) -> BTreeMap<u64, (u64, u64)> {
     let mut sorted: Vec<(u64, u64)> = ranges.to_vec();
     sorted.sort_unstable();
     let mut out = BTreeMap::new();
@@ -2229,4 +2727,235 @@ pub fn landings_in_idioms(ranges: &[(u64, u64)], sources: impl Iterator<Item = (
         }
     }
     out
+}
+
+/// Recognise and resolve Intel ICC's 1-byte unsigned offset Duff's-device switch table:
+///   `lea B, [rip + ...]` (loading `pe.image_base()`)
+///   ... (up to 16 non-branching instructions not clobbering `B`) ...
+///   `movzx off32, byte ptr [B + idx*1 + table_rva]`
+///   `lea dst, [B + off64*1 + target_rva]`
+///   `jmp dst`
+/// The table in `.rdata` is a strictly descending run of 1-byte offsets ending in `0x00`, where
+/// each `target_base + off` lands inside `.text` (verified as instruction starts post-closure).
+pub fn resolve_rel8(
+    pe: &Pe<'_>,
+    text: &Text<'_>,
+    insns: &BTreeMap<u64, Instruction>,
+    jmp_va: u64,
+    jmp: &Instruction,
+) -> Option<JumpTable> {
+    if jmp.mnemonic() != Mnemonic::Jmp || jmp.op_count() != 1 || jmp.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let dst = jmp.op0_register();
+    if !dst.is_gpr64() {
+        return None;
+    }
+    let lea = prev_insn(insns, jmp_va).ok()??;
+    if lea.mnemonic() != Mnemonic::Lea
+        || lea.op_count() != 2
+        || lea.op0_kind() != OpKind::Register
+        || lea.op0_register() != dst
+        || lea.op_kind(1) != OpKind::Memory
+        || lea.segment_prefix() != Register::None
+        || lea.is_ip_rel_memory_operand()
+        || lea.memory_index_scale() != 1
+    {
+        return None;
+    }
+    let lea_b = lea.memory_base();
+    let lea_i = lea.memory_index();
+    if !lea_b.is_gpr64() || !lea_i.is_gpr64() || lea_b == Register::RSP || lea_i == Register::RSP {
+        return None;
+    }
+    let target_rva = disp_u32(lea)?;
+
+    let movzx = prev_insn(insns, lea.ip()).ok()??;
+    let elem_sz = movzx.memory_size().size();
+    if movzx.mnemonic() != Mnemonic::Movzx
+        || movzx.op_count() != 2
+        || movzx.op0_kind() != OpKind::Register
+        || movzx.op0_register().size() != 4
+        || movzx.op_kind(1) != OpKind::Memory
+        || !matches!(elem_sz, 1 | 2)
+        || movzx.segment_prefix() != Register::None
+        || movzx.is_ip_rel_memory_operand()
+        || movzx.memory_index_scale() as usize != elem_sz
+    {
+        return None;
+    }
+    let off64 = movzx.op0_register().full_register();
+    let base_reg = if lea_i == off64 && lea_b != off64 {
+        lea_b
+    } else if lea_b == off64 && lea_i != off64 {
+        lea_i
+    } else {
+        return None;
+    };
+    let idx_reg = if movzx.memory_base() == base_reg && movzx.memory_index().is_gpr64() {
+        movzx.memory_index()
+    } else if elem_sz == 1 && movzx.memory_index() == base_reg && movzx.memory_base().is_gpr64() {
+        movzx.memory_base()
+    } else {
+        return None;
+    };
+    let table_rva = disp_u32(movzx)?;
+
+    // Walk back through the current basic block for `lea base_reg, [rip + ...]` loading image_base,
+    // and check for an optional `cmp idx_reg, N; ja default` guard immediately preceding it.
+    let mut cur = movzx.ip();
+    let mut base_va: Option<u64> = None;
+    let mut factory = InstructionInfoFactory::new();
+    for _ in 0..16 {
+        let Some(prev) = prev_insn(insns, cur).ok()? else { break };
+        if prev.flow_control() != FlowControl::Next {
+            break;
+        }
+        if prev.mnemonic() == Mnemonic::Lea
+            && prev.op_count() == 2
+            && prev.op0_kind() == OpKind::Register
+            && prev.op0_register() == base_reg
+            && prev.op_kind(1) == OpKind::Memory
+            && prev.is_ip_rel_memory_operand()
+        {
+            base_va = Some(prev.ip_rel_memory_address());
+            cur = prev.ip();
+            break;
+        }
+        let info = factory.info(prev);
+        if info.used_registers().iter().any(|r| {
+            r.register().full_register() == base_reg
+                && matches!(
+                    r.access(),
+                    OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                )
+        }) {
+            break;
+        }
+        cur = prev.ip();
+    }
+    let base_va = base_va?;
+    if base_va != pe.optional.image_base {
+        return None;
+    }
+    let target_base = base_va.checked_add(target_rva as u64)?;
+    if !text.contains(target_base) || target_base < jmp.next_ip() || target_base - jmp.next_ip() > 0x20 {
+        return None;
+    }
+    let table_va = base_va.checked_add(table_rva as u64)?;
+    let rva = pe.va_to_rva(table_va).ok()?;
+
+    // Check for a `cmp idx_reg, N; ja default` guard immediately before `lea base_reg` (up to 4 neutral insns,
+    // tracking a 32-bit register copy `mov idx_reg, src` in between).
+    let mut guard_n: Option<usize> = None;
+    let mut gcur = cur;
+    let mut cur_idx = idx_reg;
+    for _ in 0..5 {
+        let Some(p) = prev_insn(insns, gcur).ok()? else { break };
+        if p.mnemonic() == Mnemonic::Ja && is_near_direct(p) {
+            if let Some(cmp) = prev_insn(insns, p.ip()).ok()? {
+                if cmp.mnemonic() == Mnemonic::Cmp
+                    && cmp.op_count() == 2
+                    && cmp.op0_kind() == OpKind::Register
+                    && matches!(cmp.op0_register().size(), 4 | 8)
+                    && cmp.op0_register().full_register() == cur_idx
+                    && matches!(
+                        cmp.op1_kind(),
+                        OpKind::Immediate8
+                            | OpKind::Immediate8to32
+                            | OpKind::Immediate8to64
+                            | OpKind::Immediate32
+                            | OpKind::Immediate32to64
+                    )
+                {
+                    let imm = cmp.immediate(1);
+                    let n = if cmp.op0_register().size() == 4 {
+                        imm & 0xffff_ffff
+                    } else {
+                        imm
+                    };
+                    if n < 1024 {
+                        guard_n = Some(n as usize);
+                    }
+                }
+            }
+            break;
+        }
+        if p.flow_control() != FlowControl::Next {
+            break;
+        }
+        if writes_gpr(&mut factory, p, cur_idx) {
+            if let Some(src) = sext_source(p, cur_idx).or_else(|| mov_copy_source(p, cur_idx)) {
+                cur_idx = src;
+            } else {
+                break;
+            }
+        }
+        gcur = p.ip();
+    }
+
+    if let Some(n) = guard_n {
+        let count = n + 1;
+        let raw = pe.slice_at_rva(rva, count * elem_sz).ok()?;
+        let mut cases: BTreeMap<u64, u64> = BTreeMap::new();
+        for k in 0..count {
+            let off = if elem_sz == 1 {
+                raw[k] as u64
+            } else {
+                u16::from_le_bytes([raw[2 * k], raw[2 * k + 1]]) as u64
+            };
+            let tgt = target_base.wrapping_add(off);
+            if !text.contains(tgt) {
+                return None;
+            }
+            cases.insert(tgt, tgt);
+        }
+        if cases.len() < 2 {
+            return None;
+        }
+        return Some(JumpTable {
+            select: Select::Target,
+            cases: cases.into_iter().collect(),
+            origin: Origin::Annotated,
+        });
+    }
+
+    if elem_sz != 1 {
+        return None;
+    }
+    let raw = pe.slice_at_rva(rva, 2).ok()?;
+    if raw[0] == 0 {
+        return None;
+    }
+    // Read the strictly descending 1-byte offset run ending in 0x00 (at most 32 entries).
+    let mut cases: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut prev_off = u16::MAX;
+    let mut saw_zero = false;
+    for k in 0..32usize {
+        let Ok(b) = pe.slice_at_rva(rva + k as u32, 1) else {
+            break;
+        };
+        let off = b[0];
+        if (off as u16) >= prev_off {
+            break;
+        }
+        let tgt = target_base.wrapping_add(off as u64);
+        if !text.contains(tgt) {
+            return None;
+        }
+        cases.insert(tgt, tgt);
+        prev_off = off as u16;
+        if off == 0 {
+            saw_zero = true;
+            break;
+        }
+    }
+    if !saw_zero || cases.len() < 2 {
+        return None;
+    }
+    Some(JumpTable {
+        select: Select::Target,
+        cases: cases.into_iter().collect(),
+        origin: Origin::Annotated,
+    })
 }

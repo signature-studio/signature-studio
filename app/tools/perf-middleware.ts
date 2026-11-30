@@ -6,7 +6,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ISOLATION_HEADERS, PRIVACY_HEADERS } from '../shared/headers.ts';
-import { PERF_LOG_MAX_BYTES, PERF_MAX_BODY, PERF_PATH, PERF_STORED_HEADER, checkPerfRequest, classifyPeer, parsePerfBody, perfLine } from '../shared/perf.ts';
+import {
+  PERF_LOG_MAX_BYTES,
+  PERF_MAX_BODY,
+  PERF_PATH,
+  PERF_STORED_HEADER,
+  checkPerfRequest,
+  classifyPeer,
+  parsePerfBody,
+  perfLine,
+} from '../shared/perf.ts';
 
 type Next = (err?: unknown) => void;
 const one = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
@@ -18,9 +27,25 @@ export function perfLogPath(env: Record<string, string | undefined> = process.en
   return '';
 }
 
-function reply(res: ServerResponse, status: number, body: string, stored: boolean, extra: Record<string, string> = {}, done?: () => void): void {
-  const h: Record<string, string> = { ...ISOLATION_HEADERS, ...PRIVACY_HEADERS, 'Cache-Control': 'no-store', [PERF_STORED_HEADER]: stored ? 'yes' : 'no', ...extra };
-  if (status !== 204) { h['Content-Type'] = 'text/plain; charset=utf-8'; h['Content-Length'] = String(Buffer.byteLength(body)); }
+function reply(
+  res: ServerResponse,
+  status: number,
+  body: string,
+  stored: boolean,
+  extra: Record<string, string> = {},
+  done?: () => void,
+): void {
+  const h: Record<string, string> = {
+    ...ISOLATION_HEADERS,
+    ...PRIVACY_HEADERS,
+    'Cache-Control': 'no-store',
+    [PERF_STORED_HEADER]: stored ? 'yes' : 'no',
+    ...extra,
+  };
+  if (status !== 204) {
+    h['Content-Type'] = 'text/plain; charset=utf-8';
+    h['Content-Length'] = String(Buffer.byteLength(body));
+  }
   res.writeHead(status, h);
   res.end(status === 204 ? undefined : body, done);
 }
@@ -28,39 +53,76 @@ function reply(res: ServerResponse, status: number, body: string, stored: boolea
 export function perfMiddleware(logPath: string, now: () => Date = () => new Date()) {
   return (req: IncomingMessage, res: ServerResponse, next: Next): void => {
     const url = new URL(req.url ?? '/', 'http://x');
-    if (url.pathname !== PERF_PATH) { next(); return; }
-    const c = checkPerfRequest({
-      method: req.method ?? '', contentType: one(req.headers['content-type']), contentLength: one(req.headers['content-length']),
-      origin: one(req.headers.origin), host: one(req.headers.host), secFetchSite: one(req.headers['sec-fetch-site']),
-    });
-    const abort = (status: number, body: string, extra: Record<string, string> = {}): void => reply(res, status, body, false, { Connection: 'close', ...extra }, () => req.destroy());
-    if (!c.ok) {
-      if (c.status === 413) abort(c.status, c.body);
-      else { req.resume(); reply(res, c.status, c.body, false, c.allow ? { Allow: c.allow } : {}); }
+    if (url.pathname !== PERF_PATH) {
+      next();
       return;
     }
-    if (!logPath) { req.resume(); reply(res, 503, 'the beacon is not stored: set FL_PERF_LOG (or FL_ASSETS_DIR) for this server\n', false); return; }
+    const c = checkPerfRequest({
+      method: req.method ?? '',
+      contentType: one(req.headers['content-type']),
+      contentLength: one(req.headers['content-length']),
+      origin: one(req.headers.origin),
+      host: one(req.headers.host),
+      secFetchSite: one(req.headers['sec-fetch-site']),
+    });
+    const abort = (status: number, body: string, extra: Record<string, string> = {}): void =>
+      reply(res, status, body, false, { Connection: 'close', ...extra }, () => req.destroy());
+    if (!c.ok) {
+      if (c.status === 413) abort(c.status, c.body);
+      else {
+        req.resume();
+        reply(res, c.status, c.body, false, c.allow ? { Allow: c.allow } : {});
+      }
+      return;
+    }
+    if (!logPath) {
+      req.resume();
+      reply(res, 503, 'the beacon is not stored: set FL_PERF_LOG (or FL_ASSETS_DIR) for this server\n', false);
+      return;
+    }
     const chunks: Buffer[] = [];
     let size = 0;
     let over = false;
     req.on('data', (d: Buffer) => {
       if (over) return;
       size += d.length;
-      if (size > PERF_MAX_BODY) { over = true; abort(413, `the beacon is at most ${PERF_MAX_BODY} bytes\n`); return; }
+      if (size > PERF_MAX_BODY) {
+        over = true;
+        abort(413, `the beacon is at most ${PERF_MAX_BODY} bytes\n`);
+        return;
+      }
       chunks.push(d);
     });
-    req.on('error', () => { /* the client went away */ });
+    req.on('error', () => {
+      /* the client went away */
+    });
     req.on('end', () => {
       if (over) return;
       const body = parsePerfBody(Buffer.concat(chunks));
-      if (!body.ok) { reply(res, body.status, body.body, false); return; }
+      if (!body.ok) {
+        reply(res, body.status, body.body, false);
+        return;
+      }
       try {
         fs.mkdirSync(path.dirname(logPath), { recursive: true });
         let have = 0;
-        try { have = fs.statSync(logPath).size; } catch { /* no log yet */ }
-        if (have > PERF_LOG_MAX_BYTES) { reply(res, 507, `the perf log is full (${have} bytes): move it away\n`, false); return; }
-        fs.appendFileSync(logPath, perfLine(body.value, now(), classifyPeer(req.socket.remoteAddress, one(req.headers['x-forwarded-for']))));
-      } catch (e) { reply(res, 500, `the beacon could not be stored: ${String((e as Error)?.message ?? e)}\n`, false); return; }
+        try {
+          have = fs.statSync(logPath).size;
+        } catch {
+          /* no log yet */
+        }
+        if (have > PERF_LOG_MAX_BYTES) {
+          reply(res, 507, `the perf log is full (${have} bytes): move it away\n`, false);
+          return;
+        }
+        fs.appendFileSync(
+          logPath,
+          perfLine(body.value, now(), classifyPeer(req.socket.remoteAddress, one(req.headers['x-forwarded-for']))),
+        );
+      } catch (e) {
+        reply(res, 500, `the beacon could not be stored: ${String((e as Error)?.message ?? e)}\n`, false);
+        return;
+      }
       reply(res, 204, '', true);
     });
   };

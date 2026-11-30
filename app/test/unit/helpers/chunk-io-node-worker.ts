@@ -5,7 +5,14 @@ import { DirChunkStore } from './lazy-tree-gen.ts';
 import type { VfsStream } from '../../../src/engine/vfs-index.ts';
 import type { ChunkStore } from '../../../src/engine/chunk-store.ts';
 
-const d = workerData as { shared: ChunkIoShared; streams: VfsStream[]; dir: string; failSha?: string[]; delayMs?: number; wrongLength?: boolean };
+const d = workerData as {
+  shared: ChunkIoShared;
+  streams: VfsStream[];
+  dir: string;
+  failSha?: string[];
+  delayMs?: number;
+  wrongLength?: boolean;
+};
 const inner = new DirChunkStore(d.dir);
 const store: ChunkStore = {
   async get(sha, coding, length) {
@@ -16,4 +23,7 @@ const store: ChunkStore = {
   },
 };
 parentPort?.postMessage({ type: 'ready' });
-serveChunkIo(d.shared, d.streams, store).then((served) => parentPort?.postMessage({ type: 'done', served }), (e: unknown) => parentPort?.postMessage({ type: 'error', message: String(e) }));
+serveChunkIo(d.shared, d.streams, store).then(
+  (served) => parentPort?.postMessage({ type: 'done', served }),
+  (e: unknown) => parentPort?.postMessage({ type: 'error', message: String(e) }),
+);

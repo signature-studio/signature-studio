@@ -57,14 +57,12 @@ fn pe(code: &[u8]) -> Vec<u8> {
     b
 }
 
-
-
 fn status(data: &[u8], bytes: u64, locals: u64, cost: u64) -> String {
     let mut ci: HashMap<String, String> = HashMap::new();
     ci.insert("dummy".into(), "fle_imp_dummy".into());
     let conf = Config {
         hybrid_r: Some(0x2000),
-            tls_ctx: Some(0x2000),
+        tls_ctx: Some(0x2000),
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
@@ -76,7 +74,13 @@ fn status(data: &[u8], bytes: u64, locals: u64, cost: u64) -> String {
         ..Config::default()
     };
     let c = compile(data, &[0x401000], &[], &conf).expect("compile");
-    c.report.rows.iter().find(|r| r.va == 0x401000).expect("the function is in the report").status.clone()
+    c.report
+        .rows
+        .iter()
+        .find(|r| r.va == 0x401000)
+        .expect("the function is in the report")
+        .status
+        .clone()
 }
 
 #[test]
@@ -85,9 +89,26 @@ fn a_function_over_the_size_limit_stays_on_the_c_path() {
     let code = [0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xc3];
     let data = pe(&code);
     let big = 100000;
-    assert_eq!(status(&data, u64::MAX, u64::MAX, fe_wasmgen::MAX_FN_COST), "ok", "the built-in limit holds a small function");
-    assert_eq!(status(&data, big, big, 1_000_000_000), "ok", "limits above the function change nothing");
-    assert!(status(&data, 1, big, 1_000_000_000).starts_with("over the size limit (hybrid): "), "bytes");
-    assert!(status(&data, big, 0, 1_000_000_000).starts_with("over the size limit (hybrid): "), "locals");
-    assert!(status(&data, big, big, 1).starts_with("over the size limit (hybrid): "), "cost");
+    assert_eq!(
+        status(&data, u64::MAX, u64::MAX, fe_wasmgen::MAX_FN_COST),
+        "ok",
+        "the built-in limit holds a small function"
+    );
+    assert_eq!(
+        status(&data, big, big, 1_000_000_000),
+        "ok",
+        "limits above the function change nothing"
+    );
+    assert!(
+        status(&data, 1, big, 1_000_000_000).starts_with("over the size limit (hybrid): "),
+        "bytes"
+    );
+    assert!(
+        status(&data, big, 0, 1_000_000_000).starts_with("over the size limit (hybrid): "),
+        "locals"
+    );
+    assert!(
+        status(&data, big, big, 1).starts_with("over the size limit (hybrid): "),
+        "cost"
+    );
 }

@@ -33,12 +33,19 @@ fn the_table_is_the_relocated_run_that_starts_at_the_lea_target_here_the_end_of_
     assert_eq!(a.closure.decode_failures, 0);
     assert_eq!(a.closure.jumptabs, 1);
     assert_eq!(a.closure.inline_tables, 1);
-    assert!(a.closure.jumptab_rejected.is_empty(), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
     let t = a.jumptabs.get(&JMP).expect("table at the jmp");
     assert_eq!(t.select, Select::Slot);
     assert_eq!(t.origin, Origin::Inline { table: IB + 0x100c });
     // slot 3 (0x1024) holds T0 but is not relocated: the run ends before it
-    assert_eq!(t.cases, vec![(slot(0), IB + 0x1040), (slot(1), IB + 0x1050), (slot(2), IB + 0x1060)]);
+    assert_eq!(
+        t.cases,
+        vec![(slot(0), IB + 0x1040), (slot(1), IB + 0x1050), (slot(2), IB + 0x1060)]
+    );
     assert_eq!(a.closure.indirect.by_kind["jmp:inline_table"], 1);
     // the targets entered the closure as blocks of the function
     for rva in [0x1040u64, 0x1050, 0x1060] {
@@ -48,7 +55,10 @@ fn the_table_is_the_relocated_run_that_starts_at_the_lea_target_here_the_end_of_
 
 #[test]
 fn a_fourth_relocated_pointer_into_the_function_extends_the_run() {
-    let a = run(Variant { fourth_relocated: true, ..Variant::default() });
+    let a = run(Variant {
+        fourth_relocated: true,
+        ..Variant::default()
+    });
     let t = a.jumptabs.get(&JMP).expect("table");
     assert_eq!(t.cases.len(), 4);
     assert_eq!(t.cases[3], (slot(3), IB + 0x1040));
@@ -57,7 +67,10 @@ fn a_fourth_relocated_pointer_into_the_function_extends_the_run() {
 #[test]
 fn a_pointer_into_another_function_ends_the_run() {
     // slot 2 points at H (0x1100), which is in .text but in another RUNTIME_FUNCTION
-    let a = run(Variant { third_outside: true, ..Variant::default() });
+    let a = run(Variant {
+        third_outside: true,
+        ..Variant::default()
+    });
     let t = a.jumptabs.get(&JMP).expect("table");
     assert_eq!(t.cases, vec![(slot(0), IB + 0x1040), (slot(1), IB + 0x1050)]);
 }
@@ -67,17 +80,27 @@ fn an_unrelocated_first_slot_gives_no_table_and_reports_nothing() {
     // decision 0102 W3: `lea B,[rip+k]; jmp [B+I*8+d]` is a common shape (a table of pointers to other functions in .rdata is the same), so a jump
     // that is not this table is left unresolved without a report. Decision 0103's own first version reported "no relocated code pointer of the
     // function"; reporting broke the test that dsp_ippv2_x64.dll has no rejected jump table, so the mechanism that stayed does not.
-    let a = run(Variant { first_unrelocated: true, ..Variant::default() });
+    let a = run(Variant {
+        first_unrelocated: true,
+        ..Variant::default()
+    });
     assert_eq!(a.closure.jumptabs, 0);
     assert_eq!(a.closure.inline_tables, 0);
     assert!(a.jumptabs.is_empty());
-    assert!(a.closure.jumptab_rejected.is_empty(), "{:?}", a.closure.jumptab_rejected);
+    assert!(
+        a.closure.jumptab_rejected.is_empty(),
+        "{:?}",
+        a.closure.jumptab_rejected
+    );
 }
 
 #[test]
 fn a_lea_that_loads_an_address_inside_the_function_without_a_relocated_run_is_not_the_table() {
     // the lea loads 0x102c (inside F): the recogniser is satisfied, the resolver finds no relocated slot there, and nothing is claimed
-    let a = run(Variant { far_lea: true, ..Variant::default() });
+    let a = run(Variant {
+        far_lea: true,
+        ..Variant::default()
+    });
     assert_eq!(a.closure.jumptabs, 0);
     assert!(a.closure.jumptab_rejected.is_empty());
     assert_eq!(a.closure.indirect.by_kind.get("jmp:inline_table"), None);
@@ -85,7 +108,10 @@ fn a_lea_that_loads_an_address_inside_the_function_without_a_relocated_run_is_no
 
 #[test]
 fn a_jump_without_the_lea_in_front_is_not_the_form() {
-    let a = run(Variant { no_lea: true, ..Variant::default() });
+    let a = run(Variant {
+        no_lea: true,
+        ..Variant::default()
+    });
     assert_eq!(a.closure.jumptabs, 0);
     assert!(a.closure.jumptab_rejected.is_empty());
 }

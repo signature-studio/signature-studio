@@ -10,16 +10,19 @@ const MAX_DIGITS = 15;
 
 export function parseRange(header: string | null | undefined, size: number): RangeResult {
   if (!header) return { kind: 'none' };
-  const m = /^\s*bytes\s*=\s*(.*)$/i.exec(header);
-  if (!m) return { kind: 'none' };
-  const spec = (m[1] ?? '').trim();
+  const trimmed = header.trim();
+  const eq = trimmed.indexOf('=');
+  if (eq < 0 || trimmed.slice(0, eq).trim().toLowerCase() !== 'bytes') return { kind: 'none' };
+  const spec = trimmed.slice(eq + 1).trim();
   if (spec.includes(',')) return { kind: 'none' };
-  const r = /^(\d*)\s*-\s*(\d*)$/.exec(spec);
-  if (!r) return { kind: 'none' };
-  const a = r[1] ?? '';
-  const b = r[2] ?? '';
+  const dash = spec.indexOf('-');
+  if (dash < 0 || spec.indexOf('-', dash + 1) >= 0) return { kind: 'none' };
+  const a = spec.slice(0, dash).trim();
+  const b = spec.slice(dash + 1).trim();
+  if ((a !== '' && !/^\d+$/.test(a)) || (b !== '' && !/^\d+$/.test(b))) return { kind: 'none' };
   if (a === '' && b === '') return { kind: 'none' };
-  if (a.length > MAX_DIGITS || b.length > MAX_DIGITS) return a === '' ? { kind: 'partial', start: 0, end: size - 1 } : { kind: 'unsatisfiable' };
+  if (a.length > MAX_DIGITS || b.length > MAX_DIGITS)
+    return a === '' ? { kind: 'partial', start: 0, end: size - 1 } : { kind: 'unsatisfiable' };
   if (a === '') {
     const n = Number(b);
     if (n === 0 || size === 0) return { kind: 'unsatisfiable' };

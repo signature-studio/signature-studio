@@ -22,15 +22,11 @@
 
 /* decision 0178: weak, so that a program that links fle_ole.c without fle_filedlg.c (many tests) is unchanged */
 extern int fle_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
-
-static long owner_tid;
+extern int fle_asio_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
 
 static void check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (owner_tid == 0) owner_tid = tid;
-    if (tid != owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 /* ---- COM initialization ----
@@ -684,14 +680,17 @@ static int reg_has_key(const char *api, uint64_t root, const char *path)
     R[4] = (uint64_t)(uintptr_t)stk;
     fle_imp_RegOpenKeyExW();
     st = (uint32_t)R[0];
+    R[4] = save[3];
     if (st == 0) {
         R[1] = hout;
         fle_imp_RegCloseKey();
         found = 1;
     } else if (st != FLE_W32_ERR_FILE_NOT_FOUND) {
+        R[0] = save[0]; R[1] = save[1]; R[2] = save[2]; R[8] = save[4]; R[9] = save[5];
+        free(w);
         fle_stop(api, "the virtual registry answered with an unexpected status");
     }
-    R[0] = save[0]; R[1] = save[1]; R[2] = save[2]; R[4] = save[3]; R[8] = save[4]; R[9] = save[5];
+    R[0] = save[0]; R[1] = save[1]; R[2] = save[2]; R[8] = save[4]; R[9] = save[5];
     free(w);
     return found;
 }
@@ -745,6 +744,7 @@ void fle_imp_CoCreateInstance(void)
         uint32_t hr;
 
         if (fle_filedlg_cocreate != NULL && fle_filedlg_cocreate(g, R[2], (uint32_t)R[8], R[9], ppv, &hr)) { R[0] = hr; return; }
+        if (fle_asio_cocreate != NULL && fle_asio_cocreate(g, R[2], (uint32_t)R[8], R[9], ppv, &hr)) { R[0] = hr; return; }
     }
     snprintf(path, sizeof path, "CLSID\\%s", a);
     if (reg_has_key(api, FLE_HKEY_CLASSES_ROOT, path)) fle_stop(api, "the CLSID is registered in the virtual registry: no class of this virtual machine is implemented (decision 0129)");

@@ -32,6 +32,7 @@ void fle_imp_ReleaseMutex(void);
 void fle_imp_SetEvent(void);
 void fle_imp_ResetEvent(void);
 void fle_imp_WaitForSingleObject(void);
+void fle_imp_SignalObjectAndWait(void);
 
 /* Decision 0122: -1 when `h` is not a live event handle, else its state (0 or 1); with consume != 0 a signaled auto-reset event becomes nonsignaled (the wait of a thread is satisfied by it).
  * fle_thread.c uses it to test the waits of the threads. */
@@ -39,6 +40,12 @@ int fle_event_wait_state(uint64_t h, int consume);
 
 /* Decision 0139: the host-side SetEvent of the audio device (fle_event.c): 1 when `h` is a live event handle (it is signaled), else 0. */
 int fle_event_host_set(uint64_t h);
+/* Dedicated OS Web Worker futex wait helper: returns 1 when signaled (consumed if auto-reset), 0 on timeout, -1 on invalid handle. */
+int fle_event_wait_os(uint64_t h, uint32_t ms);
+/* Striped futex wake word for an event handle (for multi-object OS worker waits). */
+uint32_t *fle_event_futex_word(uint64_t h, uint32_t **waiters_out);
+/* Global multi-object futex wake word (woken whenever any event is signaled while multi-object OS waiters exist). */
+uint32_t *fle_event_multi_futex(uint32_t **waiters_out);
 
 /* Live event handles (for tests and tools), and the state of one handle: -1 when `h` is not a live event handle, 0
  * when it is not signaled, 1 when it is signaled. Neither moves any state. */

@@ -13,7 +13,10 @@ let base = '';
 let noDirServer: http.Server;
 let noDirBase = '';
 
-const listen = (s: http.Server): Promise<string> => new Promise((res) => s.listen(0, '127.0.0.1', () => res(`http://127.0.0.1:${(s.address() as { port: number }).port}`)));
+const listen = (s: http.Server): Promise<string> =>
+  new Promise((res) =>
+    s.listen(0, '127.0.0.1', () => res(`http://127.0.0.1:${(s.address() as { port: number }).port}`)),
+  );
 
 beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app0-assets-'));
@@ -26,13 +29,27 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(dir, 'v1-0123456789ab', 'pinned.bin'), 'x');
   fs.writeFileSync(path.join(dir, 'manifest.json'), MANIFEST_REAL); // the default manifest is for the real engine only (decision 0152)
   const mw = assetsMiddleware(dir);
-  server = http.createServer((req, res) => mw(req, res, () => { res.writeHead(404); res.end('next'); }));
+  server = http.createServer((req, res) =>
+    mw(req, res, () => {
+      res.writeHead(404);
+      res.end('next');
+    }),
+  );
   base = await listen(server);
   const mw2 = assetsMiddleware('');
-  noDirServer = http.createServer((req, res) => mw2(req, res, () => { res.writeHead(404); res.end('next'); }));
+  noDirServer = http.createServer((req, res) =>
+    mw2(req, res, () => {
+      res.writeHead(404);
+      res.end('next');
+    }),
+  );
   noDirBase = await listen(noDirServer);
 });
-afterAll(() => { server.close(); noDirServer.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+afterAll(() => {
+  server.close();
+  noDirServer.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 assetSuite('dev/preview middleware (files)', () => base, { brVariantIsSibling: true });
 

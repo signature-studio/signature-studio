@@ -347,3 +347,5 @@ opengl32.dll glGetError fle_imp_glGetError
 opengl32.dll glViewport fle_imp_glViewport
 opengl32.dll glClear fle_imp_glClear
 opengl32.dll glClearColor fle_imp_glClearColor
+# Virtual ASIO (runtime/fle_asio.c + fle_event.c): FL Studio's bufferSwitchTimeInfo wakes its mixer thread and waits on completion atomically via SignalObjectAndWait
+kernel32.dll SignalObjectAndWait fle_imp_SignalObjectAndWait

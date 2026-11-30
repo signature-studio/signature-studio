@@ -3,7 +3,18 @@
 // Without it (the fallback, kept for a host that has no window): Open opens the browser's own file chooser (a hidden file input, #filedlg-input, several files at once), at once when the browser says a press of a key or a click was just made,
 // else at the person's next press of a key or click on the page (the browser opens a chooser only from such a gesture). Save: the engine writes the suggested name, and SavedFilesView hands the written file to the browser's download. A folder dialog is refused.
 // The Files the person chooses go to the Worker, never to a server.
-import { acceptFor, describeFilters, planOpenFile, planOpenFolder, planSave, suggestedSaveName, FOS_PICKFOLDERS, type FileDlgAnswer, type FileDlgItem, type FileDlgRequest } from '../engine/filedlg.ts';
+import {
+  acceptFor,
+  describeFilters,
+  planOpenFile,
+  planOpenFolder,
+  planSave,
+  suggestedSaveName,
+  FOS_PICKFOLDERS,
+  type FileDlgAnswer,
+  type FileDlgItem,
+  type FileDlgRequest,
+} from '../engine/filedlg.ts';
 
 export interface FileDlgHost {
   answer(id: number, answer: FileDlgAnswer): void;
@@ -18,7 +29,10 @@ export interface FileDlgHost {
 /** a chooser that the browser closes this quickly was never shown to the person (see buildOpen) */
 const QUICK_CANCEL_MS = 1000;
 
-const el = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, string> = {}): HTMLElementTagNameMap[K] => {
+const el = <K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string> = {},
+): HTMLElementTagNameMap[K] => {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
   return e;
@@ -36,7 +50,13 @@ export class FileDialogView {
   /** when the chooser was last opened (performance.now) */
   private openedAt = -Infinity;
   /** what the page has done with dialogs, for the tests and the page's log (no file names) */
-  readonly history: { id: number; kind: 'open' | 'save'; outcome: 'answered' | 'cancelled' | 'refused'; files: number; bytes: number }[] = [];
+  readonly history: {
+    id: number;
+    kind: 'open' | 'save';
+    outcome: 'answered' | 'cancelled' | 'refused';
+    files: number;
+    bytes: number;
+  }[] = [];
 
   constructor(root: HTMLElement, host: FileDlgHost) {
     this.root = root;
@@ -44,15 +64,38 @@ export class FileDialogView {
     root.replaceChildren();
   }
 
-  get open(): boolean { return this.current !== null; }
-  get currentId(): number | null { return this.current?.id ?? null; }
+  get open(): boolean {
+    return this.current !== null;
+  }
+  get currentId(): number | null {
+    return this.current?.id ?? null;
+  }
 
   show(id: number, request: FileDlgRequest): void {
     if (this.current) this.cancel('replaced by a newer dialog');
-    this.host.log?.('info', request.manage ? 'File > Manage files opens the file window' : `the engine's ${request.save ? 'Save' : 'Open'} dialog offers: ${describeFilters(request)}`);
-    if (this.host.select) { this.current = { id, request }; this.buildSelect(id, request); return; }
-    if (request.save) { this.saveNow(id, request); return; }
-    if (request.options & FOS_PICKFOLDERS) { this.settle(id, 'open', 'refused', { ok: false, reason: 'The engine asked for a folder of its own virtual volume. There is none to choose from on this computer.' }); return; }
+    this.host.log?.(
+      'info',
+      request.manage
+        ? 'File > Manage files opens the file window'
+        : `the engine's ${request.save ? 'Save' : 'Open'} dialog offers: ${describeFilters(request)}`,
+    );
+    if (this.host.select) {
+      this.current = { id, request };
+      this.buildSelect(id, request);
+      return;
+    }
+    if (request.save) {
+      this.saveNow(id, request);
+      return;
+    }
+    if (request.options & FOS_PICKFOLDERS) {
+      this.settle(id, 'open', 'refused', {
+        ok: false,
+        reason:
+          'The engine asked for a folder of its own virtual volume. There is none to choose from on this computer.',
+      });
+      return;
+    }
     this.current = { id, request };
     this.buildOpen(id, request);
   }
@@ -84,29 +127,50 @@ export class FileDialogView {
     const c = this.current;
     if (!c || c.id !== id) return;
     const kind = c.request.save ? 'save' : 'open';
-    if (!a.ok) { this.settle(id, kind, 'cancelled', a); return; }
-    this.settle(id, kind, 'answered', a, a.items.length, a.items.reduce((n, i) => n + (i.file?.size ?? 0), 0));
+    if (!a.ok) {
+      this.settle(id, kind, 'cancelled', a);
+      return;
+    }
+    this.settle(
+      id,
+      kind,
+      'answered',
+      a,
+      a.items.length,
+      a.items.reduce((n, i) => n + (i.file?.size ?? 0), 0),
+    );
   }
 
   /** a Save: the suggested name is the target (no box asks for another) */
   private saveNow(id: number, request: FileDlgRequest): void {
     const plan = planSave(request, suggestedSaveName(request));
-    if (!plan.ok) { this.host.log?.('warn', plan.reason); this.settle(id, 'save', 'refused', { ok: false, reason: plan.reason }); return; }
-    this.host.log?.('info', `the engine saves ${plan.value.name}; the browser's download gets it when the engine has written it`);
+    if (!plan.ok) {
+      this.host.log?.('warn', plan.reason);
+      this.settle(id, 'save', 'refused', { ok: false, reason: plan.reason });
+      return;
+    }
+    this.host.log?.(
+      'info',
+      `the engine saves ${plan.value.name}; the browser's download gets it when the engine has written it`,
+    );
     this.settle(id, 'save', 'answered', { ok: true, items: [{ role: 'S', path: plan.value.path }] }, 1, 0);
   }
 
   private buildOpen(id: number, request: FileDlgRequest): void {
     // no box is shown, and the input has no size: it is laid out (a chooser of an input that is not rendered is cancelled by the browser) but takes no room and is not seen
     const input = el('input', { type: 'file', id: 'filedlg-input', accept: acceptFor(request), multiple: '' });
-    input.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;opacity:0;overflow:hidden;pointer-events:none;';
+    input.style.cssText =
+      'position:fixed;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;opacity:0;overflow:hidden;pointer-events:none;';
     this.root.replaceChildren(input);
     this.input = input;
     input.addEventListener('change', () => this.chosen(id, request, Array.from(input.files ?? [])));
     input.addEventListener('cancel', () => {
       if (this.input !== input) return;
       // a chooser the browser closes within a second was not shown (no dialog came up): the request stays, and the page waits for the person's next gesture
-      if (performance.now() - this.openedAt < QUICK_CANCEL_MS) { this.openChooser(input, false); return; }
+      if (performance.now() - this.openedAt < QUICK_CANCEL_MS) {
+        this.openChooser(input, false);
+        return;
+      }
       this.cancel('cancelled by the person');
     });
     this.openChooser(input);
@@ -114,11 +178,23 @@ export class FileDialogView {
 
   /** the browser opens its chooser only from a gesture of the person: now when the browser says one was just made (and `now`), else at the next key press or click on the page */
   private openChooser(input: HTMLInputElement, now = true): void {
-    const go = (): void => { this.disarmChooser(); if (this.input === input) { this.openedAt = performance.now(); input.click(); } };
-    if (now && navigator.userActivation?.isActive) { go(); return; }
+    const go = (): void => {
+      this.disarmChooser();
+      if (this.input === input) {
+        this.openedAt = performance.now();
+        input.click();
+      }
+    };
+    if (now && navigator.userActivation?.isActive) {
+      go();
+      return;
+    }
     document.addEventListener('pointerdown', go, true);
     document.addEventListener('keydown', go, true);
-    this.disarm = () => { document.removeEventListener('pointerdown', go, true); document.removeEventListener('keydown', go, true); };
+    this.disarm = () => {
+      document.removeEventListener('pointerdown', go, true);
+      document.removeEventListener('keydown', go, true);
+    };
   }
 
   private disarmChooser(): void {
@@ -135,14 +211,30 @@ export class FileDialogView {
     const bytes = list.reduce((n, f) => n + f.size, 0);
     if (picked.length === 1 && only !== undefined) {
       const plan = planOpenFile(request, only);
-      if (!plan.ok) { this.host.log?.('warn', plan.reason); this.settle(id, 'open', 'refused', { ok: false, reason: plan.reason }); return; }
-      const items: FileDlgItem[] = plan.value.items.map((it) => ({ role: it.role, path: it.path, file: list[0] as File }));
+      if (!plan.ok) {
+        this.host.log?.('warn', plan.reason);
+        this.settle(id, 'open', 'refused', { ok: false, reason: plan.reason });
+        return;
+      }
+      const items: FileDlgItem[] = plan.value.items.map((it) => ({
+        role: it.role,
+        path: it.path,
+        file: list[0] as File,
+      }));
       this.settle(id, 'open', 'answered', { ok: true, items }, items.length, bytes);
       return;
     }
     const plan = planOpenFolder(request, picked);
-    if (!plan.ok) { this.host.log?.('warn', plan.reason); this.settle(id, 'open', 'refused', { ok: false, reason: plan.reason }); return; }
-    const items: FileDlgItem[] = plan.value.items.map((it) => ({ role: it.role, path: it.path, file: list[it.index] as File }));
+    if (!plan.ok) {
+      this.host.log?.('warn', plan.reason);
+      this.settle(id, 'open', 'refused', { ok: false, reason: plan.reason });
+      return;
+    }
+    const items: FileDlgItem[] = plan.value.items.map((it) => ({
+      role: it.role,
+      path: it.path,
+      file: list[it.index] as File,
+    }));
     this.settle(id, 'open', 'answered', { ok: true, items }, items.length, bytes);
   }
 
@@ -153,7 +245,14 @@ export class FileDialogView {
   }
 
   /** the dialog is over: the engine gets its answer, and the page forgets the request */
-  private settle(id: number, kind: 'open' | 'save', outcome: 'answered' | 'cancelled' | 'refused', answer: FileDlgAnswer, files = 0, bytes = 0): void {
+  private settle(
+    id: number,
+    kind: 'open' | 'save',
+    outcome: 'answered' | 'cancelled' | 'refused',
+    answer: FileDlgAnswer,
+    files = 0,
+    bytes = 0,
+  ): void {
     this.history.push({ id, kind, outcome, files, bytes });
     if (this.history.length > 50) this.history.shift();
     this.hide();
@@ -169,7 +268,8 @@ export class SavedFilesView {
   add(f: { name: string; guestPath: string; size: number; data: ArrayBuffer }, download = true): void {
     const i = this.files.findIndex((x) => x.guestPath.toLowerCase() === f.guestPath.toLowerCase());
     const rec = { ...f, at: Date.now() };
-    if (i >= 0) this.files[i] = rec; else this.files.push(rec);
+    if (i >= 0) this.files[i] = rec;
+    else this.files.push(rec);
     if (!download) return;
     const url = URL.createObjectURL(new Blob([f.data], { type: 'application/octet-stream' }));
     const a = el('a', { href: url, download: f.name });

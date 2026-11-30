@@ -35,10 +35,14 @@ pub struct St {
 impl St {
     fn entry() -> St {
         let mut regs = [V::Other; 16];
-        for r in 0..16 {
-            regs[r] = V::Hold(r as u8);
+        for (r, slot) in regs.iter_mut().enumerate() {
+            *slot = V::Hold(r as u8);
         }
-        St { regs, rsp: Some(0), slots: BTreeMap::new() }
+        St {
+            regs,
+            rsp: Some(0),
+            slots: BTreeMap::new(),
+        }
     }
     fn join(&mut self, o: &St) -> bool {
         let before = self.clone();
@@ -83,7 +87,10 @@ fn slot_of(st: &St, i: &Instruction) -> Option<i64> {
     if i.op_kind(1) != OpKind::Memory && i.op_kind(0) != OpKind::Memory {
         return None;
     }
-    if i.is_ip_rel_memory_operand() || i.memory_index() != Register::None || matches!(i.memory_segment(), Register::FS | Register::GS) {
+    if i.is_ip_rel_memory_operand()
+        || i.memory_index() != Register::None
+        || matches!(i.memory_segment(), Register::FS | Register::GS)
+    {
         return None;
     }
     let b = i.memory_base();
@@ -114,14 +121,24 @@ fn kill_slots(st: &mut St, off: i64, size: i64) {
 }
 
 /// One instruction.
-fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<u16>, in_of: &dyn Fn(u64) -> u16, rsp_of: &dyn Fn(u64) -> Option<i64>, ev: &mut Events) {
+#[allow(clippy::too_many_arguments)]
+fn step(
+    st: &mut St,
+    i: &Instruction,
+    va: u64,
+    fx: &mut Fx,
+    pres_of: &dyn Fn(u64) -> Option<u16>,
+    in_of: &dyn Fn(u64) -> u16,
+    rsp_of: &dyn Fn(u64) -> Option<i64>,
+    ev: &mut Events,
+) {
     use Mnemonic as M;
     let e = fx.eff(i);
     let m = i.mnemonic();
     let write_regs = |st: &mut St, w: u16| {
-        for r in 0..16 {
+        for (r, reg) in st.regs.iter_mut().enumerate() {
             if w & (1 << r) != 0 {
-                st.regs[r] = V::Other;
+                *reg = V::Other;
             }
         }
     };
@@ -188,14 +205,11 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
                 rd |= e.reads;
             }
             mark_uses(st, ev, rd & ALL_REGS);
-            let keep = match p {
-                Some(p) => p,
-                // an indirect callee: the callee-saved registers of the Win64 ABI are assumed preserved (this is the one assumption at an unknown call)
-                None => (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (0xf << 12),
-            };
-            for r in 0..16 {
+            // an indirect callee: the callee-saved registers of the Win64 ABI are assumed preserved (this is the one assumption at an unknown call)
+            let keep = p.unwrap_or((1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (0xf << 12));
+            for (r, reg) in st.regs.iter_mut().enumerate() {
                 if r != RSP && keep & (1 << r) == 0 {
-                    st.regs[r] = V::Other;
+                    *reg = V::Other;
                 }
             }
             if let Some(o) = st.rsp {
@@ -207,25 +221,23 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
                 st.rsp = st.rsp.map(|o| o + rsp_of(i.near_branch_target()).unwrap_or(0));
             }
         }
-        M::Leave => {
-            match st.regs[5] {
-                V::Rel(k) => {
-                    let v = st.slots.get(&k).copied().unwrap_or(V::Other);
-                    match v {
-                        V::Hold(q) if q == 5 => ev.restores.push((va, 5)),
-                        V::Hold(q) => ev.uses_entry |= 1 << q,
-                        _ => {}
-                    }
-                    st.regs[5] = v;
-                    st.slots.remove(&k);
-                    st.rsp = Some(k + 8);
+        M::Leave => match st.regs[5] {
+            V::Rel(k) => {
+                let v = st.slots.get(&k).copied().unwrap_or(V::Other);
+                match v {
+                    V::Hold(5) => ev.restores.push((va, 5)),
+                    V::Hold(q) => ev.uses_entry |= 1 << q,
+                    _ => {}
                 }
-                _ => {
-                    st.regs[5] = V::Other;
-                    st.rsp = None;
-                }
+                st.regs[5] = v;
+                st.slots.remove(&k);
+                st.rsp = Some(k + 8);
             }
-        }
+            _ => {
+                st.regs[5] = V::Other;
+                st.rsp = None;
+            }
+        },
         M::Mov if i.op_count() == 2 => {
             // stack slot accesses and copies of RSP
             let slot = slot_of(st, i);
@@ -233,7 +245,11 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
                 let size = i.memory_size().size() as i64;
                 match slot {
                     Some(s) => {
-                        let src = if i.op_kind(1) == OpKind::Register { gpr(i.op_register(1)) } else { None };
+                        let src = if i.op_kind(1) == OpKind::Register {
+                            gpr(i.op_register(1))
+                        } else {
+                            None
+                        };
                         kill_slots(st, s, size);
                         if size == 8 {
                             if let Some(r) = src.filter(|&r| r != RSP) {
@@ -257,8 +273,10 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
             } else if i.op_kind(0) == OpKind::Register {
                 let d = i.op_register(0);
                 let dn = gpr(d);
-                if i.op_kind(1) == OpKind::Memory && slot.is_some() && d.size() == 8 && i.memory_size().size() == 8 {
-                    let v = st.slots.get(&slot.unwrap()).copied().unwrap_or(V::Other);
+                if let Some(s) =
+                    slot.filter(|_| i.op_kind(1) == OpKind::Memory && d.size() == 8 && i.memory_size().size() == 8)
+                {
+                    let v = st.slots.get(&s).copied().unwrap_or(V::Other);
                     let r = dn.unwrap();
                     match v {
                         V::Hold(q) if q as usize == r => ev.restores.push((va, r)),
@@ -270,7 +288,11 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
                     } else {
                         st.regs[r] = v;
                     }
-                } else if i.op_kind(1) == OpKind::Register && d.size() == 8 && i.op_register(1) == Register::RSP && dn != Some(RSP) {
+                } else if i.op_kind(1) == OpKind::Register
+                    && d.size() == 8
+                    && i.op_register(1) == Register::RSP
+                    && dn != Some(RSP)
+                {
                     st.regs[dn.unwrap()] = match st.rsp {
                         Some(o) => V::Rel(o),
                         None => V::Other,
@@ -288,7 +310,11 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
                         } else {
                             write_regs(st, e.writes);
                             // decision 0261: `mov r32, imm` / `mov r64, imm` is a constant
-                            if matches!(i.op_kind(1), OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64) && d.size() >= 4 {
+                            if matches!(
+                                i.op_kind(1),
+                                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
+                            ) && d.size() >= 4
+                            {
                                 let v = i.immediate(1);
                                 st.regs[n] = V::Const(if d.size() == 4 { (v as u32) as i64 } else { v as i64 });
                             }
@@ -309,7 +335,13 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
                 if b == Register::RSP {
                     st.rsp.map(|o| V::Rel(o + disp))
                 } else {
-                    gpr(b).and_then(|bn| if let V::Rel(k) = st.regs[bn] { Some(V::Rel(k + disp)) } else { None })
+                    gpr(b).and_then(|bn| {
+                        if let V::Rel(k) = st.regs[bn] {
+                            Some(V::Rel(k + disp))
+                        } else {
+                            None
+                        }
+                    })
                 }
             } else {
                 None
@@ -327,7 +359,10 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
             }
         }
         M::Add | M::Sub if i.op_kind(0) == OpKind::Register && i.op_register(0) == Register::RSP => {
-            let imm = if matches!(i.op_kind(1), OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate8 | OpKind::Immediate32) {
+            let imm = if matches!(
+                i.op_kind(1),
+                OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate8 | OpKind::Immediate32
+            ) {
                 Some(i.immediate(1) as i64)
             } else if i.op_kind(1) == OpKind::Register && i.op_register(1).size() == 8 {
                 // decision 0261: `sub rsp, rax` after `mov eax, N; call __chkstk` (the probe preserves rax)
@@ -350,9 +385,8 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
             }
             // a store to the stack that is not a plain mov: forget the slots it may touch
             if i.op_kind(0) == OpKind::Memory {
-                match slot_of(st, i) {
-                    Some(s) => kill_slots(st, s, i.memory_size().size().max(1) as i64),
-                    None => {}
+                if let Some(s) = slot_of(st, i) {
+                    kill_slots(st, s, i.memory_size().size().max(1) as i64);
                 }
             }
             write_regs(st, e.writes);
@@ -361,7 +395,32 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
 }
 
 /// Analysis of one function. `pres_of(g)`: the preserved set of a callee (None = unknown).
-pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<u16>, in_of: &dyn Fn(u64) -> u16, rsp_of: &dyn Fn(u64) -> Option<i64>, ev: Option<&mut Events>) -> PresResult {
+pub fn analyze(
+    f: &Fun,
+    cfg: &Cfg,
+    fx: &mut Fx,
+    pres_of: &dyn Fn(u64) -> Option<u16>,
+    in_of: &dyn Fn(u64) -> u16,
+    rsp_of: &dyn Fn(u64) -> Option<i64>,
+    ev: Option<&mut Events>,
+) -> PresResult {
+    let empty = HashSet::new();
+    analyze_with_setjmp(f, cfg, fx, pres_of, in_of, rsp_of, &empty, ev)
+}
+
+/// Like `analyze`, treating `Term::Tail(g)` where `g` is in `setjmp_landings` as a balanced continuation
+/// (`c.fle_landing_run(g)` runs the rest of the frame — compiled or in `fe-interp` — and pops back to entry RSP).
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_with_setjmp(
+    f: &Fun,
+    cfg: &Cfg,
+    fx: &mut Fx,
+    pres_of: &dyn Fn(u64) -> Option<u16>,
+    in_of: &dyn Fn(u64) -> u16,
+    rsp_of: &dyn Fn(u64) -> Option<i64>,
+    setjmp_landings: &HashSet<u64>,
+    ev: Option<&mut Events>,
+) -> PresResult {
     let n = f.blocks.len();
     let mut ins: Vec<Option<St>> = vec![None; n];
     ins[0] = Some(St::entry());
@@ -406,11 +465,15 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<
                 // `ret imm16` pops the arguments as well: the callee leaves RSP imm16 bytes higher
                 let pop = {
                     let ri = f.insn(va);
-                    if ri.op_count() == 1 && ri.op_kind(0) == OpKind::Immediate16 { ri.immediate16() as i64 } else { 0 }
+                    if ri.op_count() == 1 && ri.op_kind(0) == OpKind::Immediate16 {
+                        ri.immediate16() as i64
+                    } else {
+                        0
+                    }
                 };
                 exits.push(st.rsp.map(|o| o + pop));
-                for r in 0..16 {
-                    if r != RSP && st.regs[r] != V::Hold(r as u8) {
+                for (r, &reg) in st.regs.iter().enumerate() {
+                    if r != RSP && reg != V::Hold(r as u8) {
                         pres &= !(1 << r);
                     }
                 }
@@ -418,10 +481,15 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<
             }
             step(&mut st, f.insn(va), va, fx, pres_of, in_of, rsp_of, ev);
         }
-        if matches!(&b.term, Term::TailImport(_) | Term::TailIndirect | Term::Tail(_)) && st.rsp != Some(0) {
+        if (matches!(&b.term, Term::TailImport(_) | Term::TailIndirect)
+            || matches!(&b.term, Term::Tail(g) if !setjmp_landings.contains(g)))
+            && st.rsp != Some(0)
+        {
             unbalanced = true;
         }
         match &b.term {
+            // a setjmp continuation runs the rest of this frame via c.fle_landing_run(g) and restores entry RSP
+            Term::Tail(g) if setjmp_landings.contains(g) => exits.push(Some(0)),
             // a tail jump into another function: that function's own delta is added to the offset it is entered with
             Term::Tail(g) => exits.push(st.rsp.map(|o| o + rsp_of(*g).unwrap_or(0))),
             // an import's stub or an indirect target is balanced
@@ -430,8 +498,8 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<
         }
         if matches!(&b.term, Term::TailImport(_) | Term::TailIndirect) {
             let pg: u16 = (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (0xf << 12);
-            for r in 0..16 {
-                if r != RSP && !(st.regs[r] == V::Hold(r as u8) && pg & (1 << r) != 0) {
+            for (r, &reg) in st.regs.iter().enumerate() {
+                if r != RSP && !(reg == V::Hold(r as u8) && pg & (1 << r) != 0) {
                     pres &= !(1 << r);
                 }
             }
@@ -444,8 +512,8 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<
         }
         if let Term::Tail(g) = b.term {
             let pg = pres_of(g).unwrap_or(0);
-            for r in 0..16 {
-                if r != RSP && !(st.regs[r] == V::Hold(r as u8) && pg & (1 << r) != 0) {
+            for (r, &reg) in st.regs.iter().enumerate() {
+                if r != RSP && !(reg == V::Hold(r as u8) && pg & (1 << r) != 0) {
                     pres &= !(1 << r);
                 }
             }
@@ -472,7 +540,12 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<
             }
         }
     };
-    PresResult { pres, unbalanced, delta, block_in: ins }
+    PresResult {
+        pres,
+        unbalanced,
+        delta,
+        block_in: ins,
+    }
 }
 
 /// The elided registers and the instructions to skip, from the events of a function.
@@ -510,9 +583,9 @@ mod tests {
     #[test]
     fn elision_keeps_pdata_saved_registers_on_stack() {
         let mut ev = Events::default();
-        ev.saves.push((0x1000, 3));    // rbx
+        ev.saves.push((0x1000, 3)); // rbx
         ev.restores.push((0x1010, 3));
-        ev.saves.push((0x1002, 6));    // rsi
+        ev.saves.push((0x1002, 6)); // rsi
         ev.restores.push((0x100e, 6));
         let pres = (1u16 << 3) | (1u16 << 6);
         let (regs_all, skip_all) = elision(&ev, pres, 0);

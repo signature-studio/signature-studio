@@ -14,7 +14,9 @@ export class DesktopView {
   private lastCursor = '';
   constructor(root: HTMLElement) {
     this.root = root;
-    const invalidate = (): void => { this.cachedRect = null; };
+    const invalidate = (): void => {
+      this.cachedRect = null;
+    };
     if (typeof ResizeObserver === 'function') new ResizeObserver(invalidate).observe(this.root);
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('resize', invalidate);
@@ -22,7 +24,9 @@ export class DesktopView {
     }
   }
 
-  onLayoutChange(fn: () => void): void { this.onLayout = fn; }
+  onLayoutChange(fn: () => void): void {
+    this.onLayout = fn;
+  }
 
   /** decision 0223: the ONE canvas of the real engine's desktop (the engine Worker shows the runtime's picture on it; the page draws nothing). It is made at the first call and fills the screen. */
   deskCanvas(): HTMLCanvasElement {
@@ -40,18 +44,32 @@ export class DesktopView {
     return canvas;
   }
 
-  setScale(scale: number): void { if (scale === this.scale) return; this.scale = scale; this.apply(); }
-  get currentScale(): number { return this.scale; }
+  setScale(scale: number): void {
+    if (scale === this.scale) return;
+    this.scale = scale;
+    this.apply();
+  }
+  get currentScale(): number {
+    return this.scale;
+  }
   setCursor(css: string): void {
     if (css === this.lastCursor) return;
     this.lastCursor = css;
     this.root.style.cursor = css;
   }
 
-  setScreen(width: number, height: number): void { if (width === this.screen.width && height === this.screen.height) return; this.screen = { width, height }; this.apply(); }
-  get screenSize(): { width: number; height: number } { return this.screen; }
+  setScreen(width: number, height: number): void {
+    if (width === this.screen.width && height === this.screen.height) return;
+    this.screen = { width, height };
+    this.apply();
+  }
+  get screenSize(): { width: number; height: number } {
+    return this.screen;
+  }
   /** the CSS size of the screen: not rounded (#1347). At 1 / devicePixelRatio it is whole device pixels; rounding it to whole CSS pixels would make the canvas differ from the device pixels. */
-  get screenCssSize(): { width: number; height: number } { return { width: this.screen.width * this.scale, height: this.screen.height * this.scale }; }
+  get screenCssSize(): { width: number; height: number } {
+    return { width: this.screen.width * this.scale, height: this.screen.height * this.scale };
+  }
   rect(): ViewRect {
     if (this.cachedRect) return this.cachedRect;
     const r = this.root.getBoundingClientRect();

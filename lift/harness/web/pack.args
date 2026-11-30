@@ -5,7 +5,7 @@ fl-engine-Oz
 --description
 lifted FL Studio engine (decision 0129 final configuration; variant Oz; one configuration (decision 0243); prune-list=prune-SM.tsv; hybrid=U)
 --host-files
-emscripten-6.0.12
+crucible-wasm-v1
 --brotli-quality
 11
 --bucket
@@ -34,8 +34,6 @@ pruned function=>This build leaves out the IPP CPU variants that the fixed CPUID
 lift/out-app/bundle
 --engine-wasm
 lift/out-app/web/engine.wasm
---glue
-lift/out-app/web/engine-glue.js
 --seed-pack
 lift/out-app/seed/seed.bin
 --dll-dir

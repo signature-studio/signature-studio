@@ -16,7 +16,8 @@ const bin = (n) => path.join(APP, 'node_modules/.bin', n);
 const stops = [];
 let status = 1;
 try {
-  if (!fs.existsSync(path.join(APP, 'dist/index.html'))) await run(bin('vite'), ['build'], { cwd: APP, env: process.env, label: 'vite build' });
+  if (!fs.existsSync(path.join(APP, 'dist/index.html')))
+    await run(bin('vite'), ['build'], { cwd: APP, env: process.env, label: 'vite build' });
 
   // fixtures
   const fx = path.join(work, 'fixtures');
@@ -28,7 +29,10 @@ try {
   fs.writeFileSync(path.join(fx, 'manifest.json'), MANIFEST_REAL); // the default manifest is for the real engine only (decision 0152)
   await putObject(work, 'blob.bin', path.join(fx, 'blob.bin'), { contentType: 'application/octet-stream' });
   await putObject(work, 'engine.wasm', path.join(fx, 'engine.wasm'), { contentType: 'application/octet-stream' }); // the Worker must still say application/wasm
-  await putObject(work, 'pre.wasm', path.join(fx, 'pre.wasm.br'), { contentType: 'application/wasm', contentEncoding: 'br' });
+  await putObject(work, 'pre.wasm', path.join(fx, 'pre.wasm.br'), {
+    contentType: 'application/wasm',
+    contentEncoding: 'br',
+  });
   await putObject(work, 'v1-0123456789ab/pinned.bin', path.join(fx, 'pinned.bin'));
   await putObject(work, 'manifest.json', path.join(fx, 'manifest.json'), { contentType: 'application/json' });
 
@@ -52,7 +56,13 @@ try {
 
   // decision 0224: a Worker whose config has no PERF_BUCKET binding (the beacon is still checked and answered 204, but says it was not stored)
   const noperf = path.join(work, 'wrangler.noperf.jsonc');
-  const base = JSON.parse(fs.readFileSync(path.join(APP, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '').replace(/,(\s*[}\]])/g, '$1'));
+  const base = JSON.parse(
+    fs
+      .readFileSync(path.join(APP, 'wrangler.jsonc'), 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '')
+      .replace(/\s\/\/ .*$/gm, '')
+      .replace(/,(\s*[}\]])/g, '$1'),
+  );
   base.main = path.join(APP, 'worker/index.ts');
   base.assets.directory = path.join(APP, 'dist');
   base.r2_buckets = base.r2_buckets.filter((b) => b.binding !== 'PERF_BUCKET');
@@ -63,8 +73,26 @@ try {
   const noperfWorker = await startWorker(nowork, {}, { config: noperf, keys });
   stops.push(noperfWorker.stop);
 
-  const env = { ...wranglerEnv(work), WORKER_DEV_WORK: work, WORKER_NOPERF_URL: noperfWorker.url, WORKER_DEV_URL: dev.url, WORKER_GUARD_URL: guard.url, WORKER_GUARD_WORK: gwork, WORKER_ACCESS_URL: access.directUrl, WORKER_CLOSED_URL: closed.directUrl, WORKER_TOKENS: path.join(work, 'tokens.json'), PATH: process.env.PATH };
-  const out = await run(bin('vitest'), ['run', '-c', 'vitest.worker.config.ts', '--reporter=verbose'], { cwd: APP, env, label: 'vitest (worker)' }).catch((e) => { process.stdout.write(String(e.message) + '\n'); throw e; });
+  const env = {
+    ...wranglerEnv(work),
+    WORKER_DEV_WORK: work,
+    WORKER_NOPERF_URL: noperfWorker.url,
+    WORKER_DEV_URL: dev.url,
+    WORKER_GUARD_URL: guard.url,
+    WORKER_GUARD_WORK: gwork,
+    WORKER_ACCESS_URL: access.directUrl,
+    WORKER_CLOSED_URL: closed.directUrl,
+    WORKER_TOKENS: path.join(work, 'tokens.json'),
+    PATH: process.env.PATH,
+  };
+  const out = await run(bin('vitest'), ['run', '-c', 'vitest.worker.config.ts', '--reporter=verbose'], {
+    cwd: APP,
+    env,
+    label: 'vitest (worker)',
+  }).catch((e) => {
+    process.stdout.write(String(e.message) + '\n');
+    throw e;
+  });
   process.stdout.write(out);
   fs.writeFileSync(path.join(work, 'jwks-hits.txt'), `JWKS server hits: ${keys.hits()}\n`);
   console.log(`JWKS server hits during the run: ${keys.hits()}`);

@@ -5,17 +5,30 @@ export function browserDisplayHost(): DisplayHost {
   return {
     now: () => performance.timeOrigin + performance.now(),
     timeOrigin: () => performance.timeOrigin,
-    requestFrame: (cb) => { requestAnimationFrame(cb); },
+    requestFrame: (cb) => {
+      requestAnimationFrame(cb);
+    },
     setTimer: (cb, ms) => setTimeout(cb, ms),
     clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     isVisible: () => document.visibilityState !== 'hidden',
-    onVisibility: (cb) => { document.addEventListener('visibilitychange', () => cb(document.visibilityState !== 'hidden')); },
+    onVisibility: (cb) => {
+      document.addEventListener('visibilitychange', () => cb(document.visibilityState !== 'hidden'));
+    },
     observe: (type, options, cb) => {
       try {
-        if (typeof PerformanceObserver === 'undefined' || !(PerformanceObserver.supportedEntryTypes ?? []).includes(type)) return false;
-        new PerformanceObserver((list) => cb(list.getEntries() as unknown as PerfEntryLike[])).observe({ type, ...options } as PerformanceObserverInit);
+        if (
+          typeof PerformanceObserver === 'undefined' ||
+          !(PerformanceObserver.supportedEntryTypes ?? []).includes(type)
+        )
+          return false;
+        new PerformanceObserver((list) => cb(list.getEntries() as unknown as PerfEntryLike[])).observe({
+          type,
+          ...options,
+        } as PerformanceObserverInit);
         return true;
-      } catch { return false; }
+      } catch {
+        return false;
+      }
     },
   };
 }

@@ -8,23 +8,50 @@ import type { LazyFileShared } from './lazy-file.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
 
 /** decision 0223: what the page hands the engine Worker for the desktop: the input ring (shared), the handshake block with the render Worker (desk-link.ts) and the port to the render Worker. The engine composes; it does not draw. */
-export interface DeskHandover { ring: SharedArrayBuffer; ctl: SharedArrayBuffer; port: MessagePort }
+export interface DeskHandover {
+  ring: SharedArrayBuffer;
+  ctl: SharedArrayBuffer;
+  port: MessagePort;
+}
 /** C-2: what the page hands the render Worker: the ONE canvas of the desktop (transferred), the port to the engine Worker and the handshake block (desk-link.ts). It draws the picture the engine composed. */
-export interface RenderHandover { canvas: OffscreenCanvas; port: MessagePort; ctl: SharedArrayBuffer }
+export interface RenderHandover {
+  canvas: OffscreenCanvas;
+  port: MessagePort;
+  ctl: SharedArrayBuffer;
+}
 
 /** #1358 (a test aid): a text the engine's memory holds, the one with the most lines: the marker it was found by, its encoding (ASCII, or UTF-16LE), the place (byte offset in the memory), and its non-empty lines */
-export interface GuestTextBest { marker: string; enc: 'ascii' | 'utf16le'; offset: number; lineCount: number; lines: string[] }
+export interface GuestTextBest {
+  marker: string;
+  enc: 'ascii' | 'utf16le';
+  offset: number;
+  lineCount: number;
+  lines: string[];
+}
 /** #1358 (a test aid): the printable runs (of at least two characters) within the radius of a place a marker was found at */
-export interface GuestTextNear { marker: string; enc: 'ascii' | 'utf16le'; offset: number; runs: string[] }
+export interface GuestTextNear {
+  marker: string;
+  enc: 'ascii' | 'utf16le';
+  offset: number;
+  runs: string[];
+}
 
 /** What the page loaded and verified for the engine (transferred to the Worker). `lazy`: the manifest's lazy files, in its order (none when absent); their bytes come later, through shared memory (lazy-file.ts), so they are not transferred. */
 export interface BundleAssets {
-  module: WebAssembly.Module; seed: Uint8Array; glue: Uint8Array; dll: Uint8Array;
+  module: WebAssembly.Module;
+  seed: Uint8Array;
+  glue?: Uint8Array;
+  dll: Uint8Array;
   lazy?: LazyFileShared[];
 }
 
 export type ToWorker =
-  | { cmd: 'init'; manifest: Manifest; assets: BundleAssets; /** the input ring and the link to the render Worker */ desk: DeskHandover }
+  | {
+      cmd: 'init';
+      manifest: Manifest;
+      assets: BundleAssets;
+      /** the input ring and the link to the render Worker */ desk: DeskHandover;
+    }
   | { cmd: 'start' }
   | { cmd: 'end-idle' }
   /** a raw input event (decision 0141). `seq` numbers the page's events; `tPage` is performance.timeOrigin + performance.now() of the page when the DOM event was handled */
@@ -66,7 +93,17 @@ export type ToRender =
  *  `buffer` is the engine's shared memory (the picture and the window surfaces are read from it), `ptr` the address of the compositor's state (or of the scene); `answers`: the inputs this change answers; `read-pixels`: a test aid asks for the picture drawn again (WebGL) */
 export type EngineToRender =
   | { t: 'desk-ready'; scene: boolean }
-  | { t: 'frame'; changed: boolean; gen: number; ptr: number; buffer?: SharedArrayBuffer; composeMs: number; ringReads: number; wakes: number; answers?: number[] }
+  | {
+      t: 'frame';
+      changed: boolean;
+      gen: number;
+      ptr: number;
+      buffer?: SharedArrayBuffer;
+      composeMs: number;
+      ringReads: number;
+      wakes: number;
+      answers?: number[];
+    }
   | { t: 'read-pixels' };
 
 /** C-2: on the same port, the render Worker to the engine Worker. `want`: compose now (the render Worker asks at its frame loop, or once in a while while the picture does not move); `resync`: the next compose reports the whole picture; `scene-mode`: the description is drawn with WebGL from now on; `pixels` / `pixels-error`: the answer to read-pixels */
@@ -79,10 +116,34 @@ export type RenderToEngine =
 
 export type FromWorker =
   | { t: 'ready'; kind: string }
-  | { t: 'mark'; name: string; /** performance.timeOrigin + performance.now() of the Worker */ abs: number; detail?: Record<string, unknown> }
+  | {
+      t: 'mark';
+      name: string;
+      /** performance.timeOrigin + performance.now() of the Worker */ abs: number;
+      detail?: Record<string, unknown>;
+    }
   | { t: 'engine-log'; stream: 'out' | 'err'; lines: string[] }
   /** the engine entered its idle: its number, the virtual clock and its next deadline in ticks, how long it ran since it was last resumed (null: first idle), what the Worker did with the input so far */
-  | { t: 'idle'; n: number; now: number; next: number; busyMs: number | null; abs: number; stats: DriverStats; queued: number; caps: { input: boolean; appview: boolean; display?: boolean }; trace?: { n: number; hash: number }[]; memBytes?: number; /** Issue #1402: the number of DwmFlush calls so far (null: a build without the count) */ dwm?: number | null; /** decision 0221: what the engine has asked of its host files so far (a bundle of the current format; the reads all happen before the first idle) */ hostFiles?: HostFileStats; /** decision 0187 (only with ?dedupe=1): rectangles omitted as unchanged / sent, pixels compared */ dedupe?: { omitted: number; sent: number; comparedPixels: number } }
+  | {
+      t: 'idle';
+      n: number;
+      now: number;
+      next: number;
+      busyMs: number | null;
+      abs: number;
+      stats: DriverStats;
+      queued: number;
+      caps: { input: boolean; appview: boolean; display?: boolean };
+      trace?: { n: number; hash: number }[];
+      memBytes?: number;
+      /** Issue #1402: the number of DwmFlush calls so far (null: a build without the count) */ dwm?: number | null;
+      /** decision 0221: what the engine has asked of its host files so far (a bundle of the current format; the reads all happen before the first idle) */ hostFiles?: HostFileStats;
+      /** decision 0187 (only with ?dedupe=1): rectangles omitted as unchanged / sent, pixels compared */ dedupe?: {
+        omitted: number;
+        sent: number;
+        comparedPixels: number;
+      };
+    }
   /** the engine was resumed (it computes until its next idle) */
   | { t: 'resume'; abs: number; why: ResumeWhy }
   /** events the engine has processed (it is idle again): when the page made them, when the Worker gave them to the engine, when the engine was idle again (all performance.timeOrigin-based ms) */
@@ -100,19 +161,44 @@ export type FromWorker =
   /** decision 0193: a file the engine saved (a Save dialog target the person named) is complete on its virtual volume; `data` is a copy of its bytes (transferred) */
   | { t: 'saved-file'; guestPath: string; name: string; size: number; data: ArrayBuffer }
   | { t: 'pong'; id: number }
-  | { t: 'desk-dump'; width: number; height: number; data: ArrayBuffer; /** the compositor's line per window drawn */ windows: string }
+  | {
+      t: 'desk-dump';
+      width: number;
+      height: number;
+      data: ArrayBuffer;
+      /** the compositor's line per window drawn */ windows: string;
+    }
   | { t: 'desk-dump-error'; message: string }
   | { t: 'guest-text'; memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }
   | { t: 'desk-gl-pixels'; width: number; height: number; data: ArrayBuffer }
   /** decision 0223: what the operating system says that is not a picture: the cursor SetCursor chose (low 32 bits of the handle, standard cursor identifier, module cursor) and the title of the foreground (active) window; sent when it changed */
-  | { t: 'osstate'; cursor: number; cursorIdc: number; cursorShared: boolean; cursorMade: boolean; title: string; /** the size of the virtual screen the guest is told (0 from a build that does not report it) */ screenW: number; screenH: number; abs: number }
+  | {
+      t: 'osstate';
+      cursor: number;
+      cursorIdc: number;
+      cursorShared: boolean;
+      cursorMade: boolean;
+      title: string;
+      /** the size of the virtual screen the guest is told (0 from a build that does not report it) */ screenW: number;
+      screenH: number;
+      abs: number;
+    }
   /** #1392: the picture of a cursor the guest loaded from one of its modules (the resource's own pixels) or made with CreateIconIndirect (its bitmaps), decision 0260; sent before each osstate that names the handle; `picture` is null when the engine has none (`why`) */
   | { t: 'cursorpic'; handle: number; why: string; picture: CursorPictureMsg | null }
   /** decision 0223: the desktop presenter's counters and the instants (performance.timeOrigin + performance.now() of the Worker) of the presents since the last report, at most every 100 ms; `windows` is the compositor's text (?debug=1 only) */
   /** decision 0272: the first minimized window that has a taskbar button, as the engine says it (fle_g3_taskbar_iconic; 0: none); sent when it changed, never by a build without the export */
   | { t: 'taskbar'; lid: number }
   /** Issue #1362: what the engine's WebView2 model was asked (its log lines, read by the Worker): the controller's rectangle (bounds: left, top, right, bottom, in the guest's pixels relative to the controller's window) and the window's client origin on the guest's screen (null when the window is not known); its visibility; a navigation (its URI, and the resource of the bundle it names: resource is the lazy file's path, or null); a message the engine posts to the page; a script the engine runs (not run by the page) */
-  | { t: 'webview2'; op: 'bounds'; left: number; top: number; right: number; bottom: number; originX: number | null; originY: number | null }
+  | {
+      t: 'webview2';
+      op: 'bounds';
+      left: number;
+      top: number;
+      right: number;
+      bottom: number;
+      originX: number | null;
+      originY: number | null;
+    }
   | { t: 'webview2'; op: 'visible'; visible: boolean }
   | { t: 'webview2'; op: 'navigate'; uri: string; resource: string | null }
   | { t: 'webview2'; op: 'post'; json: string }
@@ -127,4 +213,25 @@ export type FromWorker =
   | { t: 'clipboard-probe'; id: number }
   /** on-demand wake for a lazy file read before bulk lazy download reached it (e.g. non-English language files during boot or immediate plugin loads) */
   | { t: 'lazy-need'; path: string }
-  | { t: 'desk'; stats: { presents: number; rects: number; pixels: number; composeMs: number; putMs: number; whole: number; ringReads: number; ringFull: number; wakes: number; /** C-2: compose requests made by the render Worker's frame loop (its animation frames) / compose requests made while the picture did not move (its wake-up poll, render-worker.ts DESK_WAKE_MS) */ ticks: number; idleTicks: number; /** times the Worker stopped asking for animation frames because the picture did not change (desk2) */ sleeps: number; displayFrames?: number | null }; at: number[]; /** render-worker display timestamps (abs ms) */ displayAt?: number[]; /** the inputs the present in this message answers (decision 0223: the Worker made it in the turn that processed them) */ answers?: number[]; nWindows: number };
+  | {
+      t: 'desk';
+      stats: {
+        presents: number;
+        rects: number;
+        pixels: number;
+        composeMs: number;
+        putMs: number;
+        whole: number;
+        ringReads: number;
+        ringFull: number;
+        wakes: number;
+        /** C-2: compose requests made by the render Worker's frame loop (its animation frames) / compose requests made while the picture did not move (its wake-up poll, render-worker.ts DESK_WAKE_MS) */ ticks: number;
+        idleTicks: number;
+        /** times the Worker stopped asking for animation frames because the picture did not change (desk2) */ sleeps: number;
+        displayFrames?: number | null;
+      };
+      at: number[];
+      /** render-worker display timestamps (abs ms) */ displayAt?: number[];
+      /** the inputs the present in this message answers (decision 0223: the Worker made it in the turn that processed them) */ answers?: number[];
+      nWindows: number;
+    };

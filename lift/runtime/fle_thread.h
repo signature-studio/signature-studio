@@ -171,6 +171,12 @@ unsigned fle_thread_current(void) FLE_THREAD_REF;
 void fle_thread_sleep(const char *api, uint32_t ms) FLE_THREAD_REF;
 /* Decision 0171: a new thread that runs the C function body(arg) (see fle_thread.c); returns its handle, 0 on failure. */
 uint64_t fle_thread_spawn(void (*body)(uint64_t), uint64_t arg) FLE_THREAD_REF;
+/* Dedicated OS Web Worker pthread spawn (M3-B); falls back to cooperative fle_thread_spawn when OS workers are unavailable. Sets *is_os_out = 1 on OS worker spawn. */
+uint64_t fle_thread_spawn_os(void (*body)(uint64_t), uint64_t arg, int *is_os_out) FLE_THREAD_REF;
+/* Queue synchronization + cross-worker sent-message completion wake helpers. */
+void fle_thread_queue_lock(void) FLE_THREAD_REF;
+void fle_thread_queue_unlock(void) FLE_THREAD_REF;
+void fle_thread_sent_done(fle_sent *s) FLE_THREAD_REF;
 /* Issue #1499 (Phase B): the running thread ends with `code`, as ExitThread ends it (a program's thread that calls ExitProcess). Does not return. The first thread is not ended here. */
 void fle_thread_end_running(uint32_t code) FLE_THREAD_REF;
 /* kernel32!SwitchToThread: 1 when another thread ran, 0 when there was none ready. */

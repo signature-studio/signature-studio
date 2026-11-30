@@ -60,7 +60,6 @@ fn pe(code: &[u8]) -> Vec<u8> {
     b
 }
 
-
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok()
 }
@@ -69,7 +68,7 @@ fn have(tool: &str) -> bool {
 fn a_demoted_resolved_jump_does_not_change_the_progress_count() {
     // 0x1000: mov rax,[rip+0x1179] (slot at RVA 0x2180 = 0x401010 in the file); jmp rax   0x1010: an undecodable byte (the function is opaque), ret
     let mut code = vec![0x48, 0x8b, 0x05, 0x79, 0x11, 0x00, 0x00, 0xff, 0xe0];
-    code.extend(std::iter::repeat(0xcc).take(7));
+    code.extend(std::iter::repeat_n(0xcc, 7));
     code.extend([0x06, 0xc3]);
     let mut data = pe(&code);
     w64(&mut data, 0x980, 0x401010);
@@ -100,9 +99,17 @@ fn a_demoted_resolved_jump_does_not_change_the_progress_count() {
             ..Config::default()
         };
         let c = compile(&data, &[0x401000, 0x401010], &[], &conf).expect("compile");
-        let row = c.report.rows.iter().find(|r| r.va == 0x401000).expect("the function is in the report");
+        let row = c
+            .report
+            .rows
+            .iter()
+            .find(|r| r.va == 0x401000)
+            .expect("the function is in the report");
         assert_eq!(row.status, "ok", "{}", row.status);
-        assert_eq!(c.report.demoted_resolved_jumps, 1, "the jump to the opaque function is demoted to the lookup");
+        assert_eq!(
+            c.report.demoted_resolved_jumps, 1,
+            "the jump to the opaque function is demoted to the lookup"
+        );
         let wasm = dir.join(format!("p{}.wasm", progress.is_some() as u8));
         std::fs::write(&wasm, &c.wasm).unwrap();
         let js = dir.join("run.cjs");
@@ -110,15 +117,28 @@ fn a_demoted_resolved_jump_does_not_change_the_progress_count() {
             &js,
             "const fs=require('fs');const mem=new WebAssembly.Memory({initial:128,maximum:32768,shared:true});const dv=new DataView(mem.buffer);const m=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\
              const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};for(const i of WebAssembly.Module.imports(m)){if(i.kind!=='function')continue;imports[i.module]=imports[i.module]||{};imports[i.module][i.name]=()=>{throw new Error('unexpected '+i.name)};}\
-             let target=0n;imports.c.fle_hyb_dispatch=(va)=>{target=va;dv.setBigUint64(0x3200,dv.getBigUint64(0x3200,true)+1n,true);};\
-             const i=new WebAssembly.Instance(m,imports);dv.setBigUint64(0x3200,100n,true);dv.setBigUint64(0x402180,0x401010n,true);dv.setBigUint64(0x2000+8*4,0x80000n,true);i.exports.f_401000();\
-             console.log(dv.getBigUint64(0x3200,true).toString()+' '+target.toString(16));",
+             let target=0n;imports.c.fle_hyb_dispatch=(va)=>{target=va;dv.setBigUint64(0x2348,dv.getBigUint64(0x2348,true)+1n,true);};\
+             const i=new WebAssembly.Instance(m,imports);dv.setBigUint64(0x2348,100n,true);dv.setBigUint64(0x402180,0x401010n,true);dv.setBigUint64(0x2000+8*4,0x80000n,true);i.exports.f_401000();\
+             console.log(dv.getBigUint64(0x2348,true).toString()+' '+target.toString(16));",
         )
         .unwrap();
         let o = Command::new("node").arg(&js).arg(&wasm).output().unwrap();
-        results.push(if o.status.success() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { format!("trap: {}", String::from_utf8_lossy(&o.stderr).chars().take(400).collect::<String>()) });
+        results.push(if o.status.success() {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        } else {
+            format!(
+                "trap: {}",
+                String::from_utf8_lossy(&o.stderr).chars().take(400).collect::<String>()
+            )
+        });
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(results[0], "101 401010", "without the address the dispatch counts (the behaviour of decision 0169); results {results:?}");
-    assert_eq!(results[1], "100 401010", "with the address the count is taken back; results {results:?}");
+    assert_eq!(
+        results[0], "101 401010",
+        "without the address the dispatch counts (the behaviour of decision 0169); results {results:?}"
+    );
+    assert_eq!(
+        results[1], "100 401010",
+        "with the address the count is taken back; results {results:?}"
+    );
 }

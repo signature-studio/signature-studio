@@ -35,7 +35,10 @@ fn after(a: &Analysis, f: u64, from: u64) -> After {
             if n.rflags_read() & STATUS != 0 {
                 return After::Read;
             }
-            if (n.rflags_written() | n.rflags_cleared() | n.rflags_set() | n.rflags_undefined() | n.rflags_modified()) & STATUS != 0 {
+            if (n.rflags_written() | n.rflags_cleared() | n.rflags_set() | n.rflags_undefined() | n.rflags_modified())
+                & STATUS
+                != 0
+            {
                 break;
             }
             let near = matches!(n.op0_kind(), OpKind::NearBranch64);
@@ -77,7 +80,10 @@ pub fn read_after_call(a: &Analysis, c_path: &HashSet<u64>) -> BTreeSet<u64> {
         let mut v = Vec::new();
         for &va in a.functions.get(&f).into_iter().flatten() {
             let n = &a.insns[&va];
-            if n.flow_control() == FlowControl::Call && matches!(n.op0_kind(), OpKind::NearBranch64) && a.functions.contains_key(&n.near_branch_target()) {
+            if n.flow_control() == FlowControl::Call
+                && matches!(n.op0_kind(), OpKind::NearBranch64)
+                && a.functions.contains_key(&n.near_branch_target())
+            {
                 v.push((va + n.len() as u64, n.near_branch_target()));
             }
         }
@@ -101,7 +107,11 @@ pub fn read_after_call(a: &Analysis, c_path: &HashSet<u64>) -> BTreeSet<u64> {
         for &va in a.functions.get(&x).into_iter().flatten() {
             let n = &a.insns[&va];
             let tgt = match n.flow_control() {
-                FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch if matches!(n.op0_kind(), OpKind::NearBranch64) => Some(n.near_branch_target()),
+                FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+                    if matches!(n.op0_kind(), OpKind::NearBranch64) =>
+                {
+                    Some(n.near_branch_target())
+                }
                 FlowControl::IndirectBranch => match a.resolved.get(&va) {
                     Some(fe_decode::Resolved::Code { target, .. }) => Some(*target),
                     _ => None,

@@ -45,7 +45,7 @@ static inline void fle_seh_land(fle_seh_reg *r) {
 
 /* The state of the exception being dispatched on a thread (a pointer to a local of RaiseException's frame; NULL when none). Switched with the thread (fle_thread.c). */
 struct fle_seh_disp;
-__attribute__((weak)) struct fle_seh_disp *fle_seh_cur = 0;
+_Thread_local __attribute__((weak)) struct fle_seh_disp *fle_seh_cur = 0;
 
 /* kernel32!RaiseException / ntdll!RtlUnwindEx, reached through fle_proc.c (weak references there: a program that does not link fle_seh.c keeps the named stops of
  * decisions 0020 and 0078). Neither returns. */
@@ -55,5 +55,9 @@ void fle_seh_unwind_ex(void) __attribute__((noreturn));
 /* For tests: the number of frames the last dispatch walked in pass 1, and the number of handler calls of the last pass 2. */
 unsigned fle_seh_stat_frames(void);
 unsigned fle_seh_stat_unwind_calls(void);
+
+/* Pure-WASM entry wrappers for SEH-guarded functions and setjmp landings (native Wasm EH _setjmp in C). */
+void fle_seh_run(uint64_t func_va);
+void fle_landing_run(uint64_t land_va);
 
 #endif

@@ -12,7 +12,8 @@ export const REG_STATE_FILE = 'hkcu.log';
 /** the most bytes the saved records may take (Issue #1383: 100 MB) */
 export const REG_STATE_LIMIT = 100 * 1024 * 1024;
 const COMPACT_MIN = 4 * 1024 * 1024;
-const ACQUIRE_TRIES = 50, ACQUIRE_WAIT_MS = 100;
+const ACQUIRE_TRIES = 50,
+  ACQUIRE_WAIT_MS = 100;
 
 interface SyncAccess {
   getSize(): number;
@@ -22,7 +23,9 @@ interface SyncAccess {
   flush(): void;
   close(): void;
 }
-interface StateFile { createSyncAccessHandle(): Promise<SyncAccess> }
+interface StateFile {
+  createSyncAccessHandle(): Promise<SyncAccess>;
+}
 interface StateDir {
   getDirectoryHandle(name: string, o?: { create?: boolean }): Promise<StateDir>;
   getFileHandle(name: string, o?: { create?: boolean }): Promise<StateFile>;
@@ -42,7 +45,10 @@ export interface RegState {
 
 /** the access to the file: the browser refuses it while an earlier page's Worker still holds it (a reload), so it is asked again for a few seconds. A handle that cannot tell
  *  its size or be read (InvalidStateError, the same code the stores read as "locked": assetstore.ts) is closed and asked again the same way; the bytes are read with the handle */
-async function acquire(f: StateFile, log: (level: 'info' | 'warn', text: string) => void): Promise<{ h: SyncAccess; buf: Uint8Array }> {
+async function acquire(
+  f: StateFile,
+  log: (level: 'info' | 'warn', text: string) => void,
+): Promise<{ h: SyncAccess; buf: Uint8Array }> {
   for (let tries = 0; ; tries++) {
     let h: SyncAccess;
     try {
@@ -57,9 +63,16 @@ async function acquire(f: StateFile, log: (level: 'info' | 'warn', text: string)
       if (buf.length > 0) h.read(buf, { at: 0 });
       return { h, buf };
     } catch (e) {
-      try { h.close(); } catch { /* not open */ }
+      try {
+        h.close();
+      } catch {
+        /* not open */
+      }
       if (tries >= ACQUIRE_TRIES) throw e;
-      log('info', `the registry file's access handle could not be read (${String((e as Error)?.message ?? e).slice(0, 200)}): it is closed and asked again`);
+      log(
+        'info',
+        `the registry file's access handle could not be read (${String((e as Error)?.message ?? e).slice(0, 200)}): it is closed and asked again`,
+      );
       await new Promise((r) => setTimeout(r, ACQUIRE_WAIT_MS));
     }
   }
@@ -67,7 +80,9 @@ async function acquire(f: StateFile, log: (level: 'info' | 'warn', text: string)
 
 /** opens the saved registry of this page; null (with the reason logged) when the browser keeps no such file: the registry then starts from the seed, as before */
 export async function openRegState(log: (level: 'info' | 'warn', text: string) => void): Promise<RegState | null> {
-  const storage = (globalThis.navigator as unknown as { storage?: { getDirectory?: () => Promise<unknown> } } | undefined)?.storage;
+  const storage = (
+    globalThis.navigator as unknown as { storage?: { getDirectory?: () => Promise<unknown> } } | undefined
+  )?.storage;
   if (!storage?.getDirectory) {
     log('warn', 'the registry is not kept: this browser gives the page no file storage (OPFS)');
     return null;
@@ -104,20 +119,27 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
   };
   if (loaded.dropped > 0 || (bytes > COMPACT_MIN && bytes > 2 * j.liveBytes)) rewrite();
   const saved = j.image();
-  let broken = false, warned = false;
+  let broken = false,
+    warned = false;
   const refuse = (why: string): false => {
-    if (!warned) { warned = true; log('warn', `a change of the registry is not kept: ${why}`); }
+    if (!warned) {
+      warned = true;
+      log('warn', `a change of the registry is not kept: ${why}`);
+    }
     return false;
   };
   return {
     saved,
-    get bytes() { return bytes; },
+    get bytes() {
+      return bytes;
+    },
     put(record: Uint8Array): boolean {
       if (broken) return false;
       const r = parseRecord(record, 0);
       if (r === null || r.end !== record.length) return refuse('the record is malformed');
       if (bytes + r.bytes.length > REG_STATE_LIMIT && j.liveBytes + r.bytes.length <= REG_STATE_LIMIT) rewrite();
-      if (bytes + r.bytes.length > REG_STATE_LIMIT || j.liveBytes + r.bytes.length > REG_STATE_LIMIT) return refuse(`the saved registry would be over ${REG_STATE_LIMIT} bytes`);
+      if (bytes + r.bytes.length > REG_STATE_LIMIT || j.liveBytes + r.bytes.length > REG_STATE_LIMIT)
+        return refuse(`the saved registry would be over ${REG_STATE_LIMIT} bytes`);
       try {
         h.write(r.bytes, { at: bytes });
         h.flush();
@@ -136,10 +158,16 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
         h.truncate(0);
         h.flush();
         bytes = 0;
-      } catch { /* nothing to drop */ }
+      } catch {
+        /* nothing to drop */
+      }
     },
     close(): void {
-      try { h.close(); } catch { /* already closed */ }
+      try {
+        h.close();
+      } catch {
+        /* already closed */
+      }
     },
   };
 }

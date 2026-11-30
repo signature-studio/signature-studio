@@ -1,14 +1,20 @@
 // The engine's last words, as the measurement beacon carries them (decision 0209): when the engine stops, the beacon's `engine.exit.message` says WHY in the engine's own words ("fle: <api>: <why>", a limit of the
 // harness, an abort's VA name), so that the log of the server can tell which wall the people who use the page run into. The text comes from the lines the engine printed; it is cut to EXIT_MESSAGE_MAX characters and
 // stripped of anything that could name a person or a file of theirs (home directories, user names in paths, file names, e-mail addresses, URLs, IP addresses) BEFORE it leaves the page. Pure: lines in, text out.
-import { PERF_EXIT_EVIDENCE_MAX, PERF_EXIT_KIND_MAX, PERF_EXIT_LAST_FLE_MAX, PERF_EXIT_STOP_LINE_MAX } from '../../shared/perf.ts';
+import {
+  PERF_EXIT_EVIDENCE_MAX,
+  PERF_EXIT_KIND_MAX,
+  PERF_EXIT_LAST_FLE_MAX,
+  PERF_EXIT_STOP_LINE_MAX,
+} from '../../shared/perf.ts';
 export const EXIT_MESSAGE_MAX = 400;
 
 /** paths that belong to the virtual machine of the engine (lift/runtime/fle_env.h: C:\Windows, C:\Program Files\Image-Line\...) or to the host's own pseudo files: kept, because they say which module / file the engine asked for */
 const KEEP_WINDOWS_ROOTS = /^[A-Za-z]:\\(?:Windows|Program Files(?: \(x86\))?|ProgramData)(?:\\|$)/i;
 const KEEP_POSIX_ROOTS = /^\/(?:proc|dev|sys)(?:\/|$)/;
 /** files a person owns (a project, a sample, an archive): the name is dropped wherever it stands */
-const USER_FILE = /([^\s\\/:"'<>|*?]+)\.(flp|zip|rar|7z|wav|wave|mp3|ogg|flac|aif|aiff|mid|midi|fsc|fst|nfp|fpc|wv|m4a)\b/gi;
+const USER_FILE =
+  /([^\s\\/:"'<>|*?]+)\.(flp|zip|rar|7z|wav|wave|mp3|ogg|flac|aif|aiff|mid|midi|fsc|fst|nfp|fpc|wv|m4a)\b/gi;
 
 // A Windows path (drive letter or UNC) or an absolute POSIX path of at least two components. In a Windows path a directory name may contain spaces ("Program Files", "Jane Doe"), the last component may not, so that
 // "C:\Users\Jane Doe\x.flp failed" ends after x.flp; a colon, a comma, a semicolon or a quote ends a path (none of them can be inside a Windows file name except the comma and the semicolon, which are rare).
@@ -22,16 +28,20 @@ const pathReplacement = (p: string, keep: boolean): string => {
   if (keep) return p;
   // the trailing sentence punctuation is not part of the path
   const m = /^(.*?)([.,;:)\]]*)$/.exec(p) as RegExpExecArray;
-  const body = m[1] as string, tail = m[2] as string;
+  const body = m[1] as string,
+    tail = m[2] as string;
   const ext = /\.([A-Za-z0-9]{1,5})$/.exec(body)?.[1];
   return `<path>${ext ? `.${ext}` : ''}${tail}`;
 };
 
 /** the text with the personal parts removed (idempotent) and cut to `max` characters; control characters and line breaks become single spaces */
 export function sanitizeEngineText(text: string, max = EXIT_MESSAGE_MAX): string {
+  // oxlint-disable-next-line eslint/no-control-regex -- strip control chars from guest diagnostic output
   let s = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ');
   s = s.replace(URL_RE, '<url>').replace(EMAIL, '<email>');
-  s = s.replace(WIN_PATH, (p) => pathReplacement(p, KEEP_WINDOWS_ROOTS.test(p) && !/^[A-Za-z]:\\Users(?:\\|$)/i.test(p)));
+  s = s.replace(WIN_PATH, (p) =>
+    pathReplacement(p, KEEP_WINDOWS_ROOTS.test(p) && !/^[A-Za-z]:\\Users(?:\\|$)/i.test(p)),
+  );
   s = s.replace(POSIX_PATH, (p) => pathReplacement(p, KEEP_POSIX_ROOTS.test(p)));
   s = s.replace(USER_FILE, '<file>.$2').replace(IPV4, '<ip>');
   s = s.replace(/ {2,}/g, ' ').trim();
@@ -42,7 +52,12 @@ const stripStream = (l: string): string => l.replace(/^\[err\] ?/, '');
 const stripFruity = (l: string): string => l.replace(/^fruity: /, '');
 
 /** Issue #1380: the stop report's facts that the message does not keep, as the beacon carries them in engine.exit.stop: the engine's last "fle: " line, the stop line, the abort kind, and the size of the wasm memory at the stop ("wf1:" line) */
-export interface EngineStop { lastFle: string | null; stopLine: string; abortKind: string | null; memoryBytes: number | null }
+export interface EngineStop {
+  lastFle: string | null;
+  stopLine: string;
+  abortKind: string | null;
+  memoryBytes: number | null;
+}
 
 const STOP_PREFIX = '== stop: ';
 const KIND_PREFIX = 'abort kind: ';
@@ -56,7 +71,11 @@ const MEMORY = /linear memory now (\d+) bytes/;
  */
 export function engineStopFacts(lines: readonly string[]): { stop: EngineStop | null; evidence: string | null } {
   const from = Math.max(0, lines.length - 2000);
-  let fle: string | null = null, stop: string | null = null, kind: string | null = null, mem: number | null = null, evidence: string | null = null;
+  let fle: string | null = null,
+    stop: string | null = null,
+    kind: string | null = null,
+    mem: number | null = null,
+    evidence: string | null = null;
   for (let i = lines.length - 1; i >= from; i--) {
     const raw = stripStream(lines[i] as string);
     const l = stripFruity(raw);
@@ -67,16 +86,30 @@ export function engineStopFacts(lines: readonly string[]): { stop: EngineStop | 
     if (mem === null && l.startsWith('wf1:') && (m = MEMORY.exec(l))) mem = Number(m[1]);
     if (evidence === null && raw.startsWith(EVIDENCE_START)) evidence = raw;
   }
-  const clean = (s: string | null, max: number): string | null => (s === null ? null : sanitizeEngineText(s, max) || null);
+  const clean = (s: string | null, max: number): string | null =>
+    s === null ? null : sanitizeEngineText(s, max) || null;
   return {
-    stop: stop === null ? null : { lastFle: clean(fle, PERF_EXIT_LAST_FLE_MAX), stopLine: sanitizeEngineText(stop, PERF_EXIT_STOP_LINE_MAX), abortKind: clean(kind, PERF_EXIT_KIND_MAX), memoryBytes: mem },
+    stop:
+      stop === null
+        ? null
+        : {
+            lastFle: clean(fle, PERF_EXIT_LAST_FLE_MAX),
+            stopLine: sanitizeEngineText(stop, PERF_EXIT_STOP_LINE_MAX),
+            abortKind: clean(kind, PERF_EXIT_KIND_MAX),
+            memoryBytes: mem,
+          },
     evidence: clean(evidence, PERF_EXIT_EVIDENCE_MAX),
   };
 }
 
-export interface ExitFacts { reason: string; code: number; message: string }
+export interface ExitFacts {
+  reason: string;
+  code: number;
+  message: string;
+}
 
-const IMPORT_LINE = /^fruity: the stop is in the lifted thunk f_[0-9a-f]+ \([^)]*\) = `jmp \[IAT slot\]` of import (\S+)/;
+const IMPORT_LINE =
+  /^fruity: the stop is in the lifted thunk f_[0-9a-f]+ \([^)]*\) = `jmp \[IAT slot\]` of import (\S+)/;
 const STACK_LINE = /^fruity: guest stack at rsp \(return address[^)]*\):\s*(0x[0-9a-f]+)/;
 
 /**
@@ -87,8 +120,11 @@ const STACK_LINE = /^fruity: guest stack at rsp \(return address[^)]*\):\s*(0x[0
  */
 export function engineExitMessage(lines: readonly string[], info: ExitFacts | null): string | null {
   const from = Math.max(0, lines.length - 2000);
-  let runtime: string | null = null, wall: string | null = null, stop: string | null = null;
-  let imp: string | null = null, ret: string | null = null;
+  let runtime: string | null = null,
+    wall: string | null = null,
+    stop: string | null = null;
+  let imp: string | null = null,
+    ret: string | null = null;
   for (let i = lines.length - 1; i >= from && runtime === null; i--) {
     const l = stripFruity(stripStream(lines[i] as string));
     if (l.startsWith('runtime message: ')) runtime = l.slice('runtime message: '.length);
@@ -101,7 +137,8 @@ export function engineExitMessage(lines: readonly string[], info: ExitFacts | nu
       else if (ret === null && (m = STACK_LINE.exec(raw))) ret = m[1] as string;
     }
   }
-  const first = runtime ?? wall ?? stop ?? (info && info.reason === 'trap' ? (info.message.split('\n')[0] ?? '') : null);
+  const first =
+    runtime ?? wall ?? stop ?? (info && info.reason === 'trap' ? (info.message.split('\n')[0] ?? '') : null);
   if (first === null) return null;
   const main = sanitizeEngineText(first, 10000);
   const api = imp ? (imp.split('!')[1] ?? imp) : null;

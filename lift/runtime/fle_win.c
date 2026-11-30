@@ -16,6 +16,7 @@
 #include "fle_runtime.h"
 #include "fle_dispatch.h"
 #include "fle_host.h"
+#include "fle_futex.h"
 #include "fle_env.h"
 #include "fle_imports.h"
 #include "fle_modules.h"
@@ -138,8 +139,16 @@ typedef struct {
 
 static win *tab;
 static uint64_t tab_n, tab_cap;
+static uint32_t fle_win_tab_lock;
 static int64_t fle_win_owner_tid;
 static uint32_t buffered_paint_init_count;     /* decision 0119: BufferedPaintInit calls not yet matched by BufferedPaintUnInit (the latter is not answered) */
+
+/* Issue #1578: the window table is being written, between fle_win_table_begin and fle_win_table_end (the brackets of apply_pos_ex, CreateWindowExW, ShowWindow and destroy_tree: each ends before the
+ * first window procedure that the bracket's function calls). Counted, so that brackets nest. fle_thread.c offers the desk's compose at a slice end of a callback only while this is 0. */
+static unsigned table_writing;
+void fle_win_table_begin(void) { table_writing++; }
+void fle_win_table_end(void) { if (table_writing) table_writing--; }
+unsigned fle_win_table_writing(void) { return table_writing; }
 
 static void fle_win_check_thread(const char *api)
 {
@@ -277,6 +286,8 @@ static uint64_t thunk_target(const char *api, uint64_t proc, const fle_sys_regio
  * finds a value that is not a function entry (fle_dispatch_miss asks fle_win_try_thunk first and only that), so the slots are answered here, before the thunk shape check: 1 and the method has run, or 0 and the check goes on. The
  * generated code, and with it every object compiled from it, is not changed. */
 int fle_com_try_slot(uint64_t va) __attribute__((weak));
+/* Virtual ASIO driver (fle_asio.c, FLE_ASIO_SLOT_BASE). */
+int fle_asio_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1355: the method slots of the WebView2 model (fle_webview2.c, its own range: FLE_WV2_SLOT_BASE) are answered the same way. */
 int fle_wv2_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1395: runtime-answered GetProcAddress exports (fle_modules.c, FLE_RT_PROC_BASE). */
@@ -294,6 +305,7 @@ int fle_win_try_thunk(uint64_t va)
     uint64_t jump;
 
     if (fle_com_try_slot && fle_com_try_slot(va)) return 1;
+    if (fle_asio_try_slot && fle_asio_try_slot(va)) return 1;
     if (fle_wv2_try_slot && fle_wv2_try_slot(va)) return 1;
     if (fle_modules_try_proc && fle_modules_try_proc(va)) return 1;
     if (!(fle_realmod_jmp_thunk && fle_realmod_jmp_thunk(va, &jump))) {
@@ -1070,15 +1082,18 @@ void fle_imp_SendMessageW(void)
     uint64_t h = R[1], wp = R[8], lp = R[9];
     uint32_t msg = (uint32_t)R[2];
     int64_t i;
+    unsigned owner = 0u;
 
-    fle_win_check_thread(api);
     if (h == FLE_HWND_BROADCAST) fle_stop(api, "hWnd is HWND_BROADCAST (0xffff): sending to all top-level windows is not modelled (decision 0119)");
+    fle_spin_lock(&fle_win_tab_lock);
     i = live_index(h);
+    if (i >= 0) owner = tab[i].owner;
+    fle_spin_unlock(&fle_win_tab_lock);
     if (i < 0) {
         invalid_window();
         return;
     }
-    if (fle_thread_current && tab[i].owner != fle_thread_current()) {
+    if (fle_thread_current && owner != fle_thread_current()) {
         /* Decision 0122 (Learn SendMessage: "If the specified window was created by a different thread, the system switches to that thread and calls the appropriate window procedure. Messages sent
          * between threads are processed only when the receiving thread executes message retrieval code. The sending thread is blocked until the receiving thread processes the message. However, the
          * sending thread will process incoming nonqueued messages while waiting for its message to be processed."): the message is queued as a sent message of the owner, the sender waits, and the
@@ -1090,11 +1105,12 @@ void fle_imp_SendMessageW(void)
         sm.msg = msg;
         sm.wp = wp;
         sm.lp = lp;
-        fle_thread_send(tab[i].owner, &sm);
-        fle_thread_wait_sent(api, &sm, tab[i].owner);
+        fle_thread_send(owner, &sm);
+        fle_thread_wait_sent(api, &sm, owner);
         R[0] = sm.result;
         return;
     }
+    fle_win_check_thread(api);
     /* Gate redundant CM_ACTIONUPDATE (0xB03F) sweeps during uninterrupted playback or 1000Hz cursor motion: run immediately on state-changing messages and for 500 ms post-input, else at most once per 200 ms. */
     if (msg == 0xB03Fu) {
         if (g_action_allowed_gen != g_action_sweep_gen) {
@@ -1544,11 +1560,17 @@ void fle_imp_CreateWindowExW(void)
     if (tab_n + 2 >= FLE_WIN_REGION_SIZE / FLE_WIN_HANDLE_STEP) fle_stop(api, "the window handle region is exhausted");
     if (tab_n >= tab_cap) {
         uint64_t nc = tab_cap ? tab_cap * 2 : 16;
-        win *n = (win *)realloc(tab, nc * sizeof *tab);
+        win *n;
 
-        if (!n) fle_stop(api, "out of memory");
+        fle_spin_lock(&fle_win_tab_lock);
+        n = (win *)realloc(tab, nc * sizeof *tab);
+        if (!n) {
+            fle_spin_unlock(&fle_win_tab_lock);
+            fle_stop(api, "out of memory");
+        }
         tab = n;
         tab_cap = nc;
+        fle_spin_unlock(&fle_win_tab_lock);
     }
     /* The position and size (Learn CreateWindowExW, X and nWidth): CW_USEDEFAULT is valid only for overlapped windows; for a pop-up or child window the position and the size are zero. For an overlapped window (neither
      * WS_POPUP nor WS_CHILD) the default is a CHOICE WITHOUT A SOURCE: the page says "the system selects the default position" and "a default width that extends from the initial x-coordinate to the right edge of the screen" and
@@ -1575,6 +1597,7 @@ void fle_imp_CreateWindowExW(void)
             }
         }
     }
+    fle_win_table_begin();   /* Issue #1578: the new record is written with no window procedure called, until WM_NCCREATE */
     idx = tab_n++;
     memset(&tab[idx], 0, sizeof tab[idx]);
     tab[idx].lid = next_lid++;
@@ -1634,6 +1657,7 @@ void fle_imp_CreateWindowExW(void)
 
     if (fle_callback_borrow_push) fle_callback_borrow_push(cs, sp, &b_lo, &b_hi);
     R[4] = cs;
+    fle_win_table_end();
 
     r = call_wndproc(api, tab[idx].wndproc, h, FLE_WM_NCCREATE, 0, cs);
     if (r == 0) {
@@ -2146,8 +2170,11 @@ void fle_win_process_sent(const char *api)
 
         if (i >= 0) callwndproc_hooks(i, sm->hwnd, sm->msg, sm->wp, sm->lp);
         sm->result = i >= 0 ? call_wndproc(api, tab[i].wndproc, sm->hwnd, sm->msg, sm->wp, sm->lp) : 0;
-        sm->done = 1;
-        fle_thread_wake_check();
+        if (fle_thread_sent_done) fle_thread_sent_done(sm);
+        else {
+            sm->done = 1;
+            fle_thread_wake_check();
+        }
     }
 }
 
@@ -2184,19 +2211,20 @@ void fle_imp_PostMessageW(void)
     unsigned to;
     int64_t i;
 
-    fle_win_check_thread(api);
     need_scheduler(api);
     if (h == FLE_HWND_BROADCAST) fle_stop(api, "hWnd is HWND_BROADCAST (0xffff): posting to all top-level windows is not modelled (decision 0122)");
     if (msg == FLE_WM_QUIT_ID) fle_stop(api, "WM_QUIT through PostMessageW: the page says to use PostQuitMessage and does not say what the call does (decision 0122)");
     if (h == 0) {
         to = fle_thread_current();
     } else {
+        fle_spin_lock(&fle_win_tab_lock);
         i = live_index(h);
+        to = (i >= 0) ? tab[i].owner : 0u;
+        fle_spin_unlock(&fle_win_tab_lock);
         if (i < 0) {
             invalid_window();
             return;
         }
-        to = tab[i].owner;
     }
     if (!fle_thread_post(to, h, msg, wp, lp)) {
         fle_set_last_error(FLE_ERROR_NOT_ENOUGH_QUOTA_W);
@@ -2240,15 +2268,19 @@ void fle_imp_GetMessageW(void)
     }
     for (;;) {
         int pos;
+        fle_tmsg m;
 
         fle_win_process_sent(api);
+        if (fle_thread_queue_lock) fle_thread_queue_lock();
         pos = fle_thread_queue_find(q, fh, fmin, fmax);
         if (pos >= 0) {
-            fle_tmsg m = fle_thread_queue_remove(q, pos);
-
+            m = fle_thread_queue_remove(q, pos);
+            q->changebits = 0;
+        }
+        if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+        if (pos >= 0) {
             action_note_msg(m.msg);
             fill_msg(pmsg, &m);
-            q->changebits = 0;
             R[0] = 1;
             return;
         }
@@ -2260,23 +2292,33 @@ void fle_imp_GetMessageW(void)
             if (fle_win_synth_message(fle_thread_current(), fh, fmin, fmax, 1, 0xFFFFu, &sm)) {
                 action_note_msg(sm.msg);
                 fill_msg(pmsg, &sm);
+                if (fle_thread_queue_lock) fle_thread_queue_lock();
                 q->changebits = 0;
+                if (fle_thread_queue_unlock) fle_thread_queue_unlock();
                 R[0] = 1;
                 return;
             }
         }
-        if (q->quit) {
-            fle_tmsg m;
-
-            memset(&m, 0, sizeof m);
-            m.msg = FLE_WM_QUIT_ID;
-            m.wp = (uint64_t)(int64_t)q->quit_code;
-            action_note_msg(m.msg);
-            fill_msg(pmsg, &m);
-            q->quit = 0;
-            q->changebits = 0;
-            R[0] = 0;
-            return;
+        {
+            int has_quit = 0;
+            int32_t qcode = 0;
+            if (fle_thread_queue_lock) fle_thread_queue_lock();
+            if (q->quit) {
+                has_quit = 1;
+                qcode = q->quit_code;
+                q->quit = 0;
+                q->changebits = 0;
+            }
+            if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+            if (has_quit) {
+                memset(&m, 0, sizeof m);
+                m.msg = FLE_WM_QUIT_ID;
+                m.wp = (uint64_t)(int64_t)qcode;
+                action_note_msg(m.msg);
+                fill_msg(pmsg, &m);
+                R[0] = 0;
+                return;
+            }
         }
         fle_thread_wait_message(api, 1, fh, fmin, fmax);
     }
@@ -2320,15 +2362,21 @@ void fle_imp_PeekMessageW(void)
     q = fle_thread_queue(fle_thread_current(), 1);
     if (!filter_ok(fh)) fle_stop(api, "hWnd is not a live window of the calling thread, NULL or -1: the page gives no failure value for PeekMessage (decision 0122)");
     if (want_sent) fle_win_process_sent(api);
-    pos = want_post ? fle_thread_queue_find(q, fh, fmin, fmax) : -1;
-    if (pos >= 0) {
-        fle_tmsg m = (rm & FLE_PM_REMOVE) ? fle_thread_queue_remove(q, pos) : q->q[(q->head + (uint32_t)pos) % q->cap];
-
-        action_note_msg(m.msg);
-        fill_msg(pmsg, &m);
-        q->changebits = 0;
-        R[0] = 1;
-        return;
+    {
+        fle_tmsg m;
+        if (fle_thread_queue_lock) fle_thread_queue_lock();
+        pos = want_post ? fle_thread_queue_find(q, fh, fmin, fmax) : -1;
+        if (pos >= 0) {
+            m = (rm & FLE_PM_REMOVE) ? fle_thread_queue_remove(q, pos) : q->q[(q->head + (uint32_t)pos) % q->cap];
+            q->changebits = 0;
+        }
+        if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+        if (pos >= 0) {
+            action_note_msg(m.msg);
+            fill_msg(pmsg, &m);
+            R[0] = 1;
+            return;
+        }
     }
     {
         fle_tmsg sm;
@@ -2336,7 +2384,9 @@ void fle_imp_PeekMessageW(void)
         if (fle_win_synth_message(fle_thread_current(), fh, fmin, fmax, (rm & FLE_PM_REMOVE) != 0, qs, &sm)) {
             action_note_msg(sm.msg);
             fill_msg(pmsg, &sm);
+            if (fle_thread_queue_lock) fle_thread_queue_lock();
             q->changebits = 0;
+            if (fle_thread_queue_unlock) fle_thread_queue_unlock();
             R[0] = 1;
             return;
         }
@@ -2419,7 +2469,6 @@ void fle_imp_PostThreadMessageW(void)
     int idx;
     fle_tqueue *q;
 
-    fle_win_check_thread(api);
     need_scheduler(api);
     idx = fle_thread_index_of_vid(id);
     q = idx >= 0 && !fle_thread_is_done((unsigned)idx) ? fle_thread_queue((unsigned)idx, 0) : NULL;
@@ -2429,9 +2478,11 @@ void fle_imp_PostThreadMessageW(void)
         return;
     }
     if (msg == FLE_WM_QUIT_ID) {
+        if (fle_thread_queue_lock) fle_thread_queue_lock();
         q->quit = 1;
         q->quit_code = (int32_t)(uint32_t)wp;
         q->changebits |= FLE_QS_POSTMESSAGE_W | FLE_QS_ALLPOSTMESSAGE_W;
+        if (fle_thread_queue_unlock) fle_thread_queue_unlock();
         fle_thread_wake_check();
         R[0] = 1;
         return;
@@ -2597,9 +2648,16 @@ static uint64_t send_to(const char *api, int64_t i, uint32_t msg, uint64_t wp, u
 void fle_imp_IsWindow(void)
 {
     uint64_t h = R[1];
+    int ok;
 
-    fle_win_check_thread("IsWindow");
-    R[0] = (h == FLE_DESKTOP_HANDLE || live_index(h) >= 0) ? 1u : 0u;
+    if (h == FLE_DESKTOP_HANDLE) {
+        R[0] = 1u;
+        return;
+    }
+    fle_spin_lock(&fle_win_tab_lock);
+    ok = live_index(h) >= 0;
+    fle_spin_unlock(&fle_win_tab_lock);
+    R[0] = ok ? 1u : 0u;
 }
 
 /* user32!IsWindowVisible: BOOL f(HWND rcx). Learn: nonzero when the window, its parent, its parent's parent ... have WS_VISIBLE. An invalid handle: 0 (the page's "Otherwise, the return value is zero"; the last error is
@@ -3979,6 +4037,7 @@ static void apply_pos_ex(const char *api, int64_t i, uint64_t after, int32_t x, 
             fle_stop(api, why);
         }
     }
+    fle_win_table_begin();   /* Issue #1578: no window procedure is called until the table is whole (the end before WM_NCCALCSIZE) */
     nafter = fle_ld(wp + 8, 8);
     nx = (int32_t)fle_ld(wp + 16, 4);
     ny = (int32_t)fle_ld(wp + 20, 4);
@@ -4073,6 +4132,7 @@ static void apply_pos_ex(const char *api, int64_t i, uint64_t after, int32_t x, 
     if (!(zflags & FLE_SWP_NOZORDER) && !(flags & FLE_SWP_NOOWNERZORDER) && !tab[i].msgonly) owner_z_fix(i);
     if (nflags & FLE_SWP_SHOWWINDOW) tab[i].style |= FLE_WS_VISIBLE, tab[i].visible = 1, tab[i].ever_shown = 1;
     if (nflags & FLE_SWP_HIDEWINDOW) tab[i].style &= ~FLE_WS_VISIBLE, tab[i].visible = 0;
+    fle_win_table_end();
     if (sized || (nflags & FLE_SWP_FRAMECHANGED)) {
         /* WM_NCCALCSIZE with wParam FALSE: lParam a RECT, the proposed window rectangle on entry (Learn); the answer must be 0. The window rectangle is in the coordinates of the parent's client area or the screen: the same
          * numbers as the stored position. */
@@ -4564,6 +4624,7 @@ void fle_imp_ShowWindow(void)
             if (change) tab[i].restore_max = restore_max;
         }
         if (was != now || change) {
+            fle_win_table_begin();   /* Issue #1578: the flags of the change are written before WM_SHOWWINDOW */
             if (now) {
                 tab[i].style |= FLE_WS_VISIBLE;
                 tab[i].visible = 1;
@@ -4571,6 +4632,7 @@ void fle_imp_ShowWindow(void)
             swp = FLE_SWP_NOZORDER | FLE_SWP_NOACTIVATE | (was == now ? 0u : now ? FLE_SWP_SHOWWINDOW : FLE_SWP_HIDEWINDOW);
             if (change) swp |= FLE_SWP_FRAMECHANGED;
             if (!do_rect) swp |= FLE_SWP_NOMOVE | FLE_SWP_NOSIZE;
+            fle_win_table_end();
             /* WM_SHOWWINDOW first (the page: it is sent when the visibility state is changed by ShowWindow), then the position change notices */
             if (was != now && cmd != FLE_SW_SHOWNORMAL && !silent) (void)send_to(api, i, FLE_WM_SHOWWINDOW, now ? 1u : 0u, 0);   /* Learn WM_SHOWWINDOW: "not sent ... when the SW_SHOWNORMAL flag is specified in the call to the ShowWindow function" */
             {
@@ -5295,10 +5357,12 @@ static void destroy_tree(const char *api, int64_t i)
     if (fle_gdc_window_destroyed) fle_gdc_window_destroyed(handle_of(i));
     if (fle_layered_window_destroyed) fle_layered_window_destroyed(handle_of(i));   /* decision 0140 */
     if (fle_raster_window_destroyed && tab[i].parent < 0) fle_raster_window_destroyed(tab[i].lid);     /* decision 0126 (S-surface-life): the surface is that of a top-level window and goes with it */
+    fle_win_table_begin();   /* Issue #1578: the window leaves the z-order and is not live, with no window procedure called in between */
     zl_remove(i);
     tab[i].live = 0;
     tab[i].destroyed = 1;
     tab[i].visible = 0;
+    fle_win_table_end();
     free(tab[i].updr);   /* decision 0247 */
     tab[i].updr = NULL;
 }

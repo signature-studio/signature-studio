@@ -59,7 +59,10 @@ fn dir64_entries_only_in_file_order() {
     let img = build(&r, r.len() as u32);
     let pe = Pe::parse(&img).unwrap();
     let base = 0x1_4000_0000u64;
-    assert_eq!(pe.dir64_relocation_vas().unwrap(), vec![base + 0x1008, base + 0x1018, base + 0x5ff8]);
+    assert_eq!(
+        pe.dir64_relocation_vas().unwrap(),
+        vec![base + 0x1008, base + 0x1018, base + 0x5ff8]
+    );
 }
 
 #[test]

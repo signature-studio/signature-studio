@@ -37,22 +37,48 @@ export const BURST_MS = 2000;
 export const BURST_PERIOD_MS = 60_000;
 export type DisplayMode = 'burst' | 'continuous';
 
-const round = (x: number, d: number): number => { const k = 10 ** d; return Math.round(x * k) / k; };
+const round = (x: number, d: number): number => {
+  const k = 10 ** d;
+  return Math.round(x * k) / k;
+};
 const r2 = (x: number | null): number | null => (x === null ? null : round(x, 2));
 
 // ---- quantiles over exact values or over a histogram ----
 
-export interface Q { n: number; mean: number | null; max: number | null; q(p: number): number | null; countAbove(x: number): number; countAtMost(x: number): number }
+export interface Q {
+  n: number;
+  mean: number | null;
+  max: number | null;
+  q(p: number): number | null;
+  countAbove(x: number): number;
+  countAtMost(x: number): number;
+}
 
 export class ArrayQ implements Q {
   readonly sorted: number[];
-  constructor(values: readonly number[]) { this.sorted = values.slice().sort((a, b) => a - b); }
-  get n(): number { return this.sorted.length; }
-  get mean(): number | null { return this.n ? this.sorted.reduce((a, b) => a + b, 0) / this.n : null; }
-  get max(): number | null { return this.n ? (this.sorted[this.n - 1] as number) : null; }
-  q(p: number): number | null { return percentile(this.sorted, p); }
-  countAbove(x: number): number { let c = 0; for (const v of this.sorted) if (v > x) c++; return c; }
-  countAtMost(x: number): number { return this.n - this.countAbove(x); }
+  constructor(values: readonly number[]) {
+    this.sorted = values.slice().sort((a, b) => a - b);
+  }
+  get n(): number {
+    return this.sorted.length;
+  }
+  get mean(): number | null {
+    return this.n ? this.sorted.reduce((a, b) => a + b, 0) / this.n : null;
+  }
+  get max(): number | null {
+    return this.n ? (this.sorted[this.n - 1] as number) : null;
+  }
+  q(p: number): number | null {
+    return percentile(this.sorted, p);
+  }
+  countAbove(x: number): number {
+    let c = 0;
+    for (const v of this.sorted) if (v > x) c++;
+    return c;
+  }
+  countAtMost(x: number): number {
+    return this.n - this.countAbove(x);
+  }
 }
 
 /** a histogram of non-negative values: bins of `binMs` up to `rangeMs`, one overflow count; the exact sum, maximum and count */
@@ -64,7 +90,11 @@ export class Hist implements Q {
   over = 0;
   readonly binMs: number;
   readonly rangeMs: number;
-  constructor(binMs: number, rangeMs: number) { this.binMs = binMs; this.rangeMs = rangeMs; this.counts = new Uint32Array(Math.ceil(rangeMs / binMs)); }
+  constructor(binMs: number, rangeMs: number) {
+    this.binMs = binMs;
+    this.rangeMs = rangeMs;
+    this.counts = new Uint32Array(Math.ceil(rangeMs / binMs));
+  }
   add(v: number): void {
     if (!(v >= 0) || !Number.isFinite(v)) return;
     this.n++;
@@ -74,28 +104,45 @@ export class Hist implements Q {
     if (i >= this.counts.length) this.over++;
     else this.counts[i] = (this.counts[i] as number) + 1;
   }
-  get mean(): number | null { return this.n ? this.sum / this.n : null; }
-  get max(): number | null { return this.n ? this.maxV : null; }
+  get mean(): number | null {
+    return this.n ? this.sum / this.n : null;
+  }
+  get max(): number | null {
+    return this.n ? this.maxV : null;
+  }
   /** nearest rank (as percentile()): the midpoint of the bin that holds the value of that rank; p = 100 is the exact maximum; a rank in the overflow answers the range's edge (the true value is at least that) */
   q(p: number): number | null {
     if (this.n === 0) return null;
     if (p >= 100) return this.maxV;
     const rank = Math.max(1, Math.ceil((p / 100) * this.n));
     let c = 0;
-    for (let i = 0; i < this.counts.length; i++) { c += this.counts[i] as number; if (c >= rank) return (i + 0.5) * this.binMs; }
+    for (let i = 0; i < this.counts.length; i++) {
+      c += this.counts[i] as number;
+      if (c >= rank) return (i + 0.5) * this.binMs;
+    }
     return this.rangeMs;
   }
   /** values at or above x (bin granularity: x is taken to a bin edge) */
   countAbove(x: number): number {
     let c = this.over;
-    for (let i = Math.max(0, Math.ceil(x / this.binMs - 1e-9)); i < this.counts.length; i++) c += this.counts[i] as number;
+    for (let i = Math.max(0, Math.ceil(x / this.binMs - 1e-9)); i < this.counts.length; i++)
+      c += this.counts[i] as number;
     return c;
   }
-  countAtMost(x: number): number { return this.n - this.countAbove(x); }
+  countAtMost(x: number): number {
+    return this.n - this.countAbove(x);
+  }
 }
 
-export interface Q3 { n: number; p50: number | null; p95: number | null; max: number | null }
-export function q3(q: Q): Q3 | null { return q.n === 0 ? null : { n: q.n, p50: r2(q.q(50)), p95: r2(q.q(95)), max: r2(q.max) }; }
+export interface Q3 {
+  n: number;
+  p50: number | null;
+  p95: number | null;
+  max: number | null;
+}
+export function q3(q: Q): Q3 | null {
+  return q.n === 0 ? null : { n: q.n, p50: r2(q.q(50)), p95: r2(q.q(95)), max: r2(q.max) };
+}
 
 // ---- the rAF side ----
 
@@ -104,7 +151,10 @@ export interface RafSummary {
   n: number;
   /** rAF callbacks per visible second (null: no visible time yet) */
   perSecond: number | null;
-  medianMs: number | null; p95Ms: number | null; p99Ms: number | null; maxMs: number | null;
+  medianMs: number | null;
+  p95Ms: number | null;
+  p99Ms: number | null;
+  maxMs: number | null;
   /** 1000 / median interval: the rate the page was served */
   hz: number | null;
   /** 1000 / the 10th percentile interval: the rate of the fastest cluster */
@@ -119,18 +169,26 @@ export interface RafSummary {
 export function binCounts(q: Q): number[] {
   const out: number[] = [];
   let prev = 0;
-  for (const e of RAF_BIN_EDGES_MS) { const c = q.countAtMost(e); out.push(c - prev); prev = c; }
+  for (const e of RAF_BIN_EDGES_MS) {
+    const c = q.countAtMost(e);
+    out.push(c - prev);
+    prev = c;
+  }
   out.push(q.n - prev);
   return out;
 }
 
 /** `callbacks` and `visibleMs` give the per-second rate; the intervals give the rest */
 export function summarizeRaf(q: Q, callbacks: number, visibleMs: number): RafSummary {
-  const med = q.q(50), p10 = q.q(10);
+  const med = q.q(50),
+    p10 = q.q(10);
   return {
     n: q.n,
     perSecond: visibleMs > 0 ? round((callbacks / visibleMs) * 1000, 2) : null,
-    medianMs: r2(med), p95Ms: r2(q.q(95)), p99Ms: r2(q.q(99)), maxMs: r2(q.max),
+    medianMs: r2(med),
+    p95Ms: r2(q.q(95)),
+    p99Ms: r2(q.q(99)),
+    maxMs: r2(q.max),
     hz: med !== null && med > 0 ? round(1000 / med, 1) : null,
     peakHz: p10 !== null && p10 > 0 ? round(1000 / p10, 1) : null,
     slow: med === null ? 0 : q.countAbove(med * SLOW_FACTOR),
@@ -158,7 +216,15 @@ export interface CanvasSummary {
 
 // ---- long tasks and slow input events ----
 
-export interface LongTaskSummary { supported: boolean; total: number; maxMs: number | null; sumMs: number; sinceIdle: number | null; maxSinceIdleMs: number | null; recent30s: number }
+export interface LongTaskSummary {
+  supported: boolean;
+  total: number;
+  maxMs: number | null;
+  sumMs: number;
+  sinceIdle: number | null;
+  maxSinceIdleMs: number | null;
+  recent30s: number;
+}
 export interface EventTimingSummary {
   supported: boolean;
   /** only events that took at least this long (input to the next paint, rounded to 8 ms by the browser) are reported by the API */
@@ -171,7 +237,12 @@ export interface EventTimingSummary {
   firstInput: { name: string; delayMs: number; durationMs: number } | null;
 }
 
-export interface VisibilitySummary { visibleMs: number; hiddenMs: number; changes: number; visibleNow: boolean }
+export interface VisibilitySummary {
+  visibleMs: number;
+  hiddenMs: number;
+  changes: number;
+  visibleNow: boolean;
+}
 
 export interface DisplaySnapshot {
   rafSupported: boolean;
@@ -183,13 +254,29 @@ export interface DisplaySnapshot {
   visibility: VisibilitySummary;
   raf: { recent10s: RafSummary; sinceIdle: RafSummary | null; total: RafSummary; binEdgesMs: number[] };
   /** null with display method A (the Worker draws; the page cannot see it) */
-  canvas: { received: number; drawn: number; recent10s: CanvasSummary; sinceIdle: CanvasSummary | null; total: CanvasSummary; workerSent: number | null; workerOmitted: number | null } | null;
+  canvas: {
+    received: number;
+    drawn: number;
+    recent10s: CanvasSummary;
+    sinceIdle: CanvasSummary | null;
+    total: CanvasSummary;
+    workerSent: number | null;
+    workerOmitted: number | null;
+  } | null;
   longTasks: LongTaskSummary;
   events: EventTimingSummary;
 }
 
-interface Tick { t: number; dt: number | null; draws: number }
-interface DrawRec { t: number; drawMs: number; transitMs: number | null }
+interface Tick {
+  t: number;
+  dt: number | null;
+  draws: number;
+}
+interface DrawRec {
+  t: number;
+  drawMs: number;
+  transitMs: number | null;
+}
 
 /** everything accumulated over one stretch (the whole run, or since the first idle) */
 class Acc {
@@ -244,19 +331,32 @@ export class DisplayMeter {
     this.obsSince = t;
     this.obsLog.push({ t, on: visible && this.observing });
   }
-  get started(): boolean { return this.startedAt !== null; }
+  get started(): boolean {
+    return this.startedAt !== null;
+  }
 
   /** burst mode (decision 0202): the meter looks at the screen only between beginBurst() and endBurst(); call before start() */
-  useBursts(): void { this.burstMode = true; this.observing = false; }
+  useBursts(): void {
+    this.burstMode = true;
+    this.observing = false;
+  }
 
-  private visibleUntil(now: number): number { return this.visibleMs + (this.visible ? Math.max(0, now - this.visSince) : 0); }
-  private observedUntil(now: number): number { return this.obsMs + (this.visible && this.observing ? Math.max(0, now - this.obsSince) : 0); }
+  private visibleUntil(now: number): number {
+    return this.visibleMs + (this.visible ? Math.max(0, now - this.visSince) : 0);
+  }
+  private observedUntil(now: number): number {
+    return this.obsMs + (this.visible && this.observing ? Math.max(0, now - this.obsSince) : 0);
+  }
   /** (visible && observing) is about to change at `t`: close the observed stretch that was running */
   private obsChange(t: number, visible: boolean, observing: boolean): void {
-    const was = this.visible && this.observing, will = visible && observing;
+    const was = this.visible && this.observing,
+      will = visible && observing;
     if (was) this.obsMs += Math.max(0, t - this.obsSince);
     this.obsSince = t;
-    if (was !== will) { this.obsLog.push({ t, on: will }); if (this.obsLog.length > 256) this.obsLog.splice(0, this.obsLog.length - 256); }
+    if (was !== will) {
+      this.obsLog.push({ t, on: will });
+      if (this.obsLog.length > 256) this.obsLog.splice(0, this.obsLog.length - 256);
+    }
   }
   /** a burst starts at `t`: the tick chain is cut (the first tick of a burst starts no interval) */
   beginBurst(t: number): void {
@@ -276,15 +376,21 @@ export class DisplayMeter {
     this.lastTick = null;
     this.drawsSince = 0;
   }
-  get bursts(): number { return this.burstsSeen; }
+  get bursts(): number {
+    return this.burstsSeen;
+  }
 
   /** the page became visible / hidden at `t`. The tick chain is cut: the first tick after it starts no interval. */
   setVisible(visible: boolean, t: number): void {
-    if (this.startedAt === null) { this.start(t, visible); return; }
+    if (this.startedAt === null) {
+      this.start(t, visible);
+      return;
+    }
     if (visible === this.visible) return;
     const span = Math.max(0, t - this.visSince);
     this.obsChange(t, visible, this.observing);
-    if (this.visible) this.visibleMs += span; else this.hiddenMs += span;
+    if (this.visible) this.visibleMs += span;
+    else this.hiddenMs += span;
     this.visible = visible;
     this.visSince = t;
     this.changes++;
@@ -331,7 +437,9 @@ export class DisplayMeter {
   }
 
   /** the page received a frame message from the Worker */
-  received(): void { this.receivedN++; }
+  received(): void {
+    this.receivedN++;
+  }
 
   /** the page drew a window rectangle: received at `recvAt`, drawn (the calls returned) at `drawnAt`, posted by the Worker at `postedAt` (its clock; undefined: unknown) */
   draw(recvAt: number, drawnAt: number, postedAt: number | undefined): void {
@@ -348,11 +456,26 @@ export class DisplayMeter {
   private evict(now: number): void {
     const horizon = now - RECENT_MS - 1000;
     // burst mode: the ticks of the latest burst are the 'recent' window, however long ago it was
-    const tickHorizon = this.burstMode && this.lastBurstStart !== null ? Math.min(horizon, this.lastBurstStart - 1) : horizon;
-    while (this.tickHead < this.ticks.length && ((this.ticks[this.tickHead] as Tick).t < tickHorizon || this.ticks.length - this.tickHead > RING_CAP)) this.tickHead++;
-    if (this.tickHead > 2048) { this.ticks = this.ticks.slice(this.tickHead); this.tickHead = 0; }
-    while (this.drawHead < this.draws.length && ((this.draws[this.drawHead] as DrawRec).t < horizon || this.draws.length - this.drawHead > RING_CAP)) this.drawHead++;
-    if (this.drawHead > 2048) { this.draws = this.draws.slice(this.drawHead); this.drawHead = 0; }
+    const tickHorizon =
+      this.burstMode && this.lastBurstStart !== null ? Math.min(horizon, this.lastBurstStart - 1) : horizon;
+    while (
+      this.tickHead < this.ticks.length &&
+      ((this.ticks[this.tickHead] as Tick).t < tickHorizon || this.ticks.length - this.tickHead > RING_CAP)
+    )
+      this.tickHead++;
+    if (this.tickHead > 2048) {
+      this.ticks = this.ticks.slice(this.tickHead);
+      this.tickHead = 0;
+    }
+    while (
+      this.drawHead < this.draws.length &&
+      ((this.draws[this.drawHead] as DrawRec).t < horizon || this.draws.length - this.drawHead > RING_CAP)
+    )
+      this.drawHead++;
+    if (this.drawHead > 2048) {
+      this.draws = this.draws.slice(this.drawHead);
+      this.drawHead = 0;
+    }
   }
 
   /** the observed time (ms: visible and, in burst mode, inside a burst) inside [from, to] */
@@ -362,14 +485,20 @@ export class DisplayMeter {
       const seg = this.obsLog[i] as { t: number; on: boolean };
       if (!seg.on) continue;
       const end = i + 1 < this.obsLog.length ? (this.obsLog[i + 1] as { t: number }).t : to;
-      const a = Math.max(from, seg.t), b = Math.min(to, end);
+      const a = Math.max(from, seg.t),
+        b = Math.min(to, end);
       if (b > a) sum += b - a;
     }
     return sum;
   }
 
   visibility(now: number): VisibilitySummary {
-    return { visibleMs: Math.round(this.visibleUntil(now)), hiddenMs: Math.round(this.hiddenMs + (this.visible ? 0 : Math.max(0, now - this.visSince))), changes: this.changes, visibleNow: this.visible };
+    return {
+      visibleMs: Math.round(this.visibleUntil(now)),
+      hiddenMs: Math.round(this.hiddenMs + (this.visible ? 0 : Math.max(0, now - this.visSince))),
+      changes: this.changes,
+      visibleNow: this.visible,
+    };
   }
 
   private canvasOf(a: Acc): CanvasSummary {
@@ -377,15 +506,21 @@ export class DisplayMeter {
     return {
       draws: a.draws,
       drawsPerSecond: tickSeconds > 0 ? round(a.drawsInTicks / tickSeconds, 2) : null,
-      ticks: a.ticks, freshTicks: a.fresh,
+      ticks: a.ticks,
+      freshTicks: a.fresh,
       freshRatio: a.ticks > 0 ? round(a.fresh / a.ticks, 4) : null,
       freshPerSecond: tickSeconds > 0 ? round(a.fresh / tickSeconds, 2) : null,
       drawsPerFreshTick: a.fresh > 0 ? round(a.drawsInTicks / a.fresh, 2) : null,
-      drawMs: q3(a.drawMs), transitMs: q3(a.transitMs),
+      drawMs: q3(a.drawMs),
+      transitMs: q3(a.transitMs),
     };
   }
 
-  snapshot(now: number, canvasObservable: boolean, worker: { sent: number | null; omitted: number | null } = { sent: null, omitted: null }): Pick<DisplaySnapshot, 'runningMs' | 'visibility' | 'raf' | 'canvas'> {
+  snapshot(
+    now: number,
+    canvasObservable: boolean,
+    worker: { sent: number | null; omitted: number | null } = { sent: null, omitted: null },
+  ): Pick<DisplaySnapshot, 'runningMs' | 'visibility' | 'raf' | 'canvas'> {
     const started = this.startedAt ?? now;
     // the last RECENT_MS, exact; burst mode: the latest burst (what the meter saw last)
     const from = this.burstMode ? (this.lastBurstStart ?? now) - 1 : Math.max(started, now - RECENT_MS);
@@ -402,7 +537,8 @@ export class DisplayMeter {
     const recentCanvas: CanvasSummary = {
       draws: drawRecs.length,
       drawsPerSecond: dsum > 0 ? round(drawsIn / dsum, 2) : null,
-      ticks: dts.length, freshTicks: fresh,
+      ticks: dts.length,
+      freshTicks: fresh,
       freshRatio: dts.length > 0 ? round(fresh / dts.length, 4) : null,
       freshPerSecond: dsum > 0 ? round(fresh / dsum, 2) : null,
       drawsPerFreshTick: fresh > 0 ? round(drawsIn / fresh, 2) : null,
@@ -421,7 +557,17 @@ export class DisplayMeter {
       runningMs: this.startedAt === null ? 0 : Math.round(now - this.startedAt),
       visibility: this.visibility(now),
       raf,
-      canvas: canvasObservable ? { received: this.receivedN, drawn: this.drawnN, recent10s: recentCanvas, sinceIdle: this.idle ? this.canvasOf(this.idle) : null, total: this.canvasOf(this.total), workerSent: worker.sent, workerOmitted: worker.omitted } : null,
+      canvas: canvasObservable
+        ? {
+            received: this.receivedN,
+            drawn: this.drawnN,
+            recent10s: recentCanvas,
+            sinceIdle: this.idle ? this.canvasOf(this.idle) : null,
+            total: this.canvasOf(this.total),
+            workerSent: worker.sent,
+            workerOmitted: worker.omitted,
+          }
+        : null,
     };
   }
 }
@@ -442,15 +588,24 @@ export class LongTaskMeter {
     this.total++;
     this.sum += duration;
     if (duration > this.max) this.max = duration;
-    if (this.idleAt !== null && start >= this.idleAt) { this.sinceIdleN++; if (duration > this.sinceIdleMax) this.sinceIdleMax = duration; }
+    if (this.idleAt !== null && start >= this.idleAt) {
+      this.sinceIdleN++;
+      if (duration > this.sinceIdleMax) this.sinceIdleMax = duration;
+    }
     this.recent.push({ t: start, d: duration });
     if (this.recent.length > 256) this.recent.shift();
   }
-  markIdle(t: number): void { if (this.idleAt === null) this.idleAt = t; }
+  markIdle(t: number): void {
+    if (this.idleAt === null) this.idleAt = t;
+  }
   snapshot(now: number): LongTaskSummary {
     return {
-      supported: this.supported, total: this.total, maxMs: this.total ? round(this.max, 1) : null, sumMs: round(this.sum, 1),
-      sinceIdle: this.idleAt === null ? null : this.sinceIdleN, maxSinceIdleMs: this.idleAt === null || this.sinceIdleN === 0 ? null : round(this.sinceIdleMax, 1),
+      supported: this.supported,
+      total: this.total,
+      maxMs: this.total ? round(this.max, 1) : null,
+      sumMs: round(this.sum, 1),
+      sinceIdle: this.idleAt === null ? null : this.sinceIdleN,
+      maxSinceIdleMs: this.idleAt === null || this.sinceIdleN === 0 ? null : round(this.sinceIdleMax, 1),
       recent30s: this.recent.filter((x) => x.t > now - LONGTASK_RECENT_MS && x.t <= now).length,
     };
   }
@@ -458,7 +613,12 @@ export class LongTaskMeter {
 
 // ---- Event Timing ----
 
-export interface EventEntryLike { name: string; startTime: number; processingStart: number; duration: number }
+export interface EventEntryLike {
+  name: string;
+  startTime: number;
+  processingStart: number;
+  duration: number;
+}
 
 export class EventTimingMeter {
   supported = false;
@@ -470,17 +630,40 @@ export class EventTimingMeter {
     this.slowN++;
     this.delays.push(Math.max(0, e.processingStart - e.startTime));
     this.durations.push(e.duration);
-    if (this.delays.length > 2000) { this.delays.shift(); this.durations.shift(); }
+    if (this.delays.length > 2000) {
+      this.delays.shift();
+      this.durations.shift();
+    }
   }
-  addFirstInput(e: EventEntryLike): void { this.first = { name: String(e.name).slice(0, 24), delayMs: round(Math.max(0, e.processingStart - e.startTime), 1), durationMs: round(e.duration, 1) }; }
+  addFirstInput(e: EventEntryLike): void {
+    this.first = {
+      name: String(e.name).slice(0, 24),
+      delayMs: round(Math.max(0, e.processingStart - e.startTime), 1),
+      durationMs: round(e.duration, 1),
+    };
+  }
   snapshot(inputsSent: number): EventTimingSummary {
-    return { supported: this.supported, thresholdMs: EVENT_THRESHOLD_MS, slow: this.slowN, inputsSent, delayMs: q3(new ArrayQ(this.delays)), durationMs: q3(new ArrayQ(this.durations)), firstInput: this.first };
+    return {
+      supported: this.supported,
+      thresholdMs: EVENT_THRESHOLD_MS,
+      slow: this.slowN,
+      inputsSent,
+      delayMs: q3(new ArrayQ(this.delays)),
+      durationMs: q3(new ArrayQ(this.durations)),
+      firstInput: this.first,
+    };
   }
 }
 
 // ---- the browser wiring ----
 
-export interface PerfEntryLike { name: string; entryType: string; startTime: number; duration: number; processingStart?: number }
+export interface PerfEntryLike {
+  name: string;
+  entryType: string;
+  startTime: number;
+  duration: number;
+  processingStart?: number;
+}
 export interface DisplayHost {
   /** performance.timeOrigin + performance.now() */
   now(): number;
@@ -525,7 +708,9 @@ export class DisplayMonitor {
     this.periodMs = opts.periodMs ?? BURST_PERIOD_MS;
   }
 
-  get isRunning(): boolean { return this.running; }
+  get isRunning(): boolean {
+    return this.running;
+  }
 
   /** starts the rAF meter (a burst now, then the schedule below; or the continuous loop) and the observers; idempotent */
   start(): void {
@@ -537,16 +722,37 @@ export class DisplayMonitor {
     h.onVisibility((v) => this.meter.setVisible(v, h.now()));
     if (this.mode === 'continuous') {
       this.frameLoop = true;
-      const loop = (t: number): void => { this.meter.tick(t + h.timeOrigin()); h.requestFrame(loop); };
+      const loop = (t: number): void => {
+        this.meter.tick(t + h.timeOrigin());
+        h.requestFrame(loop);
+      };
       h.requestFrame(loop);
     } else {
       this.beginBurst();
       this.schedulePeriod();
     }
     const origin = (): number => h.timeOrigin();
-    this.longTasks.supported = h.observe('longtask', { buffered: true }, (list) => { for (const e of list) this.longTasks.add(e.startTime + origin(), e.duration); });
-    this.events.supported = h.observe('event', { buffered: true, durationThreshold: EVENT_THRESHOLD_MS }, (list) => { for (const e of list) this.events.add({ name: e.name, startTime: e.startTime, processingStart: e.processingStart ?? e.startTime, duration: e.duration }); });
-    h.observe('first-input', { buffered: true }, (list) => { for (const e of list) this.events.addFirstInput({ name: e.name, startTime: e.startTime, processingStart: e.processingStart ?? e.startTime, duration: e.duration }); });
+    this.longTasks.supported = h.observe('longtask', { buffered: true }, (list) => {
+      for (const e of list) this.longTasks.add(e.startTime + origin(), e.duration);
+    });
+    this.events.supported = h.observe('event', { buffered: true, durationThreshold: EVENT_THRESHOLD_MS }, (list) => {
+      for (const e of list)
+        this.events.add({
+          name: e.name,
+          startTime: e.startTime,
+          processingStart: e.processingStart ?? e.startTime,
+          duration: e.duration,
+        });
+    });
+    h.observe('first-input', { buffered: true }, (list) => {
+      for (const e of list)
+        this.events.addFirstInput({
+          name: e.name,
+          startTime: e.startTime,
+          processingStart: e.processingStart ?? e.startTime,
+          duration: e.duration,
+        });
+    });
     if (this.idleMarked) this.markIdle();
   }
 
@@ -561,7 +767,7 @@ export class DisplayMonitor {
     this.frameLoop = true;
     this.meter.beginBurst(h.now());
     const loop = (t: number): void => {
-      if (!this.bursting) return;   // the burst ended while this callback was pending: it neither counts nor asks for another
+      if (!this.bursting) return; // the burst ended while this callback was pending: it neither counts nor asks for another
       this.meter.tick(t + h.timeOrigin());
       h.requestFrame(loop);
     };
@@ -577,7 +783,10 @@ export class DisplayMonitor {
   /** the next burst after periodMs, and so on */
   private schedulePeriod(): void {
     if (this.periodTimer !== null) this.host.clearTimer(this.periodTimer);
-    this.periodTimer = this.host.setTimer(() => { this.beginBurst(); this.schedulePeriod(); }, this.periodMs);
+    this.periodTimer = this.host.setTimer(() => {
+      this.beginBurst();
+      this.schedulePeriod();
+    }, this.periodMs);
   }
 
   /** the engine's first idle: the "since the first idle" windows start now (if the monitor starts later, they start then) */
@@ -588,15 +797,35 @@ export class DisplayMonitor {
     this.meter.markIdle(t);
     this.longTasks.markIdle(t);
     // burst mode: the burst that follows the first idle, and the schedule counts from here
-    if (this.mode === 'burst' && !this.idleBurstDone) { this.idleBurstDone = true; this.beginBurst(); this.schedulePeriod(); }
+    if (this.mode === 'burst' && !this.idleBurstDone) {
+      this.idleBurstDone = true;
+      this.beginBurst();
+      this.schedulePeriod();
+    }
   }
   /** true while a requestAnimationFrame loop is going (burst mode: during a burst only) */
-  get rafLoopRunning(): boolean { return this.frameLoop; }
+  get rafLoopRunning(): boolean {
+    return this.frameLoop;
+  }
 
-  snapshot(canvasObservable: boolean, inputsSent: number, worker?: { sent: number | null; omitted: number | null }): DisplaySnapshot {
+  snapshot(
+    canvasObservable: boolean,
+    inputsSent: number,
+    worker?: { sent: number | null; omitted: number | null },
+  ): DisplaySnapshot {
     const now = this.host.now();
     const m = this.meter.snapshot(now, canvasObservable, worker);
-    return { rafSupported: this.running, mode: this.mode, burst: this.mode === 'burst' ? { onMs: this.burstMs, periodMs: this.periodMs, count: this.meter.bursts } : null, runningMs: m.runningMs, visibility: m.visibility, raf: m.raf, canvas: m.canvas, longTasks: this.longTasks.snapshot(now), events: this.events.snapshot(inputsSent) };
+    return {
+      rafSupported: this.running,
+      mode: this.mode,
+      burst: this.mode === 'burst' ? { onMs: this.burstMs, periodMs: this.periodMs, count: this.meter.bursts } : null,
+      runningMs: m.runningMs,
+      visibility: m.visibility,
+      raf: m.raf,
+      canvas: m.canvas,
+      longTasks: this.longTasks.snapshot(now),
+      events: this.events.snapshot(inputsSent),
+    };
   }
 }
 
@@ -610,8 +839,15 @@ export const DISPLAY_MET_HZ = 0.95 * DISPLAY_TARGET_HZ;
 export function hzClass(hz: number | null): number | null {
   if (hz === null || !(hz >= 50)) return null;
   const rates = [60, 75, 90, 100, 120, 144, 165, 240, 360];
-  let best = rates[0] as number, bd = Infinity;
-  for (const r of rates) { const d = Math.abs(Math.log(hz / r)); if (d < bd) { bd = d; best = r; } }
+  let best = rates[0] as number,
+    bd = Infinity;
+  for (const r of rates) {
+    const d = Math.abs(Math.log(hz / r));
+    if (d < bd) {
+      bd = d;
+      best = r;
+    }
+  }
   return bd < 0.06 ? best : null;
 }
 
@@ -636,7 +872,11 @@ export interface HzInfo {
   note: string;
 }
 
-export interface HzRequestFacts { engineEnvHz: number | null; engineHz: number; autoMeasuredHz: number | null }
+export interface HzRequestFacts {
+  engineEnvHz: number | null;
+  engineHz: number;
+  autoMeasuredHz: number | null;
+}
 
 /**
  * Does the engine's rate fit the screen? ratio = engine Hz / rAF Hz. Within 10%: match. The engine slower than the screen: the screen is not used (a 120 Hz screen with no ?hz=120). The engine faster: the screen shows at most its own rate.
@@ -645,12 +885,45 @@ export interface HzRequestFacts { engineEnvHz: number | null; engineHz: number; 
 export function hzFit(f: HzRequestFacts, raf: DisplaySnapshot['raf']): HzInfo {
   const s = raf.sinceIdle && raf.sinceIdle.n >= 30 ? raf.sinceIdle : null;
   const basisSummary = s ?? (raf.total.n >= 30 ? raf.total : null);
-  const rafHz = basisSummary?.hz ?? null, peakHz = basisSummary?.peakHz ?? null;
-  const base = { param: null, request: 'auto' as const, engineEnvHz: f.engineEnvHz, engineHz: f.engineHz, autoMeasuredHz: f.autoMeasuredHz, rafHz, peakHz, basis: basisSummary ? (s ? 'since-idle' as const : 'total' as const) : null };
+  const rafHz = basisSummary?.hz ?? null,
+    peakHz = basisSummary?.peakHz ?? null;
+  const base = {
+    param: null,
+    request: 'auto' as const,
+    engineEnvHz: f.engineEnvHz,
+    engineHz: f.engineHz,
+    autoMeasuredHz: f.autoMeasuredHz,
+    rafHz,
+    peakHz,
+    basis: basisSummary ? (s ? ('since-idle' as const) : ('total' as const)) : null,
+  };
   if (rafHz === null) return { ...base, ratio: null, fit: 'unknown', note: 'rAF の間隔がまだ足りません' };
   const ratio = round(f.engineHz / rafHz, 3);
-  if (peakHz !== null && peakHz > 1.3 * rafHz) return { ...base, ratio, fit: 'page-behind', note: `画面は約 ${Math.round(peakHz)} Hz ですが、ページの rAF は ${rafHz.toFixed(0)} 回/s しか来ていません(ページが間に合っていません)` };
-  if (ratio < 0.9) return { ...base, ratio, fit: 'engine-slower', note: `この画面は ${rafHz.toFixed(0)} Hz 相当ですが、エンジンは ${f.engineHz} Hz で描画しています` };
-  if (ratio > 1.1) return { ...base, ratio, fit: 'display-slower', note: `エンジンは ${f.engineHz} Hz で描画しますが、この画面の rAF は ${rafHz.toFixed(0)} 回/s なので、見えるのは最大 ${rafHz.toFixed(0)} fps です` };
-  return { ...base, ratio, fit: 'match', note: `エンジン ${f.engineHz} Hz と画面の rAF ${rafHz.toFixed(0)} Hz は合っています` };
+  if (peakHz !== null && peakHz > 1.3 * rafHz)
+    return {
+      ...base,
+      ratio,
+      fit: 'page-behind',
+      note: `画面は約 ${Math.round(peakHz)} Hz ですが、ページの rAF は ${rafHz.toFixed(0)} 回/s しか来ていません(ページが間に合っていません)`,
+    };
+  if (ratio < 0.9)
+    return {
+      ...base,
+      ratio,
+      fit: 'engine-slower',
+      note: `この画面は ${rafHz.toFixed(0)} Hz 相当ですが、エンジンは ${f.engineHz} Hz で描画しています`,
+    };
+  if (ratio > 1.1)
+    return {
+      ...base,
+      ratio,
+      fit: 'display-slower',
+      note: `エンジンは ${f.engineHz} Hz で描画しますが、この画面の rAF は ${rafHz.toFixed(0)} 回/s なので、見えるのは最大 ${rafHz.toFixed(0)} fps です`,
+    };
+  return {
+    ...base,
+    ratio,
+    fit: 'match',
+    note: `エンジン ${f.engineHz} Hz と画面の rAF ${rafHz.toFixed(0)} Hz は合っています`,
+  };
 }

@@ -1,12 +1,22 @@
-# Engine Build, Tier-1 E2E & Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
+# Engine Build, Tier-1 E2E, Preview & Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
 name: engine-build
 on:
   push:
-    branches: [main]
-    paths: [lift/**, patches/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
+    branches:
+      - main
+    paths:
+      - lift/**
+      - ci/**
+      - .github/workflows/engine-build.yml
+      - .github/actions/**
   pull_request:
-    branches: [main]
-    paths: [lift/**, patches/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
+    branches:
+      - main
+    paths:
+      - lift/**
+      - ci/**
+      - .github/workflows/engine-build.yml
+      - .github/actions/**
 
 env:
   NODE_OPTIONS: "--max-old-space-size=12288"
@@ -20,7 +30,7 @@ permissions:
 
 jobs:
   build-engine:
-    name: Build Engine & Bundle (Cached)
+    name: Build Engine & Bundle (Zero-emsdk Cached)
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -35,23 +45,38 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Compute content-addressed cache keys
         id: keys
-        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}" >> "$GITHUB_OUTPUT"
-      - name: Cache Rust fe-build binary & crates
+        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}" >> "$GITHUB_OUTPUT"
+      - name: Install Rust wasm32 target & lint components
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustup component add rustfmt clippy
+      - name: Cache Rust fe-build, fe-rt-rust & fe-interp targets
         id: rust-cache
         uses: runs-on/cache@v5.0.7
         with:
           path: |
             lift/target/release/fe-build
             lift/target/release/deps
+            lift/target/wasm32-unknown-unknown/release
+            lift/crates/fe-interp/target/wasm32-unknown-unknown/release
             ~/.cargo/registry/cache
           key: rust-fe-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
           restore-keys: rust-fe-build-
-      - name: Build app & fe-build + unit tests
+      - name: Rust format & clippy gates (workspace + fe-interp + wasm32)
+        run: |
+          cargo fmt --manifest-path lift/Cargo.toml --all -- --check
+          cargo fmt --manifest-path lift/crates/fe-interp/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path lift/Cargo.toml -p fe-rt-rust --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: Build app & fe-build + Rust unit tests
         run: |
           npm ci --prefix app
           npm run build --prefix app
           cargo build --release --locked --manifest-path lift/Cargo.toml
           cargo test --locked --manifest-path lift/Cargo.toml -p fe-build
+          cargo test --locked --manifest-path lift/crates/fe-interp/Cargo.toml
       - name: Cache extracted FL host tree (R2)
         id: host-cache
         uses: runs-on/cache@v5.0.7
@@ -98,15 +123,71 @@ jobs:
         with:
           path: lift/out-app/host-extra/resources/Data/Demo projects
           key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
-      - uses: emscripten-core/setup-emsdk@v16
+      - name: Restore minimal C-only wasm32 sysroot & Binaryen cache (R2)
+        id: wasm-tc
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: |
+            ${{ runner.temp }}/wasm-tc/share/wasi-sysroot
+            ${{ runner.temp }}/wasm-tc/bin/wasm-opt
+            ${{ runner.temp }}/wasm-tc/bin/wasm-merge
+          key: wasm-tc-c-only-v1-${{ hashFiles('ci/versions.env') }}
+      - name: Bootstrap emsdk (1-time cold cache miss only)
+        if: steps.wasm-tc.outputs.cache-hit != 'true'
+        uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.0
-      - name: Cache Emscripten object files (obj-cache)
+      - name: Extract minimal C-only sysroot (10 libs) & Binaryen (on miss)
+        if: steps.wasm-tc.outputs.cache-hit != 'true'
+        run: |
+          emsdk_root="${EMSDK:-$(dirname "$(dirname "$(dirname "$(command -v emcc)")")")}"
+          src="$emsdk_root/upstream/emscripten/cache/sysroot"
+          dst="$RUNNER_TEMP/wasm-tc/share/wasi-sysroot"
+          mkdir -p "$dst/include" "$dst/lib/wasm32-emscripten" "$RUNNER_TEMP/wasm-tc/bin"
+          find "$src/include" -maxdepth 1 -type f ! -name 'arm_neon.h' -exec cp -a {} "$dst/include/" \;
+          for d in arpa bits compat emscripten net netinet sys wasi; do
+            cp -a "$src/include/$d" "$dst/include/"
+          done
+          for f in crtbegin-mt.o libstubs.a libc-mt.a libc.a libdlmalloc-mt.a libdlmalloc.a libemcc-legacysjlj-mt.a libemcc-legacysjlj.a libclang_rt.builtins-mt.a libclang_rt.builtins.a; do
+            cp -a "$src/lib/wasm32-emscripten/$f" "$dst/lib/wasm32-emscripten/"
+          done
+          cp -a "$emsdk_root/upstream/bin/wasm-opt" "$emsdk_root/upstream/bin/wasm-merge" "$RUNNER_TEMP/wasm-tc/bin/"
+      - name: Install clang-20/lld-20/llvm-20 & link fixed wasm-tc toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-20 lld-20 llvm-20
+          mkdir -p "$RUNNER_TEMP/wasm-tc/bin"
+          for t in clang clang++ wasm-ld llvm-ar; do
+            ln -sf "/usr/lib/llvm-20/bin/$t" "$RUNNER_TEMP/wasm-tc/bin/$t"
+          done
+          echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"
+      - name: Cache compiled C object files (obj-cache)
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/obj-cache
-          key: obj-cache-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**') }}
-          restore-keys: obj-cache-
+          key: obj-cache-llvm20-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/hyb1/**', 'lift/harness/fruity/**') }}
+          restore-keys: obj-cache-llvm20-
+      - name: Cache content-addressed fe-wasmgen DLL modules (hyb/cache)
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/hyb/cache
+          key: hyb-cache-${{ hashFiles('ci/artifacts.lock', 'lift/crates/fe-wasmgen/**', 'lift/crates/fe-pe/**', 'lift/crates/fe-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
+          restore-keys: hyb-cache-
+      - name: Cache external VST3 plugin builds (ott/serum2/vital)
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: |
+            lift/out-app/plugins/ott
+            lift/out-app/plugins/serum2
+            lift/out-app/plugins/vital
+          key: vst-ext-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/fe-wasmgen/src/**', 'lift/crates/fe-pe/src/**', 'lift/crates/fe-decode/src/**', 'lift/crates/fe-rt-rust/src/**', 'lift/crates/fe-interp/src/**') }}
+          restore-keys: vst-ext-
+      - name: Cache Brotli-11 compressed assets (.br-cache)
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/.br-cache
+          key: br-cache-${{ hashFiles('lift/**', 'ci/**') }}
+          restore-keys: br-cache-
       - name: Build engine
         run: lift/target/release/fe-build engine
       - name: Build bundle
@@ -162,10 +243,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: smoke-dpr1, args: "--scenarios smoke --displays 4k-dpr1" }
-          - { name: smoke-dpr2, args: "--scenarios smoke --displays 4k-dpr2" }
-          - { name: regression-dpr1, args: "--scenarios regression --displays 4k-dpr1" }
-          - { name: regression-dpr2, args: "--scenarios regression --displays 4k-dpr2" }
+          - name: smoke-dpr1
+            args: "--scenarios smoke --displays 4k-dpr1"
+          - name: smoke-dpr2
+            args: "--scenarios smoke --displays 4k-dpr2"
+          - name: regression-dpr1
+            args: "--scenarios regression --displays 4k-dpr1"
+          - name: regression-dpr2
+            args: "--scenarios regression --displays 4k-dpr2"
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/setup-r2
@@ -179,9 +264,30 @@ jobs:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
 
+  deploy-preview:
+    name: Deploy PR Worker Preview (no production R2 writes)
+    needs:
+      - build-engine
+      - e2e-tier1
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+      - uses: $/.github/actions/deploy-worker
+        with:
+          sync-r2: "false"
+          preview-name: pr-${{ github.event.pull_request.number }}
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
   deploy:
     name: Deploy Production Engine Bundle + Worker
-    needs: [build-engine, e2e-tier1]
+    needs:
+      - build-engine
+      - e2e-tier1
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25

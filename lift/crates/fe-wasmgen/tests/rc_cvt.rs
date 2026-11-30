@@ -40,7 +40,10 @@ fn cvtsd2ss_helper_matches_the_host_cpu() {
         eprintln!("node is missing: skipped");
         return;
     }
-    let n: usize = std::env::var("FLE_RC_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(3_000_000);
+    let n: usize = std::env::var("FLE_RC_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3_000_000);
     let mut m = Module::default();
     rcgen::install(&mut m);
     m.exports.push(("cvtsd2ss".into(), 0, rcgen::helper(rcgen::H_CVTSD2SS)));
@@ -97,5 +100,10 @@ process.exit(mism + okbad ? 1 : 0);
     let out = Command::new("node").arg(dir.join("run.js")).arg(&dir).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     eprintln!("{}", text);
-    assert!(out.status.success(), "node: {} {}", text, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "node: {} {}",
+        text,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

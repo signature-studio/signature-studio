@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ReportThrottle } from '../../src/engine/report-throttle.ts';
 
-describe('ReportThrottle (decision 0170): what the Worker tells the page about the engine\'s idles and resumes', () => {
+describe("ReportThrottle (decision 0170): what the Worker tells the page about the engine's idles and resumes", () => {
   it('the first idle is reported at once; later idles at most once per gap', () => {
     const t = new ReportThrottle(40);
     expect(t.idle(1, 1000)).toBe(true);
@@ -16,7 +16,7 @@ describe('ReportThrottle (decision 0170): what the Worker tells the page about t
     const t = new ReportThrottle(40);
     t.idle(1, 0);
     expect(t.resume('deadline')).toBe(true);
-    expect(t.idle(2, 1)).toBe(false);             // not reported: the page still says "computing"
+    expect(t.idle(2, 1)).toBe(false); // not reported: the page still says "computing"
     expect(t.resume('deadline')).toBe(false);
     expect(t.resume('deadline')).toBe(false);
     expect(t.idle(3, 50)).toBe(true);
@@ -35,7 +35,7 @@ describe('ReportThrottle (decision 0170): what the Worker tells the page about t
     const t = new ReportThrottle(40);
     t.idle(1, 0);
     t.resume('deadline');
-    for (let n = 2; n < 20; n++) t.idle(n, n);   // short cycles, not reported
+    for (let n = 2; n < 20; n++) t.idle(n, n); // short cycles, not reported
     expect(t.idle(20, 4000)).toBe(true);
   });
 

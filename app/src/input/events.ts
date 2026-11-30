@@ -9,7 +9,13 @@ export const BTN = { L: 0, R: 1, M: 2 } as const;
 /** the virtual screen of the engine (GetSystemMetrics 1920 x 1080, 96 DPI: decision 0098) */
 export const SCREEN = { width: 1920, height: 1080 } as const;
 
-export type MouseRaw = { k: 'mouse'; kind: typeof IN.MOVE | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL; x: number; y: number; data: number };
+export type MouseRaw = {
+  k: 'mouse';
+  kind: typeof IN.MOVE | typeof IN.BDOWN | typeof IN.BUP | typeof IN.WHEEL;
+  x: number;
+  y: number;
+  data: number;
+};
 export type KeyRaw = { k: 'key'; kind: typeof IN.KDOWN | typeof IN.KUP; vk: number; scan: number; ext: number };
 /** decision 0212: the display changed to width x height (lift/runtime/fle_input.h FLE_IN_DISPLAY): not a user's input; it travels the same road so that it reaches the engine only when the engine is idle */
 export type DisplayRaw = { k: 'display'; kind: typeof IN.DISPLAY; width: number; height: number };
@@ -20,7 +26,15 @@ export type RawInput = MouseRaw | KeyRaw | DisplayRaw | SyscmdRaw;
 export const describeRaw = (r: RawInput): string => {
   if (r.k === 'display') return `display change to ${r.width}x${r.height}`;
   if (r.k === 'syscmd') return `system command 0x${r.cmd.toString(16)} for window ${r.lid}`;
-  if (r.k === 'key') return `${r.kind === IN.KDOWN ? 'key down' : 'key up'} vk 0x${r.vk.toString(16)} scan 0x${r.scan.toString(16)}${r.ext ? ' ext' : ''}`;
-  const name = r.kind === IN.MOVE ? 'move' : r.kind === IN.BDOWN ? `button ${'LRM'[r.data] ?? r.data} down` : r.kind === IN.BUP ? `button ${'LRM'[r.data] ?? r.data} up` : `wheel ${r.data}`;
+  if (r.k === 'key')
+    return `${r.kind === IN.KDOWN ? 'key down' : 'key up'} vk 0x${r.vk.toString(16)} scan 0x${r.scan.toString(16)}${r.ext ? ' ext' : ''}`;
+  const name =
+    r.kind === IN.MOVE
+      ? 'move'
+      : r.kind === IN.BDOWN
+        ? `button ${'LRM'[r.data] ?? r.data} down`
+        : r.kind === IN.BUP
+          ? `button ${'LRM'[r.data] ?? r.data} up`
+          : `wheel ${r.data}`;
   return `${name} at screen (${r.x}, ${r.y})`;
 };

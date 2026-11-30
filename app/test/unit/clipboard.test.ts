@@ -4,24 +4,43 @@ import { PageClipboard } from '../../src/engine/clipboard.ts';
 // the window of the page is a stand-in: its listeners can be fired (the page adds no element and no paste listener: Issue #1482)
 class FakeWindow {
   private readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
-  addEventListener(type: string, fn: (ev: unknown) => void): void { this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]); }
-  fire(type: string, ev: Record<string, unknown> = {}): void { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
-  types(): string[] { return [...this.listeners.keys()]; }
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+  }
+  fire(type: string, ev: Record<string, unknown> = {}): void {
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+  types(): string[] {
+    return [...this.listeners.keys()];
+  }
 }
 
-const permissions = (states: Record<string, string>) => ({ query: async ({ name }: { name: string }) => ({ state: states[name] ?? 'prompt' }) });
-const flush = async (): Promise<void> => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
+const permissions = (states: Record<string, string>) => ({
+  query: async ({ name }: { name: string }) => ({ state: states[name] ?? 'prompt' }),
+});
+const flush = async (): Promise<void> => {
+  for (let i = 0; i < 50; i++) await Promise.resolve();
+};
 
 function page(states: Record<string, string>, api: Record<string, unknown>) {
-  vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(async () => undefined), ...api }, permissions: permissions(states) });
+  vi.stubGlobal('navigator', {
+    clipboard: { writeText: vi.fn(async () => undefined), ...api },
+    permissions: permissions(states),
+  });
   const win = new FakeWindow();
   const pc = new PageClipboard();
   pc.attach(win as unknown as Window);
   return { pc, win };
 }
 
-beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('the page listens to no paste event and shows nothing (#1482)', () => {
   it('attach registers the press, key, release and focus listeners, and no paste listener', () => {
@@ -98,7 +117,9 @@ describe('a paste: GetClipboardData reads the clipboard through readText', () =>
   });
 
   it('a read the browser fails gives no text and names the failure', async () => {
-    const readText = vi.fn(async () => { throw Object.assign(new Error('Document is not focused.'), { name: 'NotAllowedError' }); });
+    const readText = vi.fn(async () => {
+      throw Object.assign(new Error('Document is not focused.'), { name: 'NotAllowedError' });
+    });
     const { pc, win } = page({ 'clipboard-read': 'granted' }, { readText });
     win.fire('pointerup', { button: 0 });
     expect(await pc.read()).toBeNull();
@@ -118,7 +139,7 @@ describe('a paste: GetClipboardData reads the clipboard through readText', () =>
   });
 });
 
-describe('FL\'s right-click question (#1406): nothing is read', () => {
+describe("FL's right-click question (#1406): nothing is read", () => {
   it('after a right button release, GetClipboardData reads nothing: the known text, or a number under prompt', async () => {
     const readText = vi.fn(async () => 'secret');
     const { pc, win } = page({ 'clipboard-read': 'prompt' }, { readText, read: vi.fn() });
@@ -193,7 +214,9 @@ describe('the permission is asked at the load (#1482)', () => {
   });
 
   it('a request the browser refuses at the load (no focus) is made again at the first press or key, once', async () => {
-    const readText = vi.fn(async () => { throw Object.assign(new Error('Document is not focused.'), { name: 'NotAllowedError' }); });
+    const readText = vi.fn(async () => {
+      throw Object.assign(new Error('Document is not focused.'), { name: 'NotAllowedError' });
+    });
     const { pc, win } = page({ 'clipboard-read': 'prompt' }, { readText });
     await pc.start();
     expect(readText).toHaveBeenCalledOnce();
@@ -208,7 +231,9 @@ describe('the permission is asked at the load (#1482)', () => {
   });
 
   it('a right press makes no request (#1503): the one refused at the load waits for a left press or a key', async () => {
-    const readText = vi.fn(async () => { throw Object.assign(new Error('Document is not focused.'), { name: 'NotAllowedError' }); });
+    const readText = vi.fn(async () => {
+      throw Object.assign(new Error('Document is not focused.'), { name: 'NotAllowedError' });
+    });
     const { pc, win } = page({ 'clipboard-read': 'prompt' }, { readText });
     await pc.start();
     win.fire('pointerdown', { button: 2 });
@@ -257,7 +282,10 @@ describe('Copy (#1389) and its refusal, silent', () => {
     expect(writeText).not.toHaveBeenCalled();
     expect(pc.state.refusal).toBe('clipboard-write: denied');
     expect(pc.state.lastWritten).toBe('FLEX (FL)');
-    vi.stubGlobal('navigator', { clipboard: { readText: vi.fn(), writeText }, permissions: permissions({ 'clipboard-write': 'granted', 'clipboard-read': 'denied' }) });
+    vi.stubGlobal('navigator', {
+      clipboard: { readText: vi.fn(), writeText },
+      permissions: permissions({ 'clipboard-write': 'granted', 'clipboard-read': 'denied' }),
+    });
     await pc.write('FLEX (FL)');
     expect(writeText).toHaveBeenCalledWith('FLEX (FL)');
     expect(pc.state.refusal).toBeNull();
@@ -266,7 +294,9 @@ describe('Copy (#1389) and its refusal, silent', () => {
   });
 
   it('a write the browser fails names the failure in state.refusal only', async () => {
-    const writeText = vi.fn(async () => { throw Object.assign(new Error('not focused'), { name: 'NotAllowedError' }); });
+    const writeText = vi.fn(async () => {
+      throw Object.assign(new Error('not focused'), { name: 'NotAllowedError' });
+    });
     const { pc } = page({ 'clipboard-write': 'granted' }, { writeText });
     await pc.write('x');
     expect(pc.state.refusal).toMatch(/NotAllowedError: not focused/);

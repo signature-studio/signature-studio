@@ -42,7 +42,7 @@
 #define MSG_MAX 2048
 #define ULL(x) ((unsigned long long)(x))
 
-extern uint64_t MM[8];
+extern _Thread_local uint64_t MM[8];
 extern uint8_t fle_df;
 
 static int on;

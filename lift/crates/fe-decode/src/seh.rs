@@ -51,29 +51,44 @@ pub fn delphi_landings(pe: &Pe<'_>, handlers: &[u32]) -> Result<SehLandings, Str
     let rfs = pe.runtime_functions().map_err(|e| format!(".pdata: {e}"))?;
     let begins: BTreeSet<u32> = rfs.iter().map(|r| r.begin_rva).collect();
     for rf in rfs {
-        let ui = pe.unwind_info(rf.unwind_rva).map_err(|e| format!("unwind info {:#x}: {e}", rf.unwind_rva))?;
+        let ui = pe
+            .unwind_info(rf.unwind_rva)
+            .map_err(|e| format!("unwind info {:#x}: {e}", rf.unwind_rva))?;
         match ui.handler_rva {
             Some(h) if handlers.contains(&h) => {}
             _ => continue,
         }
         let tail = rf.unwind_rva + 4 + 2 * ((ui.count_of_codes as u32 + 1) & !1);
         let fva = pe.rva_to_va(rf.begin_rva);
-        let hdr = pe.slice_at_rva(tail + 4, 4).map_err(|e| format!("scope table of {fva:#x}: {e}"))?;
+        let hdr = pe
+            .slice_at_rva(tail + 4, 4)
+            .map_err(|e| format!("scope table of {fva:#x}: {e}"))?;
         let n = le32(hdr, 0) as usize;
         if n > 4096 {
             return Err(format!("scope table of {fva:#x}: {n} scopes"));
         }
-        let body = pe.slice_at_rva(tail + 8, 16 * n).map_err(|e| format!("scope table of {fva:#x}: {e}"))?;
+        let body = pe
+            .slice_at_rva(tail + 8, 16 * n)
+            .map_err(|e| format!("scope table of {fva:#x}: {e}"))?;
         out.handler_functions += 1;
         for i in 0..n {
-            let (b, e, f2, f3) = (le32(body, 16 * i), le32(body, 16 * i + 4), le32(body, 16 * i + 8), le32(body, 16 * i + 12));
+            let (b, e, f2, f3) = (
+                le32(body, 16 * i),
+                le32(body, 16 * i + 4),
+                le32(body, 16 * i + 8),
+                le32(body, 16 * i + 12),
+            );
             if !(rf.begin_rva <= b && b < e && e <= rf.end_rva) {
-                return Err(format!("function {fva:#x}: scope {i} [{b:#x},{e:#x}) is not inside the function"));
+                return Err(format!(
+                    "function {fva:#x}: scope {i} [{b:#x},{e:#x}) is not inside the function"
+                ));
             }
             out.scopes += 1;
             let land = |l: u32, out: &mut SehLandings| -> Result<(), String> {
                 if !(rf.begin_rva < l && l < rf.end_rva) {
-                    return Err(format!("function {fva:#x}: scope {i}: the landing {l:#x} is not inside the function"));
+                    return Err(format!(
+                        "function {fva:#x}: scope {i}: the landing {l:#x} is not inside the function"
+                    ));
                 }
                 let v = out.by_func.entry(fva).or_default();
                 let lv = pe.rva_to_va(l);
@@ -85,22 +100,32 @@ pub fn delphi_landings(pe: &Pe<'_>, handlers: &[u32]) -> Result<SehLandings, Str
             match f2 {
                 0 => {
                     if !begins.contains(&f3) {
-                        return Err(format!("function {fva:#x}: scope {i}: the finally funclet {f3:#x} is not a .pdata function start"));
+                        return Err(format!(
+                            "function {fva:#x}: scope {i}: the finally funclet {f3:#x} is not a .pdata function start"
+                        ));
                     }
                     out.finally_scopes += 1;
                 }
-                1 => return Err(format!("function {fva:#x}: scope {i}: f2 == 1 is not a shape of the reading")),
+                1 => {
+                    return Err(format!(
+                        "function {fva:#x}: scope {i}: f2 == 1 is not a shape of the reading"
+                    ))
+                }
                 2 => {
                     land(f3, &mut out)?;
                     out.bare_except_scopes += 1;
                 }
                 _ => {
-                    let t = pe.slice_at_rva(f2, 4).map_err(|e| format!("function {fva:#x}: scope {i}: on table {f2:#x}: {e}"))?;
+                    let t = pe
+                        .slice_at_rva(f2, 4)
+                        .map_err(|e| format!("function {fva:#x}: scope {i}: on table {f2:#x}: {e}"))?;
                     let k = le32(t, 0) as usize;
                     if k > 256 {
                         return Err(format!("function {fva:#x}: scope {i}: on table with {k} entries"));
                     }
-                    let ents = pe.slice_at_rva(f2 + 4, 8 * k).map_err(|e| format!("function {fva:#x}: scope {i}: on table {f2:#x}: {e}"))?;
+                    let ents = pe
+                        .slice_at_rva(f2 + 4, 8 * k)
+                        .map_err(|e| format!("function {fva:#x}: scope {i}: on table {f2:#x}: {e}"))?;
                     for j in 0..k {
                         land(le32(ents, 8 * j + 4), &mut out)?;
                         out.typed_entries += 1;

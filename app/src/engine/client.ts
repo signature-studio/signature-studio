@@ -3,11 +3,25 @@ import type { Manifest } from '../bundle/manifest.ts';
 import { IN, type RawInput } from '../input/events.ts';
 import { browserWorkerDiagHost, diagnoseWorkerStart, isPlainWorkerStartEvent } from './worker-diag.ts';
 import { parseRequest, type FileDlgAnswer, type FileDlgRequest } from './filedlg.ts';
-import type { BundleAssets, DeskHandover, FromWorker, GuestTextBest, GuestTextNear, RenderHandover, ToRender, ToWorker } from './protocol.ts';
+import type {
+  BundleAssets,
+  DeskHandover,
+  FromWorker,
+  GuestTextBest,
+  GuestTextNear,
+  RenderHandover,
+  ToRender,
+  ToWorker,
+} from './protocol.ts';
 import { newRingBuffer, RingWriter } from '../input/ring.ts';
 import { newDeskControl } from './desk-link.ts';
 
-export interface ExitInfo { reason: 'finished' | 'stopped' | 'trap'; code: number; message: string; presents: number }
+export interface ExitInfo {
+  reason: 'finished' | 'stopped' | 'trap';
+  code: number;
+  message: string;
+  presents: number;
+}
 
 /** Issue #1502: the time the engine has, after the page is left, to close FL and run FL's shutdown (a frame: the engine is ended when it is longer) */
 export const EXIT_FRAME_MS = 4000;
@@ -67,27 +81,45 @@ export class EngineClient {
   /** decision 0223 (a test aid): the compositor's whole picture as the window table is now */
   deskDump(peek = false): Promise<{ width: number; height: number; data: ArrayBuffer; windows: string }> {
     return new Promise((res, rej) => {
-      this.dumpWaiter = (m) => { if (m.t === 'desk-dump') res({ width: m.width, height: m.height, data: m.data, windows: m.windows }); else if (m.t === 'desk-dump-error') rej(new Error(m.message)); };
+      this.dumpWaiter = (m) => {
+        if (m.t === 'desk-dump') res({ width: m.width, height: m.height, data: m.data, windows: m.windows });
+        else if (m.t === 'desk-dump-error') rej(new Error(m.message));
+      };
       this.send({ cmd: peek ? 'desk-peek' : 'desk-dump' });
     });
   }
   /** #1384 (a test aid): the window `lid` and its descendants are drawn again (the Worker's settings-redraw; nothing is answered) */
-  settingsRedraw(lid: number): void { this.send({ cmd: 'settings-redraw', lid }); }
+  settingsRedraw(lid: number): void {
+    this.send({ cmd: 'settings-redraw', lid });
+  }
   /** #1358 (a test aid): the text the engine's memory holds for the markers (read only; the Worker's guestText) */
-  guestText(markers: string[], radius = 0): Promise<{ memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }> {
+  guestText(
+    markers: string[],
+    radius = 0,
+  ): Promise<{ memBytes: number; best: GuestTextBest | null; near: GuestTextNear[] }> {
     return new Promise((res, rej) => {
-      this.dumpWaiter = (m) => { if (m.t === 'guest-text') res({ memBytes: m.memBytes, best: m.best, near: m.near }); else if (m.t === 'desk-dump-error') rej(new Error(m.message)); };
+      this.dumpWaiter = (m) => {
+        if (m.t === 'guest-text') res({ memBytes: m.memBytes, best: m.best, near: m.near });
+        else if (m.t === 'desk-dump-error') rej(new Error(m.message));
+      };
       this.send({ cmd: 'guest-text', markers, radius });
     });
   }
   /** C-6 (#1310, a test aid): the engine's window-API trace on or off (the answer is the engine's stderr, not a message) */
-  windowApiTrace(on: boolean): void { this.worker?.postMessage({ cmd: 'window-api-trace', on } satisfies ToWorker); }
+  windowApiTrace(on: boolean): void {
+    this.worker?.postMessage({ cmd: 'window-api-trace', on } satisfies ToWorker);
+  }
   /** Issue #1402: the page's measured rate of requestAnimationFrame; the engine is paced at it from its next idle */
-  setHz(hz: number): void { this.worker?.postMessage({ cmd: 'hz', hz } satisfies ToWorker); }
+  setHz(hz: number): void {
+    this.worker?.postMessage({ cmd: 'hz', hz } satisfies ToWorker);
+  }
   /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the GL canvas */
   deskGlPixels(): Promise<{ width: number; height: number; data: ArrayBuffer }> {
     return new Promise((res, rej) => {
-      this.dumpWaiter = (m) => { if (m.t === 'desk-gl-pixels') res({ width: m.width, height: m.height, data: m.data }); else if (m.t === 'desk-dump-error') rej(new Error(m.message)); };
+      this.dumpWaiter = (m) => {
+        if (m.t === 'desk-gl-pixels') res({ width: m.width, height: m.height, data: m.data });
+        else if (m.t === 'desk-dump-error') rej(new Error(m.message));
+      };
       this.renderSend({ cmd: 'desk-gl-read' });
     });
   }
@@ -97,10 +129,16 @@ export class EngineClient {
   ringStats = { viaMessage: 0, wakes: 0 };
   private wakePending = false;
 
-  constructor(events: ClientEvents) { this.events = events; }
+  constructor(events: ClientEvents) {
+    this.events = events;
+  }
 
-  private send(m: ToWorker, transfer: Transferable[] = []): void { (this.worker as Worker).postMessage(m, transfer); }
-  private renderSend(m: ToRender): void { this.render?.postMessage(m); }
+  private send(m: ToWorker, transfer: Transferable[] = []): void {
+    (this.worker as Worker).postMessage(m, transfer);
+  }
+  private renderSend(m: ToRender): void {
+    this.render?.postMessage(m);
+  }
 
   /** spawns the Workers, sends the bundle and resolves when the engine is loaded */
   async init(manifest: Manifest, assets: BundleAssets): Promise<void> {
@@ -112,7 +150,11 @@ export class EngineClient {
     w.onerror = (ev) => {
       this.events.error('worker', `${ev.message || 'the engine Worker raised an error'} (${ev.filename}:${ev.lineno})`);
       // decision 0189: a plain event (no message) = the main script was not loaded; record what the page can still learn (no retry, nothing hidden)
-      if (isPlainWorkerStartEvent(ev)) void diagnoseWorkerStart(ev, browserWorkerDiagHost(), workerCreatedAt).then((d) => { (globalThis as { __flWorkerStartFailure?: unknown }).__flWorkerStartFailure = d; this.events.log('warn', `worker start failure diagnostics: ${JSON.stringify(d)}`); });
+      if (isPlainWorkerStartEvent(ev))
+        void diagnoseWorkerStart(ev, browserWorkerDiagHost(), workerCreatedAt).then((d) => {
+          (globalThis as { __flWorkerStartFailure?: unknown }).__flWorkerStartFailure = d;
+          this.events.log('warn', `worker start failure diagnostics: ${JSON.stringify(d)}`);
+        });
     };
     w.onmessageerror = () => this.events.error('worker', 'a message from the engine Worker could not be deserialised');
     // C-2: the desktop is drawn by a second Worker (render-worker.ts); the one canvas goes to it, and the engine composes and says when the picture changed (the link is a MessageChannel between the two)
@@ -120,10 +162,15 @@ export class EngineClient {
     const r = new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module', name: 'fl-render' });
     this.render = r;
     r.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data);
-    r.onerror = (ev) => this.events.error('render', `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`);
+    r.onerror = (ev) =>
+      this.events.error('render', `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`);
     r.onmessageerror = () => this.events.error('render', 'a message from the render Worker could not be deserialised');
-    const ready = new Promise<void>((res) => { this.readyResolve = res; });
-    const transfer: Transferable[] = [assets.seed, assets.glue, assets.dll].filter((b): b is Uint8Array => b !== null).map((b) => b.buffer as ArrayBuffer);
+    const ready = new Promise<void>((res) => {
+      this.readyResolve = res;
+    });
+    const transfer: Transferable[] = [assets.seed, assets.glue, assets.dll]
+      .filter((b): b is Uint8Array => b != null)
+      .map((b) => b.buffer as ArrayBuffer);
     const off = this.events.deskCanvas().transferControlToOffscreen();
     const sab = newRingBuffer();
     this.ring = new RingWriter(sab);
@@ -139,7 +186,9 @@ export class EngineClient {
     await ready;
   }
 
-  start(): void { this.send({ cmd: 'start' }); }
+  start(): void {
+    this.send({ cmd: 'start' });
+  }
   /**
    * Issue #1385: the page is left (pagehide): the engine closes the FL main window, so FL closes the files it keeps open (the Worker's onExitRequest; once).
    * Issue #1502: the close is followed by FL's shutdown (instance->vtable[0]; a reading: the settings and the Recent list may be written there). The engine has EXIT_FRAME_MS for it;
@@ -151,20 +200,33 @@ export class EngineClient {
     this.worker.postMessage({ cmd: 'exit-request' } satisfies ToWorker);
     setTimeout(() => {
       if (this.exitInfo !== null) return;
-      this.events.log('warn', `the page is left: the engine did not end within ${EXIT_FRAME_MS / 1000} s; it is ended now`);
+      this.events.log(
+        'warn',
+        `the page is left: the engine did not end within ${EXIT_FRAME_MS / 1000} s; it is ended now`,
+      );
       this.stop();
     }, EXIT_FRAME_MS);
   }
   /** decision 0193: the person's answer to the engine's file dialog `id` (the File objects go to the Worker, which reads them into the engine's memory) */
   /** Issue #1362: the page's face of the Browser panel has loaded the document of the navigation (the engine fires its events at its next idle) */
-  webview2Loaded(): void { this.worker?.postMessage({ cmd: 'webview2-loaded' } satisfies ToWorker); }
+  webview2Loaded(): void {
+    this.worker?.postMessage({ cmd: 'webview2-loaded' } satisfies ToWorker);
+  }
   /** Issue #1362: a message the face's document posted (window.chrome.webview.postMessage) */
-  webview2Message(json: string): void { this.worker?.postMessage({ cmd: 'webview2-message', json } satisfies ToWorker); }
+  webview2Message(json: string): void {
+    this.worker?.postMessage({ cmd: 'webview2-message', json } satisfies ToWorker);
+  }
   /** #1389: the operating system's clipboard text the page read for the engine's Paste (null: none, or the page could not read it) */
-  clipboardAnswer(id: number, text: string | null): void { this.worker?.postMessage({ cmd: 'clipboard-text', id, text } satisfies ToWorker); }
+  clipboardAnswer(id: number, text: string | null): void {
+    this.worker?.postMessage({ cmd: 'clipboard-text', id, text } satisfies ToWorker);
+  }
   /** #1406: the answer to a clipboardProbe request (whether the clipboard holds text; no content is read for it) */
-  clipboardProbeAnswer(id: number, has: boolean): void { this.worker?.postMessage({ cmd: 'clipboard-probe-answer', id, has } satisfies ToWorker); }
-  answerFileDlg(id: number, answer: FileDlgAnswer): void { this.worker?.postMessage({ cmd: 'filedlg-answer', id, answer } satisfies ToWorker); }
+  clipboardProbeAnswer(id: number, has: boolean): void {
+    this.worker?.postMessage({ cmd: 'clipboard-probe-answer', id, has } satisfies ToWorker);
+  }
+  answerFileDlg(id: number, answer: FileDlgAnswer): void {
+    this.worker?.postMessage({ cmd: 'filedlg-answer', id, answer } satisfies ToWorker);
+  }
   /** a raw input event for the engine (decision 0141); `tPage` is the instant the DOM event was handled */
   sendInput(seq: number, tPage: number, ev: RawInput): void {
     // decision 0223: with display method D the event goes into the shared ring; the Worker waits on the ring while it is idle, and is woken once per frame (wakeOnFrame)
@@ -185,18 +247,34 @@ export class EngineClient {
     if (this.wakePending || !this.ring) return;
     this.wakePending = true;
     const ring = this.ring;
-    queueMicrotask(() => { this.wakePending = false; this.ringStats.wakes += ring.notify(); });
+    queueMicrotask(() => {
+      this.wakePending = false;
+      this.ringStats.wakes += ring.notify();
+    });
   }
   /**
    * The engine runs synchronously inside its wasm stack, so a running engine cannot be asked to stop: if it is idle (waiting for input) the session is ended,
    * otherwise the Worker is terminated (what the engine had drawn stays on the canvas).
    */
   stop(): void {
-    if (this.isIdle) { this.worker?.postMessage({ cmd: 'end-idle' } satisfies ToWorker); return; }
+    if (this.isIdle) {
+      this.worker?.postMessage({ cmd: 'end-idle' } satisfies ToWorker);
+      return;
+    }
     this.terminate();
-    this.finishExit({ reason: 'stopped', code: -1, message: 'the engine Worker was terminated by the page while the engine was running', presents: 0 });
+    this.finishExit({
+      reason: 'stopped',
+      code: -1,
+      message: 'the engine Worker was terminated by the page while the engine was running',
+      presents: 0,
+    });
   }
-  terminate(): void { this.worker?.terminate(); this.worker = null; this.render?.terminate(); this.render = null; }
+  terminate(): void {
+    this.worker?.terminate();
+    this.worker = null;
+    this.render?.terminate();
+    this.render = null;
+  }
 
   whenExited(): Promise<ExitInfo> {
     if (this.exitInfo) return Promise.resolve(this.exitInfo);
@@ -223,36 +301,103 @@ export class EngineClient {
 
   private onMessage(m: FromWorker): void {
     switch (m.t) {
-      case 'ready': if (this.readyResolve) { this.readyResolve(); this.readyResolve = null; } break;
-      case 'mark': this.events.mark?.(m.name, m.abs - performance.timeOrigin, m.detail); break;
-      case 'engine-log': this.events.engineLog?.(m.stream, m.lines); break;
-      case 'idle': this.isIdle = true; this.events.idle?.(m); break;
-      case 'resume': this.isIdle = false; this.events.resume?.(m); break;
-      case 'input-done': this.events.inputDone?.(m.items); break;
-      case 'input-dropped': this.events.inputDropped?.(m.seq, m.reason); break;
-      case 'log': this.events.log(m.level, m.text); break;
-      case 'exit': this.finishExit({ reason: m.reason, code: m.code, message: m.message, presents: m.presents }); break;
-      case 'error': this.events.error(m.phase, m.message); break;
-      case 'readback': case 'readback-error': { const f = this.readbacks.get(m.key); this.readbacks.delete(m.key); f?.(m); break; }
-      case 'filedlg-request': {
-        const req = parseRequest(m.request);
-        if (req === null) { this.events.log('warn', `file dialog ${m.id}: the request has a shape the page does not know; cancelled`); this.answerFileDlg(m.id, { ok: false, reason: 'unknown request' }); break; }
-        if (this.events.fileDlg) this.events.fileDlg(m.id, req); else this.answerFileDlg(m.id, { ok: false, reason: 'no dialog in this page' });
+      case 'ready':
+        if (this.readyResolve) {
+          this.readyResolve();
+          this.readyResolve = null;
+        }
+        break;
+      case 'mark':
+        this.events.mark?.(m.name, m.abs - performance.timeOrigin, m.detail);
+        break;
+      case 'engine-log':
+        this.events.engineLog?.(m.stream, m.lines);
+        break;
+      case 'idle':
+        this.isIdle = true;
+        this.events.idle?.(m);
+        break;
+      case 'resume':
+        this.isIdle = false;
+        this.events.resume?.(m);
+        break;
+      case 'input-done':
+        this.events.inputDone?.(m.items);
+        break;
+      case 'input-dropped':
+        this.events.inputDropped?.(m.seq, m.reason);
+        break;
+      case 'log':
+        this.events.log(m.level, m.text);
+        break;
+      case 'exit':
+        this.finishExit({ reason: m.reason, code: m.code, message: m.message, presents: m.presents });
+        break;
+      case 'error':
+        this.events.error(m.phase, m.message);
+        break;
+      case 'readback':
+      case 'readback-error': {
+        const f = this.readbacks.get(m.key);
+        this.readbacks.delete(m.key);
+        f?.(m);
         break;
       }
-      case 'filedlg-progress': this.events.fileDlgProgress?.(m.id, m.done, m.total); break;
-      case 'saved-file': this.events.savedFile?.({ guestPath: m.guestPath, name: m.name, size: m.size, data: m.data }); break;
-      case 'pong': break;
-      case 'desk-dump': case 'desk-gl-pixels': case 'desk-dump-error': case 'guest-text': { const f = this.dumpWaiter; this.dumpWaiter = null; f?.(m); break; }
-      case 'osstate': this.events.osstate?.(m); break;
-      case 'cursorpic': this.events.cursorPicture?.(m); break;
-      case 'desk': this.events.desk?.(m); break;
-      case 'taskbar': this.events.taskbar?.(m); break;
-      case 'webview2': this.events.webview2?.(m); break;
-      case 'clipboard-write': this.events.clipboardWrite?.(m.text); break;
-      case 'clipboard-read': this.events.clipboardRead?.(m.id); break;
-      case 'clipboard-probe': this.events.clipboardProbe?.(m.id); break;
-      case 'lazy-need': this.events.lazyNeed?.(m.path); break;
+      case 'filedlg-request': {
+        const req = parseRequest(m.request);
+        if (req === null) {
+          this.events.log('warn', `file dialog ${m.id}: the request has a shape the page does not know; cancelled`);
+          this.answerFileDlg(m.id, { ok: false, reason: 'unknown request' });
+          break;
+        }
+        if (this.events.fileDlg) this.events.fileDlg(m.id, req);
+        else this.answerFileDlg(m.id, { ok: false, reason: 'no dialog in this page' });
+        break;
+      }
+      case 'filedlg-progress':
+        this.events.fileDlgProgress?.(m.id, m.done, m.total);
+        break;
+      case 'saved-file':
+        this.events.savedFile?.({ guestPath: m.guestPath, name: m.name, size: m.size, data: m.data });
+        break;
+      case 'pong':
+        break;
+      case 'desk-dump':
+      case 'desk-gl-pixels':
+      case 'desk-dump-error':
+      case 'guest-text': {
+        const f = this.dumpWaiter;
+        this.dumpWaiter = null;
+        f?.(m);
+        break;
+      }
+      case 'osstate':
+        this.events.osstate?.(m);
+        break;
+      case 'cursorpic':
+        this.events.cursorPicture?.(m);
+        break;
+      case 'desk':
+        this.events.desk?.(m);
+        break;
+      case 'taskbar':
+        this.events.taskbar?.(m);
+        break;
+      case 'webview2':
+        this.events.webview2?.(m);
+        break;
+      case 'clipboard-write':
+        this.events.clipboardWrite?.(m.text);
+        break;
+      case 'clipboard-read':
+        this.events.clipboardRead?.(m.id);
+        break;
+      case 'clipboard-probe':
+        this.events.clipboardProbe?.(m.id);
+        break;
+      case 'lazy-need':
+        this.events.lazyNeed?.(m.path);
+        break;
     }
   }
 }

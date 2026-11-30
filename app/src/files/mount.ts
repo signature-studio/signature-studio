@@ -19,7 +19,8 @@ export function mountFiles(header: HTMLElement, onClosed: () => void): FilesHand
   btn.textContent = 'Files';
   btn.title = 'Browser files (OPFS): put a project folder or zip into this browser, manage files';
   const status = header.querySelector('#status');
-  if (status) header.insertBefore(btn, status); else header.append(btn);
+  if (status) header.insertBefore(btn, status);
+  else header.append(btn);
   const overlay = document.createElement('div');
   overlay.id = 'files-overlay';
   overlay.hidden = true;
@@ -31,8 +32,12 @@ export function mountFiles(header: HTMLElement, onClosed: () => void): FilesHand
   let explorer: Explorer | null = null;
   let opening: Promise<Explorer> | null = null;
   const handle: FilesHandle = {
-    get open() { return !overlay.hidden; },
-    get explorer() { return explorer; },
+    get open() {
+      return !overlay.hidden;
+    },
+    get explorer() {
+      return explorer;
+    },
     async openWindow(path = '/') {
       overlay.hidden = false;
       if (!opening) {
@@ -42,7 +47,9 @@ export function mountFiles(header: HTMLElement, onClosed: () => void): FilesHand
           explorer = ex;
           return ex;
         })();
-        opening.catch(() => { opening = null; });
+        opening.catch(() => {
+          opening = null;
+        });
       }
       try {
         const ex = await opening;
@@ -61,14 +68,28 @@ export function mountFiles(header: HTMLElement, onClosed: () => void): FilesHand
       onClosed();
     },
   };
-  btn.addEventListener('click', () => { filesUsage.c.opens++; void handle.openWindow().catch((e) => { btn.title = `Browser files are not available: ${(e as Error).message}`; btn.disabled = true; }); });
+  btn.addEventListener('click', () => {
+    filesUsage.c.opens++;
+    void handle.openWindow().catch((e) => {
+      btn.title = `Browser files are not available: ${(e as Error).message}`;
+      btn.disabled = true;
+    });
+  });
   overlay.addEventListener('keydown', (e) => {
     if (e.key !== 'Tab') return;
-    const f = [...overlay.querySelectorAll<HTMLElement>('button:not(:disabled), input:not([hidden]), [tabindex="0"]')].filter((x) => x.offsetParent !== null);
+    const f = [
+      ...overlay.querySelectorAll<HTMLElement>('button:not(:disabled), input:not([hidden]), [tabindex="0"]'),
+    ].filter((x) => x.offsetParent !== null);
     if (f.length === 0) return;
-    const first = f[0]!, last = f[f.length - 1]!;
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    const first = f[0]!,
+      last = f[f.length - 1]!;
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   });
   return handle;
 }

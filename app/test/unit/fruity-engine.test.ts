@@ -1,66 +1,150 @@
 import { describe, expect, it } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
-import { classifyEngineError, FruityEngine, type CreateModule, type FruityAssets, type FruityHost, type FruityModuleOpts } from '../../src/engine/fruity.ts';
+import { classifyEngineError, FruityEngine, type FruityAssets, type FruityHost } from '../../src/engine/fruity.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
 
-// a module with a memory and a function fle_surface_table() -> 128 (hand-assembled)
+const u32 = (v: number): number[] => {
+  const out: number[] = [];
+  let x = v >>> 0;
+  do {
+    const b = x & 127;
+    x >>>= 7;
+    out.push(b | (x ? 128 : 0));
+  } while (x);
+  return out;
+};
+const str = (s: string): number[] => [...u32(s.length), ...Array.from(new TextEncoder().encode(s))];
+const sec = (id: number, body: number[]): number[] => [id, ...u32(body.length), ...body];
+
+// Minimal wasm module: memory (2 pages) + fle_surface_table() -> 128 + __main_argc_argv(i32, i32) -> i32 (returns 0)
 const MIN_ENGINE = new Uint8Array([
-  0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-  1, 5, 1, 0x60, 0, 1, 0x7f,                 // type: () -> i32
-  3, 2, 1, 0,                                // one function
-  5, 3, 1, 0, 2,                             // memory: min 2 pages
-  7, 0x1e, 2, 6, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 2, 0, 0x11, 0x66, 0x6c, 0x65, 0x5f, 0x73, 0x75, 0x72, 0x66, 0x61, 0x63, 0x65, 0x5f, 0x74, 0x61, 0x62, 0x6c, 0x65, 0, 0, // exports
-  10, 7, 1, 5, 0, 0x41, 0x80, 0x01, 0x0b,    // code: i32.const 128
+  0,
+  0x61,
+  0x73,
+  0x6d,
+  1,
+  0,
+  0,
+  0,
+  ...sec(1, [2, 0x60, 0, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+  ...sec(3, [2, 0, 1]),
+  ...sec(5, [1, 0, 2]),
+  ...sec(7, [3, ...str('memory'), 2, 0, ...str('fle_surface_table'), 0, 0, ...str('__main_argc_argv'), 0, 1]),
+  ...sec(10, [2, 5, 0, 0x41, 0x80, 0x01, 0x0b, 4, 0, 0x41, 0x00, 0x0b]),
+]);
+
+// Wasm module whose __main_argc_argv calls wasi_snapshot_preview1.proc_exit(code)
+function wasmCallingProcExit(code: number): Uint8Array {
+  const sleb = (n: number): number[] => {
+    const out: number[] = [];
+    let more = true;
+    while (more) {
+      let b = n & 0x7f;
+      n >>= 7;
+      if ((n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)) more = false;
+      else b |= 0x80;
+      out.push(b);
+    }
+    return out;
+  };
+  const body = [0, 0x41, ...sleb(code), 0x10, 0x00, 0x41, 0x00, 0x0b];
+  return new Uint8Array([
+    0,
+    0x61,
+    0x73,
+    0x6d,
+    1,
+    0,
+    0,
+    0,
+    ...sec(1, [2, 0x60, 1, 0x7f, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+    ...sec(2, [1, ...str('wasi_snapshot_preview1'), ...str('proc_exit'), 0, 0]),
+    ...sec(3, [1, 1]),
+    ...sec(5, [1, 0, 2]),
+    ...sec(7, [2, ...str('memory'), 2, 0, ...str('__main_argc_argv'), 0, 1]),
+    ...sec(10, [1, ...u32(body.length), ...body]),
+  ]);
+}
+
+// Wasm module whose __main_argc_argv traps with unreachable
+const TRAP_ENGINE = new Uint8Array([
+  0,
+  0x61,
+  0x73,
+  0x6d,
+  1,
+  0,
+  0,
+  0,
+  ...sec(1, [1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+  ...sec(3, [1, 0]),
+  ...sec(5, [1, 0, 2]),
+  ...sec(7, [2, ...str('memory'), 2, 0, ...str('__main_argc_argv'), 0, 0]),
+  ...sec(10, [1, 3, 0, 0x00, 0x0b]),
 ]);
 
 const sha = 'a'.repeat(64);
 const manifest = (): Manifest => ({
-  schema: 1, bundle: { name: 'fl', version: '1' },
+  schema: 1,
+  bundle: { name: 'fl', version: '1' },
   engine: {
-    kind: 'emscripten-fruity-v1', wasm: { url: '/e.wasm', size: 1, sha256: sha, compression: 'identity' }, args: ['/data/FLEngine_x64.dll', '/data/m1.dll:/data/m2.dll'],
+    kind: 'emscripten-fruity-v1',
+    wasm: { url: '/e.wasm', size: 1, sha256: sha, compression: 'identity' },
+    args: ['/data/FLEngine_x64.dll', '/data/m1.dll:/data/m2.dll'],
     env: { FLE_CALL_FRUITY: '1', FLE_VFS_SEED_ROOT: '/data/seed' },
-    options: { glue: { url: '/g.js', size: 1, sha256: sha, compression: 'identity' }, root: '/data', hostFilesAbi: 'emscripten-6.0.12' },
+    options: { root: '/data', hostFilesAbi: 'crucible-wasm-v1' },
   },
-  seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'flseedp1' }, dllPack: { url: '/d', size: 1, sha256: sha, compression: 'identity', format: 'flpack1' },
+  seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'flseedp1' },
+  dllPack: { url: '/d', size: 1, sha256: sha, compression: 'identity', format: 'flpack1' },
 });
 
 function host() {
   const details: Record<string, Record<string, unknown> | undefined> = {};
-  const marks: string[] = [], out: string[] = [], err: string[] = [], logs: string[] = [];
+  const marks: string[] = [],
+    out: string[] = [],
+    err: string[] = [],
+    logs: string[] = [];
   let idles = 0;
   const h: FruityHost = {
-    mark: (n, d) => { marks.push(n); details[n] = d; },
-    stdout: (l) => out.push(l), stderr: (l) => err.push(l), log: (_l, t) => logs.push(t),
-    idle: () => { idles++; },
+    mark: (n, d) => {
+      marks.push(n);
+      details[n] = d;
+    },
+    stdout: (l) => out.push(l),
+    stderr: (l) => err.push(l),
+    log: (_l, t) => logs.push(t),
+    idle: () => {
+      idles++;
+    },
   };
   return { h, marks, details, out, err, logs, idles: () => idles };
 }
 
 const packs = () => {
-  const seed = hostPackFromBytes(buildPack([{ path: 'seed/a.tsv', data: new Uint8Array([1, 2]) }, { path: 'seed/x/y.bin', data: new Uint8Array([3]) }, { path: 'seed/x/z.bin', data: new Uint8Array([4, 5, 6]) }]));
-  const dll = hostPackFromBytes(buildPack([{ path: 'FLEngine_x64.dll', data: new Uint8Array([9, 9, 9, 9]) }, { path: 'm1.dll', data: new Uint8Array([8]) }]));
+  const seed = hostPackFromBytes(
+    buildPack([
+      { path: 'seed/a.tsv', data: new Uint8Array([1, 2]) },
+      { path: 'seed/x/y.bin', data: new Uint8Array([3]) },
+      { path: 'seed/x/z.bin', data: new Uint8Array([4, 5, 6]) },
+    ]),
+  );
+  const dll = hostPackFromBytes(
+    buildPack([
+      { path: 'FLEngine_x64.dll', data: new Uint8Array([9, 9, 9, 9]) },
+      { path: 'm1.dll', data: new Uint8Array([8]) },
+    ]),
+  );
   return { seed, dll };
 };
-const assets = async (): Promise<FruityAssets> => ({ module: await WebAssembly.compile(MIN_ENGINE), glue: new Uint8Array([1]), ...packs() });
-
-// A glue that behaves like the emscripten one: FS / ENV on the options object, instantiateWasm, preRun, onRuntimeInitialized, the engine's hooks, then onExit
-function fakeGlue(script: (o: FruityModuleOpts) => Promise<void> | void, withEnv = true): { create: CreateModule; seen: { env: Record<string, string> } } {
-  const seen = { env: {} as Record<string, string> };
-  const create: CreateModule = async (opts) => {
-    if (withEnv) opts.ENV = seen.env;
-    await new Promise<void>((res) => { opts.instantiateWasm({}, () => res()); });
-    for (const f of opts.preRun) f();
-    opts.onRuntimeInitialized();
-    await script(opts);
-  };
-  return { create, seen };
-}
+const assets = async (bytes: Uint8Array = MIN_ENGINE): Promise<FruityAssets> => ({
+  module: await WebAssembly.compile(bytes as BufferSource),
+  ...packs(),
+});
 
 describe('FruityEngine: the input exports and the window list (decision 0141)', () => {
   const withExports = async (ex: Record<string, unknown>, mem?: WebAssembly.Memory) => {
-    const g = fakeGlue(() => undefined);
-    const eng = await FruityEngine.create(manifest(), await assets(), host().h, async () => g.create);
+    const eng = await FruityEngine.create(manifest(), await assets(), host().h);
     (eng as unknown as { instance: unknown }).instance = { exports: ex };
     if (mem) (eng as unknown as { memory: unknown }).memory = mem;
     return eng;
@@ -68,9 +152,17 @@ describe('FruityEngine: the input exports and the window list (decision 0141)', 
   it('inputApi passes the arguments of fle_g3_mouse / fle_g3_key / fle_g3_clock_to in the order of fruity_idle.c', async () => {
     const calls: string[] = [];
     const eng = await withExports({
-      fle_g3_mouse: (k: number, x: number, y: number, d: number) => { calls.push(`mouse ${k} ${x} ${y} ${d}`); return 1; },
-      fle_g3_key: (k: number, vk: number, sc: number, e: number) => { calls.push(`key ${k} ${vk} ${sc} ${e}`); return 1; },
-      fle_g3_clock_to: (t: number) => { calls.push(`clock ${t}`); },
+      fle_g3_mouse: (k: number, x: number, y: number, d: number) => {
+        calls.push(`mouse ${k} ${x} ${y} ${d}`);
+        return 1;
+      },
+      fle_g3_key: (k: number, vk: number, sc: number, e: number) => {
+        calls.push(`key ${k} ${vk} ${sc} ${e}`);
+        return 1;
+      },
+      fle_g3_clock_to: (t: number) => {
+        calls.push(`clock ${t}`);
+      },
     });
     const api = eng.inputApi!;
     expect(api.mouse(2, 958, 599, 0)).toBe(1);
@@ -82,13 +174,20 @@ describe('FruityEngine: the input exports and the window list (decision 0141)', 
     const base = { fle_g3_mouse: () => 1, fle_g3_key: () => 1, fle_g3_clock_to: () => undefined };
     const none = await withExports(base);
     expect(none.taskbarIconic()).toBeNull();
-    expect(none.inputApi!.syscommand).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(none.inputApi!, 'syscommand')?.value).toBeUndefined();
     const half = await withExports({ ...base, fle_g3_taskbar_iconic: () => 7 });
     expect(half.taskbarIconic()).toBeNull();
-    expect(half.inputApi!.syscommand).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(half.inputApi!, 'syscommand')?.value).toBeUndefined();
     const calls: string[] = [];
     let iconic = 0;
-    const full = await withExports({ ...base, fle_g3_taskbar_iconic: () => iconic, fle_g3_taskbar_syscommand: (lid: number, cmd: number) => { calls.push(`syscmd ${lid} ${cmd.toString(16)}`); return 1; } });
+    const full = await withExports({
+      ...base,
+      fle_g3_taskbar_iconic: () => iconic,
+      fle_g3_taskbar_syscommand: (lid: number, cmd: number) => {
+        calls.push(`syscmd ${lid} ${cmd.toString(16)}`);
+        return 1;
+      },
+    });
     expect(full.taskbarIconic()).toBe(0);
     iconic = 7;
     expect(full.taskbarIconic()).toBe(7);
@@ -101,92 +200,69 @@ describe('FruityEngine: the input exports and the window list (decision 0141)', 
     expect(eng.hasAppView).toBe(false);
     expect(eng.readAppView()).toBeNull();
   });
-  it('readAppView reads the structure fle_av_poll() points at, in the engine\'s memory', async () => {
+  it("readAppView reads the structure fle_av_poll() points at, in the engine's memory", async () => {
     const mem = new WebAssembly.Memory({ initial: 1 });
     const dv = new DataView(mem.buffer, 256);
-    dv.setUint32(0, 0x50414c46, true); dv.setUint32(4, 1, true); dv.setUint32(8, 144, true); dv.setUint32(12, 32, true); dv.setUint32(16, 7, true); dv.setUint32(20, 0x7fca0004, true); dv.setUint32(24, 32512, true);
+    dv.setUint32(0, 0x50414c46, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, 144, true);
+    dv.setUint32(12, 32, true);
+    dv.setUint32(16, 7, true);
+    dv.setUint32(20, 0x7fca0004, true);
+    dv.setUint32(24, 32512, true);
     const eng = await withExports({ fle_av_poll: () => 256 }, mem);
     expect(eng.hasAppView).toBe(true);
     expect(eng.readAppView()).toMatchObject({ seq: 7, cursor: 0x7fca0004, cursorIdc: 32512, windows: [] });
   });
 });
 
-describe('FruityEngine', () => {
-  it('runs: imports the glue, mounts the DLLs and the seed as host files, sets the environment and argv, reports the exit code', async () => {
-    const g = fakeGlue(async (o) => {
-      expect(o.arguments).toEqual(['/data/FLEngine_x64.dll', '/data/m1.dll:/data/m2.dll']);
-      o.print('hello');
-      o.printErr('warn');
-      o.onExit(134);
-      const e = new Error('exit(134)'); e.name = 'ExitStatus'; throw e;
-    });
+describe('FruityEngine (zero-Emscripten WasmRuntime)', () => {
+  it('runs directly without Emscripten glue: mounts packs, runs wasm, reports proc_exit code', async () => {
     const h = host();
-    const eng = await FruityEngine.create(manifest(), await assets(), h.h, async () => g.create);
-    expect(h.marks).toEqual(['glue_loaded']);
+    const eng = await FruityEngine.create(manifest(), await assets(wasmCallingProcExit(134)), h.h);
     const r = await eng.run();
     expect(r).toEqual({ kind: 'exit', code: 134 });
-    expect(h.marks).toEqual(['glue_loaded', 'wasm_instantiated', 'files_ready', 'main_start', 'exit']);
-    expect(h.details.files_ready).toMatchObject({ how: 'packs-v1', dllFiles: 2, dllBytes: 5, seedFiles: 3, seedBytes: 6 });
-    expect(g.seen.env).toEqual({ FLE_CALL_FRUITY: '1', FLE_VFS_SEED_ROOT: '/data/seed' });
-    expect(h.out).toEqual(['hello']);
-    expect(h.err).toEqual(['warn']);
+    expect(h.marks).toEqual(['wasm_instantiated', 'files_ready', 'main_start', 'exit']);
+    expect(h.details.files_ready).toMatchObject({
+      how: 'packs-v1',
+      dllFiles: 2,
+      dllBytes: 5,
+      seedFiles: 3,
+      seedBytes: 6,
+    });
     expect(eng.memory!.buffer.byteLength).toBe(2 * 65536);
+    // Zero Emscripten stack-cookie scribble at address 0x0!
+    expect([...new Uint8Array(eng.memory!.buffer, 0, 8)]).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
   });
 
-  it('a normal return of Module() without onExit is "returned"', async () => {
-    const g = fakeGlue(() => undefined);
-    const eng = await FruityEngine.create(manifest(), await assets(), host().h, async () => g.create);
+  it('a normal return of __main_argc_argv without proc_exit is "returned"', async () => {
+    const eng = await FruityEngine.create(manifest(), await assets(MIN_ENGINE), host().h);
     expect(await eng.run()).toEqual({ kind: 'returned', code: null });
   });
 
-  it('settles when onExit is called but Module() never settles (an exit on a guest thread other than the first)', async () => {
-    const g = fakeGlue((o) => { o.onExit(3); return new Promise<void>(() => { /* never */ }); });
-    const eng = await FruityEngine.create(manifest(), await assets(), host().h, async () => g.create);
-    expect(await eng.run()).toEqual({ kind: 'exit', code: 3 });
-  });
-
-  it('a throw that is not an ExitStatus is a trap with the stack', async () => {
-    const g = fakeGlue(() => { throw new RangeError('Maximum call stack size exceeded'); });
-    const eng = await FruityEngine.create(manifest(), await assets(), host().h, async () => g.create);
+  it('a wasm trap (unreachable) settles as "trap" with the stack', async () => {
+    const eng = await FruityEngine.create(manifest(), await assets(TRAP_ENGINE), host().h);
     const r = await eng.run();
     expect(r.kind).toBe('trap');
-    expect((r as { message: string }).message).toContain('Maximum call stack size exceeded');
+    expect((r as { message: string }).message).toMatch(/unreachable/i);
   });
 
-  it('stays pending while the engine is idle, and endIdle() ends the session', async () => {
-    let release: (() => void) | null = null;
-    let delivered: number | null = null;
+  it('stays pending while fle_idle_wait is suspended, and endIdle() delivers -1', async () => {
     const h = host();
-    const g = fakeGlue(async (o) => {
-      o.fleIdleWaiting = () => release !== null;
-      o.fleIdleDeliver = (code) => { const r = release; release = null; if (r) { delivered = code; r(); o.onExit(code < 0 ? 0 : code); return true; } return false; };
-      o.fleIdle(1, 99, 0);
-      await new Promise<void>((res) => { release = res; });
+    const eng = await FruityEngine.create(manifest(), await assets(MIN_ENGINE), h.h);
+    await eng.runtime.instantiate(await WebAssembly.compile(MIN_ENGINE));
+    let resolved: number | null = null;
+    const p = eng.runtime.enterIdle(99, 0).then((c) => {
+      resolved = c;
     });
-    const eng = await FruityEngine.create(manifest(), await assets(), h.h, async () => g.create);
-    let settled = false;
-    const p = eng.run().then((r) => { settled = true; return r; });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(settled).toBe(false);
     expect(h.idles()).toBe(1);
     expect(eng.idle).toBe(true);
+    expect(resolved).toBeNull();
     expect(eng.endIdle()).toBe(true);
-    expect(delivered).toBe(-1);   // decision 0136: < 0 ends the session; 0 means 'events were queued'
-    expect(await p).toEqual({ kind: 'exit', code: 0 });
+    await p;
+    expect(resolved).toBe(-1);
+    expect(eng.idle).toBe(false);
     expect(eng.endIdle()).toBe(false);
-  });
-
-  it('fails with a clear message when the glue gives no ENV', async () => {
-    const g = fakeGlue(() => undefined, false);
-    const h = host();
-    const eng = await FruityEngine.create(manifest(), await assets(), h.h, async () => g.create);
-    const r = await eng.run();
-    expect(r.kind).toBe('trap');
-    expect((r as { message: string }).message).toContain('exposes no ENV');
-  });
-
-  it('the glue importer\'s failure reaches the caller of create()', async () => {
-    await expect(FruityEngine.create(manifest(), await assets(), host().h, async () => { throw new Error('no default export'); })).rejects.toThrow('no default export');
   });
 });
 
@@ -200,6 +276,8 @@ describe('classifyEngineError', () => {
     expect(classifyEngineError('Error: unreachable\n  at foo').kind).toBe('other');
   });
   it('the OOM text says what happened', () => {
-    expect(classifyEngineError('RangeError: WebAssembly.Memory(): could not allocate memory').what).toContain('ran out of memory');
+    expect(classifyEngineError('RangeError: WebAssembly.Memory(): could not allocate memory').what).toContain(
+      'ran out of memory',
+    );
   });
 });

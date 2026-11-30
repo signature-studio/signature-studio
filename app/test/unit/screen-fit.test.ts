@@ -1,7 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { chooseGuestScreen, drawScale, restartNeeded, RoomDebouncer, screenEnv, SCREEN_DEFAULT, SCREEN_MAX, SCREEN_MIN, type GuestScreenInfo, type Room } from '../../src/ui/screen-fit.ts';
+import {
+  chooseGuestScreen,
+  drawScale,
+  restartNeeded,
+  RoomDebouncer,
+  screenEnv,
+  SCREEN_DEFAULT,
+  SCREEN_MAX,
+  SCREEN_MIN,
+  type GuestScreenInfo,
+  type Room,
+} from '../../src/ui/screen-fit.ts';
 import { beaconProblems } from '../../shared/perf.ts';
 import { AV_HEADER_BYTES, AV_MAGIC, AV_VERSION, AV_WINDOW_BYTES, readAppView } from '../../src/engine/appview.ts';
 import { clientToScreen } from '../../src/input/tracker.ts';
@@ -34,11 +45,22 @@ describe('the guest screen (decision 0212; one mode since decision 0243)', () =>
 describe('the guest screen for a room', () => {
   const room = (width: number, height: number, dpr: number): Room => ({ width, height, dpr });
   it('the guest screen is the room in device pixels (CSS x device pixel ratio, rounded to whole pixels), drawn at 1 / devicePixelRatio CSS pixels per pixel (C-1, #1347)', () => {
-    const dpr = 1.5, w = 1580, h = 957;
-    expect(chooseGuestScreen(room(w, h, dpr))).toEqual({ width: Math.round(w * dpr), height: Math.round(h * dpr), scale: 1 / dpr, clamped: false });
+    const dpr = 1.5,
+      w = 1580,
+      h = 957;
+    expect(chooseGuestScreen(room(w, h, dpr))).toEqual({
+      width: Math.round(w * dpr),
+      height: Math.round(h * dpr),
+      scale: 1 / dpr,
+      clamped: false,
+    });
     expect(chooseGuestScreen(room(1240, 921, 2))).toEqual({ width: 2480, height: 1842, scale: 0.5, clamped: false });
     // a room at a ratio of 1 is the room itself: a guest pixel is a CSS pixel
-    expect(chooseGuestScreen(room(1836.4, 1048.7, 1))).toMatchObject({ width: Math.round(1836.4), height: Math.round(1048.7), scale: 1 });
+    expect(chooseGuestScreen(room(1836.4, 1048.7, 1))).toMatchObject({
+      width: Math.round(1836.4),
+      height: Math.round(1048.7),
+      scale: 1,
+    });
   });
   it('drawScale: the natural scale when the guest has the device pixels the room holds, a fit when it does not (a bundle that did not take the size)', () => {
     expect(drawScale({ width: 2480, height: 1842 }, room(1240.4, 921.9, 2))).toEqual({ scale: 0.5 });
@@ -48,7 +70,8 @@ describe('the guest screen for a room', () => {
     expect(drawScale({ width: 1920, height: 1080 }, room(960, 540, 1), false)).toEqual({ scale: 0.5 });
     expect(drawScale({ width: 1920, height: 1080 }, room(3840, 2160, 1), false)).toEqual({ scale: 2 });
     // a whole-pixel guest that overhangs the room by a fraction of a CSS pixel keeps the natural scale (a fit would resample it)
-    const r = room(957, 957, 1.5), g = chooseGuestScreen(r);
+    const r = room(957, 957, 1.5),
+      g = chooseGuestScreen(r);
     expect(drawScale({ width: g.width, height: g.height }, r).scale).toBe(1 / 1.5);
     // a room too small for the natural scale: the screen is fitted into it
     expect(drawScale({ width: 640, height: 480 }, room(200, 100, 2)).scale).toBeCloseTo(100 / 480, 9);
@@ -65,21 +88,39 @@ describe('the guest screen for a room', () => {
   });
   it('a pointer at a canvas edge lands on the first and the last guest pixel', () => {
     const g = chooseGuestScreen(room(1836.4, 1048.7, 1.7647));
-    const w = g.width * g.scale, h = g.height * g.scale;
+    const w = g.width * g.scale,
+      h = g.height * g.scale;
     const view = { left: 0, top: 44, width: w, height: h };
     expect(clientToScreen(0, 44, view, g)).toMatchObject({ x: 0, y: 0, inside: true });
-    expect(clientToScreen(w - 0.01, 44 + h - 0.01, view, g)).toMatchObject({ x: g.width - 1, y: g.height - 1, inside: true });
+    expect(clientToScreen(w - 0.01, 44 + h - 0.01, view, g)).toMatchObject({
+      x: g.width - 1,
+      y: g.height - 1,
+      inside: true,
+    });
   });
 });
 
 describe('RoomDebouncer: the engine hears about the new room once the room has been still', () => {
   const fake = () => {
-    let now = 0, id = 0;
+    let now = 0,
+      id = 0;
     const timers = new Map<number, { at: number; fn: () => void }>();
     return {
-      set: (fn: () => void, ms: number): unknown => { timers.set(++id, { at: now + ms, fn }); return id; },
-      clear: (h: unknown): void => { timers.delete(h as number); },
-      advance: (ms: number): void => { now += ms; for (const [k, t] of [...timers]) if (t.at <= now) { timers.delete(k); t.fn(); } },
+      set: (fn: () => void, ms: number): unknown => {
+        timers.set(++id, { at: now + ms, fn });
+        return id;
+      },
+      clear: (h: unknown): void => {
+        timers.delete(h as number);
+      },
+      advance: (ms: number): void => {
+        now += ms;
+        for (const [k, t] of Array.from(timers))
+          if (t.at <= now) {
+            timers.delete(k);
+            t.fn();
+          }
+      },
       count: (): number => timers.size,
     };
   };
@@ -87,7 +128,10 @@ describe('RoomDebouncer: the engine hears about the new room once the room has b
     const f = fake();
     const seen: Room[] = [];
     const d = new RoomDebouncer((r) => seen.push(r), f);
-    for (let i = 0; i < 20; i++) { d.push({ width: 1000 + i * 10, height: 800, dpr: 1 }); f.advance(50); }
+    for (let i = 0; i < 20; i++) {
+      d.push({ width: 1000 + i * 10, height: 800, dpr: 1 });
+      f.advance(50);
+    }
     expect(seen).toEqual([]);
     f.advance(249);
     expect(seen).toEqual([]);
@@ -122,8 +166,20 @@ describe('RoomDebouncer: the engine hears about the new room once the room has b
 });
 
 describe('the beacon block guestScreen (additive in version 3)', () => {
-  const ok: GuestScreenInfo = { mode: 'fit', source: 'default', width: 1836, height: 1056, reported: true, dpi: null, roomWidth: 1836, roomHeight: 1056, dpr: 1.7647, follow: 'live' };
-  const problems = (g: unknown): string[] => beaconProblems({ v: 3, sid: '0123456789ab', guestScreen: g }).filter((p) => p.startsWith('guestScreen'));
+  const ok: GuestScreenInfo = {
+    mode: 'fit',
+    source: 'default',
+    width: 1836,
+    height: 1056,
+    reported: true,
+    dpi: null,
+    roomWidth: 1836,
+    roomHeight: 1056,
+    dpr: 1.7647,
+    follow: 'live',
+  };
+  const problems = (g: unknown): string[] =>
+    beaconProblems({ v: 3, sid: '0123456789ab', guestScreen: g }).filter((p) => p.startsWith('guestScreen'));
   it('the block the page writes is accepted; absent and null are accepted', () => {
     expect(problems(ok)).toEqual([]);
     expect(problems({ ...ok, roomWidth: null, roomHeight: null })).toEqual([]);
@@ -149,8 +205,12 @@ describe('what the engine reports about its screen (fle_av_poll words 12 and 13,
   const buf = (w: number, h: number): ArrayBuffer => {
     const b = new ArrayBuffer(AV_HEADER_BYTES + 32 * AV_WINDOW_BYTES);
     const dv = new DataView(b);
-    dv.setUint32(0, AV_MAGIC, true); dv.setUint32(4, AV_VERSION, true); dv.setUint32(8, AV_WINDOW_BYTES, true); dv.setUint32(12, 32, true);
-    dv.setUint32(48, w, true); dv.setUint32(52, h, true);
+    dv.setUint32(0, AV_MAGIC, true);
+    dv.setUint32(4, AV_VERSION, true);
+    dv.setUint32(8, AV_WINDOW_BYTES, true);
+    dv.setUint32(12, 32, true);
+    dv.setUint32(48, w, true);
+    dv.setUint32(52, h, true);
     return b;
   };
   it('the page reads the width at byte 48 and the height at byte 52; zero is a build that does not report', () => {
@@ -158,10 +218,30 @@ describe('what the engine reports about its screen (fle_av_poll words 12 and 13,
     expect(readAppView(buf(0, 0), 0)).toMatchObject({ screenW: 0, screenH: 0 });
   });
   it('the C header puts screen_w and screen_h at those offsets', () => {
-    expect(rt('fle_appview.c')).toContain('offsetof(fle_av_state, screen_w) == 48 && offsetof(fle_av_state, screen_h) == 52');
+    expect(rt('fle_appview.c')).toContain(
+      'offsetof(fle_av_state, screen_w) == 48 && offsetof(fle_av_state, screen_h) == 52',
+    );
   });
   it('the one mode the page writes is accepted by the validator', () => {
-    for (const mode of ['fit']) expect(beaconProblems({ v: 3, sid: '0123456789ab', guestScreen: { mode, source: 'default', width: 100, height: 100, reported: true, dpi: null, roomWidth: null, roomHeight: null, dpr: 1, follow: 'reload' } }).filter((p) => p.startsWith('guestScreen'))).toEqual([]);
+    for (const mode of ['fit'])
+      expect(
+        beaconProblems({
+          v: 3,
+          sid: '0123456789ab',
+          guestScreen: {
+            mode,
+            source: 'default',
+            width: 100,
+            height: 100,
+            reported: true,
+            dpi: null,
+            roomWidth: null,
+            roomHeight: null,
+            dpr: 1,
+            follow: 'reload',
+          },
+        }).filter((p) => p.startsWith('guestScreen')),
+      ).toEqual([]);
   });
 });
 

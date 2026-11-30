@@ -33,6 +33,7 @@ fn r64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn section(b: &mut [u8], i: usize, name: &[u8], vsize: u32, rva: u32, rawsize: u32, raw: u32, flags: u32) {
     let s = OPT + 240 + 40 * i;
     b[s..s + name.len()].copy_from_slice(name);
@@ -112,11 +113,24 @@ fn dir64_gets_the_difference_and_image_base_is_rewritten() {
     assert_eq!(r64(&out, 0x600), NEW + 0x1000);
     assert_eq!(r64(&out, 0x608), NEW + 0x2000);
     assert_eq!(r64(&out, 0x7f8), NEW + 0x3000);
-    assert_eq!(r64(&out, 0x610), 0x1122_3344_5566_7788, "a value that .reloc does not name is not touched");
+    assert_eq!(
+        r64(&out, 0x610),
+        0x1122_3344_5566_7788,
+        "a value that .reloc does not name is not touched"
+    );
     assert_eq!(r64(&out, OPT + 24), NEW);
     let pe = Pe::parse(&out).unwrap();
     assert_eq!(pe.optional.image_base, NEW);
-    assert_eq!(pe.dir64_relocation_vas().unwrap(), Pe::parse(&img).unwrap().dir64_relocation_vas().unwrap().iter().map(|v| v - IB + NEW).collect::<Vec<_>>());
+    assert_eq!(
+        pe.dir64_relocation_vas().unwrap(),
+        Pe::parse(&img)
+            .unwrap()
+            .dir64_relocation_vas()
+            .unwrap()
+            .iter()
+            .map(|v| v - IB + NEW)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -131,7 +145,10 @@ fn nothing_else_changes() {
             || (0x7f8..0x800).contains(&i)
             || (OPT + 24..OPT + 32).contains(&i)
     };
-    assert!(!changed.is_empty() && changed.iter().all(|&i| allowed(i)), "changed offsets: {changed:x?}");
+    assert!(
+        !changed.is_empty() && changed.iter().all(|&i| allowed(i)),
+        "changed offsets: {changed:x?}"
+    );
     // CheckSum, DllCharacteristics, Characteristics and the .reloc bytes are copied as they are.
     assert_eq!(r64(&out, OPT + 64) & 0xffff_ffff, 0x1234_5678);
     assert_eq!(&out[OPT + 70..OPT + 72], &0x0160u16.to_le_bytes());
@@ -173,9 +190,15 @@ fn highlow_is_an_error_not_ignored() {
     let mut r = block(0x2000, &[DIR64, 0x3000 | 0x008]); // IMAGE_REL_BASED_HIGHLOW
     r.extend(block(0x1000, &[DIR64]));
     let img = build(&r);
-    assert_eq!(rebase(&img, NEW).unwrap_err(), RebaseError::UnsupportedType { ty: 3, rva: 0x2008 });
+    assert_eq!(
+        rebase(&img, NEW).unwrap_err(),
+        RebaseError::UnsupportedType { ty: 3, rva: 0x2008 }
+    );
     // the type is checked also when the base does not change
-    assert_eq!(rebase(&img, IB).unwrap_err(), RebaseError::UnsupportedType { ty: 3, rva: 0x2008 });
+    assert_eq!(
+        rebase(&img, IB).unwrap_err(),
+        RebaseError::UnsupportedType { ty: 3, rva: 0x2008 }
+    );
 }
 
 #[test]
@@ -194,13 +217,22 @@ fn every_other_type_is_an_error() {
 fn slot_without_file_backing_is_an_error() {
     // .bss side of .data (RVA 0x2200..0x2400)
     let img = build(&block(0x2000, &[DIR64 | 0x200]));
-    assert_eq!(rebase(&img, NEW).unwrap_err(), RebaseError::NotFileBacked { rva: 0x2200 });
+    assert_eq!(
+        rebase(&img, NEW).unwrap_err(),
+        RebaseError::NotFileBacked { rva: 0x2200 }
+    );
     // straddles the end of the raw data (RVA 0x21fc..0x2204)
     let img = build(&block(0x2000, &[DIR64 | 0x1fc]));
-    assert_eq!(rebase(&img, NEW).unwrap_err(), RebaseError::NotFileBacked { rva: 0x21fc });
+    assert_eq!(
+        rebase(&img, NEW).unwrap_err(),
+        RebaseError::NotFileBacked { rva: 0x21fc }
+    );
     // beyond the section (RVA 0x2ff8, between .data and .reloc)
     let img = build(&block(0x2000, &[DIR64 | 0xff8]));
-    assert_eq!(rebase(&img, NEW).unwrap_err(), RebaseError::NotFileBacked { rva: 0x2ff8 });
+    assert_eq!(
+        rebase(&img, NEW).unwrap_err(),
+        RebaseError::NotFileBacked { rva: 0x2ff8 }
+    );
     // in the headers
     let img = build(&block(0x0000, &[DIR64 | 0x100]));
     assert_eq!(rebase(&img, NEW).unwrap_err(), RebaseError::InHeaders { rva: 0x100 });
@@ -221,25 +253,46 @@ fn overlapping_slots_are_an_error() {
 fn bad_blocks_are_errors() {
     let mut r = block(0x2000, &[DIR64]);
     r[4] = 7; // odd size
-    assert!(matches!(rebase(&build(&r), NEW).unwrap_err(), RebaseError::Malformed(_)));
+    assert!(matches!(
+        rebase(&build(&r), NEW).unwrap_err(),
+        RebaseError::Malformed(_)
+    ));
     let mut r = block(0x2000, &[DIR64]);
     r[4] = 0x40; // past the directory
-    assert!(matches!(rebase(&build(&r), NEW).unwrap_err(), RebaseError::Malformed(_)));
+    assert!(matches!(
+        rebase(&build(&r), NEW).unwrap_err(),
+        RebaseError::Malformed(_)
+    ));
     let mut r = block(0x2000, &[DIR64]);
     r.extend_from_slice(&[0, 0, 0, 0]); // trailing bytes shorter than a block header
-    assert!(matches!(rebase(&build(&r), NEW).unwrap_err(), RebaseError::Malformed(_)));
+    assert!(matches!(
+        rebase(&build(&r), NEW).unwrap_err(),
+        RebaseError::Malformed(_)
+    ));
 }
 
 #[test]
 fn new_base_must_be_a_multiple_of_64k_and_fit() {
     let img = good();
-    assert!(matches!(rebase(&img, 0x200_1000).unwrap_err(), RebaseError::BadNewBase { .. }));
+    assert!(matches!(
+        rebase(&img, 0x200_1000).unwrap_err(),
+        RebaseError::BadNewBase { .. }
+    ));
     // SizeOfImage 0x4000 fits below 2^64 even at the highest 64 K multiple; with SizeOfImage 0x20000 it does not
     assert!(rebase(&img, 0xffff_ffff_ffff_0000).is_ok());
     let mut big = good();
     w32(&mut big, OPT + 56, 0x2_0000);
-    assert!(matches!(rebase(&big, 0xffff_ffff_ffff_0000).unwrap_err(), RebaseError::BadNewBase { .. }));
-    assert!(matches!(rebase(&big, 0xffff_ffff_fffe_0000).unwrap_err(), RebaseError::BadNewBase { .. }), "base + size == 2^64");
+    assert!(matches!(
+        rebase(&big, 0xffff_ffff_ffff_0000).unwrap_err(),
+        RebaseError::BadNewBase { .. }
+    ));
+    assert!(
+        matches!(
+            rebase(&big, 0xffff_ffff_fffe_0000).unwrap_err(),
+            RebaseError::BadNewBase { .. }
+        ),
+        "base + size == 2^64"
+    );
     assert!(rebase(&big, 0xffff_ffff_fffd_0000).is_ok());
 }
 
@@ -250,13 +303,19 @@ fn a_file_without_base_relocations_cannot_change_base() {
     assert!(matches!(rebase(&img, NEW).unwrap_err(), RebaseError::NoRelocations(_)));
     let mut stripped = good();
     w16(&mut stripped, LFANEW + 22, 0x2023); // IMAGE_FILE_RELOCS_STRIPPED
-    assert!(matches!(rebase(&stripped, NEW).unwrap_err(), RebaseError::NoRelocations(_)));
+    assert!(matches!(
+        rebase(&stripped, NEW).unwrap_err(),
+        RebaseError::NoRelocations(_)
+    ));
     assert_eq!(rebase(&stripped, IB).unwrap().0, stripped);
 }
 
 #[test]
 fn not_a_pe_is_a_pe_error() {
-    assert!(matches!(rebase(&[0u8; 16], NEW).unwrap_err(), RebaseError::Pe(PeError::Truncated { .. })));
+    assert!(matches!(
+        rebase(&[0u8; 16], NEW).unwrap_err(),
+        RebaseError::Pe(PeError::Truncated { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -342,7 +401,9 @@ fn le_at(pe: &Pe, va: u64) -> u64 {
 
 #[test]
 fn real_flengine_round_trip() {
-    let Some(d) = load("FLENGINE_PE", "../../../binaries/win64/FLEngine_x64.dll") else { return };
+    let Some(d) = load("FLENGINE_PE", "../../../binaries/win64/FLEngine_x64.dll") else {
+        return;
+    };
     let (a, r) = rebase(&d, 0x1000_0000).unwrap();
     assert_eq!((r.dir64, r.absolute), (278_531, 993));
     assert_eq!(r.checksum, 0x153cf0c);

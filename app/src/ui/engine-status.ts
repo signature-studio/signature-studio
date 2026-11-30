@@ -16,18 +16,36 @@ export interface EngineClockState {
 }
 
 export type EngineState = 'not-started' | 'starting' | 'idle' | 'computing' | 'stopped' | 'error';
-export interface EngineStateText { state: EngineState; text: string; inputAccepted: boolean }
+export interface EngineStateText {
+  state: EngineState;
+  text: string;
+  inputAccepted: boolean;
+}
 
 const secs = (ms: number): string => `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
 
 export function engineState(c: EngineClockState, now: number): EngineStateText {
   if (c.error) return { state: 'error', text: 'Engine: failed (see the error above)', inputAccepted: false };
-  if (c.ended) return { state: 'stopped', text: `Engine: stopped (${c.ended.reason}${c.ended.code >= 0 ? `, exit code ${c.ended.code}` : ''}) - it no longer takes input`, inputAccepted: false };
+  if (c.ended)
+    return {
+      state: 'stopped',
+      text: `Engine: stopped (${c.ended.reason}${c.ended.code >= 0 ? `, exit code ${c.ended.code}` : ''}) - it no longer takes input`,
+      inputAccepted: false,
+    };
   if (c.startedAt === null) return { state: 'not-started', text: 'Engine: not started', inputAccepted: false };
-  if (c.firstIdleAt === null) return { state: 'starting', text: `Engine: starting (${secs(now - c.startedAt)}) - input is ignored until its first idle`, inputAccepted: false };
+  if (c.firstIdleAt === null)
+    return {
+      state: 'starting',
+      text: `Engine: starting (${secs(now - c.startedAt)}) - input is ignored until its first idle`,
+      inputAccepted: false,
+    };
   const idleNow = c.lastResumeAt === null || (c.lastIdleAt !== null && c.lastIdleAt >= c.lastResumeAt);
   if (idleNow) return { state: 'idle', text: 'Engine: waiting for input (idle)', inputAccepted: true };
-  return { state: 'computing', text: `Engine: computing (${secs(now - (c.lastResumeAt as number))}) - input waits for its next idle`, inputAccepted: true };
+  return {
+    state: 'computing',
+    text: `Engine: computing (${secs(now - (c.lastResumeAt as number))}) - input waits for its next idle`,
+    inputAccepted: true,
+  };
 }
 
 /** mean length of the engine's idle-to-idle cycle (its frame time while it draws every tick), ms, or null */

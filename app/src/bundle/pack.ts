@@ -21,8 +21,14 @@ export const SEED_MAGIC = 'FLSEEDP1';
 export type PackFormat = 'flpack1' | 'flseedp1';
 const ALIGN = 8;
 
-export interface PackFile { path: string; data: Uint8Array }
-export interface PackEntry { data: Uint8Array; sha256: string }
+export interface PackFile {
+  path: string;
+  data: Uint8Array;
+}
+export interface PackEntry {
+  data: Uint8Array;
+  sha256: string;
+}
 
 const align = (n: number): number => (n + ALIGN - 1) & ~(ALIGN - 1);
 
@@ -60,7 +66,11 @@ function parseFlpack1(bytes: Uint8Array, opts: { verifyFiles?: boolean }): Map<s
   const indexLen = dv.getUint32(8, true);
   if (12 + indexLen > bytes.length) throw new PackError('index runs past the end of the pack');
   let index: unknown;
-  try { index = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + indexLen))); } catch (e) { throw new PackError(`index is not JSON: ${String(e)}`); }
+  try {
+    index = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + indexLen)));
+  } catch (e) {
+    throw new PackError(`index is not JSON: ${String(e)}`);
+  }
   const files = (index as { files?: unknown }).files;
   if (!Array.isArray(files)) throw new PackError('index has no "files" array');
   const payload = 12 + indexLen;
@@ -85,10 +95,21 @@ export function detectPackFormat(bytes: Uint8Array): PackFormat | null {
   return null;
 }
 
-function checkEntry(path: unknown, offset: unknown, size: unknown, sha256: unknown, payloadLen: number, seen: Map<string, PackEntry>): void {
+function checkEntry(
+  path: unknown,
+  offset: unknown,
+  size: unknown,
+  sha256: unknown,
+  payloadLen: number,
+  seen: Map<string, PackEntry>,
+): void {
   if (typeof path !== 'string' || !isRelativePackPath(path)) throw new PackError(`bad path ${JSON.stringify(path)}`);
-  if (!Number.isInteger(offset) || !Number.isInteger(size) || (offset as number) < 0 || (size as number) < 0) throw new PackError(`${path}: bad offset/size`);
-  if ((offset as number) + (size as number) > payloadLen) throw new PackError(`${path}: runs past the end of the pack (offset ${String(offset)} size ${String(size)} payload ${payloadLen})`);
+  if (!Number.isInteger(offset) || !Number.isInteger(size) || (offset as number) < 0 || (size as number) < 0)
+    throw new PackError(`${path}: bad offset/size`);
+  if ((offset as number) + (size as number) > payloadLen)
+    throw new PackError(
+      `${path}: runs past the end of the pack (offset ${String(offset)} size ${String(size)} payload ${payloadLen})`,
+    );
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) throw new PackError(`${path}: bad sha256`);
   if (seen.has(path)) throw new PackError(`duplicate path ${path}`);
 }
@@ -99,18 +120,24 @@ function parseSeedPack1(bytes: Uint8Array, opts: { verifyFiles?: boolean }): Map
   const headerLen = dv.getUint32(8, true);
   if (12 + headerLen > bytes.length) throw new PackError('header runs past the end of the pack');
   let header: { version?: unknown; files?: unknown };
-  try { header = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + headerLen))) as typeof header; } catch (e) { throw new PackError(`header is not JSON: ${String(e)}`); }
+  try {
+    header = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + headerLen))) as typeof header;
+  } catch (e) {
+    throw new PackError(`header is not JSON: ${String(e)}`);
+  }
   if (header.version !== 1) throw new PackError(`unsupported flseedp1 version ${String(header.version)}`);
   if (!Array.isArray(header.files)) throw new PackError('header has no "files" array');
   const base = 12 + headerLen;
   const out = new Map<string, PackEntry>();
   for (const e of header.files as Record<string, unknown>[]) {
     checkEntry(e.path, e.offset, e.size, e.sha256, bytes.length - base, out);
-    const path = e.path as string, off = base + (e.offset as number);
+    const path = e.path as string,
+      off = base + (e.offset as number);
     const data = bytes.subarray(off, off + (e.size as number));
     if (opts.verifyFiles) {
       const got = sha256HexSync(data);
-      if (got !== e.sha256) throw new PackError(`${path}: content SHA-256 ${got} does not match the index ${String(e.sha256)}`);
+      if (got !== e.sha256)
+        throw new PackError(`${path}: content SHA-256 ${got} does not match the index ${String(e.sha256)}`);
     }
     out.set(path, { data, sha256: e.sha256 as string });
   }
@@ -118,10 +145,17 @@ function parseSeedPack1(bytes: Uint8Array, opts: { verifyFiles?: boolean }): Map
 }
 
 /** Reads a pack of either format (the magic decides). `opts.format`: the format the manifest names; a pack of another format is refused. */
-export function parsePack(bytes: Uint8Array, opts: { verifyFiles?: boolean; format?: PackFormat } = {}): Map<string, PackEntry> {
+export function parsePack(
+  bytes: Uint8Array,
+  opts: { verifyFiles?: boolean; format?: PackFormat } = {},
+): Map<string, PackEntry> {
   if (bytes.length < 12) throw new PackError(`pack too short (${bytes.length} bytes)`);
   const fmt = detectPackFormat(bytes);
-  if (fmt === null) throw new PackError(`bad magic ${JSON.stringify(new TextDecoder().decode(bytes.subarray(0, 8)))} (want ${PACK_MAGIC} or ${SEED_MAGIC})`);
-  if (opts.format !== undefined && opts.format !== fmt) throw new PackError(`the manifest says ${opts.format} but the bytes are ${fmt}`);
+  if (fmt === null)
+    throw new PackError(
+      `bad magic ${JSON.stringify(new TextDecoder().decode(bytes.subarray(0, 8)))} (want ${PACK_MAGIC} or ${SEED_MAGIC})`,
+    );
+  if (opts.format !== undefined && opts.format !== fmt)
+    throw new PackError(`the manifest says ${opts.format} but the bytes are ${fmt}`);
   return fmt === 'flpack1' ? parseFlpack1(bytes, opts) : parseSeedPack1(bytes, opts);
 }

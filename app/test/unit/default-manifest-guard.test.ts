@@ -6,13 +6,21 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { REAL_ENGINE_KINDS, isDefaultManifestKey, judgeManifestBytes, judgeManifestText, logicalKey } from '../../shared/manifest-guard.ts';
+import {
+  REAL_ENGINE_KINDS,
+  isDefaultManifestKey,
+  judgeManifestBytes,
+  judgeManifestText,
+  logicalKey,
+} from '../../shared/manifest-guard.ts';
 import { assetsMiddleware } from '../../tools/assets-middleware.ts';
 import { rawGet, rawGetPath, type Raw } from '../helpers/asset-suite.ts';
 import { MANIFEST_REAL, MANIFEST_UNKNOWN_KIND, NOT_DEPLOYED_WORDS, REFUSAL_WORDS } from '../helpers/fixtures.ts';
 
 const text = (r: Raw): string => r.body.toString('utf8');
-const expectWords = (r: Raw, words: string[]): void => { for (const w of words) expect(text(r), w).toContain(w); };
+const expectWords = (r: Raw, words: string[]): void => {
+  for (const w of words) expect(text(r), w).toContain(w);
+};
 
 describe('manifest-guard: the engine kinds', () => {
   it('the allow-list is the real engine only; the stand-in is named as such', () => {
@@ -21,7 +29,7 @@ describe('manifest-guard: the engine kinds', () => {
   it('a real-engine manifest passes and says its kind', () => {
     expect(judgeManifestText(MANIFEST_REAL)).toEqual({ ok: true, kind: 'emscripten-fruity-v1' });
   });
-  it('a stand-in manifest is 409 with the PM\'s words', () => {
+  it("a stand-in manifest is 409 with the PM's words", () => {
     const v = judgeManifestText(MANIFEST_UNKNOWN_KIND);
     expect(v.ok).toBe(false);
     if (v.ok) return;
@@ -39,44 +47,90 @@ describe('manifest-guard: the engine kinds', () => {
   ])('%s: 409, because the kind cannot be read', (_n, body) => {
     const v = judgeManifestText(body);
     expect(v).toMatchObject({ ok: false, status: 409 });
-    if (!v.ok) { expect(v.body).toContain('このパスは実エンジンのバンドル専用です'); expect(v.body).toContain('engine.kind が読めません'); }
+    if (!v.ok) {
+      expect(v.body).toContain('このパスは実エンジンのバンドル専用です');
+      expect(v.body).toContain('engine.kind が読めません');
+    }
   });
-  it.each(['surface-table-v2', 'Emscripten-Fruity-V1', 'emscripten-fruity-v1 ', 'emscripten-fruity-v2', ''])('an unknown kind %j is refused too (an allow-list: a new stand-in must not pass by being new)', (kind) => {
-    const v = judgeManifestText(JSON.stringify({ engine: { kind } }));
-    expect(v).toMatchObject({ ok: false, status: 409 });
-    if (!v.ok) expect(v.body).toContain('実エンジンの種類(emscripten-fruity-v1)ではありません');
-  });
+  it.each(['surface-table-v2', 'Emscripten-Fruity-V1', 'emscripten-fruity-v1 ', 'emscripten-fruity-v2', ''])(
+    'an unknown kind %j is refused too (an allow-list: a new stand-in must not pass by being new)',
+    (kind) => {
+      const v = judgeManifestText(JSON.stringify({ engine: { kind } }));
+      expect(v).toMatchObject({ ok: false, status: 409 });
+      if (!v.ok) expect(v.body).toContain('実エンジンの種類(emscripten-fruity-v1)ではありません');
+    },
+  );
   it('a kind with a huge name is cut in the message, not echoed whole', () => {
     const v = judgeManifestText(JSON.stringify({ engine: { kind: 'x'.repeat(10000) } }));
     expect(v.ok).toBe(false);
     if (!v.ok) expect(v.body.length).toBeLessThan(800);
   });
-  it.each(['', '{', '{"engine":{"kind":"emscripten-fruity-v1"}', 'not json', '<html>', "{'engine':{}}"])('JSON that does not parse (%j) is 500 and says so', (body) => {
-    const v = judgeManifestText(body);
-    expect(v).toMatchObject({ ok: false, status: 500 });
-    if (!v.ok) { expect(v.body).toContain('が壊れています'); expect(v.body).toContain('JSON として読めません'); }
-  });
+  it.each(['', '{', '{"engine":{"kind":"emscripten-fruity-v1"}', 'not json', '<html>', "{'engine':{}}"])(
+    'JSON that does not parse (%j) is 500 and says so',
+    (body) => {
+      const v = judgeManifestText(body);
+      expect(v).toMatchObject({ ok: false, status: 500 });
+      if (!v.ok) {
+        expect(v.body).toContain('が壊れています');
+        expect(v.body).toContain('JSON として読めません');
+      }
+    },
+  );
   it('bytes: invalid UTF-8 is 500; a UTF-8 BOM is accepted', () => {
     expect(judgeManifestBytes(Buffer.from([0xff, 0xfe, 0x00, 0x7b]))).toMatchObject({ ok: false, status: 500 });
-    expect(judgeManifestBytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(MANIFEST_REAL)]))).toMatchObject({ ok: true });
+    expect(
+      judgeManifestBytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(MANIFEST_REAL)])),
+    ).toMatchObject({ ok: true });
     expect(judgeManifestBytes(Buffer.from(MANIFEST_UNKNOWN_KIND))).toMatchObject({ ok: false, status: 409 });
   });
 });
 
 describe('manifest-guard: which keys are the default manifest (decoded once, normalized, then judged)', () => {
   it.each([
-    'manifest.json', 'Manifest.json', 'MANIFEST.JSON', 'mAnIfEsT.jSoN',
-    '/manifest.json', '//manifest.json', '///manifest.json', './manifest.json', '././manifest.json', './/./manifest.json',
-    'a/../manifest.json', 'a/b/../../manifest.json', '../manifest.json', '../../manifest.json', 'a/./../manifest.json',
-    'manifest.json.', 'manifest.json..', 'manifest.json ', 'manifest.json. .',
-    'ｍａｎｉｆｅｓｔ.json', 'x/..\\manifest.json',
-    '\\manifest.json', 'a\\..\\manifest.json',
+    'manifest.json',
+    'Manifest.json',
+    'MANIFEST.JSON',
+    'mAnIfEsT.jSoN',
+    '/manifest.json',
+    '//manifest.json',
+    '///manifest.json',
+    './manifest.json',
+    '././manifest.json',
+    './/./manifest.json',
+    'a/../manifest.json',
+    'a/b/../../manifest.json',
+    '../manifest.json',
+    '../../manifest.json',
+    'a/./../manifest.json',
+    'manifest.json.',
+    'manifest.json..',
+    'manifest.json ',
+    'manifest.json. .',
+    'ｍａｎｉｆｅｓｔ.json',
+    'x/..\\manifest.json',
+    '\\manifest.json',
+    'a\\..\\manifest.json',
   ])('%j is the default manifest', (rel) => {
     expect(isDefaultManifestKey(rel), rel).toBe(true);
   });
   it.each([
-    'standin-x/manifest.json', 'x/manifest.json', 'a/../b/manifest.json', 'manifest.json.br', 'manifest.json.gz', 'manifest.jsonx', 'xmanifest.json', 'manifest-2.json', 'manifest.json/',
-    'manifest.json/x', '', '.', '..', 'a', '%2e/manifest.json', 'manifest%2ejson', 'manifest.json/.',
+    'standin-x/manifest.json',
+    'x/manifest.json',
+    'a/../b/manifest.json',
+    'manifest.json.br',
+    'manifest.json.gz',
+    'manifest.jsonx',
+    'xmanifest.json',
+    'manifest-2.json',
+    'manifest.json/',
+    'manifest.json/x',
+    '',
+    '.',
+    '..',
+    'a',
+    '%2e/manifest.json',
+    'manifest%2ejson',
+    'manifest.json/.',
   ])('%j is not', (rel) => {
     expect(isDefaultManifestKey(rel), rel).toBe(false);
   });
@@ -93,26 +147,51 @@ describe('middleware: /assets/manifest.json', () => {
   let base = '';
   let noDirServer: http.Server;
   let noDirBase = '';
-  const listen = (s: http.Server): Promise<string> => new Promise((res) => s.listen(0, '127.0.0.1', () => res(`http://127.0.0.1:${(s.address() as { port: number }).port}`)));
+  const listen = (s: http.Server): Promise<string> =>
+    new Promise((res) =>
+      s.listen(0, '127.0.0.1', () => res(`http://127.0.0.1:${(s.address() as { port: number }).port}`)),
+    );
   const rootManifest = (): string => path.join(dir, 'manifest.json');
-  const put = (rel: string, body: string | Buffer): void => { const f = path.join(dir, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, body); };
+  const put = (rel: string, body: string | Buffer): void => {
+    const f = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, body);
+  };
 
   beforeAll(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web1-guard-'));
     const mw = assetsMiddleware(dir);
-    server = http.createServer((req, res) => mw(req, res, () => { res.writeHead(404); res.end('next'); }));
+    server = http.createServer((req, res) =>
+      mw(req, res, () => {
+        res.writeHead(404);
+        res.end('next');
+      }),
+    );
     base = await listen(server);
     const mw2 = assetsMiddleware('');
-    noDirServer = http.createServer((req, res) => mw2(req, res, () => { res.writeHead(404); res.end('next'); }));
+    noDirServer = http.createServer((req, res) =>
+      mw2(req, res, () => {
+        res.writeHead(404);
+        res.end('next');
+      }),
+    );
     noDirBase = await listen(noDirServer);
   });
-  afterAll(() => { server.close(); noDirServer.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  beforeEach(() => { for (const e of fs.readdirSync(dir)) fs.rmSync(path.join(dir, e), { recursive: true, force: true }); });
+  afterAll(() => {
+    server.close();
+    noDirServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  beforeEach(() => {
+    for (const e of fs.readdirSync(dir)) fs.rmSync(path.join(dir, e), { recursive: true, force: true });
+  });
 
   describe('a stand-in at the default path', () => {
-    beforeEach(() => { put('manifest.json', MANIFEST_UNKNOWN_KIND); });
+    beforeEach(() => {
+      put('manifest.json', MANIFEST_UNKNOWN_KIND);
+    });
 
-    it('GET is 409, plain text, no-store, with the PM\'s words, the isolation headers, and none of the stand-in manifest', async () => {
+    it("GET is 409, plain text, no-store, with the PM's words, the isolation headers, and none of the stand-in manifest", async () => {
       const r = await rawGet(`${base}/assets/manifest.json`);
       expect(r.status).toBe(409);
       expect(String(r.headers['content-type'])).toContain('text/plain');
@@ -126,7 +205,13 @@ describe('middleware: /assets/manifest.json', () => {
     it('HEAD is 409 without a body; a Range, If-None-Match, If-Range or Accept-Encoding does not get around it', async () => {
       expect((await rawGet(`${base}/assets/manifest.json`, {}, 'HEAD')).status).toBe(409);
       expect((await rawGet(`${base}/assets/manifest.json`, {}, 'HEAD')).body.length).toBe(0);
-      for (const h of [{ range: 'bytes=0-9' }, { 'if-none-match': '*' }, { 'if-none-match': '"1-1"' }, { 'if-range': '"x"', range: 'bytes=0-1' }, { 'accept-encoding': 'br, gzip' }] as Record<string, string>[]) {
+      for (const h of [
+        { range: 'bytes=0-9' },
+        { 'if-none-match': '*' },
+        { 'if-none-match': '"1-1"' },
+        { 'if-range': '"x"', range: 'bytes=0-1' },
+        { 'accept-encoding': 'br, gzip' },
+      ] as Record<string, string>[]) {
         const r = await rawGet(`${base}/assets/manifest.json`, h);
         expect(r.status, JSON.stringify(h)).toBe(409);
         expect(text(r), JSON.stringify(h)).not.toContain('"schema"');
@@ -140,9 +225,23 @@ describe('middleware: /assets/manifest.json', () => {
       }
     });
     it.each([
-      '/assets//manifest.json', '/assets///manifest.json', '/assets/./manifest.json', '/assets/%2e/manifest.json', '/assets/%2E/manifest.json', '/assets/x/../manifest.json', '/assets/x/%2e%2e/manifest.json', '/assets/x/%2E%2E/manifest.json',
-      '/assets/../assets/manifest.json', '/assets/%6danifest.json', '/assets/%6Danifest.json', '/assets/manifest%2ejson', '/assets/manifest%2Ejson', '/assets/%6d%61%6e%69%66%65%73%74%2e%6a%73%6f%6e', '/assets/.//manifest.json',
-      '/assets/a/b/../../manifest.json', '/assets/a/%2e%2e/%2e%2e/assets/manifest.json?',
+      '/assets//manifest.json',
+      '/assets///manifest.json',
+      '/assets/./manifest.json',
+      '/assets/%2e/manifest.json',
+      '/assets/%2E/manifest.json',
+      '/assets/x/../manifest.json',
+      '/assets/x/%2e%2e/manifest.json',
+      '/assets/x/%2E%2E/manifest.json',
+      '/assets/../assets/manifest.json',
+      '/assets/%6danifest.json',
+      '/assets/%6Danifest.json',
+      '/assets/manifest%2ejson',
+      '/assets/manifest%2Ejson',
+      '/assets/%6d%61%6e%69%66%65%73%74%2e%6a%73%6f%6e',
+      '/assets/.//manifest.json',
+      '/assets/a/b/../../manifest.json',
+      '/assets/a/%2e%2e/%2e%2e/assets/manifest.json?',
     ])('the path %s does not get around it: never 200', async (p) => {
       const r = await rawGetPath(base, p);
       expect(r.status, p).not.toBe(200);
@@ -150,11 +249,22 @@ describe('middleware: /assets/manifest.json', () => {
       expect(text(r), p).not.toContain('"schema"');
       if (r.status === 409) expectWords(r, REFUSAL_WORDS);
     });
-    it.each(['/assets/Manifest.json', '/assets/MANIFEST.JSON', '/assets/mAnIfEsT.jSoN', '/assets/manifest.json.', '/assets/manifest.json%20', `/assets/${encodeURIComponent('ｍａｎｉｆｅｓｔ.json')}`, '/assets/MANIFEST%2EJSON'])('the spelling %s is answered as the default manifest (here: nothing is stored under it), never as a plain "not found"', async (p) => {
-      const r = await rawGetPath(base, p);
-      expect(r.status, p).toBe(404);
-      expectWords(r, NOT_DEPLOYED_WORDS);
-    });
+    it.each([
+      '/assets/Manifest.json',
+      '/assets/MANIFEST.JSON',
+      '/assets/mAnIfEsT.jSoN',
+      '/assets/manifest.json.',
+      '/assets/manifest.json%20',
+      `/assets/${encodeURIComponent('ｍａｎｉｆｅｓｔ.json')}`,
+      '/assets/MANIFEST%2EJSON',
+    ])(
+      'the spelling %s is answered as the default manifest (here: nothing is stored under it), never as a plain "not found"',
+      async (p) => {
+        const r = await rawGetPath(base, p);
+        expect(r.status, p).toBe(404);
+        expectWords(r, NOT_DEPLOYED_WORDS);
+      },
+    );
     it('on a file system that folds case, a differently-cased request would reach the stand-in file: the guard judges by the logical key, not by the stored spelling', async () => {
       // simulated: the stand-in is stored as "Manifest.json" only. The request "/assets/manifest.json" does not find it here (Linux) -> 404 with the explicit message, never 200.
       fs.rmSync(rootManifest());
@@ -185,8 +295,10 @@ describe('middleware: /assets/manifest.json', () => {
     });
   });
 
-  describe('the real engine\'s manifest at the default path', () => {
-    beforeEach(() => { put('manifest.json', MANIFEST_REAL); });
+  describe("the real engine's manifest at the default path", () => {
+    beforeEach(() => {
+      put('manifest.json', MANIFEST_REAL);
+    });
     it('GET is 200 with exactly the stored bytes, JSON, ETag, no-cache', async () => {
       const r = await rawGet(`${base}/assets/manifest.json`);
       expect(r.status).toBe(200);
@@ -197,7 +309,14 @@ describe('middleware: /assets/manifest.json', () => {
       expect(r.headers['content-length']).toBe(String(Buffer.byteLength(MANIFEST_REAL)));
     });
     it('a query string, //, ./, %2e, case: 200 where the file is found (the same bytes), and the odd spellings that find no file are 404, not a stand-in', async () => {
-      for (const p of ['/assets/manifest.json?x=1', '/assets//manifest.json', '/assets/./manifest.json', '/assets/%2e/manifest.json', '/assets/x/../manifest.json', '/assets/%6danifest.json']) {
+      for (const p of [
+        '/assets/manifest.json?x=1',
+        '/assets//manifest.json',
+        '/assets/./manifest.json',
+        '/assets/%2e/manifest.json',
+        '/assets/x/../manifest.json',
+        '/assets/%6danifest.json',
+      ]) {
         const r = await rawGetPath(base, p);
         expect(r.status, p).toBe(200);
         expect(text(r), p).toBe(MANIFEST_REAL);
@@ -213,7 +332,9 @@ describe('middleware: /assets/manifest.json', () => {
       expect(r.status).toBe(206);
       expect(r.headers['content-range']).toBe(`bytes 2-9/${Buffer.byteLength(MANIFEST_REAL)}`);
       expect(text(r)).toBe(MANIFEST_REAL.slice(2, 10));
-      expect((await rawGet(`${base}/assets/manifest.json`, { 'if-none-match': String(g.headers.etag) })).status).toBe(304);
+      expect((await rawGet(`${base}/assets/manifest.json`, { 'if-none-match': String(g.headers.etag) })).status).toBe(
+        304,
+      );
       expect((await rawGet(`${base}/assets/manifest.json`, { range: 'bytes=99999-' })).status).toBe(416);
     });
     it('a stored brotli / gzip variant of the real manifest is judged after decoding and is served with its Content-Encoding', async () => {
@@ -257,7 +378,7 @@ describe('middleware: /assets/manifest.json', () => {
   });
 
   describe('nothing, or something broken, at the default path', () => {
-    it('nothing: 404 whose body says that the real engine\'s bundle is not in place', async () => {
+    it("nothing: 404 whose body says that the real engine's bundle is not in place", async () => {
       const r = await rawGet(`${base}/assets/manifest.json`);
       expect(r.status).toBe(404);
       expect(String(r.headers['content-type'])).toContain('text/plain');
@@ -297,7 +418,11 @@ describe('middleware: /assets/manifest.json', () => {
       put('manifest.json', body);
       const r = await rawGet(`${base}/assets/manifest.json`);
       expect(r.status).toBe(500);
-      expectWords(r, ['/assets/manifest.json が壊れています', 'JSON として読めません', 'docs/policies/progress-integrity.md']);
+      expectWords(r, [
+        '/assets/manifest.json が壊れています',
+        'JSON として読めません',
+        'docs/policies/progress-integrity.md',
+      ]);
       expect(text(r), 'the content of the file is not echoed').not.toContain('ZZQ');
     });
     it('invalid UTF-8: 500', async () => {
@@ -307,7 +432,14 @@ describe('middleware: /assets/manifest.json', () => {
       expect(text(r)).toContain('UTF-8 として読めません');
     });
     it('a manifest too big to inspect: 500, not served', async () => {
-      put('manifest.json', Buffer.concat([Buffer.from('{"engine":{"kind":"emscripten-fruity-v1"},"pad":"'), Buffer.alloc(3 * 1024 * 1024, 0x61), Buffer.from('"}')]));
+      put(
+        'manifest.json',
+        Buffer.concat([
+          Buffer.from('{"engine":{"kind":"emscripten-fruity-v1"},"pad":"'),
+          Buffer.alloc(3 * 1024 * 1024, 0x61),
+          Buffer.from('"}'),
+        ]),
+      );
       const r = await rawGet(`${base}/assets/manifest.json`);
       expect(r.status).toBe(500);
       expect(text(r)).toContain('大きすぎて検査できません');
@@ -336,7 +468,7 @@ describe('middleware: /assets/manifest.json', () => {
     });
   });
 
-  it('without FL_ASSETS_DIR the default path says both: the real engine\'s bundle is not in place, and FL_ASSETS_DIR is not set', async () => {
+  it("without FL_ASSETS_DIR the default path says both: the real engine's bundle is not in place, and FL_ASSETS_DIR is not set", async () => {
     const r = await rawGet(`${noDirBase}/assets/manifest.json`);
     expect(r.status).toBe(404);
     expectWords(r, [...NOT_DEPLOYED_WORDS, 'FL_ASSETS_DIR is not set']);

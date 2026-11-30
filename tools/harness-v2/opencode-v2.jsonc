@@ -84,7 +84,6 @@
         { "action": "question", "resource": "*", "effect": "deny" },
         { "action": "edit", "resource": "app/*", "effect": "deny" },
         { "action": "edit", "resource": "lift/*", "effect": "deny" },
-        { "action": "edit", "resource": "patches/*", "effect": "deny" },
         { "action": "edit", "resource": "ci/*", "effect": "deny" },
         { "action": "edit", "resource": "guard/*", "effect": "deny" },
         { "action": "edit", "resource": ".github/*", "effect": "deny" }

@@ -89,7 +89,12 @@ fn operand32(r: &mut Rng, lo: i64, hi: i64) -> u32 {
     };
     let m = mant(r, 23);
     let z = r.below(12) == 0;
-    (((r.next() & 1) as u32) << 31) | (if z { 0 } else { (e.clamp(0, 255) as u32) << 23 | m as u32 } & 0x7fff_ffff)
+    (((r.next() & 1) as u32) << 31)
+        | (if z {
+            0
+        } else {
+            (e.clamp(0, 255) as u32) << 23 | m as u32
+        } & 0x7fff_ffff)
 }
 fn w64(x: u64, lo: u64, hi: u64, zero: bool) -> bool {
     let t = x & 0x7fff_ffff_ffff_ffff;
@@ -106,10 +111,18 @@ fn div_sqrt_helpers_match_the_host_cpu() {
         eprintln!("node is missing: skipped");
         return;
     }
-    let n: usize = std::env::var("FLE_RC_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(2_000_000);
+    let n: usize = std::env::var("FLE_RC_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2_000_000);
     let mut m = Module::default();
     rcgen::install(&mut m);
-    for (nm, h) in [("div64", rcgen::H_DIV64), ("sqrt64", rcgen::H_SQRT64), ("div32", rcgen::H_DIV32), ("sqrt32", rcgen::H_SQRT32)] {
+    for (nm, h) in [
+        ("div64", rcgen::H_DIV64),
+        ("sqrt64", rcgen::H_SQRT64),
+        ("div32", rcgen::H_DIV32),
+        ("sqrt32", rcgen::H_SQRT32),
+    ] {
         m.exports.push((nm.into(), 0, rcgen::helper(h)));
     }
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rc_divsqrt");
@@ -125,19 +138,39 @@ fn div_sqrt_helpers_match_the_host_cpu() {
             let (a, b, exp, ok): (u64, u64, u64, u32) = match kind {
                 0 => {
                     let (a, b) = (operand64(&mut r, 623, 1423), operand64(&mut r, 623, 1423));
-                    (a, b, host64(0, a, b, mx), (w64(a, 623, 1423, true) && w64(b, 623, 1423, false)) as u32)
+                    (
+                        a,
+                        b,
+                        host64(0, a, b, mx),
+                        (w64(a, 623, 1423, true) && w64(b, 623, 1423, false)) as u32,
+                    )
                 }
                 1 => {
                     let a = operand64(&mut r, 623, 1423);
-                    (a, 0, host64(1, a, 0, mx), ((a >> 63 == 0 && w64(a, 623, 1423, true)) || (a << 1 == 0)) as u32)
+                    (
+                        a,
+                        0,
+                        host64(1, a, 0, mx),
+                        ((a >> 63 == 0 && w64(a, 623, 1423, true)) || (a << 1 == 0)) as u32,
+                    )
                 }
                 2 => {
                     let (a, b) = (operand32(&mut r, 65, 189), operand32(&mut r, 65, 189));
-                    (a as u64, b as u64, host32(0, a, b, mx) as u64, (w32(a, 65, 189, true) && w32(b, 65, 189, false)) as u32)
+                    (
+                        a as u64,
+                        b as u64,
+                        host32(0, a, b, mx) as u64,
+                        (w32(a, 65, 189, true) && w32(b, 65, 189, false)) as u32,
+                    )
                 }
                 _ => {
                     let a = operand32(&mut r, 65, 189);
-                    (a as u64, 0, host32(1, a, 0, mx) as u64, ((a >> 31 == 0 && w32(a, 65, 189, true)) || (a << 1 == 0)) as u32)
+                    (
+                        a as u64,
+                        0,
+                        host32(1, a, 0, mx) as u64,
+                        ((a >> 31 == 0 && w32(a, 65, 189, true)) || (a << 1 == 0)) as u32,
+                    )
                 }
             };
             buf.extend_from_slice(&kind.to_le_bytes());
@@ -178,5 +211,10 @@ process.exit(bad ? 1 : 0);
     let out = Command::new("node").arg(dir.join("run.js")).arg(&dir).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     eprintln!("{}", text);
-    assert!(out.status.success(), "node: {} {}", text, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "node: {} {}",
+        text,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

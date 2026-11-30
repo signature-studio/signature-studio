@@ -17,7 +17,8 @@ const TIME_ORIGIN = performance.timeOrigin;
 const nowAbs = (): number => TIME_ORIGIN + performance.now();
 const post = (m: FromWorker, transfer: Transferable[] = []): void => self.postMessage(m, transfer);
 const log = (level: 'info' | 'warn' | 'error', text: string): void => post({ t: 'log', level, text });
-const mark = (name: string, detail?: Record<string, unknown>): void => post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
+const mark = (name: string, detail?: Record<string, unknown>): void =>
+  post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
 
 /** decision 0223 / desk2: keep the rAF loop alive across boot/idle pauses before sleeping */
 const DESK_SLEEP_AFTER_MS = 2000;
@@ -38,7 +39,9 @@ let ptr = 0;
 const engineApi: DeskApi & SceneApi = {
   compose: () => ptr,
   scene: () => ptr,
-  sceneMode: (on: number) => { if (on) toEngine({ cmd: 'scene-mode' }); },
+  sceneMode: (on: number) => {
+    if (on) toEngine({ cmd: 'scene-mode' });
+  },
   resync: () => toEngine({ cmd: 'resync' }),
   describe: () => '',
 };
@@ -56,7 +59,9 @@ let answers: number[] = [];
 const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
 let displayFrames: number | null = hasRaf ? 0 : null;
 
-function toEngine(m: RenderToEngine, transfer: Transferable[] = []): void { port?.postMessage(m, transfer); }
+function toEngine(m: RenderToEngine, transfer: Transferable[] = []): void {
+  port?.postMessage(m, transfer);
+}
 
 /** asks the engine to compose; false when a question is still open */
 function ask(): boolean {
@@ -79,7 +84,8 @@ function ask(): boolean {
 
 function nextFrame(): void {
   const g = self as unknown as { requestAnimationFrame?: (cb: () => void) => number };
-  if (g.requestAnimationFrame) g.requestAnimationFrame(frame); else setTimeout(frame, 16);
+  if (g.requestAnimationFrame) g.requestAnimationFrame(frame);
+  else setTimeout(frame, 16);
 }
 
 /** Uploads & draws a received frame immediately, acks the shared gate so the engine never stalls on gate.busy across an rAF interval, and updates display telemetry. */
@@ -95,7 +101,10 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
         if (displayFrames !== null) displayFrames++;
         displayedAt.push(at);
         if (displayedAt.length > 256) displayedAt.shift();
-        if (!firstPixel) { firstPixel = true; mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height }); }
+        if (!firstPixel) {
+          firstPixel = true;
+          mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height });
+        }
         if (f.answers) answers.push(...f.answers);
         if (quiet.changed(performance.now())) startLoop();
       }
@@ -128,14 +137,21 @@ function frame(): void {
       toEngine({ cmd: 'want' });
     }
   }
-  if (quiet.sleepAfterFrame(performance.now())) { loopOn = false; sleepPoll(); return; }
+  if (quiet.sleepAfterFrame(performance.now())) {
+    loopOn = false;
+    sleepPoll();
+    return;
+  }
   nextFrame();
 }
 
 function startLoop(): void {
   if (loopOn || !port) return;
   loopOn = true;
-  if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   nextFrame();
 }
 
@@ -158,9 +174,17 @@ function wakeDesk(): void {
 self.onmessage = (ev: MessageEvent<ToRender>) => {
   const m = ev.data;
   switch (m.cmd) {
-    case 'init': init(m.desk); break;
-    case 'readback': void readback(m.key).catch((e: unknown) => post({ t: 'error', phase: m.cmd, message: String((e as Error)?.stack ?? e) })); break;
-    case 'desk-gl-read': deskGlRead(); break;
+    case 'init':
+      init(m.desk);
+      break;
+    case 'readback':
+      void readback(m.key).catch((e: unknown) =>
+        post({ t: 'error', phase: m.cmd, message: String((e as Error)?.stack ?? e) }),
+      );
+      break;
+    case 'desk-gl-read':
+      deskGlRead();
+      break;
   }
 };
 
@@ -169,39 +193,79 @@ function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
   port = desk.port;
   gate = new DeskGate(desk.ctl);
   port.onmessage = (ev: MessageEvent<EngineToRender>) => onEngine(ev.data);
-  watchContextLoss(canvas as unknown as ContextLossTarget, { lost: () => { presenter?.resync(); wakeDesk(); }, restored: () => { presenter?.resync(); wakeDesk(); } });   // a sleeping frame loop is woken: the whole picture is sent again
+  watchContextLoss(canvas as unknown as ContextLossTarget, {
+    lost: () => {
+      presenter?.resync();
+      wakeDesk();
+    },
+    restored: () => {
+      presenter?.resync();
+      wakeDesk();
+    },
+  }); // a sleeping frame loop is woken: the whole picture is sent again
 }
 
 function onEngine(m: EngineToRender): void {
-  if (m.t === 'desk-ready') { startDesk(m.scene); return; }
-  if (m.t === 'read-pixels') { readPixelsForEngine(); return; }
+  if (m.t === 'desk-ready') {
+    startDesk(m.scene);
+    return;
+  }
+  if (m.t === 'read-pixels') {
+    readPixelsForEngine();
+    return;
+  }
   onFrame(m);
 }
 
 /** decision 0240: the description is drawn with WebGL2 when the engine has one and the canvas gives a WebGL2 context; otherwise the one picture is shown with putImageData (the choice of the Worker, once) */
 function makeDeskPresenter(scene: boolean): DeskShow {
   const memFn = (): ArrayBufferLike | null => memory;
-  const probe = scene ? webgl2Probe(() => new OffscreenCanvas(1, 1) as unknown as GlSurface) : { usable: false, software: false };
+  const probe = scene
+    ? webgl2Probe(() => new OffscreenCanvas(1, 1) as unknown as GlSurface)
+    : { usable: false, software: false };
   if (probe.usable) {
     try {
-      const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn, undefined, { partialScissor: probe.software });
+      const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn, undefined, {
+        partialScissor: probe.software,
+      });
       const target = canvas as unknown as { addEventListener(type: string, listener: (ev: Event) => void): void };
-      target.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); gl.setLost(true); });
-      target.addEventListener('webglcontextrestored', () => { gl.setLost(false); wakeDesk(); });
+      target.addEventListener('webglcontextlost', (ev) => {
+        ev.preventDefault();
+        gl.setLost(true);
+      });
+      target.addEventListener('webglcontextrestored', () => {
+        gl.setLost(false);
+        wakeDesk();
+      });
       softwareRender = probe.software;
-      log('info', `display method D: WebGL2 presenter (${probe.software ? 'software-GL partial scissor' : 'GPU zero-copy swapchain flip'})`);
+      log(
+        'info',
+        `display method D: WebGL2 presenter (${probe.software ? 'software-GL partial scissor' : 'GPU zero-copy swapchain flip'})`,
+      );
       return gl;
     } catch (e) {
-      log('info', `display method D: no WebGL2 for the desktop canvas (${String((e as Error)?.message ?? e)}); the runtime composes one picture and the render Worker shows it with putImageData`);
+      log(
+        'info',
+        `display method D: no WebGL2 for the desktop canvas (${String((e as Error)?.message ?? e)}); the runtime composes one picture and the render Worker shows it with putImageData`,
+      );
     }
-  } else log('info', 'display method D: no scene description in this engine build (fle_desk_scene) or no usable WebGL2 (a context with a largest texture of at least 8192); the runtime composes one picture and the render Worker shows it with putImageData');
+  } else
+    log(
+      'info',
+      'display method D: no scene description in this engine build (fle_desk_scene) or no usable WebGL2 (a context with a largest texture of at least 8192); the runtime composes one picture and the render Worker shows it with putImageData',
+    );
   softwareRender = true;
   return new DeskPresenter(canvas as unknown as DeskSurface, engineApi, memFn);
 }
 
 function startDesk(scene: boolean): void {
   if (presenter || !canvas || !port) return;
-  try { presenter = makeDeskPresenter(scene); } catch (e) { log('error', `desktop not shown: ${String((e as Error)?.stack ?? e)}`); return; }
+  try {
+    presenter = makeDeskPresenter(scene);
+  } catch (e) {
+    log('error', `desktop not shown: ${String((e as Error)?.stack ?? e)}`);
+    return;
+  }
   // Issue #1520: the engine composes while it runs (its scheduler's points), and only for a presenter that exists: the mode is told through the shared block
   gate?.setPresenter(presenter instanceof GlDeskPresenter ? PRESENTER_SCENE : PRESENTER_IMAGE);
   startLoop();
@@ -230,26 +294,61 @@ function flushDesk(force: boolean, answerList?: number[]): void {
   if (presentedAt.length === 0 && displayedAt.length === 0 && !force && now - lastReport < 1000) return;
   lastReport = now;
   const displayBatch = displayedAt.length > 0 ? displayedAt.splice(0) : undefined;
-  post({ t: 'desk', stats: { ...presenter.stats, composeMs: presenter.stats.composeMs + counters.engineComposeMs, ringReads: counters.ringReads, ringFull: 0, wakes: counters.wakes, ticks: counters.ticks, idleTicks: counters.idleTicks, sleeps: quiet.sleeps, displayFrames }, at: presentedAt.splice(0, 64), ...(displayBatch ? { displayAt: displayBatch } : {}), ...(answerList && answerList.length > 0 ? { answers: answerList } : {}), nWindows: 0 });
+  post({
+    t: 'desk',
+    stats: {
+      ...presenter.stats,
+      composeMs: presenter.stats.composeMs + counters.engineComposeMs,
+      ringReads: counters.ringReads,
+      ringFull: 0,
+      wakes: counters.wakes,
+      ticks: counters.ticks,
+      idleTicks: counters.idleTicks,
+      sleeps: quiet.sleeps,
+      displayFrames,
+    },
+    at: presentedAt.splice(0, 64),
+    ...(displayBatch ? { displayAt: displayBatch } : {}),
+    ...(answerList && answerList.length > 0 ? { answers: answerList } : {}),
+    nWindows: 0,
+  });
 }
 
 async function readback(key: string): Promise<void> {
-  if (key !== 'desk' || !canvas) { post({ t: 'readback-error', key, message: `no OffscreenCanvas bound to ${key}` }); return; }
+  if (key !== 'desk' || !canvas) {
+    post({ t: 'readback-error', key, message: `no OffscreenCanvas bound to ${key}` });
+    return;
+  }
   if (presenter instanceof GlDeskPresenter) {
     const r = presenter.readPixels();
-    if (!r) { post({ t: 'readback-error', key, message: 'no scene has been drawn yet' }); return; }
+    if (!r) {
+      post({ t: 'readback-error', key, message: 'no scene has been drawn yet' });
+      return;
+    }
     post({ t: 'readback', key, width: r.width, height: r.height, sha256: await sha256Hex(r.data) });
     return;
   }
   const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
   const d = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  post({ t: 'readback', key, width: canvas.width, height: canvas.height, sha256: await sha256Hex(new Uint8Array(d.data.buffer)) });
+  post({
+    t: 'readback',
+    key,
+    width: canvas.width,
+    height: canvas.height,
+    sha256: await sha256Hex(new Uint8Array(d.data.buffer)),
+  });
 }
 
 function deskGlRead(): void {
-  if (!(presenter instanceof GlDeskPresenter)) { post({ t: 'desk-dump-error', message: 'the desktop is not shown with WebGL (the canvas gave no WebGL2 context)' }); return; }
+  if (!(presenter instanceof GlDeskPresenter)) {
+    post({ t: 'desk-dump-error', message: 'the desktop is not shown with WebGL (the canvas gave no WebGL2 context)' });
+    return;
+  }
   const r = presenter.readPixels();
-  if (!r) { post({ t: 'desk-dump-error', message: 'no scene has been drawn yet' }); return; }
+  if (!r) {
+    post({ t: 'desk-dump-error', message: 'no scene has been drawn yet' });
+    return;
+  }
   const data = r.data.buffer as ArrayBuffer;
   post({ t: 'desk-gl-pixels', width: r.width, height: r.height, data }, [data]);
 }
@@ -257,7 +356,10 @@ function deskGlRead(): void {
 /** a test aid of the engine (desk-peek with WebGL): the scene drawn again, read back from the GL canvas */
 function readPixelsForEngine(): void {
   const r = presenter instanceof GlDeskPresenter ? presenter.readPixels() : null;
-  if (!r) { toEngine({ cmd: 'pixels-error', message: 'the desktop is not shown with WebGL' }); return; }
+  if (!r) {
+    toEngine({ cmd: 'pixels-error', message: 'the desktop is not shown with WebGL' });
+    return;
+  }
   const data = r.data.buffer as ArrayBuffer;
   toEngine({ cmd: 'pixels', width: r.width, height: r.height, data }, [data]);
 }

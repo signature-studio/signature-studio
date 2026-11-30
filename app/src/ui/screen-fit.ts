@@ -26,7 +26,11 @@ export interface GuestScreenInfo {
 }
 
 /** the room for the screen, in CSS pixels, and the device pixel ratio */
-export interface Room { width: number; height: number; dpr: number }
+export interface Room {
+  width: number;
+  height: number;
+  dpr: number;
+}
 export interface GuestScreen {
   /** the guest's screen in device pixels */
   width: number;
@@ -46,8 +50,10 @@ const ratioOf = (room: Room): number => (room.dpr > 0 ? room.dpr : 1);
  */
 export function chooseGuestScreen(room: Room): GuestScreen {
   const dpr = ratioOf(room);
-  const rw = Math.max(1, room.width * dpr), rh = Math.max(1, room.height * dpr);
-  const w = clampDim(rw, SCREEN_MIN.width, SCREEN_MAX.width), h = clampDim(rh, SCREEN_MIN.height, SCREEN_MAX.height);
+  const rw = Math.max(1, room.width * dpr),
+    rh = Math.max(1, room.height * dpr);
+  const w = clampDim(rw, SCREEN_MIN.width, SCREEN_MAX.width),
+    h = clampDim(rh, SCREEN_MIN.height, SCREEN_MAX.height);
   const clamped = w !== Math.round(rw) || h !== Math.round(rh);
   const d = drawScale({ width: w, height: h }, room);
   return { width: w, height: h, scale: d.scale, clamped };
@@ -67,7 +73,11 @@ export function drawScale(guest: { width: number; height: number }, room: Room, 
 
 /** the engine's environment for a guest screen: its size and the device pixel ratio of the room (FLE_MONITOR_DPR: the ratio x 10000, a whole number; 1.5 is 15000) */
 export function screenEnv(width: number, height: number, dpr: number): Record<string, string> {
-  return { FLE_MONITOR_W: String(width), FLE_MONITOR_H: String(height), FLE_MONITOR_DPR: String(Math.round((dpr > 0 ? dpr : 1) * 10000)) };
+  return {
+    FLE_MONITOR_W: String(width),
+    FLE_MONITOR_H: String(height),
+    FLE_MONITOR_DPR: String(Math.round((dpr > 0 ? dpr : 1) * 10000)),
+  };
 }
 
 export function screenDiffers(a: { width: number; height: number }, b: { width: number; height: number }): boolean {
@@ -92,17 +102,38 @@ export class RoomDebouncer {
   private readonly onSettled: (room: Room) => void;
   private readonly timers: { set(fn: () => void, ms: number): unknown; clear(h: unknown): void };
   private readonly quietMs: number;
-  constructor(onSettled: (room: Room) => void, timers: { set(fn: () => void, ms: number): unknown; clear(h: unknown): void }, quietMs = 300) {
+  constructor(
+    onSettled: (room: Room) => void,
+    timers: { set(fn: () => void, ms: number): unknown; clear(h: unknown): void },
+    quietMs = 300,
+  ) {
     this.onSettled = onSettled;
     this.timers = timers;
     this.quietMs = quietMs;
   }
   push(room: Room): void {
-    if (this.last && this.last.width === room.width && this.last.height === room.height && this.last.dpr === room.dpr && this.timer === null) return;
+    if (
+      this.last &&
+      this.last.width === room.width &&
+      this.last.height === room.height &&
+      this.last.dpr === room.dpr &&
+      this.timer === null
+    )
+      return;
     this.last = room;
     if (this.timer !== null) this.timers.clear(this.timer);
-    this.timer = this.timers.set(() => { this.timer = null; if (this.last) this.onSettled(this.last); }, this.quietMs);
+    this.timer = this.timers.set(() => {
+      this.timer = null;
+      if (this.last) this.onSettled(this.last);
+    }, this.quietMs);
   }
-  get pending(): boolean { return this.timer !== null; }
-  cancel(): void { if (this.timer !== null) { this.timers.clear(this.timer); this.timer = null; } }
+  get pending(): boolean {
+    return this.timer !== null;
+  }
+  cancel(): void {
+    if (this.timer !== null) {
+      this.timers.clear(this.timer);
+      this.timer = null;
+    }
+  }
 }

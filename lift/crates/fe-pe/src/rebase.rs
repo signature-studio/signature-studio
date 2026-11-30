@@ -9,8 +9,7 @@
 //! Characteristics, CheckSum, the sections and the .reloc itself stay as they are.
 
 use crate::{
-    dir, le16, le32, le64, Pe, PeError, IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64,
-    MAX_RELOC_BLOCKS_BYTES,
+    dir, le16, le32, le64, Pe, PeError, IMAGE_REL_BASED_ABSOLUTE, IMAGE_REL_BASED_DIR64, MAX_RELOC_BLOCKS_BYTES,
 };
 use std::fmt;
 
@@ -28,19 +27,31 @@ const SLOT_SIZE: usize = 8;
 pub enum RebaseError {
     Pe(PeError),
     /// The new base is not usable as an ImageBase (not a multiple of 64 K, or base + SizeOfImage overflows 64 bits).
-    BadNewBase { base: u64, why: &'static str },
+    BadNewBase {
+        base: u64,
+        why: &'static str,
+    },
     /// The base changes but the file has no base relocations to apply (no directory, or
     /// IMAGE_FILE_RELOCS_STRIPPED).
     NoRelocations(&'static str),
     /// A relocation entry that is neither IMAGE_REL_BASED_DIR64 nor IMAGE_REL_BASED_ABSOLUTE.
-    UnsupportedType { ty: u16, rva: u32 },
+    UnsupportedType {
+        ty: u16,
+        rva: u32,
+    },
     /// A DIR64 slot whose 8 bytes are not all backed by one section's file data (.bss side, past the raw data,
     /// unmapped RVA or straddling the end of the raw data).
-    NotFileBacked { rva: u32 },
+    NotFileBacked {
+        rva: u32,
+    },
     /// A DIR64 slot inside the headers.
-    InHeaders { rva: u32 },
+    InHeaders {
+        rva: u32,
+    },
     /// Two DIR64 entries cover overlapping bytes (this includes the same slot twice).
-    Overlap { rva: u32 },
+    Overlap {
+        rva: u32,
+    },
     Malformed(&'static str),
 }
 
@@ -51,10 +62,16 @@ impl fmt::Display for RebaseError {
             RebaseError::BadNewBase { base, why } => write!(f, "new base {base:#x}: {why}"),
             RebaseError::NoRelocations(s) => write!(f, "cannot rebase: {s}"),
             RebaseError::UnsupportedType { ty, rva } => {
-                write!(f, "unsupported base relocation type {ty} at RVA {rva:#x} (only DIR64 and ABSOLUTE are handled)")
+                write!(
+                    f,
+                    "unsupported base relocation type {ty} at RVA {rva:#x} (only DIR64 and ABSOLUTE are handled)"
+                )
             }
             RebaseError::NotFileBacked { rva } => {
-                write!(f, "DIR64 slot at RVA {rva:#x} is not file-backed (8 bytes in one section's raw data)")
+                write!(
+                    f,
+                    "DIR64 slot at RVA {rva:#x} is not file-backed (8 bytes in one section's raw data)"
+                )
             }
             RebaseError::InHeaders { rva } => write!(f, "DIR64 slot at RVA {rva:#x} is inside the headers"),
             RebaseError::Overlap { rva } => write!(f, "DIR64 slot at RVA {rva:#x} overlaps another DIR64 slot"),
@@ -93,7 +110,11 @@ struct Scan {
 }
 
 fn scan(pe: &Pe) -> Result<Scan, RebaseError> {
-    let mut scan = Scan { slots: Vec::new(), blocks: 0, absolute: 0 };
+    let mut scan = Scan {
+        slots: Vec::new(),
+        blocks: 0,
+        absolute: 0,
+    };
     let d = match pe.data_dirs.get(dir::BASERELOC) {
         Some(d) if d.rva != 0 && d.size != 0 => *d,
         _ => return Ok(scan),
@@ -109,7 +130,7 @@ fn scan(pe: &Pe) -> Result<Scan, RebaseError> {
         }
         let page = le32(b, o);
         let size = le32(b, o + 4) as usize;
-        if size < 8 || size % 2 != 0 || o + size > b.len() {
+        if size < 8 || !size.is_multiple_of(2) || o + size > b.len() {
             return Err(RebaseError::Malformed("block size"));
         }
         scan.blocks += 1;
@@ -117,7 +138,9 @@ fn scan(pe: &Pe) -> Result<Scan, RebaseError> {
             let e = le16(b, o + 8 + 2 * k);
             let ty = e >> 12;
             let off = (e & 0x0fff) as u32;
-            let rva = page.checked_add(off).ok_or(RebaseError::Malformed("page RVA + offset overflows"))?;
+            let rva = page
+                .checked_add(off)
+                .ok_or(RebaseError::Malformed("page RVA + offset overflows"))?;
             match ty {
                 IMAGE_REL_BASED_ABSOLUTE => scan.absolute += 1,
                 IMAGE_REL_BASED_DIR64 => {
@@ -159,11 +182,17 @@ fn scan(pe: &Pe) -> Result<Scan, RebaseError> {
 pub fn rebase(data: &[u8], new_base: u64) -> Result<(Vec<u8>, RebaseReport), RebaseError> {
     let pe = Pe::parse(data)?;
     let old_base = pe.optional.image_base;
-    if new_base % IMAGE_BASE_ALIGN != 0 {
-        return Err(RebaseError::BadNewBase { base: new_base, why: "not a multiple of 64 K" });
+    if !new_base.is_multiple_of(IMAGE_BASE_ALIGN) {
+        return Err(RebaseError::BadNewBase {
+            base: new_base,
+            why: "not a multiple of 64 K",
+        });
     }
     if new_base.checked_add(pe.optional.size_of_image as u64).is_none() {
-        return Err(RebaseError::BadNewBase { base: new_base, why: "base + SizeOfImage overflows 64 bits" });
+        return Err(RebaseError::BadNewBase {
+            base: new_base,
+            why: "base + SizeOfImage overflows 64 bits",
+        });
     }
     let scan = scan(&pe)?;
     let delta = new_base.wrapping_sub(old_base);

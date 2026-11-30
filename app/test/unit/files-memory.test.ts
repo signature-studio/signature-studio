@@ -7,9 +7,21 @@ import { MemoryDirectoryHandle } from '../../src/files/memory.ts';
 import { FsError, OpfsFs, detectRoot, memoryNotice, roomLeft, type Dir } from '../../src/files/opfs.ts';
 
 const asDir = (d: MemoryDirectoryHandle): Dir => d as unknown as Dir;
-const errName = async (p: Promise<unknown>): Promise<string> => { try { await p; return 'no error'; } catch (e) { return (e as { name: string }).name; } };
-const put = async (d: MemoryDirectoryHandle, name: string, data: string | Uint8Array | Blob): Promise<void> => { const w = await (await d.getFileHandle(name, { create: true })).createWritable(); await w.write(data); await w.close(); };
-const text = async (d: MemoryDirectoryHandle, name: string): Promise<string> => (await (await d.getFileHandle(name)).getFile()).text();
+const errName = async (p: Promise<unknown>): Promise<string> => {
+  try {
+    await p;
+    return 'no error';
+  } catch (e) {
+    return (e as { name: string }).name;
+  }
+};
+const put = async (d: MemoryDirectoryHandle, name: string, data: string | Uint8Array | Blob): Promise<void> => {
+  const w = await (await d.getFileHandle(name, { create: true })).createWritable();
+  await w.write(data);
+  await w.close();
+};
+const text = async (d: MemoryDirectoryHandle, name: string): Promise<string> =>
+  (await (await d.getFileHandle(name)).getFile()).text();
 
 describe('the memory tree answers like the OPFS', () => {
   it('a written file has its bytes, name and modification time after close (and a new time after each write)', async () => {
@@ -26,7 +38,9 @@ describe('the memory tree answers like the OPFS', () => {
       vi.setSystemTime(5_000_000);
       await put(d, 'a.txt', 'hello again');
       expect((await (await d.getFileHandle('a.txt')).getFile()).lastModified).toBe(5_000_000);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a file is replaced only when its writable is closed; abort leaves it as it was', async () => {
@@ -53,7 +67,7 @@ describe('the memory tree answers like the OPFS', () => {
     expect(await text(d, 'a')).toBe('abcdef');
   });
 
-  it('one writable at a time per file (Firefox\'s rule); after close or abort another may open', async () => {
+  it("one writable at a time per file (Firefox's rule); after close or abort another may open", async () => {
     const d = new MemoryDirectoryHandle();
     const fh = await d.getFileHandle('a', { create: true });
     const w = await fh.createWritable();
@@ -80,10 +94,11 @@ describe('the memory tree answers like the OPFS', () => {
     expect(await errName(d.removeEntry('dir'))).toBe('InvalidModificationError');
     await d.removeEntry('dir', { recursive: true });
     expect(await errName(d.getDirectoryHandle('dir'))).toBe('NotFoundError');
-    for (const bad of ['', '.', '..', 'a/b', 'a\\b']) expect(await errName(d.getFileHandle(bad, { create: true }))).toBe('TypeError');
+    for (const bad of ['', '.', '..', 'a/b', 'a\\b'])
+      expect(await errName(d.getFileHandle(bad, { create: true }))).toBe('TypeError');
   });
 
-  it('a removed file\'s handle is dead, a folder with an open writable cannot be removed', async () => {
+  it("a removed file's handle is dead, a folder with an open writable cannot be removed", async () => {
     const d = new MemoryDirectoryHandle();
     await put(d, 'a', 'x');
     const fh = await d.getFileHandle('a');
@@ -102,7 +117,11 @@ describe('the memory tree answers like the OPFS', () => {
     await put(d, 'a.txt', 'A');
     await d.getDirectoryHandle('sub', { create: true });
     const seen: string[] = [];
-    for await (const [n, h] of d.entries()) { seen.push(`${n}:${h.kind}`); if (h.kind === 'file') expect(await (await (h as unknown as { getFile(): Promise<File> }).getFile()).text()).toBe('A'); }
+    for await (const [n, h] of d.entries()) {
+      seen.push(`${n}:${h.kind}`);
+      if (h.kind === 'file')
+        expect(await (await (h as unknown as { getFile(): Promise<File> }).getFile()).text()).toBe('A');
+    }
     expect(seen.sort()).toEqual(['a.txt:file', 'sub:directory']);
   });
 
@@ -115,7 +134,9 @@ describe('the memory tree answers like the OPFS', () => {
     await w.write(new Uint8Array([7, 8]).buffer);
     await w.write(new Blob([new Uint8Array([10])]));
     await w.close();
-    expect([...new Uint8Array(await (await (await d.getFileHandle('b')).getFile()).arrayBuffer())]).toEqual([2, 3, 4, 7, 8, 10]);
+    expect([...new Uint8Array(await (await (await d.getFileHandle('b')).getFile()).arrayBuffer())]).toEqual([
+      2, 3, 4, 7, 8, 10,
+    ]);
   });
 });
 
@@ -131,10 +152,14 @@ describe('OpfsFs over the memory tree (the code the Files window and the engine 
     expect((await fs.stat('/proj/b.flp'))?.size).toBe(4);
     expect((await fs.stat('/proj/samples'))?.kind).toBe('directory');
     expect(await fs.stat('/proj/none')).toBeNull();
-    expect((await fs.list('/proj')).map((e) => `${e.kind[0]}:${e.name}:${e.size}`)).toEqual(['d:samples:0', 'f:A.txt:3', 'f:b.flp:4']);
+    expect((await fs.list('/proj')).map((e) => `${e.kind[0]}:${e.name}:${e.size}`)).toEqual([
+      'd:samples:0',
+      'f:A.txt:3',
+      'f:b.flp:4',
+    ]);
     expect(await (await fs.read('/proj/b.flp')).text()).toBe('FLhd');
     expect(await fs.subdirs('/proj')).toEqual(['samples']);
-    expect([...await fs.names('/proj')].sort()).toEqual(['a.txt', 'b.flp', 'samples']);
+    expect([...(await fs.names('/proj'))].sort()).toEqual(['a.txt', 'b.flp', 'samples']);
     expect(await fs.findCI('/proj', 'B.FLP')).toBe('b.flp');
     expect(await fs.freeName('/proj', 'a.txt')).toBe('a (2).txt');
   });
@@ -143,9 +168,16 @@ describe('OpfsFs over the memory tree (the code the Files window and the engine 
     const fs = fresh();
     const chunks = [new Uint8Array(100), new Uint8Array(50)];
     let i = 0;
-    const stream = new ReadableStream<Uint8Array>({ pull(c) { if (i < chunks.length) c.enqueue(chunks[i++]!); else c.close(); } });
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (i < chunks.length) c.enqueue(chunks[i++]!);
+        else c.close();
+      },
+    });
     let n = 0;
-    await fs.write('/s.bin', stream, (b) => { n += b; });
+    await fs.write('/s.bin', stream, (b) => {
+      n += b;
+    });
     expect(n).toBe(150);
     expect((await fs.stat('/s.bin'))?.size).toBe(150);
   });
@@ -174,12 +206,16 @@ describe('OpfsFs over the memory tree (the code the Files window and the engine 
     await fs.write('/p/two.bin', new Uint8Array(9));
     const es = await fs.list('/p', false);
     expect(es.map((e) => e.size)).toEqual([0, 0]);
-    await fs.fillStats(es, () => {}, () => true);
+    await fs.fillStats(
+      es,
+      () => {},
+      () => true,
+    );
     expect(es.map((e) => e.size)).toEqual([7, 9]);
   });
 });
 
-describe('detectRoot: the one place that decides between the OPFS and the tab\'s memory', () => {
+describe("detectRoot: the one place that decides between the OPFS and the tab's memory", () => {
   const memoryRoot = (): MemoryDirectoryHandle => new MemoryDirectoryHandle();
 
   it('without navigator.storage.getDirectory the files are in memory', async () => {
@@ -190,16 +226,39 @@ describe('detectRoot: the one place that decides between the OPFS and the tab\'s
   });
 
   it('a SecurityError (Firefox private window) is "blocked"', async () => {
-    const r = await detectRoot({ storage: { getDirectory: () => Promise.reject(Object.assign(new Error('Security error when calling GetDirectory'), { name: 'SecurityError' })) } });
+    const r = await detectRoot({
+      storage: {
+        getDirectory: () =>
+          Promise.reject(
+            Object.assign(new Error('Security error when calling GetDirectory'), { name: 'SecurityError' }),
+          ),
+      },
+    });
     expect(r.persistent).toBe(false);
     expect(r.why).toBe('blocked');
   });
 
   it('an OPFS that hands out a root but cannot write ("Could not create actor") falls back, and the probe is cleaned', async () => {
     const real = memoryRoot();
-    const broken = { getFileHandle: real.getFileHandle.bind(real), removeEntry: vi.fn(real.removeEntry.bind(real)), getDirectoryHandle: real.getDirectoryHandle.bind(real), entries: real.entries.bind(real) };
-    broken.getFileHandle = async (n: string, o?: { create?: boolean }) => { const h = await real.getFileHandle(n, o); return { ...h, getFile: () => h.getFile(), createWritable: () => Promise.reject(Object.assign(new Error('Could not create actor'), { name: 'UnknownError' })) } as unknown as typeof h; };
-    const r = await detectRoot({ storage: { getDirectory: async () => broken as unknown as FileSystemDirectoryHandle } });
+    const broken = {
+      getFileHandle: real.getFileHandle.bind(real),
+      removeEntry: vi.fn(real.removeEntry.bind(real)),
+      getDirectoryHandle: real.getDirectoryHandle.bind(real),
+      entries: real.entries.bind(real),
+    };
+    broken.getFileHandle = async (n: string, o?: { create?: boolean }) => {
+      const h = await real.getFileHandle(n, o);
+      return {
+        kind: h.kind,
+        name: h.name,
+        getFile: () => h.getFile(),
+        createWritable: () =>
+          Promise.reject(Object.assign(new Error('Could not create actor'), { name: 'UnknownError' })),
+      } as unknown as typeof h;
+    };
+    const r = await detectRoot({
+      storage: { getDirectory: async () => broken as unknown as FileSystemDirectoryHandle },
+    });
     expect(r.persistent).toBe(false);
     expect(r.why).toBe('failed: UnknownError: Could not create actor');
     expect(broken.removeEntry).toHaveBeenCalledWith(expect.stringMatching(/^\.fl-probe-[a-z0-9]+$/));
@@ -207,7 +266,16 @@ describe('detectRoot: the one place that decides between the OPFS and the tab\'s
 
   it('an OPFS that stores a different number of bytes falls back', async () => {
     const real = memoryRoot();
-    const liar = { getFileHandle: async (n: string, o?: { create?: boolean }) => { const h = await real.getFileHandle(n, o); return { createWritable: async () => ({ write: async () => {}, close: async () => {} }), getFile: () => h.getFile() }; }, removeEntry: real.removeEntry.bind(real) };
+    const liar = {
+      getFileHandle: async (n: string, o?: { create?: boolean }) => {
+        const h = await real.getFileHandle(n, o);
+        return {
+          createWritable: async () => ({ write: async () => {}, close: async () => {} }),
+          getFile: () => h.getFile(),
+        };
+      },
+      removeEntry: real.removeEntry.bind(real),
+    };
     const r = await detectRoot({ storage: { getDirectory: async () => liar as unknown as FileSystemDirectoryHandle } });
     expect(r.persistent).toBe(false);
     expect(r.why).toMatch(/^failed: /);
@@ -244,12 +312,14 @@ describe('detectRoot: the one place that decides between the OPFS and the tab\'s
       expect(await (await b.read('/Downloads/p.flp')).text()).toBe('project');
       const sub = await mod.OpfsFs.open('/Downloads');
       expect((await sub.list('/')).map((e) => e.name)).toEqual(['p.flp']);
-    } finally { vi.unstubAllGlobals(); }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
 describe('the line the person reads', () => {
-  it('says that the files are in the tab\'s memory and when they are gone, for every reason', () => {
+  it("says that the files are in the tab's memory and when they are gone, for every reason", () => {
     for (const why of ['unsupported', 'blocked', 'failed: UnknownError: Could not create actor']) {
       const t = memoryNotice(why);
       expect(t).toContain("tab's memory");
@@ -261,8 +331,8 @@ describe('the line the person reads', () => {
   });
 });
 
-describe('the browser\'s storage quota is the OPFS\'s, not the memory tree\'s', () => {
-  it('the room left is quota minus usage for the OPFS, and no limit at all for the tab\'s memory (a small quota must not refuse files that go to memory)', () => {
+describe("the browser's storage quota is the OPFS's, not the memory tree's", () => {
+  it("the room left is quota minus usage for the OPFS, and no limit at all for the tab's memory (a small quota must not refuse files that go to memory)", () => {
     const small = { usage: 213_000_000, quota: 389_000_000 };
     expect(roomLeft({ persistent: true }, small)).toBe(176_000_000);
     expect(roomLeft({ persistent: false }, small)).toBeNull();

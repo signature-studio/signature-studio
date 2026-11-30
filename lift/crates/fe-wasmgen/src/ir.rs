@@ -5,13 +5,17 @@ use fe_decode::{Analysis, Decoded, Resolved, Text};
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(Clone)]
 pub enum Node {
     Insn(Instruction),
     Bad,
 }
 
 pub fn is_near(i: &Instruction) -> bool {
-    matches!(i.op_kind(0), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64)
+    matches!(
+        i.op_kind(0),
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+    )
 }
 
 pub fn traverse(
@@ -157,14 +161,25 @@ fn node_succs(va: u64, n: &Node, a: &Analysis) -> Vec<u64> {
 #[derive(Clone, Debug)]
 pub enum Term {
     Jmp(usize),
-    Jcc { cc: ConditionCode, taken: usize, fall: usize },
+    Jcc {
+        cc: ConditionCode,
+        taken: usize,
+        fall: usize,
+    },
     /// `jrcxz` (wide) / `jecxz`: taken when (r|e)cx is zero; reads no flag
-    Jcz { wide: bool, taken: usize, fall: usize },
+    Jcz {
+        wide: bool,
+        taken: usize,
+        fall: usize,
+    },
     Ret,
     /// Jump to another function's entry (a virtual block with no instruction).
     Tail(u64),
     /// Indirect jump through a table; the selector is read by the lowering from the instruction. Targets in case order.
-    Switch { cases: Vec<(u64, usize)>, slot: bool },
+    Switch {
+        cases: Vec<(u64, usize)>,
+        slot: bool,
+    },
     /// `jmp [IAT slot]` of an imported function: a tail call of the import.
     TailImport(String),
     /// `jmp reg` / `jmp [mem]` whose target is not known: a tail call through the table of adapters.
@@ -174,6 +189,7 @@ pub enum Term {
     Unsup(String),
 }
 
+#[derive(Clone)]
 pub struct Block {
     pub start: u64,
     pub insns: Vec<u64>,
@@ -181,6 +197,7 @@ pub struct Block {
     pub succs: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub struct Fun {
     pub entry: u64,
     pub nodes: BTreeMap<u64, Node>,
@@ -197,12 +214,21 @@ impl Fun {
         }
     }
     pub fn bytes(&self) -> usize {
-        self.nodes.values().map(|n| if let Node::Insn(i) = n { i.len() } else { 0 }).sum()
+        self.nodes
+            .values()
+            .map(|n| if let Node::Insn(i) = n { i.len() } else { 0 })
+            .sum()
     }
 }
 
 /// Builds the blocks of `f`. Block 0 is the entry; real blocks follow in ascending address order; virtual tail-call blocks come last.
-pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &Analysis, demote: &std::collections::HashSet<u64>) -> Fun {
+pub fn build(
+    f: u64,
+    nodes: BTreeMap<u64, Node>,
+    entries: &BTreeSet<u64>,
+    a: &Analysis,
+    demote: &std::collections::HashSet<u64>,
+) -> Fun {
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
     leaders.insert(f);
     for (&va, n) in &nodes {
@@ -234,7 +260,7 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
     for &s in &starts {
         let mut insns = Vec::new();
         let mut va = s;
-        let mut target = |t: u64, tails: &mut Vec<u64>| -> Result<usize, String> {
+        let target = |t: u64, tails: &mut Vec<u64>| -> Result<usize, String> {
             if let Some(&b) = bidx.get(&t) {
                 return Ok(b);
             }
@@ -266,11 +292,18 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
                     };
                 }
                 FlowControl::ConditionalBranch => {
-                    if i.condition_code() == ConditionCode::None && is_near(i) && matches!(i.mnemonic(), Mnemonic::Jrcxz | Mnemonic::Jecxz) {
+                    if i.condition_code() == ConditionCode::None
+                        && is_near(i)
+                        && matches!(i.mnemonic(), Mnemonic::Jrcxz | Mnemonic::Jecxz)
+                    {
                         let t = target(i.near_branch_target(), &mut tails);
                         let fl = target(next, &mut tails);
                         break match (t, fl) {
-                            (Ok(t), Ok(fl)) => Term::Jcz { wide: i.mnemonic() == Mnemonic::Jrcxz, taken: t, fall: fl },
+                            (Ok(t), Ok(fl)) => Term::Jcz {
+                                wide: i.mnemonic() == Mnemonic::Jrcxz,
+                                taken: t,
+                                fall: fl,
+                            },
                             (Err(e), _) | (_, Err(e)) => Term::Unsup(e),
                         };
                     }
@@ -280,7 +313,11 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
                     let t = target(i.near_branch_target(), &mut tails);
                     let fl = target(next, &mut tails);
                     break match (t, fl) {
-                        (Ok(t), Ok(fl)) => Term::Jcc { cc: i.condition_code(), taken: t, fall: fl },
+                        (Ok(t), Ok(fl)) => Term::Jcc {
+                            cc: i.condition_code(),
+                            taken: t,
+                            fall: fl,
+                        },
                         (Err(e), _) | (_, Err(e)) => Term::Unsup(e),
                     };
                 }
@@ -291,7 +328,9 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
                     let Some(t) = a.jumptabs.get(&va) else {
                         // fe-lift lifts a jmp that fe-decode resolved to code (a delay-load thunk's `jmp [slot]` whose slot holds a stub address,
                         // a constant register) as a plain jump; it is not a table lookup of the target, which need not be a function entry
-                        if let Some(Resolved::Code { target: tv, .. }) = a.resolved.get(&va).filter(|_| !demote.contains(&va)) {
+                        if let Some(Resolved::Code { target: tv, .. }) =
+                            a.resolved.get(&va).filter(|_| !demote.contains(&va))
+                        {
                             break match target(*tv, &mut tails) {
                                 Ok(b) => Term::Jmp(b),
                                 Err(e) => Term::Unsup(e),
@@ -309,7 +348,10 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
                     }
                     break match err {
                         Some(e) => Term::Unsup(e),
-                        None => Term::Switch { cases: tg, slot: t.select == fe_decode::Select::Slot },
+                        None => Term::Switch {
+                            cases: tg,
+                            slot: t.select == fe_decode::Select::Slot,
+                        },
                     };
                 }
                 FlowControl::Call if !is_near(i) => break Term::Unsup("indirect or far call ends the block".into()),
@@ -328,10 +370,20 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
             }
         };
         let start = s;
-        blocks.push(Block { start, insns, term, succs: vec![] });
+        blocks.push(Block {
+            start,
+            insns,
+            term,
+            succs: vec![],
+        });
     }
     for &t in &tails {
-        blocks.push(Block { start: t, insns: vec![], term: Term::Tail(t), succs: vec![] });
+        blocks.push(Block {
+            start: t,
+            insns: vec![],
+            term: Term::Tail(t),
+            succs: vec![],
+        });
     }
     for b in blocks.iter_mut() {
         b.succs = match &b.term {
@@ -360,5 +412,10 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
             }
         }
     }
-    Fun { entry: f, nodes, blocks, demoted: demoted_here }
+    Fun {
+        entry: f,
+        nodes,
+        blocks,
+        demoted: demoted_here,
+    }
 }

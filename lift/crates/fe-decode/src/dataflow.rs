@@ -29,7 +29,9 @@
 use super::{How, Resolved};
 use crate::{Decoded, Text};
 use fe_pe::Pe;
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -113,7 +115,10 @@ pub fn leaders(text: &Text) -> BTreeSet<u64> {
             }
             match i.flow_control() {
                 FlowControl::UnconditionalBranch | FlowControl::Call
-                    if matches!(i.op_kind(0), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64) =>
+                    if matches!(
+                        i.op_kind(0),
+                        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                    ) =>
                 {
                     out.insert(i.near_branch_target());
                 }
@@ -201,11 +206,17 @@ pub fn read8(pe: &Pe, va: u64) -> Option<u64> {
 }
 
 fn writes(a: OpAccess) -> bool {
-    matches!(a, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+    matches!(
+        a,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
 }
 
 fn reads(a: OpAccess) -> bool {
-    matches!(a, OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+    matches!(
+        a,
+        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
 }
 
 /// Effective address of a memory operand.
@@ -219,15 +230,23 @@ enum Addr {
 
 fn address(i: &Instruction, env: &Env) -> Addr {
     if i.is_ip_rel_memory_operand() {
-        return Addr::Known { addr: i.ip_rel_memory_address(), from_mem: false };
+        return Addr::Known {
+            addr: i.ip_rel_memory_address(),
+            from_mem: false,
+        };
     }
     let mut addr = i.memory_displacement64();
     let mut from_mem = false;
-    for (reg, scale) in [(i.memory_base(), 1u64), (i.memory_index(), i.memory_index_scale() as u64)] {
+    for (reg, scale) in [
+        (i.memory_base(), 1u64),
+        (i.memory_index(), i.memory_index_scale() as u64),
+    ] {
         if reg == Register::None {
             continue;
         }
-        let Some(g) = gidx(reg) else { return Addr::Unknown { arg: false } };
+        let Some(g) = gidx(reg) else {
+            return Addr::Unknown { arg: false };
+        };
         match env[g] {
             V::Imm(c) => addr = addr.wrapping_add(c.wrapping_mul(scale)),
             V::Mem(c) => {
@@ -284,21 +303,30 @@ fn src(pe: &Pe, imports: &BTreeMap<u64, String>, i: &Instruction, env: &Env, cle
 fn fold(op: fn(u64, u64) -> u64, a: V, b: V) -> V {
     match (a, b) {
         (V::Imm(x), V::Imm(y)) => V::Imm(op(x, y)),
-        _ => V::Unk { arg: arg_of(a) || arg_of(b) },
+        _ => V::Unk {
+            arg: arg_of(a) || arg_of(b),
+        },
     }
 }
 
 /// True when the instruction writes a memory operand that is not stack-based.
 fn stores_outside_stack(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
-    info.info(i).used_memory().iter().any(|m| {
-        writes(m.access()) && !matches!(m.base(), Register::RSP | Register::ESP)
-    })
+    info.info(i)
+        .used_memory()
+        .iter()
+        .any(|m| writes(m.access()) && !matches!(m.base(), Register::RSP | Register::ESP))
 }
 
 /// Evaluates `run` in order from `env` and returns the register values after it.
 /// `clean` must be false when the whole run contains a call or a non-stack store.
 /// `Err` when the run has control flow other than fall-through or call.
-fn eval_run(pe: &Pe, imports: &BTreeMap<u64, String>, run: &[(u64, Instruction)], mut env: Env, clean: bool) -> Result<Env, String> {
+fn eval_run(
+    pe: &Pe,
+    imports: &BTreeMap<u64, String>,
+    run: &[(u64, Instruction)],
+    mut env: Env,
+    clean: bool,
+) -> Result<Env, String> {
     let mut info = InstructionInfoFactory::new();
     for (_, p) in run.iter() {
         match p.flow_control() {
@@ -388,7 +416,11 @@ fn exec(pe: &Pe, imports: &BTreeMap<u64, String>, p: &Instruction, env: &mut Env
 }
 
 fn verdict(why: &str, class: Class) -> Verdict {
-    Verdict { resolved: Resolved::Unresolved, class, why: why.into() }
+    Verdict {
+        resolved: Resolved::Unresolved,
+        class,
+        why: why.into(),
+    }
 }
 
 fn class_of(v: V) -> Class {
@@ -407,12 +439,21 @@ fn slot_target(pe: &Pe, text: &Text, imports: &BTreeMap<u64, String>, slot: u64,
         return verdict("slot_after_store_or_call", Class::Mem);
     }
     if let Some(name) = imports.get(&slot) {
-        return Verdict { resolved: Resolved::Import { name: name.clone() }, class: Class::Mem, why: "import".into() };
+        return Verdict {
+            resolved: Resolved::Import { name: name.clone() },
+            class: Class::Mem,
+            why: "import".into(),
+        };
     }
     match read8(pe, slot) {
-        Some(t) if text.contains(t) => {
-            Verdict { resolved: Resolved::Code { target: t, how: How::RegTable }, class: Class::Mem, why: "table".into() }
-        }
+        Some(t) if text.contains(t) => Verdict {
+            resolved: Resolved::Code {
+                target: t,
+                how: How::RegTable,
+            },
+            class: Class::Mem,
+            why: "table".into(),
+        },
         Some(_) => verdict("table_not_code", Class::Mem),
         None => verdict("table_unreadable", Class::Mem),
     }
@@ -430,7 +471,9 @@ fn judge(pe: &Pe, text: &Text, imports: &BTreeMap<u64, String>, env: &Env, i: &I
         if i.memory_index() != Register::None {
             return verdict("mem_form_index", Class::Other);
         }
-        let Some(g) = gidx(i.memory_base()) else { return verdict("mem_form_base", Class::Other) };
+        let Some(g) = gidx(i.memory_base()) else {
+            return verdict("mem_form_base", Class::Other);
+        };
         let disp = i.memory_displacement64();
         return match env[g] {
             V::Imm(c) | V::Mem(c) => slot_target(pe, text, imports, c.wrapping_add(disp), clean),
@@ -440,18 +483,34 @@ fn judge(pe: &Pe, text: &Text, imports: &BTreeMap<u64, String>, env: &Env, i: &I
     if i.op_kind(0) != OpKind::Register {
         return verdict("not_reg_or_mem", Class::Other);
     }
-    let Some(g) = gidx(i.op_register(0)) else { return verdict("not_gpr", Class::Other) };
+    let Some(g) = gidx(i.op_register(0)) else {
+        return verdict("not_gpr", Class::Other);
+    };
     match env[g] {
-        V::Imm(c) if text.contains(c) => {
-            Verdict { resolved: Resolved::Code { target: c, how: How::RegConst }, class: Class::Arith, why: "const".into() }
-        }
+        V::Imm(c) if text.contains(c) => Verdict {
+            resolved: Resolved::Code {
+                target: c,
+                how: How::RegConst,
+            },
+            class: Class::Arith,
+            why: "const".into(),
+        },
         V::Imm(_) => verdict("const_not_code", Class::Arith),
-        V::Mem(c) if text.contains(c) => {
-            Verdict { resolved: Resolved::Code { target: c, how: How::RegTable }, class: Class::Mem, why: "file_content".into() }
-        }
+        V::Mem(c) if text.contains(c) => Verdict {
+            resolved: Resolved::Code {
+                target: c,
+                how: How::RegTable,
+            },
+            class: Class::Mem,
+            why: "file_content".into(),
+        },
         V::Mem(_) => verdict("content_not_code", Class::Mem),
         V::Imp(slot) => match imports.get(&slot) {
-            Some(name) => Verdict { resolved: Resolved::Import { name: name.clone() }, class: Class::Mem, why: "import".into() },
+            Some(name) => Verdict {
+                resolved: Resolved::Import { name: name.clone() },
+                class: Class::Mem,
+                why: "import".into(),
+            },
             None => verdict("import_unnamed", Class::Mem),
         },
         other => verdict(if arg_of(other) { "arg_dependent" } else { "unknown" }, class_of(other)),
@@ -479,7 +538,15 @@ fn run(text: &Text, block: u64, va: u64) -> Option<Vec<(u64, Instruction)>> {
     Some(out)
 }
 
-fn decide(pe: &Pe, text: &Text, imports: &BTreeMap<u64, String>, leaders: &BTreeSet<u64>, block: u64, va: u64, i: &Instruction) -> Verdict {
+fn decide(
+    pe: &Pe,
+    text: &Text,
+    imports: &BTreeMap<u64, String>,
+    leaders: &BTreeSet<u64>,
+    block: u64,
+    va: u64,
+    i: &Instruction,
+) -> Verdict {
     if leaders.contains(&va) {
         return verdict("branch_is_leader", Class::Other);
     }
@@ -492,7 +559,9 @@ fn decide(pe: &Pe, text: &Text, imports: &BTreeMap<u64, String>, leaders: &BTree
         let arg = base.and_then(gidx).is_some_and(is_arg);
         return verdict("block_start", if arg { Class::Arg } else { Class::Entry });
     }
-    let Some(run) = run(text, block, va) else { return verdict("run_undecodable", Class::Other) };
+    let Some(run) = run(text, block, va) else {
+        return verdict("run_undecodable", Class::Other);
+    };
     // Start after the last leader inside the run: every path into the branch
     // passes through that leader, so its values are the only ones that matter.
     // Registers are unknown there (`Entry` of the start is replaced by `Unk`).
@@ -503,7 +572,8 @@ fn decide(pe: &Pe, text: &Text, imports: &BTreeMap<u64, String>, leaders: &BTree
     };
     let mut info = InstructionInfoFactory::new();
     let clean = scope.iter().all(|(_, p)| {
-        !matches!(p.flow_control(), FlowControl::Call | FlowControl::IndirectCall) && !stores_outside_stack(p, &mut info)
+        !matches!(p.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
+            && !stores_outside_stack(p, &mut info)
     });
     match eval_run(pe, imports, scope, env, clean) {
         Ok(env) => judge(pe, text, imports, &env, i, clean),
@@ -529,7 +599,12 @@ pub fn resolve(
     let v = decide(pe, text, imports, leaders, block, va, i);
     if !WRITABLE_READS.with(|c| c.get()) {
         LOG.with(|l| {
-            l.borrow_mut().push(Record { block, va, is_call: i.flow_control() == FlowControl::IndirectCall, verdict: v.clone() })
+            l.borrow_mut().push(Record {
+                block,
+                va,
+                is_call: i.flow_control() == FlowControl::IndirectCall,
+                verdict: v.clone(),
+            })
         });
     }
     v

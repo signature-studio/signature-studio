@@ -30,10 +30,12 @@ if [ "$#" -gt 0 ]; then files=("$@")
 else mapfile -t files < <(git diff --name-only --diff-filter=AM "${BASE:-origin/main}"...HEAD) || { echo "scan: git diff failed" >&2; exit 2; }; fi
 n=0
 rep() { printf '%s\t%s\n' "$1" "$2"; n=$((n+1)); }
-# cfhex の検査に渡す行。ロックファイルの 4 列目が ETag 形式(32 桁の 16 進、-N つき)の行は、その列だけを伏せる(行番号は変えない)。コメント行・他の列・他のファイルはそのまま
+# cfhex の検査に渡す行。ci/artifacts.lock の 4 列目(ETag)および L-032 で追跡する app/wrangler.jsonc の account_id 値だけを伏せる(行番号は変えない)。他の行・ファイルは従来どおり検査する
 cfhex_src() {
   if [[ "$1" =~ $lockf ]]; then
     awk -F'\t' 'BEGIN { OFS = "\t" } /^#/ { print; next } NF >= 4 { h = $4; sub(/-[0-9]+$/, "", h); if (length(h) == 32 && h ~ /^[0-9a-fA-F]+$/ && $4 ~ /^[0-9a-fA-F]+(-[0-9]+)?$/) $4 = "-" } { print }' "$1"
+  elif [ "$1" = "app/wrangler.jsonc" ]; then
+    sed -E 's/("account_id"[[:space:]]*:[[:space:]]*")[0-9a-fA-F]{32}(")/\1-\2/' "$1"
   else cat "$1"; fi
 }
 if [ "$redact" -eq 1 ]; then

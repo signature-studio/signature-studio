@@ -27,17 +27,25 @@ export interface AssetRef {
 }
 
 /** A pack of files: the guest's virtual files (seed pack) or DLL data (DLL pack). Formats: see pack.ts (flpack1; flseedp1 = the seed pack of decision 0134, app/scripts/pack-seed.mjs). */
-export interface PackRef extends AssetRef { format: 'flpack1' | 'flseedp1' }
+export interface PackRef extends AssetRef {
+  format: 'flpack1' | 'flseedp1';
+}
 
 /**
  * Issue #1314: a file that the page downloads AFTER the engine has started (a plugin's data, an asset that the start-up does not need), in the manifest's order (the page downloads one after another).
  * `name` is what the page calls it (the progress and the log); `path` is where the engine finds the file under its root (`fruity_balance_x64.dll` = <root>/fruity_balance_x64.dll). The engine knows its size from the start;
  * a read of it that comes before the bytes arrive waits for them (src/engine/lazy-file.ts). Everything else in the manifest is fetched before the engine starts.
  */
-export interface LazyRef extends AssetRef { name: string; path: string }
+export interface LazyRef extends AssetRef {
+  name: string;
+  path: string;
+}
 
 /** One note for a known way the engine stops: when the engine's stop message contains `contains`, the UI adds `note` to what it says. */
-export interface StopNote { contains: string; note: string }
+export interface StopNote {
+  contains: string;
+  note: string;
+}
 
 /** What the bundle says about how long its engine takes (measured on the build machine; only a hint for the progress display). */
 export interface FruityHints {
@@ -56,9 +64,10 @@ export interface FruityHints {
  *    engine.env its environment. The glue was linked with -sFILESYSTEM=0 by the Emscripten named in `hostFilesAbi` and the page answers the file calls from the pack bytes (src/engine/hostfiles.ts).
  */
 export interface FruityOptions {
-  glue: AssetRef;
+  /** Optional legacy Emscripten glue reference (omitted in zero-Emscripten Crucible bundles). */
+  glue?: AssetRef;
   root: string;
-  /** the Emscripten that linked the glue ("emscripten-6.0.12"); the page refuses a version whose system-call layer it was not written for */
+  /** System-call / host-file ABI tag ("crucible-wasm-v1" or legacy "emscripten-6.0.12"). */
   hostFilesAbi: string;
   hints?: FruityHints;
   stopNotes?: StopNote[];
@@ -95,15 +104,28 @@ const assetProps: Record<string, Schema> = {
   encodedSize: nonNegInt(2 ** 32),
 };
 
-const assetSchema: Schema = { type: 'object', required: ['url', 'size', 'sha256', 'compression'], additionalProperties: false, properties: assetProps };
+const assetSchema: Schema = {
+  type: 'object',
+  required: ['url', 'size', 'sha256', 'compression'],
+  additionalProperties: false,
+  properties: assetProps,
+};
 const packSchema: Schema = {
-  type: 'object', required: ['url', 'size', 'sha256', 'compression', 'format'], additionalProperties: false,
+  type: 'object',
+  required: ['url', 'size', 'sha256', 'compression', 'format'],
+  additionalProperties: false,
   properties: { ...assetProps, format: { type: 'string', enum: ['flpack1', 'flseedp1'] } },
 };
 
 const lazySchema: Schema = {
-  type: 'object', required: ['name', 'path', 'url', 'size', 'sha256', 'compression'], additionalProperties: false,
-  properties: { ...assetProps, name: { type: 'string', minLength: 1, maxLength: 100 }, path: { type: 'string', format: 'relative-path', maxLength: 256 } },
+  type: 'object',
+  required: ['name', 'path', 'url', 'size', 'sha256', 'compression'],
+  additionalProperties: false,
+  properties: {
+    ...assetProps,
+    name: { type: 'string', minLength: 1, maxLength: 100 },
+    path: { type: 'string', format: 'relative-path', maxLength: 256 },
+  },
 };
 
 export const MANIFEST_SCHEMA: Schema = {
@@ -113,7 +135,9 @@ export const MANIFEST_SCHEMA: Schema = {
   properties: {
     schema: { type: 'integer', const: MANIFEST_SCHEMA_VERSION },
     bundle: {
-      type: 'object', required: ['name', 'version'], additionalProperties: false,
+      type: 'object',
+      required: ['name', 'version'],
+      additionalProperties: false,
       properties: {
         name: { type: 'string', minLength: 1, maxLength: 200, pattern: '^[A-Za-z0-9._-]+$' },
         version: { type: 'string', minLength: 1, maxLength: 100 },
@@ -122,7 +146,9 @@ export const MANIFEST_SCHEMA: Schema = {
       },
     },
     engine: {
-      type: 'object', required: ['kind', 'wasm', 'args', 'env', 'options'], additionalProperties: false,
+      type: 'object',
+      required: ['kind', 'wasm', 'args', 'env', 'options'],
+      additionalProperties: false,
       properties: {
         kind: { type: 'string', enum: ['emscripten-fruity-v1'] },
         wasm: assetSchema,
@@ -137,21 +163,51 @@ export const MANIFEST_SCHEMA: Schema = {
   },
 };
 
-const fruityAssetSchema: Schema = { type: 'object', required: ['url', 'size', 'sha256', 'compression'], additionalProperties: false, properties: assetProps };
+const fruityAssetSchema: Schema = {
+  type: 'object',
+  required: ['url', 'size', 'sha256', 'compression'],
+  additionalProperties: false,
+  properties: assetProps,
+};
 
 export const FRUITY_OPTIONS_SCHEMA: Schema = {
-  type: 'object', required: ['glue', 'root', 'hostFilesAbi'], additionalProperties: false,
+  type: 'object',
+  required: ['root', 'hostFilesAbi'],
+  additionalProperties: false,
   properties: {
     glue: fruityAssetSchema,
-    hostFilesAbi: { type: 'string', pattern: '^emscripten-[0-9]+\\.[0-9]+\\.[0-9]+$', maxLength: 32 },
-    root: { type: 'string', pattern: '^/(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+(/(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+)*$', maxLength: 256 },
+    hostFilesAbi: {
+      type: 'string',
+      pattern: '^(crucible-wasm-v[0-9]+|emscripten-[0-9]+\\.[0-9]+\\.[0-9]+)$',
+      maxLength: 32,
+    },
+    root: {
+      type: 'string',
+      pattern: '^/(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+(/(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+)*$',
+      maxLength: 256,
+    },
     hints: {
-      type: 'object', required: ['firstPixelSeconds'], additionalProperties: false,
-      properties: { firstPixelSeconds: { type: 'number', minimum: 0, maximum: 86400 }, stopSeconds: { type: 'number', minimum: 0, maximum: 86400 }, variant: { type: 'string', maxLength: 32 } },
+      type: 'object',
+      required: ['firstPixelSeconds'],
+      additionalProperties: false,
+      properties: {
+        firstPixelSeconds: { type: 'number', minimum: 0, maximum: 86400 },
+        stopSeconds: { type: 'number', minimum: 0, maximum: 86400 },
+        variant: { type: 'string', maxLength: 32 },
+      },
     },
     stopNotes: {
-      type: 'array', maxItems: 32,
-      items: { type: 'object', required: ['contains', 'note'], additionalProperties: false, properties: { contains: { type: 'string', minLength: 1, maxLength: 512 }, note: { type: 'string', minLength: 1, maxLength: 2000 } } },
+      type: 'array',
+      maxItems: 32,
+      items: {
+        type: 'object',
+        required: ['contains', 'note'],
+        additionalProperties: false,
+        properties: {
+          contains: { type: 'string', minLength: 1, maxLength: 512 },
+          note: { type: 'string', minLength: 1, maxLength: 2000 },
+        },
+      },
     },
   },
 };
@@ -163,10 +219,15 @@ export function validateManifest(input: unknown): ManifestResult {
   if (errors.length === 0) {
     const m = input as Manifest;
     validate(FRUITY_OPTIONS_SCHEMA, m.engine.options, '/engine/options', errors);
-    if (m.engine.args.length === 0) errors.push({ path: '/engine/args', message: 'must name the engine DLL (and the module list)' });
+    if (m.engine.args.length === 0)
+      errors.push({ path: '/engine/args', message: 'must name the engine DLL (and the module list)' });
     else if (errors.length === 0) {
       const root = m.engine.options.root;
-      if (!(m.engine.args[0] as string).startsWith(`${root}/`)) errors.push({ path: '/engine/args/0', message: `must be a path under the file root ${root}/ (the engine DLL)` });
+      if (!(m.engine.args[0] as string).startsWith(`${root}/`))
+        errors.push({
+          path: '/engine/args/0',
+          message: `must be a path under the file root ${root}/ (the engine DLL)`,
+        });
     }
     // a lazy file's path under the root is one file of the engine (Issue #1478: the names need not be unique, the Data files of the plugins share file names)
     const paths = new Set<string>();

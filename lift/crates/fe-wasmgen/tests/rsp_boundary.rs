@@ -116,20 +116,37 @@ fn run_node(wasm: &[u8], cases: &str, tag: &str) -> Vec<Vec<u64>> {
     std::fs::write(dir.join("t.wasm"), wasm).unwrap();
     std::fs::write(dir.join("cases.json"), cases).unwrap();
     std::fs::write(dir.join("run.cjs"), JS).unwrap();
-    let o = Command::new("node").arg(dir.join("run.cjs")).arg(dir.join("t.wasm")).arg(dir.join("cases.json")).arg(dir.join("out.json")).output().unwrap();
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .arg(dir.join("cases.json"))
+        .arg(dir.join("out.json"))
+        .output()
+        .unwrap();
     assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
     let txt = std::fs::read_to_string(dir.join("out.json")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     // each case: its 16 registers, then its `read` words
-    txt.split("{\"regs\":[").skip(1).map(|c| {
-        let re = c.find(']').unwrap();
-        let mut v: Vec<u64> = c[..re].split(',').map(|x| x.trim_matches('"').parse().unwrap()).collect();
-        let rest = &c[re..];
-        let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
-        let me = ms.find(']').unwrap();
-        v.extend(ms[..me].split(',').filter(|x| !x.is_empty()).map(|x| x.trim_matches('"').parse::<u64>().unwrap()));
-        v
-    }).collect()
+    txt.split("{\"regs\":[")
+        .skip(1)
+        .map(|c| {
+            let re = c.find(']').unwrap();
+            let mut v: Vec<u64> = c[..re]
+                .split(',')
+                .map(|x| x.trim_matches('"').parse().unwrap())
+                .collect();
+            let rest = &c[re..];
+            let ms = &rest[rest.find("\"mem\":[").unwrap() + 7..];
+            let me = ms.find(']').unwrap();
+            v.extend(
+                ms[..me]
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.trim_matches('"').parse::<u64>().unwrap()),
+            );
+            v
+        })
+        .collect()
 }
 
 /// `funcs[k]` for k in `direct` are lowered, the others stay on the C path (they are seeds of the closure, so that the direct ones are called from the C path by a tail jmp)
@@ -140,12 +157,14 @@ fn lowered(funcs: &[(u32, &[u8])], direct: &[usize]) -> (fe_wasmgen::Compiled, V
     (comp, only)
 }
 
-
 // E: mov rcx,[rsp+8]; add rax,rcx; add rsp,0x20; pop rbx; ret
-const E: [u8; 15] = [0x48, 0x8b, 0x4c, 0x24, 0x08, 0x48, 0x01, 0xc8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x90];
+const E: [u8; 15] = [
+    0x48, 0x8b, 0x4c, 0x24, 0x08, 0x48, 0x01, 0xc8, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x90,
+];
 // E2: add rsp,0x30; pop rdi; pop rsi; pop r12; pop r13; pop rbp; ret   (the whole epilogue of a function with five saved registers)
-const E2: [u8; 14] = [0x48, 0x83, 0xc4, 0x30, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x5d, 0xc3, 0x90, 0x90];
-
+const E2: [u8; 14] = [
+    0x48, 0x83, 0xc4, 0x30, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x5d, 0xc3, 0x90, 0x90,
+];
 
 #[test]
 fn a_shared_epilogue_entered_from_the_c_side_leaves_the_registers_that_it_pops() {
@@ -158,7 +177,11 @@ fn a_shared_epilogue_entered_from_the_c_side_leaves_the_registers_that_it_pops()
     let p2: [u8; 5] = [0xe9, 0xfb, 0xfd, 0xff, 0xff];
     let (comp, keys) = lowered(&[(0, &E), (0x100, &E2), (0x200, &p1), (0x300, &p2)], &[0, 1]);
     for k in &keys {
-        assert!(comp.fidx.contains_key(k), "{k:#x} was not lowered: {:?}", comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone()));
+        assert!(
+            comp.fidx.contains_key(k),
+            "{k:#x} was not lowered: {:?}",
+            comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone())
+        );
     }
     let rsp = 0x80000u64;
     // registers: rax 0, rcx 1, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r12 12, r13 13
@@ -172,7 +195,10 @@ fn a_shared_epilogue_entered_from_the_c_side_leaves_the_registers_that_it_pops()
     let r = run_node(&comp.wasm, &cases, "boundary");
     assert_eq!(r[0][0], 101, "E: rax");
     assert_eq!(r[0][4], rsp + 0x28, "E: R[4]");
-    assert_eq!(r[0][3], 0x2222, "E: rbx is what `pop rbx` loaded from the frame, not the value it had at entry");
+    assert_eq!(
+        r[0][3], 0x2222,
+        "E: rbx is what `pop rbx` loaded from the frame, not the value it had at entry"
+    );
     // E2 pops rdi, rsi, r12, r13, rbp in that order from rsp+0x30
     assert_eq!(r[1][7], 161, "E2: rdi");
     assert_eq!(r[1][6], 162, "E2: rsi");
@@ -185,11 +211,13 @@ fn a_shared_epilogue_entered_from_the_c_side_leaves_the_registers_that_it_pops()
 // E3: the epilogue of a function with six saved registers that also leaves rsi modified (a plain write, no pop) and does not touch rbp:
 //     mov rcx,[rsp+0x10]; lea rsi,[rcx+4]; add rsp,0x38; pop r15; pop r14; pop r13; pop r12; pop rdi; pop rbx; ret
 const E3: [u8; 28] = [
-    0x48, 0x8b, 0x4c, 0x24, 0x10, 0x48, 0x8d, 0x71, 0x04, 0x48, 0x83, 0xc4, 0x38, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5f, 0x5b, 0xc3, 0x90, 0x90, 0x90, 0x90,
+    0x48, 0x8b, 0x4c, 0x24, 0x10, 0x48, 0x8d, 0x71, 0x04, 0x48, 0x83, 0xc4, 0x38, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d,
+    0x41, 0x5c, 0x5f, 0x5b, 0xc3, 0x90, 0x90, 0x90, 0x90,
 ];
 // E4: a continuation with a branch: test rcx,rcx; je L; add rsp,0x20; pop rbx; pop rsi; ret; L: add rsp,0x30; pop rdi; pop r12; pop rbx; ret   (two different epilogues, k = 0x30 and 0x40: the exits disagree, so it stays on the C path)
 const E4: [u8; 27] = [
-    0x48, 0x85, 0xc9, 0x74, 0x08, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0x5e, 0xc3, 0x90, 0x48, 0x83, 0xc4, 0x30, 0x5f, 0x41, 0x5c, 0x5b, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x48, 0x85, 0xc9, 0x74, 0x08, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0x5e, 0xc3, 0x90, 0x48, 0x83, 0xc4, 0x30, 0x5f, 0x41,
+    0x5c, 0x5b, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90,
 ];
 
 #[test]
@@ -201,7 +229,11 @@ fn a_continuation_that_pops_six_registers_and_writes_one_more_leaves_all_of_them
     let p: [u8; 5] = [0xe9, 0xfb, 0xfd, 0xff, 0xff];
     let (comp, keys) = lowered(&[(0, &E3), (0x200, &p)], &[0]);
     for k in &keys {
-        assert!(comp.fidx.contains_key(k), "{k:#x} was not lowered: {:?}", comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone()));
+        assert!(
+            comp.fidx.contains_key(k),
+            "{k:#x} was not lowered: {:?}",
+            comp.report.rows.iter().find(|r| r.va == *k).map(|r| r.status.clone())
+        );
     }
     let rsp = 0x80000u64;
     // the frame: [rsp+0x10] = 100 (read by the mov), the six saved values at rsp+0x38 .. rsp+0x60 are 0xc1..0xc6 (r15, r14, r13, r12, rdi, rbx)
@@ -217,7 +249,10 @@ fn a_continuation_that_pops_six_registers_and_writes_one_more_leaves_all_of_them
     assert_eq!(r[0][12], 196, "r12");
     assert_eq!(r[0][7], 197, "rdi");
     assert_eq!(r[0][3], 198, "rbx");
-    assert_eq!(r[0][6], 104, "rsi: written by the function (lea rsi,[rcx+4]), not put back");
+    assert_eq!(
+        r[0][6], 104,
+        "rsi: written by the function (lea rsi,[rcx+4]), not put back"
+    );
     assert_eq!(r[0][5], 8, "rbp: untouched by the function, still the entry value");
     assert_eq!(r[0][4], rsp + 0x68, "R[4]");
 }
@@ -226,8 +261,17 @@ fn a_continuation_that_pops_six_registers_and_writes_one_more_leaves_all_of_them
 fn a_continuation_whose_exits_pop_different_amounts_stays_on_the_c_path() {
     let p: [u8; 5] = [0xe9, 0xfb, 0xfd, 0xff, 0xff];
     let (comp, keys) = lowered(&[(0, &E4), (0x200, &p)], &[0]);
-    let st = comp.report.rows.iter().find(|r| r.va == keys[0]).map(|r| r.status.clone()).unwrap_or_default();
-    assert!(!comp.fidx.contains_key(&keys[0]), "lowered although the exits disagree: {st}");
+    let st = comp
+        .report
+        .rows
+        .iter()
+        .find(|r| r.va == keys[0])
+        .map(|r| r.status.clone())
+        .unwrap_or_default();
+    assert!(
+        !comp.fidx.contains_key(&keys[0]),
+        "lowered although the exits disagree: {st}"
+    );
     assert!(st.starts_with("RSP at a return"), "{st}");
 }
 
@@ -239,7 +283,15 @@ fn a_continuation_that_no_c_function_of_the_module_jumps_to_still_returns_its_re
     }
     // E alone (no parent in the module: it is entered through a dispatch or a jump the module does not show)
     let (comp, keys) = lowered(&[(0, &E)], &[0]);
-    assert!(comp.fidx.contains_key(&keys[0]), "{:?}", comp.report.rows.iter().find(|r| r.va == keys[0]).map(|r| r.status.clone()));
+    assert!(
+        comp.fidx.contains_key(&keys[0]),
+        "{:?}",
+        comp.report
+            .rows
+            .iter()
+            .find(|r| r.va == keys[0])
+            .map(|r| r.status.clone())
+    );
     let rsp = 0x80000u64;
     let cases = format!(
         "[{{\"fn\":\"f_401000\",\"regs\":{{\"0\":\"1\",\"3\":\"4369\",\"4\":\"{rsp}\"}},\"mem\":[[{},100],[{},8738]],\"read\":[]}}]",

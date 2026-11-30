@@ -9,9 +9,14 @@ export class QuietClock {
   /** how many times the loop went to sleep (a counter for the page's diagnostics) */
   sleeps = 0;
 
-  constructor(afterMs: number, now: number) { this.afterMs = afterMs; this.quietSince = now; }
+  constructor(afterMs: number, now: number) {
+    this.afterMs = afterMs;
+    this.quietSince = now;
+  }
 
-  get isAsleep(): boolean { return this.asleep; }
+  get isAsleep(): boolean {
+    return this.asleep;
+  }
 
   /** a present changed a pixel at `now`; true when the loop was asleep and must be started again */
   changed(now: number): boolean {
@@ -22,11 +27,17 @@ export class QuietClock {
   }
 
   /** the loop must run again for another reason than a changed present (the canvas lost its context); true when it was asleep */
-  wake(now: number): boolean { return this.changed(now); }
+  wake(now: number): boolean {
+    return this.changed(now);
+  }
 
   /** after a frame at `now`: true when the loop goes to sleep (nothing changed for more than `afterMs`) */
   sleepAfterFrame(now: number): boolean {
-    if (now - this.quietSince > this.afterMs) { this.asleep = true; this.sleeps++; return true; }
+    if (now - this.quietSince > this.afterMs) {
+      this.asleep = true;
+      this.sleeps++;
+      return true;
+    }
     return false;
   }
 }

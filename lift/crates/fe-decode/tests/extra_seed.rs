@@ -17,7 +17,9 @@ const EXTRA_INSTRUCTIONS: usize = 460_502;
 fn load() -> Option<Vec<u8>> {
     let path = std::env::var("FLENGINE_DLL")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll"));
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll")
+        });
     match std::fs::read(&path) {
         Ok(d) => Some(d),
         Err(_) => {
@@ -57,7 +59,11 @@ fn extra_seed_41d050_enters_closure() {
     let a = analyze_with_seeds(&pe, &[SEED_41D050]).unwrap();
     assert!(a.functions.contains_key(&SEED_41D050), "0x41d050 is a function entry");
     assert_eq!(a.closure.seeds_code.len(), 4);
-    assert!(a.closure.seeds_code.iter().any(|(n, v)| *v == SEED_41D050 && n == "<seed:0x41d050>"));
+    assert!(a
+        .closure
+        .seeds_code
+        .iter()
+        .any(|(n, v)| *v == SEED_41D050 && n == "<seed:0x41d050>"));
     assert_eq!(a.closure.functions, EXTRA_FUNCTIONS);
     assert_eq!(a.closure.instructions, EXTRA_INSTRUCTIONS);
 }
@@ -82,9 +88,16 @@ fn extra_seed_41e7e0_enters_closure() {
     let pe = Pe::parse(&data).unwrap();
     let a = analyze_with_seeds(&pe, &[SEED_41D050, SEED_41E7E0]).unwrap();
     assert!(a.functions.contains_key(&SEED_41E7E0), "0x41e7e0 is a function entry");
-    assert!(a.functions.contains_key(&SEED_41D050), "0x41d050 is still a function entry");
+    assert!(
+        a.functions.contains_key(&SEED_41D050),
+        "0x41d050 is still a function entry"
+    );
     assert_eq!(a.closure.seeds_code.len(), 5);
-    assert!(a.closure.seeds_code.iter().any(|(n, v)| *v == SEED_41E7E0 && n == "<seed:0x41e7e0>"));
+    assert!(a
+        .closure
+        .seeds_code
+        .iter()
+        .any(|(n, v)| *v == SEED_41E7E0 && n == "<seed:0x41e7e0>"));
     assert_eq!(a.closure.functions, BOTH_FUNCTIONS);
     assert_eq!(a.closure.instructions, BOTH_INSTRUCTIONS);
 }

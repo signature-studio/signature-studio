@@ -19,12 +19,24 @@ export interface StopFacts {
 export function stopLines(f: StopFacts): string[] {
   const ago = (t: number): string => `${((f.now - t) / 1000).toFixed(1)} s before the stop`;
   const wall = f.runtimeMessage.startsWith('fle:');
-  const head = f.endedFromPage ? `The session was ended from the page (End session).${f.runtimeMessage !== '' ? ` The engine's last words: ${f.runtimeMessage}` : ''}` : f.runtimeMessage !== '' ? `The engine stopped${wall ? ' at a wall' : ''}: ${f.runtimeMessage}` : `The engine ${f.info.reason === 'finished' ? 'finished' : 'stopped'} (${f.info.message}).`;
-  const lines = [head, `${f.info.code >= 0 ? `exit code ${f.info.code}` : 'no exit code (the Worker was terminated)'}${f.stopLine !== '' ? ` · ${f.stopLine}` : ''}`];
-  if (f.lastInput) lines.push(`Last input sent: ${f.lastInput.desc}, ${ago(f.lastInput.at)}; ${f.pendingInput} input events were still pending (never processed).`);
+  const head = f.endedFromPage
+    ? `The session was ended from the page (End session).${f.runtimeMessage !== '' ? ` The engine's last words: ${f.runtimeMessage}` : ''}`
+    : f.runtimeMessage !== ''
+      ? `The engine stopped${wall ? ' at a wall' : ''}: ${f.runtimeMessage}`
+      : `The engine ${f.info.reason === 'finished' ? 'finished' : 'stopped'} (${f.info.message}).`;
+  const lines = [
+    head,
+    `${f.info.code >= 0 ? `exit code ${f.info.code}` : 'no exit code (the Worker was terminated)'}${f.stopLine !== '' ? ` · ${f.stopLine}` : ''}`,
+  ];
+  if (f.lastInput)
+    lines.push(
+      `Last input sent: ${f.lastInput.desc}, ${ago(f.lastInput.at)}; ${f.pendingInput} input events were still pending (never processed).`,
+    );
   else lines.push('No input was sent before the stop.');
   const p = f.lastPictureChange;
   if (p) lines.push(`The desktop picture last changed ${ago(p.at)}.`);
-  lines.push('The desktop shows the last picture; the engine no longer runs, so nothing answers input and the page sends none.');
+  lines.push(
+    'The desktop shows the last picture; the engine no longer runs, so nothing answers input and the page sends none.',
+  );
   return lines;
 }

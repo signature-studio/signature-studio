@@ -8,27 +8,74 @@ import type { ChunkStore } from '../../../src/engine/chunk-store.ts';
 export const BASE_FT = 134344736000000000n;
 export const MOUNT = 'C:\\Program Files\\Image-Line\\FL Studio 21';
 
-export interface GenFile { kind: 'file'; path: string; data: Uint8Array; dsec: number; attrs: number; stream: number }
-export interface GenDir { kind: 'dir'; path: string; dsec: number; attrs: number }
+export interface GenFile {
+  kind: 'file';
+  path: string;
+  data: Uint8Array;
+  dsec: number;
+  attrs: number;
+  stream: number;
+}
+export interface GenDir {
+  kind: 'dir';
+  path: string;
+  dsec: number;
+  attrs: number;
+}
 export type GenEntry = GenFile | GenDir;
-export interface GenStream { name: string; coding: 0 | 1; chunkSize: number }
+export interface GenStream {
+  name: string;
+  coding: 0 | 1;
+  chunkSize: number;
+}
 
-export const pattern = (n: number, seed: number): Uint8Array => Uint8Array.from({ length: n }, (_, i) => (i * 13 + seed * 31 + 7) & 0xff);
+export const pattern = (n: number, seed: number): Uint8Array =>
+  Uint8Array.from({ length: n }, (_, i) => (i * 13 + seed * 31 + 7) & 0xff);
 
-const varint = (v: number): number[] => { const o: number[] = []; while (v >= 0x80) { o.push((v % 128) | 0x80); v = Math.floor(v / 128); } o.push(v); return o; };
-const le = (v: bigint | number, n: number): number[] => { let x = BigInt(v); const o: number[] = []; for (let i = 0; i < n; i++) { o.push(Number(x & 0xffn)); x >>= 8n; } return o; };
+const varint = (v: number): number[] => {
+  const o: number[] = [];
+  while (v >= 0x80) {
+    o.push((v % 128) | 0x80);
+    v = Math.floor(v / 128);
+  }
+  o.push(v);
+  return o;
+};
+const le = (v: bigint | number, n: number): number[] => {
+  let x = BigInt(v);
+  const o: number[] = [];
+  for (let i = 0; i < n; i++) {
+    o.push(Number(x & 0xffn));
+    x >>= 8n;
+  }
+  return o;
+};
 const sha = (b: Uint8Array): Buffer => createHash('sha256').update(b).digest();
 
-export interface GenResult { index: Uint8Array; streams: Uint8Array[]; chunks: Map<string, Uint8Array> }
+export interface GenResult {
+  index: Uint8Array;
+  streams: Uint8Array[];
+  chunks: Map<string, Uint8Array>;
+}
 
 /** the index bytes, the logical bytes of each stream, and the chunk objects as stored (hex name -> stored bytes) */
 export function generate(entries: GenEntry[], streams: GenStream[], mount = MOUNT, flags = 0): GenResult {
   const logical = streams.map(() => [] as Uint8Array[]);
   for (const e of entries) if (e.kind === 'file') logical[e.stream]!.push(e.data);
-  const joined = logical.map((parts) => { const n = parts.reduce((a, p) => a + p.length, 0); const o = new Uint8Array(n); let at = 0; for (const p of parts) { o.set(p, at); at += p.length; } return o; });
+  const joined = logical.map((parts) => {
+    const n = parts.reduce((a, p) => a + p.length, 0);
+    const o = new Uint8Array(n);
+    let at = 0;
+    for (const p of parts) {
+      o.set(p, at);
+      at += p.length;
+    }
+    return o;
+  });
   const chunks = new Map<string, Uint8Array>();
   const out: number[] = [...Buffer.from('FLVFSIX1'), ...le(1, 4), ...le(flags, 4), ...le(262144, 4), ...le(BASE_FT, 8)];
-  const nd = entries.filter((e) => e.kind === 'dir').length, nf = entries.length - nd;
+  const nd = entries.filter((e) => e.kind === 'dir').length,
+    nf = entries.length - nd;
   const mountB = Buffer.from(mount, 'utf8');
   out.push(...varint(streams.length), ...varint(nd), ...varint(nf), ...varint(mountB.length), ...mountB);
   streams.forEach((s, si) => {
@@ -48,7 +95,14 @@ export function generate(entries: GenEntry[], streams: GenStream[], mount = MOUN
     const p = Buffer.from(e.path, 'utf8');
     let common = 0;
     while (common < prev.length && common < p.length && prev[common] === p[common]) common++;
-    out.push(e.kind === 'file' ? 0 : 1, ...varint(common), ...varint(p.length - common), ...p.subarray(common), ...varint(e.dsec >= 0 ? e.dsec * 2 : -e.dsec * 2 - 1), e.attrs);
+    out.push(
+      e.kind === 'file' ? 0 : 1,
+      ...varint(common),
+      ...varint(p.length - common),
+      ...p.subarray(common),
+      ...varint(e.dsec >= 0 ? e.dsec * 2 : -e.dsec * 2 - 1),
+      e.attrs,
+    );
     if (e.kind === 'file') {
       out.push(e.stream, ...varint(e.data.length));
       if (flags & 1) out.push(...sha(e.data));
@@ -67,7 +121,9 @@ export function writeTree(dir: string, g: GenResult): void {
 export class DirChunkStore implements ChunkStore {
   gets = 0;
   readonly dir: string;
-  constructor(dir: string) { this.dir = dir; }
+  constructor(dir: string) {
+    this.dir = dir;
+  }
   async get(shaHex: string, coding: 0 | 1, length: number): Promise<Uint8Array> {
     this.gets++;
     const stored = readFileSync(join(this.dir, 'vfs', `${shaHex}.chk`));
@@ -81,7 +137,10 @@ export class DirChunkStore implements ChunkStore {
 /** the files of the standard test tree: streams small-bin (identity, 1 KiB chunks) and large-pcm (brotli, 4 KiB chunks) */
 export function standardTree(): { entries: GenEntry[]; streams: GenStream[] } {
   return {
-    streams: [{ name: 'small-bin', coding: 0, chunkSize: 1024 }, { name: 'large-pcm', coding: 1, chunkSize: 4096 }],
+    streams: [
+      { name: 'small-bin', coding: 0, chunkSize: 1024 },
+      { name: 'large-pcm', coding: 1, chunkSize: 4096 },
+    ],
     entries: [
       { kind: 'dir', path: 'Data', dsec: 5, attrs: 0 },
       { kind: 'dir', path: 'Data/Empty folder', dsec: 6, attrs: 0 },

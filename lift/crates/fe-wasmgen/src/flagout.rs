@@ -89,16 +89,20 @@ fn join(a: &mut St, b: &St) -> bool {
 
 fn of_out(m: u8, v: u8) -> St {
     let mut o = [UNK; 6];
-    for k in 0..6 {
+    for (k, slot) in o.iter_mut().enumerate() {
         if m & (1 << k) != 0 {
-            o[k] = (v >> k) & 1;
+            *slot = (v >> k) & 1;
         }
     }
     o
 }
 
 fn same_reg_zeroing(i: &Instruction) -> bool {
-    matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub) && i.op_count() == 2 && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register()
+    matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
+        && i.op_count() == 2
+        && i.op0_kind() == OpKind::Register
+        && i.op1_kind() == OpKind::Register
+        && i.op0_register() == i.op1_register()
 }
 
 /// The effect of one instruction on the state; `false`: the instruction does not return (a call of a function or an import that cannot return).
@@ -110,7 +114,7 @@ fn step(st: &mut St, va: u64, i: &Instruction, fx: &mut Fx, env: &mut Env) -> bo
                 Out::Flags(m, v) => *st = of_out(m, v),
                 Out::Unknown => *st = [UNK; 6],
             }
-        } else if (env.import_at)(va).map_or(false, |n| noreturn_import(&n)) {
+        } else if (env.import_at)(va).is_some_and(|n| noreturn_import(&n)) {
             return false;
         } else {
             *st = [UNK; 6];
@@ -121,9 +125,9 @@ fn step(st: &mut St, va: u64, i: &Instruction, fx: &mut Fx, env: &mut Env) -> bo
     if w == 0 {
         return true;
     }
-    for k in 0..6 {
+    for (k, slot) in st.iter_mut().enumerate() {
         if w & (1 << k) != 0 {
-            st[k] = UNK;
+            *slot = UNK;
         }
     }
     let set = |st: &mut St, flag: u8, v: u8| {
@@ -263,10 +267,10 @@ pub fn summary(f: &Fun, cfg: &Cfg, fx: &mut Fx, env: &mut Env) -> Out {
     }
     let Some(r) = at_ret else { return Out::Never };
     let (mut mask, mut vals) = (0u8, 0u8);
-    for k in 0..6 {
-        if r[k] != UNK {
+    for (k, &val) in r.iter().enumerate() {
+        if val != UNK {
             mask |= 1 << k;
-            vals |= r[k] << k;
+            vals |= val << k;
         }
     }
     if mask == 0 {

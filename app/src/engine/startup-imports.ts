@@ -2,7 +2,11 @@
 // Counted: the functions of the imports' env and wasi_snapshot_preview1 objects that are put there before the separate modules' forwarders (the glue's and hostfiles.ts's). Not counted: the f_<va> imports
 // (xmod.ts): the guest calls them without a JavaScript frame, and a counter there would be a frame. The return values and the order of the calls are those of the function called.
 // At most MAX_NAMES names have a row of their own; the other names share the row '(others)'. The counting is kept for the start-up only (finish() at the first idle).
-export interface ImportCallRow { name: string; calls: number; ms: number }
+export interface ImportCallRow {
+  name: string;
+  calls: number;
+  ms: number;
+}
 
 const MAX_NAMES = 256;
 const OTHERS = '(others)';
@@ -28,19 +32,27 @@ export class StartupImportCounts {
   }
 
   /** forgets the calls counted so far (the instantiation's calls are not the start-up's: the window is from wasm_instantiated) */
-  reset(): void { this.rows.clear(); }
+  reset(): void {
+    this.rows.clear();
+  }
 
   /** the window's rows, the most time first; counting stops */
   finish(): ImportCallRow[] {
     this.counting = false;
-    return [...this.rows].map(([name, r]) => ({ name, calls: r.calls, ms: Math.round(r.ms * 10) / 10 })).sort((a, b) => b.ms - a.ms);
+    return [...this.rows]
+      .map(([name, r]) => ({ name, calls: r.calls, ms: Math.round(r.ms * 10) / 10 }))
+      .sort((a, b) => b.ms - a.ms);
   }
 
   private counted(name: string, fn: (...a: unknown[]) => unknown): (...a: unknown[]) => unknown {
     return (...a: unknown[]) => {
       if (!this.counting) return fn(...a);
       const t = performance.now();
-      try { return fn(...a); } finally { this.add(name, performance.now() - t); }
+      try {
+        return fn(...a);
+      } finally {
+        this.add(name, performance.now() - t);
+      }
     };
   }
 

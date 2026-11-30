@@ -6,7 +6,8 @@
 
 const domError = (name: string, message: string): DOMException => new DOMException(message, name);
 
-const badName = (n: string): boolean => n === '' || n === '.' || n === '..' || n.includes('/') || n.includes('\\') || n.includes('\0');
+const badName = (n: string): boolean =>
+  n === '' || n === '.' || n === '..' || n.includes('/') || n.includes('\\') || n.includes('\0');
 
 class FileNode {
   blob = new Blob([]);
@@ -29,7 +30,10 @@ export class MemoryFileHandle {
   readonly kind = 'file' as const;
   readonly name: string;
   private readonly node: FileNode;
-  constructor(name: string, node: FileNode) { this.name = name; this.node = node; }
+  constructor(name: string, node: FileNode) {
+    this.name = name;
+    this.node = node;
+  }
 
   async getFile(): Promise<File> {
     if (this.node.removed) throw domError('NotFoundError', `${this.name} is gone.`);
@@ -48,7 +52,8 @@ export class MemoryFileHandle {
         if (!open) throw new TypeError('The writable is closed.');
         if (typeof data === 'string' || data instanceof Blob) parts.push(data);
         else if (data instanceof ArrayBuffer) parts.push(data.slice(0));
-        else if (ArrayBuffer.isView(data)) parts.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
+        else if (ArrayBuffer.isView(data))
+          parts.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
         else throw new TypeError('Cannot write that.');
       },
       close: async () => {
@@ -58,7 +63,12 @@ export class MemoryFileHandle {
         node.blob = new Blob(parts);
         node.modified = Date.now();
       },
-      abort: async () => { if (open) { open = false; node.writers--; } },
+      abort: async () => {
+        if (open) {
+          open = false;
+          node.writers--;
+        }
+      },
     };
   }
 }
@@ -67,7 +77,10 @@ export class MemoryDirectoryHandle {
   readonly kind = 'directory' as const;
   readonly name: string;
   private readonly node: DirNode;
-  constructor(name = '', node: DirNode = new DirNode()) { this.name = name; this.node = node; }
+  constructor(name = '', node: DirNode = new DirNode()) {
+    this.name = name;
+    this.node = node;
+  }
 
   private check(name: string): void {
     if (this.node.removed) throw domError('NotFoundError', 'The folder is gone.');
@@ -101,7 +114,8 @@ export class MemoryDirectoryHandle {
     const c = this.node.children.get(name);
     if (!c) throw domError('NotFoundError', `${name} does not exist.`);
     if (c instanceof DirNode) {
-      if (c.children.size > 0 && !options?.recursive) throw domError('InvalidModificationError', `${name} is not empty.`);
+      if (c.children.size > 0 && !options?.recursive)
+        throw domError('InvalidModificationError', `${name} is not empty.`);
       if (busy(c)) throw domError('NoModificationAllowedError', `${name} holds a file that is open for writing.`);
       kill(c);
     } else {
@@ -113,7 +127,8 @@ export class MemoryDirectoryHandle {
 
   async *entries(): AsyncGenerator<[string, MemoryDirectoryHandle | MemoryFileHandle]> {
     if (this.node.removed) throw domError('NotFoundError', 'The folder is gone.');
-    for (const [n, c] of [...this.node.children]) yield [n, c instanceof DirNode ? new MemoryDirectoryHandle(n, c) : new MemoryFileHandle(n, c)];
+    for (const [n, c] of Array.from(this.node.children))
+      yield [n, c instanceof DirNode ? new MemoryDirectoryHandle(n, c) : new MemoryFileHandle(n, c)];
   }
 }
 
@@ -123,5 +138,8 @@ function busy(d: DirNode): boolean {
 }
 function kill(d: DirNode): void {
   d.removed = true;
-  for (const c of d.children.values()) { if (c instanceof DirNode) kill(c); else c.removed = true; }
+  for (const c of d.children.values()) {
+    if (c instanceof DirNode) kill(c);
+    else c.removed = true;
+  }
 }

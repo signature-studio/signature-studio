@@ -1,9 +1,9 @@
-fle	FLEngine_x64.dll	--pdata --seeds lift/harness/seeds/flengine-seeds-thunks.txt
-dsp	dsp_ippv2_x64.2000000.dll	--seeds lift/harness/seeds/dsp-ippv2-2000000-seeds-idle1.txt
-b2d	Blend2D.4700000.dll	--seeds lift/harness/b2d1/blend2d-4700000-seeds-wrapper.txt
-qfc	quickfontcache_x64.1d00000.dll	--pdata
+fle	FLEngine_x64.dll	--pdata --seeds lift/harness/seeds/flengine-seeds-thunks.txt --hook-points lift/harness/hooks/flengine-hook-points.txt --hle-entries lift/harness/hooks/flengine-hle-entries.txt --seh-handler 0x112c0
+dsp	dsp_ippv2_x64.2000000.dll	--seeds lift/harness/seeds/dsp-ippv2-2000000-seeds-idle1.txt --hle-entries lift/harness/hooks/dsp-hle-entries.txt --prune-list lift/data/prune-SM.tsv
+b2d	Blend2D.4700000.dll	--seeds lift/harness/b2d1/blend2d-4700000-seeds-wrapper.txt --site-overrides lift/harness/hooks/blend2d-no-jit-sites.txt --swap-entries lift/harness/b2d1/blend2d-context-swap.txt
+qfc	quickfontcache_x64.1d00000.dll	--pdata --hook-points lift/harness/hooks/qfc-hook-points.txt
 ft	freetype_x64.4b00000.dll	--pdata --seeds lift/harness/seeds/ft-seeds-4b00000-c2.txt
-ilt	ILTools_x64.6000000.dll	--pdata --seeds lift/harness/seeds/iltools-6000000-seeds400.txt
+ilt	ILTools_x64.6000000.dll	--pdata --seeds lift/harness/seeds/iltools-6000000-seeds400.txt --hook-points lift/harness/hooks/iltools-hook-points.txt
 oggio	oggio_x64.c000000.dll	--pdata --seeds lift/harness/seeds/dec1-seeds-oggio-c000000.txt
 elastique	elastique_x64.b000000.dll	--pdata --seeds lift/harness/seeds/elastique-seeds-all3.txt
-fruity_delay2	fruity_delay2_x64.7800000.dll	--pdata
+fruity_delay2	fruity_delay2_x64.7800000.dll	--pdata --hook-points lift/harness/hooks/fruity-delphi-effect-hook-points.txt

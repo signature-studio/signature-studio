@@ -23,24 +23,38 @@ const MAX_EXPORT_ENTRIES: u32 = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeError {
-    Truncated { what: &'static str, offset: u64, len: u64, file_len: u64 },
+    Truncated {
+        what: &'static str,
+        offset: u64,
+        len: u64,
+        file_len: u64,
+    },
     BadDosSignature(u16),
     BadPeSignature(u32),
     /// Optional header magic is not PE32+ (0x20b). 0x10b is PE32 and is rejected.
-    NotPe32Plus { magic: u16 },
+    NotPe32Plus {
+        magic: u16,
+    },
     UnsupportedMachine(u16),
     Malformed(&'static str),
     RvaUnmapped(u32),
     RvaNotFileBacked(u32),
     VaOutOfImage(u64),
-    BadString { rva: u32 },
+    BadString {
+        rva: u32,
+    },
     LimitExceeded(&'static str),
 }
 
 impl fmt::Display for PeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PeError::Truncated { what, offset, len, file_len } => write!(
+            PeError::Truncated {
+                what,
+                offset,
+                len,
+                file_len,
+            } => write!(
                 f,
                 "truncated {what}: need {len} bytes at offset {offset:#x}, file length {file_len:#x}"
             ),
@@ -116,7 +130,11 @@ pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 impl Section {
     fn virtual_span(&self) -> u64 {
-        if self.virtual_size != 0 { self.virtual_size as u64 } else { self.size_of_raw_data as u64 }
+        if self.virtual_size != 0 {
+            self.virtual_size as u64
+        } else {
+            self.size_of_raw_data as u64
+        }
     }
 
     /// True if the section has IMAGE_SCN_MEM_EXECUTE ("can be executed as code"). The name is not looked at.
@@ -193,11 +211,19 @@ pub struct Pe<'a> {
 
 fn read_bytes<'a>(data: &'a [u8], off: u64, len: u64, what: &'static str) -> Result<&'a [u8], PeError> {
     let file_len = data.len() as u64;
-    let end = off
-        .checked_add(len)
-        .ok_or(PeError::Truncated { what, offset: off, len, file_len })?;
+    let end = off.checked_add(len).ok_or(PeError::Truncated {
+        what,
+        offset: off,
+        len,
+        file_len,
+    })?;
     if end > file_len {
-        return Err(PeError::Truncated { what, offset: off, len, file_len });
+        return Err(PeError::Truncated {
+            what,
+            offset: off,
+            len,
+            file_len,
+        });
     }
     Ok(&data[off as usize..end as usize])
 }
@@ -276,7 +302,10 @@ impl<'a> Pe<'a> {
             number_of_rva_and_sizes: nrva,
         };
         let data_dirs = (0..nrva as usize)
-            .map(|i| DataDirectory { rva: le32(opt, 112 + 8 * i), size: le32(opt, 116 + 8 * i) })
+            .map(|i| DataDirectory {
+                rva: le32(opt, 112 + 8 * i),
+                size: le32(opt, 116 + 8 * i),
+            })
             .collect();
 
         if file_header.number_of_sections > MAX_SECTIONS {
@@ -308,7 +337,13 @@ impl<'a> Pe<'a> {
             }
         }
 
-        Ok(Pe { data, file_header, optional, data_dirs, sections })
+        Ok(Pe {
+            data,
+            file_header,
+            optional,
+            data_dirs,
+            sections,
+        })
     }
 
     pub fn data(&self) -> &'a [u8] {
@@ -351,7 +386,9 @@ impl<'a> Pe<'a> {
     }
 
     pub fn va_to_rva(&self, va: u64) -> Result<u32, PeError> {
-        let rva = va.checked_sub(self.optional.image_base).ok_or(PeError::VaOutOfImage(va))?;
+        let rva = va
+            .checked_sub(self.optional.image_base)
+            .ok_or(PeError::VaOutOfImage(va))?;
         u32::try_from(rva).map_err(|_| PeError::VaOutOfImage(va))
     }
 
@@ -430,7 +467,9 @@ impl<'a> Pe<'a> {
             };
             out.push(Export {
                 name,
-                ordinal: base.checked_add(idx as u32).ok_or(PeError::Malformed("ordinal overflow"))?,
+                ordinal: base
+                    .checked_add(idx as u32)
+                    .ok_or(PeError::Malformed("ordinal overflow"))?,
                 rva,
                 va: self.rva_to_va(rva),
                 forwarder,
@@ -468,10 +507,8 @@ impl<'a> Pe<'a> {
             let mut done = false;
             for k in 0..MAX_THUNKS {
                 let step = 8 * k as u64;
-                let src_at = u32::try_from(src as u64 + step)
-                    .map_err(|_| PeError::Malformed("thunk RVA overflow"))?;
-                let iat_rva = u32::try_from(ft as u64 + step)
-                    .map_err(|_| PeError::Malformed("IAT RVA overflow"))?;
+                let src_at = u32::try_from(src as u64 + step).map_err(|_| PeError::Malformed("thunk RVA overflow"))?;
+                let iat_rva = u32::try_from(ft as u64 + step).map_err(|_| PeError::Malformed("IAT RVA overflow"))?;
                 let v = le64(self.slice_at_rva(src_at, 8)?, 0);
                 if v == 0 {
                     done = true;
@@ -488,17 +525,25 @@ impl<'a> Pe<'a> {
                     }
                     let hn = v as u32;
                     let hint = le16(self.slice_at_rva(hn, 2)?, 0);
-                    let name = self.cstring_at_rva(
-                        hn.checked_add(2).ok_or(PeError::Malformed("hint/name RVA overflow"))?,
-                    )?;
+                    let name =
+                        self.cstring_at_rva(hn.checked_add(2).ok_or(PeError::Malformed("hint/name RVA overflow"))?)?;
                     ImportSymbol::Name { hint, name }
                 };
-                entries.push(ImportEntry { symbol, iat_rva, iat_va: self.rva_to_va(iat_rva) });
+                entries.push(ImportEntry {
+                    symbol,
+                    iat_rva,
+                    iat_va: self.rva_to_va(iat_rva),
+                });
             }
             if !done {
                 return Err(PeError::LimitExceeded("import thunk count"));
             }
-            out.push(Import { dll, original_first_thunk: oft, first_thunk: ft, entries });
+            out.push(Import {
+                dll,
+                original_first_thunk: oft,
+                first_thunk: ft,
+                entries,
+            });
         }
         if !terminated {
             return Err(PeError::LimitExceeded("import descriptor count"));
@@ -549,14 +594,20 @@ pub fn parse_string_block(block: u32, bytes: &[u8]) -> Result<Vec<(u32, Vec<u16>
     if block == 0 {
         return Err(PeError::Malformed("string block number 0"));
     }
-    let first = (block - 1).checked_mul(16).ok_or(PeError::Malformed("string block number too large"))?;
+    let first = (block - 1)
+        .checked_mul(16)
+        .ok_or(PeError::Malformed("string block number too large"))?;
     let mut out = Vec::new();
     let mut p = 0usize;
     for i in 0..16u32 {
-        let len_b = bytes.get(p..p + 2).ok_or(PeError::Malformed("string block shorter than 16 strings"))?;
+        let len_b = bytes
+            .get(p..p + 2)
+            .ok_or(PeError::Malformed("string block shorter than 16 strings"))?;
         let n = le16(len_b, 0) as usize;
         p += 2;
-        let body = bytes.get(p..p + 2 * n).ok_or(PeError::Malformed("string block shorter than 16 strings"))?;
+        let body = bytes
+            .get(p..p + 2 * n)
+            .ok_or(PeError::Malformed("string block shorter than 16 strings"))?;
         p += 2 * n;
         if n > 0 {
             let text = (0..n).map(|k| le16(body, 2 * k)).collect();
@@ -572,7 +623,10 @@ impl<'a> Pe<'a> {
         if end > d.size as u64 {
             return Err(PeError::Malformed("resource offset outside the resource directory"));
         }
-        let rva = d.rva.checked_add(off).ok_or(PeError::Malformed("resource RVA overflow"))?;
+        let rva = d
+            .rva
+            .checked_add(off)
+            .ok_or(PeError::Malformed("resource RVA overflow"))?;
         self.slice_at_rva(rva, len)
     }
 
@@ -666,7 +720,11 @@ impl<'a> Pe<'a> {
                 continue;
             };
             for (id, text) in parse_string_block(*block, self.resource_data(&leaf)?)? {
-                out.push(StringEntry { id, language: *language, text });
+                out.push(StringEntry {
+                    id,
+                    language: *language,
+                    text,
+                });
             }
         }
         Ok(out)
@@ -808,7 +866,11 @@ impl<'a> Pe<'a> {
                 }
                 primary = cur;
             }
-            out.push(FunctionEntry { function: rf, parent, primary });
+            out.push(FunctionEntry {
+                function: rf,
+                parent,
+                primary,
+            });
         }
         Ok(out)
     }
@@ -816,8 +878,7 @@ impl<'a> Pe<'a> {
     /// RVAs of the function starts: the `begin_rva` of the primary entry of every `.pdata` entry,
     /// ascending, without duplicates. A chained entry contributes its primary's start, not its own.
     pub fn function_starts(&self) -> Result<Vec<u32>, PeError> {
-        let set: std::collections::BTreeSet<u32> =
-            self.function_table()?.iter().map(|e| e.primary.begin_rva).collect();
+        let set: std::collections::BTreeSet<u32> = self.function_table()?.iter().map(|e| e.primary.begin_rva).collect();
         Ok(set.into_iter().collect())
     }
 
@@ -850,7 +911,7 @@ impl<'a> Pe<'a> {
         while o + 8 <= b.len() {
             let page = le32(b, o);
             let size = le32(b, o + 4) as usize;
-            if size < 8 || size % 2 != 0 || o + size > b.len() {
+            if size < 8 || !size.is_multiple_of(2) || o + size > b.len() {
                 return Err(PeError::Malformed("base relocation block size"));
             }
             for k in 0..(size - 8) / 2 {

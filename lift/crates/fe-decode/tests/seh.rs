@@ -12,7 +12,9 @@ const HANDLER_RVA: u32 = 0x112c0; // VA 0x4112c0 at ImageBase 0x400000
 fn load() -> Option<Vec<u8>> {
     let path = std::env::var("FLENGINE_DLL")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll"));
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../binaries/win64/FLEngine_x64.dll")
+        });
     match std::fs::read(&path) {
         Ok(d) => Some(d),
         Err(_) => {
@@ -29,13 +31,25 @@ fn u32at(pe: &Pe<'_>, rva: u32) -> u32 {
 
 /// The scopes {begin, end, f2, f3} (VA/RVA as stored: RVAs) of the function that starts at `fva`, read straight from the UNWIND_INFO.
 fn scopes_of(pe: &Pe<'_>, fva: u64) -> Vec<(u32, u32, u32, u32)> {
-    let rf = pe.runtime_functions().unwrap().into_iter().find(|r| pe.rva_to_va(r.begin_rva) == fva).expect("a RUNTIME_FUNCTION starts there");
+    let rf = pe
+        .runtime_functions()
+        .unwrap()
+        .into_iter()
+        .find(|r| pe.rva_to_va(r.begin_rva) == fva)
+        .expect("a RUNTIME_FUNCTION starts there");
     let ui = rf.unwind_rva & !1;
     let ncodes = pe.slice_at_rva(ui + 2, 1).unwrap()[0] as u32;
     let tail = ui + 4 + 2 * ((ncodes + 1) & !1);
-    assert_eq!(u32at(pe, tail), HANDLER_RVA, "the handler RVA is stored in the slot after the unwind codes");
+    assert_eq!(
+        u32at(pe, tail),
+        HANDLER_RVA,
+        "the handler RVA is stored in the slot after the unwind codes"
+    );
     let n = u32at(pe, tail + 4);
-    (0..n).map(|i| (0..4).map(|j| u32at(pe, tail + 8 + 16 * i + 4 * j)).collect::<Vec<_>>()).map(|v| (v[0], v[1], v[2], v[3])).collect()
+    (0..n)
+        .map(|i| (0..4).map(|j| u32at(pe, tail + 8 + 16 * i + 4 * j)).collect::<Vec<_>>())
+        .map(|v| (v[0], v[1], v[2], v[3]))
+        .collect()
 }
 
 #[test]
@@ -51,7 +65,11 @@ fn counts_of_the_real_tables_are_the_ones_of_the_static_reading() {
     assert_eq!(l.typed_except_scopes, 183);
     assert_eq!(l.typed_entries, 216);
     assert_eq!(l.landing_vas().len(), 2_938, "the distinct except landings");
-    assert_eq!(l.by_func.len(), 2_816, "the functions that own an except landing (E+U in the reading)");
+    assert_eq!(
+        l.by_func.len(),
+        2_816,
+        "the functions that own an except landing (E+U in the reading)"
+    );
     // every landing is inside its function and none is the function start
     let rfs = pe.runtime_functions().unwrap();
     for (f, ls) in &l.by_func {
@@ -83,15 +101,24 @@ fn wall_16_frames_have_the_landings_and_funclets_of_sim_scopes() {
     assert!(l.by_func[&0x63ade0].contains(&0x63ae4e));
     assert!(!l.by_func[&0x63ade0].contains(&0x63ae4c));
     let s = scopes_of(&pe, 0x5df610);
-    let on = s.iter().find(|x| 0x400000 + x.0 as u64 == 0x5df63c).expect("the scope that starts at 0x5df63c");
+    let on = s
+        .iter()
+        .find(|x| 0x400000 + x.0 as u64 == 0x5df63c)
+        .expect("the scope that starts at 0x5df63c");
     assert_eq!(0x400000 + on.1 as u64, 0x5df672);
     assert!(on.2 > 2, "an `on` scope");
     let n = u32at(&pe, on.2);
     let lands: Vec<u64> = (0..n).map(|j| 0x400000 + u32at(&pe, on.2 + 8 + 8 * j) as u64).collect();
     assert_eq!(lands, vec![0x5df673]);
     let funclets: Vec<u64> = s.iter().filter(|x| x.2 == 0).map(|x| 0x400000 + x.3 as u64).collect();
-    assert!(funclets.contains(&0x5df720) && funclets.contains(&0x5df730), "{funclets:x?}");
+    assert!(
+        funclets.contains(&0x5df720) && funclets.contains(&0x5df730),
+        "{funclets:x?}"
+    );
     let s2 = scopes_of(&pe, 0x63ade0);
-    let sc = s2.iter().find(|x| 0x400000 + x.0 as u64 == 0x63ae23).expect("the scope that starts at 0x63ae23");
+    let sc = s2
+        .iter()
+        .find(|x| 0x400000 + x.0 as u64 == 0x63ae23)
+        .expect("the scope that starts at 0x63ae23");
     assert_eq!(0x400000 + sc.1 as u64, 0x63ae4d);
 }

@@ -24,7 +24,9 @@ fn add_mov_jmp_through_the_loaded_register_is_a_thunk() {
     let t = decode_vcall_thunk(&text(&b), 0x1000).unwrap();
     assert_eq!((t.pre, t.len, t.shape.as_str()), (1, 10, "add+mov+jmp"));
     // add rcx,-0x550 (imm32) ; mov rax,[rcx] ; jmp [rax+0x298] (disp32): the longest form seen, 16 bytes
-    let b = [0x48, 0x81, 0xc1, 0xb0, 0xfa, 0xff, 0xff, 0x48, 0x8b, 0x01, 0xff, 0xa0, 0x98, 0x02, 0x00, 0x00];
+    let b = [
+        0x48, 0x81, 0xc1, 0xb0, 0xfa, 0xff, 0xff, 0x48, 0x8b, 0x01, 0xff, 0xa0, 0x98, 0x02, 0x00, 0x00,
+    ];
     let t = decode_vcall_thunk(&text(&b), 0x1000).unwrap();
     assert_eq!((t.pre, t.len), (1, 16));
     // no adjustment: mov rax,[rcx] ; jmp [rax+8]
@@ -32,7 +34,9 @@ fn add_mov_jmp_through_the_loaded_register_is_a_thunk() {
     let t = decode_vcall_thunk(&text(&b), 0x1000).unwrap();
     assert_eq!((t.pre, t.len, t.shape.as_str()), (0, 6, "mov+jmp"));
     // two adjustments, and another register pair: sub rcx,8 ; add rcx,-8 ; mov rdx,[rcx+8] ; jmp [rdx]
-    let b = [0x48, 0x83, 0xe9, 0x08, 0x48, 0x83, 0xc1, 0xf8, 0x48, 0x8b, 0x51, 0x08, 0xff, 0x22];
+    let b = [
+        0x48, 0x83, 0xe9, 0x08, 0x48, 0x83, 0xc1, 0xf8, 0x48, 0x8b, 0x51, 0x08, 0xff, 0x22,
+    ];
     let t = decode_vcall_thunk(&text(&b), 0x1000).unwrap();
     assert_eq!((t.pre, t.len, t.shape.as_str()), (2, 14, "sub+add+mov+jmp"));
 }
@@ -41,17 +45,37 @@ fn add_mov_jmp_through_the_loaded_register_is_a_thunk() {
 fn everything_else_is_not_a_virtual_call_thunk() {
     let cases: [(&str, &[u8]); 14] = [
         ("jmp through a register", &[0x48, 0x8b, 0x01, 0xff, 0xe0]),
-        ("jmp through a rip-relative slot", &[0x48, 0x8b, 0x01, 0xff, 0x25, 0, 0, 0, 0]),
-        ("jmp base is not the loaded register", &[0x48, 0x8b, 0x01, 0xff, 0x62, 0x08]),
+        (
+            "jmp through a rip-relative slot",
+            &[0x48, 0x8b, 0x01, 0xff, 0x25, 0, 0, 0, 0],
+        ),
+        (
+            "jmp base is not the loaded register",
+            &[0x48, 0x8b, 0x01, 0xff, 0x62, 0x08],
+        ),
         ("jmp with an index", &[0x48, 0x8b, 0x01, 0xff, 0x24, 0xc8]),
         ("32-bit load", &[0x8b, 0x01, 0xff, 0x60, 0x08]),
         ("load with an index", &[0x48, 0x8b, 0x04, 0xd1, 0xff, 0x60, 0x08]),
         ("rip-relative load", &[0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xff, 0x60, 0x08]),
         ("segment-prefixed load", &[0x65, 0x48, 0x8b, 0x01, 0xff, 0x60, 0x08]),
-        ("three adjustments", &[0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x8b, 0x01, 0xff, 0x60, 8]),
-        ("a call in the middle", &[0x48, 0x8b, 0x01, 0xe8, 0, 0, 0, 0, 0xff, 0x60, 0x08]),
-        ("direct jmp (the decision 0051 family)", &[0x48, 0x83, 0xc1, 0xf0, 0xe9, 0, 0, 0, 0]),
-        ("adjusting after the load", &[0x48, 0x8b, 0x01, 0x48, 0x83, 0xc0, 8, 0xff, 0x60, 0x08]),
+        (
+            "three adjustments",
+            &[
+                0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x83, 0xc1, 1, 0x48, 0x8b, 0x01, 0xff, 0x60, 8,
+            ],
+        ),
+        (
+            "a call in the middle",
+            &[0x48, 0x8b, 0x01, 0xe8, 0, 0, 0, 0, 0xff, 0x60, 0x08],
+        ),
+        (
+            "direct jmp (the decision 0051 family)",
+            &[0x48, 0x83, 0xc1, 0xf0, 0xe9, 0, 0, 0, 0],
+        ),
+        (
+            "adjusting after the load",
+            &[0x48, 0x8b, 0x01, 0x48, 0x83, 0xc0, 8, 0xff, 0x60, 0x08],
+        ),
         ("load without a jmp", &[0x48, 0x8b, 0x01, 0xc3]),
         ("invalid bytes", &[0x06, 0x06, 0x06]),
     ];
@@ -103,7 +127,14 @@ fn the_setjmp_shape_is_recognised_directly_and_behind_a_trampoline() {
 fn near_misses_of_the_setjmp_shape_are_not_setjmp() {
     let good = setjmp_body();
     // each store changed in turn: wrong slot, wrong register
-    for (at, what) in [(11usize, "[rcx] store"), (14, "[rcx+8] store"), (18, "rbx slot"), (30, "rdi slot"), (34, "r12 slot"), (46, "r15 slot")] {
+    for (at, what) in [
+        (11usize, "[rcx] store"),
+        (14, "[rcx+8] store"),
+        (18, "rbx slot"),
+        (30, "rdi slot"),
+        (34, "r12 slot"),
+        (46, "r15 slot"),
+    ] {
         let mut b = good.clone();
         b[at] ^= 0x08;
         assert!(!is_setjmp_entry(&text(&b), 0x1000), "{what}");
@@ -201,7 +232,11 @@ fn closure_with_the_thunk_seeds_grows_by_the_thunks_only_and_old_functions_are_u
     assert_eq!(base.closure.functions, ADJ_FUNCTIONS);
     assert_eq!(base.closure.instructions, ADJ_INSTRUCTIONS);
     let seeds = vcall_seeds(&pe, &base).unwrap();
-    assert_eq!(seeds.len(), THUNKS, "no thunk is reached by the closure of the other seeds");
+    assert_eq!(
+        seeds.len(),
+        THUNKS,
+        "no thunk is reached by the closure of the other seeds"
+    );
     let mut extra = fe_decode::pdata_and_adjustor_seeds(&pe).unwrap();
     extra.extend(&seeds);
     let with = analyze_with_seeds(&pe, &extra).unwrap();
@@ -210,7 +245,12 @@ fn closure_with_the_thunk_seeds_grows_by_the_thunks_only_and_old_functions_are_u
     assert_eq!(with.closure.out_of_text_calls, 0);
     assert_eq!(with.closure.functions - base.closure.functions, THUNKS);
     assert_eq!(with.closure.instructions - base.closure.instructions, 3 * THUNKS);
-    let new_fns: Vec<u64> = with.functions.keys().copied().filter(|v| !base.functions.contains_key(v)).collect();
+    let new_fns: Vec<u64> = with
+        .functions
+        .keys()
+        .copied()
+        .filter(|v| !base.functions.contains_key(v))
+        .collect();
     assert_eq!(new_fns, seeds, "the new functions are the thunks and nothing else");
     for f in &seeds {
         assert_eq!(with.functions[f].len(), 3, "{f:#x}");
@@ -221,7 +261,10 @@ fn closure_with_the_thunk_seeds_grows_by_the_thunks_only_and_old_functions_are_u
     }
     assert_eq!(base.insns.len() + 3 * THUNKS, with.insns.len());
     // the `jmp [rax+d]` of a thunk is an indirect jump that the closure does not follow: nothing else was added
-    assert_eq!(with.closure.indirect_jumps_other - base.closure.indirect_jumps_other, THUNKS);
+    assert_eq!(
+        with.closure.indirect_jumps_other - base.closure.indirect_jumps_other,
+        THUNKS
+    );
 }
 
 #[test]
@@ -242,13 +285,26 @@ fn the_guest_setjmp_and_its_one_landing() {
     let pe = Pe::parse(&d).unwrap();
     let text = Text::from_pe(&pe).unwrap();
     // 0x412680 setjmp, 0x412760 its trampoline (lea rcx,[rcx+0x38] ; jmp 0x412680); the longjmp and its caller are not
-    for (va, want) in [(0x412680u64, true), (0x412760, true), (0x4126f0, false), (0x412770, false), (0x4128b0, false), (0x1376820, false)] {
+    for (va, want) in [
+        (0x412680u64, true),
+        (0x412760, true),
+        (0x4126f0, false),
+        (0x412770, false),
+        (0x4128b0, false),
+        (0x1376820, false),
+    ] {
         assert_eq!(is_setjmp_entry(&text, va), want, "{va:#x}");
     }
     let base = analyze_with_pdata_adjustors(&pe).unwrap();
     let l = landings(&text, &base.insns);
     assert_eq!(l.len(), 1, "{l:?}");
-    assert_eq!(l[&0x1376840], Landing { call_va: 0x137683b, callee: 0x412760 });
+    assert_eq!(
+        l[&0x1376840],
+        Landing {
+            call_va: 0x137683b,
+            callee: 0x412760
+        }
+    );
     // the landing is an instruction of the entry function, and not an entry itself
     assert!(base.insns.contains_key(&0x1376840));
     assert!(!base.functions.contains_key(&0x1376840));

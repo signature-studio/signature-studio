@@ -3,8 +3,26 @@
 //   Nothing else: no other origin (the CSP says connect-src 'self'), no cookie of the app's own (credentials: 'same-origin': the only cookie that can go with it is Cloudflare Access's CF_Authorization, which Access needs to let the POST through to the Worker; the Worker keeps neither it nor the identity, worker/perf-store.ts), no IP address, no field input.
 import type { BrowserInfo, ClientInfo } from './browser-info.ts';
 import type { DisplaySnapshot, HzInfo } from './display.ts';
-import { RECENT_WINDOW_MS, TARGETS, WASM_MEMORY_LIMIT_BYTES, type InputLatencyStats, type IntervalStats } from './stats.ts';
-import { PERF_PATH, PERF_MAX_BODY, PERF_STORED_HEADER, PERF_UI_CLASS_MAX, PERF_UI_WINDOWS_MAX, PERF_EXIT_EVIDENCE_MAX, PERF_EXIT_FACTS_MAX_BYTES, PERF_EXIT_KIND_MAX, PERF_EXIT_LAST_FLE_MAX, PERF_EXIT_STOP_LINE_MAX, utf8Length } from '../../shared/perf.ts';
+import {
+  RECENT_WINDOW_MS,
+  TARGETS,
+  WASM_MEMORY_LIMIT_BYTES,
+  type InputLatencyStats,
+  type IntervalStats,
+} from './stats.ts';
+import {
+  PERF_PATH,
+  PERF_MAX_BODY,
+  PERF_STORED_HEADER,
+  PERF_UI_CLASS_MAX,
+  PERF_UI_WINDOWS_MAX,
+  PERF_EXIT_EVIDENCE_MAX,
+  PERF_EXIT_FACTS_MAX_BYTES,
+  PERF_EXIT_KIND_MAX,
+  PERF_EXIT_LAST_FLE_MAX,
+  PERF_EXIT_STOP_LINE_MAX,
+  utf8Length,
+} from '../../shared/perf.ts';
 import { sanitizeEngineText, type EngineStop } from './exit-message.ts';
 import type { GuestScreenInfo } from '../ui/screen-fit.ts';
 import type { FilesUsage } from '../files/usage.ts';
@@ -39,16 +57,42 @@ export interface BeaconPayload {
   visibility: string | null;
   browser: BrowserInfo;
   bundle: { name: string | null; version: string | null; engineKind: string | null };
-  engine: { present: 'D'; updatesObservable: true; state: string; exit: { reason: string; code: number; presents: number; /** decision 0209: the engine's last words (at most 400 characters, no paths or names); absent: none printed, or a record from before this field */ message?: string; /** Issue #1380: the stop report's facts (exit-message.ts engineStopFacts); absent: the log has no stop line */ stop?: EngineStop; /** Issue #1380: the first non-background pixel line (decision 0126); absent: none printed */ evidence?: string } | null };
+  engine: {
+    present: 'D';
+    updatesObservable: true;
+    state: string;
+    exit: {
+      reason: string;
+      code: number;
+      presents: number;
+      /** decision 0209: the engine's last words (at most 400 characters, no paths or names); absent: none printed, or a record from before this field */ message?: string;
+      /** Issue #1380: the stop report's facts (exit-message.ts engineStopFacts); absent: the log has no stop line */ stop?: EngineStop;
+      /** Issue #1380: the first non-background pixel line (decision 0126); absent: none printed */ evidence?: string;
+    } | null;
+  };
   error: { what: string; where: string } | null;
   /** instants of the start-up in ms since the navigation started (window.__app.timeline) */
   timeline: Record<string, number>;
   startup: { firstIdleSeconds: number | null; targetSeconds: number };
-  ui: { updates: { total: number; recent10s: IntervalStats } | null; engineIdles: { total: number; recent10s: IntervalStats }; targetUpdatesPerSecond: number };
+  ui: {
+    updates: { total: number; recent10s: IntervalStats } | null;
+    engineIdles: { total: number; recent10s: IntervalStats };
+    targetUpdatesPerSecond: number;
+  };
   /** Issue #1398: inputToPresentMsP50 / P95 are input.eventToRaf's p50Ms / p95Ms of the last 20 inputs, read as the page reads them; absent: a record from before this field */
-  input: InputLatencyStats & { targetP95Ms: number; inputToPresentMsP50?: number | null; inputToPresentMsP95?: number | null };
+  input: InputLatencyStats & {
+    targetP95Ms: number;
+    inputToPresentMsP50?: number | null;
+    inputToPresentMsP95?: number | null;
+  };
   /** AudioWorklet under-runs; null: nothing is measured (no AudioWorklet, or the audio output has not run yet) */
-  audio: { underruns: number | null; /** decision 0175/0211: present when the page has an audio output (everywhere but a browser without AudioWorklet): status, ctxState, sampleRate, baseLatencyMs, outputLatencyMs, autoplayPolicy, gestures, lastResume, fillFrames, underruns ... (PageAudio.detail()) */ detail?: Record<string, unknown> };
+  audio: {
+    underruns: number | null;
+    /** decision 0175/0211: present when the page has an audio output (everywhere but a browser without AudioWorklet): status, ctxState, sampleRate, baseLatencyMs, outputLatencyMs, autoplayPolicy, gestures, lastResume, fillFrames, underruns ... (PageAudio.detail()) */ detail?: Record<
+      string,
+      unknown
+    >;
+  };
   /** decision 0170: the size of the engine's wasm memory at the last idle report, the limit of its memory section, and the fraction (null: no engine memory yet) */
   memory: { wasmBytes: number | null; wasmLimitBytes: number; wasmFraction: number | null };
   /** decision 0192: the browser/OS name, viewport, colour depth, how the page was reached, and why there is no physical core count; null when the page did not collect it */
@@ -76,7 +120,11 @@ export interface BeaconPayload {
 }
 
 /** Issue #1364: one top-level window of the engine's window table: its class name and its size in guest pixels (no title, no position) */
-export interface UiWindow { cls: string; w: number; h: number }
+export interface UiWindow {
+  cls: string;
+  w: number;
+  h: number;
+}
 
 /**
  * Issue #1364: the top-level windows of the engine's window table, the front first (the smallest z), at most PERF_UI_WINDOWS_MAX. The log says `parent <handle>` for a child window and `owner <handle>` for every other one (`owner 0` when it has no
@@ -91,22 +139,68 @@ export function uiWindowsOf(windows: readonly EngineWindow[] | null | undefined)
     .map((w) => ({ cls: sanitizeEngineText(w.className, PERF_UI_CLASS_MAX), w: w.width, h: w.height }));
 }
 
-export interface DeskCounters { presents: number; rects: number; mpx: number; composeMs: number; putMs: number; drawMs: number; uploads: number; draws: number; whole: number; ticks: number; idleTicks: number; wakes: number; sleeps: number }
-export interface DeskBeacon extends DeskCounters { mode: 'gl' | '2d'; since: (DeskCounters & { seconds: number }) | null; /** Issue #1398: the presents of the last 10 s (deskRecent) */ recent10s: DeskRecent }
+export interface DeskCounters {
+  presents: number;
+  rects: number;
+  mpx: number;
+  composeMs: number;
+  putMs: number;
+  drawMs: number;
+  uploads: number;
+  draws: number;
+  whole: number;
+  ticks: number;
+  idleTicks: number;
+  wakes: number;
+  sleeps: number;
+}
+export interface DeskBeacon extends DeskCounters {
+  mode: 'gl' | '2d';
+  since: (DeskCounters & { seconds: number }) | null;
+  /** Issue #1398: the presents of the last 10 s (deskRecent) */ recent10s: DeskRecent;
+}
 /** Issue #1398: one report of the presenter's cumulative count, at the page's clock (when the page received the Worker's report) */
-export interface DeskSample { at: number; presents: number }
+export interface DeskSample {
+  at: number;
+  presents: number;
+}
 /** Issue #1398: the presents of the last 10 s: the count in the window, the seconds the window covers, and the rate (null: under one second, or no report yet) */
-export interface DeskRecent { seconds: number; presents: number; presentsPerSec: number | null }
+export interface DeskRecent {
+  seconds: number;
+  presents: number;
+  presentsPerSec: number | null;
+}
 /** Issue #1398: the most reports the page keeps (a report comes at most every 100 ms while the presenter presents: about 100 in 10 s) */
 export const DESK_HISTORY_MAX = 512;
-export interface EngineRunBeacon { windowSeconds: number; idles: number; busyFraction: number; busyMsMedian: number; busyMsP95: number; virtualPerWall: number }
+export interface EngineRunBeacon {
+  windowSeconds: number;
+  idles: number;
+  busyFraction: number;
+  busyMsMedian: number;
+  busyMsP95: number;
+  virtualPerWall: number;
+}
 
 /** the presenter's counters as the Worker reports them (engine/protocol.ts 'desk' message; the GL presenter adds drawMs, uploads, draws) in the beacon's units */
 export function deskCounters(s: Record<string, unknown> | null | undefined): DeskCounters | null {
   if (!s) return null;
   const n = (k: string): number => (typeof s[k] === 'number' && Number.isFinite(s[k] as number) ? (s[k] as number) : 0);
   const r = (x: number, d: number): number => Math.round(x * 10 ** d) / 10 ** d;
-  return { presents: n('presents'), rects: n('rects'), mpx: r(n('pixels') / 1e6, 3), composeMs: r(n('composeMs'), 1), putMs: r(n('putMs'), 1), drawMs: r(n('drawMs'), 1), uploads: n('uploads'), draws: n('draws'), whole: n('whole'), ticks: n('ticks'), idleTicks: n('idleTicks'), wakes: n('wakes'), sleeps: n('sleeps') };
+  return {
+    presents: n('presents'),
+    rects: n('rects'),
+    mpx: r(n('pixels') / 1e6, 3),
+    composeMs: r(n('composeMs'), 1),
+    putMs: r(n('putMs'), 1),
+    drawMs: r(n('drawMs'), 1),
+    uploads: n('uploads'),
+    draws: n('draws'),
+    whole: n('whole'),
+    ticks: n('ticks'),
+    idleTicks: n('idleTicks'),
+    wakes: n('wakes'),
+    sleeps: n('sleeps'),
+  };
 }
 /** Issue #1398: the page's history of the presenter's count: each report the page receives (`add`), kept for the last 10 s and at most DESK_HISTORY_MAX. A count that goes down is a new presenter: the history starts again. */
 export class DeskHistory {
@@ -120,7 +214,9 @@ export class DeskHistory {
     while (this.list.length > 1 && (this.list[1] as DeskSample).at <= at - RECENT_WINDOW_MS) this.list.shift();
     if (this.list.length > DESK_HISTORY_MAX) this.list.splice(0, this.list.length - DESK_HISTORY_MAX);
   }
-  get samples(): readonly DeskSample[] { return this.list; }
+  get samples(): readonly DeskSample[] {
+    return this.list;
+  }
 }
 
 /**
@@ -140,31 +236,88 @@ export function deskRecent(samples: readonly DeskSample[], now: number, windowMs
 }
 
 /** `history`: the page's reports of the presenter's count (DeskHistory.samples); the presents of the last 10 s come from them */
-export function deskBeacon(now: Record<string, unknown> | null | undefined, prev: { stats: Record<string, unknown>; atMs: number } | null, atMs: number, history: readonly DeskSample[] = []): DeskBeacon | null {
+export function deskBeacon(
+  now: Record<string, unknown> | null | undefined,
+  prev: { stats: Record<string, unknown>; atMs: number } | null,
+  atMs: number,
+  history: readonly DeskSample[] = [],
+): DeskBeacon | null {
   const c = deskCounters(now);
   if (!c) return null;
   const p = prev ? deskCounters(prev.stats) : null;
-  const since = p && prev ? { seconds: Math.round((atMs - prev.atMs) / 100) / 10, presents: c.presents - p.presents, rects: c.rects - p.rects, mpx: Math.round((c.mpx - p.mpx) * 1000) / 1000, composeMs: Math.round((c.composeMs - p.composeMs) * 10) / 10, putMs: Math.round((c.putMs - p.putMs) * 10) / 10, drawMs: Math.round((c.drawMs - p.drawMs) * 10) / 10, uploads: c.uploads - p.uploads, draws: c.draws - p.draws, whole: c.whole - p.whole, ticks: c.ticks - p.ticks, idleTicks: c.idleTicks - p.idleTicks, wakes: c.wakes - p.wakes, sleeps: c.sleeps - p.sleeps } : null;
-  return { mode: typeof (now as Record<string, unknown>).draws === 'number' ? 'gl' : '2d', ...c, since, recent10s: deskRecent(history, atMs) };
+  const since =
+    p && prev
+      ? {
+          seconds: Math.round((atMs - prev.atMs) / 100) / 10,
+          presents: c.presents - p.presents,
+          rects: c.rects - p.rects,
+          mpx: Math.round((c.mpx - p.mpx) * 1000) / 1000,
+          composeMs: Math.round((c.composeMs - p.composeMs) * 10) / 10,
+          putMs: Math.round((c.putMs - p.putMs) * 10) / 10,
+          drawMs: Math.round((c.drawMs - p.drawMs) * 10) / 10,
+          uploads: c.uploads - p.uploads,
+          draws: c.draws - p.draws,
+          whole: c.whole - p.whole,
+          ticks: c.ticks - p.ticks,
+          idleTicks: c.idleTicks - p.idleTicks,
+          wakes: c.wakes - p.wakes,
+          sleeps: c.sleeps - p.sleeps,
+        }
+      : null;
+  return {
+    mode: typeof (now as Record<string, unknown>).draws === 'number' ? 'gl' : '2d',
+    ...c,
+    since,
+    recent10s: deskRecent(history, atMs),
+  };
 }
 /** the idle reports of the last `windowMs` before `atMs` (wall ms, performance.timeOrigin based like `at`); `now` is the virtual clock in 100 ns ticks (10,000 per ms) */
-export function engineRunBeacon(idles: readonly { at: number; busyMs: number | null; now: number }[], atMs: number, windowMs = 10_000): EngineRunBeacon | null {
+export function engineRunBeacon(
+  idles: readonly { at: number; busyMs: number | null; now: number }[],
+  atMs: number,
+  windowMs = 10_000,
+): EngineRunBeacon | null {
   const w = idles.filter((x) => x.at >= atMs - windowMs && x.at <= atMs);
   if (w.length < 2) return null;
-  const first = w[0] as { at: number; now: number }, last = w[w.length - 1] as { at: number; now: number };
+  const first = w[0] as { at: number; now: number },
+    last = w[w.length - 1] as { at: number; now: number };
   const wall = last.at - first.at;
   if (!(wall > 0)) return null;
-  const busy = w.slice(1).map((x) => x.busyMs).filter((x): x is number => typeof x === 'number' && x >= 0).sort((a, b) => a - b);
+  const busy = w
+    .slice(1)
+    .map((x) => x.busyMs)
+    .filter((x): x is number => typeof x === 'number' && x >= 0)
+    .sort((a, b) => a - b);
   const sum = busy.reduce((a, b) => a + b, 0);
-  const q = (f: number): number => (busy.length ? (busy[Math.min(busy.length - 1, Math.floor(f * busy.length))] as number) : 0);
-  return { windowSeconds: Math.round(wall / 100) / 10, idles: w.length, busyFraction: Math.round((sum / wall) * 1000) / 1000, busyMsMedian: Math.round(q(0.5) * 100) / 100, busyMsP95: Math.round(q(0.95) * 100) / 100, virtualPerWall: Math.round(((last.now - first.now) / 10_000 / wall) * 1000) / 1000 };
+  const q = (f: number): number =>
+    busy.length ? (busy[Math.min(busy.length - 1, Math.floor(f * busy.length))] as number) : 0;
+  return {
+    windowSeconds: Math.round(wall / 100) / 10,
+    idles: w.length,
+    busyFraction: Math.round((sum / wall) * 1000) / 1000,
+    busyMsMedian: Math.round(q(0.5) * 100) / 100,
+    busyMsP95: Math.round(q(0.95) * 100) / 100,
+    virtualPerWall: Math.round(((last.now - first.now) / 10_000 / wall) * 1000) / 1000,
+  };
 }
 
 export interface BeaconInput {
-  seq: number; sid?: string; reason: BeaconReason; pageMs: number; visibility: string | null; browser: BrowserInfo;
+  seq: number;
+  sid?: string;
+  reason: BeaconReason;
+  pageMs: number;
+  visibility: string | null;
+  browser: BrowserInfo;
   bundle: { name: string | null; version: string | null; engineKind: string | null };
   state: string;
-  exit: { reason: string; code: number; presents: number; message?: string | null; /** Issue #1380 */ stop?: EngineStop | null; evidence?: string | null } | null;
+  exit: {
+    reason: string;
+    code: number;
+    presents: number;
+    message?: string | null;
+    /** Issue #1380 */ stop?: EngineStop | null;
+    evidence?: string | null;
+  } | null;
   error: { what: string; where: string } | null;
   timeline: Record<string, number>;
   updates: { total: number; recent: IntervalStats };
@@ -198,20 +351,33 @@ export interface BeaconInput {
 function exitBlock(e: NonNullable<BeaconInput['exit']>): NonNullable<BeaconPayload['engine']['exit']> {
   const message = typeof e.message === 'string' ? sanitizeEngineText(e.message) : '';
   const facts = exitFacts(e.stop ?? null, typeof e.evidence === 'string' ? e.evidence : null);
-  return { reason: e.reason, code: e.code, presents: e.presents, ...(message !== '' ? { message } : {}), ...(facts.stop ? { stop: facts.stop } : {}), ...(facts.evidence ? { evidence: facts.evidence } : {}) };
+  return {
+    reason: e.reason,
+    code: e.code,
+    presents: e.presents,
+    ...(message !== '' ? { message } : {}),
+    ...(facts.stop ? { stop: facts.stop } : {}),
+    ...(facts.evidence ? { evidence: facts.evidence } : {}),
+  };
 }
 
 /**
  * Issue #1380: the stop facts as the beacon carries them. Every text is cleaned here, each at its own length. Together, as JSON, they take at most PERF_EXIT_FACTS_MAX_BYTES bytes: over that, the last "fle: " line goes first, then the
  * evidence (the stop line, the kind and the memory are short; they stay).
  */
-export function exitFacts(stop: EngineStop | null, evidence: string | null): { stop: EngineStop | null; evidence: string | null } {
-  let s: EngineStop | null = stop === null ? null : {
-    lastFle: stop.lastFle === null ? null : sanitizeEngineText(stop.lastFle, PERF_EXIT_LAST_FLE_MAX),
-    stopLine: sanitizeEngineText(stop.stopLine, PERF_EXIT_STOP_LINE_MAX),
-    abortKind: stop.abortKind === null ? null : sanitizeEngineText(stop.abortKind, PERF_EXIT_KIND_MAX),
-    memoryBytes: stop.memoryBytes,
-  };
+export function exitFacts(
+  stop: EngineStop | null,
+  evidence: string | null,
+): { stop: EngineStop | null; evidence: string | null } {
+  let s: EngineStop | null =
+    stop === null
+      ? null
+      : {
+          lastFle: stop.lastFle === null ? null : sanitizeEngineText(stop.lastFle, PERF_EXIT_LAST_FLE_MAX),
+          stopLine: sanitizeEngineText(stop.stopLine, PERF_EXIT_STOP_LINE_MAX),
+          abortKind: stop.abortKind === null ? null : sanitizeEngineText(stop.abortKind, PERF_EXIT_KIND_MAX),
+          memoryBytes: stop.memoryBytes,
+        };
   let ev: string | null = evidence === null ? null : sanitizeEngineText(evidence, PERF_EXIT_EVIDENCE_MAX);
   const over = (): boolean => utf8Length(JSON.stringify({ stop: s, evidence: ev })) > PERF_EXIT_FACTS_MAX_BYTES;
   if (over() && s) s = { ...s, lastFle: null };
@@ -222,17 +388,38 @@ export function exitFacts(stop: EngineStop | null, evidence: string | null): { s
 export function buildBeacon(i: BeaconInput): BeaconPayload {
   const idleMs = i.timeline.idle;
   return {
-    v: BEACON_VERSION, seq: i.seq, sid: i.sid ?? '', reason: i.reason, pageMs: i.pageMs, visibility: i.visibility,
+    v: BEACON_VERSION,
+    seq: i.seq,
+    sid: i.sid ?? '',
+    reason: i.reason,
+    pageMs: i.pageMs,
+    visibility: i.visibility,
     browser: i.browser,
     bundle: i.bundle,
     engine: { present: 'D', updatesObservable: true, state: i.state, exit: i.exit ? exitBlock(i.exit) : null },
     error: i.error ? { what: i.error.what.slice(0, 400), where: i.error.where.slice(0, 200) } : null,
     timeline: i.timeline,
-    startup: { firstIdleSeconds: typeof idleMs === 'number' ? idleMs / 1000 : null, targetSeconds: TARGETS.startupSeconds },
-    ui: { updates: { total: i.updates.total, recent10s: i.updates.recent }, engineIdles: { total: i.idles.total, recent10s: i.idles.recent }, targetUpdatesPerSecond: TARGETS.updatesPerSecond },
-    input: { ...i.input, targetP95Ms: TARGETS.inputToUpdateP95Ms, inputToPresentMsP50: i.input?.eventToRaf?.p50Ms ?? null, inputToPresentMsP95: i.input?.eventToRaf?.p95Ms ?? null },
+    startup: {
+      firstIdleSeconds: typeof idleMs === 'number' ? idleMs / 1000 : null,
+      targetSeconds: TARGETS.startupSeconds,
+    },
+    ui: {
+      updates: { total: i.updates.total, recent10s: i.updates.recent },
+      engineIdles: { total: i.idles.total, recent10s: i.idles.recent },
+      targetUpdatesPerSecond: TARGETS.updatesPerSecond,
+    },
+    input: {
+      ...i.input,
+      targetP95Ms: TARGETS.inputToUpdateP95Ms,
+      inputToPresentMsP50: i.input?.eventToRaf?.p50Ms ?? null,
+      inputToPresentMsP95: i.input?.eventToRaf?.p95Ms ?? null,
+    },
     audio: { underruns: i.underruns, ...(i.audioDetail ? { detail: i.audioDetail } : {}) },
-    memory: { wasmBytes: i.wasmMemoryBytes ?? null, wasmLimitBytes: WASM_MEMORY_LIMIT_BYTES, wasmFraction: i.wasmMemoryBytes ? i.wasmMemoryBytes / WASM_MEMORY_LIMIT_BYTES : null },
+    memory: {
+      wasmBytes: i.wasmMemoryBytes ?? null,
+      wasmLimitBytes: WASM_MEMORY_LIMIT_BYTES,
+      wasmFraction: i.wasmMemoryBytes ? i.wasmMemoryBytes / WASM_MEMORY_LIMIT_BYTES : null,
+    },
     client: i.client ?? null,
     display: i.display ?? null,
     hz: i.hz ?? null,
@@ -251,12 +438,56 @@ export function buildBeacon(i: BeaconInput): BeaconPayload {
 export function beaconText(p: BeaconPayload, max = PERF_MAX_BODY - 512): string {
   let s = JSON.stringify(p);
   if (s.length <= max) return s;
-  s = JSON.stringify({ ...p, browser: { ...p.browser, userAgent: p.browser.userAgent.slice(0, 80), webglRenderer: p.browser.webglRenderer?.slice(0, 60) ?? null }, error: p.error ? { what: p.error.what.slice(0, 100), where: p.error.where.slice(0, 60) } : null });
+  s = JSON.stringify({
+    ...p,
+    browser: {
+      ...p.browser,
+      userAgent: p.browser.userAgent.slice(0, 80),
+      webglRenderer: p.browser.webglRenderer?.slice(0, 60) ?? null,
+    },
+    error: p.error ? { what: p.error.what.slice(0, 100), where: p.error.where.slice(0, 60) } : null,
+  });
   if (s.length <= max) return s;
-  const thin = p.display ? { ...p.display, raf: { ...p.display.raf, sinceIdle: null, total: { ...p.display.raf.total, bins: [] }, recent10s: { ...p.display.raf.recent10s, bins: [] } }, canvas: p.display.canvas ? { ...p.display.canvas, sinceIdle: null } : null } : null;
-  s = JSON.stringify({ ...p, display: thin, browser: { ...p.browser, userAgent: p.browser.userAgent.slice(0, 80), webglRenderer: p.browser.webglRenderer?.slice(0, 60) ?? null }, error: p.error ? { what: p.error.what.slice(0, 100), where: p.error.where.slice(0, 60) } : null });
+  const thin = p.display
+    ? {
+        ...p.display,
+        raf: {
+          ...p.display.raf,
+          sinceIdle: null,
+          total: { ...p.display.raf.total, bins: [] },
+          recent10s: { ...p.display.raf.recent10s, bins: [] },
+        },
+        canvas: p.display.canvas ? { ...p.display.canvas, sinceIdle: null } : null,
+      }
+    : null;
+  s = JSON.stringify({
+    ...p,
+    display: thin,
+    browser: {
+      ...p.browser,
+      userAgent: p.browser.userAgent.slice(0, 80),
+      webglRenderer: p.browser.webglRenderer?.slice(0, 60) ?? null,
+    },
+    error: p.error ? { what: p.error.what.slice(0, 100), where: p.error.where.slice(0, 60) } : null,
+  });
   if (s.length <= max) return s;
-  const lean = { ...p, display: thin, timeline: {}, input: { ...p.input, eventToRaf: { ...p.input.eventToRaf, lastMs: p.input.eventToRaf.lastMs.slice(-5) }, listenerToPut: { ...p.input.listenerToPut, lastMs: p.input.listenerToPut.lastMs.slice(-5) }, lateVisible: p.input.lateVisible ? { ...p.input.lateVisible, lastMs: p.input.lateVisible.lastMs.slice(-5) } : null, eventToRafWithLate: p.input.eventToRafWithLate ? { ...p.input.eventToRafWithLate, lastMs: p.input.eventToRafWithLate.lastMs.slice(-5) } : null }, error: null };
+  const lean = {
+    ...p,
+    display: thin,
+    timeline: {},
+    input: {
+      ...p.input,
+      eventToRaf: { ...p.input.eventToRaf, lastMs: p.input.eventToRaf.lastMs.slice(-5) },
+      listenerToPut: { ...p.input.listenerToPut, lastMs: p.input.listenerToPut.lastMs.slice(-5) },
+      lateVisible: p.input.lateVisible
+        ? { ...p.input.lateVisible, lastMs: p.input.lateVisible.lastMs.slice(-5) }
+        : null,
+      eventToRafWithLate: p.input.eventToRafWithLate
+        ? { ...p.input.eventToRafWithLate, lastMs: p.input.eventToRafWithLate.lastMs.slice(-5) }
+        : null,
+    },
+    error: null,
+  };
   s = JSON.stringify(lean);
   if (s.length <= max) return s;
   // Issue #1380: the last stage: the engine's stop facts (engine.exit.stop, engine.exit.evidence, about 1.2 KB at most) go, so that the record stays under the server's limit
@@ -266,18 +497,46 @@ export function beaconText(p: BeaconPayload, max = PERF_MAX_BODY - 512): string 
 /** Issue #1380: the `engine.exit` block without its stop facts (the last stage of beaconText) */
 function exitWithoutFacts(e: BeaconPayload['engine']['exit']): BeaconPayload['engine']['exit'] {
   if (!e) return e;
-  return { reason: e.reason, code: e.code, presents: e.presents, ...(e.message !== undefined ? { message: e.message } : {}) };
+  return {
+    reason: e.reason,
+    code: e.code,
+    presents: e.presents,
+    ...(e.message !== undefined ? { message: e.message } : {}),
+  };
 }
 
-export interface SendResult { ok: boolean; status: number | null; stored: boolean | null; note: string }
+export interface SendResult {
+  ok: boolean;
+  status: number | null;
+  stored: boolean | null;
+  note: string;
+}
 
 /** POST the beacon to this origin. Never throws: a server that refuses it, or none, is a result. */
 export async function postBeacon(text: string, fetchImpl: typeof fetch = fetch): Promise<SendResult> {
   try {
-    const res = await fetchImpl(PERF_PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text, credentials: 'same-origin', cache: 'no-store', keepalive: text.length < 60_000 });
+    const res = await fetchImpl(PERF_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: text,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      keepalive: text.length < 60_000,
+    });
     const stored = res.headers.get(PERF_STORED_HEADER);
-    return { ok: res.ok, status: res.status, stored: stored === 'yes' ? true : stored === 'no' ? false : null, note: res.ok ? (stored === 'yes' ? 'stored by the server' : 'accepted, not stored by this server') : `HTTP ${res.status}` };
-  } catch (e) { return { ok: false, status: null, stored: null, note: `request failed: ${String((e as Error)?.message ?? e)}` }; }
+    return {
+      ok: res.ok,
+      status: res.status,
+      stored: stored === 'yes' ? true : stored === 'no' ? false : null,
+      note: res.ok
+        ? stored === 'yes'
+          ? 'stored by the server'
+          : 'accepted, not stored by this server'
+        : `HTTP ${res.status}`,
+    };
+  } catch (e) {
+    return { ok: false, status: null, stored: null, note: `request failed: ${String((e as Error)?.message ?? e)}` };
+  }
 }
 
 export interface SchedulerDeps {
@@ -302,8 +561,12 @@ export class BeaconScheduler {
     this.period = deps.periodMs ?? BEACON_PERIOD_MS;
     this.maxPeriodic = deps.maxPeriodic ?? BEACON_MAX_PERIODIC;
   }
-  get sentPeriodic(): number { return this.periodic; }
-  get running(): boolean { return this.handle !== null; }
+  get sentPeriodic(): number {
+    return this.periodic;
+  }
+  get running(): boolean {
+    return this.handle !== null;
+  }
 
   firstIdle(): void {
     if (this.firstSent || this.terminalSent) return;
@@ -321,7 +584,12 @@ export class BeaconScheduler {
     this.deps.send(reason);
   }
 
-  stop(): void { if (this.handle !== null) { this.deps.clearTimer(this.handle); this.handle = null; } }
+  stop(): void {
+    if (this.handle !== null) {
+      this.deps.clearTimer(this.handle);
+      this.handle = null;
+    }
+  }
 
   private arm(): void {
     if (this.periodic >= this.maxPeriodic) return;

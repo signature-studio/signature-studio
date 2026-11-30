@@ -119,8 +119,8 @@ for (const i of WebAssembly.Module.imports(m)) {
 }
 // the C path's T + g: reads X[0] from memory, as the C path does, and leaves (double)(float)xmm0 at 0x20000 (where the compiled code cannot overwrite it by storing its own registers at its return)
 imports.c['f_'+tva]=()=>{ dv.setFloat64(0x20000,dv.getFloat32(0x2200,true),true); };
-dv.setUint32(0x3000,0x1fa0,true); // MXCSR in the state the window needs
-imports.c.fle_hyb_mx=(kind)=>{ if(kind!==0) throw new Error('kind '+kind); const B=0x3100; u8.copyWithin(B+32,B,B+16); dv.setFloat32(B+32, dv.getFloat32(B,true)+dv.getFloat32(B+16,true), true); }; // the C path's addss (fle_hyb_mx kind 0) for operands outside the window
+dv.setUint32(0x2340,0x1fa0,true); // MXCSR in the state the window needs
+imports.c.fle_hyb_mx=(kind)=>{ if(kind!==0) throw new Error('kind '+kind); const B=0x2300; u8.copyWithin(B+32,B,B+16); dv.setFloat32(B+32, dv.getFloat32(B,true)+dv.getFloat32(B+16,true), true); }; // the C path's addss (fle_hyb_mx kind 0) for operands outside the window
 const inst=new WebAssembly.Instance(m,imports);
 const inp=fs.readFileSync(inF); const n=inp.length/32; const out=Buffer.alloc(16*n);
 for (let k=0;k<n;k++){
@@ -148,13 +148,17 @@ fn want(b: &[u8; 32]) -> [u8; 16] {
 /// compiles A / T / g in the given form and returns the number of differing inputs out of `n` and a description of the first one
 fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, String), String> {
     let (t_at, g_at) = (0x100usize, 0x200usize);
-    let t = if form == "call" { code_t_call(t_at, g_at) } else { code_t_tail(t_at, g_at) };
+    let t = if form == "call" {
+        code_t_call(t_at, g_at)
+    } else {
+        code_t_tail(t_at, g_at)
+    };
     let funcs = vec![(0usize, code_a(t_at)), (t_at, t), (g_at, code_g())];
     let mut ci: HashMap<String, String> = HashMap::new();
     ci.insert("dummy".into(), "fle_imp_dummy".into());
     let conf = Config {
         hybrid_r: Some(0x2000),
-            tls_ctx: Some(0x2000),
+        tls_ctx: Some(0x2000),
         hybrid_x: Some(0x2200),
         hybrid_mx: Some((0x3000, 0x3100)),
         c_imports: Some(ci),
@@ -163,16 +167,29 @@ fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, St
         hybrid_only: Some(HashSet::from([0x401000u64])),
         ..Config::default()
     };
-    let comp = compile(&pe(&funcs), &[0x401000, 0x401000 + t_at as u64, 0x401000 + g_at as u64], &[], &conf).map_err(|e| format!("compile: {e}"))?;
+    let comp = compile(
+        &pe(&funcs),
+        &[0x401000, 0x401000 + t_at as u64, 0x401000 + g_at as u64],
+        &[],
+        &conf,
+    )
+    .map_err(|e| format!("compile: {e}"))?;
     if !comp.fidx.contains_key(&0x401000) {
         return Err("A not lowered".into());
     }
     let w = dir.join(format!("t-{form}.wasm"));
     std::fs::write(&w, &comp.wasm).unwrap();
     if have("wasm-validate") {
-        let o = Command::new("wasm-validate").arg("--enable-all").arg(&w).output().unwrap();
+        let o = Command::new("wasm-validate")
+            .arg("--enable-all")
+            .arg(&w)
+            .output()
+            .unwrap();
         if !o.status.success() {
-            return Err(format!("wasm-validate: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+            return Err(format!(
+                "wasm-validate: {}",
+                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+            ));
         }
     }
     let mut flat: Vec<u8> = Vec::new();
@@ -184,9 +201,19 @@ fn run(form: &str, dir: &std::path::Path, ins: &[[u8; 32]]) -> Result<(usize, St
     let js = dir.join("run.cjs");
     std::fs::write(&js, JS).unwrap();
     let outp = dir.join(format!("out-{form}.bin"));
-    let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).arg(format!("{:x}", 0x401000 + t_at)).output().unwrap();
+    let o = Command::new("node")
+        .arg(&js)
+        .arg(&w)
+        .arg(&inp)
+        .arg(&outp)
+        .arg(format!("{:x}", 0x401000 + t_at))
+        .output()
+        .unwrap();
     if !o.status.success() {
-        return Err(format!("node: {}", String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>()));
+        return Err(format!(
+            "node: {}",
+            String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>()
+        ));
     }
     let got = std::fs::read(&outp).unwrap();
     let (mut bad, mut first) = (0, String::new());
@@ -215,8 +242,9 @@ fn a_register_passed_through_a_trampoline_is_stored_before_the_call() {
     for _ in 0..300 {
         let mut b = [0u8; 32];
         for l in 0..4 {
-            let x = rng(&mut s);
-            let w = if l % 2 == 0 { // finite floats in the low lane of xmm0 / xmm1 (inside the MXCSR window)
+            let _x = rng(&mut s);
+            let w = if l % 2 == 0 {
+                // finite floats in the low lane of xmm0 / xmm1 (inside the MXCSR window)
                 let f = ((rng(&mut s) % 2_000_001) as f32 - 1_000_000.0) / 64.0;
                 (f.to_bits() as u64) | (rng(&mut s) & 0xffff_ffff_0000_0000)
             } else {
@@ -232,7 +260,10 @@ fn a_register_passed_through_a_trampoline_is_stored_before_the_call() {
     for form in ["call", "tail"] {
         match run(form, &dir, &ins) {
             Ok((0, _)) => {}
-            Ok((bad, first)) => failures.push(format!("{form}: {bad} of {} inputs differ from the host CPU (pass-through on); first: {first}", ins.len())),
+            Ok((bad, first)) => failures.push(format!(
+                "{form}: {bad} of {} inputs differ from the host CPU (pass-through on); first: {first}",
+                ins.len()
+            )),
             Err(e) => failures.push(format!("{form}: {e}")),
         }
     }

@@ -1,80 +1,479 @@
-:root { color-scheme: dark; font-family: system-ui, sans-serif; }
-body { margin: 0; background: #14161a; color: #d8dce2; }
+:root {
+  color-scheme: dark;
+  font-family: system-ui, sans-serif;
+}
+body {
+  margin: 0;
+  background: #14161a;
+  color: #d8dce2;
+}
 /* decision 0232: the header is ONE row whatever the manifest says. It used to wrap, and the manifest note of a shipping bundle (several hundred characters) made #bundle-info two lines on a row of its own: the header was 122 px instead of 72, the page 1302 px, and a
    window of 1300 px could no longer hold the legacy layout (the browser then scrolled it by 2 px). The bundle's text is cut with an ellipsis; all of it is in the title of the element (main.ts). */
-header { box-sizing: border-box; min-height: 44px; padding: 6px 16px; border-bottom: 1px solid #2a2e36; display: flex; gap: 16px; align-items: baseline; flex-wrap: nowrap; }
-header h1 { white-space: nowrap; flex: 0 0 auto; }
-#bundle-info { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#audio-status, #status { flex: 0 0 auto; white-space: nowrap; }
-#display-box { flex: 0 0 auto; white-space: nowrap; }
-h1 { font-size: 16px; line-height: 20px; margin: 0; } h1 small { font-weight: normal; color: #8a93a2; }
-h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #8a93a2; margin: 12px 0 4px; }
-.muted { color: #8a93a2; font-size: 12px; }
-main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; padding: 12px 16px; }
-@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-#audio-status { font-size: 13px; line-height: 20px; }
-#audio-status[data-state="running"] { color: #8be28b; } #audio-status[data-state="needs-gesture"], #audio-status[data-state="resuming"] { color: #e2d08b; } #audio-status[data-state="blocked"], #audio-status[data-state="error"], #audio-status[data-state="unavailable"] { color: #ff8b8b; }
-#status { font-size: 13px; line-height: 20px; margin-left: auto; }
-#status[data-state="error"] { color: #ff8b8b; } #status[data-state="running"] { color: #8be28b; } #status[data-state="idle"] { color: #e2d08b; } #status[data-state="exited"] { color: #9ec1ff; }
-#error { background: #3a1c1c; border: 1px solid #8b3a3a; padding: 8px 12px; margin-bottom: 8px; font-size: 13px; white-space: pre-wrap; }
-#error .where { color: #c9a0a0; font-size: 12px; display: block; margin-top: 4px; }
-#exit { background: #1c2733; border: 1px solid #3a5a7a; padding: 8px 12px; margin-bottom: 8px; font-size: 13px; white-space: pre-wrap; }
-#exit[data-kind="stopped"], #exit[data-kind="trap"] { background: #2a2418; border-color: #7a6a3a; }
-#exit .note { display: block; margin-top: 4px; color: #d8c89a; }
-#toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 12px; margin-bottom: 8px; color: #aab2c0; }
-#toolbar select, #toolbar button { background: #1d2128; color: #d8dce2; border: 1px solid #3a4150; font-size: 12px; padding: 2px 6px; }
-#desktop-box { overflow: auto; margin-top: 6px; }
-#desktop { position: relative; overflow: hidden; background: #05070a; outline: 1px solid #2a2e36; touch-action: none; user-select: none; -webkit-user-select: none; cursor: default; }
-#desktop canvas { position: absolute; display: block; background: #000; }
-#desktop:focus-visible { outline: 2px solid #5a8ad8; }
-#desktop[data-input="off"] { cursor: not-allowed; }
-#engine-line { font-size: 13px; margin: 4px 0; } #engine-state[data-state="idle"] { color: #8be28b; } #engine-state[data-state="computing"] { color: #e2d08b; } #engine-state[data-state="starting"] { color: #9ec1ff; } #engine-state[data-state="stopped"], #engine-state[data-state="error"] { color: #ff8b8b; }
-#check { margin-top: 6px; } #check.ok { color: #8be28b; } #check.bad { color: #ff8b8b; }
-ul, ol { list-style: none; margin: 0; padding: 0; }
-#phases li { font-size: 12px; padding: 3px 0 3px 18px; position: relative; color: #8a93a2; }
-#phases li::before { content: "\25CB"; position: absolute; left: 0; }
-#phases li[data-status="active"] { color: #e8ecf2; } #phases li[data-status="active"]::before { content: "\25B6"; color: #8be28b; }
-#phases li[data-status="done"] { color: #b8e0b8; } #phases li[data-status="done"]::before { content: "\2713"; color: #8be28b; }
-#phases li[data-status="failed"] { color: #ff8b8b; } #phases li[data-status="failed"]::before { content: "\2717"; }
-#phases li small { display: block; color: #8a93a2; }
+header {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 6px 16px;
+  border-bottom: 1px solid #2a2e36;
+  display: flex;
+  gap: 16px;
+  align-items: baseline;
+  flex-wrap: nowrap;
+}
+header h1 {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+#bundle-info {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#audio-status,
+#status {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+#display-box {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+h1 {
+  font-size: 16px;
+  line-height: 20px;
+  margin: 0;
+}
+h1 small {
+  font-weight: normal;
+  color: #8a93a2;
+}
+h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #8a93a2;
+  margin: 12px 0 4px;
+}
+.muted {
+  color: #8a93a2;
+  font-size: 12px;
+}
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 16px;
+  padding: 12px 16px;
+}
+@media (max-width: 900px) {
+  main {
+    grid-template-columns: 1fr;
+  }
+}
+#audio-status {
+  font-size: 13px;
+  line-height: 20px;
+}
+#audio-status[data-state='running'] {
+  color: #8be28b;
+}
+#audio-status[data-state='needs-gesture'],
+#audio-status[data-state='resuming'] {
+  color: #e2d08b;
+}
+#audio-status[data-state='blocked'],
+#audio-status[data-state='error'],
+#audio-status[data-state='unavailable'] {
+  color: #ff8b8b;
+}
+#status {
+  font-size: 13px;
+  line-height: 20px;
+  margin-left: auto;
+}
+#status[data-state='error'] {
+  color: #ff8b8b;
+}
+#status[data-state='running'] {
+  color: #8be28b;
+}
+#status[data-state='idle'] {
+  color: #e2d08b;
+}
+#status[data-state='exited'] {
+  color: #9ec1ff;
+}
+#error {
+  background: #3a1c1c;
+  border: 1px solid #8b3a3a;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+#error .where {
+  color: #c9a0a0;
+  font-size: 12px;
+  display: block;
+  margin-top: 4px;
+}
+#exit {
+  background: #1c2733;
+  border: 1px solid #3a5a7a;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+#exit[data-kind='stopped'],
+#exit[data-kind='trap'] {
+  background: #2a2418;
+  border-color: #7a6a3a;
+}
+#exit .note {
+  display: block;
+  margin-top: 4px;
+  color: #d8c89a;
+}
+#toolbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin-bottom: 8px;
+  color: #aab2c0;
+}
+#toolbar select,
+#toolbar button {
+  background: #1d2128;
+  color: #d8dce2;
+  border: 1px solid #3a4150;
+  font-size: 12px;
+  padding: 2px 6px;
+}
+#desktop-box {
+  overflow: auto;
+  margin-top: 6px;
+}
+#desktop {
+  position: relative;
+  overflow: hidden;
+  background: #05070a;
+  outline: 1px solid #2a2e36;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+#desktop canvas {
+  position: absolute;
+  display: block;
+  background: #000;
+}
+#desktop:focus-visible {
+  outline: 2px solid #5a8ad8;
+}
+#desktop[data-input='off'] {
+  cursor: not-allowed;
+}
+#engine-line {
+  font-size: 13px;
+  margin: 4px 0;
+}
+#engine-state[data-state='idle'] {
+  color: #8be28b;
+}
+#engine-state[data-state='computing'] {
+  color: #e2d08b;
+}
+#engine-state[data-state='starting'] {
+  color: #9ec1ff;
+}
+#engine-state[data-state='stopped'],
+#engine-state[data-state='error'] {
+  color: #ff8b8b;
+}
+#check {
+  margin-top: 6px;
+}
+#check.ok {
+  color: #8be28b;
+}
+#check.bad {
+  color: #ff8b8b;
+}
+ul,
+ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+#phases li {
+  font-size: 12px;
+  padding: 3px 0 3px 18px;
+  position: relative;
+  color: #8a93a2;
+}
+#phases li::before {
+  content: '\25CB';
+  position: absolute;
+  left: 0;
+}
+#phases li[data-status='active'] {
+  color: #e8ecf2;
+}
+#phases li[data-status='active']::before {
+  content: '\25B6';
+  color: #8be28b;
+}
+#phases li[data-status='done'] {
+  color: #b8e0b8;
+}
+#phases li[data-status='done']::before {
+  content: '\2713';
+  color: #8be28b;
+}
+#phases li[data-status='failed'] {
+  color: #ff8b8b;
+}
+#phases li[data-status='failed']::before {
+  content: '\2717';
+}
+#phases li small {
+  display: block;
+  color: #8a93a2;
+}
 /* Issue #1520: the start's modal, in the middle of the window over the black canvas, from the first paint until the engine starts (ui/loading-modal.ts removes it from the DOM) */
-#loading-modal { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2147482100; box-sizing: border-box; width: min(460px, calc(100vw - 32px)); padding: 16px 20px; background: #14161a; border: 1px solid #3a4150; box-shadow: 0 8px 32px rgba(0, 0, 0, .6); color: #d8dce2; font-size: 13px; }
-#loading-modal h2 { font-size: 14px; text-transform: none; letter-spacing: 0; color: #e8ecf2; margin: 0 0 10px; }
-#progress li { font-size: 12px; margin-bottom: 10px; } #progress li span { display: block; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#progress progress { width: 100%; height: 10px; display: block; }
-details { margin-top: 8px; border-top: 1px solid #2a2e36; padding-top: 6px; } summary { cursor: pointer; font-size: 12px; color: #aab2c0; }
-.scroll { max-height: 260px; overflow: auto; background: #0e1013; }
-#windows { border-collapse: collapse; font-size: 11px; width: 100%; } #windows th, #windows td { text-align: left; padding: 1px 6px; white-space: nowrap; } #windows th { position: sticky; top: 0; background: #1d2128; }
-#windows tr[data-visible="0"] td { color: #6b7380; }
-#log, #engine-log, #threads { font-size: 11px; max-height: 240px; overflow: auto; background: #0e1013; padding: 6px; margin: 4px 0 0; white-space: pre-wrap; }
-
+#loading-modal {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2147482100;
+  box-sizing: border-box;
+  width: min(460px, calc(100vw - 32px));
+  padding: 16px 20px;
+  background: #14161a;
+  border: 1px solid #3a4150;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
+  color: #d8dce2;
+  font-size: 13px;
+}
+#loading-modal h2 {
+  font-size: 14px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #e8ecf2;
+  margin: 0 0 10px;
+}
+#progress li {
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+#progress li span {
+  display: block;
+  margin-bottom: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#progress progress {
+  width: 100%;
+  height: 10px;
+  display: block;
+}
+details {
+  margin-top: 8px;
+  border-top: 1px solid #2a2e36;
+  padding-top: 6px;
+}
+summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #aab2c0;
+}
+.scroll {
+  max-height: 260px;
+  overflow: auto;
+  background: #0e1013;
+}
+#windows {
+  border-collapse: collapse;
+  font-size: 11px;
+  width: 100%;
+}
+#windows th,
+#windows td {
+  text-align: left;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+#windows th {
+  position: sticky;
+  top: 0;
+  background: #1d2128;
+}
+#windows tr[data-visible='0'] td {
+  color: #6b7380;
+}
+#log,
+#engine-log,
+#threads {
+  font-size: 11px;
+  max-height: 240px;
+  overflow: auto;
+  background: #0e1013;
+  padding: 6px;
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
 
 /* decision 0152: the Performance panel. Red = measured and short of the target; green = measured and met; grey = not measured */
-#perf-body { margin-top: 4px; } .perf-table { border-collapse: collapse; font-size: 11px; width: 100%; } .perf-table th, .perf-table td { text-align: left; padding: 2px 6px; vertical-align: top; } .perf-table th { background: #1d2128; }
-.perf-table tr[data-status="miss"] td:nth-child(2) { color: #ff8b8b; font-weight: 700; } .perf-table tr[data-status="met"] td:nth-child(2) { color: #8be28b; } .perf-table tr[data-status="na"] td:nth-child(2) { color: #8a93a2; } .perf-notice { font-size: 11px; line-height: 1.5; background: #1d2128; border-left: 3px solid #5b9bd5; padding: 4px 8px; margin: 4px 0; } .perf-notice p { margin: 3px 0; }
-
+#perf-body {
+  margin-top: 4px;
+}
+.perf-table {
+  border-collapse: collapse;
+  font-size: 11px;
+  width: 100%;
+}
+.perf-table th,
+.perf-table td {
+  text-align: left;
+  padding: 2px 6px;
+  vertical-align: top;
+}
+.perf-table th {
+  background: #1d2128;
+}
+.perf-table tr[data-status='miss'] td:nth-child(2) {
+  color: #ff8b8b;
+  font-weight: 700;
+}
+.perf-table tr[data-status='met'] td:nth-child(2) {
+  color: #8be28b;
+}
+.perf-table tr[data-status='na'] td:nth-child(2) {
+  color: #8a93a2;
+}
+.perf-notice {
+  font-size: 11px;
+  line-height: 1.5;
+  background: #1d2128;
+  border-left: 3px solid #5b9bd5;
+  padding: 4px 8px;
+  margin: 4px 0;
+}
+.perf-notice p {
+  margin: 3px 0;
+}
 
 /* Issue #1481 / #1519: the engine's file dialogs are the file manager window, built inside #filedlg (files/files.css); when none is open, #filedlg takes no room (display: contents) */
-#filedlg { display: contents; }
+#filedlg {
+  display: contents;
+}
 
 /* decision 0212 : the whole page is the viewport; the header is its natural height, the monitor panel is the 340 px column on the right, and EVERYTHING ELSE is the desktop (the guest's screen). The toolbar and the
    engine's status lines are moved into the panel by main.ts; errors and the exit note float over the top of the desktop. the header button closes the panel. */
-#display-box { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #aab2c0; }
-#display-box[hidden] { display: none; }
-#panel-toggle { background: #1d2128; color: #d8dce2; border: 1px solid #3a4150; font-size: 12px; padding: 2px 6px; cursor: pointer; }
-#display-box select:disabled { cursor: not-allowed; opacity: .7; }
+#display-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #aab2c0;
+}
+#display-box[hidden] {
+  display: none;
+}
+#panel-toggle {
+  background: #1d2128;
+  color: #d8dce2;
+  border: 1px solid #3a4150;
+  font-size: 12px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+#display-box select:disabled {
+  cursor: not-allowed;
+  opacity: 0.7;
+}
 /* Issue #1481: the page is the guest's screen and nothing else. The canvas fills the window; the header, the monitor panel and the file box are hidden (display: none; their text stays in the DOM).
    What shows: the note of a stopped engine (#error, #exit) and the restore button of the taskbar while the engine reports a minimized window. */
-[hidden] { display: none !important; }
-body.screen-fit { height: 100vh; overflow: hidden; display: block; background: #000; }
-body.screen-fit header { display: none; }
-body.screen-fit main { position: fixed; inset: 0; margin: 0; padding: 0; gap: 0; display: block; }
-body.screen-fit #stage { position: absolute; inset: 0; min-width: 0; min-height: 0; overflow: hidden; }
-body.screen-fit #desktop-box { position: absolute; inset: 0; margin: 0; overflow: hidden; }
-body.screen-fit #desktop, body.screen-fit #desktop:focus-visible { outline: none; background: transparent; }
-body.screen-fit aside { display: none; }
-body.screen-fit #error, body.screen-fit #exit { position: absolute; top: 0; left: 0; right: 0; z-index: 2147482000; margin: 0; }
-body.screen-fit #taskbar { position: absolute; left: 12px; bottom: 12px; z-index: 2147482000; }
-body.screen-fit #taskbar-restore { background: rgba(27, 34, 48, 0.94); color: #e8ecf2; border: 1px solid #5a8ad8; font-size: 13px; padding: 6px 12px; cursor: pointer; }
-body.screen-fit #taskbar-restore:focus-visible { outline: 2px solid #5a8ad8; outline-offset: 2px; }
-body.screen-fit #check { position: absolute; left: 8px; bottom: 8px; z-index: 2147482000; margin: 0; background: rgba(14, 16, 19, 0.85); padding: 2px 6px; }
+[hidden] {
+  display: none !important;
+}
+body.screen-fit {
+  height: 100vh;
+  overflow: hidden;
+  display: block;
+  background: #000;
+}
+body.screen-fit header {
+  display: none;
+}
+body.screen-fit main {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+  display: block;
+}
+body.screen-fit #stage {
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+body.screen-fit #desktop-box {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  overflow: hidden;
+}
+body.screen-fit #desktop,
+body.screen-fit #desktop:focus-visible {
+  outline: none;
+  background: transparent;
+}
+body.screen-fit aside {
+  display: none;
+}
+body.screen-fit #error,
+body.screen-fit #exit {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2147482000;
+  margin: 0;
+}
+body.screen-fit #taskbar {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 2147482000;
+}
+body.screen-fit #taskbar-restore {
+  background: rgba(27, 34, 48, 0.94);
+  color: #e8ecf2;
+  border: 1px solid #5a8ad8;
+  font-size: 13px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+body.screen-fit #taskbar-restore:focus-visible {
+  outline: 2px solid #5a8ad8;
+  outline-offset: 2px;
+}
+body.screen-fit #check {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 2147482000;
+  margin: 0;
+  background: rgba(14, 16, 19, 0.85);
+  padding: 2px 6px;
+}

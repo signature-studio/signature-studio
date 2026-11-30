@@ -28,18 +28,25 @@ export function utf16Bytes(s: string): Uint8Array {
 
 /** a record as lift/runtime/fle_reg.c writes it: u8 op | u32 key bytes | key | u32 name bytes | name | u32 type | u32 data bytes | data (data for op 2 and 5 only) */
 export function recordBytes(op: number, key: string, name: string, type: number, data: Uint8Array): Uint8Array {
-  const k = utf16Bytes(key), n = utf16Bytes(name);
+  const k = utf16Bytes(key),
+    n = utf16Bytes(name);
   const body = op === REG_OP.value || op === REG_OP.filePut ? data : new Uint8Array(0);
   const out = new Uint8Array(1 + 4 + k.length + 4 + n.length + 4 + 4 + body.length);
   const dv = new DataView(out.buffer);
   let at = 0;
   out[at++] = op;
-  dv.setUint32(at, k.length, true); at += 4;
-  out.set(k, at); at += k.length;
-  dv.setUint32(at, n.length, true); at += 4;
-  out.set(n, at); at += n.length;
-  dv.setUint32(at, type, true); at += 4;
-  dv.setUint32(at, body.length, true); at += 4;
+  dv.setUint32(at, k.length, true);
+  at += 4;
+  out.set(k, at);
+  at += k.length;
+  dv.setUint32(at, n.length, true);
+  at += 4;
+  out.set(n, at);
+  at += n.length;
+  dv.setUint32(at, type, true);
+  at += 4;
+  dv.setUint32(at, body.length, true);
+  at += 4;
   out.set(body, at);
   return out;
 }
@@ -64,6 +71,7 @@ export function recentListOf(saved: Uint8Array): string[] {
     if (r.op !== REG_OP.value || fold(r.key) !== fold(RECENT_KEY) || r.type !== RECENT_TYPE) continue;
     const i = Number(r.name);
     if (!Number.isInteger(i) || i < 1 || i > RECENT_MAX || String(i) !== r.name) continue;
+    // oxlint-disable-next-line eslint/no-control-regex -- strip trailing UTF-16 NUL padding
     list[i - 1] = utf16.decode(dataOf(r.bytes)).replace(/\u0000+$/, '');
   }
   return Array.from(list, (s) => s ?? '');

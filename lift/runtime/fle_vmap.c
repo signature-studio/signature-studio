@@ -23,14 +23,9 @@
 #include "fle_vmap.h"
 #include "fle_realmod.h"
 
-static long fle_vmap_owner_tid;
-
 static void fle_vmap_check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (fle_vmap_owner_tid == 0) fle_vmap_owner_tid = tid;
-    if (tid != fle_vmap_owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 static void fail(uint32_t err, uint64_t ret)
@@ -253,6 +248,27 @@ void fle_vmap_register_image(uint64_t base)
         }
     }
     vq_nimages++;
+}
+
+/* 1 when `va` lies inside an executable section of any registered PE image (main image or realmod).
+ * Used by Zero-Clift `fle_dispatch_miss` to route dynamically-discovered / unseeded cold functions to `fe-interp`. */
+int fle_vmap_is_exec_image(uint64_t va)
+{
+    unsigned i, j;
+
+    for (i = 0; i < vq_nimages; i++) {
+        const vq_image *im = &vq_images[i];
+        if (va < im->base || va - im->base >= im->size) continue;
+        uint64_t rva = va - im->base;
+        for (j = 0; j < im->nruns; j++) {
+            if (rva >= im->runs[j].va && rva - im->runs[j].va < im->runs[j].size) {
+                uint32_t p = im->runs[j].protect;
+                return p == P_EXECUTE || p == P_EXECUTE_READ || p == P_EXECUTE_READWRITE;
+            }
+        }
+        return 0;
+    }
+    return 0;
 }
 
 /* Issue #1391 (Memory Usage; read only): the bytes of the registered images, each SizeOfImage rounded up to the page size as it was read from the headers in memory (fle_vmap_register_image). */
