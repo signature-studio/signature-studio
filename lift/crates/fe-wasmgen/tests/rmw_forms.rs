@@ -248,7 +248,7 @@ fn xchg_register_forms_match_the_architecture() {
         let outp = dir.join("out.bin");
         let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).output().unwrap();
         if !o.status.success() {
-            failures.push(format!("{name}: node: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")));
+            failures.push(format!("{name}: node: {}", String::from_utf8_lossy(&o.stderr).chars().take(400).collect::<String>()));
             continue;
         }
         let got = std::fs::read(&outp).unwrap();
@@ -267,6 +267,160 @@ fn xchg_register_forms_match_the_architecture() {
         }
         if bad > 0 {
             failures.push(format!("{name}: {bad} of {} inputs differ; first: {first}", ins.len()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Single-threaded non-TLS hybrid modules (`hybrid_r: Some(_), tls_ctx: None`, used by external VST3 plugin workers)
+/// lower memory RMW (`lock xadd`, `lock cmpxchg`, `xchg [mem], r`) directly to Wasm; verify memory, register, and all
+/// 5 arithmetic flags (CF, ZF, SF, OF, PF) match the x86-64 architectural definition across all widths and high-byte AH.
+#[test]
+fn single_thread_hybrid_memory_rmw_matches_architecture() {
+    if !have("node") {
+        eprintln!("SKIPPED node: not installed");
+        return;
+    }
+    fn parity(v: u8) -> u8 {
+        if v.count_ones() % 2 == 0 { 1 } else { 0 }
+    }
+    fn mask(n: usize) -> u64 {
+        match n {
+            1 => 0xff,
+            2 => 0xffff,
+            4 => 0xffff_ffff,
+            _ => u64::MAX,
+        }
+    }
+    fn sign_bit(n: usize) -> u64 {
+        1u64 << (n * 8 - 1)
+    }
+    fn write_reg(old: u64, v: u64, n: usize, hi: bool) -> u64 {
+        if hi {
+            (old & !0xff00) | ((v & 0xff) << 8)
+        } else if n == 4 {
+            v & 0xffff_ffff
+        } else if n == 8 {
+            v
+        } else {
+            (old & !mask(n)) | (v & mask(n))
+        }
+    }
+    fn expected(op: Op, n: usize, mem0: u64, r8: u64, rax: u64) -> (u64, u64, [u8; 5]) {
+        let m = mask(n);
+        let sb = sign_bit(n);
+        let hi = matches!(op, Op::HCmpxchg | Op::HXchg | Op::HXadd);
+        let dst = mem0 & m;
+        let src = if hi { (rax >> 8) & 0xff } else { r8 & m };
+        match op {
+            Op::Xchg | Op::HXchg => {
+                let mem_out = (mem0 & !m) | src;
+                let reg_out = write_reg(if hi { rax } else { r8 }, dst, n, hi);
+                (mem_out, reg_out, [0; 5])
+            }
+            Op::XchgSib => {
+                // `xchg [rcx+0x20], rax` loads r8 into rax, swaps with mem0
+                (r8, mem0, [0; 5])
+            }
+            Op::Xadd | Op::HXadd => {
+                let sum = dst.wrapping_add(src) & m;
+                let cf = ((dst as u128 + src as u128) > (m as u128)) as u8;
+                let zf = (sum == 0) as u8;
+                let sf = ((sum & sb) != 0) as u8;
+                let of = (((!(dst ^ src)) & (dst ^ sum) & sb) != 0) as u8;
+                let pf = parity(sum as u8);
+                let mem_out = (mem0 & !m) | sum;
+                let reg_out = write_reg(if hi { rax } else { r8 }, dst, n, hi);
+                (mem_out, reg_out, [cf, zf, sf, of, pf])
+            }
+            Op::Cmpxchg | Op::HCmpxchg => {
+                let acc = rax & m;
+                let diff = acc.wrapping_sub(dst) & m;
+                let cf = (acc < dst) as u8;
+                let zf = (diff == 0) as u8;
+                let sf = ((diff & sb) != 0) as u8;
+                let of = (((acc ^ dst) & (acc ^ diff) & sb) != 0) as u8;
+                let pf = parity(diff as u8);
+                if acc == dst {
+                    ((mem0 & !m) | src, rax, [cf, zf, sf, of, pf])
+                } else {
+                    (mem0, write_reg(rax, dst, n, false), [cf, zf, sf, of, pf])
+                }
+            }
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("fe-wasmgen-st-rmw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ins = inputs(256);
+    let mut flat: Vec<u8> = Vec::new();
+    for t in &ins {
+        for x in [t[0], t[1], t[2]] {
+            flat.extend_from_slice(&x.to_le_bytes());
+        }
+        flat.extend_from_slice(&[0u8; 8]);
+    }
+    let inp = dir.join("in.bin");
+    std::fs::write(&inp, &flat).unwrap();
+    let js = dir.join("run.cjs");
+    std::fs::write(
+        &js,
+        "const fs=require('fs');\nconst mem=new WebAssembly.Memory({initial:16});\nconst m=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n\
+         const imp={c:{memory:mem}};\nfor(const x of WebAssembly.Module.imports(m)){if(x.kind==='function'){imp[x.module]=imp[x.module]||{};imp[x.module][x.name]=()=>{throw new Error('unexpected '+x.name);};}}\n\
+         const i=new WebAssembly.Instance(m,imp);\nconst inp=fs.readFileSync(process.argv[3]);\nconst n=inp.length/32;\nconst u8=new Uint8Array(mem.buffer);\nconst dv=new DataView(mem.buffer);\nconst out=Buffer.alloc(24*n);\n\
+         for(let k=0;k<n;k++){u8.set(inp.subarray(32*k,32*k+32),0x10000);u8.fill(0,0x20000,0x20020);dv.setBigUint64(0x1000+4*8,0x80000n,true);dv.setBigUint64(0x1000+1*8,0x10000n,true);dv.setBigUint64(0x1000+2*8,0x20000n,true);i.exports.f_401000();out.set(u8.subarray(0x20000,0x20018),24*k);}\n\
+         fs.writeFileSync(process.argv[4],out);\n",
+    )
+    .unwrap();
+    let cases = [
+        (Op::Xadd, 1, "xadd8"), (Op::Xadd, 2, "xadd16"), (Op::Xadd, 4, "xadd32"), (Op::Xadd, 8, "xadd64"),
+        (Op::Cmpxchg, 1, "cmpxchg8"), (Op::Cmpxchg, 2, "cmpxchg16"), (Op::Cmpxchg, 4, "cmpxchg32"), (Op::Cmpxchg, 8, "cmpxchg64"),
+        (Op::Xchg, 1, "xchg8"), (Op::Xchg, 2, "xchg16"), (Op::Xchg, 4, "xchg32"), (Op::Xchg, 8, "xchg64"),
+        (Op::XchgSib, 8, "xchg_sib"), (Op::HCmpxchg, 1, "hcmpxchg"), (Op::HXchg, 1, "hxchg"), (Op::HXadd, 1, "hxadd"),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (op, n, name) in cases {
+        let conf = Config {
+            hybrid_r: Some(0x1000),
+            hybrid_x: Some(0x1200),
+            c_imports: Some(std::collections::HashMap::new()),
+            mem_import: Some(("c".into(), "memory".into())),
+            ..Config::default()
+        };
+        let comp = match compile(&pe(&code_for(op, n)), &[0x401000], &[], &conf) {
+            Ok(x) => x,
+            Err(e) => {
+                failures.push(format!("{name}: compile: {e}"));
+                continue;
+            }
+        };
+        if !comp.fidx.contains_key(&0x401000) {
+            failures.push(format!("{name}: not lowered"));
+            continue;
+        }
+        let w = dir.join("t.wasm");
+        std::fs::write(&w, &comp.wasm).unwrap();
+        let outp = dir.join("out.bin");
+        let o = Command::new("node").arg(&js).arg(&w).arg(&inp).arg(&outp).output().unwrap();
+        if !o.status.success() {
+            failures.push(format!("{name}: node: {}", String::from_utf8_lossy(&o.stderr).chars().take(400).collect::<String>()));
+            continue;
+        }
+        let got = std::fs::read(&outp).unwrap();
+        let check_flags = !matches!(op, Op::Xchg | Op::HXchg | Op::XchgSib);
+        for (k, t) in ins.iter().enumerate() {
+            let (want_mem, want_reg, want_fl) = expected(op, n, t[0], t[1], t[2]);
+            let g = &got[24 * k..24 * k + 24];
+            let got_mem = u64::from_le_bytes(g[0..8].try_into().unwrap());
+            let got_reg = u64::from_le_bytes(g[8..16].try_into().unwrap());
+            let got_fl = [g[16], g[17], g[18], g[19], g[20]];
+            if got_mem != want_mem || got_reg != want_reg || (check_flags && got_fl != want_fl) {
+                failures.push(format!(
+                    "{name}[{k}] in=({:#x},{:#x},{:#x}): want ({:#x},{:#x},{:?}) got ({:#x},{:#x},{:?})",
+                    t[0], t[1], t[2], want_mem, want_reg, want_fl, got_mem, got_reg, got_fl
+                ));
+                break;
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

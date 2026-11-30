@@ -96,7 +96,7 @@ function tableRows(text) {
 
 const pe = fs.readFileSync(pePath);
 const imports = peImportNames(pe);
-const table = tableRows(fs.readFileSync(tablePath, 'utf8'));
+const table = tablePath && tablePath !== '-' && fs.existsSync(tablePath) ? tableRows(fs.readFileSync(tablePath, 'utf8')) : new Set();
 const vstRows = fs.readFileSync(importsVstPath, 'utf8').split('\n').map((l) => l.split('#')[0].trim()).filter(Boolean);
 const vstKeys = new Set(vstRows.map((l) => {
   const [dll, api] = l.split(/\s+/);

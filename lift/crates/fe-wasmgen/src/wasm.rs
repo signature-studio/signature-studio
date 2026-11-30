@@ -104,8 +104,12 @@ impl Code {
         self.b.push(0x23);
         uleb(&mut self.b, 0);
     }
-    /// Pushes the base operand for an access to the register page at address `a` and returns the memarg offset of the load/store that follows it: `global.get <__tls_base>` (or the local that keeps it) and `a - TLS_RB + TLS_OFF`.
+    /// Pushes the base operand for an access to the register page at address `a` and returns the memarg offset of the load/store that follows it: `global.get <__tls_base>` (or the local that keeps it) and `a - TLS_RB + TLS_OFF`, or `i32.const 0` + `a` when single-threaded (`TLS_ON == 0`).
     pub fn reg_base(&mut self, a: u32) -> u32 {
+        if TLS_ON.with(|c| c.get()) == 0 {
+            self.i32_const(0);
+            return a;
+        }
         let l = TLS_LOCAL.with(|c| c.get());
         if l == u32::MAX {
             self.tls_base_get();
