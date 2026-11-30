@@ -57,7 +57,7 @@
 - Variables: `OPENCODE_MODEL`(作業者のモデル)、`CLOUDFLARE_ACCOUNT_ID`、`GH_APP_INSTALLATION_ID`(App の installation)
 
 ## 置き場所
-- `app/` `lift/` `patches/` `ci/`: 製品
+- `app/` `lift/` `ci/`: 製品
 - `tools/`: 製品の検査ツールと、駆動ツール（`select-targets.mjs`: 起動する Issue を選ぶ。`task-accept.mjs`: 本文から受け入れコマンドを取り出す）。判定ではハーネス扱い
 - `guard/`: 判定ツール（`judge.sh` が全体の判定。`scan.sh`・`flags.sh`・`deploy-lint.sh` を使う）
 - `spec/`: テスト(`spec/guard.test.sh`・`spec/workflow.test.sh`)

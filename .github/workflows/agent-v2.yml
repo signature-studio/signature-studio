@@ -161,7 +161,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: lift/out-app/bundle
-          key: engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}
+          key: engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}
           restore-keys: engine-bundle-
       - name: Install pinned opencode CLI
         run: |

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tools/plugin-hooks/detect.mjs [OUT.tsv] | --check : 内蔵のプラグインの DLL から、Delphi の実行時が自分の関数に書く hook 点(3 つの RVA と先頭 5 バイト)を検出する(#1344)。
-// 規則は、Fruity Balance・Fruity Filter・Fruity Delay 2 の実物で見つけた形。コメントは lift/harness/hooks/fruity-delphi-effect-hook-points.txt、導入は patches/mt3w/0313/impl/0313-g9a-balance-module.diff。
+// 規則は、Fruity Balance・Fruity Filter・Fruity Delay 2 の実物で見つけた形。コメントは lift/harness/hooks/fruity-delphi-effect-hook-points.txt（決定 0313 で導入）。
 // 組: lea r8,[rip+d](4C 8D 05 d32)は対象の VA、lea r9,[rip+d](4C 8D 0D d32)は置き換えの VA を置く。lea r9 は lea r8 の終わりから 16 バイト以内。
 //     lea r9 の次に来る最初の call rel32(E8 d32)がコンストラクタを呼ぶ。call は lea r8 の先頭から 48 バイト以内。間の命令は問わない(Balance は mov byte [rsp+0x20],0 が入る)。
 //     VA は PE ヘッダの ImageBase と RVA から作り、対象の RVA は VA から ImageBase を引いて出す。0x400000 は決め打ちしない。

@@ -3,10 +3,10 @@ name: engine-build
 on:
   push:
     branches: [main]
-    paths: [lift/**, patches/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
+    paths: [lift/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
   pull_request:
     branches: [main]
-    paths: [lift/**, patches/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
+    paths: [lift/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
 
 env:
   NODE_OPTIONS: "--max-old-space-size=12288"
@@ -35,7 +35,7 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Compute content-addressed cache keys
         id: keys
-        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}" >> "$GITHUB_OUTPUT"
+        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}" >> "$GITHUB_OUTPUT"
       - name: Cache Rust fe-build binary & crates
         id: rust-cache
         uses: runs-on/cache@v5.0.7

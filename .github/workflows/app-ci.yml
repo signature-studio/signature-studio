@@ -46,7 +46,7 @@ jobs:
         id: scope
         run: |
           BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
-          if [ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ patches/ ci/)" ]; then
+          if [ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)" ]; then
             echo "engine_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "engine_changed=false" >> "$GITHUB_OUTPUT"
@@ -106,7 +106,7 @@ jobs:
       - uses: $/.github/actions/run-e2e
         with:
           e2e-args: ${{ matrix.args }}
-          bundle-key: engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}
+          bundle-key: engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}
           bundle-restore-keys: |
             engine-bundle-
             bundle-
