@@ -9,7 +9,7 @@ import {
   hostPackFromSource,
   installHostFiles,
   MemorySource,
-  SUPPORTED_EMSCRIPTEN,
+  SUPPORTED_HOST_FILES_ABI,
   unsupportedImports,
   type ByteSource,
 } from '../../src/engine/hostfiles.ts';
@@ -336,9 +336,8 @@ const newFormat = (): Manifest => ({
     args: ['/data/FLEngine_x64.dll'],
     env: { FLE_VFS_SEED_ROOT: '/data/seed' },
     options: {
-      glue: { url: '/g.js', size: 1, sha256: sha, compression: 'identity' },
       root: '/data',
-      hostFilesAbi: 'emscripten-6.0.12',
+      hostFilesAbi: 'crucible-wasm-v1',
     },
   },
   seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'flseedp1' },
@@ -419,8 +418,8 @@ describe('the system-call layer of the engine wasm', () => {
       unsupportedImports(moduleImporting(['__syscall_openat', '__syscall_mkdirat', 'fd_fdstat_get', 'path_open'])),
     ).toEqual(['__syscall_mkdirat', 'fd_fdstat_get', 'path_open']);
   });
-  it('names the Emscripten versions it is written for', () => {
-    expect(SUPPORTED_EMSCRIPTEN).toContain('6.0.12');
+  it('accepts only the zero-Emscripten crucible hostFilesAbi', () => {
+    expect(SUPPORTED_HOST_FILES_ABI).toEqual(['crucible-wasm-v1']);
   });
 });
 
@@ -504,7 +503,7 @@ describe('FruityEngine refuses a bundle whose file calls it cannot answer', () =
     (m.engine.options as { hostFilesAbi: string }).hostFilesAbi = 'emscripten-7.1.0';
     await expect(
       FruityEngine.create(m, await assetsFor(await WebAssembly.compile(MIN_ENGINE)), host()),
-    ).rejects.toThrow(/linked by emscripten-7\.1\.0.*crucible-wasm-v1.*emscripten-6\.0\.12/);
+    ).rejects.toThrow(/linked by emscripten-7\.1\.0.*crucible-wasm-v1/);
   });
   it('a wasm that imports a system call the file layer does not know: stopped by the name of the import', async () => {
     const enc = (t: string) => [t.length, ...new TextEncoder().encode(t)];

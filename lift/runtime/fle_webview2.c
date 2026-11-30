@@ -316,11 +316,6 @@ typedef struct wv2_obj {
     int loaded;                /* view: the page reported this controller's pending navigation loaded */
 } wv2_obj;
 
-/* Legacy single-face snapshot kept in sync with the most recently updated live controller for fle_webview2_front(void). */
-static uint64_t face_hwnd;
-static int32_t face_bounds[4];
-static int face_set;
-
 /* Live controller registry: isolates concurrent WebView2 controllers (e.g. Browser Sounds/Presets + Buy FL Studio). */
 static wv2_obj *wv_ctrls[WV_CTRL_MAX];
 static uint32_t wv_next_id;
@@ -381,27 +376,6 @@ static void ctrl_unregister(wv2_obj *c)
 
     for (i = 0; i < WV_CTRL_MAX; i++) {
         if (wv_ctrls[i] == c) wv_ctrls[i] = NULL;
-    }
-}
-
-static void ctrl_sync_legacy_face(void)
-{
-    unsigned i;
-    wv2_obj *best = NULL;
-
-    for (i = 0; i < WV_CTRL_MAX; i++) {
-        wv2_obj *c = wv_ctrls[i];
-        if (c != NULL && !c->closed && c->bounds_set) {
-            if (best == NULL || c->id > best->id) best = c;
-        }
-    }
-    if (best != NULL) {
-        face_hwnd = best->hwnd;
-        for (i = 0; i < 4; i++) face_bounds[i] = best->bounds[i];
-        face_set = 1;
-    } else {
-        face_hwnd = 0;
-        face_set = 0;
     }
 }
 
@@ -600,26 +574,11 @@ static void fire_navigation(wv2_obj *v, uint64_t uri)
     }
 }
 
-/* Issue #1362 / Multi-WebView2 isolation: mark a controller's pending navigation as loaded (id=0 marks all pending views for backwards compatibility). */
-void fle_wv2_page_loaded(void)
-{
-    unsigned i;
-
-    for (i = 0; i < WV_CTRL_MAX; i++) {
-        wv2_obj *c = wv_ctrls[i];
-        if (c != NULL && !c->closed && c->view != NULL && c->view->nav_pending) c->view->loaded = 1;
-    }
-}
-
+/* Issue #1362 / Multi-WebView2 isolation: mark controller `id`'s pending navigation as loaded. */
 void fle_wv2_page_loaded_id(uint32_t id)
 {
-    wv2_obj *c;
+    wv2_obj *c = ctrl_find(id);
 
-    if (id == 0) {
-        fle_wv2_page_loaded();
-        return;
-    }
-    c = ctrl_find(id);
     if (c != NULL && c->view != NULL && c->view->nav_pending) c->view->loaded = 1;
 }
 
@@ -753,9 +712,6 @@ static void call_slot(unsigned iface, unsigned k)
         for (i = 0; i < 4; i++) o->bounds[i] = (int32_t)(uint32_t)fle_ld(a2 + 4u * i, 4);
         o->bounds_set = 1;
         if (!o->closed) {
-            face_hwnd = o->hwnd;
-            for (i = 0; i < 4; i++) face_bounds[i] = o->bounds[i];
-            face_set = 1;
             emit_bounds(o);
             /* Issue #1483: the controller draws nothing, so the area it covers takes the desk's colour until the page's face covers it */
             if (fle_win_fill_unpainted) {
@@ -788,7 +744,6 @@ static void call_slot(unsigned iface, unsigned k)
                 o->view->loaded = 0;
             }
             ctrl_unregister(o);
-            ctrl_sync_legacy_face();
             wemit(o->id, s->name, in, "");
         }
         break;
@@ -1015,28 +970,13 @@ void fle_imp_CompareBrowserVersions(void)
     R[0] = WV_S_OK;
 }
 
-/* Issue #1376: the windows painted over the face (its window, and the bounds its controller was given last), for the page (app/src/ui/webview2-surface.ts clips the face by them):
- * word 0 = the number of windows, then per window l, t, r, b on the guest's screen (the same space as the bounds' origin). The page asks when the picture or the face has changed. */
-#define WV_FRONT_MAX 64u
-static int32_t front_words[1 + 4 * WV_FRONT_MAX];
-
-__attribute__((used)) const int32_t *fle_webview2_front(void)
-{
-    int32_t ox = 0, oy = 0;
-    unsigned n;
-
-    front_words[0] = 0;
-    if (!face_set || !fle_win_front_rects || !fle_win_client_origin) return front_words;
-    if (!fle_win_client_origin(face_hwnd, &ox, &oy)) return front_words;
-    n = fle_win_front_rects(face_hwnd, ox + face_bounds[0], oy + face_bounds[1], ox + face_bounds[2], oy + face_bounds[3], front_words + 1, WV_FRONT_MAX);
-    front_words[0] = (int32_t)n;
-    return front_words;
-}
-
-/* Per-controller front occlusion query (Multi-WebView2 isolation):
+/* Issue #1376 / Multi-WebView2 isolation: per-controller front occlusion query:
  * word 0 = -1 when controller `id` is closed or its parent HWND was destroyed (signals host to destroy its iframe immediately);
  * otherwise word 0 = number of windows painted over this controller's screen rect, followed by l, t, r, b quads.
  * Also detects parent window movement and emits updated put_Bounds so dragged windows never leave their iframe behind. */
+#define WV_FRONT_MAX 64u
+static int32_t front_words[1 + 4 * WV_FRONT_MAX];
+
 __attribute__((used)) const int32_t *fle_webview2_front_of(uint32_t id)
 {
     int32_t ox = 0, oy = 0;
@@ -1059,7 +999,6 @@ __attribute__((used)) const int32_t *fle_webview2_front_of(uint32_t id)
                 c->view->loaded = 0;
             }
             ctrl_unregister(c);
-            ctrl_sync_legacy_face();
             front_words[0] = -1;
         }
         return front_words;

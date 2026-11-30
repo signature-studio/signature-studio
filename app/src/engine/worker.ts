@@ -141,10 +141,13 @@ async function handle(m: ToWorker): Promise<void> {
 }
 
 // Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` loaded its document; wake the engine so fle_wv2_pump fires navigation events for that view
-function onWebView2Loaded(id?: number): void {
+function onWebView2Loaded(id: number): void {
   if (!fruity) return;
   if (!fruity.wv2Loaded(id)) {
-    log('warn', 'this engine build has no WebView2 page export (fle_g3_wv2_loaded): the navigation is not completed');
+    log(
+      'warn',
+      'this engine build has no WebView2 page export (fle_g3_wv2_loaded_id): the navigation is not completed',
+    );
     return;
   }
   driver?.wake();
@@ -897,36 +900,24 @@ function syncFront(): void {
   const api = compositor(),
     mem = fruity?.memory;
   frontDirty = false;
-  if (!api || !mem) return;
-  if (api.frontOf) {
-    for (const id of activeWebView2Ids) {
-      const p = api.frontOf(id) >>> 0;
-      const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
-      const rawCount = words[0] ?? 0;
-      if (rawCount < 0) {
-        activeWebView2Ids.delete(id);
-        frontSentById.delete(id);
-        post({ t: 'webview2', id, op: 'close' });
-        continue;
-      }
-      const n = Math.min(rawCount, FRONT_MAX);
-      const rects = Array.from(words.subarray(1, 1 + 4 * n));
-      const key = rects.join(',');
-      if (key === frontSentById.get(id)) continue;
-      frontSentById.set(id, key);
-      post({ t: 'webview2', id, op: 'front', rects });
+  if (!api?.frontOf || !mem) return;
+  for (const id of activeWebView2Ids) {
+    const p = api.frontOf(id) >>> 0;
+    const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
+    const rawCount = words[0] ?? 0;
+    if (rawCount < 0) {
+      activeWebView2Ids.delete(id);
+      frontSentById.delete(id);
+      post({ t: 'webview2', id, op: 'close' });
+      continue;
     }
-    return;
+    const n = Math.min(rawCount, FRONT_MAX);
+    const rects = Array.from(words.subarray(1, 1 + 4 * n));
+    const key = rects.join(',');
+    if (key === frontSentById.get(id)) continue;
+    frontSentById.set(id, key);
+    post({ t: 'webview2', id, op: 'front', rects });
   }
-  if (!api.front) return;
-  const p = api.front() >>> 0;
-  const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
-  const n = Math.min(words[0] ?? 0, FRONT_MAX);
-  const rects = Array.from(words.subarray(1, 1 + 4 * n));
-  const key = rects.join(',');
-  if (key === frontSentById.get(0)) return;
-  frontSentById.set(0, key);
-  post({ t: 'webview2', id: 0, op: 'front', rects });
 }
 
 /** one compose (the picture brought up to date) and the hand-over to the render Worker: when the picture changed, it is told, with the inputs this change answers (`seqs`, and the inline ones); `reply`: the render Worker asked, so it is answered even when nothing changed. True when the picture changed */

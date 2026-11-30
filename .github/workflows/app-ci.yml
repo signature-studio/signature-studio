@@ -115,9 +115,7 @@ jobs:
         with:
           e2e-args: ${{ matrix.args }}
           bundle-key: engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}
-          bundle-restore-keys: |
-            engine-bundle-
-            bundle-
+          bundle-restore-keys: engine-bundle-
           bundle-paths: lift/out-app/bundle
           app-dist-artifact: app-dist-${{ github.sha }}
           artifact-name: app-e2e-${{ matrix.name }}-${{ github.sha }}

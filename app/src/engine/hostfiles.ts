@@ -75,13 +75,8 @@ const S_IFDIR = 0o040000,
 const FIRST_FD = 3,
   MAX_FDS = 1024;
 
-/** the Emscripten versions whose system-call ABI (struct stat layout, errno numbers, import names) this file implements */
-export const SUPPORTED_EMSCRIPTEN: readonly string[] = ['6.0.12'];
-/** all hostFilesAbi identifiers accepted by the zero-Emscripten runtime and legacy bundles */
-export const SUPPORTED_HOST_FILES_ABI: readonly string[] = [
-  'crucible-wasm-v1',
-  ...SUPPORTED_EMSCRIPTEN.map((v) => `emscripten-${v}`),
-];
+/** hostFilesAbi identifiers accepted by the zero-Emscripten Crucible runtime */
+export const SUPPORTED_HOST_FILES_ABI: readonly string[] = ['crucible-wasm-v1'];
 export function isSupportedHostFilesAbi(abi: string): boolean {
   return SUPPORTED_HOST_FILES_ABI.includes(abi);
 }

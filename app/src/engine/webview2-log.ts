@@ -1,13 +1,12 @@
 // Issue #1362 / Multi-WebView2 isolation: parses the engine's WebView2 stderr emissions (`lift/runtime/fle_webview2.c`) into per-controller protocol messages (`protocol.ts`).
-// Line shape: `webview2: <method> (<interface>) [id=<n>] <arguments>`. Missing `id=` defaults to 0 for legacy single-controller builds.
+// Line shape: `webview2: <method> (<interface>) id=<n> <arguments>`.
 // A text argument is UTF-16 written with the backslash doubled and each unit outside 0x20..0x7E (and the quote) as \uXXXX;
 // a text of more than WHOLE_UNITS units is cut, and its `units=` is then more than WHOLE_UNITS (such a text is not used).
 import type { FromWorker } from './protocol.ts';
 
 export type WebView2Message = Extract<FromWorker, { t: 'webview2' }>;
 
-const LINE = /^(?:\[err\] )?webview2: (\S+) \(([^)]*)\)(?: (.*))?$/;
-const ID_PREFIX = /^id=(\d+)(?: (.*))?$/;
+const LINE = /^(?:\[err\] )?webview2: (\S+) \(([^)]*)\) id=(\d+)(?: (.*))?$/;
 const BOUNDS = /^bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+)(?: origin=(?:(-?\d+),(-?\d+)|none))?$/;
 const VISIBLE = /^isVisible=([01])$/;
 const TEXT = /^(uri|message|script)="(.*)" units=(\d+)(?: handler=\S+)?$/;
@@ -36,13 +35,8 @@ export function webView2Message(line: string): WebView2Message | null {
   const m = LINE.exec(line);
   if (!m) return null;
   const method = m[1] as string;
-  let args = m[3] ?? '';
-  let id = 0;
-  const idm = ID_PREFIX.exec(args);
-  if (idm) {
-    id = +(idm[1] as string);
-    args = idm[2] ?? '';
-  }
+  const id = +(m[3] as string);
+  const args = m[4] ?? '';
   if (method === 'Close') {
     return { t: 'webview2', id, op: 'close' };
   }

@@ -4,18 +4,19 @@
 // 1. No picture corruption outside Settings window (outDown == 0, outUp == 0).
 // 2. Under 2% black/unpainted pixels inside Settings at bottom of scroll (blank < 0.02).
 // 3. Interior scroll actually moved pixels (scrolledShare > 0.01 between top and down).
-// 4. INTERIOR ROUND-TRIP INTEGRITY: scrolling 6 notches down then 8 notches (NOTCHES + 2, to hit the y=0 top clamp)
+// 4. INTERIOR ROUND-TRIP INTEGRITY: scrolling 6 notches down then 10 notches (NOTCHES + 4, to guarantee hitting the y=0 top clamp under DPR2 smooth scroll)
 //    back up must restore the top view inside the Settings content rect (roundTripDiffShare <= 0.02), catching scroll ghosting.
 import { blankShare, changedIn, changedOutside, picture, settingsPage, sleep, startDefault, result, topbarMeasuredRect } from './common.mjs';
 
 const SCENARIO = {
   name: 'settings-general-scroll',
   report: 'R13',
-  expect: 'Settings > General scrolled down (6 notches) and up (8 notches to y=0 clamp): no outside leak, <2% black, visible scroll delta, AND <=2% interior round-trip diff (catches scroll ghosting)',
+  expect: 'Settings > General scrolled down (6 notches) and up (10 notches to y=0 clamp): no outside leak, <2% black, visible scroll delta, AND <=2% interior round-trip diff (catches scroll ghosting)',
   expectFail: null,
 };
 const NOTCHES = 6;
-const UP_NOTCHES = NOTCHES + 2;
+const UP_NOTCHES = NOTCHES + 4;
+const SETTLE_MS = 1300;
 const MAX_ROUNDTRIP_DIFF_SHARE = 0.02;
 const MIN_SCROLL_DELTA_SHARE = 0.01;
 
@@ -62,7 +63,7 @@ export default {
 
     await guest.wheel(activeWheel.x, activeWheel.y, NOTCHES, 120);
     await guest.move(parkPt);
-    await sleep(900);
+    await sleep(SETTLE_MS);
     let down = await picture(guest);
     let scrolled = changedIn(top, down, innerRect);
     let scrolledShare = scrolled.total > 0 ? scrolled.n / scrolled.total : 0;
@@ -71,7 +72,7 @@ export default {
       activeWheel = wheelCandidates[1];
       await guest.wheel(activeWheel.x, activeWheel.y, NOTCHES, 120);
       await guest.move(parkPt);
-      await sleep(900);
+      await sleep(SETTLE_MS);
       down = await picture(guest);
       scrolled = changedIn(top, down, innerRect);
       scrolledShare = scrolled.total > 0 ? scrolled.n / scrolled.total : 0;
@@ -79,7 +80,7 @@ export default {
 
     await guest.wheel(activeWheel.x, activeWheel.y, UP_NOTCHES, -120);
     await guest.move(parkPt);
-    await sleep(900);
+    await sleep(SETTLE_MS);
     const up = await picture(guest);
     const measured = topbarMeasuredRect(top.windows);
     const excludedRects = measured ? [measured] : [];

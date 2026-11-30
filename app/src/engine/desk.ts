@@ -69,8 +69,7 @@ export interface DeskApi {
   scene?(): number;
   sceneMode?(on: number): void;
   sceneDirty?(): number;
-  /** Issue #1376: fle_webview2_front(), legacy single-face front rects; fle_webview2_front_of(id), per-controller front rects (-1 word 0 when closed/destroyed) */
-  front?(): number;
+  /** Multi-WebView2 isolation: fle_webview2_front_of(id), per-controller front rects (-1 word 0 when closed/destroyed) */
   frontOf?(id: number): number;
 }
 

@@ -170,7 +170,7 @@ export class EngineClient {
     const ready = new Promise<void>((res) => {
       this.readyResolve = res;
     });
-    const transfer: Transferable[] = [assets.seed, assets.glue, assets.dll]
+    const transfer: Transferable[] = [assets.seed, assets.dll]
       .filter((b): b is Uint8Array => b != null)
       .map((b) => b.buffer as ArrayBuffer);
     const off = this.events.deskCanvas().transferControlToOffscreen();
@@ -211,8 +211,8 @@ export class EngineClient {
   }
   /** decision 0193: the person's answer to the engine's file dialog `id` (the File objects go to the Worker, which reads them into the engine's memory) */
   /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of the navigation */
-  webview2Loaded(id?: number): void {
-    this.worker?.postMessage({ cmd: 'webview2-loaded', ...(id !== undefined ? { id } : {}) } satisfies ToWorker);
+  webview2Loaded(id: number): void {
+    this.worker?.postMessage({ cmd: 'webview2-loaded', id } satisfies ToWorker);
   }
   /** Issue #1362: a message the face's document posted (window.chrome.webview.postMessage) */
   webview2Message(json: string): void {

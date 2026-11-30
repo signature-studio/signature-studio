@@ -60,10 +60,12 @@ class FakeNode {
 }
 
 describe('the WebView2 model lines the page needs (Issue #1362 & Multi-WebView2 isolation)', () => {
-  it('reads the controller bounds with the window origin (with and without id=)', () => {
-    expect(webView2Message('webview2: put_Bounds (ICoreWebView2Controller) bounds=0,0,365,299 origin=-5,139')).toEqual({
+  it('reads the controller bounds with the window origin and requires explicit id=', () => {
+    expect(
+      webView2Message('webview2: put_Bounds (ICoreWebView2Controller) id=1 bounds=0,0,365,299 origin=-5,139'),
+    ).toEqual({
       t: 'webview2',
-      id: 0,
+      id: 1,
       op: 'bounds',
       left: 0,
       top: 0,
@@ -72,6 +74,9 @@ describe('the WebView2 model lines the page needs (Issue #1362 & Multi-WebView2 
       originX: -5,
       originY: 139,
     });
+    expect(
+      webView2Message('webview2: put_Bounds (ICoreWebView2Controller) bounds=0,0,365,299 origin=-5,139'),
+    ).toBeNull();
     expect(
       webView2Message('webview2: put_Bounds (ICoreWebView2Controller) id=2 bounds=0,0,364,905 origin=none'),
     ).toEqual({

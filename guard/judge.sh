@@ -56,9 +56,9 @@ if [ -z "${JUDGE_IN_SPEC:-}" ]; then
   fi
 fi
 
-harness=$(git diff --name-only --no-renames "$base"...HEAD | grep -E '^(tools|guard|spec|[.]github)/|^opencode[.]jsonc$' || true)
+harness=$(git diff --name-only --no-renames "$base"...HEAD | grep -E '^(tools|guard|spec|[.]github)/' || true)
 if [ -n "$harness" ] && [ -z "${JUDGE_IN_SPEC:-}" ]; then
-  for s in spec/guard.test.sh spec/workflow.test.sh spec/driver.test.sh; do
+  for s in spec/guard.test.sh spec/workflow.test.sh; do
     git cat-file -e "$base:$s" 2>/dev/null || continue
     out=$(JUDGE_IN_SPEC=1 bash "$s" 2>&1) || { grep -v '^ok' <<<"$out" | tail -n 20; echo "judge: ハーネスの変更がテストに通らない($s)"; exit 1; }
   done

@@ -82,7 +82,7 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/host
-          key: host-${{ hashFiles('ci/**', 'app/scripts/**/*.mjs', 'lift/crates/fe-build/src/main.rs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/**') }}
+          key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-fl.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
       - name: Extract FL host tree (on cache miss)
         if: steps.host-cache.outputs.cache-hit != 'true'
         env:
@@ -186,8 +186,8 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/.br-cache
-          key: br-cache-${{ hashFiles('lift/**', 'ci/**') }}
-          restore-keys: br-cache-
+          key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
+          restore-keys: br-cache-v1-
       - name: Build engine
         run: lift/target/release/fe-build engine
       - name: Build bundle
@@ -219,26 +219,17 @@ jobs:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: ${{ runner.temp }}/wasm-func-names.tsv.gz
-      - name: Upload built app/dist for PR preview
+      - name: Upload built app/dist for E2E, PR preview & deploy
         uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ github.sha }}
-          retention-days: 1
+          retention-days: 7
           path: app/dist
-      - name: Publish content-addressed engine bundle cache (reused by app-ci)
+      - name: Publish content-addressed engine bundle cache (reused by E2E, deploy, app-ci & agent-v2)
         uses: runs-on/cache/save@v5.0.7
         with:
-          path: |
-            app/dist
-            lift/out-app/bundle
+          path: lift/out-app/bundle
           key: ${{ steps.keys.outputs.engine_key }}
-      - name: Save SHA-keyed bundle cache for E2E & deploy
-        uses: runs-on/cache/save@v5.0.7
-        with:
-          path: |
-            app/dist
-            lift/out-app/bundle
-          key: bundle-${{ github.sha }}
 
   e2e-tier1:
     name: Tier-1 E2E (${{ matrix.name }})
@@ -265,7 +256,8 @@ jobs:
       - uses: $/.github/actions/run-e2e
         with:
           e2e-args: ${{ matrix.args }}
-          bundle-key: bundle-${{ github.sha }}
+          bundle-key: ${{ needs.build-engine.outputs.engine_key }}
+          app-dist-artifact: app-dist-engine-${{ github.sha }}
           artifact-name: e2e-tier1-${{ matrix.name }}-${{ github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
@@ -306,6 +298,8 @@ jobs:
       - uses: $/.github/actions/deploy-worker
         with:
           sync-r2: "true"
+          bundle-key: ${{ needs.build-engine.outputs.engine_key }}
+          app-dist-artifact: app-dist-engine-${{ github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

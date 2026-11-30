@@ -312,3 +312,26 @@ test('doc-lint: validates .textlintrc.json, textlint-crucible-dict.json, and Mar
   ]);
   assert.deepEqual(filtered, ['docs/HARNESS_V2.md', 'README.md']);
 });
+
+test('diff-review: blocks retired Emscripten/ramfs compat and warns on pointless backwards-compat shims (L-103)', () => {
+  const blocked = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/engine/hostfiles.ts'),
+    patchText: '+++ b/app/src/engine/hostfiles.ts\n+export const SUPPORTED_EMSCRIPTEN = ["6.0.12"];\n',
+  });
+  assert.equal(blocked.pass, false);
+  assert.ok(blocked.violations.some((v) => v.rule === 'no-pointless-compat-shim'));
+
+  const ramfsBlocked = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/files/opfs.ts'),
+    patchText: '+++ b/app/src/files/opfs.ts\n+return new MemoryDirectoryHandle();\n',
+  });
+  assert.equal(ramfsBlocked.pass, false);
+  assert.ok(ramfsBlocked.violations.some((v) => v.rule === 'no-pointless-compat-shim'));
+
+  const warned = reviewDiff({
+    entries: parseStatusLines('M\tlift/runtime/fle_webview2.c'),
+    patchText: '+++ b/lift/runtime/fle_webview2.c\n+/* kept for backwards compatibility with older builds */\n',
+  });
+  assert.equal(warned.pass, true);
+  assert.ok(warned.warnings.some((w) => w.rule === 'no-pointless-compat-shim'));
+});

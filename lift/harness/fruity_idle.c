@@ -99,7 +99,6 @@ int fle_thread_idle_hook(uint64_t now, uint64_t next, uint64_t *advance_to) {
 }
 
 /* Issue #1362 / Multi-WebView2 isolation: the page has loaded the document of the WebView2 navigation (called while the engine waits; the events are fired at its next idle) */
-EMSCRIPTEN_KEEPALIVE void fle_g3_wv2_loaded(void) { fle_wv2_page_loaded(); }
 EMSCRIPTEN_KEEPALIVE void fle_g3_wv2_loaded_id(unsigned id) { fle_wv2_page_loaded_id((uint32_t)id); }
 EMSCRIPTEN_KEEPALIVE int fle_g3_mouse(int kind, int x, int y, int data) { return fle_input_host_mouse(kind, x, y, data); }
 EMSCRIPTEN_KEEPALIVE int fle_g3_key(int kind, unsigned vk, unsigned scan, int ext) { return fle_input_host_key(kind, vk, scan, ext); }

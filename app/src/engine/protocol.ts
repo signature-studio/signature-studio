@@ -40,7 +40,6 @@ export interface GuestTextNear {
 export interface BundleAssets {
   module: WebAssembly.Module;
   seed: Uint8Array;
-  glue?: Uint8Array;
   dll: Uint8Array;
   lazy?: LazyFileShared[];
 }
@@ -71,7 +70,7 @@ export type ToWorker =
   /** Issue #1402: the rate the page measured for requestAnimationFrame (24..1000); the engine is paced at it from its next idle (IdleDriver.setHz) */
   | { cmd: 'hz'; hz: number }
   /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of the navigation that the engine asked for */
-  | { cmd: 'webview2-loaded'; id?: number }
+  | { cmd: 'webview2-loaded'; id: number }
   /** Issue #1362: a message the page posted to the engine's WebView2 (window.chrome.webview.postMessage in the face's document) */
   | { cmd: 'webview2-message'; json: string }
   /** #1389: the page's answer to a clipboard-read request (the operating system's text, or null when the page could not read it) */
@@ -188,7 +187,7 @@ export type FromWorker =
   /** decision 0223: the desktop presenter's counters and the instants (performance.timeOrigin + performance.now() of the Worker) of the presents since the last report, at most every 100 ms; `windows` is the compositor's text (?debug=1 only) */
   /** decision 0272: the first minimized window that has a taskbar button, as the engine says it (fle_g3_taskbar_iconic; 0: none); sent when it changed, never by a build without the export */
   | { t: 'taskbar'; lid: number }
-  /** Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages keyed by unique controller `id` (0 for legacy single-controller builds) */
+  /** Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages keyed by unique 1-based controller `id` */
   | {
       t: 'webview2';
       id: number;

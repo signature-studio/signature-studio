@@ -5,6 +5,7 @@
 //! usage: fe-build engine | extract | external | tables | bundle | upload | endpoint
 //! The plans (the stages and steps in run order) are functions that the tests compare with tests/plan/*.txt.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -22,6 +23,7 @@ const HARNESS_DIR: &str = "lift/harness";
 const OFFLINE_PAGE_SRC: &str = "lift/out-app/host-extra/resources/System/Internet/error-offline.html";
 const OFFLINE_PAGE_PATH: &str = "resources/System/Internet/error-offline.html";
 const R2_BUCKET: &str = "s3://fl-web-assets/";
+const R2_BUCKET_NAME: &str = "fl-web-assets";
 const ARTIFACT_BUCKET: &str = "s3://fl-web-artifacts/";
 /// The external plugins' wasm (the lazy files of pack.args whose source is here) is built from the installers (external_present).
 const PLUGINS_DIR: &str = "lift/out-app/plugins/";
@@ -71,6 +73,8 @@ enum Step {
     Copy(String, String),
     /// the plugin tables under lift/out-app/plugins (with the bases when true)
     Generate(bool),
+    /// removes stale objects from s3://fl-web-assets/ not referenced by the newly uploaded manifest.json (L-103)
+    PruneR2Assets,
 }
 
 struct Stage {
@@ -94,6 +98,9 @@ impl Step {
             Step::CopyDlls => format!("copy {OUT_APP_DIR}/gen/dll/*.dll and {OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll to {OUT_APP_DIR}/dll/"),
             Step::Copy(from, to) => format!("copy {from} to {to}"),
             Step::Generate(with_bases) => format!("plugins: tables under {} from lift/plugins/*/plugin.tsv (bases: {with_bases})", plugins::OUT_DIR),
+            Step::PruneR2Assets => format!(
+                "prune stale {R2_BUCKET} objects not referenced by {OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json"
+            ),
         }
     }
 }
@@ -591,6 +598,7 @@ fn run(step: &Step) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| format!("copy {from} to {to}: {e}"))
         }
+        Step::PruneR2Assets => prune_stale_r2_assets(),
     }
 }
 
@@ -949,11 +957,241 @@ fn upload_manifest_step() -> Step {
     ])
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `%XX` URL percent-encoding into UTF-8 (matching `decodeURIComponent` in `app/worker/index.ts`,
+/// e.g. `%23` -> `#` and `%20` -> space for audio assets).
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+                return Err(format!("truncated percent-escape in {input:?}"));
+            };
+            let (Some(hi), Some(lo)) = (hex_val(h), hex_val(l)) else {
+                return Err(format!("invalid percent-escape in {input:?}"));
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("invalid UTF-8 after percent-decoding {input:?}: {e}"))
+}
+
+/// Parses one JSON string literal starting after the opening `"` and returns `(decoded, next_byte_index)`.
+fn parse_json_string(bytes: &[u8], mut i: usize) -> Result<(String, usize), String> {
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Ok((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let Some(&esc) = bytes.get(i) else {
+                    return Err("unterminated escape in JSON string".into());
+                };
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let Some(hex) = bytes.get(i + 1..i + 5) else {
+                            return Err("truncated \\uXXXX escape in JSON string".into());
+                        };
+                        let s = std::str::from_utf8(hex).map_err(|_| "invalid \\uXXXX bytes".to_string())?;
+                        let code =
+                            u16::from_str_radix(s, 16).map_err(|_| format!("invalid \\u{s} escape in JSON string"))?;
+                        if let Some(ch) = char::from_u32(u32::from(code)) {
+                            out.push(ch);
+                        }
+                        i += 4;
+                    }
+                    other => return Err(format!("unsupported JSON escape \\{}", other as char)),
+                }
+                i += 1;
+            }
+            _ => {
+                let rest = std::str::from_utf8(&bytes[i..]).map_err(|e| format!("invalid UTF-8 in JSON: {e}"))?;
+                let ch = rest.chars().next().ok_or("empty UTF-8 slice")?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Err("unterminated JSON string".into())
+}
+
+/// Extracts all string values for object property `field` (e.g. `"url"` or `"Key"`) from a JSON document.
+fn extract_json_string_field(json: &str, field: &str) -> Result<Vec<String>, String> {
+    let bytes = json.as_bytes();
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let (key, next) = parse_json_string(bytes, i + 1)?;
+        i = next;
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if key == field && j < bytes.len() && bytes[j] == b'"' {
+                let (val, after_val) = parse_json_string(bytes, j + 1)?;
+                values.push(val);
+                i = after_val;
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// Encodes a string as a JSON string literal (for `aws s3api delete-objects --delete` payloads).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Builds the exact R2 object key allowlist from a bundle `manifest.json` (plus both manifest keys).
+fn manifest_r2_allowlist(manifest_json: &str) -> Result<BTreeSet<String>, String> {
+    let mut keep = BTreeSet::new();
+    keep.insert("manifest.json".to_string());
+    keep.insert("fl-Oz/manifest.json".to_string());
+    for raw_url in extract_json_string_field(manifest_json, "url")? {
+        let rel = raw_url
+            .strip_prefix("/assets/")
+            .or_else(|| raw_url.strip_prefix('/'))
+            .unwrap_or(&raw_url);
+        let decoded = percent_decode(rel)?;
+        if !decoded.is_empty() {
+            keep.insert(decoded);
+        }
+    }
+    if keep.len() < 5 {
+        return Err(format!(
+            "refusing to prune {R2_BUCKET}: manifest allowlist has only {} keys (expected >=5)",
+            keep.len()
+        ));
+    }
+    Ok(keep)
+}
+
+fn stale_r2_keys(remote: &[String], keep: &BTreeSet<String>) -> Vec<String> {
+    remote.iter().filter(|k| !keep.contains(*k)).cloned().collect()
+}
+
+fn list_r2_bucket_keys(bucket: &str) -> Result<Vec<String>, String> {
+    let mut all = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut cmd = Command::new("aws");
+        cmd.args(["s3api", "list-objects-v2", "--bucket", bucket, "--output", "json"]);
+        if let Some(tok) = &token {
+            cmd.args(["--continuation-token", tok]);
+        }
+        let out = cmd.output().map_err(|e| format!("aws s3api list-objects-v2: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("aws s3api list-objects-v2: {} ({})", out.status, stderr.trim()));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        all.extend(extract_json_string_field(&text, "Key")?);
+        token = extract_json_string_field(&text, "NextContinuationToken")?
+            .into_iter()
+            .next();
+        if token.is_none() {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+fn delete_r2_keys(bucket: &str, keys: &[String]) -> Result<(), String> {
+    for chunk in keys.chunks(1000) {
+        let mut payload = String::from("{\"Objects\":[");
+        for (idx, key) in chunk.iter().enumerate() {
+            if idx > 0 {
+                payload.push(',');
+            }
+            payload.push_str("{\"Key\":");
+            payload.push_str(&json_escape(key));
+            payload.push('}');
+        }
+        payload.push_str("],\"Quiet\":true}");
+        exec(
+            Command::new("aws").args(["s3api", "delete-objects", "--bucket", bucket, "--delete", &payload]),
+            "aws s3api delete-objects",
+        )?;
+    }
+    Ok(())
+}
+
+/// Removes every object in `fl-web-assets` not referenced by the newly uploaded `manifest.json` (L-103).
+fn prune_stale_r2_assets() -> Result<(), String> {
+    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json");
+    let text = fs::read_to_string(&manifest_file).map_err(|e| format!("{manifest_file}: {e}"))?;
+    let keep = manifest_r2_allowlist(&text)?;
+    let remote = list_r2_bucket_keys(R2_BUCKET_NAME)?;
+    let stale = stale_r2_keys(&remote, &keep);
+    if stale.is_empty() {
+        eprintln!("fe-build: prune {R2_BUCKET}: 0 stale objects (kept {})", keep.len());
+        return Ok(());
+    }
+    eprintln!(
+        "fe-build: prune {R2_BUCKET}: deleting {} stale object(s), keeping {}",
+        stale.len(),
+        keep.len()
+    );
+    delete_r2_keys(R2_BUCKET_NAME, &stale)
+}
+
+fn upload_steps() -> Vec<Step> {
+    let mut steps = upload_sync_steps();
+    steps.push(upload_manifest_step());
+    steps.push(Step::PruneR2Assets);
+    steps
+}
+
 fn upload() -> Result<(), String> {
-    for step in &upload_sync_steps() {
+    for step in &upload_steps() {
         run(step)?;
     }
-    run(&upload_manifest_step())
+    Ok(())
 }
 
 fn endpoint() -> Result<(), String> {
@@ -1035,8 +1273,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_steps, keep_lazies,
-        plan, plugins, stage_lines, upload_manifest_step, upload_sync_steps,
+        bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_json_string_field,
+        extract_steps, keep_lazies, manifest_r2_allowlist, percent_decode, plan, plugins, stage_lines, stale_r2_keys,
+        upload_steps,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1184,11 +1423,57 @@ mod tests {
 
     #[test]
     fn upload_plan_matches_recorded_text() {
-        let mut upload = upload_sync_steps();
-        upload.push(upload_manifest_step());
         assert_eq!(
-            stage_lines("upload", &upload).join("\n") + "\n",
+            stage_lines("upload", &upload_steps()).join("\n") + "\n",
             include_str!("../tests/plan/upload.txt")
+        );
+    }
+
+    #[test]
+    fn percent_decode_handles_hash_and_spaces() {
+        assert_eq!(
+            percent_decode("fl-Oz/PL_TLO_05_With%20You_A_D%23m_Dry.7e6295fff198.ogg").expect("decode"),
+            "fl-Oz/PL_TLO_05_With You_A_D#m_Dry.7e6295fff198.ogg"
+        );
+        assert!(percent_decode("bad%2").is_err());
+        assert!(percent_decode("bad%ZZ").is_err());
+    }
+
+    #[test]
+    fn manifest_allowlist_and_stale_prune_work() {
+        let sample = r#"{
+            "engine": { "wasm": { "url": "/assets/fl-Oz/engine.aaaa.wasm" } },
+            "seedPack": { "url": "/assets/fl-Oz/seed.bbbb.flpack" },
+            "dllPack": { "url": "/assets/fl-Oz/dll.cccc.flpack" },
+            "lazy": [
+                { "url": "/assets/fl-Oz/A%20D%23m.dddd.ogg" }
+            ]
+        }"#;
+        let keep = manifest_r2_allowlist(sample).expect("allowlist");
+        assert!(keep.contains("manifest.json"));
+        assert!(keep.contains("fl-Oz/manifest.json"));
+        assert!(keep.contains("fl-Oz/engine.aaaa.wasm"));
+        assert!(keep.contains("fl-Oz/A D#m.dddd.ogg"));
+        let remote = vec![
+            "manifest.json".into(),
+            "fl-Oz/engine.aaaa.wasm".into(),
+            "fl-Oz/engine.old.wasm".into(),
+            "fl-Oz/A D#m.dddd.ogg".into(),
+            "fl-engine-ci-dead/old.wasm".into(),
+        ];
+        assert_eq!(
+            stale_r2_keys(&remote, &keep),
+            vec!["fl-Oz/engine.old.wasm", "fl-engine-ci-dead/old.wasm"]
+        );
+        assert!(manifest_r2_allowlist("{}").is_err());
+        let list_json = r#"{"Contents":[{"Key":"a/b\"c.wasm"},{"Key":"d.ogg"}],"NextContinuationToken":"tok1"}"#;
+        assert_eq!(
+            extract_json_string_field(list_json, "Key").expect("keys"),
+            vec!["a/b\"c.wasm", "d.ogg"]
+        );
+        assert_eq!(
+            extract_json_string_field(list_json, "NextContinuationToken").expect("tok"),
+            vec!["tok1"]
         );
     }
 }

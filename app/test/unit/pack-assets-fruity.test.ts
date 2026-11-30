@@ -76,13 +76,11 @@ function wasmExporting(names: string[]): Buffer {
   ]);
 }
 const wasm = wasmExporting(['fle_desk_compose', 'fle_desk_resync']);
-const glue = Buffer.from('export default function createModule(o) { return Promise.resolve(o); }\n');
 const seed = seedPack({ 'seed/a.tsv': Buffer.from('a\tb\n'), 'seed/dir/b.bin': Buffer.from([1, 2, 3]) });
 fs.mkdirSync(path.join(tmp, 'dll'));
 fs.writeFileSync(path.join(tmp, 'dll/FLEngine_x64.dll'), Buffer.from('MZ-engine'));
 fs.writeFileSync(path.join(tmp, 'dll/m1.2000000.dll'), Buffer.from('MZ-module'));
 fs.writeFileSync(path.join(tmp, 'engine.wasm'), wasm);
-fs.writeFileSync(path.join(tmp, 'glue.js'), glue);
 fs.writeFileSync(path.join(tmp, 'seed.bin'), seed);
 
 const run = (extra: string[], out = 'out') =>
@@ -91,7 +89,7 @@ const run = (extra: string[], out = 'out') =>
     [
       SCRIPT,
       '--host-files',
-      'emscripten-6.0.12',
+      'crucible-wasm-v1',
       '--out',
       path.join(tmp, out),
       '--prefix',
@@ -115,8 +113,6 @@ const run = (extra: string[], out = 'out') =>
 
 describe('pack-assets.mjs', () => {
   const r = run([
-    '--glue',
-    path.join(tmp, 'glue.js'),
     '--args',
     '/data/FLEngine_x64.dll /data/m1.2000000.dll',
     '--env',
@@ -139,14 +135,12 @@ describe('pack-assets.mjs', () => {
     expect(v.ok, JSON.stringify(v)).toBe(true);
   });
 
-  it('names the glue by SHA-256, with the options of the bundle', () => {
+  it('writes zero-Emscripten crucible bundle options without glue', () => {
     const m = manifest();
     const o = m.engine.options as FruityOptions;
     expect(m.engine.kind).toBe('emscripten-fruity-v1');
-    expect(o.glue).toMatchObject({ size: glue.length, sha256: sha(glue), compression: 'br' });
-    expect(o.glue?.url).toMatch(/^\/assets\/fl-x\/engine-glue\.[0-9a-f]{12}\.js$/);
     expect(o.root).toBe('/data');
-    expect(o.hostFilesAbi).toBe('emscripten-6.0.12');
+    expect(o.hostFilesAbi).toBe('crucible-wasm-v1');
     expect(m.engine.desk).toBeUndefined();
     expect(o.hints).toEqual({ firstPixelSeconds: 49, stopSeconds: 55, variant: 'Oz' });
     expect(o.stopNotes).toEqual([{ contains: 'some stop', note: 'some note' }]);
@@ -154,7 +148,7 @@ describe('pack-assets.mjs', () => {
     expect(m.engine.env).toEqual({ FLE_CALL_FRUITY: '1', FLE_VFS_SEED_ROOT: '/data/seed' });
   });
 
-  it('needs --host-files (decision 0221: the Emscripten that linked the glue) and writes it as hostFilesAbi', () => {
+  it('needs --host-files and writes it as hostFilesAbi', () => {
     const bad = spawnSync(
       process.execPath,
       [
@@ -167,8 +161,6 @@ describe('pack-assets.mjs', () => {
         '1',
         '--engine-wasm',
         path.join(tmp, 'engine.wasm'),
-        '--glue',
-        path.join(tmp, 'glue.js'),
         '--seed-pack',
         path.join(tmp, 'seed.bin'),
         '--dll-dir',
@@ -189,7 +181,7 @@ describe('pack-assets.mjs', () => {
       [
         SCRIPT,
         '--host-files',
-        'emscripten-6.0.12',
+        'crucible-wasm-v1',
         '--out',
         path.join(tmp, 'out-nodesk'),
         '--name',
@@ -198,8 +190,6 @@ describe('pack-assets.mjs', () => {
         '1',
         '--engine-wasm',
         path.join(tmp, 'nodesk.wasm'),
-        '--glue',
-        path.join(tmp, 'glue.js'),
         '--seed-pack',
         path.join(tmp, 'seed.bin'),
         '--dll-dir',
@@ -233,24 +223,13 @@ describe('pack-assets.mjs', () => {
     expect(m.engine.wasm.encodedSize).toBe(fs.statSync(br).size);
   });
 
-  it('lays out the bucket: br/ holds the four files under their keys (no .br), raw/ the manifest, and nothing was uploaded', () => {
+  it('lays out the bucket: br/ holds the three zero-Emscripten files under their keys (no .br), raw/ the manifest, and nothing was uploaded', () => {
     const keys = fs.readdirSync(path.join(dir, 'br', 'fl-x')).sort();
-    expect(keys).toHaveLength(4);
+    expect(keys).toHaveLength(3);
     expect(keys.some((k) => k.endsWith('.br'))).toBe(false);
-    expect(keys.filter((k) => /^engine-glue\.[0-9a-f]{12}\.js$/.test(k))).toHaveLength(1);
     expect(fs.readdirSync(path.join(dir, 'raw', 'fl-x'))).toEqual(['manifest.json']);
     expect(fs.existsSync(path.join(dir, 'upload-commands.txt'))).toBe(false);
     expect(r.stdout).toContain('nothing was uploaded');
-  });
-
-  it('builds a zero-Emscripten bundle without --glue (omitting engine.options.glue and emitting 3 br assets)', () => {
-    const ok = run(['--host-files', 'crucible-wasm-v1', '--args', '/data/FLEngine_x64.dll'], 'out-noglue');
-    expect(ok.status, ok.stderr).toBe(0);
-    const nm = JSON.parse(fs.readFileSync(path.join(tmp, 'out-noglue', 'raw', 'fl-x', 'manifest.json'), 'utf8'));
-    expect(validateManifest(nm).ok).toBe(true);
-    expect(nm.engine.options.glue).toBeUndefined();
-    expect(nm.engine.options.hostFilesAbi).toBe('crucible-wasm-v1');
-    expect(fs.readdirSync(path.join(tmp, 'out-noglue', 'br', 'fl-x'))).toHaveLength(3);
   });
 
   it('writes the lazy list (Issue #1314): empty by default', () => {
@@ -269,8 +248,6 @@ describe('pack-assets.mjs: a lazy DLL (Issue #1314)', () => {
       dll2,
       '--lazy-dll',
       'fruity_balance_x64.dll',
-      '--glue',
-      path.join(tmp, 'glue.js'),
       '--args',
       '/data/FLEngine_x64.dll /data/fruity_balance_x64.dll',
     ],
@@ -302,16 +279,7 @@ describe('pack-assets.mjs: a lazy DLL (Issue #1314)', () => {
 
   it('refuses a lazy name that is not a file of the DLL directory', () => {
     const bad = run(
-      [
-        '--dll-dir',
-        dll2,
-        '--lazy-dll',
-        'missing.dll',
-        '--glue',
-        path.join(tmp, 'glue.js'),
-        '--args',
-        '/data/FLEngine_x64.dll',
-      ],
+      ['--dll-dir', dll2, '--lazy-dll', 'missing.dll', '--args', '/data/FLEngine_x64.dll'],
       'out-lazy-missing',
     );
     expect(bad.status).not.toBe(0);
@@ -337,8 +305,6 @@ describe('pack-assets.mjs: a lazy file that is in no pack (Issue #1315)', () => 
       'fruity_balance_x64.dll',
       '--lazy-file',
       `${src}=seed/lift/idle/Fruity_Balance_x64.dll`,
-      '--glue',
-      path.join(tmp, 'glue.js'),
       '--args',
       '/data/FLEngine_x64.dll /data/fruity_balance_x64.dll',
     ],
@@ -358,23 +324,11 @@ describe('pack-assets.mjs: a lazy file that is in no pack (Issue #1315)', () => 
   });
 
   it('refuses a --lazy-file without SRC=PATH, and one whose source is missing', () => {
-    const noEq = run(
-      ['--dll-dir', dll2, '--lazy-file', src, '--glue', path.join(tmp, 'glue.js'), '--args', '/data/FLEngine_x64.dll'],
-      'out-lazy-file-noeq',
-    );
+    const noEq = run(['--dll-dir', dll2, '--lazy-file', src, '--args', '/data/FLEngine_x64.dll'], 'out-lazy-file-noeq');
     expect(noEq.status).not.toBe(0);
     expect(noEq.stderr).toContain('--lazy-file SRC=PATH');
     const gone = run(
-      [
-        '--dll-dir',
-        dll2,
-        '--lazy-file',
-        `${src}.gone=seed/x.dll`,
-        '--glue',
-        path.join(tmp, 'glue.js'),
-        '--args',
-        '/data/FLEngine_x64.dll',
-      ],
+      ['--dll-dir', dll2, '--lazy-file', `${src}.gone=seed/x.dll`, '--args', '/data/FLEngine_x64.dll'],
       'out-lazy-file-gone',
     );
     expect(gone.status).not.toBe(0);
@@ -392,16 +346,7 @@ describe('pack-assets.mjs: a lazy file whose name has a # (Issue #1373)', () => 
   fs.mkdirSync(dll4);
   fs.writeFileSync(path.join(dll4, 'FLEngine_x64.dll'), Buffer.from('MZ-engine'));
   const hr = run(
-    [
-      '--dll-dir',
-      dll4,
-      '--lazy-file',
-      `${src}=seed/Misc/PL_TLO_05_D#m_Dry.ogg`,
-      '--glue',
-      path.join(tmp, 'glue.js'),
-      '--args',
-      '/data/FLEngine_x64.dll',
-    ],
+    ['--dll-dir', dll4, '--lazy-file', `${src}=seed/Misc/PL_TLO_05_D#m_Dry.ogg`, '--args', '/data/FLEngine_x64.dll'],
     'out-hash',
   );
   const hm = JSON.parse(fs.readFileSync(path.join(tmp, 'out-hash', 'raw', 'fl-x', 'manifest.json'), 'utf8'));

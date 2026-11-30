@@ -292,7 +292,6 @@ if (!isMainThread) {
       if (!args[k]) throw new Error(`--${k} is required`);
     const { name, version, description } = args;
     const wasmSrc = path.resolve(args['engine-wasm']);
-    const glueSrc = args.glue ? path.resolve(args.glue) : null;
     const seedFile = path.resolve(args['seed-pack']);
     const dllDir = path.resolve(args['dll-dir']);
 
@@ -345,7 +344,6 @@ if (!isMainThread) {
     };
 
     const wasmIdx = queueEmit(wasmSrc, 'engine', 'wasm', false);
-    const glueIdx = glueSrc ? queueEmit(glueSrc, 'engine-glue', 'js', false) : -1;
     const seedIdx = queueEmit(seedFile, 'seed', 'flpack', false);
     const dllIdx = queueEmit(dllPackPath, 'dll', 'flpack', false);
     const lazyMeta = [];
@@ -375,7 +373,6 @@ if (!isMainThread) {
 
     const wasm = emitted[wasmIdx].ref;
     const options = {
-      ...(glueIdx >= 0 ? { glue: emitted[glueIdx].ref } : {}),
       root: args.root ?? '/data',
       hostFilesAbi: args['host-files'],
       ...(hints.first !== undefined

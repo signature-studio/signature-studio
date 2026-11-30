@@ -198,7 +198,7 @@ export const PERF_FILES_FAIL_CODES = [
 ] as const;
 
 /** decision 0220: the fixed vocabulary of the optional `assets` block (src/bundle/assets-report.ts): which asset, where its bytes came from, what the stored copy did, why it did not; a word outside the lists is a problem, so a name or an error text cannot travel */
-export const PERF_ASSET_KINDS = ['wasm', 'dll', 'seed', 'glue'] as const;
+export const PERF_ASSET_KINDS = ['wasm', 'dll', 'seed'] as const;
 export const PERF_ASSET_ORIGINS = ['network', 'http-cache', 'storage-cache'] as const;
 export const PERF_ASSET_STORE_STATES = ['off', 'hit', 'writing', 'stored', 'skipped', 'failed'] as const;
 export const PERF_ASSET_FAIL_CODES = [

@@ -27,6 +27,10 @@ const NATIVE_PICKER_RE = /^\+[^+].*\b(showOpenFilePicker|showSaveFilePicker|inpu
 const NATIVE_PICKER_TOKEN_RE = /\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/g;
 const FAKE_FPS_RE = /^\+[^+].*(?:achievedFps|presentFps|frameRate|fps)\s*[:=]\s*120\b/i;
 const SELF_COMPARE_RE = /^\+[^+].*sameRunBase\s*\(/;
+const FORBIDDEN_LEGACY_COMPAT_RE =
+  /^\+[^+].*(?:\bSUPPORTED_EMSCRIPTEN\b|emscripten-6\.|engine-glue\.js|\bMemoryDirectoryHandle\b)/;
+const POINTLESS_COMPAT_SHIM_RE =
+  /^\+[^+].*(?:backwards[- ]?compat|for older builds|legacy fallback|legacy single-(?:controller|face)|fallback for old|compat(?:ibility)? shim)/i;
 
 const JARGON_SKIP_FILES = new Set([
   'tools/harness-v2/agent-policy.md',
@@ -261,6 +265,30 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
               message: `Coined Japanese jargon in added comment/doc (${summary}): ${text.trim().slice(0, 100)}`,
             });
           }
+        }
+      }
+    }
+
+    // 9. Block re-introducing purged Emscripten/ramfs compat layers and warn on pointless backwards-compat shims (L-103)
+    if (
+      e.kind !== 'D' &&
+      !JARGON_SKIP_FILES.has(e.file) &&
+      (e.file.startsWith('app/src/') || e.file.startsWith('lift/') || e.file.startsWith('.github/'))
+    ) {
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        if (FORBIDDEN_LEGACY_COMPAT_RE.test(l)) {
+          violations.push({
+            rule: 'no-pointless-compat-shim',
+            file: e.file,
+            message: `Re-introduced retired Emscripten/ramfs compatibility code in ${e.file} (L-103): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        } else if (POINTLESS_COMPAT_SHIM_RE.test(l)) {
+          warnings.push({
+            rule: 'no-pointless-compat-shim',
+            file: e.file,
+            message: `Possible pointless backwards-compatibility shim added in ${e.file} (L-103: replace in place and delete old paths): ${l.slice(1).trim().slice(0, 120)}`,
+          });
         }
       }
     }
