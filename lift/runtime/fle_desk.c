@@ -18,6 +18,7 @@
 #include "fle_class.h"
 #include "fle_desk.h"
 #include "fle_env.h"
+#include "fle_imagelist.h"
 #include "fle_input.h"
 #include "fle_layered.h"
 #include "fle_monitor.h"
@@ -29,6 +30,7 @@
 int fle_win_frame_margins(uint64_t hwnd, int32_t m[4]) __attribute__((weak));
 int fle_win_window_region_box(uint64_t hwnd, int32_t *l, int32_t *t, int32_t *r, int32_t *b) __attribute__((weak));
 int fle_win_has_unc_paint(void) __attribute__((weak));
+int fle_il_drag_overlay(int32_t *x, int32_t *y, uint32_t *alpha, const fle_rsurf **surf) __attribute__((weak));
 
 /* the size of the virtual screen as fle_desk_scene took it (fle_screen.h, decision 0212: a value of the run, and it can change while the engine runs); the origin of the screen is (FLE_MONITOR_LEFT, FLE_MONITOR_TOP).
  * The picture (fle_desk_compose) has the size it was allocated with, PW_ x PH_: the scene may take a new size before a compose follows (Issue #1541), and the picture must not be written with the scene's size. */
@@ -488,6 +490,31 @@ static void gather(void)
         if (ncur == FLE_DESK_MAX_WINDOWS) fle_stop("fle_desk_gather", "more than 64 windows are drawn (FLE_DESK_MAX_WINDOWS): the compositor and the scene hold 64 (decision 0392)");
         cur[ncur++] = nw;
     }
+    if (fle_il_drag_overlay) {
+        int32_t ox = 0, oy = 0;
+        uint32_t oa = 255u;
+        const fle_rsurf *os = NULL;
+
+        if (fle_il_drag_overlay(&ox, &oy, &oa, &os) && os && os->bits && os->bpp == 32 && os->width > 0 && os->height > 0 && ncur < FLE_DESK_MAX_WINDOWS) {
+            dwin *dw = &cur[ncur++];
+
+            memset(dw, 0, sizeof *dw);
+            dw->lid = FLE_DESK_DRAG_LID;
+            dw->x = ox;
+            dw->y = oy;
+            dw->w = os->width;
+            dw->h = os->height;
+            dw->layered = 1u;
+            dw->lflags = LF_ALPHA | LF_PREMUL;
+            dw->alpha = oa & 0xFFu;
+            dw->cl = 0;
+            dw->ct = 0;
+            dw->cr = (int32_t)os->width;
+            dw->cb = (int32_t)os->height;
+            dw->surf = os;
+            dw->hwnd = 0;
+        }
+    }
 }
 
 static void diff_damage(void)
@@ -522,6 +549,7 @@ static void build_desc(void)
     for (i = 0; i < ncur; i++) {
         char gl[40] = "", rg[56] = "", cn[48], tt[80];
 
+        if (cur[i].hwnd == 0) continue;
         names_of(cur[i].hwnd, cn, sizeof cn, tt, sizeof tt);
 
         /* decision 0244: the words of the extended frame (the inner rectangle the frame does not reach) and of the window region, with the other layer words: the line still ends with the class and the title */
@@ -599,6 +627,7 @@ typedef struct {
 static su_entry su_list[FLE_SCENE_MAX_WINDOWS];
 static unsigned n_su;
 static int scene_whole = 1;
+static int scene_layout_dirty = 1;
 /* What the browser holds of each window's surface, byte for byte (B, G, R, X as the surface has them): a written rectangle whose pixels are the ones the browser already has is not reported (the idle redraw of the main form writes
  * the same pixels again once per frame; the CPU compositor drops those the same way, by comparing with its picture). One copy per window of the scene, made when the window is new or has another size. */
 static uint32_t sh_lid[FLE_SCENE_MAX_WINDOWS];
@@ -785,9 +814,14 @@ EMSCRIPTEN_KEEPALIVE void fle_desk_scene_mode(int on)
 
 int fle_desk_is_scene_mode(void) { return scene_on; }
 
+void fle_desk_mark_dirty(void)
+{
+    scene_layout_dirty = 1;
+}
+
 EMSCRIPTEN_KEEPALIVE int fle_desk_scene_dirty(void)
 {
-    if (!(n_su != 0 || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
+    if (!(n_su != 0 || scene_layout_dirty || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
     if (fle_win_has_unc_paint && fle_win_has_unc_paint()) return 2;
     return 1;
 }
@@ -796,6 +830,8 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
 {
     unsigned i, j, nu = 0;
     int changed = 0, whole = 0;
+
+    scene_layout_dirty = 0;
 
     if (W_ != fle_screen_w() || H_ != fle_screen_h()) {
         W_ = fle_screen_w();

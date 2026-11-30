@@ -5201,6 +5201,14 @@ int fle_gdi_region_covers(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b
     return got == area;
 }
 
+int fle_gdi_region_contains(uint64_t h, int32_t x, int32_t y)
+{
+    rgnset *s;
+
+    if (!rgn_get(h, &s)) return -1;
+    return rgn_has(s, x, y) ? 1 : 0;
+}
+
 /* Decision 0126 (wall 91): for the window table (RedrawWindow with hrgnUpdate): 1 when `h` is a live region made by this file, with its bounding box (an empty region: 0, 0, 0, 0); 0 otherwise. */
 int fle_gdi_region_bounds(uint64_t h, int32_t *l, int32_t *t, int32_t *r, int32_t *b)
 {

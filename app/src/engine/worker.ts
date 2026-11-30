@@ -263,13 +263,14 @@ function ensureDriver(): IdleDriver | null {
           expanded.push({ seq: x.seq, tPage: x.tPage, tInject: x.tInject, tIdle });
         }
         post({ t: 'input-done', items: expanded });
-        // decision 0223: what the engine drew in answer to the input is shown now when the render Worker wants a frame or after a brief quiet gap; otherwise attach seqs to the next rAF present to avoid mid-rAF duplicate uploads
+        // decision 0223: what the engine drew in answer to the input is shown now only when the render Worker wants a frame (at most once per display rAF vsync); otherwise attach seqs to the next rAF present to avoid mid-vsync duplicate draws
         if (deskReady) {
           const seqs = expanded.map((x) => x.seq);
           try {
             const now = performance.now();
             const swBlocked = gate?.presenter === PRESENTER_IMAGE && now - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
-            if (!gate?.busy && !swBlocked && (gate?.want || now - lastWantAt >= 12)) deskTick(false, seqs);
+            if (!gate?.busy && !swBlocked && (gate?.want || (!driver?.ready && now - lastWantAt >= 12)))
+              deskTick(false, seqs);
             else pushDeferredAnswers(seqs);
           } catch (e) {
             log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
@@ -561,7 +562,7 @@ function answerInline(): void {
       } catch (e) {
         log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
       }
-    } else if (t - inlineTryAt >= INLINE_TRY_MS && t - lastWantAt >= 12) {
+    } else if (!driver?.ready && t - inlineTryAt >= INLINE_TRY_MS && t - lastWantAt >= 12) {
       inlineTryAt = t;
       try {
         deskTick(false);
@@ -1047,6 +1048,7 @@ function deskPoll(): void {
   if (t - deskPollAt < pollMs || t - idleAt < pollMs) return;
   deskPollAt = t;
   if (!port || !gate || !fruity || gate.busy) return;
+  if (driver?.ready && !gate.want) return;
   sendDeskReady();
   const mode = gate.presenter;
   if (!deskReady || mode === PRESENTER_NONE) return;

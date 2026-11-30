@@ -12,6 +12,7 @@
 #define FLE_IMAGELIST_H
 
 #include <stdint.h>
+#include "fle_raster.h"
 
 /* Handles of the lists: FLE_IL_HANDLE_BASE + 4 * (slot + 1), never reused (the pages give no value; 32-bit clean like the other handle regions of this runtime). */
 /* The region [0x7FB90000, 0x7FBA0000) is the 64 KiB gap between the DC region (fle_gdc.h, up to 0x7FB90000) and the GDI region (fle_gdi.h, from 0x7FBA0000); 64 lists need 260 bytes. It overlaps no other virtual handle region below 2 GiB (lift/crates/fe-lift/tests/window.rs checks it). */
@@ -50,5 +51,8 @@ typedef struct {
 int fle_il_query(uint64_t himl, fle_il_info *out);
 /* 1 while a drag is begun (ImageList_BeginDrag without the EndDrag), and whether its image is shown. */
 int fle_il_drag_active(int *shown);
+/* Non-destructive compositor drag overlay (fle_desk.c): 1 while a drag image is visible, filling screen origin (x, y), constant alpha (0..255), and premultiplied 32-bit BGRA surface. */
+#define FLE_DESK_DRAG_LID 0x7FFFFFFFu
+int fle_il_drag_overlay(int32_t *x, int32_t *y, uint32_t *alpha, const fle_rsurf **surf);
 
 #endif

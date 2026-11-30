@@ -11,6 +11,7 @@
 
 void fle_sys_clock_advance_to(uint64_t ticks);   /* fle_sys.c */
 double fle_audio_now_ms(void) __attribute__((weak));   /* fle_audio_transport.c: >= 0 on browser WASM, < 0 or NULL on native */
+void fle_desk_mark_dirty(void) __attribute__((weak));
 
 /* dwmapi!DwmIsCompositionEnabled: HRESULT f(BOOL *pfEnabled rcx). Learn: "Obtains a value that indicates whether Desktop Window Manager (DWM) composition is enabled"; pfEnabled "receives TRUE if DWM composition is
  * enabled; otherwise, FALSE"; S_OK on success. Remarks: "As of Windows 8, DWM composition is always enabled. If an app declares Windows 8 compatibility in their manifest, this function will receive a value of TRUE
@@ -45,6 +46,7 @@ void fle_imp_DwmExtendFrameIntoClientArea(void)
     m[2] = (int32_t)fle_ld(R[2] + 8, 4);
     m[3] = (int32_t)fle_ld(R[2] + 12, 4);
     fle_win_set_frame_margins(R[1], m);
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     R[0] = 0; /* S_OK */
 }
 

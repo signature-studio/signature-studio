@@ -1686,6 +1686,11 @@ uint64_t fle_thread_dwm_flushes(void)
     return dwm_flushes;
 }
 
+void fle_thread_mark_ui_overlay(void)
+{
+    if (nthr && !fle_is_os_worker) T[cur].is_dwm = 1;
+}
+
 /* ui1 (decision 0166): the refresh rate of the virtual display. FLE_DWM_HZ in the environment (read once) overrides the compile-time default FLE_DWM_HZ (60); 24..1000 are accepted. */
 uint32_t fle_display_hz(void)
 {

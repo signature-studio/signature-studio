@@ -34,6 +34,7 @@
 /* weak, like the hooks of fle_win.c: a unit-test link without fle_gdi.c still links (a call then stops by name) */
 int fle_gdi_memdc_surface(uint64_t hdc, fle_rsurf *out) __attribute__((weak));
 int fle_win_layered_rect(uint64_t hwnd, int set_pos, int32_t x, int32_t y, int set_size, int32_t cx, int32_t cy) __attribute__((weak));
+void fle_desk_mark_dirty(void) __attribute__((weak));
 
 #define LAY_MAX 64u
 
@@ -267,6 +268,8 @@ static void ulw(const char *api, int indirect, uint64_t hwnd, uint64_t hdc_dst, 
         l->in.colorkey = 0;
     }
     l->in.mode = FLE_LAYER_ULW;
+    if (fle_thread_mark_ui_overlay) fle_thread_mark_ui_overlay();
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     R[0] = 1;
 }
 
@@ -309,6 +312,7 @@ void fle_imp_SetLayeredWindowAttributes(void)
     l->in.alpha = (flags & FLE_LWA_ALPHA) ? alpha : 255u;
     l->in.colorkey = (flags & FLE_LWA_COLORKEY) ? (key & 0xFFFFFFu) : 0u;
     l->in.per_pixel = 0;
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     R[0] = 1;
 }
 
@@ -356,13 +360,17 @@ void fle_layered_exstyle_changed(uint64_t hwnd, uint32_t old_ex, uint32_t new_ex
     if (!((old_ex ^ new_ex) & FLE_WS_EX_LAYERED)) return;
     l = lay_find(hwnd, 0);
     if (l) l->used = 0;
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
 }
 
 void fle_layered_window_destroyed(uint64_t hwnd)
 {
     lay_t *l = lay_find(hwnd, 0);
 
-    if (l) l->used = 0;
+    if (l) {
+        l->used = 0;
+        if (fle_desk_mark_dirty) fle_desk_mark_dirty();
+    }
 }
 
 void fle_layered_report(FILE *f)
