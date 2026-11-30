@@ -25,6 +25,8 @@
 #include "fle_class.h"
 #include "fle_gdc.h"
 #include "fle_gdi.h"
+#include "fle_layered.h"
+#include "fle_raster.h"
 #include "fle_cursor.h"
 #include "fle_loadimage.h"
 #include "fle_monitor.h"
@@ -57,12 +59,16 @@ int fle_gdi_region_set_rect(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t
 int fle_gdi_region_pieces(uint64_t h, int32_t (*out)[4], uint32_t max, uint32_t *n) __attribute__((weak));   /* decision 0247 */
 int fle_gdi_region_set_pieces(uint64_t h, const int32_t (*p)[4], uint32_t n) __attribute__((weak));   /* decision 0247 */
 int fle_gdi_region_covers(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b) __attribute__((weak));
+int fle_gdi_region_contains(uint64_t h, int32_t x, int32_t y) __attribute__((weak));
 void fle_imp_ReleaseDC(void) __attribute__((weak));
 /* Decision 0125: a destroyed window takes its private DC with it (fle_gdc.c). Weak: a link without fle_gdc.c has no DC. */
 void fle_gdc_window_destroyed(uint64_t hwnd) __attribute__((weak));
 /* Decision 0126: the drawing surface of a top-level window goes with the window (fle_raster.c). Weak: a link without it has no surface. */
 void fle_raster_window_destroyed(uint32_t lid) __attribute__((weak));
+const fle_rsurf *fle_raster_surface_peek(uint32_t lid) __attribute__((weak));
+void fle_desk_mark_dirty(void) __attribute__((weak));
 /* decision 0140 (layered windows, fle_layered.c): weak, like the two above */
+int fle_layered_query(uint64_t hwnd, fle_layered_info *out) __attribute__((weak));
 void fle_layered_exstyle_changed(uint64_t hwnd, uint32_t old_ex, uint32_t new_ex) __attribute__((weak));
 /* Decision 0209 (crash1): menus made by CreateMenu / CreatePopupMenu (fle_crash1_menu.c) answer CheckMenuItem, EnableMenuItem and DeleteMenu themselves; weak: a link without that file has only the window menus below. */
 extern int fle_crash1_menu_owns(uint64_t h) __attribute__((weak));
@@ -4208,6 +4214,9 @@ static void apply_pos_ex(const char *api, int64_t i, uint64_t after, int32_t x, 
         upd_show_descendants(i);
     }
     if (nflags & FLE_SWP_SHOWWINDOW) note_visibility_changed();
+    if (tab[i].parent < 0 && (moved || sized || !(nflags & FLE_SWP_NOZORDER) || (nflags & (FLE_SWP_SHOWWINDOW | FLE_SWP_HIDEWINDOW | FLE_SWP_FRAMECHANGED)))) {
+        if (fle_desk_mark_dirty) fle_desk_mark_dirty();
+    }
     client_origin(i, &cox1, &coy1);
     pm_carried = tab[i].pm_set && !sized && cox1 - cox0 == tab[i].pm_dx && coy1 - coy0 == tab[i].pm_dy;
     tab[i].pm_set = 0;
@@ -4740,6 +4749,7 @@ void fle_imp_SetParent(void)
     if (is_visible(c) && tab[c].pcx > 0 && tab[c].pcy > 0) {
         upd_set_full(c);
     }
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     note_visibility_changed();
 }
 
@@ -5363,6 +5373,7 @@ static void destroy_tree(const char *api, int64_t i)
     tab[i].destroyed = 1;
     tab[i].visible = 0;
     fle_win_table_end();
+    if (tab[i].parent < 0 && fle_desk_mark_dirty) fle_desk_mark_dirty();
     free(tab[i].updr);   /* decision 0247 */
     tab[i].updr = NULL;
 }
@@ -5659,6 +5670,7 @@ int fle_win_layered_rect(uint64_t hwnd, int set_pos, int32_t x, int32_t y, int s
     tab[i].y = tab[i].py;
     tab[i].cx = tab[i].pcx;
     tab[i].cy = tab[i].pcy;
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     return 1;
 }
 
@@ -6758,8 +6770,45 @@ static int in_window_region(int64_t i, int32_t lx, int32_t ly)
 {
     int32_t l, t, r, b;
 
-    if (tab[i].rgn == 0 || !fle_gdi_region_bounds || !fle_gdi_region_bounds(tab[i].rgn, &l, &t, &r, &b)) return 1;
+    if (tab[i].rgn == 0) return 1;
+    if (fle_gdi_region_contains) {
+        int hit = fle_gdi_region_contains(tab[i].rgn, lx, ly);
+
+        if (hit >= 0) return hit;
+    }
+    if (!fle_gdi_region_bounds || !fle_gdi_region_bounds(tab[i].rgn, &l, &t, &r, &b)) return 1;
     return lx >= l && lx < r && ly >= t && ly < b;
+}
+
+/* Win32 layered-window hit-test click-through (Learn "Layered Windows" & Extended Window Styles):
+ *  - WS_EX_LAYERED | WS_EX_TRANSPARENT: completely transparent to mouse hit-testing (e.g. TTutorialHighlightForm, TDragThumbForm).
+ *  - WS_EX_LAYERED without ULW/SLWA (FLE_LAYER_NONE), constant alpha == 0, ULW per-pixel alpha == 0, or SLWA colorkey match: click-through. */
+static int hit_transparent_at(int64_t i, int32_t lx, int32_t ly)
+{
+    fle_layered_info li;
+    const fle_rsurf *s;
+
+    if (!(tab[i].exstyle & FLE_WS_EX_LAYERED)) return 0;
+    if (tab[i].exstyle & FLE_WS_EX_TRANSPARENT_) return 1;
+    if (!fle_layered_query || !fle_layered_query(handle_of(i), &li)) return 0;
+    if (li.mode == FLE_LAYER_NONE) return 1;
+    if ((li.mode == FLE_LAYER_ULW || (li.mode == FLE_LAYER_SLWA && (li.lwa_flags & FLE_LWA_ALPHA))) && (li.alpha & 0xFFu) == 0u) return 1;
+    if (!fle_raster_surface_peek) return 0;
+    s = fle_raster_surface_peek(tab[i].lid);
+    if (!s || !s->bits || s->bpp != 32 || lx < 0 || ly < 0 || (uint32_t)lx >= s->width || (uint32_t)ly >= s->height) return 0;
+    {
+        uint32_t row = s->bottom_up ? (s->height - 1u - (uint32_t)ly) : (uint32_t)ly;
+        uint32_t p;
+
+        memcpy(&p, s->bits + (size_t)row * s->stride + (size_t)lx * 4u, 4u);
+        if (li.mode == FLE_LAYER_ULW && li.per_pixel) return (p >> 24) == 0u;
+        if (li.mode == FLE_LAYER_SLWA && (li.lwa_flags & FLE_LWA_COLORKEY)) {
+            uint32_t key_bgr = ((li.colorkey & 0xFFu) << 16) | (li.colorkey & 0xFF00u) | ((li.colorkey >> 16) & 0xFFu);
+
+            return (p & 0x00FFFFFFu) == key_bgr;
+        }
+    }
+    return 0;
 }
 
 /* user32!WindowFromPoint: HWND f(POINT Point rcx). The POINT is passed by value in rcx (a struct of 8 bytes: x low 32 bits, y high 32 bits). Learn: "a handle to the window that contains the point. If no window exists at the point,
@@ -6779,6 +6828,7 @@ static int64_t hit_test(int64_t parent, int32_t px, int32_t py)
         else ox = oy = 0;
         if (px < ox + tab[i].px || py < oy + tab[i].py || px >= ox + tab[i].px + tab[i].pcx || py >= oy + tab[i].py + tab[i].pcy) continue;
         if (!in_window_region(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
+        if (hit_transparent_at(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
         {
             int64_t c = hit_test(i, px, py);
 
@@ -7791,6 +7841,7 @@ static unsigned hit_list_rec(int64_t parent, int32_t px, int32_t py, uint64_t *o
         else ox = oy = 0;
         if (px < ox + tab[i].px || py < oy + tab[i].py || px >= ox + tab[i].px + tab[i].pcx || py >= oy + tab[i].py + tab[i].pcy) continue;
         if (!in_window_region(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
+        if (hit_transparent_at(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
         if (!(tab[i].style & FLE_WS_DISABLED)) n = hit_list_rec(i, px, py, out, max, n);      /* decision 0324: the children of a disabled window are not looked at */
         if (n < max) out[n++] = handle_of(i);
     }
@@ -8272,6 +8323,7 @@ void fle_imp_SetWindowRgn(void)
         R[4] = sp;
     }
     tab[i].rgn = rgn;
+    if (tab[i].parent < 0 && fle_desk_mark_dirty) fle_desk_mark_dirty();
     if (redraw) apply_pos(api, i, 0, tab[i].px, tab[i].py, tab[i].pcx, tab[i].pcy, FLE_SWP_NOMOVE | FLE_SWP_NOSIZE | FLE_SWP_NOZORDER | FLE_SWP_NOACTIVATE);
     R[0] = 1;
 }

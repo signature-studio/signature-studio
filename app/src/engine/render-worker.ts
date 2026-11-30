@@ -58,6 +58,7 @@ const displayedAt: number[] = [];
 let answers: number[] = [];
 const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
 let displayFrames: number | null = hasRaf ? 0 : null;
+let presentedThisRaf = false;
 
 function toEngine(m: RenderToEngine, transfer: Transferable[] = []): void {
   port?.postMessage(m, transfer);
@@ -98,9 +99,12 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
       if (shown > 0) {
         const at = nowAbs();
         presentedAt.push(at);
-        if (displayFrames !== null) displayFrames++;
-        displayedAt.push(at);
-        if (displayedAt.length > 256) displayedAt.shift();
+        if (!presentedThisRaf) {
+          presentedThisRaf = true;
+          if (displayFrames !== null) displayFrames++;
+          displayedAt.push(at);
+          if (displayedAt.length > 256) displayedAt.shift();
+        }
         if (!firstPixel) {
           firstPixel = true;
           mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height });
@@ -120,6 +124,7 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
 
 function frame(): void {
   if (!loopOn) return;
+  presentedThisRaf = false;
   if (softwareRender) {
     const now = performance.now();
     if (!waiting && now - lastSwWantAt >= SW_WANT_MS) {
@@ -163,6 +168,7 @@ function sleepPoll(): void {
 function poll(): void {
   pollTimer = null;
   if (loopOn) return;
+  presentedThisRaf = false;
   if (ask()) counters.idleTicks++;
   sleepPoll();
 }
