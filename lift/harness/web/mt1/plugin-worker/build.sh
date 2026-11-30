@@ -205,6 +205,7 @@ mkdir -p "$RTCACHE"
 RT_OBJS=()
 {
     for f in "$RT"/fle_*.c; do
+        [ "$(basename "$f")" = "fle_thread_wasm.c" ] && continue
         echo "$f $RTCACHE/$(basename "$f" .c).o rt"
     done
     echo "$LIFT/harness/image.c $WORK/h/image.o img"
@@ -216,7 +217,10 @@ RT_OBJS=()
         echo "$f $WORK/h/$(basename "$f" .c).o harness"
     done
 } > "$WORK/compile.list"
-for f in "$RT"/fle_*.c; do RT_OBJS+=("$RTCACHE/$(basename "$f" .c).o"); done
+for f in "$RT"/fle_*.c; do
+    [ "$(basename "$f")" = "fle_thread_wasm.c" ] && continue
+    RT_OBJS+=("$RTCACHE/$(basename "$f" .c).o")
+done
 xargs -P "$JOBS" -n 3 bash -c 'cc_one "$0" "$1" "$2"' < "$WORK/compile.list" || fail compile "see the messages above"
 
 stage link-c

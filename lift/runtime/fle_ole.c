@@ -680,14 +680,17 @@ static int reg_has_key(const char *api, uint64_t root, const char *path)
     R[4] = (uint64_t)(uintptr_t)stk;
     fle_imp_RegOpenKeyExW();
     st = (uint32_t)R[0];
+    R[4] = save[3];
     if (st == 0) {
         R[1] = hout;
         fle_imp_RegCloseKey();
         found = 1;
     } else if (st != FLE_W32_ERR_FILE_NOT_FOUND) {
+        R[0] = save[0]; R[1] = save[1]; R[2] = save[2]; R[8] = save[4]; R[9] = save[5];
+        free(w);
         fle_stop(api, "the virtual registry answered with an unexpected status");
     }
-    R[0] = save[0]; R[1] = save[1]; R[2] = save[2]; R[4] = save[3]; R[8] = save[4]; R[9] = save[5];
+    R[0] = save[0]; R[1] = save[1]; R[2] = save[2]; R[8] = save[4]; R[9] = save[5];
     free(w);
     return found;
 }

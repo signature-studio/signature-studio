@@ -1,9 +1,26 @@
-/* The JSPI thread switching of the runtime (runtime/fle_thread_wasm.c) has a JS side (harness/web/threads/fle_thread_lib.js) that the plugin worker does not have.
- * The plugin's own threads are run by the harness (vst3a_thread_entry, wraps.txt: CreateThread), so the scheduler does not switch threads here. If it ever does,
- * the run stops by name. */
+/* The JSPI / OS-worker thread switching of the runtime (runtime/fle_thread_wasm.c) requires -matomics and a JS scheduler
+ * that the single-threaded plugin worker does not have. The plugin's own threads are run by the harness (vst3a_thread_entry,
+ * wraps.txt: CreateThread), so fle_thread_wasm.c is excluded from plugin-worker builds and stubbed here. */
+#include <stddef.h>
 #include <stdint.h>
 
 #include "fle_env.h"
+
+int fle_thread_wasm_stack_alloc(unsigned idx)
+{
+    (void)idx;
+    fle_stop("thread", "JSPI thread switching is not in the plugin worker");
+    return 0;
+}
+void fle_thread_wasm_stack_free(unsigned idx) { (void)idx; }
+size_t fle_thread_wasm_hiwater(unsigned idx) { (void)idx; return 0; }
+void fle_thread_wasm_transfer(unsigned from, unsigned to, int from_done)
+{
+    (void)from; (void)to; (void)from_done;
+    fle_stop("thread", "JSPI thread switching is not in the plugin worker");
+}
+int fle_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex) { (void)idx; (void)done_futex; return 0; }
+void fle_thread_wasm_os_free(unsigned idx) { (void)idx; }
 
 void fle_wasm_thread_init(void) { fle_stop("thread", "JSPI thread switching is not in the plugin worker"); }
 void fle_wasm_thread_switch(unsigned from, unsigned to, uintptr_t sp_now, uintptr_t sp_new)
