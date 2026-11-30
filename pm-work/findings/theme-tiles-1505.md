@@ -13,9 +13,9 @@ theme "Ash": no tile in the Theme page (captions there: ["Presets","Adjustments"
 switches: Ash not found
 ```
 
-製品側の測定(`measure.mjs --dpr 1 --shots`)の Theme 頁の窓の表(子の窓。頁の左上を基点にした矩形):
+製品側の測定(`measure.mjs --dpr 1 --shots`)の Theme ページのウィンドウ一覧(子ウィンドウ。ページの左上を基点にした矩形):
 
-| 子の窓 | クラス | 文字 | 矩形(guest px) |
+| 子ウィンドウ | クラス | 文字 | 矩形(guest px) |
 |---|---|---|---|
 | 177 | TVectorPanel | (空) | 590,143 656x829 |
 | 178 | TVectorPanel | Presets | 614,159 608x494 |
@@ -24,7 +24,7 @@ switches: Ash not found
 | 179 | TQuickStringGrid | (空) | 614,186 608x467 |
 | 182 | TQuickScrollBoxScroller | (空) | 1205,186 17x467 |
 
-テーマのタイルは、窓の表の子に無い。タイルの名前は、`TQuickStringGrid`(179)の画素として描かれている。
+テーマのタイルは、ウィンドウ一覧の子に無い。タイルの名前は、`TQuickStringGrid`(179)の画素として描かれている。
 
 画素(`.tmp-shots-dpr1/theme-page-x.0.png` を `pm-work/findings/theme-tiles-1505-theme-page.png` に保存): 格子の 1 行目〜3 行目に、`(Default)`・`DEDZII Light`・`DEDZII`・`PPRIIME Dark`・`PPRIIME Light`・`Veela`・`Ash`・`Dark orange`・`Dark` の名前が読める。
 
@@ -33,14 +33,14 @@ switches: Ash not found
 ## 2. 原因
 
 - **製品の欠陥ではない**: 格子は描画されている(画素。スクロールで 238 px 動く)。名前も読める(画素)。エンジンは押したタイルのファイルを、ログに書く(修正後の R10 で 13 件とも `named`)。
-- **E2E の誤り**: 旧 R10 は、テーマの名前を窓の表の文字で探した(`w.text === name`)。タイルは窓ではないので、名前の文字を持つ窓は無い。Theme 頁の文字は Presets・Adjustments・Options だけ(上の表と、R10 の出力の `captions there`)。
+- **E2E の誤り**: 旧 R10 は、テーマの名前をウィンドウ一覧の文字で探した(`w.text === name`)。タイルはウィンドウではないので、名前の文字を持つウィンドウは無い。Theme ページの文字は Presets・Adjustments・Options だけ(上の表と、R10 の出力の `captions there`)。
 - 旧 R10 は、ホイールで格子をスクロールしていた。ホイールは DPR 1.23 では格子に効かなかった(`measure.mjs` の記録。原因は未確認)。つまみのドラッグに変える。
 
 ## 3. 直したこと(E2E だけ。製品は変えていない)
 
 - `tools/e2e/scenarios/regression/r10-theme-switch-all-13.mjs`:
   - テーマの一覧は `inputs/fl-installer-files.tsv` の `Artwork\Themes\` から作る(`themeOrderNames`。名前の表は書かない)。
-  - タイルの位置は画素で求める(`lib/visual.mjs` の `tilePoint`。つまみのドラッグ)。窓の表の文字は使わない。
+  - タイルの位置は画素で求める(`lib/visual.mjs` の `tilePoint`。つまみのドラッグ)。ウィンドウ一覧の文字は使わない。
   - 押した後に、エンジンのログが、そのテーマの `.flstheme` を名指すこと(`named`)を、判定に加えた。
   - 見つからないテーマがあっても、残りを続ける(13 件の行を全部書く)。
   - 印(`expectFail`)を外した。

@@ -44,8 +44,8 @@ import { filesUsage } from './files/usage.ts';
 import { EngineFiles } from './files/engine-dialog.ts';
 import { AssetStore } from './bundle/assetstore.ts';
 import { AssetsRecorder, assetLines, resourceLookupFromPerformance, sourceSummary, type AssetsReport } from './bundle/assets-report.ts';
-import type { AssetRef, LazyRef } from './bundle/manifest.ts';
-import { downloadLazy, type LazyResult } from './bundle/lazy.ts';
+import type { AssetRef } from './bundle/manifest.ts';
+import { downloadLazy, downloadOneLazy, type LazyDownload, type LazyResult } from './bundle/lazy.ts';
 import { LAZY_FAILED, LAZY_READY, LazyFileFeed, makeLazyFileShared, type LazyFileShared } from './engine/lazy-file.ts';
 import { WebView2Face } from './ui/webview2-surface.ts';
 
@@ -323,9 +323,17 @@ function applyDisplay(): void {
 document.body.classList.add('screen-fit');
 // Issue #1362: the Browser panel's WebView2 face (ui/webview2-surface.ts). Its document is the bundle's lazy file that Navigate names: the bytes come once the download has arrived
 const lazyByPath = new Map<string, LazyFileShared>();
+let lazyFetchOne: ((path: string) => Promise<LazyResult> | null) | null = null;
+let pendingLazyStart: (() => void) | null = null;
+function startPendingLazy(): void {
+  const fn = pendingLazyStart;
+  pendingLazyStart = null;
+  fn?.();
+}
 async function lazyResource(path: string): Promise<Uint8Array | null> {
   const s = lazyByPath.get(path);
   if (!s) return null;
+  void lazyFetchOne?.(path);
   const state = new Int32Array(s.state);
   for (let i = 0; i < 600; i++) {
     const v = Atomics.load(state, 0);
@@ -364,6 +372,7 @@ function onDevicePixelRatio(): void {
   applyGuestCursor();
   roomFollower.push(measureRoom());
   renderRestartNotice();
+  scheduleHzRecheck();
 }
 let dprQuery: MediaQueryList | null = null;
 function watchDevicePixelRatio(): void {
@@ -717,6 +726,9 @@ const client = new EngineClient({
   clipboardProbe(id) {
     pageClipboard.probe().then((has) => client.clipboardProbeAnswer(id, has)).catch(() => client.clipboardProbeAnswer(id, false));
   },
+  lazyNeed(path) {
+    void lazyFetchOne?.(path);
+  },
   desk(m) {
     app.deskStats = m.stats;
     if (m.displayAt?.length) {
@@ -753,7 +765,10 @@ const client = new EngineClient({
       renderDesktopInfo();
       displayMonitor.markIdle(); // the "since the first idle" windows of the screen meter start here, before the beacon that reports them
       beacons.firstIdle(); // after the state is "engine-idle": the beacon carries it
+      startPendingLazy();  // begin background lazy downloads and OPFS cleanup only after boot reaches first idle
       if (app.screen.asked) followRoom(measureRoom());   // decision 0212: the room may have changed while the engine started
+      // Boot-time rAF measurement runs during WASM compile and can fall back to 60 Hz on 120/240 Hz displays; re-check once idle.
+      if (app.hz.measurement === null || app.hz.measurement.measuredHz === null || app.hz.hz === null || app.hz.hz <= 60) scheduleHzRecheck(250);
     }
     app.idles.push({ at, busyMs: m.busyMs, n: m.n, now: m.now, next: m.next, dwm: m.dwm ?? null });
     if (app.idles.length > 5000) app.idles.shift();
@@ -821,18 +836,45 @@ function applyHzParam(manifest: Manifest, measured: HzMeasurement | null): void 
   for (const l of r.lines) addLog(l.level, l.text);
 }
 
-// Issue #1402: the page's rate of requestAnimationFrame is measured again every HZ_TRACK_MS while the engine runs (a window of HZ_TRACK_WINDOW_MS, the start-up's measure). When the rounded rate
-// changes, the engine is told (client.setHz) and takes it at its next idle: its frames (DwmFlush) and the rate EnumDisplaySettingsW reports follow the page. A window with no frames (a hidden tab) changes nothing.
-const HZ_TRACK_MS = 2000, HZ_TRACK_WINDOW_MS = 500;
-function trackHz(): void {
-  void measureFrameRate(hzFrames, { skipIntervals: 2, windowMs: HZ_TRACK_WINDOW_MS, minIntervals: 8, giveUpMs: 1500 }).then((m) => {
+// Event-driven refresh rate re-check: measure once at startup and re-measure ONLY on monitor/DPR/resize/visibility changes
+// (eliminates continuous main-thread rAF polling which coalesced pointermove events and added 10-20 ms input latency).
+const HZ_RECHECK_WINDOW_MS = 300;
+let hzTrackEnabled = false;
+let hzRechecking = false;
+let hzRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+let pointerHzMeasured = false;
+function recheckHz(): void {
+  if (!hzTrackEnabled || hzRechecking || document.visibilityState === 'hidden') return;
+  hzRechecking = true;
+  void measureFrameRate(hzFrames, { skipIntervals: 2, windowMs: HZ_RECHECK_WINDOW_MS, minIntervals: 10, giveUpMs: 1000 }).then((m) => {
     if (m.measuredHz === null) return;
+    pointerHzMeasured = true;
+    app.hz.measurement = m;
     const hz = roundToStandardHz(m.measuredHz);
     if (hz === app.hz.hz) return;
     addLog('info', `display refresh rate ${hz} Hz for the engine (the page's requestAnimationFrame measures ${m.measuredHz.toFixed(1)} Hz now)`);
     app.hz.hz = hz;
     client.setHz(hz);
-  }).finally(() => { setTimeout(trackHz, HZ_TRACK_MS); });
+  }).finally(() => { hzRechecking = false; });
+}
+function scheduleHzRecheck(delayMs = 400): void {
+  if (!hzTrackEnabled) return;
+  if (hzRecheckTimer !== null) clearTimeout(hzRecheckTimer);
+  hzRecheckTimer = setTimeout(() => { hzRecheckTimer = null; recheckHz(); }, delayMs);
+}
+function installHzTracking(): void {
+  if (hzTrackEnabled) return;
+  hzTrackEnabled = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') scheduleHzRecheck();
+  });
+  window.addEventListener('resize', () => scheduleHzRecheck());
+  window.addEventListener('focus', () => scheduleHzRecheck());
+  window.addEventListener('pointerdown', () => {
+    if (!pointerHzMeasured && !hzRechecking && hzRecheckTimer === null && (app.hz.measurement === null || app.hz.measurement.measuredHz === null || app.hz.hz === null || app.hz.hz <= 60)) {
+      scheduleHzRecheck();
+    }
+  }, { passive: true });
 }
 
 
@@ -851,16 +893,11 @@ async function finishAssets(store: AssetStore | null, recorder: AssetsRecorder, 
   for (const line of assetLines(r)) addLog('info', `asset: ${line}`);
 }
 
-// Issue #1314 (PROVISIONAL): the lazy files (manifest.lazy) are downloaded from the start of the engine on, in the manifest's order; the engine reads them through its host files (engine/lazy-file.ts).
-// They are not needed for the start-up, so nothing waits for them: the engine's idle does not wait, and a read that comes before its bytes waits in the engine's own thread.
-function startLazy(refs: readonly LazyRef[], shared: readonly LazyFileShared[], store: AssetStore | null, recorder: AssetsRecorder, keep: AssetRef[]): void {
-  if (refs.length === 0) return;
+// Issue #1314 (PROVISIONAL): the lazy files (manifest.lazy) are downloaded after first idle in the manifest's order; any file read earlier (e.g. non-English language files during boot or immediate plugin loads) is fetched on demand via lazy-need and deduplicated in `inFlight`.
+function startLazy(items: readonly LazyDownload[], store: AssetStore | null, recorder: AssetsRecorder, keep: AssetRef[], onResult: (r: LazyResult) => void, inFlight: Map<string, Promise<LazyResult>>): void {
+  if (items.length === 0) return;
   stamp('lazy_start');
-  const items = refs.map((ref, i) => ({ ref, feed: new LazyFileFeed(shared[i] as LazyFileShared) }));
-  void downloadLazy(items, { store, onTrace: recorder.trace }, (r) => {
-    app.lazy.push(r);
-    addLog(r.ok ? 'info' : 'error', r.ok ? `lazy file ${r.name} is here (after the engine started)` : `lazy file ${r.name} failed: ${r.message}`);
-  }).then(async () => {
+  void downloadLazy(items, { store, onTrace: recorder.trace }, onResult, inFlight).then(async () => {
     stamp('lazy_done');
     await finishAssets(store, recorder, keep, false);
   });
@@ -868,7 +905,7 @@ function startLazy(refs: readonly LazyRef[], shared: readonly LazyFileShared[], 
 
 async function boot(): Promise<void> {
   stamp('page_script');
-  const hzMeasuring = measureFrameRate(hzFrames, { giveUpMs: 2000 });
+  const hzMeasuring = measureFrameRate(hzFrames, { windowMs: 250, minIntervals: 10, giveUpMs: 600 });
   try {
     setState('loading', 'loading manifest');
     addLog('info', `bundle ${manifestUrl}`);
@@ -923,14 +960,10 @@ async function boot(): Promise<void> {
       fetchAsset(fopts.glue, 'engine glue', opts),
     ]);
     stamp('download_done');
-    void finishAssets(store, recorder, keep);
     applyHzParam(manifest, await hzMeasuring);
     applyScreenParam(manifest);
     setState('loaded', 'starting engine');
-    // Issue #1520: the bars are painted at 100 % before the modal leaves (the last asset can finish in the same task as the rest: without a frame, 100 % is never on the screen).
-    // Two frames: the one that paints the bars, and the one after it. A hidden tab has no frame: the wait then ends after 100 ms.
-    await new Promise<void>((done) => { requestAnimationFrame(() => requestAnimationFrame(() => done())); setTimeout(done, 100); });
-    loading.close();   // the downloads are done and the engine is about to start; the modal leaves the page, then the engine's own first drawing comes
+    loading.close();   // start workers immediately without an artificial 2-rAF modal stall
     stamp('modal_removed');
     await client.init(manifest, { module, seed: seed.bytes, glue, dll: dll.bytes, lazy: lazyShared });
     stamp('worker_ready');
@@ -939,9 +972,28 @@ async function boot(): Promise<void> {
     clock.startedAt = nowAbs();
     perfRecorder.start(clock.startedAt);
     if (apiTraceWanted) client.windowApiTrace(true);   // #1347: on before the engine's first instruction, so the start-up's DPI answers are traced
+    const lazyItems: LazyDownload[] = lazyRefs.map((ref, i) => ({ ref, feed: new LazyFileFeed(lazyShared[i] as LazyFileShared) }));
+    const lazyItemByPath = new Map<string, LazyDownload>(lazyItems.map((it) => [it.ref.path, it]));
+    const lazyInFlight = new Map<string, Promise<LazyResult>>();
+    const onLazyResult = (r: LazyResult): void => {
+      app.lazy.push(r);
+      addLog(r.ok ? 'info' : 'error', r.ok ? `lazy file ${r.name} is here (after the engine started)` : `lazy file ${r.name} failed: ${r.message}`);
+    };
+    lazyFetchOne = (path: string): Promise<LazyResult> | null => {
+      const existing = lazyInFlight.get(path);
+      if (existing) return existing;
+      const item = lazyItemByPath.get(path);
+      if (!item) return null;
+      const p = downloadOneLazy(item, { store, onTrace: recorder.trace }, onLazyResult);
+      lazyInFlight.set(path, p);
+      return p;
+    };
+    pendingLazyStart = () => {
+      void finishAssets(store, recorder, keep);
+      startLazy(lazyItems, store, recorder, keep, onLazyResult, lazyInFlight);
+    };
     client.start();
-    trackHz();
-    startLazy(lazyRefs, lazyShared, store, recorder, keep);
+    installHzTracking();
   } catch (e) {
     if (e instanceof LoadError) {
       const d = e.describe();

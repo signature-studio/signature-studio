@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // spec/fl-installer-files.test.mjs : tools/fl-installer-files.mjs(インストーラの全ファイルの表)を確かめる。実物のインストーラは使わない。
-// NSIS は合成する(ヘッダは LZMA1 で圧縮する。試験の中の小さな符号化器で作る。ファイルの中身は無圧縮)。PE は偽の物を作る。
+// NSIS は合成する(ヘッダは LZMA1 で圧縮する。テストの中の小さな符号化器で作る。ファイルの中身は無圧縮)。PE はダミーの物を作る。
 // 一時ファイルはリポジトリの .tmp-spec-fi-* に作り、終わったら消す。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -28,7 +28,7 @@ try {
   process.exit(1);
 }
 
-// 偽の PE(32 ビットか 64 ビット)。import ディレクトリは RVA 0x1000、.idata の 1 節(raw 0x200 = RVA 0x1000)、名前は RVA 0x1100 から
+// ダミーの PE(32 ビットか 64 ビット)。import ディレクトリは RVA 0x1000、.idata の 1 節(raw 0x200 = RVA 0x1000)、名前は RVA 0x1100 から
 function fakePe(dlls, { pe32 = false } = {}) {
   const b = Buffer.alloc(0x600);
   b.write('MZ', 0, 'latin1');
@@ -59,7 +59,7 @@ function fakePe(dlls, { pe32 = false } = {}) {
   return b;
 }
 
-// 試験用の符号化器: LZMA1 のリテラルだけ(lc=3 lp=0 pb=2)。終端の印は付けない(復号は長さを指定して読む)
+// テスト用の符号化器: LZMA1 のリテラルだけ(lc=3 lp=0 pb=2)。終端マーカーは付けない(復号は長さを指定して読む)
 function lzmaLiterals(data) {
   const isMatch = new Uint16Array(192).fill(1024);
   const lit = new Uint16Array(0x300 << 3).fill(1024);
@@ -168,14 +168,14 @@ const FILES = [
   { dir: '', name: '$PLUGINSDIR\\tmp.dll', data: fakePe(['gdi32.dll']) },
 ];
 
-// 1. 符号化器と復号の往復(試験の道具が正しいこと)
+// 1. 符号化器と復号の往復(テストのツールが正しいこと)
 {
   const probe = Buffer.from('LZMA round trip, with some repeated text. '.repeat(20) + '\x00\xff');
   const { lzmaDecode } = await import(pathToFileURL(path.join(ROOT, 'app/scripts/lib/lzma1.mjs')).href);
   ok('符号化器: リテラルだけの LZMA1 を、既存の復号が元に戻す', Buffer.compare(lzmaDecode(PROPS, lzmaLiterals(probe), probe.length), probe) === 0, true);
 }
 
-// 2. 偽の PE の import(32 ビットと 64 ビット)と、PE でない物
+// 2. ダミーの PE の import(32 ビットと 64 ビット)と、PE でない物
 ok('peImports: 64 ビットの PE の import を、小文字で、順に取る', m.peImports(fakePe(['KERNEL32.dll', 'OpenGL32.dll'])), ['kernel32.dll', 'opengl32.dll']);
 ok('peImports: 32 ビットの PE も取る', m.peImports(fakePe(['User32.dll'], { pe32: true })), ['user32.dll']);
 ok('peImports: PE でない物は空', m.peImports(Buffer.from('plain text, not a PE image, long enough to pass the length check')), []);
@@ -184,7 +184,7 @@ ok('hashed: 他の場所の other は計算しない。Plugins と Data の下�
   m.hashed('Shared\\x.ilfont', 'other'), m.hashed('Data\\t.flp', 'other'), m.hashed('Plugins\\x.txt', 'other'), m.hashed('Shared\\y.dll', 'dll'),
 ], [false, true, true, true]);
 
-// 3. 合成の NSIS を、表の道具で読む(CLI)
+// 3. 合成の NSIS を、表のツールで読む(CLI)
 const T = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-'));
 try {
   const inst = path.join(T, 'installer.exe');

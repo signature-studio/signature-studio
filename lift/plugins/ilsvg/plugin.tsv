@@ -1,0 +1,5 @@
+# ILSvg_x64.dll (Issue #1395): the DLL of the installer's Shared folder that the engine loads for the language files (the 126 that stopped the engine
+# with the language saved). Lifted as a real module. The engine loads it by its bare name (LoadLibraryW "ILSvg_x64.dll"), so the key is the bare name: fle_realmod_find compares it
+# with the normalized name. A helper (補助): a library that the engine loads, not a plugin of the Browser (no Plugin database entry).
+key	guest	role	sha256	size	hook	args	omit
+ilsvg_x64.dll	Shared\ILSvg_x64.dll	補助	92f76fefa88a8a70446492dc755324d2338bf382e11518e6f17d798f11342ba0	1504256	none	--pdata --reloc-seeds --rva-tables lift/plugins/ilsvg/rva-tables.txt	-

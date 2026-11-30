@@ -1,6 +1,6 @@
 ---
 draft: "022"
-title: "E 内蔵インストゥルメント(Generators。約 51 件。束ねた Sub-Issue は WAVES.md の第 2 波で起票)"
+title: "E 内蔵インストゥルメント(Generators。約 51 件。まとめた Sub-Issue は WAVES.md の第 2 波で起票)"
 type: Feature
 milestone: "M5 内蔵のエフェクトとインストゥルメント"
 parent: "018"
@@ -29,7 +29,7 @@ project: signature-studio/3
 
 ## Sub-Issue の一覧
 
-- (起票待ち。WAVES.md の第 2 波で PM が 3 件ずつ束ねて起票する)
+- (起票待ち。WAVES.md の第 2 波で PM が 3 件ずつまとめて起票する)
 
 ## 制約
 

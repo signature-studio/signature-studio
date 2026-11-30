@@ -21,6 +21,10 @@
 
 size_t trace_depth(void) __attribute__((weak));
 void trace_set_depth(size_t d) __attribute__((weak));
+int fle_callback_unwind_frame(uint64_t call_sp, uint64_t *outer_sp, uint64_t keep_g[8], unsigned char keep_x[160]) __attribute__((weak));
+void fle_callback_unwind_to(unsigned new_depth) __attribute__((weak));
+
+void *fle_xmm_native_ptr(void) { return &X[0]; }
 
 /* ---- constants (winnt.h values; the pages name them without numbers except where noted in the decision: S-seh-flag-values) ---- */
 #define EXC_NONCONTINUABLE 0x01u
@@ -424,8 +428,25 @@ static void unwind_one(uctx *c, frame_t *f, uint32_t want, const char *api)
     f->control_pc = pc;
     im = img_of(pc);
     if (!im) {
-        if (pc == FLE_CB_RETURN_ADDRESS)
+        if (pc == FLE_CB_RETURN_ADDRESS) {
+            uint64_t outer_sp = 0, keep_g[8];
+            unsigned char keep_x[10 * 16];
+            if (fle_callback_unwind_frame && fle_callback_unwind_frame(rsp, &outer_sp, keep_g, keep_x) && outer_sp != 0) {
+                uint64_t outer_rip = ld64(outer_sp);
+                if (outer_rip != 0 && (outer_rip == FLE_CB_RETURN_ADDRESS || img_of(outer_rip) != NULL)) {
+                    static const unsigned nv[8] = { 3, 5, 6, 7, 12, 13, 14, 15 };
+                    unsigned k;
+                    for (k = 0; k < 8; k++) c->g[nv[k]] = keep_g[k];
+                    for (k = 0; k < 10; k++) memcpy(&c->x[6 + k], keep_x + 16u * k, 16);
+                    f->establisher = outer_sp;
+                    f->entry_sp = outer_sp;
+                    c->rip = outer_rip;
+                    c->g[4] = outer_sp + 8;
+                    return;
+                }
+            }
             stop_at(api, "the exception reaches the return address of a function that the runtime called (fle_call_guest, a host callback): an exception that crosses a host callback is not modelled (decision 0132)", pc);
+        }
         stop_at(api, "ControlPc is in no mapped image, so no unwind data exists for it", pc);
     }
     f->image_base = im->base;
@@ -797,7 +818,8 @@ void fle_seh_unwind_ex(void)
             landed_record(d->code, d->flags, target_ip);
             fle_seh_top = reg;
             fle_landing_top = reg->landing;
-            fle_callback_depth_set(reg->cbdepth);
+            if (fle_callback_unwind_to) fle_callback_unwind_to(reg->cbdepth);
+            else fle_callback_depth_set(reg->cbdepth);
             if (trace_set_depth) trace_set_depth(reg->tdepth);
             fle_seh_cur = NULL;
             _longjmp(reg->jb, 1);

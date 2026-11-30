@@ -1,6 +1,6 @@
-# wine での煙テストの記録（仕様の確認ではない）
+# wine でのスモークテストの記録（仕様の確認ではない）
 
-**これは wine の煙テストであり、実機 Windows の値ではない。ここに出る値（OS 版、ロケール、API の戻り値）は wine の実装・このマシンの設定の値で、A2b の「仕様確認」には使えない。** 実機 Windows での実行は**未確認**（まだ誰も実行していない）。MSVC でのビルドも**未確認**。観測ファイル（`observed.tsv`）は wine のものなのでリポジトリに置いていない。
+**これは wine のスモークテストであり、実機 Windows の値ではない。ここに出る値（OS 版、ロケール、API の戻り値）は wine の実装・このマシンの設定の値で、A2b の「仕様確認」には使えない。** 実機 Windows での実行は**未確認**（まだ誰も実行していない）。MSVC でのビルドも**未確認**。観測ファイル（`observed.tsv`）は wine のものなのでリポジトリに置いていない。
 
 作業日: 2026-10-28。リポジトリ: ブランチ main、HEAD e071fc0（ワークツリーは未コミットの追加のみ）。
 
@@ -16,7 +16,7 @@
 |---|---|
 | ビルド | `x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type replay.c`: 警告・エラーなし。`-std=c99 -pedantic -fsyntax-only` も通る。`clang --target=x86_64-w64-mingw32 -isystem /usr/x86_64-w64-mingw32/include -fsyntax-only -Wall -Wextra` も通る。**MSVC の `cl` は無いので未確認**（`clang --target=x86_64-pc-windows-msvc` は Windows SDK が無く `windows.h` が見つからず検査できなかった） |
 | 構造体配置の静的検査 | `layout_check.c`（76 個の sizeof/offsetof の `_Static_assert`）がコンパイルできた。**作る途中で 2 件の誤りを見つけた**: LOGFONTW の 25 バイト目は `lfClipPrecision`（`lfQuality` は 26 バイト目）、`sizeof(CPINFO)` は 20。トレースの decoder（`fleanalyze.py`）は 25 バイト目を `quality` と表示していた（トレース側の誤表示。`compare.py` の `TRACE_ALIAS` で吸収し、`replay.c` は `clip=`/`quality=` を正しい位置から出す） |
-| ホワイトリスト | `--list-whitelist`: 174 種（トレースの 153 種＋補助 21 種）。`gen_cases.py --whitelist` で、ケースが使う API はすべてホワイトリストにあり、ホワイトリストにあって使われない API は無いことを確認 |
+| ホワイトリスト | `--list-whitelist`: 174 種類（トレースの 153 種類＋補助 21 種類）。`gen_cases.py --whitelist` で、ケースが使う API はすべてホワイトリストにあり、ホワイトリストにあって使われない API は無いことを確認 |
 | 完走 | ケース 2,144 件、約 1〜2 秒（2 回測って 0.9 秒と 2.2 秒）、終了コード 0。`status`: ok 2,126、skip:policy 18（RegCloseKey 14＝wine にそのキーが無くて開けなかった、FreeLibrary 1＝2 回目、GetModuleHandle* 2＝許可リスト外の名前の拒否確認、DeleteObject 1＝ストックオブジェクトの拒否確認）。クラッシュ 0 |
 | 同一性 | 同じ入力で 2 回走らせた出力は、ポインタ・ハンドルの値を除いて同じ（`compare.py --observed-manifest` で「差のあるケース無し」） |
 | クラッシュからの再開 | 故意に壊した 1 件（`CharLowerBuffW` に不正ポインタ）で `crash:0xc0000005` の行が書かれ、終了コード 3。`--resume` で次のケースから最後まで続けられた |

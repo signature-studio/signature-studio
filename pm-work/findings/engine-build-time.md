@@ -1,6 +1,6 @@
 # fe-build engine の build 時間(Issue #1568)
 
-結論: engine total は、基準 2,636.6 s(約 44 分)から、変更後 1,799.6 s(約 30 分)になった。受け入れの 3,600 s 以下を満たす。engine.wasm の sha256 は、取り込み前の tree で基準と一致する(出力は変わっていない)。取り込み後の tree(upstream の変更を含む)の sha256 は基準と違う。その違いは upstream 由来(4 を参照)。取り込み後の tree も 1,774.1 s で受け入れの式を通った。この runner では、基準の時点で既に 3,600 s の内だった(依頼時点の 60〜110 分の実測より速い日)。変更の効きは、その余裕を増やすこと、直列の段の CPU の使い方を変えたこと。
+結論: engine total は、基準 2,636.6 s(約 44 分)から、変更後 1,799.6 s(約 30 分)になった。受け入れの 3,600 s 以下を満たす。engine.wasm の sha256 は、取り込み前の tree で基準と一致する(出力は変わっていない)。取り込み後の tree(upstream の変更を含む)の sha256 は基準と違う。その違いは upstream 由来(4 を参照)。取り込み後の tree も 1,774.1 s で受け入れの式を通った。この runner では、基準の時点で既に 3,600 s の内だった(依頼時点の 60〜110 分の実測より速い日)。変更の効きは、その余裕を増やすこと、直列ステップの CPU の使い方を変えたこと。
 
 ## 1 測り方
 
@@ -11,7 +11,7 @@
 - 変更の commit: f68d2d97(a)、a90d6bf0(b)、142982fa(c)、所見 1c8495ec。
 - 取り込み後: origin/main を `git pull --no-rebase --no-edit` で取り込んだ(merge 19322f35。衝突なし)。取り込み後の tree で、受け入れの式を、前景で、冷えた状態から再実行: build 09:11 UTC、engine の終了 09:41 UTC(1,774.1 s)、bundle の終了 10:02 UTC、起動確認 engine-idle。段の表は 2 の「取り込み後」の行を見る。
 
-## 2 段の表
+## 2 段階の表
 
 段の名前は、括弧の内訳を省いた(compile は「rt 92・h 14・gen 58・b2d 1、計 165 step」)。CPU は段の間の増分で、4 cpu に対する割合。
 
@@ -69,29 +69,29 @@
 - wasm-opt(84.2 s、CPU 80.8 %)。`link` の出力を読む 1 回の呼び出し。CPU は既に 80 % 程度で、並列化の余地は小さい。変えていない。
 - gen(80.9 s、CPU 24.7 %)。`fe-lift gen-all` の 1 プロセス。並列化は fe-lift の内部の変更が要るので、この Issue の範囲外。次の候補。
 - hybrid-n0 と compile の重ね: hybrid-n0 は object を読まないので重ねられる。ただし compile が CPU を 92 % 使うので、重ねても得るのは末尾の空きの数十秒と見込む。変えていない。
-- 出力に効かない段の除去: 候補は見つけていない。`units` は後続の段が使う一覧を作る(0 s)。`hybrid` の `Copy(wasm-func-names.tsv)` は、bundle が読むかを確かめていない。どちらも取り除いていない。
+- 出力に効かない段の除去: 候補は見つけていない。`units` は後続ステップが使う一覧を作る(0 s)。`hybrid` の `Copy(wasm-func-names.tsv)` は、bundle が読むかを確かめていない。どちらも取り除いていない。
 - 変えたのは、並列化と object の再利用(c)だけ。sha256 は変わっていない(4 で確認)。
 
 ## 4 engine.wasm の sha256
 
 - 基準: `c0a8c65bb63da76d1ca0790c6482142f16c0a7c3f2e181c9f1ef754e50651c58`
 - 変更後: `c0a8c65bb63da76d1ca0790c6482142f16c0a7c3f2e181c9f1ef754e50651c58`(一致)
-- 取り込み後の tree(merge 19322f35): engine.wasm の sha256 は `3aa8e4c7fbe6d35a32e28d3cbb2b52d951c3c9e402fbbe598f7e16890bfe7fb9`。基準と違う。違いは取り込みで入った upstream の変更による: `git diff 1c8495ec HEAD -- lift` の 26 ファイル(`lift/crates/fe-wasmgen/src/lower.rs` と `lib.rs`、`lift/harness/hyb/n0.args` の `--hybrid-mx` の削除、`hybrid()` の `--hybrid-mx` の削除、`lift/harness/hyb/lists/lowered-fruity_delay2.txt` の追加、runtime の C など)。この所見の sha256 一致は、取り込み前の tree で確かめた。取り込み後の tree で (b)(c) だけを外した基準 build は取っていない(6)。取り込み後の段の値: hybrid-n0 226.5 s、hybrid 459.1 s、compile 414.3 s、link 323.5 s、wasm-opt 78.6 s、engine total 1,774.1 s(冷えた状態)。
+- 取り込み後の tree(merge 19322f35): engine.wasm の sha256 は `3aa8e4c7fbe6d35a32e28d3cbb2b52d951c3c9e402fbbe598f7e16890bfe7fb9`。基準と違う。違いは取り込みで入った upstream の変更による: `git diff 1c8495ec HEAD -- lift` の 26 ファイル(`lift/crates/fe-wasmgen/src/lower.rs` と `lib.rs`、`lift/harness/hyb/n0.args` の `--hybrid-mx` の削除、`hybrid()` の `--hybrid-mx` の削除、`lift/harness/hyb/lists/lowered-fruity_delay2.txt` の追加、runtime の C など)。この所見の sha256 一致は、取り込み前の tree で確かめた。取り込み後の tree で (b)(c) だけを外した基準 build は取っていない(6)。取り込み後続ステップ階の値: hybrid-n0 226.5 s、hybrid 459.1 s、compile 414.3 s、link 323.5 s、wasm-opt 78.6 s、engine total 1,774.1 s(冷えた状態)。
 - 補足: (c) で `-MMD -MF` を compile に足した。その object が基準の object と一致することも、個別に確かめた(`lift/runtime/fle_acm.c` の object と、`lift/out-app/gen/src/m1-00.c` の object を、同じ引数で再コンパイルし、基準の object と sha256 が一致)。
 
 ## 5 コンパイルの結果の再利用(c。実装済み。受け入れは冷えた状態で測った)
 
-実装は `lift/crates/fe-build/src/main.rs`(commit 142982fa)。対象は、`compile`(`compile_unit`)、`compile-extra`(`CompileList`)、`blend2d-compile`(`blend2d_compile_steps`)の compile。計画の表示の文字は従来の `Run` と同じで、計画の試験の期待値は変えていない。
+実装は `lift/crates/fe-build/src/main.rs`(commit 142982fa)。対象は、`compile`(`compile_unit`)、`compile-extra`(`CompileList`)、`blend2d-compile`(`blend2d_compile_steps`)の compile。計画の表示の文字は従来の `Run` と同じで、計画のテストの期待値は変えていない。
 
-- 鍵は 2 段:
+- キーは 2 段階:
   - prekey = sha256(`emcc --version` の出力、引数の各行、`@file` の内容、ソースの sha256)。
-  - 鍵 = sha256(prekey、依存ヘッダの sha256 の列)。依存ヘッダは `-MMD -MF` の make 形式から取る(継続行をつなぐ。エスケープや別の target、読めないファイルがあれば、その compile は保存しない)。
+  - キー = sha256(prekey、依存ヘッダの sha256 の列)。依存ヘッダは `-MMD -MF` の make 形式から取る(継続行をつなぐ。エスケープや別の target、読めないファイルがあれば、その compile は保存しない)。
 - 保存先: `lift/out-app/obj-cache/`(固定)。`<鍵>.o` が object、`<prekey>.headers` が前回の依存ヘッダの一覧。
-- 動き: `<prekey>.headers` が在り、その依存で鍵を作った `<鍵>.o` が在れば、複写する(コンパイルしない。`cache hit: <obj>` を出す)。無ければ、`-MMD -MF` を付けてコンパイルし、object と `.headers` を保存する。
+- 動き: `<prekey>.headers` が在り、その依存でキーを作った `<鍵>.o` が在れば、複写する(コンパイルしない。`cache hit: <obj>` を出す)。無ければ、`-MMD -MF` を付けてコンパイルし、object と `.headers` を保存する。
 - 冷えた build の結果: `obj-cache` に 458 組(`.o` 458、`.headers` 458)、容量 267 MB。
-- 効きの実測(温かいキャッシュで、同じ engine を再実行。08:47:26 → 09:10:00 UTC): 458 件すべて `cache hit`。compile 1.8 s(冷えた時 380.8 s)、compile-extra 0.4 s(21.7 s)、blend2d-compile 0.5 s(19.6 s)。3 段の合計は 2.7 s(冷えた時 422 s)。engine total は 1,353.6 s。engine.wasm の sha256 は基準と一致(`c0a8c65b…1c58`)。複写した object は、コンパイルした object と同じバイト列。
-- 一部の入力だけが変わった run では、変わった unit だけをコンパイルする(未測定。鍵の作りから見て、そうなる)。
-- runner 間での保存と復元(案。`.github/` は変えていない。PM 側の作業者が行う): `e2e.yml` の `fe-build engine` の前に `lift/out-app/obj-cache` を `runs-on/cache` で復元し、engine の後に保存する。キーは固定の接頭辞(例 `obj-cache-v1-`)で十分。鍵が内容の hash なので、古い entry は当たらないだけで害は無い。保存の容量は run ごとに増えるので、上限を決める(例: 最後に使われてから N 日の entry を消す)。
+- 効きの実測(温かいキャッシュで、同じ engine を再実行。08:47:26 → 09:10:00 UTC): 458 件すべて `cache hit`。compile 1.8 s(冷えた時 380.8 s)、compile-extra 0.4 s(21.7 s)、blend2d-compile 0.5 s(19.6 s)。3 段階の合計は 2.7 s(冷えた時 422 s)。engine total は 1,353.6 s。engine.wasm の sha256 は基準と一致(`c0a8c65b…1c58`)。複写した object は、コンパイルした object と同じバイト列。
+- 一部の入力だけが変わった run では、変わった unit だけをコンパイルする(未測定。キーの作りから見て、そうなる)。
+- runner 間での保存と復元(案。`.github/` は変えていない。PM 側の作業者が行う): `e2e.yml` の `fe-build engine` の前に `lift/out-app/obj-cache` を `runs-on/cache` で復元し、engine の後に保存する。キーは固定の接頭辞(例 `obj-cache-v1-`)で十分。キーが内容の hash なので、古い entry は当たらないだけで害は無い。保存の容量は run ごとに増えるので、上限を決める(例: 最後に使われてから N 日の entry を消す)。
 - 既知の限界: 依存ヘッダの検索の経路の変化(同じ名前の新しいファイルが先に見つかる)は検出しない。依存ヘッダの内容の変化は検出する。
 
 ## 6 確認できなかった物(理由つき)
@@ -101,5 +101,5 @@
 - 基準の 60〜110 分: この runner では再現しなかった(基準は 44 分)。依頼時点の実測との差は、runner の日による差と見る。
 - bundle と起動確認(取り込み前の tree。08:22:50 → 08:45:42 UTC、bundle の exit 0): 起動確認の結果は、state が engine-idle、standIn が false、error が null、elapsedMs が 13,208(20,000 以下)。取り込み後の tree でも、bundle(09:41 → 10:02 UTC)の exit 0、起動確認 engine-idle、standIn false、elapsedMs 10,172。
 - 取り込み後の tree の基準 build(取り込みの内容を入れたまま (b)(c) を外した build)は取っていない。時間の上限のため。取り込み後の sha256 の違いを (b)(c) のせいにしないための切り分けは、この所見では行っていない。
-- 試験: `cargo test -p fe-build` は 35 件すべて通った(`plans_match_recorded_texts`・`the_real_plan_has_its_stages_in_order`を含む。#1540 の 2 件も通った)。`cargo test -p fe-wasmgen --lib`(1 件)と `--bins`(7 件、hybrid の単体試験を含む)も通った。
-- `guard/flags.sh` と `guard/scan.sh` は、変更分に対して 0 件(この所見を書く前に確認。所見を書いた後の scan は、受け入れの式の最後の段)。
+- テスト: `cargo test -p fe-build` は 35 件すべて通った(`plans_match_recorded_texts`・`the_real_plan_has_its_stages_in_order`を含む。#1540 の 2 件も通った)。`cargo test -p fe-wasmgen --lib`(1 件)と `--bins`(7 件、hybrid の単体テストを含む)も通った。
+- `guard/flags.sh` と `guard/scan.sh` は、変更分に対して 0 件(この所見を書く前に確認。所見を書いた後の scan は、受け入れの式の最終ステップ)。

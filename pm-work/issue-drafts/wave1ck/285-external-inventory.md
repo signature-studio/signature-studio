@@ -18,19 +18,19 @@ project: "signature-studio/3"
 ## 背景
 
 - 入力は、3 つの zip である: `Fresh Air.Win.zip`・`GClipWin64.zip`・`Kilohearts Offline Installer.zip`(R2 の installers/ の下)。
-- extract の段は、`ci/r2-inspect.txt` の正規表現(Fresh Air|GClip|Kilohearts)に一致する key を R2 の一覧から選び、取り、照合し、zip を 1 段だけ展開して、結果を `lift/out-app/external-inspect/` に書く。この作業ジョブには、そのキャッシュが `lift/out-app/external-inspect/` として届く。
-- 届く物: `<zip の名前>.txt`(3 件)と、`<zip の名前から .zip を除いた名前>/`(展開の 1 段目。例: `Fresh Air.Win/`・`GClipWin64/`・`Kilohearts Offline Installer/`)。
-- `<zip の名前>.txt` の形: `key:`・`size-r2:`・`size-local:`・`size-match:`・`etag:`・`sha256-computed:`・`sha256-metadata-key:`・`sha256-metadata:`・`sha256-match:` の行。続けて `metadata:`(R2 のカスタムメタデータの項目。長い値と認証情報に見える値は省略して書く)・`zip-entries:`(zip の中の一覧)・`nested:`(展開の 1 段目にある入れ子の installer の一覧)。
-- SHA-256 の正は、R2 のカスタムメタデータの値(`sha256-metadata:`)である(依頼者の指示)。extract の段が、ダウンロードした物の計算値と照らし、`sha256-match: true` で一致を書く。`sha256-match` が `true` でない物は使わない(止まって報告する)。
-- 既存の外部(Serum 2・OTT・Vital)は、ci/artifacts.lock の installers/ の下の行で管理する。extract の段が取り、tools/external-inputs/check.mjs が照合する。新しい 3 件も、この表に入れる(作業 a)。
+- extract ステップは、`ci/r2-inspect.txt` の正規表現(Fresh Air|GClip|Kilohearts)に一致する key を R2 の一覧から選び、取り、照合し、zip を 1 ステップだけ展開して、結果を `lift/out-app/external-inspect/` に書く。この作業ジョブには、そのキャッシュが `lift/out-app/external-inspect/` として届く。
+- 届く物: `<zip の名前>.txt`(3 件)と、`<zip の名前から .zip を除いた名前>/`(展開の 1 ステップ目。例: `Fresh Air.Win/`・`GClipWin64/`・`Kilohearts Offline Installer/`)。
+- `<zip の名前>.txt` の形: `key:`・`size-r2:`・`size-local:`・`size-match:`・`etag:`・`sha256-computed:`・`sha256-metadata-key:`・`sha256-metadata:`・`sha256-match:` の行。続けて `metadata:`(R2 のカスタムメタデータの項目。長い値と認証情報に見える値は省略して書く)・`zip-entries:`(zip の中の一覧)・`nested:`(展開の 1 ステップ目にある入れ子の installer の一覧)。
+- SHA-256 の正は、R2 のカスタムメタデータの値(`sha256-metadata:`)である(依頼者の指示)。extract ステップが、ダウンロードした物の計算値と照らし、`sha256-match: true` で一致を書く。`sha256-match` が `true` でない物は使わない(止まって報告する)。
+- 既存の外部(Serum 2・OTT・Vital)は、ci/artifacts.lock の installers/ の下の行で管理する。extract ステップが取り、tools/external-inputs/check.mjs が照合する。新しい 3 件も、この表に入れる(作業 a)。
 - 外部のプラグインを FL のゲストで使う経路は、#1569(OTT を FL のゲストから読めるかの測定)の結果で決まる。この Issue は、その判断の材料(一覧・形・見込み)を出す。
-- 参考: `pm-work/findings/c5-ott-1337.md`(3 節: mnemonic の数え方)・`pm-work/findings/plugin-architecture-limits.md`(2.2 節: GLOBAL_BASE の像の領域の残り)・`pm-work/findings/vital-read-1338.md`(mnemonic outside minimal set の記録)。
+- 参考: `pm-work/findings/c5-ott-1337.md`(3 節: mnemonic の数え方)・`pm-work/findings/plugin-architecture-limits.md`(2.2 節: GLOBAL_BASE のイメージ領域の残り)・`pm-work/findings/vital-read-1338.md`(mnemonic outside minimal set の記録)。
 
 ## 読む物
 
-- `lift/out-app/external-inspect/` の `*.txt` の 3 件(全部)と、その展開(1 段目。全部)
+- `lift/out-app/external-inspect/` の `*.txt` の 3 件(全部)と、その展開(1 ステップ目。全部)
 - `ci/artifacts.lock`(5 列: key・size・SHA-256・ETag・用途。タブ区切り)・`tools/external-inputs/check.mjs`
-- `tools/fl-installer-extract.mjs`(入れ子の installer の取り出しの道具。先頭の注釈で、扱う形式を確かめる)
+- `tools/fl-installer-extract.mjs`(入れ子の installer の取り出しのツール。先頭のコメントで、扱う形式を確かめる)
 - `pm-work/findings/c5-ott-1337.md`(3 節)・`pm-work/findings/plugin-architecture-limits.md`(2.2 節)・`pm-work/findings/vital-read-1338.md`
 - `lift/crates/fe-lift/`(`fe-lift lift <PE> <OUT.c> --pdata` の使い方)
 
@@ -39,7 +39,7 @@ project: "signature-studio/3"
 ### 0. 準備
 
 - 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-- `lift/out-app/external-inspect/` が無い、または `*.txt` が 3 件揃わないときは、作業は止まり、報告に書く(extract の段が作る物である)。
+- `lift/out-app/external-inspect/` が無い、または `*.txt` が 3 件揃わないときは、作業は止まり、報告に書く(extract ステップが作る物である)。
 
 ### a. ci/artifacts.lock に 3 行を足す
 
@@ -56,7 +56,7 @@ project: "signature-studio/3"
 ### c. 入れ子の installer を取り出す(取れる物は取り出す)
 
 - 入れ子の installer の形式を、先頭のバイト列で判定する(`od -A x -t x1z -N 64 <file>` が使える。`file` が在れば使ってよい)。NSIS は "NullsoftInst" の文字列を含む。Inno Setup は "Inno Setup Setup Data" の文字列を含む。MSI は先頭が `d0 cf 11 e0`。
-- 取り出しの道具: NSIS は `tools/fl-installer-extract.mjs` を使う(使い方は先頭の注釈)。Inno Setup は、`innoextract` が在るかを確かめ、在れば使う。無ければ「確認できない: 道具が無い」と書く。道具は新しく入れない。
+- 取り出しのツール: NSIS は `tools/fl-installer-extract.mjs` を使う(使い方は先頭のコメント)。Inno Setup は、`innoextract` が在るかを確かめ、在れば使う。無ければ「確認できない: ツールが無い」と書く。ツールは新しく入れない。
 - 取り出した物は、`lift/out-app/external-inspect/extracted/<zip の名前>/` に置く(lift/out-app は git の対象外)。
 - 取り出せなかった物は、理由を 1 件ずつ報告に書く。
 
@@ -69,11 +69,11 @@ project: "signature-studio/3"
 
 次の節を、この順に書く。
 
-1. 測り方(取り出しの道具と、そのバージョン。`date -u`・nproc・loadavg)
+1. 測り方(取り出しのツールと、そのバージョン。`date -u`・nproc・loadavg)
 2. 3 つの zip の表(key・size・SHA-256 の照合の結果・中身の一覧)
 3. プラグインの一覧(名前・形式・大きさ・PE の形)
 4. lift の見込み: プラグインごとに、易・中・難のいずれか。根拠(d の表の値と、既存の所見の値)を添える。
-5. GLOBAL_BASE の像の領域: 取り出せた PE の SizeOfImage の和(MB)。`pm-work/findings/plugin-architecture-limits.md` の 2.2 節の残り(約 21 MB)に入るかを書く。入らないなら、「領域の拡大が先に要る」と書く。
+5. GLOBAL_BASE のイメージ領域: 取り出せた PE の SizeOfImage の和(MB)。`pm-work/findings/plugin-architecture-limits.md` の 2.2 節の残り(約 21 MB)に入るかを書く。入らないなら、「領域の拡大が先に要る」と書く。
 6. 確認できなかった物(理由つき)
 7. 行頭の `recommend:` の行を 1 つ。次の Issue の案を 1 行で書く。
 
@@ -105,12 +105,12 @@ test -f pm-work/findings/external-inventory-2026-11.md && test -f inputs/externa
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・旗を足さない。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・フラグを足さない。
 - Python と OCR を使わない。
 - ベンダー名と Cloudflare の識別子を、ファイルにも報告にも書かない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author`・`GIT_*` を使わない。commit に AI の行を付けない。`[skip ci]` を書かない。
 - `git stash` を使わない。ブランチを作らない。一時ファイルは `.tmp-*` に置き、終わったら自分の物だけ消す。リポジトリの外に作らない。
-- R2 に触れない(作業ジョブは R2 の鍵を持たない)。取り出した物は commit しない(lift/out-app は git の対象外)。所見には、取り出した物の要約(名前・大きさ・ハッシュ)だけを書く。
+- R2 に触れない(作業ジョブは R2 のキーを持たない)。取り出した物は commit しない(lift/out-app は git の対象外)。所見には、取り出した物の要約(名前・大きさ・ハッシュ)だけを書く。
 - ci/artifacts.lock の既存の 4 行は変えない。
 
 ## 他のタスクとの関係

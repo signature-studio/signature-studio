@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // tools/plugin-hooks/detect.mjs [OUT.tsv] | --check : 内蔵のプラグインの DLL から、Delphi の実行時が自分の関数に書く hook 点(3 つの RVA と先頭 5 バイト)を検出する(#1344)。
-// 規則は、Fruity Balance・Fruity Filter・Fruity Delay 2 の実物で見つけた形。注釈は lift/harness/hooks/fruity-delphi-effect-hook-points.txt、導入は patches/mt3w/0313/impl/0313-g9a-balance-module.diff。
+// 規則は、Fruity Balance・Fruity Filter・Fruity Delay 2 の実物で見つけた形。コメントは lift/harness/hooks/fruity-delphi-effect-hook-points.txt、導入は patches/mt3w/0313/impl/0313-g9a-balance-module.diff。
 // 組: lea r8,[rip+d](4C 8D 05 d32)は対象の VA、lea r9,[rip+d](4C 8D 0D d32)は置き換えの VA を置く。lea r9 は lea r8 の終わりから 16 バイト以内。
-//     lea r9 の次に来る最初の call rel32(E8 d32)が構築関数を呼ぶ。call は lea r8 の先頭から 48 バイト以内。間の命令は問わない(Balance は mov byte [rsp+0x20],0 が入る)。
+//     lea r9 の次に来る最初の call rel32(E8 d32)がコンストラクタを呼ぶ。call は lea r8 の先頭から 48 バイト以内。間の命令は問わない(Balance は mov byte [rsp+0x20],0 が入る)。
 //     VA は PE ヘッダの ImageBase と RVA から作り、対象の RVA は VA から ImageBase を引いて出す。0x400000 は決め打ちしない。
-// 候補: 組を呼び出し先(構築関数)ごとに数え、ちょうど 3 組を持つ呼び出し先。対象の RVA を昇順に並べたものが hook 1〜3。
+// 候補: 組を呼び出し先(コンストラクタ)ごとに数え、ちょうど 3 組を持つ呼び出し先。対象の RVA を昇順に並べたものが hook 1〜3。
 // 確かめ: (i) 対象が .pdata の関数の先頭(RUNTIME_FUNCTION の BeginAddress)。(ii) 対象の先頭 5 バイトが 55 56 53 c6 44 / 53 48 83 ec 20 / 55 48 83 ec 50 のいずれか。
-//         (iii) 構築関数から 2 段以内に kernel32!VirtualProtect の呼び出しが在る。構築関数が直接、VirtualProtect の thunk(IAT を jmp する ff 25 の stub)を呼ぶ(1 段)か、
-//         構築関数が呼ぶ関数の中で呼ぶ(2 段)。Balance: 構築関数 0x5c2d70 → 0x5c2ef0 → thunk 0x41d5b0。
-//         同じ規則で 3 組を持つ呼び出し先が複数あるときは、(i)(ii)(iii) を全部満たす物を採る(残りは対象が .pdata の先頭でなく、データの番地を指す)。
+//         (iii) コンストラクタから 2 段階以内に kernel32!VirtualProtect の呼び出しが在る。コンストラクタが直接、VirtualProtect の thunk(IAT を jmp する ff 25 の stub)を呼ぶ(1 ステップ)か、
+//         コンストラクタが呼ぶ関数の中で呼ぶ(2 段階)。Balance: コンストラクタ 0x5c2d70 → 0x5c2ef0 → thunk 0x41d5b0。
+//         同じ規則で 3 組を持つ呼び出し先が複数あるときは、(i)(ii)(iii) を全部満たす物を採る(残りは対象が .pdata の先頭でなく、データのアドレスを指す)。
 // 確信: 高 = 候補が 1 件あり、(i)(ii)(iii) を満たす。中 = 候補はあるが (i)(ii)(iii) のどれかが外れる、または満たす候補が複数。低 = 3 組の呼び出し先が無い(RVA と先頭 5 バイトは空)。
-// 読む物: 木の中の DLL(lift/out-app/host-extra/plugins。MANIFEST.tsv の大きさと SHA-256 で照合する)と inputs/plugin-classes.tsv(本体 で hook の要否 が 要 か 既存 の行)。
-// 出力: inputs/plugin-hooks.tsv(TAB 区切り。見出しは HEADER、行は plugin-classes.tsv の順)。--check は、表の形と行(a)、注釈の 3 件との一致(b)、検出し直した値との一致(c)を確かめる。
+// 読む物: ツリーの中の DLL(lift/out-app/host-extra/plugins。MANIFEST.tsv の大きさと SHA-256 で照合する)と inputs/plugin-classes.tsv(本体 で hook の要否 が 要 か 既存 の行)。
+// 出力: inputs/plugin-hooks.tsv(TAB 区切り。見出しは HEADER、行は plugin-classes.tsv の順)。--check は、表の形と行(a)、コメントの 3 件との一致(b)、検出し直した値との一致(c)を確かめる。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -204,16 +204,16 @@ export function detect(img) {
   const full = judged.filter((j) => score(j) === 3);
   const pick = full[0] ?? judged.reduce((best, j) => (score(j) > score(best) ? j : best));
   const others = judged.filter((j) => j !== pick);
-  const vpText = pick.vp === null ? '無し' : pick.vp.depth === 1 ? '1 段(構築関数が直接呼ぶ)' : `2 段(経由 ${hex(pick.vp.via)})`;
-  const basis = `構築関数 ${hex(pick.callee)} を 3 回呼ぶ(組 3 件)。VirtualProtect: ${vpText}`;
+  const vpText = pick.vp === null ? '無し' : pick.vp.depth === 1 ? '1 段階(コンストラクタが直接呼ぶ)' : `2 段階(経由 ${hex(pick.vp.via)})`;
+  const basis = `コンストラクタ ${hex(pick.callee)} を 3 回呼ぶ(組 3 件)。VirtualProtect: ${vpText}`;
   const failed = CHECKS.filter(([k]) => !pick.checks[k]).map(([, t]) => t);
   if (full.length === 1) {
     const extra = others.length ? ` 同じ規則で 3 組を持つ他の呼び出し先 ${others.map((o) => hex(o.callee)).join('・')} は (i)(ii)(iii) を満たさず除いた。` : '';
     return { conf: '高', hooks: pick.hooks, bytes: pick.bytes, basis, note: `(i)(ii)(iii) を満たす。${extra}` };
   }
   const note = full.length > 1
-    ? `(i)(ii)(iii) を満たす呼び出し先が ${full.length} 件あり、最も低い番地 ${hex(pick.callee)} を採った。どれが hook の構築関数かを手で見る。`
-    : `外れ: ${failed.join('、')}。手で見る: 構築関数 ${hex(pick.callee)} の呼び出し先と、対象の番地の中身。`;
+    ? `(i)(ii)(iii) を満たす呼び出し先が ${full.length} 件あり、最も低いアドレス ${hex(pick.callee)} を採った。どれが hook のコンストラクタかを手で見る。`
+    : `外れ: ${failed.join('、')}。手で見る: コンストラクタ ${hex(pick.callee)} の呼び出し先と、対象のアドレスの中身。`;
   return { conf: '中', hooks: pick.hooks, bytes: pick.bytes, basis, note };
 }
 

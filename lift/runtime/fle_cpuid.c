@@ -6,7 +6,7 @@
  * - An EAX above the maximum basic leaf returns the data of the highest basic leaf.
  * - CPUID clears the high 32 bits of RAX, RBX, RCX, RDX (Intel 64).
  *
- * Decided here (作業者の判断, not fixed by the SDM):
+ * Decided here (実装上の判断, not fixed by the SDM):
  * - Maximum basic leaf = 1. Vendor string (leaf 0 EBX, ECX, EDX) = 0: no vendor claimed.
  * - Leaf 1 EAX (family/model/stepping) = 0 and EBX = 0: no CPU model claimed.
  * - Leaf 1 EDX (decision 0118, PROVISIONAL; decision 0009 answered SSE and SSE2 only): the x86-64 psABI says that "Any program can expect that an

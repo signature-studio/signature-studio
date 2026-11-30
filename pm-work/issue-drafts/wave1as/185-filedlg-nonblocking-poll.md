@@ -19,14 +19,14 @@ P3(再生中に音が途切れない)。main の今の版では、ファイル�
 
 - main の今の版(`lift/harness/web/filedlg/fle_filedlg_lib.js`): `fle_filedlg_host_pick__async: true`。`fle_filedlg_host_pick` は、回答が来るまで中断する(JSPI)。回答の文字列は、その中断から戻って読まれる。
 - 旧版の実測(ブランチの報告の記述): 97.8 MiB の評価用ファイルを回答した後、回答は約 544 秒後にワーカーで処理され、転送は 1.3／97.8 MiB で停滞した。ゲストのスレッドの切り替えは microtask の連鎖で続き、ホストの message の処理へ戻らなかった。
-- ブランチの版(`pm-work/findings/perf-windows-browser/patches/04-filedlg-nonsuspending-poll.patch`): `fle_filedlg_host_pick` は、回答を待たずに 0 を返す(要求は保留する)。新しく `fle_filedlg_host_poll`(JSPI の非同期)を足す。回答が未だなら、`setTimeout(0)` でホストの 1 つのタスクへ制御を返してから 0 を返す。C 側(`fle_filedlg.c`)は、回答が NULL の間 `fle_thread_sleep("filedlg", 1)` を呼びながら `poll` を繰り返す。ブランチの試験(`spec/filedlg-bridge.test.mjs`)は、保留・取消しの 1 回だけの消費・読込の完了の待ち・ホストへの制御の返却を確かめる。
+- ブランチの版(`pm-work/findings/perf-windows-browser/patches/04-filedlg-nonsuspending-poll.patch`): `fle_filedlg_host_pick` は、回答を待たずに 0 を返す(要求は保留する)。新しく `fle_filedlg_host_poll`(JSPI の非同期)を足す。回答が未だなら、`setTimeout(0)` でホストの 1 つのタスクへ制御を返してから 0 を返す。C 側(`fle_filedlg.c`)は、回答が NULL の間 `fle_thread_sleep("filedlg", 1)` を呼びながら `poll` を繰り返す。ブランチのテスト(`spec/filedlg-bridge.test.mjs`)は、保留・取消しの 1 回だけの消費・読込の完了の待ち・ホストへの制御の返却を確かめる。
 - 効果の根拠: 実測(旧版の停滞と、修正後の全量読込・非無音出力の確認。ブランチの報告)。ただし、音声の欠落の増分は、小規模なプロジェクトのダイアログの 10 秒間では検出されなかった(報告の記述)。
 
 ## 読む物
 
 - `lift/harness/web/filedlg/fle_filedlg_lib.js`(`fle_filedlg_host_pick`・`fleFileDlgAnswer`・`FleFileDlg`)
 - `lift/runtime/fle_filedlg.c`(`browser_picker`・`fle_filedlg_host_pick` の呼び出し・回答の読み)、`lift/runtime/fle_thread.h`(`fle_thread_sleep`)
-- `spec/filedlg-bridge.test.mjs`(main の版。ブランチの版の試験は、この行を写す形で足す)
+- `spec/filedlg-bridge.test.mjs`(main の版。ブランチの版のテストは、この行を写す形で足す)
 - `pm-work/findings/perf-windows-browser/patches/04-filedlg-nonsuspending-poll.patch`(ブランチの版。参考)
 
 ## やること
@@ -34,7 +34,7 @@ P3(再生中に音が途切れない)。main の今の版では、ファイル�
 1. `fle_filedlg_lib.js`: `fle_filedlg_host_pick` は同期で、回答を待たずに 0 を返す(`S.pending` を立て、要求を Module の `fleFileDlg` へ送る)。既に保留中の選択があれば、`CANCEL` を返す。回答(`fleFileDlgAnswer`)は、今のとおり、ファイルを読んで `S.pending.result` に文字列を置く。
 2. `fle_filedlg_host_poll`(JSPI の非同期): 結果が未だなら、`setTimeout(0)` でホストの 1 つのタスクへ制御を返す。結果があれば、その文字列を返し、`S.pending` を消す。結果が無ければ 0。
 3. `fle_filedlg.c` の `browser_picker`: `fle_filedlg_host_pick` の後、回答が NULL の間、`fle_thread_sleep("filedlg", 1)` を呼びながら `fle_filedlg_host_poll` を繰り返す。`fle_thread_sleep` が無い時は、今のとおり止めて理由を出す。
-4. 試験: `spec/filedlg-bridge.test.mjs` に、保留と取消しの 1 回だけの消費、読込の完了の待ち、ホストへの制御の返却(ゲストの sleep が仮想時間だけを進める時でも回答が届く)を足す。`wall_fpick1.rs` を動かす。
+4. テスト: `spec/filedlg-bridge.test.mjs` に、保留と取消しの 1 回だけの消費、読込の完了の待ち、ホストへの制御の返却(ゲストの sleep が仮想時間だけを進める時でも回答が届く)を足す。`wall_fpick1.rs` を動かす。
 
 ## 受け入れ
 
@@ -47,8 +47,8 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 - `spec/filedlg-bridge.test.mjs` と `wall_fpick1` が通る。
 - 起動の確認と流れ A〜D が全て合格(受け入れのとおり)。
 - `tools/ab/run.mjs` の `p3` が、回帰なしで `pass` が true(この Issue の操作は再生中のダイアログを含まない。回帰の確認だけ)。
-- 残す条件: 試験が、回答の届くことと、保留中の選択の消費が 1 回だけであることを示す。これが満たされないなら、取り消す。
-- 報告に書く: 試験の出力の行、流れ A〜D の 4 行、`p3` の 6 回の run の値と中央値。「達成」と書かず、「受理」か「差し戻し」を、出力の行で書く。
+- 残す条件: テストが、回答の届くことと、保留中の選択の消費が 1 回だけであることを示す。これが満たされないなら、取り消す。
+- 報告に書く: テストの出力の行、流れ A〜D の 4 行、`p3` の 6 回の run の値と中央値。「達成」と書かず、「受理」か「差し戻し」を、出力の行で書く。
 - 実機の評価用の大きいファイル(リポジトリに無い)での確認は、この Issue の受け入れに入らない。報告に、未確認と書く。
 
 ## 前回の試行で分かったこと
@@ -74,6 +74,6 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 
 ## 他のタスクとの関係
 
-- blocked_by: #{{180}}(計測の道具)。
+- blocked_by: #{{180}}(計測ツール)。
 - 衝突: #1409(Recent。`fle_filedlg` の系を触る。失敗している Issue のため、blocked_by にしていない。重なったら作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、直して、受け入れをもう一度通す)。
 - `spec/filedlg-bridge.test.mjs` は、main に無い。この Issue で新しく作る。

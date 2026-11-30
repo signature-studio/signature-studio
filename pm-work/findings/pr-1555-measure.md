@@ -1,4 +1,4 @@
-# PR #1555 の計測（P3 の A/B・P2 の最低 fps・計時器の試験・smoke）
+# PR #1555 の計測（P3 の A/B・P2 の最低 fps・タイマーの試験・smoke）
 
 Issue #1557 の所見。測定のみ。main には何も入れていない（この所見だけを commit する）。PR #1555 は閉じない・触らない・マージしない。
 
@@ -6,8 +6,8 @@ Issue #1557 の所見。測定のみ。main には何も入れていない（こ
 
 - PRHEAD: dd00c1fd42dc3fbe54c31e246ac4af5982fb04dc（PR #1555 の head。61 ファイル）
 - MAINSHA: c25a2c3ec880d07a781783b4fdaf42fc2e21b26e（取り込みの前の main の HEAD）
-- MERGEBASE: 332cbd66ab0639a1157489b5e003896adc62d320（base。製品の木はこれと同じ）
-- 作業の木: `git merge --no-commit --no-ff` の結果。衝突は無し。`git diff --cached --name-only` が PR の 61 件と一致した。
+- MERGEBASE: 332cbd66ab0639a1157489b5e003896adc62d320（base。製品のツリーはこれと同じ）
+- 作業ツリー: `git merge --no-commit --no-ff` の結果。衝突は無し。`git diff --cached --name-only` が PR の 61 件と一致した。
 - 測った時刻（UTC）: 開始 18:32。base の build 18:35–19:59、PR の build 20:01–21:01、起動 21:01、P3 の A/B 21:03–21:18、P2 の A/B 21:18–21:25、smoke 21:25–21:55、base の smoke（4k-dpr1）21:56–22:04、試験 21:55–22:08。所見の書き始めは 22:10。
 - 表示 Hz の上限（`app/src/engine/hz.ts`、120 → 300）は取り除かず、PR のまま測った。
 
@@ -20,10 +20,10 @@ Issue #1557 の所見。測定のみ。main には何も入れていない（こ
 | P3 の A/B: last60sUnderruns の PR の中央値 ≤ base の最大 + 4 | 合（0 ≤ 0 + 4） |
 | P3 の A/B 全体（`pass`） | 合（true） |
 | P2: minFps の PR の中央値 ≥ base の中央値（悪化していない） | **否**（PR 6.62 < base 11.26） |
-| P2 の道具の関門: minWindowFps の PR の中央値 ≥ base × 0.90 | **否**（6.62 < 10.13） |
-| P2 の道具の関門: inputToPresentMsP95 の PR の中央値 ≤ base × 1.20 | **否**（269.5 > 169.2） |
+| P2 のツールの関門: minWindowFps の PR の中央値 ≥ base × 0.90 | **否**（6.62 < 10.13） |
+| P2 のツールの関門: inputToPresentMsP95 の PR の中央値 ≤ base × 1.20 | **否**（269.5 > 169.2） |
 | P2: error null・inputRateOk（全 run） | 合 |
-| 計時器の試験（PR の版で赤、直しで緑） | 合（赤を確認。直しは commit していない。4 節） |
+| タイマーの試験（PR の版で赤、直しで緑） | 合（赤を確認。直しは commit していない。4 節） |
 | smoke 4k-dpr1（judge.jq） | **否**（file-open-demo がエンジン停止。base でも同じ件が落ちる。3 節） |
 | smoke 4k-dpr2（judge.jq） | **否**（同じ件。base は時間切れで未実施） |
 | smoke 4k-random（judge.jq、2 行） | **否**（両行とも同じ件。base は時間切れで未実施） |
@@ -60,7 +60,7 @@ nonSilentDelta は全 run で 1150（base と PR の同じ）。pcmRepeat8192 �
 | base の inputDropped | 75 | 73 | 85 | 75 |
 | PR の inputDropped | 0 | 0 | 0 | 0 |
 
-base と PR は交互に測った（base、PR、base、PR……）。どの run も error は null で inputRateOk は true。PR の悪化は 3 回すべてで同じ向きで、測定の順のずれでは説明できない。inputDropped が PR で 0 になる理由は確認していない（道具の定義では、後の移動に統合された入力も数える）。
+base と PR は交互に測った（base、PR、base、PR……）。どの run も error は null で inputRateOk は true。PR の悪化は 3 回すべてで同じ向きで、測定の順のずれでは説明できない。inputDropped が PR で 0 になる理由は確認していない（ツールの定義では、後の移動に統合された入力も数える）。
 
 ### bootMs（起動の elapsedMs。warm 3 回の中央値）
 
@@ -77,11 +77,11 @@ base と PR は交互に測った（base、PR、base、PR……）。どの run 
 | PR の 4k-random（2 行） | 不合格 | 各行 1 件: `file-open-demo`（同じ。両行とも SIGABRT） |
 | base（332cbd66）の 4k-dpr1 | 不合格 | 1 件: `file-open-demo`（同じ件。SIGABRT） |
 
-停止の中身: PR は「不正な番地への間接呼び出し（0x48002e3e48002e3e）」、base は「0x3c002a3a44002a3a」。どちらも、間接呼び出しの先に既知の関数の入口でない値が入ったもの。同じ種類の失敗で、PR だけに固有のものではない。base の 4k-dpr2・4k-random は時間切れで未実施。
+停止の中身: PR は「不正なアドレスへの間接呼び出し（0x48002e3e48002e3e）」、base は「0x3c002a3a44002a3a」。どちらも、間接呼び出しの先に既知の関数の入口でない値が入ったもの。同じ種類の失敗で、PR だけに固有のものではない。base の 4k-dpr2・4k-random は時間切れで未実施。
 
-## 4. 計時器の枠（`deadlineWait` / `cancelDeadlineWait`）
+## 4. タイマーフレーム（`deadlineWait` / `cancelDeadlineWait`）
 
-試験の内容: 同じ枠（16 枠の循環で、1 件目と 17 件目が同じ枠）に 2 つの待ちを置く。間に 15 件を作る。1 件目を取り消し、17 件目（期限 50 ms）が期限の近くで発火することを確かめる。対照の試験は、1 件目を取り消さない場合（発火すること）。試験のファイルは `app/test/unit/deadline-wait.test.ts`（全文を下に貼る）。PR の関数は、挙動を変えずに `app/src/engine/deadline-wait.ts` へ移してから試験した（`worker.ts` は import に変えただけ。差分は下）。
+テストの内容: 同じフレーム（16 フレームの循環で、1 件目と 17 件目が同じフレーム）に 2 つの待ちを置く。間に 15 件を作る。1 件目を取り消し、17 件目（期限 50 ms）が期限の近くで発火することを確かめる。対照のテストは、1 件目を取り消さない場合（発火すること）。テストのファイルは `app/test/unit/deadline-wait.test.ts`（全文を下に貼る）。PR の関数は、挙動を変えずに `app/src/engine/deadline-wait.ts` へ移してから試験した（`worker.ts` は import に変えただけ。差分は下）。
 
 **(i) PR の版の赤**（`npx vitest run test/unit/deadline-wait.test.ts`）:
 
@@ -98,7 +98,7 @@ AssertionError: expected -1 to be greater than or equal to 0
       Tests  1 failed | 1 passed (2)
 ```
 
-（期限の 50 ms を過ぎても 17 件目は発火しない（`firedAt` が -1 のまま）。取り消した 1 件目の `Atomics.notify` が、同じ枠の生きた 17 件目を `'ok'` で起こし、PR の版は `'ok'` では発火しないので、その待ちは二度と発火されない。対照の試験は緑のままで、試験の書き方の誤りではないことを示す。）
+（期限の 50 ms を過ぎても 17 件目は発火しない（`firedAt` が -1 のまま）。取り消した 1 件目の `Atomics.notify` が、同じフレームの生きた 17 件目を `'ok'` で起こし、PR の版は `'ok'` では発火しないので、その待ちは二度と発火されない。対照のテストは緑のままで、テストの書き方の誤りではないことを示す。）
 
 **(ii) 直し**（`app/src/engine/deadline-wait.ts` の `deadlineWait` だけ。`'ok'` で起きたとき、期限を過ぎていれば発火し、過ぎていなければ残りの時間で待ち直す）:
 
@@ -181,7 +181,7 @@ index 64330f7e..6e8d2114 100644
  let hzWanted: number | null = null;
 ```
 
-試験のファイル（新規。commit はしていない）:
+テストのファイル（新規。commit はしていない）:
 
 ```ts
 import { describe, expect, it } from 'vitest';
@@ -217,7 +217,7 @@ describe('deadlineWait', () => {
 });
 ```
 
-意味: 取り消しの不具合は、試験で再現した（赤）。実際の製品への影響（この不具合が P2 の悪化の原因か）は、この測定では分けて確かめていない（確認できない）。
+意味: 取り消しの不具合は、テストで再現した（赤）。実際の製品への影響（この不具合が P2 の悪化の原因か）は、この測定では分けて確かめていない（確認できない）。
 
 ## 5. 表示 Hz の上限（120 → 300）の扱い
 
@@ -228,21 +228,21 @@ describe('deadlineWait', () => {
 ## 6. 確認できなかった物（理由つき）
 
 - smoke の base の 4k-dpr2・4k-random: 時間切れで未実施。
-- `fe-lift` の試験の全件: 指定の 15 件（`--test` の一覧）だけを走らせた。それ以外は未実施。
-- `fe-lift` の失敗 4 件（PR と base で同じ）: `int_ext` の `movsx_matches_host`・`idiv_imul_matches_host`（比較の 6 番目のレジスタの値が、実行ごとに変わる番地に見える。原因は確かめていない）。`wall_fr3` の `a_caller_fle_reg_seed_does_not_seed_a_run_that_did_not_ask_for_it`（試験が読む `archive/harness-attic/a4-multi.sh` が、リポジトリに無い）と `a4_multi_refuses_reg_seed_without_the_fruity_build_or_with_a_bad_file`（終了コード 127 が返った。原因は確かめていない）。
+- `fe-lift` のテストの全件: 指定の 15 件（`--test` の一覧）だけを走らせた。それ以外は未実施。
+- `fe-lift` の失敗 4 件（PR と base で同じ）: `int_ext` の `movsx_matches_host`・`idiv_imul_matches_host`（比較の 6 番目のレジスタの値が、実行ごとに変わるアドレスに見える。原因は確かめていない）。`wall_fr3` の `a_caller_fle_reg_seed_does_not_seed_a_run_that_did_not_ask_for_it`（テストが読む `archive/harness-attic/a4-multi.sh` が、リポジトリに無い）と `a4_multi_refuses_reg_seed_without_the_fruity_build_or_with_a_bad_file`（終了コード 127 が返った。原因は確かめていない）。
 - 指示にあった `fe-build` の「main で既に落ちている 2 件」: PR でも base でも再現しなかった（34 件すべて通る）。
 - P2 の悪化の原因（どの変更か）: 確かめていない。
 - P2 の inputDropped が PR で 0 になる理由: 確かめていない。
 - smoke の `file-open-demo` の停止の原因: 確かめていない（base でも起きる）。
-- 音（`fruity_delay2` の Wasm 化と、elastique の seed）の耳での確認: 行っていない。道具の数値だけ。
-- x87・`lower.rs`・`lib.rs`・`hybrid.rs` の正しさ: 試験の範囲でしか確かめていない。
+- 音（`fruity_delay2` の Wasm 化と、elastique の seed）の耳での確認: 行っていない。ツールの数値だけ。
+- x87・`lower.rs`・`lib.rs`・`hybrid.rs` の正しさ: テストの範囲でしか確かめていない。
 - 起動の P1（10 秒以内）: PR は 11.4 秒で、届いていない。
 
 ## 7. 判定
 
 - P3（音声の途切れ）: 悪化なし。関門を満たす。
-- P2（1000 Hz の入力の下の最低 fps）: **悪化**。最低 fps は base の約 0.59 倍（11.26 → 6.62）、入力から提示までの P95 は約 1.9 倍（141 → 270 ms）、提示の回数は約 18 → 約 7 回/秒。道具の関門 2 つとも不合格。
+- P2（1000 Hz の入力の下の最低 fps）: **悪化**。最低 fps は base の約 0.59 倍（11.26 → 6.62）、入力から提示までの P95 は約 1.9 倍（141 → 270 ms）、提示の回数は約 18 → 約 7 回/秒。ツールの関門 2 つとも不合格。
 - smoke: PR の 3 行とも不合格。ただし base（332cbd66）でも同じ件が同じ種類の停止で落ちるので、PR だけの原因ではない。
-- 計時器の枠: 取り消しで生きた待ちが発火しない不具合を、試験で再現した（直しは試験の緑まで確かめたが、commit していない）。
+- タイマーフレーム: 取り消しで生きた待ちが発火しない不具合を、テストで再現した（直しはテストの緑まで確かめたが、commit していない）。
 
-recommend: マージしない（理由: P2 の最低 fps が base の約 0.59 倍で、道具の関門（0.90 倍）を下回る。入力から提示までの P95 が約 1.9 倍で、関門（1.20 倍）を超える。提示の回数が約 18 から約 7 回/秒に落ちる。smoke は PR の 3 行とも落ちるが、同じ件は base でも落ちる。計時器の枠の不具合は試験で再現した。P2 の悪化の原因を特定し、直してから測り直す必要がある）
+recommend: マージしない（理由: P2 の最低 fps が base の約 0.59 倍で、ツールの関門（0.90 倍）を下回る。入力から提示までの P95 が約 1.9 倍で、関門（1.20 倍）を超える。提示の回数が約 18 から約 7 回/秒に落ちる。smoke は PR の 3 行とも落ちるが、同じ件は base でも落ちる。タイマーフレームの不具合はテストで再現した。P2 の悪化の原因を特定し、直してから測り直す必要がある）

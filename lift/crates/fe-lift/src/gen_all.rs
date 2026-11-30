@@ -11,13 +11,15 @@
 //! Output in DIR: dll/<stem>.<base hex>.dll (rebased), src/fle-NN.c and src/fle-tables.txt, src/mK-NN.c and
 //! src/mK-tables.txt, common.c, realmod.c.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 const RESP_BASE: u64 = 0x7FF9_0000_0000;
 
-const USAGE: &str = "usage: fe-lift gen-all --modules TSV --fle-args FILE --host DIR --out DIR --split-bytes N [--omit-list FILE] [--extra-rows FILE]";
+const USAGE: &str = "usage: fe-lift gen-all --modules TSV --fle-args FILE --host DIR --out DIR --split-bytes N [--omit-list FILE] [--separate-omit FILE] [--extra-rows FILE]";
 
 struct Module {
     name: String,
@@ -40,7 +42,7 @@ pub fn main(argv: &[String]) -> ExitCode {
 
 fn run(argv: &[String]) -> Result<(), String> {
     let (mut modules, mut fle_args, mut host, mut out) = (None, None, None, None);
-    let (mut split, mut omit, mut extra_rows): (Option<usize>, Option<String>, Option<String>) = (None, None, None);
+    let (mut split, mut omit, mut sep_omit_path, mut extra_rows): (Option<usize>, Option<String>, Option<String>, Option<String>) = (None, None, None, None);
     let mut i = 0;
     while i < argv.len() {
         let v = argv.get(i + 1).ok_or_else(|| format!("{} needs a value\n{USAGE}", argv[i]))?.clone();
@@ -51,6 +53,7 @@ fn run(argv: &[String]) -> Result<(), String> {
             "--out" => out = Some(v),
             "--split-bytes" => split = Some(v.parse::<usize>().map_err(|_| format!("bad --split-bytes {v}"))?),
             "--omit-list" => omit = Some(v),
+            "--separate-omit" => sep_omit_path = Some(v),
             "--extra-rows" => extra_rows = Some(v),
             _ => return Err(format!("unknown option {}\n{USAGE}", argv[i])),
         }
@@ -79,40 +82,83 @@ fn run(argv: &[String]) -> Result<(), String> {
     fs::create_dir_all(&dll_dir).map_err(|e| format!("{dll_dir}: {e}"))?;
     fs::create_dir_all(&src_dir).map_err(|e| format!("{src_dir}: {e}"))?;
 
-    // The rebase (fe-pe rebase, the same function): the module files at their base.
-    let mut rebased = Vec::new();
-    for m in &mods {
-        let src = format!("{host}/{}", m.src);
-        let data = fs::read(&src).map_err(|e| format!("{src}: {e}"))?;
-        let (bytes, _) = fe_pe::rebase::rebase(&data, m.base).map_err(|e| format!("{src}: {e}"))?;
-        let path = format!("{dll_dir}/{}.{:x}.dll", stem(&m.src), m.base);
-        fs::write(&path, bytes).map_err(|e| format!("{path}: {e}"))?;
-        rebased.push(path);
+    // Rebase and lift FLEngine and all modules in parallel (largest inputs first for load balance),
+    // then read and merge tables in exact module order for deterministic common.c and realmod.c.
+    let fle_in = format!("{host}/binaries/win64/FLEngine_x64.dll");
+    let mut prefixes = Vec::with_capacity(mods.len() + 1);
+    prefixes.push(format!("{src_dir}/fle"));
+    for k in 0..mods.len() {
+        prefixes.push(format!("{src_dir}/m{}", k + 1));
     }
 
-    let fle_in = format!("{host}/binaries/win64/FLEngine_x64.dll");
-    let mut prefixes = vec![format!("{src_dir}/fle")];
-    lift_one(&fle_in, &prefixes[0], &fle_argv, split, omit.as_deref())?;
-    for k in 0..mods.len() {
-        let prefix = format!("{src_dir}/m{}", k + 1);
-        lift_one(&rebased[k], &prefix, &mod_argv[k], split, omit.as_deref())?;
-        prefixes.push(prefix);
+    enum Job<'a> {
+        Fle { input: String, prefix: String, args: &'a [String] },
+        Mod { src: String, base: u64, rebased: String, prefix: String, args: &'a [String] },
     }
+    let mut jobs: Vec<(u64, Job<'_>)> = Vec::with_capacity(mods.len() + 1);
+    let fle_sz = fs::metadata(&fle_in).map(|m| m.len()).unwrap_or(u64::MAX);
+    jobs.push((fle_sz, Job::Fle { input: fle_in, prefix: prefixes[0].clone(), args: &fle_argv }));
+    for (k, m) in mods.iter().enumerate() {
+        let src = format!("{host}/{}", m.src);
+        let sz = fs::metadata(&src).map(|md| md.len()).unwrap_or(0);
+        let rebased = format!("{dll_dir}/{}.{:x}.dll", stem(&m.src), m.base);
+        jobs.push((sz, Job::Mod { src, base: m.base, rebased, prefix: prefixes[k + 1].clone(), args: &mod_argv[k] }));
+    }
+    jobs.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(jobs.len().max(1));
+    let omit_ref = omit.as_deref();
+    let sep_omit_ref = sep_omit_path.as_deref();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::SeqCst);
+                let Some((_, job)) = jobs.get(idx) else { break };
+                let res = match job {
+                    Job::Fle { input, prefix, args } => lift_one(input, prefix, args, split, omit_ref, sep_omit_ref),
+                    Job::Mod { src, base, rebased, prefix, args } => (|| -> Result<(), String> {
+                        let data = fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+                        let (bytes, _) = fe_pe::rebase::rebase(&data, *base).map_err(|e| format!("{src}: {e}"))?;
+                        fs::write(rebased, bytes).map_err(|e| format!("{rebased}: {e}"))?;
+                        lift_one(rebased, prefix, args, split, omit_ref, sep_omit_ref)
+                    })(),
+                };
+                if let Err(msg) = res {
+                    let mut g = failed.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.is_none() {
+                        *g = Some(msg);
+                    }
+                    next.store(jobs.len(), Ordering::SeqCst);
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(msg) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(msg);
+    }
+
+    let sep_omit = match sep_omit_ref {
+        Some(p) => fe_lift::split::parse_omit(&fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?)?,
+        None => BTreeSet::new(),
+    };
 
     let mut tables = Vec::new();
     for p in &prefixes {
         let path = format!("{p}-tables.txt");
         tables.push(fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?);
     }
-    let common = merge(&tables, extra_rows.as_deref())?;
+    let common = merge(&tables, extra_rows.as_deref(), &sep_omit)?;
     fs::write(format!("{out}/common.c"), common).map_err(|e| format!("{out}/common.c: {e}"))?;
     fs::write(format!("{out}/realmod.c"), realmod(&mods)).map_err(|e| format!("{out}/realmod.c: {e}"))?;
     println!("gen-all: {} modules, {} tables merged", mods.len(), tables.len());
     Ok(())
 }
 
-/// One `fe-lift lift FILE PREFIX ... --split-bytes N [--omit-list F]` call through `lift_main`.
-fn lift_one(input: &str, prefix: &str, args: &[String], split: usize, omit: Option<&str>) -> Result<(), String> {
+/// One `fe-lift lift FILE PREFIX ... --split-bytes N [--omit-list F] [--separate-omit F]` call through `lift_main`.
+fn lift_one(input: &str, prefix: &str, args: &[String], split: usize, omit: Option<&str>, sep_omit: Option<&str>) -> Result<(), String> {
     let mut v: Vec<String> = vec!["fe-lift".into(), "lift".into(), input.into(), prefix.into()];
     v.extend(args.iter().cloned());
     v.push("--split-bytes".into());
@@ -120,6 +166,10 @@ fn lift_one(input: &str, prefix: &str, args: &[String], split: usize, omit: Opti
     if let Some(o) = omit {
         v.push("--omit-list".into());
         v.push(o.into());
+    }
+    if let Some(so) = sep_omit {
+        v.push("--separate-omit".into());
+        v.push(so.into());
     }
     match crate::lift_main(&v) {
         c if c == ExitCode::SUCCESS => Ok(()),
@@ -192,7 +242,7 @@ fn parse_row(line: &str) -> Option<(u64, String)> {
 
 /// The merge of merge_tables_n.py: rows by VA (sorted), the collisions of VAs below the pseudo-VA region,
 /// the extra rows, and the response table of the first table. R, FL and X are written as lowregs.py wraps them.
-fn merge(tables: &[String], extra_rows: Option<&str>) -> Result<String, String> {
+fn merge(tables: &[String], extra_rows: Option<&str>, sep_omit: &BTreeSet<u64>) -> Result<String, String> {
     let mut rows: BTreeMap<u64, String> = BTreeMap::new();
     let mut count: BTreeMap<u64, usize> = BTreeMap::new();
     let mut resp: Option<String> = None;
@@ -253,6 +303,9 @@ fn merge(tables: &[String], extra_rows: Option<&str>) -> Result<String, String> 
             rows.insert(va, name.to_string());
         }
     }
+    if !sep_omit.is_empty() {
+        rows.retain(|va, _| !sep_omit.contains(va));
+    }
     let word = match tables.len() {
         2 => "two".to_string(),
         3 => "three".to_string(),
@@ -273,6 +326,9 @@ fn merge(tables: &[String], extra_rows: Option<&str>) -> Result<String, String> 
     s += &format!("}};\nconst uint64_t fle_dispatch_count = {};\n\n", rows.len());
     s += resp.as_deref().ok_or("no response table")?;
     s += "\n";
+    if !sep_omit.is_empty() {
+        s += "\nextern int fle_xmod_dispatch_imp(uint32_t va, int count_progress);\nint fle_xmod_dispatch(uint32_t va, int count_progress) { return fle_xmod_dispatch_imp(va, count_progress); }\n";
+    }
     Ok(s)
 }
 

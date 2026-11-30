@@ -60,13 +60,22 @@ export function splitStyles(html: string): { markup: string; styles: string[] } 
   return { markup, styles };
 }
 
-/** the document without its scripts and its event handlers (Issue #1419): the frame has no allow-scripts, so it cannot run them, and each one that the page reaches logs
- *  "Blocked script execution" as an error on every load of the document; the handlers are removed from their tags, the rest of the markup is kept */
+function withStrictDocCsp(markup: string): string {
+  const meta = '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'; object-src \'none\'; base-uri \'none\';">';
+  if (/<head\b[^>]*>/i.test(markup)) return markup.replace(/<head\b[^>]*>/i, (m) => `${m}${meta}`);
+  return `${meta}${markup}`;
+}
+
+/** the document without its scripts and its event handlers (Issue #1419): scripts and handlers are removed from their tags, the rest of the markup is kept */
 export function withoutScripts(html: string): string {
   return html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
     .replace(/<script\b[^>]*>/gi, '')
-    .replace(/<[a-z][^>]*>/gi, (tag) => tag.replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/gi, ''));
+    .replace(/<[a-z][^>]*>/gi, (tag) =>
+      tag
+        .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
+        .replace(/\s+(?:href|src)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, ''),
+    );
 }
 
 /** the document without what the page's CSP (shared/headers.ts: style-src and font-src 'self') stops in the frame: its inline style attributes and its data: fonts (Issue #1419);
@@ -142,6 +151,7 @@ export class WebView2Face {
   private visible = true;
   private navSeq = 0;
   private awaitingLoad = false;
+  private hasContent = false;
   private styles: string[] = [];
   private listeners: ((e: { data: string }) => void)[] = [];
   private readonly root: HTMLElement;
@@ -212,7 +222,6 @@ export class WebView2Face {
     const frame = document.createElement('iframe');
     frame.setAttribute(FACE_ATTR, '1');
     frame.title = 'WebView2';
-    frame.setAttribute('sandbox', 'allow-same-origin');
     frame.style.position = 'absolute';
     frame.style.border = '0';
     frame.style.margin = '0';
@@ -220,7 +229,6 @@ export class WebView2Face {
     frame.style.background = FACE_BACKGROUND;
     frame.style.pointerEvents = 'auto';
     frame.addEventListener('load', () => this.onLoad());
-    frame.srcdoc = '';
     wrap.append(frame);
     this.root.append(wrap);
     this.wrap = wrap;
@@ -228,9 +236,9 @@ export class WebView2Face {
   }
 
   private onLoad(): void {
-    if (this.frame) this.install(this.frame);
     if (!this.awaitingLoad) return;
     this.awaitingLoad = false;
+    if (this.frame) this.install(this.frame);
     this.host.loaded();
   }
 
@@ -239,13 +247,17 @@ export class WebView2Face {
     const win = frame.contentWindow as FaceWindow | null;
     const doc = frame.contentDocument;
     if (!win || !doc) { this.host.log('warn', 'the face has no document to set up'); return; }
-    suppressContextMenu(win);   // Issue #1482: a frame's events do not reach the page's document
+    suppressContextMenu(doc);   // Issue #1482: attach on document so sandboxed about:srcdoc never triggers script-context warnings
     doc.documentElement.style.background = FACE_BACKGROUND;
-    doc.adoptedStyleSheets = this.styles.map((css) => {
-      const sheet = new win.CSSStyleSheet();
-      sheet.replaceSync(css);
-      return sheet;
-    });
+    if (this.styles.length > 0) {
+      doc.adoptedStyleSheets = this.styles.map((css) => {
+        const sheet = new win.CSSStyleSheet();
+        sheet.replaceSync(css);
+        return sheet;
+      });
+    } else if (doc.adoptedStyleSheets.length > 0) {
+      doc.adoptedStyleSheets = [];
+    }
     this.listeners = [];
     win.chrome = {
       webview: {
@@ -279,8 +291,19 @@ export class WebView2Face {
     }
     if (seq !== this.navSeq || !this.frame) return;
     this.styles = styles;
+    if (markup === '' && styles.length === 0) {
+      // Avoid touching sandboxed about:blank contentDocument/contentWindow (which logs "Blocked script execution in 'about:blank'").
+      if (this.hasContent) {
+        this.hasContent = false;
+        this.frame.removeAttribute('srcdoc');
+      }
+      this.awaitingLoad = false;
+      queueMicrotask(() => { if (seq === this.navSeq) this.host.loaded(); });
+      return;
+    }
+    this.hasContent = true;
     this.awaitingLoad = true;
-    this.frame.srcdoc = markup;
+    this.frame.srcdoc = withStrictDocCsp(markup);
   }
 
   /** FL → page: the message reaches the listeners the document added (PostWebMessageAsJson) */

@@ -575,7 +575,7 @@ void fle_imp_VirtualProtect(void)
         ih_protect(api, m, addr, size, np, pold);
         return;
     }
-    /* Issue #1499 (段 B): a page of a program's image (fle_realmod.c) is not a registered image here, so its protection change stops by name (decision 0105) */
+    /* Issue #1499 (Phase B): a page of a program's image (fle_realmod.c) is not a registered image here, so its protection change stops by name (decision 0105) */
     if (FLE_REALMOD_PRESENT() && fle_realmod_program_protect(addr, size) != 0)
         fle_stop(api, "a protection change of a program's image: the program's code is patched by an inline hook (decision 0105); not modelled for a program's image (S-ia2-program-vprotect)");
     if (pold == 0) {
@@ -706,7 +706,7 @@ static void hook_once(void)
     hook_registered = 1;
 }
 
-/* kernel32!OpenFileMappingW (Issue #1501,段 B: the Plugin Manager's start asks for a named mapping). HANDLE f(DWORD dwDesiredAccess ecx, BOOL bInheritHandle edx, LPCWSTR lpName r8). Learn: the function opens
+/* kernel32!OpenFileMappingW (Issue #1501, Phase B: the Plugin Manager's start asks for a named mapping). HANDLE f(DWORD dwDesiredAccess ecx, BOOL bInheritHandle edx, LPCWSTR lpName r8). Learn: the function opens
  * a named file mapping object; on failure the return value is NULL and GetLastError gives the reason (the page names no code for an unknown name; ERROR_FILE_NOT_FOUND (2) is the reading).
  * A READING: a named object is never made by this runtime (CreateFileMappingW stops for a name), so no object of any name exists here and the call fails with ERROR_FILE_NOT_FOUND. The
  * access mask and the inherit flag are not looked at. lpName NULL stops (the page does not define it). */

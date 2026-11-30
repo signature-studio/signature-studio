@@ -22,19 +22,19 @@ P3(Song Mode で音が途切れない)。DirectSound の仕様では、通知位
   - `fire_notifications` と `fle_audio_next_tick`: 通知位置を `off / b->fmt.align` と切り捨てて扱う。
   - `m_b_play`: `fle_audio_ring_set_state(FLE_AUDIO_PLAYING)` の後で `audio_sync()` を呼ぶ。再生の状態が先に出る。
 - ブランチの版(`pm-work/findings/perf-windows-browser/patches/02-audio-unlock-dsound-notify-play-order.patch` の `fle_dsound.c` と `ds_scenarios.c`): バイト位置は `(off + align - 1) / align`(切り上げ)でサンプルに直す。`m_n_setpos` は、バッファの大きさの範囲なら受理する。`m_b_play` は、`audio_sync()` を先に行い、その後で状態を `PLAYING` にする。試験 `sc_notify_bytes`(通知位置 1 と 3527 バイト)を、`ds_scenarios.c` に足す。
-- 効果の根拠: 推定。ブランチでは、指定の評価用プロジェクトでこの API が効いたかは未確認(報告の記述)。ネイティブの試験は通っている(25 件)。音声の準備の後に状態を出す点は、起動直後の音声の欠落(4 quanta)との関係が推定されるだけで、実測は無い。
+- 効果の根拠: 推定。ブランチでは、指定の評価用プロジェクトでこの API が効いたかは未確認(報告の記述)。ネイティブのテストは通っている(25 件)。音声の準備の後に状態を出す点は、起動直後の音声の欠落(4 quanta)との関係が推定されるだけで、実測は無い。
 
 ## 読む物
 
 - `lift/runtime/fle_dsound.c`(`fire_notifications`・`fle_audio_next_tick`・`m_n_setpos`・`m_b_play`・`audio_sync`・`fle_audio_ring_set_state`)
-- `lift/harness/audio/ds_scenarios.c`(`sc_notify`・`sc_notify_alone`・`S[]` の表)、`lift/crates/fe-lift/tests/wall_fr15.rs`(この試験を動かす)
+- `lift/harness/audio/ds_scenarios.c`(`sc_notify`・`sc_notify_alone`・`S[]` の表)、`lift/crates/fe-lift/tests/wall_fr15.rs`(このテストを動かす)
 - `pm-work/findings/perf-windows-browser/patches/02-audio-unlock-dsound-notify-play-order.patch`(ブランチの版。参考。このうち、unlock の情報の部分は取り込まない)
 
 ## やること
 
 1. `fire_notifications`・`fle_audio_next_tick`・`fle_dsound.c` の該当箇所で、通知位置を `(off + align - 1) / align` でサンプルに直す。`m_n_setpos` の、サンプル境界の検査を外し、範囲(`off < size`)だけを検査する。
 2. `m_b_play` で、`audio_sync()` を `fle_audio_ring_set_state(FLE_AUDIO_PLAYING)` より先に呼ぶ。
-3. 試験 `sc_notify_bytes` を `ds_scenarios.c` に足し、`S[]` の表に登録する。`wall_fr15.rs` で、この試験を動かす(既存の試験の期待値は変えない)。
+3. 試験 `sc_notify_bytes` を `ds_scenarios.c` に足し、`S[]` の表に登録する。`wall_fr15.rs` で、このテストを動かす(既存のテストの期待値は変えない)。
 4. 計測用の unlock の情報(`fle_audio_unlock_note` の引数の追加)は、この Issue では入れない。
 
 ## 受け入れ
@@ -45,7 +45,7 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 
 判定の基準:
 - p3 の判定(`tools/ab/gates.mjs`): 変更後の全 run で `error` が null・`playing` が true・`last60sUnderruns` が 0・`inputRateOk` が true・`nonSilentDelta` が 0 より大きい・`pcmRepeat8192` が null か 0.01 未満。加えて、`underrunDelta` の変更後の中央値が基準の中央値以下(絶対の 0 は求めない。起動後の途切れは、別の規則で見る)。
-- `wall_fr14` と `wall_fr15`(`sc_notify_bytes` を含む)が通る。既存の試験の期待値は変えていない。
+- `wall_fr14` と `wall_fr15`(`sc_notify_bytes` を含む)が通る。既存のテストの期待値は変えていない。
 - 起動の確認と流れ A〜D が全て合格(受け入れのとおり)。
 - `tools/ab/run.mjs` の `p3` と `p2` が、回帰なしで `pass` が true。
 - 残す条件: `wall_fr15` の `sc_notify_bytes` が、通知の位置をバイト単位で正しく返すことを示す(仕様の修正。効果が測れなくても残す)。加えて、`p3` の `pcmRepeat8192` の基準と変更後の中央値が数値で、変更後の中央値が基準の中央値 + 0.01 以下。`underrunDelta` は、変更後の中央値が基準の中央値以下(回帰の確認)。どちらかが満たされないなら、この変更を取り消し、測定の表だけを `pm-work/findings/perf-windows-browser/184-result.md` に書いて commit する。取り消した後も、受け入れのコマンドは通る。
@@ -73,6 +73,6 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 
 ## 他のタスクとの関係
 
-- blocked_by: #{{180}}(計測の道具)。
+- blocked_by: #{{180}}(計測ツール)。
 - `lift/runtime/fle_dsound.c` と `lift/harness/audio/ds_scenarios.c` は、今の open の Issue とは重ならない(#{{109}}・#{{112}}・#{{131}} は閉じている)。
 - #{{183}}(スレッドの切り替え)とは、`fle_dsound.c` と `fle_thread.c` の別の箇所を触る。

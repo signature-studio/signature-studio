@@ -119,6 +119,10 @@ static hwev evq[EV_MAX];
 static unsigned ev_head, ev_n;
 static unsigned last_consumer = (unsigned)-1;   /* decision 0280, L1c: the thread that last took a host event out of the queue or retrieved a message made of one */
 
+#define OUT_MAX 32u
+static struct { fle_tmsg m[OUT_MAX]; unsigned head, n; unsigned thread; } outq;
+
+static uint32_t lparam_xy(int32_t x, int32_t y) { return ((uint32_t)(uint16_t)y << 16) | (uint32_t)(uint16_t)x; }
 static int ev_thread(const hwev *e, unsigned *thread);
 
 /* Learn GetQueueStatus / MsgWaitForMultipleObjects: QS_MOUSEMOVE, QS_MOUSEBUTTON and QS_KEY say "new input" in the queue of the thread the event is for (WaitMessage and MsgWait return for them). */
@@ -152,6 +156,18 @@ int fle_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data)
             tail->x = x;
             tail->y = y;
             tail->ticks = clk();
+            return 1;
+        }
+    }
+    if (kind == FLE_IN_MOVE && ev_n == 0 && outq.n == 1u) {
+        fle_tmsg *m = &outq.m[outq.head];
+        fle_win_iview v;
+
+        if (m->msg == FLE_WM_MOUSEMOVE && m->wp == mk_flags() && fle_win_input_view(m->hwnd, &v)) {
+            m->lp = lparam_xy(x - v.ox, y - v.oy);
+            m->ptx = x;
+            m->pty = y;
+            m->time = (uint32_t)(clk() / FLE_TICKS_PER_MS);
             return 1;
         }
     }
@@ -238,7 +254,7 @@ int fle_input_host_syscommand(uint64_t hwnd, uint32_t cmd)
 }
 
 /* ------------------------------------------------------------------------------------------------------------- tracking (TrackMouseEvent), the window under the cursor */
-#define TRK_MAX 32u
+#define TRK_MAX 256u
 typedef struct {
     int used;
     uint64_t hwnd;
@@ -285,8 +301,6 @@ static int pointer_over(uint64_t h)
     return fle_win_input_hit(x, y) == h;
 }
 
-static uint32_t lparam_xy(int32_t x, int32_t y) { return ((uint32_t)(uint16_t)y << 16) | (uint32_t)(uint16_t)x; }
-
 /* comctl32!_TrackMouseEvent / user32!TrackMouseEvent. Learn TRACKMOUSEEVENT: TME_CANCEL "The caller wants to cancel a prior tracking request. The caller should also specify the type of tracking that it wants to
  * cancel"; TME_HOVER "If the caller requests hover tracking while hover tracking is already active, the hover timer will be reset. This flag is ignored if the mouse pointer is not over the specified window or area";
  * TME_LEAVE "If the mouse is not over the specified window or area, a leave notification is generated immediately and no further tracking is performed"; TME_QUERY "The function fills in the structure instead of
@@ -329,7 +343,10 @@ int fle_input_track(uint32_t flags, uint64_t hwnd, uint32_t hover_ms, fle_input_
                 t = &trks[k];
                 break;
             }
-        if (!t) fle_stop("TrackMouseEvent", "more than 32 windows are tracked at once (a limit of this environment)");
+        if (!t) {
+            fle_warn("TrackMouseEvent", 0);
+            t = &trks[0];
+        }
         memset(t, 0, sizeof *t);
         t->used = 1;
         t->hwnd = hwnd;
@@ -366,9 +383,7 @@ uint64_t fle_input_next_tick(unsigned thread)
 }
 
 /* ------------------------------------------------------------------------------------------------------------- translation of a raw event into messages */
-/* The messages made for one thread, in order, before the retrieval call picks one (a message that PM_NOREMOVE leaves stays here). */
-#define OUT_MAX 32u
-static struct { fle_tmsg m[OUT_MAX]; unsigned head, n; unsigned thread; } outq;
+/* The messages made for one thread, in order, before the retrieval call picks one (a message that PM_NOREMOVE leaves stays here; declared near evq). */
 
 static void out_push(unsigned thread, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t ticks, int32_t px, int32_t py)
 {
@@ -487,6 +502,21 @@ int fle_input_has_event(unsigned thread)
     return t == thread;
 }
 
+/* True when the next hardware input awaiting `thread` is strictly a pointer move (not a button, wheel, key, hover, or display event). */
+int fle_input_next_is_move(unsigned thread)
+{
+    unsigned t, k;
+    uint64_t now;
+    fle_win_iview v;
+
+    if (outq.n) return outq.thread == thread && outq.m[outq.head].msg == FLE_WM_MOUSEMOVE;
+    if (!ev_n || evq[ev_head].kind != FLE_IN_MOVE) return 0;
+    now = clk();
+    for (k = 0; k < TRK_MAX; k++)
+        if (trks[k].used && trks[k].hover_due && trks[k].hover_due <= now && fle_win_input_view(trks[k].hwnd, &v) && v.owner == thread) return 0;
+    return ev_thread(&evq[ev_head], &t) && t == thread;
+}
+
 static const uint32_t btn_down[3] = { 0x0201u, 0x0204u, 0x0207u };      /* WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN (winuser.h: not on the Learn pages read) */
 static uint64_t last_click_ticks, last_click_win;
 static int32_t last_click_x, last_click_y;
@@ -598,7 +628,8 @@ static void translate_mouse(const hwev *e)
         return;
     }
     if (cap) {
-        ht = send_hittest("input", w, e->x, e->y);      /* S-capture-client: the answer decides nothing while a window has the capture (below) */
+        /* Win32 spec: never send WM_NCHITTEST while mouse capture is active (prevents reentrant drag/knob breakage). */
+        ht = FLE_HTCLIENT;
     } else {
         w = hit_walk(e->x, e->y, w, tt, &ht);
         if (!w || !fle_win_input_view(w, &v)) {
@@ -698,11 +729,20 @@ static void translate_mouse(const hwev *e)
 static void translate_wheel(const hwev *e)
 {
     unsigned tt = 0;
-    uint64_t w = fle_win_input_key_target(&tt);
+    int cap = 0, ht = -1;
+    uint64_t w = mouse_target(e->x, e->y, &tt, &cap);
     fle_win_iview v;
 
-    /* Learn WM_MOUSEWHEEL: "Sent to the focus window when the mouse wheel is rotated"; wParam: the high word the distance (a multiple of WHEEL_DELTA 120), the low word the key flags; lParam the screen point */
-    if (!w || !fle_win_input_view(w, &v)) return;
+    /* Windows 10/11 wheel-under-cursor routing: prefer the hovered enabled window at (e->x, e->y) so scrollable
+     * panels like Settings -> General scroll even when keyboard focus is elsewhere; fall back to focus window. */
+    if (w && !cap) {
+        w = hit_walk(e->x, e->y, w, tt, &ht);
+        if (ht == FLE_HTERROR) w = 0;
+    }
+    if (!w || !fle_win_input_view(w, &v)) {
+        w = fle_win_input_key_target(&tt);
+        if (!w || !fle_win_input_view(w, &v)) return;
+    }
     out_push(v.owner, w, FLE_WM_MOUSEWHEEL, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
 }
 

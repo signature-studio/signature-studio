@@ -37,7 +37,7 @@ project: signature-studio/3
 - `app/src/main.ts`(`cursorCss` の呼び出し(約 671 行)・DPR の監視(`dprQuery`・`matchMedia` の `resolution`))
 - `app/src/ui/desktop.ts`(`setCursor` が `#desktop` の `style.cursor` を書く)
 - `app/src/engine/cursor-picture.ts`・`app/src/ui/png.ts`(画像の作り。画素は資源の画素と同じ)
-- `tools/cursor/measure.mjs`(カーソルの測定の道具。既存)
+- `tools/cursor/measure.mjs`(カーソルの測定ツール。既存)
 - `pm-work/issue-drafts/wave1w/144-cursor-fl-resources.md`(#1392 の本文)
 
 ## やること
@@ -60,7 +60,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 流れ A〜D の 4 行が、`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。
 - `npm test --prefix app` が通る。
 - `node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1,4k-dpr2,4k-random` が終了コード 0(`cursor-size` を含む全シナリオが、全行で ok)。
-- DPR の値を、コードや試験の定数として書いていないこと(報告に `grep` の結果を書く)。
+- DPR の値を、コードやテストの定数として書いていないこと(報告に `grep` の結果を書く)。
 
 ## 報告の規則
 
@@ -72,7 +72,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 制約
 
 - 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。オプトインを作らない。
-- DPR の値を、コードや試験の定数として書かない。実行時の `devicePixelRatio` から求める。
+- DPR の値を、コードやテストの定数として書かない。実行時の `devicePixelRatio` から求める。
 - 画像に補間(ぼかし)を入れない。DPR が整数倍でなくても、カーソルの描画はブラウザに任せる。
 - Python を使わない(調査と検証にだけ使う)。OCR を使わない。
 - 禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。FL の製品名・インストール先の名前・変数名は、書いてよい。

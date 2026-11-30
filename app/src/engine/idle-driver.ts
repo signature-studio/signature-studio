@@ -151,6 +151,11 @@ export class IdleDriver {
     this.hooks.injected?.(done);
   }
 
+  /** Record inline pointer-move coalescing done by the engine Worker ring poller so driverStats.merged stays accurate. */
+  noteMerged(count = 1): void {
+    if (count > 0) this.stats.merged += count;
+  }
+
   /** the inputs injected inline since the last answer, or the oldest `count` of them (the caller answers them with a present; cleared) */
   takeAwaiting(count?: number): Injected[] {
     if (count === undefined || count >= this.awaiting.length) {

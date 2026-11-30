@@ -212,23 +212,47 @@ static void ulw(const char *api, int indirect, uint64_t hwnd, uint64_t hdc_dst, 
         dst = fle_raster_window_surface(q.root_lid, (uint32_t)cx, (uint32_t)cy);
         if (!dst) stopf(api, "the drawing surface of the layered window cannot be made (a size above 16384 or no memory)", (uint64_t)(uint32_t)cx);
         if (dst->width != (uint32_t)cx || dst->height != (uint32_t)cy) stopf(api, "the drawing surface of the layered window has another size than the window", dst->width);
-        for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
-            uint8_t *d = fle_r_row(dst, y);
-            const uint8_t *s = fle_r_row(&src, (uint32_t)sy + y);
+        if (ux1 > ux0 && uy1 > uy0) {
+            if (per_pixel_src) {
+                size_t row_bytes = (size_t)(ux1 - ux0) * 4u;
 
-            for (x = (uint32_t)ux0; x < (uint32_t)ux1; x++) {
-                uint8_t *p = d + 4u * x;
+                for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                    uint8_t *d = fle_r_row(dst, y) + 4u * (uint32_t)ux0;
+                    const uint8_t *s = fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0);
 
-                if (per_pixel_src) {
-                    const uint8_t *sp = s + 4u * ((uint32_t)sx + x);   /* B, G, R, A of a 32-bit BI_RGB pixel, premultiplied by the guest (AC_SRC_ALPHA) */
-                    p[0] = sp[0]; p[1] = sp[1]; p[2] = sp[2]; p[3] = sp[3];
-                } else {
-                    uint32_t c = src_colorref(&src, (uint32_t)sx + x, (uint32_t)sy + y);
+                    memcpy(d, s, row_bytes);
+                }
+            } else if (src.bpp == 32 && fle_r_direct(&src)) {
+                uint32_t key_bgr = ((crkey & 0xFFu) << 16) | (crkey & 0xFF00u) | ((crkey >> 16) & 0xFFu);
 
-                    if (kind == FLE_ULW_COLORKEY && ((c ^ crkey) & 0xFFFFFFu) == 0) {
-                        p[0] = p[1] = p[2] = p[3] = 0;     /* S-ulw-colorkey-baked: the key colour is transparent */
+                for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                    uint32_t *d = (uint32_t *)(void *)(fle_r_row(dst, y) + 4u * (uint32_t)ux0);
+                    const uint32_t *s = (const uint32_t *)(const void *)(fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0));
+                    uint32_t w = (uint32_t)(ux1 - ux0);
+
+                    if (kind == FLE_ULW_COLORKEY) {
+                        for (x = 0; x < w; x++) {
+                            uint32_t px = s[x] & 0x00FFFFFFu;
+
+                            d[x] = (px == key_bgr) ? 0u : (px | 0xFF000000u);
+                        }
                     } else {
-                        p[0] = (uint8_t)(c >> 16); p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)c; p[3] = 255;
+                        for (x = 0; x < w; x++) d[x] = (s[x] & 0x00FFFFFFu) | 0xFF000000u;
+                    }
+                }
+            } else {
+                for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                    uint8_t *d = fle_r_row(dst, y);
+
+                    for (x = (uint32_t)ux0; x < (uint32_t)ux1; x++) {
+                        uint8_t *p = d + 4u * x;
+                        uint32_t c = src_colorref(&src, (uint32_t)sx + x, (uint32_t)sy + y);
+
+                        if (kind == FLE_ULW_COLORKEY && ((c ^ crkey) & 0xFFFFFFu) == 0) {
+                            p[0] = p[1] = p[2] = p[3] = 0;     /* S-ulw-colorkey-baked: the key colour is transparent */
+                        } else {
+                            p[0] = (uint8_t)(c >> 16); p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)c; p[3] = 255;
+                        }
                     }
                 }
             }

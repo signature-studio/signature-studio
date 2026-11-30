@@ -1,6 +1,6 @@
 ---
 draft: "248"
-title: "E2E の印: 閉じた Issue を指す残りの印(#1499・#1419・#1429・基準の一覧の閉じた番号)を、開いている Issue か new に直し、閉じた番号の印を検査する試験を足す"
+title: "E2E の印: 閉じた Issue を指す残りの印(#1499・#1419・#1429・基準の一覧の閉じた番号)を、開いている Issue か new に直し、閉じた番号の印を検査するテストを足す"
 type: Task
 milestone: "M2 HiDPI と P2 の測定(P2)"
 parent: "133"
@@ -13,7 +13,7 @@ project: signature-studio/3
 
 ## 目的
 
-E2E の印(`expectFail`・`expectStop`・`OPEN_ISSUES`・`ALLOWED_MARKS`)に、閉じた Issue の番号を指す物が残っている。閉じた番号の印は、その本が今どうなっているかを表さない。この Issue は、(1) 閉じた番号の印を、その本の今の結果に合わせて直す(ok なら印を外す。まだ失敗するなら `new`。開いている Issue の症状と同じと確かめられた時だけ、その番号)、(2) 閉じた番号の印が入らないように、試験を足す。製品(`app/`・`lift/`)は変えない。
+E2E の印(`expectFail`・`expectStop`・`OPEN_ISSUES`・`ALLOWED_MARKS`)に、閉じた Issue の番号を指す物が残っている。閉じた番号の印は、その本が今どうなっているかを表さない。この Issue は、(1) 閉じた番号の印を、その本の今の結果に合わせて直す(ok ならマークを外す。まだ失敗するなら `new`。開いている Issue の症状と同じと確かめられた時だけ、その番号)、(2) 閉じた番号の印が入らないように、テストを足す。製品(`app/`・`lift/`)は変えない。
 
 この Issue の対象は、印の残りだけ。plugins・menus・file の閉じた印は、#1508・#1527・#1530 が直す(それぞれの本文に書いてある)。この Issue は、その 3 件が閉じてから始まる(blocked_by)。
 
@@ -31,21 +31,21 @@ E2E の印(`expectFail`・`expectStop`・`OPEN_ISSUES`・`ALLOWED_MARKS`)に、�
 - e2e-full の run の 22 件の閉じた印のうち、この Issue の対象は `plugins/plugin-manager-opens` の 1 件(実測)。他の 21 件は、上の 3 つの Issue が受け持つ。
 - regression の本は、`e2e-full` の run に入らない(`--scenarios regression` で別に走る)。そのため、regression の印は e2e-full の結果には出ない。
 - 閉じた番号の一覧(この試験に書く。2026 年 11 月 28 日に閉じていると確かめた番号): `1315 1319 1336 1337 1338 1382 1400 1406 1409 1411 1415 1416 1419 1421 1429 1484 1499 1502 1503 1504 1505`。
-- 作業者の段には GitHub の token が無い。Issue の状態は、job の中では確かめられない。そのため、試験は一覧の番号だけを見る。新しく閉じた番号は、一覧に足すまで検出されない。
+- 作業者ステップには GitHub の token が無い。Issue の状態は、job の中では確かめられない。そのため、テストは一覧の番号だけを見る。新しく閉じた番号は、一覧に足すまで検出されない。
 
 ## 読む物
 
 - `tools/e2e/scenarios/smoke/index.mjs`・`smoke/plugin-manager-opens.mjs`・`plugins/plugin-manager-opens.mjs`
 - `tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs`・`r15-riff-machine-open.mjs`・`common.mjs`(`OPEN_ISSUES`)
 - `tools/e2e/lib/scenario.mjs`(`checkMarks`・`marksOf`・`stopMark`)、`tools/e2e/run.mjs`(印の扱い。`expectFail scenario passed` の警告)
-- `tools/e2e/test/scenario.test.mjs`・`stop-rule.test.mjs`(印の既存の試験の形)
+- `tools/e2e/test/scenario.test.mjs`・`stop-rule.test.mjs`(印の既存のテストの形)
 
 ## やること
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-1. 試験を先に書く: `tools/e2e/test/closed-marks.test.mjs`。`tools/e2e/scenarios/` の `.mjs` を全部読み、引用符の中の `'#<番号>'` を集め、上の一覧の番号が 1 つでもあれば失敗させる。直す前に、この試験が、この Issue の 4 か所(`plugin-manager-opens` 2 本・`r11`・`r15`)と `OPEN_ISSUES`・`ALLOWED_MARKS` で落ちることを確かめる(報告に、落ちた行を書く)。
+1. テストを先に書く: `tools/e2e/test/closed-marks.test.mjs`。`tools/e2e/scenarios/` の `.mjs` を全部読み、引用符の中の `'#<番号>'` を集め、上の一覧の番号が 1 つでもあれば失敗させる。直す前に、このテストが、この Issue の 4 か所(`plugin-manager-opens` 2 本・`r11`・`r15`)と `OPEN_ISSUES`・`ALLOWED_MARKS` で落ちることを確かめる(報告に、落ちた行を書く)。
 2. 4 件の本を走らせ、結果ごとに直す(`--scenarios smoke --only plugin-manager-opens`・`--area plugins --only plugins/plugin-manager-opens`・`--scenarios regression --only riff-machine-open,language-switch-all-7`):
-   - ok なら、印を外す(`expectFail: null`)。`run.mjs` の `warning: expectFail scenario passed` も、同じ判断の根拠になる。
+   - ok なら、マークを外す(`expectFail: null`)。`run.mjs` の `warning: expectFail scenario passed` も、同じ判断の根拠になる。
    - 失敗するなら、印を `'new'` にする。停止があるなら、`expectStop: 'new'` を付ける(印の規則は `lib/scenario.mjs`)。開いている Issue の症状と同じと確かめられた時だけ、その番号にする。
 3. `smoke/index.mjs` の `ALLOWED_MARKS`・`regression/common.mjs` の `OPEN_ISSUES` を、残る番号だけにする(`checkMarks` は、一覧に無い番号の印を拒否する)。
 4. 試験と受け入れを通す。通らない時は、落ちた ID・表示・出力の 1 行を報告に書く。
@@ -61,7 +61,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - `tools/e2e/test/closed-marks.test.mjs` が在り、直す前に落ちることを確かめてから直した(報告に、直す前の失敗の行を書く)。
 - 上の一覧の閉じた番号が、`tools/e2e/scenarios` と `tools/e2e/lib` に 0 件(コメントの中も含む)。
 - 3 本の run で、row に error が無い。
-- 報告に: (a) 4 件の印の付け方の結果(外した・`new`・番号の別。根拠の出力の行つき)、(b) `ALLOWED_MARKS`・`OPEN_ISSUES` の変更後の中身、(c) 試験の直す前の失敗の行、(d) 試験の限界(一覧の番号しか見ないこと。新しく閉じた番号は、一覧に足すまで検出されない)、(e) 3 本の run の出力の行(ID・ok・notes)。
+- 報告に: (a) 4 件の印の付け方の結果(外した・`new`・番号の別。根拠の出力の行つき)、(b) `ALLOWED_MARKS`・`OPEN_ISSUES` の変更後の中身、(c) テストの直す前の失敗の行、(d) テストの限界(一覧の番号しか見ないこと。新しく閉じた番号は、一覧に足すまで検出されない)、(e) 3 本の run の出力の行(ID・ok・notes)。
 
 ## 報告の規則
 
@@ -77,7 +77,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 閉じた番号の印を、番号を書き換えるだけで残さない。結果に合わせて、外すか `new` にするか、開いている Issue の症状と同じと確かめた番号にする。
 - 本の中身(判定の式・期待する結果)を、印を通すために変えない。
 - 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。オプトインを作らない。テストのための分岐を製品に入れない。
-- Python を使わない(調査と検証にだけ使う)。OCR を使わない。文字は、ゲストのメモリの文字列・窓の表・画素のハッシュで読む。
+- Python を使わない(調査と検証にだけ使う)。OCR を使わない。文字は、ゲストのメモリの文字列・ウィンドウ一覧・画素のハッシュで読む。
 - 禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。FL の製品名・インストール先の名前・変数名は、書いてよい。
 - sleep・nohup・末尾の `&`・先頭の `timeout` は使わない。待つ時は条件で待つ。
 - 一時ファイルは `.tmp-*` に置き、終わったら消す。
@@ -95,4 +95,4 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 他のタスクとの関係
 
 - blocked_by: #1508・#1527・#1530。この Issue は、その 3 件が閉じてから始まる。その 3 件の印の直しが済んでいないと、受け入れの grep が落ちる。
-- #1509(topbar・page・resilience・perf)の本文の「開いている Issue」の一覧には、閉じた番号が 6 件ある(#1429・#1499・#1502・#1503・#1504・#1505)。#1509 の作業で、閉じた番号へ印を付け替えた時は、この試験が落ちる。その時は、この Issue の作業の中で、その印を直す。
+- #1509(topbar・page・resilience・perf)の本文の「開いている Issue」の一覧には、閉じた番号が 6 件ある(#1429・#1499・#1502・#1503・#1504・#1505)。#1509 の作業で、閉じた番号へ印を付け替えた時は、このテストが落ちる。その時は、この Issue の作業の中で、その印を直す。

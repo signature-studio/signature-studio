@@ -30,14 +30,14 @@ project: signature-studio/3
 - `lift/runtime/fle_modules.c`(仮想モジュールの表)、`lift/runtime/fle_load.c`(LoadLibrary の解決)、`lift/runtime/fle_realmod.h`(1〜3 行)
 - `app/src/bundle/loader.ts`、`app/src/engine/fruity.ts`(120〜140 行)
 - #{{014}} の出力(区分の作り)
-- `tools/delivery-split/measure.mjs`(#{{014}} が作る道具)
+- `tools/delivery-split/measure.mjs`(#{{014}} が作るツール)
 
 ## やること
 
 1. Fruity Balance が、起動前の取得と起動後の取得のどちらに入っているかを、変更の前に確かめる(報告に書く)。
 2. Fruity Balance を起動後の取得に移す。1 プラグイン 1 wasm の形で、起動後に届くようにする。届いた後に、engine がどう読み込むか(インスタンス化の場所、Worker の場所)を、報告に書く。
 3. engine が起動時に Fruity Balance を要求する場合は、要求を満たす形(空の代替、遅延の読み込みの待ち、等)を決め、理由を報告に書く。
-4. 道具の出力を確かめる。Fruity Balance が起動前の取得に無く、起動後の取得に在り、取得の開始が起動前の取得の完了以後であること。
+4. ツールの出力を確かめる。Fruity Balance が起動前の取得に無く、起動後の取得に在り、取得の開始が起動前の取得の完了以後であること。
 
 ## 受け入れ
 

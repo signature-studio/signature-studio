@@ -25,19 +25,19 @@ project: "signature-studio/3"
 - 起動の間は、画面の合成と提示を、エンジンのスケジューラの切り替え点(`app/src/engine/worker.ts` の `inputPoll` → `deskPoll`)から行う。描画の担当(render Worker)の問いは、エンジンが idle になるまで答えられない。
 - 読みの結論(推定。実測は無い。詳しくは `pm-work/findings/splash-fps.md` の 1 節と 5 節):
   - H3: `deskPoll` の間隔が `DESK_POLL_MS = 50`(`app/src/engine/worker.ts` 546 行)で、提示は最大 20 回/秒。受け入れの 30 fps は、この上限のままでは満たせない。
-  - H2: エンジンの切り替え点は、間接呼び出し 4096 回ごと・後退辺 1024 回ごとで、時間では決まらない(`lift/runtime/fle_dispatch.h` 34・40〜41 行、`lift/runtime/fle_thread.h` 93・98 行)。呼び出しの深さ 2 以上(窓の手続きの中)では、切り替えも仮想時計の前進も無い(`lift/runtime/fle_thread.c` 878〜880 行)。
-  - H1(最有力): 仮想時計は、起動の間(最初の idle の前)は、間接呼び出しの進み(4096 回ごとに 0.25 ms)でしか進まない(`lift/runtime/fle_thread.c` 885 行、`lift/runtime/fle_sys.c` の仮想時計)。壁時計に合わせるのは idle の処理だけで、その anchor は最初の idle で作られる(`app/src/engine/idle-driver.ts` 163 行)。スプラッシュの窓の更新の周期が仮想時計の上にあるなら、更新は壁時計で遅くなる。
+  - H2: エンジンの切り替え点は、間接呼び出し 4096 回ごと・後退辺 1024 回ごとで、時間では決まらない(`lift/runtime/fle_dispatch.h` 34・40〜41 行、`lift/runtime/fle_thread.h` 93・98 行)。呼び出しの深さ 2 以上(ウィンドウの手続きの中)では、切り替えも仮想クロックの前進も無い(`lift/runtime/fle_thread.c` 878〜880 行)。
+  - H1(最有力): 仮想クロックは、起動の間(最初の idle の前)は、間接呼び出しの進み(4096 回ごとに 0.25 ms)でしか進まない(`lift/runtime/fle_thread.c` 885 行、`lift/runtime/fle_sys.c` の仮想クロック)。実時間に合わせるのは idle の処理だけで、その anchor は最初の idle で作られる(`app/src/engine/idle-driver.ts` 163 行)。スプラッシュのウィンドウの更新の周期が仮想クロックの上にあるなら、更新は実時間で遅くなる。
   - 確認できない: FL のスプラッシュの描画の周期(`DwmFlush`・`Sleep`・タイマーのどれか。逆アセンブルは、この機械には無い)。
 
 ## 読む物
 
 - `app/src/engine/worker.ts`: `inputPoll`(233 行)、`answerInline`(281 行)、`onEngineIdle`(301 行)、`sendDeskReady`(456 行)、`onRender`(465 行)、`deskTick`(491 行。`gate.busy` は 494 行)、`sceneOn`(538 行)、`DESK_POLL_MS` と `deskPoll`(546〜559 行)、`hzWanted`(172・205 行)。
 - `app/src/engine/render-worker.ts`: `ask`(55 行)、`frame`(67 行)、`startDesk`(138 行)、`onFrame`(147 行。`presenter.present()` 155〜163 行、`gate.ack` 167 行)、`flushDesk`(174 行)。`app/src/engine/desk-link.ts`(`busy`・`presenter`)、`app/src/engine/desk.ts` 112 行と `desk-gl.ts` 271 行(`presents` の数え方)。
-- `app/src/engine/idle-driver.ts`: `onIdle`(158 行。anchor は 163 行)、`target`(181 行)、`arm`(193 行)、ヘッダの注釈(壁時計の規則)。
-- `app/src/main.ts`: `window.__app = app`(220 行)、`desk(m)`(689〜691 行。`deskStats`)、`app.idles.push`(723 行)、`timeline`(67 行の注釈。`performance.now()` 基準)。
+- `app/src/engine/idle-driver.ts`: `onIdle`(158 行。anchor は 163 行)、`target`(181 行)、`arm`(193 行)、ヘッダのコメント(実時間の規則)。
+- `app/src/main.ts`: `window.__app = app`(220 行)、`desk(m)`(689〜691 行。`deskStats`)、`app.idles.push`(723 行)、`timeline`(67 行のコメント。`performance.now()` 基準)。
 - `lift/runtime/fle_thread.c`: `schedule_ex`(687 行。`fle_input_ring_poll` は 694 行)、`fle_thread_sleep`(843 行)、`fle_progress_slice`(870〜888 行。深さの判定 878 行)、`fle_loop_slice`(893 行)、`preempt_armed = 1`(1010 行)、`FLE_DWM_HZ` の既定(1034〜1042 行)、`fle_thread_next_frame_tick`(1081〜1087 行)、`fle_imp_DwmFlush`(1089 行)。
-- `lift/runtime/fle_thread.h`: 84〜98 行(切り替えの規則と定数)。`lift/runtime/fle_sys.c`: 仮想時計(48〜66 行)、`Sleep`(86〜99 行)。`lift/runtime/fle_sys.h`: `FLE_CLOCK_READ_TICKS`・`FLE_CLOCK_START_MS`(21〜22 行)。`lift/runtime/fle_dispatch.h`: 34・40〜41・226・234〜235 行。
-- `lift/crates/fe-lift/tests/dwm_timing.rs`(仮想時計の試験。直す前後で比べる)。
+- `lift/runtime/fle_thread.h`: 84〜98 行(切り替えの規則と定数)。`lift/runtime/fle_sys.c`: 仮想クロック(48〜66 行)、`Sleep`(86〜99 行)。`lift/runtime/fle_sys.h`: `FLE_CLOCK_READ_TICKS`・`FLE_CLOCK_START_MS`(21〜22 行)。`lift/runtime/fle_dispatch.h`: 34・40〜41・226・234〜235 行。
+- `lift/crates/fe-lift/tests/dwm_timing.rs`(仮想クロックの試験。直す前後で比べる)。
 - `pm-work/findings/splash-fps.md`(この Issue の読み。実測と推定を分けてある)、`pm-work/findings/startup-splash-1520.md`(前回の読みと受け入れ)。
 - `tools/e2e/scenarios/page/startup-sequence.mjs`(`RECORDER` と、起動の順序の判定。型を流用する)、`tools/p2-frames/measure.mjs`(`window.__app.deskStats.presents` を 1 秒ごとに読む `minWindowFps` の数え方)。`tools/e2e/lib/browser.mjs` の rAF 計数は、ページの描画の数で、提示の数ではない(使わない)。
 
@@ -47,10 +47,10 @@ project: "signature-studio/3"
 
 1. **測る(先に赤)**。新しい E2E `page/startup-splash-fps`(`tools/e2e/scenarios/page/startup-splash-fps.mjs`)を書く。
    - 宣言: `covers: ['page/start/splash-presents']`(`tools/e2e/features/page.tsv` に、この feature の行を足す)、`displays: ['4k-dpr1', '4k-dpr2', '4k-random']`。
-   - 記録: ページで rAF ごとに `(performance.now(), window.__app.deskStats.presents)` を溜める(`startup-sequence.mjs` の `RECORDER` と同じ型)。`deskStats` は描画の担当が 100 ms に 1 回送る統計なので、1 秒の窓の値は ±1 報告(約 100 ms)の誤差を持つ。
-   - 窓: `window.__app.timeline.first_pixel`(起動の最初の提示)から `timeline.idle`(最初の idle)まで、1 秒ごとに区切る。各窓の値 = その窓の提示の増分 ÷ 窓の長さ(秒)。
-   - 結果(`results` に入れる): `median`(窓の中央値)、`min`(最小の窓)、`windows`(窓の数)、`windowSeconds`(窓の全長)。窓の全長が 3 秒未満なら、測れないので `ok` を false にする。`ok` は、起動が engine-idle に届き、窓が 3 以上あり、`median` が 30 以上、`min` が 15 以上のとき true。
-   - 読み取る値(`results` に入れる): `window.__app.idles[0]` の `now`(仮想 ticks)と `at`、`dwm`(その時点までの DwmFlush の数)、`timeline.engine_start`。仮想時計と壁時計の比(起動の間)は、`(idles[0].now / 10000 − 3600000)` ms と、`idles[0].at − performance.timeOrigin − engine_start` ms の比で出す(基準を揃える)。
+   - 記録: ページで rAF ごとに `(performance.now(), window.__app.deskStats.presents)` を溜める(`startup-sequence.mjs` の `RECORDER` と同じ型)。`deskStats` は描画の担当が 100 ms に 1 回送る統計なので、1 秒のウィンドウの値は ±1 報告(約 100 ms)の誤差を持つ。
+   - ウィンドウ: `window.__app.timeline.first_pixel`(起動の最初の提示)から `timeline.idle`(最初の idle)まで、1 秒ごとに区切る。各窓の値 = そのウィンドウの提示の増分 ÷ ウィンドウの長さ(秒)。
+   - 結果(`results` に入れる): `median`(ウィンドウの中央値)、`min`(最小のウィンドウ)、`windows`(ウィンドウの数)、`windowSeconds`(ウィンドウの全長)。ウィンドウの全長が 3 秒未満なら、測れないので `ok` を false にする。`ok` は、起動が engine-idle に届き、ウィンドウが 3 以上あり、`median` が 30 以上、`min` が 15 以上のとき true。
+   - 読み取る値(`results` に入れる): `window.__app.idles[0]` の `now`(仮想 ticks)と `at`、`dwm`(その時点までの DwmFlush の数)、`timeline.engine_start`。仮想クロックと実時間の比(起動の間)は、`(idles[0].now / 10000 − 3600000)` ms と、`idles[0].at − performance.timeOrigin − engine_start` ms の比で出す(基準を揃える)。
    - 赤の値を報告に書く(直す前の、4k-dpr1 と 4k-dpr2 の `median`・`min`・`windows`・`windowSeconds`・比・`dwm`)。
 
 2. **決める(直す前に)**。赤の値から、読みの H1〜H4(`pm-work/findings/splash-fps.md` の 5 節)のどれが効いているかを決め、表で報告に書く。
@@ -61,13 +61,13 @@ project: "signature-studio/3"
 
 3. **直す**(決めた仮説に合わせる。複数を組み合わせてよい)。
    - (a) `DESK_POLL_MS` の 50 ms を、時間の上限へ下げる(目安 8 ms)。変化の無い compose は提示しない(既存の `deskTick` の規則のまま)。
-   - (b) 起動の間も仮想時計を壁時計に合わせる(H1 の時)。anchor を、起動の始め(エンジンが走り出した時)に作る。切り替え点(間接呼び出しの切り替えと後退辺の切り替えの両方)で、壁時計の目標まで仮想時計を進める。期限を越えない。仮想時計を戻さない。idle の `target` の上限・下限(maxLag・maxLead)と同じ規則を使う。
-   - (c) 切り替え点を時間でも保つ(H2 の時)。後退辺の切り替え(1024 回)に加え、一定の壁時計の経過ごとにも切り替える。
+   - (b) 起動の間も仮想クロックを実時間に合わせる(H1 の時)。anchor を、起動の始め(エンジンが走り出した時)に作る。切り替え点(間接呼び出しの切り替えと後退辺の切り替えの両方)で、実時間の目標まで仮想クロックを進める。期限を越えない。仮想クロックを戻さない。idle の `target` の上限・下限(maxLag・maxLead)と同じ規則を使う。
+   - (c) 切り替え点を時間でも保つ(H2 の時)。後退辺の切り替え(1024 回)に加え、一定の実時間の経過ごとにも切り替える。
    - 呼び出しの深さ 2 以上の規則(切り替えも時計も止める)は、変えない。深さ 2 以上の区間が起動の間に長く続くなら、その長さを報告に書く。
-   - スプラッシュの窓の手続きを、ページ側で描かない。画像を読まない・描かない・動かさない(依頼者の明示の禁止)。
+   - スプラッシュのウィンドウの手続きを、ページ側で描かない。画像を読まない・描かない・動かさない(依頼者の明示の禁止)。
    - P1: 起動の `elapsedMs` が、直す前より 5 % を超えて増えない(起動の確認の `boot.json` の値を、直す前後で報告に書く)。
-   - P3: 仮想時計の進め方を変えるので、音の E2E(`tools/e2e/scenarios/audio/gap-free-playing-5s.mjs` と `fill-margin-playing-8s.mjs`)を、直す前後で走らせ、`underrun` の数が増えないこと(数を報告に書く)。
-   - 仮想時計の試験(`lift/crates/fe-lift/tests/dwm_timing.rs`)を、直す前に走らせて、落ちているものを報告に書く。直した後に、増えた失敗が無いこと。
+   - P3: 仮想クロックの進め方を変えるので、音の E2E(`tools/e2e/scenarios/audio/gap-free-playing-5s.mjs` と `fill-margin-playing-8s.mjs`)を、直す前後で走らせ、`underrun` の数が増えないこと(数を報告に書く)。
+   - 仮想クロックのテスト(`lift/crates/fe-lift/tests/dwm_timing.rs`)を、直す前に走らせて、落ちているものを報告に書く。直した後に、増えた失敗が無いこと。
 
 4. **受け入れ**。下の式を通す。
 
@@ -100,8 +100,8 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 一時ファイルは `.tmp-*` に置き、終わったら消す。
 - `git add` は、変えたファイルを 1 つずつ指定する(`git add -A`・`git add .` は使わない)。
 - commit・PR に、AI が書いたことを示す行を付けない。commit の名義は、環境の設定のまま。
-- AI のベンダー名、クラウドの管理の識別子、アカウント ID、ホスト名、鍵を、ファイル・commit・報告に書かない。
-- 直しを隠す形(例: 測る値を弱める、期待値を下げる、窓を狭める、停止や遅れを握りつぶす)はしない。
+- AI のベンダー名、クラウドの管理の識別子、アカウント ID、ホスト名、キーを、ファイル・commit・報告に書かない。
+- 直しを隠す形(例: 測る値を弱める、期待値を下げる、ウィンドウを狭める、停止や遅れを握りつぶす)はしない。
 
 ## 作業の進め方
 
@@ -112,4 +112,4 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 他のタスクとの関係
 
 - `blocked_by` は無い。
-- 関連(blocked_by ではない): #1520(起動の順序とスプラッシュの経路。閉じた)、#1542(起動の最中の入力。同じ起動の段で、仮想時計と切り替えに触れる可能性がある)、#1541(DPR の変更の停止)。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。
+- 関連(blocked_by ではない): #1520(起動の順序とスプラッシュの経路。閉じた)、#1542(起動の最中の入力。同じ起動ステップで、仮想クロックと切り替えに触れる可能性がある)、#1541(DPR の変更の停止)。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。

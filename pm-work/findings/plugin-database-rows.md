@@ -25,7 +25,7 @@
 | 11 | `Presets\...\Installed\FLEX.NFO`・`Emphasizer.NFO`(と Effects\・Generators\ の下) | 無い | 2 |
 
 - 読み: 実行 1 で FL は、項目の `.nfo` を列挙し、項目ごとに同じ名前の `.fst` を探して、無かった(5)。さらに、カテゴリの folder(`Installed\Effects`・`Installed\Generators`)も無かった(10)。実行 2 は、カテゴリの folder と、その下の `.nfo`・`.fst` を読んで、行が描かれた(7・8)。
-- 見つかったファイルの読み(`CreateFileW`・`ReadFile`)は、このログに出ない(製品のログは「無い」と「列挙」だけ。窓の API の trace は利用者のプロファイル配下の開く・属性だけを出す)。**確認できない**。
+- 見つかったファイルの読み(`CreateFileW`・`ReadFile`)は、このログに出ない(製品のログは「無い」と「列挙」だけ。ウィンドウの API の trace は利用者のプロファイル配下の開く・属性だけを出す)。**確認できない**。
 
 ## 3. 原因の判定
 
@@ -38,7 +38,7 @@
 
 - 分類データ 3 本の seed 行(`lift/harness/seeds/vfs-seed-idle1.tsv`): `Data\Patches\Plugin database\Effects.nfo` 71 B `04fb2887968ad6fe5b273e99415e310fb4bb197c655e40100d480b51f6ec520a`、`Generators.nfo` 61 B `bb1e16ab4d84cb6e5e1d42bea44c3d25a1a724f8950d259532e8b13e2d7b57fd`、`Installed.nfo` 67 B `3a52f215ae83cc9a1e5246be86f50e7f1381a71f38bc98abc14eb992d36d6ec2`。(`inputs/fl-installer-files.tsv` の値と一致。実物は `Plugin database (alphabetical)` の同名の物と同じ SHA-256)
 - 項目の形(`lift/crates/fe-build/src/plugins.rs` の `plugin_db_rows`): 項目は `Installed\<Effects|Generators>\<名前>.nfo`(中身は `Tip=<名前>`。`Bitmap=` は書かない。理由: 実験で `Bitmap=` が web の画像の取得を起こした)と、`<名前>.fst`(空)。カテゴリは、本体 DLL のパスの上の folder から決める(製品のコードに名前を書かない)。`Installed.nfo`・`Effects.nfo`・`Generators.nfo` の 3 行は、分類データの同じ 3 本を指す(新しい中身は書かない)。
-- `.fst` を空にした理由: 実物の `.fst` は、分類データの木の全部に在るわけではない(`Fruity Delay`・`Fruity Fast LP`・`Fruity Reeverb` は `Plugin database (alphabetical)` に無い)。中身の形式を、この作業で確かめていない。**確認できない**: 空の `.fst` を挿入したときの動作。
+- `.fst` を空にした理由: 実物の `.fst` は、分類データのツリーの全部に在るわけではない(`Fruity Delay`・`Fruity Fast LP`・`Fruity Reeverb` は `Plugin database (alphabetical)` に無い)。中身の形式を、この作業で確かめていない。**確認できない**: 空の `.fst` を挿入したときの動作。
 - E2E(`tools/e2e/lib/plugins.mjs`・`tools/e2e/scenarios/smoke/plugin-database-rows-drawn.mjs`): 判定は、`Installed\Effects\*.*` の列挙が、内蔵のエフェクトの数の 2 倍(.nfo と .fst)以上であること、engine-idle。`Directory is empty!` の文字列は、guest のメモリに常に在る(FL の文字列表)ので、判定に使わない(実測: 実行 2 でも真になり、画像には出ていない)。画像は `read` で見て報告する。
 
 ## 5. 確認できない・未確認

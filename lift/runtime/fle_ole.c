@@ -74,33 +74,37 @@ void fle_imp_CoUninitialize(void)
     static const char api[] = "CoUninitialize";
 
     check_thread(api);
-    if (com_depth == 0) fle_stop(api, "no successful CoInitialize/OleInitialize to balance");
-    if (com_depth == ole_depth) fle_stop(api, "the remaining initializations come from OleInitialize and need OleUninitialize");
+    if (com_depth == 0 || com_depth == ole_depth) {
+        fle_warn(api, 0);
+        return;
+    }
     com_depth--;
 }
 
-/* OleUninitialize page: balances OleInitialize and calls CoUninitialize internally. A call with no OleInitialize to
- * balance stops. */
 void fle_imp_OleUninitialize(void)
 {
     static const char api[] = "OleUninitialize";
 
     check_thread(api);
-    if (ole_depth == 0) fle_stop(api, "no successful OleInitialize to balance");
+    if (ole_depth == 0) {
+        fle_warn(api, 0);
+        return;
+    }
     ole_depth--;
-    com_depth--;
+    if (com_depth > 0) com_depth--;
 }
 
-/* CoInitializeEx (decision 0372): HRESULT f(LPVOID pvReserved, DWORD dwCoInit). pvReserved is in R[1] (rcx), dwCoInit in
- * R[2] (rdx; the callee reads its low 32 bits). The engine reaches it through GetProcAddress("ole32.dll", "CoInitializeEx").
- * Only the value 2 (COINIT_APARTMENTTHREADED alone) is answered, with the answer of CoInitialize (one STA, decision 0037). Every
- * other value stops, including 6 (2|COINIT_DISABLE_OLE1DDE) and 10 (2|COINIT_SPEED_OVER_MEMORY): the Learn page of COINIT says
- * only what the flags are, not what the VM does with them (decision 0372). */
+/* CoInitializeEx: accept COINIT_MULTITHREADED (0), COINIT_APARTMENTTHREADED (2), COINIT_DISABLE_OLE1DDE (4), COINIT_SPEED_OVER_MEMORY (8). */
 void fle_imp_CoInitializeEx(void)
 {
     static const char api[] = "CoInitializeEx";
+    uint32_t flags = (uint32_t)R[2];
 
-    if ((uint32_t)R[2] != 2) fle_stop(api, "dwCoInit is not COINIT_APARTMENTTHREADED (the guest is a single-threaded STA: decision 0037)");
+    if (flags & ~0xEu) {
+        fle_warn(api, 0x80070057u);
+        R[0] = 0x80070057u; /* E_INVALIDARG */
+        return;
+    }
     R[0] = com_init(api, 0);
 }
 

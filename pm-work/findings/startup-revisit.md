@@ -21,9 +21,9 @@
    - `lift/target/release/fe-build engine`: 09:53:08 → 10:45:08 UTC(52 分)、終了 0。前回のように 90 分で止まらず、手で段を再実行する必要は無かった。
    - `lift/target/release/fe-build bundle`: 10:45:14 → 11:10:49 UTC(26 分)、終了 0。ログに「nothing was uploaded」(R2 へは送っていない)。
    - 出力: engine wasm の raw は 201,233,791 B、br は 19,159,262 B(前の所見の 176,671,333 B とは違う。build の HEAD が違う。大きさの差の原因は確かめていない)。
-2. 測定の道具の変更(commit 52df0dc8):
-   - `--reuse-profile`: 1 回の実行の 3 起動が `profile-shared` を使う。引数が無いときは、今までどおり起動ごとに `profile-<n>` と新しい文脈を使う。
-   - ページは `Target.createBrowserContext` で作った文脈ではなく、profile の既定の文脈で開く。新しい文脈は、profile のディスクの HTTP キャッシュと OPFS を使わない(この測定の前提)。2 回目・3 回目で OPFS の保存コピーが使われたことが、既定の文脈で保存が残っている証拠になる。
+2. 測定ツールの変更(commit 52df0dc8):
+   - `--reuse-profile`: 1 回の実行の 3 起動が `profile-shared` を使う。引数が無いときは、今までどおり起動ごとに `profile-<n>` と新しいコンテキストを使う。
+   - ページは `Target.createBrowserContext` で作ったコンテキストではなく、profile の既定のコンテキストで開く。新しいコンテキストは、profile のディスクの HTTP キャッシュと OPFS を使わない(この測定の前提)。2 回目・3 回目で OPFS の保存コピーが使われたことが、既定のコンテキストで保存が残っている証拠になる。
    - stdout に `reuseProfile`(真偽)と `wasmTransfer`(engine wasm の resource timing の `transferSize` と `encodedBodySize`。その URL に通信が無いときは null)を足した。
 3. 公式の測定: `node tools/startup-breakdown/measure.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" --reuse-profile` を 3 回(3 組)。組ごとに新しい profile(1 組の中の 3 起動が同じ profile)。
 4. 追加の probe(commit しない。終わりに消した。リポジトリ直下の一時ファイル):
@@ -34,7 +34,7 @@
 
 ## 2. 1 回目・2 回目・3 回目(公式の測定。3 組。ms)
 
-各セルは 3 組の中央値 [範囲]。`—` は、その段が起きなかった(通信も compile も無い)。
+各セルは 3 組の中央値 [範囲]。`—` は、そステップが起きなかった(通信も compile も無い)。
 
 | 行 | navToIdleMs | fetchWasm | compileWasm | instantiate | idle |
 |---|---|---|---|---|---|
@@ -104,7 +104,7 @@
 V8 の公式記事 "Code caching for WebAssembly developers"(2019 年 6 月 17 日、https://v8.dev/blog/wasm-code-caching)が、コードキャッシュの仕組みを述べる。記事の主張:
 
 - (a) コードキャッシュは `compileStreaming`・`instantiateStreaming` だけに効く。
-- (b) キャッシュの鍵は資源の URL。URL が変われば別の項目になり、作り直す。
+- (b) キャッシュキーは資源の URL。URL が変われば別の項目になり、作り直す。
 - (c) 書き込みは「TurboFan がモジュール全体のコンパイルを終えた後」に行われ、資源が 128 kB 以上のときだけ。
 - (d) コンパイル後のコードは wasm の 5〜7 倍になり、キャッシュには約 150 MB までの上限がある(キャッシュ全体の半分)。
 - (e) 304 はコードを有効に保つ。200 は作り直しにする。
@@ -121,7 +121,7 @@ V8 の公式記事 "Code caching for WebAssembly developers"(2019 年 6 月 17 �
 | streaming API | 記事 (a) | HTTP 経路の 2 回目・3 回目は `compileStreaming`(トレースに `StartStreamingCompilation`・`OnBytesReceived`・`FinishStreaming`)。OPFS の経路は `WebAssembly.compile(bytes)`(`loader.ts` の `fromStore`) | HTTP 経路は満たす。公式の経路(OPFS)は使わない |
 | Content-Type が application/wasm | 記事(streaming に必要) | preview の応答は `application/wasm` | 満たす(preview)。本番の値は確認できない |
 | 128 kB 以上 | 記事 (c) | 201,233,791 B | 満たす |
-| TurboFan がモジュール全体を終える | 記事 (c)・(f) `compiledModule` | トレースに `compiledModule` は無い(1 組 3 起動。TopTierCompilation は 1 起動あたり 841〜888 件で、計測の窓の中で続いている) | **満たさない**(計測の窓の中で) |
+| TurboFan がモジュール全体を終える | 記事 (c)・(f) `compiledModule` | トレースに `compiledModule` は無い(1 組 3 起動。TopTierCompilation は 1 起動あたり 841〜888 件で、計測のウィンドウの中で続いている) | **満たさない**(計測のウィンドウの中で) |
 | 書き込みの大きさが上限の内 | 記事 (d) | 記事の 5〜7 倍を当てると、コンパイル後の大きさは約 1.0〜1.4 GB(推定。記事の 2019 年の比と上限) | **満たさない見込み**(推定) |
 | 304 で再検証(コードを残す) | 記事 (e) | 2 回目の engine wasm は再検証せず(`immutable`)。manifest は 304 | 該当しない |
 

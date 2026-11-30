@@ -24,7 +24,7 @@ project: signature-studio/3
   - `lift/harness/hyb/hyb-args.tsv` に行が無い。分けた wasm になっていない。
   - `lift/harness/web/pack.args` の `--lazy-dll`(`fruity_filter_x64.7000000.dll`)と、`--lazy-file`(seed の行)で、DLL のファイルだけを起動後に取得している(#{{019}} の結果)。
   - `ci/extract-dlls.tsv`・`lift/harness/seeds/vfs-seed-idle1.tsv`・`lift/harness/web/seed.args` に、Filter の行が在る。
-- hook 点: `existing`(3 点。RVA 0x17bc0・0x31d70・0x31d90。Balance と同じ)。生成の段が base + RVA で VA を求め、一覧から外す(#{{125}} の (5))。
+- hook 点: `existing`(3 点。RVA 0x17bc0・0x31d70・0x31d90。Balance と同じ)。生成ステップが base + RVA で VA を求め、一覧から外す(#{{125}} の (5))。
 - Fruity Delay 2 は、この Issue では移さない(共有の表に残る。#{{125}} の (15))。
 - `lift/harness/web/fruity/fle_idle_lib.js`・`lift/harness/two/main_two.c`・`app/src/engine/xmod.ts` は、#{{125}} で一般化された物で、この Issue では変えない。
 
@@ -51,7 +51,7 @@ project: signature-studio/3
 - 生成: `plugins: 2 DLLs; bases 0xc1d0000 0xc580000`(Balance は変わらず、Filter は固定の 0x7000000 から 0xc580000 へ)。Filter の wasm は 11,315,994 B(DLL 3,780,608 B)。`emitted ok 12283, left out 3 (omit 0), listed 12280`。hook 点の VA(0xc597bc0・0xc5b1d70・0xc5b1d90)は一覧に 0 件。
 - `engine.wasm`: 165,623,930 B(変更の前)→ 158,407,386 B(−7,216,544 B、−4.36%)。前回の試行の 158,399,383 B より +8,003 B(imm32 の行)。hybrid: 8 direct modules、2 separate modules。
 - Filter の場面の停止の順序: `image-read: fruity_filter_x64.c580000.wasm requested=1` → DllMain(attach。`reason=1`)→ `FindFirstFileW` が `Shared\FruityPlug_x64.en-US`・`.en`・`.ENU`・`.EN` の 4 件を探す(いずれも無い)→ `ExitProcess`。Balance も同じ 4 件を探すが、その後は止まらない。スレッド通知(`reason` 2・3)は無関係(Balance は受けても止まらない)。
-- 静的解析(objdump・Python。一時ファイルは消した): Filter の AddressOfEntryPoint は VA 0x6cdf20(イメージのベース 0x400000 なので RVA 0x2cdf20)。DllMain は `setjmp`(VA 0x40e120。両方の DLL で同じ番地)の結果が 0 なら本体(VA 0x4189c0)を呼び、戻ると `Halt`(VA 0x40e270)を呼ぶ。`Halt` は、グローバル `[0x721cb0]` が 0 なら `ExitProcess`、0 でなければ DllMain へ戻る。`ExitProcess` の呼び出しは、Filter の DLL で `Halt` 経由の 1 箇所だけ。`[0x721cb0]` は、Filter の DLL でも Balance の DLL でも書かれていない。
+- 静的解析(objdump・Python。一時ファイルは消した): Filter の AddressOfEntryPoint は VA 0x6cdf20(イメージのベース 0x400000 なので RVA 0x2cdf20)。DllMain は `setjmp`(VA 0x40e120。両方の DLL で同じアドレス)の結果が 0 なら本体(VA 0x4189c0)を呼び、戻ると `Halt`(VA 0x40e270)を呼ぶ。`Halt` は、グローバル `[0x721cb0]` が 0 なら `ExitProcess`、0 でなければ DllMain へ戻る。`ExitProcess` の呼び出しは、Filter の DLL で `Halt` 経由の 1 箇所だけ。`[0x721cb0]` は、Filter の DLL でも Balance の DLL でも書かれていない。
 - 見立て(PM。実測で確かめる): これは #{{128}} で直した Balance の問題と同じ型。Delphi の DllMain が `setjmp` を呼ぶ関数は、直接 wasm に lift せず、C で lift して、着地点(`fle_landing_push`。`lift/runtime/fle_dispatch.h`)を登録する必要がある。Balance は `plugin.tsv` の `omit` 列(RVA 0x2c13a0)で外している。Filter の `plugin.tsv` には `omit` が無いので、同じ型の関数が直接 wasm に入り、着地が無いまま `Halt` → `ExitProcess` に落ちる、と見られる。
 - 判定の確認: `spec/guard.test.sh`(67 件)・`spec/workflow.test.sh`(443 件)が通る。`lift/crates/fe-lift/tests/`(load.rs・wall_fr6.rs・wall_fr5.rs・msctf.rs)に、imm32 を「無い」とする前提の assert が残っている(やること 9)。
 
@@ -59,7 +59,7 @@ project: signature-studio/3
 
 (run 45452762437。failed。作業は work.diff として保存された。commit は、この main に無い。次の試行は、その差分を main の上に取り込んで続ける。)
 
-- 作業の形: 基盤の commit(共有の行の削除。5 ファイル。+1 −10)、Filter の `plugin.tsv`(1 ファイル。+2)、測定の道具(`tools/delivery-split/measure.mjs`)。
+- 作業の形: 基盤の commit(共有の行の削除。5 ファイル。+1 −10)、Filter の `plugin.tsv`(1 ファイル。+2)、測定ツール(`tools/delivery-split/measure.mjs`)。
 - 生成(実測): `plugins: 2 DLLs; bases 0xc1d0000 0xc580000`。Balance の base は変わらず、Filter は固定の 0x7000000 から 0xc580000 になった。Filter の wasm は 11,418,352 B(DLL 3,780,608 B)。一覧は `listed 12280, emitted ok 12280`。hook 点の VA(0xc597bc0・0xc5b1d70・0xc5b1d90)は、一覧にも lowered-all にも 0 件。
 - engine.wasm: 165,623,930 B(変更の前の 450420bc)→ 158,399,383 B(−7,224,547 B、−4.36%)。hybrid: 8 direct modules、2 separate modules。
 - 場面(run ごとに交互。1 回目 Balance、2 回目 Filter、3 回目 Balance):
@@ -82,7 +82,7 @@ project: signature-studio/3
 
 1. **基盤の commit(追加の前)**: Fruity Filter の共有の行を消す(`modules.tsv`・`pack.args` の `--args` と `--lazy-dll` と `--lazy-file`・`ci/extract-dlls.tsv`・`vfs-seed-idle1.tsv`・`seed.args` の Filter の行)。`git grep -n -i "fruity.filter" -- ci lift/harness/b2d2 lift/harness/hyb lift/harness/web lift/harness/seeds` で、消し残しが無いことを確かめる(`lift/harness/hooks/` の見出しの文は対象外)。この commit の共有の変更は、この commit に全て含める。報告に、ファイルごとの行数を書く。
 2. **追加の commit**: `lift/plugins/fruity-filter/plugin.tsv` だけを足す。`key` は `effects.fruity-filter.fruity_filter_x64.dll`、`guest` は `Plugins\Fruity\Effects\Fruity Filter\Fruity Filter_x64.dll`、`role` は `本体`、`hook` は `existing`、`args` は `--pdata`。`sha256` と `size` は上の値。この commit の変更は、`lift/plugins/fruity-filter/` の 1 ファイルだけであること(`git show --stat` で確かめ、報告に書く)。
-3. **生成**: 生成の段が、Filter を分けた wasm(`lift/out-app/xmod/fruity_filter_x64.<生成した base>.wasm`)として作ること。Filter の一覧から、hook 点の VA(base + RVA)が 0 件であること。
+3. **生成**: 生成ステップが、Filter を分けた wasm(`lift/out-app/xmod/fruity_filter_x64.<生成した base>.wasm`)として作ること。Filter の一覧から、hook 点の VA(base + RVA)が 0 件であること。
 4. **測定の場面**: `tools/delivery-split/measure.mjs` は、run ごとに場面を交互に使う(1 回目 Balance、2 回目 Filter、3 回目 Balance)。Balance の場面は NewStuff.flp(#1342 の場面)。Filter の場面は、`host-extra/resources`(無ければ `host/resources`)の .flp のうち、Sytrus の名(ASCII と UTF-16LE)を含まない物の中で、Fruity Filter の名を最も多く含む物(ASCII と UTF-16LE の合計。同数なら、パス順の先)。候補が無ければ、場面は作らず失敗にする。前回の試行(run 45575191070)では Exoplanet.flp が選ばれ、その場面は Sytrus の停止で終わった(別の Issue の範囲)。
 5. **imm32.dll の確認(依頼者の決定)**: 前回の試行の停止(Fruity プラグインの要求の後の `LoadLibraryW 126 "imm32.dll"` と `ExitProcess`)が、Fruity プラグインの読み込みの後の停止の原因かを確かめる。確かめ方: engine のログで、126 の後の呼び出しと `ExitProcess` の経路を追う。
    - 原因なら、この Issue で直す。Windows に在る imm32.dll を runtime が提供する。IME が無効の Windows と同じ答えにする(`ImmGetContext`・`ImmReleaseContext`・`ImmAssociateContext`・`ImmGetCompositionStringW` など。FL が引く関数に限る。NULL か 0 を返す)。決定 0015(`lift/runtime/fle_load.c` の注)を見直し、理由を本文と報告に書く。これは第 2 波(全プラグイン)の共通の障害なので、ほかの Issue に送らない。
@@ -93,7 +93,7 @@ project: signature-studio/3
    - ① `lift/plugins/fruity-filter/plugin.tsv` の `omit` 列に、DllMain の入口の RVA(0x2cdf20。VA 0x6cdf20 から 0x400000 を引いた値。**要確認**)を足して試す。`omit` の値は RVA(`lift/crates/fe-build/src/plugins.rs` の `rvas_or_none`。16 進のカンマ区切り)。
    - ② 第 2 波(約 45 の内蔵プラグイン。同じ Delphi の形)に備え、`omit` を手で書かず、`setjmp`(VA 0x40e120)を呼ぶ関数から機械的に決める。既存の仕組みを確かめて、使う物を選ぶ(候補: `lift/crates/fe-decode/src/setjmp.rs` の `landings`。`lift/crates/fe-lift/src/lib.rs` の 1186 行付近で既に使われている。または `fe-wasmgen` の報告)。
    - ③ 手で書いた `omit`(Balance の 0x2c13a0)と、自動の結果が一致することを、`cargo test -p fe-build` で確かめる(Balance の自動の結果は 0x2c13a0 を含む)。自動で決まるなら、`omit` 列は「自動の結果に足す手の指定」の意味にする。
-9. **fe-lift の試験の更新(PM の指示)**: `lift/crates/fe-lift/tests/`(load.rs・wall_fr6.rs・wall_fr5.rs・msctf.rs)の、imm32 を「無い」とする前提の assert を、今回の変更に合わせて直す。`cargo test -p fe-lift` の通過件数を、変更の前後で報告に書く(新しい失敗は 0 件)。
+9. **fe-lift のテストの更新(PM の指示)**: `lift/crates/fe-lift/tests/`(load.rs・wall_fr6.rs・wall_fr5.rs・msctf.rs)の、imm32 を「無い」とする前提の assert を、今回の変更に合わせて直す。`cargo test -p fe-lift` の通過件数を、変更の前後で報告に書く(新しい失敗は 0 件)。
 
 ## 受け入れ
 
@@ -139,4 +139,4 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - blocked_by: #{{125}}(閉じた。プラグインのディレクトリの仕組みは main に在る)。
 - #{{019}}(Filter と Delay 2 の起動後の取得)の結果を、この Issue が置き換える(Filter の部分)。
-- #{{127}}(1 本ずつ確かめる道具)は、この Issue と並ばない(#{{127}} は、この Issue の後)。
+- #{{127}}(1 本ずつ確かめるツール)は、この Issue と並ばない(#{{127}} は、この Issue の後)。

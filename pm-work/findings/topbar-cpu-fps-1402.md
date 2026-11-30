@@ -58,11 +58,11 @@
 - 音声 `p3-audio-probe --boot` ×3: error null・engine-idle・standIn false・ctxState running・quantaDelta 20,676 / 20,672 / 20,676(≥ 19,000)・`bootLast60sAt10s` / `70s` / `90s` が全て 0。参考(判定に入らない): `maxRefillStallMs` 709.9 / 672.6 / 670.2。判定は通る。
 - 流れ A〜D(`welcome-flow.mjs`): 4 本とも engine-idle・standIn false・trapped false・hostErrors 0・opened true・welcomeClosed(B・D)true。elapsedMs 12,084 / 12,194 / 12,082 / 12,355(≤ 12,500)。preBootBytes 312,230,815(≤ 314,385,095)。判定は通る。
 - `npm test --prefix app`: 73 files passed・1 skipped、1,432 tests passed・10 skipped。
-- 止まりの道具(`tools/boot-hang/measure.mjs --dprs 1,2.5`。main に在る): 起動 2 回(DPR 1 の 2 回。DPR 2.5 は出力に出なかった。前回と同じで、道具の解釈は未確認)。hung 0・rate 0・firstIdleMs 12,225 / 12,629。
+- 止まりのツール(`tools/boot-hang/measure.mjs --dprs 1,2.5`。main に在る): 起動 2 回(DPR 1 の 2 回。DPR 2.5 は出力に出なかった。前回と同じで、ツールの解釈は未確認)。hung 0・rate 0・firstIdleMs 12,225 / 12,629。
 
 ## 6. 受け入れの実行と、未確認
 
-- 受け入れのコマンド(全文・そのまま)を実行した: `ACCEPT EXIT 1`。計測の判定の段で落ちた。段階 1(memory)の判定は通る(K32 80 回・床 169 MiB・`shownMb` 169・候補に 169・`zeroMbNew` 0・標本 40)。判定 ③ と ④ は、`cpu.idlePct`・`cpu.playingPct`・`fps.samples[].shown` が null のため、落ちる(`cpu.busyIdlePct` 0.341、`cpu.busyPct` 1.26、rAF 60.04・59.90、提示 11.36・11.11)。
+- 受け入れのコマンド(全文・そのまま)を実行した: `ACCEPT EXIT 1`。計測の判定ステップで落ちた。段階 1(memory)の判定は通る(K32 80 回・床 169 MiB・`shownMb` 169・候補に 169・`zeroMbNew` 0・標本 40)。判定 ③ と ④ は、`cpu.idlePct`・`cpu.playingPct`・`fps.samples[].shown` が null のため、落ちる(`cpu.busyIdlePct` 0.341、`cpu.busyPct` 1.26、rAF 60.04・59.90、提示 11.36・11.11)。
 - その後の音声・流れ・`npm test` は、受け入れの `&&` の連鎖の外で測った(§5)。
 - 未確認(次の試行の課題): **表示の数字を自動で読むこと**。候補:
   1. 右クリック → 「View FPS」で、右下の欄を FPS にする(§1 の座標)。その後、右下の欄の数字の文字列(UTF-16 の Delphi 文字列)を、ゲストのメモリから読む。「ボイス数 0」→「FPS 60」の切り替えで変わった文字列を、候補として取る(切り替えの前後の差)。
@@ -71,9 +71,9 @@
 - 「値を作らない」の基準から、候補を「rAF に近いもの」で選ぶことはしない。読んだ文字列が、切り替えで変わったことを根拠にする。
 - PM の判断が要る点: 判定 ④ の定義(表示 ≈ rAF)は、今の製品で既に成り立つ(§2)。報告の「Frame 30fps すら満たさない」の本当の意味は、表示ではなく描画(提示 `presentsPerSec` が約 11/s)。④ の式で、この差を扱うかは PM が決める(#1351 の描画の費用の側)。
 
-## 7. 道具の変更
+## 7. ツールの変更
 
-- `tools/topbar-metrics/measure.mjs`: 窓ごとに `clockRate`(時計の速さ)と `desk`(render Worker の計数)を出す。`windows` を出す。計測のみで、判定には入れていない(前回の差分)。
+- `tools/topbar-metrics/measure.mjs`: ウィンドウごとに `clockRate`(時計の速さ)と `desk`(render Worker の計数)を出す。`windows` を出す。計測のみで、判定には入れていない(前回の差分)。
 - 今回の診断(右クリック・View FPS・rAF の差し替え・文字列の一覧)は、`tools/topbar-metrics/.tmp-diag.mjs` と `.tmp-run/` で行い、commit していない(消した)。
 
 ## 8. 段階 2 の作業: 実行中の Hz の追随(判定 ②)
@@ -81,8 +81,8 @@
 - 変えたもの(製品): `lift/runtime/fle_thread.c` に、ページが測った Hz を入れる `fle_display_hz_put`(24..1000。既定は環境変数の値のまま)を足した。`fle_display_hz()` と `fle_display_settings_hz()` は、入れた値を返す。DwmFlush の呼び出しに数えを 1 つ足した(`fle_thread_dwm_flushes`)。`lift/harness/fruity_idle.c` に export を 2 つ足した(`fle_g3_hz`・`fle_g3_dwm_count`。既存の `fle_g3_display` と同じ作り)。新しい環境変数・`#ifdef`・URL パラメータは足していない。
 - 変えたもの(page): `app/src/main.ts` の `trackHz` が、エンジンの起動の後、2 秒ごとに rAF の頻度を 500 ms 測る(起動の測定と同じ `measureFrameRate`)。丸めた値が変わったら `client.setHz` で Worker に渡す。Worker は `IdleDriver.setHz` で受け、次の idle で `fle_g3_hz` を呼ぶ(エンジンは止まっている時にだけ呼ばれる。既存の入力と同じ道)。
 - 丸め(`app/src/engine/hz.ts`): 標準の一覧に 30 を足した(`[30, 60, 75, 90, 120]`)。60 未満を 60 に丸めていたため、約 30 の rAF でエンジンが 60 のまま追随しなかった。上限 120 は保った(決定 0268)。単体テストの決定値(30 → 60、24 → 60)を、新しい規則に直した。
-- 道具(`tools/topbar-metrics/measure.mjs`): `hz.steps`(native → slow → back)。slow は道具の中だけで、rAF の各コールバックを 1 フレーム遅らせる(約 30 Hz。16 ms の遅れでは次の垂直同期を飛ばせないため、1 フレームにした)。各点は変えて 10 秒後に、直前 5 秒を読む。`dwmPerSec` は、idle の報告に付けた DwmFlush の数の差 ÷ 時間。
-- 道具(`tools/boot-hang/measure.mjs`): 偶奇(viewStart)を、起動の通し番号ではなく、点ごとの番号で数えるように直した。前は、1 回ずつの点のうち 2 つ目が必ず DPR を設定されず(Chrome の既定 DPR 1)、`--dprs 1,2.5` の DPR 2.5 は一度も 2.5 で起動していなかった。直した後は、2.5 で engine-idle に達する(12,054 ms)。
+- ツール(`tools/topbar-metrics/measure.mjs`): `hz.steps`(native → slow → back)。slow はツールの中だけで、rAF の各コールバックを 1 フレーム遅らせる(約 30 Hz。16 ms の遅れでは次の垂直同期を飛ばせないため、1 フレームにした)。各点は変えて 10 秒後に、直前 5 秒を読む。`dwmPerSec` は、idle の報告に付けた DwmFlush の数の差 ÷ 時間。
+- ツール(`tools/boot-hang/measure.mjs`): 偶奇(viewStart)を、起動の通し番号ではなく、点ごとの番号で数えるように直した。前は、1 回ずつの点のうち 2 つ目が必ず DPR を設定されず(Chrome の既定 DPR 1)、`--dprs 1,2.5` の DPR 2.5 は一度も 2.5 で起動していなかった。直した後は、2.5 で engine-idle に達する(12,054 ms)。
 
 ### 測定(runner の値。この機械とは別枠。nproc 4)
 
@@ -94,20 +94,20 @@
 | slow | 30 | 29.931 / 30.117 | 30.130 / 29.917 |
 | back | 60 | 60.092 / 60.084 | 59.892 / 59.884 |
 
-  - 追随の判定: 6 点とも ±15% 以内。試験の効き: slow ≤ 0.75 × native、back ≥ 0.85 × native。
-  - DwmFlush の数は、ページの rAF と同じ頻度(1 フレームに 1 回)。決定 0166 の「1 回の DwmFlush で UI の周期が 2 回」は、この測定の数では出ていない。ただし FL の UI の周期の数そのものは測っていない(表示の数字を読んでいない)。注釈(`fle_thread.h` の 72 行付近)は、直していない。
-- 時計(`clockRate`): 4 窓とも 1.000(無操作・再生・DPR 1・DPR 1.32〜1.82)。
+  - 追随の判定: 6 点とも ±15% 以内。テストの効き: slow ≤ 0.75 × native、back ≥ 0.85 × native。
+  - DwmFlush の数は、ページの rAF と同じ頻度(1 フレームに 1 回)。決定 0166 の「1 回の DwmFlush で UI の周期が 2 回」は、この測定の数では出ていない。ただし FL の UI の周期の数そのものは測っていない(表示の数字を読んでいない)。コメント(`fle_thread.h` の 72 行付近)は、直していない。
+- 時計(`clockRate`): 4 ウィンドウとも 1.000(無操作・再生・DPR 1・DPR 1.32〜1.82)。
 - 忙しい時間(engine の Worker の busyMs ÷ 実時間): 無操作 0.091%・再生 0.452% と 0.513%(2 回の run)。整数の表示では、どちらも「0」になる値。
 - 段階 1(Memory): K32 の回数は 121(1 回目)と 139(2 回目)。最後の K32 の床と `shownMb` は、1 回目 167、2 回目 174(2 回目の画面の上部バーに「174 MB」)。`zeroMbNew` は 0。
 - 起動(`boot-bundle` ×3): elapsedMs 9,635・9,199・9,198(中央値 9,199 ≤ 12,500)。前回の run は 12,252(直後の負荷の回は 13,273・12,368)。同じ機械の前後の比較ではないので、差は読まない。
 - 音声(`measure.mjs --boot` ×3): quantaDelta 20,672・20,672・20,675(≥ 19,000)。`bootLast60sAt10s`・`70s`・`90s` は全て 0。前回は 20,672〜20,676(同じ範囲)。
 - 流れ A〜D: 4 本とも engine-idle・standIn false・trapped false・hostErrors 0・opened true。elapsedMs 8,252〜8,545(≤ 12,500)。preBootBytes 312,229,571(上限 314,385,095。前回は 311,120,481。エンジンの wasm が変わったため増えた)。
-- 止まり(`boot-hang --dprs 1,2.5`、道具を直した後): 起動 2 回、hung 0。DPR 1 は 8,905 ms、DPR 2.5 は 12,054 ms で engine-idle。
+- 止まり(`boot-hang --dprs 1,2.5`、ツールを直した後): 起動 2 回、hung 0。DPR 1 は 8,905 ms、DPR 2.5 は 12,054 ms で engine-idle。
 - `npm test --prefix app`: 74 files passed・1 skipped、1,443 tests passed・10 skipped。`npm run typecheck`: 通る。`spec/guard.test.sh` 77 件・`spec/workflow.test.sh` 499 件: 通る。`guard/scan.sh`: 0 件。
 
 ### 目視(判定 ③。報告のみ)
 
-- 撮った画面は `04-hz-slow`(道具の `--shots`)。上部バーの CPU の表示は「0」、Memory は「174 MB」。下段右(Frame の場所)は「0」で、これは既定の表示のボイス数。View FPS に切り替えていない(道具は FL の設定を変えない)。したがって、Frame の表示の値は、この run では読んでいない(未確認)。
+- 撮った画面は `04-hz-slow`(ツールの `--shots`)。上部バーの CPU の表示は「0」、Memory は「174 MB」。下段右(Frame の場所)は「0」で、これは既定の表示のボイス数。View FPS に切り替えていない(ツールは FL の設定を変えない)。したがって、Frame の表示の値は、この run では読んでいない(未確認)。
 - CPU の表示(整数の「0」)は、忙しい時間 0.09〜0.5% と整合する(表示の値は判定していない)。
 
 ### 未確認(この試行)

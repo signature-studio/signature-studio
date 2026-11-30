@@ -13,9 +13,9 @@ project: "signature-studio/3"
 
 ## 目的
 
-内蔵のエフェクトの束(#1434 の Distructor、#1436 の Emphasizer と Frequency Shifter)の本体は、インストーラの `Shared\` の DLL を `LoadLibraryW` で読もうとする。木に無いので、`missing-path` で止まる。この Issue は、次の 2 つをする。
+内蔵のエフェクトのバッチ(#1434 の Distructor、#1436 の Emphasizer と Frequency Shifter)の本体は、インストーラの `Shared\` の DLL を `LoadLibraryW` で読もうとする。作業ツリーに無いので、`missing-path` で止まる。この Issue は、次の 2 つをする。
 
-1. `Shared\ildsp_x64.dll` を実モジュールとして木に入れる行を足す。
+1. `Shared\ildsp_x64.dll` を実モジュールとしてツリーに入れる行を足す。
 2. `Shared\module\` の 2 本の DLL(`module_x64.dll`・`FruityPlug_x64.dll`)の出所を、インストーラの一覧で確かめる。出所が在る物だけ行を足す。出所が無ければ、行は足さず、探した範囲を報告する。
 
 `Shared\ILSvg_x64.dll` は #1395 が扱うので、この Issue では触らない。
@@ -35,24 +35,24 @@ project: "signature-studio/3"
   - `ci/extract-dlls.tsv`: `name<TAB>destination<TAB>sha256`。destination は `lift/out-plugins/` の下。`ILSvg_x64.dll` の行(#1395)が見本。
   - `lift/plugins/<名前>/plugin.tsv`: 補助の行。`lift/plugins/reverb/plugin.tsv` が見本(`Shared\Reverb_x64.dll`・role は補助・key は bare 名・hook は none・args は `--pdata`)。この見本は、`ci/extract-dlls.tsv` の行を持たない。
   - `app/scripts/lib/plugin-rows.mjs` の `pluginRows()` は、`lift/plugins/*/plugin.tsv` の行から、抽出の表の行を作る。`ci/extract-dlls.tsv` の行と二重にならないかは、作業者が読んで確かめる。
-- 抽出物の入り方(推定。`.github/workflows/agent.yml` の job の順で確かめた): 作業の job は、抽出物を、`ci/extract-dlls.tsv` と `lift/plugins/*/plugin.tsv` を含む鍵のキャッシュから取る(`fail-on-cache-miss`)。その鍵は、job の始めの HEAD の内容で決まる。この変更で足す DLL は、この job の抽出物には入らない見込み。確認できない。見込みどおりなら、`fe-build` が DLL を読めずに止まる。
+- 抽出物の入り方(推定。`.github/workflows/agent.yml` の job の順で確かめた): 作業の job は、抽出物を、`ci/extract-dlls.tsv` と `lift/plugins/*/plugin.tsv` を含むキーのキャッシュから取る(`fail-on-cache-miss`)。そのキーは、job の始めの HEAD の内容で決まる。この変更で足す DLL は、この job の抽出物には入らない見込み。確認できない。見込みどおりなら、`fe-build` が DLL を読めずに止まる。
 
 ## 読む物
 
 - `inputs/fl-installer-files.tsv`(`Shared\` の行。`grep -n '^Shared' inputs/fl-installer-files.tsv`、`grep -in 'module' inputs/fl-installer-files.tsv`)
-- `ci/extract-dlls.tsv`(注釈の行の形と、`ILSvg_x64.dll` の行)
+- `ci/extract-dlls.tsv`(コメントの行の形と、`ILSvg_x64.dll` の行)
 - `lift/plugins/reverb/plugin.tsv`(補助の行の見本)
 - `app/scripts/lib/plugin-rows.mjs`(`pluginRows()`)・`app/scripts/extract-fl.mjs`(`--dlls` の読み)
 - `tools/place-plugin-dlls.mjs`・`ci/plugin-builtin-prefixes.txt`(接頭辞の外の DLL は skipped になり、`ci/extract-dlls.tsv` が扱う)
 - `lift/crates/fe-build/src/plugins.rs`(補助の行の検査と、`host_file()`)
-- `.github/workflows/agent.yml`(「抽出物を取る」の step の鍵)
+- `.github/workflows/agent.yml`(「抽出物を取る」の step のキー)
 - `pm-work/findings/shared-dll-inventory.md`(`Shared\ildsp_x64.dll` の分類の行)
 
 ## やること
 
 1. `ildsp_x64.dll` の行を足す。
-   - `ci/extract-dlls.tsv` に 1 行足す: name `ildsp_x64.dll`・destination `lift/out-plugins/ildsp_x64.dll`・SHA-256 `f4b23b0f93ee9119ca21ad5255c2e239f9bb78d6664289e9888ddcab082faea2`。日付と Issue 番号の注釈を、既存の行の形に倣って 1 行足す。
-   - `lift/plugins/ildsp/plugin.tsv` を新しく作る。見出しは 8 列(`key`・`guest`・`role`・`sha256`・`size`・`hook`・`args`・`omit`)、区切りは TAB。行は 1 つ: key `ildsp_x64.dll`・guest `Shared\ildsp_x64.dll`・role `補助`・sha256 上の値・size `4197376`・hook `none`・args `--pdata`・omit `-`。注釈は `lift/plugins/reverb/plugin.tsv` に倣う。
+   - `ci/extract-dlls.tsv` に 1 行足す: name `ildsp_x64.dll`・destination `lift/out-plugins/ildsp_x64.dll`・SHA-256 `f4b23b0f93ee9119ca21ad5255c2e239f9bb78d6664289e9888ddcab082faea2`。日付と Issue 番号のコメントを、既存の行の形に倣って 1 行足す。
+   - `lift/plugins/ildsp/plugin.tsv` を新しく作る。見出しは 8 列(`key`・`guest`・`role`・`sha256`・`size`・`hook`・`args`・`omit`)、区切りは TAB。行は 1 つ: key `ildsp_x64.dll`・guest `Shared\ildsp_x64.dll`・role `補助`・sha256 上の値・size `4197376`・hook `none`・args `--pdata`・omit `-`。コメントは `lift/plugins/reverb/plugin.tsv` に倣う。
    - `ci/extract-dlls.tsv` と `lift/plugins/ildsp/plugin.tsv` の両方が抽出の表に入ったときに、同じ DLL の行が二重にならないかを、`pluginRows()` と `extract-fl.mjs` を読んで確かめる。二重になるなら、どちらか 1 つにし、理由を報告に書く。
 2. `Shared\module\` の 2 本の DLL の出所を確かめる。`inputs/fl-installer-files.tsv` の全行で、`module_x64.dll`・`FruityPlug_x64.dll` と同じ名前、および `Shared\module\` を含む綴りを探す。`Data\`・`Plugins\` の下も同じように探す。見つかれば、同じ形で行を足す(SHA-256 と大きさは一覧の値)。見つからなければ、行は足さない。探した範囲(一覧の行数・探した名前)と結果を報告に書く。
 3. `Shared\ILSvg_x64.dll` の行と、`lift/plugins/ilsvg/` には触れない(#1395)。
@@ -75,7 +75,7 @@ node -e 'const fs=require("fs");const T=(f)=>fs.readFileSync(f,"utf8").split("\n
 
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書く。
-- 報告に書く: (a) 足した行(`ci/extract-dlls.tsv` の 1 行と `lift/plugins/ildsp/plugin.tsv` の行)と、二重にならない形の判断、(b) `Shared\module\` の 2 本について、探した範囲と結果(行が在ったか、無かったか)、(c) `place-plugin-dlls` の JSON 行、(d) この job の木に `lift/out-plugins/ildsp_x64.dll` が在ったかどうか(`ls` の結果)、在らなければ、`fe-build engine` の出力の末尾、(e) 起動確認の `elapsedMs`、流れ A〜D の 4 行、(f) `cargo test -p fe-build` の `test result` の行、(g) `bash guard/scan.sh` の結果。
+- 報告に書く: (a) 足した行(`ci/extract-dlls.tsv` の 1 行と `lift/plugins/ildsp/plugin.tsv` の行)と、二重にならない形の判断、(b) `Shared\module\` の 2 本について、探した範囲と結果(行が在ったか、無かったか)、(c) `place-plugin-dlls` の JSON 行、(d) この job のツリーに `lift/out-plugins/ildsp_x64.dll` が在ったかどうか(`ls` の結果)、在らなければ、`fe-build engine` の出力の末尾、(e) 起動確認の `elapsedMs`、流れ A〜D の 4 行、(f) `cargo test -p fe-build` の `test result` の行、(g) `bash guard/scan.sh` の結果。
 - 「達成」「直った」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
 
 ## 制約
@@ -99,4 +99,4 @@ node -e 'const fs=require("fs");const T=(f)=>fs.readFileSync(f,"utf8").split("\n
 
 - blocked_by: なし。
 - #1434 と #1436 は、この Issue を前提にする(#1448 は #1395 を前提にする)。
-- 同じ束の #{{251}}(プラグインを足すと既存が止まる)と #{{252}}(runtime に無い import)と、同じファイルを変えることがあり得る。衝突は、後から入る方が直す。
+- 同じバッチの #{{251}}(プラグインを足すと既存が止まる)と #{{252}}(runtime に無い import)と、同じファイルを変えることがあり得る。衝突は、後から入る方が直す。

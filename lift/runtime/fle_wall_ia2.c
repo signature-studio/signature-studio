@@ -186,7 +186,7 @@ void fle_imp_ShellExecuteW(void)
     uint64_t started;
 
     if (R[8] == 0) fle_stop("ShellExecuteW", "lpFile is NULL: the page gives no behaviour");
-    /* Issue #1499 (段 B): the path of the table's program (PluginManager.exe) is started as a thread of this engine instead (fle_realmod.c, S-ia2-program-start); the answer is a value above 32 */
+    /* Issue #1499 (Phase B): the path of the table's program (PluginManager.exe) is started as a thread of this engine instead (fle_realmod.c, S-ia2-program-start); the answer is a value above 32 */
     if (FLE_REALMOD_PRESENT() && fle_realmod_shell_program("ShellExecuteW", R[2], R[8], R[9], &started)) {
         R[0] = 33;
         return;

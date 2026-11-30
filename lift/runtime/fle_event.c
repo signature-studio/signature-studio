@@ -172,7 +172,7 @@ void fle_imp_CreateEventW(void)
     R[0] = ev_make(api, manual, initial);
 }
 
-/* kernel32!CreateMutexW (Issue #1501,段 B: the Plugin Manager's start creates a mutex). HANDLE f(lpMutexAttributes rcx, BOOL bInitialOwner edx, LPCWSTR lpName r8). Learn (CreateMutexW): the
+/* kernel32!CreateMutexW (Issue #1501, Phase B: the Plugin Manager's start creates a mutex). HANDLE f(lpMutexAttributes rcx, BOOL bInitialOwner edx, LPCWSTR lpName r8). Learn (CreateMutexW): the
  * return value is the handle; "If the mutex is a named mutex and the object existed before this function call, the GetLastError function returns ERROR_ALREADY_EXISTS"; lpName NULL makes an unnamed mutex.
  * Modelled as an auto-reset object of the event table (CreateEventW's table), signaled at the start: a wait takes it (WaitForSingleObject) and ReleaseMutex gives it back. READINGS (no page for these):
  * bInitialOwner is not used (the owner's wait succeeds at once, and no other thread waits for a mutex held across a wait: the cooperative threads switch only at waits, a mutex held across one is not

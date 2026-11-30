@@ -60,7 +60,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 判定の基準:
 - 受け入れの式が通る(流れ A〜D・`npm test --prefix app`・`--list` の delivery の scenarios が 40 以上・1 シャード(1/8)の実行が終了コード 0。`skipped` が無い)。
 - `manifest.json` の lazy の全ての物(`generated/delivery.tsv` の行)が、取得できて、sha256 が一致する(件数と、不一致の名前の一覧を報告に書く)。
-- `servedHeadersMatch` が真で、`/assets/*` の全ての種類(`raw`・`br`)の物で、ヘッダーと圧縮が合う。
+- `servedHeadersMatch` が trueで、`/assets/*` の全ての種類(`raw`・`br`)の物で、ヘッダーと圧縮が合う。
 - ビーコンの形の検証の問題数が 0。
 - 網羅率: 全シャードを合わせて、この領域の機能の 90% 以上が、`ok` かつ `expectFail` 無しのシナリオで覆われる(`judge-coverage.jq`。PM が判定する。報告に覆った数を書く)。
 

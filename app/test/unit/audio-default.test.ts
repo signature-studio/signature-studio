@@ -110,6 +110,21 @@ describe('SoftSink: the engine\'s play cursor moves while the AudioWorklet does 
     expect(s.tick(1999)).toBe(0);                                    // a clock that went back moves nothing
     expect(Atomics.load(h, W.RD)).toBe(88200);
   });
+
+  it('never advances RD when isWorkletRunning() is true, even across >GRACE_MS audio-thread hiccups', () => {
+    const h = header();
+    let active = true;
+    const s = new SoftSink(h, () => 44100, () => active);
+    Atomics.store(h, W.STATE, 2);
+    Atomics.store(h, W.RD_OWNER, 1);
+    expect(s.tick(0)).toBe(0);
+    expect(s.tick(500)).toBe(0);
+    expect(Atomics.load(h, W.RD)).toBe(0);
+    expect(Atomics.load(h, W.RD_OWNER)).toBe(1);
+    active = false;
+    expect(s.tick(500 + GRACE_MS)).toBe(4410);
+    expect(Atomics.load(h, W.RD_OWNER)).toBe(2);
+  });
 });
 
 describe('the status the page shows', () => {

@@ -1585,6 +1585,7 @@ impl<'a> L<'a> {
             self.xflush(fl & rl);
         }
         self.flush_rsp();
+        self.sync_saved_regs(&[]);
         let tr = self.reg_loc(RSP);
         let t = self.tmp(Ty::I64);
         self.c.local_get(tr);
@@ -2109,7 +2110,15 @@ impl<'a> L<'a> {
                 self.store(size, off);
                 Ok(())
             }
-            M::Xchg if i.op_kind(0) == OpKind::Register && i.op_kind(1) == OpKind::Register && i.op_register(0) == i.op_register(1) => Ok(()),
+            M::Xchg if i.op_kind(0) == OpKind::Register && i.op_kind(1) == OpKind::Register && i.op_register(0) == i.op_register(1) => {
+                // On x86-64, 32-bit `xchg r32, r32` (0x87 /r) zero-extends the upper 32 bits to 64 bits; 8/16/64-bit self-xchg is a no-op.
+                let r = i.op_register(0);
+                if r.size() == 4 {
+                    self.get_reg(r)?;
+                    self.set_reg(r)?;
+                }
+                Ok(())
+            }
             M::Rol | M::Ror => {
                 let size = opsize0(&i) as usize;
                 if size != 4 && size != 8 {

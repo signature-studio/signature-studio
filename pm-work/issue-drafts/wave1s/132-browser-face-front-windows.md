@@ -1,6 +1,6 @@
 ---
 draft: "132"
-title: "Browser の Sounds タブの面(iframe)が、FL のウィンドウの前後関係を守る: 前面の窓・メニュー・ダイアログの下に、面を出さない"
+title: "Browser の Sounds タブの面(iframe)が、FL のウィンドウの前後関係を守る: 前面のウィンドウ・メニュー・ダイアログの下に、面を出さない"
 type: Task
 milestone: "M4 FL に必要な物の配布"
 parent: "012"
@@ -13,42 +13,42 @@ project: signature-studio/3
 
 ## 目的
 
-依頼者の実機で、Browser の Sounds タブの面(WebView2 の面。ページ側の `iframe`)が、FL の窓より前に出ている。Welcome や Channel Rack などの、Browser より前面の FL の窓が、面に隠れる。File メニューを開くと、メニューの下部が隠れる。
+依頼者の実機で、Browser の Sounds タブの面(WebView2 の面。ページ側の `iframe`)が、FL のウィンドウより前に出ている。Welcome や Channel Rack などの、Browser より前面の FL のウィンドウが、面に隠れる。File メニューを開くと、メニューの下部が隠れる。
 
 この Issue の目標は次の 3 つ。
-1. Browser の面が、Browser より前面にある FL の窓・メニュー・ダイアログの下に出ない。前面の窓の矩形と、面の見える部分が重ならない。
-2. 面の見える部分は、Browser の窓の矩形(`put_Bounds`)から、前面の窓の矩形を除いた残り。何も前面に無い時は、矩形と一致する。
+1. Browser サーフェスが、Browser より前面にある FL のウィンドウ・メニュー・ダイアログの下に出ない。前面のウィンドウ矩形と、面の見える部分が重ならない。
+2. 面の見える部分は、Browser のウィンドウ矩形(`put_Bounds`)から、前面のウィンドウ矩形を除いた残り。何も前面に無い時は、矩形と一致する。
 3. マウス・キーの入力は、見える部分の中では面が、それ以外では FL の canvas が受ける。
 
 ## 背景
 
-- #1362(commit 305bee51。`app/src/ui/webview2-surface.ts`)は、WebView2 の面を、描画の canvas と同じ親の下の `iframe` に写した。`WebView2Face.ensure` は、全面の wrapper(`pointer-events: none`)と、その中の `iframe`(`pointer-events: auto`)を作る。iframe は canvas より上の最前面に在り、`put_Bounds` の矩形を全て覆う。そのため、Browser より前面の FL の窓が、iframe の下に入る。
-- 依頼者の実機の報告(2026-11-24): Sounds タブを開いた状態で File メニューを開くと、メニューの下部が隠れる。Welcome・Channel Rack などの FL の窓も、面の下に入る。
-- 窓の前後関係は、engine の描画の記述にある(`fle_desk_scene`: 窓を下から上へ並べた表と、各窓の矩形。`lift/runtime/fle_desk.c`。`app/src/engine/desk.ts`・`app/src/engine/desk-gl.ts` が読む)。Browser の窓(`TWPControl`。その子の `TEdgeBrowser`)より後に並ぶ窓が、前面の窓。
-- 前面の窓の例: File のメニュー、Welcome(クラス `TWelcomeWizard`)、ダイアログ、ツールチップ、同じ親の兄弟の前面の窓。窓のクラス名は、作業者が窓の表で確かめる。
+- #1362(commit 305bee51。`app/src/ui/webview2-surface.ts`)は、WebView2 の面を、描画の canvas と同じ親の下の `iframe` に写した。`WebView2Face.ensure` は、全面の wrapper(`pointer-events: none`)と、その中の `iframe`(`pointer-events: auto`)を作る。iframe は canvas より上の最前面に在り、`put_Bounds` の矩形を全て覆う。そのため、Browser より前面の FL のウィンドウが、iframe の下に入る。
+- 依頼者の実機の報告(2026-11-24): Sounds タブを開いた状態で File メニューを開くと、メニューの下部が隠れる。Welcome・Channel Rack などの FL のウィンドウも、面の下に入る。
+- ウィンドウの前後関係は、engine の描画の記述にある(`fle_desk_scene`: ウィンドウを下から上へ並べた表と、各ウィンドウ矩形。`lift/runtime/fle_desk.c`。`app/src/engine/desk.ts`・`app/src/engine/desk-gl.ts` が読む)。Browser ウィンドウ(`TWPControl`。その子の `TEdgeBrowser`)より後に並ぶウィンドウが、前面のウィンドウ。
+- 前面のウィンドウの例: File のメニュー、Welcome(クラス `TWelcomeWizard`)、ダイアログ、ツールチップ、同じ親の兄弟の前面のウィンドウ。ウィンドウのクラス名は、作業者がウィンドウ一覧で確かめる。
 - #1362 の面の位置・大きさ・表示・資源の仕組み(`put_Bounds`・`put_IsVisible`・`Navigate`)は、そのまま使う。この Issue は、面の見える部分を変える。
 
 ## 設計(PM の決定。実測で確かめる)
 
-案 A(既定): 面の `clip-path` で、前面の窓に隠された部分を除く。
-- 見える部分 = Browser の窓の矩形(`put_Bounds` を、窓の client の原点で動かした矩形)から、Browser より前面の全ての窓の矩形を、矩形の差(rect subtraction)で除いた残り。残りは互いに重ならない矩形の集まりとし、`clip-path: path(evenodd, …)` で書く(座標は面の CSS 画素。面の原点から)。
-- 前面の窓は、描画の記述(窓の表)から取る。窓の変化(開く・閉じる・移動・大きさ・前後関係の変更)に従って更新する。描画の提示のたびに求めてよいが、`style.clipPath` は値が変わった時だけ書く。何も前面に無い時は、`clipPath` を空にする。
+案 A(既定): 面の `clip-path` で、前面のウィンドウに隠された部分を除く。
+- 見える部分 = Browser のウィンドウ矩形(`put_Bounds` を、ウィンドウの client の原点で動かした矩形)から、Browser より前面の全てのウィンドウ矩形を、矩形の差(rect subtraction)で除いた残り。残りは互いに重ならない矩形の集まりとし、`clip-path: path(evenodd, …)` で書く(座標は面の CSS 画素。面の原点から)。
+- 前面のウィンドウは、描画の記述(ウィンドウ一覧)から取る。ウィンドウの変化(開く・閉じる・移動・大きさ・前後関係の変更)に従って更新する。描画の提示のたびに求めてよいが、`style.clipPath` は値が変わった時だけ書く。何も前面に無い時は、`clipPath` を空にする。
 - 入力: 見える部分の中では面が受け、それ以外では canvas が受ける(`clip-path` の外は、`iframe` のヒットテストから外れる)。
 
 案 B(採らない): 面を canvas の下に置き、canvas の面の領域を透明に描く。入力は canvas が受けるので、面に届かない(合成した入力は信頼されない)。
 
 ## 測定
 
-測定の道具 `tools/browser-panel/measure.mjs` を広げる(既存の項目は残す。判定の基準は変えない)。1 回の起動で、次の 4 つの状態を順に作り、各状態で測り、1 行の JSON にする。順序は作業者が決め、報告に書く。
-- `welcome`: Welcome 窓が開いている時(起動の時点)。
-- `fileMenu`: File メニューを開いた時(メニューの窓の矩形)。
-- `frontWindow`: Browser より前面の、Browser の矩形と重なる FL の窓(例: Channel Rack)を出した時。窓の表から、Browser より前面で重なる窓を選ぶ。
+測定ツール `tools/browser-panel/measure.mjs` を広げる(既存の項目は残す。判定の基準は変えない)。1 回の起動で、次の 4 つの状態を順に作り、各状態で測り、1 行の JSON にする。順序は作業者が決め、報告に書く。
+- `welcome`: Welcome ウィンドウが開いている時(起動の時点)。
+- `fileMenu`: File メニューを開いた時(メニューのウィンドウ矩形)。
+- `frontWindow`: Browser より前面の、Browser の矩形と重なる FL のウィンドウ(例: Channel Rack)を出した時。ウィンドウ一覧から、Browser より前面で重なるウィンドウを選ぶ。
 - `none`: 何も前面に無い時(前の状態を閉じた後)。
 
 JSON の項目(トップレベルは既存の `dpr`・`error`・`state`・`standIn`・`elapsedMs`・`preBootBytes`・`boundsRect`・`iframeRect`・`boundsMatch` のまま。その下に `states` を足す):
-- `states.<状態>.overlapped`: 前面の窓の矩形と、Browser の矩形が重なる時 true。測定が意味を持つ確認。重ならない時は、窓を Browser の矩形の上へ動かしてから測る(動かした方法を報告に書く)。`none` には無い。
-- `states.<状態>.frontRect`: 前面の窓の矩形(CSS 画素。`{x, y, w, h}`)。`none` は null。
-- `states.<状態>.overlapPoints`: 前面の窓の矩形を各辺 2 CSS 画素縮めた内側で、2 CSS 画素の格子の点を取り、`document.elementFromPoint` が面の `iframe`(`FACE_ATTR` の印)を返した点の数。目標は 0。
+- `states.<状態>.overlapped`: 前面のウィンドウ矩形と、Browser の矩形が重なる時 true。測定が意味を持つ確認。重ならない時は、ウィンドウを Browser の矩形の上へ動かしてから測る(動かした方法を報告に書く)。`none` には無い。
+- `states.<状態>.frontRect`: 前面のウィンドウ矩形(CSS 画素。`{x, y, w, h}`)。`none` は null。
+- `states.<状態>.overlapPoints`: 前面のウィンドウ矩形を各辺 2 CSS 画素縮めた内側で、2 CSS 画素の格子の点を取り、`document.elementFromPoint` が面の `iframe`(`FACE_ATTR` の印)を返した点の数。目標は 0。
 - `states.fileMenu.bottomHit`: メニューの下端の内側 4 CSS 画素の位置で `document.elementFromPoint` が返した要素の tagName。目標は `CANVAS`。
 - `states.none.clipMatchesBounds`: `boundsMatch` が true で、かつ面の `style.clipPath` が空の時 true。
 
@@ -70,19 +70,19 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## やること
 
 0. 作業ツリーの確認。`.prior-work.md` が在れば、最初に読む。
-1. 前面の窓を取る経路を作る。描画の記述(`fle_desk_scene`)と、窓の変化の通知が、面を描く側に届いているかを、`app/src/engine/desk.ts`・`desk-gl.ts`・`app/src/engine/worker.ts`・`app/src/engine/protocol.ts` で確かめる。届いていなければ、既存の仕組みに足す(利用者向けのオプションは作らない)。
-2. `app/src/ui/webview2-surface.ts`: 見える部分の計算(矩形の差)、`style.clipPath` の更新(値が変わった時だけ)、前面の窓が無い時の扱い。`put_Bounds` の矩形と原点の扱いは今のまま。
-3. 測定の道具 `tools/browser-panel/measure.mjs` を広げる(上の 4 つの状態の作り方と、項目)。
+1. 前面のウィンドウを取る経路を作る。描画の記述(`fle_desk_scene`)と、ウィンドウの変化の通知が、面を描く側に届いているかを、`app/src/engine/desk.ts`・`desk-gl.ts`・`app/src/engine/worker.ts`・`app/src/engine/protocol.ts` で確かめる。届いていなければ、既存の仕組みに足す(利用者向けのオプションは作らない)。
+2. `app/src/ui/webview2-surface.ts`: 見える部分の計算(矩形の差)、`style.clipPath` の更新(値が変わった時だけ)、前面のウィンドウが無い時の扱い。`put_Bounds` の矩形と原点の扱いは今のまま。
+3. 測定ツール `tools/browser-panel/measure.mjs` を広げる(上の 4 つの状態の作り方と、項目)。
 4. 1〜3 を、1 回のビルドでまとめて入れる(ビルドは約 35 分。1 回の試行で、数回まで)。
 5. 受け入れを通す。通っても通らなくても、作業ツリーを commit する。
-6. 報告: 前面の窓をどの経路で取ったか(描画の記述の項目名)、各状態の値、窓を重ねた方法(ドラッグの有無)、入力の確認(面の上の `elementFromPoint` の結果)、半透明の窓の扱い(見える部分の外は canvas の描画になる。その旨を書く)。
+6. 報告: 前面のウィンドウをどの経路で取ったか(描画の記述の項目名)、各状態の値、ウィンドウを重ねた方法(ドラッグの有無)、入力の確認(面の上の `elementFromPoint` の結果)、半透明のウィンドウの扱い(見える部分の外は canvas の描画になる。その旨を書く)。
 
 ## 読む物
 
 - `app/src/ui/webview2-surface.ts`(`WebView2Face`・`faceRect`・`ensure`・`place`)、`app/src/ui/desktop.ts`、`app/src/main.ts`(面の生成)
-- `app/src/engine/desk.ts`・`app/src/engine/desk-gl.ts`(窓の記述の読み方)、`lift/runtime/fle_desk.c`(`fle_desk_scene`。窓の表)
+- `app/src/engine/desk.ts`・`app/src/engine/desk-gl.ts`(ウィンドウの記述の読み方)、`lift/runtime/fle_desk.c`(`fle_desk_scene`。ウィンドウ一覧)
 - `app/src/engine/worker.ts`・`app/src/engine/protocol.ts`(Worker から面への通知)
-- `tools/browser-panel/measure.mjs`(今の測定の項目)、`tools/smoke/welcome-flow.mjs`(流れ A〜D と、窓の表の使い方)
+- `tools/browser-panel/measure.mjs`(今の測定の項目)、`tools/smoke/welcome-flow.mjs`(流れ A〜D と、ウィンドウ一覧の使い方)
 - `pm-work/findings/browser-panel-118.md`(#1362 の記録)
 
 ## 他のタスクとの関係

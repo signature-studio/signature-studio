@@ -1,6 +1,6 @@
 ---
 draft: "250"
-title: "`fe-lift` の全体の試験が main で 2 件落ちる: `fle_event.c` の `<unistd.h>`(#1502)と `wall_fr9t` の trace の `rsp` の揺れ"
+title: "`fe-lift` の全体のテストが main で 2 件落ちる: `fle_event.c` の `<unistd.h>`(#1502)と `wall_fr9t` の trace の `rsp` の揺れ"
 type: "Task"
 milestone: "M5 内蔵のエフェクトとインストゥルメント"
 parent: "021"
@@ -13,10 +13,10 @@ project: "signature-studio/3"
 
 ## 目的
 
-`node tools/fe-lift-test.mjs`(引数なしの全体)が main で 2 件、新しく落ちる。この 2 件を直して、全体の試験の「新しい失敗」を 0 件にする。全体の試験を受け入れに持つ Issue は、この 2 件のせいで全て落ちるので、急ぐ。
+`node tools/fe-lift-test.mjs`(引数なしの全体)が main で 2 件、新しく落ちる。この 2 件を直して、全体のテストの「新しい失敗」を 0 件にする。全体のテストを受け入れに持つ Issue は、この 2 件のせいで全て落ちるので、急ぐ。
 
 1. `event` の試験 `source_uses_no_host_clock_thread_process_or_file`: `lift/runtime/fle_event.c` が host の時計・スレッド・プロセス・ファイルを使わないことを検査する。
-2. `wall_fr9t` の試験 `the_scheduler_trace_on_stderr_is_the_same_in_two_runs_and_counts_one_switch_per_transfer`: 同じ試験を 2 回走らせ、stderr の `fle-thread:` の行を比べる。
+2. `wall_fr9t` の試験 `the_scheduler_trace_on_stderr_is_the_same_in_two_runs_and_counts_one_switch_per_transfer`: 同じテストを 2 回走らせ、stderr の `fle-thread:` の行を比べる。
 
 ## 背景
 
@@ -24,14 +24,14 @@ project: "signature-studio/3"
 
 - `lift/crates/fe-lift/tests/event.rs` の `source_uses_no_host_clock_thread_process_or_file`(679 行付近)は、コメントを除いた `fle_event.c` の本文に禁止の語が 1 つでも在れば落とす。禁止の語には `<unistd.h>` と `printf(` が在る。
 - `lift/runtime/fle_event.c` の 13 行の `#include <unistd.h>` と、`ev_trace`(138 行付近)の `write(2, ...)`(146 行)は、commit `19093e76`(#1502)で入った。
-- `ev_trace` は 145 行で `snprintf(` を使う。`snprintf(` は `printf(` を含むので、`<unistd.h>` だけを消しても、この検査は次に `printf(` で落ちる(試験の判定式から読める。未実行)。
+- `ev_trace` は 145 行で `snprintf(` を使う。`snprintf(` は `printf(` を含むので、`<unistd.h>` だけを消しても、この検査は次に `printf(` で落ちる(テストの判定式から読める。未実行)。
 
-### 2. `wall_fr9t` の trace の `rsp`(推定。番地の実測は未確認)
+### 2. `wall_fr9t` の trace の `rsp`(推定。アドレスの実測は未確認)
 
 - `lift/crates/fe-lift/tests/wall_fr9t.rs` の `trace()`(105 行付近)は、`fle-thread: ` の行を取り出し、`clock=` より後を捨てて、2 回の実行で比べる。
 - commit `19093e76`(#1502)で、`lift/runtime/fle_thread.c` の `words_at`(750 行付近)が入り、`wait`・`wait-objects`・`table` の行に ` rsp <値> stack <8 語>` を出すようになった。`git log -S 'rsp %#llx stack' -- lift/runtime/fle_thread.c` で出る commit は 19093e76 だけ。
-- `words_at` の `rsp` は guest の rsp(`R[4]`)である。native では guest の番地は host の `mmap(NULL, ...)` で決まる(`lift/runtime/fle_sys.c` の `fle_map_reserve`(787 行付近)。967 行で `VirtualAlloc` の `lpAddress` が 0 のとき `fle_map_reserve(0, ...)` を通る。`FLE_VMEM_ARENA` は emscripten でだけ既定で立つ)。そのため、番地は host の ASLR で実行のたびに変わり得る。
-- 起票の前の記録では、同じ試験を 2 回走らせると `wait-objects` の行の `rsp` の値だけが違い、3 回とも落ちた。前の判定では通っていた。推定: 違うのは host の番地(`rsp`)。スタックの 8 語が揺れるかは確かめていない。
+- `words_at` の `rsp` は guest の rsp(`R[4]`)である。native では guest のアドレスは host の `mmap(NULL, ...)` で決まる(`lift/runtime/fle_sys.c` の `fle_map_reserve`(787 行付近)。967 行で `VirtualAlloc` の `lpAddress` が 0 のとき `fle_map_reserve(0, ...)` を通る。`FLE_VMEM_ARENA` は emscripten でだけ既定で立つ)。そのため、アドレスは host の ASLR で実行のたびに変わり得る。
+- 起票の前の記録では、同じテストを 2 回走らせると `wait-objects` の行の `rsp` の値だけが違い、3 回とも落ちた。前の判定では通っていた。推定: 違うのは host のアドレス(`rsp`)。スタックの 8 語が揺れるかは確かめていない。
 
 ## 読む物
 
@@ -45,14 +45,14 @@ project: "signature-studio/3"
 
 ## やること
 
-1. `fle_event.c` から、`<unistd.h>` と `printf(` を両方消す。`fle_event.c` の中で host の出力を直接しない。試験の禁止の語の一覧は、削って通さない。
+1. `fle_event.c` から、`<unistd.h>` と `printf(` を両方消す。`fle_event.c` の中で host の出力を直接しない。テストの禁止の語の一覧は、削って通さない。
    - `ev_trace` の出力(`fle-event: <what> <handle> <v> thread <n><words>` の 1 行。行の形は変えない)は、`fle_thread.c` の側に置く。例: `fle_thread.c` に `fle_thread_trace_event(const char *what, uint64_t h, uint32_t v)` を足し、`fle_thread.h` に `FLE_THREAD_REF` で宣言する。`fle_event.c` は、その hook が在るときだけ呼ぶ(今の `fle_thread_trace_on` と同じ書き方)。`fle_thread.c` は既に `write(2)` と `snprintf` で trace の行を出している。
-   - 別の形も可。ただし `fle_event.c` に `write(`・`printf(`・`<unistd.h>` を書かない。runtime を guest の状態だけで動かす、という `fle_event.c` の先頭の注釈を保つ。
+   - 別の形も可。ただし `fle_event.c` に `write(`・`printf(`・`<unistd.h>` を書かない。runtime を guest の状態だけで動かす、という `fle_event.c` の先頭のコメントを保つ。
 2. `wall_fr9t` の trace の `rsp` を直す。まず、揺れの原因を実測で確かめる。
-   - 確かめ方の例: `wall_fr9t` の `run()` が使う scenario の実行ファイルを、`setarch "$(uname -m)" -R`(ASLR を止める)を付けて `ping_pong` で 2 回走らせ、`fle-thread:` の行を比べる。2 回が同じになれば、揺れは host の番地による(実測)。
-   - 直し方(優先): trace の行に host の番地を出さない。`rsp` は guest の値にする(例: 現在のスレッドのスタックの先頭からの差。`stack_base` が 0 の main thread の扱いを決める)。または、`rsp` を行から落とす。`words_at` を直せば、`wait`・`wait-objects`・`table` の行と `fle-event:` の行が、同じ方法で直る。
-   - スタックの 8 語(`fle_ld(rsp + 8k)`)にも host の番地(ヒープ・TEB など)が入るかを確かめる。入るなら、同じ方法で直す。
-   - 試験の `trace()` の比較を弱めて(`rsp` を外して)直すのは、番地が host のものだと実測できた時だけ。その場合は、試験に理由の注釈を書く。
+   - 確かめ方の例: `wall_fr9t` の `run()` が使う scenario の実行ファイルを、`setarch "$(uname -m)" -R`(ASLR を止める)を付けて `ping_pong` で 2 回走らせ、`fle-thread:` の行を比べる。2 回が同じになれば、揺れは host のアドレスによる(実測)。
+   - 直し方(優先): trace の行に host のアドレスを出さない。`rsp` は guest の値にする(例: 現在のスレッドのスタックの先頭からの差。`stack_base` が 0 の main thread の扱いを決める)。または、`rsp` を行から落とす。`words_at` を直せば、`wait`・`wait-objects`・`table` の行と `fle-event:` の行が、同じ方法で直る。
+   - スタックの 8 語(`fle_ld(rsp + 8k)`)にも host のアドレス(ヒープ・TEB など)が入るかを確かめる。入るなら、同じ方法で直す。
+   - テストの `trace()` の比較を弱めて(`rsp` を外して)直すのは、アドレスが host のものだと実測できた時だけ。その場合は、試験に理由のコメントを書く。
    - 行の数(`a.err.len() == 4003` の試験)と、stdout(guest の出力)は変えない。
 3. 直した後、`node tools/fe-lift-test.mjs`(引数なし)の最後の行が「新しい失敗 0 件」になることを確かめる。
 4. `lift/crates/fe-lift/tests/known-failures.txt` に足して隠さない。直す。
@@ -88,7 +88,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 作業の進め方
 
 - 作業の最初に `date -u` を記録する。4 時間 30 分を過ぎたら、受け入れが通らなくても、作業ツリーを commit し、報告を書いて終える(ジョブの上限は 5 時間 50 分)。
-- 急ぐ: 全体の試験を受け入れに持つ Issue は、この 2 件で落ちる。最初に、この 2 件を直す。
+- 急ぐ: 全体のテストを受け入れに持つ Issue は、この 2 件で落ちる。最初に、この 2 件を直す。
 - ビルドは 1 回にして、同じ bundle で繰り返し確かめて直す。長いコマンドはフォアグラウンドで直接、シェルツールの `timeout` 引数は最大 5400000(90 分)にする。背景で起動して待たない。
 - 受け入れが通らなくても、作業の最後に作業ツリーを commit する。未 commit の変更が残ると、判定は失敗する。
 

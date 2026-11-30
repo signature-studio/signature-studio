@@ -1,3 +1,3 @@
-# Fruity Limiter (エフェクト、本体 1・補助 0)。hook: hook 点の表(inputs/plugin-hooks.tsv)の 3 つの RVA(既存の物)。omit: -(setjmp の入口は自動の検出が外す)。
+# Fruity Limiter（エフェクト、本体 1・補助 0）。hook: hook ポイント一覧(inputs/plugin-hooks.tsv)の 3 つの RVA（既存）。omit: -（setjmp エントリは自動検出で除外）。
 key	guest	role	sha256	size	hook	args	omit
 effects.fruity-limiter.fruity_limiter_x64.dll	Plugins\Fruity\Effects\Fruity Limiter\Fruity Limiter_x64.dll	本体	453a2621092b3b645176c814b7c4245ce1fdcf9a63ae38d16c4e357125f2cc01	3868160	rva:0x17e90,0x32040,0x32060	--pdata	-

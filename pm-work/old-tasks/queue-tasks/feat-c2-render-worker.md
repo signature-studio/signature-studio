@@ -4,7 +4,7 @@ mode: agent
 規模: 大
 
 ## 目的
-依頼者の言葉: 「画面の描画処理が音声処理を圧迫している。Worker 分離は完了していないのか」(台帳 L-033 の (2))。queue/plan.md の C-2 を実装で終える。描画の合成と提示を、engine と音声の書き込みを行う fl-engine の Worker から、別の Worker に移す。優先は P3(Song Mode で音が途切れない)。
+依頼者の言葉: 「画面の描画処理が音声処理を圧迫している。Worker 分離は完了していないのか」(指示一覧 L-033 の (2))。queue/plan.md の C-2 を実装で終える。描画の合成と提示を、engine と音声の書き込みを行う fl-engine の Worker から、別の Worker に移す。優先は P3(Song Mode で音が途切れない)。
 
 ## 背景(survey の実測。出典: queue/findings/survey-c2-worker-split.md の `## 判定` と `## 実測`)
 - 判定は「差し戻し」。描画の合成(compose)と提示(putImageData)も、音声の書き込み(lift/runtime/fle_audio_transport.c:54 の fle_js_publish)も、同じ fl-engine の Worker で動く。ページ(メインスレッド)と AudioWorklet(app/src/audio/page-audio.ts:159)は分かれている。
@@ -19,7 +19,7 @@ mode: agent
 - 案 B(矩形のコピー): engine が変わった矩形だけを共有の ring にコピーし、描画の Worker が putImageData する。追加のコピーは、今の putMs(1 回あたり約 0.25 ms)に収まると見込む(推定。未測定)。
 - readback(worker.ts:303〜314)と WebGL の経路(desk-gl.ts)も、canvas と一緒に描画の Worker へ移す。
 - 画面が変わらない間は、compose を走らせない。変化の通知があった時だけ起きる形にする。
-- 統計の項目名(presents・ticks・idleTicks・composeMs・putMs)は、描画の Worker からも同じ名前で page に送る(測定の道具が読むため)。
+- 統計の項目名(presents・ticks・idleTicks・composeMs・putMs)は、描画の Worker からも同じ名前で page に送る(測定ツールが読むため)。
 
 ## 制約(守る。台帳の依頼者の指示)
 - 製品に新しい環境変数・#ifdef・URL パラメータ・ビルド変数を足さない。オプトインを作らない(既定で有効。L-002)。
@@ -35,14 +35,14 @@ mode: agent
 - app/src/engine/desk.ts(14 行: readDeskState。52 行: lastGen。80 行: compose。91〜102 行: 共有メモリと putImageData)、app/src/engine/desk-gl.ts(208 行)
 - app/src/engine/protocol.ts(66 行付近: desk の統計の型)、app/src/input/ring.ts(入力の共有メモリ。描画の ring の作り方の先例)
 - app/src/audio/page-audio.ts(159 行: AudioWorkletNode)、lift/runtime/fle_audio_transport.c(54 行: fle_js_publish、108 行: fle_js_wait)
-- lift/runtime/fle_desk.h(描画の合成の注釈)、lift/runtime/fle_thread.h(1〜6 行: 協調スレッドの注釈)
+- lift/runtime/fle_desk.h(描画の合成のコメント)、lift/runtime/fle_thread.h(1〜6 行: 協調スレッドのコメント)
 - tools/boot-check/boot-bundle.mjs、tools/boot-check/cdp.mjs(起動と CDP の使い方)
 - queue/findings/survey-c2-worker-split.md(`## 次の手順の案` の 1〜2)
 
 ## やること
 1. 変更の前に、現状を 1 回測る(tools/feat-c2-render-worker/measure.mjs を作る前の手で。boot-bundle の起動で、t=0〜10 秒の deskStats の値を貼る)。
 2. 設計と実装(上の方針。案 A か案 B を選び、理由を報告に書く)。
-3. 測定の道具を作る: tools/feat-c2-render-worker/measure.mjs。boot-bundle.mjs と同じ起動で、engine-idle の後、t=0 から 10 秒まで 1 秒ごとに window.__app.deskStats と state を読み、1 行の JSON を stdout に出す: {"state","standIn","error","renderWorkerSeen","workers":[名前の一覧],"samples":[{"t","presents","ticks","idleTicks","composeMs","putMs"}]}(t は 0 から 10 の 11 件)。renderWorkerSeen は、ページのリソースの .js の名前(performance.getEntriesByType('resource')、initiatorType が other)に render-worker を含むかで決める。Target.getTargets の worker の URL は空なので使わない。
+3. 測定ツールを作る: tools/feat-c2-render-worker/measure.mjs。boot-bundle.mjs と同じ起動で、engine-idle の後、t=0 から 10 秒まで 1 秒ごとに window.__app.deskStats と state を読み、1 行の JSON を stdout に出す: {"state","standIn","error","renderWorkerSeen","workers":[名前の一覧],"samples":[{"t","presents","ticks","idleTicks","composeMs","putMs"}]}(t は 0 から 10 の 11 件)。renderWorkerSeen は、ページのリソースの .js の名前(performance.getEntriesByType('resource')、initiatorType が other)に render-worker を含むかで決める。Target.getTargets の worker の URL は空なので使わない。
 4. 測定の値の読み: 変更の前後で、presents(t=0 → 10)、(ticks + idleTicks) の増分(t=6 → 10 を 4 秒で割る)を書く。
 5. 音声: 所定のプロジェクトは runner に無い。underrun の判定はしない。報告に「未確認」と書く。
 
@@ -63,7 +63,7 @@ accept: npm run build --prefix app && cargo build --release --locked --manifest-
 - 確認できなかった物は「確認できない」と書く。
 
 ## 禁止と注意
-- 測定の値を、accept の判定のために書き換えない(道具の出力の生の値を、accept の node -e が読む)。
+- 測定の値を、accept の判定のために書き換えない(ツールの出力の生の値を、accept の node -e が読む)。
 - 製品の既定の動作を、測定のためだけに変えない。
 - sleep・timeout・nohup・disown・末尾の & は使わない(待ちは JS のタイマー)。
 - 一時ファイルは .tmp-* に置き、終わったら消す。リポジトリの外(/tmp を含む)に書かない。

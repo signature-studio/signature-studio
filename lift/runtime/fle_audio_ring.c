@@ -172,24 +172,26 @@ uint32_t fle_audio_ring_append(const float *lr, uint32_t frames)
     float *d = fle_audio_ring_data();
     uint64_t first = r->write_frames;
     uint64_t used = first > r->read_frames ? first - r->read_frames : 0u;
-    uint32_t room, take, k;
+    uint32_t room, take;
     fle_audio_block *b;
 
     if (frames == 0) return 0;
     room = used >= r->capacity ? 0u : (uint32_t)(r->capacity - used);
     take = frames < room ? frames : room;
     if (take < frames) r->overruns += frames - take;
-    for (k = 0; k < take; k++) {
-        size_t at = (size_t)((first + k) % r->capacity) * FLE_AUDIO_RING_CHANNELS;
+    {
+        uint32_t pos = (uint32_t)(first % r->capacity);
+        uint32_t first_part = r->capacity - pos;
 
-        d[at] = lr[2u * k];
-        d[at + 1] = lr[2u * k + 1u];
+        if (first_part > take) first_part = take;
+        if (first_part) memcpy(d + (size_t)pos * FLE_AUDIO_RING_CHANNELS, lr, (size_t)first_part * FLE_AUDIO_RING_CHANNELS * sizeof(float));
+        if (take > first_part) memcpy(d, lr + (size_t)first_part * FLE_AUDIO_RING_CHANNELS, (size_t)(take - first_part) * FLE_AUDIO_RING_CHANNELS * sizeof(float));
     }
     b = &r->blocks[r->blocks_total % FLE_AUDIO_BLOCK_LOG];
     b->first_frame = first;
     b->frames = take;
     b->virt_ticks = fle_sys_clock_ticks();
-    b->consumed = fle_audio_consumed();
+    b->consumed = r->external_consumer ? r->read_frames : fle_audio_consumed();
     r->blocks_total++;
     r->write_frames = first + take;
     if (take) js_publish(lr, take, (double)first, r->sample_rate);

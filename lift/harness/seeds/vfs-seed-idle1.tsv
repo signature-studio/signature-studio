@@ -653,20 +653,20 @@ C:\Program Files\Image-Line\FL Studio 21\System\Internet\About\Support - Knowled
 C:\Program Files\Image-Line\FL Studio 21\System\Internet\Default news.rss	lift/out-idle1/inputs/install/System/Internet/Default news.rss	d4bc1d95850aa828b7d694a2f7ec94d99a6869461b8e3c521fedbe7a93cb9c34
 C:\Program Files\Image-Line\FL Studio 21\System\Languages\en.svg	lift/out-idle1/inputs/install/System/Languages/en.svg	ede8af9e729b81ffc599e71abf89a7e85414b16fa79afe3aea958debd3ee7712
 C:\Program Files\Image-Line\FL Studio 21\System\Languages\	-	-
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.moe	resources/System/Languages/de.moe	fdd29ebca1be8b4e66aa8cb54aca1e7fb68de2c90cf62ee1cfe2560c1b4e40f0
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.svg	resources/System/Languages/de.svg	44a4580e94ae11037b8983e43e37a220e72f884217dba5b33a94309db2dcd88b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.moe	resources/System/Languages/es.moe	25418b7c2c88001047696247fdccbd9546acd6f9a6b9d9af122a899617ca0390
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.svg	resources/System/Languages/es.svg	e35c6f4b7665e832dfba34f447b8f1320274986f496e8fbfad1acdd7ee8c994b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.moe	resources/System/Languages/fr.moe	04b92c8a5413da0eceb00e8b7ab6e0c29e4f759a856ff90732247b0e4d00de92
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.svg	resources/System/Languages/fr.svg	efbc92e9e937af3b3f44e16793c817e05c1681b171fe9efc88b2df753e7de247
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.moe	resources/System/Languages/ja.moe	b641212716588a8b8f85ec3a447c3ceb74189f3d533871564718083dcb82a46b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.svg	resources/System/Languages/ja.svg	35e785339e19d1ec1987cb9c3d8e66fc97f29a287db0b0b590b8dfdd96d4766b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.moe	resources/System/Languages/ko.moe	0455ca5de00092ff47b757d0714c4d462c95b92172180ff3f865479b6de75823
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.svg	resources/System/Languages/ko.svg	7819689a31bc0a7e942e33139314e020242d13e5e877bfbc3308360ebd45ec3b
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.moe	resources/System/Languages/vi.moe	d31c9950046b34d8ac4bd8718eb1b5d90d8054d52c8498937522b1ed63c7d5bc
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.svg	resources/System/Languages/vi.svg	175120e06bb95dda22133758395f352acb46433ff81eee449326db54e78af2c4
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.moe	resources/System/Languages/zh.moe	04b5bcf2dd3fcce3991e988e22d691669f28cac68a0e8d574ba86225a1521bc6
-C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.svg	resources/System/Languages/zh.svg	18ca2ce0b32339bc93775a3d55d835f3c0a3daad8025e86203694e33057d385d
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.moe	@lazy-file:resources/System/Languages/de.moe	fdd29ebca1be8b4e66aa8cb54aca1e7fb68de2c90cf62ee1cfe2560c1b4e40f0
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\de.svg	@lazy-file:resources/System/Languages/de.svg	44a4580e94ae11037b8983e43e37a220e72f884217dba5b33a94309db2dcd88b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.moe	@lazy-file:resources/System/Languages/es.moe	25418b7c2c88001047696247fdccbd9546acd6f9a6b9d9af122a899617ca0390
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\es.svg	@lazy-file:resources/System/Languages/es.svg	e35c6f4b7665e832dfba34f447b8f1320274986f496e8fbfad1acdd7ee8c994b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.moe	@lazy-file:resources/System/Languages/fr.moe	04b92c8a5413da0eceb00e8b7ab6e0c29e4f759a856ff90732247b0e4d00de92
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\fr.svg	@lazy-file:resources/System/Languages/fr.svg	efbc92e9e937af3b3f44e16793c817e05c1681b171fe9efc88b2df753e7de247
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.moe	@lazy-file:resources/System/Languages/ja.moe	b641212716588a8b8f85ec3a447c3ceb74189f3d533871564718083dcb82a46b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ja.svg	@lazy-file:resources/System/Languages/ja.svg	35e785339e19d1ec1987cb9c3d8e66fc97f29a287db0b0b590b8dfdd96d4766b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.moe	@lazy-file:resources/System/Languages/ko.moe	0455ca5de00092ff47b757d0714c4d462c95b92172180ff3f865479b6de75823
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\ko.svg	@lazy-file:resources/System/Languages/ko.svg	7819689a31bc0a7e942e33139314e020242d13e5e877bfbc3308360ebd45ec3b
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.moe	@lazy-file:resources/System/Languages/vi.moe	d31c9950046b34d8ac4bd8718eb1b5d90d8054d52c8498937522b1ed63c7d5bc
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\vi.svg	@lazy-file:resources/System/Languages/vi.svg	175120e06bb95dda22133758395f352acb46433ff81eee449326db54e78af2c4
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.moe	@lazy-file:resources/System/Languages/zh.moe	04b5bcf2dd3fcce3991e988e22d691669f28cac68a0e8d574ba86225a1521bc6
+C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.svg	@lazy-file:resources/System/Languages/zh.svg	18ca2ce0b32339bc93775a3d55d835f3c0a3daad8025e86203694e33057d385d
 C:\Program Files\Image-Line\FL Studio 21\System\Texts\About\AboutTxt.txt	lift/out-idle1/inputs/install/System/Texts/About/AboutTxt.txt	2e59358cbd85ac611a8fd2296f12adb6ad6ad98f8a5689818d0c0fa5a8c8813c
 C:\Windows\Fonts\msgothic.ttc	lift/harness/seeds/os-fonts/NotoSansCJKjp-subset-msgothic.ttc	1ab00fd8ffe15553c16ef441b6a63e539159d560491c70fbc598d26f470eea69
 C:\Windows\Fonts\arial.ttf	lift/harness/seeds/os-fonts/LiberationSans-Regular.ttf	075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8

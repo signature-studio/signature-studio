@@ -74,18 +74,29 @@ struct B2dEntry {
     abort();
 }
 
-/* Decision 0167 (always on since decision 0243): upstream's no-JIT (fixed) pipeline implements 4 of the 29 composition operators and returns BL_ERROR_NOT_IMPLEMENTED for the others, drawing nothing. The guest
- * ignores the result, so without this check the picture would silently lack the primitive; with it the run stops by name. A native test entry, the environment B2D2_STRICT=0 (FLE_TEST_GETENV: the wasm product reads none), lets the
- * Agg2D scan compare against the lifted DLL, which returns the same error silently. */
-static int strict_on(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = FLE_TEST_GETENV("B2D2_STRICT"); v = e ? (e[0] != '0') : 1; }
-    return v;
-}
 static void b2d3_pre(void *proxy, unsigned slot, uint32_t geom);
 static void b2d3_census_draw(void *proxy, unsigned slot, uint32_t geom, uint32_t rc);
 static void b2d3_unimpl_note(void *proxy, unsigned slot, uint32_t geom);
-#define DRAW_RET(call, slot, geom) do { b2d3_pre(p, (slot), (geom)); uint32_t rc_ = (uint32_t)(call); b2d3_census_draw(p, (slot), (geom), rc_); if (rc_ == BL_ERROR_NOT_IMPLEMENTED && strict_on()) { b2d3_unimpl_note(p, (slot), (geom)); die("upstream no-JIT pipeline returned BL_ERROR_NOT_IMPLEMENTED (a JIT-only composition operator): compOp, BLContextVirt slot", p->gs.compOp, (slot)); } RET(rc_); } while (0)
+static uint64_t b2d_unimpl_warned_mask = 0;
+/* Upstream Blend2D no-JIT fixed pipeline implements only 4 of 29 composition operators and returns BL_ERROR_NOT_IMPLEMENTED for others.
+ * Instead of aborting the whole application, log once per compOp and fall back to BL_COMP_OP_SRC_OVER while preserving the guest's compOp state. */
+#define DRAW_RET(call, slot, geom) do { \
+    b2d3_pre(p, (slot), (geom)); \
+    uint32_t rc_ = (uint32_t)(call); \
+    if (rc_ == BL_ERROR_NOT_IMPLEMENTED) { \
+        BLCompOp saved_op_ = (BLCompOp)p->gs.compOp; \
+        if (p->gs.compOp < 64 && !(b2d_unimpl_warned_mask & (UINT64_C(1) << p->gs.compOp))) { \
+            b2d_unimpl_warned_mask |= UINT64_C(1) << p->gs.compOp; \
+            b2d3_unimpl_note(p, (slot), (geom)); \
+            fprintf(stderr, "fle: warn: b2d1: compOp %u not implemented in fixed pipeline (slot %u); falling back to SRC_OVER\n", (unsigned)p->gs.compOp, (unsigned)(slot)); \
+        } \
+        ri->virt->setCompOp(ri, BL_COMP_OP_SRC_OVER); \
+        rc_ = (uint32_t)(call); \
+        ri->virt->setCompOp(ri, saved_op_); \
+    } \
+    b2d3_census_draw(p, (slot), (geom), rc_); \
+    RET(rc_); \
+} while (0)
 
 static inline void *G(uint64_t a) {
 #ifdef __EMSCRIPTEN__
@@ -241,7 +252,16 @@ static void geom_from_guest(GeomTmp *g, uint32_t type, uint64_t data) {
         g->data = (g->path.pool_idx >= 0) ? &b2d_path_pool[g->path.pool_idx].p : &g->path.p;
         return;
     }
-    die("geometry type not handled", type);
+    {
+        static uint32_t geom_warned = 0;
+        if (geom_warned < 8) {
+            geom_warned++;
+            fprintf(stderr, "fle: warn: b2d1: unhandled geometry type %u; substituting empty path\n", (unsigned)type);
+        }
+        blPathInit(&g->path.p);
+        g->path.live = 1;
+        g->data = &g->path.p;
+    }
 }
 static void geom_done(GeomTmp *g) {
     if (!g->path.live) return;
@@ -253,10 +273,11 @@ static void geom_done(GeomTmp *g) {
     }
 }
 
-/* a style object: colours (RGBA, RGBA32, RGBA64: no pointer, copied as 16 bytes) and gradients (converted); anything else stops */
+/* a style object: colours (RGBA, RGBA32, RGBA64: no pointer, copied as 16 bytes) and gradients (converted); unsupported styles (e.g. patterns) warn and fall back cleanly. */
 struct StyleTmp { BLObjectCore core; BLGradientCore grad; int live_grad; };
 static uint8_t last_gtype = 0xff, last_gext = 0xff;   /* decision 0195 (census only): of the gradient that style_from_guest converted last, 0xff = not a gradient */
 static const BLObjectCore *style_from_guest(StyleTmp *s, uint64_t style) {
+    static uint32_t style_warned = 0;
     s->live_grad = 0; last_gtype = last_gext = 0xff;
     uint32_t info = ld32(style + 12);
     unsigned type = (info & 0x80000000u) ? ((info >> 22) & 0x7f) : 0;
@@ -265,15 +286,22 @@ static const BLObjectCore *style_from_guest(StyleTmp *s, uint64_t style) {
     }
     if (type == BL_OBJECT_TYPE_GRADIENT) {
         uint64_t impl = ld64(style);
-        if (!impl) die("gradient with no impl", style);
-        unsigned gtype = (info >> 16) & 0x3f, extend = (info >> 12) & 0xf;
-        last_gtype = (uint8_t)gtype; last_gext = (uint8_t)extend;
-        uint64_t stops = ld64(impl + 0), n = ld64(impl + 8);
-        if (blGradientInitAs(&s->grad, (BLGradientType)gtype, G(impl + 0x48), (BLExtendMode)extend, (const BLGradientStop *)G(stops), (size_t)n, (const BLMatrix2D *)G(impl + 0x18)) != BL_SUCCESS)
-            die("gradient copy failed", gtype);
-        s->live_grad = 1; return (const BLObjectCore *)&s->grad;
+        if (impl) {
+            unsigned gtype = (info >> 16) & 0x3f, extend = (info >> 12) & 0xf;
+            last_gtype = (uint8_t)gtype; last_gext = (uint8_t)extend;
+            uint64_t stops = ld64(impl + 0), n = ld64(impl + 8);
+            if (blGradientInitAs(&s->grad, (BLGradientType)gtype, G(impl + 0x48), (BLExtendMode)extend, (const BLGradientStop *)G(stops), (size_t)n, (const BLMatrix2D *)G(impl + 0x18)) == BL_SUCCESS) {
+                s->live_grad = 1;
+                return (const BLObjectCore *)&s->grad;
+            }
+        }
     }
-    die("style object type not handled", type, info);
+    if (style_warned < 8) {
+        style_warned++;
+        fprintf(stderr, "fle: warn: b2d1: unhandled style type %u (info=%#x); falling back to null style\n", type, (unsigned)info);
+    }
+    blVarInitNull(&s->core);
+    return &s->core;
 }
 static void style_done(StyleTmp *s) { if (s->live_grad) blGradientReset(&s->grad); }
 

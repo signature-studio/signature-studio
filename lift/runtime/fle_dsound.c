@@ -403,19 +403,33 @@ static uint64_t abs_pos_at(const ds_buf *b, uint64_t i)
     return (uint64_t)b->start_pos + (i > b->base ? i - b->base : 0u);
 }
 
+#define MIX_CHUNK_MAX 4096u
+static float mix_tmp[2u * MIX_CHUNK_MAX];
+
+static void rewrite_span(uint64_t from, uint64_t to)
+{
+    while (from < to) {
+        uint32_t n = (uint32_t)(to - from < MIX_CHUNK_MAX ? to - from : MIX_CHUNK_MAX);
+
+        mix_chunk(from, n, mix_tmp);
+        fle_audio_ring_rewrite(mix_tmp, n, from);
+        from += n;
+    }
+}
+
 /* S-ds-late-write (decision 0241, PROVISIONAL). The device hands the frames up to consumed + lead to the output ahead of time (audio_sync), reading the buffers as they are then. Learn (Play and Write Cursors): the data between the
  * play cursor and the write cursor "may already have been queued for playback and should not be touched" - what happens to a write there is not defined. With an external consumer (the AudioWorklet) a write that came after the
  * hand-over used to be lost for the frames already handed over although the output had not read them yet (they played as the old content). Here such a write takes effect while it is still in time: after an Unlock of a playing
- * buffer, the frames that were handed over before it (up to `wf0`) and are at least the guard ahead of the output's read position are mixed again from the buffers (their present content) and put over the ones handed over.
- * The frames of the written region that are nearer than the guard cannot be changed any more and are counted as lost. `wf0` is the end of the hand-over before this Unlock's own synchronisation (the frames that synchronisation adds are made from the new content).
- * A frame is the region's if the buffer position that the output reads at that frame lies in the region (a looping buffer wraps, a buffer that plays once ends). */
+ * buffer, ONLY the contiguous overlapping subranges of frames handed over before it (up to `wf0`) that are at least the guard ahead of the output's read position are mixed again from the buffers and rewritten over the ring.
+ * The frames of the written region that are nearer than the guard cannot be changed any more and are counted as lost. `wf0` is the end of the hand-over before this Unlock's own synchronisation (the frames that synchronisation adds are made from the new content). */
 static void rewrite_unread(const ds_buf *b, uint32_t off_f, uint32_t n1_f, uint32_t n2_f, uint64_t wf0)
 {
-    uint64_t c = fle_audio_consumed(), guard = fle_audio_rewrite_guard_frames(), sf = size_frames(b), pos0 = abs_pos_at(b, c) % (b->looping ? sf : (uint64_t)1 << 62), d, from, to;
+    uint64_t c = fle_audio_consumed(), guard = fle_audio_rewrite_guard_frames(), sf = size_frames(b), pos0 = abs_pos_at(b, c) % (b->looping ? sf : (uint64_t)1 << 62), d, span_len;
     uint32_t applied = 0, lost = 0;
 
     if (wf0 <= c || sf == 0) return;
-    for (d = 0; d < wf0 - c; d++) {
+    span_len = wf0 - c;
+    for (d = 0; d < span_len; d++) {
         uint64_t q = pos0 + d;
 
         if (b->looping) q %= sf;
@@ -430,15 +444,29 @@ static void rewrite_unread(const ds_buf *b, uint32_t off_f, uint32_t n1_f, uint3
     stats.late_write_applied += applied;
     stats.late_write_lost += lost;
     if (applied == 0) return;
-    from = c + guard;
-    to = wf0;
-    while (from < to) {
-        float tmp[2 * 1024];
-        uint32_t n = (uint32_t)(to - from < 1024 ? to - from : 1024);
+    {
+        uint64_t rw_end = wf0;
+        uint64_t run_lo = 0;
+        int in_run = 0;
 
-        mix_chunk(from, n, tmp);
-        fle_audio_ring_rewrite(tmp, n, from);
-        from += n;
+        if (b->looping && b->buffered_until > 0 && rw_end > b->buffered_until) rw_end = b->buffered_until;
+        if (rw_end <= c + guard) return;
+        for (d = guard; d < rw_end - c; d++) {
+            uint64_t q = pos0 + d;
+            int hit;
+
+            if (b->looping) q %= sf;
+            else if (q >= sf) break;
+            hit = (q >= off_f && q < (uint64_t)off_f + n1_f) || q < n2_f;
+            if (hit && !in_run) {
+                run_lo = c + d;
+                in_run = 1;
+            } else if (!hit && in_run) {
+                rewrite_span(run_lo, c + d);
+                in_run = 0;
+            }
+        }
+        if (in_run) rewrite_span(run_lo, c + d);
     }
 }
 
@@ -493,6 +521,28 @@ static void fire_notifications(ds_buf *b, uint64_t from_abs, uint64_t to_abs)
     }
 }
 
+/* Bounds the external hand-over lead to fit strictly within the active looping buffer's capacity (avoiding lap-2 wrap-around silence past FL's 8192-frame circular buffer), while preserving native and short-lead behavior. */
+static uint32_t effective_lead_frames(void)
+{
+    uint32_t lead = fle_audio_lead_frames();
+
+    if (fle_audio_external() && active_play_cnt > 0) {
+        uint32_t min_sf = 0;
+        unsigned bi;
+
+        for (bi = 0; bi < bufs_hi; bi++) {
+            const ds_buf *b = bufs[bi];
+            uint32_t sf;
+
+            if (!b || !b->live || !b->playing || b->primary || !b->looping) continue;
+            sf = size_frames(b);
+            if (sf > 512u && (min_sf == 0 || sf < min_sf)) min_sf = sf;
+        }
+        if (min_sf > 512u && lead > min_sf - 256u) lead = min_sf - 256u;
+    }
+    return lead;
+}
+
 /* One synchronisation of the device with the output: hands frames to the ring up to consumed + lead, fires the notifications the play cursor has crossed, finishes buffers that reached their end. */
 static void audio_sync(void)
 {
@@ -501,12 +551,12 @@ static void audio_sync(void)
     uint32_t lead;
     fle_audio_ring_t *r;
 
-    /* With an external consumer the ring is refilled while nothing plays too (silence, mix_chunk starts from zeros): the idle engine wakes for that refill (fle_audio_next_tick), so the output never runs dry for want of a publish (#1334). */
-    if (active_play_cnt == 0 && !fle_audio_external()) return;
     r = fle_audio_ring_get();
+    /* Skip JS-bridge polling while nothing plays and the device is not in PLAYING state (eliminates >280k wasted boot fle_js_consumed calls while preserving #1334 refill while PLAYING). */
+    if (active_play_cnt == 0 && (!fle_audio_external() || r->state != FLE_AUDIO_PLAYING)) return;
     fle_audio_ring_sync_consumer();
-    c = fle_audio_consumed();
-    lead = fle_audio_lead_frames();
+    c = r->read_frames;
+    lead = effective_lead_frames();
     if (!audio_dirty && sync_has_last && c == sync_last_c && lead == sync_last_lead && r->write_frames == sync_last_wf && r->write_frames >= c + lead) return;
     r->lead_frames = lead;
     if (r->write_frames < c) {
@@ -522,11 +572,10 @@ static void audio_sync(void)
         uint64_t target = c + lead;
 
         while (r->write_frames < target) {
-            float tmp[2 * 1024];
-            uint32_t n = (uint32_t)(target - r->write_frames < 1024 ? target - r->write_frames : 1024), took;
+            uint32_t n = (uint32_t)(target - r->write_frames < MIX_CHUNK_MAX ? target - r->write_frames : MIX_CHUNK_MAX), took;
 
-            mix_chunk(r->write_frames, n, tmp);
-            took = fle_audio_ring_append(tmp, n);
+            mix_chunk(r->write_frames, n, mix_tmp);
+            took = fle_audio_ring_append(mix_tmp, n);
             if (took == 0) break;
         }
     }
@@ -571,7 +620,7 @@ int fle_audio_next_tick(uint64_t *out)
     int found = 0;
     uint64_t c;
 
-    if (active_play_cnt == 0 && !fle_audio_external()) return 0;
+    if (active_play_cnt == 0 && (!fle_audio_external() || fle_audio_ring_get()->state != FLE_AUDIO_PLAYING)) return 0;
     c = fle_audio_consumed();
     for (bi = 0; bi < bufs_hi; bi++) {
         ds_buf *b = bufs[bi];
@@ -607,7 +656,7 @@ int fle_audio_next_tick(uint64_t *out)
     if (fle_audio_external()) {
         /* the ring is refilled by audio_sync (at the scheduler's points): due when the output has read all but half the lead, so that a wait of the idle engine ends in time and the output never runs dry */
         fle_audio_ring_t *r = fle_audio_ring_get();
-        uint64_t w = r->write_frames, half = fle_audio_lead_frames() / 2u, due = w > c + half ? w - half : c;
+        uint64_t w = r->write_frames, half = effective_lead_frames() / 2u, due = w > c + half ? w - half : c;
         uint64_t t = fle_audio_tick_of_frame(due);
 
         if (t != 0 && (!found || t < *out)) {
@@ -1254,7 +1303,12 @@ static void m_b_unlock(void)
 
         d = sf ? ((off_f + sf - pl_f) % sf) : 0u;
         if (n_f > 0 && sf > 0) {
-            uint64_t end_d = d + n_f <= sf ? d + n_f : (d > sf / 2u ? d + n_f - sf : sf);
+            uint64_t end_d;
+
+            if (n_f >= sf) end_d = sf;
+            else if (d + n_f <= sf) end_d = d + n_f;
+            else if (b->buffered_until >= c + d || (b->buffered_until == 0 && (sf - d) > n_f / 2u)) end_d = sf;
+            else end_d = d + n_f - sf;
 
             if (c + end_d > b->buffered_until) b->buffered_until = c + end_d;
             if (b->looping && !b->primary) unlock_gen++;

@@ -1,6 +1,6 @@
-# fe-lift の既知の失敗(`cargo test -p fe-lift --no-fail-fast` の基準)。1 行に 1 件: <試験の binary> <試験名>。
+# fe-lift の既知の失敗(`cargo test -p fe-lift --no-fail-fast` の基準)。1 行に 1 件: <テストバイナリ> <テスト名>。
 # 各件の理由(入力の不在・archive の欠落・製品の答えの差など)は pm-work/findings/fe-lift-test-baseline.md の「残り」にある。
-# この一覧の外に失敗が出たら、それは退行。
+# この一覧の外に失敗が出たら、それはリグレッション（退行）。
 authenticode_check a_correctly_signed_file_passes_both_checks_and_the_digest_is_the_independent_one
 authenticode_check a_sha1_signature_with_a_counter_signature_is_ok_and_the_timestamp_is_reported_but_not_judged
 authenticode_check a_wrong_message_digest_attribute_a_wrong_content_type_a_missing_signer_and_a_mismatched_algorithm_fail_the_signature_check_each_for_its_own_reason

@@ -28,7 +28,7 @@ lazy の取得(manifest の `lazy` の 375 件・約 681 MB)を、engine の開�
 - `app/src/main.ts`(`boot()`・`startLazy`・`stamp`・最初の idle の処理)。
 - `app/src/bundle/lazy.ts`(`downloadLazy`)、`app/src/bundle/loader.ts`(`fetchAsset`)、`app/src/engine/lazy-file.ts`(`LazyFileFeed`・読みの待ち)、`app/src/engine/worker.ts`(`LAZY_TIMEOUT_MS`・`lazy_wait`)。
 - `pm-work/findings/pr-1555-p2-app-split.md` の 3.2 節(dist を差し替えて測る方法)。
-- `tools/startup-breakdown/measure.mjs`(冒頭の注釈)、`tools/e2e/run.mjs`(`--only`・`--displays`。出力の `scenarios[].ms` と `notes`)、`tools/plugin-run/run.mjs`(冒頭の注釈)。
+- `tools/startup-breakdown/measure.mjs`(冒頭のコメント)、`tools/e2e/run.mjs`(`--only`・`--displays`。出力の `scenarios[].ms` と `notes`)、`tools/plugin-run/run.mjs`(冒頭のコメント)。
 
 ## やること
 
@@ -97,13 +97,13 @@ lazy の取得(manifest の `lazy` の 375 件・約 681 MB)を、engine の開�
 ## 作業の進め方
 
 - 作業を始めてから **3 時間 15 分を過ぎたら**、受け入れが通らなくても、作業ツリーを commit して、報告を書いて終える。
-- 判定(受け入れの式の全部。build を含み、約 2 時間 15 分)は、作業の後に、同じジョブの最後の段で行われる。ジョブの上限は、`.github/workflows/agent.yml` の `work` の `timeout-minutes`(350 分)。
+- 判定(受け入れの式の全部。build を含み、約 2 時間 15 分)は、作業の後に、同じジョブの最終ステップで行われる。ジョブの上限は、`.github/workflows/agent.yml` の `work` の `timeout-minutes`(350 分)。
 - ビルド・測定・e2e は、前景で直接実行し、シェルツールの `timeout` 引数は 5400000 以下にする。背景で起動して、終わりを待たない。
 - 段ごとに commit する。`git add` は 1 つずつパスを指定する(`git add -A`・`git add .` は使わない)。診断の差分と `.tmp-*` は commit しない。未 commit の変更を残さない。sleep・`&`・先頭の `timeout` は使わない。
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。新しい旗を作らない。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。新しいフラグを作らない。
 - Python と OCR を使わない。
 - 製品の既定の挙動を、測定のためだけに変えない。入れない判定なら、V1 を残さない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author` を使わない。commit に AI の行を付けない。`[skip ci]` を書かない。

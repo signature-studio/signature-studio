@@ -18,17 +18,17 @@ project: "signature-studio/3"
 ## 背景
 
 - 対象は内蔵のエフェクトの 3 フォルダ。単位はプラグインのフォルダ(`Plugins\Fruity\<種別>\<フォルダ>\`)で、本体の DLL と、その補助の DLL(本体が使う。入口を持たない)は同じフォルダに在る。
-- この束の DLL は、本体 3・補助 1(計 4)。下の表(各フォルダの `plugin.tsv` の全文)が、この束の入力そのもの。大きさ・SHA-256・export・import・hook の値は、分類の表(`inputs/plugin-classes.tsv`)と hook 点の表(`inputs/plugin-hooks.tsv`)から写した。
-- 範囲に入れない物: Data(`Plugins\...\Data\` の下のファイル)。生成の段は Data を seed に載せる仕組みを持たず、seed の表は共有のファイルで、並行の束が衝突する。Data が要る停止が出たら、報告に書いて止まる。
+- このバッチの DLL は、本体 3・補助 1(計 4)。下の表(各フォルダの `plugin.tsv` の全文)が、このバッチの入力そのもの。大きさ・SHA-256・export・import・hook の値は、分類の表(`inputs/plugin-classes.tsv`)と hook 点の表(`inputs/plugin-hooks.tsv`)から写した。
+- 範囲に入れない物: Data(`Plugins\...\Data\` の下のファイル)。生成ステップは Data を seed に載せる仕組みを持たず、seed の表は共有のファイルで、並行のバッチが衝突する。Data が要る停止が出たら、報告に書いて止まる。
 - 範囲に入れない物: OpenGL を使う VFX 系の DLL(`inputs/vfx-deferred.tsv`)。
 - 親: #{{021}}(内蔵 Effects の残り)の子。
-- 依存: #{{126}}(第 2 波の 2 本目の型)・#{{127}}(1 本ずつの道具)。段 1 の束は、この 2 件が閉じたら起動する
+- 依存: #{{126}}(第 2 波の 2 本目の型)・#{{127}}(1 本ずつのツール)。ステージ 1 のバッチは、この 2 件が閉じたら起動する
 
 ## 1 プラグインの入れ方(第 1 波の経験)
 
 - フォルダごとに `lift/plugins/<dir>/plugin.tsv` を 1 つ足す(`<dir>` は各見出しの名前)。見出しは 8 列(`key`・`guest`・`role`・`sha256`・`size`・`hook`・`args`・`omit`)、区切りは TAB。下の表を、そのまま書く。
-- 受け入れの前に `node tools/place-plugin-dlls.mjs` が、この束の DLL(と Data)を、`lift/out-app/host-extra/plugins/`(`plugin-builtin` の作業の木に在る)から木に置く。`missing` が出たら、`plugin.tsv`/`data.tsv` の行の `guest`・`sha256` が `host-extra/plugins/MANIFEST.tsv` と合っているかを確かめる。
-- 共有のファイルは 1 行も変えない: `ci/`・`inputs/`・`lift/harness/`・`lift/runtime/`・`lift/crates/`・`app/`・`tools/` の既存の物(表・一覧・試験の期待値を含む)。生成の段が `lift/plugins/` から表を作る。だから、この束の commit は `lift/plugins/` の中だけになる。
+- 受け入れの前に `node tools/place-plugin-dlls.mjs` が、このバッチの DLL(と Data)を、`lift/out-app/host-extra/plugins/`(`plugin-builtin` の作業ツリーに在る)からツリーに置く。`missing` が出たら、`plugin.tsv`/`data.tsv` の行の `guest`・`sha256` が `host-extra/plugins/MANIFEST.tsv` と合っているかを確かめる。
+- 共有のファイルは 1 行も変えない: `ci/`・`inputs/`・`lift/harness/`・`lift/runtime/`・`lift/crates/`・`app/`・`tools/` の既存の物(表・一覧・テストの期待値を含む)。生成ステップが `lift/plugins/` から表を作る。だから、このバッチの commit は `lift/plugins/` の中だけになる。
 - `hook`: 下の表のとおり。`rva:` の 3 つは hook 点の表の RVA(本体の 要・既存)。`none` は、不要の DLL と、補助の DLL。
 - `omit`: 表のとおり `-` と書く。setjmp を呼ぶ関数の入口は、#{{126}} で入った自動の検出が決める。手で推測した値は書かない。読み込みの後に `ExitProcess`(終了コード 0)で止まったら、その停止を報告して止まる(第 1 波の Filter の型)。
 - `args`: 表のとおり `--pdata`。
@@ -54,7 +54,7 @@ test -f lift/plugins/fruity-multiband-compressor/plugin.tsv && test -f lift/plug
 
 判定の基準:
 - 起動の確認(`tools/boot-check/boot-bundle.mjs`): `state` が engine-idle、`standIn` が false、`error` が null、`elapsedMs` が 12,500 以下(DPR 1)。
-- 1 本ずつの道具(`tools/plugin-run/run.mjs`。#{{127}})の出力は、この束の本体ごとに 1 行(行数は 3 行)。どの行も、`instantiated` が true、`error` が null、`elapsedMs` が 12,500 以下、かつ `processed` が true。
+- 1 本ずつのツール(`tools/plugin-run/run.mjs`。#{{127}})の出力は、このバッチの本体ごとに 1 行(行数は 3 行)。どの行も、`instantiated` が true、`error` が null、`elapsedMs` が 12,500 以下、かつ `processed` が true。
 - 流れ A〜D(`tools/smoke/welcome-flow.mjs`)は 4 行。各行で `error` が null、`state` が engine-idle、`standIn` が false、`trapped` が false、`hostErrors` が 0、`opened` が true、`elapsedMs` が 12,500 以下、`preBootBytes` が 314,368,711 以下。B と D は `welcomeClosed` が true。
 - 差分: `lift/plugins/` の外に変更が無い(受け入れの最後の判定)。
 
@@ -62,7 +62,7 @@ test -f lift/plugins/fruity-multiband-compressor/plugin.tsv && test -f lift/plug
 
 - `lift/plugins/sytrus/plugin.tsv`(見出しと行の書式。8 列の見本)
 - `lift/crates/fe-build/src/plugins.rs`(行の検査: key の一意、guest の一意、hook の形、omit の形)
-- `inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`(この束の行の出所)
+- `inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`(このバッチの行の出所)
 - `tools/plugin-run/run.mjs`(#{{127}}。main に無ければ、止まって報告する)
 
 ## 本文に書いた表(入力)
@@ -117,7 +117,7 @@ effects.fruity-notebook.fruity_notebook_x64.dll	Plugins\Fruity\Effects\Fruity No
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 実測と推定を分ける。「達成」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
-- 報告に書く: 追加した `plugin.tsv` の行の数(本体と補助)、道具の JSON の行、`elapsedMs` の値、停止があれば出力の末尾と、その停止の型(上の表)、Data の扱い。
+- 報告に書く: 追加した `plugin.tsv` の行の数(本体と補助)、ツールの JSON の行、`elapsedMs` の値、停止があれば出力の末尾と、その停止の型(上の表)、Data の扱い。
 
 ## 制約
 
@@ -138,7 +138,7 @@ effects.fruity-notebook.fruity_notebook_x64.dll	Plugins\Fruity\Effects\Fruity No
 
 ## 他のタスクとの関係
 
-- 段: 段 1(同じ段の束は、並行に動く)。
-- blocked_by: #{{126}}(第 2 波の 2 本目の型)・#{{127}}(1 本ずつの道具)。段 1 の束は、この 2 件が閉じたら起動する
-- 同じ段の他の束とは、共有のファイルを編集しないので衝突しない(各束は別の `lift/plugins/<dir>/` だけに書く)。
-- 第 1 波の Balance(#{{125}})・Filter(#{{126}})・Sytrus(#{{157}})は、この束の型の見本。
+- 段: ステージ 1(同じ段のバッチは、並行に動く)。
+- blocked_by: #{{126}}(第 2 波の 2 本目の型)・#{{127}}(1 本ずつのツール)。ステージ 1 のバッチは、この 2 件が閉じたら起動する
+- 同じ段の他のバッチとは、共有のファイルを編集しないので衝突しない(各束は別の `lift/plugins/<dir>/` だけに書く)。
+- 第 1 波の Balance(#{{125}})・Filter(#{{126}})・Sytrus(#{{157}})は、このバッチの型の見本。

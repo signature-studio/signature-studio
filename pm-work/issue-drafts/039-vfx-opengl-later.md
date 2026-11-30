@@ -27,7 +27,7 @@ OpenGL を使う VFX 系は、後回しにした。それ以外の内蔵プラ�
 - `inputs/vfx-deferred.tsv`(#{{023}} の成果物)
 - `inputs/fl-installer-files.tsv`(#{{013}} の成果物)
 - `lift/harness/b2d2/modules.tsv`、`lift/harness/web/pack.args`(表の形)
-- `tools/delivery-split/measure.mjs`(#{{014}} が作る道具)
+- `tools/delivery-split/measure.mjs`(#{{014}} が作るツール)
 - `app/src/engine/desk-gl.ts`(WebGL の描画の経路。既存)
 
 ## やること

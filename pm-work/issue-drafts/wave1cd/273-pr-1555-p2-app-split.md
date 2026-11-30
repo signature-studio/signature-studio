@@ -27,16 +27,16 @@ project: "signature-studio/3"
 - この Issue が扱うのは **app の側の変更だけ**。runtime(C)の変更は #{{274}} が扱う。
 - 仕組み(コードで確かめた): ページの app のコードは bundle に入らない。`tools/p2-frames/measure.mjs` と `tools/p3-audio-probe/measure-live.mjs` は、`--app <dir>` で指した dir の `dist` を `vite preview` で配信する。だから app の側の変種は、bundle を作り直さず、app の複写を作って vite build するだけでよい。engine と bundle は、この Issue の全ての版で PR の版のまま使う。
 - `tools/boot-check/boot-bundle.mjs` は app を `app/` に決め打ちしていて、`--app` が無い。起動の確認だけは、後述の dist の差し替えで測る。
-- PR の app/src の変更の意味(`pm-work/findings/pr-1555-review.md` の 1.2 節): 入力(MOVE の間引き・入力の答え・駆動の上限)、描画の要求(眠りの猶予・要求の出し方・WebGL2 の提示)、表示 Hz の上限(`hz.ts`)、マウスの MOVE でエンジンを起こさない(`client.ts`)、カーソルと描画の矩形のキャッシュ(`main.ts`・`ui/desktop.ts`)。計時器の枠(`worker.ts` の `DEADLINE_SLOTS`)は P2 と別の問題の候補で、この Issue では戻さない。
+- PR の app/src の変更の意味(`pm-work/findings/pr-1555-review.md` の 1.2 節): 入力(MOVE の間引き・入力の答え・駆動の上限)、描画の要求(眠りの猶予・要求の出し方・WebGL2 の提示)、表示 Hz の上限(`hz.ts`)、マウスの MOVE でエンジンを起こさない(`client.ts`)、カーソルと描画の矩形のキャッシュ(`main.ts`・`ui/desktop.ts`)。タイマーフレーム(`worker.ts` の `DEADLINE_SLOTS`)は P2 と別の問題の候補で、この Issue では戻さない。
 - 基準の数値(base と PR)は上の値を参照する。この Issue では base の build はしない。
 
 ## 読む物
 
-- `pm-work/findings/pr-1555-measure.md`(§3 の数値、§4 の計時器、§7 の判定)と `pm-work/findings/pr-1555-review.md`(§1.2 の群の分け方)。
-- `tools/ab/run.mjs`・`tools/ab/gates.mjs`(冒頭の注釈)。
-- `tools/p2-frames/measure.mjs`(冒頭の注釈。`--app`)・`tools/p3-audio-probe/measure-live.mjs`(冒頭の注釈)。
-- `tools/boot-check/boot-bundle.mjs`(冒頭の注釈。`elapsedMs`・`state`・`standIn`・`error`)。
-- `.github/workflows/e2e.yml` の build の段(build の順)。
+- `pm-work/findings/pr-1555-measure.md`(§3 の数値、§4 のタイマー、§7 の判定)と `pm-work/findings/pr-1555-review.md`(§1.2 の群の分け方)。
+- `tools/ab/run.mjs`・`tools/ab/gates.mjs`(冒頭のコメント)。
+- `tools/p2-frames/measure.mjs`(冒頭のコメント。`--app`)・`tools/p3-audio-probe/measure-live.mjs`(冒頭のコメント)。
+- `tools/boot-check/boot-bundle.mjs`(冒頭のコメント。`elapsedMs`・`state`・`standIn`・`error`)。
+- `.github/workflows/e2e.yml` の build ステップ(build の順)。
 - PR の app/src の差分: `git diff 332cbd66ab0639a1157489b5e003896adc62d320 "$PRHEAD" -- app/src`。
 
 ## やること
@@ -49,7 +49,7 @@ project: "signature-studio/3"
 
 ### 1. PR の版を build する(1 回。全工程)
 
-`.github/workflows/e2e.yml` の build の段の順に行う: `npm ci --prefix app`、`npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`lift/target/release/fe-build endpoint`、`fe-build extract`(host の cache の段と同じ条件)、resources の取り出し、`lift/target/release/fe-build external`、emsdk の準備、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle`。
+`.github/workflows/e2e.yml` の build ステップの順に行う: `npm ci --prefix app`、`npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`lift/target/release/fe-build endpoint`、`fe-build extract`(host の cache ステップと同じ条件)、resources の取り出し、`lift/target/release/fe-build external`、emsdk の準備、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle`。
 
 - 1 回の全工程は、約 60 分から 85 分(#{{270}} の所見の時刻の差からの目安)。
 - build の後、`cp -a app/dist .tmp-pr-dist` で PR の dist を取っておく(起動の確認の差し替えで使う)。
@@ -57,21 +57,21 @@ project: "signature-studio/3"
 
 ### 2. 変種の作り方(app だけを変える)
 
-変種は bundle を作り直さない。engine と bundle は PR の版のまま使う。各変種は次の手順で作る。作業の木の `app/src` は、変種の複写を作った後で必ず PR の版に戻す。
+変種は bundle を作り直さない。engine と bundle は PR の版のまま使う。各変種は次の手順で作る。作業ツリーの `app/src` は、変種の複写を作った後で必ず PR の版に戻す。
 
 1. 戻すファイルは `git checkout "$MERGEBASE" -- <path>` で戻す(ファイル単位)。
-2. ハンク単位で戻す所(`app/src/engine/worker.ts` の一部)は、`git diff "$MERGEBASE" "$PRHEAD" -- app/src/engine/worker.ts > .tmp-<変種>.patch` の出力から、**戻すハンクだけを残した** patch を作り、`git apply -R .tmp-<変種>.patch` で作業の木に逆向きに当てる(index は変わらない)。
+2. ハンク単位で戻す所(`app/src/engine/worker.ts` の一部)は、`git diff "$MERGEBASE" "$PRHEAD" -- app/src/engine/worker.ts > .tmp-<変種>.patch` の出力から、**戻すハンクだけを残した** patch を作り、`git apply -R .tmp-<変種>.patch` で作業ツリーに逆向きに当てる(index は変わらない)。
 3. 変種の複写: `rm -rf .tmp-app-<変種>` の後、`app/` を node_modules と dist を除いて `.tmp-app-<変種>/` に複写する(`tar` の `--exclude=node_modules --exclude=dist`)。`ln -s "$PWD/app/node_modules" .tmp-app-<変種>/node_modules` で依存を共有する。
-4. 作業の木を PR の版へ戻す: `git checkout "$PRHEAD" -- app/src`。
+4. 作業ツリーを PR の版へ戻す: `git checkout "$PRHEAD" -- app/src`。
 5. 変種の dist: `(cd .tmp-app-<変種> && npx vite build)`。**型の検査(`npm run typecheck`)は省く**(test/ は PR の版のままなので、戻した src と噛み合わず落ちうる。この変種は測定にだけ使う)。`.tmp-app-<変種>/dist/index.html` が在ることを確かめる。
 6. 確かめ: `diff -rq app/dist .tmp-app-<変種>/dist` が差を出すこと。差が無ければ、変更が反映されていない。その変種は測らず、理由を所見に書く。
 
 変種の定義(戻す範囲):
 
-- **V4(app の側の全部)**: `app/src/` で PR が変えたファイル(`git diff --name-only "$MERGEBASE" "$PRHEAD" -- app/src`)を、MERGEBASE の内容に戻す。ただし `app/src/engine/worker.ts` は、計時器の枠(`DEADLINE_SLOTS`・`deadlineWords`・`nextDeadlineSlot`・`deadlineWait`・`cancelDeadlineWait` と、その型・コメント)の PR の版を残し、それ以外の全ハンクを戻す。
+- **V4(app の側の全部)**: `app/src/` で PR が変えたファイル(`git diff --name-only "$MERGEBASE" "$PRHEAD" -- app/src`)を、MERGEBASE の内容に戻す。ただし `app/src/engine/worker.ts` は、タイマーフレーム(`DEADLINE_SLOTS`・`deadlineWords`・`nextDeadlineSlot`・`deadlineWait`・`cancelDeadlineWait` と、その型・コメント)の PR の版を残し、それ以外の全ハンクを戻す。
 - **V1(表示 Hz の上限)**: `app/src/engine/hz.ts` を戻す(`git checkout "$MERGEBASE" -- app/src/engine/hz.ts`)。`hz.test.ts` は戻さない(test は build の対象でない)。
 - **V2(入力の間引き・入力の答え)**: `app/src/engine/client.ts`(マウスの MOVE でエンジンを起こさない)と `app/src/engine/idle-driver.ts`(`takeAwaiting(count)`)を戻す。`worker.ts` のうち、`MOVE_PACE_MS`・`pendingMove`・`mergedMoveSeqs`・`inlineSettledCount`・`pushDeferredAnswers`・`flushPendingMoveToDriver`・`drainRing`・`onInput`・`ensureDriver`(駆動の上限 `maxLeadMs`・`maxLagMs` を含む)・`inputPoll`・`inputDone`・`completeInline`・`answerInline`・`moveFlushTimer`・`clearMoveTimer` に関わるハンクを戻す。
-- **V3(描画の要求・提示)**: `app/src/engine/render-worker.ts`(眠りの猶予 100 → 500 ms・要求の出し方・`want` の応答)・`app/src/engine/desk-link.ts`(`WANT` の枠)・`app/src/engine/desk-gl.ts`・`app/src/engine/desk.ts`・`app/src/engine/fruity.ts`(`sceneDirty`)を戻す。`worker.ts` のうち、`serviceRenderWant`・`onRender` の `want`・`deskTick`・`onEngineIdle` の `serviceRenderWant` の呼び出しに関わるハンクを戻す。
+- **V3(描画の要求・提示)**: `app/src/engine/render-worker.ts`(眠りの猶予 100 → 500 ms・要求の出し方・`want` の応答)・`app/src/engine/desk-link.ts`(`WANT` のフレーム)・`app/src/engine/desk-gl.ts`・`app/src/engine/desk.ts`・`app/src/engine/fruity.ts`(`sceneDirty`)を戻す。`worker.ts` のうち、`serviceRenderWant`・`onRender` の `want`・`deskTick`・`onEngineIdle` の `serviceRenderWant` の呼び出しに関わるハンクを戻す。
 - **V5(残り)**: `app/src/main.ts`(カーソル画像のキャッシュ・`displayFrameTimes`)・`app/src/ui/desktop.ts`(描画の矩形のキャッシュ)・`app/src/engine/protocol.ts`、`worker.ts` の `sendCursorPicture` のハンク。V5 は、V4 で戻り、かつ V1〜V3 のどれも単独では戻らないときだけ測る。
 
 `worker.ts` の PR のハンクは 38 ある(`git diff -U0 "$MERGEBASE" "$PRHEAD" -- app/src/engine/worker.ts` の `@@` の行)。どのハンクをどの変種に入れたかは、ハンクの中の識別子で決め、所見に書く。V1〜V3・V5 のどれにも入らないハンクは、V4 でだけ戻す(所見に書く)。
@@ -86,11 +86,11 @@ project: "signature-studio/3"
   ```
   `run.mjs` は A と B を交互に測る(1 組が 2 run。n=3 で計 6 run)。所見に、A と B の各 run の `minWindowFps`・`presentedPerSec`・`inputToPresentMsP50`・`inputToPresentMsP95`・`inputDropped` と、中央値を書く。
 - **「戻った」の定義**: B(変種)の `minWindowFps` の中央値が **10 以上**(base の中央値 11.26 の水準まで戻ったこと)。`inputToPresentMsP95` の中央値が base の中央値の 1.20 倍以下かも併記するが、戻ったかの判定は fps で行う。
-- **P3 の A/B(V4 で 1 回。n=3)**: `--hz 1000 --mouse 20 --sound` は道具が固定で付ける。
+- **P3 の A/B(V4 で 1 回。n=3)**: `--hz 1000 --mouse 20 --sound` はツールが固定で付ける。
   ```
   node tools/ab/run.mjs p3 "$PWD/lift/out-app/bundle/raw/fl-Oz" "$PWD/app" "$PWD/lift/out-app/bundle/raw/fl-Oz" "$PWD/.tmp-app-V4" 3 > .tmp-ab-p3-V4.json
   ```
-  関門(道具の判定): `pass` が true。所見の `underrunDelta`・`last60sUnderruns` に、A と B の各 run の値、中央値、A の最大を書く。
+  関門(ツールの判定): `pass` が true。所見の `underrunDelta`・`last60sUnderruns` に、A と B の各 run の値、中央値、A の最大を書く。
 - **起動(V4)**: `boot-bundle.mjs` は `app/dist` を使うため、次の順で行う。(1) `rm -rf app/dist && cp -a .tmp-app-V4/dist app/dist`。(2) `node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > .tmp-boot-V4.json`。(3) 失敗しても必ず `rm -rf app/dist && cp -a .tmp-pr-dist app/dist` で PR の dist に戻す。`elapsedMs` を所見の `bootMs` の V4 の欄に書く。
 - `run.mjs` の終了コードが 0 でないとき(どれかの関門が落ちた時)は、落ちた関門と、その run の `error`・`inputRateOk` を所見に書く。run の結果は捨てない。
 
@@ -110,7 +110,7 @@ project: "signature-studio/3"
 
 - 所見を書き終えたら、`git merge --abort`(merge の状態が無ければ `git reset --hard HEAD`)で PR の取り込みを捨てる。`.tmp-*` の作業用の物は、自分の物だけ消す。
 - `git status --porcelain` が、`?? pm-work/findings/pr-1555-p2-app-split.md` の 1 行だけになることを確かめる。
-- `git add -- pm-work/findings/pr-1555-p2-app-split.md` の後に commit する(日本語の題名。AI の行・`[skip ci]` を付けない)。push は手で行わない(判定の段が、通ったときだけ push する)。
+- `git add -- pm-work/findings/pr-1555-p2-app-split.md` の後に commit する(日本語の題名。AI の行・`[skip ci]` を付けない)。push は手で行わない(判定ステップが、通ったときだけ push する)。
 
 ## 受け入れ
 
@@ -131,9 +131,9 @@ test -f pm-work/findings/pr-1555-p2-app-split.md || exit 1 && node -e 'const s=r
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・旗を足さない。計測のための分岐も入れない。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・フラグを足さない。計測のための分岐も入れない。
 - Python と OCR を使わない。
-- main へは、所見だけを commit する。PR の差分・変種の作業の木・patch は commit しない。
+- main へは、所見だけを commit する。PR の差分・変種の作業ツリー・patch は commit しない。
 - `git stash` を使わない。`git add` は所見のパスだけ。ブランチを作らない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author` を使わない。commit・所見に AI の行を付けない。`[skip ci]` を書かない。
 - PR #1555 は閉じない・触らない・ラベルを付けない・マージしない。

@@ -13,7 +13,7 @@ project: signature-studio/3
 
 ## 目的
 
-段階 2。#{{146}}(段階 1)で、FL 内蔵の Python の実行環境(`Python\Python312.dll`)が読み込め、engine が Start creating で止まらなくなった後の段階。依頼者の実機で、Piano roll の Tools メニューの「コード進行ツール」を開き、"Start creating" を押すと、コード進行ツールの Python のスクリプトが走り、Piano roll にノートが作られること。この Issue の目標は次の 2 つ。
+段階 2。#{{146}}(段階 1)で、FL 内蔵の Python の実行環境(`Python\Python312.dll`)が読み込め、engine が Start creating で止まらなくなった後続ステップ階階。依頼者の実機で、Piano roll の Tools メニューの「コード進行ツール」を開き、"Start creating" を押すと、コード進行ツールの Python のスクリプトが走り、Piano roll にノートが作られること。この Issue の目標は次の 2 つ。
 1. Start creating の押下で、engine が止まらず、Piano roll にノートが 1 以上作られること。
 2. 起動の時間(`elapsedMs`)と、起動前に取る量(`preBootBytes`)を増やさないこと。
 
@@ -25,13 +25,13 @@ project: signature-studio/3
 - 事実 2(同じ一覧): Python の標準ライブラリは `Shared\Python\python312.zip`、起動の設定は `Shared\Python\python312._pth`、拡張モジュールは `Shared\Python\DLLs\` の `_*.pyd`。
 - 事実 3(配信の範囲): 段階 1 の時点で、`Shared\Python\`(37 件)は配信の接頭辞に在り、作業ツリーの `lift/out-app/host-extra/resources/` に置かれる。`System\Tools\Chord progression\`(59 件)も同じ接頭辞の下に在る。ただし、起動の seed 表(`lift/harness/seeds/vfs-seed-idle1.tsv`)には、これらの行が無い。段階 1 の lazy の上限(`app/src/bundle/manifest.ts` の maxItems 128)は、`Shared\Python\` の 37 件で 112 件になる。`System\Tools\Chord progression\` の 59 件を足すと、上限を超える。
 - 事実 4(FL の機能): FL の本体は、Python に、FL 自身の C のモジュール(`flpianoroll` など)を登録する。コード進行ツールのスクリプトは、そのモジュールで Piano roll のノートを作るとみられる。この事実は未確認で、この Issue の最初の作業で確かめる。
-- 仮説(未確認): Start creating は、スクリプトを実行し、そのスクリプトが `flpianoroll` を使って Piano roll のノートを作る。段階 1 の後に、どこで止まるか(モジュールの不在、標準ライブラリの読み込み、スクリプトの探索)は、道具の行で確かめる。
+- 仮説(未確認): Start creating は、スクリプトを実行し、そのスクリプトが `flpianoroll` を使って Piano roll のノートを作る。段階 1 の後に、どこで止まるか(モジュールの不在、標準ライブラリの読み込み、スクリプトの探索)は、ツールの行で確かめる。
 
 ## 読む物
 
 - `inputs/fl-installer-files.tsv`(`System\Tools\Chord progression\`・`Shared\Python\`)
 - `pm-work/findings/chord-tool-crash.md`・`pm-work/findings/python312-imports.md`(段階 1 の記録)
-- `tools/piano-roll-tools/measure.mjs`(道具。段階 1 で `pythonLoaded` を足し、この Issue で `notes` を足す)
+- `tools/piano-roll-tools/measure.mjs`(ツール。段階 1 で `pythonLoaded` を足し、この Issue で `notes` を足す)
 - `lift/runtime/fle_realmod.c`(real module の探索)・`lift/runtime/fle_load.c`(`LoadLibraryW`)
 - `app/src/bundle/manifest.ts`(lazy の上限)・`app/src/bundle/lazy.ts`(`@lazy-file:` の仕組み)
 - `tools/smoke/welcome-flow.mjs`・`tools/boot-check/boot-bundle.mjs`(`bootBundle` と `afterIdle`)
@@ -43,12 +43,12 @@ project: signature-studio/3
 
 ## やること
 
-1. Start creating が呼ぶ Python のスクリプトを、実測で特定する。道具 `tools/piano-roll-tools/measure.mjs` の `stopLines` と `missingPaths` と、ファイルを開く行(`open` の行)から、どの `System\Tools\Chord progression\` のスクリプトを読むかを確かめる。確かめたことと推定を分けて書く。
+1. Start creating が呼ぶ Python のスクリプトを、実測で特定する。ツール `tools/piano-roll-tools/measure.mjs` の `stopLines` と `missingPaths` と、ファイルを開く行(`open` の行)から、どの `System\Tools\Chord progression\` のスクリプトを読むかを確かめる。確かめたことと推定を分けて書く。
 2. Python の初期化を通す: `python312._pth` の読み込み、`python312.zip`(標準ライブラリ)の読み込み、`DLLs\` の拡張モジュールの読み込み。標準ライブラリとスクリプトは、起動の後に取る(`@lazy-file:`)。lazy の上限(128 件)に入らない物は、報告に書いて終える(`app/` の変更と deploy が要るので、作業者は上限を変えない)。
 3. FL の `flpianoroll` モジュールを、runtime で提供する(FL の本体が Python に登録する C のモジュールに当たる物。ノートの作成・読み取りの関数)。ほかの FL の内蔵モジュールと同じ方式で作る。
 4. スクリプトを実行し、ノートを作らせる。Start creating の押下の後、3 秒待つ。
-5. ノートの数(`notes`)を道具で数える: Piano roll のノートの数を、ゲストのメモリの走査か、エンジンの記録で数える。画面の画素の変化だけでは足りない。#{{147}}(Riff machine)も同じ数え方を使う。先に実装した方を使い、もう一方は同じ関数を呼ぶ。
-6. 測る: 道具で、DPR 1 と乱数の DPR(1.01〜3.00)の 2 点。直す前と後の JSON の行を報告に書く。
+5. ノートの数(`notes`)をツールで数える: Piano roll のノートの数を、ゲストのメモリの走査か、エンジンの記録で数える。画面の画素の変化だけでは足りない。#{{147}}(Riff machine)も同じ数え方を使う。先に実装した方を使い、もう一方は同じ関数を呼ぶ。
+6. 測る: ツールで、DPR 1 と乱数の DPR(1.01〜3.00)の 2 点。直す前と後の JSON の行を報告に書く。
 
 ## 受け入れ
 
@@ -57,7 +57,7 @@ mkdir -p lift/out-app/host/resources && cp -a lift/out-app/host-extra/resources/
 ```
 
 判定の基準:
-- 道具の 2 行(DPR 1 と乱数の DPR): `error` が null、`stopped` が false、`engine` が engine-idle、`presentedDelta` が 1 以上、`pythonLoaded` が true、`notes` が 1 以上(Piano roll のノートの数。ゲストのメモリの走査か、エンジンの記録で数える)、`elapsedMs` が 12,500 以下、`preBootBytes` が 314,368,711 以下。
+- ツールの 2 行(DPR 1 と乱数の DPR): `error` が null、`stopped` が false、`engine` が engine-idle、`presentedDelta` が 1 以上、`pythonLoaded` が true、`notes` が 1 以上(Piano roll のノートの数。ゲストのメモリの走査か、エンジンの記録で数える)、`elapsedMs` が 12,500 以下、`preBootBytes` が 314,368,711 以下。
 - `tools/smoke/welcome-flow.mjs` の流れ A〜D(4 行): 各行が、`error` が null、`state` が engine-idle、`standIn` が false、`trapped` が false、`hostErrors` が 0、`opened` が true。流れ B と D は `welcomeClosed` が true。4 流れの `elapsedMs` の中央値が 12,500 以下、`preBootBytes` の最大が 314,368,711 以下。
 - 単体テスト(`npm test --prefix app`)が通る。
 
@@ -66,7 +66,7 @@ mkdir -p lift/out-app/host/resources && cp -a lift/out-app/host-extra/resources/
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 実測と推定を分ける。「直った」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
-- 報告に書く: Start creating が呼んだスクリプトの名前(実測の行)、`flpianoroll` の関数の一覧と件数、直す前と後の道具の JSON の行、流れ A〜D の 4 行、`elapsedMs` と `preBootBytes` の値、`notes` の数え方。
+- 報告に書く: Start creating が呼んだスクリプトの名前(実測の行)、`flpianoroll` の関数の一覧と件数、直す前と後のツールの JSON の行、流れ A〜D の 4 行、`elapsedMs` と `preBootBytes` の値、`notes` の数え方。
 
 ## 制約
 
@@ -87,5 +87,5 @@ mkdir -p lift/out-app/host/resources && cp -a lift/out-app/host-extra/resources/
 ## 他のタスクとの関係
 
 - blocked_by: #{{146}}(段階 1。Python の実行環境の読み込み)。#{{146}} が閉じるまで、この Issue は起動しない。
-- #{{147}}(Riff machine)とは、道具 `tools/piano-roll-tools/measure.mjs` の `notes` の数え方を共有する。
+- #{{147}}(Riff machine)とは、ツール `tools/piano-roll-tools/measure.mjs` の `notes` の数え方を共有する。
 - `ci/` の変更は PM が行う(この Issue の作業者は変えない)。

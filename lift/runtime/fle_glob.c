@@ -384,9 +384,11 @@ static int atom_arg(const char *api, uint64_t p, uint32_t *v, uint16_t **name, s
         return ATOM_INT;
     }
     s = fle_w_read_alloc(api, p, FLE_ATOM_MAX_UNITS, &n);
-    if (n == 0) fle_stop(api, "empty atom name is not defined");
-    for (i = 0; i < n; i++)
-        if (s[i] > 0x7F) fle_stop(api, "atom name with a non-ASCII character (case folding of other letters is not defined)");
+    if (n == 0) {
+        free(s);
+        *v = 0;
+        return ATOM_INT;
+    }
     if (s[0] == '#' && n >= 2) {
         uint32_t d = 0;
 

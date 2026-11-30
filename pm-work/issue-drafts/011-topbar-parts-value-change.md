@@ -18,12 +18,12 @@ project: signature-studio/3
 ## 背景
 
 - #{{010}} で、右クリックのメニューが画面に出て、項目を選ぶと engine に届く(受理の後)。この Issue は、3 つの部品それぞれに対して、その先の動作を確かめる。
-- 部品の位置は、起動後の画面からまだ読めていない(旧の測定。pm-work/findings/survey-c6-topbar-menus.md の 5-b)。部品の位置を読むために、画面の構成(確認ダイアログ、Welcome 窓、プロジェクトを開く操作)を確かめる必要がある。
+- 部品の位置は、起動後の画面からまだ読めていない(旧の測定。pm-work/findings/survey-c6-topbar-menus.md の 5-b)。部品の位置を読むために、画面の構成(確認ダイアログ、Welcome ウィンドウ、プロジェクトを開く操作)を確かめる必要がある。
 - 旧の計画の受け入れ(案): 項目を選ぶと値が変わる(Tempo の値など)。
 
 ## 読む物
 
-- `tools/feat-c6-popup-menus/measure.mjs`(#{{010}} が作る道具。部品の右クリックの手順の元)
+- `tools/feat-c6-popup-menus/measure.mjs`(#{{010}} が作るツール。部品の右クリックの手順の元)
 - `lift/runtime/fle_crash1_menu.c`(600〜618 行。#{{010}} の変更の後)
 - `app/src/input/pointer.ts`(68・104 行)
 - `app/index.html`(23〜27 行: `#toolbar`)
@@ -31,9 +31,9 @@ project: signature-studio/3
 
 ## やること
 
-1. 起動後の画面を PNG に保存し、3 つの部品の位置を読む。読めない場合は、どの操作で読めるか(確認ダイアログを閉じる、プロジェクトを開く等)を、測定の道具の中だけで試して報告に書く。
+1. 起動後の画面を PNG に保存し、3 つの部品の位置を読む。読めない場合は、どの操作で読めるか(確認ダイアログを閉じる、プロジェクトを開く等)を、測定ツールの中だけで試して報告に書く。
 2. 3 つの部品それぞれで、右クリックを送り、メニューの項目を 1 つ選び、部品の表示する値(テンポ・小節の位置・パターン番号)の前後を読む。値は、画面の画素の比較か、engine の表示の文字で読む。読み方を報告に書く。
-3. 測定の道具 `tools/topbar-parts/measure.mjs` を作る。JSON の 1 行だけを stdout に出す: `{"state","standIn","error","parts":[{"name","menuShown","valueBefore","valueAfter","changed"}, ...3]}`。
+3. 測定ツール `tools/topbar-parts/measure.mjs` を作る。JSON の 1 行だけを stdout に出す: `{"state","standIn","error","parts":[{"name","menuShown","valueBefore","valueAfter","changed"}, ...3]}`。
 4. 項目の選び方(どの項目を選んだか)を、報告に書く。
 
 ## 受け入れ

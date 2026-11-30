@@ -11,11 +11,11 @@ runner の値。この機械とは別枠。nproc 4。loadavg は riff 測定の 
 | 段 | 結果 |
 |---|---|
 | 起動確認(boot-bundle) | `state` engine-idle・`standIn` false・`error` null・`elapsedMs` 9,183(流れ B と同じ実行ではない) |
-| 道具の 1 行(DPR 1: `--tool riff-machine`) | **不合格**。`error` null・`windowNew` に `TPRScoreCreatorForm` 751,275 の 334x506 が `visible` true・`painted` true。しかし `stopped` true・`engine` exited・`stopLines` に `fle: indirect call to 0 is not a known function entry` |
+| ツールの 1 行(DPR 1: `--tool riff-machine`) | **不合格**。`error` null・`windowNew` に `TPRScoreCreatorForm` 751,275 の 334x506 が `visible` true・`painted` true。しかし `stopped` true・`engine` exited・`stopLines` に `fle: indirect call to 0 is not a known function entry` |
 | 流れ A〜D(`tools/smoke/welcome-flow.mjs`) | A `elapsedMs` 9,308・B 9,183・C 9,428・D 9,225。4 行とも `error` null・engine-idle・`standIn` false・`trapped` false・`hostErrors` 0・`opened` true。B と D は `welcomeClosed` true。`preBootBytes` 313,283,881(上限 314,368,711 以内) |
 | 単体テスト(`npm test --prefix app`) | rc 0。`Test Files 75 passed | 1 skipped`・`Tests 1463 passed | 10 skipped` |
 
-受け入れは、道具の 1 行で落ちる(止まりが残る)。流れ A〜D と単体テストは通る(診断の bundle での値)。
+受け入れは、ツールの 1 行で落ちる(止まりが残る)。流れ A〜D と単体テストは通る(診断の bundle での値)。
 
 ## 1. 止まりの行と直前の 40 行(実測)
 
@@ -84,11 +84,11 @@ guest stack at rsp: 0xc9c04e9 0x43676480 0x8000001a8 0xbff0000000000000 0x2c3ca2
 
 スレッドの表: `threads: 22 (running index 20)`。走っているのは thread 20(id 0x1015・start 0x412ae0 の thunk・param 0x420971a0・rsp 0x41e7f918)。
 
-注: `fle: regs` の行は R[0] に 0x63736d65、R[1..15] に 0 を出す。eager の値(rax=0・rbx=0x63736d65・rsp 0x41e7f918)と合わない。`fle: regs` は別の R[] の写し(Sytrus の module 側の写し)を読んでいる、と読める(推定。未確認)。以下は eager の値と、逆アセンブルを基にする。
+注: `fle: regs` の行は R[0] に 0x63736d65、R[1..15] に 0 を出す。eager の値(rax=0・rbx=0x63736d65・rsp 0x41e7f918)と合わない。`fle: regs` は別の R[] のコピー(Sytrus の module 側のコピー)を読んでいる、と読める(推定。未確認)。以下は eager の値と、逆アセンブルを基にする。
 
 ## 2. 止まりの位置(実測 + objdump + 生成 C。確かめた)
 
-- 戻り番地 `0xc9c04e9` は、Sytrus の像(base 0xc580000)の中。**番地の換算を直す**: 前の記録(`RVA 0x5404e9`)は base を ImageBase と取り違えていた。正しくは `guest = VMA + 0xc180000`(= base − ImageBase 0x400000)。`0xc9c04b0` の基本ブロックの先頭が VMA `0x8404b0`(関数の先頭)と一致し、`0xc9c04e9` は VMA `0x8404e9` で、その直前が `call *0x10(%rbx)` である(objdump で確かめた)。RVA(ImageBase 基準)は `0x4404e9`。
+- リターンアドレス `0xc9c04e9` は、Sytrus のイメージ(base 0xc580000)の中。**アドレスの換算を直す**: 前の記録(`RVA 0x5404e9`)は base を ImageBase と取り違えていた。正しくは `guest = VMA + 0xc180000`(= base − ImageBase 0x400000)。`0xc9c04b0` の基本ブロックの先頭が VMA `0x8404b0`(関数の先頭)と一致し、`0xc9c04e9` は VMA `0x8404e9` で、その直前が `call *0x10(%rbx)` である(objdump で確かめた)。RVA(ImageBase 基準)は `0x4404e9`。
 - 逆アセンブル(`lift/out-app/host/lift/out-plugins/generators.sytrus.sytrus_x64.dll`、VMA):
 
 ```

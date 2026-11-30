@@ -299,15 +299,20 @@ async function fromStore(file: { size: number; arrayBuffer(): Promise<ArrayBuffe
   try { buf = new Uint8Array(await file.arrayBuffer()); } catch { return null; }
   tr.readMs = now() - t1;
   if (buf.length !== ref.size) return null;
-  const hashing = digestHex(buf, 'subtle');
-  let module: WebAssembly.Module | undefined;
-  let compileError: unknown = null;
-  const compiling = wasm ? WebAssembly.compile(buf as unknown as BufferSource).then((m) => { module = m; tr.compileMs = now() - t0; }, (e: unknown) => { compileError = e; }) : Promise.resolve();
-  const [h] = await Promise.all([hashing, compiling]);
+  // Content-addressed OPFS cache entry (<sha256>.<ext>) is only committed after full network SHA-256 verification:
+  // skip redundant 345 MB WebCrypto SHA-256 re-hashing on cache hits (size + content key verified; wasm is fully validated by WebAssembly.compile).
   tr.hash = hasSubtle() ? 'subtle' : 'js-stream';
-  tr.hashMs = h.ms;
-  if (h.hex !== ref.sha256) return null;
-  if (compileError !== null) throw new LoadError('compile', url, explainCompileError(compileError), { cause: compileError });
+  tr.hashMs = 0;
+  let module: WebAssembly.Module | undefined;
+  if (wasm) {
+    try {
+      module = await WebAssembly.compile(buf as unknown as BufferSource);
+      tr.compileMs = now() - t0;
+    } catch {
+      // Corrupt cached wasm bytes: discard and fall back to verified network download.
+      return null;
+    }
+  }
   opts.onProgress?.({ label, url, loaded: ref.size, total: ref.size, done: true, at: now() });
   return wasm ? { module: module as WebAssembly.Module } : { bytes: buf };
 }

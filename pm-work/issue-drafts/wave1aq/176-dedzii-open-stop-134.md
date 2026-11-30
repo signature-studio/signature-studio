@@ -17,23 +17,23 @@ project: signature-studio/3
 
 この Issue の目標は次の 3 つ。
 1. `DEDZII - NIGHT TERROR.flp` を File > Open で開いたとき、engine が止まらず、プロジェクトが開くこと。
-2. 止まる場合でも、E2E のシナリオの JSON(`engineStop`)に、停止の理由(最後の `fle:` の行・`== stop:`・`abort kind`・R[0..15]・戻り番地)が出ること。
+2. 止まる場合でも、E2E のシナリオの JSON(`engineStop`)に、停止の理由(最後の `fle:` の行・`== stop:`・`abort kind`・R[0..15]・リターンアドレス)が出ること。
 3. 1 回の試行で直せない場合は、停止の理由を `pm-work/findings/` に記録し、その理由が E2E の JSON に出ていること。
 
 ## 背景
 
-- 事実 1(E2E の再現。deploy の run 45559400107・版 `908248db`。runner の値): E2E の `file-open-demo` が、4 表示(DPR 1・2・1.51・2.86)の全てで失敗した。手順は次のとおり。Welcome を閉じて Default を開き、File > Open(Ctrl+O)で、`Data\Demo projects\Demo songs\DEDZII - NIGHT TERROR.flp` をファイル管理の窓へアップロードし、選んで Open を押す。すると約 5 秒後に題名が `Song info` になり、engine が終了コード 134(SIGABRT)で止まる。JSON の `engineStopReason` は終了コードだけで、停止の理由は出ていなかった。
+- 事実 1(E2E の再現。deploy の run 45559400107・版 `908248db`。runner の値): E2E の `file-open-demo` が、4 表示(DPR 1・2・1.51・2.86)の全てで失敗した。手順は次のとおり。Welcome を閉じて Default を開き、File > Open(Ctrl+O)で、`Data\Demo projects\Demo songs\DEDZII - NIGHT TERROR.flp` をファイル管理のウィンドウへアップロードし、選んで Open を押す。すると約 5 秒後に題名が `Song info` になり、engine が終了コード 134(SIGABRT)で止まる。JSON の `engineStopReason` は終了コードだけで、停止の理由は出ていなかった。
 - 事実 2: 依頼者の報告と同じ経路の再現(本番と同じ配信・同じ操作)。
-- 記録(`pm-work/findings/p3-blocks-1335.md` の 61〜63 行と 162 行): ワーカーの `openProject`(`tools/p3-audio-probe/measure.mjs`。VFS へ直接置く経路)で DEDZII を開いたとき、`Song info`(TInfoForm)の窓が出た直後に、ログ `fle: LockResource: no PE image is mapped at 0x400000 (no MZ signature)` で止まった。Exoplanet も同じ。この記録は古い版のもので、今の版では確かめられていない。停止の理由の候補の 1 つとして扱う。
+- 記録(`pm-work/findings/p3-blocks-1335.md` の 61〜63 行と 162 行): ワーカーの `openProject`(`tools/p3-audio-probe/measure.mjs`。VFS へ直接置く経路)で DEDZII を開いたとき、`Song info`(TInfoForm)のウィンドウが出た直後に、ログ `fle: LockResource: no PE image is mapped at 0x400000 (no MZ signature)` で止まった。Exoplanet も同じ。この記録は古い版のもので、今の版では確かめられていない。停止の理由の候補の 1 つとして扱う。
 - PM の確認(記録の場所は未確認): ワーカーの `openProject` の経路では DEDZII が engine-idle まで行ったと報告されている(#{{129}}・#{{160}} の報告)。この経路と E2E の経路の違いが、原因の手がかりになりうる。
 - 関連: 素材は `%FLStudioFactoryData%\…` の綴りで要求される(#{{169}} の環境変数の経路。#{{160}} の素材の配信)。Delphi の例外(0xEEDFADE)は #1410 で直した経路。Mehran の曲でも、同じ 134 の停止が間接呼び出しの飛び先の判定で起きたと #1403 の報告にある(記録は main に無い)。DEDZII の停止の理由が、それと同じかは分からない。
 
 ## 読む物
 
-- `tools/e2e/`: `run.mjs`(`--only`・`engineStop`)、`lib/flow.mjs`(`openProjectFile`: ファイル管理の窓への経路)、`lib/detect.mjs`(`engineExitFacts`)、`scenarios/smoke/file-open-demo.mjs`。
-- `tools/p3-audio-probe/measure.mjs`(VFS へ直接置く経路。上の記録の道具)。
+- `tools/e2e/`: `run.mjs`(`--only`・`engineStop`)、`lib/flow.mjs`(`openProjectFile`: ファイル管理のウィンドウへの経路)、`lib/detect.mjs`(`engineExitFacts`)、`scenarios/smoke/file-open-demo.mjs`。
+- `tools/p3-audio-probe/measure.mjs`(VFS へ直接置く経路。上の記録のツール)。
 - `pm-work/findings/p3-blocks-1335.md`(DEDZII の記録)、`pm-work/findings/real-user-exits-2026-11-24.md`(99 行。停止の理由を記録に入れる案)。
-- `lift/harness/fruity.c` の `report()`(`== stop:`・`runtime message`・`abort kind`・R[0..15]・戻り番地の出力)、`lift/harness/wasm/trace_fruity.c` の `abort_kind()`。
+- `lift/harness/fruity.c` の `report()`(`== stop:`・`runtime message`・`abort kind`・R[0..15]・リターンアドレスの出力)、`lift/harness/wasm/trace_fruity.c` の `abort_kind()`。
 - `app/src/perf/exit-message.ts`(`engineStopFacts`・`engineExitMessage`)、`app/src/main.ts` の `exit()`。
 - `lift/runtime/fle_env.h` の `fle_stop`(文言は `fle: <api>: <why>`)。
 - `lift/harness/seeds/vfs-seed-idle1.tsv`・`pm-work/findings/demo-assets-inventory.tsv`(DEDZII の素材の行)。
@@ -42,9 +42,9 @@ project: signature-studio/3
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
 1. 再現する。`cd tools/e2e && npm ci && npx playwright install chromium` の後、bundle を作ってから、`node tools/e2e/run.mjs --scenarios smoke --only file-open-demo --displays 4k-dpr1` を実行し、出力の `engineStop` を見る。`--only` と `engineStop` は `tools/e2e/` に在る(無ければ足す)。
-2. 特定する。停止の理由が何か: `LockResource` の PE 無し・`CreateFileW` の空のパス・`indirect call to 0`・`ILSvg`・Delphi の例外(0xEEDFADE)・メモリ・その他。停止の直前の `fle:` の行・戻り番地・R[0..15] から、呼び出し元の FL の手続きまで辿る。
-   経路の違いも確かめる: ワーカーの `openProject`(VFS へ直接)と E2E の経路(ファイル管理の窓へのアップロード・選んで Open)の違い。ファイル名・パス・大きさ・素材の配信(起動の後の取得。`@lazy-file:`)・アップロードされたファイルの扱い。
-3. 直す。製品の既定の動作として直す(旗・環境変数・`#ifdef` を足さない)。直し方と、その理由を報告に書く。直せない時は、停止の理由と、そこまでの確かめた事実を `pm-work/findings/dedzii-<短い名前>.md` に書く。
+2. 特定する。停止の理由が何か: `LockResource` の PE 無し・`CreateFileW` の空のパス・`indirect call to 0`・`ILSvg`・Delphi の例外(0xEEDFADE)・メモリ・その他。停止の直前の `fle:` の行・リターンアドレス・R[0..15] から、呼び出し元の FL の手続きまで辿る。
+   経路の違いも確かめる: ワーカーの `openProject`(VFS へ直接)と E2E の経路(ファイル管理のウィンドウへのアップロード・選んで Open)の違い。ファイル名・パス・大きさ・素材の配信(起動の後の取得。`@lazy-file:`)・アップロードされたファイルの扱い。
+3. 直す。製品の既定の動作として直す(フラグ・環境変数・`#ifdef` を足さない)。直し方と、その理由を報告に書く。直せない時は、停止の理由と、そこまでの確かめた事実を `pm-work/findings/dedzii-<短い名前>.md` に書く。
 
 ## 受け入れ
 
@@ -53,7 +53,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ```
 
 判定の基準(次のどちらか):
-- 直した場合: 起動確認(`boot.json`)が engine-idle・`standIn` が false・`elapsedMs` が 12,500 以下。流れ A〜D の 4 行の判定(`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true)。`cargo test -p fe-lift` と `npm test --prefix app` が通る。E2E の `file-open-demo` の 3 行(4k-dpr1 と 4k-random の 2 表示)が、全て `ok` が真・`engineState` が engine-idle・`engineStops` が 0。
+- 直した場合: 起動確認(`boot.json`)が engine-idle・`standIn` が false・`elapsedMs` が 12,500 以下。流れ A〜D の 4 行の判定(`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true)。`cargo test -p fe-lift` と `npm test --prefix app` が通る。E2E の `file-open-demo` の 3 行(4k-dpr1 と 4k-random の 2 表示)が、全て `ok` が true・`engineState` が engine-idle・`engineStops` が 0。
 - 直せなかった場合: 上の検査は通り、E2E の `file-open-demo` の 3 行の全てに、`engineStop.report` が空でない停止の報告が在り、`pm-work/findings/` に `dedzii-` で始まる記録が在る。
 
 ## 報告の規則
@@ -66,7 +66,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・旗を足さない。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・フラグを足さない。
 - Python と OCR を使わない。
 - 禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。FL の製品名・インストール先の名前・変数名は、書いてよい。
 - 資料は、題名と年で書く。URL を書かない。

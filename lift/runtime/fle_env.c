@@ -403,7 +403,7 @@ void fle_imp_ExpandEnvironmentStringsW(void)
 const uint16_t *fle_appfile_cmdline_w(void) __attribute__((weak));
 const char *fle_appfile_cmdline_a(void) __attribute__((weak));
 
-/* ucrtbase / api-ms-win-crt-string!memset (Issue #1501,段 B: the Plugin Manager's own code calls it through the import). void *memset(void *dest rcx, int c rdx, size_t count r8):
+/* ucrtbase / api-ms-win-crt-string!memset (Issue #1501, Phase B: the Plugin Manager's own code calls it through the import). void *memset(void *dest rcx, int c rdx, size_t count r8):
  * fills count bytes at dest with the byte (c as unsigned char) and returns dest. The C standard gives it; no Windows page is needed. A count of 0 changes nothing. */
 /* weak: the plugin worker's vst_crt.c defines its own (it notes the call first) */
 __attribute__((weak))
@@ -424,7 +424,7 @@ void fle_imp_memset(void)
 void fle_imp_GetCommandLineW(void)
 {
     static uint16_t *cmd;
-    /* Issue #1499 (段 B): the thread of a program started by ShellExecute has the program's command line (fle_realmod.c) */
+    /* Issue #1499 (Phase B): the thread of a program started by ShellExecute has the program's command line (fle_realmod.c) */
     const uint16_t *own = FLE_REALMOD_PRESENT() ? fle_realmod_running_cmdline_w() : NULL;
     if (own != NULL) {
         R[0] = (uint64_t)(uintptr_t)own;
@@ -445,7 +445,7 @@ void fle_imp_GetCommandLineW(void)
 void fle_imp_GetCommandLineA(void)
 {
     static char *cmd;
-    /* Issue #1499 (段 B): the thread of a program started by ShellExecute has the program's command line (fle_realmod.c) */
+    /* Issue #1499 (Phase B): the thread of a program started by ShellExecute has the program's command line (fle_realmod.c) */
     const char *own = FLE_REALMOD_PRESENT() ? fle_realmod_running_cmdline_a() : NULL;
     if (own != NULL) {
         R[0] = (uint64_t)(uintptr_t)own;
@@ -570,6 +570,18 @@ void fle_imp_GetStartupInfoA(void)
 static char **envA_blocks;
 static size_t envA_blocks_n, envA_blocks_cap;
 
+static char env_w_to_cp1252(uint16_t c)
+{
+    static const uint16_t cp1252_hi[32] = {
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    };
+    unsigned k;
+    if (c < 0x80u || (c >= 0xA0u && c < 0x100u)) return (char)(uint8_t)c;
+    for (k = 0; k < 32u; k++) if (cp1252_hi[k] == c) return (char)(uint8_t)(0x80u + k);
+    return '?';
+}
+
 void fle_imp_GetEnvironmentStrings(void)
 {
     static const char api[] = "GetEnvironmentStrings";
@@ -587,15 +599,9 @@ void fle_imp_GetEnvironmentStrings(void)
     }
     for (i = 0; i < env_n; i++) {
         size_t vl = fle_w_len(env_v[i].value);
-        for (j = 0; j < env_v[i].nlen; j++) {
-            if (env_v[i].name[j] >= 0x80) fle_stop(api, "an environment variable name has a character at or above 0x80 (the ANSI conversion is not modelled)");
-            blk[at++] = (char)env_v[i].name[j];
-        }
+        for (j = 0; j < env_v[i].nlen; j++) blk[at++] = env_w_to_cp1252(env_v[i].name[j]);
         blk[at++] = '=';
-        for (j = 0; j < vl; j++) {
-            if (env_v[i].value[j] >= 0x80) fle_stop(api, "an environment variable value has a character at or above 0x80 (the ANSI conversion is not modelled)");
-            blk[at++] = (char)env_v[i].value[j];
-        }
+        for (j = 0; j < vl; j++) blk[at++] = env_w_to_cp1252(env_v[i].value[j]);
         blk[at++] = 0;
     }
     blk[at++] = 0;

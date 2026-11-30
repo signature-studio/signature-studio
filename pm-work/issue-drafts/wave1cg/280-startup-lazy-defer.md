@@ -20,7 +20,7 @@ lazy の取得(manifest の `lazy` の 375 件・約 681 MB)を、engine の開�
 - 所見 `pm-work/findings/startup-breakdown-head.md`(2.2 節・3.4 節・5 節の 3 番)。lazy の取得は `engine_start` で始まり、`lazy_done`(navigate からの印の中央値 9,971.1 ms)で終わる。engine の idle と重なって続く。`lazy_wait` の印は 9 起動とも 0 件。効果は未測定(idle の増加 +2,842 ms が上限の目安)。
 - 製品の現在の箇所(`app/src/main.ts` の `boot()`): `await client.init(...)` → `stamp('engine_start')` → `client.start()` → `startLazy(lazyRefs, lazyShared, store, recorder, keep)`。`startLazy` は、`downloadLazy`(`app/src/bundle/lazy.ts`)で、manifest の順に 1 つずつ取る(`fetchAsset`。OPFS に保存する)。
 - 最初の idle の印: `app/src/main.ts` の `idle(m)` の中で、`clock.firstIdleAt === null` の時に `stamp('idle')`。
-- lazy の読み手は engine の Worker。`app/src/engine/lazy-file.ts` では、読みがバイトの届く前に来ると、Worker のスレッドで待つ(印 `lazy_wait`。`worker.ts` の `onWait`)。
+- lazy の読み込み側は engine の Worker。`app/src/engine/lazy-file.ts` では、読みがバイトの届く前に来ると、Worker のスレッドで待つ(印 `lazy_wait`。`worker.ts` の `onWait`)。
 - **危険**: 取得を idle の後に回したとき、起動の間に engine が lazy を読むと、取得が始まらず、読みが待ち続ける。だから、遅らせる物は、起動の間に読まれない物に限るか、読みに来た時にその file の取得を先に始める形にする。
 - 所見の時点で `lazy_wait` が 0 件だったのは、読まれなかったためとは限らない(取得が先に届いた可能性がある)。
 
@@ -30,7 +30,7 @@ lazy の取得(manifest の `lazy` の 375 件・約 681 MB)を、engine の開�
 - `app/src/main.ts`(`boot()`・`startLazy`・`stamp`・`idle(m)`)。
 - `app/src/bundle/lazy.ts`(`downloadLazy`)、`app/src/bundle/loader.ts`(`fetchAsset`)、`app/src/engine/lazy-file.ts`(`LazyFileFeed`・読みの待ち)、`app/src/engine/worker.ts`(`LAZY_TIMEOUT_MS`・`lazy_wait`)。
 - `pm-work/findings/pr-1555-p2-app-split.md` の 3.2 節(app だけを変える変種の作り方。dist を差し替えて測り、元の dist に戻して確かめる)。
-- `tools/startup-breakdown/measure.mjs`(冒頭の注釈)、`tools/e2e/run.mjs`(`--only`・`--displays`)、`tools/plugin-run/run.mjs`。
+- `tools/startup-breakdown/measure.mjs`(冒頭のコメント)、`tools/e2e/run.mjs`(`--only`・`--displays`)、`tools/plugin-run/run.mjs`。
 
 ## やること
 
@@ -98,7 +98,7 @@ lazy の取得(manifest の `lazy` の 375 件・約 681 MB)を、engine の開�
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。新しい旗を作らない。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。新しいフラグを作らない。
 - Python と OCR を使わない。
 - 製品の既定の挙動を、測定のためだけに変えない。入れない判定なら、V1 を残さない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author` を使わない。commit に AI の行を付けない。`[skip ci]` を書かない。

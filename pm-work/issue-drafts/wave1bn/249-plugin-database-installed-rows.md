@@ -13,16 +13,16 @@ project: signature-studio/3
 
 ## 目的
 
-依頼者の指示(100 を超える内蔵のエフェクトと楽器を、Plugin database から選んで挿入できること)の入口。Plugin database の Installed の一覧に、内蔵プラグインの行が描かれ、行を選べるまでにする。plugins の E2E(302 本)は、挿入の段で全て止まっている。原因を、製品と測り方に分けて特定し、直す。
+依頼者の指示(100 を超える内蔵のエフェクトと楽器を、Plugin database から選んで挿入できること)の入口。Plugin database の Installed の一覧に、内蔵プラグインの行が描かれ、行を選べるまでにする。plugins の E2E(302 本)は、挿入ステップで全て止まっている。原因を、製品と測り方に分けて特定し、直す。
 
 ## 背景
 
 - #1484(閉じている)で、Installed の項目(`Presets\Plugin database\Installed\<名前>.nfo`)を VFS に置いた。エンジンのログでは、Installed の件数は 3 件(`enum-dir: 3`)。それでも一覧に行が描かれない。#1508 の探索では、Installed は選んでも展開されず(矢印・キーでも)、ピッカーの「More plugins…」の一覧も 0 件だった。
-- **確定(E2E の測り方)**: `tools/e2e/lib/plugins.mjs` の `databaseHas` は、プラグインの名前がエンジンのログの行に出ることを求める。ログに出るのは Installed の件数(`enum-dir`)だけで、名前は出ない。さらに、成功した読みはログに出ない。よって、e2e-full の挿入の段の「no entry」(146 本)は、製品の状態の証拠にならない。
-- **最有力の製品の候補(推定)**: FL の Plugin database の木は、`Data\Patches\Plugin database\` の分類データ(`Installed.nfo`・`Effects.nfo`・`Generators.nfo`)を読む。`pm-work/findings/missing-paths.md`(#1316。#1484 より前の 3 回の起動)では、FL が `Data\Patches\Plugin database\` の `Installed.nfo`・`Effects.nfo`・`Generators.nfo` を、3 回とも探して無かった。インストーラには在る(大きさ 67・71・61 B)が、seed の行が無いので抽出されず、bundle に入らない。`lift/harness/seeds/vfs-seed-idle1.tsv` にあるのは `Data\Patches\Plugin database.nfo` の 1 行だけ。抽出は seed の行で決まる(`app/scripts/extract-fl.mjs`)。
+- **確定(E2E の測り方)**: `tools/e2e/lib/plugins.mjs` の `databaseHas` は、プラグインの名前がエンジンのログの行に出ることを求める。ログに出るのは Installed の件数(`enum-dir`)だけで、名前は出ない。さらに、成功した読みはログに出ない。よって、e2e-full の挿入ステップの「no entry」(146 本)は、製品の状態の証拠にならない。
+- **最有力の製品の候補(推定)**: FL の Plugin database のツリーは、`Data\Patches\Plugin database\` の分類データ(`Installed.nfo`・`Effects.nfo`・`Generators.nfo`)を読む。`pm-work/findings/missing-paths.md`(#1316。#1484 より前の 3 回の起動)では、FL が `Data\Patches\Plugin database\` の `Installed.nfo`・`Effects.nfo`・`Generators.nfo` を、3 回とも探して無かった。インストーラには在る(大きさ 67・71・61 B)が、seed の行が無いので抽出されず、bundle に入らない。`lift/harness/seeds/vfs-seed-idle1.tsv` にあるのは `Data\Patches\Plugin database.nfo` の 1 行だけ。抽出は seed の行で決まる(`app/scripts/extract-fl.mjs`)。
 - **項目の形式(推定)**: 製品の Installed の項目は `Tip=<名前>` だけ(`lift/crates/fe-build/src/plugins.rs` の `plugin_db_rows`)。インストーラの実物の `Data\System\Plugin databases\Plugin database (alphabetical)\…` の `.nfo` は、名前の長さ + 11 B(136 件すべて)で、`.fst` と `.png` も持つ。製品は `.nfo` だけ。
-- 確認できないこと: 木が Installed の子を作るかどうか。FL が `.fst`・`.png` を要るかどうか。`.nfo` の中身の形式。`.Plugins.ini` の役割。一覧が WebView2 の面の下で隠れていないか。読む時機。現在の main で、分類データが今も無いかどうか(上の記録は #1484 より前)。
-- 位置のシナリオ(`plugins/position-*`)は、挿入をしないので、挿入の段(#1508)が main に入るまで ok にならない。この Issue の受け入れは、新しい smoke のシナリオ(一覧の行が描かれる)で行う。位置のシナリオの印の外しは、#1508 の後に行う。
+- 確認できないこと: ツリーが Installed の子を作るかどうか。FL が `.fst`・`.png` を要るかどうか。`.nfo` の中身の形式。`.Plugins.ini` の役割。一覧が WebView2 の面の下で隠れていないか。読む時機。現在の main で、分類データが今も無いかどうか(上の記録は #1484 より前)。
+- 位置のシナリオ(`plugins/position-*`)は、挿入をしないので、挿入ステップ(#1508)が main に入るまで ok にならない。この Issue の受け入れは、新しい smoke のシナリオ(一覧の行が描かれる)で行う。位置のシナリオの印の外しは、#1508 の後に行う。
 - 読みの根拠は `pm-work/findings/plugin-database-rows.md` にある(file:line と、実測・推定の区別)。
 
 ## 読む物
@@ -46,7 +46,7 @@ project: signature-studio/3
    c. 判定(実測で 1 つ選び、根拠の行を貼る):
       - (a) 分類データの欠落: b の分類データが missing で、Installed に展開の矢印が無い → 2 の (a) を行う。
       - (c) 測り方: 行が画面に在る(画像で見える)のに、判定が取れない → 2 の (c) を行う。
-      - (b) 被り: 行の領域に WebView2 の面が重なる(`webview2:` の行と窓の表で確かめる) → 報告に書き、直し方を決めて 2 で行う。
+      - (b) 被り: 行の領域に WebView2 の面が重なる(`webview2:` の行とウィンドウ一覧で確かめる) → 報告に書き、直し方を決めて 2 で行う。
       - (d) 時機: 少し待つと行が出る → 待つ条件を書いて 2 で行う。
       - いずれでもない: 「確認できない」と書き、2 の (c) だけを行う。
 2. **直す**:
@@ -68,7 +68,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 起動確認(`boot.json`): engine-idle・standIn が false・error が null・elapsedMs が 20,000 以下。
 - 流れ A〜D の 4 行が、error が null・engine-idle・standIn が false・trapped が false・hostErrors が 0・opened が true。B と D は welcomeClosed が true。
 - `npm test --prefix app` と `node --test tools/e2e/test/*.test.mjs` が通る。
-- `node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1,4k-dpr2` が終了コード 0。両方の表示の行で、`plugin-database-rows-drawn` が ok が真・expectFail が null・skipped でない・engineStops が 0。
+- `node tools/e2e/run.mjs --scenarios smoke --displays 4k-dpr1,4k-dpr2` が終了コード 0。両方の表示の行で、`plugin-database-rows-drawn` が ok が true・expectFail が null・skipped でない・engineStops が 0。
 - `bash guard/scan.sh` が 0 件。
 
 報告に書く:
@@ -104,7 +104,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 他のタスクとの関係
 
-- #1508(plugins の E2E の手順と、挿入の段。main に未マージ)は、`tools/e2e/lib/plugins.mjs` と `tools/e2e/scenarios/plugins/` を触る。衝突しうる。この Issue が変えるのは、`databaseHas`・smoke のシナリオ・seed の行・項目の形式だけ。
+- #1508(plugins の E2E の手順と、挿入ステップ。main に未マージ)は、`tools/e2e/lib/plugins.mjs` と `tools/e2e/scenarios/plugins/` を触る。衝突しうる。この Issue が変えるのは、`databaseHas`・smoke のシナリオ・seed の行・項目の形式だけ。
 - #1484(閉じている。Installed の項目を VFS に置いた)。
 - #1524(`tools/plugin-run` の場面の選び方)とは、ファイルが重ならない。
 - 位置のシナリオ(`plugins/position-*`)の印の外しは、#1508 の挿入が main に入った後に行う。この Issue では触らない。

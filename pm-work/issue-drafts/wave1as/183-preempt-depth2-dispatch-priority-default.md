@@ -22,10 +22,10 @@ P3(Song Mode で音が途切れない)。ゲストの音声のミキサーは、
   - `static int prio_on;`(既定は 0)。スレッドの優先度は、既定では順番に使われない。
   - `dispatch_message`(`fle_win.c`)は、WndProc と TIMERPROC を深度 2 で呼ぶ。深度 2 では許可は無い。
 - ブランチの版(`pm-work/findings/perf-windows-browser/patches/03-preempt-depth2-dispatch-priority-default.patch` と、`patches/01`・`02` のとおり):
-  - `fle_callback.c`: 許可の旗 `depth2_allowed` と、その設定・取得(`fle_callback_depth2_allow`・`fle_callback_depth2_allowed`)。
-  - `fle_thread.c`: `save_ctx`・`load_ctx` で、許可の旗をスレッドごとに保存・復元する。`fle_progress_slice` は、深度が 2 で許可の旗が立つ時だけ、深度 1 と同じに切り替えを行う。`prio_on` の既定は 1(`base_prio_of` と `prio_of` に分けた)。
+  - `fle_callback.c`: 許可のフラグ `depth2_allowed` と、その設定・取得(`fle_callback_depth2_allow`・`fle_callback_depth2_allowed`)。
+  - `fle_thread.c`: `save_ctx`・`load_ctx` で、許可のフラグをスレッドごとに保存・復元する。`fle_progress_slice` は、深度が 2 で許可のフラグが立つ時だけ、深度 1 と同じに切り替えを行う。`prio_on` の既定は 1(`base_prio_of` と `prio_of` に分けた)。
   - `fle_win.c`: `dispatch_message` で、深度 1 から呼ばれた時だけ、WndProc と TIMERPROC の呼び出しの間、許可を立てる(`SendMessage` や、深いネストの呼び出しには立てない)。終わったら、元の値に戻す。
-- ブランチの計測(単発・探索。実機ではなくネイティブの計測の報告の表): 深度 2 を全面的に許した版では、無入力で「新規書き込み／消費」が 0.4991 → 0.9990、8192 フレーム一致が 47.17% → 1.63%。**全面的な版は採用しない**(フックの連鎖・タイマーの枠の再利用による再入の懸念)。限定版は、ブランチでも未測定。
+- ブランチの計測(単発・探索。実機ではなくネイティブの計測の報告の表): 深度 2 を全面的に許した版では、無入力で「新規書き込み／消費」が 0.4991 → 0.9990、8192 フレーム一致が 47.17% → 1.63%。**全面的な版は採用しない**(フックの連鎖・タイマーのフレームの再利用による再入の懸念)。限定版は、ブランチでも未測定。
 - 関連する Issue(open): #{{141}}(テーマ切り替え)・#{{159}}(上部バーの値)・#{{173}}(null の呼び出し)・#1418(Windows の失敗の返り値)が、`fle_thread.c` や `fle_win.c` を触る。
 
 ## 読む物
@@ -39,11 +39,11 @@ P3(Song Mode で音が途切れない)。ゲストの音声のミキサーは、
 
 ## やること
 
-1. 許可の旗を、`fle_callback.c` に足す(`depth2_allowed`。公開の環境変数・`#ifdef` は作らない)。`fle_thread.c` の `save_ctx`・`load_ctx` で、スレッドごとに保存・復元する。
-2. `fle_progress_slice`: 深度が 1 を超える時、深度 2 で許可の旗が立っていれば、深度 1 と同じに切り替えを行う。それ以外は、今のとおり延期する。
+1. 許可のフラグを、`fle_callback.c` に足す(`depth2_allowed`。公開の環境変数・`#ifdef` は作らない)。`fle_thread.c` の `save_ctx`・`load_ctx` で、スレッドごとに保存・復元する。
+2. `fle_progress_slice`: 深度が 1 を超える時、深度 2 で許可のフラグが立っていれば、深度 1 と同じに切り替えを行う。それ以外は、今のとおり延期する。
 3. `dispatch_message`: 深度 1 から呼ばれた時だけ、WndProc と TIMERPROC の呼び出しの間、許可を立てる。終わったら、前の値に戻す。`SendMessage` の経路・深いネストでは、立てない。
 4. `prio_on` の既定を 1 にする。`fle_thread_set_priorities(0)` で戻せる内部の関数は残す。公開の環境変数は作らない。
-5. 試験: レジスタ・SIMD・フラグの保存と復元、許可の旗が別のスレッドへ持ち越されないこと、`SendMessage` の経路では立たないこと。`wall_fr20`・`wall_fr9t`・`callback` が通ること(必要なら試験を足す)。
+5. テスト: レジスタ・SIMD・フラグの保存と復元、許可のフラグが別のスレッドへ持ち越されないこと、`SendMessage` の経路では立たないこと。`wall_fr20`・`wall_fr9t`・`callback` が通ること(必要ならテストを足す)。
 
 ## 受け入れ
 
@@ -53,7 +53,7 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 
 判定の基準:
 - p3 の判定(`tools/ab/gates.mjs`): 変更後の全 run で `error` が null・`playing` が true・`last60sUnderruns` が 0・`inputRateOk` が true・`nonSilentDelta` が 0 より大きい・`pcmRepeat8192` が null か 0.01 未満。加えて、`underrunDelta` の変更後の中央値が基準の中央値以下(絶対の 0 は求めない。起動後の途切れは、別の規則で見る)。
-- ネイティブの試験(`wall_fr20`・`wall_fr9t`・`callback`)が全て通る。
+- ネイティブのテスト(`wall_fr20`・`wall_fr9t`・`callback`)が全て通る。
 - 起動の確認と流れ A〜D が全て合格(受け入れのとおり)。
 - `tools/ab/run.mjs` の `p3` と `p2` が、回帰なしで `pass` が true。
 - 効果の判定(残す条件): `p3` の `pcmRepeat8192` の基準の中央値が数値(null でない)で、変更後の中央値が基準の 0.5 倍以下。基準が null で比べられないなら、取り消す。届かないなら、この変更(深度 2 の許可と優先度の既定の両方)を取り消し、測定の表だけを `pm-work/findings/perf-windows-browser/183-result.md` に書いて commit する。取り消した後も、受け入れのコマンドは通る。

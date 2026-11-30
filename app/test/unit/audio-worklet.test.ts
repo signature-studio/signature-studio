@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { DATA_OFFSET, makeRingBuffer, readCounters, W, ringBytes, STATE_OPEN, STATE_PLAYING } from '../../src/audio/ring-layout.ts';
+import { DATA_OFFSET, makeRingBuffer, readCounters, readWorkletTelemetry, W, ringBytes, STATE_OPEN, STATE_PLAYING } from '../../src/audio/ring-layout.ts';
 import { UnderrunStats } from '../../src/audio/underrun.ts';
 
 // The real AudioWorkletProcessor source (src/audio/fle-out.worklet.js) is evaluated here with a minimal AudioWorkletGlobalScope, and process() is driven with a scripted ring. Nothing is re-implemented in the test:
@@ -152,7 +152,7 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect([c.urQuanta, c.urRuns, c.urMaxRun, c.urSteadyRuns, c.urSteadyMaxRun]).toEqual([5, 2, 3, 2, 3]);
   });
 
-  it('silent and non-silent quanta are told apart, and the level posted to the page covers the output since the last post', () => {
+  it('silent and non-silent quanta are told apart, and telemetry is written to SAB with zero port.postMessage allocations during playback', () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
     publish(t, 128, 0);
@@ -163,17 +163,13 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect(c.playing).toBe(2);
     expect(c.nonSilent).toBe(1);
     expect(stats(t).silentQuanta).toBe(1);
-    const posted = t.proc.port.posted;
-    expect(posted.length).toBeGreaterThanOrEqual(1);
-    const last = posted[posted.length - 1] as Record<string, number>;
-    expect(last.state).toBe(STATE_PLAYING);
-    // the first post happens at frame 0 (before any output of that quantum is counted in the next post): the level is in the later posts
-    t.scope.currentFrame += RATE / 20;
-    quantum(t);
-    const p2 = posted[posted.length - 1] as Record<string, number>;
-    expect(p2.peak).toBe(0.5);
-    expect(p2.n).toBeGreaterThanOrEqual(128);
-    expect(p2.sumSq).toBeCloseTo(2 * 0.25 * 128, 6);   // L = 0.5 and R = -0.5 over 128 frames
+    // Zero real-time port.postMessage object allocations during normal playback
+    expect(t.proc.port.posted.length).toBe(0);
+    const telem = readWorkletTelemetry(t.sab, false);
+    expect(telem.peak).toBe(0.5);
+    expect(telem.samplesN).toBe(256);
+    expect(telem.sumSq).toBeCloseTo(2 * 0.25 * 128, 6);   // L = 0.5 and R = -0.5 over 128 frames
+    expect(Atomics.load(t.h, W.RD_OWNER)).toBe(1);
   });
 
   it('FILL_MIN is negative when the engine is behind the output timeline', () => {
@@ -184,22 +180,19 @@ describe('the AudioWorklet counts what the output lacked (decision 0175)', () =>
     expect(readCounters(t.h).fillMax).toBe(0);
   });
 
-  it('every post carries the smallest fill (the engine\'s margin) since the previous post, and the next post starts again', () => {
+  it('SAB telemetry tracks the smallest fill in each polling window and resets cleanly on readWorkletTelemetry(sab, true)', () => {
     const t = makeProc();
     set(t, STATE_PLAYING);
     publish(t, 1000, 0.1);
-    quantum(t);                       // post at frame 0: fill 1000
+    quantum(t);                       // fill 1000
+    expect(readWorkletTelemetry(t.sab, true).fmin).toBe(1000);
     publish(t, 400, 0.1);
     quantum(t);                       // fill 1272
-    t.scope.currentFrame += RATE / 20;
-    quantum(t);                       // fill 1144, and the post of the window
-    const posted = t.proc.port.posted;
-    const p2 = posted[posted.length - 1] as Record<string, number>;
-    expect(p2.fmin).toBe(1144);
-    t.scope.currentFrame += RATE / 20;
-    quantum(t);
-    const p3 = posted[posted.length - 1] as Record<string, number>;
-    expect(p3.fmin).toBe(1016);
+    quantum(t);                       // fill 1144
+    expect(readWorkletTelemetry(t.sab, true).fmin).toBe(1144);
+    quantum(t);                       // fill 1016
+    expect(readWorkletTelemetry(t.sab, true).fmin).toBe(1016);
+    expect(t.proc.port.posted.length).toBe(0);
   });
 
   it('capture: on request the worklet copies N frames from the first non-zero sample on, once, and says whether every frame of them was there', () => {

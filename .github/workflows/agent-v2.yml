@@ -1,0 +1,357 @@
+# Harness V2 Autonomous Agent Workflow (PR-based, isolated credentials, Haiku-primary budget, zero direct push to main)
+# Strict GitHub Workflow Policy compliant:
+# - Issues / Issue Comment / PR events ONLY (zero workflow_run / workflow_dispatch / workflow_call / schedule).
+# - 100% 40-char SHA-pinned third-party actions + Composite Actions only.
+# - Haiku 5.5 carries 90%+ of coding tokens; Sonnet 5.5 strictly capped to retry-2 / explicit escalation.
+# - Untrusted `worker` job has ZERO GH_APP_PEM / botid credentials and `contents: read` only.
+# - Isolated `open-pr` job uses `oc-worker-for-signature-studio` (`pull_requests: write`) to push `agent/issue-<N>` only.
+name: agent-v2
+run-name: agent-v2 ${{ github.event_name }} #${{ github.event.issue.number || github.event.pull_request.number }}
+
+on:
+  issues:
+    types: [labeled, reopened, closed]
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [closed]
+
+env:
+  NODE_OPTIONS: "--max-old-space-size=12288"
+  AWS_REGION: auto
+  RUNS_ON_S3_BUCKET_CACHE: fl-web-cache
+  RUNS_ON_S3_FORCE_PATH_STYLE: "true"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-v2-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  select-and-route:
+    name: Select target, route model tier & check 2-failure breaker
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      claimed: ${{ steps.route.outputs.claimed }}
+      routes: ${{ steps.route.outputs.routes }}
+      halted: ${{ steps.route.outputs.halted }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - name: Select eligible issues, apply Haiku-primary routing & 2-failure breaker
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          HARNESS_MODEL_FAST: ${{ vars.HARNESS_MODEL_FAST || vars.OPENCODE_MODEL }}
+          HARNESS_MODEL_STANDARD: ${{ vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
+          HARNESS_MODEL_ESCALATED: ${{ vars.HARNESS_MODEL_ESCALATED || vars.OPENCODE_MODEL }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [[ "$PR_HEAD_REF" =~ ^agent/issue-([0-9]+)$ ]]; then
+              n="${BASH_REMATCH[1]}"
+              gh issue edit "$n" --repo "$GH_REPO" --remove-label running || true
+              if [ "$PR_MERGED" != "true" ]; then
+                gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:pr-closed --> Automated PR on \`$PR_HEAD_REF\` was closed without merge." || true
+              fi
+            fi
+            { echo "claimed=[]"; echo "routes={}"; echo "halted=[]"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sel=$(node tools/select-targets.mjs select)
+          targets=$(jq -c .targets <<<"$sel")
+          retry=$(jq -r .retry <<<"$sel")
+          eligible="[]"
+          routes="{}"
+          halted="[]"
+          for n in $(jq -r '.[]' <<<"$targets"); do
+            gh api "repos/$GH_REPO/issues/$n" > "$RUNNER_TEMP/issue-$n.json"
+            gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments-$n.json"
+            dec=$(node tools/harness-v2/model-router.mjs route "$RUNNER_TEMP/issue-$n.json" "$RUNNER_TEMP/comments-$n.json")
+            action=$(jq -r .action <<<"$dec")
+            if [ "$action" = "escalate-split" ]; then
+              gh issue edit "$n" --repo "$GH_REPO" --add-label needs-split --remove-label running || true
+              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:circuit-breaker --> Circuit breaker tripped (>=2 failed attempts). Added \`needs-split\`: decompose task or review root cause before retrying."
+              halted=$(jq -c --argjson n "$n" '. + [$n]' <<<"$halted")
+            else
+              eligible=$(jq -c --argjson n "$n" '. + [$n]' <<<"$eligible")
+              routes=$(jq -c --arg k "$n" --argjson v "$dec" '.[$k] = $v' <<<"$routes")
+            fi
+          done
+          claimed="[]"
+          if [ "$eligible" != "[]" ]; then
+            out=$(node tools/select-targets.mjs claim "$eligible" "$retry")
+            claimed=$(jq -c .claimed <<<"$out")
+          fi
+          echo "claimed=$claimed" >> "$GITHUB_OUTPUT"
+          echo "routes=$routes" >> "$GITHUB_OUTPUT"
+          echo "halted=$halted" >> "$GITHUB_OUTPUT"
+
+  worker:
+    name: Worker #${{ matrix.issue }} (Isolated, Zero Push Credentials)
+    needs: select-and-route
+    if: success() && needs.select-and-route.outputs.claimed != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      issues: read
+    strategy:
+      fail-fast: false
+      matrix:
+        issue: ${{ fromJSON(needs.select-and-route.outputs.claimed || '[]') }}
+    env:
+      ISSUE: ${{ matrix.issue }}
+      ROUTE_JSON: ${{ needs.select-and-route.outputs.routes }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: $/.github/actions/setup-r2
+        with:
+          cache-dependency-path: app/package-lock.json
+      - name: Prepare PR branch & structured .handoff.md (on retry)
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
+          gh api --paginate "repos/$GH_REPO/issues/$ISSUE/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments.json"
+          jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/task.md"
+          jq -r '.title' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/out/title.txt"
+          route=$(jq -c --arg k "$ISSUE" '.[$k]' <<<"$ROUTE_JSON")
+          model=$(jq -r '.model' <<<"$route")
+          tier=$(jq -r '.tier' <<<"$route")
+          layer=$(jq -r '.layer' <<<"$route")
+          attempts=$(jq -r '.failedAttempts' <<<"$route")
+          budget=$(jq -r '.budgetNote // ""' <<<"$route")
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+          echo "layer=$layer" >> "$GITHUB_OUTPUT"
+          echo "attempt=$((attempts + 1))" >> "$GITHUB_OUTPUT"
+          echo "budget=$budget" >> "$GITHUB_OUTPUT"
+          git checkout -B "agent/issue-$ISSUE"
+          if [ "$attempts" -gt 0 ]; then
+            node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" > .handoff.md
+          fi
+          node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" || printf 'accept: true\n' > "$RUNNER_TEMP/task-accept.md"
+      - name: Install app dependencies (cached)
+        run: npm ci --prefix app
+      - name: Restore prebuilt engine bundle (for app/harness tasks)
+        if: steps.prep.outputs.layer != 'engine'
+        uses: runs-on/cache/restore@v5.0.7
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+        with:
+          path: lift/out-app/bundle
+          key: engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}
+          restore-keys: engine-bundle-
+      - name: Install pinned opencode CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cli.tgz" https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.3.0.tgz
+          test "sha512-$(openssl dgst -sha512 -binary "$RUNNER_TEMP/cli.tgz" | base64 -w0)" = 'sha512-8T3K8L6Nd4fSG5BSgofqhmIDQ1ZvzDZZ2J7bFVB9RK1d5Hjqh24IcxgbcwpgGKkdvItrayi4Rl+wrSmhl17FFg=='
+          tar -xzf "$RUNNER_TEMP/cli.tgz" -C "$RUNNER_TEMP"
+          install -D -m 755 "$RUNNER_TEMP/package/bin/opencode" "$HOME/.opencode/bin/opencode"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Configure opencode auth & routed model tier
+        env:
+          OPENCODE_AUTH_JSON: ${{ secrets.OPENCODE_AUTH_JSON }}
+          ROUTED_MODEL: ${{ steps.prep.outputs.model }}
+        run: |
+          printf '%s' "$OPENCODE_AUTH_JSON" | opencode auth import --standalone
+          mkdir -p .opencode
+          printf '{"model":"%s","agents":{"worker":{"model":"%s","permissions":[{"action":"question","resource":"*","effect":"deny"}]},"title":{"model":"%s"},"summary":{"model":"%s"}}}\n' "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" > .opencode/opencode.jsonc
+      - name: Run worker agent (fail fast on crash; zero secrets on disk)
+        run: |
+          { cat AGENTS.md; printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"; cat "$RUNNER_TEMP/task.md"; } > "$RUNNER_TEMP/prompt.md"
+          rc=0
+          opencode run --agent worker "$(cat "$RUNNER_TEMP/prompt.md")" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" < /dev/null || rc=$?
+          rm -rf .opencode .handoff.md
+          if [ "$rc" -ne 0 ] && git diff --quiet origin/main...HEAD; then
+            echo "worker: opencode crashed (exit $rc) with zero commits; failing fast"
+            exit 1
+          fi
+      - name: Fast pre-PR guard & diff-review (zero duplicate WASM rebuild)
+        run: |
+          set -o pipefail
+          JUDGE_SKIP_REBUILD=1 bash guard/judge.sh origin/main "$RUNNER_TEMP/task-accept.md" 2>&1 | tee "$RUNNER_TEMP/out/judge.txt"
+          node tools/harness-v2/diff-review.mjs --base origin/main --head HEAD --spec "$RUNNER_TEMP/task.md" --strict | tee "$RUNNER_TEMP/out/diff-review.md"
+      - name: Export clean PR patch artifact
+        run: |
+          git diff --binary origin/main...HEAD > "$RUNNER_TEMP/out/pr.patch"
+          test -s "$RUNNER_TEMP/out/pr.patch" || { echo "worker: empty diff"; exit 1; }
+          git rev-parse origin/main > "$RUNNER_TEMP/out/base-sha.txt"
+      - name: Redact report & upload PR patch artifact
+        if: always()
+        run: |
+          touch "$RUNNER_TEMP/out/report.md"
+          bash guard/scan.sh --redact "$RUNNER_TEMP/out/report.md" || true
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: agent-v2-${{ matrix.issue }}
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+          if-no-files-found: ignore
+
+  open-pr:
+    name: Open/Update PR #${{ matrix.issue }} (Isolated App Token, Branch Only)
+    needs: [select-and-route, worker]
+    if: success() && needs.select-and-route.outputs.claimed != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        issue: ${{ fromJSON(needs.select-and-route.outputs.claimed || '[]') }}
+    env:
+      ISSUE: ${{ matrix.issue }}
+      GH_REPO: ${{ github.repository }}
+      APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+      APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v7.0.0
+        with:
+          name: agent-v2-${{ matrix.issue }}
+          path: ${{ runner.temp }}/in
+      - name: Mint isolated App token (pull_requests:write), push agent/issue-N & open PR (NEVER main)
+        run: |
+          v=0.2.3; f=botid_${v}_linux_amd64.tar.gz; b=$RUNNER_TEMP/botid-bin
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
+          echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
+          mkdir -p "$b" ~/.config/botid && tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
+          umask 077
+          jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" \
+            '{default: "worker", identities: {worker: {clientId: $c, privateKey: $k, installationId: $i}}}' \
+            > ~/.config/botid/config.json
+          "$b/botid" issue 2>/dev/null
+          e=$("$b/botid" env --format json --cwd "$GITHUB_WORKSPACE")
+          export GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL)
+          export GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
+          base=$(cat "$RUNNER_TEMP/in/base-sha.txt")
+          title=$(sed -E 's/skip ci|ci skip|no ci|skip actions|actions skip|NO_CI//gI' "$RUNNER_TEMP/in/title.txt")
+          branch="agent/issue-$ISSUE"
+          git checkout -B "$branch" "$base"
+          git apply --3way --index "$RUNNER_TEMP/in/pr.patch"
+          git commit -m "$title (Closes #$ISSUE)"
+          git push --force-with-lease origin "HEAD:refs/heads/$branch"
+          existing=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')
+          body="Closes #$ISSUE"$'\n\n'"Automated PR created by Harness V2 (never direct push to main)."
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GH_REPO" --title "$title" --body "$body"
+          else
+            gh pr create --repo "$GH_REPO" --base main --head "$branch" --title "$title" --body "$body"
+          fi
+          rm -f ~/.config/botid/config.json "$GH_CONFIG_DIR/hosts.yml"
+
+  diff-review:
+    name: Independent Diff-Reviewer #${{ matrix.issue }} (Immutable main rules)
+    needs: [select-and-route, open-pr]
+    if: success() && needs.select-and-route.outputs.claimed != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        issue: ${{ fromJSON(needs.select-and-route.outputs.claimed || '[]') }}
+    env:
+      ISSUE: ${{ matrix.issue }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - name: Run immutable main diff-review.mjs & conditional Japanese doc-lint
+        run: |
+          branch="agent/issue-$ISSUE"
+          git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
+          gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.body // ""' > "$RUNNER_TEMP/spec.md"
+          rc=0
+          node tools/harness-v2/diff-review.mjs --base origin/main --head "origin/$branch" --spec "$RUNNER_TEMP/spec.md" --strict > "$RUNNER_TEMP/review.md" || rc=$?
+          md_targets=$(node tools/harness-v2/doc-lint.mjs --list --changed-against origin/main --head "origin/$branch" || true)
+          if [ -n "$md_targets" ]; then
+            tl_dir="$RUNNER_TEMP/textlint"
+            mkdir -p "$tl_dir"
+            pkgs=$(node tools/harness-v2/doc-lint.mjs --packages)
+            if npm --prefix "$tl_dir" install --no-save --no-audit --no-fund $pkgs >/dev/null 2>&1; then
+              tl_out=$(node tools/harness-v2/doc-lint.mjs --changed-against origin/main --head "origin/$branch" --bin "$tl_dir/node_modules/.bin/textlint" --advisory 2>&1 || true)
+              if [ -n "$tl_out" ]; then
+                {
+                  echo ""
+                  echo "### Advisory Japanese Doc Lint (textlint)"
+                  echo '```text'
+                  echo "$tl_out" | head -n 60
+                  echo '```'
+                } >> "$RUNNER_TEMP/review.md"
+              fi
+            fi
+          fi
+          pr=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr comment "$pr" --repo "$GH_REPO" --body-file "$RUNNER_TEMP/review.md" || true
+          fi
+          cat "$RUNNER_TEMP/review.md"
+          exit "$rc"
+
+  report:
+    name: Report outcome & update issue labels
+    needs: [select-and-route, worker, open-pr, diff-review]
+    if: always() && needs.select-and-route.result == 'success' && needs.select-and-route.outputs.claimed != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      CLAIMED: ${{ needs.select-and-route.outputs.claimed }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      WORKER_RES: ${{ needs.worker.result }}
+      PR_RES: ${{ needs.open-pr.result }}
+      REVIEW_RES: ${{ needs.diff-review.result }}
+    steps:
+      - name: Comment PR status or failure marker on claimed issues
+        run: |
+          for n in $(jq -r '.[]' <<<"$CLAIMED"); do
+            if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" = "success" ]; then
+              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:pr-opened --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Waiting on Tier-0/Tier-1 CI & Merge Queue. Run: $RUN_URL"
+            else
+              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:failed --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES). Run: $RUN_URL"
+              gh issue edit "$n" --repo "$GH_REPO" --add-label failed
+            fi
+            gh issue edit "$n" --repo "$GH_REPO" --remove-label running || true
+          done

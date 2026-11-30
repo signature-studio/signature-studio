@@ -5,7 +5,7 @@
 // the loop sleeps and asks once every DESK_WAKE_MS; the first change that the engine reports wakes the loop.
 import { sha256Hex } from '../bundle/sha256.ts';
 import { DeskPresenter, type DeskApi, type DeskSurface } from './desk.ts';
-import { GlDeskPresenter, webgl2Usable, type DeskShow, type GlSurface, type SceneApi } from './desk-gl.ts';
+import { GlDeskPresenter, webgl2Probe, type DeskShow, type GlSurface, type SceneApi } from './desk-gl.ts';
 import { DeskGate, PRESENTER_IMAGE, PRESENTER_SCENE } from './desk-link.ts';
 import { QuietClock } from './desk-sleep.ts';
 import { watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
@@ -19,10 +19,10 @@ const post = (m: FromWorker, transfer: Transferable[] = []): void => self.postMe
 const log = (level: 'info' | 'warn' | 'error', text: string): void => post({ t: 'log', level, text });
 const mark = (name: string, detail?: Record<string, unknown>): void => post({ t: 'mark', name, abs: nowAbs(), ...(detail ? { detail } : {}) });
 
-/** decision 0223 / desk2: the frame loop sleeps after this long without a change (desk-sleep.ts) */
-const DESK_SLEEP_AFTER_MS = 500;
-/** C-2: while the picture does not move, the engine is asked this often (about 8 times a second); a change the engine makes by itself shows within this time (an input is answered at once, not by this) */
-const DESK_WAKE_MS = 125;
+/** decision 0223 / desk2: keep the rAF loop alive across boot/idle pauses before sleeping */
+const DESK_SLEEP_AFTER_MS = 2000;
+/** C-2: while the picture does not move, wake at 30 Hz (zero compose cost when sceneDirty === 0) */
+const DESK_WAKE_MS = 33;
 
 let canvas: OffscreenCanvas | null = null;
 let port: MessagePort | null = null;
@@ -49,8 +49,8 @@ let lastReport = 0;
 const presentedAt: number[] = [];
 const displayedAt: number[] = [];
 let answers: number[] = [];
-let drewSinceFrame = false;
-let displayFrames: number | null = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function' ? 0 : null;
+const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
+let displayFrames: number | null = hasRaf ? 0 : null;
 
 function toEngine(m: RenderToEngine, transfer: Transferable[] = []): void { port?.postMessage(m, transfer); }
 
@@ -69,15 +69,35 @@ function nextFrame(): void {
   if (g.requestAnimationFrame) g.requestAnimationFrame(frame); else setTimeout(frame, 16);
 }
 
+/** Uploads & draws a received frame immediately, acks the shared gate so the engine never stalls on gate.busy across an rAF interval, and updates display telemetry. */
+function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
+  try {
+    if (f.buffer) memory = f.buffer;
+    ptr = f.ptr;
+    if (f.changed && presenter && memory) {
+      const shown = presenter.present();
+      if (shown > 0) {
+        const at = nowAbs();
+        presentedAt.push(at);
+        if (displayFrames !== null) displayFrames++;
+        displayedAt.push(at);
+        if (displayedAt.length > 256) displayedAt.shift();
+        if (!firstPixel) { firstPixel = true; mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height }); }
+        if (f.answers) answers.push(...f.answers);
+        if (quiet.changed(performance.now())) startLoop();
+      }
+    }
+  } catch (e) {
+    log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
+  } finally {
+    if (f.changed) gate?.ack(f.gen);
+  }
+  if (answers.length > 0 && presentedAt.length > 0) flushDesk(true, answers.splice(0));
+  else flushDesk(false);
+}
+
 function frame(): void {
   if (!loopOn) return;
-  if (drewSinceFrame) {
-    if (displayFrames !== null) displayFrames++;
-    displayedAt.push(nowAbs());
-    if (displayedAt.length > 256) displayedAt.shift();
-    drewSinceFrame = false;
-    flushDesk(false);
-  }
   gate?.request();
   if (!waiting) {
     waiting = true;
@@ -137,13 +157,14 @@ function onEngine(m: EngineToRender): void {
 /** decision 0240: the description is drawn with WebGL2 when the engine has one and the canvas gives a WebGL2 context; otherwise the one picture is shown with putImageData (the choice of the Worker, once) */
 function makeDeskPresenter(scene: boolean): DeskShow {
   const memFn = (): ArrayBufferLike | null => memory;
-  if (scene && webgl2Usable(() => new OffscreenCanvas(1, 1) as unknown as GlSurface)) {
+  const probe = scene ? webgl2Probe(() => new OffscreenCanvas(1, 1) as unknown as GlSurface) : { usable: false, software: false };
+  if (probe.usable) {
     try {
-      const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn);
+      const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn, undefined, { partialScissor: probe.software });
       const target = canvas as unknown as { addEventListener(type: string, listener: (ev: Event) => void): void };
       target.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); gl.setLost(true); });
       target.addEventListener('webglcontextrestored', () => { gl.setLost(false); wakeDesk(); });
-      log('info', 'display method D: the runtime describes the desktop (windows, positions, written rectangles) and the render Worker draws it with WebGL2, one texture per window');
+      log('info', `display method D: WebGL2 presenter (${probe.software ? 'software-GL partial scissor' : 'GPU zero-copy swapchain flip'})`);
       return gl;
     } catch (e) {
       log('info', `display method D: no WebGL2 for the desktop canvas (${String((e as Error)?.message ?? e)}); the runtime composes one picture and the render Worker shows it with putImageData`);
@@ -160,32 +181,19 @@ function startDesk(scene: boolean): void {
   startLoop();
 }
 
-/** one answer of the engine: a picture that changed is shown; the engine's state is read from its memory, which nothing changes while this Worker has not answered */
+/** one answer of the engine: present immediately on arrival so gate.ack releases the engine in <1 ms instead of holding gate.busy across an rAF interval */
 function onFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
   counters.ringReads = f.ringReads;
   counters.wakes = f.wakes;
   counters.engineComposeMs += f.composeMs;
   waiting = false;
-  try {
+  if (!f.changed) {
     if (f.buffer) memory = f.buffer;
     ptr = f.ptr;
-    if (f.changed && presenter && memory) {
-      const shown = presenter.present();
-      if (shown > 0) {
-        drewSinceFrame = true;
-        presentedAt.push(nowAbs());
-        if (!firstPixel) { firstPixel = true; mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height }); }
-        if (f.answers) answers.push(...f.answers);
-        if (quiet.changed(performance.now())) startLoop();
-      }
-    }
-  } catch (e) {
-    log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
-  } finally {
-    if (f.changed) gate?.ack(f.gen);
+    flushDesk(false);
+    return;
   }
-  if (answers.length > 0 && presentedAt.length > 0) flushDesk(true, answers.splice(0));
-  else flushDesk(false);
+  presentFrame(f);
 }
 
 /** the counters and the instants of the presents, at most every 100 ms (1 s when nothing was presented); `answers`: the inputs the present in this message answers */

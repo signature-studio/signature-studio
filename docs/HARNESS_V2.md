@@ -1,0 +1,116 @@
+# Project Crucible — Harness V2 Architecture, Governance & 7-Day Overhaul Plan
+
+**Project Crucible** (Harness V2) replaces V1's `$584` sticky PM session, direct-to-`main` blind pushes, 3× redundant full WASM rebuilds, policy-violating `workflow_run`/`schedule`/`workflow_dispatch` triggers, and 0%-pass 58-shard `e2e-full.yml` with a **strict GitHub Workflow Policy-compliant, PR-gated, Composite-Action, Haiku-primary autonomous pipeline** running on **GitHub-Hosted Team Runners (60 parallel)**.
+
+---
+
+## 1. Workflow Policy-Compliant CI/CD & Composite Actions (`.github/`)
+
+**Hard GitHub Workflow Policy Invariants (100% enforced by `guard/deploy-lint.sh` & `spec/workflow.test.sh`)**:
+- **Allowed trigger events ONLY**: Branch (`push`), PR (`pull_request`, `pull_request_review`), Issues (`issues`, `issue_comment`), and Projects.
+- **Strictly FORBIDDEN**: `workflow_run`, `workflow_dispatch`, `workflow_call`, `schedule`, and `pull_request_target` (all standalone `deploy.yml` and `quarantine-nightly.yml` monoliths deleted).
+- **Shared logic via Composite Actions ONLY** (zero reusable workflows):
+  - `$/.github/actions/setup-r2/action.yml` — Node 26 + `<20ms` R2 endpoint export (`tools/harness-v2/read-endpoint.mjs`, zero `cargo build`).
+  - `$/.github/actions/run-e2e/action.yml` — Restores cached engine bundle + demo projects + Playwright Chromium, runs E2E, enforces `judge.jq` (unless `report-only: "true"`), uploads `.jsonl`.
+  - `$/.github/actions/deploy-worker/action.yml` — Deploys Cloudflare Worker on `main` (`environment: production`); syncs R2 engine bundle ONLY when `sync-r2: "true"` (`engine-build.yml`), skipping 600 MB R2 upload on `app-ci.yml`.
+- **100% Immutable SHA Pinning**: All local Composite Actions use inherently-pinned `uses: $/.github/actions/<name>`, and all 7 third-party actions are locked to immutable 40-char commit SHAs + `owner_id`/`repo_id` via `.github/workflows/actions.lock` (`gh actions-lock --verify`: `valid: true`, `findings: []`).
+
+| Workflow | Allowed Trigger Events | Purpose | Target SLA (GitHub-Hosted Team Runners) |
+|---|---|---|---|
+| `app-ci.yml` | `push: [main]`, `pull_request: [main]` (`app/**`, `guard/**`, `tools/**`, `spec/**`, `.github/actions/**`) | Tier-0 fast build/unit/guards/diff-review (<3m) → 4-way Tier-1 E2E (`smoke` + `regression`, **reusing cached `engine-bundle-*` from R2 in ~10s, zero WASM rebuild**) → inline `deploy` job on `push` to `main` (`environment: production`, `sync-r2: "false"`, <1m) | **12–20 min** (vs 23h07m V1 `#1481`) |
+| `engine-build.yml` | `push: [main]`, `pull_request: [main]` (`lift/**`, `patches/**`, `ci/**`, `.github/actions/**`) | Content-addressed `rust-fe-build-*`, `host-*`, `extra-resources-*`, `obj-cache-*`, and `engine-bundle-*` R2 caches; boots (`<=15s`) + Welcome (`startStalls == 0`) → 4-way Tier-1 E2E (`smoke` + `regression`) → inline `deploy` job on `push` to `main` (`environment: production`, `sync-r2: "true"`) | **20–40 min** (warm `obj-cache` + Stage 2B 52× faster link) |
+| `agent-v2.yml` | `issues: [labeled, reopened, closed]`, `issue_comment: [created]`, `pull_request: [closed]` | Haiku-primary routing + hard 2-failure `needs-split` breaker → isolated `worker` (`contents: read`, zero push secrets) → isolated `open-pr` (`oc-worker-for-signature-studio` with `pull_requests: write`, pushes `agent/issue-<N>` ONLY) → immutable-`main` `diff-review` + conditional `doc-lint.mjs` → `report` | **15–30 min** UI PR / **<55 min** engine PR |
+| `quarantine.yml` | `pull_request: [labeled]` (`label == 'run-quarantine'`) | PR-event-driven 12-area off-critical-path burndown suite for quarantined `expectFail` scenarios (zero `schedule` / `workflow_dispatch`) | On-demand per PR label |
+
+---
+
+## 2. Security, Governance & Anti-Regression Controls
+
+1. **Zero Direct Pushes to `main` + Credential Isolation**:
+   - `agent-v2.yml` splits untrusted `worker` (`contents: read`, zero `GH_APP_*` / `botid` credentials on disk) from isolated `open-pr` (uses `oc-worker-for-signature-studio` with `pull_requests: write` to push ONLY `agent/issue-<N>` and open/update a PR).
+   - Production deploys run ONLY inside `app-ci.yml` and `engine-build.yml` on `push` to `main` under `environment: production` with job-level `concurrency: deploy-production` (never exposed to PRs or `worker`).
+   - Enable GitHub Branch Protection / Ruleset on `main` requiring `app-ci` / `engine-build` Tier-0 + Tier-1 + `diff-review` checks and GitHub Merge Queue (squash-merge) — eliminating V1's post-`git pull` untested pushes.
+2. **Haiku-Primary Routing & Hard 2-Failure Circuit Breaker (`tools/harness-v2/model-router.mjs`)**:
+   - **Haiku 5.5 (`worker-standard` / `OPENCODE_MODEL`) carries 90%+ of all implementation tokens** on attempt 1 across UI, app, harness, engine, and plugin tasks — kept accurate via small scoped issues, fast incremental builds, unfakeable Tier-1/diff-review gates, and `.handoff.md`.
+   - **Sonnet 5.5 (`worker-escalated`) is strictly capped** to retry attempt 2 (guided by `.handoff.md`) or explicit `escalate-sonnet` label (short focused turns, `<=45m`, NEVER default).
+   - Trips after **2 failed attempts** (`MAX_FAILED_ATTEMPTS = 2`), labeling `needs-split` instead of burning 21 retries / 70+ runner-hours (`#1386`, `#1395`).
+3. **Independent Automated Diff-Reviewer (`tools/harness-v2/diff-review.mjs`)**:
+   - Runs from immutable `main` checkout on every PR; blocks OPFS native-picker bypasses (`#1481`), adding `expectFail`/`expectStop` inside gating `smoke/`/`regression/`, deleting protected tests/guards/OPFS files (`--diff-filter=AMD`), hardcoded `120` FPS, and product PRs tampering with `guard/`/`.github/workflows/`, and flags coined Japanese jargon (`coined-jp-jargon`).
+4. **Hardened `guard/judge.sh`, `guard/flags.sh` & `guard/deploy-lint.sh`**:
+   - `--diff-filter=AMD`, blocks gating-test suppression tampering, `JUDGE_SKIP_REBUILD=1` eliminates duplicate WASM rebuilds, and `deploy-lint.sh` enforces strict Workflow Policy + SHA/`actions.lock` pinning across all workflows and Composite Actions.
+
+---
+
+## 3. Unfakeable E2E, Perceptual QA & Exploratory Crash-Crawl Gates (`tools/e2e/`, `tools/ab/`)
+
+- **All 21 regression gates (`scenarios/regression/r01..r21`) promoted into Tier-1 PR gating** (previously `r01..r18` were executed by ZERO workflows, and agents had zero automated way to perceive drag lag/inertia, edge glitches, slow LED fades, or UI crashes).
+- **Real Canvas Presents, NOT Main-Thread `rAF`**:
+  - `tools/e2e/lib/perf.mjs`, `run.mjs`, `lib/plan.mjs`, `judge.jq`, and `r07-topbar-numbers.mjs` sample `window.__app.canvasPresentedFrames` / `deskStats.presents` alongside `engineLateWriteLost` and `startStalls`.
+  - `judge.jq` fails on `achievedFps <= 0`, `presentFps <= 0`, `startStalls > 0`, or `engineLateWriteLost > 0`.
+  - `perf.mjs` removes Issue `#1509`'s self-comparing `sameRunBase` in favor of pinned `golden/perf/baseline.tsv` + hard `ABS_LIMIT` floors/ceilings (`startupEngineIdleMs <= 15000`, `minPresentFps >= 10`, `maxLateWriteLost == 0`).
+- **Perceptual QA & Exploratory Crash-Detection Layer (`tools/e2e/lib/perceptual.mjs`, `r19..r21`)**:
+  - **`r19-drag-responsiveness.mjs`**: Executes Playlist & Piano Roll bottom-right drags and enforces active-drag real canvas present FPS (`>= 12`), post-drop **tail-motion / "inertia" budget** (`<= 150ms`, catching uncoalesced `WM_MOUSEMOVE` backlogs), **top & left 16px edge integrity** (`shiftedRegionDiff <= 4%`), and newly exposed strip cleanliness (`blankShare < 5%`).
+  - **`r20-led-fade-cadence.mjs`**: Clicks Channel Rack Mute/Solo LED (mute + unmute), samples the LED pixel patch at ~40ms wall-clock cadence over 2s, and asserts wall-clock fade completion (`<= 900ms`, catching slow-motion timer/DWM/virtual-clock fade stalls).
+  - **`r21-welcome-ui-crash-crawl.mjs`**: Systematically crawls Welcome cards (including `Launch Loop Starter`), multi-plugin demos (`Asher Postman - Future House.flp`), all 10 Settings tabs, core windows (`F5`–`F9`), and menus (`FILE`/`ADD`/`TOOLS`/`HELP`), enforcing **0 engine aborts (`state === 'engine-idle'`, `exit === null`) and 0 browser console/page errors**.
+- **Scroll Ghosting & Interactive Smoke Gates**:
+  - `r13-settings-general-scroll.mjs` computes interior round-trip pixel diff `diff(top, up)` inside Settings content pane (`<= 2%`) + non-zero scroll delta (`>= 1%`), catching interior scroll ghosting/smearing immediately.
+  - New gating smoke scenarios (`ALLOWED_MARKS = []`): `opfs-file-open.mjs` (`#fx-input-files` opens AND `nativeFileChooserOpened === 0`), `welcome-close-stability.mjs`, `knob-left-drag.mjs`, and `playlist-drag.mjs`.
+- **Tightened A/B Gates (`tools/ab/gates.mjs`)**: P2 `>= 0.95×` FPS + `>= 10` FPS floor, `<= 1.10×` p95 latency; P3 `NOISE_BAND = 2` + `engineLateWriteLost === 0`.
+
+---
+
+## 4. Stateless Control Plane (`tools/harness-v2/reconcile.mjs`)
+
+Replaces `.tmp-watch.sh` (which blocked 3–5h inside single-run `gh run watch` and capped closed issues at `--limit 500`) and the `$584` sticky PM session:
+- Run via a stateless periodic check: `node tools/harness-v2/reconcile.mjs --apply`.
+- Inspects all open PRs, active runs, and labeled issues in one non-blocking `<3s` paginated pass: clears stale `running` labels, tags 2-failure `needs-split`, identifies merge-ready green PRs, and alerts on red `main`.
+
+---
+
+## 5. Haiku-Primary Budget, Anti-Micro-Question & Anti-Violation Governance
+
+Reference specs:
+- [`tools/harness-v2/agent-policy.md`](../tools/harness-v2/agent-policy.md) — **3-Tier Decision Authority Matrix** + **Normal Modern Japanese Terminology Rule** engineered to stop Claude micro-question fatigue, coined Japanese jargon, and repeat project wipes mechanically.
+- [`tools/harness-v2/opencode-v2.jsonc`](../tools/harness-v2/opencode-v2.jsonc) — **Haiku-Primary OpenCode V2 config**: `worker-standard` = **Haiku 5.5 `#high`** (90%+ of all implementation tokens), `worker-escalated` = capped **Sonnet 5.5 `#high`** (retry-2 / `escalate-sonnet` only), `intake`/`reviewer`/`watchdog` = tiny-token stateless **Sonnet 5.5 `#medium`** (read-only on code, short specs/diffs only), `question: deny` across all 5 agents.
+- [`tools/harness-v2/.textlintrc.json`](../tools/harness-v2/.textlintrc.json) + [`tools/harness-v2/doc-lint.mjs`](../tools/harness-v2/doc-lint.mjs) — Fast tuned Markdown doc linter (`textlint-rule-preset-ai-words-ja` + `textlint-crucible-dict.json`, `@textlint-ja/textlint-rule-preset-ai-writing`, and low-noise `textlint-rule-preset-jtf-style`) invoked only when `.md` files change (0ms cost on code-only PRs), complementing `diff-review.mjs`'s code-comment jargon check.
+
+### Key Principles
+1. **Haiku 5.5 Carries 90%+ of Tokens Safely**: Haiku failed in V1 not because Haiku cannot write small patches, but because V1 gave Haiku giant unsplit tasks, 60-minute feedback loops, blind direct-to-`main` pushes, and 21 unguided retries. With **small scoped issues**, **fast <2-min incremental builds**, **unfakeable Tier-1 + `diff-review.mjs` gates**, and **structured `.handoff.md`**, Haiku 5.5 handles 90%+ of coding tokens cleanly while Sonnet 5.5 stays strictly capped to tiny-token stateless specs/reviews and rare retry-2 escalations.
+2. **Default-First Execution (Zero Micro-Question Fatigue)**: Tier 1 of `agent-policy.md` mandates immediate autonomous defaults for all reversible engineering choices and denies the `question` tool at the OpenCode policy layer.
+3. **Hard Infrastructure Containment**: Safety lives in ephemeral GitHub-hosted VMs, Workflow Policy, `actions.lock` SHA pinning, Branch Protection + Merge Queue, `environment: production`, and immutable-`main` `diff-review.mjs` — never prompt-only promises.
+
+---
+
+## 6. Post-Overhaul Compute & Execution Topology (GitHub-Hosted Team Runners Primary)
+
+Our **Crucible** Stage 2B build overhaul slashed build weight dramatically (`link` **458.3s → 8.8s [52×]**, peak RSS **8.70 GiB → 748 MiB [11.9×]** on link, `gen-all` **96.8s → 13.4s [7.2×]**, `pack-assets.mjs` **515s → 7.01s**, `app` build **229ms**) — which makes **GitHub-Hosted Team Runners (60 parallel `ubuntu-latest` VMs already paid for by the owner)** fast, massively parallel, and 100% zero-blast-radius for a public repository!
+
+| Dimension | **Primary: GitHub-Hosted Team Runners (`ubuntu-latest`, 60 parallel)** *(Selected)* | Optional Future Consideration: Environment + Policy-Gated Self-Hosted GPU Runner |
+|---|---|---|
+| **Public Repo Security** | **Gold standard** — fresh ephemeral GitHub-managed VM per job; zero exposure of local host, `$HOME`, or LAN to untrusted PR code. | **Unsafe on public repo PRs** unless strictly gated behind a protected GitHub Environment + Workflow Policy (`push` to `main` / owner-approved only). |
+| **Parallelism & Queueing** | **60 concurrent jobs** — runs all 4 Tier-1 E2E shards + multiple PR `worker`s + 12 `quarantine` shards simultaneously with zero queue wait! | Single-host contention across concurrent jobs. |
+| **UI (`app/`) PR → Live** | **12–20 min** (reuses cached `engine-bundle-*`, skips R2 upload, 60-way parallel E2E). | 5–10 min (local warm cache). |
+| **Engine (`lift/`) PR → Live** | **20–40 min** (after Stage 2B 52× faster link + warm `obj-cache`, dropping to **<15 min** after Day 3–4 kills Emscripten & C-lift!). | 10–25 min. |
+| **GPU Rendering Verification** | Hosted Tier-1 runs Playwright Chromium (SwiftShader) for deterministic functional/invariant/regression gating (`r01..r18` + `smoke`). | Optional future `environment: gpu-bench` (owner-approved `main` only) for automated RTX 5080 240Hz real-GPU perf benchmarking (never untrusted PRs). |
+| **Workflow Policy Compliance** | **100% compliant** out-of-the-box (`actions.lock` + Branch/PR/Issues events only + `environment: production`). | Requires explicit runner-group & Environment policy rules. |
+
+**Architecture Decision**:
+- **GitHub-Hosted Team Runners (`ubuntu-latest`, 60 parallel)** are the **single primary execution target** for `app-ci.yml`, `engine-build.yml`, `agent-v2.yml`, and `quarantine.yml` (including inline `deploy` jobs under `environment: production`).
+- Because Day 3–4 eliminates Emscripten and 554 MB of generated C, even full engine builds will run in **<15 minutes on standard `ubuntu-latest`** — getting fast turnaround WITHOUT any public-repo self-hosted runner risk!
+- An Environment-protected, Workflow-Policy-constrained self-hosted GPU runner remains strictly an **optional future consideration** for post-merge real-GPU 240Hz benchmarking on `main` only (never for untrusted PRs).
+
+---
+
+## 7. Project Crucible — Concrete 7-Day Planned Downtime Overhaul Roadmap
+
+Owner-approved ~7-day pause of ongoing V1 autonomous development to execute the full **Crucible** structural cutover cleanly:
+
+| Day | Focus & Concrete Work | Exit Gate (Must Pass Before Next Day) |
+|---|---|---|
+| **Day 1** | **Crucible Freeze + Build Overhaul + Policy-Compliant Harness V2 Cutover**: Add `pm-hold` to active thrashing V1 issues (`#1386`/`#1395`/`#1546`/`#1552`), retire `.tmp-watch.sh` and `$584` sticky PM session on `aw`, enable GitHub Branch Protection + Merge Queue + `production` Environment on `main`, land Crucible Stage 2B Build Overhaul (52× link / 12× RAM / 73× pack-assets) + Workflow-Policy-compliant Harness V2 (Composite Actions, `actions.lock` SHA pinning, zero `workflow_run`/`workflow_dispatch`/`workflow_call`/`schedule`, Haiku-primary routing). | `gh actions-lock --verify` (`valid: true`), `spec/guard.test.sh` PASS, `spec/workflow.test.sh` PASS, `guard/scan.sh` (0 findings), `fe-build engine` link <15s & RSS <1 GiB. |
+| **Day 2** | **Land Crucible Stage 2A + 2B Runtime, Stability & `#1395` All-7-Languages Fixes**: Merge Stage 2A host overhaul + Stage 2B runtime/stability fixes (4.66s warm boot, 40–53ms `wasm_instantiated`, 240Hz focus auto-upgrade, 181 FPS / 8% FL CPU / 0 crashes >2 GiB Song Mode, 7/7 languages `#1395` + `ilsvg_x64` realmod, 0 scroll ghosting, 0 boot console errors, repo-wide Japanese normalization). | Live RTX 5080 verification: warm boot <5s, Song Mode >2 GiB 0 crashes / 0 underruns / 0 lateLost, 7/7 languages boot cleanly, 7 separate `xmod` plugins verified live, Tier-1 E2E (`smoke` + `r01..r18`) green on `ubuntu-latest`. |
+| **Day 3** | **Kill Emscripten → Bare `wasm-ld` + Dedicated Audio Web Worker Pthreads**: Strip Emscripten JS glue (`engine-glue.js` 2.4 MB → ~5 KB), `acorn-optimizer`, `EM_JS` trampolines, and `"emsc"` at `0x0` (restoring true NULL-page trap); switch to bare `clang --target=wasm32` / `wasm-ld` + dedicated audio Web Worker (`wasm32` shared memory + Atomics) fully decoupling Song Mode DSP from UI/GDI. | Clean bare `wasm-ld` build (<10s link), true `0x0` trap verified, Song Mode under 1000Hz mouse stress = **0 underruns / 0 `engineLateWriteLost`**. |
+| **Day 4** | **Kill C-Lift & Software Blend2D → 100% `fe-wasmgen` + Rust Interp + GPU 2D**: Complete remaining instructions in `fe-wasmgen` + compact Rust interpreter fallback for cold/dynamic/VST3 code (deleting 554 MB generated C & 165-unit C compile so `ubuntu-latest` engine builds drop <15m!); migrate hot 4K GDI/Blend2D blits to GPU-backed WebGL2/OffscreenCanvas 2D path. | Zero C-lift translation units in build, full cold engine build <15m on `ubuntu-latest` (<60s locally), 4K UI steady >120–240 FPS with <5% CPU blit overhead. |
+| **Day 5** | **Replace Toxic C Runtime Subsystems with Memory-Safe Rust (`wasm32`)**: Port highest-crash C subsystems (`fle_vfs`, `fle_reg`, `fle_win`/`fle_gdi` surface lifetimes & dynamic tables, `fle_seh`, `fle_audio_ring`) to Rust (`wasm32-unknown-unknown`), eliminating the 1,759 `abort()` landmines and `s->bits` UAF / fixed-table overflows permanently. | `cargo test` green, 0 `abort()` calls on benign Win32 paths, stress/fuzz session (Welcome, Playlist drag, knob turn, Settings all tabs, theme/lang switch) = **0 crashes**. |
+| **Day 6** | **GitHub-Hosted Team Runners + Haiku-Primary OpenCode V2 Cutover**: Switch GitHub Actions Workflow Policy from Evaluate → Enforce, install `opencode-v2.jsonc` (Haiku 5.5 90%+ primary) + `agent-policy.md` + stateless `reconcile.mjs` check; run 3–5 canary issues (1 UI, 1 bugfix, 1 plugin) end-to-end on `ubuntu-latest` through `agent-v2` → `open-pr` (`oc-worker-for-signature-studio`) → `diff-review` → Tier-1 → Merge Queue → inline `deploy`. | All canary PRs land in **<25m UI / <45m engine** on GitHub-hosted runners, **>=90% Haiku token share**, 0 Workflow Policy blocks, 0 micro-questions, 0 OPFS/test regressions. |
+| **Day 7** | **24h Supervised Crucible Soak Test & Production Resume**: Unpause autonomous backlog in controlled waves (leveraging 60 parallel GitHub Team runners) under `reconcile.mjs` + tiny-token stateless watchdog monitoring; verify Wave-2 plugin scalability (61-import `xmod_call`), zero broken `main` commits, and 2-failure circuit breaker behavior; publish final Crucible scorecard & resume steady-state autonomous dev. | 24h soak: **0 red `main` commits**, **0 >2-retry thrash loops**, **>=90% Haiku token share**, **>85% first-pass PR rate**, **P1 <5s / P2 ≥120–240 FPS / P3 0 underruns** sustained in live prod. |

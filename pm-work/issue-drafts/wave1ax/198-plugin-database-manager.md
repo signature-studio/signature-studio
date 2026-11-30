@@ -16,18 +16,18 @@ project: signature-studio/3
 依頼者の指摘(2026-11-25。原文): 「もしかしてプラグインを追加しているのですか? Plugin Database が空で、Plugin Manager も起動しません。」
 
 この Issue の目標は次の 3 つ。
-1. Plugin Manager(FL の窓)が開き、開いた後も engine が止まらないこと。
+1. Plugin Manager(FL のウィンドウ)が開き、開いた後も engine が止まらないこと。
 2. Plugin Database(Browser の「Plugin database」)に、今の VM で読み込める内蔵プラグイン(`lift/plugins/*/plugin.tsv` の全て)が、一覧に出ること。
 3. 内蔵プラグインを足す時は、`lift/plugins/<名前>/` を足すだけで、一覧に出ること(共有のファイルは変えない)。
 
 ## 背景
 
-- 依頼者の指摘(上)への答え: 今の VM は、内蔵プラグインを 1 プラグイン 1 wasm で少しずつ足している。第 2 波の束が起票済みで、今は途中の姿。そのため Plugin Database の項目が少ない。
-- ただし、Plugin Manager が起動しない(窓が出ない・engine が止まる)のは、別の欠陥として扱う。
+- 依頼者の指摘(上)への答え: 今の VM は、内蔵プラグインを 1 プラグイン 1 wasm で少しずつ足している。第 2 波のバッチが起票済みで、今は途中の姿。そのため Plugin Database の項目が少ない。
+- ただし、Plugin Manager が起動しない(ウィンドウが出ない・engine が止まる)のは、別の欠陥として扱う。
 - Plugin Database は、`Presets\Plugin database\Installed\` の `.nfo` を読む(`pm-work/findings/missing-paths.md`。`FindFirstFileW` の `…\Presets\Plugin database\Installed\*.*` が、場所が無いため 1 件も返らない)。FL は起動の時にプラグインの DLL を走査して `.nfo` を書く、と推定する(推定。確かめる)。
 - 現在の `lift/plugins/` には `fruity-balance` と `sytrus` の 2 つの `plugin.tsv` が在る。`lift/harness/seeds/vfs-seed-installed.tsv` に、`Plugin database` の行が 1 つある。
-- 道具: `tools/plugin-run`(1 本ずつ、起動 → 要求 → instantiate → 1 ブロックの処理まで走る道具)・`tools/crash-hunt/hunt.mjs`(FL の画面の経路)。
-- Plugin Manager を開く経路(FL の Options メニューの項目など)は、窓の表と、`tools/crash-hunt/hunt.mjs` の経路で確かめる。
+- ツール: `tools/plugin-run`(1 本ずつ、起動 → 要求 → instantiate → 1 ブロックの処理まで走るツール)・`tools/crash-hunt/hunt.mjs`(FL の画面の経路)。
+- Plugin Manager を開く経路(FL の Options メニューの項目など)は、ウィンドウ一覧と、`tools/crash-hunt/hunt.mjs` の経路で確かめる。
 
 ## 読む物
 
@@ -35,19 +35,19 @@ project: signature-studio/3
 - `inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`
 - `pm-work/findings/missing-paths.md`(`Plugin database` の要求)・`pm-work/findings/crash-hunt-2026-11-25.json`(`Plugin database` の missing-path の記録)
 - `tools/plugin-run/`・`tools/crash-hunt/hunt.mjs`
-- `lift/runtime/`(Plugin Manager の窓を作る呼び出し。`grep -rn 'Plugin' lift/runtime` で探す)
+- `lift/runtime/`(Plugin Manager ウィンドウを作る呼び出し。`grep -rn 'Plugin' lift/runtime` で探す)
 
 ## やること
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-1. 再現: E2E の道具で、(a) FL の Plugin Manager を開く項目(`tools/crash-hunt/hunt.mjs` の経路で探す)、(b) Browser の「Plugin database」の頁を開く。窓が出るか、engine が止まるか、Plugin database の項目数を表にする(起動の時刻・止まった時の `fle:` の最後の行)。
-2. 原因の特定: Plugin Manager の窓が出ない・止まる理由(止めている `fle_stop`・未実装の API・間接呼び出しの 0 など)を、trace と engine のログで特定する。
+1. 再現: E2E のツールで、(a) FL の Plugin Manager を開く項目(`tools/crash-hunt/hunt.mjs` の経路で探す)、(b) Browser の「Plugin database」のページを開く。ウィンドウが出るか、engine が止まるか、Plugin database の項目数を表にする(起動の時刻・止まった時の `fle:` の最後の行)。
+2. 原因の特定: Plugin Manager ウィンドウが出ない・止まる理由(止めている `fle_stop`・未実装の API・間接呼び出しの 0 など)を、trace と engine のログで特定する。
 3. 直す:
    - Plugin Manager が開き、止まらない。
    - Plugin Database に、`lift/plugins/*/plugin.tsv` の全てのプラグインが一覧に出る。FL が走査する場所(`Presets\Plugin database\Installed\` の `.nfo`・`Plugins\Fruity\…` の DLL)に、見える形で置く。`.nfo` が無いなら、FL が書く形(走査の結果)で、engine の起動の中で作る。
    - `lift/plugins/<名前>/plugin.tsv` を足すだけで、一覧に出る。一覧は、`lift/plugins/` の中身から作る(プラグインの名前を、製品のコードに書き並べない)。共有のファイルの変更は、この仕組みの 1 箇所だけ。
 4. E2E のシナリオ(`tools/e2e/scenarios/smoke/` に新規。`index.mjs` の並びに足す):
-   - `plugin-manager-opens`: Plugin Manager の窓が出て、engine が `engine-idle` のまま 10 秒。
+   - `plugin-manager-opens`: Plugin Manager ウィンドウが出て、engine が `engine-idle` のまま 10 秒。
    - `plugin-database-lists-builtins`: Plugin database の項目数が、`lift/plugins/*/plugin.tsv` のプラグインの数以上。数は、シナリオの中で、`lift/plugins/` を読んで数える(数を書き込まない)。
 5. 受け入れを通す。通らなければ、作業ツリーを commit して、報告を書いて終える。
 
@@ -69,7 +69,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 「達成」「直った」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
-- 報告に書く: 再現の表(Plugin Manager の窓・engine の状態・項目数)、原因(実測と推定を分ける)、直した箇所、`.nfo` を作る方式の理由、流れ A〜D の 4 行。
+- 報告に書く: 再現の表(Plugin Manager ウィンドウ・engine の状態・項目数)、原因(実測と推定を分ける)、直した箇所、`.nfo` を作る方式の理由、流れ A〜D の 4 行。
 
 ## 制約
 
@@ -89,5 +89,5 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 他のタスクとの関係
 
 - blocked_by: なし。
-- 第 2 波の内蔵プラグインの束は、`lift/plugins/<名前>/` を足すだけで、この Issue が作る一覧に出る。束の追加で、共有のファイルを変えない。
+- 第 2 波の内蔵プラグインのバッチは、`lift/plugins/<名前>/` を足すだけで、この Issue が作る一覧に出る。バッチの追加で、共有のファイルを変えない。
 - #{{194}}・#{{195}}・#{{196}}・#{{197}}(カーソル・ページの HTML・クリップボード・初回の描画)は、`tools/e2e/scenarios/smoke/index.mjs` を触る。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。

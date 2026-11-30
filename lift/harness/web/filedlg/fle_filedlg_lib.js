@@ -13,8 +13,8 @@ addToLibrary({
   fle_filedlg_host_pick__sig: 'ip',
   fle_filedlg_host_pick: (requestJsonPtr) => {
     const S = FleFileDlg;
-    const request = JSON.parse(UTF8ToString(requestJsonPtr));
-    const toC = (text) => { const n = lengthBytesUTF8(text) + 1; const p = _malloc(n); stringToUTF8(text, p, n); return p; };
+    const request = JSON.parse(UTF8ToString(requestJsonPtr >>> 0));
+    const toC = (text) => { const n = lengthBytesUTF8(text) + 1; const p = _malloc(n) >>> 0; if (!p) return 0; stringToUTF8(text, p, n); return p; };
     if (S.pending) return toC('CANCEL');   // one choice at a time: the earlier request is still with the person
     const id = ++S.count;
     const pending = { id, result: 0, answered: false };
@@ -28,34 +28,38 @@ addToLibrary({
         const lines = ['OK'];
         if (Number.isInteger(answer.typeIndex) && answer.typeIndex >= 1) lines.push(`TYPE\t${answer.typeIndex}`);   // decision 0216: the file type the person picked (1-based), for GetFileTypeIndex
         const blocks = [];
-        const fail = () => { for (const b of blocks) _free(b); done('CANCEL'); };   // the blocks of the files already read belong to nobody
-        let total = 0, read = 0;
-        for (const it of answer.items) total += it.file ? it.file.size : 0;
-        for (const it of answer.items) {
-          if (!it || (it.role !== 'R' && it.role !== 'E' && it.role !== 'S' && it.role !== 'D') || typeof it.path !== 'string' || /[\t\r\n\u0000]/.test(it.path)) { fail(); return; }
-          if (it.role === 'S' || it.role === 'D') { lines.push(`${it.role}\t0\t0\t${it.path}`); continue; }   // D (decision 0216): the folder a folder dialog returns
-          const file = it.file;
-          if (!file || file.size > S.maxBytes) { fail(); return; }
-          const size = file.size;
-          const ptr = size > 0 ? _malloc(size) : 0;
-          if (size > 0 && ptr === 0) { fail(); return; }
-          if (ptr) blocks.push(ptr);
-          const reader = file.stream().getReader();
-          let off = 0;
-          for (;;) {
-            const { done: eof, value } = await reader.read();
-            if (eof) break;
-            if (off + value.length > size) { fail(); return; }
-            HEAPU8.set(value, ptr + off);   // HEAPU8 is looked up again at every chunk: the engine's memory may have grown meanwhile
-            off += value.length;
-            read += value.length;
-            if (typeof Module['fleFileDlgProgress'] === 'function') Module['fleFileDlgProgress'](id, read, total);
+        const fail = () => { for (const b of blocks) _free(b); blocks.length = 0; done('CANCEL'); };   // the blocks of the files already read belong to nobody
+        try {
+          let total = 0, read = 0;
+          for (const it of answer.items) total += it.file ? it.file.size : 0;
+          for (const it of answer.items) {
+            if (!it || (it.role !== 'R' && it.role !== 'E' && it.role !== 'S' && it.role !== 'D') || typeof it.path !== 'string' || /[\t\r\n\u0000]/.test(it.path)) { fail(); return; }
+            if (it.role === 'S' || it.role === 'D') { lines.push(`${it.role}\t0\t0\t${it.path}`); continue; }   // D (decision 0216): the folder a folder dialog returns
+            const file = it.file;
+            if (!file || file.size > S.maxBytes) { fail(); return; }
+            const size = file.size;
+            const ptr = size > 0 ? (_malloc(size) >>> 0) : 0;
+            if (size > 0 && ptr === 0) { fail(); return; }
+            if (ptr) blocks.push(ptr);
+            const reader = file.stream().getReader();
+            let off = 0;
+            for (;;) {
+              const { done: eof, value } = await reader.read();
+              if (eof) break;
+              if (off + value.length > size) { fail(); return; }
+              HEAPU8.set(value, ptr + off);   // HEAPU8 is looked up again at every chunk: the engine's memory may have grown meanwhile
+              off += value.length;
+              read += value.length;
+              if (typeof Module['fleFileDlgProgress'] === 'function') Module['fleFileDlgProgress'](id, read, total);
+            }
+            if (off !== size) { fail(); return; }
+            lines.push(`${it.role}\t${ptr}\t${size}\t${it.path}`);
           }
-          if (off !== size) { fail(); return; }
-          lines.push(`${it.role}\t${ptr}\t${size}\t${it.path}`);
+          done(lines.join('\n'));
+        } catch {
+          fail();
         }
-        done(lines.join('\n'));
-      })().catch(() => done('CANCEL'));   // (a block read before the throw is lost: a failure of the stream itself, not expected)
+      })().catch(() => done('CANCEL'));
       return true;
     };
     if (typeof Module['fleFileDlg'] === 'function') Module['fleFileDlg'](id, request);   // the Worker posts {t: 'filedlg-request'} to the page

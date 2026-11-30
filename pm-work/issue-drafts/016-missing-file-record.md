@@ -35,7 +35,7 @@ project: signature-studio/3
 
 1. `lift/runtime/fle_vfs.c` を読み、ファイルの要求が失敗した箇所を全て洗い出す。洗い出した箇所の一覧を、報告に書く。
 2. 失敗した時に、その guest のパスを 1 行で engine のログに出す。ログの行は、既存の行と混ざらない形にする(例: 先頭に固定の語を付ける)。新しい環境変数・#ifdef を足さない。
-3. 測定の道具 `tools/missing-paths/measure.mjs` を作る。boot-bundle と同じ起動で、engine-idle の後、3 回起動し、各回の JSON の 1 行を出す: `{"state","standIn","error","elapsedMs","missing":[guest のパス]}`。`missing` は engine のログの記録から集める。
+3. 測定ツール `tools/missing-paths/measure.mjs` を作る。boot-bundle と同じ起動で、engine-idle の後、3 回起動し、各回の JSON の 1 行を出す: `{"state","standIn","error","elapsedMs","missing":[guest のパス]}`。`missing` は engine のログの記録から集める。
 4. 見つからなかったパスの一覧を、`pm-work/findings/missing-paths.md` に書いて commit する。パス、回数、どの起動で出たかを書く。0 件なら、0 件の事実と、確かめ方を書く。
 
 ## 受け入れ
@@ -44,7 +44,7 @@ project: signature-studio/3
 npm run build --prefix app && cargo build --release --locked --manifest-path lift/Cargo.toml && rm -rf lift/out-app/b2d-src lift/out-app/gen && lift/target/release/fe-build engine && lift/target/release/fe-build bundle && node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/boot.json" && node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(r.error==null&&r.state==="engine-idle"&&r.standIn===false?0:1)' "$RUNNER_TEMP/boot.json" && node tools/missing-paths/measure.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/missing.jsonl" && node -e 'const L=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map((l)=>JSON.parse(l));process.exit(L.length===3&&L.every((r)=>r.state==="engine-idle"&&r.standIn===false&&r.error===null&&Array.isArray(r.missing))?0:1)' "$RUNNER_TEMP/missing.jsonl" && test -s pm-work/findings/missing-paths.md
 ```
 
-判定の基準: 道具の 3 行の生の値が valid で、`missing` が配列であること。`pm-work/findings/missing-paths.md` が空でないファイルとして commit されていること。
+判定の基準: ツールの 3 行の生の値が valid で、`missing` が配列であること。`pm-work/findings/missing-paths.md` が空でないファイルとして commit されていること。
 
 ## 報告の規則
 

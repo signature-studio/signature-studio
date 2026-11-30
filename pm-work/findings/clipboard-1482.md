@@ -18,7 +18,7 @@ runner の値(この機械とは別枠。nproc 4。build 直後の loadavg 2.85 
 
 - 実の領域で押下の一部(20 のうち 1〜5)がページに届かなかった。原因は未確認。届いた押下は全て抑止された。
 - 対象は全て `div#desktop`・`div#desktop-box`・`div#toolbar`・`aside`(編集不可)。focus は `div#desktop` か `body`。
-- iframe の中(Browser の面)は、この E2E の領域に無いため試していない。抑止は iframe の window にも付けた(`ui/webview2-surface.ts`)が、動作は未確認。
+- iframe の中(Browser サーフェス)は、この E2E の領域に無いため試していない。抑止は iframe の window にも付けた(`ui/webview2-surface.ts`)が、動作は未確認。
 
 ## 2. 「貼り付け」だけのメニューの出現条件
 
@@ -28,7 +28,7 @@ runner の値(この機械とは別枠。nproc 4。build 直後の loadavg 2.85 
 
 ## 3. 直した箇所
 
-- `app/src/input/context-menu.ts`(新): `contextmenu` を、document の capture で `preventDefault()`(`app/src/main.ts`)。Browser の面の iframe は、そのウィンドウにも同じ抑止を付ける(`app/src/ui/webview2-surface.ts` の `install`。iframe のイベントは親に届かないため)。
+- `app/src/input/context-menu.ts`(新): `contextmenu` を、document の capture で `preventDefault()`(`app/src/main.ts`)。Browser サーフェスの iframe は、そのウィンドウにも同じ抑止を付ける(`app/src/ui/webview2-surface.ts` の `install`。iframe のイベントは親に届かないため)。
 - `app/src/input/pointer.ts`: 有効な時だけ抑止していた `onContext` を外した。
 - `app/src/engine/clipboard.ts`(書き直し): `paste` イベントの経路・`pending`・`navigator.clipboard.read()`(書式の読み)・`#clipboard-status`(通知)・`toast` を無くした。読みは `readText`、書きは `writeText` だけ。右クリックの問い合わせは読まない(#1406 の決定を保つ)。権限は、読み込み時に `permissions.query` で読み、`prompt` か `granted` なら `readText` を 1 回呼ぶ。拒否された時は、最初の押下・キーで同じ要求を 1 回だけやり直す。`granted` の時は、フォーカス時にも `readText` で既知の文字を更新する。拒否の理由は `state.refusal` に残すだけ(表示しない)。
 - `app/src/input/keymap.ts`: Ctrl+V の特別扱いを外した。Ctrl+V は他のキーと同じく、転送し、ブラウザの既定の動作を止める(paste イベントは起きない)。
@@ -50,6 +50,6 @@ paste 経路の確認(`grep` の結果): `addEventListener('paste')`・`onpaste`
 - 「貼り付け」だけのメニューの出現条件は、確かめていない(2 節)。直す前の基準の測定は、していない。
 - `clipboard-no-toast` の Ctrl+V・Ctrl+C では、FL の `GetClipboardData`・`SetClipboardData` は呼ばれなかった(reads 0・writes 0)。拒否された読みを FL の中で通したことにはならない。拒否された読みが無通知で空を返すことは、単体テスト(`state.refusal` だけ)で確かめた。
 - `clipboard.ts` の `refresh()` は、テストからしか呼ばれない(製品の経路には無い)。残すか消すかは監査の判断。
-- `tools/clipboard/measure.mjs` は旧版(`#clipboard-status`・paste のリスナー)を測る道具。この変更で測る対象が無くなった。受け入れには無い。残すか消すかは監査の判断。
+- `tools/clipboard/measure.mjs` は旧版(`#clipboard-status`・paste のリスナー)を測るツール。この変更で測る対象が無くなった。受け入れには無い。残すか消すかは監査の判断。
 - 実の領域で押下の一部がページに届かない原因は未確認(1 節)。
 - `app/` に触れる push は、main の `deploy.yml` を動かす(AGENTS.md の決まり)。

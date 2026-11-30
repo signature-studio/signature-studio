@@ -13,20 +13,20 @@ project: signature-studio/3
 
 ## 目的
 
-View メニューの項目 `View > #11 > #1`(道具の id `View/11/1`)を踏むと、engine が `fle: indirect call to 0 is not a known function entry` で止まる。null の関数を呼んだ時に、止まらなくするか、止まるなら、呼び出し元と理由が記録に残るようにする。理由を特定して直す。
+View メニューの項目 `View > #11 > #1`(ツールの id `View/11/1`)を踏むと、engine が `fle: indirect call to 0 is not a known function entry` で止まる。null の関数を呼んだ時に、止まらなくするか、止まるなら、呼び出し元と理由が記録に残るようにする。理由を特定して直す。
 
 この Issue の目標は次の 3 つ。
 1. `View/11/1` を DPR 1 で踏んで、止まらない(`ok`)こと。直せない時は、原因を特定し、停止の記録に呼び出し元と最も近い関数の名前を出すこと。
-2. `fle_dispatch_miss` の停止の記録に、呼び出し元の番地・レジスタ・最も近い名前つきの関数を入れること(他の停止の原因の特定にも使う)。
+2. `fle_dispatch_miss` の停止の記録に、呼び出し元のアドレス・レジスタ・最も近い名前つきの関数を入れること(他の停止の原因の特定にも使う)。
 3. null の関数の呼び出しを、Windows の挙動(アクセス違反の例外)に沿って扱うかを検討し、決めること。採るなら、ゲストの例外として扱う(ゲストの `try/except` が取れば続く)。
 
 ## 背景
 
-- 道具の実測(`pm-work/findings/crash-hunt-2026-11-25.json` の `View/11/1`・DPR 1)。停止の文言は `fle: indirect call to 0 is not a known function entry`(abortKind `fle_dispatch_miss`)。その直前の記録(`logTail`)に、`[err] missing-path: LoadLibraryW 126 "ILSvg_x64.dll"` がある(`ILSvg_x64.dll` の読み込みが失敗。126 は `ERROR_MOD_NOT_FOUND`)。開いていた窓は上部バーの部品(`TWPControl` の多数。`SpacePanel`・`PositionToolbar`・`TimePanel`・`PatternPanel`・`MonitorPanel`・`CPUPanel`・`MenuPanel`・`ViewPLBtn` など)。
+- ツールの実測(`pm-work/findings/crash-hunt-2026-11-25.json` の `View/11/1`・DPR 1)。停止の文言は `fle: indirect call to 0 is not a known function entry`(abortKind `fle_dispatch_miss`)。その直前の記録(`logTail`)に、`[err] missing-path: LoadLibraryW 126 "ILSvg_x64.dll"` がある(`ILSvg_x64.dll` の読み込みが失敗。126 は `ERROR_MOD_NOT_FOUND`)。開いていたウィンドウは上部バーの部品(`TWPControl` の多数。`SpacePanel`・`PositionToolbar`・`TimePanel`・`PatternPanel`・`MonitorPanel`・`CPUPanel`・`MenuPanel`・`ViewPLBtn` など)。
 - 同じ停止の別の記録: `#1395`(下書き 154。open)。英語以外の言語で起動すると、同じ組み合わせ(`LoadLibraryW 126 "ILSvg_x64.dll"` の後の `indirect call to 0`)で止まる。#1395 の記録では、この bundle が `ILSvg_x64.dll` を lift していないことが原因とされている。
-- 推定: この停止は #1395 と同じ原因で、読めなかった DLL の関数の表が NULL のまま呼ばれた。ただし、道具の記録には、呼び出し元の番地も、最も近い関数の名前も無いので、確かめられていない。
+- 推定: この停止は #1395 と同じ原因で、読めなかった DLL の関数の表が NULL のまま呼ばれた。ただし、ツールの記録には、呼び出し元のアドレスも、最も近い関数の名前も無いので、確かめられていない。
 - `lift/runtime/fle_dispatch.h` の 47 行付近の `fle_dispatch_miss`: 既知の関数の入口でない値を、推測せずに止める(`abort()`)。その前に、thunk の確認(`fle_win_try_thunk`)をする。
-- Windows では、null の関数を呼ぶとアクセス違反(`EXCEPTION_ACCESS_VIOLATION`)が起きる。ゲストが `try/except` を持つ時は、それが例外を取って続くことがある。この VM では、枠の探索(`lift/runtime/fle_seh.c`。`fle_seh_raise` の 527 行付近)が、ゲストの例外を扱える。
+- Windows では、null の関数を呼ぶとアクセス違反(`EXCEPTION_ACCESS_VIOLATION`)が起きる。ゲストが `try/except` を持つ時は、それが例外を取って続くことがある。この VM では、スタックフレーム探索(`lift/runtime/fle_seh.c`。`fle_seh_raise` の 527 行付近)が、ゲストの例外を扱える。
 - 関係: `#1395` が閉じると、この経路が止まらなくなる見込み。閉じた後に、まず `View/11/1` を踏み直して確かめる。
 
 ## 読む物
@@ -43,22 +43,22 @@ View メニューの項目 `View > #11 > #1`(道具の id `View/11/1`)を踏む�
 ## やること
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-1. main を取り込み、`#1395` が閉じているかを `git log` で確かめて報告に書く。その上で、道具で `View/11/1` を DPR 1 で踏む(`bash tools/crash-hunt/run.sh --only View/11/1 ...`)。停止するなら、停止の文言を報告に書く。
-2. 診断を足す(試験を先に書く)。`fle_dispatch_miss` の停止の文言を、次の形にする。
+1. main を取り込み、`#1395` が閉じているかを `git log` で確かめて報告に書く。その上で、ツールで `View/11/1` を DPR 1 で踏む(`bash tools/crash-hunt/run.sh --only View/11/1 ...`)。停止するなら、停止の文言を報告に書く。
+2. 診断を足す(テストを先に書く)。`fle_dispatch_miss` の停止の文言を、次の形にする。
    `fle: indirect call to <値> is not a known function entry (caller <戻り番地>, near <最も近い名前つきの関数>)`
-   - 戻り番地: 呼び出しの時に積まれた、呼び出し元の番地。取れない時は `caller ?`。
+   - リターンアドレス: 呼び出しの時に積まれた、呼び出し元のアドレス。取れない時は `caller ?`。
    - `R[0]`〜`R[15]` の値を、停止の時だけ、stderr の 1 行(`fle: regs ...`)に出す。
-   - 最も近い名前つきの関数: 戻り番地を、既存の名前の表で引く。表が無い時は `near ?`。
+   - 最も近い名前つきの関数: リターンアドレスを、既存の名前の表で引く。表が無い時は `near ?`。
    - 注: 別の Issue の作業が、同じ診断を入れていることがある。main を取り込んでから確かめ、衝突したら両方を残す(同じ行を二重に出さない)。
-   - `cargo test -p fe-decode -p fe-lift` に、停止の文言に `caller 0x` が入ることを確かめる試験を足す。
+   - `cargo test -p fe-decode -p fe-lift` に、停止の文言に `caller 0x` が入ることを確かめるテストを足す。
 3. 原因の特定。停止の記録と trace から、null の関数を呼んだ呼び出し元と、null になった理由を特定する。候補は次の 3 つ。
    - (i) `GetProcAddress`・`LoadLibrary` が、ゲストの期待する関数を NULL で返した(未実装の API を NULL にしている)。
    - (ii) 仮想関数の表の、読み込まれていないプラグイン・COM のインターフェース。
    - (iii) lift の誤り(間接呼び出しの解決の誤り)。`fe-decode` の `.data` のスロットの扱いの過去の直しと、同じ型かを確かめる(`git log` で探す)。
    - 実測と推定を分けて報告に書く。
-4. 直す(原因に応じて)。(i) なら、その API を実装するか、Windows の返り値で失敗させる。(ii) なら、読み込みを足す。(iii) なら、lift を直し、`cargo test -p fe-decode -p fe-lift` に試験を足す。`ILSvg_x64.dll` の扱いは `#1395` の範囲なので、同じ変更を二重に入れない。
-5. null の呼び出しの扱いを決める。Windows の挙動に沿い、`fle_dispatch_miss` を、止める代わりに `RaiseException(EXCEPTION_ACCESS_VIOLATION)` と同じ扱いにするかを検討する。採る時は、`fle_imp_RaiseException` と枠の探索(`fle_seh_raise`)を使い、ゲストの `try/except` が取れば続き、取られなければ今と同じく止まる形にする。試験を足す。採らない時は、その理由を報告に書く。
-6. 道具で再現し直す。`View/11/1` が `ok` になるか、止まる時は、停止の文言に `caller 0x` が入ることを確かめる。
+4. 直す(原因に応じて)。(i) なら、その API を実装するか、Windows の返り値で失敗させる。(ii) なら、読み込みを足す。(iii) なら、lift を直し、`cargo test -p fe-decode -p fe-lift` にテストを足す。`ILSvg_x64.dll` の扱いは `#1395` の範囲なので、同じ変更を二重に入れない。
+5. null の呼び出しの扱いを決める。Windows の挙動に沿い、`fle_dispatch_miss` を、止める代わりに `RaiseException(EXCEPTION_ACCESS_VIOLATION)` と同じ扱いにするかを検討する。採る時は、`fle_imp_RaiseException` とスタックフレーム探索(`fle_seh_raise`)を使い、ゲストの `try/except` が取れば続き、取られなければ今と同じく止まる形にする。テストを足す。採らない時は、その理由を報告に書く。
+6. ツールで再現し直す。`View/11/1` が `ok` になるか、止まる時は、停止の文言に `caller 0x` が入ることを確かめる。
 7. 受け入れを通す。通らなければ、作業ツリーを commit して、報告を書いて終える(1 回の試行で直せない時の、受け入れの通る形: 原因の特定(`pm-work/findings/` の記録)と、診断の追加まで)。
 
 ## 受け入れ
@@ -69,17 +69,17 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 判定の基準(全て満たす):
 - 起動確認(`boot.json`)が engine-idle・`standIn` が false・`elapsedMs` が 12,500 以下。
-- `cargo test -p fe-decode -p fe-lift` が全て通る(新しい試験を含む)。
+- `cargo test -p fe-decode -p fe-lift` が全て通る(新しいテストを含む)。
 - 流れ A〜D の 4 行の判定(`#1411` と同じ)。
 - `npm test --prefix app` が通る。
-- 道具の再現: `View/11/1` の probe が、`ok`、または、停止の文言に `caller 0x` が入る(原因が記録に残る)。
+- ツールの再現: `View/11/1` の probe が、`ok`、または、停止の文言に `caller 0x` が入る(原因が記録に残る)。
 
 ## 報告の規則
 
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 「達成」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
-- 報告に書く: `#1395` が閉じていたか、再現の停止の文言(出力の行)、呼び出し元の番地と近い関数の名前、null になった理由(i)(ii)(iii) のどれか、直した方式、null の呼び出しの扱いの決定と理由、流れ A〜D の 4 行、変えたパス(`lift/` を変えると main の deploy が動く)。
+- 報告に書く: `#1395` が閉じていたか、再現の停止の文言(出力の行)、呼び出し元のアドレスと近い関数の名前、null になった理由(i)(ii)(iii) のどれか、直した方式、null の呼び出しの扱いの決定と理由、流れ A〜D の 4 行、変えたパス(`lift/` を変えると main の deploy が動く)。
 
 ## 制約
 

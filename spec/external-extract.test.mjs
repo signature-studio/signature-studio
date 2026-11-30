@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// spec/external-extract.test.mjs : tools/external-inputs の取り出しの道具(crc32・lzma2・pluginName・inno・pe)を確かめる。
+// spec/external-extract.test.mjs : tools/external-inputs の取り出しのツール(crc32・lzma2・pluginName・inno・pe)を確かめる。
 // 実物(lift/out-app/external の Vital のインストーラ、lift/out-app/external-vst3 の取り出した DLL)が在るときは、それとも照らす。無いときは skip する。
 // 終了コード 0 = 全部通った。
 import crypto from 'node:crypto';

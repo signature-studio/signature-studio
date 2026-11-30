@@ -92,14 +92,20 @@ export class WheelAccumulator {
   private rest = 0;
   private lastAt = -Infinity;
   private readonly resetMs: number;
-  constructor(resetMs = 300) { this.resetMs = resetMs; }
+  constructor(resetMs = 1000) { this.resetMs = resetMs; }
   add(deltaY: number, deltaMode: number, at: number): number {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return 0;
     if (at - this.lastAt > this.resetMs) this.rest = 0;
     this.lastAt = at;
     const notches = deltaMode === 1 ? deltaY : deltaMode === 2 ? deltaY * 3 : deltaY / 100;
-    this.rest += -notches * 120;
-    const whole = Math.trunc(this.rest / 120) * 120 || 0;   // (|| 0: no negative zero)
+    const step = -notches * 120;
+    if (this.rest !== 0 && Math.sign(step) !== Math.sign(this.rest)) this.rest = 0;
+    this.rest += step;
+    const q = this.rest / 120;
+    const nearest = Math.round(q);
+    const whole = (Math.abs(q - nearest) < 1e-6 ? nearest : Math.trunc(q)) * 120 || 0;   // (|| 0: no negative zero)
     this.rest -= whole;
+    if (Math.abs(this.rest) < 1e-6) this.rest = 0;
     return whole;
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pm-work/tools/create-issues.mjs [--apply [--resume]] [--drafts DIR] [--milestones FILE] [--state FILE] [--existing FILE] : 下書き(pm-work/issue-drafts/[0-9]*.md)と pm-work/milestones.md から、GitHub に Issue・マイルストーン・ラベル・プロジェクトの設定・Issue field の値を作る。PM が依頼者の承認の後に実行する道具。
+// pm-work/tools/create-issues.mjs [--apply [--resume]] [--drafts DIR] [--milestones FILE] [--state FILE] [--existing FILE] : 下書き(pm-work/issue-drafts/[0-9]*.md)と pm-work/milestones.md から、GitHub に Issue・マイルストーン・ラベル・プロジェクトの設定・Issue field の値を作る。PM が依頼者の承認の後に実行するツール。
 // --existing FILE: 既に作った下書きの表(pm-work/created-issues.tsv の形。下書き番号・#Issue 番号・題名・Type)。増分の起票(第 2 波)で、今回の下書きの parent・blocked_by・本文の #{{NNN}} が、この表の番号に解決される。全部作り終えたら、この表に追記する(途中で止まったときは追記しない)。表に在る下書き番号と重複すると止まる。
 // 既定は dry-run: 検査だけをして、実行する呼び出しの一覧を出す(gh を呼ばない)。--apply で実行する。
 // 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → プロジェクトに追加して Size → Issue field の Priority を Issue ごとに設定 → 全ての Issue から pm-hold を外す(最後)。

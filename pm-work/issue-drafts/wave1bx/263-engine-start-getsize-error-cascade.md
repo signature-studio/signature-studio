@@ -19,7 +19,7 @@ project: signature-studio/3
 
 1. 保存先の失敗で engine の起動が止まらないこと(既定の動作。オプションにしない)。保存先が使えない時の既存の経路(「保存しない」の警告と、保存先を使わない起動)に合わせる。
 2. 失敗の原因を特定すること。仮説は「読み直しの直後に、前の page の worker が同じ file を開いたままで、取った handle が無効になる」(推定)。確かめられた原因を直す。例外を捕まえて黙らせるだけの変更にはしない。原因が仮説と違えば、報告に書く。
-3. 単体試験と E2E で、この失敗が起動を止めないこと、後続の本が連鎖しないことを確かめる。
+3. 単体テストと E2E で、この失敗が起動を止めないこと、後続の本が連鎖しないことを確かめる。
 
 ## 背景
 
@@ -44,16 +44,16 @@ project: signature-studio/3
 
 - `app/src/engine/regstore.ts`(`acquire`・`openRegState`・`REG_STATE_*`)。
 - `app/src/engine/worker.ts`(`openRegState` の呼び出し元。起動の例外が `error` の通知になる所)。
-- `app/test/unit/reg-journal.test.ts`(既存の単体試験の書き方)。
+- `app/test/unit/reg-journal.test.ts`(既存の単体テストの書き方)。
 - `tools/e2e/scenarios/resilience/reload-20.mjs` と `tools/e2e/lib/resilience.mjs`(再読込の繰り返し)。
 - `tools/e2e/lib/common.mjs`(`startProject`・`resetProject`)。
 
 ## やること
 
 1. 再現: `resilience/reload-20` を 1 本だけ、`--displays 4k-dpr1` で走らせる。`getSize` の文言が出るかを確かめる。出なければ、最新の run で文言が出た `settings/theme-ash` を走らせる。
-2. 原因の特定: `getSize` が失敗する条件を、ログと試験で示す。前の page の worker が同じ file を持っていたかどうかを、確かめた方法と共に書く。
+2. 原因の特定: `getSize` が失敗する条件を、ログとテストで示す。前の page の worker が同じ file を持っていたかどうかを、確かめた方法と共に書く。
 3. 直す: 起動が、保存先の `getSize` の失敗で止まらないようにする。保存先が使えない時の既存の経路(警告と `null`)に合わせる。捕まえる範囲は、`openRegState` の中の保存先の操作だけにする。
-4. 単体試験を足す(`app/test/unit/` に、`getSize` が例外を投げる `SyncAccess` を使う試験)。例外で終わらず、保存先を使わない状態を返すこと。既存の試験は全て通すこと。
+4. 単体テストを足す(`app/test/unit/` に、`getSize` が例外を投げる `SyncAccess` を使う試験)。例外で終わらず、保存先を使わない状態を返すこと。既存のテストは全て通すこと。
 5. 受け入れを通す。通らない時は、落ちた試験と、出力の 1 行を報告に書く。
 
 ## 受け入れ
@@ -63,8 +63,8 @@ npm run build --prefix app && npm test --prefix app && cargo build --release --l
 ```
 
 判定の基準:
-- 受け入れの式が終了コード 0 で終わる(単体試験が全て通り、起動確認が engine-idle、6 本の E2E が全て合格し、engine の停止と error が無い)。
-- 報告に: (a) 再現の結果(`getSize` の文言が出た本と回数。出なかった場合はその事実)、(b) 原因の特定と、確かめた方法、(c) 直した箇所(ファイルと行)、(d) 追加した単体試験の名前、(e) 6 本の E2E の出力の行。
+- 受け入れの式が終了コード 0 で終わる(単体テストが全て通り、起動確認が engine-idle、6 本の E2E が全て合格し、engine の停止と error が無い)。
+- 報告に: (a) 再現の結果(`getSize` の文言が出た本と回数。出なかった場合はその事実)、(b) 原因の特定と、確かめた方法、(c) 直した箇所(ファイルと行)、(d) 追加した単体テストの名前、(e) 6 本の E2E の出力の行。
 
 ## 報告の規則
 
@@ -92,5 +92,5 @@ npm run build --prefix app && npm test --prefix app && cargo build --release --l
 
 ## 他のタスクとの関係
 
-- 箱が閉じない群(#{{264}})・plugins の一覧の読み(#{{265}})とは、原因が違う。
+- ボックスが閉じない群(#{{264}})・plugins の一覧の読み(#{{265}})とは、原因が違う。
 - 製品の停止の型(VirtualQuery の画像の表・間接呼び出し・CompareStringW・PathCleanupSpec)とは別。

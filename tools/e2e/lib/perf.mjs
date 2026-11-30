@@ -15,8 +15,16 @@ export { sleep } from './flow.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const GOLDEN_DIR = path.resolve(here, '..', 'golden', 'perf');
 export const BASELINE = path.join(GOLDEN_DIR, 'baseline.tsv');
-// the coarse limits (the runner's own spread is not known to be smaller): a time or a busy share may be 1.5 x the baseline, a memory growth 1.3 x, a fall of the rAF rate 1/1.5
+// the coarse limits (the runner's own spread is not known to be smaller): a time or a busy share may be 1.5 x the baseline, a memory growth 1.3 x, a fall of the present rate 1/1.5
 export const LIMIT = { time: 1.5, fps: 1.5, busy: 1.5, memory: 1.3, latency: 1.5 };
+// Hard absolute floors/ceilings (Harness V2): prevents silent regression drift even if baseline drifts
+export const ABS_LIMIT = {
+  startupEngineIdleMs: 15000,
+  startupFirstIdleMs: 14000,
+  minPresentFps: 10,
+  maxLateWriteLost: 0,
+  maxStartStalls: 0,
+};
 export const STARTUP_RUNS = 3;
 export const COLUMNS = ['item', 'value', 'unit', 'nproc', 'loadavg_before', 'loadavg_after', 'scenario'];
 
@@ -143,6 +151,14 @@ export async function startupRuns(browser, origin, viewport, dpr, runs = STARTUP
 }
 
 const RAF = `(() => ({ n: window.__e2eRaf ? window.__e2eRaf.n : 0, t: performance.now() }))()`;
+const PRESENTS = `(() => {
+  const a = window.__app;
+  const s = a && a.deskStats;
+  const p = typeof a?.canvasPresentedFrames === 'number'
+    ? a.canvasPresentedFrames
+    : (s && typeof s.presents === 'number' ? s.presents : 0);
+  return { n: p, t: performance.now() };
+})()`;
 /** the page's rAF counter read every `every` ms while `active()` holds (the counter is installed by run.mjs for the shared page) */
 export async function rafWhile(page, active, every = 100) {
   const out = [];
@@ -151,6 +167,16 @@ export async function rafWhile(page, active, every = 100) {
     await sleep(every);
   }
   out.push(await page.evaluate(RAF));
+  return out;
+}
+/** real canvas presented frame counter (window.__app.canvasPresentedFrames / deskStats.presents) sampled every `every` ms */
+export async function presentWhile(page, active, every = 100) {
+  const out = [];
+  while (active()) {
+    out.push(await page.evaluate(PRESENTS));
+    await sleep(every);
+  }
+  out.push(await page.evaluate(PRESENTS));
   return out;
 }
 
@@ -308,51 +334,79 @@ export async function receivedHz(guest, before, ms) {
   return ms > 0 ? round(((await pointerCount(guest)) - before) / (ms / 1000), 1) : null;
 }
 
-/** the base of a ratio measured in the same run (Issue #1509): the reference is the same measure under the reference condition, taken in this run (no table is read) */
-export const sameRunBase = (item, value) => new Map([[item, { value }]]);
+/**
+ * Harness V2 pinned baseline lookup (replaces broken Issue #1509 self-comparison `sameRunBase`):
+ * Always prefers the pinned golden baseline (tools/e2e/golden/perf/baseline.tsv) so a build can never
+ * pass by comparing a regressed build against itself; only falls back to `value` when unrecorded.
+ */
+export function sameRunBase(item, value, baselineFile = BASELINE) {
+  const pinned = readTable(baselineFile);
+  if (pinned.has(item)) return new Map([[item, pinned.get(item)]]);
+  return new Map([[item, { value }]]);
+}
 const dprOf = (page) => page.evaluate(() => window.devicePixelRatio);
 
 /**
- * The start-up medians of the scenario's display (its page's viewport and device pixel ratio). Two sets of start-ups in this run: the first set is the reference
- * (the same operation on the same machine, the sets' medians), and the second set is judged against it as the items startup.engineIdle.ms and startup.firstIdle.ms
- * (the ratio at most the limit). No golden table is read (Issue #1509).
+ * The start-up medians of the scenario's display judged against the pinned golden baseline AND hard absolute
+ * ceilings (ABS_LIMIT.startupEngineIdleMs / startupFirstIdleMs). Eliminates self-comparison blind spots.
  */
-export async function measureStartup(ctx) {
+export async function measureStartup(ctx, baselineFile = BASELINE) {
   const viewport = ctx.page.viewportSize();
   const dpr = await dprOf(ctx.page);
   const browser = ctx.page.context().browser();
-  const ref = await startupRuns(browser, ctx.origin, viewport, dpr);
   const s = await startupRuns(browser, ctx.origin, viewport, dpr);
   const eng = median(s.engineIdle), first = median(s.firstIdle);
-  const j = new Judge(new Map([...sameRunBase('startup.engineIdle.ms', median(ref.engineIdle)), ...sameRunBase('startup.firstIdle.ms', median(ref.firstIdle))]));
-  const ok1 = s.error === null && ref.error === null && eng !== null && j.ratio('startup.engineIdle.ms', eng, { kind: 'upper', limit: LIMIT.time, unit: 'ms', samples: s.engineIdle });
-  const ok2 = s.error === null && ref.error === null && first !== null && j.ratio('startup.firstIdle.ms', first, { kind: 'upper', limit: LIMIT.time, unit: 'ms', samples: s.firstIdle });
-  j.notes.push(`reference: the same run's first ${ref.runs.length} starts: engine-idle ${ref.engineIdle.join(', ')} ms; first idle ${ref.firstIdle.join(', ')} ms`);
-  j.notes.push(`runs ${s.runs.length} at ${viewport.width}x${viewport.height} DPR ${dpr}: engine-idle ${s.engineIdle.join(', ')} ms; first idle ${s.firstIdle.join(', ')} ms${s.error ? `; error ${s.error}` : ''}${ref.error ? `; reference error ${ref.error}` : ''}`);
+  const pinned = readTable(baselineFile);
+  const baseMap = new Map([
+    ['startup.engineIdle.ms', pinned.get('startup.engineIdle.ms') ?? { value: ABS_LIMIT.startupEngineIdleMs }],
+    ['startup.firstIdle.ms', pinned.get('startup.firstIdle.ms') ?? { value: ABS_LIMIT.startupFirstIdleMs }],
+  ]);
+  const j = new Judge(baseMap);
+  const ok1 = s.error === null && eng !== null
+    && j.ratio('startup.engineIdle.ms', eng, { kind: 'upper', limit: LIMIT.time, unit: 'ms', samples: s.engineIdle })
+    && j.flag('startup.engineIdle.absCeiling', eng, eng <= ABS_LIMIT.startupEngineIdleMs, 'ms');
+  const ok2 = s.error === null && first !== null
+    && j.ratio('startup.firstIdle.ms', first, { kind: 'upper', limit: LIMIT.time, unit: 'ms', samples: s.firstIdle })
+    && j.flag('startup.firstIdle.absCeiling', first, first <= ABS_LIMIT.startupFirstIdleMs, 'ms');
+  j.notes.push(`pinned baseline: engine-idle ${baseMap.get('startup.engineIdle.ms').value} ms (ceiling ${ABS_LIMIT.startupEngineIdleMs} ms); first-idle ${baseMap.get('startup.firstIdle.ms').value} ms (ceiling ${ABS_LIMIT.startupFirstIdleMs} ms)`);
+  j.notes.push(`runs ${s.runs.length} at ${viewport.width}x${viewport.height} DPR ${dpr}: engine-idle ${s.engineIdle.join(', ')} ms; first idle ${s.firstIdle.join(', ')} ms${s.error ? `; error ${s.error}` : ''}`);
   return { ok: ok1 && ok2, results: j.results(), notes: j.notes, state: (await ctx.guest.state())?.state ?? null };
 }
 
 /**
- * The rAF's least one-second window (and the mean) while `during` runs (a mouse for `ms`, the menus, New); with no `during`, the page is only watched for `ms`.
- * Judged as the item against the base (kind lower: the fall is at most the limit).
+ * Measures REAL canvas presented frames/s (`window.__app.canvasPresentedFrames` / `deskStats.presents`)
+ * while `during` runs (NEVER trusting main-thread window.requestAnimationFrame alone), judged against
+ * pinned golden baseline AND absolute floor (ABS_LIMIT.minPresentFps).
  */
-export async function measureFps(ctx, item, ms, during) {
-  const quiet = await rafSpan(ctx.page, 8000, null);
-  const j = new Judge(sameRunBase(item, quiet.least));
-  const span = await rafSpan(ctx.page, ms, during);
-  const { least, mean, samples } = span;
-  const ok = least !== null && quiet.least !== null && j.ratio(item, least, { kind: 'lower', limit: LIMIT.fps, unit: 'rAF/s (least 1 s window)', samples: [least] });
-  j.notes.push(`reference: the same run with no input, 8 s: least ${quiet.least === null ? 'none' : round(quiet.least, 2)} rAF/s; mean ${round(mean, 2)} rAF/s over ${round((samples[samples.length - 1].t - samples[0].t) / 1000, 1)} s; ${samples.length} samples`);
+export async function measureFps(ctx, item, ms, during, baselineFile = BASELINE) {
+  const pinned = readTable(baselineFile);
+  const baseEntry = pinned.get(item) ?? { value: ABS_LIMIT.minPresentFps };
+  const j = new Judge(new Map([[item, baseEntry]]));
+  const span = await presentSpan(ctx.page, ms, during);
+  const { least, mean, samples, rafLeast, rafMean } = span;
+  const ratioOk = least !== null && j.ratio(item, least, { kind: 'lower', limit: LIMIT.fps, unit: 'presents/s (least 1 s window)', samples: [least] });
+  const floorOk = j.flag(`${item}.absFloor`, least ?? 0, least !== null && least >= ABS_LIMIT.minPresentFps, 'presents/s');
+  const ok = ratioOk && floorOk;
+  j.notes.push(`real canvas presents/s: least ${round(least, 2)}, mean ${round(mean, 2)} (floor >= ${ABS_LIMIT.minPresentFps}); page rAF/s (diagnostic only): least ${round(rafLeast, 2)}, mean ${round(rafMean, 2)}; ${samples.length} samples`);
   return { ok, results: j.results(), notes: j.notes, state: (await ctx.guest.state())?.state ?? null };
 }
 
-/** the rAF samples while `during` runs (or for `ms` with no input): the least one-second window, the mean and the samples */
-async function rafSpan(page, ms, during) {
+/** samples BOTH real canvas presents and page rAF while `during` runs */
+async function presentSpan(page, ms, during) {
   let done = false;
   const work = (during ? during() : sleep(ms)).finally(() => { done = true; });
-  const samples = await rafWhile(page, () => !done);
+  const [presentSamples, rafSamples] = await Promise.all([
+    presentWhile(page, () => !done),
+    rafWhile(page, () => !done),
+  ]);
   await work;
-  return { least: minWindowRate(samples), mean: meanRate(samples), samples };
+  return {
+    least: minWindowRate(presentSamples),
+    mean: meanRate(presentSamples),
+    samples: presentSamples,
+    rafLeast: minWindowRate(rafSamples),
+    rafMean: meanRate(rafSamples),
+  };
 }
 
 /**
@@ -405,7 +459,7 @@ export async function soundRun(ctx, { ms, hz = 0 }) {
   const pmHz = await receivedHz(guest, pm0, ms);
   await stopSound(guest, dpr);
   const delta = (k) => (typeof d1?.[k] === 'number' && typeof d0?.[k] === 'number' ? d1[k] - d0[k] : null);
-  return { s, playing: true, underrun: delta('underrunQuanta'), quanta: delta('quantaWhilePlaying'), nonSilent: delta('nonSilentQuanta'), mouseSent: mv?.sent ?? 0, mouseSeconds: mv ? round(mv.seconds, 2) : null, receivedHz: pmHz, status: d1?.status ?? null, error: d1?.error ?? null };
+  return { s, playing: true, underrun: delta('underrunQuanta'), lateWriteLost: delta('engineLateWriteLost') ?? 0, quanta: delta('quantaWhilePlaying'), nonSilent: delta('nonSilentQuanta'), mouseSent: mv?.sent ?? 0, mouseSeconds: mv ? round(mv.seconds, 2) : null, receivedHz: pmHz, status: d1?.status ?? null, error: d1?.error ?? null };
 }
 
 /** the table of the baseline as TSV lines: one row per measured item of the results (the value is the item's value; the load and the nproc are the scenario's) */

@@ -1,6 +1,6 @@
 ---
 draft: "264"
-title: "製品: メニューや F8 から開いた箱(TSpeechForm・TPlugListForm・TWAVRenderForm・TTapTempoForm・TPythonForm)が、Esc・OK・Cancel で閉じない(e2e-full の最新の run で 17 本)"
+title: "製品: メニューや F8 から開いたボックス(TSpeechForm・TPlugListForm・TWAVRenderForm・TTapTempoForm・TPythonForm)が、Esc・OK・Cancel で閉じない(e2e-full の最新の run で 17 本)"
 type: Task
 milestone: "M2 HiDPI と P2 の測定(P2)"
 parent: "133"
@@ -13,19 +13,19 @@ project: signature-studio/3
 
 ## 目的
 
-メニューの項目や F8 で開いた箱が、Esc・OK・Cancel のどれで答えても閉じない。同じ窓の型は、どの答えでも閉じない(3 種の答えを試して、全て落ちた窓がある)。e2e-full の最新の run では、この型で 17 本が落ちた。他の窓では Esc や OK で閉じる本が多い(例: 同じ領域の `menus/add-1-choose` は通る。`menus/add-5-5-cancel` も通る)ので、窓の型ごとの閉じ方の問題と見る(推定)。
+メニューの項目や F8 で開いたボックスが、Esc・OK・Cancel のどれで答えても閉じない。同じウィンドウの型は、どの答えでも閉じない(3 種類の答えを試して、全て落ちたウィンドウがある)。e2e-full の最新の run では、この型で 17 本が落ちた。他のウィンドウでは Esc や OK で閉じる本が多い(例: 同じ領域の `menus/add-1-choose` は通る。`menus/add-5-5-cancel` も通る)ので、ウィンドウの型ごとの閉じ方の問題と見る(推定)。
 
 この Issue の目標は次の 3 つ。
 
-1. 上の 5 種の箱が、答えの後に表の一覧から消え、engine が idle のままになること(製品の閉じ方を直す)。
-2. 道具の判定(答えの送り方・窓の表の読み)が正しいことを確かめる。道具が正しく、製品の閉じ方だけが誤りなら、製品を直す。道具が誤りなら、道具を直す。どちらかを報告に書く。
+1. 上の 5 種類のボックスが、答えの後に表の一覧から消え、engine が idle のままになること(製品の閉じ方を直す)。
+2. ツールの判定(答えの送り方・ウィンドウ一覧の読み)が正しいことを確かめる。ツールが正しく、製品の閉じ方だけが誤りなら、製品を直す。ツールが誤りなら、ツールを直す。どちらかを報告に書く。
 3. 直した後も、同じ領域の他の本が落ちないこと(回帰がないこと)。
 
 ## 背景
 
 ### 落ちた本(実測。e2e-full の最新の run の `tools/e2e` の出力。dpr1 の行)
 
-| 箱(窓のクラス) | 本 | 答え | 出力の文言(一部) |
+| ボックス(ウィンドウのクラス) | 本 | 答え | 出力の文言(一部) |
 |---|---|---|---|
 | TSpeechForm[Speech properties] | `menus/add-1-esc`・`menus/add-1-ok`・`menus/add-1-cancel` | Esc・OK・Cancel | `dialog TSpeechForm[Speech properties] is still there after esc` |
 | TPlugListForm[PlugList] | `menus/add-6-esc`・`menus/add-6-ok`・`menus/add-6-cancel`・`menus/view-6-cancel` | Esc・OK・Cancel | `dialog TPlugListForm[PlugList] is still there after cancel` |
@@ -34,27 +34,27 @@ project: signature-studio/3
 | TTapTempoForm[Tempo tapper] | `menus/view-8-ok` | OK | `dialog TTapTempoForm[Tempo tapper] is still there after ok` |
 | TPythonForm[Script output] | `menus/view-10-ok`(同時に engine が止まる。型は別の Issue の対象) | OK | `dialog TPythonForm[Script output] is still there after ok` |
 
-- 各本の判定は、答えの後に窓の表を読み直し、その箱が表に残っていないことを見る。残っていれば `ok` は偽。
-- 前回の e2e-full では、TSpeechForm の 3 本(`menus/add-1-*`)が、Issue #1527 の本文で「箱が閉じない 8 本」の一部として書かれていた(残りの 5 本は、TInAppShopForm と TMissingPluginsForm)。#1527 はその群を「別の Issue にする」と書いて閉じた。この Issue が、その別の Issue に当たる。
+- 各本の判定は、答えの後にウィンドウ一覧を読み直し、その領域が表に残っていないことを見る。残っていれば `ok` は偽。
+- 前回の e2e-full では、TSpeechForm の 3 本(`menus/add-1-*`)が、Issue #1527 の本文で「ボックスが閉じない 8 本」の一部として書かれていた(残りの 5 本は、TInAppShopForm と TMissingPluginsForm)。#1527 はその群を「別の Issue にする」と書いて閉じた。この Issue が、その別の Issue に当たる。
 
 ### 見立て(推定。確認できていない)
 
-- 製品: 窓の閉じ方(Esc・OK・Cancel の処理)が、この窓の型では効かない。どの答えでも閉じない窓が 3 種あるので、道具の座標の誤りとは考えにくい。
-- 道具: 答えを送る場所(窓の表の位置)か、窓が前面にあるか。確認できない: 答えが窓に届いたかどうか(届いた証拠は、この run の出力には無い)。
+- 製品: ウィンドウの閉じ方(Esc・OK・Cancel の処理)が、このウィンドウの型では効かない。どの答えでも閉じないウィンドウが 3 種類あるので、ツールの座標の誤りとは考えにくい。
+- ツール: 答えを送る場所(ウィンドウ一覧の位置)か、ウィンドウが前面にあるか。確認できない: 答えがウィンドウに届いたかどうか(届いた証拠は、この run の出力には無い)。
 
 ## 読む物
 
 - `tools/e2e/lib/menus.mjs`(`chooseItem`・`dialogAnswer`・`observe`・`closeNewWindows`)と `tools/e2e/scenarios/menus/add-1-esc.mjs`・`add-6-cancel.mjs`(答えの送り方)。
 - `tools/e2e/lib/guest.mjs`(`escape`・`windows`・`press`)。
-- `tools/e2e/scenarios/windows/plugin-esc.mjs`・`plugin-reopen.mjs`・`input/key-escape-closes-plugin-list.mjs`(F8 の箱)。
-- `app/src/` の窓の閉じ方(TSpeechForm・TPlugListForm・TWAVRenderForm・TTapTempoForm・TPythonForm の閉じる処理)。`lift/` の窓の処理(TPlugListForm の Esc の扱い)。
+- `tools/e2e/scenarios/windows/plugin-esc.mjs`・`plugin-reopen.mjs`・`input/key-escape-closes-plugin-list.mjs`(F8 のボックス)。
+- `app/src/` のウィンドウの閉じ方(TSpeechForm・TPlugListForm・TWAVRenderForm・TTapTempoForm・TPythonForm の閉じる処理)。`lift/` のウィンドウの処理(TPlugListForm の Esc の扱い)。
 
 ## やること
 
-1. 再現: 上の 14 本を、`--displays 4k-dpr1` で 1 回ずつ走らせる(`--only` に ID を並べる)。窓の表と答えの送信を、出力の `details` で確かめる。
-2. 道具の確認: 答えが窓に届いたかを、キーの送信の記録と、窓の前面の表で確かめる。同じ窓を、他の答えや他の入口(F8 と Add メニュー)から開いて確かめる。
-3. 切り分け: 道具の誤りなら道具を直す(本の座標・答えの順番など)。製品の誤りなら、閉じる処理を直す。どちらか分からなければ、窓の型ごとに、確かめた事実を報告に書く。
-4. 直した後、印(`expectFail`)が残っている本の扱いを報告する。通った本から印を外す。通らない本には、落ちた理由を書いた印の Issue を付ける。
+1. 再現: 上の 14 本を、`--displays 4k-dpr1` で 1 回ずつ走らせる(`--only` に ID を並べる)。ウィンドウ一覧と答えの送信を、出力の `details` で確かめる。
+2. ツールの確認: 答えがウィンドウに届いたかを、キーの送信の記録と、ウィンドウの前面の表で確かめる。同じウィンドウを、他の答えや他の入口(F8 と Add メニュー)から開いて確かめる。
+3. 切り分け: ツールの誤りならツールを直す(本の座標・答えの順番など)。製品の誤りなら、閉じる処理を直す。どちらか分からなければ、ウィンドウの型ごとに、確かめた事実を報告に書く。
+4. 直した後、印(`expectFail`)が残っている本の扱いを報告する。通った本からマークを外す。通らない本には、落ちた理由を書いた印の Issue を付ける。
 5. 受け入れを通す。
 
 ## 受け入れ
@@ -65,8 +65,8 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 判定の基準:
 - 受け入れの式が終了コード 0 で終わる(単体の `node --test` が通り、起動確認が engine-idle、14 本の E2E が全て合格する)。
-- 報告に: (a) 窓の型ごとの原因の切り分け(道具・製品・確認できない)と、確かめた方法、(b) 直した箇所(ファイルと行。道具と製品を分けて書く)、(c) 印の扱い(外した本・残した本と、その理由)、(d) 14 本の出力の行。
-- 製品に新しい環境変数・旗を足していないこと(`flags.sh` が通る)。
+- 報告に: (a) ウィンドウの型ごとの原因の切り分け(ツール・製品・確認できない)と、確かめた方法、(b) 直した箇所(ファイルと行。ツールと製品を分けて書く)、(c) 印の扱い(外した本・残した本と、その理由)、(d) 14 本の出力の行。
+- 製品に新しい環境変数・フラグを足していないこと(`flags.sh` が通る)。
 
 ## 報告の規則
 
@@ -77,9 +77,9 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 制約
 
-- 製品(`app/`・`lift/`)は、原因が製品にあるときだけ直す。`tools/e2e/` は、道具の誤りを直すときに直す。
+- 製品(`app/`・`lift/`)は、原因が製品にあるときだけ直す。`tools/e2e/` は、ツールの誤りを直すときに直す。
 - 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。オプトインを作らない。テストのための分岐を製品に入れない。
-- Python を使わない(調査と検証にだけ使う)。OCR を使わない。文字は、ゲストのメモリの文字列・窓の表・画素のハッシュで読む。
+- Python を使わない(調査と検証にだけ使う)。OCR を使わない。文字は、ゲストのメモリの文字列・ウィンドウ一覧・画素のハッシュで読む。
 - 禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。
 - sleep・nohup・末尾の `&`・先頭の `timeout` は使わない。待つ時は条件で待つ。
 - 一時ファイルは `.tmp-*` に置き、終わったら消す。

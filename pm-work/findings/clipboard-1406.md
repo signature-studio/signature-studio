@@ -36,12 +36,12 @@ runner の値(この機械とは別枠。nproc 4。loadavg は測定の終わり
   - タイミング: keydown と paste は同じ task で起きる。エンジンの問い合わせは Worker から main への要求(別の task)なので、paste より先には届かない。
 - 表示(トースト): 貼り付けの結果(メニュー)と Copy の結果としてだけ出る。問い合わせでは出ない。同時に 1 つ(`#clipboard-status`)。5 秒で消える。閉じるボタン(×)がある。出ている間の同じ・別の理由は、同じ要素の文字と消える時刻を更新する(重ねない)。
 - ページが作る独自の貼り付けメニューは作っていない(FL のメニューだけ)。
-- 位置(測定の道具 `tools/clipboard/measure.mjs`): DPR ごとに実測する(`calibrate`。1 回失敗したら 1 回やり直す)。
-  - Problems の箱の Ok: 窓の表の子窓 `Ok` は無かったので、式(幅の比)。閉じる操作の後に箱が消えることを、各件で確かめる。
+- 位置(測定ツール `tools/clipboard/measure.mjs`): DPR ごとに実測する(`calibrate`。1 回失敗したら 1 回やり直す)。
+  - Problems ダイアログの Ok: ウィンドウ一覧の子ウィンドウ `Ok` は無かったので、式(幅の比)。閉じる操作の後にボックスが消えることを、各件で確かめる。
   - ノブ: 1 目盛りの wheel の前後の画素の差分で、変わった矩形の中心を採る。4 DPR とも差分の中心が採られた(式の位置は使われなかった)。
   - メニューの「Paste value」の行: 権限 `denied`(灰色)と `prompt`(有効)の 2 回のメニューの画素の差分。差分の帯の中心を、メニューの左上からの dy で持つ。
-  - 名前の欄(F2): 式の候補(幅の比)を先に試し、F2 で名前の窓が開けば採る(窓の表で確かめる)。4 DPR とも式の候補で開いた。
-  - 箱の「FLEX (FL)」の行は、DPR 1 の copyCheck と copyFailure でだけ使う(式。DPR 1 の画素で求めた値)。
+  - 名前の欄(F2): 式の候補(幅の比)を先に試し、F2 で名前のウィンドウが開けば採る(ウィンドウ一覧で確かめる)。4 DPR とも式の候補で開いた。
+  - ボックスの「FLEX (FL)」の行は、DPR 1 の copyCheck と copyFailure でだけ使う(式。DPR 1 の画素で求めた値)。
 - 製品に新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数は足していない。テストのための分岐も入れていない。
 - `plugins/ott-host.ts` の stub に、新しい import `fle_clip_host_probe` を足した(プラグインの wasm が fle_clip を含むため)。
 
@@ -78,7 +78,7 @@ runner の値(この機械とは別枠。nproc 4。loadavg は測定の終わり
 - `denied` の `toastEpisodes` は 1 回(5000 ms で消えた)。`prompt` の 1 回目の表示は 4981 ms、2 回目以降の表示は無い。
 - 位置の校正(`calibrations`): DPR 1(scale 1)・1.92(scale 2)・2.53(scale 2.4993)・1.13(scale 1)。ノブは 4 件とも差分(wheel)で、(407,147)・(833,305)・(1034,365)・(407,147)。メニューの行の dy は 277・558・690・277。名前の欄は 4 件とも式の候補で F2 が開いた。Ok は式。
 
-## 4. `copyFailure`(`clipboard-write` を denied にして、Problems の箱の「FLEX (FL)」の Copy)
+## 4. `copyFailure`(`clipboard-write` を denied にして、Problems ダイアログの「FLEX (FL)」の Copy)
 
 - `toastShown` true・`toastHiddenAfter5s` true(4999 ms)・`toastHasClose` true・`toastCount` 1。
 - 表示の文: `The browser does not allow this page to write the clipboard (clipboard-write: denied). Copy did not reach the system clipboard. Allow it in the browser's site settings.`
@@ -102,8 +102,8 @@ runner の値(この機械とは別枠。nproc 4。loadavg は測定の終わり
 - キーボードでメニューを開いた直後の貼り付けは、右クリックの問い合わせと誤認しうる(右ボタンを離してから 1.5 秒以内、という手がかりによる)。誤認の結果は、その時だけ形式の問い合わせの答えが既知の状態になるだけで、害は小さい。
 - `granted` の右クリックでは、形式の一覧のための `read()` が 1 回走る(内容は読まず、確認も出ない)。
 - Copy が失敗した時の表示は残す(依頼者の指示は「貼り付けの結果としてだけ」だが、Copy の表示は同じ規則で消える)。広げすぎかどうかは、依頼者が判断する。
-- 位置は、拡大率の段の境界では外れうる。この試行の乱数の 3 点(1.92・2.53・1.13)は、ノブと行を差分で求めたので、段が変わっても測り直す。名前の欄と Ok は式なので、段の境界で外れうる(名前の欄は F2 で確かめ、外れた時は件が失敗する)。
-- ノブの位置(wheel の差分)は、DPR 2.53 で差分の箱が 62 × 47 px、DPR 1.13 で 16 × 19 px と大小があった(原因は確かめていない。新しく出た窓の矩形は除いてある)。中心は、その後のメニューの右クリックで確かめた(`knobMenuShown` true)。
+- 位置は、拡大率ステップの境界では外れうる。この試行の乱数の 3 点(1.92・2.53・1.13)は、ノブと行を差分で求めたので、段が変わっても測り直す。名前の欄と Ok は式なので、段の境界で外れうる(名前の欄は F2 で確かめ、外れた時は件が失敗する)。
+- ノブの位置(wheel の差分)は、DPR 2.53 で差分のボックスが 62 × 47 px、DPR 1.13 で 16 × 19 px と大小があった(原因は確かめていない。新しく出たウィンドウ矩形は除いてある)。中心は、その後のメニューの右クリックで確かめた(`knobMenuShown` true)。
 - 製品の変更は `app/` と `lift/`(C・JS の import の追加)。`main` の deploy(`app/`・`lift/`・`ci/`)を動かすので、報告に書く。
 
 ## 7. 3 回目の試行: 校正の失敗の原因と直し(この節が、1 の「位置」の方式を置き換える)
@@ -114,26 +114,26 @@ runner の値(この機械とは別枠)。nproc 4。loadavg は校正の終わ�
 
 ### 7.1 校正が落ちた原因(直す前の版で測った)
 
-- 落ちた DPR は 1.44 と 1.56(FL の段は 150%。scale 1.5007)と、1.50 の 1 回目(段は同じ 150%。scale 1.4993)。
-- ノブのホイールの試しの箱が 49×60 の大きな塊(guest 座標 (601..650, 204..264))になった。ノブ(Volume)の周りと、隣のパン(Pan)の周りの両方が変わっていた。その中心 (626,234) は右クリックが何も開かず、推定 (610〜611,216) の右クリックも、1.44 と 1.56 では何も開かなかった。
+- 落ちた DPR は 1.44 と 1.56(FL ステップは 150%。scale 1.5007)と、1.50 の 1 回目(段は同じ 150%。scale 1.4993)。
+- ノブのホイールのテスト領域が 49×60 の大きな塊(guest 座標 (601..650, 204..264))になった。ノブ(Volume)の周りと、隣のパン(Pan)の周りの両方が変わっていた。その中心 (626,234) は右クリックが何も開かず、推定 (610〜611,216) の右クリックも、1.44 と 1.56 では何も開かなかった。
 - 同じ DPR でも、試行によって結果が違った。1.5 の 1 回目は 49×60 で失敗し、2 回目は (613,219)・24×29 で成功した。
-- 原因: 変化の撮影(a)の時、マウスはまだノブの上に無く、ホイールの後の撮影(b)では、マウスがノブの上に在った。ノブは、マウスが乗ると見た目(ホバー)が変わり、その変化が、ノブの値の変化と一緒に差分に入った。b では、隣のパンの見た目も変わった。画素の写し(4 倍。`cal-1.56-2-wheel-a.png` と `cal-1.56-2-wheel-b.png`)で確かめた。
+- 原因: 変化の撮影(a)の時、マウスはまだノブの上に無く、ホイールの後の撮影(b)では、マウスがノブの上に在った。ノブは、マウスが乗ると見た目(ホバー)が変わり、その変化が、ノブの値の変化と一緒に差分に入った。b では、隣のパンの見た目も変わった。ピクセルのスクリーンショット(4 倍。`cal-1.56-2-wheel-a.png` と `cal-1.56-2-wheel-b.png`)で確かめた。
 - 右クリックの推定 (610,216) が 1.5 で開かなかった理由は確かめていない。直した後の試行では (611,216) が 1.44 で開いた。
 
 ### 7.2 直した方式(`tools/clipboard/measure.mjs` の校正。製品は変えていない)
 
-1. ノブの探し方: マウスをノブの推定の上に置き、そのまま a を撮る(`hover`)。ホイールの 1 目盛りは、マウスを動かさずに送る(`notch`)。b を撮り、1 目盛りを戻す。a と b の差分(窓が開いた分は除く)の中で、推定に最も近い連結な変化の部品(`nearestPart`)を採り、その中心をノブとする。部品の中心が推定から 8 px 以内の時だけ採る(`VOLUME_REACH`。Pan は推定から約 25 px 右)。
+1. ノブの探し方: マウスをノブの推定の上に置き、そのまま a を撮る(`hover`)。ホイールの 1 目盛りは、マウスを動かさずに送る(`notch`)。b を撮り、1 目盛りを戻す。a と b の差分(ウィンドウが開いた分は除く)の中で、推定に最も近い連結な変化の部品(`nearestPart`)を採り、その中心をノブとする。部品の中心が推定から 8 px 以内の時だけ採る(`VOLUME_REACH`。Pan は推定から約 25 px 右)。
 2. 候補の順: ホイールの中心 → 推定 → 推定の上下左右 4 px の 4 点(`NEAR_KNOB`)。最初に、右クリックでノブのメニュー(「Paste value」の行が、権限の違いで変わる)が開いたものを採る。
-3. 名前の欄(F2)と Ok は、直す前と同じ方式(名前は式の候補を先に試し、F2 で名前の窓が開けば採る)。メニューの行は、直す前と同じく、画素の差分の帯の中央(dy)。
-4. 試行は 2 回まで(`CALIB_TRIES`)。2 回とも失敗した DPR は、ok が偽のエントリになり、試行の記録(`trace`: 変化の部品・メニューの矩形・変化の画素の行)を持つ。
-5. 道具の走査: `--calibration` で 1.00 から 3.00 まで 0.04 刻みの 51 点(`SWEEP_DPRS`)。`--dprs a,b,...` で一部だけ走らせられる(診断用)。
+3. 名前の欄(F2)と Ok は、直す前と同じ方式(名前は式の候補を先に試し、F2 で名前のウィンドウが開けば採る)。メニューの行は、直す前と同じく、画素の差分の帯の中央(dy)。
+4. 試行は 2 回まで(`CALIB_TRIES`)。2 回とも失敗した DPR は、ok がモックのエントリになり、試行の記録(`trace`: 変化の部品・メニューの矩形・変化の画素の行)を持つ。
+5. ツールの走査: `--calibration` で 1.00 から 3.00 まで 0.04 刻みの 51 点(`SWEEP_DPRS`)。`--dprs a,b,...` で一部だけ走らせられる(診断用)。
 
 ### 7.3 校正の走査(51 点。直した後の版。`--calibration`)
 
 - 51 点すべて ok(1 回目の試行で通った)。ノブの採り方は、ホイール 29 点、推定 22 点。近傍 4 点は使われなかった。
 - 段ごとの範囲: scale 1.00(DPR 1.00〜1.12)・1.25(1.16〜1.36)・1.50(1.40〜1.60)・1.75(1.64〜1.84)・2.00(1.88〜2.24)・2.50(2.28〜2.72)・3.00(2.76〜3.00)。
 - 段の境界の DPR 1.36(scale 1.2504)と 1.40(scale 1.4993)は、どちらも ok。境界の 1.44・1.56 も ok(7.1 の直す前の失敗の点)。
-- 表(51 行。`ok` が偽の行は無い):
+- 表(51 行。`ok` がモックの行は無い):
 
 | DPR | 段(scale) | 採った候補 | ノブ(guest px) | メニューの行の dy | 名前(F2) | 結果 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -209,13 +209,13 @@ runner の値(この機械とは別枠)。nproc 4。loadavg は校正の終わ�
 | denied | 1.92 | true | 0 | denied | 0 | false | true | 0 | 1 | denied | 0 | null | true | 1 | true | true | engine-idle |
 | granted | 1.92 | true | 1 | granted | 0 | true | true | 0 | 1 | granted | 1 | true | false | 0 | true | true | engine-idle |
 
-- 右クリックの窓の呼び出し(DPR 1 の件。`window-API` の行を、件ごとに取った。右クリックの間に呼ばれた順):
+- 右クリックのウィンドウの呼び出し(DPR 1 の件。`window-API` の行を、件ごとに取った。右クリックの間に呼ばれた順):
   - `prompt`: `IsClipboardFormatAvailable fmt=1 -> 1` → `OpenClipboard` → `GetClipboardData fmt=13 -> … text="0"` → `CloseClipboard`、を 2 回。読み(`readText`・`read`)は 0 回。`GetClipboardData` は右クリックの間に呼ばれる。
   - `denied`: `IsClipboardFormatAvailable fmt=1 -> 0` が 2 回だけ。`GetClipboardData` は呼ばれず、FL は「Paste value」を無効に描く。
   - `granted`: `prompt` と同じ並び(text="0" を 2 回)。形式の一覧の `navigator.clipboard.read()` が 1 回(内容は読まず、確認も出ない)。
   - Ctrl+V(3 件とも): `IsClipboardFormatAvailable fmt=1 -> 1` → `OpenClipboard` → `GetClipboardData fmt=13 -> … text="<測定の数字>"` → `CloseClipboard`。読み 0 回。`paste` イベントが 1 回(target `desktop`・中身が一致)。
   - メニューの「Paste value」: `prompt` の 1 回目は `GetClipboardData -> 0`(headless では `readText` が失敗し、理由の表示が 1 回出る)。granted にした後の 2 回目は文字列が一致。`denied` は `GetClipboardData -> 0` と理由の表示。`granted` は 1 回目で一致。
-- `copyFailure`(DPR 1。`clipboard-write` を denied にして、Problems 箱の「FLEX (FL)」の Copy): `toastShown` true・`toastHiddenAfter5s` true(4999 ms)・`toastHasClose` true・`toastCount` 1。文: "The browser does not allow this page to write the clipboard (clipboard-write: denied). Copy did not reach the system clipboard. Allow it in the browser's site settings."
+- `copyFailure`(DPR 1。`clipboard-write` を denied にして、Problems ボックスの「FLEX (FL)」の Copy): `toastShown` true・`toastHiddenAfter5s` true(4999 ms)・`toastHasClose` true・`toastCount` 1。文: "The browser does not allow this page to write the clipboard (clipboard-write: denied). Copy did not reach the system clipboard. Allow it in the browser's site settings."
 
 ### 7.5 Copy・流れ A〜D・時間
 

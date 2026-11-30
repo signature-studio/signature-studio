@@ -1,0 +1,317 @@
+#!/usr/bin/env node
+// tools/harness-v2/diff-review.mjs --base REF --head REF [--spec FILE] [--json] [--strict]
+// Independent automated Diff-Reviewer Gate:
+// Stops unrequested destructive changes (e.g., #1481 replacing OPFS with native file picker),
+// test/gate tampering (adding expectFail/expectStop to gating suites or deleting tests),
+// fake FPS/metric hardcoding, and out-of-scope edits before any PR can merge to main.
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const PROTECTED_GATING_DIRS = [
+  'tools/e2e/scenarios/smoke/',
+  'tools/e2e/scenarios/regression/',
+  'guard/',
+];
+const PROTECTED_CORE_FILES = [
+  'spec/guard.test.sh',
+  'spec/workflow.test.sh',
+  'tools/e2e/judge.jq',
+  'app/src/files/explorer.ts',
+  'app/src/files/mount.ts',
+];
+
+const EXPECT_SUPPRESS_RE = /^\+[^+].*\b(expectFail|expectStop)\s*:(?!\s*null\b)/;
+const NATIVE_PICKER_RE = /^\+[^+].*\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/;
+const FAKE_FPS_RE = /^\+[^+].*(?:achievedFps|presentFps|frameRate|fps)\s*[:=]\s*120\b/i;
+const SELF_COMPARE_RE = /^\+[^+].*sameRunBase\s*\(/;
+
+const JARGON_SKIP_FILES = new Set([
+  'tools/harness-v2/agent-policy.md',
+  'tools/harness-v2/diff-review.mjs',
+  'spec/harness-v2.test.mjs',
+  'pm-work/ledger/instructions.tsv',
+]);
+
+const DOC_EXT_RE = /\.(md|txt)$/i;
+const HASH_COMMENT_EXT_RE = /\.(sh|bash|ya?ml|toml|env)$/i;
+const SLASH_COMMENT_EXT_RE = /\.(ts|tsx|js|mjs|cjs|rs|c|cc|cpp|h|hpp|jsonc|jq)$/i;
+
+export const COINED_JP_JARGON_RULES = [
+  { term: '枝', replacement: 'ブランチ', re: /(?:(?<![\p{Script=Han}])|[主親元])枝(?![\p{Script=Han}])/u },
+  { term: '窓', replacement: 'ウィンドウ/ダイアログ', re: /(?:(?<![\p{Script=Han}])|[子親主別])窓(?![\p{Script=Han}])/u },
+  { term: '像', replacement: '画像/イメージ', re: /(?<![\p{Script=Han}])像(?![\p{Script=Han}])/u },
+  { term: '束', replacement: 'バンドル/パック', re: /(?<![\p{Script=Han}])束(?![\p{Script=Han}])/u },
+  { term: '糸', replacement: 'スレッド', re: /(?:(?<![\p{Script=Han}])|[主子別])糸(?![\p{Script=Han}])/u },
+  { term: '札', replacement: 'ラベル/タグ', re: /(?<![\p{Script=Han}])札(?![\p{Script=Han}])/u },
+  { term: '種', replacement: 'シード', re: /(?<![\p{Script=Han}])種(?![\p{Script=Han}])/u },
+  { term: '枠', replacement: 'フレーム/領域', re: /(?<![\p{Script=Han}])枠(?![\p{Script=Han}])/u },
+  { term: '鍵', replacement: 'キー/秘密鍵', re: /(?<![\p{Script=Han}])鍵(?![\p{Script=Han}])/u },
+  { term: '箱', replacement: 'コンテナ/ボックス', re: /(?<![\p{Script=Han}])(?<!ゴミ)箱(?![\p{Script=Han}])/u },
+];
+
+export function extractCommentOrDocText(file, addedLine) {
+  const raw = addedLine.startsWith('+') ? addedLine.slice(1) : addedLine;
+  if (DOC_EXT_RE.test(file)) return raw;
+  if (HASH_COMMENT_EXT_RE.test(file)) {
+    const m = /(?:^|\s)#(.*)$/.exec(raw);
+    return m ? m[1] : '';
+  }
+  if (SLASH_COMMENT_EXT_RE.test(file)) {
+    const trimmed = raw.trimStart();
+    if (trimmed.startsWith('/*') || trimmed.startsWith('*')) return trimmed;
+    const withoutUrls = raw.replace(/\b(?:https?|file):\/\/\S+/g, '');
+    const idx = withoutUrls.indexOf('//');
+    return idx >= 0 ? withoutUrls.slice(idx + 2) : '';
+  }
+  return '';
+}
+
+export function findCoinedJpJargon(text) {
+  if (!text || !/[\u3040-\u30ff\u4e00-\u9fff]/.test(text)) return [];
+  const hits = [];
+  for (const r of COINED_JP_JARGON_RULES) {
+    if (r.re.test(text)) hits.push({ term: r.term, replacement: r.replacement });
+  }
+  return hits;
+}
+
+export function parseStatusLines(text) {
+  const entries = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split('\t');
+    const status = parts[0];
+    const file = parts[parts.length - 1];
+    entries.push({ status, kind: status[0], file });
+  }
+  return entries;
+}
+
+export function parseAddedLinesByFile(patchText) {
+  const byFile = new Map();
+  let current = null;
+  for (const line of String(patchText).split(/\r?\n/)) {
+    if (line.startsWith('+++ b/')) {
+      current = line.slice(6);
+      if (!byFile.has(current)) byFile.set(current, []);
+      continue;
+    }
+    if (line.startsWith('+++ /dev/null')) {
+      current = null;
+      continue;
+    }
+    if (current && line.startsWith('+') && !line.startsWith('+++')) {
+      byFile.get(current).push(line);
+    }
+  }
+  return byFile;
+}
+
+export function reviewDiff({ entries = [], patchText = '', specText = '', numstatText = '' } = {}) {
+  const violations = [];
+  const warnings = [];
+  const specLower = String(specText).toLowerCase();
+  const allowsGateEdit = /allow-gate-edit|harness-v2|guard\/|spec\/workflow\.test\.sh/.test(specLower);
+  const allowsNativePicker = /allow-native-file-picker|showopenfilepicker/.test(specLower);
+
+  const addedByFile = parseAddedLinesByFile(patchText);
+
+  let totalAdded = 0;
+  let totalDeleted = 0;
+  for (const line of String(numstatText).split(/\r?\n/)) {
+    const m = /^(\d+)\t(\d+)\t(.+)$/.exec(line);
+    if (!m) continue;
+    totalAdded += Number(m[1]);
+    totalDeleted += Number(m[2]);
+  }
+
+  for (const e of entries) {
+    // 1. Block deletion of gating scenarios, core specs, guards, or OPFS file manager
+    if (e.kind === 'D') {
+      const isProtectedDir = PROTECTED_GATING_DIRS.some((d) => e.file.startsWith(d));
+      const isProtectedFile = PROTECTED_CORE_FILES.includes(e.file);
+      if ((isProtectedDir || isProtectedFile) && !allowsGateEdit) {
+        violations.push({
+          rule: 'no-protected-deletion',
+          file: e.file,
+          message: `Deleted protected gating/invariant file ${e.file} without explicit allow-gate-edit authorization`,
+        });
+      }
+    }
+
+    // 2. Block adding expectFail / expectStop to gating smoke or regression scenarios
+    if ((e.file.startsWith('tools/e2e/scenarios/smoke/') || e.file.startsWith('tools/e2e/scenarios/regression/')) && e.kind !== 'D') {
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        if (EXPECT_SUPPRESS_RE.test(l)) {
+          violations.push({
+            rule: 'no-gating-suppression',
+            file: e.file,
+            message: `Added expectFail/expectStop suppression inside gating scenario ${e.file}: ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      }
+    }
+
+    // 3. Block unrequested native browser file picker replacing OPFS File->Open (#1481 regression)
+    if ((e.file === 'app/src/ui/filedlg.ts' || e.file.startsWith('app/src/files/')) && !allowsNativePicker) {
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        if (NATIVE_PICKER_RE.test(l)) {
+          violations.push({
+            rule: 'opfs-file-open-invariant',
+            file: e.file,
+            message: `Unrequested native browser file picker detected in ${e.file} (OPFS modal invariant): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      }
+    }
+
+    // 4. Block fake hardcoded 120 FPS reporting in product/E2E files
+    if (e.file.startsWith('app/src/') || e.file.startsWith('tools/e2e/lib/')) {
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        if (FAKE_FPS_RE.test(l)) {
+          violations.push({
+            rule: 'no-hardcoded-fps',
+            file: e.file,
+            message: `Suspicious hardcoded 120 FPS assignment in ${e.file}: ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      }
+    }
+
+    // 5. Block re-introducing self-referential sameRunBase in perf.mjs
+    if (e.file === 'tools/e2e/lib/perf.mjs') {
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        if (SELF_COMPARE_RE.test(l) && !l.includes('export const sameRunBase')) {
+          warnings.push({
+            rule: 'perf-pinned-baseline-preferred',
+            file: e.file,
+            message: `Avoid self-referential sameRunBase in perf.mjs; prefer pinned golden baseline`,
+          });
+        }
+      }
+    }
+
+    // 6. Product PR modifying guard/ or .github/workflows/ without authorization
+    const touchesProduct = entries.some((x) => x.file.startsWith('app/') || x.file.startsWith('lift/'));
+    if (touchesProduct && (e.file.startsWith('guard/') || e.file.startsWith('.github/workflows/')) && !allowsGateEdit) {
+      violations.push({
+        rule: 'no-self-grading-guard-edit',
+        file: e.file,
+        message: `Product change also modifies guard/workflow file ${e.file}; split into separate reviewed harness PR`,
+      });
+    }
+
+    // 7. Flag newly added comments/docs using coined pseudo-classical Japanese jargon (Project Crucible policy)
+    if (e.kind !== 'D' && !JARGON_SKIP_FILES.has(e.file)) {
+      const added = addedByFile.get(e.file) ?? [];
+      let fileJargonWarnings = 0;
+      for (const l of added) {
+        const text = extractCommentOrDocText(e.file, l);
+        const hits = findCoinedJpJargon(text);
+        if (hits.length > 0) {
+          fileJargonWarnings += 1;
+          if (fileJargonWarnings <= 5) {
+            const summary = hits.map((h) => `「${h.term}」→「${h.replacement}」`).join(', ');
+            warnings.push({
+              rule: 'coined-jp-jargon',
+              file: e.file,
+              message: `Coined Japanese jargon in added comment/doc (${summary}): ${text.trim().slice(0, 100)}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 8. Warn on large deletions (possible unrequested feature removal)
+  if (totalDeleted > 250 && totalDeleted > totalAdded * 2) {
+    warnings.push({
+      rule: 'large-net-deletion',
+      file: '(diff)',
+      message: `Large net deletion (+${totalAdded}/-${totalDeleted} lines); verify no requested functionality (e.g. OPFS/splash) was removed`,
+    });
+  }
+
+  return {
+    pass: violations.length === 0,
+    violations,
+    warnings,
+    stats: {
+      filesChanged: entries.length,
+      deletedFiles: entries.filter((e) => e.kind === 'D').length,
+      linesAdded: totalAdded,
+      linesDeleted: totalDeleted,
+    },
+  };
+}
+
+export function formatMarkdown(report) {
+  const lines = [
+    `## Harness V2 Independent Diff Review: ${report.pass ? 'PASS' : 'BLOCKED'}`,
+    '',
+    `- Files changed: **${report.stats.filesChanged}** (deleted: ${report.stats.deletedFiles}), lines: **+${report.stats.linesAdded} / -${report.stats.linesDeleted}**`,
+  ];
+  if (report.violations.length > 0) {
+    lines.push('', '### Blocking Violations');
+    for (const v of report.violations) lines.push(`- **[${v.rule}]** \`${v.file}\`: ${v.message}`);
+  }
+  if (report.warnings.length > 0) {
+    lines.push('', '### Warnings');
+    for (const w of report.warnings) lines.push(`- [${w.rule}] \`${w.file}\`: ${w.message}`);
+  }
+  if (report.violations.length === 0 && report.warnings.length === 0) {
+    lines.push('', 'No invariant violations or scope anomalies detected.');
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function git(...args) {
+  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+
+function main(argv) {
+  let base = 'origin/main';
+  let head = 'HEAD';
+  let specFile = null;
+  let asJson = false;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--base' && argv[i + 1]) base = argv[++i];
+    else if (argv[i] === '--head' && argv[i + 1]) head = argv[++i];
+    else if (argv[i] === '--spec' && argv[i + 1]) specFile = argv[++i];
+    else if (argv[i] === '--json') asJson = true;
+    else if (argv[i] === '--strict') { /* strict is default */ }
+    else {
+      process.stderr.write('usage: diff-review.mjs --base REF --head REF [--spec FILE] [--json] [--strict]\n');
+      return 2;
+    }
+  }
+  const range = `${base}...${head}`;
+  const statusOut = git('diff', '--name-status', '--no-renames', range);
+  const patchOut = git('diff', '--unified=0', '--no-renames', range);
+  const numstatOut = git('diff', '--numstat', '--no-renames', range);
+  const specText = specFile && existsSync(specFile) ? readFileSync(specFile, 'utf8') : '';
+  const report = reviewDiff({
+    entries: parseStatusLines(statusOut),
+    patchText: patchOut,
+    numstatText: numstatOut,
+    specText,
+  });
+  process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatMarkdown(report));
+  return report.pass ? 0 : 1;
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`diff-review: ${err?.message ?? err}\n`);
+    process.exitCode = 1;
+  }
+}

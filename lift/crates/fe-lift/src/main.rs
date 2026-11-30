@@ -273,6 +273,7 @@ fn lift_main(args: &[String]) -> ExitCode {
     let mut seh_handlers: Vec<u32> = Vec::new();
     let mut split_bytes: Option<usize> = None;
     let mut omit_file: Option<&str> = None;
+    let mut sep_omit_file: Option<&str> = None;
     // The base proof is decision 0094's (reaching definitions).
     let opts = fe_decode::Options::default();
     let gopt = fe_lift::GenOptions::default();
@@ -338,11 +339,15 @@ fn lift_main(args: &[String]) -> ExitCode {
                 omit_file = Some(args[i + 1].as_str());
                 i += 1;
             }
+            "--separate-omit" if i + 1 < args.len() => {
+                sep_omit_file = Some(args[i + 1].as_str());
+                i += 1;
+            }
             _ => return usage(),
         }
         i += 1;
     }
-    if omit_file.is_some() && split_bytes.is_none() {
+    if (omit_file.is_some() || sep_omit_file.is_some()) && split_bytes.is_none() {
         return usage();
     }
     let omit = match omit_file {
@@ -355,7 +360,17 @@ fn lift_main(args: &[String]) -> ExitCode {
         },
         None => BTreeSet::new(),
     };
-    let split = split_bytes.map(|max_bytes| fe_lift::split::Split { prefix: args[3].as_str(), max_bytes, omit: &omit });
+    let sep_omit = match sep_omit_file {
+        Some(p) => match std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}")).and_then(|t| fe_lift::split::parse_omit(&t)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: --separate-omit {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => BTreeSet::new(),
+    };
+    let split = split_bytes.map(|max_bytes| fe_lift::split::Split { prefix: args[3].as_str(), max_bytes, omit: &omit, sep_omit: &sep_omit });
     match run(&args[2], &args[3], pdata, reloc_seeds, rva_tables, seeds_file, hooks_file, sites_file, hle_file, swap_file, prune_file, &seh_handlers, &opts, &gopt, split.as_ref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

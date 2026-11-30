@@ -125,4 +125,6 @@ export type FromWorker =
   | { t: 'clipboard-read'; id: number }
   /** #1406: a question about the formats (IsClipboardFormatAvailable, CountClipboardFormats, EnumClipboardFormats) asks whether the clipboard holds text; the page answers with {cmd: 'clipboard-probe-answer'} (the same id) */
   | { t: 'clipboard-probe'; id: number }
+  /** on-demand wake for a lazy file read before bulk lazy download reached it (e.g. non-English language files during boot or immediate plugin loads) */
+  | { t: 'lazy-need'; path: string }
   | { t: 'desk'; stats: { presents: number; rects: number; pixels: number; composeMs: number; putMs: number; whole: number; ringReads: number; ringFull: number; wakes: number; /** C-2: compose requests made by the render Worker's frame loop (its animation frames) / compose requests made while the picture did not move (its wake-up poll, render-worker.ts DESK_WAKE_MS) */ ticks: number; idleTicks: number; /** times the Worker stopped asking for animation frames because the picture did not change (desk2) */ sleeps: number; displayFrames?: number | null }; at: number[]; /** render-worker display timestamps (abs ms) */ displayAt?: number[]; /** the inputs the present in this message answers (decision 0223: the Worker made it in the turn that processed them) */ answers?: number[]; nWindows: number };

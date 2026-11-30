@@ -22,7 +22,7 @@ project: signature-studio/3
 
 ## 背景
 
-- 道具の実測(`pm-work/findings/crash-hunt-2026-11-25.json` の `File/9/11`。DPR 1)。経路 `File > #9 > #11` を踏むと、`fle: GetFileVersionInfoSizeW: a file name with no directory part: the LoadLibrary search sequence is not modelled (decision 0098)` で SIGABRT する。開いていた窓は `TQuickPopupMenuWindow`。
+- ツールの実測(`pm-work/findings/crash-hunt-2026-11-25.json` の `File/9/11`。DPR 1)。経路 `File > #9 > #11` を踏むと、`fle: GetFileVersionInfoSizeW: a file name with no directory part: the LoadLibrary search sequence is not modelled (decision 0098)` で SIGABRT する。開いていたウィンドウは `TQuickPopupMenuWindow`。
 - 現状のコード: `lift/runtime/fle_vfs.c` の `fle_imp_GetFileVersionInfoSizeW`(2103 行付近)は、ディレクトリ部(区切り文字か `:`)の無い名前で止める。同じ止めが `fle_imp_GetFileVersionInfoW`(2156 行付近)にもある。
 - 決定 0098 の注記(`fle_vfs.c` の 2075 行付近)は、仮想のファイルシステムに無いパスの答えを、そのパスの失敗(`GetFileAttributesW` と同じ 2 か 3)とする。決定 0098 の本文はリポジトリに無い(`docs/` は無い)。注記だけが、その内容を書いている。
 - `LoadLibraryW`(`lift/runtime/fle_load.c` の 480 行付近)は、ディレクトリ部の無い名前を、決定 0233 の `search_volume` で探す。`GetFileVersionInfoSize` の説明は、ファイル名の探索に「`LoadLibrary` 関数が指定する検索の順序」を使うと書いている。
@@ -35,17 +35,17 @@ project: signature-studio/3
 - `lift/runtime/fle_load.c`(`LoadLibraryW` は 480 行付近。`search_volume`・`not_found`・決定 0233 の注記)
 - `lift/crates/fe-lift/tests/wall_e1.rs`(`GetFileVersionInfoSizeW` の既存の試験。191 行・705 行付近)
 - `pm-work/findings/crash-hunt-2026-11-25.json`(`File/9/11` の `logTail` と `stop`)
-- `tools/crash-hunt/hunt.mjs`・`tools/crash-hunt/run.sh`(道具)
+- `tools/crash-hunt/hunt.mjs`・`tools/crash-hunt/run.sh`(ツール)
 
 ## やること
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
 1. 探索の順序を資料で確かめる(上の 2 件)。`LoadLibraryW` の今の探索(`fle_load.c`)が、どの仮想のフォルダを、どの順で見るかを、コードで確かめる。
-2. **試験を先に、red で書く**(`lift/crates/fe-lift/tests/` に足す。既存の `wall_e1.rs` の形を使ってよい)。確かめること: (a) ディレクトリ部の無い名前で、順序の最初の場所に在るファイルの答えが返る、(b) 無い時は 0 と `GetLastError` = 2(`ERROR_FILE_NOT_FOUND`)、(c) どの場合も止まらない。
+2. **テストを先に、red で書く**(`lift/crates/fe-lift/tests/` に足す。既存の `wall_e1.rs` の形を使ってよい)。確かめること: (a) ディレクトリ部の無い名前で、順序の最初の場所に在るファイルの答えが返る、(b) 無い時は 0 と `GetLastError` = 2(`ERROR_FILE_NOT_FOUND`)、(c) どの場合も止まらない。
 3. 直す。`GetFileVersionInfoSizeW` と `GetFileVersionInfoW` の、ディレクトリ部の無い名前の停止を、探索の結果に替える。探索は `LoadLibraryW` と同じ関数(または同じ順序の表)を使い、2 つ目の探索を作らない。
    - 見つからない時: 0 と `ERROR_FILE_NOT_FOUND`(2)。`*lpdwHandle` は 0(既存の注記のとおり)。
    - 見つかったファイルが、仮想のファイルの時: 版の資源をこの版はモデルしていない(既存の注記のとおり)。この場合の停止は、ディレクトリ部のある名前と同じに残す。ただし、止める文言に、探索で見つかったパスを入れる。
-4. 道具で再現する。`tools/crash-hunt/` に、経路を選ぶ `--only <id>[,<id>...]` を足す(まだ無い時だけ。既定の動作は変えない。経路の id は `File/9/11` の形)。`--only` の仕様は `#{{173}}` と `#{{174}}` も使う。main に入っていれば、それを使い、二重に足さない。`File/9/11` を DPR 1 で踏み、`ok` になることを確かめる。
+4. ツールで再現する。`tools/crash-hunt/` に、経路を選ぶ `--only <id>[,<id>...]` を足す(まだ無い時だけ。既定の動作は変えない。経路の id は `File/9/11` の形)。`--only` の仕様は `#{{173}}` と `#{{174}}` も使う。main に入っていれば、それを使い、二重に足さない。`File/9/11` を DPR 1 で踏み、`ok` になることを確かめる。
 5. 受け入れを通す。通らなければ、作業ツリーを commit して、報告を書いて終える。
 
 ## 受け入れ
@@ -56,17 +56,17 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 判定の基準(全て満たす):
 - 起動確認(`boot.json`)が engine-idle・`standIn` が false・`elapsedMs` が 12,500 以下。
-- `cargo test -p fe-lift` が全て通る(red から green にした新しい試験を含む)。
+- `cargo test -p fe-lift` が全て通る(red から green にした新しいテストを含む)。
 - 流れ A〜D の 4 行の判定(`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true)。
 - `npm test --prefix app` が通る。
-- 道具の再現: `File/9/11` の probe の全てが `ok`。
+- ツールの再現: `File/9/11` の probe の全てが `ok`。
 
 ## 報告の規則
 
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 「達成」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
-- 報告に書く: 探索の順序(資料の題名と年と、採った順序)、見つからない時と見つかった時の答え、試験の red と green の出力、`File/9/11` の probe の結果、変えたパス(`lift/` を変えると main の deploy が動く)、流れ A〜D の 4 行。
+- 報告に書く: 探索の順序(資料の題名と年と、採った順序)、見つからない時と見つかった時の答え、テストの red と green の出力、`File/9/11` の probe の結果、変えたパス(`lift/` を変えると main の deploy が動く)、流れ A〜D の 4 行。
 
 ## 制約
 

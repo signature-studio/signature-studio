@@ -1,4 +1,4 @@
-# Fruity Love Philter の Data(Issue #1478 の宣言の形)。guest・installer: inputs/fl-installer-files.tsv の行と同じ綴り。sha256 と size は、その行の値。23 ファイル・4,728 B。
+# Fruity Love Philter の Data（Issue #1478 の宣言形式）。guest・installer: inputs/fl-installer-files.tsv の行と同じパス表記。sha256 と size は、その行の値。23 ファイル・4,728 B。
 guest	installer	sha256	size
 Plugins\Fruity\Effects\Fruity Love Philter\Data\Default.dat	Plugins\Fruity\Effects\Fruity Love Philter\Data\Default.dat	3e4124f9c5892c74d150718554138a998d1d870cf90cde73e9f413b469ac5159	1376
 Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Beat grid.fnv	Plugins\Fruity\Effects\Fruity Love Philter\Data\Envelopes\Beat grid.fnv	c8451b2cfa801220b8a89efab01818ca83c56f69748ce1233853c82fe8d043bd	192

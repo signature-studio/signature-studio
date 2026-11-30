@@ -1,6 +1,6 @@
 ---
 draft: "207"
-title: "E2E の領域 plugins: 内蔵プラグインの全て(窓・パラメータ・音声)と外部プラグイン(OTT・Serum 2・Vital)の、期待する結果のシナリオを一覧から生成して足す"
+title: "E2E の領域 plugins: 内蔵プラグインの全て(ウィンドウ・パラメータ・音声)と外部プラグイン(OTT・Serum 2・Vital)の、期待する結果のシナリオを一覧から生成して足す"
 type: Task
 milestone: "M2 HiDPI と P2 の測定(P2)"
 parent: "133"
@@ -16,15 +16,15 @@ project: signature-studio/3
 依頼者の指示(2026-11-26。原文): 「そうではなく、存在する機能について、考えうる限り全ての E2E テストを追加してください。」
 
 この領域(plugins)は、プラグインの機能を、期待する結果つきのシナリオで確かめる。内蔵プラグインは一覧から生成し、1 本ずつ同じ形のシナリオにする(データ駆動)。最小のシナリオ数は 200 本(`tools/e2e/features/plugins.min` と同じ)。目標は次の 2 つ。
-1. 内蔵プラグインの全て(読み込める物)と、外部プラグインの全てを、窓・パラメータ・音声の結果で覆うこと。
+1. 内蔵プラグインの全て(読み込める物)と、外部プラグインの全てを、ウィンドウ・パラメータ・音声の結果で覆うこと。
 2. 覆えなかった物を、理由つきで報告し、欠落の物は `expectFail` で記録すること。
 
 ## 背景
 
 - #{{199}}(E0)が作る物: `defineScenario`・`run.mjs --area`・`--list`・`--shard`・`--budget`・プラグインの一覧 `tools/e2e/features/generated/plugins.tsv`(`inputs/plugin-classes.tsv` の本体と、`inputs/external-plugins.tsv` の外部)・見本 3 本(`tools/e2e/scenarios/plugins/`)。E0 が閉じてから始める。
 - 内蔵プラグインは、Effects(Mixer の FX スロットに入れる)と Generators(Channel Rack に入れる)に分かれる。1 プラグイン = 1 つの wasm(`lift/plugins/` の物と、その他の物)。読み込める物は、その状態で決まる。読み込めない物は、欠落として `expectFail` で記録する。
-- 1 本のシナリオは、次の 4 段で作る: 窓が開く → パラメータを 1 つ変える(画素の変化) → 音声を処理する(Generators は非無音、Effects は入力を変える)→ engine が止まらない。
-- 既存の道具: `tools/plugin-run/measure.mjs`(#1371。1 本ずつ、起動から 1 ブロックの処理まで走らせる)・`tools/plugin-classes/`・`tools/plugin-layout/`・`tools/plugin-hooks/`。E2E の中では、これらを重複させず、必要な部品を `lib/plugins.mjs` に写す。
+- 1 本のシナリオは、次の 4 段階で作る: ウィンドウが開く → パラメータを 1 つ変える(画素の変化) → 音声を処理する(Generators は非無音、Effects は入力を変える)→ engine が止まらない。
+- 既存のツール: `tools/plugin-run/measure.mjs`(#1371。1 本ずつ、起動から 1 ブロックの処理まで走らせる)・`tools/plugin-classes/`・`tools/plugin-layout/`・`tools/plugin-hooks/`。E2E の中では、これらを重複させず、必要な部品を `lib/plugins.mjs` に写す。
 
 ## 読む物
 
@@ -36,19 +36,19 @@ project: signature-studio/3
 
 ## やること
 
-1. **機能の表** `tools/e2e/features/plugins.tsv`(手で書く。見出し行は E0 が作る)。プラグインごとに、次の 4 行(窓・パラメータ・音声・止まらない)。列は `id`・`kind`・`name`・`expected`・`how`。
+1. **機能の表** `tools/e2e/features/plugins.tsv`(手で書く。見出し行は E0 が作る)。プラグインごとに、次の 4 行(ウィンドウ・パラメータ・音声・止まらない)。列は `id`・`kind`・`name`・`expected`・`how`。
 2. **データ駆動のシナリオ**: 内蔵プラグインは、一覧(`plugins.tsv` の本体の行)から、1 プラグイン 1 本ずつ生成する(`tools/e2e/scenarios/plugins/builtin-<slug>.mjs` の形を、生成の手順と一緒に commit する。手で 1 本ずつ書かない)。外部のプラグインも同じ形で 1 本ずつ。
    - **内蔵プラグインの全て**(`lift/plugins/*` と `inputs/plugin-classes.tsv` の、読み込める物): Effects は Mixer の FX スロットに、Generators は Channel Rack に、1 つずつ入れる。その後、次を確かめる。
-     - 窓が開く(窓の表のクラス・題名。プラグインの名前を含む)。
+     - ウィンドウが開く(ウィンドウ一覧のクラス・題名。プラグインの名前を含む)。
      - パラメータを 1 つ変える(画素が変わる。変化の範囲を `notes` に書く)。
-     - 音声を処理する(Generators は非無音の量子が 0 より大きい。Effects は、入力の音に対して出力が変わる)。
+     - 音声を処理する(Generators は非無音のクォンタムが 0 より大きい。Effects は、入力の音に対して出力が変わる)。
      - engine が止まらない(`engineStops` が 0)。
-   - **欠落したプラグイン**(読み込めない・窓が出ない・止まる物): シナリオに `expectFail` を付ける。付ける値は、その欠落に当たる Issue の番号(`#` で始める)。番号は `pm-work/created-issues.tsv` の表で探す(題名で一致させる)。表に当たる Issue が無い物は、`expectFail: 'new'`。
-   - **外部プラグイン**(OTT・Serum 2・Vital): 読み込み(窓が開く)・音声の処理(Generators は非無音)・パラメータの変化を、内蔵と同じ 4 段で確かめる。読み込めない物は、上と同じ規則で `expectFail` を付ける。
-   - **Plugin database の一覧**(窓の表に出る一覧)と **Plugin manager**: 開く・一覧の件数が出る・項目を選ぶと、窓の表が変わる。
-   - **プリセットの読み込み**: 1 つ以上のプリセットを読み込み、パラメータの値が変わる(画素の変化か、窓の表の値)。
-3. **判定**: 各シナリオは `ok` と、測った値(`results`: 窓のクラス・題名・パラメータの画素の差・音声の非無音の量子の数)を返す。`notes` に、判定の根拠を 1 行で書く。
-4. **表示**: 既定は `['4k-dpr1']`(プラグインの窓の画素は DPR の影響を受けるが、ここでは機能の確認が目的)。窓の位置の確認だけ、乱数の DPR を足す。
+   - **欠落したプラグイン**(読み込めない・ウィンドウが出ない・止まる物): シナリオに `expectFail` を付ける。付ける値は、その欠落に当たる Issue の番号(`#` で始める)。番号は `pm-work/created-issues.tsv` の表で探す(題名で一致させる)。表に当たる Issue が無い物は、`expectFail: 'new'`。
+   - **外部プラグイン**(OTT・Serum 2・Vital): 読み込み(ウィンドウが開く)・音声の処理(Generators は非無音)・パラメータの変化を、内蔵と同じ 4 段階で確かめる。読み込めない物は、上と同じ規則で `expectFail` を付ける。
+   - **Plugin database の一覧**(ウィンドウ一覧に出る一覧)と **Plugin manager**: 開く・一覧の件数が出る・項目を選ぶと、ウィンドウ一覧が変わる。
+   - **プリセットの読み込み**: 1 つ以上のプリセットを読み込み、パラメータの値が変わる(画素の変化か、ウィンドウ一覧の値)。
+3. **判定**: 各シナリオは `ok` と、測った値(`results`: ウィンドウのクラス・題名・パラメータの画素の差・音声の非無音のクォンタムの数)を返す。`notes` に、判定の根拠を 1 行で書く。
+4. **表示**: 既定は `['4k-dpr1']`(プラグインのウィンドウのピクセルは DPR の影響を受けるが、ここでは機能の確認が目的)。ウィンドウの位置の確認だけ、乱数の DPR を足す。
 
 ## 受け入れ
 
@@ -58,7 +58,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 判定の基準:
 - 受け入れの式が通る(流れ A〜D・`npm test --prefix app`・`--list` の plugins の scenarios が 200 以上・1 シャード(1/8)の実行が終了コード 0。`skipped` が無い)。
-- 内蔵プラグインの一覧の全ての本体(`plugins.tsv` の行)に、1 本以上のシナリオがある。読み込めた物は、4 段(窓・パラメータ・音声・止まらない)の全てを確かめる。読み込めない物は、`expectFail` の印を付けて、報告に一覧を書く。
+- 内蔵プラグインの一覧の全ての本体(`plugins.tsv` の行)に、1 本以上のシナリオがある。読み込めた物は、4 段階(ウィンドウ・パラメータ・音声・止まらない)の全てを確かめる。読み込めない物は、`expectFail` の印を付けて、報告に一覧を書く。
 - 外部プラグイン(3 件)の全てに、1 本以上のシナリオがある。
 - 欠落の印(`expectFail`)の番号が、`created-issues.tsv` の表に在る(`new` を除く)。
 - 網羅率: 全シャードを合わせて、この領域の機能の 90% 以上が、`ok` かつ `expectFail` 無しのシナリオで覆われる(`judge-coverage.jq`。PM が判定する。報告に覆った数を書く)。
@@ -74,10 +74,10 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - 製品(`app/`・`lift/`)は変えない(読むだけ)。製品の欠陥は、シナリオに `expectFail` を付けて記録する。直すのは PM が起票する別の Issue。
 - 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。テストのための分岐を製品に入れない。
-- 領域の作業で作るファイルは、`tools/e2e/scenarios/plugins/`・`tools/e2e/features/plugins.tsv`・`tools/e2e/lib/plugins.mjs`(必要な時だけ)に限る。`tools/plugin-run/` などの既存の道具は読むだけ。
+- 領域の作業で作るファイルは、`tools/e2e/scenarios/plugins/`・`tools/e2e/features/plugins.tsv`・`tools/e2e/lib/plugins.mjs`(必要な時だけ)に限る。`tools/plugin-run/` などの既存のツールは読むだけ。
 - Python を使わない。OCR を使わない。
 - ベンダー名・Cloudflare の識別子(アカウント・バケット・ホスト名・アクセス制御の値)を、ファイルに書かない。外部プラグインの名前は、一覧(`inputs/external-plugins.tsv`)の値のまま書く。
-- 期待値に、実行時の値(DPR・DPI・窓の位置)を定数で書かない。
+- 期待値に、実行時の値(DPR・DPI・ウィンドウの位置)を定数で書かない。
 - sleep・timeout のコマンド・nohup・末尾の `&` は使わない。待つ時は条件で待つ。一時ファイルは `.tmp-*` に置き、終わったら消す。
 - 製品の作業は Actions で行う。この機械で製品のビルドや測定をしない。GitHub に、Issue・ラベル・コメントを書かない。
 
@@ -92,5 +92,5 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 ## 他のタスクとの関係
 
 - blocked_by: #{{199}}(E0)。E0 が閉じるまで起動しない。
-- 第 2 波の束(内蔵プラグインの読み込みと Data の配信)が閉じると、欠落の印は外れる。印を外すのは、その Issue の作業。この領域では、印の番号の Issue が閉じたかを、報告に書く。
+- 第 2 波のバッチ(内蔵プラグインの読み込みと Data の配信)が閉じると、欠落の印は外れる。マークを外すのは、その Issue の作業。この領域では、印の番号の Issue が閉じたかを、報告に書く。
 - 他の領域(#{{200}}〜#{{206}}・#{{208}}〜#{{212}})と、`coverage.json` の母数を共有するが、ファイルは共有しない。

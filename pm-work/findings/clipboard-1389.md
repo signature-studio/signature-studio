@@ -6,7 +6,7 @@ runner の値(この機械とは別枠。nproc 4。loadavg は測定の終わり
 
 ## 0. 呼び出しの記録(測定を先に行った。`window-api:` の行は `window.__app.windowApiTrace(true)` で取った)
 
-Copy(「Problems loading the project」の窓で 'FLEX (FL)' の行を押し、出た 'Copy' の popup(`TQuickPopupMenuWindow`)を押す):
+Copy(「Problems loading the project」のウィンドウで 'FLEX (FL)' の行を押し、出た 'Copy' の popup(`TQuickPopupMenuWindow`)を押す):
 
 ```
 window-api: OpenClipboard hwnd=0x7f990014
@@ -17,7 +17,7 @@ window-api: CloseClipboard
 
 FL が使う形式は CF_UNICODETEXT(13)。Copy の文字列は UTF-16 で 9 文字。
 
-Paste(名前の編集窓 `TNameEditForm` で Ctrl+V。窓は、チャンネルを選んで F2 で開く):
+Paste(名前の編集窓 `TNameEditForm` で Ctrl+V。ウィンドウは、チャンネルを選んで F2 で開く):
 
 ```
 window-api: IsClipboardFormatAvailable fmt=1 -> 1 (os text 1, open 0)
@@ -26,7 +26,7 @@ window-api: GetClipboardData fmt=13 -> 0x7ffa50000030 (os text) bytes=26 text="f
 window-api: CloseClipboard
 ```
 
-FL は、貼り付けの前に CF_TEXT(1) の有無を見てから、CF_UNICODETEXT(13) を取る。Ctrl+V を机の上(窓の無い所)で押しても、クリップボードの呼び出しは出ない。
+FL は、貼り付けの前に CF_TEXT(1) の有無を見てから、CF_UNICODETEXT(13) を取る。Ctrl+V を机の上(ウィンドウの無い所)で押しても、クリップボードの呼び出しは出ない。
 
 ## 1. 採った方式と理由
 
@@ -60,7 +60,7 @@ FL は、貼り付けの前に CF_TEXT(1) の有無を見てから、CF_UNICODET
 - Paste は、FL の名前の編集窓(F2)だけで確かめた。他の FL の欄での Ctrl+V は未確認。
 - 'Copy' の権限の拒否(clipboard-write: denied)の表示は、コードの経路を単体テストで確かめただけで、この測定では確かめていない(測定の拒否は clipboard-read)。
 - `EnumClipboardFormats`・`CountClipboardFormats` は OS の文字列を数えない(FL の貼り付けは IsClipboardFormatAvailable と GetClipboardData を使うことを観測した)。
-- 利用者の操作の無い IsClipboardFormatAvailable(窓のクリックの probe)は、観測では出なかった。出る場合は、読みの要求が 1 回増える。
+- 利用者の操作の無い IsClipboardFormatAvailable(ウィンドウのクリックの probe)は、観測では出なかった。出る場合は、読みの要求が 1 回増える。
 
 ## 5. この試行(run の後の再試行): 衝突の解消と、受け入れの連鎖
 
@@ -77,7 +77,7 @@ FL は、貼り付けの前に CF_TEXT(1) の有無を見てから、CF_UNICODET
 ## 6. この試行(run の後。2026-11-24 16:07〜17:05 UTC)
 
 - 前回の判定の落ちた段(bundle の OTT の入力)は、main の 4d73666a で直っていた。この試行の `fe-build bundle` は、`fe-build: 外部プラグインのインストーラが無いので、省く: lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm` を出して、通った。製品のソースは、前回の差分から変えていない。
-- 計測の道具(`tools/clipboard/measure.mjs`)の直し: (a) `permissions.write` は、拒否の段で `navigator.permissions.query` で問い直す(前は読み込みの時の値の granted のままだった)。(b) `pasteDelayMs` は、Ctrl+V の入力から、読みの答えの最後(GetClipboardData の読みの答え)までに直した(仕様どおり。前は最後の読みの要求だった)。`pasteRequestMs` を足した(Ctrl+V から最初の読みの要求まで。IsClipboardFormatAvailable の読み)。
+- 計測ツール(`tools/clipboard/measure.mjs`)の直し: (a) `permissions.write` は、拒否ステップで `navigator.permissions.query` で問い直す(前は読み込みの時の値の granted のままだった)。(b) `pasteDelayMs` は、Ctrl+V の入力から、読みの答えの最後(GetClipboardData の読みの答え)までに直した(仕様どおり。前は最後の読みの要求だった)。`pasteRequestMs` を足した(Ctrl+V から最初の読みの要求まで。IsClipboardFormatAvailable の読み)。
 - 受け入れ(記載どおりのコマンドを、段ごとに実行した):
   - `npm run build --prefix app`: 型検査 4 本と vite の build は通った。
   - `cargo build --release --locked --manifest-path lift/Cargo.toml`: 通った。
@@ -96,4 +96,4 @@ FL は、貼り付けの前に CF_TEXT(1) の有無を見てから、CF_UNICODET
   | 2 | 58 | 72 | 14 |
 
   貼り付けの遅れの大半は、Ctrl+V から読みの要求までの engine 側の処理(約 54〜58 ms)で、読みの往復は 6〜14 ms。読みを 1 回に減らす案は、この版には入れていない(未実施)。
-- 権限の拒否の実測: 計測の拒否の段で、`clipboard-read` と `clipboard-write` を `denied` にした。読みは拒否され(`deniedHandled` true)、書きの拒否は、この計測では確かめていない(Copy をしていない。単体テストだけ)。
+- 権限の拒否の実測: 計測の拒否ステップで、`clipboard-read` と `clipboard-write` を `denied` にした。読みは拒否され(`deniedHandled` true)、書きの拒否は、この計測では確かめていない(Copy をしていない。単体テストだけ)。

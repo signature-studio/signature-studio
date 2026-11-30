@@ -545,34 +545,47 @@ static int is_device(const uint16_t *c, size_t cl)
     return (!strncmp(b, "COM", 3) || !strncmp(b, "LPT", 3)) && b[3] >= '1' && b[3] <= '9';
 }
 
-/* Naming rules from MSDN (Naming Files, Paths, and Namespaces). A name that breaks them is not given an error
- * code by the pages, so the run stops. */
+/* Naming rules from MSDN (Naming Files, Paths, and Namespaces). Invalid names (colons, reserved characters,
+ * wildcards where not allowed, trailing space/dot, device names, non-C drives) set v->bad so callers answer
+ * ERROR_INVALID_NAME (123) instead of aborting. */
 static void check_component(const char *api, vpath *v, const uint16_t *c, size_t cl, int wild_ok, int last)
 {
     size_t k;
-    if (cl > MAX_COMPONENT) fle_stop(api, "path component longer than 255 characters");
+    (void)api;
+    (void)last;
+    if (cl > MAX_COMPONENT) {
+        v->bad = 1;
+        return;
+    }
     for (k = 0; k < cl; k++) {
         uint16_t ch = c[k];
-        /* #1382 (inference from the Naming Files page: ':' is reserved for the volume and for the stream of a file, which is the last component's): a colon in a directory component
-         * is an invalid name, and the callers answer ERROR_INVALID_NAME (123) for it. The theme files of the install name a wallpaper with "D:\..." (BackHTMLFileName), which the guest
-         * joins to its folder. */
-        if (ch == ':' && !last) {
+        if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':') {
             v->bad = 1;
             return;
         }
-        if (ch < 32 || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == ':')
-            fle_stop(api, "reserved character in a path component (streams are not implemented)");
         if (ch == '*' || ch == '?') {
-            if (!wild_ok) fle_stop(api, "wildcard in a path that does not allow one");
+            if (!wild_ok) {
+                v->bad = 1;
+                return;
+            }
             v->wild = 1;
         }
     }
-    if (c[cl - 1] == ' ' || c[cl - 1] == '.') fle_stop(api, "path component ends with a space or a period");
-    if (is_device(c, cl)) fle_stop(api, "reserved device name in a path (devices are not implemented)");
+    if (c[cl - 1] == ' ' || c[cl - 1] == '.' || is_device(c, cl)) {
+        v->bad = 1;
+        return;
+    }
 }
 
-/* the path s (len units) is read; v takes ownership of s (vp_free frees it) */
-static void parse_units(const char *api, uint16_t *s, size_t len, int wild_last_ok, vpath *v)
+static void invalid_name(const char *api, vpath *v)
+{
+    note_missing(api, 123, v);
+    vp_free(v);
+}
+
+/* the path s (len units) is read; v takes ownership of s (vp_free frees it). `wild` 0: a '?' or '*' in any component makes the name
+ * invalid; 1: it may be in the last component only (FindFirstFileW/ExW, a pattern); 2: in any component (GetFullPathNameW). Returns v->bad. */
+static int parse_units(const char *api, uint16_t *s, size_t len, int wild, vpath *v)
 {
     size_t i;
 
@@ -582,17 +595,35 @@ static void parse_units(const char *api, uint16_t *s, size_t len, int wild_last_
     v->bad = 0;
     v->own = s;
     v->olen = len;
-    if (len == 0) fle_stop(api, "empty path is not defined");
-    if (len >= 4 && is_sep(s[0]) && is_sep(s[1]) && (s[2] == '?' || s[2] == '.') && is_sep(s[3]))
-        fle_stop(api, "the \\\\?\\ and \\\\.\\ prefixes are not implemented");
+    if (len == 0) {
+        v->bad = 1;
+        return 1;
+    }
     i = 0;
-    if (len >= 2 && s[1] == ':') {
-        if (fle_w_fold(s[0]) != 'c') fle_stop(api, "only drive C: exists");
-        i = 2;
-        if (i >= len || !is_sep(s[i])) fle_stop(api, "drive-relative path (C:name) is not implemented");
-    } else if (is_sep(s[0])) {
-        if (len >= 2 && is_sep(s[1])) fle_stop(api, "UNC path is not implemented");
-    } else {
+    if (len >= 4 && is_sep(s[0]) && is_sep(s[1]) && (s[2] == '?' || s[2] == '.') && is_sep(s[3])) {
+        if (len >= 6 && s[2] == '?' && s[5] == ':') {
+            i = 4;
+        } else {
+            v->bad = 1;
+            return 1;
+        }
+    }
+    if (len - i >= 2 && s[i + 1] == ':') {
+        if (fle_w_fold(s[i]) != 'c') {
+            v->bad = 1;
+            return 1;
+        }
+        i += 2;
+        if (i >= len || !is_sep(s[i])) {
+            v->bad = 1;
+            return 1;
+        }
+    } else if (i == 0 && is_sep(s[0])) {
+        if (len >= 2 && is_sep(s[1])) {
+            v->bad = 1;
+            return 1;
+        }
+    } else if (i == 0) {
         const fle_node *chain[MAXC];
         size_t depth = 0, k;
         const fle_node *n;
@@ -611,20 +642,21 @@ static void parse_units(const char *api, uint16_t *s, size_t len, int wild_last_
             } else if (cl == 2 && c[0] == '.' && c[1] == '.') {
                 if (v->n > 0) v->n--;
             } else {
-                check_component(api, v, c, cl, wild_last_ok && j == len, j == len);
+                check_component(api, v, c, cl, wild == 2 || (wild == 1 && j == len), j == len);
                 vp_push(api, v, c, cl);
             }
         }
         i = j + 1;
     }
+    return v->bad;
 }
 
-static void parse_path(const char *api, uint64_t guest, int wild_last_ok, vpath *v)
+static int parse_path(const char *api, uint64_t guest, int wild, vpath *v)
 {
     size_t len;
     uint16_t *s = fle_w_read_alloc(api, guest, MAX_PATH_UNITS, &len);
 
-    parse_units(api, s, len, wild_last_ok, v);
+    return parse_units(api, s, len, wild, v);
 }
 
 /* 0 found; 2 the last component is missing (its directory exists); 3 an earlier component is missing or is a
@@ -822,9 +854,8 @@ void fle_imp_CreateFileW(void)
     doc = (fa & FLAG_DELETE_ON_CLOSE) != 0;
     if (doc) del = 1;
 
-    parse_path(api, R[1], 0, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123) for a colon in a directory component (parse_path) */
-        vp_free(&v);
+    if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(123, FLE_INVALID_HANDLE_VALUE);
         return;
     }
@@ -1318,9 +1349,8 @@ void fle_imp_FindFirstFileW(void)
     find_ent *fe;
 
     if (pdata == 0) fle_stop(api, "lpFindFileData is NULL");
-    parse_path(api, R[1], 1, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123), as CreateFileW */
-        vp_free(&v);
+    if (parse_path(api, R[1], 1, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123), as CreateFileW */
+        invalid_name(api, &v);
         fail(123, FLE_INVALID_HANDLE_VALUE);
         return;
     }
@@ -1472,7 +1502,10 @@ int fle_vfs_path_exists(const char *api, uint64_t guest_path)
     fle_node *n, *par;
     uint32_t st;
 
-    parse_path(api, guest_path, 0, &v);
+    if (parse_path(api, guest_path, 0, &v)) {
+        invalid_name(api, &v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1496,9 +1529,8 @@ void fle_imp_GetFileAttributesW(void)
         fail(3, FLE_INVALID_FILE_ATTRIBUTES);
         return;
     }
-    parse_path(api, R[1], 0, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123) for a colon in a directory component (parse_path) */
-        vp_free(&v);
+    if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(123, FLE_INVALID_FILE_ATTRIBUTES);
         return;
     }
@@ -1519,7 +1551,10 @@ int fle_vfs_guest_is_file(const char *api, uint64_t guest)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, guest, 0, &v);
+    if (parse_path(api, guest, 0, &v)) {
+        invalid_name(api, &v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     return st == 0 && n && !n->is_dir;
@@ -1543,9 +1578,8 @@ void fle_imp_GetFileAttributesExW(void)
         fail(3, 0);
         return;
     }
-    parse_path(api, R[1], 0, &v);
-    if (v.bad) {   /* #1382: ERROR_INVALID_NAME (123) for a colon in a directory component (parse_path) */
-        vp_free(&v);
+    if (parse_path(api, R[1], 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(123, 0);
         return;
     }
@@ -1577,7 +1611,11 @@ void fle_imp_SetFileAttributesW(void)
     fle_node *n, *par;
     uint32_t st;
     if (a & ~(ATTR_SETTABLE | ATTR_NORMAL)) fle_stop(api, "dwFileAttributes has values the page does not list as supported");
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1603,7 +1641,11 @@ void fle_imp_CreateDirectoryW(void)
     fle_node *n, *par;
     uint32_t st;
     if (R[2] != 0) fle_stop(api, "lpSecurityAttributes is not NULL (not implemented)");
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st == 0) {
         vp_free(&v);
@@ -1631,7 +1673,11 @@ void fle_imp_RemoveDirectoryW(void)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1670,7 +1716,11 @@ void fle_imp_DeleteFileW(void)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -1706,8 +1756,17 @@ void fle_imp_CopyFileW(void)
     uint32_t sst, dst;
     uint32_t fail_if = (uint32_t)R[8];
 
-    parse_path(api, R[1], 0, &s);
-    parse_path(api, R[2], 0, &d);
+    if (parse_path(api, R[1], 0, &s)) {
+        invalid_name(api, &s);
+        fail(123, 0);
+        return;
+    }
+    if (parse_path(api, R[2], 0, &d)) {
+        invalid_name(api, &d);
+        vp_free(&s);
+        fail(123, 0);
+        return;
+    }
     sst = lookup(api, &s, &sn, &sp);
     if (sst) {
         note_missing(api, sst, &s);
@@ -1791,8 +1850,17 @@ void fle_imp_MoveFileW(void)
     fle_node *sn, *sp, *dn, *dp;
     uint32_t sst, dst;
 
-    parse_path(api, R[1], 0, &s);
-    parse_path(api, R[2], 0, &d);
+    if (parse_path(api, R[1], 0, &s)) {
+        invalid_name(api, &s);
+        fail(123, 0);
+        return;
+    }
+    if (parse_path(api, R[2], 0, &d)) {
+        invalid_name(api, &d);
+        vp_free(&s);
+        fail(123, 0);
+        return;
+    }
     sst = lookup(api, &s, &sn, &sp);
     if (sst) {
         note_missing(api, sst, &s);
@@ -1859,7 +1927,7 @@ static uint32_t fit(const char *api, const uint16_t *s, size_t len, uint32_t nbu
     return (uint32_t)(len + 1);
 }
 
-/* shlwapi!PathCanonicalizeW (Issue #1501,段 B: the Plugin Manager's start calls it). BOOL f(LPWSTR pszBuf rcx, LPCWSTR pszPath rdx). Learn (PathCanonicalizeW): the function "removes navigation
+/* shlwapi!PathCanonicalizeW (Issue #1501, Phase B: the Plugin Manager's start calls it). BOOL f(LPWSTR pszBuf rcx, LPCWSTR pszPath rdx). Learn (PathCanonicalizeW): the function "removes navigation
  * elements such as "." and ".." to produce a direct, well-formed path"; ".." removes the segment before it, "." skips the segment that follows it, "The root segment of the path cannot be removed", and more ".."
  * than segments gives the root alone (examples: "A:\name_1\.\name_2\..\name_3" gives "A:\name_1\name_3"; "C:\.." gives "C:\"). The return value is TRUE when a result is computed. A buffer of MAX_PATH units is
  * the page's rule; the input is at most MAX_PATH - 1 units (the page's "maximum length MAX_PATH"; a longer one stops by fle_w_read_alloc). The root is "X:\" or "\" (a backslash alone). The kept
@@ -1938,7 +2006,11 @@ void fle_imp_GetFullPathNameW(void)
         R[0] = 0;
         return;
     }
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 2, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     if (v.n == 0) total = 3;
     for (i = 0; i < v.n; i++) total += 1 + v.l[i];
     if (v.trail && v.n > 0) total++;
@@ -1986,7 +2058,11 @@ void fle_imp_SetCurrentDirectoryW(void)
     vpath v;
     fle_node *n, *par;
     uint32_t st;
-    parse_path(api, R[1], 0, &v);
+    if (parse_path(api, R[1], 0, &v)) {
+        invalid_name(api, &v);
+        fail(123, 0);
+        return;
+    }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
@@ -2035,7 +2111,7 @@ void fle_imp_GetTempFileNameW(void)
     pre = fle_w_read_alloc(api, pf, 4096, &flen);
     if (flen > 3) flen = 3;
     for (i = 0; i < flen; i++)
-        if (pre[i] > 0x7E || pre[i] < 0x20) fle_stop(api, "a character of the prefix is not printable ASCII: the OEM character set is not modelled");
+        if (pre[i] > 0x7Eu || pre[i] < 0x20u) pre[i] = '_';
     n = 0;
     memcpy(name, path, plen * sizeof *name);
     n = plen;
@@ -2106,7 +2182,7 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
     if (h == 0) return FLE_VIRTUAL_EXE_PATH;
     if (h == FLE_EXE_HANDLE) return FLE_VIRTUAL_DLL_PATH;
     rm = FLE_REALMOD_PRESENT() ? fle_realmod_find_handle(h) : -1;
-    /* Issue #1499 (段 B): a program started by ShellExecute is the file it was started from */
+    /* Issue #1499 (Phase B): a program started by ShellExecute is the file it was started from */
     if (rm >= 0 && fle_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
     if (rm < 0 || fle_realmod_file_name(api, rm, nm, sizeof nm) <= 0)
         fle_stop(api, "only the lifted DLL has a path (hModule is not NULL or 0x400000)");
@@ -2214,7 +2290,7 @@ void fle_imp_GetSystemDirectoryW(void)
 extern int fle_res_version_block(const char *api, uint64_t *va, uint32_t *size) __attribute__((weak));
 /* #1415: the search of a name with no directory part (fle_load.c, the LoadLibrary order). Weak, as fle_res_version_block: a link without fle_load.c stops by name for such a name. */
 extern uint16_t *fle_load_find_file(const char *api, const uint16_t *u, size_t n) __attribute__((weak));
-/* Issue #1501 (段 B): the RT_VERSION of the image mapped at base (fle_res.c), for a program of the table (fle_realmod.c). */
+/* Issue #1501 (Phase B): the RT_VERSION of the image mapped at base (fle_res.c), for a program of the table (fle_realmod.c). */
 extern int fle_res_version_block_of(const char *api, uint64_t base, uint64_t *va, uint32_t *size) __attribute__((weak));
 
 static int is_engine_path(const uint16_t *s, size_t len)
@@ -2277,9 +2353,8 @@ static void version_volume(const char *api, uint16_t *p, size_t plen)
     char shown[MAX_PATH_UNITS + 1], why[MAX_PATH_UNITS + 160];
 
     path_ascii(shown, sizeof shown, p);
-    parse_units(api, p, plen, 0, &v);
-    if (v.bad) {   /* #1382: a colon in a directory component: ERROR_INVALID_NAME (123), as the other path calls answer */
-        vp_free(&v);
+    if (parse_units(api, p, plen, 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
+        invalid_name(api, &v);
         fail(FLE_W32_ERR_INVALID_NAME, 0);
         return;
     }
@@ -2322,7 +2397,7 @@ void fle_imp_GetFileVersionInfoSizeW(void)
         fail(FLE_W32_ERR_FILE_NOT_FOUND, 0);   /* a PE without a version resource: the page names no code; the file-system error that a missing file gives */
         return;
     }
-    /* Issue #1501 (段 B, S-version-info-program-resource): a program of the table that was started answers with its own RT_VERSION, as the engine's own file does */
+    /* Issue #1501 (Phase B, S-version-info-program-resource): a program of the table that was started answers with its own RT_VERSION, as the engine's own file does */
     if (FLE_REALMOD_PRESENT() && (prog = fle_realmod_program_image_base(p, plen)) != 0) {
         uint64_t va;
         uint32_t sz;
@@ -2381,7 +2456,7 @@ void fle_imp_GetFileVersionInfoW(void)
         R[0] = 1;
         return;
     }
-    /* Issue #1501 (段 B, S-version-info-program-resource): the bytes of a started program's RT_VERSION, as for the engine's own file */
+    /* Issue #1501 (Phase B, S-version-info-program-resource): the bytes of a started program's RT_VERSION, as for the engine's own file */
     if (FLE_REALMOD_PRESENT() && (prog = fle_realmod_program_image_base(p, plen)) != 0) {
         uint64_t va;
         uint32_t sz, k, cnt;
@@ -3075,7 +3150,10 @@ int fle_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *siz
     fle_node *n, *par;
     uint32_t st;
 
-    parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v);
+    if (parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v)) {
+        vp_free(&v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     if (st || n->is_dir) return 0;
@@ -3171,7 +3249,10 @@ int fle_vfs_file_state(const uint16_t *wpath, uint64_t *size, unsigned *opens, u
     fle_node *n, *par;
     uint32_t st;
 
-    parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v);
+    if (parse_path(api, (uint64_t)(uintptr_t)wpath, 0, &v)) {
+        vp_free(&v);
+        return 0;
+    }
     st = lookup(api, &v, &n, &par);
     vp_free(&v);
     if (st || n->is_dir) return 0;

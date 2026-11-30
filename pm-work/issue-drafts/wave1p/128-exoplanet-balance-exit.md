@@ -15,13 +15,13 @@ project: signature-studio/3
 
 インストーラの demo の曲 `Eric Kauffmann & NrgMind - Exoplanet.flp`(playlist 4,440 項目)を File > Open で開くと、Fruity Balance(`fruity_balance_x64.6800000.wasm`)の読み込みの後に engine が止まる(`fle: ExitProcess: the program asked to end the process (exit code 0)`)。タイトルは Song info のまま変わらない。
 
-この Issue の目標: Exoplanet を File > Open で開いて、止まらず engine-idle のまま、再生の quantum が進むこと。DEDZII も同じ道具で開けること(回帰の確認)。
+この Issue の目標: Exoplanet を File > Open で開いて、止まらず engine-idle のまま、再生の quantum が進むこと。DEDZII も同じツールで開けること(回帰の確認)。
 
-#1365 の段階 1(LockResource の停止)を直すと、この停止が見えるようになった。P3 の測定(#1335・#1335)の入力を広げるため High。
+#1365 ステップ階 1(LockResource の停止)を直すと、この停止が見えるようになった。P3 の測定(#1335・#1335)の入力を広げるため High。
 
 ## 前回までの試行で分かったこと
 
-- 前回の試行: run 45392098052(job「作業 #1372」)。前提の #1365 段階 1(commit `18a7fded`)は main に在る。開始 12:19:59 UTC、終了 15:04 UTC ごろ。判定は「差し戻し」。直してはいない(push していない)。runner の値。nproc 4、loadavg 0.23 0.84 1.32。
+- 前回の試行: run 45392098052(job「作業 #1372」)。前提の #1365 段階階 1(commit `18a7fded`)は main に在る。開始 12:19:59 UTC、終了 15:04 UTC ごろ。判定は「差し戻し」。直してはいない(push していない)。runner の値。nproc 4、loadavg 0.23 0.84 1.32。
 - 以下は前回の実測と、そこから読んだ推定。
 
 1. 再現(実測。4 回目の計測で再現): 測定の JSON は `state` が engine-idle、`error` が "timeout 180000 ms: the title of exoplanet (the title is "Song info")"、`end.state` が exited、`end.title` が Song info。ログ末尾(一時の診断。除去済み):
@@ -37,9 +37,9 @@ project: signature-studio/3
    - 入口は Balance の wasm 側(`lift/out-app/hyb/n0-balance.tsv` に ok。直接 wasm)。続きは C 側(`lift/out-app/gen/src/m8-03.c` の `f_6ac13c0`)。入口と続きが、別の側で lift されている。
    - 登録を作る wrapper(`fle_landing_push`)は、生成物に Balance の分が無い(`gen` の登録は 5 件。いずれも Balance ではない)。
    - Balance は `lift/harness/hyb/hyb-args.tsv` の `balance` 行(`--pdata` だけ。seeds の指定が無い)で lift される。このため、setjmp の続きの seed が無い。
-   - ExitProcess の戻り先 `0x680e3d2` は、出口 `0x680e270`(枠 `[0x6b14c80]` が 0 なら ExitProcess)の枝。実測の `A=0`・state 0 と合う。
+   - ExitProcess の戻り先 `0x680e3d2` は、出口 `0x680e270`(フレーム `[0x6b14c80]` が 0 なら ExitProcess)のブランチ。実測の `A=0`・state 0 と合う。
 3. 推定(コードの読みから。実測ではない):
-   - longjmp が L に届いた時、登録が無いので、L は普通の関数として黙って呼ばれる。その戻りが出口に続き、枠が 0 なので ExitProcess(0) になる。
+   - longjmp が L に届いた時、登録が無いので、L は普通の関数として黙って呼ばれる。その戻りが出口に続き、フレームが 0 なので ExitProcess(0) になる。
    - 原因は lift の分割(入口と続きが別の側)。runtime の応答は結果であり、runtime だけを直しても、Windows と同じ経路にはならないと見られる。
    - 他の exit 経路(`0x4072b0` の 4 か所)は、非 0 のコード(0xe7・0xd2・0xd9)かテーブルの値で、ExitProcess(0) の経路ではない(実測の範囲)。
    - 停止した DllMain は reason 1(プロセスへの接続)で、スレッドの通知(reason 2・3)の経路ではない(`dbg-dllmain enter idx=7 reason=1`)。
@@ -53,7 +53,7 @@ project: signature-studio/3
 
 ## 2 回目の試行で分かったこと
 
-- 2 回目: run 45436306690(job「作業 #1372」、判定の段)。作業者の受け入れは通った(commit `a3880663`。Exoplanet・DEDZII とも `error` null・`state` engine-idle・`quantaWhilePlaying` 1 以上)。判定の段が 18:11:51Z に落ちた。runner の値。
+- 2 回目: run 45436306690(job「作業 #1372」、判定ステップ)。作業者の受け入れは通った(commit `a3880663`。Exoplanet・DEDZII とも `error` null・`state` engine-idle・`quantaWhilePlaying` 1 以上)。判定ステップが 18:11:51Z に落ちた。runner の値。
 - 判定の取り直し(run のログ。実測):
   - ビルドと `fe-build bundle` は通った。起動確認(`boot.json`)は engine-idle。判定の行: `judge: 起動確認の結果: {"state":"engine-idle","error":null,"standIn":false,"elapsedMs":11228}`。ログの engine-idle の行は 18:10:36Z と 18:11:19Z に出ている。
   - Exoplanet の計測は 18:11:43Z の trace の行で終わった。DEDZII の計測は出力が無いまま、18:11:51Z に `judge: 受け入れコマンドが失敗した` で落ちた。
@@ -67,7 +67,7 @@ project: signature-studio/3
   - 続きの seed は、`lift/crates/fe-lift/src/main.rs` の `extra_seeds`(45 行)が、`--seeds` が無くても常に足す。前回の候補 (b)(`--seeds` の行)は効かない見込み。
   - RVA は base に依らない。`0x6ac13a0` − 旧 base `0x6800000`(判定の run の base。一覧の名前 `fruity_balance_x64.6800000` と同じ)= `0x2c13a0`。続きは `0x2c13c0`。
 - 前回の候補 (a)・(b) は、次の節の方針に置き換える。
-- 判定の段は計測の JSON を出さないため、落ちた理由が見えない。`guard/judge.sh` で計測の `error` を判定の出力に出すのは、ハーネスの別の Issue として切る案。
+- 判定ステップは計測の JSON を出さないため、落ちた理由が見えない。`guard/judge.sh` で計測の `error` を判定の出力に出すのは、ハーネスの別の Issue として切る案。
 
 ## 次にやること
 
@@ -75,10 +75,10 @@ project: signature-studio/3
    - hook 列(`none`・`existing`・`rva:` の RVA をちょうど 3 個)は、Delphi ランタイムが実行時に書き換える関数の印(`fe-lift --hook-points`。ガードと登録表が付く)。setjmp の入口は、その型ではない。`parse_hook` は 3 個に限るので、入口を足せない。
    - `omit`(8 列目。DLL の RVA を 16 進で、カンマ区切り。無いときは `-`)の RVA は、直接 wasm の一覧から外れ、C が残す。`run_list` は ok から hook 点と `omit` の両方を引く。`lowered-all` は一覧の和なので、C の lift に自動で入る。
    - Balance の行: `omit` は `0x2c13a0`。`hook` は `existing` のまま。ヘッダと `COLUMNS`・`parse_plugin` の列数を 8 にする。
-   - `lift/crates/fe-build/tests/plugins/*/plugin.tsv` の 2 件も 8 列に揃える。単体試験: `omit` の VA が一覧から外れる・列の数の誤りを拒む・RVA の形。
+   - `lift/crates/fe-build/tests/plugins/*/plugin.tsv` の 2 件も 8 列に揃える。単体テスト: `omit` の VA が一覧から外れる・列の数の誤りを拒む・RVA の形。
 2. 長期の注意(setjmp の入口。第 2 波の DLL にも同じ問題が出うる): 入口が setjmp を呼ぶ関数は、直接 wasm にしない、を自動で判定する。案: fe-wasmgen(fe-decode に依存済み)の `--report` で、`fe_decode::setjmp::landings` の `call_va` を含む関数の status を ok にしない。`run_list` が一覧から自動で外す。この Issue の範囲に入るなら入れる。入らなければ、報告に「次の Issue の案」と書く。
 3. 生成物で確かめる(ビルドの後): `lift/out-app/plugins/lists/lowered-balance.txt` に、入口(base + `0x2c13a0`)が無いこと。`lift/out-app/gen/src/*.c` に `fle_landing_push(&lj, UINT64_C(` で始まり、続き(base + `0x2c13c0`)を指す登録が 1 件あること。base は `lift/out-app/plugins/plugins.tsv` の値。
-4. 受け入れ(③。保つ): Exoplanet と DEDZII の両方で、`error` null・engine-idle・`quantaWhilePlaying` 1 以上。判定の段が落ちたら、その行を報告に貼る。
+4. 受け入れ(③。保つ): Exoplanet と DEDZII の両方で、`error` null・engine-idle・`quantaWhilePlaying` 1 以上。判定ステップが落ちたら、その行を報告に貼る。
 5. 変えるパス: `lift/crates/fe-build/src/plugins.rs`・`lift/plugins/fruity-balance/plugin.tsv`・`lift/crates/fe-build/tests/plugins/`(長期の案を入れるなら `lift/crates/fe-wasmgen/src/` の report も)。`lift/` を変えると main の deploy が動く。報告に書く。
 
 ## 読む物
@@ -130,7 +130,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 他のタスクとの関係
 
-- #1365(LockResource の段階 1)が前提。同じ `lift/runtime/fle_res.c`・`fle_realmod.c` を読む。
+- #1365(LockResource ステップ階 1)が前提。同じ `lift/runtime/fle_res.c`・`fle_realmod.c` を読む。
 - #1335・#1335(P3 の測定の入力)。
 - #1342・#1319(Fruity Balance と Fruity Filter の、起動後の取得)が、同じ経路を変えうる。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。
 - #1400(Sytrus を、同じ型で 1 プラグイン 1 wasm として届ける)は、この Issue の直しの後に入る(blocked by の関係は `#1400` 側に在る)。

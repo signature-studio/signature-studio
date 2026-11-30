@@ -1,6 +1,6 @@
 ---
 draft: "286"
-title: "像の領域を広げる(B1)と、行数の上限を上げる(B5): 外部プラグイン(HeartCore 103 MB ほか)と大きな内蔵プラグインが入る領域にする"
+title: "イメージ領域を広げる(B1)と、行数の上限を上げる(B5): 外部プラグイン(HeartCore 103 MB ほか)と大きな内蔵プラグインが入る領域にする"
 type: "Task"
 milestone: "M5 内蔵のエフェクトとインストゥルメント"
 parent: "021"
@@ -13,16 +13,16 @@ project: "signature-studio/3"
 
 ## 目的
 
-外部プラグイン(Fresh Air・GClip・Kilohearts 系)と、大きな内蔵プラグインを、1 つの 32 ビットの address space に入れられるようにする。そのために、(a) プラグインの像の領域の上限(`GLOBAL_BASE`)を上げ、(b) 1 つの build に入れられる像の数の上限(行数の上限。今は 192)を上げる。製品の動作(起動・流れ・プラグインの再生)は変えない。
+外部プラグイン(Fresh Air・GClip・Kilohearts 系)と、大きな内蔵プラグインを、1 つの 32 ビットの address space に入れられるようにする。そのために、(a) プラグインのイメージ領域の上限(`GLOBAL_BASE`)を上げ、(b) 1 つの build に入れられるイメージの数の上限(行数の上限。今は 192)を上げる。製品の動作(起動・流れ・プラグインの再生)は変えない。
 
 ## 背景
 
-- 所見 `pm-work/findings/plugin-architecture-limits.md` の 2 節(B)。像の領域は、Balance の基底 0xC1D0000 から `GLOBAL_BASE`(今は 0x3AFD0000 = 989,659,136 B)までの 786,432,000 B。第 2 波までの 165 行で、残りは 21,889,024 B(2.8%)。
+- 所見 `pm-work/findings/plugin-architecture-limits.md` の 2 節(B)。イメージ領域は、Balance の基底 0xC1D0000 から `GLOBAL_BASE`(今は 0x3AFD0000 = 989,659,136 B)までの 786,432,000 B。第 2 波までの 165 行で、残りは 21,889,024 B(2.8%)。
 - 入れたい物: Kilohearts 系の共有コア `HeartCore.core_64`(SizeOfImage 約 103 MB)と、Fresh Air の共有コア(SizeOfImage 約 36.8 MB)。値は所見 `pm-work/findings/external-inventory-2026-11.md` による。残りの 21.9 MB では入らない。
-- 基底の割り当て(`lift/crates/fe-build/src/plugins.rs` の `assign_bases`)は、像を Balance の基底から 64 KiB 単位で詰め、`GLOBAL_BASE` を超えると止まる。生成コードは基底の番地を定数で含むため、既存の像の番地は変えてはならない。この変更では、割り当ての式は変えず、上限の定数だけを上げる。
+- 基底の割り当て(`lift/crates/fe-build/src/plugins.rs` の `assign_bases`)は、イメージを Balance の基底から 64 KiB 単位で詰め、`GLOBAL_BASE` を超えると止まる。生成コードは基底のアドレスを定数で含むため、既存のイメージのアドレスは変えてはならない。この変更では、割り当ての式は変えず、上限の定数だけを上げる。
 - 2 GiB の手前に保つ。0x48000000 は 1,207,959,552 B。所見の上界(データとヒープ 788,398,080 B)を足しても、2 GiB(2,147,483,648 B)に 151,126,016 B の余りがある。2 GiB を越えると、ページの符号つき読み(`app/src/engine/worker.ts` など)の監査が要る(所見 2.8)。
 - 行数の上限は 4 箇所: `lift/runtime/fle_realmod.c` の `RM_MAX 192`、`lift/runtime/fle_cursor.c` の `SHARED_MODULE_REALMODS 192`、`lift/harness/two/main_two.c` の `MAIN_REAL_MAX 192`(配列の大きさだけを決める)、`lift/runtime/fle_seh.c` の `IMG_MAX 193`。`plugins.rs` の `generate` も、`fixed.len() + dlls.len() > limit` で止める。
-- ハンドルの番地: `lift/runtime/fle_loadimage.h` は、モジュールごとの番地の幅を `FLE_LI_REALMOD_STRIDE`(0x1000)とし、領域を `FLE_LI_REGION_SIZE`(0x100000 = 1 MiB)とする。1 MiB ÷ 0x1000 = 256 で、512 行には足りない。コメントの前提は「高々 16 モジュール」。
+- ハンドルのアドレス: `lift/runtime/fle_loadimage.h` は、モジュールごとのアドレスの幅を `FLE_LI_REALMOD_STRIDE`(0x1000)とし、領域を `FLE_LI_REGION_SIZE`(0x100000 = 1 MiB)とする。1 MiB ÷ 0x1000 = 256 で、512 行には足りない。コメントの前提は「高々 16 モジュール」。
 - 関連: #{{287}}(プラグインの C 化した部分の分離)は、同じ `plugins.rs` に触れる。
 
 ## 読む物
@@ -37,17 +37,17 @@ project: "signature-studio/3"
 
 ### 1. 変更の前の値を測る
 
-- HEAD の木で、`npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`rm -rf lift/out-app/b2d-src lift/out-app/gen`、`node tools/place-plugin-dlls.mjs`、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle` を行い、起動確認(elapsedMs)と流れ A〜D(preBootBytes・elapsedMs)を所見に書く。
+- HEAD のツリーで、`npm run build --prefix app`、`cargo build --release --locked --manifest-path lift/Cargo.toml`、`rm -rf lift/out-app/b2d-src lift/out-app/gen`、`node tools/place-plugin-dlls.mjs`、`lift/target/release/fe-build engine`、`lift/target/release/fe-build bundle` を行い、起動確認(elapsedMs)と流れ A〜D(preBootBytes・elapsedMs)を所見に書く。
 - build は 1 回 60〜90 分かかる。作業の時間の内に入れる。時間が足りなければ、この測定を省き、所見に「確認できない」と理由を書く。
 
-### 2. 上限と番地を直す
+### 2. 上限とアドレスを直す
 
 - `GLOBAL_BASE` を `0x48000000`(1,207,959,552 B)にする。`plugins.rs` の定数と、`lift/harness/web/link.rsp` の `-sGLOBAL_BASE` を同じ値にする。`-sINITIAL_MEMORY` は `GLOBAL_BASE` + 384 MiB(1,610,612,736 B)。`-sMAXIMUM_MEMORY` は 4 GiB のまま。
 - 行数の上限を 192 から 512 にする: `RM_MAX`・`SHARED_MODULE_REALMODS`・`MAIN_REAL_MAX` を 512、`IMG_MAX` を 513 にし、`plugins.rs` の `generate` の検査も合わせる。
-- ハンドルの番地を 512 行に合わせる(`fle_loadimage.h` の `FLE_LI_REALMOD_STRIDE` と `FLE_LI_REGION_SIZE`、`fle_cursor.c` の共有モジュールの番地)。既存の番地(`fle_cursor.h`・`fle_gdi.h`・`fle_gdc.h` の領域)と重ならないこと。番地の式を所見に書く。
+- ハンドルのアドレスを 512 行に合わせる(`fle_loadimage.h` の `FLE_LI_REALMOD_STRIDE` と `FLE_LI_REGION_SIZE`、`fle_cursor.c` の共有モジュールのアドレス)。既存のアドレス(`fle_cursor.h`・`fle_gdi.h`・`fle_gdc.h` の領域)と重ならないこと。アドレスの式を所見に書く。
 - 配列の大きさ・メモリの使用量が行数に比例して増える箇所は、見積りを所見に書く。
 
-### 3. 試験を新しい領域に合わせる
+### 3. テストを新しい領域に合わせる
 
 - `lift/crates/fe-build/src/plugins.rs` の `the_second_wave_is_160_dlls_and_fits_the_image_area`(`wave_total` の期待の値)と、`the_second_wave_with_its_data_fits_the_limits` の期待の定数を、新しい領域に合わせて直す。期待を弱めない(比べる上限の式を直し、期待の値は測った値に直す)。
 - `start_up_the_measured_data_and_heap_end_below_2_gib` は残す(`GLOBAL_BASE` + 測った上界 < 2 GiB)。
@@ -61,7 +61,7 @@ project: "signature-studio/3"
 
 ### 5. 所見 `pm-work/findings/image-area-b1.md`
 
-- 変更の前と後の表(`GLOBAL_BASE`・像の領域・残り・行数)、heap の余裕、行数の見積り、番地の式、確認できなかった物(理由つき)。
+- 変更の前と後の表(`GLOBAL_BASE`・イメージ領域・残り・行数)、heap の余裕、行数の見積り、アドレスの式、確認できなかった物(理由つき)。
 
 ## 受け入れ
 
@@ -74,26 +74,26 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 流れ A〜D(`tools/smoke/welcome-flow.mjs`): 4 行が揃い、条件(error・state・standIn・trapped・hostErrors・opened・preBootBytes)が通る。B と D は welcomeClosed が true。`preBootBytes` の上限は `pm-work/findings/wave2-round2.md` の `startup-cap-bytes`。
 - `plugin-run`(Fruity Balance・Fruity Filter): 2 行。`instantiated`・`processed` が true、`error`・`engineStop` が null。
 - `smoke/file-open-demo`(DPR 1・2): 全行の error が null、各シナリオの ok が true、engineStops が 0。
-- 試験(上の 2 件を除く)・`test -f pm-work/findings/image-area-b1.md`・`npm test --prefix app`・`bash guard/scan.sh` の指摘が 0 件。
+- テスト(上の 2 件を除く)・`test -f pm-work/findings/image-area-b1.md`・`npm test --prefix app`・`bash guard/scan.sh` の指摘が 0 件。
 
 ## 報告の規則
 
 - 1 行目は「実エンジン: <何を実行し、どの出力を観測したか>」で始める。測定の値には「runner の値」と書く。
-- 報告に書く: (a) 変更の前と後の `GLOBAL_BASE`・像の領域・残り(MB)、(b) データとヒープの上界、(c) elapsedMs・preBootBytes の前後の値、(d) 流れ A〜D・plugin-run・file-open-demo の結果、(e) 上の 2 件の試験の結果、(f) 番地の式と、配列の見積り、(g) 確認できなかった物(理由つき)。
+- 報告に書く: (a) 変更の前と後の `GLOBAL_BASE`・イメージ領域・残り(MB)、(b) データとヒープの上界、(c) elapsedMs・preBootBytes の前後の値、(d) 流れ A〜D・plugin-run・file-open-demo の結果、(e) 上の 2 件のテストの結果、(f) アドレスの式と、配列の見積り、(g) 確認できなかった物(理由つき)。
 - 「達成」「直った」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
 - `lift/` に触れるため、判定が通って push されると `deploy.yml` が動く。報告の末尾に書く。
 
 ## 作業の進め方
 
 - 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-- 作業を始めてから **3 時間 15 分** を過ぎたら、受け入れが通らなくても、作業ツリーを commit し、所見と報告を書いて終える(判定の段が約 2 時間 30 分かかり、3 時間 30 分を超えるとジョブの上限で取り消される)。
-- build(`fe-build engine`)は、変更の前に 1 回(測定)、変更の後に 1 回。判定の段が受け入れで 1 回行うので、計 3 回になりうる。`fe-build engine` は 90 分を超えることがある。超えそうなら、設計・測った値・次の手順を所見に書いて commit し、終える。
+- 作業を始めてから **3 時間 15 分** を過ぎたら、受け入れが通らなくても、作業ツリーを commit し、所見と報告を書いて終える(判定ステップが約 2 時間 30 分かかり、3 時間 30 分を超えるとジョブの上限で取り消される)。
+- build(`fe-build engine`)は、変更の前に 1 回(測定)、変更の後に 1 回。判定ステップが受け入れで 1 回行うので、計 3 回になりうる。`fe-build engine` は 90 分を超えることがある。超えそうなら、設計・測った値・次の手順を所見に書いて commit し、終える。
 - 長いコマンドは前景で直接実行し、シェルツールの `timeout` 引数は 5400000 以下にする。背景で起動して、終わりを待たない。
 - 段ごとに commit する。`git add` は、変えたファイルを 1 つずつ指定する。未 commit の変更を残さない。sleep・`&`・先頭の `timeout` は使わない。
 
 ## 制約
 
-- 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・旗を足さない。上限は定数にし、オプションにしない。
+- 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・フラグを足さない。上限は定数にし、オプションにしない。
 - Python と OCR を使わない。
 - ベンダー名と Cloudflare の識別子を、ファイルにも報告にも書かない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author`・`GIT_*` を使わない。commit と所見に AI の署名の行を付けない。`[skip ci]` を書かない。

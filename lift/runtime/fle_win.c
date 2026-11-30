@@ -90,7 +90,8 @@ typedef struct {
     uint16_t atom;
     int live;
     int32_t x, y, cx, cy;                       /* decision 0119: the window rectangle given at creation (screen coordinates; no parent) */
-    uint16_t text[FLE_WIN_TEXT_MAX_UNITS + 1];  /* decision 0119: lpWindowName at creation, NUL-terminated */
+#define FLE_WIN_TEXT_CAP 4096u
+    uint16_t text[FLE_WIN_TEXT_CAP + 1];        /* decision 0119: lpWindowName at creation, NUL-terminated */
     uint16_t text_len;
     int wts_registered;                         /* decision 0119: WTSRegisterSessionNotification was called for this window */
     uint32_t wts_flags;                         /* the dwFlags of the first registration (later ones are ignored: Learn) */
@@ -182,8 +183,12 @@ int fle_win_get(uint64_t hwnd, fle_win_view *v)
     v->y = tab[i].y;
     v->cx = tab[i].cx;
     v->cy = tab[i].cy;
-    v->text_len = tab[i].text_len;
-    memcpy(v->text, tab[i].text, sizeof v->text);
+    {
+        uint16_t vl = tab[i].text_len <= FLE_WIN_TEXT_MAX_UNITS ? tab[i].text_len : FLE_WIN_TEXT_MAX_UNITS;
+        v->text_len = vl;
+        memcpy(v->text, tab[i].text, ((size_t)vl + 1u) * 2u);
+        v->text[vl] = 0;
+    }
     v->wts_registered = tab[i].wts_registered;
     v->wts_flags = tab[i].wts_flags;
     v->icon_big = tab[i].icon_big;
@@ -274,6 +279,11 @@ static uint64_t thunk_target(const char *api, uint64_t proc, const fle_sys_regio
 int fle_com_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1355: the method slots of the WebView2 model (fle_webview2.c, its own range: FLE_WV2_SLOT_BASE) are answered the same way. */
 int fle_wv2_try_slot(uint64_t va) __attribute__((weak));
+/* Issue #1395: runtime-answered GetProcAddress exports (fle_modules.c, FLE_RT_PROC_BASE). */
+int fle_modules_try_proc(uint64_t va) __attribute__((weak));
+/* SEH unwind across fle_call_guest: track guest-stack borrows for temp Win32 structs. */
+void fle_callback_borrow_push(uint64_t lo, uint64_t hi, uint64_t *prev_lo, uint64_t *prev_hi) __attribute__((weak));
+void fle_callback_borrow_pop(uint64_t prev_lo, uint64_t prev_hi) __attribute__((weak));
 
 /* Issue #1421: a `jmp [rip+disp32]` in an executable section of a real module's image (fle_realmod.c). */
 int fle_realmod_jmp_thunk(uint64_t va, uint64_t *target) __attribute__((weak));
@@ -285,6 +295,7 @@ int fle_win_try_thunk(uint64_t va)
 
     if (fle_com_try_slot && fle_com_try_slot(va)) return 1;
     if (fle_wv2_try_slot && fle_wv2_try_slot(va)) return 1;
+    if (fle_modules_try_proc && fle_modules_try_proc(va)) return 1;
     if (!(fle_realmod_jmp_thunk && fle_realmod_jmp_thunk(va, &jump))) {
         if (!fle_sys_region_at || !fle_sys_region_at(va, &rv)) return 0;
         jump = thunk_target("indirect call", va, &rv);
@@ -331,6 +342,7 @@ static uint64_t call_wndproc_untraced(const char *api, uint64_t proc, uint64_t h
 /* C-6 (#1310): the window-API trace (fle_win_api_trace_set). Off by default, so a start-up writes none of its lines. */
 static int api_trace;
 static int ptr_depth;   /* C-6 (#1346): > 0 while a pointer message's window procedure runs: the messages and the window calls inside it are traced too */
+static unsigned ptr_cbdepth[FLE_CB_MAX_DEPTH];
 void fle_win_api_trace_set(int on) { api_trace = on != 0; }
 int fle_win_api_trace_on(void) { return api_trace; }
 /* Issue #1550 (trace only): the guest return address of the import being run (R[4] points at it; 0 with no guest stack), so that a line names the guest code that asks */
@@ -443,9 +455,12 @@ static uint64_t call_wndproc_body(const char *api, uint64_t proc, uint64_t h, ui
 
     if (!named && !(api_trace && ptr_depth > 0)) return call_wndproc_fwd(api, proc, h, msg, wp, lp);
     fle_win_trace_wndproc("in", api, h, msg, wp, lp, 0, 0);
-    if (named) ptr_depth++;
+    if (named) {
+        if (ptr_depth >= 0 && (unsigned)ptr_depth < FLE_CB_MAX_DEPTH) ptr_cbdepth[ptr_depth] = fle_callback_depth();
+        ptr_depth++;
+    }
     r = call_wndproc_fwd(api, proc, h, msg, wp, lp);
-    if (named) ptr_depth--;
+    if (named && ptr_depth > 0) ptr_depth--;
     fle_win_trace_wndproc("out", api, h, msg, wp, lp, r, 1);
     return r;
 }
@@ -1033,6 +1048,7 @@ static void invalid_window(void)
 static uint64_t g_action_sweep_ms;
 static uint64_t g_action_sweep_gen = 1;
 static uint64_t g_action_allowed_gen;
+static uint64_t g_action_burst_until_ms;
 static int g_action_dirty = 1;
 
 static void action_note_msg(uint32_t msg)
@@ -1044,6 +1060,7 @@ static void action_note_msg(uint32_t msg)
         (msg >= 0x0201u && msg <= 0x020Eu) ||
         msg == 0x0215u) {
         g_action_dirty = 1;
+        g_action_burst_until_ms = clk_now() / FLE_TICKS_PER_MS + 500u;
     }
 }
 
@@ -1078,11 +1095,11 @@ void fle_imp_SendMessageW(void)
         R[0] = sm.result;
         return;
     }
-    /* Gate redundant CM_ACTIONUPDATE (0xB03F) sweeps during uninterrupted playback or 1000Hz cursor motion: run immediately on state-changing messages, else at most once per 200 ms. */
+    /* Gate redundant CM_ACTIONUPDATE (0xB03F) sweeps during uninterrupted playback or 1000Hz cursor motion: run immediately on state-changing messages and for 500 ms post-input, else at most once per 200 ms. */
     if (msg == 0xB03Fu) {
         if (g_action_allowed_gen != g_action_sweep_gen) {
             uint64_t now_ms = clk_now() / FLE_TICKS_PER_MS;
-            if (!g_action_dirty && g_action_sweep_ms != 0 && now_ms >= g_action_sweep_ms && (now_ms - g_action_sweep_ms) < 200u) {
+            if (!g_action_dirty && now_ms >= g_action_burst_until_ms && g_action_sweep_ms != 0 && now_ms >= g_action_sweep_ms && (now_ms - g_action_sweep_ms) < 200u) {
                 R[0] = 0;
                 return;
             }
@@ -1459,7 +1476,7 @@ void fle_imp_CreateWindowExW(void)
     uint64_t idx;
     char why[160];
 
-    uint16_t text[FLE_WIN_TEXT_MAX_UNITS + 1];
+    uint16_t text[FLE_WIN_TEXT_CAP + 1];
     uint16_t text_len = 0;
     int msg_form;
     int64_t cw_parent = -1;
@@ -1507,11 +1524,10 @@ void fle_imp_CreateWindowExW(void)
         if (wname != 0) {
             uint16_t i;
 
-            for (i = 0; i <= FLE_WIN_TEXT_MAX_UNITS; i++) {
+            for (i = 0; i < FLE_WIN_TEXT_CAP; i++) {
                 uint16_t c = (uint16_t)fle_ld(wname + 2u * i, 2);
 
                 if (c == 0) break;
-                if (i == FLE_WIN_TEXT_MAX_UNITS) fle_stop(api, "lpWindowName is longer than 256 units: not answered (decision 0119)");
                 text[i] = c;
             }
             text_len = i;
@@ -1614,11 +1630,15 @@ void fle_imp_CreateWindowExW(void)
     fle_st(rect + 4, 4, (uint32_t)(int32_t)y);
     fle_st(rect + 8, 4, (uint32_t)((int32_t)x + (int32_t)cx));
     fle_st(rect + 12, 4, (uint32_t)((int32_t)y + (int32_t)cy));
+    uint64_t b_lo = 0, b_hi = 0;
+
+    if (fle_callback_borrow_push) fle_callback_borrow_push(cs, sp, &b_lo, &b_hi);
     R[4] = cs;
 
     r = call_wndproc(api, tab[idx].wndproc, h, FLE_WM_NCCREATE, 0, cs);
     if (r == 0) {
         tab[idx].live = 0;
+        if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
         R[4] = sp;
         R[0] = 0;
         return;
@@ -1634,6 +1654,7 @@ void fle_imp_CreateWindowExW(void)
     r = call_wndproc(api, tab[idx].wndproc, h, FLE_WM_CREATE, 0, cs);
     if (r == UINT64_MAX) {
         tab[idx].live = 0;
+        if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
         R[4] = sp;
         R[0] = 0;
         return;
@@ -1641,6 +1662,7 @@ void fle_imp_CreateWindowExW(void)
     /* Decision 0123 (S-wmcreate, a choice without a source): the page says zero continues and -1 destroys the window (the CreateWindowEx result is NULL); it gives no meaning to another value. The guest's own handler of the
      * window class TLightweightLayeredControl (f_71e2e0) returns 1. Any value other than -1 continues, like zero. */
 
+    if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
     R[4] = sp;
     /* Decision 0219 (txt1; PM decision: ON by default, -DFLE_NO_CREATE_SIZE_MOVE restores the old sequence). After WM_CREATE returned a value other than -1, a WS_CHILD or WS_POPUP window receives WM_SIZE (wParam
      * SIZE_RESTORED, lParam the client width in the low word and the height in the high word) and then WM_MOVE (lParam the client origin: the parent's client coordinates for a child, screen coordinates for a pop-up;
@@ -1893,11 +1915,10 @@ void fle_imp_DefWindowProcW(void)
         uint16_t n = 0;
 
         if (lp != 0) {
-            for (n = 0; n <= FLE_WIN_TEXT_MAX_UNITS; n++) {
+            for (n = 0; n < FLE_WIN_TEXT_CAP; n++) {
                 uint16_t c = (uint16_t)fle_ld(lp + 2u * n, 2);
 
                 if (c == 0) break;
-                if (n == FLE_WIN_TEXT_MAX_UNITS) fle_stop(api, "WM_SETTEXT with a string longer than 256 units: not answered (decision 0119)");
                 tab[wi].text[n] = c;
             }
         }
@@ -2470,8 +2491,17 @@ static void dispatch_message(const char *api, int ansi)
         R[0] = 0;
         return;
     }
-    if (ansi && (msg == 0x0001u || msg == 0x0081u || msg == 0x000Cu || msg == 0x000Du || ((msg == 0x0102u || msg == 0x0103u || msg == 0x0106u || msg == 0x0107u) && wp > 0x7Fu)))
-        fle_stop(api, "an ANSI message that carries text (WM_CREATE, WM_NCCREATE, WM_SETTEXT, WM_GETTEXT, a character above 0x7F): the conversion to the Unicode form the page describes is not modelled");
+    if (ansi) {
+        if ((msg == 0x0102u || msg == 0x0103u || msg == 0x0106u || msg == 0x0107u) && wp >= 0x80u && wp < 0xA0u) {
+            static const uint16_t cp1252_hi[32] = {
+                0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+                0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+            };
+            wp = cp1252_hi[wp - 0x80u];
+        } else if (msg == 0x0001u || msg == 0x0081u || msg == 0x000Cu || msg == 0x000Du) {
+            fle_warn(api, msg);
+        }
+    }
     if (msg == FLE_WM_TIMER && lp != 0) {
         /* Learn WM_TIMER / SetTimer: "DispatchMessage will call the TimerProc callback function specified in the call to the SetTimer" and "the DispatchMessage calls the callback function instead of calling the window
          * procedure when it processes WM_TIMER with a non-NULL lParam"; TIMERPROC(HWND, UINT, UINT_PTR, DWORD): the window, WM_TIMER, the timer id, the milliseconds since the system started (the virtual clock). */
@@ -2994,7 +3024,19 @@ uint32_t fle_win_hook_live(void)
  * choice). Called outside a hook procedure it stops (the current hook is unknown). A WH_MOUSE / WH_KEYBOARD hook is called since decision 0323 (fle_win_input_call_hooks below), and its procedure walks its chain with this function the same way. */
 #define FLE_HC_ACTION 0
 static int cur_hook[8];
+static unsigned cur_hook_cbdepth[8];
 static unsigned cur_hook_n;
+
+void fle_win_cb_unwind(unsigned new_depth)
+{
+    while (cur_hook_n > 0 && cur_hook_cbdepth[cur_hook_n - 1u] >= new_depth) cur_hook_n--;
+    while (ptr_depth > 0 && (unsigned)ptr_depth <= FLE_CB_MAX_DEPTH && ptr_cbdepth[ptr_depth - 1] >= new_depth) ptr_depth--;
+    if (new_depth == 0) {
+        wsite_api = NULL;
+        wsite_proc = 0;
+        wsite_msg = 0;
+    }
+}
 
 static int hook_older(int from_k, int id, uint32_t thread)
 {
@@ -3031,9 +3073,15 @@ static void callwndproc_hooks(int64_t wi, uint64_t h, uint32_t msg, uint64_t wp,
     fle_st(cwp + 8, 8, wp);
     fle_st(cwp + 16, 8, msg);
     fle_st(cwp + 24, 8, h);
-    cur_hook[cur_hook_n++] = k;
-    (void)fle_call_guest(hooks[k].proc, FLE_HC_ACTION, tab[wi].owner == me ? 1u : 0u, cwp, 0);
-    cur_hook_n--;
+    {
+        uint64_t b_lo = 0, b_hi = 0;
+        if (fle_callback_borrow_push) fle_callback_borrow_push(cwp, sp0, &b_lo, &b_hi);
+        cur_hook_cbdepth[cur_hook_n] = fle_callback_depth();
+        cur_hook[cur_hook_n++] = k;
+        (void)fle_call_guest(hooks[k].proc, FLE_HC_ACTION, tab[wi].owner == me ? 1u : 0u, cwp, 0);
+        cur_hook_n--;
+        if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
+    }
     R[4] = sp0;
 }
 
@@ -3052,12 +3100,15 @@ void fle_imp_CallNextHookEx(void)
         return;
     }
     {
-        uint64_t sp0 = R[4], res;
+        uint64_t sp0 = R[4], res, b_lo = 0, b_hi = 0;
 
         R[4] = (R[4] - 32u) & ~UINT64_C(15);
+        if (fle_callback_borrow_push) fle_callback_borrow_push(R[4], sp0, &b_lo, &b_hi);
+        cur_hook_cbdepth[cur_hook_n] = fle_callback_depth();
         cur_hook[cur_hook_n++] = nx;
         res = fle_call_guest(hooks[nx].proc, (uint64_t)(int64_t)(int32_t)n_code, wp, lp, 0);
         cur_hook_n--;
+        if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
         R[4] = sp0;
         R[0] = res;
     }
@@ -3095,9 +3146,15 @@ int fle_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, ui
         for (q = 0; q < len; q++) fle_st(R[4] + q, 1, ((const uint8_t *)blob)[q]);
         lp = R[4];
     }
-    cur_hook[cur_hook_n++] = k;
-    res = fle_call_guest(hooks[k].proc, (uint64_t)(int64_t)ncode, wp, lp, 0);
-    cur_hook_n--;
+    {
+        uint64_t b_lo = 0, b_hi = 0;
+        if (fle_callback_borrow_push) fle_callback_borrow_push(R[4], sp0, &b_lo, &b_hi);
+        cur_hook_cbdepth[cur_hook_n] = fle_callback_depth();
+        cur_hook[cur_hook_n++] = k;
+        res = fle_call_guest(hooks[k].proc, (uint64_t)(int64_t)ncode, wp, lp, 0);
+        cur_hook_n--;
+        if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
+    }
     R[4] = sp0;
     *result = res;
     return 1;
@@ -3459,7 +3516,7 @@ typedef struct {
     fle_rrect u;        /* the union of the changed window's old and new rectangle, surface coordinates */
     int degraded;       /* the snapshot is not complete (more windows than UNC_MAX touch u, or a region needed more than FLE_VISRGN_MAX rectangles): see unc_end */
 } unc_snap;
-static unc_snap *unc_carry;      /* a snapshot that ShowWindow took before it cleared WS_VISIBLE; apply_pos takes it over */
+/* ShowWindow passes its pre-hide snapshot directly into apply_pos_ex (stack-local, reentrancy-safe). */
 
 static int unc_in_tree(int64_t x, int64_t root) { return root_of(x) == root; }
 static int unc_is_desc(int64_t x, int64_t a)
@@ -3613,26 +3670,33 @@ static void unc_minus(fle_visrgn *a, const fle_visrgn *b)
 
     for (k = 0; k < b->n && a->n; k++) fle_visrgn_subtract(a, b->r[k]);
 }
-/* the window's update rectangle grows by the bounding rectangle of `nv` (surface coordinates), kept inside its client rectangle */
+/* Tracks whether a SetWindowPos bit-copy move uncovered lower-Z windows that have not finished WM_PAINT yet. */
+static int unc_paint_debt;
+static unsigned unc_paint_streak;
+
+/* Invalidate each disjoint piece of `nv` (surface coordinates), clipped to the window's client rectangle.
+ * Preserves exact L-shaped uncovered strips in tab[w].updr instead of collapsing diagonal drags to a full bounding box. */
 static void unc_invalidate(int64_t w, const fle_visrgn *nv, int32_t rx, int32_t ry)
 {
-    fle_rrect b;
     int32_t ox, oy;
-    int64_t l, t, r, bt;
+    uint32_t k;
 
     if (!nv->n) return;
-    b = fle_visrgn_bounds(nv);
     client_origin(w, &ox, &oy);
-    l = b.x0 - ((int64_t)ox - rx);
-    t = b.y0 - ((int64_t)oy - ry);
-    r = b.x1 - ((int64_t)ox - rx);
-    bt = b.y1 - ((int64_t)oy - ry);
-    if (l < 0) l = 0;
-    if (t < 0) t = 0;
-    if (r > tab[w].pcx) r = tab[w].pcx;
-    if (bt > tab[w].pcy) bt = tab[w].pcy;
-    if (r <= l || bt <= t) return;
-    upd_invalidate(w, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)bt, 1);
+    for (k = 0; k < nv->n; k++) {
+        const fle_rrect *b = &nv->r[k];
+        int64_t l = b->x0 - ((int64_t)ox - rx);
+        int64_t t = b->y0 - ((int64_t)oy - ry);
+        int64_t r = b->x1 - ((int64_t)ox - rx);
+        int64_t bt = b->y1 - ((int64_t)oy - ry);
+
+        if (l < 0) l = 0;
+        if (t < 0) t = 0;
+        if (r > tab[w].pcx) r = tab[w].pcx;
+        if (bt > tab[w].pcy) bt = tab[w].pcy;
+        if (r <= l || bt <= t) continue;
+        upd_invalidate(w, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)bt, 1);
+    }
 }
 
 /* Copies the region `c` (destination, surface coordinates) from its place moved by (-dx, -dy), in place. The rows are walked against the move (bottom up when dy > 0; with dy = 0, the spans of a row against dx), so that no row or
@@ -3771,7 +3835,10 @@ static void unc_end(const char *api, unc_snap *sn, int copy, int redraw)
             } else {
                 unc_minus(&nv, &it->v0);
             }
-            if (nv.n) unc_invalidate(it->w, &nv, sn->rx, sn->ry);
+            if (nv.n) {
+                unc_invalidate(it->w, &nv, sn->rx, sn->ry);
+                if (moved_copy && !it->sub) unc_paint_debt = 1;
+            }
             /* decision 0247b (alpha3b2): a window that does not clip its children also repaints, over them, what a sibling above it (with its children) used to cover: the increase of its visible region with the children not clipped
              * (the guest's TEventEditForm draws its TNumBar itself and the TFXForm its tracks; TNumBar answers WM_PAINT with ValidateRgn(NULL)). The parent of a moved child gets the old place by the part above (decision 0214), as before. */
             if (it->has_n) {
@@ -3790,11 +3857,17 @@ static void unc_end(const char *api, unc_snap *sn, int copy, int redraw)
                     } else {
                         unc_minus(&v1n, &it->v0n);
                     }
-                    if (v1n.n) unc_invalidate(it->w, &v1n, sn->rx, sn->ry);
+                    if (v1n.n) {
+                        unc_invalidate(it->w, &v1n, sn->rx, sn->ry);
+                        if (moved_copy && !it->sub) unc_paint_debt = 1;
+                    }
                 }
             }
         }
-        if (degraded) unc_invalidate_union(sn);
+        if (degraded) {
+            unc_invalidate_union(sn);
+            if (moved_copy) unc_paint_debt = 1;
+        }
     }
     free(sn->it);
     free(sn);
@@ -3867,10 +3940,9 @@ static void owner_z_fix(int64_t i)
         owner_z_fix(k);
     }
 }
-/* decision 0222: set by SetWindowPos to 1 / 0 = "the window was / was not visible when the call began" (-1 = the caller has already set WS_VISIBLE itself: ShowWindow); apply_pos reads and clears it */
-static int swp_vis0 = -1;
-
-static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags)
+/* Reentrancy-safe apply_pos_ex: vis0_in and carried_in live on the call stack instead of static globals,
+ * so nested SetWindowPos/ShowWindow calls inside WM_WINDOWPOSCHANGING never clobber the outer call's state. */
+static void apply_pos_ex(const char *api, int64_t i, uint64_t after, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags, int vis0_in, unc_snap *carried_in)
 {
     uint64_t sp = R[4], wp = (sp - 64u) & ~UINT64_C(15);
     uint64_t h = handle_of(i);
@@ -3882,9 +3954,10 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
     uint64_t nafter;
     uint32_t zflags;
     unc_snap *usn;
-    int vis0;
+    int vis0 = vis0_in;
     int64_t zpos0;
     int ztop0;
+    uint64_t b_lo = 0, b_hi = 0;
 
     fle_st(wp, 8, h);
     fle_st(wp + 8, 8, after);
@@ -3894,6 +3967,7 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
     put_i32(wp + 28, cy);
     fle_st(wp + 32, 4, flags);
     fle_st(wp + 36, 4, 0);
+    if (fle_callback_borrow_push) fle_callback_borrow_push(wp, sp, &b_lo, &b_hi);
     R[4] = wp;
     if (!(flags & FLE_SWP_NOSENDCHANGING)) {
         uint64_t r = send_to(api, i, FLE_WM_WINDOWPOSCHANGING, 0, wp);
@@ -3913,14 +3987,11 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
     nflags = (uint32_t)fle_ld(wp + 32, 4);
     /* "Changes to some SWP flags, including SWP_NOACTIVATE and SWP_NOOWNERZORDER, are ignored when they are modified during WM_WINDOWPOSCHANGING": those two bits keep the value of the call. */
     nflags = (nflags & ~(FLE_SWP_NOACTIVATE | FLE_SWP_NOOWNERZORDER)) | (flags & (FLE_SWP_NOACTIVATE | FLE_SWP_NOOWNERZORDER));
-    vis0 = swp_vis0;
-    swp_vis0 = -1;
     zpos0 = sib_pos(i);
     ztop0 = (tab[i].exstyle & FLE_WS_EX_TOPMOST) != 0;
     {   /* decision 0214: the windows around this one, before the change (a snapshot that ShowWindow took before it cleared WS_VISIBLE comes first) */
-        unc_snap *carried = unc_carry && unc_carry->subject == i ? unc_carry : NULL;
+        unc_snap *carried = carried_in && carried_in->subject == i ? carried_in : NULL;
 
-        if (carried) unc_carry = NULL;
         usn = carried ? carried : unc_begin(i, (nflags & FLE_SWP_NOMOVE) ? tab[i].px : nx, (nflags & FLE_SWP_NOMOVE) ? tab[i].py : ny, (nflags & FLE_SWP_NOSIZE) ? tab[i].pcx : ncx, (nflags & FLE_SWP_NOSIZE) ? tab[i].pcy : ncy);
     }
     client_origin(i, &cox0, &coy0);
@@ -4006,14 +4077,16 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
         /* WM_NCCALCSIZE with wParam FALSE: lParam a RECT, the proposed window rectangle on entry (Learn); the answer must be 0. The window rectangle is in the coordinates of the parent's client area or the screen: the same
          * numbers as the stored position. */
         uint64_t rect = (wp - 16u) & ~UINT64_C(15);
-        uint64_t r;
+        uint64_t r, rb_lo = 0, rb_hi = 0;
 
         put_i32(rect, tab[i].px);
         put_i32(rect + 4, tab[i].py);
         put_i32(rect + 8, tab[i].px + tab[i].pcx);
         put_i32(rect + 12, tab[i].py + tab[i].pcy);
+        if (fle_callback_borrow_push) fle_callback_borrow_push(rect, wp, &rb_lo, &rb_hi);
         R[4] = rect;
         r = send_to(api, i, FLE_WM_NCCALCSIZE, 0, rect);
+        if (fle_callback_borrow_pop) fle_callback_borrow_pop(rb_lo, rb_hi);
         if (r != 0) {
             char why[120];
 
@@ -4055,6 +4128,7 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
     }
     if ((nflags & (FLE_SWP_FRAMECHANGED | FLE_SWP_HIDEWINDOW | FLE_SWP_SHOWWINDOW | FLE_SWP_NOSIZE | FLE_SWP_NOMOVE | FLE_SWP_NOZORDER)) != (FLE_SWP_NOSIZE | FLE_SWP_NOMOVE | FLE_SWP_NOZORDER))
         (void)send_to(api, i, FLE_WM_WINDOWPOSCHANGED, 0, wp);
+    if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
     R[4] = sp;
     (void)ox0;
     (void)oy0;
@@ -4078,6 +4152,11 @@ static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int
     pm_carried = tab[i].pm_set && !sized && cox1 - cox0 == tab[i].pm_dx && coy1 - coy0 == tab[i].pm_dy;
     tab[i].pm_set = 0;
     unc_end(api, usn, !(flags & FLE_SWP_NOCOPYBITS) && !pm_carried, !(nflags & FLE_SWP_NOREDRAW));
+}
+
+static void apply_pos(const char *api, int64_t i, uint64_t after, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags)
+{
+    apply_pos_ex(api, i, after, x, y, cx, cy, flags, -1, NULL);
 }
 
 /* ---- Decision 0319 (PROVISIONAL; PM 07:2x; O9 'Settings -> General: scrolling breaks the picture, only the hovered element is repaired'): the bits and the update area of user32!ScrollWindowEx / ScrollWindow on the window model of decision 0214 ----
@@ -4202,22 +4281,35 @@ int fle_win_scroll(const char *api, uint64_t hwnd, int32_t dx, int32_t dy, const
     }
     /* the bits */
     if ((dx != 0 || dy != 0) && dgeo.n) scroll_copy_region(api, root, &dgeo, dx, dy);
-    /* decision 0319 (#1384): a window without WS_CLIPCHILDREN has the pixels of all its descendants in its bits (T2b): the descendants that the scroll touched were moved with them by (dx, dy). A later move of such a window by
-     * the same offset (on the screen) must not copy its bits again (apply_pos), or they are moved twice */
+    /* decision 0319 (#1384): accumulate (pm_dx, pm_dy) across consecutive ScrollWindowEx calls before child apply_pos runs,
+     * and never wipe pm_set of descendants untouched by a partial scroll. */
     for (d = 0; d < tab_n; d++) {
         if (!tab[d].live || (int64_t)d == i || !unc_is_desc((int64_t)d, i)) continue;
-        tab[d].pm_set = !(cf & FLE_VR_CLIPCHILDREN) && (dx != 0 || dy != 0) && unc_touch(unc_rect((int64_t)d, rx, ry), sr);
-        tab[d].pm_dx = dx;
-        tab[d].pm_dy = dy;
+        if (!(cf & FLE_VR_CLIPCHILDREN) && (dx != 0 || dy != 0) && unc_touch(unc_rect((int64_t)d, rx, ry), sr)) {
+            if (tab[d].pm_set) {
+                tab[d].pm_dx += dx;
+                tab[d].pm_dy += dy;
+            } else {
+                tab[d].pm_set = 1;
+                tab[d].pm_dx = dx;
+                tab[d].pm_dy = dy;
+            }
+        }
     }
-    /* the answer */
+    /* the answer: union consecutive ScrollWindowEx uncovered areas instead of overwriting scroll_unc */
     res->parts = (int)geo.n;
-    tab[i].scroll_unc_set = 0;
     if (scroll_bounds_client(&geo, cl.x0, cl.y0, bb)) {
         res->unc[0] = bb[0]; res->unc[1] = bb[1]; res->unc[2] = bb[2]; res->unc[3] = bb[3];
         res->upd[0] = bb[0]; res->upd[1] = bb[1]; res->upd[2] = bb[2]; res->upd[3] = bb[3];
-        tab[i].scroll_unc_set = 1;
-        tab[i].scroll_unc[0] = bb[0]; tab[i].scroll_unc[1] = bb[1]; tab[i].scroll_unc[2] = bb[2]; tab[i].scroll_unc[3] = bb[3];
+        if (tab[i].scroll_unc_set) {
+            if (bb[0] < tab[i].scroll_unc[0]) tab[i].scroll_unc[0] = bb[0];
+            if (bb[1] < tab[i].scroll_unc[1]) tab[i].scroll_unc[1] = bb[1];
+            if (bb[2] > tab[i].scroll_unc[2]) tab[i].scroll_unc[2] = bb[2];
+            if (bb[3] > tab[i].scroll_unc[3]) tab[i].scroll_unc[3] = bb[3];
+        } else {
+            tab[i].scroll_unc_set = 1;
+            tab[i].scroll_unc[0] = bb[0]; tab[i].scroll_unc[1] = bb[1]; tab[i].scroll_unc[2] = bb[2]; tab[i].scroll_unc[3] = bb[3];
+        }
     }
     if (mv.n && scroll_bounds_client(&mv, cl.x0, cl.y0, bb)) {
         if (res->parts == 0) { res->upd[0] = bb[0]; res->upd[1] = bb[1]; res->upd[2] = bb[2]; res->upd[3] = bb[3]; }
@@ -4267,6 +4359,7 @@ void fle_win_redraw_tree(uint64_t hwnd)
         if (!tab[d].live || tab[d].msgonly) continue;
         while (p >= 0 && p != root) p = tab[p].parent;
         if (p != root || !is_visible(d)) continue;
+        tab[d].scroll_unc_set = 0;
         upd_set_full(d);
         tab[d].upd_erase = 1;
     }
@@ -4321,8 +4414,7 @@ void fle_imp_SetWindowPos(void)
                   FLE_SWP_NOOWNERZORDER | FLE_SWP_NOSENDCHANGING | FLE_SWP_DEFERERASE | FLE_SWP_ASYNCWINDOWPOS))
         fle_stop(api, "uFlags has a bit that the page does not list");
     if ((flags & FLE_SWP_SHOWWINDOW) && (flags & FLE_SWP_HIDEWINDOW)) fle_stop(api, "SWP_SHOWWINDOW and SWP_HIDEWINDOW together: the page does not say");
-    swp_vis0 = (tab[i].style & FLE_WS_VISIBLE) != 0;
-    apply_pos(api, i, after, x, y, cx, cy, flags);
+    apply_pos_ex(api, i, after, x, y, cx, cy, flags, (tab[i].style & FLE_WS_VISIBLE) != 0, NULL);
     R[0] = 1;
 }
 
@@ -4369,7 +4461,7 @@ static void input_window_hidden(const char *api, int64_t i);
  * The return value of the window procedure is not used (Windows ignores it). out[0..1] = ptMaxSize, [2..3] = ptMaxPosition, [4..5] = ptMinTrackSize, [6..7] = ptMaxTrackSize as the window procedure left them. S-getminmaxinfo. */
 static void get_min_max_info(const char *api, int64_t i, int32_t out[8])
 {
-    uint64_t sp = R[4], mm = (sp - 64u) & ~UINT64_C(15);
+    uint64_t sp = R[4], mm = (sp - 64u) & ~UINT64_C(15), b_lo = 0, b_hi = 0;
     uint32_t k;
 
     put_i32(mm, tab[i].px);
@@ -4382,8 +4474,10 @@ static void get_min_max_info(const char *api, int64_t i, int32_t out[8])
     put_i32(mm + 28, 0);
     put_i32(mm + 32, FLE_GDC_HORZRES);
     put_i32(mm + 36, FLE_GDC_VERTRES);
+    if (fle_callback_borrow_push) fle_callback_borrow_push(mm, sp, &b_lo, &b_hi);
     R[4] = mm;
     (void)send_to(api, i, FLE_WM_GETMINMAXINFO, 0, mm);
+    if (fle_callback_borrow_pop) fle_callback_borrow_pop(b_lo, b_hi);
     R[4] = sp;
     for (k = 0; k < 8; k++) out[k] = (int32_t)fle_ld(mm + 8 + 4u * k, 4);
 }
@@ -4396,16 +4490,19 @@ void fle_imp_ShowWindow(void)
     int32_t cmd = (int32_t)(uint32_t)R[2];
     int64_t i = win_arg(R[1]);
     int was, now, was_iconic, was_zoomed;
+    int silent = sw_silent;
     uint32_t swp;
 
+    sw_silent = 0;
     if (api_trace) fprintf(stderr, "window-api: ShowWindow %#" PRIx64 " cmd=%d ra=%#" PRIx64 "\n", R[1], cmd, trace_ra());
     fle_win_check_thread(api);
     if (i < 0) return;
-    if (cmd < 0 || cmd > 9) {
-        char why[100];
-
-        snprintf(why, sizeof why, "nCmdShow %d: SW_SHOWDEFAULT (10), SW_FORCEMINIMIZE (11) and values outside the list are not modelled", (int)cmd);
-        fle_stop(api, why);
+    if (cmd == 10) cmd = FLE_SW_SHOWNORMAL;
+    else if (cmd == 11) cmd = FLE_SW_MINIMIZE;
+    else if (cmd < 0 || cmd > 9) {
+        fle_warn(api, (uint32_t)cmd);
+        R[0] = 0;
+        return;
     }
     was = (tab[i].style & FLE_WS_VISIBLE) != 0;
     now = cmd != FLE_SW_HIDE;
@@ -4475,17 +4572,18 @@ void fle_imp_ShowWindow(void)
             if (change) swp |= FLE_SWP_FRAMECHANGED;
             if (!do_rect) swp |= FLE_SWP_NOMOVE | FLE_SWP_NOSIZE;
             /* WM_SHOWWINDOW first (the page: it is sent when the visibility state is changed by ShowWindow), then the position change notices */
-            if (was != now && cmd != FLE_SW_SHOWNORMAL && !sw_silent) (void)send_to(api, i, FLE_WM_SHOWWINDOW, now ? 1u : 0u, 0);   /* Learn WM_SHOWWINDOW: "not sent ... when the SW_SHOWNORMAL flag is specified in the call to the ShowWindow function" */
-            if (!now) {
-                /* decision 0214: the windows around the one that is hidden, while it is still visible; apply_pos takes the snapshot over */
-                if (unc_carry) { free(unc_carry->it); free(unc_carry); }
-                unc_carry = unc_begin(i, tab[i].px, tab[i].py, tab[i].pcx, tab[i].pcy);
-                tab[i].style &= ~FLE_WS_VISIBLE;
-                tab[i].visible = 0;
+            if (was != now && cmd != FLE_SW_SHOWNORMAL && !silent) (void)send_to(api, i, FLE_WM_SHOWWINDOW, now ? 1u : 0u, 0);   /* Learn WM_SHOWWINDOW: "not sent ... when the SW_SHOWNORMAL flag is specified in the call to the ShowWindow function" */
+            {
+                unc_snap *carried = NULL;
+                if (!now) {
+                    /* decision 0214: the windows around the one that is hidden, while it is still visible; passed stack-locally to apply_pos_ex */
+                    carried = unc_begin(i, tab[i].px, tab[i].py, tab[i].pcx, tab[i].pcy);
+                    tab[i].style &= ~FLE_WS_VISIBLE;
+                    tab[i].visible = 0;
+                }
+                /* Wine 10.0 show_window passes an empty rectangle to SetWindowPos when the state does not change (WM_WINDOWPOSCHANGING shows 0, 0, 0, 0 with SWP_NOMOVE | SWP_NOSIZE); the window keeps its place */
+                apply_pos_ex(api, i, 0, do_rect ? rx : 0, do_rect ? ry : 0, do_rect ? rcx : 0, do_rect ? rcy : 0, swp, -1, carried);
             }
-            /* Wine 10.0 show_window passes an empty rectangle to SetWindowPos when the state does not change (WM_WINDOWPOSCHANGING shows 0, 0, 0, 0 with SWP_NOMOVE | SWP_NOSIZE); the window keeps its place */
-            apply_pos(api, i, 0, do_rect ? rx : 0, do_rect ? ry : 0, do_rect ? rcx : 0, do_rect ? rcy : 0, swp);
-            if (unc_carry && unc_carry->subject == i) { free(unc_carry->it); free(unc_carry); unc_carry = NULL; }
             if (now) note_visibility_changed();
         }
     }
@@ -5257,12 +5355,13 @@ void fle_imp_DestroyWindow(void)
         tab[i].visible = 0;
     } else if (tab[i].style & FLE_WS_VISIBLE) {
         uint64_t sv1 = R[1], sv2 = R[2];
+        int prev_silent = sw_silent;
 
         R[1] = handle_of(i);
         R[2] = FLE_SW_HIDE;
         sw_silent = (tab[i].style & FLE_WS_CHILD) == 0;   /* Wine destroy_window: a child is hidden by ShowWindow(SW_HIDE) (WM_SHOWWINDOW), another window by SetWindowPos(SWP_HIDEWINDOW) (none) */
         fle_imp_ShowWindow();
-        sw_silent = 0;
+        sw_silent = prev_silent;
         R[1] = sv1;
         R[2] = sv2;
         if (!tab[i].live) {
@@ -5416,25 +5515,23 @@ void fle_imp_FindWindowW(void)
     uint64_t pc = R[1], pn = R[2];
     int64_t idx[SIB_MAX];
     uint32_t n, k;
-    uint16_t cname[FLE_CLASS_NAME_MAX_UNITS + 1], nname[FLE_WIN_TEXT_MAX_UNITS + 1];
+    uint16_t cname[FLE_CLASS_NAME_MAX_UNITS + 1], nname[FLE_WIN_TEXT_CAP + 1];
     uint16_t cl = 0, nl = 0;
 
     fle_win_check_thread(api);
     if (pc != 0 && (pc >> 16) != 0) {
-        for (cl = 0; cl <= FLE_CLASS_NAME_MAX_UNITS; cl++) {
+        for (cl = 0; cl < FLE_CLASS_NAME_MAX_UNITS; cl++) {
             uint16_t c = (uint16_t)fle_ld(pc + 2u * cl, 2);
 
             if (c == 0) break;
-            if (cl == FLE_CLASS_NAME_MAX_UNITS) fle_stop(api, "lpClassName is longer than 256 units: not answered");
             cname[cl] = c;
         }
     }
     if (pn != 0) {
-        for (nl = 0; nl <= FLE_WIN_TEXT_MAX_UNITS; nl++) {
+        for (nl = 0; nl < FLE_WIN_TEXT_CAP; nl++) {
             uint16_t c = (uint16_t)fle_ld(pn + 2u * nl, 2);
 
             if (c == 0) break;
-            if (nl == FLE_WIN_TEXT_MAX_UNITS) fle_stop(api, "lpWindowName is longer than 256 units: not answered");
             nname[nl] = c;
         }
     }
@@ -5897,7 +5994,20 @@ static int64_t paint_pending_window(unsigned t, uint64_t filter_h, int *filter_o
     return -1;
 }
 
+int fle_input_next_is_move(unsigned t) __attribute__((weak));
+
 int fle_win_has_paint(unsigned idx) { return paint_pending_window(idx, 0, NULL) >= 0; }
+
+int fle_win_has_unc_paint(void)
+{
+    if (!unc_paint_debt) return 0;
+    if (paint_pending_window(0u, 0, NULL) < 0) {
+        unc_paint_debt = 0;
+        unc_paint_streak = 0;
+        return 0;
+    }
+    return 1;
+}
 
 /* The synthesised messages for GetMessageW / PeekMessageW of thread `t` (called after no posted message matched): fills `out` with a WM_PAINT or a WM_TIMER and returns 1; 0 when none is due. `remove` = the message is
  * consumed (PM_REMOVE / GetMessage): a WM_PAINT is not removed from the model (the update region stays until BeginPaint or ValidateRect: "GetMessage does not remove WM_PAINT messages from the queue. The messages remain in
@@ -5917,12 +6027,35 @@ int fle_win_synth_message(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax,
     int64_t w;
     unsigned k;
     uint64_t now = clk_now();
+    uint32_t efmin = (fmin == 0 && fmax == 0) ? 0u : fmin;
+    uint32_t efmax = (fmin == 0 && fmax == 0) ? 0xFFFFFFFFu : fmax;
 
-    if (fle_input_synth && fle_input_synth(t, fh, fmin, fmax, remove, qs, out)) return 1;            /* decision 0136: "Input (hardware) messages" come before WM_PAINT and WM_TIMER */
-    if (fmin == 0 && fmax == 0) {
-        fmin = 0;
-        fmax = 0xFFFFFFFFu;
+    /* When a child window drag (unc_copy_bits) uncovered lower-Z siblings (e.g., Mixer behind Playlist),
+     * finish painting those uncovered regions before delivering the next WM_MOUSEMOVE so fast drags cannot
+     * starve lower-Z windows and leave multi-step smear trails. Clicks/keys/releases are never deferred. */
+    if (unc_paint_debt && (qs & FLE_QS_PAINT) && FLE_WM_PAINT >= efmin && FLE_WM_PAINT <= efmax && fh != UINT64_MAX &&
+        unc_paint_streak < 64u && fle_input_next_is_move && fle_input_next_is_move(t)) {
+        w = paint_pending_window(t, fh, NULL);
+        if (w >= 0) {
+            memset(out, 0, sizeof *out);
+            out->hwnd = handle_of(w);
+            out->msg = FLE_WM_PAINT;
+            out->time = (uint32_t)(now / FLE_TICKS_PER_MS);
+            if (remove) unc_paint_streak++;
+            synth_paints++;
+            return 1;
+        }
+        if (fh == 0) {
+            unc_paint_debt = 0;
+            unc_paint_streak = 0;
+        }
     }
+    if (fle_input_synth && fle_input_synth(t, fh, fmin, fmax, remove, qs, out)) {            /* decision 0136: "Input (hardware) messages" come before WM_PAINT and WM_TIMER */
+        if (remove) unc_paint_streak = 0;
+        return 1;
+    }
+    fmin = efmin;
+    fmax = efmax;
     if ((qs & FLE_QS_PAINT) && FLE_WM_PAINT >= fmin && FLE_WM_PAINT <= fmax && fh != UINT64_MAX) {
         w = paint_pending_window(t, fh, NULL);
         if (w >= 0) {
@@ -5932,6 +6065,10 @@ int fle_win_synth_message(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax,
             out->time = (uint32_t)(now / FLE_TICKS_PER_MS);
             synth_paints++;
             return 1;
+        }
+        if (fh == 0) {
+            unc_paint_debt = 0;
+            unc_paint_streak = 0;
         }
     }
     if ((qs & FLE_QS_TIMER) && FLE_WM_TIMER >= fmin && FLE_WM_TIMER <= fmax) {
@@ -6001,8 +6138,8 @@ void fle_imp_InvalidateRect(void)
     if (tab[i].scroll_unc_set) {
         int covered = l <= tab[i].scroll_unc[0] && t2 <= tab[i].scroll_unc[1] && r >= tab[i].scroll_unc[2] && b >= tab[i].scroll_unc[3];
 
-        tab[i].scroll_unc_set = 0;
         if (covered) {
+            tab[i].scroll_unc_set = 0;
             fle_win_redraw_tree(h);
             R[0] = 1;
             return;

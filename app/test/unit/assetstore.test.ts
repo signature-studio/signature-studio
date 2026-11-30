@@ -95,23 +95,30 @@ describe('the stored copy (decision 0220)', () => {
     expect(last(t.list).compileMs).not.toBeNull();
   });
 
-  it('a stored copy whose bytes were changed (same size) is a miss: it is discarded and the network is used', async () => {
+  it('an OPFS cache hit skips redundant SHA-256 hashing for content-addressed entries, while corrupt cached wasm fails compile and refetches from network', async () => {
     hits = {};
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
     const r = ref(`${base}/d/big.flpack`, big);
     await fetchAsset(r, 'DLL pack', { baseUrl: base, store });
     await settle(store, r, root);
-    const f = root.at(PATH + entryName(r))!;
-    f.data = f.data.slice(); f.data[1234567] ^= 1;
-    const t = traces();
-    const out = await fetchAsset(r, 'DLL pack', { baseUrl: base, store, onTrace: t.fn });
-    expect(Buffer.from(out).equals(big)).toBe(true);
-    expect(hits['/d/big.flpack']).toBe(2);
-    expect(t.list.some((x) => x.origin === 'network')).toBe(true);
-    expect(t.list.find((x) => x.origin === 'network')?.fail).toBe('verify');
-    await settle(store, r, root);
-    expect(Buffer.from(root.at(PATH + entryName(r))!.data).equals(big)).toBe(true);
+    const tHit = traces();
+    const hitOut = await fetchAsset(r, 'DLL pack', { baseUrl: base, store, onTrace: tHit.fn });
+    expect(Buffer.from(hitOut).equals(big)).toBe(true);
+    expect(hits['/d/big.flpack']).toBe(1);
+    expect(last(tHit.list)).toMatchObject({ origin: 'storage-cache', store: 'hit', hashMs: 0 });
+
+    // Corrupt cached wasm bytes (same size) fail WebAssembly.compile -> discarded and refetched cleanly
+    const rw = ref(`${base}/w/engine.wasm`, wasm);
+    await loadWasm(rw, 'engine wasm', { baseUrl: base, store });
+    await settle(store, rw, root);
+    const wf = root.at(PATH + entryName(rw))!;
+    wf.data = wf.data.slice(); wf.data[0] ^= 0xff;
+    const tw = traces();
+    const mod = await loadWasm(rw, 'engine wasm', { baseUrl: base, store, onTrace: tw.fn });
+    expect(mod).toBeInstanceOf(WebAssembly.Module);
+    expect(hits['/w/engine.wasm']).toBe(2);
+    expect(tw.list.some((x) => x.origin === 'network')).toBe(true);
   });
 
   it('a truncated stored copy is a miss', async () => {

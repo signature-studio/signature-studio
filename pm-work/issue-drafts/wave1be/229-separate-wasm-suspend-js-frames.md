@@ -17,9 +17,9 @@ project: signature-studio/3
 
 ## 背景
 
-実測(#1371 の道具の前回の試行の報告。runner の値。この機械とは別枠):
+実測(#1371 のツールの前回の試行の報告。runner の値。この機械とは別枠):
 
-- 道具は `tools/plugin-run/run.mjs`(#1371 で作られる)。プラグインを含む曲を開き、Space で再生する。Fruity Balance は `Chan Gibbons x Ceebeaats - Time.flp`、Fruity Filter は `Asher Postman - Future House.flp` を使う(いずれも `lift/out-app/host-extra/resources/` の曲。ビルドの生成物)。
+- ツールは `tools/plugin-run/run.mjs`(#1371 で作られる)。プラグインを含む曲を開き、Space で再生する。Fruity Balance は `Chan Gibbons x Ceebeaats - Time.flp`、Fruity Filter は `Asher Postman - Future House.flp` を使う(いずれも `lift/out-app/host-extra/resources/` の曲。ビルドの生成物)。
 - Space を押した後、同じ bundle で 5 回中 3 回、エンジンのログに次の行が出た:
 
 ```
@@ -35,7 +35,7 @@ project: signature-studio/3
 - 協調スレッドの切り替えは JSPI(`WebAssembly.Suspending` と `WebAssembly.promising`)で行う。suspend しうる import(Sleep・待ちなど)の呼び出しの途中に JS のフレーム(この stub)が挟まると、JSPI は suspend できず `SuspendError` になる。
 - engine 本体は単一の wasm で、suspend する import の間に JS のフレームが挟まらないので、この失敗は出ない。
 
-既存の候補(main には無い。効果は確かめていない): `pm-work/findings/perf-windows-browser/patches/07-xmod-wasm-relay-jspi.patch`(記録は `pm-work/findings/perf-windows-browser/README.md` の表の 14)。xmod の stub を、Wasm の関数表で転送する中継に置き換え、JS のフレームを suspend しうる呼び出しの間から外す。非同期待機中の SuspendError の回帰試験を含む。実 FLP での検証は、その記録の時点で済んでいない。
+既存の候補(main には無い。効果は確かめていない): `pm-work/findings/perf-windows-browser/patches/07-xmod-wasm-relay-jspi.patch`(記録は `pm-work/findings/perf-windows-browser/README.md` の表の 14)。xmod の stub を、Wasm の関数表で転送する中継に置き換え、JS のフレームを suspend しうる呼び出しの間から外す。非同期待機中の SuspendError の回帰テストを含む。実 FLP での検証は、その記録の時点で済んでいない。
 
 ## 読む物
 
@@ -43,13 +43,13 @@ project: signature-studio/3
 - `lift/crates/fe-wasmgen/src/hybrid.rs`(`--separate`・`wasm-func-names-<モジュール>.tsv`・`__wrap_<名前>` の export)・`lift/crates/fe-build/src/main.rs`(`hyb/wasm-func-names.tsv` を `gen/` へ写す段)
 - `lift/runtime/fle_thread.c`(協調スレッド。`fle_thread_spawn`・`fle_thread_sleep`・待ち)・`lift/harness/web/link.rsp`(`--wrap`)
 - `pm-work/findings/perf-windows-browser/patches/07-xmod-wasm-relay-jspi.patch`・`pm-work/findings/perf-windows-browser/README.md`(表の 14)
-- `tools/plugin-run/run.mjs`(#1371 の道具)・`tools/ab/run.mjs`・`tools/ab/gates.mjs`・`tools/ab/base.mjs`・`tools/p3-audio-probe/measure-live.mjs`
+- `tools/plugin-run/run.mjs`(#1371 のツール)・`tools/ab/run.mjs`・`tools/ab/gates.mjs`・`tools/ab/base.mjs`・`tools/p3-audio-probe/measure-live.mjs`
 - `tools/delivery-split/measure.mjs`(場面の作り方の参考。変えない)
 
 ## やること
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-1. **再現**。道具(`tools/plugin-run/run.mjs`)で、Fruity Balance と Fruity Filter を各 5 回(同じ bundle)。Space の後の `playFailures` の件数を表にする。`playFailures` は、Space の後のログのうち `fle thread` と `failed` を両方含む行の配列(無ければ `[]`)。道具に、Space の後の再生と `playFailures` が無ければ、この Issue で足す(`tools/` の中だけ。製品の既定の動作は変えない)。
+1. **再現**。ツール(`tools/plugin-run/run.mjs`)で、Fruity Balance と Fruity Filter を各 5 回(同じ bundle)。Space の後の `playFailures` の件数を表にする。`playFailures` は、Space の後のログのうち `fle thread` と `failed` を両方含む行の配列(無ければ `[]`)。ツールに、Space の後の再生と `playFailures` が無ければ、この Issue で足す(`tools/` の中だけ。製品の既定の動作は変えない)。
 2. **切り分け**。失敗の行の `wasm-function[158170]`・`wasm-function[158172]` を関数名に直す(engine の名前は `lift/out-app/gen/wasm-func-names.tsv`。分離 wasm の名前は `lift/out-app/hyb/` の下の `wasm-func-names-<モジュール>.tsv`。確かめる)。どの import(Sleep・待ちなど)が suspend を起こすか、呼び出しの経路(分離 wasm → xmod の JS の stub → engine)を特定する。
 3. **直す**。候補:
    - (a) xmod の stub を、JS の関数ではなく Wasm の中継(関数表で転送する)にする。ブランチの 07 の方式。JSPI を保つ。
@@ -70,7 +70,7 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 - 起動確認(`boot.json`)が engine-idle・`standIn` が false・`elapsedMs` が 12,500 以下。
 - 流れ A〜D の 4 行が、`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。
 - `npm test --prefix app` が通る。
-- 道具の 10 行(Fruity Balance 5 行・Fruity Filter 5 行)が、`error` が null・`instantiated` が true・`processed` が true・`playFailures` が空の配列。
+- ツールの 10 行(Fruity Balance 5 行・Fruity Filter 5 行)が、`error` が null・`instantiated` が true・`processed` が true・`playFailures` が空の配列。
 - P3 の A/B(`tools/ab/run.mjs p3`。変更前と変更後を交互に 3 組)が `pass` が true。判定の帯は `tools/ab/gates.mjs` のとおり: 変更後の中央値の `underrunDelta` と `last60sUnderruns` が、基準の run の最大値 + 4 以下(中央値どうしは比べない。絶対の 0 は求めない)。`pcmRepeat8192` が null か 0.01 未満。`nonSilentDelta` が 0 より大きい。
 - 報告に書く: Balance と Filter の各 5 回の `playFailures` の件数、失敗の行の関数名(`wasm-func-names` による)、suspend を起こす import と呼び出しの経路、選んだ方式(a)〜(c) と理由、`tools/ab/run.mjs` の出力の `medians`・`baseMax`・`pass`。
 
@@ -82,7 +82,7 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。道具の試験のための分岐を製品に入れない。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。ツールのテストのための分岐を製品に入れない。
 - Python を使わない(調査と検証にだけ使う)。OCR を使わない。
 - 禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。FL の製品名・インストール先の名前・変数名は、書いてよい。
 - sleep・timeout のコマンド・nohup・末尾の `&` は使わない。一時ファイルは `.tmp-*` に置き、終わったら消す。
@@ -98,6 +98,6 @@ node tools/ab/base.mjs "$(git merge-base HEAD origin/main)" .tmp-base && (cd .tm
 
 ## 他のタスクとの関係
 
-- blocked_by: #{{127}}(道具 `tools/plugin-run/run.mjs`)。その Issue が閉じるまで起動しない。
+- blocked_by: #{{127}}(ツール `tools/plugin-run/run.mjs`)。その Issue が閉じるまで起動しない。
 - 親: #1302(描画と音声の分離)。分離 wasm の仕組みは #1342。P3 の判定の帯は #1426 と同じ。
-- `app/src/engine/xmod.ts` は、第 2 波の内蔵プラグインの束も触る。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。
+- `app/src/engine/xmod.ts` は、第 2 波の内蔵プラグインのバッチも触る。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。

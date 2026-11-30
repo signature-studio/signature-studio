@@ -14,12 +14,12 @@
 - 238 は、seed 表のファイル 227 と DLL 表の 11 の和と一致(`grep -v '^#' ci/extract-dlls.tsv | grep -c .` → `11`)。件数の一致であり、名前の照合はしていない。
 
 ### 2. seed 表の行数(lift/harness/seeds/vfs-seed-idle1.tsv)
-- 全体は 247 行。`awk -F'\t' 'NF<3'` で拾われる行は 1 行(1 行目の `#` で始まる注釈)。
+- 全体は 247 行。`awk -F'\t' 'NF<3'` で拾われる行は 1 行(1 行目の `#` で始まるコメント)。
 - `awk -F'\t' 'NF>=3' lift/harness/seeds/vfs-seed-idle1.tsv | wc -l` → `246`(ディレクトリの行を含む)
 - `awk -F'\t' 'NF>=3 && $2=="-"' lift/harness/seeds/vfs-seed-idle1.tsv | wc -l` → `19`(ディレクトリの行)
 - ファイルの行は 246 − 19 = 227
 
-### 3. 抽出の木との突き合わせ(ファイルの行)
+### 3. 抽出ツリーとの突き合わせ(ファイルの行)
 - `awk -F'\t' 'NF>=3 && $2!="-" {print $2}'` で抽出先を取り、各行に `test -f "lift/out-app/host/$r"` を行った。
 - 結果: `files_checked=227 missing=0`。無かったパスは 0 件で、最初の 10 件も無い。
 - 抽出先が `lift/harness/seeds/os-fonts/` の下の 4 件は、リポジトリの複製で、`app/scripts/extract-fl.mjs` の 76〜77 行が抽出先に写す。
@@ -44,7 +44,7 @@ guest の場所は、導入先の下の相対パスで書く。
 - ディレクトリ行 19 の内訳: 導入先の直下 1、`Data\Patches\` の下 10、`Data\System\Articulator\` 1、`Data\Templates\` 1、`Data\Demo projects\` 1、`System\Config\` の下 3、`System\Hardware specific\` 1、`System\Internet\About\` 1。
 
 ### 5. 起動の記録(エンジンを実際に動かした)
-ビルドの段(すべて終了コード 0):
+ビルドステップ(すべて終了コード 0):
 - `npm ci --prefix app` → 0(`added 74 packages`)
 - `npm run build --prefix app` → 0(型検査と vite の build)
 - `cargo build --release --locked --manifest-path lift/Cargo.toml` → 0(警告のみ)
@@ -84,28 +84,28 @@ guest の場所は、導入先の下の相対パスで書く。
 ### app/scripts/extract-fl.mjs(抽出の仕組み)
 - 25〜29 行 `rows()`: TSV を読み、空行と `#` の行を飛ばし、TAB で割る。
 - 52〜68 行: DLL 表。名前の一致で候補の流れを引き、SHA-256 が一致したものを `HOST_ROOT/<rel>` に置く(`place` は 31〜35 行で `.part` に書いてから rename)。一致しなければ終了コード 2(63〜66 行)。
-- 69〜70 行: NSIS スクリプトのインストール木を、guest パス(小文字)から流れの位置への表にする。
-- 72〜94 行: seed 表。73 行で、欄が 3 未満の行と、抽出先が `-` の行(ディレクトリ)を飛ばす。76〜77 行: 抽出先が `lift/harness/seeds/os-fonts/` の下なら、リポジトリのファイルを写す。79〜83 行: それ以外は guest パスでインストール木を引き、無ければ終了コード 2 で止まる(81〜82 行)。
+- 69〜70 行: NSIS スクリプトのインストールツリーを、guest パス(小文字)から流れの位置への表にする。
+- 72〜94 行: seed 表。73 行で、欄が 3 未満の行と、抽出先が `-` の行(ディレクトリ)を飛ばす。76〜77 行: 抽出先が `lift/harness/seeds/os-fonts/` の下なら、リポジトリのファイルを写す。79〜83 行: それ以外は guest パスでインストールツリーを引き、無ければ終了コード 2 で止まる(81〜82 行)。
 - 86〜90 行: 取り出した中身の SHA-256 と表の 3 列目を比べ、違えば終了コード 2。
 - 91 行: `place(path.join(root, rel), data)` で抽出先に置く。
 - 95〜98 行: `--manifest` が指定されたときだけ、書いたファイルの一覧(SHA-256 と相対パス)を書く。インストーラの全件の一覧は書かない。
-- 2 行目と 12 行目の注釈のとおり、インストーラは読むだけ。
+- 2 行目と 12 行目のコメントのとおり、インストーラは読むだけ。
 
 ### .github/workflows/agent.yml(extract ジョブと run ジョブ)
 - extract ジョブ(35〜76 行)
-  - 50〜64 行: 抽出の木のキャッシュ(R2 のキャッシュ)。パスは `${{ runner.temp }}/host`。鍵(64 行)は `ci/artifacts.lock`、`ci/extract-dlls.tsv`、`app/scripts/extract-fl.mjs`、`app/scripts/lib/*.mjs`、`lift/harness/seeds/vfs-seed-idle1.tsv` の hashFiles。
-  - 66〜76 行(キャッシュが無いときだけ): 74 行でインストーラを R2 の artifact から取り、75 行で extract-fl.mjs を実行し、76 行でインストーラを消す。キャッシュに残るのは抽出の木だけ。
-  - 鍵: 60〜61 行は R2 のキャッシュの鍵、69〜70 行は artifact(インストーラ)の鍵。
+  - 50〜64 行: 抽出ツリーのキャッシュ(R2 のキャッシュ)。パスは `${{ runner.temp }}/host`。キー(64 行)は `ci/artifacts.lock`、`ci/extract-dlls.tsv`、`app/scripts/extract-fl.mjs`、`app/scripts/lib/*.mjs`、`lift/harness/seeds/vfs-seed-idle1.tsv` の hashFiles。
+  - 66〜76 行(キャッシュが無いときだけ): 74 行でインストーラを R2 の artifact から取り、75 行で extract-fl.mjs を実行し、76 行でインストーラを消す。キャッシュに残るのは抽出ツリーだけ。
+  - キー: 60〜61 行は R2 のキャッシュキー、69〜70 行は artifact(インストーラ)のキー。
 - run ジョブ(78〜161 行)
-  - 141〜155 行: 抽出の木を R2 のキャッシュから取る(155 行の `fail-on-cache-miss: true`)。
+  - 141〜155 行: 抽出ツリーを R2 のキャッシュから取る(155 行の `fail-on-cache-miss: true`)。
   - 157〜161 行: `mv` で `lift/out-app/host` に置き、161 行で `FLEngine_x64.dll` の有無を確かめる。
-- 訂正: 入力の注記は「R2 の鍵も extract ジョブにだけある」だが、インストーラの鍵(`R2_ARTIFACT_*`)は extract ジョブ(69〜70 行)だけにある。キャッシュの鍵(`R2_CACHE_*`)は run ジョブ(150〜151 行)にもある。
+- 訂正: 入力の注記は「R2 のキーも extract ジョブにだけある」だが、インストーラのキー(`R2_ARTIFACT_*`)は extract ジョブ(69〜70 行)だけにある。キャッシュキー(`R2_CACHE_*`)は run ジョブ(150〜151 行)にもある。
 
 ### ci/extract-dlls.tsv
 - 有効な行は 11 件(`grep -v '^#' ci/extract-dlls.tsv | grep -c .`)。15・16・18 行の 3 件は Fruity の DLL で、seed 表の `Plugins\Fruity\Effects\` の 3 DLL と SHA-256 が同じ。
 
 ## 未確認
-1. インストーラ(exe)の全件の一覧。runner に無く、作業ジョブは抽出の木(238 件)だけを持つ。extract-fl.mjs は表の行だけを書き、全件の一覧を出さない(95〜98 行)。インストーラに入っているファイルの総数と大きさは、この実行では得られない。
+1. インストーラ(exe)の全件の一覧。runner に無く、作業ジョブは抽出ツリー(238 件)だけを持つ。extract-fl.mjs は表の行だけを書き、全件の一覧を出さない(95〜98 行)。インストーラに入っているファイルの総数と大きさは、この実行では得られない。
 2. 「必要な全件」。FL Studio が起動と動作に要る言語・テーマ・テンプレートの全件は、この記録からは分からない。起動の記録が示すのは、表の 246 行を読み込んだことと、engine-idle に至ったことまで。表に無いファイルを要求したかどうかは確かめられない。
 3. 起動の記録の限界
    - `見つからない` などの語が 0 件でも、欠落の証明にはならない。engine log に、ファイルを開いた記録(成功も失敗も)が出るかは、この実行で確かめていない。`CreateFile`・`FindFirst`・`GetFileAttributes` の語も 0 件。
@@ -116,6 +116,6 @@ guest の場所は、導入先の下の相対パスで書く。
 6. 起動前に取る物の区分(配信の方針 L-035)。どの物を起動前に取るかの判定は、この測定の範囲外(survey-c4・c5 の範囲)。
 
 ## 次の手順の案
-1. インストーラの全件の一覧を作る道具を extract ジョブに足す(推定)。`app/scripts/extract-fl.mjs` に一覧を書く指定を足し、インストーラのインストール木の全行(guest パス・大きさ・SHA-256)を出す。キャッシュが無いときに一覧を作り、中身は含めない一覧だけを artifact に上げるかどうかは依頼者の判断(`agent.yml` の 6 行の方針に照らす)。中身は従来どおり R2 のキャッシュにだけ置く。この変更は `app/`(`app/scripts/`)と `.github/`(`agent.yml`)に触れるので、main の `deploy.yml` が動く。報告に書く。
+1. インストーラの全件の一覧を作るツールを extract ジョブに足す(推定)。`app/scripts/extract-fl.mjs` に一覧を書く指定を足し、インストーラのインストールツリーの全行(guest パス・大きさ・SHA-256)を出す。キャッシュが無いときに一覧を作り、中身は含めない一覧だけを artifact に上げるかどうかは依頼者の判断(`agent.yml` の 6 行の方針に照らす)。中身は従来どおり R2 のキャッシュにだけ置く。この変更は `app/`(`app/scripts/`)と `.github/`(`agent.yml`)に触れるので、main の `deploy.yml` が動く。報告に書く。
 2. 一覧から、言語・テーマ・テンプレートの全件の表を作る(推定)。seed 表を全件に広げると、起動前に取る seed pack が増える。増える量は一覧ができるまで分からない。その上で L-035 の区分(起動前に取る物と、起動後に取る物)に分ける。
 3. 観測: seed pack に入る `Plugins\Fruity\` の 3 DLL(約 11.2 MB)は、dll pack と重複している。L-035 では、プラグインは起動後に取るとされているので、起動前の pack に入れるかどうかは survey-c4・c5 で扱う(推定)。

@@ -1,0 +1,200 @@
+# Engine Build, Tier-1 E2E & Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
+name: engine-build
+on:
+  push:
+    branches: [main]
+    paths: [lift/**, patches/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
+  pull_request:
+    branches: [main]
+    paths: [lift/**, patches/**, ci/**, .github/workflows/engine-build.yml, .github/actions/**]
+
+env:
+  NODE_OPTIONS: "--max-old-space-size=12288"
+
+concurrency:
+  group: engine-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-engine:
+    name: Build Engine & Bundle (Cached)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+    outputs:
+      engine_key: ${{ steps.keys.outputs.engine_key }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+        with:
+          cache-dependency-path: app/package-lock.json
+      - name: Compute content-addressed cache keys
+        id: keys
+        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust fe-build binary & crates
+        id: rust-cache
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: |
+            lift/target/release/fe-build
+            lift/target/release/deps
+            ~/.cargo/registry/cache
+          key: rust-fe-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+          restore-keys: rust-fe-build-
+      - name: Build app & fe-build + unit tests
+        run: |
+          npm ci --prefix app
+          npm run build --prefix app
+          cargo build --release --locked --manifest-path lift/Cargo.toml
+          cargo test --locked --manifest-path lift/Cargo.toml -p fe-build
+      - name: Cache extracted FL host tree (R2)
+        id: host-cache
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/host
+          key: host-${{ hashFiles('ci/**', 'app/scripts/**/*.mjs', 'lift/crates/fe-build/src/main.rs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/**') }}
+      - name: Extract FL host tree (on cache miss)
+        if: steps.host-cache.outputs.cache-hit != 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
+        run: lift/target/release/fe-build extract
+      - name: Cache FL extra resources (R2)
+        id: resources-cache
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/host-extra/resources
+          key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/fl-installer-extract.mjs', 'tools/fl-installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
+      - name: Extract FL extra resources (on miss)
+        if: steps.resources-cache.outputs.cache-hit != 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
+          SRC: s3://fl-web-artifacts/installers/flstudio_win64_26.1.7.5653.exe
+        run: |
+          aws s3 cp "$SRC" "$RUNNER_TEMP/i.exe"
+          mapfile -t p < ci/resources-prefixes.txt
+          node tools/fl-installer-extract.mjs "$RUNNER_TEMP/i.exe" lift/out-app/host-extra/resources "${p[@]}"
+          rm -f "$RUNNER_TEMP/i.exe"
+      - name: Cache external plugin installers (R2)
+        id: ext-cache
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/external
+          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+      - name: Fetch external plugin installers (on miss)
+        if: steps.ext-cache.outputs.cache-hit != 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
+        run: lift/target/release/fe-build external
+      - name: Cache demo projects for E2E shards
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/host-extra/resources/Data/Demo projects
+          key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 7.0.0
+      - name: Cache Emscripten object files (obj-cache)
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/obj-cache
+          key: obj-cache-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**') }}
+          restore-keys: obj-cache-
+      - name: Build engine & bundle
+        run: |
+          lift/target/release/fe-build engine
+          lift/target/release/fe-build bundle
+      - name: Gate boot latency & engine-idle (<=15s)
+        timeout-minutes: 15
+        run: |
+          node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/boot.json"
+          jq -e '.error == null and .standIn == false and .state == "engine-idle" and .elapsedMs != null and .elapsedMs <= 15000' "$RUNNER_TEMP/boot.json"
+      - name: Gate Welcome flows A-D (startStalls == 0)
+        timeout-minutes: 25
+        run: |
+          node tools/smoke/welcome-flow.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/flow.jsonl"
+          jq -e -s 'length == 4 and ([.[].flow] == ["A","B","C","D"]) and all(.[]; .error == null and .trapped == false and .state == "engine-idle" and .opened and .welcomeClosed and (.startStalls // 0) == 0)' "$RUNNER_TEMP/flow.jsonl"
+      - name: Verify bundle manifest & seeds
+        run: |
+          jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args '(.lazy | any(.path == $o)) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' lift/out-app/bundle/raw/fl-Oz/manifest.json
+          for p in System/Languages/de.moe Artwork/Fonts/Cuprum/Cuprum.ttf Data/Templates/Other/Blocks/Blocks.flp; do
+            grep -aqF "\"seed/resources/$p\"" lift/out-app/seed/seed.bin
+          done
+      - name: Upload wasm function names map
+        id: fn
+        run: |
+          v=$(jq -er .bundle.version lift/out-app/bundle/raw/fl-Oz/manifest.json)
+          gzip -9 -c lift/out-app/gen/wasm-func-names.tsv > "$RUNNER_TEMP/wasm-func-names.tsv.gz"
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: func-names-${{ steps.fn.outputs.v }}
+          retention-days: 90
+          path: ${{ runner.temp }}/wasm-func-names.tsv.gz
+      - name: Publish content-addressed engine bundle cache (reused by app-ci)
+        uses: runs-on/cache/save@v5.0.7
+        with:
+          path: |
+            app/dist
+            lift/out-app/bundle
+          key: ${{ steps.keys.outputs.engine_key }}
+      - name: Save SHA-keyed bundle cache for E2E & deploy
+        uses: runs-on/cache/save@v5.0.7
+        with:
+          path: |
+            app/dist
+            lift/out-app/bundle
+          key: bundle-${{ github.sha }}
+
+  e2e-tier1:
+    name: Tier-1 E2E (${{ matrix.name }})
+    needs: build-engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: smoke-dpr1, args: "--scenarios smoke --displays 4k-dpr1" }
+          - { name: smoke-dpr2, args: "--scenarios smoke --displays 4k-dpr2" }
+          - { name: regression-dpr1, args: "--scenarios regression --displays 4k-dpr1" }
+          - { name: regression-dpr2, args: "--scenarios regression --displays 4k-dpr2" }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+        with:
+          cache-dependency-path: tools/e2e/package-lock.json
+      - uses: $/.github/actions/run-e2e
+        with:
+          e2e-args: ${{ matrix.args }}
+          bundle-key: bundle-${{ github.sha }}
+          artifact-name: e2e-tier1-${{ matrix.name }}-${{ github.sha }}
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+
+  deploy:
+    name: Deploy Production Engine Bundle + Worker
+    needs: [build-engine, e2e-tier1]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+      - uses: $/.github/actions/deploy-worker
+        with:
+          sync-r2: "true"
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

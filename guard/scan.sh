@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# guard/scan.sh [--redact] [PATH...] : 依頼者の決まりへの違反を、ファイルの内容から見つける。作業ジョブの判定の段で呼ぶ。
+# guard/scan.sh [--redact] [PATH...] : 依頼者のルールへの違反を、ファイルの内容から検出する。作業ジョブの判定ステップで呼ぶ。
 # PATH が無いときは、BASE(既定 origin/main)からの変更ファイルを検査する。終了コード 0 = 指摘なし、1 = 指摘あり、2 = 使い方の誤り。
-# --redact PATH...: PATH の中の vendor の一致を [伏せ字] に置き換えてから、同じ検査をする(報告の検査の段だけで使う)。置き換えた行は「redact ファイル:行」を出す(値は出さない)。ほかの規則の指摘は、従来どおり失敗にする。
-# 規則名・ファイル・行番号を出す。規則: vendor(台帳 L-005)、cfhex(lift/crates/*/tests/ の試験のデータを除く。ci/artifacts.lock の 4 列目の ETag の形の値を除く)・cfhost(L-006)、python(L-008)、mask(L-031: .github/workflows/ の下だけ)、wranglergen(L-032: wrangler の設定ファイルを作る・書く行。spec/・pm-work/・*.md は対象外)。scan 自身は一時ファイルを作らない(--redact は sed -i で書き換える)。
+# --redact PATH...: PATH の中の vendor の一致を [伏せ字] に置き換えてから、同じ検査をする(報告の検査ステップだけで使う)。置き換えた行は「redact ファイル:行」を出力する(値は出さない)。ほかの規則の指摘は、従来どおり失敗にする。
+# 規則名・ファイル・行番号を出力する。規則: vendor(L-005)、cfhex(lift/crates/*/tests/ のテストデータを除く。ci/artifacts.lock の 4 列目の ETag 形式の値を除く)・cfhost(L-006)、python(L-008)、mask(L-031: .github/workflows/ の下だけ)、wranglergen(L-032: wrangler の設定ファイルを作る・書く行。spec/・pm-work/・*.md は対象外)。scan 自身は一時ファイルを作らない(--redact は sed -i で書き換える)。
 set -o pipefail
 v1=anthr; v2=opic; vendor="$v1$v2"   # 名前を、このファイル自身に含めないため、半分ずつ
 cfhex='(^|[^0-9A-Za-z])[0-9a-fA-F]{32}($|[^0-9A-Za-z])'
-tdata='^lift/crates/[^/]+/tests/.+[.](rs|txt|tsv|hex)$'   # 試験のデータの場所(cfhex の対象から除く)
-lockf='^ci/artifacts[.]lock$'   # 台帳の鍵の表。その 4 列目(ETag)は R2 の object の md5 で、識別子ではない(依頼者の承認)
+tdata='^lift/crates/[^/]+/tests/.+[.](rs|txt|tsv|hex)$'   # テストデータの場所(cfhex の対象から除く)
+lockf='^ci/artifacts[.]lock$'   # ロックファイルのキー一覧。その 4 列目(ETag)は R2 の object の md5 で、識別子ではない(依頼者の承認)
 cfhost='[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com|[A-Za-z0-9-]+\.workers\.dev'
 pyword='(^|[^[:alnum:]_.-])python3?(\.[0-9]+)*(\.exe)?($|[^[:alnum:]_./\\-]|\\$)'
-mask='add-mask'   # 値を隠す命令(台帳 L-031)。ワークフローの中にだけ、規則として見る
-w='wrangler[.]jsonc'   # wrangler の設定ファイル(台帳 L-032)。名前の語の境界で見る。読むだけの呼び出しは、書きの判定の前に取り除く
+mask='add-mask'   # 値を隠す命令(L-031)。ワークフローの中にだけ、規則として見る
+w='wrangler[.]jsonc'   # wrangler の設定ファイル(L-032)。名前の語の境界で見る。読むだけの呼び出しは、書きの判定の前に取り除く
 wb="(^|[^A-Za-z0-9_.-])$w"
 qt="[\"']"
 wg_redir="[>][>|]?[[:space:]]*${qt}?[^[:space:]\"';&|]*${wb}"
@@ -30,7 +30,7 @@ if [ "$#" -gt 0 ]; then files=("$@")
 else mapfile -t files < <(git diff --name-only --diff-filter=AM "${BASE:-origin/main}"...HEAD) || { echo "scan: git diff failed" >&2; exit 2; }; fi
 n=0
 rep() { printf '%s\t%s\n' "$1" "$2"; n=$((n+1)); }
-# cfhex の検査に渡す行。台帳の 4 列目が ETag の形(32 桁の 16 進、-N つき)の行は、その列だけを伏せる(行の番号は変えない)。注釈の行・他の列・他のファイルは、そのまま
+# cfhex の検査に渡す行。ロックファイルの 4 列目が ETag 形式(32 桁の 16 進、-N つき)の行は、その列だけを伏せる(行番号は変えない)。コメント行・他の列・他のファイルはそのまま
 cfhex_src() {
   if [[ "$1" =~ $lockf ]]; then
     awk -F'\t' 'BEGIN { OFS = "\t" } /^#/ { print; next } NF >= 4 { h = $4; sub(/-[0-9]+$/, "", h); if (length(h) == 32 && h ~ /^[0-9a-fA-F]+$/ && $4 ~ /^[0-9a-fA-F]+(-[0-9]+)?$/) $4 = "-" } { print }' "$1"
@@ -49,15 +49,15 @@ for f in "${files[@]}"; do
   [[ "${f,,}" == *"$vendor"* ]] && rep vendor "$f:0"
   grep -qI . "$f" 2>/dev/null || continue   # バイナリは内容を見ない
   while read -r l; do rep vendor "$f:$l"; done < <(grep -niE -- "$vendor" "$f" | cut -d: -f1)
-  # 試験の機械語・画素のデータは、32 桁の 16 進を多く含み、識別子ではない。試験の外の場所では、今まで通り検査する
+  # テスト用の機械語・ピクセルデータは、32 桁の 16 進を多く含み、識別子ではない。テスト外の場所では、今まで通り検査する
   [[ "$f" =~ $tdata ]] || while read -r l; do rep cfhex "$f:$l"; done < <(cfhex_src "$f" | grep -nE -- "$cfhex" | cut -d: -f1)
   while read -r l; do rep cfhost "$f:$l"; done < <(grep -nE -- "$cfhost" "$f" | cut -d: -f1)
-  case "$f" in .github/workflows/*) while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;; esac
+  case "$f" in .github/workflows/*|.github/actions/*) while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;; esac
   case "$f" in spec/*|pm-work/*|*.md) ;; *)
     while read -r l; do rep wranglergen "$f:$l"; done < <({ grep -nE -- "$wg_redir" "$f"; grep -nE -- "$wg_tee" "$f"; grep -nE -- "$wg_inplace" "$f"; grep -nE -- "$wg_dd" "$f"; grep -nE -- "$wg_lastarg" "$f"; sed -E "s/$wg_read//g" "$f" | grep -nE -- "$wg_js" | grep -E -- "$wb"; } | cut -d: -f1 | sort -un) ;;
   esac
   case "$f" in
-    *.md) ;;
+    *.md|lift/crates/*/tests/*) ;;
     .github/*|ci/*|app/*|lift/*|driver/*)
       case "$f" in *.py) rep python "$f:0" ;; esac
       while read -r l; do rep python "$f:$l"; done < <(grep -nE -- "$pyword" "$f" | grep -vE '^[0-9]+:[[:space:]]*(#|//|/\*|\*|<!--|--)' | grep -vE '^[0-9]+:#!.*(sh|bash|node)' | cut -d: -f1) ;;

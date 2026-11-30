@@ -11,11 +11,11 @@ runner の値。この機械とは別枠。nproc 4。riff の JSON の loadavg 1
 | 段 | 結果 |
 |---|---|
 | 起動確認(boot-bundle) | `state` engine-idle・`standIn` false・`error` null・`elapsedMs` 12,289(P1 の 10 秒は未達。runner の値) |
-| 道具の 1 行(DPR 1) | `error` null・`windowNew` の `TPRScoreCreatorForm` が visible・painted。**`stopped` true・`engine` exited・`stopLines` に `fle: indirect call to 0 is not a known function entry`**。判定は不合格(判定式の終了コード 1) |
+| ツールの 1 行(DPR 1) | `error` null・`windowNew` の `TPRScoreCreatorForm` が visible・painted。**`stopped` true・`engine` exited・`stopLines` に `fle: indirect call to 0 is not a known function entry`**。判定は不合格(判定式の終了コード 1) |
 | 流れ A〜D | A 11,671 ms・B 11,681・C 11,616・D 11,635。4 行とも `error` null・engine-idle・`standIn` false・`trapped` false・`hostErrors` 0・`opened` true。B と D は `welcomeClosed` true。`preBootBytes` の最大 313,279,997(上限 314,368,711 以内)。判定式は通った(終了コード 0) |
 | 単体テスト(`npm test --prefix app`) | `Test Files 75 passed | 1 skipped (76)`・`Tests 1463 passed | 10 skipped (1473)`(終了コード 0) |
 
-受け入れは、道具の 1 行で落ちる(止まりが残る)。
+受け入れは、ツールの 1 行で落ちる(止まりが残る)。
 
 ## 2. 止まりの行と、直前の 40 行(実測。`--log` の出力の行 5372〜5412)
 
@@ -65,7 +65,7 @@ fle: indirect call to 0 is not a known function entry (caller ?, near ?)
 
 §3 の原因の行(LoadLibraryW)は、この 40 行より前(5288 行)にある。直前の 40 行は、その後の `GetFileAttributesW`・`enum-dir` の行。
 
-## 3. 原因の連鎖(実測と、逆アセンブルで確かめた。番地は Sytrus の VMA)
+## 3. 原因の連鎖(実測と、逆アセンブルで確かめた。アドレスは Sytrus の VMA)
 
 ### 3.1 実測(ログ。`riff-log.txt` の 5281〜5288 行)
 
@@ -105,7 +105,7 @@ missing-path: LoadLibraryW 126 "Reverb_x64.dll"
 
 この連鎖の中で `+0x28` を書くのは、コンストラクタの 0 と、この `mov %rax,0x28(%rbx)` の 2 か所(DLL の他の箇所からの書込みは、全体を確かめていない。未確認)。埋める条件は「`Reverb_x64.dll` が読めて、`CreateReverbInstance` が取れる」こと。
 
-### 3.3 `0x5bc1a0` の中身(IAT の番地から。推定の箇所は括弧内)
+### 3.3 `0x5bc1a0` の中身(IAT のアドレスから。推定の箇所は括弧内)
 
 - `0x422260` → IAT `0x913ef0` = **SetDllDirectoryW**。
 - `0x422280` → IAT `0x914238` = **SetErrorMode**。
@@ -114,15 +114,15 @@ missing-path: LoadLibraryW 126 "Reverb_x64.dll"
 
 ### 3.4 止まり
 
-止まりの時の `this+0x28` は 0(`fruity: guest registers at the stop` の `rax=0`)。`0x8404d3` の `mov 0x28(%rbx),%rax` が NULL を読み、`0x8404e3` の `mov (%rax),%rbx` が guest の番地 0 の中身(`rbx=0x63736d65`)を読み、`0x8404e6` の `call *0x10(%rbx)` が `0x63736d75` の中身を呼ぶ。そこが 0 なので、`indirect call to 0`。
+止まりの時の `this+0x28` は 0(`fruity: guest registers at the stop` の `rax=0`)。`0x8404d3` の `mov 0x28(%rbx),%rax` が NULL を読み、`0x8404e3` の `mov (%rax),%rbx` が guest のアドレス 0 の中身(`rbx=0x63736d65`)を読み、`0x8404e6` の `call *0x10(%rbx)` が `0x63736d75` の中身を呼ぶ。そこが 0 なので、`indirect call to 0`。
 
-- 戻り番地 `0xc9c04e9`(`guest stack at rsp`)。Sytrus の像の base は `0xc580000`(`real module table`)、ImageBase は `0x400000`。VMA = guest − `0xc180000` なので、戻り番地の VMA は `0x8404e9`(`call *0x10(%rbx)` の直後)。RVA(ImageBase 基準)は `0x4404e9`。
-- 止まりの値が回ごとに違う理由(推定): 値は guest の番地 0 の中身(`[0]`)から決まり、その中身は回ごとに違う(`0xcccc…`・`0x475c…`・`0x5eff…` と見えた理由)。
+- リターンアドレス `0xc9c04e9`(`guest stack at rsp`)。Sytrus のイメージの base は `0xc580000`(`real module table`)、ImageBase は `0x400000`。VMA = guest − `0xc180000` なので、リターンアドレスの VMA は `0x8404e9`(`call *0x10(%rbx)` の直後)。RVA(ImageBase 基準)は `0x4404e9`。
+- 止まりの値が回ごとに違う理由(推定): 値は guest のアドレス 0 の中身(`[0]`)から決まり、その中身は回ごとに違う(`0xcccc…`・`0x475c…`・`0x5eff…` と見えた理由)。
 
 ## 4. 分類(Issue の (i)〜(iii))
 
 - (i) lift が 0xcc の埋めを読んだ: **該当しない**。読んだ値は NULL(0)から来る。
-- (ii) データが初期化されていない: **該当しない**(書き手は正しい。書かれないのは、読み込みが失敗したため。コードの誤りではない)。
+- (ii) データが初期化されていない: **該当しない**(書き込み側は正しい。書かれないのは、読み込みが失敗したため。コードの誤りではない)。
 - (iii) 解決されていない外部(NULL): **該当する**。ただし import ではなく、実行時の `LoadLibraryW` で、ビルドに無い DLL が NULL を返した。
 
 PM の仮説(別のゲストのスレッドが `+0x28` を設定する): **この止まりには当たらない**。`+0x28` を埋める経路(`0x83f4b0`)は、コンストラクタの連鎖の中で同期に走る。その途中の `LoadLibraryW` が失敗したことを、ログが示す(5288 行)。失敗の結果、埋める 1 か所(`0x83f4f6`)が通らないので、0 のまま読まれる。別のスレッドが書く必要は無い。
@@ -139,13 +139,13 @@ PM の仮説(別のゲストのスレッドが `+0x28` を設定する): **こ�
 
 直すには、この DLL を実モジュールとして lift する。Sytrus(#1400)や Balance と同じ形で、`lift/plugins/reverb/plugin.tsv` に 1 行を足す。ただし、この作業ジョブでは直せない:
 
-1. 抽出の木は、ジョブの最初の HEAD の鍵で R2 から取る(`agent.yml` の `extract` ジョブ。作業の段は `fail-on-cache-miss: true`)。この作業の HEAD には行が無いので、木に DLL は入らない。
-2. 抽出の既定は `--plugins lift/plugins`(`app/scripts/extract-fl.mjs`)なので、plugin 行が main に入れば、次の `extract` ジョブが鍵の変化で DLL を取り出す。作業ジョブ自身は、インストーラを取れない(R2 の artifact の資格は作業ジョブに無い)。
-3. judge は受け入れが通ったときだけ push する。受け入れは DLL が無いと通らない。よって、この行は main に入らない。**監査・受付の段で main に入れる**のが要る。
+1. 抽出ツリーは、ジョブの最初の HEAD のキーで R2 から取る(`agent.yml` の `extract` ジョブ。作業ステップは `fail-on-cache-miss: true`)。この作業の HEAD には行が無いので、ツリーに DLL は入らない。
+2. 抽出の既定は `--plugins lift/plugins`(`app/scripts/extract-fl.mjs`)なので、plugin 行が main に入れば、次の `extract` ジョブがキーの変化で DLL を取り出す。作業ジョブ自身は、インストーラを取れない(R2 の artifact の資格は作業ジョブに無い)。
+3. judge は受け入れが通ったときだけ push する。受け入れは DLL が無いと通らない。よって、この行は main に入らない。**監査・受付ステップで main に入れる**のが要る。
 
 次の手(順番どおり):
 
-1. 監査の段が `lift/plugins/reverb/plugin.tsv` を main に入れる。行の案(下の「案」)。
+1. 監査ステップが `lift/plugins/reverb/plugin.tsv` を main に入れる。行の案(下の「案」)。
 2. `extract` ジョブが再抽出し、engine が Reverb を実モジュールとして lift する。`fe-build engine` のログで、hook・omit・args を確かめる。
 3. `/retry`。受け入れを通し、Sytrus が `CreateReverbInstance` を得るかを見る。得ても、次の止まりが出る可能性があり、未確認。
 
@@ -176,4 +176,4 @@ reverb_x64.dll	Shared\Reverb_x64.dll	本体	892423bcce3d516eb42d303566e8a15a23a9
 
 ## 8. 添付(この記録の根拠。`.tmp-1429/run1/` は作業の後に消した)
 
-- `riff-log.txt`(engine の全ログ。5412 行)、`riff.jsonl`(道具の 1 行)、`boot.json`、`flow.jsonl`(流れ A〜D)、`npm-test.log`。
+- `riff-log.txt`(engine の全ログ。5412 行)、`riff.jsonl`(ツールの 1 行)、`boot.json`、`flow.jsonl`(流れ A〜D)、`npm-test.log`。

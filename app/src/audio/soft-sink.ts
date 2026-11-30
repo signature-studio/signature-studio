@@ -20,16 +20,43 @@ export class SoftSink {
   private engaged = false;
   private readonly header: Int32Array;
   private readonly rate: () => number;
+  private readonly isWorkletRunning: () => boolean;
 
-  constructor(header: Int32Array, rate: () => number) { this.header = header; this.rate = rate; }
+  constructor(header: Int32Array, rate: () => number, isWorkletRunning: () => boolean = () => false) {
+    this.header = header;
+    this.rate = rate;
+    this.isWorkletRunning = isWorkletRunning;
+  }
 
   /** one tick at page time `now` (ms); returns the frames RD was moved by */
   tick(now: number): number {
     const h = this.header;
     const q = Atomics.load(h, W.Q_TOTAL);
-    if (q !== this.lastQ) { this.lastQ = q; this.baseAt = now; this.carry = 0; this.engaged = false; return 0; }          // the worklet processes quanta (or this is the first tick)
-    if (Atomics.load(h, W.STATE) !== STATE_PLAYING) { this.baseAt = now; this.carry = 0; this.engaged = false; return 0; }
+    if (this.isWorkletRunning() || q !== this.lastQ) {
+      this.lastQ = q;
+      this.baseAt = now;
+      this.carry = 0;
+      this.engaged = false;
+      Atomics.compareExchange(h, W.RD_OWNER, 2, 0);
+      return 0;
+    }
+    if (Atomics.load(h, W.STATE) !== STATE_PLAYING) {
+      this.baseAt = now;
+      this.carry = 0;
+      this.engaged = false;
+      Atomics.compareExchange(h, W.RD_OWNER, 2, 0);
+      return 0;
+    }
     if (!this.engaged && now - this.baseAt < GRACE_MS) return 0;
+    // Atomically claim RD ownership and re-verify Q_TOTAL did not advance concurrently so SoftSink never races FleOut on W.RD.
+    Atomics.store(h, W.RD_OWNER, 2);
+    if (Atomics.load(h, W.Q_TOTAL) !== q || Atomics.load(h, W.RD_OWNER) !== 2) {
+      this.lastQ = Atomics.load(h, W.Q_TOTAL);
+      this.baseAt = now;
+      this.carry = 0;
+      this.engaged = false;
+      return 0;
+    }
     this.engaged = true;
     const dt = now - this.baseAt;
     this.baseAt = now;

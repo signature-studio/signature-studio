@@ -1,4 +1,4 @@
-# instructions は命令数ではなく、サンプル数(その関数が葉にあったサンプルの数。(idle) を除く。1 サンプルは CDP の CPU プロファイルの 1 区間で、約 0.35 ms)。直接 wasm の判定は va が lift/harness/hyb/lists/lowered-*.txt に在るか。 1 run (A) of measure.mjs --make-sound --song --profile on the runner (nproc 4); the window is 10.06 s from the playback start (nonSilentDelta 3466 quanta)
+# instructions は命令数ではなく、サンプル数(その関数がリーフにあったサンプルの数。(idle) を除く。1 サンプルは CDP の CPU プロファイルの 1 区間で、約 0.35 ms)。直接 wasm の判定は va が lift/harness/hyb/lists/lowered-*.txt にあるか。 1 run (A) of measure.mjs --make-sound --song --profile on the runner (nproc 4); the window is 10.06 s from the playback start (nonSilentDelta 3466 quanta)
 va	module	instructions
 0x863f60	fle	1000
 fle_desk_scene	runtime	596

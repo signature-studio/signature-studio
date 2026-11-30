@@ -85,3 +85,83 @@ it('forwards slots beyond signed LEB boundaries in a large plugin', () => {
   for (const i of probes) (engine.exports[`probe_${i}`] as () => void)();
   expect(calls).toBe(probes.length);
 });
+
+/** Separate-plugin fixture exporting pure-Wasm `xmod_call(va: i32, cp: i32) -> i32`: matches `targetVa`, calls `c.cb(cp)` and returns 1, else returns 0. */
+function xmodPluginFixture(targetVa: number): Uint8Array<ArrayBuffer> {
+  const s32 = (v: number): number[] => { const out: number[] = []; for (;;) { const b = v & 127; v >>= 7; if ((v === 0 && !(b & 64)) || (v === -1 && (b & 64))) { out.push(b); return out; } out.push(b | 128); } };
+  const body = [
+    0,
+    0x20, 0x00,                 // local.get 0 (va)
+    0x41, ...s32(targetVa),     // i32.const targetVa
+    0x46,                       // i32.eq
+    0x04, 0x40,                 // if
+    0x20, 0x01,                 //   local.get 1 (cp)
+    0x10, 0x00,                 //   call 0 (c.cb)
+    0x41, 0x01,                 //   i32.const 1
+    0x0f,                       //   return
+    0x0b,                       // end
+    0x41, 0x00,                 // i32.const 0
+    0x0b,                       // end
+  ];
+  return new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [2, 0x60, 1, 0x7f, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+    ...section(2, [1, ...str('c'), ...str('cb'), 0, 0]),
+    ...section(3, [1, 1]),
+    ...section(7, [1, ...str('xmod_call'), 0, 1]),
+    ...section(10, [1, ...u32(body.length), ...body]),
+  ]);
+}
+
+it('dispatches across multiple xmod_call plugins with zero JS frames (JSPI-safe) and returns 0 on miss', async () => {
+  const jspi = WebAssembly as typeof WebAssembly & {
+    Suspending: new (fn: (cp: number) => Promise<void>) => WebAssembly.ImportValue;
+    promising: (fn: WebAssembly.ExportValue) => (va: number, cp: number) => Promise<number>;
+  };
+  const p1 = xmodPluginFixture(0x1000);
+  const p2 = xmodPluginFixture(0x2000);
+  const s1 = makeLazyFileShared('p1.wasm', 'p1.wasm', p1.length);
+  const s2 = makeLazyFileShared('p2.wasm', 'p2.wasm', p2.length);
+  new LazyFileFeed(s1).deliver(p1);
+  new LazyFileFeed(s2).deliver(p2);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p2.dll\0'), 64);
+  let engine: WebAssembly.Instance | null = null;
+  const loader = new XmodLoader('/data', [new LazyFileSource(s1), new LazyFileSource(s2)], () => engine?.exports ?? null, () => memory);
+  const events: string[] = [];
+  const engineBytes = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0]),
+    ...section(2, [2, ...str('env'), ...str('fle_xmod_dispatch_imp'), 0, 0, ...str('env'), ...str('pause'), 0, 1]),
+    ...section(3, [2, 0, 1]),
+    ...section(7, [2, ...str('call_xmod'), 0, 2, ...str('cb'), 0, 3]),
+    ...section(10, [
+      2,
+      8, 0, 0x20, 0, 0x20, 1, 0x10, 0, 0x0b,
+      6, 0, 0x20, 0, 0x10, 1, 0x0b,
+    ]),
+  ]);
+  const imports: WebAssembly.Imports = {
+    env: {
+      fle_xmod_dispatch_imp: () => { throw new Error('emscripten stub must be replaced'); },
+      pause: new jspi.Suspending(async (cp: number) => {
+        events.push(`suspend:${cp}`);
+        await Promise.resolve();
+        events.push(`resume:${cp}`);
+      }),
+    },
+  };
+  const mod = new WebAssembly.Module(engineBytes);
+  installXmod(imports, mod, loader);
+  engine = new WebAssembly.Instance(mod, imports);
+  const callXmod = jspi.promising(engine.exports.call_xmod);
+  expect(await callXmod(0x1000, 1)).toBe(0);
+  expect(loader.loadAt(16)).toBe(1);
+  expect(await callXmod(0x1000, 1)).toBe(1);
+  expect(await callXmod(0x2000, 0)).toBe(0);
+  expect(loader.loadAt(64)).toBe(1);
+  expect(await callXmod(0x2000, 0)).toBe(1);
+  expect(await callXmod(0x9999, 1)).toBe(0);
+  expect(events).toEqual(['suspend:1', 'resume:1', 'suspend:0', 'resume:0']);
+});

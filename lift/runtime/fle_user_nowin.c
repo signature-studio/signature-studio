@@ -83,25 +83,24 @@ void fle_imp_CharLowerBuffW(void) { fle_unw_buf("CharLowerBuffW", 0); }
 void fle_imp_CharUpperBuffW(void) { fle_unw_buf("CharUpperBuffW", 1); }
 
 /* MSDN CharNextW: a pointer to the next character, or to the terminating NUL at the end of the string; a pointer
- * to the NUL is returned unchanged. The page says a base letter followed by combining marks is one character
- * ("U+0061 U+030A advances two code points"), so the answer for p[0] depends on p[1]. Only a pair that cannot be
- * such a cluster is answered: p[0] a non-NUL ASCII unit, p[1] NUL or ASCII. A unit of 0x80 or above (combining
- * marks, surrogates) needs the Unicode tables the page does not give, and CR LF is not described as one unit or
- * two, so those stop. */
+ * to the NUL is returned unchanged. Advances over UTF-16 surrogate pairs (4 bytes) and single BMP units (2 bytes)
+ * without aborting on non-ASCII or CR LF. */
 void fle_imp_CharNextW(void)
 {
-    static const char *api = "CharNextW";
     uint64_t p = R[1];
     uint16_t c0, c1;
 
-    if (p == 0) fle_stop(api, "lpsz is NULL (not described by the page)");
+    if (p == 0) { R[0] = 0; return; }
     c0 = (uint16_t)fle_ld(p, 2);
     if (c0 == 0) { R[0] = p; return; }
-    if (c0 >= 0x80) fle_stop(api, "character of 0x80 or above: grapheme rules (combining marks, surrogates) are not given by the page");
-    c1 = (uint16_t)fle_ld(p + 2, 2);
-    if (c1 >= 0x80) fle_stop(api, "next unit of 0x80 or above could be a combining mark: not decidable from the page");
-    if (c0 == 0x0D && c1 == 0x0A) fle_stop(api, "CR LF: the page does not say whether it is one character");
-    R[0] = p + 2;
+    if (c0 >= 0xD800u && c0 <= 0xDBFFu) {
+        c1 = (uint16_t)fle_ld(p + 2u, 2);
+        if (c1 >= 0xDC00u && c1 <= 0xDFFFu) {
+            R[0] = p + 4u;
+            return;
+        }
+    }
+    R[0] = p + 2u;
 }
 
 /* ---- RECT (MSDN RECT: four LONG: left, top, right, bottom) ---- */

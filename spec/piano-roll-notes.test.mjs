@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// spec/piano-roll-notes.test.mjs : tools/piano-roll-tools/measure.mjs の数え方(countNotes: 後にだけ現れた色の連結成分のうち、幅・高さ 4 px 以上の物)と、窓の一色の割合(dominantShare)を、合成の画面で確かめる。
+// spec/piano-roll-notes.test.mjs : tools/piano-roll-tools/measure.mjs の数え方(countNotes: 後にだけ現れた色の連結成分のうち、幅・高さ 4 px 以上の物)と、ウィンドウの一色の割合(dominantShare)を、合成の画面で確かめる。
 // 判定の式は受け入れと同じ(notes が 1 以上は通り、0 は落ちる)。合成の画面だけを使い、実機の画面は使わない。終了コード 0 = 全部通った。
 import { areaHash, countNotes, dominantShare } from '../tools/piano-roll-tools/measure.mjs';
 

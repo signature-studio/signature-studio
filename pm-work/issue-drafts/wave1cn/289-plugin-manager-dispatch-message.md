@@ -1,6 +1,6 @@
 ---
 draft: "289"
-title: "Plugin Manager の走査(Find installed plugins)が `DispatchMessageW` で止まる: 別のスレッドの窓の message を扱わないように、窓の所有スレッドと message の取り出しを、Windows の仕様に直す"
+title: "Plugin Manager の走査(Find installed plugins)が `DispatchMessageW` で止まる: 別のスレッドのウィンドウの message を扱わないように、ウィンドウの所有スレッドと message の取り出しを、Windows の仕様に直す"
 type: "Task"
 milestone: "M6 外部プラグイン"
 parent: "024"
@@ -22,11 +22,11 @@ project: "signature-studio/3"
   - `fle: DispatchMessageW: the message is for a window that another thread owns: the page gives no behaviour`
 - 停止の場所は `lift/runtime/fle_win.c` の `dispatch_message`(判定は `tab[i].owner != fle_thread_current()`)。`pm-work/findings/runtime-stop-sites-classified.tsv` では、この停止は「(b) 判断保留・残した」と分類されていた。この Issue では、停止の判定を外すのではなく、この message が届く経路を直す。
 - LoadLibraryW(OTT の PE)と GetPluginFactory へは、この停止より前に進まないので、観測されていない(確認できない)。
-- Windows の仕様(Microsoft Learn の GetMessage・PeekMessage・PostMessage・SendMessage・SetTimer・DispatchMessage の定義)を、直す際の基準にする。要点: 窓は、それを作ったスレッド(所有スレッド)のもの。`GetMessage`・`PeekMessage` が返すのは、呼び出したスレッドが所有する窓の message と、スレッド自身の message だけ。`PostMessage` は、窓の所有スレッドのキューに入る。別のスレッドの窓への `SendMessage` は、所有スレッドで処理され、送り手は待つ。`SetTimer` の hWnd は、呼び出すスレッドが所有する窓でなければならない。
+- Windows の仕様(Microsoft Learn の GetMessage・PeekMessage・PostMessage・SendMessage・SetTimer・DispatchMessage の定義)を、直す際の基準にする。要点: ウィンドウは、それを作ったスレッド(所有スレッド)のもの。`GetMessage`・`PeekMessage` が返すのは、呼び出したスレッドが所有するウィンドウの message と、スレッド自身の message だけ。`PostMessage` は、ウィンドウの所有スレッドのキューに入る。別のスレッドのウィンドウへの `SendMessage` は、所有スレッドで処理され、送り手は待つ。`SetTimer` の hWnd は、呼び出すスレッドが所有するウィンドウでなければならない。
 - 原因は未特定。候補(この Issue で確かめる):
-  - (i) 窓の所有スレッドの記録の誤り: `lift/runtime/fle_win.c` の `fle_imp_CreateWindowExW` が `tab[idx].owner` に入れる値。
-  - (ii) message の取り出しの誤り: `lift/runtime/fle_thread.c` の `match`・`fle_thread_queue_find` は、hWnd が 0 のとき、キューの中の任意の窓の message に一致する。キューへの入れ方は `fle_thread_post` の呼び出し元(`fle_win.c` の `PostMessageW`・`PostThreadMessageW`、`fle_input.c` の入力)。`fle_input.c` の `ev_thread` と `mouse_target` は、窓の所有スレッドで宛先を決める。`translate_one` が作る message の hwnd が、同じ所有スレッドの窓かは、この Issue で確かめる。`fle_win.c` の `fle_win_synth_message`(WM_PAINT・WM_TIMER の選び方)も候補。
-- 既存の窓の試験: `lift/crates/fe-lift/tests/window.rs`(C の stub を入れた `fle_dispatch_table` の形。`tests/callback.rs` と同じ形)。
+  - (i) ウィンドウの所有スレッドの記録の誤り: `lift/runtime/fle_win.c` の `fle_imp_CreateWindowExW` が `tab[idx].owner` に入れる値。
+  - (ii) message の取り出しの誤り: `lift/runtime/fle_thread.c` の `match`・`fle_thread_queue_find` は、hWnd が 0 のとき、キューの中の任意のウィンドウの message に一致する。キューへの入れ方は `fle_thread_post` の呼び出し元(`fle_win.c` の `PostMessageW`・`PostThreadMessageW`、`fle_input.c` の入力)。`fle_input.c` の `ev_thread` と `mouse_target` は、ウィンドウの所有スレッドで宛先を決める。`translate_one` が作る message の hwnd が、同じ所有スレッドのウィンドウかは、この Issue で確かめる。`fle_win.c` の `fle_win_synth_message`(WM_PAINT・WM_TIMER の選び方)も候補。
+- 既存のウィンドウのテスト: `lift/crates/fe-lift/tests/window.rs`(C の stub を入れた `fle_dispatch_table` の形。`tests/callback.rs` と同じ形)。
 
 ## 読む物
 
@@ -35,9 +35,9 @@ project: "signature-studio/3"
 - `lift/runtime/fle_thread.c`: `fle_thread_queue`・`match`・`fle_thread_queue_find`・`fle_thread_post`・`fle_thread_send`・`fle_thread_dequeue_sent`
 - `lift/runtime/fle_input.c`: `ev_thread`・`mouse_target`・`translate_one`・`fle_input_synth`
 - `lift/runtime/fle_realmod.c`(`fle_realmod_shell_program`)、`lift/runtime/fle_wall_ia2.c`(`fle_imp_ShellExecuteW`)
-- `lift/crates/fe-lift/tests/window.rs`、`lift/crates/fe-lift/tests/callback.rs`(試験の形)
+- `lift/crates/fe-lift/tests/window.rs`、`lift/crates/fe-lift/tests/callback.rs`(テストの形)
 - `tools/e2e/scenarios/plugins/find-installed.mjs`(走査のシナリオ。`expectFail`・`expectStop` に `#1569` の印)
-- `tools/e2e/run.mjs`(冒頭の注釈。出力の行の形: `scenarios`・`engineStop`・`results`)、`tools/e2e/lib/plan.mjs`(`scenarioResult`)
+- `tools/e2e/run.mjs`(冒頭のコメント。出力の行の形: `scenarios`・`engineStop`・`results`)、`tools/e2e/lib/plan.mjs`(`scenarioResult`)
 - `pm-work/findings/startup-lazy-defer.md`(1 節: `fe-build engine` が 90 分を超えたときの扱い)
 
 ## やること
@@ -45,20 +45,20 @@ project: "signature-studio/3"
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
 
 a. **原因を特定し、報告の先頭に書く**: 次を読んで確かめる。
-   - 窓の所有スレッド `owner` は、`CreateWindowExW` の時に、どのスレッドの値が入るか。
-   - PluginManager のスレッドの `GetMessage` が返した message の hwnd と、その窓の所有スレッド。
+   - ウィンドウの所有スレッド `owner` は、`CreateWindowExW` の時に、どのスレッドの値が入るか。
+   - PluginManager のスレッドの `GetMessage` が返した message の hwnd と、そのウィンドウの所有スレッド。
    - 停止の直前の message の経路: どのキューに、どの hwnd の message が入ったか(`fle_thread_post` の呼び出し元の一覧で確かめる)。
-   原因を、(i) 窓の所有スレッドの記録の誤り、(ii) message の取り出しの誤り、のどちらかに特定する。両方なら両方を書く。実測と推定は行頭で分ける。
+   原因を、(i) ウィンドウの所有スレッドの記録の誤り、(ii) message の取り出しの誤り、のどちらかに特定する。両方なら両方を書く。実測と推定は行頭で分ける。
 
 b. **Windows の仕様どおりに直す**:
    - PluginManager のスレッドの message は、そのスレッドが取る。FL の主スレッドの message は、主スレッドが取る。
-   - 別のスレッドの窓への `SendMessage` は、所有スレッドで処理され、送り手は待つ。未実装なら実装する。
-   - `dispatch_message` の `fle_stop` を外すだけの直しはしない。別のスレッドの窓の message が届く経路を直す。
+   - 別のスレッドのウィンドウへの `SendMessage` は、所有スレッドで処理され、送り手は待つ。未実装なら実装する。
+   - `dispatch_message` の `fle_stop` を外すだけの直しはしない。別のスレッドのウィンドウの message が届く経路を直す。
 
-c. **試験(先に red)**: `lift/crates/fe-lift/tests/window.rs` に、次の試験を足す。直す前に、落ちることを確かめる。
-   - 2 つのスレッドが、それぞれ窓を作り、それぞれの `GetMessage` が、自分の窓の message だけを返す。
-   - 他のスレッドの窓への `PostMessage` は、その窓の所有スレッドの `GetMessage` が受ける。
-   - `DispatchMessage` が、取った message の窓の手続き(wndproc)を呼ぶ。
+c. **テスト(先に red)**: `lift/crates/fe-lift/tests/window.rs` に、次のテストを足す。直す前に、落ちることを確かめる。
+   - 2 つのスレッドが、それぞれウィンドウを作り、それぞれの `GetMessage` が、自分のウィンドウの message だけを返す。
+   - 他のスレッドのウィンドウへの `PostMessage` は、そのウィンドウの所有スレッドの `GetMessage` が受ける。
+   - `DispatchMessage` が、取った message のウィンドウの手続き(wndproc)を呼ぶ。
    期待値は、Windows の仕様から書く。C の実装から読み戻さない。
 
 d. **E2E**: `tools/e2e/scenarios/plugins/find-installed.mjs` を、次の形にする。
@@ -85,17 +85,17 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 判定の基準:
 - 起動確認(`boot.json`)が engine-idle・`standIn` が false・`error` が null・`elapsedMs` が 20,000 以下。
 - 流れ A〜D の 4 行が、`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true・`preBootBytes` が `pm-work/findings/wave2-round2.md` の `startup-cap-bytes` 以下。B と D は `welcomeClosed` が true。
-- `fe-lift` の `window` の試験(c の 3 件を含む)が通る。
+- `fe-lift` の `window` のテスト(c の 3 件を含む)が通る。
 - `plugins/find-installed` の行が 1 件あり、結果に `another thread owns`(`DispatchMessageW` の停止の行)が無い。走査が完了した時は、`ok` が true・`expectFail` と `expectStop` が null・`engineStop` が null・`results.listed` が 1 以上。別の所で止まった時は、`engineStop` が入る(その停止は `DispatchMessageW` ではない)。
 - `pm-work/findings/plugin-manager-scan.md` が在る。
-- `npm test --prefix app` と `fe-build` の試験が通る。`bash guard/scan.sh` の指摘が 0 件。
+- `npm test --prefix app` と `fe-build` のテストが通る。`bash guard/scan.sh` の指摘が 0 件。
 - 報告に、`fle:` の行の表と、`listed`・`fleLines`・`dbFiles` の値を書く。
 
 ## 作業の進め方
 
 - 作業を始めてから **3 時間を過ぎたら**、受け入れが通らなくても、作業ツリーを commit して、所見と報告を書いて終える。判定は受け入れの式を全部実行し、build を含む(約 2 時間 30 分かかる)。3 時間 30 分を超えると、ジョブの上限で取り消される。
 - ビルドと E2E は前景で直接実行し、シェルツールの `timeout` 引数は 5400000 以下にする。背景で起動して、終わりを待たない。
-- `fe-build engine` が 90 分を超えそうなら、`hybrid` の段を手で再実行してよい(`pm-work/findings/startup-lazy-defer.md` の 1 節)。受け入れの式は、`fe-build engine` を丸ごと行う。
+- `fe-build engine` が 90 分を超えそうなら、`hybrid` ステップを手で再実行してよい(`pm-work/findings/startup-lazy-defer.md` の 1 節)。受け入れの式は、`fe-build engine` を丸ごと行う。
 - 段ごとに commit する(a の試験・b の直し・d の E2E・e の所見)。`git add` は 1 件ずつパスを指定する。未 commit の変更を残さない。
 - sleep・`&`・先頭の `timeout` は使わない。
 
@@ -106,7 +106,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - ベンダー名と Cloudflare の識別子を、ファイルにも報告にも書かない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author`・`GIT_*` を使わない。commit に AI の行を付けない。`[skip ci]` を書かない。
 - `git stash` を使わない。ブランチを作らない。一時ファイルは `.tmp-*` に置き、終わったら自分の物だけ消す。リポジトリの外に作らない。
-- 停止の判定を外すだけの直し、試験の期待値を弱める直し、印を消すだけの直しはしない。
+- 停止の判定を外すだけの直し、テストの期待値を弱める直し、印を消すだけの直しはしない。
 - `app/` を変えると、main の `deploy.yml` が動く(報告に書く)。
 
 ## 他のタスクとの関係

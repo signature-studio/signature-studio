@@ -51,7 +51,7 @@ function error(dir) {
 }
 
 try {
-  // 1. Balance の 1 行。host の先は鍵(Issue #1379)。fe-build の plugins 段が読む名前と同じ
+  // 1. Balance の 1 行。host の先はキー(Issue #1379)。fe-build の plugins 段が読む名前と同じ
   const b = plugins({ 'fruity-balance': `${HEADER}\n${BALANCE_ROW}\n` });
   const rb = pluginRows(b);
   ok('Balance: 抽出の行は、鍵の名前の host の先(installer の名前・host の先・SHA-256)',
@@ -59,13 +59,13 @@ try {
   ok('Balance: seed の行は、guest の絶対パス・host の先(末尾が鍵)・SHA-256',
     rb.seed.map((r) => r.join('\t')), [`${GUEST}Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\tlift/out-idle1/inputs/install/Plugins/Fruity/Effects/effects.fruity-balance.fruity_balance_x64.dll\t${SHA_BALANCE}`]);
 
-  // 1b. Shared\Reverb_x64.dll(#1429): 親のフォルダが無いので、seed の先は inputs/install の直下(鍵の名前)。補助の行
+  // 1b. Shared\Reverb_x64.dll(#1429): 親のフォルダが無いので、seed の先は inputs/install の直下(キー名)。補助の行
   const rv = pluginRows(plugins({ reverb: `${HEADER}\nreverb_x64.dll\tShared\\Reverb_x64.dll\t補助\t${SHA_REVERB}\t492544\tnone\t--pdata\t-\n` }));
   ok('Shared: 抽出の行は、installer の名前・host の先(鍵)・SHA-256。seed の先は inputs/install の直下',
     [rv.extract.map((r) => r.join('\t')), rv.seed.map((r) => r.join('\t'))],
     [[`reverb_x64.dll\tlift/out-plugins/reverb_x64.dll\t${SHA_REVERB}`], [`${GUEST}Shared\\Reverb_x64.dll\tlift/out-idle1/inputs/install/reverb_x64.dll\t${SHA_REVERB}`]]);
 
-  // 2. 2 つのフォルダ。鍵の順に並ぶ(zeta は alpha の後)。補助の DLL も行になる
+  // 2. 2 つのフォルダ。キーの順に並ぶ(zeta は alpha の後)。補助の DLL も行になる
   const two = plugins({
     zeta: `${HEADER}\neffects.zeta.z.dll\tPlugins\\Fruity\\Effects\\Zeta Box\\Zeta Box_x64.dll\t本体\t${SHA_FILTER}\t100\tnone\t\t-\n`,
     alpha: `# 注釈\n\n${HEADER}\neffects.alpha.a.dll\tPlugins\\Fruity\\Effects\\Alpha Box\\Alpha Box_x64.dll\t本体\t${SHA_DELAY}\t200\trva:0x10,0x20,0x30\t--pdata --x\t0x100,0x200\neffects.alpha.helper.dll\tPlugins\\Fruity\\Effects\\Alpha Box\\helper.dll\t補助\t${SHA_BALANCE}\t300\tnone\t\t-\n`,
@@ -84,7 +84,7 @@ try {
       `${GUEST}Plugins\\Fruity\\Effects\\Zeta Box\\Zeta Box_x64.dll\tlift/out-idle1/inputs/install/Plugins/Fruity/Effects/effects.zeta.z.dll\t${SHA_FILTER}`,
     ]);
 
-  // 2b. ファイル名が同じ DLL が 2 本(Issue #1379: 18 本が engine_x64.dll)。鍵が違えば、検査は通り、host の先は鍵で別になる
+  // 2b. ファイル名が同じ DLL が 2 本(Issue #1379: 18 本が engine_x64.dll)。キーが違えば、検査は通り、host の先はキーで別になる
   const same = plugins({
     'effects-a': `${HEADER}\neffects.a.engine_x64.dll\tPlugins\\Fruity\\Effects\\A\\engine_x64.dll\t本体\t${SHA_BALANCE}\t1\tnone\t\t-\n`,
     'generators-b': `${HEADER}\ngenerators.b.engine_x64.dll\tPlugins\\Fruity\\Generators\\B\\engine_x64.dll\t本体\t${SHA_FILTER}\t1\tnone\t\t-\n`,
@@ -95,7 +95,7 @@ try {
       `engine_x64.dll\tlift/out-plugins/generators.b.engine_x64.dll\t${SHA_FILTER}`,
     ]);
 
-  // 2c. Rust(plugins.rs)の試験の期待値と、同じ行になる(JS と Rust が同じ名前を作ることの検査)
+  // 2c. Rust(plugins.rs)のテストの期待値と、同じ行になる(JS と Rust が同じ名前を作ることの検査)
   const rs = fs.readFileSync(path.join(ROOT, 'lift/crates/fe-build/src/plugins.rs'), 'utf8');
   const rustLit = (s) => s.replaceAll('\\', '\\\\').replaceAll('\t', '\\t');
   ok('Rust の試験の期待値(extract_row)と、同じ抽出の行', rs.includes(rustLit(rb.extract[0].join('\t'))), true);

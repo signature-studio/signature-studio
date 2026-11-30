@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// spec/auto-retry.test.mjs : tools/auto-retry.mjs(main との衝突で push できなかった作業の自動の再試行の判定と、再試行の起動)を、合成データと偽の gh で確かめる。
-// 表: 結論・衝突の有無・印の数の組み合わせで、retry か fail か。印の数は、コメントの本文に印の行を含む物だけ数える。
-// trigger は偽の gh(PATH の先頭。呼び出しを GHLOG に残す)で試す。実際の GitHub には書かない。一時のフォルダは .tmp-spec-ar-* に作り、終わったら消す。終了コード 0 = 全部通った。
+// spec/auto-retry.test.mjs : tools/auto-retry.mjs(main との衝突で push できなかった作業の自動の再試行の判定と、再試行の起動)を、合成データとダミーの gh で確かめる。
+// 表: 結論・衝突の有無・マーカー数の組み合わせで、retry か fail か。マーカー数は、コメントの本文にマーカー行を含む物だけ数える。
+// trigger はダミーの gh(PATH の先頭。呼び出しを GHLOG に残す)で試す。実際の GitHub には書かない。一時のフォルダは .tmp-spec-ar-* に作り、終わったら消す。終了コード 0 = 全部通った。
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -25,7 +25,7 @@ const run = (args, input = '', env = {}) => {
   return { code: r.status, out: r.stdout.trim(), err: r.stderr };
 };
 
-// (1) decide: 結論・衝突・印の数の表
+// (1) decide: 結論・衝突・マーカー数の表
 const table = [
   ['failure', 'true', 0, 'retry'],
   ['failure', 'true', 1, 'retry'],
@@ -44,7 +44,7 @@ ok('decide: 印の数が整数でなければ 2 で終わる', run(['decide', 'f
 ok('decide: 衝突の有無が true・false 以外なら 2 で終わる', run(['decide', 'failure', 'yes', '0']).code, 2);
 ok('decide: 引数が足りなければ 2 で終わる', run(['decide', 'failure']).code, 2);
 
-// (2) count: コメントの JSON の配列から、印の行を含む物の数
+// (2) count: コメントの JSON の配列から、マーカー行を含む物の数
 const comments = [
   { body: `${MARKER}\n主文\n` },
   { body: `本文の途中に ${MARKER} が在る` },
@@ -59,7 +59,7 @@ ok('count: 印が 1 件なら 1', run(['count'], JSON.stringify([{ body: MARKER 
 ok('count: JSON でなければ 1 で終わる', run(['count'], 'not json').code, 1);
 ok('count: 配列でなければ 1 で終わる', run(['count'], '{"body":"x"}').code, 1);
 
-// (3) trigger: App の token で running を外す(偽の gh で、呼び出しを確かめる)
+// (3) trigger: App の token で running を外す(ダミーの gh で、呼び出しを確かめる)
 const bin = path.join(TMP, 'bin'); fs.mkdirSync(bin);
 const ghlog = path.join(TMP, 'gh.log');
 fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env bash\necho "$*" >> "$GHLOG"\nexit 0\n`, { mode: 0o755 });

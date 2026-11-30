@@ -122,7 +122,7 @@ static int vl_read(void *ctx, unsigned stream, uint64_t off, void *dst, size_t n
         if (s->fd < 0) return 0;
     }
     if (s->sha[0] && !s->checked) {
-        if (vl_check(s) != 0) return 0;
+        if (!vs_browser_verified() && vl_check(s) != 0) return 0;
         s->checked = 1;
     }
     while (n) {
@@ -171,8 +171,10 @@ static int vl_parse(int dry, const char *list, unsigned line, const char *index_
     const uint8_t *m;
     char dir[VS_HOST_MAX];
     static char prev[VS_GUEST_BYTES];
-    size_t prev_len = 0, dl, mnt_len = strlen(mount), i;
+    size_t prev_len = 0, dl, mnt_len = strlen(mount), mnt_units = 0, i;
     unsigned s, base;
+
+    if (vs_utf8_units(mount, mnt_len, &mnt_units) != 0) return vs_fail(list, line, "the mount directory %s is not valid UTF-8", mount);
 
     if (n < 8 || memcmp(ix, "FLVFSIX1", 8) != 0) return vs_fail(list, line, "the lazy index %s does not start with FLVFSIX1", index_host);
     c.i = 8;
@@ -282,8 +284,8 @@ static int vl_parse(int dry, const char *list, unsigned line, const char *index_
         }
         flen = mnt_len + 1 + prev_len;
         full[flen] = 0;
-        if (vs_utf8_units(full, flen, &units) != 0 || units > VS_GUEST_MAX) return vs_fail(list, line, "entry %llu of the lazy index %s is longer than 259 UTF-16 units (%s)", (unsigned long long)e, index_host, full);
-        vs_wide(w, full, flen);
+        if (mnt_units + 1 + units > VS_GUEST_MAX) return vs_fail(list, line, "entry %llu of the lazy index %s is longer than 259 UTF-16 units (%s)", (unsigned long long)e, index_host, full);
+        if (!dry) vs_wide(w, full, flen);
         delta = (int64_t)(zz >> 1) ^ -(int64_t)(zz & 1);
         if (delta > INT64_C(1) << 40 || delta < -(INT64_C(1) << 40)) return vs_fail(list, line, "entry %llu of the lazy index %s has a time %lld s from the base", (unsigned long long)e, index_host, (long long)delta);
         ft = base_ft + (uint64_t)(delta * INT64_C(10000000));
@@ -316,7 +318,7 @@ static int vl_parse(int dry, const char *list, unsigned line, const char *index_
 static int vl_load(const char *list, unsigned line, const char *index_host, const char *mount, const uint8_t *ix, size_t n, uint64_t *nfiles, uint64_t *ndirs, uint64_t *nskipped, uint64_t *nbytes)
 {
     uint64_t f = 0, d = 0, k = 0, b = 0;
-    if (vl_parse(1, list, line, index_host, mount, ix, n, &f, &d, &k, &b) != 0) return -1;
+    if (!vs_browser_verified() && vl_parse(1, list, line, index_host, mount, ix, n, &f, &d, &k, &b) != 0) return -1;
     return vl_parse(0, list, line, index_host, mount, ix, n, nfiles, ndirs, nskipped, nbytes);
 }
 

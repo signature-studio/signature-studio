@@ -19,7 +19,7 @@
 
 結論: 描画の経路は、変化した面積に比例するようになった(受理)。ただし、数値の基準(`cpuPerPresentMsP95` ≤ 4.2、`inputToPresentMsP95` ≤ 17)には届かない(差し戻し)。到達した値と残る要因は 7 に書く。
 
-受け入れコマンドは、この作業の中で一続きには実行していない。ビルドの段(`fe-build engine`・`fe-build bundle`)は変更の前に 1 回実行し、`lift/` は変えていない。`app/` の変更の後は `npm run build --prefix app` を実行した。起動の確認・計測の 12 回(判定に使う 6 回を含む)・縁の測定を個別に実行し、受け入れの判定の式を、その出力に当てた。
+受け入れコマンドは、この作業の中で一続きには実行していない。ビルドステップ(`fe-build engine`・`fe-build bundle`)は変更の前に 1 回実行し、`lift/` は変えていない。`app/` の変更の後は `npm run build --prefix app` を実行した。起動の確認・計測の 12 回(判定に使う 6 回を含む)・縁の測定を個別に実行し、受け入れの判定の式を、その出力に当てた。
 
 ## 1. 変更の前の内訳(DPR 1.7647。n = 3)
 
@@ -29,20 +29,20 @@
 
 実測(表 A・B):
 
-- 提示 1 回の描画は、全面の消去と、全面の大きさの窓の四角形の描画だった(描画の画素 = 全面 6.04 Mpx。窓は 1 つだけ描かれる)。描き直す範囲は、変化の有無によらず画面全体。
+- 提示 1 回の描画は、全面の消去と、全面の大きさのウィンドウの四角形の描画だった(描画の画素 = 全面 6.04 Mpx。ウィンドウは 1 つだけ描かれる)。描き直す範囲は、変化の有無によらず画面全体。
 - GPU プロセスの CPU は、提示 1 回あたり DPR 1 で 137 ms(1.94 Mpx)、DPR 1.7647 で 425 ms(6.04 Mpx)。比は 3.1 で、画素の比と同じ。1 秒あたりでは両方とも約 2 コアで、提示の回数 × 画素数が両方で約 28 Mpx/s(14.5 × 1.94 と 4.5 × 6.04)。GPU の CPU は、全面の描画の量に比例していた(SwiftShader のソフトウェア描画での値。推定の根拠は実測)。
 - レンダラの compose は DPR 1 で 1.16〜1.21 ms、DPR 1.7647 で 1.16〜1.41 ms で、画面の大きさに比例していない。draw は 0.06〜0.11 ms で一定。put は 0.37〜0.41 ms(DPR 1)から 0.95〜1.19 ms(DPR 1.7647)に増え、転送の画素とともに増えた。
-- 転送は、窓ごとの変化の外接矩形の分だけだった(全面ではない。転送の画素は画面の 18〜39%)。ただし外接矩形は変化の画素より大きい(runtime の sh_trim が窓ごとに 1 つの矩形を返す)。
+- 転送は、ウィンドウごとの変化の外接矩形の分だけだった(全面ではない。転送の画素は画面の 18〜39%)。ただし外接矩形は変化の画素より大きい(runtime の sh_trim がウィンドウごとに 1 つの矩形を返す)。
 
-結論: 「画面全体の画素数に近い形で増えている」は、GPU プロセス(全面の消去と全面の窓の描画)については当てはまった。レンダラ側の compose と draw は当てはまらない。put は転送の量に比例した。提示 1 回の CPU の増加(DPR 1 の 74 ms → DPR 1.7647 の 224〜240 ms)は、主に提示の回数の減少(14.5 → 4.5 回/秒)による。
+結論: 「画面全体の画素数に近い形で増えている」は、GPU プロセス(全面の消去と全面のウィンドウの描画)については当てはまった。レンダラ側の compose と draw は当てはまらない。put は転送の量に比例した。提示 1 回の CPU の増加(DPR 1 の 74 ms → DPR 1.7647 の 224〜240 ms)は、主に提示の回数の減少(14.5 → 4.5 回/秒)による。
 
 ## 3. 直したこと
 
-- 描画(app/src/engine/desk-gl.ts): 変化した窓の矩形だけを消去して描き直す(矩形ごとに scissor の箱。キャンバスは前の絵を保つため `preserveDrawingBuffer: true`)。窓の配置・重なり・領域が変わったときは、従来どおり全面を描く。読み出しの試験(`readPixels`)は全面のまま。描画の画素の数を `drawPixels` として数える。
-- 転送: 変更なし。既に窓ごとの変化の矩形を `texSubImage2D` で、共有メモリから直接送っていた(画素の並びは変えない)。
-- 画質: 変えていない。窓の縁・色・重なりの描き方と順序は同じ。`edgeWidth` は変わらなかった(7 の 8)。
+- 描画(app/src/engine/desk-gl.ts): 変化したウィンドウ矩形だけを消去して描き直す(矩形ごとに scissor 矩形。キャンバスは前の絵を保つため `preserveDrawingBuffer: true`)。ウィンドウの配置・重なり・領域が変わったときは、従来どおり全面を描く。読み出しのテスト(`readPixels`)は全面のまま。描画の画素の数を `drawPixels` として数える。
+- 転送: 変更なし。既にウィンドウごとの変化の矩形を `texSubImage2D` で、共有メモリから直接送っていた(画素の並びは変えない)。
+- 画質: 変えていない。ウィンドウの境界・色・重なりの描き方と順序は同じ。`edgeWidth` は変わらなかった(7 の 8)。
 - 入力: 変更なし(#1349 の合成はそのまま)。
-- 道具(tools/p2-frames/measure.mjs): 提示の内訳(`desk` 欄)を足した。メトロノームのボタンの位置を、CSS の画素で持つように直した(DPR 1.7647 では上部バーが DPI に合わせて大きくなり、前の位置(ゲストの画素 750, 19)は再生ボタンに当たっていた)。起動の後に出る警告の窓「Problems loading the project」を、その窓の OK の位置で閉じるようにした(これが開いていると、Space もメトロノームも効かず、負荷 b は無音になっていた)。
+- ツール(tools/p2-frames/measure.mjs): 提示の内訳(`desk` 欄)を足した。メトロノームのボタンの位置を、CSS の画素で持つように直した(DPR 1.7647 では上部バーが DPI に合わせて大きくなり、前の位置(ゲストの画素 750, 19)は再生ボタンに当たっていた)。起動の後に出る警告のウィンドウ「Problems loading the project」を、そのウィンドウの OK の位置で閉じるようにした(これが開いていると、Space もメトロノームも効かず、負荷 b は無音になっていた)。
 
 ## 4. 変更の後(DPR 1.7647。n = 3)
 
@@ -50,7 +50,7 @@
 
 - 描画の画素 = 転送の画素(負荷 a 0.63 Mpx、負荷 b 2.07 Mpx)。描画の画素の割合は、負荷 a で 10%、負荷 b で 34〜35%(変更の前は全面 100%)。
 - GPU プロセス: 提示 1 回あたり 425 → 68 ms(負荷 a)、428 → 173 ms(負荷 b)。1 秒あたり 約 1.9 → 0.9 コア(a)、2.1 → 1.5 コア(b)。
-- 提示の回数(30 秒の窓): 125〜142 → 387〜395(a)、143〜147 → 255〜264(b)。
+- 提示の回数(30 秒のウィンドウ): 125〜142 → 387〜395(a)、143〜147 → 255〜264(b)。
 - `cpuPerPresentMsP95`(n = 3): 変更の前 285.0・366.7・380.0(a)、250.0・252.5・230.0(b) → 変更の後 175.0・172.5・171.3(a)、147.5・151.4・157.1(b)。
 - `inputToPresentMsP95`(n = 3): 変更の前 267.4・245.3・249.1(a)、237.2・230.6・264.4(b) → 変更の後 209.8・222.9・202.2(a)、139.5・142.2・144.3(b)。
 
@@ -81,27 +81,27 @@
 1. `cpuPerPresentMsP95` の基準(4.2 ms)に届かない理由: レンダラの描画の経路は、提示 1 回あたり compose 0.6〜0.7 ms・put 0.6 ms・draw 0.07 ms(変更の後)で小さい。`cpuPerPresentMs` の大半は、エンジン(ゲストの wasm。DedicatedWorker の約 0.9〜1.3 コア)を、提示の回数で割った値。提示が 13 回/秒なら、エンジンだけで約 100 ms/提示になる。4.2 ms にするには、エンジンの CPU を大きく減らすか、提示を約 120 回/秒にする必要がある(推定。この指標の設計は PM が見直す)。
 2. `inputToPresentMsP95` の基準(17 ms)に届かない理由: 描画の経路の費用は 1〜2 ms(compose と put)で、入力から提示までの 140〜223 ms の大半は描画の外。エンジンの入力の受け取り(スケジューラの点)と、ゲストの計算の時間が残る(推定。この測定では分けられない。#0280・#1349 の範囲)。
 3. 負荷 b の入力: ページが受けた pointermove は、負荷 b で 1 秒あたり 735〜764 件(1000 未満)。変更の前後・DPR 1 と 1.7647 で同じ。音の再生中にブラウザが移動を合体させている、またはページの主スレッドの負荷による(推定。原因は分けられていない)。このため負荷 b は `valid` が false で、受け入れが通らない理由の一つ。
-4. 窓ごとの外接矩形: runtime の変化の矩形は窓ごとに 1 つ(lift/runtime/fle_desk.c の sh_trim)。負荷 a・b では、転送の画素が画面の 10〜39%。変化の画素ごとに区切るには、lift/runtime の変更と wasm の再ビルドが要る(今回は行っていない)。
+4. ウィンドウごとの外接矩形: runtime の変化の矩形はウィンドウごとに 1 つ(lift/runtime/fle_desk.c の sh_trim)。負荷 a・b では、転送の画素が画面の 10〜39%。変化の画素ごとに区切るには、lift/runtime の変更と wasm の再ビルドが要る(今回は行っていない)。
 5. 実 GPU での挙動は未確認: `preserveDrawingBuffer: true` の下では、実 GPU のブラウザが提示のたびに描画バッファを複写しうる(画面全体の複写。転送の量より軽いと推定)。ここで測ったのは SwiftShader の値で、実機の GPU の値ではない。
-6. 窓の配置・重なり・領域が変わった提示は、全面を描く(移動・リサイズ・前後の入れ替え)。今回の負荷では起きていない(未確認の経路)。
+6. ウィンドウの配置・重なり・領域が変わった提示は、全面を描く(移動・リサイズ・前後の入れ替え)。今回の負荷では起きていない(未確認の経路)。
 7. 縁(`edgeWidth`)は、`deskDumpBase64(true)`(desk-dump の peek)で測る。これはシーンを全面で描き直して読み出す経路で、canvas に描く経路(今回の変更の対象)は通らない。値は #1347 の記録と同じ 2.626 で、画質は落としていない。
 
-## 8. 縁の遷移(#1347 の道具。measure-size の 1 回の出力)
+## 8. 縁の遷移(#1347 のツール。measure-size の 1 回の出力)
 
 `edgeWidth`(10〜90 % の遷移の中央値。画素): DPR 1 → 2.261、1.25 → 2.425、1.5 → 2.527、1.7647 → 2.626、2 → 3.199、1.07 → 2.261。DPR 1.7647 の 2.626 は、#1347 の記録(`pm-work/findings/hidpi-fl-scaling.md` 9.4)と同じ値で、今回の変更の前からのもの(今回は変更の後の 1 回だけ測った)。受け入れの「`edgeWidth` ≤ 2」は満たさない(差し戻し。基準の見直しが要る)。
 
-## 9. 起動の止まりと道具の注意
+## 9. 起動の止まりとツールの注意
 
-- 起動の止まり(`state` running のまま 180 秒。engine-idle にならない): 変更の前に 1 回(DPR 1・負荷 a・n = 1。再実行で成功)、変更の後に 1 回(DPR 1・負荷 b・n = 3。Enter を 6 回押しても進まず、取り消した)。乱数の DPR 2.11 の run も同じ止まり(idle が 0 回。最初の idle の前で、窓の表示の経路の前)。推定: 描画の変更とは別の原因。P1 の対象。
+- 起動の止まり(`state` running のまま 180 秒。engine-idle にならない): 変更の前に 1 回(DPR 1・負荷 a・n = 1。再実行で成功)、変更の後に 1 回(DPR 1・負荷 b・n = 3。Enter を 6 回押しても進まず、取り消した)。乱数の DPR 2.11 の run も同じ止まり(idle が 0 回。最初の idle の前で、ウィンドウ一覧示の経路の前)。推定: 描画の変更とは別の原因。P1 の対象。
 - `measure-size.mjs` は、乱数の DPR の run が 1 つでも失敗すると終了コード 1 になる。受け入れの `&&` の連鎖は、この run で止まる(受け入れの作りの問題。PM が見直す。例: 乱数の数を 0 にする)。
-- 警告の窓「Problems loading the project」(2 plugins、4 samples が見つからない)が、起動の後に出て、キーと pointer を modal で塞ぐ。道具は OK で閉じるようにした。製品のゲストの動作は変えていない。この警告が出る原因(プラグインと標本の不足)は PM が確かめる。
+- 警告のウィンドウ「Problems loading the project」(2 plugins、4 samples が見つからない)が、起動の後に出て、キーと pointer を modal でブロックする。ツールは OK で閉じるようにした。製品のゲストの動作は変えていない。この警告が出る原因(プラグインと標本の不足)は PM が確かめる。
 - CDP の `Runtime.evaluate` の 20 秒の待ち切れ(DPR 1・負荷 b・n = 1 の 1 回)。再実行で成功。
 
 ## 10. 変えたパス
 
 - `app/src/engine/desk-gl.ts`: 変化した矩形だけの描画(scissor)、`preserveDrawingBuffer: true`、`drawPixels` の統計、配置の変化の判定。`app/` を変えたので、main の deploy が動く。
 - `app/test/unit/desk-gl.test.ts`: 単体テストを 2 件足した(書かれた矩形だけの描画、領域の変化は全面)。`npx vitest run` は全 1353 件が ok(`app/`)。型の検査(`npm run typecheck`)も通る。
-- `tools/p2-frames/measure.mjs`: 提示の内訳(`desk`)、メトロノームの位置(CSS の画素から換算)、警告の窓を閉じる処理。道具の入口と判定の定義は変えていない。
+- `tools/p2-frames/measure.mjs`: 提示の内訳(`desk`)、メトロノームの位置(CSS の画素から換算)、警告のウィンドウを閉じる処理。ツールの入口と判定の定義は変えていない。
 - `pm-work/findings/p2-render-1351.md`: この報告。
 - `lift/`・`ci/`・`.github/` は変えていない。製品に新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数は足していない(`guard/scan.sh` 0 件、`guard/flags.sh` 0 件)。
 
@@ -149,23 +149,23 @@ judge: 通らない
 
 - (a)(b)(c)(d)(e)(g): 通る。既定の DPR の提示の回数は 372.7(負荷 a)・252.3(負荷 b)で、変更の前の 1.5 倍以上(2.77・1.75 倍)。GPU の ms/提示は 71.6・176.5(前の 0.17・0.41 倍)。描画の画素の割合は 10.7%・34.3%(前は 100%)。`inputToPresentMsP95` は 133.9・142.0 ms(前の 0.53・0.58 倍)。DPR 1 の提示の回数は 1477.7・1108.7(前の 3.40・2.49 倍)。描画の画素と転送の画素の差は全 6 回で 0.01 以下。負荷 a の `valid` は 6 回とも true。
 - 縁(measure-size。`--dprs 1 --random 1 --random-range 1.25,2.20`): DPR 1 の `edgeWidth` 2.2609、乱数の DPR 1.40 の `edgeWidth` 2.5274(上限 3.2131)。両方とも error null・engine-idle・standIn false。
-- (f) の音: `boot` の 3 回は error null、`bootLast60sAt70s`・`bootLast60sAt90s` は 0。`elapsedMs` の条件は**道具の欠陥で満たせない**(下記)。
+- (f) の音: `boot` の 3 回は error null、`bootLast60sAt70s`・`bootLast60sAt90s` は 0。`elapsedMs` の条件は**ツールの欠陥で満たせない**(下記)。
 - (f) の流れ A〜D(2 回目。1 回目の D は CDP の `Runtime.evaluate` が 20 秒で切れて落ちた。first idle の後の操作で、再実行では出ない):
   `A error null engine-idle standIn false trapped false hostErrors 0 opened true elapsedMs 11309 preBootBytes 311111837`、`B 11082 同`、`C 5773 同`、`D 5769 同`(B・D は welcomeClosed true)。
 - 入力の届き方(参考。`measure-live.mjs --play 1 --hz 1000 --mouse 30`): ページが受けた pointermove は毎秒 1196〜1203(平均 1199.9。公称 1200 Hz)。
 
-### 道具の欠陥(報告。PM が直す。判定の式は変えていない)
+### ツールの欠陥(報告。PM が直す。判定の式は変えていない)
 
-- `tools/p3-audio-probe/measure.mjs --boot` の `elapsedMs` は、`finally` で navigation から run の終わりまでの時間(103,465〜123,081 ms)。受け入れ (f) の「起動 12,500 以下」の読みに合わない。同じ run の起動の時間(stderr の `engine-idle` の `ms`)は 13,088〜14,070 ms(node 側の観測)。参考: `boot-bundle.mjs` の `timelineIdle` は 11,131 ms(1 回)、`welcome-flow.mjs` の A・B の `elapsedMs`(navigation から first idle)は 11,082〜11,309 ms。PM は (f) の読む欄を直す(起動の時間を first idle までにする)。**起動の 12.5 秒の判定は、この道具の値では未確認**。
+- `tools/p3-audio-probe/measure.mjs --boot` の `elapsedMs` は、`finally` で navigation から run の終わりまでの時間(103,465〜123,081 ms)。受け入れ (f) の「起動 12,500 以下」の読みに合わない。同じ run の起動の時間(stderr の `engine-idle` の `ms`)は 13,088〜14,070 ms(node 側の観測)。参考: `boot-bundle.mjs` の `timelineIdle` は 11,131 ms(1 回)、`welcome-flow.mjs` の A・B の `elapsedMs`(navigation から first idle)は 11,082〜11,309 ms。PM は (f) の読む欄を直す(起動の時間を first idle までにする)。**起動の 12.5 秒の判定は、このツールの値では未確認**。
 - 起動の間欠の停止(#1393 の症状)が、この run で 3 回出た: boot-bundle の 1 回目(first idle が 180 秒無く `running`)、measure-size の 2 回目(calibration で 180 秒無く `running`)。再実行で通った。DPR 1 の 2 回の CDP タイムアウト(`Runtime.evaluate` 20 秒・30 秒)も、再実行で通った(measure の o-a-1 の 1 回目、measure-size の 1 回目。measure-size の 1 回目は error 付きの行だった)。
 - 負荷 b の `valid` は 6 回とも false(`validB`。判定に入れない)。
 
 ## 3 回目の試行(受け入れの途中で停止。判定の式は実行されていない)
 
-受け入れの 1 行を、2 段に分けて実行した(段 1: `npm run build`・`cargo build`・`fe-build engine`・`fe-build bundle`・`boot-bundle` と gate。段 2: 測定の段。1 行の内容は変えていない)。
+受け入れの 1 行を、2 段階に分けて実行した(ステージ 1: `npm run build`・`cargo build`・`fe-build engine`・`fe-build bundle`・`boot-bundle` と gate。ステージ 2: 測定ステップ。1 行の内容は変えていない)。
 
-- 段 1: 全て通った。`boot-bundle` は state engine-idle・standIn false・error null・`elapsedMs` 10222(gate の 12,500 以下を満たす)。ビルドは 19:12〜19:53 UTC(約 40 分)。
-- 段 2: `tools/p2-frames/measure.mjs --load b`(既定の DPR)の 3 回目が `timeout 20000 ms: Runtime.evaluate` で落ち、chain が `|| exit 1` で止まった。measure-size・`measure.mjs --boot` ×3・`welcome-flow.mjs`・判定の式は実行されていない。`judge:` の行は出ていない。同じ run では段を手で再実行していない(受け入れの決まり)。
+- ステージ 1: 全て通った。`boot-bundle` は state engine-idle・standIn false・error null・`elapsedMs` 10222(gate の 12,500 以下を満たす)。ビルドは 19:12〜19:53 UTC(約 40 分)。
+- ステージ 2: `tools/p2-frames/measure.mjs --load b`(既定の DPR)の 3 回目が `timeout 20000 ms: Runtime.evaluate` で落ち、chain が `|| exit 1` で止まった。measure-size・`measure.mjs --boot` ×3・`welcome-flow.mjs`・判定の式は実行されていない。`judge:` の行は出ていない。同じ run では段を手で再実行していない(受け入れの決まり)。
 - `npm test --prefix app` は別に実行し、通った(71 files passed・1390 tests passed)。`guard/scan.sh` は 0 件。
 
 測定の値(runner の値。nproc 4。loadavg(1 分値)は boot の時点で 1.37・1.29・1.81。途中で止まったので n は揃っていない):
@@ -187,4 +187,4 @@ judge: 通らない
 - 変更の前(before.json の n = 3 の平均)との比較は、n が揃わないので判定はしていない。見た目の値は、既定の DPR の提示の回数が 525〜533(前 134)、GPU が 47〜48 ms/提示(前 432)、描画の画素の割合が約 8%(前 100%)。o-a-1 の 299 件・描画 24% は外れ値(推定: 起動の直後の負荷。再現は未確認)。
 - 描画の画素と転送の画素は、測った全行で一致(差 0.01 以下)。
 - 残り(未実行): d-b-3 の再試行と o-b-3、measure-size(`--dprs 1 --random 1 --random-range 1.25,2.20`)、`measure.mjs --boot` ×3、`welcome-flow.mjs` の流れ A〜D、判定の式、入力の届き方(参考)。次の試行は、この commit から続きを行い、受け入れを最初から通す。
-- 道具の欠陥は増えていない。CDP の `Runtime.evaluate` の 20 秒の timeout は、前回までの run と同じ症状(#1393 の範囲。推定)。
+- ツールの欠陥は増えていない。CDP の `Runtime.evaluate` の 20 秒の timeout は、前回までの run と同じ症状(#1393 の範囲。推定)。

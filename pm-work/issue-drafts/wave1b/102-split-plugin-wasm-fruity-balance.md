@@ -15,13 +15,13 @@ project: signature-studio/3
 
 内蔵のプラグインのコードを、engine.wasm から分ける。1 プラグイン 1 wasm にして、起動後に取得し、guest の要求の時に instantiate する。最初の 1 件は Fruity Balance。
 
-今のまま内蔵のプラグインを足し続けると、単一の wasm が、ブラウザが読み込める上限(約 1GB。依頼者の指示)を超える見込みで、起動(P1 の 10 秒)にも効く。第 2 波(内蔵の約 57 件の束ね)の前に、この分割の仕組みが要る。
+今のまま内蔵のプラグインを足し続けると、単一の wasm が、ブラウザが読み込める上限(約 1GB。依頼者の指示)を超える見込みで、起動(P1 の 10 秒)にも効く。第 2 波(内蔵の約 57 件のまとめ)の前に、この分割の仕組みが要る。
 
 ## 背景
 
 - 今の構造: 10 個のモジュール(FLEngine など)は、`fe-build` の `gen-all`(`lift/crates/fe-build/src/main.rs` の `plan` の gen 段。引数は `lift/harness/b2d2/gen.args`)で、1 つの wasm(`lift/out-app/web/engine.wasm`。168,996,523 B)に連結される。harness(`lift/harness/two/main_two.c`)は、引数の全ての DLL を起動の時に 1 つのメモリに写す。
 - 内蔵のプラグインの登録: `lift/harness/b2d2/modules.tsv`(8〜10 行。Balance は 8 行目。base は `0x6800000`。hook 点は `lift/harness/hooks/fruity-delphi-effect-hook-points.txt`)。
-- #{{101}} の結果を使う。起動の経路は、像の読みを guest の要求の時まで遅らせる形になる。
+- #{{101}} の結果を使う。起動の経路は、イメージの読みを guest の要求の時まで遅らせる形になる。
 - 前の作業の結果(#{{015}}。runner の値): Balance の DLL は起動後の取得に移したが、Balance のコードは engine.wasm に入ったまま(168,996,523 B。前後で同じ)。取得を移しても、wasm の大きさは変わらない。
 - 方針(依頼者の指示): 1 プラグイン 1 wasm。Worker の上限に当たる場合を除く。難しいと判断した場合は、方針を変えてよい。変える時は、実測の根拠を報告に書く。
 
@@ -45,8 +45,8 @@ project: signature-studio/3
 
 - **大きさ**: engine.wasm 169,015,160 → 165,079,668 B(−3,935,492 B)。Balance の wasm は 10,452,743 B。合計は 175,532,411 B で、基準より +6,517,251 B(+3.9%)。direct に下ろした Balance は、C 経路で engine に入っていた分より大きい(推定)。単一 wasm の上限(約 1GB)に対し、engine は約 15%、Balance は約 1%。
 - **起動時間(measure の `elapsedMs`)**: 基準 10,993・11,093・11,010 ms、変更後 10,747・10,785・10,667 ms。P1(10 秒)は両方で未達。
-- **実装の要点**(作業ツリーに在る): 分けた module は merge せず別のファイルに書く(`--separate`・`--separate-dir`)。n0 の exports に `__wrap_<名前>` も出す(`--wrap` の対象 `fle_imp_FormatMessageW`・`fle_imp_LockResource` が素の名前で export されず、hybrid の検査で落ちたため)。JS 側は素の名前が無いとき `__wrap_` 版を使う。`tests/plan/engine.txt`・`bundle.txt` を現在の入力に合わせた(`bundle.txt` は #{{019}} 以来古かった)。`fe-build engine` は hybrid 段で 1 回落ちた。直した後は、残りの段を `tests/plan/engine.txt` の同じコマンドで手で走らせた。
-- **未確認・リスク**: Worker の数と、各 Worker が持つ物(未測定)。MXCSR・x87 の状態は direct モジュールごとに持つので、Balance 側の写しが一つ増える。Balance のフックポイント(`fruity-delphi-effect-hook-points.txt` の 3 つ)は direct の経路に無いので適用していない。ゲストのスレッド(別の pthread Worker)から Balance を呼ぶと、その Worker に供給が無く、glue の欠落 import で止まる(fail-closed。未確認)。Balance 越しの longjmp は JS の stub を通るため通らない(未確認)。
+- **実装の要点**(作業ツリーに在る): 分けた module は merge せず別のファイルに書く(`--separate`・`--separate-dir`)。n0 の exports に `__wrap_<名前>` も出す(`--wrap` の対象 `fle_imp_FormatMessageW`・`fle_imp_LockResource` が素の名前で export されず、hybrid の検査で落ちたため)。JS 側は素の名前が無いとき `__wrap_` 版を使う。`tests/plan/engine.txt`・`bundle.txt` を現在の入力に合わせた(`bundle.txt` は #{{019}} 以来古かった)。`fe-build engine` は hybrid 段で 1 回落ちた。直した後は、残りステップを `tests/plan/engine.txt` の同じコマンドで手で走らせた。
+- **未確認・リスク**: Worker の数と、各 Worker が持つ物(未測定)。MXCSR・x87 の状態は direct モジュールごとに持つので、Balance 側のコピーが一つ増える。Balance のフックポイント(`fruity-delphi-effect-hook-points.txt` の 3 つ)は direct の経路に無いので適用していない。ゲストのスレッド(別の pthread Worker)から Balance を呼ぶと、その Worker に供給が無く、glue の欠落 import で止まる(fail-closed。未確認)。Balance 越しの longjmp は JS の stub を通るため通らない(未確認)。
 
 ### 2 回目の試行(時間切れ。作業は失われた)
 
@@ -55,7 +55,7 @@ run 45197326869。5 時間 50 分(上限 350 分)で時間切れ(`cancelled`)に
 作業は残っている。1 回目の作業ツリーの差分は `.prior-work.md` で載るので、次の作業者は「残りのやること」に従う。2 回目の試行で決めた場面と進め方は次のとおり(作業者の読み。未検証)。
 
 - (4) の場面は `tools/delivery-split/measure.mjs` に scene を足す: 「No thanks」(513, 308)→ Default の行(124, 81)をダブルクリック → Ctrl+O → ページの `#filedlg-input`(type=file)に、CDP の `DOM.setFileInputFiles` で `Fruity Balance.flp`(`Data/System/Render tests/Fruity Balance.flp`。ASCII で Balance を含む)を渡す。`reads`・`fetches`・最終の state は scene の後の snapshot で取る。
-- Worker の数は、Target の一覧と JS ヒープで数える(`fl-engine`・`fl-render`・`chunk-io`・pthread)。scene が失敗したときは、画面の写しを `.tmp-delivery-scene-fail.png` に残す。
+- Worker の数は、Target の一覧と JS ヒープで数える(`fl-engine`・`fl-render`・`chunk-io`・pthread)。scene が失敗したときは、画面のコピーを `.tmp-delivery-scene-fail.png` に残す。
 - 分けた module の import は `c` だけで、`c.memory` は engine の `--export-memory`。
 - この scene は作業ツリーの `measure.mjs` に書かれたが、ビルドの完了前に失われた。
 - Welcome を閉じる trap は #{{116}} で直った(`tools/smoke/welcome-flow.mjs` が在る)。受け入れの (4) の場面にある「別の Issue で直す予定」の文は、この修正で古くなった。場面で Welcome を閉じてよい。
@@ -80,7 +80,7 @@ run 45197326869。5 時間 50 分(上限 350 分)で時間切れ(`cancelled`)に
 - `app/src/engine/fruity.ts`(DLL の mount と instantiate)、`app/src/engine/client.ts`、`app/src/engine/worker.ts`、`app/src/engine/lazy-file.ts`
 - `app/src/main.ts`(677 行 `startLazy`)
 - `tools/delivery-split/measure.mjs`(#{{101}} で `reads` が入った版)、`tools/boot-check/boot-bundle.mjs`
-- #{{101}} の出力(像の読みの形)
+- #{{101}} の出力(イメージの読みの形)
 
 ## やること
 
@@ -88,7 +88,7 @@ run 45197326869。5 時間 50 分(上限 350 分)で時間切れ(`cancelled`)に
 
 1. 変更の前に、測る: `engine.wasm` の大きさ(168,996,523 B)と、起動の経路の読み(`tools/delivery-split/measure.mjs` の 3 回の出力)を報告に書く。
 2. 分割の方式を決める。方式は作業者が決める。例: (a) wasm の動的リンク(side module)の形で、Balance を別の wasm にし、engine の runtime の関数を共有メモリと関数の表で呼ぶ。(b) モジュールごとに別の wasm を作り、engine との境界を、共有メモリと関数の表の呼び出しにする。選ばなかった方式の理由を報告に書く。
-3. `fe-build` を変える: gen-all の 10 モジュールの連結から、Balance を外し、別の wasm を作る段を足す。bundle の段(`pack_step_for`・`app/scripts/pack-assets.mjs`)で、その wasm を起動後の取得(manifest の `lazy`)に入れる。#{{101}} の遅延の仕組みを使う。名前には `balance` と `.wasm` を含める。
+3. `fe-build` を変える: gen-all の 10 モジュールの連結から、Balance を外し、別の wasm を作る段を足す。bundle ステップ(`pack_step_for`・`app/scripts/pack-assets.mjs`)で、その wasm を起動後の取得(manifest の `lazy`)に入れる。#{{101}} の遅延の仕組みを使う。名前には `balance` と `.wasm` を含める。
 4. harness と runtime を変える: Balance を、guest の要求(`LoadLibrary` など)の時に、その wasm を instantiate する。instantiate の時刻と要求の有無を、engine のログに 1 行で書く(#{{101}} の `image-read:` と同じ形。常に出す)。
 5. `tools/delivery-split/measure.mjs` の `reads` に、Balance の wasm の instantiate を入れる(`requested` が true なら guest の要求)。
 6. 方針を変えた場合は、変えた理由・代わりの案・実測の根拠を報告に書く。
@@ -107,9 +107,9 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 1. `lift/out-app/host-extra/resources/` の `.flp`(テンプレートとデモ)から、プラグイン名 `Fruity Balance`(ASCII か UTF-16 のバイト列)を含む物を探し、そのプロジェクトを FL の UI(スタート画面の一覧・File メニューの Open)で開く。`tools/feat-c6-popup-menus/` などが、メニューの項目を選ぶ方法を持つ。
 2. ミキサーの FX スロットのメニュー(#{{010}}・#{{106}} で、メニューが出る)から Balance を足す。
-3. 上の 2 つが使えなければ、`lift/harness/two/main_two.c` の試験の引数で、Balance を LoadLibrary する guest の手順を実行し、`fle_xmod_load` の経路を通す。
+3. 上の 2 つが使えなければ、`lift/harness/two/main_two.c` のテストの引数で、Balance を LoadLibrary する guest の手順を実行し、`fle_xmod_load` の経路を通す。
 
-どの場面でも、`reads` に Balance の wasm の instantiate が `requested: true` で出ることが、(4) の判定そのもの。Welcome の窓を閉じる操作(「No thanks」・Escape)は、今 engine が trap する既知の不具合があり、別の Issue で直す予定。閉じずに済む方法を先に探す。閉じないと測れない場合は、その旨を報告に書く。
+どの場面でも、`reads` に Balance の wasm の instantiate が `requested: true` で出ることが、(4) の判定そのもの。Welcome のウィンドウを閉じる操作(「No thanks」・Escape)は、今 engine が trap する既知の不具合があり、別の Issue で直す予定。閉じずに済む方法を先に探す。閉じないと測れない場合は、その旨を報告に書く。
 
 ## 報告の規則
 
@@ -117,7 +117,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 測定の値には「runner の値。この機械とは別枠」と書き、nproc と loadavg を添える。
 - 実測と推定を分ける。「達成」と書かず、「受理」「差し戻し」「未確認」のいずれかにする。出力の行を付ける。
 - 報告に書く: 分割の方式と、選ばなかった方式の理由、変えたパスと増減したバイト数(engine.wasm の前後。新しい wasm の大きさ)、起動時間(elapsedMs の 3 回の値)、Worker の数と、各 Worker が持つ物、起動前と起動後の合計の大きさ、単一の wasm の上限(約 1GB)との比較。
-- 方針を変えた場合は、変えた理由と、代わりの案(例: 複数のモジュールを束ねた分割の単位)を、実測の根拠つきで書く。
+- 方針を変えた場合は、変えた理由と、代わりの案(例: 複数のモジュールをまとめた分割の単位)を、実測の根拠つきで書く。
 
 ## 制約
 
@@ -131,7 +131,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 他のタスクとの関係
 
-- blocked_by: #{{101}}(像の読みを、guest の要求の時まで遅らせる)。
-- #{{103}}(内蔵のプラグインの DLL の分類)の結果は、第 2 波の束ね方に使う。この Issue の型は、第 2 波の内蔵の DLL に当てる。
+- blocked_by: #{{101}}(イメージの読みを、guest の要求の時まで遅らせる)。
+- #{{103}}(内蔵のプラグインの DLL の分類)の結果は、第 2 波のまとめ方に使う。この Issue の型は、第 2 波の内蔵の DLL に当てる。
 - #{{019}}(Fruity Filter と Fruity Delay 2)と、#{{027}}〜#{{029}}(外部プラグイン)は、この Issue の型を使う。
 - 同じ表(`lift/harness/b2d2/modules.tsv`・`lift/harness/web/pack.args`)と、`lift/crates/fe-build/src/main.rs` を、他の作業が変えうる。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、衝突を直し、受け入れをもう一度通す。

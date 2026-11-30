@@ -1,6 +1,6 @@
-# fe-lift の host 依存の試験(tools/fe-lift-test.mjs の --host-dependent の既定)。1 行に 1 件: <試験の binary> <試験名>。`#` の行は注釈。
-# host の CPU との比較で、runner の CPU の種類により結果が変わる試験。失敗しても門を落とさない。通れば、それでよい。
-# 入れるのは、試験の本文を読んで、host の答えが CPU の種類で変わると分かる物だけ。固定の仕様どおりの命令(整数・IEEE の演算・SDM で定義された flag)の比較は、ここに入れない。
+# fe-lift の host 依存のテスト(tools/fe-lift-test.mjs の --host-dependent の既定)。1 行に 1 件: <テストの binary> <試験名>。`#` の行はコメント。
+# host の CPU との比較で、runner の CPU の種類により結果が変わる試験。失敗してもゲートを落とさない。通れば、それでよい。
+# 入れるのは、テストの本文を読んで、host の答えが CPU の種類で変わると分かる物だけ。固定の仕様どおりの命令(整数・IEEE の演算・SDM で定義された flag)の比較は、ここに入れない。
 # RCPPS の近似の表は、AMD と Intel で違う。基準の run では通り、Intel の run(#1415)で落ちた(pm-work/findings/fe-lift-test-baseline.md §2)。
 a2a_remaining rcpps_matches_host
 a2a_remaining rcpps_all_2e32_inputs_match_host

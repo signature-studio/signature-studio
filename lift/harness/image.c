@@ -11,12 +11,10 @@
 
 #include "boot.h"
 
-#define SYM_MAX 8192
-
-static harness_sym imports[SYM_MAX];
-static harness_sym exports[SYM_MAX];
-static size_t nimports;
-static size_t nexports;
+static harness_sym *imports;
+static harness_sym *exports;
+static size_t nimports, capimports;
+static size_t nexports, capexports;
 
 static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, sizeof v); return v; }
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
@@ -42,13 +40,19 @@ static const char *lookup(const harness_sym *t, size_t n, uint64_t va) {
 const char *image_import_name(uint64_t va) { return lookup(imports, nimports, va); }
 const char *image_export_name(uint64_t va) { return lookup(exports, nexports, va); }
 
-static int add_sym(harness_sym *t, size_t *n, uint64_t va, const char *name) {
+static int add_sym(harness_sym **t, size_t *n, size_t *cap, uint64_t va, const char *name) {
     char *copy;
-    if (*n >= SYM_MAX) return -1;
+    if (*n >= *cap) {
+        size_t ncap = *cap ? *cap * 2 : 8192;
+        harness_sym *nt = (harness_sym *)realloc(*t, ncap * sizeof(*nt));
+        if (!nt) return -1;
+        *t = nt;
+        *cap = ncap;
+    }
     copy = strdup(name);
     if (!copy) return -1;
-    t[*n].va = va;
-    t[*n].name = copy;
+    (*t)[*n].va = va;
+    (*t)[*n].name = copy;
     (*n)++;
     return 0;
 }
@@ -145,7 +149,7 @@ int image_load(const char *path, harness_image *img, char *err, size_t errlen) {
                 snprintf(full, sizeof full, "%s!%s", dll, sym);
                 slot = ibase + ft + 8 * k;
                 if (!at(mem, size, ft + 8 * k, 8)) return fail(err, errlen, "IAT slot beyond image");
-                if (add_sym(imports, &nimports, slot, full) != 0) return fail(err, errlen, "too many imports");
+                if (add_sym(&imports, &nimports, &capimports, slot, full) != 0) return fail(err, errlen, "too many imports");
                 memcpy(mem + ft + 8 * k, &slot, sizeof slot);
             }
         }
@@ -176,7 +180,7 @@ int image_load(const char *path, harness_image *img, char *err, size_t errlen) {
             {
                 char name[256];
                 snprintf(name, sizeof name, "%.200s", (const char *)nm);
-                if (add_sym(exports, &nexports, ibase + frva, name) != 0) return fail(err, errlen, "too many exports");
+                if (add_sym(&exports, &nexports, &capexports, ibase + frva, name) != 0) return fail(err, errlen, "too many exports");
             }
         }
     }

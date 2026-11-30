@@ -2,7 +2,7 @@
 
 # survey-c2-worker-split: C-2(描画が音声処理を圧迫しない)の Worker 分離の現状(測定のみ)
 
-依頼: 台帳 L-033 の (2)「画面の描画処理が音声処理を圧迫している。Worker 分離は完了していないのか」。queue/plan.md の C-2 の測り方。
+依頼: 指示一覧 L-033 の (2)「画面の描画処理が音声処理を圧迫している。Worker 分離は完了していないのか」。queue/plan.md の C-2 の測り方。
 製品(app/・lift/・tools/・patches/・ci/・.github/)は変えていない。変えたのはこの文書だけ。耳の確認は行っていない。
 
 注意:
@@ -27,7 +27,7 @@
 | 段 | 終了コード | 出力の要点 |
 |---|---|---|
 | `npm ci --prefix app` | 0 | `added 74 packages`、`found 0 vulnerabilities`(install-scripts の警告 2 件。警告のみ) |
-| `npm run build --prefix app` | 0 | 型検査の 4 段と vite build。`✓ built in 177ms` |
+| `npm run build --prefix app` | 0 | 型検査の 4 段階と vite build。`✓ built in 177ms` |
 | `cargo build --release --locked --manifest-path lift/Cargo.toml` | 0 | `Finished release profile ... in 0.01s`(既存の target を使った。警告は fe-wasmgen の 7 件) |
 | `lift/target/release/fe-build engine` | 0 | 末尾 `hybrid: 167414828 bytes, 8 direct modules` |
 | `lift/target/release/fe-build bundle` | 0 | `engine wasm  167414828 B`、`seed pack 20780949 B`、`dll pack 88675800 B  11 files`、`stored as br (17717323 B)` |
@@ -67,7 +67,7 @@ engine wasm は 167,414,828 B。queue/plan.md(C-4 の論点)が書く 165,848,53
 
 run 2〜4 の値: status `needs-gesture`、ctxState `suspended`、deviceState `playing`、quantaWhilePlaying `0`、underrunQuanta `0`、nonSilentQuanta `0`、engineGapFrames 106126〜107977。
 
-判定: **underrun の 0 は測定ではない**。AudioContext が suspended のまま(ユーザーの操作が無く、ブラウザが再生を許していない)で、AudioWorklet が再生の quantum を 1 つも数えていない(quantaWhilePlaying = 0)。この間、製品内の SoftSink は、AudioWorklet が動かないときに読み位置を page のタイマー(page-audio.ts:146、10 ms)で進める作りになっている(app/src/audio/soft-sink.ts:1-6 の注釈)。この実測では softSinkFrames を取っていないので、進んだ量は未確認。engineGapFrames は、エンジンが穴を埋めた無音のフレーム数(page-audio.ts:37 の注釈どおり)で、値は run ごとに 106126〜121805 と出ている。AudioWorklet が読まなかった間に積もったものとみられる(推定)。P3 の判定には使わない。
+判定: **underrun の 0 は測定ではない**。AudioContext が suspended のまま(ユーザーの操作が無く、ブラウザが再生を許していない)で、AudioWorklet が再生の quantum を 1 つも数えていない(quantaWhilePlaying = 0)。この間、製品内の SoftSink は、AudioWorklet が動かないときに読み位置を page のタイマー(page-audio.ts:146、10 ms)で進める作りになっている(app/src/audio/soft-sink.ts:1-6 のコメント)。この実測では softSinkFrames を取っていないので、進んだ量は未確認。engineGapFrames は、エンジンが穴を埋めた無音のフレーム数(page-audio.ts:37 のコメントどおり)で、値は run ごとに 106126〜121805 と出ている。AudioWorklet が読まなかった間に積もったものとみられる(推定)。P3 の判定には使わない。
 
 ### 手順 7: 3 回の JSON 行
 
@@ -104,9 +104,9 @@ run 4:
 1. `grep -n 'compose()\|putImageData' app/src/engine/desk.ts app/src/engine/desk-gl.ts`
    - app/src/engine/desk.ts:80 `const ptr = this.api.compose();`(DeskPresenter.present。compose の呼び出し)。33 は API の宣言。
    - app/src/engine/desk.ts:101 と 102 `this.ctx.putImageData(...)`(変化した矩形を canvas に出す)。43 は DeskContext の宣言。
-   - app/src/engine/desk.ts:3 と 77 は注釈。desk-gl.ts:1 は、WebGL2 で描く経路の注釈(decision 0240)。
+   - app/src/engine/desk.ts:3 と 77 はコメント。desk-gl.ts:1 は、WebGL2 で描く経路のコメント(decision 0240)。
    - 呼び出し元: desk.ts の present() は worker.ts の deskTick(381 行)から呼ばれる。deskTick の呼び出し元は、worker.ts:116(入力を処理した後の提示)、208(answerInline)、226(engine の idle の経路。約 20 ms ごと)、280(run の終わり)、347(rAF の loop)。
-   - engine の idle の経路: worker.ts:77 の `idle: onEngineIdle` は、app/src/engine/fruity.ts:118 の fleIdle(engine の idle の import)から呼ばれる。engine はその間 fleIdle で止まっている(fruity.ts:9 の注釈)。つまり、engine の idle の間の描画は、engine と同じ fl-engine のスレッドで走る。
+   - engine の idle の経路: worker.ts:77 の `idle: onEngineIdle` は、app/src/engine/fruity.ts:118 の fleIdle(engine の idle の import)から呼ばれる。engine はその間 fleIdle で止まっている(fruity.ts:9 のコメント)。つまり、engine の idle の間の描画は、engine と同じ fl-engine のスレッドで走る。
 
 2. `grep -rn 'fle_js_publish\|fle_tp_publish' lift/runtime/*.c`
    - lift/runtime/fle_audio_transport.c:54(`EM_JS fle_js_publish`。音声の ring への書き込み)、:129(`fle_tp_publish` が fle_js_publish を呼ぶ)、:178(native のとき何もしない)。
@@ -119,7 +119,7 @@ run 4:
    - Worker を作る式は、製品の経路では 1 つ: app/src/engine/client.ts:75(`new Worker(new URL('./worker.ts', …), { name: 'fl-engine' })`)。
    - app/src/plugins/node-worker.ts:7 の Worker は、app/src のどのファイルからも import されていない(app/test だけが使う)。
    - AudioWorkletNode は 1 つ: app/src/audio/page-audio.ts:159(`new AudioWorkletNode(ctx, 'fle-out', …)`)。
-   - client.ts:74、worker-diag.ts:1、chunk-io-worker.ts:1 の `new Worker` は注釈。chunk-io-worker を起動する式は app/src に無い。
+   - client.ts:74、worker-diag.ts:1、chunk-io-worker.ts:1 の `new Worker` はコメント。chunk-io-worker を起動する式は app/src に無い。
 
 ### スレッドの配置
 
@@ -128,7 +128,7 @@ run 4:
 | ページ(メインスレッド) | UI。取得(fetch)、WebCrypto の SHA-256、compileStreaming(engine の wasm の Module)、OPFS への保存。AudioContext の生成。engine の Worker の生成と入力の ring への書き込み。統計の表示。音声が動かない間は SoftSink(10 ms の setInterval) | app/src/main.ts:714-717(loadWasm・loadPack・fetchAsset)、:724(client.init)、app/src/bundle/loader.ts:109-110(fetch)、:197(compileStreaming)、:249(digest)、:327(取得の途中で compile する経路)、app/src/engine/client.ts:75-93、app/src/audio/page-audio.ts:143-148・:146、app/src/audio/soft-sink.ts:1-6 |
 | fl-engine(Worker。app/src/engine/worker.ts) | WebAssembly.instantiate(app/src/engine/fruity.ts:133-136)、Module の run(worker.ts:277)、guest の全スレッド(協調。lift/runtime/fle_thread.h:3)、音声の混合と書き込み(fle_dsound.c:416-449、fle_audio_ring.c:148-176、fle_audio_transport.c:54)、音声の実時間の待ち(fle_audio_transport.c:108)、描画の合成(desk.ts:80)と提示(desk.ts:101-102)、engine の idle での描画(worker.ts:220-233)、rAF の描画の loop(worker.ts:338-357) | 上記 |
 | AudioWorklet(fle-out) | 音声の出力(SharedArrayBuffer の ring を読んで出す) | app/src/audio/page-audio.ts:159 |
-| I/O Worker(chunk-io-worker.ts) | 起動する式が app/src に無い。app/test の単体テストだけが使う | app/src/engine/chunk-io-worker.ts:1(注釈は「エンジンの Worker が起動する」と書く) |
+| I/O Worker(chunk-io-worker.ts) | 起動する式が app/src に無い。app/test の単体テストだけが使う | app/src/engine/chunk-io-worker.ts:1(コメントは「エンジンの Worker が起動する」と書く) |
 
 読みの結論: 分離は途中にある。ページ・AudioWorklet(音声の出力)・engine の Worker は分かれている。しかし、engine の実行、描画の合成と提示、音声の書き込みは、1 つの fl-engine の Worker に残っている。実測の Target の数(Worker は 1 つ)と一致する。描画の所要(composeMs・putMs)は、この同じ Worker の中で計った値。音声の書き込みの所要は測っていないので、描画と音声の所要の比は未確認。
 
@@ -147,7 +147,7 @@ run 4:
 (b) 遅延の install tree の先例:
 - app/src/engine/chunk-io.ts:3-4: エンジンは libc の呼び出しに同期で答え、fetch は非同期なので、fetch は 2 つ目の Worker(I/O Worker)が行い、エンジンのスレッドは Atomics.wait で待つ。
 - app/src/engine/chunk-io.ts:11: I/O Worker 側の loop は、待ちの間 Atomics.wait で止まる。
-- app/src/engine/chunk-io-worker.ts:1-2: I/O Worker の役割。ただし、これを起動する式は app/src に無い(grep)。chunk-io.ts の SabChunkClient と makeChunkIoShared を使うのは app/test だけで、install tree の組み立て(app/src/engine/lazy-tree.ts)も app/src のどのファイルからも import されていない。製品の経路には繋がっていない。
+- app/src/engine/chunk-io-worker.ts:1-2: I/O Worker の役割。ただし、これを起動する式は app/src に無い(grep)。chunk-io.ts の SabChunkClient と makeChunkIoShared を使うのは app/test だけで、install tree の組み立て(app/src/engine/lazy-tree.ts)も app/src のどのファイルからも import されていない。製品の経路には接続されていない。
 - 取得は別の Worker で行うが、取得の完了を待つのは fl-engine(音声を書くスレッド)。
 
 | 処理 | 行うスレッド | 音声(fl-engine)と同じか |

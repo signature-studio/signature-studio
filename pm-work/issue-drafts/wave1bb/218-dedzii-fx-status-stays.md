@@ -13,12 +13,12 @@ project: signature-studio/3
 
 ## 目的
 
-E2E のシナリオ `file-open-demo`(smoke。File > Open で評価用の曲 DEDZII を開き、engine が止まらず、プロジェクトが開くことを見る)が、表示によって失敗する。失敗の中身は、ファイル管理の窓の状態表示 `fx-status`(`role="status"`)が、10 秒を超えて文字を残したまま変わらないこと(E2E の `stuckToasts` が 1)。
+E2E のシナリオ `file-open-demo`(smoke。File > Open で評価用の曲 DEDZII を開き、engine が止まらず、プロジェクトが開くことを見る)が、表示によって失敗する。失敗の中身は、ファイル管理のウィンドウの状態表示 `fx-status`(`role="status"`)が、10 秒を超えて文字を残したまま変わらないこと(E2E の `stuckToasts` が 1)。
 
 この Issue の目標は次の 3 つ。
 1. 状態表示の文字を作る箇所と、消える条件(タイマー・完了の通知)を特定する。
 2. DEDZII を開いた後に、状態表示が古い文字を残さないように直す。エラーの表示(`data-error="1"`)は、今のまま残す。
-3. `file-open-demo` が、3 表示(4k-dpr1・4k-dpr2・4k-random)の全ての行で、印なしに ok で、`stuckToasts` が 0 になる。
+3. `file-open-demo` が、3 表示(4k-dpr1・4k-dpr2・4k-random)の全ての行で、マークなしに ok で、`stuckToasts` が 0 になる。
 
 ## 背景
 
@@ -26,13 +26,13 @@ E2E のシナリオ `file-open-demo`(smoke。File > Open で評価用の曲 DEDZ
 - 実測(#1483 の作業の run の smoke の JSON。runner の値): `file-open-demo` の `stuckToasts` が、4k-dpr1(DPR 1)で 1、4k-dpr2(DPR 2)で 1、4k-random(DPR 1.69)で 1。4k-random(DPR 2.47)では 0。別の run(#1419 の作業)の 4k-dpr1 では 0。表示の DPR だけでは決まらず、時間で残る表示があるらしい(推定。未確認)。
 - 検出の定義(`tools/e2e/lib/detect.mjs`): `stuckToasts` は、`role="status"`・`role="alert"`・`aria-live` の要素のうち、可視で文字を持ち、10 秒を超えて変わらない物の数。
 - 状態表示の要素: `app/src/files/explorer.ts` の `fx-status`(`id="fx-status"`・`role="status"`。`app/src/files/files.css` の `.fx-status`・`[data-error="1"]`)。この要素が、`stuckToasts` の数えられた物だと推定する(未確認。最初に確かめる)。
-- `file-open-demo` の手順: Welcome を閉じて既定の曲を開く → 既定の曲の「Problems loading」の箱を閉じる → File > Open(Ctrl+O)でファイル管理の窓へ DEDZII をアップロードして選ぶ → Open を押す。`tools/e2e/lib/flow.mjs` の `openProjectFile`。
+- `file-open-demo` の手順: Welcome を閉じて既定の曲を開く → 既定の曲の「Problems loading」ダイアログを閉じる → File > Open(Ctrl+O)でファイル管理のウィンドウへ DEDZII をアップロードして選ぶ → Open を押す。`tools/e2e/lib/flow.mjs` の `openProjectFile`。
 - 過去の関連: #1421(DEDZII の読み込みで engine が止まる。閉じている)。止まる件は直っている。この Issue は、止まらない後の表示の件。
 
 ## 読む物
 
 - `app/src/files/explorer.ts`(`fx-status` の作り方・書き方・消す箇所。`el('div', { class: 'fx-status', id: 'fx-status', role: 'status' })` の付近)、`app/src/files/files.css`
-- `app/src/files/select.ts`(開く・保存の窓の橋)、`app/src/files/engine-dialog.ts`(DEDZII を開く経路で、状態を書く箇所)、`app/src/ui/filedlg.ts`(`QUICK_CANCEL_MS`)
+- `app/src/files/select.ts`(開く・保存のウィンドウのブリッジ)、`app/src/files/engine-dialog.ts`(DEDZII を開く経路で、状態を書く箇所)、`app/src/ui/filedlg.ts`(`QUICK_CANCEL_MS`)
 - `tools/e2e/lib/detect.mjs`(`toastState`・`installToastWatch`・`stuckToasts` の定義)、`tools/e2e/lib/flow.mjs`(`openProjectFile`)
 - `tools/e2e/scenarios/smoke/file-open-demo.mjs`(この Issue の対象)
 
@@ -40,9 +40,9 @@ E2E のシナリオ `file-open-demo`(smoke。File > Open で評価用の曲 DEDZ
 
 0. 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば最初に読む。
 1. **表示の特定**: `file-open-demo` を 3 表示で走らせ、`stuckToasts` が 1 の行の、残っている要素の id・文字・`data-error`・残り始めた時刻を、JSON か trace で記録する。残っているのが `fx-status` かどうかを、この記録で確かめる。
-2. **原因の特定**: 文字を書く箇所(開く・読み込みの途中の表示)と、消す条件(タイマー・完了の通知・窓を閉じる操作)を、コードと記録で読む。DEDZII を開いた後に消えない経路を、記録で確かめる(推定で直さない)。
-3. **直す**: プロジェクトが開いた後(または読み込みが終わった後)に、古い状態の文字を消す。エラーの表示(`data-error="1"`)は残す。ファイル管理の窓の動作(開く・保存・エラーの表示)を変えない。
-4. **E2E**: `file-open-demo` の 3 表示の全ての行で、`ok` が真・`stuckToasts` が 0。印は付けない。
+2. **原因の特定**: 文字を書く箇所(開く・読み込みの途中の表示)と、消す条件(タイマー・完了の通知・ウィンドウを閉じる操作)を、コードと記録で読む。DEDZII を開いた後に消えない経路を、記録で確かめる(推定で直さない)。
+3. **直す**: プロジェクトが開いた後(または読み込みが終わった後)に、古い状態の文字を消す。エラーの表示(`data-error="1"`)は残す。ファイル管理のウィンドウの動作(開く・保存・エラーの表示)を変えない。
+4. **E2E**: `file-open-demo` の 3 表示の全ての行で、`ok` が true・`stuckToasts` が 0。印は付けない。
 
 ## 受け入れ
 
@@ -55,7 +55,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 起動確認(`boot.json`)が engine-idle・standIn が false・elapsedMs が 12,500 以下。
 - 流れ A〜D の 4 行が、`error` が null・engine-idle・`standIn` が false・`trapped` が false・`hostErrors` が 0・`opened` が true。B と D は `welcomeClosed` が true。
 - `npm test --prefix app` が通る。
-- `file-open-demo` が、3 表示の全ての行で、印なし・`ok` が真・`stuckToasts` が 0・`pageErrors`・`consoleErrors`・`failedRequests` が 0。行の数は 4(4k-dpr1 が 1、4k-dpr2 が 1、4k-random が 2)。
+- `file-open-demo` が、3 表示の全ての行で、マークなし・`ok` が true・`stuckToasts` が 0・`pageErrors`・`consoleErrors`・`failedRequests` が 0。行の数は 4(4k-dpr1 が 1、4k-dpr2 が 1、4k-random が 2)。
 - `bash guard/scan.sh` が 0 件。
 - 報告に、残っていた要素の特定(id・文字・時刻)、原因の記録、直した箇所、`file-open-demo` の 4 行の JSON を書く。
 
@@ -69,7 +69,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 - 製品に、利用者向けの新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を足さない。オプトインを作らない。テストのための分岐を製品に入れない。
 - 判定を緩めない(`stuckToasts` の数え方を変えない。表示を隠して 0 にしない)。
-- `app/src/files/select.ts`(開く・保存の窓の橋)の動作を変えない。
+- `app/src/files/select.ts`(開く・保存のウィンドウのブリッジ)の動作を変えない。
 - `tools/e2e/judge.jq` と `tools/e2e/run.mjs` の `rowPasses` は変えない。
 - Python と OCR を使わない。禁止されているのは、AI のベンダー名と Cloudflare の識別子だけ。FL の製品名・インストール先の名前・変数名は、書いてよい。
 - sleep・timeout のコマンド・nohup・末尾の `&` は使わない。待つ時は条件で待つ。一時ファイルは `.tmp-*` に置き、終わったら消す。

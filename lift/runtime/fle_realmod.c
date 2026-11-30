@@ -375,7 +375,7 @@ uint64_t fle_realmod_getproc(const char *api, int idx, const char *name)
     return 0;
 }
 
-/* ---- Issue #1499 (段 B): a program of the table (PluginManager.exe) started by ShellExecute ----
+/* ---- Issue #1499 (Phase B): a program of the table (PluginManager.exe) started by ShellExecute ----
  * The start is a new cooperative thread (fle_thread_spawn) whose body calls the image's entry point (AddressOfEntryPoint) with no argument: the start-up code of an
  * .exe takes none. The thread is the program's process here: GetModuleHandle(NULL) on it gives the program's base (fle_realmod_running_base), GetModuleFileNameW of
  * the base is the path it was started from (fle_realmod_program_file), GetCommandLineW/A on it is the quoted path and the parameters of ShellExecute
@@ -555,7 +555,7 @@ const char *fle_realmod_running_cmdline_a(void)
     return s < 0 ? NULL : progs[s].ca;
 }
 
-/* Issue #1499 (段 B): when addr..addr+size lies in a program's image, the protection of that page (PAGE_EXECUTE_READ 0x20 in an executable section, else PAGE_READWRITE 0x04); 0 otherwise. */
+/* Issue #1499 (Phase B): when addr..addr+size lies in a program's image, the protection of that page (PAGE_EXECUTE_READ 0x20 in an executable section, else PAGE_READWRITE 0x04); 0 otherwise. */
 uint32_t fle_realmod_program_protect(uint64_t addr, uint64_t size)
 {
     uint64_t i;
@@ -571,7 +571,7 @@ uint32_t fle_realmod_program_protect(uint64_t addr, uint64_t size)
     return 0;
 }
 
-/* Issue #1501 (段 B, S-version-info-program-resource): the base of the program whose path u[0..n) names, when that program's image is in memory (it was started), else 0. */
+/* Issue #1501 (Phase B, S-version-info-program-resource): the base of the program whose path u[0..n) names, when that program's image is in memory (it was started), else 0. */
 uint64_t fle_realmod_program_image_base(const uint16_t *u, size_t n)
 {
     int idx = program_of_path(u, n);

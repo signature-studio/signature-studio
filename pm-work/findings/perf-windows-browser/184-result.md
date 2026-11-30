@@ -53,7 +53,7 @@
 
 - `lift/runtime/fle_dsound.c`: 通知位置(バイト)を `notify_frame` で、切り上げてサンプル(フレーム)に直す。`fire_notifications`・`fle_audio_next_tick` で使う。`m_n_setpos` は、サンプル境界の検査を外し、範囲(`off < size`)だけを検査する。`m_b_play` は、`audio_sync()` を `fle_audio_ring_set_state(FLE_AUDIO_PLAYING)` より先に呼ぶ。
 - `lift/harness/audio/ds_scenarios.c`: 試験 `sc_notify_bytes`(通知位置 1 と 3527 バイト)を足し、`S[]` に登録する。
-- `lift/crates/fe-lift/tests/wall_fr15.rs`: `the_list_of_scenarios` の期待する名前の列に `notify_bytes` を足す(既存の試験の期待値は変えていない。列に 1 つ足しただけ)。`byte_offsets_round_up_to_frames_and_the_last_byte_notifies_at_wrap` を足す(1 バイトは 227 ticks、3527 バイトは 882 フレーム = 20 ms の 36000200000 ticks)。
+- `lift/crates/fe-lift/tests/wall_fr15.rs`: `the_list_of_scenarios` の期待する名前の列に `notify_bytes` を足す(既存のテストの期待値は変えていない。列に 1 つ足しただけ)。`byte_offsets_round_up_to_frames_and_the_last_byte_notifies_at_wrap` を足す(1 バイトは 227 ticks、3527 バイトは 882 フレーム = 20 ms の 36000200000 ticks)。
 - `lift/crates/fe-lift/tests/wall_fr14.rs`: main のまま(変更なし)。前回の取り込みで衝突した箇所は、main の版を採った。
 - 計測用の unlock の情報(`fle_audio_unlock_note` の引数)は入れていない。
 

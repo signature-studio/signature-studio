@@ -30,7 +30,7 @@ runner の値。この機械とは別枠。nproc 4、loadavg 0.70 1.39 1.43(報�
 | 18 | P.Priime - Use Me | | 3165 | 0 | 0 |
 | 19 | Purps On The Beat Feat Luclover - Stroll Up | | 9693 | 0 | 0 |
 | 20 | Sid De La Cruz - Secret Agent Rendezvous | | 2720 | 0 | 0 |
-| 21 | NewStuff | インストーラの木に無い(起動せず) | 0 | - | - |
+| 21 | NewStuff | インストーラの作業ツリーに無い(起動せず) | 0 | - | - |
 | 22 | Charles Deluxe - Performance Demo | | 1227 | 0 | 0 |
 | 23 | Drumloop Masher | | 27 | 0 | 0 |
 | 24 | nucleon - Complextreon | | 160 | 0 | 0 |
@@ -57,7 +57,7 @@ runner の値。この機械とは別枠。nproc 4、loadavg 0.70 1.39 1.43(報�
 | 45 | Treben - Gimbal and Sinan - RawFL | | 2725 | 0 | 0 |
 | 46 | Treben - Umziky - All the same | 開く途中で停止 | 153 | - | - |
 
-「開く途中で停止」は、`Song info` の窓が出た後にエンジンが `exited` になったもの(error は「the engine is exited during the open」)。
+「開く途中で停止」は、`Song info` のウィンドウが出た後にエンジンが `exited` になったもの(error は「the engine is exited during the open」)。
 
 ## 最小の曲(`nucleon - Harmless Galactic`、notInInstaller 23)の内訳
 

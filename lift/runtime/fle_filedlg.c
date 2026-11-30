@@ -416,7 +416,10 @@ void fle_imp_ShellObj_QueryInterface(void)
     char t[40];
 
     if (o == NULL || o->magic != OBJ_MAGIC) fle_stop(api, "`this` is not an object of the file dialog model");
-    if (riid == 0 || ppv == 0) fle_stop(api, "NULL riid or ppvObject: the page does not give the behaviour");
+    if (riid == 0 || ppv == 0) {
+        R[0] = 0x80004003u; /* E_POINTER */
+        return;
+    }
     guid_read(riid, &g);
     guid_text(&g, t);
     if (o->kind == K_CUSTOM) o = o->owner;   /* every interface of the dialog answers for the same object */
@@ -438,14 +441,10 @@ void fle_imp_ShellObj_QueryInterface(void)
         R[0] = FLE_HR_S_OK;
         return;
     }
-    /* A real file dialog also answers IFileDialog2, IObjectWithSite, IOleWindow ... which this model does not have: an interface it cannot tell apart from 'the real object has it' stops by name, so
-     * that E_NOINTERFACE is never a silent difference (S-dlg1-qi). */
-    {
-        char why[320];
-
-        snprintf(why, sizeof why, "interface %s was asked of an object of kind %u: not modelled (IUnknown / IModalWindow / IFileDialog / IFileOpenDialog / IFileDialogCustomize for the dialog, IShellItem for an item, IShellItemArray for an array), and E_NOINTERFACE would hide it", t, o->kind);
-        fle_stop(api, why);
-    }
+    /* COM spec: unsupported interface returns E_NOINTERFACE and sets *ppvObject = NULL. */
+    fle_st(ppv, 8, 0);
+    fle_warn(api, 0x80004002u);
+    R[0] = 0x80004002u; /* E_NOINTERFACE */
 }
 void fle_imp_ShellObj_AddRef(void)
 {

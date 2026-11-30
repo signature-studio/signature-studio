@@ -1,6 +1,6 @@
-実エンジン: lift/out-app の engine と bundle を fe-build engine・fe-build bundle で作り(bundle は raw/fl-Oz。engine wasm 168,996,523 B)、tools/startup-breakdown/measure.mjs で headless Chrome(Google Chrome 157.0.8103.78)を 3 回起動した。出力の JSON 3 行は、state が engine-idle、standIn が false、error が null、phases の 5 段がすべて数値。受け入れコマンドは 0 で終わった。
+実エンジン: lift/out-app の engine と bundle を fe-build engine・fe-build bundle で作り(bundle は raw/fl-Oz。engine wasm 168,996,523 B)、tools/startup-breakdown/measure.mjs で headless Chrome(Google Chrome 157.0.8103.78)を 3 回起動した。出力の JSON 3 行は、state が engine-idle、standIn が false、error が null、phases の 5 段階がすべて数値。受け入れコマンドは 0 で終わった。
 
-# startup-breakdown-1329: 起動の段ごとの実測と、P1 の測り方の確定
+# startup-breakdown-1329: 起動ステップごとの実測と、P1 の測り方の確定
 
 - 種別: 測定。製品(app/・lift/・ci/)は変えていない。変えたのは tools/startup-breakdown/measure.mjs と、この文書。
 - 判定: **受理**。3 回とも engine-idle に達し、段の時刻がすべて出た。値の目標(10 秒)は判定に入れていない(#1330)。
@@ -43,7 +43,7 @@ compileWasm の中身: compileStreaming は転送と重なって進むので、c
 
 区間の中央値の和は 7400.8 ms で、timelineIdle の中央値 7402.6 ms と 2 ms 違う(中央値は加法的でない)。
 
-読み: 最も大きいのは wasm_instantiated → 最初の idle(約 5.4 s、timelineIdle の約 74%)。その中で何が時間を使うかは、この Issue では測っていない。取得の窓は約 1.7 s で、engine wasm(約 1.36 s)と packs(約 1.13 s)が並列に走る。
+読み: 最も大きいのは wasm_instantiated → 最初の idle(約 5.4 s、timelineIdle の約 74%)。その中で何が時間を使うかは、この Issue では測っていない。取得のウィンドウは約 1.7 s で、engine wasm(約 1.36 s)と packs(約 1.13 s)が並列に走る。
 
 ## 3. 旧の値との対応
 
@@ -57,9 +57,9 @@ compileWasm の中身: compileStreaming は転送と重なって進むので、c
 
 ## 4. 取れなかった段と理由
 
-- 取れなかった段: なし。3 回とも 5 段の値が数字で出た。
+- 取れなかった段: なし。3 回とも 5 段階の値が数字で出た。
 - 取得の経路: 毎回新しいプロファイルで起動したので、OPFS の複製は無く、3 回とも network の経路(wasmSplit の origin が network)。
-- 段に入れていないが時間の出ているもの: OPFS への保存(store)は 2138〜2208 ms。検証の後に背景で書かれ、起動の段は待たない。CPU と I/O を取って起動を遅らせるかどうかは未確認。glue の取得は、取得の並列の中にあり、時間は測っていない。
+- 段に入れていないが時間の出ているもの: OPFS への保存(store)は 2138〜2208 ms。検証の後に背景で書かれ、起動ステップは待たない。CPU と I/O を取って起動を遅らせるかどうかは未確認。glue の取得は、取得の並列の中にあり、時間は測っていない。
 - 測っていないもの: wasm_instantiated → idle の内訳。warm の状態(OPFS に複製がある場合)の起動。
 
 ## 5. 比べるときの条件
@@ -72,7 +72,7 @@ compileWasm の中身: compileStreaming は転送と重なって進むので、c
 ## 6. 次の手順(推定。#1330 へ)
 
 - 最も大きい wasm_instantiated → 最初の idle(約 5.4 s)の内訳を測る(推定: ゲストの起動の処理と、ホストのファイルの読み)。
-- 取得の窓(約 1.7 s)は、engine wasm(約 1.36 s)と packs(約 1.13 s)が並列で、どちらも長い。compile の末尾(約 0.37 s)の SHA-256 は約 0.17 s(推定の対象)。
+- 取得のウィンドウ(約 1.7 s)は、engine wasm(約 1.36 s)と packs(約 1.13 s)が並列で、どちらも長い。compile の末尾(約 0.37 s)の SHA-256 は約 0.17 s(推定の対象)。
 - P1 の終わりに first_pixel を含めるかを #1330 で決める。
 
 ## 7. 実行の出力(startup.jsonl。3 行)

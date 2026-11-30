@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { onAudioMessage } from '../../src/audio/worker-hook.ts';
+import { describe, expect, it, vi } from 'vitest';
+import { onAudioMessage, stopAudioReport } from '../../src/audio/worker-hook.ts';
 import { AUDIO } from '../../src/audio/install.ts';
 import { PageAudio } from '../../src/audio/page-audio.ts';
 import { DATA_OFFSET, W } from '../../src/audio/ring-layout.ts';
@@ -35,6 +35,32 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     const noLead: { fleAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
     onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET }, noLead as never);
     expect(noLead.fleAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET });
+  });
+
+  it('the Worker hook drains unlocks via splice(0) so telemetry never stalls at the 4,000-entry transport cap', () => {
+    vi.useFakeTimers();
+    try {
+      const unlocks = [{ first: 0, n: 4096, t: 1 }, { first: 4096, n: 4096, t: 2 }];
+      const posted: Array<{ unlocks: unknown[] }> = [];
+      const scope = {
+        fleAudioWorkerState: () => ({ unlocks, waits: 0, publishes: 2, skipped: 0, gapFrames: 0, maxWaitDrift: 0 }),
+        postMessage: (m: unknown) => { posted.push(m as { unlocks: unknown[] }); },
+      };
+      const sab = new SharedArrayBuffer(DATA_OFFSET + 1024 * 8);
+      onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET, reportMs: 100 }, scope as never);
+      vi.advanceTimersByTime(100);
+      expect(posted).toHaveLength(1);
+      expect(posted[0]!.unlocks).toHaveLength(2);
+      expect(unlocks).toHaveLength(0);
+      unlocks.push({ first: 8192, n: 4096, t: 3 });
+      vi.advanceTimersByTime(100);
+      expect(posted).toHaveLength(2);
+      expect(posted[1]!.unlocks).toEqual([{ first: 8192, n: 4096, t: 3 }]);
+      expect(unlocks).toHaveLength(0);
+    } finally {
+      stopAudioReport();
+      vi.useRealTimers();
+    }
   });
 
   it('the page records the engine\'s pulses and the Worker\'s reports from the Worker\'s messages and nothing else', () => {

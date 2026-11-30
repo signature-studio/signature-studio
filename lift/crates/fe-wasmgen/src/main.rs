@@ -41,6 +41,7 @@ fn compile_cli(args: &[String]) -> ExitCode {
             "--reloc-seeds" => reloc_seeds = true,
             "--adapt-all" => conf.adapt_all = true,
             "--census" => conf.census = true,
+            "--xmod-dispatch" => conf.xmod_dispatch = true,
             "--hybrid-only" if i + 1 < args.len() => {
                 let t = std::fs::read_to_string(&args[i + 1]).expect("hybrid-only file");
                 conf.hybrid_only = Some(t.lines().filter_map(parse_hex).collect());

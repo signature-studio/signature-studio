@@ -171,12 +171,12 @@ export function displayRows(v: PanelView): PerfRow[] {
     const enough = c.ticks >= MIN_INTERVALS && c.freshPerSecond !== null;
     rows.push({
       id: 'canvas-fps', label: 'canvas が実際に更新された画面フレーム/s(直近 10 秒)',
-      value: enough ? `${f(c.freshPerSecond as number)} /s(1 フレームに平均 ${(c.drawsPerFreshTick ?? 0).toFixed(1)} 回描画;窓の矩形 ${f(c.drawsPerSecond ?? 0)} /s;受信 ${d.canvas.received} 回・描画 ${d.canvas.drawn} 回)` : '-',
+      value: enough ? `${f(c.freshPerSecond as number)} /s(1 フレームに平均 ${(c.drawsPerFreshTick ?? 0).toFixed(1)} 回描画;ウィンドウ矩形 ${f(c.drawsPerSecond ?? 0)} /s;受信 ${d.canvas.received} 回・描画 ${d.canvas.drawn} 回)` : '-',
       target: `>= ${TARGETS.updatesPerSecond} /s`, status: enough ? ((c.freshPerSecond as number) >= DISPLAY_MET_HZ ? 'met' : 'miss') : 'na',
     });
     const moving = enough && (c.drawsPerSecond ?? 0) >= FRESH_MIN_DRAWS_PER_SECOND;
     rows.push({
-      id: 'canvas-fresh', label: 'rAF フレームのうち canvas に新しい絵があった割合(直近 10 秒)',
+      id: 'canvas-fresh', label: 'rAF フレームのうち canvas に新しい描画があった割合(直近 10 秒)',
       value: enough && c.freshRatio !== null ? `${pct(c.freshRatio)}(${c.freshTicks} / ${c.ticks})${moving ? '' : ' — 動いていないので判定しません'}` : '-',
       target: `>= ${(FRESH_MIN_RATIO * 100).toFixed(0)}%(動いている画面で)`, status: moving && c.freshRatio !== null ? (c.freshRatio >= FRESH_MIN_RATIO ? 'met' : 'miss') : 'na',
     });
@@ -191,7 +191,7 @@ export function displayRows(v: PanelView): PerfRow[] {
   if (d) {
     const lt = d.longTasks;
     rows.push({
-      id: 'longtasks', label: '長いタスク(メインスレッドが 50 ms を超えて塞がった回数、最初の idle 以降)',
+      id: 'longtasks', label: '長いタスク(メインスレッドが 50 ms を超えてブロックされた回数、最初の idle 以降)',
       value: !lt.supported ? 'このブラウザでは測れません' : lt.sinceIdle === null ? `最初の idle の前: ${lt.total} 回(最大 ${ms1(lt.maxMs)})` : `${lt.sinceIdle} 回(最大 ${ms1(lt.maxSinceIdleMs)};直近 30 秒 ${lt.recent30s} 回;起動からの合計 ${lt.total} 回)`,
       target: '0 回', status: !lt.supported || lt.sinceIdle === null ? 'na' : lt.sinceIdle === 0 ? 'met' : 'miss',
     });
@@ -230,7 +230,7 @@ export function displayRows(v: PanelView): PerfRow[] {
 export function perfNotice(): string[] {
   return [
     'この表の値は、いまこのページを開いているあなたのブラウザ・あなたの機械で実測した値です。同じ値が、このページを配信しているサーバーに送られます(手元の vite のサーバーならサーバーのログ perf-log.jsonl、Cloudflare Workers なら R2 の保存先 perf/)。送る頻度は、最初の idle で 1 回、その後 30 秒ごとに最大 20 回、終了時に 1 回です。',
-    '送る項目: 起動の各段階の時刻、窓の更新の回数と間隔、入力から更新までの遅延、画面の更新周波数(requestAnimationFrame の間隔)、canvas の更新と描画にかかった時間、長いタスクと遅い入力の回数、ページが見えていた時間、描画周波数、ブラウザの名前と版・OS 名・論理コア数・メモリの目安・画面と表示領域の大きさ・色深度・拡大率・GPU の名前(取れれば)・cross-origin isolated・エンジンの wasm メモリ・起動に使う 4 つのデータの由来(ネットワーク/ブラウザの HTTP キャッシュ/このページの保存コピー)と転送バイト数と読み・照合・コピー・書き込みの時間・保存領域の使用量と上限と永続化の状態(名前・パスは送りません)・エンジンが止まったときのエンジン自身の最後のメッセージ(最大 400 文字。ホームディレクトリ・ファイルの名前・メールアドレス・URL・IP アドレスは送る前に除いています)・止まらずに文書どおりの失敗を返した API の名前と回数(上位 10 件。ソフトストップの版のエンジンだけ)。',
+    '送る項目: 起動の各段階の時刻、ウィンドウの更新回数と間隔、入力から更新までの遅延、画面の更新周波数(requestAnimationFrame の間隔)、canvas の更新と描画にかかった時間、長いタスクと遅い入力の回数、ページが見えていた時間、描画周波数、ブラウザの名前と版・OS 名・論理コア数・メモリの目安・画面と表示領域の大きさ・色深度・拡大率・GPU の名前(取れれば)・cross-origin isolated・エンジンの wasm メモリ・起動に使う 4 つのデータの由来(ネットワーク/ブラウザの HTTP キャッシュ/このページの保存コピー)と転送バイト数と読み・照合・コピー・書き込みの時間・保存領域の使用量と上限と永続化の状態(名前・パスは送りません)・エンジンが止まったときのエンジン自身の最後のメッセージ(最大 400 文字。ホームディレクトリ・ファイルの名前・メールアドレス・URL・IP アドレスは送る前に除いています)・止まらずに文書どおりの失敗を返した API の名前と回数(上位 10 件。ソフトストップの版のエンジンだけ)。',
     '送らないもの: IP アドレス(サーバーは相手が tailnet か手元かの種類だけを記録します)、Cookie、入力した文字、URL、ファイルの中身。送り先はこのページを配信したサーバーだけで、外部への通信はありません。物理コア数はブラウザから取れないので送れません(論理コア数だけ)。',
   ];
 }

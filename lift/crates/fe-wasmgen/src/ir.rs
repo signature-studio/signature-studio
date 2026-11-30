@@ -317,6 +317,12 @@ pub fn build(f: u64, nodes: BTreeMap<u64, Node>, entries: &BTreeSet<u64>, a: &An
                     if let Some(&b) = bidx.get(&next) {
                         break Term::Jmp(b);
                     }
+                    if entries.contains(&next) {
+                        break match target(next, &mut tails) {
+                            Ok(b) => Term::Jmp(b),
+                            Err(e) => Term::Unsup(e),
+                        };
+                    }
                     va = next;
                 }
             }

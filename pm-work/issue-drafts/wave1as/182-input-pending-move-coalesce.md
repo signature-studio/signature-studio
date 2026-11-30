@@ -1,6 +1,6 @@
 ---
 draft: "182"
-title: "保留中の連続したマウスの移動を 1 件にまとめ、入力の待ち行列が満杯の時に入力が落ちる数を減らす(fle_input.c)"
+title: "保留中の連続したマウスの移動を 1 件にまとめ、入力のキューが満杯の時に入力が落ちる数を減らす(fle_input.c)"
 type: Task
 milestone: "M2 HiDPI と P2 の測定(P2)"
 parent: "005"
@@ -13,19 +13,19 @@ project: signature-studio/3
 
 ## 目的
 
-1000 Hz 級のマウス入力の間、エンジンが一時的に止まると、入力の待ち行列(`fle_input.c` の `evq`、512 件)に移動が積もり、満杯になった後の入力は捨てられる。連続した移動を 1 件にまとめれば、待ち行列は短く保たれ、捨てられる入力が減る。この Issue で、それを直し、効果を測る。
+1000 Hz 級のマウス入力の間、エンジンが一時的に止まると、入力のキュー(`fle_input.c` の `evq`、512 件)に移動が積もり、満杯になった後の入力は捨てられる。連続した移動を 1 件にまとめれば、キューは短く保たれ、捨てられる入力が減る。この Issue で、それを直し、効果を測る。
 
 ## 背景
 
 - main の今の版(`lift/runtime/fle_input.c` の `fle_input_host_mouse`): 移動・ボタン・ホイールを、必ず新しい 1 件として積む。`if (ev_n >= EV_MAX) return 0;` で、満杯の時は捨てる(`EV_MAX` は 512)。
-- ブランチの版(`pm-work/findings/perf-windows-browser/patches/05-input-pending-move-coalesce.patch`): 待ち行列の最後が移動で、新しいのも移動の時は、最後の件の座標と時刻を置き換える(件数は増えない)。ボタン・ホイール・キーをまたいでは統合しない。満杯でも、置き換えられる時は捨てない。
-- ブランチの試験: 移動 3 件が 1 件にまとまる。ボタンを挟むと統合しない。満杯の状態で移動を送ると、置き換えられる(`g3_scenarios.c` の `coalesce_boundaries`・`coalesce_full`)。
-- 効果の根拠: 推定。ブランチでは実測していない。効果は、エンジンが止まって待ち行列が満杯になる時だけ出る。1200 Hz の入力(`tools/p2-frames/measure.mjs`)で、落ちた入力の数(`inputDropped`。#{{180}} で出す)が 0 なら、この変更は効果が無いので取り消す。
+- ブランチの版(`pm-work/findings/perf-windows-browser/patches/05-input-pending-move-coalesce.patch`): キューの最後が移動で、新しいのも移動の時は、最後の件の座標と時刻を置き換える(件数は増えない)。ボタン・ホイール・キーをまたいでは統合しない。満杯でも、置き換えられる時は捨てない。
+- ブランチのテスト: 移動 3 件が 1 件にまとまる。ボタンを挟むと統合しない。満杯の状態で移動を送ると、置き換えられる(`g3_scenarios.c` の `coalesce_boundaries`・`coalesce_full`)。
+- 効果の根拠: 推定。ブランチでは実測していない。効果は、エンジンが止まってキューが満杯になる時だけ出る。1200 Hz の入力(`tools/p2-frames/measure.mjs`)で、落ちた入力の数(`inputDropped`。#{{180}} で出す)が 0 なら、この変更は効果が無いので取り消す。
 
 ## 読む物
 
 - `lift/runtime/fle_input.c`(`fle_input_host_mouse`・`evq`・`ev_head`・`ev_n`・`EV_MAX`・`note_changebits`・`fle_thread_wake_check`)
-- `lift/harness/web/g3/g3_scenarios.c`(`sc_coalesce` と、その試験の登録)、`lift/crates/fe-lift/tests/wall_fr14.rs`(この試験を動かす)
+- `lift/harness/web/g3/g3_scenarios.c`(`sc_coalesce` と、そのテストの登録)、`lift/crates/fe-lift/tests/wall_fr14.rs`(このテストを動かす)
 - `pm-work/findings/perf-windows-browser/patches/05-input-pending-move-coalesce.patch`(ブランチの版。参考)
 - `tools/p2-frames/measure.mjs`(`inputDropped`・`inputRateOk`・`inputToPresentMsP95`)
 
@@ -67,6 +67,6 @@ test -s pm-work/findings/perf-windows-browser/182-result.md && grep -q '判定: 
 
 ## 他のタスクとの関係
 
-- blocked_by: #{{180}}(計測の道具)。
+- blocked_by: #{{180}}(計測ツール)。
 - `lift/runtime/fle_input.c` の他の変更(#{{106}}・#{{108}}・#{{109}}・#{{139}} は閉じている)とは、今は重ならない。
 - 衝突: `lift/harness/web/g3/g3_scenarios.c` と `lift/crates/fe-lift/tests/wall_fr14.rs` を触る。衝突したら、作業の最後に `git pull --no-rebase --no-edit` で main を取り込み、直して、受け入れをもう一度通す。

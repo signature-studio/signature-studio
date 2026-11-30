@@ -182,7 +182,7 @@ stage blend2d-archive: 3 step(s)
   emranlib lift/out-app/b2d/build/libblend2d.a
 stage gen: 3 step(s)
   mkdir -p lift/out-app/obj/rt lift/out-app/obj/h lift/out-app/obj/fle lift/out-app/obj/mod lift/out-app/obj/b2d lift/out-app/web lift/out-app/hyb lift/out-app/seed lift/out-app/dll lift/out-app/bundle
-  <bin>/fe-lift gen-all --modules lift/out-app/plugins/modules.tsv --fle-args lift/harness/b2d2/fle.args --host lift/out-app/host --out lift/out-app/gen --split-bytes 10000000 --omit-list lift/out-app/plugins/lowered-all.txt --extra-rows lift/harness/fruity-rows.txt
+  <bin>/fe-lift gen-all --modules lift/out-app/plugins/modules.tsv --fle-args lift/harness/b2d2/fle.args --host lift/out-app/host --out lift/out-app/gen --split-bytes 10000000 --omit-list lift/out-app/plugins/lowered-all.txt --extra-rows lift/harness/fruity-rows.txt --separate-omit lift/out-app/plugins/separate-vas.txt
   copy lift/out-app/gen/dll/*.dll and lift/out-app/host/binaries/win64/FLEngine_x64.dll to lift/out-app/dll/
 stage units: 1 step(s)
   find the units of lift/out-app/gen/src that the 57 listed units do not name (the plugins' units, compiled after)

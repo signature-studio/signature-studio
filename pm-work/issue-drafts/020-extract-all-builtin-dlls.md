@@ -26,7 +26,7 @@ project: signature-studio/3
 
 ## 読む物
 
-- `ci/extract-dlls.tsv`(全行。17・18 行の注釈)
+- `ci/extract-dlls.tsv`(全行。17・18 行のコメント)
 - `inputs/fl-installer-files.tsv`(#{{013}} の成果物)
 - `inputs/vfx-deferred.tsv`(#{{023}} の成果物)
 - `app/scripts/extract-fl.mjs`(52〜68 行: DLL の表。SHA-256 が一致した物を抽出先に置く)
@@ -46,7 +46,7 @@ project: signature-studio/3
 npm run build --prefix app && cargo build --release --locked --manifest-path lift/Cargo.toml && rm -rf lift/out-app/b2d-src lift/out-app/gen && lift/target/release/fe-build engine && lift/target/release/fe-build bundle && node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/boot.json" && node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(r.error==null&&r.state==="engine-idle"&&r.standIn===false?0:1)' "$RUNNER_TEMP/boot.json" && node -e 'const fs=require("fs");const rows=fs.readFileSync("ci/extract-dlls.tsv","utf8").split("\n").filter((l)=>l.trim()!==""&&!l.startsWith("#"));const inv=fs.readFileSync("inputs/fl-installer-files.tsv","utf8").trim().split("\n").slice(1).map((l)=>l.split("\t"));const def=new Set(fs.readFileSync("inputs/vfx-deferred.tsv","utf8").trim().split("\n").slice(1).map((l)=>l.split("\t")[0].toLowerCase()));const want=inv.filter((r)=>/^plugins\\fruity\\(effects|generators)\\/i.test(r[0])&&r[3]==="dll"&&!def.has(r[0].toLowerCase()));const ok=want.every((r)=>rows.some((l)=>l.toLowerCase().includes(r[2].toLowerCase())))&&rows.length>=11+want.length;process.exit(ok?0:1)'
 ```
 
-判定の基準: 一覧の内蔵の DLL(後回しを除く)の SHA-256 が、表の行に全て在り、表の有効な行が 11 件に、その件数を足した数以上あること。判定の道具は、`ci/extract-dlls.tsv` の SHA-256 の列を一覧と照合する(列の位置は作業者が確かめて報告に書く)。
+判定の基準: 一覧の内蔵の DLL(後回しを除く)の SHA-256 が、表の行に全て在り、表の有効な行が 11 件に、その件数を足した数以上あること。判定ツールは、`ci/extract-dlls.tsv` の SHA-256 の列を一覧と照合する(列の位置は作業者が確かめて報告に書く)。
 
 ## 報告の規則
 
@@ -59,7 +59,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 - 製品に新しい環境変数・#ifdef・URL パラメータ・ビルド変数を足さない。内蔵の一覧を、オプションで切り替えない。
 - 作業者に依頼者の個人の資格を置かない。
 - ベンダー名と Cloudflare の識別子を書かない。インストーラの既定の会社名のフォルダを、表に書かない。
-- 抽出の段(extract の仕組み)の鍵を変えてよい(全件の抽出し直しは許容)。変えた場合は、報告に書く。
+- 抽出ステップ(extract の仕組み)のキーを変えてよい(全件の抽出し直しは許容)。変えた場合は、報告に書く。
 - sleep・timeout・nohup・末尾の `&` は使わない。一時ファイルは `.tmp-*` に置き、終わったら消す。
 
 ## 他のタスクとの関係

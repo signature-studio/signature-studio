@@ -375,6 +375,7 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     let mut gen_steps = vec![Step::Mkdir(ENGINE_DIRS.iter().map(|dir| format!("{OUT_APP_DIR}/{dir}")).collect())];
     let mut gen_args = vec![fe_lift, "gen-all".into()];
     gen_args.extend(lines(&format!("{HARNESS_DIR}/b2d2/gen.args"))?);
+    gen_args.extend(["--separate-omit".into(), plugins::SEPARATE_VAS.into()]);
     gen_steps.push(Step::Run(gen_args));
     gen_steps.push(Step::CopyDlls);
     stages.push(Stage { name: "gen".into(), steps: gen_steps, parallel: false });
@@ -414,7 +415,12 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     let obj_path = format!("{OUT_APP_DIR}/obj/mod/common.o");
     compile.push(compile_unit(&unit_flags, &[], &common, &obj_path));
     gen_objs.push(obj_path);
-    compile.push(Step::Run(vec!["emcc".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), format!("{HARNESS_DIR}/b2d1/b2d_swap.cpp")]));
+    let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.cpp");
+    compile.push(Step::Compile(
+        vec!["emcc".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), b2d_swap.clone()],
+        b2d_swap,
+        format!("{OUT_APP_DIR}/obj/b2d/b2d_swap.o"),
+    ));
     let fle_count = gen_objs.iter().filter(|o| o.contains("/obj/fle/")).count();
     let mod_count = gen_objs.len() - fle_count;
     let name = format!(

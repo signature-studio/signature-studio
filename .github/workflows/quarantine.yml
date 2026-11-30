@@ -1,0 +1,67 @@
+# Non-gating PR-labeled quarantine burndown suite (100% PR-event-driven; zero schedule/workflow_dispatch).
+# Trigger by applying the `run-quarantine` label to any PR.
+name: quarantine
+on:
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: quarantine-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  quarantine:
+    name: Quarantine (${{ matrix.area }})
+    if: github.event.label.name == 'run-quarantine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [page, input, file, menus, windows, audio, settings, plugins, topbar, resilience, visual, perf]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+        with:
+          cache-dependency-path: tools/e2e/package-lock.json
+      - uses: $/.github/actions/run-e2e
+        with:
+          e2e-args: --area ${{ matrix.area }} --budget 35m --displays 4k-dpr1 --report-only
+          bundle-key: engine-bundle-${{ hashFiles('lift/**', 'patches/**', 'ci/**') }}
+          bundle-restore-keys: engine-bundle-
+          artifact-name: quarantine-${{ matrix.area }}
+          retention-days: "14"
+          report-only: "true"
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+
+  burndown:
+    name: Quarantine Coverage & expectFail Burndown Report
+    needs: quarantine
+    if: always() && github.event.label.name == 'run-quarantine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v7.0.0
+        with:
+          pattern: quarantine-*
+          path: ${{ runner.temp }}/results
+      - name: Generate coverage & burndown summary
+        run: |
+          mapfile -t runs < <(find "$RUNNER_TEMP/results" -name '*.jsonl')
+          args=(); for f in "${runs[@]}"; do args+=(--run "$f"); done
+          node tools/e2e/coverage.mjs --features tools/e2e/features "${args[@]}" --out "$RUNNER_TEMP/coverage.json"
+          jq -r '.perArea | to_entries[] | "| \(.key) | \(.value.covered)/\(.value.features) (\(.value.ratio)) | \(.value.scenarios) |"' "$RUNNER_TEMP/coverage.json" >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quarantine-coverage
+          retention-days: 14
+          path: ${{ runner.temp }}/coverage.json

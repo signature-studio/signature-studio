@@ -476,7 +476,8 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<
 }
 
 /// The elided registers and the instructions to skip, from the events of a function.
-pub fn elision(ev: &Events, pres: u16) -> (u16, HashSet<u64>) {
+/// Registers in `keep_on_stack` (e.g. `.pdata` UWOP_PUSH_NONVOL/UWOP_SAVE_NONVOL entries) must stay saved on the guest stack so SEH unwinding never reads stale stack slots.
+pub fn elision(ev: &Events, pres: u16, keep_on_stack: u16) -> (u16, HashSet<u64>) {
     let mut regs: u16 = 0;
     for r in 0..16usize {
         if r == RSP || pres & (1 << r) == 0 {
@@ -486,7 +487,7 @@ pub fn elision(ev: &Events, pres: u16) -> (u16, HashSet<u64>) {
         if !has_save {
             continue;
         }
-        if ev.uses_entry & (1 << r) != 0 || ev.tail_slots & (1 << r) != 0 {
+        if ev.uses_entry & (1 << r) != 0 || ev.tail_slots & (1 << r) != 0 || keep_on_stack & (1 << r) != 0 {
             continue;
         }
         regs |= 1 << r;
@@ -501,3 +502,26 @@ pub fn elision(ev: &Events, pres: u16) -> (u16, HashSet<u64>) {
 }
 
 pub type PresMap = HashMap<u64, u16>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elision_keeps_pdata_saved_registers_on_stack() {
+        let mut ev = Events::default();
+        ev.saves.push((0x1000, 3));    // rbx
+        ev.restores.push((0x1010, 3));
+        ev.saves.push((0x1002, 6));    // rsi
+        ev.restores.push((0x100e, 6));
+        let pres = (1u16 << 3) | (1u16 << 6);
+        let (regs_all, skip_all) = elision(&ev, pres, 0);
+        assert_eq!(regs_all, pres);
+        assert_eq!(skip_all.len(), 4);
+        // Keeping rbx on stack (for .pdata UWOP_PUSH_NONVOL) preserves its push/pop while still eliding rsi.
+        let (regs_keep, skip_keep) = elision(&ev, pres, 1u16 << 3);
+        assert_eq!(regs_keep, 1u16 << 6);
+        assert!(!skip_keep.contains(&0x1000) && !skip_keep.contains(&0x1010));
+        assert!(skip_keep.contains(&0x1002) && skip_keep.contains(&0x100e));
+    }
+}

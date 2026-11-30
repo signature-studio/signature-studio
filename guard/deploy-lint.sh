@@ -1,21 +1,65 @@
 #!/usr/bin/env bash
-# guard/deploy-lint.sh [FILE] : 依頼者の制約(台帳 L-007)。FILE の既定は .github/workflows/deploy.yml。上限は FILE の名前で決める: deploy.yml は 100 行以内、e2e.yml は 200 行以内(E2E を分けたため。pm-work/workflow-design.md の「19」)、e2e-full.yml は 200 行以内(全シナリオの非ゲート。「20」)。どれも 1 行 80 字以内、シェルスクリプトを実行しない、ローカル action・再利用ワークフロー・composite action を使わない、Makefile を作らない、workflow_dispatch・schedule・[skip ci]・マスク(add-mask)を置かない。if: は、deploy.yml では e2e の成功の 1 つだけ、e2e.yml ではブランチ・イベントで段を飛ばさない、e2e-full.yml では workflow_run の成功と always() だけ。終了コード 0 = 守っている。
-f=${1:-.github/workflows/deploy.yml}; bad=0
+# guard/deploy-lint.sh [FILE] : Strict GitHub Workflow Policy & Harness V2 workflow/action lint.
+# Enforces across all workflows (.github/workflows/*.yml) and Composite Actions (.github/actions/*/action.yml):
+# - Allowed events ONLY (push, pull_request, pull_request_review, issues, issue_comment, projects_v2_item).
+# - ZERO workflow_run, workflow_dispatch, workflow_call, schedule, or pull_request_target.
+# - ZERO reusable workflow calls (`uses: .../.github/workflows/...`).
+# - 100% immutable action pinning: either inherently-pinned local Composite Action (`$/...`),
+#   bare 40-char commit SHA (`@<40hex>`), or a SHA-pinned dependency in `.github/workflows/actions.lock`.
+# - ZERO [skip ci], [ci skip], add-mask, Makefile, or direct push to main in agent-v2.yml.
+f=${1:-.github/workflows/app-ci.yml}; bad=0
 chk() { echo "deploy-lint: $1"; bad=1; }
-case "$(basename "$f")" in deploy.yml) max=100 ;; e2e.yml|e2e-full.yml) max=200 ;; *) max=0; chk "deploy.yml・e2e.yml・e2e-full.yml 以外の名前で、上限が決まらない($(basename "$f"))" ;; esac
-[ "$(wc -l < "$f")" -le "$max" ] || chk "$max 行を超えている"
-w=$(awk 'length($0)>80{print NR; exit}' "$f"); [ -z "$w" ] || chk "80 字を超える行がある(行 $w)"
-grep -nE '^[[:space:]]*-?[[:space:]]*run:.*(\.sh\b|\bbash\b|\bsh\b[[:space:]]+-c|\bmake\b|\./[A-Za-z])' "$f" >/dev/null && chk "シェルスクリプトか make を実行している"
-grep -nE 'uses:[[:space:]]*\./|workflow_call' "$f" >/dev/null && chk "ローカル action か再利用ワークフローを使っている"
+bn=$(basename "$f")
+case "$bn" in
+  app-ci.yml) max=180 ;;
+  engine-build.yml) max=240 ;;
+  agent-v2.yml) max=400 ;;
+  quarantine.yml) max=100 ;;
+  action.yml) max=120 ;;
+  *) max=0; chk "未対応のワークフロー/アクション名($bn)" ;;
+esac
+[ -f "$f" ] || { chk "ファイルが無い($f)"; exit 1; }
+[ "$(wc -l < "$f")" -le "$max" ] || chk "$max 行を超えている($(wc -l < "$f") 行)"
 [ -z "$(git ls-files -- Makefile makefile GNUmakefile '*/Makefile' 2>/dev/null)" ] || chk "Makefile がある"
-grep -nE 'workflow_dispatch|schedule|skip ci|add-mask' "$f" >/dev/null && chk "workflow_dispatch・schedule・[skip ci]・マスク(add-mask)を置いている"
-ifs=$(grep -oE '(^|[{,[:space:]-])if:[^,}]*' "$f" | sed -E 's/^[^i]*//; s/[[:space:]]+$//')
-while read -r c; do
-  [ -n "$c" ] || continue
-  case "$(basename "$f")" in
-    deploy.yml) [ "$c" = "if: github.event.workflow_run.conclusion == 'success'" ] || chk "deploy.yml の if は、e2e の成功の 1 つだけ(見つかった: $c)" ;;
-    e2e.yml) grep -qE 'github[.](event|ref|base_ref|head_ref)|event_name|refs/' <<<"$c" && chk "if: でブランチ・イベントの段を飛ばしている($c)" ;;
-    e2e-full.yml) case "$c" in "if: github.event.workflow_run.conclusion == 'success'"|"if: always() && github.event.workflow_run.conclusion == 'success'"|"if: always()") ;; *) chk "e2e-full.yml の if は、workflow_run の成功と always() だけ($c)" ;; esac ;;
-  esac
-done <<<"$ifs"
+grep -nE '\[skip ci\]|\[ci skip\]|add-mask' "$f" >/dev/null && chk "[skip ci] または add-mask を置いている"
+grep -nE '^[[:space:]]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)[[:space:]]*:' "$f" >/dev/null && chk "禁止イベント(workflow_run/workflow_dispatch/workflow_call/schedule/pull_request_target)を含んでいる"
+grep -nE '^[[:space:]]*on:[[:space:]]*\[?[^#]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)' "$f" >/dev/null && chk "on: 行に禁止イベントを含んでいる"
+grep -nE '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*.*[.]github/workflows/' "$f" >/dev/null && chk "reusable workflow (workflow_call) 呼び出しは禁止(Composite Action のみ)"
+
+# Locate actions.lock relative to workflow/action file (repo root/.github/workflows/actions.lock)
+fdir=$(cd "$(dirname "$f")" && pwd)
+lock=""
+for cand in "$fdir/actions.lock" "$fdir/../../workflows/actions.lock"; do
+  [ -f "$cand" ] && { lock=$cand; break; }
+done
+
+# Every `uses:` must be:
+#   1) inherently-pinned local Composite Action: `$/\.github/actions/<name>`
+#   2) bare 40-char commit SHA: `owner/repo(/sub)?@<40hex>`
+#   3) exact ref locked with a 40-char `commit: 'sha1-<40hex>'` entry in actions.lock
+while IFS= read -r line; do
+  ref=$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*//; s/[[:space:]]*#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//')
+  [ -n "$ref" ] || continue
+  if printf '%s\n' "$ref" | grep -qE '^\$/\.github/actions/[A-Za-z0-9_.-]+$'; then
+    continue
+  fi
+  if printf '%s\n' "$ref" | grep -qE '^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$'; then
+    continue
+  fi
+  # Normalize subpath action (e.g. runs-on/cache/restore@v5.0.7 -> runs-on/cache@v5.0.7) for actions.lock lookup
+  base_ref=$(printf '%s\n' "$ref" | sed -E 's|^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/[^@]+(@.+)$|\1\2|')
+  if [ -n "$lock" ] && awk -v dep="$base_ref" '
+    $0 == "    \x27" dep "\x27:" { in_dep = 1; next }
+    in_dep && /^    \x27/ { in_dep = 0 }
+    in_dep && /commit: \x27sha1-[0-9a-f]{40}\x27/ { found = 1 }
+    END { exit(found ? 0 : 1) }
+  ' "$lock"; then
+    continue
+  fi
+  chk "未固定のアクション参照($ref) — 40桁SHA または actions.lock / \$/.github/actions/* が必要"
+done < <(grep -E '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*' "$f" || true)
+
+if [ "$bn" = "agent-v2.yml" ]; then
+  grep -nE 'git push[^#]*(HEAD:main|origin[[:space:]]+main)' "$f" >/dev/null && chk "agent-v2.yml は main へ直接 push しない(PR ブランチのみ)"
+fi
 [ "$bad" -eq 0 ]

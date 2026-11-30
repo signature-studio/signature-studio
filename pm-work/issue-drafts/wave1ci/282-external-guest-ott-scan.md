@@ -17,13 +17,13 @@ project: "signature-studio/3"
 
 ## 背景
 
-- OTT は VST3 のプラグインである。インストーラ(外部のインストーラ。作業の段が `lift/out-app/external/` に置く。commit しない)から、`lift/harness/web/mt1/plugin-worker/build.sh` が VST3 の PE(`<名前>.vst3`)を取り出し、`lift/out-app/plugins/ott/` に `vst-ext.wasm`・`<名前>.vst3`・`seed.tsv` を作る。`fe-build bundle` は、インストーラが在るとき、この build.sh を OTT・Serum 2・Vital の順に走らせる(`lift/crates/fe-build/src/main.rs` の `plugin_steps`)。
+- OTT は VST3 のプラグインである。インストーラ(外部のインストーラ。作業ステップが `lift/out-app/external/` に置く。commit しない)から、`lift/harness/web/mt1/plugin-worker/build.sh` が VST3 の PE(`<名前>.vst3`)を取り出し、`lift/out-app/plugins/ott/` に `vst-ext.wasm`・`<名前>.vst3`・`seed.tsv` を作る。`fe-build bundle` は、インストーラが在るとき、この build.sh を OTT・Serum 2・Vital の順に走らせる(`lift/crates/fe-build/src/main.rs` の `plugin_steps`)。
 - 単体の VST3 ホストの wasm(別の Worker)は、OTT が 1 ブロック(4,096 フレーム)の音声を処理し、非無音の出力を返すところまで実測されている(`pm-work/findings/c5-ott-1337.md`)。この wasm は FL のゲストに届いていない。Channel Rack と Plugin database からは使えない。
 - ゲストに届かない理由は、`c5-ott-1337.md` の 4 に 5 つ挙がっている。(1) OTT の VST3 の行が、guest の VFS の表(`lift/harness/seeds/vfs-seed-idle1.tsv`)に無い。VST の行は `Data\Patches\Plugin presets\VST.nfo` の 1 行だけ。(2) 実モジュールの表(`lift/harness/b2d2/modules.tsv`)に OTT の行が無い。(3) PE の配信が無い(bundle に入るのは wasm だけ)。(4) ブラウザ用の WorkerHandle が無い。(5) guest の COM 呼び出しの代理が無い。
 - 内蔵のプラグインは `lift/plugins/<名前>/plugin.tsv` で定義する(列は key・guest・role・sha256・size・hook・args・omit。見本は `lift/plugins/fruity-balance/plugin.tsv`)。ビルドが表と生成物を作る(`lift/crates/fe-build/src/plugins.rs`)。Plugin database の項目は、内蔵の 15 件だけを作っている(`plugin_db_rows`)。
-- 2 つの案がある。案 A は、プラグインを別の Worker のホストで動かし、guest の COM 呼び出しを代理する。案 B は、`.vst3` を内蔵と同じ形で lift し、FL の VST3 のホストの code が guest の中で `LoadLibraryW` → `GetPluginFactory` → COM を実行する。案 B では、プラグイン自身の窓を guest の GDI で描けるので、FL の窓に出しやすい(PM の推定。未検証)。どちらにするかは、この Issue の測定で決める。
+- 2 つの案がある。案 A は、プラグインを別の Worker のホストで動かし、guest の COM 呼び出しを代理する。案 B は、`.vst3` を内蔵と同じ形で lift し、FL の VST3 のホストの code が guest の中で `LoadLibraryW` → `GetPluginFactory` → COM を実行する。案 B では、プラグイン自身のウィンドウを guest の GDI で描けるので、FL のウィンドウに出しやすい(PM の推定。未検証)。どちらにするかは、この Issue の測定で決める。
 - AVX: `lift/runtime/fle_cpuid.c` の cpuid は、AVX と OSXSAVE が無いと答える。xgetbv は名前つきの停止である(`lift/crates/fe-lift/src/cpuid.rs`)。リフタは VEX 系の命令を扱わない。`pm-work/findings/vital-read-1338.md` には、"mnemonic outside minimal set" の行が 228 件ある(Vital の記録)。
-- E2E: `tools/e2e/scenarios/plugins/plugin-manager-opens.mjs` は、Options から Plugin Manager(`PluginManager.exe`)の窓を開く。engine の標準エラーの行は `fle:` で始まる。
+- E2E: `tools/e2e/scenarios/plugins/plugin-manager-opens.mjs` は、Options から Plugin Manager(`PluginManager.exe`)のウィンドウを開く。engine の標準エラーの行は `fle:` で始まる。
 
 ## 読む物
 
@@ -32,18 +32,18 @@ project: "signature-studio/3"
 - `lift/crates/fe-build/src/main.rs`(`plugin_steps`・`bundle`・`external_present`)、`lift/crates/fe-build/src/plugins.rs`(`plugin_db_rows`・`seed_row`)、`lift/crates/fe-build/tests/plan/bundle.txt`
 - `lift/harness/seeds/vfs-seed-idle1.tsv`、`lift/harness/b2d2/modules.tsv`、`lift/plugins/fruity-balance/plugin.tsv`、`lift/plugins/plugin-manager/plugin.tsv`
 - `lift/runtime/fle_cpuid.c`、`lift/crates/fe-lift/src/cpuid.rs`
-- `tools/e2e/run.mjs`(冒頭の注釈。実行の引数)、`tools/e2e/scenarios/plugins/plugin-manager-opens.mjs`、`tools/e2e/lib/plugins.mjs`
+- `tools/e2e/run.mjs`(冒頭のコメント。実行の引数)、`tools/e2e/scenarios/plugins/plugin-manager-opens.mjs`、`tools/e2e/lib/plugins.mjs`
 
 ## やること
 
 ### 0. 準備
 
 - 作業の最初に `date -u` を記録する。`.prior-work.md` が在れば、最初に読む。
-- 外部のインストーラが `lift/out-app/external/` に無ければ、作業は止まり、報告に書く(作業の段が置く物である)。
+- 外部のインストーラが `lift/out-app/external/` に無ければ、作業は止まり、報告に書く(作業ステップが置く物である)。
 
 ### 1. build と起動の確認
 
-- 受け入れの式の build と起動の段を、前景で 1 回行う。
+- 受け入れの式の build と起動ステップを、前景で 1 回行う。
 
 ### 2. FL 自身の走査と読み込みを測る
 
@@ -62,8 +62,8 @@ project: "signature-studio/3"
 ### 4. 案 B の最小の行を足し、走査を先に進める(小さな直し)
 
 - (a) build.sh が作る `lift/out-app/plugins/ott/<名前>.vst3`(PE)を、FL の VST3 の置き場の guest パスに、seed の行として置く。行の host は `@lazy-file:` の形にする(`lift/crates/fe-build/src/plugins.rs` の `plugin_db_rows` と同じ作り)。PE の配信は `lift/harness/web/pack.args` の `--lazy-file` で行う。起動前に取る量を増やさない。pack.args を変えたら、`lift/crates/fe-build/tests/plan/bundle.txt` の期待値も合わせる。
-- (b) `lift/plugins/ott/plugin.tsv` を、内蔵と同じ 8 列の形で足す。role は 本体、hook は none。PE の sha256 と size は build.sh の出力から取る。base は既存の番地と衝突しない値にする。`lift/plugins/ott/`(表)と `lift/out-app/plugins/ott/`(build.sh の出力)は別の物である。
-- (c) 2 の (b)・(c)・(d) で止まった所を、最小の範囲で直す。直すのは、測定を次の段へ進める 1 段だけにする。全部は直さない。
+- (b) `lift/plugins/ott/plugin.tsv` を、内蔵と同じ 8 列の形で足す。role は 本体、hook は none。PE の sha256 と size は build.sh の出力から取る。base は既存のアドレスと衝突しない値にする。`lift/plugins/ott/`(表)と `lift/out-app/plugins/ott/`(build.sh の出力)は別の物である。
+- (c) 2 の (b)・(c)・(d) で止まった所を、最小の範囲で直す。直すのは、測定を次ステップへ進める 1 ステップだけにする。全部は直さない。
 - 直したら 2 を再度行い、止まる所が進んだかを確かめる。進まなければ、止まった所を所見に書き、直さずに終える。
 
 ### 5. 所見 `pm-work/findings/external-guest-ott.md`
@@ -73,9 +73,9 @@ project: "signature-studio/3"
 1. 測り方(build・起動・シナリオの名前と実行の引数。runner の値と、nproc・loadavg)。
 2. FL の走査の観測の表(3 の表)と、`fle:` の行(付録)。
 3. 欠けている物の一覧(優先順)。
-4. 案 A と案 B の比較: GUI が FL の窓に出せるか、P3(音声の処理がどの Worker で動くか)、サイズ(起動前に増えたバイト数)。
+4. 案 A と案 B の比較: GUI が FL のウィンドウに出せるか、P3(音声の処理がどの Worker で動くか)、サイズ(起動前に増えたバイト数)。
 5. 変えた物と、その効果(実測と推定を分ける)。
-6. 次の Issue の案。`recommend: A` か `recommend: B` のどちらかを 1 行で書く。続けて、Plugin database の名前・Channel Rack で作る・プラグイン自身の窓の 3 点の順に、次に要る物を書く。
+6. 次の Issue の案。`recommend: A` か `recommend: B` のどちらかを 1 行で書く。続けて、Plugin database の名前・Channel Rack で作る・プラグイン自身のウィンドウの 3 点の順に、次に要る物を書く。
 7. 確認できなかった物(理由つき)。
 
 ## 受け入れ
@@ -99,7 +99,7 @@ npm run build --prefix app && cargo build --release --locked --manifest-path lif
 
 ## 制約
 
-- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・旗を足さない。オプトインを作らない(既定で有効にする)。
+- 製品に、新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数・フラグを足さない。オプトインを作らない(既定で有効にする)。
 - Python と OCR を使わない。
 - ベンダー名と Cloudflare の識別子を、ファイルにも報告にも書かない。
 - commit の名義は、環境の git の設定のまま。`git config`・`git -c`・`--author`・`GIT_*` を使わない。commit に AI の行を付けない。`[skip ci]` を書かない。

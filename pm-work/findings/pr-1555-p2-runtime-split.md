@@ -1,6 +1,6 @@
 # PR #1555 の P2 悪化の所見: runtime の変更の二分（R1）
 
-Issue #1561 の所見。測定のみ。main には、この所見だけを commit する。PR #1555 は閉じない・触らない・マージしない。PR の差分・変種の作業の木・patch は commit していない。
+Issue #1561 の所見。測定のみ。main には、この所見だけを commit する。PR #1555 は閉じない・触らない・マージしない。PR の差分・変種の作業ツリー・patch は commit していない。
 
 ## 1. 対象
 
@@ -41,7 +41,7 @@ stage の時間（`fe-build engine`。PR は 3 回目の成功の run。R1 も�
 | 中央値 | **6.18** | 7.03 | 200.385 | 274.895 | **5.97** | 6.84 | 206.55 | 283.21 |
 
 - inputDropped は、全 run で 0（A も B も）。error は全 run で null。inputRateOk は全 run で true。
-- 道具の関門（`tools/ab/gates.mjs`）: minWindowFps（B の中央値 5.97 ≥ A の中央値 6.18 × 0.90 = 5.56）は合。inputToPresentMsP95（B の中央値 283.21 ≤ A の中央値 274.895 × 1.20 = 329.9）は合。`pass` は true。
+- ツールの関門（`tools/ab/gates.mjs`）: minWindowFps（B の中央値 5.97 ≥ A の中央値 6.18 × 0.90 = 5.56）は合。inputToPresentMsP95（B の中央値 283.21 ≤ A の中央値 274.895 × 1.20 = 329.9）は合。`pass` は true。
 - 読み方: B（R1 を戻した版）は A（PR）と同じ水準。A と B の差（−0.21 fps）は、A の run の揺れ（5.52〜6.63）の中に収まる。R1 を戻しても、最低 fps は戻らない。
 - 生の結果: `lift/out-app/ab/p2-base-*.json`・`p2-changed-*.json`（git の管理外）。
 
@@ -68,13 +68,13 @@ stage の時間（`fe-build engine`。PR は 3 回目の成功の run。R1 も�
 
 ## 4. ハンクの割り当て（R1）
 
-作業の木の戻し（PR の差分を、基準の版へ戻したもの）:
+作業ツリーの戻し（PR の差分を、基準の版へ戻したもの）:
 
 - ファイル単位（`git checkout 332cbd66… -- <path>`）: `lift/runtime/fle_thread.c`（(a)・(b)・(c)・(d) をすべて）、`lift/runtime/fle_thread.h`（後退辺の切り替え 4096→1024 と、起床の宣言）、`lift/harness/web/threads/fle_thread_lib.js`（4 ms ごとの MessageChannel の返し）、`lift/runtime/fle_event.c`（SetEvent の起床）、`lift/runtime/fle_input.c`（MOVE のまとめ）、`lift/harness/two/main_two.c`（`fle_thread_set_priorities`・`fle_host_on_idle`）。
 - `fle_thread.c` の (a)〜(d) は、個別に分けていない。(a) `pick_ui_pacing`・(b) `vclock_wall_sync`・(c) `fle_thread_wake_cs`/`fle_thread_wake_event`・(d) `is_dwm` は、ファイルごと戻した（R2a の分割は未測定）。
 - ハンク単位（`git diff` の patch から、戻すハンクだけを `git apply -R`）:
   - `lift/runtime/fle_sys.c` 1 件: `LeaveCriticalSection` の起床（PR の 412 行付近）。`fle_host_protect` の変更（1 件）は PR のまま残した。
-  - `lift/runtime/fle_win.c` 20 件: CM_ACTIONUPDATE（0xB03F）の 200 ms の間引き（`g_action_*`・`action_note_msg` の定義と、SendMessageW の間引き、GetMessageW・PeekMessageW・WaitMessage の通知。9 件）と、計時器の走査範囲（`timer_hi` の宣言・使用・縮め。11 件）。`unc_*`・`scroll_copy_region` の 5 件は PR のまま残した。
+  - `lift/runtime/fle_win.c` 20 件: CM_ACTIONUPDATE（0xB03F）の 200 ms の間引き（`g_action_*`・`action_note_msg` の定義と、SendMessageW の間引き、GetMessageW・PeekMessageW・WaitMessage の通知。9 件）と、タイマーの走査範囲（`timer_hi` の宣言・使用・縮め。11 件）。`unc_*`・`scroll_copy_region` の 5 件は PR のまま残した。
 - R1 の戻しの後も、app・描画（`fle_desk.c`・`fle_raster.c`・`fle_gdi.c`）・音声（`fle_dsound.c`・`fle_audio_ring.c`・`fle_audio_transport.c`・`.h`）・生成コード（`lower.rs`・`lib.rs`・`hybrid.rs`・`fle_x87.c`）・cflags は PR のまま。
 - R2 は作らなかった（下の 6 節）。
 
@@ -85,13 +85,13 @@ stage の時間（`fe-build engine`。PR は 3 回目の成功の run。R1 も�
 各変更の判定（R1 の結果からの読み。個別の R2a は未測定）:
 
 - (a) UI の順番（`pick_ui_pacing`）: **原因でない**（単独の原因なら、R1 で戻った時に P2 が戻っていたはず。戻らなかった）。
-- (b) 仮想時計を壁時計へ寄せる（`vclock_wall_sync`）: **原因でない**（R1 の結果から）。
+- (b) 仮想クロックを実時間へ寄せる（`vclock_wall_sync`）: **原因でない**（R1 の結果から）。
 - (c) 起床の通知型（`fle_thread_wake_cs`・`fle_thread_wake_event`・`LeaveCriticalSection`・`SetEvent`）: **原因でない**（R1 の結果から）。
 - (d) `is_dwm`: **原因でない**（R1 の結果から）。
 - 後退辺の切り替え（4096）と、`fle_thread_lib.js` の MessageChannel の返し: **原因でない**（R1 の結果から）。
 - 入力の MOVE のまとめ（`fle_input.c`）: **原因でない**（R1 の結果から）。
 - 起動の `fle_thread_set_priorities`・`fle_host_on_idle`（`main_two.c`）: **原因でない**（R1 の結果から）。
-- 計時器の 200 ms の間引き（CM_ACTIONUPDATE）と、計時器の走査範囲 `timer_hi`（`fle_win.c`）: **原因でない**（R1 の結果から）。
+- タイマーの 200 ms の間引き（CM_ACTIONUPDATE）と、タイマーの走査範囲 `timer_hi`（`fle_win.c`）: **原因でない**（R1 の結果から）。
 - 音声の 4 ファイル（`fle_dsound.c`・`fle_audio_ring.c`・`fle_audio_transport.c`・`.h`）: **確認できない**（R2b は未測定）。
 - 描画・生成コード・cflags（`fle_desk.c`・`fle_raster.c`・`fle_gdi.c`・`lower.rs`・`lib.rs`・`fle_x87.c`・cflags）: **確認できない**（この Issue では戻さない。候補として残る）。
 - app 側（`desk-gl.ts`・`desktop.ts`・`client.ts`・`worker.ts` の MOVE の間引き・`hz.ts` など）: **確認できない**（#1560 の対象。この Issue では PR のまま）。
@@ -107,26 +107,26 @@ P3（音声）への影響: R1 を戻しても、P3 の関門（underrun 0・non
 - 描画・生成コード・cflags: この Issue では戻さない（指示どおり）。
 - base（332cbd66）の bundle: この runner では作っていない（この Issue の規則: base の build はしない）。そのため、この runner の base の値（P2・起動）は無い。#1557 の所見の base（minWindowFps 11.26）とは別の runner の値で、直接は比べない。この runner の PR の値（6.18）は、#1557 の PR の値（6.62）と近い。
 - 起動（P1）: PR も R1 も 13.5 s（10 秒の目標に届かない）。
-- extract（`fe-build extract`）: 実行していない。理由: この runner には R2 の資格（AWS 系の環境変数）が無く、`aws s3 cp` ができない。host の木は、作業の開始時に cache から復元されていたものを使った（`lift/out-app/host/binaries/win64/FLEngine_x64.dll` を確認）。PR の差分は `lift/crates/fe-build/src/main.rs` と `lift/harness/seeds/` を変えていて、e2e.yml の host の鍵に main.rs が入るため、CI では抽出をやり直す。抽出の内容への影響は確認していない。
-- external（`fe-build external`）: 失敗（`Unable to locate credentials`）。外部プラグインのインストーラが無いので、bundle は外部プラグインの wasm を含まない（`external_present` が偽）。A と B で同じ条件。
+- extract（`fe-build extract`）: 実行していない。理由: この runner には R2 の資格（AWS 系の環境変数）が無く、`aws s3 cp` ができない。host のツリーは、作業の開始時に cache から復元されていたものを使った（`lift/out-app/host/binaries/win64/FLEngine_x64.dll` を確認）。PR の差分は `lift/crates/fe-build/src/main.rs` と `lift/harness/seeds/` を変えていて、e2e.yml の host のキーに main.rs が入るため、CI では抽出をやり直す。抽出の内容への影響は確認していない。
+- external（`fe-build external`）: 失敗（`Unable to locate credentials`）。外部プラグインのインストーラが無いので、bundle は外部プラグインの wasm を含まない（`external_present` が false）。A と B で同じ条件。
 - resources（`fl-installer-extract`）: 取り出しをやり直していない。`lift/out-app/host-extra/resources` が既にあり（`MANIFEST.tsv` は 2430 行）、それを使った。
 - emsdk: 既存の emcc（7.0.0）を使った（`setup-emsdk` はやり直していない）。
 - 測定の数: P2 と P3 は各 n=3（交互）。PR（A）の minWindowFps は 5.52〜6.63 と揺れる。差が 0.5 fps 程度の変化は、この n では見分けられない。
 
 ## 7. 手順からの逸脱（すべて記録）
 
-1. PR の engine の 1 回目（22:44–23:16 UTC）は、link の段で落ちた。エラー: `FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory`（emcc の acorn-optimizer の unsignPointers。emsdk の node の既定の heap 上限 4288 MB）。
-2. 2 回目（23:17–23:21）は、1 回目の残り（`lift/out-app/gen`）が原因で、gen の段で落ちた（`lift/out-app/gen/src/fle-tables.txt: File exists (os error 17)`）。
+1. PR の engine の 1 回目（22:44–23:16 UTC）は、link ステップで落ちた。エラー: `FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory`（emcc の acorn-optimizer の unsignPointers。emsdk の node の既定の heap 上限 4288 MB）。
+2. 2 回目（23:17–23:21）は、1 回目の残り（`lift/out-app/gen`）が原因で、gen ステップで落ちた（`lift/out-app/gen/src/fle-tables.txt: File exists (os error 17)`）。
 3. 3 回目（23:21–00:15）で通った。対策は 2 つ: (i) `fe-build engine` の実行に `NODE_OPTIONS=--max-old-space-size=8192` を付けた（リポジトリの変更は無い）。(ii) build の生成物（`b2d-src`・`b2d`・`bundle`・`dll`・`exports.rsp`・`gen`・`hyb`・`obj`・`plugins`・`seed`・`web`）を消してから、最初からやり直した。抽出物（`host`・`host-extra`）・blend2d の tarball・`external` は残した。
-4. 変種 R1 の engine も、同じ条件（3 と同じ掃除と `NODE_OPTIONS`）で作った。bundle の段には `NODE_OPTIONS` を付けていない。
+4. 変種 R1 の engine も、同じ条件（3 と同じ掃除と `NODE_OPTIONS`）で作った。bundle ステップには `NODE_OPTIONS` を付けていない。
 5. 指示には「落ちた build を直さない」とある。3 の対策は、落ちた build の中身（コード・手順）を変えていないが、heap の上限を上げて作り直したもの。A と B の両方に同じ条件を付けた。出力の中身が同じかどうかは確認していない。この扱いは監査の判断に任せる。
-6. 含意: PR の head の engine は、既定の heap では link の段が落ちる。CI の runner も既定が同じなら、PR の e2e の build は落ちる見込み（CI の結果は確認していない）。
+6. 含意: PR の head の engine は、既定の heap では link ステップが落ちる。CI の runner も既定が同じなら、PR の e2e の build は落ちる見込み（CI の結果は確認していない）。
 
 ## 8. 結論の要約
 
-- R1（協調スレッド・起床・入力・計時器の C 側。(a)〜(d) を含む）を戻しても、1000 Hz の入力の下の最低 fps（minWindowFps）は戻らない（A 6.18 → B 5.97）。入力から提示までの P95（inputToPresentMsP95）も同じ（274.9 → 283.2 ms）。
+- R1（協調スレッド・起床・入力・タイマーの C 側。(a)〜(d) を含む）を戻しても、1000 Hz の入力の下の最低 fps（minWindowFps）は戻らない（A 6.18 → B 5.97）。入力から提示までの P95（inputToPresentMsP95）も同じ（274.9 → 283.2 ms）。
 - P3（音声）は、A と B のどちらも途切れない（underrunDelta 0）。
 - 起動（bootMs）は、A 13,549 ms・B 13,459 ms（差は無い）。
 - 原因は、R1 の群（上の 5 節の全部）ではない。残る候補は、音声の 4 ファイル（R2b。未測定）、描画・生成コード・cflags（未測定）、app 側（#1560 の対象）。
 
-recommend: 原因は R1 の群（fle_thread.c の (a)〜(d)、起床・入力・計時器の C 側）ではない（戻しても最低 fps は PR と同じ水準）。除くべき変更は、まだ特定できていない。音声の 4 ファイル（R2b）を戻して測るまで、PR の取り込み（#1556）は保留する。
+recommend: 原因は R1 の群（fle_thread.c の (a)〜(d)、起床・入力・タイマーの C 側）ではない（戻しても最低 fps は PR と同じ水準）。除くべき変更は、まだ特定できていない。音声の 4 ファイル（R2b）を戻して測るまで、PR の取り込み（#1556）は保留する。

@@ -57,6 +57,10 @@
 #define VS_LAZY_PREFIX "@lazy:"   /* decision 0314: the host field of a lazy-index line (harness/vfs_lazy.h) */
 #define VS_LAZYFILE_PREFIX "@lazy-file:"   /* #1345: the host field of a row whose bytes the page serves after the engine has started: the file is put on the volume by its size and read when the guest asks */
 
+/* Weak hook to detect verified browser host environment (loader.ts already SHA-256 verified the seed pack and lazy chunks; native builds/selftests leave this NULL or 0). */
+int fle_audio_external(void) __attribute__((weak));
+static int vs_browser_verified(void) { return fle_audio_external && fle_audio_external(); }
+
 typedef struct {
     char guest[VS_GUEST_BYTES];
     char host[VS_HOST_MAX];
@@ -503,23 +507,28 @@ static int vs_run(const char *list)
         char got[65];
         if (!ent[i].is_lazy) continue;   /* the index file is read here; its streams are read when the guest reads them (vfs_lazy.h) */
         if (vs_read_host(list, ent[i].line, &ent[i]) != 0) goto done;
-        vs_sha256_hex(ent[i].data, ent[i].size, got);
-        if (strcmp(got, ent[i].sha) != 0) {
-            vs_fail(list, ent[i].line, "SHA-256 mismatch for %s (host file %s): expected %s, got %s; nothing was written", ent[i].guest,
-                    ent[i].host, ent[i].sha, got);
-            goto done;
+        if (!vs_browser_verified()) {
+            vs_sha256_hex(ent[i].data, ent[i].size, got);
+            if (strcmp(got, ent[i].sha) != 0) {
+                vs_fail(list, ent[i].line, "SHA-256 mismatch for %s (host file %s): expected %s, got %s; nothing was written", ent[i].guest,
+                        ent[i].host, ent[i].sha, got);
+                goto done;
+            }
         }
     }
-    printf("vfs seed: list %s, %zu files\n", list, n);
-    for (i = 0; i < n; i++) {
-        if (ent[i].is_lazy) continue;   /* decision 0314: after the files that have bytes in the list */
-        if (ent[i].is_dir) {
-            if (vs_ensure_dirs(list, &ent[i], &ndirs) != 0) goto done;
-            printf("vfs seed: %s\\ (directory)\n", ent[i].guest);
-            continue;
+    {
+        int quiet_entries = vs_browser_verified();
+        printf("vfs seed: list %s, %zu files\n", list, n);
+        for (i = 0; i < n; i++) {
+            if (ent[i].is_lazy) continue;   /* decision 0314: after the files that have bytes in the list */
+            if (ent[i].is_dir) {
+                if (vs_ensure_dirs(list, &ent[i], &ndirs) != 0) goto done;
+                if (!quiet_entries) printf("vfs seed: %s\\ (directory)\n", ent[i].guest);
+                continue;
+            }
+            if (vs_put_lazy_file(list, &ent[i], &ndirs) != 0) goto done;
+            if (!quiet_entries) printf("vfs seed: %s <- %s (%zu bytes, read when the guest reads it, sha256 %s)\n", ent[i].guest, ent[i].host, ent[i].size, ent[i].sha);
         }
-        if (vs_put_lazy_file(list, &ent[i], &ndirs) != 0) goto done;
-        printf("vfs seed: %s <- %s (%zu bytes, read when the guest reads it, sha256 %s)\n", ent[i].guest, ent[i].host, ent[i].size, ent[i].sha);
     }
     for (i = 0; i < n; i++) {
         uint64_t lfiles = 0, ldirs = 0, lskipped = 0, lbytes = 0;

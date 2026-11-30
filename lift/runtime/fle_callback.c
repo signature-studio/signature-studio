@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "fle_runtime.h"
@@ -13,8 +14,111 @@
 /* Decision 0319: the TEB of the running guest thread (fle_vex.h; weak, so that a link without it still links: no guest stack is registered then and that check is skipped) */
 extern uint8_t fle_teb[] __attribute__((weak));
 extern uint8_t *fle_teb_cur __attribute__((weak));
+extern uint32_t fle_mxcsr __attribute__((weak));
+extern unsigned fle_thread_current(void) __attribute__((weak));
+extern void fle_win_cb_unwind(unsigned new_depth) __attribute__((weak));
 
 static unsigned depth;
+
+/* Per-thread callback frame stack so SEH unwinding (fle_seh.c) can step cleanly across FLE_CB_RETURN_ADDRESS (0xCB000000)
+ * back into the outer guest caller frame (e.g. DispatchMessageW / SendMessageW -> Application.HandleException). */
+#define FLE_CB_MAX_THREADS 128u
+#define FLE_CB_MAX_BORROWS (FLE_CB_MAX_DEPTH * 4u)
+
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+    unsigned cbdepth;
+} fle_cb_borrow;
+
+typedef struct {
+    uint64_t call_sp;
+    uint64_t outer_sp;
+    uint64_t keep[8];
+    unsigned char keep_x[10 * 16];
+    uint32_t keep_mxcsr;
+    int has_mxcsr;
+} fle_cb_frame;
+
+typedef struct {
+    fle_cb_borrow borrows[FLE_CB_MAX_BORROWS];
+    unsigned borrow_n;
+    fle_cb_frame frames[FLE_CB_MAX_DEPTH];
+} fle_cb_thread_state;
+
+static fle_cb_thread_state cb_thread0;
+static fle_cb_thread_state *cb_threads[FLE_CB_MAX_THREADS];
+
+static fle_cb_thread_state *cb_state(void)
+{
+    unsigned tid = fle_thread_current ? fle_thread_current() : 0u;
+    if (tid == 0u) return &cb_thread0;
+    if (tid >= FLE_CB_MAX_THREADS) return NULL;
+    if (!cb_threads[tid]) cb_threads[tid] = (fle_cb_thread_state *)calloc(1, sizeof(fle_cb_thread_state));
+    return cb_threads[tid];
+}
+
+void fle_callback_borrow_push(uint64_t lo, uint64_t hi, uint64_t *prev_lo, uint64_t *prev_hi)
+{
+    fle_cb_thread_state *ts = cb_state();
+    if (!ts) {
+        *prev_lo = 0;
+        *prev_hi = 0;
+        return;
+    }
+    *prev_lo = (uint64_t)ts->borrow_n;
+    *prev_hi = 0;
+    if (ts->borrow_n > 0) {
+        const fle_cb_borrow *top = &ts->borrows[ts->borrow_n - 1u];
+        if (hi >= top->lo && hi < top->hi) hi = top->hi;
+    }
+    if (ts->borrow_n < FLE_CB_MAX_BORROWS) {
+        fle_cb_borrow *b = &ts->borrows[ts->borrow_n++];
+        b->lo = lo;
+        b->hi = hi;
+        b->cbdepth = depth;
+    }
+}
+
+void fle_callback_borrow_pop(uint64_t prev_lo, uint64_t prev_hi)
+{
+    fle_cb_thread_state *ts = cb_state();
+    (void)prev_hi;
+    if (!ts) return;
+    if (prev_lo < (uint64_t)ts->borrow_n) ts->borrow_n = (unsigned)prev_lo;
+}
+
+int fle_callback_unwind_frame(uint64_t call_sp, uint64_t *outer_sp, uint64_t keep_g[8], unsigned char keep_x[160])
+{
+    fle_cb_thread_state *ts = cb_state();
+    unsigned d;
+    if (!ts) return 0;
+    for (d = depth; d > 0; d--) {
+        const fle_cb_frame *fr = &ts->frames[d - 1u];
+        if (fr->call_sp == call_sp) {
+            *outer_sp = fr->outer_sp;
+            memcpy(keep_g, fr->keep, 8u * sizeof(uint64_t));
+            memcpy(keep_x, fr->keep_x, 10u * 16u);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void fle_callback_unwind_to(unsigned new_depth)
+{
+    fle_cb_thread_state *ts = cb_state();
+    if (ts) {
+        while (ts->borrow_n > 0 && ts->borrows[ts->borrow_n - 1u].cbdepth >= new_depth)
+            ts->borrow_n--;
+        if (new_depth < depth && new_depth < FLE_CB_MAX_DEPTH) {
+            const fle_cb_frame *fr = &ts->frames[new_depth];
+            if (fr->has_mxcsr && &fle_mxcsr != NULL) fle_mxcsr = fr->keep_mxcsr;
+        }
+    }
+    if (fle_win_cb_unwind) fle_win_cb_unwind(new_depth);
+    depth = new_depth;
+}
 
 unsigned fle_callback_depth(void)
 {
@@ -37,6 +141,9 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
     static const char api[] = "fle_call_guest";
     const unsigned n = (unsigned)(sizeof preserved / sizeof preserved[0]);
     uint64_t keep[sizeof preserved / sizeof preserved[0]];
+    unsigned char keep_x[10 * 16];
+    unsigned char *xmm_state = (unsigned char *)fle_xmm_state_ptr();
+    uint32_t keep_mxcsr = 0;
     uint64_t entry_sp = R[4];
     uint64_t call_sp;
     uint64_t result;
@@ -80,6 +187,28 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
     call_sp = (entry_sp - FLE_CB_SHADOW_BYTES) & ~UINT64_C(15);
 
     for (i = 0; i < n; i++) keep[i] = R[preserved[i]];
+    if (xmm_state) memcpy(keep_x, xmm_state + 6u * 16u, sizeof keep_x);
+    if (&fle_mxcsr != NULL) keep_mxcsr = fle_mxcsr;
+
+    {
+        fle_cb_thread_state *ts = cb_state();
+        if (ts && depth < FLE_CB_MAX_DEPTH) {
+            fle_cb_frame *fr = &ts->frames[depth];
+            uint64_t outer_sp = entry_sp;
+            if (ts->borrow_n > 0) {
+                const fle_cb_borrow *top = &ts->borrows[ts->borrow_n - 1u];
+                if (entry_sp >= top->lo && entry_sp < top->hi)
+                    outer_sp = top->hi;
+            }
+            fr->call_sp = call_sp;
+            fr->outer_sp = outer_sp;
+            for (i = 0; i < n; i++) fr->keep[i] = keep[i];
+            if (xmm_state) memcpy(fr->keep_x, keep_x, sizeof fr->keep_x);
+            else memset(fr->keep_x, 0, sizeof fr->keep_x);
+            fr->keep_mxcsr = keep_mxcsr;
+            fr->has_mxcsr = (&fle_mxcsr != NULL);
+        }
+    }
 
     R[1] = rcx;
     R[2] = rdx;
@@ -91,6 +220,10 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
     depth++;
     fle_dispatch(va);
     depth--;
+
+    /* Preserve Win64 callee-saved XMM6..XMM15 and MXCSR across every guest callback. */
+    if (xmm_state) memcpy(xmm_state + 6u * 16u, keep_x, sizeof keep_x);
+    if (&fle_mxcsr != NULL) fle_mxcsr = keep_mxcsr;
 
     /* The lifted `ret` is a C return and leaves R[4] at the return address slot; the caller (here) pops it, and with it the shadow
      * space and the alignment padding: R[4] goes back to the entry value below. */

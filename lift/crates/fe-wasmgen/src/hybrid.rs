@@ -407,7 +407,8 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, String> + 
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
     let failed: Mutex<Option<String>> = Mutex::new(None);
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
+    // Cap concurrent fe-wasmgen/wasm-opt workers at 16 to avoid SMT/allocator thrashing on 32T+ CPUs while saturating 8-16 physical cores.
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(16).min(items.len().max(1));
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
@@ -545,7 +546,9 @@ fn n0(args: &[String]) -> Result<(), String> {
         }
         Ok(c_names)
     })?;
-    let used: BTreeSet<String> = imports.into_iter().flatten().collect();
+    let mut used: BTreeSet<String> = imports.into_iter().flatten().collect();
+    // Separate modules with --xmod-dispatch call c.fle_hyb_slice for progress counting even if a module has no typed indirect calls.
+    used.insert("fle_hyb_slice".to_string());
     let rsp = req(&o, "out-rsp")?;
     // Issue #1342: a name the link wraps (--wrap, link.rsp) is defined as __wrap_<name>; the export of that wrapper lets a separate module's import reach it (xmod.ts)
     let text: String = used.iter().map(|n| format!("-Wl,--export-if-defined={n}\n-Wl,--export-if-defined=__wrap_{n}\n")).collect();
@@ -605,12 +608,17 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         let raw = dir.join(format!("n-{}.wasm", m.name));
         let oz = dir.join(format!("n-{}.oz.wasm", m.name));
         let report = dir.join(format!("n-{}.tsv", m.name));
-        compile_module(m, &dll_dir, &extra, &list_path, &raw, &report)?;
+        let is_sep = separate.contains(&m.name);
+        let mut mod_extra = extra.clone();
+        if is_sep {
+            mod_extra.push("--xmod-dispatch".into());
+        }
+        compile_module(m, &dll_dir, &mod_extra, &list_path, &raw, &report)?;
         check_listed(&m.name, &want, &report)?;
         let mut argv = opt_args.clone();
         argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
         run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
-        if !separate.contains(&m.name) {
+        if !is_sep {
             return Ok(Some(Built { oz, separated: None }));
         }
         let stem = Path::new(&m.pe).file_stem().and_then(|s| s.to_str()).ok_or_else(|| format!("no file stem in {}", m.pe))?;
@@ -669,7 +677,11 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                 return Err(format!("the separate module {} imports c.{n}, which the C part does not export", dst.display()));
             }
         }
-        provided.extend(function_exports(&b)?.into_iter().filter(|n| n.starts_with("f_")));
+        let exps = function_exports(&b)?;
+        if !exps.iter().any(|n| n == "xmod_call" || n.starts_with("f_")) {
+            return Err(format!("the separate module {} exports neither xmod_call nor f_<va>", dst.display()));
+        }
+        provided.extend(exps.into_iter().filter(|n| n.starts_with("f_")));
     }
     if imps.iter().any(|(m, n)| m == "env" && n.starts_with("f_") && !provided.contains(n)) {
         return Err("the merged module still imports a lifted function (f_<va>) from env: a listed function is not defined by the direct code".into());

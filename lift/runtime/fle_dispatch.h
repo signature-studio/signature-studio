@@ -205,6 +205,15 @@ static inline __attribute__((noinline)) const fle_fn_entry *fle_dispatch_find(ui
 }
 
 
+/* Pure-WASM separate-plugin dispatch (xmod.ts): returns 1 if a loaded separate plugin owns `va` and executed it, 0 otherwise.
+ * `count_progress` is 1 for indirect calls (fle_dispatch) and 0 for direct C->plugin calls. Weak so native builds need not define it. */
+int fle_xmod_dispatch(uint32_t va, int count_progress) __attribute__((weak));
+
+static inline void fle_xmod_call_direct(uint64_t va) {
+    if ((va >> 32) == 0 && fle_xmod_dispatch && fle_xmod_dispatch((uint32_t)va, 0)) return;
+    fle_dispatch_stop(va);
+}
+
 /* The one place where every indirect call of the guest ends (the progress counter and the slice call below are counted by wall_fr20): landing, lookup of the function (cache + binary search, or the old binary search alone
  * with FLE_DISPATCH_BSEARCH), progress counter, hook, call. */
 static inline void fle_dispatch(uint64_t va) {
@@ -217,6 +226,7 @@ static inline void fle_dispatch(uint64_t va) {
         } else {
             const fle_fn_entry *row = fle_dispatch_find(va);
             if (!row) {
+                if ((va >> 32) == 0 && fle_xmod_dispatch && fle_xmod_dispatch((uint32_t)va, 1)) return;
                 fle_dispatch_miss(va);
                 return;
             }

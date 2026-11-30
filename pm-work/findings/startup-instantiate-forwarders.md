@@ -1,6 +1,6 @@
 # startup-instantiate-forwarders: engine の instantiate(xmod の forwarder)の組み立ての縮小
 
-- 種別: 修正と測定(Issue #1565)。製品の変更は `app/src/engine/xmod.ts` と `app/test/unit/xmod.test.ts`(commit `3894cdda`)だけ。build の段と engine の wasm の生成は変えていない。
+- 種別: 修正と測定(Issue #1565)。製品の変更は `app/src/engine/xmod.ts` と `app/test/unit/xmod.test.ts`(commit `3894cdda`)だけ。build ステップと engine の wasm の生成は変えていない。
 - 入力: `pm-work/findings/startup-breakdown-head.md`(3.3 節・4.2 節)。
 - 判定の基準: 受け入れの式の `instantiate` の中央値(3 起動)が **1,800 ms 以下**(PM が 1,500 から改めた。目標の 1,500 は、build 時に forwarder を除く形(候補 (d))で、別の Issue が詰める)。**達成**: 中央値 1,245.8 ms。
 
@@ -41,9 +41,9 @@ xmod の export は、前回の計数(33 module・export 405,836 件。うち `f
 | (a) forwarder の wasm を build 時に作り、取得する | 採らず | JS の組み立て(約 2 s)は消えるが、forwarder の Instance(約 0.5 s)と、405k 件の名前の表(数 MB)の取得と解析が残る。新しい asset が増え、起動の前に取る量が増える。 |
 | (b) 名前の符号化を 1 回にし、`Module.imports` をやめる | **一部採用** | 符号化は 1 回(`TextEncoder` を 1 回。1 つの buffer に書く)。`Module.imports` の列挙は残す(約 0.2 s。名前の表を build から取る形は、表の取得と解析の分が増えるので見込みが無い)。 |
 | (c) 供給する `f_` を xmod の export に限り、残りは trap で埋める | 採らず | 1 節の計数で、engine の `f_` は全件が xmod の export に当たる(残りは 0 件)。減らせる件数が無い。 |
-| (d) engine の import の形を、table の共有・添字の形に変える | **採らず(今回)。次の Issue の第一候補** | hybrid(build の段)・fe-build・runtime(`fle_dispatch`)に跨る変更で、engine の build(約 45 分)と bundle(約 27 分)を要する。今回の試行は、判定を通すこと(PM の決定)。設計と実験を入れる時間が無い。 |
+| (d) engine の import の形を、table の共有・添字の形に変える | **採らず(今回)。次の Issue の第一候補** | hybrid(build ステップ)・fe-build・runtime(`fle_dispatch`)に跨る変更で、engine の build(約 45 分)と bundle(約 27 分)を要する。今回の試行は、判定を通すこと(PM の決定)。設計と実験を入れる時間が無い。 |
 
-今回の変更: (b) の一部と、`Object.assign` の複製をやめた prototype の形(候補の外の費用の削減)。JSPI は変えていない(forwarder は wasm の関数のまま。呼び出しの間に JS の枠は無い)。遅延の読み込み(`XmodLoader.loadAt`・table の slot)は変えていない。新しい asset は増やしていない(起動の前に取る量は変わらない。`startup-cap-bytes` への影響は無い)。
+今回の変更: (b) の一部と、`Object.assign` の複製をやめた prototype の形(候補の外の費用の削減)。JSPI は変えていない(forwarder は wasm の関数のまま。呼び出しの間に JS のフレームは無い)。遅延の読み込み(`XmodLoader.loadAt`・table の slot)は変えていない。新しい asset は増やしていない(起動の前に取る量は変わらない。`startup-cap-bytes` への影響は無い)。
 
 ## 3. 実装
 
@@ -51,9 +51,9 @@ xmod の export は、前回の計数(33 module・export 405,836 件。うち `f
   - `forwarders(names)`: 名前の列を `TextEncoder` で 1 回だけ符号化し、各節の大きさを先に計算して、1 つの `Uint8Array` に書く。`i32.const` の符号付き LEB は `slebSize` と `sleb` で扱う。書いた長さが計算した長さと一致することを確かめる。
   - 名前が ASCII でなければ例外(符号化の長さの前提)。
   - `installXmod`: `Object.assign(env, exports)` を `Object.setPrototypeOf(env, exports)` にした。`app/src` の中で `env` を列挙する箇所は無い(`fruity.ts` の `instantiateWasm` は、`installXmod` の後に `WebAssembly.instantiate` と `env.memory` の参照だけを行う)。
-- `app/test/unit/xmod.test.ts`: 非 ASCII の名前が例外になる試験を 1 件追加(4 件とも通る)。
+- `app/test/unit/xmod.test.ts`: 非 ASCII の名前が例外になるテストを 1 件追加(4 件とも通る)。
 
-## 4. 測る(同じ道具で)
+## 4. 測る(同じツールで)
 
 `node tools/startup-breakdown/measure.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz"`(3 起動。判定の式と同じ)。
 
@@ -88,14 +88,14 @@ xmod の export は、前回の計数(33 module・export 405,836 件。うち `f
 ## 7. build の記録(この runner)
 
 - `npm run build --prefix app`: 通った(typecheck と vite build)。`cargo build --release --locked`: 既に build 済み。`node tools/place-plugin-dlls.mjs`: present 191・missing 0・mismatch 0。
-- `lift/target/release/fe-build engine`: 約 45 分(09:07 頃〜09:52)。exit 0。前景で完走した(90 分の上限の内)。hybrid 段 934.4 s、lists 151.7 s、blend2d-compile 22.3 s。
+- `lift/target/release/fe-build engine`: 約 45 分(09:07 頃〜09:52)。exit 0。前景で完走した(90 分の上限の内)。hybrid ステージ 934.4 s、lists 151.7 s、blend2d-compile 22.3 s。
 - `lift/target/release/fe-build bundle`: 約 27 分(09:52〜10:19)。exit 0。
 
 ## 8. 結論と次
 
 - 判定の基準(1,800 ms 以下)を満たす。中央値 1,245.8 ms は、3,446.6 ms から約 64 % 減。
 - 目標の 1,500 ms: 今回の中央値は満たすが、前回の同じ差分(1,646.6 ms)と合わせると、安定して満たすとは言えない。余裕を作るのは候補 (d)。
-- 次(候補 (d)): forwarder を engine の build に入れる。hybrid の段で、分離 module の `f_` を、関数表(funcref)の添字で呼ぶ形に変え、engine は 1 つの table を import する。呼び出しは `call_indirect` のままにして、JSPI の前提を崩さない。見込み: 405k の import・forwarder の組み立て・`Module.imports` の列挙が消える(推定)。link の JS の大きさ(前回の見積もり: stub の割合が大きい)も下がる見込み(推定)。
-- (d) は engine の build の段を変えるので、engine 約 45 分・bundle 約 27 分を見込む。`NODE_OPTIONS` の heap を 4096 にしても engine の build が通るかは、(d) の build で一緒に確かめる。
+- 次(候補 (d)): forwarder を engine の build に入れる。hybrid ステップで、分離 module の `f_` を、関数表(funcref)の添字で呼ぶ形に変え、engine は 1 つの table を import する。呼び出しは `call_indirect` のままにして、JSPI の前提を崩さない。見込み: 405k の import・forwarder の組み立て・`Module.imports` の列挙が消える(推定)。link の JS の大きさ(前回の見積もり: stub の割合が大きい)も下がる見込み(推定)。
+- (d) は engine の build ステップを変えるので、engine 約 45 分・bundle 約 27 分を見込む。`NODE_OPTIONS` の heap を 4096 にしても engine の build が通るかは、(d) の build で一緒に確かめる。
 
-recommend: instantiate の中央値は 1,245.8 ms(判定の基準 1,800 ms 以下を満たす)。目標 1,500 ms を安定して満たすには、候補 (d)(engine の import を、関数表の添字の呼び出しに変える)で、forwarder の組み立てを除く。engine の build の段の変更なので、engine 約 45 分・bundle 約 27 分を見込むこと。
+recommend: instantiate の中央値は 1,245.8 ms(判定の基準 1,800 ms 以下を満たす)。目標 1,500 ms を安定して満たすには、候補 (d)(engine の import を、関数表の添字の呼び出しに変える)で、forwarder の組み立てを除く。engine の build ステップの変更なので、engine 約 45 分・bundle 約 27 分を見込むこと。

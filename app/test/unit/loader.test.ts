@@ -164,7 +164,7 @@ describe('loadWasm (streaming compile)', () => {
 });
 
 describe('fetchManifest: the server\'s explanation of an error status is shown as it is (decision 0152)', () => {
-  const REFUSAL = 'このパスは実エンジンのバンドル専用です。\n/assets/manifest.json の engine.kind は "unknown-engine-kind-v0" です(代役)。\n理由: docs/policies/progress-integrity.md\n';
+  const REFUSAL = 'このパスは実エンジンのバンドル専用です。\n/assets/manifest.json の engine.kind は "unknown-engine-kind-v0" です(ダミー実装)。\n理由: docs/policies/progress-integrity.md\n';
   const NOT_THERE = '実エンジンのバンドルが未配置です。\n/assets/manifest.json が見つかりません。\n';
   it('409 with a plain-text body: the message is "HTTP 409 Conflict", a newline, and the body, unchanged', async () => {
     routes['/m/refused'] = { body: Buffer.from(REFUSAL), status: 409, headers: { 'Content-Type': 'text/plain; charset=utf-8' } };
