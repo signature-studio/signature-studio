@@ -165,3 +165,60 @@ it('dispatches across multiple xmod_call plugins with zero JS frames (JSPI-safe)
   expect(await callXmod(0x9999, 1)).toBe(0);
   expect(events).toEqual(['suspend:1', 'resume:1', 'suspend:0', 'resume:0']);
 });
+
+it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bound to each worker exports', () => {
+  const p1 = xmodPluginFixture(0x3000);
+  const s1 = makeLazyFileShared('p1.wasm', 'p1.wasm', p1.length);
+  new LazyFileFeed(s1).deliver(p1);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  new Uint8Array(memory.buffer).set(new TextEncoder().encode('/data/p1.dll\0'), 16);
+
+  const engineBytes = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0]),
+    ...section(2, [2, ...str('env'), ...str('fle_xmod_dispatch_imp'), 0, 0, ...str('env'), ...str('cb_host'), 0, 1]),
+    ...section(3, [2, 0, 1]),
+    ...section(7, [2, ...str('call_xmod'), 0, 2, ...str('cb'), 0, 3]),
+    ...section(10, [
+      2,
+      8, 0, 0x20, 0, 0x20, 1, 0x10, 0, 0x0b,
+      6, 0, 0x20, 0, 0x10, 1, 0x0b,
+    ]),
+  ]);
+  const mod = new WebAssembly.Module(engineBytes);
+
+  // Worker #1
+  let w1Hits = 0;
+  let inst1: WebAssembly.Instance | null = null;
+  const loader1 = new XmodLoader('/data', [new LazyFileSource(s1)], () => inst1?.exports ?? null, () => memory);
+  const imp1: WebAssembly.Imports = { env: { fle_xmod_dispatch_imp: () => 0, cb_host: () => { w1Hits++; } } };
+  installXmod(imp1, mod, loader1);
+  inst1 = new WebAssembly.Instance(mod, imp1);
+
+  // Worker #2 (OS pthread) created from shared sync descriptor
+  let w2Hits = 0;
+  let inst2: WebAssembly.Instance | null = null;
+  const desc = loader1.getSyncDescriptor();
+  const loader2 = new XmodLoader(
+    desc.root,
+    desc.lazy.map((l) => new LazyFileSource(l)),
+    () => inst2?.exports ?? null,
+    () => memory,
+    desc.syncSab,
+  );
+  const imp2: WebAssembly.Imports = { env: { fle_xmod_dispatch_imp: () => 0, cb_host: () => { w2Hits++; } } };
+  installXmod(imp2, mod, loader2);
+  inst2 = new WebAssembly.Instance(mod, imp2);
+
+  // Nothing loaded yet: syncFromShared is a 0-work no-op
+  expect(loader2.syncFromShared()).toBe(0);
+  expect((inst2.exports.call_xmod as (a: number, b: number) => number)(0x3000, 1)).toBe(0);
+
+  // Worker #1 loads p1.dll -> Worker #2 syncs and dispatches into its OWN instance exports
+  expect(loader1.loadAt(16)).toBe(1);
+  expect(loader2.syncFromShared()).toBe(1);
+  expect(loader2.syncFromShared()).toBe(0);
+  expect((inst2.exports.call_xmod as (a: number, b: number) => number)(0x3000, 1)).toBe(1);
+  expect(w1Hits).toBe(0);
+  expect(w2Hits).toBe(1);
+});

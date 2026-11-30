@@ -23,14 +23,9 @@
 #include "fle_vmap.h"
 #include "fle_realmod.h"
 
-static long fle_vmap_owner_tid;
-
 static void fle_vmap_check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (fle_vmap_owner_tid == 0) fle_vmap_owner_tid = tid;
-    if (tid != fle_vmap_owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 static void fail(uint32_t err, uint64_t ret)

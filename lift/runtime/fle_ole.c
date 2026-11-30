@@ -24,14 +24,9 @@
 extern int fle_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
 extern int fle_asio_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
 
-static long owner_tid;
-
 static void check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (owner_tid == 0) owner_tid = tid;
-    if (tid != owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 /* ---- COM initialization ----

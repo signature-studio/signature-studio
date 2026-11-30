@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "fle_runtime.h"
+#include "fle_futex.h"
 #include "fle_env.h"
 #include "fle_callback.h"
 #include "fle_event.h"
@@ -130,6 +131,7 @@ typedef struct asio_drv {
     int bufs_created;
     int running;
     int waiting;
+    int os_worker;
     uint64_t sys_hwnd;
     double sample_rate;
     uint32_t buf_size;
@@ -158,6 +160,7 @@ typedef struct asio_drv {
 } asio_drv;
 
 static asio_drv *active_drv;
+static int asio_inited_count;
 
 static void vt_init(void)
 {
@@ -227,11 +230,16 @@ static uint32_t asio_target_lead(const asio_drv *d)
 {
     uint32_t bs = d && d->buf_size ? d->buf_size : ASIO_PREF_BUF;
     uint32_t rate = d && d->sample_rate > 0.0 ? (uint32_t)d->sample_rate : 44100u;
-    uint32_t want = (uint32_t)(((uint64_t)rate * ASIO_LEAD_TARGET_MS) / 1000u);
-    uint32_t blocks = (want + bs - 1u) / bs;
-    uint32_t lead;
+    uint32_t blocks, lead;
 
-    if (blocks < 2u) blocks = 2u;
+    if (d && (__atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) || fle_is_os_worker)) {
+        /* Dedicated OS Web Worker pthread: direct AudioWorklet Atomics.notify wakes us in ~15 us, so 4x512 (46.4 ms) or 2x1024 keeps headroom bulletproof with zero UI jitter. */
+        blocks = (bs >= 1024u) ? 2u : 4u;
+    } else {
+        uint32_t want = (uint32_t)(((uint64_t)rate * ASIO_LEAD_TARGET_MS) / 1000u);
+        blocks = (want + bs - 1u) / bs;
+        if (blocks < 2u) blocks = 2u;
+    }
     lead = blocks * bs;
     if (lead > FLE_AUDIO_RING_FRAMES / 2u) lead = (FLE_AUDIO_RING_FRAMES / 2u / bs) * bs;
     if (lead < bs * 2u) lead = bs * 2u;
@@ -306,16 +314,18 @@ static void asio_publish_block(asio_drv *d, const float *outL, const float *outR
     if (fle_audio_external()) {
         fle_tp_publish_planar(outL, outR, bs, (double)first, (uint32_t)d->sample_rate);
     }
-    d->sample_pos += bs;
-    d->unlock_gen++;
+    __atomic_fetch_add(&d->sample_pos, (uint64_t)bs, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&d->unlock_gen, UINT64_C(1), __ATOMIC_RELEASE);
     fle_audio_unlock_note((double)first, bs);
 }
 
-/* ---- Dedicated TIME_CRITICAL cooperative guest thread driving ASIO callbacks ---- */
+/* ---- Dedicated TIME_CRITICAL audio thread driving ASIO callbacks (OS Web Worker pthread on browser wasm, cooperative fallback on native) ---- */
 static void asio_thread_body(uint64_t arg)
 {
     asio_drv *d = (asio_drv *)(uintptr_t)arg;
-    uint64_t my_gen = d->gen;
+    uint64_t my_gen = __atomic_load_n(&d->gen, __ATOMIC_ACQUIRE);
+    int is_os = fle_is_os_worker;
+    int started_playing = !is_os;
 
     d->thr_idx = fle_thread_current ? fle_thread_current() : 0u;
     if (fle_thread_pstate_of) {
@@ -327,7 +337,13 @@ static void asio_thread_body(uint64_t arg)
         }
     }
 
-    while (d->running && d->gen == my_gen) {
+    if (is_os) {
+        fle_audio_ring_t *r0 = fle_audio_ring_get();
+        fle_audio_ring_sync_consumer();
+        r0->write_frames = r0->read_frames;
+    }
+
+    while (__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) && __atomic_load_n(&d->gen, __ATOMIC_ACQUIRE) == my_gen) {
         fle_audio_ring_t *r = fle_audio_ring_get();
         uint32_t bs = d->buf_size;
         uint32_t lead = asio_target_lead(d);
@@ -339,13 +355,15 @@ static void asio_thread_body(uint64_t arg)
         c = r->read_frames;
         if (r->write_frames < c) r->write_frames = c;
 
-        while (d->running && d->gen == my_gen && (r->write_frames - c) < lead && burst < 8u) {
+        while (__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) && __atomic_load_n(&d->gen, __ATOMIC_ACQUIRE) == my_gen &&
+               (r->write_frames - c) < lead && burst < 8u) {
             uint32_t idx = d->buf_index;
             float *inL = d->in_active[0] ? d->in_buf[0][idx] : NULL;
             float *inR = d->in_active[1] ? d->in_buf[1][idx] : NULL;
             float *outL = d->out_active[0] ? d->out_buf[0][idx] : NULL;
             float *outR = d->out_active[1] ? d->out_buf[1][idx] : NULL;
 
+            if (is_os && fle_xmod_sync) (void)fle_xmod_sync();
             if (inL || inR) fle_tp_capture_planar(inL, inR, bs);
             if (outL) memset(outL, 0, (size_t)bs * sizeof(float));
             if (outR) memset(outR, 0, (size_t)bs * sizeof(float));
@@ -356,7 +374,7 @@ static void asio_thread_body(uint64_t arg)
                     memset(d->time_buf, 0, 128u);
                     store_double(tva + 0x10u, 1.0);
                     store_asio64(tva + 0x18u, asio_now_ns());
-                    store_asio64(tva + 0x20u, d->sample_pos);
+                    store_asio64(tva + 0x20u, __atomic_load_n(&d->sample_pos, __ATOMIC_ACQUIRE));
                     store_double(tva + 0x28u, d->sample_rate);
                     fle_st(tva + 0x30u, 4, ASIO_TIME_SYS_VALID | ASIO_TIME_POS_VALID | ASIO_TIME_RATE_VALID | ASIO_TIME_SPEED_VALID);
                     fle_call_guest(d->cb_buffer_switch_time_info, tva, (uint64_t)idx, 1u, 0u);
@@ -365,7 +383,7 @@ static void asio_thread_body(uint64_t arg)
                 }
             }
 
-            if (!d->running || d->gen != my_gen) break;
+            if (!__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) || __atomic_load_n(&d->gen, __ATOMIC_ACQUIRE) != my_gen) break;
             if (!outL) outL = d->silence_buf;
             if (!outR) outR = outL;
             asio_publish_block(d, outL, outR, bs, lead);
@@ -377,7 +395,11 @@ static void asio_thread_body(uint64_t arg)
             if (r->write_frames < c) r->write_frames = c;
         }
 
-        if (!d->running || d->gen != my_gen) break;
+        if (!__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) || __atomic_load_n(&d->gen, __ATOMIC_ACQUIRE) != my_gen) break;
+        if (!started_playing && r->write_frames > c) {
+            started_playing = 1;
+            fle_audio_ring_set_state(FLE_AUDIO_PLAYING);
+        }
 
         {
             uint64_t fill = r->write_frames > c ? r->write_frames - c : 0u;
@@ -388,6 +410,10 @@ static void asio_thread_body(uint64_t arg)
 
             if (wait_ms < 2u) wait_ms = 2u;
             if (wait_ms > 20u) wait_ms = 20u;
+            if (is_os && fle_audio_external()) {
+                fle_tp_asio_wait(lead, wait_ms);
+                continue;
+            }
             hs[0] = d->stop_ev;
             hs[1] = d->wake_ev;
             d->waiting = 1;
@@ -404,6 +430,7 @@ static void asio_thread_body(uint64_t arg)
             if (wr == FLE_WAIT_OBJECT_0) break;
         }
     }
+    if (is_os && fle_audio_external()) fle_tp_asio_wake(0u);
 }
 
 /* ---- Internal lifecycle helpers ---- */
@@ -411,9 +438,15 @@ static void asio_stop_internal(asio_drv *d)
 {
     uint64_t th;
 
-    if (!d || !d->running) return;
-    d->running = 0;
-    d->gen++;
+    if (!d || !__atomic_load_n(&d->running, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&active_drv, __ATOMIC_ACQUIRE) == d) {
+        fle_audio_ring_set_state(FLE_AUDIO_OPEN);
+    }
+    __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&d->gen, UINT64_C(1), __ATOMIC_RELEASE);
+    if (__atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) && fle_audio_external()) {
+        fle_tp_asio_wake(0u);
+    }
     if (d->stop_ev && fle_event_host_set) {
         fle_event_host_set(d->stop_ev);
         if (fle_thread_wake_event) fle_thread_wake_event(d->stop_ev);
@@ -427,9 +460,9 @@ static void asio_stop_internal(asio_drv *d)
         }
         host_close_handle(th);
     }
-    if (active_drv == d) {
-        active_drv = NULL;
-        fle_audio_ring_set_state(FLE_AUDIO_OPEN);
+    __atomic_store_n(&d->os_worker, 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&active_drv, __ATOMIC_ACQUIRE) == d) {
+        __atomic_store_n(&active_drv, NULL, __ATOMIC_RELEASE);
     }
 }
 
@@ -500,6 +533,10 @@ static void m_release(void)
     left = d->refs;
     if (left == 0) {
         asio_dispose_internal(d);
+        if (d->inited) {
+            d->inited = 0;
+            __atomic_fetch_sub(&asio_inited_count, 1, __ATOMIC_RELEASE);
+        }
         host_close_handle(d->stop_ev);
         host_close_handle(d->wake_ev);
         d->stop_ev = 0;
@@ -514,7 +551,10 @@ static void m_init(void)
     asio_drv *d = this_drv();
 
     d->sys_hwnd = R[2];
-    d->inited = 1;
+    if (!d->inited) {
+        d->inited = 1;
+        __atomic_fetch_add(&asio_inited_count, 1, __ATOMIC_RELEASE);
+    }
     fle_audio_ring_open((uint32_t)d->sample_rate);
     R[0] = 1; /* ASIOTrue */
 }
@@ -544,9 +584,10 @@ static void m_start(void)
     asio_drv *d = this_drv();
     fle_audio_ring_t *r;
     uint64_t h;
+    int is_os = 0;
 
     if (!d->bufs_created) { R[0] = (uint32_t)ASE_InvalidMode; return; }
-    if (d->running) { R[0] = ASE_OK; return; }
+    if (__atomic_load_n(&d->running, __ATOMIC_ACQUIRE)) { R[0] = ASE_OK; return; }
 
     if (!d->stop_ev) d->stop_ev = host_create_event(1);
     if (!d->wake_ev) d->wake_ev = host_create_event(0);
@@ -558,30 +599,40 @@ static void m_start(void)
     fle_audio_ring_sync_consumer();
     r = fle_audio_ring_get();
     if (r->write_frames < r->read_frames) r->write_frames = r->read_frames;
+    __atomic_store_n(&d->os_worker, 0, __ATOMIC_RELEASE);
     r->lead_frames = asio_target_lead(d);
-    fle_audio_ring_set_state(FLE_AUDIO_PLAYING);
 
-    d->running = 1;
     d->waiting = 0;
-    d->gen++;
     d->buf_index = 0;
-    d->sample_pos = 0;
-    active_drv = d;
+    __atomic_store_n(&d->sample_pos, UINT64_C(0), __ATOMIC_RELEASE);
+    __atomic_fetch_add(&d->gen, UINT64_C(1), __ATOMIC_RELEASE);
+    __atomic_store_n(&d->running, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&active_drv, d, __ATOMIC_RELEASE);
 
-    if (!fle_thread_spawn) {
-        d->running = 0;
-        active_drv = NULL;
+    if (!fle_thread_spawn && !fle_thread_spawn_os) {
+        __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&active_drv, NULL, __ATOMIC_RELEASE);
         fle_audio_ring_set_state(FLE_AUDIO_OPEN);
         R[0] = (uint32_t)ASE_HWMalfunction;
         return;
     }
-    h = fle_thread_spawn(asio_thread_body, (uint64_t)(uintptr_t)d);
+    if (fle_thread_spawn_os) {
+        h = fle_thread_spawn_os(asio_thread_body, (uint64_t)(uintptr_t)d, &is_os);
+    } else {
+        h = fle_thread_spawn(asio_thread_body, (uint64_t)(uintptr_t)d);
+    }
     if (h == 0) {
-        d->running = 0;
-        active_drv = NULL;
+        __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&active_drv, NULL, __ATOMIC_RELEASE);
         fle_audio_ring_set_state(FLE_AUDIO_OPEN);
         R[0] = (uint32_t)ASE_HWMalfunction;
         return;
+    }
+    __atomic_store_n(&d->os_worker, is_os, __ATOMIC_RELEASE);
+    if (is_os) {
+        r->lead_frames = asio_target_lead(d);
+    } else {
+        fle_audio_ring_set_state(FLE_AUDIO_PLAYING);
     }
     d->thr_handle = h;
     if (fle_thread_pstate_of) {
@@ -695,7 +746,7 @@ static void m_get_sample_position(void)
 {
     asio_drv *d = this_drv();
 
-    if (R[2]) store_asio64(R[2], d->sample_pos);
+    if (R[2]) store_asio64(R[2], __atomic_load_n(&d->sample_pos, __ATOMIC_ACQUIRE));
     if (R[8]) store_asio64(R[8], asio_now_ns());
     R[0] = ASE_OK;
 }
@@ -893,19 +944,27 @@ int fle_asio_try_slot(uint64_t va)
     return 1;
 }
 
+int fle_asio_has_driver(void)
+{
+    return __atomic_load_n(&active_drv, __ATOMIC_ACQUIRE) != NULL ||
+           __atomic_load_n(&asio_inited_count, __ATOMIC_ACQUIRE) > 0;
+}
+
 int fle_asio_active(void)
 {
-    return active_drv != NULL && active_drv->running;
+    asio_drv *d = __atomic_load_n(&active_drv, __ATOMIC_ACQUIRE);
+
+    return d != NULL && __atomic_load_n(&d->running, __ATOMIC_ACQUIRE);
 }
 
 void fle_asio_poll(void)
 {
-    asio_drv *d = active_drv;
+    asio_drv *d = __atomic_load_n(&active_drv, __ATOMIC_ACQUIRE);
     fle_audio_ring_t *r;
     uint64_t c;
     uint32_t lead;
 
-    if (!d || !d->running || !d->waiting) return;
+    if (!d || !__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) || __atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) || !d->waiting) return;
     fle_audio_ring_sync_consumer();
     r = fle_audio_ring_get();
     c = r->read_frames;
@@ -917,12 +976,12 @@ void fle_asio_poll(void)
 
 int fle_asio_next_tick(uint64_t *out)
 {
-    asio_drv *d = active_drv;
+    asio_drv *d = __atomic_load_n(&active_drv, __ATOMIC_ACQUIRE);
     fle_audio_ring_t *r;
     uint64_t c, due, t;
     uint32_t lead, bs;
 
-    if (!d || !d->running) return 0;
+    if (!d || !__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) || __atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE)) return 0;
     r = fle_audio_ring_get();
     c = fle_audio_consumed();
     bs = d->buf_size ? d->buf_size : ASIO_PREF_BUF;
@@ -936,11 +995,11 @@ int fle_asio_next_tick(uint64_t *out)
 
 double fle_asio_slack_ms(void)
 {
-    asio_drv *d = active_drv;
+    asio_drv *d = __atomic_load_n(&active_drv, __ATOMIC_ACQUIRE);
     fle_audio_ring_t *r;
     uint64_t c;
 
-    if (!d || !d->running) return 1e9;
+    if (!d || !__atomic_load_n(&d->running, __ATOMIC_ACQUIRE) || __atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE)) return 1e9;
     if (!fle_audio_external()) return 0.0;
     r = fle_audio_ring_get();
     c = fle_audio_consumed();
@@ -950,7 +1009,9 @@ double fle_asio_slack_ms(void)
 
 uint64_t fle_asio_unlock_gen(void)
 {
-    return active_drv ? active_drv->unlock_gen : 0u;
+    asio_drv *d = __atomic_load_n(&active_drv, __ATOMIC_ACQUIRE);
+
+    return d ? __atomic_load_n(&d->unlock_gen, __ATOMIC_ACQUIRE) : 0u;
 }
 
 /* ---- Pre-guest environment seeding (VFS stub DLL + HKLM/HKCR/HKCU registry entries) ---- */

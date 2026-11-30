@@ -9,20 +9,21 @@
 #include "fle_runtime.h"
 #include "fle_dispatch.h"
 #include "fle_env.h"
+#include "fle_futex.h"
 #include "fle_callback.h"
 
 /* Decision 0319: the TEB of the running guest thread (fle_vex.h; weak, so that a link without it still links: no guest stack is registered then and that check is skipped) */
 extern uint8_t fle_teb[] __attribute__((weak));
-extern uint8_t *fle_teb_cur __attribute__((weak));
-extern uint32_t fle_mxcsr __attribute__((weak));
+extern _Thread_local uint8_t *fle_teb_cur __attribute__((weak));
+extern _Thread_local uint32_t fle_mxcsr __attribute__((weak));
 extern unsigned fle_thread_current(void) __attribute__((weak));
 extern void fle_win_cb_unwind(unsigned new_depth) __attribute__((weak));
 
-static unsigned depth;
+static _Thread_local unsigned depth;
 
 /* Per-thread callback frame stack so SEH unwinding (fle_seh.c) can step cleanly across FLE_CB_RETURN_ADDRESS (0xCB000000)
  * back into the outer guest caller frame (e.g. DispatchMessageW / SendMessageW -> Application.HandleException). */
-#define FLE_CB_MAX_THREADS 128u
+#define FLE_CB_MAX_THREADS 256u
 #define FLE_CB_MAX_BORROWS (FLE_CB_MAX_DEPTH * 4u)
 
 typedef struct {
@@ -48,14 +49,25 @@ typedef struct {
 
 static fle_cb_thread_state cb_thread0;
 static fle_cb_thread_state *cb_threads[FLE_CB_MAX_THREADS];
+static uint32_t cb_threads_lock;
 
 static fle_cb_thread_state *cb_state(void)
 {
     unsigned tid = fle_thread_current ? fle_thread_current() : 0u;
+    fle_cb_thread_state *st;
     if (tid == 0u) return &cb_thread0;
     if (tid >= FLE_CB_MAX_THREADS) return NULL;
-    if (!cb_threads[tid]) cb_threads[tid] = (fle_cb_thread_state *)calloc(1, sizeof(fle_cb_thread_state));
-    return cb_threads[tid];
+    st = __atomic_load_n(&cb_threads[tid], __ATOMIC_ACQUIRE);
+    if (!st) {
+        fle_spin_lock(&cb_threads_lock);
+        st = cb_threads[tid];
+        if (!st) {
+            st = (fle_cb_thread_state *)calloc(1, sizeof(fle_cb_thread_state));
+            __atomic_store_n(&cb_threads[tid], st, __ATOMIC_RELEASE);
+        }
+        fle_spin_unlock(&cb_threads_lock);
+    }
+    return st;
 }
 
 void fle_callback_borrow_push(uint64_t lo, uint64_t hi, uint64_t *prev_lo, uint64_t *prev_hi)

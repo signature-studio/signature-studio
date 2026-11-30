@@ -26,6 +26,10 @@ void fle_thread_wasm_transfer(unsigned from, unsigned to, int from_done);
 size_t fle_thread_wasm_hiwater(unsigned idx);
 /* fle_thread.c: the body of the current thread on its new JSPI stack. */
 void fle_thread_wasm_entry_cur(unsigned idx);
+/* Dedicated OS Web Worker pthread spawn, teardown, and entry (M3-B). */
+int fle_thread_wasm_os_spawn(unsigned idx, uint32_t *done_futex);
+void fle_thread_wasm_os_free(unsigned idx);
+void fle_thread_os_entry_cur(unsigned idx);
 
 #endif
 #endif

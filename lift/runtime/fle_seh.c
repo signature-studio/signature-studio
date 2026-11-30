@@ -280,7 +280,7 @@ static size_t trail_put(char *b, size_t cap, size_t used, const trail_ent *e, in
 /* The StackBase of the running guest thread (NT_TIB.StackBase at TEB + 8, fle_callback.c reads the same TEB; 0 when no TEB is linked). A return address 0 read far below the base
  * is in the middle of the stack (a bad unwind); one at the top of the stack is the root of the thread. */
 extern uint8_t fle_teb[] __attribute__((weak));
-extern uint8_t *fle_teb_cur __attribute__((weak));
+extern _Thread_local uint8_t *fle_teb_cur __attribute__((weak));
 static uint64_t guest_stack_base(void)
 {
     const uint8_t *cur = NULL, *teb;
@@ -607,7 +607,7 @@ void fle_seh_enter(fle_seh_reg *r, uint64_t func)
     fle_seh_top = r;
 }
 
-static struct {
+static _Thread_local struct {
     int valid;
     uctx c;
     uint64_t rax;
@@ -817,6 +817,11 @@ void fle_seh_unwind_ex(void)
             reg->land_ip = target_ip;
             landed_record(d->code, d->flags, target_ip);
             fle_seh_top = reg;
+            {
+                uint32_t dropped = 0;
+                for (fle_landing *lx = fle_landing_top; lx && lx != reg->landing; lx = lx->prev) dropped++;
+                if (dropped) __atomic_fetch_sub(&fle_landing_active, dropped, __ATOMIC_RELEASE);
+            }
             fle_landing_top = reg->landing;
             if (fle_callback_unwind_to) fle_callback_unwind_to(reg->cbdepth);
             else fle_callback_depth_set(reg->cbdepth);

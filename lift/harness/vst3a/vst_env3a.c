@@ -384,8 +384,8 @@ extern uint64_t tls_cb[8];
 extern int ntls_cb;
 extern uint64_t vst3a_tls_idx, vst3a_tls_start, vst3a_tls_len;
 extern uint64_t fle_tls_values[];
-extern uint64_t *fle_tls_cur;
-extern uint8_t *fle_teb_cur;
+extern _Thread_local uint64_t *fle_tls_cur;
+extern _Thread_local uint8_t *fle_teb_cur;
 extern uint8_t fle_teb[];
 void __real_fle_imp_CreateThread(void);
 uint64_t gcall(uint64_t va, const uint64_t a[6], const double d[4]);
@@ -428,7 +428,7 @@ void vst3a_thread_entry(void)
 
 /* ---- DIAGNOSTIC ONLY (decision 0165): VST3A_DIAG_GUEST_RC0=1 clears the rounding-control bits of the guest MXCSR after every ldmxcsr, i.e. the plugin's round-toward-zero (RC = 3) becomes
  * round-to-nearest for the lifted floating point. The output is NOT the plugin's (results round differently); it only tells what the exact handling of RC != 0 costs. ---- */
-extern uint32_t fle_mxcsr;
+extern _Thread_local uint32_t fle_mxcsr;
 void __real_fle_mxcsr_load(uint64_t a);
 void __wrap_fle_mxcsr_load(uint64_t a)
 {

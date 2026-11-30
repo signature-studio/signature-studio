@@ -12,20 +12,18 @@
 
 #include "fle_runtime.h"
 #include "fle_host.h"
+#include "fle_futex.h"
 #include "fle_imports.h"
 #include "fle_env.h"
 #include "fle_vfs.h"
 #include "fle_event.h"
 #include "fle_thread.h"
 
-static int64_t fle_event_owner_tid;
+double fle_audio_now_ms(void) __attribute__((weak));
 
 static void fle_event_check_thread(const char *api)
 {
-    int64_t tid = (int64_t)fle_host_tid();
-
-    if (fle_event_owner_tid == 0) fle_event_owner_tid = tid;
-    if (tid != fle_event_owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 static void fail(uint32_t err, uint64_t ret)
@@ -42,6 +40,32 @@ typedef struct {
 
 static ev_ent *evs;
 static uint64_t evs_n, evs_cap, evs_live;
+static uint32_t fle_ev_lock;
+#define FLE_EV_STRIPES 64u
+static uint32_t fle_ev_wake[FLE_EV_STRIPES];
+static uint32_t fle_ev_waiters[FLE_EV_STRIPES];
+static uint32_t fle_ev_multi_wake;
+static uint32_t fle_ev_multi_waiters;
+
+static void ev_notify_index(int64_t idx)
+{
+    uint32_t s = (uint32_t)((uint64_t)idx & (FLE_EV_STRIPES - 1u));
+
+    if (__atomic_load_n(&fle_ev_waiters[s], __ATOMIC_SEQ_CST) > 0u) {
+        __atomic_fetch_add(&fle_ev_wake[s], 1u, __ATOMIC_RELEASE);
+        if (fle_futex_notify) (void)fle_futex_notify(&fle_ev_wake[s], UINT32_MAX);
+    }
+    if (__atomic_load_n(&fle_ev_multi_waiters, __ATOMIC_SEQ_CST) > 0u) {
+        __atomic_fetch_add(&fle_ev_multi_wake, 1u, __ATOMIC_RELEASE);
+        if (fle_futex_notify) (void)fle_futex_notify(&fle_ev_multi_wake, UINT32_MAX);
+    }
+}
+
+uint32_t *fle_event_multi_futex(uint32_t **waiters_out)
+{
+    if (waiters_out) *waiters_out = &fle_ev_multi_waiters;
+    return &fle_ev_multi_wake;
+}
 
 /* Decision 0174 (a measurement, G3 harness FLE_G3_LEAKSTATS=1): o[0] evs_n (entries ever used), o[1] evs_live, o[2] evs_cap. */
 void fle_event_table_stats(uint64_t o[3]) { o[0] = evs_n; o[1] = evs_live; o[2] = evs_cap; }
@@ -68,30 +92,37 @@ static int64_t ev_index(uint64_t h)
 
 int fle_event_state(uint64_t h)
 {
-    int64_t i = ev_index(h);
+    int64_t i;
+    int r = -1;
 
-    if (i < 0 || !evs[i].live) return -1;
-    return evs[i].signaled ? 1 : 0;
+    fle_spin_lock(&fle_ev_lock);
+    i = ev_index(h);
+    if (i >= 0 && evs[i].live) r = evs[i].signaled ? 1 : 0;
+    fle_spin_unlock(&fle_ev_lock);
+    return r;
 }
 
-/* CloseHandle for the handles issued here (called by fle_imp_CloseHandle through fle_vfs_add_close_hook). Page (CloseHandle):
- * the handle is invalidated and the object is destroyed after its last handle (this runtime issues one handle per event;
- * DuplicateHandle of an event is not implemented). A handle that is already closed fails with 0 and ERROR_INVALID_HANDLE
- * (6; the page names no code - inference, as fle_vfs.c). A value that is in the region and was never issued stops. */
 static int event_close_hook(uint64_t h)
 {
     int64_t i;
 
     if (!in_event_region(h)) return 0;
     fle_event_check_thread("CloseHandle");
+    fle_spin_lock(&fle_ev_lock);
     i = ev_index(h);
-    if (i < 0) fle_stop("CloseHandle", "handle value was not issued by this runtime");
+    if (i < 0) {
+        fle_spin_unlock(&fle_ev_lock);
+        fle_stop("CloseHandle", "handle value was not issued by this runtime");
+    }
     if (!evs[i].live) {
+        fle_spin_unlock(&fle_ev_lock);
         fail(FLE_W32_ERR_INVALID_HANDLE, 0);
         return 1;
     }
     evs[i].live = 0;
     evs_live--;
+    fle_spin_unlock(&fle_ev_lock);
+    ev_notify_index(i);
     R[0] = 1;
     return 1;
 }
@@ -141,23 +172,36 @@ static void ev_trace(const char *what, uint64_t h, uint32_t v)
 /* A new object of the table (the handle is returned in R[0] by the callers); stops when the table is full. */
 static uint64_t ev_make(const char *api, uint32_t manual, uint32_t initial)
 {
+    uint64_t h;
+    uint32_t sig;
+
+    fle_spin_lock(&fle_ev_lock);
     hook_once();
     if (evs_n == evs_cap) {
         uint64_t nc = evs_cap ? evs_cap * 2 : 16;
         ev_ent *n = (ev_ent *)realloc(evs, nc * sizeof *n);
 
-        if (!n) fle_stop(api, "out of memory");
+        if (!n) {
+            fle_spin_unlock(&fle_ev_lock);
+            fle_stop(api, "out of memory");
+        }
         evs = n;
         evs_cap = nc;
     }
-    if (evs_n + 2 >= FLE_EVENT_REGION_SIZE / 4u) fle_stop(api, "event handle region exhausted");
+    if (evs_n + 2 >= FLE_EVENT_REGION_SIZE / 4u) {
+        fle_spin_unlock(&fle_ev_lock);
+        fle_stop(api, "event handle region exhausted");
+    }
     evs[evs_n].manual = manual != 0;
     evs[evs_n].signaled = initial != 0;
     evs[evs_n].live = 1;
+    sig = evs[evs_n].signaled;
     evs_n++;
     evs_live++;
-    ev_trace("create", FLE_EVENT_HANDLE_BASE + 4u * evs_n, evs[evs_n - 1].signaled);
-    return FLE_EVENT_HANDLE_BASE + 4u * evs_n;
+    h = FLE_EVENT_HANDLE_BASE + 4u * evs_n;
+    fle_spin_unlock(&fle_ev_lock);
+    ev_trace("create", h, sig);
+    return h;
 }
 
 void fle_imp_CreateEventW(void)
@@ -181,6 +225,7 @@ void fle_imp_CreateEventW(void)
 #define MUTEX_NAMES_MAX 64u
 static uint16_t *mutex_names[MUTEX_NAMES_MAX];
 static unsigned mutex_name_n;
+static uint32_t mutex_names_lock;
 
 void fle_imp_CreateMutexW(void)
 {
@@ -196,14 +241,18 @@ void fle_imp_CreateMutexW(void)
     if (name != 0) {
         nm = fle_w_read_alloc(api, name, 259u, &nl);
         if (nl == 0) fle_stop(api, "lpName is an empty string: the page does not define it");
+        fle_spin_lock(&mutex_names_lock);
         for (i = 0; i < mutex_name_n && !exists; i++)
             exists = fle_w_len(mutex_names[i]) == nl && memcmp(mutex_names[i], nm, nl * sizeof *nm) == 0;
         if (!exists) {
-            if (mutex_name_n == MUTEX_NAMES_MAX) fle_stop(api, "more named mutexes than the run keeps (MUTEX_NAMES_MAX)");
+            if (mutex_name_n == MUTEX_NAMES_MAX) {
+                fle_spin_unlock(&mutex_names_lock);
+                fle_stop(api, "more named mutexes than the run keeps (MUTEX_NAMES_MAX)");
+            }
             mutex_names[mutex_name_n++] = nm;
-        } else {
-            free(nm);
         }
+        fle_spin_unlock(&mutex_names_lock);
+        if (exists) free(nm);
     }
     R[0] = ev_make(api, 0, 1);
     if (exists) fle_set_last_error(FLE_W32_ERR_ALREADY_EXISTS);
@@ -213,90 +262,181 @@ void fle_imp_CreateMutexW(void)
  * the object becomes signaled again, and a handle that is not an object of the table fails as SetEvent's does (event_arg). */
 void fle_imp_ReleaseMutex(void)
 {
-    ev_ent *e;
+    int64_t i;
+    uint64_t h = R[1];
 
     fle_event_check_thread("ReleaseMutex");
-    e = event_arg("ReleaseMutex", R[1], 0);
-    if (!e) return;
-    e->signaled = 1;
+    fle_spin_lock(&fle_ev_lock);
+    if (!event_arg("ReleaseMutex", h, 0)) {
+        fle_spin_unlock(&fle_ev_lock);
+        return;
+    }
+    i = ev_index(h);
+    evs[i].signaled = 1;
+    fle_spin_unlock(&fle_ev_lock);
+    ev_notify_index(i);
+    if (fle_thread_wake_event) fle_thread_wake_event(h);
     R[0] = 1;
 }
 
-/* kernel32!SetEvent: BOOL f(hEvent rcx). Learn (SetEvent): the event becomes signaled; the return value is nonzero. A
- * manual-reset event stays signaled until ResetEvent; an auto-reset event stays signaled until a single waiting thread is
- * released, and "if no threads are waiting, the event object's state remains signaled"; "setting an event that is already
- * set has no effect". There is never a waiting thread here (the single thread cannot wait and signal), so both kinds just
- * become signaled. */
 void fle_imp_SetEvent(void)
 {
-    ev_ent *e;
+    int64_t i;
+    uint64_t h = R[1];
 
     fle_event_check_thread("SetEvent");
-    e = event_arg("SetEvent", R[1], 0);
-    if (!e) return;
-    ev_trace("set", R[1], 1);
-    e->signaled = 1;
+    fle_spin_lock(&fle_ev_lock);
+    if (!event_arg("SetEvent", h, 0)) {
+        fle_spin_unlock(&fle_ev_lock);
+        return;
+    }
+    i = ev_index(h);
+    evs[i].signaled = 1;
+    fle_spin_unlock(&fle_ev_lock);
+    ev_trace("set", h, 1);
+    ev_notify_index(i);
     R[0] = 1;
-    if (fle_thread_wake_event) fle_thread_wake_event(R[1]);
+    if (fle_thread_wake_event) fle_thread_wake_event(h);
     else if (fle_thread_wake_check) fle_thread_wake_check(); /* decision 0122: a thread that waits for this event becomes ready (an auto-reset event goes to the first waiter) */
 }
 
-/* kernel32!ResetEvent: BOOL f(hEvent rcx). Learn (ResetEvent): the event becomes nonsignaled for both kinds; "resetting
- * an event that is already reset has no effect"; the return value is nonzero. */
 void fle_imp_ResetEvent(void)
 {
-    ev_ent *e;
+    int64_t i;
+    uint64_t h = R[1];
 
     fle_event_check_thread("ResetEvent");
-    e = event_arg("ResetEvent", R[1], 0);
-    if (!e) return;
-    ev_trace("reset", R[1], 0);
-    e->signaled = 0;
+    fle_spin_lock(&fle_ev_lock);
+    if (!event_arg("ResetEvent", h, 0)) {
+        fle_spin_unlock(&fle_ev_lock);
+        return;
+    }
+    i = ev_index(h);
+    evs[i].signaled = 0;
+    fle_spin_unlock(&fle_ev_lock);
+    ev_trace("reset", h, 0);
     R[0] = 1;
 }
 
-/* kernel32!WaitForSingleObject: DWORD f(hHandle rcx, dwMilliseconds edx). Learn (WaitForSingleObject): a signaled event
- * returns WAIT_OBJECT_0 at once, whatever the time-out; "the function modifies the state of some types of synchronization
- * objects" (an auto-reset event becomes nonsignaled, a manual-reset event keeps its state: CreateEventW page); with
- * dwMilliseconds 0 an object that is not signaled returns WAIT_TIMEOUT at once ("it always returns immediately"); an
- * invalid handle is WAIT_FAILED with a last error (6: assumption, see event_arg). Only the low DWORD of rdx is the time-out.
- * Stops: INFINITE on an event that is not signaled would never return (no other thread can signal it; Sleep(INFINITE)
- * stops for the same reason, decision 0017); a finite, nonzero time-out on an event that is not signaled would end in
- * WAIT_TIMEOUT only after the interval has elapsed, and the page's WAIT_TIMEOUT says exactly that, but a wait does not
- * move the virtual clock (decision 0017: only Sleep and the clock reads do; decision 0050: no clock window yet), so
- * answering would report an interval that passed without any time passing. */
+uint32_t *fle_event_futex_word(uint64_t h, uint32_t **waiters_out)
+{
+    int64_t i;
+    uint32_t s;
+
+    fle_spin_lock(&fle_ev_lock);
+    i = ev_index(h);
+    fle_spin_unlock(&fle_ev_lock);
+    if (i < 0) return NULL;
+    s = (uint32_t)((uint64_t)i & (FLE_EV_STRIPES - 1u));
+    if (waiters_out) *waiters_out = &fle_ev_waiters[s];
+    return &fle_ev_wake[s];
+}
+
+int fle_event_wait_os(uint64_t h, uint32_t ms)
+{
+    int64_t idx;
+    uint32_t stripe;
+    double end_ms = -1.0;
+
+    fle_spin_lock(&fle_ev_lock);
+    idx = ev_index(h);
+    if (idx < 0 || !evs[idx].live) {
+        fle_spin_unlock(&fle_ev_lock);
+        return -1;
+    }
+    if (evs[idx].signaled) {
+        if (!evs[idx].manual) evs[idx].signaled = 0;
+        fle_spin_unlock(&fle_ev_lock);
+        return 1;
+    }
+    fle_spin_unlock(&fle_ev_lock);
+    if (ms == 0) return 0;
+
+    stripe = (uint32_t)((uint64_t)idx & (FLE_EV_STRIPES - 1u));
+    if (ms != FLE_WAIT_INFINITE && fle_audio_now_ms) {
+        double now = fle_audio_now_ms();
+        if (now >= 0.0) end_ms = now + (double)ms;
+    }
+    for (;;) {
+        uint32_t seq;
+        int64_t slice_ns = INT64_C(5000000);
+
+        __atomic_fetch_add(&fle_ev_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+        seq = __atomic_load_n(&fle_ev_wake[stripe], __ATOMIC_ACQUIRE);
+
+        fle_spin_lock(&fle_ev_lock);
+        if (idx >= (int64_t)evs_n || !evs[idx].live) {
+            fle_spin_unlock(&fle_ev_lock);
+            __atomic_fetch_sub(&fle_ev_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+            return -1;
+        }
+        if (evs[idx].signaled) {
+            if (!evs[idx].manual) evs[idx].signaled = 0;
+            fle_spin_unlock(&fle_ev_lock);
+            __atomic_fetch_sub(&fle_ev_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+            return 1;
+        }
+        fle_spin_unlock(&fle_ev_lock);
+
+        if (end_ms >= 0.0 && fle_audio_now_ms) {
+            double rem = end_ms - fle_audio_now_ms();
+            if (rem <= 0.0) {
+                __atomic_fetch_sub(&fle_ev_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+                return 0;
+            }
+            if (rem < 5.0) slice_ns = (int64_t)(rem * 1000000.0);
+            if (slice_ns < INT64_C(100000)) slice_ns = INT64_C(100000);
+        }
+        if (fle_futex_wait32) (void)fle_futex_wait32(&fle_ev_wake[stripe], seq, slice_ns);
+        __atomic_fetch_sub(&fle_ev_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+        if (end_ms < 0.0 && ms != FLE_WAIT_INFINITE) return 0;
+    }
+}
+
 void fle_imp_WaitForSingleObject(void)
 {
     static const char api[] = "WaitForSingleObject";
+    uint64_t h = R[1];
     uint32_t ms = (uint32_t)R[2];
-    ev_ent *e;
+    int64_t i;
+    int got = 0, manual = 0;
 
     fle_event_check_thread(api);
-    if (fle_thread_owns_handle && fle_thread_owns_handle(R[1])) {
-        /* decision 0122: the handle of a thread (WaitForSingleObject(thread, ...) of TThread.WaitFor) */
-        uint64_t h = R[1];
-
+    if (fle_thread_owns_handle && fle_thread_owns_handle(h)) {
         R[0] = fle_thread_wait_objects(api, 1, &h, 0, ms, 0, 0);
         return;
     }
-    e = event_arg(api, R[1], FLE_WAIT_FAILED);
-    if (!e) return;
-    ev_trace("wait", R[1], ms);
-    if (e->signaled) {
-        if (!e->manual) e->signaled = 0;
+    fle_spin_lock(&fle_ev_lock);
+    if (!event_arg(api, h, FLE_WAIT_FAILED)) {
+        fle_spin_unlock(&fle_ev_lock);
+        return;
+    }
+    i = ev_index(h);
+    if (evs[i].signaled) {
+        manual = evs[i].manual;
+        if (!evs[i].manual) evs[i].signaled = 0;
+        got = 1;
+    }
+    fle_spin_unlock(&fle_ev_lock);
+    ev_trace("wait", h, ms);
+    if (got) {
         R[0] = FLE_WAIT_OBJECT_0;
-        ev_trace("done-signaled", R[1], e->manual);
+        ev_trace("done-signaled", h, (uint32_t)manual);
         return;
     }
     if (ms == 0) {
         R[0] = FLE_WAIT_TIMEOUT;
-        ev_trace("done-timeout", R[1], 0);
+        ev_trace("done-timeout", h, 0);
+        return;
+    }
+    if (fle_is_os_worker) {
+        int r = fle_event_wait_os(h, ms);
+        if (r > 0) R[0] = FLE_WAIT_OBJECT_0;
+        else if (r == 0) R[0] = FLE_WAIT_TIMEOUT;
+        else { fail(FLE_W32_ERR_INVALID_HANDLE, FLE_WAIT_FAILED); }
         return;
     }
     if (fle_thread_wait_objects && fle_thread_count && fle_thread_count() > 1) {
-        /* decision 0122: the calling thread waits and the other threads run; the virtual clock moves to the time-out when every thread waits */
-        uint64_t h = R[1];
-
         R[0] = fle_thread_wait_objects(api, 1, &h, 0, ms, 0, 0);
         return;
     }
@@ -304,20 +444,24 @@ void fle_imp_WaitForSingleObject(void)
     fle_stop(api, "a finite, nonzero time-out on an event that is not signaled needs the virtual clock to advance (decision 0050: not implemented)");
 }
 
-/* kernel32!SignalObjectAndWait: DWORD f(HANDLE hObjectToSignal rcx, HANDLE hObjectToWaitOn rdx, DWORD dwMilliseconds r8d, BOOL bAlertable r9d).
- * Signals hObjectToSignal (event/mutex in this table) and waits on hObjectToWaitOn for dwMilliseconds (used by FL Studio's ASIO bufferSwitchTimeInfo). */
 void fle_imp_SignalObjectAndWait(void)
 {
     static const char api[] = "SignalObjectAndWait";
     uint64_t h_sig = R[1], h_wait = R[2];
     uint32_t ms = (uint32_t)R[8];
-    ev_ent *es;
+    int64_t i;
 
     fle_event_check_thread(api);
-    es = event_arg(api, h_sig, FLE_WAIT_FAILED);
-    if (!es) return;
+    fle_spin_lock(&fle_ev_lock);
+    if (!event_arg(api, h_sig, FLE_WAIT_FAILED)) {
+        fle_spin_unlock(&fle_ev_lock);
+        return;
+    }
+    i = ev_index(h_sig);
+    evs[i].signaled = 1;
+    fle_spin_unlock(&fle_ev_lock);
     ev_trace("sig-wait", h_sig, 1);
-    es->signaled = 1;
+    ev_notify_index(i);
     if (fle_thread_wake_event) fle_thread_wake_event(h_sig);
     else if (fle_thread_wake_check) fle_thread_wake_check();
     R[1] = h_wait;
@@ -325,25 +469,39 @@ void fle_imp_SignalObjectAndWait(void)
     fle_imp_WaitForSingleObject();
 }
 
-/* Decision 0122: the state of an event for the wait of a thread. -1: `h` is not a live event handle (NULL, closed, another kind); 0: not signaled; 1: signaled.
- * With consume != 0 a signaled auto-reset event becomes nonsignaled (the wait that it satisfied; Learn WaitForSingleObject: the function modifies the state). */
-/* Decision 0139: SetEvent from the host side (the audio device signals a notification event: runtime/fle_dsound.c). No register is read or written and fle_thread_wake_check is not called: it is called from the scheduler's own
- * poll of the waits (fle_thread.c poll_waiters), and a thread that waits for the event is tested at the next switch like at any other. 1 when `h` is a live event handle, else 0. */
 int fle_event_host_set(uint64_t h)
 {
-    int64_t i = ev_index(h);
+    int64_t i;
 
-    if (i < 0 || !evs[i].live) return 0;
+    fle_spin_lock(&fle_ev_lock);
+    i = ev_index(h);
+    if (i < 0 || !evs[i].live) {
+        fle_spin_unlock(&fle_ev_lock);
+        return 0;
+    }
     evs[i].signaled = 1;
+    fle_spin_unlock(&fle_ev_lock);
+    ev_notify_index(i);
     return 1;
 }
 
 int fle_event_wait_state(uint64_t h, int consume)
 {
-    int64_t i = ev_index(h);
+    int64_t i;
+    int r;
 
-    if (i < 0 || !evs[i].live) return -1;
-    if (!evs[i].signaled) return 0;
+    fle_spin_lock(&fle_ev_lock);
+    i = ev_index(h);
+    if (i < 0 || !evs[i].live) {
+        fle_spin_unlock(&fle_ev_lock);
+        return -1;
+    }
+    if (!evs[i].signaled) {
+        fle_spin_unlock(&fle_ev_lock);
+        return 0;
+    }
     if (consume && !evs[i].manual) evs[i].signaled = 0;
-    return 1;
+    r = 1;
+    fle_spin_unlock(&fle_ev_lock);
+    return r;
 }

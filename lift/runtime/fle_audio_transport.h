@@ -25,5 +25,8 @@ int fle_tp_can_wait(void);
 uint32_t fle_tp_quantum_frames(void);
 double fle_tp_rd_age_ms(void);
 void fle_audio_idle_begin(unsigned from);
+/* Dedicated OS Web Worker ASIO wake wait/signal over the output SAB header (W.ASIO_WAKE / W.ASIO_LEAD). */
+void fle_tp_asio_wait(uint32_t lead, uint32_t timeout_ms);
+void fle_tp_asio_wake(uint32_t lead);
 
 #endif

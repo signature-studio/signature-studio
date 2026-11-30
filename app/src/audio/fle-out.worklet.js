@@ -9,7 +9,7 @@
 //   fill               frames published but not yet read at the start of a quantum (WR - RD, signed); the smallest one since the last post is posted as fmin: the margin the engine had (a quantum is missed when fill < 128)
 // capture           (decision 0211: { cmd: 'capture', frames: N, timeline: true } also copies the silence of the missing frames, so that the copy is the output timeline and click intervals can be measured through under-runs) on request ({ cmd: 'capture', frames: N } on the port) the worklet copies the N frames that start at the first non-zero output sample and posts them once as { capture: Float32Array (L R interleaved), valid, firstFrame, validFrames }; valid is false when any frame of that stretch was missing (an underrun in it) and validFrames is then the number of frames before the first missing one (the frames after it are not aligned any more)
 // Telemetry is written into bytes 128..255 of the SharedArrayBuffer (zero allocations and zero port.postMessage calls on the real-time audio thread during playback).
-const W = { RD: 0, WR: 1, STATE: 2, Q_TOTAL: 8, Q_PLAYING: 9, UR_QUANTA: 10, UR_FRAMES: 11, FILL_MIN: 12, FILL_MAX: 13, UR_RUNS: 17, UR_MAXRUN: 18, UR_CURRUN: 19, NONSILENT_Q: 20, UR_STARTUP: 21, WARM: 22, UR_FIRST_AFTER_WARM: 23, UR_STEADY: 24, UR_STEADY_RUNS: 25, UR_STEADY_MAXRUN: 26, RD_OWNER: 27 };
+const W = { RD: 0, WR: 1, STATE: 2, Q_TOTAL: 8, Q_PLAYING: 9, UR_QUANTA: 10, UR_FRAMES: 11, FILL_MIN: 12, FILL_MAX: 13, UR_RUNS: 17, UR_MAXRUN: 18, UR_CURRUN: 19, NONSILENT_Q: 20, UR_STARTUP: 21, WARM: 22, UR_FIRST_AFTER_WARM: 23, UR_STEADY: 24, UR_STEADY_RUNS: 25, UR_STEADY_MAXRUN: 26, RD_OWNER: 27, ASIO_WAKE: 28, ASIO_LEAD: 29 };
 const TELEM_OFFSET = 128;
 const TELEM_F64_OFFSET = 160;
 
@@ -115,6 +115,11 @@ class FleOut extends AudioWorkletProcessor {
         if (!warm) Atomics.store(h, W.WARM, 1);
       }
       Atomics.add(h, W.RD, n);
+      const asioLead = Atomics.load(h, W.ASIO_LEAD);
+      if (asioLead > 0 && ((wr - ((pos + n) >>> 0)) | 0) < asioLead) {
+        Atomics.add(h, W.ASIO_WAKE, 1);
+        Atomics.notify(h, W.ASIO_WAKE, 1);
+      }
     } else {
       for (let k = 0; k < n; k++) { L[k] = 0; R[k] = 0; }
     }

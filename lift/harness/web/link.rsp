@@ -39,6 +39,7 @@ stack-size=8388608
 --export=malloc
 --export=free
 --export=fle_wasm_thread_entry
+--export=fle_os_thread_entry
 --export=fle_host_post_input
 --wrap=__cyg_profile_func_enter
 --wrap=fle_raster_wrote

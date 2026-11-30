@@ -7,6 +7,7 @@
 
 #include "fle_runtime.h"
 #include "fle_host.h"
+#include "fle_futex.h"
 #include "fle_imports.h"
 #include "fle_thread.h"
 #include "fle_env.h"
@@ -211,17 +212,9 @@ void fle_imp_FormatMessageW(void)
 
 uint64_t fle_tls_values[FLE_TLS_MAX_INDEXES]; /* not static: GS:[0x58] (fle_vex.h) points here */
 static uint32_t fle_last_error;
-static long fle_tls_owner_tid;
 
 static void fle_tls_check_thread(void)
 {
-    long tid = fle_host_tid();
-    if (fle_tls_owner_tid == 0) fle_tls_owner_tid = tid;
-    if (tid != fle_tls_owner_tid) {
-        fprintf(stderr, "fle: TLS or last-error call from tid %ld (owner %ld) not supported\n",
-                tid, fle_tls_owner_tid);
-        abort();
-    }
 }
 
 /* Decision 0122: the slots of the running guest thread. The first thread keeps fle_tls_values (GS:[0x58] answers it); a thread that CreateThread made has its own table, which starts
@@ -335,6 +328,7 @@ static uint64_t *fls_table(void)
 static uint64_t fle_fls_callbacks[FLE_FLS_MAX_INDEXES];
 static uint8_t fle_fls_state[FLE_FLS_MAX_INDEXES];
 static uint32_t fle_fls_next;
+static uint32_t fle_fls_lock;
 
 static void fle_fls_stop(const char *api, const char *why)
 {
@@ -348,12 +342,17 @@ void fle_imp_FlsAlloc(void)
     uint32_t idx;
 
     fle_tls_check_thread();
-    if (fle_fls_next >= FLE_FLS_MAX_INDEXES)
+    fle_spin_lock(&fle_fls_lock);
+    if (fle_fls_next >= FLE_FLS_MAX_INDEXES) {
+        fle_spin_unlock(&fle_fls_lock);
         fle_fls_stop("FlsAlloc", "more than 4096 FLS indexes (a limit of this runtime; the page names no maximum)");
-    idx = fle_fls_next++;
-    fle_fls_state[idx] = FLE_FLS_LIVE;
-    fls_table()[idx] = 0;
+    }
+    idx = fle_fls_next;
     fle_fls_callbacks[idx] = R[1];
+    __atomic_store_n(&fle_fls_state[idx], FLE_FLS_LIVE, __ATOMIC_RELEASE);
+    __atomic_store_n(&fle_fls_next, idx + 1u, __ATOMIC_RELEASE);
+    fle_spin_unlock(&fle_fls_lock);
+    fls_table()[idx] = 0;
     R[0] = idx;
 }
 
@@ -363,14 +362,20 @@ void fle_imp_FlsFree(void)
     uint32_t idx = (uint32_t)R[1];
 
     fle_tls_check_thread();
-    if (idx >= FLE_FLS_MAX_INDEXES || fle_fls_state[idx] != FLE_FLS_LIVE)
+    fle_spin_lock(&fle_fls_lock);
+    if (idx >= FLE_FLS_MAX_INDEXES || fle_fls_state[idx] != FLE_FLS_LIVE) {
+        fle_spin_unlock(&fle_fls_lock);
         fle_fls_stop("FlsFree", "an index that FlsAlloc did not hand out or that was already freed (the page names no error code)");
-    if (fls_table()[idx] != 0 && fle_fls_callbacks[idx] != 0)
+    }
+    if (fls_table()[idx] != 0 && fle_fls_callbacks[idx] != 0) {
+        fle_spin_unlock(&fle_fls_lock);
         fle_fls_stop("FlsFree", "the slot holds a value and the index has a callback; the page says the callback is called, "
                                 "and calling a guest function from here is not modelled");
-    fle_fls_state[idx] = FLE_FLS_FREED;
-    fls_table()[idx] = 0;
+    }
+    __atomic_store_n(&fle_fls_state[idx], FLE_FLS_FREED, __ATOMIC_RELEASE);
     fle_fls_callbacks[idx] = 0;
+    fle_spin_unlock(&fle_fls_lock);
+    fls_table()[idx] = 0;
     R[0] = 1;
 }
 
@@ -380,7 +385,7 @@ void fle_imp_FlsGetValue(void)
     uint32_t idx = (uint32_t)R[1];
 
     fle_tls_check_thread();
-    if (idx >= FLE_FLS_MAX_INDEXES || fle_fls_state[idx] != FLE_FLS_LIVE)
+    if (idx >= FLE_FLS_MAX_INDEXES || __atomic_load_n(&fle_fls_state[idx], __ATOMIC_ACQUIRE) != FLE_FLS_LIVE)
         fle_fls_stop("FlsGetValue", "an index that FlsAlloc did not hand out or that was freed (the page names no error code)");
     R[0] = fls_table()[idx];
 }
@@ -391,12 +396,12 @@ void fle_imp_FlsSetValue(void)
     uint32_t idx = (uint32_t)R[1];
 
     fle_tls_check_thread();
-    if (idx >= fle_fls_next) {
+    if (idx >= __atomic_load_n(&fle_fls_next, __ATOMIC_ACQUIRE)) {
         *last_error_slot() = FLE_ERROR_INVALID_PARAMETER;
         R[0] = 0;
         return;
     }
-    if (fle_fls_state[idx] != FLE_FLS_LIVE)
+    if (__atomic_load_n(&fle_fls_state[idx], __ATOMIC_ACQUIRE) != FLE_FLS_LIVE)
         fle_fls_stop("FlsSetValue", "a freed index (the page's \"not in range\" does not say whether a freed index is in range)");
     fls_table()[idx] = R[2];
     R[0] = 1;

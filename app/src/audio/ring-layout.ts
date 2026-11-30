@@ -26,6 +26,10 @@ export const W = {
   UR_STEADY_MAXRUN: 26,
   /** atomic RD owner guard: 0 = none, 1 = AudioWorklet, 2 = SoftSink */
   RD_OWNER: 27,
+  /** monotonic wake sequence notified by AudioWorklet whenever fill < ASIO_LEAD */
+  ASIO_WAKE: 28,
+  /** target ring fill (frames) for dedicated OS Web Worker ASIO wakeups (0 = disabled) */
+  ASIO_LEAD: 29,
 } as const;
 export const MAGIC_VALUE = 0x52414c46;
 export const VERSION_VALUE = 1;

@@ -24,10 +24,10 @@ typedef struct {
     uint16_t se; /* sign (bit 15) and biased exponent */
 } fle_f80;
 
-extern fle_f80 fle_x87_r[8];
+extern _Thread_local fle_f80 fle_x87_r[8];
 
 /* Set by fle_mmx.h on every MMX instruction, cleared by EMMS. */
-extern uint8_t fle_x87_mmx_active;
+extern _Thread_local uint8_t fle_x87_mmx_active;
 
 enum { FLE_X87_ADD, FLE_X87_SUB, FLE_X87_SUBR, FLE_X87_MUL, FLE_X87_DIV, FLE_X87_DIVR };
 

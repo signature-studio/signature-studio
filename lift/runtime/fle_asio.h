@@ -19,7 +19,8 @@ int fle_asio_cocreate(uint64_t rclsid, uint64_t outer, uint32_t clsctx, uint64_t
 /* Indirect call slot hook (called from fle_win.c fle_win_try_thunk). Returns 1 if va is an IASIO slot. */
 int fle_asio_try_slot(uint64_t va);
 
-/* Scheduler & DirectSound coexistence hooks (weakly referenced by fle_dsound.c). */
+/* Scheduler & DirectSound coexistence hooks (weakly referenced by fle_dsound.c and fle_thread.c). */
+int fle_asio_has_driver(void);
 int fle_asio_active(void);
 void fle_asio_poll(void);
 int fle_asio_next_tick(uint64_t *out);

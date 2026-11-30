@@ -18,14 +18,13 @@
 #include "fle_runtime.h"
 #include "fle_x87ctl.h"
 
-/* Weak definition: every translation unit that includes this header carries the same
- * symbol, and the linker keeps one. */
-uint64_t MM[8] __attribute__((weak)) = { 0 };
+/* Weak TLS definition: each OS Web Worker gets its own MMX register bank. */
+_Thread_local uint64_t MM[8] __attribute__((weak)) = { 0 };
 
 /* 1 while MMX state is live (set by every MMX instruction, cleared by EMMS). x87
  * instructions (fle_x87.c, decision 0033) stop when they run in that state, because
  * MM is not aliased to ST. */
-uint8_t fle_x87_mmx_active __attribute__((weak)) = 0;
+_Thread_local uint8_t fle_x87_mmx_active __attribute__((weak)) = 0;
 
 /* After any MMX instruction other than EMMS (SDM Vol. 3A, Table 15-2 and 15-3). */
 static inline void fle_mmx_touch(void) {

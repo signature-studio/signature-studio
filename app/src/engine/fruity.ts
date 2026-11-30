@@ -41,6 +41,8 @@ export interface FruityHost {
   /** Issue #1383: the page's keeping of the registry's HKCU tree (regstore.ts): the saved records (null: none), and the change of one record; absent = nothing is kept */
   regSaved?(): Uint8Array | null;
   regPut?(record: Uint8Array): void;
+  /** M3-B: wake the idle Worker #1 when a dedicated OS Web Worker signals an event, posts a message, or exits */
+  onOsWake?(): void;
 }
 
 export type FruityExit =
@@ -107,6 +109,7 @@ export class FruityEngine {
         host.idle(n, now, next);
       },
       onThreadFailed: (idx, _e, msg) => host.stderr(`[js] ${msg} (guest thread ${idx})`),
+      ...(host.onOsWake ? { onOsWake: () => host.onOsWake?.() } : {}),
       ...(host.progress ? { onProgress: (n: number) => host.progress?.(n) } : {}),
       ...(host.inputPoll ? { inputPoll: (ptr: number, max: number) => host.inputPoll?.(ptr, max) ?? 0 } : {}),
       ...(host.inputDone ? { inputDone: (ptr: number, n: number) => host.inputDone?.(ptr, n) } : {}),

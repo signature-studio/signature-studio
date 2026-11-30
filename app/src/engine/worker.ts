@@ -140,6 +140,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     clipProbe: (id) => post({ t: 'clipboard-probe', id }),      // #1406: the engine's question about the formats asks the page whether there is text
     inputPoll,
     inputDone,
+    onOsWake: () => { driver?.wake(); },
   };
   // the engine reads its packs from the bytes the page loaded (decision 0221: the libc file calls are answered from them)
   const dllPack = hostPackFromBytes(m.assets.dll);

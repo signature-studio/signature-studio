@@ -391,7 +391,7 @@ fn link_addrs(map_path: &str) -> Result<Addrs, String> {
         _hyb_buf: get("fle_hyb_buf", ["hex", "0", "40"])?,
         progress_count: get("fle_progress_count", ["hex", "hex", "8"])?,
         progress_limit: get("fle_progress_limit", ["hex", "hex", "dig"])?,
-        landing_top: get("fle_landing_top", ["hex", "hex", "dig"])?,
+        landing_top: get("fle_landing_active", ["hex", "hex", "dig"])?,
         dispatch_hook: get("fle_dispatch_hook", ["hex", "hex", "dig"])?,
         ctx_off: get("fle_ctx", ["hex", "hex", "300"])?,
     })

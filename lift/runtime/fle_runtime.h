@@ -17,6 +17,10 @@
 #include "fle_ai.h"
 #include "fle_flags.h"
 
+/* Per-worker OS thread identity (1 on dedicated OS Web Worker pthreads, 0 on cooperative worker 0). */
+_Thread_local int fle_is_os_worker __attribute__((weak)) = 0;
+_Thread_local unsigned fle_cur_tid __attribute__((weak)) = 0;
+
 #ifdef FLE_LOWREGS
 #include "fle_lowregs.h"
 static inline void *fle_xmm_state_ptr(void) { return fle_ctx + FLE_CTX_X; }

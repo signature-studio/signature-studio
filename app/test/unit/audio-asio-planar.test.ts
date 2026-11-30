@@ -205,4 +205,79 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       g.fleAudioSab = prev;
     }
   });
+
+  it('fle-out.worklet notifies W.ASIO_WAKE only when W.ASIO_LEAD > 0 and remaining fill drops below target lead', () => {
+    const w = makeWorkletWithInput(4096, 512, 44100);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    Atomics.store(w.h, W.STATE, STATE_PLAYING);
+    Atomics.store(w.h, W.WR, 1536);
+
+    // Disabled (ASIO_LEAD == 0): never increments ASIO_WAKE
+    Atomics.store(w.h, W.ASIO_LEAD, 0);
+    w.proc.process([[]], [[outL, outR]]);
+    expect(Atomics.load(w.h, W.RD)).toBe(128);
+    expect(Atomics.load(w.h, W.ASIO_WAKE)).toBe(0);
+
+    // Enabled with lead = 1024, WR = 1536, RD = 128 -> after consuming 128, fill = 1280 >= 1024 -> no wake yet
+    Atomics.store(w.h, W.ASIO_LEAD, 1024);
+    w.proc.process([[]], [[outL, outR]]);
+    expect(Atomics.load(w.h, W.RD)).toBe(256);
+    expect(Atomics.load(w.h, W.ASIO_WAKE)).toBe(0);
+
+    // Lead = 1536, WR = 1536, RD = 256 -> after consuming 128, fill = 1152 < 1536 -> wakes OS ASIO worker
+    Atomics.store(w.h, W.ASIO_LEAD, 1536);
+    w.proc.process([[]], [[outL, outR]]);
+    expect(Atomics.load(w.h, W.RD)).toBe(384);
+    expect(Atomics.load(w.h, W.ASIO_WAKE)).toBe(1);
+  });
+
+  it('WasmRuntime fle_js_asio_wake arms W.ASIO_LEAD & W.ASIO_WAKE, fle_wasm_os_wake_main triggers onOsWake, and fle_wasm_os_thread_spawn falls back when Worker is absent', () => {
+    const cap = 4096;
+    const sab = makeRingBuffer(cap, 44100);
+    const g = globalThis as unknown as {
+      fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      fleAudioWorkerState?: () => { publishes: number; skipped: number };
+    };
+    const prev = g.fleAudioSab;
+    g.fleAudioSab = { sab, cap, dataOffset: DATA_OFFSET };
+    let osWakes = 0;
+    try {
+      const rt = new WasmRuntime({
+        args: [],
+        env: {},
+        hostFiles: {} as never,
+        xmod: { loadAt: () => 0, syncFromShared: () => 0 } as never,
+        stdout: () => {},
+        stderr: () => {},
+        log: () => {},
+        onExit: () => {},
+        onRuntimeInitialized: () => {},
+        onIdle: () => {},
+        onThreadFailed: () => {},
+        onOsWake: () => { osWakes++; },
+        memoryOptions: { initial: 4, maximum: 4, shared: false },
+      });
+      rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
+      const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
+      expect(env.fle_js_init!()).toBe(1);
+      // In Node test env (no browser Worker / unshared memory), fle_wasm_os_thread_spawn returns 0 cleanly
+      expect(env.fle_wasm_os_thread_spawn!(1, 0x1000, 0x2000, 0x3000, 0x4000)).toBe(0);
+      env.fle_wasm_os_wake_main!();
+      expect(osWakes).toBe(1);
+
+      const h = new Int32Array(sab, 0, 32);
+      env.fle_js_asio_wake!(1536);
+      expect(Atomics.load(h, W.ASIO_LEAD)).toBe(1536);
+      expect(Atomics.load(h, W.ASIO_WAKE)).toBe(1);
+
+      // Publishes written by an OS worker directly into SAB are visible via fleAudioWorkerState
+      Atomics.add(h, W.PUBLISHES, 42);
+      Atomics.add(h, W.SKIPPED_FRAMES, 7);
+      expect(g.fleAudioWorkerState?.().publishes).toBe(42);
+      expect(g.fleAudioWorkerState?.().skipped).toBe(7);
+    } finally {
+      g.fleAudioSab = prev;
+    }
+  });
 });

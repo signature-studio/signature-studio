@@ -34,6 +34,7 @@
 int fle_win_get(uint64_t hwnd, fle_win_view *v) __attribute__((weak));
 uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
 void fle_sys_clock_advance_to(uint64_t ticks);   /* fle_sys.c */
+int fle_asio_has_driver(void) __attribute__((weak));
 int fle_asio_active(void) __attribute__((weak));
 void fle_asio_poll(void) __attribute__((weak));
 int fle_asio_next_tick(uint64_t *out) __attribute__((weak));
@@ -561,6 +562,7 @@ static void audio_sync(void)
         if (fle_asio_poll) fle_asio_poll();
         return;
     }
+    if (active_play_cnt == 0 && fle_asio_has_driver && fle_asio_has_driver()) return;
     /* Skip JS-bridge polling while nothing plays and the device is not in PLAYING state (eliminates >280k wasted boot fle_js_consumed calls while preserving #1334 refill while PLAYING). */
     if (active_play_cnt == 0 && (!fle_audio_external() || r->state != FLE_AUDIO_PLAYING)) return;
     fle_audio_ring_sync_consumer();

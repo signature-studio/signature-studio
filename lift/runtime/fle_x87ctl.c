@@ -4,7 +4,7 @@
 #include "fle_runtime.h"
 #include "fle_x87ctl.h"
 
-fle_x87_state fle_x87 = { 0x037F, 0x0000, 0xFFFF };
+_Thread_local fle_x87_state fle_x87 = { 0x037F, 0x0000, 0xFFFF };
 
 void fle_x87_store_cw(uint64_t a) {
     fle_st(a, 2, fle_x87.cw);

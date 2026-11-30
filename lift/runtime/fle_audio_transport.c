@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fle_runtime.h"
 #include "fle_audio_ring.h"
 #include "fle_audio_transport.h"
 #include "fle_sys.h"
@@ -38,10 +39,16 @@ extern void fle_js_pulse(double real, double virt, double consumed, double writt
 /* ASYNC (JSPI): wrapped in WebAssembly.Suspending by wasm-runtime.ts; returns 2 after timeout. */
 __attribute__((import_module("env"), import_name("fle_js_wait")))
 extern int fle_js_wait(double ms);
+__attribute__((import_module("env"), import_name("fle_js_asio_wait")))
+extern void fle_js_asio_wait(unsigned lead, unsigned timeout_ms);
+__attribute__((import_module("env"), import_name("fle_js_asio_wake")))
+extern void fle_js_asio_wake(unsigned lead);
 int fle_tp_can_wait(void) { return 1; }
 uint32_t fle_tp_quantum_frames(void) { return fle_audio_external() ? 128u : 1u; }
 double fle_tp_rd_age_ms(void) { return fle_audio_external() ? fle_js_rd_age_ms() : 0.0; }
-static int ext_cached = -1;
+void fle_tp_asio_wait(uint32_t lead, uint32_t timeout_ms) { if (fle_audio_external()) fle_js_asio_wait(lead, timeout_ms); }
+void fle_tp_asio_wake(uint32_t lead) { if (fle_audio_external()) fle_js_asio_wake(lead); }
+static _Thread_local int ext_cached = -1;
 int fle_audio_external(void)
 {
     if (ext_cached < 0) ext_cached = fle_js_init();
@@ -104,6 +111,7 @@ void fle_audio_unlock_note(double first_frame, uint32_t frames)
 {
     if (!fle_audio_external()) return;
     fle_js_unlock(first_frame, frames);
+    if (fle_is_os_worker) return;
     if (fle_thread_current) mixer_thr = (int)fle_thread_current();
     if (sl_start >= 0.0) {   /* the mixer ran since its slice began: this is the time it took to produce the block it just committed (and whatever else the slice did before) */
         double d = fle_tp_now() - sl_start;
@@ -134,5 +142,7 @@ void fle_audio_unlock_note(double first_frame, uint32_t frames) { (void)first_fr
 void fle_audio_switch_note(unsigned from, unsigned to) { (void)from; (void)to; }
 void fle_audio_idle_begin(unsigned from) { (void)from; }
 void fle_audio_idle_note(void) {}
+void fle_tp_asio_wait(uint32_t lead, uint32_t timeout_ms) { (void)lead; (void)timeout_ms; }
+void fle_tp_asio_wake(uint32_t lead) { (void)lead; }
 #endif
 
