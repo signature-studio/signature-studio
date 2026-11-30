@@ -692,7 +692,7 @@ function summarize(state, opts) {
 }
 
 function markdown(sum, date) {
-  const esc = (s) => String(s).replace(/\|/g, '\\|');
+  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
   const code = (s) => `\`${esc(s)}\``;
   const rows = sum.fingerprints.map((f) => `| ${code(f.fingerprint)} | ${f.count} | ${f.results.join(', ')} | ${f.dprs.join(', ')} | ${f.representativePaths.map(code).join('<br>')} |`).join('\n');
   const four = sum.fourFingerprints.map((f) => {

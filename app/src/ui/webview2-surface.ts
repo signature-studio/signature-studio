@@ -68,14 +68,20 @@ function withStrictDocCsp(markup: string): string {
 
 /** the document without its scripts and its event handlers (Issue #1419): scripts and handlers are removed from their tags, the rest of the markup is kept */
 export function withoutScripts(html: string): string {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<script\b[^>]*>/gi, '')
-    .replace(/<[a-z][^>]*>/gi, (tag) =>
-      tag
-        .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
-        .replace(/\s+(?:href|src)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, ''),
-    );
+  let out = html;
+  let prev: string;
+  do {
+    prev = out;
+    out = out
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+      .replace(/<script\b[^>]*>/gi, '')
+      .replace(/<[a-z][^>]*>/gi, (tag) =>
+        tag
+          .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/gi, '')
+          .replace(/\s+(?:href|src)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, ''),
+      );
+  } while (out !== prev);
+  return out;
 }
 
 /** the document without what the page's CSP (shared/headers.ts: style-src and font-src 'self') stops in the frame: its inline style attributes and its data: fonts (Issue #1419);
