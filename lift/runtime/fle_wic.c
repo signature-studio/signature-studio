@@ -1367,7 +1367,7 @@ static void m_lck_ptr(void)
 {
     wic_obj *lk = wic_from_guest(R[1]);
     if (!lk || !R[2] || !R[8]) { R[0] = HR_E_POINTER; return; }
-    fle_st(R[2], 4, lk->lock_stride * lk->lock_h);
+    fle_st(R[2], 4, (uint64_t)lk->lock_stride * (uint64_t)lk->lock_h);
     fle_st(R[8], 8, (uint64_t)(uintptr_t)lk->lock_ptr);
     R[0] = HR_S_OK;
 }

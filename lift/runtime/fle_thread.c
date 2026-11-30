@@ -2006,10 +2006,14 @@ static int guest_read_ok(uint64_t a, uint64_t n)
     return fle_guest_readable(a) && fle_guest_readable(a + n - 1u);
 }
 
-/* Identify Delphi 64-bit TThread subclasses TMixerThread_ASIO / TMixerThread_ASIOHM from CreateThread's
- * System.ThreadWrapper param ({ thread_proc, tthread_obj }). FL creates TMixerThread_ASIO suspended at
- * prio 0, resumes it at prio 0, and sets SetThreadPriority(15) + MMCSS Pro Audio inside Execute() after
- * start; checking the VMT here promotes it to a dedicated OS Web Worker before it starts on Worker #1. */
+/* Identify Delphi 64-bit real-time audio TThread subclasses from CreateThread's System.ThreadWrapper
+ * param ({ thread_proc, tthread_obj }):
+ *  1) TMixerThread_ASIO / TMixerThread_ASIOHM (FL creates TMixerThread_ASIO suspended at prio 0,
+ *     resumes it at prio 0, and sets SetThreadPriority(15) + MMCSS Pro Audio inside Execute());
+ *  2) QuickFontCache's TSTBThread whose TSharedThreadBank ([obj+0x50]) has Pro Audio flag bit 0 set
+ *     ([bank+0x18] & 1, set before TThread.Start()/ResumeThread; causes Execute() to register MMCSS
+ *     "Pro Audio"). Non-audio TSTBThread banks (bit 0 == 0, e.g. Theme Settings TLoadThumbJob using
+ *     non-locked VFS/WIC/GDI) stay cooperative on Worker #1. */
 static int is_asio_mixer_thread(uint64_t param)
 {
     uint64_t obj, vmt, name_va;
@@ -2022,10 +2026,21 @@ static int is_asio_mixer_thread(uint64_t param)
     if (vmt < UINT64_C(0x100D0) || !guest_read_ok(vmt - 0xC8u, 0xD0u)) return 0;
     if (fle_ld(vmt - 0xC8u, 8) != vmt) return 0;
     name_va = fle_ld(vmt - 0x88u, 8);
-    if (!guest_read_ok(name_va, 18u)) return 0;
+    if (!guest_read_ok(name_va, 11u)) return 0;
     len = (uint8_t)fle_ld(name_va, 1);
-    if (len < 17u) return 0;
-    return memcmp((const void *)(uintptr_t)(name_va + 1u), "TMixerThread_ASIO", 17u) == 0;
+    if (len >= 17u && guest_read_ok(name_va, 18u) &&
+        memcmp((const void *)(uintptr_t)(name_va + 1u), "TMixerThread_ASIO", 17u) == 0) {
+        return 1;
+    }
+    if (len == 10u && memcmp((const void *)(uintptr_t)(name_va + 1u), "TSTBThread", 10u) == 0) {
+        if (guest_read_ok(obj + 0x50u, 8u)) {
+            uint64_t bank = fle_ld(obj + 0x50u, 8);
+            if (bank != 0 && guest_read_ok(bank + 0x18u, 1u) && (fle_ld(bank + 0x18u, 1) & 1u) != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static int try_promote_os(thr *t)

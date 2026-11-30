@@ -364,6 +364,14 @@ shell32.dll SHGetFileInfoW fle_imp_SHGetFileInfoW
 windowscodecs.dll WICConvertBitmapSource fle_imp_WICConvertBitmapSource
 kernel32.dll CreateSemaphoreW fle_imp_CreateSemaphoreW
 kernel32.dll ReleaseSemaphore fle_imp_ReleaseSemaphore
-# OLE drag-and-drop (runtime/fle_ole.c): IDropTarget::DragEnter/Drop release STGMEDIUM returned by IDataObject::GetData
+# OLE drag-and-drop (runtime/fle_ole.c): IDropTarget::DragEnter/Drop, PIDL shell folder, clipboard & marshaling helpers
 ole32.dll ReleaseStgMedium fle_imp_ReleaseStgMedium
 ole32.dll CreateStreamOnHGlobal fle_imp_CreateStreamOnHGlobal
+shell32.dll SHGetDesktopFolder fle_imp_SHGetDesktopFolder
+user32.dll AttachThreadInput fle_imp_AttachThreadInput
+user32.dll CharToOemBuffW fle_imp_CharToOemBuffW
+ole32.dll OleGetClipboard fle_imp_OleGetClipboard
+ole32.dll CoMarshalInterThreadInterfaceInStream fle_imp_CoMarshalInterThreadInterfaceInStream
+ole32.dll CoGetInterfaceAndReleaseStream fle_imp_CoGetInterfaceAndReleaseStream
+ole32.dll CreateILockBytesOnHGlobal fle_imp_CreateILockBytesOnHGlobal
+ole32.dll StgCreateDocfileOnILockBytes fle_imp_StgCreateDocfileOnILockBytes

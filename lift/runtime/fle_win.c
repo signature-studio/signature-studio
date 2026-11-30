@@ -5702,16 +5702,20 @@ uint32_t fle_win_count_of_atom(uint16_t atom)
 int fle_win_layered_rect(uint64_t hwnd, int set_pos, int32_t x, int32_t y, int set_size, int32_t cx, int32_t cy)
 {
     int64_t i = live_index(hwnd);
+    int changed = 0;
 
     if (i < 0) return 0;
-    if (set_pos) {
+    if (set_pos && (tab[i].px != x || tab[i].py != y || tab[i].x != x || tab[i].y != y)) {
         tab[i].px = x;
         tab[i].py = y;
+        changed = 1;
     }
-    if (set_size) {
+    if (set_size && (tab[i].pcx != cx || tab[i].pcy != cy || tab[i].cx != cx || tab[i].cy != cy)) {
         tab[i].pcx = cx;
         tab[i].pcy = cy;
+        changed = 1;
     }
+    if (!changed) return 1;
     if (!tab[i].iconic && !tab[i].zoomed) {
         tab[i].rest_x = tab[i].px;
         tab[i].rest_y = tab[i].py;

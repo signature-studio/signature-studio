@@ -182,6 +182,33 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     const bridgeRes = handleWv2BridgeScript();
     expect(bridgeRes.status).toBe(200);
     expect(bridgeRes.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
-    expect(await bridgeRes.text()).toContain('window.chrome.webview');
+    const bridgeJs = await bridgeRes.text();
+    expect(bridgeJs).toContain('window.chrome.webview');
+    expect(bridgeJs).toContain('TURBOPACK_CHUNK_BASE_PATH');
+    expect(bridgeJs).toContain('history.replaceState');
+  });
+
+  it('rewrites Next.js __NEXT_DATA__ assetPrefix, inline <style> urls, srcset, inline style attrs, and ignores quotes inside <script>', () => {
+    const html = [
+      '<!doctype html><html><head>',
+      '<style>@font-face{src:url(https://www.image-line.com/static/Open_Sans.woff2)}</style>',
+      "<script>// don't break HTML scanner with unmatched quote</script>",
+      '</head><body>',
+      '<img src="/static/a.png" srcset="https://cdn.assets.cloud.image-line.com/1x.png 1x, /2x.png 2x">',
+      '<div style="--img: url(https://cdn.encoder.cloud.image-line.com/x.jpg)"></div>',
+      '<script id="__NEXT_DATA__" type="application/json">{"page":"/fl-studio","assetPrefix":"https://cdn.assets.cloud.image-line.com"}</script>',
+      '</body></html>',
+    ].join('');
+    const out = rewriteWv2Html(html, 'sounds.cloud.image-line.com');
+    expect(out).toContain(
+      `<script src="${WV2_BRIDGE_PATH}" data-wv2-host="sounds.cloud.image-line.com" data-wv2-asset-prefix="/_wv2/cdn.assets.cloud.image-line.com"></script>`,
+    );
+    expect(out).toContain('url(/_wv2/www.image-line.com/static/Open_Sans.woff2)');
+    expect(out).toContain('src="/_wv2/sounds.cloud.image-line.com/static/a.png"');
+    expect(out).toContain(
+      'srcset="/_wv2/cdn.assets.cloud.image-line.com/1x.png 1x, /_wv2/sounds.cloud.image-line.com/2x.png 2x"',
+    );
+    expect(out).toContain('style="--img: url(/_wv2/cdn.encoder.cloud.image-line.com/x.jpg)"');
+    expect(out).toContain('"assetPrefix":"/_wv2/cdn.assets.cloud.image-line.com"');
   });
 });

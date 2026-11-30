@@ -216,23 +216,62 @@ void fle_imp_SHGetSpecialFolderLocation(void)
     R[0] = 0;
 }
 
+#define FLE_IL_PATH_MARKER UINT64_C(0x48544150) /* "PATH" */
+
+/* Extract UTF-16 path (freshly malloc'd, NUL-terminated) from either a "PIDL" CSIDL ITEMIDLIST or a "PATH" ITEMIDLIST
+ * (including cloned/deserialized PIDLs copied into HGLOBAL buffers by Delphi drag-drop formats). Returns NULL if unrecognized. */
+static uint16_t *pidl_extract_wstr(const char *api, uint64_t pidl, size_t *out_len)
+{
+    uint16_t cb;
+    uint32_t marker;
+
+    if (out_len) *out_len = 0;
+    if (pidl < 2) return NULL;
+    cb = (uint16_t)fle_ld(pidl, 2);
+    if (cb == FLE_PIDL_CB && fle_ld(pidl + 6, 4) == FLE_PIDL_MARKER && fle_ld(pidl + 10, 2) == 0) {
+        const char *text = special_folder_text(api, (uint32_t)fle_ld(pidl + 2, 4));
+        uint16_t *w = fle_w_from_ascii(text);
+        if (out_len) *out_len = fle_w_len(w);
+        return w;
+    }
+    if (cb >= 8u && cb <= 8192u && (cb - 6u) % 2u == 0u) {
+        marker = (uint32_t)fle_ld(pidl + 2, 4);
+        if (marker == (uint32_t)FLE_IL_PATH_MARKER && fle_ld(pidl + cb, 2) == 0) {
+            size_t max_units = (size_t)(cb - 6u) / 2u;
+            size_t n = 0;
+            uint16_t *w = malloc((max_units + 1u) * sizeof *w);
+            if (!w) return NULL;
+            while (n < max_units) {
+                uint16_t ch = (uint16_t)fle_ld(pidl + 6u + 2u * n, 2);
+                w[n] = ch;
+                if (ch == 0) break;
+                n++;
+            }
+            w[n] = 0;
+            if (out_len) *out_len = n;
+            return w;
+        }
+    }
+    return NULL;
+}
+
 /* shell32!SHGetPathFromIDListW: BOOL f(PCIDLIST_ABSOLUTE pidl rcx, LPWSTR pszPath rdx). */
 void fle_imp_SHGetPathFromIDListW(void)
 {
     static const char api[] = "SHGetPathFromIDListW";
-    uint64_t pidl = R[1], path = R[2], size = 0;
-    const char *text;
+    uint64_t pidl = R[1], path = R[2];
     uint16_t *w;
-    size_t len;
+    size_t len = 0;
 
-    if (pidl == 0) fle_stop(api, "pidl is NULL: the page does not define it");
-    if (path == 0) fle_stop(api, "pszPath is NULL: the page does not define it");
-    if (pidl < 2 || !fle_pm_get(&tasks, pidl, &size) || size != FLE_PIDL_BYTES || fle_ld(pidl, 2) != FLE_PIDL_CB || fle_ld(pidl + 6, 4) != FLE_PIDL_MARKER ||
-        fle_ld(pidl + 10, 2) != 0)
-        fle_stop(api, "pidl is not an ITEMIDLIST that SHGetSpecialFolderLocation of this runtime issued (and that is still live): other item identifier lists are not modelled");
-    text = special_folder_text(api, (uint32_t)fle_ld(pidl + 2, 4));
-    w = fle_w_from_ascii(text);
-    len = fle_w_len(w);
+    if (pidl == 0 || path == 0) {
+        R[0] = 0;
+        return;
+    }
+    w = pidl_extract_wstr(api, pidl, &len);
+    if (!w) {
+        R[0] = 0;
+        return;
+    }
     fle_w_write(path, w, len + 1);
     free(w);
     R[0] = 1;
@@ -255,7 +294,6 @@ void fle_imp_SHGetPathFromIDListW(void)
  * client was found and removed; otherwise FALSE". */
 #define FLE_SHCN_MAX      64u
 #define FLE_SHCNRF_KNOWN  (0x0001u | 0x0002u | 0x1000u | 0x8000u)
-#define FLE_IL_PATH_MARKER UINT64_C(0x48544150) /* "PATH" */
 
 int fle_vfs_path_exists(const char *api, uint64_t guest_path) __attribute__((weak));
 int fle_win_get(uint64_t hwnd, fle_win_view *v) __attribute__((weak));
@@ -429,7 +467,7 @@ static void dragdrop_unknown(const char *api, uint64_t obj, unsigned slot)
 
     vt = fle_ld(obj, 8);
     fn = fle_ld(vt + 8u * slot, 8);
-    if (fn >= FLE_OLE_SLOT_BASE && fn < FLE_OLE_SLOT_BASE + 14u * FLE_OLE_SLOT_STEP) {
+    if (fn >= FLE_OLE_SLOT_BASE && fn < FLE_OLE_SLOT_BASE + 27u * FLE_OLE_SLOT_STEP) {
         uint64_t s0 = R[0], s1 = R[1], s2 = R[2], s8 = R[8], s9 = R[9];
 
         R[1] = obj;
@@ -747,12 +785,14 @@ void fle_imp_StringFromGUID2(void)
 static int reg_has_key(const char *api, uint64_t root, const char *path)
 {
     uint64_t save[6] = { R[0], R[1], R[2], R[4], R[8], R[9] };
-    uint64_t stk[8] = { 0 };
-    uint64_t hout = 0;
+    static _Thread_local uint64_t stk[8];
+    static _Thread_local uint64_t hout;
     uint16_t *w = fle_w_from_ascii(path);
     uint32_t st;
     int found = 0;
 
+    memset(stk, 0, sizeof stk);
+    hout = 0;
     stk[5] = (uint64_t)(uintptr_t)&hout;
     R[1] = root;
     R[2] = (uint64_t)(uintptr_t)w;
@@ -932,11 +972,17 @@ void fle_imp_IMalloc_unimplemented(void)
     fle_stop("IMalloc", "a method other than Release, Free and DidAlloc was called through the SHGetMalloc object: the guest's call sites use no other (decision 0098)");
 }
 
-/* ---- ole32!CreateStreamOnHGlobal and 14-slot COM IStream ---- */
+/* ---- ole32!CreateStreamOnHGlobal (IStream slots 0..13) and shell32!SHGetDesktopFolder (IShellFolder slots 14..26) ---- */
 #define FLE_ISTREAM_SLOTS       14u
+#define FLE_ISHELLFOLDER_SLOTS  13u
+#define FLE_OLE_TOTAL_SLOTS     (FLE_ISTREAM_SLOTS + FLE_ISHELLFOLDER_SLOTS)
 #define FLE_ISTREAM_MAGIC       0x4F4C4553u /* "OLES" */
+#define FLE_ISHELLFOLDER_MAGIC  0x4F4C5346u /* "OLSF" */
+#define FLE_MARSHAL_MAGIC       0x4D525348u /* "MRSH" */
+#define FLE_HR_E_NOTIMPL        0x80004001u
 #define FLE_HR_E_NOINTERFACE    0x80004002u
 #define FLE_HR_E_POINTER        0x80004003u
+#define FLE_HR_E_FAIL           0x80004005u
 #define FLE_HR_STG_E_INVFUNC    0x80030001u
 #define FLE_HR_STG_E_INVPTR     0x80030009u
 #define FLE_HR_STG_E_MEDFULL    0x80030070u
@@ -949,6 +995,9 @@ static const uint8_t FLE_IID_ISEQSTREAM[16] = {
 };
 static const uint8_t FLE_IID_ISTREAM[16] = {
     0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+};
+static const uint8_t FLE_IID_ISHELLFOLDER[16] = {
+    0xE6, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
 };
 
 typedef struct {
@@ -1110,14 +1159,364 @@ void fle_imp_CreateStreamOnHGlobal(void)
     R[0] = FLE_HR_S_OK;
 }
 
+typedef struct {
+    uint64_t vt;
+    uint32_t magic;
+    uint32_t refs;
+} fle_shell_folder;
+
+static uint64_t ishellfolder_vtable[FLE_ISHELLFOLDER_SLOTS];
+static int ishellfolder_vt_ready;
+
+static void ishellfolder_vt_init(void)
+{
+    unsigned i;
+
+    if (ishellfolder_vt_ready) return;
+    for (i = 0; i < FLE_ISHELLFOLDER_SLOTS; i++) {
+        ishellfolder_vtable[i] = FLE_OLE_SLOT_BASE + (uint64_t)(FLE_ISTREAM_SLOTS + i) * FLE_OLE_SLOT_STEP;
+    }
+    ishellfolder_vt_ready = 1;
+}
+
+static fle_shell_folder *ishellfolder_from_ptr(uint64_t p)
+{
+    fle_shell_folder *sf;
+
+    if (p == 0) return NULL;
+    sf = (fle_shell_folder *)(uintptr_t)p;
+    if (sf->magic != FLE_ISHELLFOLDER_MAGIC) return NULL;
+    return sf;
+}
+
+static uint64_t pidl_alloc_path(const char *api, uint64_t guest_wstr, size_t *out_len)
+{
+    size_t len = 0, i;
+    uint32_t cb;
+    uint64_t blk;
+
+    if (out_len) *out_len = 0;
+    if (guest_wstr == 0) return 0;
+    while (len < 4092u && (uint16_t)fle_ld(guest_wstr + 2u * len, 2) != 0) len++;
+    if (len == 0) return 0;
+    cb = (uint32_t)(2u + 4u + 2u * (len + 1u));
+    blk = task_alloc(api, (uint64_t)cb + 2u);
+    if (blk == 0) return 0;
+    fle_st(blk, 2, cb);
+    fle_st(blk + 2u, 4, FLE_IL_PATH_MARKER);
+    for (i = 0; i < len; i++) fle_st(blk + 6u + 2u * i, 2, fle_ld(guest_wstr + 2u * i, 2));
+    fle_st(blk + 6u + 2u * len, 2, 0);
+    fle_st(blk + cb, 2, 0);
+    if (out_len) *out_len = len;
+    return blk;
+}
+
+/* shell32!SHGetDesktopFolder: HRESULT f(IShellFolder **ppshf rcx). */
+void fle_imp_SHGetDesktopFolder(void)
+{
+    static const char api[] = "SHGetDesktopFolder";
+    uint64_t ppshf = R[1];
+    fle_shell_folder *sf;
+
+    check_thread(api);
+    if (ppshf == 0) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return;
+    }
+    fle_st(ppshf, 8, 0);
+    ishellfolder_vt_init();
+    sf = calloc(1, sizeof *sf);
+    if (!sf) {
+        R[0] = FLE_HR_E_OUTOFMEMORY;
+        return;
+    }
+    sf->vt = (uint64_t)(uintptr_t)ishellfolder_vtable;
+    sf->magic = FLE_ISHELLFOLDER_MAGIC;
+    sf->refs = 1;
+    fle_st(ppshf, 8, (uint64_t)(uintptr_t)sf);
+    R[0] = FLE_HR_S_OK;
+}
+
+/* user32!AttachThreadInput: BOOL f(DWORD idAttach rcx, DWORD idAttachTo rdx, BOOL fAttach r8d). */
+void fle_imp_AttachThreadInput(void)
+{
+    R[0] = 1u;
+}
+
+/* user32!CharToOemBuffW: BOOL f(LPCWSTR lpszSrc rcx, LPSTR lpszDst rdx, DWORD cchDstLength r8d). */
+void fle_imp_CharToOemBuffW(void)
+{
+    uint64_t src = R[1], dst = R[2];
+    uint32_t n = (uint32_t)R[8], i;
+
+    if (src == 0 || dst == 0) {
+        R[0] = 0;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        uint16_t ch = (uint16_t)fle_ld(src + 2u * (uint64_t)i, 2);
+        uint8_t out = ch <= 0x7Fu ? (uint8_t)ch : (uint8_t)'?';
+        fle_st(dst + (uint64_t)i, 1, out);
+    }
+    R[0] = 1u;
+}
+
+/* ole32!OleGetClipboard: HRESULT f(LPDATAOBJECT *ppDataObj rcx). */
+void fle_imp_OleGetClipboard(void)
+{
+    if (R[1] == 0) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return;
+    }
+    fle_st(R[1], 8, 0);
+    R[0] = FLE_HR_E_FAIL;
+}
+
+/* ole32!CoMarshalInterThreadInterfaceInStream: HRESULT f(REFIID riid rcx, LPUNKNOWN pUnk rdx, LPSTREAM *ppStm r8). */
+void fle_imp_CoMarshalInterThreadInterfaceInStream(void)
+{
+    static const char api[] = "CoMarshalInterThreadInterfaceInStream";
+    uint64_t punk = R[2], ppstm = R[8];
+    uint8_t payload[16];
+    uint32_t magic = FLE_MARSHAL_MAGIC;
+    fle_hglob_stream *st;
+
+    check_thread(api);
+    if (ppstm == 0) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return;
+    }
+    fle_st(ppstm, 8, 0);
+    if (punk == 0) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return;
+    }
+    memset(payload, 0, sizeof payload);
+    memcpy(payload, &magic, 4);
+    memcpy(payload + 8, &punk, 8);
+    st = istream_new(payload, sizeof payload, 0, 0, 0);
+    if (!st) {
+        R[0] = FLE_HR_E_OUTOFMEMORY;
+        return;
+    }
+    dragdrop_unknown(api, punk, 1u);
+    fle_st(ppstm, 8, (uint64_t)(uintptr_t)st);
+    R[0] = FLE_HR_S_OK;
+}
+
+/* ole32!CoGetInterfaceAndReleaseStream: HRESULT f(LPSTREAM pStm rcx, REFIID riid rdx, LPVOID *ppv r8). */
+void fle_imp_CoGetInterfaceAndReleaseStream(void)
+{
+    static const char api[] = "CoGetInterfaceAndReleaseStream";
+    uint64_t pstm = R[1], ppv = R[8];
+    fle_hglob_stream *st;
+    uint32_t magic = 0;
+    uint64_t punk = 0;
+
+    check_thread(api);
+    if (ppv == 0) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return;
+    }
+    fle_st(ppv, 8, 0);
+    if (pstm == 0) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return;
+    }
+    st = istream_from_ptr(pstm);
+    if (st && st->size >= 16u && st->buf) {
+        memcpy(&magic, st->buf, 4);
+        if (magic == FLE_MARSHAL_MAGIC) memcpy(&punk, st->buf + 8, 8);
+    }
+    dragdrop_unknown(api, pstm, 2u);
+    if (punk == 0) {
+        R[0] = FLE_HR_E_NOINTERFACE;
+        return;
+    }
+    fle_st(ppv, 8, punk);
+    R[0] = FLE_HR_S_OK;
+}
+
+/* ole32!CreateILockBytesOnHGlobal: HRESULT f(HGLOBAL hGlobal rcx, BOOL fDeleteOnRelease edx, LPLOCKBYTES *pplkbyt r8). */
+void fle_imp_CreateILockBytesOnHGlobal(void)
+{
+    if (R[8] != 0) fle_st(R[8], 8, 0);
+    R[0] = FLE_HR_E_NOTIMPL;
+}
+
+/* ole32!StgCreateDocfileOnILockBytes: HRESULT f(ILockBytes *plkbyt rcx, DWORD grfMode edx, DWORD reserved r8d, IStorage **ppstgOpen r9). */
+void fle_imp_StgCreateDocfileOnILockBytes(void)
+{
+    if (R[9] != 0) fle_st(R[9], 8, 0);
+    R[0] = FLE_HR_E_NOTIMPL;
+}
+
+static int ishellfolder_call_slot(uint64_t slot)
+{
+    fle_shell_folder *sf = ishellfolder_from_ptr(R[1]);
+
+    if (!sf) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return 1;
+    }
+    switch (slot) {
+    case 0: { /* QueryInterface(this, riid, ppv) */
+        uint64_t riid = R[2], ppv = R[8];
+        uint8_t g[16];
+        unsigned i;
+
+        if (ppv == 0) {
+            R[0] = FLE_HR_E_POINTER;
+            return 1;
+        }
+        fle_st(ppv, 8, 0);
+        if (riid == 0) {
+            R[0] = FLE_HR_E_INVALIDARG;
+            return 1;
+        }
+        for (i = 0; i < 16; i++) g[i] = (uint8_t)fle_ld(riid + i, 1);
+        if (memcmp(g, FLE_IID_IUNKNOWN, 16) == 0 || memcmp(g, FLE_IID_ISHELLFOLDER, 16) == 0) {
+            sf->refs++;
+            fle_st(ppv, 8, R[1]);
+            R[0] = FLE_HR_S_OK;
+        } else {
+            R[0] = FLE_HR_E_NOINTERFACE;
+        }
+        return 1;
+    }
+    case 1: /* AddRef */
+        sf->refs++;
+        R[0] = sf->refs;
+        return 1;
+    case 2: /* Release */
+        if (sf->refs > 0) sf->refs--;
+        if (sf->refs == 0) {
+            sf->magic = 0;
+            free(sf);
+            R[0] = 0;
+        } else {
+            R[0] = sf->refs;
+        }
+        return 1;
+    case 3: { /* ParseDisplayName(this rcx, hwnd rdx, pbc r8, pszDisplayName r9, pchEaten [5], ppidl [6], pdwAttributes [7]) */
+        uint64_t psz = R[9];
+        uint64_t pch = fle_arg(5), ppidl = fle_arg(6), pattr = fle_arg(7);
+        size_t len = 0;
+        uint64_t blk;
+
+        if (ppidl == 0) {
+            R[0] = FLE_HR_E_INVALIDARG;
+            return 1;
+        }
+        fle_st(ppidl, 8, 0);
+        if (psz == 0) {
+            R[0] = FLE_HR_E_INVALIDARG;
+            return 1;
+        }
+        blk = pidl_alloc_path("IShellFolder::ParseDisplayName", psz, &len);
+        if (blk == 0) {
+            R[0] = FLE_HR_E_INVALIDARG;
+            return 1;
+        }
+        if (pch != 0) fle_st(pch, 4, (uint32_t)len);
+        if (pattr != 0) fle_st(pattr, 4, 0u);
+        fle_st(ppidl, 8, blk);
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    }
+    case 4: /* EnumObjects(this, hwnd, grfFlags, ppenumIDList r9) */
+        if (R[9] != 0) fle_st(R[9], 8, 0);
+        R[0] = FLE_HR_E_NOTIMPL;
+        return 1;
+    case 5: /* BindToObject(this, pidl, pbc, riid, ppv [5]) */
+    case 6: { /* BindToStorage(this, pidl, pbc, riid, ppv [5]) */
+        uint64_t ppv = fle_arg(5);
+        if (ppv != 0) fle_st(ppv, 8, 0);
+        R[0] = FLE_HR_E_NOTIMPL;
+        return 1;
+    }
+    case 7: { /* CompareIDs(this, lParam rdx, pidl1 r8, pidl2 r9) */
+        uint64_t p1 = R[8], p2 = R[9];
+        uint16_t cb1 = p1 ? (uint16_t)fle_ld(p1, 2) : 0;
+        uint16_t cb2 = p2 ? (uint16_t)fle_ld(p2, 2) : 0;
+        uint16_t n = cb1 < cb2 ? cb1 : cb2, i;
+        int cmp = 0;
+
+        for (i = 0; i < n && i < 8192u; i++) {
+            uint8_t a = (uint8_t)fle_ld(p1 + i, 1);
+            uint8_t b = (uint8_t)fle_ld(p2 + i, 1);
+            if (a != b) {
+                cmp = a < b ? -1 : 1;
+                break;
+            }
+        }
+        if (cmp == 0 && cb1 != cb2) cmp = cb1 < cb2 ? -1 : 1;
+        R[0] = (uint32_t)(uint16_t)cmp;
+        return 1;
+    }
+    case 8: /* CreateViewObject(this, hwndOwner, riid, ppv r9) */
+        if (R[9] != 0) fle_st(R[9], 8, 0);
+        R[0] = FLE_HR_E_NOTIMPL;
+        return 1;
+    case 9: /* GetAttributesOf(this, cidl, apidl, rgfInOut r9) */
+        if (R[9] != 0) fle_st(R[9], 4, (uint32_t)fle_ld(R[9], 4) & 0x40000000u);
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    case 10: { /* GetUIObjectOf(this, hwndOwner, cidl, apidl, riid [5], rgfReserved [6], ppv [7]) */
+        uint64_t ppv = fle_arg(7);
+        if (ppv != 0) fle_st(ppv, 8, 0);
+        R[0] = FLE_HR_E_NOTIMPL;
+        return 1;
+    }
+    case 11: { /* GetDisplayNameOf(this, pidl rdx, uFlags r8d, pName r9) */
+        uint64_t pidl = R[2], pname = R[9];
+        size_t len = 0;
+        uint16_t *w;
+        uint64_t blk;
+
+        if (pname == 0) {
+            R[0] = FLE_HR_E_INVALIDARG;
+            return 1;
+        }
+        w = pidl_extract_wstr("IShellFolder::GetDisplayNameOf", pidl, &len);
+        if (!w) {
+            R[0] = FLE_HR_E_INVALIDARG;
+            return 1;
+        }
+        blk = task_alloc("IShellFolder::GetDisplayNameOf", (len + 1u) * 2u);
+        if (blk == 0) {
+            free(w);
+            R[0] = FLE_HR_E_OUTOFMEMORY;
+            return 1;
+        }
+        fle_w_write(blk, w, len + 1u);
+        free(w);
+        fle_st(pname, 4, 0u);        /* STRRET_WSTR */
+        fle_st(pname + 8u, 8, blk);  /* pOleStr */
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    }
+    case 12: { /* SetNameOf(this, hwnd, pidl, pszName, uFlags [5], ppidlOut [6]) */
+        uint64_t pout = fle_arg(6);
+        if (pout != 0) fle_st(pout, 8, 0);
+        R[0] = FLE_HR_E_NOTIMPL;
+        return 1;
+    }
+    default:
+        R[0] = FLE_HR_E_INVALIDARG;
+        return 1;
+    }
+}
+
 int fle_ole_try_slot(uint64_t va)
 {
     uint64_t slot;
     fle_hglob_stream *st;
 
-    if (va < FLE_OLE_SLOT_BASE || va >= FLE_OLE_SLOT_BASE + FLE_ISTREAM_SLOTS * FLE_OLE_SLOT_STEP) return 0;
+    if (va < FLE_OLE_SLOT_BASE || va >= FLE_OLE_SLOT_BASE + FLE_OLE_TOTAL_SLOTS * FLE_OLE_SLOT_STEP) return 0;
     if ((va - FLE_OLE_SLOT_BASE) % FLE_OLE_SLOT_STEP != 0) return 0;
     slot = (va - FLE_OLE_SLOT_BASE) / FLE_OLE_SLOT_STEP;
+    if (slot >= FLE_ISTREAM_SLOTS) return ishellfolder_call_slot(slot - FLE_ISTREAM_SLOTS);
     st = istream_from_ptr(R[1]);
     if (!st) {
         R[0] = FLE_HR_E_INVALIDARG;

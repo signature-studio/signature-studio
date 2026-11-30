@@ -123,27 +123,34 @@ jobs:
         with:
           path: lift/out-app/host-extra/resources/Data/Demo projects
           key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
-      - name: Restore minimal C+C++hdr wasm32 sysroot & Binaryen cache (R2)
+      - name: Restore matched bare LLVM/Binaryen & C+C++hdr sysroot cache (R2)
         id: wasm-tc
         uses: runs-on/cache@v5.0.7
         with:
-          path: |
-            ${{ runner.temp }}/wasm-tc/share/wasi-sysroot
-            ${{ runner.temp }}/wasm-tc/bin/wasm-opt
-            ${{ runner.temp }}/wasm-tc/bin/wasm-merge
-          key: wasm-tc-c-cxxhdr-v2-${{ hashFiles('ci/versions.env') }}
+          path: ${{ runner.temp }}/wasm-tc
+          key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
       - name: Bootstrap emsdk (1-time cold cache miss only)
         if: steps.wasm-tc.outputs.cache-hit != 'true'
         uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.0
-      - name: Extract minimal C+C++hdr sysroot (10 libs) & Binaryen (on miss)
+      - name: Extract matched bare LLVM/Binaryen binaries & minimal sysroot (on miss)
         if: steps.wasm-tc.outputs.cache-hit != 'true'
         run: |
           emsdk_root="${EMSDK:-$(dirname "$(dirname "$(dirname "$(command -v emcc)")")")}"
-          src="$emsdk_root/upstream/emscripten/cache/sysroot"
-          dst="$RUNNER_TEMP/wasm-tc/share/wasi-sysroot"
-          mkdir -p "$dst/include/c++" "$dst/lib/wasm32-emscripten" "$RUNNER_TEMP/wasm-tc/bin"
+          up="$emsdk_root/upstream"
+          src="$up/emscripten/cache/sysroot"
+          tc="$RUNNER_TEMP/wasm-tc"
+          dst="$tc/share/wasi-sysroot"
+          mkdir -p "$tc/bin" "$tc/lib" "$dst/include/c++" "$dst/lib/wasm32-emscripten"
+          cp -L "$up/bin/clang" "$tc/bin/clang"
+          ln -sf clang "$tc/bin/clang++"
+          cp -L "$up/bin/wasm-ld" "$tc/bin/wasm-ld"
+          cp -L "$up/bin/llvm-ar" "$tc/bin/llvm-ar"
+          cp -L "$up/bin/wasm-opt" "$tc/bin/wasm-opt"
+          cp -L "$up/bin/wasm-merge" "$tc/bin/wasm-merge"
+          cp -a "$up/lib/clang" "$tc/lib/clang"
+          find "$up/lib" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' -exec cp -a {} "$tc/lib/" \;
           find "$src/include" -maxdepth 1 -type f ! -name 'arm_neon.h' -exec cp -a {} "$dst/include/" \;
           for d in arpa bits compat emscripten net netinet sys wasi; do
             cp -a "$src/include/$d" "$dst/include/"
@@ -152,16 +159,11 @@ jobs:
           for f in crtbegin-mt.o libstubs.a libc-mt.a libc.a libdlmalloc-mt.a libdlmalloc.a libemcc-legacysjlj-mt.a libemcc-legacysjlj.a libclang_rt.builtins-mt.a libclang_rt.builtins.a; do
             cp -a "$src/lib/wasm32-emscripten/$f" "$dst/lib/wasm32-emscripten/"
           done
-          cp -a "$emsdk_root/upstream/bin/wasm-opt" "$emsdk_root/upstream/bin/wasm-merge" "$RUNNER_TEMP/wasm-tc/bin/"
-      - name: Install clang-20/lld-20/llvm-20 & link fixed wasm-tc toolchain
+      - name: Add matched bare wasm-tc toolchain to PATH
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-20 lld-20 llvm-20
-          mkdir -p "$RUNNER_TEMP/wasm-tc/bin"
-          for t in clang clang++ wasm-ld llvm-ar; do
-            ln -sf "/usr/lib/llvm-20/bin/$t" "$RUNNER_TEMP/wasm-tc/bin/$t"
-          done
           echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/wasm-tc/bin/clang++" --version
+          "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" --version
       - name: Cache Blend2D source archive (R2)
         uses: runs-on/cache@v5.0.7
         with:
@@ -172,8 +174,8 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/obj-cache
-          key: obj-cache-llvm20-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/fruity/**') }}
-          restore-keys: obj-cache-llvm20-
+          key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/fruity/**') }}
+          restore-keys: obj-cache-llvm23-
       - name: Cache content-addressed fe-wasmgen DLL modules (hyb/cache)
         uses: runs-on/cache@v5.0.7
         with:

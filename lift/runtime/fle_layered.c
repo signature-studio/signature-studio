@@ -99,6 +99,119 @@ static void stopf(const char *api, const char *why, uint64_t a)
 /* One pixel of a source surface as a COLORREF and, for a 32-bit BI_RGB surface, the fourth byte. */
 static inline uint32_t src_colorref(const fle_rsurf *s, uint32_t x, uint32_t y) { return fle_r_get(s, x, y); }
 
+/* SIMD128 row diff-and-copy for repeat 32-bpp ULW updates: avoids DRAM writeback on unchanged rows
+ * and narrows the dirty span reported to fle_raster_wrote / fle_desk_scene (eliminating full-screen
+ * sh_trim_bands rescans on static/localized layered overlays such as TTutorialHighlightForm). */
+typedef uint64_t fle_lay_v2u64 __attribute__((vector_size(16), aligned(1)));
+
+static int ulw_diff_copy_row32(uint32_t *d, const uint32_t *s, uint32_t w, uint32_t *rx0, uint32_t *rx1)
+{
+    uint32_t x0 = 0, x1 = w;
+
+    while (x0 + 16u <= x1) {
+        fle_lay_v2u64 a0, b0, a1, b1, a2, b2, a3, b3, diff;
+
+        memcpy(&a0, d + x0, 16u);
+        memcpy(&b0, s + x0, 16u);
+        memcpy(&a1, d + x0 + 4u, 16u);
+        memcpy(&b1, s + x0 + 4u, 16u);
+        memcpy(&a2, d + x0 + 8u, 16u);
+        memcpy(&b2, s + x0 + 8u, 16u);
+        memcpy(&a3, d + x0 + 12u, 16u);
+        memcpy(&b3, s + x0 + 12u, 16u);
+        diff = (a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3);
+        if ((diff[0] | diff[1]) != 0u) break;
+        x0 += 16u;
+    }
+    while (x0 + 4u <= x1) {
+        fle_lay_v2u64 a, b, diff;
+
+        memcpy(&a, d + x0, 16u);
+        memcpy(&b, s + x0, 16u);
+        diff = a ^ b;
+        if ((diff[0] | diff[1]) != 0u) break;
+        x0 += 4u;
+    }
+    while (x0 < x1 && d[x0] == s[x0]) x0++;
+    if (x0 == x1) return 0;
+    while (x1 >= x0 + 16u) {
+        fle_lay_v2u64 a0, b0, a1, b1, a2, b2, a3, b3, diff;
+
+        memcpy(&a0, d + x1 - 16u, 16u);
+        memcpy(&b0, s + x1 - 16u, 16u);
+        memcpy(&a1, d + x1 - 12u, 16u);
+        memcpy(&b1, s + x1 - 12u, 16u);
+        memcpy(&a2, d + x1 - 8u, 16u);
+        memcpy(&b2, s + x1 - 8u, 16u);
+        memcpy(&a3, d + x1 - 4u, 16u);
+        memcpy(&b3, s + x1 - 4u, 16u);
+        diff = (a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3);
+        if ((diff[0] | diff[1]) != 0u) break;
+        x1 -= 16u;
+    }
+    while (x1 >= x0 + 4u) {
+        fle_lay_v2u64 a, b, diff;
+
+        memcpy(&a, d + x1 - 4u, 16u);
+        memcpy(&b, s + x1 - 4u, 16u);
+        diff = a ^ b;
+        if ((diff[0] | diff[1]) != 0u) break;
+        x1 -= 4u;
+    }
+    while (x1 > x0 && d[x1 - 1u] == s[x1 - 1u]) x1--;
+    memcpy(d + x0, s + x0, (size_t)(x1 - x0) * 4u);
+    *rx0 = x0;
+    *rx1 = x1;
+    return 1;
+}
+
+#define ULW_MAX_BANDS 8u
+#define ULW_BAND_GAP  24u
+
+typedef struct {
+    fle_rrect b[ULW_MAX_BANDS];
+    unsigned n;
+    int active;
+    unsigned gap;
+    int64_t cx0, cy0, cx1, cy1;
+} ulw_bands;
+
+static void ulw_band_row(ulw_bands *ub, int64_t y, int64_t x0, int64_t x1)
+{
+    if (ub->active && ub->gap >= ULW_BAND_GAP && ub->n + 1u < ULW_MAX_BANDS) {
+        ub->b[ub->n].x0 = ub->cx0;
+        ub->b[ub->n].y0 = ub->cy0;
+        ub->b[ub->n].x1 = ub->cx1;
+        ub->b[ub->n].y1 = ub->cy1;
+        ub->n++;
+        ub->active = 0;
+    }
+    if (!ub->active) {
+        ub->cx0 = x0;
+        ub->cx1 = x1;
+        ub->cy0 = y;
+        ub->cy1 = y + 1;
+        ub->active = 1;
+    } else {
+        if (x0 < ub->cx0) ub->cx0 = x0;
+        if (x1 > ub->cx1) ub->cx1 = x1;
+        ub->cy1 = y + 1;
+    }
+    ub->gap = 0;
+}
+
+static void ulw_band_flush(ulw_bands *ub)
+{
+    if (ub->active && ub->n < ULW_MAX_BANDS) {
+        ub->b[ub->n].x0 = ub->cx0;
+        ub->b[ub->n].y0 = ub->cy0;
+        ub->b[ub->n].x1 = ub->cx1;
+        ub->b[ub->n].y1 = ub->cy1;
+        ub->n++;
+        ub->active = 0;
+    }
+}
+
 /* The common body of UpdateLayeredWindow and UpdateLayeredWindowIndirect. All pointers are guest addresses. */
 static void ulw(const char *api, int indirect, uint64_t hwnd, uint64_t hdc_dst, uint64_t ppt_dst, uint64_t psize, uint64_t hdc_src, uint64_t ppt_src, uint32_t crkey, uint64_t pblend, uint32_t flags,
                 uint64_t prc_dirty)
@@ -205,71 +318,171 @@ static void ulw(const char *api, int indirect, uint64_t hwnd, uint64_t hdc_dst, 
     }
 
     /* the call is valid: apply it (S-ulw-no-messages: the window moves and changes size without WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_MOVE or WM_SIZE: the pages say nothing about messages) */
-    if ((have_pos || have_size) && fle_win_layered_rect) fle_win_layered_rect(hwnd, have_pos, dx, dy, have_size, cx, cy);
-    if (hdc_src != 0) {
-        uint32_t x, y;
-        fle_rrect all;
+    {
+        int prev_mode = l->in.mode;
+        int pos_changed = have_pos && (dx != v.x || dy != v.y);
+        int size_changed = have_size && (cx != v.cx || cy != v.cy);
+        int meta_changed = (prev_mode != FLE_LAYER_ULW) || pos_changed || size_changed;
+        int pixels_changed = 0;
 
-        dst = fle_raster_window_surface(q.root_lid, (uint32_t)cx, (uint32_t)cy);
-        if (!dst) stopf(api, "the drawing surface of the layered window cannot be made (a size above 16384 or no memory)", (uint64_t)(uint32_t)cx);
-        if (dst->width != (uint32_t)cx || dst->height != (uint32_t)cy) stopf(api, "the drawing surface of the layered window has another size than the window", dst->width);
-        if (ux1 > ux0 && uy1 > uy0) {
-            if (per_pixel_src) {
-                size_t row_bytes = (size_t)(ux1 - ux0) * 4u;
+        if ((have_pos || have_size) && fle_win_layered_rect) fle_win_layered_rect(hwnd, have_pos, dx, dy, have_size, cx, cy);
+        if (hdc_src != 0) {
+            uint32_t x, y;
+            uint32_t new_alpha = kind == FLE_ULW_ALPHA ? sca : 255u;
+            const fle_rsurf *prev_dst = fle_raster_surface_peek(q.root_lid);
+            int first_ulw = (prev_mode != FLE_LAYER_ULW || !prev_dst || prev_dst->width != (uint32_t)cx || prev_dst->height != (uint32_t)cy ||
+                             l->in.width != (uint32_t)cx || l->in.height != (uint32_t)cy);
 
-                for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
-                    uint8_t *d = fle_r_row(dst, y) + 4u * (uint32_t)ux0;
-                    const uint8_t *s = fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0);
+            dst = fle_raster_window_surface(q.root_lid, (uint32_t)cx, (uint32_t)cy);
+            if (!dst) stopf(api, "the drawing surface of the layered window cannot be made (a size above 16384 or no memory)", (uint64_t)(uint32_t)cx);
+            if (dst->width != (uint32_t)cx || dst->height != (uint32_t)cy) stopf(api, "the drawing surface of the layered window has another size than the window", dst->width);
+            if (l->in.per_pixel != 1 || l->in.width != (uint32_t)cx || l->in.height != (uint32_t)cy || l->in.alpha != new_alpha || l->in.colorkey != 0u) {
+                meta_changed = 1;
+            }
+            if (ux1 > ux0 && uy1 > uy0) {
+                if (first_ulw) {
+                    fle_rrect all;
 
-                    memcpy(d, s, row_bytes);
-                }
-            } else if (src.bpp == 32 && fle_r_direct(&src)) {
-                uint32_t key_bgr = ((crkey & 0xFFu) << 16) | (crkey & 0xFF00u) | ((crkey >> 16) & 0xFFu);
+                    if (per_pixel_src) {
+                        size_t row_bytes = (size_t)(ux1 - ux0) * 4u;
 
-                for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
-                    uint32_t *d = (uint32_t *)(void *)(fle_r_row(dst, y) + 4u * (uint32_t)ux0);
-                    const uint32_t *s = (const uint32_t *)(const void *)(fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0));
-                    uint32_t w = (uint32_t)(ux1 - ux0);
+                        for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                            uint8_t *d = fle_r_row(dst, y) + 4u * (uint32_t)ux0;
+                            const uint8_t *s = fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0);
 
-                    if (kind == FLE_ULW_COLORKEY) {
-                        for (x = 0; x < w; x++) {
-                            uint32_t px = s[x] & 0x00FFFFFFu;
+                            memcpy(d, s, row_bytes);
+                        }
+                    } else if (src.bpp == 32 && fle_r_direct(&src)) {
+                        uint32_t key_bgr = ((crkey & 0xFFu) << 16) | (crkey & 0xFF00u) | ((crkey >> 16) & 0xFFu);
 
-                            d[x] = (px == key_bgr) ? 0u : (px | 0xFF000000u);
+                        for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                            uint32_t *d = (uint32_t *)(void *)(fle_r_row(dst, y) + 4u * (uint32_t)ux0);
+                            const uint32_t *s = (const uint32_t *)(const void *)(fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0));
+                            uint32_t w = (uint32_t)(ux1 - ux0);
+
+                            if (kind == FLE_ULW_COLORKEY) {
+                                for (x = 0; x < w; x++) {
+                                    uint32_t px = s[x] & 0x00FFFFFFu;
+
+                                    d[x] = (px == key_bgr) ? 0u : (px | 0xFF000000u);
+                                }
+                            } else {
+                                for (x = 0; x < w; x++) d[x] = (s[x] & 0x00FFFFFFu) | 0xFF000000u;
+                            }
                         }
                     } else {
-                        for (x = 0; x < w; x++) d[x] = (s[x] & 0x00FFFFFFu) | 0xFF000000u;
-                    }
-                }
-            } else {
-                for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
-                    uint8_t *d = fle_r_row(dst, y);
+                        for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                            uint8_t *d = fle_r_row(dst, y);
 
-                    for (x = (uint32_t)ux0; x < (uint32_t)ux1; x++) {
-                        uint8_t *p = d + 4u * x;
-                        uint32_t c = src_colorref(&src, (uint32_t)sx + x, (uint32_t)sy + y);
+                            for (x = (uint32_t)ux0; x < (uint32_t)ux1; x++) {
+                                uint8_t *p = d + 4u * x;
+                                uint32_t c = src_colorref(&src, (uint32_t)sx + x, (uint32_t)sy + y);
 
-                        if (kind == FLE_ULW_COLORKEY && ((c ^ crkey) & 0xFFFFFFu) == 0) {
-                            p[0] = p[1] = p[2] = p[3] = 0;     /* S-ulw-colorkey-baked: the key colour is transparent */
-                        } else {
-                            p[0] = (uint8_t)(c >> 16); p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)c; p[3] = 255;
+                                if (kind == FLE_ULW_COLORKEY && ((c ^ crkey) & 0xFFFFFFu) == 0) {
+                                    p[0] = p[1] = p[2] = p[3] = 0;     /* S-ulw-colorkey-baked: the key colour is transparent */
+                                } else {
+                                    p[0] = (uint8_t)(c >> 16); p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)c; p[3] = 255;
+                                }
+                            }
                         }
                     }
+                    all.x0 = ux0; all.y0 = uy0; all.x1 = ux1; all.y1 = uy1;
+                    fle_raster_wrote(dst, all, api);
+                    pixels_changed = 1;
+                } else {
+                    ulw_bands ub;
+                    uint32_t w = (uint32_t)(ux1 - ux0);
+                    unsigned bi;
+
+                    memset(&ub, 0, sizeof ub);
+                    if (per_pixel_src) {
+                        for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                            uint32_t *d = (uint32_t *)(void *)(fle_r_row(dst, y) + 4u * (uint32_t)ux0);
+                            const uint32_t *s = (const uint32_t *)(const void *)(fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0));
+                            uint32_t rx0 = 0, rx1 = 0;
+
+                            if (ulw_diff_copy_row32(d, s, w, &rx0, &rx1)) {
+                                ulw_band_row(&ub, (int64_t)y, (int64_t)ux0 + (int64_t)rx0, (int64_t)ux0 + (int64_t)rx1);
+                            } else if (ub.active) {
+                                ub.gap++;
+                            }
+                        }
+                    } else if (src.bpp == 32 && fle_r_direct(&src)) {
+                        uint32_t key_bgr = ((crkey & 0xFFu) << 16) | (crkey & 0xFF00u) | ((crkey >> 16) & 0xFFu);
+
+                        for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                            uint32_t *d = (uint32_t *)(void *)(fle_r_row(dst, y) + 4u * (uint32_t)ux0);
+                            const uint32_t *s = (const uint32_t *)(const void *)(fle_r_row(&src, (uint32_t)sy + y) + 4u * (uint32_t)(sx + ux0));
+                            uint32_t rx0 = w, rx1 = 0;
+
+                            if (kind == FLE_ULW_COLORKEY) {
+                                for (x = 0; x < w; x++) {
+                                    uint32_t px = s[x] & 0x00FFFFFFu;
+                                    uint32_t nv = (px == key_bgr) ? 0u : (px | 0xFF000000u);
+
+                                    if (d[x] != nv) {
+                                        d[x] = nv;
+                                        if (x < rx0) rx0 = x;
+                                        rx1 = x + 1u;
+                                    }
+                                }
+                            } else {
+                                for (x = 0; x < w; x++) {
+                                    uint32_t nv = (s[x] & 0x00FFFFFFu) | 0xFF000000u;
+
+                                    if (d[x] != nv) {
+                                        d[x] = nv;
+                                        if (x < rx0) rx0 = x;
+                                        rx1 = x + 1u;
+                                    }
+                                }
+                            }
+                            if (rx0 < rx1) ulw_band_row(&ub, (int64_t)y, (int64_t)ux0 + (int64_t)rx0, (int64_t)ux0 + (int64_t)rx1);
+                            else if (ub.active) ub.gap++;
+                        }
+                    } else {
+                        for (y = (uint32_t)uy0; y < (uint32_t)uy1; y++) {
+                            uint8_t *d = fle_r_row(dst, y);
+                            uint32_t rx0 = (uint32_t)ux1, rx1 = (uint32_t)ux0;
+
+                            for (x = (uint32_t)ux0; x < (uint32_t)ux1; x++) {
+                                uint8_t *p = d + 4u * x;
+                                uint32_t c = src_colorref(&src, (uint32_t)sx + x, (uint32_t)sy + y);
+                                uint8_t b0, b1, b2, b3;
+
+                                if (kind == FLE_ULW_COLORKEY && ((c ^ crkey) & 0xFFFFFFu) == 0) {
+                                    b0 = b1 = b2 = b3 = 0;
+                                } else {
+                                    b0 = (uint8_t)(c >> 16); b1 = (uint8_t)(c >> 8); b2 = (uint8_t)c; b3 = 255;
+                                }
+                                if (p[0] != b0 || p[1] != b1 || p[2] != b2 || p[3] != b3) {
+                                    p[0] = b0; p[1] = b1; p[2] = b2; p[3] = b3;
+                                    if (x < rx0) rx0 = x;
+                                    rx1 = x + 1u;
+                                }
+                            }
+                            if (rx0 < rx1) ulw_band_row(&ub, (int64_t)y, (int64_t)rx0, (int64_t)rx1);
+                            else if (ub.active) ub.gap++;
+                        }
+                    }
+                    ulw_band_flush(&ub);
+                    for (bi = 0; bi < ub.n; bi++) fle_raster_wrote(dst, ub.b[bi], api);
+                    if (ub.n > 0u) pixels_changed = 1;
                 }
             }
+            l->in.per_pixel = 1;
+            l->in.width = (uint32_t)cx;
+            l->in.height = (uint32_t)cy;
+            if (pixels_changed || first_ulw || meta_changed) l->in.updates++;
+            l->in.alpha = new_alpha;
+            l->in.colorkey = 0;
         }
-        all.x0 = ux0; all.y0 = uy0; all.x1 = ux1; all.y1 = uy1;
-        if (ux1 > ux0 && uy1 > uy0) fle_raster_wrote(dst, all, api);
-        l->in.per_pixel = 1;
-        l->in.width = (uint32_t)cx;
-        l->in.height = (uint32_t)cy;
-        l->in.updates++;
-        l->in.alpha = kind == FLE_ULW_ALPHA ? sca : 255u;
-        l->in.colorkey = 0;
+        l->in.mode = FLE_LAYER_ULW;
+        if (pixels_changed || meta_changed) {
+            if (fle_thread_mark_ui_overlay) fle_thread_mark_ui_overlay();
+            if (fle_desk_mark_dirty) fle_desk_mark_dirty();
+        }
     }
-    l->in.mode = FLE_LAYER_ULW;
-    if (fle_thread_mark_ui_overlay) fle_thread_mark_ui_overlay();
-    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     R[0] = 1;
 }
 
@@ -307,12 +520,19 @@ void fle_imp_SetLayeredWindowAttributes(void)
     l = lay_find(R[1], 1);
     if (!l) stopf(api, "more layered windows than the table holds", LAY_MAX);
     if (l->in.mode == FLE_LAYER_ULW) stopf(api, "the window was set up with UpdateLayeredWindow: the page does not say what SetLayeredWindowAttributes does", R[1]);
-    l->in.mode = FLE_LAYER_SLWA;
-    l->in.lwa_flags = flags;
-    l->in.alpha = (flags & FLE_LWA_ALPHA) ? alpha : 255u;
-    l->in.colorkey = (flags & FLE_LWA_COLORKEY) ? (key & 0xFFFFFFu) : 0u;
-    l->in.per_pixel = 0;
-    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
+    {
+        uint32_t new_alpha = (flags & FLE_LWA_ALPHA) ? alpha : 255u;
+        uint32_t new_key = (flags & FLE_LWA_COLORKEY) ? (key & 0xFFFFFFu) : 0u;
+        int slwa_changed = (l->in.mode != FLE_LAYER_SLWA || l->in.lwa_flags != flags || l->in.alpha != new_alpha ||
+                            l->in.colorkey != new_key || l->in.per_pixel != 0);
+
+        l->in.mode = FLE_LAYER_SLWA;
+        l->in.lwa_flags = flags;
+        l->in.alpha = new_alpha;
+        l->in.colorkey = new_key;
+        l->in.per_pixel = 0;
+        if (slwa_changed && fle_desk_mark_dirty) fle_desk_mark_dirty();
+    }
     R[0] = 1;
 }
 

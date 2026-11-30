@@ -286,9 +286,11 @@ describe('GlDeskPresenter', () => {
     const st = t.calls.find((c) => c[0] === 'texStorage2D') as Call;
     expect(st.slice(1)).toEqual([10, 1, 12, 100, 50]);
     const up = t.calls.find((c) => c[0] === 'texSubImage2D') as Call;
-    expect(up.slice(1, 10)).toEqual([10, 0, 0, 0, 100, 50, 11, 13, expect.anything()]);
-    expect(up[10]).toBe(0x8000); // the byte offset of (0, 0) in the engine's memory
-    expect(t.calls.find((c) => c[0] === 'pixelStorei' && c[1] === 20)?.[2]).toBe(112); // UNPACK_ROW_LENGTH = stride / 4
+    expect(up.slice(1, 10)).toEqual([10, 0, 0, 0, 100, 50, 11, 13, expect.any(Uint8Array)]);
+    expect((up[9] as Uint8Array).byteOffset).toBe(0x8000); // zero-copy subarray view starting at (0, 0) in engine memory
+    expect((up[9] as Uint8Array).byteLength).toBe(49 * 448 + 100 * 4);
+    expect(up[10]).toBe(0);
+    expect(t.calls.find((c) => c[0] === 'pixelStorei' && c[1] === 20)?.[2]).toBe(112); // UNPACK_ROW_LENGTH = stride / 4 when cw < stride / 4
     expect(t.calls.filter((c) => c[0] === 'drawArrays')).toHaveLength(1);
     const rect = t.calls.find((c) => c[0] === 'uniform4f' && (c[1] as { name: string }).name === 'u_rect') as Call;
     expect(rect.slice(2)).toEqual([10, 20, 100, 50]);
@@ -312,7 +314,9 @@ describe('GlDeskPresenter', () => {
     expect(t.p.present()).toBe(1);
     const up = t.calls.find((c) => c[0] === 'texSubImage2D') as Call;
     expect(up.slice(3, 7)).toEqual([7, 9, 10, 3]);
-    expect(up[10]).toBe(0x8000 + 9 * 448 + 7 * 4);
+    expect((up[9] as Uint8Array).byteOffset).toBe(0x8000 + 9 * 448 + 7 * 4);
+    expect((up[9] as Uint8Array).byteLength).toBe(2 * 448 + 10 * 4);
+    expect(up[10]).toBe(0);
     expect(names(t.calls)).not.toContain('texStorage2D');
     t.set({ flags: 0, wins: [{ lid: 3, x: 10, y: 20, w: 100, h: 50, bits: 0x8000, stride: 448 }], upds: [] });
     t.calls.length = 0;
@@ -577,7 +581,7 @@ describe('GlDeskPresenter', () => {
     expect(t.p.commit()).toBe(0);
     expect(t.calls).toEqual([]);
   });
-  it('GL state/uniform shadow cache cuts steady-state single-window present to 2 GL calls (texSubImage2D + drawArrays) and tracks stats.glCalls', () => {
+  it('GL state/uniform shadow cache cuts steady-state single-window present to 2 GL calls (texSubImage2D + drawArrays), uses UNPACK_ROW_LENGTH=0 on full-width uploads, and tracks stats.glCalls', () => {
     const t = setup();
     const full: W = { lid: 1, x: 0, y: 0, w: 1920, h: 1080, bits: 0x8000, stride: 1920 * 4, fresh: true };
     t.set({
@@ -586,11 +590,23 @@ describe('GlDeskPresenter', () => {
       wins: [full],
       upds: [{ lid: 1, x0: 0, y0: 0, x1: 1920, y1: 1080 }],
     });
+    t.calls.length = 0;
     t.p.present();
+    // Full-width upload uses UNPACK_ROW_LENGTH=0 (already default 0 -> zero pixelStorei calls)
+    expect(names(t.calls)).not.toContain('pixelStorei');
+    // First partial-width upload switches UNPACK_ROW_LENGTH to stride/4 (1920)
+    t.set({
+      gen: 2,
+      flags: 0,
+      wins: [{ ...full, fresh: false }],
+      upds: [{ lid: 1, x0: 10, y0: 20, x1: 210, y1: 120 }],
+    });
+    t.p.present();
+    // Subsequent steady-state partial-width present requires only 2 GL calls: texSubImage2D + drawArrays
     const callsBefore = t.p.stats.glCalls;
     t.calls.length = 0;
     t.set({
-      gen: 2,
+      gen: 3,
       flags: 0,
       wins: [{ ...full, fresh: false }],
       upds: [{ lid: 1, x0: 10, y0: 20, x1: 210, y1: 120 }],

@@ -76,6 +76,9 @@ extern int fle_js_wv2_poll(uint32_t *meta_out, char *buf, uint32_t cap);
 #define WV_REPLY_EXEC     2u
 #define WV_REPLY_NEWWIN   3u
 #define WV_EXEC_MAX       64u
+#define WV_INIT_MAX       64u
+#define WV_INIT_ENV       1u
+#define WV_INIT_CTRL      2u
 
 #define WV_S_OK           0x00000000u
 #define WV_E_NOINTERFACE  0x80004002u
@@ -370,9 +373,18 @@ typedef struct {
     uint64_t handler;
 } wv2_exec_pending;
 
+typedef struct {
+    uint32_t kind;
+    uint64_t handler;
+    wv2_obj *obj;
+} wv2_init_pending;
+
 static wv2_exec_pending wv_execs[WV_EXEC_MAX];
 static uint32_t wv_exec_seq;
 static uint32_t wv_script_seq;
+
+static wv2_init_pending wv_init_q[WV_INIT_MAX];
+static unsigned wv_init_head, wv_init_tail, wv_init_count;
 
 /* Live controller registry: isolates concurrent WebView2 controllers (e.g. Browser Sounds/Presets + Buy FL Studio). */
 static wv2_obj *wv_ctrls[WV_CTRL_MAX];
@@ -599,6 +611,16 @@ static void hold_handler(uint64_t handler)
     fle_call_guest(fn, handler, 0, 0, 0);
 }
 
+static void release_handler(uint64_t handler)
+{
+    uint64_t vt, fn;
+
+    if (handler == 0 || fle_call_guest == NULL) return;
+    vt = fle_ld(handler, 8);
+    fn = fle_ld(vt + 2u * 8u, 8);
+    fle_call_guest(fn, handler, 0, 0, 0);
+}
+
 /* a navigation of the view to `uri` (a UTF-16 copy) has ended at once: its four events, in WebView2's order, each to the handler the page registered (a handler
  * that is not registered is skipped, and its line is not written). Each fired event writes `webview2: fire <event> (<interface>) <arguments>` */
 static void fire_navigation(wv2_obj *v, uint64_t uri)
@@ -814,12 +836,54 @@ void fle_wv2_page_loaded_id(uint32_t id)
     if (c != NULL && c->view != NULL && c->view->nav_pending) c->view->loaded = 1;
 }
 
-/* Issue #1362 / Multi-WebView2 isolation & L-106 online bridge: fire pending navigations and drain
- * inbound WebMessageReceived, ExecuteScript completions, and NewWindowRequested events from JS. */
+static void wv_init_push(uint32_t kind, uint64_t handler, wv2_obj *obj)
+{
+    if (handler == 0) return;
+    if (wv_init_count >= WV_INIT_MAX) {
+        complete(handler, WV_S_OK, (uint64_t)(uintptr_t)obj);
+        if (kind == WV_INIT_CTRL && obj->view != NULL && !obj->closed && !obj->view->nav_pending) {
+            fire_navigation(obj->view, wstr_new("about:blank"));
+        }
+        return;
+    }
+    hold_handler(handler);
+    wv_init_q[wv_init_tail].kind = kind;
+    wv_init_q[wv_init_tail].handler = handler;
+    wv_init_q[wv_init_tail].obj = obj;
+    wv_init_tail = (wv_init_tail + 1u) % WV_INIT_MAX;
+    wv_init_count++;
+}
+
+/* Issue #1362 / Multi-WebView2 isolation & L-106 online bridge: complete deferred async WebView2 environment/controller
+ * creations (so TCustomEdgeBrowser.Navigate stores FLastURI before CreateWebViewControllerCompleted runs, matching real
+ * Windows WebView2), fire pending navigations, and drain inbound WebMessageReceived / ExecuteScript / NewWindowRequested. */
 void fle_wv2_pump(void)
 {
     static char reply_buf[65536];
     unsigned i;
+
+    for (i = 0; i < WV_INIT_MAX && wv_init_count > 0; i++) {
+        wv2_init_pending p = wv_init_q[wv_init_head];
+        wv_init_head = (wv_init_head + 1u) % WV_INIT_MAX;
+        wv_init_count--;
+        if (p.kind == WV_INIT_ENV) {
+            complete(p.handler, WV_S_OK, (uint64_t)(uintptr_t)p.obj);
+            release_handler(p.handler);
+        } else if (p.kind == WV_INIT_CTRL) {
+            fle_win_iview iv;
+            int alive = !p.obj->closed && (p.obj->hwnd == 0 || !fle_win_input_view || (fle_win_input_view(p.obj->hwnd, &iv) && iv.live));
+            if (alive) {
+                complete(p.handler, WV_S_OK, (uint64_t)(uintptr_t)p.obj);
+                if (p.obj->view != NULL && !p.obj->closed && !p.obj->view->nav_pending) {
+                    fire_navigation(p.obj->view, wstr_new("about:blank"));
+                }
+            } else if (!p.obj->closed) {
+                p.obj->closed = 1;
+                ctrl_unregister(p.obj);
+            }
+            release_handler(p.handler);
+        }
+    }
 
     for (i = 0; i < WV_CTRL_MAX; i++) {
         wv2_obj *c = wv_ctrls[i];
@@ -924,8 +988,7 @@ static void call_slot(unsigned iface, unsigned k)
         c->hwnd = a2;
         ctrl_register(c);
         wlog(s->name, in, "id=%u hwnd=%#llx handler=%#llx", (unsigned)c->id, (unsigned long long)a2, (unsigned long long)a8);
-        complete(a8, WV_S_OK, (uint64_t)(uintptr_t)c);
-        if (c->view != NULL && !c->closed) fire_navigation(c->view, wstr_new("about:blank"));
+        wv_init_push(WV_INIT_CTRL, a8, c);
         break;
     }
     case K_GET_WSTR:
@@ -1161,8 +1224,8 @@ int fle_wv2_try_slot(uint64_t va)
     return 0;
 }
 
-/* The environment is handed to the completed handler (Invoke(hr, environment)), and the call returns S_OK (Learn: the result comes in the handler). A NULL handler is
- * not defined by the page (E_INVALIDARG here, CHOICE). */
+/* The environment is handed to the completed handler asynchronously on the next fle_wv2_pump() tick
+ * (matching real Microsoft Edge WebView2), and the call returns S_OK immediately. */
 static void make_env(uint64_t handler)
 {
     wv2_obj *env;
@@ -1172,7 +1235,7 @@ static void make_env(uint64_t handler)
         return;
     }
     env = new_obj(IF_ENV);
-    complete(handler, WV_S_OK, (uint64_t)(uintptr_t)env);
+    wv_init_push(WV_INIT_ENV, handler, env);
     R[0] = WV_S_OK;
 }
 

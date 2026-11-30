@@ -848,9 +848,9 @@ void fle_imp_GetSystemInfo(void)
     uint64_t out = R[1];
     uint8_t si[FLE_SI_SIZE];
     uint16_t arch = FLE_ARCH_AMD64;
-    uint32_t page = (uint32_t)FLE_PAGE_SIZE, nproc = 2, ptype = FLE_PROC_AMD_X8664;
+    uint32_t page = (uint32_t)FLE_PAGE_SIZE, nproc = 4, ptype = FLE_PROC_AMD_X8664;
     uint32_t gran = (uint32_t)FLE_ALLOC_GRANULARITY;
-    uint64_t lo = FLE_MIN_APP_ADDR, hi = FLE_MAX_APP_ADDR, mask = 3;
+    uint64_t lo = FLE_MIN_APP_ADDR, hi = FLE_MAX_APP_ADDR, mask = 15;
 
     fle_sys_check_thread("GetSystemInfo");
     if (out == 0) STOP("GetSystemInfo(NULL) is not defined\n");

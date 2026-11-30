@@ -516,12 +516,15 @@ export class GlDeskPresenter implements DeskShow {
         ch = u.y1 - u.y0;
       if (cw <= 0 || ch <= 0) continue;
       this.bindTex(t.tex);
-      const row = w.stride >> 2;
+      const stridePx = w.stride >> 2;
+      const row = cw === stridePx ? 0 : stridePx;
       if (row !== this.unpackRow) {
         gl.pixelStorei(gl.UNPACK_ROW_LENGTH, row);
         this.unpackRow = row;
         this.stats.glCalls++;
       }
+      const off = w.bits + u.y0 * w.stride + u.x0 * 4;
+      const bytes = (ch - 1) * w.stride + cw * 4;
       gl.texSubImage2D(
         gl.TEXTURE_2D,
         0,
@@ -531,8 +534,8 @@ export class GlDeskPresenter implements DeskShow {
         ch,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
-        heap,
-        w.bits + u.y0 * w.stride + u.x0 * 4,
+        heap.subarray(off, off + bytes),
+        0,
       );
       this.stats.glCalls++;
       px += cw * ch;

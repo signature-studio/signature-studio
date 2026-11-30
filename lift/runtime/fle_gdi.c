@@ -721,7 +721,7 @@ static void get_bitmap(const char *api, const gdi_obj *o, uint32_t c, uint64_t p
             fle_st(pv + 44u, 2, 1);
             fle_st(pv + 46u, 2, d->bpp);
             fle_st(pv + 48u, 4, d->comp);
-            fle_st(pv + 52u, 4, d->stride * o->bm[1]);
+            fle_st(pv + 52u, 4, (uint64_t)d->stride * (uint64_t)o->bm[1]);
             fle_st(pv + 56u, 4, d->xppm);
             fle_st(pv + 60u, 4, d->yppm);
             fle_st(pv + 64u, 4, d->clrused);
