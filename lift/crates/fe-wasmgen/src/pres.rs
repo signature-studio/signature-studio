@@ -136,9 +136,9 @@ fn step(
     let e = fx.eff(i);
     let m = i.mnemonic();
     let write_regs = |st: &mut St, w: u16| {
-        for r in 0..16 {
+        for (r, reg) in st.regs.iter_mut().enumerate() {
             if w & (1 << r) != 0 {
-                st.regs[r] = V::Other;
+                *reg = V::Other;
             }
         }
     };
@@ -207,9 +207,9 @@ fn step(
             mark_uses(st, ev, rd & ALL_REGS);
             // an indirect callee: the callee-saved registers of the Win64 ABI are assumed preserved (this is the one assumption at an unknown call)
             let keep = p.unwrap_or((1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (0xf << 12));
-            for r in 0..16 {
+            for (r, reg) in st.regs.iter_mut().enumerate() {
                 if r != RSP && keep & (1 << r) == 0 {
-                    st.regs[r] = V::Other;
+                    *reg = V::Other;
                 }
             }
             if let Some(o) = st.rsp {
@@ -472,8 +472,8 @@ pub fn analyze_with_setjmp(
                     }
                 };
                 exits.push(st.rsp.map(|o| o + pop));
-                for r in 0..16 {
-                    if r != RSP && st.regs[r] != V::Hold(r as u8) {
+                for (r, &reg) in st.regs.iter().enumerate() {
+                    if r != RSP && reg != V::Hold(r as u8) {
                         pres &= !(1 << r);
                     }
                 }
@@ -498,8 +498,8 @@ pub fn analyze_with_setjmp(
         }
         if matches!(&b.term, Term::TailImport(_) | Term::TailIndirect) {
             let pg: u16 = (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (0xf << 12);
-            for r in 0..16 {
-                if r != RSP && !(st.regs[r] == V::Hold(r as u8) && pg & (1 << r) != 0) {
+            for (r, &reg) in st.regs.iter().enumerate() {
+                if r != RSP && !(reg == V::Hold(r as u8) && pg & (1 << r) != 0) {
                     pres &= !(1 << r);
                 }
             }
@@ -512,8 +512,8 @@ pub fn analyze_with_setjmp(
         }
         if let Term::Tail(g) = b.term {
             let pg = pres_of(g).unwrap_or(0);
-            for r in 0..16 {
-                if r != RSP && !(st.regs[r] == V::Hold(r as u8) && pg & (1 << r) != 0) {
+            for (r, &reg) in st.regs.iter().enumerate() {
+                if r != RSP && !(reg == V::Hold(r as u8) && pg & (1 << r) != 0) {
                     pres &= !(1 << r);
                 }
             }

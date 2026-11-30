@@ -436,9 +436,9 @@ fn fldcw_then_fnstcw_round_trips_every_control_word_through_the_c_helpers() {
         "the helpers are imported: {:?}",
         r.names
     );
-    for v in 0..65536u32 {
+    for (v, c) in r.out.iter().enumerate().take(65536) {
+        let v = v as u32;
         let want = (v & 0x1F3F) | 0x40;
-        let c = &r.out[v as usize];
         assert_eq!(c.mem[0], want, "control word {v:#06x}: stored");
         assert_eq!(c.cw, want, "control word {v:#06x}: state");
         assert_eq!(

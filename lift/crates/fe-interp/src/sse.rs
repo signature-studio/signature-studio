@@ -1891,18 +1891,20 @@ pub fn exec_sse<H: Host>(ctx: &mut FleCtx, mm: &mut [u64; 8], host: &mut H, insn
             host.write_int(ea, 2, 0x037f);
             host.write_int(ea.wrapping_add(24), 4, ctx.mxcsr as u64);
             host.write_int(ea.wrapping_add(28), 4, 0xffff);
-            for i in 0..16u64 {
-                host.write_int(ea.wrapping_add(160 + i * 16), 8, ctx.x[i as usize][0]);
-                host.write_int(ea.wrapping_add(168 + i * 16), 8, ctx.x[i as usize][1]);
+            for (i, xmm) in ctx.x.iter().enumerate() {
+                let off = 160 + (i as u64) * 16;
+                host.write_int(ea.wrapping_add(off), 8, xmm[0]);
+                host.write_int(ea.wrapping_add(off + 8), 8, xmm[1]);
             }
             true
         }
         M::Fxrstor | M::Fxrstor64 => {
             let ea = calc_ea(ctx, insn);
             ctx.mxcsr = (host.read_int(ea.wrapping_add(24), 4) as u32) & 0xffff;
-            for i in 0..16u64 {
-                ctx.x[i as usize][0] = host.read_int(ea.wrapping_add(160 + i * 16), 8);
-                ctx.x[i as usize][1] = host.read_int(ea.wrapping_add(168 + i * 16), 8);
+            for (i, xmm) in ctx.x.iter_mut().enumerate() {
+                let off = 160 + (i as u64) * 16;
+                xmm[0] = host.read_int(ea.wrapping_add(off), 8);
+                xmm[1] = host.read_int(ea.wrapping_add(off + 8), 8);
             }
             true
         }
