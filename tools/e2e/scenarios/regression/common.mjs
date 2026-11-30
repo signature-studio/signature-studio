@@ -143,6 +143,7 @@ export async function openMenuLabel(guest, fx, fy = 0.45) {
 
 /** the settings window (F10): opened, and its General/other page chosen by the tab bar's slots (the caption of the visible sheet) */
 export async function openSettings(guest) {
+  await guest.focusDesktop();
   await guest.key('F10', 'F10', 121);
   const r = await waitRow(guest, (w) => !w.child && w.cls === SETTINGS, 15000);
   if (!r.row) return null;

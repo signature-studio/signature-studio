@@ -4,9 +4,9 @@
 // Asserts 0 engine aborts (state === 'engine-idle', exit === null) and 0 browser console/page errors.
 import fs from 'node:fs';
 import path from 'node:path';
-import { clearProblems, closeWelcome, dismissProblems, noThanks, openProjectFile, sleep, waitProjectOpen, waitStable, WELCOME } from '../../lib/flow.mjs';
+import { clearProblems, closeWelcome, dismissProblems, MISSING_PLUGINS, noThanks, openProjectFile, sleep, waitProjectOpen, waitStable, WELCOME } from '../../lib/flow.mjs';
 import { evaluateCrashCrawl } from '../../lib/perceptual.mjs';
-import { closeRemix, openMenuLabel, openSettings, result, table, tops, under } from './common.mjs';
+import { closeRemix, engineLines, MAIN, openMenuLabel, openSettings, POPUP, result, table, tops, under } from './common.mjs';
 
 const SCENARIO = {
   name: 'welcome-ui-crash-crawl',
@@ -18,12 +18,96 @@ const SCENARIO = {
 const FUTURE_HOUSE = path.join('Data', 'Demo projects', 'Demo songs', 'Asher Postman - Future House.flp');
 // Welcome screen card positions (verified in #230: Loop Starter is at fy ~0.19; Chord Progression ~0.32; Remix a song ~0.44)
 const LOOP_STARTER_CARD = { fx: 0.24, fy: 0.19 };
+const BLOCKING_MODALS = new Set([MISSING_PLUGINS, 'TMsgForm', 'TDemucsForm', 'TInAppShopForm', POPUP]);
 const MENU_FRACTIONS = [
   { name: 'FILE', fx: 0.04 },
   { name: 'ADD', fx: 0.25 },
   { name: 'TOOLS', fx: 0.82 },
   { name: 'HELP', fx: 0.94 },
 ];
+
+async function altKey(guest, code, key, vk) {
+  await guest.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', code: 'AltLeft', key: 'Alt', windowsVirtualKeyCode: 0x12, nativeVirtualKeyCode: 0x12, modifiers: 1 });
+  await sleep(40);
+  await guest.key(code, key, vk, 1);
+  await guest.send('Input.dispatchKeyEvent', { type: 'keyUp', code: 'AltLeft', key: 'Alt', windowsVirtualKeyCode: 0x12, nativeVirtualKeyCode: 0x12, modifiers: 0 });
+  await sleep(40);
+}
+
+/** Dismisses modal dialogs (Problems loading, Confirm/Save changes, Remix, Trial, stray popups) that block project load or F10. */
+async function dismissBlockingModals(guest, { discardSave = false, notes = null } = {}) {
+  let dismissed = 0;
+  let escapedConfirm = false;
+  for (let round = 0; round < 6; round++) {
+    const s = await guest.state().catch(() => null);
+    if (s && (s.state === 'error' || s.state === 'exited')) break;
+    const t = await table(guest).catch(() => []);
+    const top = tops(t);
+    const missing = top.find((w) => w.cls === MISSING_PLUGINS || /Problems loading/i.test(w.text));
+    if (missing) {
+      dismissed++;
+      if (!(await dismissProblems(guest).catch(() => false))) {
+        await clearProblems(guest, { settleMs: 400, limitMs: 5000 }).catch(() => {});
+      }
+      continue;
+    }
+    const remix = top.find((w) => w.cls === 'TDemucsForm');
+    if (remix) {
+      dismissed++;
+      await closeRemix(guest).catch(() => {});
+      continue;
+    }
+    const msg = top.find((w) => w.cls === 'TMsgForm');
+    if (msg) {
+      dismissed++;
+      const label = `${msg.cls}[${msg.text}]`;
+      const isGone = async () => !tops(await table(guest).catch(() => [])).some((w) => w.lid === msg.lid);
+      if (discardSave && /Confirm/i.test(msg.text)) {
+        const noBtn = under(t, msg.lid).find((c) => c.vis && /^&?no$|don'?t save/i.test(c.text.trim()));
+        if (noBtn) {
+          await guest.click(noBtn.ax + noBtn.w / 2, noBtn.ay + noBtn.h / 2);
+          await sleep(500);
+        }
+        if (!(await isGone())) {
+          await guest.focusDesktop();
+          await guest.key('KeyN', 'n', 0x4e);
+          await sleep(600);
+        }
+        if (!(await isGone())) {
+          await guest.focusDesktop();
+          await altKey(guest, 'KeyN', 'n', 0x4e);
+          await sleep(600);
+        }
+        if (!(await isGone())) {
+          await guest.focusDesktop();
+          await guest.escape();
+          await sleep(500);
+          escapedConfirm = true;
+        }
+      } else {
+        await guest.focusDesktop();
+        await guest.escape();
+        await sleep(400);
+        if (!(await isGone())) {
+          await guest.key('Enter', 'Enter', 13);
+          await sleep(400);
+        }
+      }
+      if (notes) notes.push(`dismissed modal ${label}${escapedConfirm ? ' (escaped)' : ''}`);
+      continue;
+    }
+    const popupOrShop = top.find((w) => w.cls === 'TInAppShopForm' || w.cls === POPUP);
+    if (popupOrShop) {
+      dismissed++;
+      await guest.focusDesktop();
+      await guest.escape();
+      await sleep(400);
+      continue;
+    }
+    break;
+  }
+  return { dismissed, escapedConfirm };
+}
 
 async function recordStep(guest, steps, name, fn) {
   let err = null;
@@ -91,28 +175,55 @@ export default {
         steps.push({ name: 'open-default-project', state: opened.state, exitCode: null, error: 'default project did not open' });
         return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
       }
-      await dismissProblems(guest);
+      await dismissBlockingModals(guest, { notes });
       await clearProblems(guest, { settleMs: 1000, limitMs: 10000 });
-      await closeRemix(guest);
+      await dismissBlockingModals(guest, { notes });
 
       // 2. Open Future House multi-plugin demo (catches real-module import-table cap crashes on >5 xmod DLLs)
       const futureHousePath = path.join(repo, 'lift', 'out-app', 'host', 'resources', FUTURE_HOUSE);
       if (fs.existsSync(futureHousePath)) {
         const alive = await recordStep(guest, steps, 'demo-future-house', async () => {
-          const beforeTitle = (await guest.state())?.title ?? '';
+          const beforeMain = tops(await table(guest)).find((w) => w.cls === MAIN)?.text ?? (await guest.state())?.title ?? '';
+          const logStart = (await engineLines(guest).catch(() => [])).length;
           await openProjectFile(guest, cdp, futureHousePath, log);
-          await waitProjectOpen(guest, beforeTitle, 120000);
-          await dismissProblems(guest);
+          const t0 = Date.now();
+          let sawEscapedConfirm = false;
+          while (Date.now() - t0 < 120000) {
+            const st = await guest.state().catch(() => null);
+            if (st && (st.state === 'error' || st.state === 'exited')) break;
+            const mod = await dismissBlockingModals(guest, { discardSave: true, notes });
+            if (mod.escapedConfirm) sawEscapedConfirm = true;
+            const top = tops(await table(guest).catch(() => []));
+            const mainTitle = top.find((w) => w.cls === MAIN)?.text ?? st?.title ?? '';
+            const hasModal = top.some((w) => BLOCKING_MODALS.has(w.cls) || /Problems loading/i.test(w.text));
+            const lines = (await engineLines(guest).catch(() => [])).slice(logStart);
+            const logHit = lines.some((l) => l.includes('Future House'));
+            const loaded = mainTitle !== beforeMain || logHit;
+            if (st?.state === 'engine-idle' && !hasModal && Date.now() - t0 > 3000 && (loaded || (sawEscapedConfirm && Date.now() - t0 > 6000))) break;
+            await sleep(500);
+          }
           await clearProblems(guest, { settleMs: 1000, limitMs: 10000 });
-          await sleep(1500);
+          await dismissBlockingModals(guest, { discardSave: true, notes });
+          await sleep(1000);
         });
         if (!alive) return finalize(steps, consoleErrors, pageErrors, notes, guest, log);
       }
 
       // 3. Crawl all 10 Settings tabs (F10)
       const aliveSettings = await recordStep(guest, steps, 'settings-all-10-tabs', async () => {
-        const st = await openSettings(guest);
-        if (!st) throw new Error('Settings (TMIDIForm) did not open');
+        await dismissBlockingModals(guest, { notes });
+        let st = await openSettings(guest);
+        if (!st) {
+          await dismissBlockingModals(guest, { notes });
+          await guest.focusDesktop();
+          await guest.escape();
+          await sleep(400);
+          st = await openSettings(guest);
+        }
+        if (!st) {
+          const openWins = tops(await table(guest).catch(() => [])).map((w) => `${w.cls}[${w.text}]`).join(', ');
+          throw new Error(`Settings (TMIDIForm) did not open (top windows: ${openWins || 'none'})`);
+        }
         for (let s = 0; s < 10; s++) {
           const t = await table(guest);
           const cur = tops(t).find((w) => w.lid === st.lid);
@@ -121,6 +232,7 @@ export default {
           await guest.click(bar.ax + ((s + 0.5) * bar.w) / 10, bar.ay + bar.h / 2);
           await sleep(300);
         }
+        await guest.focusDesktop();
         await guest.escape();
         await sleep(300);
       });
