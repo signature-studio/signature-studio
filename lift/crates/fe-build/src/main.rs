@@ -30,22 +30,25 @@ const PLUGINS_DIR: &str = "lift/out-app/plugins/";
 const EXTERNAL_INSTALLERS: &str = include_str!("../../../../ci/external-installers.txt");
 const INSTALLER: &str = "s3://fl-web-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
 const RUST_RT_LIB: &str = "lift/target/wasm32-unknown-unknown/release/libfe_rt_rust.a";
-const RUST_RT_FORCE_SYMS: [&str; 15] = [
+const RUST_RT_FORCE_SYMS: [&str; 18] = [
     "fle_reg_restore_saved",
     "fle_kept_file_put",
     "fle_kept_file_del",
     "fle_kept_dir_make",
+    "fle_imp_RegDeleteKeyExW",
     "fle_cursor_picture",
     "fle_cursor_load_named",
     "fle_icon_group_pick",
     "fle_res_version_block",
     "fle_res_version_block_of",
+    "fle_res_version_block_from_pe",
     "fle_res_cursor_group_ok",
     "fle_res_cursor_group_ok_at",
     "fle_imp_LockResource",
     "fle_rt_path_parse",
     "fle_rt_wild_match",
     "fle_rt_is_windows_device",
+    "fle_rt_img_decode",
 ];
 const INTERP_LIB: &str = "lift/crates/fe-interp/target/wasm32-unknown-unknown/release/libfe_interp.a";
 const ENGINE_DIRS: [&str; 10] = [

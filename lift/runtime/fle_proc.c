@@ -448,3 +448,39 @@ void fle_imp_UuidCreate(void)
     for (i = 0; i < 16; i++) fle_st(p + i, 1, b[i]);
     R[0] = 0;
 }
+
+/* kernel32!CreateProcessW: BOOL f(lpApplicationName rcx, lpCommandLine rdx, ..., lpProcessInformation [10]).
+ * Child OS subprocesses (e.g. ilbridge / external plugin verifier) are unavailable inside the browser WASM runtime;
+ * zero lpProcessInformation and return FALSE with ERROR_NOT_SUPPORTED (50) so callers degrade gracefully. */
+void fle_imp_CreateProcessW(void)
+{
+    uint64_t pi = fle_arg(10);
+    unsigned i;
+
+    fle_proc_check_thread("CreateProcessW");
+    if (pi != 0) {
+        for (i = 0; i < 24; i++) fle_st(pi + i, 1, 0);
+    }
+    fle_set_last_error(50u); /* ERROR_NOT_SUPPORTED */
+    R[0] = 0;
+}
+
+/* kernel32!GetExitCodeProcess: BOOL f(HANDLE hProcess rcx, LPDWORD lpExitCode rdx). */
+void fle_imp_GetExitCodeProcess(void)
+{
+    uint64_t h = R[1], pout = R[2];
+
+    fle_proc_check_thread("GetExitCodeProcess");
+    if (pout == 0) {
+        fle_set_last_error(87u); /* ERROR_INVALID_PARAMETER */
+        R[0] = 0;
+        return;
+    }
+    if (h == FLE_PSEUDO_PROCESS_HANDLE) {
+        fle_st(pout, 4, 259u); /* STILL_ACTIVE */
+        R[0] = 1;
+        return;
+    }
+    fle_set_last_error(6u); /* ERROR_INVALID_HANDLE */
+    R[0] = 0;
+}

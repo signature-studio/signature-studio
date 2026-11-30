@@ -56,6 +56,8 @@ void fle_imp_CopyFileW(void);
 void fle_imp_MoveFileW(void);
 void fle_imp_GetFullPathNameW(void);
 void fle_imp_PathCanonicalizeW(void);
+void fle_imp_PathRelativePathToW(void);
+void fle_imp_SHGetFileInfoW(void);
 void fle_imp_GetCurrentDirectoryW(void);
 void fle_imp_SetCurrentDirectoryW(void);
 void fle_imp_GetTempPathW(void);

@@ -129,7 +129,9 @@ void fle_imp_HeapFree(void);
 /* kernel32!HeapCreate: HANDLE HeapCreate(DWORD flOptions, SIZE_T dwInitialSize, SIZE_T dwMaximumSize). kernel32!HeapSetInformation:
  * BOOL HeapSetInformation(HANDLE, HEAP_INFORMATION_CLASS, PVOID, SIZE_T) (decision 0102 W6). */
 void fle_imp_HeapCreate(void);
+void fle_imp_HeapDestroy(void);
 void fle_imp_HeapSetInformation(void);
+void fle_imp_IsBadWritePtr(void);
 /* kernel32!HeapSize: SIZE_T HeapSize(HANDLE, DWORD dwFlags, LPCVOID lpMem) (decision 0102 W11; a named stop in decision 0078).
  * kernel32!HeapReAlloc: LPVOID HeapReAlloc(HANDLE, DWORD dwFlags, LPVOID lpMem, SIZE_T dwBytes) (decision 0113 wall 1; a named stop in decision 0078). */
 void fle_imp_HeapSize(void);

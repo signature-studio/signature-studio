@@ -46,8 +46,9 @@ typedef struct {
 static fle_movable *mv;
 static uint64_t mv_n, mv_cap, mv_live;
 
-/* Live fixed blocks: an open-addressing set of pointers (0 empty, 1 deleted). */
+/* Live fixed blocks: an open-addressing set of pointers (0 empty, 1 deleted) with parallel allocation size. */
 static uint64_t *fx_tab;
+static uint64_t *fx_sz;
 static uint64_t fx_cap, fx_used, fx_live;
 
 static uint64_t fx_hash(uint64_t k) { return ((k >> 4) * UINT64_C(0x9E3779B97F4A7C15)) >> 20; }
@@ -64,31 +65,50 @@ static int fx_has(uint64_t k)
     return 0;
 }
 
-static void fx_insert_raw(uint64_t k)
+static uint64_t fx_size_of(uint64_t k, int *found)
+{
+    uint64_t i, n;
+
+    *found = 0;
+    if (!fx_cap || k < 2) return 0;
+    for (n = 0, i = fx_hash(k) & (fx_cap - 1); n < fx_cap; n++, i = (i + 1) & (fx_cap - 1)) {
+        if (fx_tab[i] == 0) return 0;
+        if (fx_tab[i] == k) {
+            *found = 1;
+            return fx_sz[i];
+        }
+    }
+    return 0;
+}
+
+static void fx_insert_raw(uint64_t k, uint64_t sz)
 {
     uint64_t i = fx_hash(k) & (fx_cap - 1);
 
     while (fx_tab[i] > 1) i = (i + 1) & (fx_cap - 1);
     if (fx_tab[i] == 0) fx_used++;
     fx_tab[i] = k;
+    fx_sz[i] = sz;
     fx_live++;
 }
 
-static void fx_insert(uint64_t k)
+static void fx_insert(uint64_t k, uint64_t sz)
 {
     if ((fx_used + 1) * 2 > fx_cap) {
-        uint64_t *old = fx_tab, oc = fx_cap, i;
+        uint64_t *old = fx_tab, *old_sz = fx_sz, oc = fx_cap, i;
         uint64_t nc = fx_cap ? fx_cap * 2 : 256;
 
         fx_tab = calloc(nc, sizeof *fx_tab);
-        if (!fx_tab) fle_stop("GlobalAlloc", "out of memory");
+        fx_sz = calloc(nc, sizeof *fx_sz);
+        if (!fx_tab || !fx_sz) fle_stop("GlobalAlloc", "out of memory");
         fx_cap = nc;
         fx_used = fx_live = 0;
         for (i = 0; i < oc; i++)
-            if (old[i] > 1) fx_insert_raw(old[i]);
+            if (old[i] > 1) fx_insert_raw(old[i], old_sz[i]);
         free(old);
+        free(old_sz);
     }
-    fx_insert_raw(k);
+    fx_insert_raw(k, sz);
 }
 
 static void fx_remove(uint64_t k)
@@ -98,6 +118,7 @@ static void fx_remove(uint64_t k)
     for (n = 0, i = fx_hash(k) & (fx_cap - 1); n < fx_cap; n++, i = (i + 1) & (fx_cap - 1)) {
         if (fx_tab[i] == k) {
             fx_tab[i] = 1;
+            fx_sz[i] = 0;
             fx_live--;
             return;
         }
@@ -112,7 +133,7 @@ void fle_glob_fixed_add(void *p)
 {
     if (!p) return;
     fle_spin_lock(&fle_glob_lock);
-    fx_insert((uint64_t)(uintptr_t)p);
+    fx_insert((uint64_t)(uintptr_t)p, 0);
     fle_spin_unlock(&fle_glob_lock);
 }
 
@@ -259,9 +280,41 @@ void fle_imp_GlobalAlloc(void)
         return;
     }
     fle_spin_lock(&fle_glob_lock);
-    fx_insert((uint64_t)(uintptr_t)p);
+    fx_insert((uint64_t)(uintptr_t)p, bytes);
     fle_spin_unlock(&fle_glob_lock);
     R[0] = (uint64_t)(uintptr_t)p;
+}
+
+/* kernel32!GlobalSize: SIZE_T GlobalSize(HGLOBAL hMem rcx). */
+void fle_imp_GlobalSize(void)
+{
+    uint64_t h = R[1];
+    fle_movable *o;
+    int found = 0;
+    uint64_t sz;
+
+    fle_glob_check_thread("GlobalSize");
+    if (h == 0) {
+        fle_set_last_error(FLE_W32_ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    fle_spin_lock(&fle_glob_lock);
+    o = mv_of(h);
+    if (o) {
+        sz = o->size;
+        fle_spin_unlock(&fle_glob_lock);
+        R[0] = sz;
+        return;
+    }
+    sz = fx_size_of(h, &found);
+    fle_spin_unlock(&fle_glob_lock);
+    if (found) {
+        R[0] = sz;
+        return;
+    }
+    fle_set_last_error(FLE_W32_ERR_INVALID_HANDLE);
+    R[0] = 0;
 }
 
 /* kernel32!GlobalFree: HGLOBAL GlobalFree(HGLOBAL hMem rcx). Success returns NULL. A locked object is freed (page).
@@ -564,18 +617,18 @@ void fle_imp_GlobalFindAtomW(void) { atom_findx("GlobalFindAtomW", 1); }
 /* kernel32!DeleteAtom: ATOM DeleteAtom(ATOM nAtom cx). An integer atom (0x0001..0xBFFF): no effect, returns 0 (page).
  * A string atom in the local table: the count goes down by one and the name goes away at zero; success returns 0.
  * An atom that is not in the table fails and returns nAtom (page); the code is not named (6, assumption). */
-void fle_imp_DeleteAtom(void)
+static void atom_delete(const char *api, int g)
 {
     uint16_t a = (uint16_t)R[1];
     fle_atom_table *t;
     fle_atom *e;
 
-    fle_glob_check_thread("DeleteAtom");
+    fle_glob_check_thread(api);
     if (a >= 1u && a <= FLE_ATOM_INT_LAST) {
         R[0] = 0;
         return;
     }
-    t = atom_tab(0);
+    t = atom_tab(g);
     e = a >= FLE_ATOM_STRING_FIRST ? &t->slot[a - FLE_ATOM_STRING_FIRST] : NULL;
     if (!e || !e->name) {
         fle_set_last_error(FLE_ERR_INVALID_HANDLE_A);
@@ -590,6 +643,9 @@ void fle_imp_DeleteAtom(void)
     }
     R[0] = 0;
 }
+
+void fle_imp_DeleteAtom(void) { atom_delete("DeleteAtom", 0); }
+void fle_imp_GlobalDeleteAtom(void) { atom_delete("GlobalDeleteAtom", 1); }
 
 /* ---- MulDiv, lstrlenW ----
  * MSDN MulDiv: (nNumber * nNumerator) / nDenominator with a 64-bit intermediate, rounded to the nearest integer; a

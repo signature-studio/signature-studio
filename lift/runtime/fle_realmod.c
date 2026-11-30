@@ -397,10 +397,14 @@ typedef struct {
 } prog_t;
 static prog_t progs[PROG_MAX];
 
-/* The slot of the program whose thread is the running one, or -1. */
+/* The slot of the program whose thread (or descendant thread) is the running one, or -1. */
 static int program_slot_running(void)
 {
     unsigned s;
+    if (fle_thread_get_prog_slot) {
+        int ps = fle_thread_get_prog_slot();
+        if (ps >= 0 && (unsigned)ps < PROG_MAX && progs[ps].used && progs[ps].started) return ps;
+    }
     for (s = 0; s < PROG_MAX; s++)
         if (progs[s].used && progs[s].started && progs[s].tidx == fle_thread_current()) return (int)s;
     return -1;
@@ -411,8 +415,10 @@ static void program_body(uint64_t slot)
     prog_t *p = &progs[slot];
 
     p->tidx = fle_thread_current();
+    if (fle_thread_set_prog_slot) fle_thread_set_prog_slot((int)slot);
     p->started = 1;
     p->exit_code = (uint32_t)fle_call_guest(mods[p->idx].entry, 0, 0, 0, 0);
+    if (fle_thread_terminate_prog) fle_thread_terminate_prog((int)slot, p->exit_code);
     p->used = 0;
     p->started = 0;
 }
@@ -529,6 +535,7 @@ void fle_realmod_program_end(uint32_t code)
 
     if (s < 0) return;
     progs[s].exit_code = code;
+    if (fle_thread_terminate_prog) fle_thread_terminate_prog(s, code);
     progs[s].used = 0;
     progs[s].started = 0;
     fle_thread_end_running(code);

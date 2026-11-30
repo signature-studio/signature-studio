@@ -23,6 +23,7 @@
 /* decision 0178: weak, so that a program that links fle_ole.c without fle_filedlg.c (many tests) is unchanged */
 extern int fle_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
 extern int fle_asio_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
+extern int fle_wic_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
 
 static void check_thread(const char *api)
 {
@@ -745,6 +746,7 @@ void fle_imp_CoCreateInstance(void)
 
         if (fle_filedlg_cocreate != NULL && fle_filedlg_cocreate(g, R[2], (uint32_t)R[8], R[9], ppv, &hr)) { R[0] = hr; return; }
         if (fle_asio_cocreate != NULL && fle_asio_cocreate(g, R[2], (uint32_t)R[8], R[9], ppv, &hr)) { R[0] = hr; return; }
+        if (fle_wic_cocreate != NULL && fle_wic_cocreate(g, R[2], (uint32_t)R[8], R[9], ppv, &hr)) { R[0] = hr; return; }
     }
     snprintf(path, sizeof path, "CLSID\\%s", a);
     if (reg_has_key(api, FLE_HKEY_CLASSES_ROOT, path)) fle_stop(api, "the CLSID is registered in the virtual registry: no class of this virtual machine is implemented (decision 0129)");

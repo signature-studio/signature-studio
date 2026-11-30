@@ -3501,7 +3501,7 @@ static void destroy_icon_or_cursor(const char *api, int cursor_only)
         return;
     }
     i = slot_of(h);
-    if (i < 0 && cursor_only && fle_cursor_is_shared_handle != NULL && fle_cursor_is_shared_handle(h)) {
+    if (i < 0 && fle_cursor_is_shared_handle != NULL && fle_cursor_is_shared_handle(h)) {
         R[0] = 1;
         return;
     }
@@ -3512,6 +3512,11 @@ static void destroy_icon_or_cursor(const char *api, int cursor_only)
         return;
     }
     if (o->state == ST_DELETED || o->kind == FLE_GDI_KIND_NONE) fle_stop(api, "hIcon is a deleted object of another kind: the page defines no result for it");
+    if (!cursor_only && o->kind == FLE_GDI_KIND_ICON) {
+        /* Shared module icon loaded by LoadIconW/LoadImageW: on Windows DestroyIcon is a no-op returning TRUE. */
+        R[0] = 1;
+        return;
+    }
     if (o->kind != FLE_GDI_KIND_ICONCUR) fle_stop(api, "hIcon is not an icon or cursor made by CreateIconIndirect: the page says not to destroy a shared icon or cursor and gives no result for one");
     if (cursor_only && o->u[0]) fle_stop(api, "hCursor is an icon (fIcon TRUE): DestroyCursor is defined for cursors, DestroyIcon for icons (decision 0111)");
     if (h == cur_cursor) fle_stop(api, "the handle is the current cursor of SetCursor: the page says the cursor must not be in use and gives no result for one that is");

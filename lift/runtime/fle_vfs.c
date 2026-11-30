@@ -1899,6 +1899,148 @@ void fle_imp_PathCanonicalizeW(void)
     free(s);
 }
 
+/* shlwapi!PathRelativePathToW: BOOL f(LPWSTR pszPath rcx, LPCWSTR pszFrom rdx, DWORD dwAttrFrom r8d, LPCWSTR pszTo r9, DWORD dwAttrTo [5]).
+ * Computes a relative path from pszFrom to pszTo (case-insensitive ASCII drive/component comparison). */
+void fle_imp_PathRelativePathToW(void)
+{
+    static const char api[] = "PathRelativePathToW";
+    uint64_t dst = R[1], pfrom = R[2], pto = R[9];
+    uint32_t afrom = (uint32_t)R[8];
+    uint16_t *sf, *st, out[MAX_PATH_UNITS];
+    size_t nf, nt, lf_comp[64], lf_len[64], lt_comp[64], lt_len[64];
+    size_t cf = 0, ct = 0, common = 0, i, j, olen = 0;
+    const uint32_t FILE_ATTR_DIR = 0x10u;
+
+    if (!dst || !pfrom || !pto) {
+        R[0] = 0;
+        return;
+    }
+    sf = fle_w_read_alloc(api, pfrom, MAX_PATH_UNITS, &nf);
+    st = fle_w_read_alloc(api, pto, MAX_PATH_UNITS, &nt);
+    /* Require matching drive prefix "X:\" */
+    if (nf < 3 || nt < 3 || sf[1] != ':' || st[1] != ':' || fle_w_fold(sf[0]) != fle_w_fold(st[0])) {
+        free(sf);
+        free(st);
+        R[0] = 0;
+        return;
+    }
+    for (i = 2; i < nf && cf < 64;) {
+        while (i < nf && (sf[i] == '\\' || sf[i] == '/')) i++;
+        if (i >= nf) break;
+        j = i;
+        while (j < nf && sf[j] != '\\' && sf[j] != '/') j++;
+        lf_comp[cf] = i;
+        lf_len[cf] = j - i;
+        cf++;
+        i = j;
+    }
+    if (!(afrom & FILE_ATTR_DIR) && cf > 0) cf--; /* strip filename from pszFrom */
+    for (i = 2; i < nt && ct < 64;) {
+        while (i < nt && (st[i] == '\\' || st[i] == '/')) i++;
+        if (i >= nt) break;
+        j = i;
+        while (j < nt && st[j] != '\\' && st[j] != '/') j++;
+        lt_comp[ct] = i;
+        lt_len[ct] = j - i;
+        ct++;
+        i = j;
+    }
+    while (common < cf && common < ct) {
+        if (lf_len[common] != lt_len[common]) break;
+        for (j = 0; j < lf_len[common]; j++)
+            if (fle_w_fold(sf[lf_comp[common] + j]) != fle_w_fold(st[lt_comp[common] + j])) break;
+        if (j < lf_len[common]) break;
+        common++;
+    }
+    if (common == cf) {
+        if (olen + 1 < MAX_PATH_UNITS) out[olen++] = '.';
+    } else {
+        for (i = common; i < cf; i++) {
+            if (olen > 0 && olen + 1 < MAX_PATH_UNITS) out[olen++] = '\\';
+            if (olen + 2 < MAX_PATH_UNITS) {
+                out[olen++] = '.';
+                out[olen++] = '.';
+            }
+        }
+    }
+    for (i = common; i < ct; i++) {
+        if (olen > 0 && olen + 1 < MAX_PATH_UNITS) out[olen++] = '\\';
+        for (j = 0; j < lt_len[i] && olen + 1 < MAX_PATH_UNITS; j++) out[olen++] = st[lt_comp[i] + j];
+    }
+    out[olen] = 0;
+    fle_w_write(dst, out, olen + 1);
+    free(sf);
+    free(st);
+    R[0] = 1;
+}
+
+/* shell32!SHGetFileInfoW: DWORD_PTR f(LPCWSTR pszPath rcx, DWORD dwFileAttributes edx, SHFILEINFOW *psfi r8, UINT cbFileInfo r9d, UINT uFlags [5]).
+ * Populates SHFILEINFOW (hIcon=0, iIcon=0, dwAttributes, szDisplayName, szTypeName) from VFS / attributes without failing. */
+void fle_imp_SHGetFileInfoW(void)
+{
+    static const char api[] = "SHGetFileInfoW";
+    uint64_t ppath = R[1], psfi = R[8];
+    uint32_t fattrs = (uint32_t)R[2], cb = (uint32_t)R[9], uflags = (uint32_t)fle_arg(5);
+    uint32_t k, attr_out = 0;
+    uint16_t *w = NULL;
+    size_t wlen = 0, base = 0;
+
+    if (psfi != 0 && cb > 0) {
+        uint32_t z = cb < 1024u ? cb : 1024u;
+        for (k = 0; k < z; k++) fle_st(psfi + k, 1, 0);
+    }
+    if (uflags & 0x2000u) { /* SHGFI_EXETYPE */
+        R[0] = 0;
+        return;
+    }
+    if (uflags & 0x0008u) { /* SHGFI_PIDL: PIDL not modelled, answer 0 */
+        R[0] = 0;
+        return;
+    }
+    if (ppath == 0) {
+        R[0] = 0;
+        return;
+    }
+    w = fle_w_read_alloc(api, ppath, MAX_PATH_UNITS, &wlen);
+    if (uflags & 0x0010u) { /* SHGFI_USEFILEATTRIBUTES */
+        attr_out = (fattrs & 0x10u) ? 0x20000000u /* SFGAO_FOLDER */ : 0u;
+    } else {
+        vpath v;
+        fle_node *n = NULL, *par = NULL;
+        uint32_t st;
+        if (parse_units(api, w, wlen, 0, &v)) {
+            vp_free(&v);
+            free(w);
+            R[0] = 0;
+            return;
+        }
+        st = lookup(api, &v, &n, &par);
+        vp_free(&v);
+        if (st) {
+            free(w);
+            R[0] = 0;
+            return;
+        }
+        attr_out = n->is_dir ? 0x20000000u : 0u;
+    }
+    /* SHFILEINFOW layout on x64: hIcon(0..8), iIcon(8..12), dwAttributes(12..16), szDisplayName[260](16..536), szTypeName[80](536..696) */
+    if (psfi != 0 && cb >= 16u && (uflags & 0x0800u)) { /* SHGFI_ATTRIBUTES */
+        fle_st(psfi + 12u, 4, attr_out);
+    }
+    if (psfi != 0 && cb >= 536u && (uflags & 0x0200u)) { /* SHGFI_DISPLAYNAME */
+        for (k = 0; k < wlen; k++)
+            if (w[k] == '\\' || w[k] == '/') base = (size_t)k + 1u;
+        {
+            size_t dlen = wlen > base ? wlen - base : 0;
+            if (dlen >= 260u) dlen = 259u;
+            if (dlen > 0) fle_w_write(psfi + 16u, w + base, dlen);
+            fle_st(psfi + 16u + 2u * dlen, 2, 0);
+        }
+    }
+    free(w);
+    R[0] = (uflags & 0x4000u) ? 0 : 1; /* SHGFI_SYSICONINDEX returns 0 when no system imagelist */
+}
+
 /* kernel32!GetFullPathNameW (MSDN: GetFullPathNameW). lpFileName rcx, nBufferLength edx, lpBuffer r8,
  * lpFilePart r9. Joins the current directory, resolves "." and "..", keeps a trailing backslash, and does not
  * check that the path exists (page). The return value is the length without the NUL, or the required size
@@ -2097,7 +2239,16 @@ static const char *module_path(const char *api, uint64_t h, char *buf, size_t ca
     char nm[128];
     int rm;
 
-    if (h == 0) return FLE_VIRTUAL_EXE_PATH;
+    if (h == 0) {
+        if (FLE_REALMOD_PRESENT()) {
+            uint64_t rb = fle_realmod_running_base();
+            if (rb != 0) {
+                rm = fle_realmod_find_handle(rb);
+                if (rm >= 0 && fle_realmod_program_file(rm, buf, (unsigned)cap) >= 0) return buf;
+            }
+        }
+        return FLE_VIRTUAL_EXE_PATH;
+    }
     if (h == FLE_EXE_HANDLE) return FLE_VIRTUAL_DLL_PATH;
     rm = FLE_REALMOD_PRESENT() ? fle_realmod_find_handle(h) : -1;
     /* Issue #1499 (Phase B): a program started by ShellExecute is the file it was started from */
@@ -2210,6 +2361,8 @@ extern int fle_res_version_block(const char *api, uint64_t *va, uint32_t *size) 
 extern uint16_t *fle_load_find_file(const char *api, const uint16_t *u, size_t n) __attribute__((weak));
 /* Issue #1501 (Phase B): the RT_VERSION of the image mapped at base (fle_res.c), for a program of the table (fle_realmod.c). */
 extern int fle_res_version_block_of(const char *api, uint64_t base, uint64_t *va, uint32_t *size) __attribute__((weak));
+/* Raw unmapped PE32/PE32+ RT_VERSION extractor (fe-rt-rust/src/res.rs), for arbitrary VFS PE files (e.g. plugin DLLs during Plugin Manager scan). */
+extern int fle_res_version_block_from_pe(const uint8_t *data, uint64_t data_len, uint8_t *buf_out, uint32_t buf_cap, uint32_t *size_out) __attribute__((weak));
 
 static int is_engine_path(const uint16_t *s, size_t len)
 {
@@ -2253,38 +2406,69 @@ static uint32_t version_path(const char *api, uint64_t guest, uint16_t **path, s
     return 0;
 }
 
-/* the UTF-16 path as ASCII for a message: a unit above 0x7F is '?' */
-static void path_ascii(char *out, size_t cap, const uint16_t *w)
-{
-    size_t i;
-    for (i = 0; w[i] && i + 1 < cap; i++) out[i] = w[i] < 0x80 ? (char)w[i] : '?';
-    out[i] = 0;
-}
-
-/* a path of the virtual volume that is not the engine's own: a path that is not there gives the file system's error (fail, 2 or 3); a path that is there is a stop that names it (no version resource of a
- * virtual file is modelled, decision 0098). */
-static void version_volume(const char *api, uint16_t *p, size_t plen)
+/* A path of the virtual volume that is not the engine's own or a running program:
+ * - missing path -> file system error (2 or 3)
+ * - existing file -> parse RT_VERSION from raw PE bytes via fle_res_version_block_from_pe; if absent or non-PE, fail cleanly with ERROR_RESOURCE_DATA_NOT_FOUND (1812) instead of stopping.
+ * When is_get == 0 (GetFileVersionInfoSizeW), returns version block size in R[0].
+ * When is_get != 0 (GetFileVersionInfoW), copies min(dst_len, vsz) bytes into guest dst and returns 1. */
+static void version_volume(const char *api, uint16_t *p, size_t plen, int is_get, uint64_t dst, uint32_t dst_len)
 {
     vpath v;
-    fle_node *n, *par;
-    uint32_t st;
-    char shown[MAX_PATH_UNITS + 1], why[MAX_PATH_UNITS + 160];
+    fle_node *n = NULL, *par = NULL;
+    uint32_t st, vsz = 0;
 
-    path_ascii(shown, sizeof shown, p);
     if (parse_units(api, p, plen, 0, &v)) {   /* #1382, #1395: ERROR_INVALID_NAME (123) */
         invalid_name(api, &v);
+        free(p);
         fail(FLE_W32_ERR_INVALID_NAME, 0);
         return;
     }
     st = lookup(api, &v, &n, &par);
     if (st) note_missing(api, st, &v);
     vp_free(&v);
+    free(p);
     if (st) {
         fail(st, 0);
         return;
     }
-    snprintf(why, sizeof why, "the path exists in the virtual file system: \"%s\": no version resource of a virtual file is modelled (decision 0098)", shown);
-    fle_stop(api, why);
+    if (n->is_dir || !fle_res_version_block_from_pe) {
+        fail(1812u, 0); /* ERROR_RESOURCE_DATA_NOT_FOUND */
+        return;
+    }
+    node_materialize(api, n);
+    if (!n->data || n->size < 0x40u) {
+        fail(1812u, 0);
+        return;
+    }
+    if (!is_get) {
+        if (!fle_res_version_block_from_pe(n->data, n->size, NULL, 0, &vsz) || vsz == 0) {
+            fail(1812u, 0);
+            return;
+        }
+        R[0] = vsz;
+        return;
+    }
+    if (dst == 0 || dst_len == 0) {
+        fail(FLE_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    if (!fle_res_version_block_from_pe(n->data, n->size, NULL, 0, &vsz) || vsz == 0) {
+        fail(1812u, 0);
+        return;
+    }
+    {
+        uint32_t cnt = dst_len < vsz ? dst_len : vsz, k;
+        uint8_t *tmp = malloc(cnt);
+        if (!tmp) fle_stop(api, "out of memory");
+        if (!fle_res_version_block_from_pe(n->data, n->size, tmp, cnt, &vsz)) {
+            free(tmp);
+            fail(1812u, 0);
+            return;
+        }
+        for (k = 0; k < cnt; k++) fle_st(dst + k, 1, tmp[k]);
+        free(tmp);
+        R[0] = 1;
+    }
 }
 
 void fle_imp_GetFileVersionInfoSizeW(void)
@@ -2329,7 +2513,7 @@ void fle_imp_GetFileVersionInfoSizeW(void)
         fail(FLE_W32_ERR_FILE_NOT_FOUND, 0);
         return;
     }
-    version_volume(api, p, plen);
+    version_volume(api, p, plen, 0, 0, 0);
 }
 
 /* version!GetFileVersionInfoW (decision 0112, PROVISIONAL; decision 0129 adds the product's own module): BOOL f(LPCWSTR lptstrFilename rcx, DWORD dwHandle edx, DWORD dwLen r8d, LPVOID lpData r9). Learn
@@ -2391,7 +2575,7 @@ void fle_imp_GetFileVersionInfoW(void)
         R[0] = 1;
         return;
     }
-    version_volume(api, p, plen);
+    version_volume(api, p, plen, 1, data, len32);
 }
 
 /* version!VerQueryValueW (decision 0112, PROVISIONAL; decision 0129 answers it for the block of GetFileVersionInfoW): BOOL f(LPCVOID pBlock rcx, LPCWSTR lpSubBlock rdx, LPVOID *lplpBuffer r8, PUINT puLen r9). Learn

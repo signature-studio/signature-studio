@@ -146,7 +146,8 @@ void fle_callback_depth_set(unsigned d)
 static const unsigned preserved[] = { 3, 5, 6, 7, 12, 13, 14, 15 };
 static const char *const preserved_name[] = { "rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15" };
 
-uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+uint64_t fle_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                             const uint64_t *extra, unsigned n_extra)
 {
     static const char api[] = "fle_call_guest";
     const unsigned n = (unsigned)(sizeof preserved / sizeof preserved[0]);
@@ -155,6 +156,7 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
     unsigned char *xmm_state = (unsigned char *)fle_xmm_state_ptr();
     uint32_t keep_mxcsr = 0;
     uint64_t entry_sp = R[4];
+    uint64_t frame_bytes = (uint64_t)FLE_CB_SHADOW_BYTES + (uint64_t)n_extra * 8u;
     uint64_t call_sp;
     uint64_t result;
     unsigned i;
@@ -192,9 +194,9 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
         fle_stop(api, why);
     }
 
-    /* The value of rsp at the call instruction: 16-byte aligned, with the shadow space between it and the caller's stack pointer.
-     * Rounding down keeps everything at and above entry_sp untouched. */
-    call_sp = (entry_sp - FLE_CB_SHADOW_BYTES) & ~UINT64_C(15);
+    /* The value of rsp at the call instruction: 16-byte aligned, with the shadow space (and any stack args above it)
+     * between it and the caller's stack pointer. Rounding down keeps everything at and above entry_sp untouched. */
+    call_sp = (entry_sp - frame_bytes) & ~UINT64_C(15);
 
     for (i = 0; i < n; i++) keep[i] = R[preserved[i]];
     if (xmm_state) memcpy(keep_x, xmm_state + 6u * 16u, sizeof keep_x);
@@ -219,6 +221,9 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
             fr->has_mxcsr = 1;
         }
     }
+
+    for (i = 0; i < n_extra; i++)
+        fle_st(call_sp + (uint64_t)FLE_CB_SHADOW_BYTES + (uint64_t)i * 8u, 8, extra[i]);
 
     R[1] = rcx;
     R[2] = rdx;
@@ -248,4 +253,9 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
     R[4] = entry_sp;
     result = R[0];
     return result;
+}
+
+uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    return fle_call_guest_args(va, rcx, rdx, r8, r9, NULL, 0);
 }

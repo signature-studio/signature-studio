@@ -54,6 +54,10 @@ size_t fle_cstack_left(void) __attribute__((weak));
  *     register changed (the callee broke the calling convention, or the lift did). xmm6-15 are not checked. */
 uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9);
 
+/* Calls the guest function `va` with 4 register args plus `n_extra` 64-bit stack args placed above the 32-byte Win64 shadow space. */
+uint64_t fle_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                             const uint64_t *extra, unsigned n_extra);
+
 /* The current nesting (0 outside every callback). For tests and tools. */
 unsigned fle_callback_depth(void);
 

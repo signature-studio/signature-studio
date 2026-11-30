@@ -1405,6 +1405,154 @@ mod ffi {
     pub extern "C" fn fle_res_version_block(api: *const u8, va: *mut u64, size: *mut u32) -> i32 {
         fle_res_version_block_of(api, FLE_EXE_HANDLE, va, size)
     }
+
+    /// Extracts the `RT_VERSION` resource bytes from a raw on-disk PE32/PE32+ file buffer.
+    /// Returns 1 when an `RT_VERSION` resource exists (setting `*size_out` and copying up to
+    /// `buf_cap` bytes into `buf_out` if non-null), or 0 for non-PE files / PE files without
+    /// a version resource.
+    ///
+    /// # Safety
+    /// When `data_len > 0`, `data` must be valid for `data_len` bytes. When `buf_out` is
+    /// non-null, it must be valid for `buf_cap` writable bytes. When `size_out` is non-null,
+    /// it must be valid for writing a `u32`.
+    #[no_mangle]
+    pub unsafe extern "C" fn fle_res_version_block_from_pe(
+        data: *const u8,
+        data_len: u64,
+        buf_out: *mut u8,
+        buf_cap: u32,
+        size_out: *mut u32,
+    ) -> i32 {
+        if data.is_null() || data_len < 0x40 || data_len > usize::MAX as u64 {
+            return 0;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(data, data_len as usize) };
+        let Some(block) = extract_version_block_from_pe_bytes(slice) else {
+            return 0;
+        };
+        if !size_out.is_null() {
+            unsafe { *size_out = block.len() as u32 };
+        }
+        if !buf_out.is_null() && buf_cap > 0 {
+            let n = block.len().min(buf_cap as usize);
+            unsafe { core::ptr::copy_nonoverlapping(block.as_ptr(), buf_out, n) };
+        }
+        1
+    }
+}
+
+/// Parses an unmapped (raw file) PE32/PE32+ buffer and returns its first `RT_VERSION` resource slice, if any.
+pub fn extract_version_block_from_pe_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let r16 = |o: usize| -> Option<u16> {
+        let b = data.get(o..o.checked_add(2)?)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let r32 = |o: usize| -> Option<u32> {
+        let b = data.get(o..o.checked_add(4)?)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    if r16(0)? != 0x5a4d {
+        return None;
+    }
+    let lfanew = r32(0x3c)? as usize;
+    if r32(lfanew)? != 0x4550 {
+        return None;
+    }
+    let nsec = r16(lfanew.checked_add(6)?)? as usize;
+    let opt_sz = r16(lfanew.checked_add(20)?)? as usize;
+    let opt_off = lfanew.checked_add(24)?;
+    let magic = r16(opt_off)?;
+    let (nrva_rel, dd_rel) = match magic {
+        0x10b => (92usize, 96usize),   // PE32
+        0x20b => (108usize, 112usize), // PE32+
+        _ => return None,
+    };
+    let nrva = r32(opt_off.checked_add(nrva_rel)?)?;
+    if nrva <= 2 {
+        return None;
+    }
+    let rsrc_rva = r32(opt_off.checked_add(dd_rel + 16)?)?;
+    let rsrc_size = r32(opt_off.checked_add(dd_rel + 20)?)?;
+    if rsrc_rva == 0 || rsrc_size < 16 {
+        return None;
+    }
+
+    let sec_table = opt_off.checked_add(opt_sz)?;
+    let mut secs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(nsec.min(96));
+    for i in 0..nsec.min(96) {
+        let so = sec_table.checked_add(i.checked_mul(40)?)?;
+        let vsz = r32(so.checked_add(8)?)?;
+        let va = r32(so.checked_add(12)?)?;
+        let rsz = r32(so.checked_add(16)?)?;
+        let raw = r32(so.checked_add(20)?)?;
+        secs.push((va, vsz, raw, rsz));
+    }
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for &(va, vsz, raw, rsz) in &secs {
+            let span = vsz.max(rsz);
+            if rva >= va && rva < va.saturating_add(span) {
+                let delta = rva - va;
+                if delta < rsz {
+                    return (raw as usize).checked_add(delta as usize);
+                }
+            }
+        }
+        None
+    };
+
+    let dir_off = rva_to_off(rsrc_rva)?;
+    let dir_end = dir_off.checked_add(rsrc_size as usize)?.min(data.len());
+    let dir = data.get(dir_off..dir_end)?;
+    let d16 = |o: usize| -> Option<u16> {
+        let b = dir.get(o..o.checked_add(2)?)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let d32 = |o: usize| -> Option<u32> {
+        let b = dir.get(o..o.checked_add(4)?)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    // Level 1: find RT_VERSION (ID 16)
+    let nn = d16(12)? as usize;
+    let ni = d16(14)? as usize;
+    let mut type_sub = None;
+    for i in nn..nn.checked_add(ni)? {
+        let eoff = 16usize.checked_add(i.checked_mul(8)?)?;
+        if d32(eoff)? == RT_VERSION_ID {
+            let val = d32(eoff + 4)?;
+            if (val >> 31) != 0 {
+                type_sub = Some((val & 0x7fff_ffff) as usize);
+            }
+            break;
+        }
+    }
+    let l2 = type_sub?;
+    let n2 = (d16(l2.checked_add(12)?)? as usize).checked_add(d16(l2.checked_add(14)?)? as usize)?;
+    if n2 == 0 {
+        return None;
+    }
+    let v2 = d32(l2.checked_add(20)?)?;
+    if (v2 >> 31) == 0 {
+        return None;
+    }
+    let l3 = (v2 & 0x7fff_ffff) as usize;
+    let n3 = (d16(l3.checked_add(12)?)? as usize).checked_add(d16(l3.checked_add(14)?)? as usize)?;
+    if n3 == 0 {
+        return None;
+    }
+    let v3 = d32(l3.checked_add(20)?)?;
+    if (v3 >> 31) != 0 {
+        return None;
+    }
+    let leaf = v3 as usize;
+    let data_rva = d32(leaf)?;
+    let data_sz = d32(leaf.checked_add(4)?)? as usize;
+    if data_sz == 0 || data_sz > 0x10_0000 {
+        return None;
+    }
+    let off = rva_to_off(data_rva)?;
+    Some(data.get(off..off.checked_add(data_sz)?)?.to_vec())
 }
 
 #[cfg(test)]
@@ -1639,5 +1787,47 @@ mod tests {
                 .unwrap(),
             Err(FLE_ERROR_RESOURCE_NAME_NOT_FOUND)
         );
+    }
+
+    #[test]
+    fn extract_version_block_from_raw_pe_bytes_works_and_rejects_non_pe() {
+        assert_eq!(extract_version_block_from_pe_bytes(b"not a pe"), None);
+        // Synthetic unmapped PE32+ with 1 section (.rsrc at VA 0x1000, raw 0x200)
+        let mut buf = vec![0u8; 0x600];
+        buf[0..2].copy_from_slice(&0x5a4du16.to_le_bytes());
+        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        let nt = 0x80usize;
+        buf[nt..nt + 4].copy_from_slice(&0x4550u32.to_le_bytes());
+        buf[nt + 6..nt + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        buf[nt + 20..nt + 22].copy_from_slice(&0xf0u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = nt + 24;
+        buf[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        buf[opt + 112 + 16..opt + 112 + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // rsrc RVA
+        buf[opt + 112 + 20..opt + 112 + 24].copy_from_slice(&0x200u32.to_le_bytes()); // rsrc size
+        let sec = opt + 0xf0;
+        buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
+        buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        let d = 0x200usize;
+        // Level 1: RT_VERSION (16) -> 0x20
+        buf[d + 14..d + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[d + 16..d + 20].copy_from_slice(&RT_VERSION_ID.to_le_bytes());
+        buf[d + 20..d + 24].copy_from_slice(&0x8000_0020u32.to_le_bytes());
+        // Level 2: id 1 -> 0x40
+        buf[d + 0x20 + 14..d + 0x20 + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[d + 0x20 + 16..d + 0x20 + 20].copy_from_slice(&1u32.to_le_bytes());
+        buf[d + 0x20 + 20..d + 0x20 + 24].copy_from_slice(&0x8000_0040u32.to_le_bytes());
+        // Level 3: lang 1033 -> data entry 0x60
+        buf[d + 0x40 + 14..d + 0x40 + 16].copy_from_slice(&1u16.to_le_bytes());
+        buf[d + 0x40 + 16..d + 0x40 + 20].copy_from_slice(&1033u32.to_le_bytes());
+        buf[d + 0x40 + 20..d + 0x40 + 24].copy_from_slice(&0x60u32.to_le_bytes());
+        // Data entry: RVA=0x1080, size=10
+        buf[d + 0x60..d + 0x64].copy_from_slice(&0x1080u32.to_le_bytes());
+        buf[d + 0x64..d + 0x68].copy_from_slice(&10u32.to_le_bytes());
+        buf[d + 0x80..d + 0x8a].copy_from_slice(b"VERSION123");
+
+        assert_eq!(extract_version_block_from_pe_bytes(&buf), Some(b"VERSION123".to_vec()));
     }
 }

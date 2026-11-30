@@ -103,5 +103,7 @@ void fle_imp_GetProcessDpiAwareness(void);
  * pseudo-random sequence (SplitMix64, seed FLE_UUID_SEED) and returns RPC_S_OK (0). The sequence is the same in every run; the n-th call gets the n-th value. */
 #define FLE_UUID_SEED UINT64_C(0x5555555555555555)
 void fle_imp_UuidCreate(void);
+void fle_imp_CreateProcessW(void);
+void fle_imp_GetExitCodeProcess(void);
 
 #endif

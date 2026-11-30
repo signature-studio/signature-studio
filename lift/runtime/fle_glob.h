@@ -29,13 +29,15 @@ void fle_imp_GlobalAlloc(void);
 void fle_imp_GlobalFree(void);
 void fle_imp_GlobalLock(void);
 void fle_imp_GlobalUnlock(void);
+void fle_imp_GlobalSize(void);
 
-/* kernel32!AddAtomW, FindAtomW, GlobalAddAtomW, GlobalFindAtomW: ATOM f(LPCWSTR). DeleteAtom: ATOM f(ATOM).
+/* kernel32!AddAtomW, FindAtomW, GlobalAddAtomW, GlobalFindAtomW: ATOM f(LPCWSTR). DeleteAtom, GlobalDeleteAtom: ATOM f(ATOM).
  * AddAtomW, FindAtomW and DeleteAtom use the local atom table; the Global ones use the global atom table. */
 void fle_imp_AddAtomW(void);
 void fle_imp_DeleteAtom(void);
 void fle_imp_FindAtomW(void);
 void fle_imp_GlobalAddAtomW(void);
+void fle_imp_GlobalDeleteAtom(void);
 void fle_imp_GlobalFindAtomW(void);
 
 /* kernel32!MulDiv: int f(int, int, int). kernel32!lstrlenW: int f(LPCWSTR). */

@@ -1391,13 +1391,7 @@ mod ffi {
         ret(FLE_W32_ERR_SUCCESS);
     }
 
-    #[no_mangle]
-    pub extern "C" fn fle_imp_RegDeleteKeyW() {
-        let _guard = lock_reg();
-        let api = "RegDeleteKeyW";
-        let hkey = reg_get(1);
-        let psub = reg_get(2);
-
+    fn delete_key_common(api: &'static str, hkey: u64, psub: u64) {
         if psub == 0 {
             stop_str(api, "lpSubKey is NULL (the page says it cannot be)");
         }
@@ -1439,6 +1433,23 @@ mod ffi {
         }
         hive.key_free(target);
         ret(FLE_W32_ERR_SUCCESS);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn fle_imp_RegDeleteKeyW() {
+        let _guard = lock_reg();
+        delete_key_common("RegDeleteKeyW", reg_get(1), reg_get(2));
+    }
+
+    #[no_mangle]
+    pub extern "C" fn fle_imp_RegDeleteKeyExW() {
+        let _guard = lock_reg();
+        let reserved = reg_get(9) as u32;
+        if reserved != 0 {
+            ret(FLE_W32_ERR_INVALID_PARAMETER);
+            return;
+        }
+        delete_key_common("RegDeleteKeyExW", reg_get(1), reg_get(2));
     }
 
     #[no_mangle]

@@ -72,7 +72,6 @@
  * Issue #1355 withdrew it: webview2loader.dll is a virtual module now (fle_modules.c, N = 42), and its exports are modelled by fle_webview2.c (the record of what FLEngine hands to WebView2).) */
 static const char *const fle_load_absent[] = {
     "msimg32.dll", "propsys.dll",
-    "windowscodecs.dll",
 };
 #define LOAD_ABSENT_N (sizeof fle_load_absent / sizeof fle_load_absent[0])
 
@@ -390,6 +389,19 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
                     snprintf(why, sizeof why, "a path to the virtual module \"%s\": the virtual modules have no path in this environment, so neither a handle nor a failure is true for it (decision 0233)", name);
                     fle_stop(api, why);
                 }
+        }
+        /* Synthetic image-codec module ilvideo_x64.dll (loaded by path from Shared\ffmpeg\x64\). */
+        if (bn > 0 && bn <= LOAD_NAME_MAX) {
+            normalize(api, u + base, bn, name);
+            if (strcmp(name, "ilvideo_x64.dll") == 0) {
+                for (i = 0; i < fle_module_count(); i++) {
+                    if (strcmp(name, fle_module_name(i)) == 0) {
+                        refs[i]++;
+                        R[0] = fle_module_handle(i);
+                        return;
+                    }
+                }
+            }
         }
     }
     not_found(api, u, n);   /* 4. */
