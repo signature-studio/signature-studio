@@ -75,6 +75,24 @@ static const char *AS(const uint16_t *s)
 #define U(x) ((unsigned long long)(x))
 "#;
 
+fn rust_rt_lib() -> PathBuf {
+    static LIB: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| {
+        let lift = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let status = Command::new("cargo")
+            .args([
+                "rustc", "--release", "--offline", "--manifest-path",
+            ])
+            .arg(lift.join("Cargo.toml"))
+            .args(["-p", "fe-rt-rust", "--lib", "--", "-C", "panic=abort", "-C", "codegen-units=1"])
+            .status()
+            .expect("cargo rustc fe-rt-rust");
+        assert!(status.success(), "building native libfe_rt_rust.a failed");
+        lift.join("target/release/libfe_rt_rust.a")
+    })
+    .clone()
+}
+
 pub fn run(name: &str, body: &str) -> Out {
     let rt = runtime_dir();
     let dir = work_dir();
@@ -85,10 +103,14 @@ pub fn run(name: &str, body: &str) -> Out {
     std::fs::write(&c, src).unwrap();
     let mut cmd = Command::new("clang");
     cmd.args(["-O0", "-std=gnu11", "-w", "-fno-builtin", "-fPIE", "-I"]).arg(&rt);
-    for f in ["fle_vfs.c", "fle_reg.c", "fle_env.c", "fle_imports.c", "fle_glob.c", "fle_modules.c", "fle_string.c", "fle_load.c"] {
+    for f in ["fle_vfs.c", "fle_rust_bridge.c", "fle_env.c", "fle_imports.c", "fle_glob.c", "fle_modules.c", "fle_string.c", "fle_load.c"] {
         cmd.arg(rt.join(f));
     }
-    let cc = cmd.arg("-o").arg(&exe).arg(&c).env("TMPDIR", dir.join("tmp")).output().expect("clang not found");
+    cmd.arg(&c)
+        .arg(rust_rt_lib())
+        .args(["-lpthread", "-o"])
+        .arg(&exe);
+    let cc = cmd.env("TMPDIR", dir.join("tmp")).output().expect("clang not found");
     assert!(cc.status.success(), "clang failed for {name}: {}", String::from_utf8_lossy(&cc.stderr));
     let r = Command::new(&exe).env("TMPDIR", dir.join("tmp")).output().expect("run failed");
     use std::os::unix::process::ExitStatusExt;

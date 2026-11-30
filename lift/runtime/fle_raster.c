@@ -1318,7 +1318,6 @@ void fle_raster_wrote(const fle_rsurf *surf, fle_rrect r, const char *api)
     if (!m) return;
     fprintf(m, "first non-background pixel on a drawing surface (decision 0126): written by %s into the surface of top-level window lid %u; function entries since the program began: %" PRIu64 "\n",
             api ? api : "?", (unsigned)s->lid, trace_call_count ? trace_call_count() : (uint64_t)0);
-    describe_view(m, s->lid, &s->view, s->writes);
     if (fle_win_table_report) fle_win_table_report(m);
     fclose(m);
     evidence_text = buf;

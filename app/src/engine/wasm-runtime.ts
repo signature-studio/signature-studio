@@ -4,6 +4,7 @@
 // strict >>> 0 unsigned-pointer safety up to 4 GiB shared memory, and zero 0x0 stack-cookie scribble.
 
 import { W } from '../audio/ring-layout.ts';
+import { B2dSkiaRenderer } from './b2d-skia.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { installXmod, type XmodLoader } from './xmod.ts';
@@ -52,6 +53,7 @@ export interface WasmRuntimeOptions {
   onThreadFailed: (idx: number, err: unknown, msg: string) => void;
   onOsWake?: () => void;
   onProgress?: (entries: number) => void;
+  onDeskPoll?: () => void;
   onSurfaceEvent?: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number) => void;
   inputPoll?: (ptr: number, max: number) => number;
   inputDone?: (ptr: number, n: number) => void;
@@ -214,6 +216,9 @@ export class WasmRuntime {
   private compiledModule: WebAssembly.Module | null = null;
   private readonly osWorkers = new Map<number, Worker>();
   private osWorkerSpawns = 0;
+
+  // Host-accelerated 2D BLContext renderer (M4-B1)
+  private readonly b2d = new B2dSkiaRenderer();
 
   constructor(opts: WasmRuntimeOptions) {
     this.opts = opts;
@@ -869,8 +874,13 @@ export class WasmRuntime {
         return ol | 0;
       },
       fle_js_progress: (entries: number): void => { this.opts.onProgress?.(entries); },
+      fle_js_desk_poll: (): void => { this.opts.onDeskPoll?.(); },
       fle_js_surface_event: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number): void => {
         this.opts.onSurfaceEvent?.(kind, lid >>> 0, pixels >>> 0, w >>> 0, h >>> 0, stride >>> 0);
+      },
+      fle_b2d_flush: (cmdPtr: number): void => {
+        const { u8, dv } = this.views();
+        this.b2d.flush(u8, dv, cmdPtr >>> 0);
       },
 
       // ---- Clipboard ----
