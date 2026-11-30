@@ -4,9 +4,11 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // a CDP call that does not answer within 20 s is an error (not a hang of the whole run)
 const CDP_LIMIT_MS = 20000;
-const timed = (p, what) => {
+// deskDumpBase64(false) waits for Worker #1 to finish any synchronous .flp sample-decode burst (20-30s on 4-vCPU software CI)
+const WINDOWS_LIMIT_MS = 60000;
+const timed = (p, what, limitMs = CDP_LIMIT_MS) => {
   let t;
-  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`timeout ${CDP_LIMIT_MS} ms: ${what}`)), CDP_LIMIT_MS); })]).finally(() => clearTimeout(t));
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`timeout ${limitMs} ms: ${what}`)), limitMs); })]).finally(() => clearTimeout(t));
 };
 
 const PARSE = /^lid (\d+) at \((-?\d+), (-?\d+)\) (\d+)x(\d+)(.*)$/;
@@ -29,8 +31,8 @@ export class Guest {
     this.dumpRetries = 0;
   }
   send(method, params = {}) { return timed(this.cdp.send(method, params), method); }
-  async ev(expression) {
-    const r = await timed(this.page.evaluate(expression), 'evaluate').catch((e) => { throw new Error(`evaluate: ${String(e?.message ?? e).slice(0, 300)}`); });
+  async ev(expression, limitMs = CDP_LIMIT_MS) {
+    const r = await timed(this.page.evaluate(expression), 'evaluate', limitMs).catch((e) => { throw new Error(`evaluate: ${String(e?.message ?? e).slice(0, 300)}`); });
     return r;
   }
   state() { return this.ev(STATE); }
@@ -39,9 +41,9 @@ export class Guest {
     const t0 = Date.now();
     for (;;) {
       try {
-        return parseWindows(await timed(this.page.evaluate(async () => (await window.__app.deskDumpBase64(false)).windows), 'windows'));
+        return parseWindows(await timed(this.page.evaluate(async () => (await window.__app.deskDumpBase64(false)).windows), 'windows', WINDOWS_LIMIT_MS));
       } catch (e) {
-        if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= 60000) throw e;
+        if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= WINDOWS_LIMIT_MS) throw e;
         this.dumpRetries++;
         await sleep(100);
       }

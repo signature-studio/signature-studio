@@ -681,12 +681,14 @@ static void switch_to(unsigned to)
  * priority level of the thread (the same page); all threads of this environment are in ONE process, so only the level orders them: for every class the table of the page is non-decreasing in the level (IDLE -15, LOWEST -2, BELOW_NORMAL -1, NORMAL 0,
  * ABOVE_NORMAL 1, HIGHEST 2, TIME_CRITICAL 15; the REALTIME levels -7..6 between them), so the level stands for the base priority. Off by default (fle_thread_set_priorities): every thread then counts as priority 0 and the rotation of decision 0122 is unchanged. Not modelled: the dynamic boosts (Learn "Priority Boosts"), THREAD_MODE_BACKGROUND_BEGIN's effect on the CPU priority (the pages say nothing about its value). */
 static int prio_on;
+static int boot_idle_seen;
+static unsigned low_prio_rr;
 void fle_thread_set_priorities(int on) { prio_on = on; }
 static int32_t prio_of(unsigned i)
 {
     if (!prio_on) return 0;
     if (i == 0) return fle_proc_first_thread_priority ? fle_proc_first_thread_priority() : 0;
-    if (T[i].is_dwm && T[i].ps.prio < 0 && fle_thread_idle_hook) return 0;
+    if (fle_thread_idle_hook && T[i].ps.prio < 0 && (T[i].is_dwm || !boot_idle_seen)) return 0;
     return T[i].ps.prio;
 }
 
@@ -719,6 +721,27 @@ static int pick_other_filtered(int mode)
 
 static int pick_other(void) { return pick_other_filtered(0); }
 static int pick_other_ui(void) { return pick_other_filtered(1); }
+
+static int pick_other_low_rr(void)
+{
+    unsigned k, base = nthr ? (low_prio_rr % nthr) : 0u;
+    int best = -1;
+    int32_t bp = 0;
+
+    for (k = 1; k <= nthr; k++) {
+        unsigned i = (base + k) % nthr;
+
+        if (i != cur && !T[i].is_os && T[i].state == T_READY && T[i].suspend == 0 && prio_of(i) < 0) {
+            int32_t p = prio_of(i);
+
+            if (best < 0 || p > bp) {
+                best = (int)i;
+                bp = p;
+            }
+        }
+    }
+    return best;
+}
 
 static const char *state_name(const thr *t)
 {
@@ -959,7 +982,6 @@ static void arm_ui_cooldown(double now_ms)
 }
 
 static int vclock_wall_init;
-static int boot_idle_seen;
 static double vclock_wall0, vclock_last_ms, last_sched_ms = -1e9;
 static double deep_poll_ms = -1e9;
 static double low_prio_last_ms = -1e9;
@@ -1112,18 +1134,23 @@ static int schedule_ex(int slice)
                 return 0;
             }
         }
-        if (now_ms >= 0.0 && !is_ui_thread(cur) && prio_of(cur) <= 0 &&
+        if (boot_idle_seen && now_ms >= 0.0 && !is_ui_thread(cur) && prio_of(cur) <= 0 &&
             (o < 0 || (prio_of((unsigned)o) <= 0 && !is_ui_thread((unsigned)o)))) {
             int uo = pick_other_ui();
             if (uo >= 0) o = uo;
         }
-        /* Windows BalanceSetManager anti-starvation floor: grant starved below-normal threads (e.g. splash
-         * TLayeredControlThread) a brief 2 ms quantum so strict cooperative priority cannot starve them during
-         * fast boot and trigger FL's mode == mode_prev == 0 immortal splash blur loop. */
+        /* Windows BalanceSetManager anti-starvation floor: during boot (!boot_idle_seen), prio_of() lifts
+         * below-normal threads to 0 for fair round-robin so TLayeredControlThread cannot lose FL's splash
+         * mode == mode_prev == 0 race; post-boot, rotate a 2 ms quantum every 50 ms across below-normal threads. */
         if (o >= 0 && (!(slice && prio_of((unsigned)o) < prio_of(cur)) ||
                        (slice && now_ms >= 0.0 && prio_of(cur) == 0 && prio_of((unsigned)o) < 0 &&
-                        now_ms - low_prio_last_ms >= (boot_idle_seen ? 50.0 : 12.0)))) {
+                        now_ms - low_prio_last_ms >= 50.0))) {
             if (slice && now_ms >= 0.0 && prio_of(cur) == 0 && prio_of((unsigned)o) < 0) {
+                int lo = pick_other_low_rr();
+                if (lo >= 0) {
+                    o = lo;
+                    low_prio_rr = (unsigned)lo;
+                }
                 low_prio_last_ms = now_ms;
                 low_prio_until_ms = now_ms + 2.0;
             }
@@ -1382,7 +1409,7 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
         if (depth == 2u) {
             int o = pick_other();
             int low_hold = prio_of(cur) < 0 && now_ms < low_prio_until_ms;
-            int uo = (!low_hold && !is_ui_thread(cur) && prio_of(cur) <= 0) ? pick_other_ui() : -1;
+            int uo = (boot_idle_seen && !low_hold && !is_ui_thread(cur) && prio_of(cur) <= 0) ? pick_other_ui() : -1;
 
             if ((o >= 0 && prio_of((unsigned)o) > prio_of(cur) && (!low_hold || prio_of((unsigned)o) > 0)) ||
                 (uo >= 0 && prio_of((unsigned)uo) >= prio_of(cur))) {
@@ -1822,12 +1849,21 @@ static void loader_lock(void)
             return;
         }
         owner_os = ldr_owner_os;
-        if (me_os || (owner_os && fle_futex_wait32)) {
+        if (me_os) {
             __atomic_fetch_add(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
             seq = __atomic_load_n(&ldr_wake_seq, __ATOMIC_ACQUIRE);
             fle_spin_unlock(&ldr_spin);
             if (fle_futex_wait32) (void)fle_futex_wait32(&ldr_wake_seq, seq, 2000000LL);
             __atomic_fetch_sub(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        if (owner_os && fle_futex_wait32 && pick_other() < 0) {
+            __atomic_fetch_add(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
+            seq = __atomic_load_n(&ldr_wake_seq, __ATOMIC_ACQUIRE);
+            fle_spin_unlock(&ldr_spin);
+            (void)fle_futex_wait32(&ldr_wake_seq, seq, 1000000LL);
+            __atomic_fetch_sub(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
+            fle_thread_sleep("loader_lock", 0);
             continue;
         }
         fle_spin_unlock(&ldr_spin);

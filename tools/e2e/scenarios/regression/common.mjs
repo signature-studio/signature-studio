@@ -50,7 +50,7 @@ export function parseTable(text) {
 export async function table(guest) {
   for (const t0 = Date.now(); ;) {
     try {
-      return parseTable(await guest.ev('(async () => (await window.__app.deskDumpBase64(false)).windows)()'));
+      return parseTable(await guest.ev('(async () => (await window.__app.deskDumpBase64(false)).windows)()', 60000));
     } catch (e) {
       if (!/ask again/.test(String(e?.message ?? e)) || Date.now() - t0 >= 60000) throw e;
       await sleep(100);
