@@ -73,13 +73,8 @@ const STAGE = `(() => { const s = document.getElementById('stage').getBoundingCl
 const READ_BYTES = `(() => (window.__app.assetsReport()?.items ?? []).reduce((n, i) => n + i.bytes, 0))()`;
 const READ_IDLE = `(() => window.__app.timeline.idle ?? null)()`;
 const LOG_ALL = `window.__app.engineLog()`;
-// the text the guest's memory holds near the markers (window.__app.guestText, #1358): the first 60 places only
-const GUEST_TEXT = (markers) => {
-  const b64 = Buffer.from(JSON.stringify(markers), 'utf8').toString('base64');
-  return `(async () => { const r = await window.__app.guestText(JSON.parse(atob("${b64}")), 160); return { memBytes: r.memBytes, best: r.best, near: r.near.slice(0, 60) }; })()`;
-};
-// the words the Warning box of the riff machine may hold (the guest's text is read only where a marker is found)
-const WARNING_MARKERS = ['Sytrus', 'plugin', 'Plugin', 'missing', 'Missing', 'riff', 'Riff', 'not found', 'Warning'];
+// the text the guest's memory holds near the Warning box markers (window.__app.guestText, #1358): the first 60 places only
+const WARNING_GUEST_TEXT = `(async () => { const r = await window.__app.guestText(["Sytrus","plugin","Plugin","missing","Missing","riff","Riff","not found","Warning"], 160); return { memBytes: r.memBytes, best: r.best, near: r.near.slice(0, 60) }; })()`;
 const LOG_FROM = (n) => `window.__app.engineLog().slice(${n})`;
 const GUEST_FAILED = `window.__app.engineLog().slice(-30).some((l) => /fle thread \\d+ failed/.test(l))`;
 
@@ -309,7 +304,7 @@ async function runOnce(bundleDir, tool, dpr, { logFile, shotDir }) {
       };
       // a Warning box: the text is read from the guest's memory (where a marker is found); Enter closes it (its default button), as a user does
       const closeWarning = async (w, first) => {
-        const guestText = await evaluate(GUEST_TEXT(WARNING_MARKERS));
+        const guestText = await evaluate(WARNING_GUEST_TEXT);
         if (first && !res.warningBox) res.warningBox = { windows: [{ title: w.text, visible: w.vis, children: descendants(await wins(), w.lid) }], guestText };
         res.warnings.push(`${w.text || WARNING_CLASS}: ${guestText.best ? guestText.best.lines.join(' / ') : '(no text read)'}`);
         await press(KEY_ENTER, 'Enter');

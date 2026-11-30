@@ -104,7 +104,9 @@ function stripDangerousAttrs(tag: string): string {
       }
       i = j;
     }
-    const drop = name.startsWith('on') || ((name === 'href' || name === 'src') && val.trim().toLowerCase().startsWith('javascript:'));
+    const v = val.trim().toLowerCase();
+    const badUrl = v.startsWith('javascript:') || v.startsWith('data:') || v.startsWith('vbscript:');
+    const drop = name.startsWith('on') || ((name === 'href' || name === 'src') && badUrl);
     if (!drop) out += tag.slice(wsStart, i);
   }
   return out;
