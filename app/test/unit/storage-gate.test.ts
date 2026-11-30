@@ -1,12 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AssetStore } from '../../src/bundle/assetstore.ts';
+import { checkPersistentStorage, type StorageGateEnv } from '../../src/engine/persist-check.ts';
 import { detectRoot, FsError, roomLeft } from '../../src/files/opfs.ts';
-import {
-  checkPersistentStorage,
-  requirePersistentStorage,
-  type StorageGateEnv,
-  type StorageGateUi,
-} from '../../src/files/storage-gate.ts';
 
 function fakeWorkingDir(): FileSystemDirectoryHandle {
   const files = new Map<string, Uint8Array>();
@@ -39,45 +34,6 @@ function fakeWorkingDir(): FileSystemDirectoryHandle {
       files.delete(name);
     },
   } as unknown as FileSystemDirectoryHandle;
-}
-
-class FakeButton {
-  hidden = false;
-  disabled = false;
-  textContent = '';
-  private readonly handlers = new Set<() => void>();
-  addEventListener(type: string, fn: () => void): void {
-    if (type === 'click') this.handlers.add(fn);
-  }
-  removeEventListener(type: string, fn: () => void): void {
-    if (type === 'click') this.handlers.delete(fn);
-  }
-  click(): void {
-    for (const fn of this.handlers) fn();
-  }
-}
-
-function fakeGateUi(): {
-  ui: StorageGateUi;
-  allowBtn: FakeButton;
-  retryBtn: FakeButton;
-  root: { hidden: boolean };
-  statuses: string[];
-} {
-  const root = { hidden: true };
-  const allowBtn = new FakeButton();
-  const retryBtn = new FakeButton();
-  const statuses: string[] = [];
-  const ui: StorageGateUi = {
-    root: root as unknown as HTMLElement,
-    message: { textContent: '' } as HTMLElement,
-    hint: { textContent: '' } as HTMLElement,
-    detail: { textContent: '', hidden: true } as HTMLElement,
-    allowBtn: allowBtn as unknown as HTMLButtonElement,
-    retryBtn: retryBtn as unknown as HTMLButtonElement,
-    onStatus: (r) => statuses.push(r.status),
-  };
-  return { ui, allowBtn, retryBtn, root, statuses };
 }
 
 describe('OPFS-only storage (no ramfs fallback)', () => {
@@ -121,7 +77,7 @@ describe('OPFS-only storage (no ramfs fallback)', () => {
   });
 });
 
-describe('pre-boot persistent storage gate', () => {
+describe('headless pre-boot persistent storage check (L-106 zero custom UI)', () => {
   it('passes immediately without calling persist() when already persisted', async () => {
     const persist = vi.fn(async () => false);
     const env: StorageGateEnv = {
@@ -138,8 +94,23 @@ describe('pre-boot persistent storage gate', () => {
     expect(persist).not.toHaveBeenCalled();
   });
 
-  it('blocks boot (denied) when persist() returns false on initial non-interactive check', async () => {
-    const requestPermission = vi.fn(async () => 'granted' as NotificationPermission);
+  it('calls persist() when not yet persisted and succeeds when granted', async () => {
+    const persist = vi.fn(async () => true);
+    const env: StorageGateEnv = {
+      navigator: {
+        storage: {
+          getDirectory: async () => fakeWorkingDir(),
+          persisted: async () => false,
+          persist,
+        },
+      },
+    };
+    const r = await checkPersistentStorage({ env });
+    expect(r).toEqual({ ok: true, status: 'granted', opfs: true, persisted: true, detail: null });
+    expect(persist).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns denied cleanly when persist() returns false', async () => {
     const env: StorageGateEnv = {
       navigator: {
         storage: {
@@ -148,70 +119,17 @@ describe('pre-boot persistent storage gate', () => {
           persist: async () => false,
         },
       },
-      notification: { permission: 'default', requestPermission },
     };
-    const r = await checkPersistentStorage({ interactive: false, env });
+    const r = await checkPersistentStorage({ env });
     expect(r.ok).toBe(false);
     expect(r.status).toBe('denied');
     expect(r.opfs).toBe(true);
     expect(r.persisted).toBe(false);
-    expect(requestPermission).not.toHaveBeenCalled();
   });
 
-  it('requests notification permission and retries persist() on interactive user click', async () => {
-    let notifGranted = false;
-    const env: StorageGateEnv = {
-      navigator: {
-        storage: {
-          getDirectory: async () => fakeWorkingDir(),
-          persisted: async () => notifGranted,
-          persist: async () => notifGranted,
-        },
-      },
-      notification: {
-        permission: 'default',
-        requestPermission: async () => {
-          notifGranted = true;
-          return 'granted';
-        },
-      },
-    };
-    const r = await checkPersistentStorage({ interactive: true, env });
-    expect(r).toEqual({ ok: true, status: 'granted', opfs: true, persisted: true, detail: null });
-  });
-
-  it('requirePersistentStorage stays blocked until user clicks Allow and permission is granted', async () => {
-    let granted = false;
-    const env: StorageGateEnv = {
-      navigator: {
-        storage: {
-          getDirectory: async () => fakeWorkingDir(),
-          persisted: async () => granted,
-          persist: async () => granted,
-        },
-      },
-      notification: {
-        permission: 'default',
-        requestPermission: async () => {
-          granted = true;
-          return 'granted';
-        },
-      },
-    };
-    const { ui, allowBtn, root, statuses } = fakeGateUi();
-    let resolved = false;
-    const p = requirePersistentStorage(ui, env).then((res) => {
-      resolved = true;
-      return res;
-    });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(resolved).toBe(false);
-    expect(root.hidden).toBe(false);
-    expect(statuses).toEqual(['denied']);
-    allowBtn.click();
-    const res = await p;
-    expect(res.ok).toBe(true);
-    expect(root.hidden).toBe(true);
-    expect(statuses).toEqual(['denied', 'granted']);
+  it('returns unsupported when navigator.storage.persist is absent', async () => {
+    const r = await checkPersistentStorage({ env: { navigator: {} } });
+    expect(r.ok).toBe(false);
+    expect(r.status).toBe('unsupported');
   });
 });

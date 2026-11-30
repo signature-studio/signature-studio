@@ -56,7 +56,7 @@
     // Kept accurate via small scoped issues, fast incremental builds, unfakeable gates, and `.handoff.md`.
     // Interactive `question` tool is DENIED to eliminate micro-question fatigue (Tier 1 autonomous defaults).
     "worker-standard": {
-      "description": "Default Haiku 5.5 coding worker (90%+ token share) implementing scoped changes on PR branch agent/issue-N with autonomous Tier-1 defaults. Never asks micro-questions. No backwards-compatibility shims, legacy fallbacks, or versioned aliases: replace in place and delete dead code in the same PR (L-103).",
+      "description": "Default Haiku 5.5 coding worker (90%+ token share) implementing scoped changes on PR branch agent/issue-N with autonomous Tier-1 defaults. Never asks micro-questions. Enforces L-103 (no backwards-compat shims), L-105 (always-on perf gate), L-106 (zero custom UI outside OPFS dialog and zero offline-mode fallbacks — solve real online connectivity), and L-107 (zero-copy rendering: zero pixels crossing JS<->WASM or Main<->Worker).",
       "mode": "all",
       "model": "console-gateway/claude-haiku-5-5#high",
       "permissions": [
@@ -67,7 +67,7 @@
     // Capped Sonnet 5.5 escalation worker: ONLY invoked on retry attempt 2 (with `.handoff.md`) or explicit
     // `escalate-sonnet` label. Strict low turn/time budget; NEVER default worker.
     "worker-escalated": {
-      "description": "Capped Sonnet 5.5 retry/escalation worker strictly limited to single-shot root-cause fixes with .handoff.md (never default). No backwards-compatibility shims, legacy fallbacks, or versioned aliases: replace in place and delete dead code in the same PR (L-103).",
+      "description": "Capped Sonnet 5.5 retry/escalation worker strictly limited to single-shot root-cause fixes with .handoff.md (never default). Enforces L-103 (no backwards-compat shims), L-105 (perf gate), L-106 (zero custom UI outside OPFS dialog; zero offline-mode fallbacks), and L-107 (zero-copy rendering).",
       "mode": "all",
       "model": "console-gateway/claude-sonnet-5-5#high",
       "permissions": [
@@ -92,7 +92,7 @@
 
     // Independent Diff-Reviewer: tiny-token read-only PR audit on short diff + owner spec. Read-only on all code.
     "reviewer": {
-      "description": "Tiny-token stateless read-only PR auditor verifying scope fidelity, OPFS/test invariants, zero fake metrics, and rejecting unnecessary backwards-compatibility shims or legacy fallbacks (L-103).",
+      "description": "Tiny-token stateless read-only PR auditor verifying scope fidelity, OPFS/test invariants, zero fake metrics, L-103 (no backwards-compat shims), L-105 (perf gate integrity), L-106 (no unauthorized custom UI or offline-mode fallbacks), and L-107 (zero-copy rendering).",
       "mode": "primary",
       "model": "console-gateway/claude-sonnet-5-5#medium",
       "permissions": [

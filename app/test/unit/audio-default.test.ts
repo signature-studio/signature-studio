@@ -528,6 +528,48 @@ describe('what the page keeps for diagnosis is bounded (the audio output is on i
     });
     expect(a.detail()).toMatchObject({ engineLateWrites: 3, engineLateWriteApplied: 1700, engineLateWriteLost: 256 });
   });
+  it('per-quantum ASIO CPU % telemetry flows from aud2-worker report into PageAudio.detail()', () => {
+    const { a, send } = watched();
+    expect(a.detail()).toMatchObject({
+      asioQuanta: null,
+      asioCpuPctAvg: null,
+      asioCpuPctP95: null,
+      asioCpuPctMax: null,
+      asioOver50: null,
+      asioOver80: null,
+      asioOver100: null,
+    });
+    send({
+      type: 'aud2-worker',
+      at: 3,
+      unlocks: [],
+      waits: 0,
+      publishes: 40,
+      skipped: 0,
+      gapFrames: 0,
+      maxWaitDrift: 0,
+      pace: null,
+      asio: {
+        quanta: 256,
+        avgPct: 18.456,
+        p95Pct: 31.234,
+        maxPct: 44.789,
+        over50: 2,
+        over80: 1,
+        over100: 0,
+        quantumMs: 11.61,
+      },
+    });
+    expect(a.detail()).toMatchObject({
+      asioQuanta: 256,
+      asioCpuPctAvg: 18.46,
+      asioCpuPctP95: 31.23,
+      asioCpuPctMax: 44.79,
+      asioOver50: 2,
+      asioOver80: 1,
+      asioOver100: 0,
+    });
+  });
 });
 
 describe('the beacon carries the audio status and the schema check knows what cannot be true', () => {

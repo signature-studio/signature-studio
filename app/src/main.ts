@@ -85,7 +85,7 @@ import { PageClipboard, type ClipboardState } from './engine/clipboard.ts';
 import type { FileDlgRequest } from './engine/filedlg.ts';
 import { filesUsage } from './files/usage.ts';
 import { EngineFiles } from './files/engine-dialog.ts';
-import { requirePersistentStorage, type StorageGateResult } from './files/storage-gate.ts';
+import { checkPersistentStorage, type StorageGateResult } from './engine/persist-check.ts';
 import { AssetStore } from './bundle/assetstore.ts';
 import { isSafeExternalUrl } from './engine/open-url.ts';
 import {
@@ -202,6 +202,8 @@ interface AppApi {
   deskDumpBase64(peek?: boolean): Promise<{ windows: string; width: number; height: number; base64: string }>;
   /** Issue #1376 (a test aid): the windows painted over the WebView2 face, l, t, r, b each, in the guest's pixels on the guest's screen (the face's bounds' space); [] when none */
   webview2Front(): number[];
+  /** fe-interp fallback telemetry snapshot from the engine worker */
+  interpStats(): Promise<{ calls: number; insns: number; top: { va: string; calls: number; insns: number }[] } | null>;
   /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place */
   guestText(
     markers: string[],
@@ -263,7 +265,7 @@ const addLog = (level: string, text: string): void => {
   logEl.scrollTop = logEl.scrollHeight;
 };
 const timeline = new Timeline();
-// Issue #1520 / Crucible M2: zero-Emscripten start-up downloads (no engine-glue.js), in the modal removed just before the engine starts
+// Issue #1520 / Crucible M2: start-up downloads in the modal removed just before the engine starts
 const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack'];
 const loading = new LoadingModal($('loading-modal'), new ProgressView($('progress'), START_ASSETS));
 const engineLog = new EngineLogView($('engine-log'), $('log-count'));
@@ -319,6 +321,7 @@ const app: AppApi = {
   },
   engineLog: () => engineLog.lines,
   webview2Front: () => face.frontRects(),
+  interpStats: () => client.interpStats(),
   engineStatus: () => engineState(clock, performance.timeOrigin + performance.now()),
   audio,
   fileDlg: {
@@ -521,21 +524,7 @@ async function lazyResource(path: string): Promise<Uint8Array | null> {
   }
   return null;
 }
-// External browser bridge: opens a validated http(s):// URL in a new tab; shows a non-sticky clickable banner only if popup-blocked
-let openUrlTimer: ReturnType<typeof setTimeout> | null = null;
-const openUrlBanner = $('open-url-banner');
-const openUrlLink = $<HTMLAnchorElement>('open-url-link');
-const openUrlClose = $<HTMLButtonElement>('open-url-close');
-const hideOpenUrlBanner = (): void => {
-  if (openUrlTimer !== null) {
-    clearTimeout(openUrlTimer);
-    openUrlTimer = null;
-  }
-  openUrlBanner.hidden = true;
-};
-openUrlClose.addEventListener('click', hideOpenUrlBanner);
-openUrlLink.addEventListener('click', hideOpenUrlBanner);
-
+// External browser bridge: opens a validated http(s):// URL in a new tab (L-106: zero custom UI / zero fallback banner).
 function openExternalUrl(raw: string): void {
   const safe = isSafeExternalUrl(raw);
   if (safe === null) {
@@ -549,17 +538,10 @@ function openExternalUrl(raw: string): void {
     } catch {
       /* cross-origin opener isolation already active */
     }
-    hideOpenUrlBanner();
     addLog('info', `opened external URL in browser: ${safe}`);
     return;
   }
-  addLog('warn', `popup blocked when opening external URL (showing fallback link): ${safe}`);
-  openUrlLink.href = safe;
-  openUrlLink.textContent = safe;
-  openUrlLink.title = safe;
-  openUrlBanner.hidden = false;
-  if (openUrlTimer !== null) clearTimeout(openUrlTimer);
-  openUrlTimer = setTimeout(hideOpenUrlBanner, 8000);
+  addLog('warn', `popup blocked when opening external URL: ${safe}`);
 }
 
 const face = new WebView2Face(view.root, {
@@ -567,6 +549,7 @@ const face = new WebView2Face(view.root, {
   resource: lazyResource,
   loaded: (id) => client.webview2Loaded(id),
   posted: (json) => client.webview2Message(json),
+  reply: (id, kind, seq, payload) => client.webview2Reply(id, kind, seq, payload),
   openExternal: (url) => openExternalUrl(url),
   log: addLog,
 });
@@ -1189,6 +1172,9 @@ const client = new EngineClient({
   webview2(m) {
     face.handle(m);
   },
+  webview2Op(m) {
+    face.handleOp(m);
+  },
   openUrl(url) {
     openExternalUrl(url);
   },
@@ -1494,26 +1480,17 @@ async function boot(): Promise<void> {
       return;
     }
 
-    const loadingModalEl = $('loading-modal');
-    const gateResult = await requirePersistentStorage({
-      root: $('storage-gate'),
-      message: $('storage-gate-message'),
-      hint: $('storage-gate-hint'),
-      detail: $('storage-gate-detail'),
-      allowBtn: $<HTMLButtonElement>('storage-gate-allow'),
-      retryBtn: $<HTMLButtonElement>('storage-gate-retry'),
-      onStatus: (r) => {
-        app.storageGate = r;
-        if (!r.ok) {
-          loadingModalEl.hidden = true;
-          setState('idle', `persistent storage required (${r.status})`);
-          addLog('warn', `pre-boot storage gate blocked (${r.status}): ${r.detail ?? 'not granted'}`);
-        } else {
-          loadingModalEl.hidden = false;
-        }
-      },
-    });
+    const gateResult = await checkPersistentStorage();
     app.storageGate = gateResult;
+    if (!gateResult.ok) {
+      showError(
+        gateResult.detail ?? 'OPFS persistent storage is required to start the engine',
+        `persistent storage check (${gateResult.status}, before any download)`,
+        'download',
+        'feature-missing',
+      );
+      return;
+    }
     stamp('storage_ready');
 
     setState('loading', 'loading manifest');

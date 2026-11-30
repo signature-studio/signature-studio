@@ -11,6 +11,9 @@ lockf='^ci/artifacts[.]lock$'   # ロックファイルのキー一覧。その 
 cfhost='[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com|[A-Za-z0-9-]+\.workers\.dev'
 pyword='(^|[^[:alnum:]_.-])python3?(\.[0-9]+)*(\.exe)?($|[^[:alnum:]_./\\-]|\\$)'
 mask='add-mask'   # 値を隠す命令(L-031)。ワークフローの中にだけ、規則として見る
+# L-107 ゼロコストレンダリング: app/src/ 配下でピクセルを JS<->WASM / Main<->Worker 境界へコピーする API を禁止する
+zc_strict='\b(createImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)[[:space:]]*\(|\b(willReadFrequently|fle_b2d_flush)\b|b2d-skia'
+zc_imgdata='\b(getImageData|putImageData)[[:space:]]*\(|\bnew[[:space:]]+ImageData[[:space:]]*\('
 w='wrangler[.]jsonc'   # wrangler の設定ファイル(L-032)。名前の語の境界で見る。読むだけの呼び出しは、書きの判定の前に取り除く
 wb="(^|[^A-Za-z0-9_.-])$w"
 qt="[\"']"
@@ -57,6 +60,15 @@ for f in "${files[@]}"; do
   case "$f" in .github/workflows/*|.github/actions/*) while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;; esac
   case "$f" in spec/*|pm-work/*|*.md) ;; *)
     while read -r l; do rep wranglergen "$f:$l"; done < <({ grep -nE -- "$wg_redir" "$f"; grep -nE -- "$wg_tee" "$f"; grep -nE -- "$wg_inplace" "$f"; grep -nE -- "$wg_dd" "$f"; grep -nE -- "$wg_lastarg" "$f"; sed -E "s/$wg_read//g" "$f" | grep -nE -- "$wg_js" | grep -E -- "$wb"; } | cut -d: -f1 | sort -un) ;;
+  esac
+  case "$f" in
+    app/src/*)
+      while read -r l; do rep zerocopy "$f:$l"; done < <(grep -nE -- "$zc_strict" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/\*|\*)' | cut -d: -f1)
+      case "$f" in
+        app/src/engine/desk.ts|app/src/engine/render-worker.ts) ;;
+        *)
+          while read -r l; do rep zerocopy "$f:$l"; done < <(grep -nE -- "$zc_imgdata" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/\*|\*)' | cut -d: -f1) ;;
+      esac ;;
   esac
   case "$f" in
     *.md|lift/crates/*/tests/*) ;;

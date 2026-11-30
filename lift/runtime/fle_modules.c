@@ -416,9 +416,27 @@ static uint64_t fle_rt_proc_lookup(const char *mod, const char *name)
     if (strcmp(name, "RtlCaptureStackBackTrace") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0 || strcmp(mod, "ntdll.dll") == 0))
         return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_CAPTURE_STACK * FLE_RT_PROC_STEP;
-    if (fle_imp_ILVideo_LoadBitmap != NULL && strcmp(name, "ILVideo_LoadBitmap") == 0 &&
-        strcmp(mod, "ilvideo_x64.dll") == 0)
-        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_ILVIDEO_LOAD_BITMAP * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "ilvideo_x64.dll") == 0) {
+        if (fle_imp_ILVideo_LoadBitmap != NULL && strcmp(name, "ILVideo_LoadBitmap") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_ILVIDEO_LOAD_BITMAP * FLE_RT_PROC_STEP;
+        /* FLEngine's LoadILVideoLibrary (0x66d230) caches the non-NULL HMODULE before checking
+         * GetProcAddress, so on a second call it returns true even if video exports were NULL,
+         * crashing 0xa6135a on indirect call to 0 (e.g. DEDZII - NIGHT TERROR.flp). Return clean
+         * non-zero error codes for openFile/encoderOpenFile and zero/no-op for the other exports. */
+        if (strcmp(name, "ILVideo_openFile") == 0 || strcmp(name, "ILVideo_encoderOpenFile") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * FLE_RT_PROC_STEP;
+        if (strcmp(name, "ILVideo_createDecoder") == 0 || strcmp(name, "ILVideo_destroyDecoder") == 0 ||
+            strcmp(name, "ILVideo_closeFile") == 0 || strcmp(name, "ILVideo_startDecoder") == 0 ||
+            strcmp(name, "ILVideo_stopDecoder") == 0 || strcmp(name, "ILVideo_setPlaybackPosition") == 0 ||
+            strcmp(name, "ILVideo_getPlaybackPosition") == 0 || strcmp(name, "ILVideo_isDecoderRunning") == 0 ||
+            strcmp(name, "ILVideo_getDLLVersion") == 0 || strcmp(name, "ILVideo_getSMPTETimecode") == 0 ||
+            strcmp(name, "ILVideo_isSeeking") == 0 || strcmp(name, "ILVideo_SetOptimalResolution") == 0 ||
+            strcmp(name, "ILVideo_hasReachedEnd") == 0 || strcmp(name, "ILVideo_createEncoder") == 0 ||
+            strcmp(name, "ILVideo_destroyEncoder") == 0 || strcmp(name, "ILVideo_encoderCloseFile") == 0 ||
+            strcmp(name, "ILVideo_SaveBitmap") == 0 || strcmp(name, "ILVIdeo_GetCameraNames") == 0 ||
+            strcmp(name, "ILVideo_GetAudioDuration") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * FLE_RT_PROC_STEP;
+    }
     if (fle_imp_GlobalMemoryStatusEx != NULL && strcmp(name, "GlobalMemoryStatusEx") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0))
         return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_GLOBAL_MEMORY_STATUS_EX * FLE_RT_PROC_STEP;

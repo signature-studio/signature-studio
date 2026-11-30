@@ -30,6 +30,7 @@
 int fle_win_frame_margins(uint64_t hwnd, int32_t m[4]) __attribute__((weak));
 int fle_win_window_region_box(uint64_t hwnd, int32_t *l, int32_t *t, int32_t *r, int32_t *b) __attribute__((weak));
 int fle_win_has_unc_paint(void) __attribute__((weak));
+int fle_win_paint_active(void) __attribute__((weak));
 int fle_il_drag_overlay(int32_t *x, int32_t *y, uint32_t *alpha, const fle_rsurf **surf) __attribute__((weak));
 
 /* the size of the virtual screen as fle_desk_scene took it (fle_screen.h, decision 0212: a value of the run, and it can change while the engine runs); the origin of the screen is (FLE_MONITOR_LEFT, FLE_MONITOR_TOP).
@@ -555,11 +556,20 @@ static void build_desc(void)
         /* decision 0244: the words of the extended frame (the inner rectangle the frame does not reach) and of the window region, with the other layer words: the line still ends with the class and the title */
         if (cur[i].lflags & LF_GLASS) snprintf(gl, sizeof gl, " glass(%d,%d,%d,%d)", cur[i].gx0, cur[i].gy0, cur[i].gx1, cur[i].gy1);
         if (cur[i].cl != 0 || cur[i].ct != 0 || cur[i].cr != (int32_t)cur[i].w || cur[i].cb != (int32_t)cur[i].h) snprintf(rg, sizeof rg, " region(%d,%d,%d,%d)", cur[i].cl, cur[i].ct, cur[i].cr, cur[i].cb);
-        d += snprintf(d, sizeof desc - (size_t)(d - desc), "lid %u at (%d, %d) %ux%u style 0x%08x%s%s%s%s%s%s alpha %u key %06x class \"%s\" title \"%s\"\n", cur[i].lid, cur[i].x, cur[i].y, cur[i].w, cur[i].h, cur[i].style, cur[i].layered ? " layered" : "", (cur[i].lflags & LF_PREMUL) ? " premultiplied" : "",
-                      (cur[i].lflags & LF_ALPHA) ? " alpha" : "", (cur[i].lflags & LF_KEY) ? " key" : "", gl, rg, cur[i].alpha, cur[i].key, cn, tt);
+        {
+            size_t rem = sizeof desc - (size_t)(d - desc);
+            int n = snprintf(d, rem, "lid %u at (%d, %d) %ux%u style 0x%08x%s%s%s%s%s%s alpha %u key %06x class \"%s\" title \"%s\"\n", cur[i].lid, cur[i].x, cur[i].y, cur[i].w, cur[i].h, cur[i].style, cur[i].layered ? " layered" : "", (cur[i].lflags & LF_PREMUL) ? " premultiplied" : "",
+                             (cur[i].lflags & LF_ALPHA) ? " alpha" : "", (cur[i].lflags & LF_KEY) ? " key" : "", gl, rg, cur[i].alpha, cur[i].key, cn, tt);
+
+            if (n < 0 || (size_t)n >= rem) {
+                d = desc + sizeof desc - 1u;
+                break;
+            }
+            d += (size_t)n;
+        }
         if ((size_t)(d - desc) >= sizeof desc - 300u) break;
     }
-    if (fle_win_child_lines) fle_win_child_lines(d, sizeof desc - (size_t)(d - desc));
+    if (fle_win_child_lines && (size_t)(d - desc) < sizeof desc) fle_win_child_lines(d, sizeof desc - (size_t)(d - desc));
 }
 
 EMSCRIPTEN_KEEPALIVE const fle_desk_state *fle_desk_compose(void)
@@ -822,7 +832,7 @@ void fle_desk_mark_dirty(void)
 EMSCRIPTEN_KEEPALIVE int fle_desk_scene_dirty(void)
 {
     if (!(n_su != 0 || scene_layout_dirty || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
-    if (fle_win_has_unc_paint && fle_win_has_unc_paint()) return 2;
+    if ((fle_win_paint_active && fle_win_paint_active()) || (fle_win_has_unc_paint && fle_win_has_unc_paint())) return 2;
     return 1;
 }
 
@@ -886,8 +896,16 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
         o->y = (uint32_t)(int32_t)(c->y - FLE_MONITOR_TOP);
         o->w = c->w;
         o->h = c->h;
-        o->bits = (uint32_t)(uintptr_t)c->surf->bits;
-        o->stride = (uint32_t)c->surf->stride;
+        /* Publish the frozen per-window shadow snapshot `sh` (updated only inside fle_desk_scene under !gate.busy)
+         * rather than the live mutable surface c->surf->bits so render-worker's gl.texSubImage2D never tears
+         * against concurrent guest painting in SharedArrayBuffer (0 extra allocs, 0 extra copies). */
+        if (sh != NULL) {
+            o->bits = (uint32_t)(uintptr_t)sh;
+            o->stride = c->w * 4u;
+        } else {
+            o->bits = (uint32_t)(uintptr_t)c->surf->bits;
+            o->stride = (uint32_t)c->surf->stride;
+        }
         o->layer = (c->layered ? FLE_SCENE_LAYERED : 0u) | (c->lflags & (LF_ALPHA | LF_KEY | LF_PREMUL));
         o->alpha = c->alpha;
         o->key = c->key;

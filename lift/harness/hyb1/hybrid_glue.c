@@ -85,26 +85,8 @@ __attribute__((used, noinline)) uint64_t fle_hyb_gs_ld8(uint64_t off) { return f
 /* fle_hyb_buf[4] lives in fle_ctx (+0x300) via fle_sse.h; fle_hyb_cnt stays process-global telemetry. */
 unsigned long long fle_hyb_cnt[4];
 
-/* how often each kind of operation took the slow path (printed at exit when FLE_HYB_STATS is set) */
-static unsigned long long fle_hyb_mx_n[128];
-static void fle_hyb_mx_report(void)
-{
-    int k;
-    unsigned long long t = 0;
-    for (k = 0; k < 128; k++) t += fle_hyb_mx_n[k];
-    fprintf(stderr, "hyb-cross: compiled->C function %llu, compiled->C runtime(import/dispatch) %llu, C->compiled %llu\n", fle_hyb_cnt[0], fle_hyb_cnt[1], fle_hyb_cnt[2]);
-    fprintf(stderr, "hyb-mx slow path: total %llu\n", t);
-    for (k = 0; k < 128; k++) if (fle_hyb_mx_n[k]) fprintf(stderr, "  kind %d: %llu\n", k, fle_hyb_mx_n[k]);
-}
-__attribute__((constructor)) static void fle_hyb_mx_init(void)
-{
-    if (FLE_TEST_GETENV("FLE_HYB_STATS")) atexit(fle_hyb_mx_report);
-}
-
 __attribute__((used, noinline)) void fle_hyb_mx(int kind, int imm) {
     fle_xmm d = fle_hyb_buf[0], s = fle_hyb_buf[1], r = d;
-    if (kind >= 0 && kind < 128) fle_hyb_mx_n[kind]++;
-    { static int dbg; if (FLE_TEST_GETENV("FLE_HYB_DBG") && dbg < 12) { dbg++; fprintf(stderr, "hyb-mx kind %d imm %d d=%016llx %016llx s=%016llx %016llx\n", kind, imm, (unsigned long long)d.u64[0], (unsigned long long)d.u64[1], (unsigned long long)s.u64[0], (unsigned long long)s.u64[1]); } }
     switch (kind) {
     case 0: r = fle_mx_addss(d, s); break;
     case 1: r = fle_mx_addsd(d, s); break;

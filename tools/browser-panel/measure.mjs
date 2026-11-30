@@ -121,7 +121,13 @@ export function overlapArea(a, b) {
   return w > 0 && h > 0 ? w * h : 0;
 }
 /** the grid points (2 CSS px) of each front rectangle, shrunk by 2 CSS px on each side: the number of them, and of those where elementFromPoint gives the face (the mark FACE_ATTR) */
-const HIT_POINTS = (rects) => `(() => { const s = document.getElementById('stage').getBoundingClientRect(); let points = 0, hits = 0; for (const r of ${JSON.stringify(rects)}) { for (let x = r.x + 2; x <= r.x + r.w - 2; x += 2) for (let y = r.y + 2; y <= r.y + r.h - 2; y += 2) { points++; const e = document.elementFromPoint(Math.floor(s.x + x), Math.floor(s.y + y)); if (e && e.hasAttribute('data-fl-webview2')) hits++; } } return { points, hits }; })()`;
+const HIT_POINTS = (rects) => {
+  const safe = rects
+    .map((r) => [Number(r.x), Number(r.y), Number(r.w), Number(r.h)])
+    .filter((a) => a.every(Number.isFinite));
+  const lit = safe.map(([x, y, w, h]) => `[${x},${y},${w},${h}]`).join(',');
+  return `(() => { const s = document.getElementById('stage').getBoundingClientRect(); let points = 0, hits = 0; for (const [rx, ry, rw, rh] of [${lit}]) { for (let x = rx + 2; x <= rx + rw - 2; x += 2) for (let y = ry + 2; y <= ry + rh - 2; y += 2) { points++; const e = document.elementFromPoint(Math.floor(s.x + x), Math.floor(s.y + y)); if (e && e.hasAttribute('data-fl-webview2')) hits++; } } return { points, hits }; })()`;
+};
 /** the tagName of the element 4 CSS px inside the bottom edge of the rectangle r (the middle of its width) */
 const BOTTOM_HIT = (r) => `(() => { const s = document.getElementById('stage').getBoundingClientRect(); const e = document.elementFromPoint(Math.floor(s.x + ${r.x + r.w / 2}), Math.floor(s.y + ${r.y + r.h - 4})); return e ? e.tagName : null; })()`;
 const round3 = (r) => ({ x: Math.round(r.x * 1000) / 1000, y: Math.round(r.y * 1000) / 1000, w: Math.round(r.w * 1000) / 1000, h: Math.round(r.h * 1000) / 1000 });

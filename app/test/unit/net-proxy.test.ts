@@ -1,0 +1,187 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  WV2_BRIDGE_PATH,
+  handleNetRelay,
+  handleWv2BridgeScript,
+  handleWv2Proxy,
+  isAllowedUpstreamHost,
+  parseWv2ProxyPath,
+  rewriteWv2Css,
+  rewriteWv2Html,
+  toWv2ProxyUrl,
+  validateUpstreamUrl,
+} from '../../shared/net-proxy.ts';
+
+describe('net-proxy allowlist and SSRF protection', () => {
+  it('allows Image-Line, FL Cloud, ProducerCloud, and Google Fonts hosts only', () => {
+    expect(isAllowedUpstreamHost('sounds.cloud.image-line.com')).toBe(true);
+    expect(isAllowedUpstreamHost('support.image-line.com')).toBe(true);
+    expect(isAllowedUpstreamHost('www.image-line.com')).toBe(true);
+    expect(isAllowedUpstreamHost('gopher-fls.image-line.com')).toBe(true);
+    expect(isAllowedUpstreamHost('cdn.producercloud-secure.b-cdn.net')).toBe(true);
+    expect(isAllowedUpstreamHost('fonts.gstatic.com')).toBe(true);
+  });
+
+  it('blocks IPs, localhost, credentials, non-standard ports, and suffix spoofing', () => {
+    for (const bad of [
+      '169.254.169.254',
+      '127.0.0.1',
+      'localhost',
+      'evil-image-line.com',
+      'image-line.com.evil.org',
+      'image-line.com.',
+      '[::1]',
+      'internal.local',
+    ]) {
+      expect(isAllowedUpstreamHost(bad), bad).toBe(false);
+    }
+    expect(validateUpstreamUrl('https://user:pass@support.image-line.com/api')).toBeNull();
+    expect(validateUpstreamUrl('https://support.image-line.com:8443/api')).toBeNull();
+    expect(validateUpstreamUrl('file:///etc/passwd')).toBeNull();
+    expect(validateUpstreamUrl('javascript:alert(1)')).toBeNull();
+    expect(validateUpstreamUrl('https://169.254.169.254/latest/meta-data')).toBeNull();
+  });
+
+  it('round-trips allowlisted URLs through /_wv2/<host>/<path>', () => {
+    const proxied = toWv2ProxyUrl('https://sounds.cloud.image-line.com/fl-studio?q=abc#top');
+    expect(proxied).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio?q=abc#top');
+    const parsed = parseWv2ProxyPath('/_wv2/sounds.cloud.image-line.com/fl-studio', '?q=abc');
+    expect(parsed?.host).toBe('sounds.cloud.image-line.com');
+    expect(parsed?.url.toString()).toBe('https://sounds.cloud.image-line.com/fl-studio?q=abc');
+    expect(toWv2ProxyUrl('https://evil.example/x')).toBeNull();
+    expect(parseWv2ProxyPath('/_wv2/169.254.169.254/latest', '')).toBeNull();
+  });
+});
+
+describe('POST /_net WinINet HTTP relay', () => {
+  it('relays allowlisted HTTPS requests with real status, headers, and binary body', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = new Headers(init?.headers);
+      expect(hdrs.get('authorization')).toBe('Bearer tok123');
+      expect(hdrs.get('cf-connecting-ip')).toBeNull();
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        statusText: 'OK',
+        headers: { 'Content-Type': 'application/json', 'X-Custom': 'yes' },
+      });
+    });
+    const req = new Request('https://app.example/_net', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://app.example', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({
+        method: 'GET',
+        url: 'https://support.image-line.com/action/api/fl-cloud-state',
+        headers: { Authorization: 'Bearer tok123', 'CF-Connecting-IP': '1.2.3.4' },
+      }),
+    });
+    const res = await handleNetRelay(req, fetcher);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Net-Status')).toBe('200');
+    expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]));
+    const decodedHdrs = JSON.parse(atob(res.headers.get('X-Net-Headers') ?? '')) as [string, string][];
+    expect(decodedHdrs.some(([k, v]) => k.toLowerCase() === 'x-custom' && v === 'yes')).toBe(true);
+  });
+
+  it('rejects non-POST, cross-origin, disallowed host, and redirect to disallowed host (SSRF)', async () => {
+    const getRes = await handleNetRelay(new Request('https://app.example/_net', { method: 'GET' }));
+    expect(getRes.status).toBe(405);
+
+    const crossRes = await handleNetRelay(
+      new Request('https://app.example/_net', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+        body: '{}',
+      }),
+    );
+    expect(crossRes.status).toBe(403);
+
+    const ssrfRes = await handleNetRelay(
+      new Request('https://app.example/_net', {
+        method: 'POST',
+        body: JSON.stringify({ method: 'GET', url: 'http://169.254.169.254/latest/meta-data' }),
+      }),
+    );
+    expect(ssrfRes.status).toBe(403);
+
+    const redirFetcher = vi.fn(
+      async () => new Response(null, { status: 302, headers: { Location: 'https://evil.example/steal' } }),
+    );
+    const redirRes = await handleNetRelay(
+      new Request('https://app.example/_net', {
+        method: 'POST',
+        body: JSON.stringify({ method: 'GET', url: 'https://support.image-line.com/redirect/me' }),
+      }),
+      redirFetcher,
+    );
+    expect(redirRes.status).toBe(200);
+    expect(redirRes.headers.get('X-Net-Status')).toBe('0');
+    expect(redirRes.headers.get('X-Net-Error-Code')).toBe('-2');
+
+    const failFetcher = vi.fn(async () => {
+      throw new Error('connect ECONNREFUSED');
+    });
+    const failRes = await handleNetRelay(
+      new Request('https://app.example/_net', {
+        method: 'POST',
+        body: JSON.stringify({ method: 'GET', url: 'https://streamer.image-line.com/stream/download' }),
+      }),
+      failFetcher,
+    );
+    expect(failRes.status).toBe(200);
+    expect(failRes.headers.get('X-Net-Status')).toBe('0');
+    expect(failRes.headers.get('X-Net-Error-Code')).toBe('-1');
+  });
+});
+
+describe('same-origin /_wv2/ reverse proxy and bridge', () => {
+  it('rewrites HTML URLs, injects /_wv2-bridge.js, strips X-Frame-Options/CF cookies, and preserves COEP+CORP', async () => {
+    let seenCookie: string | null = null;
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenCookie = new Headers(init?.headers).get('cookie');
+      return new Response(
+        '<!doctype html><html><head><link rel="stylesheet" href="/app.css"></head><body><a href="https://www.image-line.com/fl-studio/buy-now/">Buy</a><img src="/logo.png"></body></html>',
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'X-Frame-Options': 'DENY',
+            'Content-Security-Policy': "frame-ancestors 'none'",
+            'Set-Cookie': 'sid=abc; Domain=.image-line.com; Path=/; HttpOnly',
+          },
+        },
+      );
+    });
+    const req = new Request('https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio', {
+      headers: { Cookie: 'CF_Authorization=secret.jwt.token; sid=abc' },
+    });
+    const res = await handleWv2Proxy(req, fetcher);
+    expect(res.status).toBe(200);
+    expect(seenCookie).toBe('sid=abc');
+    expect(res.headers.get('X-Frame-Options')).toBeNull();
+    expect(res.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(res.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(res.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+    const html = await res.text();
+    expect(html).toContain(`<script src="${WV2_BRIDGE_PATH}" data-wv2-host="sounds.cloud.image-line.com"></script>`);
+    expect(html).toContain('href="/_wv2/sounds.cloud.image-line.com/app.css"');
+    expect(html).toContain('href="/_wv2/www.image-line.com/fl-studio/buy-now/"');
+    expect(html).toContain('src="/_wv2/sounds.cloud.image-line.com/logo.png"');
+  });
+
+  it('rewrites CSS url(...) references cleanly and serves bridge script with isolation headers', async () => {
+    expect(
+      rewriteWv2Css(
+        'body{background:url("/bg.png");font:url(https://fonts.gstatic.com/a.woff2);x:url(data:image/png;base64,AA)}',
+        'sounds.cloud.image-line.com',
+      ),
+    ).toBe(
+      'body{background:url("/_wv2/sounds.cloud.image-line.com/bg.png");font:url(/_wv2/fonts.gstatic.com/a.woff2);x:url(data:image/png;base64,AA)}',
+    );
+    expect(rewriteWv2Html('<p>plain</p>', 'www.image-line.com')).toContain(`src="${WV2_BRIDGE_PATH}"`);
+    const bridgeRes = handleWv2BridgeScript();
+    expect(bridgeRes.status).toBe(200);
+    expect(bridgeRes.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(await bridgeRes.text()).toContain('window.chrome.webview');
+  });
+});

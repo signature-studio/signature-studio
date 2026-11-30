@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeText, resourceOf, webView2Message } from '../../src/engine/webview2-log.ts';
 import {
-  buildExternalCard,
-  buildOfflineCard,
   dirOf,
   FACE_ATTR,
+  FACE_BACKGROUND,
   FACE_ID_ATTR,
   FULLY_OCCLUDED_CLIP,
   faceClipPath,
@@ -25,7 +24,14 @@ class FakeNode {
   readonly style: Record<string, string> = {};
   readonly attrs = new Map<string, string>();
   title = '';
+  src = '';
   srcdoc = '';
+  readonly posted: unknown[] = [];
+  readonly contentWindow = {
+    postMessage: (m: unknown) => {
+      this.posted.push(m);
+    },
+  };
   private readonly listeners = new Map<string, (() => void)[]>();
   constructor(tag: string) {
     this.tag = tag;
@@ -50,6 +56,7 @@ class FakeNode {
   removeAttribute(k: string): void {
     this.attrs.delete(k);
     if (k === 'srcdoc') this.srcdoc = '';
+    if (k === 'src') this.src = '';
   }
   addEventListener(type: string, fn: () => void): void {
     const list = this.listeners.get(type) ?? [];
@@ -171,28 +178,6 @@ describe('the face of the Browser panel (Issue #1362)', () => {
     });
   });
 
-  it('builds a CSP-compliant external-link card with escaped URL and Open in browser button', () => {
-    const card = buildExternalCard('https://sounds.image-line.com/?a=1&b="x"');
-    expect(card.styles.length).toBe(1);
-    expect(card.markup).toContain('id="wv2-open-ext"');
-    expect(card.markup).toContain('ブラウザで開く');
-    expect(card.markup).toContain('sounds.image-line.com');
-    expect(card.markup).toContain('&amp;b=&quot;x&quot;');
-    expect(card.markup).not.toContain('<script');
-    expect(card.markup).not.toContain('<style');
-    expect(card.markup).not.toMatch(/\sstyle=/i);
-  });
-
-  it('builds a CSP-compliant Signature Studio dark offline card for unnavigated controllers', () => {
-    const card = buildOfflineCard();
-    expect(card.styles.length).toBe(1);
-    expect(card.markup).toContain('Signature Studio');
-    expect(card.markup).toContain('オフラインモード');
-    expect(card.markup).not.toContain('<script');
-    expect(card.markup).not.toContain('<style');
-    expect(card.markup).not.toMatch(/\sstyle=/i);
-  });
-
   it('takes the style blocks out of the markup (the page makes them style sheets: the CSP refuses inline styles)', () => {
     const html =
       '<!DOCTYPE html>\n<html>\n<head>\n<style type="text/css">\n  body { color: red; }\n</style>\n<style>p{}</style>\n</head>\n<body><p>b</p></body></html>';
@@ -304,11 +289,13 @@ describe('multi-WebView2 per-controller isolation', () => {
     expect(frame1.attrs.get(FACE_ID_ATTR)).toBe('1');
     expect(frame1.style.left).toBe('0px');
     expect(frame1.style.width).toBe('320px');
-    expect(frame1.srcdoc).toContain('sounds.image-line.com');
+    expect(frame1.src).toBe('/_wv2/sounds.image-line.com/');
+    expect(frame1.srcdoc).toBe('');
     expect(frame2.attrs.get(FACE_ID_ATTR)).toBe('2');
     expect(frame2.style.left).toBe('400px');
     expect(frame2.style.width).toBe('600px');
-    expect(frame2.srcdoc).toContain('www.image-line.com/buy');
+    expect(frame2.src).toBe('/_wv2/www.image-line.com/buy');
+    expect(frame2.srcdoc).toBe('');
 
     // Closing controller 2 destroys ONLY controller 2's wrapper & iframe; controller 1 stays untouched at its exact bounds!
     face.handle({ t: 'webview2', id: 2, op: 'close' });
@@ -319,14 +306,16 @@ describe('multi-WebView2 per-controller isolation', () => {
     expect(root.children[0]!.children[0]!.style.width).toBe('320px');
   });
 
-  it('renders styled offline card immediately on bounds before Navigate and toggles visibility on full occlusion', () => {
+  it('creates a bare iframe with ZERO synthetic offline card on bounds, queues exec/post until load, and toggles occlusion cleanly', () => {
     const root = new FakeNode('div');
     const loaded = vi.fn();
+    const openExternal = vi.fn();
     const face = new WebView2Face(root as unknown as HTMLElement, {
       scale: () => 1,
       resource: async () => null,
       loaded,
       posted: () => {},
+      openExternal,
       log: () => {},
     });
 
@@ -342,9 +331,27 @@ describe('multi-WebView2 per-controller isolation', () => {
       originY: 230,
     });
     const frame = root.children[0]!.children[0]!;
-    expect(frame.srcdoc).toContain('Signature Studio');
-    expect(frame.srcdoc).toContain('オフラインモード');
+    expect(frame.style.background).toBe(FACE_BACKGROUND);
+    expect(frame.srcdoc).toBe('');
+    expect(frame.src).toBe('');
     expect(loaded).not.toHaveBeenCalled();
+
+    // Untruncated handleOp navigates allowlisted online URLs via /_wv2/ and flushes queued exec/post on load
+    face.handleOp({ id: 2, op: 'navigate', seq: 0, data: 'https://sounds.cloud.image-line.com/fl-studio?q=abc' });
+    expect(frame.src).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio?q=abc');
+    face.handleOp({ id: 2, op: 'exec', seq: 7, data: 'window.flHelper.onTokenExchange("tok")' });
+    face.handleOp({ id: 2, op: 'post', seq: 0, data: '{"ready":true}' });
+    expect(frame.posted.length).toBe(0);
+    frame.emit('load');
+    expect(loaded).toHaveBeenCalledWith(2);
+    expect(frame.posted).toEqual([
+      { __wv2: 'post', payload: '{"ready":true}' },
+      { __wv2: 'exec', seq: 7, script: 'window.flHelper.onTokenExchange("tok")' },
+    ]);
+
+    // Non-allowlisted external http(s):// opens directly in real browser tab with zero custom card
+    face.handleOp({ id: 2, op: 'navigate', seq: 0, data: 'https://example.org/docs' });
+    expect(openExternal).toHaveBeenCalledWith('https://example.org/docs');
 
     // Full occlusion hides iframe via valid CSS inset(100%) + visibility/pointer-events (never Chrome-rejected path(evenodd, ""))
     face.handle({ t: 'webview2', id: 2, op: 'front', rects: [800, 200, 1400, 900] });

@@ -366,3 +366,4 @@ kernel32.dll CreateSemaphoreW fle_imp_CreateSemaphoreW
 kernel32.dll ReleaseSemaphore fle_imp_ReleaseSemaphore
 # OLE drag-and-drop (runtime/fle_ole.c): IDropTarget::DragEnter/Drop release STGMEDIUM returned by IDataObject::GetData
 ole32.dll ReleaseStgMedium fle_imp_ReleaseStgMedium
+ole32.dll CreateStreamOnHGlobal fle_imp_CreateStreamOnHGlobal

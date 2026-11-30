@@ -541,3 +541,102 @@ fn without_the_dispatch_addresses_the_module_has_no_table_and_calls_the_dispatch
     let (wasm_again, ..) = build(true);
     assert_eq!(comp_on.wasm, wasm_again);
 }
+
+#[test]
+fn local_dispatch_handles_nonfitting_targets_without_c_dispatch() {
+    if !have("node") {
+        eprintln!("SKIPPED node: not installed");
+        return;
+    }
+    let offs: [u32; 5] = [0, 0x100, 0x120, 0x140, 0x160];
+    let img = pe(&[
+        (offs[0], &F),
+        (offs[1], &T1),
+        (offs[2], &T2),
+        (offs[3], &T3),
+        (offs[4], &T4),
+    ]);
+    let vas: Vec<u64> = offs.iter().map(|o| 0x401000 + *o as u64).collect();
+    let mut cfg = conf(&vas, true);
+    cfg.dispatch_export = Some("direct_call_test".into());
+    let comp = compile(&img, &vas, &[], &cfg).unwrap_or_else(|e| panic!("compile: {e}"));
+    let t3 = vas[3];
+    let f_va = vas[0];
+    assert!(
+        comp.report
+            .rows
+            .iter()
+            .find(|r| r.va == t3)
+            .unwrap()
+            .indirect
+            .starts_with("nofit:"),
+        "T3 must miss ti_helper so it exercises local_dispatch"
+    );
+
+    let dir = std::env::temp_dir().join(format!("fe-wasmgen-local-disp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("t.wasm"), &comp.wasm).unwrap();
+    let js = format!(
+        r#"
+const fs = require('fs');
+const mem = new WebAssembly.Memory({{ initial: 16, maximum: 32768, shared: true }});
+const dv = new DataView(mem.buffer);
+const m = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const R = 0x2000, PC = 0x2348, LIM = 0x2350, LAND = 0x2358, HOOK = 0x3318;
+let dispatches = 0, slices = 0;
+const imports = {{ c: {{ memory: mem, __tls_base: new WebAssembly.Global({{ value: 'i32', mutable: true }}, 0) }} }};
+for (const i of WebAssembly.Module.imports(m)) {{
+  if (i.kind !== 'function') continue;
+  imports[i.module] = imports[i.module] || {{}};
+  imports[i.module][i.name] = () => {{ throw new Error('unexpected ' + i.module + '.' + i.name); }};
+}}
+imports.c.fle_hyb_slice = () => {{ slices++; }};
+imports.c.fle_hyb_dispatch = (va) => {{
+  dispatches++;
+  if (!inst.exports.direct_call_test(Number(va & 0xffffffffn), 1)) {{
+    dv.setBigUint64(R, 0xdeadn, true);
+  }}
+}};
+const inst = new WebAssembly.Instance(m, imports);
+function run(target, a, c, landing, hook, count, limit) {{
+  for (let r = 0; r < 16; r++) dv.setBigUint64(R + 8 * r, 0n, true);
+  dv.setBigUint64(R + 8 * 1, BigInt(target), true);
+  dv.setBigUint64(R + 8 * 2, BigInt(a), true);
+  dv.setBigUint64(R + 8 * 8, 0n, true);
+  dv.setBigUint64(R + 8 * 9, BigInt(c), true);
+  dv.setBigUint64(R + 8 * 4, {ENTRY_RSP}n, true);
+  dv.setBigUint64(PC, BigInt(count), true);
+  dv.setBigUint64(LIM, BigInt(limit), true);
+  dv.setUint32(LAND, landing, true);
+  dv.setUint32(HOOK, hook, true);
+  dispatches = 0; slices = 0;
+  const ok = inst.exports.direct_call_test({f_va}, 0);
+  if (ok !== 1) throw new Error('entry miss');
+  return {{ rax: dv.getBigUint64(R, true), count: dv.getBigUint64(PC, true), dispatches, slices }};
+}}
+const fast = run({t3}, 42, 1000, 0, 0, 100, 1000);
+if (fast.dispatches !== 0 || fast.rax !== 1042n || fast.count !== 101n || fast.slices !== 0)
+  throw new Error('fast mismatch: ' + JSON.stringify(fast, (_, v) => typeof v === 'bigint' ? v.toString() : v));
+const sliced = run({t3}, 7, 5, 0, 0, 100, 101);
+if (sliced.dispatches !== 0 || sliced.rax !== 12n || sliced.count !== 101n || sliced.slices !== 1)
+  throw new Error('sliced mismatch: ' + JSON.stringify(sliced, (_, v) => typeof v === 'bigint' ? v.toString() : v));
+const withLanding = run({t3}, 42, 1000, 1, 0, 100, 1000);
+if (withLanding.dispatches !== 1 || withLanding.rax !== 1042n || withLanding.count !== 101n)
+  throw new Error('landing fallback mismatch');
+const withHook = run({t3}, 42, 1000, 0, 1, 100, 1000);
+if (withHook.dispatches !== 1 || withHook.rax !== 1042n)
+  throw new Error('hook fallback mismatch');
+const unknown = run(0x999999, 1, 2, 0, 0, 100, 1000);
+if (unknown.dispatches !== 1 || unknown.rax !== 0xdeadn + 2n)
+  throw new Error('unknown fallback mismatch');
+"#
+    );
+    std::fs::write(dir.join("run.cjs"), js).unwrap();
+    let o = Command::new("node")
+        .arg(dir.join("run.cjs"))
+        .arg(dir.join("t.wasm"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
+}

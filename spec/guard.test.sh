@@ -67,6 +67,13 @@ printf 'let _ = Command::new("python3");\n' > "$T/lift/crates/fe-lift/tests/py.r
 printf 'run: echo "::add-mask::a"\n' > "$T/.github/workflows/mk.yml"; ( cd "$T" && ok "scan: add-mask detected in workflows" "$(rc bash "$g/scan.sh" .github/workflows/mk.yml)" 1 )
 printf 'cat <<EOT > app/wrangler.jsonc\n' > "$T/tools/w.txt"; ( cd "$T" && ok "scan: wrangler write detected" "$(rc bash "$g/scan.sh" tools/w.txt)" 1 )
 printf 'const t = readFileSync("app/wrangler.jsonc");\n' > "$T/tools/r.txt"; ( cd "$T" && ok "scan: wrangler read allowed" "$(rc bash "$g/scan.sh" tools/r.txt)" 0 )
+# L-107 zero-copy rendering guard checks
+printf 'const img = ctx.createImageData(10, 10);\n' > "$T/app/src/zc1.ts"; ( cd "$T" && ok "scan: L-107 createImageData blocked in app/src" "$(rc bash "$g/scan.sh" app/src/zc1.ts)" 1 )
+printf 'const px = ctx.getImageData(0, 0, 10, 10);\n' > "$T/app/src/zc2.ts"; ( cd "$T" && ok "scan: L-107 getImageData blocked in app/src" "$(rc bash "$g/scan.sh" app/src/zc2.ts)" 1 )
+printf 'ctx.putImageData(img, 0, 0);\n' > "$T/app/src/zc3.ts"; ( cd "$T" && ok "scan: L-107 putImageData blocked in app/src" "$(rc bash "$g/scan.sh" app/src/zc3.ts)" 1 )
+printf 'const c = off.getContext("2d", { willReadFrequently: true });\n' > "$T/app/src/zc4.ts"; ( cd "$T" && ok "scan: L-107 willReadFrequently blocked in app/src" "$(rc bash "$g/scan.sh" app/src/zc4.ts)" 1 )
+printf 'import { fle_b2d_flush } from "./b2d-skia.ts";\n' > "$T/app/src/zc5.ts"; ( cd "$T" && ok "scan: L-107 b2d-skia/fle_b2d_flush blocked in app/src" "$(rc bash "$g/scan.sh" app/src/zc5.ts)" 1 )
+printf 'gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, heap, off);\n' > "$T/app/src/zc_ok.ts"; ( cd "$T" && ok "scan: L-107 zero-copy WebGL2 texSubImage2D passes" "$(rc bash "$g/scan.sh" app/src/zc_ok.ts)" 0 )
 ok "app/wrangler.jsonc tracked and not ignored" "$(git -C "$here/.." ls-files --error-unmatch app/wrangler.jsonc >/dev/null 2>&1 && echo yes)" yes
 ok "guard/ does not reference paths outside repo" "$(grep -nE '\$HOME|~/|systemctl|/\.local/|/\.config/|/tmp|TMPDIR|mktemp' "$g"/*.sh | wc -l)" 0
 ( cd "$here/.." && ok "ci/artifacts.lock clean under scan.sh" "$(bash guard/scan.sh ci/artifacts.lock 2>/dev/null | wc -l | tr -d ' ')" 0 )

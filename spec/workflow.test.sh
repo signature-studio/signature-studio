@@ -16,7 +16,7 @@ WF=$top/.github/workflows
 ACT=$top/.github/actions
 REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
-ACTIONS=(setup-r2 run-e2e deploy-worker)
+ACTIONS=(setup-r2 run-e2e run-perf-gate deploy-worker)
 
 # 1. Presence of 4 Policy-compliant workflows & 3 Composite Actions; removal of legacy/policy-violating files
 for f in "${REQUIRED[@]}"; do
@@ -113,15 +113,24 @@ ok "app/wrangler.jsonc enables preview_urls with workers_dev=false and fail-clos
   "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),c.previews?.r2_buckets?.some(b=>b.binding==="ASSETS_BUCKET")].join("|"))' "$top/app/wrangler.jsonc")" \
   "true|true|true|true|true"
 
-# 7c. Zero-emsdk toolchain cache, fast R2 build caches, Rust fmt/clippy gates & LEFTHOOK=0
-ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-c-only-v1 + clang-20" \
-  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.key // "") | startswith("wasm-tc-c-only-v1-"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.uses // "") == "emscripten-core/setup-emsdk@v16") | .if | contains("steps.wasm-tc.outputs.cache-hit != '\''true'\''")][0]), ([.jobs["build-engine"].steps[] | select((.run // "") | contains("clang-20"))] | length >= 1)] | join("|")' "$T/engine-build.yml.json")" \
-  "true|true|true"
-ok "engine-build.yml caches .br-cache, vst-ext (ott/serum2/vital), and hyb/cache" \
-  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/engine-build.yml.json")" \
-  "true|true|true"
+# 7c. Zero-emsdk toolchain cache (C + C++ headers for native SIMD Blend2D), fast R2 build caches, Rust fmt/clippy gates & LEFTHOOK=0
+ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-c-cxxhdr-v2 + clang-20 + c++/v1 headers" \
+  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.key // "") | startswith("wasm-tc-c-cxxhdr-v2-"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.uses // "") == "emscripten-core/setup-emsdk@v16") | .if | contains("steps.wasm-tc.outputs.cache-hit != '\''true'\''")][0]), ([.jobs["build-engine"].steps[] | select((.run // "") | contains("clang-20"))] | length >= 1), ([.jobs["build-engine"].steps[] | select((.run // "") | contains("include/c++/v1"))] | length >= 1)] | join("|")' "$T/engine-build.yml.json")" \
+  "true|true|true|true"
+ok "engine-build.yml caches blend2d archive, b2d1 in obj-cache, .br-cache, vst-ext, and hyb/cache" \
+  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/blend2d-*.tar.gz"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.key // "") | contains("lift/harness/b2d1/**"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/engine-build.yml.json")" \
+  "true|true|true|true|true"
 ok "engine-build.yml enforces Rust fmt + clippy gates (workspace, fe-interp, wasm32)" \
   "$(jq -r '[.jobs["build-engine"].steps[] | .run // ""] | join("\n") | [contains("cargo fmt --manifest-path lift/Cargo.toml --all -- --check"), contains("cargo fmt --manifest-path lift/crates/fe-interp/Cargo.toml -- --check"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml -p fe-rt-rust --target wasm32-unknown-unknown -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings")] | all' "$T/engine-build.yml.json")" \
+  true
+# 7c2. Always-on L-105 Performance Regression Gate wired into BOTH engine-build.yml and app-ci.yml
+for f in engine-build.yml app-ci.yml; do
+  ok "$f runs perf-gate via run-perf-gate action and gates deploy + deploy-preview" \
+    "$(jq -r '[([.jobs["perf-gate"].steps[] | select(.uses == "$/.github/actions/run-perf-gate")] | length == 1), (.jobs.deploy.needs | index("perf-gate") != null), (.jobs["deploy-preview"].needs | index("perf-gate") != null)] | join("|")' "$T/$f.json")" \
+    "true|true|true"
+done
+ok "run-perf-gate action executes tools/perf-gate/run.mjs with GITHUB_STEP_SUMMARY" \
+  "$(jq -r '[.runs.steps[] | .run // ""] | join("\n") | contains("node tools/perf-gate/run.mjs") and contains("GITHUB_STEP_SUMMARY")' "$T/act-run-perf-gate.json")" \
   true
 ok "agent-v2.yml exports LEFTHOOK=0 to prevent hook triggers in headless CI" \
   "$(jq -r '.env.LEFTHOOK' "$AJ")" "0"
@@ -156,11 +165,12 @@ ok "engine-build.yml gates startStalls == 0" "$(grep -c 'startStalls // 0' "$WF/
 ok "workflows & actions: zero add-mask" "$(grep -cF 'add-mask' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "workflows & actions: zero python commands" "$(grep -cE '(^|[^a-zA-Z0-9_])python3?(\s|$)' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 
-# 10. Node syntax & unit tests for Harness V2 modules, task-accept, select-targets, ab-gates, e2e tests
-for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
+# 10. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
+for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
 done
 ok "node --test spec/harness-v2.test.mjs" "$(cd "$top" && node --test spec/harness-v2.test.mjs >/dev/null 2>&1; echo $?)" 0
+ok "node --test spec/perf-gate.test.mjs" "$(cd "$top" && node --test spec/perf-gate.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node --test spec/ab-gates.test.mjs" "$(cd "$top" && node --test spec/ab-gates.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node --test tools/e2e/test/*.test.mjs" "$(cd "$top" && node --test tools/e2e/test/*.test.mjs >/dev/null 2>&1; echo $?)" 0
 

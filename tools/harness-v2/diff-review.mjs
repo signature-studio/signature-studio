@@ -18,8 +18,10 @@ const PROTECTED_CORE_FILES = [
   'spec/guard.test.sh',
   'spec/workflow.test.sh',
   'tools/e2e/judge.jq',
+  'tools/perf-gate/baseline.json',
+  'tools/perf-gate/run.mjs',
+  'tools/perf-gate/eval.mjs',
   'app/src/files/explorer.ts',
-  'app/src/files/mount.ts',
 ];
 
 const EXPECT_SUPPRESS_RE = /^\+[^+].*\b(expectFail|expectStop)\s*:(?!\s*null\b)/;
@@ -31,6 +33,18 @@ const FORBIDDEN_LEGACY_COMPAT_RE =
   /^\+[^+].*(?:\bSUPPORTED_EMSCRIPTEN\b|emscripten-6\.|engine-glue\.js|\bMemoryDirectoryHandle\b)/;
 const POINTLESS_COMPAT_SHIM_RE =
   /^\+[^+].*(?:backwards[- ]?compat|for older builds|legacy fallback|legacy single-(?:controller|face)|fallback for old|compat(?:ibility)? shim)/i;
+// L-106: Zero unauthorized custom UI outside the explicit OPFS dialog; never build offline-mode fallbacks
+const OFFLINE_MODE_RE =
+  /^\+[^+].*(?:オフラインモード|\bbuildOfflineCard\b|\bbuildExternalCard\b|\boffline[- ]?mode\b|you'?re offline|\boffline fallback\b|アプリ内に直接表示できません)/i;
+const UNAUTHORIZED_UI_HTML_RE =
+  /^\+[^+].*(?:role=["'](?:dialog|alertdialog|banner)["']|id=["'](?:open-url-banner|storage-gate|[a-z0-9-]+-(?:banner|card|modal|dialog))["'])/i;
+const APPROVED_HTML_DIALOG_RE = /id=["'](?:loading-modal|filedlg)["']/i;
+const UNAUTHORIZED_UI_TS_RE =
+  /^\+[^+].*(?:#open-url-banner|#storage-gate|wv2-open-ext|EXTERNAL_CARD_CSS|\bshowOpenUrlBanner\b)/;
+// L-107: Zero-copy rendering invariant — forbid pixel copies across JS<->WASM or Main<->Worker boundaries in app/src/
+const PIXEL_COPY_RE =
+  /^\+[^+].*(?:\b(?:createImageData|getImageData|putImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)\s*\(|\bnew\s+ImageData\s*\(|\b(?:willReadFrequently|fle_b2d_flush)\b|getContext\s*\(\s*['"]2d['"]|b2d-skia)/;
+const COMMENT_ONLY_ADDED_RE = /^\+\s*(?:\/\/|\/\*|\*)/;
 
 const JARGON_SKIP_FILES = new Set([
   'tools/harness-v2/agent-policy.md',
@@ -238,13 +252,17 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
       }
     }
 
-    // 6. Product PR modifying guard/ or .github/workflows/ without authorization
+    // 6. Product PR modifying guard/, .github/workflows/, or tools/perf-gate/ without authorization (L-105)
     const touchesProduct = entries.some((x) => x.file.startsWith('app/') || x.file.startsWith('lift/'));
-    if (touchesProduct && (e.file.startsWith('guard/') || e.file.startsWith('.github/workflows/')) && !allowsGateEdit) {
+    if (
+      touchesProduct &&
+      (e.file.startsWith('guard/') || e.file.startsWith('.github/workflows/') || e.file.startsWith('tools/perf-gate/')) &&
+      !allowsGateEdit
+    ) {
       violations.push({
         rule: 'no-self-grading-guard-edit',
         file: e.file,
-        message: `Product change also modifies guard/workflow file ${e.file}; split into separate reviewed harness PR`,
+        message: `Product change also modifies guard/workflow/perf-gate file ${e.file}; split into separate reviewed harness PR`,
       });
     }
 
@@ -288,6 +306,50 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
             rule: 'no-pointless-compat-shim',
             file: e.file,
             message: `Possible pointless backwards-compatibility shim added in ${e.file} (L-103: replace in place and delete old paths): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      }
+    }
+
+    // 10. Block unauthorized custom UI (outside OPFS dialog) and offline-mode fallbacks (L-106)
+    const isAppProductUi =
+      e.file === 'app/index.html' || e.file === 'app/src/style.css' || e.file.startsWith('app/src/');
+    const isOpfsDialogFile =
+      e.file.startsWith('app/src/files/') || e.file === 'app/src/ui/filedlg.ts' || e.file === 'app/src/ui/loading-modal.ts';
+    if (e.kind !== 'D' && isAppProductUi) {
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        if (COMMENT_ONLY_ADDED_RE.test(l)) continue;
+        if (OFFLINE_MODE_RE.test(l)) {
+          violations.push({
+            rule: 'no-unauthorized-custom-ui-or-offline-mode',
+            file: e.file,
+            message: `Forbidden offline-mode UI/fallback in ${e.file} (L-106: solve real online connectivity instead): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        } else if (
+          !isOpfsDialogFile &&
+          ((e.file === 'app/index.html' && UNAUTHORIZED_UI_HTML_RE.test(l) && !APPROVED_HTML_DIALOG_RE.test(l)) ||
+            UNAUTHORIZED_UI_TS_RE.test(l))
+        ) {
+          violations.push({
+            rule: 'no-unauthorized-custom-ui-or-offline-mode',
+            file: e.file,
+            message: `Forbidden custom UI outside explicit OPFS dialog in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+        }
+      }
+    }
+
+    // 11. Block pixel-copy APIs across JS<->WASM / Main<->Worker boundaries in app/src/ (L-107)
+    if (e.kind !== 'D' && e.file.startsWith('app/src/')) {
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        if (COMMENT_ONLY_ADDED_RE.test(l)) continue;
+        if (PIXEL_COPY_RE.test(l)) {
+          violations.push({
+            rule: 'no-pixel-copy-boundary',
+            file: e.file,
+            message: `Forbidden pixel-copy API in ${e.file} (L-107 zero-copy rendering invariant): ${l.slice(1).trim().slice(0, 120)}`,
           });
         }
       }

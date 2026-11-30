@@ -36,6 +36,17 @@ export interface GuestTextNear {
   runs: string[];
 }
 
+export interface InterpStatsEntry {
+  va: string;
+  calls: number;
+  insns: number;
+}
+export interface InterpStats {
+  calls: number;
+  insns: number;
+  top: InterpStatsEntry[];
+}
+
 /** What the page loaded and verified for the engine (transferred to the Worker). `lazy`: the manifest's lazy files, in its order (none when absent); their bytes come later, through shared memory (lazy-file.ts), so they are not transferred. */
 export interface BundleAssets {
   module: WebAssembly.Module;
@@ -73,6 +84,10 @@ export type ToWorker =
   | { cmd: 'webview2-loaded'; id: number }
   /** Issue #1362: a message the page posted to the engine's WebView2 (window.chrome.webview.postMessage in the face's document) */
   | { cmd: 'webview2-message'; json: string }
+  /** Bidirectional untruncated WebView2 reply from page to guest runtime */
+  | { cmd: 'webview2-reply'; id: number; kind: 'message' | 'exec-result' | 'new-window'; seq: number; payload: string }
+  /** Snapshot fe-interp fallback counters (calls, instructions, top-16 hot VAs) */
+  | { cmd: 'interp-stats' }
   /** #1389: the page's answer to a clipboard-read request (the operating system's text, or null when the page could not read it) */
   | { cmd: 'clipboard-text'; id: number; text: string | null }
   /** Issue #1385: the page is left (pagehide): the engine asks the FL main window to close, so FL closes the files it keeps open (the Worker's onExitRequest) */
@@ -206,6 +221,16 @@ export type FromWorker =
   | { t: 'webview2'; id: number; op: 'close' }
   /** Issue #1376: the windows painted over controller `id`'s face: rects is l, t, r, b per window on the guest's screen */
   | { t: 'webview2'; id: number; op: 'front'; rects: number[] }
+  /** Untruncated WebView2 host operation delivered via WasmRuntime handler */
+  | {
+      t: 'webview2-op';
+      id: number;
+      op: 'navigate' | 'nav-html' | 'exec' | 'add-script' | 'post';
+      seq: number;
+      data: string;
+    }
+  /** Snapshot of fe-interp fallback counters (null when build lacks export or engine exited) */
+  | { t: 'interp-stats'; stats: InterpStats | null }
   /** External browser bridge: ShellExecuteW / ShellExecuteA / ShellExecuteExW asked to open a validated http(s):// URL */
   | { t: 'open-url'; url: string }
   /** #1389: the engine's Copy (SetClipboardData, CF_UNICODETEXT): the text the page writes to the operating system's clipboard */
@@ -232,6 +257,13 @@ export type FromWorker =
         idleTicks: number;
         /** times the Worker stopped asking for animation frames because the picture did not change (desk2) */ sleeps: number;
         displayFrames?: number | null;
+        drawMs?: number;
+        uploads?: number;
+        draws?: number;
+        texAllocs?: number;
+        uploadBytes?: number;
+        drawPixels?: number;
+        glCalls?: number;
       };
       at: number[];
       /** render-worker display timestamps (abs ms) */ displayAt?: number[];

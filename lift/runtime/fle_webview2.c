@@ -61,6 +61,22 @@ const fle_rsurf *fle_raster_surface_peek(uint32_t lid) __attribute__((weak));
 /* Issue #1483 (fle_win.c): the zero pixels of the client rectangle of window h take the colour rgb in its top-level window's surface; the number given the colour */
 uint64_t fle_win_fill_unpainted(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t rgb) __attribute__((weak));
 
+/* Untruncated bidirectional JS host imports (app/src/engine/wasm-runtime.ts & pthread-worker.ts):
+ * op: 1=navigate, 2=nav-html, 3=exec, 4=add-script, 5=post.
+ * poll meta_out[3] = { id, kind (1=message, 2=exec-result, 3=new-window), seq }; returns byte length or -1 when empty. */
+extern void fle_js_wv2_op(uint32_t id, uint32_t op, uint32_t seq, const char *utf8, uint32_t len);
+extern int fle_js_wv2_poll(uint32_t *meta_out, char *buf, uint32_t cap);
+
+#define WV_OP_NAVIGATE    1u
+#define WV_OP_NAV_HTML    2u
+#define WV_OP_EXEC        3u
+#define WV_OP_ADD_SCRIPT  4u
+#define WV_OP_POST        5u
+#define WV_REPLY_MESSAGE  1u
+#define WV_REPLY_EXEC     2u
+#define WV_REPLY_NEWWIN   3u
+#define WV_EXEC_MAX       64u
+
 #define WV_S_OK           0x00000000u
 #define WV_E_NOINTERFACE  0x80004002u
 #define WV_E_NOTIMPL      0x80004001u
@@ -74,15 +90,15 @@ uint64_t fle_win_fill_unpainted(uint64_t h, int32_t l, int32_t t, int32_t r, int
 #define WV_VERSION        "131.0.0.0"
 #define IID_IUNKNOWN      "{00000000-0000-0000-c000-000000000046}"
 
-enum { IF_ENV, IF_CTRL, IF_VIEW, IF_SET, IF_NAVARGS, IF_NAVSTART, IF_SRC, IF_CONTENT, IF_HEADERS, IF_HITER, IF_COUNT };
+enum { IF_ENV, IF_CTRL, IF_VIEW, IF_SET, IF_NAVARGS, IF_NAVSTART, IF_SRC, IF_CONTENT, IF_HEADERS, IF_HITER, IF_WEBMSG, IF_NEWWIN, IF_COUNT };
 static const char *const iface_name[IF_COUNT] = {
     "ICoreWebView2Environment", "ICoreWebView2Controller", "ICoreWebView2", "ICoreWebView2Settings", "ICoreWebView2NavigationCompletedEventArgs",
     "ICoreWebView2NavigationStartingEventArgs", "ICoreWebView2SourceChangedEventArgs", "ICoreWebView2ContentLoadingEventArgs", "ICoreWebView2HttpRequestHeaders",
-    "ICoreWebView2HttpHeadersCollectionIterator",
+    "ICoreWebView2HttpHeadersCollectionIterator", "ICoreWebView2WebMessageReceivedEventArgs", "ICoreWebView2NewWindowRequestedEventArgs",
 };
 
-/* the events of a navigation that the model fires, and the view's slot of each handler */
-enum { EV_NAV_STARTING, EV_SOURCE, EV_CONTENT, EV_NAV_DONE, EV_COUNT };
+/* the events that the model fires, and the view's slot of each handler */
+enum { EV_NAV_STARTING, EV_SOURCE, EV_CONTENT, EV_NAV_DONE, EV_WEBMESSAGE, EV_NEW_WINDOW, EV_COUNT };
 
 /* what a slot does (the arguments are the Microsoft x64 ones: this in R[1], the rest in R[2], R[8], R[9]) */
 enum {
@@ -91,6 +107,7 @@ enum {
     K_CREATE_CTRL,                                   /* ICoreWebView2Environment::CreateCoreWebView2Controller */
     K_GET_WSTR, K_GET_OBJ, K_GET_VISIBLE, K_PUT_VISIBLE, K_GET_BOOL, K_PUT_BOOL, K_GET_U32, K_GET_U64,
     K_GET_RECT, K_PUT_RECT, K_GET_HWND, K_PUT_HWND, K_NOTIFY_POS, K_CLOSE, K_GET_DBL, K_PUT_DBL, K_GET_URI,
+    K_GET_MSG_JSON, K_GET_MSG_STR, K_GET_HANDLED, K_PUT_HANDLED, K_GET_NULL_OBJ,
     K_HDR_VALUE, K_HDR_CONTAINS,                     /* header lookups by name: the name is R[2], the result is written through R[8] */
     K_ADD, K_ADD_EV, K_ADD_SCRIPT, K_REMOVE,         /* event registrations (a token is written; K_ADD_EV keeps the handler: arg is its EV_) and their removal */
     K_NAVIGATE, K_NAV_HTML, K_EXEC, K_POST, K_PUT_TEXT,
@@ -178,7 +195,7 @@ static const struct slot tab_view[] = {
     { "Reload", K_NOP, 0, 0 },
     { "PostWebMessageAsJson", K_POST, 0, 0 },
     { "PostWebMessageAsString", K_POST, 0, 0 },
-    { "add_WebMessageReceived", K_ADD, 0, 0 },
+    { "add_WebMessageReceived", K_ADD_EV, EV_WEBMESSAGE, 0 },
     { "remove_WebMessageReceived", K_REMOVE, 0, 0 },
     { "CallDevToolsProtocolMethod", K_NOTIMPL, 0, 0 },
     { "get_BrowserProcessId", K_GET_U32, 0, 0 },
@@ -188,7 +205,7 @@ static const struct slot tab_view[] = {
     { "GoForward", K_NOP, 0, 0 },
     { "GetDevToolsProtocolEventReceiver", K_NOTIMPL, 0, 0 },
     { "Stop", K_NOP, 0, 0 },
-    { "add_NewWindowRequested", K_ADD, 0, 0 },
+    { "add_NewWindowRequested", K_ADD_EV, EV_NEW_WINDOW, 0 },
     { "remove_NewWindowRequested", K_REMOVE, 0, 0 },
     { "add_DocumentTitleChanged", K_ADD, 0, 0 },
     { "remove_DocumentTitleChanged", K_REMOVE, 0, 0 },
@@ -272,14 +289,33 @@ static const struct slot tab_hiter[] = {
     { "MoveNext", K_GET_BOOL, 0, 0 },
 };
 
+/* ICoreWebView2WebMessageReceivedEventArgs (slots 3..5, IDL order) */
+static const struct slot tab_webmsg[] = {
+    IU,
+    { "get_Source", K_GET_URI, 0, 0 },
+    { "get_WebMessageAsJson", K_GET_MSG_JSON, 0, 0 },
+    { "TryGetWebMessageAsString", K_GET_MSG_STR, 0, 0 },
+};
+
+/* ICoreWebView2NewWindowRequestedEventArgs (slots 3..8, IDL order) */
+static const struct slot tab_newwin[] = {
+    IU,
+    { "get_Uri", K_GET_URI, 0, 0 },
+    { "put_NewWindow", K_NOP, 0, 0 },
+    { "get_NewWindow", K_GET_NULL_OBJ, 0, 0 },
+    { "put_Handled", K_PUT_HANDLED, 0, 0 },
+    { "get_Handled", K_GET_HANDLED, 0, 0 },
+    { "get_IsUserInitiated", K_GET_BOOL, 1, 0 },
+};
+
 static const struct slot *const tabs[IF_COUNT] = {
-    tab_env, tab_ctrl, tab_view, tab_set, tab_navargs, tab_navstart, tab_src, tab_content, tab_headers, tab_hiter,
+    tab_env, tab_ctrl, tab_view, tab_set, tab_navargs, tab_navstart, tab_src, tab_content, tab_headers, tab_hiter, tab_webmsg, tab_newwin,
 };
 static const unsigned ntabs[IF_COUNT] = {
     sizeof tab_env / sizeof tab_env[0], sizeof tab_ctrl / sizeof tab_ctrl[0], sizeof tab_view / sizeof tab_view[0],
     sizeof tab_set / sizeof tab_set[0], sizeof tab_navargs / sizeof tab_navargs[0], sizeof tab_navstart / sizeof tab_navstart[0],
     sizeof tab_src / sizeof tab_src[0], sizeof tab_content / sizeof tab_content[0], sizeof tab_headers / sizeof tab_headers[0],
-    sizeof tab_hiter / sizeof tab_hiter[0],
+    sizeof tab_hiter / sizeof tab_hiter[0], sizeof tab_webmsg / sizeof tab_webmsg[0], sizeof tab_newwin / sizeof tab_newwin[0],
 };
 
 static uint64_t vtab[IF_COUNT][WV_SLOTS_MAX];   /* the vtables the guest reads: the slot pseudo-VAs */
@@ -322,7 +358,21 @@ typedef struct wv2_obj {
     uint64_t nav_uri;          /* view (Issue #1362): the URI of the navigation that Navigate asked for, a UTF-16 copy (0 when none) */
     int nav_pending;           /* view (Issue #1362): the navigation has been asked and its events are not fired yet */
     int loaded;                /* view: the page reported this controller's pending navigation loaded */
+    uint64_t msg_json;         /* WebMessageReceived args: UTF-16 JSON payload */
+    uint64_t msg_str;          /* WebMessageReceived args: UTF-16 unquoted string payload */
+    int handled;               /* NewWindowRequested args: Handled flag */
 } wv2_obj;
+
+typedef struct {
+    int used;
+    uint32_t seq;
+    uint32_t ctrl_id;
+    uint64_t handler;
+} wv2_exec_pending;
+
+static wv2_exec_pending wv_execs[WV_EXEC_MAX];
+static uint32_t wv_exec_seq;
+static uint32_t wv_script_seq;
 
 /* Live controller registry: isolates concurrent WebView2 controllers (e.g. Browser Sounds/Presets + Buy FL Studio). */
 static wv2_obj *wv_ctrls[WV_CTRL_MAX];
@@ -582,6 +632,180 @@ static void fire_navigation(wv2_obj *v, uint64_t uri)
     }
 }
 
+/* Untruncated guest UTF-16LE -> freshly allocated UTF-8 (for fle_js_wv2_op). */
+static char *wv_utf16_to_utf8(uint64_t p, size_t *out_len)
+{
+    size_t units = 0, len = 0;
+    char *out;
+
+    *out_len = 0;
+    if (p == 0) return NULL;
+    while (units < WV_SCAN_MAX && fle_ld(p + 2u * units, 2) != 0) units++;
+    out = malloc(units * 3u + 1u);
+    if (!out) return NULL;
+    for (size_t i = 0; i < units; i++) {
+        uint32_t cp = (uint16_t)fle_ld(p + 2u * i, 2);
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1u < units) {
+            uint32_t lo = (uint16_t)fle_ld(p + 2u * (i + 1u), 2);
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                i++;
+            }
+        }
+        if (cp < 0x80u) {
+            out[len++] = (char)cp;
+        } else if (cp < 0x800u) {
+            out[len++] = (char)(0xC0u | (cp >> 6));
+            out[len++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            out[len++] = (char)(0xE0u | (cp >> 12));
+            out[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[len++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[len++] = (char)(0xF0u | (cp >> 18));
+            out[len++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[len++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[len] = 0;
+    *out_len = len;
+    return out;
+}
+
+/* UTF-8 bytes -> freshly allocated guest CoTaskMemAlloc UTF-16LE string. */
+static uint64_t wv_utf8_to_utf16_task(const char *s, size_t n)
+{
+    uint16_t *w = task_wstr(n + 1u);
+    size_t i = 0, o = 0;
+
+    while (i < n) {
+        uint8_t b = (uint8_t)s[i];
+        uint32_t cp;
+        if (b < 0x80u) {
+            cp = b;
+            i += 1u;
+        } else if ((b & 0xE0u) == 0xC0u && i + 1u < n) {
+            cp = ((uint32_t)(b & 0x1Fu) << 6) | ((uint32_t)s[i + 1u] & 0x3Fu);
+            i += 2u;
+        } else if ((b & 0xF0u) == 0xE0u && i + 2u < n) {
+            cp = ((uint32_t)(b & 0x0Fu) << 12) | (((uint32_t)s[i + 1u] & 0x3Fu) << 6) | ((uint32_t)s[i + 2u] & 0x3Fu);
+            i += 3u;
+        } else if ((b & 0xF8u) == 0xF0u && i + 3u < n) {
+            cp = ((uint32_t)(b & 0x07u) << 18) | (((uint32_t)s[i + 1u] & 0x3Fu) << 12) | (((uint32_t)s[i + 2u] & 0x3Fu) << 6) | ((uint32_t)s[i + 3u] & 0x3Fu);
+            i += 4u;
+        } else {
+            cp = 0xFFFDu;
+            i += 1u;
+        }
+        if (cp <= 0xFFFFu) {
+            w[o++] = (uint16_t)cp;
+        } else if (o + 1u < n + 1u) {
+            cp -= 0x10000u;
+            w[o++] = (uint16_t)(0xD800u | (cp >> 10));
+            w[o++] = (uint16_t)(0xDC00u | (cp & 0x3FFu));
+        }
+    }
+    w[o] = 0;
+    return (uint64_t)(uintptr_t)w;
+}
+
+static uint64_t wv_json_unquote_utf16(const char *s, size_t n)
+{
+    char *tmp;
+    size_t i, o = 0;
+    uint64_t res;
+
+    if (n < 2u || s[0] != '"' || s[n - 1u] != '"') return wv_utf8_to_utf16_task(s, n);
+    tmp = malloc(n);
+    if (!tmp) return wv_utf8_to_utf16_task(s, n);
+    for (i = 1u; i + 1u < n; i++) {
+        if (s[i] == '\\' && i + 2u < n) {
+            i++;
+            if (s[i] == 'n') tmp[o++] = '\n';
+            else if (s[i] == 'r') tmp[o++] = '\r';
+            else if (s[i] == 't') tmp[o++] = '\t';
+            else tmp[o++] = s[i];
+        } else {
+            tmp[o++] = s[i];
+        }
+    }
+    res = wv_utf8_to_utf16_task(tmp, o);
+    free(tmp);
+    return res;
+}
+
+static void wv_send_op(uint32_t id, uint32_t op, uint32_t seq, uint64_t guest_wstr)
+{
+    size_t len = 0;
+    char *u8 = wv_utf16_to_utf8(guest_wstr, &len);
+
+    if (!u8) {
+        fle_js_wv2_op(id, op, seq, "", 0u);
+        return;
+    }
+    fle_js_wv2_op(id, op, seq, u8, (uint32_t)len);
+    free(u8);
+}
+
+static uint32_t wv_exec_register(uint32_t ctrl_id, uint64_t handler)
+{
+    uint32_t seq = ++wv_exec_seq;
+    unsigned i;
+
+    if (handler == 0) return seq;
+    hold_handler(handler);
+    for (i = 0; i < WV_EXEC_MAX; i++) {
+        if (!wv_execs[i].used) {
+            wv_execs[i].used = 1;
+            wv_execs[i].seq = seq;
+            wv_execs[i].ctrl_id = ctrl_id;
+            wv_execs[i].handler = handler;
+            return seq;
+        }
+    }
+    wv_execs[0].used = 1;
+    wv_execs[0].seq = seq;
+    wv_execs[0].ctrl_id = ctrl_id;
+    wv_execs[0].handler = handler;
+    return seq;
+}
+
+static uint64_t wv_exec_take(uint32_t seq)
+{
+    unsigned i;
+
+    for (i = 0; i < WV_EXEC_MAX; i++) {
+        if (wv_execs[i].used && wv_execs[i].seq == seq) {
+            uint64_t h = wv_execs[i].handler;
+            wv_execs[i].used = 0;
+            return h;
+        }
+    }
+    return 0;
+}
+
+static void wv_exec_drop_ctrl(uint32_t ctrl_id)
+{
+    unsigned i;
+
+    for (i = 0; i < WV_EXEC_MAX; i++) {
+        if (wv_execs[i].used && wv_execs[i].ctrl_id == ctrl_id) wv_execs[i].used = 0;
+    }
+}
+
+static wv2_obj *ctrl_find_or_first(uint32_t id)
+{
+    wv2_obj *c = ctrl_find(id);
+    unsigned i;
+
+    if (c != NULL) return c;
+    for (i = 0; i < WV_CTRL_MAX; i++) {
+        if (wv_ctrls[i] != NULL && !wv_ctrls[i]->closed && wv_ctrls[i]->view != NULL) return wv_ctrls[i];
+    }
+    return NULL;
+}
+
 /* Issue #1362 / Multi-WebView2 isolation: mark controller `id`'s pending navigation as loaded. */
 void fle_wv2_page_loaded_id(uint32_t id)
 {
@@ -590,9 +814,11 @@ void fle_wv2_page_loaded_id(uint32_t id)
     if (c != NULL && c->view != NULL && c->view->nav_pending) c->view->loaded = 1;
 }
 
-/* Issue #1362 / Multi-WebView2 isolation: fire navigation events per view whose page document has loaded. */
+/* Issue #1362 / Multi-WebView2 isolation & L-106 online bridge: fire pending navigations and drain
+ * inbound WebMessageReceived, ExecuteScript completions, and NewWindowRequested events from JS. */
 void fle_wv2_pump(void)
 {
+    static char reply_buf[65536];
     unsigned i;
 
     for (i = 0; i < WV_CTRL_MAX; i++) {
@@ -605,6 +831,50 @@ void fle_wv2_pump(void)
         v->loaded = 0;
         v->nav_pending = 0;
         fire_navigation(v, v->nav_uri);
+    }
+
+    for (i = 0; i < 64u; i++) {
+        uint32_t meta[3] = { 0, 0, 0 };
+        int n = fle_js_wv2_poll(meta, reply_buf, (uint32_t)(sizeof reply_buf - 1u));
+        uint32_t cid = meta[0], kind = meta[1], seq = meta[2];
+
+        if (n < 0) break;
+        if ((size_t)n >= sizeof reply_buf) n = (int)(sizeof reply_buf - 1u);
+        reply_buf[n] = 0;
+
+        if (kind == WV_REPLY_MESSAGE) {
+            wv2_obj *c = ctrl_find_or_first(cid);
+            if (c != NULL && c->view != NULL && c->view->ev[EV_WEBMESSAGE] != 0) {
+                wv2_obj *a = new_obj(IF_WEBMSG);
+                a->uri = c->view->uri;
+                a->msg_json = wv_utf8_to_utf16_task(reply_buf, (size_t)n);
+                a->msg_str = wv_json_unquote_utf16(reply_buf, (size_t)n);
+                wlog("fire WebMessageReceived", "ICoreWebView2", "id=%u bytes=%d", (unsigned)c->id, n);
+                complete(c->view->ev[EV_WEBMESSAGE], (uint64_t)(uintptr_t)c->view, (uint64_t)(uintptr_t)a);
+            }
+        } else if (kind == WV_REPLY_EXEC) {
+            uint64_t handler = wv_exec_take(seq);
+            if (handler != 0) {
+                uint64_t rstr = wv_utf8_to_utf16_task(reply_buf, (size_t)n);
+                wlog("complete ExecuteScript", "ICoreWebView2", "seq=%u bytes=%d", (unsigned)seq, n);
+                complete(handler, WV_S_OK, rstr);
+            }
+        } else if (kind == WV_REPLY_NEWWIN) {
+            wv2_obj *c = ctrl_find_or_first(cid);
+            int handled = 0;
+            if (c != NULL && c->view != NULL && c->view->ev[EV_NEW_WINDOW] != 0) {
+                wv2_obj *a = new_obj(IF_NEWWIN);
+                a->uri = wv_utf8_to_utf16_task(reply_buf, (size_t)n);
+                a->handled = 0;
+                wlog("fire NewWindowRequested", "ICoreWebView2", "id=%u bytes=%d", (unsigned)c->id, n);
+                complete(c->view->ev[EV_NEW_WINDOW], (uint64_t)(uintptr_t)c->view, (uint64_t)(uintptr_t)a);
+                handled = a->handled;
+            }
+            if (!handled && n > 0 && (strncmp(reply_buf, "https://", 8) == 0 || strncmp(reply_buf, "http://", 7) == 0)) {
+                fprintf(stderr, "fle-open-url: %s\n", reply_buf);
+                fflush(stderr);
+            }
+        }
     }
 }
 
@@ -752,6 +1022,7 @@ static void call_slot(unsigned iface, unsigned k)
                 o->view->loaded = 0;
             }
             ctrl_unregister(o);
+            wv_exec_drop_ctrl(o->id);
             wemit(o->id, s->name, in, "");
         }
         break;
@@ -770,6 +1041,25 @@ static void call_slot(unsigned iface, unsigned k)
         wlog(s->name, in, "-> \"%s\"", t);
         if (a2 == 0) ret = WV_E_INVALIDARG;
         else fle_st(a2, 8, o->uri != 0 ? utf16_copy(o->uri) : wstr_new(""));
+        break;
+    case K_GET_MSG_JSON:
+        if (a2 == 0) ret = WV_E_INVALIDARG;
+        else fle_st(a2, 8, o->msg_json != 0 ? utf16_copy(o->msg_json) : wstr_new("null"));
+        break;
+    case K_GET_MSG_STR:
+        if (a2 == 0) ret = WV_E_INVALIDARG;
+        else fle_st(a2, 8, o->msg_str != 0 ? utf16_copy(o->msg_str) : wstr_new(""));
+        break;
+    case K_GET_HANDLED:
+        if (a2 == 0) ret = WV_E_INVALIDARG;
+        else fle_st(a2, 4, o->handled ? 1u : 0u);
+        break;
+    case K_PUT_HANDLED:
+        o->handled = (uint32_t)a2 != 0u;
+        break;
+    case K_GET_NULL_OBJ:
+        if (a2 == 0) ret = WV_E_INVALIDARG;
+        else fle_st(a2, 8, 0);
         break;
     case K_HDR_VALUE:
         text_of(a2, t, sizeof t, &n);
@@ -794,51 +1084,55 @@ static void call_slot(unsigned iface, unsigned k)
         o->ev[s->arg] = a2;
         wlog(s->name, in, "handler=%#llx token=%llu", (unsigned long long)a2, (unsigned long long)(a8 != 0 ? wv_token : 0));
         break;
-    case K_ADD_SCRIPT:
+    case K_ADD_SCRIPT: {
+        char id_str[24];
+        uint32_t sid = ++wv_script_seq;
+
         text_of(a2, t, sizeof t, &n);
         wlog(s->name, in, "script=\"%s\" units=%zu handler=%#llx", t, n, (unsigned long long)a8);
-        complete(a8, WV_S_OK, wstr_new("1"));
+        if (!o->closed && a2 != 0) wv_send_op(o->id, WV_OP_ADD_SCRIPT, sid, a2);
+        snprintf(id_str, sizeof id_str, "%u", (unsigned)sid);
+        complete(a8, WV_S_OK, wstr_new(id_str));
         break;
+    }
     case K_REMOVE:
         wlog(s->name, in, "token=%llu", (unsigned long long)a2);
         break;
     case K_NAVIGATE:
         text_of(a2, t, sizeof t, &n);
-        if (!o->closed) wemit(o->id, s->name, in, "uri=\"%s\" units=%zu", t, n);
-        /* Issue #1362: caller stack diagnostic (capped via wlog) */
-        {
-            char st[1200];
-            size_t k = 0;
-            unsigned j;
-
-            st[0] = 0;
-            for (j = 1; j < 128u; j++) {
-                uint64_t v = fle_ld(R[4] + 8u * j, 8);
-
-                if (v < 0x400000u || v >= 0x13000000u || k + 20u >= sizeof st) continue;
-                k += (size_t)snprintf(st + k, sizeof st - k, "%s%#llx", k ? "," : "", (unsigned long long)v);
-            }
-            wlog("caller", in, "id=%u at=%#llx stack=%s", (unsigned)o->id, (unsigned long long)fle_ld(R[4], 8), st);
-        }
-        /* Issue #1362 / Multi-WebView2 isolation: record pending navigation on THIS view (o), not a global singleton. */
+        wlog(s->name, in, "uri=\"%s\" units=%zu", t, n);
+        /* Issue #1362 / Multi-WebView2 isolation: record pending navigation on THIS view and send untruncated URI to host. */
         if (a2 != 0 && !o->closed) {
             o->nav_uri = utf16_copy(a2);
             o->nav_pending = 1;
             o->loaded = 0;
+            wv_send_op(o->id, WV_OP_NAVIGATE, 0u, a2);
         }
         break;
     case K_NAV_HTML:
         text_of(a2, t, sizeof t, &n);
-        wlog(s->name, in, "id=%u html=\"%s\" units=%zu", (unsigned)o->id, t, n);
+        wlog(s->name, in, "html=\"%s\" units=%zu", t, n);
+        if (a2 != 0 && !o->closed) {
+            o->nav_uri = wstr_new("about:blank");
+            o->nav_pending = 1;
+            o->loaded = 0;
+            wv_send_op(o->id, WV_OP_NAV_HTML, 0u, a2);
+        }
         break;
     case K_EXEC:
         text_of(a2, t, sizeof t, &n);
-        if (!o->closed) wemit(o->id, s->name, in, "script=\"%s\" units=%zu handler=%#llx", t, n, (unsigned long long)a8);
-        complete(a8, WV_S_OK, wstr_new("null"));
+        wlog(s->name, in, "script=\"%s\" units=%zu handler=%#llx", t, n, (unsigned long long)a8);
+        if (!o->closed && a2 != 0) {
+            uint32_t seq = wv_exec_register(o->id, a8);
+            wv_send_op(o->id, WV_OP_EXEC, seq, a2);
+        } else {
+            complete(a8, WV_S_OK, wstr_new("null"));
+        }
         break;
     case K_POST:
         text_of(a2, t, sizeof t, &n);
-        if (!o->closed) wemit(o->id, s->name, in, "message=\"%s\" units=%zu", t, n);
+        wlog(s->name, in, "message=\"%s\" units=%zu", t, n);
+        if (!o->closed && a2 != 0) wv_send_op(o->id, WV_OP_POST, 0u, a2);
         break;
     case K_PUT_TEXT:
         text_of(a2, t, sizeof t, &n);
@@ -1012,17 +1306,70 @@ static void wv_rect_push(int32_t *rects, unsigned *n, unsigned cap, int32_t l, i
     (*n)++;
 }
 
-static int wv_scan_transparent_overlay(const fle_rsurf *s, uint32_t const_alpha, int32_t wx0, int32_t wy0,
-                                       int32_t fl, int32_t ft, int32_t fr, int32_t fb,
+#define WV_OVL_CACHE_CAP 8u
+typedef struct {
+    int valid;
+    uint32_t lid;
+    uint64_t updates;
+    uint32_t const_alpha;
+    uint32_t sw, sh;
+    int32_t wx0, wy0, fl, ft, fr, fb;
+    int hit;
+    int32_t ol, ot, or_, ob;
+} wv_ovl_cache_entry;
+
+static wv_ovl_cache_entry wv_ovl_cache[WV_OVL_CACHE_CAP];
+static unsigned wv_ovl_cache_next;
+
+static int wv_scan_transparent_overlay(uint32_t lid, uint64_t updates, const fle_rsurf *s, uint32_t const_alpha,
+                                       int32_t wx0, int32_t wy0, int32_t fl, int32_t ft, int32_t fr, int32_t fb,
                                        int32_t *ol, int32_t *ot, int32_t *or_, int32_t *ob)
 {
-    int64_t sw = (int64_t)s->width, sh = (int64_t)s->height;
+    int64_t sw, sh;
     int64_t ix0, iy0, ix1, iy1;
-    int64_t min_x = sw, min_y = sh, max_x = -1, max_y = -1;
-    uint32_t thresh;
-    int64_t x, y;
+    int64_t min_x, min_y, max_x = -1, max_y = -1;
+    uint32_t thresh, min_a;
+    int64_t step, x, y;
+    unsigned ci;
+    wv_ovl_cache_entry *ce;
 
     if (!s->bits || s->bpp != 32u || s->width == 0u || s->height == 0u || s->stride < s->width * 4u) return 0;
+    for (ci = 0; ci < WV_OVL_CACHE_CAP; ci++) {
+        ce = &wv_ovl_cache[ci];
+        if (ce->valid && ce->lid == lid && ce->updates == updates && ce->const_alpha == const_alpha &&
+            ce->sw == s->width && ce->sh == s->height && ce->wx0 == wx0 && ce->wy0 == wy0 &&
+            ce->fl == fl && ce->ft == ft && ce->fr == fr && ce->fb == fb) {
+            if (ce->hit) {
+                *ol = ce->ol;
+                *ot = ce->ot;
+                *or_ = ce->or_;
+                *ob = ce->ob;
+                return 1;
+            }
+            return 0;
+        }
+    }
+
+    ce = &wv_ovl_cache[wv_ovl_cache_next++ % WV_OVL_CACHE_CAP];
+    ce->valid = 1;
+    ce->lid = lid;
+    ce->updates = updates;
+    ce->const_alpha = const_alpha;
+    ce->sw = s->width;
+    ce->sh = s->height;
+    ce->wx0 = wx0;
+    ce->wy0 = wy0;
+    ce->fl = fl;
+    ce->ft = ft;
+    ce->fr = fr;
+    ce->fb = fb;
+    ce->hit = 0;
+
+    if (const_alpha == 0u) return 0;
+    sw = (int64_t)s->width;
+    sh = (int64_t)s->height;
+    min_x = sw;
+    min_y = sh;
     ix0 = (int64_t)fl - (int64_t)wx0;
     iy0 = (int64_t)ft - (int64_t)wy0;
     ix1 = (int64_t)fr - (int64_t)wx0;
@@ -1035,12 +1382,13 @@ static int wv_scan_transparent_overlay(const fle_rsurf *s, uint32_t const_alpha,
     /* Full-screen tutorial overlays paint a semi-transparent scrim (alpha ~64..128) plus an opaque tooltip card (alpha >= 200);
      * ignore the translucent scrim so sibling WebView2 faces stay visible while clipping out the opaque callout box cleanly. */
     thresh = (s->width >= 800u && s->height >= 600u) ? 192u : 128u;
-    for (y = iy0; y < iy1; y += 2) {
+    min_a = (thresh * 255u + const_alpha - 1u) / const_alpha;
+    if (min_a > 255u) return 0;
+    step = (s->width >= 800u && s->height >= 600u) ? 8 : 2;
+    for (y = iy0; y < iy1; y += step) {
         const uint8_t *row = s->bits + (size_t)y * (size_t)s->stride;
-        for (x = ix0; x < ix1; x += 2) {
-            uint32_t a = row[(size_t)x * 4u + 3u];
-            uint32_t eff = (a * const_alpha) / 255u;
-            if (eff >= thresh) {
+        for (x = ix0; x < ix1; x += step) {
+            if (row[(size_t)x * 4u + 3u] >= min_a) {
                 if (x < min_x) min_x = x;
                 if (x > max_x) max_x = x;
                 if (y < min_y) min_y = y;
@@ -1049,14 +1397,19 @@ static int wv_scan_transparent_overlay(const fle_rsurf *s, uint32_t const_alpha,
         }
     }
     if (max_x < min_x || max_y < min_y) return 0;
-    min_x = min_x > 2 ? min_x - 2 : 0;
-    min_y = min_y > 2 ? min_y - 2 : 0;
-    max_x = max_x + 3 < sw ? max_x + 3 : sw;
-    max_y = max_y + 3 < sh ? max_y + 3 : sh;
-    *ol = (int32_t)((int64_t)wx0 + min_x);
-    *ot = (int32_t)((int64_t)wy0 + min_y);
-    *or_ = (int32_t)((int64_t)wx0 + max_x);
-    *ob = (int32_t)((int64_t)wy0 + max_y);
+    min_x = min_x > step ? min_x - step : 0;
+    min_y = min_y > step ? min_y - step : 0;
+    max_x = max_x + step + 1 < sw ? max_x + step + 1 : sw;
+    max_y = max_y + step + 1 < sh ? max_y + step + 1 : sh;
+    ce->hit = 1;
+    ce->ol = (int32_t)((int64_t)wx0 + min_x);
+    ce->ot = (int32_t)((int64_t)wy0 + min_y);
+    ce->or_ = (int32_t)((int64_t)wx0 + max_x);
+    ce->ob = (int32_t)((int64_t)wy0 + max_y);
+    *ol = ce->ol;
+    *ot = ce->ot;
+    *or_ = ce->or_;
+    *ob = ce->ob;
     return 1;
 }
 
@@ -1154,7 +1507,7 @@ __attribute__((used)) const int32_t *fle_webview2_front_of(uint32_t id)
                 wv_rect_push(skip_rects, &nskip, WV_FRONT_MAX, tv.ox, tv.oy, tv.ox + tv.cx, tv.oy + tv.cy);
                 if (is_layered && li.mode == FLE_LAYER_ULW && li.per_pixel && s != NULL) {
                     int32_t ol = 0, ot = 0, or_ = 0, ob = 0;
-                    if (wv_scan_transparent_overlay(s, li.alpha & 0xFFu, wx0, wy0, fl, ft, fr, fb, &ol, &ot, &or_, &ob)) {
+                    if (wv_scan_transparent_overlay(tv.lid, li.updates, s, li.alpha & 0xFFu, wx0, wy0, fl, ft, fr, fb, &ol, &ot, &or_, &ob)) {
                         wv_rect_push(front_words + 1, &n, WV_FRONT_MAX, ol, ot, or_, ob);
                     }
                 }

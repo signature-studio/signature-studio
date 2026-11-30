@@ -298,6 +298,8 @@ int fle_asio_try_slot(uint64_t va) __attribute__((weak));
 int fle_wic_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1355: the method slots of the WebView2 model (fle_webview2.c, its own range: FLE_WV2_SLOT_BASE) are answered the same way. */
 int fle_wv2_try_slot(uint64_t va) __attribute__((weak));
+/* OLE COM objects (fle_ole.c, FLE_OLE_SLOT_BASE: IStream from CreateStreamOnHGlobal). */
+int fle_ole_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1395: runtime-answered GetProcAddress exports (fle_modules.c, FLE_RT_PROC_BASE). */
 int fle_modules_try_proc(uint64_t va) __attribute__((weak));
 /* SEH unwind across fle_call_guest: track guest-stack borrows for temp Win32 structs. */
@@ -316,6 +318,7 @@ int fle_win_try_thunk(uint64_t va)
     if (fle_asio_try_slot && fle_asio_try_slot(va)) return 1;
     if (fle_wic_try_slot && fle_wic_try_slot(va)) return 1;
     if (fle_wv2_try_slot && fle_wv2_try_slot(va)) return 1;
+    if (fle_ole_try_slot && fle_ole_try_slot(va)) return 1;
     if (fle_modules_try_proc && fle_modules_try_proc(va)) return 1;
     if (!(fle_realmod_jmp_thunk && fle_realmod_jmp_thunk(va, &jump))) {
         if (!fle_sys_region_at || !fle_sys_region_at(va, &rv)) return 0;
@@ -3743,6 +3746,8 @@ static void unc_minus(fle_visrgn *a, const fle_visrgn *b)
 /* Tracks whether a SetWindowPos bit-copy move uncovered lower-Z windows that have not finished WM_PAINT yet. */
 static int unc_paint_debt;
 static unsigned unc_paint_streak;
+/* Count of windows currently inside BeginPaint..EndPaint so fle_desk_scene_dirty defers mid-paint snapshots. */
+static unsigned paint_active_depth;
 
 /* Invalidate each disjoint piece of `nv` (surface coordinates), clipped to the window's client rectangle.
  * Preserves exact L-shaped uncovered strips in tab[w].updr instead of collapsing diagonal drags to a full bounding box. */
@@ -5374,6 +5379,10 @@ static void destroy_tree(const char *api, int64_t i)
     if (fle_layered_window_destroyed) fle_layered_window_destroyed(handle_of(i));   /* decision 0140 */
     if (fle_raster_window_destroyed && tab[i].parent < 0) fle_raster_window_destroyed(tab[i].lid);     /* decision 0126 (S-surface-life): the surface is that of a top-level window and goes with it */
     fle_win_table_begin();   /* Issue #1578: the window leaves the z-order and is not live, with no window procedure called in between */
+    if (tab[i].in_paint) {
+        tab[i].in_paint = 0;
+        if (paint_active_depth > 0u) paint_active_depth--;
+    }
     zl_remove(i);
     tab[i].live = 0;
     tab[i].destroyed = 1;
@@ -5433,12 +5442,14 @@ void fle_win_cleanup_thread(unsigned tidx)
         if (fle_layered_window_destroyed) fle_layered_window_destroyed(handle_of((int64_t)q));
         if (fle_raster_window_destroyed && tab[q].parent < 0) fle_raster_window_destroyed(tab[q].lid);
         zl_remove((int64_t)q);
+        tab[q].in_paint = 0;
         tab[q].live = 0;
         tab[q].destroyed = 1;
         tab[q].visible = 0;
         free(tab[q].updr);
         tab[q].updr = NULL;
     }
+    paint_active_depth = 0u;
     fle_win_table_end();
 }
 
@@ -6126,6 +6137,8 @@ int fle_win_has_unc_paint(void)
     return 1;
 }
 
+int fle_win_paint_active(void) { return paint_active_depth > 0u ? 1 : 0; }
+
 /* The synthesised messages for GetMessageW / PeekMessageW of thread `t` (called after no posted message matched): fills `out` with a WM_PAINT or a WM_TIMER and returns 1; 0 when none is due. `remove` = the message is
  * consumed (PM_REMOVE / GetMessage): a WM_PAINT is not removed from the model (the update region stays until BeginPaint or ValidateRect: "GetMessage does not remove WM_PAINT messages from the queue. The messages remain in
  * the queue until processed" and "PeekMessage normally does not remove WM_PAINT messages ... However, if a WM_PAINT message has a NULL update region, PeekMessage does remove it": the region is never NULL here); a WM_TIMER
@@ -6499,6 +6512,7 @@ void fle_imp_BeginPaint(void)
         }
     }
     tab[i].in_paint = 1;
+    paint_active_depth++;
     upd_clear_rect(i);
     tab[i].upd_erase = 0;
     /* decision 0142: the DC is clipped to the update region until EndPaint (Learn BeginPaint: "automatically sets the clipping region of the device context to exclude any area outside the update region").
@@ -6559,6 +6573,7 @@ void fle_imp_EndPaint(void)
         R[9] = sv[4];
     }
     tab[i].in_paint = 0;
+    if (paint_active_depth > 0u) paint_active_depth--;
     R[0] = 1;
 }
 

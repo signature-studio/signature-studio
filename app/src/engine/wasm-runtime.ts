@@ -1,13 +1,88 @@
-// Zero-Emscripten TypeScript WebAssembly runtime loader for the lifted FL Studio engine (Project Crucible M2).
-// Replaces the 2.4 MB Emscripten JS glue (engine-glue.js), Blob URL dynamic import, all 4 lift/harness/web/*_lib.js
-// JS libraries, and all 10+ EM_JS/EM_ASYNC_JS audio/progress/surface blocks with direct WebAssembly.instantiate,
-// strict >>> 0 unsigned-pointer safety up to 4 GiB shared memory, and zero 0x0 stack-cookie scribble.
+// Direct TypeScript WebAssembly runtime loader for the lifted engine (Project Crucible M2).
+// Directly instantiates engine.wasm with strict >>> 0 unsigned-pointer safety up to 4 GiB shared memory.
 
+import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
-import { B2dSkiaRenderer } from './b2d-skia.ts';
 import { installHostFiles, type HostFiles } from './hostfiles.ts';
 import type { PthreadAudioSab, PthreadWorkerInit } from './pthread-worker.ts';
 import { installXmod, type XmodLoader } from './xmod.ts';
+
+export type WebView2OpKind = 'navigate' | 'nav-html' | 'exec' | 'add-script' | 'post';
+export interface WebView2EngineOp {
+  id: number;
+  op: WebView2OpKind;
+  seq: number;
+  data: string;
+}
+export type WebView2ReplyKind = 'message' | 'exec-result' | 'new-window';
+export interface WebView2PageReply {
+  id: number;
+  kind: WebView2ReplyKind;
+  seq: number;
+  payload: string;
+}
+
+interface HttpSlot {
+  state: 'pending' | 'done' | 'error';
+  status: number;
+  errorCode: number;
+  headersBytes: Uint8Array;
+  bodyBytes: Uint8Array;
+}
+
+const WV2_OP_NAMES: Readonly<Record<number, WebView2OpKind>> = {
+  1: 'navigate',
+  2: 'nav-html',
+  3: 'exec',
+  4: 'add-script',
+  5: 'post',
+};
+
+const WV2_REPLY_CODES: Readonly<Record<WebView2ReplyKind, number>> = {
+  message: 1,
+  'exec-result': 2,
+  'new-window': 3,
+};
+
+function parseRawHeaders(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const k = line.slice(0, colon).trim();
+    const v = line.slice(colon + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function decodeNetHeaders(b64: string | null): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  try {
+    const bin = atob(b64);
+    const raw = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i);
+    const pairs = JSON.parse(new TextDecoder().decode(raw)) as unknown;
+    if (!Array.isArray(pairs)) return new Uint8Array(0);
+    let text = '';
+    for (const pair of pairs) {
+      if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+        text += `${pair[0]}: ${pair[1]}\r\n`;
+      }
+    }
+    return new TextEncoder().encode(text);
+  } catch {
+    return new Uint8Array(0);
+  }
+}
 
 export const DEFAULT_INITIAL_PAGES = 24576; // 1.5 GiB (1610612736 / 65536)
 export const DEFAULT_MAX_PAGES = 65536; // 4.0 GiB (4294967296 / 65536)
@@ -229,8 +304,13 @@ export class WasmRuntime {
   private readonly osWorkers = new Map<number, Worker>();
   private osWorkerSpawns = 0;
 
-  // Host-accelerated 2D BLContext renderer (M4-B1)
-  private readonly b2d = new B2dSkiaRenderer();
+  // Non-blocking WinINet /_net HTTP relay state (L-106)
+  private httpNextId = 0;
+  private readonly httpSlots = new Map<number, HttpSlot>();
+
+  // Bidirectional untruncated WebView2 bridge state (L-106)
+  private wv2Handler: ((ev: WebView2EngineOp) => void) | null = null;
+  private readonly wv2Replies: WebView2PageReply[] = [];
 
   constructor(opts: WasmRuntimeOptions) {
     this.opts = opts;
@@ -507,6 +587,17 @@ export class WasmRuntime {
 
   get osThreadSpawns(): number {
     return this.osWorkerSpawns;
+  }
+
+  /** Registers the host callback that forwards untruncated WebView2 operations to the page. */
+  setWebView2Handler(fn: ((ev: WebView2EngineOp) => void) | null): void {
+    this.wv2Handler = fn;
+  }
+
+  /** Queues an inbound page->engine WebView2 event (WebMessageReceived, ExecuteScript result, NewWindowRequested). */
+  deliverWebView2Reply(reply: WebView2PageReply): void {
+    this.wv2Replies.push(reply);
+    this.opts.onOsWake?.();
   }
 
   private spawnOsWorker(
@@ -974,9 +1065,143 @@ export class WasmRuntime {
       fle_js_surface_event: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number): void => {
         this.opts.onSurfaceEvent?.(kind, lid >>> 0, pixels >>> 0, w >>> 0, h >>> 0, stride >>> 0);
       },
-      fle_b2d_flush: (cmdPtr: number): void => {
+
+      // ---- Online WinINet HTTP relay (POST /_net, L-106) ----
+      fle_js_online: (): number => (typeof navigator === 'undefined' || navigator.onLine !== false ? 1 : 0),
+      fle_js_http_start: (
+        methodPtr: number,
+        methodLen: number,
+        urlPtr: number,
+        urlLen: number,
+        hdrPtr: number,
+        hdrLen: number,
+        bodyPtr: number,
+        bodyLen: number,
+      ): number => {
+        const { u8 } = this.views();
+        const mp = methodPtr >>> 0;
+        const ml = methodLen >>> 0;
+        const up = urlPtr >>> 0;
+        const ul = urlLen >>> 0;
+        const hp = hdrPtr >>> 0;
+        const hl = hdrLen >>> 0;
+        const bp = bodyPtr >>> 0;
+        const bl = bodyLen >>> 0;
+        const method = ml > 0 ? this.decUtf8.decode(u8.slice(mp, mp + ml)) : 'GET';
+        const url = ul > 0 ? this.decUtf8.decode(u8.slice(up, up + ul)) : '';
+        const rawHdrs = hl > 0 ? this.decUtf8.decode(u8.slice(hp, hp + hl)) : '';
+        const bodyBase64 = bp !== 0 && bl > 0 ? bytesToBase64(u8.slice(bp, bp + bl)) : undefined;
+        const id = ++this.httpNextId;
+        const slot: HttpSlot = {
+          state: 'pending',
+          status: 0,
+          errorCode: 0,
+          headersBytes: new Uint8Array(0),
+          bodyBytes: new Uint8Array(0),
+        };
+        this.httpSlots.set(id, slot);
+        if (!validateUpstreamUrl(url)) {
+          slot.errorCode = -2;
+          slot.state = 'error';
+          this.opts.onOsWake?.();
+          return id | 0;
+        }
+        const payload = {
+          method,
+          url,
+          headers: parseRawHeaders(rawHdrs),
+          ...(bodyBase64 ? { bodyBase64 } : {}),
+        };
+        void (async () => {
+          try {
+            const res = await fetch('/_net', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+              slot.errorCode = res.status === 403 ? -2 : -1;
+              slot.state = 'error';
+              return;
+            }
+            const upStatus = Number(res.headers.get('X-Net-Status') ?? '0');
+            if (!Number.isFinite(upStatus) || upStatus <= 0) {
+              slot.errorCode = Number(res.headers.get('X-Net-Error-Code') ?? '-1') === -2 ? -2 : -1;
+              slot.state = 'error';
+              return;
+            }
+            slot.status = upStatus;
+            slot.headersBytes = decodeNetHeaders(res.headers.get('X-Net-Headers'));
+            slot.bodyBytes = new Uint8Array(await res.arrayBuffer());
+            slot.state = 'done';
+          } catch {
+            slot.errorCode = -1;
+            slot.state = 'error';
+          } finally {
+            this.opts.onOsWake?.();
+          }
+        })();
+        return id | 0;
+      },
+      fle_js_http_poll: (
+        handle: number,
+        statusOutPtr: number,
+        bodyLenOutPtr: number,
+        hdrBufPtr: number,
+        hdrCap: number,
+        hdrLenOutPtr: number,
+      ): number => {
+        const slot = this.httpSlots.get(handle | 0);
+        if (!slot) return -1;
+        if (slot.state === 'pending') return 0;
+        if (slot.state === 'error') return slot.errorCode | 0;
         const { u8, dv } = this.views();
-        this.b2d.flush(u8, dv, cmdPtr >>> 0);
+        if (statusOutPtr !== 0) dv.setUint32(statusOutPtr >>> 0, slot.status >>> 0, true);
+        if (bodyLenOutPtr !== 0) dv.setUint32(bodyLenOutPtr >>> 0, slot.bodyBytes.byteLength >>> 0, true);
+        const copyLen = Math.min(hdrCap >>> 0, slot.headersBytes.byteLength);
+        if (hdrBufPtr !== 0 && copyLen > 0) {
+          u8.set(slot.headersBytes.subarray(0, copyLen), hdrBufPtr >>> 0);
+        }
+        if (hdrLenOutPtr !== 0) dv.setUint32(hdrLenOutPtr >>> 0, copyLen >>> 0, true);
+        return 1;
+      },
+      fle_js_http_read: (handle: number, offset: number, dstPtr: number, cap: number): number => {
+        const slot = this.httpSlots.get(handle | 0);
+        if (!slot || slot.state !== 'done') return -1;
+        const off = offset >>> 0;
+        const want = cap >>> 0;
+        if (off >= slot.bodyBytes.byteLength || want === 0) return 0;
+        const n = Math.min(want, slot.bodyBytes.byteLength - off);
+        this.views().u8.set(slot.bodyBytes.subarray(off, off + n), dstPtr >>> 0);
+        return n | 0;
+      },
+      fle_js_http_close: (handle: number): void => {
+        this.httpSlots.delete(handle | 0);
+      },
+
+      // ---- Bidirectional untruncated WebView2 host bridge (L-106) ----
+      fle_js_wv2_op: (id: number, opCode: number, seq: number, dataPtr: number, len: number): void => {
+        const op = WV2_OP_NAMES[opCode >>> 0];
+        if (!op || !this.wv2Handler) return;
+        const p = dataPtr >>> 0;
+        const n = len >>> 0;
+        const data = p !== 0 && n > 0 ? this.decUtf8.decode(this.views().u8.slice(p, p + n)) : '';
+        this.wv2Handler({ id: id >>> 0, op, seq: seq >>> 0, data });
+      },
+      fle_js_wv2_poll: (metaPtr: number, bufPtr: number, cap: number): number => {
+        const next = this.wv2Replies.shift();
+        if (!next) return -1;
+        const { u8, dv } = this.views();
+        const mp = metaPtr >>> 0;
+        if (mp !== 0) {
+          dv.setUint32(mp, next.id >>> 0, true);
+          dv.setUint32(mp + 4, WV2_REPLY_CODES[next.kind] >>> 0, true);
+          dv.setUint32(mp + 8, next.seq >>> 0, true);
+        }
+        const encoded = this.enc.encode(next.payload);
+        const n = Math.min(cap >>> 0, encoded.byteLength);
+        if (bufPtr !== 0 && n > 0) u8.set(encoded.subarray(0, n), bufPtr >>> 0);
+        return n | 0;
       },
 
       // ---- Clipboard ----

@@ -15,6 +15,7 @@ import {
 } from './ring-layout.ts';
 import { UnderrunStats } from './underrun.ts';
 import { SoftSink } from './soft-sink.ts';
+import type { AsioStatsSnapshot } from './worker-hook.ts';
 
 export interface PageAudioOptions {
   /** the AudioContext's sample rate; the engine's device rate is 44,100 (SetFormat of FLEngine) and the worklet consumes one frame per output frame, so any other rate would change the speed (S-ur-rate) */
@@ -67,6 +68,7 @@ export interface WorkerReport {
   maxWaitDrift: number;
   pace: Record<string, number> | null;
   rewrite?: { events: number; applied: number; lost: number } | null;
+  asio?: AsioStatsSnapshot | null;
   page: number;
 }
 
@@ -115,6 +117,14 @@ export interface AudioDetail {
   engineLateWrites: number | null;
   engineLateWriteApplied: number | null;
   engineLateWriteLost: number | null;
+  /** Per-quantum ASIO callback render time as % of quantum duration (null before first ASIO stats report) */
+  asioQuanta: number | null;
+  asioCpuPctAvg: number | null;
+  asioCpuPctP95: number | null;
+  asioCpuPctMax: number | null;
+  asioOver50: number | null;
+  asioOver80: number | null;
+  asioOver100: number | null;
   deviceState: 'closed' | 'open' | 'playing';
   quantaWhileOpen: number;
   quantaWhilePlaying: number;
@@ -529,6 +539,13 @@ export class PageAudio {
     engineLateWrites: number | null;
     engineLateWriteApplied: number | null;
     engineLateWriteLost: number | null;
+    asioQuanta: number | null;
+    asioCpuPctAvg: number | null;
+    asioCpuPctP95: number | null;
+    asioCpuPctMax: number | null;
+    asioOver50: number | null;
+    asioOver80: number | null;
+    asioOver100: number | null;
   } {
     const last = this.reports[this.reports.length - 1];
     if (!last)
@@ -539,6 +556,13 @@ export class PageAudio {
         engineLateWrites: null,
         engineLateWriteApplied: null,
         engineLateWriteLost: null,
+        asioQuanta: null,
+        asioCpuPctAvg: null,
+        asioCpuPctP95: null,
+        asioCpuPctMax: null,
+        asioOver50: null,
+        asioOver80: null,
+        asioOver100: null,
       };
     let base = this.reports[0] as WorkerReport;
     for (let i = this.reports.length - 1; i >= 0; i--) {
@@ -546,6 +570,8 @@ export class PageAudio {
       if (r.page >= now - 60000) base = r;
       else break;
     }
+    const asio = last.asio ?? null;
+    const r2 = (v: number): number => Math.round(v * 100) / 100;
     return {
       engineGapFrames: last.gapFrames,
       engineSkippedFrames: last.skipped,
@@ -553,6 +579,13 @@ export class PageAudio {
       engineLateWrites: last.rewrite?.events ?? null,
       engineLateWriteApplied: last.rewrite?.applied ?? null,
       engineLateWriteLost: last.rewrite?.lost ?? null,
+      asioQuanta: asio ? Math.round(asio.quanta) : null,
+      asioCpuPctAvg: asio ? r2(asio.avgPct) : null,
+      asioCpuPctP95: asio ? r2(asio.p95Pct) : null,
+      asioCpuPctMax: asio ? r2(asio.maxPct) : null,
+      asioOver50: asio ? Math.round(asio.over50) : null,
+      asioOver80: asio ? Math.round(asio.over80) : null,
+      asioOver100: asio ? Math.round(asio.over100) : null,
     };
   }
 

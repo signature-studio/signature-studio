@@ -8,8 +8,8 @@ diff=$(git diff --unified=0 --diff-filter=AMD "$base" "$head" -- app/src lift/ru
 printf '%s\n' "$diff" | awk '/^\+\+\+ /{f=substr($2,3)} /^@@/{split($3,a,","); l=substr(a[1],2)+0; next} /^\+[^+]/{print f ":" l ":" substr($0,2); l++}' \
   | grep -E -- "$re" | cut -d: -f1,2 | sed 's/^/newflag\t/'
 c=$(printf '%s\n' "$diff" | grep -E '^\+[^+]' | grep -cE -- "$re" || true)
-# Check protected deletions (OPFS file explorer, guards, gating smoke/regression tests; app/src/files/memory.ts was the retired ramfs fallback)
-del_files=$(git diff --name-only --diff-filter=D "$base" "$head" -- app/src/files ':(exclude)app/src/files/memory.ts' guard tools/e2e/scenarios/smoke tools/e2e/scenarios/regression tools/e2e/judge.jq) || { echo "flags: git diff(D) が失敗した: $base $head" >&2; exit 1; }
+# Check protected deletions (OPFS file explorer, guards, perf-gate, gating smoke/regression tests; memory.ts/storage-gate.ts/mount.ts were retired per L-103/L-106)
+del_files=$(git diff --name-only --diff-filter=D "$base" "$head" -- app/src/files ':(exclude)app/src/files/memory.ts' ':(exclude)app/src/files/storage-gate.ts' ':(exclude)app/src/files/mount.ts' guard tools/perf-gate tools/e2e/scenarios/smoke tools/e2e/scenarios/regression tools/e2e/judge.jq) || { echo "flags: git diff(D) が失敗した: $base $head" >&2; exit 1; }
 d=0
 if [ -n "$del_files" ]; then
   while IFS= read -r df; do

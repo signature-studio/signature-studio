@@ -22,6 +22,14 @@ import {
   judgeManifestBytes,
   notDeployedBody,
 } from '../shared/manifest-guard.ts';
+import {
+  NET_RELAY_PATH,
+  WV2_BRIDGE_PATH,
+  WV2_PREFIX,
+  handleNetRelay,
+  handleWv2BridgeScript,
+  handleWv2Proxy,
+} from '../shared/net-proxy.ts';
 
 export interface Env {
   ASSETS: Fetcher;
@@ -212,6 +220,9 @@ export default {
     const access = await checkAccess(request, env);
     if (!access.ok) return text(access.status, access.reason);
     const url = new URL(request.url);
+    if (url.pathname === NET_RELAY_PATH) return handleNetRelay(request);
+    if (url.pathname === WV2_BRIDGE_PATH) return handleWv2BridgeScript();
+    if (url.pathname.startsWith(WV2_PREFIX)) return handleWv2Proxy(request);
     if (url.pathname === PERF_PATH) return handlePerf(request, env);
     if (url.pathname === PERF_SUMMARY_PATH) return handlePerfSummary(request, env, url);
     if (url.pathname.startsWith(ASSET_PREFIX)) return serveAsset(request, env, url.pathname);

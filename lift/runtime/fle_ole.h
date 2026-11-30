@@ -76,6 +76,17 @@ uint64_t fle_ole_dragdrop_target(uint64_t hwnd);
 /* ole32!ReleaseStgMedium: void f(LPSTGMEDIUM rcx). Releases the storage medium (pUnkForRelease->Release, or GlobalFree/CoTaskMemFree/IUnknown::Release/DeleteObject by tymed) and clears it to TYMED_NULL. */
 void fle_imp_ReleaseStgMedium(void);
 
+/* COM method slot pseudo-VA range for OLE IStream objects created by CreateStreamOnHGlobal.
+ * Collision-free slot range between FLE_WIC_SLOT_BASE (0x7FF980000000) and FLE_VFS_FILE_BASE (0x7FFA00000000). */
+#define FLE_OLE_SLOT_BASE UINT64_C(0x7FF990000000)
+#define FLE_OLE_SLOT_STEP UINT64_C(0x10)
+
+/* ole32!CreateStreamOnHGlobal: HRESULT f(HGLOBAL hGlobal rcx, BOOL fDeleteOnRelease edx, LPSTREAM *ppstm r8). */
+void fle_imp_CreateStreamOnHGlobal(void);
+
+/* Method slot hook called by fle_win_try_thunk (fle_win.c): returns 1 if `va` is an OLE COM slot and ran it, else 0. */
+int fle_ole_try_slot(uint64_t va);
+
 /* References of the SHGetMalloc object not yet released (for tests and tools). */
 uint32_t fle_ole_shell_malloc_refs(void);
 

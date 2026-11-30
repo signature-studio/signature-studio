@@ -16,9 +16,15 @@
 #include "fle_ptrmap.h"
 #include "fle_reg.h"
 #include "fle_ole.h"
+#include "fle_glob.h"
 #include "fle_modules.h"
 #include "fle_win.h"
 #include "fle_filedlg.h"
+
+/* Weak hooks so standalone unit tests linking a subset of runtime files keep building cleanly. */
+extern int fle_glob_movable_bytes(uint64_t h, const uint8_t **p, uint64_t *n) __attribute__((weak));
+extern void fle_glob_movable_drop(uint64_t h) __attribute__((weak));
+extern void fle_imp_GlobalSize(void) __attribute__((weak));
 
 /* decision 0178: weak, so that a program that links fle_ole.c without fle_filedlg.c (many tests) is unchanged */
 extern int fle_filedlg_cocreate(uint64_t rclsid, uint64_t punkouter, uint32_t clsctx, uint64_t riid, uint64_t ppv, uint32_t *hr) __attribute__((weak));
@@ -421,9 +427,24 @@ static void dragdrop_unknown(const char *api, uint64_t obj, unsigned slot)
 {
     uint64_t vt, fn;
 
-    if (fle_call_guest == NULL) fle_stop(api, "the guest callback mechanism is not linked: IUnknown cannot be called");
     vt = fle_ld(obj, 8);
     fn = fle_ld(vt + 8u * slot, 8);
+    if (fn >= FLE_OLE_SLOT_BASE && fn < FLE_OLE_SLOT_BASE + 14u * FLE_OLE_SLOT_STEP) {
+        uint64_t s0 = R[0], s1 = R[1], s2 = R[2], s8 = R[8], s9 = R[9];
+
+        R[1] = obj;
+        R[2] = 0;
+        R[8] = 0;
+        R[9] = 0;
+        (void)fle_ole_try_slot(fn);
+        R[0] = s0;
+        R[1] = s1;
+        R[2] = s2;
+        R[8] = s8;
+        R[9] = s9;
+        return;
+    }
+    if (fle_call_guest == NULL) fle_stop(api, "the guest callback mechanism is not linked: IUnknown cannot be called");
     (void)fle_call_guest(fn, obj, 0, 0, 0);
 }
 
@@ -909,4 +930,406 @@ void fle_imp_IMalloc_DidAlloc(void)
 void fle_imp_IMalloc_unimplemented(void)
 {
     fle_stop("IMalloc", "a method other than Release, Free and DidAlloc was called through the SHGetMalloc object: the guest's call sites use no other (decision 0098)");
+}
+
+/* ---- ole32!CreateStreamOnHGlobal and 14-slot COM IStream ---- */
+#define FLE_ISTREAM_SLOTS       14u
+#define FLE_ISTREAM_MAGIC       0x4F4C4553u /* "OLES" */
+#define FLE_HR_E_NOINTERFACE    0x80004002u
+#define FLE_HR_E_POINTER        0x80004003u
+#define FLE_HR_STG_E_INVFUNC    0x80030001u
+#define FLE_HR_STG_E_INVPTR     0x80030009u
+#define FLE_HR_STG_E_MEDFULL    0x80030070u
+
+static const uint8_t FLE_IID_IUNKNOWN[16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+};
+static const uint8_t FLE_IID_ISEQSTREAM[16] = {
+    0x30, 0x3A, 0x73, 0x0C, 0x1C, 0x2A, 0xCE, 0x11, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D
+};
+static const uint8_t FLE_IID_ISTREAM[16] = {
+    0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+};
+
+typedef struct {
+    uint64_t vt;
+    uint32_t magic;
+    uint32_t refs;
+    uint64_t hglobal;
+    int delete_on_release;
+    int hglobal_movable;
+    uint8_t *buf;
+    uint64_t size;
+    uint64_t cap;
+    uint64_t pos;
+} fle_hglob_stream;
+
+static uint64_t istream_vtable[FLE_ISTREAM_SLOTS];
+static int istream_vt_ready;
+
+static void istream_vt_init(void)
+{
+    unsigned i;
+
+    if (istream_vt_ready) return;
+    for (i = 0; i < FLE_ISTREAM_SLOTS; i++) istream_vtable[i] = FLE_OLE_SLOT_BASE + (uint64_t)i * FLE_OLE_SLOT_STEP;
+    istream_vt_ready = 1;
+}
+
+static int istream_ensure(fle_hglob_stream *st, uint64_t need)
+{
+    uint64_t ncap;
+    uint8_t *nb;
+
+    if (need > FLE_COTASK_MAX) return 0;
+    if (need <= st->cap) return 1;
+    ncap = st->cap ? st->cap : 256u;
+    while (ncap < need) {
+        if (ncap > FLE_COTASK_MAX / 2u) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2u;
+    }
+    nb = realloc(st->buf, (size_t)ncap);
+    if (!nb) return 0;
+    st->buf = nb;
+    st->cap = ncap;
+    return 1;
+}
+
+static fle_hglob_stream *istream_new(const uint8_t *init_bytes, uint64_t init_len, uint64_t hglobal, int delete_on_release, int hglobal_movable)
+{
+    fle_hglob_stream *st;
+
+    istream_vt_init();
+    st = calloc(1, sizeof *st);
+    if (!st) return NULL;
+    st->vt = (uint64_t)(uintptr_t)istream_vtable;
+    st->magic = FLE_ISTREAM_MAGIC;
+    st->refs = 1;
+    st->hglobal = hglobal;
+    st->delete_on_release = delete_on_release ? 1 : 0;
+    st->hglobal_movable = hglobal_movable ? 1 : 0;
+    if (init_len > 0) {
+        if (!istream_ensure(st, init_len)) {
+            free(st);
+            return NULL;
+        }
+        if (init_bytes) memcpy(st->buf, init_bytes, (size_t)init_len);
+        else memset(st->buf, 0, (size_t)init_len);
+        st->size = init_len;
+    }
+    return st;
+}
+
+static void istream_free(fle_hglob_stream *st)
+{
+    if (st->delete_on_release && st->hglobal != 0) {
+        if (st->hglobal_movable && fle_glob_movable_drop) {
+            fle_glob_movable_drop(st->hglobal);
+        } else if (!st->hglobal_movable && fle_imp_GlobalFree) {
+            uint64_t s0 = R[0], s1 = R[1];
+
+            R[1] = st->hglobal;
+            fle_imp_GlobalFree();
+            R[0] = s0;
+            R[1] = s1;
+        }
+    }
+    st->magic = 0;
+    free(st->buf);
+    free(st);
+}
+
+static fle_hglob_stream *istream_from_ptr(uint64_t p)
+{
+    fle_hglob_stream *st;
+
+    if (p == 0) return NULL;
+    st = (fle_hglob_stream *)(uintptr_t)p;
+    if (st->magic != FLE_ISTREAM_MAGIC) return NULL;
+    return st;
+}
+
+static uint32_t istream_write_raw(fle_hglob_stream *st, const uint8_t *src, uint32_t cb)
+{
+    uint64_t end;
+
+    if (cb == 0) return FLE_HR_S_OK;
+    if (st->pos > FLE_COTASK_MAX - (uint64_t)cb) return FLE_HR_STG_E_MEDFULL;
+    end = st->pos + (uint64_t)cb;
+    if (!istream_ensure(st, end)) return FLE_HR_STG_E_MEDFULL;
+    if (st->pos > st->size) memset(st->buf + st->size, 0, (size_t)(st->pos - st->size));
+    memcpy(st->buf + st->pos, src, (size_t)cb);
+    st->pos = end;
+    if (end > st->size) st->size = end;
+    return FLE_HR_S_OK;
+}
+
+void fle_imp_CreateStreamOnHGlobal(void)
+{
+    static const char api[] = "CreateStreamOnHGlobal";
+    uint64_t hglob = R[1];
+    int del = (uint32_t)R[2] != 0;
+    uint64_t ppstm = R[8];
+    const uint8_t *mptr = NULL;
+    uint64_t mlen = 0;
+    int is_movable = 0;
+    fle_hglob_stream *st;
+
+    check_thread(api);
+    if (ppstm == 0) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return;
+    }
+    fle_st(ppstm, 8, 0);
+    if (hglob != 0) {
+        if (fle_glob_movable_bytes && fle_glob_movable_bytes(hglob, &mptr, &mlen)) {
+            is_movable = 1;
+        } else if (fle_imp_GlobalSize) {
+            uint64_t s0 = R[0], s1 = R[1], gsz;
+
+            R[1] = hglob;
+            fle_imp_GlobalSize();
+            gsz = R[0];
+            R[0] = s0;
+            R[1] = s1;
+            if (gsz > 0 && gsz <= FLE_COTASK_MAX) {
+                mptr = (const uint8_t *)fle_addr(hglob, (size_t)gsz, 0);
+                mlen = gsz;
+            }
+        }
+    }
+    st = istream_new(mptr, mlen, hglob, del, is_movable);
+    if (!st) {
+        R[0] = FLE_HR_E_OUTOFMEMORY;
+        return;
+    }
+    fle_st(ppstm, 8, (uint64_t)(uintptr_t)st);
+    R[0] = FLE_HR_S_OK;
+}
+
+int fle_ole_try_slot(uint64_t va)
+{
+    uint64_t slot;
+    fle_hglob_stream *st;
+
+    if (va < FLE_OLE_SLOT_BASE || va >= FLE_OLE_SLOT_BASE + FLE_ISTREAM_SLOTS * FLE_OLE_SLOT_STEP) return 0;
+    if ((va - FLE_OLE_SLOT_BASE) % FLE_OLE_SLOT_STEP != 0) return 0;
+    slot = (va - FLE_OLE_SLOT_BASE) / FLE_OLE_SLOT_STEP;
+    st = istream_from_ptr(R[1]);
+    if (!st) {
+        R[0] = FLE_HR_E_INVALIDARG;
+        return 1;
+    }
+
+    switch (slot) {
+    case 0: { /* QueryInterface(this, riid, ppv) */
+        uint64_t riid = R[2], ppv = R[8];
+        uint8_t g[16];
+        unsigned i;
+
+        if (ppv == 0) {
+            R[0] = FLE_HR_E_POINTER;
+            return 1;
+        }
+        fle_st(ppv, 8, 0);
+        if (riid == 0) {
+            R[0] = FLE_HR_E_INVALIDARG;
+            return 1;
+        }
+        for (i = 0; i < 16; i++) g[i] = (uint8_t)fle_ld(riid + i, 1);
+        if (memcmp(g, FLE_IID_IUNKNOWN, 16) == 0 || memcmp(g, FLE_IID_ISEQSTREAM, 16) == 0 || memcmp(g, FLE_IID_ISTREAM, 16) == 0) {
+            st->refs++;
+            fle_st(ppv, 8, R[1]);
+            R[0] = FLE_HR_S_OK;
+        } else {
+            R[0] = FLE_HR_E_NOINTERFACE;
+        }
+        return 1;
+    }
+    case 1: /* AddRef */
+        st->refs++;
+        R[0] = st->refs;
+        return 1;
+    case 2: /* Release */
+        if (st->refs > 0) st->refs--;
+        if (st->refs == 0) {
+            istream_free(st);
+            R[0] = 0;
+        } else {
+            R[0] = st->refs;
+        }
+        return 1;
+    case 3: { /* Read(this, pv, cb, pcbRead) */
+        uint64_t pv = R[2], pcb = R[9];
+        uint32_t cb = (uint32_t)R[8];
+        uint64_t avail = st->pos < st->size ? (st->size - st->pos) : 0;
+        uint32_t n = (uint64_t)cb < avail ? cb : (uint32_t)avail;
+
+        if (pv == 0 && cb > 0) {
+            R[0] = FLE_HR_STG_E_INVPTR;
+            return 1;
+        }
+        if (n > 0) {
+            memcpy((void *)fle_addr(pv, n, 1), st->buf + st->pos, n);
+            st->pos += n;
+        }
+        if (pcb != 0) fle_st(pcb, 4, n);
+        R[0] = (n == cb) ? FLE_HR_S_OK : FLE_HR_S_FALSE;
+        return 1;
+    }
+    case 4: { /* Write(this, pv, cb, pcbWritten) */
+        uint64_t pv = R[2], pcb = R[9];
+        uint32_t cb = (uint32_t)R[8];
+        uint32_t hr;
+
+        if (pv == 0 && cb > 0) {
+            R[0] = FLE_HR_STG_E_INVPTR;
+            return 1;
+        }
+        hr = cb > 0 ? istream_write_raw(st, (const uint8_t *)fle_addr(pv, cb, 0), cb) : FLE_HR_S_OK;
+        if (pcb != 0) fle_st(pcb, 4, hr == FLE_HR_S_OK ? cb : 0u);
+        R[0] = hr;
+        return 1;
+    }
+    case 5: { /* Seek(this, dlibMove, dwOrigin, plibNewPosition) */
+        int64_t move = (int64_t)R[2];
+        uint32_t origin = (uint32_t)R[8];
+        uint64_t pnew = R[9];
+        int64_t base, next;
+
+        if (origin == 0u) base = 0;
+        else if (origin == 1u) base = (int64_t)st->pos;
+        else if (origin == 2u) base = (int64_t)st->size;
+        else {
+            R[0] = FLE_HR_STG_E_INVFUNC;
+            return 1;
+        }
+        if ((move > 0 && base > INT64_MAX - move) || (move < 0 && move < -base)) {
+            R[0] = FLE_HR_STG_E_INVFUNC;
+            return 1;
+        }
+        next = base + move;
+        if (next < 0) {
+            R[0] = FLE_HR_STG_E_INVFUNC;
+            return 1;
+        }
+        st->pos = (uint64_t)next;
+        if (pnew != 0) fle_st(pnew, 8, st->pos);
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    }
+    case 6: { /* SetSize(this, libNewSize) */
+        uint64_t nsz = R[2];
+
+        if (nsz > FLE_COTASK_MAX) {
+            R[0] = FLE_HR_STG_E_MEDFULL;
+            return 1;
+        }
+        if (nsz > st->size) {
+            if (!istream_ensure(st, nsz)) {
+                R[0] = FLE_HR_STG_E_MEDFULL;
+                return 1;
+            }
+            memset(st->buf + st->size, 0, (size_t)(nsz - st->size));
+        }
+        st->size = nsz;
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    }
+    case 7: { /* CopyTo(this, pstm, cb, pcbRead, pcbWritten) */
+        uint64_t pstm = R[2], cb = R[8], pcb_read = R[9], pcb_written = fle_arg(5);
+        uint64_t avail = st->pos < st->size ? (st->size - st->pos) : 0;
+        uint64_t todo = cb < avail ? cb : avail;
+        uint64_t done = 0;
+        uint32_t hr = FLE_HR_S_OK;
+        fle_hglob_stream *dst;
+
+        if (pstm == 0) {
+            R[0] = FLE_HR_STG_E_INVPTR;
+            return 1;
+        }
+        dst = istream_from_ptr(pstm);
+        if (dst != NULL) {
+            if (todo > 0) {
+                if (todo > UINT32_MAX) todo = UINT32_MAX;
+                hr = istream_write_raw(dst, st->buf + st->pos, (uint32_t)todo);
+                if (hr == FLE_HR_S_OK) {
+                    st->pos += todo;
+                    done = todo;
+                }
+            }
+        } else if (todo > 0) {
+            uint64_t vt = fle_ld(pstm, 8);
+            uint64_t wfn = fle_ld(vt + 4u * 8u, 8);
+
+            if (fle_call_guest == NULL) {
+                R[0] = FLE_HR_E_INVALIDARG;
+                return 1;
+            }
+            while (done < todo) {
+                uint32_t chunk = (todo - done) > 65536u ? 65536u : (uint32_t)(todo - done);
+                uint32_t written = 0;
+                uint64_t res = fle_call_guest(wfn, pstm, (uint64_t)(uintptr_t)(st->buf + st->pos), chunk, (uint64_t)(uintptr_t)&written);
+
+                st->pos += written;
+                done += written;
+                if ((uint32_t)res != 0u || written < chunk) {
+                    hr = (uint32_t)res;
+                    break;
+                }
+            }
+        }
+        if (pcb_read != 0) fle_st(pcb_read, 8, done);
+        if (pcb_written != 0) fle_st(pcb_written, 8, done);
+        R[0] = hr;
+        return 1;
+    }
+    case 8: /* Commit */
+    case 9: /* Revert */
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    case 10: /* LockRegion */
+    case 11: /* UnlockRegion */
+        R[0] = FLE_HR_STG_E_INVFUNC;
+        return 1;
+    case 12: { /* Stat(this, pstatstg, grfStatFlag) */
+        uint64_t pstat = R[2];
+
+        if (pstat == 0) {
+            R[0] = FLE_HR_STG_E_INVPTR;
+            return 1;
+        }
+        memset((void *)fle_addr(pstat, 80, 1), 0, 80);
+        fle_st(pstat + 8u, 4, 2u);        /* STGTY_STREAM */
+        fle_st(pstat + 16u, 8, st->size); /* cbSize */
+        fle_st(pstat + 48u, 4, 2u);       /* STGM_READWRITE */
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    }
+    case 13: { /* Clone(this, ppstm) */
+        uint64_t ppstm = R[2];
+        fle_hglob_stream *cl;
+
+        if (ppstm == 0) {
+            R[0] = FLE_HR_STG_E_INVPTR;
+            return 1;
+        }
+        fle_st(ppstm, 8, 0);
+        cl = istream_new(st->buf, st->size, 0, 0, 0);
+        if (!cl) {
+            R[0] = FLE_HR_E_OUTOFMEMORY;
+            return 1;
+        }
+        cl->pos = st->pos;
+        fle_st(ppstm, 8, (uint64_t)(uintptr_t)cl);
+        R[0] = FLE_HR_S_OK;
+        return 1;
+    }
+    default:
+        R[0] = FLE_HR_E_INVALIDARG;
+        return 1;
+    }
 }

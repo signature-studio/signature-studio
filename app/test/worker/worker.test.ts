@@ -521,3 +521,28 @@ describe('Worker (dev mode): GET /__perf/summary', () => {
     expect((await post(CLOSED, JSON.stringify({ v: 3 }))).status).toBe(403);
   });
 });
+
+describe('Worker: /_net and /_wv2/ Access gate & allowlist enforcement', () => {
+  it('blocks /_net, /_wv2/, and /_wv2-bridge.js behind Access without a valid token and rejects disallowed hosts', async () => {
+    expect((await post(ACCESS, '{}', {}, 'POST', '/_net')).status).toBe(403);
+    expect((await rawGetPath(ACCESS, '/_wv2/sounds.cloud.image-line.com/')).status).toBe(403);
+    expect((await rawGetPath(ACCESS, '/_wv2-bridge.js')).status).toBe(403);
+    expect((await post(CLOSED, '{}', {}, 'POST', '/_net')).status).toBe(403);
+    expect((await rawGetPath(CLOSED, '/_wv2/sounds.cloud.image-line.com/')).status).toBe(403);
+
+    const ssrf = await post(
+      DEV,
+      JSON.stringify({ method: 'GET', url: 'http://169.254.169.254/latest/meta-data' }),
+      {},
+      'POST',
+      '/_net',
+    );
+    expect(ssrf.status).toBe(403);
+    expect((await rawGetPath(DEV, '/_wv2/169.254.169.254/latest')).status).toBe(403);
+    const bridge = await rawGetPath(DEV, '/_wv2-bridge.js');
+    expect(bridge.status).toBe(200);
+    expect(bridge.headers['cross-origin-embedder-policy']).toBe('require-corp');
+    expect(bridge.headers['cross-origin-resource-policy']).toBe('same-origin');
+    expect(bridge.body.toString()).toContain('window.chrome.webview');
+  });
+});

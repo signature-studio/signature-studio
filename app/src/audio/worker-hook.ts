@@ -2,6 +2,17 @@
 // lift/runtime/fle_audio_ring.c, decision 0139) reads it as globalThis.fleAudioSab at its first audio call. Without the message nothing changes: the engine has no external consumer and uses its virtual clock.
 // The same listener posts, every `reportMs`, the engine's own audio counters (fleAudioWorkerState / fleAudioPace of that EM_JS) with the Unlock times since the last post. It does not touch the engine's idle
 // protocol: it only reads, from timer turns of the Worker's event loop. Imported by worker.ts for its side effect (one line).
+export interface AsioStatsSnapshot {
+  quanta: number;
+  avgPct: number;
+  p95Pct: number;
+  maxPct: number;
+  over50: number;
+  over80: number;
+  over100: number;
+  quantumMs: number;
+}
+
 interface WorkerScope {
   fleAudioSab?: {
     sab: SharedArrayBuffer;
@@ -21,6 +32,7 @@ interface WorkerScope {
   };
   fleAudioPace?: () => Record<string, number>;
   fleAudioRewrite?: () => Record<string, number>;
+  fleAudioAsioStats?: () => AsioStatsSnapshot | null;
   postMessage(m: unknown): void;
   addEventListener?(type: 'message', fn: (ev: MessageEvent) => void): void;
 }
@@ -81,6 +93,7 @@ function report(s: WorkerScope): void {
     maxWaitDrift: st.maxWaitDrift,
     rewrite: s.fleAudioRewrite?.() ?? null,
     pace: s.fleAudioPace?.() ?? null,
+    asio: s.fleAudioAsioStats?.() ?? null,
   });
 }
 

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 mod plugins;
 
@@ -53,6 +54,47 @@ const RUST_RT_FORCE_SYMS: [&str; 18] = [
     "fle_rt_img_decode",
 ];
 const INTERP_LIB: &str = "lift/crates/fe-interp/target/wasm32-unknown-unknown/release/libfe_interp.a";
+const BLEND2D_REV: &str = "a7f947677e85441abe1769586d3bb935b4086a07";
+/// The SHA-256 of the GitHub archive of BLEND2D_REV. GitHub can regenerate an archive, so a mismatch is a failed attempt
+/// and the value is not changed to match (Issue #1374).
+const BLEND2D_TARBALL_SHA256: &str = "391a57ad2508ab2291ad04b39b0a82d78473662b6d3029dbaf18de06165ea1f0";
+/// The attempts of the archive fetch (the first one included) and the waits after the failed ones (none after the last).
+const BLEND2D_ATTEMPTS: usize = 4;
+const BLEND2D_WAITS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+const BLEND2D_SRC: &str = "lift/out-app/b2d-src/src";
+const BLEND2D_LIB: &str = "lift/out-app/b2d/build/libblend2d.a";
+/// The flags of the bare `clang++` line for each Blend2D source (zero `emcc`, full WASM SIMD128 + atomics + `-O3`).
+const BLEND2D_CXX_FLAGS: [&str; 25] = [
+    "--target=wasm32-unknown-emscripten",
+    "-fignore-exceptions",
+    "-mllvm",
+    "-combiner-global-alias-analysis=false",
+    "-mllvm",
+    "-disable-lsr",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-msimd128",
+    "-matomics",
+    "-mbulk-memory",
+    "-O3",
+    "-DNDEBUG",
+    "-std=gnu++11",
+    "-fvisibility=hidden",
+    "-Wall",
+    "-Wextra",
+    "-fno-math-errno",
+    "-fno-trapping-math",
+    "-fno-finite-math-only",
+    "-fno-threadsafe-statics",
+    "-DBL_STATIC",
+    "-DBL_BUILD_NO_JIT",
+    "-fmerge-all-constants",
+    "-ftree-vectorize",
+];
 const ENGINE_DIRS: [&str; 10] = [
     "obj/rt", "obj/h", "obj/fle", "obj/mod", "obj/b2d", "web", "hyb", "seed", "dll", "bundle",
 ];
@@ -72,10 +114,20 @@ enum Step {
     RunPack(Vec<String>, bool),
     /// the arguments are the command's, then the words of the file (read when the step runs: the file is generated)
     RunWords(Vec<String>, String),
+    /// the arguments are the command's, with stdin read from the file (e.g. `patch -p1 < file.patch`)
+    RunStdin(Vec<String>, String),
+    RemoveFile(String),
+    RemoveDir(String),
+    /// fetches the pinned archive URL to the local tarball path and verifies its SHA-256
+    Fetch(String, String, String),
+    /// checks the Blend2D source list against every `.cpp` under BLEND2D_SRC
+    CheckSources(String),
     CopyDlls,
     Copy(String, String),
     /// the plugin tables under lift/out-app/plugins (with the bases when true)
     Generate(bool),
+    /// emits `lift/out-app/bundle/raw/fl-Oz/build-stats.json` (AOT coverage + bundle transfer sizes)
+    WriteBuildStats,
     /// removes stale objects from s3://fl-web-assets/ not referenced by the newly uploaded manifest.json (L-103)
     PruneR2Assets,
 }
@@ -98,9 +150,15 @@ impl Step {
             Step::RunLines(argv, file) => format!("{} @lines {file}", argv.join(" ")),
             Step::RunPack(argv, external) => format!("{} @lines {}/pack.args{}", argv.join(" "), plugins::OUT_DIR, if *external { "" } else { ", without the external plugins' lazy files" }),
             Step::RunWords(argv, file) => format!("{} @words {file}", argv.join(" ")),
+            Step::RunStdin(argv, stdin_file) => format!("{} < {stdin_file}", argv.join(" ")),
+            Step::RemoveFile(path) => format!("rm -f {path}"),
+            Step::RemoveDir(dir) => format!("rm -rf {dir}"),
+            Step::Fetch(url, tarball, sha) => format!("fetch {url} to {tarball} (sha256 {sha})"),
+            Step::CheckSources(list_file) => format!("check {list_file} against the .cpp files under {BLEND2D_SRC}"),
             Step::CopyDlls => format!("copy {OUT_APP_DIR}/gen/dll/*.dll and {OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll to {OUT_APP_DIR}/dll/"),
             Step::Copy(from, to) => format!("copy {from} to {to}"),
             Step::Generate(with_bases) => format!("plugins: tables under {} from lift/plugins/*/plugin.tsv (bases: {with_bases})", plugins::OUT_DIR),
+            Step::WriteBuildStats => format!("write {OUT_APP_DIR}/bundle/raw/fl-Oz/build-stats.json"),
             Step::PruneR2Assets => format!(
                 "prune stale {R2_BUCKET} objects not referenced by {OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json"
             ),
@@ -152,6 +210,192 @@ fn compile_unit(flags: &str, extra: &[&str], src: &str, obj: &str) -> Step {
     Step::Compile(argv, src.into(), obj.into())
 }
 
+/// The sources of Blend2D in the order of the upstream build (the list is data; CheckSources compares it with the tree).
+fn blend2d_list_file() -> String {
+    format!("{HARNESS_DIR}/b2d1/blend2d-sources.txt")
+}
+
+/// (source, object) for each line of the list. The object keeps the source's relative path and name (`x.cpp.o`).
+fn blend2d_units() -> Result<Vec<(String, String)>, String> {
+    Ok(lines(&blend2d_list_file())?
+        .into_iter()
+        .map(|rel| (format!("{BLEND2D_SRC}/{rel}"), format!("{OUT_APP_DIR}/b2d/obj/{rel}.o")))
+        .collect())
+}
+
+/// The GitHub archive (a tarball of the commit's tree, with one top-level directory that `tar` strips).
+fn blend2d_archive_url() -> String {
+    format!("https://github.com/blend2d/blend2d/archive/{BLEND2D_REV}.tar.gz")
+}
+
+/// Kept under OUT_APP_DIR, which is git-ignored (`lift/out*/`).
+fn blend2d_tarball() -> String {
+    format!("{OUT_APP_DIR}/blend2d-{BLEND2D_REV}.tar.gz")
+}
+
+/// One download with curl. `-f` makes an HTTP error (403, 404) a failure, and `--max-time` makes a stalled transfer one too
+/// (so that it is retried, not left to the job's time limit). The message is curl's last line on stderr.
+fn curl_fetch(url: &str, path: &str) -> Result<(), String> {
+    let out = Command::new("curl")
+        .args(["-sSLf", "--connect-timeout", "30", "--max-time", "600", "-o", path, url])
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim();
+    Err(format!("curl {}: {line}", out.status))
+}
+
+/// Puts the archive at `tarball`, unless a tarball with the SHA-256 `sha` is there already. An attempt is `fetch(url, part)`
+/// and then the SHA-256 check of `part`, where `part` is `<tarball>.part` until the check passes. A failed attempt is
+/// retried after its wait (BLEND2D_WAITS), up to BLEND2D_ATTEMPTS.
+fn blend2d_fetch_with(
+    url: &str,
+    tarball: &str,
+    sha: &str,
+    fetch: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    wait: &mut dyn FnMut(Duration),
+) -> Result<(), String> {
+    if Path::new(tarball).is_file() {
+        match sha256_hex(tarball) {
+            Ok(got) if got == sha => {
+                println!("blend2d: {tarball} has the SHA-256 of {BLEND2D_REV}: not fetched");
+                return Ok(());
+            }
+            Ok(got) => eprintln!("fe-build: {tarball} has SHA-256 {got}, expected {sha}: discarded"),
+            Err(message) => eprintln!("fe-build: {tarball}: {message}: discarded"),
+        }
+        fs::remove_file(tarball).map_err(|e| format!("{tarball}: {e}"))?;
+    }
+    let part = format!("{tarball}.part");
+    let mut attempt = 1;
+    while let Err(message) = fetch(url, &part).and_then(|()| {
+        let got = sha256_hex(&part)?;
+        if got == sha {
+            Ok(())
+        } else {
+            Err(format!("SHA-256 {got}, expected {sha}"))
+        }
+    }) {
+        let _ = fs::remove_file(&part);
+        if attempt == BLEND2D_ATTEMPTS {
+            eprintln!("fe-build: blend2d attempt {attempt}/{BLEND2D_ATTEMPTS} failed ({url}): {message}; giving up");
+            return Err(format!("blend2d: no archive after {BLEND2D_ATTEMPTS} attempts"));
+        }
+        let pause = BLEND2D_WAITS[attempt - 1];
+        eprintln!(
+            "fe-build: blend2d attempt {attempt}/{BLEND2D_ATTEMPTS} failed ({url}): {message}; waiting {} s",
+            pause.as_secs()
+        );
+        wait(pause);
+        attempt += 1;
+    }
+    fs::rename(&part, tarball).map_err(|e| format!("{part} to {tarball}: {e}"))
+}
+
+/// The archive of the fixed commit, unpacked fresh each time (the old tree is removed), then the patch and the check.
+fn blend2d_source_steps() -> Vec<Step> {
+    let src = format!("{OUT_APP_DIR}/b2d-src");
+    vec![
+        Step::Mkdir(vec![OUT_APP_DIR.into()]),
+        Step::Fetch(blend2d_archive_url(), blend2d_tarball(), BLEND2D_TARBALL_SHA256.into()),
+        Step::RemoveDir(src.clone()),
+        Step::Mkdir(vec![src.clone()]),
+        Step::Run(vec![
+            "tar".into(),
+            "-xzf".into(),
+            blend2d_tarball(),
+            "-C".into(),
+            src.clone(),
+            "--strip-components=1".into(),
+        ]),
+        Step::RunStdin(
+            vec!["patch".into(), "-p1".into(), "-d".into(), src.clone()],
+            format!("{HARNESS_DIR}/b2d1/b2d3-compop.patch"),
+        ),
+        Step::RunStdin(
+            vec!["patch".into(), "-p1".into(), "-d".into(), src.clone()],
+            format!("{HARNESS_DIR}/b2d1/b2d4-tick.patch"),
+        ),
+        Step::CheckSources(blend2d_list_file()),
+    ]
+}
+
+fn blend2d_dirs(units: &[(String, String)]) -> Vec<String> {
+    let mut dirs: Vec<String> = units
+        .iter()
+        .filter_map(|(_, obj)| Path::new(obj).parent().map(|dir| dir.display().to_string()))
+        .collect();
+    dirs.push(
+        Path::new(BLEND2D_LIB)
+            .parent()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default(),
+    );
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn blend2d_compile_steps(units: &[(String, String)]) -> Vec<Step> {
+    units
+        .iter()
+        .map(|(src, obj)| {
+            let mut argv: Vec<String> = vec!["clang++".into()];
+            argv.extend(BLEND2D_CXX_FLAGS.iter().map(|flag| flag.to_string()));
+            argv.extend(["-c".to_string(), src.clone(), "-o".to_string(), obj.clone()]);
+            Step::Compile(argv, src.clone(), obj.clone())
+        })
+        .collect()
+}
+
+fn blend2d_archive_steps(units: &[(String, String)]) -> Vec<Step> {
+    let mut ar_args: Vec<String> = vec!["llvm-ar".into(), "qcs".into(), BLEND2D_LIB.into()];
+    ar_args.extend(units.iter().map(|(_, obj)| obj.clone()));
+    vec![Step::RemoveFile(BLEND2D_LIB.into()), Step::Run(ar_args)]
+}
+
+fn check_blend2d_sources(list_file: &str) -> Result<(), String> {
+    fn collect(dir: &str, rel: &str, found: &mut Vec<String>) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel_path = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path.display().to_string(), &rel_path, found)?;
+            } else if name.ends_with(".cpp") {
+                found.push(rel_path);
+            }
+        }
+        Ok(())
+    }
+    let listed = sorted(lines(list_file)?);
+    let mut found = Vec::new();
+    collect(BLEND2D_SRC, "", &mut found)?;
+    let found = sorted(found);
+    if listed == found {
+        Ok(())
+    } else {
+        Err(format!(
+            "{list_file} lists {} sources, the .cpp files under {BLEND2D_SRC} are {}",
+            listed.len(),
+            found.len()
+        ))
+    }
+}
+
 fn plan(bin: &str) -> Result<Vec<Stage>, String> {
     plan_with(bin, &plugins::keys()?)
 }
@@ -167,6 +411,24 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
     stages.push(Stage {
         name: "interp".into(),
         steps: vec![Step::BuildInterp],
+        parallel: false,
+    });
+    let units = blend2d_units()?;
+    let mut blend2d_steps = blend2d_source_steps();
+    blend2d_steps.push(Step::Mkdir(blend2d_dirs(&units)));
+    stages.push(Stage {
+        name: "blend2d".into(),
+        steps: blend2d_steps,
+        parallel: false,
+    });
+    stages.push(Stage {
+        name: "blend2d-compile".into(),
+        steps: blend2d_compile_steps(&units),
+        parallel: true,
+    });
+    stages.push(Stage {
+        name: "blend2d-archive".into(),
+        steps: blend2d_archive_steps(&units),
         parallel: false,
     });
 
@@ -226,10 +488,10 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
     let common = format!("{OUT_APP_DIR}/gen/common.c");
     let common_obj = format!("{OUT_APP_DIR}/obj/mod/common.o");
     compile.push(compile_unit(&unit_flags, &[], &common, &common_obj));
-    let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.c");
+    let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.cpp");
     compile.push(Step::Compile(
         vec![
-            "clang".into(),
+            "clang++".into(),
             format!("@{HARNESS_DIR}/web/cflags-b2d.args"),
             b2d_swap.clone(),
         ],
@@ -250,9 +512,9 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
         "--lib".into(),
         "--".into(),
         "-C".into(),
-        "target-feature=+atomics,+bulk-memory,+mutable-globals".into(),
+        "target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128".into(),
         "-C".into(),
-        "opt-level=s".into(),
+        "opt-level=3".into(),
         "-C".into(),
         "panic=abort".into(),
         "-C".into(),
@@ -283,7 +545,11 @@ fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
     });
 
     let mut wasm_opt_argv = vec!["wasm-opt".to_string()];
-    wasm_opt_argv.extend(lines(&format!("{HARNESS_DIR}/web/wasm-opt-c.cmd"))?);
+    wasm_opt_argv.extend(
+        lines(&format!("{HARNESS_DIR}/web/wasm-opt-c.cmd"))?
+            .into_iter()
+            .map(|arg| if arg == "-O2" { "-O3".to_string() } else { arg }),
+    );
     stages.push(Stage {
         name: "wasm-opt".into(),
         steps: vec![Step::Run(wasm_opt_argv)],
@@ -591,6 +857,27 @@ fn run(step: &Step) -> Result<(), String> {
             all.extend(pack_args(*external)?);
             exec(Command::new(&all[0]).args(&all[1..]), &all[0])
         }
+        Step::RunStdin(argv, stdin_file) => {
+            let file = fs::File::open(stdin_file).map_err(|e| format!("{stdin_file}: {e}"))?;
+            exec(
+                Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::from(file)),
+                &argv[0],
+            )
+        }
+        Step::RemoveFile(path) => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("rm {path}: {error}")),
+        },
+        Step::RemoveDir(dir) => match fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("rm -rf {dir}: {error}")),
+        },
+        Step::Fetch(url, tarball, sha) => {
+            blend2d_fetch_with(url, tarball, sha, &mut curl_fetch, &mut std::thread::sleep)
+        }
+        Step::CheckSources(list_file) => check_blend2d_sources(list_file),
         Step::Generate(with_bases) => plugins::generate(*with_bases),
         Step::CopyDlls => copy_dlls(),
         Step::Copy(from, to) => {
@@ -601,6 +888,7 @@ fn run(step: &Step) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| format!("copy {from} to {to}: {e}"))
         }
+        Step::WriteBuildStats => write_build_stats(),
         Step::PruneR2Assets => prune_stale_r2_assets(),
     }
 }
@@ -819,8 +1107,140 @@ fn pack_step_for(sha: &str, external: bool) -> Step {
 #[cfg(test)]
 fn bundle_plan_steps(sha: &str, external: bool) -> Vec<Step> {
     let mut steps = if external { plugin_steps() } else { Vec::new() };
-    steps.extend([seed_step(), pack_step_for(sha, external)]);
+    steps.extend([seed_step(), pack_step_for(sha, external), Step::WriteBuildStats]);
     steps
+}
+
+/// Counts `(aot_functions, total_functions)` across every `n-*.tsv` report written by `fe-wasmgen` in `dir`.
+fn aot_counts_from_dir(dir: &Path) -> Result<(u64, u64), String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("n-") && name.ends_with(".tsv") && path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut aot = 0u64;
+    let mut total = 0u64;
+    for path in files {
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for line in text.lines().skip(1) {
+            if line.is_empty() {
+                continue;
+            }
+            total += 1;
+            if line.split('\t').nth(7) == Some("ok") {
+                aot += 1;
+            }
+        }
+    }
+    Ok((aot, total))
+}
+
+/// Extracts an unsigned integer property `field` directly inside the JSON object named `section`.
+fn extract_manifest_section_u64(json: &str, section: &str, field: &str) -> Result<u64, String> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let (key, next) = parse_json_string(bytes, i + 1)?;
+        i = next;
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b':' {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if key != section || j >= bytes.len() || bytes[j] != b'{' {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut k = j + 1;
+        while k < bytes.len() && depth > 0 {
+            match bytes[k] {
+                b'{' => {
+                    depth += 1;
+                    k += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    k += 1;
+                }
+                b'"' => {
+                    let (prop, after_prop) = parse_json_string(bytes, k + 1)?;
+                    k = after_prop;
+                    if depth != 1 {
+                        continue;
+                    }
+                    let mut p = k;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p >= bytes.len() || bytes[p] != b':' {
+                        continue;
+                    }
+                    p += 1;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if prop == field {
+                        let start = p;
+                        while p < bytes.len() && bytes[p].is_ascii_digit() {
+                            p += 1;
+                        }
+                        if p > start {
+                            let num = std::str::from_utf8(&bytes[start..p])
+                                .map_err(|_| format!("invalid UTF-8 for {section}.{field}"))?;
+                            return num
+                                .parse::<u64>()
+                                .map_err(|e| format!("invalid {section}.{field} value {num:?}: {e}"));
+                        }
+                    }
+                }
+                _ => k += 1,
+            }
+        }
+        i = k;
+    }
+    Err(format!("manifest.json missing numeric field {section}.{field}"))
+}
+
+/// Formats `build-stats.json` from the `fe-wasmgen` AOT directory and the packed `manifest.json`.
+fn build_stats_json(hyb_dir: &Path, manifest_json: &str) -> Result<String, String> {
+    let (aot_functions, total_functions) = aot_counts_from_dir(hyb_dir)?;
+    let aot_coverage_pct = if total_functions > 0 {
+        (aot_functions as f64) * 100.0 / (total_functions as f64)
+    } else {
+        0.0
+    };
+    let wasm_raw_bytes = extract_manifest_section_u64(manifest_json, "wasm", "size")?;
+    let wasm_br_bytes = extract_manifest_section_u64(manifest_json, "wasm", "encodedSize")?;
+    let seed_br_bytes = extract_manifest_section_u64(manifest_json, "seedPack", "encodedSize")?;
+    let dll_br_bytes = extract_manifest_section_u64(manifest_json, "dllPack", "encodedSize")?;
+    let boot_transfer_br_bytes = wasm_br_bytes + seed_br_bytes + dll_br_bytes;
+    Ok(format!(
+        "{{\n  \"aotFunctions\": {aot_functions},\n  \"totalFunctions\": {total_functions},\n  \"aotCoveragePct\": {aot_coverage_pct:.2},\n  \"wasmRawBytes\": {wasm_raw_bytes},\n  \"wasmBrBytes\": {wasm_br_bytes},\n  \"seedBrBytes\": {seed_br_bytes},\n  \"bootTransferBrBytes\": {boot_transfer_br_bytes}\n}}\n"
+    ))
+}
+
+fn write_build_stats() -> Result<(), String> {
+    let hyb_dir = PathBuf::from(format!("{OUT_APP_DIR}/hyb/dir"));
+    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json");
+    let stats_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/build-stats.json");
+    let manifest_json = fs::read_to_string(&manifest_file).map_err(|e| format!("{manifest_file}: {e}"))?;
+    let stats_json = build_stats_json(&hyb_dir, &manifest_json)?;
+    fs::write(&stats_file, stats_json).map_err(|e| format!("{stats_file}: {e}"))
 }
 
 /// The bundle. The external plugins' wasm is in it only when their installers are there (external_present).
@@ -831,7 +1251,8 @@ fn bundle() -> Result<(), String> {
     }
     run(&seed_step())?;
     let sha = sha256_hex(&format!("{OUT_APP_DIR}/web/engine.wasm"))?;
-    run(&pack_step_for(&sha, external))
+    run(&pack_step_for(&sha, external))?;
+    run(&Step::WriteBuildStats)
 }
 
 /// The external plugins' installers (EXTERNAL_INSTALLERS, in the order of ci/artifacts.lock), the input of build.sh of the wasms.
@@ -1090,11 +1511,12 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Builds the exact R2 object key allowlist from a bundle `manifest.json` (plus both manifest keys).
+/// Builds the exact R2 object key allowlist from a bundle `manifest.json` (plus both manifest keys and build-stats).
 fn manifest_r2_allowlist(manifest_json: &str) -> Result<BTreeSet<String>, String> {
     let mut keep = BTreeSet::new();
     keep.insert("manifest.json".to_string());
     keep.insert("fl-Oz/manifest.json".to_string());
+    keep.insert("fl-Oz/build-stats.json".to_string());
     for raw_url in extract_json_string_field(manifest_json, "url")? {
         let rel = raw_url
             .strip_prefix("/assets/")
@@ -1276,15 +1698,20 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_json_string_field,
-        extract_steps, keep_lazies, manifest_r2_allowlist, percent_decode, plan, plugins, stage_lines, stale_r2_keys,
-        upload_steps,
+        blend2d_fetch_with, build_stats_json, bundle_plan_steps, engine_plan_lines, external_in, external_names,
+        external_steps, extract_json_string_field, extract_steps, keep_lazies, manifest_r2_allowlist, percent_decode,
+        plan, plugins, stage_lines, stale_r2_keys, upload_steps,
     };
+    use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     const SHA: &str = "b440e13a623aa949ccce21db53566658425743bb2b21263bcf773d278396e043";
+    const URL: &str = "https://example.invalid/blend2d.tar.gz";
     const EMPTY: &[u8] = b"";
+    const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const BAD: &[u8] = b"not the tarball";
 
     /// A directory `.tmp-fe-build-<name>` in the repository root, removed when the test ends.
     struct Scratch(PathBuf);
@@ -1327,7 +1754,18 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["plugins", "interp", "gen", "compile", "link", "wasm-opt", "hybrid"]
+            [
+                "plugins",
+                "interp",
+                "blend2d",
+                "blend2d-compile",
+                "blend2d-archive",
+                "gen",
+                "compile",
+                "link",
+                "wasm-opt",
+                "hybrid"
+            ]
         );
     }
 
@@ -1455,6 +1893,7 @@ mod tests {
         let keep = manifest_r2_allowlist(sample).expect("allowlist");
         assert!(keep.contains("manifest.json"));
         assert!(keep.contains("fl-Oz/manifest.json"));
+        assert!(keep.contains("fl-Oz/build-stats.json"));
         assert!(keep.contains("fl-Oz/engine.aaaa.wasm"));
         assert!(keep.contains("fl-Oz/A D#m.dddd.ogg"));
         let remote = vec![
@@ -1478,5 +1917,103 @@ mod tests {
             extract_json_string_field(list_json, "NextContinuationToken").expect("tok"),
             vec!["tok1"]
         );
+    }
+
+    fn scripted<'a>(
+        outcomes: &'a [Result<&'static [u8], &'static str>],
+        calls: &'a Cell<usize>,
+    ) -> impl FnMut(&str, &str) -> Result<(), String> + 'a {
+        move |_url: &str, part: &str| -> Result<(), String> {
+            let n = calls.get();
+            calls.set(n + 1);
+            match outcomes.get(n).ok_or("no outcome for this attempt")? {
+                Ok(bytes) => fs::write(part, bytes).map_err(|e| e.to_string()),
+                Err(message) => Err(message.to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn blend2d_fetch_retries_then_succeeds() {
+        let dir = Scratch::new("retry");
+        let tarball = dir.path("blend2d.tar.gz");
+        let outcomes = [Err("curl 22"), Err("curl 28"), Ok(EMPTY)];
+        let calls = Cell::new(0);
+        let mut waits = Vec::new();
+        let result = blend2d_fetch_with(
+            URL,
+            &tarball,
+            EMPTY_SHA,
+            &mut scripted(&outcomes, &calls),
+            &mut |wait: Duration| waits.push(wait),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls.get(), 3);
+        assert_eq!(waits, [Duration::from_secs(10), Duration::from_secs(30)]);
+        assert_eq!(fs::read(&tarball).expect("the tarball"), EMPTY);
+    }
+
+    #[test]
+    fn blend2d_fetch_retries_on_sha_mismatch_and_reuses_valid_tarball() {
+        let dir = Scratch::new("sha-reuse");
+        let tarball = dir.path("blend2d.tar.gz");
+        fs::write(&tarball, BAD).expect("bad tarball");
+        let outcomes = [Ok(EMPTY)];
+        let calls = Cell::new(0);
+        let mut waits = Vec::new();
+        assert_eq!(
+            blend2d_fetch_with(
+                URL,
+                &tarball,
+                EMPTY_SHA,
+                &mut scripted(&outcomes, &calls),
+                &mut |wait: Duration| waits.push(wait),
+            ),
+            Ok(())
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(waits.is_empty());
+        let calls2 = Cell::new(0);
+        assert_eq!(
+            blend2d_fetch_with(URL, &tarball, EMPTY_SHA, &mut scripted(&[], &calls2), &mut |_| panic!(
+                "unexpected wait"
+            ),),
+            Ok(())
+        );
+        assert_eq!(calls2.get(), 0);
+    }
+
+    #[test]
+    fn build_stats_json_aggregates_aot_and_manifest_sizes() {
+        let dir = Scratch::new("build-stats");
+        fs::write(
+            dir.path("n-fle.tsv"),
+            "va\tinsns\tnative_bytes\twasm_code_bytes\tsig_in\tsig_out\telided\tstatus\tindirect\n\
+             0x1000\t10\t40\t120\t0x0\t0x0\t0x0\tok\tfit\n\
+             0x2000\t20\t80\t0\t0x0\t0x0\t0x0\topaque\t\n",
+        )
+        .expect("n-fle.tsv");
+        fs::write(
+            dir.path("n-dsp.tsv"),
+            "va\tinsns\tnative_bytes\twasm_code_bytes\tsig_in\tsig_out\telided\tstatus\tindirect\n\
+             0x3000\t5\t20\t60\t0x0\t0x0\t0x0\tok\tfit\n\
+             0x4000\t8\t32\t96\t0x0\t0x0\t0x0\tok\tfit\n",
+        )
+        .expect("n-dsp.tsv");
+        let manifest = r#"{
+            "engine": {
+                "wasm": { "url": "/assets/fl-Oz/engine.wasm", "size": 140000000, "encodedSize": 16000000 }
+            },
+            "seedPack": { "url": "/assets/fl-Oz/seed.flpack", "size": 63000000, "encodedSize": 28000000 },
+            "dllPack": { "url": "/assets/fl-Oz/dll.flpack", "size": 77000000, "encodedSize": 15000000 }
+        }"#;
+        let json = build_stats_json(Path::new(&dir.dir()), manifest).expect("build-stats");
+        assert!(json.contains("\"aotFunctions\": 3,"));
+        assert!(json.contains("\"totalFunctions\": 4,"));
+        assert!(json.contains("\"aotCoveragePct\": 75.00,"));
+        assert!(json.contains("\"wasmRawBytes\": 140000000,"));
+        assert!(json.contains("\"wasmBrBytes\": 16000000,"));
+        assert!(json.contains("\"seedBrBytes\": 28000000,"));
+        assert!(json.contains("\"bootTransferBrBytes\": 59000000"));
     }
 }

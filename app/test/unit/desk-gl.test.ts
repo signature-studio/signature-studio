@@ -235,7 +235,7 @@ function setup(opts?: GlDeskOptions): {
   calls: Call[];
   surface: { width: number; height: number };
   ctxAttrs: WebGLContextAttributes[];
-  set(o: { flags: number; wins: W[]; upds: U[]; w?: number; h?: number }): void;
+  set(o: { flags: number; wins: W[]; upds: U[]; w?: number; h?: number; gen?: number }): void;
   api: SceneApi & { modes: number[]; resyncs: number };
 } {
   const mem = new ArrayBuffer(1 << 20);
@@ -343,13 +343,11 @@ describe('GlDeskPresenter', () => {
     t.calls.length = 0;
     expect(t.p.present()).toBe(1);
     expect(names(t.calls)).not.toContain('texSubImage2D');
+    // b's u_rect ([50, 40, 80, 60]) was already bound as the last window of the previous frame, so only a's new u_rect is uploaded
     const rects = t.calls
       .filter((c) => c[0] === 'uniform4f' && (c[1] as { name: string }).name === 'u_rect')
       .map((c) => (c as Call).slice(2));
-    expect(rects).toEqual([
-      [50, 40, 80, 60],
-      [300, 200, 100, 50],
-    ]);
+    expect(rects).toEqual([[300, 200, 100, 50]]);
     expect(t.calls.filter((c) => c[0] === 'drawArrays')).toHaveLength(2);
   });
   it('GPU fast path (default): uses preserveDrawingBuffer: false, single-pass draw without scissor loops, disables BLEND for opaque windows, and skips clear when opaque bottom window covers screen', () => {
@@ -466,14 +464,16 @@ describe('GlDeskPresenter', () => {
     });
     t.calls.length = 0;
     t.p.present();
-    const modes = t.calls
-      .filter((c) => c[0] === 'uniform1i' && (c[1] as { name: string }).name === 'u_mode')
-      .map((c) => (c as Call)[2]);
-    expect(modes).toEqual([0, 1, 1, 2]);
-    const alphas = t.calls
-      .filter((c) => c[0] === 'uniform1f' && (c[1] as { name: string }).name === 'u_alpha')
-      .map((c) => (c as Call)[2]);
-    expect(alphas).toEqual([1, 128 / 255, 1, 200 / 255]);
+    // Track effective GL uniform state at each drawArrays (redundant uniform calls are elided by the GL state cache)
+    const state: Record<string, unknown[]> = {};
+    const drawn: { mode: number; alpha: unknown }[] = [];
+    for (const c of t.calls) {
+      if (c[0].startsWith('uniform')) state[(c[1] as { name: string }).name] = c.slice(2);
+      else if (c[0] === 'drawArrays') drawn.push({ mode: state.u_mode?.[0] as number, alpha: state.u_alpha?.[0] });
+    }
+    expect(drawn.map((d) => d.mode)).toEqual([0, 1, 1, 2]);
+    // u_alpha is only read in mode 1 & 2, so mode 0 skips uploading it
+    expect(drawn.slice(1).map((d) => d.alpha)).toEqual([128 / 255, 1, 200 / 255]);
   });
   it('a window with an extended frame draws with mode 3 and its inner box and region box reach the shader; an ordinary window has a region box of its whole size', () => {
     const t = setup();
@@ -493,15 +493,12 @@ describe('GlDeskPresenter', () => {
         .filter((c) => c[0].startsWith('uniform') && (c[1] as { name: string }).name === n)
         .map((c) => (c as Call).slice(2));
     expect(uni('u_mode')).toEqual([[0], [3]]);
-    expect(uni('u_inner')[1]).toEqual([4, 6, 36, 24]);
+    expect(uni('u_inner')).toEqual([[4, 6, 36, 24]]);
     expect(uni('u_region')).toEqual([
       [0, 0, 40, 30],
       [2, 3, 38, 28],
     ]);
-    expect(uni('u_size')).toEqual([
-      [40, 30],
-      [40, 30],
-    ]);
+    expect(uni('u_rect')).toEqual([[0, 0, 40, 30]]);
   });
   it('a canvas of another size than the screen is resized and the runtime is asked for everything again', () => {
     const t = setup();
@@ -542,6 +539,65 @@ describe('GlDeskPresenter', () => {
     expect(t.p.present()).toBe(1);
     expect(names(t.calls)).toContain('texStorage2D');
     expect(names(t.calls)).toContain('texSubImage2D');
+  });
+  it('upload() executes texSubImage2D without drawArrays; commit() draws once cleanly inside rAF and coalesces multi-uploads', () => {
+    const t = setup();
+    const a: W = { lid: 7, x: 0, y: 0, w: 100, h: 50, bits: 0x8000, stride: 400, fresh: true };
+    t.set({
+      gen: 1,
+      flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE,
+      wins: [a],
+      upds: [{ lid: 7, x0: 0, y0: 0, x1: 100, y1: 50 }],
+    });
+    t.calls.length = 0;
+    expect(t.p.upload()).toBe(1);
+    expect(t.p.generation).toBe(1);
+    expect(names(t.calls)).toContain('texSubImage2D');
+    expect(names(t.calls)).not.toContain('drawArrays');
+    expect(t.p.stats.presents).toBe(0);
+    // Second upload before commit coalesces into one rAF draw
+    t.set({
+      gen: 2,
+      flags: 0,
+      wins: [{ ...a, fresh: false }],
+      upds: [{ lid: 7, x0: 10, y0: 10, x1: 30, y1: 20 }],
+    });
+    t.calls.length = 0;
+    expect(t.p.upload()).toBe(1);
+    expect(t.p.generation).toBe(2);
+    expect(names(t.calls)).toContain('texSubImage2D');
+    expect(names(t.calls)).not.toContain('drawArrays');
+    // Commit executes drawArrays once
+    t.calls.length = 0;
+    expect(t.p.commit()).toBe(2);
+    expect(names(t.calls).filter((n) => n === 'drawArrays')).toHaveLength(1);
+    expect(t.p.stats.presents).toBe(1);
+    // Second commit with nothing pending is a no-op
+    t.calls.length = 0;
+    expect(t.p.commit()).toBe(0);
+    expect(t.calls).toEqual([]);
+  });
+  it('GL state/uniform shadow cache cuts steady-state single-window present to 2 GL calls (texSubImage2D + drawArrays) and tracks stats.glCalls', () => {
+    const t = setup();
+    const full: W = { lid: 1, x: 0, y: 0, w: 1920, h: 1080, bits: 0x8000, stride: 1920 * 4, fresh: true };
+    t.set({
+      gen: 1,
+      flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE,
+      wins: [full],
+      upds: [{ lid: 1, x0: 0, y0: 0, x1: 1920, y1: 1080 }],
+    });
+    t.p.present();
+    const callsBefore = t.p.stats.glCalls;
+    t.calls.length = 0;
+    t.set({
+      gen: 2,
+      flags: 0,
+      wins: [{ ...full, fresh: false }],
+      upds: [{ lid: 1, x0: 10, y0: 20, x1: 210, y1: 120 }],
+    });
+    expect(t.p.present()).toBe(1);
+    expect(names(t.calls)).toEqual(['texSubImage2D', 'drawArrays']);
+    expect(t.p.stats.glCalls - callsBefore).toBe(2);
   });
 });
 

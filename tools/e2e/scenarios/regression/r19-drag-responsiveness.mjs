@@ -11,12 +11,12 @@ import { blankShare, changedIn, kOf, picture, PIANO_ROLL, result, sleep, startDe
 const SCENARIO = {
   name: 'drag-responsiveness',
   report: 'R19',
-  expect: 'Playlist & Piano Roll bottom-right drags: active present FPS >= 12 (GPU) / >= 2 (software 2D CI), post-drop tail motion <= 150ms (no inertia backlog), top/left edge diff <= 4%, exposed blank < 5%',
+  expect: 'Playlist & Piano Roll bottom-right drags: active present FPS >= 16 (GPU) / >= 4 (software 2D CI), post-drop tail motion <= 150ms (no inertia backlog), top/left edge diff <= 4%, exposed blank < 5%',
   expectFail: null,
 };
 
-const MIN_ACTIVE_PRESENT_FPS_GPU = 12;
-const MIN_ACTIVE_PRESENT_FPS_SW = 2;
+const MIN_ACTIVE_PRESENT_FPS_GPU = 16;
+const MIN_ACTIVE_PRESENT_FPS_SW = 4;
 const MAX_TAIL_MOTION_MS = 150;
 const EDGE_STRIP_PX = 16;
 const MAX_EDGE_DIFF_SHARE = 0.04;

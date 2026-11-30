@@ -40,6 +40,11 @@ stack-size=8388608
 --export=fle_wasm_thread_entry
 --export=fle_os_thread_entry
 --export=fle_host_post_input
+--export=fle_asio_stats
+--export=fle_interp_calls
+--export=fle_interp_insns
+--export=fle_interp_top
+--export=fle_interp_stats_snapshot
 --wrap=__cyg_profile_func_enter
 --wrap=fle_raster_wrote
 --wrap=fprintf
@@ -57,6 +62,14 @@ stack-size=8388608
 --wrap=fle_imp_GetModuleHandleExW
 -u
 fle_interp_exec
+-u
+fle_interp_calls
+-u
+fle_interp_insns
+-u
+fle_interp_top
+-u
+fle_interp_stats_snapshot
 -mllvm
 -combiner-global-alias-analysis=false
 -mllvm
@@ -68,3 +81,4 @@ fle_interp_exec
 -Map
 lift/out-app/web/link.map
 lift/out-app/obj/b2d/b2d_swap.o
+lift/out-app/b2d/build/libblend2d.a

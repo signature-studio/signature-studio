@@ -1,10 +1,15 @@
-// Issue #1362 / Multi-WebView2 isolation: hosts one isolated iframe per active WebView2 controller id over the desktop canvas.
-// Each controller has its own wrapper, iframe, bounds, origin, visibility, front-occlusion clip-path, blob URL pool, and navigation sequence:
-// closing one controller (e.g. Buy FL Studio) tears down ONLY its own iframe without disturbing any sibling controller (e.g. Browser Sounds/Presets).
-// Bundled local file: pages are loaded from lazy assets with CSSOM stylesheets (CSP-compliant, script-src 'none').
-// Non-embeddable external http(s):// URLs (blocked under COEP / X-Frame-Options) render a styled dark card with an "Open in browser" button wired from the parent window.
+// Issue #1362 / Multi-WebView2 isolation / L-106 Real Online WebView2 Host:
+// Hosts one isolated bare iframe per active WebView2 controller id over the desktop canvas.
+// Zero custom UI, zero fake offline cards, zero fake external-link cards:
+//   - Allowlisted online http(s):// URLs load LIVE via the same-origin reverse proxy (/_wv2/<host>/<path>)
+//     carrying COEP: require-corp + CORP: same-origin + /_wv2-bridge.js (full window.chrome.webview & ExecuteScript).
+//   - Non-allowlisted http(s):// URLs open directly in a real browser tab via host.openExternal.
+//   - Bundled local file:// installer assets load from lazy resources via CSSOM stylesheets.
+import { toWv2ProxyUrl } from '../../shared/net-proxy.ts';
 import { isSafeExternalUrl } from '../engine/open-url.ts';
 import type { FromWorker } from '../engine/protocol.ts';
+import type { WebView2EngineOp, WebView2ReplyKind } from '../engine/wasm-runtime.ts';
+import { resourceOf } from '../engine/webview2-log.ts';
 import { suppressContextMenu } from '../input/context-menu.ts';
 
 /** the mark this Issue puts on each face's iframe (tools/browser-panel/measure.mjs counts the iframes that carry it) */
@@ -79,6 +84,18 @@ export function faceClipPath(b: Box, over: Box[]): string {
   const parts = subtractBoxes(b, hit);
   if (parts.length === 0) return FULLY_OCCLUDED_CLIP;
   return `path(evenodd, "${parts.map((p) => `M${r(p.left)} ${r(p.top)}H${r(p.right)}V${r(p.bottom)}H${r(p.left)}Z`).join(' ')}")`;
+}
+
+function isWs(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+function isAsciiAlpha(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+function isTagNameChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return isAsciiAlpha(ch) || (c >= 48 && c <= 57) || ch === '-' || ch === ':' || ch === '_';
 }
 
 /** the document without its <style> blocks, and the blocks' CSS (the page sets them up as style sheets: installing them as elements would be refused by the CSP); character-tokenized without HTML regexes */
@@ -159,136 +176,6 @@ function withStrictDocCsp(markup: string): string {
     "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'; base-uri 'none';\">";
   if (/<head\b[^>]*>/i.test(markup)) return markup.replace(/<head\b[^>]*>/i, (m) => `${m}${meta}`);
   return `${meta}${markup}`;
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (ch) =>
-    ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;',
-  );
-}
-
-const EXTERNAL_CARD_CSS = `
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    background: #181c22;
-    color: #dce1e8;
-    font-family: system-ui, -apple-system, sans-serif;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    box-sizing: border-box;
-  }
-  .card {
-    max-width: min(360px, calc(100% - 28px));
-    padding: 18px 20px;
-    background: #222730;
-    border: 1px solid #384150;
-    border-radius: 6px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-    text-align: center;
-  }
-  .badge {
-    display: inline-block;
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: #f09547;
-    background: rgba(217, 119, 36, 0.16);
-    border: 1px solid rgba(240, 149, 71, 0.35);
-    border-radius: 999px;
-    padding: 3px 10px;
-    margin: 0 0 10px;
-  }
-  .host {
-    font-size: 14px;
-    font-weight: 600;
-    color: #f0f4fa;
-    margin: 0 0 8px;
-    word-break: break-word;
-  }
-  .desc {
-    font-size: 12px;
-    line-height: 1.5;
-    color: #aab4c4;
-    margin: 0 0 10px;
-  }
-  .url {
-    font-size: 11px;
-    color: #7d899b;
-    background: #14181e;
-    border: 1px solid #2c3340;
-    border-radius: 4px;
-    padding: 6px 8px;
-    margin: 0 0 14px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  #wv2-open-ext {
-    background: #d97724;
-    color: #fff;
-    border: 1px solid #f09547;
-    border-radius: 4px;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 8px 16px;
-    cursor: pointer;
-  }
-  #wv2-open-ext:hover {
-    background: #e5832e;
-  }
-`;
-
-export const CARD_BACKGROUND = '#181c22';
-
-/** Builds CSP-compliant dark styled offline info card shown before or without an online Navigate URI. */
-export function buildOfflineCard(): { markup: string; styles: string[] } {
-  const markup =
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"></head><body>` +
-    `<div class="card">` +
-    `<div class="badge">Signature Studio</div>` +
-    `<div class="host">オフラインモード</div>` +
-    `<p class="desc">オンラインコンテンツは現在オフラインのため表示できません。外部リンクが開かれた場合はブラウザで開くことができます。</p>` +
-    `</div></body></html>`;
-  return { markup, styles: [EXTERNAL_CARD_CSS] };
-}
-
-/** Builds CSP-compliant markup + CSSOM stylesheet for a non-embeddable external http(s):// WebView2 target. */
-export function buildExternalCard(url: string): { markup: string; styles: string[] } {
-  let host = url;
-  try {
-    host = new URL(url).hostname || url;
-  } catch {
-    /* keep raw url */
-  }
-  const safeHost = escapeHtml(host);
-  const safeUrl = escapeHtml(url);
-  const markup =
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"></head><body>` +
-    `<div class="card">` +
-    `<div class="badge">Signature Studio</div>` +
-    `<div class="host">${safeHost}</div>` +
-    `<p class="desc">このオンラインページはブラウザのセキュリティ制限（COEP / 埋め込み禁止）のためアプリ内に直接表示できません。</p>` +
-    `<div class="url" title="${safeUrl}">${safeUrl}</div>` +
-    `<button id="wv2-open-ext" type="button">ブラウザで開く</button>` +
-    `</div></body></html>`;
-  return { markup, styles: [EXTERNAL_CARD_CSS] };
-}
-
-function isWs(ch: string): boolean {
-  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
-}
-function isAsciiAlpha(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-}
-function isTagNameChar(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return isAsciiAlpha(ch) || (c >= 48 && c <= 57) || ch === '-' || ch === ':' || ch === '_';
 }
 
 function stripDangerousAttrs(tag: string): string {
@@ -379,8 +266,7 @@ export function withoutScripts(html: string): string {
   return out;
 }
 
-/** the document without what the page's CSP (shared/headers.ts: style-src and font-src 'self') stops in the frame: its inline style attributes and its data: fonts (Issue #1419);
- *  each one logs an error on every load. A font that cannot load is the fallback font, which is the face's look without the rule */
+/** the document without what the page's CSP stops in a local bundled srcdoc frame (Issue #1419) */
 export function withoutCspBlocked(html: string): string {
   return html
     .replace(/<[a-z][^>]*>/gi, (tag) => tag.replace(/\sstyle\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/gi, ''))
@@ -401,7 +287,7 @@ export function joinPath(dir: string, rel: string): string {
   return out.join('/');
 }
 
-/** the references of the document (src and href attributes, url(...) of its styles) that name a resource of the bundle: each becomes a blob: URL made by `url`; the others are left as they are */
+/** the references of the document (src and href attributes, url(...) of its styles) that name a resource of the bundle */
 export async function rewriteRefs(
   html: string,
   dir: string,
@@ -440,6 +326,8 @@ export interface FaceHost {
   loaded(id: number): void;
   /** a message the document posted (window.chrome.webview.postMessage) */
   posted(json: string): void;
+  /** bidirectional reply to engine (WebMessageReceived, ExecuteScript result, NewWindowRequested) */
+  reply?(id: number, kind: WebView2ReplyKind, seq: number, payload: string): void;
   /** opens a validated http(s):// URL in a real browser tab */
   openExternal?(url: string): void;
   log(level: 'info' | 'warn' | 'error', text: string): void;
@@ -458,29 +346,42 @@ interface FaceInstance {
   visible: boolean;
   navSeq: number;
   awaitingLoad: boolean;
-  hasContent: boolean;
-  useCardBg: boolean;
-  externalUrl: string | null;
+  isProxied: boolean;
   styles: string[];
   blobUrls: string[];
   listeners: ((e: { data: string }) => void)[];
+  initScripts: string[];
+  pendingExecs: { seq: number; script: string }[];
+  pendingPosts: string[];
 }
 
-/** Manages isolated WebView2 face instances keyed by controller id. */
+/** Manages isolated WebView2 face instances keyed by controller id (zero custom UI / zero offline cards). */
 export class WebView2Face {
   private readonly faces = new Map<number, FaceInstance>();
   private lastActiveId: number | null = null;
   private readonly root: HTMLElement;
   private readonly host: FaceHost;
+  private readonly onMsg: (ev: MessageEvent) => void;
 
   constructor(root: HTMLElement, host: FaceHost) {
     this.root = root;
     this.host = host;
+    this.onMsg = (ev: MessageEvent) => this.handleFrameMessage(ev);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('message', this.onMsg);
+    }
   }
 
   /** Number of currently active WebView2 controller instances */
   get count(): number {
     return this.faces.size;
+  }
+
+  dispose(): void {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('message', this.onMsg);
+    }
+    for (const id of this.faces.keys()) this.close(id);
   }
 
   private getOrCreate(id: number): FaceInstance {
@@ -497,12 +398,13 @@ export class WebView2Face {
         visible: true,
         navSeq: 0,
         awaitingLoad: false,
-        hasContent: false,
-        useCardBg: true,
-        externalUrl: null,
+        isProxied: false,
         styles: [],
         blobUrls: [],
         listeners: [],
+        initScripts: [],
+        pendingExecs: [],
+        pendingPosts: [],
       };
       this.faces.set(id, inst);
     }
@@ -541,10 +443,30 @@ export class WebView2Face {
         this.send(inst, m.json);
         break;
       case 'exec':
-        this.host.log(
-          'info',
-          `the engine runs a script in WebView2 #${id} (${m.script.length} characters): the page does not run it`,
-        );
+        this.execScript(inst, 0, m.script);
+        break;
+    }
+  }
+
+  /** Handles untruncated WebView2 operations forwarded from env.fle_js_wv2_op. */
+  handleOp(m: WebView2EngineOp): void {
+    const inst = this.getOrCreate(m.id);
+    switch (m.op) {
+      case 'navigate':
+        void this.navigate(inst, m.data, resourceOf(m.data));
+        break;
+      case 'nav-html':
+        this.navigateToHtml(inst, m.data);
+        break;
+      case 'post':
+        this.send(inst, m.data);
+        break;
+      case 'exec':
+        this.execScript(inst, m.seq, m.data);
+        break;
+      case 'add-script':
+        inst.initScripts.push(m.data);
+        if (inst.isProxied && !inst.awaitingLoad) this.postToFrame(inst, { __wv2: 'exec', seq: 0, script: m.data });
         break;
     }
   }
@@ -559,6 +481,8 @@ export class WebView2Face {
     inst.wrap = null;
     inst.frame = null;
     inst.listeners = [];
+    inst.pendingExecs = [];
+    inst.pendingPosts = [];
     this.faces.delete(id);
     if (this.lastActiveId === id) {
       let next: number | null = null;
@@ -638,68 +562,70 @@ export class WebView2Face {
     frame.style.border = '0';
     frame.style.margin = '0';
     frame.style.padding = '0';
-    frame.style.background = CARD_BACKGROUND;
+    frame.style.background = FACE_BACKGROUND;
     frame.style.pointerEvents = 'auto';
     frame.addEventListener('load', () => this.onLoad(inst));
     wrap.append(frame);
     this.root.append(wrap);
     inst.wrap = wrap;
     inst.frame = frame;
-    const offline = buildOfflineCard();
-    inst.styles = offline.styles;
-    inst.externalUrl = null;
-    inst.useCardBg = true;
-    inst.hasContent = true;
-    inst.awaitingLoad = false;
-    frame.srcdoc = withStrictDocCsp(offline.markup);
   }
 
   private onLoad(inst: FaceInstance): void {
     if (!this.faces.has(inst.id)) return;
     if (inst.frame) this.install(inst, inst.frame);
-    if (!inst.awaitingLoad) return;
+    const wasAwaiting = inst.awaitingLoad;
     inst.awaitingLoad = false;
-    this.host.loaded(inst.id);
+    if (inst.isProxied) {
+      for (const initScript of inst.initScripts) {
+        this.postToFrame(inst, { __wv2: 'exec', seq: 0, script: initScript });
+      }
+      const queuedPosts = inst.pendingPosts.splice(0);
+      for (const json of queuedPosts) this.postToFrame(inst, { __wv2: 'post', payload: json });
+      const queuedExecs = inst.pendingExecs.splice(0);
+      for (const q of queuedExecs) this.postToFrame(inst, { __wv2: 'exec', seq: q.seq, script: q.script });
+    } else if (inst.pendingExecs.length > 0) {
+      const queuedExecs = inst.pendingExecs.splice(0);
+      for (const q of queuedExecs) {
+        if (q.seq > 0) this.host.reply?.(inst.id, 'exec-result', q.seq, 'null');
+      }
+    }
+    if (wasAwaiting) this.host.loaded(inst.id);
   }
 
-  /** the document's background, its styles (as style sheets), the external-link button handler, and the bridge (window.chrome.webview) */
   private install(inst: FaceInstance, frame: HTMLIFrameElement): void {
     const win = frame.contentWindow as FaceWindow | null;
     const doc = frame.contentDocument;
-    if (!win || !doc) {
-      this.host.log('warn', `the face #${inst.id} has no document to set up`);
-      return;
-    }
+    if (!win || !doc) return;
     suppressContextMenu(doc);
-    doc.documentElement.style.background = inst.useCardBg ? CARD_BACKGROUND : FACE_BACKGROUND;
-    if (inst.styles.length > 0 && typeof win.CSSStyleSheet === 'function') {
-      doc.adoptedStyleSheets = inst.styles.map((css) => {
-        const sheet = new win.CSSStyleSheet();
-        sheet.replaceSync(css);
-        return sheet;
-      });
-    } else if (doc.adoptedStyleSheets && doc.adoptedStyleSheets.length > 0) {
-      doc.adoptedStyleSheets = [];
-    }
-    if (inst.externalUrl) {
-      const targetUrl = inst.externalUrl;
-      const btn = doc.getElementById('wv2-open-ext');
-      btn?.addEventListener('click', () => {
-        this.host.openExternal?.(targetUrl);
-      });
-    }
-    inst.listeners = [];
-    win.chrome = {
-      webview: {
-        postMessage: (m: unknown) => this.host.posted(typeof m === 'string' ? m : JSON.stringify(m)),
-        addEventListener: (type: string, fn: (e: { data: string }) => void) => {
-          if (type === 'message') inst.listeners.push(fn);
+    if (!inst.isProxied) {
+      doc.documentElement.style.background = FACE_BACKGROUND;
+      if (inst.styles.length > 0 && typeof win.CSSStyleSheet === 'function') {
+        doc.adoptedStyleSheets = inst.styles.map((css) => {
+          const sheet = new win.CSSStyleSheet();
+          sheet.replaceSync(css);
+          return sheet;
+        });
+      } else if (doc.adoptedStyleSheets && doc.adoptedStyleSheets.length > 0) {
+        doc.adoptedStyleSheets = [];
+      }
+      inst.listeners = [];
+      win.chrome = {
+        webview: {
+          postMessage: (m: unknown) => {
+            const json = typeof m === 'string' ? m : JSON.stringify(m);
+            this.host.posted(json);
+            this.host.reply?.(inst.id, 'message', 0, json);
+          },
+          addEventListener: (type: string, fn: (e: { data: string }) => void) => {
+            if (type === 'message') inst.listeners.push(fn);
+          },
+          removeEventListener: (_type: string, fn: (e: { data: string }) => void) => {
+            inst.listeners = inst.listeners.filter((g) => g !== fn);
+          },
         },
-        removeEventListener: (_type: string, fn: (e: { data: string }) => void) => {
-          inst.listeners = inst.listeners.filter((g) => g !== fn);
-        },
-      },
-    };
+      };
+    }
   }
 
   private place(inst: FaceInstance): void {
@@ -712,16 +638,87 @@ export class WebView2Face {
     s.height = `${r.height}px`;
   }
 
+  private postToFrame(inst: FaceInstance, msg: Record<string, unknown>): void {
+    const win = inst.frame?.contentWindow;
+    if (!win || typeof win.postMessage !== 'function') return;
+    const targetOrigin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '*';
+    win.postMessage(msg, targetOrigin);
+  }
+
+  private handleFrameMessage(ev: MessageEvent): void {
+    if (typeof window !== 'undefined' && window.location?.origin && ev.origin !== window.location.origin) return;
+    const data = ev.data as { __wv2?: unknown; seq?: unknown; payload?: unknown; url?: unknown } | null;
+    if (!data || typeof data !== 'object' || typeof data.__wv2 !== 'string') return;
+    let owner: FaceInstance | null = null;
+    for (const inst of this.faces.values()) {
+      if (inst.frame && inst.frame.contentWindow === ev.source) {
+        owner = inst;
+        break;
+      }
+    }
+    if (!owner) return;
+    if (data.__wv2 === 'message' && typeof data.payload === 'string') {
+      this.host.posted(data.payload);
+      this.host.reply?.(owner.id, 'message', 0, data.payload);
+    } else if (data.__wv2 === 'exec-result' && typeof data.payload === 'string') {
+      const seq = typeof data.seq === 'number' ? data.seq | 0 : 0;
+      if (seq > 0) this.host.reply?.(owner.id, 'exec-result', seq, data.payload);
+    } else if (data.__wv2 === 'new-window' && typeof data.url === 'string') {
+      const safe = isSafeExternalUrl(data.url);
+      if (safe !== null) {
+        if (this.host.reply) this.host.reply(owner.id, 'new-window', 0, safe);
+        else this.host.openExternal?.(safe);
+      }
+    }
+  }
+
+  private navigateToHtml(inst: FaceInstance, html: string): void {
+    this.ensure(inst);
+    inst.navSeq++;
+    this.revokeBlobs(inst);
+    inst.isProxied = false;
+    const { markup, styles } = splitStyles(withoutCspBlocked(withoutScripts(html)));
+    inst.styles = styles;
+    inst.awaitingLoad = true;
+    if (inst.frame) {
+      inst.frame.removeAttribute('src');
+      inst.frame.srcdoc = withStrictDocCsp(markup);
+    }
+  }
+
   private async navigate(inst: FaceInstance, uri: string, resource: string | null): Promise<void> {
     this.ensure(inst);
     const seq = ++inst.navSeq;
+
+    // 1. Online allowlisted http(s):// URL -> live same-origin reverse proxy (/_wv2/<host>/<path>)
+    const proxied = toWv2ProxyUrl(uri);
+    if (proxied !== null) {
+      this.revokeBlobs(inst);
+      inst.styles = [];
+      inst.isProxied = true;
+      inst.awaitingLoad = true;
+      if (inst.frame) {
+        inst.frame.removeAttribute('srcdoc');
+        inst.frame.src = proxied;
+      }
+      this.host.log('info', `WebView2 #${inst.id} loading live online URL via proxy: ${proxied}`);
+      return;
+    }
+
+    // 2. Non-allowlisted external http(s):// URL -> open directly in a real browser tab (zero custom card)
+    const safeExt = isSafeExternalUrl(uri);
+    if (safeExt !== null) {
+      this.host.openExternal?.(safeExt);
+      this.host.loaded(inst.id);
+      return;
+    }
+
+    // 3. Bundled local file:// FL installer asset (e.g. local HTML page inside resources/)
     const bytes = resource === null ? null : await this.host.resource(resource);
     if (seq !== inst.navSeq || !inst.frame || !this.faces.has(inst.id)) return;
     const newBlobs: string[] = [];
-    let markup = '',
-      styles: string[] = [],
-      externalUrl: string | null = null,
-      useCardBg = false;
+    let markup = '';
+    let styles: string[] = [];
     if (bytes && resource !== null) {
       const html = new TextDecoder().decode(bytes);
       const refs = await rewriteRefs(
@@ -737,15 +734,6 @@ export class WebView2Face {
         },
       );
       ({ markup, styles } = splitStyles(refs));
-    } else {
-      const safeExt = isSafeExternalUrl(uri);
-      useCardBg = true;
-      if (safeExt !== null) {
-        externalUrl = safeExt;
-        ({ markup, styles } = buildExternalCard(safeExt));
-      } else {
-        ({ markup, styles } = buildOfflineCard());
-      }
     }
     if (seq !== inst.navSeq || !inst.frame || !this.faces.has(inst.id)) {
       for (const u of newBlobs) URL.revokeObjectURL(u);
@@ -754,16 +742,35 @@ export class WebView2Face {
     this.revokeBlobs(inst);
     inst.blobUrls = newBlobs;
     inst.styles = styles;
-    inst.externalUrl = externalUrl;
-    inst.useCardBg = useCardBg;
-    inst.frame.style.background = useCardBg ? CARD_BACKGROUND : FACE_BACKGROUND;
-    inst.hasContent = true;
+    inst.isProxied = false;
     inst.awaitingLoad = true;
+    inst.frame.removeAttribute('src');
     inst.frame.srcdoc = withStrictDocCsp(markup);
   }
 
-  /** FL → page: the message reaches the listeners the document added (PostWebMessageAsJson) */
+  /** FL -> page: PostWebMessageAsJson / PostWebMessageAsString */
   private send(inst: FaceInstance, json: string): void {
+    if (inst.isProxied) {
+      if (inst.awaitingLoad) {
+        inst.pendingPosts.push(json);
+      } else {
+        this.postToFrame(inst, { __wv2: 'post', payload: json });
+      }
+      return;
+    }
     for (const fn of inst.listeners) fn({ data: json });
+  }
+
+  /** FL -> page: ExecuteScript with completion seq */
+  private execScript(inst: FaceInstance, seq: number, script: string): void {
+    if (!inst.isProxied) {
+      if (seq > 0) this.host.reply?.(inst.id, 'exec-result', seq, 'null');
+      return;
+    }
+    if (inst.awaitingLoad) {
+      inst.pendingExecs.push({ seq, script });
+      return;
+    }
+    this.postToFrame(inst, { __wv2: 'exec', seq, script });
   }
 }

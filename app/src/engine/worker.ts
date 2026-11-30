@@ -11,7 +11,16 @@ import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-
 import { IdleTrace } from './idle-trace.ts';
 import { ReportThrottle } from './report-throttle.ts';
 import { TaskbarReport } from './taskbar-report.ts';
-import type { EngineToRender, FromWorker, GuestTextBest, GuestTextNear, RenderToEngine, ToWorker } from './protocol.ts';
+import type {
+  EngineToRender,
+  FromWorker,
+  GuestTextBest,
+  GuestTextNear,
+  InterpStats,
+  InterpStatsEntry,
+  RenderToEngine,
+  ToWorker,
+} from './protocol.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
 import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from './filedlg.ts';
 import { osStateKey, osStateOf } from './os-state.ts';
@@ -22,7 +31,7 @@ import { RingReader, takenAtSchedulerPoint } from '../input/ring.ts';
 import { IN, SC } from '../input/events.ts';
 import { openRegState, REG_STATE_LIMIT, type RegState } from './regstore.ts';
 import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
-import { stopAudioReport } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
+import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -120,10 +129,15 @@ async function handle(m: ToWorker): Promise<void> {
       onWebView2Loaded(m.id);
       break;
     case 'webview2-message':
-      log(
-        'info',
-        `the page posted a message to the engine's WebView2 (${m.json.length} characters): the engine has no WebMessageReceived model yet, so it is not delivered`,
-      );
+      fruity?.runtime.deliverWebView2Reply({ id: 0, kind: 'message', seq: 0, payload: m.json });
+      driver?.wake();
+      break;
+    case 'webview2-reply':
+      fruity?.runtime.deliverWebView2Reply(m);
+      driver?.wake();
+      break;
+    case 'interp-stats':
+      post({ t: 'interp-stats', stats: readInterpStats() });
       break;
     case 'clipboard-text':
       fruity?.answerClipRead(m.id, m.text);
@@ -221,11 +235,59 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       }),
   );
   fruity = await FruityEngine.create(m.manifest, { module: m.assets.module, seed: seedPack, dll: dllPack, lazy }, host);
+  fruity.runtime.setWebView2Handler((ev: Omit<Extract<FromWorker, { t: 'webview2-op' }>, 't'>) => {
+    activeWebView2Ids.add(ev.id);
+    post({ t: 'webview2-op', ...ev });
+  });
+  (globalThis as unknown as { fleAudioAsioStats?: () => AsioStatsSnapshot | null }).fleAudioAsioStats = readAsioStats;
   log(
     'info',
     `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`,
   );
   post({ t: 'ready', kind: m.manifest.engine.kind });
+}
+
+function readAsioStats(): AsioStatsSnapshot | null {
+  if (runEnded) return null;
+  const fn = (fruity?.instance?.exports as Record<string, unknown> | undefined)?.fle_asio_stats;
+  const mem = fruity?.memory;
+  if (typeof fn !== 'function' || !mem) return null;
+  const ptr = (fn as () => number)() >>> 0;
+  if (!ptr || ptr + 64 > mem.buffer.byteLength) return null;
+  const dv = new DataView(mem.buffer, ptr, 64);
+  return {
+    quanta: dv.getFloat64(0, true),
+    avgPct: dv.getFloat64(8, true),
+    p95Pct: dv.getFloat64(16, true),
+    maxPct: dv.getFloat64(24, true),
+    over50: dv.getFloat64(32, true),
+    over80: dv.getFloat64(40, true),
+    over100: dv.getFloat64(48, true),
+    quantumMs: dv.getFloat64(56, true),
+  };
+}
+
+function readInterpStats(): InterpStats | null {
+  if (runEnded) return null;
+  const ex = fruity?.instance?.exports as Record<string, unknown> | undefined;
+  const mem = fruity?.memory;
+  if (!ex || !mem || typeof ex.fle_interp_stats_snapshot !== 'function') return null;
+  const ptr = (ex.fle_interp_stats_snapshot as () => number)() >>> 0;
+  const bytes = 51 * 8;
+  if (!ptr || ptr + bytes > mem.buffer.byteLength) return null;
+  const dv = new DataView(mem.buffer, ptr, bytes);
+  const calls = Number(dv.getBigUint64(0, true));
+  const insns = Number(dv.getBigUint64(8, true));
+  const count = Math.min(Number(dv.getBigUint64(16, true)), 16);
+  const top: InterpStatsEntry[] = [];
+  for (let i = 0; i < count; i++) {
+    const off = (3 + 3 * i) * 8;
+    const va = dv.getBigUint64(off, true);
+    const c = Number(dv.getBigUint64(off + 8, true));
+    const n = Number(dv.getBigUint64(off + 16, true));
+    top.push({ va: `0x${va.toString(16)}`, calls: c, insns: n });
+  }
+  return { calls, insns, top };
 }
 
 // ---- input (decision 0141): the page's raw events reach the IdleDriver; the engine takes them at its idle ----
@@ -344,7 +406,7 @@ function onInput(seq: number, tPage: number, ev: import('../input/events.ts').Ra
 const RING_REC = 8,
   INLINE_TRY_MS = 4,
   INLINE_GIVEUP_MS = 150,
-  MID_PAINT_DEFER_MS = 16;
+  MID_PAINT_DEFER_MS = 64;
 let midPaintSince = 0;
 function sceneReadyToPresent(api: DeskApi | null): boolean {
   if (!deskScene || !api?.sceneDirty) return true;
@@ -874,6 +936,12 @@ function onRender(m: RenderToEngine): void {
           break;
         }
       }
+      if (!sceneReadyToPresent(compositor())) {
+        if (frontDirty) syncFront();
+        syncAppView();
+        renderNoChange();
+        break;
+      }
       deskTick(true);
       break;
     case 'resync':
@@ -979,28 +1047,31 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
     });
     pendingComposeMs = 0;
   }
-  if (fruity) {
-    const v = fruity.readAppView(lastAppSeq);
-    if (v) {
-      lastAppSeq = v.seq;
-      const os = osStateOf(v, lastTitle);
-      lastTitle = os.title;
-      const key = osStateKey(os);
-      if (key !== lastOs) {
-        lastOs = key;
-        if (os.cursorShared) {
-          if (!sentSharedCursors.has(os.cursor)) sendCursorPicture(fruity, os.cursor, true);
-        } else if (os.cursorMade) {
-          sendCursorPicture(fruity, os.cursor, false);
-        }
-        post({ t: 'osstate', ...os, abs: nowAbs() });
-      }
-    }
-    // decision 0272: a minimized window with a taskbar button, as the engine says it (null: this build has no such export; nothing is posted)
-    const tb = taskbarReport.next(fruity.taskbarIconic());
-    if (tb !== null) post({ t: 'taskbar', lid: tb });
-  }
+  syncAppView();
   return changed;
+}
+
+function syncAppView(): void {
+  if (!fruity) return;
+  const v = fruity.readAppView(lastAppSeq);
+  if (v) {
+    lastAppSeq = v.seq;
+    const os = osStateOf(v, lastTitle);
+    lastTitle = os.title;
+    const key = osStateKey(os);
+    if (key !== lastOs) {
+      lastOs = key;
+      if (os.cursorShared) {
+        if (!sentSharedCursors.has(os.cursor)) sendCursorPicture(fruity, os.cursor, true);
+      } else if (os.cursorMade) {
+        sendCursorPicture(fruity, os.cursor, false);
+      }
+      post({ t: 'osstate', ...os, abs: nowAbs() });
+    }
+  }
+  // decision 0272: a minimized window with a taskbar button, as the engine says it (null: this build has no such export; nothing is posted)
+  const tb = taskbarReport.next(fruity.taskbarIconic());
+  if (tb !== null) post({ t: 'taskbar', lid: tb });
 }
 
 const sentSharedCursors = new Set<number>();
