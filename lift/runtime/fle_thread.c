@@ -686,6 +686,7 @@ static int32_t prio_of(unsigned i)
 {
     if (!prio_on) return 0;
     if (i == 0) return fle_proc_first_thread_priority ? fle_proc_first_thread_priority() : 0;
+    if (T[i].is_dwm && T[i].ps.prio < 0 && fle_thread_idle_hook) return 0;
     return T[i].ps.prio;
 }
 
@@ -961,6 +962,8 @@ static int vclock_wall_init;
 static int boot_idle_seen;
 static double vclock_wall0, vclock_last_ms, last_sched_ms = -1e9;
 static double deep_poll_ms = -1e9;
+static double low_prio_last_ms = -1e9;
+static double low_prio_until_ms = -1e9;
 static uint64_t vclock_ticks0;
 
 static void vclock_wall_after_idle(double now_ms, int keep_anchor)
@@ -1100,7 +1103,30 @@ static int schedule_ex(int slice)
             }
         }
         o = pick_other();
-        if (o >= 0 && !(slice && prio_of((unsigned)o) < prio_of(cur))) {
+        if (now_ms >= 0.0) {
+            if (!slice && prio_of(cur) < 0) low_prio_until_ms = -1e9;
+            if (slice && prio_of(cur) < 0 && now_ms < low_prio_until_ms &&
+                T[cur].state == T_READY && T[cur].suspend == 0 &&
+                !(o >= 0 && prio_of((unsigned)o) > 0)) {
+                T[cur].state = T_RUNNING;
+                return 0;
+            }
+        }
+        if (now_ms >= 0.0 && !is_ui_thread(cur) && prio_of(cur) <= 0 &&
+            (o < 0 || (prio_of((unsigned)o) <= 0 && !is_ui_thread((unsigned)o)))) {
+            int uo = pick_other_ui();
+            if (uo >= 0) o = uo;
+        }
+        /* Windows BalanceSetManager anti-starvation floor: grant starved below-normal threads (e.g. splash
+         * TLayeredControlThread) a brief 2 ms quantum so strict cooperative priority cannot starve them during
+         * fast boot and trigger FL's mode == mode_prev == 0 immortal splash blur loop. */
+        if (o >= 0 && (!(slice && prio_of((unsigned)o) < prio_of(cur)) ||
+                       (slice && now_ms >= 0.0 && prio_of(cur) == 0 && prio_of((unsigned)o) < 0 &&
+                        now_ms - low_prio_last_ms >= (boot_idle_seen ? 50.0 : 12.0)))) {
+            if (slice && now_ms >= 0.0 && prio_of(cur) == 0 && prio_of((unsigned)o) < 0) {
+                low_prio_last_ms = now_ms;
+                low_prio_until_ms = now_ms + 2.0;
+            }
             ablk_running = (o != 0 && !T[(unsigned)o].is_dwm && prio_of((unsigned)o) > 0);
             ablk_last_ms = now_ms;
             switch_to((unsigned)o);
@@ -1339,7 +1365,7 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
     desk_offer_in_callback();
     now_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
     if (now_ms >= 0.0 && (boot_idle_seen || paced)) {
-        double poll_interval = boot_idle_seen ? 4.0 : 16.0;
+        double poll_interval = !is_ui_thread(cur) ? 2.0 : (boot_idle_seen ? 4.0 : 16.0);
 
         if (now_ms - deep_poll_ms >= poll_interval) {
             double before_poll = now_ms;
@@ -1352,11 +1378,14 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
             if (now_ms > before_poll) deep_poll_ms = now_ms;
         }
         /* At depth == 2 (DispatchMessageW WndProc / LoadLibraryW DllMain, never nested depth >= 3 SetWindowPos->SendMessageW),
-         * allow browser-mode preemption strictly for higher-priority audio threads (never preempt Thread 0 for background threads during cold boot). */
+         * allow browser-mode preemption for higher-priority threads and for UI/DWM threads over non-UI background threads. */
         if (depth == 2u) {
             int o = pick_other();
+            int low_hold = prio_of(cur) < 0 && now_ms < low_prio_until_ms;
+            int uo = (!low_hold && !is_ui_thread(cur) && prio_of(cur) <= 0) ? pick_other_ui() : -1;
 
-            if (o >= 0 && prio_of((unsigned)o) > prio_of(cur)) {
+            if ((o >= 0 && prio_of((unsigned)o) > prio_of(cur) && (!low_hold || prio_of((unsigned)o) > 0)) ||
+                (uo >= 0 && prio_of((unsigned)uo) >= prio_of(cur))) {
                 t->state = T_READY;
                 if (schedule_ex(1) && count_deferred) pst.switches++;
                 return 1;
