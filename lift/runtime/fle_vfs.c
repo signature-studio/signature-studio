@@ -111,12 +111,24 @@ static void fail(uint32_t err, uint64_t ret)
  * failure writes its own line: the count of a path is the count of its lines in the engine's log. */
 static void quoted_units(char *out, size_t cap, const uint16_t *w, size_t n)
 {
+    static const char hex[] = "0123456789ABCDEF";
     size_t k, o = 0;
+    if (cap == 0) return;
     if (n > MAX_PATH_UNITS) n = MAX_PATH_UNITS;
     for (k = 0; k < n; k++) {
         uint16_t c = w[k];
-        if (c >= 0x20 && c < 0x7f && c != '"') out[o++] = (char)c;
-        else o += (size_t)snprintf(out + o, cap - o, "\\u%04X", (unsigned)c);
+        if (c >= 0x20 && c < 0x7f && c != '"') {
+            if (o + 1u >= cap) break;
+            out[o++] = (char)c;
+        } else {
+            if (o + 6u >= cap) break;
+            out[o++] = '\\';
+            out[o++] = 'u';
+            out[o++] = hex[(c >> 12) & 0xfu];
+            out[o++] = hex[(c >> 8) & 0xfu];
+            out[o++] = hex[(c >> 4) & 0xfu];
+            out[o++] = hex[c & 0xfu];
+        }
     }
     out[o] = 0;
 }
