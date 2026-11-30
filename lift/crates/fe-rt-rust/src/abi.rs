@@ -25,7 +25,7 @@ pub const FLE_W32_ERR_NOACCESS: u32 = 998;
 
 #[cfg(not(test))]
 extern "C" {
-    pub fn malloc(size: usize) -> *mut u8;
+    pub fn malloc(size: usize) -> *mut core::ffi::c_void;
     pub fn fle_rt_regs_ptr() -> *mut u64;
     pub fn fle_rt_addr(a: u64, n: u32, store: i32) -> usize;
     pub fn fle_rt_win_api_trace_on() -> i32;
@@ -365,7 +365,7 @@ pub fn malloc_copy(data: &[u8]) -> *mut u8 {
         return core::ptr::null_mut();
     }
     unsafe {
-        let p = malloc(data.len());
+        let p = malloc(data.len()).cast::<u8>();
         if p.is_null() {
             stop_str("runtime", "out of memory");
         }

@@ -180,12 +180,12 @@ pub fn decode_journal_records(buf: &[u8]) -> Vec<JournalRecord> {
         }
 
         let mut key = Vec::with_capacity(kl / 2);
-        for chunk in kp.chunks_exact(2) {
-            key.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for &chunk in kp.as_chunks::<2>().0 {
+            key.push(u16::from_le_bytes(chunk));
         }
         let mut name = Vec::with_capacity(nl / 2);
-        for chunk in np.chunks_exact(2) {
-            name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for &chunk in np.as_chunks::<2>().0 {
+            name.push(u16::from_le_bytes(chunk));
         }
 
         out.push(JournalRecord {
@@ -764,8 +764,8 @@ mod ffi {
         if (v.val_type == 1 || v.val_type == 2) && v.data.len() >= 2 {
             b.push_str(" value=\"");
             let mut units = Vec::with_capacity((v.data.len() / 2).min(120));
-            for ch in v.data.chunks_exact(2).take(120) {
-                units.push(u16::from_le_bytes([ch[0], ch[1]]));
+            for &ch in v.data.as_chunks::<2>().0.iter().take(120) {
+                units.push(u16::from_le_bytes(ch));
             }
             b.push_trace_units(&units, 120);
             b.push_byte(b'"');
@@ -793,8 +793,8 @@ mod ffi {
         if (v.val_type == 1 || v.val_type == 2) && v.data.len() >= 2 {
             b.push_str(" value=\"");
             let mut units = Vec::with_capacity((v.data.len() / 2).min(120));
-            for ch in v.data.chunks_exact(2).take(120) {
-                units.push(u16::from_le_bytes([ch[0], ch[1]]));
+            for &ch in v.data.as_chunks::<2>().0.iter().take(120) {
+                units.push(u16::from_le_bytes(ch));
             }
             b.push_trace_units(&units, 120);
             b.push_byte(b'"');

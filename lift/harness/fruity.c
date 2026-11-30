@@ -499,7 +499,7 @@ static void decode_wvt(void) {
 static const char *stop_import(const char *msg, uint64_t *va_out, int *from_msg) {
     static const char key[] = "unsupported instruction at ";
     const char *p = strstr(msg, key);
-    uint64_t va = p ? strtoull(p + sizeof key - 1, NULL, 16) : 0;
+    uint64_t va = p ? strtoull(p + strlen(key), NULL, 16) : 0;
     *from_msg = va != 0;
     if (!va && trace_depth() > depth_at_start) {
         uint64_t f, r;

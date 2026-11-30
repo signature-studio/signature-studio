@@ -214,8 +214,8 @@ export class WasmRuntime {
 
   // Clipboard async state
   private clipCount = 0;
-  private readonly clipPending = new Map<number, (text: string | null) => void>();
-  private readonly clipProbes = new Map<number, (has: boolean) => void>();
+  private readonly clipPending = new Map<number, { finish: (text: string | null) => void }>();
+  private readonly clipProbes = new Map<number, { finish: (has: boolean) => void }>();
 
   // File dialog async state
   private fileDlgCount = 0;
@@ -453,13 +453,15 @@ export class WasmRuntime {
   }
 
   answerClipRead(id: number, text: string | null): void {
-    const f = this.clipPending.get(id);
-    if (f) f(text);
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    const pending = this.clipPending.get(id);
+    if (pending && typeof pending.finish === 'function') pending.finish(text);
   }
 
   answerClipProbe(id: number, has: boolean): void {
-    const f = this.clipProbes.get(id);
-    if (f) f(has);
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    const pending = this.clipProbes.get(id);
+    if (pending && typeof pending.finish === 'function') pending.finish(has);
   }
 
   threadStats(): ThreadStats {
@@ -782,7 +784,7 @@ export class WasmRuntime {
           u8[p + 2 * t.length + 1] = 0;
           resolve(p);
         };
-        this.clipPending.set(id, done);
+        this.clipPending.set(id, { finish: done });
         timer = setTimeout(() => done(null), CLIP_TIMEOUT_MS);
         if (this.opts.clipRead) this.opts.clipRead(id);
         else done(null);
@@ -799,7 +801,7 @@ export class WasmRuntime {
           if (timer !== null) clearTimeout(timer);
           resolve(has === true ? 1 : 0);
         };
-        this.clipProbes.set(id, done);
+        this.clipProbes.set(id, { finish: done });
         timer = setTimeout(() => done(false), CLIP_TIMEOUT_MS);
         if (this.opts.clipProbe) this.opts.clipProbe(id);
         else done(false);

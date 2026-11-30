@@ -25,9 +25,9 @@ mod no_std_rt {
     use core::panic::PanicInfo;
 
     extern "C" {
-        fn malloc(size: usize) -> *mut u8;
-        fn realloc(ptr: *mut u8, size: usize) -> *mut u8;
-        fn free(ptr: *mut u8);
+        fn malloc(size: usize) -> *mut core::ffi::c_void;
+        fn realloc(ptr: *mut core::ffi::c_void, size: usize) -> *mut core::ffi::c_void;
+        fn free(ptr: *mut core::ffi::c_void);
         #[cfg(not(target_arch = "wasm32"))]
         fn abort() -> !;
     }
@@ -39,15 +39,15 @@ mod no_std_rt {
             let sz = layout.size().max(1);
             // dlmalloc (wasm32) and glibc malloc (x86_64) guarantee >= 8/16-byte alignment;
             // all Rust allocations in this crate use <= 8-byte alignment.
-            malloc(sz)
+            malloc(sz).cast::<u8>()
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-            free(ptr);
+            free(ptr.cast::<core::ffi::c_void>());
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, _layout: Layout, new_size: usize) -> *mut u8 {
-            realloc(ptr, new_size.max(1))
+            realloc(ptr.cast::<core::ffi::c_void>(), new_size.max(1)).cast::<u8>()
         }
     }
 

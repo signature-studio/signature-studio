@@ -75,13 +75,76 @@ export function faceClipPath(b: Box, over: Box[]): string {
   return `path(evenodd, "${parts.map((p) => `M${r(p.left)} ${r(p.top)}H${r(p.right)}V${r(p.bottom)}H${r(p.left)}Z`).join(' ')}")`;
 }
 
-/** the document without its <style> blocks, and the blocks' CSS (the page sets them up as style sheets: installing them as elements would be refused by the CSP) */
+/** the document without its <style> blocks, and the blocks' CSS (the page sets them up as style sheets: installing them as elements would be refused by the CSP); character-tokenized without HTML regexes */
 export function splitStyles(html: string): { markup: string; styles: string[] } {
   const styles: string[] = [];
-  const markup = html.replace(/<style[^>]*>([\s\S]*?)<\/style\s*>/gi, (_, css: string) => {
-    styles.push(css);
-    return '';
-  });
+  const n = html.length;
+  let markup = '';
+  let i = 0;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) {
+      markup += html.slice(i);
+      break;
+    }
+    markup += html.slice(i, lt);
+    let end = lt + 1;
+    let quote = '';
+    while (end < n) {
+      const ch = html[end]!;
+      if (quote) {
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        end++;
+        break;
+      }
+      end++;
+    }
+    const tag = html.slice(lt, end);
+    let p = 1;
+    const isClose = tag[p] === '/';
+    if (isClose) p++;
+    while (p < tag.length && isWs(tag[p]!)) p++;
+    const nameStart = p;
+    while (p < tag.length && isTagNameChar(tag[p]!)) p++;
+    const tagName = tag.slice(nameStart, p).toLowerCase();
+    if (tagName === 'style' && !isClose && !tag.endsWith('/>')) {
+      let cur = end;
+      let closeStart = -1;
+      let closeEnd = -1;
+      while (cur < n) {
+        const nextLt = html.indexOf('</', cur);
+        if (nextLt < 0) break;
+        let q = nextLt + 2;
+        while (q < n && isWs(html[q]!)) q++;
+        const ns = q;
+        while (q < n && isTagNameChar(html[q]!)) q++;
+        if (html.slice(ns, q).toLowerCase() === 'style') {
+          while (q < n && isWs(html[q]!)) q++;
+          if (q < n && html[q] === '>') {
+            closeStart = nextLt;
+            closeEnd = q + 1;
+            break;
+          }
+        }
+        cur = nextLt + 2;
+      }
+      if (closeStart >= 0) {
+        styles.push(html.slice(end, closeStart));
+        i = closeEnd;
+      } else {
+        styles.push(html.slice(end));
+        i = n;
+      }
+    } else if (tagName === 'style' && isClose) {
+      i = end;
+    } else {
+      markup += tag;
+      i = end;
+    }
+  }
   return { markup, styles };
 }
 

@@ -2261,10 +2261,7 @@ fn read_msvc_targets(
     let raw = pe
         .slice_at_rva(f.t2, 4 * count)
         .map_err(|e| format!("RVA table ({count} entries): {e}"))?;
-    let rvas: std::collections::BTreeSet<u32> = raw
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    let rvas: std::collections::BTreeSet<u32> = raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let mut outside: Vec<String> = Vec::new();
     for &r in &rvas {
         let va = pe.rva_to_va(r);
@@ -2312,8 +2309,10 @@ fn read_rel_targets(
         .slice_at_rva(rva, 4 * count)
         .map_err(|e| format!("table ({count} entries): {e}"))?;
     let vas: BTreeSet<u64> = raw
-        .chunks_exact(4)
-        .map(|c| base.wrapping_add(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64 as u64))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| base.wrapping_add(i32::from_le_bytes(c) as i64 as u64))
         .collect();
     let mut outside: Vec<String> = Vec::new();
     for &va in &vas {

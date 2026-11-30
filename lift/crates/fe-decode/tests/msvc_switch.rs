@@ -1234,8 +1234,10 @@ fn blend2d_f_48a2060_the_sixteen_table_entries_are_instruction_starts_in_the_fun
     // the RVA table at 0x49fd050 (RVA 0x2fd050): 16 entries, read from the file, equal to the objdump list
     let raw = pe.slice_at_rva(0x2fd050, 64).unwrap();
     let got: Vec<u64> = raw
-        .chunks_exact(4)
-        .map(|c| 0x4700000 + u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| 0x4700000 + u32::from_le_bytes(c) as u64)
         .collect();
     assert_eq!(got, F48A2060_TARGETS);
     assert_eq!(got.iter().collect::<BTreeSet<_>>().len(), 16, "16 distinct targets");
@@ -2099,8 +2101,10 @@ fn blend2d_f_489f7d0_the_seventeen_table_entries_are_instruction_starts_in_the_f
     let pe = Pe::parse(&data).unwrap();
     let raw = pe.slice_at_rva(0x2fd000, 17 * 4).unwrap();
     let got: Vec<u64> = raw
-        .chunks_exact(4)
-        .map(|c| 0x4700000 + u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| 0x4700000 + u32::from_le_bytes(c) as u64)
         .collect();
     assert_eq!(got, F489F7D0_TARGETS);
     assert_eq!(got.iter().collect::<BTreeSet<_>>().len(), 17, "17 distinct targets");

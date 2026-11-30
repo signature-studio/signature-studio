@@ -317,7 +317,12 @@ fn exec_pcmpstr(ctx: &mut FleCtx, a_raw: [u64; 2], b_raw: [u64; 2], imm8: u8, ex
         }
         1 => {
             for j in 0..n {
-                if cmp[..n - (n & 1)].chunks_exact(2).any(|pair| pair[0][j] && pair[1][j]) {
+                if cmp[..n - (n & 1)]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|pair| pair[0][j] && pair[1][j])
+                {
                     res1 |= 1u16 << j;
                 }
             }
