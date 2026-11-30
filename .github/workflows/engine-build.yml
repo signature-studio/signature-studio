@@ -107,10 +107,16 @@ jobs:
           path: lift/out-app/obj-cache
           key: obj-cache-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**') }}
           restore-keys: obj-cache-
-      - name: Build engine & bundle
+      - name: Build engine
+        run: lift/target/release/fe-build engine
+      - name: Build bundle
+        run: lift/target/release/fe-build bundle
+      - name: Verify bundle manifest & seeds
         run: |
-          lift/target/release/fe-build engine
-          lift/target/release/fe-build bundle
+          jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path == "ilsvg_x64.13480000.wasm")) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' lift/out-app/bundle/raw/fl-Oz/manifest.json
+          for p in Artwork/Fonts/Cuprum/Cuprum.ttf Data/Templates/Other/Blocks/Blocks.flp; do
+            grep -aqF "\"seed/resources/$p\"" lift/out-app/seed/seed.bin
+          done
       - name: Gate boot latency & engine-idle (<=15s)
         timeout-minutes: 15
         run: |
@@ -121,12 +127,6 @@ jobs:
         run: |
           node tools/smoke/welcome-flow.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/flow.jsonl"
           jq -e -s 'length == 4 and ([.[].flow] == ["A","B","C","D"]) and all(.[]; .error == null and .trapped == false and .state == "engine-idle" and .opened and .welcomeClosed and (.startStalls // 0) == 0)' "$RUNNER_TEMP/flow.jsonl"
-      - name: Verify bundle manifest & seeds
-        run: |
-          jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args '(.lazy | any(.path == $o)) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' lift/out-app/bundle/raw/fl-Oz/manifest.json
-          for p in System/Languages/de.moe Artwork/Fonts/Cuprum/Cuprum.ttf Data/Templates/Other/Blocks/Blocks.flp; do
-            grep -aqF "\"seed/resources/$p\"" lift/out-app/seed/seed.bin
-          done
       - name: Upload wasm function names map
         id: fn
         run: |
