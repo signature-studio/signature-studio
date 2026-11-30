@@ -24,6 +24,19 @@ class FleOut extends AudioWorkletProcessor {
     this.d = new Float32Array(o.sab, o.dataOffset, o.cap * 2);
     this.cap = o.cap;
     this.mask = o.cap - 1;
+    if (o.inSab && typeof o.inCap === 'number' && typeof o.inDataOffset === 'number') {
+      this.ih = new Int32Array(o.inSab, 0, 16);
+      this.inCap = o.inCap;
+      this.inMask = o.inCap - 1;
+      this.inL = new Float32Array(o.inSab, o.inDataOffset, o.inCap);
+      this.inR = new Float32Array(o.inSab, o.inDataOffset + o.inCap * 4, o.inCap);
+    } else {
+      this.ih = null;
+      this.inCap = 0;
+      this.inMask = 0;
+      this.inL = null;
+      this.inR = null;
+    }
     this.peak = 0;
     this.sumSq = 0;
     this.n = 0;
@@ -32,6 +45,20 @@ class FleOut extends AudioWorkletProcessor {
     this.port.onmessage = (ev) => { const m = ev.data; if (m && m.cmd === 'capture' && m.frames > 0) this.cp = { n: m.frames, buf: new Float32Array(m.frames * 2), at: 0, started: false, valid: true, first: 0, missingAt: -1, timeline: m.timeline === true }; };
   }
   process(inputs, outputs) {
+    if (this.ih !== null && inputs && inputs[0] && inputs[0].length > 0 && inputs[0][0] && inputs[0][0].length > 0) {
+      const srcL = inputs[0][0], srcR = inputs[0][1] || srcL, m = srcL.length;
+      const wr = Atomics.load(this.ih, 1) >>> 0;
+      const dst = wr & this.inMask;
+      const c1 = m <= this.inCap - dst ? m : this.inCap - dst;
+      this.inL.set(c1 === m ? srcL : srcL.subarray(0, c1), dst);
+      this.inR.set(c1 === m ? srcR : srcR.subarray(0, c1), dst);
+      if (c1 < m) {
+        this.inL.set(srcL.subarray(c1, m), 0);
+        this.inR.set(srcR.subarray(c1, m), 0);
+      }
+      Atomics.store(this.ih, 1, (wr + m) | 0);
+      Atomics.store(this.ih, 2, 1);
+    }
     const h = this.h, ti = this.ti, out = outputs[0], L = out[0], R = out[1] || out[0], n = L.length;
     const state = Atomics.load(h, W.STATE);
     Atomics.add(h, W.Q_TOTAL, 1);

@@ -21,6 +21,10 @@ __attribute__((import_module("env"), import_name("fle_js_rd_age_ms")))
 extern double fle_js_rd_age_ms(void);
 __attribute__((import_module("env"), import_name("fle_js_publish")))
 extern void fle_js_publish(const float *p, unsigned n, double first, unsigned rate);
+__attribute__((import_module("env"), import_name("fle_js_publish_planar")))
+extern void fle_js_publish_planar(const float *l, const float *r, unsigned n, double first, unsigned rate);
+__attribute__((import_module("env"), import_name("fle_js_capture_planar")))
+extern void fle_js_capture_planar(float *l, float *r, unsigned n);
 __attribute__((import_module("env"), import_name("fle_js_rewrite")))
 extern void fle_js_rewrite(const float *p, unsigned n, double first, unsigned guard);
 __attribute__((import_module("env"), import_name("fle_js_state")))
@@ -45,6 +49,8 @@ int fle_audio_external(void)
 }
 double fle_tp_consumed(void) { return fle_js_consumed(); }
 void fle_tp_publish(const float *lr, uint32_t n, double first, uint32_t rate) { fle_js_publish(lr, n, first, rate); }
+void fle_tp_publish_planar(const float *l, const float *r, uint32_t n, double first, uint32_t rate) { fle_js_publish_planar(l, r, n, first, rate); }
+void fle_tp_capture_planar(float *l, float *r, uint32_t n) { fle_js_capture_planar(l, r, n); }
 void fle_tp_state(uint32_t state, uint32_t rate) { fle_js_state(state, rate); }
 void fle_tp_rewrite(const float *lr, uint32_t n, double first, uint32_t guard) { fle_js_rewrite(lr, n, first, guard); }
 double fle_tp_now(void) { return fle_js_now(); }
@@ -114,6 +120,8 @@ void fle_audio_unlock_note(double first_frame, uint32_t frames)
 int fle_audio_external(void) { return 0; }
 double fle_tp_consumed(void) { return 0.0; }
 void fle_tp_publish(const float *lr, uint32_t n, double first, uint32_t rate) { (void)lr; (void)n; (void)first; (void)rate; }
+void fle_tp_publish_planar(const float *l, const float *r, uint32_t n, double first, uint32_t rate) { (void)l; (void)r; (void)n; (void)first; (void)rate; }
+void fle_tp_capture_planar(float *l, float *r, uint32_t n) { if (l && n) memset(l, 0, (size_t)n * sizeof(float)); if (r && n) memset(r, 0, (size_t)n * sizeof(float)); }
 void fle_tp_state(uint32_t state, uint32_t rate) { (void)state; (void)rate; }
 void fle_tp_rewrite(const float *lr, uint32_t n, double first, uint32_t guard) { (void)lr; (void)n; (void)first; (void)guard; }
 double fle_tp_now(void) { return 0.0; }

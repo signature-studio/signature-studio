@@ -32,6 +32,7 @@ void fle_imp_ReleaseMutex(void);
 void fle_imp_SetEvent(void);
 void fle_imp_ResetEvent(void);
 void fle_imp_WaitForSingleObject(void);
+void fle_imp_SignalObjectAndWait(void);
 
 /* Decision 0122: -1 when `h` is not a live event handle, else its state (0 or 1); with consume != 0 a signaled auto-reset event becomes nonsignaled (the wait of a thread is satisfied by it).
  * fle_thread.c uses it to test the waits of the threads. */

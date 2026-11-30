@@ -1,6 +1,6 @@
 // The page's side of the audio output (decision 0175; always on since decision 0211 and decision 0243). It owns the AudioContext, the 'fle-out' AudioWorkletNode and the SharedArrayBuffer ring, hands the ring to the engine Worker
 // (worker-hook.ts) and keeps the numbers the worklet and the engine report. It never changes what the engine writes into the ring: the worklet plays the frames as they are.
-import { DATA_OFFSET, makeRingBuffer, readCounters, readWorkletTelemetry, W, type RingCounters } from './ring-layout.ts';
+import { DATA_OFFSET, IN_DATA_OFFSET, IN_DEFAULT_CAP, IN_W, IN_WORDS, makeInputRingBuffer, makeRingBuffer, readCounters, readWorkletTelemetry, W, type RingCounters } from './ring-layout.ts';
 import { UnderrunStats } from './underrun.ts';
 import { SoftSink } from './soft-sink.ts';
 
@@ -66,8 +66,14 @@ export class PageAudio {
   readonly opts: Required<Omit<PageAudioOptions, 'workletUrl'>> & { workletUrl: string };
   readonly sab: SharedArrayBuffer;
   readonly header: Int32Array;
+  readonly inSab: SharedArrayBuffer;
+  readonly inHeader: Int32Array;
   ctx: AudioContext | null = null;
   node: AudioWorkletNode | null = null;
+  micActive = false;
+  micError: string | null = null;
+  private micStream: MediaStream | null = null;
+  private micSource: MediaStreamAudioSourceNode | null = null;
   state: 'idle' | 'starting' | 'running' | 'suspended' | 'error' = 'idle';
   error: string | null = null;
   readonly samples: WorkletSample[] = [];
@@ -104,6 +110,8 @@ export class PageAudio {
     this.opts = { sampleRate: o.sampleRate ?? 44100, capFrames: o.capFrames ?? 32768, workerReportMs: o.workerReportMs ?? 1000, workletUrl: o.workletUrl };
     this.sab = makeRingBuffer(this.opts.capFrames, this.opts.sampleRate);
     this.header = new Int32Array(this.sab, 0, 32);
+    this.inSab = makeInputRingBuffer(IN_DEFAULT_CAP, this.opts.sampleRate);
+    this.inHeader = new Int32Array(this.inSab, 0, IN_WORDS);
     this.sink = new SoftSink(this.header, () => this.opts.sampleRate, () => this.ctx?.state === 'running' && this.node !== null);
   }
 
@@ -125,8 +133,8 @@ export class PageAudio {
   }
 
   /** the message that gives the ring to the engine Worker: post it before the engine's init (messages of one Worker are in order) */
-  initMessage(): { cmd: 'audio-init'; sab: SharedArrayBuffer; cap: number; dataOffset: number; reportMs: number } {
-    return { cmd: 'audio-init', sab: this.sab, cap: this.opts.capFrames, dataOffset: DATA_OFFSET, reportMs: this.opts.workerReportMs };
+  initMessage(): { cmd: 'audio-init'; sab: SharedArrayBuffer; cap: number; dataOffset: number; inSab: SharedArrayBuffer; inCap: number; inDataOffset: number; reportMs: number } {
+    return { cmd: 'audio-init', sab: this.sab, cap: this.opts.capFrames, dataOffset: DATA_OFFSET, inSab: this.inSab, inCap: IN_DEFAULT_CAP, inDataOffset: IN_DATA_OFFSET, reportMs: this.opts.workerReportMs };
   }
 
   /** wires the Worker's messages (the engine's audio-pulse and the hook's aud2-worker) */
@@ -162,7 +170,7 @@ export class PageAudio {
       this.changed();
       void this.resume('start');
       await ctx.audioWorklet.addModule(this.opts.workletUrl);
-      const node = new AudioWorkletNode(ctx, 'fle-out', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { sab: this.sab, cap: this.opts.capFrames, dataOffset: DATA_OFFSET } });
+      const node = new AudioWorkletNode(ctx, 'fle-out', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { sab: this.sab, cap: this.opts.capFrames, dataOffset: DATA_OFFSET, inSab: this.inSab, inCap: IN_DEFAULT_CAP, inDataOffset: IN_DATA_OFFSET } });
       node.port.onmessage = (ev: MessageEvent<Omit<WorkletSample, 'page'> & { capture?: Float32Array; valid?: boolean; firstFrame?: number; validFrames?: number }>) => {
         const m = ev.data;
         if (m.capture) this.captures.push({ frames: m.capture, valid: m.valid === true, firstFrame: m.firstFrame ?? 0, validFrames: m.validFrames ?? 0, page: performance.now() });
@@ -293,7 +301,46 @@ export class PageAudio {
   /** frames the ring holds that the engine published and the worklet has not read (negative: the engine is behind the output timeline) */
   fill(): number { return (Atomics.load(this.header, W.WR) - Atomics.load(this.header, W.RD)) | 0; }
 
+  /** Opt-in live microphone capture into the planar Float32 input ring (never called automatically on boot). */
+  async enableMicInput(): Promise<boolean> {
+    if (this.micActive) return true;
+    const ctx = this.ctx;
+    const node = this.node;
+    if (!ctx || !node) { this.micError = 'audio context not ready'; return false; }
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    if (!md || typeof md.getUserMedia !== 'function') { this.micError = 'getUserMedia unavailable'; return false; }
+    try {
+      const stream = await md.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } } });
+      const src = ctx.createMediaStreamSource(stream);
+      src.connect(node);
+      this.micStream = stream;
+      this.micSource = src;
+      this.micActive = true;
+      this.micError = null;
+      Atomics.store(this.inHeader, IN_W.ACTIVE, 1);
+      this.changed();
+      return true;
+    } catch (e) {
+      this.micError = String((e as Error)?.message ?? e).slice(0, 120);
+      this.changed();
+      return false;
+    }
+  }
+
+  disableMicInput(): void {
+    try { this.micSource?.disconnect(); } catch { /* ignore */ }
+    if (this.micStream) {
+      for (const tr of this.micStream.getTracks()) tr.stop();
+    }
+    this.micSource = null;
+    this.micStream = null;
+    this.micActive = false;
+    Atomics.store(this.inHeader, IN_W.ACTIVE, 0);
+    this.changed();
+  }
+
   close(): void {
+    this.disableMicInput();
     if (this.sinkTimer !== null) { clearInterval(this.sinkTimer); this.sinkTimer = null; }
     if (this.telemTimer !== null) { clearInterval(this.telemTimer); this.telemTimer = null; }
     void this.ctx?.close();

@@ -34,6 +34,11 @@
 int fle_win_get(uint64_t hwnd, fle_win_view *v) __attribute__((weak));
 uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
 void fle_sys_clock_advance_to(uint64_t ticks);   /* fle_sys.c */
+int fle_asio_active(void) __attribute__((weak));
+void fle_asio_poll(void) __attribute__((weak));
+int fle_asio_next_tick(uint64_t *out) __attribute__((weak));
+double fle_asio_slack_ms(void) __attribute__((weak));
+uint64_t fle_asio_unlock_gen(void) __attribute__((weak));
 
 /* ---- values (Learn "DirectSound Return Values by Number"; flags: dsound.h, UNOFFICIAL) ---- */
 #define HR_OK                  0x00000000u
@@ -552,6 +557,10 @@ static void audio_sync(void)
     fle_audio_ring_t *r;
 
     r = fle_audio_ring_get();
+    if (fle_asio_active && fle_asio_active()) {
+        if (fle_asio_poll) fle_asio_poll();
+        return;
+    }
     /* Skip JS-bridge polling while nothing plays and the device is not in PLAYING state (eliminates >280k wasted boot fle_js_consumed calls while preserving #1334 refill while PLAYING). */
     if (active_play_cnt == 0 && (!fle_audio_external() || r->state != FLE_AUDIO_PLAYING)) return;
     fle_audio_ring_sync_consumer();
@@ -620,6 +629,7 @@ int fle_audio_next_tick(uint64_t *out)
     int found = 0;
     uint64_t c;
 
+    if (fle_asio_active && fle_asio_active()) return fle_asio_next_tick ? fle_asio_next_tick(out) : 0;
     if (active_play_cnt == 0 && (!fle_audio_external() || fle_audio_ring_get()->state != FLE_AUDIO_PLAYING)) return 0;
     c = fle_audio_consumed();
     for (bi = 0; bi < bufs_hi; bi++) {
@@ -1322,7 +1332,7 @@ static void m_b_unlock(void)
 
 uint64_t fle_audio_unlock_gen(void)
 {
-    return unlock_gen;
+    return unlock_gen + (fle_asio_unlock_gen ? fle_asio_unlock_gen() : 0u);
 }
 
 double fle_audio_slack_ms(void)
@@ -1332,6 +1342,7 @@ double fle_audio_slack_ms(void)
     int any = 0;
     double min_ms = 1e9;
 
+    if (fle_asio_active && fle_asio_active()) return fle_asio_slack_ms ? fle_asio_slack_ms() : 0.0;
     if (!fle_audio_external()) return 0.0;
     if (active_play_cnt == 0) return 1e9;
     c = fle_audio_consumed();

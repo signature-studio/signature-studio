@@ -8,6 +8,10 @@
 double fle_tp_consumed(void);
 /* n stereo float frames to the ring at index `first`: silence for a gap since the last hand-over, nothing for the frames the output has already passed */
 void fle_tp_publish(const float *lr, uint32_t n, double first, uint32_t rate);
+/* n non-interleaved stereo float32 frames (left[0..n-1], right[0..n-1]) to the output ring at index `first` */
+void fle_tp_publish_planar(const float *l, const float *r, uint32_t n, double first, uint32_t rate);
+/* read n non-interleaved stereo float32 input frames (live mic ring when active, else zero-filled) */
+void fle_tp_capture_planar(float *l, float *r, uint32_t n);
 /* the same frames again over the ones handed over before, only the ones at least `guard` frames ahead of the output and before the last handed-over frame; changes neither WR nor the counters (fle_audio_ring_rewrite) */
 void fle_tp_rewrite(const float *lr, uint32_t n, double first, uint32_t guard);
 /* the state (FLE_AUDIO_*) and the rate of the device, for the output */

@@ -304,6 +304,27 @@ void fle_imp_WaitForSingleObject(void)
     fle_stop(api, "a finite, nonzero time-out on an event that is not signaled needs the virtual clock to advance (decision 0050: not implemented)");
 }
 
+/* kernel32!SignalObjectAndWait: DWORD f(HANDLE hObjectToSignal rcx, HANDLE hObjectToWaitOn rdx, DWORD dwMilliseconds r8d, BOOL bAlertable r9d).
+ * Signals hObjectToSignal (event/mutex in this table) and waits on hObjectToWaitOn for dwMilliseconds (used by FL Studio's ASIO bufferSwitchTimeInfo). */
+void fle_imp_SignalObjectAndWait(void)
+{
+    static const char api[] = "SignalObjectAndWait";
+    uint64_t h_sig = R[1], h_wait = R[2];
+    uint32_t ms = (uint32_t)R[8];
+    ev_ent *es;
+
+    fle_event_check_thread(api);
+    es = event_arg(api, h_sig, FLE_WAIT_FAILED);
+    if (!es) return;
+    ev_trace("sig-wait", h_sig, 1);
+    es->signaled = 1;
+    if (fle_thread_wake_event) fle_thread_wake_event(h_sig);
+    else if (fle_thread_wake_check) fle_thread_wake_check();
+    R[1] = h_wait;
+    R[2] = ms;
+    fle_imp_WaitForSingleObject();
+}
+
 /* Decision 0122: the state of an event for the wait of a thread. -1: `h` is not a live event handle (NULL, closed, another kind); 0: not signaled; 1: signaled.
  * With consume != 0 a signaled auto-reset event becomes nonsignaled (the wait that it satisfied; Learn WaitForSingleObject: the function modifies the state). */
 /* Decision 0139: SetEvent from the host side (the audio device signals a notification event: runtime/fle_dsound.c). No register is read or written and fle_thread_wake_check is not called: it is called from the scheduler's own

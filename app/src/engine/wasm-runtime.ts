@@ -89,6 +89,12 @@ interface AudioState {
   rdPub: number;
   runPub: boolean;
   waitIa: Int32Array | null;
+  ih: Int32Array | null;
+  inL: Float32Array | null;
+  inR: Float32Array | null;
+  inCap: number;
+  inMask: number;
+  inRd: number;
 }
 
 interface FileDlgPending {
@@ -110,7 +116,7 @@ interface FileDlgAnswerShape {
 }
 
 interface AudioGlobalScope {
-  fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+  fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; inSab?: SharedArrayBuffer; inCap?: number; inDataOffset?: number };
   fleAudioWorkerState?: () => {
     unlocks: { first: number; n: number; t: number }[];
     waits: number;
@@ -531,6 +537,14 @@ export class WasmRuntime {
       rdPub: 0,
       runPub: false,
       waitIa: typeof SharedArrayBuffer !== 'undefined' ? new Int32Array(new SharedArrayBuffer(4)) : null,
+      ih: g.inSab instanceof SharedArrayBuffer ? new Int32Array(g.inSab, 0, 16) : null,
+      inL: g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
+        ? new Float32Array(g.inSab, g.inDataOffset, g.inCap) : null,
+      inR: g.inSab instanceof SharedArrayBuffer && typeof g.inCap === 'number' && typeof g.inDataOffset === 'number'
+        ? new Float32Array(g.inSab, g.inDataOffset + g.inCap * 4, g.inCap) : null,
+      inCap: typeof g.inCap === 'number' ? g.inCap : 0,
+      inMask: typeof g.inCap === 'number' ? g.inCap - 1 : 0,
+      inRd: 0,
     };
     this.audState = A;
     scope.fleAudioWorkerState = () => ({
@@ -929,6 +943,115 @@ export class WasmRuntime {
         A.runPub = running;
         A.rdPub = rdNow;
         A.lastPub = now;
+      },
+      fle_js_publish_planar: (pL: number, pR: number, nRaw: number, first: number, _rate: number): void => {
+        const A = this.audState;
+        if (!A) return;
+        const n = nRaw >>> 0;
+        if (n === 0) return;
+        const { buf } = this.views();
+        const srcL = new Float32Array(buf, pL >>> 0, n);
+        const srcR = new Float32Array(buf, pR >>> 0, n);
+        const rd = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
+        let at = first;
+        let k0 = 0;
+        if (first + n <= rd) {
+          A.skipped += n;
+          Atomics.add(A.h, 16, n);
+          return;
+        }
+        if (first < rd) {
+          const late = rd - first;
+          k0 = late;
+          at = rd;
+          A.skipped += late;
+          Atomics.add(A.h, 16, late);
+        }
+        if (at > A.wr) {
+          let g = at - A.wr;
+          A.gapFrames += g;
+          if (g > A.cap) g = A.cap;
+          const gStart = (at - g) & A.mask;
+          const gFirst = Math.min(g, A.cap - gStart);
+          A.d.fill(0, gStart * 2, (gStart + gFirst) * 2);
+          if (gFirst < g) A.d.fill(0, 0, (g - gFirst) * 2);
+        }
+        const cnt = n - k0;
+        if (cnt > 0) {
+          const dst = A.d;
+          const mask = A.mask;
+          for (let k = k0; k < n; k++) {
+            const p = ((first + k) & mask) * 2;
+            dst[p] = srcL[k]!;
+            dst[p + 1] = srcR[k]!;
+          }
+        }
+        A.wr = first + n;
+        Atomics.store(A.h, 1, A.wr | 0);
+        A.publishes++;
+        Atomics.add(A.h, 14, 1);
+        Atomics.add(A.h, 15, cnt);
+        const now = performance.now();
+        const rdNow = A.rdHi + (Atomics.load(A.h, 0) >>> 0);
+        const running = rdNow > A.rdPub;
+        if (A.lastPub > 0 && running && A.runPub && now - A.lastPub > A.maxPubGap) A.maxPubGap = now - A.lastPub;
+        A.runPub = running;
+        A.rdPub = rdNow;
+        A.lastPub = now;
+      },
+      fle_js_capture_planar: (pL: number, pR: number, nRaw: number): void => {
+        const n = nRaw >>> 0;
+        if (n === 0) return;
+        const { buf } = this.views();
+        const ptrL = pL >>> 0;
+        const ptrR = pR >>> 0;
+        const dstL = ptrL !== 0 ? new Float32Array(buf, ptrL, n) : null;
+        const dstR = ptrR !== 0 ? new Float32Array(buf, ptrR, n) : null;
+        const A = this.audState;
+        if (!A || !A.ih || !A.inL || !A.inR || Atomics.load(A.ih, 2) === 0) {
+          dstL?.fill(0);
+          dstR?.fill(0);
+          return;
+        }
+        const wr = Atomics.load(A.ih, 1) >>> 0;
+        let avail = (wr - A.inRd) >>> 0;
+        if (avail > A.inCap) {
+          A.inRd = (wr - n) >>> 0;
+          avail = n;
+          Atomics.add(A.ih, 7, 1);
+        }
+        if (avail >= n) {
+          const src = A.inRd & A.inMask;
+          const c1 = Math.min(n, A.inCap - src);
+          if (dstL) {
+            dstL.set(A.inL.subarray(src, src + c1), 0);
+            if (c1 < n) dstL.set(A.inL.subarray(0, n - c1), c1);
+          }
+          if (dstR) {
+            dstR.set(A.inR.subarray(src, src + c1), 0);
+            if (c1 < n) dstR.set(A.inR.subarray(0, n - c1), c1);
+          }
+          A.inRd = (A.inRd + n) >>> 0;
+          Atomics.store(A.ih, 0, A.inRd | 0);
+        } else {
+          const pad = n - avail;
+          dstL?.fill(0, 0, pad);
+          dstR?.fill(0, 0, pad);
+          if (avail > 0) {
+            const src = A.inRd & A.inMask;
+            const c1 = Math.min(avail, A.inCap - src);
+            if (dstL) {
+              dstL.set(A.inL.subarray(src, src + c1), pad);
+              if (c1 < avail) dstL.set(A.inL.subarray(0, avail - c1), pad + c1);
+            }
+            if (dstR) {
+              dstR.set(A.inR.subarray(src, src + c1), pad);
+              if (c1 < avail) dstR.set(A.inR.subarray(0, avail - c1), pad + c1);
+            }
+            A.inRd = wr;
+            Atomics.store(A.ih, 0, A.inRd | 0);
+          }
+        }
       },
       fle_js_rewrite: (p: number, nRaw: number, first: number, guardRaw: number): void => {
         const A = this.audState;
