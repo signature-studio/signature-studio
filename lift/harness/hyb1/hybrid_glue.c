@@ -8,6 +8,13 @@
 #include "fle_vex.h"
 #include "fle_rmw.h"
 #include "fle_prune.h"
+#include "fle_x87.h"
+#include "fle_x87ctl.h"
+
+__attribute__((used, noinline)) void fle_hyb_emms(void) {
+    fle_x87.tw = 0xFFFFu;
+    fle_x87_mmx_active = 0;
+}
 
 __attribute__((used, noinline)) void fle_hyb_dispatch(uint64_t va) {
     fle_dispatch(va);
@@ -114,7 +121,18 @@ __attribute__((used, noinline)) void fle_hyb_mx(int kind, int imm) {
     case 12: r = fle_mx_minss(d, s); break;
     case 13: r = fle_mx_minsd(d, s); break;
     case 14: r = fle_mx_cvtss2sd(d, s); break;
-    case 15: r = fle_mx_cvtsd2ss(d, s); break;
+    case 15:
+        if ((fle_mxcsr & 0x7000u) == 0x1000u) {
+            uint64_t u = s.u64[0] << 1;
+            if (u == 0u || (u - (898ULL << 53)) < (252ULL << 53)) {
+                float f = (float)s.f64[0];
+                if ((double)f != s.f64[0]) fle_mxcsr |= FLE_MX_PE;
+                r.f32[0] = f;
+                break;
+            }
+        }
+        r = fle_mx_cvtsd2ss(d, s);
+        break;
     case 16: r = fle_mx_cvtps2pd(d, s); break;
     case 17: r = fle_mx_cvtpd2ps(d, s); break;
     case 18: r = fle_mx_cvtdq2pd(d, s); break;
@@ -139,11 +157,44 @@ __attribute__((used, noinline)) void fle_hyb_mx(int kind, int imm) {
     case 37: r.u64[0] = fle_mx_cvtss2si32(s); break;
     case 38: r.u64[0] = fle_mx_cvtss2si64(s); break;
     /* decision 0181 (fe-wasmgen --mx-packed): the packed arithmetic outside its window or guard */
-    case 40: r = fle_mx_addps(d, s); break;
+    case 40:
+    case 42:
+    case 44:
+        if ((fle_mxcsr & 0x7000u) == 0x1000u) {
+            fle_xmm out;
+            int ok = 1, inexact = 0;
+            for (int k = 0; k < 4; k++) {
+                uint32_t ua = d.u32[k] << 1, ub = s.u32[k] << 1;
+                if ((ua != 0u && (ua - (1u << 24)) >= (254u << 24)) ||
+                    (ub != 0u && (ub - (1u << 24)) >= (254u << 24))) { ok = 0; break; }
+                float a = d.f32[k], b = s.f32[k];
+                float rf = (kind == 40) ? (a + b) : (kind == 42) ? (a - b) : (a * b);
+                out.f32[k] = rf;
+                uint32_t ur = out.u32[k] << 1;
+                if (ur == 0u) {
+                    if (kind == 44 && ua != 0u && ub != 0u) { ok = 0; break; }
+                } else if ((ur - (2u << 24)) >= (253u << 24)) {
+                    ok = 0; break;
+                }
+                if (kind == 44) {
+                    if ((double)rf != (double)a * (double)b) inexact = 1;
+                } else {
+                    double da = (double)a, db = (kind == 42) ? -(double)b : (double)b;
+                    double sum = da + db, v = sum - da;
+                    double err = (da - (sum - v)) + (db - v);
+                    if (err != 0.0 || (double)rf != sum) inexact = 1;
+                }
+            }
+            if (ok) {
+                if (inexact) fle_mxcsr |= FLE_MX_PE;
+                r = out;
+                break;
+            }
+        }
+        r = (kind == 40) ? fle_mx_addps(d, s) : (kind == 42) ? fle_mx_subps(d, s) : fle_mx_mulps(d, s);
+        break;
     case 41: r = fle_mx_addpd(d, s); break;
-    case 42: r = fle_mx_subps(d, s); break;
     case 43: r = fle_mx_subpd(d, s); break;
-    case 44: r = fle_mx_mulps(d, s); break;
     case 45: r = fle_mx_mulpd(d, s); break;
     case 46: r = fle_mx_divps(d, s); break;
     case 47: r = fle_mx_divpd(d, s); break;

@@ -5,6 +5,7 @@ use fe_decode::{Analysis, Decoded, Resolved, Text};
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[derive(Clone)]
 pub enum Node {
     Insn(Instruction),
     Bad,
@@ -174,6 +175,7 @@ pub enum Term {
     Unsup(String),
 }
 
+#[derive(Clone)]
 pub struct Block {
     pub start: u64,
     pub insns: Vec<u64>,
@@ -181,6 +183,7 @@ pub struct Block {
     pub succs: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub struct Fun {
     pub entry: u64,
     pub nodes: BTreeMap<u64, Node>,

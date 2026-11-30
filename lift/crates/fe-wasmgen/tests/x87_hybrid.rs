@@ -13,9 +13,9 @@ use fe_wasmgen::{compile, Config};
 use std::collections::{BTreeSet, HashMap};
 use std::process::Command;
 
-/// the encodings: every opcode D8..DF with every ModRM; the memory forms with base rdi (rm = 7), [rdi] and [rdi+0x10]; and WAIT
+/// the encodings: every opcode D8..DF with every ModRM; the memory forms with base rdi (rm = 7), [rdi] and [rdi+0x10]; WAIT; and EMMS
 fn encodings() -> Vec<Vec<u8>> {
-    let mut v = vec![vec![0x9b]];
+    let mut v = vec![vec![0x9b], vec![0x0f, 0x77]];
     for opc in 0xd8u8..=0xdf {
         for modrm in 0u16..=255 {
             let modrm = modrm as u8;
@@ -230,8 +230,12 @@ fn a_module_imports_only_the_helpers_its_instructions_call_and_a_function_with_a
     let plain: Vec<u8> = vec![0x48, 0x89, 0xf8, 0xc3]; // mov rax, rdi; ret
     let w2 = wasm_of(&plain);
     assert!(!helper_names().iter().any(|h| w2.windows(h.len()).any(|w| w == h.as_bytes())), "a module without x87 imports no x87 helper");
-    // fucomi st0, st(1); ret: the flags are written by the helper's result, which the direct wasm does not do: the function stays on the C path
-    let fcomi: Vec<u8> = vec![0xdb, 0xe9, 0xc3];
+    // fucomi st0, st(1); fcmovb st0, st(1); emms; ret: lowered directly via fle_x87_comi, fle_x87_fcmov, and fle_hyb_emms
+    let fcomi: Vec<u8> = vec![0xdb, 0xe9, 0xda, 0xc1, 0x0f, 0x77, 0xc3];
     let comp = compile(&pe(&fcomi), &[], &[], &conf()).unwrap();
-    assert!(!comp.fidx.contains_key(&0x401000), "a function with FUCOMI stays on the C path");
+    assert!(comp.fidx.contains_key(&0x401000), "FUCOMI + FCMOVB + EMMS must lower directly");
+    // fprem; ret: transcendental / remainder form remains on the fallback path
+    let fprem: Vec<u8> = vec![0xd9, 0xf8, 0xc3];
+    let comp2 = compile(&pe(&fprem), &[], &[], &conf()).unwrap();
+    assert!(!comp2.fidx.contains_key(&0x401000), "a function with FPREM stays on the fallback path");
 }

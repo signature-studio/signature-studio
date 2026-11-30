@@ -687,3 +687,15 @@ OpenFileMappingW
 TextOutW
 CreateMutexW
 ReleaseMutex
+SignalObjectAndWait
+MessageBoxW
+GetFileSizeEx
+GetUserDefaultLCID
+LCMapStringEx
+CompareStringEx
+EnumSystemLocalesW
+CreateFileA
+LCMapStringA
+GetStringTypeA
+WriteConsoleA
+ReadConsoleW

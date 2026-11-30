@@ -177,7 +177,9 @@ static unsigned nthr;
 #define cur fle_cur_tid
 static uint64_t next_hser = 2, done_clock;   /* decision 0196: serial 1 is the first thread's, which is never issued: the serial of table index i was i + 1 */
 static uint64_t wait_seq;
-static unsigned wait_cnt_total, wait_cnt_cs, wait_cnt_obj;
+#define COOP_EV_STRIPES 64u
+static uint32_t wait_cnt_total, wait_cnt_cs, wait_cnt_obj;
+static uint32_t coop_ev_waiters[COOP_EV_STRIPES];
 static int idle_stop, trace_on;
 static int hook_registered;
 static thr *pending_free;
@@ -189,9 +191,14 @@ static int fle_coop_idle;
 static _Thread_local jmp_buf os_exit_jb __attribute__((unused));
 static _Thread_local uint32_t os_exit_code __attribute__((unused));
 
+static uint32_t coop_ev_stripe(uint64_t h)
+{
+    return (uint32_t)((h >> 2) & (COOP_EV_STRIPES - 1u));
+}
+
 static void os_notify_coop(void)
 {
-    __atomic_fetch_add(&coop_wake_seq, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&coop_wake_seq, 1u, __ATOMIC_SEQ_CST);
     if (fle_futex_notify) (void)fle_futex_notify(&coop_wake_seq, UINT32_MAX);
     if (__atomic_load_n(&fle_coop_idle, __ATOMIC_SEQ_CST) && fle_os_wake_main)
         fle_os_wake_main();
@@ -464,18 +471,30 @@ static int msg_ready(const thr *t)
     return ready;
 }
 
-static void wait_count_add(int kind)
+static void wait_count_add(const twait *w)
 {
-    wait_cnt_total++;
-    if (kind == W_CS) wait_cnt_cs++;
-    else if (kind == W_OBJECTS) wait_cnt_obj++;
+    uint32_t i;
+
+    if (w->kind == W_CS) __atomic_fetch_add(&wait_cnt_cs, 1u, __ATOMIC_SEQ_CST);
+    else if (w->kind == W_OBJECTS) {
+        __atomic_fetch_add(&wait_cnt_obj, 1u, __ATOMIC_SEQ_CST);
+        for (i = 0; i < w->n; i++)
+            __atomic_fetch_add(&coop_ev_waiters[coop_ev_stripe(w->h[i])], 1u, __ATOMIC_SEQ_CST);
+    }
+    __atomic_fetch_add(&wait_cnt_total, 1u, __ATOMIC_SEQ_CST);
 }
 
-static void wait_count_sub(int kind)
+static void wait_count_sub(const twait *w)
 {
-    wait_cnt_total--;
-    if (kind == W_CS) wait_cnt_cs--;
-    else if (kind == W_OBJECTS) wait_cnt_obj--;
+    uint32_t i;
+
+    __atomic_fetch_sub(&wait_cnt_total, 1u, __ATOMIC_RELEASE);
+    if (w->kind == W_CS) __atomic_fetch_sub(&wait_cnt_cs, 1u, __ATOMIC_RELEASE);
+    else if (w->kind == W_OBJECTS) {
+        for (i = 0; i < w->n; i++)
+            __atomic_fetch_sub(&coop_ev_waiters[coop_ev_stripe(w->h[i])], 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&wait_cnt_obj, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 /* Tests the wait of thread t; when satisfied the thread becomes READY. */
@@ -520,7 +539,7 @@ static int try_wake(thr *t)
         break;
     }
     if (ok) {
-        wait_count_sub(t->w.kind);
+        wait_count_sub(&t->w);
         t->state = T_READY;
         t->w.kind = W_NONE;
     }
@@ -552,7 +571,7 @@ static void poll_waiters(void)
 void fle_thread_wake_check(void)
 {
     if (fle_is_os_worker) {
-        os_notify_coop();
+        if (__atomic_load_n(&wait_cnt_total, __ATOMIC_SEQ_CST) > 0u) os_notify_coop();
         return;
     }
     if (nthr > 1 && wait_cnt_total > 0) poll_waiters();
@@ -564,7 +583,7 @@ void fle_thread_wake_cs(uint64_t addr)
     unsigned i, j, nw = 0;
 
     if (fle_is_os_worker) {
-        os_notify_coop();
+        if (__atomic_load_n(&wait_cnt_cs, __ATOMIC_SEQ_CST) > 0u) os_notify_coop();
         return;
     }
     if (nthr < 2 || wait_cnt_cs == 0) return;
@@ -589,7 +608,7 @@ void fle_thread_wake_event(uint64_t h)
     unsigned i, j, nw = 0;
 
     if (fle_is_os_worker) {
-        os_notify_coop();
+        if (__atomic_load_n(&coop_ev_waiters[coop_ev_stripe(h)], __ATOMIC_SEQ_CST) > 0u) os_notify_coop();
         return;
     }
     if (nthr < 2 || wait_cnt_obj == 0) return;
@@ -1019,7 +1038,7 @@ static int schedule_ex(int slice)
         int o;
         uint64_t dl;
         double now_ms, headroom;
-        uint32_t cseq = __atomic_load_n(&coop_wake_seq, __ATOMIC_ACQUIRE);
+        uint32_t cseq = __atomic_load_n(&coop_wake_seq, __ATOMIC_SEQ_CST);
 
         reap_os_threads();
 
@@ -1168,7 +1187,7 @@ static int schedule(void) { return schedule_ex(0); }
 static void park(void)
 {
     T[cur].state = T_WAITING;
-    wait_count_add(T[cur].w.kind);
+    wait_count_add(&T[cur].w);
     T[cur].w.seq = ++wait_seq;
     schedule();
     T[cur].state = T_RUNNING;
@@ -1358,8 +1377,7 @@ void fle_progress_slice(void)
     unsigned depth;
 
     if (fle_is_os_worker) {
-        uint64_t pc = __atomic_load_n(&fle_progress_count, __ATOMIC_RELAXED);
-        __atomic_store_n(&fle_progress_limit, pc + slice_dispatches, __ATOMIC_RELAXED);
+        fle_progress_limit = UINT64_MAX;
         return;
     }
     fle_progress_limit = fle_progress_count + slice_dispatches;
@@ -1388,11 +1406,7 @@ void fle_loop_slice(void)
     thr *t;
     unsigned depth;
 
-    if (fle_is_os_worker) {
-        uint64_t lc = __atomic_load_n(&fle_loop_count, __ATOMIC_RELAXED);
-        __atomic_store_n(&fle_loop_limit, lc + FLE_LOOP_SLICE_BACKEDGES, __ATOMIC_RELAXED);
-        return;
-    }
+    if (fle_is_os_worker) return;
     fle_loop_limit = fle_loop_count + FLE_LOOP_SLICE_BACKEDGES;
     if (!preempt_armed || nthr < 2) return;
     t = &T[cur];
@@ -1422,11 +1436,7 @@ void fle_spin_slice(void)
     thr *t;
     int deep;
 
-    if (fle_is_os_worker) {
-        uint64_t lc = __atomic_load_n(&fle_loop_count, __ATOMIC_RELAXED);
-        __atomic_store_n(&fle_loop_limit, lc + FLE_LOOP_SLICE_BACKEDGES, __ATOMIC_RELAXED);
-        return;
-    }
+    if (fle_is_os_worker) return;
     deep = fle_callback_depth() > FLE_PREEMPT_MAX_DEPTH;
     fle_loop_limit = fle_loop_count + FLE_LOOP_SLICE_BACKEDGES;
     if (!preempt_armed || nthr < 2) return;
@@ -1756,6 +1766,71 @@ static int thread_close_hook(uint64_t h)
 
 static void thread_finish(uint32_t code) __attribute__((noreturn));
 
+static uint32_t ldr_spin;
+static uint32_t ldr_owner;
+static uint32_t ldr_owner_os;
+static uint32_t ldr_rec;
+static uint32_t ldr_wake_seq;
+static uint32_t ldr_waiters;
+
+/* Serialize DLL_THREAD_ATTACH / DLL_THREAD_DETACH across OS workers and cooperative threads
+ * (Windows LdrpLoaderLock): Delphi DLLs (iltools_x64.dll, quickfontcache_x64.dll) share a single
+ * static ExitJmpBuf / InitContext in .bss during DllMain and corrupt each other if entered concurrently. */
+static void loader_lock(void)
+{
+    unsigned me = cur;
+    uint32_t me_os = fle_is_os_worker ? 1u : 0u;
+
+    for (;;) {
+        uint32_t owner_os, seq;
+
+        fle_spin_lock(&ldr_spin);
+        if (ldr_rec == 0u || (ldr_owner == me && ldr_owner_os == me_os)) {
+            ldr_owner = me;
+            ldr_owner_os = me_os;
+            ldr_rec++;
+            fle_spin_unlock(&ldr_spin);
+            return;
+        }
+        owner_os = ldr_owner_os;
+        if (me_os || (owner_os && fle_futex_wait32)) {
+            __atomic_fetch_add(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
+            seq = __atomic_load_n(&ldr_wake_seq, __ATOMIC_ACQUIRE);
+            fle_spin_unlock(&ldr_spin);
+            if (fle_futex_wait32) (void)fle_futex_wait32(&ldr_wake_seq, seq, 2000000LL);
+            __atomic_fetch_sub(&ldr_waiters, 1u, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        fle_spin_unlock(&ldr_spin);
+        fle_thread_sleep("loader_lock", 0);
+    }
+}
+
+static void loader_unlock(void)
+{
+    int released = 0;
+
+    fle_spin_lock(&ldr_spin);
+    if (ldr_rec > 0u && --ldr_rec == 0u) {
+        ldr_owner = 0u;
+        ldr_owner_os = 0u;
+        released = 1;
+    }
+    fle_spin_unlock(&ldr_spin);
+    if (released && __atomic_load_n(&ldr_waiters, __ATOMIC_SEQ_CST) > 0u) {
+        __atomic_fetch_add(&ldr_wake_seq, 1u, __ATOMIC_RELEASE);
+        if (fle_futex_notify) (void)fle_futex_notify(&ldr_wake_seq, UINT32_MAX);
+    }
+}
+
+static void realmod_thread_notify_locked(uint32_t reason)
+{
+    if (!fle_realmod_thread_notify || !FLE_REALMOD_PRESENT()) return;
+    loader_lock();
+    fle_realmod_thread_notify(reason);
+    loader_unlock();
+}
+
 static void thread_main(void)
 {
     thr *t = &T[cur];
@@ -1764,7 +1839,7 @@ static void thread_main(void)
     free_pending();
     t->started = 1;
     tlog("start", t->idx, 0);
-    if (fle_realmod_thread_notify && FLE_REALMOD_PRESENT()) fle_realmod_thread_notify(2);
+    realmod_thread_notify_locked(2);
     if (t->nbody) {
         t->nbody(t->narg);
         thread_finish(0);
@@ -1781,7 +1856,7 @@ static void thread_finish(uint32_t code)
         os_exit_code = code;
         longjmp(os_exit_jb, 1);
     }
-    if (fle_realmod_thread_notify && FLE_REALMOD_PRESENT()) fle_realmod_thread_notify(3);
+    realmod_thread_notify_locked(3);
     t->exit_code = code;
     tlog("exit", t->idx, code);
     if (t->stack_base) va_free(t->stack_base);
@@ -1814,7 +1889,7 @@ void fle_thread_os_entry_cur(unsigned idx)
     load_ctx(&t->g);
     set_cur_pointers(t);
     tlog("start-os", t->idx, 0);
-    if (fle_realmod_thread_notify && FLE_REALMOD_PRESENT()) fle_realmod_thread_notify(2);
+    realmod_thread_notify_locked(2);
     if (setjmp(os_exit_jb) == 0) {
         if (t->nbody) {
             t->nbody(t->narg);
@@ -1825,7 +1900,7 @@ void fle_thread_os_entry_cur(unsigned idx)
     } else {
         code = os_exit_code;
     }
-    if (fle_realmod_thread_notify && FLE_REALMOD_PRESENT()) fle_realmod_thread_notify(3);
+    realmod_thread_notify_locked(3);
     t->exit_code = code;
     tlog("exit-os", t->idx, code);
     if (t->stack_base) {
@@ -1849,6 +1924,48 @@ void fle_thread_os_entry_cur(unsigned idx)
     os_notify_coop();
 }
 #endif
+
+static int guest_read_ok(uint64_t a, uint64_t n)
+{
+    if (!fle_guest_readable) return 0;
+    if (a < UINT64_C(0x10000) || a > UINT64_C(0xFFFF0000) - n) return 0;
+    return fle_guest_readable(a) && fle_guest_readable(a + n - 1u);
+}
+
+/* Identify Delphi 64-bit TThread subclasses TMixerThread_ASIO / TMixerThread_ASIOHM from CreateThread's
+ * System.ThreadWrapper param ({ thread_proc, tthread_obj }). FL creates TMixerThread_ASIO suspended at
+ * prio 0, resumes it at prio 0, and sets SetThreadPriority(15) + MMCSS Pro Audio inside Execute() after
+ * start; checking the VMT here promotes it to a dedicated OS Web Worker before it starts on Worker #1. */
+static int is_asio_mixer_thread(uint64_t param)
+{
+    uint64_t obj, vmt, name_va;
+    uint8_t len;
+
+    if (!guest_read_ok(param, 16u)) return 0;
+    obj = fle_ld(param + 8u, 8);
+    if (!guest_read_ok(obj, 8u)) return 0;
+    vmt = fle_ld(obj, 8);
+    if (vmt < UINT64_C(0x100D0) || !guest_read_ok(vmt - 0xC8u, 0xD0u)) return 0;
+    if (fle_ld(vmt - 0xC8u, 8) != vmt) return 0;
+    name_va = fle_ld(vmt - 0x88u, 8);
+    if (!guest_read_ok(name_va, 18u)) return 0;
+    len = (uint8_t)fle_ld(name_va, 1);
+    if (len < 17u) return 0;
+    return memcmp((const void *)(uintptr_t)(name_va + 1u), "TMixerThread_ASIO", 17u) == 0;
+}
+
+static int try_promote_os(thr *t)
+{
+    t->is_os = 1;
+    t->started = 1;
+    t->os_done_futex = 0;
+    __atomic_store_n(&t->state, T_RUNNING, __ATOMIC_RELEASE);
+    if (fle_thread_wasm_os_spawn(t->idx, &t->os_done_futex)) return 1;
+    t->is_os = 0;
+    t->started = 0;
+    __atomic_store_n(&t->state, T_READY, __ATOMIC_RELEASE);
+    return 0;
+}
 
 /* The body of CreateThread (R[0] = the handle, or 0 with the last error set). `nbody` is NULL for a CreateThread of the guest; fle_thread_spawn passes a C function (decision 0171). */
 static void create_thread_core(const char *api, uint64_t stk, uint64_t start, uint64_t param, uint32_t flags, uint64_t ptid, void (*nbody)(uint64_t), uint64_t narg)
@@ -1962,6 +2079,10 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
         if (ptid) fle_st(ptid, 4, t->vid);
         tlog("create", i, (unsigned)flags);
         R[0] = handle_of(i);
+        if (!fle_is_os_worker && !(flags & FLE_CREATE_SUSPENDED) && !nbody && is_asio_mixer_thread(param)) {
+            t->ps.prio = 15;
+            (void)try_promote_os(t);
+        }
     }
 }
 
@@ -2084,17 +2205,12 @@ void fle_imp_ResumeThread(void)
     prev = t->suspend;
     if (prev > 0) t->suspend--;
     R[0] = prev;
-    if (prev > 0 && t->suspend == 0 && !t->started && !t->is_os && t->ps.prio >= 15 &&
-        fle_asio_has_driver && fle_asio_has_driver()) {
-        /* Promote FL's TIME_CRITICAL ASIO mixer thread (created suspended -> SetThreadPriority(15) -> ResumeThread) to a dedicated OS Web Worker. */
-        t->is_os = 1;
-        t->started = 1;
-        t->os_done_futex = 0;
-        __atomic_store_n(&t->state, T_RUNNING, __ATOMIC_RELEASE);
-        if (fle_thread_wasm_os_spawn(t->idx, &t->os_done_futex)) return;
-        t->is_os = 0;
-        t->started = 0;
-        __atomic_store_n(&t->state, T_READY, __ATOMIC_RELEASE);
+    if (prev > 0 && t->suspend == 0 && !t->started && !t->is_os && !fle_is_os_worker &&
+        ((t->ps.prio >= 15 && fle_asio_has_driver && fle_asio_has_driver()) ||
+         (!t->nbody && is_asio_mixer_thread(t->param)))) {
+        /* Promote FL's TIME_CRITICAL ASIO mixer thread (TMixerThread_ASIO) to a dedicated OS Web Worker. */
+        if (t->ps.prio < 15) t->ps.prio = 15;
+        if (try_promote_os(t)) return;
     }
     if (prev > 0 && t->suspend == 0) fle_thread_wake_check();
 }

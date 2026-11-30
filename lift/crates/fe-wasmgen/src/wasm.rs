@@ -304,6 +304,36 @@ impl Code {
     pub fn memory_copy(&mut self) {
         self.b.extend_from_slice(&[0xfc, 0x0a, 0x00, 0x00]);
     }
+    pub fn atomic_rmw_add(&mut self, size: usize) {
+        let (op, align) = match size {
+            1 => (0x20u8, 0u8),
+            2 => (0x21u8, 1u8),
+            4 => (0x1eu8, 2u8),
+            8 => (0x1fu8, 3u8),
+            _ => unreachable!(),
+        };
+        self.b.extend_from_slice(&[0xfe, op, align, 0x00]);
+    }
+    pub fn atomic_rmw_xchg(&mut self, size: usize) {
+        let (op, align) = match size {
+            1 => (0x43u8, 0u8),
+            2 => (0x44u8, 1u8),
+            4 => (0x41u8, 2u8),
+            8 => (0x42u8, 3u8),
+            _ => unreachable!(),
+        };
+        self.b.extend_from_slice(&[0xfe, op, align, 0x00]);
+    }
+    pub fn atomic_rmw_cmpxchg(&mut self, size: usize) {
+        let (op, align) = match size {
+            1 => (0x4au8, 0u8),
+            2 => (0x4bu8, 1u8),
+            4 => (0x48u8, 2u8),
+            8 => (0x49u8, 3u8),
+            _ => unreachable!(),
+        };
+        self.b.extend_from_slice(&[0xfe, op, align, 0x00]);
+    }
     pub fn raw(&mut self, bytes: &[u8]) {
         self.b.extend_from_slice(bytes);
     }

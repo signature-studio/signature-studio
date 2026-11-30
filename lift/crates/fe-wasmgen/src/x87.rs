@@ -8,7 +8,7 @@
 
 use super::{L, R};
 use crate::wasm::Ty;
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
 
 /// The runtime functions of fle_x87.h / fle_x87ctl.h that the direct wasm calls: name, parameter types (unsigned = i32, uint64_t = i64), result types.
 pub(crate) const HELPERS: &[(&str, &[Ty], &[Ty])] = &[
@@ -39,6 +39,9 @@ pub(crate) const HELPERS: &[(&str, &[Ty], &[Ty])] = &[
     ("fle_x87_store_sw", &[Ty::I64], &[]),
     ("fle_x87_clex", &[], &[]),
     ("fle_x87_init", &[], &[]),
+    ("fle_x87_comi", &[Ty::I32, Ty::I32, Ty::I32], &[Ty::I32]),
+    ("fle_x87_fcmov", &[Ty::I32, Ty::I32], &[]),
+    ("fle_hyb_emms", &[], &[]),
 ];
 
 const ADD: u32 = 0;
@@ -48,11 +51,12 @@ const MUL: u32 = 3;
 const DIV: u32 = 4;
 const DIVR: u32 = 5;
 
-/// one argument of a helper call: a constant (unsigned), or the guest address of the instruction's memory operand (uint64_t)
+/// one argument of a helper call: a constant (unsigned), the guest address of the instruction's memory operand (uint64_t), or a condition code evaluated from EFLAGS
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum A {
     C(u32),
     Addr,
+    Cond(ConditionCode),
 }
 
 /// what the call leaves on the stack
@@ -61,6 +65,8 @@ pub(crate) enum Yields {
     Nothing,
     /// the 16 bits of the status word, for the low 16 bits of RAX (FNSTSW AX)
     Ax,
+    /// FCOMI/FUCOMI/FCOMIP/FUCOMIP flag mask (bit 0 = CF, bit 1 = PF, bit 2 = ZF)
+    ComiFlags,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,8 +82,10 @@ pub(crate) fn is_x87(m: Mnemonic) -> bool {
     matches!(
         m,
         Fld | Fild | Fst | Fstp | Fist | Fistp | Fisttp | Fadd | Faddp | Fiadd | Fsub | Fsubp | Fisub | Fsubr | Fsubrp | Fisubr | Fmul | Fmulp | Fimul | Fdiv | Fdivp | Fidiv | Fdivr | Fdivrp | Fidivr
-            | Fcom | Fcomp | Fcompp | Fucom | Fucomp | Fucompp | Ficom | Ficomp | Ftst | Fxam | Fxch | Fchs | Fabs | Fsqrt | Frndint | Fscale | F2xm1 | Fsincos | Fld1 | Fldl2t | Fldl2e | Fldpi | Fldlg2 | Fldln2 | Fldz
-            | Fnstsw | Fnclex | Fninit | Wait
+            | Fcom | Fcomp | Fcompp | Fucom | Fucomp | Fucompp | Ficom | Ficomp | Fcomi | Fcomip | Fucomi | Fucomip
+            | Fcmovb | Fcmove | Fcmovbe | Fcmovu | Fcmovnb | Fcmovne | Fcmovnbe | Fcmovnu
+            | Ftst | Fxam | Fxch | Fchs | Fabs | Fsqrt | Frndint | Fscale | F2xm1 | Fsincos | Fld1 | Fldl2t | Fldl2e | Fldpi | Fldlg2 | Fldln2 | Fldz
+            | Fnstsw | Fnclex | Fninit | Emms | Wait
     )
 }
 
@@ -253,13 +261,34 @@ pub(crate) fn plan(i: &Instruction) -> R<Plan> {
         }
         Fnclex => none("fle_x87_clex"),
         Fninit => none("fle_x87_init"),
+        Emms => none("fle_hyb_emms"),
+        Fcomi | Fcomip | Fucomi | Fucomip => {
+            let s = sti_operand(i)?;
+            let pop = matches!(m, Fcomip | Fucomip) as u32;
+            let unord = matches!(m, Fucomi | Fucomip) as u32;
+            Ok(Plan { helper: "fle_x87_comi", args: vec![A::C(s), A::C(pop), A::C(unord)], ret: Yields::ComiFlags })
+        }
+        Fcmovb | Fcmove | Fcmovbe | Fcmovu | Fcmovnb | Fcmovne | Fcmovnbe | Fcmovnu => {
+            let s = sti_operand(i)?;
+            let cc = match m {
+                Fcmovb => ConditionCode::b,
+                Fcmove => ConditionCode::e,
+                Fcmovbe => ConditionCode::be,
+                Fcmovu => ConditionCode::p,
+                Fcmovnb => ConditionCode::ae,
+                Fcmovne => ConditionCode::ne,
+                Fcmovnbe => ConditionCode::a,
+                _ => ConditionCode::np,
+            };
+            Ok(plan1("fle_x87_fcmov", vec![A::C(s), A::Cond(cc)]))
+        }
         _ => Err(format!("mnemonic {m:?}")),
     }
 }
 
 impl<'a> L<'a> {
     /// The lowering of an x87 instruction in the C-import mode: the arguments, then the call. FWAIT is nothing (as in the lifted C).
-    pub(super) fn x87_insn(&mut self, i: &Instruction) -> R<()> {
+    pub(super) fn x87_insn(&mut self, i: &Instruction, va: u64, flags_def: Option<u32>) -> R<()> {
         if i.mnemonic() == Mnemonic::Wait {
             return Ok(());
         }
@@ -281,13 +310,41 @@ impl<'a> L<'a> {
             match *a {
                 A::C(v) => self.c.i32_const(v as i32),
                 A::Addr => self.c.local_get(addr.expect("an address argument has its temporary")),
+                A::Cond(cc) => self.cond(va, cc)?,
             }
         }
         self.c.call(idx);
-        if p.ret == Yields::Ax {
-            self.c.i32_const(0xffff);
-            self.c.i32_and();
-            self.set_reg(Register::AX)?;
+        match p.ret {
+            Yields::Nothing => {}
+            Yields::Ax => {
+                self.c.i32_const(0xffff);
+                self.c.i32_and();
+                self.set_reg(Register::AX)?;
+            }
+            Yields::ComiFlags => {
+                let (need_save, mat) = match flags_def {
+                    Some(id) => (self.fl.defs[id as usize].need_save, self.fl.defs[id as usize].mat),
+                    None => (false, 0),
+                };
+                if need_save {
+                    let (sa, _) = self.def_locals(flags_def.unwrap());
+                    // fle_x87_comi returns bit 0 = CF, bit 1 = PF, bit 2 = ZF -> fx bits CF=1, PF=2, ZF=8
+                    let t = self.tmp(Ty::I32);
+                    self.c.local_tee(t);
+                    self.c.i32_const(3);
+                    self.c.i32_and();
+                    self.c.local_get(t);
+                    self.c.i32_const(4);
+                    self.c.i32_and();
+                    self.c.i32_const(1);
+                    self.c.i32_shl();
+                    self.c.i32_or();
+                    self.c.local_set(sa);
+                    self.materialize(flags_def, mat)?;
+                } else {
+                    self.c.drop();
+                }
+            }
         }
         Ok(())
     }
@@ -322,10 +379,16 @@ pub fn call_text(bytes: &[u8]) -> Result<String, String> {
     let args: Vec<String> = p.args.iter().zip(params.iter()).map(|(a, t)| match (a, t) {
         (A::Addr, Ty::I64) => "ADDR".to_string(),
         (A::C(v), Ty::I32) => v.to_string(),
+        (A::Cond(cc), Ty::I32) => format!("COND({cc:?})"),
         _ => "MISMATCH".to_string(),
     }).collect();
     assert_eq!(args.len(), params.len(), "the arguments of {} are its parameters", p.helper);
-    Ok(format!("{}({}){}", p.helper, args.join(","), if p.ret == Yields::Ax { "->AX" } else { "" }))
+    let ret = match p.ret {
+        Yields::Nothing => "",
+        Yields::Ax => "->AX",
+        Yields::ComiFlags => "->FLAGS",
+    };
+    Ok(format!("{}({}){ret}", p.helper, args.join(",")))
 }
 
 /// the names of all helpers (for the tests)

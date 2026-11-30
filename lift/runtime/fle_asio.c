@@ -363,7 +363,6 @@ static void asio_thread_body(uint64_t arg)
             float *outL = d->out_active[0] ? d->out_buf[0][idx] : NULL;
             float *outR = d->out_active[1] ? d->out_buf[1][idx] : NULL;
 
-            if (is_os && fle_xmod_sync) (void)fle_xmod_sync();
             if (inL || inR) fle_tp_capture_planar(inL, inR, bs);
             if (outL) memset(outL, 0, (size_t)bs * sizeof(float));
             if (outR) memset(outR, 0, (size_t)bs * sizeof(float));

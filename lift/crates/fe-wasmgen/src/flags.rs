@@ -40,6 +40,8 @@ pub enum Kind {
     Opaque,
     /// decision 0270 (mt3w): the flags of a `call` of a function that returns with known flags (`flagout::summary`): (mask, values) of the known flags; no saved operands
     Known(u8, u8),
+    /// saved `sa` (i32) holds an explicit bitmask of the defined flags using the `fx` bit positions (CF=1, PF=2, ZF=8, SF=16, OF=32)
+    FlagMask,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +115,30 @@ pub fn classify(i: &Instruction) -> Kind {
         Mnemonic::Neg => Kind::Neg,
         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => Kind::BitTest,
         Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Popcnt | Mnemonic::Cmpxchg16b => Kind::BitScan,
+        Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip | Mnemonic::Mul | Mnemonic::Ptest => Kind::FlagMask,
+        Mnemonic::Rcr => {
+            let cnt = if n == 1 {
+                Some(1u8)
+            } else if matches!(i.op_kind(1), OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64) {
+                Some(i.immediate(1) as u8)
+            } else {
+                None
+            };
+            match cnt {
+                Some(raw) => {
+                    let w = opsize0(i);
+                    let c = match w {
+                        8 => raw & 63,
+                        4 => raw & 31,
+                        2 => (raw & 31) % 17,
+                        1 => (raw & 31) % 9,
+                        _ => 0,
+                    };
+                    if c > 0 && c <= w * 8 { Kind::FlagMask } else { Kind::Opaque }
+                }
+                None => Kind::Opaque,
+            }
+        }
         Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomisd | Mnemonic::Vcomisd | Mnemonic::Vucomiss | Mnemonic::Vcomiss => Kind::FCmp,
         Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq | Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsq => Kind::Sub,
         Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {
@@ -160,7 +186,7 @@ pub fn recipe_flags(k: Kind) -> u8 {
         Kind::Shl(_) | Kind::Shr(_) | Kind::Sar(_) | Kind::ShlV | Kind::ShrV | Kind::SarV => CF | PF | ZF | SF,
         Kind::BitTest => CF,
         Kind::BitScan => ZF,
-        Kind::FCmp | Kind::Dead => CF | PF | ZF | SF | OF,
+        Kind::FCmp | Kind::Dead | Kind::FlagMask => CF | PF | ZF | SF | OF,
         Kind::Opaque => 0,
         Kind::Known(m, _) => m,
     }

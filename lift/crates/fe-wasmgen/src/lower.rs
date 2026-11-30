@@ -51,6 +51,8 @@ pub struct Ctx<'a> {
     pub c_mode: bool,
     /// Single-threaded non-TLS hybrid mode (`--hybrid-r` without `--tls-ctx`): memory RMW lowers directly without shared-memory atomics.
     pub single_thread_rmw: bool,
+    /// Multi-threaded TLS hybrid mode (`--tls-ctx` set, shared linear memory): memory RMW lowers to native Wasm atomic RMW on aligned addresses.
+    pub tls_shared: bool,
     pub c_imp: &'a HashMap<String, u32>,
     pub c_dispatch: u32,
     /// Hybrid mode: functions that stay on the C path (VA -> index of the import `cf_<va>`) and the address of the register array R[] of the C path.
@@ -151,6 +153,8 @@ struct L<'a> {
     locals: Vec<Ty>,
     reg_local: [u32; 16],
     xmm_local: [u32; 16],
+    mm_local: [u32; 8],
+    leaf_mmx_ok: bool,
     frames: Vec<Frame>,
     tmp_used: Vec<(Ty, u32)>,
     tmp_free: Vec<(Ty, u32)>,
@@ -336,6 +340,14 @@ impl<'a> L<'a> {
             self.xmm_local[r] = self.nparams + self.locals.len() as u32 - 1;
         }
         self.xmm_local[r]
+    }
+
+    fn mm_loc(&mut self, r: usize) -> u32 {
+        if self.mm_local[r] == NONE {
+            self.locals.push(Ty::V128);
+            self.mm_local[r] = self.nparams + self.locals.len() as u32 - 1;
+        }
+        self.mm_local[r]
     }
 
     fn flush_rsp(&mut self) {
@@ -693,7 +705,7 @@ impl<'a> L<'a> {
             return x;
         }
         let w = self.fl.defs[id as usize].w as usize;
-        let t = if self.fl.defs[id as usize].kind == Kind::BitTest { Ty::I32 } else { ty_of(w) };
+        let t = if matches!(self.fl.defs[id as usize].kind, Kind::BitTest | Kind::FlagMask) { Ty::I32 } else { ty_of(w) };
         let s = self.slot_of.get(id as usize).copied().unwrap_or(crate::locshare::NO_SLOT);
         let (a, b) = match self.slot_loc.get(&s) {
             Some(&x) if s != crate::locshare::NO_SLOT => x,
@@ -783,7 +795,7 @@ impl<'a> L<'a> {
                 self.mask_small(w);
             }
             Kind::Shl(_) | Kind::Shr(_) | Kind::Sar(_) | Kind::ShlV | Kind::ShrV | Kind::SarV => self.c.local_get(sb),
-            Kind::BitTest | Kind::BitScan | Kind::FCmp | Kind::Dead | Kind::Opaque | Kind::Known(..) => unreachable!(),
+            Kind::BitTest | Kind::BitScan | Kind::FCmp | Kind::Dead | Kind::Opaque | Kind::Known(..) | Kind::FlagMask => unreachable!(),
         }
     }
 
@@ -822,6 +834,14 @@ impl<'a> L<'a> {
             }
             self.c.local_get(sa);
             self.eqz_t(w);
+            return Ok(());
+        }
+        if d.kind == Kind::FlagMask {
+            self.c.local_get(sa);
+            self.c.i32_const(flag as i32);
+            self.c.i32_and();
+            self.c.i32_const(0);
+            self.c.i32_ne();
             return Ok(());
         }
         if d.kind == Kind::FCmp {
@@ -1885,7 +1905,10 @@ impl<'a> L<'a> {
             }
         }
         if self.cx.c_mode && x87::is_x87(m) {
-            return self.x87_insn(&i);
+            return self.x87_insn(&i, va, flags_def);
+        }
+        if (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Register && i.op_register(k).is_mm()) {
+            return self.mmx_insn(&i);
         }
         match m {
             M::Ucomisd | M::Comisd | M::Ucomiss | M::Comiss | M::Vucomisd | M::Vcomisd | M::Vucomiss | M::Vcomiss => {
@@ -2331,6 +2354,8 @@ impl<'a> L<'a> {
             }
             M::Inc | M::Dec | M::Neg | M::Not => self.unary(&i, va, flags_def),
             M::Shl | M::Sal | M::Shr | M::Sar => self.shift(&i, va, flags_def),
+            M::Rcr => self.rcr(&i, va, flags_def),
+            M::Ptest => self.ptest(&i, flags_def),
             M::Imul => {
                 let n = i.op_count();
                 if n == 1 {
@@ -2630,17 +2655,50 @@ impl<'a> L<'a> {
                 let rv = self.tmp(ty);
                 self.get_op(i, reg_op, size)?;
                 self.c.local_set(rv);
-                self.c.local_get(a32);
-                self.c.i64_extend_i32_u();
-                self.c.i32_const(size as i32);
-                self.c.local_get(rv);
-                if size < 8 {
+                if self.cx.tls_shared && size == 1 {
+                    self.c.local_get(a32);
+                    self.c.local_get(rv);
+                    self.c.atomic_rmw_xchg(1);
+                } else if self.cx.tls_shared {
+                    let old = self.tmp(ty);
+                    self.c.local_get(a32);
+                    self.c.i32_const((size - 1) as i32);
+                    self.c.i32_and();
+                    self.c.i32_eqz();
+                    self.c.if_();
+                    self.c.local_get(a32);
+                    self.c.local_get(rv);
+                    self.c.atomic_rmw_xchg(size);
+                    self.c.local_set(old);
+                    self.c.else_();
+                    self.c.local_get(a32);
                     self.c.i64_extend_i32_u();
-                }
-                self.c.call(self.cx.hyb_xchg);
-                if size < 8 {
-                    self.c.i32_wrap_i64();
-                    self.mask_small(size);
+                    self.c.i32_const(size as i32);
+                    self.c.local_get(rv);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.call(self.cx.hyb_xchg);
+                    if size < 8 {
+                        self.c.i32_wrap_i64();
+                        self.mask_small(size);
+                    }
+                    self.c.local_set(old);
+                    self.c.end();
+                    self.c.local_get(old);
+                } else {
+                    self.c.local_get(a32);
+                    self.c.i64_extend_i32_u();
+                    self.c.i32_const(size as i32);
+                    self.c.local_get(rv);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.call(self.cx.hyb_xchg);
+                    if size < 8 {
+                        self.c.i32_wrap_i64();
+                        self.mask_small(size);
+                    }
                 }
                 self.set_reg(i.op_register(reg_op))
             }
@@ -2652,20 +2710,53 @@ impl<'a> L<'a> {
                 let rv = self.tmp(ty);
                 self.get_op(i, 1, size)?;
                 self.c.local_set(rv);
-                self.c.local_get(a32);
-                self.c.i64_extend_i32_u();
-                self.c.i32_const(size as i32);
-                self.c.local_get(rv);
-                if size < 8 {
-                    self.c.i64_extend_i32_u();
-                }
-                self.c.call(self.cx.hyb_xadd);
                 let old = self.tmp(ty);
-                if size < 8 {
-                    self.c.i32_wrap_i64();
-                    self.mask_small(size);
+                if self.cx.tls_shared && size == 1 {
+                    self.c.local_get(a32);
+                    self.c.local_get(rv);
+                    self.c.atomic_rmw_add(1);
+                    self.c.local_tee(old);
+                } else if self.cx.tls_shared {
+                    self.c.local_get(a32);
+                    self.c.i32_const((size - 1) as i32);
+                    self.c.i32_and();
+                    self.c.i32_eqz();
+                    self.c.if_();
+                    self.c.local_get(a32);
+                    self.c.local_get(rv);
+                    self.c.atomic_rmw_add(size);
+                    self.c.local_set(old);
+                    self.c.else_();
+                    self.c.local_get(a32);
+                    self.c.i64_extend_i32_u();
+                    self.c.i32_const(size as i32);
+                    self.c.local_get(rv);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.call(self.cx.hyb_xadd);
+                    if size < 8 {
+                        self.c.i32_wrap_i64();
+                        self.mask_small(size);
+                    }
+                    self.c.local_set(old);
+                    self.c.end();
+                    self.c.local_get(old);
+                } else {
+                    self.c.local_get(a32);
+                    self.c.i64_extend_i32_u();
+                    self.c.i32_const(size as i32);
+                    self.c.local_get(rv);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.call(self.cx.hyb_xadd);
+                    if size < 8 {
+                        self.c.i32_wrap_i64();
+                        self.mask_small(size);
+                    }
+                    self.c.local_tee(old);
                 }
-                self.c.local_tee(old);
                 self.set_reg(i.op_register(1))?;
                 if need_save {
                     self.c.local_get(old);
@@ -2692,24 +2783,63 @@ impl<'a> L<'a> {
                 let des = self.tmp(ty);
                 self.get_op(i, 1, size)?;
                 self.c.local_set(des);
-                self.c.local_get(a32);
-                self.c.i64_extend_i32_u();
-                self.c.i32_const(size as i32);
-                self.c.local_get(acc);
-                if size < 8 {
-                    self.c.i64_extend_i32_u();
-                }
-                self.c.local_get(des);
-                if size < 8 {
-                    self.c.i64_extend_i32_u();
-                }
-                self.c.call(self.cx.hyb_cas);
                 let old = self.tmp(ty);
-                if size < 8 {
-                    self.c.i32_wrap_i64();
-                    self.mask_small(size);
+                if self.cx.tls_shared && size == 1 {
+                    self.c.local_get(a32);
+                    self.c.local_get(acc);
+                    self.c.local_get(des);
+                    self.c.atomic_rmw_cmpxchg(1);
+                    self.c.local_tee(old);
+                } else if self.cx.tls_shared {
+                    self.c.local_get(a32);
+                    self.c.i32_const((size - 1) as i32);
+                    self.c.i32_and();
+                    self.c.i32_eqz();
+                    self.c.if_();
+                    self.c.local_get(a32);
+                    self.c.local_get(acc);
+                    self.c.local_get(des);
+                    self.c.atomic_rmw_cmpxchg(size);
+                    self.c.local_set(old);
+                    self.c.else_();
+                    self.c.local_get(a32);
+                    self.c.i64_extend_i32_u();
+                    self.c.i32_const(size as i32);
+                    self.c.local_get(acc);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.local_get(des);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.call(self.cx.hyb_cas);
+                    if size < 8 {
+                        self.c.i32_wrap_i64();
+                        self.mask_small(size);
+                    }
+                    self.c.local_set(old);
+                    self.c.end();
+                    self.c.local_get(old);
+                } else {
+                    self.c.local_get(a32);
+                    self.c.i64_extend_i32_u();
+                    self.c.i32_const(size as i32);
+                    self.c.local_get(acc);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.local_get(des);
+                    if size < 8 {
+                        self.c.i64_extend_i32_u();
+                    }
+                    self.c.call(self.cx.hyb_cas);
+                    if size < 8 {
+                        self.c.i32_wrap_i64();
+                        self.mask_small(size);
+                    }
+                    self.c.local_tee(old);
                 }
-                self.c.local_tee(old);
                 self.c.local_get(acc);
                 if size == 8 {
                     self.c.i64_ne();
@@ -6343,17 +6473,381 @@ impl<'a> L<'a> {
         Ok(())
     }
 
+    /// RCR r/m, imm8 (immediate count 1..width; writes CF and, for count == 1, OF into Kind::FlagMask).
+    fn rcr(&mut self, i: &Instruction, va: u64, def: Option<u32>) -> R<()> {
+        let size = opsize0(i) as usize;
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return Err(format!("rcr {size}-byte"));
+        }
+        let raw = if i.op_count() == 1 {
+            1u8
+        } else if matches!(i.op_kind(1), OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64) {
+            i.immediate(1) as u8
+        } else {
+            return Err("rcr variable count".into());
+        };
+        let c = match size {
+            8 => raw & 63,
+            4 => raw & 31,
+            2 => (raw & 31) % 17,
+            _ => (raw & 31) % 9,
+        } as u32;
+        let (need_save, mat) = match def {
+            Some(id) => (self.fl.defs[id as usize].need_save, self.fl.defs[id as usize].mat),
+            None => (false, 0),
+        };
+        if c == 0 {
+            if need_save || mat != 0 {
+                return Err("rcr count 0 flags".into());
+            }
+            return Ok(());
+        }
+        let bits = (size * 8) as u32;
+        if c > bits {
+            return Err("rcr count".into());
+        }
+        let ty = ty_of(size);
+        let cf_in = self.tmp(Ty::I32);
+        self.cond(va, ConditionCode::b)?;
+        self.c.local_set(cf_in);
+        let dst_mem = i.op_kind(0) == OpKind::Memory;
+        let mut off = 0;
+        let addr = self.tmp(Ty::I32);
+        let old = self.tmp(ty);
+        if dst_mem {
+            off = self.mem_addr(i)?;
+            self.c.local_tee(addr);
+            self.load(size, off);
+        } else {
+            self.get_op(i, 0, size)?;
+        }
+        self.c.local_set(old);
+        let res = self.tmp(ty);
+        if size == 8 {
+            self.c.local_get(old);
+            self.c.i64_const(c as i64);
+            self.c.i64_shr_u();
+            self.c.local_get(cf_in);
+            self.c.i64_extend_i32_u();
+            if 64 - c != 0 {
+                self.c.i64_const((64 - c) as i64);
+                self.c.i64_shl();
+            }
+            self.c.i64_or();
+            if c > 1 {
+                self.c.local_get(old);
+                self.c.i64_const((65 - c) as i64);
+                self.c.i64_shl();
+                self.c.i64_or();
+            }
+            self.c.local_tee(res);
+        } else {
+            self.c.local_get(old);
+            self.c.i32_const(c as i32);
+            self.c.i32_shr_u();
+            self.c.local_get(cf_in);
+            if bits - c != 0 {
+                self.c.i32_const((bits - c) as i32);
+                self.c.i32_shl();
+            }
+            self.c.i32_or();
+            if c > 1 {
+                self.c.local_get(old);
+                self.c.i32_const((bits + 1 - c) as i32);
+                self.c.i32_shl();
+                self.c.i32_or();
+            }
+            self.mask_small(size);
+            self.c.local_tee(res);
+        }
+        if dst_mem {
+            self.c.local_get(addr);
+            self.c.local_get(res);
+            self.store(size, off);
+            self.c.drop();
+        } else {
+            self.set_reg(i.op_register(0))?;
+        }
+        if need_save {
+            let (sa, _) = self.def_locals(def.unwrap());
+            // CF_out = (old >> (c - 1)) & 1
+            self.c.local_get(old);
+            if size == 8 {
+                if c > 1 {
+                    self.c.i64_const((c - 1) as i64);
+                    self.c.i64_shr_u();
+                }
+                self.c.i32_wrap_i64();
+            } else if c > 1 {
+                self.c.i32_const((c - 1) as i32);
+                self.c.i32_shr_u();
+            }
+            self.c.i32_const(1);
+            self.c.i32_and();
+            if c == 1 {
+                // OF_out = ((res >> (bits - 1)) ^ (res >> (bits - 2))) & 1 -> bit 5 (OF = 32)
+                self.c.local_get(res);
+                if size == 8 {
+                    self.c.i64_const((bits - 1) as i64);
+                    self.c.i64_shr_u();
+                    self.c.i32_wrap_i64();
+                    self.c.local_get(res);
+                    self.c.i64_const((bits - 2) as i64);
+                    self.c.i64_shr_u();
+                    self.c.i32_wrap_i64();
+                } else {
+                    self.c.i32_const((bits - 1) as i32);
+                    self.c.i32_shr_u();
+                    self.c.local_get(res);
+                    self.c.i32_const((bits - 2) as i32);
+                    self.c.i32_shr_u();
+                }
+                self.c.i32_xor();
+                self.c.i32_const(1);
+                self.c.i32_and();
+                self.c.i32_const(5);
+                self.c.i32_shl();
+                self.c.i32_or();
+            }
+            self.c.local_set(sa);
+            return self.materialize(def, mat);
+        }
+        Ok(())
+    }
+
+    /// PTEST xmm1, xmm2/m128: ZF = ((dst & src) == 0), CF = ((~dst & src) == 0), OF = SF = PF = AF = 0.
+    fn ptest(&mut self, i: &Instruction, def: Option<u32>) -> R<()> {
+        if i.op_kind(0) != OpKind::Register || !i.op_register(0).is_xmm() {
+            return Err("ptest destination".into());
+        }
+        let d = self.xmm_loc(i.op_register(0).number());
+        let s = self.tmp(Ty::V128);
+        self.src_vec(i, 1, 16)?;
+        self.c.local_set(s);
+        let (need_save, mat) = match def {
+            Some(id) => (self.fl.defs[id as usize].need_save, self.fl.defs[id as usize].mat),
+            None => (false, 0),
+        };
+        if need_save {
+            let (sa, _) = self.def_locals(def.unwrap());
+            // ZF = !v128.any_true(d & s) -> bit 3 (ZF = 8)
+            self.c.local_get(d);
+            self.c.local_get(s);
+            self.c.simd(0x4e);
+            self.c.simd(0x53);
+            self.c.i32_eqz();
+            self.c.i32_const(3);
+            self.c.i32_shl();
+            // CF = !v128.any_true(s & ~d) -> bit 0 (CF = 1); v128.andnot(s, d) = s & ~d
+            self.c.local_get(s);
+            self.c.local_get(d);
+            self.c.simd(0x4f);
+            self.c.simd(0x53);
+            self.c.i32_eqz();
+            self.c.i32_or();
+            self.c.local_set(sa);
+            return self.materialize(def, mat);
+        }
+        Ok(())
+    }
+
+    fn mm_src(&mut self, i: &Instruction, op: u32) -> R<()> {
+        match i.op_kind(op) {
+            OpKind::Register if i.op_register(op).is_mm() => {
+                let s = self.mm_loc(i.op_register(op).number());
+                self.c.local_get(s);
+                Ok(())
+            }
+            OpKind::Memory => {
+                let off = self.mem_addr(i)?;
+                let t = self.tmp(Ty::I64);
+                self.c.i64_load(off);
+                self.c.local_set(t);
+                self.c.v128_const([0; 16]);
+                self.c.local_get(t);
+                self.c.simd_lane(0x1e, 0);
+                Ok(())
+            }
+            _ => Err("mmx source operand".into()),
+        }
+    }
+
+    /// Pure-leaf MMX lowering using Wasm SIMD (low 64 bits of v128 locals for mm0..mm7).
+    /// Only enabled when the function has no calls, no tail calls, and no x87 arithmetic (only EMMS).
+    fn mmx_insn(&mut self, i: &Instruction) -> R<()> {
+        use Mnemonic as M;
+        if !self.leaf_mmx_ok {
+            return Err("sse destination".into());
+        }
+        let m = i.mnemonic();
+        match m {
+            M::Movd => {
+                if i.op_kind(0) == OpKind::Register && i.op_register(0).is_mm() {
+                    let d = self.mm_loc(i.op_register(0).number());
+                    let t = self.tmp(Ty::I32);
+                    self.get_op(i, 1, 4)?;
+                    self.c.local_set(t);
+                    self.c.v128_const([0; 16]);
+                    self.c.local_get(t);
+                    self.c.simd_lane(0x1c, 0);
+                    self.c.local_set(d);
+                    Ok(())
+                } else if i.op_kind(1) == OpKind::Register && i.op_register(1).is_mm() {
+                    let s = self.mm_loc(i.op_register(1).number());
+                    if i.op_kind(0) == OpKind::Memory {
+                        let off = self.mem_addr(i)?;
+                        self.c.local_get(s);
+                        self.c.simd_lane(0x1b, 0);
+                        self.store(4, off);
+                        Ok(())
+                    } else {
+                        self.c.local_get(s);
+                        self.c.simd_lane(0x1b, 0);
+                        self.set_reg(i.op_register(0))
+                    }
+                } else {
+                    Err("mmx movd".into())
+                }
+            }
+            M::Movq => {
+                if i.op_kind(0) == OpKind::Register && i.op_register(0).is_mm() {
+                    let d = self.mm_loc(i.op_register(0).number());
+                    if i.op_kind(1) == OpKind::Register && i.op_register(1).is_mm() {
+                        let s = self.mm_loc(i.op_register(1).number());
+                        self.c.local_get(s);
+                        self.c.local_set(d);
+                    } else {
+                        let t = self.tmp(Ty::I64);
+                        self.get_op(i, 1, 8)?;
+                        self.c.local_set(t);
+                        self.c.v128_const([0; 16]);
+                        self.c.local_get(t);
+                        self.c.simd_lane(0x1e, 0);
+                        self.c.local_set(d);
+                    }
+                    Ok(())
+                } else if i.op_kind(1) == OpKind::Register && i.op_register(1).is_mm() {
+                    let s = self.mm_loc(i.op_register(1).number());
+                    if i.op_kind(0) == OpKind::Memory {
+                        let off = self.mem_addr(i)?;
+                        self.c.local_get(s);
+                        self.c.simd_lane(0x1d, 0);
+                        self.store(8, off);
+                        Ok(())
+                    } else {
+                        self.c.local_get(s);
+                        self.c.simd_lane(0x1d, 0);
+                        self.set_reg(i.op_register(0))
+                    }
+                } else {
+                    Err("mmx movq".into())
+                }
+            }
+            _ => {
+                if i.op_kind(0) != OpKind::Register || !i.op_register(0).is_mm() {
+                    return Err("sse destination".into());
+                }
+                let d = self.mm_loc(i.op_register(0).number());
+                match m {
+                    M::Pxor | M::Por | M::Pand => {
+                        let op = match m { M::Pxor => 0x51, M::Por => 0x50, _ => 0x4e };
+                        self.c.local_get(d);
+                        self.mm_src(i, 1)?;
+                        self.c.simd(op);
+                        self.c.local_set(d);
+                    }
+                    M::Punpcklbw => {
+                        self.c.local_get(d);
+                        self.mm_src(i, 1)?;
+                        self.c.simd_shuffle([0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]);
+                        self.c.local_set(d);
+                    }
+                    M::Pshufw => {
+                        if i.op_kind(2) != OpKind::Immediate8 {
+                            return Err("pshufw immediate".into());
+                        }
+                        let imm = i.immediate8();
+                        let mut sh = [16u8; 16];
+                        for k in 0..4usize {
+                            let idx = ((imm >> (2 * k)) & 3) * 2;
+                            sh[2 * k] = idx;
+                            sh[2 * k + 1] = idx + 1;
+                        }
+                        self.mm_src(i, 1)?;
+                        self.c.v128_const([0; 16]);
+                        self.c.simd_shuffle(sh);
+                        self.c.local_set(d);
+                    }
+                    M::Paddb | M::Paddw | M::Paddd | M::Paddsb | M::Paddsw | M::Paddusb | M::Paddusw
+                    | M::Psubb | M::Psubw | M::Psubd | M::Psubsb | M::Psubsw | M::Psubusb | M::Psubusw | M::Pmullw => {
+                        let op = match m {
+                            M::Paddb => 0x6e, M::Paddw => 0x8e, M::Paddd => 0xae,
+                            M::Paddsb => 0x6f, M::Paddsw => 0x8f, M::Paddusb => 0x70, M::Paddusw => 0x90,
+                            M::Psubb => 0x71, M::Psubw => 0x91, M::Psubd => 0xb1,
+                            M::Psubsb => 0x72, M::Psubsw => 0x92, M::Psubusb => 0x73, M::Psubusw => 0x93,
+                            _ => 0x95,
+                        };
+                        self.c.local_get(d);
+                        self.mm_src(i, 1)?;
+                        self.c.simd(op);
+                        self.c.local_set(d);
+                    }
+                    M::Psllw | M::Psrlw | M::Psraw => {
+                        if i.op_kind(1) != OpKind::Immediate8 {
+                            return Err("mmx shift count".into());
+                        }
+                        let cnt = i.immediate8() as i32;
+                        if cnt >= 16 {
+                            if m == M::Psraw {
+                                self.c.local_get(d);
+                                self.c.i32_const(15);
+                                self.c.simd(0x8c);
+                            } else {
+                                self.c.v128_const([0; 16]);
+                            }
+                        } else {
+                            self.c.local_get(d);
+                            self.c.i32_const(cnt);
+                            self.c.simd(match m { M::Psllw => 0x8b, M::Psrlw => 0x8d, _ => 0x8c });
+                        }
+                        self.c.local_set(d);
+                    }
+                    M::Pmulhw | M::Pmulhuw => {
+                        self.c.local_get(d);
+                        self.mm_src(i, 1)?;
+                        self.c.simd(if m == M::Pmulhw { 0xbc } else { 0xbe });
+                        self.c.i32_const(16);
+                        self.c.simd(0xad);
+                        self.c.v128_const([0; 16]);
+                        self.c.simd_shuffle([0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23]);
+                        self.c.local_set(d);
+                    }
+                    M::Packuswb | M::Packsswb => {
+                        self.c.local_get(d);
+                        self.mm_src(i, 1)?;
+                        self.c.simd_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
+                        self.c.v128_const([0; 16]);
+                        self.c.simd(if m == M::Packuswb { 0x66 } else { 0x65 });
+                        self.c.local_set(d);
+                    }
+                    _ => return Err(format!("mmx op {m:?}")),
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// One-operand mul, imul, div, idiv (8, 16, 32, and 64 bits).
     fn muldiv(&mut self, i: &Instruction, va: u64) -> R<()> {
-        let _ = va;
         let m = i.mnemonic();
         let size = opsize0(i) as usize;
         if !matches!(size, 1 | 2 | 4 | 8) {
             return Err(format!("{m:?} {size}-byte"));
         }
-        if let Some(&id) = self.fl.def_of.get(&va) {
+        let mul_def = self.fl.def_of.get(&va).copied();
+        if let Some(id) = mul_def {
             let d = &self.fl.defs[id as usize];
-            if d.need_save || d.mat != 0 {
+            if (d.need_save || d.mat != 0) && m != Mnemonic::Mul {
                 return Err("flags of mul/div are read".into());
             }
         }
@@ -6648,6 +7142,41 @@ impl<'a> L<'a> {
                 self.c.local_set(rdx);
                 self.c.local_get(q);
                 self.c.local_set(rax);
+            }
+        }
+        if m == Mnemonic::Mul {
+            if let Some(id) = mul_def {
+                let (need_save, mat) = (self.fl.defs[id as usize].need_save, self.fl.defs[id as usize].mat);
+                if need_save {
+                    let (sa, _) = self.def_locals(id);
+                    // MUL sets CF = OF = (upper half != 0) -> fx bits CF=1 | OF=32 = 33
+                    self.c.i32_const((CF | OF) as i32);
+                    self.c.i32_const(0);
+                    match size {
+                        1 => {
+                            self.c.local_get(rax);
+                            self.c.i64_const(0xff00);
+                            self.c.i64_and();
+                            self.c.i64_eqz();
+                            self.c.i32_eqz();
+                        }
+                        2 => {
+                            self.c.local_get(rdx);
+                            self.c.i64_const(0xffff);
+                            self.c.i64_and();
+                            self.c.i64_eqz();
+                            self.c.i32_eqz();
+                        }
+                        _ => {
+                            self.c.local_get(rdx);
+                            self.c.i64_eqz();
+                            self.c.i32_eqz();
+                        }
+                    }
+                    self.c.select();
+                    self.c.local_set(sa);
+                    return self.materialize(Some(id), mat);
+                }
             }
         }
         Ok(())
@@ -7225,6 +7754,15 @@ pub fn lower(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &H
 
 fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &HashSet<u64>, stats: &mut LowerStats) -> R<Body> {
     let params = sig.params();
+    let leaf_mmx_ok = !f.blocks.iter().any(|b| matches!(b.term, Term::Tail(_) | Term::TailImport(_) | Term::TailIndirect))
+        && !f.nodes.values().any(|n| {
+            matches!(
+                n,
+                crate::ir::Node::Insn(i)
+                    if i.mnemonic() == Mnemonic::Call
+                        || (x87::is_x87(i.mnemonic()) && !matches!(i.mnemonic(), Mnemonic::Emms | Mnemonic::Wait))
+            )
+        });
     let mut l = L {
         f,
         cfg,
@@ -7237,6 +7775,8 @@ fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &Ha
         locals: Vec::new(),
         reg_local: [NONE; 16],
         xmm_local: [NONE; 16],
+        mm_local: [NONE; 8],
+        leaf_mmx_ok,
         frames: vec![Frame::Trap],
         tmp_used: Vec::new(),
         tmp_free: Vec::new(),
@@ -7245,7 +7785,9 @@ fn lower_fn(f: &Fun, cfg: &Cfg, fl: &FlagInfo, sig: Sig, cx: &Ctx<'_>, skip: &Ha
             Vec::new()
         } else {
             let reachable: Vec<bool> = cfg.num.iter().map(|&n| n != usize::MAX).collect();
-            let (slots, _) = crate::locshare::assign(f, &cfg.preds, &reachable, fl, |id| if fl.defs[id as usize].kind == Kind::BitTest { Ty::I32 } else { ty_of(fl.defs[id as usize].w as usize) });
+            let (slots, _) = crate::locshare::assign(f, &cfg.preds, &reachable, fl, |id| {
+                if matches!(fl.defs[id as usize].kind, Kind::BitTest | Kind::FlagMask) { Ty::I32 } else { ty_of(fl.defs[id as usize].w as usize) }
+            });
             if crate::locshare::LOCSHARE_VERIFY.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Err(e) = crate::locshare::verify(f, &cfg.preds, fl, &slots) {
                     panic!("locshare: {:#x}: {e}", f.entry);

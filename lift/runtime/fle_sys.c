@@ -34,8 +34,14 @@ static void fle_sys_check_thread(const char *api)
     (void)api;
 }
 
+double fle_audio_now_ms(void) __attribute__((weak));
+int fle_audio_paced(void) __attribute__((weak));
+
 /* ---- Virtual clock (atomic across OS workers) ---- */
 static uint64_t fle_clock_elapsed;   /* 100 ns ticks added since the start value */
+static _Thread_local int os_qpc_init;
+static _Thread_local double os_qpc_wall0;
+static _Thread_local uint64_t os_qpc_ticks0;
 
 static uint64_t fle_clock_now(void)
 {
@@ -43,12 +49,6 @@ static uint64_t fle_clock_now(void)
 }
 
 uint64_t fle_sys_clock_ticks(void) { return fle_clock_now(); }
-
-/* A read returns the current value and then moves the clock by FLE_CLOCK_READ_TICKS. */
-static uint64_t fle_clock_read(void)
-{
-    return FLE_CLOCK_START_MS * FLE_TICKS_PER_MS + __atomic_fetch_add(&fle_clock_elapsed, FLE_CLOCK_READ_TICKS, __ATOMIC_ACQ_REL);
-}
 
 /* Decision 0122: moves the virtual clock forward to `ticks` (never backward). The scheduler of fle_thread.c uses it when every thread waits, to reach the smallest deadline. */
 void fle_sys_clock_advance_to(uint64_t ticks)
@@ -62,6 +62,38 @@ void fle_sys_clock_advance_to(uint64_t ticks)
     while (want > cur_el) {
         if (__atomic_compare_exchange_n(&fle_clock_elapsed, &cur_el, want, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) break;
     }
+}
+
+/* Keep QueryPerformanceCounter / timeGetTime wall-accurate on dedicated OS audio workers even when Worker #1 is idle. */
+static void os_qpc_sync(void)
+{
+    double now_ms;
+    uint64_t now, target;
+
+    if (!fle_is_os_worker || !fle_audio_now_ms || !fle_audio_paced || !fle_audio_paced()) return;
+    now_ms = fle_audio_now_ms();
+    if (now_ms < 0.0) return;
+    now = fle_clock_now();
+    if (!os_qpc_init || now_ms < os_qpc_wall0 || now_ms - os_qpc_wall0 > 60000.0) {
+        os_qpc_init = 1;
+        os_qpc_wall0 = now_ms;
+        os_qpc_ticks0 = now;
+        return;
+    }
+    target = os_qpc_ticks0 + (uint64_t)((now_ms - os_qpc_wall0) * (double)FLE_TICKS_PER_MS);
+    if (target > now) {
+        fle_sys_clock_advance_to(target);
+    } else if (now > target + 2u * FLE_TICKS_PER_MS) {
+        os_qpc_wall0 = now_ms;
+        os_qpc_ticks0 = now;
+    }
+}
+
+/* A read returns the current value and then moves the clock by FLE_CLOCK_READ_TICKS. */
+static uint64_t fle_clock_read(void)
+{
+    os_qpc_sync();
+    return FLE_CLOCK_START_MS * FLE_TICKS_PER_MS + __atomic_fetch_add(&fle_clock_elapsed, FLE_CLOCK_READ_TICKS, __ATOMIC_ACQ_REL);
 }
 
 /* Decision 0424: a yield that found nobody ready takes time on a real machine, so the clock moves on. Without it a loop

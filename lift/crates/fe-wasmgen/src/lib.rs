@@ -894,6 +894,142 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             funs.insert(e, f);
         }
     }
+    // Inline tiny pure-leaf live-flag helpers (e.g. Intel IPP internal scale helpers `0x38e4970` that branch on
+    // flags set by the caller before `call helper`) directly into their callers' CFG so callers compile natively
+    // instead of being rejected by `propagate_hybrid` ("calls a function that is opaque").
+    {
+        use iced_x86::{Mnemonic as M, OpKind, Register};
+        let mut inline_targets: HashMap<u64, ir::Fun> = HashMap::new();
+        for (&t, f) in &funs {
+            if !f.err.as_deref().map_or(false, |e| e.starts_with("reads a flag that is live into the function")) {
+                continue;
+            }
+            if f.fun.nodes.is_empty() || f.fun.nodes.len() > 32 {
+                continue;
+            }
+            let ok_blocks = f.fun.blocks.iter().all(|b| {
+                matches!(b.term, ir::Term::Jmp(_) | ir::Term::Jcc { .. } | ir::Term::Jcz { .. } | ir::Term::Ret)
+            });
+            if !ok_blocks {
+                continue;
+            }
+            let ok_insns = f.fun.nodes.values().all(|n| {
+                let ir::Node::Insn(i) = n else { return false };
+                let m = i.mnemonic();
+                if matches!(m, M::Call | M::Push | M::Pop | M::Leave) || fx.writes_rsp(i) {
+                    return false;
+                }
+                if i.memory_base() == Register::RSP || i.memory_index() == Register::RSP {
+                    return false;
+                }
+                !(0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Register && fx::gpr(i.op_register(op)) == Some(fx::RSP))
+            });
+            if ok_insns {
+                inline_targets.insert(t, f.fun.clone());
+            }
+        }
+        if !inline_targets.is_empty() {
+            let caller_keys: Vec<u64> = funs.keys().copied().collect();
+            for ek in caller_keys {
+                let has_call = {
+                    let f = &funs[&ek];
+                    f.cfg.is_some()
+                        && f.fun.nodes.values().any(|n| {
+                            matches!(n, ir::Node::Insn(i) if i.mnemonic() == M::Call && ir::is_near(i) && inline_targets.contains_key(&i.near_branch_target()))
+                        })
+                };
+                if !has_call {
+                    continue;
+                }
+                let mut fun = funs[&ek].fun.clone();
+                let mut site_id: u64 = 0;
+                let mut changed = false;
+                for _ in 0..16 {
+                    let mut found: Option<(usize, usize, u64, u64)> = None;
+                    for (bi, b) in fun.blocks.iter().enumerate() {
+                        for (pos, &va) in b.insns.iter().enumerate() {
+                            if let Some(ir::Node::Insn(i)) = fun.nodes.get(&va) {
+                                if i.mnemonic() == M::Call && ir::is_near(i) {
+                                    let tgt = i.near_branch_target();
+                                    if inline_targets.contains_key(&tgt) {
+                                        found = Some((bi, pos, va, tgt));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    let Some((bi, pos, call_va, tgt)) = found else { break };
+                    site_id += 1;
+                    let callee = &inline_targets[&tgt];
+                    let call_next = if let Some(ir::Node::Insn(ci)) = fun.nodes.get(&call_va) {
+                        call_va + ci.len() as u64
+                    } else {
+                        call_va
+                    };
+                    fun.nodes.remove(&call_va);
+                    let orig_term = fun.blocks[bi].term.clone();
+                    let after_insns: Vec<u64> = fun.blocks[bi].insns.split_off(pos + 1);
+                    fun.blocks[bi].insns.pop(); // remove call_va
+                    let cont_start = after_insns.first().copied().unwrap_or(call_next);
+                    let cont_bi = fun.blocks.len();
+                    fun.blocks.push(ir::Block { start: cont_start, insns: after_insns, term: orig_term, succs: vec![] });
+                    let callee_base = fun.blocks.len();
+                    let map_va = |orig: u64| -> u64 { (1u64 << 62) | (site_id << 32) | (orig & 0xffff_ffff) };
+                    for (&ova, node) in &callee.nodes {
+                        fun.nodes.insert(map_va(ova), node.clone());
+                    }
+                    for cb in &callee.blocks {
+                        let mut nins: Vec<u64> = cb.insns.iter().map(|&v| map_va(v)).collect();
+                        let nterm = match cb.term {
+                            ir::Term::Jmp(x) => ir::Term::Jmp(callee_base + x),
+                            ir::Term::Jcc { cc, taken, fall } => ir::Term::Jcc { cc, taken: callee_base + taken, fall: callee_base + fall },
+                            ir::Term::Jcz { wide, taken, fall } => ir::Term::Jcz { wide, taken: callee_base + taken, fall: callee_base + fall },
+                            ir::Term::Ret => {
+                                if let Some(ret_va) = nins.pop() {
+                                    fun.nodes.remove(&ret_va);
+                                }
+                                ir::Term::Jmp(cont_bi)
+                            }
+                            _ => unreachable!(),
+                        };
+                        fun.blocks.push(ir::Block { start: map_va(cb.start), insns: nins, term: nterm, succs: vec![] });
+                    }
+                    fun.blocks[bi].term = ir::Term::Jmp(callee_base);
+                    changed = true;
+                }
+                if !changed {
+                    continue;
+                }
+                for b in fun.blocks.iter_mut() {
+                    b.succs = match &b.term {
+                        ir::Term::Jmp(x) => vec![*x],
+                        ir::Term::Jcc { taken, fall, .. } | ir::Term::Jcz { taken, fall, .. } => {
+                            if taken == fall { vec![*taken] } else { vec![*taken, *fall] }
+                        }
+                        ir::Term::Switch { cases, .. } => {
+                            let mut v: Vec<usize> = cases.iter().map(|c| c.1).collect();
+                            v.sort();
+                            v.dedup();
+                            v
+                        }
+                        _ => vec![],
+                    };
+                }
+                if let Ok(c) = cfg::analyze(&fun.blocks) {
+                    if let Ok(fl) = flags::analyze(&fun, &c, &mut fx) {
+                        let entry = funs.get_mut(&ek).unwrap();
+                        entry.fun = fun;
+                        entry.cfg = Some(c);
+                        entry.fl = Some(fl);
+                    }
+                }
+            }
+        }
+    }
     let text_lo = text.ranges().first().map(|r| r.va).unwrap_or(0);
     let text_hi = text.ranges().last().map(|r| r.va + r.bytes.len() as u64).unwrap_or(0);
     if text_hi >> 32 != 0 {
@@ -937,6 +1073,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let no_ext: HashMap<u64, u32> = HashMap::new();
     let c_mode = conf.c_imports.is_some();
     let single_thread_rmw = conf.hybrid_r.is_some() && conf.tls_ctx.is_none();
+    let tls_shared = conf.tls_ctx.is_some();
     let mut c_imp_dry: HashMap<String, u32> = conf.c_imports.iter().flat_map(|m| m.keys()).map(|n| (n.clone(), 0u32)).collect();
     if c_mode {
         // decision 0259: the x87 helpers of the C runtime (any of them may be asked for in the dry run; the real module imports the ones that are used)
@@ -945,7 +1082,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     let no_xplans: HashMap<u64, xabi::XPlan> = HashMap::new();
-    let dry = Ctx { c_mode, single_thread_rmw, c_imp: &c_imp_dry, c_dispatch: 0, ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0, hyb_cas: 0, hyb_xchg: 0, hyb_xadd: 0, hyb_cmpxchg16b: 0, site_overrides: &site_ov_map, site_store32: 0, setjmp_landings: &setjmp_landings, landing_run: 0 };
+    let dry = Ctx { c_mode, single_thread_rmw, tls_shared, c_imp: &c_imp_dry, c_dispatch: 0, ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0, hyb_cas: 0, hyb_xchg: 0, hyb_xadd: 0, hyb_cmpxchg16b: 0, site_overrides: &site_ov_map, site_store32: 0, setjmp_landings: &setjmp_landings, landing_run: 0 };
     let no_skip: HashSet<u64> = HashSet::new();
     // decision 0185: a function whose dry-run wasm body exceeds the limits of the Config (bytes, locals, bytes x locals) stays on the C path
     let (lim_bytes, lim_locals, lim_cost) = (conf.max_fn_bytes, conf.max_fn_locals, conf.max_fn_cost);
@@ -1575,7 +1712,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         fast_ind_leaves.sort();
         fast_ind_leaves.truncate(4);
     }
-    let cx = Ctx { c_mode, single_thread_rmw, c_imp: &c_imp, c_dispatch, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice, hyb_cas, hyb_xchg, hyb_xadd, hyb_cmpxchg16b, site_overrides: &site_ov_map, site_store32, setjmp_landings: &setjmp_landings, landing_run };
+    let cx = Ctx { c_mode, single_thread_rmw, tls_shared, c_imp: &c_imp, c_dispatch, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice, hyb_cas, hyb_xchg, hyb_xadd, hyb_cmpxchg16b, site_overrides: &site_ov_map, site_store32, setjmp_landings: &setjmp_landings, landing_run };
     let mut rows: Vec<FnRow> = Vec::new();
     for &k in &closed {
         let f = &funs[&k];
