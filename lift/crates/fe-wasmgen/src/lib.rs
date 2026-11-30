@@ -661,8 +661,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
             wasm::TLS_ON.with(|c| c.set(1));
         }
         (Some(_), None) => return Err("--tls-ctx needs --hybrid-r".into()),
-        (None, Some(_)) => return Err("--hybrid-r needs --tls-ctx".into()),
-        (None, None) => wasm::TLS_ON.with(|c| c.set(0)),
+        (None, Some(_)) | (None, None) => wasm::TLS_ON.with(|c| c.set(0)),
     }
     rep.entries = entries.len();
     let mut fx = Fx::new();
@@ -810,6 +809,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     let empty_idx: HashMap<u64, u32> = HashMap::new();
     let no_ext: HashMap<u64, u32> = HashMap::new();
     let c_mode = conf.c_imports.is_some();
+    let single_thread_rmw = conf.hybrid_r.is_some() && conf.tls_ctx.is_none();
     let mut c_imp_dry: HashMap<String, u32> = conf.c_imports.iter().flat_map(|m| m.keys()).map(|n| (n.clone(), 0u32)).collect();
     if c_mode {
         // decision 0259: the x87 helpers of the C runtime (any of them may be asked for in the dry run; the real module imports the ones that are used)
@@ -818,7 +818,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         }
     }
     let no_xplans: HashMap<u64, xabi::XPlan> = HashMap::new();
-    let dry = Ctx { c_mode, c_imp: &c_imp_dry, c_dispatch: 0, ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0 };
+    let dry = Ctx { c_mode, single_thread_rmw, c_imp: &c_imp_dry, c_dispatch: 0, ext: &no_ext, hybrid_r: 0, sigs: &empty_sigs, fidx: &empty_idx, opts: &opts, dry: true, ui_ty, text_lo: text_lo as u32, mulhu: 0, mulhs: 0, import_sites: &import_sites, import_idx: &no_names, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64: 0, census: conf.census, hybrid_x: 0, xplans: &no_xplans, mx_addr: if conf.hybrid_mx.is_some() && c_mode { 1 } else { 0 }, mx_buf: 0, mx_hyb: 0, mx_ld: if c_mode { 1 } else { 0 }, mx_st: if c_mode { 1 } else { 0 }, x87_ld: if c_mode { 1 } else { 0 }, x87_st: if c_mode { 1 } else { 0 }, progress_addr: 0, gs_ld: if c_mode { 1 } else { 0 }, ti_helper: 0, fast_ind_leaves: &[], ti_limit: 0, ti_landing: 0, ti_hook: 0, loop_slice: 0 };
     let no_skip: HashSet<u64> = HashSet::new();
     // decision 0185: a function whose dry-run wasm body exceeds the limits of the Config (bytes, locals, bytes x locals) stays on the C path
     let (lim_bytes, lim_locals, lim_cost) = (conf.max_fn_bytes, conf.max_fn_locals, conf.max_fn_cost);
@@ -1048,10 +1048,11 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         for n in names {
             if c_mode {
                 let key = n.rsplit('!').next().unwrap_or(&n).to_string();
-                if !c_imp.contains_key(&key) {
-                    let sym = conf.c_imports.as_ref().and_then(|m| m.get(&key)).cloned().unwrap_or_else(|| format!("fle_imp_{key}"));
+                let map_key = if conf.c_imports.as_ref().is_some_and(|m| m.contains_key(&n)) { n.clone() } else { key.clone() };
+                if !c_imp.contains_key(&map_key) {
+                    let sym = conf.c_imports.as_ref().and_then(|m| m.get(&map_key)).cloned().unwrap_or_else(|| format!("fle_imp_{key}"));
                     let idx = module.import_func("c", &sym, FuncType { params: vec![], results: vec![] });
-                    c_imp.insert(key, idx);
+                    c_imp.insert(map_key, idx);
                 }
                 continue;
             }
@@ -1232,7 +1233,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         fast_ind_leaves.sort();
         fast_ind_leaves.truncate(4);
     }
-    let cx = Ctx { c_mode, c_imp: &c_imp, c_dispatch, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice };
+    let cx = Ctx { c_mode, single_thread_rmw, c_imp: &c_imp, c_dispatch, ext: &ext_idx, hybrid_r, sigs, fidx: &fidx, opts: &opts, dry: false, ui_ty, text_lo: text_lo as u32, mulhu, mulhs, import_sites: &import_sites, import_idx: &import_idx, mx_window: c_mode && conf.hybrid_mx.is_some(), mx_slow_i64, census: false, hybrid_x: conf.hybrid_x.unwrap_or(0), xplans: &xplans, mx_addr: mx_cfg.map_or(0, |m| m.0), mx_buf: mx_cfg.map_or(0, |m| m.1), mx_hyb, mx_ld, mx_st, x87_ld, x87_st, progress_addr: conf.hybrid_progress.unwrap_or(0), gs_ld, ti_helper, fast_ind_leaves: &fast_ind_leaves, ti_limit, ti_landing, ti_hook, loop_slice };
     let mut rows: Vec<FnRow> = Vec::new();
     for &k in &closed {
         let f = &funs[&k];

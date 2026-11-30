@@ -244,11 +244,12 @@ fn the_tls_form_gives_the_host_cpus_answer() {
 }
 
 #[test]
-fn hybrid_r_and_tls_ctx_need_each_other() {
+fn tls_ctx_needs_hybrid_r_and_single_thread_hybrid_r_works() {
     let pe = pe(&[(0, vec![0xc3])]);
     let base = || Config { hybrid_x: Some(0x2200), mem_import: Some(("c".into(), "memory".into())), ..Config::default() };
-    let e = compile(&pe, &[0x401000], &[], &Config { hybrid_r: Some(0x2000), ..base() }).err().expect("hybrid_r without tls_ctx must fail");
-    assert!(e.contains("--hybrid-r needs --tls-ctx"), "{e}");
     let e = compile(&pe, &[0x401000], &[], &Config { tls_ctx: Some(0x40), ..base() }).err().expect("tls_ctx without hybrid_r must fail");
     assert!(e.contains("--tls-ctx needs --hybrid-r"), "{e}");
+    let comp = compile(&pe, &[0x401000], &[], &Config { hybrid_r: Some(0x2000), ..base() }).expect("single-threaded hybrid_r without tls_ctx must compile");
+    assert!(comp.fidx.contains_key(&0x401000));
+    assert!(!comp.wasm.windows(10).any(|w| w == b"__tls_base"), "single-threaded hybrid_r must not import __tls_base");
 }

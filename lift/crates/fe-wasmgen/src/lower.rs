@@ -49,6 +49,8 @@ pub struct Ctx<'a> {
     /// Hybrid mode with the C runtime (`--c-imports`): imports and indirect calls go to the C path (`c.fle_imp_<name>`, `c.fle_hyb_dispatch`) through R[]; `c_imp` maps an
     /// import name (without the DLL) to the index of its function import (in a dry run only the keys matter).
     pub c_mode: bool,
+    /// Single-threaded non-TLS hybrid mode (`--hybrid-r` without `--tls-ctx`): memory RMW lowers directly without shared-memory atomics.
+    pub single_thread_rmw: bool,
     pub c_imp: &'a HashMap<String, u32>,
     pub c_dispatch: u32,
     /// Hybrid mode: functions that stay on the C path (VA -> index of the import `cf_<va>`) and the address of the register array R[] of the C path.
@@ -202,7 +204,7 @@ fn is_sse_x2(m: Mnemonic) -> bool {
             | M::Pcmpgtd | M::Psrlw | M::Psraw | M::Psllw | M::Psrld | M::Psrad | M::Pslld | M::Packuswb | M::Packsswb | M::Packssdw | M::Pmuludq | M::Movmskps | M::Movmskpd | M::Pmovmskb
             | M::Pextrw
             | M::Psrlq | M::Psllq | M::Paddusb | M::Paddusw | M::Psubusb | M::Psubusw | M::Paddsb | M::Paddsw | M::Psubsb | M::Psubsw | M::Pmullw | M::Pmulhw | M::Pmulhuw | M::Pmaddwd
-            | M::Pavgb | M::Pavgw | M::Pminub | M::Pmaxub | M::Pminsw | M::Pmaxsw | M::Psadbw | M::Pinsrw | M::Pshufb | M::Palignr | M::Pabsb | M::Pabsw | M::Pabsd
+            | M::Pavgb | M::Pavgw | M::Pminub | M::Pmaxub | M::Pminsw | M::Pmaxsw | M::Pminsb | M::Pmaxsb | M::Pminuw | M::Pmaxuw | M::Pminsd | M::Pmaxsd | M::Pminud | M::Pmaxud | M::Pmulld | M::Psadbw | M::Pinsrw | M::Pshufb | M::Palignr | M::Pabsb | M::Pabsw | M::Pabsd
             | M::Movsldup | M::Movshdup
     )
 }
@@ -1625,14 +1627,13 @@ impl<'a> L<'a> {
         if let Some(name) = self.cx.import_sites.get(&va).cloned() {
             self.stats.import_calls += 1;
             if self.cx.c_mode {
-                let key = name.rsplit('!').next().unwrap_or(&name).to_string();
-                if !self.cx.c_imp.contains_key(&key) {
+                let key = name.rsplit('!').next().unwrap_or(&name);
+                let Some(&fi) = self.cx.c_imp.get(&name).or_else(|| self.cx.c_imp.get(key)) else {
                     return Err(format!("import {key} is not modelled by the C runtime"));
-                }
+                };
                 if self.cx.dry {
                     return Ok(());
                 }
-                let fi = self.cx.c_imp[&key];
                 if key == "IntersectRect" {
                     self.emit_intersect_rect(fi, Some(va + i.len() as u64));
                 } else {
@@ -1814,7 +1815,9 @@ impl<'a> L<'a> {
         use Mnemonic as M;
         let m = i.mnemonic();
         let flags_def = self.fl.def_of.get(&va).copied();
-        if (i.has_lock_prefix() || (matches!(m, M::Xadd | M::Cmpxchg | M::Xchg) && (i.op_kind(0) == OpKind::Memory || i.op_kind(1) == OpKind::Memory))) {
+        if !self.cx.single_thread_rmw
+            && (i.has_lock_prefix() || (matches!(m, M::Xadd | M::Cmpxchg | M::Xchg) && (i.op_kind(0) == OpKind::Memory || i.op_kind(1) == OpKind::Memory)))
+        {
             return Err("atomic read-modify-write stays on the C path (fle_cas, fle_xchg, fle_xadd)".into());
         }
         if crate::flags::is_vex(&i) && !matches!(m, M::Vucomisd | M::Vcomisd | M::Vucomiss | M::Vcomiss) {
@@ -2017,6 +2020,12 @@ impl<'a> L<'a> {
                 self.c.select();
                 self.set_reg(Register::EDX)?;
                 Ok(())
+            }
+            M::Xgetbv => {
+                self.c.i32_const(3);
+                self.set_reg(Register::EAX)?;
+                self.c.i32_const(0);
+                self.set_reg(Register::EDX)
             }
             M::Fnstcw => {
                 let off = self.mem_addr(&i)?;
@@ -2265,6 +2274,8 @@ impl<'a> L<'a> {
             }
             M::Add | M::Sub | M::And | M::Or | M::Xor | M::Cmp | M::Test | M::Adc | M::Sbb => self.alu(&i, va, flags_def),
             M::Xchg => self.xchg(&i),
+            M::Xadd => self.xadd(&i, flags_def),
+            M::Cmpxchg => self.cmpxchg(&i, flags_def),
             M::Bt | M::Bts | M::Btr | M::Btc => self.bit_test(&i, va, flags_def),
             M::Bsf | M::Bsr => self.bit_scan(&i, va, flags_def),
             M::Mul | M::Div | M::Idiv => self.muldiv(&i, va),
@@ -2498,22 +2509,166 @@ impl<'a> L<'a> {
         self.materialize(def, mat)
     }
 
-    /// XCHG reg, reg (decision 0169; no flags). XCHG with a memory operand is locked implicitly and stays on the C path (fle_xchg, runtime/fle_rmw.h), like every LOCK-prefixed instruction: see the refusal at the head of `insn`.
+    /// XCHG (reg/reg, or mem/reg in single-threaded non-TLS mode; no flags).
     fn xchg(&mut self, i: &Instruction) -> R<()> {
-        if i.op_kind(0) != OpKind::Register || i.op_kind(1) != OpKind::Register {
+        let size = opsize0(i) as usize;
+        let ty = ty_of(size);
+        if i.op_kind(0) == OpKind::Register && i.op_kind(1) == OpKind::Register {
+            let (tx, ty_) = (self.tmp(ty), self.tmp(ty));
+            self.get_op(i, 0, size)?;
+            self.c.local_set(tx);
+            self.get_op(i, 1, size)?;
+            self.c.local_set(ty_);
+            self.c.local_get(ty_);
+            self.set_reg(i.op_register(0))?;
+            self.c.local_get(tx);
+            return self.set_reg(i.op_register(1));
+        }
+        let reg = if i.op_kind(0) == OpKind::Register && i.op_kind(1) == OpKind::Memory {
+            i.op_register(0)
+        } else if i.op_kind(0) == OpKind::Memory && i.op_kind(1) == OpKind::Register {
+            i.op_register(1)
+        } else {
             return Err("xchg form".into());
+        };
+        let addr = self.tmp(Ty::I32);
+        let old = self.tmp(ty);
+        let nv = self.tmp(ty);
+        let off = self.mem_addr(i)?;
+        self.c.local_tee(addr);
+        self.load(size, off);
+        self.c.local_set(old);
+        self.get_reg(reg)?;
+        self.c.local_set(nv);
+        self.c.local_get(addr);
+        self.c.local_get(nv);
+        self.store(size, off);
+        self.c.local_get(old);
+        self.set_reg(reg)
+    }
+
+    /// XADD r/m, r (single-threaded non-TLS mode; flags = Add(old_dst, src)).
+    fn xadd(&mut self, i: &Instruction, def: Option<u32>) -> R<()> {
+        if i.op_kind(1) != OpKind::Register {
+            return Err("xadd form".into());
         }
         let size = opsize0(i) as usize;
         let ty = ty_of(size);
-        let (tx, ty_) = (self.tmp(ty), self.tmp(ty));
-        self.get_op(i, 0, size)?;
-        self.c.local_set(tx);
-        self.get_op(i, 1, size)?;
-        self.c.local_set(ty_);
-        self.c.local_get(ty_);
-        self.set_reg(i.op_register(0))?;
-        self.c.local_get(tx);
-        self.set_reg(i.op_register(1))
+        let dst_mem = i.op_kind(0) == OpKind::Memory;
+        let (need_save, mat) = match def {
+            Some(id) => (self.fl.defs[id as usize].need_save, self.fl.defs[id as usize].mat),
+            None => (false, 0),
+        };
+        let (sa, sb) = match def {
+            Some(id) if need_save => self.def_locals(id),
+            _ => (NONE, NONE),
+        };
+        let addr = self.tmp(Ty::I32);
+        let old = self.tmp(ty);
+        let rhs = self.tmp(ty);
+        let sum = self.tmp(ty);
+        let mut off = 0;
+        if dst_mem {
+            off = self.mem_addr(i)?;
+            self.c.local_tee(addr);
+            self.load(size, off);
+        } else {
+            self.get_op(i, 0, size)?;
+        }
+        self.c.local_set(old);
+        self.get_reg(i.op_register(1))?;
+        self.c.local_set(rhs);
+        if need_save {
+            self.c.local_get(old);
+            self.c.local_set(sa);
+            self.c.local_get(rhs);
+            self.c.local_set(sb);
+        }
+        self.c.local_get(old);
+        self.c.local_get(rhs);
+        self.op_add(size);
+        self.mask_small(size);
+        self.c.local_set(sum);
+        self.c.local_get(old);
+        self.set_reg(i.op_register(1))?;
+        if dst_mem {
+            self.c.local_get(addr);
+            self.c.local_get(sum);
+            self.store(size, off);
+        } else {
+            self.c.local_get(sum);
+            self.set_reg(i.op_register(0))?;
+        }
+        self.materialize(def, mat)
+    }
+
+    /// CMPXCHG r/m, r (single-threaded non-TLS mode; flags = Sub(acc, old_dst)).
+    fn cmpxchg(&mut self, i: &Instruction, def: Option<u32>) -> R<()> {
+        if i.op_kind(1) != OpKind::Register {
+            return Err("cmpxchg form".into());
+        }
+        let size = opsize0(i) as usize;
+        let acc = match size {
+            1 => Register::AL,
+            2 => Register::AX,
+            4 => Register::EAX,
+            8 => Register::RAX,
+            _ => return Err("cmpxchg size".into()),
+        };
+        let ty = ty_of(size);
+        let dst_mem = i.op_kind(0) == OpKind::Memory;
+        let (need_save, mat) = match def {
+            Some(id) => (self.fl.defs[id as usize].need_save, self.fl.defs[id as usize].mat),
+            None => (false, 0),
+        };
+        let (sa, sb) = match def {
+            Some(id) if need_save => self.def_locals(id),
+            _ => (NONE, NONE),
+        };
+        let addr = self.tmp(Ty::I32);
+        let old = self.tmp(ty);
+        let acc_v = self.tmp(ty);
+        let src_v = self.tmp(ty);
+        let mut off = 0;
+        if dst_mem {
+            off = self.mem_addr(i)?;
+            self.c.local_tee(addr);
+            self.load(size, off);
+        } else {
+            self.get_op(i, 0, size)?;
+        }
+        self.c.local_set(old);
+        self.get_reg(acc)?;
+        self.c.local_set(acc_v);
+        self.get_reg(i.op_register(1))?;
+        self.c.local_set(src_v);
+        if need_save {
+            self.c.local_get(acc_v);
+            self.c.local_set(sa);
+            self.c.local_get(old);
+            self.c.local_set(sb);
+        }
+        self.c.local_get(acc_v);
+        self.c.local_get(old);
+        if size == 8 {
+            self.c.i64_eq();
+        } else {
+            self.c.i32_eq();
+        }
+        self.c.if_();
+        if dst_mem {
+            self.c.local_get(addr);
+            self.c.local_get(src_v);
+            self.store(size, off);
+        } else {
+            self.c.local_get(src_v);
+            self.set_reg(i.op_register(0))?;
+        }
+        self.c.else_();
+        self.c.local_get(old);
+        self.set_reg(acc)?;
+        self.c.end();
+        self.materialize(def, mat)
     }
 
     fn materialize(&mut self, def: Option<u32>, mat: u8) -> R<()> {
@@ -4812,7 +4967,7 @@ impl<'a> L<'a> {
                 self.c.local_set(d);
             }
             // decision 0227 (packed integer forms; every one is a lane-wise integer function, so the wasm SIMD instruction of the same definition gives the same bits)
-            M::Paddusb | M::Paddusw | M::Psubusb | M::Psubusw | M::Paddsb | M::Paddsw | M::Psubsb | M::Psubsw | M::Pmullw | M::Pmaddwd | M::Pavgb | M::Pavgw | M::Pminub | M::Pmaxub | M::Pminsw | M::Pmaxsw => {
+            M::Paddusb | M::Paddusw | M::Psubusb | M::Psubusw | M::Paddsb | M::Paddsw | M::Psubsb | M::Psubsw | M::Pmullw | M::Pmulld | M::Pmaddwd | M::Pavgb | M::Pavgw | M::Pminub | M::Pmaxub | M::Pminsw | M::Pmaxsw | M::Pminsb | M::Pmaxsb | M::Pminuw | M::Pmaxuw | M::Pminsd | M::Pmaxsd | M::Pminud | M::Pmaxud => {
                 self.c.local_get(d);
                 self.src_vec(i, 1, 16)?;
                 self.c.simd(match m {
@@ -4825,13 +4980,22 @@ impl<'a> L<'a> {
                     M::Psubsb => 0x72,
                     M::Psubsw => 0x92,
                     M::Pmullw => 0x95,
+                    M::Pmulld => 0xb5,
                     M::Pmaddwd => 0xba,
                     M::Pavgb => 0x7b,
                     M::Pavgw => 0x9b,
+                    M::Pminsb => 0x76,
                     M::Pminub => 0x77,
+                    M::Pmaxsb => 0x78,
                     M::Pmaxub => 0x79,
                     M::Pminsw => 0x96,
-                    _ => 0x98,
+                    M::Pminuw => 0x97,
+                    M::Pmaxsw => 0x98,
+                    M::Pmaxuw => 0x99,
+                    M::Pminsd => 0xb6,
+                    M::Pminud => 0xb7,
+                    M::Pmaxsd => 0xb8,
+                    _ => 0xb9,
                 });
                 self.c.local_set(d);
             }
@@ -5615,14 +5779,13 @@ impl<'a> L<'a> {
             Term::TailImport(name) => {
                 self.stats.import_calls += 1;
                 if self.cx.c_mode {
-                    let key = name.rsplit('!').next().unwrap_or(&name).to_string();
-                    if !self.cx.c_imp.contains_key(&key) {
+                    let key = name.rsplit('!').next().unwrap_or(&name);
+                    let Some(&fi) = self.cx.c_imp.get(&name).or_else(|| self.cx.c_imp.get(key)) else {
                         return Err(format!("import {key} is not modelled by the C runtime"));
-                    }
+                    };
                     if self.cx.dry {
                         return Ok(());
                     }
-                    let fi = self.cx.c_imp[&key];
                     if key == "IntersectRect" {
                         self.emit_intersect_rect(fi, None);
                     } else {

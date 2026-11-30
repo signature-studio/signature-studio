@@ -22,8 +22,8 @@
 
 void fle_teb_set_stack(uint64_t lo, uint64_t hi);
 /* ott-host.ts calls _emscripten_stack_alloc for the argument strings: the reference keeps the function in the link (and in the exports) */
-void *emscripten_stack_alloc(unsigned long n);
-void *(*volatile vst_keep_stack_alloc)(unsigned long) = emscripten_stack_alloc;
+void *_emscripten_stack_alloc(unsigned long n);
+void *(*volatile vst_keep_stack_alloc)(unsigned long) = _emscripten_stack_alloc;
 extern uint64_t vst_module_base, vst_module_size;
 extern uint64_t fle_tls_values[];
 void fle_imp_TlsAlloc(void);

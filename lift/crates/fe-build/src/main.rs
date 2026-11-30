@@ -860,9 +860,7 @@ fn bundle_plan_steps(sha: &str, external: bool) -> Vec<Step> {
 fn bundle() -> Result<(), String> {
     let external = external_present()?;
     if external {
-        for step in &plugin_steps() {
-            run(step)?;
-        }
+        run_parallel(&plugin_steps())?;
     }
     run(&seed_step())?;
     let sha = sha256_hex(&format!("{OUT_APP_DIR}/web/engine.wasm"))?;
