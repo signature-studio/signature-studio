@@ -22,7 +22,7 @@ typedef union {
 } b2d1_xmm;
 
 #if defined(__EMSCRIPTEN__) || defined(__wasm__)
-extern _Thread_local unsigned char fle_ctx[];
+extern _Thread_local unsigned char fle_ctx[] __attribute__((aligned(64)));
 #define R (*(uint64_t (*)[16])(fle_ctx + 0x000))
 #define X (*(b2d1_xmm (*)[16])(fle_ctx + 0x200))
 extern void fle_b2d_flush(const B2dDrawCmd *cmd);

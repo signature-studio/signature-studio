@@ -9,9 +9,9 @@
 #include <stdint.h>
 struct fle_landing;
 #ifdef __cplusplus
-extern "C" { extern thread_local unsigned char fle_ctx[]; }
+extern "C" { extern thread_local unsigned char fle_ctx[] __attribute__((aligned(64))); }
 #else
-extern _Thread_local unsigned char fle_ctx[];
+extern _Thread_local unsigned char fle_ctx[] __attribute__((aligned(64)));
 #endif
 #define FLE_CTX_R              0x000
 #define FLE_CTX_FL             0x100
