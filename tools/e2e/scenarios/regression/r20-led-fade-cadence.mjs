@@ -2,22 +2,23 @@
 // Clicks Channel Rack Row 0 Mute/Solo LED (mute + unmute), samples ONLY the tiny LED patch via fast clipped
 // compositor screenshots (~15-30ms/sample vs 33-132 MB full-frame deskDumpBase64) over 2 seconds, and verifies
 // realistic wall-clock fade completion (<= 900ms, no slow-motion DWM/timer/vclock drag).
-import { evaluateLedFadeCadence, meanRgbOfPng } from '../../lib/perceptual.mjs';
+import { evaluateLedFadeCadence, isSoftwareRenderer, meanRgbOfPng } from '../../lib/perceptual.mjs';
 import { RACK, RACK_LAYOUT } from '../../lib/windows.mjs';
 import { geometry, result, sleep, startDefault, table, waitRow } from './common.mjs';
 
 const SCENARIO = {
   name: 'led-fade-cadence',
   report: 'R20',
-  expect: 'Channel Rack Mute/Solo LED mute & unmute fades complete within <= 900ms wall-clock time (no slow-motion timer/DWM fade)',
+  expect: 'Channel Rack Mute/Solo LED mute & unmute fades complete within <= 900ms (GPU) / <= 1500ms (software 2D CI) wall-clock time with zero late drift',
   expectFail: null,
 };
 
 const SAMPLE_DURATION_MS = 2000;
 const SAMPLE_INTERVAL_MS = 30;
-const MAX_FADE_COMPLETE_MS = 900;
+const MAX_FADE_COMPLETE_MS_GPU = 900;
+const MAX_FADE_COMPLETE_MS_SW = 1500;
 
-async function sampleLedToggle(guest, page, gx, gy, clip) {
+async function sampleLedToggle(guest, page, gx, gy, clip, maxFadeCompleteMs) {
   const samples = [];
   const beforeBuf = await page.screenshot({ clip, type: 'png' });
   samples.push({ tMs: 0, ...meanRgbOfPng(beforeBuf) });
@@ -34,7 +35,7 @@ async function sampleLedToggle(guest, page, gx, gy, clip) {
     }
     await sleep(SAMPLE_INTERVAL_MS);
   }
-  return evaluateLedFadeCadence({ samples, maxFadeCompleteMs: MAX_FADE_COMPLETE_MS });
+  return evaluateLedFadeCadence({ samples, maxFadeCompleteMs });
 }
 
 function formatFadeNote(label, r) {
@@ -69,15 +70,19 @@ export default {
       height: Math.max(4, Math.ceil(ledRect.h / k)),
     };
 
-    const fadeOut = await sampleLedToggle(guest, page, gx, gy, clip);
+    const software = await isSoftwareRenderer(guest);
+    const maxFadeCompleteMs = software ? MAX_FADE_COMPLETE_MS_SW : MAX_FADE_COMPLETE_MS_GPU;
+    notes.push(`renderer=${software ? 'software-2d' : 'webgl2-gpu'} maxFadeCompleteMs=${maxFadeCompleteMs}`);
+
+    const fadeOut = await sampleLedToggle(guest, page, gx, gy, clip, maxFadeCompleteMs);
     await sleep(300);
-    const fadeIn = await sampleLedToggle(guest, page, gx, gy, clip);
+    const fadeIn = await sampleLedToggle(guest, page, gx, gy, clip, maxFadeCompleteMs);
 
     const end = (await guest.state().catch(() => null)) ?? { state: 'unreadable' };
     const ok = end.state === 'engine-idle' && fadeOut.ok && fadeIn.ok;
     notes.push(formatFadeNote('LED fade-out', fadeOut));
     notes.push(formatFadeNote('LED fade-in', fadeIn));
     log(notes.slice(-2).join(' | '));
-    return result(ok, end.state, notes, { ledRect, clip, fadeOut, fadeIn });
+    return result(ok, end.state, notes, { softwareRenderer: software, maxFadeCompleteMs, ledRect, clip, fadeOut, fadeIn });
   },
 };

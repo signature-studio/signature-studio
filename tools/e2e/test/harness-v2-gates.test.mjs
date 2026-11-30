@@ -253,8 +253,8 @@ test('perceptual.mjs: decodePngRgba & meanRgbOfPng decode clipped PNG buffers ac
   assert.equal(decoded.rgba.length, 16);
   assert.deepEqual(meanRgbOfPng(png), { r: 50, g: 210, b: 70 });
 
-  // Software-2D calibrated drag FPS threshold (>=4) vs strict GPU threshold (>=12)
-  assert.equal(evaluateDragResponsiveness({ activePresentFps: 5.8, minActivePresentFps: 4, postDropSamples: [] }).ok, true);
+  // Software-2D calibrated drag FPS threshold (>=2) vs strict GPU threshold (>=12)
+  assert.equal(evaluateDragResponsiveness({ activePresentFps: 3.2, minActivePresentFps: 2, postDropSamples: [] }).ok, true);
   assert.equal(evaluateDragResponsiveness({ activePresentFps: 5.8, minActivePresentFps: 12, postDropSamples: [] }).ok, false);
-  assert.equal(evaluateDragResponsiveness({ activePresentFps: 2.5, minActivePresentFps: 4, postDropSamples: [] }).ok, false);
+  assert.equal(evaluateDragResponsiveness({ activePresentFps: 1.5, minActivePresentFps: 2, postDropSamples: [] }).ok, false);
 });

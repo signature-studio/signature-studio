@@ -859,16 +859,18 @@ static void arm_ui_cooldown(double now_ms)
 static int vclock_wall_init;
 static int boot_idle_seen;
 static double vclock_wall0, vclock_last_ms, last_sched_ms = -1e9;
-static double deep_poll_ms = -1e9, deep_slice_start_ms = -1.0;
+static double deep_poll_ms = -1e9;
 static uint64_t vclock_ticks0;
 
 static void vclock_wall_after_idle(double now_ms, int keep_anchor)
 {
     uint64_t now;
+    double max_gap;
 
     if (now_ms < 0.0) return;
     now = now_ticks();
-    if (!keep_anchor || !vclock_wall_init || now_ms < vclock_last_ms || now_ms - vclock_last_ms > 1000.0) {
+    max_gap = boot_idle_seen ? 1000.0 : 200.0;
+    if (!keep_anchor || !vclock_wall_init || now_ms < vclock_last_ms || now_ms - vclock_last_ms > max_gap) {
         vclock_wall_init = 1;
         vclock_wall0 = now_ms;
         vclock_last_ms = now_ms;
@@ -889,11 +891,14 @@ static void vclock_wall_after_idle(double now_ms, int keep_anchor)
 
 static void vclock_wall_sync(double now_ms)
 {
-    double dt;
+    double dt, max_gap;
     uint64_t now, target;
 
-    /* Sync virtual clock 1:1 with real wall time whenever an external host clock is present (including boot/splash before audio starts). Native builds have now_ms < 0 and remain purely deterministic. */
     if (now_ms < 0.0) return;
+    if (!fle_audio_paced || !fle_audio_paced()) {
+        vclock_wall_init = 0;
+        return;
+    }
     now = now_ticks();
     if (!vclock_wall_init) {
         vclock_wall_init = 1;
@@ -902,7 +907,8 @@ static void vclock_wall_sync(double now_ms)
         vclock_ticks0 = now;
         return;
     }
-    if (now_ms < vclock_last_ms || now_ms - vclock_last_ms > 1000.0) {
+    max_gap = boot_idle_seen ? 1000.0 : 200.0;
+    if (now_ms < vclock_last_ms || now_ms - vclock_last_ms > max_gap) {
         vclock_wall0 = now_ms;
         vclock_last_ms = now_ms;
         vclock_ticks0 = now;
@@ -1185,13 +1191,14 @@ int fle_thread_switch(void)
 static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
 {
     double now_ms;
+    int paced;
 
     if (fle_audio_poll_in_callback) fle_audio_poll_in_callback();
+    paced = fle_audio_paced && fle_audio_paced();
     now_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
-    if (now_ms >= 0.0) {
+    if (now_ms >= 0.0 && (boot_idle_seen || paced)) {
         double poll_interval = boot_idle_seen ? 4.0 : 16.0;
 
-        if (deep_slice_start_ms < 0.0 || now_ms < deep_slice_start_ms) deep_slice_start_ms = now_ms;
         if (now_ms - deep_poll_ms >= poll_interval) {
             double before_poll = now_ms;
 
@@ -1200,27 +1207,17 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
             poll_input_ring_deep();
             poll_waiters();
             now_ms = fle_audio_now_ms ? fle_audio_now_ms() : before_poll;
-            if (now_ms > before_poll) {
-                /* Exclude host poll/compose duration from both the poll cadence and Thread 0's guest slice budget. */
-                deep_poll_ms = now_ms;
-                deep_slice_start_ms += (now_ms - before_poll);
-            }
+            if (now_ms > before_poll) deep_poll_ms = now_ms;
         }
         /* At depth == 2 (DispatchMessageW WndProc / LoadLibraryW DllMain, never nested depth >= 3 SetWindowPos->SendMessageW),
-         * allow browser-mode preemption for higher-priority audio threads or boot splash after >= 24 ms continuous guest run. */
+         * allow browser-mode preemption strictly for higher-priority audio threads (never preempt Thread 0 for background threads during cold boot). */
         if (depth == 2u) {
             int o = pick_other();
 
-            if (o >= 0) {
-                int hi_prio = prio_of((unsigned)o) > prio_of(cur);
-                int boot_splash = !boot_idle_seen && cur == 0 && (now_ms - deep_slice_start_ms) >= 24.0;
-
-                if (hi_prio || boot_splash) {
-                    deep_slice_start_ms = -1.0;
-                    t->state = T_READY;
-                    if (schedule_ex(hi_prio ? 1 : 0) && count_deferred) pst.switches++;
-                    return 1;
-                }
+            if (o >= 0 && prio_of((unsigned)o) > prio_of(cur)) {
+                t->state = T_READY;
+                if (schedule_ex(1) && count_deferred) pst.switches++;
+                return 1;
             }
         }
     }
@@ -1231,7 +1228,7 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
 /* Decision 0147 (PROVISIONAL). Called by fle_dispatch (fle_dispatch.h) when fle_progress_count reaches fle_progress_limit, i.e. once per slice_dispatches indirect calls of the guest after the first CreateThread.
  * The caller is guest code (never a runtime function: fle_dispatch is reached only from lifted code and from fle_call_guest), so no runtime table is half-updated by the running thread; every register of the
  * guest is in R/X/FL ... and is saved by the switch. Inside a callback of the runtime (a window procedure under DispatchMessageW, an EnumWindows callback ...) the slice is skipped on native; in browser mode,
- * depth == 2 permits safe audio/boot-splash preemption and periodic host polling without re-entering depth >= 3 layout callbacks. */
+ * depth == 2 permits safe higher-priority audio preemption and periodic host polling without re-entering depth >= 3 layout callbacks. */
 void fle_progress_slice(void)
 {
     thr *t;
@@ -1246,9 +1243,8 @@ void fle_progress_slice(void)
         (void)try_deep_callback_step(t, depth, 1);
         return;
     }
-    deep_slice_start_ms = -1.0;
     pst.slices++;
-    if (!(fle_audio_now_ms && fle_audio_now_ms() >= 0.0)) {
+    if (!(fle_audio_now_ms && fle_audio_paced && fle_audio_paced())) {
         pst.ticks += slice_ticks;
         fle_sys_clock_advance_to(now_ticks() + slice_ticks);
     }
@@ -1258,7 +1254,7 @@ void fle_progress_slice(void)
 
 /* #1352: the scheduler point of a back edge of the lifted code (fle_loop_tick, fle_dispatch.h). The same rule as fle_progress_slice, but no virtual time moves: a loop that makes no indirect call
  * advances nothing (the clock moves with the progress of the indirect calls), so only the threads whose time has come are woken. Inside a callback no switch happens on native; in browser mode,
- * audio refill, periodic host polling, and safe depth == 2 audio/boot-splash preemption run here. */
+ * audio refill, periodic host polling, and safe depth == 2 higher-priority audio preemption run here. */
 void fle_loop_slice(void)
 {
     thr *t;
@@ -1273,8 +1269,7 @@ void fle_loop_slice(void)
         (void)try_deep_callback_step(t, depth, 0);
         return;
     }
-    deep_slice_start_ms = -1.0;
-    if (fle_audio_now_ms) {
+    if (fle_audio_now_ms && fle_audio_paced && fle_audio_paced()) {
         double now_ms = fle_audio_now_ms();
         double min_dt = (ui_turn_active || (cur != 0 && prio_of(cur) > 0)) ? 0.35 : 0.8;
         if (now_ms >= 0.0 && now_ms - last_sched_ms < min_dt) return;

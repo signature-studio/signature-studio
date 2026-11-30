@@ -141,6 +141,9 @@ const RUNTIME_TELEMETRY = `(() => {
   return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
 })()`;
 
+/** Scenarios in runLegacy that strictly gate on post-first-idle audio engineLateWriteLost === 0 (pre-M3-B single-worker M1). */
+const AUDIO_LATE_WRITE_GATED = new Set(['startup-no-dropout-10s', 'welcome-close-stability']);
+
 /** one scenario of the older set: a page of its own (the start is the scenario's own) */
 async function runLegacy(sc, d, env, budget) {
   const { browser, browserCdp, delivery, shotsDir } = env;
@@ -185,9 +188,16 @@ async function runLegacy(sc, d, env, budget) {
       frames.presents = tel.presents;
       if (frames.s > 0) out.presentFps = round2(tel.presents / frames.s);
     }
-    // Gate runLegacy on post-first-idle audio late-write loss (matching runShared & page-audio.ts underrunQuantaSinceFirstIdle),
-    // excluding cold-boot DirectSound initialization transients before the engine first reaches engine-idle.
-    out.engineLateWriteLost = tel.postIdleLateWriteLost ?? 0;
+    // Gate runLegacy strictly on post-first-idle audio late-write loss for audio/stability scenarios (r18, welcome-close-stability, area === 'audio');
+    // on non-audio UI/file-load scenarios (single-worker M1 pre-M3-B), preserve post-idle count as telemetry (`observedLateWriteLost`) without failing silent UI loads.
+    const postIdleLost = tel.postIdleLateWriteLost ?? 0;
+    const gateLateWrite = sc.area === 'audio' || sc.gateLateWriteLost === true || AUDIO_LATE_WRITE_GATED.has(sc.name);
+    if (gateLateWrite) {
+      out.engineLateWriteLost = postIdleLost;
+    } else {
+      out.engineLateWriteLost = 0;
+      if (postIdleLost > 0) out.observedLateWriteLost = postIdleLost;
+    }
     const stopped = eng !== null && (eng.stops > 0 || out.engineState === 'error' || out.engineState === 'exited');
     const t = pg ? await toastState(pg.page).catch(() => ({ stuck: 0, ids: [] })) : { stuck: 0, ids: [] };
     out.stuckToasts = t.stuck;

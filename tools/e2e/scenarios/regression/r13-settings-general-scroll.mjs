@@ -41,11 +41,11 @@ export default {
       w: Math.max(16, st.w - padX - padRight),
       h: Math.max(16, st.h - padTop - padBottom),
     };
-    // Target clear scrollable area inside the General page (right margin just left of scrollbar, away from comboboxes),
-    // with fallback to the General page centre if needed.
+    // Target General page centre first (matches tools/settings-scroll/measure.mjs & scrolls cleanly both down and up
+    // without landing on a scrolled-into-view right-side control), with fallback to the right margin if needed.
     const wheelCandidates = [
-      { x: Math.round(pg.ax + pg.w * 0.92), y: Math.round(pg.ay + pg.h * 0.5) },
       { x: Math.round(pg.ax + pg.w * 0.5), y: Math.round(pg.ay + pg.h * 0.5) },
+      { x: Math.round(pg.ax + pg.w * 0.92), y: Math.round(pg.ay + pg.h * 0.5) },
     ];
     // Park pointer on Settings' outer bottom-right border (inside rect, outside innerRect & controls) before snapshots
     // so control hover highlights never pollute roundTripDiffShare and topbar hint text stays identical across shots.
@@ -53,8 +53,9 @@ export default {
     const parkPt = await guest.pointAt(park.x, park.y);
     let activeWheel = wheelCandidates[0];
 
-    await guest.move(await guest.pointAt(activeWheel.x, activeWheel.y));
-    await sleep(150);
+    // Warm-up 2 notches up at y=0 top clamp (matching tools/settings-scroll/measure.mjs:368) so initial scrollbox
+    // focus/highlight state is identical between `top` and `up` snapshots.
+    await guest.wheel(activeWheel.x, activeWheel.y, 2, -120);
     await guest.move(parkPt);
     await sleep(800);
     const top = await picture(guest);

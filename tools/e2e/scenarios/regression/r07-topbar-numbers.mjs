@@ -52,8 +52,8 @@ export default {
     const workingSet = k32.length ? Number(/WorkingSetSize (\d+)/.exec(k32.at(-1))?.[1] ?? 0) : 0;
     const r0 = await readRaf(page);
     const s0 = await guest.ev(SAMPLE);
-    // Gentle continuous pointer hover across the topbar (no clicks) so FL Studio renders real hover/hint updates
-    // instead of legitimately sleeping at ~1 present/s while completely idle.
+    // Gentle continuous pointer hover across the topbar (no clicks, paced at 120 ms so 4-vCPU software-2D
+    // still flushes engine idle telemetry while rendering real hover/hint updates instead of sleeping at 1 Hz).
     const tWin0 = performance.now();
     let step = 0;
     while (performance.now() - tWin0 < WINDOW_MS) {
@@ -61,8 +61,10 @@ export default {
       const pt = await guest.pointAt(Math.round(g.gw * frac), Math.round(g.gh * 0.025));
       await guest.move(pt);
       step++;
-      await sleep(50);
+      await sleep(120);
     }
+    // Brief settle so the engine Worker posts its trailing idle/busyMs/dwm telemetry sample before s1.
+    await sleep(300);
     const r1 = await readRaf(page);
     const s1 = await guest.ev(SAMPLE);
     const secs = (r1.t - r0.t) / 1000;
