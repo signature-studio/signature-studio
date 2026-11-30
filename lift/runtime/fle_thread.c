@@ -162,7 +162,8 @@ typedef struct {
 } thr;
 
 static thr T[FLE_THREAD_MAX];
-static unsigned nthr, cur;
+static unsigned nthr;
+#define cur fle_cur_tid
 static uint64_t next_hser = 2, done_clock;   /* decision 0196: serial 1 is the first thread's, which is never issued: the serial of table index i was i + 1 */
 static uint64_t wait_seq;
 static unsigned wait_cnt_total, wait_cnt_cs, wait_cnt_obj;

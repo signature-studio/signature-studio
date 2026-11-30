@@ -108,7 +108,7 @@ const [wasmF, casesF, outF, t3, t4] = process.argv.slice(2);
 const mem = new WebAssembly.Memory({ initial: 16, maximum: 32768, shared: true });
 const dv = new DataView(mem.buffer);
 const m = new WebAssembly.Module(fs.readFileSync(wasmF));
-const R = 0x2000, FL = 0x2100, X = 0x2200, PC = 0x3300, LIM = 0x3308, LAND = 0x3310, HOOK = 0x3318;
+const R = 0x2000, FL = 0x2100, X = 0x2200, PC = 0x2348, LIM = 0x2350, LAND = 0x2358, HOOK = 0x3318;
 let dispatches = 0, slices = 0, unknown = 0, inst;
 const imports = { c: { memory: mem, __tls_base: new WebAssembly.Global({ value: 'i32', mutable: true }, 0) } };
 for (const i of WebAssembly.Module.imports(m)) {

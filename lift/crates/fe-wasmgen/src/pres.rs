@@ -362,6 +362,22 @@ fn step(st: &mut St, i: &Instruction, va: u64, fx: &mut Fx, pres_of: &dyn Fn(u64
 
 /// Analysis of one function. `pres_of(g)`: the preserved set of a callee (None = unknown).
 pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<u16>, in_of: &dyn Fn(u64) -> u16, rsp_of: &dyn Fn(u64) -> Option<i64>, ev: Option<&mut Events>) -> PresResult {
+    let empty = HashSet::new();
+    analyze_with_setjmp(f, cfg, fx, pres_of, in_of, rsp_of, &empty, ev)
+}
+
+/// Like `analyze`, treating `Term::Tail(g)` where `g` is in `setjmp_landings` as a balanced continuation
+/// (`c.fle_landing_run(g)` runs the rest of the frame — compiled or in `fe-interp` — and pops back to entry RSP).
+pub fn analyze_with_setjmp(
+    f: &Fun,
+    cfg: &Cfg,
+    fx: &mut Fx,
+    pres_of: &dyn Fn(u64) -> Option<u16>,
+    in_of: &dyn Fn(u64) -> u16,
+    rsp_of: &dyn Fn(u64) -> Option<i64>,
+    setjmp_landings: &HashSet<u64>,
+    ev: Option<&mut Events>,
+) -> PresResult {
     let n = f.blocks.len();
     let mut ins: Vec<Option<St>> = vec![None; n];
     ins[0] = Some(St::entry());
@@ -418,10 +434,15 @@ pub fn analyze(f: &Fun, cfg: &Cfg, fx: &mut Fx, pres_of: &dyn Fn(u64) -> Option<
             }
             step(&mut st, f.insn(va), va, fx, pres_of, in_of, rsp_of, ev);
         }
-        if matches!(&b.term, Term::TailImport(_) | Term::TailIndirect | Term::Tail(_)) && st.rsp != Some(0) {
+        if (matches!(&b.term, Term::TailImport(_) | Term::TailIndirect)
+            || matches!(&b.term, Term::Tail(g) if !setjmp_landings.contains(g)))
+            && st.rsp != Some(0)
+        {
             unbalanced = true;
         }
         match &b.term {
+            // a setjmp continuation runs the rest of this frame via c.fle_landing_run(g) and restores entry RSP
+            Term::Tail(g) if setjmp_landings.contains(g) => exits.push(Some(0)),
             // a tail jump into another function: that function's own delta is added to the offset it is entered with
             Term::Tail(g) => exits.push(st.rsp.map(|o| o + rsp_of(*g).unwrap_or(0))),
             // an import's stub or an indirect target is balanced

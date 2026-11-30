@@ -15,15 +15,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fe-lift"
-version = "0.1.0"
-dependencies = [
- "fe-decode",
- "fe-pe",
- "iced-x86",
-]
-
-[[package]]
 name = "fe-pe"
 version = "0.1.0"
 
@@ -32,7 +23,6 @@ name = "fe-wasmgen"
 version = "0.1.0"
 dependencies = [
  "fe-decode",
- "fe-lift",
  "fe-pe",
  "iced-x86",
 ]

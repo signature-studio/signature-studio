@@ -165,3 +165,64 @@ it('dispatches across multiple xmod_call plugins with zero JS frames (JSPI-safe)
   expect(await callXmod(0x9999, 1)).toBe(0);
   expect(events).toEqual(['suspend:1', 'resume:1', 'suspend:0', 'resume:0']);
 });
+
+it('dispatches PE-mapped plugins in O(1) via 64 KiB page table without touching unrelated plugins', () => {
+  // Probe fixture: calls c.probe(va) on every entry so we can verify O(1) routing never scans earlier plugins.
+  function countingPlugin(targetVa: number): Uint8Array<ArrayBuffer> {
+    const s32 = (v: number): number[] => { const out: number[] = []; for (;;) { const b = v & 127; v >>= 7; if ((v === 0 && !(b & 64)) || (v === -1 && (b & 64))) { out.push(b); return out; } out.push(b | 128); } };
+    const body = [
+      0,
+      0x20, 0x00, 0x10, 0x00,     // call c.probe(va)
+      0x20, 0x00, 0x41, ...s32(targetVa), 0x46,
+      0x04, 0x40, 0x41, 0x01, 0x0f, 0x0b,
+      0x41, 0x00, 0x0b,
+    ];
+    return new Uint8Array([
+      0, 97, 115, 109, 1, 0, 0, 0,
+      ...section(1, [2, 0x60, 1, 0x7f, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+      ...section(2, [1, ...str('c'), ...str('probe'), 0, 0]),
+      ...section(3, [1, 1]),
+      ...section(7, [1, ...str('xmod_call'), 0, 1]),
+      ...section(10, [1, ...u32(body.length), ...body]),
+    ]);
+  }
+  const memory = new WebAssembly.Memory({ initial: 6 }); // 6 * 64 KiB = 0x60000
+  const u8 = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  const writePe = (base: number, sizeOfImage: number): void => {
+    u8[base] = 0x4d; u8[base + 1] = 0x5a; // 'MZ'
+    dv.setUint32(base + 0x3c, 0x80, true);
+    dv.setUint32(base + 0x80, 0x00004550, true); // 'PE\0\0'
+    dv.setUint32(base + 0x80 + 24 + 56, sizeOfImage, true);
+  };
+  writePe(0x20000, 0x18000); // pages 2..3
+  writePe(0x40000, 0x10000); // page 4
+  u8.set(new TextEncoder().encode('/data/a.20000.dll\0'), 16);
+  u8.set(new TextEncoder().encode('/data/b.40000.dll\0'), 64);
+
+  const pA = countingPlugin(0x21234);
+  const pB = countingPlugin(0x45678);
+  const sA = makeLazyFileShared('a.20000.wasm', 'a.20000.wasm', pA.length);
+  const sB = makeLazyFileShared('b.40000.wasm', 'b.40000.wasm', pB.length);
+  new LazyFileFeed(sA).deliver(pA);
+  new LazyFileFeed(sB).deliver(pB);
+
+  const probed: number[] = [];
+  const loader = new XmodLoader('/data', [new LazyFileSource(sA), new LazyFileSource(sB)], () => ({ probe: (va: number) => { probed.push(va); } }), () => memory);
+  const dispatch = loader.bindDispatch();
+  expect(loader.loadAt(16)).toBe(1);
+  expect(loader.loadAt(64)).toBe(1);
+
+  expect(dispatch(0x45678, 1)).toBe(1);
+  expect(probed).toEqual([0x45678]); // ONLY plugin B called — never scanned plugin A!
+  probed.length = 0;
+
+  expect(dispatch(0x21234, 0)).toBe(1);
+  expect(probed).toEqual([0x21234]); // ONLY plugin A called
+  probed.length = 0;
+
+  expect(dispatch(0x10000, 1)).toBe(0); // unmapped page -> 0 calls
+  expect(dispatch(0x50000, 1)).toBe(0); // unmapped page -> 0 calls
+  expect(dispatch(0x80001000 | 0, 1)).toBe(0); // >= 2 GiB -> 0 calls
+  expect(probed).toEqual([]);
+});

@@ -1039,7 +1039,7 @@ int fruity_run(uint64_t entry_sp) {
         return 2;
     }
     fn = find_fn(call_va);
-    if (!fn) {
+    if (!fn && !fle_dispatch_has(call_va)) {
         printf("fruity: CreateFruityInstance %#llx is not a row of fle_dispatch_table (not a lifted function entry)\n", ULL(call_va));
         return 2;
     }

@@ -1,2 +1,0 @@
-EXPORTS
-    Fwd = kernel32.GetCurrentProcessId

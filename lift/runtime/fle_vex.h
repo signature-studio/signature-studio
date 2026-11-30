@@ -104,10 +104,7 @@ static inline void fle_vzeroupper(void) {
 
 uint8_t fle_teb[FLE_TEB_SIZE] __attribute__((weak, aligned(16))) = { 0 };
 extern uint64_t fle_tls_values[];
-/* Decision 0122 (cooperative threads, fle_thread.c): the TEB and the TlsAlloc slot table of the RUNNING guest thread when it is not the first one. NULL (the default, and the only value
- * in a program that creates no thread) means fle_teb and fle_tls_values, as before. fle_thread.c sets them at every switch. */
-uint8_t *fle_teb_cur __attribute__((weak)) = 0;
-uint64_t *fle_tls_cur __attribute__((weak)) = 0;
+/* fle_teb_cur (+0x360) and fle_tls_cur (+0x364) live in fle_ctx (fle_lowregs.h on wasm32, fle_runtime.h natively). */
 
 /* Registers the guest stack [lo, hi): StackBase := hi, StackLimit := lo rounded UP to a page boundary. The rounding keeps
  * StackLimit inside the allocation and a multiple of 4096, which the __chkstk probe loop needs to end (it stops only when its

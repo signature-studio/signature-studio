@@ -11,13 +11,47 @@ type DispatchFn = (va: number, countProgress: number) => number;
 const lebSize = (v: number): number => { let k = 1; for (let x = v >>> 7; x !== 0; x >>>= 7) k++; return k; };
 const slebSize = (v: number): number => { let k = 0; for (;;) { const b = v & 127; v >>= 7; k++; if (v === 0 && !(b & 64)) return k; } };
 
-/** Tiny pure-Wasm relay (`(va: i32, count_progress: i32) -> i32`) that loops over loaded separate-plugin `xmod_call` entries in `env.table[0..env.count]` with zero JS frames (JSPI-safe). */
+/** Pure-Wasm O(1) page-indexed relay (`(va: i32, count_progress: i32) -> i32`) with zero JS frames (JSPI-safe).
+ * Maps 64 KiB VA pages (`env.mem`, 32,768 u16 entries covering `0..2 GiB`) directly to `slot + 1` in `env.table`,
+ * falling back to linear scan ONLY when `env.fallback > 0` (non-PE synthetic modules in tests). */
 function dispatcherModule(initialSlots: number): WebAssembly.Module {
   const u32 = (v: number): number[] => { const out: number[] = []; do { const b = v & 127; v >>>= 7; out.push(b | (v ? 128 : 0)); } while (v); return out; };
   const str = (s: string): number[] => [...u32(s.length), ...Array.from(s, (c) => c.charCodeAt(0))];
   const sec = (id: number, body: number[]): number[] => [id, ...u32(body.length), ...body];
   const body = [
-    1, 2, 0x7f,               // 2 i32 locals: local 2 = i, local 3 = n
+    1, 2, 0x7f,               // 2 i32 locals: local 2 = idx/i, local 3 = n
+    0x20, 0x00,               // local.get 0 (va)
+    0x41, 0x00,               // i32.const 0
+    0x4e,                     // i32.ge_s ((va >>> 0) < 0x80000000)
+    0x04, 0x40,               // if
+    0x20, 0x00,               //   local.get 0 (va)
+    0x41, 0x10,               //   i32.const 16
+    0x76,                     //   i32.shr_u (page = va >>> 16)
+    0x41, 0x01,               //   i32.const 1
+    0x74,                     //   i32.shl (byte offset = page << 1)
+    0x2f, 0x01, 0x00,         //   i32.load16_u align=1 offset=0
+    0x22, 0x02,               //   local.tee 2 (slot + 1, or 0)
+    0x04, 0x40,               //   if
+    0x20, 0x00,               //     local.get 0 (va)
+    0x20, 0x01,               //     local.get 1 (count_progress)
+    0x20, 0x02,               //     local.get 2 (slot + 1)
+    0x41, 0x01,               //     i32.const 1
+    0x6b,                     //     i32.sub (slot)
+    0x11, 0x00, 0x00,         //     call_indirect type=0 table=0
+    0x04, 0x40,               //     if
+    0x41, 0x01,               //       i32.const 1
+    0x0f,                     //       return
+    0x0b,                     //     end
+    0x0b,                     //   end
+    0x0b,                     // end
+    0x23, 0x01,               // global.get 1 (fallback)
+    0x45,                     // i32.eqz
+    0x04, 0x40,               // if
+    0x41, 0x00,               //   i32.const 0
+    0x0f,                     //   return
+    0x0b,                     // end
+    0x41, 0x00,               // i32.const 0
+    0x21, 0x02,               // local.set 2 (i = 0)
     0x23, 0x00,               // global.get 0 (count)
     0x21, 0x03,               // local.set 3 (n)
     0x02, 0x40,               // block $done
@@ -47,7 +81,13 @@ function dispatcherModule(initialSlots: number): WebAssembly.Module {
   return new WebAssembly.Module(new Uint8Array([
     0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
     ...sec(1, [1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
-    ...sec(2, [2, ...str('env'), ...str('table'), 0x01, 0x70, 0x00, ...u32(initialSlots), ...str('env'), ...str('count'), 0x03, 0x7f, 0x01]),
+    ...sec(2, [
+      4,
+      ...str('env'), ...str('table'), 0x01, 0x70, 0x00, ...u32(initialSlots),
+      ...str('env'), ...str('mem'), 0x02, 0x01, 0x01, 0x01,
+      ...str('env'), ...str('count'), 0x03, 0x7f, 0x01,
+      ...str('env'), ...str('fallback'), 0x03, 0x7f, 0x01,
+    ]),
     ...sec(3, [1, 0]),
     ...sec(7, [1, ...str('dispatch'), 0x00, 0x00]),
     ...sec(10, [1, ...u32(body.length), ...body]),
@@ -98,7 +138,9 @@ export class XmodLoader {
   private readonly slots = new Map<string, number>();
   private table: WebAssembly.Table | null = null;
   private dispatchTable: WebAssembly.Table | null = null;
+  private dispatchPages: WebAssembly.Memory | null = null;
   private dispatchCount: WebAssembly.Global | null = null;
+  private dispatchFallback: WebAssembly.Global | null = null;
   private readonly loaded = new Set<string>();
   private readonly root: string;
   private readonly lazy: LazyFileSource[];
@@ -117,9 +159,39 @@ export class XmodLoader {
     if (this.dispatchTable) throw new Error('xmod: engine dispatch is already bound');
     const initial = 512;
     this.dispatchTable = new WebAssembly.Table({ element: 'anyfunc', initial });
+    this.dispatchPages = new WebAssembly.Memory({ initial: 1, maximum: 1 });
     this.dispatchCount = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
-    const inst = new WebAssembly.Instance(dispatcherModule(initial), { env: { table: this.dispatchTable, count: this.dispatchCount } });
+    this.dispatchFallback = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
+    const inst = new WebAssembly.Instance(dispatcherModule(initial), {
+      env: { table: this.dispatchTable, mem: this.dispatchPages, count: this.dispatchCount, fallback: this.dispatchFallback },
+    });
     return inst.exports.dispatch as DispatchFn;
+  }
+
+  private indexPluginPages(wasmPath: string, slot: number, bytes: Uint8Array): boolean {
+    if (!this.dispatchPages || slot >= 0xfffe) return false;
+    const m = /\.([0-9a-f]+)\.wasm$/i.exec(wasmPath);
+    if (!m) return false;
+    const base = parseInt(m[1]!, 16) >>> 0;
+    if ((base & 0xffff) !== 0 || base + 0x100 > bytes.length) return false;
+    if (bytes[base] !== 0x4d || bytes[base + 1] !== 0x5a) return false;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const lfanew = dv.getUint32(base + 0x3c, true);
+    const pe = base + lfanew;
+    if (lfanew > 0x1000 || pe + 24 + 60 > bytes.length) return false;
+    if (dv.getUint32(pe, true) !== 0x00004550) return false;
+    const sizeOfImage = dv.getUint32(pe + 24 + 56, true);
+    const end = base + sizeOfImage;
+    if (sizeOfImage === 0 || end > 0x80000000) return false;
+    const loPage = base >>> 16;
+    const hiPage = (end - 1) >>> 16;
+    const pageMap = new Uint16Array(this.dispatchPages.buffer);
+    for (let p = loPage; p <= hiPage; p++) {
+      if (pageMap[p] !== 0) return false;
+    }
+    const entry = slot + 1;
+    for (let p = loPage; p <= hiPage; p++) pageMap[p] = entry;
+    return true;
   }
 
   /** Bind the engine's imports before it exists, without a JS forwarding frame. Unloaded slots trap. */
@@ -158,11 +230,14 @@ export class XmodLoader {
     }
     const inst = new WebAssembly.Instance(mod, { c } as WebAssembly.Imports);
     const xmodCall = inst.exports.xmod_call;
-    if (typeof xmodCall === 'function' && this.dispatchTable && this.dispatchCount) {
+    if (typeof xmodCall === 'function' && this.dispatchTable && this.dispatchCount && this.dispatchFallback) {
       const idx = this.dispatchCount.value as number;
       if (idx >= this.dispatchTable.length) this.dispatchTable.grow(Math.max(256, this.dispatchTable.length));
       this.dispatchTable.set(idx, xmodCall);
       this.dispatchCount.value = idx + 1;
+      if (!this.indexPluginPages(wasmPath, idx, bytes)) {
+        this.dispatchFallback.value = (this.dispatchFallback.value as number) + 1;
+      }
     }
     if (this.table) {
       for (const [k, v] of Object.entries(inst.exports)) {

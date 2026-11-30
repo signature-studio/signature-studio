@@ -1,8 +1,6 @@
 hybrid
 --modules
 lift/out-app/plugins/hyb-args.tsv
---lists
-lift/out-app/plugins/lists
 --dll-dir
 lift/out-app/dll
 --args

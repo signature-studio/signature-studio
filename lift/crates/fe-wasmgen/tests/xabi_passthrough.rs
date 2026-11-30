@@ -119,8 +119,8 @@ for (const i of WebAssembly.Module.imports(m)) {
 }
 // the C path's T + g: reads X[0] from memory, as the C path does, and leaves (double)(float)xmm0 at 0x20000 (where the compiled code cannot overwrite it by storing its own registers at its return)
 imports.c['f_'+tva]=()=>{ dv.setFloat64(0x20000,dv.getFloat32(0x2200,true),true); };
-dv.setUint32(0x3000,0x1fa0,true); // MXCSR in the state the window needs
-imports.c.fle_hyb_mx=(kind)=>{ if(kind!==0) throw new Error('kind '+kind); const B=0x3100; u8.copyWithin(B+32,B,B+16); dv.setFloat32(B+32, dv.getFloat32(B,true)+dv.getFloat32(B+16,true), true); }; // the C path's addss (fle_hyb_mx kind 0) for operands outside the window
+dv.setUint32(0x2340,0x1fa0,true); // MXCSR in the state the window needs
+imports.c.fle_hyb_mx=(kind)=>{ if(kind!==0) throw new Error('kind '+kind); const B=0x2300; u8.copyWithin(B+32,B,B+16); dv.setFloat32(B+32, dv.getFloat32(B,true)+dv.getFloat32(B+16,true), true); }; // the C path's addss (fle_hyb_mx kind 0) for operands outside the window
 const inst=new WebAssembly.Instance(m,imports);
 const inp=fs.readFileSync(inF); const n=inp.length/32; const out=Buffer.alloc(16*n);
 for (let k=0;k<n;k++){

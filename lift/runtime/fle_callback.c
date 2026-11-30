@@ -13,8 +13,6 @@
 
 /* Decision 0319: the TEB of the running guest thread (fle_vex.h; weak, so that a link without it still links: no guest stack is registered then and that check is skipped) */
 extern uint8_t fle_teb[] __attribute__((weak));
-extern uint8_t *fle_teb_cur __attribute__((weak));
-extern uint32_t fle_mxcsr __attribute__((weak));
 extern unsigned fle_thread_current(void) __attribute__((weak));
 extern void fle_win_cb_unwind(unsigned new_depth) __attribute__((weak));
 
@@ -113,7 +111,7 @@ void fle_callback_unwind_to(unsigned new_depth)
             ts->borrow_n--;
         if (new_depth < depth && new_depth < FLE_CB_MAX_DEPTH) {
             const fle_cb_frame *fr = &ts->frames[new_depth];
-            if (fr->has_mxcsr && &fle_mxcsr != NULL) fle_mxcsr = fr->keep_mxcsr;
+            if (fr->has_mxcsr) fle_mxcsr = fr->keep_mxcsr;
         }
     }
     if (fle_win_cb_unwind) fle_win_cb_unwind(new_depth);
@@ -155,7 +153,7 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
         const uint8_t *cur = NULL, *teb;
         uint64_t limit = 0, base = 0, reserve = FLE_CB_GUEST_RESERVE;
 
-        if (&fle_teb_cur != NULL) cur = fle_teb_cur;   /* a weak VARIABLE: read it only when it is linked (a test that links fle_callback.c with a few files has none) */
+        cur = fle_teb_cur;
         teb = cur ? cur : fle_teb;
         if (teb) {
             memcpy(&base, teb + 0x8, sizeof base);     /* NT_TIB.StackBase / StackLimit (fle_vex.h FLE_TEB_STACKBASE, FLE_TEB_STACKLIMIT) */
@@ -188,7 +186,7 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
 
     for (i = 0; i < n; i++) keep[i] = R[preserved[i]];
     if (xmm_state) memcpy(keep_x, xmm_state + 6u * 16u, sizeof keep_x);
-    if (&fle_mxcsr != NULL) keep_mxcsr = fle_mxcsr;
+    keep_mxcsr = fle_mxcsr;
 
     {
         fle_cb_thread_state *ts = cb_state();
@@ -206,7 +204,7 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
             if (xmm_state) memcpy(fr->keep_x, keep_x, sizeof fr->keep_x);
             else memset(fr->keep_x, 0, sizeof fr->keep_x);
             fr->keep_mxcsr = keep_mxcsr;
-            fr->has_mxcsr = (&fle_mxcsr != NULL);
+            fr->has_mxcsr = 1;
         }
     }
 
@@ -223,7 +221,7 @@ uint64_t fle_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, ui
 
     /* Preserve Win64 callee-saved XMM6..XMM15 and MXCSR across every guest callback. */
     if (xmm_state) memcpy(xmm_state + 6u * 16u, keep_x, sizeof keep_x);
-    if (&fle_mxcsr != NULL) fle_mxcsr = keep_mxcsr;
+    fle_mxcsr = keep_mxcsr;
 
     /* The lifted `ret` is a C return and leaves R[4] at the return address slot; the caller (here) pops it, and with it the shadow
      * space and the alignment padding: R[4] goes back to the entry value below. */

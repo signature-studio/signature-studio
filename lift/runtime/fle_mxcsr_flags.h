@@ -54,8 +54,6 @@
 /* The integer path is entered rarely once the fast path exists (decision 0143): it is kept out of line, one copy per unit. */
 #define FLE_MX_SLOW static inline __attribute__((noinline))
 
-__attribute__((weak)) uint32_t fle_mxcsr = 0x1F80;
-
 typedef unsigned __int128 fle_mxu128;
 
 /* class of an unpacked operand */

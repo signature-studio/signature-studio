@@ -24,10 +24,13 @@ typedef union {
 } fle_xmm;
 
 #ifdef FLE_LOWREGS_X
-#include "fle_lowregs.h"   /* decision 0234 (mt3, B-prime stage 1): X is +0x200 of the thread-local block fle_ctx */
-#define X (*(fle_xmm (*)[16])(fle_ctx + FLE_CTX_X))
+#include "fle_lowregs.h"   /* decision 0234 (mt3, B-prime stage 1): X is +0x200 and fle_hyb_buf is +0x300 of the thread-local block fle_ctx */
+#define X           (*(fle_xmm (*)[16])(fle_ctx + FLE_CTX_X))
+#define fle_hyb_buf (*(fle_xmm (*)[4])(fle_ctx + FLE_CTX_HYB_BUF))
 #else
 extern fle_xmm X[16];
+__attribute__((weak)) fle_xmm fle_hyb_buf_native[4];
+#define fle_hyb_buf fle_hyb_buf_native
 #endif
 
 _Static_assert(sizeof(fle_xmm) == 16, "fle_xmm is 128 bits");

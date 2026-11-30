@@ -114,6 +114,22 @@ impl Code {
         }
         a - TLS_RB.with(|c| c.get()) + TLS_OFF.with(|c| c.get())
     }
+    /// Pushes the base operand for a per-thread field in `fle_ctx[0x400]` (when TLS_ON != 0, offset `ctx_field_off` relative to `fle_ctx`;
+    /// otherwise absolute `abs_addr` with base `i32.const 0`) and returns the memarg offset for the load/store that follows.
+    pub fn tls_or_abs(&mut self, ctx_field_off: u32, abs_addr: u32) -> u32 {
+        if TLS_ON.with(|c| c.get()) != 0 {
+            let l = TLS_LOCAL.with(|c| c.get());
+            if l == u32::MAX {
+                self.tls_base_get();
+            } else {
+                self.local_get(l);
+            }
+            TLS_OFF.with(|c| c.get()) + ctx_field_off
+        } else {
+            self.i32_const(0);
+            abs_addr
+        }
+    }
     pub fn local_get(&mut self, i: u32) {
         self.b.push(0x20);
         uleb(&mut self.b, i as u64);

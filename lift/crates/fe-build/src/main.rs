@@ -39,6 +39,7 @@ const BLEND2D_ATTEMPTS: usize = 4;
 const BLEND2D_WAITS: [Duration; 3] = [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
 const BLEND2D_SRC: &str = "lift/out-app/b2d-src/src";
 const BLEND2D_LIB: &str = "lift/out-app/b2d/build/libblend2d.a";
+const INTERP_LIB: &str = "lift/crates/fe-interp/target/wasm32-unknown-unknown/release/libfe_interp.a";
 /// The flags of the clang++ line for each Blend2D source, in order (the line without the dependency files, the output name and the source).
 const BLEND2D_CXX_FLAGS: [&str; 27] = [
     "--target=wasm32-unknown-emscripten", "-fignore-exceptions", "-mllvm", "-combiner-global-alias-analysis=false", "-mllvm", "-disable-lsr",
@@ -53,8 +54,10 @@ enum Step {
     Run(Vec<String>),
     /// a compiler call that makes the object (the second argument is the source, the third the object); its object is kept in OBJ_CACHE_DIR (Issue #1568)
     Compile(Vec<String>, String, String),
-    /// bare wasm-ld link: base argv (wasm-ld + @link.rsp + fixed objs), exports.rsp (stripped of -Wl,), extra-objs list file; sysroot crt & static libs appended at run time
-    Link(Vec<String>, String, String),
+    /// bare wasm-ld link: base argv (wasm-ld + @link.rsp + fixed objs), exports.rsp (stripped of -Wl,); libfe_interp.a and sysroot CRT/libs appended at run time
+    Link(Vec<String>, String),
+    /// builds `lift/crates/fe-interp` staticlib for wasm32-unknown-unknown with atomics+bulk-memory+simd128
+    BuildInterp,
     /// the arguments are the command's, then one argument per line of the file (read when the step runs: the file is generated)
     RunLines(Vec<String>, String),
     /// the arguments are the command's, then the lines of pack.args (read when the step runs; without the external plugins, their lazy files are left out)
@@ -70,13 +73,6 @@ enum Step {
     Copy(String, String),
     /// the plugin tables under lift/out-app/plugins (with the bases when true)
     Generate(bool),
-    /// the direct list of one plugin DLL (key, the engine's bin directory)
-    PluginList(String, String),
-    MergeLists,
-    /// the units gen wrote that the listed ones do not name: their sources and objects go to plugins::EXTRA_UNITS and plugins::EXTRA_OBJS
-    FindUnits(Vec<String>),
-    /// the arguments are the compiler's flags file; each line of the list file (read when the step runs) is a source, compiled to obj/mod
-    CompileList(String, String),
 }
 
 struct Stage {
@@ -92,7 +88,8 @@ impl Step {
             Step::Mkdir(dirs) => format!("mkdir -p {}", dirs.join(" ")),
             Step::Run(argv) => argv.join(" "),
             Step::Compile(argv, _, _) => argv.join(" "),
-            Step::Link(argv, exports_rsp, extra_objs) => format!("{} @exports {exports_rsp} @words {extra_objs}", argv.join(" ")),
+            Step::Link(argv, exports_rsp) => format!("{} @exports {exports_rsp} {INTERP_LIB}", argv.join(" ")),
+            Step::BuildInterp => format!("cargo build --offline --release --target wasm32-unknown-unknown --manifest-path lift/crates/fe-interp/Cargo.toml -> {INTERP_LIB}"),
             Step::RunLines(argv, file) => format!("{} @lines {file}", argv.join(" ")),
             Step::RunPack(argv, external) => format!("{} @lines {}/pack.args{}", argv.join(" "), plugins::OUT_DIR, if *external { "" } else { ", without the external plugins' lazy files" }),
             Step::RunWords(argv, file) => format!("{} @words {file}", argv.join(" ")),
@@ -104,10 +101,6 @@ impl Step {
             Step::CopyDlls => format!("copy {OUT_APP_DIR}/gen/dll/*.dll and {OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll to {OUT_APP_DIR}/dll/"),
             Step::Copy(from, to) => format!("copy {from} to {to}"),
             Step::Generate(with_bases) => format!("plugins: tables under {} from lift/plugins/*/plugin.tsv (bases: {with_bases})", plugins::OUT_DIR),
-            Step::PluginList(key, _) => format!("list {key}: fe-pe rebase, fe-wasmgen report, hook points and omit VAs left out"),
-            Step::MergeLists => format!("merge {}/lists into {}/lowered-all.txt", plugins::OUT_DIR, plugins::OUT_DIR),
-            Step::FindUnits(listed) => format!("find the units of {OUT_APP_DIR}/gen/src that the {} listed units do not name (the plugins' units, compiled after)", listed.len()),
-            Step::CompileList(flags, list_file) => format!("compile the sources in {list_file} with {flags} to {OUT_APP_DIR}/obj/mod"),
         }
     }
 }
@@ -308,34 +301,45 @@ fn plan(bin: &str) -> Result<Vec<Stage>, String> {
     plan_with(bin, &plugins::keys()?)
 }
 
-/// The stages of the engine build for the plugins with these keys (the lists stage has one step for each key).
-fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
-    let fe_lift = format!("{bin}/fe-lift");
+/// The stages of the Zero-Clift engine build.
+fn plan_with(bin: &str, _keys: &[String]) -> Result<Vec<Stage>, String> {
     let fe_wasmgen = format!("{bin}/fe-wasmgen");
     let mut stages = vec![Stage { name: "plugins".into(), steps: vec![Step::Generate(true)], parallel: false }];
-    let plugin_steps = keys.iter().map(|key| Step::PluginList(key.clone(), bin.to_string())).collect();
-    stages.push(Stage { name: "lists".into(), steps: plugin_steps, parallel: true });
-    stages.push(Stage { name: "lowered-all".into(), steps: vec![Step::MergeLists], parallel: false });
     let units = blend2d_units()?;
     let mut blend2d_steps = blend2d_source_steps();
     blend2d_steps.push(Step::Mkdir(blend2d_dirs(&units)));
     stages.push(Stage { name: "blend2d".into(), steps: blend2d_steps, parallel: false });
     stages.push(Stage { name: "blend2d-compile".into(), steps: blend2d_compile_steps(&units), parallel: true });
     stages.push(Stage { name: "blend2d-archive".into(), steps: blend2d_archive_steps(&units), parallel: false });
+    stages.push(Stage { name: "interp".into(), steps: vec![Step::BuildInterp], parallel: false });
 
     let mut gen_steps = vec![Step::Mkdir(ENGINE_DIRS.iter().map(|dir| format!("{OUT_APP_DIR}/{dir}")).collect())];
-    let mut gen_args = vec![fe_lift, "gen-all".into()];
-    gen_args.extend(lines(&format!("{HARNESS_DIR}/b2d2/gen.args"))?);
-    gen_args.extend(["--separate-omit".into(), plugins::SEPARATE_VAS.into()]);
+    let gen_args = vec![
+        fe_wasmgen.clone(),
+        "gen-tables".into(),
+        "--modules".into(),
+        format!("{}/modules.tsv", plugins::OUT_DIR),
+        "--fle-args".into(),
+        format!("{HARNESS_DIR}/b2d2/fle.args"),
+        "--core-hyb".into(),
+        format!("{HARNESS_DIR}/hyb/hyb-args.tsv"),
+        "--host".into(),
+        format!("{OUT_APP_DIR}/host"),
+        "--out".into(),
+        format!("{OUT_APP_DIR}/gen"),
+        "--extra-rows".into(),
+        format!("{HARNESS_DIR}/fruity-rows.txt"),
+        "--c-imports".into(),
+        format!("{HARNESS_DIR}/hyb/c-imports-engine.txt"),
+        "--out-rsp".into(),
+        format!("{OUT_APP_DIR}/exports.rsp"),
+    ];
     gen_steps.push(Step::Run(gen_args));
     gen_steps.push(Step::CopyDlls);
     stages.push(Stage { name: "gen".into(), steps: gen_steps, parallel: false });
-    let mut listed_units = words(&format!("{HARNESS_DIR}/two/plain-units.txt"))?;
-    listed_units.extend(words(&format!("{HARNESS_DIR}/two/ai-units.txt"))?);
-    stages.push(Stage { name: "units".into(), steps: vec![Step::FindUnits(listed_units)], parallel: false });
 
     let (rt_flags, h_flags) = (format!("{HARNESS_DIR}/web/cflags-rt.args"), format!("{HARNESS_DIR}/web/cflags-h.args"));
-    let (unit_flags, ai_flags) = (format!("{HARNESS_DIR}/web/cflags-u.args"), format!("{HARNESS_DIR}/web/cflags-ai.args"));
+    let unit_flags = format!("{HARNESS_DIR}/web/cflags-u.args");
     let mut compile = Vec::new();
     let mut rt_objs = Vec::new();
     for src in rt_sources()? {
@@ -353,54 +357,25 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
         compile.push(compile_unit(&h_flags, &[], &src, &obj_path));
         h_objs.push(obj_path);
     }
-    let mut gen_objs = Vec::new();
-    for (list_file, flags) in [("plain-units.txt", &unit_flags), ("ai-units.txt", &ai_flags)] {
-        for src in words(&format!("{HARNESS_DIR}/two/{list_file}"))? {
-            let dir = if stem(&src).starts_with("fle-") { "fle" } else { "mod" };
-            let obj_path = format!("{OUT_APP_DIR}/obj/{dir}/{}.o", stem(&src));
-            compile.push(compile_unit(flags, &[], &src, &obj_path));
-            gen_objs.push(obj_path);
-        }
-    }
     let common = format!("{OUT_APP_DIR}/gen/common.c");
-    let obj_path = format!("{OUT_APP_DIR}/obj/mod/common.o");
-    compile.push(compile_unit(&unit_flags, &[], &common, &obj_path));
-    gen_objs.push(obj_path);
+    let common_obj = format!("{OUT_APP_DIR}/obj/mod/common.o");
+    compile.push(compile_unit(&unit_flags, &[], &common, &common_obj));
     let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.cpp");
     compile.push(Step::Compile(
         vec!["clang++".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), b2d_swap.clone()],
         b2d_swap,
         format!("{OUT_APP_DIR}/obj/b2d/b2d_swap.o"),
     ));
-    let fle_count = gen_objs.iter().filter(|o| o.contains("/obj/fle/")).count();
-    let mod_count = gen_objs.len() - fle_count;
-    let name = format!(
-        "compile (rt {}, h {}, gen {} = fle {fle_count} + mod {mod_count} incl. common.c, b2d 1; total {})",
-        rt_objs.len(),
-        h_objs.len(),
-        gen_objs.len(),
-        compile.len()
-    );
+    let name = format!("compile (rt {}, h {}, common 1, b2d 1; total {})", rt_objs.len(), h_objs.len(), compile.len());
     stages.push(Stage { name, steps: compile, parallel: true });
-    stages.push(Stage { name: "compile-extra (the plugins' units that gen wrote)".into(), steps: vec![Step::CompileList(unit_flags.clone(), plugins::EXTRA_UNITS.into())], parallel: false });
-
-    let hybrid_n0_file = format!("{HARNESS_DIR}/hyb/n0.cmd");
-    let mut hybrid_n0_argv = vec![fe_wasmgen.clone(), "hybrid-n0".into()];
-    hybrid_n0_argv.extend(lines(&hybrid_n0_file)?);
-    stages.push(Stage { name: "hybrid-n0".into(), steps: vec![Step::Run(hybrid_n0_argv)], parallel: false });
 
     let mut link_argv = vec!["wasm-ld".into(), format!("@{HARNESS_DIR}/web/link.rsp")];
-    for group in [
-        &h_objs,
-        &gen_objs.iter().filter(|o| o.contains("/obj/mod/")).cloned().collect(),
-        &gen_objs.iter().filter(|o| o.contains("/obj/fle/")).cloned().collect(),
-        &rt_objs,
-    ] {
-        link_argv.extend(sorted(group.clone()));
-    }
+    link_argv.extend(sorted(h_objs));
+    link_argv.push(common_obj);
+    link_argv.extend(sorted(rt_objs));
     stages.push(Stage {
         name: "link".into(),
-        steps: vec![Step::Link(link_argv, format!("{OUT_APP_DIR}/exports.rsp"), plugins::EXTRA_OBJS.into())],
+        steps: vec![Step::Link(link_argv, format!("{OUT_APP_DIR}/exports.rsp"))],
         parallel: false,
     });
 
@@ -551,9 +526,25 @@ fn compile_cached(argv: &[String], src: &str, obj: &str) -> Result<(), String> {
     fs::write(&headers_file, headers.join("\n") + "\n").map_err(|e| format!("{headers_file}: {e}"))
 }
 
-/// Bare wasm-ld link: strips `-Wl,` from `exports.rsp` into a response file, appends extra plugin objects and the
+/// Builds the compact Rust x86-64 interpreter fallback `libfe_interp.a` for wasm32-unknown-unknown.
+fn build_interp() -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "build",
+        "--offline",
+        "--release",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--manifest-path",
+        "lift/crates/fe-interp/Cargo.toml",
+    ]);
+    cmd.env("RUSTFLAGS", "-C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C panic=abort");
+    exec(&mut cmd, "cargo build fe-interp")
+}
+
+/// Bare wasm-ld link: strips `-Wl,` from `exports.rsp` into a response file, appends `libfe_interp.a` and the
 /// non-debug sysroot CRT/runtime archives, and invokes `wasm-ld` directly (zero `emcc`, zero JS glue).
-fn link_wasm(argv: &[String], exports_rsp: &str, extra_objs_file: &str) -> Result<(), String> {
+fn link_wasm(argv: &[String], exports_rsp: &str) -> Result<(), String> {
     let sysroot = sysroot_dir()?;
     let lib_dir = sysroot.join("lib/wasm32-emscripten");
     let crtbegin = lib_dir.join("crtbegin-mt.o");
@@ -572,7 +563,7 @@ fn link_wasm(argv: &[String], exports_rsp: &str, extra_objs_file: &str) -> Resul
 
     let mut all = argv.to_vec();
     all.push(format!("@{ld_exports_path}"));
-    all.extend(words(extra_objs_file)?);
+    all.push(INTERP_LIB.into());
     all.push(crtbegin.display().to_string());
     all.push(format!("-L{}", lib_dir.display()));
     all.extend(["-lstubs", "-lc-mt", "-ldlmalloc-mt", "-lemcc-legacysjlj-mt", "-lclang_rt.builtins-mt"].into_iter().map(String::from));
@@ -606,7 +597,8 @@ fn run(step: &Step) -> Result<(), String> {
         }
         Step::Run(argv) => exec(Command::new(&argv[0]).args(&argv[1..]), &argv[0]),
         Step::Compile(argv, src, obj) => compile_cached(argv, src, obj),
-        Step::Link(argv, exports_rsp, extra_objs) => link_wasm(argv, exports_rsp, extra_objs),
+        Step::Link(argv, exports_rsp) => link_wasm(argv, exports_rsp),
+        Step::BuildInterp => build_interp(),
         Step::RunLines(argv, file) => {
             let mut all = argv.clone();
             all.extend(lines(file)?);
@@ -623,13 +615,6 @@ fn run(step: &Step) -> Result<(), String> {
             exec(Command::new(&all[0]).args(&all[1..]), &all[0])
         }
         Step::Generate(with_bases) => plugins::generate(*with_bases),
-        Step::PluginList(key, bin) => plugins::run_list(key, bin),
-        Step::MergeLists => plugins::merge_lists(),
-        Step::FindUnits(listed) => find_units(listed),
-        Step::CompileList(flags, list_file) => {
-            let steps: Vec<Step> = lines(list_file)?.iter().map(|src| compile_unit(flags, &[], src, &format!("{OUT_APP_DIR}/obj/mod/{}.o", stem(src)))).collect();
-            run_parallel(&steps)
-        }
         Step::RunStdin(argv, stdin_file) => {
             let file = fs::File::open(stdin_file).map_err(|e| format!("{stdin_file}: {e}"))?;
             exec(Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::from(file)), &argv[0])
@@ -654,17 +639,6 @@ fn run(step: &Step) -> Result<(), String> {
             fs::copy(from, to).map(|_| ()).map_err(|e| format!("copy {from} to {to}: {e}"))
         }
     }
-}
-
-/// The units gen wrote beyond the listed ones (the plugins' units): their sources and objects are written for the steps after.
-fn find_units(listed: &[String]) -> Result<(), String> {
-    let extra = plugins::check_units(listed)?;
-    let srcs: String = extra.iter().map(|name| format!("{OUT_APP_DIR}/gen/src/{name}\n")).collect();
-    let objs: String = extra.iter().map(|name| format!("{OUT_APP_DIR}/obj/mod/{}.o\n", stem(name))).collect();
-    fs::write(plugins::EXTRA_UNITS, srcs).map_err(|e| format!("{}: {e}", plugins::EXTRA_UNITS))?;
-    fs::write(plugins::EXTRA_OBJS, objs).map_err(|e| format!("{}: {e}", plugins::EXTRA_OBJS))?;
-    println!("units: {} more than the lists: {}", extra.len(), extra.join(" "));
-    Ok(())
 }
 
 fn run_parallel(steps: &[Step]) -> Result<(), String> {
@@ -1164,7 +1138,7 @@ mod tests {
         let names: Vec<String> = plan("<bin>").expect("plan").iter().map(|s| s.name.split(" (").next().unwrap_or_default().to_string()).collect();
         assert_eq!(
             names,
-            ["plugins", "lists", "lowered-all", "blend2d", "blend2d-compile", "blend2d-archive", "gen", "units", "compile", "compile-extra", "hybrid-n0", "link", "wasm-opt", "hybrid"]
+            ["plugins", "blend2d", "blend2d-compile", "blend2d-archive", "interp", "gen", "compile", "link", "wasm-opt", "hybrid"]
         );
     }
 

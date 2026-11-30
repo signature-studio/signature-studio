@@ -522,7 +522,16 @@ pub fn analyze_with_prune(
                                     Ok(Some(form)) => Ok(Some(form)),
                                 };
                                 match found {
-                                    Ok(None) => {}
+                                    Ok(None) => {
+                                        if let Some(t) = jumptab::resolve_rel8(pe, &text, &insns, va, &i) {
+                                            cl.indirect.move_kind("jmp:unresolved", t.kind_key());
+                                            cl.jumptabs += 1;
+                                            for &(_, tg) in &t.cases {
+                                                blocks.push_back(tg);
+                                            }
+                                            jumptabs.insert(va, t);
+                                        }
+                                    }
                                     Err(e) => cl.msvc_rejected.push((va, e)),
                                     Ok(Some(form)) => {
                                         let fm = funcmap.get_or_insert_with(|| jumptab::FuncMap::from_pe(pe));

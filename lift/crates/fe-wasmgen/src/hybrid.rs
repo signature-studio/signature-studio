@@ -87,12 +87,17 @@ fn list_of(dir: &Path, name: &str) -> Result<Option<Vec<u64>>, String> {
     Ok(Some(v))
 }
 
-/// One module through the one-module fe-wasmgen (the same arguments, in the same meaning, as the shell gave it).
-fn compile_module(m: &Module, dll_dir: &Path, extra: &[String], list: &Path, out: &Path, report: &Path) -> Result<(), String> {
+/// One module through the one-module fe-wasmgen (when `list` is Some, uses `--hybrid-only`; when None, Zero-Clift mode compiles all functions with `--interp-fallback`).
+fn compile_module(m: &Module, dll_dir: &Path, extra: &[String], list: Option<&Path>, out: &Path, report: &Path) -> Result<(), String> {
     let mut argv: Vec<String> = vec!["fe-wasmgen".into(), dll_dir.join(&m.pe).display().to_string(), out.display().to_string()];
     argv.extend(m.args.iter().cloned());
     argv.extend(extra.iter().cloned());
-    argv.extend(["--hybrid-only".into(), list.display().to_string(), "--report".into(), report.display().to_string()]);
+    if let Some(lp) = list {
+        argv.extend(["--hybrid-only".into(), lp.display().to_string()]);
+    } else {
+        argv.push("--interp-fallback".into());
+    }
+    argv.extend(["--report".into(), report.display().to_string()]);
     if crate::compile_cli(&argv) != ExitCode::SUCCESS {
         return Err(format!("fe-wasmgen failed for module {}", m.name));
     }
@@ -355,11 +360,6 @@ fn function_exports(b: &[u8]) -> Result<Vec<String>, String> {
 /// The shapes are the regular expressions of build-engine-bundle.sh: "hex", "dig" (decimal digits) or a literal in the field.
 struct Addrs {
     teb: u64,
-    _mxcsr: u64,
-    _hyb_buf: u64,
-    progress_count: u64,
-    progress_limit: u64,
-    landing_top: u64,
     dispatch_hook: u64,
     ctx_off: u64,
 }
@@ -387,13 +387,8 @@ fn link_addrs(map_path: &str) -> Result<Addrs, String> {
     let get = |name: &str, shape: [&str; 3]| find_addr(&map, name, shape).ok_or_else(|| format!("an address is missing in the link map: {name}"));
     Ok(Addrs {
         teb: get("fle_teb", ["hex", "hex", "hex"])?,
-        _mxcsr: get("fle_mxcsr", ["hex", "hex", "4"])?,
-        _hyb_buf: get("fle_hyb_buf", ["hex", "0", "40"])?,
-        progress_count: get("fle_progress_count", ["hex", "hex", "8"])?,
-        progress_limit: get("fle_progress_limit", ["hex", "hex", "dig"])?,
-        landing_top: get("fle_landing_top", ["hex", "hex", "dig"])?,
         dispatch_hook: get("fle_dispatch_hook", ["hex", "hex", "dig"])?,
-        ctx_off: get("fle_ctx", ["hex", "hex", "300"])?,
+        ctx_off: get("fle_ctx", ["hex", "hex", "400"])?,
     })
 }
 
@@ -536,7 +531,7 @@ fn n0(args: &[String]) -> Result<(), String> {
         let list_path = lists.join(format!("lowered-{}.txt", m.name));
         let out = work.join(format!("n0-{}.wasm", m.name));
         let report = work.join(format!("n0-{}.tsv", m.name));
-        compile_module(m, &dll_dir, &fixed, &list_path, &out, &report)?;
+        compile_module(m, &dll_dir, &fixed, Some(&list_path), &out, &report)?;
         check_listed(&m.name, &want, &report)?;
         let mut c_names = Vec::new();
         for (module, name) in function_imports(&std::fs::read(&out).map_err(|e| e.to_string())?)? {
@@ -570,7 +565,7 @@ pub fn run(args: &[String]) -> ExitCode {
 fn hybrid(args: &[String]) -> Result<(), String> {
     let o = opts(args)?;
     let modules = read_modules(req(&o, "modules")?)?;
-    let lists = PathBuf::from(req(&o, "lists")?);
+    let lists: Option<PathBuf> = o.get("lists").map(PathBuf::from);
     let dll_dir = PathBuf::from(req(&o, "dll-dir")?);
     let work = PathBuf::from(req(&o, "work")?);
     let fixed = words(req(&o, "args")?)?;
@@ -589,11 +584,14 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         format!("0x{:x}", a.teb),
         "--tls-ctx".into(),
         format!("0x{:x}", a.ctx_off),
+        "--hybrid-mx".into(),
+        "0x340".into(),
+        "0x300".into(),
         "--hybrid-progress".into(),
-        format!("0x{:x}", a.progress_count),
+        "0x348".into(),
         "--hybrid-dispatch".into(),
-        format!("0x{:x}", a.progress_limit),
-        format!("0x{:x}", a.landing_top),
+        "0x350".into(),
+        "0x358".into(),
         format!("0x{:x}", a.dispatch_hook),
     ];
     extra.extend(fixed);
@@ -601,23 +599,111 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     // instantiates it at the guest's first LoadLibrary of the module (app/src/engine/xmod.ts). Its C imports are the engine's exports.
     let separate: BTreeSet<String> = o.get("separate").map(|s| s.split(',').filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default();
     let sep_dir = PathBuf::from(o.get("separate-dir").map(String::as_str).unwrap_or("."));
+    // Content-addressed per-module cache (keyed by fe-wasmgen exe + DLL + args + referenced sidecar files + wasm-opt args).
+    let cache_dir = work.join("cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let exe_sig = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|md| {
+            let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            format!("{}:{}", md.len(), mt)
+        })
+        .unwrap_or_default();
+    let hash_file = |h1: &mut u64, h2: &mut u64, path: &Path| {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut feed = |b: &[u8]| {
+            for &x in b {
+                *h1 = (*h1 ^ x as u64).wrapping_mul(0x100000001b3);
+                *h2 = (*h2 ^ x as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                *h2 = h2.rotate_left(13);
+            }
+        };
+        if let Ok(md) = std::fs::metadata(path) {
+            let len = md.len();
+            feed(&len.to_le_bytes());
+            if len <= 2 * 1024 * 1024 {
+                if let Ok(data) = std::fs::read(path) {
+                    feed(&data);
+                }
+            } else if let Ok(mut f) = std::fs::File::open(path) {
+                let mut buf = vec![0u8; 65536];
+                if let Ok(n) = f.read(&mut buf) {
+                    feed(&buf[..n]);
+                }
+                if f.seek(SeekFrom::End(-65536)).is_ok() {
+                    if let Ok(n) = f.read(&mut buf) {
+                        feed(&buf[..n]);
+                    }
+                }
+            }
+        }
+    };
+    let hash_str = |h1: &mut u64, h2: &mut u64, s: &str| {
+        for &x in s.as_bytes() {
+            *h1 = (*h1 ^ x as u64).wrapping_mul(0x100000001b3);
+            *h2 = (*h2 ^ x as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            *h2 = h2.rotate_left(13);
+        }
+        *h1 ^= 0xff;
+        *h2 ^= 0xff;
+    };
     // Issue #1568: each module's steps (its fe-wasmgen, its wasm-opt -Oz, its separate file) run on the workers; the results are taken in the order of the modules
     let built_modules = par_map(&modules, |m| -> Result<Option<Built>, String> {
-        let Some(want) = list_of(&lists, &m.name)? else { return Ok(None) };
-        let list_path = lists.join(format!("lowered-{}.txt", m.name));
         let raw = dir.join(format!("n-{}.wasm", m.name));
         let oz = dir.join(format!("n-{}.oz.wasm", m.name));
         let report = dir.join(format!("n-{}.tsv", m.name));
         let is_sep = separate.contains(&m.name);
         let mut mod_extra = extra.clone();
-        if is_sep {
-            mod_extra.push("--xmod-dispatch".into());
+        if let Some(lists_dir) = &lists {
+            let Some(want) = list_of(lists_dir, &m.name)? else { return Ok(None) };
+            let list_path = lists_dir.join(format!("lowered-{}.txt", m.name));
+            if is_sep {
+                mod_extra.push("--xmod-dispatch".into());
+            }
+            compile_module(m, &dll_dir, &mod_extra, Some(&list_path), &raw, &report)?;
+            check_listed(&m.name, &want, &report)?;
+            let mut argv = opt_args.clone();
+            argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
+            run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
+        } else {
+            if is_sep {
+                mod_extra.push("--xmod-dispatch".into());
+            } else {
+                mod_extra.extend(["--dispatch-export".into(), format!("direct_call_{}", m.name)]);
+                if m.name == "fle" {
+                    mod_extra.extend(["--seh-export".into(), "direct_seh_body_fle".into()]);
+                }
+            }
+            let (mut h1, mut h2) = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
+            hash_str(&mut h1, &mut h2, &exe_sig);
+            hash_str(&mut h1, &mut h2, &m.name);
+            hash_str(&mut h1, &mut h2, &m.pe);
+            hash_file(&mut h1, &mut h2, &dll_dir.join(&m.pe));
+            for a in m.args.iter().chain(mod_extra.iter()).chain(opt_args.iter()) {
+                hash_str(&mut h1, &mut h2, a);
+                let p = Path::new(a);
+                if p.is_file() {
+                    hash_file(&mut h1, &mut h2, p);
+                }
+            }
+            let cache_oz = cache_dir.join(format!("{}-{:016x}{:016x}.oz.wasm", m.name, h1, h2));
+            if cache_oz.is_file() {
+                let _ = std::fs::remove_file(&oz);
+                if std::fs::hard_link(&cache_oz, &oz).is_err() {
+                    std::fs::copy(&cache_oz, &oz).map_err(|e| format!("{}: {e}", oz.display()))?;
+                }
+            } else {
+                compile_module(m, &dll_dir, &mod_extra, None, &raw, &report)?;
+                let mut argv = opt_args.clone();
+                argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
+                run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
+                let tmp_cache = cache_dir.join(format!("{}-{:016x}{:016x}.tmp", m.name, h1, h2));
+                if std::fs::hard_link(&oz, &tmp_cache).is_ok() || std::fs::copy(&oz, &tmp_cache).is_ok() {
+                    let _ = std::fs::rename(&tmp_cache, &cache_oz);
+                }
+            }
         }
-        compile_module(m, &dll_dir, &mod_extra, &list_path, &raw, &report)?;
-        check_listed(&m.name, &want, &report)?;
-        let mut argv = opt_args.clone();
-        argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
-        run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
         if !is_sep {
             return Ok(Some(Built { oz, separated: None }));
         }
@@ -646,23 +732,36 @@ fn hybrid(args: &[String]) -> Result<(), String> {
     if let Some(name) = separate.difference(&built).next() {
         return Err(format!("separate module {name} is not a module with a list"));
     }
-    let direct = work.join("direct.wasm");
-    let mut argv = features.clone();
-    argv.push("--rename-export-conflicts".into());
-    for (p, n) in &ins {
-        argv.push(p.display().to_string());
-        argv.push(n.clone());
-    }
-    argv.extend(["-o".into(), direct.display().to_string()]);
-    run_tool("wasm-merge of the direct modules", merge_bin, &argv)?;
     let merged = work.join("merged.wasm");
-    let mut argv = features;
-    argv.extend(["--rename-export-conflicts".into(), direct.display().to_string(), "env".into(), c_part.to_string(), "c".into(), "-o".into(), merged.display().to_string()]);
-    run_tool("wasm-merge into the C part", merge_bin, &argv)?;
+    if lists.is_none() {
+        let mut argv = features;
+        argv.push("--rename-export-conflicts".into());
+        for (p, n) in &ins {
+            argv.push(p.display().to_string());
+            argv.push(n.clone());
+        }
+        argv.push(c_part.to_string());
+        argv.push("c".into());
+        argv.extend(["-o".into(), merged.display().to_string()]);
+        run_tool("wasm-merge of direct modules and C part", merge_bin, &argv)?;
+    } else {
+        let direct = work.join("direct.wasm");
+        let mut argv = features.clone();
+        argv.push("--rename-export-conflicts".into());
+        for (p, n) in &ins {
+            argv.push(p.display().to_string());
+            argv.push(n.clone());
+        }
+        argv.extend(["-o".into(), direct.display().to_string()]);
+        run_tool("wasm-merge of the direct modules", merge_bin, &argv)?;
+        let mut argv = features;
+        argv.extend(["--rename-export-conflicts".into(), direct.display().to_string(), "env".into(), c_part.to_string(), "c".into(), "-o".into(), merged.display().to_string()]);
+        run_tool("wasm-merge into the C part", merge_bin, &argv)?;
+    }
     let bytes = std::fs::read(&merged).map_err(|e| e.to_string())?;
     let imps = function_imports(&bytes)?;
-    if imps.iter().any(|(m, _)| m == "c") {
-        return Err("the merged module still imports functions of the module c".into());
+    if let Some((_, bad)) = imps.iter().find(|(m, _)| m == "c") {
+        return Err(format!("the merged module still imports c.{bad}"));
     }
     // Issue #1342: a lifted function of a separate module is the one import of env that the merged module keeps (the page supplies it)
     let c_exports: BTreeSet<String> = function_exports(&std::fs::read(c_part).map_err(|e| format!("{c_part}: {e}"))?)?.into_iter().collect();
@@ -683,8 +782,8 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         }
         provided.extend(exps.into_iter().filter(|n| n.starts_with("f_")));
     }
-    if imps.iter().any(|(m, n)| m == "env" && n.starts_with("f_") && !provided.contains(n)) {
-        return Err("the merged module still imports a lifted function (f_<va>) from env: a listed function is not defined by the direct code".into());
+    if let Some((m, bad)) = imps.iter().find(|(m, n)| (m == "env" || m.starts_with('d')) && ((n.starts_with("f_") && !provided.contains(n)) || n.starts_with("direct_call_") || n.starts_with("direct_seh_body_"))) {
+        return Err(format!("the merged module still imports {m}.{bad}"));
     }
     std::fs::write(work.join(FUNC_NAMES), names_table(&bytes)?).map_err(|e| format!("{FUNC_NAMES}: {e}"))?;
     let shipped = without_names(&bytes)?;

@@ -56,4 +56,8 @@ void fle_seh_unwind_ex(void) __attribute__((noreturn));
 unsigned fle_seh_stat_frames(void);
 unsigned fle_seh_stat_unwind_calls(void);
 
+/* Pure-WASM entry wrappers for SEH-guarded functions and setjmp landings (native Wasm EH _setjmp in C). */
+void fle_seh_run(uint64_t func_va);
+void fle_landing_run(uint64_t land_va);
+
 #endif

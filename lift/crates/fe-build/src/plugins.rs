@@ -9,21 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 pub const PLUGINS_DIR: &str = "lift/plugins";
 pub const OUT_DIR: &str = "lift/out-app/plugins";
-/// The sources and the objects of the plugins' units (gen's units that the fixed lists do not name), one per line: written by the units step.
-pub const EXTRA_UNITS: &str = "lift/out-app/plugins/extra-units.txt";
-pub const EXTRA_OBJS: &str = "lift/out-app/plugins/extra-objs.txt";
-pub const SEPARATE_VAS: &str = "lift/out-app/plugins/separate-vas.txt";
 const HOST_DIR: &str = "lift/out-app/host";
 const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
 const HOOK_EXISTING: &str = "lift/harness/hooks/fruity-delphi-effect-hook-points.txt";
 const XMOD_DIR: &str = "lift/out-app/xmod";
-const N0_ARGS: &str = "lift/harness/hyb/n0.args";
 const ALIGN: u64 = 0x1_0000;
 /// The end of the image area (Issue #1573, from 0x3AFD_0000 of Issue #1379): Balance's base 0xC1D0000 up to 0x48000000 (1,207,959,552 B), which holds the
 /// 165 images of the plugins with room for the external DLLs of Issue #1573 (the findings image-area-b1.md). Must be the --global-base of link.rsp (the test the_global_base_is_the_one_of_the_link).
@@ -50,7 +44,6 @@ const FIXED_MODULES: &str = "lift/harness/b2d2/modules.tsv";
 const FIXED_HYB_ARGS: &str = "lift/harness/hyb/hyb-args.tsv";
 const FIXED_HYBRID_CMD: &str = "lift/harness/hyb/hybrid.cmd";
 const FIXED_PACK_ARGS: &str = "lift/harness/web/pack.args";
-const FIXED_LISTS: &str = "lift/harness/hyb/lists";
 const INSTALLER_LIST: &str = "inputs/fl-installer-files.tsv";
 const COLUMNS: [&str; 8] = ["key", "guest", "role", "sha256", "size", "hook", "args", "omit"];
 const DATA_COLUMNS: [&str; 4] = ["guest", "installer", "sha256", "size"];
@@ -319,11 +312,6 @@ fn rvas_or_none(text: &str) -> Result<Vec<u64>, String> {
         return Ok(Vec::new());
     }
     text.split(',').map(hex).collect()
-}
-
-/// The VAs of a plugins.tsv column (`vas_text`): comma separated hex, or `-` for none.
-fn vas_of(text: &str) -> Result<BTreeSet<u64>, String> {
-    Ok(rvas_or_none(text)?.into_iter().collect())
 }
 
 fn vas_text(vas: &[u64]) -> String {
@@ -602,8 +590,13 @@ pub fn module_row(d: &Dll, base: u64, hook: Option<&str>) -> String {
     format!("{}\t{}\t0x{:x}\t{}\t{}", d.name(), d.host_file(), base, args.join(" "), d.suffix())
 }
 
-pub fn hyb_row(d: &Dll, base: u64) -> String {
-    format!("{}\t{}\t{}", d.key, d.rebased(base), d.args.join(" "))
+pub fn hyb_row(d: &Dll, base: u64, hook: Option<&str>) -> String {
+    let mut args = d.args.clone();
+    if let Some(h) = hook {
+        args.push("--hook-points".into());
+        args.push(h.into());
+    }
+    format!("{}\t{}\t{}", d.key, d.rebased(base), args.join(" "))
 }
 
 pub fn extract_row(d: &Dll) -> String {
@@ -779,16 +772,6 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     }
     write(&format!("{OUT_DIR}/vfs-seed-idle1.tsv"), &idle1)?;
     seed_copies(HOST_DIR, &dlls)?;
-    let lists = format!("{OUT_DIR}/lists");
-    let _ = fs::remove_dir_all(&lists);
-    fs::create_dir_all(&lists).map_err(|e| format!("{lists}: {e}"))?;
-    for entry in fs::read_dir(FIXED_LISTS).map_err(|e| format!("{FIXED_LISTS}: {e}"))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("lowered-") && name.ends_with(".txt") {
-            fs::copy(entry.path(), format!("{lists}/{name}")).map_err(|e| format!("{name}: {e}"))?;
-        }
-    }
 
     let fixed = fixed_rows(FIXED_MODULES)?;
     let (fe_base, fe_size) = pe_image(&fs::read(format!("{HOST_DIR}/{FLENGINE_PE}")).map_err(|e| format!("{FLENGINE_PE}: {e}"))?)?;
@@ -840,7 +823,7 @@ pub fn generate(with_base: bool) -> Result<(), String> {
     for (d, base) in &pairs {
         let hook = hook_file(d)?;
         modules.push_str(&format!("{}\n", module_row(d, *base, hook.as_deref())));
-        hyb.push_str(&format!("{}\n", hyb_row(d, *base)));
+        hyb.push_str(&format!("{}\n", hyb_row(d, *base, hook.as_deref())));
         let hooks = vas_text(&hook_vas(d, *base)?);
         let omit = vas_text(&d.omit.iter().map(|r| base + r).collect::<Vec<u64>>());
         plan.push_str(&format!("{}\t{}\t{}\t{}\t0x{:x}\t{}\t{hooks}\t{omit}\n", d.key, d.name(), d.rebased(*base), d.host_file(), base, d.args.join(" ")));
@@ -871,166 +854,10 @@ fn limit_of(path: &str, needle: &str) -> Result<usize, String> {
     digits.parse::<usize>().map_err(|_| format!("{path}: no number after {needle:?}"))
 }
 
-/// The direct list of a DLL: the functions fe-wasmgen emitted ok, without the left-out VAs (the hook points and the omit VAs).
-fn direct_list(ok: &BTreeSet<u64>, left_out: &BTreeSet<u64>) -> Vec<u64> {
-    ok.iter().copied().filter(|v| !left_out.contains(v)).collect()
-}
-
-/// The argv of the lists stage's fe-wasmgen: the rebased DLL, the wasm, the row's arguments (plugin.tsv's args, as they are: the paths are the
-/// repository root's), the N0 arguments, and the report.
-fn list_argv(bin: &str, rebased: &str, wasm: &str, args: &str, n0: &str, report: &str) -> Vec<String> {
-    let mut argv = vec![format!("{bin}/fe-wasmgen"), rebased.to_string(), wasm.to_string()];
-    argv.extend(args.split_whitespace().map(String::from));
-    argv.extend(n0.split_whitespace().map(String::from));
-    argv.extend(["--report".to_string(), report.to_string()]);
-    argv
-}
-
-/// The lists stage (one plugin DLL): the DLL rebased at its base, then the fe-wasmgen report of it (the direct functions: the ones
-/// that are emitted, `status` ok), without the hook points and the omit VAs. The result is lists/lowered-<key>.txt.
-pub fn run_list(key: &str, bin: &str) -> Result<(), String> {
-    let text = read_text(&format!("{OUT_DIR}/plugins.tsv"))?;
-    let row: Vec<&str> = text.lines().map(|l| l.split('\t').collect::<Vec<&str>>()).find(|f| f[0] == key).ok_or_else(|| format!("{key}: not in {OUT_DIR}/plugins.tsv"))?;
-    let (rebased_name, host, base_hex, args, hooks, omit) = (row[2], row[3], row[4], row[5], row[6], row[7]);
-    let work = format!("{OUT_DIR}/work");
-    fs::create_dir_all(&work).map_err(|e| format!("{work}: {e}"))?;
-    let rebased = format!("{work}/{rebased_name}");
-    let _ = fs::remove_file(&rebased);
-    run_cmd(&[format!("{bin}/fe-pe"), "rebase".into(), format!("{HOST_DIR}/{host}"), base_hex.into(), rebased.clone()], "fe-pe rebase")?;
-    let setjmp = setjmp_entries(bin, &rebased)?;
-    let wasm = format!("{work}/{key}.wasm");
-    let report = format!("{work}/{key}.tsv");
-    let n0 = fs::read_to_string(N0_ARGS).map_err(|e| format!("{N0_ARGS}: {e}"))?;
-    run_cmd(&list_argv(bin, &rebased, &wasm, args, &n0, &report), "fe-wasmgen")?;
-    let ok = report_ok(&fs::read_to_string(&report).map_err(|e| format!("{report}: {e}"))?)?;
-    let mut omit = vas_of(omit)?;
-    omit.extend(setjmp);
-    if let Some(va) = omit.iter().find(|v| !ok.contains(v)) {
-        return Err(format!("{key}: the omit VA {va:#x} is not emitted ok (the omit column of plugin.tsv does not name a direct function)"));
-    }
-    let mut left_out = vas_of(hooks)?;
-    left_out.extend(omit.iter().copied());
-    let listed = direct_list(&ok, &left_out);
-    if listed.is_empty() {
-        return Err(format!("{key}: fe-wasmgen emitted no function"));
-    }
-    let out: String = listed.iter().map(|v| format!("0x{v:x}\n")).collect();
-    let path = format!("{OUT_DIR}/lists/lowered-{key}.txt");
-    write(&path, &out)?;
-    println!("list {key}: emitted ok {}, left out {} (omit {}), listed {}", ok.len(), ok.iter().filter(|v| left_out.contains(v)).count(), omit.len(), listed.len());
-    Ok(())
-}
-
-/// The VAs of the functions a fe-wasmgen report shows as emitted (column 8 is the status; the first column the VA).
-fn report_ok(text: &str) -> Result<BTreeSet<u64>, String> {
-    let mut ok = BTreeSet::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f[0] == "va" || f.len() < 8 {
-            continue;
-        }
-        if f[7] == "ok" {
-            ok.insert(hex(f[0])?);
-        }
-    }
-    Ok(ok)
-}
-
-/// The union of the lists in lists/ (the fixed ones and the plugins'): the omit list of gen-all (lowered-all.txt),
-/// plus separate-vas.txt containing only the VAs of the separate plugin modules (dispatched via pure-WASM xmod_call).
-pub fn merge_lists() -> Result<(), String> {
-    let lists = format!("{OUT_DIR}/lists");
-    let mut sep_keys: BTreeSet<String> = BTreeSet::new();
-    if let Ok(text) = fs::read_to_string(format!("{OUT_DIR}/plugins.tsv")) {
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            if let Some(k) = line.split('\t').next() {
-                sep_keys.insert(format!("lowered-{k}.txt"));
-            }
-        }
-    }
-    let mut all = BTreeMap::new();
-    let mut sep = BTreeMap::new();
-    for entry in fs::read_dir(&lists).map_err(|e| format!("{lists}: {e}"))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        let is_sep = sep_keys.contains(&fname);
-        let text = fs::read_to_string(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let va = hex(line.split_whitespace().next().unwrap_or(""))?;
-            all.insert(va, ());
-            if is_sep {
-                sep.insert(va, ());
-            }
-        }
-    }
-    let out: String = all.keys().map(|v| format!("0x{v:x}\n")).collect();
-    write(&format!("{OUT_DIR}/lowered-all.txt"), &out)?;
-    let sep_out: String = sep.keys().map(|v| format!("0x{v:x}\n")).collect();
-    write(SEPARATE_VAS, &sep_out)?;
-    println!("lowered-all: {} VAs ({} separate-plugin VAs)", all.len(), sep.len());
-    Ok(())
-}
-
-/// The units the lift wrote (lift/out-app/gen/src/*.c). Every unit of the compile lists must be written. A unit that the lists do not name
-/// must be a plugin's unit (`m<K>-<NN>.c`, the module of a plugin, design (13)): it is compiled too, after the lists. Returns those units.
-pub fn check_units(listed: &[String]) -> Result<Vec<String>, String> {
-    let mut found = BTreeSet::new();
-    for entry in fs::read_dir("lift/out-app/gen/src").map_err(|e| format!("lift/out-app/gen/src: {e}"))? {
-        let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".c") && name != "common.c" {
-            found.insert(name);
-        }
-    }
-    check_gen_units(listed, &found)
-}
-
-/// check_units on the names of the units gen wrote (`found`: the .c files of lift/out-app/gen/src without common.c).
-fn check_gen_units(listed: &[String], found: &BTreeSet<String>) -> Result<Vec<String>, String> {
-    let want: BTreeSet<String> = listed.iter().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
-    let absent: Vec<&String> = want.difference(found).collect();
-    if !absent.is_empty() {
-        return Err(format!("the units of the compile lists are not written by gen: {absent:?}"));
-    }
-    let extra: Vec<String> = found.difference(&want).cloned().collect();
-    if let Some(name) = extra.iter().find(|n| !is_plugin_unit(n)) {
-        return Err(format!("gen wrote {name}, which the compile lists do not name and which is not a plugin unit (m<K>-<NN>.c)"));
-    }
-    Ok(extra)
-}
-
-/// `m<K>-<NN>.c`: the unit NN of the module K (the modules of the plugins come after the fixed ones).
-fn is_plugin_unit(name: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix('m').and_then(|r| r.strip_suffix(".c")).and_then(|r| r.split_once('-')).is_some_and(|(k, n)| digits(k) && digits(n))
-}
-
-/// The VAs of the functions that call the guest's setjmp (fe-decode setjmp-entries on the rebased DLL, the VAs of the report). Their landings are
-/// registered by the C code, so they are left out of the direct list with the `omit` column (Issue #1370: the automatic part of it).
-fn setjmp_entries(bin: &str, rebased: &str) -> Result<BTreeSet<u64>, String> {
-    let text = run_output(&[format!("{bin}/fe-decode"), "setjmp-entries".into(), rebased.into()], "fe-decode setjmp-entries")?;
-    text.lines().filter(|l| !l.trim().is_empty()).map(hex).collect()
-}
-
-fn run_output(argv: &[String], label: &str) -> Result<String, String> {
-    let out = Command::new(&argv[0]).args(&argv[1..]).output().map_err(|e| format!("{label}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{label}: {}", out.status));
-    }
-    String::from_utf8(out.stdout).map_err(|e| format!("{label}: {e}"))
-}
-
-fn run_cmd(argv: &[String], label: &str) -> Result<(), String> {
-    let status = Command::new(&argv[0]).args(&argv[1..]).status().map_err(|e| format!("{label}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{label}: {status}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     const BALANCE: &str = include_str!("../../../plugins/fruity-balance/plugin.tsv");
 
@@ -1065,7 +892,7 @@ mod tests {
         assert_eq!(seed_row(&d), "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\tlift/out-idle1/inputs/install/Plugins/Fruity/Effects/effects.fruity-balance.fruity_balance_x64.dll\ta399cbe060ec3002a920f62fdcc2a2fb36bb1f3918281e01cdd5fc70724b8064");
         assert_eq!(d.suffix(), "plugins/fruity/effects/fruity balance/fruity balance_x64.dll");
         assert_eq!(module_row(&d, 0x6800000, Some("lift/harness/hooks/fruity-delphi-effect-hook-points.txt")), "effects.fruity-balance.fruity_balance_x64.dll\tlift/out-plugins/effects.fruity-balance.fruity_balance_x64.dll\t0x6800000\t--pdata --hook-points lift/harness/hooks/fruity-delphi-effect-hook-points.txt --extra-imports lift/harness/seeds/ship6-imports.txt\tplugins/fruity/effects/fruity balance/fruity balance_x64.dll");
-        assert_eq!(hyb_row(&d, 0x6800000), format!("{}\teffects.fruity-balance.fruity_balance_x64.6800000.dll\t--pdata", d.key));
+        assert_eq!(hyb_row(&d, 0x6800000, None), format!("{}\teffects.fruity-balance.fruity_balance_x64.6800000.dll\t--pdata", d.key));
         assert_eq!(d.hook, Hook::Existing);
         assert_eq!(d.omit, vec![0x2c13a0]);
     }
@@ -1193,51 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn the_plugins_units_are_the_mk_nn_names_beyond_the_fixed_lists() {
-        assert!(is_plugin_unit("m11-06.c"));
-        assert!(is_plugin_unit("m10-00.c"));
-        assert!(!is_plugin_unit("fle-acm.c"));
-        assert!(!is_plugin_unit("m11-06.o"));
-        assert!(!is_plugin_unit("mx-00.c"));
-    }
-
-    /// Issue #1525: a plugin of two DLLs (a main DLL and a helper) gets the module numbers K and K+1 after the fixed modules (the rows of
-    /// lift/harness/b2d2/modules.tsv), in the order of the keys. gen writes units 00..03 of the main module and unit 00 of the helper (as the
-    /// Edison run of #1435 did). The listed units are those of the fixed modules, so the check passes, and the plugin's units are the extra ones.
-    #[test]
-    fn the_units_of_a_two_dll_plugin_are_extra_units_and_the_listed_ones_still_stop() {
-        let sha = "a".repeat(64);
-        let text = format!(
-            "key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.edison.edison_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\Edison_x64.dll\t本体\t{sha}\t10\tnone\t\t-\neffects.edison.testdll_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\TestDll_x64.dll\t補助\t{sha}\t20\tnone\t\t-\n"
-        );
-        let mut keys: Vec<String> = parse_plugin("edison", &text).unwrap().into_iter().map(|d| d.key).collect();
-        keys.sort();
-        assert_eq!(keys, ["effects.edison.edison_x64.dll", "effects.edison.testdll_x64.dll"]);
-        let fixed = include_str!("../../../harness/b2d2/modules.tsv").lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
-        let (main, helper) = (fixed + 1, fixed + 2);
-        let listed: Vec<String> = include_str!("../../../harness/two/plain-units.txt").split_whitespace().chain(include_str!("../../../harness/two/ai-units.txt").split_whitespace()).map(String::from).collect();
-        let module_of = |k: usize| format!("m{k}-");
-        let mut written: BTreeSet<String> = listed
-            .iter()
-            .map(|p| p.rsplit('/').next().unwrap_or_default().to_string())
-            .filter(|u| !u.starts_with(&module_of(main)) && !u.starts_with(&module_of(helper)))
-            .collect();
-        written.extend((0..4).map(|n| format!("m{main}-{n:02}.c")));
-        written.insert(format!("m{helper}-00.c"));
-        let extra = check_gen_units(&listed, &written).unwrap();
-        let mut expected: Vec<String> = (0..4).map(|n| format!("m{main}-{n:02}.c")).chain([format!("m{helper}-00.c")]).collect();
-        expected.sort();
-        assert_eq!(extra, expected);
-        written.remove("m1-00.c");
-        assert!(check_gen_units(&listed, &written).is_err(), "a listed unit that gen does not write must still stop the build");
-    }
-
-    #[test]
-    fn the_omit_vas_leave_the_direct_list() {
-        let ok: BTreeSet<u64> = [0x10, 0x20, 0x30].into_iter().collect();
-        let left_out = vas_of("0x20,0x99").unwrap();
-        assert_eq!(direct_list(&ok, &left_out), vec![0x10, 0x30]);
-        assert_eq!(direct_list(&ok, &vas_of("-").unwrap()), vec![0x10, 0x20, 0x30]);
+    fn vas_text_formats_hex_list_or_dash() {
         assert_eq!(vas_text(&[0x2c13a0, 0x6ac13a0]), "0x2c13a0,0x6ac13a0");
         assert_eq!(vas_text(&[]), "-");
     }
@@ -1570,22 +1353,15 @@ mod tests {
         assert!(!Path::new(&format!("{tree}/{}", exe[0].seed_file())).exists(), "an .exe has no seed row, so no seed file");
     }
 
-    /// Issue #1395 (the args of a plugin row): `--reloc-seeds` and `--rva-tables FILE` reach fe-lift (module_row, gen-all), the hybrid's
-    /// fe-wasmgen (hyb_row) and the lists stage's fe-wasmgen (list_argv), with the table's path as the row gives it (the repository root).
+    /// Issue #1395 (the args of a plugin row): `--reloc-seeds` and `--rva-tables FILE` reach module_row and hyb_row, with the table's path as the row gives it (the repository root).
     #[test]
-    fn the_rva_table_args_of_a_row_reach_fe_lift_the_hybrid_and_the_lists_stage() {
+    fn the_rva_table_args_of_a_row_reach_module_and_hybrid() {
         let text = format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\nreal.lame.lame_x64.dll\tPlugins\\Fruity\\Effects\\Lame\\Lame_x64.dll\t本体\t{}\t10\tnone\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt\t-\n", "a".repeat(64));
         let d = parse_plugin("lame", &text).unwrap().remove(0);
         let want = ["--pdata", "--reloc-seeds", "--rva-tables", "lift/plugins/lame/rva-tables.txt"];
         assert_eq!(d.args, want);
         let row = module_row(&d, 0x6800000, None);
         assert!(row.contains("\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt --extra-imports "), "{row}");
-        assert_eq!(hyb_row(&d, 0x6800000), format!("{}\t{}\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt", d.key, d.rebased(0x6800000)));
-        let n0 = include_str!("../../../harness/hyb/n0.args");
-        let argv = list_argv("lift/out-app/plugins/work", "lift/out-app/plugins/work/x.6800000.dll", "lift/out-app/plugins/work/x.wasm", &d.args.join(" "), n0, "r.tsv");
-        assert_eq!(argv[0], "lift/out-app/plugins/work/fe-wasmgen");
-        assert!(argv.windows(want.len()).any(|w| w.iter().map(String::as_str).eq(want)), "{argv:?}");
-        assert_eq!(argv.last().map(String::as_str), Some("r.tsv"));
-        assert_eq!(argv.iter().filter(|a| a.as_str() == "--report").count(), 1);
+        assert_eq!(hyb_row(&d, 0x6800000, None), format!("{}\t{}\t--pdata --reloc-seeds --rva-tables lift/plugins/lame/rva-tables.txt", d.key, d.rebased(0x6800000)));
     }
 }
