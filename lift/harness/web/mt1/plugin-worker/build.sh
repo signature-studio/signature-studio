@@ -220,10 +220,14 @@ for f in "$RT"/fle_*.c; do RT_OBJS+=("$RTCACHE/$(basename "$f" .c).o"); done
 xargs -P "$JOBS" -n 3 bash -c 'cc_one "$0" "$1" "$2"' < "$WORK/compile.list" || fail compile "see the messages above"
 
 stage link-c
+NO_STACK_FIRST=()
+if "$WASM_LD" --help 2>/dev/null | grep -q -- '--no-stack-first'; then
+    NO_STACK_FIRST=(--no-stack-first)
+fi
 RUST_RT_FORCE="-u fle_reg_restore_saved -u fle_kept_file_put -u fle_kept_file_del -u fle_kept_dir_make -u fle_cursor_picture -u fle_cursor_load_named -u fle_icon_group_pick -u fle_res_version_block -u fle_res_version_block_of -u fle_res_cursor_group_ok -u fle_res_cursor_group_ok_at -u fle_imp_LockResource -u fle_rt_path_parse -u fle_rt_wild_match -u fle_rt_is_windows_device"
 ( ulimit -v 12582912; "$WASM_LD" \
     -o "$WORK/link/c_part.wasm" \
-    -Bstatic --no-entry --no-stack-first --no-check-features --import-undefined --allow-undefined \
+    -Bstatic --no-entry "${NO_STACK_FIRST[@]}" --no-check-features --import-undefined --allow-undefined \
     --initial-memory="$INITMEM" --max-memory="$MAXMEM" --export-memory \
     --global-base="$GLOBAL_BASE" -z stack-size=8388608 --table-base=1 --export-table \
     --export=__main_argc_argv --export=__wasm_call_ctors --export=_emscripten_stack_alloc --export=fflush \

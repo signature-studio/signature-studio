@@ -2,7 +2,6 @@
 lift/out-app/web/flengine6.wasm
 -Bstatic
 --no-entry
---no-stack-first
 --import-undefined
 --allow-undefined
 --import-memory

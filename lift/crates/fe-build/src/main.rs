@@ -478,6 +478,15 @@ fn build_interp() -> Result<(), String> {
     exec(&mut cmd, "cargo build fe-interp")
 }
 
+/// Probes whether `wasm-ld` accepts `--no-stack-first` (added in LLVM 21/22 when `--stack-first` became the default;
+/// LLVM 20 already defaults to non-stack-first and rejects the flag).
+fn wasm_ld_supports_no_stack_first(wasm_ld: &str) -> bool {
+    Command::new(wasm_ld)
+        .arg("--help")
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--no-stack-first"))
+}
+
 /// Bare wasm-ld link: strips `-Wl,` from `exports.rsp` into a response file, appends `libfe_interp.a` and the
 /// non-debug sysroot CRT/runtime archives, and invokes `wasm-ld` directly (zero `emcc`, zero JS glue).
 fn link_wasm(argv: &[String], exports_rsp: &str) -> Result<(), String> {
@@ -498,6 +507,9 @@ fn link_wasm(argv: &[String], exports_rsp: &str) -> Result<(), String> {
     fs::write(&ld_exports_path, ld_exports).map_err(|e| format!("{ld_exports_path}: {e}"))?;
 
     let mut all = argv.to_vec();
+    if wasm_ld_supports_no_stack_first(&all[0]) {
+        all.push("--no-stack-first".into());
+    }
     all.push("--no-check-features".into());
     all.push(format!("@{ld_exports_path}"));
     for sym in RUST_RT_FORCE_SYMS {
