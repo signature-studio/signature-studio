@@ -219,6 +219,12 @@ jobs:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: ${{ runner.temp }}/wasm-func-names.tsv.gz
+      - name: Upload built app/dist for PR preview
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: app-dist-engine-${{ github.sha }}
+          retention-days: 1
+          path: app/dist
       - name: Publish content-addressed engine bundle cache (reused by app-ci)
         uses: runs-on/cache/save@v5.0.7
         with:
@@ -279,8 +285,7 @@ jobs:
         with:
           sync-r2: "false"
           preview-name: pr-${{ github.event.pull_request.number }}
-          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
-          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          app-dist-artifact: app-dist-engine-${{ github.sha }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
   deploy:
