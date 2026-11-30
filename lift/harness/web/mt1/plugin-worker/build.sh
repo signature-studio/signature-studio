@@ -44,9 +44,9 @@ compute_key() {
             "$VST3A"/vst_host3a.c "$VST3A"/vst_env3a.c "$VST3A"/vst3a_imp.c "$VST3A"/vst_stream3a.c "$VST3A"/vst_msg3a.c "$VST3A"/vst_exc3a.c "$VST3A/vst3a.h" "$VST3A/wraps.txt" \
             "$LIFT/harness/image.c" "$HYB1/hybrid_glue.c" \
             "$RT"/fle_*.c "$RT"/fle_*.h \
-            "$LIFT/crates/fe-wasmgen/src"/*.rs "$LIFT/crates/fe-pe/src"/*.rs "$LIFT/crates/fe-decode/src"/*.rs
-        echo "$NAME $RMBASE m4c-direct-wasm-v1"
-        [ -f "$LIFT/target/wasm32-unknown-unknown/release/libfe_interp.a" ] && sha256sum "$LIFT/target/wasm32-unknown-unknown/release/libfe_interp.a" || echo "no-interp"
+            "$LIFT/crates/fe-wasmgen/src"/*.rs "$LIFT/crates/fe-pe/src"/*.rs "$LIFT/crates/fe-decode/src"/*.rs \
+            "$LIFT/crates/fe-rt-rust/src"/*.rs "$LIFT/crates/fe-interp/src"/*.rs
+        echo "$NAME $RMBASE m4c-direct-wasm-v2"
         cat "$HERE/seeds/$NAME.txt" 2> /dev/null || true
     } | sha256sum | cut -d' ' -f1
 }
@@ -104,8 +104,22 @@ rm -rf "$WORK/ext" "$WORK/check.json" "$WORK/check.err"
 
 stage tools
 find_toolchain
-cargo build --release --locked --manifest-path "$LIFT/Cargo.toml" -p fe-wasmgen -p fe-pe -p fe-decode > "$WORK/cargo.log" 2>&1 \
-    || { tail -20 "$WORK/cargo.log" >&2; fail tools "cargo build of fe-wasmgen, fe-pe, fe-decode"; }
+ST_CARGO_DIR="$RTCACHE_ROOT/cargo-st"
+(
+    flock 9
+    cargo build --release --locked --manifest-path "$LIFT/Cargo.toml" -p fe-wasmgen -p fe-pe -p fe-decode > "$WORK/cargo.log" 2>&1 \
+        || { tail -20 "$WORK/cargo.log" >&2; exit 1; }
+    CARGO_TARGET_DIR="$ST_CARGO_DIR" cargo rustc --release --locked --target wasm32-unknown-unknown \
+        --manifest-path "$LIFT/Cargo.toml" -p fe-rt-rust --lib -- \
+        -C target-feature=+bulk-memory,+mutable-globals -C opt-level=s -C panic=abort -C codegen-units=1 -C strip=debuginfo \
+        > "$WORK/cargo-rt.log" 2>&1 || { tail -20 "$WORK/cargo-rt.log" >&2; exit 1; }
+    CARGO_TARGET_DIR="$ST_CARGO_DIR/interp" RUSTFLAGS="-C target-feature=+bulk-memory,+mutable-globals,+simd128 -C panic=abort" \
+        cargo build --release --locked --target wasm32-unknown-unknown \
+        --manifest-path "$LIFT/crates/fe-interp/Cargo.toml" \
+        > "$WORK/cargo-interp.log" 2>&1 || { tail -20 "$WORK/cargo-interp.log" >&2; exit 1; }
+) 9>"$RTCACHE_ROOT/cargo.lock" || fail tools "cargo build of fe-wasmgen/fe-pe/fe-decode/fe-rt-rust/fe-interp"
+RUST_RT_LIB="$ST_CARGO_DIR/wasm32-unknown-unknown/release/libfe_rt_rust.a"
+INTERP_LIB="$ST_CARGO_DIR/interp/wasm32-unknown-unknown/release/libfe_interp.a"
 
 stage check
 node "$ROOT/tools/external-inputs/check.mjs" "$INST" > "$WORK/check.json" 2> "$WORK/check.err" \
@@ -206,23 +220,19 @@ for f in "$RT"/fle_*.c; do RT_OBJS+=("$RTCACHE/$(basename "$f" .c).o"); done
 xargs -P "$JOBS" -n 3 bash -c 'cc_one "$0" "$1" "$2"' < "$WORK/compile.list" || fail compile "see the messages above"
 
 stage link-c
-INTERP_ARGS=""
-if [ -f "$LIFT/target/wasm32-unknown-unknown/release/libfe_interp.a" ]; then
-    INTERP_ARGS="-u fle_interp_exec $LIFT/target/wasm32-unknown-unknown/release/libfe_interp.a"
-fi
+RUST_RT_FORCE="-u fle_reg_restore_saved -u fle_kept_file_put -u fle_kept_file_del -u fle_kept_dir_make -u fle_cursor_picture -u fle_cursor_load_named -u fle_icon_group_pick -u fle_res_version_block -u fle_res_version_block_of -u fle_res_cursor_group_ok -u fle_res_cursor_group_ok_at -u fle_imp_LockResource -u fle_rt_path_parse -u fle_rt_wild_match -u fle_rt_is_windows_device"
 ( ulimit -v 12582912; "$WASM_LD" \
     -o "$WORK/link/c_part.wasm" \
-    -Bstatic --no-entry --no-stack-first --import-undefined --allow-undefined \
+    -Bstatic --no-entry --no-stack-first --no-check-features --import-undefined --allow-undefined \
     --initial-memory="$INITMEM" --max-memory="$MAXMEM" --export-memory \
     --global-base="$GLOBAL_BASE" -z stack-size=8388608 --table-base=1 --export-table \
     --export=__main_argc_argv --export=__wasm_call_ctors --export=_emscripten_stack_alloc --export=fflush \
     --export-if-defined=main \
-    --export=fle_ctx --export=fle_teb --export=fle_mxcsr --export=fle_hyb_buf \
-    --export=fle_progress_count --export=fle_progress_limit --export=fle_landing_top --export=fle_dispatch_hook \
+    --export=fle_ctx --export=fle_teb --export=fle_dispatch_hook \
     $WRAPS_ALL @"$WORK/link/exports.rsp" \
     -mllvm -combiner-global-alias-analysis=false -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh -mllvm -disable-lsr \
     -Map "$WORK/link/link.map" \
-    "${RT_OBJS[@]}" "$WORK/h"/*.o $INTERP_ARGS \
+    "${RT_OBJS[@]}" "$WORK/h"/*.o $RUST_RT_FORCE "$RUST_RT_LIB" -u fle_interp_exec "$INTERP_LIB" \
     -L"$LIBDIR" -lstubs -lc -ldlmalloc -lemcc-legacysjlj -lclang_rt.builtins \
     > "$WORK/link/link.log" 2>&1 ) || { tail -30 "$WORK/link/link.log" >&2; fail link-c "wasm-ld"; }
 
@@ -233,12 +243,12 @@ map_addr() {
 }
 A_CTX=$(map_addr fle_ctx) || fail wasmgen-merge "fle_ctx missing from link.map"
 A_X=$(printf '0x%x' $((A_CTX + 0x200)))
+A_HYB_BUF=$(printf '0x%x' $((A_CTX + 0x300)))
+A_MXCSR=$(printf '0x%x' $((A_CTX + 0x340)))
+A_PROG_CNT=$(printf '0x%x' $((A_CTX + 0x348)))
+A_PROG_LIM=$(printf '0x%x' $((A_CTX + 0x350)))
+A_LANDING=$(printf '0x%x' $((A_CTX + 0x358)))
 A_TEB=$(map_addr fle_teb) || fail wasmgen-merge "fle_teb missing from link.map"
-A_MXCSR=$(map_addr fle_mxcsr) || fail wasmgen-merge "fle_mxcsr missing from link.map"
-A_HYB_BUF=$(map_addr fle_hyb_buf) || fail wasmgen-merge "fle_hyb_buf missing from link.map"
-A_PROG_CNT=$(map_addr fle_progress_count) || fail wasmgen-merge "fle_progress_count missing from link.map"
-A_PROG_LIM=$(map_addr fle_progress_limit) || fail wasmgen-merge "fle_progress_limit missing from link.map"
-A_LANDING=$(map_addr fle_landing_top) || fail wasmgen-merge "fle_landing_top missing from link.map"
 A_HOOK=$(map_addr fle_dispatch_hook) || fail wasmgen-merge "fle_dispatch_hook missing from link.map"
 
 "$FE/fe-wasmgen" "$PE" "$WORK/hyb/direct.wasm" --pdata --seeds "$WORK/rows/seeds.txt" \
