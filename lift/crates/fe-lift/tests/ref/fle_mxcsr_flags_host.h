@@ -27,7 +27,7 @@
 #define FLE_HX_MASKS 0x1F80u /* IM DM ZM OM UM PM */
 #define FLE_HX_FLAGS 0x003Fu /* IE DE ZE OE UE PE */
 
-extern uint32_t fle_mxcsr; /* defined by the pure runtime header (weak) or runtime/fle_mxcsr.c */
+extern _Thread_local uint32_t fle_mxcsr; /* defined by the pure runtime header (weak) or runtime/fle_mxcsr.c */
 
 static inline void fle_hx_unmasked(uint32_t raised) {
     fprintf(stderr, "fle: SSE floating-point exception unmasked in guest MXCSR (raised flags %#x, MXCSR %#x); #XM is not modelled\n",

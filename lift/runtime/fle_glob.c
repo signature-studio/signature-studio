@@ -10,18 +10,16 @@
 
 #include "fle_runtime.h"
 #include "fle_host.h"
+#include "fle_futex.h"
 #include "fle_imports.h"
 #include "fle_env.h"
 #include "fle_glob.h"
 
-static long fle_glob_owner_tid;
+static uint32_t fle_glob_lock;
 
 static void fle_glob_check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (fle_glob_owner_tid == 0) fle_glob_owner_tid = tid;
-    if (tid != fle_glob_owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 #define FLE_ERR_NOT_ENOUGH_MEMORY 8u
@@ -112,14 +110,22 @@ uint64_t fle_glob_fixed_count(void) { return fx_live; }
 /* #1382: LocalAlloc and FormatMessageW (ALLOCATE_BUFFER) blocks are fixed blocks too: on Windows the local and the global fixed blocks are one heap. */
 void fle_glob_fixed_add(void *p)
 {
-    if (p) fx_insert((uint64_t)(uintptr_t)p);
+    if (!p) return;
+    fle_spin_lock(&fle_glob_lock);
+    fx_insert((uint64_t)(uintptr_t)p);
+    fle_spin_unlock(&fle_glob_lock);
 }
 
 /* Frees the live fixed block h and returns 1; a value that is not a live fixed block frees nothing and returns 0 (the heap's free is not called with it). */
 int fle_glob_fixed_release(uint64_t h)
 {
-    if (!fx_has(h)) return 0;
+    fle_spin_lock(&fle_glob_lock);
+    if (!fx_has(h)) {
+        fle_spin_unlock(&fle_glob_lock);
+        return 0;
+    }
     fx_remove(h);
+    fle_spin_unlock(&fle_glob_lock);
     free((void *)(uintptr_t)h);
     return 1;
 }
@@ -205,8 +211,8 @@ void fle_imp_GlobalAlloc(void)
         fle_stop("GlobalAlloc", "uFlags has a bit that the page does not give a number for");
     if (movable) {
         fle_movable *o;
+        uint64_t h;
 
-        if (mv_n + 2 >= FLE_GLOBAL_REGION_SIZE / FLE_GLOBAL_HANDLE_STEP) fle_stop("GlobalAlloc", "movable handle region exhausted");
         p = NULL;
         if (bytes != 0) {
             p = !fle_host_size_fits(bytes) ? NULL : zero ? calloc(1, (size_t)bytes) : malloc((size_t)bytes);
@@ -216,11 +222,21 @@ void fle_imp_GlobalAlloc(void)
                 return;
             }
         }
+        fle_spin_lock(&fle_glob_lock);
+        if (mv_n + 2 >= FLE_GLOBAL_REGION_SIZE / FLE_GLOBAL_HANDLE_STEP) {
+            fle_spin_unlock(&fle_glob_lock);
+            free(p);
+            fle_stop("GlobalAlloc", "movable handle region exhausted");
+        }
         if (mv_n == mv_cap) {
             uint64_t nc = mv_cap ? mv_cap * 2 : 64;
             fle_movable *nm = realloc(mv, nc * sizeof *nm);
 
-            if (!nm) fle_stop("GlobalAlloc", "out of memory");
+            if (!nm) {
+                fle_spin_unlock(&fle_glob_lock);
+                free(p);
+                fle_stop("GlobalAlloc", "out of memory");
+            }
             mv = nm;
             mv_cap = nc;
         }
@@ -230,7 +246,9 @@ void fle_imp_GlobalAlloc(void)
         o->lock = 0;
         o->live = 1;
         mv_live++;
-        R[0] = FLE_GLOBAL_HANDLE_BASE + FLE_GLOBAL_HANDLE_STEP * mv_n;
+        h = FLE_GLOBAL_HANDLE_BASE + FLE_GLOBAL_HANDLE_STEP * mv_n;
+        fle_spin_unlock(&fle_glob_lock);
+        R[0] = h;
         return;
     }
     if (bytes == 0) bytes = 1;
@@ -240,7 +258,9 @@ void fle_imp_GlobalAlloc(void)
         R[0] = 0;
         return;
     }
+    fle_spin_lock(&fle_glob_lock);
     fx_insert((uint64_t)(uintptr_t)p);
+    fle_spin_unlock(&fle_glob_lock);
     R[0] = (uint64_t)(uintptr_t)p;
 }
 
@@ -253,23 +273,31 @@ void fle_imp_GlobalFree(void)
 {
     uint64_t h = R[1];
     fle_movable *o;
+    void *to_free = NULL;
 
     fle_glob_check_thread("GlobalFree");
     if (h == 0) {
         R[0] = 0;
         return;
     }
+    fle_spin_lock(&fle_glob_lock);
     o = mv_of(h);
     if (o) {
-        free(o->mem);
+        to_free = o->mem;
         o->mem = NULL;
         o->live = 0;
         mv_live--;
+        fle_spin_unlock(&fle_glob_lock);
+        free(to_free);
         R[0] = 0;
         return;
     }
-    if (!fx_has(h)) fle_stop("GlobalFree", "handle is not a live GlobalAlloc block (freed, from another allocator, or stray)");
+    if (!fx_has(h)) {
+        fle_spin_unlock(&fle_glob_lock);
+        fle_stop("GlobalFree", "handle is not a live GlobalAlloc block (freed, from another allocator, or stray)");
+    }
     fx_remove(h);
+    fle_spin_unlock(&fle_glob_lock);
     free((void *)(uintptr_t)h);
     R[0] = 0;
 }
@@ -280,22 +308,33 @@ void fle_imp_GlobalFree(void)
  * is left alone. An unknown handle stops the run. */
 void fle_imp_GlobalLock(void)
 {
-    uint64_t h = R[1];
+    uint64_t h = R[1], res;
     fle_movable *o;
 
     fle_glob_check_thread("GlobalLock");
+    fle_spin_lock(&fle_glob_lock);
     o = mv_of(h);
     if (o) {
         if (o->mem == NULL) {
+            fle_spin_unlock(&fle_glob_lock);
             R[0] = 0;
             return;
         }
-        if (o->lock == UINT32_MAX) fle_stop("GlobalLock", "lock count overflow");
+        if (o->lock == UINT32_MAX) {
+            fle_spin_unlock(&fle_glob_lock);
+            fle_stop("GlobalLock", "lock count overflow");
+        }
         o->lock++;
-        R[0] = (uint64_t)(uintptr_t)o->mem;
+        res = (uint64_t)(uintptr_t)o->mem;
+        fle_spin_unlock(&fle_glob_lock);
+        R[0] = res;
         return;
     }
-    if (!fx_has(h)) fle_stop("GlobalLock", "handle is not a live GlobalAlloc object");
+    if (!fx_has(h)) {
+        fle_spin_unlock(&fle_glob_lock);
+        fle_stop("GlobalLock", "handle is not a live GlobalAlloc object");
+    }
+    fle_spin_unlock(&fle_glob_lock);
     R[0] = h;
 }
 
@@ -309,23 +348,31 @@ void fle_imp_GlobalUnlock(void)
     fle_movable *o;
 
     fle_glob_check_thread("GlobalUnlock");
+    fle_spin_lock(&fle_glob_lock);
     o = mv_of(h);
     if (o) {
         if (o->lock == 0) {
+            fle_spin_unlock(&fle_glob_lock);
             fle_set_last_error(FLE_ERR_NOT_LOCKED);
             R[0] = 0;
             return;
         }
         o->lock--;
         if (o->lock == 0) {
+            fle_spin_unlock(&fle_glob_lock);
             fle_set_last_error(0);
             R[0] = 0;
             return;
         }
+        fle_spin_unlock(&fle_glob_lock);
         R[0] = 1;
         return;
     }
-    if (!fx_has(h)) fle_stop("GlobalUnlock", "handle is not a live GlobalAlloc object");
+    if (!fx_has(h)) {
+        fle_spin_unlock(&fle_glob_lock);
+        fle_stop("GlobalUnlock", "handle is not a live GlobalAlloc object");
+    }
+    fle_spin_unlock(&fle_glob_lock);
     R[0] = 1;
 }
 

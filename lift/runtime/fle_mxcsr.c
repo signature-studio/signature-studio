@@ -6,7 +6,7 @@
 #include "fle_runtime.h"
 #include "fle_mxcsr.h"
 
-uint32_t fle_mxcsr = 0x1F80;
+_Thread_local uint32_t fle_mxcsr = 0x1F80;
 
 #ifdef FLE_MX_STATS
 /* Measurement only (decision 0143; -DFLE_MX_STATS in a build that is not timed: a test instrumentation, the product defines it never): how often the fast path

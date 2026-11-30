@@ -17,15 +17,9 @@
 /* Issue #1391: the registered images (fle_vmap.c). Weak: a link without fle_vmap.c (the sysinfo tests) counts no image. */
 uint64_t fle_vmap_image_bytes(void) __attribute__((weak));
 
-/* Same rule as the other runtime files: the first caller owns the state, another thread stops the run. */
-static long fle_sysinfo_owner_tid;
-
 static void fle_sysinfo_check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (fle_sysinfo_owner_tid == 0) fle_sysinfo_owner_tid = tid;
-    if (tid != fle_sysinfo_owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 /* MSDN GetNativeSystemInfo: "If the function is called from a 64-bit application, it is equivalent to the

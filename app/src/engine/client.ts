@@ -123,7 +123,7 @@ export class EngineClient {
     r.onerror = (ev) => this.events.error('render', `${ev.message || 'the render Worker raised an error'} (${ev.filename}:${ev.lineno})`);
     r.onmessageerror = () => this.events.error('render', 'a message from the render Worker could not be deserialised');
     const ready = new Promise<void>((res) => { this.readyResolve = res; });
-    const transfer: Transferable[] = [assets.seed, assets.glue, assets.dll].filter((b): b is Uint8Array => b !== null).map((b) => b.buffer as ArrayBuffer);
+    const transfer: Transferable[] = [assets.seed, assets.glue, assets.dll].filter((b): b is Uint8Array => b != null).map((b) => b.buffer as ArrayBuffer);
     const off = this.events.deskCanvas().transferControlToOffscreen();
     const sab = newRingBuffer();
     this.ring = new RingWriter(sab);

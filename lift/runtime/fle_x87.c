@@ -13,8 +13,8 @@
 
 typedef unsigned __int128 u128;
 
-fle_f80 fle_x87_r[8];
-uint8_t fle_x87_mmx_active __attribute__((weak)) = 0;
+_Thread_local fle_f80 fle_x87_r[8];
+_Thread_local uint8_t fle_x87_mmx_active __attribute__((weak)) = 0;
 
 #define EX_IE 0x01u
 #define EX_DE 0x02u
@@ -44,8 +44,8 @@ typedef struct {
     uint64_t m;
 } rr;
 
-static unsigned X; /* exceptions raised by the current instruction */
-static int keep_snan; /* arithmetic memory operands: an SNaN stays signaling for the NaN rules */
+static _Thread_local unsigned X; /* exceptions raised by the current instruction */
+static _Thread_local int keep_snan; /* arithmetic memory operands: an SNaN stays signaling for the NaN rules */
 
 static const fle_f80 INDEF = { UINT64_C(0xC000000000000000), 0xFFFF };
 

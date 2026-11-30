@@ -49,10 +49,13 @@ const FIRST_FD = 3, MAX_FDS = 1024;
 
 /** the Emscripten versions whose system-call ABI (struct stat layout, errno numbers, import names) this file implements */
 export const SUPPORTED_EMSCRIPTEN: readonly string[] = ['6.0.12'];
+/** all hostFilesAbi identifiers accepted by the zero-Emscripten runtime and legacy bundles */
+export const SUPPORTED_HOST_FILES_ABI: readonly string[] = ['crucible-wasm-v1', ...SUPPORTED_EMSCRIPTEN.map((v) => `emscripten-${v}`)];
+export function isSupportedHostFilesAbi(abi: string): boolean { return SUPPORTED_HOST_FILES_ABI.includes(abi); }
 /** the imports this file replaces */
 export const HANDLED_IMPORTS: readonly string[] = ['__syscall_openat', '__syscall_stat64', '__syscall_lstat64', '__syscall_newfstatat', '__syscall_fstat64', 'fd_read', 'fd_pread', 'fd_seek', 'fd_close'];
-/** system-call imports that the glue's own function answers and that touch no host file (stdout / stderr, fcntl and ioctl on a descriptor of a stream, the environment, the clock, exit) */
-const HARMLESS_IMPORTS: readonly string[] = ['fd_write', '__syscall_fcntl64', '__syscall_ioctl', 'proc_exit', 'clock_time_get', 'environ_sizes_get', 'environ_get'];
+/** system-call imports that the runtime answers and that touch no host file (stdout / stderr, fcntl and ioctl on a descriptor of a stream, argv/environ, the clock, exit) */
+const HARMLESS_IMPORTS: readonly string[] = ['fd_write', '__syscall_fcntl64', '__syscall_ioctl', 'proc_exit', 'clock_time_get', 'environ_sizes_get', 'environ_get', 'args_sizes_get', 'args_get'];
 
 /** the imports of the engine wasm from the system-call layer (__syscall_*, fd_*, path_*, sock_*) that are neither handled nor known to be harmless: a bundle that has any is refused by name */
 export function unsupportedImports(module: WebAssembly.Module): string[] {
@@ -175,7 +178,7 @@ export class HostFiles {
   private heap(): { u8: Uint8Array; dv: DataView } {
     const mem = this.memory();
     if (!mem) throw new Error('the engine memory is not there yet');
-    if (mem.buffer !== this.buf) { this.buf = mem.buffer; this.u8 = new Uint8Array(mem.buffer); this.dv = new DataView(mem.buffer); }
+    if (mem.buffer !== this.buf || this.u8.byteLength !== mem.buffer.byteLength) { this.buf = mem.buffer; this.u8 = new Uint8Array(mem.buffer); this.dv = new DataView(mem.buffer); }
     return { u8: this.u8, dv: this.dv };
   }
 

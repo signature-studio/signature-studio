@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
-import { FruityEngine, type CreateModule, type FruityAssets, type FruityHost } from '../../src/engine/fruity.ts';
+import { FruityEngine, type FruityAssets, type FruityHost } from '../../src/engine/fruity.ts';
 import { HostFiles, HostFilesUnsupported, hostPackFromBytes, hostPackFromSource, installHostFiles, MemorySource, SUPPORTED_EMSCRIPTEN, unsupportedImports, type ByteSource } from '../../src/engine/hostfiles.ts';
 
 // The libc side is played by hand: the arguments are what Emscripten's musl passes to the imports (pointers into the engine's memory, offsets as BigInt).
@@ -241,46 +241,46 @@ const newFormat = (): Manifest => ({
 });
 
 describe('FruityEngine with host files', () => {
-  it('needs no FS: the packs are mounted under root, the imports are replaced before instantiation, the environment is set, and the stats are reported', async () => {
+  it('needs no Emscripten glue or FS: packs mount under root, host file syscalls read directly into WASM memory, and stats are reported', async () => {
     const dll = hostPackFromBytes(buildPack([{ path: 'FLEngine_x64.dll', data: new Uint8Array([9, 8, 7, 6]) }]));
     const seed = hostPackFromBytes(buildPack([{ path: 'seed/l.tsv', data: new Uint8Array([1, 2]) }]));
-    const assets: FruityAssets = { module: await WebAssembly.compile(MIN_ENGINE), glue: new Uint8Array([1]), seed, dll };
+    const assets: FruityAssets = { module: await WebAssembly.compile(MIN_ENGINE), seed, dll };
     const marks: Array<[string, Record<string, unknown> | undefined]> = [];
     const h: FruityHost = { mark: (n, d) => { marks.push([n, d]); }, stdout: () => {}, stderr: () => {}, log: () => {}, idle: () => {} };
-    const env: Record<string, string> = {};
+    const eng = await FruityEngine.create(newFormat(), assets, h);
     let seenFd = -1, seenBytes = -1;
-    const create: CreateModule = async (opts) => {
-      opts.ENV = env;
-      const glueFns = { fd_write: () => 0, fd_read: () => 52 };
-      const imports = { env: glueFns, wasi_snapshot_preview1: glueFns } as unknown as WebAssembly.Imports;
-      await new Promise<void>((res) => { opts.instantiateWasm(imports, () => res()); });
-      for (const f of opts.preRun) f();
-      opts.onRuntimeInitialized();
-      // the engine's first act: open its DLL and read it
-      const sc = glueFns as unknown as Record<string, (...a: unknown[]) => number>;
-      const mem = eng.memory!;
-      new Uint8Array(mem.buffer).set(new TextEncoder().encode('/data/FLEngine_x64.dll\0'), 64);
-      seenFd = sc.__syscall_openat!(-100, 64, 0, 0)!;
-      const dv = new DataView(mem.buffer);
-      dv.setUint32(256, 512, true); dv.setUint32(260, 16, true);
-      sc.fd_read!(seenFd, 256, 1, 300);
-      seenBytes = dv.getUint32(300, true);
-      expect([...new Uint8Array(mem.buffer, 512, 4)]).toEqual([9, 8, 7, 6]);
-      opts.fleIdle(1, 5, 0);
-      opts.onExit(0);
+    // Intercept main_start (after instantiation and mountPack, before teardown) to exercise the live WasmRuntime syscall imports directly.
+    const origMark = h.mark;
+    h.mark = (n, d) => {
+      origMark(n, d);
+      if (n === 'main_start') {
+        const mem = eng.memory!;
+        const sc = eng.runtime.imports.env as Record<string, (...a: unknown[]) => number>;
+        const wasi = eng.runtime.imports.wasi_snapshot_preview1 as Record<string, (...a: unknown[]) => number>;
+        new Uint8Array(mem.buffer).set(new TextEncoder().encode('/data/FLEngine_x64.dll\0'), 64);
+        seenFd = sc.__syscall_openat!(-100, 64, 0, 0)!;
+        const dv = new DataView(mem.buffer);
+        dv.setUint32(256, 512, true); dv.setUint32(260, 16, true);
+        wasi.fd_read!(seenFd, 256, 1, 300);
+        seenBytes = dv.getUint32(300, true);
+        expect([...new Uint8Array(mem.buffer, 512, 4)]).toEqual([9, 8, 7, 6]);
+        // Trigger first idle callback and verify host_files_released + stats
+        const p = eng.runtime.enterIdle(5, 0);
+        eng.deliver(-1);
+        void p;
+        wasi.proc_exit!(0);
+      }
     };
-    const eng = await FruityEngine.create(newFormat(), assets, h, async () => create);
     expect(await eng.run()).toEqual({ kind: 'exit', code: 0 });
     expect(seenFd).toBe(3);
     expect(seenBytes).toBe(4);
-    expect(env).toEqual({ FLE_VFS_SEED_ROOT: '/data/seed' });
     const ready = marks.find(([n]) => n === 'files_ready')![1]!;
     expect(ready).toMatchObject({ how: 'packs-v1', dllFiles: 1, dllBytes: 4, seedFiles: 1, seedBytes: 2 });
     const idle = marks.find(([n]) => n === 'idle')![1]!;
     expect((idle.hostFiles as { opens: number; bytes: number })).toMatchObject({ opens: 1, bytes: 4 });
     expect(eng.hostFileStats).toMatchObject({ opens: 1, bytes: 4, filesOpened: 1 });
-    expect(eng.hostFiles!.fileCount).toBe(0);   // the files are forgotten when the engine has ended
-    expect(marks.map(([n]) => n)).toContain('host_files_released');   // the first idle lets the packs go
+    expect(eng.hostFiles.fileCount).toBe(0);   // the files are forgotten when the engine has ended
+    expect(marks.map(([n]) => n)).toContain('host_files_released');
   });
 });
 
@@ -308,18 +308,20 @@ describe('FruityEngine: the packs stay after the first idle (Issue #1357)', () =
     const marks: string[] = [];
     const h: FruityHost = { mark: (n) => { marks.push(n); }, stdout: () => {}, stderr: () => {}, log: () => {}, idle: () => {} };
     let after = '';
-    const create: CreateModule = async (opts) => {
-      opts.ENV = {};
-      const fns = { fd_write: () => 0 };
-      await new Promise<void>((res) => { opts.instantiateWasm({ env: fns, wasi_snapshot_preview1: fns } as unknown as WebAssembly.Imports, () => res()); });
-      for (const f of opts.preRun) f();
-      opts.fleIdle(1, 1, 0);
-      const mem = eng.memory!;
-      new Uint8Array(mem.buffer).set(new TextEncoder().encode('/data/FLEngine_x64.dll\0'), 64);
-      try { after = String((fns as unknown as Record<string, (...a: unknown[]) => unknown>).__syscall_openat!(-100, 64, 0, 0)); } catch (e) { after = (e as Error).name; }
-      opts.onExit(0);
+    const eng = await FruityEngine.create(newFormat(), { module: await WebAssembly.compile(MIN_ENGINE), seed, dll }, h);
+    const origMark = h.mark;
+    h.mark = (n) => {
+      origMark(n);
+      if (n === 'main_start') {
+        const sc = eng.runtime.imports.env as Record<string, (...a: unknown[]) => unknown>;
+        const p = eng.runtime.enterIdle(1, 0);
+        eng.deliver(-1);
+        void p;
+        const mem = eng.memory!;
+        new Uint8Array(mem.buffer).set(new TextEncoder().encode('/data/FLEngine_x64.dll\0'), 64);
+        try { after = String(sc.__syscall_openat!(-100, 64, 0, 0)); } catch (e) { after = (e as Error).name; }
+      }
     };
-    const eng = await FruityEngine.create(newFormat(), { module: await WebAssembly.compile(MIN_ENGINE), glue: new Uint8Array([1]), seed, dll }, h, async () => create);
     await eng.run();
     expect(marks).toContain('host_files_released');
     expect(after).toBe('3');   // the first descriptor: the DLL pack's file is still there after the release
@@ -349,18 +351,16 @@ describe('FruityEngine: the packs stay after the first idle (Issue #1357)', () =
 
 describe('FruityEngine refuses a bundle whose file calls it cannot answer', () => {
   const host = (): FruityHost => ({ mark: () => {}, stdout: () => {}, stderr: () => {}, log: () => {}, idle: () => {} });
-  const assetsFor = async (module: WebAssembly.Module): Promise<FruityAssets> => ({ module, glue: new Uint8Array([1]), seed: hostPackFromBytes(buildPack([])), dll: hostPackFromBytes(buildPack([])) });
-  it('another Emscripten version: stopped before the glue is loaded, with the versions named', async () => {
+  const assetsFor = async (module: WebAssembly.Module): Promise<FruityAssets> => ({ module, seed: hostPackFromBytes(buildPack([])), dll: hostPackFromBytes(buildPack([])) });
+  it('another ABI version: stopped before instantiation, with the supported ABIs named', async () => {
     const m = newFormat();
     (m.engine.options as { hostFilesAbi: string }).hostFilesAbi = 'emscripten-7.1.0';
-    let imported = false;
-    await expect(FruityEngine.create(m, await assetsFor(await WebAssembly.compile(MIN_ENGINE)), host(), async () => { imported = true; return (async () => undefined) as CreateModule; })).rejects.toThrow(/linked by emscripten-7\.1\.0.*written for emscripten-6\.0\.12/);
-    expect(imported).toBe(false);
+    await expect(FruityEngine.create(m, await assetsFor(await WebAssembly.compile(MIN_ENGINE)), host())).rejects.toThrow(/linked by emscripten-7\.1\.0.*crucible-wasm-v1.*emscripten-6\.0\.12/);
   });
   it('a wasm that imports a system call the file layer does not know: stopped by the name of the import', async () => {
     const enc = (t: string) => [t.length, ...new TextEncoder().encode(t)];
     const imp = [1, ...enc('env'), ...enc('__syscall_mkdirat'), 0, 0];
     const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 2, imp.length, ...imp]);
-    await expect(FruityEngine.create(newFormat(), await assetsFor(await WebAssembly.compile(bytes)), host(), async () => (async () => undefined) as CreateModule)).rejects.toThrow(/imports __syscall_mkdirat/);
+    await expect(FruityEngine.create(newFormat(), await assetsFor(await WebAssembly.compile(bytes)), host())).rejects.toThrow(/imports __syscall_mkdirat/);
   });
 });

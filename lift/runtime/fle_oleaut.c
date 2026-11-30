@@ -16,14 +16,9 @@
 #include "fle_ptrmap.h"
 #include "fle_oleaut.h"
 
-static long owner_tid;
-
 static void check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-
-    if (owner_tid == 0) owner_tid = tid;
-    if (tid != owner_tid) fle_stop(api, "called from a second thread, not supported");
+    (void)api;
 }
 
 /* VARENUM (Microsoft Learn: VARENUM). */

@@ -14,7 +14,6 @@
 #ifndef __EMSCRIPTEN__
 #error "fruity_surface.c is the wasm build of the FRUITY-on harness (build_nmod_wasm.sh FRUITY=1)"
 #endif
-#include <emscripten.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -56,9 +55,8 @@ static const fle_rsurf *view_of[CAP];
 static uint32_t used;
 static int first_event_done;
 
-EM_JS(void, fle_js_surface_event, (int kind, unsigned lid, unsigned pixels, unsigned w, unsigned h, unsigned stride), {
-    if (typeof Module !== 'undefined' && typeof Module.fleSurfaceEvent === 'function') Module.fleSurfaceEvent(kind, lid, pixels, w, h, stride);
-});
+/* Host-imported surface event callback provided by app/src/engine/wasm-runtime.ts (env.fle_js_surface_event). */
+extern void fle_js_surface_event(int kind, unsigned lid, unsigned pixels, unsigned w, unsigned h, unsigned stride);
 
 static void init_table(void) {
     if (T.magic) return;

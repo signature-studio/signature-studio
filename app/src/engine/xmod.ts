@@ -3,7 +3,15 @@
 // It is instantiated when the guest first asks for its real module: the engine calls fle_xmod_load (lift/harness/two/main_two.c, fle_realmod_map_image) with the DLL's path, and the module's bytes are
 // the lazy file <root>/<DLL stem>.wasm. The engine Worker runs the wasm synchronously, so the bytes are read in place (lazy-file.ts waits for them), and the module is compiled and instantiated in the same call.
 // A DLL with no such file is left alone (fle_xmod_load returns 0). Every failure throws: the engine's call stops by the error, never with a guessed answer.
-import type { LazyFileSource } from './lazy-file.ts';
+import type { LazyFileShared, LazyFileSource } from './lazy-file.ts';
+
+export interface XmodSyncDescriptor {
+  root: string;
+  lazy: LazyFileShared[];
+  syncSab: SharedArrayBuffer;
+}
+
+const XMOD_SYNC_WORDS = 1024;
 
 type Fn = () => void;
 type DispatchFn = (va: number, countProgress: number) => number;
@@ -104,12 +112,83 @@ export class XmodLoader {
   private readonly lazy: LazyFileSource[];
   private readonly engineExports: () => Record<string, unknown> | null;
   private readonly memory: () => WebAssembly.Memory | null;
+  private readonly syncSab: SharedArrayBuffer;
+  private readonly syncView: Int32Array;
+  private localSynced = 0;
 
-  constructor(root: string, lazy: LazyFileSource[], engineExports: () => Record<string, unknown> | null, memory: () => WebAssembly.Memory | null) {
+  constructor(
+    root: string,
+    lazy: LazyFileSource[],
+    engineExports: () => Record<string, unknown> | null,
+    memory: () => WebAssembly.Memory | null,
+    syncSab?: SharedArrayBuffer,
+  ) {
     this.root = root;
     this.lazy = lazy;
     this.engineExports = engineExports;
     this.memory = memory;
+    this.syncSab = syncSab ?? new SharedArrayBuffer(XMOD_SYNC_WORDS * 4);
+    this.syncView = new Int32Array(this.syncSab);
+  }
+
+  /** Shared descriptor handed to dedicated OS Web Worker pthreads so they can mirror every loaded xmod. */
+  getSyncDescriptor(): XmodSyncDescriptor {
+    return {
+      root: this.root,
+      lazy: this.lazy.map((f) => f.shared),
+      syncSab: this.syncSab,
+    };
+  }
+
+  private instantiateLazyIndex(lazyIdx: number): boolean {
+    const src = this.lazy[lazyIdx];
+    if (!src) return false;
+    const wasmPath = `${this.root}/${src.path}`;
+    if (this.loaded.has(wasmPath)) return false;
+    const ex = this.engineExports();
+    if (!ex) throw new Error('xmod: the engine has no exports yet');
+    const code = new Uint8Array(src.size);
+    if (src.readInto(code, 0) !== src.size) throw new Error(`xmod: ${wasmPath} is shorter than its manifest size`);
+    const mod = new WebAssembly.Module(code);
+    const c: Record<string, unknown> = {};
+    for (const i of WebAssembly.Module.imports(mod)) {
+      if (i.module !== 'c') throw new Error(`xmod: ${wasmPath} imports ${i.module}.${i.name}; only the engine's exports (module c) are supplied`);
+      // the link wraps some imports (link.rsp --wrap): a reference to the name goes to its __wrap_ function, as in the engine
+      const v = ex[i.name] ?? ex[`__wrap_${i.name}`];
+      if (v === undefined) throw new Error(`xmod: ${wasmPath} imports c.${i.name}, which the engine does not export`);
+      c[i.name] = v;
+    }
+    const inst = new WebAssembly.Instance(mod, { c } as WebAssembly.Imports);
+    const xmodCall = inst.exports.xmod_call;
+    if (typeof xmodCall === 'function' && this.dispatchTable && this.dispatchCount) {
+      const idx = this.dispatchCount.value as number;
+      if (idx >= this.dispatchTable.length) this.dispatchTable.grow(Math.max(256, this.dispatchTable.length));
+      this.dispatchTable.set(idx, xmodCall);
+      this.dispatchCount.value = idx + 1;
+    }
+    if (this.table) {
+      for (const [k, v] of Object.entries(inst.exports)) {
+        const slot = this.slots.get(k);
+        if (slot !== undefined && typeof v === 'function') this.table.set(slot, v);
+      }
+    }
+    this.loaded.add(wasmPath);
+    return true;
+  }
+
+  /** Synchronizes any xmod plugins loaded on Worker #1 since the last check (single relaxed atomic load on the fast path). */
+  syncFromShared(): number {
+    const count = Atomics.load(this.syncView, 0);
+    if (count <= this.localSynced) return 0;
+    let added = 0;
+    while (this.localSynced < count) {
+      const lazyIdx = Atomics.load(this.syncView, 1 + this.localSynced);
+      this.localSynced++;
+      if (lazyIdx >= 0 && lazyIdx < this.lazy.length && this.instantiateLazyIndex(lazyIdx)) {
+        added++;
+      }
+    }
+    return added;
   }
 
   /** Bind the engine's single pure-Wasm separate-plugin dispatcher (`env.fle_xmod_dispatch_imp`), with zero JS frames. */
@@ -142,35 +221,16 @@ export class XmodLoader {
     const dll = new TextDecoder().decode(bytes.slice(ptr, end));
     const wasmPath = dll.replace(/\.dll$/i, '.wasm');
     if (wasmPath === dll) return 0;
-    const src = this.lazy.find((f) => `${this.root}/${f.path}` === wasmPath);
-    if (!src) return 0;
+    const lazyIdx = this.lazy.findIndex((f) => `${this.root}/${f.path}` === wasmPath);
+    if (lazyIdx < 0) return 0;
     if (this.loaded.has(wasmPath)) return 1;
-    const code = new Uint8Array(src.size);
-    if (src.readInto(code, 0) !== src.size) throw new Error(`xmod: ${wasmPath} is shorter than its manifest size`);
-    const mod = new WebAssembly.Module(code);
-    const c: Record<string, unknown> = {};
-    for (const i of WebAssembly.Module.imports(mod)) {
-      if (i.module !== 'c') throw new Error(`xmod: ${wasmPath} imports ${i.module}.${i.name}; only the engine's exports (module c) are supplied`);
-      // the link wraps some imports (link.rsp --wrap): a reference to the name goes to its __wrap_ function, as in the engine
-      const v = ex[i.name] ?? ex[`__wrap_${i.name}`];
-      if (v === undefined) throw new Error(`xmod: ${wasmPath} imports c.${i.name}, which the engine does not export`);
-      c[i.name] = v;
+    this.instantiateLazyIndex(lazyIdx);
+    const count = Atomics.load(this.syncView, 0);
+    if (count + 1 < XMOD_SYNC_WORDS) {
+      Atomics.store(this.syncView, 1 + count, lazyIdx);
+      Atomics.store(this.syncView, 0, count + 1);
+      this.localSynced = Math.max(this.localSynced, count + 1);
     }
-    const inst = new WebAssembly.Instance(mod, { c } as WebAssembly.Imports);
-    const xmodCall = inst.exports.xmod_call;
-    if (typeof xmodCall === 'function' && this.dispatchTable && this.dispatchCount) {
-      const idx = this.dispatchCount.value as number;
-      if (idx >= this.dispatchTable.length) this.dispatchTable.grow(Math.max(256, this.dispatchTable.length));
-      this.dispatchTable.set(idx, xmodCall);
-      this.dispatchCount.value = idx + 1;
-    }
-    if (this.table) {
-      for (const [k, v] of Object.entries(inst.exports)) {
-        const slot = this.slots.get(k);
-        if (slot !== undefined && typeof v === 'function') this.table.set(slot, v);
-      }
-    }
-    this.loaded.add(wasmPath);
     return 1;
   }
 }

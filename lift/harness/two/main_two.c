@@ -54,6 +54,7 @@ void fruity_add_image(uint64_t base, uint64_t size) __attribute__((weak));
  * import is missing in a link that has no separate module. Weak: a build without the import keeps building (the native harness). */
 int fle_xmod_load(const char *dll_path) __attribute__((weak));
 void fle_thread_set_priorities(int on) __attribute__((weak));
+void fle_asio_seed_environment(void) __attribute__((weak));
 
 void fle_host_on_idle(void)
 {
@@ -261,6 +262,8 @@ int main(int argc, char **argv) {
     /* FLE_REG_SEED=<list>[:<list>...] (decision 0116, provisional): values written to the virtual registry before the guest runs. Compiled only into
      * a FRUITY build. Unset: reg_seed_from_env returns 0 and does nothing. R[] is put back as it was. */
     if (reg_seed_from_env() != 0) return 2;
+    /* Virtual ASIO driver registration and default device selection (before saved HKCU replay so user switches persist). */
+    if (fle_asio_seed_environment) fle_asio_seed_environment();
     /* Issue #1383: the HKCU values the page saved are replayed after the seed (a saved value replaces the seed's); the page's library only (fle_reg.c) */
     fle_reg_restore_saved();
     /* FLE_AUTH_CLAIMS=<tsv> (decision 0117, provisional): the claims of tools/authenticode_check.py registered with the runtime under their guest paths. Compiled only

@@ -1,0 +1,283 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  DATA_OFFSET,
+  IN_DATA_OFFSET,
+  IN_DEFAULT_CAP,
+  IN_MAGIC_VALUE,
+  IN_W,
+  IN_WORDS,
+  inputRingBytes,
+  makeInputRingBuffer,
+  makeRingBuffer,
+  STATE_PLAYING,
+  W,
+} from '../../src/audio/ring-layout.ts';
+import { onAudioMessage } from '../../src/audio/worker-hook.ts';
+import { PageAudio } from '../../src/audio/page-audio.ts';
+import { WasmRuntime } from '../../src/engine/wasm-runtime.ts';
+
+const WORKLET_SRC = fs.readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/audio/fle-out.worklet.js'),
+  'utf8',
+);
+
+interface WorkletProc {
+  process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
+}
+
+function makeWorkletWithInput(cap = 4096, inCap = 1024, rate = 44100) {
+  const sab = makeRingBuffer(cap, rate);
+  const inSab = makeInputRingBuffer(inCap, rate);
+  const scope = { currentFrame: 0, currentTime: 0 };
+  class Base {
+    port = { onmessage: null as ((ev: MessageEvent) => void) | null, postMessage() {} };
+  }
+  let Registered: new (o: unknown) => WorkletProc = undefined as never;
+  const fn = new Function(
+    'AudioWorkletProcessor',
+    'registerProcessor',
+    'sampleRate',
+    'scope',
+    `
+    Object.defineProperty(globalThis, 'currentFrame', { get: () => scope.currentFrame, configurable: true });
+    Object.defineProperty(globalThis, 'currentTime', { get: () => scope.currentTime, configurable: true });
+    ${WORKLET_SRC}`,
+  );
+  fn(Base, (_n: string, c: new (o: unknown) => WorkletProc) => { Registered = c; }, rate, scope);
+  const proc = new Registered({
+    processorOptions: { sab, dataOffset: DATA_OFFSET, cap, inSab, inCap, inDataOffset: IN_DATA_OFFSET },
+  });
+  return {
+    proc,
+    sab,
+    inSab,
+    h: new Int32Array(sab, 0, 32),
+    d: new Float32Array(sab, DATA_OFFSET, cap * 2),
+    ih: new Int32Array(inSab, 0, IN_WORDS),
+    inL: new Float32Array(inSab, IN_DATA_OFFSET, inCap),
+    inR: new Float32Array(inSab, IN_DATA_OFFSET + inCap * 4, inCap),
+  };
+}
+
+describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () => {
+  it('makeInputRingBuffer initializes planar Float32 header words and validates power-of-two capacity', () => {
+    expect(inputRingBytes(1024)).toBe(IN_DATA_OFFSET + 1024 * 8);
+    expect(() => makeInputRingBuffer(1000)).toThrow();
+    const sab = makeInputRingBuffer(IN_DEFAULT_CAP, 44100);
+    const h = new Int32Array(sab, 0, IN_WORDS);
+    expect(h[IN_W.CAP]).toBe(IN_DEFAULT_CAP);
+    expect(h[IN_W.RATE]).toBe(44100);
+    expect(h[IN_W.CHANNELS]).toBe(2);
+    expect(h[IN_W.MAGIC]).toBe(IN_MAGIC_VALUE);
+    expect(h[IN_W.ACTIVE]).toBe(0);
+  });
+
+  it('PageAudio exposes inSab on initMessage and Worker hook forwards it cleanly', () => {
+    const audio = new PageAudio({ capFrames: 4096, workletUrl: '/w.js' });
+    const msg = audio.initMessage();
+    expect(msg.inSab).toBe(audio.inSab);
+    expect(msg.inCap).toBe(IN_DEFAULT_CAP);
+    expect(msg.inDataOffset).toBe(IN_DATA_OFFSET);
+    const scope: { fleAudioSab?: Record<string, unknown>; postMessage(m: unknown): void } = { postMessage() {} };
+    expect(onAudioMessage(msg, scope as never)).toBe(true);
+    expect(scope.fleAudioSab).toEqual({
+      sab: audio.sab,
+      cap: 4096,
+      dataOffset: DATA_OFFSET,
+      inSab: audio.inSab,
+      inCap: IN_DEFAULT_CAP,
+      inDataOffset: IN_DATA_OFFSET,
+    });
+  });
+
+  it('fle-out.worklet captures stereo and mono live inputs into planar Float32 input ring with wrap-around', () => {
+    const w = makeWorkletWithInput(4096, 512, 44100);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+
+    // Unconnected input: leaves IN_W.ACTIVE = 0 and IN_W.WR = 0
+    w.proc.process([[]], [[outL, outR]]);
+    expect(Atomics.load(w.ih, IN_W.ACTIVE)).toBe(0);
+    expect(Atomics.load(w.ih, IN_W.WR)).toBe(0);
+
+    // Connected stereo input across 5 quanta (640 frames > 512 cap -> exercises wrap-around)
+    for (let q = 0; q < 5; q++) {
+      const inL = new Float32Array(128);
+      const inR = new Float32Array(128);
+      for (let i = 0; i < 128; i++) {
+        inL[i] = (q * 128 + i) * 0.001;
+        inR[i] = -(q * 128 + i) * 0.001;
+      }
+      w.proc.process([[inL, inR]], [[outL, outR]]);
+    }
+    expect(Atomics.load(w.ih, IN_W.ACTIVE)).toBe(1);
+    expect(Atomics.load(w.ih, IN_W.WR)).toBe(640);
+    // Wrapped slot 0 now holds frame 512
+    expect(w.inL[0]).toBeCloseTo(512 * 0.001, 5);
+    expect(w.inR[0]).toBeCloseTo(-512 * 0.001, 5);
+
+    // Mono input duplicates channel 0 to both L and R
+    const mono = new Float32Array(128).fill(0.42);
+    w.proc.process([[mono]], [[outL, outR]]);
+    expect(Atomics.load(w.ih, IN_W.WR)).toBe(768);
+    expect(w.inL[128]).toBeCloseTo(0.42, 5);
+    expect(w.inR[128]).toBeCloseTo(0.42, 5);
+  });
+
+  it('WasmRuntime fle_js_publish_planar and fle_js_capture_planar transfer planar Float32 directly', () => {
+    const cap = 4096;
+    const inCap = 1024;
+    const sab = makeRingBuffer(cap, 44100);
+    const inSab = makeInputRingBuffer(inCap, 44100);
+    const g = globalThis as unknown as {
+      fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number; inSab: SharedArrayBuffer; inCap: number; inDataOffset: number };
+    };
+    const prev = g.fleAudioSab;
+    g.fleAudioSab = { sab, cap, dataOffset: DATA_OFFSET, inSab, inCap, inDataOffset: IN_DATA_OFFSET };
+    try {
+      const rt = new WasmRuntime({
+        args: [],
+        env: {},
+        hostFiles: {} as never,
+        xmod: { loadAt: () => 0 } as never,
+        stdout: () => {},
+        stderr: () => {},
+        log: () => {},
+        onExit: () => {},
+        onRuntimeInitialized: () => {},
+        onIdle: () => {},
+        onThreadFailed: () => {},
+        memoryOptions: { initial: 4, maximum: 4, shared: false },
+      });
+      rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
+      const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
+      expect(env.fle_js_init!()).toBe(1);
+
+      // Planar publish: L at 0x1000, R at 0x2000, 256 frames
+      const pL = 0x1000;
+      const pR = 0x2000;
+      const srcL = new Float32Array(rt.memory.buffer, pL, 256);
+      const srcR = new Float32Array(rt.memory.buffer, pR, 256);
+      for (let i = 0; i < 256; i++) {
+        srcL[i] = i / 256;
+        srcR[i] = -i / 256;
+      }
+      Atomics.store(new Int32Array(sab, 0, 32), W.STATE, STATE_PLAYING);
+      env.fle_js_publish_planar!(pL, pR, 256, 0, 44100);
+
+      const h = new Int32Array(sab, 0, 32);
+      const d = new Float32Array(sab, DATA_OFFSET, cap * 2);
+      expect(Atomics.load(h, W.WR)).toBe(256);
+      expect(Atomics.load(h, W.PUBLISHES)).toBe(1);
+      expect(Atomics.load(h, W.PUBLISHED_FRAMES)).toBe(256);
+      expect(d[2 * 100]).toBeCloseTo(100 / 256, 5);
+      expect(d[2 * 100 + 1]).toBeCloseTo(-100 / 256, 5);
+
+      // Capture while mic inactive -> zero-fills destination cleanly
+      const capL = 0x3000;
+      const capR = 0x4000;
+      const dstL = new Float32Array(rt.memory.buffer, capL, 128).fill(9.0);
+      const dstR = new Float32Array(rt.memory.buffer, capR, 128).fill(9.0);
+      env.fle_js_capture_planar!(capL, capR, 128);
+      expect(dstL[0]).toBe(0);
+      expect(dstR[127]).toBe(0);
+
+      // Capture while input ring active -> copies planar stereo samples verbatim
+      const ih = new Int32Array(inSab, 0, IN_WORDS);
+      const ringInL = new Float32Array(inSab, IN_DATA_OFFSET, inCap);
+      const ringInR = new Float32Array(inSab, IN_DATA_OFFSET + inCap * 4, inCap);
+      for (let i = 0; i < 128; i++) {
+        ringInL[i] = 0.25 + i * 0.001;
+        ringInR[i] = -0.25 - i * 0.001;
+      }
+      Atomics.store(ih, IN_W.WR, 128);
+      Atomics.store(ih, IN_W.ACTIVE, 1);
+      env.fle_js_capture_planar!(capL, capR, 128);
+      expect(dstL[0]).toBeCloseTo(0.25, 5);
+      expect(dstR[0]).toBeCloseTo(-0.25, 5);
+      expect(dstL[127]).toBeCloseTo(0.25 + 127 * 0.001, 5);
+      expect(dstR[127]).toBeCloseTo(-0.25 - 127 * 0.001, 5);
+      expect(Atomics.load(ih, IN_W.RD)).toBe(128);
+    } finally {
+      g.fleAudioSab = prev;
+    }
+  });
+
+  it('fle-out.worklet notifies W.ASIO_WAKE only when W.ASIO_LEAD > 0 and remaining fill drops below target lead', () => {
+    const w = makeWorkletWithInput(4096, 512, 44100);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    Atomics.store(w.h, W.STATE, STATE_PLAYING);
+    Atomics.store(w.h, W.WR, 1536);
+
+    // Disabled (ASIO_LEAD == 0): never increments ASIO_WAKE
+    Atomics.store(w.h, W.ASIO_LEAD, 0);
+    w.proc.process([[]], [[outL, outR]]);
+    expect(Atomics.load(w.h, W.RD)).toBe(128);
+    expect(Atomics.load(w.h, W.ASIO_WAKE)).toBe(0);
+
+    // Enabled with lead = 1024, WR = 1536, RD = 128 -> after consuming 128, fill = 1280 >= 1024 -> no wake yet
+    Atomics.store(w.h, W.ASIO_LEAD, 1024);
+    w.proc.process([[]], [[outL, outR]]);
+    expect(Atomics.load(w.h, W.RD)).toBe(256);
+    expect(Atomics.load(w.h, W.ASIO_WAKE)).toBe(0);
+
+    // Lead = 1536, WR = 1536, RD = 256 -> after consuming 128, fill = 1152 < 1536 -> wakes OS ASIO worker
+    Atomics.store(w.h, W.ASIO_LEAD, 1536);
+    w.proc.process([[]], [[outL, outR]]);
+    expect(Atomics.load(w.h, W.RD)).toBe(384);
+    expect(Atomics.load(w.h, W.ASIO_WAKE)).toBe(1);
+  });
+
+  it('WasmRuntime fle_js_asio_wake arms W.ASIO_LEAD & W.ASIO_WAKE, fle_wasm_os_wake_main triggers onOsWake, and fle_wasm_os_thread_spawn falls back when Worker is absent', () => {
+    const cap = 4096;
+    const sab = makeRingBuffer(cap, 44100);
+    const g = globalThis as unknown as {
+      fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      fleAudioWorkerState?: () => { publishes: number; skipped: number };
+    };
+    const prev = g.fleAudioSab;
+    g.fleAudioSab = { sab, cap, dataOffset: DATA_OFFSET };
+    let osWakes = 0;
+    try {
+      const rt = new WasmRuntime({
+        args: [],
+        env: {},
+        hostFiles: {} as never,
+        xmod: { loadAt: () => 0, syncFromShared: () => 0 } as never,
+        stdout: () => {},
+        stderr: () => {},
+        log: () => {},
+        onExit: () => {},
+        onRuntimeInitialized: () => {},
+        onIdle: () => {},
+        onThreadFailed: () => {},
+        onOsWake: () => { osWakes++; },
+        memoryOptions: { initial: 4, maximum: 4, shared: false },
+      });
+      rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
+      const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
+      expect(env.fle_js_init!()).toBe(1);
+      // In Node test env (no browser Worker / unshared memory), fle_wasm_os_thread_spawn returns 0 cleanly
+      expect(env.fle_wasm_os_thread_spawn!(1, 0x1000, 0x2000, 0x3000, 0x4000)).toBe(0);
+      env.fle_wasm_os_wake_main!();
+      expect(osWakes).toBe(1);
+
+      const h = new Int32Array(sab, 0, 32);
+      env.fle_js_asio_wake!(1536);
+      expect(Atomics.load(h, W.ASIO_LEAD)).toBe(1536);
+      expect(Atomics.load(h, W.ASIO_WAKE)).toBe(1);
+
+      // Publishes written by an OS worker directly into SAB are visible via fleAudioWorkerState
+      Atomics.add(h, W.PUBLISHES, 42);
+      Atomics.add(h, W.SKIPPED_FRAMES, 7);
+      expect(g.fleAudioWorkerState?.().publishes).toBe(42);
+      expect(g.fleAudioWorkerState?.().skipped).toBe(7);
+    } finally {
+      g.fleAudioSab = prev;
+    }
+  });
+});

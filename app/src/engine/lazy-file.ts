@@ -54,6 +54,7 @@ export interface LazyFileSourceOptions {
 export class LazyFileSource implements ByteSource {
   readonly name: string;
   readonly path: string;
+  readonly shared: LazyFileShared;
   private readonly length: number;
   private readonly state: Int32Array;
   private readonly data: Uint8Array;
@@ -65,6 +66,7 @@ export class LazyFileSource implements ByteSource {
   constructor(shared: LazyFileShared, opts: LazyFileSourceOptions = {}) {
     this.name = shared.name;
     this.path = shared.path;
+    this.shared = shared;
     this.length = shared.size;
     this.state = new Int32Array(shared.state);
     this.data = new Uint8Array(shared.data);

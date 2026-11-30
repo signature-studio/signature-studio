@@ -19,7 +19,7 @@ export interface GuestTextNear { marker: string; enc: 'ascii' | 'utf16le'; offse
 
 /** What the page loaded and verified for the engine (transferred to the Worker). `lazy`: the manifest's lazy files, in its order (none when absent); their bytes come later, through shared memory (lazy-file.ts), so they are not transferred. */
 export interface BundleAssets {
-  module: WebAssembly.Module; seed: Uint8Array; glue: Uint8Array; dll: Uint8Array;
+  module: WebAssembly.Module; seed: Uint8Array; glue?: Uint8Array; dll: Uint8Array;
   lazy?: LazyFileShared[];
 }
 

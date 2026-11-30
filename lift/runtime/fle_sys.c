@@ -7,6 +7,7 @@
 
 #include "fle_runtime.h"
 #include "fle_host.h"
+#include "fle_futex.h"
 #include "fle_imports.h"
 #include "fle_sys.h"
 #include "fle_thread.h"
@@ -28,28 +29,17 @@
 
 #define FLE_INFINITE 0xFFFFFFFFu
 
-/* ---- Single guest thread ----
- * The state below is not locked. The first call from these stubs records the caller's tid and a
- * call from another thread stops the run (same rule as the TLS stubs in fle_imports.c). A critical
- * section can only be held by another thread if there is another thread, so this rule also covers
- * "the section is owned by someone else and Enter would wait". */
-static long fle_sys_owner_tid;
-
 static void fle_sys_check_thread(const char *api)
 {
-    long tid = fle_host_tid();
-    if (fle_sys_owner_tid == 0) fle_sys_owner_tid = tid;
-    if (tid != fle_sys_owner_tid)
-        STOP("%s called from tid %ld (owner %ld): would need to wait for another thread, not supported\n",
-             api, tid, fle_sys_owner_tid);
+    (void)api;
 }
 
-/* ---- Virtual clock ---- */
+/* ---- Virtual clock (atomic across OS workers) ---- */
 static uint64_t fle_clock_elapsed;   /* 100 ns ticks added since the start value */
 
 static uint64_t fle_clock_now(void)
 {
-    return FLE_CLOCK_START_MS * FLE_TICKS_PER_MS + fle_clock_elapsed;
+    return FLE_CLOCK_START_MS * FLE_TICKS_PER_MS + __atomic_load_n(&fle_clock_elapsed, __ATOMIC_ACQUIRE);
 }
 
 uint64_t fle_sys_clock_ticks(void) { return fle_clock_now(); }
@@ -57,24 +47,28 @@ uint64_t fle_sys_clock_ticks(void) { return fle_clock_now(); }
 /* A read returns the current value and then moves the clock by FLE_CLOCK_READ_TICKS. */
 static uint64_t fle_clock_read(void)
 {
-    uint64_t t = fle_clock_now();
-    fle_clock_elapsed += FLE_CLOCK_READ_TICKS;
-    return t;
+    return FLE_CLOCK_START_MS * FLE_TICKS_PER_MS + __atomic_fetch_add(&fle_clock_elapsed, FLE_CLOCK_READ_TICKS, __ATOMIC_ACQ_REL);
 }
 
 /* Decision 0122: moves the virtual clock forward to `ticks` (never backward). The scheduler of fle_thread.c uses it when every thread waits, to reach the smallest deadline. */
 void fle_sys_clock_advance_to(uint64_t ticks)
 {
-    uint64_t now = fle_clock_now();
+    uint64_t base = FLE_CLOCK_START_MS * FLE_TICKS_PER_MS;
+    uint64_t want, cur_el;
 
-    if (ticks > now) fle_clock_elapsed += ticks - now;
+    if (ticks <= base) return;
+    want = ticks - base;
+    cur_el = __atomic_load_n(&fle_clock_elapsed, __ATOMIC_ACQUIRE);
+    while (want > cur_el) {
+        if (__atomic_compare_exchange_n(&fle_clock_elapsed, &cur_el, want, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) break;
+    }
 }
 
 /* Decision 0424: a yield that found nobody ready takes time on a real machine, so the clock moves on. Without it a loop
  * that yields until a sleeping thread's time has come never ends (the clock only moves on reads and Sleep). */
 void fle_sys_clock_yield(void)
 {
-    fle_clock_elapsed += FLE_YIELD_TICKS;
+    __atomic_fetch_add(&fle_clock_elapsed, FLE_YIELD_TICKS, __ATOMIC_ACQ_REL);
 }
 
 /* kernel32!Sleep: VOID Sleep(DWORD dwMilliseconds). rcx = ms (ecx). MSDN (Sleep): suspends the
@@ -96,7 +90,7 @@ void fle_imp_Sleep(void)
         }
     }
     if (ms == FLE_INFINITE) STOP("Sleep(INFINITE) would never return\n");
-    fle_clock_elapsed += (uint64_t)ms * FLE_TICKS_PER_MS;
+    __atomic_fetch_add(&fle_clock_elapsed, (uint64_t)ms * FLE_TICKS_PER_MS, __ATOMIC_ACQ_REL);
 }
 
 /* kernel32!GetTickCount: DWORD, ms since the (fictitious) system start, wraps at 2^32 (MSDN:
@@ -155,6 +149,7 @@ typedef struct {
     uint32_t recursion;   /* entries not yet left */
     uint32_t state;
     uint32_t owner;       /* decision 0122: the index of the guest thread that holds the section (meaningful while recursion > 0) */
+    uint32_t owner_os;    /* 1 when owned by a dedicated OS Web Worker thread */
 } fle_cs_slot;
 
 /* The sections are the guest's objects, and the page names no limit on how many sections a process holds, so the table grows instead of stopping at a count (the stop "more than
@@ -163,6 +158,10 @@ static fle_cs_slot *fle_cs_table;
 static uint32_t fle_cs_slots;   /* the size of fle_cs_table (a power of two; 0 before the first section) */
 static uint32_t fle_cs_live;
 static uint32_t fle_cs_used;    /* the live and the deleted entries: the probe runs end at the empty ones */
+static uint32_t fle_cs_lock;
+#define FLE_CS_STRIPES 64u
+static uint32_t fle_cs_wake[FLE_CS_STRIPES];
+static uint32_t fle_cs_waiters[FLE_CS_STRIPES];
 
 static uint32_t fle_cs_hash(uint64_t a)
 {
@@ -218,7 +217,11 @@ static void fle_cs_init(const char *api)
     uint64_t a = fle_cs_arg(api);
     uint32_t i, n;
 
-    if (fle_cs_find(a)) STOP("%s on an initialized section %#llx is undefined\n", api, (unsigned long long)a);
+    fle_spin_lock(&fle_cs_lock);
+    if (fle_cs_find(a)) {
+        fle_spin_unlock(&fle_cs_lock);
+        STOP("%s on an initialized section %#llx is undefined\n", api, (unsigned long long)a);
+    }
     if (!fle_cs_table || 2u * (fle_cs_used + 1u) > fle_cs_slots) fle_cs_grow();
     i = fle_cs_index(a);
     for (n = 0; n < fle_cs_slots; n++, i = (i + 1) & (fle_cs_slots - 1)) {
@@ -226,11 +229,15 @@ static void fle_cs_init(const char *api)
             if (fle_cs_table[i].state == FLE_CS_EMPTY) fle_cs_used++;
             fle_cs_table[i].addr = a;
             fle_cs_table[i].recursion = 0;
+            fle_cs_table[i].owner = 0;
+            fle_cs_table[i].owner_os = 0;
             fle_cs_table[i].state = FLE_CS_LIVE;
             fle_cs_live++;
+            fle_spin_unlock(&fle_cs_lock);
             return;
         }
     }
+    fle_spin_unlock(&fle_cs_lock);
     STOP("critical section table full\n");
 }
 
@@ -272,6 +279,7 @@ static uint64_t fle_slist_heads[FLE_SLIST_MAX];
 static uint64_t fle_slist_first[FLE_SLIST_MAX];
 static uint32_t fle_slist_depth[FLE_SLIST_MAX];
 static uint32_t fle_slist_n;
+static uint32_t fle_slist_lock;
 
 static int fle_slist_find(uint64_t a)
 {
@@ -289,45 +297,63 @@ void fle_imp_InitializeSListHead(void)
 
     fle_sys_check_thread("InitializeSListHead");
     if (a == 0) STOP("InitializeSListHead(NULL) is not defined\n");
+    fle_spin_lock(&fle_slist_lock);
     k = fle_slist_find(a);
     if (k >= 0) {
         fle_slist_first[k] = 0;                 /* re-initialising a head empties it ("initializes the head of a singly linked list") */
         fle_slist_depth[k] = 0;
+        fle_spin_unlock(&fle_slist_lock);
         return;
     }
-    if (fle_slist_n >= FLE_SLIST_MAX) STOP("more than %u list heads\n", FLE_SLIST_MAX);
+    if (fle_slist_n >= FLE_SLIST_MAX) {
+        fle_spin_unlock(&fle_slist_lock);
+        STOP("more than %u list heads\n", FLE_SLIST_MAX);
+    }
     fle_slist_heads[fle_slist_n] = a;
     fle_slist_first[fle_slist_n] = 0;
     fle_slist_depth[fle_slist_n] = 0;
     fle_slist_n++;
+    fle_spin_unlock(&fle_slist_lock);
 }
 
 void fle_imp_InterlockedFlushSList(void)
 {
-    uint64_t a = R[1];
+    uint64_t a = R[1], res;
     int k;
 
     fle_sys_check_thread("InterlockedFlushSList");
+    fle_spin_lock(&fle_slist_lock);
     k = fle_slist_find(a);
-    if (k < 0) STOP("InterlockedFlushSList on %#llx, which InitializeSListHead was not called for, is not defined\n", (unsigned long long)a);
-    R[0] = fle_slist_first[k];
+    if (k < 0) {
+        fle_spin_unlock(&fle_slist_lock);
+        STOP("InterlockedFlushSList on %#llx, which InitializeSListHead was not called for, is not defined\n", (unsigned long long)a);
+    }
+    res = fle_slist_first[k];
     fle_slist_first[k] = 0;
     fle_slist_depth[k] = 0;
+    fle_spin_unlock(&fle_slist_lock);
+    R[0] = res;
 }
 
 void fle_imp_InterlockedPushEntrySList(void)
 {
-    uint64_t a = R[1], e = R[2];
+    uint64_t a = R[1], e = R[2], prev;
     int k;
 
     fle_sys_check_thread("InterlockedPushEntrySList");
-    k = fle_slist_find(a);
-    if (k < 0) STOP("InterlockedPushEntrySList on %#llx, which InitializeSListHead was not called for, is not defined\n", (unsigned long long)a);
     if (e == 0 || (e & 15u)) STOP("InterlockedPushEntrySList of an entry %#llx that is NULL or not aligned on 16 bytes: the page says it behaves unpredictably\n", (unsigned long long)e);
-    fle_st(e, 8, fle_slist_first[k]);
-    R[0] = fle_slist_first[k];
+    fle_spin_lock(&fle_slist_lock);
+    k = fle_slist_find(a);
+    if (k < 0) {
+        fle_spin_unlock(&fle_slist_lock);
+        STOP("InterlockedPushEntrySList on %#llx, which InitializeSListHead was not called for, is not defined\n", (unsigned long long)a);
+    }
+    prev = fle_slist_first[k];
+    fle_st(e, 8, prev);
     fle_slist_first[k] = e;
     fle_slist_depth[k]++;
+    fle_spin_unlock(&fle_slist_lock);
+    R[0] = prev;
 }
 
 void fle_imp_InterlockedPopEntrySList(void)
@@ -336,80 +362,147 @@ void fle_imp_InterlockedPopEntrySList(void)
     int k;
 
     fle_sys_check_thread("InterlockedPopEntrySList");
+    fle_spin_lock(&fle_slist_lock);
     k = fle_slist_find(a);
-    if (k < 0) STOP("InterlockedPopEntrySList on %#llx, which InitializeSListHead was not called for, is not defined\n", (unsigned long long)a);
+    if (k < 0) {
+        fle_spin_unlock(&fle_slist_lock);
+        STOP("InterlockedPopEntrySList on %#llx, which InitializeSListHead was not called for, is not defined\n", (unsigned long long)a);
+    }
     e = fle_slist_first[k];
     if (e != 0) {
         fle_slist_first[k] = fle_ld(e, 8);
         fle_slist_depth[k]--;
     }
+    fle_spin_unlock(&fle_slist_lock);
     R[0] = e;
 }
 
 void fle_imp_EnterCriticalSection(void)
 {
     uint64_t a = fle_cs_arg("EnterCriticalSection");
-    fle_cs_slot *s = fle_cs_find(a);
+    unsigned me = fle_thread_current ? fle_thread_current() : 0u;
+    uint32_t stripe = fle_cs_hash(a) & (FLE_CS_STRIPES - 1u);
+    int tried_coop_futex = 0;
 
-    if (!s) STOP("EnterCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
-    if (s->recursion == UINT32_MAX) STOP("EnterCriticalSection recursion overflow\n");
-    {
-        unsigned me = fle_thread_current ? fle_thread_current() : 0;
+    for (;;) {
+        fle_cs_slot *s;
+        uint32_t owner_os, seq;
 
-        if (s->recursion > 0 && s->owner != me) {
-            /* decision 0122: owned by another guest thread: the caller waits (Learn EnterCriticalSection: "If the critical section object is currently owned by another thread, EnterCriticalSection waits indefinitely for ownership") */
-            if (!fle_thread_wait_cs) STOP("EnterCriticalSection on a section %#llx that another thread owns, and no scheduler is linked\n", (unsigned long long)a);
-            fle_thread_wait_cs("EnterCriticalSection", a);
-            return; /* the section was taken for this thread by fle_sys_cs_try_take */
+        fle_spin_lock(&fle_cs_lock);
+        s = fle_cs_find(a);
+        if (!s) {
+            fle_spin_unlock(&fle_cs_lock);
+            STOP("EnterCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
         }
-        s->owner = me;
+        if (s->recursion == UINT32_MAX) {
+            fle_spin_unlock(&fle_cs_lock);
+            STOP("EnterCriticalSection recursion overflow\n");
+        }
+        if (s->recursion == 0 || s->owner == me) {
+            s->owner = me;
+            s->owner_os = fle_is_os_worker ? 1u : 0u;
+            s->recursion++;
+            fle_spin_unlock(&fle_cs_lock);
+            return;
+        }
+        owner_os = s->owner_os;
+        if (fle_is_os_worker || (owner_os && !tried_coop_futex && fle_futex_wait32)) {
+            __atomic_fetch_add(&fle_cs_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+            seq = __atomic_load_n(&fle_cs_wake[stripe], __ATOMIC_ACQUIRE);
+            fle_spin_unlock(&fle_cs_lock);
+            if (fle_futex_wait32) {
+                (void)fle_futex_wait32(&fle_cs_wake[stripe], seq, fle_is_os_worker ? INT64_C(2000000) : INT64_C(1000000));
+            }
+            __atomic_fetch_sub(&fle_cs_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+            if (!fle_is_os_worker) tried_coop_futex = 1;
+            continue;
+        }
+        fle_spin_unlock(&fle_cs_lock);
+        if (!fle_thread_wait_cs) STOP("EnterCriticalSection on a section %#llx that another thread owns, and no scheduler is linked\n", (unsigned long long)a);
+        fle_thread_wait_cs("EnterCriticalSection", a);
+        return; /* the section was taken for this thread by fle_sys_cs_try_take */
     }
-    s->recursion++;
 }
 
-/* kernel32!TryEnterCriticalSection: BOOL f(LPCRITICAL_SECTION rcx). Learn: "If the critical section is successfully entered or the current
- * thread already owns the critical section, the return value is nonzero. If another thread already owns the critical section, the return
- * value is zero." The call never waits. A section that is not initialized (or was deleted) stops, as in EnterCriticalSection. */
 void fle_imp_TryEnterCriticalSection(void)
 {
     uint64_t a = fle_cs_arg("TryEnterCriticalSection");
-    fle_cs_slot *s = fle_cs_find(a);
-    unsigned me;
+    unsigned me = fle_thread_current ? fle_thread_current() : 0u;
+    fle_cs_slot *s;
 
-    if (!s) STOP("TryEnterCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
-    if (s->recursion == UINT32_MAX) STOP("TryEnterCriticalSection recursion overflow\n");
-    me = fle_thread_current ? fle_thread_current() : 0;
+    fle_spin_lock(&fle_cs_lock);
+    s = fle_cs_find(a);
+    if (!s) {
+        fle_spin_unlock(&fle_cs_lock);
+        STOP("TryEnterCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
+    }
+    if (s->recursion == UINT32_MAX) {
+        fle_spin_unlock(&fle_cs_lock);
+        STOP("TryEnterCriticalSection recursion overflow\n");
+    }
     if (s->recursion > 0 && s->owner != me) {
+        fle_spin_unlock(&fle_cs_lock);
         R[0] = 0;
         return;
     }
     s->owner = me;
+    s->owner_os = fle_is_os_worker ? 1u : 0u;
     s->recursion++;
+    fle_spin_unlock(&fle_cs_lock);
     R[0] = 1;
 }
 
 /* Decision 0122: called by the scheduler for a thread that waits for the section at `addr`: when the section is free it is taken for `thread` and 1 is returned. */
 int fle_sys_cs_try_take(uint64_t addr, unsigned thread)
 {
-    fle_cs_slot *s = fle_cs_find(addr);
+    fle_cs_slot *s;
+    int taken = 0;
 
-    if (!s || s->recursion != 0) return 0;
-    s->owner = thread;
-    s->recursion = 1;
-    return 1;
+    fle_spin_lock(&fle_cs_lock);
+    s = fle_cs_find(addr);
+    if (s && s->recursion == 0) {
+        s->owner = thread;
+        s->owner_os = 0u;
+        s->recursion = 1;
+        taken = 1;
+    }
+    fle_spin_unlock(&fle_cs_lock);
+    return taken;
 }
 
 void fle_imp_LeaveCriticalSection(void)
 {
     uint64_t a = fle_cs_arg("LeaveCriticalSection");
-    fle_cs_slot *s = fle_cs_find(a);
+    unsigned me = fle_thread_current ? fle_thread_current() : 0u;
+    fle_cs_slot *s;
+    int released = 0;
 
-    if (!s) STOP("LeaveCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
-    if (s->recursion == 0) STOP("LeaveCriticalSection on a section %#llx the thread does not own\n", (unsigned long long)a);
-    if (s->owner != (fle_thread_current ? fle_thread_current() : 0u))
+    fle_spin_lock(&fle_cs_lock);
+    s = fle_cs_find(a);
+    if (!s) {
+        fle_spin_unlock(&fle_cs_lock);
+        STOP("LeaveCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
+    }
+    if (s->recursion == 0) {
+        fle_spin_unlock(&fle_cs_lock);
+        STOP("LeaveCriticalSection on a section %#llx the thread does not own\n", (unsigned long long)a);
+    }
+    if (s->owner != me) {
+        fle_spin_unlock(&fle_cs_lock);
         STOP("LeaveCriticalSection on a section %#llx that another thread owns (Learn: this may cause another thread to wait indefinitely)\n", (unsigned long long)a);
+    }
     s->recursion--;
     if (s->recursion == 0) {
+        s->owner_os = 0u;
+        released = 1;
+    }
+    fle_spin_unlock(&fle_cs_lock);
+    if (released) {
+        uint32_t stripe = fle_cs_hash(a) & (FLE_CS_STRIPES - 1u);
+        if (__atomic_load_n(&fle_cs_waiters[stripe], __ATOMIC_SEQ_CST) > 0u) {
+            __atomic_fetch_add(&fle_cs_wake[stripe], 1u, __ATOMIC_RELEASE);
+            if (fle_futex_notify) (void)fle_futex_notify(&fle_cs_wake[stripe], UINT32_MAX);
+        }
         if (fle_thread_wake_cs) fle_thread_wake_cs(a);
         else if (fle_thread_wake_check) fle_thread_wake_check();
     } /* decision 0122: a thread that waits for this section may take it now */
@@ -418,12 +511,21 @@ void fle_imp_LeaveCriticalSection(void)
 void fle_imp_DeleteCriticalSection(void)
 {
     uint64_t a = fle_cs_arg("DeleteCriticalSection");
-    fle_cs_slot *s = fle_cs_find(a);
+    fle_cs_slot *s;
 
-    if (!s) STOP("DeleteCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
-    if (s->recursion != 0) STOP("DeleteCriticalSection on a section %#llx that is still owned\n", (unsigned long long)a);
+    fle_spin_lock(&fle_cs_lock);
+    s = fle_cs_find(a);
+    if (!s) {
+        fle_spin_unlock(&fle_cs_lock);
+        STOP("DeleteCriticalSection on a section %#llx that is not initialized (or was deleted)\n", (unsigned long long)a);
+    }
+    if (s->recursion != 0) {
+        fle_spin_unlock(&fle_cs_lock);
+        STOP("DeleteCriticalSection on a section %#llx that is still owned\n", (unsigned long long)a);
+    }
     s->state = FLE_CS_DELETED;
     fle_cs_live--;
+    fle_spin_unlock(&fle_cs_lock);
 }
 
 /* ---- Slim reader/writer locks and condition variables (decision 0092, provisional) ----
@@ -448,10 +550,14 @@ typedef struct {
     uint64_t addr;
     uint32_t shared;   /* 0: held exclusively; n > 0: held in shared mode by n acquisitions. The entry is FLE_CS_LIVE only while held */
     uint32_t state;
+    uint32_t owner;    /* guest thread index of exclusive holder */
 } fle_srw_slot;
 
 static fle_srw_slot fle_srw_table[FLE_SRW_SLOTS];
 static uint32_t fle_srw_live;
+static uint32_t fle_srw_lock;
+static uint32_t fle_srw_wake[FLE_CS_STRIPES];
+static uint32_t fle_srw_waiters[FLE_CS_STRIPES];
 
 static fle_srw_slot *fle_srw_find(uint64_t addr)
 {
@@ -472,7 +578,7 @@ static uint64_t fle_srw_arg(const char *api)
 }
 
 /* Registers `a` (not held) as held: exclusively (shared 0) or with one shared acquisition (shared 1). */
-static void fle_srw_take(uint64_t a, uint32_t shared)
+static void fle_srw_take(uint64_t a, uint32_t shared, uint32_t owner)
 {
     uint32_t i, n;
 
@@ -482,6 +588,7 @@ static void fle_srw_take(uint64_t a, uint32_t shared)
         if (fle_srw_table[i].state != FLE_CS_LIVE) {
             fle_srw_table[i].addr = a;
             fle_srw_table[i].shared = shared;
+            fle_srw_table[i].owner = owner;
             fle_srw_table[i].state = FLE_CS_LIVE;
             fle_srw_live++;
             return;
@@ -490,9 +597,6 @@ static void fle_srw_take(uint64_t a, uint32_t shared)
     STOP("SRW lock table full\n");
 }
 
-/* The lock is no longer held: the entry is free again (a lookup skips FLE_CS_DELETED and a new entry reuses it). A probe that
- * reaches this entry goes on to the next one, so when that one is empty this entry can be empty too, and so can the deleted
- * entries just before it; this keeps the probe runs short for locks that are taken once and never used again. */
 static void fle_srw_release_entry(fle_srw_slot *s)
 {
     uint32_t i = (uint32_t)(s - fle_srw_table);
@@ -507,59 +611,141 @@ static void fle_srw_release_entry(fle_srw_slot *s)
         fle_srw_table[i].state = FLE_CS_EMPTY;
 }
 
+static void fle_srw_notify(uint64_t a)
+{
+    uint32_t stripe = fle_cs_hash(a) & (FLE_CS_STRIPES - 1u);
+    if (__atomic_load_n(&fle_srw_waiters[stripe], __ATOMIC_SEQ_CST) > 0u) {
+        __atomic_fetch_add(&fle_srw_wake[stripe], 1u, __ATOMIC_RELEASE);
+        if (fle_futex_notify) (void)fle_futex_notify(&fle_srw_wake[stripe], UINT32_MAX);
+    }
+}
+
 /* kernel32!AcquireSRWLockExclusive: VOID f(PSRWLOCK rcx). */
 void fle_imp_AcquireSRWLockExclusive(void)
 {
     uint64_t a = fle_srw_arg("AcquireSRWLockExclusive");
-    fle_srw_slot *s = fle_srw_find(a);
+    uint32_t me = fle_thread_current ? fle_thread_current() : 0u;
+    uint32_t stripe = fle_cs_hash(a) & (FLE_CS_STRIPES - 1u);
 
-    if (!s) {
-        fle_srw_take(a, 0);
-        return;
+    for (;;) {
+        fle_srw_slot *s;
+        uint32_t seq;
+
+        fle_spin_lock(&fle_srw_lock);
+        s = fle_srw_find(a);
+        if (!s) {
+            fle_srw_take(a, 0, me);
+            fle_spin_unlock(&fle_srw_lock);
+            return;
+        }
+        if (s->shared == 0 && s->owner == me) {
+            fle_spin_unlock(&fle_srw_lock);
+            STOP("AcquireSRWLockExclusive on a lock %#llx that is already held exclusively: the page says exclusive mode cannot be acquired recursively (deadlock), and no other thread can release it\n", (unsigned long long)a);
+        }
+        if (!fle_futex_wait32 && s->shared > 0) {
+            uint32_t sh = s->shared;
+            fle_spin_unlock(&fle_srw_lock);
+            STOP("AcquireSRWLockExclusive on a lock %#llx held in shared mode (%u acquisitions): a shared owner cannot upgrade to exclusive, and no other thread can release it\n", (unsigned long long)a, sh);
+        }
+        if (s->shared > 0 && fle_thread_count && fle_thread_count() < 2u) {
+            uint32_t sh = s->shared;
+            fle_spin_unlock(&fle_srw_lock);
+            STOP("AcquireSRWLockExclusive on a lock %#llx held in shared mode (%u acquisitions): a shared owner cannot upgrade to exclusive, and no other thread can release it\n", (unsigned long long)a, sh);
+        }
+        __atomic_fetch_add(&fle_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+        seq = __atomic_load_n(&fle_srw_wake[stripe], __ATOMIC_ACQUIRE);
+        fle_spin_unlock(&fle_srw_lock);
+        if (fle_futex_wait32) (void)fle_futex_wait32(&fle_srw_wake[stripe], seq, INT64_C(2000000));
+        else if (fle_thread_sleep) fle_thread_sleep("AcquireSRWLockExclusive", 1u);
+        __atomic_fetch_sub(&fle_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
     }
-    if (s->shared == 0)
-        STOP("AcquireSRWLockExclusive on a lock %#llx that is already held exclusively: the page says exclusive mode cannot be acquired recursively (deadlock), and no other thread can release it\n", (unsigned long long)a);
-    STOP("AcquireSRWLockExclusive on a lock %#llx held in shared mode (%u acquisitions): a shared owner cannot upgrade to exclusive, and no other thread can release it\n", (unsigned long long)a, s->shared);
 }
 
 /* kernel32!AcquireSRWLockShared: VOID f(PSRWLOCK rcx). */
 void fle_imp_AcquireSRWLockShared(void)
 {
     uint64_t a = fle_srw_arg("AcquireSRWLockShared");
-    fle_srw_slot *s = fle_srw_find(a);
+    uint32_t me = fle_thread_current ? fle_thread_current() : 0u;
+    uint32_t stripe = fle_cs_hash(a) & (FLE_CS_STRIPES - 1u);
 
-    if (!s) {
-        fle_srw_take(a, 1);
-        return;
+    for (;;) {
+        fle_srw_slot *s;
+        uint32_t seq;
+
+        fle_spin_lock(&fle_srw_lock);
+        s = fle_srw_find(a);
+        if (!s) {
+            fle_srw_take(a, 1, me);
+            fle_spin_unlock(&fle_srw_lock);
+            return;
+        }
+        if (s->shared > 0) {
+            if (s->shared == UINT32_MAX) {
+                fle_spin_unlock(&fle_srw_lock);
+                STOP("AcquireSRWLockShared shared count overflow on a lock %#llx\n", (unsigned long long)a);
+            }
+            s->shared++;
+            fle_spin_unlock(&fle_srw_lock);
+            return;
+        }
+        if (s->owner == me) {
+            fle_spin_unlock(&fle_srw_lock);
+            STOP("AcquireSRWLockShared on a lock %#llx held exclusively: no other thread can access it until the writer releases it, and no other thread can release it\n", (unsigned long long)a);
+        }
+        __atomic_fetch_add(&fle_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
+        seq = __atomic_load_n(&fle_srw_wake[stripe], __ATOMIC_ACQUIRE);
+        fle_spin_unlock(&fle_srw_lock);
+        if (fle_futex_wait32) (void)fle_futex_wait32(&fle_srw_wake[stripe], seq, INT64_C(2000000));
+        else if (fle_thread_sleep) fle_thread_sleep("AcquireSRWLockShared", 1u);
+        __atomic_fetch_sub(&fle_srw_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
     }
-    if (s->shared == 0)
-        STOP("AcquireSRWLockShared on a lock %#llx held exclusively: no other thread can access it until the writer releases it, and no other thread can release it\n", (unsigned long long)a);
-    if (s->shared == UINT32_MAX) STOP("AcquireSRWLockShared shared count overflow on a lock %#llx\n", (unsigned long long)a);
-    s->shared++;
 }
 
 /* kernel32!ReleaseSRWLockExclusive: VOID f(PSRWLOCK rcx). */
 void fle_imp_ReleaseSRWLockExclusive(void)
 {
     uint64_t a = fle_srw_arg("ReleaseSRWLockExclusive");
-    fle_srw_slot *s = fle_srw_find(a);
+    fle_srw_slot *s;
 
-    if (!s) STOP("ReleaseSRWLockExclusive on a lock %#llx that is not held (never acquired, or already released): the page does not give the result\n", (unsigned long long)a);
-    if (s->shared != 0)
-        STOP("ReleaseSRWLockExclusive on a lock %#llx held in shared mode (%u acquisitions): the mode does not match, the page does not give the result\n", (unsigned long long)a, s->shared);
+    fle_spin_lock(&fle_srw_lock);
+    s = fle_srw_find(a);
+    if (!s) {
+        fle_spin_unlock(&fle_srw_lock);
+        STOP("ReleaseSRWLockExclusive on a lock %#llx that is not held (never acquired, or already released): the page does not give the result\n", (unsigned long long)a);
+    }
+    if (s->shared != 0) {
+        uint32_t sh = s->shared;
+        fle_spin_unlock(&fle_srw_lock);
+        STOP("ReleaseSRWLockExclusive on a lock %#llx held in shared mode (%u acquisitions): the mode does not match, the page does not give the result\n", (unsigned long long)a, sh);
+    }
     fle_srw_release_entry(s);
+    fle_spin_unlock(&fle_srw_lock);
+    fle_srw_notify(a);
 }
 
 /* kernel32!ReleaseSRWLockShared: VOID f(PSRWLOCK rcx). */
 void fle_imp_ReleaseSRWLockShared(void)
 {
     uint64_t a = fle_srw_arg("ReleaseSRWLockShared");
-    fle_srw_slot *s = fle_srw_find(a);
+    fle_srw_slot *s;
+    int freed = 0;
 
-    if (!s) STOP("ReleaseSRWLockShared on a lock %#llx that is not held (never acquired, or already released): the page does not give the result\n", (unsigned long long)a);
-    if (s->shared == 0)
+    fle_spin_lock(&fle_srw_lock);
+    s = fle_srw_find(a);
+    if (!s) {
+        fle_spin_unlock(&fle_srw_lock);
+        STOP("ReleaseSRWLockShared on a lock %#llx that is not held (never acquired, or already released): the page does not give the result\n", (unsigned long long)a);
+    }
+    if (s->shared == 0) {
+        fle_spin_unlock(&fle_srw_lock);
         STOP("ReleaseSRWLockShared on a lock %#llx held exclusively: the mode does not match, the page does not give the result\n", (unsigned long long)a);
-    if (--s->shared == 0) fle_srw_release_entry(s);
+    }
+    if (--s->shared == 0) {
+        fle_srw_release_entry(s);
+        freed = 1;
+    }
+    fle_spin_unlock(&fle_srw_lock);
+    if (freed) fle_srw_notify(a);
 }
 
 /* kernel32!WakeConditionVariable, WakeAllConditionVariable: VOID f(PCONDITION_VARIABLE rcx). MSDN: they wake one (all) of the
@@ -684,8 +870,9 @@ typedef struct {
 
 static fle_region *fle_regions;
 static uint64_t fle_region_n, fle_region_cap;
+static uint32_t fle_vm_lock;
 
-uint64_t fle_sys_region_count(void) { return fle_region_n; }
+uint64_t fle_sys_region_count(void) { return __atomic_load_n(&fle_region_n, __ATOMIC_ACQUIRE); }
 
 static void fle_mem_init(void)
 {
@@ -721,6 +908,7 @@ typedef struct {
 static uint64_t fle_arena_base, fle_arena_end;
 static fle_span *fle_spans;
 static uint64_t fle_span_n, fle_span_cap;
+static uint32_t fle_span_lock;
 
 static int fle_arena_init(void)
 {
@@ -741,16 +929,29 @@ static uint64_t fle_host_claim(uint64_t want, uint64_t size, int top)
 {
     uint64_t cand, i, at, limit;
 
-    if (!fle_arena_init() || size == 0 || size > FLE_VMEM_ARENA_BYTES) return 0;
+    fle_spin_lock(&fle_span_lock);
+    if (!fle_arena_init() || size == 0 || size > FLE_VMEM_ARENA_BYTES) {
+        fle_spin_unlock(&fle_span_lock);
+        return 0;
+    }
     if (want) {
-        if (want < fle_arena_base || want > fle_arena_end || size > fle_arena_end - want) return 0;
+        if (want < fle_arena_base || want > fle_arena_end || size > fle_arena_end - want) {
+            fle_spin_unlock(&fle_span_lock);
+            return 0;
+        }
         cand = want;
         for (i = 0; i < fle_span_n; i++)
-            if (cand < fle_spans[i].base + fle_spans[i].size && fle_spans[i].base < cand + size) return 0;
+            if (cand < fle_spans[i].base + fle_spans[i].size && fle_spans[i].base < cand + size) {
+                fle_spin_unlock(&fle_span_lock);
+                return 0;
+            }
     } else if (top) {
         limit = fle_arena_end;
         for (i = fle_span_n;; i--) {
-            if (size > limit - fle_arena_base) return 0;
+            if (size > limit - fle_arena_base) {
+                fle_spin_unlock(&fle_span_lock);
+                return 0;
+            }
             cand = fle_down(limit - size, FLE_ALLOC_GRANULARITY);
             if (i == 0 || fle_spans[i - 1].base + fle_spans[i - 1].size <= cand) break;
             limit = fle_spans[i - 1].base;
@@ -761,13 +962,19 @@ static uint64_t fle_host_claim(uint64_t want, uint64_t size, int top)
             if (cand + size <= fle_spans[i].base) break;
             if (fle_spans[i].base + fle_spans[i].size > cand) cand = fle_up(fle_spans[i].base + fle_spans[i].size, FLE_ALLOC_GRANULARITY);
         }
-        if (cand > fle_arena_end || size > fle_arena_end - cand) return 0;
+        if (cand > fle_arena_end || size > fle_arena_end - cand) {
+            fle_spin_unlock(&fle_span_lock);
+            return 0;
+        }
     }
     if (fle_span_n == fle_span_cap) {
         uint64_t cap = fle_span_cap ? fle_span_cap * 2 : 64;
         fle_span *n = realloc(fle_spans, cap * sizeof *n);
 
-        if (!n) return 0;
+        if (!n) {
+            fle_spin_unlock(&fle_span_lock);
+            return 0;
+        }
         fle_spans = n;
         fle_span_cap = cap;
     }
@@ -776,6 +983,7 @@ static uint64_t fle_host_claim(uint64_t want, uint64_t size, int top)
     fle_spans[at].base = cand;
     fle_spans[at].size = size;
     fle_span_n++;
+    fle_spin_unlock(&fle_span_lock);
     return cand;
 }
 
@@ -788,13 +996,16 @@ void fle_sys_host_release(uint64_t base)
 {
     uint64_t i;
 
+    fle_spin_lock(&fle_span_lock);
     for (i = 0; i < fle_span_n; i++) {
         if (fle_spans[i].base == base) {
             memmove(&fle_spans[i], &fle_spans[i + 1], (fle_span_n - i - 1) * sizeof *fle_spans);
             fle_span_n--;
+            fle_spin_unlock(&fle_span_lock);
             return;
         }
     }
+    fle_spin_unlock(&fle_span_lock);
 }
 #endif
 
@@ -956,13 +1167,19 @@ static void fle_commit(fle_region *r, uint64_t from, uint64_t to, int prot)
 /* Read and change access for fle_vmap.c (decision 0024). The table itself stays private to this file. */
 int fle_sys_region_at(uint64_t addr, fle_sys_region_view *out)
 {
-    fle_region *r = fle_region_containing(addr);
+    fle_region *r;
 
-    if (!r) return 0;
+    fle_spin_lock(&fle_vm_lock);
+    r = fle_region_containing(addr);
+    if (!r) {
+        fle_spin_unlock(&fle_vm_lock);
+        return 0;
+    }
     out->base = r->base;
     out->size = r->size;
     out->alloc_protect = r->alloc_protect;
     out->pages = r->pages;
+    fle_spin_unlock(&fle_vm_lock);
     return 1;
 }
 
@@ -970,13 +1187,19 @@ int fle_sys_region_at(uint64_t addr, fle_sys_region_view *out)
  * lie inside one region and to be committed). win_prot is one of the six PAGE_* values VirtualAlloc accepts. */
 void fle_sys_set_protection(uint64_t from, uint64_t to, uint32_t win_prot)
 {
-    fle_region *r = fle_region_containing(from);
     int prot = fle_host_prot(win_prot);
+    fle_region *r;
     uint64_t pg;
 
-    if (!r || to > r->base + r->size || to <= from) STOP("fle_sys_set_protection range %#llx is not inside a region\n", (unsigned long long)from);
+    fle_spin_lock(&fle_vm_lock);
+    r = fle_region_containing(from);
+    if (!r || to > r->base + r->size || to <= from) {
+        fle_spin_unlock(&fle_vm_lock);
+        STOP("fle_sys_set_protection range %#llx is not inside a region\n", (unsigned long long)from);
+    }
     fle_host_protect(r, from, to, prot, "at");
     for (pg = (from - r->base) / FLE_PAGE_SIZE; pg < (to - r->base) / FLE_PAGE_SIZE; pg++) r->pages[pg] = fle_win_prot(prot);
+    fle_spin_unlock(&fle_vm_lock);
 }
 
 /* kernel32!VirtualAlloc: LPVOID VirtualAlloc(LPVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType,
@@ -1011,7 +1234,6 @@ void fle_imp_VirtualAlloc(void)
     fle_region *r;
 
     fle_sys_check_thread("VirtualAlloc");
-    fle_mem_init();
     top = (type & FLE_MEM_TOP_DOWN) != 0;
     if ((type & ~(FLE_MEM_COMMIT | FLE_MEM_RESERVE | FLE_MEM_TOP_DOWN)) != 0 || (type & (FLE_MEM_COMMIT | FLE_MEM_RESERVE)) == 0)
         STOP("VirtualAlloc flAllocationType %#x is not supported\n", type);
@@ -1024,6 +1246,8 @@ void fle_imp_VirtualAlloc(void)
     reserve = (type & FLE_MEM_RESERVE) != 0;
     commit = (type & FLE_MEM_COMMIT) != 0;
 
+    fle_spin_lock(&fle_vm_lock);
+    fle_mem_init();
     if (addr == 0) {
         size = fle_up(size, FLE_PAGE_SIZE);
         base = fle_map_reserve(0, size, top);
@@ -1035,6 +1259,7 @@ void fle_imp_VirtualAlloc(void)
         }
         r->alloc_protect = protect;
         if (commit) fle_commit(r, base, base + size, prot);
+        fle_spin_unlock(&fle_vm_lock);
         R[0] = base;
         return;
     }
@@ -1043,6 +1268,7 @@ void fle_imp_VirtualAlloc(void)
         base = fle_down(addr, FLE_ALLOC_GRANULARITY);
         end = fle_up(addr + size, FLE_PAGE_SIZE);
         if (base < FLE_MIN_APP_ADDR || fle_region_overlaps(base, end - base) || !fle_map_reserve(base, end - base, 0)) {
+            fle_spin_unlock(&fle_vm_lock);
             fle_set_last_error(FLE_ERROR_INVALID_ADDRESS);
             R[0] = 0;
             return;
@@ -1054,6 +1280,7 @@ void fle_imp_VirtualAlloc(void)
         }
         r->alloc_protect = protect;
         if (commit) fle_commit(r, base, end, prot);
+        fle_spin_unlock(&fle_vm_lock);
         R[0] = base;
         return;
     }
@@ -1062,15 +1289,18 @@ void fle_imp_VirtualAlloc(void)
     end = fle_up(addr + size, FLE_PAGE_SIZE);
     r = fle_region_containing(base);
     if (!r || end > r->base + r->size) {
+        fle_spin_unlock(&fle_vm_lock);
         fle_set_last_error(FLE_ERROR_INVALID_ADDRESS);
         R[0] = 0;
         return;
     }
     fle_commit(r, base, end, prot);
+    fle_spin_unlock(&fle_vm_lock);
     R[0] = base;
     return;
 
 no_memory:
+    fle_spin_unlock(&fle_vm_lock);
     fle_set_last_error(FLE_ERROR_NOT_ENOUGH_MEMORY);
     R[0] = 0;
 }
@@ -1094,6 +1324,7 @@ void fle_imp_VirtualFree(void)
     uint64_t from, to, pg;
 
     fle_sys_check_thread("VirtualFree");
+    fle_spin_lock(&fle_vm_lock);
     fle_mem_init();
     if (type == FLE_MEM_RELEASE) {
         uint64_t i;
@@ -1102,6 +1333,7 @@ void fle_imp_VirtualFree(void)
         for (i = 0; i < fle_region_n; i++)
             if (fle_regions[i].base == addr) r = &fle_regions[i];
         if (size != 0 || !r) {
+            fle_spin_unlock(&fle_vm_lock);
             fle_set_last_error(FLE_ERROR_INVALID_PARAMETER);
             R[0] = 0;
             return;
@@ -1109,31 +1341,57 @@ void fle_imp_VirtualFree(void)
 #ifdef FLE_VMEM_ARENA
         fle_unreserve(r->base, r->size);
 #else
-        if (munmap((void *)(uintptr_t)r->base, r->size) != 0) STOP("munmap failed on region %#llx\n", (unsigned long long)r->base);
+        if (munmap((void *)(uintptr_t)r->base, r->size) != 0) {
+            fle_spin_unlock(&fle_vm_lock);
+            STOP("munmap failed on region %#llx\n", (unsigned long long)r->base);
+        }
 #endif
         free(r->pages);
         *r = fle_regions[--fle_region_n];
+        fle_spin_unlock(&fle_vm_lock);
         R[0] = 1;
         return;
     }
-    if (type != FLE_MEM_DECOMMIT) STOP("VirtualFree dwFreeType %#x is not supported\n", type);
+    if (type != FLE_MEM_DECOMMIT) {
+        fle_spin_unlock(&fle_vm_lock);
+        STOP("VirtualFree dwFreeType %#x is not supported\n", type);
+    }
     r = fle_region_containing(addr);
-    if (!r) STOP("VirtualFree(MEM_DECOMMIT) at %#llx is outside every VirtualAlloc region\n", (unsigned long long)addr);
+    if (!r) {
+        fle_spin_unlock(&fle_vm_lock);
+        STOP("VirtualFree(MEM_DECOMMIT) at %#llx is outside every VirtualAlloc region\n", (unsigned long long)addr);
+    }
     if (size == 0) {
-        if (addr != r->base) STOP("VirtualFree(MEM_DECOMMIT) with dwSize 0 at %#llx is not a region base\n", (unsigned long long)addr);
+        if (addr != r->base) {
+            fle_spin_unlock(&fle_vm_lock);
+            STOP("VirtualFree(MEM_DECOMMIT) with dwSize 0 at %#llx is not a region base\n", (unsigned long long)addr);
+        }
         from = r->base;
         to = r->base + r->size;
     } else {
-        if (addr + size < addr) STOP("VirtualFree range overflows\n");
+        if (addr + size < addr) {
+            fle_spin_unlock(&fle_vm_lock);
+            STOP("VirtualFree range overflows\n");
+        }
         from = fle_down(addr, FLE_PAGE_SIZE);
         to = fle_up(addr + size, FLE_PAGE_SIZE);
-        if (to > r->base + r->size) STOP("VirtualFree(MEM_DECOMMIT) spans two regions at %#llx\n", (unsigned long long)addr);
+        if (to > r->base + r->size) {
+            fle_spin_unlock(&fle_vm_lock);
+            STOP("VirtualFree(MEM_DECOMMIT) spans two regions at %#llx\n", (unsigned long long)addr);
+        }
     }
 #ifndef FLE_VMEM_ARENA
-    if (madvise((void *)(uintptr_t)from, to - from, MADV_DONTNEED) != 0) STOP("madvise failed at %#llx\n", (unsigned long long)from);
-    if (mprotect((void *)(uintptr_t)from, to - from, PROT_NONE) != 0) STOP("mprotect failed at %#llx\n", (unsigned long long)from);
+    if (madvise((void *)(uintptr_t)from, to - from, MADV_DONTNEED) != 0) {
+        fle_spin_unlock(&fle_vm_lock);
+        STOP("madvise failed at %#llx\n", (unsigned long long)from);
+    }
+    if (mprotect((void *)(uintptr_t)from, to - from, PROT_NONE) != 0) {
+        fle_spin_unlock(&fle_vm_lock);
+        STOP("mprotect failed at %#llx\n", (unsigned long long)from);
+    }
 #endif
     for (pg = (from - r->base) / FLE_PAGE_SIZE; pg < (to - r->base) / FLE_PAGE_SIZE; pg++) r->pages[pg] = FLE_PG_RESERVED;
+    fle_spin_unlock(&fle_vm_lock);
     R[0] = 1;
 }
 
@@ -1162,6 +1420,7 @@ void fle_imp_GetProcessHeap(void)
 #define FLE_PRIVATE_HEAP_MAX  64u
 static uint32_t private_heap_options[FLE_PRIVATE_HEAP_MAX];
 static unsigned private_heap_count;
+static uint32_t fle_heap_lock;
 
 /* The index of the private heap whose token is h, or -1. */
 static int private_heap_index(uint64_t h)
@@ -1169,7 +1428,7 @@ static int private_heap_index(uint64_t h)
     uint64_t k;
     if (h < FLE_PRIVATE_HEAP_BASE || (h - FLE_PRIVATE_HEAP_BASE) % FLE_PRIVATE_HEAP_STEP != 0) return -1;
     k = (h - FLE_PRIVATE_HEAP_BASE) / FLE_PRIVATE_HEAP_STEP;
-    return k < private_heap_count ? (int)k : -1;
+    return k < __atomic_load_n(&private_heap_count, __ATOMIC_ACQUIRE) ? (int)k : -1;
 }
 
 static void fle_heap_handle(const char *api, uint64_t h)
@@ -1192,9 +1451,18 @@ void fle_imp_HeapCreate(void)
     fle_sys_check_thread("HeapCreate");
     if (options & ~(FLE_HEAP_NO_SERIALIZE | FLE_HEAP_GENERATE_EXCEPTIONS)) STOP("HeapCreate flOptions %#x is not answered\n", options);
     if (maxsize != 0) STOP("HeapCreate dwMaximumSize %#llx: a fixed-size heap is not modelled\n", (unsigned long long)maxsize);
-    if (private_heap_count == FLE_PRIVATE_HEAP_MAX) STOP("HeapCreate: more than %u private heaps\n", FLE_PRIVATE_HEAP_MAX);
+    fle_spin_lock(&fle_heap_lock);
+    if (private_heap_count == FLE_PRIVATE_HEAP_MAX) {
+        fle_spin_unlock(&fle_heap_lock);
+        STOP("HeapCreate: more than %u private heaps\n", FLE_PRIVATE_HEAP_MAX);
+    }
     private_heap_options[private_heap_count] = options;
-    R[0] = FLE_PRIVATE_HEAP_BASE + FLE_PRIVATE_HEAP_STEP * private_heap_count++;
+    {
+        unsigned idx = private_heap_count;
+        __atomic_store_n(&private_heap_count, idx + 1, __ATOMIC_RELEASE);
+        fle_spin_unlock(&fle_heap_lock);
+        R[0] = FLE_PRIVATE_HEAP_BASE + FLE_PRIVATE_HEAP_STEP * idx;
+    }
 }
 
 /* HeapSetInformation(HeapHandle rcx, HeapInformationClass edx, HeapInformation r8, HeapInformationLength r9) (MSDN: HeapSetInformation).
@@ -1320,7 +1588,11 @@ void fle_imp_HeapAlloc(void)
     if (bytes == 0) bytes = 1;
     p = !fle_host_size_fits(bytes) ? NULL : (flags & FLE_HEAP_ZERO_MEMORY) ? calloc(1, (size_t)bytes) : malloc((size_t)bytes);
     if (!p && (flags & FLE_HEAP_GENERATE_EXCEPTIONS)) STOP("HeapAlloc failed with HEAP_GENERATE_EXCEPTIONS (exception not modelled)\n");
-    if (p) heap_block_add((uint64_t)(uintptr_t)p, requested, R[1]);
+    if (p) {
+        fle_spin_lock(&fle_heap_lock);
+        heap_block_add((uint64_t)(uintptr_t)p, requested, R[1]);
+        fle_spin_unlock(&fle_heap_lock);
+    }
     R[0] = (uint64_t)(uintptr_t)p;
 }
 
@@ -1340,15 +1612,23 @@ void fle_imp_HeapSize(void)
 {
     uint32_t flags = (uint32_t)R[2];
     heap_block *e;
+    uint64_t sz, eh;
 
     fle_sys_check_thread("HeapSize");
     fle_heap_handle("HeapSize", R[1]);
     if (flags & ~FLE_HEAP_NO_SERIALIZE) STOP("HeapSize dwFlags %#x is not defined\n", flags);
     if (R[8] == 0) STOP("HeapSize on a NULL block\n");
+    fle_spin_lock(&fle_heap_lock);
     e = heap_block_find(R[8]);
-    if (e == NULL) STOP("HeapSize on %#llx: not a block that HeapAlloc returned (or already freed)\n", (unsigned long long)R[8]);
-    if (e->heap != R[1]) STOP("HeapSize on %#llx: the block belongs to heap %#llx, not %#llx\n", (unsigned long long)R[8], (unsigned long long)e->heap, (unsigned long long)R[1]);
-    R[0] = e->size;
+    if (e == NULL) {
+        fle_spin_unlock(&fle_heap_lock);
+        STOP("HeapSize on %#llx: not a block that HeapAlloc returned (or already freed)\n", (unsigned long long)R[8]);
+    }
+    eh = e->heap;
+    sz = e->size;
+    fle_spin_unlock(&fle_heap_lock);
+    if (eh != R[1]) STOP("HeapSize on %#llx: the block belongs to heap %#llx, not %#llx\n", (unsigned long long)R[8], (unsigned long long)eh, (unsigned long long)R[1]);
+    R[0] = sz;
 }
 
 /* HeapReAlloc(hHeap rcx, dwFlags edx, lpMem r8, dwBytes r9) (MSDN: HeapReAlloc; decision 0113 wall 1, provisional): the block must be one that
@@ -1375,21 +1655,33 @@ void fle_imp_HeapReAlloc(void)
     if (flags & ~(FLE_HEAP_NO_SERIALIZE | FLE_HEAP_GENERATE_EXCEPTIONS | FLE_HEAP_REALLOC_IN_PLACE_ONLY | FLE_HEAP_ZERO_MEMORY))
         STOP("HeapReAlloc dwFlags %#x is not defined\n", flags);
     if (old == 0) STOP("HeapReAlloc on a NULL block (the page names only blocks returned by HeapAlloc or HeapReAlloc)\n");
+    fle_spin_lock(&fle_heap_lock);
     e = heap_block_find(old);
-    if (e == NULL) STOP("HeapReAlloc on %#llx: not a block that HeapAlloc or HeapReAlloc returned (or already freed)\n", (unsigned long long)old);
-    if (e->heap != heap) STOP("HeapReAlloc on %#llx: the block belongs to heap %#llx, not %#llx\n", (unsigned long long)old, (unsigned long long)e->heap, (unsigned long long)heap);
+    if (e == NULL) {
+        fle_spin_unlock(&fle_heap_lock);
+        STOP("HeapReAlloc on %#llx: not a block that HeapAlloc or HeapReAlloc returned (or already freed)\n", (unsigned long long)old);
+    }
+    if (e->heap != heap) {
+        uint64_t eh = e->heap;
+        fle_spin_unlock(&fle_heap_lock);
+        STOP("HeapReAlloc on %#llx: the block belongs to heap %#llx, not %#llx\n", (unsigned long long)old, (unsigned long long)eh, (unsigned long long)heap);
+    }
     oldsize = e->size;
     exceptions = (flags & FLE_HEAP_GENERATE_EXCEPTIONS) != 0 || (heap != FLE_PROCESS_HEAP && (private_heap_options[private_heap_index(heap)] & FLE_HEAP_GENERATE_EXCEPTIONS) != 0);
     if (flags & FLE_HEAP_REALLOC_IN_PLACE_ONLY) {
-        if (requested > oldsize)
+        if (requested > oldsize) {
+            fle_spin_unlock(&fle_heap_lock);
             STOP("HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY) to grow %#llx from %llu to %llu bytes: whether a block can grow without moving is not stated\n", (unsigned long long)old, (unsigned long long)oldsize, (unsigned long long)requested);
+        }
         e->size = requested;
+        fle_spin_unlock(&fle_heap_lock);
         R[0] = old;
         return;
     }
     if (bytes == 0) bytes = 1;
     p = !fle_host_size_fits(bytes) ? NULL : realloc((void *)(uintptr_t)old, (size_t)bytes);
     if (!p) {
+        fle_spin_unlock(&fle_heap_lock);
         if (exceptions) STOP("HeapReAlloc failed with HEAP_GENERATE_EXCEPTIONS (exception not modelled)\n");
         R[0] = 0;
         return;
@@ -1401,6 +1693,7 @@ void fle_imp_HeapReAlloc(void)
         e->block = UINT64_MAX;
         heap_block_add((uint64_t)(uintptr_t)p, requested, heap);
     }
+    fle_spin_unlock(&fle_heap_lock);
     R[0] = (uint64_t)(uintptr_t)p;
 }
 
@@ -1414,9 +1707,12 @@ void fle_imp_HeapFree(void)
     fle_sys_check_thread("HeapFree");
     fle_heap_handle("HeapFree", R[1]);
     if (flags & ~FLE_HEAP_NO_SERIALIZE) STOP("HeapFree dwFlags %#x is not defined\n", flags);
-    {
-        heap_block *e = R[8] ? heap_block_find(R[8]) : NULL;
+    if (R[8]) {
+        heap_block *e;
+        fle_spin_lock(&fle_heap_lock);
+        e = heap_block_find(R[8]);
         if (e) e->block = UINT64_MAX;
+        fle_spin_unlock(&fle_heap_lock);
     }
     free((void *)fle_addr_opt(R[8], 1, 1));
     R[0] = 1;
@@ -1428,13 +1724,17 @@ uint64_t fle_sys_in_use_bytes(void)
 {
     uint64_t i, pg, n = 0;
 
+    fle_spin_lock(&fle_vm_lock);
     for (i = 0; i < fle_region_n; i++) {
         const fle_region *r = &fle_regions[i];
 
         for (pg = 0; pg < r->size / FLE_PAGE_SIZE; pg++)
             if (r->pages[pg] != FLE_PG_RESERVED) n += FLE_PAGE_SIZE;
     }
+    fle_spin_unlock(&fle_vm_lock);
+    fle_spin_lock(&fle_heap_lock);
     for (i = 0; i < heap_blocks_cap; i++)
         if (heap_blocks[i].block != 0 && heap_blocks[i].block != UINT64_MAX) n += heap_blocks[i].size;
+    fle_spin_unlock(&fle_heap_lock);
     return n;
 }

@@ -112,7 +112,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   gate = new DeskGate(m.desk.ctl);
   const envHz = Number(m.manifest.engine.env?.FLE_DWM_HZ);
   if (Number.isFinite(envHz) && envHz >= 24 && envHz <= 1000) activeHz = envHz;
-  if (!m.assets.glue || !m.assets.dll || !m.assets.seed) throw new Error('the emscripten engine needs the glue, the seed pack and the DLL pack');
+  if (!m.assets.dll || !m.assets.seed) throw new Error('the engine needs the seed pack and the DLL pack');
   regState = await openRegState(log);
   if (regState) mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
   recentList = regState ? recentListOf(regState.saved) : [];
@@ -140,6 +140,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     clipProbe: (id) => post({ t: 'clipboard-probe', id }),      // #1406: the engine's question about the formats asks the page whether there is text
     inputPoll,
     inputDone,
+    onOsWake: () => { driver?.wake(); },
   };
   // the engine reads its packs from the bytes the page loaded (decision 0221: the libc file calls are answered from them)
   const dllPack = hostPackFromBytes(m.assets.dll);
@@ -152,7 +153,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     onNeed: (path) => post({ t: 'lazy-need', path }),
     onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
   }));
-  fruity = await FruityEngine.create(m.manifest, { module: m.assets.module, glue: m.assets.glue, seed: seedPack, dll: dllPack, lazy }, host);
+  fruity = await FruityEngine.create(m.manifest, { module: m.assets.module, seed: seedPack, dll: dllPack, lazy }, host);
   log('info', `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`);
   post({ t: 'ready', kind: m.manifest.engine.kind });
 }

@@ -26,6 +26,10 @@ export const W = {
   UR_STEADY_MAXRUN: 26,
   /** atomic RD owner guard: 0 = none, 1 = AudioWorklet, 2 = SoftSink */
   RD_OWNER: 27,
+  /** monotonic wake sequence notified by AudioWorklet whenever fill < ASIO_LEAD */
+  ASIO_WAKE: 28,
+  /** target ring fill (frames) for dedicated OS Web Worker ASIO wakeups (0 = disabled) */
+  ASIO_LEAD: 29,
 } as const;
 export const MAGIC_VALUE = 0x52414c46;
 export const VERSION_VALUE = 1;
@@ -102,4 +106,35 @@ export function readCounters(h: Int32Array): RingCounters {
     nonSilent: g(W.NONSILENT_Q), urStartup: g(W.UR_STARTUP), warm: g(W.WARM) === 1, urFirstAfterWarm: g(W.UR_FIRST_AFTER_WARM), urSteady: g(W.UR_STEADY), urSteadyRuns: g(W.UR_STEADY_RUNS), urSteadyMaxRun: g(W.UR_STEADY_MAXRUN),
     fillMin: fmin === 0x7fffffff ? 0 : fmin, fillMax: g(W.FILL_MAX), publishes: g(W.PUBLISHES), publishedFrames: g(W.PUBLISHED_FRAMES), skippedFrames: g(W.SKIPPED_FRAMES),
   };
+}
+
+/** Lock-free SPSC stereo planar Float32 input capture ring header words (Int32Array at offset 0). */
+export const IN_W = {
+  RD: 0,
+  WR: 1,
+  ACTIVE: 2,
+  RATE: 3,
+  CAP: 4,
+  CHANNELS: 5,
+  MAGIC: 6,
+  OVERRUNS: 7,
+} as const;
+export const IN_MAGIC_VALUE = 0x49414c46; // "FLAI"
+export const IN_WORDS = 16;
+export const IN_DATA_OFFSET = 64;
+export const IN_DEFAULT_CAP = 8192;
+
+export const inputRingBytes = (capFrames: number): number => IN_DATA_OFFSET + capFrames * 2 * 4;
+
+export function makeInputRingBuffer(capFrames: number = IN_DEFAULT_CAP, rate = 44100): SharedArrayBuffer {
+  if (capFrames < 512 || (capFrames & (capFrames - 1)) !== 0) {
+    throw new Error(`the input ring capacity must be a power of two of at least 512 frames (got ${capFrames})`);
+  }
+  const sab = new SharedArrayBuffer(inputRingBytes(capFrames));
+  const h = new Int32Array(sab, 0, IN_WORDS);
+  h[IN_W.CAP] = capFrames;
+  h[IN_W.RATE] = rate;
+  h[IN_W.CHANNELS] = 2;
+  h[IN_W.MAGIC] = IN_MAGIC_VALUE;
+  return sab;
 }

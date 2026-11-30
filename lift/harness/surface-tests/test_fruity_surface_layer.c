@@ -16,6 +16,7 @@ static fle_layered_info fake_layer[3];
 static int fake_layered[3];        /* WS_EX_LAYERED and live */
 static int fake_live[3] = {1, 1, 1};
 
+void fle_js_surface_event(int kind, unsigned lid, unsigned pixels, unsigned w, unsigned h, unsigned stride) { (void)kind; (void)lid; (void)pixels; (void)w; (void)h; (void)stride; }
 const fle_rsurf *fle_raster_surface_peek(uint32_t lid) { return lid >= 1 && lid <= 3 && fake_live[lid - 1] ? &fake_view[lid - 1] : NULL; }
 int fle_raster_evidence_seen(void) { return 0; }
 void __real_fle_raster_wrote(const fle_rsurf *surf, fle_rrect r, const char *api) { (void)surf; (void)r; (void)api; }

@@ -1,0 +1,273 @@
+import { describe, expect, it } from 'vitest';
+import { HostFiles } from '../../src/engine/hostfiles.ts';
+import { hasJspi, WasmExitStatus, WasmRuntime } from '../../src/engine/wasm-runtime.ts';
+import { XmodLoader } from '../../src/engine/xmod.ts';
+
+const u32 = (v: number): number[] => {
+  const out: number[] = [];
+  let x = v >>> 0;
+  do { const b = x & 127; x >>>= 7; out.push(b | (x ? 128 : 0)); } while (x);
+  return out;
+};
+const sleb = (v: number): number[] => {
+  const out: number[] = [];
+  let n = v | 0;
+  let more = true;
+  while (more) {
+    let b = n & 0x7f;
+    n >>= 7;
+    if ((n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)) more = false;
+    else b |= 0x80;
+    out.push(b);
+  }
+  return out;
+};
+const str = (s: string): number[] => [...u32(s.length), ...Array.from(new TextEncoder().encode(s))];
+const sec = (id: number, body: number[]): number[] => [id, ...u32(body.length), ...body];
+
+// Module importing env.memory (2..4 pages shared) and exporting a tiny bump-allocator malloc + __main_argc_argv
+function makeSharedMemModule(): WebAssembly.Module {
+  // Bump pointer stored at memory[4096]; malloc(n) returns old ptr and advances by (n+15)&~15
+  // Note: address 0..4095 is intentionally never touched to verify zero 0x0 "emsc" scribble!
+  const mallocBody = [
+    1, 1, 0x7f,               // local 1: cur
+    0x41, ...sleb(4096),      // addr 4096
+    0x28, 0x02, 0x00,         // i32.load
+    0x21, 0x01,               // local.set 1
+    0x20, 0x01,               // if cur == 0 -> cur = 8192
+    0x45,                     // i32.eqz
+    0x04, 0x40,
+    0x41, ...sleb(8192),
+    0x21, 0x01,
+    0x0b,
+    0x41, ...sleb(4096),
+    0x20, 0x01,
+    0x20, 0x00,
+    0x41, 0x0f, 0x6a,         // n + 15
+    0x41, 0x70, 0x71,         // & -16
+    0x6a,                     // cur + aligned
+    0x36, 0x02, 0x00,         // i32.store
+    0x20, 0x01,               // return cur
+    0x0b,
+  ];
+  const mainBody = [0, 0x41, 0x00, 0x0b];
+  return new WebAssembly.Module(new Uint8Array([
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...sec(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+    ...sec(2, [1, ...str('env'), ...str('memory'), 0x02, 0x03, 2, 4]), // shared memory min=2 max=4
+    ...sec(3, [2, 0, 1]),
+    ...sec(7, [2, ...str('malloc'), 0, 0, ...str('__main_argc_argv'), 0, 1]),
+    ...sec(10, [2, ...u32(mallocBody.length), ...mallocBody, ...u32(mainBody.length), ...mainBody]),
+  ]));
+}
+
+function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime>[0]> = {}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const logs: string[] = [];
+  const exits: number[] = [];
+  const idles: Array<[number, number, number]> = [];
+  let memRef: WebAssembly.Memory | null = null;
+  let exRef: Record<string, unknown> | null = null;
+  const hostFiles = new HostFiles(() => memRef);
+  const xmod = new XmodLoader('/data', [], () => exRef, () => memRef);
+  const rt = new WasmRuntime({
+    args: ['/data/FLEngine_x64.dll'],
+    env: { FLE_DWM_HZ: '240', LANG: 'en-US' },
+    hostFiles,
+    xmod,
+    stdout: (l) => out.push(l),
+    stderr: (l) => err.push(l),
+    log: (_lvl, t) => logs.push(t),
+    onExit: (c) => exits.push(c),
+    onRuntimeInitialized: () => undefined,
+    onIdle: (n, now, next) => idles.push([n, now, next]),
+    onThreadFailed: () => undefined,
+    memoryOptions: { initial: 2, maximum: 4, shared: true },
+    ...overrides,
+  });
+  const attachRefs = async (mod: WebAssembly.Module) => {
+    const res = await rt.instantiate(mod);
+    memRef = res.memory;
+    exRef = res.instance.exports as Record<string, unknown>;
+    return res;
+  };
+  return { rt, out, err, logs, exits, idles, attachRefs };
+}
+
+describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
+  it('instantiates imported shared WebAssembly.Memory with ZERO 0x0 "emsc" scribble and runs main', async () => {
+    const { rt, attachRefs } = makeRuntime();
+    const { memory } = await attachRefs(makeSharedMemModule());
+    expect(memory.buffer instanceof SharedArrayBuffer).toBe(true);
+    expect(memory.buffer.byteLength).toBe(2 * 65536);
+    const rc = await rt.run();
+    expect(rc).toBe(0);
+    // Verify bytes 0..15 were never scribbled with Emscripten's "emsc" stack cookie
+    expect([...new Uint8Array(memory.buffer, 0, 16)]).toEqual(new Array(16).fill(0));
+  });
+
+  it('implements WASI fd_write line buffering on stdout/stderr, environ_*, clock_time_get, and proc_exit', async () => {
+    const { rt, out, err, exits, attachRefs } = makeRuntime();
+    const { memory } = await attachRefs(makeSharedMemModule());
+    const wasi = rt.imports.wasi_snapshot_preview1 as Record<string, (...a: unknown[]) => unknown>;
+    const u8 = new Uint8Array(memory.buffer);
+    const dv = new DataView(memory.buffer);
+
+    // fd_write stdout (line buffered + trailing flush)
+    const msg = new TextEncoder().encode('alpha\nbeta');
+    u8.set(msg, 1024);
+    dv.setUint32(512, 1024, true);
+    dv.setUint32(516, msg.length, true);
+    expect(wasi.fd_write!(1, 512, 1, 520)).toBe(0);
+    expect(dv.getUint32(520, true)).toBe(msg.length);
+    expect(out).toEqual(['alpha']);
+    rt.flushStreams();
+    expect(out).toEqual(['alpha', 'beta']);
+
+    // fd_write stderr
+    const emsg = new TextEncoder().encode('warn line\n');
+    u8.set(emsg, 1100);
+    dv.setUint32(512, 1100, true);
+    dv.setUint32(516, emsg.length, true);
+    expect(wasi.fd_write!(2, 512, 1, 520)).toBe(0);
+    expect(err).toEqual(['warn line']);
+
+    // environ_sizes_get & environ_get
+    expect(wasi.environ_sizes_get!(600, 604)).toBe(0);
+    expect(dv.getUint32(600, true)).toBe(2);
+    const envBytes = dv.getUint32(604, true);
+    expect(wasi.environ_get!(640, 700)).toBe(0);
+    const p0 = dv.getUint32(640, true);
+    const p1 = dv.getUint32(644, true);
+    const decStr = (p: number) => {
+      let e = p;
+      while (u8[e] !== 0) e++;
+      return new TextDecoder().decode(u8.slice(p, e));
+    };
+    expect([decStr(p0), decStr(p1)]).toEqual(['FLE_DWM_HZ=240', 'LANG=en-US']);
+    expect(envBytes).toBe('FLE_DWM_HZ=240\0LANG=en-US\0'.length);
+
+    // clock_time_get
+    expect(wasi.clock_time_get!(0, 0n, 800)).toBe(0);
+    expect(dv.getBigUint64(800, true)).toBeGreaterThan(1_700_000_000_000_000_000n);
+
+    // proc_exit throws WasmExitStatus and triggers onExit once
+    expect(() => wasi.proc_exit!(42)).toThrow(WasmExitStatus);
+    expect(exits).toEqual([42]);
+  });
+
+  it('implements fle_js_collate, fle_js_normalize, fle_js_reg_*, and refreshes views after emscripten_resize_heap', async () => {
+    const saved = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+    const written: Uint8Array[] = [];
+    const { rt, attachRefs } = makeRuntime({
+      regSaved: () => saved,
+      regPut: (r) => written.push(r),
+    });
+    const { memory } = await attachRefs(makeSharedMemModule());
+    const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
+
+    // Grow shared memory via emscripten_resize_heap (2 -> 3 pages) and verify writes past 128 KiB work!
+    expect(env.emscripten_resize_heap!(3 * 65536)).toBe(1);
+    expect(memory.buffer.byteLength).toBeGreaterThanOrEqual(3 * 65536);
+
+    const hiBase = 2 * 65536 + 64; // inside newly grown page
+    expect(env.fle_js_reg_saved!(hiBase, 16)).toBe(4);
+    expect([...new Uint8Array(memory.buffer, hiBase, 4)]).toEqual([0xde, 0xad, 0xbe, 0xef]);
+    env.fle_js_reg_put!(hiBase, 4);
+    expect([...written[0]!]).toEqual([0xde, 0xad, 0xbe, 0xef]);
+
+    // fle_js_collate (numeric sort flag=8: "track 2" < "track 10")
+    const putUtf16 = (addr: number, s: string) => {
+      const b = new Uint8Array(memory.buffer);
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        b[addr + i * 2] = c & 0xff;
+        b[addr + i * 2 + 1] = c >>> 8;
+      }
+    };
+    putUtf16(hiBase + 100, 'track 2');
+    putUtf16(hiBase + 200, 'track 10');
+    expect(env.fle_js_collate!(8, hiBase + 100, 7, hiBase + 200, 8)).toBe(1); // CSTR_LESS_THAN
+
+    // fle_js_normalize (NFC=1: "e\u0301" -> "\u00e9")
+    putUtf16(hiBase + 300, 'e\u0301');
+    const outLen = env.fle_js_normalize!(1, hiBase + 300, 2, hiBase + 400, 8);
+    expect(outLen).toBe(1);
+    const outU8 = new Uint8Array(memory.buffer);
+    expect(outU8[hiBase + 400]! | (outU8[hiBase + 401]! << 8)).toBe(0x00e9);
+  });
+
+  it('implements all audio SAB transport imports (fle_js_init, fle_js_publish, fle_js_consumed, fle_js_state)', async () => {
+    const g = globalThis as unknown as {
+      fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      fleAudioWorkerState?: () => { publishes: number; unlocks: unknown[] };
+    };
+    const prev = g.fleAudioSab;
+    const cap = 64;
+    const dataOffset = 128;
+    const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4);
+    g.fleAudioSab = { sab, cap, dataOffset };
+    try {
+      const { rt, attachRefs } = makeRuntime();
+      const { memory } = await attachRefs(makeSharedMemModule());
+      const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
+      expect(env.fle_js_init!()).toBe(1);
+      env.fle_js_state!(1, 48000);
+      const hdr = new Int32Array(sab, 0, 32);
+      expect(Atomics.load(hdr, 2)).toBe(1);
+      expect(Atomics.load(hdr, 3)).toBe(48000);
+      // Publish 2 stereo frames from WASM memory
+      const f32 = new Float32Array(memory.buffer, 1024, 4);
+      f32.set([0.25, -0.25, 0.5, -0.5]);
+      env.fle_js_publish!(1024, 2, 0, 48000);
+      expect(Atomics.load(hdr, 1)).toBe(2);
+      const outRing = new Float32Array(sab, dataOffset, 4);
+      expect([...outRing]).toEqual([0.25, -0.25, 0.5, -0.5]);
+      expect(g.fleAudioWorkerState?.().publishes).toBe(1);
+      Atomics.store(hdr, 0, 2);
+      expect(env.fle_js_consumed!()).toBe(2);
+    } finally {
+      g.fleAudioSab = prev;
+    }
+  });
+
+  it('suspends and resumes a real WebAssembly __main_argc_argv frame across fle_idle_wait via JSPI with zero glue', async () => {
+    if (!hasJspi()) return;
+    // Module: imports env.fle_idle_wait(f64, f64) -> f64; exports memory(1) + __main_argc_argv(i32, i32) -> i32
+    // __main_argc_argv calls fle_idle_wait(123.0, 456.0) and converts returned f64 to i32!
+    const f64Bytes = (v: number): number[] => {
+      const b = new ArrayBuffer(8);
+      new DataView(b).setFloat64(0, v, true);
+      return [...new Uint8Array(b)];
+    };
+    const body = [
+      0,
+      0x44, ...f64Bytes(123.0),
+      0x44, ...f64Bytes(456.0),
+      0x10, 0x00, // call env.fle_idle_wait
+      0xaa,       // i32.trunc_f64_s
+      0x0b,
+    ];
+    const mod = new WebAssembly.Module(new Uint8Array([
+      0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+      ...sec(1, [2, 0x60, 2, 0x7c, 0x7c, 1, 0x7c, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
+      ...sec(2, [1, ...str('env'), ...str('fle_idle_wait'), 0, 0]),
+      ...sec(3, [1, 1]),
+      ...sec(5, [1, 0, 1]),
+      ...sec(7, [2, ...str('memory'), 2, 0, ...str('__main_argc_argv'), 0, 1]),
+      ...sec(10, [1, ...u32(body.length), ...body]),
+    ]));
+    const { rt, idles, attachRefs } = makeRuntime();
+    await attachRefs(mod);
+    let done = false;
+    const p = rt.run().then((rc) => { done = true; return rc; });
+    await Promise.resolve();
+    expect(done).toBe(false);
+    expect(idles).toEqual([[1, 123, 456]]);
+    expect(rt.isIdleWaiting()).toBe(true);
+    expect(rt.deliverIdle(77)).toBe(true);
+    expect(await p).toBe(77);
+    expect(rt.isIdleWaiting()).toBe(false);
+  });
+});
