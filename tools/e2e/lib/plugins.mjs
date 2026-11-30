@@ -111,11 +111,27 @@ export function installedCount(lines) {
   return counts.length ? Math.max(...counts) : null;
 }
 
-/** the number of names the Installed folder's category folder (Effects or Generators) listed: its enum-dir line (the largest count); null when there is no listing (Issue #1535) */
+/** the number of names the Installed folder's category folder (Effects or Generators) listed: sums the max enum-dir count of its Fruity/VST3 subfolders when present, or falls back to the category root listing; null when there is no listing */
 export function categoryCount(lines, category) {
-  const re = new RegExp(`enum-dir: (\\d+) ".*Plugin database\\\\Installed\\\\${category}\\\\\\*\\.\\*"`, 'i');
-  const counts = lines.map((l) => re.exec(l)).filter(Boolean).map((m) => Number(m[1]));
-  return counts.length ? Math.max(...counts) : null;
+  const re = new RegExp(
+    `enum-dir: (\\d+) ".*Plugin database\\\\Installed\\\\${category}\\\\(?:(Fruity|VST3)\\\\)?\\*\\.\\*"`,
+    'i',
+  );
+  const bySub = new Map();
+  let rootMax = null;
+  for (const l of lines) {
+    const m = re.exec(l);
+    if (!m) continue;
+    const n = Number(m[1]);
+    if (m[2]) {
+      const k = m[2].toLowerCase();
+      bySub.set(k, Math.max(bySub.get(k) ?? 0, n));
+    } else {
+      rootMax = rootMax === null ? n : Math.max(rootMax, n);
+    }
+  }
+  if (bySub.size > 0) return [...bySub.values()].reduce((a, b) => a + b, 0);
+  return rootMax;
 }
 
 /** the plugin's entry in the Plugin database: the engine's lines name it (its folder or its file under Installed). The engine's lines have no names (#1508): a false here says nothing */

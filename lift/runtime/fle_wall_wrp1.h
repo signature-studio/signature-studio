@@ -10,6 +10,7 @@
 #define FLE_JOB_REGION_SIZE UINT64_C(0x10000000)
 void fle_imp_CreateJobObjectW(void);
 void fle_imp_SetInformationJobObject(void);
+void fle_imp_AssignProcessToJobObject(void);
 
 /* Number of live job objects (for tests). */
 unsigned fle_job_live(void);

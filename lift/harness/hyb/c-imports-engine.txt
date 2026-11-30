@@ -699,3 +699,17 @@ LCMapStringA
 GetStringTypeA
 WriteConsoleA
 ReadConsoleW
+RegDeleteKeyExW
+HeapDestroy
+IsBadWritePtr
+CreateProcessW
+GetExitCodeProcess
+AssignProcessToJobObject
+GlobalDeleteAtom
+GlobalSize
+MsgWaitForMultipleObjectsEx
+PathRelativePathToW
+SHGetFileInfoW
+WICConvertBitmapSource
+CreateSemaphoreW
+ReleaseSemaphore

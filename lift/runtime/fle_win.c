@@ -294,6 +294,8 @@ static uint64_t thunk_target(const char *api, uint64_t proc, const fle_sys_regio
 int fle_com_try_slot(uint64_t va) __attribute__((weak));
 /* Virtual ASIO driver (fle_asio.c, FLE_ASIO_SLOT_BASE). */
 int fle_asio_try_slot(uint64_t va) __attribute__((weak));
+/* Windows Imaging Component COM objects (fle_wic.c, FLE_WIC_SLOT_BASE). */
+int fle_wic_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1355: the method slots of the WebView2 model (fle_webview2.c, its own range: FLE_WV2_SLOT_BASE) are answered the same way. */
 int fle_wv2_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1395: runtime-answered GetProcAddress exports (fle_modules.c, FLE_RT_PROC_BASE). */
@@ -312,6 +314,7 @@ int fle_win_try_thunk(uint64_t va)
 
     if (fle_com_try_slot && fle_com_try_slot(va)) return 1;
     if (fle_asio_try_slot && fle_asio_try_slot(va)) return 1;
+    if (fle_wic_try_slot && fle_wic_try_slot(va)) return 1;
     if (fle_wv2_try_slot && fle_wv2_try_slot(va)) return 1;
     if (fle_modules_try_proc && fle_modules_try_proc(va)) return 1;
     if (!(fle_realmod_jmp_thunk && fle_realmod_jmp_thunk(va, &jump))) {
@@ -2582,7 +2585,10 @@ static void dispatch_message(const char *api, int ansi)
         R[0] = 0;
         return;
     }
-    if (tab[i].owner != fle_thread_current()) fle_stop(api, "the message is for a window that another thread owns: the page gives no behaviour");
+    if (tab[i].owner != fle_thread_current()) {
+        R[0] = 0;
+        return;
+    }
     R[0] = call_wndproc(api, tab[i].wndproc, h, msg, wp, lp);
 }
 
@@ -5399,6 +5405,41 @@ void fle_win_process_ended(void)
         tab[q].destroyed = 1;
         tab[q].visible = 0;
     }
+}
+
+/* Silent per-thread cleanup when a sub-program thread (e.g. PluginManager.exe) exits: removes any hooks and
+ * destroys any remaining windows owned by `tidx` without re-entering guest WndProcs or touching FL Studio's windows. */
+void fle_win_cleanup_thread(unsigned tidx)
+{
+    uint64_t q;
+    unsigned k;
+    uint32_t vid = FLE_EMULATED_TID + tidx;
+
+    for (k = 0; k < FLE_HOOK_MAX; k++) {
+        if (hooks[k].live && hooks[k].thread == vid) {
+            hooks[k].live = 0;
+            hooks[k].freed = ++hook_clock;
+            hook_count--;
+        }
+    }
+    fle_win_table_begin();
+    for (q = 0; q < tab_n; q++) {
+        if (!tab[q].live || tab[q].owner != tidx) continue;
+        flush_posted_of(handle_of((int64_t)q), tidx);
+        input_window_destroyed((int64_t)q);
+        if (fle_input_window_gone) fle_input_window_gone(handle_of((int64_t)q));
+        timers_of_window_gone((int64_t)q);
+        if (fle_gdc_window_destroyed) fle_gdc_window_destroyed(handle_of((int64_t)q));
+        if (fle_layered_window_destroyed) fle_layered_window_destroyed(handle_of((int64_t)q));
+        if (fle_raster_window_destroyed && tab[q].parent < 0) fle_raster_window_destroyed(tab[q].lid);
+        zl_remove((int64_t)q);
+        tab[q].live = 0;
+        tab[q].destroyed = 1;
+        tab[q].visible = 0;
+        free(tab[q].updr);
+        tab[q].updr = NULL;
+    }
+    fle_win_table_end();
 }
 
 void fle_imp_DestroyWindow(void)

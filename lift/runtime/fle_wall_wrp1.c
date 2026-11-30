@@ -167,3 +167,22 @@ void fle_imp_SetInformationJobObject(void)
     jobs[hobj[i]].have_limits = 1;
     R[0] = 1;
 }
+
+/* kernel32!AssignProcessToJobObject: BOOL f(HANDLE hJob rcx, HANDLE hProcess rdx). */
+void fle_imp_AssignProcessToJobObject(void)
+{
+    uint64_t h = R[1], hproc = R[2];
+    int64_t i = h_index(h);
+
+    if (i < 0 || !hlive[i]) {
+        fle_set_last_error(ERROR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (hproc == UINT64_C(0xFFFFFFFFFFFFFFFF)) {
+        R[0] = 1;
+        return;
+    }
+    fle_set_last_error(ERROR_INVALID_HANDLE);
+    R[0] = 0;
+}

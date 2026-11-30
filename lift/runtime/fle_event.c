@@ -36,7 +36,20 @@ typedef struct {
     uint8_t manual;     /* 1: manual-reset, 0: auto-reset */
     uint8_t signaled;
     uint8_t live;       /* 0 once the handle is closed (the object is destroyed with its last handle: one handle here) */
+    uint8_t is_sem;     /* 1: counting semaphore, 0: event/mutex */
+    int32_t sem_count;
+    int32_t sem_max;
 } ev_ent;
+
+static void ev_consume(ev_ent *e)
+{
+    if (e->is_sem) {
+        if (e->sem_count > 0) e->sem_count--;
+        e->signaled = e->sem_count > 0;
+    } else if (!e->manual) {
+        e->signaled = 0;
+    }
+}
 
 static ev_ent *evs;
 static uint64_t evs_n, evs_cap, evs_live;
@@ -195,6 +208,9 @@ static uint64_t ev_make(const char *api, uint32_t manual, uint32_t initial)
     evs[evs_n].manual = manual != 0;
     evs[evs_n].signaled = initial != 0;
     evs[evs_n].live = 1;
+    evs[evs_n].is_sem = 0;
+    evs[evs_n].sem_count = 0;
+    evs[evs_n].sem_max = 0;
     sig = evs[evs_n].signaled;
     evs_n++;
     evs_live++;
@@ -279,6 +295,91 @@ void fle_imp_ReleaseMutex(void)
     R[0] = 1;
 }
 
+/* kernel32!CreateSemaphoreW: HANDLE f(lpSemaphoreAttributes rcx, LONG lInitialCount edx, LONG lMaximumCount r8d, LPCWSTR lpName r9). */
+void fle_imp_CreateSemaphoreW(void)
+{
+    static const char api[] = "CreateSemaphoreW";
+    int32_t init_count = (int32_t)(uint32_t)R[2];
+    int32_t max_count = (int32_t)(uint32_t)R[8];
+    uint64_t h;
+
+    fle_event_check_thread(api);
+    if (max_count <= 0 || init_count < 0 || init_count > max_count) {
+        fail(FLE_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    fle_spin_lock(&fle_ev_lock);
+    hook_once();
+    if (evs_n == evs_cap) {
+        uint64_t nc = evs_cap ? evs_cap * 2 : 16;
+        ev_ent *n = (ev_ent *)realloc(evs, nc * sizeof *n);
+        if (!n) {
+            fle_spin_unlock(&fle_ev_lock);
+            fle_stop(api, "out of memory");
+        }
+        evs = n;
+        evs_cap = nc;
+    }
+    if (evs_n + 2 >= FLE_EVENT_REGION_SIZE / 4u) {
+        fle_spin_unlock(&fle_ev_lock);
+        fle_stop(api, "event handle region exhausted");
+    }
+    evs[evs_n].manual = 0;
+    evs[evs_n].signaled = init_count > 0;
+    evs[evs_n].live = 1;
+    evs[evs_n].is_sem = 1;
+    evs[evs_n].sem_count = init_count;
+    evs[evs_n].sem_max = max_count;
+    evs_n++;
+    evs_live++;
+    h = FLE_EVENT_HANDLE_BASE + 4u * evs_n;
+    fle_spin_unlock(&fle_ev_lock);
+    ev_trace("create", h, init_count > 0 ? 1u : 0u);
+    R[0] = h;
+}
+
+/* kernel32!ReleaseSemaphore: BOOL f(HANDLE hSemaphore rcx, LONG lReleaseCount edx, LPLONG lpPreviousCount r8). */
+void fle_imp_ReleaseSemaphore(void)
+{
+    static const char api[] = "ReleaseSemaphore";
+    uint64_t h = R[1], prev_out = R[8];
+    int32_t rel = (int32_t)(uint32_t)R[2], prev = 0, next = 0;
+    int64_t i;
+
+    fle_event_check_thread(api);
+    if (rel <= 0) {
+        fail(FLE_W32_ERR_INVALID_PARAMETER, 0);
+        return;
+    }
+    fle_spin_lock(&fle_ev_lock);
+    if (!event_arg(api, h, 0)) {
+        fle_spin_unlock(&fle_ev_lock);
+        return;
+    }
+    i = ev_index(h);
+    if (!evs[i].is_sem) {
+        fle_spin_unlock(&fle_ev_lock);
+        fail(FLE_W32_ERR_INVALID_HANDLE, 0);
+        return;
+    }
+    if ((int64_t)evs[i].sem_count + (int64_t)rel > (int64_t)evs[i].sem_max) {
+        fle_spin_unlock(&fle_ev_lock);
+        fail(298u, 0); /* ERROR_TOO_MANY_POSTS */
+        return;
+    }
+    prev = evs[i].sem_count;
+    next = prev + rel;
+    evs[i].sem_count = next;
+    evs[i].signaled = 1;
+    fle_spin_unlock(&fle_ev_lock);
+    if (prev_out != 0) fle_st(prev_out, 4, (uint32_t)prev);
+    ev_trace("set", h, (uint32_t)next);
+    ev_notify_index(i);
+    R[0] = 1;
+    if (fle_thread_wake_event) fle_thread_wake_event(h);
+    else if (fle_thread_wake_check) fle_thread_wake_check();
+}
+
 void fle_imp_SetEvent(void)
 {
     int64_t i;
@@ -345,7 +446,7 @@ int fle_event_wait_os(uint64_t h, uint32_t ms)
         return -1;
     }
     if (evs[idx].signaled) {
-        if (!evs[idx].manual) evs[idx].signaled = 0;
+        ev_consume(&evs[idx]);
         fle_spin_unlock(&fle_ev_lock);
         return 1;
     }
@@ -371,7 +472,7 @@ int fle_event_wait_os(uint64_t h, uint32_t ms)
             return -1;
         }
         if (evs[idx].signaled) {
-            if (!evs[idx].manual) evs[idx].signaled = 0;
+            ev_consume(&evs[idx]);
             fle_spin_unlock(&fle_ev_lock);
             __atomic_fetch_sub(&fle_ev_waiters[stripe], 1u, __ATOMIC_SEQ_CST);
             return 1;
@@ -414,7 +515,7 @@ void fle_imp_WaitForSingleObject(void)
     i = ev_index(h);
     if (evs[i].signaled) {
         manual = evs[i].manual;
-        if (!evs[i].manual) evs[i].signaled = 0;
+        ev_consume(&evs[i]);
         got = 1;
     }
     fle_spin_unlock(&fle_ev_lock);
@@ -500,7 +601,7 @@ int fle_event_wait_state(uint64_t h, int consume)
         fle_spin_unlock(&fle_ev_lock);
         return 0;
     }
-    if (consume && !evs[i].manual) evs[i].signaled = 0;
+    if (consume) ev_consume(&evs[i]);
     r = 1;
     fle_spin_unlock(&fle_ev_lock);
     return r;

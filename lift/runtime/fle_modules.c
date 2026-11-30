@@ -104,6 +104,10 @@ static const char *const fle_modules[] = {
      * took LoadLibraryW 126 for it and then ExitProcess; not seen again on main 7fc24d8f, so the cause is not confirmed. Windows has the DLL (decision 0014), so it is a
      * module, and its seven functions answer as a Windows with no IME does. Appended after webview2loader.dll (decision 0015: append only). */
     "imm32.dll",
+    /* N = 44: windowscodecs.dll (WIC COM factory + WICConvertBitmapSource, runtime/fle_wic.c + fe-rt-rust/src/img.rs). Appended last (decision 0015). */
+    "windowscodecs.dll",
+    /* N = 45: ilvideo_x64.dll (ILVideo_LoadBitmap image decode helper for Theme thumbnails and TDIB fallback, runtime/fle_wic.c). */
+    "ilvideo_x64.dll",
 };
 #define FLE_MODULE_N (sizeof fle_modules / sizeof fle_modules[0])
 /* The deferred modules (decision 0096) are the FLE_DEFERRED_N entries from index FLE_DEFERRED_FIRST (blend2d.dll, quickfontcache_x64.dll).
@@ -382,6 +386,20 @@ void fle_imp_ILFree(void)
 #define FLE_RT_PROC_BASE UINT64_C(0x7FF960000000)
 #define FLE_RT_PROC_STEP UINT64_C(0x10)
 extern void fle_imp_NormalizeString(void) __attribute__((weak));
+extern void fle_imp_ILVideo_LoadBitmap(void) __attribute__((weak));
+extern void fle_imp_GlobalMemoryStatusEx(void) __attribute__((weak));
+
+enum {
+    RT_PROC_NORMALIZE_STRING = 0,
+    RT_PROC_CAPTURE_STACK = 1,
+    RT_PROC_ILVIDEO_LOAD_BITMAP = 2,
+    RT_PROC_GLOBAL_MEMORY_STATUS_EX = 3,
+    RT_PROC_RET_TRUE = 4,
+    RT_PROC_RET_ZERO = 5,
+    RT_PROC_RET_E_NOTIMPL = 6,
+    RT_PROC_DPI_CONTEXT = 7,
+    RT_PROC_FINAL_PATH = 8
+};
 
 static void fle_rt_RtlCaptureStackBackTrace(void)
 {
@@ -394,24 +412,80 @@ static uint64_t fle_rt_proc_lookup(const char *mod, const char *name)
 {
     if (fle_imp_NormalizeString != NULL && strcmp(name, "NormalizeString") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0))
-        return FLE_RT_PROC_BASE;
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_NORMALIZE_STRING * FLE_RT_PROC_STEP;
     if (strcmp(name, "RtlCaptureStackBackTrace") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0 || strcmp(mod, "ntdll.dll") == 0))
-        return FLE_RT_PROC_BASE + FLE_RT_PROC_STEP;
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_CAPTURE_STACK * FLE_RT_PROC_STEP;
+    if (fle_imp_ILVideo_LoadBitmap != NULL && strcmp(name, "ILVideo_LoadBitmap") == 0 &&
+        strcmp(mod, "ilvideo_x64.dll") == 0)
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_ILVIDEO_LOAD_BITMAP * FLE_RT_PROC_STEP;
+    if (fle_imp_GlobalMemoryStatusEx != NULL && strcmp(name, "GlobalMemoryStatusEx") == 0 &&
+        (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0))
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_GLOBAL_MEMORY_STATUS_EX * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "wtsapi32.dll") == 0 && strcmp(name, "WTSUnRegisterSessionNotification") == 0)
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "uxtheme.dll") == 0 &&
+        (strcmp(name, "BufferedPaintUnInit") == 0 || strcmp(name, "BeginBufferedPaint") == 0 ||
+         strcmp(name, "EndBufferedPaint") == 0 || strcmp(name, "BufferedPaintSetAlpha") == 0))
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "kernel32.dll") == 0 && strcmp(name, "GetFinalPathNameByHandleW") == 0)
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_FINAL_PATH * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "user32.dll") == 0) {
+        if (strcmp(name, "IsProcessDPIAware") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * FLE_RT_PROC_STEP;
+        if (strcmp(name, "SetThreadDpiAwarenessContext") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_DPI_CONTEXT * FLE_RT_PROC_STEP;
+        if (strcmp(name, "SetThreadDpiHostingBehavior") == 0 || strcmp(name, "RegisterTouchWindow") == 0 ||
+            strcmp(name, "SetGestureConfig") == 0 || strcmp(name, "GetGestureInfo") == 0 ||
+            strcmp(name, "CloseGestureInfoHandle") == 0 || strcmp(name, "RegisterTouchHitTestingWindow") == 0 ||
+            strcmp(name, "EvaluateProximityToRect") == 0 || strcmp(name, "PackTouchHitTestingProximityEvaluation") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * FLE_RT_PROC_STEP;
+    }
+    if (strcmp(mod, "shell32.dll") == 0 && strcmp(name, "SHOpenFolderAndSelectItems") == 0)
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_E_NOTIMPL * FLE_RT_PROC_STEP;
     return 0;
 }
 
 int fle_modules_try_proc(uint64_t va)
 {
-    if (va == FLE_RT_PROC_BASE && fle_imp_NormalizeString != NULL) {
+    uint64_t slot;
+    if (va < FLE_RT_PROC_BASE || ((va - FLE_RT_PROC_BASE) % FLE_RT_PROC_STEP) != 0) return 0;
+    slot = (va - FLE_RT_PROC_BASE) / FLE_RT_PROC_STEP;
+    switch (slot) {
+    case RT_PROC_NORMALIZE_STRING:
+        if (fle_imp_NormalizeString == NULL) return 0;
         fle_imp_NormalizeString();
         return 1;
-    }
-    if (va == FLE_RT_PROC_BASE + FLE_RT_PROC_STEP) {
+    case RT_PROC_CAPTURE_STACK:
         fle_rt_RtlCaptureStackBackTrace();
         return 1;
+    case RT_PROC_ILVIDEO_LOAD_BITMAP:
+        if (fle_imp_ILVideo_LoadBitmap == NULL) return 0;
+        fle_imp_ILVideo_LoadBitmap();
+        return 1;
+    case RT_PROC_GLOBAL_MEMORY_STATUS_EX:
+        if (fle_imp_GlobalMemoryStatusEx == NULL) return 0;
+        fle_imp_GlobalMemoryStatusEx();
+        return 1;
+    case RT_PROC_RET_TRUE:
+        R[0] = 1;
+        return 1;
+    case RT_PROC_RET_ZERO:
+        R[0] = 0;
+        return 1;
+    case RT_PROC_RET_E_NOTIMPL:
+        R[0] = UINT64_C(0x80004001);
+        return 1;
+    case RT_PROC_DPI_CONTEXT:
+        R[0] = UINT64_C(0xFFFFFFFFFFFFFFFD); /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE */
+        return 1;
+    case RT_PROC_FINAL_PATH:
+        fle_set_last_error(1u); /* ERROR_INVALID_FUNCTION */
+        R[0] = 0;
+        return 1;
+    default:
+        return 0;
     }
-    return 0;
 }
 
 void fle_imp_GetProcAddress(void)

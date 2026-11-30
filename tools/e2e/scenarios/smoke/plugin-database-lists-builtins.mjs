@@ -7,8 +7,8 @@ import path from 'node:path';
 import { closeWelcome, dismissProblems, noThanks, WELCOME, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
 
 // the engine writes its stderr lines with a "[err] " prefix (the page's engine log keeps it)
-// (Issue #1535: the entries are in the category folders, Installed\Effects and Installed\Generators; each entry is a .nfo and a .fst)
-const LISTING = /^(?:\[err\] )?enum-dir: (\d+) "[^"]*Plugin database\\Installed\\(Effects|Generators)\\[^"\\]*"$/;
+// (Installed\Effects and Installed\Generators hold Fruity/ and VST3/ subfolders; each entry is a .nfo and a .fst)
+const LISTING = /^(?:\[err\] )?enum-dir: (\d+) "[^"]*Plugin database\\Installed\\(Effects|Generators)\\(?:(Fruity|VST3)\\)?[^"\\]*"$/;
 
 /** the 本体 rows of a plugin.tsv: the rows after the header (a blank line and a # line are no row), as parse_plugin reads them */
 export function mainRows(text) {
@@ -57,7 +57,17 @@ export default {
     const plugins = builtinPlugins(repo);
     const lines = await guest.ev('window.__app.engineLog()');
     const listings = lines.map((l) => LISTING.exec(l)).filter(Boolean);
-    const largest = (category) => listings.filter((x) => x[2] === category).reduce((m, x) => Math.max(m, Number(x[1])), 0);
+    const largest = (category) => {
+      const bySub = new Map();
+      let rootMax = 0;
+      for (const x of listings) {
+        if (x[2] !== category) continue;
+        const n = Number(x[1]);
+        if (x[3]) bySub.set(x[3], Math.max(bySub.get(x[3]) ?? 0, n));
+        else rootMax = Math.max(rootMax, n);
+      }
+      return bySub.size > 0 ? [...bySub.values()].reduce((a, b) => a + b, 0) : rootMax;
+    };
     const count = (largest('Effects') + largest('Generators')) / 2;
     notes.push(`lift/plugins/ has ${plugins.length} plugin(s) with a 本体 row: ${plugins.map((p) => p.name).join(', ')}`);
     notes.push(`the engine's listings of Plugin database\\Installed\\Effects and \\Generators: ${listings.length} line(s), the entries ${count}`);
