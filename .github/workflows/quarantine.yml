@@ -3,7 +3,8 @@
 name: quarantine
 on:
   pull_request:
-    types: [labeled]
+    types:
+      - labeled
 
 concurrency:
   group: quarantine-${{ github.event.pull_request.number }}
@@ -21,7 +22,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        area: [page, input, file, menus, windows, audio, settings, plugins, topbar, resilience, visual, perf]
+        area:
+          - page
+          - input
+          - file
+          - menus
+          - windows
+          - audio
+          - settings
+          - plugins
+          - topbar
+          - resilience
+          - visual
+          - perf
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/setup-r2

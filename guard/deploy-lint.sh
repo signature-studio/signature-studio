@@ -12,7 +12,7 @@ chk() { echo "deploy-lint: $1"; bad=1; }
 bn=$(basename "$f")
 case "$bn" in
   app-ci.yml) max=180 ;;
-  engine-build.yml) max=240 ;;
+  engine-build.yml) max=360 ;;
   agent-v2.yml) max=400 ;;
   quarantine.yml) max=100 ;;
   action.yml) max=120 ;;

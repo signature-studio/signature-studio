@@ -100,6 +100,50 @@ ok "engine-build.yml deploy job targets production on main push & sync-r2=true" 
 ok "quarantine.yml gated strictly on run-quarantine PR label" \
   "$(jq -r '.jobs.quarantine.if' "$T/quarantine.yml.json")" "github.event.label.name == 'run-quarantine'"
 
+# 7b. Workers Preview Deploy (same-repo PRs only, no production env, no R2 writes) & Wrangler fail-closed previews
+for f in app-ci.yml engine-build.yml; do
+  ok "$f deploy-preview gated on same-repo PR, no production env, sync-r2=false, preview-name=pr-*" \
+    "$(jq -r '[(.jobs["deploy-preview"].environment // "none"), (.jobs["deploy-preview"].if | test("pull_request") and test("head\\.repo\\.full_name == github\\.repository")), ([.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/deploy-worker") | .with["sync-r2"]][0]), ([.jobs["deploy-preview"].steps[] | select(.uses == "$/.github/actions/deploy-worker") | .with["preview-name"]][0] | startswith("pr-"))] | join("|")' "$T/$f.json")" \
+    "none|true|false|true"
+done
+ok "deploy-worker action supports preview-name & guards R2 upload on preview-name == ''" \
+  "$(jq -r '[(.inputs["preview-name"] != null), ([.runs.steps[] | select(.with.command? == "preview --name ${{ inputs.preview-name }}")] | length == 1), ([.runs.steps[] | select((.run // "") | contains("fe-build upload")) | .if | contains("preview-name == '\'''\''")][0])] | join("|")' "$T/act-deploy-worker.json")" \
+  "true|true|true"
+ok "app/wrangler.jsonc enables preview_urls with workers_dev=false and fail-closed previews Access vars" \
+  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),c.previews?.r2_buckets?.some(b=>b.binding==="ASSETS_BUCKET")].join("|"))' "$top/app/wrangler.jsonc")" \
+  "true|true|true|true|true"
+
+# 7c. Zero-emsdk toolchain cache, fast R2 build caches, Rust fmt/clippy gates & LEFTHOOK=0
+ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-c-only-v1 + clang-20" \
+  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.key // "") | startswith("wasm-tc-c-only-v1-"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.uses // "") == "emscripten-core/setup-emsdk@v16") | .if | contains("steps.wasm-tc.outputs.cache-hit != '\''true'\''")][0]), ([.jobs["build-engine"].steps[] | select((.run // "") | contains("clang-20"))] | length >= 1)] | join("|")' "$T/engine-build.yml.json")" \
+  "true|true|true"
+ok "engine-build.yml caches .br-cache, vst-ext (ott/serum2/vital), and hyb/cache" \
+  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/engine-build.yml.json")" \
+  "true|true|true"
+ok "engine-build.yml enforces Rust fmt + clippy gates (workspace, fe-interp, wasm32)" \
+  "$(jq -r '[.jobs["build-engine"].steps[] | .run // ""] | join("\n") | [contains("cargo fmt --manifest-path lift/Cargo.toml --all -- --check"), contains("cargo fmt --manifest-path lift/crates/fe-interp/Cargo.toml -- --check"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml -p fe-rt-rust --target wasm32-unknown-unknown -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings")] | all' "$T/engine-build.yml.json")" \
+  true
+ok "agent-v2.yml exports LEFTHOOK=0 to prevent hook triggers in headless CI" \
+  "$(jq -r '.env.LEFTHOOK' "$AJ")" "0"
+
+# 7d. Idiomatic block-style YAML (zero YAML flow mappings {...} or flow sequences [...])
+flow_nodes() { "$PY" -c '
+import sys, yaml
+def walk(n):
+    if isinstance(n, yaml.CollectionNode):
+        c = 1 if n.flow_style else 0
+        if isinstance(n, yaml.MappingNode):
+            return c + sum(walk(k) + walk(v) for k, v in n.value)
+        return c + sum(walk(x) for x in n.value)
+    return 0
+print(walk(yaml.compose(open(sys.argv[1], encoding="utf-8"))))' "$1"; }
+for f in "${REQUIRED[@]}"; do
+  ok "block-style YAML (0 flow collections): $f" "$(flow_nodes "$WF/$f")" 0
+done
+for a in "${ACTIONS[@]}"; do
+  ok "block-style YAML (0 flow collections): action $a" "$(flow_nodes "$ACT/$a/action.yml")" 0
+done
+
 # 8. Tier-1 PR gating runs BOTH smoke AND regression; engine-build enforces boot <=15s & startStalls == 0
 for f in engine-build.yml app-ci.yml; do
   ok "$f runs --scenarios smoke" "$(grep -c -- '--scenarios smoke' "$WF/$f" | awk '{print ($1>=2)?"yes":"no"}')" yes

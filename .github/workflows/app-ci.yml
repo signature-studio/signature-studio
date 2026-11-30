@@ -1,8 +1,9 @@
-# App & Harness CI + Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
+# App & Harness CI + PR Preview + Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
 name: app-ci
 on:
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - app/**
       - guard/**
@@ -13,7 +14,8 @@ on:
       - .github/workflows/app-ci.yml
       - .github/actions/**
   pull_request:
-    branches: [main]
+    branches:
+      - main
     paths:
       - app/**
       - guard/**
@@ -94,10 +96,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: smoke-dpr1, args: "--scenarios smoke --displays 4k-dpr1" }
-          - { name: smoke-dpr2, args: "--scenarios smoke --displays 4k-dpr2" }
-          - { name: regression-dpr1, args: "--scenarios regression --displays 4k-dpr1" }
-          - { name: regression-dpr2, args: "--scenarios regression --displays 4k-dpr2" }
+          - name: smoke-dpr1
+            args: "--scenarios smoke --displays 4k-dpr1"
+          - name: smoke-dpr2
+            args: "--scenarios smoke --displays 4k-dpr2"
+          - name: regression-dpr1
+            args: "--scenarios regression --displays 4k-dpr1"
+          - name: regression-dpr2
+            args: "--scenarios regression --displays 4k-dpr2"
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/setup-r2
@@ -116,9 +122,29 @@ jobs:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
 
+  deploy-preview:
+    name: Deploy PR Worker Preview (app-only, no production R2 writes)
+    needs:
+      - tier0-fast
+      - tier1-e2e
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.tier0-fast.outputs.engine_changed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+      - uses: $/.github/actions/deploy-worker
+        with:
+          sync-r2: "false"
+          preview-name: pr-${{ github.event.pull_request.number }}
+          app-dist-artifact: app-dist-${{ github.sha }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
   deploy:
     name: Deploy Production Worker (app-only, skips 600 MB R2 upload)
-    needs: [tier0-fast, tier1-e2e]
+    needs:
+      - tier0-fast
+      - tier1-e2e
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.tier0-fast.outputs.engine_changed != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15

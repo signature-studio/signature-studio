@@ -1,36 +1,50 @@
-name: Deploy Production Worker (Optional R2 Bundle Sync)
-description: Deploys Cloudflare Worker on main; syncs engine bundle to R2 only when sync-r2 is true (engine-build).
+name: Deploy Worker (Production or PR Preview, Optional R2 Bundle Sync)
+description: Deploys Cloudflare Worker (production deploy on main or preview --name on same-repo PRs); syncs engine bundle to R2 only when sync-r2 is true and preview-name is empty.
 inputs:
   sync-r2:
-    description: Set true for engine-build to upload bundle & verify manifest; false for app-ci Worker-only deploy
+    description: Set true for engine-build main deploy to upload bundle & verify manifest; always skipped when preview-name is set
     required: false
     default: "false"
+  preview-name:
+    description: Optional Cloudflare Worker Preview name (e.g. pr-123); when set, runs preview --name and skips all production R2 writes
+    required: false
+    default: ""
   app-dist-artifact:
-    description: Artifact name containing app/dist (used when sync-r2 is false)
+    description: Artifact name containing app/dist (used when sync-r2 is false or for app-ci preview)
     required: false
     default: ""
   r2-key-id:
-    description: R2 cache/assets access key ID (required when sync-r2 is true)
+    description: R2 cache/assets access key ID (required when sync-r2 is true or restoring bundle app/dist)
     required: false
     default: ""
   r2-secret-key:
-    description: R2 cache/assets secret access key (required when sync-r2 is true)
+    description: R2 cache/assets secret access key (required when sync-r2 is true or restoring bundle app/dist)
     required: false
     default: ""
   cloudflare-api-token:
-    description: Cloudflare API token for wrangler deploy
+    description: Cloudflare API token for wrangler deploy / preview
     required: true
 runs:
   using: composite
   steps:
-    - name: Download freshly built app/dist (Worker-only deploy, skips 600 MB R2 sync)
-      if: inputs.sync-r2 != 'true' && inputs.app-dist-artifact != ''
+    - name: Download freshly built app/dist artifact
+      if: (inputs.sync-r2 != 'true' || inputs.preview-name != '') && inputs.app-dist-artifact != ''
       uses: actions/download-artifact@v7.0.0
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
-    - name: Restore SHA engine bundle from R2 cache (engine deploy path)
-      if: inputs.sync-r2 == 'true'
+    - name: Restore SHA app/dist from R2 bundle cache (engine-build preview path)
+      if: inputs.preview-name != '' && inputs.app-dist-artifact == ''
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: app/dist
+        key: bundle-${{ github.sha }}
+        fail-on-cache-miss: true
+    - name: Restore SHA engine bundle from R2 cache (production engine deploy path)
+      if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -41,8 +55,8 @@ runs:
           lift/out-app/bundle
         key: bundle-${{ github.sha }}
         fail-on-cache-miss: true
-    - name: Restore cached fe-build binary (engine deploy path)
-      if: inputs.sync-r2 == 'true'
+    - name: Restore cached fe-build binary (production engine deploy path)
+      if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
       id: fe-bin
       uses: runs-on/cache/restore@v5.0.7
       env:
@@ -52,11 +66,11 @@ runs:
         path: lift/target/release/fe-build
         key: rust-fe-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
     - name: Build fe-build fallback on binary cache miss
-      if: inputs.sync-r2 == 'true' && steps.fe-bin.outputs.cache-hit != 'true'
+      if: inputs.sync-r2 == 'true' && inputs.preview-name == '' && steps.fe-bin.outputs.cache-hit != 'true'
       shell: bash
       run: cargo build --release --locked --manifest-path lift/Cargo.toml
-    - name: Sync engine bundle & verify live R2 manifest
-      if: inputs.sync-r2 == 'true'
+    - name: Sync engine bundle & verify live R2 manifest (production only)
+      if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
       shell: bash
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -65,9 +79,17 @@ runs:
         lift/target/release/fe-build upload
         aws s3 cp s3://fl-web-assets/manifest.json "$RUNNER_TEMP/live.json"
         cmp -s "$RUNNER_TEMP/live.json" lift/out-app/bundle/raw/fl-Oz/manifest.json
-    - name: Deploy Worker (Cloudflare)
+    - name: Deploy Worker (Production)
+      if: inputs.preview-name == ''
       uses: cloudflare/wrangler-action@v4.1.3
       with:
         apiToken: ${{ inputs.cloudflare-api-token }}
         workingDirectory: app
         command: deploy
+    - name: Deploy Worker Preview (PR)
+      if: inputs.preview-name != ''
+      uses: cloudflare/wrangler-action@v4.1.3
+      with:
+        apiToken: ${{ inputs.cloudflare-api-token }}
+        workingDirectory: app
+        command: preview --name ${{ inputs.preview-name }}
