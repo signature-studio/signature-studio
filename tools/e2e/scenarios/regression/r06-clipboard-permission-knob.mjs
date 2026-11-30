@@ -15,7 +15,11 @@ const VOLUME_KNOB = { dx: 406, dy: 145 };
 const STATES = ['prompt', 'denied', 'granted'];
 
 async function setPermission(browserCdp, browserContextId, origin, state) {
-  if (state === 'prompt') { await browserCdp.send('Browser.resetPermissions', { browserContextId }); return; }
+  if (state === 'prompt') {
+    await browserCdp.send('Browser.resetPermissions', { browserContextId });
+    await browserCdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin, browserContextId });
+    return;
+  }
   for (const name of ['clipboard-read', 'clipboard-write']) {
     await browserCdp.send('Browser.setPermission', { permission: { name }, setting: state, origin, browserContextId });
   }

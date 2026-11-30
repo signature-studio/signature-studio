@@ -78,14 +78,15 @@ async function acquire(
   }
 }
 
-/** opens the saved registry of this page; null (with the reason logged) when the browser keeps no such file: the registry then starts from the seed, as before */
-export async function openRegState(log: (level: 'info' | 'warn', text: string) => void): Promise<RegState | null> {
+/** opens the saved registry of this page in OPFS (/fl/state/hkcu.log); throws when OPFS or its synchronous access handle is unavailable (no volatile fallback) */
+export async function openRegState(log: (level: 'info' | 'warn', text: string) => void): Promise<RegState> {
   const storage = (
     globalThis.navigator as unknown as { storage?: { getDirectory?: () => Promise<unknown> } } | undefined
   )?.storage;
   if (!storage?.getDirectory) {
-    log('warn', 'the registry is not kept: this browser gives the page no file storage (OPFS)');
-    return null;
+    const msg = 'OPFS persistent storage is required for the registry store (/fl/state/hkcu.log)';
+    log('warn', msg);
+    throw new Error(msg);
   }
   let h: SyncAccess, buf: Uint8Array;
   try {
@@ -93,8 +94,9 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
     for (const s of REG_STATE_DIR) dir = await dir.getDirectoryHandle(s, { create: true });
     ({ h, buf } = await acquire(await dir.getFileHandle(REG_STATE_FILE, { create: true }), log));
   } catch (e) {
-    log('warn', `the registry is not kept: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
-    return null;
+    const msg = `OPFS persistent registry store failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`;
+    log('warn', msg);
+    throw new Error(msg, { cause: e });
   }
   const size = buf.length;
   const j = new RegJournal();

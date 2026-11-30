@@ -110,6 +110,23 @@
         </li>
       </ul>
     </div>
+    <!-- Pre-boot persistent storage gate: blocks engine downloads and worker startup until OPFS + persistent storage are granted -->
+    <div id="storage-gate" role="dialog" aria-modal="true" aria-labelledby="storage-gate-title" hidden>
+      <h2 id="storage-gate-title">永続ストレージの許可が必要です</h2>
+      <p id="storage-gate-message"></p>
+      <p id="storage-gate-hint" class="muted"></p>
+      <p id="storage-gate-detail" class="muted" hidden></p>
+      <div class="storage-gate-actions">
+        <button id="storage-gate-allow" type="button">永続ストレージを許可して起動</button>
+        <button id="storage-gate-retry" type="button">再確認</button>
+      </div>
+    </div>
+    <!-- Fallback link banner shown only when window.open is blocked by the browser's popup blocker -->
+    <div id="open-url-banner" hidden>
+      <span class="open-url-label">外部リンクが開けませんでした:</span>
+      <a id="open-url-link" href="#" target="_blank" rel="noopener noreferrer"></a>
+      <button id="open-url-close" type="button" aria-label="閉じる">×</button>
+    </div>
     <!-- the engine's file dialogs (Open, Save): the page's file manager window is built here (ui/filedlg.ts, files/engine-dialog.ts); no browser chooser is opened -->
     <div id="filedlg"></div>
     <script type="module" src="/src/main.ts"></script>

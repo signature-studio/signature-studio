@@ -3,6 +3,7 @@
 // Input arrives through a SharedArrayBuffer ring (input/ring.ts), the cursor and the title as small messages.
 import { classifyEngineError, FruityEngine, type FruityHost } from './fruity.ts';
 import { hostPackFromBytes } from './hostfiles.ts';
+import { parseOpenUrl } from './open-url.ts';
 import { webView2Message } from './webview2-log.ts';
 import { LazyFileSource } from './lazy-file.ts';
 import { IdleDriver, newDriverStats } from './idle-driver.ts';
@@ -65,10 +66,11 @@ let framesSent = 0;
 let pendingDump: string | null = null;
 let sharedWarned = false;
 let lastSentSharedBuf: SharedArrayBuffer | null = null;
-/** Issue #1376: the windows painted over the WebView2 face are asked for when the picture changed or the face's bounds or visibility did; the list last sent, so that only a change is sent */
+/** Issue #1376 / Multi-WebView2 isolation: track active WebView2 controller ids and last-sent front-rect keys per id */
 const FRONT_MAX = 64;
 let frontDirty = true;
-let frontSent = '';
+const activeWebView2Ids = new Set<number>();
+const frontSentById = new Map<number, string>();
 
 const curMemory = (): WebAssembly.Memory | null => fruity?.memory ?? null;
 
@@ -115,7 +117,7 @@ async function handle(m: ToWorker): Promise<void> {
       ensureDriver()?.setHz(m.hz);
       break; // Issue #1402: the engine is paced at the page's rate from its next idle
     case 'webview2-loaded':
-      onWebView2Loaded();
+      onWebView2Loaded(m.id);
       break;
     case 'webview2-message':
       log(
@@ -138,10 +140,10 @@ async function handle(m: ToWorker): Promise<void> {
   }
 }
 
-// Issue #1362: the page's face has loaded the document of a Navigate. The engine's page event is set, and the engine is woken if it waits: its idle fires the navigation's events (fle_wv2_pump)
-function onWebView2Loaded(): void {
+// Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` loaded its document; wake the engine so fle_wv2_pump fires navigation events for that view
+function onWebView2Loaded(id?: number): void {
   if (!fruity) return;
-  if (!fruity.wv2Loaded()) {
+  if (!fruity.wv2Loaded(id)) {
     log('warn', 'this engine build has no WebView2 page export (fle_g3_wv2_loaded): the navigation is not completed');
     return;
   }
@@ -157,8 +159,8 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   if (Number.isFinite(envHz) && envHz >= 24 && envHz <= 1000) activeHz = envHz;
   if (!m.assets.dll || !m.assets.seed) throw new Error('the engine needs the seed pack and the DLL pack');
   regState = await openRegState(log);
-  if (regState) mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
-  recentList = regState ? recentListOf(regState.saved) : [];
+  mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
+  recentList = recentListOf(regState.saved);
   const host: FruityHost = {
     regSaved: () => regState?.saved ?? null,
     regPut: (record) => {
@@ -170,9 +172,17 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       pushLog('err', line);
       const r = IMAGE_READ.exec(line); // Issue #1341: the read of a real module's image, with the page's time (the line's own clock is the engine's)
       if (r) mark('image_read', { name: r[1], requested: r[2] === '1' });
-      const w = webView2Message(line); // Issue #1362: what the WebView2 model was asked, for the page's face of the Browser panel
+      const openUrl = parseOpenUrl(line);
+      if (openUrl !== null) post({ t: 'open-url', url: openUrl });
+      const w = webView2Message(line); // Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages
       if (w) {
-        if (w.op === 'bounds' || w.op === 'visible') frontDirty = true;
+        if (w.op === 'close') {
+          activeWebView2Ids.delete(w.id);
+          frontSentById.delete(w.id);
+        } else {
+          activeWebView2Ids.add(w.id);
+          if (w.op === 'bounds' || w.op === 'visible') frontDirty = true;
+        }
         post(w);
       }
     },
@@ -882,20 +892,41 @@ function onRender(m: RenderToEngine): void {
   }
 }
 
-/** Issue #1376: the windows painted over the WebView2 face (fle_webview2_front), sent to the page when the list differs from the last one sent */
+/** Issue #1376 / Multi-WebView2 isolation: per-controller occlusion rects (and destroyed-HWND auto-close sentinel -1), sent only when changed */
 function syncFront(): void {
   const api = compositor(),
     mem = fruity?.memory;
   frontDirty = false;
-  if (!api?.front || !mem) return;
+  if (!api || !mem) return;
+  if (api.frontOf) {
+    for (const id of activeWebView2Ids) {
+      const p = api.frontOf(id) >>> 0;
+      const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
+      const rawCount = words[0] ?? 0;
+      if (rawCount < 0) {
+        activeWebView2Ids.delete(id);
+        frontSentById.delete(id);
+        post({ t: 'webview2', id, op: 'close' });
+        continue;
+      }
+      const n = Math.min(rawCount, FRONT_MAX);
+      const rects = Array.from(words.subarray(1, 1 + 4 * n));
+      const key = rects.join(',');
+      if (key === frontSentById.get(id)) continue;
+      frontSentById.set(id, key);
+      post({ t: 'webview2', id, op: 'front', rects });
+    }
+    return;
+  }
+  if (!api.front) return;
   const p = api.front() >>> 0;
   const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
   const n = Math.min(words[0] ?? 0, FRONT_MAX);
   const rects = Array.from(words.subarray(1, 1 + 4 * n));
   const key = rects.join(',');
-  if (key === frontSent) return;
-  frontSent = key;
-  post({ t: 'webview2', op: 'front', rects });
+  if (key === frontSentById.get(0)) return;
+  frontSentById.set(0, key);
+  post({ t: 'webview2', id: 0, op: 'front', rects });
 }
 
 /** one compose (the picture brought up to date) and the hand-over to the render Worker: when the picture changed, it is told, with the inputs this change answers (`seqs`, and the inline ones); `reply`: the render Worker asked, so it is answered even when nothing changed. True when the picture changed */

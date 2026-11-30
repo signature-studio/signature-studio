@@ -58,10 +58,11 @@ uint64_t fle_win_fill_unpainted(uint64_t h, int32_t l, int32_t t, int32_t r, int
 #define WV_E_NOTIMPL      0x80004001u
 #define WV_E_INVALIDARG   0x80070057u
 #define WV_LOG_MAX        600u
-#define WV_HEAD           300u           /* units of a long text that the log shows */
+#define WV_HEAD           1024u          /* units of a long text that the log shows */
 #define WV_TEXT_MAX       (WV_HEAD * 6 + 16)   /* a unit that is written as \uXXXX takes six characters */
 #define WV_SCAN_MAX       (1u << 22)     /* a guest text longer than this is read up to here */
 #define WV_SLOTS_MAX      64u
+#define WV_CTRL_MAX       32u
 #define WV_VERSION        "131.0.0.0"
 #define IID_IUNKNOWN      "{00000000-0000-0000-c000-000000000046}"
 
@@ -81,10 +82,10 @@ enum {
     K_NOTIMPL, K_NOP,                                /* E_NOTIMPL / S_OK, the arguments are only logged */
     K_CREATE_CTRL,                                   /* ICoreWebView2Environment::CreateCoreWebView2Controller */
     K_GET_WSTR, K_GET_OBJ, K_GET_VISIBLE, K_PUT_VISIBLE, K_GET_BOOL, K_PUT_BOOL, K_GET_U32, K_GET_U64,
-    K_GET_RECT, K_PUT_RECT, K_GET_HWND, K_PUT_HWND, K_GET_DBL, K_PUT_DBL, K_GET_URI,
+    K_GET_RECT, K_PUT_RECT, K_GET_HWND, K_PUT_HWND, K_NOTIFY_POS, K_CLOSE, K_GET_DBL, K_PUT_DBL, K_GET_URI,
     K_HDR_VALUE, K_HDR_CONTAINS,                     /* header lookups by name: the name is R[2], the result is written through R[8] */
     K_ADD, K_ADD_EV, K_ADD_SCRIPT, K_REMOVE,         /* event registrations (a token is written; K_ADD_EV keeps the handler: arg is its EV_) and their removal */
-    K_NAVIGATE, K_NAV_HTML, K_EXEC, K_POST,
+    K_NAVIGATE, K_NAV_HTML, K_EXEC, K_POST, K_PUT_TEXT,
 };
 
 struct slot {
@@ -130,8 +131,8 @@ static const struct slot tab_ctrl[] = {
     { "remove_AcceleratorKeyPressed", K_REMOVE, 0, 0 },
     { "get_ParentWindow", K_GET_HWND, 0, 0 },
     { "put_ParentWindow", K_PUT_HWND, 0, 0 },
-    { "NotifyParentWindowPositionChanged", K_NOP, 0, 0 },
-    { "Close", K_NOP, 0, 0 },
+    { "NotifyParentWindowPositionChanged", K_NOTIFY_POS, 0, 0 },
+    { "Close", K_CLOSE, 0, 0 },
     { "get_CoreWebView2", K_GET_OBJ, IF_VIEW, 0 },
 };
 
@@ -204,7 +205,7 @@ static const struct slot tab_set[] = {
     SB("IsScriptEnabled"), SB("IsWebMessageEnabled"), SB("AreDefaultScriptDialogsEnabled"), SB("IsStatusBarEnabled"), SB("AreDevToolsEnabled"),
     SB("AreDefaultContextMenusEnabled"), SB("AreHostObjectsAllowed"), SB("IsZoomControlEnabled"), SB("IsBuiltInErrorPageEnabled"),
     { "get_UserAgent", K_GET_WSTR, 0, "" },
-    { "put_UserAgent", K_POST, 0, 0 },
+    { "put_UserAgent", K_PUT_TEXT, 0, 0 },
     SB("AreBrowserAcceleratorKeysEnabled"), SB("IsPasswordAutosaveEnabled"), SB("IsGeneralAutofillEnabled"), SB("IsPinchZoomEnabled"),
     SB("IsSwipeNavigationEnabled"),
 };
@@ -298,7 +299,13 @@ typedef struct wv2_obj {
     uint64_t vtbl;
     uint32_t refs;
     uint32_t iface;
+    uint32_t id;               /* controller & its view: unique 1-based controller id */
     uint32_t visible;          /* controller: IsVisible */
+    int closed;                /* controller & view: Close() was called or parent HWND destroyed */
+    int bounds_set;            /* controller: put_Bounds() was called at least once */
+    int origin_known;          /* controller: last reported client origin is valid */
+    int32_t last_ox;           /* controller: last reported client origin X */
+    int32_t last_oy;           /* controller: last reported client origin Y */
     uint64_t hwnd;             /* controller: ParentWindow */
     int32_t bounds[4];         /* controller: Bounds (left, top, right, bottom) */
     struct wv2_obj *view;      /* controller: its CoreWebView2, made by get_CoreWebView2 */
@@ -306,12 +313,17 @@ typedef struct wv2_obj {
     uint64_t uri;              /* view: the URI of the last navigation; NavigationStarting args: its URI. A UTF-16 copy (0 when none) */
     uint64_t nav_uri;          /* view (Issue #1362): the URI of the navigation that Navigate asked for, a UTF-16 copy (0 when none) */
     int nav_pending;           /* view (Issue #1362): the navigation has been asked and its events are not fired yet */
+    int loaded;                /* view: the page reported this controller's pending navigation loaded */
 } wv2_obj;
 
-/* Issue #1376: the window the face is put on (the controller's parent) and the bounds its controller was last given: fle_webview2_front reports the windows painted over them */
+/* Legacy single-face snapshot kept in sync with the most recently updated live controller for fle_webview2_front(void). */
 static uint64_t face_hwnd;
 static int32_t face_bounds[4];
 static int face_set;
+
+/* Live controller registry: isolates concurrent WebView2 controllers (e.g. Browser Sounds/Presets + Buy FL Studio). */
+static wv2_obj *wv_ctrls[WV_CTRL_MAX];
+static uint32_t wv_next_id;
 
 static wv2_obj *new_obj(unsigned iface)
 {
@@ -327,19 +339,82 @@ static wv2_obj *new_obj(unsigned iface)
     return o;
 }
 
+static void ctrl_register(wv2_obj *c)
+{
+    unsigned i, slot = WV_CTRL_MAX;
+
+    c->id = ++wv_next_id;
+    for (i = 0; i < WV_CTRL_MAX; i++) {
+        if (wv_ctrls[i] == NULL) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == WV_CTRL_MAX) {
+        for (i = 0; i < WV_CTRL_MAX; i++) {
+            int32_t ox = 0, oy = 0;
+            if (wv_ctrls[i]->closed || (fle_win_client_origin && wv_ctrls[i]->origin_known && !fle_win_client_origin(wv_ctrls[i]->hwnd, &ox, &oy))) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == WV_CTRL_MAX) slot = 0;
+    wv_ctrls[slot] = c;
+}
+
+static wv2_obj *ctrl_find(uint32_t id)
+{
+    unsigned i;
+
+    if (id == 0) return NULL;
+    for (i = 0; i < WV_CTRL_MAX; i++) {
+        wv2_obj *c = wv_ctrls[i];
+        if (c != NULL && !c->closed && c->id == id) return c;
+    }
+    return NULL;
+}
+
+static void ctrl_unregister(wv2_obj *c)
+{
+    unsigned i;
+
+    for (i = 0; i < WV_CTRL_MAX; i++) {
+        if (wv_ctrls[i] == c) wv_ctrls[i] = NULL;
+    }
+}
+
+static void ctrl_sync_legacy_face(void)
+{
+    unsigned i;
+    wv2_obj *best = NULL;
+
+    for (i = 0; i < WV_CTRL_MAX; i++) {
+        wv2_obj *c = wv_ctrls[i];
+        if (c != NULL && !c->closed && c->bounds_set) {
+            if (best == NULL || c->id > best->id) best = c;
+        }
+    }
+    if (best != NULL) {
+        face_hwnd = best->hwnd;
+        for (i = 0; i < 4; i++) face_bounds[i] = best->bounds[i];
+        face_set = 1;
+    } else {
+        face_hwnd = 0;
+        face_set = 0;
+    }
+}
+
 static unsigned wv_lines;
 static uint64_t wv_token;
-/* Issue #1362: the view that the controller gave (get_CoreWebView2), and whether the page has loaded the document of its navigation (fle_wv2_page_loaded) */
-static wv2_obj *wv_view;
-static int wv_loaded;
 
-/* one line of the log: `webview2: <method> (<interface>) <arguments>`; after WV_LOG_MAX lines the log stops */
+/* Diagnostic log line (capped at WV_LOG_MAX so noisy AddRef/Release/QueryInterface traffic does not flood stderr). */
 static void wlog(const char *method, const char *iface, const char *fmt, ...)
 {
     va_list ap;
 
     if (++wv_lines > WV_LOG_MAX) {
-        if (wv_lines == WV_LOG_MAX + 1) fprintf(stderr, "fle: webview2 log stops after %u lines\n", (unsigned)WV_LOG_MAX);
+        if (wv_lines == WV_LOG_MAX + 1) fprintf(stderr, "fle: webview2 debug log stops after %u lines (lifecycle events stay active)\n", (unsigned)WV_LOG_MAX);
         return;
     }
     fprintf(stderr, "webview2: %s (%s)", method, iface);
@@ -350,6 +425,36 @@ static void wlog(const char *method, const char *iface, const char *fmt, ...)
         va_end(ap);
     }
     fputc('\n', stderr);
+}
+
+/* Uncapped host-bridge emission for controller/view lifecycle, geometry, visibility, navigation, and messaging events. */
+static void wemit(uint32_t id, const char *method, const char *iface, const char *fmt, ...)
+{
+    va_list ap;
+
+    fprintf(stderr, "webview2: %s (%s) id=%u", method, iface, (unsigned)id);
+    if (fmt[0] != 0) {
+        fputc(' ', stderr);
+        va_start(ap, fmt);
+        vfprintf(stderr, fmt, ap);
+        va_end(ap);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static void emit_bounds(wv2_obj *c)
+{
+    int32_t ox = 0, oy = 0;
+
+    if (fle_win_client_origin && fle_win_client_origin(c->hwnd, &ox, &oy)) {
+        c->origin_known = 1;
+        c->last_ox = ox;
+        c->last_oy = oy;
+        wemit(c->id, "put_Bounds", "ICoreWebView2Controller", "bounds=%d,%d,%d,%d origin=%d,%d", c->bounds[0], c->bounds[1], c->bounds[2], c->bounds[3], ox, oy);
+    } else {
+        wemit(c->id, "put_Bounds", "ICoreWebView2Controller", "bounds=%d,%d,%d,%d origin=none", c->bounds[0], c->bounds[1], c->bounds[2], c->bounds[3]);
+    }
 }
 
 /* a guest UTF-16 text: its first WV_HEAD units into out (the units outside 0x20..0x7E and the quote as \uXXXX, the backslash doubled, "..." when cut), its length in units into *total */
@@ -495,21 +600,45 @@ static void fire_navigation(wv2_obj *v, uint64_t uri)
     }
 }
 
-/* Issue #1362: the page (the Browser's face, app/src/ui/webview2-surface.ts) has loaded the document that a Navigate named. The engine's idle (fle_thread_idle_hook, fle_wv2_pump) fires the
- * navigation's events then, on the guest's own thread: NavigationStarting, SourceChanged, ContentLoading and NavigationCompleted (IsSuccess TRUE), each to the handler the page registered. */
+/* Issue #1362 / Multi-WebView2 isolation: mark a controller's pending navigation as loaded (id=0 marks all pending views for backwards compatibility). */
 void fle_wv2_page_loaded(void)
 {
-    wv_loaded = 1;
+    unsigned i;
+
+    for (i = 0; i < WV_CTRL_MAX; i++) {
+        wv2_obj *c = wv_ctrls[i];
+        if (c != NULL && !c->closed && c->view != NULL && c->view->nav_pending) c->view->loaded = 1;
+    }
 }
 
-/* Issue #1362: the engine's idle calls this before it waits: when the page has loaded the document of a pending navigation, its events are fired (once). Nothing else is pending otherwise. */
+void fle_wv2_page_loaded_id(uint32_t id)
+{
+    wv2_obj *c;
+
+    if (id == 0) {
+        fle_wv2_page_loaded();
+        return;
+    }
+    c = ctrl_find(id);
+    if (c != NULL && c->view != NULL && c->view->nav_pending) c->view->loaded = 1;
+}
+
+/* Issue #1362 / Multi-WebView2 isolation: fire navigation events per view whose page document has loaded. */
 void fle_wv2_pump(void)
 {
-    if (!wv_loaded) return;
-    wv_loaded = 0;
-    if (wv_view == NULL || !wv_view->nav_pending) return;
-    wv_view->nav_pending = 0;
-    fire_navigation(wv_view, wv_view->nav_uri);
+    unsigned i;
+
+    for (i = 0; i < WV_CTRL_MAX; i++) {
+        wv2_obj *c = wv_ctrls[i];
+        wv2_obj *v;
+
+        if (c == NULL || c->closed || c->view == NULL) continue;
+        v = c->view;
+        if (!v->loaded || !v->nav_pending) continue;
+        v->loaded = 0;
+        v->nav_pending = 0;
+        fire_navigation(v, v->nav_uri);
+    }
 }
 
 /* the method of a slot: the arguments are read first, because a completion handler (guest code) changes R */
@@ -556,9 +685,10 @@ static void call_slot(unsigned iface, unsigned k)
     case K_CREATE_CTRL: {
         wv2_obj *c = new_obj(IF_CTRL);
         c->hwnd = a2;
-        wlog(s->name, in, "hwnd=%#llx handler=%#llx", (unsigned long long)a2, (unsigned long long)a8);
+        ctrl_register(c);
+        wlog(s->name, in, "id=%u hwnd=%#llx handler=%#llx", (unsigned)c->id, (unsigned long long)a2, (unsigned long long)a8);
         complete(a8, WV_S_OK, (uint64_t)(uintptr_t)c);
-        if (c->view != NULL) fire_navigation(c->view, wstr_new("about:blank"));
+        if (c->view != NULL && !c->closed) fire_navigation(c->view, wstr_new("about:blank"));
         break;
     }
     case K_GET_WSTR:
@@ -569,13 +699,15 @@ static void call_slot(unsigned iface, unsigned k)
     case K_GET_OBJ: {
         wv2_obj *x;
         if (o->iface == IF_CTRL && s->arg == IF_VIEW) {
-            if (o->view == NULL) o->view = new_obj(IF_VIEW);
+            if (o->view == NULL) {
+                o->view = new_obj(IF_VIEW);
+                o->view->id = o->id;
+            }
             x = o->view;
-            if (wv_view == NULL) wv_view = x;
         } else {
             x = new_obj(s->arg);
         }
-        wlog(s->name, in, "-> %s %#llx", iface_name[s->arg], (unsigned long long)(uintptr_t)x);
+        wlog(s->name, in, "id=%u -> %s %#llx", (unsigned)o->id, iface_name[s->arg], (unsigned long long)(uintptr_t)x);
         if (a2 == 0) ret = WV_E_INVALIDARG;
         else fle_st(a2, 8, (uint64_t)(uintptr_t)x);
         break;
@@ -587,7 +719,7 @@ static void call_slot(unsigned iface, unsigned k)
         break;
     case K_PUT_VISIBLE:
         o->visible = (uint32_t)a2 != 0;
-        wlog(s->name, in, "isVisible=%u", o->visible);
+        if (!o->closed) wemit(o->id, s->name, in, "isVisible=%u", o->visible);
         break;
     case K_PUT_BOOL:
         wlog(s->name, in, "value=%u", (uint32_t)a2);
@@ -613,26 +745,23 @@ static void call_slot(unsigned iface, unsigned k)
         else for (i = 0; i < 4; i++) fle_st(a2 + 4u * i, 4, (uint32_t)o->bounds[i]);
         break;
     case K_PUT_RECT: {
-        int32_t ox = 0, oy = 0;
-
         if (a2 == 0) {
             wlog(s->name, in, "bounds=NULL");
             ret = WV_E_INVALIDARG;
             break;
         }
         for (i = 0; i < 4; i++) o->bounds[i] = (int32_t)(uint32_t)fle_ld(a2 + 4u * i, 4);
-        face_hwnd = o->hwnd;
-        for (i = 0; i < 4; i++) face_bounds[i] = o->bounds[i];
-        face_set = 1;
-        /* Issue #1362: the window's client origin on the guest's screen, so that the page can place the face over the desktop (origin=none: the handle is not a live window) */
-        if (fle_win_client_origin && fle_win_client_origin(o->hwnd, &ox, &oy))
-            wlog(s->name, in, "bounds=%d,%d,%d,%d origin=%d,%d", o->bounds[0], o->bounds[1], o->bounds[2], o->bounds[3], ox, oy);
-        else
-            wlog(s->name, in, "bounds=%d,%d,%d,%d origin=none", o->bounds[0], o->bounds[1], o->bounds[2], o->bounds[3]);
-        /* Issue #1483: the controller draws nothing, so the area it covers is what no window painted (zero: black on the desk). That area takes the desk's colour until the page's face covers it */
-        if (fle_win_fill_unpainted) {
-            uint64_t painted = fle_win_fill_unpainted(o->hwnd, o->bounds[0], o->bounds[1], o->bounds[2], o->bounds[3], (FLE_DESK_BACKGROUND_R << 16) | (FLE_DESK_BACKGROUND_G << 8) | FLE_DESK_BACKGROUND_B);
-            wlog(s->name, in, "painted %llu pixels with the desk colour (no window painted them)", (unsigned long long)painted);
+        o->bounds_set = 1;
+        if (!o->closed) {
+            face_hwnd = o->hwnd;
+            for (i = 0; i < 4; i++) face_bounds[i] = o->bounds[i];
+            face_set = 1;
+            emit_bounds(o);
+            /* Issue #1483: the controller draws nothing, so the area it covers takes the desk's colour until the page's face covers it */
+            if (fle_win_fill_unpainted) {
+                uint64_t painted = fle_win_fill_unpainted(o->hwnd, o->bounds[0], o->bounds[1], o->bounds[2], o->bounds[3], (FLE_DESK_BACKGROUND_R << 16) | (FLE_DESK_BACKGROUND_G << 8) | FLE_DESK_BACKGROUND_B);
+                wlog(s->name, in, "id=%u painted %llu pixels with the desk colour (no window painted them)", (unsigned)o->id, (unsigned long long)painted);
+            }
         }
         break;
     }
@@ -643,7 +772,25 @@ static void call_slot(unsigned iface, unsigned k)
         break;
     case K_PUT_HWND:
         o->hwnd = a2;
-        wlog(s->name, in, "hwnd=%#llx", (unsigned long long)a2);
+        wlog(s->name, in, "id=%u hwnd=%#llx", (unsigned)o->id, (unsigned long long)a2);
+        if (o->bounds_set && !o->closed) emit_bounds(o);
+        break;
+    case K_NOTIFY_POS:
+        if (o->bounds_set && !o->closed) emit_bounds(o);
+        break;
+    case K_CLOSE:
+        if (!o->closed) {
+            o->closed = 1;
+            o->visible = 0;
+            if (o->view != NULL) {
+                o->view->closed = 1;
+                o->view->nav_pending = 0;
+                o->view->loaded = 0;
+            }
+            ctrl_unregister(o);
+            ctrl_sync_legacy_face();
+            wemit(o->id, s->name, in, "");
+        }
         break;
     case K_GET_DBL:
         wlog(s->name, in, "-> 1.0");
@@ -694,9 +841,8 @@ static void call_slot(unsigned iface, unsigned k)
         break;
     case K_NAVIGATE:
         text_of(a2, t, sizeof t, &n);
-        wlog(s->name, in, "uri=\"%s\" units=%zu", t, n);
-        /* Issue #1362: where the guest asked for the navigation: the return address of the call ([rsp] on the slot's entry), then the values above it on the guest's stack that lie in
-         * the image's range (the return addresses of the callers; the analysis checks them against the code's labels) */
+        if (!o->closed) wemit(o->id, s->name, in, "uri=\"%s\" units=%zu", t, n);
+        /* Issue #1362: caller stack diagnostic (capped via wlog) */
         {
             char st[1200];
             size_t k = 0;
@@ -709,26 +855,31 @@ static void call_slot(unsigned iface, unsigned k)
                 if (v < 0x400000u || v >= 0x13000000u || k + 20u >= sizeof st) continue;
                 k += (size_t)snprintf(st + k, sizeof st - k, "%s%#llx", k ? "," : "", (unsigned long long)v);
             }
-            wlog("caller", in, "at=%#llx stack=%s", (unsigned long long)fle_ld(R[4], 8), st);
+            wlog("caller", in, "id=%u at=%#llx stack=%s", (unsigned)o->id, (unsigned long long)fle_ld(R[4], 8), st);
         }
-        /* Issue #1362: the navigation is asked; its events are fired when the page has loaded the document (fle_wv2_pump) */
-        if (a2 != 0 && wv_view != NULL) {
-            wv_view->nav_uri = utf16_copy(a2);
-            wv_view->nav_pending = 1;
+        /* Issue #1362 / Multi-WebView2 isolation: record pending navigation on THIS view (o), not a global singleton. */
+        if (a2 != 0 && !o->closed) {
+            o->nav_uri = utf16_copy(a2);
+            o->nav_pending = 1;
+            o->loaded = 0;
         }
         break;
     case K_NAV_HTML:
         text_of(a2, t, sizeof t, &n);
-        wlog(s->name, in, "html=\"%s\" units=%zu", t, n);
+        wlog(s->name, in, "id=%u html=\"%s\" units=%zu", (unsigned)o->id, t, n);
         break;
     case K_EXEC:
         text_of(a2, t, sizeof t, &n);
-        wlog(s->name, in, "script=\"%s\" units=%zu handler=%#llx", t, n, (unsigned long long)a8);
+        if (!o->closed) wemit(o->id, s->name, in, "script=\"%s\" units=%zu handler=%#llx", t, n, (unsigned long long)a8);
         complete(a8, WV_S_OK, wstr_new("null"));
         break;
     case K_POST:
         text_of(a2, t, sizeof t, &n);
-        wlog(s->name, in, "message=\"%s\" units=%zu", t, n);
+        if (!o->closed) wemit(o->id, s->name, in, "message=\"%s\" units=%zu", t, n);
+        break;
+    case K_PUT_TEXT:
+        text_of(a2, t, sizeof t, &n);
+        wlog(s->name, in, "value=\"%s\" units=%zu", t, n);
         break;
     default:
         fle_stop("WebView2", "a slot of the model has no kind");
@@ -878,6 +1029,48 @@ __attribute__((used)) const int32_t *fle_webview2_front(void)
     if (!face_set || !fle_win_front_rects || !fle_win_client_origin) return front_words;
     if (!fle_win_client_origin(face_hwnd, &ox, &oy)) return front_words;
     n = fle_win_front_rects(face_hwnd, ox + face_bounds[0], oy + face_bounds[1], ox + face_bounds[2], oy + face_bounds[3], front_words + 1, WV_FRONT_MAX);
+    front_words[0] = (int32_t)n;
+    return front_words;
+}
+
+/* Per-controller front occlusion query (Multi-WebView2 isolation):
+ * word 0 = -1 when controller `id` is closed or its parent HWND was destroyed (signals host to destroy its iframe immediately);
+ * otherwise word 0 = number of windows painted over this controller's screen rect, followed by l, t, r, b quads.
+ * Also detects parent window movement and emits updated put_Bounds so dragged windows never leave their iframe behind. */
+__attribute__((used)) const int32_t *fle_webview2_front_of(uint32_t id)
+{
+    int32_t ox = 0, oy = 0;
+    unsigned n;
+    wv2_obj *c = ctrl_find(id);
+
+    if (c == NULL) {
+        front_words[0] = -1;
+        return front_words;
+    }
+    front_words[0] = 0;
+    if (!c->bounds_set || !fle_win_front_rects || !fle_win_client_origin) return front_words;
+    if (!fle_win_client_origin(c->hwnd, &ox, &oy)) {
+        if (c->origin_known) {
+            c->closed = 1;
+            c->visible = 0;
+            if (c->view != NULL) {
+                c->view->closed = 1;
+                c->view->nav_pending = 0;
+                c->view->loaded = 0;
+            }
+            ctrl_unregister(c);
+            ctrl_sync_legacy_face();
+            front_words[0] = -1;
+        }
+        return front_words;
+    }
+    if (!c->origin_known || ox != c->last_ox || oy != c->last_oy) {
+        c->origin_known = 1;
+        c->last_ox = ox;
+        c->last_oy = oy;
+        wemit(c->id, "put_Bounds", "ICoreWebView2Controller", "bounds=%d,%d,%d,%d origin=%d,%d", c->bounds[0], c->bounds[1], c->bounds[2], c->bounds[3], ox, oy);
+    }
+    n = fle_win_front_rects(c->hwnd, ox + c->bounds[0], oy + c->bounds[1], ox + c->bounds[2], oy + c->bounds[3], front_words + 1, WV_FRONT_MAX);
     front_words[0] = (int32_t)n;
     return front_words;
 }

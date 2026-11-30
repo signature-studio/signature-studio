@@ -2,7 +2,6 @@
 // Everything goes by absolute path ('/a/b'); the root is the handle given to the constructor, so a test (or the guest's volume, stage 3) can use any subdirectory as its root.
 // Only what Chrome 102+ and Firefox 111+ both have is used (MDN browser-compat-data, checked 2026-11-04): getFileHandle/getDirectoryHandle/removeEntry/entries, createWritable, FileSystemHandle.move (Chrome: partial, so it falls back to copy + remove).
 import { baseName, joinPath, normalizePath, parentOf, splitPath, uniqueName } from './paths.ts';
-import { MemoryDirectoryHandle } from './memory.ts';
 
 export type Dir = FileSystemDirectoryHandle;
 
@@ -42,85 +41,82 @@ export function describeError(e: unknown): string {
   return `${n ?? 'Error'}: ${m}`;
 }
 
-/** where the page's files live: the browser's OPFS, or (decision 0248) the tab's memory when the browser gives the page no usable OPFS; `why` says what was wrong with the OPFS */
+/** where the page's files live: always the browser's persistent OPFS (no ramfs fallback). */
 export interface StorageRoot {
   root: Dir;
-  persistent: boolean;
-  why: string | null;
+  persistent: true;
 }
 
-/** the one place that decides: the OPFS root if it can be written to and read back, else a memory tree. The probe file is removed again. */
-export async function detectRoot(
-  nav: { storage?: { getDirectory?: () => Promise<FileSystemDirectoryHandle> } } = navigator,
-): Promise<StorageRoot> {
-  let why: string;
-  if (!nav.storage?.getDirectory) why = 'unsupported';
-  else {
+export interface OpfsNavigator {
+  storage?: { getDirectory?: () => Promise<FileSystemDirectoryHandle> };
+}
+
+/** Verifies the browser's OPFS root by writing, reading back, and removing a 1-byte probe file. Throws FsError ('unsupported' | 'blocked' | 'failed') when OPFS is unavailable. */
+export async function detectRoot(nav: OpfsNavigator = navigator): Promise<StorageRoot> {
+  if (!nav.storage?.getDirectory)
+    throw new FsError('unsupported', 'This browser has no Origin Private File System (OPFS) support.');
+  try {
+    const d = await nav.storage.getDirectory();
+    const probe = `.fl-probe-${Math.random().toString(36).slice(2, 10)}`; // unique per tab: Firefox allows one writable per file
     try {
-      const d = await nav.storage.getDirectory();
-      const probe = `.fl-probe-${Math.random().toString(36).slice(2, 10)}`; // a name of its own: another tab probing at the same moment must not make this one fail (Firefox allows one writable per file)
-      try {
-        const w = await (await d.getFileHandle(probe, { create: true })).createWritable();
-        await w.write(new Uint8Array([1]));
-        await w.close();
-        if ((await (await d.getFileHandle(probe)).getFile()).size !== 1)
-          throw new FsError('probe', 'The browser stored a different number of bytes than were written.');
-      } finally {
-        await d.removeEntry(probe).catch(() => {
-          /* nothing to remove */
-        });
-      }
-      return { root: d, persistent: true, why: null };
-    } catch (e) {
-      why =
-        (e as { name?: string })?.name === 'SecurityError' || (e as { name?: string })?.name === 'NotAllowedError'
-          ? 'blocked'
-          : `failed: ${describeError(e)}`;
+      const w = await (await d.getFileHandle(probe, { create: true })).createWritable();
+      await w.write(new Uint8Array([1]));
+      await w.close();
+      if ((await (await d.getFileHandle(probe)).getFile()).size !== 1)
+        throw new FsError('failed', 'The browser stored a different number of bytes than were written.');
+    } finally {
+      await d.removeEntry(probe).catch(() => {
+        /* nothing to remove */
+      });
     }
+    return { root: d, persistent: true };
+  } catch (e) {
+    if (e instanceof FsError) throw e;
+    const name = (e as { name?: string })?.name;
+    if (name === 'SecurityError' || name === 'NotAllowedError')
+      throw new FsError(
+        'blocked',
+        'OPFS file storage is blocked by the browser (private/incognito window or site data disabled).',
+      );
+    throw new FsError('failed', describeError(e));
   }
-  return { root: new MemoryDirectoryHandle() as unknown as Dir, persistent: false, why };
 }
 
 let rootP: Promise<StorageRoot> | null = null;
-/** decided once per page: the Files window and the engine's dialogs must see the same files */
-export const storageRoot = (): Promise<StorageRoot> => (rootP ??= detectRoot());
-
-/** one line for the person: why the files are only in the tab's memory */
-export function memoryNotice(why: string | null): string {
-  const reason =
-    why === 'unsupported'
-      ? 'this browser has no file storage for pages'
-      : why === 'blocked'
-        ? 'this browser does not give the page file storage (a private window, or site data blocked)'
-        : `the browser's file storage did not work (${(why ?? '').replace(/^failed: /, '')})`;
-  return `These files are kept in this tab's memory only: ${reason}. They are gone when the tab is closed or reloaded.`;
+/** Clears the cached root promise (used when retrying after the user enables storage). */
+export function resetStorageRoot(): void {
+  rootP = null;
+}
+/** decided once per page: the Files window and the engine's dialogs must see the same OPFS root */
+export function storageRoot(): Promise<StorageRoot> {
+  if (!rootP) {
+    const p = detectRoot();
+    p.catch(() => {
+      if (rootP === p) rootP = null;
+    });
+    rootP = p;
+  }
+  return rootP;
 }
 
-/** bytes the browser still allows for the OPFS, or null when no limit applies (the files are in the tab's memory: the OPFS quota is not theirs) or the browser did not say */
-export function roomLeft(
-  fs: { persistent: boolean },
-  s: { usage: number | null; quota: number | null },
-): number | null {
-  if (!fs.persistent || s.quota === null || s.usage === null) return null;
+/** bytes the browser still allows for OPFS, or null when the browser did not report usage/quota */
+export function roomLeft(s: { usage: number | null; quota: number | null }): number | null {
+  if (s.quota === null || s.usage === null) return null;
   return Math.max(0, s.quota - s.usage);
 }
 
 export class OpfsFs {
   readonly root: Dir;
-  /** false: the files are in the tab's memory (see detectRoot) */
-  readonly persistent: boolean;
-  readonly why: string | null;
-  constructor(root: Dir, persistent = true, why: string | null = null) {
+  readonly persistent = true as const;
+  constructor(root: Dir) {
     this.root = root;
-    this.persistent = persistent;
-    this.why = why;
   }
 
   static async open(sub?: string): Promise<OpfsFs> {
     const r = await storageRoot();
     let d = r.root;
     for (const s of sub ? splitPath(sub) : []) d = await d.getDirectoryHandle(s, { create: true });
-    return new OpfsFs(d, r.persistent, r.why);
+    return new OpfsFs(d);
   }
 
   async dir(path: string, create = false): Promise<Dir> {

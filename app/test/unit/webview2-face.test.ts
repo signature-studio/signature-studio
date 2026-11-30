@@ -1,21 +1,69 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeText, resourceOf, webView2Message } from '../../src/engine/webview2-log.ts';
 import {
+  buildExternalCard,
   dirOf,
+  FACE_ATTR,
+  FACE_ID_ATTR,
   faceClipPath,
   faceRect,
   joinPath,
   rewriteRefs,
   splitStyles,
   subtractBoxes,
+  WebView2Face,
   withoutCspBlocked,
   withoutScripts,
 } from '../../src/ui/webview2-surface.ts';
 
-describe('the WebView2 model lines the page needs (Issue #1362)', () => {
-  it('reads the controller bounds with the window origin', () => {
+class FakeNode {
+  readonly tag: string;
+  readonly children: FakeNode[] = [];
+  parent: FakeNode | null = null;
+  readonly style: Record<string, string> = {};
+  readonly attrs = new Map<string, string>();
+  title = '';
+  srcdoc = '';
+  private readonly listeners = new Map<string, (() => void)[]>();
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+  append(...kids: FakeNode[]): void {
+    for (const k of kids) {
+      k.remove();
+      k.parent = this;
+      this.children.push(k);
+    }
+  }
+  remove(): void {
+    if (this.parent) {
+      const idx = this.parent.children.indexOf(this);
+      if (idx >= 0) this.parent.children.splice(idx, 1);
+      this.parent = null;
+    }
+  }
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, v);
+  }
+  removeAttribute(k: string): void {
+    this.attrs.delete(k);
+    if (k === 'srcdoc') this.srcdoc = '';
+  }
+  addEventListener(type: string, fn: () => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  emit(type: string): void {
+    for (const fn of this.listeners.get(type) ?? []) fn();
+  }
+}
+
+describe('the WebView2 model lines the page needs (Issue #1362 & Multi-WebView2 isolation)', () => {
+  it('reads the controller bounds with the window origin (with and without id=)', () => {
     expect(webView2Message('webview2: put_Bounds (ICoreWebView2Controller) bounds=0,0,365,299 origin=-5,139')).toEqual({
       t: 'webview2',
+      id: 0,
       op: 'bounds',
       left: 0,
       top: 0,
@@ -24,8 +72,11 @@ describe('the WebView2 model lines the page needs (Issue #1362)', () => {
       originX: -5,
       originY: 139,
     });
-    expect(webView2Message('webview2: put_Bounds (ICoreWebView2Controller) bounds=0,0,364,905 origin=none')).toEqual({
+    expect(
+      webView2Message('webview2: put_Bounds (ICoreWebView2Controller) id=2 bounds=0,0,364,905 origin=none'),
+    ).toEqual({
       t: 'webview2',
+      id: 2,
       op: 'bounds',
       left: 0,
       top: 0,
@@ -36,26 +87,42 @@ describe('the WebView2 model lines the page needs (Issue #1362)', () => {
     });
   });
 
-  it('reads the visibility and the Navigate of the bundled page', () => {
-    expect(webView2Message('[err] webview2: put_IsVisible (ICoreWebView2Controller) isVisible=0')).toEqual({
+  it('reads visibility, Close, and Navigate (local bundle and external https://)', () => {
+    expect(webView2Message('[err] webview2: put_IsVisible (ICoreWebView2Controller) id=1 isVisible=0')).toEqual({
       t: 'webview2',
+      id: 1,
       op: 'visible',
       visible: false,
     });
+    expect(webView2Message('webview2: Close (ICoreWebView2Controller) id=2')).toEqual({
+      t: 'webview2',
+      id: 2,
+      op: 'close',
+    });
     const line =
-      'webview2: Navigate (ICoreWebView2) uri="file://C:\\\\Program Files\\\\Image-Line\\\\FL Studio 21\\\\System\\\\Internet\\\\error-offline.html" units=82';
+      'webview2: Navigate (ICoreWebView2) id=1 uri="file://C:\\\\Program Files\\\\Image-Line\\\\FL Studio 21\\\\System\\\\Internet\\\\error-offline.html" units=82';
     expect(webView2Message(line)).toEqual({
       t: 'webview2',
+      id: 1,
       op: 'navigate',
       uri: 'file://C:\\Program Files\\Image-Line\\FL Studio 21\\System\\Internet\\error-offline.html',
       resource: 'resources/System/Internet/error-offline.html',
+    });
+    expect(
+      webView2Message('webview2: Navigate (ICoreWebView2) id=2 uri="https://www.image-line.com/buy" units=30'),
+    ).toEqual({
+      t: 'webview2',
+      id: 2,
+      op: 'navigate',
+      uri: 'https://www.image-line.com/buy',
+      resource: null,
     });
   });
 
   it('skips the fire lines, the other methods, and a text that the model cut', () => {
     expect(webView2Message('webview2: fire NavigationStarting (ICoreWebView2) uri="about:blank"')).toBeNull();
     expect(webView2Message('webview2: get_Source (ICoreWebView2) -> "about:blank"')).toBeNull();
-    expect(webView2Message('webview2: Navigate (ICoreWebView2) uri="file://…" units=400')).toBeNull();
+    expect(webView2Message('webview2: Navigate (ICoreWebView2) id=1 uri="file://…" units=1200')).toBeNull();
     expect(webView2Message('fle: something else')).toBeNull();
   });
 
@@ -64,17 +131,20 @@ describe('the WebView2 model lines the page needs (Issue #1362)', () => {
     expect(resourceOf('https://example.invalid/x')).toBeNull();
   });
 
-  it('reads a posted message and an executed script', () => {
+  it('reads a posted message and an executed script with controller id', () => {
     expect(
       webView2Message(
-        'webview2: PostWebMessageAsJson (ICoreWebView2) message="\\u007b\\u0022a\\u0022:1\\u007d" units=7',
+        'webview2: PostWebMessageAsJson (ICoreWebView2) id=3 message="\\u007b\\u0022a\\u0022:1\\u007d" units=7',
       ),
-    ).toEqual({ t: 'webview2', op: 'post', json: '{"a":1}' });
-    expect(webView2Message('webview2: ExecuteScript (ICoreWebView2) script="1+1" units=3 handler=0x7f00')).toEqual({
-      t: 'webview2',
-      op: 'exec',
-      script: '1+1',
-    });
+    ).toEqual({ t: 'webview2', id: 3, op: 'post', json: '{"a":1}' });
+    expect(webView2Message('webview2: ExecuteScript (ICoreWebView2) id=3 script="1+1" units=3 handler=0x7f00')).toEqual(
+      {
+        t: 'webview2',
+        id: 3,
+        op: 'exec',
+        script: '1+1',
+      },
+    );
   });
 });
 
@@ -92,6 +162,17 @@ describe('the face of the Browser panel (Issue #1362)', () => {
       width: 182.5,
       height: 164.5,
     });
+  });
+
+  it('builds a CSP-compliant external-link card with escaped URL and Open in browser button', () => {
+    const card = buildExternalCard('https://sounds.image-line.com/?a=1&b="x"');
+    expect(card.styles.length).toBe(1);
+    expect(card.markup).toContain('id="wv2-open-ext"');
+    expect(card.markup).toContain('sounds.image-line.com');
+    expect(card.markup).toContain('&amp;b=&quot;x&quot;');
+    expect(card.markup).not.toContain('<script');
+    expect(card.markup).not.toContain('<style');
+    expect(card.markup).not.toMatch(/\sstyle=/i);
   });
 
   it('takes the style blocks out of the markup (the page makes them style sheets: the CSP refuses inline styles)', () => {
@@ -144,6 +225,80 @@ describe('the face of the Browser panel (Issue #1362)', () => {
     expect(out).toContain('href="#offlineData"');
     expect(out).toContain('src="https://example.invalid/z.png"');
     expect(out).toContain('src="img/missing.png"');
+  });
+});
+
+describe('multi-WebView2 per-controller isolation', () => {
+  const savedDoc = (globalThis as Record<string, unknown>).document;
+  beforeEach(() => {
+    (globalThis as Record<string, unknown>).document = { createElement: (tag: string) => new FakeNode(tag) };
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).document = savedDoc;
+  });
+
+  it('isolates bounds, visibility, navigation, and Close across sibling controllers', async () => {
+    const root = new FakeNode('div');
+    const loaded = vi.fn();
+    const openExternal = vi.fn();
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded,
+      posted: () => {},
+      openExternal,
+      log: () => {},
+    });
+
+    // Controller 1: Browser Sounds panel
+    face.handle({
+      t: 'webview2',
+      id: 1,
+      op: 'bounds',
+      left: 0,
+      top: 0,
+      right: 320,
+      bottom: 900,
+      originX: 0,
+      originY: 120,
+    });
+    face.handle({ t: 'webview2', id: 1, op: 'navigate', uri: 'https://sounds.image-line.com/', resource: null });
+    // Controller 2: Buy FL Studio dialog
+    face.handle({
+      t: 'webview2',
+      id: 2,
+      op: 'bounds',
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 500,
+      originX: 400,
+      originY: 200,
+    });
+    face.handle({ t: 'webview2', id: 2, op: 'navigate', uri: 'https://www.image-line.com/buy', resource: null });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(face.count).toBe(2);
+    expect(root.children.length).toBe(2);
+    const frame1 = root.children[0]!.children[0]!;
+    const frame2 = root.children[1]!.children[0]!;
+    expect(frame1.attrs.get(FACE_ATTR)).toBe('1');
+    expect(frame1.attrs.get(FACE_ID_ATTR)).toBe('1');
+    expect(frame1.style.left).toBe('0px');
+    expect(frame1.style.width).toBe('320px');
+    expect(frame1.srcdoc).toContain('sounds.image-line.com');
+    expect(frame2.attrs.get(FACE_ID_ATTR)).toBe('2');
+    expect(frame2.style.left).toBe('400px');
+    expect(frame2.style.width).toBe('600px');
+    expect(frame2.srcdoc).toContain('www.image-line.com/buy');
+
+    // Closing controller 2 destroys ONLY controller 2's wrapper & iframe; controller 1 stays untouched at its exact bounds!
+    face.handle({ t: 'webview2', id: 2, op: 'close' });
+    expect(face.count).toBe(1);
+    expect(root.children.length).toBe(1);
+    expect(root.children[0]!.children[0]!.attrs.get(FACE_ID_ATTR)).toBe('1');
+    expect(root.children[0]!.children[0]!.style.left).toBe('0px');
+    expect(root.children[0]!.children[0]!.style.width).toBe('320px');
   });
 });
 
