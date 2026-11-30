@@ -24,6 +24,7 @@ const PROTECTED_CORE_FILES = [
 
 const EXPECT_SUPPRESS_RE = /^\+[^+].*\b(expectFail|expectStop)\s*:(?!\s*null\b)/;
 const NATIVE_PICKER_RE = /^\+[^+].*\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/;
+const NATIVE_PICKER_TOKEN_RE = /\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/g;
 const FAKE_FPS_RE = /^\+[^+].*(?:achievedFps|presentFps|frameRate|fps)\s*[:=]\s*120\b/i;
 const SELF_COMPARE_RE = /^\+[^+].*sameRunBase\s*\(/;
 
@@ -109,6 +110,26 @@ export function parseAddedLinesByFile(patchText) {
   return byFile;
 }
 
+export function parseRemovedLinesByFile(patchText) {
+  const byFile = new Map();
+  let current = null;
+  for (const line of String(patchText).split(/\r?\n/)) {
+    if (line.startsWith('+++ b/')) {
+      current = line.slice(6);
+      if (!byFile.has(current)) byFile.set(current, []);
+      continue;
+    }
+    if (line.startsWith('+++ /dev/null')) {
+      current = null;
+      continue;
+    }
+    if (current && line.startsWith('-') && !line.startsWith('---')) {
+      byFile.get(current).push(line);
+    }
+  }
+  return byFile;
+}
+
 export function reviewDiff({ entries = [], patchText = '', specText = '', numstatText = '' } = {}) {
   const violations = [];
   const warnings = [];
@@ -117,6 +138,7 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
   const allowsNativePicker = /allow-native-file-picker|showopenfilepicker/.test(specLower);
 
   const addedByFile = parseAddedLinesByFile(patchText);
+  const removedByFile = parseRemovedLinesByFile(patchText);
 
   let totalAdded = 0;
   let totalDeleted = 0;
@@ -156,10 +178,25 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
     }
 
     // 3. Block unrequested native browser file picker replacing OPFS File->Open (#1481 regression)
+    // Pure reformatting of pre-existing lines (matching count in removed `-` lines) is not a new picker.
     if ((e.file === 'app/src/ui/filedlg.ts' || e.file.startsWith('app/src/files/')) && !allowsNativePicker) {
       const added = addedByFile.get(e.file) ?? [];
+      const removed = removedByFile.get(e.file) ?? [];
+      const removedTokens = new Map();
+      for (const rl of removed) {
+        for (const m of rl.matchAll(NATIVE_PICKER_TOKEN_RE)) {
+          removedTokens.set(m[1], (removedTokens.get(m[1]) ?? 0) + 1);
+        }
+      }
       for (const l of added) {
-        if (NATIVE_PICKER_RE.test(l)) {
+        if (!NATIVE_PICKER_RE.test(l)) continue;
+        let isNew = false;
+        for (const m of l.matchAll(NATIVE_PICKER_TOKEN_RE)) {
+          const left = removedTokens.get(m[1]) ?? 0;
+          if (left > 0) removedTokens.set(m[1], left - 1);
+          else isNew = true;
+        }
+        if (isNew) {
           violations.push({
             rule: 'opfs-file-open-invariant',
             file: e.file,
