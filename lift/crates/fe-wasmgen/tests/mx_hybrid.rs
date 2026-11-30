@@ -183,7 +183,7 @@ const fs=require('fs');
 const [wasmF, inF, outF, mxcsr] = process.argv.slice(2);
 const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
 const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
-const MXA=0x3000, BUF=0x3100;
+const MXA=0x2340, BUF=0x2300;
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
 const f32=new Float32Array(1), u32=new Uint32Array(f32.buffer), f64=new Float64Array(1), u64=new BigUint64Array(f64.buffer);
 function rneBig(x){ // x a finite double -> BigInt, round half to even

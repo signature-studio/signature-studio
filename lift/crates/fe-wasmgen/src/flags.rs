@@ -78,7 +78,7 @@ pub fn opsize0(i: &Instruction) -> u8 {
     match i.mnemonic() {
         Mnemonic::Scasb | Mnemonic::Cmpsb => return 1,
         Mnemonic::Scasw | Mnemonic::Cmpsw => return 2,
-        Mnemonic::Scasd => return 4,
+        Mnemonic::Scasd | Mnemonic::Cmpxchg16b => return 4,
         Mnemonic::Scasq | Mnemonic::Cmpsq => return 8,
         _ => {}
     }
@@ -112,7 +112,7 @@ pub fn classify(i: &Instruction) -> Kind {
         Mnemonic::Dec => Kind::Dec,
         Mnemonic::Neg => Kind::Neg,
         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => Kind::BitTest,
-        Mnemonic::Bsf | Mnemonic::Bsr => Kind::BitScan,
+        Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Popcnt | Mnemonic::Cmpxchg16b => Kind::BitScan,
         Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomisd | Mnemonic::Vcomisd | Mnemonic::Vucomiss | Mnemonic::Vcomiss => Kind::FCmp,
         Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq | Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsq => Kind::Sub,
         Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {

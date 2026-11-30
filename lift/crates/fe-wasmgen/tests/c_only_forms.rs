@@ -126,7 +126,7 @@ const fs=require('fs');
 const [wasmF, inF, outF] = process.argv.slice(2);
 const mem=new WebAssembly.Memory({initial:16,maximum:32768,shared:true});
 const u8=new Uint8Array(mem.buffer); const dv=new DataView(mem.buffer);
-const BUF=0x3100;
+const BUF=0x2300;
 const m=new WebAssembly.Module(fs.readFileSync(wasmF));
 const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};
 for (const i of WebAssembly.Module.imports(m)) { if (i.kind!=='function') continue; imports[i.module]=imports[i.module]||{}; imports[i.module][i.name]=()=>{ throw new Error('unexpected call of '+i.module+'.'+i.name); }; }
@@ -142,7 +142,7 @@ imports.c.fle_hyb_mx=(kind,imm)=>{
   else if (kind===65) for (let k=0;k<2;k++) rd.setBigUint64(8*k,(sd.getBigUint64(8*k,true)+BigInt(imm)+200n)&0xffffffffffffffffn,true);
   else throw new Error('kind '+kind);
 };
-dv.setUint32(0x3000,0x1fa0,true);
+dv.setUint32(0x2340,0x1fa0,true);
 const inst=new WebAssembly.Instance(m,imports);
 const inp=fs.readFileSync(inF); const n=inp.length/32; const out=Buffer.alloc(16*n); const info=[];
 for (let k=0;k<n;k++){

@@ -110,9 +110,9 @@ fn a_demoted_resolved_jump_does_not_change_the_progress_count() {
             &js,
             "const fs=require('fs');const mem=new WebAssembly.Memory({initial:128,maximum:32768,shared:true});const dv=new DataView(mem.buffer);const m=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\
              const imports={c:{memory:mem,__tls_base:new WebAssembly.Global({value:'i32',mutable:true},0)}};for(const i of WebAssembly.Module.imports(m)){if(i.kind!=='function')continue;imports[i.module]=imports[i.module]||{};imports[i.module][i.name]=()=>{throw new Error('unexpected '+i.name)};}\
-             let target=0n;imports.c.fle_hyb_dispatch=(va)=>{target=va;dv.setBigUint64(0x3200,dv.getBigUint64(0x3200,true)+1n,true);};\
-             const i=new WebAssembly.Instance(m,imports);dv.setBigUint64(0x3200,100n,true);dv.setBigUint64(0x402180,0x401010n,true);dv.setBigUint64(0x2000+8*4,0x80000n,true);i.exports.f_401000();\
-             console.log(dv.getBigUint64(0x3200,true).toString()+' '+target.toString(16));",
+             let target=0n;imports.c.fle_hyb_dispatch=(va)=>{target=va;dv.setBigUint64(0x2348,dv.getBigUint64(0x2348,true)+1n,true);};\
+             const i=new WebAssembly.Instance(m,imports);dv.setBigUint64(0x2348,100n,true);dv.setBigUint64(0x402180,0x401010n,true);dv.setBigUint64(0x2000+8*4,0x80000n,true);i.exports.f_401000();\
+             console.log(dv.getBigUint64(0x2348,true).toString()+' '+target.toString(16));",
         )
         .unwrap();
         let o = Command::new("node").arg(&js).arg(&wasm).output().unwrap();

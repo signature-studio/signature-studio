@@ -6,8 +6,57 @@
 #include "fle_dispatch.h"
 #include "fle_sse.h"
 #include "fle_vex.h"
+#include "fle_rmw.h"
+#include "fle_prune.h"
 
-__attribute__((used, noinline)) void fle_hyb_dispatch(uint64_t va) { fle_dispatch(va); }
+__attribute__((used, noinline)) void fle_hyb_dispatch(uint64_t va) {
+    fle_dispatch(va);
+}
+
+__attribute__((used, noinline)) uint64_t fle_hyb_cas(uint64_t a, uint32_t n, uint64_t expected, uint64_t desired) {
+    return fle_cas(a, n, expected, desired);
+}
+
+__attribute__((used, noinline)) uint64_t fle_hyb_xchg(uint64_t a, uint32_t n, uint64_t v) {
+    return fle_xchg(a, n, v);
+}
+
+__attribute__((used, noinline)) uint64_t fle_hyb_xadd(uint64_t a, uint32_t n, uint64_t v) {
+    return fle_xadd(a, n, v);
+}
+
+__attribute__((used, noinline)) uint32_t fle_hyb_cmpxchg16b(uint64_t a, uint64_t rax, uint64_t rdx, uint64_t rbx, uint64_t rcx) {
+    uint64_t lo = rax, hi = rdx;
+    int eq = fle_cmpxchg16b(a, &lo, &hi, rbx, rcx);
+    fle_hyb_buf[2].u64[0] = lo;
+    fle_hyb_buf[2].u64[1] = hi;
+    return (uint32_t)eq;
+}
+
+__attribute__((used, noinline, noreturn)) void fle_prune_stop(uint64_t va) {
+    fle_pruned(va);
+}
+
+extern int32_t fle_interp_exec(void *ctx, uint64_t entry_va) __attribute__((weak));
+
+__attribute__((used, noinline, noreturn)) void fle_interp_trap(uint64_t rip, const char *msg, uint32_t len) {
+    uint8_t b[8] = {0};
+    if (rip >= 0x10000 && (rip >> 32) == 0) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)rip;
+        for (int i = 0; i < 8; i++) b[i] = p[i];
+    }
+    fprintf(stderr, "fle: fe-interp trap at %#llx (%02x %02x %02x %02x %02x %02x %02x %02x): %.*s\n",
+            (unsigned long long)rip, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], (int)len, msg ? msg : "");
+    abort();
+}
+
+__attribute__((used, noinline)) void fle_interp_call(uint64_t va) {
+    if (!fle_interp_exec) {
+        fprintf(stderr, "fle: interpreter not linked for %#llx\n", (unsigned long long)va);
+        abort();
+    }
+    fle_interp_exec((void *)fle_ctx, va);
+}
 
 /* Decision 0169 (inline dispatch, opt-in): the compiled code does the lookup of fle_dispatch itself and calls this when the progress count reaches the limit (the line of fle_dispatch:
  * `if (++fle_progress_count >= fle_progress_limit && fle_progress_slice) fle_progress_slice();`; the increment was done by the compiled code). */
@@ -26,8 +75,7 @@ __attribute__((used, noinline)) uint64_t fle_hyb_gs_ld8(uint64_t off) { return f
 #include <stdio.h>
 #include <stdlib.h>
 
-fle_xmm fle_hyb_buf[4];
-/* crossings between the compiled code and the C path: [0] compiled -> C function, [1] compiled -> C runtime (imports, dispatch), [2] C -> compiled function */
+/* fle_hyb_buf[4] lives in fle_ctx (+0x300) via fle_sse.h; fle_hyb_cnt stays process-global telemetry. */
 unsigned long long fle_hyb_cnt[4];
 
 /* how often each kind of operation took the slow path (printed at exit when FLE_HYB_STATS is set) */
@@ -117,6 +165,20 @@ __attribute__((used, noinline)) void fle_hyb_mx(int kind, int imm) {
     case 63: r = fle_i2_rcpps(d, s); break;
     case 64: r = FLE_MX_ROUNDPS(d, s, (unsigned)imm); break;
     case 65: r = FLE_MX_ROUNDPD(d, s, (unsigned)imm); break;
+    case 66: { /* addsubps: lanes 0,2 sub, lanes 1,3 add */
+        fle_xmm t0 = {0}, t1 = {0};
+        t0.u32[0] = d.u32[0]; t1.u32[0] = s.u32[0]; r.u32[0] = fle_mx_subss(t0, t1).u32[0];
+        t0.u32[0] = d.u32[1]; t1.u32[0] = s.u32[1]; r.u32[1] = fle_mx_addss(t0, t1).u32[0];
+        t0.u32[0] = d.u32[2]; t1.u32[0] = s.u32[2]; r.u32[2] = fle_mx_subss(t0, t1).u32[0];
+        t0.u32[0] = d.u32[3]; t1.u32[0] = s.u32[3]; r.u32[3] = fle_mx_addss(t0, t1).u32[0];
+        break;
+    }
+    case 67: { /* addsubpd: lane 0 sub, lane 1 add */
+        fle_xmm t0 = {0}, t1 = {0};
+        t0.u64[0] = d.u64[0]; t1.u64[0] = s.u64[0]; r.u64[0] = fle_mx_subsd(t0, t1).u64[0];
+        t0.u64[0] = d.u64[1]; t1.u64[0] = s.u64[1]; r.u64[1] = fle_mx_addsd(t0, t1).u64[0];
+        break;
+    }
     default: __builtin_trap();
     }
     fle_hyb_buf[2] = r;

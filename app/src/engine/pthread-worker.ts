@@ -161,6 +161,8 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
 
     // ---- UI/host stubs (UI threads stay on Worker #1) ----
     fle_idle_wait: (): number => 1,
+    fle_b2d_flush: (): void => {},
+    fle_js_desk_poll: (): void => {},
     fle_js_input_poll: (): number => 0,
     fle_js_input_done: (): void => {},
     fle_js_reg_put: (): void => {},

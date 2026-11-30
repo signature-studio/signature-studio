@@ -1,10 +1,12 @@
 use std::process::ExitCode;
 
+mod gen_tables;
 mod hybrid;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: fe-wasmgen hybrid-n0 --modules TSV --lists DIR --dll-dir DIR --args FILE --work DIR --out-rsp FILE");
-    eprintln!("       fe-wasmgen hybrid --modules TSV --lists DIR --dll-dir DIR --args FILE --work DIR --link-map FILE --c-part FILE --out FILE --wasm-opt BIN --wasm-opt-args FILE --wasm-merge BIN --features FILE [--separate NAME[,NAME..] --separate-dir DIR]");
+    eprintln!("usage: fe-wasmgen gen-tables --modules TSV --fle-args FILE --core-hyb TSV --host DIR --out DIR --extra-rows FILE --c-imports FILE --out-rsp FILE");
+    eprintln!("       fe-wasmgen hybrid-n0 --modules TSV --lists DIR --dll-dir DIR --args FILE --work DIR --out-rsp FILE");
+    eprintln!("       fe-wasmgen hybrid --modules TSV [--lists DIR] --dll-dir DIR --args FILE --work DIR --link-map FILE --c-part FILE --out FILE --wasm-opt BIN --wasm-opt-args FILE --wasm-merge BIN --features FILE [--separate NAME[,NAME..] --separate-dir DIR]");
     eprintln!("usage: fe-wasmgen FILE OUT.wasm [--pdata] [--reloc-seeds] [--rva-tables TABLES.txt] [--seeds SEEDS.txt] [--teb ADDR] [--hybrid-r ADDR --hybrid-x ADDR --hybrid-mx MXCSR BUF --hybrid-progress ADDR [--hybrid-dispatch LIMIT LANDING HOOK] [--tls-ctx OFFSET] --hybrid-only LIST --c-imports FILE --mem-import MODULE.NAME] [--report OUT.tsv]   (test and measurement entries: --export-all | --export VA[,VA..], --roots VA,.., --select-file FILE, --rel-sites FILE, --adapt-all, --census, --mx-force-slow)");
     ExitCode::from(64)
 }
@@ -16,6 +18,7 @@ fn parse_hex(s: &str) -> Option<u64> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("gen-tables") => gen_tables::main(&args[2..]),
         Some("hybrid-n0") => hybrid::run_n0(&args[2..]),
         Some("hybrid") => hybrid::run(&args[2..]),
         _ => compile_cli(&args),
@@ -34,6 +37,11 @@ fn compile_cli(args: &[String]) -> ExitCode {
     let mut seeds_file: Option<String> = None;
     let mut rel_sites: Option<String> = None;
     let mut report: Option<String> = None;
+    let mut swap_files: Vec<String> = Vec::new();
+    let mut hle_files: Vec<String> = Vec::new();
+    let mut hook_files: Vec<String> = Vec::new();
+    let mut override_files: Vec<String> = Vec::new();
+    let mut prune_files: Vec<String> = Vec::new();
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -42,6 +50,44 @@ fn compile_cli(args: &[String]) -> ExitCode {
             "--adapt-all" => conf.adapt_all = true,
             "--census" => conf.census = true,
             "--xmod-dispatch" => conf.xmod_dispatch = true,
+            "--interp-fallback" => conf.interp_fallback = true,
+            "--dispatch-export" if i + 1 < args.len() => {
+                conf.dispatch_export = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--seh-export" if i + 1 < args.len() => {
+                conf.seh_export = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--swap-entries" if i + 1 < args.len() => {
+                swap_files.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--hle-entries" if i + 1 < args.len() => {
+                hle_files.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--hook-points" if i + 1 < args.len() => {
+                hook_files.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--site-overrides" if i + 1 < args.len() => {
+                override_files.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--prune-list" if i + 1 < args.len() => {
+                prune_files.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--seh-handler" if i + 1 < args.len() => {
+                let rva = parse_hex(&args[i + 1]).expect("--seh-handler RVA") as u32;
+                conf.seh_handlers.push(rva);
+                i += 1;
+            }
+            "--extra-imports" if i + 1 < args.len() => {
+                // Used by gen-tables; ignored when compiling one module directly.
+                i += 1;
+            }
             "--hybrid-only" if i + 1 < args.len() => {
                 let t = std::fs::read_to_string(&args[i + 1]).expect("hybrid-only file");
                 conf.hybrid_only = Some(t.lines().filter_map(parse_hex).collect());
@@ -129,28 +175,129 @@ fn compile_cli(args: &[String]) -> ExitCode {
         }
     };
     let mut extra: Vec<u64> = Vec::new();
+    let mut pe_opt = if pdata || reloc_seeds || rva_tables_file.is_some() || !swap_files.is_empty() || !hle_files.is_empty() || !hook_files.is_empty() || !override_files.is_empty() || !prune_files.is_empty() {
+        Some(fe_pe::Pe::parse(&data).expect("pe"))
+    } else {
+        None
+    };
+    if let Some(pe) = &pe_opt {
+        let base = pe.optional.image_base;
+        for p in &swap_files {
+            let t = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            conf.swap_entries.extend(fe_wasmgen::hooks::parse_named_entries(&t, base).unwrap_or_else(|e| panic!("{p}: {e}")));
+        }
+        for p in &hle_files {
+            let t = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            conf.hle_entries.extend(fe_wasmgen::hooks::parse_named_entries(&t, base).unwrap_or_else(|e| panic!("{p}: {e}")));
+        }
+        for p in &hook_files {
+            let t = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            for hp in fe_wasmgen::hooks::parse_hook_points(&t, pe).unwrap_or_else(|e| panic!("{p}: {e}")) {
+                conf.hook_points.push((hp.va, hp.orig5));
+            }
+        }
+        for p in &override_files {
+            let t = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            conf.site_overrides.extend(fe_wasmgen::hooks::parse_site_overrides(&t, base).unwrap_or_else(|e| panic!("{p}: {e}")));
+        }
+        for p in &prune_files {
+            let t = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            let pl = fe_wasmgen::hooks::parse_prune_list(&t, base).unwrap_or_else(|e| panic!("{p}: {e}"));
+            conf.prune_vas.extend(pl.pruned);
+            conf.prune_unresolved.extend(pl.unresolved);
+        }
+    }
     if pdata {
-        let pe = fe_pe::Pe::parse(&data).expect("pe");
-        extra.extend(fe_decode::pdata_seeds(&pe).expect("pdata"));
-        extra.extend(fe_decode::adjustor::adjustor_seeds(&pe).expect("adjustors"));
+        let pe = pe_opt.as_ref().unwrap();
+        extra.extend(fe_decode::pdata_seeds(pe).expect("pdata"));
+        extra.extend(fe_decode::adjustor::adjustor_seeds(pe).expect("adjustors"));
     }
     if reloc_seeds {
         // Issue #1395: the code addresses that a base relocation slot holds and that have no .pdata entry (the leaf functions of a vtable or a callback table; decision 0074 does not take them)
-        let pe = fe_pe::Pe::parse(&data).expect("pe");
-        extra.extend(fe_decode::relocseeds::reloc_seeds(&pe).expect("reloc seeds").not_function);
+        let pe = pe_opt.as_ref().unwrap();
+        extra.extend(fe_decode::relocseeds::reloc_seeds(pe).expect("reloc seeds").not_function);
     }
+    let mut rva_seeds_raw: Vec<u64> = Vec::new();
     if let Some(p) = rva_tables_file {
-        // Issue #1395: the entries of the MSVC switch tables named in the file (ImageBase + entry; the targets are functions of their own)
-        let pe = fe_pe::Pe::parse(&data).expect("pe");
+        // Issue #1395: the entries of the MSVC switch tables named in the file (ImageBase + entry).
+        let pe = pe_opt.as_ref().unwrap();
         let tables = fe_decode::relocseeds::rva_tables(&std::fs::read_to_string(&p).expect("rva tables")).expect("rva tables");
-        extra.extend(fe_decode::relocseeds::rva_table_seeds(&pe, &tables).expect("rva table seeds"));
+        rva_seeds_raw.extend(fe_decode::relocseeds::rva_table_seeds(pe, &tables).expect("rva table seeds"));
     }
+    let mut file_seeds_raw: Vec<u64> = Vec::new();
     if let Some(p) = seeds_file {
         let s = std::fs::read_to_string(&p).expect("seeds");
-        extra.extend(s.lines().filter_map(parse_hex));
+        file_seeds_raw.extend(s.lines().filter_map(parse_hex));
+    }
+    if conf.interp_fallback && (!rva_seeds_raw.is_empty() || !file_seeds_raw.is_empty()) {
+        // Under Zero-Clift (`--interp-fallback`), drop C-lift switch-case continuation seeds that lie strictly inside
+        // a `.pdata` RUNTIME_FUNCTION:
+        // - For `--rva-tables` (switch-table targets), drop any VA strictly inside ANY `.pdata` span (primary or chained).
+        // - For `--seeds`, drop any VA strictly inside a `.pdata` span whose own `begin_va` is already an entry.
+        let pe = match &pe_opt {
+            Some(pe) => pe,
+            None => pe_opt.get_or_insert_with(|| fe_pe::Pe::parse(&data).expect("pe")),
+        };
+        let mut spans: Vec<(u64, u64)> = pe
+            .runtime_functions()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (pe.rva_to_va(r.begin_rva), pe.rva_to_va(r.end_rva)))
+            .collect();
+        spans.sort_unstable();
+        let mut known_starts: std::collections::HashSet<u64> = extra.iter().copied().collect();
+        known_starts.extend(file_seeds_raw.iter().copied());
+        if let Ok(exps) = pe.exports() {
+            for e in exps {
+                if e.rva != 0 {
+                    known_starts.insert(pe.rva_to_va(e.rva));
+                }
+            }
+        }
+        if pe.optional.address_of_entry_point != 0 {
+            known_starts.insert(pe.rva_to_va(pe.optional.address_of_entry_point));
+        }
+        let protected: std::collections::HashSet<u64> = conf
+            .swap_entries
+            .iter()
+            .map(|(v, _)| *v)
+            .chain(conf.hle_entries.iter().map(|(v, _)| *v))
+            .chain(conf.hook_points.iter().map(|(v, _)| *v))
+            .collect();
+        for va in rva_seeds_raw {
+            if protected.contains(&va) {
+                extra.push(va);
+                continue;
+            }
+            let idx = spans.partition_point(|&(b, _)| b < va);
+            let inside = idx > 0 && va < spans[idx - 1].1;
+            if !inside {
+                extra.push(va);
+            }
+        }
+        for va in file_seeds_raw {
+            if protected.contains(&va) {
+                extra.push(va);
+                continue;
+            }
+            let idx = spans.partition_point(|&(b, _)| b < va);
+            let inside_known = idx > 0 && va < spans[idx - 1].1 && known_starts.contains(&spans[idx - 1].0);
+            if !inside_known {
+                extra.push(va);
+            }
+        }
+    } else {
+        extra.extend(rva_seeds_raw);
+        extra.extend(file_seeds_raw);
     }
     let t0 = std::time::Instant::now();
-    let mut specs: Vec<fe_decode::Spec> = fe_decode::jumptab::FLENGINE.iter().chain(fe_decode::jumptab::ILTOOLS_6000000).copied().collect();
+    let mut specs: Vec<fe_decode::Spec> = fe_decode::jumptab::FLENGINE
+        .iter()
+        .chain(fe_decode::jumptab::ILTOOLS_6000000)
+        .chain(fe_decode::jumptab::DSP_IPPV2_2000000)
+        .chain(fe_decode::jumptab::BLEND2D_4700000)
+        .copied()
+        .collect();
     let mut rel_targets: std::collections::HashSet<u64> = std::collections::HashSet::new();
     if let Some(p) = rel_sites {
         let rs = rel_site_specs(&data, &p);
@@ -167,6 +314,21 @@ fn compile_cli(args: &[String]) -> ExitCode {
             }
         }
         specs.extend(rs);
+    }
+    if conf.interp_fallback {
+        let pe = match &pe_opt {
+            Some(pe) => pe,
+            None => pe_opt.get_or_insert_with(|| fe_pe::Pe::parse(&data).expect("pe")),
+        };
+        if let Ok(text) = fe_decode::Text::from_pe(pe) {
+            for sp in &specs {
+                if let Ok(jt) = fe_decode::jumptab::resolve(pe, &text, sp) {
+                    for &(_, tg) in &jt.cases {
+                        rel_targets.insert(tg);
+                    }
+                }
+            }
+        }
     }
     if !rel_targets.is_empty() {
         let n0 = extra.len();

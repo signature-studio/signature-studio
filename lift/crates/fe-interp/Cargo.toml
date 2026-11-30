@@ -1,0 +1,21 @@
+[package]
+name = "fe-interp"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[workspace]
+
+[lib]
+name = "fe_interp"
+crate-type = ["staticlib"]
+
+[dependencies]
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

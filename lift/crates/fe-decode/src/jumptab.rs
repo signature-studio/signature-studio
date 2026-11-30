@@ -207,6 +207,45 @@ pub const DSP_IPPV2_2000000: &[Spec] = &[Spec {
     kind: Kind::Rel8 { base: 0x27ad527 },
 }];
 
+/// Annotated switch table in Blend2D.4700000.dll (`0x4774590..0x4775e1c`): after `cmp edx, 0x15; ja`,
+/// `movzx ebx, [rsi+r13+0x1d4a88]; cmp rbx, 0xff; jne 0x477463b` proves `1 <= rsi <= 21` (entry 0 is 0xff),
+/// and after `call 0x4772c00` (which preserves callee-saved `rsi`), `lea eax, [rsi-1]; mov eax, [r13+rax*4+0x75dc8]; add rax, r13; jmp rax`
+/// dispatches across 21 in-function RVAs at `0x4775dc8`.
+pub const BLEND2D_4700000: &[Spec] = &[
+    Spec {
+        jmp_va: 0x4770ea7,
+        code: &[0x41, 0xff, 0xe1],
+        func: (0x4770e50, 0x4771560),
+        table: 0x4771508,
+        count: 14,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+    Spec {
+        jmp_va: 0x4771e23,
+        code: &[0xff, 0xe1],
+        func: (0x4771dd0, 0x4771f10),
+        table: 0x4771ec0,
+        count: 6,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+    Spec {
+        jmp_va: 0x477462c,
+        code: &[0xff, 0xe1],
+        func: (0x4774590, 0x4775e1c),
+        table: 0x4775d98,
+        count: 6,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+    Spec {
+        jmp_va: 0x4774697,
+        code: &[0xff, 0xe0],
+        func: (0x4774590, 0x4775e1c),
+        table: 0x4775dc8,
+        count: 21,
+        kind: Kind::Rel32 { base: 0x4700000 },
+    },
+];
+
 fn in_func(s: &Spec, va: u64) -> bool {
     va >= s.func.0 && va < s.func.1
 }
@@ -1347,6 +1386,54 @@ fn sext_source(i: &Instruction, cur: Register) -> Option<Register> {
     }
 }
 
+/// 32-bit register-to-register copy `mov eD, eS`: zero-extends into the 64-bit destination and preserves
+/// an unsigned 32-bit bound `eS <= N` (`N < 4096`) even if upper 32 bits of `rS` were nonzero.
+fn mov_copy_source(i: &Instruction, cur: Register) -> Option<Register> {
+    if i.mnemonic() == Mnemonic::Mov
+        && i.op_count() == 2
+        && i.op0_kind() == OpKind::Register
+        && i.op0_register().size() == 4
+        && i.op0_register().full_register() == cur
+        && i.op1_kind() == OpKind::Register
+        && i.op1_register().size() == 4
+    {
+        Some(i.op1_register().full_register())
+    } else {
+        None
+    }
+}
+
+/// Checks whether `cur` holds an unmodified copy of `src` immediately before `ins[cmp_idx]`
+/// (walking straight-line instructions in the same basic block, up to 8 instructions back).
+fn copied_from_before(
+    ins: &[Instruction],
+    targets: &BTreeMap<u64, Vec<usize>>,
+    info: &mut InstructionInfoFactory,
+    cmp_idx: usize,
+    cur: Register,
+    src: Register,
+) -> bool {
+    let mut k = cmp_idx;
+    for _ in 0..8 {
+        if k == 0
+            || ins[k - 1].flow_control() != FlowControl::Next
+            || ins[k - 1].next_ip() != ins[k].ip()
+            || targets.contains_key(&ins[k].ip())
+        {
+            return false;
+        }
+        k -= 1;
+        let p = &ins[k];
+        if sext_source(p, cur) == Some(src) || mov_copy_source(p, cur) == Some(src) {
+            return true;
+        }
+        if writes_gpr(info, p, cur) || writes_gpr(info, p, src) {
+            return false;
+        }
+    }
+    false
+}
+
 /// The `cmp I,imm` that decides the conditional branch `ins[kb]` on the edge into the idiom (`taken`: the edge is the branch's
 /// target; else its fall-through), as `derive_swapped_guard` reads it (decision 0095, item 2): the edge must be the unsigned
 /// `I <= N` side (`ja` not taken, `jbe` taken, `jae` not taken, `jb` taken: `jb imm` gives N = imm - 1); the instructions from the
@@ -1392,7 +1479,8 @@ fn sched_find_cmp(
             && i.op_count() == 2
             && i.op0_kind() == OpKind::Register
             && matches!(i.op0_register().size(), 4 | 8)
-            && i.op0_register().full_register() == cur
+            && (i.op0_register().full_register() == cur
+                || copied_from_before(ins, targets, info, j, cur, i.op0_register().full_register()))
             && matches!(
                 i.op1_kind(),
                 OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64
@@ -1498,23 +1586,60 @@ fn derive_scheduled_guard(sw: &Sweep, entry_va: u64, s: &SwapForm) -> Result<Sch
         let pr = &ins[p - 1];
         match pr.flow_control() {
             FlowControl::ConditionalBranch => {
-                let mut e = sched_find_cmp(ins, &targets, &mut info, p - 1, false, cur).map_err(sched_nd)?;
-                e.at = at;
-                entries.push(e);
-                done = true;
-                break;
+                match sched_find_cmp(ins, &targets, &mut info, p - 1, false, cur) {
+                    Ok(mut e) => {
+                        e.at = at;
+                        entries.push(e);
+                        done = true;
+                        break;
+                    }
+                    Err(err) => {
+                        // A non-bounding equality branch (`je`/`jne`) exiting out of a single-entry fall-through chain
+                        // (e.g. Blend2D's `cmp rbx, 0xff; jne` between `cmp edx, N; ja` and the table load)
+                        // preserves any dominating guard above it.
+                        if entries.is_empty()
+                            && !targets.contains_key(&at)
+                            && matches!(pr.condition_code(), ConditionCode::e | ConditionCode::ne)
+                            && !writes_gpr(&mut info, pr, cur)
+                        {
+                            p -= 1;
+                            continue;
+                        }
+                        return Err(sched_nd(err));
+                    }
+                }
             }
             FlowControl::Next => {
                 if writes_gpr(&mut info, pr, cur) {
-                    match sext_source(pr, cur) {
-                        Some(src) => cur = src,
-                        None => {
-                            return Err(sched_nd(format!(
-                                "{cur:?} is written at {:#x} (`{:?}`) on the way into the idiom and that is not a sign extension of the checked index",
-                                pr.ip(),
-                                pr.mnemonic()
-                            )))
+                    if let Some(src) = sext_source(pr, cur) {
+                        cur = src;
+                    } else if let Some(src) = mov_copy_source(pr, cur) {
+                        // Accept `mov cur, src` in the gap only when it is immediately preceded by an unsigned guard on `src`
+                        // (e.g. Blend2D `cmp edi, 5; ja ...; mov eax, edi; lea rdi, [rip+...]`).
+                        if p >= 2
+                            && !targets.contains_key(&pr.ip())
+                            && ins[p - 2].next_ip() == pr.ip()
+                            && ins[p - 2].flow_control() == FlowControl::ConditionalBranch
+                        {
+                            if let Ok(mut e) = sched_find_cmp(ins, &targets, &mut info, p - 2, false, src) {
+                                e.at = pr.ip();
+                                lo = lo.min(pr.ip());
+                                entries.push(e);
+                                done = true;
+                                break;
+                            }
                         }
+                        return Err(sched_nd(format!(
+                            "{cur:?} is written at {:#x} (`{:?}`) on the way into the idiom and that is not a sign extension of the checked index",
+                            pr.ip(),
+                            pr.mnemonic()
+                        )));
+                    } else {
+                        return Err(sched_nd(format!(
+                            "{cur:?} is written at {:#x} (`{:?}`) on the way into the idiom and that is not a sign extension of the checked index",
+                            pr.ip(),
+                            pr.mnemonic()
+                        )));
                     }
                 }
                 p -= 1;
@@ -2229,4 +2354,214 @@ pub fn landings_in_idioms(ranges: &[(u64, u64)], sources: impl Iterator<Item = (
         }
     }
     out
+}
+
+/// Recognise and resolve Intel ICC's 1-byte unsigned offset Duff's-device switch table:
+///   `lea B, [rip + ...]` (loading `pe.image_base()`)
+///   ... (up to 16 non-branching instructions not clobbering `B`) ...
+///   `movzx off32, byte ptr [B + idx*1 + table_rva]`
+///   `lea dst, [B + off64*1 + target_rva]`
+///   `jmp dst`
+/// The table in `.rdata` is a strictly descending run of 1-byte offsets ending in `0x00`, where
+/// each `target_base + off` lands inside `.text` (verified as instruction starts post-closure).
+pub fn resolve_rel8(
+    pe: &Pe<'_>,
+    text: &Text<'_>,
+    insns: &BTreeMap<u64, Instruction>,
+    jmp_va: u64,
+    jmp: &Instruction,
+) -> Option<JumpTable> {
+    if jmp.mnemonic() != Mnemonic::Jmp || jmp.op_count() != 1 || jmp.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let dst = jmp.op0_register();
+    if !dst.is_gpr64() {
+        return None;
+    }
+    let lea = prev_insn(insns, jmp_va).ok()??;
+    if lea.mnemonic() != Mnemonic::Lea
+        || lea.op_count() != 2
+        || lea.op0_kind() != OpKind::Register
+        || lea.op0_register() != dst
+        || lea.op_kind(1) != OpKind::Memory
+        || lea.segment_prefix() != Register::None
+        || lea.is_ip_rel_memory_operand()
+        || lea.memory_index_scale() != 1
+    {
+        return None;
+    }
+    let lea_b = lea.memory_base();
+    let lea_i = lea.memory_index();
+    if !lea_b.is_gpr64() || !lea_i.is_gpr64() || lea_b == Register::RSP || lea_i == Register::RSP {
+        return None;
+    }
+    let target_rva = disp_u32(lea)?;
+
+    let movzx = prev_insn(insns, lea.ip()).ok()??;
+    let elem_sz = movzx.memory_size().size();
+    if movzx.mnemonic() != Mnemonic::Movzx
+        || movzx.op_count() != 2
+        || movzx.op0_kind() != OpKind::Register
+        || movzx.op0_register().size() != 4
+        || movzx.op_kind(1) != OpKind::Memory
+        || !matches!(elem_sz, 1 | 2)
+        || movzx.segment_prefix() != Register::None
+        || movzx.is_ip_rel_memory_operand()
+        || movzx.memory_index_scale() as usize != elem_sz
+    {
+        return None;
+    }
+    let off64 = movzx.op0_register().full_register();
+    let base_reg = if lea_i == off64 && lea_b != off64 {
+        lea_b
+    } else if lea_b == off64 && lea_i != off64 {
+        lea_i
+    } else {
+        return None;
+    };
+    let idx_reg = if movzx.memory_base() == base_reg && movzx.memory_index().is_gpr64() {
+        movzx.memory_index()
+    } else if elem_sz == 1 && movzx.memory_index() == base_reg && movzx.memory_base().is_gpr64() {
+        movzx.memory_base()
+    } else {
+        return None;
+    };
+    let table_rva = disp_u32(movzx)?;
+
+    // Walk back through the current basic block for `lea base_reg, [rip + ...]` loading image_base,
+    // and check for an optional `cmp idx_reg, N; ja default` guard immediately preceding it.
+    let mut cur = movzx.ip();
+    let mut base_va: Option<u64> = None;
+    let mut factory = InstructionInfoFactory::new();
+    for _ in 0..16 {
+        let Some(prev) = prev_insn(insns, cur).ok()? else { break };
+        if prev.flow_control() != FlowControl::Next {
+            break;
+        }
+        if prev.mnemonic() == Mnemonic::Lea
+            && prev.op_count() == 2
+            && prev.op0_kind() == OpKind::Register
+            && prev.op0_register() == base_reg
+            && prev.op_kind(1) == OpKind::Memory
+            && prev.is_ip_rel_memory_operand()
+        {
+            base_va = Some(prev.ip_rel_memory_address());
+            cur = prev.ip();
+            break;
+        }
+        let info = factory.info(prev);
+        if info.used_registers().iter().any(|r| {
+            r.register().full_register() == base_reg
+                && matches!(r.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+        }) {
+            break;
+        }
+        cur = prev.ip();
+    }
+    let base_va = base_va?;
+    if base_va != pe.optional.image_base {
+        return None;
+    }
+    let target_base = base_va.checked_add(target_rva as u64)?;
+    if !text.contains(target_base) || target_base < jmp.next_ip() || target_base - jmp.next_ip() > 0x20 {
+        return None;
+    }
+    let table_va = base_va.checked_add(table_rva as u64)?;
+    let rva = pe.va_to_rva(table_va).ok()?;
+
+    // Check for a `cmp idx_reg, N; ja default` guard immediately before `lea base_reg` (up to 4 neutral insns,
+    // tracking a 32-bit register copy `mov idx_reg, src` in between).
+    let mut guard_n: Option<usize> = None;
+    let mut gcur = cur;
+    let mut cur_idx = idx_reg;
+    for _ in 0..5 {
+        let Some(p) = prev_insn(insns, gcur).ok()? else { break };
+        if p.mnemonic() == Mnemonic::Ja && is_near_direct(p) {
+            if let Some(cmp) = prev_insn(insns, p.ip()).ok()? {
+                if cmp.mnemonic() == Mnemonic::Cmp
+                    && cmp.op_count() == 2
+                    && cmp.op0_kind() == OpKind::Register
+                    && matches!(cmp.op0_register().size(), 4 | 8)
+                    && cmp.op0_register().full_register() == cur_idx
+                    && matches!(
+                        cmp.op1_kind(),
+                        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64
+                    )
+                {
+                    let imm = cmp.immediate(1);
+                    let n = if cmp.op0_register().size() == 4 { imm & 0xffff_ffff } else { imm };
+                    if n < 1024 {
+                        guard_n = Some(n as usize);
+                    }
+                }
+            }
+            break;
+        }
+        if p.flow_control() != FlowControl::Next {
+            break;
+        }
+        if writes_gpr(&mut factory, p, cur_idx) {
+            if let Some(src) = sext_source(p, cur_idx).or_else(|| mov_copy_source(p, cur_idx)) {
+                cur_idx = src;
+            } else {
+                break;
+            }
+        }
+        gcur = p.ip();
+    }
+
+    if let Some(n) = guard_n {
+        let count = n + 1;
+        let raw = pe.slice_at_rva(rva, count * elem_sz).ok()?;
+        let mut cases: BTreeMap<u64, u64> = BTreeMap::new();
+        for k in 0..count {
+            let off = if elem_sz == 1 {
+                raw[k] as u64
+            } else {
+                u16::from_le_bytes([raw[2 * k], raw[2 * k + 1]]) as u64
+            };
+            let tgt = target_base.wrapping_add(off);
+            if !text.contains(tgt) {
+                return None;
+            }
+            cases.insert(tgt, tgt);
+        }
+        if cases.len() < 2 {
+            return None;
+        }
+        return Some(JumpTable { select: Select::Target, cases: cases.into_iter().collect(), origin: Origin::Annotated });
+    }
+
+    if elem_sz != 1 {
+        return None;
+    }
+    let raw = pe.slice_at_rva(rva, 2).ok()?;
+    if raw[0] == 0 {
+        return None;
+    }
+    // Read the strictly descending 1-byte offset run ending in 0x00 (at most 32 entries).
+    let mut cases: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut prev_off = u16::MAX;
+    let mut saw_zero = false;
+    for k in 0..32usize {
+        let Ok(b) = pe.slice_at_rva(rva + k as u32, 1) else { break };
+        let off = b[0];
+        if (off as u16) >= prev_off {
+            break;
+        }
+        let tgt = target_base.wrapping_add(off as u64);
+        if !text.contains(tgt) {
+            return None;
+        }
+        cases.insert(tgt, tgt);
+        prev_off = off as u16;
+        if off == 0 {
+            saw_zero = true;
+            break;
+        }
+    }
+    if !saw_zero || cases.len() < 2 {
+        return None;
+    }
+    Some(JumpTable { select: Select::Target, cases: cases.into_iter().collect(), origin: Origin::Annotated })
 }

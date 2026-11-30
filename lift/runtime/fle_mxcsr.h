@@ -6,8 +6,7 @@
 #define FLE_MXCSR_H
 
 #include <stdint.h>
-
-extern _Thread_local uint32_t fle_mxcsr;
+#include "fle_runtime.h"
 
 /* STMXCSR m32: writes fle_mxcsr to the 32-bit location at address a. */
 void fle_mxcsr_store(uint64_t a);

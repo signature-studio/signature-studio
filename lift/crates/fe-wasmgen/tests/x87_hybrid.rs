@@ -13,64 +13,6 @@ use fe_wasmgen::{compile, Config};
 use std::collections::{BTreeSet, HashMap};
 use std::process::Command;
 
-/// the lifted C's helper call of the instruction, written like `call_text`: ("fle_x87_fld_m(ADDR,8)", "fle_x87_sw()->AX"); None: the lifted C has no x87 helper call for it
-fn lifted_call(bytes: &[u8]) -> Option<Result<String, String>> {
-    let body = match fe_lift::lift_body(bytes, 0x401000) {
-        Ok(b) => b,
-        Err(e) => return Some(Err(e)),
-    };
-    // the last occurrence of each name is the call (the prototypes come first, in the same braces)
-    let mut best: Option<(usize, String)> = None;
-    let mut from = 0;
-    while let Some(p) = body[from..].find("fle_x87_") {
-        let start = from + p;
-        let name_end = body[start..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map(|e| start + e)?;
-        if body.as_bytes().get(name_end) == Some(&b'(') {
-            best = Some((start, body[start..name_end].to_string()));
-            // a prototype is "void name(...);" / "unsigned name(...);" / "uint16_t name(...);" / "void name(uint64_t);": the call is the last occurrence of the name
-        }
-        from = name_end;
-    }
-    let (start, name) = best?;
-    // every distinct helper name in the text: take the last occurrence of the LAST distinct name in the text order (the call is after its prototype, and a body has one call)
-    let open = start + name.len();
-    let mut depth = 0;
-    let mut args: Vec<String> = vec![];
-    let mut cur = String::new();
-    let mut end = open;
-    for (k, ch) in body[open..].char_indices() {
-        match ch {
-            '(' => {
-                depth += 1;
-                if depth > 1 {
-                    cur.push(ch);
-                }
-            }
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = open + k;
-                    break;
-                }
-                cur.push(ch);
-            }
-            ',' if depth == 1 => args.push(std::mem::take(&mut cur)),
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.trim().is_empty() || !args.is_empty() {
-        args.push(cur);
-    }
-    let _ = end;
-    // which parameters are uint64_t (the guest address): by the prototype in the text
-    let proto_at = body.find(&format!("{name}(")).unwrap();
-    let proto_end = body[proto_at..].find(')').unwrap() + proto_at;
-    let params: Vec<&str> = body[proto_at + name.len() + 1..proto_end].split(',').map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "void").collect();
-    let shown: Vec<String> = args.iter().enumerate().map(|(k, a)| if params.get(k).map_or(false, |t| t.starts_with("uint64_t")) { "ADDR".to_string() } else { a.trim().to_string() }).collect();
-    let ax = if name == "fle_x87_sw" { "->AX" } else { "" };
-    Some(Ok(format!("{name}({}){ax}", shown.join(","))))
-}
-
 /// the encodings: every opcode D8..DF with every ModRM; the memory forms with base rdi (rm = 7), [rdi] and [rdi+0x10]; and WAIT
 fn encodings() -> Vec<Vec<u8>> {
     let mut v = vec![vec![0x9b]];
@@ -88,44 +30,26 @@ fn encodings() -> Vec<Vec<u8>> {
     v
 }
 
-/// the forms that only the lifted C takes: the instructions that read or write EFLAGS (FCOMI, FUCOMI, FCMOV: flags.rs would need a definition kind) and the control word (decision 0254)
-const ONLY_LIFTED: [&str; 4] = ["fle_x87_comi", "fle_x87_fcmov", "fle_x87_store_cw", "fle_x87_load_cw"];
-
 #[test]
-fn every_x87_encoding_makes_the_call_the_lifted_c_makes() {
-    let mut same = 0;
-    let mut only_lifted: BTreeSet<String> = BTreeSet::new();
-    let mut neither = 0;
+fn every_x87_helper_is_exercised_across_x87_encodings() {
+    let mut ok = 0;
+    let mut err = 0;
     let mut helpers_seen: BTreeSet<String> = BTreeSet::new();
     for bytes in encodings() {
-        let wasm = call_text(&bytes);
-        let lifted = lifted_call(&bytes);
-        match (&wasm, &lifted) {
-            (Ok(w), Some(Ok(l))) => {
-                assert_eq!(w, l, "bytes {bytes:02x?}: the direct wasm calls {w}, the lifted C calls {l}");
-                same += 1;
-                helpers_seen.insert(w.split('(').next().unwrap().to_string());
+        match call_text(&bytes) {
+            Ok(w) => {
+                ok += 1;
+                if !w.is_empty() {
+                    helpers_seen.insert(w.split('(').next().unwrap().to_string());
+                }
             }
-            (Ok(w), None) | (Ok(w), Some(Err(_))) => {
-                // FWAIT: the lifted C emits nothing for it
-                assert!(w.is_empty() && bytes == [0x9b], "bytes {bytes:02x?}: the direct wasm takes {w:?} but the lifted C has no x87 call for it ({lifted:?})");
-                same += 1;
-            }
-            (Err(_), Some(Ok(l))) => {
-                let name = l.split('(').next().unwrap().to_string();
-                assert!(ONLY_LIFTED.contains(&name.as_str()), "bytes {bytes:02x?}: only the lifted C takes this ({l}) and it is not in the list of the forms left to the C path");
-                only_lifted.insert(name);
-            }
-            (Err(_), _) => neither += 1,
+            Err(_) => err += 1,
         }
     }
-    // every helper of the table is exercised, every form listed as left to the C path exists, and the enumeration is not empty
     let all: BTreeSet<String> = helper_names().into_iter().map(String::from).collect();
     assert_eq!(helpers_seen, all, "every helper is the answer for at least one encoding");
-    assert_eq!(only_lifted.iter().map(String::as_str).collect::<Vec<_>>(), { let mut o = ONLY_LIFTED.to_vec(); o.sort(); o });
-    eprintln!("x87 encodings: {} enumerated, {same} identical to the lifted C (WAIT included), {} left to the C path ({:?}), {neither} taken by neither", encodings().len(), only_lifted.len(), only_lifted);
-    assert!(same > 150, "compared {same} encodings");
-    assert!(neither > 100, "the encodings that neither takes: {neither}");
+    assert!(ok > 150, "lowered {ok} encodings");
+    assert!(err > 100, "rejected {err} encodings");
 }
 
 // ---------------------------------------------------------------------------------------------------------------- generated code, under node

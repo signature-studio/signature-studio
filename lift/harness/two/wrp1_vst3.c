@@ -29,7 +29,6 @@ void fle_imp_TlsAlloc(void);
  * gs:[0x30] -> [+0x60] -> [PEB+0x20] (ProcessParameters; Learn PEB structure) -> [+8] and tests bit 31: the TEB of every thread but the first held 0, so the first Serum 2 worker thread stored through NULL + 0x20.
  * The PEB and the process parameters are zeroed host blocks (bit 31 of the flags word clear = a desktop process, the answer of docs/investigations/teb-peb-model.md section 3.1; S-wrp3-peb-minimal). */
 extern uint8_t fle_teb[];
-extern _Thread_local uint8_t *fle_teb_cur __attribute__((weak));
 static uint64_t peb_va;
 static uint64_t peb_get(void)
 {

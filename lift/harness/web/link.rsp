@@ -56,6 +56,8 @@ stack-size=8388608
 --wrap=fle_imp_AcquireSRWLockShared
 --wrap=fle_imp_ReleaseSRWLockShared
 --wrap=fle_imp_GetModuleHandleExW
+-u
+fle_interp_exec
 -mllvm
 -combiner-global-alias-analysis=false
 -mllvm

@@ -545,13 +545,12 @@ impl Lw {
     fn all_true(&self) -> u32 { if self.w64 { 0xc3 } else { 0xa3 } }
     fn fadd(&self) -> u32 { if self.w64 { 0xf0 } else { 0xe4 } }
     fn fsub(&self) -> u32 { if self.w64 { 0xf1 } else { 0xe5 } }
-    fn fmul(&self) -> u32 { if self.w64 { 0xf2 } else { 0xe6 } }
     fn sh(&self) -> i32 { if self.w64 { 63 } else { 31 } }
     fn splat(&self, v: u64) -> [u8; 16] { if self.w64 { splat64(v) } else { splat32(v as u32) } }
 }
 
 /// v128 mask on the stack: lanes of local `x` that are zero or have a biased exponent in [lo, hi]; `t` is a v128 scratch local
-fn pk_win(c: &mut Code, lw: &Lw, x: u32, t: u32, lo: u64, hi: u64) {
+fn pk_norm(c: &mut Code, lw: &Lw, x: u32, t: u32, lo: u64, hi: u64) {
     c.local_get(x);
     c.i32_const(1);
     c.simd(lw.shl());
@@ -570,6 +569,37 @@ fn pk_win(c: &mut Code, lw: &Lw, x: u32, t: u32, lo: u64, hi: u64) {
         c.v128_const(splat32(n as u32));
         c.simd(0x3a);
     }
+}
+
+fn pk_zero(c: &mut Code, lw: &Lw, x: u32) {
+    c.local_get(x);
+    c.i32_const(1);
+    c.simd(lw.shl());
+    c.v128_const([0; 16]);
+    c.simd(lw.eq());
+}
+
+fn pk_pos_norm_or_zero(c: &mut Code, lw: &Lw, x: u32) {
+    // positive normal (sign=0, exp in [1, EMAX]) OR +-0.0
+    c.local_get(x);
+    let (lo, n) = if lw.w64 { (1u64 << 52, 2046u64 << 52) } else { (1u64 << 23, 254u64 << 23) };
+    c.v128_const(lw.splat(lo));
+    c.simd(lw.sub());
+    if lw.w64 {
+        c.v128_const(splat64(1 << 63));
+        c.simd(V_XOR);
+        c.v128_const(splat64(n ^ (1 << 63)));
+        c.simd(0xd8);
+    } else {
+        c.v128_const(splat32(n as u32));
+        c.simd(0x3a);
+    }
+    pk_zero(c, lw, x);
+    c.simd(V_OR);
+}
+
+fn pk_win(c: &mut Code, lw: &Lw, x: u32, t: u32, lo: u64, hi: u64) {
+    pk_norm(c, lw, x, t, lo, hi);
     c.local_get(t);
     c.v128_const([0; 16]);
     c.simd(lw.eq());
@@ -991,7 +1021,6 @@ fn win32nz(c: &mut Code, t: u32, lo: i32, hi: i32) {
 const F64_DIV: u8 = 0xa3;
 const F64_SQRT: u8 = 0x9f;
 const F32_DIV: u8 = 0x95;
-const F32_SQRT: u8 = 0x91;
 
 /// emits: f64 locals (x, h, l) := the Veltkamp split of the f64 local `v` with the scratch `t`:  t = SPLIT * v; h = t - (t - v); l = v - h
 fn split_f64(c: &mut Code, v: u32, t: u32, h: u32, l: u32) {
@@ -1243,4 +1272,279 @@ fn sqrt32_body() -> Body {
     c.i32_const(1);
     Body { locals: vec![(4, Ty::I32), (1, Ty::I64), (1, Ty::F64)], code: c }
 }
+
+// ---------------------------------------------------------------------------
+// MXCSR cold-path & packed full-normal+result helpers (M4-A):
+// - Cold paths (MX_SLOW_V128, MX_COLD_RC) stay out-of-line for compact code.
+// - Packed arithmetic helpers check full normal range [1, EMAX] inputs and
+//   safe-normal [2, EMAX] / valid-zero results (matching fle_mxcsr_flags.h),
+//   eliminating slow-path calls on audio anti-denormals (1e-20f..1e-37f) and
+//   adding native fast paths for divps, divpd, sqrtps, and sqrtpd.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    pub static MX_HELPER: [Cell<u32>; 12] = [const { Cell::new(0) }; 12];
+}
+pub const MX_SLOW_V128: usize = 0;
+pub const MX_COLD_RC: usize = 1;
+pub const MX_PK_ADD_OK_F32: usize = 2;
+pub const MX_PK_ADD_OK_F64: usize = 3;
+pub const MX_PK_MUL_OK_F32: usize = 4;
+pub const MX_PK_MUL_OK_F64: usize = 5;
+pub const MX_PK_DIV_OK_F32: usize = 6;
+pub const MX_PK_DIV_OK_F64: usize = 7;
+pub const MX_PK_SQRT_OK_F32: usize = 8;
+pub const MX_PK_SQRT_OK_F64: usize = 9;
+pub const MX_PK_ORD_F32: usize = 10;
+pub const MX_PK_ORD_F64: usize = 11;
+
+pub fn mx_helper(i: usize) -> u32 {
+    MX_HELPER.with(|h| h[i].get())
+}
+
+fn mx_slow_v128_body(mx_buf: u32, mx_hyb: u32) -> Body {
+    // params: 0=kind (i32), 1=imm (i32), 2=d (v128), 3=sv (v128) -> v128
+    let mut c = Code::new();
+    let off0 = c.tls_or_abs(0x300, mx_buf);
+    c.local_get(2);
+    c.v128_store(off0);
+    let off1 = c.tls_or_abs(0x310, mx_buf + 16);
+    c.local_get(3);
+    c.v128_store(off1);
+    c.local_get(0);
+    c.local_get(1);
+    c.call(mx_hyb);
+    let off2 = c.tls_or_abs(0x320, mx_buf + 32);
+    c.v128_load(off2);
+    Body { locals: vec![], code: c }
+}
+
+/// Packed binary op full-normal input + safe-normal/valid-zero result check.
+/// mode: 0 = add/sub/hadd/addsub, 1 = mul, 2 = div.
+/// params: 0=a (v128), 1=b (v128), 2=r (v128) -> i32; local 3: v128 scratch.
+fn mx_pk_arith_ok_body(dbl: bool, mode: u8) -> Body {
+    let lw = Lw { w64: dbl };
+    let emax = if dbl { 2046 } else { 254 };
+    let mut c = Code::new();
+    // Input a: zero or normal [1, emax]
+    pk_win(&mut c, &lw, 0, 3, 1, emax);
+    // Input b: zero or normal [1, emax] (div: nonzero normal [1, emax] only)
+    if mode == 2 {
+        pk_norm(&mut c, &lw, 1, 3, 1, emax);
+    } else {
+        pk_win(&mut c, &lw, 1, 3, 1, emax);
+    }
+    mask_and(&mut c);
+    // Result r: normal [2, emax] OR valid exact zero
+    match mode {
+        0 => {
+            // add/sub: any exact zero result from zero/normal inputs is exact (Sterbenz)
+            pk_win(&mut c, &lw, 2, 3, 2, emax);
+        }
+        1 => {
+            // mul: exact zero result valid iff a==0 or b==0
+            pk_norm(&mut c, &lw, 2, 3, 2, emax);
+            c.local_get(3);
+            c.v128_const([0; 16]);
+            c.simd(lw.eq());
+            pk_zero(&mut c, &lw, 0);
+            pk_zero(&mut c, &lw, 1);
+            c.simd(V_OR);
+            c.simd(V_AND);
+            c.simd(V_OR);
+        }
+        _ => {
+            // div: divisor b is nonzero normal, so exact zero result valid iff a==0
+            pk_norm(&mut c, &lw, 2, 3, 2, emax);
+            c.local_get(3);
+            c.v128_const([0; 16]);
+            c.simd(lw.eq());
+            pk_zero(&mut c, &lw, 0);
+            c.simd(V_AND);
+            c.simd(V_OR);
+        }
+    }
+    mask_and(&mut c);
+    mask_all(&mut c, dbl);
+    Body { locals: vec![(1, Ty::V128)], code: c }
+}
+
+fn mx_pk_sqrt_ok_body(dbl: bool) -> Body {
+    // param 0=s (v128) -> i32
+    let lw = Lw { w64: dbl };
+    let mut c = Code::new();
+    pk_pos_norm_or_zero(&mut c, &lw, 0);
+    mask_all(&mut c, dbl);
+    Body { locals: vec![], code: c }
+}
+
+fn mx_pk_ord_body(dbl: bool) -> Body {
+    // params: 0=a (v128), 1=b (v128) -> i32; local 2: v128 scratch
+    let mut c = Code::new();
+    ord_mask(&mut c, dbl, 0, 2);
+    ord_mask(&mut c, dbl, 1, 2);
+    mask_and(&mut c);
+    mask_all(&mut c, dbl);
+    Body { locals: vec![(1, Ty::V128)], code: c }
+}
+
+fn mx_cold_rc_body(slow_fn: u32) -> Body {
+    // params: 0=kind (i32), 1=imm (i32), 2=d (v128), 3=sv (v128), 4=rcl (i32) -> v128
+    // locals: 5=ok (i32), 6=r32 (i32), 7=r64 (i64), 8=rv (v128)
+    let mut c = Code::new();
+    c.local_get(4);
+    c.i32_const(1);
+    c.i32_sub();
+    c.i32_const(3);
+    c.i32_lt_u();
+    c.if_();
+    // Scalar binary 32-bit: 0=addss, 2=subss, 4=mulss, 6=divss
+    for &(kind, h, sub) in &[(0, H_ADDSUB32, false), (2, H_ADDSUB32, true), (4, H_MUL32, false), (6, H_DIV32, false)] {
+        c.local_get(0);
+        c.i32_const(kind);
+        c.i32_eq();
+        c.if_();
+        c.local_get(2);
+        c.simd_lane(0x1b, 0);
+        c.local_get(3);
+        c.simd_lane(0x1b, 0);
+        if sub {
+            c.i32_const(i32::MIN);
+            c.i32_xor();
+        }
+        c.local_get(4);
+        c.call(helper(h));
+        c.local_set(5);
+        c.local_set(6);
+        c.local_get(5);
+        c.if_();
+        c.local_get(2);
+        c.local_get(6);
+        c.simd_lane(0x1c, 0);
+        c.return_();
+        c.end();
+        c.end();
+    }
+    // Scalar binary 64-bit: 1=addsd, 3=subsd, 5=mulsd, 7=divsd
+    for &(kind, h, sub) in &[(1, H_ADDSUB64, false), (3, H_ADDSUB64, true), (5, H_MUL64, false), (7, H_DIV64, false)] {
+        c.local_get(0);
+        c.i32_const(kind);
+        c.i32_eq();
+        c.if_();
+        c.local_get(2);
+        c.simd_lane(0x1d, 0);
+        c.local_get(3);
+        c.simd_lane(0x1d, 0);
+        if sub {
+            c.i64_const(i64::MIN);
+            c.i64_xor();
+        }
+        c.local_get(4);
+        c.call(helper(h));
+        c.local_set(5);
+        c.local_set(7);
+        c.local_get(5);
+        c.if_();
+        c.local_get(2);
+        c.local_get(7);
+        c.simd_lane(0x1e, 0);
+        c.return_();
+        c.end();
+        c.end();
+    }
+    // Scalar unary: 8=sqrtss (i32->i32), 9=sqrtsd (i64->i64), 15=cvtsd2ss (i64->i32)
+    for &(kind, h, src64, res64) in &[(8, H_SQRT32, false, false), (9, H_SQRT64, true, true), (15, H_CVTSD2SS, true, false)] {
+        c.local_get(0);
+        c.i32_const(kind);
+        c.i32_eq();
+        c.if_();
+        c.local_get(3);
+        c.simd_lane(if src64 { 0x1d } else { 0x1b }, 0);
+        c.local_get(4);
+        c.call(helper(h));
+        c.local_set(5);
+        c.local_set(if res64 { 7 } else { 6 });
+        c.local_get(5);
+        c.if_();
+        c.local_get(2);
+        c.local_get(if res64 { 7 } else { 6 });
+        c.simd_lane(if res64 { 0x1e } else { 0x1c }, 0);
+        c.return_();
+        c.end();
+        c.end();
+    }
+    // Packed binary: 40=addps, 41=addpd, 42=subps, 43=subpd, 44=mulps, 45=mulpd
+    for &(kind, h, sub, dbl) in &[
+        (40, H_ADDPS, false, false),
+        (41, H_ADDPD, false, true),
+        (42, H_ADDPS, true, false),
+        (43, H_ADDPD, true, true),
+        (44, H_MULPS, false, false),
+        (45, H_MULPD, false, true),
+    ] {
+        c.local_get(0);
+        c.i32_const(kind);
+        c.i32_eq();
+        c.if_();
+        c.local_get(2);
+        c.local_get(3);
+        if sub {
+            c.v128_const(if dbl { splat64(1 << 63) } else { splat32(1 << 31) });
+            c.simd(V_XOR);
+        }
+        c.local_get(4);
+        c.call(helper(h));
+        c.local_set(5);
+        c.local_set(8);
+        c.local_get(5);
+        c.if_();
+        c.local_get(8);
+        c.return_();
+        c.end();
+        c.end();
+    }
+    c.end();
+    c.local_get(0);
+    c.local_get(1);
+    c.local_get(2);
+    c.local_get(3);
+    c.call(slow_fn);
+    Body { locals: vec![(2, Ty::I32), (1, Ty::I64), (1, Ty::V128)], code: c }
+}
+
+/// Installs the MXCSR cold-path & packed full-normal helpers (requires `install(m)` first).
+pub fn install_mx_helpers(m: &mut Module, _mx_addr: u32, mx_buf: u32, mx_hyb: u32) {
+    let ft_vvv_i = FuncType { params: vec![Ty::V128, Ty::V128, Ty::V128], results: vec![Ty::I32] };
+    let ft_vv_i = FuncType { params: vec![Ty::V128, Ty::V128], results: vec![Ty::I32] };
+    let ft_v_i = FuncType { params: vec![Ty::V128], results: vec![Ty::I32] };
+    let slow_v128 = m.add_func(
+        FuncType { params: vec![Ty::I32, Ty::I32, Ty::V128, Ty::V128], results: vec![Ty::V128] },
+        mx_slow_v128_body(mx_buf, mx_hyb),
+    );
+    let cold_rc = m.add_func(
+        FuncType { params: vec![Ty::I32, Ty::I32, Ty::V128, Ty::V128, Ty::I32], results: vec![Ty::V128] },
+        mx_cold_rc_body(slow_v128),
+    );
+    let pk_add_f32 = m.add_func(ft_vvv_i.clone(), mx_pk_arith_ok_body(false, 0));
+    let pk_add_f64 = m.add_func(ft_vvv_i.clone(), mx_pk_arith_ok_body(true, 0));
+    let pk_mul_f32 = m.add_func(ft_vvv_i.clone(), mx_pk_arith_ok_body(false, 1));
+    let pk_mul_f64 = m.add_func(ft_vvv_i.clone(), mx_pk_arith_ok_body(true, 1));
+    let pk_div_f32 = m.add_func(ft_vvv_i.clone(), mx_pk_arith_ok_body(false, 2));
+    let pk_div_f64 = m.add_func(ft_vvv_i, mx_pk_arith_ok_body(true, 2));
+    let pk_sqrt_f32 = m.add_func(ft_v_i.clone(), mx_pk_sqrt_ok_body(false));
+    let pk_sqrt_f64 = m.add_func(ft_v_i, mx_pk_sqrt_ok_body(true));
+    let pk_ord_f32 = m.add_func(ft_vv_i.clone(), mx_pk_ord_body(false));
+    let pk_ord_f64 = m.add_func(ft_vv_i, mx_pk_ord_body(true));
+    for (i, v) in [
+        slow_v128, cold_rc,
+        pk_add_f32, pk_add_f64, pk_mul_f32, pk_mul_f64, pk_div_f32, pk_div_f64,
+        pk_sqrt_f32, pk_sqrt_f64, pk_ord_f32, pk_ord_f64,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        MX_HELPER.with(|h| h[i].set(v));
+    }
+}
+
 

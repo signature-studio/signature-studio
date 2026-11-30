@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
 
     entry = argc > 3 ? strtoull(argv[3], NULL, 0) : img.entry;
     fn = find_fn(entry);
-    if (!fn) {
+    if (!fn && !fle_dispatch_has(entry)) {
         printf("entry %#llx is not in fle_dispatch_table (not a lifted function entry)\n",
                (unsigned long long)entry);
         return 2;
@@ -319,7 +319,8 @@ int main(int argc, char **argv) {
     R[4] -= 8;
     fle_st(R[4], 8, HARNESS_SENTINEL_RET);
     if (fle_thread_set_priorities) fle_thread_set_priorities(1);
-    fn();
+    if (fn) fn();
+    else fle_dispatch_nolanding(entry);
     R[4] += 8;
 
     trace_report("returned from entry");
