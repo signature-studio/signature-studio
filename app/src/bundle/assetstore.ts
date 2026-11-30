@@ -4,7 +4,7 @@
 // verified again (WebCrypto) before it is used. A damaged, truncated or tampered file is simply a miss.
 //   OPFS  /fl/cache/assets/<sha256 hex>.<wasm|flpack|js>      one file per asset; written through createWritable, which only shows the file once it is closed (after the page verified the bytes)
 // Web Locks keep a page's files from being removed by another page's clean-up (shared lock 'fl-asset:<sha>' held for the life of the page, clean-up takes the exclusive lock with ifAvailable).
-// Nothing here asks for navigator.storage.persist(): Firefox answers that with a question to the person. The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
+// Persistent storage is required and gated before boot (files/storage-gate.ts). The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
 
 import type { AssetCache, AssetWriter } from './loader.ts';
 import type { AssetRef } from './manifest.ts';
@@ -101,9 +101,10 @@ export class AssetStore implements AssetCache {
     this.env = env;
   }
 
-  /** null: this browser has no OPFS (the page then loads as it always did) */
-  static open(env: StoreEnv | null = browserEnv()): AssetStore | null {
-    return env ? new AssetStore(env) : null;
+  /** opens the persistent OPFS asset store; throws when OPFS is unavailable */
+  static open(env: StoreEnv | null = browserEnv()): AssetStore {
+    if (!env) throw new Error('OPFS persistent storage is required for the asset store.');
+    return new AssetStore(env);
   }
 
   private directory(): Promise<StoreDirectory> {

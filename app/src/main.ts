@@ -85,7 +85,9 @@ import { PageClipboard, type ClipboardState } from './engine/clipboard.ts';
 import type { FileDlgRequest } from './engine/filedlg.ts';
 import { filesUsage } from './files/usage.ts';
 import { EngineFiles } from './files/engine-dialog.ts';
+import { requirePersistentStorage, type StorageGateResult } from './files/storage-gate.ts';
 import { AssetStore } from './bundle/assetstore.ts';
+import { isSafeExternalUrl } from './engine/open-url.ts';
 import {
   AssetsRecorder,
   assetLines,
@@ -124,6 +126,8 @@ interface AppApi {
   /** what the Worker attached to its marks (wasm_instantiated: memoryBytes, files_ready: file counts and bytes, worker_done: memoryBytes ...) */
   details: Record<string, Record<string, unknown>>;
   features: FeatureReport | null;
+  /** Result of the pre-boot persistent OPFS storage gate (null until checked) */
+  storageGate: StorageGateResult | null;
   /** decision 0220: where the start-up assets came from and where the time went, as the beacon carries it; null before the downloads began */
   assetsReport(): AssetsReport | null;
   /** Issue #1314: the lazy files (manifest.lazy) as their downloads ended, in the order they ended: verified or failed (empty until the first one ends) */
@@ -289,6 +293,7 @@ const app: AppApi = {
   timeline: {},
   details: {},
   features: null,
+  storageGate: null,
   summary: null,
   lazy: [],
   imageReads: [],
@@ -516,11 +521,47 @@ async function lazyResource(path: string): Promise<Uint8Array | null> {
   }
   return null;
 }
+// External browser bridge: opens a validated http(s):// URL in a new tab; shows a non-sticky clickable banner only if popup-blocked
+let openUrlTimer: ReturnType<typeof setTimeout> | null = null;
+const openUrlBanner = $('open-url-banner');
+const openUrlLink = $<HTMLAnchorElement>('open-url-link');
+const openUrlClose = $<HTMLButtonElement>('open-url-close');
+const hideOpenUrlBanner = (): void => {
+  if (openUrlTimer !== null) {
+    clearTimeout(openUrlTimer);
+    openUrlTimer = null;
+  }
+  openUrlBanner.hidden = true;
+};
+openUrlClose.addEventListener('click', hideOpenUrlBanner);
+openUrlLink.addEventListener('click', hideOpenUrlBanner);
+
+function openExternalUrl(raw: string): void {
+  const safe = isSafeExternalUrl(raw);
+  if (safe === null) {
+    addLog('warn', `blocked unsafe external URL request: ${raw.slice(0, 120)}`);
+    return;
+  }
+  const opened = window.open(safe, '_blank', 'noopener,noreferrer');
+  if (opened !== null) {
+    addLog('info', `opened external URL in browser: ${safe}`);
+    return;
+  }
+  addLog('warn', `popup blocked when opening external URL (showing fallback link): ${safe}`);
+  openUrlLink.href = safe;
+  openUrlLink.textContent = safe;
+  openUrlLink.title = safe;
+  openUrlBanner.hidden = false;
+  if (openUrlTimer !== null) clearTimeout(openUrlTimer);
+  openUrlTimer = setTimeout(hideOpenUrlBanner, 8000);
+}
+
 const face = new WebView2Face(view.root, {
   scale: () => view.currentScale,
   resource: lazyResource,
-  loaded: () => client.webview2Loaded(),
+  loaded: (id) => client.webview2Loaded(id),
   posted: (json) => client.webview2Message(json),
+  openExternal: (url) => openExternalUrl(url),
   log: addLog,
 });
 view.onLayoutChange(() => {
@@ -1142,6 +1183,9 @@ const client = new EngineClient({
   webview2(m) {
     face.handle(m);
   },
+  openUrl(url) {
+    openExternalUrl(url);
+  },
   clipboardWrite(text) {
     addLog('info', `the engine's Copy: ${text.length} characters for the clipboard`);
     void pageClipboard.write(text);
@@ -1386,12 +1430,11 @@ function installHzTracking(): void {
 // decision 0220: after the downloads: the browser's storage state, and the removal of the stored copies of older versions (the ones the manifest no longer names and no other page holds)
 // `keep` names every asset of the bundle that is still wanted: the clean-up runs only when all of them are stored (so the lazy files, which come later, are not removed by the start-up's clean-up)
 async function finishAssets(
-  store: AssetStore | null,
+  store: AssetStore,
   recorder: AssetsRecorder,
   keep: AssetRef[],
   lines = true,
 ): Promise<void> {
-  if (!store) return;
   try {
     recorder.setStorage(await store.estimate());
     await recorder.writesSettled();
@@ -1408,7 +1451,7 @@ async function finishAssets(
 // Issue #1314 (PROVISIONAL): the lazy files (manifest.lazy) are downloaded after first idle in the manifest's order; any file read earlier (e.g. non-English language files during boot or immediate plugin loads) is fetched on demand via lazy-need and deduplicated in `inFlight`.
 function startLazy(
   items: readonly LazyDownload[],
-  store: AssetStore | null,
+  store: AssetStore,
   recorder: AssetsRecorder,
   keep: AssetRef[],
   onResult: (r: LazyResult) => void,
@@ -1426,6 +1469,47 @@ async function boot(): Promise<void> {
   stamp('page_script');
   const hzMeasuring = measureFrameRate(hzFrames, { skipIntervals: 5, windowMs: 350, minIntervals: 15, giveUpMs: 900 });
   try {
+    // Check browser capabilities and persistent OPFS storage BEFORE any download or Worker startup (zero ramfs fallback).
+    const features = detectFeatures();
+    app.features = features;
+    const blocking = blockingMissing(features);
+    if (blocking.length > 0) {
+      const d = describeMissing(blocking);
+      showError(d.what, d.where, 'download', 'feature-missing');
+      return;
+    }
+    if (typeof SharedArrayBuffer === 'undefined') {
+      showError(
+        'the engine takes its input through a SharedArrayBuffer (a cross-origin isolated page): this browser or page lacks it',
+        'feature check (before any download)',
+        'download',
+        'no-shared-memory',
+      );
+      return;
+    }
+
+    const loadingModalEl = $('loading-modal');
+    const gateResult = await requirePersistentStorage({
+      root: $('storage-gate'),
+      message: $('storage-gate-message'),
+      hint: $('storage-gate-hint'),
+      detail: $('storage-gate-detail'),
+      allowBtn: $<HTMLButtonElement>('storage-gate-allow'),
+      retryBtn: $<HTMLButtonElement>('storage-gate-retry'),
+      onStatus: (r) => {
+        app.storageGate = r;
+        if (!r.ok) {
+          loadingModalEl.hidden = true;
+          setState('idle', `persistent storage required (${r.status})`);
+          addLog('warn', `pre-boot storage gate blocked (${r.status}): ${r.detail ?? 'not granted'}`);
+        } else {
+          loadingModalEl.hidden = false;
+        }
+      },
+    });
+    app.storageGate = gateResult;
+    stamp('storage_ready');
+
     setState('loading', 'loading manifest');
     addLog('info', `bundle ${manifestUrl}`);
     phaseTimer = setInterval(renderPhases, 250);
@@ -1447,25 +1531,6 @@ async function boot(): Promise<void> {
     const fopts = manifest.engine.options;
     hintFirstPixelS = fopts.hints?.firstPixelSeconds;
 
-    // what the engine needs from the browser is checked before the big downloads, and a missing feature is named
-    const features = detectFeatures();
-    app.features = features;
-    const blocking = blockingMissing(features);
-    if (blocking.length > 0) {
-      const d = describeMissing(blocking);
-      showError(d.what, d.where, 'download', 'feature-missing');
-      return;
-    }
-    if (typeof SharedArrayBuffer === 'undefined') {
-      showError(
-        'the engine takes its input through a SharedArrayBuffer (a cross-origin isolated page): this browser or page lacks it',
-        'feature check (before any download)',
-        'download',
-        'no-shared-memory',
-      );
-      return;
-    }
-
     setState('loading', 'downloading engine and data');
     const expected = START_ASSETS;
     const assetsDone = new Set<string>();
@@ -1477,9 +1542,8 @@ async function boot(): Promise<void> {
         if (expected.every((l) => assetsDone.has(l))) stamp('download_done', p.at);
       }
     };
-    // decision 0220: the stored copy lives in OPFS; a browser without it loads from the network every time
     const store = AssetStore.open();
-    const recorder = new AssetsRecorder(store ? 'on' : 'none', hashModeOfThisBrowser());
+    const recorder = new AssetsRecorder('on', hashModeOfThisBrowser());
     const base = location.href;
     assetsRecorder = recorder;
     const refs: [string, AssetRef][] = [

@@ -120,6 +120,19 @@ export async function startupOnce(browser, origin, viewport, dpr) {
   const out = { engineIdleMs: null, firstIdleMs: null, state: null, error: null };
   try {
     const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    const { targetInfo } = await cdp.send('Target.getTargetInfo');
+    const browserCdp = await browser.newBrowserCDPSession();
+    try {
+      await browserCdp.send('Browser.setPermission', {
+        permission: { name: 'persistent-storage' },
+        setting: 'granted',
+        origin,
+        browserContextId: targetInfo.browserContextId,
+      });
+    } finally {
+      await browserCdp.detach().catch(() => {});
+    }
     const t0 = Date.now();
     await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
     for (;;) {

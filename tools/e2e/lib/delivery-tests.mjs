@@ -176,6 +176,21 @@ export async function ownPage(page, { viewport } = {}) {
   p.on('console', (m) => { if (m.type() === 'error') { counts.consoleErrors++; note(`console.error: ${m.text()}`); } });
   p.on('requestfailed', (r) => { counts.failedRequests++; note(`requestfailed: ${r.url()}`); });
   const cdp = await context.newCDPSession(p);
+  const { targetInfo } = await cdp.send('Target.getTargetInfo');
+  const origin = page.url().startsWith('http') ? new URL(page.url()).origin : null;
+  if (origin) {
+    const browserCdp = await browser.newBrowserCDPSession();
+    try {
+      await browserCdp.send('Browser.setPermission', {
+        permission: { name: 'persistent-storage' },
+        setting: 'granted',
+        origin,
+        browserContextId: targetInfo.browserContextId,
+      });
+    } finally {
+      await browserCdp.detach().catch(() => {});
+    }
+  }
   return { page: p, cdp, counts, close: () => context.close().catch(() => {}) };
 }
 

@@ -9,6 +9,7 @@
 #include "fle_env.h"
 #include "fle_realmod.h"
 #include "fle_wall_ia2.h"
+#include "fle_open_url.h"
 
 /* ---- user32!GetKeyNameTextW (wall ia2-W18) ----
  * Learn (winuser.h, "GetKeyNameTextW function"): lParam "the second parameter of the keyboard message": bits 16-23 the scan code, bit 24 "whether the key is an extended key, such as the right-hand ALT and CTRL
@@ -189,6 +190,11 @@ void fle_imp_ShellExecuteW(void)
     /* Issue #1499 (Phase B): the path of the table's program (PluginManager.exe) is started as a thread of this engine instead (fle_realmod.c, S-ia2-program-start); the answer is a value above 32 */
     if (FLE_REALMOD_PRESENT() && fle_realmod_shell_program("ShellExecuteW", R[2], R[8], R[9], &started)) {
         R[0] = 33;
+        return;
+    }
+    /* External browser bridge: http(s):// URIs and .url [InternetShortcut] files open on the host browser page (returns 42 > 32). */
+    if (fle_shell_try_open_url_w("ShellExecuteW", R[2], R[8])) {
+        R[0] = FLE_OPEN_URL_HINST;
         return;
     }
     msg_ascii(op, sizeof op, R[2]);

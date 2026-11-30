@@ -280,11 +280,16 @@ export class FruityEngine {
     return true;
   }
 
-  /** Issue #1362: the page's face has loaded the document of a WebView2 navigation; the engine fires its events at its next idle (fle_g3_wv2_loaded, lift/harness/fruity_idle.c). False when the wasm has no such export. */
-  wv2Loaded(): boolean {
-    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_wv2_loaded;
+  /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of a WebView2 navigation; the engine fires its events at its next idle. */
+  wv2Loaded(id?: number): boolean {
+    const ex = this.instance?.exports as Record<string, unknown> | undefined;
+    if (id !== undefined && typeof ex?.fle_g3_wv2_loaded_id === 'function') {
+      (ex.fle_g3_wv2_loaded_id as (id: number) => void)(id);
+      return true;
+    }
+    const f = ex?.fle_g3_wv2_loaded;
     if (typeof f !== 'function') return false;
-    f();
+    (f as () => void)();
     return true;
   }
 
@@ -334,6 +339,8 @@ export class FruityEngine {
       typeof ex.fle_desk_scene_mode === 'function' ? (ex.fle_desk_scene_mode as (on: number) => void) : null;
     const sceneDirty = typeof ex.fle_desk_scene_dirty === 'function' ? (ex.fle_desk_scene_dirty as () => number) : null;
     const front = typeof ex.fle_webview2_front === 'function' ? (ex.fle_webview2_front as () => number) : null;
+    const frontOf =
+      typeof ex.fle_webview2_front_of === 'function' ? (ex.fle_webview2_front_of as (id: number) => number) : null;
     const mem = this.memory;
     const decoder = new TextDecoder('latin1');
     return {
@@ -342,6 +349,7 @@ export class FruityEngine {
       ...(scene && sceneMode ? { scene: () => scene() >>> 0, sceneMode: (on: number) => sceneMode(on) } : {}),
       ...(sceneDirty ? { sceneDirty: () => sceneDirty() } : {}),
       ...(front ? { front: () => front() >>> 0 } : {}),
+      ...(frontOf ? { frontOf: (id: number) => frontOf(id) >>> 0 } : {}),
       describe: () => {
         if (!describe) return '';
         const p = describe() >>> 0,

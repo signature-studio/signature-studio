@@ -15,7 +15,7 @@ import {
   splitPath,
   uniqueName,
 } from './paths.ts';
-import { type FsEntry, OpfsFs, describeError, memoryNotice, roomLeft } from './opfs.ts';
+import { type FsEntry, OpfsFs, describeError, roomLeft } from './opfs.ts';
 import { filesUsage } from './usage.ts';
 import { matchesFilter, saveExtension, type SelectConfig, type SelectResult } from './select.ts';
 import {
@@ -530,10 +530,6 @@ export class Explorer {
   }
 
   async renderStorage(): Promise<void> {
-    if (!this.fs.persistent) {
-      this.dom.storage!.replaceChildren(el('span', { id: 'fx-memory', class: 'warn' }, memoryNotice(this.fs.why)));
-      return;
-    }
     const s = await storageInfo();
     filesUsage.storage(s.usage, s.quota, s.persisted);
     const box = this.dom.storage!;
@@ -1269,7 +1265,7 @@ export class Explorer {
     await this.guard(async (ctx) => {
       if (items.length === 0) return;
       const total = items.reduce((n, i) => n + i.blob.size, 0);
-      const free = roomLeft(this.fs, await storageInfo());
+      const free = roomLeft(await storageInfo());
       if (free !== null && total > free) {
         this.say(
           `There is not enough room: ${formatBytes(total)} to add, ${formatBytes(free)} free by the browser's estimate.`,
@@ -1339,7 +1335,7 @@ export class Explorer {
     );
     if (folder === null) return;
     await this.guard(async (ctx) => {
-      const free = roomLeft(this.fs, await storageInfo());
+      const free = roomLeft(await storageInfo());
       if (free !== null && plan.totalBytes > free) {
         this.say(
           `There is not enough room to unpack ${zname}: ${formatBytes(plan.totalBytes)} needed, ${formatBytes(free)} free by the browser's estimate.`,

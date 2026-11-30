@@ -1,15 +1,17 @@
-// Issue #1362: the Browser panel's WebView2 face. The engine's WebView2 model (lift/runtime/fle_webview2.c) draws nothing, and the browser itself is the web engine, so the page shows the
-// controller's area as an iframe over the desktop canvas: at the rectangle that put_Bounds gave (moved by the window's client origin on the guest's screen), hidden while put_IsVisible says 0.
-// Its content is the resource that Navigate named (a lazy file of the bundle, with the references to the other resources as blob: URLs).
-// The page's CSP (shared/headers.ts: style-src and script-src 'self') forbids the inline <style> and <script> of a document inside the page, so the face takes its styles as constructed
-// style sheets (CSSOM, which the CSP does not stop) and its background from the page, and the bridge (window.chrome.webview) is made by the page as the window's own object once the
-// document has loaded. The frame runs no script of its own (sandbox: allow-same-origin only), so the pointer and keyboard input stay with the frame and are not sent to the engine.
+// Issue #1362 / Multi-WebView2 isolation: hosts one isolated iframe per active WebView2 controller id over the desktop canvas.
+// Each controller has its own wrapper, iframe, bounds, origin, visibility, front-occlusion clip-path, blob URL pool, and navigation sequence:
+// closing one controller (e.g. Buy FL Studio) tears down ONLY its own iframe without disturbing any sibling controller (e.g. Browser Sounds/Presets).
+// Bundled local file: pages are loaded from lazy assets with CSSOM stylesheets (CSP-compliant, script-src 'none').
+// Non-embeddable external http(s):// URLs (blocked under COEP / X-Frame-Options) render a styled dark card with an "Open in browser" button wired from the parent window.
+import { isSafeExternalUrl } from '../engine/open-url.ts';
 import type { FromWorker } from '../engine/protocol.ts';
 import { suppressContextMenu } from '../input/context-menu.ts';
 
-/** the mark this Issue puts on the face's iframe (tools/browser-panel/measure.mjs counts the iframes that carry it) */
+/** the mark this Issue puts on each face's iframe (tools/browser-panel/measure.mjs counts the iframes that carry it) */
 export const FACE_ATTR = 'data-fl-webview2';
-/** what the face shows where its document has no background: the desktop's colour (fle_desk.h FLE_DESK_BACKGROUND, Issue #1483: the face is laid over the desktop, so it has the desktop's colour and no other until its page is loaded) */
+/** per-controller id attribute placed on each face's iframe */
+export const FACE_ID_ATTR = 'data-fl-webview2-id';
+/** what the face shows where its document has no background: the desktop's colour (fle_desk.h FLE_DESK_BACKGROUND) */
 export const FACE_BACKGROUND = '#05070a';
 
 export interface FaceBounds {
@@ -153,6 +155,96 @@ function withStrictDocCsp(markup: string): string {
     "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'; object-src 'none'; base-uri 'none';\">";
   if (/<head\b[^>]*>/i.test(markup)) return markup.replace(/<head\b[^>]*>/i, (m) => `${m}${meta}`);
   return `${meta}${markup}`;
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) =>
+    ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;',
+  );
+}
+
+const EXTERNAL_CARD_CSS = `
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #181c22;
+    color: #dce1e8;
+    font-family: system-ui, -apple-system, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+  }
+  .card {
+    max-width: min(360px, calc(100% - 28px));
+    padding: 18px 20px;
+    background: #222730;
+    border: 1px solid #384150;
+    border-radius: 6px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    text-align: center;
+  }
+  .host {
+    font-size: 14px;
+    font-weight: 600;
+    color: #f0f4fa;
+    margin: 0 0 8px;
+    word-break: break-word;
+  }
+  .desc {
+    font-size: 12px;
+    line-height: 1.5;
+    color: #aab4c4;
+    margin: 0 0 10px;
+  }
+  .url {
+    font-size: 11px;
+    color: #7d899b;
+    background: #14181e;
+    border: 1px solid #2c3340;
+    border-radius: 4px;
+    padding: 6px 8px;
+    margin: 0 0 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #wv2-open-ext {
+    background: #d97724;
+    color: #fff;
+    border: 1px solid #f09547;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 8px 16px;
+    cursor: pointer;
+  }
+  #wv2-open-ext:hover {
+    background: #e5832e;
+  }
+`;
+
+/** Builds CSP-compliant markup + CSSOM stylesheet for a non-embeddable external http(s):// WebView2 target. */
+export function buildExternalCard(url: string): { markup: string; styles: string[] } {
+  let host = url;
+  try {
+    host = new URL(url).hostname || url;
+  } catch {
+    /* keep raw url */
+  }
+  const safeHost = escapeHtml(host);
+  const safeUrl = escapeHtml(url);
+  const markup =
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"></head><body>` +
+    `<div class="card">` +
+    `<div class="host">${safeHost}</div>` +
+    `<p class="desc">このオンラインページはブラウザのセキュリティ制限（COEP / 埋め込み禁止）のためアプリ内に直接表示できません。</p>` +
+    `<div class="url" title="${safeUrl}">${safeUrl}</div>` +
+    `<button id="wv2-open-ext" type="button">ブラウザで開く (Open in browser)</button>` +
+    `</div></body></html>`;
+  return { markup, styles: [EXTERNAL_CARD_CSS] };
 }
 
 function isWs(ch: string): boolean {
@@ -312,30 +404,39 @@ export interface FaceHost {
   scale(): number;
   /** the bytes of a lazy file of the bundle, once it has arrived; null when the bundle has no such file or its download failed */
   resource(path: string): Promise<Uint8Array | null>;
-  /** the document of the navigation has loaded */
-  loaded(): void;
+  /** the document of the navigation for controller `id` has loaded */
+  loaded(id: number): void;
   /** a message the document posted (window.chrome.webview.postMessage) */
   posted(json: string): void;
+  /** opens a validated http(s):// URL in a real browser tab */
+  openExternal?(url: string): void;
   log(level: 'info' | 'warn' | 'error', text: string): void;
 }
 
 type FaceWindow = Window & { chrome?: unknown; CSSStyleSheet: new () => CSSStyleSheet };
 
-/** the face: one wrapper over the desktop (clipping the iframe to it) and one iframe in it */
+interface FaceInstance {
+  readonly id: number;
+  wrap: HTMLElement | null;
+  frame: HTMLIFrameElement | null;
+  bounds: FaceBounds | null;
+  origin: { x: number; y: number } | null;
+  front: number[];
+  clipValue: string;
+  visible: boolean;
+  navSeq: number;
+  awaitingLoad: boolean;
+  hasContent: boolean;
+  externalUrl: string | null;
+  styles: string[];
+  blobUrls: string[];
+  listeners: ((e: { data: string }) => void)[];
+}
+
+/** Manages isolated WebView2 face instances keyed by controller id. */
 export class WebView2Face {
-  private wrap: HTMLElement | null = null;
-  private frame: HTMLIFrameElement | null = null;
-  private bounds: FaceBounds | null = null;
-  private origin: { x: number; y: number } | null = null;
-  /** Issue #1376: the windows painted over the face, l, t, r, b each in the guest's pixels on the guest's screen (the same space as the bounds' origin) */
-  private front: number[] = [];
-  private clipValue = '';
-  private visible = true;
-  private navSeq = 0;
-  private awaitingLoad = false;
-  private hasContent = false;
-  private styles: string[] = [];
-  private listeners: ((e: { data: string }) => void)[] = [];
+  private readonly faces = new Map<number, FaceInstance>();
+  private lastActiveId: number | null = null;
   private readonly root: HTMLElement;
   private readonly host: FaceHost;
 
@@ -344,71 +445,145 @@ export class WebView2Face {
     this.host = host;
   }
 
+  /** Number of currently active WebView2 controller instances */
+  get count(): number {
+    return this.faces.size;
+  }
+
+  private getOrCreate(id: number): FaceInstance {
+    let inst = this.faces.get(id);
+    if (!inst) {
+      inst = {
+        id,
+        wrap: null,
+        frame: null,
+        bounds: null,
+        origin: null,
+        front: [],
+        clipValue: '',
+        visible: true,
+        navSeq: 0,
+        awaitingLoad: false,
+        hasContent: false,
+        externalUrl: null,
+        styles: [],
+        blobUrls: [],
+        listeners: [],
+      };
+      this.faces.set(id, inst);
+    }
+    this.lastActiveId = id;
+    return inst;
+  }
+
   handle(m: Extract<FromWorker, { t: 'webview2' }>): void {
+    const id = m.id;
+    if (m.op === 'close') {
+      this.close(id);
+      return;
+    }
+    const inst = this.getOrCreate(id);
     switch (m.op) {
       case 'bounds':
-        this.bounds = { left: m.left, top: m.top, right: m.right, bottom: m.bottom };
-        this.origin = m.originX !== null && m.originY !== null ? { x: m.originX, y: m.originY } : null;
-        this.ensure();
-        this.place();
-        this.clip();
+        inst.bounds = { left: m.left, top: m.top, right: m.right, bottom: m.bottom };
+        inst.origin = m.originX !== null && m.originY !== null ? { x: m.originX, y: m.originY } : null;
+        this.ensure(inst);
+        this.place(inst);
+        this.clip(inst);
         break;
       case 'visible':
-        this.visible = m.visible;
-        this.ensure();
-        if (this.wrap) this.wrap.style.display = this.visible ? '' : 'none';
+        inst.visible = m.visible;
+        this.ensure(inst);
+        if (inst.wrap) inst.wrap.style.display = inst.visible ? '' : 'none';
         break;
       case 'front':
-        this.front = m.rects;
-        this.clip();
+        inst.front = m.rects;
+        this.clip(inst);
         break;
       case 'navigate':
-        void this.navigate(m.resource);
+        void this.navigate(inst, m.uri, m.resource);
         break;
       case 'post':
-        this.send(m.json);
+        this.send(inst, m.json);
         break;
       case 'exec':
         this.host.log(
           'info',
-          `the engine runs a script in WebView2 (${m.script.length} characters): the page does not run it`,
+          `the engine runs a script in WebView2 #${id} (${m.script.length} characters): the page does not run it`,
         );
         break;
     }
   }
 
+  /** Destroys ONLY controller `id`'s DOM wrapper, iframe, and blob URLs, leaving all other controllers intact. */
+  close(id: number): void {
+    const inst = this.faces.get(id);
+    if (!inst) return;
+    inst.navSeq++;
+    this.revokeBlobs(inst);
+    inst.wrap?.remove();
+    inst.wrap = null;
+    inst.frame = null;
+    inst.listeners = [];
+    this.faces.delete(id);
+    if (this.lastActiveId === id) {
+      let next: number | null = null;
+      for (const k of this.faces.keys()) next = k;
+      this.lastActiveId = next;
+    }
+  }
+
   /** the desktop was laid out again: the scale may have changed */
   relayout(): void {
-    this.place();
-    this.clip();
+    for (const inst of this.faces.values()) {
+      this.place(inst);
+      this.clip(inst);
+    }
   }
 
-  /** the windows painted over the face (Issue #1376, a test aid): their rectangles, l, t, r, b each, in the guest's pixels */
-  frontRects(): number[] {
-    return this.front.slice();
+  /** the windows painted over controller `id`'s face (or the last active face when omitted): l, t, r, b each in guest pixels */
+  frontRects(id?: number): number[] {
+    if (id !== undefined) return this.faces.get(id)?.front.slice() ?? [];
+    if (this.lastActiveId !== null) {
+      const cur = this.faces.get(this.lastActiveId);
+      if (cur) return cur.front.slice();
+    }
+    const first = this.faces.values().next().value;
+    return first ? first.front.slice() : [];
   }
 
-  /** Issue #1376: the face shows the part of its rectangle that no window painted over it covers; the rest is the canvas's, which draws those windows. The clip-path is written only when it changes */
-  private clip(): void {
-    if (!this.frame) return;
+  private revokeBlobs(inst: FaceInstance): void {
+    for (const u of inst.blobUrls) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch {
+        /* ignore */
+      }
+    }
+    inst.blobUrls = [];
+  }
+
+  /** Issue #1376: each face shows only the part of its rectangle that no window painted over it covers */
+  private clip(inst: FaceInstance): void {
+    if (!inst.frame) return;
     let d = '';
-    if (this.bounds) {
+    if (inst.bounds) {
       const k = this.host.scale();
-      const r = faceRect(this.bounds, this.origin, k);
+      const r = faceRect(inst.bounds, inst.origin, k);
       const over: Box[] = [];
-      for (let i = 0; i + 3 < this.front.length; i += 4) {
-        const [l, t, rt, b] = this.front.slice(i, i + 4) as [number, number, number, number];
+      for (let i = 0; i + 3 < inst.front.length; i += 4) {
+        const [l, t, rt, b] = inst.front.slice(i, i + 4) as [number, number, number, number];
         over.push({ left: l * k - r.left, top: t * k - r.top, right: rt * k - r.left, bottom: b * k - r.top });
       }
       d = faceClipPath({ left: 0, top: 0, right: r.width, bottom: r.height }, over);
     }
-    if (d === this.clipValue) return;
-    this.clipValue = d;
-    this.frame.style.clipPath = d;
+    if (d === inst.clipValue) return;
+    inst.clipValue = d;
+    inst.frame.style.clipPath = d;
   }
 
-  private ensure(): void {
-    if (this.frame) return;
+  private ensure(inst: FaceInstance): void {
+    if (inst.frame) return;
     const wrap = document.createElement('div');
     wrap.style.position = 'absolute';
     wrap.style.left = '0';
@@ -417,111 +592,139 @@ export class WebView2Face {
     wrap.style.bottom = '0';
     wrap.style.overflow = 'hidden';
     wrap.style.pointerEvents = 'none';
-    wrap.style.display = this.visible ? '' : 'none';
+    wrap.style.display = inst.visible ? '' : 'none';
     const frame = document.createElement('iframe');
     frame.setAttribute(FACE_ATTR, '1');
-    frame.title = 'WebView2';
+    frame.setAttribute(FACE_ID_ATTR, String(inst.id));
+    frame.title = `WebView2 #${inst.id}`;
     frame.style.position = 'absolute';
     frame.style.border = '0';
     frame.style.margin = '0';
     frame.style.padding = '0';
     frame.style.background = FACE_BACKGROUND;
     frame.style.pointerEvents = 'auto';
-    frame.addEventListener('load', () => this.onLoad());
+    frame.addEventListener('load', () => this.onLoad(inst));
     wrap.append(frame);
     this.root.append(wrap);
-    this.wrap = wrap;
-    this.frame = frame;
+    inst.wrap = wrap;
+    inst.frame = frame;
   }
 
-  private onLoad(): void {
-    if (!this.awaitingLoad) return;
-    this.awaitingLoad = false;
-    if (this.frame) this.install(this.frame);
-    this.host.loaded();
+  private onLoad(inst: FaceInstance): void {
+    if (!inst.awaitingLoad || !this.faces.has(inst.id)) return;
+    inst.awaitingLoad = false;
+    if (inst.frame) this.install(inst, inst.frame);
+    this.host.loaded(inst.id);
   }
 
-  /** the document's background, its styles (as style sheets) and the bridge (window.chrome.webview), set by the page once the document has loaded */
-  private install(frame: HTMLIFrameElement): void {
+  /** the document's background, its styles (as style sheets), the external-link button handler, and the bridge (window.chrome.webview) */
+  private install(inst: FaceInstance, frame: HTMLIFrameElement): void {
     const win = frame.contentWindow as FaceWindow | null;
     const doc = frame.contentDocument;
     if (!win || !doc) {
-      this.host.log('warn', 'the face has no document to set up');
+      this.host.log('warn', `the face #${inst.id} has no document to set up`);
       return;
     }
-    suppressContextMenu(doc); // Issue #1482: attach on document so sandboxed about:srcdoc never triggers script-context warnings
+    suppressContextMenu(doc);
     doc.documentElement.style.background = FACE_BACKGROUND;
-    if (this.styles.length > 0) {
-      doc.adoptedStyleSheets = this.styles.map((css) => {
+    if (inst.styles.length > 0 && typeof win.CSSStyleSheet === 'function') {
+      doc.adoptedStyleSheets = inst.styles.map((css) => {
         const sheet = new win.CSSStyleSheet();
         sheet.replaceSync(css);
         return sheet;
       });
-    } else if (doc.adoptedStyleSheets.length > 0) {
+    } else if (doc.adoptedStyleSheets && doc.adoptedStyleSheets.length > 0) {
       doc.adoptedStyleSheets = [];
     }
-    this.listeners = [];
+    if (inst.externalUrl) {
+      const targetUrl = inst.externalUrl;
+      const btn = doc.getElementById('wv2-open-ext');
+      btn?.addEventListener('click', () => {
+        this.host.openExternal?.(targetUrl);
+      });
+    }
+    inst.listeners = [];
     win.chrome = {
       webview: {
         postMessage: (m: unknown) => this.host.posted(typeof m === 'string' ? m : JSON.stringify(m)),
         addEventListener: (type: string, fn: (e: { data: string }) => void) => {
-          if (type === 'message') this.listeners.push(fn);
+          if (type === 'message') inst.listeners.push(fn);
         },
         removeEventListener: (_type: string, fn: (e: { data: string }) => void) => {
-          this.listeners = this.listeners.filter((g) => g !== fn);
+          inst.listeners = inst.listeners.filter((g) => g !== fn);
         },
       },
     };
   }
 
-  private place(): void {
-    if (!this.frame || !this.bounds) return;
-    const r = faceRect(this.bounds, this.origin, this.host.scale());
-    const s = this.frame.style;
+  private place(inst: FaceInstance): void {
+    if (!inst.frame || !inst.bounds) return;
+    const r = faceRect(inst.bounds, inst.origin, this.host.scale());
+    const s = inst.frame.style;
     s.left = `${r.left}px`;
     s.top = `${r.top}px`;
     s.width = `${r.width}px`;
     s.height = `${r.height}px`;
   }
 
-  private async navigate(resource: string | null): Promise<void> {
-    this.ensure();
-    const seq = ++this.navSeq;
+  private async navigate(inst: FaceInstance, uri: string, resource: string | null): Promise<void> {
+    this.ensure(inst);
+    const seq = ++inst.navSeq;
     const bytes = resource === null ? null : await this.host.resource(resource);
-    if (seq !== this.navSeq || !this.frame) return;
+    if (seq !== inst.navSeq || !inst.frame || !this.faces.has(inst.id)) return;
+    const newBlobs: string[] = [];
     let markup = '',
-      styles: string[] = [];
+      styles: string[] = [],
+      externalUrl: string | null = null;
     if (bytes && resource !== null) {
       const html = new TextDecoder().decode(bytes);
       const refs = await rewriteRefs(
         withoutCspBlocked(withoutScripts(html)),
         dirOf(resource),
         (p) => this.host.resource(p),
-        (b) => URL.createObjectURL(new Blob([b.slice().buffer as ArrayBuffer], { type: 'application/octet-stream' })),
+        (b) => {
+          const u = URL.createObjectURL(
+            new Blob([b.slice().buffer as ArrayBuffer], { type: 'application/octet-stream' }),
+          );
+          newBlobs.push(u);
+          return u;
+        },
       );
       ({ markup, styles } = splitStyles(refs));
+    } else {
+      const safeExt = isSafeExternalUrl(uri);
+      if (safeExt !== null) {
+        externalUrl = safeExt;
+        ({ markup, styles } = buildExternalCard(safeExt));
+      }
     }
-    if (seq !== this.navSeq || !this.frame) return;
-    this.styles = styles;
+    if (seq !== inst.navSeq || !inst.frame || !this.faces.has(inst.id)) {
+      for (const u of newBlobs) URL.revokeObjectURL(u);
+      return;
+    }
+    this.revokeBlobs(inst);
+    inst.blobUrls = newBlobs;
+    inst.styles = styles;
+    inst.externalUrl = externalUrl;
     if (markup === '' && styles.length === 0) {
       // Avoid touching sandboxed about:blank contentDocument/contentWindow (which logs "Blocked script execution in 'about:blank'").
-      if (this.hasContent) {
-        this.hasContent = false;
-        this.frame.removeAttribute('srcdoc');
+      if (inst.hasContent) {
+        inst.hasContent = false;
+        inst.frame.removeAttribute('srcdoc');
       }
-      this.awaitingLoad = false;
+      inst.awaitingLoad = false;
       queueMicrotask(() => {
-        if (seq === this.navSeq) this.host.loaded();
+        if (seq === inst.navSeq && this.faces.has(inst.id)) this.host.loaded(inst.id);
       });
       return;
     }
-    this.hasContent = true;
-    this.awaitingLoad = true;
-    this.frame.srcdoc = withStrictDocCsp(markup);
+    inst.hasContent = true;
+    inst.awaitingLoad = true;
+    inst.frame.srcdoc = withStrictDocCsp(markup);
   }
 
   /** FL → page: the message reaches the listeners the document added (PostWebMessageAsJson) */
-  private send(json: string): void {
-    for (const fn of this.listeners) fn({ data: json });
+  private send(inst: FaceInstance, json: string): void {
+    for (const fn of inst.listeners) fn({ data: json });
   }
 }
