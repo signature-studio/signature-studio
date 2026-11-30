@@ -2,16 +2,14 @@
 // Memory Usage, CPU Load, and Frame Rate must reflect REAL runtime values — never 0 MB or fake fixed 120 FPS!
 // Verifies:
 // 1. Memory: K32GetProcessMemoryInfo WorkingSetSize > 0.
-// 2. CPU: engine busyMs > 0 over 5 s of active UI hover motion.
-// 3. Real Canvas Presents vs Displayed Frame Rate: stimulates gentle continuous pointer hover across the topbar
-//    during the 5 s window (so the canvas renders actively instead of sleeping at 1 Hz idle), then checks
-//    canvasPresentedFrames / deskStats.presents alongside envHz and dwmPerSec. Fails if presentPerSec falls
-//    below the active floor (10 fps GPU / 4 fps software 2D CI), if fake high FPS is reported while canvas
-//    presents are stalled, or if envHz / dwmPerSec fail to track the display refresh rate.
+// 2. CPU: engine busyMs > 0 over 5 s of active transport playback.
+// 3. Real Canvas Presents vs Displayed Frame Rate: starts transport playback (Space) for the 5 s window
+//    so playhead, step LEDs, song position, and meters animate natively at any DPR (instead of sleeping at
+//    1 Hz idle), then checks canvasPresentedFrames / deskStats.presents alongside envHz and dwmPerSec.
 import { readRaf } from '../../lib/browser.mjs';
 import { sleep } from '../../lib/flow.mjs';
 import { isSoftwareRenderer } from '../../lib/perceptual.mjs';
-import { engineLines, geometry, startDefault, result } from './common.mjs';
+import { engineLines, startDefault, result } from './common.mjs';
 
 const SCENARIO = {
   name: 'topbar-numbers',
@@ -47,26 +45,20 @@ export default {
     await sleep(SETTLE_MS);
     const software = await isSoftwareRenderer(guest);
     const minPresentFps = software ? MIN_REAL_PRESENT_FPS_SW : MIN_REAL_PRESENT_FPS_GPU;
-    const g = await geometry(guest);
     const k32 = (await engineLines(guest)).filter((l) => /memory-usage: K32GetProcessMemoryInfo/.test(l));
     const workingSet = k32.length ? Number(/WorkingSetSize (\d+)/.exec(k32.at(-1))?.[1] ?? 0) : 0;
+    // Start transport playback (Space) so playhead, step LEDs, meters, and song position animate continuously
+    // across every DPR instead of legitimately sleeping at ~1 present/s while completely idle.
+    await guest.focusDesktop();
+    await guest.key('Space', 'Space', 32);
+    await sleep(500);
     const r0 = await readRaf(page);
     const s0 = await guest.ev(SAMPLE);
-    // Gentle continuous pointer hover across the topbar (no clicks, paced at 120 ms so 4-vCPU software-2D
-    // still flushes engine idle telemetry while rendering real hover/hint updates instead of sleeping at 1 Hz).
-    const tWin0 = performance.now();
-    let step = 0;
-    while (performance.now() - tWin0 < WINDOW_MS) {
-      const frac = 0.28 + 0.34 * ((step % 20) / 19);
-      const pt = await guest.pointAt(Math.round(g.gw * frac), Math.round(g.gh * 0.025));
-      await guest.move(pt);
-      step++;
-      await sleep(120);
-    }
-    // Brief settle so the engine Worker posts its trailing idle/busyMs/dwm telemetry sample before s1.
-    await sleep(300);
+    await sleep(WINDOW_MS);
     const r1 = await readRaf(page);
     const s1 = await guest.ev(SAMPLE);
+    await guest.key('Space', 'Space', 32);
+    await sleep(300);
     const secs = (r1.t - r0.t) / 1000;
     const rafPerSec = (r1.n - r0.n) / secs;
     const dwm0 = lastDwm(s0.idles), dwm1 = lastDwm(s1.idles);
