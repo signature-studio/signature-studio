@@ -38,6 +38,8 @@ export interface FruityHost {
   /** decision 0280: scheduler-point input ring polling; absent = input is taken at idle only */
   inputPoll?(ptr: number, max: number): number;
   inputDone?(ptr: number, n: number): void;
+  /** Issue #1578: a slice end of the engine inside a callback offers the desk's compose */
+  deskPoll?(): void;
   /** Issue #1383: the page's keeping of the registry's HKCU tree (regstore.ts): the saved records (null: none), and the change of one record; absent = nothing is kept */
   regSaved?(): Uint8Array | null;
   regPut?(record: Uint8Array): void;
@@ -108,6 +110,7 @@ export class FruityEngine {
       },
       onThreadFailed: (idx, _e, msg) => host.stderr(`[js] ${msg} (guest thread ${idx})`),
       ...(host.progress ? { onProgress: (n: number) => host.progress?.(n) } : {}),
+      ...(host.deskPoll ? { onDeskPoll: () => host.deskPoll?.() } : {}),
       ...(host.inputPoll ? { inputPoll: (ptr: number, max: number) => host.inputPoll?.(ptr, max) ?? 0 } : {}),
       ...(host.inputDone ? { inputDone: (ptr: number, n: number) => host.inputDone?.(ptr, n) } : {}),
       ...(host.regSaved ? { regSaved: () => host.regSaved?.() ?? null } : {}),

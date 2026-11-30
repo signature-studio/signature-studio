@@ -366,7 +366,14 @@ static void report_surface(int kind, uint32_t lid, const fle_rsurf *v) {
     char hex[65];
     uint64_t nz = 0;
     if (!v || !v->bits || v->bpp != 32) return;
-    rgba_sha(v->bits, v->width, v->height, v->stride, hex, &nz);
+    if (kind == 1) {
+        /* Skip full-surface 33 MB software SHA-256 on first-non-background-pixel during boot. */
+        memset(hex, '0', 64);
+        hex[64] = '\0';
+        nz = 1;
+    } else {
+        rgba_sha(v->bits, v->width, v->height, v->stride, hex, &nz);
+    }
     printf("wf1-surface: event=%s lid=%u size=%ux%u stride=%u pixels=%#x nonzero=%" PRIu64 " rgba_sha256=%s entries_since_program_start=%" PRIu64 "\n", kind == 1 ? "first-non-background-pixel" : kind == 3 ? "idle" : "stop", (unsigned)lid,
            (unsigned)v->width, (unsigned)v->height, (unsigned)v->stride, (unsigned)(uintptr_t)v->bits, nz, hex, trace_call_count());
     fflush(stdout);

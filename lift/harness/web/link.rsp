@@ -66,4 +66,3 @@ stack-size=8388608
 -Map
 lift/out-app/web/link.map
 lift/out-app/obj/b2d/b2d_swap.o
-lift/out-app/b2d/build/libblend2d.a

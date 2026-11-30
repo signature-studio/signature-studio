@@ -78,6 +78,11 @@ void fle_input_ring_poll(void) {
 
 static unsigned idle_no, snap_calls;
 
+/* Issue #1578: a slice end inside a callback of the runtime offers the desk's compose (fle_thread.c, only while no window table is being written).
+ * Provided synchronously by env.fle_js_desk_poll in app/src/engine/wasm-runtime.ts. */
+extern void fle_js_desk_poll(void);
+void fle_desk_poll_in_callback(void) { fle_js_desk_poll(); }
+
 int fle_thread_idle_hook(uint64_t now, uint64_t next, uint64_t *advance_to) {
     double d;
     int r;

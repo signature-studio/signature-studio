@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
 
 mod plugins;
 
@@ -30,22 +29,6 @@ const PLUGINS_DIR: &str = "lift/out-app/plugins/";
 /// the lock are not taken here. tools/external-inputs/check.mjs and the external steps of agent.yml read the same file. A new plugin is added there together with its build in plugin_steps.
 const EXTERNAL_INSTALLERS: &str = include_str!("../../../../ci/external-installers.txt");
 const INSTALLER: &str = "s3://fl-web-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
-const BLEND2D_REV: &str = "a7f947677e85441abe1769586d3bb935b4086a07";
-/// The SHA-256 of the GitHub archive of BLEND2D_REV. GitHub can regenerate an archive, so a mismatch is a failed attempt
-/// and the value is not changed to match (Issue #1374).
-const BLEND2D_TARBALL_SHA256: &str = "391a57ad2508ab2291ad04b39b0a82d78473662b6d3029dbaf18de06165ea1f0";
-/// The attempts of the archive fetch (the first one included) and the waits after the failed ones (none after the last).
-const BLEND2D_ATTEMPTS: usize = 4;
-const BLEND2D_WAITS: [Duration; 3] = [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
-const BLEND2D_SRC: &str = "lift/out-app/b2d-src/src";
-const BLEND2D_LIB: &str = "lift/out-app/b2d/build/libblend2d.a";
-/// The flags of the clang++ line for each Blend2D source, in order (the line without the dependency files, the output name and the source).
-const BLEND2D_CXX_FLAGS: [&str; 27] = [
-    "--target=wasm32-unknown-emscripten", "-fignore-exceptions", "-mllvm", "-combiner-global-alias-analysis=false", "-mllvm", "-disable-lsr",
-    "-fno-exceptions", "-fno-rtti", "-msimd128", "-matomics", "-mbulk-memory", "-O3", "-DNDEBUG", "-std=gnu++11", "-fvisibility=hidden", "-Wall",
-    "-Wextra", "-fno-exceptions", "-fno-rtti", "-fno-math-errno", "-fno-trapping-math", "-fno-finite-math-only", "-fno-threadsafe-statics",
-    "-DBL_STATIC", "-DBL_BUILD_NO_JIT", "-fmerge-all-constants", "-ftree-vectorize",
-];
 const ENGINE_DIRS: [&str; 10] = ["obj/rt", "obj/h", "obj/fle", "obj/mod", "obj/b2d", "web", "hyb", "seed", "dll", "bundle"];
 
 enum Step {
@@ -61,11 +44,6 @@ enum Step {
     RunPack(Vec<String>, bool),
     /// the arguments are the command's, then the words of the file (read when the step runs: the file is generated)
     RunWords(Vec<String>, String),
-    RunStdin(Vec<String>, String),
-    RemoveFile(String),
-    RemoveDir(String),
-    Fetch(String, String, String),
-    CheckSources(String),
     CopyDlls,
     Copy(String, String),
     /// the plugin tables under lift/out-app/plugins (with the bases when true)
@@ -96,11 +74,6 @@ impl Step {
             Step::RunLines(argv, file) => format!("{} @lines {file}", argv.join(" ")),
             Step::RunPack(argv, external) => format!("{} @lines {}/pack.args{}", argv.join(" "), plugins::OUT_DIR, if *external { "" } else { ", without the external plugins' lazy files" }),
             Step::RunWords(argv, file) => format!("{} @words {file}", argv.join(" ")),
-            Step::RunStdin(argv, stdin_file) => format!("{} < {stdin_file}", argv.join(" ")),
-            Step::RemoveFile(path) => format!("rm -f {path}"),
-            Step::RemoveDir(dir) => format!("rm -rf {dir}"),
-            Step::Fetch(url, tarball, sha) => format!("fetch {url} to {tarball} (sha256 {sha})"),
-            Step::CheckSources(list_file) => format!("check {list_file} against the .cpp files under {BLEND2D_SRC}"),
             Step::CopyDlls => format!("copy {OUT_APP_DIR}/gen/dll/*.dll and {OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll to {OUT_APP_DIR}/dll/"),
             Step::Copy(from, to) => format!("copy {from} to {to}"),
             Step::Generate(with_bases) => format!("plugins: tables under {} from lift/plugins/*/plugin.tsv (bases: {with_bases})", plugins::OUT_DIR),
@@ -152,158 +125,6 @@ fn compile_unit(flags: &str, extra: &[&str], src: &str, obj: &str) -> Step {
     Step::Compile(argv, src.into(), obj.into())
 }
 
-/// The sources of Blend2D in the order of the upstream build (the list is data; CheckSources compares it with the tree).
-fn blend2d_list_file() -> String {
-    format!("{HARNESS_DIR}/b2d1/blend2d-sources.txt")
-}
-
-/// (source, object) for each line of the list. The object keeps the source's relative path and name (`x.cpp.o`).
-fn blend2d_units() -> Result<Vec<(String, String)>, String> {
-    Ok(lines(&blend2d_list_file())?.into_iter().map(|rel| (format!("{BLEND2D_SRC}/{rel}"), format!("{OUT_APP_DIR}/b2d/obj/{rel}.o"))).collect())
-}
-
-/// The GitHub archive (a tarball of the commit's tree, with one top-level directory that `tar` strips).
-fn blend2d_archive_url() -> String {
-    format!("https://github.com/blend2d/blend2d/archive/{BLEND2D_REV}.tar.gz")
-}
-
-/// Kept under OUT_APP_DIR, which is git-ignored (`lift/out*/`).
-fn blend2d_tarball() -> String {
-    format!("{OUT_APP_DIR}/blend2d-{BLEND2D_REV}.tar.gz")
-}
-
-/// One download with curl. `-f` makes an HTTP error (403, 404) a failure, and `--max-time` makes a stalled transfer one too
-/// (so that it is retried, not left to the job's time limit). The message is curl's last line on stderr.
-fn curl_fetch(url: &str, path: &str) -> Result<(), String> {
-    let out = Command::new("curl").args(["-sSLf", "--connect-timeout", "30", "--max-time", "600", "-o", path, url]).output().map_err(|e| format!("curl: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let line = stderr.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
-    Err(format!("curl {}: {line}", out.status))
-}
-
-/// Puts the archive at `tarball`, unless a tarball with the SHA-256 `sha` is there already. An attempt is `fetch(url, part)`
-/// and then the SHA-256 check of `part`, where `part` is `<tarball>.part` until the check passes. A failed attempt is
-/// retried after its wait (BLEND2D_WAITS), up to BLEND2D_ATTEMPTS.
-fn blend2d_fetch_with(
-    url: &str,
-    tarball: &str,
-    sha: &str,
-    fetch: &mut dyn FnMut(&str, &str) -> Result<(), String>,
-    wait: &mut dyn FnMut(Duration),
-) -> Result<(), String> {
-    if Path::new(tarball).is_file() {
-        match sha256_hex(tarball) {
-            Ok(got) if got == sha => {
-                println!("blend2d: {tarball} has the SHA-256 of {BLEND2D_REV}: not fetched");
-                return Ok(());
-            }
-            Ok(got) => eprintln!("fe-build: {tarball} has SHA-256 {got}, expected {sha}: discarded"),
-            Err(message) => eprintln!("fe-build: {tarball}: {message}: discarded"),
-        }
-        fs::remove_file(tarball).map_err(|e| format!("{tarball}: {e}"))?;
-    }
-    let part = format!("{tarball}.part");
-    let mut attempt = 1;
-    loop {
-        let Err(message) = fetch(url, &part).and_then(|()| {
-            let got = sha256_hex(&part)?;
-            if got == sha {
-                Ok(())
-            } else {
-                Err(format!("SHA-256 {got}, expected {sha}"))
-            }
-        }) else {
-            break;
-        };
-        let _ = fs::remove_file(&part);
-        if attempt == BLEND2D_ATTEMPTS {
-            eprintln!("fe-build: blend2d attempt {attempt}/{BLEND2D_ATTEMPTS} failed ({url}): {message}; giving up");
-            return Err(format!("blend2d: no archive after {BLEND2D_ATTEMPTS} attempts"));
-        }
-        let pause = BLEND2D_WAITS[attempt - 1];
-        eprintln!("fe-build: blend2d attempt {attempt}/{BLEND2D_ATTEMPTS} failed ({url}): {message}; waiting {} s", pause.as_secs());
-        wait(pause);
-        attempt += 1;
-    }
-    fs::rename(&part, tarball).map_err(|e| format!("{part} to {tarball}: {e}"))
-}
-
-/// The archive of the fixed commit, unpacked fresh each time (the old tree is removed), then the patch and the check.
-fn blend2d_source_steps() -> Vec<Step> {
-    let src = format!("{OUT_APP_DIR}/b2d-src");
-    vec![
-        Step::Mkdir(vec![OUT_APP_DIR.into()]),
-        Step::Fetch(blend2d_archive_url(), blend2d_tarball(), BLEND2D_TARBALL_SHA256.into()),
-        Step::RemoveDir(src.clone()),
-        Step::Mkdir(vec![src.clone()]),
-        Step::Run(vec!["tar".into(), "-xzf".into(), blend2d_tarball(), "-C".into(), src.clone(), "--strip-components=1".into()]),
-        Step::RunStdin(
-            vec!["patch".into(), "-p1".into(), "-d".into(), src.clone()],
-            format!("{HARNESS_DIR}/b2d1/b2d3-compop.patch"),
-        ),
-        Step::RunStdin(
-            vec!["patch".into(), "-p1".into(), "-d".into(), src.clone()],
-            format!("{HARNESS_DIR}/b2d1/b2d4-tick.patch"),
-        ),
-        Step::CheckSources(blend2d_list_file()),
-    ]
-}
-
-fn blend2d_dirs(units: &[(String, String)]) -> Vec<String> {
-    let mut dirs: Vec<String> = units.iter().filter_map(|(_, obj)| Path::new(obj).parent().map(|dir| dir.display().to_string())).collect();
-    dirs.push(Path::new(BLEND2D_LIB).parent().map(|dir| dir.display().to_string()).unwrap_or_default());
-    dirs.sort();
-    dirs.dedup();
-    dirs
-}
-
-fn blend2d_compile_steps(units: &[(String, String)]) -> Vec<Step> {
-    units
-        .iter()
-        .map(|(src, obj)| {
-            let mut argv: Vec<String> = vec!["clang++".into()];
-            argv.extend(BLEND2D_CXX_FLAGS.iter().map(|flag| flag.to_string()));
-            argv.extend(["-c".to_string(), src.clone(), "-o".to_string(), obj.clone()]);
-            Step::Compile(argv, src.clone(), obj.clone())
-        })
-        .collect()
-}
-
-fn blend2d_archive_steps(units: &[(String, String)]) -> Vec<Step> {
-    let mut ar_args: Vec<String> = vec!["llvm-ar".into(), "qcs".into(), BLEND2D_LIB.into()];
-    ar_args.extend(units.iter().map(|(_, obj)| obj.clone()));
-    vec![Step::RemoveFile(BLEND2D_LIB.into()), Step::Run(ar_args)]
-}
-
-fn check_blend2d_sources(list_file: &str) -> Result<(), String> {
-    fn collect(dir: &str, rel: &str, found: &mut Vec<String>) -> Result<(), String> {
-        for entry in fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rel_path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            let path = entry.path();
-            if path.is_dir() {
-                collect(&path.display().to_string(), &rel_path, found)?;
-            } else if name.ends_with(".cpp") {
-                found.push(rel_path);
-            }
-        }
-        Ok(())
-    }
-    let listed = sorted(lines(list_file)?);
-    let mut found = Vec::new();
-    collect(BLEND2D_SRC, "", &mut found)?;
-    let found = sorted(found);
-    if listed == found {
-        Ok(())
-    } else {
-        Err(format!("{list_file} lists {} sources, the .cpp files under {BLEND2D_SRC} are {}", listed.len(), found.len()))
-    }
-}
-
 fn plan(bin: &str) -> Result<Vec<Stage>, String> {
     plan_with(bin, &plugins::keys()?)
 }
@@ -316,12 +137,6 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     let plugin_steps = keys.iter().map(|key| Step::PluginList(key.clone(), bin.to_string())).collect();
     stages.push(Stage { name: "lists".into(), steps: plugin_steps, parallel: true });
     stages.push(Stage { name: "lowered-all".into(), steps: vec![Step::MergeLists], parallel: false });
-    let units = blend2d_units()?;
-    let mut blend2d_steps = blend2d_source_steps();
-    blend2d_steps.push(Step::Mkdir(blend2d_dirs(&units)));
-    stages.push(Stage { name: "blend2d".into(), steps: blend2d_steps, parallel: false });
-    stages.push(Stage { name: "blend2d-compile".into(), steps: blend2d_compile_steps(&units), parallel: true });
-    stages.push(Stage { name: "blend2d-archive".into(), steps: blend2d_archive_steps(&units), parallel: false });
 
     let mut gen_steps = vec![Step::Mkdir(ENGINE_DIRS.iter().map(|dir| format!("{OUT_APP_DIR}/{dir}")).collect())];
     let mut gen_args = vec![fe_lift, "gen-all".into()];
@@ -366,9 +181,9 @@ fn plan_with(bin: &str, keys: &[String]) -> Result<Vec<Stage>, String> {
     let obj_path = format!("{OUT_APP_DIR}/obj/mod/common.o");
     compile.push(compile_unit(&unit_flags, &[], &common, &obj_path));
     gen_objs.push(obj_path);
-    let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.cpp");
+    let b2d_swap = format!("{HARNESS_DIR}/b2d1/b2d_swap.c");
     compile.push(Step::Compile(
-        vec!["clang++".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), b2d_swap.clone()],
+        vec!["clang".into(), format!("@{HARNESS_DIR}/web/cflags-b2d.args"), b2d_swap.clone()],
         b2d_swap,
         format!("{OUT_APP_DIR}/obj/b2d/b2d_swap.o"),
     ));
@@ -630,22 +445,6 @@ fn run(step: &Step) -> Result<(), String> {
             let steps: Vec<Step> = lines(list_file)?.iter().map(|src| compile_unit(flags, &[], src, &format!("{OUT_APP_DIR}/obj/mod/{}.o", stem(src)))).collect();
             run_parallel(&steps)
         }
-        Step::RunStdin(argv, stdin_file) => {
-            let file = fs::File::open(stdin_file).map_err(|e| format!("{stdin_file}: {e}"))?;
-            exec(Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::from(file)), &argv[0])
-        }
-        Step::RemoveFile(path) => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("rm {path}: {error}")),
-        },
-        Step::RemoveDir(dir) => match fs::remove_dir_all(dir) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("rm -rf {dir}: {error}")),
-        },
-        Step::Fetch(url, tarball, sha) => blend2d_fetch_with(url, tarball, sha, &mut curl_fetch, &mut std::thread::sleep),
-        Step::CheckSources(list_file) => check_blend2d_sources(list_file),
         Step::CopyDlls => copy_dlls(),
         Step::Copy(from, to) => {
             if let Some(dir) = Path::new(to).parent() {
@@ -1033,18 +832,12 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{blend2d_fetch_with, bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_steps, keep_lazies, plan, plugins, stage_lines, upload_manifest_step, upload_sync_steps};
-    use std::cell::Cell;
+    use super::{bundle_plan_steps, engine_plan_lines, external_in, external_names, external_steps, extract_steps, keep_lazies, plan, plugins, stage_lines, upload_manifest_step, upload_sync_steps};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
     const SHA: &str = "b440e13a623aa949ccce21db53566658425743bb2b21263bcf773d278396e043";
-    /// The SHA-256 of an empty file. The fetch tests use an empty file (matches) or the bytes BAD (does not match).
-    const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const EMPTY: &[u8] = b"";
-    const BAD: &[u8] = b"stale";
-    const URL: &str = "https://example.invalid/blend2d.tar.gz";
 
     /// A directory `.tmp-fe-build-<name>` in the repository root, removed when the test ends.
     struct Scratch(PathBuf);
@@ -1072,89 +865,6 @@ mod tests {
         }
     }
 
-    /// A fetch that answers the attempts in order: Ok(bytes) writes them to the file, Err(message) fails.
-    fn scripted<'a>(outcomes: &'a [Result<&'static [u8], &'static str>], calls: &'a Cell<usize>) -> impl FnMut(&str, &str) -> Result<(), String> + 'a {
-        move |_url: &str, part: &str| -> Result<(), String> {
-            let n = calls.get();
-            calls.set(n + 1);
-            match outcomes.get(n).ok_or("no outcome for this attempt")? {
-                Ok(bytes) => fs::write(part, bytes).map_err(|e| e.to_string()),
-                Err(message) => Err(message.to_string()),
-            }
-        }
-    }
-
-    #[test]
-    fn blend2d_fetch_retries_then_succeeds() {
-        let dir = Scratch::new("retry");
-        let tarball = dir.path("blend2d.tar.gz");
-        let outcomes = [Err("curl exit status: 22: curl: (22) The requested URL returned error: 403"), Err("curl exit status: 28: curl: (28) timed out"), Ok(EMPTY)];
-        let calls = Cell::new(0);
-        let mut waits = Vec::new();
-        let result = blend2d_fetch_with(URL, &tarball, EMPTY_SHA, &mut scripted(&outcomes, &calls), &mut |wait: Duration| waits.push(wait));
-        assert_eq!(result, Ok(()));
-        assert_eq!(calls.get(), 3);
-        assert_eq!(waits, [Duration::from_secs(10), Duration::from_secs(30)]);
-        assert_eq!(fs::read(&tarball).expect("the tarball"), EMPTY);
-        assert!(!Path::new(&dir.path("blend2d.tar.gz.part")).exists());
-    }
-
-    #[test]
-    fn blend2d_fetch_gives_up_after_four_attempts() {
-        let dir = Scratch::new("give-up");
-        let tarball = dir.path("blend2d.tar.gz");
-        let outcomes = [Err("curl exit status: 6: curl: (6) Could not resolve host"); 4];
-        let calls = Cell::new(0);
-        let mut waits = Vec::new();
-        let result = blend2d_fetch_with(URL, &tarball, EMPTY_SHA, &mut scripted(&outcomes, &calls), &mut |wait: Duration| waits.push(wait));
-        assert!(result.is_err());
-        assert_eq!(calls.get(), 4);
-        assert_eq!(waits, [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)]);
-        assert!(!Path::new(&tarball).exists());
-        assert!(!Path::new(&dir.path("blend2d.tar.gz.part")).exists());
-    }
-
-    #[test]
-    fn blend2d_fetch_retries_on_a_sha_mismatch() {
-        let dir = Scratch::new("sha-retry");
-        let tarball = dir.path("blend2d.tar.gz");
-        let outcomes = [Ok(BAD), Ok(EMPTY)];
-        let calls = Cell::new(0);
-        let mut waits = Vec::new();
-        let result = blend2d_fetch_with(URL, &tarball, EMPTY_SHA, &mut scripted(&outcomes, &calls), &mut |wait: Duration| waits.push(wait));
-        assert_eq!(result, Ok(()));
-        assert_eq!(calls.get(), 2);
-        assert_eq!(waits, [Duration::from_secs(10)]);
-        assert_eq!(fs::read(&tarball).expect("the tarball"), EMPTY);
-    }
-
-    #[test]
-    fn blend2d_fetch_reuses_a_matching_tarball() {
-        let dir = Scratch::new("reuse");
-        let tarball = dir.path("blend2d.tar.gz");
-        fs::write(&tarball, EMPTY).expect("the tarball");
-        let calls = Cell::new(0);
-        let mut waits = Vec::new();
-        let result = blend2d_fetch_with(URL, &tarball, EMPTY_SHA, &mut scripted(&[], &calls), &mut |wait: Duration| waits.push(wait));
-        assert_eq!(result, Ok(()));
-        assert_eq!(calls.get(), 0);
-        assert!(waits.is_empty());
-    }
-
-    #[test]
-    fn blend2d_fetch_discards_a_mismatched_tarball() {
-        let dir = Scratch::new("discard");
-        let tarball = dir.path("blend2d.tar.gz");
-        fs::write(&tarball, BAD).expect("the tarball");
-        let outcomes = [Ok(EMPTY)];
-        let calls = Cell::new(0);
-        let mut waits = Vec::new();
-        let result = blend2d_fetch_with(URL, &tarball, EMPTY_SHA, &mut scripted(&outcomes, &calls), &mut |wait: Duration| waits.push(wait));
-        assert_eq!(result, Ok(()));
-        assert!(calls.get() >= 1);
-        assert_eq!(fs::read(&tarball).expect("the tarball"), EMPTY);
-    }
-
     /// The engine plan for the two fixed dummy plugins (tests/plugins), so that the recorded text does not change when a plugin is added.
     /// The real plugins only have their stages checked (the names and the order below).
     #[test]
@@ -1164,7 +874,7 @@ mod tests {
         let names: Vec<String> = plan("<bin>").expect("plan").iter().map(|s| s.name.split(" (").next().unwrap_or_default().to_string()).collect();
         assert_eq!(
             names,
-            ["plugins", "lists", "lowered-all", "blend2d", "blend2d-compile", "blend2d-archive", "gen", "units", "compile", "compile-extra", "hybrid-n0", "link", "wasm-opt", "hybrid"]
+            ["plugins", "lists", "lowered-all", "gen", "units", "compile", "compile-extra", "hybrid-n0", "link", "wasm-opt", "hybrid"]
         );
     }
 

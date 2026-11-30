@@ -669,6 +669,8 @@ C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.moe	@lazy-file:reso
 C:\Program Files\Image-Line\FL Studio 21\System\Languages\zh.svg	@lazy-file:resources/System/Languages/zh.svg	18ca2ce0b32339bc93775a3d55d835f3c0a3daad8025e86203694e33057d385d
 C:\Program Files\Image-Line\FL Studio 21\System\Texts\About\AboutTxt.txt	lift/out-idle1/inputs/install/System/Texts/About/AboutTxt.txt	2e59358cbd85ac611a8fd2296f12adb6ad6ad98f8a5689818d0c0fa5a8c8813c
 C:\Windows\Fonts\msgothic.ttc	lift/harness/seeds/os-fonts/NotoSansCJKjp-subset-msgothic.ttc	1ab00fd8ffe15553c16ef441b6a63e539159d560491c70fbc598d26f470eea69
+C:\Windows\Fonts\malgun.ttf	lift/harness/seeds/os-fonts/NotoSansCJKkr-subset-malgun.ttf	4126fb4977c935d263763b55e5a1e64c94411bb31b286c08bdedc09a5bcd00e9
+C:\Windows\Fonts\msyh.ttc	lift/harness/seeds/os-fonts/NotoSansCJKsc-subset-msyh.ttc	350aa4540ec7246a5f7f976e8ef4f137f8defdbc8bade75ea4ba73d710290b00
 C:\Windows\Fonts\arial.ttf	lift/harness/seeds/os-fonts/LiberationSans-Regular.ttf	075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8
 C:\Windows\Fonts\tahoma.ttf	lift/harness/seeds/os-fonts/DejaVuSans.ttf	b4c632e3cdf9acc7f28758fb5a323c8524d7fc6660d46904d9b6cbe2809c419c
 C:\Windows\Fonts\lucon.ttf	lift/harness/seeds/os-fonts/DejaVuSansMono.ttf	a54dca07c76d6289e717e75e0a58c0128f6d7269ef3faf76417c9d7d3bba37ab
