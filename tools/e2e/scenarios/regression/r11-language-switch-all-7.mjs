@@ -51,12 +51,17 @@ export default {
     const notes = [...start.notes];
     const rows = [];
     let slot = null;
-    // a language that cannot be run is recorded and the page is reloaded, so that the next language is still tried (all seven are run)
+    // a language that cannot be run is recorded; only reload the page when the engine is no longer idle so healthy tabs do not repeat 2 GB WASM reloads
     const giveUp = async (code, why) => {
       rows.push({ code, error: why });
       notes.push(`${code}: ${why}`);
       log(notes.at(-1));
       if (code === LANGUAGES.at(-1)) return;
+      if ((await guest.state())?.state === 'engine-idle') {
+        await guest.escape();
+        await sleep(300);
+        return;
+      }
       await page.reload({ waitUntil: 'load', timeout: 120000 });
       await startDefault(guest, log);
     };
