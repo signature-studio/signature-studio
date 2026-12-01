@@ -14,7 +14,7 @@ export interface WebView2EngineOp {
   seq: number;
   data: string;
 }
-export type WebView2ReplyKind = 'message' | 'exec-result' | 'new-window';
+export type WebView2ReplyKind = 'message' | 'exec-result' | 'new-window' | 'host-set';
 export interface WebView2PageReply {
   id: number;
   kind: WebView2ReplyKind;
@@ -42,6 +42,7 @@ const WV2_REPLY_CODES: Readonly<Record<WebView2ReplyKind, number>> = {
   message: 1,
   'exec-result': 2,
   'new-window': 3,
+  'host-set': 4,
 };
 
 function parseRawHeaders(raw: string): Record<string, string> {

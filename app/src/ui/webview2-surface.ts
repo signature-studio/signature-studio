@@ -647,7 +647,15 @@ export class WebView2Face {
 
   private handleFrameMessage(ev: MessageEvent): void {
     if (typeof window !== 'undefined' && window.location?.origin && ev.origin !== window.location.origin) return;
-    const data = ev.data as { __wv2?: unknown; seq?: unknown; payload?: unknown; url?: unknown } | null;
+    const data = ev.data as {
+      __wv2?: unknown;
+      seq?: unknown;
+      payload?: unknown;
+      url?: unknown;
+      host?: unknown;
+      prop?: unknown;
+      value?: unknown;
+    } | null;
     if (!data || typeof data !== 'object' || typeof data.__wv2 !== 'string') return;
     let owner: FaceInstance | null = null;
     for (const inst of this.faces.values()) {
@@ -669,6 +677,9 @@ export class WebView2Face {
         if (this.host.reply) this.host.reply(owner.id, 'new-window', 0, safe);
         else this.host.openExternal?.(safe);
       }
+    } else if (data.__wv2 === 'host-set' && typeof data.host === 'string' && typeof data.prop === 'string') {
+      const payload = JSON.stringify({ h: data.host, p: data.prop, v: data.value ?? null });
+      this.host.reply?.(owner.id, 'host-set', 0, payload);
     }
   }
 

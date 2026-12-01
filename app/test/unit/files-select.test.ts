@@ -76,7 +76,7 @@ describe('filters', () => {
 });
 
 describe('configOf', () => {
-  it('Open: no file name, project filter, keeps lastDir when guest folder is not mapped', () => {
+  it('Open: no file name, project filter, maps C: guest folder 1:1 and keeps lastDir when guest folder is not mapped', () => {
     const c = configOf(OPEN, '/Last');
     expect(c).toMatchObject({
       mode: 'open',
@@ -85,17 +85,18 @@ describe('configOf', () => {
       fileName: '',
       multi: false,
       overwritePrompt: false,
-      startDir: '/Last',
+      startDir: '/Users/user/Documents/Image-Line/FL Studio/Projects',
     });
+    expect(configOf({ ...OPEN, folder: 'D:\\External' }, '/Last').startDir).toBe('/Last');
   });
-  it("Save: the engine's suggested name, overwrite prompt from FOS_OVERWRITEPROMPT, start in the mapped folder", () => {
+  it("Save: the engine's suggested name, overwrite prompt from FOS_OVERWRITEPROMPT, start in the 1:1 mapped folder", () => {
     const c = configOf(SAVE, '/Last');
     expect(c).toMatchObject({
       mode: 'save',
       okLabel: 'Save',
       fileName: 'Sampler.wav',
       overwritePrompt: true,
-      startDir: '/Sampler-project',
+      startDir: '/Users/user/Downloads/Sampler-project',
     });
   });
   it('Save without a name gets Untitled + the default extension; FOS_PICKFOLDERS = folder; FOS_ALLOWMULTISELECT = multi', () => {
@@ -108,14 +109,21 @@ describe('configOf', () => {
   });
 });
 
-describe('guest paths (provisional mapping of stage 2)', () => {
-  it('OPFS path <-> guest path under Downloads', () => {
-    expect(guestPathOfOpfs('/proj/a b.flp')).toBe('C:\\Users\\user\\Downloads\\proj\\a b.flp');
-    expect(guestPathOfOpfs('/')).toBe('C:\\Users\\user\\Downloads');
-    expect(opfsPathOfGuestFolder('C:\\Users\\user\\Downloads\\Sampler-project')).toBe('/Sampler-project');
-    expect(opfsPathOfGuestFolder('C:\\Users\\user\\Downloads\\a\\b\\')).toBe('/a/b');
-    expect(opfsPathOfGuestFolder('c:\\users\\USER\\downloads')).toBe('/');
-    expect(opfsPathOfGuestFolder('C:\\Users\\user\\Documents\\Image-Line')).toBeNull();
+describe('guest paths (1:1 bijective OPFS <-> C: mapping)', () => {
+  it('maps OPFS / <-> C:\\ bijectively in both directions and rejects /ss or non-C:', () => {
+    expect(guestPathOfOpfs('/proj/a b.flp')).toBe('C:\\proj\\a b.flp');
+    expect(guestPathOfOpfs('/Users/user/Documents/Image-Line/song.flp')).toBe(
+      'C:\\Users\\user\\Documents\\Image-Line\\song.flp',
+    );
+    expect(guestPathOfOpfs('/')).toBe('C:\\');
+    expect(guestPathOfOpfs('/ss/state/hkcu.log')).toBeNull();
+    expect(opfsPathOfGuestFolder('C:\\Users\\user\\Downloads\\Sampler-project')).toBe(
+      '/Users/user/Downloads/Sampler-project',
+    );
+    expect(opfsPathOfGuestFolder('C:\\Users\\user\\Documents\\Image-Line\\')).toBe('/Users/user/Documents/Image-Line');
+    expect(opfsPathOfGuestFolder('c:\\')).toBe('/');
+    expect(opfsPathOfGuestFolder('C:\\ss\\state')).toBeNull();
+    expect(opfsPathOfGuestFolder('D:\\other')).toBeNull();
     expect(opfsPathOfGuestFolder(null)).toBeNull();
   });
 });
@@ -134,9 +142,9 @@ describe('planOpen', () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.value.items.map((i) => [i.role, i.guest])).toEqual([
-      ['R', 'C:\\Users\\user\\Downloads\\serina\\song.flp'],
-      ['E', 'C:\\Users\\user\\Downloads\\serina\\kick.wav'],
-      ['E', 'C:\\Users\\user\\Downloads\\serina\\snare.WAV'],
+      ['R', 'C:\\serina\\song.flp'],
+      ['E', 'C:\\serina\\kick.wav'],
+      ['E', 'C:\\serina\\snare.WAV'],
     ]);
     expect(r.value.note).toBe('');
   });
@@ -160,10 +168,7 @@ describe('planOpen', () => {
   });
   it('several chosen files (multi-select) keep their own folders', () => {
     const r = planOpen([sib('/a', 'x.mid'), sib('/b', 'y.mid')], () => []);
-    expect(r.ok && r.value.items.map((i) => i.guest)).toEqual([
-      'C:\\Users\\user\\Downloads\\a\\x.mid',
-      'C:\\Users\\user\\Downloads\\b\\y.mid',
-    ]);
+    expect(r.ok && r.value.items.map((i) => i.guest)).toEqual(['C:\\a\\x.mid', 'C:\\b\\y.mid']);
   });
 });
 

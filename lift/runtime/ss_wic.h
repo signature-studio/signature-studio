@@ -21,3 +21,6 @@ void ss_imp_WICConvertBitmapSource(void);
 
 /* ilvideo_x64!ILVideo_LoadBitmap(const char *utf8_path, void *user_data, callback) -> 0 on success. */
 void ss_imp_ILVideo_LoadBitmap(void);
+
+/* oleaut32!OleLoadPicture(LPSTREAM lpstream, LONG lSize, BOOL fRunmode, REFIID riid, LPVOID *lplpvObj). */
+void ss_imp_OleLoadPicture(void);

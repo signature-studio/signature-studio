@@ -1,18 +1,21 @@
-// Issue #1383: the records of the virtual registry's HKCU tree (the format is at reg_journal in lift/runtime/ss_reg.c) and the state they make. The saved log keeps the last record
-// of each key and each value (names compare without regard to ASCII case, as the registry does). A deletion stays as a record: a seed value that the deletion removed must stay
-// removed at the next start, and the seed is applied again at every start. Pure: the file is in regstore.ts.
-// Issue #1385: the same log keeps the user's files (under the user's profile, C:\Users\user): a file's content (filePut), a directory (dirMake) and a deletion of a file or a
-// directory tree (fileDel). Their key is the path. Nothing is seeded under the profile, so a deletion leaves no record: it takes the live records of the path out.
+// Issue #1383: binary wire format of the virtual registry & profile file records (lift/runtime/ss_reg.h / ss-rt-rust/src/reg.rs).
+// HKCU registry ops (1..4) are persisted in /ss/state/hkcu.log via RegJournal.
+// User profile file/dir ops (5..7, C:\Users\user\...) are persisted directly as real OPFS files/directories under /Users/user/... (regstore.ts).
 
 export const REG_OP = { key: 1, value: 2, delValue: 3, delKey: 4, filePut: 5, fileDel: 6, dirMake: 7 } as const;
 
+export const PROFILE_OPFS_ROOT: readonly string[] = ['Users', 'user'];
+export const PROFILE_STANDARD_DIRS: readonly string[] = ['Desktop', 'Documents', 'Downloads', 'Music'];
+
 export interface RegRecord {
   op: number;
-  /** the key's path below HKCU */
+  /** the key's path below HKCU (ops 1..4) or Windows guest path C:\... (ops 5..7) */
   key: string;
-  /** the value's name (empty for a key record) */
+  /** the value's name (empty for a key or file record) */
   name: string;
   type: number;
+  /** payload bytes (value data for op 2, file content for op 5; empty otherwise) */
+  data: Uint8Array;
   /** the record's bytes, as they are kept */
   bytes: Uint8Array;
   /** the offset just after the record */
@@ -20,6 +23,65 @@ export interface RegRecord {
 }
 
 const utf16 = new TextDecoder('utf-16le');
+
+export function isFileOp(op: number): boolean {
+  return op === REG_OP.filePut || op === REG_OP.fileDel || op === REG_OP.dirMake;
+}
+
+/** Encodes a string as UTF-16LE bytes (no NUL terminator). */
+export function encodeUtf16Le(s: string): Uint8Array {
+  const out = new Uint8Array(s.length * 2);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    out[2 * i] = c & 0xff;
+    out[2 * i + 1] = c >> 8;
+  }
+  return out;
+}
+
+/** Encodes one wire record: u8 op | u32 keyBytes | key | u32 nameBytes | name | u32 type | u32 dataBytes | data. */
+export function encodeRecord(op: number, key: string, name: string, type: number, data: Uint8Array): Uint8Array {
+  const k = encodeUtf16Le(key);
+  const n = encodeUtf16Le(name);
+  const body = op === REG_OP.value || op === REG_OP.filePut ? data : new Uint8Array(0);
+  const out = new Uint8Array(1 + 4 + k.length + 4 + n.length + 4 + 4 + body.length);
+  const dv = new DataView(out.buffer);
+  let at = 0;
+  out[at++] = op;
+  dv.setUint32(at, k.length, true);
+  at += 4;
+  out.set(k, at);
+  at += k.length;
+  dv.setUint32(at, n.length, true);
+  at += 4;
+  out.set(n, at);
+  at += n.length;
+  dv.setUint32(at, type, true);
+  at += 4;
+  dv.setUint32(at, body.length, true);
+  at += 4;
+  out.set(body, at);
+  return out;
+}
+
+/** Maps a Windows C:\... guest path to OPFS path segments, rejecting traversal and internal /ss or probe paths. */
+export function guestPathToOpfsParts(guestPath: string): string[] | null {
+  const m = /^[Cc]:[\\/]+(.+)$/.exec(guestPath.trim());
+  if (!m) return null;
+  const parts = m[1]!.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return null;
+  const top = parts[0]!.toLowerCase();
+  if (top === 'ss' || top.startsWith('.ss-probe-')) return null;
+  for (const part of parts) {
+    if (part === '.' || part === '..') return null;
+  }
+  return parts;
+}
+
+/** Maps OPFS path segments under C: back to a Windows guest path (C:\Users\user\...). */
+export function opfsPartsToGuestPath(parts: readonly string[]): string {
+  return parts.length === 0 ? 'C:\\' : `C:\\${parts.join('\\')}`;
+}
 
 /** the record at `at`, or null when the bytes there are not a whole record */
 export function parseRecord(b: Uint8Array, at = 0): RegRecord | null {
@@ -45,56 +107,50 @@ export function parseRecord(b: Uint8Array, at = 0): RegRecord | null {
   if (type === null) return null;
   const dl = u32();
   if (dl === null || p + dl > b.length || (dl > 0 && op !== REG_OP.value && op !== REG_OP.filePut)) return null;
+  const data = dl > 0 ? b.slice(p, p + dl) : new Uint8Array(0);
   p += dl;
-  return { op, key, name, type, bytes: b.slice(at, p), end: p };
+  return { op, key, name, type, data, bytes: b.slice(at, p), end: p };
 }
 
 const fold = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 const keyId = (key: string): string => `k\u0000${fold(key)}`;
 const valueId = (key: string, name: string): string => `v\u0000${fold(key)}\u0000${fold(name)}`;
-const fileId = (path: string): string => `f\u0000${fold(path)}`;
-const dirId = (path: string): string => `d\u0000${fold(path)}`;
 
 export class RegJournal {
   private readonly live = new Map<string, Uint8Array>();
   private size = 0;
 
-  /** the bytes of the live records */
+  /** the bytes of the live HKCU registry records */
   get liveBytes(): number {
     return this.size;
   }
 
-  /** the records of `buf`, in order; a record cut short at the end is left out (`dropped`: the bytes that were left out) */
-  load(buf: Uint8Array): { records: number; dropped: number } {
+  /** the records of `buf`, in order; a record cut short at the end is left out (`dropped`: trailing bytes left out; `skipped`: non-HKCU file op records ignored) */
+  load(buf: Uint8Array): { records: number; dropped: number; skipped: number } {
     let at = 0,
-      records = 0;
+      records = 0,
+      skipped = 0;
     while (at < buf.length) {
       const r = parseRecord(buf, at);
       if (r === null) break;
-      this.add(r);
-      records++;
+      if (isFileOp(r.op)) {
+        skipped++;
+      } else {
+        this.add(r);
+        records++;
+      }
       at = r.end;
     }
-    return { records, dropped: buf.length - at };
+    return { records, dropped: buf.length - at, skipped };
   }
 
-  /** one record (a change, in the order it happened) */
+  /** one HKCU registry record (a change, in the order it happened); file ops (5..7) live directly in OPFS */
   add(r: RegRecord): void {
+    if (isFileOp(r.op)) return;
     if (r.op === REG_OP.key) {
       this.set(keyId(r.key), r.bytes);
     } else if (r.op === REG_OP.value || r.op === REG_OP.delValue) {
       this.set(valueId(r.key, r.name), r.bytes);
-    } else if (r.op === REG_OP.filePut) {
-      this.set(fileId(r.key), r.bytes);
-    } else if (r.op === REG_OP.dirMake) {
-      this.set(dirId(r.key), r.bytes);
-    } else if (r.op === REG_OP.fileDel) {
-      // the file or the directory tree at the path leaves the live set (the deletion itself is not kept: nothing is seeded under the profile)
-      const f = fileId(r.key),
-        d = dirId(r.key);
-      for (const id of Array.from(this.live.keys())) {
-        if (id === f || id === d || id.startsWith(`${f}\\`) || id.startsWith(`${d}\\`)) this.delete(id);
-      }
     } else {
       // the key and what is under it leave the live set; the deletion of the key itself stays as a record
       const k = fold(r.key),

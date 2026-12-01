@@ -4,8 +4,11 @@
  * (ss_env.h); so does every input the Microsoft pages leave open. Where a page says only "fails" or names no value,
  * the choice made here is marked "setting" or "inference". Nothing is read from the host. */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -137,6 +140,16 @@ static uint64_t bstr_dup(const char *api, uint64_t p)
     q = bstr_new(api, p, bstr_len(api, p));
     if (q == 0) ss_stop(api, "out of memory while copying a BSTR");
     return q;
+}
+
+uint64_t ss_oleaut_bstr_alloc_utf16(const uint16_t *w, uint32_t chars)
+{
+    return bstr_new("ss_oleaut_bstr_alloc_utf16", (uint64_t)(uintptr_t)w, chars);
+}
+
+void ss_oleaut_bstr_free(uint64_t bstr)
+{
+    bstr_free("ss_oleaut_bstr_free", bstr);
 }
 
 /* oleaut32!SysAllocStringLen: BSTR f(const OLECHAR *strIn rcx, UINT ui edx). Page: allocates ui + 1 characters, copies ui
@@ -585,24 +598,131 @@ void ss_imp_VariantCopyInd(void)
     R[0] = var_deref_into(api, dst, src, 0);
 }
 
-/* oleaut32!VariantChangeType: HRESULT f(VARIANTARG *dest rcx, const VARIANTARG *src rdx, USHORT wFlags r8w, VARTYPE vt
- * r9w). The page names the coercions only by example (numeric to string, string to numeric, BOOL to VT_I2 first, the
- * Value property of an object) and gives no table or rounding rule, and the flag values are not on it; those need
- * rules this runtime does not have, so they stop. What the page does fix: the result's vt is vt on S_OK; dest == src
- * converts in place; a by-reference source is read through; an invalid vt (source or target) is DISP_E_BADVARTYPE;
- * NULL is E_INVALIDARG. Implemented: wFlags 0 and a conversion to the type the value already has (inference: the
- * value is unchanged), including through a VT_BYREF source of that type. dest is treated as [out] (not cleared),
- * as the page marks it. */
+#define SS_VARIANT_NOVALUEPROP    0x0001u
+#define SS_VARIANT_ALPHABOOL      0x0002u
+#define SS_VARIANT_NOUSEROVERRIDE 0x0004u
+
+static int var_round_to_i64(double d, int64_t lo, int64_t hi, int64_t *out)
+{
+    double r;
+
+    if (!isfinite(d)) return 0;
+    r = rint(d);
+    if (!isfinite(r) || r < (double)lo || r > (double)hi) return 0;
+    *out = (int64_t)r;
+    return 1;
+}
+
+static int var_to_double(const char *api, uint64_t src, double *out)
+{
+    uint16_t vt = (uint16_t)ss_ld(src + VAR_VT, 2);
+
+    switch (vt) {
+    case VT_EMPTY:
+    case VT_NULL:
+        *out = 0.0;
+        return 1;
+    case VT_I1:
+        *out = (double)(int8_t)(uint8_t)ss_ld(src + VAR_VAL, 1);
+        return 1;
+    case VT_UI1:
+        *out = (double)(uint8_t)ss_ld(src + VAR_VAL, 1);
+        return 1;
+    case VT_I2:
+        *out = (double)(int16_t)(uint16_t)ss_ld(src + VAR_VAL, 2);
+        return 1;
+    case VT_UI2:
+        *out = (double)(uint16_t)ss_ld(src + VAR_VAL, 2);
+        return 1;
+    case VT_I4:
+    case VT_INT:
+        *out = (double)(int32_t)(uint32_t)ss_ld(src + VAR_VAL, 4);
+        return 1;
+    case VT_UI4:
+    case VT_UINT:
+        *out = (double)(uint32_t)ss_ld(src + VAR_VAL, 4);
+        return 1;
+    case VT_R4: {
+        uint32_t bits = (uint32_t)ss_ld(src + VAR_VAL, 4);
+        float f;
+        memcpy(&f, &bits, 4);
+        *out = (double)f;
+        return 1;
+    }
+    case VT_R8: {
+        uint64_t bits = ss_ld(src + VAR_VAL, 8);
+        double d;
+        memcpy(&d, &bits, 8);
+        *out = d;
+        return 1;
+    }
+    case VT_BOOL:
+        *out = ((int16_t)(uint16_t)ss_ld(src + VAR_VAL, 2) != 0) ? -1.0 : 0.0;
+        return 1;
+    case VT_BSTR: {
+        uint64_t bs = ss_ld(src + VAR_VAL, 8);
+        uint64_t n = bs ? bstr_len(api, bs) : 0;
+        char buf[128];
+        char *end = NULL;
+        double d;
+        if (n == 0 || n >= sizeof buf) return 0;
+        for (uint64_t i = 0; i < n; i++) {
+            uint16_t c = (uint16_t)ss_ld(bs + 2u * i, 2);
+            if (c == 0 || c >= 0x80u) return 0;
+            buf[i] = (char)c;
+        }
+        buf[n] = 0;
+        {
+            char *p = buf;
+            char *q = buf + n;
+            while (p < q && isspace((unsigned char)*p)) p++;
+            while (q > p && isspace((unsigned char)q[-1])) q--;
+            *q = 0;
+            if (p == q) return 0;
+            if (strcasecmp(p, "true") == 0) {
+                *out = -1.0;
+                return 1;
+            }
+            if (strcasecmp(p, "false") == 0) {
+                *out = 0.0;
+                return 1;
+            }
+            d = strtod(p, &end);
+            if (end == p || *end != 0 || !isfinite(d)) return 0;
+            *out = d;
+            return 1;
+        }
+    }
+    default:
+        return 0;
+    }
+}
+
+static uint64_t bstr_from_ascii(const char *api, const char *s)
+{
+    size_t n = strlen(s);
+    uint16_t tmp[128];
+    if (n >= sizeof tmp / sizeof tmp[0]) n = sizeof tmp / sizeof tmp[0] - 1u;
+    for (size_t i = 0; i < n; i++) tmp[i] = (uint16_t)(unsigned char)s[i];
+    return bstr_new(api, (uint64_t)(uintptr_t)tmp, (uint64_t)n);
+}
+
+/* oleaut32!VariantChangeType: HRESULT f(VARIANTARG *dest rcx, const VARIANTARG *src rdx, USHORT wFlags r8w, VARTYPE vt r9w).
+ * Converts between matching types, dereferences VT_BYREF sources, honors VARIANT_ALPHABOOL, and performs
+ * range-checked Win32 scalar coercions across VT_EMPTY/VT_NULL, VT_BOOL, integer types, VT_R4/VT_R8, and VT_BSTR. */
 void ss_imp_VariantChangeType(void)
 {
     static const char api[] = "VariantChangeType";
+    const uint16_t allowed_flags = SS_VARIANT_NOVALUEPROP | SS_VARIANT_ALPHABOOL | SS_VARIANT_NOUSEROVERRIDE;
     uint64_t dst = R[1], src = R[2];
     uint16_t flags = (uint16_t)R[8], vt = (uint16_t)R[9], svt;
     int sk;
-    uint8_t tmp[VAR_SIZE];
+    uint8_t deref[VAR_SIZE], out[VAR_SIZE];
+    uint64_t eff_src = src;
+    int owns_deref = 0;
 
     check_thread(api);
-    if (dst == 0 || src == 0) {
+    if (dst == 0 || src == 0 || (flags & ~allowed_flags) != 0) {
         R[0] = SS_HR_E_INVALIDARG;
         return;
     }
@@ -612,19 +732,172 @@ void ss_imp_VariantChangeType(void)
         R[0] = SS_HR_DISP_E_BADVARTYPE;
         return;
     }
-    if (flags != 0) ss_stop(api, "wFlags is not 0 (the flag values are not on the page)");
-    if (vt & (VT_BYREF | VT_ARRAY)) ss_stop(api, "a by-reference or array target type is not defined by the page");
-    if (sk == K_ARRAY || (svt & VT_ARRAY)) ss_stop(api, "array sources are not defined by the page");
-    if (sk == K_BYREF) {
-        if ((svt & VT_TYPEMASK) != vt) ss_stop(api, "conversion through a by-reference source to another type needs coercion rules the page does not give");
-        if (var_deref_into(api, (uint64_t)(uintptr_t)tmp, src, 0) != SS_HR_S_OK) ss_stop(api, "dereferencing the source failed");
-        memcpy((void *)ss_addr(dst, VAR_SIZE, 1), tmp, VAR_SIZE);
-        R[0] = SS_HR_S_OK;
+    if (vt & (VT_BYREF | VT_ARRAY)) {
+        R[0] = SS_HR_DISP_E_BADVARTYPE;
         return;
     }
-    if (svt != vt) ss_stop(api, "conversion between different types needs the coercion rules the page does not give");
-    if (dst != src) R[0] = var_copy_val(api, dst, src);
-    else R[0] = SS_HR_S_OK;
+    if (sk == K_ARRAY || (svt & VT_ARRAY)) {
+        R[0] = SS_HR_DISP_E_TYPEMISMATCH;
+        return;
+    }
+    if (sk == K_BYREF) {
+        memset(deref, 0, sizeof deref);
+        if (var_deref_into(api, (uint64_t)(uintptr_t)deref, src, 0) != SS_HR_S_OK) {
+            R[0] = SS_HR_DISP_E_TYPEMISMATCH;
+            return;
+        }
+        eff_src = (uint64_t)(uintptr_t)deref;
+        svt = (uint16_t)ss_ld(eff_src + VAR_VT, 2);
+        owns_deref = 1;
+    }
+    if (svt == vt) {
+        if (owns_deref) {
+            if (dst == src) (void)var_clear(api, dst);
+            memcpy((void *)ss_addr(dst, VAR_SIZE, 1), deref, VAR_SIZE);
+            R[0] = SS_HR_S_OK;
+        } else if (dst != src) {
+            R[0] = var_copy_val(api, dst, src);
+        } else {
+            R[0] = SS_HR_S_OK;
+        }
+        return;
+    }
+    memset(out, 0, sizeof out);
+    ss_st((uint64_t)(uintptr_t)out + VAR_VT, 2, vt);
+    if (vt == VT_EMPTY || vt == VT_NULL) {
+        /* out already zeroed with target vt */
+    } else if (vt == VT_BSTR) {
+        char buf[96];
+        double d = 0.0;
+        if (svt == VT_EMPTY || svt == VT_NULL) {
+            buf[0] = 0;
+        } else if (svt == VT_BOOL) {
+            int truthy = (int16_t)(uint16_t)ss_ld(eff_src + VAR_VAL, 2) != 0;
+            if (flags & SS_VARIANT_ALPHABOOL) snprintf(buf, sizeof buf, "%s", truthy ? "True" : "False");
+            else snprintf(buf, sizeof buf, "%s", truthy ? "-1" : "0");
+        } else if (svt == VT_I1 || svt == VT_I2 || svt == VT_I4 || svt == VT_INT) {
+            int64_t iv = 0;
+            (void)var_to_double(api, eff_src, &d);
+            (void)var_round_to_i64(d, INT64_C(-2147483648), INT64_C(2147483647), &iv);
+            snprintf(buf, sizeof buf, "%lld", (long long)iv);
+        } else if (svt == VT_UI1 || svt == VT_UI2 || svt == VT_UI4 || svt == VT_UINT) {
+            int64_t uv = 0;
+            (void)var_to_double(api, eff_src, &d);
+            (void)var_round_to_i64(d, 0, INT64_C(4294967295), &uv);
+            snprintf(buf, sizeof buf, "%llu", (unsigned long long)uv);
+        } else if (var_to_double(api, eff_src, &d)) {
+            if (!isfinite(d)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            snprintf(buf, sizeof buf, "%.15g", d);
+        } else {
+            if (owns_deref) (void)var_clear(api, eff_src);
+            R[0] = SS_HR_DISP_E_TYPEMISMATCH;
+            return;
+        }
+        ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 8, bstr_from_ascii(api, buf));
+    } else {
+        double d = 0.0;
+        int64_t iv = 0;
+        if (!var_to_double(api, eff_src, &d)) {
+            if (owns_deref) (void)var_clear(api, eff_src);
+            R[0] = SS_HR_DISP_E_TYPEMISMATCH;
+            return;
+        }
+        switch (vt) {
+        case VT_BOOL:
+            if (!isfinite(d)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 2, d != 0.0 ? 0xFFFFu : 0u);
+            break;
+        case VT_I1:
+            if (!var_round_to_i64(d, -128, 127, &iv)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 1, (uint8_t)(int8_t)iv);
+            break;
+        case VT_UI1:
+            if (!var_round_to_i64(d, 0, 255, &iv)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 1, (uint8_t)iv);
+            break;
+        case VT_I2:
+            if (!var_round_to_i64(d, -32768, 32767, &iv)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 2, (uint16_t)(int16_t)iv);
+            break;
+        case VT_UI2:
+            if (!var_round_to_i64(d, 0, 65535, &iv)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 2, (uint16_t)iv);
+            break;
+        case VT_I4:
+        case VT_INT:
+            if (!var_round_to_i64(d, INT64_C(-2147483648), INT64_C(2147483647), &iv)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 4, (uint32_t)(int32_t)iv);
+            break;
+        case VT_UI4:
+        case VT_UINT:
+            if (!var_round_to_i64(d, 0, INT64_C(4294967295), &iv)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 4, (uint32_t)iv);
+            break;
+        case VT_R4: {
+            float f = (float)d;
+            uint32_t bits = 0;
+            if (!isfinite(d) || !isfinite(f)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            memcpy(&bits, &f, 4);
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 4, bits);
+            break;
+        }
+        case VT_R8: {
+            uint64_t bits = 0;
+            if (!isfinite(d)) {
+                if (owns_deref) (void)var_clear(api, eff_src);
+                R[0] = SS_HR_DISP_E_OVERFLOW;
+                return;
+            }
+            memcpy(&bits, &d, 8);
+            ss_st((uint64_t)(uintptr_t)out + VAR_VAL, 8, bits);
+            break;
+        }
+        default:
+            if (owns_deref) (void)var_clear(api, eff_src);
+            R[0] = SS_HR_DISP_E_TYPEMISMATCH;
+            return;
+        }
+    }
+    if (owns_deref) (void)var_clear(api, eff_src);
+    if (dst == src) (void)var_clear(api, dst);
+    memcpy((void *)ss_addr(dst, VAR_SIZE, 1), out, VAR_SIZE);
+    R[0] = SS_HR_S_OK;
 }
 
 /* ---- SAFEARRAY functions ---- */

@@ -85,7 +85,13 @@ export type ToWorker =
   /** Issue #1362: a message the page posted to the engine's WebView2 (window.chrome.webview.postMessage in the face's document) */
   | { cmd: 'webview2-message'; json: string }
   /** Bidirectional untruncated WebView2 reply from page to guest runtime */
-  | { cmd: 'webview2-reply'; id: number; kind: 'message' | 'exec-result' | 'new-window'; seq: number; payload: string }
+  | {
+      cmd: 'webview2-reply';
+      id: number;
+      kind: 'message' | 'exec-result' | 'new-window' | 'host-set';
+      seq: number;
+      payload: string;
+    }
   /** Snapshot ss-interp fallback counters (calls, instructions, top-16 hot VAs) */
   | { cmd: 'interp-stats' }
   /** #1389: the page's answer to a clipboard-read request (the operating system's text, or null when the page could not read it) */

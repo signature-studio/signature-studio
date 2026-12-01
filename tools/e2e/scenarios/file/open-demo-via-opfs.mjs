@@ -20,7 +20,18 @@ export default defineScenario({
     try {
       const first = await openDataFile(ctx, dataPath(ctx.repo, FIRST));
       const r = await openDataFile(ctx, dataPath(ctx.repo, DEMO));
-      const inStore = await guest.ev(`(async () => { try { const root = await navigator.storage.getDirectory(); const f = await (await root.getFileHandle(${JSON.stringify(path.basename(DEMO))})).getFile(); return f.size; } catch (e) { return -1; } })()`);
+      const inStore = await guest.ev(`(async () => {
+        const target = ${JSON.stringify(path.basename(DEMO))};
+        const find = async (dir, depth) => {
+          for await (const [name, h] of dir.entries()) {
+            if (depth === 0 && name.toLowerCase() === 'ss') continue;
+            if (h.kind === 'file' && name === target) return (await h.getFile()).size;
+            if (h.kind === 'directory') { const hit = await find(h, depth + 1); if (hit >= 0) return hit; }
+          }
+          return -1;
+        };
+        try { return await find(await navigator.storage.getDirectory(), 0); } catch { return -1; }
+      })()`);
       const st = (await guest.state())?.state ?? null;
       return {
         ok: first.opened === true && r.box === 'explorer' && r.opened === true && choosers === 0 && inStore > 0 && st === 'engine-idle',

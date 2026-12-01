@@ -68,7 +68,9 @@ export class EngineFiles {
       if (request.manage) {
         // Issue #1521: File > Manage files: the plain file window (nothing is chosen); closing it ends the engine's wait
         const ex = new Explorer(root, fs, { close: () => cancel('closed by the person') });
-        await ex.navigate(this.lastDir);
+        let start = this.lastDir;
+        if (start === '/' && (await fs.stat('/Users/user/Documents'))) start = '/Users/user/Documents';
+        await ex.navigate(start);
         if (!disposed) this.explorer = ex;
         return;
       }

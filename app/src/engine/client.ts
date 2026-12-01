@@ -232,7 +232,12 @@ export class EngineClient {
     this.worker?.postMessage({ cmd: 'webview2-message', json } satisfies ToWorker);
   }
   /** Untruncated bidirectional WebView2 reply from page to guest runtime */
-  webview2Reply(id: number, kind: 'message' | 'exec-result' | 'new-window', seq: number, payload: string): void {
+  webview2Reply(
+    id: number,
+    kind: 'message' | 'exec-result' | 'new-window' | 'host-set',
+    seq: number,
+    payload: string,
+  ): void {
     this.worker?.postMessage({ cmd: 'webview2-reply', id, kind, seq, payload } satisfies ToWorker);
   }
   /** #1389: the operating system's clipboard text the page read for the engine's Paste (null: none, or the page could not read it) */

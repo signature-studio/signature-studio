@@ -223,6 +223,9 @@ void ss_imp_ScrollDC(void);   /* decision 0319 */
 int ss_gdi_bitmap_view(uint64_t hbm, ss_rsurf *out);
 int ss_gdi_dc_blend32(const char *api, uint64_t hdc, int32_t x, int32_t y, int32_t w, int32_t h, const uint32_t *argb, uint32_t alpha_const, uint32_t *saved, uint8_t *valid);
 int ss_gdi_dc_put32(const char *api, uint64_t hdc, int32_t x, int32_t y, int32_t w, int32_t h, const uint32_t *px, const uint8_t *valid);
+int ss_gdi_blit_bgra(uint64_t hdc, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                     const uint8_t *bgra, uint32_t img_w, uint32_t img_h,
+                     int32_t sx, int32_t sy, int32_t sw, int32_t sh);
 void ss_imp_GetDIBits(void);
 void ss_imp_RealizePalette(void);
 

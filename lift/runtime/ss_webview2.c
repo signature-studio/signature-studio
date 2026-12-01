@@ -49,6 +49,10 @@
 #include "ss_webview2.h"
 
 uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
+uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                            const uint64_t *extra, unsigned n_extra) __attribute__((weak));
+uint64_t ss_oleaut_bstr_alloc_utf16(const uint16_t *w, uint32_t chars) __attribute__((weak));
+void ss_oleaut_bstr_free(uint64_t bstr) __attribute__((weak));
 /* Issue #1362 (ss_win.c): the screen position of the client area of a window of the table; 0 when `h` is not a live window */
 int ss_win_client_origin(uint64_t h, int32_t *ox, int32_t *oy) __attribute__((weak));
 /* Issue #1376 (ss_win.c): the windows painted over window h within [l, r) x [t, b) (screen coordinates), 4 words each into out; weak: a link without ss_win.c has none */
@@ -75,6 +79,8 @@ extern int ss_js_wv2_poll(uint32_t *meta_out, char *buf, uint32_t cap);
 #define WV_REPLY_MESSAGE  1u
 #define WV_REPLY_EXEC     2u
 #define WV_REPLY_NEWWIN   3u
+#define WV_REPLY_HOST_SET 4u
+#define WV_HOST_OBJ_MAX   16u
 #define WV_EXEC_MAX       64u
 #define WV_INIT_MAX       64u
 #define WV_INIT_ENV       1u
@@ -114,6 +120,7 @@ enum {
     K_HDR_VALUE, K_HDR_CONTAINS,                     /* header lookups by name: the name is R[2], the result is written through R[8] */
     K_ADD, K_ADD_EV, K_ADD_SCRIPT, K_REMOVE,         /* event registrations (a token is written; K_ADD_EV keeps the handler: arg is its EV_) and their removal */
     K_NAVIGATE, K_NAV_HTML, K_EXEC, K_POST, K_PUT_TEXT,
+    K_ADD_HOST_OBJ, K_REM_HOST_OBJ,
 };
 
 struct slot {
@@ -213,8 +220,8 @@ static const struct slot tab_view[] = {
     { "add_DocumentTitleChanged", K_ADD, 0, 0 },
     { "remove_DocumentTitleChanged", K_REMOVE, 0, 0 },
     { "get_DocumentTitle", K_GET_WSTR, 0, "" },
-    { "AddHostObjectToScript", K_NOP, 0, 0 },
-    { "RemoveHostObjectFromScript", K_NOP, 0, 0 },
+    { "AddHostObjectToScript", K_ADD_HOST_OBJ, 0, 0 },
+    { "RemoveHostObjectFromScript", K_REM_HOST_OBJ, 0, 0 },
     { "OpenDevToolsWindow", K_NOP, 0, 0 },
     { "add_ContainsFullScreenElementChanged", K_ADD, 0, 0 },
     { "remove_ContainsFullScreenElementChanged", K_REMOVE, 0, 0 },
@@ -364,6 +371,10 @@ typedef struct wv2_obj {
     uint64_t msg_json;         /* WebMessageReceived args: UTF-16 JSON payload */
     uint64_t msg_str;          /* WebMessageReceived args: UTF-16 unquoted string payload */
     int handled;               /* NewWindowRequested args: Handled flag */
+    struct {
+        char name[64];
+        uint64_t disp;
+    } host_objs[WV_HOST_OBJ_MAX]; /* view: AddHostObjectToScript IDispatch* entries */
 } wv2_obj;
 
 typedef struct {
@@ -619,6 +630,394 @@ static void release_handler(uint64_t handler)
     vt = ss_ld(handler, 8);
     fn = ss_ld(vt + 2u * 8u, 8);
     ss_call_guest(fn, handler, 0, 0, 0);
+}
+
+static void wv_host_obj_clear_all(wv2_obj *v)
+{
+    unsigned i;
+
+    if (v == NULL) return;
+    for (i = 0; i < WV_HOST_OBJ_MAX; i++) {
+        if (v->host_objs[i].disp != 0) {
+            uint64_t d = v->host_objs[i].disp;
+            v->host_objs[i].disp = 0;
+            v->host_objs[i].name[0] = 0;
+            release_handler(d);
+        }
+    }
+}
+
+static void wv_host_obj_set(wv2_obj *v, const char *name, uint64_t disp)
+{
+    unsigned i, free_slot = WV_HOST_OBJ_MAX;
+
+    if (v == NULL || name == NULL || name[0] == 0) return;
+    for (i = 0; i < WV_HOST_OBJ_MAX; i++) {
+        if (v->host_objs[i].disp != 0 && strcmp(v->host_objs[i].name, name) == 0) {
+            uint64_t old = v->host_objs[i].disp;
+            if (disp != 0) {
+                hold_handler(disp);
+                v->host_objs[i].disp = disp;
+            } else {
+                v->host_objs[i].disp = 0;
+                v->host_objs[i].name[0] = 0;
+            }
+            release_handler(old);
+            return;
+        }
+        if (v->host_objs[i].disp == 0 && free_slot == WV_HOST_OBJ_MAX) free_slot = i;
+    }
+    if (disp == 0 || free_slot == WV_HOST_OBJ_MAX) return;
+    hold_handler(disp);
+    snprintf(v->host_objs[free_slot].name, sizeof v->host_objs[free_slot].name, "%s", name);
+    v->host_objs[free_slot].disp = disp;
+}
+
+/* Strictly scoped to sender controller `cid` (never cross-controller fallback). */
+static uint64_t wv_host_obj_find(uint32_t cid, const char *name)
+{
+    wv2_obj *c = ctrl_find(cid);
+    unsigned i;
+
+    if (c == NULL || c->view == NULL || name == NULL || name[0] == 0) return 0;
+    for (i = 0; i < WV_HOST_OBJ_MAX; i++) {
+        if (c->view->host_objs[i].disp != 0 && strcmp(c->view->host_objs[i].name, name) == 0) return c->view->host_objs[i].disp;
+    }
+    return 0;
+}
+
+static int wv_hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static size_t wv_utf8_to_utf16_buf(const char *s, size_t n, uint16_t *w, size_t cap)
+{
+    size_t i = 0, o = 0;
+
+    while (i < n && o + 1u < cap) {
+        uint8_t b = (uint8_t)s[i];
+        uint32_t cp;
+        if (b < 0x80u) {
+            cp = b;
+            i += 1u;
+        } else if ((b & 0xE0u) == 0xC0u && i + 1u < n) {
+            cp = ((uint32_t)(b & 0x1Fu) << 6) | ((uint32_t)s[i + 1u] & 0x3Fu);
+            i += 2u;
+        } else if ((b & 0xF0u) == 0xE0u && i + 2u < n) {
+            cp = ((uint32_t)(b & 0x0Fu) << 12) | (((uint32_t)s[i + 1u] & 0x3Fu) << 6) | ((uint32_t)s[i + 2u] & 0x3Fu);
+            i += 3u;
+        } else if ((b & 0xF8u) == 0xF0u && i + 3u < n) {
+            cp = ((uint32_t)(b & 0x07u) << 18) | (((uint32_t)s[i + 1u] & 0x3Fu) << 12) | (((uint32_t)s[i + 2u] & 0x3Fu) << 6) | ((uint32_t)s[i + 3u] & 0x3Fu);
+            i += 4u;
+        } else {
+            cp = 0xFFFDu;
+            i += 1u;
+        }
+        if (cp <= 0xFFFFu) {
+            w[o++] = (uint16_t)cp;
+        } else if (o + 2u < cap) {
+            cp -= 0x10000u;
+            w[o++] = (uint16_t)(0xD800u | (cp >> 10));
+            w[o++] = (uint16_t)(0xDC00u | (cp & 0x3FFu));
+        }
+    }
+    if (cap > 0) w[o] = 0;
+    return o;
+}
+
+static const char *wv_json_skip_ws(const char *p, const char *end)
+{
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+/* Parse a JSON string starting at *pp (which must point to '"'), decoding escapes into freshly allocated UTF-8. */
+static char *wv_json_parse_str(const char **pp, const char *end, size_t *out_len)
+{
+    const char *p = *pp;
+    char *buf;
+    size_t o = 0, cap;
+
+    *out_len = 0;
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    cap = (size_t)(end - p) + 4u;
+    buf = malloc(cap);
+    if (!buf) return NULL;
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') {
+            buf[o] = 0;
+            *out_len = o;
+            *pp = p;
+            return buf;
+        }
+        if (c == '\\' && p < end) {
+            char e = *p++;
+            if (e == '"' || e == '\\' || e == '/') buf[o++] = e;
+            else if (e == 'b') buf[o++] = '\b';
+            else if (e == 'f') buf[o++] = '\f';
+            else if (e == 'n') buf[o++] = '\n';
+            else if (e == 'r') buf[o++] = '\r';
+            else if (e == 't') buf[o++] = '\t';
+            else if (e == 'u' && p + 4 <= end) {
+                int h0 = wv_hex_digit(p[0]), h1 = wv_hex_digit(p[1]), h2 = wv_hex_digit(p[2]), h3 = wv_hex_digit(p[3]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    p += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        int l0 = wv_hex_digit(p[2]), l1 = wv_hex_digit(p[3]), l2 = wv_hex_digit(p[4]), l3 = wv_hex_digit(p[5]);
+                        if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
+                            uint32_t lo = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                p += 6;
+                            }
+                        }
+                    }
+                    if (cp < 0x80u) {
+                        buf[o++] = (char)cp;
+                    } else if (cp < 0x800u) {
+                        buf[o++] = (char)(0xC0u | (cp >> 6));
+                        buf[o++] = (char)(0x80u | (cp & 0x3Fu));
+                    } else if (cp < 0x10000u) {
+                        buf[o++] = (char)(0xE0u | (cp >> 12));
+                        buf[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        buf[o++] = (char)(0x80u | (cp & 0x3Fu));
+                    } else {
+                        buf[o++] = (char)(0xF0u | (cp >> 18));
+                        buf[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+                        buf[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        buf[o++] = (char)(0x80u | (cp & 0x3Fu));
+                    }
+                }
+            } else {
+                buf[o++] = e;
+            }
+        } else {
+            buf[o++] = c;
+        }
+    }
+    free(buf);
+    return NULL;
+}
+
+static const char *wv_json_skip_val(const char *p, const char *end)
+{
+    p = wv_json_skip_ws(p, end);
+    if (p >= end) return p;
+    if (*p == '"') {
+        size_t sl = 0;
+        char *tmp = wv_json_parse_str(&p, end, &sl);
+        free(tmp);
+        return p;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (p < end) {
+            if (*p == '"') {
+                size_t sl = 0;
+                char *tmp = wv_json_parse_str(&p, end, &sl);
+                if (!tmp) return end;
+                free(tmp);
+                continue;
+            }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') {
+                depth--;
+                p++;
+                if (depth <= 0) return p;
+                continue;
+            }
+            p++;
+        }
+        return end;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    return p;
+}
+
+typedef struct {
+    uint8_t iid_null[16];
+    uint64_t names_arr[1];
+    int32_t dispid;
+    int32_t named_put;
+    uint8_t var[24];
+    uint8_t dp[24];
+} wv_disp_call_buf;
+
+/* Dispatches chrome.webview.hostObjects.<host>.<prop> = <val> to guest IDispatch::GetIDsOfNames + Invoke(DISPATCH_PROPERTYPUT). */
+static void wv_dispatch_host_set(uint32_t cid, const char *json, size_t n)
+{
+    const char *p = json, *end = json + n;
+    char *host = NULL, *prop = NULL;
+    size_t host_len = 0, prop_len = 0;
+    const char *val_start = NULL, *val_end = NULL;
+    uint64_t disp, vt, fn_ids, fn_inv, bstr = 0;
+    uint16_t *wprop = NULL;
+    wv_disp_call_buf *cb = NULL;
+    uint64_t extra[5];
+    int32_t hr;
+
+    if (!ss_call_guest_args || !json || n == 0) return;
+    p = wv_json_skip_ws(p, end);
+    if (p >= end || *p != '{') return;
+    p++;
+    while (p < end) {
+        char *k;
+        size_t kl = 0;
+        p = wv_json_skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        k = wv_json_parse_str(&p, end, &kl);
+        if (!k) break;
+        p = wv_json_skip_ws(p, end);
+        if (p >= end || *p != ':') { free(k); break; }
+        p = wv_json_skip_ws(p + 1, end);
+        if (strcmp(k, "h") == 0) {
+            free(host);
+            host = wv_json_parse_str(&p, end, &host_len);
+        } else if (strcmp(k, "p") == 0) {
+            free(prop);
+            prop = wv_json_parse_str(&p, end, &prop_len);
+        } else if (strcmp(k, "v") == 0) {
+            val_start = p;
+            p = wv_json_skip_val(p, end);
+            val_end = p;
+        } else {
+            p = wv_json_skip_val(p, end);
+        }
+        free(k);
+    }
+    if (!host || !prop || prop_len == 0) {
+        free(host);
+        free(prop);
+        return;
+    }
+    disp = wv_host_obj_find(cid, host);
+    if (disp == 0) {
+        wlog("host-set", "ICoreWebView2", "id=%u host=\"%s\" prop=\"%s\" -> host object not registered", (unsigned)cid, host, prop);
+        free(host);
+        free(prop);
+        return;
+    }
+    vt = ss_ld(disp, 8);
+    fn_ids = vt ? ss_ld(vt + 5u * 8u, 8) : 0;
+    fn_inv = vt ? ss_ld(vt + 6u * 8u, 8) : 0;
+    if (!fn_ids || !fn_inv) {
+        free(host);
+        free(prop);
+        return;
+    }
+    wprop = calloc(prop_len + 2u, sizeof(uint16_t));
+    cb = calloc(1, sizeof *cb);
+    if (!wprop || !cb) {
+        free(wprop);
+        free(cb);
+        free(host);
+        free(prop);
+        return;
+    }
+    (void)wv_utf8_to_utf16_buf(prop, prop_len, wprop, prop_len + 2u);
+    cb->names_arr[0] = (uint64_t)(uintptr_t)wprop;
+    cb->dispid = -1;
+    extra[0] = 0x0400u; /* LOCALE_USER_DEFAULT */
+    extra[1] = (uint64_t)(uintptr_t)&cb->dispid;
+    hr = (int32_t)(uint32_t)ss_call_guest_args(
+        fn_ids,
+        disp,
+        (uint64_t)(uintptr_t)cb->iid_null,
+        (uint64_t)(uintptr_t)cb->names_arr,
+        1u,
+        extra,
+        2u
+    );
+    if (hr < 0 || cb->dispid == -1) {
+        wlog("host-set", "ICoreWebView2", "id=%u host=\"%s\" prop=\"%s\" -> GetIDsOfNames hr=%#x", (unsigned)cid, host, prop, (unsigned)hr);
+        free(wprop);
+        free(cb);
+        free(host);
+        free(prop);
+        return;
+    }
+    /* Build VARIANT from JSON value slice [val_start, val_end). */
+    if (val_start != NULL && val_end > val_start) {
+        if (*val_start == '"') {
+            const char *vp = val_start;
+            size_t slen = 0;
+            char *sval = wv_json_parse_str(&vp, val_end, &slen);
+            if (sval && ss_oleaut_bstr_alloc_utf16) {
+                uint16_t *wval = calloc(slen + 2u, sizeof(uint16_t));
+                if (wval) {
+                    size_t wn = wv_utf8_to_utf16_buf(sval, slen, wval, slen + 2u);
+                    bstr = ss_oleaut_bstr_alloc_utf16(wval, (uint32_t)wn);
+                    free(wval);
+                }
+            }
+            free(sval);
+            ss_st((uint64_t)(uintptr_t)cb->var + 0u, 2, 8u); /* VT_BSTR */
+            ss_st((uint64_t)(uintptr_t)cb->var + 8u, 8, bstr);
+        } else if ((size_t)(val_end - val_start) == 4u && memcmp(val_start, "true", 4) == 0) {
+            ss_st((uint64_t)(uintptr_t)cb->var + 0u, 2, 11u); /* VT_BOOL */
+            ss_st((uint64_t)(uintptr_t)cb->var + 8u, 2, 0xFFFFu);
+        } else if ((size_t)(val_end - val_start) == 5u && memcmp(val_start, "false", 5) == 0) {
+            ss_st((uint64_t)(uintptr_t)cb->var + 0u, 2, 11u); /* VT_BOOL */
+            ss_st((uint64_t)(uintptr_t)cb->var + 8u, 2, 0u);
+        } else if ((size_t)(val_end - val_start) == 4u && memcmp(val_start, "null", 4) == 0) {
+            ss_st((uint64_t)(uintptr_t)cb->var + 0u, 2, 0u); /* VT_EMPTY */
+        } else if (*val_start == '-' || (*val_start >= '0' && *val_start <= '9')) {
+            char num[64];
+            size_t nl = (size_t)(val_end - val_start);
+            int is_float = 0;
+            if (nl >= sizeof num) nl = sizeof num - 1u;
+            memcpy(num, val_start, nl);
+            num[nl] = 0;
+            for (size_t k = 0; k < nl; k++) {
+                if (num[k] == '.' || num[k] == 'e' || num[k] == 'E') is_float = 1;
+            }
+            if (is_float) {
+                double dv = strtod(num, NULL);
+                uint64_t bits = 0;
+                memcpy(&bits, &dv, 8);
+                ss_st((uint64_t)(uintptr_t)cb->var + 0u, 2, 5u); /* VT_R8 */
+                ss_st((uint64_t)(uintptr_t)cb->var + 8u, 8, bits);
+            } else {
+                long long iv = strtoll(num, NULL, 10);
+                ss_st((uint64_t)(uintptr_t)cb->var + 0u, 2, 3u); /* VT_I4 */
+                ss_st((uint64_t)(uintptr_t)cb->var + 8u, 4, (uint32_t)(int32_t)iv);
+            }
+        }
+    }
+    cb->named_put = -3; /* DISPID_PROPERTYPUT */
+    ss_st((uint64_t)(uintptr_t)cb->dp + 0u, 8, (uint64_t)(uintptr_t)cb->var);
+    ss_st((uint64_t)(uintptr_t)cb->dp + 8u, 8, (uint64_t)(uintptr_t)&cb->named_put);
+    ss_st((uint64_t)(uintptr_t)cb->dp + 16u, 4, 1u); /* cArgs */
+    ss_st((uint64_t)(uintptr_t)cb->dp + 20u, 4, 1u); /* cNamedArgs */
+    extra[0] = 4u; /* DISPATCH_PROPERTYPUT */
+    extra[1] = (uint64_t)(uintptr_t)cb->dp;
+    extra[2] = 0u; /* pVarResult */
+    extra[3] = 0u; /* pExcepInfo */
+    extra[4] = 0u; /* puArgErr */
+    hr = (int32_t)(uint32_t)ss_call_guest_args(
+        fn_inv,
+        disp,
+        (uint64_t)(uint32_t)cb->dispid,
+        (uint64_t)(uintptr_t)cb->iid_null,
+        0x0400u,
+        extra,
+        5u
+    );
+    wlog("host-set", "ICoreWebView2", "id=%u host=\"%s\" prop=\"%s\" dispid=%d -> hr=%#x",
+         (unsigned)cid, host, prop, (int)cb->dispid, (unsigned)hr);
+    if (bstr != 0 && ss_oleaut_bstr_free) ss_oleaut_bstr_free(bstr);
+    free(wprop);
+    free(cb);
+    free(host);
+    free(prop);
 }
 
 /* a navigation of the view to `uri` (a UTF-16 copy) has ended at once: its four events, in WebView2's order, each to the handler the page registered (a handler
@@ -938,6 +1337,8 @@ void ss_wv2_pump(void)
                 fprintf(stderr, "ss-open-url: %s\n", reply_buf);
                 fflush(stderr);
             }
+        } else if (kind == WV_REPLY_HOST_SET) {
+            wv_dispatch_host_set(cid, reply_buf, (size_t)n);
         }
     }
 }
@@ -1083,6 +1484,7 @@ static void call_slot(unsigned iface, unsigned k)
                 o->view->closed = 1;
                 o->view->nav_pending = 0;
                 o->view->loaded = 0;
+                wv_host_obj_clear_all(o->view);
             }
             ctrl_unregister(o);
             wv_exec_drop_ctrl(o->id);
@@ -1201,6 +1603,39 @@ static void call_slot(unsigned iface, unsigned k)
         text_of(a2, t, sizeof t, &n);
         wlog(s->name, in, "value=\"%s\" units=%zu", t, n);
         break;
+    case K_ADD_HOST_OBJ: {
+        size_t u8_len = 0;
+        char *nm = wv_utf16_to_utf8(a2, &u8_len);
+        uint64_t disp = 0;
+        if (a8 != 0) {
+            uint64_t vp = a8;
+            uint16_t vt = (uint16_t)ss_ld(vp, 2);
+            if (vt == (0x4000u | 12u)) { /* VT_BYREF | VT_VARIANT */
+                vp = ss_ld(vp + 8u, 8);
+                vt = vp ? (uint16_t)ss_ld(vp, 2) : 0u;
+            }
+            if ((vt & 0x0FFFu) == 9u || (vt & 0x0FFFu) == 13u) { /* VT_DISPATCH / VT_UNKNOWN */
+                if (vt & 0x4000u) {
+                    uint64_t ptr = ss_ld(vp + 8u, 8);
+                    disp = ptr ? ss_ld(ptr, 8) : 0;
+                } else {
+                    disp = ss_ld(vp + 8u, 8);
+                }
+            }
+        }
+        wlog(s->name, in, "id=%u name=\"%s\" disp=%#llx", (unsigned)o->id, nm ? nm : "", (unsigned long long)disp);
+        if (nm && nm[0] != 0 && disp != 0) wv_host_obj_set(o, nm, disp);
+        free(nm);
+        break;
+    }
+    case K_REM_HOST_OBJ: {
+        size_t u8_len = 0;
+        char *nm = wv_utf16_to_utf8(a2, &u8_len);
+        wlog(s->name, in, "id=%u name=\"%s\"", (unsigned)o->id, nm ? nm : "");
+        if (nm && nm[0] != 0) wv_host_obj_set(o, nm, 0);
+        free(nm);
+        break;
+    }
     default:
         ss_stop("WebView2", "a slot of the model has no kind");
     }
@@ -1484,6 +1919,7 @@ static void wv_close_destroyed(wv2_obj *c)
         c->view->closed = 1;
         c->view->nav_pending = 0;
         c->view->loaded = 0;
+        wv_host_obj_clear_all(c->view);
     }
     ctrl_unregister(c);
 }

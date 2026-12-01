@@ -8,7 +8,6 @@ import {
   MAX_FILES,
   MAX_FILE_BYTES,
   MAX_TOTAL_BYTES,
-  OPEN_FOLDER,
   type FileDlgRequest,
 } from '../engine/filedlg.ts';
 import { baseName, extOf, normalizePath, splitPath } from './paths.ts';
@@ -67,29 +66,30 @@ export function saveExtension(defaultExt: string, f: SelectFilter | undefined): 
   return f?.exts[0] ?? '';
 }
 
-// ---- the guest path of an OPFS path (PROVISIONAL, stage 2: see S-opfs1-guest-map; stage 3 decides the real assignment) ----
-// Until the OPFS is the guest's file system, a chosen file is COPIED onto the engine's virtual volume at OPEN_FOLDER\<the OPFS path with backslashes>, and a Save target is written there by the engine and
-// copied back to the OPFS path when the engine has finished (the existing 'saved-file' bridge of decision 0193).
+// ---- 1:1 bijective mapping between OPFS `/` and guest drive `C:\` (excluding reserved internal `/ss`) ----
 export function guestPathOfOpfs(opfsPath: string): string | null {
   const p = normalizePath(opfsPath);
-  return p === '/' ? OPEN_FOLDER : guestPathFor(OPEN_FOLDER, splitPath(p).join('/'));
+  if (p === '/') return 'C:\\';
+  const parts = splitPath(p);
+  if (parts.length === 0) return 'C:\\';
+  if (parts[0]!.toLowerCase() === 'ss') return null;
+  return guestPathFor('C:', parts.join('/'));
 }
 
-/** the OPFS folder that a guest folder named by the engine stands for, or null when it is not one of the mapped ones */
+/** Maps a guest C:\... folder path 1:1 to its OPFS path (null for non-C:, traversal, or reserved C:\ss). */
 export function opfsPathOfGuestFolder(guestFolder: string | null): string | null {
   if (!guestFolder) return null;
-  const g = guestFolder.replace(/\\+$/, '');
-  const root = OPEN_FOLDER.replace(/\\+$/, '');
-  if (g.toLowerCase() === root.toLowerCase()) return '/';
-  if (!g.toLowerCase().startsWith(root.toLowerCase() + '\\')) return null;
-  return (
-    '/' +
-    g
-      .slice(root.length + 1)
-      .split('\\')
-      .filter(Boolean)
-      .join('/')
-  );
+  const g = guestFolder.trim().replace(/[\\/]+$/, '');
+  if (/^[Cc]:$/.test(g)) return '/';
+  const m = /^[Cc]:[\\/]+(.+)$/.exec(g);
+  if (!m) return null;
+  const parts = m[1]!.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return '/';
+  if (parts[0]!.toLowerCase() === 'ss') return null;
+  for (const part of parts) {
+    if (part === '.' || part === '..') return null;
+  }
+  return '/' + parts.join('/');
 }
 
 export function configOf(req: FileDlgRequest, startDir: string): SelectConfig {

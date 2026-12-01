@@ -738,9 +738,11 @@ function pollSavedFiles(): void {
     const f = fruity.pollSaved();
     if (!f) return;
     const name = f.guestPath.slice(f.guestPath.lastIndexOf('\\') + 1);
-    post({ t: 'saved-file', guestPath: f.guestPath, name, size: f.size, data: f.data.buffer as ArrayBuffer }, [
-      f.data.buffer as ArrayBuffer,
-    ]);
+    const data = f.data.buffer as ArrayBuffer;
+    const wait = regState ? regState.flush() : Promise.resolve();
+    void wait.then(() => {
+      post({ t: 'saved-file', guestPath: f.guestPath, name, size: f.size, data }, [data]);
+    });
   }
 }
 
@@ -768,10 +770,16 @@ async function start(): Promise<void> {
   await startFruity(fruity);
 }
 
-/** Issue #1383: close the saved registry cleanly when the run ends; never auto-wipe user state on crash */
-function closeRegState(): void {
-  regState?.close();
+/** Issue #1383: drain queued OPFS profile writes and close the saved registry cleanly when the run ends; never auto-wipe user state on crash */
+async function closeRegState(): Promise<void> {
+  const s = regState;
   regState = null;
+  if (!s) return;
+  try {
+    await s.flush();
+  } finally {
+    s.close();
+  }
 }
 
 /** Issue #1385: the page is left (pagehide: a reload or a close). The FL main window is sent SC_CLOSE on the road the task bar's button takes (the IdleDriver, at the engine's idle), so FL
@@ -800,7 +808,7 @@ async function startFruity(f: SigEngine): Promise<void> {
   runEnded = true;
   clearMoveTimer();
   pendingMove = null;
-  closeRegState();
+  await closeRegState();
   stopAudioReport();
   flushLogs();
   try {
