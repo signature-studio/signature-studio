@@ -35,13 +35,16 @@ import {
   REVIEW_BOT_LOGIN,
   WORKER_BOT_LOGIN,
   evaluateAutoMerge,
+  extractEnforcedBranchChecks,
   isCodeQlCheck,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
+  MAX_INSTRUCTIONS_CHARS,
   MAX_PLAN_CHARS,
   PM_MARKER,
   buildPmPrompt,
   checkBudget,
+  clipInstructionsTail,
   clipPlanMd,
   extractSingleAcceptCommand,
   validatePmPlan,
@@ -120,11 +123,11 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
 
   // LLM review CHANGES_REQUESTED comments & PR reviews must survive bot filtering into .handoff.md
   const reviewComments = [
-    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:status:in-progress --> started' },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: '<!-- harness-v2:status:in-progress --> started' },
     { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: '<!-- project-bridge:run -->' },
-    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:attempt:pr-opened --> PR opened' },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: '<!-- harness-v2:attempt:pr-opened --> PR opened' },
     {
-      user: { type: 'Bot', login: 'github-actions[bot]' },
+      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
       created_at: '2026-12-01T18:00:00Z',
       body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606: missing test`,
     },
@@ -132,16 +135,16 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   assert.equal(countFailedAttempts(reviewComments), 0);
   const extractedCommentOnly = extractReviewFeedback(reviewComments);
   assert.equal(extractedCommentOnly.length, 1);
-  assert.equal(extractedCommentOnly[0].author, 'github-actions[bot]');
+  assert.equal(extractedCommentOnly[0].author, REVIEW_BOT_LOGIN);
   assert.ok(!extractedCommentOnly[0].excerpt.includes(LLM_REVIEW_CHANGES_REQUESTED_MARKER));
   assert.match(extractedCommentOnly[0].excerpt, /requested changes on PR #1606/);
 
   const prReviewsChanges = [
-    { id: 1, state: 'APPROVED', user: { login: 'github-actions[bot]' }, body: 'LGTM', submitted_at: '2026-12-01T17:00:00Z' },
+    { id: 1, state: 'APPROVED', user: { login: REVIEW_BOT_LOGIN }, body: 'LGTM', submitted_at: '2026-12-01T17:00:00Z' },
     {
       id: 2,
       state: 'CHANGES_REQUESTED',
-      user: { login: 'github-actions[bot]' },
+      user: { login: REVIEW_BOT_LOGIN },
       body: '<!-- harness-v2:llm-review:abcdef123456 -->\n## Automated LLM Code Review: CHANGES REQUESTED\n\n### Blocking Findings\n- `app/src/main.ts`: missing guard',
       submitted_at: '2026-12-01T18:05:00Z',
     },
@@ -164,17 +167,23 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   assert.equal(extractedHumanAndPr[0].author, 'pycabbage');
   assert.match(extractedHumanAndPr[1].excerpt, /Blocking Findings/);
 
-  const emptyPrReviewBody = [{ id: 2, state: 'CHANGES_REQUESTED', user: { login: 'github-actions[bot]' }, body: '   ' }];
+  const emptyPrReviewBody = [{ id: 2, state: 'CHANGES_REQUESTED', user: { login: REVIEW_BOT_LOGIN }, body: '   ' }];
   const extractedFallback = extractReviewFeedback(reviewComments, emptyPrReviewBody);
   assert.equal(extractedFallback.length, 1);
   assert.match(extractedFallback[0].excerpt, /requested changes on PR #1606/);
 
-  // Latest APPROVED supersedes earlier CHANGES_REQUESTED in prReviews
+  // Latest APPROVED supersedes earlier CHANGES_REQUESTED and suppresses stale LLM_REVIEW_CHANGES_REQUESTED_MARKER mirrors
   const prReviewsResolved = [
     ...prReviewsChanges,
-    { id: 3, state: 'APPROVED', user: { login: 'github-actions[bot]' }, body: 'Fixed', submitted_at: '2026-12-01T19:00:00Z' },
+    { id: 3, state: 'APPROVED', user: { login: REVIEW_BOT_LOGIN }, body: 'Fixed', submitted_at: '2026-12-01T19:00:00Z' },
   ];
-  assert.equal(extractReviewFeedback([], prReviewsResolved).length, 0);
+  assert.equal(extractReviewFeedback(reviewComments, prReviewsResolved).length, 0);
+
+  // Untrusted PR reviews (author_association NONE, non-reviewer-bot) are ignored
+  const untrustedPrReview = [
+    { id: 4, state: 'CHANGES_REQUESTED', user: { login: 'stranger' }, author_association: 'NONE', body: 'Spam review' },
+  ];
+  assert.equal(extractReviewFeedback([], untrustedPrReview).length, 0);
 
   const feedbackSummary = extractedWithPrReview
     .map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`)
@@ -190,15 +199,15 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
     const reviewsPath = path.join(tmpDir, 'pr-reviews.json');
     const bigFailedComments = [
       ...reviewComments,
-      { user: { type: 'Bot', login: 'github-actions[bot]' }, created_at: '2026-12-01T15:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'A'.repeat(1300)}` },
-      { user: { type: 'Bot', login: 'github-actions[bot]' }, created_at: '2026-12-01T16:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'B'.repeat(1300)}` },
-      { user: { type: 'Bot', login: 'github-actions[bot]' }, created_at: '2026-12-01T17:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'C'.repeat(1300)}` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T15:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'A'.repeat(1300)}` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T16:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'B'.repeat(1300)}` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T17:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'C'.repeat(1300)}` },
     ];
     const detailedReviews = [
       {
         id: 5,
         state: 'CHANGES_REQUESTED',
-        user: { login: 'github-actions[bot]' },
+        user: { login: REVIEW_BOT_LOGIN },
         submitted_at: '2026-12-01T18:05:00Z',
         body: [
           '<!-- harness-v2:llm-review:deadbeef1234 -->',
@@ -780,7 +789,18 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   });
   assert.equal(waitingApp.action, 'wait');
 
-  // App PR with all CI + E2E + Perf + LLM green, ONLY CodeQL still running -> arm-auto
+  // App PR with all CI + E2E + Perf + LLM green, ONLY CodeQL still running -> arm-auto when code_scanning enforces CodeQL, wait when unverified
+  const codeScanningOnly = extractEnforcedBranchChecks([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+  ]);
+  const matrixAndCodeScanning = extractEnforcedBranchChecks([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+    {
+      type: 'required_status_checks',
+      parameters: { required_status_checks: [{ context: 'Analyze (rust)' }, { context: 'Analyze (javascript-typescript)' }] },
+    },
+  ]);
+
   const armCodeQl = evaluateAutoMerge({
     pr: basePr,
     files: ['app/src/main.ts'],
@@ -793,8 +813,22 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
       { id: 100, name: 'Auto-Merge Gate (app-ci)', status: 'in_progress', conclusion: null },
     ],
     selfCheckName: 'Auto-Merge Gate (app-ci)',
+    enforcedChecks: codeScanningOnly,
   });
   assert.equal(armCodeQl.action, 'arm-auto');
+
+  const waitCodeQlUnverified = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      { id: 99, name: 'CodeQL', status: 'in_progress', conclusion: null },
+    ],
+  });
+  assert.equal(waitCodeQlUnverified.action, 'wait');
 
   // Engine PR requires engine-build + engine E2E + Perf Gate before merge-now
   const engineReady = evaluateAutoMerge({
@@ -841,6 +875,23 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
     assert.equal(isCodeQlCheck(name), false, `${name} should NOT be treated as CodeQL`);
   }
 
+  // Pending Analyze (*) MUST wait fail-closed unless verified in branch ruleset required_status_checks
+  const waitAnalyzeUnenforced = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('CodeQL', 99),
+      { id: 101, name: 'Analyze (rust)', status: 'in_progress', conclusion: null },
+      { id: 102, name: 'Analyze (javascript-typescript)', status: 'queued', conclusion: null },
+    ],
+    enforcedChecks: codeScanningOnly,
+  });
+  assert.equal(waitAnalyzeUnenforced.action, 'wait');
+
   const armAnalyzeMatrix = evaluateAutoMerge({
     pr: basePr,
     files: ['app/src/main.ts'],
@@ -853,6 +904,7 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
       { id: 101, name: 'Analyze (rust)', status: 'in_progress', conclusion: null },
       { id: 102, name: 'Analyze (javascript-typescript)', status: 'queued', conclusion: null },
     ],
+    enforcedChecks: matrixAndCodeScanning,
   });
   assert.equal(armAnalyzeMatrix.action, 'arm-auto');
 
@@ -986,6 +1038,28 @@ test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement,
     { openIssues: [], closedIssues: [], nowMs },
   );
   assert.equal(guestAllowlistedOk.ok, true);
+
+  // Per-issue L-104 filtering: drop offending issue and keep valid sibling issues
+  const mixedLegacyAndValid = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Mixed issues',
+      issues: [
+        { title: 'Update fl-engine pipeline with fe-build wrapper', size: 'M', body: validBody },
+        { title: 'Add WebMIDI clock sync support for external synths', size: 'L', body: validBody },
+      ],
+    },
+    { openIssues: [], closedIssues: [], nowMs },
+  );
+  assert.equal(mixedLegacyAndValid.ok, true);
+  assert.equal(mixedLegacyAndValid.issues.length, 1);
+  assert.equal(mixedLegacyAndValid.issues[0].title, 'Add WebMIDI clock sync support for external synths');
+  assert.equal(mixedLegacyAndValid.skipped?.length, 1);
+
+  // clipInstructionsTail drops a partial leading TSV row cleanly at the next newline
+  const partialRows = ['L-001\tpartial_row_should_be_trimmed', 'L-002\tcomplete_row_2', 'L-003\tcomplete_row_3'].join('\n');
+  assert.equal(clipInstructionsTail(partialRows, 50), 'L-002\tcomplete_row_2\nL-003\tcomplete_row_3');
+  assert.equal(clipInstructionsTail('L-001\tok', MAX_INSTRUCTIONS_CHARS), 'L-001\tok');
 
   // buildPmPrompt preserves tail headings of a 22k-char planMd and tail of a 9k-char instructionsTail
   const longPlan = `${'P'.repeat(21900)}\n## タスクの粒度\n## ③ 着手の順と時期\n## ④ 更新の記録\n`;

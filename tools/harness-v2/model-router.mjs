@@ -9,6 +9,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { REVIEW_BOT_LOGIN, TRUSTED_REVIEW_ASSOC } from './auto-merge-gate.mjs';
 
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
@@ -35,24 +36,31 @@ export function countFailedAttempts(comments = []) {
 
 export function extractReviewFeedback(comments = [], prReviews = []) {
   let latestPrFeedback = null;
+  let latestPrVerdictState = null;
   if (Array.isArray(prReviews) && prReviews.length > 0) {
     let latestVerdict = null;
     for (const r of prReviews) {
+      const login = String(r?.user?.login ?? '');
+      const assoc = String(r?.author_association ?? '').toUpperCase();
+      if (login !== REVIEW_BOT_LOGIN && !TRUSTED_REVIEW_ASSOC.has(assoc)) continue;
       const state = String(r?.state ?? '').toUpperCase();
       if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
       if (!latestVerdict || Number(r?.id ?? 0) >= Number(latestVerdict.id ?? 0)) {
         latestVerdict = r;
       }
     }
-    if (latestVerdict && String(latestVerdict.state ?? '').toUpperCase() === 'CHANGES_REQUESTED') {
-      const rawBody = typeof latestVerdict.body === 'string' ? latestVerdict.body.trim() : '';
-      const cleanedBody = rawBody.replace(/^<!--\s*harness-v2:llm-review:[^>]*-->\s*/, '').trim();
-      if (cleanedBody) {
-        latestPrFeedback = {
-          author: latestVerdict?.user?.login ?? 'pr-reviewer',
-          createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
-          excerpt: cleanedBody.split('\n').slice(0, 40).join('\n').slice(0, 3500),
-        };
+    if (latestVerdict) {
+      latestPrVerdictState = String(latestVerdict.state ?? '').toUpperCase();
+      if (latestPrVerdictState === 'CHANGES_REQUESTED') {
+        const rawBody = typeof latestVerdict.body === 'string' ? latestVerdict.body.trim() : '';
+        const cleanedBody = rawBody.replace(/^<!--\s*harness-v2:llm-review:[^>]*-->\s*/, '').trim();
+        if (cleanedBody) {
+          latestPrFeedback = {
+            author: latestVerdict?.user?.login ?? 'pr-reviewer',
+            createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
+            excerpt: cleanedBody.split('\n').slice(0, 40).join('\n').slice(0, 3500),
+          };
+        }
       }
     }
   }
@@ -62,7 +70,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
       const body = typeof c?.body === 'string' ? c.body.trim() : '';
       if (!body) continue;
       const isLlmChangesRequested = body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
-      if (isLlmChangesRequested && latestPrFeedback) continue;
+      if (isLlmChangesRequested && (latestPrFeedback || latestPrVerdictState === 'APPROVED')) continue;
       if (c?.user?.type === 'Bot' && !isLlmChangesRequested) continue;
       if (
         !isLlmChangesRequested &&

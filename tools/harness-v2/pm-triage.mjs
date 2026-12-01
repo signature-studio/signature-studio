@@ -134,6 +134,7 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
 
   const validated = [];
   const acceptedTitles = [];
+  const rejected = [];
   for (const item of rawPlan.issues) {
     if (!item || typeof item !== 'object') return { ok: false, error: 'issue entry must be an object' };
     const title = String(item.title ?? '').trim();
@@ -150,10 +151,10 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
     }
     const legacyHit = LEGACY_FL_NAME_RE.exec(title) ?? LEGACY_FL_NAME_RE.exec(body);
     if (legacyHit) {
-      return {
-        ok: false,
-        error: `issue "${title}" contains retired legacy naming (${JSON.stringify(legacyHit[0].trim())}); expected Signature Studio / ss-* naming (L-104)`,
-      };
+      rejected.push(
+        `issue "${title}" contains retired legacy naming (${JSON.stringify(legacyHit[0].trim())}); expected Signature Studio / ss-* naming (L-104)`,
+      );
+      continue;
     }
     const duplicate = [...existingTitles, ...acceptedTitles].find((t) => titleSimilarity(t, title) >= 0.65);
     if (duplicate) {
@@ -173,7 +174,16 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
     });
   }
 
-  return { ok: true, action: 'create', reason: reason.slice(0, 1000), issues: validated };
+  if (validated.length === 0) {
+    return { ok: false, error: rejected.join('; ') || 'no valid issues proposed' };
+  }
+  return {
+    ok: true,
+    action: 'create',
+    reason: reason.slice(0, 1000),
+    issues: validated,
+    ...(rejected.length > 0 ? { skipped: rejected } : {}),
+  };
 }
 
 export function clipPlanMd(planMd = '', maxChars = MAX_PLAN_CHARS) {
@@ -182,6 +192,14 @@ export function clipPlanMd(planMd = '', maxChars = MAX_PLAN_CHARS) {
   const headChars = Math.floor(maxChars * 0.6);
   const tailChars = maxChars - headChars;
   return `${text.slice(0, headChars)}\n\n... [middle truncated at ${maxChars} chars to preserve roadmap tail] ...\n\n${text.slice(-tailChars)}`;
+}
+
+export function clipInstructionsTail(instructionsTail = '', maxChars = MAX_INSTRUCTIONS_CHARS) {
+  const text = String(instructionsTail ?? '');
+  if (text.length <= maxChars) return text;
+  const sliced = text.slice(-maxChars);
+  const nl = sliced.indexOf('\n');
+  return nl >= 0 ? sliced.slice(nl + 1) : sliced;
 }
 
 export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '', snapshot = {} }) {
@@ -215,7 +233,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line verification command).',
     '5. All newly filed issues enter GitHub Project #3 as Status=Backlog (owner promotes to Ready on the board).',
     '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-108).',
-    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss_*`).',
+    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss_*`); never copy retired legacy prefixes from historical notes into issue titles, bodies, or accept blocks.',
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block:',
@@ -254,7 +272,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '',
     '---',
     '## Recent Owner Instructions (pm-work/ledger/instructions.tsv tail)',
-    instructionsTail.slice(-MAX_INSTRUCTIONS_CHARS),
+    clipInstructionsTail(instructionsTail),
     '',
   ].join('\n');
 }

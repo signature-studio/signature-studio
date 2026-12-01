@@ -74,7 +74,7 @@ AJ=$T/agent-v2.yml.json
 ok "agent-v2: jobs are select-and-route, worker, open-pr, diff-review, report" \
   "$(jq -r '.jobs | keys | sort | join(",")' "$AJ")" "diff-review,open-pr,report,select-and-route,worker"
 ok "agent-v2: worker has ZERO GH_APP_ secrets or botid" \
-  "$(jq -r '.jobs.worker | tostring | test("GH_APP_|botid")' "$AJ")" false
+  "$(jq -r '.jobs.worker | tostring | test("GH_APP_|botid|mint-app-token")' "$AJ")" false
 ok "agent-v2: worker has contents:read only" \
   "$(jq -r '.jobs.worker.permissions.contents' "$AJ")" read
 ok "agent-v2: worker configures local repo git user.name, user.email & commit.gpgsign=false" \
@@ -103,6 +103,31 @@ for f in "${REQUIRED[@]}"; do
   ok "no unclosed GitHub expression (e.g. unquoted # comment truncation): $f" \
     "$(jq -r '[.. | strings | select(contains("${{")) | select(contains("}}") | not)] | length' "$T/$f.json")" 0
 done
+
+# 5c. L-109 regression checks (pre-work scope: agent-v2, pm-triage, app-ci, engine-build, quarantine, actions, project-bridge; pr-review & auto-merge-gate finalized after Reviewer App secret names arrive)
+for f in agent-v2.yml pm-triage.yml app-ci.yml engine-build.yml quarantine.yml; do
+  ok "L-109 zero :write permissions in $f" \
+    "$(jq -r '[((.permissions // {}) | to_entries[] | select(.value == "write")), ((.jobs // {})[] | (.permissions // {}) | to_entries[] | select(.value == "write"))] | length' "$T/$f.json")" 0
+done
+ok "L-109 write steps avoid github.token/GITHUB_TOKEN and source mint-app-token.sh or run-auto-merge.sh (excluding unfinalized pr-review.yml)" \
+  "$(jq -s -r '
+    [ .[] as $doc |
+      (
+        (($doc.jobs // {}) | to_entries[] | .key as $jname | .value as $job | ($job.steps // [])[] | { name: $jname, jenv: ($job.env // {}), step: . }),
+        ((($doc.runs // {}).steps // [])[] | { name: "action", jenv: {}, step: . })
+      ) |
+      select((.step.run // "") | test("\\bgh\\s+(pr\\s+(create|edit|review|comment|merge|close|ready)|issue\\s+(comment|create|edit|close|reopen))\\b|\\bgit\\s+(commit|push)\\b|pm-triage\\.mjs\\s+apply")) |
+      select(
+        (((.jenv + (.step.env // {})) | tostring) | test("github\\.token|GITHUB_TOKEN")) or
+        ((.step.run // "") | test("github\\.token|GITHUB_TOKEN")) or
+        (((.step.run // "") | test("mint-app-token\\.sh|run-auto-merge\\.sh")) | not)
+      ) | .name
+    ] | length' \
+    "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json" "$T"/act-*.json)" 0
+ok "agent-v2: report step 0 checks out immutable main" \
+  "$(jq -r '[(.jobs.report.steps[0].uses | startswith("actions/checkout@")), (.jobs.report.steps[0].with.ref == "main")] | all' "$AJ")" true
+ok "project-bridge: zero github-actions[bot] literal (L-109)" \
+  "$(grep -cF 'github-actions[bot]' "$top/pm-work/project-bridge/src/index.ts")" 0
 
 # 6. Decoupled CI & Composite Action reuse: zero ss-build endpoint calls; read-endpoint.mjs in setup-r2
 ok "setup-r2 composite action uses tools/harness-v2/read-endpoint.mjs" "$(grep -c 'tools/harness-v2/read-endpoint.mjs' "$ACT/setup-r2/action.yml")" 1
@@ -217,7 +242,12 @@ def has_bad_opencode(script):
         else:
             cur.append(ch)
     if cur: cmds.append("".join(cur))
-    return any(re.search(r"\bopencode\s+run\b", c) and re.search(r"\$\(\s*cat\b|`\s*cat\b", c) for c in cmds)
+    return any(re.search(r"\bopencode\s+run\b", c) and re.search(r"\$\(\s*(?:cat\b|<)|`\s*(?:cat\b|<)", c) for c in cmds)
+
+assert has_bad_opencode("opencode run --agent x \"$(< f)\"")
+assert has_bad_opencode("opencode run --agent x \"$(cat f)\"")
+assert has_bad_opencode("opencode run --agent x \"`< f`\"")
+assert not has_bad_opencode("opencode run --agent x < f")
 
 bad = 0
 for p in sorted(glob.glob(sys.argv[1] + "/*.json")):

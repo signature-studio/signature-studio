@@ -31,7 +31,7 @@ export const APP_E2E_CHECKS = [
 ];
 
 const FAILING_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'stale']);
-const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/'];
 
 export function touchesProtectedHarness(files = []) {
@@ -119,12 +119,37 @@ export function isCodeQlCheck(name = '') {
   return /codeql/i.test(s) || /^Analyze \([^)]+\)$/i.test(s);
 }
 
+export function extractEnforcedBranchChecks(branchRules = []) {
+  let hasCodeScanningCodeQl = false;
+  const requiredContexts = new Set();
+  for (const rule of branchRules) {
+    if (rule?.type === 'code_scanning') {
+      const tools = rule?.parameters?.code_scanning_tools ?? [];
+      if (tools.some((t) => String(t?.tool ?? '').toLowerCase() === 'codeql')) {
+        hasCodeScanningCodeQl = true;
+      }
+    } else if (rule?.type === 'required_status_checks') {
+      for (const chk of rule?.parameters?.required_status_checks ?? []) {
+        if (chk?.context) requiredContexts.add(String(chk.context));
+      }
+    }
+  }
+  return { hasCodeScanningCodeQl, requiredContexts };
+}
+
 export function isAutoMergeCheck(name = '', selfCheckName = '') {
   if (selfCheckName && name === selfCheckName) return true;
   return String(name).startsWith('Auto-Merge Gate');
 }
 
-export function evaluateAutoMerge({ pr = {}, files = [], reviews = [], checkRuns = [], selfCheckName = '' }) {
+export function evaluateAutoMerge({
+  pr = {},
+  files = [],
+  reviews = [],
+  checkRuns = [],
+  selfCheckName = '',
+  enforcedChecks = null,
+}) {
   const state = String(pr.state ?? '').toLowerCase();
   if (state !== 'open') return { action: 'skip', reason: `PR state is ${state}` };
   if (pr.draft) return { action: 'skip', reason: 'PR is draft' };
@@ -167,8 +192,16 @@ export function evaluateAutoMerge({ pr = {}, files = [], reviews = [], checkRuns
   for (const [name, run] of latest.entries()) {
     if (isAutoMergeCheck(name, selfCheckName)) continue;
     if (run.status !== 'completed') {
-      if (isCodeQlCheck(name)) pendingCodeQl.push(name);
-      else pendingNonCodeQl.push(name);
+      if (isCodeQlCheck(name)) {
+        const isMatrixAnalyze = /^Analyze \([^)]+\)$/i.test(String(name).trim());
+        const enforced = isMatrixAnalyze
+          ? Boolean(enforcedChecks?.requiredContexts?.has(name))
+          : Boolean(enforcedChecks?.hasCodeScanningCodeQl);
+        if (enforced) pendingCodeQl.push(name);
+        else pendingNonCodeQl.push(name);
+      } else {
+        pendingNonCodeQl.push(name);
+      }
     } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
       failing.push(`${name}=${run.conclusion}`);
     }
@@ -244,8 +277,16 @@ function main(argv) {
   const files = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/files`);
   const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`);
   const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs');
+  const baseRef = String(pr.base?.ref ?? 'main');
+  let branchRules = [];
+  try {
+    branchRules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`);
+  } catch {
+    branchRules = [];
+  }
+  const enforcedChecks = extractEnforcedBranchChecks(branchRules);
 
-  const decision = evaluateAutoMerge({ pr, files, reviews, checkRuns, selfCheckName });
+  const decision = evaluateAutoMerge({ pr, files, reviews, checkRuns, selfCheckName, enforcedChecks });
   console.log(JSON.stringify(decision, null, 2));
 
   if (decision.action === 'merge-now') {
