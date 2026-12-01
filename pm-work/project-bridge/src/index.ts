@@ -124,7 +124,10 @@ export const RULES: readonly Rule[] = [
     event: "issues",
     action: "closed",
     match: {},
-    run: [{ kind: "unblock-ready", body: BRIDGE_CONFIG.runMarker }],
+    run: [
+      { kind: "set-status", status: "Done" },
+      { kind: "unblock-ready", body: BRIDGE_CONFIG.runMarker },
+    ],
   },
 ];
 
@@ -396,7 +399,9 @@ const runAction = async (
   }
   if (spec.kind === "set-status") {
     const target = await resolveIssueTarget(token, payload);
-    if (!target || !target.open) return { kind: spec.kind, skipped: true };
+    if (!target || (!target.open && spec.status !== "Done")) {
+      return { kind: spec.kind, skipped: true };
+    }
     const itemId = await setProjectStatus(token, target.nodeId, spec.status);
     return { kind: spec.kind, issue: target.number, status: spec.status, itemId };
   }

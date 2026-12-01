@@ -14,6 +14,8 @@ case "$bn" in
   app-ci.yml) max=180 ;;
   engine-build.yml) max=360 ;;
   agent-v2.yml) max=400 ;;
+  pr-review.yml) max=150 ;;
+  pm-triage.yml) max=160 ;;
   quarantine.yml) max=100 ;;
   action.yml) max=120 ;;
   *) max=0; chk "未対応のワークフロー/アクション名($bn)" ;;

@@ -14,9 +14,9 @@ ok() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $3,
 
 WF=$top/.github/workflows
 ACT=$top/.github/actions
-REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml quarantine.yml)
+REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml pr-review.yml pm-triage.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
-ACTIONS=(setup-r2 run-e2e run-perf-gate deploy-worker)
+ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker)
 
 # 1. Presence of 4 Policy-compliant workflows & 3 Composite Actions; removal of legacy/policy-violating files
 for f in "${REQUIRED[@]}"; do
@@ -54,11 +54,11 @@ for a in "${ACTIONS[@]}"; do
   ok "deploy-lint passes composite action: $a" "$(bash "$top/guard/deploy-lint.sh" "$ACT/$a/action.yml" >/dev/null 2>&1; echo $?)" 0
 done
 
-# 3. actions.lock covers exact 4 workflows & pins every dependency to 40-char SHA
+# 3. actions.lock covers exact 6 workflows & pins every dependency to 40-char SHA
 pj "$WF/actions.lock" > "$T/actions.lock.json"
-ok "actions.lock tracks exact 4 workflows" \
+ok "actions.lock tracks exact 6 workflows" \
   "$(jq -c '.workflows | keys | sort' "$T/actions.lock.json")" \
-  '[".github/workflows/agent-v2.yml",".github/workflows/app-ci.yml",".github/workflows/engine-build.yml",".github/workflows/quarantine.yml"]'
+  '[".github/workflows/agent-v2.yml",".github/workflows/app-ci.yml",".github/workflows/engine-build.yml",".github/workflows/pm-triage.yml",".github/workflows/pr-review.yml",".github/workflows/quarantine.yml"]'
 ok "actions.lock pins every dep to 40-char sha1" \
   "$(jq -r '[.dependencies | to_entries[] | select((.value.commit // "") | test("^sha1-[0-9a-f]{40}$") | not)] | length' "$T/actions.lock.json")" 0
 if gh actions-lock --version >/dev/null 2>&1; then
@@ -87,6 +87,22 @@ ok "agent-v2: diff-review runs immutable main checkout" \
   "$(jq -r '.jobs["diff-review"].steps[0].with.ref' "$AJ")" main
 ok "agent-v2: Project-driven issue_comment trigger only (zero ready/pm-hold/running/failed labels or /retry)" \
   "$(jq -r '[(.on | keys) == ["issue_comment"], (.jobs | tostring | test("--(add|remove)-label|/retry") | not)] | all' "$AJ")" true
+
+# 5b. Security isolation & tamper-resistance in pr-review.yml, pm-triage.yml, and auto-merge wiring across all 3 PR workflows
+PRJ=$T/pr-review.yml.json
+PMJ=$T/pm-triage.yml.json
+ok "pr-review: llm-review uses immutable base-branch worktree, ZERO GH_APP_/job-GH_TOKEN, and runs read-only config + auth scrub" \
+  "$(jq -r '[(.jobs["llm-review"] | tostring | test("GH_APP_|botid") | not), (.jobs["llm-review"].env.GH_TOKEN == null), (.jobs["llm-review"].permissions.contents == "read"), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | length == 1), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/$BASE_REF\"") and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs"))] | all' "$PRJ")" true
+ok "pm-triage: event-driven issues/PR closed only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, state=all 24h cap, read-only config + auth scrub" \
+  "$(jq -r '[((.on | keys | sort) == ["issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | length == 1), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
+for f in app-ci.yml engine-build.yml pr-review.yml; do
+  ok "$f wires immutable ref:main auto-merge runner gated on agent/issue- or auto-merge label" \
+    "$(jq -r '[(.jobs["auto-merge"].steps[0].with.ref == "main"), ([.jobs["auto-merge"].steps[] | select((.run // "") | contains("bash tools/harness-v2/run-auto-merge.sh"))] | length == 1), (.jobs["auto-merge"].if | contains("head.repo.full_name == github.repository") and contains("!github.event.pull_request.draft") and contains("agent/issue-") and contains("auto-merge"))] | all' "$T/$f.json")" true
+done
+for f in "${REQUIRED[@]}"; do
+  ok "no unclosed GitHub expression (e.g. unquoted # comment truncation): $f" \
+    "$(jq -r '[.. | strings | select(contains("${{")) | select(contains("}}") | not)] | length' "$T/$f.json")" 0
+done
 
 # 6. Decoupled CI & Composite Action reuse: zero ss-build endpoint calls; read-endpoint.mjs in setup-r2
 ok "setup-r2 composite action uses tools/harness-v2/read-endpoint.mjs" "$(grep -c 'tools/harness-v2/read-endpoint.mjs' "$ACT/setup-r2/action.yml")" 1

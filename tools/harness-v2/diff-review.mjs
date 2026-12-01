@@ -13,6 +13,7 @@ const PROTECTED_GATING_DIRS = [
   'tools/e2e/scenarios/smoke/',
   'tools/e2e/scenarios/regression/',
   'guard/',
+  '.github/actions/',
 ];
 const PROTECTED_CORE_FILES = [
   'spec/guard.test.sh',

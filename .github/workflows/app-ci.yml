@@ -35,52 +35,26 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - name: Detect change scope (engine vs app/harness)
-        id: scope
+      - id: scope
         run: |
           BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
-          if [ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)" ]; then
-            echo "engine_changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "engine_changed=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -n "$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)" ]; then
-            echo "app_or_harness_changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "app_or_harness_changed=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "engine_changed=$([ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "app_or_harness_changed=$([ -n "$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
           cache: npm
           cache-dependency-path: app/package-lock.json
-      - name: Lint, format-check, build & unit-test app (<30s)
-        if: steps.scope.outputs.app_or_harness_changed == 'true'
-        run: |
-          npm ci --prefix app
-          npm run fmt:check --prefix app
-          npm run lint --prefix app
-          npm run build --prefix app
-          npm test --prefix app
-      - name: Run Harness V2 guards & unit tests
-        run: |
-          BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
-          bash guard/scan.sh
-          bash guard/flags.sh "$BASE" HEAD
-          bash spec/guard.test.sh
-          npm ci --prefix pm-work/project-bridge && npm run check --prefix pm-work/project-bridge
-          bash spec/workflow.test.sh
-          node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
-      - name: Independent Diff-Reviewer Gate (PR)
-        if: github.event_name == 'pull_request'
+      - name: App build/test, Harness V2 guards & Diff-Reviewer Gate
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
-          printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pr-spec.md"
-          node tools/harness-v2/diff-review.mjs --base "origin/${{ github.base_ref }}" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict
-      - name: Upload built app/dist for Tier-1 E2E & deploy
-        if: steps.scope.outputs.app_or_harness_changed == 'true'
+          BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
+          [ "${{ steps.scope.outputs.app_or_harness_changed }}" != "true" ] || (npm ci --prefix app && npm run fmt:check --prefix app && npm run lint --prefix app && npm run build --prefix app && npm test --prefix app)
+          bash guard/scan.sh && bash guard/flags.sh "$BASE" HEAD && bash spec/guard.test.sh && npm ci --prefix pm-work/project-bridge && npm run check --prefix pm-work/project-bridge && bash spec/workflow.test.sh && node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
+          [ "${{ github.event_name }}" != "pull_request" ] || (printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pr-spec.md" && node tools/harness-v2/diff-review.mjs --base "origin/${{ github.base_ref }}" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict)
+      - if: steps.scope.outputs.app_or_harness_changed == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-${{ github.sha }}
@@ -177,3 +151,29 @@ jobs:
           sync-r2: "false"
           app-dist-artifact: app-dist-${{ github.sha }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  auto-merge:
+    name: Auto-Merge Gate (app-ci)
+    needs:
+      - tier0-fast
+      - tier1-e2e
+      - perf-gate
+      - deploy-preview
+    if: "always() && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.tier0-fast.result == 'success' && (needs.tier1-e2e.result == 'success' || needs.tier1-e2e.result == 'skipped') && (needs.perf-gate.result == 'success' || needs.perf-gate.result == 'skipped') && (needs.deploy-preview.result == 'success' || needs.deploy-preview.result == 'skipped')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: auto-merge-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number }}" "${{ github.event.pull_request.head.sha }}" "Auto-Merge Gate (app-ci)"

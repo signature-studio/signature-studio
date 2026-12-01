@@ -148,7 +148,13 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     repository: { full_name: 'signature-studio/signature-studio' },
     issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
   };
-  assert.deepEqual(matchRules('issues', closedIssue).map((r) => r.name), ['issue-closed-unblock-ready']);
+  const closedRules = matchRules('issues', closedIssue);
+  assert.deepEqual(closedRules.map((r) => r.name), ['issue-closed-unblock-ready']);
+  assert.deepEqual(
+    closedRules[0].run.map((a) => a.kind),
+    ['set-status', 'unblock-ready'],
+  );
+  assert.equal(closedRules[0].run[0].status, 'Done');
 
   const otherRepo = structuredClone(closedIssue);
   otherRepo.repository.full_name = 'signature-studio/other-repo';

@@ -1,0 +1,266 @@
+#!/usr/bin/env node
+// tools/harness-v2/auto-merge-gate.mjs check-and-merge PR_NUMBER HEAD_SHA SELF_CHECK_NAME
+// Deterministic, race-free auto-merge gate invoked at the end of PR CI and LLM review workflows.
+// Merges (or arms GitHub auto-merge when only CodeQL remains pending) strictly AFTER Tier-0,
+// scope-matched Tier-1 E2E (4 shards), Tier-1 Perf Gate (L-105), and LLM Code Review all succeed.
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const WORKER_BOT_LOGIN = 'oc-worker-for-signature-studio[bot]';
+export const REVIEW_BOT_LOGIN = 'github-actions[bot]';
+export const AUTO_MERGE_LABEL = 'auto-merge';
+export const HOLD_MERGE_LABEL = 'do-not-merge';
+
+export const CHECK_TIER0 = 'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)';
+export const CHECK_LLM_REVIEW = 'LLM Code Review';
+export const CHECK_BUILD_ENGINE = 'Build Engine & Bundle (Zero-emsdk Cached)';
+export const ENGINE_E2E_CHECKS = [
+  'Tier-1 E2E (smoke-dpr1)',
+  'Tier-1 E2E (smoke-dpr2)',
+  'Tier-1 E2E (regression-dpr1)',
+  'Tier-1 E2E (regression-dpr2)',
+  'Tier-1 Perf Gate (L-105)',
+];
+export const APP_E2E_CHECKS = [
+  'Tier-1 E2E (smoke-dpr1, Reusing Cached WASM)',
+  'Tier-1 E2E (smoke-dpr2, Reusing Cached WASM)',
+  'Tier-1 E2E (regression-dpr1, Reusing Cached WASM)',
+  'Tier-1 E2E (regression-dpr2, Reusing Cached WASM)',
+  'Tier-1 Perf Gate (L-105, Cached WASM)',
+];
+
+const FAILING_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'stale']);
+const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/'];
+
+export function touchesProtectedHarness(files = []) {
+  return files.some((f) => {
+    const name = typeof f === 'string' ? f : String(f?.filename ?? '');
+    return PROTECTED_AUTOMERGE_PREFIXES.some((prefix) => name.startsWith(prefix));
+  });
+}
+
+export function detectPrScope(files = []) {
+  const names = files.map((f) => (typeof f === 'string' ? f : String(f?.filename ?? '')));
+  const engineChanged = names.some(
+    (p) =>
+      p.startsWith('lift/') ||
+      p.startsWith('ci/') ||
+      p === '.github/workflows/engine-build.yml' ||
+      p.startsWith('.github/actions/'),
+  );
+  const appOrHarnessChanged = names.some(
+    (p) =>
+      p.startsWith('app/') ||
+      p.startsWith('guard/') ||
+      p.startsWith('tools/e2e/') ||
+      p.startsWith('tools/ab/') ||
+      p.startsWith('tools/harness-v2/') ||
+      p.startsWith('tools/perf-gate/') ||
+      p.startsWith('spec/') ||
+      p === '.github/workflows/app-ci.yml' ||
+      p.startsWith('.github/actions/'),
+  );
+  return { engineChanged, appOrHarnessChanged };
+}
+
+export function requiredChecksForScope({ engineChanged, appOrHarnessChanged }) {
+  const req = [CHECK_TIER0, CHECK_LLM_REVIEW];
+  if (engineChanged) {
+    req.push(CHECK_BUILD_ENGINE, ...ENGINE_E2E_CHECKS);
+  } else if (appOrHarnessChanged) {
+    req.push(...APP_E2E_CHECKS);
+  }
+  return req;
+}
+
+export function latestCheckRunsByName(checkRuns = []) {
+  const map = new Map();
+  for (const run of checkRuns) {
+    if (!run?.name) continue;
+    const prev = map.get(run.name);
+    if (!prev || Number(run.id ?? 0) >= Number(prev.id ?? 0)) {
+      map.set(run.name, run);
+    }
+  }
+  return map;
+}
+
+export function summarizeReviews(reviews = [], headSha = '') {
+  const latestByUser = new Map();
+  for (const r of reviews) {
+    const state = String(r?.state ?? '').toUpperCase();
+    if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED' && state !== 'DISMISSED') continue;
+    const login = String(r?.user?.login ?? '');
+    if (!login) continue;
+    const assoc = String(r?.author_association ?? '').toUpperCase();
+    const trusted = login === REVIEW_BOT_LOGIN || TRUSTED_REVIEW_ASSOC.has(assoc);
+    if (!trusted) continue;
+    const prev = latestByUser.get(login);
+    if (!prev || Number(r.id ?? 0) >= Number(prev.id ?? 0)) {
+      latestByUser.set(login, { state, commitId: String(r?.commit_id ?? ''), login, id: Number(r.id ?? 0) });
+    }
+  }
+  const approvedBy = [];
+  const changesRequestedBy = [];
+  for (const r of latestByUser.values()) {
+    if (r.state === 'CHANGES_REQUESTED') {
+      changesRequestedBy.push(r.login);
+    } else if (r.state === 'APPROVED' && (!headSha || r.commitId === headSha)) {
+      approvedBy.push(r.login);
+    }
+  }
+  return { approvedBy, changesRequestedBy };
+}
+
+export function isCodeQlCheck(name = '') {
+  return /codeql/i.test(String(name));
+}
+
+export function isAutoMergeCheck(name = '', selfCheckName = '') {
+  if (selfCheckName && name === selfCheckName) return true;
+  return String(name).startsWith('Auto-Merge Gate');
+}
+
+export function evaluateAutoMerge({ pr = {}, files = [], reviews = [], checkRuns = [], selfCheckName = '' }) {
+  const state = String(pr.state ?? '').toLowerCase();
+  if (state !== 'open') return { action: 'skip', reason: `PR state is ${state}` };
+  if (pr.draft) return { action: 'skip', reason: 'PR is draft' };
+  const baseRef = String(pr.base?.ref ?? '');
+  if (baseRef !== 'main') return { action: 'skip', reason: `base ref is ${baseRef} (not main)` };
+  const headRepo = String(pr.head?.repo?.full_name ?? '');
+  const baseRepo = String(pr.base?.repo?.full_name ?? '');
+  if (!headRepo || headRepo !== baseRepo) return { action: 'skip', reason: 'fork PR is never auto-merged' };
+
+  const labels = new Set((pr.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean));
+  if (labels.has(HOLD_MERGE_LABEL)) return { action: 'skip', reason: `held by ${HOLD_MERGE_LABEL} label` };
+
+  const headRef = String(pr.head?.ref ?? '');
+  const author = String(pr.user?.login ?? '');
+  const isWorkerPr = headRef.startsWith('agent/issue-') && author === WORKER_BOT_LOGIN;
+  if (!isWorkerPr && !labels.has(AUTO_MERGE_LABEL)) {
+    return { action: 'skip', reason: `non-worker PR (${author}) without ${AUTO_MERGE_LABEL} label` };
+  }
+  if (!labels.has(AUTO_MERGE_LABEL) && touchesProtectedHarness(files)) {
+    return { action: 'skip', reason: 'PR touches protected CI/harness surface; requires human merge' };
+  }
+
+  const headSha = String(pr.head?.sha ?? '');
+  const { approvedBy, changesRequestedBy } = summarizeReviews(reviews, headSha);
+  if (changesRequestedBy.length > 0) {
+    return { action: 'block', reason: `changes requested by: ${changesRequestedBy.join(', ')}` };
+  }
+  if (approvedBy.length === 0) {
+    return { action: 'wait', reason: 'waiting for APPROVED review on HEAD SHA' };
+  }
+
+  const scope = detectPrScope(files);
+  const required = requiredChecksForScope(scope);
+  const latest = latestCheckRunsByName(checkRuns);
+
+  const failing = [];
+  const pendingNonCodeQl = [];
+  const pendingCodeQl = [];
+
+  for (const [name, run] of latest.entries()) {
+    if (isAutoMergeCheck(name, selfCheckName)) continue;
+    if (run.status !== 'completed') {
+      if (isCodeQlCheck(name)) pendingCodeQl.push(name);
+      else pendingNonCodeQl.push(name);
+    } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
+      failing.push(`${name}=${run.conclusion}`);
+    }
+  }
+
+  if (failing.length > 0) {
+    return { action: 'block', reason: `failing check runs: ${failing.join(', ')}` };
+  }
+
+  const missingOrUnmet = [];
+  for (const name of required) {
+    const run = latest.get(name);
+    if (!run || run.status !== 'completed' || String(run.conclusion).toLowerCase() !== 'success') {
+      missingOrUnmet.push(name);
+    }
+  }
+
+  if (missingOrUnmet.length > 0 || pendingNonCodeQl.length > 0) {
+    const pending = [...new Set([...missingOrUnmet, ...pendingNonCodeQl])];
+    return { action: 'wait', reason: `waiting for required/active checks: ${pending.join(', ')}`, pending };
+  }
+
+  if (pendingCodeQl.length > 0) {
+    return {
+      action: 'arm-auto',
+      reason: `all CI + E2E + Perf + LLM Review gates passed; arming auto-merge for pending CodeQL (${pendingCodeQl.join(', ')})`,
+      approvedBy,
+      scope,
+    };
+  }
+
+  return {
+    action: 'merge-now',
+    reason: 'all required CI, E2E, Perf Gate, CodeQL, and LLM Review checks passed',
+    approvedBy,
+    scope,
+  };
+}
+
+function gh(args) {
+  return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+
+function ghApiJson(path) {
+  return JSON.parse(gh(['api', path]));
+}
+
+function ghApiPaginateArray(path, field = null) {
+  const sep = path.includes('?') ? '&' : '?';
+  const raw = gh(['api', '--paginate', '--slurp', `${path}${sep}per_page=100`]);
+  const pages = JSON.parse(raw || '[]');
+  if (field) return pages.flatMap((p) => p?.[field] ?? []);
+  return pages.flatMap((p) => (Array.isArray(p) ? p : [p]));
+}
+
+function main(argv) {
+  const [cmd, prNum, headSha, selfCheckName = ''] = argv;
+  if (cmd !== 'check-and-merge' || !prNum || !headSha) {
+    process.stderr.write('usage: auto-merge-gate.mjs check-and-merge PR_NUMBER HEAD_SHA [SELF_CHECK_NAME]\n');
+    return 2;
+  }
+  const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY;
+  if (!repo) {
+    process.stderr.write('auto-merge-gate: GH_REPO or GITHUB_REPOSITORY is required\n');
+    return 2;
+  }
+
+  const pr = ghApiJson(`repos/${repo}/pulls/${prNum}`);
+  if (pr.head?.sha !== headSha) {
+    console.log(JSON.stringify({ action: 'skip', reason: `PR head moved (${headSha} -> ${pr.head?.sha})` }));
+    return 0;
+  }
+  const files = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/files`);
+  const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`);
+  const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs');
+
+  const decision = evaluateAutoMerge({ pr, files, reviews, checkRuns, selfCheckName });
+  console.log(JSON.stringify(decision, null, 2));
+
+  if (decision.action === 'merge-now') {
+    gh(['pr', 'merge', String(prNum), '--repo', repo, '--merge', '--match-head-commit', headSha]);
+  } else if (decision.action === 'arm-auto') {
+    gh(['pr', 'merge', String(prNum), '--repo', repo, '--auto', '--merge', '--match-head-commit', headSha]);
+  }
+  return 0;
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`auto-merge-gate: ${err?.message ?? err}\n`);
+    process.exitCode = 1;
+  }
+}

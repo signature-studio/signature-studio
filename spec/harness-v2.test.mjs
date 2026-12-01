@@ -10,6 +10,30 @@ import { ATTEMPT_MARKER, buildHandoffMarkdown, countFailedAttempts, detectLayer,
 import { formatMarkdown, findCoinedJpJargon, parseStatusLines, reviewDiff } from '../tools/harness-v2/diff-review.mjs';
 import { CONFIG_PATH, DICT_PATH, PINNED_TEXTLINT_PACKAGES, filterDocTargets } from '../tools/harness-v2/doc-lint.mjs';
 import { reconcileState } from '../tools/harness-v2/reconcile.mjs';
+import {
+  buildReadOnlyOpenCodeConfig,
+  buildReviewPrompt,
+  extractJsonBlock,
+  extractLinkedIssueNumber,
+  formatReviewBody,
+  validateReviewVerdict,
+} from '../tools/harness-v2/llm-review.mjs';
+import {
+  APP_E2E_CHECKS,
+  CHECK_BUILD_ENGINE,
+  CHECK_LLM_REVIEW,
+  CHECK_TIER0,
+  ENGINE_E2E_CHECKS,
+  REVIEW_BOT_LOGIN,
+  WORKER_BOT_LOGIN,
+  evaluateAutoMerge,
+} from '../tools/harness-v2/auto-merge-gate.mjs';
+import {
+  PM_MARKER,
+  checkBudget,
+  extractSingleAcceptCommand,
+  validatePmPlan,
+} from '../tools/harness-v2/pm-triage.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -523,4 +547,233 @@ test('diff-review: Rule 12 (L-104) blocks legacy FL naming & unpinned wrangler/p
     ].join('\n'),
   });
   assert.equal(allowOk.pass, true, JSON.stringify(allowOk.violations));
+});
+
+test('llm-review: extracts linked issue, fail-closed JSON validation, and forces REQUEST_CHANGES on blocking findings', () => {
+  assert.equal(extractLinkedIssueNumber({ body: 'Closes #1596', head: { ref: 'feat/x' } }), 1596);
+  assert.equal(extractLinkedIssueNumber({ body: '', head: { ref: 'agent/issue-1599' } }), 1599);
+  assert.equal(extractLinkedIssueNumber({ body: 'misc', head: { ref: 'feat/misc' } }), null);
+
+  assert.equal(validateReviewVerdict(extractJsonBlock('not json at all')).ok, false);
+  assert.equal(validateReviewVerdict({ verdict: 'MAYBE', summary: 'x' }).ok, false);
+
+  const contradictory = validateReviewVerdict(
+    extractJsonBlock('analysis\n```json\n{"verdict":"APPROVE","summary":"Looks mostly ok","findings":[{"severity":"blocking","file":"app/src/main.ts","message":"Null deref"}]}\n```'),
+  );
+  assert.equal(contradictory.ok, true);
+  assert.equal(contradictory.verdict, 'REQUEST_CHANGES', 'blocking finding must override APPROVE');
+
+  const ok = validateReviewVerdict({ verdict: 'APPROVE', summary: 'Clean scoped change.', findings: [] });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.verdict, 'APPROVE');
+  const md = formatReviewBody(ok, { headSha: 'abcdef1234567890', model: 'haiku' });
+  assert.match(md, /<!-- harness-v2:llm-review:abcdef123456 -->/);
+  assert.match(md, /APPROVED/);
+
+  const prompt = buildReviewPrompt({
+    agentsMd: '# AGENTS',
+    pr: { number: 42, title: 'Fix bug', head: { ref: 'agent/issue-42' }, base: { ref: 'main' } },
+    issue: { number: 42, title: 'Bug', body: 'Repro steps' },
+    diffStat: 'app/src/a.ts | 2 +-',
+    commits: 'abc123 Fix bug',
+    diffPatch: '+const x = 1;',
+  });
+  assert.match(prompt, /Linked Issue #42/);
+  assert.match(prompt, /"verdict"/);
+
+  // Fail-closed regressions:
+  // (a) blocking finding at index 21+ (past display limit) still overrides APPROVE
+  const twentyTwoNitsPlusBlocking = [
+    ...Array.from({ length: 22 }, (_, i) => ({ severity: 'nit', file: `f${i}.ts`, message: `nit ${i}` })),
+    { severity: 'blocking', file: 'app/src/late.ts', message: 'Late critical bug' },
+  ];
+  const lateBlocking = validateReviewVerdict({ verdict: 'APPROVE', summary: 'Mostly ok', findings: twentyTwoNitsPlusBlocking });
+  assert.equal(lateBlocking.ok, true);
+  assert.equal(lateBlocking.verdict, 'REQUEST_CHANGES');
+  assert.equal(lateBlocking.findings[0].file, 'app/src/late.ts');
+
+  // (b) unknown severity ('critical', 'major', missing) is treated fail-closed as blocking
+  const unknownSev = validateReviewVerdict({
+    verdict: 'APPROVE',
+    summary: 'Check severity',
+    findings: [{ severity: 'critical', file: 'app/src/x.ts', message: 'Crash' }],
+  });
+  assert.equal(unknownSev.ok, true);
+  assert.equal(unknownSev.verdict, 'REQUEST_CHANGES');
+  assert.equal(unknownSev.findings[0].severity, 'blocking');
+
+  // (c) empty-message blocking finding is never silently dropped
+  const emptyMsgBlocking = validateReviewVerdict({
+    verdict: 'APPROVE',
+    summary: 'Empty detail',
+    findings: [{ severity: 'blocking', file: 'app/src/y.ts', message: '   ' }],
+  });
+  assert.equal(emptyMsgBlocking.ok, true);
+  assert.equal(emptyMsgBlocking.verdict, 'REQUEST_CHANGES');
+  assert.equal(emptyMsgBlocking.findings.length, 1);
+
+  // (d) truncated diff refuses blind APPROVE
+  const truncatedApprove = validateReviewVerdict({ verdict: 'APPROVE', summary: 'Partial look', findings: [] }, { truncated: true });
+  assert.equal(truncatedApprove.ok, true);
+  assert.equal(truncatedApprove.verdict, 'REQUEST_CHANGES');
+
+  // (e) read-only OpenCode config denies bash, webfetch, websearch, edit, question, external_directory
+  const roCfg = buildReadOnlyOpenCodeConfig('reviewer', 'test/model');
+  const deniedActions = new Set(roCfg.agents.reviewer.permissions.filter((p) => p.effect === 'deny').map((p) => p.action));
+  for (const act of ['edit', 'bash', 'webfetch', 'websearch', 'question', 'task', 'external_directory']) {
+    assert.ok(deniedActions.has(act), `read-only config must deny ${act}`);
+  }
+  assert.ok(roCfg.policies.some((p) => p.action === 'tool.use' && p.resource === 'shell:*' && p.effect === 'deny'));
+});
+
+test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, arms auto-merge for CodeQL only, and blocks failures', () => {
+  const headSha = '1111222233334444555566667777888899990000';
+  const basePr = {
+    state: 'open',
+    draft: false,
+    user: { login: WORKER_BOT_LOGIN },
+    head: { ref: 'agent/issue-1596', sha: headSha, repo: { full_name: 'signature-studio/signature-studio' } },
+    base: { ref: 'main', repo: { full_name: 'signature-studio/signature-studio' } },
+    labels: [],
+  };
+  const approvedReview = [{ id: 1, state: 'APPROVED', commit_id: headSha, user: { login: REVIEW_BOT_LOGIN } }];
+  const okRun = (name, id = 1) => ({ id, name, status: 'completed', conclusion: 'success' });
+
+  // Non-worker PR without auto-merge label is skipped
+  const humanSkip = evaluateAutoMerge({
+    pr: { ...basePr, user: { login: 'pycabbage' }, head: { ...basePr.head, ref: 'feat/manual' } },
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [okRun(CHECK_TIER0), okRun(CHECK_LLM_REVIEW), ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10))],
+  });
+  assert.equal(humanSkip.action, 'skip');
+
+  // App PR waits while Tier-1 E2E / Perf Gate still pending (NEVER arms auto-merge prematurely!)
+  const waitingApp = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [okRun(CHECK_TIER0), okRun(CHECK_LLM_REVIEW)],
+  });
+  assert.equal(waitingApp.action, 'wait');
+
+  // App PR with all CI + E2E + Perf + LLM green, ONLY CodeQL still running -> arm-auto
+  const armCodeQl = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      { id: 99, name: 'CodeQL', status: 'in_progress', conclusion: null },
+      { id: 100, name: 'Auto-Merge Gate (app-ci)', status: 'in_progress', conclusion: null },
+    ],
+    selfCheckName: 'Auto-Merge Gate (app-ci)',
+  });
+  assert.equal(armCodeQl.action, 'arm-auto');
+
+  // Engine PR requires engine-build + engine E2E + Perf Gate before merge-now
+  const engineReady = evaluateAutoMerge({
+    pr: basePr,
+    files: ['lift/runtime/ss_win.c', 'app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      okRun(CHECK_BUILD_ENGINE, 3),
+      ...ENGINE_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('CodeQL', 99),
+    ],
+  });
+  assert.equal(engineReady.action, 'merge-now');
+
+  // CHANGES_REQUESTED review blocks merge
+  const blockedReview = evaluateAutoMerge({
+    pr: basePr,
+    files: ['docs/guide.md'],
+    reviews: [
+      ...approvedReview,
+      { id: 2, state: 'CHANGES_REQUESTED', commit_id: headSha, user: { login: REVIEW_BOT_LOGIN } },
+    ],
+    checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2)],
+  });
+  assert.equal(blockedReview.action, 'block');
+
+  // Autonomous worker PR touching protected CI/harness surface is never auto-merged without explicit human auto-merge label
+  const protectedHarnessSkip = evaluateAutoMerge({
+    pr: basePr,
+    files: ['.github/actions/setup-opencode/action.yml', 'tools/harness-v2/auto-merge-gate.mjs'],
+    reviews: approvedReview,
+    checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), okRun(CHECK_BUILD_ENGINE, 3), ...ENGINE_E2E_CHECKS.map((n, i) => okRun(n, i + 10)), okRun('CodeQL', 99)],
+  });
+  assert.equal(protectedHarnessSkip.action, 'skip');
+  assert.match(protectedHarnessSkip.reason, /protected/);
+});
+
+test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement, and single-line accept block', () => {
+  assert.equal(extractSingleAcceptCommand('Goal\n```accept\nnpm test --prefix app\n```\n'), 'npm test --prefix app');
+  assert.equal(extractSingleAcceptCommand('Missing accept block'), null);
+  assert.equal(extractSingleAcceptCommand('```accept\ncmd1\ncmd2\n```'), null);
+
+  const nowMs = Date.parse('2026-12-02T00:00:00Z');
+  const fullOpen = Array.from({ length: 8 }, (_, i) => ({ number: i + 1, title: `Task ${i}`, body: '' }));
+  assert.equal(checkBudget({ openIssues: fullOpen, nowMs }).allow, false);
+
+  // Closed PM issues created within the last 24h MUST count toward MAX_PM_ISSUES_24H (prevents close-and-refill bypass)
+  const closedRecentPm = Array.from({ length: 4 }, (_, i) => ({
+    number: 200 + i,
+    state: 'closed',
+    title: `Closed PM Task ${i}`,
+    created_at: '2026-12-01T12:00:00Z',
+    body: `Done\n\n${PM_MARKER}`,
+  }));
+  assert.equal(checkBudget({ openIssues: [], recentIssues24h: closedRecentPm, nowMs }).allow, false);
+  const cappedPlan = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Try to bypass cap',
+      issues: [{ title: 'Another unaddressed roadmap task title', size: 'L', body: '## Goal\nTest\n```accept\ntrue\n```' }],
+    },
+    { openIssues: [], closedIssues: closedRecentPm, recentIssues24h: closedRecentPm, nowMs },
+  );
+  assert.equal(cappedPlan.ok, true);
+  assert.equal(cappedPlan.action, 'noop');
+  assert.match(cappedPlan.reason, /budget cap/);
+
+  const validBody = '## 目的\nテスト用タスク。\n\n```accept\nnpm test --prefix app\n```';
+  const dup = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Next roadmap task',
+      issues: [{ title: 'FLEX_x64.dll の lift と組み込みシンセ統合', size: 'L', body: validBody }],
+    },
+    {
+      openIssues: [{ number: 1599, title: 'FLEX_x64.dll の lift と組み込みシンセ統合（Sampler 解消）', body: '' }],
+      closedIssues: [],
+      nowMs,
+    },
+  );
+  assert.equal(dup.ok, false);
+  assert.match(dup.error, /duplicates/);
+
+  const good = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Next unaddressed milestone',
+      issues: [{ title: 'MIDI キーボード WebMIDI 入出力の統合対応', size: 'L', blocked_by: [1599, 9999], body: validBody }],
+    },
+    {
+      openIssues: [{ number: 1599, title: 'FLEX_x64.dll の lift', body: '' }],
+      closedIssues: [],
+      nowMs,
+    },
+  );
+  assert.equal(good.ok, true);
+  assert.equal(good.action, 'create');
+  assert.equal(good.issues.length, 1);
+  assert.equal(good.issues[0].status, 'Backlog');
+  assert.equal(good.issues[0].type, 'Task');
+  assert.deepEqual(good.issues[0].blocked_by, [1599]);
+  assert.ok(good.issues[0].body.includes(PM_MARKER));
 });
