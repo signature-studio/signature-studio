@@ -301,7 +301,7 @@ export class EngineClient {
     return new Promise((res) => this.exitWaiters.push(res));
   }
 
-  /** SHA-256 of the RGBA bytes the canvas of `key` holds (getImageData). The render Worker owns the OffscreenCanvas ('desk' for the desktop canvas of display method D) and answers. */
+  /** SHA-256 of the RGBA bytes the canvas of `key` shows (the WebGL2 presenter's readPixels). The render Worker owns the OffscreenCanvas ('desk' for the desktop canvas of display method D) and answers. */
   async readback(key: string): Promise<{ width: number; height: number; sha256: string }> {
     return new Promise((res, rej) => {
       this.readbacks.set(key, (m) => {

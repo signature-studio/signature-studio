@@ -26,7 +26,7 @@ import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from './filedlg.ts';
 import { osStateKey, osStateOf } from './os-state.ts';
 import { deskGen, readDeskState, type DeskApi, type DeskState } from './desk.ts';
 import { sceneGen } from './desk-gl.ts';
-import { DeskGate, PRESENTER_IMAGE, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
+import { DeskGate, PRESENTER_NONE, PRESENTER_SCENE } from './desk-link.ts';
 import { RingReader, takenAtSchedulerPoint } from '../input/ring.ts';
 import { IN, SC } from '../input/events.ts';
 import { openRegState, REG_STATE_LIMIT, type RegState } from './regstore.ts';
@@ -341,9 +341,7 @@ function ensureDriver(): IdleDriver | null {
           const seqs = expanded.map((x) => x.seq);
           try {
             const now = performance.now();
-            const swBlocked = gate?.presenter === PRESENTER_IMAGE && now - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
-            if (!gate?.busy && !swBlocked && (gate?.want || (!driver?.ready && now - lastWantAt >= 12)))
-              deskTick(false, seqs);
+            if (!gate?.busy && (gate?.want || (!driver?.ready && now - lastWantAt >= 12))) deskTick(false, seqs);
             else pushDeferredAnswers(seqs);
           } catch (e) {
             log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
@@ -473,12 +471,6 @@ function serviceRenderWant(): void {
   if (!deskReady || !gate || !gate.want || gate.busy) return;
   const mode = gate.presenter;
   if (mode === PRESENTER_NONE) return;
-  if (mode === PRESENTER_IMAGE) {
-    const now = performance.now();
-    const swMinMs = driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS;
-    if (now - lastSwPresentAt < swMinMs) return;
-    lastSwPresentAt = now;
-  }
   if (mode === PRESENTER_SCENE) sceneOn();
   const api = compositor();
   if (!sceneReadyToPresent(api)) return;
@@ -628,8 +620,7 @@ function answerInline(): void {
     if (t - inlineSince >= INLINE_GIVEUP_MS) completeInline(false);
     return;
   }
-  const swBlocked = gate?.presenter === PRESENTER_IMAGE && t - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
-  if (!gate?.busy && !swBlocked && sceneReadyToPresent(compositor())) {
+  if (!gate?.busy && sceneReadyToPresent(compositor())) {
     if (gate?.want) {
       inlineTryAt = t;
       try {
@@ -931,13 +922,6 @@ function onRender(m: RenderToEngine): void {
     case 'want':
       sendDeskReady();
       if (gate && !gate.want) break;
-      if (gate?.presenter === PRESENTER_IMAGE) {
-        const swMinMs = driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS;
-        if (performance.now() - lastSwPresentAt < swMinMs) {
-          renderNoChange();
-          break;
-        }
-      }
       if (!sceneReadyToPresent(compositor())) {
         if (frontDirty) syncFront();
         syncAppView();
@@ -1018,7 +1002,6 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
     const now = performance.now();
     gate.clearWant();
     lastWantAt = now;
-    if (gate.presenter === PRESENTER_IMAGE) lastSwPresentAt = now;
     gate.publish(gen);
     framesSent++;
     if (settledN > 0) answers = completeInline(true, settledN); // decision 0280: the inputs the runtime took inline are answered by the first change that shows something
@@ -1104,10 +1087,7 @@ function sceneOn(): void {
 // to exist (the shared block says which): the first one must show the whole picture, and nothing composed before it would be shown.
 // Issue #1548: kept at 50 ms. At 8 ms the picture's rate in the start did not move (4 a second both ways, far under the 20 of this cap), and it would add composes while the engine runs without an idle
 const DESK_POLL_MS = 8;
-const DESK_POLL_SW_BOOT_MS = 80;
-const DESK_POLL_SW_ACTIVE_MS = 33;
 let deskPollAt = -Infinity;
-let lastSwPresentAt = -Infinity;
 let idleAt = -Infinity;
 
 // Issue #1578: the offers of a compose are the scheduler's points and the slice ends inside a callback (deskNotify). gapMaxMs is the longest stretch between two offers of either kind; schedGapMaxMs is the
@@ -1138,9 +1118,7 @@ function deskNotify(): void {
 }
 function deskPoll(): void {
   const t = performance.now();
-  const sw = gate?.presenter === PRESENTER_IMAGE;
-  const pollMs = sw ? (driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS) : DESK_POLL_MS;
-  if (t - deskPollAt < pollMs || t - idleAt < pollMs) return;
+  if (t - deskPollAt < DESK_POLL_MS || t - idleAt < DESK_POLL_MS) return;
   deskPollAt = t;
   if (!port || !gate || !fruity || gate.busy) return;
   if (driver?.ready && !gate.want) return;
@@ -1148,7 +1126,6 @@ function deskPoll(): void {
   const mode = gate.presenter;
   if (!deskReady || mode === PRESENTER_NONE) return;
   if (mode === PRESENTER_SCENE) sceneOn();
-  if (mode === PRESENTER_IMAGE && t - lastSwPresentAt < pollMs) return;
   const api = compositor();
   if (!sceneReadyToPresent(api)) return;
   try {
@@ -1233,7 +1210,7 @@ function deskDump(peek: boolean, retries = 0): void {
     api.resync();
     deskPtr = api.compose();
     st = readDeskState(mem.buffer, deskPtr);
-  } // the buffer after compose: it can grow the memory (see DeskPresenter.present)
+  } // the buffer after compose: it can grow the memory
   if (!st) {
     post({ t: 'desk-dump-error', message: 'the compositor has no picture yet' });
     return;

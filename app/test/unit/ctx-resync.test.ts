@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { watchContextLoss, type ContextLossTarget } from '../../src/engine/ctx-resync.ts';
 
-// decision 0201: a 2D canvas that lost its context (contextlost / contextrestored) is empty afterwards. The Worker asks the desktop compositor for the whole picture again (DeskPresenter.resync, decision 0223).
+// decision 0201: a canvas that lost its context (contextlost / contextrestored) is empty afterwards. The Worker asks the desktop compositor for the whole picture again (GlDeskPresenter.resync, decision 0223).
 
 class FakeTarget implements ContextLossTarget {
   readonly listeners = new Map<string, ((ev: Event) => void)[]>();

@@ -7,7 +7,6 @@ import {
   GL_MIN_TEXTURE_SIZE,
   GlDeskPresenter,
   webgl2Probe,
-  webgl2Usable,
   SCENE_FLAG_CHANGED,
   SCENE_FLAG_WHOLE,
   SCENE_GLASS,
@@ -295,6 +294,22 @@ function setup(opts?: GlDeskOptions): {
 const names = (calls: Call[]): string[] => calls.map((c) => c[0]);
 
 describe('GlDeskPresenter', () => {
+  it('a canvas that gives no WebGL2 context is an error when the presenter is made, and the runtime is not switched to the scene', () => {
+    const modes: number[] = [];
+    const api = {
+      scene: () => 0,
+      sceneMode: (on: number) => {
+        modes.push(on);
+      },
+      resync: () => {},
+      describe: () => '',
+    };
+    const surface = { width: 1920, height: 1080, getContext: () => null };
+    expect(() => new GlDeskPresenter(surface as never, api, () => null)).toThrow(
+      'no webgl2 context for the desktop canvas',
+    );
+    expect(modes).toEqual([]);
+  });
   it('switches the runtime to the scene only after the GL context and the program exist', () => {
     const t = setup();
     expect(t.api.modes).toEqual([1]);
@@ -703,18 +718,19 @@ describe('GlDeskPresenter', () => {
   });
 });
 
-describe('webgl2Usable (the one condition for choosing WebGL2 over the 2D picture)', () => {
-  it('asks the platform for a context without a major performance caveat (a platform that answers null for it shows the 2D picture; the headless Chrome and Firefox of decision 0240 do not answer null)', () => {
+describe('webgl2Probe (the condition for showing the desktop with WebGL2)', () => {
+  const usable = (make: Parameters<typeof webgl2Probe>[0]): boolean => webgl2Probe(make).usable;
+  it('asks the platform for a context with a major performance caveat allowed (a software renderer answers a context and is used: the headless Chrome and Firefox of decision 0240 do)', () => {
     const seen: unknown[] = [];
     expect(
-      webgl2Usable(() => ({
+      usable(() => ({
         getContext: (_k: string, a?: unknown) => {
           seen.push(a);
           return null;
         },
       })),
     ).toBe(false);
-    expect(seen).toEqual([{ failIfMajorPerformanceCaveat: true }]);
+    expect(seen).toEqual([{ failIfMajorPerformanceCaveat: false }]);
   });
   const ctx = (max: number, lose?: () => void): unknown => ({
     MAX_TEXTURE_SIZE: 0x0d33,
@@ -723,15 +739,15 @@ describe('webgl2Usable (the one condition for choosing WebGL2 over the 2D pictur
   });
   it('a context whose largest texture holds the biggest screen: usable, and the scratch context is given up', () => {
     let lost = 0;
-    expect(webgl2Usable(() => ({ getContext: () => ctx(16384, () => lost++) as never }))).toBe(true);
+    expect(usable(() => ({ getContext: () => ctx(16384, () => lost++) as never }))).toBe(true);
     expect(lost).toBe(1);
   });
-  it('no WebGL2, a texture limit below the floor, or a throwing browser: not usable (the 2D picture is shown)', () => {
-    expect(webgl2Usable(() => ({ getContext: () => null }))).toBe(false);
-    expect(webgl2Usable(() => ({ getContext: () => ctx(GL_MIN_TEXTURE_SIZE - 1) as never }))).toBe(false);
-    expect(webgl2Usable(() => ({ getContext: () => ctx(GL_MIN_TEXTURE_SIZE) as never }))).toBe(true);
+  it('no WebGL2, a texture limit below the floor, or a throwing browser: not usable (the desktop is then an error, not a 2D picture)', () => {
+    expect(usable(() => ({ getContext: () => null }))).toBe(false);
+    expect(usable(() => ({ getContext: () => ctx(GL_MIN_TEXTURE_SIZE - 1) as never }))).toBe(false);
+    expect(usable(() => ({ getContext: () => ctx(GL_MIN_TEXTURE_SIZE) as never }))).toBe(true);
     expect(
-      webgl2Usable(() => {
+      usable(() => {
         throw new Error('no OffscreenCanvas');
       }),
     ).toBe(false);

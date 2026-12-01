@@ -1,4 +1,4 @@
-// Decision 0240 (gpu1): the desktop shown by WebGL2 instead of by putImageData of one composed picture. The worker chooses between the two once, by what the canvas can do (worker.ts makeDeskPresenter); nothing else chooses.
+// Decision 0240 (gpu1): the desktop is shown by WebGL2 from the runtime's scene description. There is no other way to show it: a canvas that gives no usable WebGL2 is an error (render-worker.ts makeDeskPresenter), not a fallback.
 // The runtime (lift/runtime/ss_desk.c, ss_desk_scene) does not compose: it describes the scene - the windows bottom to top with the origin on the picture, the surface (address, stride, size), the layering - and the rectangles of
 // the surfaces that were written since the last call. This file keeps one texture per window the runtime names and does exactly what the description says: texSubImage2D of each written rectangle straight from the engine's linear
 // memory (UNPACK_ROW_LENGTH = the surface's stride; no JS copy and no conversion: the surface is B, G, R, X and the fragment shader reorders the bytes), then draws the windows as quads in the order given: only the rectangles that were written are drawn again (a scissor box each; the canvas keeps the rest of its picture), and an arrangement change draws the whole screen. It knows nothing about
@@ -159,17 +159,6 @@ export interface SceneApi {
   describe(): string;
 }
 
-/** the presenter the Worker uses for the real engine: `present()` shows what changed and says how many rectangles it uploaded (1 when only the arrangement changed, 0 when nothing did). Optional `upload()`/`commit()` split decouples immediate texture upload + gate ack from rAF-aligned draw commit. */
-export interface DeskShow {
-  readonly stats: DeskPresentStats;
-  lastState: DeskState | null;
-  present(): number;
-  upload?(): number;
-  commit?(): number;
-  resync(): void;
-  readonly generation: number;
-}
-
 const VERT = `#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
@@ -217,9 +206,9 @@ void main() {
 }`;
 
 /**
- * The condition for showing the desktop with WebGL2, decided before the desktop canvas is touched (a canvas keeps the kind of its first context, so a failed attempt on it could not fall back to the 2D one). A scratch canvas gives a
- * WebGL2 context WITHOUT a major performance caveat (`failIfMajorPerformanceCaveat: true`: a platform that counts its WebGL2 as a software renderer answers null; software GL measured slower than the 2D picture at 3240x1946, decision 0240.
- * MEASURED: the headless Chrome 156 (SwiftShader) and Firefox 158 (llvmpipe) of that work still answer with a context, so there they get WebGL2; what the owner's browser answers is not known), and its largest texture is at least GL_MIN_TEXTURE_SIZE (a window's surface is a texture; the guest's screen can be up to 8K: 7680 wide, and the main form is a few pixels larger than the screen).
+ * The condition for showing the desktop with WebGL2, decided by a scratch canvas before the desktop canvas is touched. The context is asked for with a major performance caveat allowed (`failIfMajorPerformanceCaveat: false`):
+ * a software renderer (SwiftShader, llvmpipe) gives a WebGL2 context too, and it is used with partial scissor redraw (SOFTWARE_GL_RE). MEASURED: the headless Chrome 156 (SwiftShader) answers with a context whose largest texture is 8192; Firefox 158 (llvmpipe) answered with a context in decision 0240.
+ * Its largest texture is at least GL_MIN_TEXTURE_SIZE (a window's surface is a texture; the guest's screen can be up to 8K: 7680 wide, and the main form is a few pixels larger than the screen). A platform that fails this is an error, not a 2D picture.
  * The platform decides; no person, URL or setting does.
  */
 export const GL_MIN_TEXTURE_SIZE = 8192;
@@ -230,7 +219,7 @@ export function webgl2Probe(make: () => { getContext(kind: 'webgl2', attrs?: Web
   software: boolean;
 } {
   try {
-    const gl = make().getContext('webgl2', { failIfMajorPerformanceCaveat: true });
+    const gl = make().getContext('webgl2', { failIfMajorPerformanceCaveat: false });
     if (!gl) return { usable: false, software: false };
     const ok = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) >= GL_MIN_TEXTURE_SIZE;
     let renderer = '';
@@ -252,12 +241,6 @@ export function webgl2Probe(make: () => { getContext(kind: 'webgl2', attrs?: Web
   } catch {
     return { usable: false, software: false };
   }
-}
-
-export function webgl2Usable(
-  make: () => { getContext(kind: 'webgl2', attrs?: WebGLContextAttributes): Gl | null },
-): boolean {
-  return webgl2Probe(make).usable;
 }
 
 /** the part of the WebGL2 API this file calls: WebGL2RenderingContext satisfies it; a test passes a recorder */
@@ -302,7 +285,7 @@ function screenRects(list: Rect[], w: number, h: number): Rect[] {
   ];
 }
 
-export class GlDeskPresenter implements DeskShow {
+export class GlDeskPresenter {
   readonly stats: DeskPresentStats & {
     drawMs: number;
     uploads: number;
