@@ -256,6 +256,10 @@ jobs:
           branch="agent/issue-$ISSUE"
           git checkout -B "$branch" "$base"
           git apply --3way --index "$RUNNER_TEMP/in/pr.patch"
+          if git diff --cached --no-renames --name-only | grep -qE '^\.github/(workflows|actions)/'; then
+            echo "::error::worker PRs must not modify .github/workflows or .github/actions"
+            exit 1
+          fi
           git commit -m "$title (Closes #$ISSUE)"
           git push --force-with-lease origin "HEAD:refs/heads/$branch"
           existing=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')
@@ -289,6 +293,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26

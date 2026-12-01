@@ -1,7 +1,4 @@
-# Automated Read-Only LLM Code Review + Auto-Merge Trigger (Strict GitHub Workflow Policy compliant)
-# - Loads AGENTS.md & llm-review.mjs strictly from immutable `origin/main` worktree (tamper-proof).
-# - Runs sandboxed read-only OpenCode reviewer with ZERO GH_TOKEN / GH_APP_* secrets and bash/webfetch/edit denied.
-# - Submits verdict in isolated `submit-review` job via Reviewer App; triggers `ref: main` auto-merge gate on approval.
+# Automated Read-Only LLM Code Review (immutable origin/main rules, zero-token reviewer, isolated submit-review).
 name: pr-review
 on:
   pull_request:
@@ -12,10 +9,8 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-
 permissions:
   contents: read
-
 concurrency:
   group: pr-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -30,6 +25,8 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+    outputs:
+      parsed: ${{ steps.parse.outputs.parsed }}
     env:
       GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -63,6 +60,7 @@ jobs:
         with:
           opencode-auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
       - name: Run sandboxed read-only OpenCode reviewer & parse verdict (zero GitHub token)
+        id: parse
         run: |
           set -euo pipefail
           cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; }
@@ -72,15 +70,18 @@ jobs:
           node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/raw-review.txt" "$HEAD_SHA" "$REVIEW_MODEL" > "$RUNNER_TEMP/review-out/verdict.json"
           jq -r .markdown "$RUNNER_TEMP/review-out/verdict.json" > "$RUNNER_TEMP/review-out/review-body.md"
           cat "$RUNNER_TEMP/review-out/review-body.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "parsed=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: pr-review-${{ github.event.pull_request.number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-out
           retention-days: 7
+      - run: test "$(jq -r .verdict "$RUNNER_TEMP/review-out/verdict.json")" = "APPROVE"
 
   submit-review:
     name: Submit LLM Review Verdict
     needs: llm-review
+    if: "!cancelled() && needs.llm-review.outputs.parsed == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -101,6 +102,7 @@ jobs:
           set -euo pipefail
           verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json")
           linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true)
+          # Keep inline botid install aligned with tools/harness-v2/mint-app-token.sh (no checkout in this job).
           v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"
           curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
           echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
