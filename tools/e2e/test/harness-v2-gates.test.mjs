@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { shouldCountRequestFailed } from '../lib/detect.mjs';
+import { dismissProblems, MISSING_PLUGINS, waitProjectOpen } from '../lib/flow.mjs';
 import { rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
 import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
@@ -271,4 +272,39 @@ test('perceptual.mjs: decodePngRgba & meanRgbOfPng decode clipped PNG buffers ac
   assert.equal(evaluateDragResponsiveness({ activePresentFps: 3.2, minActivePresentFps: 2, postDropSamples: [] }).ok, true);
   assert.equal(evaluateDragResponsiveness({ activePresentFps: 5.8, minActivePresentFps: 12, postDropSamples: [] }).ok, false);
   assert.equal(evaluateDragResponsiveness({ activePresentFps: 1.5, minActivePresentFps: 2, postDropSamples: [] }).ok, false);
+});
+
+test('flow.mjs: waitProjectOpen waits out transient running gap and dismissProblems falls back to Enter', async () => {
+  // Simulate Welcome closing -> brief engine-idle -> running (loading default project) -> engine-idle + TMissingPluginsForm
+  let tick = 0;
+  let problemsOpen = false;
+  const guest = {
+    async state() {
+      tick++;
+      if (tick === 1) return { state: 'engine-idle', title: 'FL Studio 2026' };
+      if (tick <= 3) return { state: 'running', title: 'FL Studio 2026' };
+      problemsOpen = true;
+      return { state: 'engine-idle', title: 'Problems loading the project' };
+    },
+    async findWindow(pred) {
+      const wins = problemsOpen ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project', x: 100, y: 100, w: 400, h: 200 }] : [];
+      return wins.find(pred) ?? null;
+    },
+    async guestPerCss() { return 1; },
+    clicks: 0,
+    keys: [],
+    async click() { this.clicks++; /* simulate click miss so Enter fallback must trigger */ },
+    async key(k) { this.keys.push(k); if (k === 'Enter') problemsOpen = false; },
+    async escape() { this.keys.push('Escape'); problemsOpen = false; },
+    async waitFor(pred) { return await pred(); },
+  };
+  const opened = await waitProjectOpen(guest, 'Welcome to FL Studio - in trial mode', 2000, { settleMs: 15, quietMs: 60, pollMs: 5 });
+  assert.equal(opened.opened, true);
+  assert.equal(problemsOpen, true, 'must not return before transient running gap finishes and TMissingPluginsForm appears');
+
+  const closed = await dismissProblems(guest, { waitMs: 50, pollMs: 5 });
+  assert.equal(closed, true);
+  assert.equal(guest.clicks, 1);
+  assert.deepEqual(guest.keys, ['Enter']);
+  assert.equal(problemsOpen, false);
 });
