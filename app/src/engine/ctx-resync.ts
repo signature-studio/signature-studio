@@ -1,7 +1,7 @@
 // A 2D canvas can lose its context (the GPU process crashed or was reset, Chrome's `contextlost` / `contextrestored` events; decision 0201). The canvas is then drawn on no longer, and when the context comes back it is
 // EMPTY: what the page showed is gone, and nothing but the engine's own next write would bring it back. The engine's idle redraw writes only a 1-pixel strip of the main window, so even then the rest
 // stayed blank. So both events ask for a RESYNC: the Worker forgets what each sink was given (Presenter.forgetSeen), so that the next look sends every surface whole; with display method D the compositor reports the whole picture again
-// (fle_desk_resync, decision 0223).
+// (ss_desk_resync, decision 0223).
 
 /** the part of HTMLCanvasElement / OffscreenCanvas that is used */
 export interface ContextLossTarget {

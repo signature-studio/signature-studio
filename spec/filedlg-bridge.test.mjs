@@ -18,33 +18,33 @@ function bridge({ host = true } = {}) {
     setTimeout,
     Module: host ? { fleFileDlg(id, request) { requests.push({ id, request }); } } : {},
   };
-  vm.runInNewContext(fs.readFileSync(new URL('../lift/harness/web/filedlg/fle_filedlg_lib.js', import.meta.url), 'utf8'), scope);
+  vm.runInNewContext(fs.readFileSync(new URL('../lift/harness/web/filedlg/ss_filedlg_lib.js', import.meta.url), 'utf8'), scope);
   scope.FleFileDlg = lib.$FleFileDlg;
   return { lib, scope, texts, requests };
 }
 
 test('a pick is synchronous and returns at once, a second pick while one is pending gets CANCEL, and the answer is consumed once', async () => {
   const { lib, scope, texts, requests } = bridge();
-  assert.equal(lib.fle_filedlg_host_pick__async, undefined);
-  assert.equal(lib.fle_filedlg_host_pick(1), 0);
+  assert.equal(lib.ss_filedlg_host_pick__async, undefined);
+  assert.equal(lib.ss_filedlg_host_pick(1), 0);
   assert.equal(requests.length, 1);
-  assert.equal(texts.get(lib.fle_filedlg_host_pick(1)), 'CANCEL');
+  assert.equal(texts.get(lib.ss_filedlg_host_pick(1)), 'CANCEL');
   assert.equal(requests.length, 1);
-  assert.equal(await lib.fle_filedlg_host_poll(), 0);
+  assert.equal(await lib.ss_filedlg_host_poll(), 0);
   assert.equal(scope.Module.fleFileDlgAnswer(requests[0].id + 1, { ok: false }), false);
   assert.equal(scope.Module.fleFileDlgAnswer(requests[0].id, { ok: false }), true);
   assert.equal(scope.Module.fleFileDlgAnswer(requests[0].id, { ok: false }), false);
-  assert.equal(texts.get(await lib.fle_filedlg_host_poll()), 'CANCEL');
-  assert.equal(await lib.fle_filedlg_host_poll(), 0);
+  assert.equal(texts.get(await lib.ss_filedlg_host_poll()), 'CANCEL');
+  assert.equal(await lib.ss_filedlg_host_poll(), 0);
   assert.equal(scope.Module.fleFileDlgAnswer(requests[0].id, { ok: false }), false);
-  assert.equal(lib.fle_filedlg_host_pick(1), 0);
+  assert.equal(lib.ss_filedlg_host_pick(1), 0);
   assert.equal(requests.length, 2);
 });
 
 test('without a host nobody is asked: the answer is CANCEL at the first poll', async () => {
   const { lib, texts, requests } = bridge({ host: false });
-  assert.equal(lib.fle_filedlg_host_pick(1), 0);
-  assert.equal(texts.get(await lib.fle_filedlg_host_poll()), 'CANCEL');
+  assert.equal(lib.ss_filedlg_host_pick(1), 0);
+  assert.equal(texts.get(await lib.ss_filedlg_host_poll()), 'CANCEL');
   assert.equal(requests.length, 0);
 });
 
@@ -56,30 +56,30 @@ test('file reading leaves the picker pending until every byte is available', asy
     let first = true;
     return { read() { if (!first) return Promise.resolve({ done: true }); first = false; return new Promise(resolve => { complete = resolve; }); } };
   } }; } };
-  lib.fle_filedlg_host_pick(1);
+  lib.ss_filedlg_host_pick(1);
   scope.Module.fleFileDlgAnswer(requests[0].id, { ok: true, typeIndex: 1, items: [{ role: 'R', path: 'C:\\test.flp', file }] });
-  assert.equal(await lib.fle_filedlg_host_poll(), 0);
+  assert.equal(await lib.ss_filedlg_host_poll(), 0);
   complete({ done: false, value: bytes });
   await new Promise(resolve => setImmediate(resolve));
-  const answer = texts.get(await lib.fle_filedlg_host_poll());
+  const answer = texts.get(await lib.ss_filedlg_host_poll());
   const match = answer.match(/^OK\nTYPE\t1\nR\t(\d+)\t3\tC:\\test.flp$/);
   assert.ok(match, answer);
   assert.deepEqual(scope.HEAPU8.slice(Number(match[1]), Number(match[1]) + 3), bytes);
-  assert.equal(await lib.fle_filedlg_host_poll(), 0);
+  assert.equal(await lib.ss_filedlg_host_poll(), 0);
 });
 
 test('a poll yields a host task while the person has not answered', async () => {
   const { lib, scope, texts, requests } = bridge();
-  lib.fle_filedlg_host_pick(1);
+  lib.ss_filedlg_host_pick(1);
   let delivered = false;
   setTimeout(() => {
     delivered = true;
     scope.Module.fleFileDlgAnswer(requests[0].id, { ok: false });
   }, 0);
-  const answer = await lib.fle_filedlg_host_poll();
+  const answer = await lib.ss_filedlg_host_poll();
   assert.equal(delivered, true);
   assert.equal(texts.get(answer), 'CANCEL');
-  assert.equal(await lib.fle_filedlg_host_poll(), 0);
+  assert.equal(await lib.ss_filedlg_host_poll(), 0);
 });
 
 test('the wait loop of the C side gets the answer when guest sleeps only advance the virtual time', async () => {
@@ -91,12 +91,12 @@ test('the wait loop of the C side gets the answer when guest sleeps only advance
     else scope.Module.fleFileDlgAnswer(requests[0].id, { ok: false });
   };
   setTimeout(answerAfterThree, 0);
-  let ans = lib.fle_filedlg_host_pick(1);
+  let ans = lib.ss_filedlg_host_pick(1);
   assert.equal(ans, 0);
   let polls = 0, virtualMs = 0;
   while (ans === 0) {
-    virtualMs += 1;   // fle_thread_sleep("filedlg", 1): the virtual clock moves, no host task runs
-    ans = await lib.fle_filedlg_host_poll();
+    virtualMs += 1;   // ss_thread_sleep("filedlg", 1): the virtual clock moves, no host task runs
+    ans = await lib.ss_filedlg_host_poll();
     polls++;
     assert.ok(polls < 100, 'the answer never arrived');
   }

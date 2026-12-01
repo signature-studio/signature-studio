@@ -1,5 +1,5 @@
 // The names a WebAssembly module exports, read from its export section without compiling it (a 170 MB engine wasm is read for a few KB: the sections before the export section are skipped by their size).
-// Used by scripts/pack-assets.mjs to write `engine.desk: true` into a manifest only when the wasm really has the desktop compositor (fle_desk_compose, fle_desk_resync).
+// Used by scripts/pack-assets.mjs to write `engine.desk: true` into a manifest only when the wasm really has the desktop compositor (ss_desk_compose, ss_desk_resync).
 import fs from 'node:fs';
 
 function leb(buf, pos) {
@@ -54,7 +54,7 @@ export function wasmExportNames(file) {
   }
 }
 
-export const DESK_EXPORTS = ['fle_desk_compose', 'fle_desk_resync'];
+export const DESK_EXPORTS = ['ss_desk_compose', 'ss_desk_resync'];
 /** true when the wasm file exports the compositor's entry points */
 export function wasmHasDesk(file) {
   const names = new Set(wasmExportNames(file));

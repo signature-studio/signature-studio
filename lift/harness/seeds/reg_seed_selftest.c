@@ -3,11 +3,11 @@
  * checks run in one order: what an earlier check wrote is part of the state of the later ones (the comments say where it matters).
  *
  *   cd lift && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -I runtime -I harness \
- *       runtime/fle_vfs.c runtime/fle_reg.c runtime/fle_env.c runtime/fle_imports.c runtime/fle_modules.c runtime/fle_string.c \
+ *       runtime/ss_vfs.c runtime/ss_reg.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c \
  *       harness/seeds/reg_seed_selftest.c -o $OUT/reg_seed_selftest && $OUT/reg_seed_selftest <existing empty dir>
  *
  * Prints "ok <name>" or "FAIL <name>" per check; the exit code is the number of failures (0 = all passed). Expected values are written from the format
- * description in reg_seed.h and from the Microsoft pages cited in runtime/fle_reg.c (REG_SZ data are UTF-16 with the terminating NUL), not read back from
+ * description in reg_seed.h and from the Microsoft pages cited in runtime/ss_reg.c (REG_SZ data are UTF-16 with the terminating NUL), not read back from
  * the code under test. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -91,12 +91,12 @@ static uint32_t read_back(uint64_t root, const char *key, const char *name, uint
     uint32_t cb = cap, st;
     wide(k, key);
     wide(n, name);
-    st = (uint32_t)call_t(fle_imp_RegOpenKeyExW, root, (uint64_t)(uintptr_t)k, 0, 0x20019, (uint64_t)(uintptr_t)&h, 0);
+    st = (uint32_t)call_t(ss_imp_RegOpenKeyExW, root, (uint64_t)(uintptr_t)k, 0, 0x20019, (uint64_t)(uintptr_t)&h, 0);
     if (st != 0) return st;
-    st = (uint32_t)call_t(fle_imp_RegQueryValueExW, h, (uint64_t)(uintptr_t)n, 0, (uint64_t)(uintptr_t)type, (uint64_t)(uintptr_t)data,
+    st = (uint32_t)call_t(ss_imp_RegQueryValueExW, h, (uint64_t)(uintptr_t)n, 0, (uint64_t)(uintptr_t)type, (uint64_t)(uintptr_t)data,
                           (uint64_t)(uintptr_t)&cb);
     *size = cb;
-    call_t(fle_imp_RegCloseKey, h, 0, 0, 0, 0, 0);
+    call_t(ss_imp_RegCloseKey, h, 0, 0, 0, 0, 0);
     return st;
 }
 
@@ -152,7 +152,7 @@ int main(int argc, char **argv)
                "HKLM\\Software\\Test\\Sub\tEmptyText\tREG_SZ\t\n");
     path_of(p1, sizeof p1, dir, "good.tsv");
     set_pattern();
-    fle_set_last_error(77);
+    ss_set_last_error(77);
     check(run_list(p1) == 0, "good list: returns 0");
     check(pattern_intact(), "good list: R[] put back");
     st = read_back(0xFFFFFFFF80000001ull, "Software\\Image-Line\\Shared\\Paths", "Shared data", &type, &size, data, sizeof data);
@@ -175,7 +175,7 @@ int main(int argc, char **argv)
     check(st == 0 && type == 1 && size == 2 && data[0] == 0 && data[1] == 0, "empty REG_SZ text is the NUL only");
     st = read_back(0xFFFFFFFF80000001ull, "Software\\Test", "Count", &type, &size, data, sizeof data);
     check(st == 2, "HKCU did not get the HKLM keys");
-    fle_imp_GetLastError();
+    ss_imp_GetLastError();
     check((uint32_t)R[0] == 0, "the last error is 0 after a good list (it was 77 before)");
 
     /* two lists in one variable, separated by ':' */

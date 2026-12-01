@@ -54,7 +54,7 @@ ok "deploy-lint: actual repo app-ci.yml passes" "$(rc bash "$g/deploy-lint.sh" "
 ok "deploy-lint: actual repo setup-r2 action.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/actions/setup-r2/action.yml")" 0
 
 # 2. scan.sh tests (vendor, cfhex, cfhost, python, mask, wranglergen, --redact)
-mkdir -p "$T/app" "$T/app/src" "$T/lift/crates/fe-lift/tests" "$T/.github/workflows" "$T/tools" "$T/spec" "$T/pm-work"
+mkdir -p "$T/app" "$T/app/src" "$T/lift/crates/ss-lift/tests" "$T/.github/workflows" "$T/tools" "$T/spec" "$T/pm-work"
 v1=anthr; v2=opic
 hx=0123456789abcdef; hx="$hx$hx"; hs="x.r2.cloudflare"; hs="${hs}storage.com"
 printf 'by %s%s\n' "$v1" "$v2" > "$T/app/a.txt"; ( cd "$T" && ok "scan: vendor detected" "$(rc bash "$g/scan.sh" app/a.txt)" 1 )
@@ -62,8 +62,8 @@ printf 'run: python3 x.py\n' > "$T/app/b.txt"; ( cd "$T" && ok "scan: python in 
 printf 'ok text\n' > "$T/app/d.txt"; ( cd "$T" && ok "scan: clean file passes" "$(rc bash "$g/scan.sh" app/d.txt)" 0 )
 printf 'by %s%s\n' "$v1" "$v2" > "$T/app/r5.txt"; ( cd "$T" && ok "scan --redact: redacts vendor and passes" "$(rc bash "$g/scan.sh" --redact app/r5.txt)/$(grep -c "$v1$v2" app/r5.txt)" "0/0" )
 printf 'const id = "%s";\n' "$hx" > "$T/app/src/x.ts"; ( cd "$T" && ok "scan: cfhex detected in app/src" "$(rc bash "$g/scan.sh" app/src/x.ts)" 1 )
-printf 'let data = "%s";\n' "$hx" > "$T/lift/crates/fe-lift/tests/x.rs"; ( cd "$T" && ok "scan: cfhex allowed in crate tests/*.rs" "$(rc bash "$g/scan.sh" lift/crates/fe-lift/tests/x.rs)" 0 )
-printf 'let _ = Command::new("python3");\n' > "$T/lift/crates/fe-lift/tests/py.rs"; ( cd "$T" && ok "scan: python allowed in crate verification tests/*.rs" "$(rc bash "$g/scan.sh" lift/crates/fe-lift/tests/py.rs)" 0 )
+printf 'let data = "%s";\n' "$hx" > "$T/lift/crates/ss-lift/tests/x.rs"; ( cd "$T" && ok "scan: cfhex allowed in crate tests/*.rs" "$(rc bash "$g/scan.sh" lift/crates/ss-lift/tests/x.rs)" 0 )
+printf 'let _ = Command::new("python3");\n' > "$T/lift/crates/ss-lift/tests/py.rs"; ( cd "$T" && ok "scan: python allowed in crate verification tests/*.rs" "$(rc bash "$g/scan.sh" lift/crates/ss-lift/tests/py.rs)" 0 )
 printf 'run: echo "::add-mask::a"\n' > "$T/.github/workflows/mk.yml"; ( cd "$T" && ok "scan: add-mask detected in workflows" "$(rc bash "$g/scan.sh" .github/workflows/mk.yml)" 1 )
 printf 'cat <<EOT > app/wrangler.jsonc\n' > "$T/tools/w.txt"; ( cd "$T" && ok "scan: wrangler write detected" "$(rc bash "$g/scan.sh" tools/w.txt)" 1 )
 printf 'const t = readFileSync("app/wrangler.jsonc");\n' > "$T/tools/r.txt"; ( cd "$T" && ok "scan: wrangler read allowed" "$(rc bash "$g/scan.sh" tools/r.txt)" 0 )
@@ -97,11 +97,25 @@ for bad_tok in \
   'fleAudioSab' \
   'stop.lastFle' \
   'FruityEngine' \
-  'fruity: == stop: exit code 1'
+  'fruity: == stop: exit code 1' \
+  'fle_stop' \
+  'FLE_VFS_SEED' \
+  'fe-build' \
+  'fe-wasmgen' \
+  'fe-interp' \
+  '--fle-args' \
+  'rust-fe-build'
 do
   printf 'const x = "%s";\n' "$bad_tok" > "$T/tools/bad-fl.mjs"
   ( cd "$T" && ok "scan: L-104 blocks legacy token ($bad_tok)" "$(rc bash "$g/scan.sh" tools/bad-fl.mjs)" 1 )
 done
+mkdir -p "$T/lift/runtime" "$T/lift/crates/fe-build/src" "$T/lift/plugins/fruity-balance"
+for bad_path in lift/runtime/fle_new.c lift/harness/fruity_new.c lift/crates/fe-build/src/x.rs; do
+  printf 'int ok = 1;\n' > "$T/$bad_path"
+  ( cd "$T" && ok "scan: L-104 Phase B blocks legacy filename ($bad_path)" "$(rc bash "$g/scan.sh" "$bad_path")" 1 )
+done
+printf 'key\tguest\n' > "$T/lift/plugins/fruity-balance/plugin.tsv"
+( cd "$T" && ok "scan: L-104 Phase B allows lift/plugins/fruity-*/ stock plugin dir" "$(rc bash "$g/scan.sh" lift/plugins/fruity-balance/plugin.tsv)" 0 )
 printf '<title>FL Studio</title>\n' > "$T/app/index.html"
 ( cd "$T" && ok "scan: L-104 blocks FL Studio in app/index.html" "$(rc bash "$g/scan.sh" app/index.html)" 1 )
 printf 'const msg = "FL Studio";\n' > "$T/app/src/ui/x.ts"
@@ -136,6 +150,13 @@ cm() { git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q --allow-empty -
   cm base
   printf 'int x;\nchar *p = getenv("FOO");\n' > "$R/lift/runtime/a.c"; cm c-flag
   ( cd "$R" && ok "flags: new getenv detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
+
+  # Pure net-zero FLE_* -> SS_* getenv rename (including across file rename) passes; adding an extra getenv alongside a rename still fails
+  rm -f "$R/lift/runtime/a.c"
+  printf 'int x;\nchar *p = getenv("SS_FOO");\n' > "$R/lift/runtime/ss_a.c"; cm c-flag-rename
+  ( cd "$R" && ok "flags: net-zero getenv rename across file rename passes" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 0 )
+  printf 'int x;\nchar *p = getenv("SS_FOO");\nchar *q = getenv("SS_BAR");\n' > "$R/lift/runtime/ss_a.c"; cm c-flag-extra
+  ( cd "$R" && ok "flags: net-new getenv alongside existing getenv detected" "$(rc bash "$g/flags.sh" HEAD~1 HEAD)" 1 )
 
   # Protected deletion detection (--diff-filter=AMD)
   git -C "$R" rm -q app/src/files/explorer.ts; cm c-del-opfs

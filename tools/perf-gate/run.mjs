@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // tools/perf-gate/run.mjs — Always-On GitHub Actions Performance Regression Gate (L-105).
 // Runs 3 suites against local production delivery (wrangler dev --local + Access proxy) in headless Chromium:
-//   1. P1 Boot & Size: build-stats.json / manifest .br sizes, AOT coverage, 3x cold-profile first_pixel & engine_idle, boot fe-interp budget.
-//   2. P2 Interactive UI & Drag: Playlist drag, Piano Roll drag, Channel Rack Mute/Solo LED fade, menu latency, tear/edge checks, fe-interp delta.
+//   1. P1 Boot & Size: build-stats.json / manifest .br sizes, AOT coverage, 3x cold-profile first_pixel & engine_idle, boot ss-interp budget.
+//   2. P2 Interactive UI & Drag: Playlist drag, Piano Roll drag, Channel Rack Mute/Solo LED fade, menu latency, tear/edge checks, ss-interp delta.
 //   3. P3 Real-Time Audio: Basic 808 with limiter 4-channel drum beat (Kick/Clap/Hat/Snare + Limiter) 15s playback (5s steady + 10s 200Hz mouse/UI load) — 0 underruns, 0 gaps, 0 lateWriteLost, ASIO CPU %.
 // Usage: node tools/perf-gate/run.mjs [--baseline FILE] [--summary FILE] [--out FILE] [--runs N]
 import crypto from 'node:crypto';

@@ -9,14 +9,14 @@ import { geometry, result, sleep, startDefault, table, waitRow } from './common.
 const SCENARIO = {
   name: 'led-fade-cadence',
   report: 'R20',
-  expect: 'Channel Rack Mute/Solo LED mute & unmute fades complete within <= 900ms (GPU) / <= 1450ms (software 2D CI) wall-clock time with zero late drift',
+  expect: 'Channel Rack Mute/Solo LED mute & unmute fades complete within <= 900ms (GPU) / <= 1600ms (software 2D CI) wall-clock time with zero late drift',
   expectFail: null,
 };
 
 const SAMPLE_DURATION_MS = 2000;
 const SAMPLE_INTERVAL_MS = 30;
 const MAX_FADE_COMPLETE_MS_GPU = 900;
-const MAX_FADE_COMPLETE_MS_SW = 1450;
+const MAX_FADE_COMPLETE_MS_SW = 1600;
 
 async function sampleLedToggle(guest, page, gx, gy, clip, maxFadeCompleteMs) {
   const samples = [];

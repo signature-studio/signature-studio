@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Issue #1379: the SizeOfImage of each plugin DLL of the installer, the input of the layout test of fe-build (plugins.rs). Usage:
+// Issue #1379: the SizeOfImage of each plugin DLL of the installer, the input of the layout test of ss-build (plugins.rs). Usage:
 //   node tools/plugin-layout/image-sizes.mjs > inputs/plugin-image-sizes.tsv
 // Input: inputs/plugin-classes.tsv (the installer's DLLs: path, size, SHA-256) and the installer's tree lift/out-app/host (extracted by
 // app/scripts/extract-installer.mjs; not committed). The DLLs of the tree are matched by SHA-256 with the rows; a row without a DLL of the tree is left out

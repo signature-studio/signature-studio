@@ -1,9 +1,9 @@
-/* Self-test of the lazy files of the virtual volume (decision 0314): lift/runtime/fle_vfs.c (fle_vfs_put_lazy_file and the copy-on-write sites) and lift/harness/vfs_lazy.h (the FLVFSIX1 reader, reached through the seed list's "@lazy:" row).
+/* Self-test of the lazy files of the virtual volume (decision 0314): lift/runtime/ss_vfs.c (ss_vfs_put_lazy_file and the copy-on-write sites) and lift/harness/vfs_lazy.h (the FLVFSIX1 reader, reached through the seed list's "@lazy:" row).
  * Links the virtual file system of the runtime and nothing of the lifted code. Writes only into the directory that is its first argument (which must exist). The index it reads is made by this file (a small writer of the
  * grammar in the decision); the streams are plain files of known bytes.
  *
  *   cd lift && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -fsanitize=address,undefined -I runtime -I harness \
- *       runtime/fle_vfs.c runtime/fle_reg.c runtime/fle_env.c runtime/fle_imports.c runtime/fle_modules.c runtime/fle_string.c \
+ *       runtime/ss_vfs.c runtime/ss_reg.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c \
  *       harness/seeds/vfs_lazy_selftest.c -o $OUT/vfs_lazy_selftest && $OUT/vfs_lazy_selftest <existing empty dir>
  *
  * Prints "ok <name>" or "FAIL <name>" per check; the exit code is the number of failures (0 = all passed). The expected bytes come from the formula byte(p) = (p * 13 + 7) & 0xff of the position p in a stream, not from the code under test.
@@ -169,28 +169,28 @@ static void build_index(wbuf *w, const iopt *o)
 
 static uint64_t open_ro(const uint16_t *w)
 {
-    return VS_CALL(fle_imp_CreateFileW, VS_A(w), 0x80000000u, 1, 0, 3, 0x80, 0);
+    return VS_CALL(ss_imp_CreateFileW, VS_A(w), 0x80000000u, 1, 0, 3, 0x80, 0);
 }
 
 static uint64_t open_rw(const uint16_t *w)
 {
-    return VS_CALL(fle_imp_CreateFileW, VS_A(w), 0xC0000000u, 0, 0, 3, 0x80, 0);
+    return VS_CALL(ss_imp_CreateFileW, VS_A(w), 0xC0000000u, 0, 0, 3, 0x80, 0);
 }
 
 static uint32_t attrs_of(const uint16_t *w)
 {
-    return (uint32_t)VS_CALL(fle_imp_GetFileAttributesW, VS_A(w));
+    return (uint32_t)VS_CALL(ss_imp_GetFileAttributesW, VS_A(w));
 }
 
 static long read_all(const uint16_t *w, uint8_t *buf, size_t cap)
 {
     uint64_t h = open_ro(w);
     uint32_t n = 0, size;
-    if (h == FLE_INVALID_HANDLE_VALUE) return -1;
-    size = (uint32_t)VS_CALL(fle_imp_GetFileSize, h, 0);
+    if (h == SS_INVALID_HANDLE_VALUE) return -1;
+    size = (uint32_t)VS_CALL(ss_imp_GetFileSize, h, 0);
     if (size > cap) return -1;
-    if (size && (VS_CALL(fle_imp_ReadFile, h, VS_A(buf), size, VS_A(&n), 0) != 1 || n != size)) { VS_CALL(fle_imp_CloseHandle, h); return -1; }
-    VS_CALL(fle_imp_CloseHandle, h);
+    if (size && (VS_CALL(ss_imp_ReadFile, h, VS_A(buf), size, VS_A(&n), 0) != 1 || n != size)) { VS_CALL(ss_imp_CloseHandle, h); return -1; }
+    VS_CALL(ss_imp_CloseHandle, h);
     return (long)size;
 }
 
@@ -291,7 +291,7 @@ int main(int argc, char **argv)
 
     /* ---- the dry check: good, then every refusal ---- */
     check(quiet_parse(&ix, NULL) == 0, "the index is accepted");
-    check(fle_vfs_lazy_files(NULL) == 0, "the check touches nothing: no lazy file yet");
+    check(ss_vfs_lazy_files(NULL) == 0, "the check touches nothing: no lazy file yet");
     {
         static const struct { const char *name; iopt o; const char *mount; } bad[] = {
             { "17 streams", { .extra_streams = 15, .stream_of_last = -1 }, NULL },
@@ -340,7 +340,7 @@ int main(int argc, char **argv)
         }
         check(flips_ok, "no single-byte change of the index makes the reader fail by crashing");
     }
-    check(attrs_of(u"C:\\Program Files") == FLE_INVALID_FILE_ATTRIBUTES, "after the refusals the volume is still empty");
+    check(attrs_of(u"C:\\Program Files") == SS_INVALID_FILE_ATTRIBUTES, "after the refusals the volume is still empty");
 
     /* ---- load through the seed list: the eager row first, then the index ---- */
     setenv(VFS_SEED_ENV, list, 1);
@@ -352,8 +352,8 @@ int main(int argc, char **argv)
         check(vfs_seed_from_env() == 0, "the list with the @lazy row loads");
         check(memcmp(save, R, sizeof save) == 0, "R[] put back");
     }
-    fle_vfs_lazy_set_reader(counting_reader, NULL);
-    lz = fle_vfs_lazy_files(&lazy_bytes);
+    ss_vfs_lazy_set_reader(counting_reader, NULL);
+    lz = ss_vfs_lazy_files(&lazy_bytes);
     check(lz == 4 && lazy_bytes == 10u + 5u + 3000u + 10000u, "4 lazy files (a.txt, the Japanese name, b.bin, big.dat; zero.bin is an ordinary empty file and eager.txt came from the list): count and bytes");
     check(fetched_calls == 0, "loading fetched nothing from the streams");
     check((attrs_of(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Empty folder") & 0x10u) != 0, "the empty directory exists");
@@ -363,7 +363,7 @@ int main(int argc, char **argv)
 
     /* times and sizes through GetFileAttributesExW */
     memset(attr_data, 0, sizeof attr_data);
-    check(VS_CALL(fle_imp_GetFileAttributesExW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat"), 0, VS_A(attr_data)) == 1, "GetFileAttributesExW(big.dat)");
+    check(VS_CALL(ss_imp_GetFileAttributesExW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat"), 0, VS_A(attr_data)) == 1, "GetFileAttributesExW(big.dat)");
     {
         uint64_t wt, ct;
         uint32_t lo, hi;
@@ -379,7 +379,7 @@ int main(int argc, char **argv)
     fetched_calls = fetched_bytes = 0;
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat", back, sizeof back);
     check(n == 10000 && is_pattern(back, 10000, 0), "big.dat reads back (stream 1 offset 0)");
-    check(fetched_bytes == 10000 && fle_vfs_lazy_files(NULL) == 4, "reading asked the host for exactly the bytes read, and the file stayed lazy");
+    check(fetched_bytes == 10000 && ss_vfs_lazy_files(NULL) == 4, "reading asked the host for exactly the bytes read, and the file stayed lazy");
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\b.bin", back, sizeof back);
     check(n == 3000 && is_pattern(back, 3000, 10u + 0u + 5u + 7u), "b.bin reads back (stream 0, after a.txt, zero.bin, the Japanese name and eager.txt)");
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\日本語.txt", back, sizeof back);
@@ -394,35 +394,35 @@ int main(int argc, char **argv)
         int ok = 1;
         uint64_t pos = 0;
         long lo = 1234;
-        VS_CALL(fle_imp_SetFilePointer, h, (uint64_t)lo, 0, 0);
+        VS_CALL(ss_imp_SetFilePointer, h, (uint64_t)lo, 0, 0);
         fetched_calls = fetched_bytes = 0;
         while (pos + 1234 < 10000) {
             uint32_t want = 777;
             if (pos + 1234 + want > 10000) want = (uint32_t)(10000 - pos - 1234);
-            if (VS_CALL(fle_imp_ReadFile, h, VS_A(back), want, VS_A(&got), 0) != 1 || got != want || !is_pattern(back, want, pos + 1234)) { ok = 0; break; }
+            if (VS_CALL(ss_imp_ReadFile, h, VS_A(back), want, VS_A(&got), 0) != 1 || got != want || !is_pattern(back, want, pos + 1234)) { ok = 0; break; }
             pos += want;
         }
         check(ok && pos + 1234 == 10000, "big.dat read in 777-byte pieces from offset 1234");
-        VS_CALL(fle_imp_ReadFile, h, VS_A(back), 10, VS_A(&got), 0);
+        VS_CALL(ss_imp_ReadFile, h, VS_A(back), 10, VS_A(&got), 0);
         check(R[0] == 1 && got == 0, "a read at the end answers 1 with 0 bytes (decision 0206)");
     }
-    VS_CALL(fle_imp_CloseHandle, h);
+    VS_CALL(ss_imp_CloseHandle, h);
 
     /* copy: lazy to lazy, nothing fetched */
     fetched_calls = fetched_bytes = 0;
-    check(VS_CALL(fle_imp_CopyFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat"), VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\copy.dat"), 1) == 1, "CopyFileW of a lazy file");
-    check(fetched_calls == 0 && fle_vfs_lazy_files(NULL) == 5, "the copy is lazy and fetched nothing");
+    check(VS_CALL(ss_imp_CopyFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat"), VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\copy.dat"), 1) == 1, "CopyFileW of a lazy file");
+    check(fetched_calls == 0 && ss_vfs_lazy_files(NULL) == 5, "the copy is lazy and fetched nothing");
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\copy.dat", back, sizeof back);
     check(n == 10000 && is_pattern(back, 10000, 0), "the copy reads as the original");
 
     /* write: copy-on-write of the whole file, the stream file stays as it is */
     h = open_rw(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\copy.dat");
-    VS_CALL(fle_imp_SetFilePointer, h, 2, 0, 0);
+    VS_CALL(ss_imp_SetFilePointer, h, 2, 0, 0);
     fetched_calls = fetched_bytes = 0;
     cnt = 0;
-    check(VS_CALL(fle_imp_WriteFile, h, VS_A("XYZ"), 3, VS_A(&cnt), 0) == 1 && cnt == 3, "WriteFile into a lazy file");
-    check(fetched_bytes == 10000 && fle_vfs_lazy_files(NULL) == 4, "the write read the whole file once and it is ordinary now");
-    VS_CALL(fle_imp_CloseHandle, h);
+    check(VS_CALL(ss_imp_WriteFile, h, VS_A("XYZ"), 3, VS_A(&cnt), 0) == 1 && cnt == 3, "WriteFile into a lazy file");
+    check(fetched_bytes == 10000 && ss_vfs_lazy_files(NULL) == 4, "the write read the whole file once and it is ordinary now");
+    VS_CALL(ss_imp_CloseHandle, h);
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\copy.dat", back, sizeof back);
     check(n == 10000 && memcmp(back + 2, "XYZ", 3) == 0 && is_pattern(back, 2, 0) && is_pattern(back + 5, 9995, 5), "the written file: 3 bytes changed, the rest as it was");
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat", back, sizeof back);
@@ -437,42 +437,42 @@ int main(int argc, char **argv)
         if (f) fclose(f);
     }
 
-    /* SetEndOfFile (fle_vfs_file_set_end), CREATE_ALWAYS (truncate), delete, peek, move */
+    /* SetEndOfFile (ss_vfs_file_set_end), CREATE_ALWAYS (truncate), delete, peek, move */
     h = open_rw(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\b.bin");
-    VS_CALL(fle_imp_SetFilePointer, h, 100, 0, 0);
-    check(fle_vfs_file_set_end("t", h) == 1, "SetEndOfFile on a lazy file");
-    VS_CALL(fle_imp_CloseHandle, h);
+    VS_CALL(ss_imp_SetFilePointer, h, 100, 0, 0);
+    check(ss_vfs_file_set_end("t", h) == 1, "SetEndOfFile on a lazy file");
+    VS_CALL(ss_imp_CloseHandle, h);
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\b.bin", back, sizeof back);
     check(n == 100 && is_pattern(back, 100, 22), "b.bin cut to 100 bytes keeps its first bytes");
-    h = VS_CALL(fle_imp_CreateFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\a.txt"), 0x40000000u, 0, 0, 2, 0x80, 0);
-    check(h != FLE_INVALID_HANDLE_VALUE, "CREATE_ALWAYS on a lazy file");
-    VS_CALL(fle_imp_CloseHandle, h);
+    h = VS_CALL(ss_imp_CreateFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\a.txt"), 0x40000000u, 0, 0, 2, 0x80, 0);
+    check(h != SS_INVALID_HANDLE_VALUE, "CREATE_ALWAYS on a lazy file");
+    VS_CALL(ss_imp_CloseHandle, h);
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\a.txt", back, sizeof back);
     check(n == 0, "a.txt is empty after CREATE_ALWAYS");
-    check(fle_vfs_lazy_files(NULL) == 2, "lazy files left: big.dat and the Japanese name");
-    check(VS_CALL(fle_imp_MoveFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat"), VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\moved.dat")) == 1, "MoveFileW of a lazy file");
+    check(ss_vfs_lazy_files(NULL) == 2, "lazy files left: big.dat and the Japanese name");
+    check(VS_CALL(ss_imp_MoveFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\big.dat"), VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\moved.dat")) == 1, "MoveFileW of a lazy file");
     n = read_all(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\moved.dat", back, sizeof back);
     check(n == 10000 && is_pattern(back, 10000, 0), "the moved file reads as before");
     {
         const uint8_t *data = NULL;
         uint64_t sz = 0;
-        check(fle_vfs_peek_file(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\moved.dat", &data, &sz) == 1 && sz == 10000 && data && is_pattern(data, 10000, 0), "fle_vfs_peek_file on a lazy file gives the bytes");
-        check(fle_vfs_lazy_files(NULL) == 1, "the peek made the file ordinary");
+        check(ss_vfs_peek_file(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\moved.dat", &data, &sz) == 1 && sz == 10000 && data && is_pattern(data, 10000, 0), "ss_vfs_peek_file on a lazy file gives the bytes");
+        check(ss_vfs_lazy_files(NULL) == 1, "the peek made the file ordinary");
     }
-    check(VS_CALL(fle_imp_DeleteFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\日本語.txt")) == 0, "DeleteFileW of a READONLY lazy file fails (as for any read-only file)");
-    check(VS_CALL(fle_imp_SetFileAttributesW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\日本語.txt"), 0x80) == 1, "SetFileAttributesW(NORMAL) on a lazy file");
-    check(VS_CALL(fle_imp_DeleteFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\日本語.txt")) == 1, "DeleteFileW of a lazy file");
-    check(fle_vfs_lazy_files(NULL) == 0, "no lazy file is left");
+    check(VS_CALL(ss_imp_DeleteFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\日本語.txt")) == 0, "DeleteFileW of a READONLY lazy file fails (as for any read-only file)");
+    check(VS_CALL(ss_imp_SetFileAttributesW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\日本語.txt"), 0x80) == 1, "SetFileAttributesW(NORMAL) on a lazy file");
+    check(VS_CALL(ss_imp_DeleteFileW, VS_A(u"C:\\Program Files\\Image-Line\\FL Studio 21\\Data\\Patches\\日本語.txt")) == 1, "DeleteFileW of a lazy file");
+    check(ss_vfs_lazy_files(NULL) == 0, "no lazy file is left");
 
     /* the time of a file the guest makes does not depend on the lazy entries */
-    h = VS_CALL(fle_imp_CreateFileW, VS_A(u"C:\\new.txt"), 0x40000000u, 0, 0, 1, 0x80, 0);
-    VS_CALL(fle_imp_CloseHandle, h);
+    h = VS_CALL(ss_imp_CreateFileW, VS_A(u"C:\\new.txt"), 0x40000000u, 0, 0, 1, 0x80, 0);
+    VS_CALL(ss_imp_CloseHandle, h);
     memset(attr_data, 0, sizeof attr_data);
-    VS_CALL(fle_imp_GetFileAttributesExW, VS_A(u"C:\\new.txt"), 0, VS_A(attr_data));
+    VS_CALL(ss_imp_GetFileAttributesExW, VS_A(u"C:\\new.txt"), 0, VS_A(attr_data));
     {
         uint64_t wt;
         memcpy(&wt, (char *)attr_data + 20, 8);
-        check(wt > FLE_VFS_CLOCK_START && wt < FLE_VFS_CLOCK_START + UINT64_C(100) * 10000000u, "a new file's time is within 100 s of the virtual clock's start (the 9 lazy entries did not move it)");
+        check(wt > SS_VFS_CLOCK_START && wt < SS_VFS_CLOCK_START + UINT64_C(100) * 10000000u, "a new file's time is within 100 s of the virtual clock's start (the 9 lazy entries did not move it)");
     }
 
     /* an index made by another tool, if given */

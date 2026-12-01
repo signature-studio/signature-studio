@@ -20,40 +20,40 @@ import {
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
 const rt = (f: string): string => fs.readFileSync(path.join(REPO, 'lift/runtime', f), 'utf8');
 
-describe('the layout is the one of lift/runtime/fle_appview.h (read from the file)', () => {
-  const h = rt('fle_appview.h'),
-    c = rt('fle_appview.c');
+describe('the layout is the one of lift/runtime/ss_appview.h (read from the file)', () => {
+  const h = rt('ss_appview.h'),
+    c = rt('ss_appview.c');
   const def = (n: string): number => Number(new RegExp(`#define ${n}\\s+(0x[0-9a-fA-F]+|\\d+)u?`).exec(h)?.[1]);
   it('magic, version, sizes and flag bits', () => {
-    expect(def('FLE_AV_MAGIC')).toBe(AV_MAGIC);
-    expect(def('FLE_AV_VERSION')).toBe(AV_VERSION);
-    expect(def('FLE_AV_CLASS_BYTES')).toBe(AV_CLASS_BYTES);
-    expect(def('FLE_AV_TITLE_BYTES')).toBe(AV_TITLE_BYTES);
-    expect(def('FLE_AV_W_VISIBLE')).toBe(W_VISIBLE);
-    expect(def('FLE_AV_W_ENABLED')).toBe(W_ENABLED);
-    expect(def('FLE_AV_W_TOPMOST')).toBe(W_TOPMOST);
-    expect(def('FLE_AV_W_ACTIVE')).toBe(W_ACTIVE);
-    expect(def('FLE_AV_W_FOCUS')).toBe(W_FOCUS);
-    expect(def('FLE_AV_W_CAPTURE')).toBe(W_CAPTURE);
+    expect(def('SS_AV_MAGIC')).toBe(AV_MAGIC);
+    expect(def('SS_AV_VERSION')).toBe(AV_VERSION);
+    expect(def('SS_AV_CLASS_BYTES')).toBe(AV_CLASS_BYTES);
+    expect(def('SS_AV_TITLE_BYTES')).toBe(AV_TITLE_BYTES);
+    expect(def('SS_AV_W_VISIBLE')).toBe(W_VISIBLE);
+    expect(def('SS_AV_W_ENABLED')).toBe(W_ENABLED);
+    expect(def('SS_AV_W_TOPMOST')).toBe(W_TOPMOST);
+    expect(def('SS_AV_W_ACTIVE')).toBe(W_ACTIVE);
+    expect(def('SS_AV_W_FOCUS')).toBe(W_FOCUS);
+    expect(def('SS_AV_W_CAPTURE')).toBe(W_CAPTURE);
   });
   it('the C file asserts the offsets this reader uses', () => {
-    expect(c).toContain(`sizeof(fle_av_window) == ${AV_WINDOW_BYTES}`);
-    expect(c).toContain(`offsetof(fle_av_state, windows) == ${AV_HEADER_BYTES}`);
+    expect(c).toContain(`sizeof(ss_av_window) == ${AV_WINDOW_BYTES}`);
+    expect(c).toContain(`offsetof(ss_av_state, windows) == ${AV_HEADER_BYTES}`);
     expect(c).toMatch(
-      /offsetof\(fle_av_window, x\) == 16 && offsetof\(fle_av_window, style\) == 32 && offsetof\(fle_av_window, cls\) == 48 && offsetof\(fle_av_window, title\) == 80/,
+      /offsetof\(ss_av_window, x\) == 16 && offsetof\(ss_av_window, style\) == 32 && offsetof\(ss_av_window, cls\) == 48 && offsetof\(ss_av_window, title\) == 80/,
     );
     expect(c).toMatch(
-      /offsetof\(fle_av_state, seq\) == 16 && offsetof\(fle_av_state, cursor\) == 20 && offsetof\(fle_av_state, pointer_x\) == 32 && offsetof\(fle_av_state, n_windows\) == 44/,
+      /offsetof\(ss_av_state, seq\) == 16 && offsetof\(ss_av_state, cursor\) == 20 && offsetof\(ss_av_state, pointer_x\) == 32 && offsetof\(ss_av_state, n_windows\) == 44/,
     );
   });
   it('the struct declares the fields in the order the reader assumes', () => {
-    const win = /typedef struct \{([^}]*)\} fle_av_window;/.exec(h)?.[1] ?? '';
+    const win = /typedef struct \{([^}]*)\} ss_av_window;/.exec(h)?.[1] ?? '';
     expect(win.replace(/\s+/g, ' ')).toContain(
-      'uint32_t lid, hwnd, flags, owner_lid; int32_t x, y, width, height; uint32_t style, exstyle, thread, reserved; char cls[FLE_AV_CLASS_BYTES]; char title[FLE_AV_TITLE_BYTES];',
+      'uint32_t lid, hwnd, flags, owner_lid; int32_t x, y, width, height; uint32_t style, exstyle, thread, reserved; char cls[SS_AV_CLASS_BYTES]; char title[SS_AV_TITLE_BYTES];',
     );
-    const st = /typedef struct \{([^}]*)\} fle_av_state;/.exec(h)?.[1] ?? '';
+    const st = /typedef struct \{([^}]*)\} ss_av_state;/.exec(h)?.[1] ?? '';
     expect(st.replace(/\/\*.*?\*\//g, '').replace(/\s+/g, ' ')).toContain(
-      'uint32_t magic, version, entry_size, max_windows; uint32_t seq; uint32_t cursor; uint32_t cursor_idc; uint32_t cursor_shared; int32_t pointer_x, pointer_y; uint32_t pending_events; uint32_t n_windows; uint32_t screen_w, screen_h; uint32_t cursor_made; uint32_t reserved[2]; fle_av_window windows[FLE_AV_MAX_WINDOWS];',
+      'uint32_t magic, version, entry_size, max_windows; uint32_t seq; uint32_t cursor; uint32_t cursor_idc; uint32_t cursor_shared; int32_t pointer_x, pointer_y; uint32_t pending_events; uint32_t n_windows; uint32_t screen_w, screen_h; uint32_t cursor_made; uint32_t reserved[2]; ss_av_window windows[SS_AV_MAX_WINDOWS];',
     );
   });
 });

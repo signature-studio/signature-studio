@@ -15,7 +15,7 @@ const REQUIRED_DIRS = ['lift/out-app/host'];
 const OPTIONAL_DIRS = ['lift/out-app/host-extra', 'lift/out-app/external'];
 const OPTIONAL_FILE = /^blend2d-[0-9a-f]+\.tar\.gz$/;
 const LINK_FALLBACK = new Set(['EXDEV', 'EPERM', 'EMLINK', 'ENOTSUP', 'EACCES']);
-// build output that the engine build writes into the host tree on every build (fe-build, crates/fe-build/src/plugins.rs: the Plugin database): not an input, so it is not linked
+// build output that the engine build writes into the host tree on every build (ss-build, crates/ss-build/src/plugins.rs: the Plugin database): not an input, so it is not linked
 // (a link would make the base build write the working tree's files, and verify would report them). The base build writes its own copy.
 const GENERATED_DIRS = ['lift/out-app/host/lift/out-plugindb'];
 const isGenerated = (rel) => GENERATED_DIRS.some((g) => rel === g || rel.startsWith(`${g}/`));

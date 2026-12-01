@@ -1,5 +1,5 @@
 #!/bin/bash
-# mk-s3a-assets.sh [B2DIR]   (S3a sweep, 0312c 5c; ci1 0326). Makes assets-b2w{2,4,8,16}/ next to the kit's other assets dirs: the manifest of the B2 bundle with ONE change, engine.env FLE_WORKERS = n; the bundle's files are linked, not copied.
+# mk-s3a-assets.sh [B2DIR]   (S3a sweep, 0312c 5c; ci1 0326). Makes assets-b2w{2,4,8,16}/ next to the kit's other assets dirs: the manifest of the B2 bundle with ONE change, engine.env SS_WORKERS = n; the bundle's files are linked, not copied.
 # Reads and writes files only (no browser, no server, no build). The bundle must be the B2 bundle of mt3 (ss-engine-ci-8b2eb5d7); its SHA256SUMS is checked first.
 set -eu
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -12,12 +12,12 @@ for n in 2 4 8 16; do
   python3 - "$B2/manifest.json" "$a/manifest.json" "$n" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1])); n = sys.argv[3]
-assert 'FLE_WORKERS' not in m['engine']['env'], 'the B2 manifest already has FLE_WORKERS: ' + m['engine']['env']['FLE_WORKERS']
-m['engine']['env']['FLE_WORKERS'] = n
+assert 'SS_WORKERS' not in m['engine']['env'], 'the B2 manifest already has SS_WORKERS: ' + m['engine']['env']['SS_WORKERS']
+m['engine']['env']['SS_WORKERS'] = n
 json.dump(m, open(sys.argv[2], 'w'), indent=2)
 PY
   ln -sfn "$K/proj" "$a/proj"; [ -d "$K/proj-solo12" ] && ln -sfn "$K/proj-solo12" "$a/proj-solo12"
-  echo "assets-b2w$n: FLE_WORKERS=$n (only difference from $B2/manifest.json: $(diff <(python3 -c "import json;print(json.dumps(json.load(open('$B2/manifest.json')),indent=2,sort_keys=True))") <(python3 -c "import json;print(json.dumps(json.load(open('$a/manifest.json')),indent=2,sort_keys=True))") | grep -c '^[<>]') line(s))"
+  echo "assets-b2w$n: SS_WORKERS=$n (only difference from $B2/manifest.json: $(diff <(python3 -c "import json;print(json.dumps(json.load(open('$B2/manifest.json')),indent=2,sort_keys=True))") <(python3 -c "import json;print(json.dumps(json.load(open('$a/manifest.json')),indent=2,sort_keys=True))") | grep -c '^[<>]') line(s))"
 done
 # the control E13 (production): its assets dir exists (verify-bundle.sh fetch); it needs the link to the solo project too
 c=$K/assets-ss-engine-ci-0363b050; [ -d "$K/proj-solo12" ] && [ -d "$c" ] && ln -sfn "$K/proj-solo12" "$c/proj-solo12" || true

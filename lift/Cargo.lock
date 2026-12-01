@@ -3,35 +3,6 @@
 version = 4
 
 [[package]]
-name = "fe-build"
-version = "0.1.0"
-
-[[package]]
-name = "fe-decode"
-version = "0.1.0"
-dependencies = [
- "fe-pe",
- "iced-x86",
-]
-
-[[package]]
-name = "fe-pe"
-version = "0.1.0"
-
-[[package]]
-name = "fe-rt-rust"
-version = "0.1.0"
-
-[[package]]
-name = "fe-wasmgen"
-version = "0.1.0"
-dependencies = [
- "fe-decode",
- "fe-pe",
- "iced-x86",
-]
-
-[[package]]
 name = "iced-x86"
 version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -45,3 +16,32 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "ss-build"
+version = "0.1.0"
+
+[[package]]
+name = "ss-decode"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "ss-pe",
+]
+
+[[package]]
+name = "ss-pe"
+version = "0.1.0"
+
+[[package]]
+name = "ss-rt-rust"
+version = "0.1.0"
+
+[[package]]
+name = "ss-wasmgen"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "ss-decode",
+ "ss-pe",
+]

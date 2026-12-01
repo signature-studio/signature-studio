@@ -247,14 +247,14 @@ it('dispatches across multiple xmod_call plugins with zero JS frames (JSPI-safe)
     0,
     0,
     ...section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0]),
-    ...section(2, [2, ...str('env'), ...str('fle_xmod_dispatch_imp'), 0, 0, ...str('env'), ...str('pause'), 0, 1]),
+    ...section(2, [2, ...str('env'), ...str('ss_xmod_dispatch_imp'), 0, 0, ...str('env'), ...str('pause'), 0, 1]),
     ...section(3, [2, 0, 1]),
     ...section(7, [2, ...str('call_xmod'), 0, 2, ...str('cb'), 0, 3]),
     ...section(10, [2, 8, 0, 0x20, 0, 0x20, 1, 0x10, 0, 0x0b, 6, 0, 0x20, 0, 0x10, 1, 0x0b]),
   ]);
   const imports: WebAssembly.Imports = {
     env: {
-      fle_xmod_dispatch_imp: () => {
+      ss_xmod_dispatch_imp: () => {
         throw new Error('emscripten stub must be replaced');
       },
       pause: new jspi.Suspending(async (cp: number) => {
@@ -295,7 +295,7 @@ it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bo
     0,
     0,
     ...section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0]),
-    ...section(2, [2, ...str('env'), ...str('fle_xmod_dispatch_imp'), 0, 0, ...str('env'), ...str('cb_host'), 0, 1]),
+    ...section(2, [2, ...str('env'), ...str('ss_xmod_dispatch_imp'), 0, 0, ...str('env'), ...str('cb_host'), 0, 1]),
     ...section(3, [2, 0, 1]),
     ...section(7, [2, ...str('call_xmod'), 0, 2, ...str('cb'), 0, 3]),
     ...section(10, [2, 8, 0, 0x20, 0, 0x20, 1, 0x10, 0, 0x0b, 6, 0, 0x20, 0, 0x10, 1, 0x0b]),
@@ -313,7 +313,7 @@ it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bo
   );
   const imp1: WebAssembly.Imports = {
     env: {
-      fle_xmod_dispatch_imp: () => 0,
+      ss_xmod_dispatch_imp: () => 0,
       cb_host: () => {
         w1Hits++;
       },
@@ -335,7 +335,7 @@ it('syncs loaded xmod plugins across workers via SharedArrayBuffer descriptor bo
   );
   const imp2: WebAssembly.Imports = {
     env: {
-      fle_xmod_dispatch_imp: () => 0,
+      ss_xmod_dispatch_imp: () => 0,
       cb_host: () => {
         w2Hits++;
       },

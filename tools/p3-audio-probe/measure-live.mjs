@@ -454,7 +454,7 @@ async function until(fn, ms, what) {
   }
 }
 
-// the engine's Worker: the one whose global fleAudioWorkerState exists (fle_audio_transport.c); null when none has it
+// the engine's Worker: the one whose global fleAudioWorkerState exists (ss_audio_transport.c); null when none has it
 async function engineWorker(cdp, workers) {
   const expr = "typeof globalThis.fleAudioWorkerState === 'function'";
   for (const sid of workers) {

@@ -61,7 +61,7 @@ const ACTION_WAIT_MS = 3000;
 const OPEN_LIMIT_MS = 120000;
 const POLL_MS = 500;
 // a "== stop:" line is a stop, except "returned from entry": the harness prints that one when the entry returns, in a run that goes on (idle)
-// a guest thread that failed ("[js] fle thread N failed: ...", fle_thread_lib.js) is a stop too: the guest's threads stop answering
+// a guest thread that failed ("[js] fle thread N failed: ...", ss_thread_lib.js) is a stop too: the guest's threads stop answering
 const STOP_LINE = /^(?:sigengine: )?== stop: (?!returned from entry)|^\[js\] fle thread \d+ failed/;
 const STOP_LINES = /^(?:sigengine: == stop:|== stop:|fle: |sigengine: exit code|sigengine: runtime message|runtime message: |\[js\] fle thread \d+ failed)/;
 
@@ -88,7 +88,7 @@ export function parseWindows(text) {
     if (!m) return null;
     const cls = /class "([^"]*)"/.exec(m[8]);
     const cap = /(?:text|title) "([^"]*)"\s*$/.exec(m[8]);
-    // a top-level line has no "vis": the desk lists only the windows it draws (fle_desk.c build_desc), so such a line is visible
+    // a top-level line has no "vis": the desk lists only the windows it draws (ss_desk.c build_desc), so such a line is visible
     return { child: !!m[1], lid: Number(m[2]), parent: m[3] ? Number(m[3]) : null, x: Number(m[4]), y: Number(m[5]), w: Number(m[6]), h: Number(m[7]), cls: cls ? cls[1] : '', text: cap ? cap[1] : '', vis: m[1] ? /vis 1/.test(m[8]) : true };
   }).filter(Boolean);
 }

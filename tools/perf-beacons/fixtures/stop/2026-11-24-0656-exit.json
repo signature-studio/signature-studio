@@ -22,7 +22,7 @@
         "stop": {
           "lastEngine": "fle: StopFixture: the last fle line of a stop (synthetic fixture)",
           "stopLine": "== stop: SIGABRT (runtime abort, see runtime message)",
-          "abortKind": "fle_stop (a runtime message that names an API and the reason)",
+          "abortKind": "ss_stop (a runtime message that names an API and the reason)",
           "memoryBytes": 1114112000
         },
         "evidence": "first non-background pixel on a drawing surface (decision 0126): written by fixture into the surface of top-level window lid 3; function entries since the program began: 0"

@@ -53,7 +53,7 @@ export function toRgba(png) {
   return o;
 }
 
-// BGRX as the drawing surface of fle_raster.c holds it: B, G, R, X (X = 0)
+// BGRX as the drawing surface of ss_raster.c holds it: B, G, R, X (X = 0)
 export function toBgrx(png) {
   const n = png.width * png.height, o = Buffer.alloc(n * 4);
   for (let i = 0; i < n; i++) {

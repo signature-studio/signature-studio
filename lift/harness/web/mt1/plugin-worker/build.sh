@@ -1,7 +1,7 @@
 #!/bin/bash
 # The plugin-worker wasm of one external VST3 (app/src/plugins/plugin-worker.ts; #1367, Project Crucible M4-C):
 # <output>/vst-ext.wasm, the module (<output>/<name>.vst3, rebased to ImageBase 0x2000000), <output>/seed.tsv, and <output>/build.key.
-# Zero emcc, zero fe-lift: builds directly with bare clang + wasm-ld + fe-wasmgen + wasm-opt + wasm-merge.
+# Zero emcc, zero fe-lift: builds directly with bare clang + wasm-ld + ss-wasmgen + wasm-opt + wasm-merge.
 # usage: bash lift/harness/web/mt1/plugin-worker/build.sh <ott|serum2|vital> <installer dir> <output dir>
 set -u -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -43,9 +43,9 @@ compute_key() {
             "$VST/mkrows.sh" "$VST/mk_stubs.mjs" "$VST/mk_vst_tables.mjs" "$VST/imports-vst.txt" "$VST/ordinals-vst.txt" "$VST/win32-resp.txt" "$VST/vfs-seed-vst.tsv" "$VST/vst_hm.def" "$VST/vst_host.h" \
             "$VST3A"/vst_host3a.c "$VST3A"/vst_env3a.c "$VST3A"/vst3a_imp.c "$VST3A"/vst_stream3a.c "$VST3A"/vst_msg3a.c "$VST3A"/vst_exc3a.c "$VST3A/vst3a.h" "$VST3A/wraps.txt" \
             "$LIFT/harness/image.c" "$HYB1/hybrid_glue.c" \
-            "$RT"/fle_*.c "$RT"/fle_*.h \
-            "$LIFT/crates/fe-wasmgen/src"/*.rs "$LIFT/crates/fe-pe/src"/*.rs "$LIFT/crates/fe-decode/src"/*.rs \
-            "$LIFT/crates/fe-rt-rust/src"/*.rs "$LIFT/crates/fe-interp/src"/*.rs
+            "$RT"/ss_*.c "$RT"/ss_*.h \
+            "$LIFT/crates/ss-wasmgen/src"/*.rs "$LIFT/crates/ss-pe/src"/*.rs "$LIFT/crates/ss-decode/src"/*.rs \
+            "$LIFT/crates/ss-rt-rust/src"/*.rs "$LIFT/crates/ss-interp/src"/*.rs
         echo "$NAME $RMBASE m4c-direct-wasm-v2"
         cat "$HERE/seeds/$NAME.txt" 2> /dev/null || true
     } | sha256sum | cut -d' ' -f1
@@ -107,19 +107,19 @@ find_toolchain
 ST_CARGO_DIR="$RTCACHE_ROOT/cargo-st"
 (
     flock 9
-    cargo build --release --locked --manifest-path "$LIFT/Cargo.toml" -p fe-wasmgen -p fe-pe -p fe-decode > "$WORK/cargo.log" 2>&1 \
+    cargo build --release --locked --manifest-path "$LIFT/Cargo.toml" -p ss-wasmgen -p ss-pe -p ss-decode > "$WORK/cargo.log" 2>&1 \
         || { tail -20 "$WORK/cargo.log" >&2; exit 1; }
     CARGO_TARGET_DIR="$ST_CARGO_DIR" cargo rustc --release --locked --target wasm32-unknown-unknown \
-        --manifest-path "$LIFT/Cargo.toml" -p fe-rt-rust --lib -- \
+        --manifest-path "$LIFT/Cargo.toml" -p ss-rt-rust --lib -- \
         -C target-feature=+bulk-memory,+mutable-globals -C opt-level=s -C panic=abort -C codegen-units=1 -C strip=debuginfo \
         > "$WORK/cargo-rt.log" 2>&1 || { tail -20 "$WORK/cargo-rt.log" >&2; exit 1; }
     CARGO_TARGET_DIR="$ST_CARGO_DIR/interp" RUSTFLAGS="-C target-feature=+bulk-memory,+mutable-globals,+simd128 -C panic=abort" \
         cargo build --release --locked --target wasm32-unknown-unknown \
-        --manifest-path "$LIFT/crates/fe-interp/Cargo.toml" \
+        --manifest-path "$LIFT/crates/ss-interp/Cargo.toml" \
         > "$WORK/cargo-interp.log" 2>&1 || { tail -20 "$WORK/cargo-interp.log" >&2; exit 1; }
-) 9>"$RTCACHE_ROOT/cargo.lock" || fail tools "cargo build of fe-wasmgen/fe-pe/fe-decode/fe-rt-rust/fe-interp"
-RUST_RT_LIB="$ST_CARGO_DIR/wasm32-unknown-unknown/release/libfe_rt_rust.a"
-INTERP_LIB="$ST_CARGO_DIR/interp/wasm32-unknown-unknown/release/libfe_interp.a"
+) 9>"$RTCACHE_ROOT/cargo.lock" || fail tools "cargo build of ss-wasmgen/ss-pe/ss-decode/ss-rt-rust/ss-interp"
+RUST_RT_LIB="$ST_CARGO_DIR/wasm32-unknown-unknown/release/libss_rt_rust.a"
+INTERP_LIB="$ST_CARGO_DIR/interp/wasm32-unknown-unknown/release/libss_interp.a"
 
 stage check
 node "$ROOT/tools/external-inputs/check.mjs" "$INST" > "$WORK/check.json" 2> "$WORK/check.err" \
@@ -138,7 +138,7 @@ mkdir -p "$WORK/rows" "$WORK/src" "$WORK/hyb" "$WORK/h" "$WORK/link" "$WORK/out"
 stage rebase
 PE="$WORK/$NAME.2000000.vst3"
 rm -f "$PE"
-"$FE/fe-pe" rebase "$MOD" "$RMBASE" "$PE" > "$WORK/rebase.txt" 2>&1 || { cat "$WORK/rebase.txt" >&2; fail rebase "fe-pe rebase"; }
+"$FE/ss-pe" rebase "$MOD" "$RMBASE" "$PE" > "$WORK/rebase.txt" 2>&1 || { cat "$WORK/rebase.txt" >&2; fail rebase "ss-pe rebase"; }
 
 stage wasmgen-n0
 bash "$VST/mkrows.sh" "$WORK/rows/hm.txt" || fail wasmgen-n0 "mkrows.sh"
@@ -147,23 +147,23 @@ node "$VST/mk_stubs.mjs" "$PE" - "$VST/imports-vst.txt" "$RT" \
     || fail wasmgen-n0 "mk_stubs.mjs"
 { grep -v '^#' "$VST/imports-vst.txt"; cat "$WORK/rows/stub-rows.txt"; } > "$WORK/rows/imports.txt"
 cat "$WORK/rows/hm.txt" "$WORK/rows/ord-rows.txt" > "$WORK/rows/host-rows.txt"
-"$FE/fe-decode" reloc-seeds "$PE" --not-function > "$WORK/rows/reloc-seeds.txt" || fail wasmgen-n0 "fe-decode reloc-seeds"
+"$FE/ss-decode" reloc-seeds "$PE" --not-function > "$WORK/rows/reloc-seeds.txt" || fail wasmgen-n0 "ss-decode reloc-seeds"
 grep -hv "^#" "$WORK/rows/reloc-seeds.txt" "$HERE/seeds/$NAME.txt" 2> /dev/null | sort -u > "$WORK/rows/seeds.txt" || true
 
 # All wasm-ld --wrap flags (from wraps.txt + VST3 worker wraps)
-WRAPS_FIXED="--wrap=fle_imp_LoadLibraryExW --wrap=fle_imp_LoadLibraryW --wrap=fle_imp_LoadLibraryA --wrap=fle_imp_GetModuleHandleExW --wrap=fle_imp_CreateWindowExW --wrap=fle_imp_CreateFileW --wrap=fle_imp_GetFileType --wrap=fle_imp_FormatMessageW --wrap=fle_imp_SetFilePointerEx --wrap=fle_imp_LockResource --wrap=fle_imp_CreateThread --wrap=fle_imp_RaiseException"
+WRAPS_FIXED="--wrap=ss_imp_LoadLibraryExW --wrap=ss_imp_LoadLibraryW --wrap=ss_imp_LoadLibraryA --wrap=ss_imp_GetModuleHandleExW --wrap=ss_imp_CreateWindowExW --wrap=ss_imp_CreateFileW --wrap=ss_imp_GetFileType --wrap=ss_imp_FormatMessageW --wrap=ss_imp_SetFilePointerEx --wrap=ss_imp_LockResource --wrap=ss_imp_CreateThread --wrap=ss_imp_RaiseException"
 WRAPS_FILE=$(tr '\n' ' ' < "$VST3A/wraps.txt" | sed 's/-Wl,//g')
 WRAPS_ALL="$WRAPS_FIXED $WRAPS_FILE"
 
 node "$VST/mk_vst_tables.mjs" c-imports "$PE" "$VST/win32-resp.txt" "$WORK/rows/imports.txt" "$WORK/rows/ord-rows.txt" "$WRAPS_ALL" "$WORK/rows/c-imports.txt" \
     || fail wasmgen-n0 "mk_vst_tables c-imports"
 
-"$FE/fe-wasmgen" "$PE" "$WORK/hyb/n0.wasm" --pdata --seeds "$WORK/rows/seeds.txt" \
+"$FE/ss-wasmgen" "$PE" "$WORK/hyb/n0.wasm" --pdata --seeds "$WORK/rows/seeds.txt" \
     --teb 0x1000 --hybrid-r 0x1000 --hybrid-x 0x1200 --hybrid-mx 0x1300 0x1310 \
     --hybrid-progress 0x1400 --hybrid-dispatch 0x1408 0x1410 0x1418 \
     --c-imports "$WORK/rows/c-imports.txt" --mem-import c.memory \
     --report "$WORK/hyb/n0.tsv" > "$WORK/hyb/n0.log" 2>&1 \
-    || { tail -30 "$WORK/hyb/n0.log" >&2; fail wasmgen-n0 "fe-wasmgen pass 1"; }
+    || { tail -30 "$WORK/hyb/n0.log" >&2; fail wasmgen-n0 "ss-wasmgen pass 1"; }
 
 node "$VST/mk_vst_tables.mjs" tables "$PE" "$VST/win32-resp.txt" "$WORK/rows/imports.txt" "$WORK/rows/host-rows.txt" \
     "$WORK/hyb/n0.tsv" "$WORK/hyb/n0.wasm" \
@@ -198,14 +198,14 @@ cc_one() {
 export -f cc_one
 
 # Key shared runtime .o cache directory by runtime sources, headers, and compiler flags (lock-free across parallel VST3 builds).
-RT_KEY=$({ sha256sum "$RT"/fle_*.h "$RT"/fle_*.c; printf '%s\n' "$RTF"; } | sha256sum | cut -d' ' -f1)
+RT_KEY=$({ sha256sum "$RT"/ss_*.h "$RT"/ss_*.c; printf '%s\n' "$RTF"; } | sha256sum | cut -d' ' -f1)
 RTCACHE="$RTCACHE_ROOT/$RT_KEY"
 mkdir -p "$RTCACHE"
 
 RT_OBJS=()
 {
-    for f in "$RT"/fle_*.c; do
-        [ "$(basename "$f")" = "fle_thread_wasm.c" ] && continue
+    for f in "$RT"/ss_*.c; do
+        [ "$(basename "$f")" = "ss_thread_wasm.c" ] && continue
         echo "$f $RTCACHE/$(basename "$f" .c).o rt"
     done
     echo "$LIFT/harness/image.c $WORK/h/image.o img"
@@ -217,8 +217,8 @@ RT_OBJS=()
         echo "$f $WORK/h/$(basename "$f" .c).o harness"
     done
 } > "$WORK/compile.list"
-for f in "$RT"/fle_*.c; do
-    [ "$(basename "$f")" = "fle_thread_wasm.c" ] && continue
+for f in "$RT"/ss_*.c; do
+    [ "$(basename "$f")" = "ss_thread_wasm.c" ] && continue
     RT_OBJS+=("$RTCACHE/$(basename "$f" .c).o")
 done
 xargs -P "$JOBS" -n 3 bash -c 'cc_one "$0" "$1" "$2"' < "$WORK/compile.list" || fail compile "see the messages above"
@@ -228,7 +228,7 @@ NO_STACK_FIRST=()
 if "$WASM_LD" --help 2>/dev/null | grep -q -- '--no-stack-first'; then
     NO_STACK_FIRST=(--no-stack-first)
 fi
-RUST_RT_FORCE="-u fle_reg_restore_saved -u fle_kept_file_put -u fle_kept_file_del -u fle_kept_dir_make -u fle_imp_RegDeleteKeyExW -u fle_cursor_picture -u fle_cursor_load_named -u fle_icon_group_pick -u fle_res_version_block -u fle_res_version_block_of -u fle_res_version_block_from_pe -u fle_res_cursor_group_ok -u fle_res_cursor_group_ok_at -u fle_imp_LockResource -u fle_rt_path_parse -u fle_rt_wild_match -u fle_rt_is_windows_device -u fle_rt_img_decode"
+RUST_RT_FORCE="-u ss_reg_restore_saved -u ss_kept_file_put -u ss_kept_file_del -u ss_kept_dir_make -u ss_imp_RegDeleteKeyExW -u ss_cursor_picture -u ss_cursor_load_named -u ss_icon_group_pick -u ss_res_version_block -u ss_res_version_block_of -u ss_res_version_block_from_pe -u ss_res_cursor_group_ok -u ss_res_cursor_group_ok_at -u ss_imp_LockResource -u ss_rt_path_parse -u ss_rt_wild_match -u ss_rt_is_windows_device -u ss_rt_img_decode"
 ( ulimit -v 12582912; "$WASM_LD" \
     -o "$WORK/link/c_part.wasm" \
     -Bstatic --no-entry "${NO_STACK_FIRST[@]}" --no-check-features --import-undefined --allow-undefined \
@@ -236,11 +236,11 @@ RUST_RT_FORCE="-u fle_reg_restore_saved -u fle_kept_file_put -u fle_kept_file_de
     --global-base="$GLOBAL_BASE" -z stack-size=8388608 --table-base=1 --export-table \
     --export=__main_argc_argv --export=__wasm_call_ctors --export=_emscripten_stack_alloc --export=fflush \
     --export-if-defined=main \
-    --export=fle_ctx --export=fle_teb --export=fle_dispatch_hook \
+    --export=ss_ctx --export=ss_teb --export=ss_dispatch_hook \
     $WRAPS_ALL @"$WORK/link/exports.rsp" \
     -mllvm -combiner-global-alias-analysis=false -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh -mllvm -disable-lsr \
     -Map "$WORK/link/link.map" \
-    "${RT_OBJS[@]}" "$WORK/h"/*.o $RUST_RT_FORCE "$RUST_RT_LIB" -u fle_interp_exec "$INTERP_LIB" \
+    "${RT_OBJS[@]}" "$WORK/h"/*.o $RUST_RT_FORCE "$RUST_RT_LIB" -u ss_interp_exec "$INTERP_LIB" \
     -L"$LIBDIR" -lstubs -lc -ldlmalloc -lemcc-legacysjlj -lclang_rt.builtins \
     > "$WORK/link/link.log" 2>&1 ) || { tail -30 "$WORK/link/link.log" >&2; fail link-c "wasm-ld"; }
 
@@ -249,22 +249,22 @@ map_addr() {
     local sym=$1
     awk -v s="$sym" '$4 == s && $1 ~ /^[0-9a-f]+$/ { print "0x" $1; found=1; exit } END { if (!found) exit 1 }' "$WORK/link/link.map"
 }
-A_CTX=$(map_addr fle_ctx) || fail wasmgen-merge "fle_ctx missing from link.map"
+A_CTX=$(map_addr ss_ctx) || fail wasmgen-merge "ss_ctx missing from link.map"
 A_X=$(printf '0x%x' $((A_CTX + 0x200)))
 A_HYB_BUF=$(printf '0x%x' $((A_CTX + 0x300)))
 A_MXCSR=$(printf '0x%x' $((A_CTX + 0x340)))
 A_PROG_CNT=$(printf '0x%x' $((A_CTX + 0x348)))
 A_PROG_LIM=$(printf '0x%x' $((A_CTX + 0x350)))
 A_LANDING=$(printf '0x%x' $((A_CTX + 0x358)))
-A_TEB=$(map_addr fle_teb) || fail wasmgen-merge "fle_teb missing from link.map"
-A_HOOK=$(map_addr fle_dispatch_hook) || fail wasmgen-merge "fle_dispatch_hook missing from link.map"
+A_TEB=$(map_addr ss_teb) || fail wasmgen-merge "ss_teb missing from link.map"
+A_HOOK=$(map_addr ss_dispatch_hook) || fail wasmgen-merge "ss_dispatch_hook missing from link.map"
 
-"$FE/fe-wasmgen" "$PE" "$WORK/hyb/direct.wasm" --pdata --seeds "$WORK/rows/seeds.txt" \
+"$FE/ss-wasmgen" "$PE" "$WORK/hyb/direct.wasm" --pdata --seeds "$WORK/rows/seeds.txt" \
     --teb "$A_TEB" --hybrid-r "$A_CTX" --hybrid-x "$A_X" --hybrid-mx "$A_MXCSR" "$A_HYB_BUF" \
     --hybrid-progress "$A_PROG_CNT" --hybrid-dispatch "$A_PROG_LIM" "$A_LANDING" "$A_HOOK" \
     --c-imports "$WORK/rows/c-imports.txt" --mem-import c.memory \
     --report "$WORK/hyb/direct.tsv" > "$WORK/hyb/direct.log" 2>&1 \
-    || { tail -30 "$WORK/hyb/direct.log" >&2; fail wasmgen-merge "fe-wasmgen pass 2"; }
+    || { tail -30 "$WORK/hyb/direct.log" >&2; fail wasmgen-merge "ss-wasmgen pass 2"; }
 
 WASM_FEATS="--enable-bulk-memory --enable-exception-handling --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types --enable-simd --enable-tail-call --enable-extended-const --enable-multimemory"
 "$WASM_OPT" -Oz $WASM_FEATS -o "$WORK/hyb/direct.oz.wasm" "$WORK/hyb/direct.wasm" \

@@ -4,7 +4,7 @@
 //   PE              the PE image (its import table gives the (DLL, API) names; an ordinal import has no name)
 //   IMPORTS_TABLE_RS lift/crates/fe-lift/src/imports_table.rs: the rows the lift already has (TABLE), not repeated
 //   IMPORTS_VST     lift/harness/vst/imports-vst.txt: the answers of the harness (vst3a C files), not repeated
-//   RUNTIME_DIR     lift/runtime: an API whose fle_imp_<API> is defined there gets a row to it
+//   RUNTIME_DIR     lift/runtime: an API whose ss_imp_<API> is defined there gets a row to it
 //   ROWS_OUT        "<dll> <API> <runtime function>" lines (fe-lift --extra-imports), for every import not covered above
 //   STUBS_C         the weak stopping stubs of the APIs that no answer defines, and the ordinal table (vst3a_ord_table, vst3a.h)
 //   ORD_ROWS_OUT    "<0x pseudo-VA> <function>" dispatch rows of the ordinal imports with no answer (merged with the host rows)
@@ -72,16 +72,16 @@ export function peImportNames(buf) {
 function runtimeDefined(dir) {
   const set = new Set();
   for (const f of fs.readdirSync(dir)) {
-    if (!/^fle_.*\.c$/.test(f)) continue;
+    if (!/^ss_.*\.c$/.test(f)) continue;
     const text = fs.readFileSync(path.join(dir, f), 'latin1');
-    for (const m of text.matchAll(/^void fle_imp_([A-Za-z0-9_]+)\(void\)\s*(\{|$)/gm)) set.add(m[1]);
+    for (const m of text.matchAll(/^void ss_imp_([A-Za-z0-9_]+)\(void\)\s*(\{|$)/gm)) set.add(m[1]);
   }
   return set;
 }
 
-/** the C name of the runtime function of an API: fle_imp_<API>. A C++ (mangled) API name has characters a C identifier cannot have; each of them becomes _<hex>_ */
+/** the C name of the runtime function of an API: ss_imp_<API>. A C++ (mangled) API name has characters a C identifier cannot have; each of them becomes _<hex>_ */
 function imp_fn(api) {
-  return `fle_imp_${/^[A-Za-z0-9_]+$/.test(api) ? api : api.replace(/[^A-Za-z0-9_]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, '0')}_`)}`;
+  return `ss_imp_${/^[A-Za-z0-9_]+$/.test(api) ? api : api.replace(/[^A-Za-z0-9_]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, '0')}_`)}`;
 }
 
 /** a C string literal of an API name (a ? is escaped, so that no trigraph can form) */

@@ -4,10 +4,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "fle_runtime.h"
+#include "ss_runtime.h"
 
 /* Argument n (1-based, n >= 5) of the Windows x64 call: the guest return address is on the stack at R[4], then the 32-byte shadow space. */
-static inline uint64_t vst3a_arg(unsigned n) { return fle_ld(R[4] + 8u + 8u * (n - 1u), 8); }
+static inline uint64_t vst3a_arg(unsigned n) { return ss_ld(R[4] + 8u + 8u * (n - 1u), 8); }
 
 /* A named stop for an import that has no answer yet: prints "vst3a: UNANSWERED dll!API called ..." and exits with 97. */
 void vst3a_unanswered(const char *dll, const char *api) __attribute__((noreturn));

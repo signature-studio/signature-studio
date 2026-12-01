@@ -1,6 +1,6 @@
 acmMetrics
-AcquireSRWLockExclusive=__wrap_fle_imp_AcquireSRWLockExclusive
-AcquireSRWLockShared=__wrap_fle_imp_AcquireSRWLockShared
+AcquireSRWLockExclusive=__wrap_ss_imp_AcquireSRWLockExclusive
+AcquireSRWLockShared=__wrap_ss_imp_AcquireSRWLockShared
 AddAtomW
 AdjustWindowRectEx
 AngleArc
@@ -144,7 +144,7 @@ FlsFree
 FlsGetValue
 FlsSetValue
 FlushFileBuffers
-FormatMessageW=__wrap_fle_imp_FormatMessageW
+FormatMessageW=__wrap_ss_imp_FormatMessageW
 FrameRect
 FrameRgn
 FreeEnvironmentStringsA
@@ -233,7 +233,7 @@ GetMessageW
 GetModuleFileNameA
 GetModuleFileNameW
 GetModuleHandleA
-GetModuleHandleExW=__wrap_fle_imp_GetModuleHandleExW
+GetModuleHandleExW=__wrap_ss_imp_GetModuleHandleExW
 GetModuleHandleW
 GetMonitorInfoW
 GetNativeSystemInfo
@@ -379,7 +379,7 @@ LocalAlloc
 LocaleNameToLCID
 LocalFileTimeToFileTime
 LocalFree
-LockResource=__wrap_fle_imp_LockResource
+LockResource=__wrap_ss_imp_LockResource
 LockWindowUpdate
 LPtoDP
 lstrlenW
@@ -454,8 +454,8 @@ RegQueryValueExW
 RegSetValueExW
 ReleaseCapture
 ReleaseDC
-ReleaseSRWLockExclusive=__wrap_fle_imp_ReleaseSRWLockExclusive
-ReleaseSRWLockShared=__wrap_fle_imp_ReleaseSRWLockShared
+ReleaseSRWLockExclusive=__wrap_ss_imp_ReleaseSRWLockExclusive
+ReleaseSRWLockShared=__wrap_ss_imp_ReleaseSRWLockShared
 RemoveDirectoryW
 RemovePropW
 ResetEvent
@@ -466,7 +466,7 @@ RevokeDragDrop
 RoundRect
 RtlCaptureContext
 RtlLookupFunctionEntry
-RtlPcToFileHeader=__wrap_fle_imp_RtlPcToFileHeader
+RtlPcToFileHeader=__wrap_ss_imp_RtlPcToFileHeader
 RtlUnwindEx
 RtlVirtualUnwind
 SafeArrayAccessData

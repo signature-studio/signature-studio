@@ -13,8 +13,8 @@
 
 #include "a4.h"
 #include "boot.h"
-#include "fle_dispatch.h"
-#include "fle_runtime.h"
+#include "ss_dispatch.h"
+#include "ss_runtime.h"
 
 #define A4_CTX UINT64_C(0x15EAC90)
 #define A4_COUNT UINT64_C(0x15EAC98)
@@ -34,13 +34,13 @@ static int in_image(uint64_t va, uint64_t n) {
 }
 
 static void *fn_of(uint64_t va) {
-    uint64_t lo = 0, hi = fle_dispatch_count;
+    uint64_t lo = 0, hi = ss_dispatch_count;
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
-        if (fle_dispatch_table[mid].va < va) lo = mid + 1;
+        if (ss_dispatch_table[mid].va < va) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < fle_dispatch_count && fle_dispatch_table[lo].va == va) return (void *)fle_dispatch_table[lo].fn;
+    if (lo < ss_dispatch_count && ss_dispatch_table[lo].va == va) return (void *)ss_dispatch_table[lo].fn;
     return NULL;
 }
 
@@ -48,7 +48,7 @@ static void *fn_of(uint64_t va) {
 static int runnable(uint64_t proc) {
     if (proc == 0) return 0;
     if (!in_image(proc, 8)) return -1;
-    return fle_ld(proc, 8) != 0;
+    return ss_ld(proc, 8) != 0;
 }
 
 /* Decision 0113 (corrected): the program's own exit path (the program is Delphi-built, read from the compiler string in the binary: f_4128b0 zeroes
@@ -61,9 +61,9 @@ static uint64_t smp_hdr, smp_count;
 void a4_sample(void) {
     uint64_t h, c;
     if (!img_size) return;
-    h = fle_ld(A4_CTX, 8);
+    h = ss_ld(A4_CTX, 8);
     if (h == 0) return;
-    c = fle_ld(A4_COUNT, 4);
+    c = ss_ld(A4_COUNT, 4);
     smp_hdr = h;
     if (c > smp_count) smp_count = c;
 }
@@ -77,8 +77,8 @@ void a4_report(void) {
         printf("a4: image not loaded, nothing to read\n");
         return;
     }
-    hdr = fle_ld(A4_CTX, 8);
-    count = fle_ld(A4_COUNT, 4);
+    hdr = ss_ld(A4_CTX, 8);
+    count = ss_ld(A4_COUNT, 4);
     if (hdr == 0 && smp_hdr != 0) {
         printf("a4: note: InitContext+0 is 0 now (the program's exit path zeroed it; the unit finalizers were not called); the table 0x%llx and init_count=%llu are the last non-zero header and the largest InitCount sampled at lifted function entries\n",
                ULL(smp_hdr), ULL(smp_count));
@@ -93,15 +93,15 @@ void a4_report(void) {
         printf("a4: init_count=%llu of ?, InitContext+0=0x%llx is outside the image\n", ULL(count), ULL(hdr));
         return;
     }
-    nu = fle_ld(hdr, 4);
-    units = fle_ld(hdr + 8, 8);
+    nu = ss_ld(hdr, 4);
+    units = ss_ld(hdr + 8, 8);
     if (nu > A4_MAX_UNITS || !in_image(units, 16 * nu)) {
         printf("a4: init_count=%llu of ?, bad table header 0x%llx (count %llu, units 0x%llx)\n", ULL(count), ULL(hdr),
                ULL(nu), ULL(units));
         return;
     }
     for (uint64_t i = 0; i < nu; i++) {
-        uint64_t proc = fle_ld(units + 16 * i, 8);
+        uint64_t proc = ss_ld(units + 16 * i, 8);
         int r = runnable(proc);
         void *fn;
         if (r < 0) bad++;
@@ -120,7 +120,7 @@ void a4_report(void) {
             beyond++;
         }
     }
-    if (count >= 1 && count <= nu) at_count_proc = fle_ld(units + 16 * (count - 1), 8);
+    if (count >= 1 && count <= nu) at_count_proc = ss_ld(units + 16 * (count - 1), 8);
     if (have_last) {
         void *fn = fn_of(last_proc);
         in_progress = fn && trace_fn_on_stack(fn);

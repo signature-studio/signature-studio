@@ -19,43 +19,43 @@ typedef union {
     double f64[2];
 } b2d1_xmm;
 
-alignas(64) extern thread_local unsigned char fle_ctx[];
-#define R (*(uint64_t (*)[16])(fle_ctx + 0x000))
-#define X (*(b2d1_xmm (*)[16])(fle_ctx + 0x200))
+alignas(64) extern thread_local unsigned char ss_ctx[];
+#define R (*(uint64_t (*)[16])(ss_ctx + 0x000))
+#define X (*(b2d1_xmm (*)[16])(ss_ctx + 0x200))
 
 typedef struct {
     uint64_t va;
     void (*fn)(void);
 } b2d1_fn_entry;
-extern const b2d1_fn_entry fle_dispatch_table[];
-extern const uint64_t fle_dispatch_count;
+extern const b2d1_fn_entry ss_dispatch_table[];
+extern const uint64_t ss_dispatch_count;
 
-extern uint64_t fle_loop_count __attribute__((weak));
-extern uint64_t fle_loop_limit __attribute__((weak));
-void fle_loop_slice(void) __attribute__((weak));
-unsigned fle_thread_current(void) __attribute__((weak));
-int fle_thread_switch(void) __attribute__((weak));
+extern uint64_t ss_loop_count __attribute__((weak));
+extern uint64_t ss_loop_limit __attribute__((weak));
+void ss_loop_slice(void) __attribute__((weak));
+unsigned ss_thread_current(void) __attribute__((weak));
+int ss_thread_switch(void) __attribute__((weak));
 }
 
 #define B2D1_BASE UINT64_C(0x4700000)
 
 /* #1375 (patch b2d4-tick.patch): row work tick inside long fills shares the lifted-loop scheduler budget. */
-extern "C" void fle_b2d_tick(uint32_t units) {
-    fle_loop_count += units;
-    if (fle_loop_count >= fle_loop_limit && fle_loop_slice) fle_loop_slice();
+extern "C" void ss_b2d_tick(uint32_t units) {
+    ss_loop_count += units;
+    if (ss_loop_count >= ss_loop_limit && ss_loop_slice) ss_loop_slice();
 }
 
-/* Re-entrant cooperative-thread guard across fle_b2d_tick yields. */
+/* Re-entrant cooperative-thread guard across ss_b2d_tick yields. */
 static const unsigned B2D_NO_OWNER = 0xffffffffu;
 static unsigned b2d_owner = B2D_NO_OWNER, b2d_holds;
 struct B2dEntry {
     B2dEntry() {
-        unsigned me = fle_thread_current ? fle_thread_current() : 0u;
+        unsigned me = ss_thread_current ? ss_thread_current() : 0u;
         if (b2d_holds && b2d_owner == me) {
             b2d_holds++;
             return;
         }
-        while (b2d_holds && fle_thread_switch) fle_thread_switch();
+        while (b2d_holds && ss_thread_switch) ss_thread_switch();
         b2d_owner = me;
         b2d_holds = 1;
     }
@@ -175,8 +175,8 @@ static const SlotRva slot_rva[] = {
     {51, 0x0ea670}, {53, 0x0e9340}, {54, 0x0e8ae0}, {71, 0x12cf40}, {72, 0x12d3a0},
 };
 static int dispatch_has(uint64_t va) {
-    for (uint64_t i = 0; i < fle_dispatch_count; i++)
-        if (fle_dispatch_table[i].va == va) return 1;
+    for (uint64_t i = 0; i < ss_dispatch_count; i++)
+        if (ss_dispatch_table[i].va == va) return 1;
     return 0;
 }
 static void fill_table(Proxy *p) {
@@ -184,7 +184,7 @@ static void fill_table(Proxy *p) {
     for (const SlotRva &s : slot_rva) {
         uint64_t va = B2D1_BASE + s.rva;
         if (!checked && !dispatch_has(va))
-            die("swapped context function missing from fle_dispatch_table", va);
+            die("swapped context function missing from ss_dispatch_table", va);
         p->table[s.slot] = va;
     }
     checked = 1;
@@ -342,7 +342,7 @@ static uint64_t b2d_unimpl_warned_mask = 0;
     } while (0)
 
 /* ---- The 18 swapped Blend2D.dll entries ---- */
-extern "C" void fle_swap_ctx_init_as(void) {
+extern "C" void ss_swap_ctx_init_as(void) {
     B2dEntry b2d_entry_;
     uint64_t self = R[1], image = R[2], cci = R[8];
     static int up_init;
@@ -391,7 +391,7 @@ extern "C" void fle_swap_ctx_init_as(void) {
     RET(BL_SUCCESS);
 }
 
-extern "C" void fle_swap_ctx_destroy(void) {
+extern "C" void ss_swap_ctx_destroy(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     blContextReset(&p->real);
@@ -401,7 +401,7 @@ extern "C" void fle_swap_ctx_destroy(void) {
     RET(BL_SUCCESS);
 }
 
-extern "C" void fle_swap_ctx_apply_transform_op(void) {
+extern "C" void ss_swap_ctx_apply_transform_op(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -409,7 +409,7 @@ extern "C" void fle_swap_ctx_apply_transform_op(void) {
     sync_state(p);
 }
 
-extern "C" void fle_swap_ctx_set_hint(void) {
+extern "C" void ss_swap_ctx_set_hint(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -417,7 +417,7 @@ extern "C" void fle_swap_ctx_set_hint(void) {
     memcpy(p->gs.hints, &RI(p)->state->hints, 3);
 }
 
-extern "C" void fle_swap_ctx_set_style(void) {
+extern "C" void ss_swap_ctx_set_style(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -432,7 +432,7 @@ extern "C" void fle_swap_ctx_set_style(void) {
     p->gs.styleAlpha[1] = cs->styleAlpha[1];
 }
 
-extern "C" void fle_swap_ctx_set_global_alpha(void) {
+extern "C" void ss_swap_ctx_set_global_alpha(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -440,7 +440,7 @@ extern "C" void fle_swap_ctx_set_global_alpha(void) {
     p->gs.globalAlpha = RI(p)->state->globalAlpha;
 }
 
-extern "C" void fle_swap_ctx_set_comp_op(void) {
+extern "C" void ss_swap_ctx_set_comp_op(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -448,7 +448,7 @@ extern "C" void fle_swap_ctx_set_comp_op(void) {
     p->gs.compOp = RI(p)->state->compOp;
 }
 
-extern "C" void fle_swap_ctx_set_fill_rule(void) {
+extern "C" void ss_swap_ctx_set_fill_rule(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -456,7 +456,7 @@ extern "C" void fle_swap_ctx_set_fill_rule(void) {
     p->gs.fillRule = RI(p)->state->fillRule;
 }
 
-extern "C" void fle_swap_ctx_set_stroke_width(void) {
+extern "C" void ss_swap_ctx_set_stroke_width(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -464,7 +464,7 @@ extern "C" void fle_swap_ctx_set_stroke_width(void) {
     p->gs.width = RI(p)->state->strokeOptions.width;
 }
 
-extern "C" void fle_swap_ctx_set_stroke_caps(void) {
+extern "C" void ss_swap_ctx_set_stroke_caps(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -474,7 +474,7 @@ extern "C" void fle_swap_ctx_set_stroke_caps(void) {
     p->gs.endCap = cs->strokeOptions.endCap;
 }
 
-extern "C" void fle_swap_ctx_set_stroke_join(void) {
+extern "C" void ss_swap_ctx_set_stroke_join(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -482,7 +482,7 @@ extern "C" void fle_swap_ctx_set_stroke_join(void) {
     p->gs.join = RI(p)->state->strokeOptions.join;
 }
 
-extern "C" void fle_swap_ctx_clip_to_rect_d(void) {
+extern "C" void ss_swap_ctx_clip_to_rect_d(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -492,7 +492,7 @@ extern "C" void fle_swap_ctx_clip_to_rect_d(void) {
     sync_state(p);
 }
 
-extern "C" void fle_swap_ctx_restore_clipping(void) {
+extern "C" void ss_swap_ctx_restore_clipping(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -500,14 +500,14 @@ extern "C" void fle_swap_ctx_restore_clipping(void) {
     sync_state(p);
 }
 
-extern "C" void fle_swap_ctx_fill_all_rgba32(void) {
+extern "C" void ss_swap_ctx_fill_all_rgba32(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
     DRAW_RET(ri->virt->fillAllRgba32(ri, (uint32_t)R[2]), 51);
 }
 
-extern "C" void fle_swap_ctx_fill_geometry(void) {
+extern "C" void ss_swap_ctx_fill_geometry(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -517,7 +517,7 @@ extern "C" void fle_swap_ctx_fill_geometry(void) {
     geom_done(&g);
 }
 
-extern "C" void fle_swap_ctx_fill_geometry_rgba32(void) {
+extern "C" void ss_swap_ctx_fill_geometry_rgba32(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -527,7 +527,7 @@ extern "C" void fle_swap_ctx_fill_geometry_rgba32(void) {
     geom_done(&g);
 }
 
-extern "C" void fle_swap_ctx_stroke_geometry(void) {
+extern "C" void ss_swap_ctx_stroke_geometry(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);
@@ -537,7 +537,7 @@ extern "C" void fle_swap_ctx_stroke_geometry(void) {
     geom_done(&g);
 }
 
-extern "C" void fle_swap_ctx_stroke_geometry_rgba32(void) {
+extern "C" void ss_swap_ctx_stroke_geometry_rgba32(void) {
     B2dEntry b2d_entry_;
     Proxy *p = P_of(R[1]);
     BLContextImpl *ri = RI(p);

@@ -329,8 +329,8 @@ test('diff-review: blocks retired Emscripten/ramfs compat and warns on pointless
   assert.ok(ramfsBlocked.violations.some((v) => v.rule === 'no-pointless-compat-shim'));
 
   const warned = reviewDiff({
-    entries: parseStatusLines('M\tlift/runtime/fle_webview2.c'),
-    patchText: '+++ b/lift/runtime/fle_webview2.c\n+/* kept for backwards compatibility with older builds */\n',
+    entries: parseStatusLines('M\tlift/runtime/ss_webview2.c'),
+    patchText: '+++ b/lift/runtime/ss_webview2.c\n+/* kept for backwards compatibility with older builds */\n',
   });
   assert.equal(warned.pass, true);
   assert.ok(warned.warnings.some((w) => w.rule === 'no-pointless-compat-shim'));
@@ -409,9 +409,15 @@ test('diff-review: Rule 12 (L-104) blocks legacy FL naming & unpinned wrangler/p
     ['M\tapp/src/audio/page-audio.ts', '+new AudioWorkletNode(ctx, "fle-out");\n'],
     ['M\tapp/src/ui/webview2-surface.ts', '+el.setAttribute("data-fl-webview2", "1");\n'],
     ['M\tapp/index.html', '+<title>FL Studio</title>\n'],
-    ['M\tlift/runtime/fle_hle.c', '+fprintf(stderr, "fle: restart-requested\\n");\n'],
+    ['M\tlift/runtime/ss_hle.c', '+fprintf(stderr, "fle: restart-requested\\n");\n'],
     ['M\tapp/scripts/pack-assets.mjs', '+const ext = "seed.flpack";\n'],
     ['A\ttools/fl-installer-extract.mjs', '+export const ok = true;\n'],
+    ['M\tlift/runtime/ss_env.c', '+const char *v = getenv("FLE_VFS_SEED");\n'],
+    ['M\tlift/runtime/ss_win.c', '+fle_stop("bad", "legacy");\n'],
+    ['M\t.github/workflows/engine-build.yml', '+run: lift/target/release/fe-build engine\n'],
+    ['A\tlift/runtime/fle_new.c', '+int ok = 1;\n'],
+    ['A\tlift/harness/fruity_new.c', '+int ok = 1;\n'],
+    ['A\tlift/crates/fe-build/src/x.rs', '+fn main() {}\n'],
     ['M\tapp/wrangler.jsonc', '+  "name": "legacy-worker",\n'],
     ['M\tapp/wrangler.jsonc', '+      "bucket_name": "fl-web-assets",\n'],
     ['M\tapp/package.json', '+  "name": "legacy-app",\n'],
@@ -429,18 +435,20 @@ test('diff-review: Rule 12 (L-104) blocks legacy FL naming & unpinned wrangler/p
     );
   }
 
-  // Guest-PE allowlist + valid Signature Studio wrangler/package names MUST pass
+  // Guest-PE allowlist + stock plugin dir + valid Signature Studio wrangler/package names MUST pass
   const allowOk = reviewDiff({
     entries: parseStatusLines(
-      'M\tlift/harness/fruity_idle.c\nM\tapp/wrangler.jsonc\nM\tapp/package.json',
+      'M\tlift/harness/sigengine_idle.c\nM\tlift/plugins/fruity-balance/plugin.tsv\nM\tapp/wrangler.jsonc\nM\tapp/package.json',
     ),
     patchText: [
-      '+++ b/lift/harness/fruity_idle.c',
+      '+++ b/lift/harness/sigengine_idle.c',
       '+#define FRUITY_PRODUCT_NAME "FL Studio"',
       '+const char *pe = "FLEngine_x64.dll FL64.exe CreateFruityInstance TFruityLoopsMainForm song.flp";',
       '+const char *vfs = "C:\\\\Program Files\\\\Image-Line\\\\FL Studio 21\\\\Plugins\\\\Fruity\\\\Fruity Balance_x64.dll";',
       '+const char *inst = "installers/flstudio_win64_26.1.7.5653.exe";',
       '+if (strstr(text, "FL Studio")) return 1;',
+      '+++ b/lift/plugins/fruity-balance/plugin.tsv',
+      '+fruity_balance\tPlugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll',
       '+++ b/app/wrangler.jsonc',
       '+  "name": "signature-studio",',
       '+      "bucket_name": "signature-studio-assets",',

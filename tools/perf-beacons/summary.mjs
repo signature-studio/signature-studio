@@ -406,7 +406,7 @@ const FUNC_NAMES_FILES = ['wasm-func-names.tsv.gz', 'wasm-func-names.tsv'];
 const FUNC_NAMES_DIR = /^func-names-(.+)$/;
 const WASM_FN = /wasm-function\[(\d+)\]/;
 
-/** the engine's function table (Issue #1404: lift/out-app/gen/wasm-func-names.tsv, written by fe-wasmgen): a header line, then index, kind, va, name per function. Returns index → { kind, va, name } */
+/** the engine's function table (Issue #1404: lift/out-app/gen/wasm-func-names.tsv, written by ss-wasmgen): a header line, then index, kind, va, name per function. Returns index → { kind, va, name } */
 export function parseFuncNames(text) {
   const lines = String(text).split('\n');
   if (lines[0].replace(/\r$/, '') !== FUNC_NAMES_HEADER) throw new Error('the function table has no header line (index, kind, va, name)');

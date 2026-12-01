@@ -2,7 +2,7 @@
  * builds and runs in seconds, apart from the 6-module build. Writes only into the directory that is its first argument (which must exist).
  *
  *   cd lift && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -I runtime -I harness \
- *       runtime/fle_vfs.c runtime/fle_reg.c runtime/fle_env.c runtime/fle_imports.c runtime/fle_modules.c runtime/fle_string.c \
+ *       runtime/ss_vfs.c runtime/ss_reg.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c \
  *       harness/seeds/vfs_seed_selftest.c -o $OUT/vfs_seed_selftest && $OUT/vfs_seed_selftest <existing empty dir>
  *
  * Prints "ok <name>" or "FAIL <name>" per check; the exit code is the number of failures (0 = all passed). Expected SHA-256 values are
@@ -26,7 +26,7 @@ static void check(int cond, const char *name)
 
 static uint32_t attrs_of(const uint16_t *w)
 {
-    return (uint32_t)VS_CALL(fle_imp_GetFileAttributesW, VS_A(w));
+    return (uint32_t)VS_CALL(ss_imp_GetFileAttributesW, VS_A(w));
 }
 
 static void write_file(const char *dir, const char *name, const uint8_t *data, size_t n)
@@ -66,12 +66,12 @@ static long read_back(const uint16_t *w, uint8_t *buf, size_t cap)
 {
     uint64_t h;
     uint32_t n = 0, size;
-    h = VS_CALL(fle_imp_CreateFileW, VS_A(w), 0x80000000u, 1, 0, 3, 0x80, 0);
-    if (h == FLE_INVALID_HANDLE_VALUE) return -1;
-    size = (uint32_t)VS_CALL(fle_imp_GetFileSize, h, 0);
+    h = VS_CALL(ss_imp_CreateFileW, VS_A(w), 0x80000000u, 1, 0, 3, 0x80, 0);
+    if (h == SS_INVALID_HANDLE_VALUE) return -1;
+    size = (uint32_t)VS_CALL(ss_imp_GetFileSize, h, 0);
     if (size > cap) return -1;
-    if (size && (VS_CALL(fle_imp_ReadFile, h, VS_A(buf), size, VS_A(&n), 0) != 1 || n != size)) return -1;
-    VS_CALL(fle_imp_CloseHandle, h);
+    if (size && (VS_CALL(ss_imp_ReadFile, h, VS_A(buf), size, VS_A(&n), 0) != 1 || n != size)) return -1;
+    VS_CALL(ss_imp_CloseHandle, h);
     return (long)size;
 }
 
@@ -112,7 +112,7 @@ int main(int argc, char **argv)
     set_pattern();
     check(vfs_seed_from_env() == 0, "unset: returns 0");
     check(pattern_intact(), "unset: R[] untouched");
-    check(attrs_of(u"C:\\Program Files") == FLE_INVALID_FILE_ATTRIBUTES, "unset: the volume is still empty");
+    check(attrs_of(u"C:\\Program Files") == SS_INVALID_FILE_ATTRIBUTES, "unset: the volume is still empty");
     setenv(VFS_SEED_ENV, "", 1);
     check(vfs_seed_from_env() == 0, "empty value: returns 0");
     unsetenv(VFS_SEED_ENV);
@@ -133,21 +133,21 @@ int main(int argc, char **argv)
     check(vfs_seed_from_env() == 0, "good list: returns 0");
     check(pattern_intact(), "good list: R[] put back");
     /* #1345: the seeded files are lazy (no handle is made while seeding), so the first handle the guest gets is the 1st */
-    h = VS_CALL(fle_imp_CreateFileW, VS_A(u"C:\\Program Files\\Image-Line\\X\\a\\abc.bin"), 0x80000000u, 1, 0, 3, 0x80, 0);
-    check(h == FLE_VFS_FILE_BASE + 1u * 4u, "good list: the first guest handle is the 1st (the seeding made no handle)");
-    VS_CALL(fle_imp_CloseHandle, h);
+    h = VS_CALL(ss_imp_CreateFileW, VS_A(u"C:\\Program Files\\Image-Line\\X\\a\\abc.bin"), 0x80000000u, 1, 0, 3, 0x80, 0);
+    check(h == SS_VFS_FILE_BASE + 1u * 4u, "good list: the first guest handle is the 1st (the seeding made no handle)");
+    VS_CALL(ss_imp_CloseHandle, h);
     check((attrs_of(u"C:\\Program Files\\Image-Line\\X\\a\\b") & 0x10u) != 0, "good list: a directory made on the way exists");
     a = attrs_of(u"C:\\Program Files\\Image-Line\\X\\a\\abc.bin");
-    check(a != FLE_INVALID_FILE_ATTRIBUTES && !(a & 0x10u), "good list: the file exists and is not a directory");
+    check(a != SS_INVALID_FILE_ATTRIBUTES && !(a & 0x10u), "good list: the file exists and is not a directory");
     n = read_back(u"C:\\Program Files\\Image-Line\\X\\a\\abc.bin", back, sizeof back);
     check(n == 3 && memcmp(back, "abc", 3) == 0, "good list: abc.bin reads back");
     n = read_back(u"C:\\Program Files\\Image-Line\\X\\a\\b\\empty.bin", back, sizeof back);
     check(n == 0, "good list: empty.bin has size 0");
     n = read_back(u"C:\\Program Files\\Image-Line\\X\\a\\big.bin", back, sizeof back);
     check(n == 100000 && memcmp(back, big, 100000) == 0, "good list: big.bin reads back (the guest path is case-insensitive)");
-    fle_imp_GetLastError();
+    ss_imp_GetLastError();
     check(R[0] == 0, "good list: the last error is 0");
-    check(attrs_of(u"C:\\Windows") == FLE_INVALID_FILE_ATTRIBUTES, "good list: nothing outside the list appeared");
+    check(attrs_of(u"C:\\Windows") == SS_INVALID_FILE_ATTRIBUTES, "good list: nothing outside the list appeared");
     /* the same list again: CREATE_NEW refuses to overwrite */
     set_pattern();
     check(vfs_seed_from_env() == -1, "second run of the same list: refused (CREATE_NEW)");
@@ -175,7 +175,7 @@ int main(int argc, char **argv)
             snprintf(nm, sizeof nm, "refused (%s): returns -1", bad[i].name);
             check(vfs_seed_from_env() == -1, nm);
             snprintf(nm, sizeof nm, "refused (%s): nothing written (C:\\neg does not exist)", bad[i].name);
-            check(attrs_of(u"C:\\neg") == FLE_INVALID_FILE_ATTRIBUTES, nm);
+            check(attrs_of(u"C:\\neg") == SS_INVALID_FILE_ATTRIBUTES, nm);
         }
     }
     /* #1345: a wrong SHA-256 is not found by the seeding (the list is accepted; the file is put by its size), but at the first read of the file, which is refused */
@@ -188,11 +188,11 @@ int main(int argc, char **argv)
     check(vl_read(NULL, vl_n_streams - 1, 0, back, 3) == 0, "sha mismatch: the first read is refused");
     check(vl_read(NULL, vl_n_streams - 1, 0, back, 3) == 0, "sha mismatch: a later read is refused too");
     check(vl_read(NULL, 0, 0, back, 3) == 1 && memcmp(back, "abc", 3) == 0, "a file with the right SHA-256 is read at its first read");
-    /* a relative host name without FLE_VFS_SEED_ROOT, and a missing list */
+    /* a relative host name without SS_VFS_SEED_ROOT, and a missing list */
     unsetenv(VFS_SEED_ROOT_ENV);
     snprintf(list, sizeof list, "%s/bad.tsv", dir);
     write_list(dir, "bad.tsv", "C:\\neg\\one.bin\tone.bin\tba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
-    check(vfs_seed_from_env() == -1 && attrs_of(u"C:\\neg") == FLE_INVALID_FILE_ATTRIBUTES, "relative host name without FLE_VFS_SEED_ROOT: refused");
+    check(vfs_seed_from_env() == -1 && attrs_of(u"C:\\neg") == SS_INVALID_FILE_ATTRIBUTES, "relative host name without SS_VFS_SEED_ROOT: refused");
     setenv(VFS_SEED_ENV, "/nonexistent-dir/no-list.tsv", 1);
     check(vfs_seed_from_env() == -1, "missing list file: refused");
     unsetenv(VFS_SEED_ENV);

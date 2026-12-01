@@ -4,9 +4,9 @@
 //
 //   node scripts/pack-assets.mjs --out DIR --name NAME --version VER --engine-wasm FILE --glue FILE --seed-pack FILE --dll-dir DIR --host-files emscripten-X.Y.Z --args "/data/FLEngine_x64.dll /data/mod1.dll:/data/mod2.dll"
 //        [--env K=V]... [--root /data] [--engine-hints first=49,stop=55,variant=Oz] [--stop-note "TEXT CONTAINED IN THE ENGINE'S STOP MESSAGE=>NOTE"]... [--lazy-dll FILE]... [--lazy-file SRC=PATH]... [--brotli-quality 5] [--lazy-quality 6] [--cache-dir DIR|off] [--jobs N] [--prefix KEY_PREFIX] [--description TEXT]
-//   scripts/build-engine-bundle.sh calls it (decision 0137). --glue is the emscripten ES module flengine6.js (-sMODULARIZE=1 -sEXPORT_ES6=1) linked with -sFILESYSTEM=0 by the Emscripten named in --host-files (decision 0221: the page
+//   scripts/build-engine-bundle.sh calls it (decision 0137). --glue is the emscripten ES module sigengine.js (-sMODULARIZE=1 -sEXPORT_ES6=1) linked with -sFILESYSTEM=0 by the Emscripten named in --host-files (decision 0221: the page
 //   answers the engine's file reads from the pack bytes). --seed-pack is an SSSEEDP1 pack (app/scripts/pack-seed.mjs), --dll-dir the engine and module DLLs (packed as sspack1: pack path = file name).
-//   --stop-note texts are shown by the UI when the engine's stop message contains the text before `=>` (repeatable). The engine wasm must export the desktop compositor (fle_desk_compose, fle_desk_resync): the page shows
+//   --stop-note texts are shown by the UI when the engine's stop message contains the text before `=>` (repeatable). The engine wasm must export the desktop compositor (ss_desk_compose, ss_desk_resync): the page shows
 //   the engine through it and has no other way (decision 0223).
 //   --lazy-dll FILE (repeatable, Issue #1314): a file of --dll-dir that the page downloads AFTER the engine has started. It is not in the DLL pack; the manifest names it under `lazy` with its path under the
 //   engine's root (the file name). Nothing names a lazy file by default: the start-up downloads are the same as before.
@@ -298,7 +298,7 @@ if (!isMainThread) {
     // decision 0223 (desk2): the page shows the engine through the runtime's desktop compositor and has no other way, so a wasm without it is not a bundle
     if (!wasmHasDesk(wasmSrc))
       throw new Error(
-        'this engine wasm does not export the desktop compositor (fle_desk_compose, fle_desk_resync): build the runtime with fle_desk.c',
+        'this engine wasm does not export the desktop compositor (ss_desk_compose, ss_desk_resync): build the runtime with ss_desk.c',
       );
     // a seed pack in the SSSEEDP1 format (app/scripts/pack-seed.mjs, decision 0134): named in the manifest as it is
     const magic = fs.readFileSync(seedFile).subarray(0, 8).toString('latin1');

@@ -6629,6 +6629,6 @@
 0x2a1afb8
 0x2a1afc4
 0x2a1afd0
-# The last line (0x256ff20) is not from the scan: it is an indirect-call target that fle_dispatch missed in a run (#1336). No absolute pointer, RVA, or
+# The last line (0x256ff20) is not from the scan: it is an indirect-call target that ss_dispatch missed in a run (#1336). No absolute pointer, RVA, or
 # rip-relative reference in the image names it (searched; the scan does not find it).
 0x256ff20

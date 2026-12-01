@@ -1,21 +1,21 @@
 // node driver for the JSPI measurement (docs/investigations/jspi-real-wasm.md). Same arguments, environment and exit codes as
-// lift/harness/two/run_node_nmod.cjs (<FLEngine dll> <real module files joined with ':'>; FLE_WASM_DIR, FLE_WASM_BIN,
-// FLE_WASM_FAST_RETADDR=1 replaces emscripten_return_address by () => 0), and it also runs a wasm built without JSPI. Differences:
+// lift/harness/two/run_node_nmod.cjs (<FLEngine dll> <real module files joined with ':'>; SS_WASM_DIR, SS_WASM_BIN,
+// SS_WASM_FAST_RETADDR=1 replaces emscripten_return_address by () => 0), and it also runs a wasm built without JSPI. Differences:
 //   - node needs --experimental-wasm-jspi (node 24, V8 13.6) for a wasm linked with -sJSPI; other V8 flags can be added on the node
 //     command line (--wasm-stack-switching-stack-size=<kB> is the size of a JSPI stack, --stack-size=<kB> that of the main stack);
 //   - the wasm is always compiled and instantiated by this file (WebAssembly.compile, then WebAssembly.instantiate) so that the two
 //     times can be taken;
-//   - FLE_JSPI_CFG='{"mode":1,"every_0":1}' becomes globalThis.JSPI_CFG (read by lift/harness/wasm/jspi_hooks.c);
-//   - FLE_JSPI_COUNT_RA=1 (with FLE_WASM_FAST_RETADDR=1) counts the calls of the emscripten_return_address stub (JSON key raCalls);
-//   - FLE_JSPI_TICK=<ms> runs a setInterval of that period during the run and reports how often it fired (key ticks): proof that other JS tasks run while the wasm is suspended;
-//   - FLE_JSPI_OUT=<file> gets a JSON summary (exit code, error, phase times, per-kind statistics of the records of jspi_hooks.c in
-//     microseconds, calls per kind); FLE_JSPI_RAW=<file> gets every record as a JSON array of rows
-//     [kind, ordinal, guest return address, guest rsp, live landings, fle_call_guest depth, dt_total_us, dt_js_us, frames, js frames, mode, seq].
+//   - SS_JSPI_CFG='{"mode":1,"every_0":1}' becomes globalThis.JSPI_CFG (read by lift/harness/wasm/jspi_hooks.c);
+//   - SS_JSPI_COUNT_RA=1 (with SS_WASM_FAST_RETADDR=1) counts the calls of the emscripten_return_address stub (JSON key raCalls);
+//   - SS_JSPI_TICK=<ms> runs a setInterval of that period during the run and reports how often it fired (key ticks): proof that other JS tasks run while the wasm is suspended;
+//   - SS_JSPI_OUT=<file> gets a JSON summary (exit code, error, phase times, per-kind statistics of the records of jspi_hooks.c in
+//     microseconds, calls per kind); SS_JSPI_RAW=<file> gets every record as a JSON array of rows
+//     [kind, ordinal, guest return address, guest rsp, live landings, ss_call_guest depth, dt_total_us, dt_js_us, frames, js frames, mode, seq].
 const fs = require('fs');
 const path = require('path');
-const dir = process.env.FLE_WASM_DIR || __dirname;
-const base = process.env.FLE_WASM_BIN || 'flengine6';
-if (process.env.FLE_JSPI_CFG) globalThis.JSPI_CFG = JSON.parse(process.env.FLE_JSPI_CFG);
+const dir = process.env.SS_WASM_DIR || __dirname;
+const base = process.env.SS_WASM_BIN || 'sigengine';
+if (process.env.SS_JSPI_CFG) globalThis.JSPI_CFG = JSON.parse(process.env.SS_JSPI_CFG);
 const create = require(path.join(dir, base + '.js'));
 const t0 = process.hrtime.bigint();
 const stamps = {};
@@ -23,7 +23,7 @@ const ms = () => Number(process.hrtime.bigint() - t0) / 1e6;
 let error = null;
 const opts = { arguments: process.argv.slice(2), quit: (code) => { process.exitCode = code; stamps.quit = ms(); } };
 opts.instantiateWasm = (imports, done) => {
-  if (process.env.FLE_WASM_FAST_RETADDR === '1') imports.env.emscripten_return_address = process.env.FLE_JSPI_COUNT_RA === '1' ? () => { globalThis.RA_CALLS = (globalThis.RA_CALLS || 0) + 1; return 0; } : () => 0;
+  if (process.env.SS_WASM_FAST_RETADDR === '1') imports.env.emscripten_return_address = process.env.SS_JSPI_COUNT_RA === '1' ? () => { globalThis.RA_CALLS = (globalThis.RA_CALLS || 0) + 1; return 0; } : () => 0;
   const bytes = fs.readFileSync(path.join(dir, base + '.wasm'));
   stamps.read = ms();
   WebAssembly.compile(bytes).then((m) => {
@@ -37,7 +37,7 @@ opts.instantiateWasm = (imports, done) => {
 };
 
 let tickTimer = null;
-if (process.env.FLE_JSPI_TICK) { globalThis.TICKS = 0; tickTimer = setInterval(() => { globalThis.TICKS++; }, +process.env.FLE_JSPI_TICK); }
+if (process.env.SS_JSPI_TICK) { globalThis.TICKS = 0; tickTimer = setInterval(() => { globalThis.TICKS++; }, +process.env.SS_JSPI_TICK); }
 const pct = (a, p) => a.length ? a[Math.min(a.length - 1, Math.floor(a.length * p))] : null;
 function stats(v) {
   const a = Array.from(v).sort((x, y) => x - y);
@@ -70,13 +70,13 @@ function summary() {
       out.byKind[k] = { n: b.total.length, total_us: stats(b.total), js_us: stats(b.js), frames: b.frames.length ? stats(b.frames) : null,
         jsFrames: b.jsFrames.length ? stats(b.jsFrames) : null, nland: b.nland, cbdepth: b.cb, spMin: b.sp.reduce((x, y) => Math.min(x, y), Infinity), spMax: b.sp.reduce((x, y) => Math.max(x, y), 0) };
     }
-    if (process.env.FLE_JSPI_RAW) {
+    if (process.env.SS_JSPI_RAW) {
       const rows = [];
       for (let i = 0; i < r.n; i++) {
         const o = i * 12;
         rows.push([r.f[o], r.f[o + 1], r.f[o + 2], r.f[o + 3], r.f[o + 4], r.f[o + 5], r.f[o + 6] * 1000, r.f[o + 7] * 1000, r.f[o + 8], r.f[o + 9], r.f[o + 10], r.f[o + 11]]);
       }
-      fs.writeFileSync(process.env.FLE_JSPI_RAW, JSON.stringify(rows));
+      fs.writeFileSync(process.env.SS_JSPI_RAW, JSON.stringify(rows));
     }
   }
   return out;
@@ -90,5 +90,5 @@ create(opts)
   .finally(() => {
     stamps.end = ms();
     if (tickTimer) clearInterval(tickTimer);
-    if (process.env.FLE_JSPI_OUT) fs.writeFileSync(process.env.FLE_JSPI_OUT, JSON.stringify(summary(), null, 1) + '\n');
+    if (process.env.SS_JSPI_OUT) fs.writeFileSync(process.env.SS_JSPI_OUT, JSON.stringify(summary(), null, 1) + '\n');
   });

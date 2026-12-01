@@ -1,0 +1,19 @@
+[package]
+name = "ss-decode"
+description = "x86-64 decoding (iced-x86) and recursive-descent reachability over a PE image's .text"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ss_decode"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ss-decode"
+path = "src/main.rs"
+
+[dependencies]
+ss-pe = { path = "../ss-pe" }
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }

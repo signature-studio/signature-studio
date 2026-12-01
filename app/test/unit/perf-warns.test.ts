@@ -1,4 +1,4 @@
-// Issue #1418: the calls the engine answers without a model (lift/runtime/fle_env.c fle_warn) reach the beacon as `warns` (src/perf/warns.ts): the last counts line of the engine's log, the top 20.
+// Issue #1418: the calls the engine answers without a model (lift/runtime/ss_env.c ss_warn) reach the beacon as `warns` (src/perf/warns.ts): the last counts line of the engine's log, the top 20.
 import { describe, expect, it } from 'vitest';
 import { buildBeacon, type BeaconInput } from '../../src/perf/beacon.ts';
 import { WARNS_TOP, warnsOf } from '../../src/perf/warns.ts';

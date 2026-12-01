@@ -4,7 +4,7 @@
 //   2. mounts the seed pack, DLL pack, and lazy files into HostFiles under `root`;
 //   3. creates WebAssembly.Memory directly (shared, 1.5 GiB initial / 4 GiB max) with zero 0x0 stack-cookie scribble;
 //   4. wires all env.* / wasi_snapshot_preview1.* / xmod / JSPI imports and calls __wasm_call_ctors + __main_argc_argv.
-// Display: the runtime composes the windows into one picture (fle_desk_compose / fle_desk_scene) and the render Worker draws it.
+// Display: the runtime composes the windows into one picture (ss_desk_compose / ss_desk_scene) and the render Worker draws it.
 
 import type { EngineOptions, Manifest } from '../bundle/manifest.ts';
 import { type AppView, readAppView } from './appview.ts';
@@ -92,7 +92,7 @@ export class SigEngine {
     const root = this.options.root;
     const hostFiles = new HostFiles(() => this.memory);
     this.hostFiles = hostFiles;
-    // Issue #1342: the separate wasm modules of the real modules (xmod.ts); the engine reaches it through fle_js_xmod_load and env.fle_xmod_dispatch_imp
+    // Issue #1342: the separate wasm modules of the real modules (xmod.ts); the engine reaches it through ss_js_xmod_load and env.ss_xmod_dispatch_imp
     const xmod = new XmodLoader(
       root,
       assets.lazy ?? [],
@@ -168,26 +168,26 @@ export class SigEngine {
     return hasJspi();
   }
 
-  /** the engine's exports for input (lift/harness/fruity_idle.c) as a typed object, or null when the wasm has none (a bundle built before decision 0136) */
+  /** the engine's exports for input (lift/harness/sigengine_idle.c) as a typed object, or null when the wasm has none (a bundle built before decision 0136) */
   get inputApi(): EngineInput | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
     if (
       !ex ||
-      typeof ex.fle_g3_mouse !== 'function' ||
-      typeof ex.fle_g3_key !== 'function' ||
-      typeof ex.fle_g3_clock_to !== 'function'
+      typeof ex.ss_g3_mouse !== 'function' ||
+      typeof ex.ss_g3_key !== 'function' ||
+      typeof ex.ss_g3_clock_to !== 'function'
     )
       return null;
-    const mouse = ex.fle_g3_mouse as (a: number, b: number, c: number, d: number) => number;
-    const key = ex.fle_g3_key as (a: number, b: number, c: number, d: number) => number;
-    const clk = ex.fle_g3_clock_to as (t: number) => void;
+    const mouse = ex.ss_g3_mouse as (a: number, b: number, c: number, d: number) => number;
+    const key = ex.ss_g3_key as (a: number, b: number, c: number, d: number) => number;
+    const clk = ex.ss_g3_clock_to as (t: number) => void;
     const display =
-      typeof ex.fle_g3_display === 'function' ? (ex.fle_g3_display as (w: number, h: number) => number) : null;
+      typeof ex.ss_g3_display === 'function' ? (ex.ss_g3_display as (w: number, h: number) => number) : null;
     const syscmd =
-      typeof ex.fle_g3_taskbar_iconic === 'function' && typeof ex.fle_g3_taskbar_syscommand === 'function'
-        ? (ex.fle_g3_taskbar_syscommand as (lid: number, cmd: number) => number)
+      typeof ex.ss_g3_taskbar_iconic === 'function' && typeof ex.ss_g3_taskbar_syscommand === 'function'
+        ? (ex.ss_g3_taskbar_syscommand as (lid: number, cmd: number) => number)
         : null;
-    const hz = typeof ex.fle_g3_hz === 'function' ? (ex.fle_g3_hz as (hz: number) => number) : null;
+    const hz = typeof ex.ss_g3_hz === 'function' ? (ex.ss_g3_hz as (hz: number) => number) : null;
     return {
       mouse: (k, x, y, d) => mouse(k, x, y, d),
       key: (k, vk, sc, e) => key(k, vk, sc, e),
@@ -198,25 +198,25 @@ export class SigEngine {
     };
   }
 
-  /** Issue #1402 (lift/harness/fruity_idle.c fle_g3_dwm_count): the number of DwmFlush calls so far, or null when the wasm has no such export. Read at each idle (the rate the guest is paced at, as the page sees it). */
+  /** Issue #1402 (lift/harness/sigengine_idle.c ss_g3_dwm_count): the number of DwmFlush calls so far, or null when the wasm has no such export. Read at each idle (the rate the guest is paced at, as the page sees it). */
   dwmFlushes(): number | null {
-    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_dwm_count;
+    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.ss_g3_dwm_count;
     if (typeof f !== 'function') return null;
     return (f as () => number)();
   }
 
-  /** Issue #1548 (lift/harness/fruity_idle.c fle_g3_wrote_count): the number of writes to the windows' surfaces so far, or null when the wasm lacks the export. Read at the first idle (start_counts). */
+  /** Issue #1548 (lift/harness/sigengine_idle.c ss_g3_wrote_count): the number of writes to the windows' surfaces so far, or null when the wasm lacks the export. Read at the first idle (start_counts). */
   deskWrites(): number | null {
-    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_wrote_count;
+    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.ss_g3_wrote_count;
     if (typeof f !== 'function') return null;
     return (f as () => number)();
   }
 
-  /** Issue #1548 (lift/harness/fruity_idle.c fle_g3_write_site): the first writes to the windows' surfaces, each with the window procedure, the message and the API of the dispatch that made it, the guest's return address of that API, and the window (a record of 56 bytes: proc, ret, lid, msg, api). null when the wasm lacks the exports. */
+  /** Issue #1548 (lift/harness/sigengine_idle.c ss_g3_write_site): the first writes to the windows' surfaces, each with the window procedure, the message and the API of the dispatch that made it, the guest's return address of that API, and the window (a record of 56 bytes: proc, ret, lid, msg, api). null when the wasm lacks the exports. */
   deskWriteSites(): Array<{ proc: number; ret: number; lid: number; msg: number; api: string }> | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    const count = ex?.fle_g3_write_sites,
-      at = ex?.fle_g3_write_site;
+    const count = ex?.ss_g3_write_sites,
+      at = ex?.ss_g3_write_site;
     if (typeof count !== 'function' || typeof at !== 'function' || !this.memory) return null;
     const buf = this.memory.buffer;
     const out: Array<{ proc: number; ret: number; lid: number; msg: number; api: string }> = [];
@@ -239,40 +239,40 @@ export class SigEngine {
   }
 
   /**
-   * Decision 0272 (lift/harness/fruity_idle.c, decision 0267): the number of the first window that is minimized and has a taskbar button (0: none), or null when the wasm lacks the taskbar entry
+   * Decision 0272 (lift/harness/sigengine_idle.c, decision 0267): the number of the first window that is minimized and has a taskbar button (0: none), or null when the wasm lacks the taskbar entry
    * (a bundle built before decision 0267: the page then shows nothing). Both exports are needed: a button that cannot act is not shown.
    */
   taskbarIconic(): number | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_g3_taskbar_iconic !== 'function' || typeof ex.fle_g3_taskbar_syscommand !== 'function')
+    if (!ex || typeof ex.ss_g3_taskbar_iconic !== 'function' || typeof ex.ss_g3_taskbar_syscommand !== 'function')
       return null;
-    return (ex.fle_g3_taskbar_iconic as () => number)() >>> 0;
+    return (ex.ss_g3_taskbar_iconic as () => number)() >>> 0;
   }
 
-  /** Issue #1385 (lift/harness/fruity_idle.c fle_g3_main_window): the lid of the FL Studio main window (0: none), or null when the wasm has no such export */
+  /** Issue #1385 (lift/harness/sigengine_idle.c ss_g3_main_window): the lid of the FL Studio main window (0: none), or null when the wasm has no such export */
   mainWindow(): number | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_g3_main_window !== 'function') return null;
-    return (ex.fle_g3_main_window as () => number)() >>> 0;
+    if (!ex || typeof ex.ss_g3_main_window !== 'function') return null;
+    return (ex.ss_g3_main_window as () => number)() >>> 0;
   }
 
-  /** C-6 (#1310, a test aid): the engine's window-API trace on or off (fle_g3_window_api_trace, lift/harness/fruity_idle.c); false when the wasm has no such export */
+  /** C-6 (#1310, a test aid): the engine's window-API trace on or off (ss_g3_window_api_trace, lift/harness/sigengine_idle.c); false when the wasm has no such export */
   windowApiTrace(on: boolean): boolean {
     this.traceOn = on; // kept for the start: a trace asked before the engine runs is on from its first instruction
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_g3_window_api_trace !== 'function') return false;
-    (ex.fle_g3_window_api_trace as (on: number) => void)(on ? 1 : 0);
+    if (!ex || typeof ex.ss_g3_window_api_trace !== 'function') return false;
+    (ex.ss_g3_window_api_trace as (on: number) => void)(on ? 1 : 0);
     return true;
   }
 
   /** decision 0212: the wasm has the export that tells the guest the display changed (a bundle built before screen1 has none) */
   get hasDisplay(): boolean {
-    return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_display === 'function';
+    return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.ss_g3_display === 'function';
   }
 
-  /** #1384 (a test aid): the window `lid` and its visible descendants are drawn again at the engine's next message loop (fle_g3_redraw_tree); false when the wasm has no such export */
+  /** #1384 (a test aid): the window `lid` and its visible descendants are drawn again at the engine's next message loop (ss_g3_redraw_tree); false when the wasm has no such export */
   redrawTree(lid: number): boolean {
-    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.fle_g3_redraw_tree;
+    const f = (this.instance?.exports as Record<string, unknown> | undefined)?.ss_g3_redraw_tree;
     if (typeof f !== 'function') return false;
     (f as (lid: number) => void)(lid);
     return true;
@@ -281,8 +281,8 @@ export class SigEngine {
   /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of a WebView2 navigation; the engine fires its events at its next idle. */
   wv2Loaded(id: number): boolean {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (typeof ex?.fle_g3_wv2_loaded_id !== 'function') return false;
-    (ex.fle_g3_wv2_loaded_id as (id: number) => void)(id);
+    if (typeof ex?.ss_g3_wv2_loaded_id !== 'function') return false;
+    (ex.ss_g3_wv2_loaded_id as (id: number) => void)(id);
     return true;
   }
 
@@ -301,11 +301,11 @@ export class SigEngine {
     this.runtime.answerClipProbe(id, has);
   }
 
-  /** decision 0193: the next Save target the engine has finished writing (fle_filedlg_saved_poll of lift/runtime/fle_filedlg.c), or null; the bytes are copied */
+  /** decision 0193: the next Save target the engine has finished writing (ss_filedlg_saved_poll of lift/runtime/ss_filedlg.c), or null; the bytes are copied */
   pollSaved(): { guestPath: string; size: number; data: Uint8Array } | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_filedlg_saved_poll !== 'function' || !this.memory) return null;
-    const ptr = (ex.fle_filedlg_saved_poll as () => number)() >>> 0;
+    if (!ex || typeof ex.ss_filedlg_saved_poll !== 'function' || !this.memory) return null;
+    const ptr = (ex.ss_filedlg_saved_poll as () => number)() >>> 0;
     if (ptr === 0) return null;
     const heap = new Uint8Array(this.memory.buffer);
     let end = ptr;
@@ -319,20 +319,20 @@ export class SigEngine {
     return { guestPath: m[3] as string, size, data: heap.slice(at, at + size) };
   }
 
-  /** decision 0223: the desktop compositor's exports (lift/runtime/fle_desk.c), or null when the wasm has none */
+  /** decision 0223: the desktop compositor's exports (lift/runtime/ss_desk.c), or null when the wasm has none */
   get deskApi(): DeskApi | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_desk_compose !== 'function' || typeof ex.fle_desk_resync !== 'function' || !this.memory)
+    if (!ex || typeof ex.ss_desk_compose !== 'function' || typeof ex.ss_desk_resync !== 'function' || !this.memory)
       return null;
-    const compose = ex.fle_desk_compose as () => number,
-      resync = ex.fle_desk_resync as () => void;
-    const describe = typeof ex.fle_desk_describe === 'function' ? (ex.fle_desk_describe as () => number) : null;
-    const scene = typeof ex.fle_desk_scene === 'function' ? (ex.fle_desk_scene as () => number) : null;
+    const compose = ex.ss_desk_compose as () => number,
+      resync = ex.ss_desk_resync as () => void;
+    const describe = typeof ex.ss_desk_describe === 'function' ? (ex.ss_desk_describe as () => number) : null;
+    const scene = typeof ex.ss_desk_scene === 'function' ? (ex.ss_desk_scene as () => number) : null;
     const sceneMode =
-      typeof ex.fle_desk_scene_mode === 'function' ? (ex.fle_desk_scene_mode as (on: number) => void) : null;
-    const sceneDirty = typeof ex.fle_desk_scene_dirty === 'function' ? (ex.fle_desk_scene_dirty as () => number) : null;
+      typeof ex.ss_desk_scene_mode === 'function' ? (ex.ss_desk_scene_mode as (on: number) => void) : null;
+    const sceneDirty = typeof ex.ss_desk_scene_dirty === 'function' ? (ex.ss_desk_scene_dirty as () => number) : null;
     const frontOf =
-      typeof ex.fle_webview2_front_of === 'function' ? (ex.fle_webview2_front_of as (id: number) => number) : null;
+      typeof ex.ss_webview2_front_of === 'function' ? (ex.ss_webview2_front_of as (id: number) => number) : null;
     const mem = this.memory;
     const decoder = new TextDecoder('latin1');
     return {
@@ -353,22 +353,22 @@ export class SigEngine {
   }
 
   get hasAppView(): boolean {
-    return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.fle_av_poll === 'function';
+    return typeof (this.instance?.exports as Record<string, unknown> | undefined)?.ss_av_poll === 'function';
   }
 
-  /** what fle_av_poll() (lift/runtime/fle_appview.c, decision 0141) says now; null when the wasm has no such export or the structure does not match */
+  /** what ss_av_poll() (lift/runtime/ss_appview.c, decision 0141) says now; null when the wasm has no such export or the structure does not match */
   readAppView(sinceSeq?: number): AppView | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_av_poll !== 'function' || !this.memory) return null;
-    const ptr = (ex.fle_av_poll as () => number)() >>> 0;
+    if (!ex || typeof ex.ss_av_poll !== 'function' || !this.memory) return null;
+    const ptr = (ex.ss_av_poll as () => number)() >>> 0;
     return readAppView(this.memory.buffer, ptr, sinceSeq);
   }
 
-  /** decision 0260 (#1392): the picture of the cursor with the low 32 bits `handle` that the guest loaded from a module (fle_cursor_picture_poll, lift/runtime/fle_appview.c); null when the wasm has no such export */
+  /** decision 0260 (#1392): the picture of the cursor with the low 32 bits `handle` that the guest loaded from a module (ss_cursor_picture_poll, lift/runtime/ss_appview.c); null when the wasm has no such export */
   cursorPicture(handle: number): CursorPictureRead | null {
     const ex = this.instance?.exports as Record<string, unknown> | undefined;
-    if (!ex || typeof ex.fle_cursor_picture_poll !== 'function' || !this.memory) return null;
-    const ptr = (ex.fle_cursor_picture_poll as (h: number) => number)(handle >>> 0) >>> 0;
+    if (!ex || typeof ex.ss_cursor_picture_poll !== 'function' || !this.memory) return null;
+    const ptr = (ex.ss_cursor_picture_poll as (h: number) => number)(handle >>> 0) >>> 0;
     return readCursorPicture(this.memory.buffer, ptr, handle);
   }
 
@@ -384,7 +384,7 @@ export class SigEngine {
     return this.runtime.deliverIdle(code);
   }
 
-  /** ends an idle engine (fle_idle_wait returns < 0: the session ends; decision 0136 - decision 0128's 0 now means "events queued") */
+  /** ends an idle engine (ss_idle_wait returns < 0: the session ends; decision 0136 - decision 0128's 0 now means "events queued") */
   endIdle(): boolean {
     return this.deliver(-1);
   }

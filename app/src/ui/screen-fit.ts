@@ -1,12 +1,12 @@
 // The size of the guest's screen as the page's room for it (decision 0212, screen1; one mode since decision 0243 / opt1; the physical pixels of #1347).
 // The page measures the room it has for the screen (everything below the header and left of the monitor panel), and tells the engine that size and the device pixel ratio through the engine's
-// environment (FLE_MONITOR_W / FLE_MONITOR_H / FLE_MONITOR_DPR: lift/runtime/fle_screen.h). The guest's screen is the room's DEVICE pixels (the room in CSS pixels times the device pixel ratio,
+// environment (SS_MONITOR_W / SS_MONITOR_H / SS_MONITOR_DPR: lift/runtime/ss_screen.h). The guest's screen is the room's DEVICE pixels (the room in CSS pixels times the device pixel ratio,
 // rounded to whole pixels): one guest pixel is one device pixel, and the canvas is shown at 1 / devicePixelRatio CSS pixels per guest pixel, so the browser neither stretches nor shrinks it.
 // The engine computes the scale of the UI from the ratio itself (Windows' rule: round(ratio x 100) percent, DPI = MulDiv(96, percent, 100)); nothing here chooses a scale for the UI.
 // When the room changes while the engine runs, the engine is told (WM_DISPLAYCHANGE and WM_SETTINGCHANGE; the runtime resizes the maximized windows: S-remaximize). Everything here is pure: the numbers come in, the numbers go out (test/unit/screen-fit.test.ts).
 
 export const SCREEN_DEFAULT = { width: 1920, height: 1080 } as const;
-/** the limits of lift/runtime/fle_screen.h (FLE_SCREEN_MIN_* .. FLE_SCREEN_MAX_*): outside them the engine ignores the value */
+/** the limits of lift/runtime/ss_screen.h (SS_SCREEN_MIN_* .. SS_SCREEN_MAX_*): outside them the engine ignores the value */
 export const SCREEN_MIN = { width: 640, height: 480 } as const;
 export const SCREEN_MAX = { width: 7680, height: 4320 } as const;
 
@@ -71,12 +71,12 @@ export function drawScale(guest: { width: number; height: number }, room: Room, 
   return { scale: honoured && fits ? natural : fit };
 }
 
-/** the engine's environment for a guest screen: its size and the device pixel ratio of the room (FLE_MONITOR_DPR: the ratio x 10000, a whole number; 1.5 is 15000) */
+/** the engine's environment for a guest screen: its size and the device pixel ratio of the room (SS_MONITOR_DPR: the ratio x 10000, a whole number; 1.5 is 15000) */
 export function screenEnv(width: number, height: number, dpr: number): Record<string, string> {
   return {
-    FLE_MONITOR_W: String(width),
-    FLE_MONITOR_H: String(height),
-    FLE_MONITOR_DPR: String(Math.round((dpr > 0 ? dpr : 1) * 10000)),
+    SS_MONITOR_W: String(width),
+    SS_MONITOR_H: String(height),
+    SS_MONITOR_DPR: String(Math.round((dpr > 0 ? dpr : 1) * 10000)),
   };
 }
 

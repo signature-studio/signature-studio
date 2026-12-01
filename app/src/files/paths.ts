@@ -53,7 +53,7 @@ export function nameProblem(name: string): string | null {
   return null;
 }
 
-/** make a name acceptable (for names that come from outside: a zip, a dropped folder) with the engine volume's own rule (src/engine/filedlg.ts, the same as lift/runtime/fle_vfs.c put_name_ok): returns [name, changed] */
+/** make a name acceptable (for names that come from outside: a zip, a dropped folder) with the engine volume's own rule (src/engine/filedlg.ts, the same as lift/runtime/ss_vfs.c put_name_ok): returns [name, changed] */
 export function sanitizeName(name: string): [string, boolean] {
   const n = sanitizeComponent(name);
   return [n, n !== name];

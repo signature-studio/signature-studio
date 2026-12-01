@@ -1,5 +1,5 @@
-// Reader of fle_cursor_picture_poll (lift/runtime/fle_appview.h, decision 0260, #1392): the picture of a cursor the guest loaded from one of its own modules (read from the resource itself) or made with CreateIconIndirect (read from its bitmaps when it was made).
-// The layout is the C structure fle_cursor_pic_state (256 bytes, little-endian 32-bit words; app/test/unit/cursor-picture.test.ts pins the offsets to the static asserts of fle_appview.c).
+// Reader of ss_cursor_picture_poll (lift/runtime/ss_appview.h, decision 0260, #1392): the picture of a cursor the guest loaded from one of its own modules (read from the resource itself) or made with CreateIconIndirect (read from its bitmaps when it was made).
+// The layout is the C structure ss_cursor_pic_state (256 bytes, little-endian 32-bit words; app/test/unit/cursor-picture.test.ts pins the offsets to the static asserts of ss_appview.c).
 export const CP_MAGIC = 0x50434c46; // bytes 'F' 'L' 'C' 'P'
 export const CP_BYTES = 256;
 const CP_MAX = 256;
@@ -18,7 +18,7 @@ export interface CursorPictureMsg {
   ordinal: number;
   name: string;
   made: boolean;
-  /** the picture is drawn with the alpha bytes of its 32-bit colour bitmap (the AND mask is then ignored; fle_cursor.h); else the AND and XOR rule */
+  /** the picture is drawn with the alpha bytes of its 32-bit colour bitmap (the AND mask is then ignored; ss_cursor.h); else the AND and XOR rule */
   alpha: boolean;
   /** pixel counts: AND 1 and XOR not 0 (drawn opaque black; alpha off only); transparent (AND 1 and XOR 0, or alpha 0); opaque (AND 0, or alpha 255); the rest are partly transparent (alpha on) */
   invert: number;

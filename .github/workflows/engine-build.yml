@@ -50,33 +50,33 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           rustup component add rustfmt clippy
-      - name: Cache Rust fe-build, fe-rt-rust & fe-interp targets
+      - name: Cache Rust ss-build, ss-rt-rust & ss-interp targets
         id: rust-cache
         uses: runs-on/cache@v5.0.7
         with:
           path: |
-            lift/target/release/fe-build
+            lift/target/release/ss-build
             lift/target/release/deps
             lift/target/wasm32-unknown-unknown/release
-            lift/crates/fe-interp/target/wasm32-unknown-unknown/release
+            lift/crates/ss-interp/target/wasm32-unknown-unknown/release
             ~/.cargo/registry/cache
-          key: rust-fe-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
-          restore-keys: rust-fe-build-
-      - name: Rust format & clippy gates (workspace + fe-interp + wasm32)
+          key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+          restore-keys: rust-ss-build-
+      - name: Rust format & clippy gates (workspace + ss-interp + wasm32)
         run: |
           cargo fmt --manifest-path lift/Cargo.toml --all -- --check
-          cargo fmt --manifest-path lift/crates/fe-interp/Cargo.toml -- --check
+          cargo fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check
           cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path lift/Cargo.toml -p fe-rt-rust --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-      - name: Build app & fe-build + Rust unit tests
+          cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path lift/Cargo.toml -p ss-rt-rust --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: Build app & ss-build + Rust unit tests
         run: |
           npm ci --prefix app
           npm run build --prefix app
           cargo build --release --locked --manifest-path lift/Cargo.toml
-          cargo test --locked --manifest-path lift/Cargo.toml -p fe-build
-          cargo test --locked --manifest-path lift/crates/fe-interp/Cargo.toml
+          cargo test --locked --manifest-path lift/Cargo.toml -p ss-build
+          cargo test --locked --manifest-path lift/crates/ss-interp/Cargo.toml
       - name: Cache extracted FL host tree (R2)
         id: host-cache
         uses: runs-on/cache@v5.0.7
@@ -88,7 +88,7 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-        run: lift/target/release/fe-build extract
+        run: lift/target/release/ss-build extract
       - name: Cache FL extra resources (R2)
         id: resources-cache
         uses: runs-on/cache@v5.0.7
@@ -117,7 +117,7 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-        run: lift/target/release/fe-build external
+        run: lift/target/release/ss-build external
       - name: Cache demo projects for E2E shards
         uses: runs-on/cache@v5.0.7
         with:
@@ -168,19 +168,19 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/blend2d-*.tar.gz
-          key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/fe-build/src/main.rs') }}
+          key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
           restore-keys: blend2d-src-
       - name: Cache compiled C/C++ object files (obj-cache)
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/obj-cache
-          key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/fruity/**') }}
+          key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
           restore-keys: obj-cache-llvm23-
-      - name: Cache content-addressed fe-wasmgen DLL modules (hyb/cache)
+      - name: Cache content-addressed ss-wasmgen DLL modules (hyb/cache)
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/hyb/cache
-          key: hyb-cache-${{ hashFiles('ci/artifacts.lock', 'lift/crates/fe-wasmgen/**', 'lift/crates/fe-pe/**', 'lift/crates/fe-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
+          key: hyb-cache-${{ hashFiles('ci/artifacts.lock', 'lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
           restore-keys: hyb-cache-
       - name: Cache external VST3 plugin builds (ott/serum2/vital)
         uses: runs-on/cache@v5.0.7
@@ -189,7 +189,7 @@ jobs:
             lift/out-app/plugins/ott
             lift/out-app/plugins/serum2
             lift/out-app/plugins/vital
-          key: vst-ext-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/fe-wasmgen/src/**', 'lift/crates/fe-pe/src/**', 'lift/crates/fe-decode/src/**', 'lift/crates/fe-rt-rust/src/**', 'lift/crates/fe-interp/src/**') }}
+          key: vst-ext-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
           restore-keys: vst-ext-
       - name: Cache Brotli-11 compressed assets (.br-cache)
         uses: runs-on/cache@v5.0.7
@@ -198,9 +198,9 @@ jobs:
           key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
           restore-keys: br-cache-v1-
       - name: Build engine
-        run: lift/target/release/fe-build engine
+        run: lift/target/release/ss-build engine
       - name: Build bundle
-        run: lift/target/release/fe-build bundle
+        run: lift/target/release/ss-build bundle
       - name: Verify bundle manifest & seeds
         run: |
           jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path == "ilsvg_x64.13480000.wasm")) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' lift/out-app/bundle/raw/ss-Oz/manifest.json

@@ -1,4 +1,4 @@
-// Issue #1383: the page keeps the virtual registry's HKCU tree (lift/runtime/fle_reg.c). The records are one file in the browser's OPFS, /ss/state/hkcu.log: the page's origin, so it is
+// Issue #1383: the page keeps the virtual registry's HKCU tree (lift/runtime/ss_reg.c). The records are one file in the browser's OPFS, /ss/state/hkcu.log: the page's origin, so it is
 // kept when the page is reloaded or closed, and removed with the site's data. Only the engine's Worker opens it: a synchronous access handle, flushed after every record, so a record
 // is on the disk when the guest's call returns. Nothing leaves the browser (no beacon, no request carries the bytes).
 // Issue #1385: the same file keeps the user's files under the profile (C:\Users\user: the records filePut, dirMake and fileDel of reg-journal.ts). The name is kept from #1383.
@@ -36,7 +36,7 @@ export interface RegState {
   readonly saved: Uint8Array;
   /** the bytes of the file now */
   readonly bytes: number;
-  /** one change (one record of lift/runtime/fle_reg.c): checked, appended and flushed; false when it was not kept (the reason is logged) */
+  /** one change (one record of lift/runtime/ss_reg.c): checked, appended and flushed; false when it was not kept (the reason is logged) */
   put(record: Uint8Array): boolean;
   /** a run that stopped with an error drops the saved records: the saved registry may be what stopped it, and the next start must not stop the same way (it begins from the seed) */
   discard(): void;

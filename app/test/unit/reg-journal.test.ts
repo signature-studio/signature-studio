@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseRecord, RegJournal, REG_OP } from '../../src/engine/reg-journal.ts';
 
-// the records as lift/runtime/fle_reg.c writes them (reg_journal): u8 op | u32 key bytes | key | u32 name bytes | name | u32 type | u32 data bytes | data
+// the records as lift/runtime/ss_reg.c writes them (reg_journal): u8 op | u32 key bytes | key | u32 name bytes | name | u32 type | u32 data bytes | data
 const u16 = (s: string): number[] => {
   const out: number[] = [];
   for (const c of s) out.push(c.charCodeAt(0) & 0xff, c.charCodeAt(0) >> 8);

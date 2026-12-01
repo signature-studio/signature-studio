@@ -100,7 +100,7 @@ test('perf-gate: healthy GPU & software-CI reports pass all checks and render su
   assert.match(md, /`underrunQuanta`/);
 });
 
-test('perf-gate: catches P1 boot/size, P2 drag/LED, P3 audio underrun/ASIO, and fe-interp regressions', () => {
+test('perf-gate: catches P1 boot/size, P2 drag/LED, P3 audio underrun/ASIO, and ss-interp regressions', () => {
   const regressed = healthyMeasured(false);
   regressed.p1.engineIdleMs = 16500;
   regressed.p1.wasmBrBytes = 25_000_000;
@@ -144,7 +144,7 @@ test('perf-gate: CPU scale cushions noisy CI wall-clock without weakening determ
   const passOnSlowVm = evaluatePerfReport(noisy, baseline, { softwareRenderer: true, cpuScale: 1.3 });
   assert.equal(passOnSlowVm.pass, true);
 
-  // Even on a slow VM (cpuScale=1.8), deterministic underrunQuanta > 0 and fe-interp budget still FAIL
+  // Even on a slow VM (cpuScale=1.8), deterministic underrunQuanta > 0 and ss-interp budget still FAIL
   noisy.p3.underrunQuanta = 1;
   noisy.p2.pianoRollInterpInsns = 100_000;
   const failDet = evaluatePerfReport(noisy, baseline, { softwareRenderer: true, cpuScale: 1.8 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Issue #1379: the plugin folders of the second wave, as plugin.tsv files, for the layout test of fe-build (plugins.rs). Usage:
+// Issue #1379: the plugin folders of the second wave, as plugin.tsv files, for the layout test of ss-build (plugins.rs). Usage:
 //   node tools/plugin-layout/wave2-plugins.mjs <out dir>
 // Input: inputs/plugin-classes.tsv (the classes of the installer's DLLs). A unit is a plugin folder (Plugins\Fruity\<kind>\<folder>\); the folders
 // with a VFX DLL (VFX yes) and the four first-wave folders (Fruity Balance, Fruity Filter, Fruity Delay 2, Sytrus) are left out, as in

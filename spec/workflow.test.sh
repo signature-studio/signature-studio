@@ -84,9 +84,9 @@ ok "agent-v2: worker skips redundant full rebuild via JUDGE_SKIP_REBUILD=1" \
 ok "agent-v2: diff-review runs immutable main checkout" \
   "$(jq -r '.jobs["diff-review"].steps[0].with.ref' "$AJ")" main
 
-# 6. Decoupled CI & Composite Action reuse: zero fe-build endpoint calls; read-endpoint.mjs in setup-r2
+# 6. Decoupled CI & Composite Action reuse: zero ss-build endpoint calls; read-endpoint.mjs in setup-r2
 ok "setup-r2 composite action uses tools/harness-v2/read-endpoint.mjs" "$(grep -c 'tools/harness-v2/read-endpoint.mjs' "$ACT/setup-r2/action.yml")" 1
-ok "workflows & actions have ZERO fe-build endpoint calls" "$(grep -c 'fe-build endpoint' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
+ok "workflows & actions have ZERO ss-build endpoint calls" "$(grep -c 'ss-build endpoint' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "app-ci.yml has ZERO cargo build commands (reuses cached WASM)" "$(grep -cE '^[[:space:]]*(-[[:space:]]*run:[[:space:]]*)?cargo build' "$WF/app-ci.yml")" 0
 ok "quarantine.yml has ZERO cargo build commands" "$(grep -cE '^[[:space:]]*(-[[:space:]]*run:[[:space:]]*)?cargo build' "$WF/quarantine.yml")" 0
 
@@ -107,7 +107,7 @@ for f in app-ci.yml engine-build.yml; do
     "none|true|false|true"
 done
 ok "deploy-worker action supports preview-name & guards R2 upload on preview-name == ''" \
-  "$(jq -r '[(.inputs["preview-name"] != null), ([.runs.steps[] | select(.with.command? == "preview --name ${{ inputs.preview-name }}")] | length == 1), ([.runs.steps[] | select((.run // "") | contains("fe-build upload")) | .if | contains("preview-name == '\'''\''")][0])] | join("|")' "$T/act-deploy-worker.json")" \
+  "$(jq -r '[(.inputs["preview-name"] != null), ([.runs.steps[] | select(.with.command? == "preview --name ${{ inputs.preview-name }}")] | length == 1), ([.runs.steps[] | select((.run // "") | contains("ss-build upload")) | .if | contains("preview-name == '\'''\''")][0])] | join("|")' "$T/act-deploy-worker.json")" \
   "true|true|true"
 ok "app/wrangler.jsonc enables preview_urls with workers_dev=false and fail-closed previews Access vars" \
   "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),c.previews?.r2_buckets?.some(b=>b.binding==="ASSETS_BUCKET")].join("|"))' "$top/app/wrangler.jsonc")" \
@@ -125,8 +125,8 @@ ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-llvm-v3 + c
 ok "engine-build.yml caches blend2d archive, b2d1 in obj-cache, .br-cache, vst-ext, and hyb/cache" \
   "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/blend2d-*.tar.gz"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.key // "") | contains("lift/harness/b2d1/**"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/engine-build.yml.json")" \
   "true|true|true|true|true"
-ok "engine-build.yml enforces Rust fmt + clippy gates (workspace, fe-interp, wasm32)" \
-  "$(jq -r '[.jobs["build-engine"].steps[] | .run // ""] | join("\n") | [contains("cargo fmt --manifest-path lift/Cargo.toml --all -- --check"), contains("cargo fmt --manifest-path lift/crates/fe-interp/Cargo.toml -- --check"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml -p fe-rt-rust --target wasm32-unknown-unknown -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/fe-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings")] | all' "$T/engine-build.yml.json")" \
+ok "engine-build.yml enforces Rust fmt + clippy gates (workspace, ss-interp, wasm32)" \
+  "$(jq -r '[.jobs["build-engine"].steps[] | .run // ""] | join("\n") | [contains("cargo fmt --manifest-path lift/Cargo.toml --all -- --check"), contains("cargo fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --all-targets -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/Cargo.toml -p ss-rt-rust --target wasm32-unknown-unknown -- -D warnings"), contains("cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings")] | all' "$T/engine-build.yml.json")" \
   true
 # 7c2. Always-on L-105 Performance Regression Gate wired into BOTH engine-build.yml and app-ci.yml
 for f in engine-build.yml app-ci.yml; do

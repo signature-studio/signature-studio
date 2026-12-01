@@ -184,7 +184,7 @@ export function formatSummaryMarkdown(report, meta = {}) {
     lines.push(`| ${c.group.toUpperCase()} | \`${c.name}\` | ${valStr} | ${baseStr} | ${c.budget} | ${status} |`);
   }
   if (report.hotInterpTop.length > 0) {
-    lines.push('', '### Top Hot `fe-interp` Fallback VAs', '', '| Guest VA | Calls | Interpreted Insns |', '|---|---:|---:|');
+    lines.push('', '### Top Hot `ss-interp` Fallback VAs', '', '| Guest VA | Calls | Interpreted Insns |', '|---|---:|---:|');
     for (const h of report.hotInterpTop) {
       lines.push(`| \`${h.va}\` | ${h.calls} | ${h.insns} |`);
     }

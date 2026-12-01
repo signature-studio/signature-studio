@@ -307,7 +307,7 @@ function makeDeskPresenter(scene: boolean): DeskShow {
   } else
     log(
       'info',
-      'display method D: no scene description in this engine build (fle_desk_scene) or no usable WebGL2 (a context with a largest texture of at least 8192); the runtime composes one picture and the render Worker shows it with putImageData',
+      'display method D: no scene description in this engine build (ss_desk_scene) or no usable WebGL2 (a context with a largest texture of at least 8192); the runtime composes one picture and the render Worker shows it with putImageData',
     );
   softwareRender = true;
   return new DeskPresenter(canvas as unknown as DeskSurface, engineApi, memFn);

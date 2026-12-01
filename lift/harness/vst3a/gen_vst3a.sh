@@ -17,5 +17,5 @@ mkdir -p "$OUT/gen"
 if [ ! -e "$OUT/gen/$TAG.c" ]; then
     "$FEBIN/fe-lift" lift "$FILE" "$OUT/gen/$TAG.c" --pdata --seeds "$SEEDS" --extra-imports "$OUT/rows/imports-$TAG.txt" > "$OUT/log/gen-$TAG.txt" 2> "$OUT/log/gen-$TAG.err" || exit 1
 fi
-RMNAME="${RMNAME:-serum2.vst3}" RMBASE="${RMBASE:-$("$FEBIN/fe-pe" pe-info "$FILE" | awk '$1=="image_base"{print $2}')}" OUT="$OUT" TAG="$TAG" FILE="$FILE" FEBIN="$FEBIN" LIFT_ARGS="--pdata --seeds $SEEDS --extra-imports $OUT/rows/imports-$TAG.txt" ROWS="$OUT/rows/host-rows.txt" PER=${PER:-4000000} \
+RMNAME="${RMNAME:-serum2.vst3}" RMBASE="${RMBASE:-$("$FEBIN/ss-pe" pe-info "$FILE" | awk '$1=="image_base"{print $2}')}" OUT="$OUT" TAG="$TAG" FILE="$FILE" FEBIN="$FEBIN" LIFT_ARGS="--pdata --seeds $SEEDS --extra-imports $OUT/rows/imports-$TAG.txt" ROWS="$OUT/rows/host-rows.txt" PER=${PER:-4000000} \
     bash "$LIFT/harness/vst/gen_vst.sh"

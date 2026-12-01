@@ -1,7 +1,7 @@
 [
  {
   "name": "tp-play",
-  "what": "ci1 0343: the reference project played, then 12 File-menu open/Escape cycles during playback with a Chrome trace (toplevel + devtools.timeline + v8.cpu_profiler: all threads incl. pthread workers), sync clock events before/after, latDump of the page's own records + saveLog (engine log after the trace, for the FLE_DIAG_GIL lines; the measured part is identical to scn-tp.json)",
+  "what": "ci1 0343: the reference project played, then 12 File-menu open/Escape cycles during playback with a Chrome trace (toplevel + devtools.timeline + v8.cpu_profiler: all threads incl. pthread workers), sync clock events before/after, latDump of the page's own records + saveLog (engine log after the trace, for the SS_DIAG_GIL lines; the measured part is identical to scn-tp.json)",
   "ops": [
    {
     "op": "closeWizard"

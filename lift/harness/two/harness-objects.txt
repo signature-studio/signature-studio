@@ -1,9 +1,9 @@
 main_two.o	lift/harness/two/main_two.c
-fruity.o	lift/harness/fruity.c
-fruity_surface.o	lift/harness/fruity_surface.c
-fruity_idle.o	lift/harness/fruity_idle.c
-fruity_g3.o	lift/harness/fruity_g3.c
-trace.o	lift/harness/wasm/trace_fruity.c
+sigengine.o	lift/harness/sigengine.c
+sigengine_surface.o	lift/harness/sigengine_surface.c
+sigengine_idle.o	lift/harness/sigengine_idle.c
+sigengine_g3.o	lift/harness/sigengine_g3.c
+trace.o	lift/harness/wasm/trace_sigengine.c
 ra0.o	lift/harness/web/jspi/tools/ra0.c
 image.o	lift/harness/image.c
 a4.o	lift/harness/a4.c

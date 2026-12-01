@@ -14,7 +14,7 @@ test('measure: the share is over the lifted functions (the rows whose va is a VA
   const dir = fs.mkdtempSync(path.join(repo, '.tmp-instr-coverage-'));
   try {
     const tsv = path.join(dir, 'p3.tsv');
-    fs.writeFileSync(tsv, `# note\nva\tmodule\tinstructions\n${LISTED}\tfle\t30\n0x1\tfle\t10\nfle_desk_scene\truntime\t60\n`);
+    fs.writeFileSync(tsv, `# note\nva\tmodule\tinstructions\n${LISTED}\tfle\t30\n0x1\tfle\t10\nss_desk_scene\truntime\t60\n`);
     const r = JSON.parse(execFileSync('node', [COVER_TOOL, tsv], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
     assert.deepEqual(r, { instrTotal: 100, instrVa: 40, instrDirect: 30, coveragePct: 75, baselinePct: 75, coveragePctAll: 30, baselinePctAll: 30 });
     const base = JSON.parse(fs.readFileSync(path.join(dir, 'p3.baseline.json'), 'utf8'));
@@ -32,7 +32,7 @@ test('profile-counts: samples of the leaf frames by function, idle left out, the
   const dir = fs.mkdtempSync(path.join(repo, '.tmp-instr-coverage-'));
   try {
     const names = path.join(dir, 'names.tsv');
-    fs.writeFileSync(names, `index\tkind\tva\tname\n0\timport\t\tenv.x\n1\tf\t${LISTED}\tf_${LISTED.slice(2)}\n2\tc\t\tfle_desk_scene\n3\tc\t\tunnamed_3\n`);
+    fs.writeFileSync(names, `index\tkind\tva\tname\n0\timport\t\tenv.x\n1\tf\t${LISTED}\tf_${LISTED.slice(2)}\n2\tc\t\tss_desk_scene\n3\tc\t\tunnamed_3\n`);
     const hyb = path.join(dir, 'hyb');
     fs.mkdirSync(hyb);
     fs.writeFileSync(path.join(hyb, 'n0-fle.tsv'), `va\tinsns\tnative_bytes\twasm_code_bytes\tsig_in\tsig_out\telided\tstatus\tindirect\n${LISTED}\t1\t1\t1\t0\t0\t0\tok\t\n0x2\t1\t1\t1\t0\t0\t0\tnot selected for the new backend (hybrid)\t\n`);
@@ -52,7 +52,7 @@ test('profile-counts: samples of the leaf frames by function, idle left out, the
     assert.equal(out[1], 'va\tmodule\tinstructions');
     const rows = out.slice(2).map((l) => l.split('\t'));
     assert.deepEqual(rows.find((r) => r[0] === LISTED), [LISTED, 'fle', '2']);
-    assert.deepEqual(rows.find((r) => r[0] === 'fle_desk_scene'), ['fle_desk_scene', 'runtime', '1']);
+    assert.deepEqual(rows.find((r) => r[0] === 'ss_desk_scene'), ['ss_desk_scene', 'runtime', '1']);
     assert.deepEqual(rows.find((r) => r[0] === 'unnamed_3'), ['unnamed_3', 'unnamed', '1']);
     assert.deepEqual(rows.find((r) => r[0] === 'js:pump@blob'), ['js:pump@blob', 'js', '1']);
     assert.equal(rows.some((r) => r[0].includes('idle')), false);

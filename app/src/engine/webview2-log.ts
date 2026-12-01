@@ -1,4 +1,4 @@
-// Issue #1362 / Multi-WebView2 isolation: parses the engine's WebView2 stderr emissions (`lift/runtime/fle_webview2.c`) into per-controller protocol messages (`protocol.ts`).
+// Issue #1362 / Multi-WebView2 isolation: parses the engine's WebView2 stderr emissions (`lift/runtime/ss_webview2.c`) into per-controller protocol messages (`protocol.ts`).
 // Line shape: `webview2: <method> (<interface>) id=<n> <arguments>`.
 // A text argument is UTF-16 written with the backslash doubled and each unit outside 0x20..0x7E (and the quote) as \uXXXX;
 // a text of more than WHOLE_UNITS units is cut, and its `units=` is then more than WHOLE_UNITS (such a text is not used).

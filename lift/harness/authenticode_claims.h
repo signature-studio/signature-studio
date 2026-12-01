@@ -1,19 +1,19 @@
 /* Authenticode claims of the harness (decision 0117, PROVISIONAL). Header-only helper of lift/harness/two/main_two.c, compiled only into a build with
- * FLE_FRUITY (build_two_native.sh FRUITY=1), like reg_seed.h (decision 0116). It reads the table that tools/authenticode_check.py wrote
- * (lift/harness/seeds/authenticode-claims.tsv) and registers each row with the runtime (fle_trust_claim_add, runtime/fle_vfs.c) under the GUEST path of the file.
+ * SS_FRUITY (build_two_native.sh FRUITY=1), like reg_seed.h (decision 0116). It reads the table that tools/authenticode_check.py wrote
+ * (lift/harness/seeds/authenticode-claims.tsv) and registers each row with the runtime (ss_trust_claim_add, runtime/ss_vfs.c) under the GUEST path of the file.
  * The runtime answers wintrust!WinVerifyTrust and the crypt32 calls behind the engine's signer-name check only for a registered path with an ESTABLISHED claim;
  * every other path, and every run whose harness registers nothing, stops by name (decision 0117).
  *
- * Off by default. FLE_AUTH_CLAIMS unset or empty: auth_claims_from_env() returns 0 at once, prints nothing and registers nothing, so the run is the one of a
+ * Off by default. SS_AUTH_CLAIMS unset or empty: auth_claims_from_env() returns 0 at once, prints nothing and registers nothing, so the run is the one of a
  * harness without this file (the table is empty and WinVerifyTrust stops by name).
  *
- * FLE_AUTH_CLAIMS=<tsv file>. One row per line, 13 TAB-separated fields (the first 11 are the columns of the decision, the last two carry what the runtime needs
+ * SS_AUTH_CLAIMS=<tsv file>. One row per line, 13 TAB-separated fields (the first 11 are the columns of the decision, the last two carry what the runtime needs
  * from the signer certificate; every field was read from the real file by the tool):
  *    file TAB file_sha256 TAB authenticode_digest TAB a_digest TAB b_signature TAB signer_cn TAB issuer_cn TAB not_before TAB not_after TAB timestamp TAB
  *    unverified TAB signer_issuer_der TAB signer_serial
  * Empty lines and lines that start with '#' are ignored.
- *   file                  the file name only (no directory), printable ASCII without \ / : * ? " < > |. Its GUEST path is the directory of FLE_VIRTUAL_DLL_PATH
- *                         (runtime/fle_env.h: the install directory the PM chose in decision 0018) + this name.
+ *   file                  the file name only (no directory), printable ASCII without \ / : * ? " < > |. Its GUEST path is the directory of SS_VIRTUAL_DLL_PATH
+ *                         (runtime/ss_env.h: the install directory the PM chose in decision 0018) + this name.
  *   file_sha256           64 lower-case hex digits: the SHA-256 of the file the tool checked.
  *   authenticode_digest   <algorithm>:<hex> or "-".
  *   a_digest, b_signature `ok` or `ng`. A row is ESTABLISHED only when both are `ok` and the signer CN, the issuer Name and the serial number are present.
@@ -21,12 +21,12 @@
  *   unverified            must be exactly `chain,revocation,time`: a table that claims more than the tool checked is refused.
  *   signer_issuer_der     the signer certificate's issuer Name, DER, hex (even number of digits), or "-". signer_serial: unsigned big-endian hex, or "-".
  * The whole file is read and checked first. One bad line, an unreadable file or the same file name twice stops the harness by name with nothing registered.
- * ATTESTATION: the row whose file name is that of FLE_VIRTUAL_DLL_PATH is compared with the DLL the harness itself loads (SHA-256 of the file named by the harness's
+ * ATTESTATION: the row whose file name is that of SS_VIRTUAL_DLL_PATH is compared with the DLL the harness itself loads (SHA-256 of the file named by the harness's
  * first argument); a difference stops the harness. Every other row (the host exe FL64.exe) cannot be compared: the harness holds no copy of that file. The line it
  * prints says so. Success prints "authenticode claims:" lines on stdout; any failure prints "authenticode-claims: ..." on stderr and auth_claims_from_env() returns -1
  * (the caller exits 2 before the guest runs). */
-#ifndef FLE_HARNESS_AUTH_CLAIMS_H
-#define FLE_HARNESS_AUTH_CLAIMS_H
+#ifndef SS_HARNESS_AUTH_CLAIMS_H
+#define SS_HARNESS_AUTH_CLAIMS_H
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -34,11 +34,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "fle_env.h"
-#include "fle_vfs.h"
+#include "ss_env.h"
+#include "ss_vfs.h"
 #include "vfs_seed.h"
 
-#define AUTH_CLAIMS_ENV "FLE_AUTH_CLAIMS"
+#define AUTH_CLAIMS_ENV "SS_AUTH_CLAIMS"
 #define AC_FIELDS 13
 #define AC_LINE_MAX 8192
 #define AC_FILE_MAX (1u << 20)
@@ -107,13 +107,13 @@ static int ac_ieq(const char *a, const char *b)
 
 static const char *ac_basename_of_dll(void)
 {
-    const char *p = FLE_VIRTUAL_DLL_PATH, *s = strrchr(p, '\\');
+    const char *p = SS_VIRTUAL_DLL_PATH, *s = strrchr(p, '\\');
     return s ? s + 1 : p;
 }
 
 static void ac_guest_path(const char *file, char *out, size_t cap)
 {
-    const char *p = FLE_VIRTUAL_DLL_PATH, *s = strrchr(p, '\\');
+    const char *p = SS_VIRTUAL_DLL_PATH, *s = strrchr(p, '\\');
     size_t dir = s ? (size_t)(s - p) + 1 : 0;
     snprintf(out, cap, "%.*s%s", (int)dir, p, file);
 }
@@ -230,7 +230,7 @@ static int ac_file_sha(const char *path, char hex[65])
     return 0;
 }
 
-static int ac_run(const char *list, const char *fle_path)
+static int ac_run(const char *list, const char *ss_path)
 {
     char *text = NULL, *p, *eol;
     size_t len, nrows = 0, i;
@@ -277,15 +277,15 @@ static int ac_run(const char *list, const char *fle_path)
     if (nrows == 0) return ac_fail(list, 0, "the claims file holds no row");
     for (i = 0; i < nrows; i++) {
         if (!ac_ieq(rows[i].file, ac_basename_of_dll())) continue;
-        if (ac_file_sha(fle_path, hex) != 0) return ac_fail(list, rows[i].line, "cannot read the DLL the harness loads (%s) to attest the row '%s'", fle_path, rows[i].file);
+        if (ac_file_sha(ss_path, hex) != 0) return ac_fail(list, rows[i].line, "cannot read the DLL the harness loads (%s) to attest the row '%s'", ss_path, rows[i].file);
         if (strcmp(hex, rows[i].sha) != 0)
             return ac_fail(list, rows[i].line, "the row '%s' was made from a file with SHA-256 %s, but the DLL the harness loads (%s) has %s; nothing was registered", rows[i].file,
-                           rows[i].sha, fle_path, hex);
+                           rows[i].sha, ss_path, hex);
         attested[i] = 1;
     }
     printf("authenticode claims: list %s, %zu row(s)\n", list, nrows);
     for (i = 0; i < nrows; i++) {
-        fle_trust_claim c;
+        ss_trust_claim c;
         ac_guest_path(rows[i].file, gp, sizeof gp);
         memset(&c, 0, sizeof c);
         c.guest_path = gp;
@@ -297,21 +297,21 @@ static int ac_run(const char *list, const char *fle_path)
         c.issuer_len = rows[i].issuer_len;
         c.serial_be = rows[i].serial;
         c.serial_len = rows[i].serial_len;
-        if (fle_trust_claim_add(&c) != 0) return ac_fail(list, rows[i].line, "the runtime refused the claim for %s", gp);
+        if (ss_trust_claim_add(&c) != 0) return ac_fail(list, rows[i].line, "the runtime refused the claim for %s", gp);
         printf("authenticode claims: %s <- row '%s' established=%s%s%s signer CN '%s' issuer CN '%s' valid %s .. %s timestamp %s file sha256 %s digest %s; %s\n", gp, rows[i].file,
                rows[i].established ? "yes" : "NO", rows[i].established ? "" : " (", rows[i].established ? "" : rows[i].why, rows[i].cn, rows[i].icn, rows[i].when[0], rows[i].when[1],
                rows[i].tstamp, rows[i].sha, rows[i].digest,
                attested[i] ? "attested: the SHA-256 equals that of the DLL the harness loaded" : "NOT attested: the harness holds no copy of this file");
     }
-    printf("authenticode claims: not verified (by the tool or here): %s. done, %zu claim(s) registered\n", AC_UNVERIFIED, fle_trust_claim_count());
+    printf("authenticode claims: not verified (by the tool or here): %s. done, %zu claim(s) registered\n", AC_UNVERIFIED, ss_trust_claim_count());
     return 0;
 }
 
-static int auth_claims_from_env(const char *fle_path)
+static int auth_claims_from_env(const char *ss_path)
 {
     const char *env = getenv(AUTH_CLAIMS_ENV);
     if (!env || !env[0]) return 0;
-    return ac_run(env, fle_path);
+    return ac_run(env, ss_path);
 }
 
-#endif /* FLE_HARNESS_AUTH_CLAIMS_H */
+#endif /* SS_HARNESS_AUTH_CLAIMS_H */

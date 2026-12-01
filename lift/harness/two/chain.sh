@@ -6,7 +6,7 @@
 # env:   OUT=lift/out-stage2   TAG=tbl2 (the gen_two.sh TAG whose native binary is run)   CHAIN_MAX (patch stages 1..n active, default 0)
 #        CHAIN_ABSENT=avrt.dll,...  (names that the stage-6 patch answers NULL for)   GDBI_GPA=1 (log GetProcAddress results)
 #        GDBI_SCRIPT=<gdb helper, default gdb_imports.py>
-# Outputs: $OUT/run/NAME-imports.txt (every fle_imp_* call after DllMain entry), NAME-gdb.out (the program's own stop report: a4 lines etc.),
+# Outputs: $OUT/run/NAME-imports.txt (every ss_imp_* call after DllMain entry), NAME-gdb.out (the program's own stop report: a4 lines etc.),
 #          NAME-gdb.err (the "fle: ..." line), NAME-gdb.log (gdb's own output, including the patch notes "(stage N)").
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)

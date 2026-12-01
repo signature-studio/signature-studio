@@ -500,7 +500,7 @@ describe('what the page keeps for diagnosis is bounded (the audio output is on i
       engineLateWriteLost: null,
     });
   });
-  it("decision 0241: the late writes of the guest (the engine's counters fle_audio_rewrite_stat, in the report) are in the detail: events, frames handed over again in time, frames too near to the output to be changed", () => {
+  it("decision 0241: the late writes of the guest (the engine's counters ss_audio_rewrite_stat, in the report) are in the detail: events, frames handed over again in time, frames too near to the output to be changed", () => {
     const { a, send } = watched();
     send({
       type: 'aud2-worker',

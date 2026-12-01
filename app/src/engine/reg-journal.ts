@@ -1,4 +1,4 @@
-// Issue #1383: the records of the virtual registry's HKCU tree (the format is at reg_journal in lift/runtime/fle_reg.c) and the state they make. The saved log keeps the last record
+// Issue #1383: the records of the virtual registry's HKCU tree (the format is at reg_journal in lift/runtime/ss_reg.c) and the state they make. The saved log keeps the last record
 // of each key and each value (names compare without regard to ASCII case, as the registry does). A deletion stays as a record: a seed value that the deletion removed must stay
 // removed at the next start, and the seed is applied again at every start. Pure: the file is in regstore.ts.
 // Issue #1385: the same log keeps the user's files (under the user's profile, C:\Users\user): a file's content (filePut), a directory (dirMake) and a deletion of a file or a

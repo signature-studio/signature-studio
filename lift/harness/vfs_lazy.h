@@ -3,19 +3,19 @@
  * A row of the seed list whose host field is "@lazy:<host index file>" (the guest field is the mount directory with a trailing backslash, the SHA-256 field is that of the index file) makes the harness read the
  * index (format FLVFSIX1 v1: docs/decisions/0314-lazy-install-tree.md, the section 'Format') and put EVERY file and directory of it on the volume as a lazy file: name, size, attributes and times now, the bytes
  * only when the guest reads them. The bytes live in the streams the index names; a stream is the host file "<directory of the index file>/<stream name>" (the page serves it from the chunks), and the one read
- * function the runtime is given (fle_vfs_lazy_read_fn) is open + pread on it. The index is read after the eager rows of the list were put, so a file that has bytes in the list wins (fle_vfs_put_lazy_file answers 7
+ * function the runtime is given (ss_vfs_lazy_read_fn) is open + pread on it. The index is read after the eager rows of the list were put, so a file that has bytes in the list wins (ss_vfs_put_lazy_file answers 7
  * for a path that exists, and the file is counted as skipped).
  *
  * Nothing here is reached by the guest. A malformed index (a bound is checked at every read) or a limit stops the harness by name before the guest runs. The limits: 16 streams, 65,536 entries, a chunk of 1..8 MiB,
  * a path of 259 UTF-16 units. The chunk hashes in the index are not read here (the page checks them when it fetches a chunk). */
-#ifndef FLE_HARNESS_VFS_LAZY_H
-#define FLE_HARNESS_VFS_LAZY_H
+#ifndef SS_HARNESS_VFS_LAZY_H
+#define SS_HARNESS_VFS_LAZY_H
 
 #include <fcntl.h>
 #include <unistd.h>
 
 #define VL_MAX_STREAMS 16u   /* streams one index may have */
-#define VL_REG_MAX 1024u     /* streams the volume holds (fle_vfs.c LAZY_MAX_STREAMS): the index streams and one per file row of the seed list (#1345; 472 rows before the 109 of Sytrus's Data, #1414) */
+#define VL_REG_MAX 1024u     /* streams the volume holds (ss_vfs.c LAZY_MAX_STREAMS): the index streams and one per file row of the seed list (#1345; 472 rows before the 109 of Sytrus's Data, #1414) */
 #define VL_MAX_ENTRIES 65536u
 #define VL_MAX_CHUNK (UINT64_C(8) << 20)
 #define VL_MAX_INDEX_BYTES (UINT64_C(16) << 20)
@@ -229,19 +229,19 @@ static int vl_parse(int dry, const char *list, unsigned line, const char *index_
             vs->fd = -1;
             vs->sha[0] = 0;
             vs->checked = 0;
-            id = fle_vfs_lazy_add_stream(logical[s]);
+            id = ss_vfs_lazy_add_stream(logical[s]);
             if (id != (int)(base + s)) return vs_fail(list, line, "the volume cannot take stream %u of the lazy index (%d)", s, id);
             vl_n_streams++;
         }
         cursor[s] = 0;
     }
-    if (!dry) fle_vfs_lazy_set_reader(vl_read, NULL);
+    if (!dry) ss_vfs_lazy_set_reader(vl_read, NULL);
 
     {
         uint16_t mw[VS_GUEST_MAX + 1];
         int rc;
         vs_wide(mw, mount, mnt_len);
-        rc = dry ? 0 : fle_vfs_put_dir(mw, 0, base_ft);
+        rc = dry ? 0 : ss_vfs_put_dir(mw, 0, base_ft);
         if (rc != 0) return vs_fail(list, line, "the mount directory %s cannot be made on the volume (code %d)", mount, rc);
     }
 
@@ -290,7 +290,7 @@ static int vl_parse(int dry, const char *list, unsigned line, const char *index_
         if (delta > INT64_C(1) << 40 || delta < -(INT64_C(1) << 40)) return vs_fail(list, line, "entry %llu of the lazy index %s has a time %lld s from the base", (unsigned long long)e, index_host, (long long)delta);
         ft = base_ft + (uint64_t)(delta * INT64_C(10000000));
         if (kind == 1) {
-            rc = dry ? 0 : fle_vfs_put_dir(w, attrs & (VL_ATTR_READONLY | VL_ATTR_HIDDEN | VL_ATTR_SYSTEM | VL_ATTR_ARCHIVE), ft);
+            rc = dry ? 0 : ss_vfs_put_dir(w, attrs & (VL_ATTR_READONLY | VL_ATTR_HIDDEN | VL_ATTR_SYSTEM | VL_ATTR_ARCHIVE), ft);
             if (rc != 0) return vs_fail(list, line, "lazy directory %s: the volume answered %d", full, rc);
             (*ndirs)++;
             seen_d++;
@@ -301,7 +301,7 @@ static int vl_parse(int dry, const char *list, unsigned line, const char *index_
         off = cursor[stream];
         if (size > logical[stream] - off) return vs_fail(list, line, "file %s of the lazy index %s runs past the end of its stream %u", full, index_host, stream);
         cursor[stream] = off + size;
-        rc = dry ? 0 : fle_vfs_put_lazy_file(w, base + stream, off, size, attrs, ft);
+        rc = dry ? 0 : ss_vfs_put_lazy_file(w, base + stream, off, size, attrs, ft);
         if (rc == 7) { (*nskipped)++; continue; }
         if (rc != 0) return vs_fail(list, line, "lazy file %s: the volume answered %d", full, rc);
         (*nfiles)++;
@@ -322,4 +322,4 @@ static int vl_load(const char *list, unsigned line, const char *index_host, cons
     return vl_parse(0, list, line, index_host, mount, ix, n, nfiles, ndirs, nskipped, nbytes);
 }
 
-#endif /* FLE_HARNESS_VFS_LAZY_H */
+#endif /* SS_HARNESS_VFS_LAZY_H */

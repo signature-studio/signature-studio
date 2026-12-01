@@ -1,11 +1,11 @@
-// Decision 0272: the page's end of the engine's taskbar entry (lift/runtime/fle_input.h fle_win_taskbar_buttons / fle_input_host_syscommand, decision 0267). On Windows a minimized window is brought back
+// Decision 0272: the page's end of the engine's taskbar entry (lift/runtime/ss_input.h ss_win_taskbar_buttons / ss_input_host_syscommand, decision 0267). On Windows a minimized window is brought back
 // by its button on the taskbar, which sends the window WM_SYSCOMMAND(SC_RESTORE). The virtual machine has no taskbar, so the page shows ONE button while the engine says that a window is minimized and has a
-// taskbar button (the Worker reads fle_g3_taskbar_iconic and posts the window's number when it changes; a build without the export posts nothing, and then no button is ever shown). A press gives the engine a
-// `syscmd` raw event, which travels the road every input travels (the ring, the IdleDriver, fle_g3_taskbar_syscommand at the engine's idle). The page names no window: the number is the engine's own.
+// taskbar button (the Worker reads ss_g3_taskbar_iconic and posts the window's number when it changes; a build without the export posts nothing, and then no button is ever shown). A press gives the engine a
+// `syscmd` raw event, which travels the road every input travels (the ring, the IdleDriver, ss_g3_taskbar_syscommand at the engine's idle). The page names no window: the number is the engine's own.
 import { IN, SC, type RawInput } from '../input/events.ts';
 
 /** the part of a <button> this class uses (a test gives an object of its own) */
-/** what the engine says when no window is minimized (fle_g3_taskbar_iconic returns 0) */
+/** what the engine says when no window is minimized (ss_g3_taskbar_iconic returns 0) */
 export const NO_WINDOW = 0;
 
 export interface RestoreButton {

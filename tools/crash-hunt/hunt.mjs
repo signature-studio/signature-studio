@@ -707,7 +707,7 @@ function markdown(sum, date) {
   const remainingNotes = sum.remaining.filter((r) => r.startsWith('(')).map((r) => `- ${r}`).join('\n');
   return `# crash-hunt ${date} (Issue #1405, #1417)
 
-実エンジン: \`tools/crash-hunt/run.sh\` で、fe-build の bundle(raw/ss-Oz)の engine を、headless Chrome で起動し、FL の画面の操作(メニュー・キー・右クリック・上部バー・Settings・Browser・Mixer のインサート)を 1 件ずつ踏んだ。runner の値。この機械とは別枠。
+実エンジン: \`tools/crash-hunt/run.sh\` で、ss-build の bundle(raw/ss-Oz)の engine を、headless Chrome で起動し、FL の画面の操作(メニュー・キー・右クリック・上部バー・Settings・Browser・Mixer のインサート)を 1 件ずつ踏んだ。runner の値。この機械とは別枠。
 
 ## 概要
 

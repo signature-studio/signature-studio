@@ -24,12 +24,12 @@ P="$OUT/a4/$TS"
 
 [ -r "$DLL" ] || { echo "a4-survey: DLL not found: $DLL" >&2; exit 2; }
 [ -x "$NATIVE_BIN" ] || { echo "a4-survey: native harness not built: $NATIVE_BIN" >&2; echo "  build: OUT=$OUT bash $HERE/wasm/build_native.sh (needs $OUT/out/wasm-pdata-part-*.c from build.sh gen split)" >&2; exit 2; }
-FEPE=${FEPE:-$OUT/target/release/fe-pe}
+FEPE=${FEPE:-$OUT/target/release/ss-pe}
 if [ ! -x "$FEPE" ]; then
-    (cd "$LIFT" && CARGO_TARGET_DIR="$OUT/target" cargo build --release --offline -p fe-pe >/dev/null 2>&1) || { echo "a4-survey: cargo build of fe-pe failed" >&2; exit 2; }
+    (cd "$LIFT" && CARGO_TARGET_DIR="$OUT/target" cargo build --release --offline -p ss-pe >/dev/null 2>&1) || { echo "a4-survey: cargo build of ss-pe failed" >&2; exit 2; }
 fi
 
-ST=$("$FEPE" pe-init-table "$DLL" "$P-units.tsv") || { echo "a4-survey: fe-pe pe-init-table failed" >&2; exit 2; }
+ST=$("$FEPE" pe-init-table "$DLL" "$P-units.tsv") || { echo "a4-survey: ss-pe pe-init-table failed" >&2; exit 2; }
 sv() { echo "$ST" | awk -v k="$1" '$1 == k { print $2 }'; }
 
 "$NATIVE_BIN" "$DLL" > "$P-native.txt" 2> "$P-native.err"
@@ -57,11 +57,11 @@ echo "funcs  : executed (distinct)=${fns:-?}  entries=${ent:-?}"
 
 EXIT=0
 if [ "$WASM" = 1 ]; then
-    WDIR=${FLE_WASM_DIR:-$OUT/bin-base}
+    WDIR=${SS_WASM_DIR:-$OUT/bin-base}
     if [ ! -e "$WDIR/flengine.js" ] || ! command -v node >/dev/null; then
         echo "wasm   : not run (no $WDIR/flengine.js or no node)"; EXIT=2
     else
-        FLE_WASM_DIR="$WDIR" node "$HERE/wasm/run_node.cjs" "$DLL" > "$P-node.txt" 2> "$P-node.err"
+        SS_WASM_DIR="$WDIR" node "$HERE/wasm/run_node.cjs" "$DLL" > "$P-node.txt" 2> "$P-node.err"
         WRC=$?
         if [ "$(a4lines "$P-native.txt")" = "$(a4lines "$P-node.txt")" ] && [ -n "$(a4lines "$P-node.txt")" ]; then
             echo "wasm   : same a4 lines as native (exit $WRC)"

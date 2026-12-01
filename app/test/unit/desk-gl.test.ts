@@ -1,4 +1,4 @@
-// Decision 0240 (gpu1): the WebGL2 presenter (src/engine/desk-gl.ts). The layout it reads is pinned to lift/runtime/fle_desk.h; the presenter is run against a RECORDING fake of WebGL2 and a fake engine memory, so that what it
+// Decision 0240 (gpu1): the WebGL2 presenter (src/engine/desk-gl.ts). The layout it reads is pinned to lift/runtime/ss_desk.h; the presenter is run against a RECORDING fake of WebGL2 and a fake engine memory, so that what it
 // asks of GL is checked: where each pixel comes from (the engine's memory, with the surface's stride), which texture, which window is drawn in which order with which state, and what it does when nothing changed.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,32 +29,32 @@ import {
 } from '../../src/engine/desk-gl.ts';
 
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
-const h = fs.readFileSync(path.join(REPO, 'lift/runtime/fle_desk.h'), 'utf8');
+const h = fs.readFileSync(path.join(REPO, 'lift/runtime/ss_desk.h'), 'utf8');
 const def = (n: string): number => Number(new RegExp(`#define ${n}\\s+(0x[0-9a-fA-F]+|\\d+)u?`).exec(h)?.[1]);
 
-describe('the layout is the one of lift/runtime/fle_desk.h (read from the file)', () => {
+describe('the layout is the one of lift/runtime/ss_desk.h (read from the file)', () => {
   it('magic, version, flags and the layered words', () => {
-    expect(def('FLE_SCENE_MAGIC')).toBe(SCENE_MAGIC);
-    expect(def('FLE_SCENE_VERSION')).toBe(SCENE_VERSION);
-    expect(def('FLE_SCENE_FLAG_WHOLE')).toBe(SCENE_FLAG_WHOLE);
-    expect(def('FLE_SCENE_FLAG_CHANGED')).toBe(SCENE_FLAG_CHANGED);
-    expect(def('FLE_SCENE_LAYERED')).toBe(SCENE_LAYERED);
-    expect(def('FLE_SCENE_KEY')).toBe(SCENE_KEY);
-    expect(def('FLE_SCENE_PREMUL')).toBe(SCENE_PREMUL);
-    expect(def('FLE_SCENE_GLASS')).toBe(SCENE_GLASS);
+    expect(def('SS_SCENE_MAGIC')).toBe(SCENE_MAGIC);
+    expect(def('SS_SCENE_VERSION')).toBe(SCENE_VERSION);
+    expect(def('SS_SCENE_FLAG_WHOLE')).toBe(SCENE_FLAG_WHOLE);
+    expect(def('SS_SCENE_FLAG_CHANGED')).toBe(SCENE_FLAG_CHANGED);
+    expect(def('SS_SCENE_LAYERED')).toBe(SCENE_LAYERED);
+    expect(def('SS_SCENE_KEY')).toBe(SCENE_KEY);
+    expect(def('SS_SCENE_PREMUL')).toBe(SCENE_PREMUL);
+    expect(def('SS_SCENE_GLASS')).toBe(SCENE_GLASS);
   });
   it('the structs declare the fields in the order the reader assumes', () => {
     const flat = (name: string): string =>
       (new RegExp(`typedef struct \\{([^}]*)\\} ${name};`).exec(h)?.[1] ?? '')
         .replace(/\/\*.*?\*\//g, '')
         .replace(/\s+/g, ' ');
-    expect(flat('fle_scene_win')).toContain(
+    expect(flat('ss_scene_win')).toContain(
       'uint32_t lid, x, y, w, h; uint32_t bits, stride; uint32_t layer, alpha, key; uint32_t fresh; uint32_t reserved; int32_t gx0, gy0, gx1, gy1; int32_t cl, ct, cr, cb;',
     );
-    expect(flat('fle_scene_upd')).toContain('uint32_t lid; int32_t x0, y0, x1, y1;');
-    expect(flat('fle_scene_scroll')).toContain('uint32_t lid; int32_t x0, y0, x1, y1, dx, dy;');
-    expect(flat('fle_scene')).toContain(
-      'uint32_t magic, version, width, height, gen, n_windows, n_updates, flags, background; uint32_t n_scrolls; uint32_t reserved[6]; fle_scene_win win[FLE_SCENE_MAX_WINDOWS]; fle_scene_upd upd[FLE_SCENE_MAX_UPDATES]; fle_scene_scroll scrolls[FLE_SCENE_MAX_SCROLLS];',
+    expect(flat('ss_scene_upd')).toContain('uint32_t lid; int32_t x0, y0, x1, y1;');
+    expect(flat('ss_scene_scroll')).toContain('uint32_t lid; int32_t x0, y0, x1, y1, dx, dy;');
+    expect(flat('ss_scene')).toContain(
+      'uint32_t magic, version, width, height, gen, n_windows, n_updates, flags, background; uint32_t n_scrolls; uint32_t reserved[6]; ss_scene_win win[SS_SCENE_MAX_WINDOWS]; ss_scene_upd upd[SS_SCENE_MAX_UPDATES]; ss_scene_scroll scrolls[SS_SCENE_MAX_SCROLLS];',
     );
     expect(SCENE_HEADER_BYTES).toBe(16 * 4);
     expect(SCENE_WIN_BYTES).toBe(20 * 4);
@@ -62,7 +62,7 @@ describe('the layout is the one of lift/runtime/fle_desk.h (read from the file)'
     expect(SCENE_SCROLL_BYTES).toBe(7 * 4);
     expect(SCENE_MAX_WINDOWS).toBe(64);
     expect(SCENE_MAX_UPDATES).toBe(64);
-    expect(def('FLE_SCENE_MAX_SCROLLS')).toBe(SCENE_MAX_SCROLLS);
+    expect(def('SS_SCENE_MAX_SCROLLS')).toBe(SCENE_MAX_SCROLLS);
     expect(SCENE_MAX_SCROLLS).toBe(16);
   });
   it('the runtime says: no pixel is converted, the surface is B, G, R, X', () => {

@@ -7,7 +7,7 @@
 # 3) Blocks adding expectFail/expectStop suppressions inside gating smoke/regression suites.
 # 4) Runs TASKFILE accept command UNLESS JUDGE_SKIP_REBUILD=1 (eliminates V1's duplicate 60-80m full WASM rebuild
 #    because PR CI app-ci.yml / engine-build.yml is the single authoritative build + E2E gate).
-# 5) Runs scan.sh + flags.sh on changed/deleted files, plus baseline app/fe-build unit tests when relevant.
+# 5) Runs scan.sh + flags.sh on changed/deleted files, plus baseline app/ss-build unit tests when relevant.
 # 6) Runs BASE's spec/guard.test.sh and spec/workflow.test.sh whenever harness files change (no recursion).
 base=${1:?usage: guard/judge.sh BASE TASKFILE}; task=${2:?usage: guard/judge.sh BASE TASKFILE}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -51,8 +51,8 @@ if [ -z "${JUDGE_IN_SPEC:-}" ]; then
   if printf '%s\n' "$changed_amd" | grep -qE '^app/' && [ -d app/node_modules ]; then
     npm test --prefix app || { echo "judge: app の単体テストが失敗した"; exit 1; }
   fi
-  if printf '%s\n' "$changed_amd" | grep -qE '^lift/crates/fe-build/' && [ -f lift/Cargo.toml ]; then
-    cargo test --locked --manifest-path lift/Cargo.toml -p fe-build || { echo "judge: fe-build の単体テストが失敗した"; exit 1; }
+  if printf '%s\n' "$changed_amd" | grep -qE '^lift/crates/ss-build/' && [ -f lift/Cargo.toml ]; then
+    cargo test --locked --manifest-path lift/Cargo.toml -p ss-build || { echo "judge: ss-build の単体テストが失敗した"; exit 1; }
   fi
 fi
 

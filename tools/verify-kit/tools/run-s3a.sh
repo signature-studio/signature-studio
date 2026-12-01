@@ -2,7 +2,7 @@
 # run-s3a.sh MODE ...   (S3a sweep, 0312c 5c; ci1 0326). Chrome runs start ONLY on the PM's signal; this script never starts anything by itself: it is called by hand, one slot at a time.
 #   plan [ROUNDS]       out/s3a-plan.tsv (tools/s3a-plan.py): 5 conditions x 2 scenarios a round
 #   servers             prints the 4 commands that start the servers of the B2 conditions (run each with exec in the background); the control e13 is the production server on 5053
-#   check               files and servers only (no Chrome): the assets dirs, FLE_WORKERS in every manifest, the projects, the page, the servers answer, the solo project exists
+#   check               files and servers only (no Chrome): the assets dirs, SS_WORKERS in every manifest, the projects, the page, the servers answer, the solo project exists
 #   next [N]            the next N todo runs of the plan (default 1; a run is about 7 minutes: 2 runs fit a 15 minute slot). Each run: the gate, then tools/sdriveg2-lat.mjs with scn-s3a-<scenario>.json against the condition's server
 #   summary             tools/s3a-summary.py (the table of every out/s3a-r*/)
 #   export COND         the Export of the reference project (Chrome, about 20 minutes) against the condition's server: the sha256 of the WAV (expected 381cdb5a...f979)
@@ -33,7 +33,7 @@ servers)
   for c in w2:b2w2 w4:b2w4 w8:b2w8 w16:b2w16; do n=${c%%:*}; echo "cd $K && exec ./serve.sh $(port_of $n) ${c##*:} $REF      # condition $n"; done ;;
 check)
   ok=1
-  for n in 2 4 8 16; do a=$K/assets-b2w$n; v=$(python3 -c "import json;print(json.load(open('$a/manifest.json'))['engine']['env'].get('FLE_WORKERS'))" 2>/dev/null); echo "assets-b2w$n: FLE_WORKERS=$v $( [ "$v" = "$n" ] || { echo MISMATCH; ok=0; } )"; [ -e $a/ss-engine-ci-8b2eb5d7/engine.e1e2bf8a072d.wasm ] || { echo "  the B2 wasm is missing under $a"; ok=0; }; done
+  for n in 2 4 8 16; do a=$K/assets-b2w$n; v=$(python3 -c "import json;print(json.load(open('$a/manifest.json'))['engine']['env'].get('SS_WORKERS'))" 2>/dev/null); echo "assets-b2w$n: SS_WORKERS=$v $( [ "$v" = "$n" ] || { echo MISMATCH; ok=0; } )"; [ -e $a/ss-engine-ci-8b2eb5d7/engine.e1e2bf8a072d.wasm ] || { echo "  the B2 wasm is missing under $a"; ok=0; }; done
   [ -d $K/page-$REF/app/dist ] || { echo "page-$REF has no dist"; ok=0; }
   [ -f $K/proj/serina1-serum2.zip ] || { echo "the reference zip is missing"; ok=0; }
   [ -f $K/proj-solo12/serina1-serum2.zip ] && echo "proj-solo12: $(ls -la $K/proj-solo12/serina1-serum2.zip | awk '{print $5}') bytes" || { echo "proj-solo12/serina1-serum2.zip is missing: the solo12 runs cannot start (tools/mk-solo-zip.py ORIG.zip solo12.flp OUT.zip)"; ok=0; }

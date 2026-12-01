@@ -163,7 +163,7 @@ export const utf8Length = (s: string): number => new TextEncoder().encode(s).len
 export const PERF_UI_WINDOWS_MAX = 8;
 export const PERF_UI_CLASS_MAX = 60;
 const HZ_FITS = ['match', 'engine-slower', 'display-slower', 'page-behind', 'unknown'];
-/** Issue #1418: the optional `warns` block: the APIs the engine answered without a model (lift/runtime/fle_env.c fle_warn), each with its number of calls; at most this many names */
+/** Issue #1418: the optional `warns` block: the APIs the engine answered without a model (lift/runtime/ss_env.c ss_warn), each with its number of calls; at most this many names */
 export const PERF_WARNS_TOP = 20;
 const PERF_WARN_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 /** the `warns` block has the shape the page sends: at most PERF_WARNS_TOP names, each a plain API name with a whole, non-negative count */

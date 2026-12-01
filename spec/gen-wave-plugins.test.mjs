@@ -45,11 +45,11 @@ try {
   ok('実物の --dry-run: DLL と フォルダの数(Effects 112・Generators 70。フォルダ 90・51)', [/DLL: Effects 112 件、Generators 70 件\(計 182 件\)/.test(rd), /フォルダ: Effects 90、Generators 51\(計 141\)/.test(rd)], [true, true]);
   ok('実物の --dry-run: 除く(VFX 系 7 フォルダ・DLL 19 件。lift/plugins/ に在る 4 フォルダ・DLL 4 件)', [/除く: VFX 系 7 フォルダ\(DLL 19 件\)、lift\/plugins\/ に在る 4 フォルダ\(DLL 4 件\)/.test(rd)], [true]);
   ok('実物の --dry-run: 残りと束(Effects 85 フォルダ・Generators 45 フォルダ。29 束・15 束。041〜084)', [/残り: Effects 85 フォルダ\(本体 86 件\)、Generators 45 フォルダ\(本体 45 件\)/.test(rd), /束\(3 フォルダずつ\): Effects 29 束、Generators 15 束。計 44 束。下書き番号 041〜084/.test(rd)], [true, true]);
-  // 作業ツリーに無いバッチの DLL は、受け入れの前に置く(tools/place-plugin-dlls.mjs)。accept では fe-build engine の直前に 1 回在り、本文の「1 プラグインの入れ方」に、その手順の 1 行が在る
-  const PLACE = 'node tools/place-plugin-dlls.mjs && lift/target/release/fe-build engine';
+  // 作業ツリーに無いバッチの DLL は、受け入れの前に置く(tools/place-plugin-dlls.mjs)。accept では ss-build engine の直前に 1 回在り、本文の「1 プラグインの入れ方」に、その手順の 1 行が在る
+  const PLACE = 'node tools/place-plugin-dlls.mjs && lift/target/release/ss-build engine';
   const PLACE_NOTE = '- 受け入れの前に `node tools/place-plugin-dlls.mjs` が、この束の DLL(と Data)を、';
   const realBodies = fs.readdirSync(outReal).filter((f) => f.endsWith('.md')).map((f) => fs.readFileSync(path.join(outReal, f), 'utf8'));
-  ok('実物の 44 束の accept: node tools/place-plugin-dlls.mjs が fe-build engine の直前に 1 回在り、fe-build engine は 1 回だけ', realBodies.map((b) => spawnSync(process.execPath, [TASK_ACCEPT], { input: b, encoding: 'utf8' }).stdout).filter((a) => a.split(PLACE).length === 2 && a.split('fe-build engine').length === 2).length, 44);
+  ok('実物の 44 束の accept: node tools/place-plugin-dlls.mjs が ss-build engine の直前に 1 回在り、ss-build engine は 1 回だけ', realBodies.map((b) => spawnSync(process.execPath, [TASK_ACCEPT], { input: b, encoding: 'utf8' }).stdout).filter((a) => a.split(PLACE).length === 2 && a.split('ss-build engine').length === 2).length, 44);
   ok('実物の 44 束の本文: 手順の 1 行が「1 プラグインの入れ方」の節に 1 つ在り、停止の型より前にある', realBodies.filter((b) => b.split(PLACE_NOTE).length === 2 && b.indexOf('## 1 プラグインの入れ方') < b.indexOf(PLACE_NOTE) && b.indexOf(PLACE_NOTE) < b.indexOf('## 停止が出たときの型')).length, 44);
 
   // ダミーの分類の表: フォルダ単位。Effects は 9 フォルダ(lift/plugins/ に在る 3・VFX 1 を除き 5)、Generators は 4 フォルダ(lift/plugins/ に在る Sytrus 1・VFX 1 を除き 2)

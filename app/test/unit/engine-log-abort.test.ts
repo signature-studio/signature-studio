@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { matchStopNotes, summarizeEngineLog } from '../../src/engine/engine-log.ts';
 
-// decision 0197: the wasm harness' abort path (fle_pruned() and every other abort()) writes the stop lines WITHOUT the "sigengine: " prefix; this is the log of a real Chrome run of a bundle whose prune list
+// decision 0197: the wasm harness' abort path (ss_pruned() and every other abort()) writes the stop lines WITHOUT the "sigengine: " prefix; this is the log of a real Chrome run of a bundle whose prune list
 // contained an executed function (lift/out-size2, 2026-11-04), shortened. The stop note of the manifest must still be found.
 const ABORT = [
   'a4: entry_check started_but_not_entered=132 runnable_entered_beyond_init_count=0',
   '== stop: SIGABRT (runtime abort, see runtime message)',
-  'runtime message: fle: pruned function 0x2001040 was executed (prune list, decision 0168; check the CPUID answer of fle_cpuid.c and calls of ippSetCpuFeatures)',
+  'runtime message: fle: pruned function 0x2001040 was executed (prune list, decision 0168; check the CPUID answer of ss_cpuid.c and calls of ippSetCpuFeatures)',
   'abort kind: (not a runtime message)',
-  '[err] fle: pruned function 0x2001040 was executed (prune list, decision 0168; check the CPUID answer of fle_cpuid.c and calls of ippSetCpuFeatures)',
+  '[err] fle: pruned function 0x2001040 was executed (prune list, decision 0168; check the CPUID answer of ss_cpuid.c and calls of ippSetCpuFeatures)',
 ];
 
 describe('summarizeEngineLog: the abort path without the "sigengine: " prefix', () => {

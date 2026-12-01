@@ -1,9 +1,9 @@
-// KeyboardEvent.code -> the virtual-key code, scan code and extended flag the engine's fle_g3_key(kind, vk, scan, extended) takes (lift/runtime/fle_input.h; decision 0141).
+// KeyboardEvent.code -> the virtual-key code, scan code and extended flag the engine's ss_g3_key(kind, vk, scan, extended) takes (lift/runtime/ss_input.h; decision 0141).
 // `code` is the PHYSICAL key (MDN KeyboardEvent.code: "isn't altered by keyboard layout or the state of the modifier keys"), so the table is the US layout of S-us-layout (decision 0136): the
 // engine's input locale is 0x0409 and its TranslateMessage makes WM_CHAR from the virtual key and the shift state itself - the page sends no character.
-// Scan codes are set 1 make codes (the same table as scan_of_vk in fle_input.c, which fills the scan in when the page sends 0). Extended keys (lParam bit 24) are those of Learn WM_KEYDOWN:
+// Scan codes are set 1 make codes (the same table as scan_of_vk in ss_input.c, which fills the scan in when the page sends 0). Extended keys (lParam bit 24) are those of Learn WM_KEYDOWN:
 // "the right-hand ALT and CTRL keys ...; the INS, DEL, HOME, END, PAGE UP, PAGE DOWN, and arrow keys in the clusters to the left of the numeric keypad; and the divide (/) and ENTER keys in the numeric keypad".
-// Left / right modifiers are sent as VK_LSHIFT ... VK_RMENU: the engine keeps GetKeyState of the generic code in step and puts the generic code in the message (fle_input.c translate_key).
+// Left / right modifiers are sent as VK_LSHIFT ... VK_RMENU: the engine keeps GetKeyState of the generic code in step and puts the generic code in the message (ss_input.c translate_key).
 
 export interface KeyInfo {
   vk: number;

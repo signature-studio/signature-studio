@@ -19,7 +19,7 @@ export const EDGE_CSS = { N: 'ns-resize', S: 'ns-resize', E: 'ew-resize', W: 'ew
 // the Piano roll's grid as fractions of its rectangle: where the pointer is put in turn (tools/cursor/measure.mjs PENCIL_POINTS)
 export const PENCIL_POINTS = [[0.5, 0.5], [0.3, 0.5], [0.7, 0.5], [0.5, 0.75], [0.3, 0.75], [0.7, 0.75], [0.5, 0.3], [0.8, 0.9]];
 const LETTERS = 'abcdefghijklmnopqrstuvwxyz';
-// the engine's button numbers (lift/runtime/fle_input.h: L 0, R 1, M 2) and the names of the events (CDP)
+// the engine's button numbers (lift/runtime/ss_input.h: L 0, R 1, M 2) and the names of the events (CDP)
 const BUTTONS = { left: { cdp: 'left', mask: 1, letter: 'L', engine: 0 }, middle: { cdp: 'middle', mask: 4, letter: 'M', engine: 2 }, right: { cdp: 'right', mask: 2, letter: 'R', engine: 1 } };
 const HIT = /hit: (move|down|up) btn=(-?\d+) first=(0x[0-9a-f]+|0) final=(0x[0-9a-f]+|0) ht=(-?\d+) captured=([01]) ptr=(-?\d+),(-?\d+)/;
 const ASK_AGAIN = /ask again/;

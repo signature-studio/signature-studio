@@ -1,7 +1,7 @@
 /* Harness-side tracing for the return-address probe. Same role as
  * lift/harness/trace.c, plus the guest return address at each lifted function
  * entry. A lifted call stores its guest return VA at R[4] before it enters the
- * callee, so the entry hook reads it with fle_ld(R[4], 8). Not part of the
+ * callee, so the entry hook reads it with ss_ld(R[4], 8). Not part of the
  * generated output.
  * This is the tracked copy of the native trace.c of the earlier native runs (lift/out-loc/trace.c = out-pdata/trace.c,
  * which are gitignored), plus the A4 survey hooks (a4.h; marked "A4" below). build_native.sh uses it by default. */
@@ -13,8 +13,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "fle_dispatch.h"
-#include "fle_runtime.h"
+#include "ss_dispatch.h"
+#include "ss_runtime.h"
 #include "a4.h"
 #include "boot.h"
 #include "census/census.h"
@@ -34,7 +34,7 @@ static uint64_t distinct;
 static uintptr_t seen[SEEN_SIZE];
 static uintptr_t lifted[SEEN_SIZE];
 static int lifted_ready;
-/* Decision 0168 (opt-in): FLE_COV_FILE=<path> writes, at exit and at every report, the entry count of every lifted function ("F va count") and of every
+/* Decision 0168 (opt-in): SS_COV_FILE=<path> writes, at exit and at every report, the entry count of every lifted function ("F va count") and of every
  * (caller, callee) pair seen on the shadow stack ("E caller_va callee_va count"; the first function is 0 when the stack is empty). Unset: nothing is recorded. */
 #define COV_PAIRS 262144
 static const char *cov_path;
@@ -102,8 +102,8 @@ static int hset_has(const uintptr_t *t, uintptr_t a) {
 __attribute__((no_instrument_function))
 static int is_lifted(void *fn) {
     if (!lifted_ready) {
-        for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-            hset_add(lifted, (uintptr_t)fle_dispatch_table[i].fn);
+        for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+            hset_add(lifted, (uintptr_t)ss_dispatch_table[i].fn);
         }
         lifted_ready = 1;
     }
@@ -127,7 +127,7 @@ static void cov_count(void *caller, void *fn) {
 
 __attribute__((no_instrument_function))
 static void cov_init(void) {
-    cov_path = getenv("FLE_COV_FILE");
+    cov_path = getenv("SS_COV_FILE");
     cov_state = (cov_path && cov_path[0]) ? 1 : 2;
     if (cov_state == 1) atexit(cov_dump);
 }
@@ -135,12 +135,12 @@ static void cov_init(void) {
 __attribute__((no_instrument_function))
 static uint64_t cov_va_of(uintptr_t f) {
     if (!cov_va_ready) {
-        for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-            uintptr_t g = (uintptr_t)fle_dispatch_table[i].fn;
+        for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+            uintptr_t g = (uintptr_t)ss_dispatch_table[i].fn;
             size_t h = (g >> 4) & (SEEN_SIZE - 1);
             while (cov_vk[h] && cov_vk[h] != g) h = (h + 1) & (SEEN_SIZE - 1);
             cov_vk[h] = g;
-            cov_vv[h] = fle_dispatch_table[i].va;
+            cov_vv[h] = ss_dispatch_table[i].va;
         }
         cov_va_ready = 1;
     }
@@ -166,13 +166,13 @@ static void cov_dump(void) {
         int n = snprintf(line, sizeof line, "E %llx %llx %llu\n", (unsigned long long)cov_va_of(cov_pc[k]), (unsigned long long)cov_va_of(cov_pe[k]), (unsigned long long)cov_pn[k]);
         fwrite(line, 1, (size_t)n, o);
     }
-    {   /* FLE_COV_PEEK=<hex address>[,<hex address>...]: the 32-bit guest values at those addresses ("V addr value"), e.g. the IPP CPU selector variables */
-        const char *pk = getenv("FLE_COV_PEEK");
+    {   /* SS_COV_PEEK=<hex address>[,<hex address>...]: the 32-bit guest values at those addresses ("V addr value"), e.g. the IPP CPU selector variables */
+        const char *pk = getenv("SS_COV_PEEK");
         while (pk && *pk) {
             char *end;
             unsigned long long ad = strtoull(pk, &end, 16);
             if (end == pk) break;
-            int n = snprintf(line, sizeof line, "V %llx %llx\n", ad, (unsigned long long)(uint32_t)fle_ld(ad, 4));
+            int n = snprintf(line, sizeof line, "V %llx %llx\n", ad, (unsigned long long)(uint32_t)ss_ld(ad, 4));
             fwrite(line, 1, (size_t)n, o);
             pk = (*end == ',') ? end + 1 : end;
         }
@@ -180,7 +180,7 @@ static void cov_dump(void) {
     fclose(o);
 }
 
-/* Decision 0184 (prune2, opt-in, used only by a fork-probe build): a probe's child writes its own coverage file "<FLE_COV_FILE>.<probe name>" (its counts include the parent's up to the fork) */
+/* Decision 0184 (prune2, opt-in, used only by a fork-probe build): a probe's child writes its own coverage file "<SS_COV_FILE>.<probe name>" (its counts include the parent's up to the fork) */
 __attribute__((no_instrument_function))
 void trace_cov_probe_begin(const char *name) {
     if (cov_state == 0) cov_init();
@@ -199,7 +199,7 @@ void __cyg_profile_func_enter(void *fn, void *call_site) {
     (void)call_site;
     if (!is_lifted(fn)) return;
     if (a4_sample) a4_sample();   /* decision 0113: InitContext is zeroed by the program's exit path; keep what it held (weak: not every link has a4.c) */
-    ret = fle_ld(R[4], 8);
+    ret = ss_ld(R[4], 8);
     calls++;
     if (cov_state == 0) cov_init();
     if (cov_state == 1) cov_count(depth && depth <= SHADOW_MAX ? shadow[depth - 1] : 0, fn);
@@ -214,9 +214,9 @@ void __cyg_profile_func_enter(void *fn, void *call_site) {
     if (log_n < LOG_MAX) {
         log_callee[log_n] = 0;
         log_ret[log_n] = ret;
-        for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-            if ((void *)fle_dispatch_table[i].fn == fn) {
-                log_callee[log_n] = fle_dispatch_table[i].va;
+        for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+            if ((void *)ss_dispatch_table[i].fn == fn) {
+                log_callee[log_n] = ss_dispatch_table[i].va;
                 break;
             }
         }
@@ -272,8 +272,8 @@ int trace_frame(size_t k, uint64_t *va, uint64_t *ret) {
 }
 
 static uint64_t fn_to_va(void *fn) {
-    for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-        if ((void *)fle_dispatch_table[i].fn == fn) return fle_dispatch_table[i].va;
+    for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+        if ((void *)ss_dispatch_table[i].fn == fn) return ss_dispatch_table[i].va;
     }
     return 0;
 }
@@ -286,10 +286,10 @@ static const char *fn_name(uint64_t va, char *buf, size_t n) {
 }
 
 static const char *abort_kind(void) {
-    if (strstr(last_msg, "not a known function entry")) return "fle_dispatch_miss";
-    if (strstr(last_msg, "unsupported instruction")) return "fle_unsupported";
-    if (strstr(last_msg, "undefined flag")) return "fle_rd (undefined flag read)";
-    if (strstr(last_msg, "shift count")) return "fle_bad_count";
+    if (strstr(last_msg, "not a known function entry")) return "ss_dispatch_miss";
+    if (strstr(last_msg, "unsupported instruction")) return "ss_unsupported";
+    if (strstr(last_msg, "undefined flag")) return "ss_rd (undefined flag read)";
+    if (strstr(last_msg, "shift count")) return "ss_bad_count";
     return "(not a runtime message)";
 }
 

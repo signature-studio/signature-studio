@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/harness-v2/read-endpoint.mjs [--wrangler PATH] [--json] [--export]
 // Reads Cloudflare account_id from app/wrangler.jsonc in <20ms (eliminating full `cargo build --release`
-// just to run `fe-build endpoint` in app-ci, e2e shards, deploy, and quarantine workflows).
+// just to run `ss-build endpoint` in app-ci, e2e shards, deploy, and quarantine workflows).
 // Writes AWS_ENDPOINT_URL and RUNS_ON_S3_BUCKET_ENDPOINT to $GITHUB_ENV when set (unless --json/--export).
 import { appendFileSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

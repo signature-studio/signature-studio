@@ -334,7 +334,7 @@ const newFormat = (): Manifest => ({
     kind: 'signature-studio-v1',
     wasm: { url: '/e.wasm', size: 1, sha256: sha, compression: 'identity' },
     args: ['/data/FLEngine_x64.dll'],
-    env: { FLE_VFS_SEED_ROOT: '/data/seed' },
+    env: { SS_VFS_SEED_ROOT: '/data/seed' },
     options: {
       root: '/data',
       hostFilesAbi: 'crucible-wasm-v1',

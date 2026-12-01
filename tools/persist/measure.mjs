@@ -34,7 +34,7 @@
 // recentOps: also saveAs (Ctrl+Alt+S, its binding in FL not checked), settingsWrites (writes under Settings\) and settingsWhere. A vfs-open that asks for write access counts as a write.
 // browserWindows: the Browser's windows of the window table (class Browser, Tree, Tab or Explorer) before the open. recentKept: the module after the reload has a caption (no name is looked for).
 // savedFiles, savedPaths and recentFiles: the saved records (the page's log, /ss/state/hkcu.log,
-// parsed here as lift/runtime/fle_reg.c writes them). closeRun: the time from the exit request to the engine's stop, and /ss/state's bytes before and after it.
+// parsed here as lift/runtime/ss_reg.c writes them). closeRun: the time from the exit request to the engine's stop, and /ss/state's bytes before and after it.
 // logFilesBefore / logFilesAfter: the Startup logs the page keeps (the saved records under Support\Logs\Startup\, read before the reload and after it). A log whose content is empty is not kept,
 // so the count does not grow with each reload.
 // The output is two JSON lines: the language row (as before, with languageKept = registryKept) and the files row.
@@ -72,7 +72,7 @@ const PROBLEMS_TITLE = /Problems loading/;
 const DEMO_DIR = ['lift', 'out-app', 'host-extra', 'resources', 'Data', 'Demo projects'];
 const LIST_MAX = 200;
 const EXIT_LIMIT_MS = 30000, EXIT_SETTLE_MS = 3000;
-const OP_LINES_MAX = 150, RECENT_MAX = 50, FLE_LINES_MAX = 40;
+const OP_LINES_MAX = 150, RECENT_MAX = 50, SS_LINES_MAX = 40;
 /** the Browser (Issue #1409, ①): the six tab icons on its title row (guest pixels, measured on the 1836 x 1056 room) and the tree area under them. The picture under each tab is read as a hash (tools/crash-hunt/hunt.mjs rectHash); no text is read */
 const BROWSER_TABS = [31, 85, 138, 191, 245, 298], BROWSER_TAB_Y = 150;
 const BROWSER_TREE = { x: 0, y: 165, w: 335, h: 830 };
@@ -476,7 +476,7 @@ async function defaultRun(sess, port, out) {
   out.steps.push(`default reload: state ${second.state.state} (${second.elapsedMs} ms)`);
 }
 
-/** the saved records of the page, replayed as the page replays them (lift/runtime/fle_reg.c; app/src/engine/reg-journal.ts): the live records in order. Keys: the registry's (ops 1 to 4) and the user's files' (ops 5 to 7) */
+/** the saved records of the page, replayed as the page replays them (lift/runtime/ss_reg.c; app/src/engine/reg-journal.ts): the live records in order. Keys: the registry's (ops 1 to 4) and the user's files' (ops 5 to 7) */
 export function liveRecords(buf) {
   const live = new Map();
   const fold = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -516,7 +516,7 @@ const holds = (data, name) => data.includes(Buffer.from(name, 'utf16le')) || dat
 /** the page's own log lines about the saved records (regstore.ts: "not kept", "dropped", "not kept any more"); the page log is the element #log */
 const pageSaveLines = (sess) => sess.ev(`(document.getElementById('log')?.textContent ?? '').split('\\n').filter((l) => /kept|dropped|registry|saved/i.test(l)).slice(-30).map((l) => l.slice(0, 300))`);
 
-/** the trace lines of the user's files (lift/runtime/fle_vfs.c: vfs-open, vfs-kept, vfs-gone, vfs-dir, vfs-dropped, vfs-restored), as the engine's log has them */
+/** the trace lines of the user's files (lift/runtime/ss_vfs.c: vfs-open, vfs-kept, vfs-gone, vfs-dir, vfs-dropped, vfs-restored), as the engine's log has them */
 const TRACE_RE = /vfs-(open|kept|empty|gone|dir|dropped|restored): /;
 const TRACE_MAX = 300;
 const traceLines = (lines) => lines.map((l) => String(l)).filter((l) => TRACE_RE.test(l)).slice(0, TRACE_MAX).map((l) => l.slice(0, 300));
@@ -746,7 +746,7 @@ async function recordOp(sess, ops, op, title0, from, stem) {
     nameWrites: writes.filter((l) => l.includes(stem)).length,
     writes: writes.slice(0, OP_LINES_MAX).map((l) => l.slice(0, 300)), recentWrites, settingsWrites, shellCalls,
     webview2: { count: wv.count, methods: wv.methods, lines: wv.lines.slice(0, 12) },
-    fleLines: lines.filter((l) => /fle: /.test(l)).slice(0, FLE_LINES_MAX).map((l) => l.slice(0, 240)),
+    fleLines: lines.filter((l) => /fle: /.test(l)).slice(0, SS_LINES_MAX).map((l) => l.slice(0, 240)),
   });
   // the engine's lines reach the page late (the Worker flushes them at idle): the next operation's window starts where this one ends, so no line falls between two windows
   return from + lines.length;
@@ -878,7 +878,7 @@ async function filesRun(sess, port, files, project, opts) {
   files.bytes = (await sess.ev(SIZE_OF_STATE)).bytes;
 }
 
-/** a record of the user's files as lift/runtime/fle_reg.c replays it (restore_records: op, the key (UTF-16LE, the path), the name (empty), the type, the bytes) */
+/** a record of the user's files as lift/runtime/ss_reg.c replays it (restore_records: op, the key (UTF-16LE, the path), the name (empty), the type, the bytes) */
 export function fileRecord(guestPath, data) {
   const key = Buffer.from(guestPath, 'utf16le');
   const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
@@ -900,7 +900,7 @@ const APPEND_RECORD = (b64) => `(async () => {
 
 /** the encodings the positive control tries for the recent list's file (FL's own format is not known: pm-work/findings/recent-1409.md) */
 const RECENT_PROJECT = 'C:\\Users\\user\\Downloads\\persist-positive.flp';
-/** the registry's MRU key (the key FL opens 50 times at a start, not found: RegOpenKeyExW "MRU" -> 2): a value record of the journal (op 2, REG_SZ) under HKCU's key, as lift/runtime/fle_reg.c restores it */
+/** the registry's MRU key (the key FL opens 50 times at a start, not found: RegOpenKeyExW "MRU" -> 2): a value record of the journal (op 2, REG_SZ) under HKCU's key, as lift/runtime/ss_reg.c restores it */
 const MRU_KEY = 'Software\\Image-Line\\FL Studio 26\\MRU';
 const valueRecord = (keyPath, name, data) => {
   const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };

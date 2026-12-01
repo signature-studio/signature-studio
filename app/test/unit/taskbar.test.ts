@@ -6,7 +6,7 @@ import { IdleDriver, type EngineInput } from '../../src/engine/idle-driver.ts';
 import { TaskbarRestore, type RestoreButton } from '../../src/ui/taskbar.ts';
 import { TaskbarReport } from '../../src/engine/taskbar-report.ts';
 
-// Decision 0272: the page's restore button for a minimized window (the engine's taskbar entry, decision 0267). The Worker reads fle_g3_taskbar_iconic() and posts the window's number when it changes
+// Decision 0272: the page's restore button for a minimized window (the engine's taskbar entry, decision 0267). The Worker reads ss_g3_taskbar_iconic() and posts the window's number when it changes
 // (src/engine/worker.ts); this file tests the page's side: the button, the press -> raw event, the road of the event through the IdleDriver, and the markup (a <button>, hidden until the engine reports a window).
 
 class FakeButton extends EventTarget implements RestoreButton {

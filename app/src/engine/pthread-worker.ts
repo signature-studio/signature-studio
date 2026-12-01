@@ -155,32 +155,32 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     memory,
 
     // ---- Cooperative JSPI hooks (unused on OS workers, required for module linking) ----
-    fle_wasm_thread_init: (): void => {},
-    fle_wasm_thread_switch: (): void => {},
-    fle_wasm_thread_slot_new: (): void => {},
-    fle_wasm_thread_exit: (): never => {
-      throw new Error('fle_wasm_thread_exit called on OS worker');
+    ss_wasm_thread_init: (): void => {},
+    ss_wasm_thread_switch: (): void => {},
+    ss_wasm_thread_slot_new: (): void => {},
+    ss_wasm_thread_exit: (): never => {
+      throw new Error('ss_wasm_thread_exit called on OS worker');
     },
 
     // ---- OS worker spawn / wake / xmod sync ----
-    fle_wasm_os_thread_spawn: (): number => 0,
-    fle_wasm_os_wake_main: (): void => {
+    ss_wasm_os_thread_spawn: (): number => 0,
+    ss_wasm_os_wake_main: (): void => {
       self.postMessage({ t: 'wake' });
     },
-    fle_js_xmod_sync: (): number => xmodLoader.syncFromShared(),
-    fle_js_xmod_load: (ptr: number): number => xmodLoader.loadAt(ptr >>> 0),
+    ss_js_xmod_sync: (): number => xmodLoader.syncFromShared(),
+    ss_js_xmod_load: (ptr: number): number => xmodLoader.loadAt(ptr >>> 0),
 
     // ---- UI/host stubs (UI threads stay on Worker #1) ----
-    fle_idle_wait: (): number => 1,
-    fle_js_desk_poll: (): void => {},
-    fle_js_input_poll: (): number => 0,
-    fle_js_input_done: (): void => {},
-    fle_js_reg_put: (): void => {},
-    fle_js_reg_saved: (): number => 0,
-    fle_js_progress: (): void => {},
-    fle_js_surface_event: (): void => {},
-    fle_js_online: (): number => (typeof navigator === 'undefined' || navigator.onLine !== false ? 1 : 0),
-    fle_js_http_start: (
+    ss_idle_wait: (): number => 1,
+    ss_js_desk_poll: (): void => {},
+    ss_js_input_poll: (): number => 0,
+    ss_js_input_done: (): void => {},
+    ss_js_reg_put: (): void => {},
+    ss_js_reg_saved: (): number => 0,
+    ss_js_progress: (): void => {},
+    ss_js_surface_event: (): void => {},
+    ss_js_online: (): number => (typeof navigator === 'undefined' || navigator.onLine !== false ? 1 : 0),
+    ss_js_http_start: (
       methodPtr: number,
       methodLen: number,
       urlPtr: number,
@@ -257,7 +257,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       httpSlots.set(id, slot);
       return id | 0;
     },
-    fle_js_http_poll: (
+    ss_js_http_poll: (
       handle: number,
       statusOutPtr: number,
       bodyLenOutPtr: number,
@@ -276,7 +276,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       if (hdrLenOutPtr !== 0) dv.setUint32(hdrLenOutPtr >>> 0, copyLen >>> 0, true);
       return 1;
     },
-    fle_js_http_read: (handle: number, offset: number, dstPtr: number, cap: number): number => {
+    ss_js_http_read: (handle: number, offset: number, dstPtr: number, cap: number): number => {
       const slot = httpSlots.get(handle | 0);
       if (!slot || !slot.ok) return -1;
       const off = offset >>> 0;
@@ -286,19 +286,19 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       views().u8.set(slot.bodyBytes.subarray(off, off + n), dstPtr >>> 0);
       return n | 0;
     },
-    fle_js_http_close: (handle: number): void => {
+    ss_js_http_close: (handle: number): void => {
       httpSlots.delete(handle | 0);
     },
-    fle_js_wv2_op: (): void => {},
-    fle_js_wv2_poll: (): number => -1,
-    fle_clip_host_write: (): void => {},
-    fle_clip_host_read: (): number => 0,
-    fle_clip_host_probe: (): number => 0,
-    fle_filedlg_host_pick: (): number => 0,
-    fle_filedlg_host_poll: (): number => 0,
+    ss_js_wv2_op: (): void => {},
+    ss_js_wv2_poll: (): number => -1,
+    ss_clip_host_write: (): void => {},
+    ss_clip_host_read: (): number => 0,
+    ss_clip_host_probe: (): number => 0,
+    ss_filedlg_host_pick: (): number => 0,
+    ss_filedlg_host_poll: (): number => 0,
 
     // ---- Locale helpers ----
-    fle_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {
+    ss_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {
       const ic = (flags & 1) !== 0;
       const ins = (flags & 2) !== 0;
       const opt: Intl.CollatorOptions = {
@@ -323,7 +323,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       const cmp = coll.compare(s1, s2);
       return cmp < 0 ? 1 : cmp > 0 ? 3 : 2;
     },
-    fle_js_normalize: (form: number, srcPtr: number, srcLen: number, dstPtr: number, dstCap: number): number => {
+    ss_js_normalize: (form: number, srcPtr: number, srcLen: number, dstPtr: number, dstCap: number): number => {
       const name = form === 1 ? 'NFC' : form === 2 ? 'NFD' : form === 5 ? 'NFKC' : form === 6 ? 'NFKD' : null;
       if (!name) return 0;
       const sp = srcPtr >>> 0;
@@ -352,8 +352,8 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     },
 
     // ---- Direct SharedArrayBuffer audio transport (zero-hop OS Worker <-> AudioWorklet) ----
-    fle_js_init: (): number => (aud ? 1 : 0),
-    fle_js_consumed: (): number => {
+    ss_js_init: (): number => (aud ? 1 : 0),
+    ss_js_consumed: (): number => {
       if (!aud) return 0;
       const lo = Atomics.load(aud.h, W.RD) >>> 0;
       if (lo < aud.rdPrev) aud.rdHi += 4294967296;
@@ -361,12 +361,12 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       aud.rdPrev = lo;
       return aud.rdHi + lo;
     },
-    fle_js_rd_age_ms: (): number => {
+    ss_js_rd_age_ms: (): number => {
       if (!aud || !aud.rdAt) return 0;
       const d = performance.now() - aud.rdAt;
       return d < 0 ? 0 : d > 2.6 ? 2.6 : d;
     },
-    fle_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
+    ss_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
       if (!aud) return;
       const n = nRaw >>> 0;
       const src = new Float32Array(views().buf, p >>> 0, n * 2);
@@ -413,7 +413,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       Atomics.add(aud.h, W.PUBLISHES, 1);
       Atomics.add(aud.h, W.PUBLISHED_FRAMES, cnt);
     },
-    fle_js_publish_planar: (pL: number, pR: number, nRaw: number, first: number, _rate: number): void => {
+    ss_js_publish_planar: (pL: number, pR: number, nRaw: number, first: number, _rate: number): void => {
       if (!aud) return;
       const n = nRaw >>> 0;
       if (n === 0) return;
@@ -466,7 +466,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       Atomics.add(aud.h, W.PUBLISHES, 1);
       Atomics.add(aud.h, W.PUBLISHED_FRAMES, cnt);
     },
-    fle_js_capture_planar: (pL: number, pR: number, nRaw: number): void => {
+    ss_js_capture_planar: (pL: number, pR: number, nRaw: number): void => {
       const n = nRaw >>> 0;
       if (n === 0) return;
       const { buf } = views();
@@ -519,18 +519,18 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
         }
       }
     },
-    fle_js_rewrite: (): void => {},
-    fle_js_state: (state: number, rate: number): void => {
+    ss_js_rewrite: (): void => {},
+    ss_js_state: (state: number, rate: number): void => {
       if (!aud) return;
       Atomics.store(aud.h, W.RATE, rate >>> 0);
       Atomics.store(aud.h, W.STATE, state >>> 0);
     },
-    fle_js_now: (): number => performance.now(),
-    fle_js_unlock: (): void => {},
-    fle_js_pulse: (): void => {},
-    fle_js_wait: (): number => 2,
-    __asyncjs__fle_js_wait: (): number => 2,
-    fle_js_asio_wait: (leadRaw: number, timeoutMsRaw: number): void => {
+    ss_js_now: (): number => performance.now(),
+    ss_js_unlock: (): void => {},
+    ss_js_pulse: (): void => {},
+    ss_js_wait: (): number => 2,
+    __asyncjs__ss_js_wait: (): number => 2,
+    ss_js_asio_wait: (leadRaw: number, timeoutMsRaw: number): void => {
       if (!aud) return;
       const lead = leadRaw >>> 0;
       const timeoutMs = timeoutMsRaw >>> 0;
@@ -541,7 +541,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
       if (((wr - rd) | 0) < (lead | 0)) return;
       Atomics.wait(aud.h, W.ASIO_WAKE, seen, timeoutMs);
     },
-    fle_js_asio_wake: (leadRaw: number): void => {
+    ss_js_asio_wake: (leadRaw: number): void => {
       if (!aud) return;
       Atomics.store(aud.h, W.ASIO_LEAD, (leadRaw >>> 0) | 0);
       Atomics.add(aud.h, W.ASIO_WAKE, 1);
@@ -706,8 +706,8 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     // Mirror all xmod plugin modules already loaded on Worker #1 before entering guest code.
     xmodLoader.syncFromShared();
 
-    const entry = ex.fle_os_thread_entry as ((idx: number) => void) | undefined;
-    if (typeof entry !== 'function') throw new Error('pthread-worker: export fle_os_thread_entry is missing');
+    const entry = ex.ss_os_thread_entry as ((idx: number) => void) | undefined;
+    if (typeof entry !== 'function') throw new Error('pthread-worker: export ss_os_thread_entry is missing');
     entry(tid >>> 0);
   } catch (err: unknown) {
     flushStreams();

@@ -1,72 +1,72 @@
 /* Decision 0183 (wrp1, PROVISIONAL; linked into every engine build by Issue #1326, rows in seeds/wrp1-vst3-imports.txt): the answers that Serum2.vst3 needed from the runtime, PORTED from harness/vst3a/vst3a_imp.c (decision 0165;
- * the S-vst3a-* names and their reasons are there) with three changes: vst3a_note is a no-op, vst3a_stop is fle_stop, and SHGetKnownFolderPath is NOT redefined (the engine's model in fle_filedlg.c answers the same GUIDs,
- * plus ProgramData added by this decision). Convention of fle_imports.h: arguments in R[1], R[2], R[8], R[9] and the stack, the result in R[0], the guest return address stays on the stack. */
+ * the S-vst3a-* names and their reasons are there) with three changes: vst3a_note is a no-op, vst3a_stop is ss_stop, and SHGetKnownFolderPath is NOT redefined (the engine's model in ss_filedlg.c answers the same GUIDs,
+ * plus ProgramData added by this decision). Convention of ss_imports.h: arguments in R[1], R[2], R[8], R[9] and the stack, the result in R[0], the guest return address stays on the stack. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "fle_env.h"
-#include "fle_imports.h"
-#include "fle_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_runtime.h"
 
 #define vst3a_note(x) ((void)(x))
-#define vst3a_stop(what, why) fle_stop((what), (why))
+#define vst3a_stop(what, why) ss_stop((what), (why))
 
 /* kernel32!AreFileApisANSI(): BOOL. Learn: TRUE if the file I/O functions use the ANSI character set, FALSE for OEM. A process starts with ANSI (SetFileApisToOEM is the only way
  * to change it and nothing here calls it): TRUE. (S-vst3a-fileapis-ansi: the runtime has no SetFileApisToOEM row, so the state cannot change.) */
-void fle_imp_AreFileApisANSI(void) { vst3a_note("AreFileApisANSI"); R[0] = 1; }
+void ss_imp_AreFileApisANSI(void) { vst3a_note("AreFileApisANSI"); R[0] = 1; }
 
 /* kernel32!InitOnceBeginInitialize(INIT_ONCE *rcx, DWORD flags edx, BOOL *fPending r8, LPVOID *ctx r9) and InitOnceComplete(INIT_ONCE *rcx, DWORD flags edx, LPVOID ctx r8): BOOL.
  * Learn: a one-time initialisation object (a pointer-sized word, 0 at start). Synchronous use, one thread: state 0 -> Begin sets "pending" (1) and reports fPending TRUE; Complete stores
  * ctx | 2 ("complete"; the context must have its low 2 bits clear, or the page's ERROR_INVALID_PARAMETER) and Begin on a complete object reports fPending FALSE with the context;
  * Complete with INIT_ONCE_INIT_FAILED (4) resets the object to 0. Begin on a pending object would wait for another thread that cannot run: a named stop. INIT_ONCE_ASYNC (2) is not
  * modelled (stop); INIT_ONCE_CHECK_ONLY (1) reports a not-complete object as FALSE with ERROR_GEN_FAILURE (31). S-vst3a-initonce: the whole is a model for one thread. */
-void fle_imp_InitOnceBeginInitialize(void)
+void ss_imp_InitOnceBeginInitialize(void)
 {
     uint64_t p = R[1], pend = R[8], ctx = R[9];
     uint32_t fl = (uint32_t)R[2];
-    uint64_t st = fle_ld(p, 8);
+    uint64_t st = ss_ld(p, 8);
     vst3a_note("InitOnceBeginInitialize");
     if (fl & ~1u) vst3a_stop("InitOnceBeginInitialize", "flags other than 0 / INIT_ONCE_CHECK_ONLY");
-    if ((st & 3) == 2) { fle_st(pend, 4, 0); if (ctx) fle_st(ctx, 8, st & ~UINT64_C(3)); R[0] = 1; return; }
-    if (fl & 1) { fle_st(pend, 4, 1); R[0] = 0; fle_set_last_error(31); return; }
+    if ((st & 3) == 2) { ss_st(pend, 4, 0); if (ctx) ss_st(ctx, 8, st & ~UINT64_C(3)); R[0] = 1; return; }
+    if (fl & 1) { ss_st(pend, 4, 1); R[0] = 0; ss_set_last_error(31); return; }
     if ((st & 3) == 1) vst3a_stop("InitOnceBeginInitialize", "the object is pending (another thread would be initialising it; none can run)");
-    fle_st(p, 8, 1);
-    fle_st(pend, 4, 1);
+    ss_st(p, 8, 1);
+    ss_st(pend, 4, 1);
     R[0] = 1;
 }
-void fle_imp_InitOnceComplete(void)
+void ss_imp_InitOnceComplete(void)
 {
     uint64_t p = R[1], ctx = R[8];
     uint32_t fl = (uint32_t)R[2];
     vst3a_note("InitOnceComplete");
     if (fl & ~4u) vst3a_stop("InitOnceComplete", "flags other than 0 / INIT_ONCE_INIT_FAILED");
-    if (fle_ld(p, 8) != 1) vst3a_stop("InitOnceComplete", "the object is not pending");
-    if (fl & 4) { fle_st(p, 8, 0); R[0] = 1; return; }
-    if (ctx & 3) { fle_set_last_error(87); R[0] = 0; return; }
-    fle_st(p, 8, ctx | 2);
+    if (ss_ld(p, 8) != 1) vst3a_stop("InitOnceComplete", "the object is not pending");
+    if (fl & 4) { ss_st(p, 8, 0); R[0] = 1; return; }
+    if (ctx & 3) { ss_set_last_error(87); R[0] = 0; return; }
+    ss_st(p, 8, ctx | 2);
     R[0] = 1;
 }
 
 /* d2d1.dll!#1 (D2D1CreateFactory(D2D1_FACTORY_TYPE factoryType ecx, REFIID riid rdx, const D2D1_FACTORY_OPTIONS *pFactoryOptions r8, void **ppIFactory r9): HRESULT). Serum 2 calls it
  * while InitDll runs (the Direct2D factory of its editor). There is no Direct2D here; the answer is a failure: E_FAIL (0x80004005) with *ppIFactory = NULL (S-vst3a-d2d-fail: the choice of
  * failure code is mine; the page lists no code for "Direct2D absent"; a plugin that cannot take a failure stops where it dereferences the NULL, which is reported). */
-void fle_imp_ord_d2d1_1(void)
+void ss_imp_ord_d2d1_1(void)
 {
     vst3a_note("D2D1CreateFactory");
     fprintf(stdout, "vst3a: D2D1CreateFactory(type %u) -> E_FAIL, *ppIFactory = NULL\n", (unsigned)R[1]);
-    if (R[9]) fle_st(R[9], 8, 0);
+    if (R[9]) ss_st(R[9], 8, 0);
     R[0] = 0x80004005u;
 }
 
 /* dwrite.dll!DWriteCreateFactory(DWRITE_FACTORY_TYPE factoryType ecx, REFIID iid rdx, IUnknown **factory r8): HRESULT. Serum 2 calls it in InitDll right after D2D1CreateFactory. No DirectWrite
  * here: E_FAIL with *factory = NULL (S-vst3a-d2d-fail, same choice as for D2D1CreateFactory; the page lists no code for "absent"). */
-void fle_imp_DWriteCreateFactory(void)
+void ss_imp_DWriteCreateFactory(void)
 {
     vst3a_note("DWriteCreateFactory");
     fprintf(stdout, "vst3a: DWriteCreateFactory(type %u) -> E_FAIL, *factory = NULL\n", (unsigned)R[1]);
-    if (R[8]) fle_st(R[8], 8, 0);
+    if (R[8]) ss_st(R[8], 8, 0);
     R[0] = 0x80004005u;
 }
 
@@ -74,9 +74,9 @@ void fle_imp_DWriteCreateFactory(void)
  * ERROR_SUCCESS (0) on success, ERROR_ALREADY_EXISTS (183) if the final folder already exists, other Win32 error codes otherwise (ERROR_BAD_PATHNAME 161 for a relative path, which Learn says
  * must be fully qualified). hwnd is only for a UI that is not shown; psa must be NULL here (stop otherwise). Every prefix is made with the runtime's CreateDirectoryW on the virtual volume
  * (an existing prefix is not an error). S-vst3a-shcreatedir: the order of the checks and the 161 answer for a non-absolute path are mine. */
-void fle_imp_CreateDirectoryW(void);
-void fle_imp_GetLastError(void);
-void fle_imp_SHCreateDirectoryExW(void)
+void ss_imp_CreateDirectoryW(void);
+void ss_imp_GetLastError(void);
+void ss_imp_SHCreateDirectoryExW(void)
 {
     uint16_t buf[520];
     uint64_t p = R[2];
@@ -84,7 +84,7 @@ void fle_imp_SHCreateDirectoryExW(void)
     uint32_t err = 0;
     vst3a_note("SHCreateDirectoryExW");
     if (R[8] != 0) vst3a_stop("SHCreateDirectoryExW", "psa is not NULL");
-    for (n = 0; n < 519; n++) { buf[n] = (uint16_t)fle_ld(p + 2 * n, 2); if (!buf[n]) break; }
+    for (n = 0; n < 519; n++) { buf[n] = (uint16_t)ss_ld(p + 2 * n, 2); if (!buf[n]) break; }
     if (n == 519) vst3a_stop("SHCreateDirectoryExW", "path longer than 518 units");
     buf[n] = 0;
     if (n < 3 || buf[1] != ':' || buf[2] != '\\') { R[0] = 161; return; }
@@ -95,9 +95,9 @@ void fle_imp_SHCreateDirectoryExW(void)
         save = buf[i]; buf[i] = 0;
         if (i > 3 && buf[i - 1] != '\\') {
             R[1] = (uint64_t)(uintptr_t)buf; R[2] = 0;
-            fle_imp_CreateDirectoryW();
+            ss_imp_CreateDirectoryW();
             if ((uint32_t)R[0] == 0) {
-                fle_imp_GetLastError();
+                ss_imp_GetLastError();
                 err = (uint32_t)R[0];
                 if (err != 183) { R[0] = err; return; }
                 if (save != 0) err = 0;
@@ -111,34 +111,34 @@ void fle_imp_SHCreateDirectoryExW(void)
 
 /* kernel32!TryAcquireSRWLockExclusive(PSRWLOCK rcx): BOOLEAN. See the SRW wrappers in vst_env3a.c (S-vst3a-srw-try). */
 int vst3a_srw_is_held(uint64_t a);
-void fle_imp_AcquireSRWLockExclusive(void);
-void fle_imp_TryAcquireSRWLockExclusive(void)
+void ss_imp_AcquireSRWLockExclusive(void);
+void ss_imp_TryAcquireSRWLockExclusive(void)
 {
     vst3a_note("TryAcquireSRWLockExclusive");
     if (vst3a_srw_is_held(R[1])) { R[0] = 0; return; }
-    fle_imp_AcquireSRWLockExclusive();
+    ss_imp_AcquireSRWLockExclusive();
     R[0] = 1;
 }
 
 /* kernel32!WaitForSingleObjectEx(HANDLE rcx, DWORD ms edx, BOOL bAlertable r8d): DWORD. Learn: as WaitForSingleObject, and with bAlertable TRUE the thread also returns WAIT_IO_COMPLETION when an APC runs.
  * No APC is queued by anything here, so bAlertable only has to be accepted: the call is the runtime's WaitForSingleObject (thread-aware: it waits for a thread handle while the other threads run).
  * (S-vst3a-waitex; Serum 2 joins its worker thread at ExitDll.) */
-void fle_imp_WaitForSingleObject(void);
-void fle_imp_WaitForSingleObjectEx(void)
+void ss_imp_WaitForSingleObject(void);
+void ss_imp_WaitForSingleObjectEx(void)
 {
     vst3a_note("WaitForSingleObjectEx");
-    fle_imp_WaitForSingleObject();
+    ss_imp_WaitForSingleObject();
 }
 
 /* kernel32!FreeLibraryAndExitThread(HMODULE rcx, DWORD dwExitCode edx): VOID. Learn: FreeLibrary(hLibModule) then ExitThread(dwExitCode), "does not return". The plugin's worker thread ends this way
  * (it took a reference to its own module with GetModuleHandleExW when it started). That reference is not counted here (S-vst-getmodulehandleex answers without counting), so there is nothing to
  * release: the call is ExitThread(dwExitCode). (S-vst3a-freelib-exit) */
-void fle_imp_ExitThread(void);
-void fle_imp_FreeLibraryAndExitThread(void)
+void ss_imp_ExitThread(void);
+void ss_imp_FreeLibraryAndExitThread(void)
 {
     vst3a_note("FreeLibraryAndExitThread");
     R[1] = R[2];
-    fle_imp_ExitThread();
+    ss_imp_ExitThread();
 }
 
 /* ---- ported from harness/vst3a/vst_env3a.c (decision 0165) ---- */
@@ -146,25 +146,25 @@ int wrp1_vst3_range(uint64_t *base, uint64_t *size);   /* wrp1_vst3.c */
 
 /* S-vst3a-pctofileheader: ntdll!RtlPcToFileHeader(PVOID PcValue rcx, PVOID *BaseOfImage rdx): PVOID. Learn: the base address of the image that contains the PC; NULL (and *BaseOfImage = NULL) if none.
  * The plug-in's own image answers (Serum 2 builds EXCEPTION_RECORDs of pre-constructed std::exception_ptr objects in its static initialisers); any other PC goes to the runtime, which stops by name. */
-void __real_fle_imp_RtlPcToFileHeader(void);
-void __wrap_fle_imp_RtlPcToFileHeader(void)
+void __real_ss_imp_RtlPcToFileHeader(void);
+void __wrap_ss_imp_RtlPcToFileHeader(void)
 {
     uint64_t pc = R[1], pb = R[2], b, s;
     if (wrp1_vst3_range(&b, &s) && pc >= b && pc < b + s) {
-        if (pb) fle_st(pb, 8, b);
+        if (pb) ss_st(pb, 8, b);
         R[0] = b;
         return;
     }
-    __real_fle_imp_RtlPcToFileHeader();
+    __real_ss_imp_RtlPcToFileHeader();
 }
 
 /* S-vst3a-srw-try: TryAcquireSRWLockExclusive must answer FALSE for a held lock (Learn); the runtime stops by name when a held lock is acquired. The four Acquire/Release functions are wrapped to keep a copy of
  * "address -> mode, count"; TryAcquire answers 0 when the copy says held, otherwise it takes the lock through the runtime and answers 1. */
-#include "fle_futex.h"
-void __real_fle_imp_AcquireSRWLockExclusive(void);
-void __real_fle_imp_ReleaseSRWLockExclusive(void);
-void __real_fle_imp_AcquireSRWLockShared(void);
-void __real_fle_imp_ReleaseSRWLockShared(void);
+#include "ss_futex.h"
+void __real_ss_imp_AcquireSRWLockExclusive(void);
+void __real_ss_imp_ReleaseSRWLockExclusive(void);
+void __real_ss_imp_AcquireSRWLockShared(void);
+void __real_ss_imp_ReleaseSRWLockShared(void);
 static struct { uint64_t addr; int ex; unsigned sh; } srw_held[256];
 static int srw_n;
 static uint32_t srw_wrap_lock;
@@ -178,21 +178,21 @@ static int srw_slot(uint64_t a)
     srw_held[srw_n].addr = a; srw_held[srw_n].ex = 0; srw_held[srw_n].sh = 0;
     return srw_n++;
 }
-void __wrap_fle_imp_AcquireSRWLockExclusive(void) { uint64_t a = R[1]; __real_fle_imp_AcquireSRWLockExclusive(); fle_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].ex = 1; fle_spin_unlock(&srw_wrap_lock); }
-void __wrap_fle_imp_ReleaseSRWLockExclusive(void) { uint64_t a = R[1]; fle_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0) srw_held[i].ex = 0; } fle_spin_unlock(&srw_wrap_lock); __real_fle_imp_ReleaseSRWLockExclusive(); }
-void __wrap_fle_imp_AcquireSRWLockShared(void) { uint64_t a = R[1]; __real_fle_imp_AcquireSRWLockShared(); fle_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].sh++; fle_spin_unlock(&srw_wrap_lock); }
-void __wrap_fle_imp_ReleaseSRWLockShared(void) { uint64_t a = R[1]; fle_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0 && srw_held[i].sh) srw_held[i].sh--; } fle_spin_unlock(&srw_wrap_lock); __real_fle_imp_ReleaseSRWLockShared(); }
-int vst3a_srw_is_held(uint64_t a) { int r; fle_spin_lock(&srw_wrap_lock); r = srw_find(a) >= 0; fle_spin_unlock(&srw_wrap_lock); return r; }
+void __wrap_ss_imp_AcquireSRWLockExclusive(void) { uint64_t a = R[1]; __real_ss_imp_AcquireSRWLockExclusive(); ss_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].ex = 1; ss_spin_unlock(&srw_wrap_lock); }
+void __wrap_ss_imp_ReleaseSRWLockExclusive(void) { uint64_t a = R[1]; ss_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0) srw_held[i].ex = 0; } ss_spin_unlock(&srw_wrap_lock); __real_ss_imp_ReleaseSRWLockExclusive(); }
+void __wrap_ss_imp_AcquireSRWLockShared(void) { uint64_t a = R[1]; __real_ss_imp_AcquireSRWLockShared(); ss_spin_lock(&srw_wrap_lock); srw_held[srw_slot(a)].sh++; ss_spin_unlock(&srw_wrap_lock); }
+void __wrap_ss_imp_ReleaseSRWLockShared(void) { uint64_t a = R[1]; ss_spin_lock(&srw_wrap_lock); { int i = srw_find(a); if (i >= 0 && srw_held[i].sh) srw_held[i].sh--; } ss_spin_unlock(&srw_wrap_lock); __real_ss_imp_ReleaseSRWLockShared(); }
+int vst3a_srw_is_held(uint64_t a) { int r; ss_spin_lock(&srw_wrap_lock); r = srw_find(a) >= 0; ss_spin_unlock(&srw_wrap_lock); return r; }
 
 /* ---- LoadLibrary* in the VST3 build (ported from harness/vst3a/vst_env3a.c; S-vst-apiset, S-vst-gfx-absent, S-vst3a-loadlib-path) ----
- * Called from the --wrap of fle_imp_LoadLibraryW / ExW / A (tools/wrp1_wraps.c) with R[1] = the name; kind 0 = W, 1 = ExW, 2 = A. Returns 1 when it answered (R[0], last error set).
+ * Called from the --wrap of ss_imp_LoadLibraryW / ExW / A (tools/wrp1_wraps.c) with R[1] = the name; kind 0 = W, 1 = ExW, 2 = A. Returns 1 when it answered (R[0], last error set).
  *  - the API-set contract names (api-ms-win-*, ext-ms-win-*) that the static UCRT of the plug-in passes to LoadLibraryExW answer the handle of the virtual DLL that has the same functions
  *    (ntuser -> user32, -security- -> advapi32, everything else -> kernel32): a CHOICE without a source (S-vst-apiset);
  *  - d2d1 / dcomp (the graphics libraries JUCE probes) fail as a missing file, NULL + ERROR_MOD_NOT_FOUND (126): a CHOICE (S-vst-gfx-absent);
  *  - a name WITH a path that the link's path table does not map to a real module names a file the virtual volume does not hold as a module (Serum 2 looks for ...\MTS-ESP\LIBMTS.dll): NULL + 126
- *    (S-vst3a-loadlib-path). A path that the table maps is passed on to the runtime (fle_load.c, which also checks that the file is in the volume). */
-#include "fle_modules.h"
-#include "fle_realmod.h"
+ *    (S-vst3a-loadlib-path). A path that the table maps is passed on to the runtime (ss_load.c, which also checks that the file is in the volume). */
+#include "ss_modules.h"
+#include "ss_realmod.h"
 static int ieq_prefix(const uint16_t *u, const char *p)
 {
     for (; *p; p++, u++) {
@@ -211,7 +211,7 @@ int wrp1_vst3_loadlib(int kind)
     uint64_t p = R[1], i;
     if (p == 0) return 0;
     for (n = 0; n < 299; n++) {
-        u[n] = kind == 2 ? (uint16_t)(uint8_t)fle_ld(p + n, 1) : (uint16_t)fle_ld(p + 2u * n, 2);
+        u[n] = kind == 2 ? (uint16_t)(uint8_t)ss_ld(p + n, 1) : (uint16_t)ss_ld(p + 2u * n, 2);
         if (u[n] == 0) break;
     }
     if (n == 299) return 0;
@@ -220,19 +220,19 @@ int wrp1_vst3_loadlib(int kind)
     nm[n] = 0;
     if (kind != 2 && (ieq_prefix(u, "api-ms-win-") || ieq_prefix(u, "ext-ms-win-"))) {
         dll = strstr(nm, "ntuser") ? "user32.dll" : strstr(nm, "-security-") ? "advapi32.dll" : "kernel32.dll";
-        for (i = 0; i < fle_module_count(); i++)
-            if (strcmp(fle_module_name(i), dll) == 0) { R[0] = fle_module_handle(i); return 1; }
+        for (i = 0; i < ss_module_count(); i++)
+            if (strcmp(ss_module_name(i), dll) == 0) { R[0] = ss_module_handle(i); return 1; }
         return 0;
     }
     if (strchr(nm, '\\') || strchr(nm, '/') || strchr(nm, ':')) {
-        if (kind != 2 && fle_realmod_find_path(u, n) >= 0) return 0;
+        if (kind != 2 && ss_realmod_find_path(u, n) >= 0) return 0;
         fprintf(stdout, "wrp1: LoadLibrary of a path that no real module serves: \"%s\" -> NULL, ERROR_MOD_NOT_FOUND\n", nm);
-        fle_set_last_error(FLE_ERROR_MOD_NOT_FOUND);
+        ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
         R[0] = 0;
         return 1;
     }
     if (!strcmp(nm, "d2d1.dll") || !strcmp(nm, "d2d1") || !strcmp(nm, "dcomp.dll") || !strcmp(nm, "dcomp")) {
-        fle_set_last_error(FLE_ERROR_MOD_NOT_FOUND);
+        ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
         R[0] = 0;
         return 1;
     }
@@ -240,26 +240,26 @@ int wrp1_vst3_loadlib(int kind)
 }
 
 /* ---- more environment answers ported from harness/vst3a/vst_env3a.c (decisions 0156, 0165) ---- */
-#include "fle_vfs.h"
+#include "ss_vfs.h"
 
 /* S-vst-getmodulehandleex: GetModuleHandleExW(dwFlags ecx, lpModuleName rdx, phModule r8). FROM_ADDRESS (4) with an address inside the plug-in's image -> its base; a name -> what GetModuleHandleW answers; any other address fails with 126. */
-void fle_imp_GetModuleHandleW(void);
-void __wrap_fle_imp_GetModuleHandleExW(void)
+void ss_imp_GetModuleHandleW(void);
+void __wrap_ss_imp_GetModuleHandleExW(void)
 {
     uint32_t flags = (uint32_t)R[1];
     uint64_t name = R[2], ph = R[8], b, s;
     int have = wrp1_vst3_range(&b, &s);
-    if (!ph) { fle_set_last_error(87); R[0] = 0; return; }
+    if (!ph) { ss_set_last_error(87); R[0] = 0; return; }
     if (flags & 4u) {
-        if (have && name >= b && name < b + s) { fle_st(ph, 8, b); R[0] = 1; return; }
-        fle_st(ph, 8, 0);
-        fle_set_last_error(FLE_ERROR_MOD_NOT_FOUND);
+        if (have && name >= b && name < b + s) { ss_st(ph, 8, b); R[0] = 1; return; }
+        ss_st(ph, 8, 0);
+        ss_set_last_error(SS_ERROR_MOD_NOT_FOUND);
         R[0] = 0;
         return;
     }
     R[1] = name;
-    fle_imp_GetModuleHandleW();
-    fle_st(ph, 8, R[0]);
+    ss_imp_GetModuleHandleW();
+    ss_st(ph, 8, R[0]);
     R[0] = R[0] ? 1 : 0;
 }
 
@@ -270,47 +270,47 @@ int wrp1_vst3_createfile(void)
 {
     /* S-wrp1-sa-default (S-vst-secattr of decision 0156): a SECURITY_ATTRIBUTES with nLength 24 and a NULL lpSecurityDescriptor is the default security descriptor (Learn, SECURITY_ATTRIBUTES: "If this member is NULL, the object gets a
      * default security descriptor"); bInheritHandle only matters to child processes, of which there are none. The call goes on as with a NULL pointer; a real descriptor (or another size) still stops in the runtime. */
-    if (R[9] != 0 && (uint32_t)fle_ld(R[9], 4) == 24u && fle_ld(R[9] + 8, 8) == 0) R[9] = 0;
-    if (R[1] && fle_ld(R[1], 2) == 0) {
-        printf("wrp1: CreateFileW(\"\", access %#x, share %#x, flags %#x) -> INVALID_HANDLE_VALUE, ERROR_PATH_NOT_FOUND\n", (unsigned)R[2], (unsigned)R[8], (unsigned)fle_arg(6));
-        fle_set_last_error(3);
+    if (R[9] != 0 && (uint32_t)ss_ld(R[9], 4) == 24u && ss_ld(R[9] + 8, 8) == 0) R[9] = 0;
+    if (R[1] && ss_ld(R[1], 2) == 0) {
+        printf("wrp1: CreateFileW(\"\", access %#x, share %#x, flags %#x) -> INVALID_HANDLE_VALUE, ERROR_PATH_NOT_FOUND\n", (unsigned)R[2], (unsigned)R[8], (unsigned)ss_arg(6));
+        ss_set_last_error(3);
         R[0] = UINT64_C(0xffffffffffffffff);
         return 1;
     }
-    if ((fle_arg(6) & 0x42000000u) == 0x42000000u) {
+    if ((ss_arg(6) & 0x42000000u) == 0x42000000u) {
         char nm[200];
         size_t i;
-        for (i = 0; i + 1 < sizeof nm; i++) { uint16_t c = (uint16_t)fle_ld(R[1] + 2 * i, 2); if (!c) break; nm[i] = c < 0x80 ? (char)c : '?'; }
+        for (i = 0; i + 1 < sizeof nm; i++) { uint16_t c = (uint16_t)ss_ld(R[1] + 2 * i, 2); if (!c) break; nm[i] = c < 0x80 ? (char)c : '?'; }
         nm[i] = 0;
-        printf("wrp1: CreateFileW(\"%s\", flags %#x: directory change notification) -> INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED\n", nm, (unsigned)fle_arg(6));
-        fle_set_last_error(5);
+        printf("wrp1: CreateFileW(\"%s\", flags %#x: directory change notification) -> INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED\n", nm, (unsigned)ss_arg(6));
+        ss_set_last_error(5);
         R[0] = UINT64_C(0xffffffffffffffff);
         return 1;
     }
     return 0;
 }
 
-/* S-wrp1-csidl-personal: SHGetSpecialFolderLocation / SHGetPathFromIDListW for the CSIDLs that SHGetFolderPathW (fle_env.c) already answers (0x05 PERSONAL asked for by the wrapper after Serum 2 hashed the embedded data of the state in r13; 0x23 COMMON_APPDATA right after in r14; the others added together). Learn (CSIDL): "CSIDL_PERSONAL: The virtual folder that represents
- * the My Documents desktop item ... A typical path is C:\Documents and Settings\username\My Documents" (post-Vista: C:\Users\username\Documents); the path is the one fle_env.c gives SHGetFolderPathW for the same CSIDL
- * (C:\Users\user + \Documents; decisions 0103/0107/0126). Used by fle_ole.c through its weak hook fle_special_folder_extra. */
-#include "fle_env.h"
-const char *fle_special_folder_extra(uint32_t csidl)
+/* S-wrp1-csidl-personal: SHGetSpecialFolderLocation / SHGetPathFromIDListW for the CSIDLs that SHGetFolderPathW (ss_env.c) already answers (0x05 PERSONAL asked for by the wrapper after Serum 2 hashed the embedded data of the state in r13; 0x23 COMMON_APPDATA right after in r14; the others added together). Learn (CSIDL): "CSIDL_PERSONAL: The virtual folder that represents
+ * the My Documents desktop item ... A typical path is C:\Documents and Settings\username\My Documents" (post-Vista: C:\Users\username\Documents); the path is the one ss_env.c gives SHGetFolderPathW for the same CSIDL
+ * (C:\Users\user + \Documents; decisions 0103/0107/0126). Used by ss_ole.c through its weak hook ss_special_folder_extra. */
+#include "ss_env.h"
+const char *ss_special_folder_extra(uint32_t csidl)
 {
     switch (csidl) {
-    case 0x00u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOP */
-    case 0x02u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"; /* CSIDL_PROGRAMS */
-    case 0x05u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Documents";            /* CSIDL_PERSONAL */
-    case 0x06u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Favorites";            /* CSIDL_FAVORITES */
-    case 0x0bu: return FLE_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"; /* CSIDL_STARTMENU */
-    case 0x10u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOPDIRECTORY */
+    case 0x00u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOP */
+    case 0x02u: return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"; /* CSIDL_PROGRAMS */
+    case 0x05u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Documents";            /* CSIDL_PERSONAL */
+    case 0x06u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Favorites";            /* CSIDL_FAVORITES */
+    case 0x0bu: return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"; /* CSIDL_STARTMENU */
+    case 0x10u: return SS_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOPDIRECTORY */
     case 0x16u: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu";     /* CSIDL_COMMON_STARTMENU */
     case 0x17u: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"; /* CSIDL_COMMON_PROGRAMS */
     case 0x19u: return "C:\\Users\\Public\\Desktop";                          /* CSIDL_COMMON_DESKTOPDIRECTORY */
-    case 0x1cu: return FLE_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Local";       /* CSIDL_LOCAL_APPDATA */
+    case 0x1cu: return SS_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Local";       /* CSIDL_LOCAL_APPDATA */
     case 0x23u: return "C:\\ProgramData";                                    /* CSIDL_COMMON_APPDATA (r14: asked for after PERSONAL) */
-    case 0x24u: return FLE_VIRTUAL_WINDOWS_DIR;                              /* CSIDL_WINDOWS */
-    case 0x26u: case 0x2au: return "C:\\Program Files";                       /* CSIDL_PROGRAM_FILES, _FILESX86 (the choice of fle_env.c, S-programfiles) */
-    case 0x28u: return FLE_VIRTUAL_USER_PROFILE_DIR;                         /* CSIDL_PROFILE */
+    case 0x24u: return SS_VIRTUAL_WINDOWS_DIR;                              /* CSIDL_WINDOWS */
+    case 0x26u: case 0x2au: return "C:\\Program Files";                       /* CSIDL_PROGRAM_FILES, _FILESX86 (the choice of ss_env.c, S-programfiles) */
+    case 0x28u: return SS_VIRTUAL_USER_PROFILE_DIR;                         /* CSIDL_PROFILE */
     case 0x2bu: case 0x2cu: return "C:\\Program Files\\Common Files";        /* CSIDL_PROGRAM_FILES_COMMON, _COMMONX86 */
     case 0x2eu: return "C:\\Users\\Public\\Documents";                        /* CSIDL_COMMON_DOCUMENTS */
     default: return NULL;

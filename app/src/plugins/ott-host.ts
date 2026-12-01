@@ -1,5 +1,5 @@
 // A browser / node host for the emscripten-built VST3 harness wasm of a lifted plugin (lift/harness/vst, decision 0156/0164; the external-input variant is
-// lift/harness/web/mt1/plugin-worker/main_vst_ext.c, decision 0173). The wasm has no JS glue here: its imports (emscripten syscalls, WASI, two mt1_ext_* hooks, the fle_js_* audio hooks the harness
+// lift/harness/web/mt1/plugin-worker/main_vst_ext.c, decision 0173). The wasm has no JS glue here: its imports (emscripten syscalls, WASI, two mt1_ext_* hooks, the ss_js_* audio hooks the harness
 // never calls) are implemented below on an in-memory file table, with stdout captured as lines and every clock answering with the host's monotonic clock (a Worker has no thread-CPU clock).
 // The Worker (plugin-worker.ts) is the only user; the file is environment-neutral (browser Worker or node worker_threads).
 
@@ -112,23 +112,23 @@ export function createHost(opts: HostOptions): Host {
       _abort_js: () => {
         throw new Error('wasm abort');
       },
-      fle_js_init: () => 0,
-      fle_js_now: () => 0,
-      fle_js_consumed: () => 0,
-      fle_js_rd_age_ms: () => 0,
-      fle_js_unlock: () => undefined,
-      fle_js_state: () => undefined,
-      fle_js_lead_ms: () => 0,
-      fle_js_publish: () => undefined,
-      fle_js_rewrite: () => undefined,
-      fle_js_pulse: () => undefined,
-      fle_js_wait: () => 2,
-      fle_clip_host_read: () => 0,
+      ss_js_init: () => 0,
+      ss_js_now: () => 0,
+      ss_js_consumed: () => 0,
+      ss_js_rd_age_ms: () => 0,
+      ss_js_unlock: () => undefined,
+      ss_js_state: () => undefined,
+      ss_js_lead_ms: () => 0,
+      ss_js_publish: () => undefined,
+      ss_js_rewrite: () => undefined,
+      ss_js_pulse: () => undefined,
+      ss_js_wait: () => 2,
+      ss_clip_host_read: () => 0,
       // #1406: a question about the formats has no page here: no text
-      fle_clip_host_probe: () => 0,
+      ss_clip_host_probe: () => 0,
       // #1389: the text a plugin copies has no page to go to here, so it is dropped
-      fle_clip_host_write: () => undefined,
-      __asyncjs__fle_js_wait: () => 2,
+      ss_clip_host_write: () => undefined,
+      __asyncjs__ss_js_wait: () => 2,
       _emscripten_throw_longjmp: () => {
         throw new Error('wasm longjmp: not modelled by the plugin worker');
       },

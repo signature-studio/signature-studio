@@ -185,7 +185,7 @@ test('perceptual.mjs: catches drag inertia tail, low active present FPS, top/lef
   );
   const crashed = evaluateCrashCrawl({
     steps: [
-      { name: 'welcome-launch-loop-starter', state: 'exited', exitCode: 134, error: 'RaiseException across fle_call_guest' },
+      { name: 'welcome-launch-loop-starter', state: 'exited', exitCode: 134, error: 'RaiseException across ss_call_guest' },
     ],
     consoleErrors: 0,
     pageErrors: 0,

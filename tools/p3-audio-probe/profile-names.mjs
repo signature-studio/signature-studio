@@ -1,6 +1,6 @@
-// Names for a CDP CPU profile of the engine's Worker (#1334). The profile's frames are wasm-function[N] (N: the function index of engine.wasm); the table lift/out-app/gen/wasm-func-names.tsv (written by fe-wasmgen hybrid, copied by fe-build) gives each index its kind, guest VA and name.
+// Names for a CDP CPU profile of the engine's Worker (#1334). The profile's frames are wasm-function[N] (N: the function index of engine.wasm); the table lift/out-app/gen/wasm-func-names.tsv (written by ss-wasmgen hybrid, copied by ss-build) gives each index its kind, guest VA and name.
 // Usage: node tools/p3-audio-probe/profile-names.mjs <profile.json> <wasm-func-names.tsv> [--switch NAME] [--top N] > report.json
-// Self time is the sum of each sample's interval (to the next sample) by its leaf function. "(idle)" samples are not busy. A run without a switch point is a maximal run of busy samples whose stacks do not contain the switch function (NAME, default fle_progress_slice: the scheduler's slice, which the dispatch calls at a switch point); the longest one is the longest time the engine ran without a switch point (sampled: the resolution is the profile's interval).
+// Self time is the sum of each sample's interval (to the next sample) by its leaf function. "(idle)" samples are not busy. A run without a switch point is a maximal run of busy samples whose stacks do not contain the switch function (NAME, default ss_progress_slice: the scheduler's slice, which the dispatch calls at a switch point); the longest one is the longest time the engine ran without a switch point (sampled: the resolution is the profile's interval).
 // stdout: one JSON object. Exit 2 when the arguments are wrong.
 import fs from 'node:fs';
 
@@ -12,7 +12,7 @@ if (pos.length !== 2) {
   process.exit(2);
 }
 const [profilePath, tablePath] = pos;
-const switchName = val('--switch', 'fle_progress_slice');
+const switchName = val('--switch', 'ss_progress_slice');
 const top = Number(val('--top', '20'));
 
 const table = new Map();

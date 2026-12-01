@@ -47,18 +47,18 @@ runs:
         path: lift/out-app/bundle
         key: ${{ inputs.bundle-key }}
         fail-on-cache-miss: true
-    - name: Restore cached fe-build binary (production engine deploy path)
+    - name: Restore cached ss-build binary (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
-      id: fe-bin
+      id: ss-bin
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
-        path: lift/target/release/fe-build
-        key: rust-fe-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
-    - name: Build fe-build fallback on binary cache miss
-      if: inputs.sync-r2 == 'true' && inputs.preview-name == '' && steps.fe-bin.outputs.cache-hit != 'true'
+        path: lift/target/release/ss-build
+        key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+    - name: Build ss-build fallback on binary cache miss
+      if: inputs.sync-r2 == 'true' && inputs.preview-name == '' && steps.ss-bin.outputs.cache-hit != 'true'
       shell: bash
       run: cargo build --release --locked --manifest-path lift/Cargo.toml
     - name: Sync engine bundle & verify live R2 manifest (production only)
@@ -68,7 +68,7 @@ runs:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       run: |
-        lift/target/release/fe-build upload
+        lift/target/release/ss-build upload
         aws s3 cp s3://signature-studio-assets/manifest.json "$RUNNER_TEMP/live.json"
         cmp -s "$RUNNER_TEMP/live.json" lift/out-app/bundle/raw/ss-Oz/manifest.json
     - name: Deploy Worker (Production)

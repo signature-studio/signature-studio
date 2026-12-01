@@ -21,24 +21,24 @@ const REPO = process.env.APP_REPO_ROOT || path.resolve(import.meta.dirname, '../
 const rt = (f: string): string => fs.readFileSync(path.join(REPO, 'lift/runtime', f), 'utf8');
 
 describe('the guest screen (decision 0212; one mode since decision 0243)', () => {
-  it('the limits are the ones of lift/runtime/fle_screen.h (read from the file)', () => {
-    const h = rt('fle_screen.h');
+  it('the limits are the ones of lift/runtime/ss_screen.h (read from the file)', () => {
+    const h = rt('ss_screen.h');
     const num = (n: string): number => Number(new RegExp(`#define ${n} (\\d+)u`).exec(h)?.[1]);
-    expect({ width: num('FLE_SCREEN_MIN_W'), height: num('FLE_SCREEN_MIN_H') }).toEqual(SCREEN_MIN);
-    expect({ width: num('FLE_SCREEN_MAX_W'), height: num('FLE_SCREEN_MAX_H') }).toEqual(SCREEN_MAX);
-    expect({ width: num('FLE_SCREEN_DEFAULT_W'), height: num('FLE_SCREEN_DEFAULT_H') }).toEqual(SCREEN_DEFAULT);
-    expect(h).toContain('"FLE_MONITOR_W"');
-    expect(h).toContain('"FLE_MONITOR_H"');
-    expect(h).toContain('"FLE_MONITOR_DPR"');
-    expect(Object.keys(screenEnv(1, 2, 1))).toEqual(['FLE_MONITOR_W', 'FLE_MONITOR_H', 'FLE_MONITOR_DPR']);
+    expect({ width: num('SS_SCREEN_MIN_W'), height: num('SS_SCREEN_MIN_H') }).toEqual(SCREEN_MIN);
+    expect({ width: num('SS_SCREEN_MAX_W'), height: num('SS_SCREEN_MAX_H') }).toEqual(SCREEN_MAX);
+    expect({ width: num('SS_SCREEN_DEFAULT_W'), height: num('SS_SCREEN_DEFAULT_H') }).toEqual(SCREEN_DEFAULT);
+    expect(h).toContain('"SS_MONITOR_W"');
+    expect(h).toContain('"SS_MONITOR_H"');
+    expect(h).toContain('"SS_MONITOR_DPR"');
+    expect(Object.keys(screenEnv(1, 2, 1))).toEqual(['SS_MONITOR_W', 'SS_MONITOR_H', 'SS_MONITOR_DPR']);
   });
   it('the device pixel ratio goes to the engine as the ratio x 10000, a whole number (Math.round(dpr * 10000)); the page passes no scale of the UI', () => {
     for (const dpr of [1, 1.25, 1.7647, 1.23456, 2.25]) {
-      const v = screenEnv(3240, 1863, dpr).FLE_MONITOR_DPR;
+      const v = screenEnv(3240, 1863, dpr).SS_MONITOR_DPR;
       expect(v).toBe(String(Math.round(dpr * 10000)));
       expect(Number.isInteger(Number(v))).toBe(true);
     }
-    expect(Object.keys(screenEnv(3240, 1863, 2))).not.toContain('FLE_SCALE');
+    expect(Object.keys(screenEnv(3240, 1863, 2))).not.toContain('SS_SCALE');
   });
 });
 
@@ -201,7 +201,7 @@ describe('the beacon block guestScreen (additive in version 3)', () => {
   });
 });
 
-describe('what the engine reports about its screen (fle_av_poll words 12 and 13, decision 0212)', () => {
+describe('what the engine reports about its screen (ss_av_poll words 12 and 13, decision 0212)', () => {
   const buf = (w: number, h: number): ArrayBuffer => {
     const b = new ArrayBuffer(AV_HEADER_BYTES + 32 * AV_WINDOW_BYTES);
     const dv = new DataView(b);
@@ -218,8 +218,8 @@ describe('what the engine reports about its screen (fle_av_poll words 12 and 13,
     expect(readAppView(buf(0, 0), 0)).toMatchObject({ screenW: 0, screenH: 0 });
   });
   it('the C header puts screen_w and screen_h at those offsets', () => {
-    expect(rt('fle_appview.c')).toContain(
-      'offsetof(fle_av_state, screen_w) == 48 && offsetof(fle_av_state, screen_h) == 52',
+    expect(rt('ss_appview.c')).toContain(
+      'offsetof(ss_av_state, screen_w) == 48 && offsetof(ss_av_state, screen_h) == 52',
     );
   });
   it('the one mode the page writes is accepted by the validator', () => {

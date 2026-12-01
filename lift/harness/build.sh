@@ -14,8 +14,8 @@ CC=${CC:-clang}
 mkdir -p "$OUT"
 
 # Generated code: -O0 so that every f_ function keeps its own entry hook.
-# -ffp-contract=off as required by fle_sse.h. The hook also sees runtime/ inline
-# helpers; trace.c counts only entries listed in fle_dispatch_table.
+# -ffp-contract=off as required by ss_sse.h. The hook also sees runtime/ inline
+# helpers; trace.c counts only entries listed in ss_dispatch_table.
 $CC -std=gnu11 -O0 -g -w -fno-builtin-fprintf -fno-builtin-fputs -ffp-contract=off -fPIE -I"$RT" \
     -finstrument-functions -c "$SRC" -o "$OUT/after.o"
 

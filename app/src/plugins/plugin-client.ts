@@ -101,7 +101,7 @@ export class PluginInstance {
         preroll: cfg.preroll ?? 0,
         prerollReset: cfg.prerollReset ?? 0,
         extraArgs: cfg.extraArgs ?? [],
-        env: cfg.env ?? ['FLE_VFS_SEED=/seed.tsv'],
+        env: cfg.env ?? ['SS_VFS_SEED=/seed.tsv'],
       };
       worker.post(init);
     });

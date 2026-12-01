@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "fle_runtime.h"
+#include "ss_runtime.h"
 #include "vst_host.h"
 #include "vst3a.h"
 
@@ -43,9 +43,9 @@ void vst3a_stream_qi(void)
     uint8_t b[16];
     st_calls[0]++;
     if (!R[2] || !R[8]) { R[0] = K_INVALID_ARG; return; }
-    for (int i = 0; i < 16; i++) b[i] = (uint8_t)fle_ld(R[2] + i, 1);
-    if (!memcmp(b, IID_FUnknown, 16) || !memcmp(b, IID_IBStream, 16)) { fle_st(R[8], 8, R[1]); R[0] = K_RESULT_OK; return; }
-    fle_st(R[8], 8, 0);
+    for (int i = 0; i < 16; i++) b[i] = (uint8_t)ss_ld(R[2] + i, 1);
+    if (!memcmp(b, IID_FUnknown, 16) || !memcmp(b, IID_IBStream, 16)) { ss_st(R[8], 8, R[1]); R[0] = K_RESULT_OK; return; }
+    ss_st(R[8], 8, 0);
     R[0] = K_NO_INTERFACE;
 }
 void vst3a_stream_addref(void) { st_calls[1]++; R[0] = 2; }
@@ -62,10 +62,10 @@ void vst3a_stream_read(void)
     if (n > want) n = want;
     memcpy((void *)(uintptr_t)R[2], s->data + s->pos, (size_t)n);
     s->pos += n;
-    if (R[9]) fle_st(R[9], 4, (uint32_t)n);
+    if (R[9]) ss_st(R[9], 4, (uint32_t)n);
     R[0] = K_RESULT_OK;
 }
-void vst3a_stream_write(void) { st_calls[4]++; if (R[9]) fle_st(R[9], 4, 0); R[0] = K_NOT_IMPL; }
+void vst3a_stream_write(void) { st_calls[4]++; if (R[9]) ss_st(R[9], 4, 0); R[0] = K_NOT_IMPL; }
 void vst3a_stream_seek(void)
 {
     mstream *s = me();
@@ -75,13 +75,13 @@ void vst3a_stream_seek(void)
     if (mode == 0) np = pos; else if (mode == 1) np = s->pos + pos; else if (mode == 2) np = s->size + pos; else { R[0] = K_INVALID_ARG; return; }
     if (np < 0) { R[0] = K_RESULT_FALSE; return; }
     s->pos = np;
-    if (R[9]) fle_st(R[9], 8, (uint64_t)np);
+    if (R[9]) ss_st(R[9], 8, (uint64_t)np);
     R[0] = K_RESULT_OK;
 }
 void vst3a_stream_tell(void)
 {
     st_calls[6]++;
     if (!R[2]) { R[0] = K_INVALID_ARG; return; }
-    fle_st(R[2], 8, (uint64_t)me()->pos);
+    ss_st(R[2], 8, (uint64_t)me()->pos);
     R[0] = K_RESULT_OK;
 }

@@ -856,7 +856,7 @@ export interface HzInfo {
   /** the fields of beacon version 3 (the server still accepts the other values of records stored earlier): the page measures the rate (auto) and passes no parameter */
   param: null;
   request: 'auto';
-  /** what the page put into FLE_DWM_HZ / FLE_DISPLAYSETTINGS_FREQUENCY (null: nothing — the engine runs at its own 60) */
+  /** what the page put into SS_DWM_HZ / SS_DISPLAYSETTINGS_FREQUENCY (null: nothing — the engine runs at its own 60) */
   engineEnvHz: number | null;
   /** the rate the engine is paced by: engineEnvHz, else the engine's default 60 */
   engineHz: number;

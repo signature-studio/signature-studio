@@ -3,8 +3,8 @@
 // usage: node merge_tables.mjs TABLES.txt ROWS.txt OUT.c
 //   TABLES.txt  PREFIX-tables.txt of `fe-lift lift FILE PREFIX --split-bytes N` (the dispatch table and the response table)
 //   ROWS.txt    extra rows "<0x pseudo-VA> <function>" (# starts a comment); the VA must be >= 0x7FF9_0000_0000 and unused
-// OUT.c gets fle_dispatch_table (VA -> function, sorted by VA), fle_dispatch_count and the response table fle_resp_table of TABLES.txt.
-// R, FL and X are not defined here: the runtime (fle_runtime.h with FLE_LOWREGS) defines them.
+// OUT.c gets ss_dispatch_table (VA -> function, sorted by VA), ss_dispatch_count and the response table ss_resp_table of TABLES.txt.
+// R, FL and X are not defined here: the runtime (ss_runtime.h with SS_LOWREGS) defines them.
 import fs from 'node:fs';
 
 const [tablesPath, rowsPath, outPath] = process.argv.slice(2);
@@ -25,7 +25,7 @@ let resp = null;
 const lines = fs.readFileSync(tablesPath, 'utf8').split('\n');
 let intab = false;
 for (const l of lines) {
-  if (l.startsWith('const fle_fn_entry fle_dispatch_table[]')) {
+  if (l.startsWith('const ss_fn_entry ss_dispatch_table[]')) {
     intab = true;
     continue;
   }
@@ -41,9 +41,9 @@ for (const l of lines) {
   }
 }
 {
-  const i = lines.findIndex((l) => l.startsWith('const fle_resp_entry fle_resp_table[] = {'));
+  const i = lines.findIndex((l) => l.startsWith('const ss_resp_entry ss_resp_table[] = {'));
   if (i < 0) throw new Error('no response table');
-  const j = lines.findIndex((l, k) => k >= i && l.startsWith('const uint64_t fle_resp_count'));
+  const j = lines.findIndex((l, k) => k >= i && l.startsWith('const uint64_t ss_resp_count'));
   if (j < 0) throw new Error('no response count');
   resp = lines.slice(i, j + 1).join('\n');
 }
@@ -65,13 +65,13 @@ if (rowsPath) {
   }
 }
 
-let s = '/* merged dispatch table of one module (lift/harness/vst/merge_tables.mjs) */\n#include "fle_runtime.h"\n#include "fle_sse.h"\n';
-s += '#include "fle_dispatch.h"\n#include "fle_modules.h"\n\n';
+let s = '/* merged dispatch table of one module (lift/harness/vst/merge_tables.mjs) */\n#include "ss_runtime.h"\n#include "ss_sse.h"\n';
+s += '#include "ss_dispatch.h"\n#include "ss_modules.h"\n\n';
 const sorted = [...rows].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 for (const name of new Set(sorted.map(([, n]) => n))) s += `void ${name}(void);\n`;
-s += '\nconst fle_fn_entry fle_dispatch_table[] = {\n';
+s += '\nconst ss_fn_entry ss_dispatch_table[] = {\n';
 for (const [va, name] of sorted) s += `    { UINT64_C(0x${va.toString(16)}), ${name} },\n`;
-s += `};\nconst uint64_t fle_dispatch_count = ${sorted.length};\n\n`;
+s += `};\nconst uint64_t ss_dispatch_count = ${sorted.length};\n\n`;
 s += resp + '\n';
 fs.writeFileSync(outPath, s);
 console.error(`merge_tables: ${sorted.length} dispatch rows`);

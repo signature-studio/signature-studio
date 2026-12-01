@@ -1,10 +1,10 @@
 /* Self-test of lift/harness/authenticode_claims.h (decision 0117). Links the virtual file system / registry / environment of the runtime (the claims table is in
- * fle_vfs.c) and nothing of the lifted code, so it builds and runs in seconds. Writes only into the directory that is its first argument (which must exist). The claims
+ * ss_vfs.c) and nothing of the lifted code, so it builds and runs in seconds. Writes only into the directory that is its first argument (which must exist). The claims
  * table is a process-wide singleton of at most 8 entries and only grows, so the checks run in one order: the refusals first (each must leave the table empty), then the
  * accepted files (each adds claims that stay). Stdout and stderr of the code under test are captured into files and read back.
  *
  *   cd lift && clang -std=gnu11 -O0 -g -Wall -Wextra -fPIE -I runtime -I harness \
- *       runtime/fle_vfs.c runtime/fle_reg.c runtime/fle_env.c runtime/fle_imports.c runtime/fle_modules.c runtime/fle_string.c \
+ *       runtime/ss_vfs.c runtime/ss_reg.c runtime/ss_env.c runtime/ss_imports.c runtime/ss_modules.c runtime/ss_string.c \
  *       harness/seeds/authenticode_claims_selftest.c -o $OUT/authenticode_claims_selftest && $OUT/authenticode_claims_selftest <existing empty dir>
  *
  * Prints "ok <name>" or "FAIL <name>" per check and "<n> failure(s)" last; the exit code is the number of failures (0 = all passed). Expected values are written from the
@@ -63,7 +63,7 @@ static void path_of(char *out, size_t cap, const char *name)
     snprintf(out, cap, "%s/%s", dir, name);
 }
 
-/* runs auth_claims_from_env(dll) with FLE_AUTH_CLAIMS = <dir>/<list> (or unset when list is NULL) and returns its result; the output of the call is in out/err */
+/* runs auth_claims_from_env(dll) with SS_AUTH_CLAIMS = <dir>/<list> (or unset when list is NULL) and returns its result; the output of the call is in out/err */
 static char *last_out, *last_err;
 static int run(const char *list, const char *dll)
 {
@@ -126,7 +126,7 @@ static void refused(const char *name, const char *text, const char *must_say)
     write_file("list.tsv", text, strlen(text));
     rc = run("list.tsv", "dll.bin");
     snprintf(label, sizeof label, "refused: %s", name);
-    check(rc == -1 && fle_trust_claim_count() == 0 && strstr(last_err, must_say) != NULL && strstr(last_out, "authenticode claims:") == NULL, label);
+    check(rc == -1 && ss_trust_claim_count() == 0 && strstr(last_err, must_say) != NULL && strstr(last_out, "authenticode claims:") == NULL, label);
     if (rc != -1 || strstr(last_err, must_say) == NULL) fprintf(stderr, "  rc %d err: %s\n", rc, last_err);
 }
 
@@ -149,14 +149,14 @@ int main(int argc, char **argv)
     check(strlen(dll_sha) == 64, "sha of the fake DLL is 64 hex digits");
 
     /* ---- off by default ---- */
-    check(run(NULL, "dll.bin") == 0 && last_out[0] == 0 && last_err[0] == 0 && fle_trust_claim_count() == 0, "FLE_AUTH_CLAIMS unset: returns 0, prints nothing, registers nothing");
+    check(run(NULL, "dll.bin") == 0 && last_out[0] == 0 && last_err[0] == 0 && ss_trust_claim_count() == 0, "SS_AUTH_CLAIMS unset: returns 0, prints nothing, registers nothing");
     setenv(AUTH_CLAIMS_ENV, "", 1);
-    check(auth_claims_from_env("dll.bin") == 0 && fle_trust_claim_count() == 0, "FLE_AUTH_CLAIMS empty: returns 0, registers nothing");
+    check(auth_claims_from_env("dll.bin") == 0 && ss_trust_claim_count() == 0, "SS_AUTH_CLAIMS empty: returns 0, registers nothing");
     unsetenv(AUTH_CLAIMS_ENV);
 
     /* ---- refusals: one broken thing each; nothing may be registered ---- */
     rc = run("missing.tsv", "dll.bin");
-    check(rc == -1 && strstr(last_err, "cannot open the claims file") && fle_trust_claim_count() == 0, "refused: a file that does not exist");
+    check(rc == -1 && strstr(last_err, "cannot open the claims file") && ss_trust_claim_count() == 0, "refused: a file that does not exist");
     refused("only comments", "# nothing\n\n# more\n", "holds no row");
     row(r1, sizeof r1, "x.exe", dll_sha, "ok", "ok", "Image Line NV", UNV, ISS, "0afc");
     {
@@ -221,7 +221,7 @@ int main(int argc, char **argv)
         strcat(text, r1);
     }
     refused("nine rows (the table holds eight)", text, "more than 8 rows");
-    /* attestation: the row for the file name of FLE_VIRTUAL_DLL_PATH is compared with the DLL the harness loads */
+    /* attestation: the row for the file name of SS_VIRTUAL_DLL_PATH is compared with the DLL the harness loads */
     {
         char other[65];
         memcpy(other, dll_sha, 65);
@@ -234,18 +234,18 @@ int main(int argc, char **argv)
     row(r1, sizeof r1, "FLEngine_x64.dll", dll_sha, "ok", "ok", "Image Line NV", UNV, ISS, "0afc");
     write_file("list.tsv", r1, strlen(r1));
     rc = run("list.tsv", "no-such-dll.bin");
-    check(rc == -1 && strstr(last_err, "cannot read the DLL the harness loads") && fle_trust_claim_count() == 0, "refused: the DLL the harness loads cannot be read to attest its row");
+    check(rc == -1 && strstr(last_err, "cannot read the DLL the harness loads") && ss_trust_claim_count() == 0, "refused: the DLL the harness loads cannot be read to attest its row");
 
     /* ---- accepted: the engine DLL (attested) and the host exe (not attested), in one file ---- */
-    row(r1, sizeof r1, "FLEngine_x64.dll", dll_sha, "ok", "ok", "Image Line NV", UNV, ISS, "0afc3aad2fa7d5b5e9c267ed4a67eb12");
-    row(r2, sizeof r2, "FL64.exe", "4c839f24da13885fef7190d81c792fe2a2e0248dcfce9cb5f400a48ae0520c65", "ok", "ok", "Image Line NV", UNV, ISS, "0afc3aad2fa7d5b5e9c267ed4a67eb12");
+    row(r1, sizeof r1, "FLEngine_x64.dll", dll_sha, "ok", "ok", "Image Line NV", UNV, ISS, "0afc3aad2fa7d5b5" "e9c267ed4a67eb12");
+    row(r2, sizeof r2, "FL64.exe", "4c839f24da13885fef7190d81c792fe2a2e0248dcfce9cb5f400a48ae0520c65", "ok", "ok", "Image Line NV", UNV, ISS, "0afc3aad2fa7d5b5" "e9c267ed4a67eb12");
     snprintf(text, sizeof text, "# a comment\n\n%s# another\n%s", r1, r2);
     write_file("good.tsv", text, strlen(text));
     rc = run("good.tsv", "dll.bin");
     check(rc == 0, "accepted: a good file registers and returns 0");
-    check(fle_trust_claim_count() == 2, "two claims are registered");
+    check(ss_trust_claim_count() == 2, "two claims are registered");
     check(strstr(last_out, "authenticode claims: C:\\Program Files\\Image-Line\\FL Studio 21\\FLEngine_x64.dll <- row 'FLEngine_x64.dll' established=yes") != NULL,
-          "the guest path is the directory of FLE_VIRTUAL_DLL_PATH plus the file name (engine)");
+          "the guest path is the directory of SS_VIRTUAL_DLL_PATH plus the file name (engine)");
     check(strstr(last_out, "authenticode claims: C:\\Program Files\\Image-Line\\FL Studio 21\\FL64.exe <- row 'FL64.exe' established=yes") != NULL, "the guest path of the host exe");
     check(strstr(last_out, "attested: the SHA-256 equals that of the DLL the harness loaded") != NULL, "the engine row is reported as attested");
     check(strstr(last_out, "NOT attested: the harness holds no copy of this file") != NULL, "the exe row is reported as NOT attested");
@@ -277,13 +277,13 @@ int main(int argc, char **argv)
             memset(stk, 0, sizeof stk);
             R[4] = (uint64_t)(uintptr_t)stk;
             R[1] = 0; R[2] = (uint64_t)(uintptr_t)guid; R[8] = (uint64_t)(uintptr_t)wvt; R[9] = 0; R[0] = 0xBAD;
-            fle_imp_WinVerifyTrust();
+            ss_imp_WinVerifyTrust();
             check(R[0] == 0, k == 0 ? "the runtime answers WinVerifyTrust 0 for the engine path registered by the harness" : "the runtime answers WinVerifyTrust 0 for the exe path registered by the harness");
         }
     }
     /* a second registration of the same file names: the runtime refuses the duplicate path (the table is filled once per process) */
     rc = run("good.tsv", "dll.bin");
-    check(rc == -1 && strstr(last_err, "the runtime refused the claim for") != NULL && fle_trust_claim_count() == 2, "registering the same paths again is refused by the runtime and adds nothing");
+    check(rc == -1 && strstr(last_err, "the runtime refused the claim for") != NULL && ss_trust_claim_count() == 2, "registering the same paths again is refused by the runtime and adds nothing");
 
     /* ---- rows that do not hold are registered as not established, with the reason ---- */
     row(r1, sizeof r1, "BadDigest.dll", "1111111111111111111111111111111111111111111111111111111111111111", "ng", "ok", "Image Line NV", UNV, ISS, "0afc");
@@ -296,7 +296,7 @@ int main(int argc, char **argv)
     }
     write_file("notheld.tsv", text, strlen(text));
     rc = run("notheld.tsv", "dll.bin");
-    check(rc == 0 && fle_trust_claim_count() == 5, "rows that do not hold are registered (3 more claims)");
+    check(rc == 0 && ss_trust_claim_count() == 5, "rows that do not hold are registered (3 more claims)");
     check(strstr(last_out, "row 'BadDigest.dll' established=NO (a_digest is ng") != NULL, "a_digest ng: not established, with the reason");
     check(strstr(last_out, "row 'BadSig.dll' established=NO (b_signature is ng") != NULL, "b_signature ng: not established, with the reason");
     check(strstr(last_out, "row 'NoName.dll' established=NO (a_digest and b_signature are ok, but the signer CN, issuer or serial number is missing") != NULL,

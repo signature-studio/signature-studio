@@ -6,7 +6,7 @@ import { CP_BYTES, CP_MAGIC, readCursorPicture } from '../../src/engine/cursor-p
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
 const rt = (f: string): string => fs.readFileSync(path.join(REPO, 'lift/runtime', f), 'utf8');
 
-/** the engine's memory with one structure of the layout fle_cursor_pic_state at `ptr` (the words; the name and the reason as NUL-terminated text) and the pixels after it: rgba_addr is their address */
+/** the engine's memory with one structure of the layout ss_cursor_pic_state at `ptr` (the words; the name and the reason as NUL-terminated text) and the pixels after it: rgba_addr is their address */
 function engineMemory(
   fields: Record<number, number>,
   texts: Record<number, string>,
@@ -24,21 +24,21 @@ function engineMemory(
   return { buffer, ptr };
 }
 
-describe('the layout of the picture is the one of lift/runtime/fle_appview.h (read from the files)', () => {
-  const h = rt('fle_appview.h'),
-    c = rt('fle_appview.c');
+describe('the layout of the picture is the one of lift/runtime/ss_appview.h (read from the files)', () => {
+  const h = rt('ss_appview.h'),
+    c = rt('ss_appview.c');
   it('the magic is FLCP and the structure is 256 bytes', () => {
-    expect(Number(/#define FLE_CP_MAGIC\s+(0x[0-9a-fA-F]+)u?/.exec(h)?.[1])).toBe(CP_MAGIC);
+    expect(Number(/#define SS_CP_MAGIC\s+(0x[0-9a-fA-F]+)u?/.exec(h)?.[1])).toBe(CP_MAGIC);
     expect(CP_BYTES).toBe(256);
-    expect(c).toContain('sizeof(fle_cursor_pic_state) == 256');
+    expect(c).toContain('sizeof(ss_cursor_pic_state) == 256');
   });
   it('the C file asserts the offsets this reader uses', () => {
     expect(c).toMatch(
-      /offsetof\(fle_cursor_pic_state, ordinal\) == 36 && offsetof\(fle_cursor_pic_state, rgba_addr\) == 56 && offsetof\(fle_cursor_pic_state, raw_addr\) == 60 && offsetof\(fle_cursor_pic_state, name\) == 64 && offsetof\(fle_cursor_pic_state, why\) == 128/,
+      /offsetof\(ss_cursor_pic_state, ordinal\) == 36 && offsetof\(ss_cursor_pic_state, rgba_addr\) == 56 && offsetof\(ss_cursor_pic_state, raw_addr\) == 60 && offsetof\(ss_cursor_pic_state, name\) == 64 && offsetof\(ss_cursor_pic_state, why\) == 128/,
     );
   });
   it('the struct declares the words in the order the reader assumes', () => {
-    const st = /typedef struct \{([^}]*)\} fle_cursor_pic_state;/.exec(h)?.[1] ?? '';
+    const st = /typedef struct \{([^}]*)\} ss_cursor_pic_state;/.exec(h)?.[1] ?? '';
     const words = st.replace(/\/\*.*?\*\//g, '').replace(/\s+/g, ' ');
     expect(words).toContain(
       'uint32_t magic, ok, handle, width, height, hot_x, hot_y, cursor_id; uint32_t named, ordinal, invert, alpha, transparent, opaque, rgba_addr, raw_addr; char name[64]; char why[128];',

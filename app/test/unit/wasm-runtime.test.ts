@@ -111,7 +111,7 @@ function makeRuntime(overrides: Partial<ConstructorParameters<typeof WasmRuntime
   );
   const rt = new WasmRuntime({
     args: ['/data/FLEngine_x64.dll'],
-    env: { FLE_DWM_HZ: '240', LANG: 'en-US' },
+    env: { SS_DWM_HZ: '240', LANG: 'en-US' },
     hostFiles,
     xmod,
     stdout: (l) => out.push(l),
@@ -183,8 +183,8 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       while (u8[e] !== 0) e++;
       return new TextDecoder().decode(u8.slice(p, e));
     };
-    expect([decStr(p0), decStr(p1)]).toEqual(['FLE_DWM_HZ=240', 'LANG=en-US']);
-    expect(envBytes).toBe('FLE_DWM_HZ=240\0LANG=en-US\0'.length);
+    expect([decStr(p0), decStr(p1)]).toEqual(['SS_DWM_HZ=240', 'LANG=en-US']);
+    expect(envBytes).toBe('SS_DWM_HZ=240\0LANG=en-US\0'.length);
 
     // clock_time_get
     expect(wasi.clock_time_get!(0, 0n, 800)).toBe(0);
@@ -195,7 +195,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(exits).toEqual([42]);
   });
 
-  it('implements fle_js_collate, fle_js_normalize, fle_js_reg_*, and refreshes views after emscripten_resize_heap', async () => {
+  it('implements ss_js_collate, ss_js_normalize, ss_js_reg_*, and refreshes views after emscripten_resize_heap', async () => {
     const saved = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
     const written: Uint8Array[] = [];
     const { rt, attachRefs } = makeRuntime({
@@ -210,12 +210,12 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     expect(memory.buffer.byteLength).toBeGreaterThanOrEqual(3 * 65536);
 
     const hiBase = 2 * 65536 + 64; // inside newly grown page
-    expect(env.fle_js_reg_saved!(hiBase, 16)).toBe(4);
+    expect(env.ss_js_reg_saved!(hiBase, 16)).toBe(4);
     expect([...new Uint8Array(memory.buffer, hiBase, 4)]).toEqual([0xde, 0xad, 0xbe, 0xef]);
-    env.fle_js_reg_put!(hiBase, 4);
+    env.ss_js_reg_put!(hiBase, 4);
     expect([...written[0]!]).toEqual([0xde, 0xad, 0xbe, 0xef]);
 
-    // fle_js_collate (numeric sort flag=8: "track 2" < "track 10")
+    // ss_js_collate (numeric sort flag=8: "track 2" < "track 10")
     const putUtf16 = (addr: number, s: string) => {
       const b = new Uint8Array(memory.buffer);
       for (let i = 0; i < s.length; i++) {
@@ -226,17 +226,17 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
     };
     putUtf16(hiBase + 100, 'track 2');
     putUtf16(hiBase + 200, 'track 10');
-    expect(env.fle_js_collate!(8, hiBase + 100, 7, hiBase + 200, 8)).toBe(1); // CSTR_LESS_THAN
+    expect(env.ss_js_collate!(8, hiBase + 100, 7, hiBase + 200, 8)).toBe(1); // CSTR_LESS_THAN
 
-    // fle_js_normalize (NFC=1: "e\u0301" -> "\u00e9")
+    // ss_js_normalize (NFC=1: "e\u0301" -> "\u00e9")
     putUtf16(hiBase + 300, 'e\u0301');
-    const outLen = env.fle_js_normalize!(1, hiBase + 300, 2, hiBase + 400, 8);
+    const outLen = env.ss_js_normalize!(1, hiBase + 300, 2, hiBase + 400, 8);
     expect(outLen).toBe(1);
     const outU8 = new Uint8Array(memory.buffer);
     expect(outU8[hiBase + 400]! | (outU8[hiBase + 401]! << 8)).toBe(0x00e9);
   });
 
-  it('implements all audio SAB transport imports (fle_js_init, fle_js_publish, fle_js_consumed, fle_js_state)', async () => {
+  it('implements all audio SAB transport imports (ss_js_init, ss_js_publish, ss_js_consumed, ss_js_state)', async () => {
     const g = globalThis as unknown as {
       ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
       fleAudioWorkerState?: () => { publishes: number; unlocks: unknown[] };
@@ -250,30 +250,30 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       const { rt, attachRefs } = makeRuntime();
       const { memory } = await attachRefs(makeSharedMemModule());
       const env = rt.imports.env as Record<string, (...a: unknown[]) => number>;
-      expect(env.fle_js_init!()).toBe(1);
-      env.fle_js_state!(1, 48000);
+      expect(env.ss_js_init!()).toBe(1);
+      env.ss_js_state!(1, 48000);
       const hdr = new Int32Array(sab, 0, 32);
       expect(Atomics.load(hdr, 2)).toBe(1);
       expect(Atomics.load(hdr, 3)).toBe(48000);
       // Publish 2 stereo frames from WASM memory
       const f32 = new Float32Array(memory.buffer, 1024, 4);
       f32.set([0.25, -0.25, 0.5, -0.5]);
-      env.fle_js_publish!(1024, 2, 0, 48000);
+      env.ss_js_publish!(1024, 2, 0, 48000);
       expect(Atomics.load(hdr, 1)).toBe(2);
       const outRing = new Float32Array(sab, dataOffset, 4);
       expect([...outRing]).toEqual([0.25, -0.25, 0.5, -0.5]);
       expect(g.fleAudioWorkerState?.().publishes).toBe(1);
       Atomics.store(hdr, 0, 2);
-      expect(env.fle_js_consumed!()).toBe(2);
+      expect(env.ss_js_consumed!()).toBe(2);
     } finally {
       g.ssAudioSab = prev;
     }
   });
 
-  it('suspends and resumes a real WebAssembly __main_argc_argv frame across fle_idle_wait via JSPI with zero glue', async () => {
+  it('suspends and resumes a real WebAssembly __main_argc_argv frame across ss_idle_wait via JSPI with zero glue', async () => {
     if (!hasJspi()) return;
-    // Module: imports env.fle_idle_wait(f64, f64) -> f64; exports memory(1) + __main_argc_argv(i32, i32) -> i32
-    // __main_argc_argv calls fle_idle_wait(123.0, 456.0) and converts returned f64 to i32!
+    // Module: imports env.ss_idle_wait(f64, f64) -> f64; exports memory(1) + __main_argc_argv(i32, i32) -> i32
+    // __main_argc_argv calls ss_idle_wait(123.0, 456.0) and converts returned f64 to i32!
     const f64Bytes = (v: number): number[] => {
       const b = new ArrayBuffer(8);
       new DataView(b).setFloat64(0, v, true);
@@ -286,7 +286,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       0x44,
       ...f64Bytes(456.0),
       0x10,
-      0x00, // call env.fle_idle_wait
+      0x00, // call env.ss_idle_wait
       0xaa, // i32.trunc_f64_s
       0x0b,
     ];
@@ -301,7 +301,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
         0,
         0,
         ...sec(1, [2, 0x60, 2, 0x7c, 0x7c, 1, 0x7c, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
-        ...sec(2, [1, ...str('env'), ...str('fle_idle_wait'), 0, 0]),
+        ...sec(2, [1, ...str('env'), ...str('ss_idle_wait'), 0, 0]),
         ...sec(3, [1, 1]),
         ...sec(5, [1, 0, 1]),
         ...sec(7, [2, ...str('memory'), 2, 0, ...str('__main_argc_argv'), 0, 1]),

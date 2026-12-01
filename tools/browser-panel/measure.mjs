@@ -20,7 +20,7 @@
 //   boundsRect: the last put_Bounds of the engine's log (its bounds and origin=X,Y of the window: the guest's pixels) in the same frame, at the desktop's scale. A window whose origin is negative (the list pane: x -5) is placed at its negative origin, and the face is clipped to the desktop (its rectangle is not).
 //   boundsMatch: true when iframeCount >= 1 and each of x, y, w, h of iframeRect and boundsRect differs by at most 2 CSS px.
 //   browserComponents: the number of 8-connected groups of the pixels of the rectangle that are not the background colour (the most common of the four corners' colours), with at least 16 pixels.
-//   webview2Lines: the number of the engine's log lines that begin with "webview2: " (fle_webview2.c: what FLEngine hands to the WebView2 model; the engine's stderr, window.__app.engineLog()).
+//   webview2Lines: the number of the engine's log lines that begin with "webview2: " (ss_webview2.c: what FLEngine hands to the WebView2 model; the engine's stderr, window.__app.engineLog()).
 //   webview2Methods: the names of the methods in those lines, in the order of their first appearance, each once (the fire lines are not methods: they are left out). The lines themselves go to stderr (the record of #1355). Judged: only that CreateCoreWebView2EnvironmentWithOptions is in it.
 //   webview2Fired: the event names of the fire lines (`webview2: fire <event> ...`, the events the model called on the page's handlers), in the order of their first appearance, each once. Judged: NavigationCompleted is in it.
 //   navigateCalls: the number of the lines of Navigate, NavigateToString, ExecuteScript, PostWebMessageAsJson and PostWebMessageAsString (what FL hands to the WebView2 for a page). Not judged (the record of #1355).
