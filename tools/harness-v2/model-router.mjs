@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
+export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v2:llm-review:changes-requested -->';
 export const MAX_FAILED_ATTEMPTS = 2;
 
 const FAST_TIER_LABELS = new Set(['docs', 'chore', 'copy', 'style']);
@@ -32,26 +33,58 @@ export function countFailedAttempts(comments = []) {
   return count;
 }
 
-export function extractReviewFeedback(comments = []) {
-  if (!Array.isArray(comments)) return [];
+export function extractReviewFeedback(comments = [], prReviews = []) {
   const out = [];
-  for (const c of comments) {
-    if (c?.user?.type === 'Bot') continue;
-    const body = typeof c?.body === 'string' ? c.body.trim() : '';
-    if (!body) continue;
-    if (
-      body.startsWith('<!-- project-bridge:') ||
-      body.startsWith('<!-- harness-v2:') ||
-      body.startsWith('落ちた:') ||
-      body.startsWith('時間切れで取り消された:')
-    ) {
-      continue;
+  if (Array.isArray(comments)) {
+    for (const c of comments) {
+      const body = typeof c?.body === 'string' ? c.body.trim() : '';
+      if (!body) continue;
+      const isLlmChangesRequested = body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
+      if (c?.user?.type === 'Bot' && !isLlmChangesRequested) continue;
+      if (
+        !isLlmChangesRequested &&
+        (
+          body.startsWith('<!-- project-bridge:') ||
+          body.startsWith('<!-- harness-v2:') ||
+          body.startsWith('落ちた:') ||
+          body.startsWith('時間切れで取り消された:')
+        )
+      ) {
+        continue;
+      }
+      const cleanedBody = isLlmChangesRequested
+        ? body.slice(LLM_REVIEW_CHANGES_REQUESTED_MARKER.length).trim()
+        : body;
+      if (!cleanedBody) continue;
+      out.push({
+        author: c?.user?.login ?? 'reviewer',
+        createdAt: c.created_at ?? c.createdAt ?? '',
+        excerpt: cleanedBody.split('\n').slice(0, 20).join('\n').slice(0, 1500),
+      });
     }
-    out.push({
-      author: c?.user?.login ?? 'reviewer',
-      createdAt: c.created_at ?? c.createdAt ?? '',
-      excerpt: body.split('\n').slice(0, 20).join('\n').slice(0, 1500),
-    });
+  }
+  if (Array.isArray(prReviews) && prReviews.length > 0) {
+    let latestVerdict = null;
+    for (const r of prReviews) {
+      const state = String(r?.state ?? '').toUpperCase();
+      if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
+      if (!latestVerdict || Number(r?.id ?? 0) >= Number(latestVerdict.id ?? 0)) {
+        latestVerdict = r;
+      }
+    }
+    if (latestVerdict && String(latestVerdict.state ?? '').toUpperCase() === 'CHANGES_REQUESTED') {
+      const rawBody = typeof latestVerdict.body === 'string' ? latestVerdict.body.trim() : '';
+      const cleanedBody = rawBody.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER)
+        ? rawBody.slice(LLM_REVIEW_CHANGES_REQUESTED_MARKER.length).trim()
+        : rawBody;
+      if (cleanedBody) {
+        out.push({
+          author: latestVerdict?.user?.login ?? 'pr-reviewer',
+          createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
+          excerpt: cleanedBody.split('\n').slice(0, 20).join('\n').slice(0, 1500),
+        });
+      }
+    }
   }
   return out.slice(-5);
 }
@@ -193,10 +226,11 @@ function main(argv) {
     return 0;
   }
   if (cmd === 'handoff') {
-    const [issueNumber = '0', attempt = '2', tier = 'escalated', commentsFile = ''] = rest;
+    const [issueNumber = '0', attempt = '2', tier = 'escalated', commentsFile = '', prReviewsFile = ''] = rest;
     const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
+    const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
     const failedText = extractFailedSummaries(comments).map((s) => `### Failed Attempt (${s.createdAt})\n${s.excerpt}`).join('\n\n');
-    const feedbackText = extractReviewFeedback(comments).map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`).join('\n\n');
+    const feedbackText = extractReviewFeedback(comments, prReviews).map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`).join('\n\n');
     const summaries = [failedText, feedbackText].filter(Boolean).join('\n\n');
     const md = buildHandoffMarkdown({
       issueNumber,
@@ -209,7 +243,7 @@ function main(argv) {
     process.stdout.write(md);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON]\n');
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON]\n');
   return 2;
 }
 

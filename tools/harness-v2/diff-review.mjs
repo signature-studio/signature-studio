@@ -49,7 +49,7 @@ const UNAUTHORIZED_UI_TS_RE =
 const PIXEL_COPY_RE =
   /^\+[^+].*(?:\b(?:createImageData|getImageData|putImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)\s*\(|\bnew\s+ImageData\s*\(|\b(?:willReadFrequently|(?:fle|ss)_b2d_flush)\b|getContext\s*\(\s*['"]2d['"]|b2d-skia)/;
 // L-104: Signature Studio naming normalization (Phase A+B) — forbid product-owned legacy FL identifiers & filenames while preserving immutable guest-PE boundary strings
-const LEGACY_FL_NAME_RE =
+export const LEGACY_FL_NAME_RE =
   /fl-studio-web|fl-web-(?:assets|cache|artifacts)|fl\.cabbagelettuce\.com|FL Studio [Ww]eb|FL Studio asks:|\.flpack(?:[^A-Za-z0-9_]|$)|(?:^|[^A-Za-z0-9_])(?:fl-Oz|fl-engine-Oz|fl-engine|fl-render|fl-asset(?:-write)?|fl-probe-|data-fl-webview2|__flWorker|emscripten-fruity-v1|flpack1|flseedp1|FLSEEDP1|FLPK|fle-out|fle-open-url|fleAudioSab|FL_ASSETS_DIR|FL_PERF_LOG|flengine6\.wasm|extract-fl\.mjs|fl-installer|FruityEngine|FruityOptions|FruityHints|--fruity-hints|lastFle|PERF_EXIT_LAST_FLE_MAX|fle_[A-Za-z0-9_]+|FLE_[A-Z0-9_]+|fe-(?:build|decode|interp|pe|rt-rust|wasmgen)|fe_(?:build|decode|interp|pe|rt_rust|wasmgen)|--fle-args|rust-fe-build)(?:[^A-Za-z0-9_]|$)|\/fl\/(?:state|cache|license)(?:[^A-Za-z0-9_]|$)|fle: restart-requested|(?:["'`^]|\[err\] )fruity: /;
 const LEGACY_FL_PATH_RE = /(?:^|\/)(?:fle_|fe-|fruity|extract-fl|fl-installer)/;
 const LEGACY_FL_SKIP_FILES = new Set([

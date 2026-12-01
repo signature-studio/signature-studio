@@ -190,9 +190,10 @@ done
 ok "engine-build.yml gates boot elapsedMs <= 15000" "$(grep -c 'elapsedMs <= 15000' "$WF/engine-build.yml")" 1
 ok "engine-build.yml gates startStalls == 0" "$(grep -c 'startStalls // 0' "$WF/engine-build.yml")" 1
 
-# 9. Zero add-mask and zero python commands across all workflows & composite actions
+# 9. Zero add-mask, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
 ok "workflows & actions: zero add-mask" "$(grep -cF 'add-mask' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "workflows & actions: zero python commands" "$(grep -cE '(^|[^a-zA-Z0-9_])python3?(\s|$)' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
+ok "workflows: opencode run avoids \$(cat ...) CLI arg (uses stdin)" "$(grep -cE 'opencode run.*\$\(cat' "$WF"/*.yml | awk -F: '{s+=$2} END{print s}')" 0
 
 # 10. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do

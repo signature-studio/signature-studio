@@ -72,7 +72,7 @@ jobs:
           cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; }
           trap cleanup EXIT
           node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc
-          if ! opencode run --agent reviewer "$(cat "$RUNNER_TEMP/review-prompt.md")" > "$RUNNER_TEMP/raw-review.txt" 2> "$RUNNER_TEMP/review-stderr.log" < /dev/null; then
+          if ! opencode run --agent reviewer < "$RUNNER_TEMP/review-prompt.md" > "$RUNNER_TEMP/raw-review.txt" 2> "$RUNNER_TEMP/review-stderr.log"; then
             tail -n 80 "$RUNNER_TEMP/review-stderr.log" >&2 || true
             exit 1
           fi

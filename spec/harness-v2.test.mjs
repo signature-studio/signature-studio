@@ -6,7 +6,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildEndpoint, parseAccountId, readEndpoint } from '../tools/harness-v2/read-endpoint.mjs';
-import { ATTEMPT_MARKER, buildHandoffMarkdown, countFailedAttempts, detectLayer, routeTask } from '../tools/harness-v2/model-router.mjs';
+import {
+  ATTEMPT_MARKER,
+  LLM_REVIEW_CHANGES_REQUESTED_MARKER,
+  buildHandoffMarkdown,
+  countFailedAttempts,
+  detectLayer,
+  extractReviewFeedback,
+  routeTask,
+} from '../tools/harness-v2/model-router.mjs';
 import { formatMarkdown, findCoinedJpJargon, parseStatusLines, reviewDiff } from '../tools/harness-v2/diff-review.mjs';
 import { CONFIG_PATH, DICT_PATH, PINNED_TEXTLINT_PACKAGES, filterDocTargets } from '../tools/harness-v2/doc-lint.mjs';
 import { reconcileState } from '../tools/harness-v2/reconcile.mjs';
@@ -27,10 +35,14 @@ import {
   REVIEW_BOT_LOGIN,
   WORKER_BOT_LOGIN,
   evaluateAutoMerge,
+  isCodeQlCheck,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
+  MAX_PLAN_CHARS,
   PM_MARKER,
+  buildPmPrompt,
   checkBudget,
+  clipPlanMd,
   extractSingleAcceptCommand,
   validatePmPlan,
 } from '../tools/harness-v2/pm-triage.mjs';
@@ -105,6 +117,71 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   const md = buildHandoffMarkdown({ issueNumber: 1386, attempt: 2, tier: 'escalated', failReason: 'trap in python312' });
   assert.match(md, /Issue #1386/);
   assert.match(md, /trap in python312/);
+
+  // LLM review CHANGES_REQUESTED comments & PR reviews must survive bot filtering into .handoff.md
+  const reviewComments = [
+    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:status:in-progress --> started' },
+    { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: '<!-- project-bridge:run -->' },
+    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:attempt:pr-opened --> PR opened' },
+    {
+      user: { type: 'Bot', login: 'github-actions[bot]' },
+      created_at: '2026-12-01T18:00:00Z',
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606: missing test`,
+    },
+  ];
+  assert.equal(countFailedAttempts(reviewComments), 0);
+  const extractedCommentOnly = extractReviewFeedback(reviewComments);
+  assert.equal(extractedCommentOnly.length, 1);
+  assert.equal(extractedCommentOnly[0].author, 'github-actions[bot]');
+  assert.ok(!extractedCommentOnly[0].excerpt.includes(LLM_REVIEW_CHANGES_REQUESTED_MARKER));
+  assert.match(extractedCommentOnly[0].excerpt, /requested changes on PR #1606/);
+
+  const prReviewsChanges = [
+    { id: 1, state: 'APPROVED', user: { login: 'github-actions[bot]' }, body: 'LGTM', submitted_at: '2026-12-01T17:00:00Z' },
+    {
+      id: 2,
+      state: 'CHANGES_REQUESTED',
+      user: { login: 'github-actions[bot]' },
+      body: '## Automated LLM Code Review: CHANGES REQUESTED\n\n### Blocking Findings\n- `app/src/main.ts`: missing guard',
+      submitted_at: '2026-12-01T18:05:00Z',
+    },
+  ];
+  const extractedWithPrReview = extractReviewFeedback(reviewComments, prReviewsChanges);
+  assert.equal(extractedWithPrReview.length, 2);
+  assert.match(extractedWithPrReview[1].excerpt, /Blocking Findings/);
+  assert.match(extractedWithPrReview[1].excerpt, /missing guard/);
+
+  // Latest APPROVED supersedes earlier CHANGES_REQUESTED in prReviews
+  const prReviewsResolved = [
+    ...prReviewsChanges,
+    { id: 3, state: 'APPROVED', user: { login: 'github-actions[bot]' }, body: 'Fixed', submitted_at: '2026-12-01T19:00:00Z' },
+  ];
+  assert.equal(extractReviewFeedback([], prReviewsResolved).length, 0);
+
+  const feedbackSummary = extractedWithPrReview
+    .map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`)
+    .join('\n\n');
+  const reviewHandoff = buildHandoffMarkdown({ issueNumber: 1606, attempt: 1, tier: 'standard', priorSummary: feedbackSummary });
+  assert.match(reviewHandoff, /## Prior Attempt Notes \/ Comments/);
+  assert.match(reviewHandoff, /missing guard/);
+
+  // CLI handoff accepts optional 5th prReviewsFile argument
+  const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-handoff-'));
+  try {
+    const commentsPath = path.join(tmpDir, 'comments.json');
+    const reviewsPath = path.join(tmpDir, 'pr-reviews.json');
+    fs.writeFileSync(commentsPath, JSON.stringify(reviewComments));
+    fs.writeFileSync(reviewsPath, JSON.stringify(prReviewsChanges));
+    const cliOut = execFileSync(
+      process.execPath,
+      [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'handoff', '1606', '1', 'standard', commentsPath, reviewsPath],
+      { encoding: 'utf8' },
+    );
+    assert.match(cliOut, /requested changes on PR #1606/);
+    assert.match(cliOut, /Blocking Findings/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('diff-review: blocks OPFS bypass, gating expectFail tampering, test deletion, hardcoded 120 FPS, and self-grading guard edits', () => {
@@ -709,6 +786,56 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   });
   assert.equal(protectedHarnessSkip.action, 'skip');
   assert.match(protectedHarnessSkip.reason, /protected/);
+
+  // CodeQL matrix Analyze (*) checks must be recognized by isCodeQlCheck and arm-auto rather than deadlocking in wait
+  for (const name of ['CodeQL', 'Analyze (actions)', 'Analyze (c-cpp)', 'Analyze (javascript-typescript)', 'Analyze (rust)']) {
+    assert.equal(isCodeQlCheck(name), true, `${name} should be recognized as CodeQL`);
+  }
+  for (const name of [CHECK_TIER0, 'Auto-Merge Gate (app-ci)', 'Some Other Check']) {
+    assert.equal(isCodeQlCheck(name), false, `${name} should NOT be treated as CodeQL`);
+  }
+
+  const armAnalyzeMatrix = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('CodeQL', 99),
+      { id: 101, name: 'Analyze (rust)', status: 'in_progress', conclusion: null },
+      { id: 102, name: 'Analyze (javascript-typescript)', status: 'queued', conclusion: null },
+    ],
+  });
+  assert.equal(armAnalyzeMatrix.action, 'arm-auto');
+
+  const blockAnalyzeFailure = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('CodeQL', 99),
+      { id: 101, name: 'Analyze (rust)', status: 'completed', conclusion: 'failure' },
+    ],
+  });
+  assert.equal(blockAnalyzeFailure.action, 'block');
+
+  const waitOtherPending = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      { id: 103, name: 'Some Other Check', status: 'in_progress', conclusion: null },
+    ],
+  });
+  assert.equal(waitOtherPending.action, 'wait');
 });
 
 test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement, and single-line accept block', () => {
@@ -776,4 +903,57 @@ test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement,
   assert.equal(good.issues[0].type, 'Task');
   assert.deepEqual(good.issues[0].blocked_by, [1599]);
   assert.ok(good.issues[0].body.includes(PM_MARKER));
+
+  // L-104: reject retired FL identifiers in title/body/accept while allowing legitimate guest/plugin names with ss-Oz
+  const retiredAccept = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Bundle check task',
+      issues: [{ title: 'Verify extracted bundle layout for built-in plugins', size: 'M', body: '## Goal\nCheck\n```accept\ntest -d "$PWD/lift/out-app/bundle/raw/fl-Oz"\n```' }],
+    },
+    { openIssues: [], closedIssues: [], nowMs },
+  );
+  assert.equal(retiredAccept.ok, false);
+  assert.match(retiredAccept.error, /L-104|retired legacy/);
+
+  const retiredTitle = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Build task',
+      issues: [{ title: 'Update fl-engine pipeline with fe-build wrapper', size: 'M', body: validBody }],
+    },
+    { openIssues: [], closedIssues: [], nowMs },
+  );
+  assert.equal(retiredTitle.ok, false);
+  assert.match(retiredTitle.error, /L-104|retired legacy/);
+
+  const guestAllowlistedOk = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Guest plugin task',
+      issues: [{
+        title: 'Builtin plugins fl-keys fl-slayer fruity-scratcher parity',
+        size: 'L',
+        body: '## Goal\nVerify fl-studio-mobile-rack-fx and Plugins\\Fruity\\Generators\\ for FL Studio compatibility in lift/out-app/bundle/raw/ss-Oz.\n```accept\ntest -d "$PWD/lift/out-app/bundle/raw/ss-Oz"\n```',
+      }],
+    },
+    { openIssues: [], closedIssues: [], nowMs },
+  );
+  assert.equal(guestAllowlistedOk.ok, true);
+
+  // buildPmPrompt preserves tail headings of a 22k-char planMd and tail of a 9k-char instructionsTail
+  const longPlan = `${'P'.repeat(21900)}\n## タスクの粒度\n## ③ 着手の順と時期\n## ④ 更新の記録\n`;
+  const longInst = `${'I'.repeat(8950)}\nL-108\t2026-12-01\tkeep atomic replacement\n`;
+  const prompt = buildPmPrompt({ planMd: longPlan, instructionsTail: longInst, snapshot: {} });
+  assert.match(prompt, /## タスクの粒度/);
+  assert.match(prompt, /## ③ 着手の順と時期/);
+  assert.match(prompt, /## ④ 更新の記録/);
+  assert.match(prompt, /L-108\t2026-12-01\tkeep atomic replacement/);
+
+  // clipPlanMd middle-truncates only when exceeding MAX_PLAN_CHARS (40,000)
+  const overPlan = `HEAD_MARKER_${'X'.repeat(MAX_PLAN_CHARS + 500)}_TAIL_MARKER`;
+  const clipped = clipPlanMd(overPlan);
+  assert.ok(clipped.startsWith('HEAD_MARKER_'));
+  assert.ok(clipped.endsWith('_TAIL_MARKER'));
+  assert.match(clipped, /middle truncated/);
 });

@@ -80,7 +80,7 @@ jobs:
           cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; }
           trap cleanup EXIT
           node tools/harness-v2/llm-review.mjs write-readonly-config pm "$PM_MODEL" .opencode/opencode.jsonc
-          if ! opencode run --agent pm "$(cat "$RUNNER_TEMP/pm-prompt.md")" > "$RUNNER_TEMP/pm-out/raw-plan.txt" 2> "$RUNNER_TEMP/pm-stderr.log" < /dev/null; then
+          if ! opencode run --agent pm < "$RUNNER_TEMP/pm-prompt.md" > "$RUNNER_TEMP/pm-out/raw-plan.txt" 2> "$RUNNER_TEMP/pm-stderr.log"; then
             tail -n 80 "$RUNNER_TEMP/pm-stderr.log" >&2 || true
             exit 1
           fi

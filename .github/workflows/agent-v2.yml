@@ -31,6 +31,7 @@ concurrency:
 jobs:
   select-and-route:
     name: Select target, route model tier & check 2-failure breaker
+    if: "github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- project-bridge:run')"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -98,6 +99,7 @@ jobs:
     permissions:
       contents: read
       issues: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -142,9 +144,15 @@ jobs:
           if git fetch origin "refs/heads/agent/issue-$ISSUE:refs/remotes/origin/agent/issue-$ISSUE" 2>/dev/null; then
             git merge --no-edit --no-gpg-sign "origin/agent/issue-$ISSUE" || { git merge --abort; git checkout -B "agent/issue-$ISSUE" origin/main; }
           fi
-          has_feedback=$(jq '[.[] | select(.user.type != "Bot") | .body // "" | select(length > 0)] | length' "$RUNNER_TEMP/comments.json")
-          if [ "$attempts" -gt 0 ] || [ "$has_feedback" -gt 0 ]; then
-            node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" > .handoff.md
+          pr_num=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty' || true)
+          echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
+          if [ -n "$pr_num" ]; then
+            gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json" || echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
+          fi
+          has_feedback=$(jq '[.[] | select(.user.type != "Bot" or ((.body // "") | startswith("<!-- harness-v2:llm-review:changes-requested -->"))) | .body // "" | select(length > 0)] | length' "$RUNNER_TEMP/comments.json")
+          has_pr_changes=$(jq '[.[] | select(.state == "CHANGES_REQUESTED" or .state == "APPROVED")] | if length > 0 and .[-1].state == "CHANGES_REQUESTED" then 1 else 0 end' "$RUNNER_TEMP/pr-reviews.json")
+          if [ "$attempts" -gt 0 ] || [ "$has_feedback" -gt 0 ] || [ "$has_pr_changes" -gt 0 ]; then
+            node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
           fi
           node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" || printf 'accept: true\n' > "$RUNNER_TEMP/task-accept.md"
       - name: Install app dependencies (cached)
@@ -180,7 +188,7 @@ jobs:
             fi
           } > "$RUNNER_TEMP/prompt.md"
           rc=0
-          opencode run --agent worker "$(cat "$RUNNER_TEMP/prompt.md")" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" < /dev/null || rc=$?
+          opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" || rc=$?
           rm -rf .opencode .handoff.md
           if [ "$rc" -ne 0 ] && git diff --quiet origin/main...HEAD; then
             echo "worker: opencode crashed (exit $rc) with zero commits; failing fast"

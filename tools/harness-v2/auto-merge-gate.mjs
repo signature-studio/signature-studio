@@ -115,7 +115,8 @@ export function summarizeReviews(reviews = [], headSha = '') {
 }
 
 export function isCodeQlCheck(name = '') {
-  return /codeql/i.test(String(name));
+  const s = String(name).trim();
+  return /codeql/i.test(s) || /^Analyze \([^)]+\)$/i.test(s);
 }
 
 export function isAutoMergeCheck(name = '', selfCheckName = '') {
