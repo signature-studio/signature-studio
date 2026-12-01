@@ -33,9 +33,9 @@ const VIEW = `(() => {
   const a = window.__app ?? null;
   const c = document.querySelector('#desktop canvas[data-desk]');
   const cr = c ? c.getBoundingClientRect() : null;
-  const screen = /guest screen (\\d+)x(\\d+)/.exec(document.getElementById('canvas-info')?.textContent ?? '');
+  const screen = a && a.screen && a.screen.guest ? [a.screen.guest.width, a.screen.guest.height] : null;
   return { now: performance.now(), dpr: window.devicePixelRatio, inner: [window.innerWidth, window.innerHeight], modal: r ? { left: r.left, top: r.top, width: r.width, height: r.height } : null, styled, bars, state: a ? a.state : null, timeline: a ? a.timeline : {},
-    canvas: cr ? { left: cr.left, top: cr.top, width: cr.width, height: cr.height } : null, screen: screen ? [Number(screen[1]), Number(screen[2])] : null };
+    canvas: cr ? { left: cr.left, top: cr.top, width: cr.width, height: cr.height } : null, screen };
 })()`;
 
 // read by the page at every change of the modal's bars or the engine's state (once a frame, until the scenario stops it): the moments are the page's own, not the sampler's. logLen is the engine log's length then.

@@ -1,11 +1,11 @@
 // (i) clipboard-no-toast (Issue #1482): the clipboard permissions are 'denied'. A paste (Ctrl+V) and a copy (Ctrl+C) on the desktop show no notice: no visible live region
-// (role=status, role=alert or aria-live) with text, sampled at once after each key and again after a moment, and the page has no #clipboard-status element. The page's own
-// persistent regions (#status, #audio-status, #taskbar: detect.mjs) are not counted. The page's clipboard record (window.__app.clipboard: the reads, the writes and the reason
+// (role=status, role=alert or aria-live) with text, sampled at once after each key and again after a moment, and the page has no #clipboard-status element. #taskbar (when
+// a window is minimized: detect.mjs) is not counted. The page's clipboard record (window.__app.clipboard: the reads, the writes and the reason
 // kept for the record) is written to the JSON; the reason is never shown.
 import { closeWelcome, dismissProblems, noThanks, sleep, waitProjectOpen, waitStable, WELCOME } from '../../lib/flow.mjs';
 import { permissionStates, toastState } from '../../lib/detect.mjs';
 
-const EXEMPT = ['status', 'audio-status', 'taskbar'];
+const EXEMPT = ['taskbar'];
 const LIVE = `(() => {
   const exempt = ${JSON.stringify(EXEMPT)};
   const shown = [];

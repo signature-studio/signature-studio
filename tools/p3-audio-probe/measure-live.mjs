@@ -284,11 +284,11 @@ async function tapKey(S, code, key, vk, modifiers = 0) {
   await S('Input.dispatchKeyEvent', { type: 'keyUp', code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
 }
 
-// the engine's status line names the last key the guest was given ("last input: key up vk 0x20" for Space)
+// window.__app.lastInputDesc names the last key the guest was given ("key up vk 0x20" for Space)
 async function keyShown(ev, text, ms) {
   const t = Date.now();
   for (;;) {
-    const line = (await ev("(document.getElementById('engine-line')?.textContent ?? '')")) ?? '';
+    const line = (await ev("window.__app ? `last input: ${window.__app.lastInputDesc ?? ''}` : ''")) ?? '';
     if (line.includes(text)) return true;
     if (Date.now() - t >= ms) return false;
     await sleep(POLL_MS);
@@ -372,7 +372,7 @@ async function pressMetronome(S, ev) {
 // the guest's front title, its windows and the engine's status line (for a failure's message)
 async function guestState(ev) {
   const title = await ev("window.__app ? window.__app.pageTitle().title : null");
-  const line = await ev("(document.getElementById('engine-line')?.textContent ?? '')");
+  const line = await ev("window.__app ? `${window.__app.state}: ${window.__app.statusText}` : ''");
   const wins = await windowsOf(ev).catch(() => []);
   return `front "${title}", windows ${wins.map((w) => `${w.cls}|${w.title}`).join(', ') || 'none'}, status "${String(line).slice(0, 120)}"`;
 }

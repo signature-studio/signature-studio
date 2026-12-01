@@ -3,8 +3,8 @@
 // for each right press that reached the page, even where the engine's pointer handling had cancelled the press; some of the 20 CDP presses of a real region never reached the
 // page (16 to 20 did), and those are reported as presses, not as contextmenu events.
 // The measure is a capture listener of the document that is added after the page's (the page's is added when its module runs, before the load event): it reads defaultPrevented after the page has cancelled the event.
-// Regions: before-idle (random points of the viewport, right after the load: the engine's input is still off); canvas and desktop (random points in their boxes, when shown);
-// toolbar and sidebar (aside), which the page hides (#1481): their contextmenu is dispatched on the element. Each region records the target kinds (tags, editable targets,
+// Regions: before-idle (random points of the viewport, right after the load: the engine's input is still off); canvas, desktop, and stage (random points in their boxes, when shown);
+// and #filedlg (display: contents container): its contextmenu is dispatched on the element. Each region records the target kinds (tags, editable targets,
 // targets in a frame): a 'Paste' alone is what the browser offers in an editable place, so an editable target is recorded, not hidden.
 import { sleep, waitStable } from '../../lib/flow.mjs';
 
@@ -91,8 +91,8 @@ export default {
     const desk = await page.evaluate(BOX('#desktop'));
     regions.push(await region(guest, page, 'canvas', canvas, '#desktop canvas[data-desk="1"]'));
     regions.push(await region(guest, page, 'desktop', desk, '#desktop'));
-    regions.push(await region(guest, page, 'toolbar', await page.evaluate(BOX('#toolbar')), '#toolbar'));
-    regions.push(await region(guest, page, 'sidebar', await page.evaluate(BOX('aside')), 'aside'));
+    regions.push(await region(guest, page, 'stage', await page.evaluate(BOX('#stage')), '#stage'));
+    regions.push(await region(guest, page, 'filedlg', await page.evaluate(BOX('#filedlg')), '#filedlg'));
     for (const r of regions) log(`${r.region} (${r.kind}): ${r.prevented}/${r.events} cancelled, editable ${r.editable}, in a frame ${r.inFrame}`);
     // the judge (judge()): every contextmenu the browser sends is cancelled (so no browser menu shows), the events are there (a synthetic region: all N), none is in a frame.
     // The presses are reported in the notes only: a real region's presses (the window's pointerdown count) can read 0 while its contextmenu events are all cancelled.

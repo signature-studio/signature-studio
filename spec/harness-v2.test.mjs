@@ -1,6 +1,7 @@
 // spec/harness-v2.test.mjs : Unit tests for tools/harness-v2/* control plane modules.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -313,7 +314,7 @@ test('doc-lint: validates .textlintrc.json, textlint-crucible-dict.json, and Mar
   assert.deepEqual(filtered, ['docs/HARNESS_V2.md', 'README.md']);
 });
 
-test('diff-review: blocks retired Emscripten/ramfs compat and warns on pointless backwards-compat shims (L-103)', () => {
+test('diff-review: blocks retired Emscripten/ramfs compat and per-commit backwards-compat shims (L-103 / L-108)', () => {
   const blocked = reviewDiff({
     entries: parseStatusLines('M\tapp/src/engine/hostfiles.ts'),
     patchText: '+++ b/app/src/engine/hostfiles.ts\n+export const SUPPORTED_EMSCRIPTEN = ["6.0.12"];\n',
@@ -328,12 +329,60 @@ test('diff-review: blocks retired Emscripten/ramfs compat and warns on pointless
   assert.equal(ramfsBlocked.pass, false);
   assert.ok(ramfsBlocked.violations.some((v) => v.rule === 'no-pointless-compat-shim'));
 
-  const warned = reviewDiff({
+  const shimBlocked = reviewDiff({
     entries: parseStatusLines('M\tlift/runtime/ss_webview2.c'),
     patchText: '+++ b/lift/runtime/ss_webview2.c\n+/* kept for backwards compatibility with older builds */\n',
   });
-  assert.equal(warned.pass, true);
-  assert.ok(warned.warnings.some((w) => w.rule === 'no-pointless-compat-shim'));
+  assert.equal(shimBlocked.pass, false);
+  assert.ok(shimBlocked.violations.some((v) => v.rule === 'no-pointless-compat-shim'));
+
+  // L-108 per-commit pinning test: a backwards-compat shim introduced in commit 1 and deleted in commit 2
+  // leaves a clean squashed PR diff, yet diff-review.mjs MUST still fail Rule 9 on commit 1.
+  const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-diff-review-'));
+  try {
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
+    };
+    const runGit = (...args) =>
+      execFileSync('git', args, { cwd: tmpDir, env: gitEnv, encoding: 'utf8' }).trim();
+    runGit('init', '-q');
+    runGit('config', 'user.name', 'test');
+    runGit('config', 'user.email', 'test@example.invalid');
+    fs.mkdirSync(path.join(tmpDir, 'app', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'app', 'src', 'sample.ts'), 'export const value = 1;\n');
+    runGit('add', '-A');
+    runGit('commit', '--no-gpg-sign', '-q', '-m', 'base');
+    const baseSha = runGit('rev-parse', 'HEAD');
+
+    // Commit 1 adds a temporary compatibility shim
+    fs.writeFileSync(
+      path.join(tmpDir, 'app', 'src', 'sample.ts'),
+      'export const value = 2;\n// compatibility shim for older builds\nexport const oldValue = value;\n',
+    );
+    runGit('add', '-A');
+    runGit('commit', '--no-gpg-sign', '-q', '-m', 'commit1: temporary compat shim');
+    const shimSha = runGit('rev-parse', '--short=8', 'HEAD');
+
+    // Commit 2 removes the compatibility shim so base...HEAD has zero compat code
+    fs.writeFileSync(path.join(tmpDir, 'app', 'src', 'sample.ts'), 'export const value = 2;\n');
+    runGit('add', '-A');
+    runGit('commit', '--no-gpg-sign', '-q', '-m', 'commit2: remove compat shim');
+
+    const cli = spawnSync(
+      process.execPath,
+      [path.join(repo, 'tools', 'harness-v2', 'diff-review.mjs'), '--base', baseSha, '--head', 'HEAD', '--strict', '--json'],
+      { cwd: tmpDir, env: gitEnv, encoding: 'utf8' },
+    );
+    assert.equal(cli.status, 1, `expected per-commit Rule 9 failure, got stdout=${cli.stdout} stderr=${cli.stderr}`);
+    const parsed = JSON.parse(cli.stdout);
+    assert.equal(parsed.pass, false);
+    const v = parsed.violations.find((x) => x.rule === 'no-pointless-compat-shim');
+    assert.ok(v, `expected no-pointless-compat-shim violation, got ${JSON.stringify(parsed.violations)}`);
+    assert.match(v.message, new RegExp(shimSha), `expected violation to identify offending commit ${shimSha}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('diff-review: enforces L-105 perf-gate protection, L-106 zero custom UI/offline mode, and L-107 zero-copy rendering', () => {
@@ -372,10 +421,26 @@ test('diff-review: enforces L-105 perf-gate protection, L-106 zero custom UI/off
 
   const approvedModalOk = reviewDiff({
     entries: parseStatusLines('M\tapp/index.html'),
-    patchText: '+++ b/app/index.html\n+    <div id="loading-modal" role="dialog" aria-modal="true">\n+    <div id="filedlg" role="dialog" aria-modal="true" hidden>\n',
+    patchText: '+++ b/app/index.html\n+    <div id="loading-modal" role="dialog" aria-modal="true">\n+    <div id="filedlg"></div>\n',
     specText: 'Format app/index.html',
   });
   assert.equal(approvedModalOk.pass, true);
+
+  const htmlCommentBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/index.html'),
+    patchText: '+++ b/app/index.html\n+    <!-- leftover comment -->\n',
+    specText: 'Edit app/index.html',
+  });
+  assert.equal(htmlCommentBad.pass, false);
+  assert.ok(htmlCommentBad.violations.some((v) => v.rule === 'no-hidden-dom-or-html-comments'));
+
+  const htmlHiddenBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/index.html'),
+    patchText: '+++ b/app/index.html\n+    <div id="status" hidden></div>\n',
+    specText: 'Edit app/index.html',
+  });
+  assert.equal(htmlHiddenBad.pass, false);
+  assert.ok(htmlHiddenBad.violations.some((v) => v.rule === 'no-hidden-dom-or-html-comments'));
 
   const opfsDialogOk = reviewDiff({
     entries: parseStatusLines('M\tapp/src/files/explorer.ts'),

@@ -14,7 +14,7 @@ export default defineScenario({
     try {
       await setRatio(cdp, page, target);
       await sleep(2500);
-      const n = await page.evaluate((t) => (document.getElementById('log')?.textContent ?? '').split(t).length - 1, NOTICE);
+      const n = await page.evaluate((t) => (window.__app?.pageLog?.() ?? []).join('\n').split(t).length - 1, NOTICE);
       return { ok: n >= 1, engineState: null, notes: [`ratio ${base.dpr} -> ${target}: the log says the notice ${n} time(s) (it is written once per page)`], results: { notices: n } };
     } finally {
       await restoreBase(cdp, base);

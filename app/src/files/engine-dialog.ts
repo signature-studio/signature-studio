@@ -271,10 +271,7 @@ export class EngineFiles {
       this.savedBack.push(rec);
       filesUsage.c.engine.savedBackFailed++;
       filesUsage.fail(e);
-      this.log(
-        'warn',
-        `the file the engine saved could not be copied to the browser's storage: ${failCode(e)}. It is still under "Files the engine wrote" for download.`,
-      );
+      this.log('warn', `failed to copy saved file to OPFS: ${failCode(e)}`);
       return null;
     }
   }

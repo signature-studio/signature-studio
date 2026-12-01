@@ -497,11 +497,11 @@ async function tapKey(S, code, key, vk) {
   await S('Input.dispatchKeyEvent', { type: 'keyUp', code, key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
 }
 
-// the engine's status line names the last key the guest was given ("last input: key up vk 0x20" for Space); it is written after the engine has the key, so it is read for a short while
+// window.__app.lastInputDesc names the last key the guest was given ("key up vk 0x20" for Space); it is written after the engine has the key, so it is read for a short while
 async function keyShown(ev, text, ms) {
   const t = Date.now();
   for (;;) {
-    const line = (await ev("(document.getElementById('engine-line')?.textContent ?? '')")) ?? '';
+    const line = (await ev("window.__app ? `last input: ${window.__app.lastInputDesc ?? ''}` : ''")) ?? '';
     if (line.includes(text)) return true;
     if (Date.now() - t >= ms) return false;
     await sleep(POLL_MS);
@@ -544,7 +544,7 @@ async function openProject(S, ev, file) {
   }
   if (!box) {
     const elog = await ev('window.__app.engineLog()');
-    log('no open box', { title: await ev('window.__app.pageTitle().title'), windows: (await windowsOf(ev)).map((w) => `${w.cls}|${w.title}`), engineLine: await ev("(document.getElementById('engine-line')?.textContent ?? '')"), tail: elog.slice(-6).map((l) => l.slice(0, 160)) });
+    log('no open box', { title: await ev('window.__app.pageTitle().title'), windows: (await windowsOf(ev)).map((w) => `${w.cls}|${w.title}`), engineState: await ev('window.__app?.state ?? null'), tail: elog.slice(-6).map((l) => l.slice(0, 160)) });
     throw new Error('no open box (#filedlg-input or #fx-input-files) 40 s after Ctrl+O');
   }
   const before = (await ev('window.__app.pageTitle().title')) ?? '';
@@ -1005,7 +1005,7 @@ async function makeSoundSteps(S, ev) {
   }, RACK_WAIT_MS, 'the Channel rack (TStepSeqForm)');
   const rect = { x: rack.at.x, y: rack.at.y, w: rack.w, h: rack.h };
   rec.channelRack = { lid: rack.lid, ...rect };
-  const neutral = await ev("(() => { const r = document.getElementById('audio-status').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()");
+  const neutral = await ev("(() => { const r = document.getElementById('desktop').getBoundingClientRect(); return { x: r.left + 1, y: r.top + 1 }; })()");
   const away = () => S('Input.dispatchMouseEvent', { type: 'mouseMoved', x: neutral.x, y: neutral.y, button: 'none', buttons: 0, pointerType: 'mouse' });
   for (let i = 0; i < STEPS.n; i++) {
     const gx = Math.round(rect.x + (STEPS.fx0 + ((STEPS.fx1 - STEPS.fx0) * i) / (STEPS.n - 1)) * rect.w);

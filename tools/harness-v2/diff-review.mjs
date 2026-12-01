@@ -32,8 +32,11 @@ const SELF_COMPARE_RE = /^\+[^+].*sameRunBase\s*\(/;
 const FORBIDDEN_LEGACY_COMPAT_RE =
   /^\+[^+].*(?:\bSUPPORTED_EMSCRIPTEN\b|emscripten-6\.|engine-glue\.js|\bMemoryDirectoryHandle\b)/;
 const POINTLESS_COMPAT_SHIM_RE =
-  /^\+[^+].*(?:backwards[- ]?compat|for older builds|legacy fallback|legacy single-(?:controller|face)|fallback for old|compat(?:ibility)? shim)/i;
-// L-106: Zero unauthorized custom UI outside the explicit OPFS dialog; never build offline-mode fallbacks
+  /^\+[^+].*(?:backwards[- ]?compat|for older builds|legacy fallback|legacy single-(?:controller|face)|fallback for old|compat(?:ibility)? (?:shim|layer|alias|fallback)|deprecated alias)/i;
+// L-106: Zero unauthorized custom UI outside the explicit OPFS dialog; never build offline-mode fallbacks; zero hidden DOM or HTML comments in app/index.html
+const HTML_HIDDEN_ATTR_RE = /^\+[^+].*\bhidden(?:[\s=/>]|$)/;
+const hasHtmlCommentOrHidden = (addedLine) =>
+  addedLine.includes('<!--') || addedLine.includes('-->') || addedLine.includes('--!>') || HTML_HIDDEN_ATTR_RE.test(addedLine);
 const OFFLINE_MODE_RE =
   /^\+[^+].*(?:オフラインモード|\bbuildOfflineCard\b|\bbuildExternalCard\b|\boffline[- ]?mode\b|you'?re offline|\boffline fallback\b|アプリ内に直接表示できません)/i;
 const UNAUTHORIZED_UI_HTML_RE =
@@ -158,7 +161,40 @@ export function parseRemovedLinesByFile(patchText) {
   return byFile;
 }
 
-export function reviewDiff({ entries = [], patchText = '', specText = '', numstatText = '' } = {}) {
+function collectCompatViolations(entries, addedByFile, commitSha = null) {
+  const found = [];
+  const tag = commitSha ? ` (commit ${commitSha.slice(0, 8)})` : '';
+  for (const e of entries) {
+    if (
+      e.kind === 'D' ||
+      JARGON_SKIP_FILES.has(e.file) ||
+      !(e.file.startsWith('app/src/') || e.file.startsWith('lift/') || e.file.startsWith('.github/'))
+    ) {
+      continue;
+    }
+    const added = addedByFile.get(e.file) ?? [];
+    for (const l of added) {
+      if (FORBIDDEN_LEGACY_COMPAT_RE.test(l)) {
+        found.push({
+          rule: 'no-pointless-compat-shim',
+          file: e.file,
+          line: l,
+          message: `Re-introduced retired Emscripten/ramfs compatibility code in ${e.file}${tag} (L-103/L-108): ${l.slice(1).trim().slice(0, 120)}`,
+        });
+      } else if (POINTLESS_COMPAT_SHIM_RE.test(l)) {
+        found.push({
+          rule: 'no-pointless-compat-shim',
+          file: e.file,
+          line: l,
+          message: `Backwards-compatibility shim added in ${e.file}${tag} (L-103/L-108: per-commit zero backwards-compat; replace atomically in one commit): ${l.slice(1).trim().slice(0, 120)}`,
+        });
+      }
+    }
+  }
+  return found;
+}
+
+export function reviewDiff({ entries = [], patchText = '', specText = '', numstatText = '', commits = [] } = {}) {
   const violations = [];
   const warnings = [];
   const specLower = String(specText).toLowerCase();
@@ -297,31 +333,10 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
       }
     }
 
-    // 9. Block re-introducing purged Emscripten/ramfs compat layers and warn on pointless backwards-compat shims (L-103)
-    if (
-      e.kind !== 'D' &&
-      !JARGON_SKIP_FILES.has(e.file) &&
-      (e.file.startsWith('app/src/') || e.file.startsWith('lift/') || e.file.startsWith('.github/'))
-    ) {
-      const added = addedByFile.get(e.file) ?? [];
-      for (const l of added) {
-        if (FORBIDDEN_LEGACY_COMPAT_RE.test(l)) {
-          violations.push({
-            rule: 'no-pointless-compat-shim',
-            file: e.file,
-            message: `Re-introduced retired Emscripten/ramfs compatibility code in ${e.file} (L-103): ${l.slice(1).trim().slice(0, 120)}`,
-          });
-        } else if (POINTLESS_COMPAT_SHIM_RE.test(l)) {
-          warnings.push({
-            rule: 'no-pointless-compat-shim',
-            file: e.file,
-            message: `Possible pointless backwards-compatibility shim added in ${e.file} (L-103: replace in place and delete old paths): ${l.slice(1).trim().slice(0, 120)}`,
-          });
-        }
-      }
-    }
+    // 9. Block retired Emscripten/ramfs compat and ANY backwards-compat shims (L-103 / L-108)
+    // Handled across both the full PR diff and every individual non-merge commit below.
 
-    // 10. Block unauthorized custom UI (outside OPFS dialog) and offline-mode fallbacks (L-106)
+    // 10. Block unauthorized custom UI (outside OPFS dialog), offline-mode fallbacks, and hidden DOM/comments in app/index.html (L-106)
     const isAppProductUi =
       e.file === 'app/index.html' || e.file === 'app/src/style.css' || e.file.startsWith('app/src/');
     const isOpfsDialogFile =
@@ -329,6 +344,14 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
     if (e.kind !== 'D' && isAppProductUi) {
       const added = addedByFile.get(e.file) ?? [];
       for (const l of added) {
+        if (e.file === 'app/index.html' && hasHtmlCommentOrHidden(l)) {
+          violations.push({
+            rule: 'no-hidden-dom-or-html-comments',
+            file: e.file,
+            message: `Forbidden hidden attribute or HTML comment in ${e.file} (L-106): ${l.slice(1).trim().slice(0, 120)}`,
+          });
+          continue;
+        }
         if (COMMENT_ONLY_ADDED_RE.test(l)) continue;
         if (OFFLINE_MODE_RE.test(l)) {
           violations.push({
@@ -428,6 +451,24 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
     }
   }
 
+  // 9. Per-commit + PR-level L-103/L-108 zero backwards-compat enforcement
+  const seenCompat = new Set();
+  for (const v of collectCompatViolations(entries, addedByFile, null)) {
+    const key = `${v.file}\0${v.line.trim()}`;
+    seenCompat.add(key);
+    violations.push({ rule: v.rule, file: v.file, message: v.message });
+  }
+  for (const c of commits) {
+    const cEntries = c.entries ?? parseStatusLines(c.statusText ?? '');
+    const cAdded = parseAddedLinesByFile(c.patchText ?? '');
+    for (const v of collectCompatViolations(cEntries, cAdded, c.sha ?? 'unknown')) {
+      const key = `${v.file}\0${v.line.trim()}`;
+      if (seenCompat.has(key)) continue;
+      seenCompat.add(key);
+      violations.push({ rule: v.rule, file: v.file, message: v.message });
+    }
+  }
+
   // 8. Warn on large deletions (possible unrequested feature removal)
   if (totalDeleted > 250 && totalDeleted > totalAdded * 2) {
     warnings.push({
@@ -494,12 +535,22 @@ function main(argv) {
   const statusOut = git('diff', '--name-status', '--no-renames', range);
   const patchOut = git('diff', '--unified=0', '--no-renames', range);
   const numstatOut = git('diff', '--numstat', '--no-renames', range);
+  const commitShas = git('rev-list', '--no-merges', `${base}..${head}`)
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const commits = commitShas.map((sha) => ({
+    sha,
+    statusText: git('diff-tree', '--no-commit-id', '--name-status', '-r', '--no-renames', '--root', sha),
+    patchText: git('diff-tree', '--no-commit-id', '-p', '--unified=0', '--no-renames', '--root', sha),
+  }));
   const specText = specFile && existsSync(specFile) ? readFileSync(specFile, 'utf8') : '';
   const report = reviewDiff({
     entries: parseStatusLines(statusOut),
     patchText: patchOut,
     numstatText: numstatOut,
     specText,
+    commits,
   });
   process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatMarkdown(report));
   return report.pass ? 0 : 1;

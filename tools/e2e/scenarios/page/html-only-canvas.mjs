@@ -1,4 +1,4 @@
-// page/html-only-canvas: the page shows the engine's canvas and nothing else: no visible element but the canvas, its holders, the standing elements (#status, #audio-status, #taskbar) and the WebView2 faces of FL's windows.
+// page/html-only-canvas: the page shows the engine's canvas and nothing else: no visible element but the canvas, its holders, #taskbar (when minimized) and the WebView2 faces.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { VISIBLE_CHECK } from '../../lib/page.mjs';
 
