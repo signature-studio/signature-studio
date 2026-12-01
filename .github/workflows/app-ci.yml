@@ -17,16 +17,6 @@ on:
   pull_request:
     branches:
       - main
-    paths:
-      - app/**
-      - guard/**
-      - tools/e2e/**
-      - tools/ab/**
-      - tools/harness-v2/**
-      - tools/perf-gate/**
-      - spec/**
-      - .github/workflows/app-ci.yml
-      - .github/actions/**
 concurrency:
   group: app-ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -39,11 +29,12 @@ jobs:
     timeout-minutes: 15
     outputs:
       engine_changed: ${{ steps.scope.outputs.engine_changed }}
+      app_or_harness_changed: ${{ steps.scope.outputs.app_or_harness_changed }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - name: Detect whether engine paths changed (delegates Tier-1 E2E & deploy to engine-build)
+      - name: Detect change scope (engine vs app/harness)
         id: scope
         run: |
           BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
@@ -52,12 +43,18 @@ jobs:
           else
             echo "engine_changed=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -n "$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)" ]; then
+            echo "app_or_harness_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "app_or_harness_changed=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
           cache: npm
           cache-dependency-path: app/package-lock.json
       - name: Lint, format-check, build & unit-test app (<30s)
+        if: steps.scope.outputs.app_or_harness_changed == 'true'
         run: |
           npm ci --prefix app
           npm run fmt:check --prefix app
@@ -81,6 +78,7 @@ jobs:
           printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pr-spec.md"
           node tools/harness-v2/diff-review.mjs --base "origin/${{ github.base_ref }}" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict
       - name: Upload built app/dist for Tier-1 E2E & deploy
+        if: steps.scope.outputs.app_or_harness_changed == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-${{ github.sha }}
@@ -89,7 +87,7 @@ jobs:
   tier1-e2e:
     name: Tier-1 E2E (${{ matrix.name }}, Reusing Cached WASM)
     needs: tier0-fast
-    if: needs.tier0-fast.outputs.engine_changed != 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
+    if: needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -122,7 +120,7 @@ jobs:
   perf-gate:
     name: Tier-1 Perf Gate (L-105, Cached WASM)
     needs: tier0-fast
-    if: needs.tier0-fast.outputs.engine_changed != 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
+    if: needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -144,7 +142,7 @@ jobs:
       - tier0-fast
       - tier1-e2e
       - perf-gate
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && needs.tier0-fast.outputs.engine_changed != 'true'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
