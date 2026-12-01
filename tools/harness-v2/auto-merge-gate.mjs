@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const WORKER_BOT_LOGIN = 'oc-worker-for-signature-studio[bot]';
-export const REVIEW_BOT_LOGIN = 'github-actions[bot]';
+export const REVIEW_BOT_LOGIN = 'oc-pm-for-signature-studio[bot]';
 export const AUTO_MERGE_LABEL = 'auto-merge';
 export const HOLD_MERGE_LABEL = 'do-not-merge';
 

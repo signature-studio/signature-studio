@@ -91,8 +91,8 @@ ok "agent-v2: Project-driven issue_comment trigger only (zero ready/pm-hold/runn
 # 5b. Security isolation & tamper-resistance in pr-review.yml, pm-triage.yml, and auto-merge wiring across all 3 PR workflows
 PRJ=$T/pr-review.yml.json
 PMJ=$T/pm-triage.yml.json
-ok "pr-review: llm-review uses immutable base-branch worktree, ZERO GH_APP_/job-GH_TOKEN, and runs read-only config + auth scrub" \
-  "$(jq -r '[(.jobs["llm-review"] | tostring | test("GH_APP_|botid") | not), (.jobs["llm-review"].env.GH_TOKEN == null), (.jobs["llm-review"].permissions.contents == "read"), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | length == 1), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/$BASE_REF\"") and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs"))] | all' "$PRJ")" true
+ok "pr-review: llm-review uses immutable base-branch worktree, read-only permissions, isolated opencode run, and Reviewer App botid submit" \
+  "$(jq -r '[(.jobs["llm-review"].permissions.contents == "read"), ((.jobs["llm-review"].permissions | to_entries | map(select(.value == "write")) | length) == 0), (.jobs["llm-review"].env.GH_TOKEN == null), ((.jobs["llm-review"].env // {}) | tostring | test("APP_|GH_.*APP_|botid") | not), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((tostring | test("APP_|GH_.*APP_|botid|mint-app-token")) | not) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | length == 1), (.jobs["llm-review"].steps[-1] | ((tostring | contains("secrets.GH_REVIEW_APP_PEM")) and (tostring | test("github\\.token|GITHUB_TOKEN") | not) and ((.run // "") | contains("botid")))), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/$BASE_REF\"") and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs"))] | all' "$PRJ")" true
 ok "pm-triage: event-driven issues/PR closed only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, state=all 24h cap, read-only config + auth scrub" \
   "$(jq -r '[((.on | keys | sort) == ["issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | length == 1), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
 for f in app-ci.yml engine-build.yml pr-review.yml; do
@@ -104,12 +104,12 @@ for f in "${REQUIRED[@]}"; do
     "$(jq -r '[.. | strings | select(contains("${{")) | select(contains("}}") | not)] | length' "$T/$f.json")" 0
 done
 
-# 5c. L-109 regression checks (pre-work scope: agent-v2, pm-triage, app-ci, engine-build, quarantine, actions, project-bridge; pr-review & auto-merge-gate finalized after Reviewer App secret names arrive)
-for f in agent-v2.yml pm-triage.yml app-ci.yml engine-build.yml quarantine.yml; do
+# 5c. L-109 regression checks across all 6 workflows, composite actions, auto-merge-gate, and project-bridge
+for f in "${REQUIRED[@]}"; do
   ok "L-109 zero :write permissions in $f" \
     "$(jq -r '[((.permissions // {}) | to_entries[] | select(.value == "write")), ((.jobs // {})[] | (.permissions // {}) | to_entries[] | select(.value == "write"))] | length' "$T/$f.json")" 0
 done
-ok "L-109 write steps avoid github.token/GITHUB_TOKEN and source mint-app-token.sh or run-auto-merge.sh (excluding unfinalized pr-review.yml)" \
+ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or botid" \
   "$(jq -s -r '
     [ .[] as $doc |
       (
@@ -120,12 +120,14 @@ ok "L-109 write steps avoid github.token/GITHUB_TOKEN and source mint-app-token.
       select(
         (((.jenv + (.step.env // {})) | tostring) | test("github\\.token|GITHUB_TOKEN")) or
         ((.step.run // "") | test("github\\.token|GITHUB_TOKEN")) or
-        (((.step.run // "") | test("mint-app-token\\.sh|run-auto-merge\\.sh")) | not)
+        (((.step.run // "") | test("mint-app-token\\.sh|run-auto-merge\\.sh|botid")) | not)
       ) | .name
     ] | length' \
-    "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json" "$T"/act-*.json)" 0
+    "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/pr-review.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json" "$T"/act-*.json)" 0
 ok "agent-v2: report step 0 checks out immutable main" \
   "$(jq -r '[(.jobs.report.steps[0].uses | startswith("actions/checkout@")), (.jobs.report.steps[0].with.ref == "main")] | all' "$AJ")" true
+ok "auto-merge-gate: zero github-actions[bot] literal (L-109)" \
+  "$(grep -cF 'github-actions[bot]' "$top/tools/harness-v2/auto-merge-gate.mjs")" 0
 ok "project-bridge: zero github-actions[bot] literal (L-109)" \
   "$(grep -cF 'github-actions[bot]' "$top/pm-work/project-bridge/src/index.ts")" 0
 

@@ -759,6 +759,7 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
 });
 
 test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, arms auto-merge for CodeQL only, and blocks failures', () => {
+  assert.equal(REVIEW_BOT_LOGIN, 'oc-pm-for-signature-studio[bot]');
   const headSha = '1111222233334444555566667777888899990000';
   const basePr = {
     state: 'open',

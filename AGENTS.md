@@ -45,11 +45,11 @@
 - 製品の作業は Actions で行う。`gh workflow run` を手動実行しない。`schedule` と `workflow_dispatch` は置かない。
 - 日本語のドキュメント・コメントには現代の標準的な IT 用語を使い、独自造語を使わない。
 - 答えがリポジトリ・PR・run・Issue の状態に依る質問には、必ず状態を確かめてから答える（L-091）。
-- `github-actions[bot]`（`github.token` / `GITHUB_TOKEN`）による PR の作成・レビュー・修正・コメント・コミット・push・マージを禁止し、書き込み系の GitHub 操作はすべて GitHub App トークン（`tools/harness-v2/mint-app-token.sh`）で処理する（L-109）。PR レビュー投稿には PR 作成者（`oc-worker-for-signature-studio[bot]`）とは別のレビュー用 App トークンを使う。
+- `github-actions[bot]`（`github.token` / `GITHUB_TOKEN`）による PR の作成・レビュー・修正・コメント・コミット・push・マージを禁止し、書き込み系の GitHub 操作はすべて GitHub App トークン（`tools/harness-v2/mint-app-token.sh`）で処理する（L-109）。PR レビュー投稿には PR 作成者（`oc-worker-for-signature-studio[bot]`）とは別のレビュー用 App（`oc-pm-for-signature-studio[bot]`）のトークンを使う。
 
 ## GitHub に登録済みの値
-- Secrets: `OPENCODE_AUTH_JSON`、`R2_CACHE_ASSETS_ACCESS_KEY_ID`・`R2_CACHE_ASSETS_SECRET_ACCESS_KEY`、`R2_ARTIFACT_ACCESS_KEY_ID`・`R2_ARTIFACT_SECRET_ACCESS_KEY`、`CLOUDFLARE_API_TOKEN`、`GH_APP_CLIENT_ID`・`GH_APP_PEM`
-- Variables: `HARNESS_MODEL_FAST`・`HARNESS_MODEL_STANDARD`・`HARNESS_MODEL_ESCALATED`・`OPENCODE_MODEL`、`CLOUDFLARE_ACCOUNT_ID`、`GH_APP_INSTALLATION_ID`
+- Secrets: `OPENCODE_AUTH_JSON`、`R2_CACHE_ASSETS_ACCESS_KEY_ID`・`R2_CACHE_ASSETS_SECRET_ACCESS_KEY`、`R2_ARTIFACT_ACCESS_KEY_ID`・`R2_ARTIFACT_SECRET_ACCESS_KEY`、`CLOUDFLARE_API_TOKEN`、`GH_APP_CLIENT_ID`・`GH_APP_PEM`、`GH_REVIEW_APP_CLIENT_ID`・`GH_REVIEW_APP_PEM`
+- Variables: `HARNESS_MODEL_FAST`・`HARNESS_MODEL_STANDARD`・`HARNESS_MODEL_ESCALATED`・`OPENCODE_MODEL`、`CLOUDFLARE_ACCOUNT_ID`、`GH_APP_INSTALLATION_ID`、`GH_REVIEW_APP_INSTALLATION_ID`
 
 ## 置き場所
 - `app/` `lift/` `ci/`: 製品

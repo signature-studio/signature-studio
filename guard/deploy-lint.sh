@@ -27,6 +27,7 @@ grep -nE '\[skip ci\]|\[ci skip\]|add-mask' "$f" >/dev/null && chk "[skip ci] �
 grep -nE '^[[:space:]]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)[[:space:]]*:' "$f" >/dev/null && chk "禁止イベント(workflow_run/workflow_dispatch/workflow_call/schedule/pull_request_target)を含んでいる"
 grep -nE '^[[:space:]]*on:[[:space:]]*\[?[^#]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)' "$f" >/dev/null && chk "on: 行に禁止イベントを含んでいる"
 grep -nE '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*.*[.]github/workflows/' "$f" >/dev/null && chk "reusable workflow (workflow_call) 呼び出しは禁止(Composite Action のみ)"
+grep -nE '^[[:space:]]+(issues|pull-requests|contents):[[:space:]]*write' "$f" >/dev/null && chk "github.token への write 権限付与は禁止(L-109: App トークンを使う)"
 
 # Locate actions.lock relative to workflow/action file (repo root/.github/workflows/actions.lock)
 fdir=$(cd "$(dirname "$f")" && pwd)
