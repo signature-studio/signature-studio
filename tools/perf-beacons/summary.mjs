@@ -241,6 +241,7 @@ export function scrubWords(text) {
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<ip>')
     .replace(WIN_PATH, (p) => (VM_PATH.test(p) && !/^[A-Za-z]:\\Users(?:\\|$)/i.test(p) ? p : '<path>'))
     .replace(POSIX_PATH, (p) => (/^\/(?:proc|dev|sys)(?:\/|$)/.test(p) ? p : '<path>'))
+    .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
     .replace(/ {2,}/g, ' ')
     .trim()
@@ -569,7 +570,7 @@ export function stopsReport(recs, nowMs = Date.now(), { tables = null, json = fa
     out.push(`## 版 ${v}(停止したセッション ${xs.length} 件)`);
     out.push('');
     out.push(table(['指紋 (lastEngine・stopLine・abortKind・error.what・error.where の順)', '件数 (記録)', 'セッション', '終わり方', '最初 (UTC)', '最後 (UTC)', 'DPR の区分', '開く窓の答え: Demo の下 (files.engine)', '開く窓の答え: .flp (files.engine)', '起動からの時間 (pageMs)'],
-      rows.map((x) => [cellOf(x.fingerprint).replace(/\|/g, '\\|'), x.records, x.sessions, x.kinds, when(x.first), when(x.last), x.dpr, x.demo, x.flp, x.page])));
+      rows.map((x) => [cellOf(x.fingerprint).replace(/\\/g, '\\\\').replace(/\|/g, '\\|'), x.records, x.sessions, x.kinds, when(x.first), when(x.last), x.dpr, x.demo, x.flp, x.page])));
     out.push('');
   }
   return out.join('\n');

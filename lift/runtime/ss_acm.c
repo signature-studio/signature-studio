@@ -151,8 +151,8 @@ void ss_imp_acm_FormatSuggest(void)
     if ((fl & 0x20000u) && d.ch != s.ch) { R[0] = ACMERR_NOTPOSSIBLE; return; }
     if ((fl & 0x40000u) && d.rate != s.rate) { R[0] = ACMERR_NOTPOSSIBLE; return; }
     if ((fl & 0x80000u) && d.bits != 16) { R[0] = ACMERR_NOTPOSSIBLE; return; }
-    ss_st(pdst, 2, WAVE_FORMAT_PCM); ss_st(pdst + 2, 2, s.ch); ss_st(pdst + 4, 4, s.rate); ss_st(pdst + 8, 4, s.rate * s.ch * 2u);
-    ss_st(pdst + 12, 2, s.ch * 2u); ss_st(pdst + 14, 2, 16);
+    ss_st(pdst, 2, WAVE_FORMAT_PCM); ss_st(pdst + 2, 2, s.ch); ss_st(pdst + 4, 4, s.rate); ss_st(pdst + 8, 4, (uint64_t)s.rate * (uint64_t)s.ch * 2u);
+    ss_st(pdst + 12, 2, (uint64_t)s.ch * 2u); ss_st(pdst + 14, 2, 16);
     if ((uint32_t)cbdst >= 18) ss_st(pdst + 16, 2, 0);
     (void)api;
     R[0] = 0;

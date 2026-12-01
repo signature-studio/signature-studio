@@ -616,8 +616,17 @@ async function ctrlO(S, ev) {
   await S('Input.dispatchKeyEvent', { type: 'keyUp', ...ctrl, modifiers: 0 });
 }
 
-async function clickSelector(S, ev, selector) {
-  const r = await ev(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+async function clickSelector(S, _ev, selector) {
+  const doc = await S('Runtime.evaluate', { expression: 'document', returnByValue: false });
+  const res = await S('Runtime.callFunctionOn', {
+    objectId: doc.result.objectId,
+    functionDeclaration:
+      'function(sel) { const e = this.querySelector(sel); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; }',
+    arguments: [{ value: selector }],
+    returnByValue: true,
+  });
+  if (res.exceptionDetails) throw new Error(`clickSelector: ${res.exceptionDetails.text}`);
+  const r = res.result.value;
   if (!r) throw new Error(`no element ${selector}`);
   await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y, button: 'none', buttons: 0, pointerType: 'mouse' });
   await sleep(60);

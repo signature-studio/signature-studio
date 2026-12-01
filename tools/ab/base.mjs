@@ -22,7 +22,15 @@ const isGenerated = (rel) => GENERATED_DIRS.some((g) => rel === g || rel.startsW
 
 // the tracked files of ref (under the given paths when there are some) into dest
 function gitArchive(tree, ref, dest, paths) {
-  execFileSync('bash', ['-c', 'ref=$1; dest=$2; shift 2; git archive "$ref" "$@" | tar -x -C "$dest"', 'base', ref, dest, ...paths], { cwd: tree, stdio: ['ignore', 'inherit', 'inherit'] });
+  const tarBuf = execFileSync('git', ['archive', ref, ...paths], {
+    cwd: tree,
+    maxBuffer: 512 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  execFileSync('tar', ['-x', '-C', dest], {
+    input: tarBuf,
+    stdio: ['pipe', 'inherit', 'inherit'],
+  });
 }
 
 // the input paths (relative to the tree) that exist: the required ones are an error when they are missing
