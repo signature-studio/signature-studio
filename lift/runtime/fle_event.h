@@ -29,6 +29,8 @@
 void fle_imp_CreateEventW(void);
 void fle_imp_CreateMutexW(void);
 void fle_imp_ReleaseMutex(void);
+void fle_imp_CreateSemaphoreW(void);
+void fle_imp_ReleaseSemaphore(void);
 void fle_imp_SetEvent(void);
 void fle_imp_ResetEvent(void);
 void fle_imp_WaitForSingleObject(void);

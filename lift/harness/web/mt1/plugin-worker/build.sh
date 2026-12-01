@@ -228,7 +228,7 @@ NO_STACK_FIRST=()
 if "$WASM_LD" --help 2>/dev/null | grep -q -- '--no-stack-first'; then
     NO_STACK_FIRST=(--no-stack-first)
 fi
-RUST_RT_FORCE="-u fle_reg_restore_saved -u fle_kept_file_put -u fle_kept_file_del -u fle_kept_dir_make -u fle_cursor_picture -u fle_cursor_load_named -u fle_icon_group_pick -u fle_res_version_block -u fle_res_version_block_of -u fle_res_cursor_group_ok -u fle_res_cursor_group_ok_at -u fle_imp_LockResource -u fle_rt_path_parse -u fle_rt_wild_match -u fle_rt_is_windows_device"
+RUST_RT_FORCE="-u fle_reg_restore_saved -u fle_kept_file_put -u fle_kept_file_del -u fle_kept_dir_make -u fle_imp_RegDeleteKeyExW -u fle_cursor_picture -u fle_cursor_load_named -u fle_icon_group_pick -u fle_res_version_block -u fle_res_version_block_of -u fle_res_version_block_from_pe -u fle_res_cursor_group_ok -u fle_res_cursor_group_ok_at -u fle_imp_LockResource -u fle_rt_path_parse -u fle_rt_wild_match -u fle_rt_is_windows_device -u fle_rt_img_decode"
 ( ulimit -v 12582912; "$WASM_LD" \
     -o "$WORK/link/c_part.wasm" \
     -Bstatic --no-entry "${NO_STACK_FIRST[@]}" --no-check-features --import-undefined --allow-undefined \

@@ -26,6 +26,8 @@ void fle_asio_poll(void);
 int fle_asio_next_tick(uint64_t *out);
 double fle_asio_slack_ms(void);
 uint64_t fle_asio_unlock_gen(void);
+/* Exported snapshot of per-quantum ASIO callback CPU %: double[8] = [quanta, avgPct, p95Pct, maxPct, over50, over80, over100, quantumMs]. */
+const double *fle_asio_stats(void);
 
 /* Seeds the virtual registry (HKLM\SOFTWARE\ASIO, HKCR\CLSID\...\InprocServer32, HKCU default device) and dummy VFS DLL before guest start. */
 void fle_asio_seed_environment(void);

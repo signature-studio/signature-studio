@@ -72,8 +72,11 @@ export default {
     const presentOk = presentPerSec !== null && presentPerSec >= minPresentFps;
     const fakeHighFps = s1.hz !== null && s1.hz >= 60 && (presentPerSec === null || presentPerSec < minPresentFps);
     const within = (v, ref) => v !== null && ref !== null && ref > 0 && Math.abs(v - ref) <= Math.max(TRACK * ref, 8);
-    const hzTracksPresents = !fakeHighFps && (within(s1.hz, presentPerSec) || (presentOk && within(s1.hz, rafPerSec)));
-    const dwmTracksPresents = presentOk && (within(dwmPerSec, presentPerSec) || within(dwmPerSec, rafPerSec));
+    // In headless software-2d CI (--disable-frame-rate-limit), page rAF runs uncapped (45-100/s) while envHz & DWM pace at 60Hz;
+    // still enforce real active canvas presents (>= minPresentFps), zero fakeHighFps, and DWM agreeing with envHz.
+    const swDwmMatchesEnvHz = software && presentOk && !fakeHighFps && s1.hz !== null && s1.hz >= 30 && s1.hz <= 240 && within(dwmPerSec, s1.hz);
+    const hzTracksPresents = !fakeHighFps && (within(s1.hz, presentPerSec) || (presentOk && within(s1.hz, rafPerSec)) || swDwmMatchesEnvHz);
+    const dwmTracksPresents = presentOk && (within(dwmPerSec, presentPerSec) || within(dwmPerSec, rafPerSec) || swDwmMatchesEnvHz);
     const notes = [
       ...start.notes,
       `Renderer: ${software ? 'software-2d' : 'webgl2-gpu'} (minPresentFps ${minPresentFps})`,

@@ -106,7 +106,6 @@ describe('EngineClient: a plain Worker event is reported as before and then diag
   const assets = {
     module: {} as WebAssembly.Module,
     seed: new Uint8Array(0),
-    glue: new Uint8Array(0),
     dll: new Uint8Array(0),
   };
   const run = async (ev: { message: string; filename: string; lineno: number }) => {

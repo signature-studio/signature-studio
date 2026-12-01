@@ -344,7 +344,6 @@ describe('the protocol between the page and the Worker', () => {
   const assets = {
     module: {} as WebAssembly.Module,
     seed: new Uint8Array(0),
-    glue: new Uint8Array(0),
     dll: new Uint8Array(0),
   };
   const base = {

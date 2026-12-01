@@ -1,15 +1,16 @@
-// Issue #1362: the lines of the engine's WebView2 model (lift/runtime/fle_webview2.c). The engine Worker reads its stderr with this, and turns the calls that the page's face needs into messages (protocol.ts, `webview2`).
-// A line is `webview2: <method> (<interface>) <arguments>`. A text argument is UTF-16 written with the backslash doubled and each unit outside 0x20..0x7E (and the quote) as \uXXXX;
-// a text of more than 300 units is cut, and its `units=` is then more than 300 (such a text is not used).
+// Issue #1362 / Multi-WebView2 isolation: parses the engine's WebView2 stderr emissions (`lift/runtime/fle_webview2.c`) into per-controller protocol messages (`protocol.ts`).
+// Line shape: `webview2: <method> (<interface>) id=<n> <arguments>`.
+// A text argument is UTF-16 written with the backslash doubled and each unit outside 0x20..0x7E (and the quote) as \uXXXX;
+// a text of more than WHOLE_UNITS units is cut, and its `units=` is then more than WHOLE_UNITS (such a text is not used).
 import type { FromWorker } from './protocol.ts';
 
 export type WebView2Message = Extract<FromWorker, { t: 'webview2' }>;
 
-const LINE = /^(?:\[err\] )?webview2: (\S+) \(([^)]*)\)(?: (.*))?$/;
+const LINE = /^(?:\[err\] )?webview2: (\S+) \(([^)]*)\) id=(\d+)(?: (.*))?$/;
 const BOUNDS = /^bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+)(?: origin=(?:(-?\d+),(-?\d+)|none))?$/;
 const VISIBLE = /^isVisible=([01])$/;
 const TEXT = /^(uri|message|script)="(.*)" units=(\d+)(?: handler=\S+)?$/;
-const WHOLE_UNITS = 300;
+const WHOLE_UNITS = 1024;
 
 /** the text as the model wrote it: the backslash doubled, the other units as \uXXXX */
 export function decodeText(s: string): string {
@@ -33,14 +34,19 @@ export function resourceOf(uri: string): string | null {
 export function webView2Message(line: string): WebView2Message | null {
   const m = LINE.exec(line);
   if (!m) return null;
-  const method = m[1] as string,
-    args = m[3] ?? '';
+  const method = m[1] as string;
+  const id = +(m[3] as string);
+  const args = m[4] ?? '';
+  if (method === 'Close') {
+    return { t: 'webview2', id, op: 'close' };
+  }
   if (method === 'put_Bounds') {
     const b = BOUNDS.exec(args);
     if (!b) return null;
     const hasOrigin = b[5] !== undefined;
     return {
       t: 'webview2',
+      id,
       op: 'bounds',
       left: +(b[1] as string),
       top: +(b[2] as string),
@@ -52,15 +58,15 @@ export function webView2Message(line: string): WebView2Message | null {
   }
   if (method === 'put_IsVisible') {
     const v = VISIBLE.exec(args);
-    return v ? { t: 'webview2', op: 'visible', visible: v[1] === '1' } : null;
+    return v ? { t: 'webview2', id, op: 'visible', visible: v[1] === '1' } : null;
   }
   const t = TEXT.exec(args);
   if (!t || +(t[3] as string) > WHOLE_UNITS) return null;
   const text = decodeText(t[2] as string);
   if (method === 'Navigate' && t[1] === 'uri')
-    return { t: 'webview2', op: 'navigate', uri: text, resource: resourceOf(text) };
+    return { t: 'webview2', id, op: 'navigate', uri: text, resource: resourceOf(text) };
   if ((method === 'PostWebMessageAsJson' || method === 'PostWebMessageAsString') && t[1] === 'message')
-    return { t: 'webview2', op: 'post', json: text };
-  if (method === 'ExecuteScript' && t[1] === 'script') return { t: 'webview2', op: 'exec', script: text };
+    return { t: 'webview2', id, op: 'post', json: text };
+  if (method === 'ExecuteScript' && t[1] === 'script') return { t: 'webview2', id, op: 'exec', script: text };
   return null;
 }

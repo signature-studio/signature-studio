@@ -20,6 +20,7 @@ const STATES = ['prompt', 'denied', 'granted'];
 async function setPermission(browserCdp, browserContextId, origin, state) {
   if (state === 'prompt') {
     await browserCdp.send('Browser.resetPermissions', { browserContextId });
+    await browserCdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin, browserContextId });
     return;
   }
   for (const name of ['clipboard-read', 'clipboard-write']) {

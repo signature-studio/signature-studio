@@ -58,16 +58,14 @@ export interface FruityHints {
 }
 
 /**
- * Options of the engine (lift/harness/two/build_nmod_wasm.sh FRUITY=1 + lift/harness/web/fruity/link-web.sh).
- *  - engine.wasm is flengine6.wasm, `glue` the emscripten JS module (-sMODULARIZE=1 -sEXPORT_ES6=1) that instantiates it; both are named by SHA-256 in the manifest.
+ * Options of the zero-Emscripten Crucible engine bundle:
+ *  - engine.wasm is the linked engine module, named by SHA-256 in the manifest.
  *  - seedPack and dllPack are the files the engine reads from the host (open / stat / pread / fopen) under `root`: a pack path P is the file `root/P`. engine.args are the engine's argv (paths under `root`),
- *    engine.env its environment. The glue was linked with -sFILESYSTEM=0 by the Emscripten named in `hostFilesAbi` and the page answers the file calls from the pack bytes (src/engine/hostfiles.ts).
+ *    engine.env its environment. The page answers the host file calls from the pack bytes (src/engine/hostfiles.ts).
  */
 export interface FruityOptions {
-  /** Optional legacy Emscripten glue reference (omitted in zero-Emscripten Crucible bundles). */
-  glue?: AssetRef;
   root: string;
-  /** System-call / host-file ABI tag ("crucible-wasm-v1" or legacy "emscripten-6.0.12"). */
+  /** System-call / host-file ABI tag ("crucible-wasm-v1"). */
   hostFilesAbi: string;
   hints?: FruityHints;
   stopNotes?: StopNote[];
@@ -163,22 +161,14 @@ export const MANIFEST_SCHEMA: Schema = {
   },
 };
 
-const fruityAssetSchema: Schema = {
-  type: 'object',
-  required: ['url', 'size', 'sha256', 'compression'],
-  additionalProperties: false,
-  properties: assetProps,
-};
-
 export const FRUITY_OPTIONS_SCHEMA: Schema = {
   type: 'object',
   required: ['root', 'hostFilesAbi'],
   additionalProperties: false,
   properties: {
-    glue: fruityAssetSchema,
     hostFilesAbi: {
       type: 'string',
-      pattern: '^(crucible-wasm-v[0-9]+|emscripten-[0-9]+\\.[0-9]+\\.[0-9]+)$',
+      pattern: '^crucible-wasm-v[0-9]+$',
       maxLength: 32,
     },
     root: {

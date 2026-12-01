@@ -46,6 +46,7 @@ void fle_imp_RegSetValueExW(void);
 void fle_imp_RegEnumKeyExW(void);
 void fle_imp_RegEnumValueW(void);
 void fle_imp_RegDeleteKeyW(void);
+void fle_imp_RegDeleteKeyExW(void);
 void fle_imp_RegDeleteValueW(void);
 void fle_imp_RegQueryInfoKeyW(void);
 void fle_imp_RegFlushKey(void);

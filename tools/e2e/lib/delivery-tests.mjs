@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { bundleObjects, liveDelivery } from './delivery.mjs';
+import { grantPersistentStorage } from './storage-permission.mjs';
 import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS, cacheControlFor } from '../../../app/shared/headers.ts';
 import worker from '../../../app/worker/index.ts';
 import { validateManifest } from '../../../app/src/bundle/manifest.ts';
@@ -176,6 +177,11 @@ export async function ownPage(page, { viewport } = {}) {
   p.on('console', (m) => { if (m.type() === 'error') { counts.consoleErrors++; note(`console.error: ${m.text()}`); } });
   p.on('requestfailed', (r) => { counts.failedRequests++; note(`requestfailed: ${r.url()}`); });
   const cdp = await context.newCDPSession(p);
+  const { targetInfo } = await cdp.send('Target.getTargetInfo');
+  const origin = page.url().startsWith('http') ? new URL(page.url()).origin : null;
+  if (origin) {
+    await grantPersistentStorage(browser, targetInfo.browserContextId, origin);
+  }
   return { page: p, cdp, counts, close: () => context.close().catch(() => {}) };
 }
 

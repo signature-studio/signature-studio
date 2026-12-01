@@ -155,7 +155,8 @@ void fle_imp_GetLogicalProcessorInformation(void)
     }
     if (buf == 0) fle_stop("GetLogicalProcessorInformation", "Buffer is NULL but the length is enough (the page does not define it)");
 
-    fle_glpi_record(rec + 0 * FLE_GLPI_RECORD_SIZE, 0);            /* RelationProcessorCore, Flags 0 */
+    fle_glpi_record(rec + 0 * FLE_GLPI_RECORD_SIZE, 0);            /* RelationProcessorCore, 2 logical processors (SMT) */
+    rec[0 * FLE_GLPI_RECORD_SIZE + 16] = 1;
     fle_glpi_record(rec + 1 * FLE_GLPI_RECORD_SIZE, 1);            /* RelationNumaNode */
     memcpy(rec + 1 * FLE_GLPI_RECORD_SIZE + 16, &node, 4);
     fle_glpi_cache(rec + 2 * FLE_GLPI_RECORD_SIZE, 1, 8, 32u << 10, 2);    /* L1 data */
@@ -203,6 +204,29 @@ void fle_imp_GlobalMemoryStatus(void)
     memcpy(ms + 4, &load, 4);
     memcpy(ms + 8, v, sizeof v);
     memcpy((void *)fle_addr(out, (unsigned)sizeof ms, 1), ms, sizeof ms);
+}
+
+/* kernel32!GlobalMemoryStatusEx: BOOL f(LPMEMORYSTATUSEX lpBuffer rcx). 64-byte MEMORYSTATUSEX. */
+void fle_imp_GlobalMemoryStatusEx(void)
+{
+    uint64_t out = R[1];
+    uint8_t ms[64];
+    uint32_t len = 64u, load = FLE_MEMSTATUS_LOAD;
+    uint64_t v[7] = { FLE_MEMSTATUS_TOTAL_PHYS, FLE_MEMSTATUS_AVAIL_PHYS, FLE_MEMSTATUS_TOTAL_PAGEFILE,
+                      FLE_MEMSTATUS_AVAIL_PAGEFILE, FLE_MEMSTATUS_TOTAL_VIRTUAL, FLE_MEMSTATUS_AVAIL_VIRTUAL, 0u };
+
+    fle_sysinfo_check_thread("GlobalMemoryStatusEx");
+    if (out == 0) {
+        fle_set_last_error(FLE_W32_ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    memset(ms, 0, sizeof ms);
+    memcpy(ms + 0, &len, 4);
+    memcpy(ms + 4, &load, 4);
+    memcpy(ms + 8, v, sizeof v);
+    memcpy((void *)fle_addr(out, (unsigned)sizeof ms, 1), ms, sizeof ms);
+    R[0] = 1;
 }
 
 /* ---- Process memory (Issue #1391, the top bar's Memory Usage) ----

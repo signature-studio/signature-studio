@@ -49,6 +49,7 @@ void trace_set_depth(size_t d) __attribute__((weak));
 /* fle_win.c: the cross-thread SendMessageW (a message sent to the running thread is answered by the window procedure) and the window report. Weak: a link without fle_win.c has no windows. */
 void fle_win_process_sent(const char *api) __attribute__((weak));
 void fle_win_report(FILE *f) __attribute__((weak));
+void fle_win_cleanup_thread(unsigned idx) __attribute__((weak));
 /* Decision 0123: the timers and the invalid windows of the window model (fle_win.c) are messages of the queue of the window's thread: a thread that waits for a message is woken when one is due, and a thread whose only
  * wake-up is a timer is not idle (the virtual clock is moved to the timer's deadline). Weak: a link without fle_win.c has none. */
 uint64_t fle_win_next_timer_tick(unsigned idx) __attribute__((weak));
@@ -151,6 +152,7 @@ typedef struct {
     int is_os;
     uint32_t os_done_futex; /* 0 = live, 1 = C body done, 2 = JS worker returned, 3 = reaped */
     uint8_t is_dwm;
+    int8_t prog_slot;   /* sub-program slot (fle_realmod.c), inherited on CreateThread; -1 = main FL process */
     uint64_t start, param;
     void (*nbody)(uint64_t); /* decision 0171: a thread made by fle_thread_spawn runs this C function (and the guest code it calls) instead of the guest function `start` */
     uint64_t narg;
@@ -374,6 +376,7 @@ static void ensure_init(void)
     T[0].vid = FLE_EMULATED_TID;
     T[0].state = T_RUNNING;
     T[0].started = 1;
+    T[0].prog_slot = -1;
     nthr = 1;
     cur = 0;
 }
@@ -1686,6 +1689,11 @@ uint64_t fle_thread_dwm_flushes(void)
     return dwm_flushes;
 }
 
+void fle_thread_mark_ui_overlay(void)
+{
+    if (nthr && !fle_is_os_worker) T[cur].is_dwm = 1;
+}
+
 /* ui1 (decision 0166): the refresh rate of the virtual display. FLE_DWM_HZ in the environment (read once) overrides the compile-time default FLE_DWM_HZ (60); 24..1000 are accepted. */
 uint32_t fle_display_hz(void)
 {
@@ -1921,6 +1929,7 @@ static void thread_finish(uint32_t code)
         os_exit_code = code;
         longjmp(os_exit_jb, 1);
     }
+    if (fle_win_cleanup_thread) fle_win_cleanup_thread(t->idx);
     realmod_thread_notify_locked(3);
     t->exit_code = code;
     tlog("exit", t->idx, code);
@@ -1997,10 +2006,14 @@ static int guest_read_ok(uint64_t a, uint64_t n)
     return fle_guest_readable(a) && fle_guest_readable(a + n - 1u);
 }
 
-/* Identify Delphi 64-bit TThread subclasses TMixerThread_ASIO / TMixerThread_ASIOHM from CreateThread's
- * System.ThreadWrapper param ({ thread_proc, tthread_obj }). FL creates TMixerThread_ASIO suspended at
- * prio 0, resumes it at prio 0, and sets SetThreadPriority(15) + MMCSS Pro Audio inside Execute() after
- * start; checking the VMT here promotes it to a dedicated OS Web Worker before it starts on Worker #1. */
+/* Identify Delphi 64-bit real-time audio TThread subclasses from CreateThread's System.ThreadWrapper
+ * param ({ thread_proc, tthread_obj }):
+ *  1) TMixerThread_ASIO / TMixerThread_ASIOHM (FL creates TMixerThread_ASIO suspended at prio 0,
+ *     resumes it at prio 0, and sets SetThreadPriority(15) + MMCSS Pro Audio inside Execute());
+ *  2) QuickFontCache's TSTBThread whose TSharedThreadBank ([obj+0x50]) has Pro Audio flag bit 0 set
+ *     ([bank+0x18] & 1, set before TThread.Start()/ResumeThread; causes Execute() to register MMCSS
+ *     "Pro Audio"). Non-audio TSTBThread banks (bit 0 == 0, e.g. Theme Settings TLoadThumbJob using
+ *     non-locked VFS/WIC/GDI) stay cooperative on Worker #1. */
 static int is_asio_mixer_thread(uint64_t param)
 {
     uint64_t obj, vmt, name_va;
@@ -2013,10 +2026,21 @@ static int is_asio_mixer_thread(uint64_t param)
     if (vmt < UINT64_C(0x100D0) || !guest_read_ok(vmt - 0xC8u, 0xD0u)) return 0;
     if (fle_ld(vmt - 0xC8u, 8) != vmt) return 0;
     name_va = fle_ld(vmt - 0x88u, 8);
-    if (!guest_read_ok(name_va, 18u)) return 0;
+    if (!guest_read_ok(name_va, 11u)) return 0;
     len = (uint8_t)fle_ld(name_va, 1);
-    if (len < 17u) return 0;
-    return memcmp((const void *)(uintptr_t)(name_va + 1u), "TMixerThread_ASIO", 17u) == 0;
+    if (len >= 17u && guest_read_ok(name_va, 18u) &&
+        memcmp((const void *)(uintptr_t)(name_va + 1u), "TMixerThread_ASIO", 17u) == 0) {
+        return 1;
+    }
+    if (len == 10u && memcmp((const void *)(uintptr_t)(name_va + 1u), "TSTBThread", 10u) == 0) {
+        if (guest_read_ok(obj + 0x50u, 8u)) {
+            uint64_t bank = fle_ld(obj + 0x50u, 8);
+            if (bank != 0 && guest_read_ok(bank + 0x18u, 1u) && (fle_ld(bank + 0x18u, 1) & 1u) != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static int try_promote_os(thr *t)
@@ -2067,6 +2091,7 @@ static void create_thread_core(const char *api, uint64_t stk, uint64_t start, ui
         t->idx = i;
         t->vid = FLE_EMULATED_TID + i;
         t->hser = next_hser++;
+        t->prog_slot = nbody ? (int8_t)-1 : T[cur].prog_slot;
         t->start = start;
         t->param = param;
         t->nbody = nbody;
@@ -2317,6 +2342,40 @@ void fle_thread_end_running(uint32_t code)
     thread_finish(code);
 }
 
+int fle_thread_get_prog_slot(void)
+{
+    return nthr ? (int)T[cur].prog_slot : -1;
+}
+
+void fle_thread_set_prog_slot(int slot)
+{
+    if (nthr && cur > 0) T[cur].prog_slot = (int8_t)slot;
+}
+
+void fle_thread_terminate_prog(int slot, uint32_t code)
+{
+    unsigned i, n;
+
+    if (slot < 0 || !nthr) return;
+    if (fle_win_cleanup_thread) fle_win_cleanup_thread(cur);
+    n = __atomic_load_n(&nthr, __ATOMIC_ACQUIRE);
+    for (i = 1; i < n; i++) {
+        if (i == cur) continue;
+        if (T[i].prog_slot != (int8_t)slot) continue;
+        if (__atomic_load_n(&T[i].state, __ATOMIC_ACQUIRE) == T_DONE) continue;
+        if (fle_win_cleanup_thread) fle_win_cleanup_thread(i);
+        T[i].exit_code = code;
+        if (T[i].stack_base) {
+            va_free(T[i].stack_base);
+            T[i].stack_base = 0;
+        }
+        T[i].w.kind = W_NONE;
+        T[i].done_seq = ++done_clock;
+        __atomic_store_n(&T[i].state, T_DONE, __ATOMIC_RELEASE);
+    }
+    fle_thread_wake_check();
+}
+
 void fle_imp_GetExitCodeThread(void)
 {
     static const char api[] = "GetExitCodeThread";
@@ -2516,6 +2575,24 @@ void fle_imp_MsgWaitForMultipleObjects(void)
         return;
     }
     if (all) fle_stop(api, "fWaitAll TRUE (all the objects signaled and an input event): not modelled");
+    if (n > 0 && ph == 0) fle_stop(api, "pHandles is NULL with nCount > 0: the page gives no behaviour");
+    for (i = 0; i < n; i++) h[i] = fle_ld(ph + 8u * i, 8);
+    R[0] = fle_thread_wait_objects(api, n, h, 0, ms, 1, mask);
+}
+
+/* user32!MsgWaitForMultipleObjectsEx: DWORD f(DWORD nCount rcx, const HANDLE *pHandles rdx, DWORD dwMilliseconds r8d, DWORD dwWakeMask r9d, DWORD dwFlags [5]). */
+void fle_imp_MsgWaitForMultipleObjectsEx(void)
+{
+    static const char api[] = "MsgWaitForMultipleObjectsEx";
+    uint32_t n = (uint32_t)R[1], ms = (uint32_t)R[8], mask = (uint32_t)R[9], flags = (uint32_t)fle_arg(5);
+    uint64_t ph = R[2], h[FLE_MAXIMUM_WAIT_OBJECTS];
+    uint32_t i;
+
+    if (n > FLE_MAXIMUM_WAIT_OBJECTS - 1u) {
+        fail(FLE_W32_ERR_INVALID_PARAMETER, FLE_WAIT_FAILED_RESULT);
+        return;
+    }
+    if ((flags & 1u) && n > 0) fle_stop(api, "MWMO_WAITALL with handles: not modelled");
     if (n > 0 && ph == 0) fle_stop(api, "pHandles is NULL with nCount > 0: the page gives no behaviour");
     for (i = 0; i < n; i++) h[i] = fle_ld(ph + 8u * i, 8);
     R[0] = fle_thread_wait_objects(api, n, h, 0, ms, 1, mask);

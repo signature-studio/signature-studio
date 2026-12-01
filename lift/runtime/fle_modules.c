@@ -104,6 +104,10 @@ static const char *const fle_modules[] = {
      * took LoadLibraryW 126 for it and then ExitProcess; not seen again on main 7fc24d8f, so the cause is not confirmed. Windows has the DLL (decision 0014), so it is a
      * module, and its seven functions answer as a Windows with no IME does. Appended after webview2loader.dll (decision 0015: append only). */
     "imm32.dll",
+    /* N = 44: windowscodecs.dll (WIC COM factory + WICConvertBitmapSource, runtime/fle_wic.c + fe-rt-rust/src/img.rs). Appended last (decision 0015). */
+    "windowscodecs.dll",
+    /* N = 45: ilvideo_x64.dll (ILVideo_LoadBitmap image decode helper for Theme thumbnails and TDIB fallback, runtime/fle_wic.c). */
+    "ilvideo_x64.dll",
 };
 #define FLE_MODULE_N (sizeof fle_modules / sizeof fle_modules[0])
 /* The deferred modules (decision 0096) are the FLE_DEFERRED_N entries from index FLE_DEFERRED_FIRST (blend2d.dll, quickfontcache_x64.dll).
@@ -350,27 +354,35 @@ static const struct { const char *mod; uint16_t ord; const char *name; } fle_ord
 };
 #define FLE_ORDINAL_N (sizeof fle_ordinals / sizeof fle_ordinals[0])
 
-/* The nine shell32 PIDL (ITEMIDLIST) functions of the table above. The runtime has no shell namespace and no ITEMIDLIST model, so each is a
- * response-table row (GetProcAddress gives the guest a pseudo-VA, not NULL) and stops by name when it is called (decision 0099; the same shape as
- * msctf!SetInputScope, decision 0055). ILFree is also a normal import of the lifted DLL (the IAT thunk 0x593410): the row makes that thunk a named
- * stop instead of "unsupported instruction". */
+/* shell32 PIDL (ITEMIDLIST) functions fetched by ordinal: answered by fle_ole.c through weak hooks so
+ * TPIDLClipboardFormat ("Shell IDList Array") works for Picker pattern/clip OLE drag-and-drop; builds
+ * without fle_ole.c keep the named-stop fallback (decision 0099 / decision 0126). */
 static void shell32_pidl_stop(const char *api) __attribute__((noreturn));
 static void shell32_pidl_stop(const char *api)
 {
     fprintf(stderr, "fle: shell32!%s: not answered: a shell PIDL (ITEMIDLIST) function, and the runtime has no shell namespace or ITEMIDLIST model (decision 0099)\n", api);
     abort();
 }
-#define FLE_PIDL_STUB(n) void fle_imp_##n(void) { shell32_pidl_stop(#n); }
-FLE_PIDL_STUB(ILFindLastID)
-FLE_PIDL_STUB(ILRemoveLastID)
-FLE_PIDL_STUB(ILClone)
-FLE_PIDL_STUB(ILCloneFirst)
-FLE_PIDL_STUB(ILIsEqual)
-FLE_PIDL_STUB(ILCombine)
-FLE_PIDL_STUB(ILGetSize)
-FLE_PIDL_STUB(ILGetNext)
-/* Decision 0126 (wall 87, PROVISIONAL): ILFree frees an ITEMIDLIST of fle_ole.c (the Learn page: the same as CoTaskMemFree on Windows 2000 and later); a build without fle_ole.c still stops by name. */
+uint64_t fle_ole_il_find_last(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_remove_last(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_clone(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_clone_first(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_is_equal(const char *api, uint64_t p1, uint64_t p2) __attribute__((weak));
+uint64_t fle_ole_il_combine(const char *api, uint64_t p1, uint64_t p2) __attribute__((weak));
+uint64_t fle_ole_il_get_size(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_get_next(const char *api, uint64_t pidl) __attribute__((weak));
 void fle_ole_il_free(const char *api, uint64_t pidl) __attribute__((weak));
+
+#define FLE_PIDL_HOOK1(n, fn) void fle_imp_##n(void) { if ((fn) == NULL) shell32_pidl_stop(#n); R[0] = (fn)(#n, R[1]); }
+#define FLE_PIDL_HOOK2(n, fn) void fle_imp_##n(void) { if ((fn) == NULL) shell32_pidl_stop(#n); R[0] = (fn)(#n, R[1], R[2]); }
+FLE_PIDL_HOOK1(ILFindLastID, fle_ole_il_find_last)
+FLE_PIDL_HOOK1(ILRemoveLastID, fle_ole_il_remove_last)
+FLE_PIDL_HOOK1(ILClone, fle_ole_il_clone)
+FLE_PIDL_HOOK1(ILCloneFirst, fle_ole_il_clone_first)
+FLE_PIDL_HOOK2(ILIsEqual, fle_ole_il_is_equal)
+FLE_PIDL_HOOK2(ILCombine, fle_ole_il_combine)
+FLE_PIDL_HOOK1(ILGetSize, fle_ole_il_get_size)
+FLE_PIDL_HOOK1(ILGetNext, fle_ole_il_get_next)
 void fle_imp_ILFree(void)
 {
     if (fle_ole_il_free == NULL) shell32_pidl_stop("ILFree");
@@ -382,6 +394,20 @@ void fle_imp_ILFree(void)
 #define FLE_RT_PROC_BASE UINT64_C(0x7FF960000000)
 #define FLE_RT_PROC_STEP UINT64_C(0x10)
 extern void fle_imp_NormalizeString(void) __attribute__((weak));
+extern void fle_imp_ILVideo_LoadBitmap(void) __attribute__((weak));
+extern void fle_imp_GlobalMemoryStatusEx(void) __attribute__((weak));
+
+enum {
+    RT_PROC_NORMALIZE_STRING = 0,
+    RT_PROC_CAPTURE_STACK = 1,
+    RT_PROC_ILVIDEO_LOAD_BITMAP = 2,
+    RT_PROC_GLOBAL_MEMORY_STATUS_EX = 3,
+    RT_PROC_RET_TRUE = 4,
+    RT_PROC_RET_ZERO = 5,
+    RT_PROC_RET_E_NOTIMPL = 6,
+    RT_PROC_DPI_CONTEXT = 7,
+    RT_PROC_FINAL_PATH = 8
+};
 
 static void fle_rt_RtlCaptureStackBackTrace(void)
 {
@@ -394,24 +420,98 @@ static uint64_t fle_rt_proc_lookup(const char *mod, const char *name)
 {
     if (fle_imp_NormalizeString != NULL && strcmp(name, "NormalizeString") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0))
-        return FLE_RT_PROC_BASE;
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_NORMALIZE_STRING * FLE_RT_PROC_STEP;
     if (strcmp(name, "RtlCaptureStackBackTrace") == 0 &&
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0 || strcmp(mod, "ntdll.dll") == 0))
-        return FLE_RT_PROC_BASE + FLE_RT_PROC_STEP;
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_CAPTURE_STACK * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "ilvideo_x64.dll") == 0) {
+        if (fle_imp_ILVideo_LoadBitmap != NULL && strcmp(name, "ILVideo_LoadBitmap") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_ILVIDEO_LOAD_BITMAP * FLE_RT_PROC_STEP;
+        /* FLEngine's LoadILVideoLibrary (0x66d230) caches the non-NULL HMODULE before checking
+         * GetProcAddress, so on a second call it returns true even if video exports were NULL,
+         * crashing 0xa6135a on indirect call to 0 (e.g. DEDZII - NIGHT TERROR.flp). Return clean
+         * non-zero error codes for openFile/encoderOpenFile and zero/no-op for the other exports. */
+        if (strcmp(name, "ILVideo_openFile") == 0 || strcmp(name, "ILVideo_encoderOpenFile") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * FLE_RT_PROC_STEP;
+        if (strcmp(name, "ILVideo_createDecoder") == 0 || strcmp(name, "ILVideo_destroyDecoder") == 0 ||
+            strcmp(name, "ILVideo_closeFile") == 0 || strcmp(name, "ILVideo_startDecoder") == 0 ||
+            strcmp(name, "ILVideo_stopDecoder") == 0 || strcmp(name, "ILVideo_setPlaybackPosition") == 0 ||
+            strcmp(name, "ILVideo_getPlaybackPosition") == 0 || strcmp(name, "ILVideo_isDecoderRunning") == 0 ||
+            strcmp(name, "ILVideo_getDLLVersion") == 0 || strcmp(name, "ILVideo_getSMPTETimecode") == 0 ||
+            strcmp(name, "ILVideo_isSeeking") == 0 || strcmp(name, "ILVideo_SetOptimalResolution") == 0 ||
+            strcmp(name, "ILVideo_hasReachedEnd") == 0 || strcmp(name, "ILVideo_createEncoder") == 0 ||
+            strcmp(name, "ILVideo_destroyEncoder") == 0 || strcmp(name, "ILVideo_encoderCloseFile") == 0 ||
+            strcmp(name, "ILVideo_SaveBitmap") == 0 || strcmp(name, "ILVIdeo_GetCameraNames") == 0 ||
+            strcmp(name, "ILVideo_GetAudioDuration") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * FLE_RT_PROC_STEP;
+    }
+    if (fle_imp_GlobalMemoryStatusEx != NULL && strcmp(name, "GlobalMemoryStatusEx") == 0 &&
+        (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0))
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_GLOBAL_MEMORY_STATUS_EX * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "wtsapi32.dll") == 0 && strcmp(name, "WTSUnRegisterSessionNotification") == 0)
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "uxtheme.dll") == 0 &&
+        (strcmp(name, "BufferedPaintUnInit") == 0 || strcmp(name, "BeginBufferedPaint") == 0 ||
+         strcmp(name, "EndBufferedPaint") == 0 || strcmp(name, "BufferedPaintSetAlpha") == 0))
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "kernel32.dll") == 0 && strcmp(name, "GetFinalPathNameByHandleW") == 0)
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_FINAL_PATH * FLE_RT_PROC_STEP;
+    if (strcmp(mod, "user32.dll") == 0) {
+        if (strcmp(name, "IsProcessDPIAware") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_TRUE * FLE_RT_PROC_STEP;
+        if (strcmp(name, "SetThreadDpiAwarenessContext") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_DPI_CONTEXT * FLE_RT_PROC_STEP;
+        if (strcmp(name, "SetThreadDpiHostingBehavior") == 0 || strcmp(name, "RegisterTouchWindow") == 0 ||
+            strcmp(name, "SetGestureConfig") == 0 || strcmp(name, "GetGestureInfo") == 0 ||
+            strcmp(name, "CloseGestureInfoHandle") == 0 || strcmp(name, "RegisterTouchHitTestingWindow") == 0 ||
+            strcmp(name, "EvaluateProximityToRect") == 0 || strcmp(name, "PackTouchHitTestingProximityEvaluation") == 0)
+            return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_ZERO * FLE_RT_PROC_STEP;
+    }
+    if (strcmp(mod, "shell32.dll") == 0 && strcmp(name, "SHOpenFolderAndSelectItems") == 0)
+        return FLE_RT_PROC_BASE + (uint64_t)RT_PROC_RET_E_NOTIMPL * FLE_RT_PROC_STEP;
     return 0;
 }
 
 int fle_modules_try_proc(uint64_t va)
 {
-    if (va == FLE_RT_PROC_BASE && fle_imp_NormalizeString != NULL) {
+    uint64_t slot;
+    if (va < FLE_RT_PROC_BASE || ((va - FLE_RT_PROC_BASE) % FLE_RT_PROC_STEP) != 0) return 0;
+    slot = (va - FLE_RT_PROC_BASE) / FLE_RT_PROC_STEP;
+    switch (slot) {
+    case RT_PROC_NORMALIZE_STRING:
+        if (fle_imp_NormalizeString == NULL) return 0;
         fle_imp_NormalizeString();
         return 1;
-    }
-    if (va == FLE_RT_PROC_BASE + FLE_RT_PROC_STEP) {
+    case RT_PROC_CAPTURE_STACK:
         fle_rt_RtlCaptureStackBackTrace();
         return 1;
+    case RT_PROC_ILVIDEO_LOAD_BITMAP:
+        if (fle_imp_ILVideo_LoadBitmap == NULL) return 0;
+        fle_imp_ILVideo_LoadBitmap();
+        return 1;
+    case RT_PROC_GLOBAL_MEMORY_STATUS_EX:
+        if (fle_imp_GlobalMemoryStatusEx == NULL) return 0;
+        fle_imp_GlobalMemoryStatusEx();
+        return 1;
+    case RT_PROC_RET_TRUE:
+        R[0] = 1;
+        return 1;
+    case RT_PROC_RET_ZERO:
+        R[0] = 0;
+        return 1;
+    case RT_PROC_RET_E_NOTIMPL:
+        R[0] = UINT64_C(0x80004001);
+        return 1;
+    case RT_PROC_DPI_CONTEXT:
+        R[0] = UINT64_C(0xFFFFFFFFFFFFFFFD); /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE */
+        return 1;
+    case RT_PROC_FINAL_PATH:
+        fle_set_last_error(1u); /* ERROR_INVALID_FUNCTION */
+        R[0] = 0;
+        return 1;
+    default:
+        return 0;
     }
-    return 0;
 }
 
 void fle_imp_GetProcAddress(void)

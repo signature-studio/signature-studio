@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sleep } from './flow.mjs';
 import { closeNew, menuBarRect, menuLabelPlace, openLids, windowTable } from './common.mjs';
+import { grantPersistentStorage } from './storage-permission.mjs';
 
 export { sleep } from './flow.mjs';
 
@@ -120,6 +121,9 @@ export async function startupOnce(browser, origin, viewport, dpr) {
   const out = { engineIdleMs: null, firstIdleMs: null, state: null, error: null };
   try {
     const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    const { targetInfo } = await cdp.send('Target.getTargetInfo');
+    await grantPersistentStorage(browser, targetInfo.browserContextId, origin);
     const t0 = Date.now();
     await page.goto(`${origin}/`, { waitUntil: 'commit', timeout: 120000 });
     for (;;) {

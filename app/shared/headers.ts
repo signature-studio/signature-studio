@@ -15,10 +15,8 @@ export const PRIVACY_HEADERS: Readonly<Record<string, string>> = {
 };
 
 // No external origin may be referenced from the app: everything is 'self'. 'wasm-unsafe-eval' is what WebAssembly.compile needs under a CSP.
-// script-src also allows blob: for ONE use: the engine Worker import()s the emscripten glue from a Blob made of the bytes whose SHA-256 the manifest names (src/engine/fruity.ts), so that the
-// code that runs is exactly the code that was verified. Nothing else creates blob scripts.
 export const CSP =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; " +
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; " +
   "font-src 'self'; media-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 export const MIME: Readonly<Record<string, string>> = {

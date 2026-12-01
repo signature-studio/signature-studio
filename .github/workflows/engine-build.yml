@@ -82,7 +82,7 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/host
-          key: host-${{ hashFiles('ci/**', 'app/scripts/**/*.mjs', 'lift/crates/fe-build/src/main.rs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/**') }}
+          key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-fl.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
       - name: Extract FL host tree (on cache miss)
         if: steps.host-cache.outputs.cache-hit != 'true'
         env:
@@ -123,50 +123,59 @@ jobs:
         with:
           path: lift/out-app/host-extra/resources/Data/Demo projects
           key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
-      - name: Restore minimal C-only wasm32 sysroot & Binaryen cache (R2)
+      - name: Restore matched bare LLVM/Binaryen & C+C++hdr sysroot cache (R2)
         id: wasm-tc
         uses: runs-on/cache@v5.0.7
         with:
-          path: |
-            ${{ runner.temp }}/wasm-tc/share/wasi-sysroot
-            ${{ runner.temp }}/wasm-tc/bin/wasm-opt
-            ${{ runner.temp }}/wasm-tc/bin/wasm-merge
-          key: wasm-tc-c-only-v1-${{ hashFiles('ci/versions.env') }}
+          path: ${{ runner.temp }}/wasm-tc
+          key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
       - name: Bootstrap emsdk (1-time cold cache miss only)
         if: steps.wasm-tc.outputs.cache-hit != 'true'
         uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.0
-      - name: Extract minimal C-only sysroot (10 libs) & Binaryen (on miss)
+      - name: Extract matched bare LLVM/Binaryen binaries & minimal sysroot (on miss)
         if: steps.wasm-tc.outputs.cache-hit != 'true'
         run: |
           emsdk_root="${EMSDK:-$(dirname "$(dirname "$(dirname "$(command -v emcc)")")")}"
-          src="$emsdk_root/upstream/emscripten/cache/sysroot"
-          dst="$RUNNER_TEMP/wasm-tc/share/wasi-sysroot"
-          mkdir -p "$dst/include" "$dst/lib/wasm32-emscripten" "$RUNNER_TEMP/wasm-tc/bin"
+          up="$emsdk_root/upstream"
+          src="$up/emscripten/cache/sysroot"
+          tc="$RUNNER_TEMP/wasm-tc"
+          dst="$tc/share/wasi-sysroot"
+          mkdir -p "$tc/bin" "$tc/lib" "$dst/include/c++" "$dst/lib/wasm32-emscripten"
+          cp -L "$up/bin/clang" "$tc/bin/clang"
+          ln -sf clang "$tc/bin/clang++"
+          cp -L "$up/bin/wasm-ld" "$tc/bin/wasm-ld"
+          cp -L "$up/bin/llvm-ar" "$tc/bin/llvm-ar"
+          cp -L "$up/bin/wasm-opt" "$tc/bin/wasm-opt"
+          cp -L "$up/bin/wasm-merge" "$tc/bin/wasm-merge"
+          cp -a "$up/lib/clang" "$tc/lib/clang"
+          find "$up/lib" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' -exec cp -a {} "$tc/lib/" \;
           find "$src/include" -maxdepth 1 -type f ! -name 'arm_neon.h' -exec cp -a {} "$dst/include/" \;
           for d in arpa bits compat emscripten net netinet sys wasi; do
             cp -a "$src/include/$d" "$dst/include/"
           done
+          cp -a "$src/include/c++/v1" "$dst/include/c++/v1"
           for f in crtbegin-mt.o libstubs.a libc-mt.a libc.a libdlmalloc-mt.a libdlmalloc.a libemcc-legacysjlj-mt.a libemcc-legacysjlj.a libclang_rt.builtins-mt.a libclang_rt.builtins.a; do
             cp -a "$src/lib/wasm32-emscripten/$f" "$dst/lib/wasm32-emscripten/"
           done
-          cp -a "$emsdk_root/upstream/bin/wasm-opt" "$emsdk_root/upstream/bin/wasm-merge" "$RUNNER_TEMP/wasm-tc/bin/"
-      - name: Install clang-20/lld-20/llvm-20 & link fixed wasm-tc toolchain
+      - name: Add matched bare wasm-tc toolchain to PATH
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-20 lld-20 llvm-20
-          mkdir -p "$RUNNER_TEMP/wasm-tc/bin"
-          for t in clang clang++ wasm-ld llvm-ar; do
-            ln -sf "/usr/lib/llvm-20/bin/$t" "$RUNNER_TEMP/wasm-tc/bin/$t"
-          done
           echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"
-      - name: Cache compiled C object files (obj-cache)
+          "$RUNNER_TEMP/wasm-tc/bin/clang++" --version
+          "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" --version
+      - name: Cache Blend2D source archive (R2)
+        uses: runs-on/cache@v5.0.7
+        with:
+          path: lift/out-app/blend2d-*.tar.gz
+          key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/fe-build/src/main.rs') }}
+          restore-keys: blend2d-src-
+      - name: Cache compiled C/C++ object files (obj-cache)
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/obj-cache
-          key: obj-cache-llvm20-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/hyb1/**', 'lift/harness/fruity/**') }}
-          restore-keys: obj-cache-llvm20-
+          key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/fruity/**') }}
+          restore-keys: obj-cache-llvm23-
       - name: Cache content-addressed fe-wasmgen DLL modules (hyb/cache)
         uses: runs-on/cache@v5.0.7
         with:
@@ -186,8 +195,8 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/.br-cache
-          key: br-cache-${{ hashFiles('lift/**', 'ci/**') }}
-          restore-keys: br-cache-
+          key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
+          restore-keys: br-cache-v1-
       - name: Build engine
         run: lift/target/release/fe-build engine
       - name: Build bundle
@@ -219,20 +228,17 @@ jobs:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: ${{ runner.temp }}/wasm-func-names.tsv.gz
-      - name: Publish content-addressed engine bundle cache (reused by app-ci)
+      - name: Upload built app/dist for E2E, PR preview & deploy
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: app-dist-engine-${{ github.sha }}
+          retention-days: 7
+          path: app/dist
+      - name: Publish content-addressed engine bundle cache (reused by E2E, deploy, app-ci & agent-v2)
         uses: runs-on/cache/save@v5.0.7
         with:
-          path: |
-            app/dist
-            lift/out-app/bundle
+          path: lift/out-app/bundle
           key: ${{ steps.keys.outputs.engine_key }}
-      - name: Save SHA-keyed bundle cache for E2E & deploy
-        uses: runs-on/cache/save@v5.0.7
-        with:
-          path: |
-            app/dist
-            lift/out-app/bundle
-          key: bundle-${{ github.sha }}
 
   e2e-tier1:
     name: Tier-1 E2E (${{ matrix.name }})
@@ -259,8 +265,27 @@ jobs:
       - uses: $/.github/actions/run-e2e
         with:
           e2e-args: ${{ matrix.args }}
-          bundle-key: bundle-${{ github.sha }}
+          bundle-key: ${{ needs.build-engine.outputs.engine_key }}
+          app-dist-artifact: app-dist-engine-${{ github.sha }}
           artifact-name: e2e-tier1-${{ matrix.name }}-${{ github.sha }}
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+
+  perf-gate:
+    name: Tier-1 Perf Gate (L-105)
+    needs: build-engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-r2
+        with:
+          cache-dependency-path: tools/e2e/package-lock.json
+      - uses: $/.github/actions/run-perf-gate
+        with:
+          bundle-key: ${{ needs.build-engine.outputs.engine_key }}
+          app-dist-artifact: app-dist-engine-${{ github.sha }}
+          artifact-name: perf-gate-engine-${{ github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
 
@@ -269,6 +294,7 @@ jobs:
     needs:
       - build-engine
       - e2e-tier1
+      - perf-gate
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -279,8 +305,7 @@ jobs:
         with:
           sync-r2: "false"
           preview-name: pr-${{ github.event.pull_request.number }}
-          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
-          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          app-dist-artifact: app-dist-engine-${{ github.sha }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
   deploy:
@@ -288,6 +313,7 @@ jobs:
     needs:
       - build-engine
       - e2e-tier1
+      - perf-gate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -301,6 +327,8 @@ jobs:
       - uses: $/.github/actions/deploy-worker
         with:
           sync-r2: "true"
+          bundle-key: ${{ needs.build-engine.outputs.engine_key }}
+          app-dist-artifact: app-dist-engine-${{ github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

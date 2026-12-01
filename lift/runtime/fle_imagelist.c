@@ -27,6 +27,7 @@
 #include "fle_gdc.h"
 #include "fle_imagelist.h"
 #include "fle_imports.h"
+#include "fle_input.h"
 #include "fle_raster.h"
 #include "fle_runtime.h"
 #include "fle_win.h"
@@ -39,8 +40,9 @@
 #define DRAG_ALPHA 192u
 
 void fle_imp_LockWindowUpdate(void) __attribute__((weak));
-void fle_imp_GetDCEx(void) __attribute__((weak));
-void fle_imp_ReleaseDC(void) __attribute__((weak));
+void fle_desk_mark_dirty(void) __attribute__((weak));
+void fle_desk_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1) __attribute__((weak));
+int fle_win_input_view(uint64_t hwnd, fle_win_iview *out) __attribute__((weak));
 
 typedef struct {
     int used;
@@ -261,7 +263,7 @@ void fle_imp_ImageList_Replace(void)
     R[0] = 1;
 }
 
-/* ---- layer E: the drag ---- */
+/* ---- layer E: the drag (non-destructive compositor overlay quad; never mutates destination window surfaces) ---- */
 static struct {
     int active;                   /* BeginDrag without EndDrag */
     int slot;                     /* the temporary list (one image) */
@@ -269,34 +271,9 @@ static struct {
     int locked;                   /* DragEnter took LockWindowUpdate */
     int32_t x, y, dx, dy;
     int shown;
-    uint32_t *saved;              /* the pixels under the image while it is shown */
-    uint8_t *valid;
+    uint32_t *premul;             /* premultiplied 32-bit BGRA pixels for fle_desk overlay */
+    fle_rsurf surf;               /* surface view over premul[] */
 } drag;
-
-/* a window DC like Wine's: GetDCEx(hwnd, NULL, DCX_WINDOW | DCX_CACHE | DCX_LOCKWINDOWUPDATE); 0 when it cannot be made */
-static uint64_t drag_dc(void)
-{
-    uint64_t sv[16], dc;
-
-    if (!fle_imp_GetDCEx) fle_stop("ImageList_DragEnter", "GetDCEx is not linked");
-    memcpy(sv, R, sizeof sv);
-    R[1] = drag.hwnd == FLE_DESKTOP_HANDLE ? 0 : drag.hwnd; R[2] = 0; R[8] = 0x403u;
-    fle_imp_GetDCEx();
-    dc = R[0];
-    memcpy(R, sv, sizeof sv);
-    return dc;
-}
-
-static void drag_release(uint64_t dc)
-{
-    uint64_t sv[16];
-
-    if (!fle_imp_ReleaseDC) return;
-    memcpy(sv, R, sizeof sv);
-    R[1] = drag.hwnd == FLE_DESKTOP_HANDLE ? 0 : drag.hwnd; R[2] = dc;
-    fle_imp_ReleaseDC();
-    memcpy(R, sv, sizeof sv);
-}
 
 static void drag_lock(uint64_t hwnd)
 {
@@ -307,36 +284,22 @@ static void drag_lock(uint64_t hwnd)
     R[1] = hwnd;
     fle_imp_LockWindowUpdate();
     if (hwnd != 0) drag.locked = (R[0] & 0xFFFFFFFFu) != 0;
+    else drag.locked = 0;
     memcpy(R, sv, sizeof sv);
 }
 
-/* show (1) or hide (0) the drag image: 1 on success, 0 when it already is so or no drag */
-static int drag_show(const char *api, int show)
+static void drag_notify(void)
 {
-    il_t *l;
-    uint64_t dc;
-    int32_t x, y;
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
+}
 
+/* show (1) or hide (0) the drag overlay: 1 on success, 0 when it already is so or no drag */
+static int drag_show(int show)
+{
     if (!drag.active) return 0;
     if ((drag.shown && show) || (!drag.shown && !show)) return 0;
-    l = &ils[drag.slot];
-    x = drag.x - drag.dx;
-    y = drag.y - drag.dy;
-    dc = drag_dc();
-    if (dc == 0) return 0;
-    if (show) {
-        size_t n = (size_t)l->cx * (size_t)l->cy;
-
-        free(drag.saved); free(drag.valid);
-        drag.saved = (uint32_t *)calloc(n, 4);
-        drag.valid = (uint8_t *)calloc(n, 1);
-        if (!drag.saved || !drag.valid) fle_stop(api, "out of memory");
-        if (!fle_gdi_dc_blend32(api, dc, x, y, l->cx, l->cy, l->px, DRAG_ALPHA, drag.saved, drag.valid)) fle_stop(api, "the window's drawing surface is not a 32-bit surface that can be written");
-    } else if (drag.saved) {
-        if (!fle_gdi_dc_put32(api, dc, x, y, l->cx, l->cy, drag.saved, drag.valid)) fle_stop(api, "the window's drawing surface is not a 32-bit surface that can be written");
-    }
     drag.shown = show;
-    drag_release(dc);
+    drag_notify();
     return 1;
 }
 
@@ -344,14 +307,39 @@ void fle_imp_ImageList_BeginDrag(void)
 {
     int k = il_index(R[1]), t;
     int32_t i = (int32_t)(uint32_t)R[2];
+    size_t npx, j;
+    const uint32_t *src;
 
     if (k < 0 || i < 0 || i >= ils[k].count || drag.active) { R[0] = 0; return; }
     t = il_new(ils[k].cx, ils[k].cy, ils[k].flags, 1);
     if (t < 0) { R[0] = 0; return; }
-    memcpy(ils[t].px, ils[k].px + (size_t)i * (size_t)ils[k].cx * (size_t)ils[k].cy, (size_t)ils[k].cx * (size_t)ils[k].cy * 4u);
+    npx = (size_t)ils[k].cx * (size_t)ils[k].cy;
+    src = ils[k].px + (size_t)i * npx;
+    memcpy(ils[t].px, src, npx * 4u);
     ils[t].count = 1;
     ils[t].bk = ils[k].bk;
     memset(&drag, 0, sizeof drag);
+    drag.premul = (uint32_t *)malloc(npx * 4u);
+    if (!drag.premul) {
+        il_free(t);
+        R[0] = 0;
+        return;
+    }
+    for (j = 0; j < npx; j++) {
+        uint32_t p = src[j], b = p & 0xFFu, g = (p >> 8) & 0xFFu, r = (p >> 16) & 0xFFu, a = p >> 24;
+
+        b = (b * a + 127u) / 255u;
+        g = (g * a + 127u) / 255u;
+        r = (r * a + 127u) / 255u;
+        drag.premul[j] = b | (g << 8) | (r << 16) | (a << 24);
+    }
+    drag.surf.bits = (uint8_t *)(void *)drag.premul;
+    drag.surf.width = (uint32_t)ils[t].cx;
+    drag.surf.height = (uint32_t)ils[t].cy;
+    drag.surf.stride = (uint32_t)ils[t].cx * 4u;
+    drag.surf.bpp = 32u;
+    drag.surf.bottom_up = 0;
+    drag.surf.comp = 0u;
     drag.active = 1;
     drag.slot = t;
     drag.dx = (int32_t)(uint32_t)R[8];
@@ -368,7 +356,8 @@ void fle_imp_ImageList_DragEnter(void)
     drag.x = (int32_t)(uint32_t)R[2];
     drag.y = (int32_t)(uint32_t)R[8];
     if (hwnd) drag_lock(hwnd);                                    /* Learn: "locks updates to the specified window during a drag operation" */
-    R[0] = drag_show("ImageList_DragEnter", 1) ? 1u : 0u;
+    if (fle_desk_wrote) fle_desk_wrote(FLE_DESK_DRAG_LID, 0, 0, (int64_t)drag.surf.width, (int64_t)drag.surf.height);
+    R[0] = drag_show(1) ? 1u : 0u;
 }
 
 void fle_imp_ImageList_DragMove(void)
@@ -376,40 +365,39 @@ void fle_imp_ImageList_DragMove(void)
     int32_t x = (int32_t)(uint32_t)R[1], y = (int32_t)(uint32_t)R[2];
 
     if (!drag.active) { R[0] = 0; return; }
-    if (drag.shown) {
-        (void)drag_show("ImageList_DragMove", 0);               /* put the pixels back, then save and draw at the new place */
-        drag.x = x; drag.y = y;
-        (void)drag_show("ImageList_DragMove", 1);
-    } else {
-        drag.x = x; drag.y = y;
+    if (drag.x != x || drag.y != y) {
+        drag.x = x;
+        drag.y = y;
+        if (drag.shown) drag_notify();
     }
     R[0] = 1;
 }
 
 void fle_imp_ImageList_DragLeave(void)
 {
-    if (drag.active) (void)drag_show("ImageList_DragLeave", 0);
-    if (drag.locked) {
-        uint64_t sv[16];
-
-        memcpy(sv, R, sizeof sv);
-        R[1] = 0;
-        if (fle_imp_LockWindowUpdate) fle_imp_LockWindowUpdate();   /* "unlocks the specified window": the one that DragEnter locked */
-        memcpy(R, sv, sizeof sv);
-        drag.locked = 0;
-    }
+    if (drag.active) (void)drag_show(0);
+    if (drag.locked) drag_lock(0);                                /* "unlocks the specified window": the one that DragEnter locked */
     R[0] = 1;
 }
 
 void fle_imp_ImageList_DragShowNolock(void)
 {
-    R[0] = drag_show("ImageList_DragShowNolock", (R[1] & 0xFFFFFFFFu) != 0) ? 1u : 0u;
+    R[0] = drag_show((R[1] & 0xFFFFFFFFu) != 0) ? 1u : 0u;
 }
 
 void fle_imp_ImageList_EndDrag(void)
 {
-    if (drag.active) il_free(drag.slot);
-    free(drag.saved); free(drag.valid);
+    if (drag.locked) drag_lock(0);
+    if (drag.active) {
+        int was_shown = drag.shown;
+
+        il_free(drag.slot);
+        free(drag.premul);
+        memset(&drag, 0, sizeof drag);
+        if (was_shown) drag_notify();
+        return;
+    }
+    free(drag.premul);
     memset(&drag, 0, sizeof drag);
 }
 
@@ -427,6 +415,25 @@ int fle_il_drag_active(int *shown)
 {
     if (shown) *shown = drag.shown;
     return drag.active;
+}
+
+int fle_il_drag_overlay(int32_t *x, int32_t *y, uint32_t *alpha, const fle_rsurf **surf)
+{
+    int32_t ox = 0, oy = 0;
+
+    if (!drag.active || !drag.shown || !drag.premul) return 0;
+    if (drag.hwnd != 0 && drag.hwnd != FLE_DESKTOP_HANDLE && fle_win_input_view) {
+        fle_win_iview v;
+
+        if (!fle_win_input_view(drag.hwnd, &v)) return 0;
+        ox = v.ox;
+        oy = v.oy;
+    }
+    if (x) *x = ox + drag.x - drag.dx;
+    if (y) *y = oy + drag.y - drag.dy;
+    if (alpha) *alpha = DRAG_ALPHA;
+    if (surf) *surf = &drag.surf;
+    return 1;
 }
 
 /* ---- named stops ---- */

@@ -1,21 +1,80 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeText, resourceOf, webView2Message } from '../../src/engine/webview2-log.ts';
 import {
   dirOf,
+  FACE_ATTR,
+  FACE_BACKGROUND,
+  FACE_ID_ATTR,
+  FULLY_OCCLUDED_CLIP,
   faceClipPath,
   faceRect,
   joinPath,
   rewriteRefs,
   splitStyles,
   subtractBoxes,
+  WebView2Face,
   withoutCspBlocked,
   withoutScripts,
 } from '../../src/ui/webview2-surface.ts';
 
-describe('the WebView2 model lines the page needs (Issue #1362)', () => {
-  it('reads the controller bounds with the window origin', () => {
-    expect(webView2Message('webview2: put_Bounds (ICoreWebView2Controller) bounds=0,0,365,299 origin=-5,139')).toEqual({
+class FakeNode {
+  readonly tag: string;
+  readonly children: FakeNode[] = [];
+  parent: FakeNode | null = null;
+  readonly style: Record<string, string> = {};
+  readonly attrs = new Map<string, string>();
+  title = '';
+  src = '';
+  srcdoc = '';
+  readonly posted: unknown[] = [];
+  readonly contentWindow = {
+    postMessage: (m: unknown) => {
+      this.posted.push(m);
+    },
+  };
+  private readonly listeners = new Map<string, (() => void)[]>();
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+  append(...kids: FakeNode[]): void {
+    for (const k of kids) {
+      k.remove();
+      k.parent = this;
+      this.children.push(k);
+    }
+  }
+  remove(): void {
+    if (this.parent) {
+      const idx = this.parent.children.indexOf(this);
+      if (idx >= 0) this.parent.children.splice(idx, 1);
+      this.parent = null;
+    }
+  }
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, v);
+  }
+  removeAttribute(k: string): void {
+    this.attrs.delete(k);
+    if (k === 'srcdoc') this.srcdoc = '';
+    if (k === 'src') this.src = '';
+  }
+  addEventListener(type: string, fn: () => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  emit(type: string): void {
+    for (const fn of this.listeners.get(type) ?? []) fn();
+  }
+}
+
+describe('the WebView2 model lines the page needs (Issue #1362 & Multi-WebView2 isolation)', () => {
+  it('reads the controller bounds with the window origin and requires explicit id=', () => {
+    expect(
+      webView2Message('webview2: put_Bounds (ICoreWebView2Controller) id=1 bounds=0,0,365,299 origin=-5,139'),
+    ).toEqual({
       t: 'webview2',
+      id: 1,
       op: 'bounds',
       left: 0,
       top: 0,
@@ -24,8 +83,14 @@ describe('the WebView2 model lines the page needs (Issue #1362)', () => {
       originX: -5,
       originY: 139,
     });
-    expect(webView2Message('webview2: put_Bounds (ICoreWebView2Controller) bounds=0,0,364,905 origin=none')).toEqual({
+    expect(
+      webView2Message('webview2: put_Bounds (ICoreWebView2Controller) bounds=0,0,365,299 origin=-5,139'),
+    ).toBeNull();
+    expect(
+      webView2Message('webview2: put_Bounds (ICoreWebView2Controller) id=2 bounds=0,0,364,905 origin=none'),
+    ).toEqual({
       t: 'webview2',
+      id: 2,
       op: 'bounds',
       left: 0,
       top: 0,
@@ -36,26 +101,42 @@ describe('the WebView2 model lines the page needs (Issue #1362)', () => {
     });
   });
 
-  it('reads the visibility and the Navigate of the bundled page', () => {
-    expect(webView2Message('[err] webview2: put_IsVisible (ICoreWebView2Controller) isVisible=0')).toEqual({
+  it('reads visibility, Close, and Navigate (local bundle and external https://)', () => {
+    expect(webView2Message('[err] webview2: put_IsVisible (ICoreWebView2Controller) id=1 isVisible=0')).toEqual({
       t: 'webview2',
+      id: 1,
       op: 'visible',
       visible: false,
     });
+    expect(webView2Message('webview2: Close (ICoreWebView2Controller) id=2')).toEqual({
+      t: 'webview2',
+      id: 2,
+      op: 'close',
+    });
     const line =
-      'webview2: Navigate (ICoreWebView2) uri="file://C:\\\\Program Files\\\\Image-Line\\\\FL Studio 21\\\\System\\\\Internet\\\\error-offline.html" units=82';
+      'webview2: Navigate (ICoreWebView2) id=1 uri="file://C:\\\\Program Files\\\\Image-Line\\\\FL Studio 21\\\\System\\\\Internet\\\\error-offline.html" units=82';
     expect(webView2Message(line)).toEqual({
       t: 'webview2',
+      id: 1,
       op: 'navigate',
       uri: 'file://C:\\Program Files\\Image-Line\\FL Studio 21\\System\\Internet\\error-offline.html',
       resource: 'resources/System/Internet/error-offline.html',
+    });
+    expect(
+      webView2Message('webview2: Navigate (ICoreWebView2) id=2 uri="https://www.image-line.com/buy" units=30'),
+    ).toEqual({
+      t: 'webview2',
+      id: 2,
+      op: 'navigate',
+      uri: 'https://www.image-line.com/buy',
+      resource: null,
     });
   });
 
   it('skips the fire lines, the other methods, and a text that the model cut', () => {
     expect(webView2Message('webview2: fire NavigationStarting (ICoreWebView2) uri="about:blank"')).toBeNull();
     expect(webView2Message('webview2: get_Source (ICoreWebView2) -> "about:blank"')).toBeNull();
-    expect(webView2Message('webview2: Navigate (ICoreWebView2) uri="file://…" units=400')).toBeNull();
+    expect(webView2Message('webview2: Navigate (ICoreWebView2) id=1 uri="file://…" units=1200')).toBeNull();
     expect(webView2Message('fle: something else')).toBeNull();
   });
 
@@ -64,17 +145,20 @@ describe('the WebView2 model lines the page needs (Issue #1362)', () => {
     expect(resourceOf('https://example.invalid/x')).toBeNull();
   });
 
-  it('reads a posted message and an executed script', () => {
+  it('reads a posted message and an executed script with controller id', () => {
     expect(
       webView2Message(
-        'webview2: PostWebMessageAsJson (ICoreWebView2) message="\\u007b\\u0022a\\u0022:1\\u007d" units=7',
+        'webview2: PostWebMessageAsJson (ICoreWebView2) id=3 message="\\u007b\\u0022a\\u0022:1\\u007d" units=7',
       ),
-    ).toEqual({ t: 'webview2', op: 'post', json: '{"a":1}' });
-    expect(webView2Message('webview2: ExecuteScript (ICoreWebView2) script="1+1" units=3 handler=0x7f00')).toEqual({
-      t: 'webview2',
-      op: 'exec',
-      script: '1+1',
-    });
+    ).toEqual({ t: 'webview2', id: 3, op: 'post', json: '{"a":1}' });
+    expect(webView2Message('webview2: ExecuteScript (ICoreWebView2) id=3 script="1+1" units=3 handler=0x7f00')).toEqual(
+      {
+        t: 'webview2',
+        id: 3,
+        op: 'exec',
+        script: '1+1',
+      },
+    );
   });
 });
 
@@ -147,6 +231,148 @@ describe('the face of the Browser panel (Issue #1362)', () => {
   });
 });
 
+describe('multi-WebView2 per-controller isolation', () => {
+  const savedDoc = (globalThis as Record<string, unknown>).document;
+  beforeEach(() => {
+    (globalThis as Record<string, unknown>).document = { createElement: (tag: string) => new FakeNode(tag) };
+  });
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).document = savedDoc;
+  });
+
+  it('isolates bounds, visibility, navigation, and Close across sibling controllers', async () => {
+    const root = new FakeNode('div');
+    const loaded = vi.fn();
+    const openExternal = vi.fn();
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded,
+      posted: () => {},
+      openExternal,
+      log: () => {},
+    });
+
+    // Controller 1: Browser Sounds panel
+    face.handle({
+      t: 'webview2',
+      id: 1,
+      op: 'bounds',
+      left: 0,
+      top: 0,
+      right: 320,
+      bottom: 900,
+      originX: 0,
+      originY: 120,
+    });
+    face.handle({ t: 'webview2', id: 1, op: 'navigate', uri: 'https://sounds.image-line.com/', resource: null });
+    // Controller 2: Buy FL Studio dialog
+    face.handle({
+      t: 'webview2',
+      id: 2,
+      op: 'bounds',
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 500,
+      originX: 400,
+      originY: 200,
+    });
+    face.handle({ t: 'webview2', id: 2, op: 'navigate', uri: 'https://www.image-line.com/buy', resource: null });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(face.count).toBe(2);
+    expect(root.children.length).toBe(2);
+    const frame1 = root.children[0]!.children[0]!;
+    const frame2 = root.children[1]!.children[0]!;
+    expect(frame1.attrs.get(FACE_ATTR)).toBe('1');
+    expect(frame1.attrs.get(FACE_ID_ATTR)).toBe('1');
+    expect(frame1.style.left).toBe('0px');
+    expect(frame1.style.width).toBe('320px');
+    expect(frame1.src).toBe('/_wv2/sounds.image-line.com/');
+    expect(frame1.srcdoc).toBe('');
+    expect(frame2.attrs.get(FACE_ID_ATTR)).toBe('2');
+    expect(frame2.style.left).toBe('400px');
+    expect(frame2.style.width).toBe('600px');
+    expect(frame2.src).toBe('/_wv2/www.image-line.com/buy');
+    expect(frame2.srcdoc).toBe('');
+
+    // Closing controller 2 destroys ONLY controller 2's wrapper & iframe; controller 1 stays untouched at its exact bounds!
+    face.handle({ t: 'webview2', id: 2, op: 'close' });
+    expect(face.count).toBe(1);
+    expect(root.children.length).toBe(1);
+    expect(root.children[0]!.children[0]!.attrs.get(FACE_ID_ATTR)).toBe('1');
+    expect(root.children[0]!.children[0]!.style.left).toBe('0px');
+    expect(root.children[0]!.children[0]!.style.width).toBe('320px');
+  });
+
+  it('creates a bare iframe with ZERO synthetic offline card on bounds, queues exec/post until load, and toggles occlusion cleanly', () => {
+    const root = new FakeNode('div');
+    const loaded = vi.fn();
+    const openExternal = vi.fn();
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async () => null,
+      loaded,
+      posted: () => {},
+      openExternal,
+      log: () => {},
+    });
+
+    face.handle({
+      t: 'webview2',
+      id: 2,
+      op: 'bounds',
+      left: 0,
+      top: 0,
+      right: 470,
+      bottom: 600,
+      originX: 860,
+      originY: 230,
+    });
+    const frame = root.children[0]!.children[0]!;
+    expect(frame.style.background).toBe(FACE_BACKGROUND);
+    expect(frame.srcdoc).toBe('');
+    expect(frame.src).toBe('');
+    expect(loaded).not.toHaveBeenCalled();
+
+    // Untruncated handleOp navigates allowlisted online URLs via /_wv2/ and flushes queued exec/post on load
+    face.handleOp({ id: 2, op: 'navigate', seq: 0, data: 'https://sounds.cloud.image-line.com/fl-studio?q=abc' });
+    expect(frame.src).toBe('/_wv2/sounds.cloud.image-line.com/fl-studio?q=abc');
+    face.handleOp({ id: 2, op: 'exec', seq: 7, data: 'window.flHelper.onTokenExchange("tok")' });
+    face.handleOp({ id: 2, op: 'post', seq: 0, data: '{"ready":true}' });
+    expect(frame.posted.length).toBe(0);
+    frame.emit('load');
+    expect(loaded).toHaveBeenCalledWith(2);
+    expect(frame.posted).toEqual([
+      { __wv2: 'post', payload: '{"ready":true}' },
+      { __wv2: 'exec', seq: 7, script: 'window.flHelper.onTokenExchange("tok")' },
+    ]);
+
+    // Non-allowlisted external http(s):// opens directly in real browser tab with zero custom card
+    face.handleOp({ id: 2, op: 'navigate', seq: 0, data: 'https://example.org/docs' });
+    expect(openExternal).toHaveBeenCalledWith('https://example.org/docs');
+
+    // Full occlusion hides iframe via valid CSS inset(100%) + visibility/pointer-events (never Chrome-rejected path(evenodd, ""))
+    face.handle({ t: 'webview2', id: 2, op: 'front', rects: [800, 200, 1400, 900] });
+    expect(frame.style.clipPath).toBe(FULLY_OCCLUDED_CLIP);
+    expect(frame.style.visibility).toBe('hidden');
+    expect(frame.style.pointerEvents).toBe('none');
+
+    // Partial occlusion (e.g. menu or tooltip) keeps iframe visible with valid cutout path
+    face.handle({ t: 'webview2', id: 2, op: 'front', rects: [860, 230, 960, 330] });
+    expect(frame.style.clipPath).toContain('path(evenodd, "M');
+    expect(frame.style.visibility).toBe('');
+    expect(frame.style.pointerEvents).toBe('auto');
+
+    // Uncovering restores full unclipped interactive visibility
+    face.handle({ t: 'webview2', id: 2, op: 'front', rects: [] });
+    expect(frame.style.clipPath).toBe('');
+    expect(frame.style.visibility).toBe('');
+    expect(frame.style.pointerEvents).toBe('auto');
+  });
+});
+
 describe('the part of the face that the windows over it do not cover (Issue #1376)', () => {
   const face = { left: 0, top: 0, right: 100, bottom: 80 };
   const area = (boxes: { left: number; top: number; right: number; bottom: number }[]): number =>
@@ -183,8 +409,8 @@ describe('the part of the face that the windows over it do not cover (Issue #137
       }
   });
 
-  it('is empty when a window covers the whole face', () => {
+  it('returns valid inset(100%) when a window covers the whole face (never invalid empty path)', () => {
     expect(subtractBoxes(face, [{ left: -5, top: -5, right: 200, bottom: 200 }])).toEqual([]);
-    expect(faceClipPath(face, [{ left: -5, top: -5, right: 200, bottom: 200 }])).toBe('path(evenodd, "")');
+    expect(faceClipPath(face, [{ left: -5, top: -5, right: 200, bottom: 200 }])).toBe(FULLY_OCCLUDED_CLIP);
   });
 });

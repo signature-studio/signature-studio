@@ -6,6 +6,7 @@ mod x87;
 #[cfg(test)]
 mod tests;
 
+use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
@@ -110,6 +111,11 @@ pub trait Host {
 /// - Unbalanced-RSP continuations (`push cont; ret`, `pop r; sub rsp, N; jmp r`, `pop r; sub rsp, N; push r; ret`,
 ///   shared epilogues, dynamic `alloca`/`and rsp, -32`) are handled seamlessly.
 pub fn exec<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H) -> i32 {
+    let mut steps = 0u64;
+    exec_counted(ctx, entry_va, host, &mut steps)
+}
+
+fn exec_counted<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H, steps: &mut u64) -> i32 {
     let entry_sp = ctx.r[RSP];
     let entry_ret = host.read_int(entry_sp, 8);
     let mut rip = entry_va;
@@ -119,6 +125,7 @@ pub fn exec<H: Host>(ctx: &mut FleCtx, entry_va: u64, host: &mut H) -> i32 {
     let mut buf = [0u8; 15];
 
     loop {
+        *steps = steps.wrapping_add(1);
         let n = host.read_code(rip, &mut buf);
         let mut dec = Decoder::with_ip(64, &buf[..n], rip, DecoderOptions::NONE);
         let insn = dec.decode();
@@ -536,12 +543,125 @@ impl Host for LinearHost {
     }
 }
 
+const TOP_SLOTS: usize = 16;
+
+struct TopSlot {
+    va: AtomicU64,
+    calls: AtomicU64,
+    insns: AtomicU64,
+}
+
+impl TopSlot {
+    const fn new() -> Self {
+        Self {
+            va: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            insns: AtomicU64::new(0),
+        }
+    }
+}
+
+static INTERP_CALLS: AtomicU64 = AtomicU64::new(0);
+static INTERP_INSNS: AtomicU64 = AtomicU64::new(0);
+static INTERP_TOP: [TopSlot; TOP_SLOTS] = [const { TopSlot::new() }; TOP_SLOTS];
+
+#[repr(C, align(8))]
+struct SnapshotBuf(UnsafeCell<[u64; 3 + TOP_SLOTS * 3]>);
+unsafe impl Sync for SnapshotBuf {}
+
+static INTERP_SNAPSHOT: SnapshotBuf = SnapshotBuf(UnsafeCell::new([0; 3 + TOP_SLOTS * 3]));
+
+#[inline]
+fn record_interp_entry(entry_va: u64, delta_insns: u64) {
+    INTERP_INSNS.fetch_add(delta_insns, Ordering::Relaxed);
+    let idx = (((entry_va >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 60) as usize;
+    let slot = &INTERP_TOP[idx];
+    let cur = slot.va.load(Ordering::Relaxed);
+    if cur == entry_va {
+        slot.calls.fetch_add(1, Ordering::Relaxed);
+        slot.insns.fetch_add(delta_insns, Ordering::Relaxed);
+    } else if cur == 0 || slot.insns.load(Ordering::Relaxed) < delta_insns {
+        slot.va.store(entry_va, Ordering::Relaxed);
+        slot.calls.store(1, Ordering::Relaxed);
+        slot.insns.store(delta_insns, Ordering::Relaxed);
+    }
+}
+
+fn collect_top_sorted() -> ([(u64, u64, u64); TOP_SLOTS], usize) {
+    let mut rows = [(0u64, 0u64, 0u64); TOP_SLOTS];
+    let mut n = 0usize;
+    for slot in &INTERP_TOP {
+        let va = slot.va.load(Ordering::Relaxed);
+        if va != 0 {
+            let calls = slot.calls.load(Ordering::Relaxed);
+            let insns = slot.insns.load(Ordering::Relaxed);
+            rows[n] = (va, calls, insns);
+            n += 1;
+        }
+    }
+    rows[..n].sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    (rows, n)
+}
+
+#[no_mangle]
+pub extern "C" fn fle_interp_calls() -> u64 {
+    INTERP_CALLS.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn fle_interp_insns() -> u64 {
+    INTERP_INSNS.load(Ordering::Relaxed)
+}
+
+/// Writes up to `max_entries` non-zero `[va, calls, insns]` triples sorted descending by `insns` into `buf`.
+///
+/// # Safety
+/// `buf` must point to at least `max_entries * 3` writable `u64` elements when `max_entries > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn fle_interp_top(buf: *mut u64, max_entries: u32) -> u32 {
+    if buf.is_null() || max_entries == 0 {
+        return 0;
+    }
+    let (rows, n) = collect_top_sorted();
+    let count = n.min(max_entries as usize);
+    for (i, &(va, calls, insns)) in rows[..count].iter().enumerate() {
+        unsafe {
+            *buf.add(i * 3) = va;
+            *buf.add(i * 3 + 1) = calls;
+            *buf.add(i * 3 + 2) = insns;
+        }
+    }
+    count as u32
+}
+
+/// Populates a static 8-byte-aligned `u64[51]` buffer (`[total_calls, total_insns, top_count, va0, calls0, insns0, ...]`)
+/// and returns its pointer (zero `malloc` for JS callers).
+#[no_mangle]
+pub extern "C" fn fle_interp_stats_snapshot() -> *const u64 {
+    let (rows, n) = collect_top_sorted();
+    let dst = INTERP_SNAPSHOT.0.get() as *mut u64;
+    unsafe {
+        *dst = INTERP_CALLS.load(Ordering::Relaxed);
+        *dst.add(1) = INTERP_INSNS.load(Ordering::Relaxed);
+        *dst.add(2) = n as u64;
+        for (i, &(va, calls, insns)) in rows[..n].iter().enumerate() {
+            *dst.add(3 + i * 3) = va;
+            *dst.add(3 + i * 3 + 1) = calls;
+            *dst.add(3 + i * 3 + 2) = insns;
+        }
+    }
+    dst as *const u64
+}
+
 #[no_mangle]
 pub extern "C" fn fle_interp_exec(ctx: *mut u8, entry_va: u64) -> i32 {
+    INTERP_CALLS.fetch_add(1, Ordering::Relaxed);
     let ctx_ptr = ctx as *mut FleCtx;
     let mut local = unsafe { core::ptr::read(ctx_ptr) };
     let mut host = LinearHost { ctx_ptr };
-    let rc = exec(&mut local, entry_va, &mut host);
+    let mut steps = 0u64;
+    let rc = exec_counted(&mut local, entry_va, &mut host, &mut steps);
+    record_interp_entry(entry_va, steps);
     unsafe { host.sync_out(&local) };
     rc
 }

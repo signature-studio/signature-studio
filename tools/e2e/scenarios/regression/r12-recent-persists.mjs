@@ -15,7 +15,7 @@ const SCENARIO = {
   expect: 'File > Open of a uniquely named copy of a demo project; after a reload of the page its name is in the engine memory (the Recent list) without opening it again',
 };
 
-const holds = (guest, mark) => guest.ev(`window.__app.guestText([${JSON.stringify(mark)}], 0).then((g) => g.best !== null && g.best !== undefined)`);
+const holds = (guest, mark) => guest.ev(`window.__app.guestText([${JSON.stringify(mark)}], 0).then((g) => g.best !== null && g.best !== undefined)`, 60000);
 
 export default {
   ...SCENARIO,

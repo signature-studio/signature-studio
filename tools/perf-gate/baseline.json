@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "policy": "L-105",
+  "calibration": {
+    "refMs": 14,
+    "minScale": 0.85,
+    "maxScale": 1.8
+  },
+  "p1": {
+    "wasmBrBytes": {
+      "baseline": 17000000,
+      "maxRatio": 1.15,
+      "absMax": 24000000,
+      "unit": "B"
+    },
+    "seedBrBytes": {
+      "baseline": 29000000,
+      "maxRatio": 1.15,
+      "absMax": 40000000,
+      "unit": "B"
+    },
+    "bootTransferBrBytes": {
+      "baseline": 62000000,
+      "maxRatio": 1.15,
+      "absMax": 85000000,
+      "unit": "B"
+    },
+    "aotCoveragePct": {
+      "baseline": 95.0,
+      "absMin": 90.0,
+      "unit": "%"
+    },
+    "firstPixelMs": {
+      "baselineGpu": 4500,
+      "baselineSw": 6000,
+      "maxRatio": 1.4,
+      "absMaxGpu": 8000,
+      "absMaxSw": 9500,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "engineIdleMs": {
+      "baselineGpu": 9000,
+      "baselineSw": 21000,
+      "maxRatio": 1.4,
+      "absMaxGpu": 15000,
+      "absMaxSw": 32000,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "startStalls": {
+      "absMax": 0,
+      "unit": "stalls"
+    },
+    "bootInterpInsns": {
+      "absMax": 500000,
+      "unit": "insns"
+    }
+  },
+  "p2": {
+    "playlistPresentFps": {
+      "baselineGpu": 30,
+      "baselineSw": 9,
+      "minRatio": 0.65,
+      "absMinGpu": 16,
+      "absMinSw": 4,
+      "unit": "fps"
+    },
+    "playlistUniqueVisualFps": {
+      "baselineGpu": 24,
+      "baselineSw": 8,
+      "minRatio": 0.65,
+      "absMinGpu": 12,
+      "absMinSw": 3,
+      "unit": "fps"
+    },
+    "playlistFrameCpuMs": {
+      "baselineGpu": 12,
+      "baselineSw": 8,
+      "maxRatio": 2.0,
+      "absMaxGpu": 25,
+      "absMaxSw": 40,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "playlistLatencyP95Ms": {
+      "baselineGpu": 40,
+      "baselineSw": 90,
+      "maxRatio": 1.5,
+      "absMaxGpu": 90,
+      "absMaxSw": 200,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "playlistTailMotionMs": {
+      "absMax": 150,
+      "unit": "ms"
+    },
+    "playlistEdgeDiffShare": {
+      "absMax": 0.08,
+      "unit": "share"
+    },
+    "playlistExposedBlank": {
+      "absMax": 0.05,
+      "unit": "share"
+    },
+    "playlistUploadsPerPresent": {
+      "baseline": 16,
+      "maxRatio": 1.5,
+      "absMax": 64,
+      "unit": "uploads/f"
+    },
+    "playlistUploadBytesPerPresent": {
+      "baseline": 4200000,
+      "maxRatio": 1.5,
+      "absMax": 8000000,
+      "unit": "B/f"
+    },
+    "playlistGlCallsPerPresent": {
+      "baseline": 120,
+      "maxRatio": 1.5,
+      "absMax": 400,
+      "unit": "calls/f"
+    },
+    "playlistInterpInsns": {
+      "absMax": 25000,
+      "unit": "insns"
+    },
+    "pianoRollPresentFps": {
+      "baselineGpu": 30,
+      "baselineSw": 10,
+      "minRatio": 0.65,
+      "absMinGpu": 16,
+      "absMinSw": 4,
+      "unit": "fps"
+    },
+    "pianoRollUniqueVisualFps": {
+      "baselineGpu": 24,
+      "baselineSw": 8,
+      "minRatio": 0.65,
+      "absMinGpu": 12,
+      "absMinSw": 3,
+      "unit": "fps"
+    },
+    "pianoRollFrameCpuMs": {
+      "baselineGpu": 14,
+      "baselineSw": 10,
+      "maxRatio": 2.0,
+      "absMaxGpu": 30,
+      "absMaxSw": 45,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "pianoRollTailMotionMs": {
+      "absMax": 150,
+      "unit": "ms"
+    },
+    "pianoRollEdgeDiffShare": {
+      "absMax": 0.08,
+      "unit": "share"
+    },
+    "pianoRollUploadsPerPresent": {
+      "baseline": 16,
+      "maxRatio": 1.5,
+      "absMax": 64,
+      "unit": "uploads/f"
+    },
+    "pianoRollUploadBytesPerPresent": {
+      "baseline": 4000000,
+      "maxRatio": 1.5,
+      "absMax": 10000000,
+      "unit": "B/f"
+    },
+    "pianoRollGlCallsPerPresent": {
+      "baseline": 120,
+      "maxRatio": 1.5,
+      "absMax": 400,
+      "unit": "calls/f"
+    },
+    "pianoRollInterpInsns": {
+      "absMax": 25000,
+      "unit": "insns"
+    },
+    "ledFadeOutMs": {
+      "baselineGpu": 550,
+      "baselineSw": 700,
+      "maxRatio": 1.7,
+      "absMaxGpu": 900,
+      "absMaxSw": 1450,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "ledFadeInMs": {
+      "baselineGpu": 550,
+      "baselineSw": 700,
+      "maxRatio": 1.7,
+      "absMaxGpu": 900,
+      "absMaxSw": 1450,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "ledInterpInsns": {
+      "absMax": 25000,
+      "unit": "insns"
+    },
+    "menuLatencyMedianMs": {
+      "baselineGpu": 20,
+      "baselineSw": 45,
+      "maxRatio": 1.6,
+      "absMaxGpu": 60,
+      "absMaxSw": 120,
+      "cpuScaled": true,
+      "unit": "ms"
+    },
+    "menuInterpInsns": {
+      "absMax": 50000,
+      "unit": "insns"
+    }
+  },
+  "p3": {
+    "underrunQuanta": {
+      "absMax": 0,
+      "unit": "quanta"
+    },
+    "gapFrames": {
+      "absMax": 0,
+      "unit": "frames"
+    },
+    "engineLateWriteLost": {
+      "absMax": 0,
+      "unit": "frames"
+    },
+    "nonSilentQuanta": {
+      "absMin": 200,
+      "unit": "quanta"
+    },
+    "asioCpuPctAvg": {
+      "baseline": 20,
+      "maxRatio": 1.5,
+      "absMax": 50,
+      "cpuScaled": true,
+      "unit": "%"
+    },
+    "asioCpuPctP95": {
+      "baseline": 35,
+      "maxRatio": 1.5,
+      "absMax": 80,
+      "cpuScaled": true,
+      "unit": "%"
+    },
+    "asioOver100": {
+      "absMaxGpu": 0,
+      "absMaxSw": 10,
+      "unit": "quanta"
+    },
+    "uiBusyPct": {
+      "baseline": 25,
+      "maxRatio": 1.5,
+      "absMax": 75,
+      "cpuScaled": true,
+      "unit": "%"
+    },
+    "audioInterpInsns": {
+      "absMax": 50000,
+      "unit": "insns"
+    }
+  }
+}

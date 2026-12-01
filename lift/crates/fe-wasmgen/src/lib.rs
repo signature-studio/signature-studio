@@ -2226,6 +2226,31 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
     } else {
         0
     };
+    // Pure-WASM intra-module indirect dispatch fast path: avoids the C round-trip (`c.fle_hyb_dispatch` ->
+    // `fle_dispatch_core` -> `fle_direct_call` -> `direct_call_<mod>`) for intra-module indirect targets that
+    // miss `ti_helper`. Placeholder body is patched right after `emit_dispatch_table` creates `didx`.
+    let local_dispatch_slot: Option<(usize, u32, u32, u32)> = if hybrid && dispatch_name.is_some() {
+        typed_cfg.map(|(_lim, landing, hook)| {
+            let slot = module.bodies.len();
+            let idx = module.add_func(
+                FuncType {
+                    params: vec![Ty::I64],
+                    results: vec![],
+                },
+                Body {
+                    locals: vec![],
+                    code: Code::new(),
+                },
+            );
+            if conf.names {
+                module.names.push((idx, "local_dispatch".into()));
+            }
+            (slot, idx, landing, hook)
+        })
+    } else {
+        None
+    };
+    let fast_dispatch = local_dispatch_slot.map_or(c_dispatch, |(_, idx, _, _)| idx);
     // Emit pre-body () -> () stubs for pruned entries, SEH entries, uncompiled interp fallbacks, and compiled hook/HLE entries so direct calls route through ext_idx.
     let void_ft = FuncType {
         params: vec![],
@@ -2365,7 +2390,7 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
         single_thread_rmw,
         tls_shared,
         c_imp: &c_imp,
-        c_dispatch,
+        c_dispatch: fast_dispatch,
         ext: &ext_idx,
         hybrid_r,
         sigs,
@@ -2850,6 +2875,35 @@ pub fn compile(data: &[u8], extra: &[u64], specs: &[fe_decode::Spec], conf: &Con
                 None
             };
             let didx = emit_dispatch_table(&mut module, &wrappers, text_lo, text_hi, xmod_tick, true);
+            if let Some((slot, _idx, landing, hook)) = local_dispatch_slot {
+                let mut c = Code::new();
+                let l_off = c.tls_or_abs(0x358, landing);
+                c.i32_load(l_off);
+                c.i32_const(0);
+                c.i32_load(hook);
+                c.i32_or();
+                c.local_get(0);
+                c.i64_const(32);
+                c.i64_shr_u();
+                c.i32_wrap_i64();
+                c.i32_or();
+                c.i32_eqz();
+                c.if_();
+                c.local_get(0);
+                c.i32_wrap_i64();
+                c.i32_const(1);
+                c.call(didx);
+                c.if_();
+                c.return_();
+                c.end();
+                c.end();
+                c.local_get(0);
+                c.call(c_dispatch);
+                module.bodies[slot] = Body {
+                    locals: vec![],
+                    code: c,
+                };
+            }
             if conf.names {
                 module.names.push((didx, dname.to_string()));
             }
@@ -3141,11 +3195,11 @@ fn emit_dispatch_table(
         .map(|&(v, _)| v.saturating_add(1))
         .fold(text_hi, u64::max);
     let span = (hi - lo) as u32;
-    let k = ((entries.len() as u32) / 4)
+    let k = ((entries.len() as u32) / 2)
         .max(4)
         .next_power_of_two()
         .trailing_zeros()
-        .clamp(2, 15);
+        .clamp(2, 16);
     let m = 1usize << k;
     let slot_ty = module.type_index(ft.clone());
     let miss = {

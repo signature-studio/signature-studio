@@ -4,7 +4,7 @@
 //   Save  -> the guest path of the target; when the engine has finished writing it, the bytes are copied back to the chosen OPFS path (the 'saved-file' message of decision 0193)
 // A transient user activation is not needed anywhere here: nothing opens a browser chooser.
 import './files.css';
-import { OpfsFs, describeError, memoryNotice } from './opfs.ts';
+import { OpfsFs, describeError } from './opfs.ts';
 import { baseName, joinPath, normalizePath, parentOf, uniqueName } from './paths.ts';
 import { Explorer } from './explorer.ts';
 import { failCode, filesUsage } from './usage.ts';
@@ -25,7 +25,6 @@ export interface EngineDialogRecord {
 export class EngineFiles {
   private fsP: Promise<OpfsFs> | null = null;
   private lastDir = '/';
-  private notedMemory = false;
   /** the guest path (lower case) of every Save target the person chose -> the OPFS path to copy the finished file to */
   readonly pendingSaves = new Map<string, string>();
   /** for the tests: what the dialogs were answered with, and the files copied back to the OPFS */
@@ -64,10 +63,6 @@ export class EngineFiles {
       } catch (e) {
         cancel(`the browser's file storage is not available (${describeError(e)})`);
         return;
-      }
-      if (!fs.persistent && !this.notedMemory) {
-        this.notedMemory = true;
-        this.log('warn', memoryNotice(fs.why));
       }
       if (disposed) return;
       if (request.manage) {
@@ -266,7 +261,7 @@ export class EngineFiles {
       await fs.write(target, new Uint8Array(f.data));
       this.log(
         'info',
-        `the file the engine saved (${f.size} bytes) was copied to ${fs.persistent ? "the browser's storage" : "this tab's memory"} (the name is not written here)`,
+        `the file the engine saved (${f.size} bytes) was copied to the browser's storage (the name is not written here)`,
       );
       this.savedBack.push(rec);
       filesUsage.c.engine.savedBack++;

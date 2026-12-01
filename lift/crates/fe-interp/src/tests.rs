@@ -995,3 +995,42 @@ fn test_sse_min_max_nan_and_neg_zero_semantics() {
     assert_eq!(ctx.x[0][0] as u32, 0.0f32.to_bits()); // +0.0 (bit 31 = 0)
     assert_eq!(ctx.x[2][0] as u32, 5.0f32.to_bits());
 }
+
+#[test]
+fn test_interp_stats_telemetry() {
+    use crate::{
+        fle_interp_calls, fle_interp_insns, fle_interp_stats_snapshot, fle_interp_top, record_interp_entry,
+        INTERP_CALLS,
+    };
+    use core::sync::atomic::Ordering;
+
+    let calls0 = fle_interp_calls();
+    let insns0 = fle_interp_insns();
+    INTERP_CALLS.fetch_add(1, Ordering::Relaxed);
+    record_interp_entry(0x4128b0, 42);
+    INTERP_CALLS.fetch_add(1, Ordering::Relaxed);
+    record_interp_entry(0x4128b0, 58);
+    INTERP_CALLS.fetch_add(1, Ordering::Relaxed);
+    record_interp_entry(0x9b9804, 15);
+    assert_eq!(fle_interp_calls(), calls0 + 3);
+    assert_eq!(fle_interp_insns(), insns0 + 115);
+
+    let mut top = [0u64; 16 * 3];
+    let n = unsafe { fle_interp_top(top.as_mut_ptr(), 16) } as usize;
+    assert!(n >= 2);
+    assert_eq!(top[0], 0x4128b0);
+    assert_eq!(top[1], 2);
+    assert_eq!(top[2], 100);
+
+    let snap = fle_interp_stats_snapshot();
+    assert!(!snap.is_null());
+    unsafe {
+        assert_eq!(*snap, fle_interp_calls());
+        assert_eq!(*snap.add(1), fle_interp_insns());
+        let cnt = *snap.add(2) as usize;
+        assert_eq!(cnt, n);
+        assert_eq!(*snap.add(3), 0x4128b0);
+        assert_eq!(*snap.add(4), 2);
+        assert_eq!(*snap.add(5), 100);
+    }
+}

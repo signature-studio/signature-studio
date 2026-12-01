@@ -15,6 +15,7 @@
 extern crate alloc;
 
 pub mod abi;
+pub mod img;
 pub mod path;
 pub mod reg;
 pub mod res;

@@ -85,7 +85,9 @@ import { PageClipboard, type ClipboardState } from './engine/clipboard.ts';
 import type { FileDlgRequest } from './engine/filedlg.ts';
 import { filesUsage } from './files/usage.ts';
 import { EngineFiles } from './files/engine-dialog.ts';
+import { checkPersistentStorage, type StorageGateResult } from './engine/persist-check.ts';
 import { AssetStore } from './bundle/assetstore.ts';
+import { isSafeExternalUrl } from './engine/open-url.ts';
 import {
   AssetsRecorder,
   assetLines,
@@ -124,6 +126,8 @@ interface AppApi {
   /** what the Worker attached to its marks (wasm_instantiated: memoryBytes, files_ready: file counts and bytes, worker_done: memoryBytes ...) */
   details: Record<string, Record<string, unknown>>;
   features: FeatureReport | null;
+  /** Result of the pre-boot persistent OPFS storage gate (null until checked) */
+  storageGate: StorageGateResult | null;
   /** decision 0220: where the start-up assets came from and where the time went, as the beacon carries it; null before the downloads began */
   assetsReport(): AssetsReport | null;
   /** Issue #1314: the lazy files (manifest.lazy) as their downloads ended, in the order they ended: verified or failed (empty until the first one ends) */
@@ -198,6 +202,8 @@ interface AppApi {
   deskDumpBase64(peek?: boolean): Promise<{ windows: string; width: number; height: number; base64: string }>;
   /** Issue #1376 (a test aid): the windows painted over the WebView2 face, l, t, r, b each, in the guest's pixels on the guest's screen (the face's bounds' space); [] when none */
   webview2Front(): number[];
+  /** fe-interp fallback telemetry snapshot from the engine worker */
+  interpStats(): Promise<{ calls: number; insns: number; top: { va: string; calls: number; insns: number }[] } | null>;
   /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place */
   guestText(
     markers: string[],
@@ -259,7 +265,7 @@ const addLog = (level: string, text: string): void => {
   logEl.scrollTop = logEl.scrollHeight;
 };
 const timeline = new Timeline();
-// Issue #1520 / Crucible M2: zero-Emscripten start-up downloads (no engine-glue.js), in the modal removed just before the engine starts
+// Issue #1520 / Crucible M2: start-up downloads in the modal removed just before the engine starts
 const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack'];
 const loading = new LoadingModal($('loading-modal'), new ProgressView($('progress'), START_ASSETS));
 const engineLog = new EngineLogView($('engine-log'), $('log-count'));
@@ -289,6 +295,7 @@ const app: AppApi = {
   timeline: {},
   details: {},
   features: null,
+  storageGate: null,
   summary: null,
   lazy: [],
   imageReads: [],
@@ -314,6 +321,7 @@ const app: AppApi = {
   },
   engineLog: () => engineLog.lines,
   webview2Front: () => face.frontRects(),
+  interpStats: () => client.interpStats(),
   engineStatus: () => engineState(clock, performance.timeOrigin + performance.now()),
   audio,
   fileDlg: {
@@ -516,11 +524,33 @@ async function lazyResource(path: string): Promise<Uint8Array | null> {
   }
   return null;
 }
+// External browser bridge: opens a validated http(s):// URL in a new tab (L-106: zero custom UI / zero fallback banner).
+function openExternalUrl(raw: string): void {
+  const safe = isSafeExternalUrl(raw);
+  if (safe === null) {
+    addLog('warn', `blocked unsafe external URL request: ${raw.slice(0, 120)}`);
+    return;
+  }
+  const popup = window.open(safe, '_blank');
+  if (popup) {
+    try {
+      popup.opener = null;
+    } catch {
+      /* cross-origin opener isolation already active */
+    }
+    addLog('info', `opened external URL in browser: ${safe}`);
+    return;
+  }
+  addLog('warn', `popup blocked when opening external URL: ${safe}`);
+}
+
 const face = new WebView2Face(view.root, {
   scale: () => view.currentScale,
   resource: lazyResource,
-  loaded: () => client.webview2Loaded(),
+  loaded: (id) => client.webview2Loaded(id),
   posted: (json) => client.webview2Message(json),
+  reply: (id, kind, seq, payload) => client.webview2Reply(id, kind, seq, payload),
+  openExternal: (url) => openExternalUrl(url),
   log: addLog,
 });
 view.onLayoutChange(() => {
@@ -1142,6 +1172,12 @@ const client = new EngineClient({
   webview2(m) {
     face.handle(m);
   },
+  webview2Op(m) {
+    face.handleOp(m);
+  },
+  openUrl(url) {
+    openExternalUrl(url);
+  },
   clipboardWrite(text) {
     addLog('info', `the engine's Copy: ${text.length} characters for the clipboard`);
     void pageClipboard.write(text);
@@ -1386,12 +1422,11 @@ function installHzTracking(): void {
 // decision 0220: after the downloads: the browser's storage state, and the removal of the stored copies of older versions (the ones the manifest no longer names and no other page holds)
 // `keep` names every asset of the bundle that is still wanted: the clean-up runs only when all of them are stored (so the lazy files, which come later, are not removed by the start-up's clean-up)
 async function finishAssets(
-  store: AssetStore | null,
+  store: AssetStore,
   recorder: AssetsRecorder,
   keep: AssetRef[],
   lines = true,
 ): Promise<void> {
-  if (!store) return;
   try {
     recorder.setStorage(await store.estimate());
     await recorder.writesSettled();
@@ -1408,7 +1443,7 @@ async function finishAssets(
 // Issue #1314 (PROVISIONAL): the lazy files (manifest.lazy) are downloaded after first idle in the manifest's order; any file read earlier (e.g. non-English language files during boot or immediate plugin loads) is fetched on demand via lazy-need and deduplicated in `inFlight`.
 function startLazy(
   items: readonly LazyDownload[],
-  store: AssetStore | null,
+  store: AssetStore,
   recorder: AssetsRecorder,
   keep: AssetRef[],
   onResult: (r: LazyResult) => void,
@@ -1426,6 +1461,38 @@ async function boot(): Promise<void> {
   stamp('page_script');
   const hzMeasuring = measureFrameRate(hzFrames, { skipIntervals: 5, windowMs: 350, minIntervals: 15, giveUpMs: 900 });
   try {
+    // Check browser capabilities and persistent OPFS storage BEFORE any download or Worker startup (zero ramfs fallback).
+    const features = detectFeatures();
+    app.features = features;
+    const blocking = blockingMissing(features);
+    if (blocking.length > 0) {
+      const d = describeMissing(blocking);
+      showError(d.what, d.where, 'download', 'feature-missing');
+      return;
+    }
+    if (typeof SharedArrayBuffer === 'undefined') {
+      showError(
+        'the engine takes its input through a SharedArrayBuffer (a cross-origin isolated page): this browser or page lacks it',
+        'feature check (before any download)',
+        'download',
+        'no-shared-memory',
+      );
+      return;
+    }
+
+    const gateResult = await checkPersistentStorage();
+    app.storageGate = gateResult;
+    if (!gateResult.ok) {
+      showError(
+        gateResult.detail ?? 'OPFS persistent storage is required to start the engine',
+        `persistent storage check (${gateResult.status}, before any download)`,
+        'download',
+        'feature-missing',
+      );
+      return;
+    }
+    stamp('storage_ready');
+
     setState('loading', 'loading manifest');
     addLog('info', `bundle ${manifestUrl}`);
     phaseTimer = setInterval(renderPhases, 250);
@@ -1447,25 +1514,6 @@ async function boot(): Promise<void> {
     const fopts = manifest.engine.options;
     hintFirstPixelS = fopts.hints?.firstPixelSeconds;
 
-    // what the engine needs from the browser is checked before the big downloads, and a missing feature is named
-    const features = detectFeatures();
-    app.features = features;
-    const blocking = blockingMissing(features);
-    if (blocking.length > 0) {
-      const d = describeMissing(blocking);
-      showError(d.what, d.where, 'download', 'feature-missing');
-      return;
-    }
-    if (typeof SharedArrayBuffer === 'undefined') {
-      showError(
-        'the engine takes its input through a SharedArrayBuffer (a cross-origin isolated page): this browser or page lacks it',
-        'feature check (before any download)',
-        'download',
-        'no-shared-memory',
-      );
-      return;
-    }
-
     setState('loading', 'downloading engine and data');
     const expected = START_ASSETS;
     const assetsDone = new Set<string>();
@@ -1477,9 +1525,8 @@ async function boot(): Promise<void> {
         if (expected.every((l) => assetsDone.has(l))) stamp('download_done', p.at);
       }
     };
-    // decision 0220: the stored copy lives in OPFS; a browser without it loads from the network every time
     const store = AssetStore.open();
-    const recorder = new AssetsRecorder(store ? 'on' : 'none', hashModeOfThisBrowser());
+    const recorder = new AssetsRecorder('on', hashModeOfThisBrowser());
     const base = location.href;
     assetsRecorder = recorder;
     const refs: [string, AssetRef][] = [

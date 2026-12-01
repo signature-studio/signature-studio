@@ -162,6 +162,94 @@ typedef struct asio_drv {
 static asio_drv *active_drv;
 static int asio_inited_count;
 
+/* ---- Lock-free ASIO quantum render-time CPU % telemetry (seqlock writer on ASIO pthread, reader on main worker) ---- */
+#define ASIO_Q_RING 256u
+typedef struct {
+    uint32_t seq;
+    uint64_t quanta;
+    double sum_pct;
+    double max_pct;
+    uint64_t over50;
+    uint64_t over80;
+    uint64_t over100;
+    double last_quantum_ms;
+    uint32_t ring_pos;
+    uint32_t ring_fill;
+    float ring_pct[ASIO_Q_RING];
+} asio_q_stats_t;
+
+static asio_q_stats_t asio_q_stats;
+static double asio_stats_out[8];
+
+static void asio_q_record(double render_ms, double quantum_ms)
+{
+    double pct = (render_ms / quantum_ms) * 100.0;
+    uint32_t s = __atomic_load_n(&asio_q_stats.seq, __ATOMIC_RELAXED);
+
+    __atomic_store_n(&asio_q_stats.seq, s + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    asio_q_stats.quanta++;
+    asio_q_stats.sum_pct += pct;
+    if (pct > asio_q_stats.max_pct) asio_q_stats.max_pct = pct;
+    if (pct >= 50.0) asio_q_stats.over50++;
+    if (pct >= 80.0) asio_q_stats.over80++;
+    if (pct >= 100.0) asio_q_stats.over100++;
+    asio_q_stats.last_quantum_ms = quantum_ms;
+    asio_q_stats.ring_pct[asio_q_stats.ring_pos] = (float)pct;
+    asio_q_stats.ring_pos = (asio_q_stats.ring_pos + 1u) & (ASIO_Q_RING - 1u);
+    if (asio_q_stats.ring_fill < ASIO_Q_RING) asio_q_stats.ring_fill++;
+    __atomic_store_n(&asio_q_stats.seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+static int cmp_float_asc(const void *a, const void *b)
+{
+    float fa = *(const float *)a;
+    float fb = *(const float *)b;
+
+    return (fa > fb) - (fa < fb);
+}
+
+const double *fle_asio_stats(void)
+{
+    asio_q_stats_t snap;
+    float sorted[ASIO_Q_RING];
+    unsigned tries;
+    int got = 0;
+    double avg = 0.0, p95 = 0.0;
+
+    for (tries = 0; tries < 8u; tries++) {
+        uint32_t s1 = __atomic_load_n(&asio_q_stats.seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        memcpy(&snap, &asio_q_stats, sizeof snap);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&asio_q_stats.seq, __ATOMIC_RELAXED) == s1) {
+            got = 1;
+            break;
+        }
+    }
+    if (!got) return asio_stats_out;
+    if (snap.quanta > 0u) avg = snap.sum_pct / (double)snap.quanta;
+    if (snap.ring_fill > 0u) {
+        uint32_t n = snap.ring_fill > ASIO_Q_RING ? ASIO_Q_RING : snap.ring_fill;
+        uint32_t idx;
+
+        memcpy(sorted, snap.ring_pct, n * sizeof(float));
+        qsort(sorted, n, sizeof(float), cmp_float_asc);
+        idx = (uint32_t)((n * 95u) / 100u);
+        if (idx >= n) idx = n - 1u;
+        p95 = (double)sorted[idx];
+    }
+    asio_stats_out[0] = (double)snap.quanta;
+    asio_stats_out[1] = avg;
+    asio_stats_out[2] = p95;
+    asio_stats_out[3] = snap.max_pct;
+    asio_stats_out[4] = (double)snap.over50;
+    asio_stats_out[5] = (double)snap.over80;
+    asio_stats_out[6] = (double)snap.over100;
+    asio_stats_out[7] = snap.last_quantum_ms;
+    return asio_stats_out;
+}
+
 static void vt_init(void)
 {
     unsigned i;
@@ -368,6 +456,9 @@ static void asio_thread_body(uint64_t arg)
             if (outR) memset(outR, 0, (size_t)bs * sizeof(float));
 
             if (fle_call_guest) {
+                int called = 0;
+                double q_t0 = 0.0;
+                if (fle_audio_external()) q_t0 = fle_tp_now();
                 if (d->use_time_info && d->cb_buffer_switch_time_info && d->time_buf) {
                     uint64_t tva = (uint64_t)(uintptr_t)d->time_buf;
                     memset(d->time_buf, 0, 128u);
@@ -377,8 +468,16 @@ static void asio_thread_body(uint64_t arg)
                     store_double(tva + 0x28u, d->sample_rate);
                     fle_st(tva + 0x30u, 4, ASIO_TIME_SYS_VALID | ASIO_TIME_POS_VALID | ASIO_TIME_RATE_VALID | ASIO_TIME_SPEED_VALID);
                     fle_call_guest(d->cb_buffer_switch_time_info, tva, (uint64_t)idx, 1u, 0u);
+                    called = 1;
                 } else if (d->cb_buffer_switch) {
                     fle_call_guest(d->cb_buffer_switch, (uint64_t)idx, 1u, 0u, 0u);
+                    called = 1;
+                }
+                if (called && fle_audio_external() && rate > 0u && bs > 0u) {
+                    double render_ms = fle_tp_now() - q_t0;
+                    double quantum_ms = (double)bs * 1000.0 / (double)rate;
+                    if (render_ms < 0.0) render_ms = 0.0;
+                    if (quantum_ms > 0.0) asio_q_record(render_ms, quantum_ms);
                 }
             }
 

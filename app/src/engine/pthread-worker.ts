@@ -3,6 +3,7 @@
 // __wasm_init_tls block + musl struct pthread, mirrors loaded xmod plugins via shared SAB, and wakes directly
 // from AudioWorklet Atomics.notify on W.ASIO_WAKE with zero UI-thread involvement.
 
+import { validateUpstreamUrl } from '../../shared/net-proxy.ts';
 import { W } from '../audio/ring-layout.ts';
 import { HostFiles, installHostFiles } from './hostfiles.ts';
 import { LazyFileSource } from './lazy-file.ts';
@@ -97,6 +98,11 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
   const decUtf8 = new TextDecoder();
   const decUtf16 = new TextDecoder('utf-16le');
   const collators = new Map<string, Intl.Collator>();
+  let httpNextId = 0;
+  const httpSlots = new Map<
+    number,
+    { ok: boolean; errorCode: number; status: number; headersBytes: Uint8Array; bodyBytes: Uint8Array }
+  >();
   let stdoutBuf = '';
   let stderrBuf = '';
 
@@ -166,7 +172,6 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
 
     // ---- UI/host stubs (UI threads stay on Worker #1) ----
     fle_idle_wait: (): number => 1,
-    fle_b2d_flush: (): void => {},
     fle_js_desk_poll: (): void => {},
     fle_js_input_poll: (): number => 0,
     fle_js_input_done: (): void => {},
@@ -174,6 +179,118 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     fle_js_reg_saved: (): number => 0,
     fle_js_progress: (): void => {},
     fle_js_surface_event: (): void => {},
+    fle_js_online: (): number => (typeof navigator === 'undefined' || navigator.onLine !== false ? 1 : 0),
+    fle_js_http_start: (
+      methodPtr: number,
+      methodLen: number,
+      urlPtr: number,
+      urlLen: number,
+      hdrPtr: number,
+      hdrLen: number,
+      bodyPtr: number,
+      bodyLen: number,
+    ): number => {
+      const { u8 } = views();
+      const method =
+        methodLen > 0 ? decUtf8.decode(u8.slice(methodPtr >>> 0, (methodPtr >>> 0) + (methodLen >>> 0))) : 'GET';
+      const url = urlLen > 0 ? decUtf8.decode(u8.slice(urlPtr >>> 0, (urlPtr >>> 0) + (urlLen >>> 0))) : '';
+      const rawHdrs = hdrLen > 0 ? decUtf8.decode(u8.slice(hdrPtr >>> 0, (hdrPtr >>> 0) + (hdrLen >>> 0))) : '';
+      const headers: Record<string, string> = {};
+      for (const line of rawHdrs.split(/\r?\n/)) {
+        const c = line.indexOf(':');
+        if (c > 0) headers[line.slice(0, c).trim()] = line.slice(c + 1).trim();
+      }
+      let bodyBase64: string | undefined;
+      if (bodyPtr !== 0 && bodyLen > 0) {
+        const slice = u8.slice(bodyPtr >>> 0, (bodyPtr >>> 0) + (bodyLen >>> 0));
+        let bin = '';
+        for (let i = 0; i < slice.length; i += 0x8000) bin += String.fromCharCode(...slice.subarray(i, i + 0x8000));
+        bodyBase64 = btoa(bin);
+      }
+      const id = ++httpNextId;
+      const slot = {
+        ok: false,
+        errorCode: -1,
+        status: 0,
+        headersBytes: new Uint8Array(0),
+        bodyBytes: new Uint8Array(0),
+      };
+      if (!validateUpstreamUrl(url)) {
+        slot.errorCode = -2;
+        httpSlots.set(id, slot);
+        return id | 0;
+      }
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/_net', false);
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.overrideMimeType('text/plain; charset=x-user-defined');
+        xhr.send(JSON.stringify({ method, url, headers, ...(bodyBase64 ? { bodyBase64 } : {}) }));
+        if (xhr.status >= 200 && xhr.status < 300) {
+          const st = Number(xhr.getResponseHeader('X-Net-Status') ?? '0');
+          if (!Number.isFinite(st) || st <= 0) {
+            slot.errorCode = Number(xhr.getResponseHeader('X-Net-Error-Code') ?? '-1') === -2 ? -2 : -1;
+          } else {
+            slot.status = st;
+            const b64Hdrs = xhr.getResponseHeader('X-Net-Headers');
+            if (b64Hdrs) {
+              const bin = atob(b64Hdrs);
+              const raw = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i);
+              const pairs = JSON.parse(decUtf8.decode(raw)) as [string, string][];
+              let txt = '';
+              for (const p of pairs) txt += `${p[0]}: ${p[1]}\r\n`;
+              slot.headersBytes = new TextEncoder().encode(txt);
+            }
+            const respText = xhr.responseText ?? '';
+            const body = new Uint8Array(respText.length);
+            for (let i = 0; i < respText.length; i++) body[i] = respText.charCodeAt(i) & 0xff;
+            slot.bodyBytes = body;
+            slot.ok = true;
+          }
+        } else {
+          slot.errorCode = xhr.status === 403 ? -2 : -1;
+        }
+      } catch {
+        slot.errorCode = -1;
+      }
+      httpSlots.set(id, slot);
+      return id | 0;
+    },
+    fle_js_http_poll: (
+      handle: number,
+      statusOutPtr: number,
+      bodyLenOutPtr: number,
+      hdrBufPtr: number,
+      hdrCap: number,
+      hdrLenOutPtr: number,
+    ): number => {
+      const slot = httpSlots.get(handle | 0);
+      if (!slot) return -1;
+      if (!slot.ok) return slot.errorCode | 0;
+      const { u8, dv } = views();
+      if (statusOutPtr !== 0) dv.setUint32(statusOutPtr >>> 0, slot.status >>> 0, true);
+      if (bodyLenOutPtr !== 0) dv.setUint32(bodyLenOutPtr >>> 0, slot.bodyBytes.byteLength >>> 0, true);
+      const copyLen = Math.min(hdrCap >>> 0, slot.headersBytes.byteLength);
+      if (hdrBufPtr !== 0 && copyLen > 0) u8.set(slot.headersBytes.subarray(0, copyLen), hdrBufPtr >>> 0);
+      if (hdrLenOutPtr !== 0) dv.setUint32(hdrLenOutPtr >>> 0, copyLen >>> 0, true);
+      return 1;
+    },
+    fle_js_http_read: (handle: number, offset: number, dstPtr: number, cap: number): number => {
+      const slot = httpSlots.get(handle | 0);
+      if (!slot || !slot.ok) return -1;
+      const off = offset >>> 0;
+      const want = cap >>> 0;
+      if (off >= slot.bodyBytes.byteLength || want === 0) return 0;
+      const n = Math.min(want, slot.bodyBytes.byteLength - off);
+      views().u8.set(slot.bodyBytes.subarray(off, off + n), dstPtr >>> 0);
+      return n | 0;
+    },
+    fle_js_http_close: (handle: number): void => {
+      httpSlots.delete(handle | 0);
+    },
+    fle_js_wv2_op: (): void => {},
+    fle_js_wv2_poll: (): number => -1,
     fle_clip_host_write: (): void => {},
     fle_clip_host_read: (): number => 0,
     fle_clip_host_probe: (): number => 0,

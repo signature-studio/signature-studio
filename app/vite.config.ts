@@ -1,7 +1,107 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { defineConfig, type Plugin } from 'vite';
 import { assetsMiddleware } from './tools/assets-middleware.ts';
 import { perfLogPath, perfMiddleware } from './tools/perf-middleware.ts';
 import { CSP, ISOLATION_HEADERS, PRIVACY_HEADERS } from './shared/headers.ts';
+import {
+  NET_MAX_REQ_BYTES,
+  NET_RELAY_PATH,
+  WV2_BRIDGE_PATH,
+  WV2_PREFIX,
+  handleNetRelay,
+  handleWv2BridgeScript,
+  handleWv2Proxy,
+} from './shared/net-proxy.ts';
+
+function readIncomingBody(req: IncomingMessage): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const cap = NET_MAX_REQ_BYTES + 65536;
+    req.on('data', (c: Buffer) => {
+      total += c.length;
+      if (total > cap) {
+        req.destroy();
+        reject(new Error('request body too large'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(new Uint8Array(Buffer.concat(chunks))));
+    req.on('error', reject);
+  });
+}
+
+function netProxyMiddleware() {
+  return (req: IncomingMessage, res: ServerResponse, next: () => void): void => {
+    const rawUrl = req.url ?? '/';
+    const qIdx = rawUrl.indexOf('?');
+    const pathname = qIdx < 0 ? rawUrl : rawUrl.slice(0, qIdx);
+    const isNet = pathname === NET_RELAY_PATH;
+    const isBridge = pathname === WV2_BRIDGE_PATH;
+    const isWv2 = pathname.startsWith(WV2_PREFIX);
+    if (!isNet && !isBridge && !isWv2) {
+      next();
+      return;
+    }
+    void (async () => {
+      try {
+        const host = req.headers.host ?? '127.0.0.1:4173';
+        const fullUrl = `http://${host}${rawUrl}`;
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) headers.append(k, item);
+          } else {
+            headers.set(k, v);
+          }
+        }
+        const method = (req.method ?? 'GET').toUpperCase();
+        const body = method !== 'GET' && method !== 'HEAD' ? await readIncomingBody(req) : null;
+        const init: RequestInit = { method, headers };
+        if (body !== null) init.body = body.slice().buffer as ArrayBuffer;
+        const webReq = new Request(fullUrl, init);
+        const webRes = isBridge
+          ? handleWv2BridgeScript()
+          : isNet
+            ? await handleNetRelay(webReq)
+            : await handleWv2Proxy(webReq);
+        const outHeaders: Record<string, string | string[]> = {};
+        webRes.headers.forEach((val, key) => {
+          if (key.toLowerCase() === 'set-cookie') return;
+          outHeaders[key] = val;
+        });
+        const getSetCookie = (webRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+        const cookies = typeof getSetCookie === 'function' ? getSetCookie.call(webRes.headers) : [];
+        if (cookies.length > 0) outHeaders['set-cookie'] = cookies;
+        res.writeHead(webRes.status, outHeaders);
+        const buf = new Uint8Array(await webRes.arrayBuffer());
+        res.end(buf);
+      } catch (err) {
+        if (isNet) {
+          res.writeHead(200, {
+            ...ISOLATION_HEADERS,
+            ...PRIVACY_HEADERS,
+            'Content-Type': 'application/octet-stream',
+            'Cache-Control': 'no-store',
+            'X-Net-Status': '0',
+            'X-Net-Error-Code': '-1',
+            'X-Net-Error': String((err as Error)?.message ?? err)
+              .replace(/[\r\n]/g, ' ')
+              .slice(0, 200),
+            'X-Net-Headers': 'W10=',
+          });
+          res.end();
+          return;
+        }
+        res.statusCode = 502;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end(`local proxy error: ${String((err as Error)?.message ?? err)}`);
+      }
+    })();
+  };
+}
 
 // /assets/ is reserved for the big assets (R2 in production), so the build puts its own files under /static/.
 // FL_ASSETS_DIR: the directory served at /assets/ (large, product-derived assets are not in git: wasm, packs, manifest.json)
@@ -14,10 +114,12 @@ function flAssets(): Plugin {
   return {
     name: 'fl-assets',
     configureServer(server) {
+      server.middlewares.use(netProxyMiddleware());
       server.middlewares.use(perfMiddleware(perfLog));
       server.middlewares.use(assetsMiddleware(assetsDir));
     },
     configurePreviewServer(server) {
+      server.middlewares.use(netProxyMiddleware());
       server.middlewares.use(perfMiddleware(perfLog));
       server.middlewares.use(assetsMiddleware(assetsDir));
     },

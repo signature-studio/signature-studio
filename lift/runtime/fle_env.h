@@ -70,7 +70,7 @@
 #define FLE_VIRTUAL_TEMP_DIR             FLE_VIRTUAL_LOCALAPPDATA_DIR "\\Temp"
 #define FLE_VIRTUAL_DOCUMENTS_DIR        FLE_VIRTUAL_USER_PROFILE_DIR "\\Documents"
 /* the answer of GetSystemInfo (fle_sys.c: dwNumberOfProcessors 1, wProcessorArchitecture AMD64) as the environment variables spell it */
-#define FLE_VIRTUAL_NUMBER_OF_PROCESSORS "1"
+#define FLE_VIRTUAL_NUMBER_OF_PROCESSORS "4"
 #define FLE_VIRTUAL_PROCESSOR_ARCHITECTURE "AMD64"
 
 /* Stops the run: prints "fle: <api>: <why>" and aborts. Used for every input that the Microsoft pages

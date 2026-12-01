@@ -3,6 +3,7 @@
 // Input arrives through a SharedArrayBuffer ring (input/ring.ts), the cursor and the title as small messages.
 import { classifyEngineError, FruityEngine, type FruityHost } from './fruity.ts';
 import { hostPackFromBytes } from './hostfiles.ts';
+import { parseOpenUrl } from './open-url.ts';
 import { webView2Message } from './webview2-log.ts';
 import { LazyFileSource } from './lazy-file.ts';
 import { IdleDriver, newDriverStats } from './idle-driver.ts';
@@ -10,7 +11,16 @@ import { cancelDeadlineWait, deadlineWait, type DeadlineWait } from './deadline-
 import { IdleTrace } from './idle-trace.ts';
 import { ReportThrottle } from './report-throttle.ts';
 import { TaskbarReport } from './taskbar-report.ts';
-import type { EngineToRender, FromWorker, GuestTextBest, GuestTextNear, RenderToEngine, ToWorker } from './protocol.ts';
+import type {
+  EngineToRender,
+  FromWorker,
+  GuestTextBest,
+  GuestTextNear,
+  InterpStats,
+  InterpStatsEntry,
+  RenderToEngine,
+  ToWorker,
+} from './protocol.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
 import type { FileDlgAnswer, FileDlgItem, FileDlgRequest } from './filedlg.ts';
 import { osStateKey, osStateOf } from './os-state.ts';
@@ -21,7 +31,7 @@ import { RingReader, takenAtSchedulerPoint } from '../input/ring.ts';
 import { IN, SC } from '../input/events.ts';
 import { openRegState, REG_STATE_LIMIT, type RegState } from './regstore.ts';
 import { fileRecord, recentAfterOpen, recentListOf } from './recent.ts';
-import { stopAudioReport } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
+import { stopAudioReport, type AsioStatsSnapshot } from '../audio/worker-hook.ts'; // decision 0175: listens for { cmd: 'audio-init' } (the page sends it)
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -65,10 +75,11 @@ let framesSent = 0;
 let pendingDump: string | null = null;
 let sharedWarned = false;
 let lastSentSharedBuf: SharedArrayBuffer | null = null;
-/** Issue #1376: the windows painted over the WebView2 face are asked for when the picture changed or the face's bounds or visibility did; the list last sent, so that only a change is sent */
+/** Issue #1376 / Multi-WebView2 isolation: track active WebView2 controller ids and last-sent front-rect keys per id */
 const FRONT_MAX = 64;
 let frontDirty = true;
-let frontSent = '';
+const activeWebView2Ids = new Set<number>();
+const frontSentById = new Map<number, string>();
 
 const curMemory = (): WebAssembly.Memory | null => fruity?.memory ?? null;
 
@@ -115,13 +126,18 @@ async function handle(m: ToWorker): Promise<void> {
       ensureDriver()?.setHz(m.hz);
       break; // Issue #1402: the engine is paced at the page's rate from its next idle
     case 'webview2-loaded':
-      onWebView2Loaded();
+      onWebView2Loaded(m.id);
       break;
     case 'webview2-message':
-      log(
-        'info',
-        `the page posted a message to the engine's WebView2 (${m.json.length} characters): the engine has no WebMessageReceived model yet, so it is not delivered`,
-      );
+      fruity?.runtime.deliverWebView2Reply({ id: 0, kind: 'message', seq: 0, payload: m.json });
+      driver?.wake();
+      break;
+    case 'webview2-reply':
+      fruity?.runtime.deliverWebView2Reply(m);
+      driver?.wake();
+      break;
+    case 'interp-stats':
+      post({ t: 'interp-stats', stats: readInterpStats() });
       break;
     case 'clipboard-text':
       fruity?.answerClipRead(m.id, m.text);
@@ -138,11 +154,14 @@ async function handle(m: ToWorker): Promise<void> {
   }
 }
 
-// Issue #1362: the page's face has loaded the document of a Navigate. The engine's page event is set, and the engine is woken if it waits: its idle fires the navigation's events (fle_wv2_pump)
-function onWebView2Loaded(): void {
+// Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` loaded its document; wake the engine so fle_wv2_pump fires navigation events for that view
+function onWebView2Loaded(id: number): void {
   if (!fruity) return;
-  if (!fruity.wv2Loaded()) {
-    log('warn', 'this engine build has no WebView2 page export (fle_g3_wv2_loaded): the navigation is not completed');
+  if (!fruity.wv2Loaded(id)) {
+    log(
+      'warn',
+      'this engine build has no WebView2 page export (fle_g3_wv2_loaded_id): the navigation is not completed',
+    );
     return;
   }
   driver?.wake();
@@ -157,8 +176,8 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   if (Number.isFinite(envHz) && envHz >= 24 && envHz <= 1000) activeHz = envHz;
   if (!m.assets.dll || !m.assets.seed) throw new Error('the engine needs the seed pack and the DLL pack');
   regState = await openRegState(log);
-  if (regState) mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
-  recentList = regState ? recentListOf(regState.saved) : [];
+  mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
+  recentList = recentListOf(regState.saved);
   const host: FruityHost = {
     regSaved: () => regState?.saved ?? null,
     regPut: (record) => {
@@ -170,9 +189,17 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       pushLog('err', line);
       const r = IMAGE_READ.exec(line); // Issue #1341: the read of a real module's image, with the page's time (the line's own clock is the engine's)
       if (r) mark('image_read', { name: r[1], requested: r[2] === '1' });
-      const w = webView2Message(line); // Issue #1362: what the WebView2 model was asked, for the page's face of the Browser panel
+      const openUrl = parseOpenUrl(line);
+      if (openUrl !== null) post({ t: 'open-url', url: openUrl });
+      const w = webView2Message(line); // Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages
       if (w) {
-        if (w.op === 'bounds' || w.op === 'visible') frontDirty = true;
+        if (w.op === 'close') {
+          activeWebView2Ids.delete(w.id);
+          frontSentById.delete(w.id);
+        } else {
+          activeWebView2Ids.add(w.id);
+          if (w.op === 'bounds' || w.op === 'visible') frontDirty = true;
+        }
         post(w);
       }
     },
@@ -208,11 +235,59 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
       }),
   );
   fruity = await FruityEngine.create(m.manifest, { module: m.assets.module, seed: seedPack, dll: dllPack, lazy }, host);
+  fruity.runtime.setWebView2Handler((ev: Omit<Extract<FromWorker, { t: 'webview2-op' }>, 't'>) => {
+    activeWebView2Ids.add(ev.id);
+    post({ t: 'webview2-op', ...ev });
+  });
+  (globalThis as unknown as { fleAudioAsioStats?: () => AsioStatsSnapshot | null }).fleAudioAsioStats = readAsioStats;
   log(
     'info',
     `engine ${m.manifest.bundle.name} ${m.manifest.bundle.version} ready; stack switching ${fruity.canSuspend ? 'JSPI' : 'unavailable'}`,
   );
   post({ t: 'ready', kind: m.manifest.engine.kind });
+}
+
+function readAsioStats(): AsioStatsSnapshot | null {
+  if (runEnded) return null;
+  const fn = (fruity?.instance?.exports as Record<string, unknown> | undefined)?.fle_asio_stats;
+  const mem = fruity?.memory;
+  if (typeof fn !== 'function' || !mem) return null;
+  const ptr = (fn as () => number)() >>> 0;
+  if (!ptr || ptr + 64 > mem.buffer.byteLength) return null;
+  const dv = new DataView(mem.buffer, ptr, 64);
+  return {
+    quanta: dv.getFloat64(0, true),
+    avgPct: dv.getFloat64(8, true),
+    p95Pct: dv.getFloat64(16, true),
+    maxPct: dv.getFloat64(24, true),
+    over50: dv.getFloat64(32, true),
+    over80: dv.getFloat64(40, true),
+    over100: dv.getFloat64(48, true),
+    quantumMs: dv.getFloat64(56, true),
+  };
+}
+
+function readInterpStats(): InterpStats | null {
+  if (runEnded) return null;
+  const ex = fruity?.instance?.exports as Record<string, unknown> | undefined;
+  const mem = fruity?.memory;
+  if (!ex || !mem || typeof ex.fle_interp_stats_snapshot !== 'function') return null;
+  const ptr = (ex.fle_interp_stats_snapshot as () => number)() >>> 0;
+  const bytes = 51 * 8;
+  if (!ptr || ptr + bytes > mem.buffer.byteLength) return null;
+  const dv = new DataView(mem.buffer, ptr, bytes);
+  const calls = Number(dv.getBigUint64(0, true));
+  const insns = Number(dv.getBigUint64(8, true));
+  const count = Math.min(Number(dv.getBigUint64(16, true)), 16);
+  const top: InterpStatsEntry[] = [];
+  for (let i = 0; i < count; i++) {
+    const off = (3 + 3 * i) * 8;
+    const va = dv.getBigUint64(off, true);
+    const c = Number(dv.getBigUint64(off + 8, true));
+    const n = Number(dv.getBigUint64(off + 16, true));
+    top.push({ va: `0x${va.toString(16)}`, calls: c, insns: n });
+  }
+  return { calls, insns, top };
 }
 
 // ---- input (decision 0141): the page's raw events reach the IdleDriver; the engine takes them at its idle ----
@@ -263,13 +338,14 @@ function ensureDriver(): IdleDriver | null {
           expanded.push({ seq: x.seq, tPage: x.tPage, tInject: x.tInject, tIdle });
         }
         post({ t: 'input-done', items: expanded });
-        // decision 0223: what the engine drew in answer to the input is shown now when the render Worker wants a frame or after a brief quiet gap; otherwise attach seqs to the next rAF present to avoid mid-rAF duplicate uploads
+        // decision 0223: what the engine drew in answer to the input is shown now only when the render Worker wants a frame (at most once per display rAF vsync); otherwise attach seqs to the next rAF present to avoid mid-vsync duplicate draws
         if (deskReady) {
           const seqs = expanded.map((x) => x.seq);
           try {
             const now = performance.now();
             const swBlocked = gate?.presenter === PRESENTER_IMAGE && now - lastSwPresentAt < DESK_POLL_SW_ACTIVE_MS;
-            if (!gate?.busy && !swBlocked && (gate?.want || now - lastWantAt >= 12)) deskTick(false, seqs);
+            if (!gate?.busy && !swBlocked && (gate?.want || (!driver?.ready && now - lastWantAt >= 12)))
+              deskTick(false, seqs);
             else pushDeferredAnswers(seqs);
           } catch (e) {
             log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
@@ -330,7 +406,7 @@ function onInput(seq: number, tPage: number, ev: import('../input/events.ts').Ra
 const RING_REC = 8,
   INLINE_TRY_MS = 4,
   INLINE_GIVEUP_MS = 150,
-  MID_PAINT_DEFER_MS = 16;
+  MID_PAINT_DEFER_MS = 64;
 let midPaintSince = 0;
 function sceneReadyToPresent(api: DeskApi | null): boolean {
   if (!deskScene || !api?.sceneDirty) return true;
@@ -561,7 +637,7 @@ function answerInline(): void {
       } catch (e) {
         log('error', `desktop present failed: ${String((e as Error)?.stack ?? e)}`);
       }
-    } else if (t - inlineTryAt >= INLINE_TRY_MS && t - lastWantAt >= 12) {
+    } else if (!driver?.ready && t - inlineTryAt >= INLINE_TRY_MS && t - lastWantAt >= 12) {
       inlineTryAt = t;
       try {
         deskTick(false);
@@ -860,6 +936,12 @@ function onRender(m: RenderToEngine): void {
           break;
         }
       }
+      if (!sceneReadyToPresent(compositor())) {
+        if (frontDirty) syncFront();
+        syncAppView();
+        renderNoChange();
+        break;
+      }
       deskTick(true);
       break;
     case 'resync':
@@ -881,20 +963,29 @@ function onRender(m: RenderToEngine): void {
   }
 }
 
-/** Issue #1376: the windows painted over the WebView2 face (fle_webview2_front), sent to the page when the list differs from the last one sent */
+/** Issue #1376 / Multi-WebView2 isolation: per-controller occlusion rects (and destroyed-HWND auto-close sentinel -1), sent only when changed */
 function syncFront(): void {
   const api = compositor(),
     mem = fruity?.memory;
   frontDirty = false;
-  if (!api?.front || !mem) return;
-  const p = api.front() >>> 0;
-  const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
-  const n = Math.min(words[0] ?? 0, FRONT_MAX);
-  const rects = Array.from(words.subarray(1, 1 + 4 * n));
-  const key = rects.join(',');
-  if (key === frontSent) return;
-  frontSent = key;
-  post({ t: 'webview2', op: 'front', rects });
+  if (!api?.frontOf || !mem) return;
+  for (const id of activeWebView2Ids) {
+    const p = api.frontOf(id) >>> 0;
+    const words = new Int32Array(mem.buffer, p, 1 + 4 * FRONT_MAX);
+    const rawCount = words[0] ?? 0;
+    if (rawCount < 0) {
+      activeWebView2Ids.delete(id);
+      frontSentById.delete(id);
+      post({ t: 'webview2', id, op: 'close' });
+      continue;
+    }
+    const n = Math.min(rawCount, FRONT_MAX);
+    const rects = Array.from(words.subarray(1, 1 + 4 * n));
+    const key = rects.join(',');
+    if (key === frontSentById.get(id)) continue;
+    frontSentById.set(id, key);
+    post({ t: 'webview2', id, op: 'front', rects });
+  }
 }
 
 /** one compose (the picture brought up to date) and the hand-over to the render Worker: when the picture changed, it is told, with the inputs this change answers (`seqs`, and the inline ones); `reply`: the render Worker asked, so it is answered even when nothing changed. True when the picture changed */
@@ -956,28 +1047,31 @@ function deskTick(reply: boolean, seqs?: number[]): boolean {
     });
     pendingComposeMs = 0;
   }
-  if (fruity) {
-    const v = fruity.readAppView(lastAppSeq);
-    if (v) {
-      lastAppSeq = v.seq;
-      const os = osStateOf(v, lastTitle);
-      lastTitle = os.title;
-      const key = osStateKey(os);
-      if (key !== lastOs) {
-        lastOs = key;
-        if (os.cursorShared) {
-          if (!sentSharedCursors.has(os.cursor)) sendCursorPicture(fruity, os.cursor, true);
-        } else if (os.cursorMade) {
-          sendCursorPicture(fruity, os.cursor, false);
-        }
-        post({ t: 'osstate', ...os, abs: nowAbs() });
-      }
-    }
-    // decision 0272: a minimized window with a taskbar button, as the engine says it (null: this build has no such export; nothing is posted)
-    const tb = taskbarReport.next(fruity.taskbarIconic());
-    if (tb !== null) post({ t: 'taskbar', lid: tb });
-  }
+  syncAppView();
   return changed;
+}
+
+function syncAppView(): void {
+  if (!fruity) return;
+  const v = fruity.readAppView(lastAppSeq);
+  if (v) {
+    lastAppSeq = v.seq;
+    const os = osStateOf(v, lastTitle);
+    lastTitle = os.title;
+    const key = osStateKey(os);
+    if (key !== lastOs) {
+      lastOs = key;
+      if (os.cursorShared) {
+        if (!sentSharedCursors.has(os.cursor)) sendCursorPicture(fruity, os.cursor, true);
+      } else if (os.cursorMade) {
+        sendCursorPicture(fruity, os.cursor, false);
+      }
+      post({ t: 'osstate', ...os, abs: nowAbs() });
+    }
+  }
+  // decision 0272: a minimized window with a taskbar button, as the engine says it (null: this build has no such export; nothing is posted)
+  const tb = taskbarReport.next(fruity.taskbarIconic());
+  if (tb !== null) post({ t: 'taskbar', lid: tb });
 }
 
 const sentSharedCursors = new Set<number>();
@@ -1047,6 +1141,7 @@ function deskPoll(): void {
   if (t - deskPollAt < pollMs || t - idleAt < pollMs) return;
   deskPollAt = t;
   if (!port || !gate || !fruity || gate.busy) return;
+  if (driver?.ready && !gate.want) return;
   sendDeskReady();
   const mode = gate.presenter;
   if (!deskReady || mode === PRESENTER_NONE) return;

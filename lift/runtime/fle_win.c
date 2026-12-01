@@ -25,6 +25,8 @@
 #include "fle_class.h"
 #include "fle_gdc.h"
 #include "fle_gdi.h"
+#include "fle_layered.h"
+#include "fle_raster.h"
 #include "fle_cursor.h"
 #include "fle_loadimage.h"
 #include "fle_monitor.h"
@@ -57,12 +59,16 @@ int fle_gdi_region_set_rect(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t
 int fle_gdi_region_pieces(uint64_t h, int32_t (*out)[4], uint32_t max, uint32_t *n) __attribute__((weak));   /* decision 0247 */
 int fle_gdi_region_set_pieces(uint64_t h, const int32_t (*p)[4], uint32_t n) __attribute__((weak));   /* decision 0247 */
 int fle_gdi_region_covers(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b) __attribute__((weak));
+int fle_gdi_region_contains(uint64_t h, int32_t x, int32_t y) __attribute__((weak));
 void fle_imp_ReleaseDC(void) __attribute__((weak));
 /* Decision 0125: a destroyed window takes its private DC with it (fle_gdc.c). Weak: a link without fle_gdc.c has no DC. */
 void fle_gdc_window_destroyed(uint64_t hwnd) __attribute__((weak));
 /* Decision 0126: the drawing surface of a top-level window goes with the window (fle_raster.c). Weak: a link without it has no surface. */
 void fle_raster_window_destroyed(uint32_t lid) __attribute__((weak));
+const fle_rsurf *fle_raster_surface_peek(uint32_t lid) __attribute__((weak));
+void fle_desk_mark_dirty(void) __attribute__((weak));
 /* decision 0140 (layered windows, fle_layered.c): weak, like the two above */
+int fle_layered_query(uint64_t hwnd, fle_layered_info *out) __attribute__((weak));
 void fle_layered_exstyle_changed(uint64_t hwnd, uint32_t old_ex, uint32_t new_ex) __attribute__((weak));
 /* Decision 0209 (crash1): menus made by CreateMenu / CreatePopupMenu (fle_crash1_menu.c) answer CheckMenuItem, EnableMenuItem and DeleteMenu themselves; weak: a link without that file has only the window menus below. */
 extern int fle_crash1_menu_owns(uint64_t h) __attribute__((weak));
@@ -288,8 +294,12 @@ static uint64_t thunk_target(const char *api, uint64_t proc, const fle_sys_regio
 int fle_com_try_slot(uint64_t va) __attribute__((weak));
 /* Virtual ASIO driver (fle_asio.c, FLE_ASIO_SLOT_BASE). */
 int fle_asio_try_slot(uint64_t va) __attribute__((weak));
+/* Windows Imaging Component COM objects (fle_wic.c, FLE_WIC_SLOT_BASE). */
+int fle_wic_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1355: the method slots of the WebView2 model (fle_webview2.c, its own range: FLE_WV2_SLOT_BASE) are answered the same way. */
 int fle_wv2_try_slot(uint64_t va) __attribute__((weak));
+/* OLE COM objects (fle_ole.c, FLE_OLE_SLOT_BASE: IStream from CreateStreamOnHGlobal). */
+int fle_ole_try_slot(uint64_t va) __attribute__((weak));
 /* Issue #1395: runtime-answered GetProcAddress exports (fle_modules.c, FLE_RT_PROC_BASE). */
 int fle_modules_try_proc(uint64_t va) __attribute__((weak));
 /* SEH unwind across fle_call_guest: track guest-stack borrows for temp Win32 structs. */
@@ -306,7 +316,9 @@ int fle_win_try_thunk(uint64_t va)
 
     if (fle_com_try_slot && fle_com_try_slot(va)) return 1;
     if (fle_asio_try_slot && fle_asio_try_slot(va)) return 1;
+    if (fle_wic_try_slot && fle_wic_try_slot(va)) return 1;
     if (fle_wv2_try_slot && fle_wv2_try_slot(va)) return 1;
+    if (fle_ole_try_slot && fle_ole_try_slot(va)) return 1;
     if (fle_modules_try_proc && fle_modules_try_proc(va)) return 1;
     if (!(fle_realmod_jmp_thunk && fle_realmod_jmp_thunk(va, &jump))) {
         if (!fle_sys_region_at || !fle_sys_region_at(va, &rv)) return 0;
@@ -2576,7 +2588,10 @@ static void dispatch_message(const char *api, int ansi)
         R[0] = 0;
         return;
     }
-    if (tab[i].owner != fle_thread_current()) fle_stop(api, "the message is for a window that another thread owns: the page gives no behaviour");
+    if (tab[i].owner != fle_thread_current()) {
+        R[0] = 0;
+        return;
+    }
     R[0] = call_wndproc(api, tab[i].wndproc, h, msg, wp, lp);
 }
 
@@ -3731,6 +3746,8 @@ static void unc_minus(fle_visrgn *a, const fle_visrgn *b)
 /* Tracks whether a SetWindowPos bit-copy move uncovered lower-Z windows that have not finished WM_PAINT yet. */
 static int unc_paint_debt;
 static unsigned unc_paint_streak;
+/* Count of windows currently inside BeginPaint..EndPaint so fle_desk_scene_dirty defers mid-paint snapshots. */
+static unsigned paint_active_depth;
 
 /* Invalidate each disjoint piece of `nv` (surface coordinates), clipped to the window's client rectangle.
  * Preserves exact L-shaped uncovered strips in tab[w].updr instead of collapsing diagonal drags to a full bounding box. */
@@ -4208,6 +4225,9 @@ static void apply_pos_ex(const char *api, int64_t i, uint64_t after, int32_t x, 
         upd_show_descendants(i);
     }
     if (nflags & FLE_SWP_SHOWWINDOW) note_visibility_changed();
+    if (tab[i].parent < 0 && (moved || sized || !(nflags & FLE_SWP_NOZORDER) || (nflags & (FLE_SWP_SHOWWINDOW | FLE_SWP_HIDEWINDOW | FLE_SWP_FRAMECHANGED)))) {
+        if (fle_desk_mark_dirty) fle_desk_mark_dirty();
+    }
     client_origin(i, &cox1, &coy1);
     pm_carried = tab[i].pm_set && !sized && cox1 - cox0 == tab[i].pm_dx && coy1 - coy0 == tab[i].pm_dy;
     tab[i].pm_set = 0;
@@ -4740,6 +4760,7 @@ void fle_imp_SetParent(void)
     if (is_visible(c) && tab[c].pcx > 0 && tab[c].pcy > 0) {
         upd_set_full(c);
     }
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     note_visibility_changed();
 }
 
@@ -5358,11 +5379,16 @@ static void destroy_tree(const char *api, int64_t i)
     if (fle_layered_window_destroyed) fle_layered_window_destroyed(handle_of(i));   /* decision 0140 */
     if (fle_raster_window_destroyed && tab[i].parent < 0) fle_raster_window_destroyed(tab[i].lid);     /* decision 0126 (S-surface-life): the surface is that of a top-level window and goes with it */
     fle_win_table_begin();   /* Issue #1578: the window leaves the z-order and is not live, with no window procedure called in between */
+    if (tab[i].in_paint) {
+        tab[i].in_paint = 0;
+        if (paint_active_depth > 0u) paint_active_depth--;
+    }
     zl_remove(i);
     tab[i].live = 0;
     tab[i].destroyed = 1;
     tab[i].visible = 0;
     fle_win_table_end();
+    if (tab[i].parent < 0 && fle_desk_mark_dirty) fle_desk_mark_dirty();
     free(tab[i].updr);   /* decision 0247 */
     tab[i].updr = NULL;
 }
@@ -5388,6 +5414,43 @@ void fle_win_process_ended(void)
         tab[q].destroyed = 1;
         tab[q].visible = 0;
     }
+}
+
+/* Silent per-thread cleanup when a sub-program thread (e.g. PluginManager.exe) exits: removes any hooks and
+ * destroys any remaining windows owned by `tidx` without re-entering guest WndProcs or touching FL Studio's windows. */
+void fle_win_cleanup_thread(unsigned tidx)
+{
+    uint64_t q;
+    unsigned k;
+    uint32_t vid = FLE_EMULATED_TID + tidx;
+
+    for (k = 0; k < FLE_HOOK_MAX; k++) {
+        if (hooks[k].live && hooks[k].thread == vid) {
+            hooks[k].live = 0;
+            hooks[k].freed = ++hook_clock;
+            hook_count--;
+        }
+    }
+    fle_win_table_begin();
+    for (q = 0; q < tab_n; q++) {
+        if (!tab[q].live || tab[q].owner != tidx) continue;
+        flush_posted_of(handle_of((int64_t)q), tidx);
+        input_window_destroyed((int64_t)q);
+        if (fle_input_window_gone) fle_input_window_gone(handle_of((int64_t)q));
+        timers_of_window_gone((int64_t)q);
+        if (fle_gdc_window_destroyed) fle_gdc_window_destroyed(handle_of((int64_t)q));
+        if (fle_layered_window_destroyed) fle_layered_window_destroyed(handle_of((int64_t)q));
+        if (fle_raster_window_destroyed && tab[q].parent < 0) fle_raster_window_destroyed(tab[q].lid);
+        zl_remove((int64_t)q);
+        tab[q].in_paint = 0;
+        tab[q].live = 0;
+        tab[q].destroyed = 1;
+        tab[q].visible = 0;
+        free(tab[q].updr);
+        tab[q].updr = NULL;
+    }
+    paint_active_depth = 0u;
+    fle_win_table_end();
 }
 
 void fle_imp_DestroyWindow(void)
@@ -5639,16 +5702,20 @@ uint32_t fle_win_count_of_atom(uint16_t atom)
 int fle_win_layered_rect(uint64_t hwnd, int set_pos, int32_t x, int32_t y, int set_size, int32_t cx, int32_t cy)
 {
     int64_t i = live_index(hwnd);
+    int changed = 0;
 
     if (i < 0) return 0;
-    if (set_pos) {
+    if (set_pos && (tab[i].px != x || tab[i].py != y || tab[i].x != x || tab[i].y != y)) {
         tab[i].px = x;
         tab[i].py = y;
+        changed = 1;
     }
-    if (set_size) {
+    if (set_size && (tab[i].pcx != cx || tab[i].pcy != cy || tab[i].cx != cx || tab[i].cy != cy)) {
         tab[i].pcx = cx;
         tab[i].pcy = cy;
+        changed = 1;
     }
+    if (!changed) return 1;
     if (!tab[i].iconic && !tab[i].zoomed) {
         tab[i].rest_x = tab[i].px;
         tab[i].rest_y = tab[i].py;
@@ -5659,6 +5726,7 @@ int fle_win_layered_rect(uint64_t hwnd, int set_pos, int32_t x, int32_t y, int s
     tab[i].y = tab[i].py;
     tab[i].cx = tab[i].pcx;
     tab[i].cy = tab[i].pcy;
+    if (fle_desk_mark_dirty) fle_desk_mark_dirty();
     return 1;
 }
 
@@ -6073,6 +6141,8 @@ int fle_win_has_unc_paint(void)
     return 1;
 }
 
+int fle_win_paint_active(void) { return paint_active_depth > 0u ? 1 : 0; }
+
 /* The synthesised messages for GetMessageW / PeekMessageW of thread `t` (called after no posted message matched): fills `out` with a WM_PAINT or a WM_TIMER and returns 1; 0 when none is due. `remove` = the message is
  * consumed (PM_REMOVE / GetMessage): a WM_PAINT is not removed from the model (the update region stays until BeginPaint or ValidateRect: "GetMessage does not remove WM_PAINT messages from the queue. The messages remain in
  * the queue until processed" and "PeekMessage normally does not remove WM_PAINT messages ... However, if a WM_PAINT message has a NULL update region, PeekMessage does remove it": the region is never NULL here); a WM_TIMER
@@ -6446,6 +6516,7 @@ void fle_imp_BeginPaint(void)
         }
     }
     tab[i].in_paint = 1;
+    paint_active_depth++;
     upd_clear_rect(i);
     tab[i].upd_erase = 0;
     /* decision 0142: the DC is clipped to the update region until EndPaint (Learn BeginPaint: "automatically sets the clipping region of the device context to exclude any area outside the update region").
@@ -6506,6 +6577,7 @@ void fle_imp_EndPaint(void)
         R[9] = sv[4];
     }
     tab[i].in_paint = 0;
+    if (paint_active_depth > 0u) paint_active_depth--;
     R[0] = 1;
 }
 
@@ -6758,8 +6830,45 @@ static int in_window_region(int64_t i, int32_t lx, int32_t ly)
 {
     int32_t l, t, r, b;
 
-    if (tab[i].rgn == 0 || !fle_gdi_region_bounds || !fle_gdi_region_bounds(tab[i].rgn, &l, &t, &r, &b)) return 1;
+    if (tab[i].rgn == 0) return 1;
+    if (fle_gdi_region_contains) {
+        int hit = fle_gdi_region_contains(tab[i].rgn, lx, ly);
+
+        if (hit >= 0) return hit;
+    }
+    if (!fle_gdi_region_bounds || !fle_gdi_region_bounds(tab[i].rgn, &l, &t, &r, &b)) return 1;
     return lx >= l && lx < r && ly >= t && ly < b;
+}
+
+/* Win32 layered-window hit-test click-through (Learn "Layered Windows" & Extended Window Styles):
+ *  - WS_EX_LAYERED | WS_EX_TRANSPARENT: completely transparent to mouse hit-testing (e.g. TTutorialHighlightForm, TDragThumbForm).
+ *  - WS_EX_LAYERED without ULW/SLWA (FLE_LAYER_NONE), constant alpha == 0, ULW per-pixel alpha == 0, or SLWA colorkey match: click-through. */
+static int hit_transparent_at(int64_t i, int32_t lx, int32_t ly)
+{
+    fle_layered_info li;
+    const fle_rsurf *s;
+
+    if (!(tab[i].exstyle & FLE_WS_EX_LAYERED)) return 0;
+    if (tab[i].exstyle & FLE_WS_EX_TRANSPARENT_) return 1;
+    if (!fle_layered_query || !fle_layered_query(handle_of(i), &li)) return 0;
+    if (li.mode == FLE_LAYER_NONE) return 1;
+    if ((li.mode == FLE_LAYER_ULW || (li.mode == FLE_LAYER_SLWA && (li.lwa_flags & FLE_LWA_ALPHA))) && (li.alpha & 0xFFu) == 0u) return 1;
+    if (!fle_raster_surface_peek) return 0;
+    s = fle_raster_surface_peek(tab[i].lid);
+    if (!s || !s->bits || s->bpp != 32 || lx < 0 || ly < 0 || (uint32_t)lx >= s->width || (uint32_t)ly >= s->height) return 0;
+    {
+        uint32_t row = s->bottom_up ? (s->height - 1u - (uint32_t)ly) : (uint32_t)ly;
+        uint32_t p;
+
+        memcpy(&p, s->bits + (size_t)row * s->stride + (size_t)lx * 4u, 4u);
+        if (li.mode == FLE_LAYER_ULW && li.per_pixel) return (p >> 24) == 0u;
+        if (li.mode == FLE_LAYER_SLWA && (li.lwa_flags & FLE_LWA_COLORKEY)) {
+            uint32_t key_bgr = ((li.colorkey & 0xFFu) << 16) | (li.colorkey & 0xFF00u) | ((li.colorkey >> 16) & 0xFFu);
+
+            return (p & 0x00FFFFFFu) == key_bgr;
+        }
+    }
+    return 0;
 }
 
 /* user32!WindowFromPoint: HWND f(POINT Point rcx). The POINT is passed by value in rcx (a struct of 8 bytes: x low 32 bits, y high 32 bits). Learn: "a handle to the window that contains the point. If no window exists at the point,
@@ -6779,6 +6888,7 @@ static int64_t hit_test(int64_t parent, int32_t px, int32_t py)
         else ox = oy = 0;
         if (px < ox + tab[i].px || py < oy + tab[i].py || px >= ox + tab[i].px + tab[i].pcx || py >= oy + tab[i].py + tab[i].pcy) continue;
         if (!in_window_region(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
+        if (hit_transparent_at(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
         {
             int64_t c = hit_test(i, px, py);
 
@@ -7791,6 +7901,7 @@ static unsigned hit_list_rec(int64_t parent, int32_t px, int32_t py, uint64_t *o
         else ox = oy = 0;
         if (px < ox + tab[i].px || py < oy + tab[i].py || px >= ox + tab[i].px + tab[i].pcx || py >= oy + tab[i].py + tab[i].pcy) continue;
         if (!in_window_region(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
+        if (hit_transparent_at(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
         if (!(tab[i].style & FLE_WS_DISABLED)) n = hit_list_rec(i, px, py, out, max, n);      /* decision 0324: the children of a disabled window are not looked at */
         if (n < max) out[n++] = handle_of(i);
     }
@@ -7889,11 +8000,141 @@ unsigned fle_win_taskbar_buttons(fle_taskbar_button *out, unsigned max)
     return c;
 }
 
+static int drag_cap_active;
+static unsigned drag_cap_thread;
+static int64_t drag_cap_idx = -1;
+
+static int64_t drag_pick_win(unsigned t)
+{
+    uint64_t k;
+    int64_t fallback = -1;
+
+    if (t < MAXT && inp[t].active >= 0 && tab[inp[t].active].live && tab[inp[t].active].owner == t) return inp[t].active;
+    if (fg_window >= 0 && tab[fg_window].live && tab[fg_window].owner == t) return fg_window;
+    for (k = 0; k < tab_n; k++) {
+        if (!tab[k].live || tab[k].owner != t || tab[k].msgonly) continue;
+        if (tab[k].parent < 0 && (tab[k].style & FLE_WS_VISIBLE)) return (int64_t)k;
+        if (fallback < 0) fallback = (int64_t)k;
+    }
+    return fallback;
+}
+
+void fle_win_drag_capture(const char *api, int on)
+{
+    unsigned t = cur_thread();
+
+    fle_win_check_thread(api);
+    inp_ensure();
+    if (!on) {
+        drag_cap_active = 0;
+        drag_cap_idx = -1;
+        return;
+    }
+    if (inp[t].capture >= 0 && tab[inp[t].capture].live) {
+        int64_t prev = inp[t].capture;
+
+        inp[t].capture = -1;
+        (void)send_to(api, prev, FLE_WM_CAPTURECHANGED, 0, 0);
+    }
+    drag_cap_thread = t;
+    drag_cap_idx = drag_pick_win(t);
+    drag_cap_active = 1;
+}
+
+int fle_win_drag_next_msg(const char *api, fle_win_drag_msg *out)
+{
+    fle_tqueue *q;
+
+    fle_win_check_thread(api);
+    need_scheduler(api);
+    q = fle_thread_queue(fle_thread_current(), 1);
+    for (;;) {
+        int pos;
+        fle_tmsg m;
+
+        fle_win_process_sent(api);
+        if (fle_thread_queue_lock) fle_thread_queue_lock();
+        pos = fle_thread_queue_find(q, 0, 0, 0);
+        if (pos >= 0) {
+            m = fle_thread_queue_remove(q, pos);
+            q->changebits = 0;
+        }
+        if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+        if (pos >= 0) {
+            action_note_msg(m.msg);
+            out->hwnd = m.hwnd;
+            out->msg = m.msg;
+            out->wp = m.wp;
+            out->lp = m.lp;
+            out->ptx = m.ptx;
+            out->pty = m.pty;
+            return 1;
+        }
+        {
+            fle_tmsg sm;
+
+            if (fle_win_synth_message(fle_thread_current(), 0, 0, 0, 1, 0xFFFFu, &sm)) {
+                action_note_msg(sm.msg);
+                if (fle_thread_queue_lock) fle_thread_queue_lock();
+                q->changebits = 0;
+                if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+                out->hwnd = sm.hwnd;
+                out->msg = sm.msg;
+                out->wp = sm.wp;
+                out->lp = sm.lp;
+                out->ptx = sm.ptx;
+                out->pty = sm.pty;
+                return 1;
+            }
+        }
+        {
+            int has_quit = 0;
+
+            if (fle_thread_queue_lock) fle_thread_queue_lock();
+            has_quit = q->quit != 0;
+            if (fle_thread_queue_unlock) fle_thread_queue_unlock();
+            if (has_quit) return 0;
+        }
+        fle_thread_wait_message(api, 1, 0, 0, 0);
+    }
+}
+
+void fle_win_drag_dispatch(const char *api, const fle_win_drag_msg *m)
+{
+    int64_t i;
+
+    if (!m || m->hwnd == 0) return;
+    if (m->msg == FLE_WM_TIMER && m->lp != 0) {
+        const char *sapi = wsite_api;
+        uint64_t sproc = wsite_proc;
+        uint32_t smsg = wsite_msg;
+
+        wsite_api = api;
+        wsite_proc = m->lp;
+        wsite_msg = FLE_WM_TIMER;
+        (void)fle_call_guest(m->lp, m->hwnd, FLE_WM_TIMER, m->wp, (uint32_t)(clk_now() / FLE_TICKS_PER_MS));
+        wsite_api = sapi;
+        wsite_proc = sproc;
+        wsite_msg = smsg;
+        return;
+    }
+    i = live_index(m->hwnd);
+    if (i < 0 || tab[i].owner != fle_thread_current()) return;
+    (void)call_wndproc(api, tab[i].wndproc, m->hwnd, m->msg, m->wp, m->lp);
+}
+
 uint64_t fle_win_input_capture_any(unsigned *thread)
 {
     unsigned t;
 
     inp_ensure();
+    if (drag_cap_active) {
+        if (drag_cap_idx < 0 || !tab[drag_cap_idx].live) drag_cap_idx = drag_pick_win(drag_cap_thread);
+        if (drag_cap_idx >= 0 && tab[drag_cap_idx].live) {
+            *thread = drag_cap_thread;
+            return handle_of(drag_cap_idx);
+        }
+    }
     for (t = 0; t < MAXT; t++)
         if (inp[t].capture >= 0 && tab[inp[t].capture].live) {
             *thread = t;
@@ -8272,6 +8513,7 @@ void fle_imp_SetWindowRgn(void)
         R[4] = sp;
     }
     tab[i].rgn = rgn;
+    if (tab[i].parent < 0 && fle_desk_mark_dirty) fle_desk_mark_dirty();
     if (redraw) apply_pos(api, i, 0, tab[i].px, tab[i].py, tab[i].pcx, tab[i].pcy, FLE_SWP_NOMOVE | FLE_SWP_NOSIZE | FLE_SWP_NOZORDER | FLE_SWP_NOACTIVATE);
     R[0] = 1;
 }

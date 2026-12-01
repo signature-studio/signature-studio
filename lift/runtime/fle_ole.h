@@ -64,13 +64,48 @@ void fle_imp_ILCreateFromPathW(void);
 void fle_imp_SHChangeNotifyRegister(void);
 void fle_imp_SHChangeNotifyDeregister(void);
 void fle_ole_il_free(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_find_last(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_remove_last(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_clone(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_clone_first(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_is_equal(const char *api, uint64_t p1, uint64_t p2);
+uint64_t fle_ole_il_combine(const char *api, uint64_t p1, uint64_t p2);
+uint64_t fle_ole_il_get_size(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_get_next(const char *api, uint64_t pidl);
 uint32_t fle_ole_shchange_live(void);
 
 /* Decision 0126 (wall 90, PROVISIONAL; the notes are in fle_ole.c): ole32!RegisterDragDrop: HRESULT f(HWND, LPDROPTARGET) and ole32!RevokeDragDrop: HRESULT f(HWND): the registration of a window of the window table, with IUnknown::AddRef /
- * Release called in the guest. fle_ole_dragdrop_live: the registrations not yet revoked. */
+ * Release called in the guest. fle_ole_dragdrop_live: the registrations not yet revoked. fle_ole_dragdrop_target: the registered IDropTarget pointer for hwnd (0 if not registered). */
 void fle_imp_RegisterDragDrop(void);
 void fle_imp_RevokeDragDrop(void);
 uint32_t fle_ole_dragdrop_live(void);
+uint64_t fle_ole_dragdrop_target(uint64_t hwnd);
+
+/* ole32!ReleaseStgMedium: void f(LPSTGMEDIUM rcx). Releases the storage medium (pUnkForRelease->Release, or GlobalFree/CoTaskMemFree/IUnknown::Release/DeleteObject by tymed) and clears it to TYMED_NULL. */
+void fle_imp_ReleaseStgMedium(void);
+
+/* COM method slot pseudo-VA range for OLE IStream (slots 0..13) and IShellFolder (slots 14..26) objects.
+ * Collision-free slot range between FLE_WIC_SLOT_BASE (0x7FF980000000) and FLE_VFS_FILE_BASE (0x7FFA00000000). */
+#define FLE_OLE_SLOT_BASE UINT64_C(0x7FF990000000)
+#define FLE_OLE_SLOT_STEP UINT64_C(0x10)
+
+/* ole32!CreateStreamOnHGlobal: HRESULT f(HGLOBAL hGlobal rcx, BOOL fDeleteOnRelease edx, LPSTREAM *ppstm r8). */
+void fle_imp_CreateStreamOnHGlobal(void);
+
+/* shell32!SHGetDesktopFolder: HRESULT f(IShellFolder **ppshf rcx). */
+void fle_imp_SHGetDesktopFolder(void);
+
+/* OLE drag-and-drop & clipboard helper imports (0x6f0000..0x730000 unit). */
+void fle_imp_AttachThreadInput(void);
+void fle_imp_CharToOemBuffW(void);
+void fle_imp_OleGetClipboard(void);
+void fle_imp_CoMarshalInterThreadInterfaceInStream(void);
+void fle_imp_CoGetInterfaceAndReleaseStream(void);
+void fle_imp_CreateILockBytesOnHGlobal(void);
+void fle_imp_StgCreateDocfileOnILockBytes(void);
+
+/* Method slot hook called by fle_win_try_thunk (fle_win.c): returns 1 if `va` is an OLE COM slot and ran it, else 0. */
+int fle_ole_try_slot(uint64_t va);
 
 /* References of the SHGetMalloc object not yet released (for tests and tools). */
 uint32_t fle_ole_shell_malloc_refs(void);

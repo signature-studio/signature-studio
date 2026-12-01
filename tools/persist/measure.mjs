@@ -246,7 +246,14 @@ class Sess {
   }
   /** a press and a release at the centre of a page element (the page's own position of it) */
   async clickSelector(selector) {
-    const r = await this.ev(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+    const doc = await this.send('Runtime.evaluate', { expression: 'document', returnByValue: false });
+    const call = await this.send('Runtime.callFunctionOn', {
+      objectId: doc.result.objectId,
+      functionDeclaration: 'function(sel) { const e = this.querySelector(sel); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; }',
+      arguments: [{ value: String(selector) }],
+      returnByValue: true,
+    });
+    const r = call.result?.value ?? null;
     if (!r) throw new Error(`no element ${selector}`);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y, button: 'none', buttons: 0, pointerType: 'mouse' });
     await sleep(60);
@@ -974,6 +981,7 @@ async function withPage(port, profile, shots, fn) {
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
     const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}`, browserContextId });
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     const sess = new Sess(cdp, sessionId, shots);

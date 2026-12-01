@@ -82,6 +82,8 @@ uint32_t fle_display_settings_hz(void) FLE_THREAD_REF;
 int fle_display_hz_put(uint32_t hz) FLE_THREAD_REF;
 /* Issue #1402: the number of DwmFlush calls so far. */
 uint64_t fle_thread_dwm_flushes(void) FLE_THREAD_REF;
+/* Marks the calling cooperative thread as an active UI overlay animator (e.g. TLayeredControlThread / TDragThumbForm) so post-boot scheduling does not starve it at below-normal priority. */
+void fle_thread_mark_ui_overlay(void) FLE_THREAD_REF;
 
 /* ---- decision 0147 (PROVISIONAL): deterministic pseudo-preemption (an exception to decision 0122's "a thread is given up only inside one of the waiting or yielding APIs") ----
  * From the first CreateThread on, every FLE_PREEMPT_SLICE_DISPATCHES indirect calls of the guest (fle_progress_count of fle_dispatch.h; the count is the same for native, wasm, -O0 and -O2) end one slice: the virtual
@@ -162,6 +164,7 @@ void fle_imp_WaitForMultipleObjects(void);
 /* Decision 0126 (wall 66): kernel32!WaitForMultipleObjectsEx: as WaitForMultipleObjects (no APC or completion routine can be queued here: bAlertable changes nothing). */
 void fle_imp_WaitForMultipleObjectsEx(void);
 void fle_imp_MsgWaitForMultipleObjects(void);
+void fle_imp_MsgWaitForMultipleObjectsEx(void);
 void fle_imp_DwmFlush(void);
 
 /* ---- what the other runtime files call ---- */
@@ -179,6 +182,10 @@ void fle_thread_queue_unlock(void) FLE_THREAD_REF;
 void fle_thread_sent_done(fle_sent *s) FLE_THREAD_REF;
 /* Issue #1499 (Phase B): the running thread ends with `code`, as ExitThread ends it (a program's thread that calls ExitProcess). Does not return. The first thread is not ended here. */
 void fle_thread_end_running(uint32_t code) FLE_THREAD_REF;
+/* Sub-program thread-group slot (inherited across CreateThread from a ShellExecute program like PluginManager.exe): -1 for FL Studio threads. */
+int fle_thread_get_prog_slot(void) FLE_THREAD_REF;
+void fle_thread_set_prog_slot(int slot) FLE_THREAD_REF;
+void fle_thread_terminate_prog(int slot, uint32_t code) FLE_THREAD_REF;
 /* kernel32!SwitchToThread: 1 when another thread ran, 0 when there was none ready. */
 int fle_thread_switch(void) FLE_THREAD_REF;
 /* Waits for the objects (events: fle_event.c; threads). ms is the time-out in ms (0xFFFFFFFF = INFINITE). `msg` != 0 adds the input of the thread's queue (MsgWait...,

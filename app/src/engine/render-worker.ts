@@ -58,6 +58,9 @@ const displayedAt: number[] = [];
 let answers: number[] = [];
 const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
 let displayFrames: number | null = hasRaf ? 0 : null;
+let presentedThisRaf = false;
+let pendingCommit = false;
+const pendingAnswers: number[] = [];
 
 function toEngine(m: RenderToEngine, transfer: Transferable[] = []): void {
   port?.postMessage(m, transfer);
@@ -88,25 +91,68 @@ function nextFrame(): void {
   else setTimeout(frame, 16);
 }
 
-/** Uploads & draws a received frame immediately, acks the shared gate so the engine never stalls on gate.busy across an rAF interval, and updates display telemetry. */
+/** Commits uploaded WebGL2 textures to the drawing buffer strictly inside requestAnimationFrame so swapchain presentation stays vsync-aligned and tear-free. */
+function commitPending(): void {
+  if (!pendingCommit || !presenter?.commit) return;
+  pendingCommit = false;
+  try {
+    const shown = presenter.commit();
+    if (shown > 0) {
+      const at = nowAbs();
+      presentedAt.push(at);
+      presentedThisRaf = true;
+      if (displayFrames !== null) displayFrames++;
+      displayedAt.push(at);
+      if (displayedAt.length > 256) displayedAt.shift();
+      if (!firstPixel) {
+        firstPixel = true;
+        mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height });
+      }
+      if (pendingAnswers.length > 0) answers.push(...pendingAnswers.splice(0));
+    } else {
+      pendingAnswers.length = 0;
+    }
+  } catch (e) {
+    pendingAnswers.length = 0;
+    log('error', `desktop commit failed: ${String((e as Error)?.stack ?? e)}`);
+  }
+  if (answers.length > 0 && presentedAt.length > 0) flushDesk(true, answers.splice(0));
+  else flushDesk(false);
+}
+
+/** Uploads changed textures immediately and acks the shared gate in <1 ms so the engine never stalls across an rAF interval; WebGL2 drawArrays commits cleanly inside the next rAF. */
 function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
+  let deferredCommit = false;
   try {
     if (f.buffer) memory = f.buffer;
     ptr = f.ptr;
     if (f.changed && presenter && memory) {
-      const shown = presenter.present();
-      if (shown > 0) {
-        const at = nowAbs();
-        presentedAt.push(at);
-        if (displayFrames !== null) displayFrames++;
-        displayedAt.push(at);
-        if (displayedAt.length > 256) displayedAt.shift();
-        if (!firstPixel) {
-          firstPixel = true;
-          mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height });
+      if (presenter.upload && presenter.commit) {
+        deferredCommit = true;
+        const uploaded = presenter.upload();
+        if (uploaded > 0) {
+          pendingCommit = true;
+          if (f.answers) pendingAnswers.push(...f.answers);
+          if (quiet.changed(performance.now()) || !loopOn) startLoop();
         }
-        if (f.answers) answers.push(...f.answers);
-        if (quiet.changed(performance.now())) startLoop();
+      } else {
+        const shown = presenter.present();
+        if (shown > 0) {
+          const at = nowAbs();
+          presentedAt.push(at);
+          if (!presentedThisRaf) {
+            presentedThisRaf = true;
+            if (displayFrames !== null) displayFrames++;
+            displayedAt.push(at);
+            if (displayedAt.length > 256) displayedAt.shift();
+          }
+          if (!firstPixel) {
+            firstPixel = true;
+            mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height });
+          }
+          if (f.answers) answers.push(...f.answers);
+          if (quiet.changed(performance.now())) startLoop();
+        }
       }
     }
   } catch (e) {
@@ -114,12 +160,18 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
   } finally {
     if (f.changed) gate?.ack(f.gen);
   }
+  if (deferredCommit) {
+    if (!pendingCommit) flushDesk(false);
+    return;
+  }
   if (answers.length > 0 && presentedAt.length > 0) flushDesk(true, answers.splice(0));
   else flushDesk(false);
 }
 
 function frame(): void {
   if (!loopOn) return;
+  presentedThisRaf = false;
+  commitPending();
   if (softwareRender) {
     const now = performance.now();
     if (!waiting && now - lastSwWantAt >= SW_WANT_MS) {
@@ -163,6 +215,7 @@ function sleepPoll(): void {
 function poll(): void {
   pollTimer = null;
   if (loopOn) return;
+  presentedThisRaf = false;
   if (ask()) counters.idleTicks++;
   sleepPoll();
 }
@@ -195,6 +248,7 @@ function init(desk: Extract<ToRender, { cmd: 'init' }>['desk']): void {
   port.onmessage = (ev: MessageEvent<EngineToRender>) => onEngine(ev.data);
   watchContextLoss(canvas as unknown as ContextLossTarget, {
     lost: () => {
+      pendingCommit = false;
       presenter?.resync();
       wakeDesk();
     },
@@ -231,6 +285,7 @@ function makeDeskPresenter(scene: boolean): DeskShow {
       const target = canvas as unknown as { addEventListener(type: string, listener: (ev: Event) => void): void };
       target.addEventListener('webglcontextlost', (ev) => {
         ev.preventDefault();
+        pendingCommit = false;
         gl.setLost(true);
       });
       target.addEventListener('webglcontextrestored', () => {

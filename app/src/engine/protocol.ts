@@ -36,11 +36,21 @@ export interface GuestTextNear {
   runs: string[];
 }
 
+export interface InterpStatsEntry {
+  va: string;
+  calls: number;
+  insns: number;
+}
+export interface InterpStats {
+  calls: number;
+  insns: number;
+  top: InterpStatsEntry[];
+}
+
 /** What the page loaded and verified for the engine (transferred to the Worker). `lazy`: the manifest's lazy files, in its order (none when absent); their bytes come later, through shared memory (lazy-file.ts), so they are not transferred. */
 export interface BundleAssets {
   module: WebAssembly.Module;
   seed: Uint8Array;
-  glue?: Uint8Array;
   dll: Uint8Array;
   lazy?: LazyFileShared[];
 }
@@ -70,10 +80,14 @@ export type ToWorker =
   | { cmd: 'window-api-trace'; on: boolean }
   /** Issue #1402: the rate the page measured for requestAnimationFrame (24..1000); the engine is paced at it from its next idle (IdleDriver.setHz) */
   | { cmd: 'hz'; hz: number }
-  /** Issue #1362: the page's face of the Browser's WebView2 has loaded the document of the navigation that the engine asked for: the engine fires the navigation's events at its next idle */
-  | { cmd: 'webview2-loaded' }
+  /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of the navigation that the engine asked for */
+  | { cmd: 'webview2-loaded'; id: number }
   /** Issue #1362: a message the page posted to the engine's WebView2 (window.chrome.webview.postMessage in the face's document) */
   | { cmd: 'webview2-message'; json: string }
+  /** Bidirectional untruncated WebView2 reply from page to guest runtime */
+  | { cmd: 'webview2-reply'; id: number; kind: 'message' | 'exec-result' | 'new-window'; seq: number; payload: string }
+  /** Snapshot fe-interp fallback counters (calls, instructions, top-16 hot VAs) */
+  | { cmd: 'interp-stats' }
   /** #1389: the page's answer to a clipboard-read request (the operating system's text, or null when the page could not read it) */
   | { cmd: 'clipboard-text'; id: number; text: string | null }
   /** Issue #1385: the page is left (pagehide): the engine asks the FL main window to close, so FL closes the files it keeps open (the Worker's onExitRequest) */
@@ -188,9 +202,10 @@ export type FromWorker =
   /** decision 0223: the desktop presenter's counters and the instants (performance.timeOrigin + performance.now() of the Worker) of the presents since the last report, at most every 100 ms; `windows` is the compositor's text (?debug=1 only) */
   /** decision 0272: the first minimized window that has a taskbar button, as the engine says it (fle_g3_taskbar_iconic; 0: none); sent when it changed, never by a build without the export */
   | { t: 'taskbar'; lid: number }
-  /** Issue #1362: what the engine's WebView2 model was asked (its log lines, read by the Worker): the controller's rectangle (bounds: left, top, right, bottom, in the guest's pixels relative to the controller's window) and the window's client origin on the guest's screen (null when the window is not known); its visibility; a navigation (its URI, and the resource of the bundle it names: resource is the lazy file's path, or null); a message the engine posts to the page; a script the engine runs (not run by the page) */
+  /** Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages keyed by unique 1-based controller `id` */
   | {
       t: 'webview2';
+      id: number;
       op: 'bounds';
       left: number;
       top: number;
@@ -199,12 +214,25 @@ export type FromWorker =
       originX: number | null;
       originY: number | null;
     }
-  | { t: 'webview2'; op: 'visible'; visible: boolean }
-  | { t: 'webview2'; op: 'navigate'; uri: string; resource: string | null }
-  | { t: 'webview2'; op: 'post'; json: string }
-  | { t: 'webview2'; op: 'exec'; script: string }
-  /** Issue #1376: the windows painted over the face (the Browser's window, its bounds): rects is l, t, r, b per window on the guest's screen (the bounds' space). Sent when the picture or the face has changed, and only when the list has */
-  | { t: 'webview2'; op: 'front'; rects: number[] }
+  | { t: 'webview2'; id: number; op: 'visible'; visible: boolean }
+  | { t: 'webview2'; id: number; op: 'navigate'; uri: string; resource: string | null }
+  | { t: 'webview2'; id: number; op: 'post'; json: string }
+  | { t: 'webview2'; id: number; op: 'exec'; script: string }
+  | { t: 'webview2'; id: number; op: 'close' }
+  /** Issue #1376: the windows painted over controller `id`'s face: rects is l, t, r, b per window on the guest's screen */
+  | { t: 'webview2'; id: number; op: 'front'; rects: number[] }
+  /** Untruncated WebView2 host operation delivered via WasmRuntime handler */
+  | {
+      t: 'webview2-op';
+      id: number;
+      op: 'navigate' | 'nav-html' | 'exec' | 'add-script' | 'post';
+      seq: number;
+      data: string;
+    }
+  /** Snapshot of fe-interp fallback counters (null when build lacks export or engine exited) */
+  | { t: 'interp-stats'; stats: InterpStats | null }
+  /** External browser bridge: ShellExecuteW / ShellExecuteA / ShellExecuteExW asked to open a validated http(s):// URL */
+  | { t: 'open-url'; url: string }
   /** #1389: the engine's Copy (SetClipboardData, CF_UNICODETEXT): the text the page writes to the operating system's clipboard */
   | { t: 'clipboard-write'; text: string }
   /** #1389: the engine's Paste asks for the operating system's text (GetClipboardData); the page answers with {cmd: 'clipboard-text'} (the same id) */
@@ -229,6 +257,13 @@ export type FromWorker =
         idleTicks: number;
         /** times the Worker stopped asking for animation frames because the picture did not change (desk2) */ sleeps: number;
         displayFrames?: number | null;
+        drawMs?: number;
+        uploads?: number;
+        draws?: number;
+        texAllocs?: number;
+        uploadBytes?: number;
+        drawPixels?: number;
+        glCalls?: number;
       };
       at: number[];
       /** render-worker display timestamps (abs ms) */ displayAt?: number[];

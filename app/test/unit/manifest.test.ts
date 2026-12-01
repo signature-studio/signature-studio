@@ -13,9 +13,8 @@ const good = () => ({
     args: ['/data/FLEngine_x64.dll', '/data/a.dll:/data/b.dll'],
     env: { FLE_CALL_FRUITY: '1' },
     options: {
-      glue: asset('/assets/fl/engine-glue.abc.js'),
       root: '/data',
-      hostFilesAbi: 'emscripten-6.0.12',
+      hostFilesAbi: 'crucible-wasm-v1',
       hints: { firstPixelSeconds: 49, stopSeconds: 55, variant: 'Oz' },
       stopNotes: [{ contains: 'RaiseException', note: 'a still picture' }],
     },
@@ -266,27 +265,14 @@ describe('manifest schema 1: the options of the engine', () => {
     '/engine/options',
     'required',
   );
-  it('accepts a zero-Emscripten manifest without glue and with crucible-wasm-v1 hostFilesAbi', () => {
-    const m = good() as any;
-    delete m.engine.options.glue;
-    m.engine.options.hostFilesAbi = 'crucible-wasm-v1';
-    expect(validateManifest(m).ok).toBe(true);
+  it('rejects legacy Emscripten glue and legacy emscripten-* hostFilesAbi (L-103)', () => {
+    const withGlue = good() as any;
+    withGlue.engine.options.glue = asset('/assets/fl/engine-glue.abc.js');
+    expect(validateManifest(withGlue).ok).toBe(false);
+    const oldAbi = good() as any;
+    oldAbi.engine.options.hostFilesAbi = 'emscripten-6.0.12';
+    expect(validateManifest(oldAbi).ok).toBe(false);
   });
-  badOpt(
-    'a glue on another origin',
-    (m) => {
-      m.engine.options.glue.url = 'https://cdn.example.com/g.js';
-    },
-    '/engine/options/glue/url',
-    'this origin',
-  );
-  badOpt(
-    'a glue with a bad SHA-256',
-    (m) => {
-      m.engine.options.glue.sha256 = 'nope';
-    },
-    '/engine/options/glue/sha256',
-  );
   badOpt(
     'a file root that is not an absolute path',
     (m) => {

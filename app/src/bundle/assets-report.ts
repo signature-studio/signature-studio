@@ -50,9 +50,8 @@ const KIND_OF_LABEL: Record<string, AssetKind> = {
   'engine wasm': 'wasm',
   'DLL pack': 'dll',
   'seed pack': 'seed',
-  'engine glue': 'glue',
 };
-const ORDER: AssetKind[] = ['wasm', 'dll', 'seed', 'glue'];
+const ORDER: AssetKind[] = ['wasm', 'dll', 'seed'];
 const FAILS = new Set<string>(['unsupported', 'quota', 'security', 'locked', 'io', 'other', 'verify', 'busy']);
 const ms = (n: number): number => Math.max(0, Math.round(n));
 
@@ -93,13 +92,9 @@ export class AssetsRecorder {
   private storage: AssetsReport['storage'] = null;
   private clean: CleanResult | null = null;
   private readonly shaOf = new Map<string, string>();
-  private readonly refOf = new Map<string, { url: string; size: number }>();
-  /** true: the loader's original path ran (no stored copy, JS hash while the bytes arrive), which makes no trace; the report then lists the assets from the manifest and the browser's resource timing only */
-  private readonly legacy: boolean;
-  constructor(store: 'on' | 'off' | 'none', hash: HashMode, legacy = false) {
+  constructor(store: 'on' | 'off' | 'none', hash: HashMode) {
     this.store = store;
     this.hash = hash;
-    this.legacy = legacy;
   }
 
   /** the loader's onTrace; a second call for the same asset (the background write ended) replaces the first */
@@ -108,9 +103,8 @@ export class AssetsRecorder {
     for (const w of this.waiters.slice()) w();
   };
   /** the manifest's SHA-256 of an asset, for the 8-digit prefix */
-  expect(label: string, ref: { url: string; size: number; sha256: string }, base?: string): void {
+  expect(label: string, ref: { url: string; size: number; sha256: string }, _base?: string): void {
     this.shaOf.set(label, ref.sha256);
-    this.refOf.set(label, { url: base ? new URL(ref.url, base).href : ref.url, size: ref.size });
   }
   setStorage(s: StoreStats | null): void {
     this.storage = s;
@@ -151,28 +145,7 @@ export class AssetsRecorder {
 
   report(lookup: ResourceLookup): AssetsReport {
     const items: AssetItem[] = [];
-    const traces = [...this.traces.values()];
-    if (this.legacy)
-      for (const [label, r] of this.refOf)
-        if (!this.traces.has(label))
-          traces.push({
-            label,
-            url: r.url,
-            bytes: r.size,
-            origin: 'network',
-            hash: 'js-stream',
-            store: 'off',
-            fail: null,
-            headersMs: 0,
-            readMs: 0,
-            hashMs: 0,
-            copyMs: 0,
-            storeMs: 0,
-            totalMs: 0,
-            compileMs: null,
-            parseMs: 0,
-          });
-    for (const t of traces) {
+    for (const t of this.traces.values()) {
       const kind = KIND_OF_LABEL[t.label];
       if (!kind) continue;
       const net =

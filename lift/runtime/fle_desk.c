@@ -18,6 +18,7 @@
 #include "fle_class.h"
 #include "fle_desk.h"
 #include "fle_env.h"
+#include "fle_imagelist.h"
 #include "fle_input.h"
 #include "fle_layered.h"
 #include "fle_monitor.h"
@@ -29,6 +30,8 @@
 int fle_win_frame_margins(uint64_t hwnd, int32_t m[4]) __attribute__((weak));
 int fle_win_window_region_box(uint64_t hwnd, int32_t *l, int32_t *t, int32_t *r, int32_t *b) __attribute__((weak));
 int fle_win_has_unc_paint(void) __attribute__((weak));
+int fle_win_paint_active(void) __attribute__((weak));
+int fle_il_drag_overlay(int32_t *x, int32_t *y, uint32_t *alpha, const fle_rsurf **surf) __attribute__((weak));
 
 /* the size of the virtual screen as fle_desk_scene took it (fle_screen.h, decision 0212: a value of the run, and it can change while the engine runs); the origin of the screen is (FLE_MONITOR_LEFT, FLE_MONITOR_TOP).
  * The picture (fle_desk_compose) has the size it was allocated with, PW_ x PH_: the scene may take a new size before a compose follows (Issue #1541), and the picture must not be written with the scene's size. */
@@ -488,6 +491,31 @@ static void gather(void)
         if (ncur == FLE_DESK_MAX_WINDOWS) fle_stop("fle_desk_gather", "more than 64 windows are drawn (FLE_DESK_MAX_WINDOWS): the compositor and the scene hold 64 (decision 0392)");
         cur[ncur++] = nw;
     }
+    if (fle_il_drag_overlay) {
+        int32_t ox = 0, oy = 0;
+        uint32_t oa = 255u;
+        const fle_rsurf *os = NULL;
+
+        if (fle_il_drag_overlay(&ox, &oy, &oa, &os) && os && os->bits && os->bpp == 32 && os->width > 0 && os->height > 0 && ncur < FLE_DESK_MAX_WINDOWS) {
+            dwin *dw = &cur[ncur++];
+
+            memset(dw, 0, sizeof *dw);
+            dw->lid = FLE_DESK_DRAG_LID;
+            dw->x = ox;
+            dw->y = oy;
+            dw->w = os->width;
+            dw->h = os->height;
+            dw->layered = 1u;
+            dw->lflags = LF_ALPHA | LF_PREMUL;
+            dw->alpha = oa & 0xFFu;
+            dw->cl = 0;
+            dw->ct = 0;
+            dw->cr = (int32_t)os->width;
+            dw->cb = (int32_t)os->height;
+            dw->surf = os;
+            dw->hwnd = 0;
+        }
+    }
 }
 
 static void diff_damage(void)
@@ -522,16 +550,26 @@ static void build_desc(void)
     for (i = 0; i < ncur; i++) {
         char gl[40] = "", rg[56] = "", cn[48], tt[80];
 
+        if (cur[i].hwnd == 0) continue;
         names_of(cur[i].hwnd, cn, sizeof cn, tt, sizeof tt);
 
         /* decision 0244: the words of the extended frame (the inner rectangle the frame does not reach) and of the window region, with the other layer words: the line still ends with the class and the title */
         if (cur[i].lflags & LF_GLASS) snprintf(gl, sizeof gl, " glass(%d,%d,%d,%d)", cur[i].gx0, cur[i].gy0, cur[i].gx1, cur[i].gy1);
         if (cur[i].cl != 0 || cur[i].ct != 0 || cur[i].cr != (int32_t)cur[i].w || cur[i].cb != (int32_t)cur[i].h) snprintf(rg, sizeof rg, " region(%d,%d,%d,%d)", cur[i].cl, cur[i].ct, cur[i].cr, cur[i].cb);
-        d += snprintf(d, sizeof desc - (size_t)(d - desc), "lid %u at (%d, %d) %ux%u style 0x%08x%s%s%s%s%s%s alpha %u key %06x class \"%s\" title \"%s\"\n", cur[i].lid, cur[i].x, cur[i].y, cur[i].w, cur[i].h, cur[i].style, cur[i].layered ? " layered" : "", (cur[i].lflags & LF_PREMUL) ? " premultiplied" : "",
-                      (cur[i].lflags & LF_ALPHA) ? " alpha" : "", (cur[i].lflags & LF_KEY) ? " key" : "", gl, rg, cur[i].alpha, cur[i].key, cn, tt);
+        {
+            size_t rem = sizeof desc - (size_t)(d - desc);
+            int n = snprintf(d, rem, "lid %u at (%d, %d) %ux%u style 0x%08x%s%s%s%s%s%s alpha %u key %06x class \"%s\" title \"%s\"\n", cur[i].lid, cur[i].x, cur[i].y, cur[i].w, cur[i].h, cur[i].style, cur[i].layered ? " layered" : "", (cur[i].lflags & LF_PREMUL) ? " premultiplied" : "",
+                             (cur[i].lflags & LF_ALPHA) ? " alpha" : "", (cur[i].lflags & LF_KEY) ? " key" : "", gl, rg, cur[i].alpha, cur[i].key, cn, tt);
+
+            if (n < 0 || (size_t)n >= rem) {
+                d = desc + sizeof desc - 1u;
+                break;
+            }
+            d += (size_t)n;
+        }
         if ((size_t)(d - desc) >= sizeof desc - 300u) break;
     }
-    if (fle_win_child_lines) fle_win_child_lines(d, sizeof desc - (size_t)(d - desc));
+    if (fle_win_child_lines && (size_t)(d - desc) < sizeof desc) fle_win_child_lines(d, sizeof desc - (size_t)(d - desc));
 }
 
 EMSCRIPTEN_KEEPALIVE const fle_desk_state *fle_desk_compose(void)
@@ -599,6 +637,7 @@ typedef struct {
 static su_entry su_list[FLE_SCENE_MAX_WINDOWS];
 static unsigned n_su;
 static int scene_whole = 1;
+static int scene_layout_dirty = 1;
 /* What the browser holds of each window's surface, byte for byte (B, G, R, X as the surface has them): a written rectangle whose pixels are the ones the browser already has is not reported (the idle redraw of the main form writes
  * the same pixels again once per frame; the CPU compositor drops those the same way, by comparing with its picture). One copy per window of the scene, made when the window is new or has another size. */
 static uint32_t sh_lid[FLE_SCENE_MAX_WINDOWS];
@@ -785,10 +824,15 @@ EMSCRIPTEN_KEEPALIVE void fle_desk_scene_mode(int on)
 
 int fle_desk_is_scene_mode(void) { return scene_on; }
 
+void fle_desk_mark_dirty(void)
+{
+    scene_layout_dirty = 1;
+}
+
 EMSCRIPTEN_KEEPALIVE int fle_desk_scene_dirty(void)
 {
-    if (!(n_su != 0 || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
-    if (fle_win_has_unc_paint && fle_win_has_unc_paint()) return 2;
+    if (!(n_su != 0 || scene_layout_dirty || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
+    if ((fle_win_paint_active && fle_win_paint_active()) || (fle_win_has_unc_paint && fle_win_has_unc_paint())) return 2;
     return 1;
 }
 
@@ -796,6 +840,8 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
 {
     unsigned i, j, nu = 0;
     int changed = 0, whole = 0;
+
+    scene_layout_dirty = 0;
 
     if (W_ != fle_screen_w() || H_ != fle_screen_h()) {
         W_ = fle_screen_w();
@@ -850,8 +896,16 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
         o->y = (uint32_t)(int32_t)(c->y - FLE_MONITOR_TOP);
         o->w = c->w;
         o->h = c->h;
-        o->bits = (uint32_t)(uintptr_t)c->surf->bits;
-        o->stride = (uint32_t)c->surf->stride;
+        /* Publish the frozen per-window shadow snapshot `sh` (updated only inside fle_desk_scene under !gate.busy)
+         * rather than the live mutable surface c->surf->bits so render-worker's gl.texSubImage2D never tears
+         * against concurrent guest painting in SharedArrayBuffer (0 extra allocs, 0 extra copies). */
+        if (sh != NULL) {
+            o->bits = (uint32_t)(uintptr_t)sh;
+            o->stride = c->w * 4u;
+        } else {
+            o->bits = (uint32_t)(uintptr_t)c->surf->bits;
+            o->stride = (uint32_t)c->surf->stride;
+        }
         o->layer = (c->layered ? FLE_SCENE_LAYERED : 0u) | (c->lflags & (LF_ALPHA | LF_KEY | LF_PREMUL));
         o->alpha = c->alpha;
         o->key = c->key;

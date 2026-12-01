@@ -312,3 +312,91 @@ test('doc-lint: validates .textlintrc.json, textlint-crucible-dict.json, and Mar
   ]);
   assert.deepEqual(filtered, ['docs/HARNESS_V2.md', 'README.md']);
 });
+
+test('diff-review: blocks retired Emscripten/ramfs compat and warns on pointless backwards-compat shims (L-103)', () => {
+  const blocked = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/engine/hostfiles.ts'),
+    patchText: '+++ b/app/src/engine/hostfiles.ts\n+export const SUPPORTED_EMSCRIPTEN = ["6.0.12"];\n',
+  });
+  assert.equal(blocked.pass, false);
+  assert.ok(blocked.violations.some((v) => v.rule === 'no-pointless-compat-shim'));
+
+  const ramfsBlocked = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/files/opfs.ts'),
+    patchText: '+++ b/app/src/files/opfs.ts\n+return new MemoryDirectoryHandle();\n',
+  });
+  assert.equal(ramfsBlocked.pass, false);
+  assert.ok(ramfsBlocked.violations.some((v) => v.rule === 'no-pointless-compat-shim'));
+
+  const warned = reviewDiff({
+    entries: parseStatusLines('M\tlift/runtime/fle_webview2.c'),
+    patchText: '+++ b/lift/runtime/fle_webview2.c\n+/* kept for backwards compatibility with older builds */\n',
+  });
+  assert.equal(warned.pass, true);
+  assert.ok(warned.warnings.some((w) => w.rule === 'no-pointless-compat-shim'));
+});
+
+test('diff-review: enforces L-105 perf-gate protection, L-106 zero custom UI/offline mode, and L-107 zero-copy rendering', () => {
+  // L-105: product PR cannot edit or delete tools/perf-gate/* without allow-gate-edit
+  const perfTamper = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/main.ts\nM\ttools/perf-gate/baseline.json'),
+    patchText: '',
+    specText: 'Tune drag handler',
+  });
+  assert.equal(perfTamper.pass, false);
+  assert.ok(perfTamper.violations.some((v) => v.rule === 'no-self-grading-guard-edit'));
+  const perfDel = reviewDiff({
+    entries: parseStatusLines('D\ttools/perf-gate/baseline.json'),
+    patchText: '',
+    specText: 'Cleanup',
+  });
+  assert.equal(perfDel.pass, false);
+  assert.ok(perfDel.violations.some((v) => v.rule === 'no-protected-deletion'));
+
+  // L-106: offline-mode cards & unauthorized custom UI blocked; OPFS dialog files allowed
+  const offlineBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/ui/webview2-surface.ts'),
+    patchText: '+++ b/app/src/ui/webview2-surface.ts\n+function buildOfflineCard() { return "オフラインモード"; }\n',
+    specText: 'Update webview2',
+  });
+  assert.equal(offlineBad.pass, false);
+  assert.ok(offlineBad.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
+
+  const bannerBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/index.html'),
+    patchText: '+++ b/app/index.html\n+<div id="open-url-banner" role="banner">blocked</div>\n',
+    specText: 'Add fallback',
+  });
+  assert.equal(bannerBad.pass, false);
+  assert.ok(bannerBad.violations.some((v) => v.rule === 'no-unauthorized-custom-ui-or-offline-mode'));
+
+  const approvedModalOk = reviewDiff({
+    entries: parseStatusLines('M\tapp/index.html'),
+    patchText: '+++ b/app/index.html\n+    <div id="loading-modal" role="dialog" aria-modal="true">\n+    <div id="filedlg" role="dialog" aria-modal="true" hidden>\n',
+    specText: 'Format app/index.html',
+  });
+  assert.equal(approvedModalOk.pass, true);
+
+  const opfsDialogOk = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/files/explorer.ts'),
+    patchText: '+++ b/app/src/files/explorer.ts\n+const row = document.createElement("div");\n',
+    specText: 'Refine OPFS file explorer',
+  });
+  assert.equal(opfsDialogOk.pass, true);
+
+  // L-107: pixel-copy APIs blocked in app/src/, zero-copy WebGL2 texSubImage2D passes
+  const copyBad = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/engine/wasm-runtime.ts'),
+    patchText: '+++ b/app/src/engine/wasm-runtime.ts\n+const d = ctx.getImageData(0, 0, w, h);\n',
+    specText: 'Update rasterizer',
+  });
+  assert.equal(copyBad.pass, false);
+  assert.ok(copyBad.violations.some((v) => v.rule === 'no-pixel-copy-boundary'));
+
+  const glZeroCopyOk = reviewDiff({
+    entries: parseStatusLines('M\tapp/src/engine/desk-gl.ts'),
+    patchText: '+++ b/app/src/engine/desk-gl.ts\n+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cw, ch, gl.RGBA, gl.UNSIGNED_BYTE, heap, off);\n',
+    specText: 'Optimize WebGL upload',
+  });
+  assert.equal(glZeroCopyOk.pass, true);
+});

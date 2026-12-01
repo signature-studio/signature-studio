@@ -10,15 +10,19 @@ inputs:
     required: false
     default: ""
   app-dist-artifact:
-    description: Artifact name containing app/dist (used when sync-r2 is false or for app-ci preview)
+    description: Artifact name containing app/dist
+    required: false
+    default: ""
+  bundle-key:
+    description: Content-addressed R2 cache key for lift/out-app/bundle (required when sync-r2 is true)
     required: false
     default: ""
   r2-key-id:
-    description: R2 cache/assets access key ID (required when sync-r2 is true or restoring bundle app/dist)
+    description: R2 cache/assets access key ID (required when sync-r2 is true)
     required: false
     default: ""
   r2-secret-key:
-    description: R2 cache/assets secret access key (required when sync-r2 is true or restoring bundle app/dist)
+    description: R2 cache/assets secret access key (required when sync-r2 is true)
     required: false
     default: ""
   cloudflare-api-token:
@@ -28,32 +32,20 @@ runs:
   using: composite
   steps:
     - name: Download freshly built app/dist artifact
-      if: (inputs.sync-r2 != 'true' || inputs.preview-name != '') && inputs.app-dist-artifact != ''
+      if: inputs.app-dist-artifact != ''
       uses: actions/download-artifact@v7.0.0
       with:
         name: ${{ inputs.app-dist-artifact }}
         path: app/dist
-    - name: Restore SHA app/dist from R2 bundle cache (engine-build preview path)
-      if: inputs.preview-name != '' && inputs.app-dist-artifact == ''
-      uses: runs-on/cache/restore@v5.0.7
-      env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
-      with:
-        path: app/dist
-        key: bundle-${{ github.sha }}
-        fail-on-cache-miss: true
-    - name: Restore SHA engine bundle from R2 cache (production engine deploy path)
+    - name: Restore engine bundle from R2 cache (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''
       uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
-        path: |
-          app/dist
-          lift/out-app/bundle
-        key: bundle-${{ github.sha }}
+        path: lift/out-app/bundle
+        key: ${{ inputs.bundle-key }}
         fail-on-cache-miss: true
     - name: Restore cached fe-build binary (production engine deploy path)
       if: inputs.sync-r2 == 'true' && inputs.preview-name == ''

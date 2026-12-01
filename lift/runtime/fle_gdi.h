@@ -389,6 +389,8 @@ int fle_gdi_region_pieces(uint64_t h, int32_t (*out)[4], uint32_t max, uint32_t 
 int fle_gdi_region_set_pieces(uint64_t h, const int32_t (*p)[4], uint32_t n);
 /* Decision 0126 (wall 96): 1 when the rectangle lies entirely inside the region, 0 when it does not, -1 when the handle is not a live region of this file. */
 int fle_gdi_region_covers(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b);
+/* Exact point-in-region test over the Y-X band rectangles (PtInRegion): 1 inside, 0 outside, -1 if handle is not a live region. */
+int fle_gdi_region_contains(uint64_t h, int32_t x, int32_t y);
 /* Decision 0123 (wall 49): PtInRegion, a new answer (the region table of fle_gdi.c: regions are sets of rectangles in Y-X bands; the clip regions of a DC stay named stops). */
 void fle_imp_PtInRegion(void);
 void fle_imp_OffsetRgn(void);

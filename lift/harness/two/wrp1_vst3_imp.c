@@ -297,13 +297,22 @@ int wrp1_vst3_createfile(void)
 const char *fle_special_folder_extra(uint32_t csidl)
 {
     switch (csidl) {
-    case 0x05u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Documents";             /* CSIDL_PERSONAL */
+    case 0x00u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOP */
+    case 0x02u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"; /* CSIDL_PROGRAMS */
+    case 0x05u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Documents";            /* CSIDL_PERSONAL */
+    case 0x06u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Favorites";            /* CSIDL_FAVORITES */
+    case 0x0bu: return FLE_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"; /* CSIDL_STARTMENU */
+    case 0x10u: return FLE_VIRTUAL_USER_PROFILE_DIR "\\Desktop";              /* CSIDL_DESKTOPDIRECTORY */
+    case 0x16u: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu";     /* CSIDL_COMMON_STARTMENU */
+    case 0x17u: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"; /* CSIDL_COMMON_PROGRAMS */
+    case 0x19u: return "C:\\Users\\Public\\Desktop";                          /* CSIDL_COMMON_DESKTOPDIRECTORY */
     case 0x1cu: return FLE_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Local";       /* CSIDL_LOCAL_APPDATA */
     case 0x23u: return "C:\\ProgramData";                                    /* CSIDL_COMMON_APPDATA (r14: asked for after PERSONAL) */
     case 0x24u: return FLE_VIRTUAL_WINDOWS_DIR;                              /* CSIDL_WINDOWS */
     case 0x26u: case 0x2au: return "C:\\Program Files";                       /* CSIDL_PROGRAM_FILES, _FILESX86 (the choice of fle_env.c, S-programfiles) */
     case 0x28u: return FLE_VIRTUAL_USER_PROFILE_DIR;                         /* CSIDL_PROFILE */
     case 0x2bu: case 0x2cu: return "C:\\Program Files\\Common Files";        /* CSIDL_PROGRAM_FILES_COMMON, _COMMONX86 */
+    case 0x2eu: return "C:\\Users\\Public\\Documents";                        /* CSIDL_COMMON_DOCUMENTS */
     default: return NULL;
     }
 }

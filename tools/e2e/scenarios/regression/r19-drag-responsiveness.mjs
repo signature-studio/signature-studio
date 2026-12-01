@@ -11,12 +11,12 @@ import { blankShare, changedIn, kOf, picture, PIANO_ROLL, result, sleep, startDe
 const SCENARIO = {
   name: 'drag-responsiveness',
   report: 'R19',
-  expect: 'Playlist & Piano Roll bottom-right drags: active present FPS >= 12 (GPU) / >= 2 (software 2D CI), post-drop tail motion <= 150ms (no inertia backlog), top/left edge diff <= 4%, exposed blank < 5%',
+  expect: 'Playlist & Piano Roll bottom-right drags: active present FPS >= 16 (GPU) / >= 2.5 (software 2D CI), post-drop tail motion <= 150ms (no inertia backlog), top/left edge diff <= 4%, exposed blank < 5%',
   expectFail: null,
 };
 
-const MIN_ACTIVE_PRESENT_FPS_GPU = 12;
-const MIN_ACTIVE_PRESENT_FPS_SW = 2;
+const MIN_ACTIVE_PRESENT_FPS_GPU = 16;
+const MIN_ACTIVE_PRESENT_FPS_SW = 2.5;
 const MAX_TAIL_MOTION_MS = 150;
 const EDGE_STRIP_PX = 16;
 const MAX_EDGE_DIFF_SHARE = 0.04;
@@ -43,6 +43,12 @@ async function dragWindowBottomRight(guest, win, dx, dy, minActivePresentFps, st
   const a = await guest.pointAt(from.x, from.y);
   const b = await guest.pointAt(to.x, to.y);
 
+  // Bring window to front Z-order and focus its caption before capturing picBefore so uncovering an occluded
+  // top/left edge or changing unfocused->focused titlebar tint does not false-positive topEdge/leftEdge.
+  // Sleep >=550ms to both let 4K software-2d finish painting (~280ms/frame) and clear Win32's 500ms double-click window.
+  await guest.move(a);
+  await guest.press(a, 'left', 1);
+  await sleep(550);
   const picBefore = await picture(guest);
   await guest.move(a);
   const p0 = await guest.ev(READ_PRESENTS);
@@ -84,7 +90,9 @@ async function dragWindowBottomRight(guest, win, dx, dy, minActivePresentFps, st
     prevPic = curPic;
   }
 
-  const picAfter = prevPic;
+  // If initial 33MB 4K dump exceeded the 480ms post-drop window (0 samples), take one fresh settled frame
+  // so picAfter always matches the final dropped window coordinates in rowsAfter (never stale tDrop+0ms!).
+  const picAfter = postDropSamples.length > 0 ? prevPic : (await sleep(250), await picture(guest));
   const rowsAfter = await table(guest);
   const moved = rowsAfter.find((w) => w.lid === win.lid) ?? win;
   const actualDx = moved.ax - win.ax;

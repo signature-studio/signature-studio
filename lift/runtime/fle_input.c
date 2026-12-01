@@ -389,6 +389,12 @@ static void out_push(unsigned thread, uint64_t hwnd, uint32_t msg, uint64_t wp, 
 {
     fle_tmsg *m;
 
+    /* Never mix messages for two different owner threads inside the single-thread outq (e.g. WM_MOUSELEAVE
+     * for thread 0 when moving into PluginManager on thread N): route the mismatched thread directly via post. */
+    if (outq.n > 0 && outq.thread != thread) {
+        if (fle_thread_post) (void)fle_thread_post(thread, hwnd, msg, wp, lp);
+        return;
+    }
     if (outq.n >= OUT_MAX) return;
     outq.thread = thread;
     m = &outq.m[(outq.head + outq.n) % OUT_MAX];
@@ -659,7 +665,9 @@ static void translate_mouse(const hwev *e)
             fle_win_iview ov;
 
             if (old && (old->flags & FLE_TME_LEAVE) && fle_win_input_view(cursor_win, &ov)) {
-                out_push(ov.owner, cursor_win, (old->flags & FLE_TME_NONCLIENT) ? FLE_WM_NCMOUSELEAVE : FLE_WM_MOUSELEAVE, 0, 0, e->ticks, e->x, e->y);
+                uint32_t lmsg = (old->flags & FLE_TME_NONCLIENT) ? FLE_WM_NCMOUSELEAVE : FLE_WM_MOUSELEAVE;
+                if (ov.owner != v.owner && fle_thread_post) (void)fle_thread_post(ov.owner, cursor_win, lmsg, 0, 0);
+                else out_push(ov.owner, cursor_win, lmsg, 0, 0, e->ticks, e->x, e->y);
                 trk_drop(old);
             } else if (old) {
                 old->hover_due = 0;

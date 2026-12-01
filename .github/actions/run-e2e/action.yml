@@ -14,9 +14,7 @@ inputs:
   bundle-paths:
     description: Paths restored from the bundle cache
     required: false
-    default: |
-      app/dist
-      lift/out-app/bundle
+    default: lift/out-app/bundle
   app-dist-artifact:
     description: Optional workflow artifact name to overlay freshly built app/dist
     required: false
@@ -85,6 +83,9 @@ runs:
       shell: bash
       run: |
         npm ci --prefix app
+        if [ -z "${{ inputs.app-dist-artifact }}" ]; then
+          npm run build --prefix app
+        fi
         npm ci --prefix tools/e2e
         if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
           npx --prefix tools/e2e playwright install chromium

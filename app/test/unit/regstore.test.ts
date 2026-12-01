@@ -93,17 +93,31 @@ describe('regstore: the saved registry when the file cannot be read', () => {
     expect(file.data).toEqual(saved);
   });
 
-  it('gives no saved registry (warned, not thrown) when no access can be read: the start goes on as with no file storage', async () => {
+  it('throws (and never falls back to volatile state) when no access handle can be read', async () => {
     vi.useFakeTimers();
     const { handles, root } = fakeFile(['broken'], value('Theme', 'Ash'));
     vi.stubGlobal('navigator', { storage: root });
     const logs: [string, string][] = [];
     const opened = openRegState((level, text) => logs.push([level, text]));
+    const caught = opened.then(
+      () => null,
+      (err: unknown) => err,
+    );
     await vi.runAllTimersAsync();
-    const state = await opened;
-    expect(state).toBeNull();
+    const err = await caught;
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('getSize failed');
     expect(handles.length).toBeGreaterThan(1);
     expect(handles.every((h) => h.closed)).toBe(true);
-    expect(logs).toContainEqual(['warn', expect.stringContaining('the registry is not kept: getSize failed')]);
+    expect(logs).toContainEqual(['warn', expect.stringContaining('OPFS persistent registry store failed')]);
+  });
+
+  it('throws when OPFS is absent (no volatile fallback)', async () => {
+    vi.stubGlobal('navigator', {});
+    const logs: [string, string][] = [];
+    await expect(openRegState((level, text) => logs.push([level, text]))).rejects.toThrow(
+      'OPFS persistent storage is required',
+    );
+    expect(logs).toContainEqual(['warn', expect.stringContaining('OPFS persistent storage is required')]);
   });
 });

@@ -9,6 +9,7 @@ import type {
   FromWorker,
   GuestTextBest,
   GuestTextNear,
+  InterpStats,
   RenderHandover,
   ToRender,
   ToWorker,
@@ -54,8 +55,12 @@ export interface ClientEvents {
   desk?(m: Extract<FromWorker, { t: 'desk' }>): void;
   /** decision 0272: the engine's first minimized window with a taskbar button changed (0: none) */
   taskbar?(m: Extract<FromWorker, { t: 'taskbar' }>): void;
-  /** Issue #1362: what the engine's WebView2 model was asked (the Browser panel's face shows it) */
+  /** Issue #1362 / Multi-WebView2 isolation: what the engine's WebView2 model was asked */
   webview2?(m: Extract<FromWorker, { t: 'webview2' }>): void;
+  /** Untruncated WebView2 host operation delivered via WasmRuntime handler */
+  webview2Op?(m: Extract<FromWorker, { t: 'webview2-op' }>): void;
+  /** External browser bridge: ShellExecuteW/A/ExW requested opening a validated http(s):// URL */
+  openUrl?(url: string): void;
   /** #1389: the engine's Copy: the text to write to the operating system's clipboard */
   clipboardWrite?(text: string): void;
   /** #1389: the engine's Paste asks for the operating system's clipboard text; answer with EngineClient.clipboardAnswer(id, text | null) */
@@ -78,6 +83,15 @@ export class EngineClient {
   private isIdle = false;
   private readonly events: ClientEvents;
   private dumpWaiter: ((m: FromWorker) => void) | null = null;
+  private interpWaiters: ((stats: InterpStats | null) => void)[] = [];
+  /** Snapshot fe-interp fallback counters (calls, insns, top-16 hot VAs) */
+  interpStats(): Promise<InterpStats | null> {
+    if (!this.worker || this.exitInfo) return Promise.resolve(null);
+    return new Promise((res) => {
+      this.interpWaiters.push(res);
+      this.send({ cmd: 'interp-stats' });
+    });
+  }
   /** decision 0223 (a test aid): the compositor's whole picture as the window table is now */
   deskDump(peek = false): Promise<{ width: number; height: number; data: ArrayBuffer; windows: string }> {
     return new Promise((res, rej) => {
@@ -168,7 +182,7 @@ export class EngineClient {
     const ready = new Promise<void>((res) => {
       this.readyResolve = res;
     });
-    const transfer: Transferable[] = [assets.seed, assets.glue, assets.dll]
+    const transfer: Transferable[] = [assets.seed, assets.dll]
       .filter((b): b is Uint8Array => b != null)
       .map((b) => b.buffer as ArrayBuffer);
     const off = this.events.deskCanvas().transferControlToOffscreen();
@@ -208,13 +222,17 @@ export class EngineClient {
     }, EXIT_FRAME_MS);
   }
   /** decision 0193: the person's answer to the engine's file dialog `id` (the File objects go to the Worker, which reads them into the engine's memory) */
-  /** Issue #1362: the page's face of the Browser panel has loaded the document of the navigation (the engine fires its events at its next idle) */
-  webview2Loaded(): void {
-    this.worker?.postMessage({ cmd: 'webview2-loaded' } satisfies ToWorker);
+  /** Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` has loaded the document of the navigation */
+  webview2Loaded(id: number): void {
+    this.worker?.postMessage({ cmd: 'webview2-loaded', id } satisfies ToWorker);
   }
   /** Issue #1362: a message the face's document posted (window.chrome.webview.postMessage) */
   webview2Message(json: string): void {
     this.worker?.postMessage({ cmd: 'webview2-message', json } satisfies ToWorker);
+  }
+  /** Untruncated bidirectional WebView2 reply from page to guest runtime */
+  webview2Reply(id: number, kind: 'message' | 'exec-result' | 'new-window', seq: number, payload: string): void {
+    this.worker?.postMessage({ cmd: 'webview2-reply', id, kind, seq, payload } satisfies ToWorker);
   }
   /** #1389: the operating system's clipboard text the page read for the engine's Paste (null: none, or the page could not read it) */
   clipboardAnswer(id: number, text: string | null): void {
@@ -274,6 +292,7 @@ export class EngineClient {
     this.worker = null;
     this.render?.terminate();
     this.render = null;
+    for (const w of this.interpWaiters.splice(0)) w(null);
   }
 
   whenExited(): Promise<ExitInfo> {
@@ -297,6 +316,7 @@ export class EngineClient {
     this.exitInfo = info;
     this.events.exit(info);
     for (const w of this.exitWaiters.splice(0)) w(info);
+    for (const w of this.interpWaiters.splice(0)) w(null);
   }
 
   private onMessage(m: FromWorker): void {
@@ -385,6 +405,17 @@ export class EngineClient {
         break;
       case 'webview2':
         this.events.webview2?.(m);
+        break;
+      case 'webview2-op':
+        this.events.webview2Op?.(m);
+        break;
+      case 'interp-stats': {
+        const w = this.interpWaiters.shift();
+        w?.(m.stats);
+        break;
+      }
+      case 'open-url':
+        this.events.openUrl?.(m.url);
         break;
       case 'clipboard-write':
         this.events.clipboardWrite?.(m.text);

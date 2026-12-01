@@ -349,3 +349,29 @@ opengl32.dll glClear fle_imp_glClear
 opengl32.dll glClearColor fle_imp_glClearColor
 # Virtual ASIO (runtime/fle_asio.c + fle_event.c): FL Studio's bufferSwitchTimeInfo wakes its mixer thread and waits on completion atomically via SignalObjectAndWait
 kernel32.dll SignalObjectAndWait fle_imp_SignalObjectAndWait
+# Plugin Manager + WIC thumbnails (runtime/fle_wic.c, fe-rt-rust/src/reg.rs, fle_sys.c, fle_proc.c, fle_wall_wrp1.c, fle_glob.c, fle_thread.c, fle_vfs.c)
+advapi32.dll RegDeleteKeyExW fle_imp_RegDeleteKeyExW
+kernel32.dll HeapDestroy fle_imp_HeapDestroy
+kernel32.dll IsBadWritePtr fle_imp_IsBadWritePtr
+kernel32.dll CreateProcessW fle_imp_CreateProcessW
+kernel32.dll GetExitCodeProcess fle_imp_GetExitCodeProcess
+kernel32.dll AssignProcessToJobObject fle_imp_AssignProcessToJobObject
+kernel32.dll GlobalDeleteAtom fle_imp_GlobalDeleteAtom
+kernel32.dll GlobalSize fle_imp_GlobalSize
+user32.dll MsgWaitForMultipleObjectsEx fle_imp_MsgWaitForMultipleObjectsEx
+shlwapi.dll PathRelativePathToW fle_imp_PathRelativePathToW
+shell32.dll SHGetFileInfoW fle_imp_SHGetFileInfoW
+windowscodecs.dll WICConvertBitmapSource fle_imp_WICConvertBitmapSource
+kernel32.dll CreateSemaphoreW fle_imp_CreateSemaphoreW
+kernel32.dll ReleaseSemaphore fle_imp_ReleaseSemaphore
+# OLE drag-and-drop (runtime/fle_ole.c): IDropTarget::DragEnter/Drop, PIDL shell folder, clipboard & marshaling helpers
+ole32.dll ReleaseStgMedium fle_imp_ReleaseStgMedium
+ole32.dll CreateStreamOnHGlobal fle_imp_CreateStreamOnHGlobal
+shell32.dll SHGetDesktopFolder fle_imp_SHGetDesktopFolder
+user32.dll AttachThreadInput fle_imp_AttachThreadInput
+user32.dll CharToOemBuffW fle_imp_CharToOemBuffW
+ole32.dll OleGetClipboard fle_imp_OleGetClipboard
+ole32.dll CoMarshalInterThreadInterfaceInStream fle_imp_CoMarshalInterThreadInterfaceInStream
+ole32.dll CoGetInterfaceAndReleaseStream fle_imp_CoGetInterfaceAndReleaseStream
+ole32.dll CreateILockBytesOnHGlobal fle_imp_CreateILockBytesOnHGlobal
+ole32.dll StgCreateDocfileOnILockBytes fle_imp_StgCreateDocfileOnILockBytes

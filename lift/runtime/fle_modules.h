@@ -84,15 +84,16 @@ void fle_imp_GetProcAddress(void);
  * _beginthreadex and gave the CreateThread that followed a wrong dwCreationFlags (wall W12 of decision 0183; decision 0190). */
 void fle_imp_GetModuleHandleExW(void);
 
-/* shell32 PIDL functions that the guest fetches by ordinal (decision 0099): rows of the response table, and each stops by name when called. */
-void fle_imp_ILFindLastID(void) __attribute__((noreturn));
-void fle_imp_ILRemoveLastID(void) __attribute__((noreturn));
-void fle_imp_ILClone(void) __attribute__((noreturn));
-void fle_imp_ILCloneFirst(void) __attribute__((noreturn));
-void fle_imp_ILIsEqual(void) __attribute__((noreturn));
-void fle_imp_ILCombine(void) __attribute__((noreturn));
-void fle_imp_ILGetSize(void) __attribute__((noreturn));
-void fle_imp_ILGetNext(void) __attribute__((noreturn));
-void fle_imp_ILFree(void); /* decision 0126 wall 87: frees an ITEMIDLIST of fle_ole.c; stops by name only without fle_ole.c */
+/* shell32 PIDL functions fetched by ordinal (decision 0099 / OLE drag-drop PIDL clipboard format):
+ * dispatched to fle_ole.c's ITEMIDLIST helpers through weak hooks; stop by name only when fle_ole.c is not linked. */
+void fle_imp_ILFindLastID(void);
+void fle_imp_ILRemoveLastID(void);
+void fle_imp_ILClone(void);
+void fle_imp_ILCloneFirst(void);
+void fle_imp_ILIsEqual(void);
+void fle_imp_ILCombine(void);
+void fle_imp_ILGetSize(void);
+void fle_imp_ILGetNext(void);
+void fle_imp_ILFree(void);
 
 #endif

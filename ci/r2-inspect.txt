@@ -1,3 +1,0 @@
-# 入力の調査（.github/workflows/agent.yml の extract ステップ）。ci/artifacts.lock に無い installers/ 配下のオブジェクトを、R2 の一覧から次の 1 行の拡張正規表現で選び、取得・照合する。
-# 行の書式: include: <拡張正規表現>（1 行だけ。# で始まる行はコメント）。
-include: Fresh Air|GClip|Kilohearts

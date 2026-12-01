@@ -10,6 +10,7 @@
 #include "fle_env.h"
 #include "fle_api2.h"
 #include "fle_realmod.h"
+#include "fle_open_url.h"
 
 #define ERR_NO_ASSOCIATION 1155u
 #define SE_ERR_NOASSOC 31u
@@ -52,6 +53,10 @@ void fle_imp_ShellExecuteA(void)
     char op[40], file[300], par[200];
 
     if (R[8] == 0) fle_stop("ShellExecuteA", "lpFile is NULL: the page gives no behaviour");
+    if (fle_shell_try_open_url_a("ShellExecuteA", R[2], R[8])) {
+        R[0] = FLE_OPEN_URL_HINST;
+        return;
+    }
     ascii_of(op, sizeof op, R[2]);
     ascii_of(file, sizeof file, R[8]);
     ascii_of(par, sizeof par, R[9]);
@@ -74,6 +79,12 @@ void fle_imp_ShellExecuteExW(void)
     if (FLE_REALMOD_PRESENT() && fle_realmod_shell_program(api, fle_ld(p + 16, 8), fle_ld(p + 24, 8), fle_ld(p + 32, 8), &started)) {
         fle_st(p + 56, 8, 33);
         fle_st(p + 104, 8, (fle_ld(p + 4, 4) & SEE_MASK_NOCLOSEPROCESS) ? started : 0);
+        R[0] = 1;
+        return;
+    }
+    if (fle_shell_try_open_url_w(api, fle_ld(p + 16, 8), fle_ld(p + 24, 8))) {
+        fle_st(p + 56, 8, FLE_OPEN_URL_HINST);
+        fle_st(p + 104, 8, 0);
         R[0] = 1;
         return;
     }

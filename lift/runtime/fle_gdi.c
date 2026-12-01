@@ -721,7 +721,7 @@ static void get_bitmap(const char *api, const gdi_obj *o, uint32_t c, uint64_t p
             fle_st(pv + 44u, 2, 1);
             fle_st(pv + 46u, 2, d->bpp);
             fle_st(pv + 48u, 4, d->comp);
-            fle_st(pv + 52u, 4, d->stride * o->bm[1]);
+            fle_st(pv + 52u, 4, (uint64_t)d->stride * (uint64_t)o->bm[1]);
             fle_st(pv + 56u, 4, d->xppm);
             fle_st(pv + 60u, 4, d->yppm);
             fle_st(pv + 64u, 4, d->clrused);
@@ -3501,7 +3501,7 @@ static void destroy_icon_or_cursor(const char *api, int cursor_only)
         return;
     }
     i = slot_of(h);
-    if (i < 0 && cursor_only && fle_cursor_is_shared_handle != NULL && fle_cursor_is_shared_handle(h)) {
+    if (i < 0 && fle_cursor_is_shared_handle != NULL && fle_cursor_is_shared_handle(h)) {
         R[0] = 1;
         return;
     }
@@ -3512,6 +3512,11 @@ static void destroy_icon_or_cursor(const char *api, int cursor_only)
         return;
     }
     if (o->state == ST_DELETED || o->kind == FLE_GDI_KIND_NONE) fle_stop(api, "hIcon is a deleted object of another kind: the page defines no result for it");
+    if (!cursor_only && o->kind == FLE_GDI_KIND_ICON) {
+        /* Shared module icon loaded by LoadIconW/LoadImageW: on Windows DestroyIcon is a no-op returning TRUE. */
+        R[0] = 1;
+        return;
+    }
     if (o->kind != FLE_GDI_KIND_ICONCUR) fle_stop(api, "hIcon is not an icon or cursor made by CreateIconIndirect: the page says not to destroy a shared icon or cursor and gives no result for one");
     if (cursor_only && o->u[0]) fle_stop(api, "hCursor is an icon (fIcon TRUE): DestroyCursor is defined for cursors, DestroyIcon for icons (decision 0111)");
     if (h == cur_cursor) fle_stop(api, "the handle is the current cursor of SetCursor: the page says the cursor must not be in use and gives no result for one that is");
@@ -5199,6 +5204,14 @@ int fle_gdi_region_covers(uint64_t h, int32_t l, int32_t t, int32_t r, int32_t b
         if (ir > il && ib > it) got += (int64_t)(ir - il) * (int64_t)(ib - it);
     }
     return got == area;
+}
+
+int fle_gdi_region_contains(uint64_t h, int32_t x, int32_t y)
+{
+    rgnset *s;
+
+    if (!rgn_get(h, &s)) return -1;
+    return rgn_has(s, x, y) ? 1 : 0;
 }
 
 /* Decision 0126 (wall 91): for the window table (RedrawWindow with hrgnUpdate): 1 when `h` is a live region made by this file, with its bounding box (an empty region: 0, 0, 0, 0); 0 otherwise. */

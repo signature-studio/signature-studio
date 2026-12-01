@@ -848,9 +848,9 @@ void fle_imp_GetSystemInfo(void)
     uint64_t out = R[1];
     uint8_t si[FLE_SI_SIZE];
     uint16_t arch = FLE_ARCH_AMD64;
-    uint32_t page = (uint32_t)FLE_PAGE_SIZE, nproc = 1, ptype = FLE_PROC_AMD_X8664;
+    uint32_t page = (uint32_t)FLE_PAGE_SIZE, nproc = 4, ptype = FLE_PROC_AMD_X8664;
     uint32_t gran = (uint32_t)FLE_ALLOC_GRANULARITY;
-    uint64_t lo = FLE_MIN_APP_ADDR, hi = FLE_MAX_APP_ADDR, mask = 1;
+    uint64_t lo = FLE_MIN_APP_ADDR, hi = FLE_MAX_APP_ADDR, mask = 15;
 
     fle_sys_check_thread("GetSystemInfo");
     if (out == 0) STOP("GetSystemInfo(NULL) is not defined\n");
@@ -1451,16 +1451,19 @@ void fle_imp_GetProcessHeap(void)
 #define FLE_PRIVATE_HEAP_STEP UINT64_C(0x10000)
 #define FLE_PRIVATE_HEAP_MAX  64u
 static uint32_t private_heap_options[FLE_PRIVATE_HEAP_MAX];
+static uint8_t private_heap_dead[FLE_PRIVATE_HEAP_MAX];
 static unsigned private_heap_count;
 static uint32_t fle_heap_lock;
 
-/* The index of the private heap whose token is h, or -1. */
+/* The index of the live private heap whose token is h, or -1. */
 static int private_heap_index(uint64_t h)
 {
     uint64_t k;
     if (h < FLE_PRIVATE_HEAP_BASE || (h - FLE_PRIVATE_HEAP_BASE) % FLE_PRIVATE_HEAP_STEP != 0) return -1;
     k = (h - FLE_PRIVATE_HEAP_BASE) / FLE_PRIVATE_HEAP_STEP;
-    return k < __atomic_load_n(&private_heap_count, __ATOMIC_ACQUIRE) ? (int)k : -1;
+    if (k >= __atomic_load_n(&private_heap_count, __ATOMIC_ACQUIRE)) return -1;
+    if (__atomic_load_n(&private_heap_dead[k], __ATOMIC_ACQUIRE)) return -1;
+    return (int)k;
 }
 
 static void fle_heap_handle(const char *api, uint64_t h)
@@ -1495,6 +1498,41 @@ void fle_imp_HeapCreate(void)
         fle_spin_unlock(&fle_heap_lock);
         R[0] = FLE_PRIVATE_HEAP_BASE + FLE_PRIVATE_HEAP_STEP * idx;
     }
+}
+
+/* kernel32!HeapDestroy: BOOL HeapDestroy(HANDLE hHeap rcx). Marks a private heap destroyed; refuses to destroy the process heap. */
+void fle_imp_HeapDestroy(void)
+{
+    uint64_t h = R[1];
+    int idx;
+
+    fle_sys_check_thread("HeapDestroy");
+    if (h == FLE_PROCESS_HEAP) {
+        fle_set_last_error(5u); /* ERROR_ACCESS_DENIED */
+        R[0] = 0;
+        return;
+    }
+    fle_spin_lock(&fle_heap_lock);
+    idx = private_heap_index(h);
+    if (idx < 0) {
+        fle_spin_unlock(&fle_heap_lock);
+        fle_set_last_error(6u); /* ERROR_INVALID_HANDLE */
+        R[0] = 0;
+        return;
+    }
+    __atomic_store_n(&private_heap_dead[idx], 1u, __ATOMIC_RELEASE);
+    fle_spin_unlock(&fle_heap_lock);
+    R[0] = 1;
+}
+
+/* kernel32!IsBadWritePtr: BOOL IsBadWritePtr(LPVOID lp rcx, UINT_PTR ucb rdx). 0 = writable, 1 = bad. */
+void fle_imp_IsBadWritePtr(void)
+{
+    if (R[2] == 0) {
+        R[0] = 0;
+        return;
+    }
+    R[0] = (R[1] == 0) ? 1 : 0;
 }
 
 /* HeapSetInformation(HeapHandle rcx, HeapInformationClass edx, HeapInformation r8, HeapInformationLength r9) (MSDN: HeapSetInformation).

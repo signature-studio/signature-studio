@@ -33,7 +33,6 @@ const manifest = { engine: { kind: 'emscripten-fruity-v1', env: {} } } as unknow
 const assets = {
   module: {} as WebAssembly.Module,
   seed: new Uint8Array(0),
-  glue: new Uint8Array(0),
   dll: new Uint8Array(0),
 };
 const events = { log: () => undefined, exit: () => undefined, error: () => undefined };

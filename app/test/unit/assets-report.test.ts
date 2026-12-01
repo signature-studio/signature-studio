@@ -18,19 +18,16 @@ const SHA = {
   wasm: 'f4a57e84a5e16a89820b9b939b17ffe4c65896b69cff50367c13e6f6fb5efab4',
   dll: '50206405ba5f9d88c070c97ab73366f1564ae1b9215b6f3d073aca3971cd8e77',
   seed: '0f4b547e66566d18ee240e233066dc2db77c0ff305cc51f8ab8d3a8fa212b938',
-  glue: 'b5952d3e51650c9b3c511263d9f32f9858b042fb17d0ab0a24ac05b31d454df8',
 };
 const URLS = {
   'engine wasm': 'http://x/assets/b/engine.wasm',
   'DLL pack': 'http://x/assets/b/dll.flpack',
   'seed pack': 'http://x/assets/b/seed.flpack',
-  'engine glue': 'http://x/assets/b/glue.js',
 };
 const SHAS: Record<string, string> = {
   'engine wasm': SHA.wasm,
   'DLL pack': SHA.dll,
   'seed pack': SHA.seed,
-  'engine glue': SHA.glue,
 };
 const trace = (label: string, over: Partial<AssetTrace> = {}): AssetTrace => ({
   label,
@@ -50,8 +47,8 @@ const trace = (label: string, over: Partial<AssetTrace> = {}): AssetTrace => ({
   parseMs: 0,
   ...over,
 });
-const recorder = (store: 'on' | 'off' | 'none' = 'on', legacy = false): AssetsRecorder => {
-  const r = new AssetsRecorder(store, legacy ? 'js-stream' : 'subtle', legacy);
+const recorder = (store: 'on' | 'off' | 'none' = 'on'): AssetsRecorder => {
+  const r = new AssetsRecorder(store, 'subtle');
   for (const [l, u] of Object.entries(URLS)) r.expect(l, { url: u, size: 1000, sha256: SHAS[l] as string });
   return r;
 };
@@ -87,15 +84,14 @@ describe('classifyNetwork', () => {
 });
 
 describe('AssetsRecorder.report', () => {
-  it('lists the four assets in the fixed order with an 8-digit hash prefix and whole milliseconds, and takes the last trace of an asset (the background write ends later)', () => {
+  it('lists the three assets in the fixed order with an 8-digit hash prefix and whole milliseconds, and takes the last trace of an asset (the background write ends later)', () => {
     const r = recorder();
-    r.trace(trace('engine glue'));
     r.trace(trace('seed pack'));
     r.trace(trace('DLL pack'));
     r.trace(trace('engine wasm', { compileMs: 1500.4, store: 'writing', storeMs: 0 }));
     r.trace(trace('engine wasm', { compileMs: 1500.4, store: 'stored', storeMs: 2100.5 }));
     const rep = r.report(() => ({ transfer: 0, encoded: 77, delivery: 'cache' }));
-    expect(rep.items.map((i) => i.kind)).toEqual(['wasm', 'dll', 'seed', 'glue']);
+    expect(rep.items.map((i) => i.kind)).toEqual(['wasm', 'dll', 'seed']);
     expect(rep.items[0]).toMatchObject({
       sha: 'f4a57e84',
       origin: 'http-cache',
@@ -121,13 +117,6 @@ describe('AssetsRecorder.report', () => {
     const r = recorder();
     r.trace(trace('engine wasm', { store: 'failed', fail: 'C:\\Users\\someone\\x' }));
     expect(r.report(() => null).items[0]?.fail).toBe('other');
-  });
-  it("the original path makes no trace: the report lists the manifest's assets with the browser's resource timing and zero times", () => {
-    const r = recorder('off', true);
-    const rep = r.report(() => ({ transfer: 0, encoded: 5, delivery: 'cache' }));
-    expect(rep.items).toHaveLength(4);
-    expect(rep.items.every((i) => i.origin === 'http-cache' && i.store === 'off' && i.ms.read === 0)).toBe(true);
-    expect(rep.hash).toBe('js-stream');
   });
   it('writesSettled waits for the last asset that is being written, and stored() says which assets have a stored copy', async () => {
     const r = recorder();
@@ -220,7 +209,7 @@ describe('the beacon block', () => {
     expect('assets' in buildBeacon(input)).toBe(false);
     const b = buildBeacon({ ...input, assets: full() });
     expect(b.v).toBe(3);
-    expect(b.assets?.items).toHaveLength(4);
+    expect(b.assets?.items).toHaveLength(3);
     expect(beaconProblems(b)).toEqual([]);
     expect(beaconProblems(buildBeacon(input))).toEqual([]);
   });
@@ -266,7 +255,7 @@ describe('the beacon block', () => {
       problems((a) => {
         a.items = [...(a.items as unknown[]), ...(a.items as unknown[])];
       }).join('\n'),
-    ).toContain('at most 4');
+    ).toContain('at most 3');
     expect(
       problems((a) => {
         a.v = 2;
@@ -285,8 +274,8 @@ describe('the panel and the stage', () => {
   };
   it('one summary row and one row per asset; never green or red', () => {
     const rows = assetRows(rep());
-    expect(rows.map((r) => r.id)).toEqual(['assets', 'assets-wasm', 'assets-dll', 'assets-seed', 'assets-glue']);
-    expect(rows[0]?.value).toContain('own stored copy ×4');
+    expect(rows.map((r) => r.id)).toEqual(['assets', 'assets-wasm', 'assets-dll', 'assets-seed']);
+    expect(rows[0]?.value).toContain('own stored copy ×3');
     expect(rows[0]?.value).toContain('may be evicted when the disk runs low');
     expect(rows[0]?.value).toContain('old files removed 2, kept 4, in use 1');
     expect(rows.every((r) => r.status === 'na')).toBe(true);

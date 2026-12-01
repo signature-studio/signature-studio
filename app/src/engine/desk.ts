@@ -69,8 +69,8 @@ export interface DeskApi {
   scene?(): number;
   sceneMode?(on: number): void;
   sceneDirty?(): number;
-  /** Issue #1376: fle_webview2_front(), the windows painted over the WebView2 face (word 0: their number, then l, t, r, b each), or absent when the wasm was built before it */
-  front?(): number;
+  /** Multi-WebView2 isolation: fle_webview2_front_of(id), per-controller front rects (-1 word 0 when closed/destroyed) */
+  frontOf?(id: number): number;
 }
 
 export interface DeskContext {

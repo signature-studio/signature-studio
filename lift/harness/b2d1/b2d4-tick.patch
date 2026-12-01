@@ -1,0 +1,66 @@
+diff --git a/src/blend2d/pipeline/reference/fillgeneric_p.h b/src/blend2d/pipeline/reference/fillgeneric_p.h
+index af389f3..399fde8 100644
+--- a/src/blend2d/pipeline/reference/fillgeneric_p.h
++++ b/src/blend2d/pipeline/reference/fillgeneric_p.h
+@@ -12,6 +12,8 @@
+ #include "../../support/intops_p.h"
+ #include "../../support/ptrops_p.h"
+ 
++extern "C" void fle_b2d_tick(uint32_t units);
++
+ //! \cond INTERNAL
+ //! \addtogroup blend2d_pipeline_reference
+ //! \{
+@@ -47,19 +49,25 @@ struct FillBoxA_Base {
+     BL_ASSUME(h > 0);
++    uint32_t b2d_tick_acc = 0u;
++    uint32_t b2d_row_ticks = w / 128u + 1u;
+     if (CompOp::kOptimizeOpaque && msk == 255) {
+       while (h) {
++        b2d_tick_acc += b2d_row_ticks;
++        if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
+         compOp.rectStartX(x0);
+         dstPtr = compOp.compositeCSpanOpaque(dstPtr, w);
+         dstPtr += dstStride;
+         compOp.advanceY();
+         h--;
+       }
+     }
+     else {
+       while (h) {
++        b2d_tick_acc += b2d_row_ticks;
++        if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
+         compOp.rectStartX(x0);
+         dstPtr = compOp.compositeCSpanMasked(dstPtr, w, msk);
+         dstPtr += dstStride;
+         compOp.advanceY();
+         h--;
+       }
+     }
+@@ -86,5 +94,9 @@ struct FillMask_Base {
+     uint32_t h = uint32_t(fillData->box.y1) - y0;
+ 
++    uint32_t b2d_tick_acc = 0u;
++    uint32_t b2d_row_ticks = uint32_t(fillData->box.x1) / 128u + 1u;
+     for (;;) {
++      b2d_tick_acc += b2d_row_ticks;
++      if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
+       uint32_t x1AndType = cmdPtr->_x1AndType;
+       uint32_t x = cmdPtr->x0();
+ 
+@@ -206,4 +218,6 @@ struct FillAnalytic_Base {
+     BLBitWord bitWord;
+     BLBitWord bitWordTmp;
++    uint32_t b2d_tick_acc = 0u;
++    uint32_t b2d_row_ticks = uint32_t(xEnd) / 128u + 1u;
+ 
+     goto L_Scanline_Init;
+@@ -366,6 +380,8 @@ L_Scanline_Done1:
+       compOp.advanceY();
+ 
+ L_Scanline_Init:
++      b2d_tick_acc += b2d_row_ticks;
++      if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
+       xOff = 0;
+       bitWord = 0;
+       bitPtrEnd = PtrOps::offset(bitPtr, bitStride);

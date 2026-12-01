@@ -11,5 +11,8 @@
 -o
 lift/out-app/obj/b2d/b2d_swap.o
 -O3
--std=c11
--Ilift/harness/b2d1
+-std=c++17
+-fno-exceptions
+-fno-rtti
+-DBL_STATIC
+-Ilift/out-app/b2d-src/src

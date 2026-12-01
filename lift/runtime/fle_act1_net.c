@@ -1,27 +1,11 @@
-/* Decision 0213 (act1, PROVISIONAL), section 5. WinINet calls of FLEngine's HTTP unit (f_64d520, the account / license / FL Cloud / analytics requests) answered as "the server cannot be reached", with the failure
- * that the Microsoft pages document, instead of a stop. NOT A NETWORK MODEL. No request is sent; no response, no header, no cookie and no body byte ever exists; there is NO success answer for a transfer (a fake
- * answer to a license or authentication request is out of the question). The virtual machine has no connection (decision 0126, InternetGetConnectedState = FALSE).
- *
- * What the pages say (Learn, wininet.h; read 2026-11-04, docs/investigations/act1/sources/learn/):
- *  - InternetConnectW: "Returns a valid handle to the session if the connection is successful, or NULL otherwise"; "For FTP sites, InternetConnect actually establishes a connection with the server; for others, the
- *    actual connection is not established until the application requests a specific transaction." So for dwService HTTP (3) the call succeeds with no network and returns a handle (S-act1-connect-lazy follows the page).
- *  - HttpOpenRequestW: "Returns an HTTP request handle if successful, or NULL otherwise"; a NULL verb means GET; NULL lpszVersion / referrer / accept types are allowed. No connection is made here either (reading).
- *  - HttpAddRequestHeadersW: "Returns TRUE if successful"; dwHeadersLength -1 means zero-terminated; "Each header must be terminated by a CR/LF pair"; dwModifiers HTTP_ADDREQ_FLAG_ADD.
- *  - HttpSendRequestExW: "performs both the send and the receive"; FALSE with GetLastError on failure. This is where the missing connection shows: FALSE, ERROR_INTERNET_CANNOT_CONNECT (12029, "The attempt to connect to
- *    the server failed.", Learn "WinINet Error Codes") (S-act1-net-error: 12029 or ERROR_INTERNET_NAME_NOT_RESOLVED 12007, compile-time FLE_ACT1_NET_ERROR; the page does not say which of the two a machine without
- *    a connection gets, and decision 0132 answers InternetOpenUrlW with 12007).
- *  - InternetWriteFile, HttpEndRequestW, HttpQueryInfoA/W, InternetReadFile: "Returns TRUE if successful, or FALSE otherwise" + GetLastError. After a request that was never sent the handle "is not in the correct state":
- *    FALSE, ERROR_INTERNET_INCORRECT_HANDLE_STATE (12019) (S-act1-state-error, the page names no code per function).
- *  - InternetGetLastResponseInfoW: "Returns TRUE if error text was successfully written to the buffer"; with nothing stored it answers TRUE, error 0, an empty text (S-act1-lastresp-empty, UNSOURCED: a reading of
- *    what the function has to say when no server has ever answered).
- *  - InternetCloseHandle (fle_wininet.c) closes these handles through fle_act1_close_handle().
- * Handles: a region of their own (FLE_ACT1_HANDLE_BASE + 4 * (n + 1), never reused). Anything the guest has not been seen to do (another service than HTTP, a user name or password for InternetConnect, a handle
- * that is not ours, a request that is not a request) stops with the reason, as fle_wininet.c does.
- * LOG: one line per call on stderr: "fle: act1-net<TAB>#n<TAB>API<TAB>fields". Host, port, verb and object name are printed; of the object name's query only the parameter NAMES and the length of each value;
- * of the headers only the names and the total length; of a body only the byte count (S-act1-log-redaction: the engine puts e-mail, password and tokens in the query string and the headers). */
+/* Real online WinINet HTTP client (L-106): implements all HTTP WinINet imports over non-blocking
+ * env.fle_js_http_* host imports (backed by same-origin POST /_net relay in app/worker/index.ts & vite.config.ts).
+ * Cooperative yielding via fle_thread_sleep / fle_tp_wait ensures zero UI or audio stalls.
+ * Zero #ifdefs, zero offline mode fallbacks; log lines still redact query values and header values. */
+#include <ctype.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,117 +14,252 @@
 #include "fle_imports.h"
 #include "fle_wininet.h"
 #include "fle_act1_net.h"
+#include "fle_thread.h"
 
-#define FLE_ACT1_HANDLE_BASE UINT64_C(0x7FFAB1000000)
-#define FLE_ACT1_MAX 65536u        /* handle numbers are never reused below this; the table grows on demand */
-#define FLE_ACT1_NET_ERROR 12029u   /* ERROR_INTERNET_CANNOT_CONNECT (the alternative 12007 was a compile-time choice; decision 0243 keeps one) */
-#define FLE_ERROR_INTERNET_INCORRECT_HANDLE_STATE 12019u
-#define INTERNET_SERVICE_HTTP 3u
-#define HTTP_ADDREQ_FLAG_ADD 0x20000000u
+#define FLE_ACT1_HANDLE_BASE          UINT64_C(0x7FFAB1000000)
+#define FLE_ACT1_MAX                  4096u
+#define FLE_NET_MAX_REQ_BODY          (16u * 1024u * 1024u)
+#define FLE_NET_MAX_HDR_BYTES         (64u * 1024u)
+#define FLE_NET_RESP_HDR_CAP          (64u * 1024u)
+
+#define INTERNET_SERVICE_HTTP         3u
+#define INTERNET_FLAG_SECURE          0x00800000u
+
+#define ERR_INVALID_HANDLE            6u
+#define ERR_NOT_ENOUGH_MEMORY         8u
+#define ERR_INVALID_PARAMETER         87u
+#define ERR_INSUFFICIENT_BUFFER       122u
+#define ERR_INTERNET_TIMEOUT          12002u
+#define ERR_INTERNET_NAME_NOT_RES     12007u
+#define ERR_INTERNET_INCORRECT_STATE  12019u
+#define ERR_INTERNET_CANNOT_CONNECT   12029u
+#define ERR_HTTP_HEADER_NOT_FOUND     12150u
+
+#define HTTP_QUERY_CONTENT_TYPE       1u
+#define HTTP_QUERY_CONTENT_LENGTH     5u
+#define HTTP_QUERY_DATE               9u
+#define HTTP_QUERY_LAST_MODIFIED      11u
+#define HTTP_QUERY_STATUS_CODE        19u
+#define HTTP_QUERY_STATUS_TEXT        20u
+#define HTTP_QUERY_RAW_HEADERS        21u
+#define HTTP_QUERY_RAW_HEADERS_CRLF   22u
+#define HTTP_QUERY_LOCATION           33u
+#define HTTP_QUERY_SERVER             37u
+#define HTTP_QUERY_SET_COOKIE         43u
+#define HTTP_QUERY_CONTENT_DISP       47u
+#define HTTP_QUERY_CACHE_CONTROL      49u
+#define HTTP_QUERY_ETAG               54u
+#define HTTP_QUERY_CUSTOM             65535u
+
+#define HTTP_QUERY_FLAG_NUMBER        0x20000000u
+#define HTTP_QUERY_FLAG_SYSTEMTIME    0x40000000u
+
+/* Non-blocking JS host imports (app/src/engine/wasm-runtime.ts & pthread-worker.ts). */
+extern int fle_js_http_start(const char *method, uint32_t method_len,
+                             const char *url, uint32_t url_len,
+                             const char *headers, uint32_t headers_len,
+                             const uint8_t *body, uint32_t body_len);
+extern int fle_js_http_poll(int handle, uint32_t *status_out, uint32_t *body_len_out,
+                            char *hdr_buf, uint32_t hdr_cap, uint32_t *hdr_len_out);
+extern int fle_js_http_read(int handle, uint32_t offset, uint8_t *dst, uint32_t cap);
+extern void fle_js_http_close(int handle);
+
+extern double fle_tp_now(void) __attribute__((weak));
+extern int fle_tp_wait(double ms) __attribute__((weak));
+extern const char *fle_inet_session_user_agent(uint64_t h) __attribute__((weak));
+extern uint32_t fle_inet_session_recv_timeout(uint64_t h) __attribute__((weak));
+
+typedef enum {
+    REQ_OPEN = 0,
+    REQ_WRITING = 1,
+    REQ_DONE = 2,
+    REQ_FAILED = 3
+} req_state;
 
 typedef struct {
     int live;
-    int kind;                 /* 1 connection, 2 request */
-    int parent;               /* slot of the connection (kind 2) */
-    char host[160];
+    int kind; /* 1 = connection, 2 = request */
+    uint64_t handle;
+    uint64_t session;
+    int parent; /* connection slot for kind==2 (or -1 for InternetOpenUrlW) */
+    char host[256];
     unsigned port;
-    char verb[16];
-    char obj[300];
+    char verb[24];
+    char *url;
     uint32_t flags;
-    int sent;                 /* the send was tried (and failed) */
-    uint32_t hdr_total;       /* characters of headers added */
-    uint64_t body_bytes;      /* bytes the guest tried to write */
+    char *req_headers;
+    size_t req_headers_len;
+    size_t req_headers_cap;
+    uint8_t *req_body;
+    size_t req_body_len;
+    size_t req_body_cap;
+    req_state state;
+    int js_handle;
+    uint32_t resp_status;
+    uint32_t resp_body_len;
+    uint32_t read_pos;
+    char *resp_headers;
+    uint32_t resp_headers_len;
+    uint32_t last_err;
 } act1_ent;
 
 static act1_ent *ent;
-static unsigned ent_n, ent_cap, seq_n;
+static unsigned ent_cap, seq_n;
+static uint64_t handle_seq;
 
-/* room for one more entry (the table is allocated on first use and doubles); stops only at FLE_ACT1_MAX handles */
-static void ent_room(const char *api)
+static void ent_free_fields(act1_ent *e)
 {
-    if (ent_n == ent_cap) {
+    if (e->js_handle > 0) {
+        fle_js_http_close(e->js_handle);
+        e->js_handle = 0;
+    }
+    free(e->url);
+    free(e->req_headers);
+    free(e->req_body);
+    free(e->resp_headers);
+    memset(e, 0, sizeof *e);
+}
+
+static int ent_alloc(void)
+{
+    unsigned i;
+
+    for (i = 0; i < ent_cap; i++) {
+        if (!ent[i].live) return (int)i;
+    }
+    if (ent_cap >= FLE_ACT1_MAX) return -1;
+    {
         unsigned nc = ent_cap ? ent_cap * 2u : 64u;
         act1_ent *p;
 
-        if (ent_n >= FLE_ACT1_MAX) fle_stop(api, "more connection and request handles than the runtime holds (65536, none reused)");
+        if (nc > FLE_ACT1_MAX) nc = FLE_ACT1_MAX;
         p = realloc(ent, nc * sizeof *ent);
-        if (p == NULL) fle_stop(api, "out of memory");
+        if (!p) return -1;
+        memset(p + ent_cap, 0, (nc - ent_cap) * sizeof *ent);
+        i = ent_cap;
         ent = p;
         ent_cap = nc;
     }
-}
-
-static void wide_to_ascii_x(char *out, size_t cap, uint64_t p, uint32_t n, int keep_crlf)
-{
-    size_t i = 0;
-
-    if (p == 0) { snprintf(out, cap, "(NULL)"); return; }
-    for (; i + 1 < cap; i++) {
-        uint16_t c;
-        if (n != 0xFFFFFFFFu && i >= n) break;
-        c = (uint16_t)fle_ld(p + 2 * i, 2);
-        if (c == 0 && n == 0xFFFFFFFFu) break;
-        out[i] = (c >= 0x20 && c < 0x7f) || (keep_crlf && (c == '\r' || c == '\n')) ? (char)c : '?';
-    }
-    out[i] = 0;
-}
-
-static void wide_to_ascii(char *out, size_t cap, uint64_t p, uint32_t n)
-{
-    wide_to_ascii_x(out, cap, p, n, 0);
+    return (int)i;
 }
 
 static int slot_of(uint64_t h, int kind)
 {
-    uint64_t k;
+    unsigned i;
 
-    if (h <= FLE_ACT1_HANDLE_BASE || (h - FLE_ACT1_HANDLE_BASE) % 4u) return -1;
-    k = (h - FLE_ACT1_HANDLE_BASE) / 4u - 1u;
-    if (k >= ent_n || !ent[k].live || ent[k].kind != kind) return -1;
-    return (int)k;
-}
-
-/* the object name with every query value replaced by its length: "/a/b?username=<12>&password=<9>" */
-static void redact_obj(char *out, size_t cap, const char *obj)
-{
-    const char *q = obj + strcspn(obj, "?&");   /* the engine also writes "...downloadnewsrss&flsdata=...&id=..." (no '?') */
-    size_t n;
-    int first = 1;
-
-    if (!*q) { snprintf(out, cap, "%s", obj); return; }
-    n = (size_t)(q - obj) < cap - 1 ? (size_t)(q - obj) : cap - 1;
-    memcpy(out, obj, n);
-    out[n] = 0;
-    q++;
-    while (*q && n + 60 < cap) {
-        const char *amp = strchr(q, '&');
-        size_t plen = amp ? (size_t)(amp - q) : strlen(q);
-        const char *eq = memchr(q, '=', plen);
-        size_t klen = eq ? (size_t)(eq - q) : plen;
-        size_t vlen = eq ? plen - klen - 1 : 0;
-        if (klen > 40) klen = 40;
-        n += (size_t)snprintf(out + n, cap - n, "%c%.*s=<%zu>", first ? '?' : '&', (int)klen, q, vlen);
-        first = 0;
-        if (!amp) break;
-        q = amp + 1;
+    if (h <= FLE_ACT1_HANDLE_BASE || (h - FLE_ACT1_HANDLE_BASE) % 4u != 0u) return -1;
+    for (i = 0; i < ent_cap; i++) {
+        if (ent[i].live && ent[i].handle == h && (kind == 0 || ent[i].kind == kind)) return (int)i;
     }
+    return -1;
 }
 
-/* the header NAMES of "Name: value\r\nName: value\r\n" joined by ',' */
-static void header_names(char *out, size_t cap, const char *h)
+/* Convert guest UTF-16LE string to freshly allocated UTF-8 (max_units=0xFFFFFFFF reads until NUL). */
+static char *utf16_to_utf8_alloc(uint64_t p, uint32_t max_units, size_t *out_len)
 {
-    size_t n = 0;
+    size_t units = 0, cap = 64, len = 0;
+    char *out;
 
-    out[0] = 0;
-    while (*h && n + 2 < cap) {
-        const char *eol = strstr(h, "\r\n");
-        size_t linelen = eol ? (size_t)(eol - h) : strlen(h);
-        const char *colon = memchr(h, ':', linelen);
-        size_t nl = colon ? (size_t)(colon - h) : linelen;
-        if (nl > 40) nl = 40;
-        n += (size_t)snprintf(out + n, cap - n, "%s%.*s", n ? "," : "", (int)nl, h);
-        if (!eol) break;
-        h = eol + 2;
+    if (out_len) *out_len = 0;
+    if (p == 0) return NULL;
+    while (units < 65536u && (max_units == 0xFFFFFFFFu || units < max_units)) {
+        uint16_t c = (uint16_t)fle_ld(p + 2u * units, 2);
+        if (c == 0 && max_units == 0xFFFFFFFFu) break;
+        units++;
+    }
+    cap = units * 3u + 1u;
+    out = malloc(cap);
+    if (!out) return NULL;
+    for (size_t i = 0; i < units; i++) {
+        uint32_t cp = (uint16_t)fle_ld(p + 2u * i, 2);
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1u < units) {
+            uint32_t lo = (uint16_t)fle_ld(p + 2u * (i + 1u), 2);
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                i++;
+            }
+        }
+        if (cp < 0x80u) {
+            out[len++] = (char)cp;
+        } else if (cp < 0x800u) {
+            out[len++] = (char)(0xC0u | (cp >> 6));
+            out[len++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            out[len++] = (char)(0xE0u | (cp >> 12));
+            out[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[len++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[len++] = (char)(0xF0u | (cp >> 18));
+            out[len++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[len++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[len] = 0;
+    if (out_len) *out_len = len;
+    return out;
+}
+
+static int buf_append(char **buf, size_t *len, size_t *cap, const char *src, size_t n, size_t max_bytes)
+{
+    if (n == 0) return 1;
+    if (*len > max_bytes || n > max_bytes - *len) return 0;
+    if (*len + n + 1u > *cap) {
+        size_t nc = *cap ? *cap * 2u : 256u;
+        char *p;
+
+        while (nc < *len + n + 1u) nc *= 2u;
+        if (nc > max_bytes + 1u) nc = max_bytes + 1u;
+        p = realloc(*buf, nc);
+        if (!p) return 0;
+        *buf = p;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    (*buf)[*len] = 0;
+    return 1;
+}
+
+static int body_append(act1_ent *e, const uint8_t *src, size_t n)
+{
+    if (n == 0) return 1;
+    if (e->req_body_len > FLE_NET_MAX_REQ_BODY || n > FLE_NET_MAX_REQ_BODY - e->req_body_len) return 0;
+    if (e->req_body_len + n > e->req_body_cap) {
+        size_t nc = e->req_body_cap ? e->req_body_cap * 2u : 1024u;
+        uint8_t *p;
+
+        while (nc < e->req_body_len + n) nc *= 2u;
+        if (nc > FLE_NET_MAX_REQ_BODY) nc = FLE_NET_MAX_REQ_BODY;
+        p = realloc(e->req_body, nc);
+        if (!p) return 0;
+        e->req_body = p;
+        e->req_body_cap = nc;
+    }
+    memcpy(e->req_body + e->req_body_len, src, n);
+    e->req_body_len += n;
+    return 1;
+}
+
+static void redact_url(char *out, size_t cap, const char *url)
+{
+    const char *q;
+    size_t n;
+
+    if (!url || cap == 0) {
+        if (cap > 0) out[0] = 0;
+        return;
+    }
+    q = url + strcspn(url, "?#");
+    n = (size_t)(q - url);
+    if (n >= cap) n = cap - 1u;
+    memcpy(out, url, n);
+    out[n] = 0;
+    if (*q == '?' && n + 16u < cap) {
+        int w = snprintf(out + n, cap - n, "?<%zu>", strlen(q + 1));
+        if (w > 0 && (size_t)w < cap - n) n += (size_t)w;
+        else n = cap - 1u;
+        out[n] = 0;
     }
 }
 
@@ -156,28 +275,215 @@ static void note(const char *api, const char *fmt, ...)
     fputc('\n', stderr);
 }
 
+static void append_header_block(act1_ent *e, const char *hdrs, size_t len)
+{
+    if (!hdrs || len == 0) return;
+    (void)buf_append(&e->req_headers, &e->req_headers_len, &e->req_headers_cap, hdrs, len, FLE_NET_MAX_HDR_BYTES);
+    if (e->req_headers_len >= 1 && e->req_headers[e->req_headers_len - 1] != '\n') {
+        (void)buf_append(&e->req_headers, &e->req_headers_len, &e->req_headers_cap, "\r\n", 2u, FLE_NET_MAX_HDR_BYTES);
+    }
+}
+
+static void maybe_add_user_agent(act1_ent *e)
+{
+    const char *ua;
+    char line[300];
+    int n;
+
+    if (!fle_inet_session_user_agent || e->session == 0) return;
+    ua = fle_inet_session_user_agent(e->session);
+    if (!ua || !ua[0]) return;
+    if (e->req_headers && (strstr(e->req_headers, "User-Agent:") || strstr(e->req_headers, "user-agent:"))) return;
+    n = snprintf(line, sizeof line, "User-Agent: %s\r\n", ua);
+    if (n > 0) append_header_block(e, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1u);
+}
+
+/* Executes the HTTP transaction over env.fle_js_http_* and waits cooperatively until DONE / ERROR / timeout. */
+static int execute_request(const char *api, act1_ent *e)
+{
+    uint32_t timeout_ms = 15000u;
+    double t0 = fle_tp_now ? fle_tp_now() : 0.0;
+    unsigned polls = 0;
+    char red[260];
+
+    if (e->state == REQ_DONE) return 1;
+    if (e->state == REQ_FAILED) {
+        fle_set_last_error(e->last_err ? e->last_err : ERR_INTERNET_CANNOT_CONNECT);
+        return 0;
+    }
+    if (!e->url || !e->url[0]) {
+        e->state = REQ_FAILED;
+        e->last_err = ERR_INVALID_PARAMETER;
+        fle_set_last_error(e->last_err);
+        return 0;
+    }
+    maybe_add_user_agent(e);
+    if (fle_inet_session_recv_timeout && e->session != 0) {
+        timeout_ms = fle_inet_session_recv_timeout(e->session);
+        if (timeout_ms < 1000u) timeout_ms = 1000u;
+        if (timeout_ms > 120000u) timeout_ms = 120000u;
+    }
+
+    e->js_handle = fle_js_http_start(
+        e->verb, (uint32_t)strlen(e->verb),
+        e->url, (uint32_t)strlen(e->url),
+        e->req_headers ? e->req_headers : "", (uint32_t)e->req_headers_len,
+        e->req_body, (uint32_t)e->req_body_len);
+    if (e->js_handle <= 0) {
+        e->state = REQ_FAILED;
+        e->last_err = ERR_INTERNET_CANNOT_CONNECT;
+        fle_set_last_error(e->last_err);
+        redact_url(red, sizeof red, e->url);
+        note(api, "url=%s\tverb=%s\t-> start failed (%u)", red, e->verb, (unsigned)e->last_err);
+        return 0;
+    }
+
+    if (!e->resp_headers) {
+        e->resp_headers = malloc(FLE_NET_RESP_HDR_CAP);
+        if (!e->resp_headers) {
+            e->state = REQ_FAILED;
+            e->last_err = ERR_NOT_ENOUGH_MEMORY;
+            fle_set_last_error(e->last_err);
+            return 0;
+        }
+    }
+
+    for (;;) {
+        uint32_t status = 0, blen = 0, hlen = 0;
+        int rc = fle_js_http_poll(e->js_handle, &status, &blen, e->resp_headers, FLE_NET_RESP_HDR_CAP - 1u, &hlen);
+
+        if (rc == 1) {
+            e->resp_status = status;
+            e->resp_body_len = blen;
+            e->resp_headers_len = hlen < FLE_NET_RESP_HDR_CAP ? hlen : FLE_NET_RESP_HDR_CAP - 1u;
+            e->resp_headers[e->resp_headers_len] = 0;
+            e->read_pos = 0;
+            e->state = REQ_DONE;
+            redact_url(red, sizeof red, e->url);
+            note(api, "url=%s\tverb=%s\t-> HTTP %u (%u bytes)", red, e->verb, (unsigned)status, (unsigned)blen);
+            return 1;
+        }
+        if (rc < 0) {
+            e->state = REQ_FAILED;
+            e->last_err = (rc == -2) ? ERR_INTERNET_NAME_NOT_RES : (rc == -3) ? ERR_INTERNET_TIMEOUT : ERR_INTERNET_CANNOT_CONNECT;
+            fle_set_last_error(e->last_err);
+            redact_url(red, sizeof red, e->url);
+            note(api, "url=%s\tverb=%s\t-> error %u", red, e->verb, (unsigned)e->last_err);
+            return 0;
+        }
+        polls++;
+        if (fle_tp_now) {
+            if (fle_tp_now() - t0 > (double)timeout_ms) {
+                e->state = REQ_FAILED;
+                e->last_err = ERR_INTERNET_TIMEOUT;
+                fle_set_last_error(e->last_err);
+                return 0;
+            }
+        } else if (polls > 2000u) {
+            e->state = REQ_FAILED;
+            e->last_err = ERR_INTERNET_TIMEOUT;
+            fle_set_last_error(e->last_err);
+            return 0;
+        }
+        /* Yield cooperatively so main UI / 120 FPS rendering / audio never stall; also pump JS event loop via fle_tp_wait. */
+        if (fle_thread_sleep && fle_thread_count && fle_thread_count() >= 2u && fle_thread_current && fle_thread_current() != 0u) {
+            double before = fle_tp_now ? fle_tp_now() : 0.0;
+            fle_thread_sleep(api, 10u);
+            if (fle_tp_wait && fle_tp_now && (fle_tp_now() - before) < 0.5) (void)fle_tp_wait(4.0);
+        } else if (fle_tp_wait) {
+            (void)fle_tp_wait(4.0);
+        } else if (fle_thread_sleep) {
+            fle_thread_sleep(api, 5u);
+        }
+    }
+}
+
+/* Called by fle_wininet.c!InternetOpenUrlW. */
+uint64_t fle_act1_open_url(uint64_t session, uint64_t url_w, uint64_t headers_w, uint32_t headers_len, uint32_t flags)
+{
+    int slot = ent_alloc();
+    act1_ent *e;
+    char *u8;
+    size_t u8len = 0;
+
+    if (slot < 0) {
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    u8 = utf16_to_utf8_alloc(url_w, 0xFFFFFFFFu, &u8len);
+    if (!u8 || u8len == 0) {
+        free(u8);
+        fle_set_last_error(ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    e = &ent[slot];
+    memset(e, 0, sizeof *e);
+    e->live = 1;
+    e->kind = 2;
+    e->session = session;
+    e->parent = -1;
+    e->flags = flags;
+    snprintf(e->verb, sizeof e->verb, "GET");
+    e->url = u8;
+    e->handle = FLE_ACT1_HANDLE_BASE + 4u * (++handle_seq);
+    if (headers_w != 0 && headers_len != 0u) {
+        size_t hlen = 0;
+        char *h8 = utf16_to_utf8_alloc(headers_w, headers_len, &hlen);
+        if (h8) {
+            append_header_block(e, h8, hlen);
+            free(h8);
+        }
+    }
+    if (!execute_request("InternetOpenUrlW", e)) {
+        ent_free_fields(e);
+        return 0;
+    }
+    return e->handle;
+}
+
+int fle_act1_handle_live(uint64_t h)
+{
+    return slot_of(h, 0) >= 0;
+}
+
 /* wininet!InternetConnectW: HINTERNET f(HINTERNET rcx, LPCWSTR lpszServerName rdx, INTERNET_PORT nServerPort r8w, LPCWSTR lpszUserName r9, LPCWSTR lpszPassword [5], DWORD dwService [6], DWORD dwFlags [7], DWORD_PTR dwContext [8]). */
 void fle_imp_InternetConnectW(void)
 {
     static const char api[] = "InternetConnectW";
-    uint32_t service = (uint32_t)fle_arg(6), flags = (uint32_t)fle_arg(7);
+    uint32_t service = (uint32_t)fle_arg(6);
+    int slot;
     act1_ent *e;
+    char *host;
 
-    if (!fle_inet_session_live(R[1])) fle_stop(api, "hInternet is not a live session of this runtime: the page names no error code (decision 0213)");
-    if (R[2] == 0) fle_stop(api, "lpszServerName is NULL: the page gives no behaviour (decision 0213)");
-    if (service != INTERNET_SERVICE_HTTP) fle_stop(api, "dwService is not INTERNET_SERVICE_HTTP: FTP opens a real connection and needs a model of its own (decision 0213)");
-    if (R[9] != 0 || fle_arg(5) != 0) fle_stop(api, "a user name or password is passed: the guest has not been seen to do it and the page gives no HTTP behaviour (decision 0213)");
-    if (flags != 0) fle_stop(api, "dwFlags is not 0: the guest has not been seen to pass flags (decision 0213)");
-    ent_room(api);
-    e = &ent[ent_n];
+    if (!fle_inet_session_live(R[1]) || R[2] == 0 || service != INTERNET_SERVICE_HTTP) {
+        fle_set_last_error(ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    slot = ent_alloc();
+    if (slot < 0) {
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    host = utf16_to_utf8_alloc(R[2], 0xFFFFFFFFu, NULL);
+    if (!host) {
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    e = &ent[slot];
     memset(e, 0, sizeof *e);
     e->live = 1;
     e->kind = 1;
-    wide_to_ascii(e->host, sizeof e->host, R[2], 0xFFFFFFFFu);
+    e->session = R[1];
+    e->parent = -1;
+    snprintf(e->host, sizeof e->host, "%s", host);
+    free(host);
     e->port = (unsigned)(R[8] & 0xFFFFu);
-    R[0] = FLE_ACT1_HANDLE_BASE + 4u * (ent_n + 1u);
-    note(api, "host=%s\tport=%u\tservice=HTTP\tflags=0x0\t-> handle %#llx (no connection is made: Learn)", e->host, e->port, (unsigned long long)R[0]);
-    ent_n++;
+    e->handle = FLE_ACT1_HANDLE_BASE + 4u * (++handle_seq);
+    R[0] = e->handle;
+    note(api, "host=%s\tport=%u\t-> handle %#llx", e->host, e->port, (unsigned long long)R[0]);
 }
 
 /* wininet!HttpOpenRequestW: HINTERNET f(HINTERNET rcx, LPCWSTR lpszVerb rdx, LPCWSTR lpszObjectName r8, LPCWSTR lpszVersion r9, LPCWSTR lpszReferrer [5], LPCWSTR *lplpszAcceptTypes [6], DWORD dwFlags [7], DWORD_PTR dwContext [8]). */
@@ -186,165 +492,453 @@ void fle_imp_HttpOpenRequestW(void)
     static const char api[] = "HttpOpenRequestW";
     int c = slot_of(R[1], 1);
     uint32_t flags = (uint32_t)fle_arg(7);
+    int slot;
     act1_ent *e;
-    char red[340];
+    char *verb = NULL, *obj = NULL;
+    const char *scheme;
+    size_t ucap;
+    char *full_url;
+    char red[260];
 
-    if (c < 0) fle_stop(api, "hConnect is not a connection handle of this runtime: the page names no error code (decision 0213)");
-    if (R[8] == 0) fle_stop(api, "lpszObjectName is NULL: the page gives no behaviour (decision 0213)");
-    ent_room(api);
-    e = &ent[ent_n];
+    if (c < 0 || R[8] == 0) {
+        fle_set_last_error(c < 0 ? ERR_INVALID_HANDLE : ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    slot = ent_alloc();
+    if (slot < 0) {
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    if (R[2] != 0) verb = utf16_to_utf8_alloc(R[2], 0xFFFFFFFFu, NULL);
+    obj = utf16_to_utf8_alloc(R[8], 0xFFFFFFFFu, NULL);
+    if (!obj) {
+        free(verb);
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    scheme = ((flags & INTERNET_FLAG_SECURE) != 0u || ent[c].port != 80u) ? "https" : "http";
+    ucap = strlen(scheme) + 3u + strlen(ent[c].host) + 12u + strlen(obj) + 2u;
+    full_url = malloc(ucap);
+    if (!full_url) {
+        free(verb);
+        free(obj);
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    if (ent[c].port != 0u && ent[c].port != 80u && ent[c].port != 443u) {
+        snprintf(full_url, ucap, "%s://%s:%u%s%s", scheme, ent[c].host, ent[c].port, obj[0] == '/' ? "" : "/", obj);
+    } else {
+        snprintf(full_url, ucap, "%s://%s%s%s", scheme, ent[c].host, obj[0] == '/' ? "" : "/", obj);
+    }
+
+    e = &ent[slot];
     memset(e, 0, sizeof *e);
     e->live = 1;
     e->kind = 2;
+    e->session = ent[c].session;
     e->parent = c;
+    memcpy(e->host, ent[c].host, sizeof e->host);
+    e->host[sizeof e->host - 1u] = 0;
+    e->port = ent[c].port;
     e->flags = flags;
-    if (R[2] == 0) snprintf(e->verb, sizeof e->verb, "GET");
-    else wide_to_ascii(e->verb, sizeof e->verb, R[2], 0xFFFFFFFFu);
-    wide_to_ascii(e->obj, sizeof e->obj, R[8], 0xFFFFFFFFu);
-    redact_obj(red, sizeof red, e->obj);
-    R[0] = FLE_ACT1_HANDLE_BASE + 4u * (ent_n + 1u);
-    note(api, "host=%s\tport=%u\tverb=%s\tobject=%s\tflags=%#x\tversion=%s\treferrer=%s\t-> handle %#llx", ent[c].host, ent[c].port, e->verb, red, (unsigned)flags,
-         R[9] ? "given" : "NULL", fle_arg(5) ? "given" : "NULL", (unsigned long long)R[0]);
-    ent_n++;
+    snprintf(e->verb, sizeof e->verb, "%s", (verb && verb[0]) ? verb : "GET");
+    e->url = full_url;
+    e->handle = FLE_ACT1_HANDLE_BASE + 4u * (++handle_seq);
+    free(verb);
+    free(obj);
+
+    redact_url(red, sizeof red, e->url);
+    R[0] = e->handle;
+    note(api, "url=%s\tverb=%s\t-> handle %#llx", red, e->verb, (unsigned long long)R[0]);
 }
 
 /* wininet!HttpAddRequestHeadersW: BOOL f(HINTERNET rcx, LPCWSTR lpszHeaders rdx, DWORD dwHeadersLength r8d, DWORD dwModifiers r9d). */
 void fle_imp_HttpAddRequestHeadersW(void)
 {
-    static const char api[] = "HttpAddRequestHeadersW";
     int r = slot_of(R[1], 2);
-    uint32_t len = (uint32_t)R[8], mod = (uint32_t)R[9];
-    char buf[1200], names[300];
+    uint32_t len = (uint32_t)R[8];
+    size_t hlen = 0;
+    char *h8;
 
-    if (r < 0) fle_stop(api, "hRequest is not a request handle of this runtime: the page names no error code (decision 0213)");
-    if (R[2] == 0) fle_stop(api, "lpszHeaders is NULL: the page gives no behaviour (decision 0213)");
-    if (mod != HTTP_ADDREQ_FLAG_ADD) fle_stop(api, "dwModifiers is not HTTP_ADDREQ_FLAG_ADD: the guest has not been seen to pass another modifier (decision 0213)");
-    wide_to_ascii_x(buf, sizeof buf, R[2], len, 1);
-    header_names(names, sizeof names, buf);
-    ent[r].hdr_total += len == 0xFFFFFFFFu ? (uint32_t)strlen(buf) : len;
+    if (r < 0 || R[2] == 0) {
+        fle_set_last_error(r < 0 ? ERR_INVALID_HANDLE : ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    h8 = utf16_to_utf8_alloc(R[2], len, &hlen);
+    if (!h8) {
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    append_header_block(&ent[r], h8, hlen);
+    free(h8);
     R[0] = 1;
-    note(api, "host=%s\theader-names=%s\tchars=%u\tmodifiers=ADD\t-> TRUE (the headers are only noted)", ent[ent[r].parent].host, names, (unsigned)(len == 0xFFFFFFFFu ? strlen(buf) : len));
 }
 
 /* wininet!HttpSendRequestExW: BOOL f(HINTERNET rcx, LPINTERNET_BUFFERSW lpBuffersIn rdx, LPINTERNET_BUFFERSW lpBuffersOut r8, DWORD dwFlags r9d, DWORD_PTR dwContext [5]). */
 void fle_imp_HttpSendRequestExW(void)
 {
-    static const char api[] = "HttpSendRequestExW";
     int r = slot_of(R[1], 2);
-    char red[340];
+    uint64_t pbuf = R[2];
 
-    if (r < 0) fle_stop(api, "hRequest is not a request handle of this runtime: the page names no error code (decision 0213)");
-    if (R[2] != 0 || R[8] != 0 || (uint32_t)R[9] != 0) fle_stop(api, "lpBuffersIn, lpBuffersOut or dwFlags is not 0: the guest has not been seen to pass them (decision 0213)");
-    if (ent[r].sent) fle_stop(api, "the request was already sent once: the page gives no behaviour for a second send (decision 0213)");
-    ent[r].sent = 1;
-    redact_obj(red, sizeof red, ent[r].obj);
-    fle_set_last_error(FLE_ACT1_NET_ERROR);
-    R[0] = 0;
-    note(api, "host=%s\tport=%u\tverb=%s\tobject=%s\theader-chars=%u\t-> FALSE, last error %u (NOT SENT: no connection, S-act1-net-error)", ent[ent[r].parent].host, ent[ent[r].parent].port, ent[r].verb, red,
-         (unsigned)ent[r].hdr_total, (unsigned)FLE_ACT1_NET_ERROR);
-}
+    if (r < 0) {
+        fle_set_last_error(ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (pbuf != 0) {
+        uint64_t lpsz_hdr = fle_ld(pbuf + 16u, 8);
+        uint32_t hdr_len = (uint32_t)fle_ld(pbuf + 24u, 4);
+        uint64_t lpv_buf = fle_ld(pbuf + 32u, 8);
+        uint32_t buf_len = (uint32_t)fle_ld(pbuf + 40u, 4);
 
-static void bad_state(const char *api, int r, const char *what)
-{
-    fle_set_last_error(FLE_ERROR_INTERNET_INCORRECT_HANDLE_STATE);
-    R[0] = 0;
-    note(api, "host=%s\t%s\t-> FALSE, last error %u (the request was never sent; S-act1-state-error)", ent[ent[r].parent].host, what, (unsigned)FLE_ERROR_INTERNET_INCORRECT_HANDLE_STATE);
+        if (lpsz_hdr != 0 && hdr_len != 0u) {
+            size_t hlen = 0;
+            char *h8 = utf16_to_utf8_alloc(lpsz_hdr, hdr_len, &hlen);
+            if (h8) {
+                append_header_block(&ent[r], h8, hlen);
+                free(h8);
+            }
+        }
+        if (lpv_buf != 0 && buf_len > 0u) {
+            if (!body_append(&ent[r], (const uint8_t *)fle_addr(lpv_buf, buf_len, 0), buf_len)) {
+                fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+                R[0] = 0;
+                return;
+            }
+        }
+    }
+    ent[r].state = REQ_WRITING;
+    R[0] = 1;
 }
 
 /* wininet!InternetWriteFile: BOOL f(HINTERNET rcx, LPCVOID lpBuffer rdx, DWORD dwNumberOfBytesToWrite r8d, LPDWORD lpdwNumberOfBytesWritten r9). */
 void fle_imp_InternetWriteFile(void)
 {
-    static const char api[] = "InternetWriteFile";
     int r = slot_of(R[1], 2);
-    char what[60];
+    uint64_t buf = R[2], pwritten = R[9];
+    uint32_t n = (uint32_t)R[8];
 
-    if (r < 0) fle_stop(api, "hFile is not a request handle of this runtime: the page names no error code (decision 0213)");
-    if (R[9] != 0) fle_st(R[9], 4, 0);
-    ent[r].body_bytes += (uint32_t)R[8];
-    snprintf(what, sizeof what, "bytes=%u", (unsigned)R[8]);
-    bad_state(api, r, what);
+    if (r < 0 || ent[r].state != REQ_WRITING) {
+        if (pwritten != 0) fle_st(pwritten, 4, 0);
+        fle_set_last_error(r < 0 ? ERR_INVALID_HANDLE : ERR_INTERNET_INCORRECT_STATE);
+        R[0] = 0;
+        return;
+    }
+    if (n > 0u && buf == 0) {
+        if (pwritten != 0) fle_st(pwritten, 4, 0);
+        fle_set_last_error(ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (n > 0u && !body_append(&ent[r], (const uint8_t *)fle_addr(buf, n, 0), n)) {
+        if (pwritten != 0) fle_st(pwritten, 4, 0);
+        fle_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        R[0] = 0;
+        return;
+    }
+    if (pwritten != 0) fle_st(pwritten, 4, n);
+    R[0] = 1;
 }
 
 /* wininet!HttpEndRequestW: BOOL f(HINTERNET rcx, LPINTERNET_BUFFERSW lpBuffersOut rdx, DWORD dwFlags r8d, DWORD_PTR dwContext r9). */
 void fle_imp_HttpEndRequestW(void)
 {
-    static const char api[] = "HttpEndRequestW";
     int r = slot_of(R[1], 2);
-    char what[80];
 
-    if (r < 0) fle_stop(api, "hRequest is not a request handle of this runtime: the page names no error code (decision 0213)");
-    snprintf(what, sizeof what, "body-bytes-written=%llu", (unsigned long long)ent[r].body_bytes);
-    bad_state(api, r, what);
+    if (r < 0) {
+        fle_set_last_error(ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    R[0] = execute_request("HttpEndRequestW", &ent[r]) ? 1u : 0u;
 }
 
-static void query_info(const char *api)
+static int ci_eq_n(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
+    }
+    return 1;
+}
+
+static int find_resp_header(const act1_ent *e, const char *name, char *out, size_t cap)
+{
+    const char *p = e->resp_headers;
+    size_t nlen = strlen(name);
+
+    if (!p) return 0;
+    while (*p) {
+        const char *eol = strstr(p, "\r\n");
+        size_t linelen = eol ? (size_t)(eol - p) : strlen(p);
+        const char *colon = memchr(p, ':', linelen);
+
+        if (colon && (size_t)(colon - p) == nlen && ci_eq_n(p, name, nlen)) {
+            const char *v = colon + 1;
+            size_t vlen = linelen - (size_t)(v - p);
+            while (vlen > 0 && (*v == ' ' || *v == '\t')) {
+                v++;
+                vlen--;
+            }
+            if (vlen >= cap) vlen = cap - 1u;
+            memcpy(out, v, vlen);
+            out[vlen] = 0;
+            return 1;
+        }
+        if (!eol) break;
+        p = eol + 2;
+    }
+    return 0;
+}
+
+static const char *header_name_for_level(uint32_t level)
+{
+    switch (level) {
+    case HTTP_QUERY_CONTENT_TYPE:    return "content-type";
+    case HTTP_QUERY_CONTENT_LENGTH:  return "content-length";
+    case HTTP_QUERY_DATE:            return "date";
+    case HTTP_QUERY_LAST_MODIFIED:   return "last-modified";
+    case HTTP_QUERY_LOCATION:        return "location";
+    case HTTP_QUERY_SERVER:          return "server";
+    case HTTP_QUERY_SET_COOKIE:      return "set-cookie";
+    case HTTP_QUERY_CONTENT_DISP:    return "content-disposition";
+    case HTTP_QUERY_CACHE_CONTROL:   return "cache-control";
+    case HTTP_QUERY_ETAG:            return "etag";
+    default:                         return NULL;
+    }
+}
+
+static void query_info_impl(const char *api, int wide)
 {
     int r = slot_of(R[1], 2);
-    char what[80];
+    uint32_t raw_level = (uint32_t)R[2];
+    uint32_t level = raw_level & 0xFFFFu;
+    int as_num = (raw_level & HTTP_QUERY_FLAG_NUMBER) != 0u;
+    uint64_t pbuf = R[8], plen = R[9];
+    uint32_t cap;
+    char val[4096];
+    size_t vlen = 0;
 
-    if (r < 0) fle_stop(api, "hRequest is not a request handle of this runtime: the page names no error code (decision 0213)");
-    snprintf(what, sizeof what, "info-level=%#x", (unsigned)R[2]);
-    bad_state(api, r, what);
+    if (r < 0 || plen == 0) {
+        fle_set_last_error(r < 0 ? ERR_INVALID_HANDLE : ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    if (ent[r].state == REQ_WRITING || ent[r].state == REQ_OPEN) {
+        if (!execute_request(api, &ent[r])) {
+            R[0] = 0;
+            return;
+        }
+    }
+    if (ent[r].state != REQ_DONE) {
+        fle_set_last_error(ERR_INTERNET_INCORRECT_STATE);
+        R[0] = 0;
+        return;
+    }
+    cap = (uint32_t)fle_ld(plen, 4);
+
+    if (as_num) {
+        uint32_t num = 0;
+        if (level == HTTP_QUERY_STATUS_CODE) {
+            num = ent[r].resp_status;
+        } else if (level == HTTP_QUERY_CONTENT_LENGTH) {
+            num = ent[r].resp_body_len;
+        } else {
+            const char *hname = header_name_for_level(level);
+            if (!hname || !find_resp_header(&ent[r], hname, val, sizeof val)) {
+                fle_set_last_error(ERR_HTTP_HEADER_NOT_FOUND);
+                R[0] = 0;
+                return;
+            }
+            num = (uint32_t)strtoul(val, NULL, 10);
+        }
+        if (pbuf == 0 || cap < 4u) {
+            fle_st(plen, 4, 4u);
+            fle_set_last_error(ERR_INSUFFICIENT_BUFFER);
+            R[0] = 0;
+            return;
+        }
+        fle_st(pbuf, 4, num);
+        fle_st(plen, 4, 4u);
+        R[0] = 1;
+        return;
+    }
+
+    if (level == HTTP_QUERY_STATUS_CODE) {
+        snprintf(val, sizeof val, "%u", (unsigned)ent[r].resp_status);
+        vlen = strlen(val);
+    } else if (level == HTTP_QUERY_STATUS_TEXT) {
+        snprintf(val, sizeof val, "%s", ent[r].resp_status >= 200u && ent[r].resp_status < 300u ? "OK" : "Error");
+        vlen = strlen(val);
+    } else if (level == HTTP_QUERY_CONTENT_LENGTH) {
+        snprintf(val, sizeof val, "%u", (unsigned)ent[r].resp_body_len);
+        vlen = strlen(val);
+    } else if (level == HTTP_QUERY_RAW_HEADERS_CRLF || level == HTTP_QUERY_RAW_HEADERS) {
+        int n = snprintf(val, sizeof val, "HTTP/1.1 %u OK\r\n%s\r\n", (unsigned)ent[r].resp_status, ent[r].resp_headers ? ent[r].resp_headers : "");
+        vlen = n > 0 ? ((size_t)n < sizeof val ? (size_t)n : sizeof val - 1u) : 0u;
+        if (level == HTTP_QUERY_RAW_HEADERS) {
+            /* Replace \r\n with NUL separators + double-NUL terminator */
+            size_t wi = 0;
+            for (size_t ri = 0; ri < vlen; ri++) {
+                if (val[ri] == '\r' && ri + 1u < vlen && val[ri + 1u] == '\n') {
+                    val[wi++] = '\0';
+                    ri++;
+                } else {
+                    val[wi++] = val[ri];
+                }
+            }
+            val[wi] = '\0';
+            vlen = wi;
+        }
+    } else if (level == HTTP_QUERY_CUSTOM) {
+        char *cname = NULL;
+        if (pbuf == 0 || cap == 0u) {
+            fle_set_last_error(ERR_INVALID_PARAMETER);
+            R[0] = 0;
+            return;
+        }
+        if (wide) {
+            cname = utf16_to_utf8_alloc(pbuf, cap / 2u, NULL);
+        } else {
+            size_t cl = 0;
+            while (cl < cap && (uint8_t)fle_ld(pbuf + cl, 1) != 0) cl++;
+            cname = malloc(cl + 1u);
+            if (cname) {
+                for (size_t i = 0; i < cl; i++) cname[i] = (char)fle_ld(pbuf + i, 1);
+                cname[cl] = 0;
+            }
+        }
+        if (!cname || !find_resp_header(&ent[r], cname, val, sizeof val)) {
+            free(cname);
+            fle_set_last_error(ERR_HTTP_HEADER_NOT_FOUND);
+            R[0] = 0;
+            return;
+        }
+        free(cname);
+        vlen = strlen(val);
+    } else {
+        const char *hname = header_name_for_level(level);
+        if (!hname || !find_resp_header(&ent[r], hname, val, sizeof val)) {
+            fle_set_last_error(ERR_HTTP_HEADER_NOT_FOUND);
+            R[0] = 0;
+            return;
+        }
+        vlen = strlen(val);
+    }
+
+    if (wide) {
+        uint32_t need_bytes = (uint32_t)((vlen + 1u) * 2u);
+        if (pbuf == 0 || cap < need_bytes) {
+            fle_st(plen, 4, need_bytes);
+            fle_set_last_error(ERR_INSUFFICIENT_BUFFER);
+            R[0] = 0;
+            return;
+        }
+        for (size_t i = 0; i < vlen; i++) fle_st(pbuf + 2u * i, 2, (uint8_t)val[i]);
+        fle_st(pbuf + 2u * vlen, 2, 0);
+        fle_st(plen, 4, (uint32_t)(vlen * 2u));
+    } else {
+        uint32_t need_bytes = (uint32_t)(vlen + 1u);
+        if (pbuf == 0 || cap < need_bytes) {
+            fle_st(plen, 4, need_bytes);
+            fle_set_last_error(ERR_INSUFFICIENT_BUFFER);
+            R[0] = 0;
+            return;
+        }
+        if (vlen > 0u) memcpy((void *)fle_addr(pbuf, vlen, 1), val, vlen);
+        fle_st(pbuf + vlen, 1, 0);
+        fle_st(plen, 4, (uint32_t)vlen);
+    }
+    R[0] = 1;
 }
 
 /* wininet!HttpQueryInfoW / HttpQueryInfoA: BOOL f(HINTERNET rcx, DWORD dwInfoLevel edx, LPVOID lpBuffer r8, LPDWORD lpdwBufferLength r9, LPDWORD lpdwIndex [5]). */
-void fle_imp_HttpQueryInfoW(void) { query_info("HttpQueryInfoW"); }
-void fle_imp_HttpQueryInfoA(void) { query_info("HttpQueryInfoA"); }
+void fle_imp_HttpQueryInfoW(void) { query_info_impl("HttpQueryInfoW", 1); }
+void fle_imp_HttpQueryInfoA(void) { query_info_impl("HttpQueryInfoA", 0); }
 
 /* wininet!InternetReadFile: BOOL f(HINTERNET rcx, LPVOID lpBuffer rdx, DWORD dwNumberOfBytesToRead r8d, LPDWORD lpdwNumberOfBytesRead r9). */
 void fle_imp_InternetReadFile(void)
 {
     static const char api[] = "InternetReadFile";
     int r = slot_of(R[1], 2);
-    char what[60];
+    uint64_t pbuf = R[2], pread = R[9];
+    uint32_t want = (uint32_t)R[8];
+    uint32_t avail, chunk;
+    int got;
 
-    if (r < 0) fle_stop(api, "hFile is not a request handle of this runtime: the page names no error code (decision 0213)");
-    if (R[9] != 0) fle_st(R[9], 4, 0);
-    snprintf(what, sizeof what, "want=%u", (unsigned)R[8]);
-    bad_state(api, r, what);
+    if (pread != 0) fle_st(pread, 4, 0);
+    if (r < 0) {
+        fle_set_last_error(ERR_INVALID_HANDLE);
+        R[0] = 0;
+        return;
+    }
+    if (ent[r].state == REQ_WRITING || ent[r].state == REQ_OPEN) {
+        if (!execute_request(api, &ent[r])) {
+            R[0] = 0;
+            return;
+        }
+    }
+    if (ent[r].state != REQ_DONE) {
+        fle_set_last_error(ERR_INTERNET_INCORRECT_STATE);
+        R[0] = 0;
+        return;
+    }
+    if (want == 0u || ent[r].read_pos >= ent[r].resp_body_len) {
+        R[0] = 1;
+        return;
+    }
+    if (pbuf == 0) {
+        fle_set_last_error(ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
+    avail = ent[r].resp_body_len - ent[r].read_pos;
+    chunk = want < avail ? want : avail;
+    got = fle_js_http_read(ent[r].js_handle, ent[r].read_pos, (uint8_t *)fle_addr(pbuf, chunk, 1), chunk);
+    if (got < 0) {
+        fle_set_last_error(ERR_INTERNET_CANNOT_CONNECT);
+        R[0] = 0;
+        return;
+    }
+    ent[r].read_pos += (uint32_t)got;
+    if (pread != 0) fle_st(pread, 4, (uint32_t)got);
+    R[0] = 1;
 }
 
 /* wininet!InternetGetLastResponseInfoW: BOOL f(LPDWORD lpdwError rcx, LPWSTR lpszBuffer rdx, LPDWORD lpdwBufferLength r8). */
 void fle_imp_InternetGetLastResponseInfoW(void)
 {
-    static const char api[] = "InternetGetLastResponseInfoW";
-
-    if (R[1] == 0 || R[8] == 0) fle_stop(api, "lpdwError or lpdwBufferLength is NULL: the page gives no behaviour (decision 0213)");
+    if (R[1] == 0 || R[8] == 0) {
+        fle_set_last_error(ERR_INVALID_PARAMETER);
+        R[0] = 0;
+        return;
+    }
     fle_st(R[1], 4, 0);
-    if (R[2] != 0 && (uint32_t)fle_ld(R[8], 4) >= 1) fle_st(R[2], 2, 0);
+    if (R[2] != 0 && (uint32_t)fle_ld(R[8], 4) >= 1u) fle_st(R[2], 2, 0);
     fle_st(R[8], 4, 0);
     R[0] = 1;
-    note(api, "-> TRUE, error 0, empty text (no server has answered; S-act1-lastresp-empty, unsourced)");
 }
 
-/* Called by fle_wininet.c's InternetOpenUrlW (a weak reference; decision 0132 answers it with ERROR_INTERNET_NAME_NOT_RESOLVED): one record with the URL, its query values replaced by their lengths. */
 void fle_act1_note_open_url(uint64_t url, uint64_t headers, uint32_t flags)
 {
-    char u[400], red[440], *p, *q;
+    char *u8 = utf16_to_utf8_alloc(url, 0xFFFFFFFFu, NULL);
+    char red[260];
 
-    wide_to_ascii(u, sizeof u, url, 0xFFFFFFFFu);
-    p = strstr(u, "://");
-    q = p ? strchr(p + 3, '/') : NULL;
-    if (q) {
-        char host[160];
-        size_t hl = (size_t)(q - (p + 3)) < sizeof host - 1 ? (size_t)(q - (p + 3)) : sizeof host - 1;
-        memcpy(host, p + 3, hl);
-        host[hl] = 0;
-        redact_obj(red, sizeof red, q);
-        note("InternetOpenUrlW", "scheme=%.*s\thost=%s\tobject=%s\theaders=%s\tflags=%#x\t-> NULL, last error 12007 (decision 0132)", (int)(p - u), u, host, red, headers ? "given" : "NULL", (unsigned)flags);
-    } else {
-        note("InternetOpenUrlW", "url-without-path (%zu chars)\theaders=%s\tflags=%#x\t-> NULL, last error 12007 (decision 0132)", strlen(u), headers ? "given" : "NULL", (unsigned)flags);
-    }
+    redact_url(red, sizeof red, u8 ? u8 : "");
+    free(u8);
+    note("InternetOpenUrlW", "url=%s\theaders=%s\tflags=%#x", red, headers ? "given" : "NULL", (unsigned)flags);
 }
 
 int fle_act1_close_handle(uint64_t h)
 {
-    int k;
+    int k = slot_of(h, 0);
 
-    if (h <= FLE_ACT1_HANDLE_BASE || (h - FLE_ACT1_HANDLE_BASE) % 4u) return 0;
-    k = (int)((h - FLE_ACT1_HANDLE_BASE) / 4u - 1u);
-    if ((unsigned)k >= ent_n || !ent[k].live) return 0;
-    ent[k].live = 0;
-    note("InternetCloseHandle", "kind=%s\thost=%s\t-> TRUE", ent[k].kind == 1 ? "connection" : "request", ent[k].kind == 1 ? ent[k].host : ent[ent[k].parent].host);
+    if (k < 0) return 0;
+    ent_free_fields(&ent[k]);
     return 1;
 }

@@ -60,7 +60,12 @@ export async function openBrowser(workDir, name) {
       if (r.exceptionDetails) throw new Error('evaluate: ' + JSON.stringify(r.exceptionDetails).slice(0, 800));
       return r.result.value;
     };
-    const goto = async (url) => { await S('Page.navigate', { url }); };
+    const goto = async (url) => {
+      if (url.startsWith('http://') || url.startsWith('https://')) {
+        await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: new URL(url).origin, browserContextId });
+      }
+      await S('Page.navigate', { url });
+    };
     const waitFor = async (expr, ms = 60000, label = expr) => {
       const t0 = Date.now();
       for (;;) {
