@@ -145,7 +145,7 @@ jobs:
           git config user.email "signature-studio-worker[bot]@users.noreply.github.com"
           git config commit.gpgsign false
           git checkout -B "agent/issue-$ISSUE" origin/main
-          if git fetch origin "refs/heads/agent/issue-$ISSUE:refs/remotes/origin/agent/issue-$ISSUE" 2>/dev/null; then
+          if git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/agent/issue-$ISSUE:refs/remotes/origin/agent/issue-$ISSUE" 2>/dev/null; then
             git merge --no-edit --no-gpg-sign "origin/agent/issue-$ISSUE" || { git merge --abort; git checkout -B "agent/issue-$ISSUE" origin/main; }
           fi
           pr_num=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty')
@@ -303,7 +303,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           branch="agent/issue-$ISSUE"
-          git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
           gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.body // ""' > "$RUNNER_TEMP/spec.md"
           rc=0
           node tools/harness-v2/diff-review.mjs --base origin/main --head "origin/$branch" --spec "$RUNNER_TEMP/spec.md" --strict > "$RUNNER_TEMP/review.md" || rc=$?

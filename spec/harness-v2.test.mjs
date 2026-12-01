@@ -39,6 +39,7 @@ import {
   evaluateAutoMerge,
   extractEnforcedBranchChecks,
   isCodeQlCheck,
+  touchesReviewGateFiles,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
   MAX_INSTRUCTIONS_CHARS,
@@ -845,7 +846,7 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   });
   assert.equal(waitingApp.action, 'wait');
 
-  // App PR with all CI + E2E + Perf + LLM green, ONLY CodeQL still running -> arm-auto when code_scanning enforces CodeQL, wait when unverified
+  // App PR with all CI + E2E + Perf + LLM green, ONLY CodeQL still running -> arm-auto when code_scanning enforces CodeQL or rules are unavailable (null)
   const codeScanningOnly = extractEnforcedBranchChecks([
     { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
   ]);
@@ -873,7 +874,7 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   });
   assert.equal(armCodeQl.action, 'arm-auto');
 
-  const waitCodeQlUnverified = evaluateAutoMerge({
+  const armCodeQlUnverified = evaluateAutoMerge({
     pr: basePr,
     files: ['app/src/main.ts'],
     reviews: approvedReview,
@@ -882,9 +883,10 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
       okRun(CHECK_LLM_REVIEW, 2),
       ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
       { id: 99, name: 'CodeQL', status: 'in_progress', conclusion: null },
+      { id: 101, name: 'Analyze (rust)', status: 'queued', conclusion: null },
     ],
   });
-  assert.equal(waitCodeQlUnverified.action, 'wait');
+  assert.equal(armCodeQlUnverified.action, 'arm-auto');
 
   // Engine PR requires engine-build + engine E2E + Perf Gate before merge-now
   const engineReady = evaluateAutoMerge({
@@ -923,6 +925,26 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   assert.equal(protectedHarnessSkip.action, 'skip');
   assert.match(protectedHarnessSkip.reason, /protected/);
 
+  // PRs modifying pr-review.yml or mint-app-token.sh MUST skip even when auto-merge label is set
+  assert.equal(touchesReviewGateFiles(['.github/workflows/pr-review.yml']), true);
+  assert.equal(touchesReviewGateFiles([{ filename: 'tools/harness-v2/mint-app-token.sh' }]), true);
+  assert.equal(touchesReviewGateFiles(['app/src/main.ts']), false);
+  for (const reviewGateFile of ['.github/workflows/pr-review.yml', 'tools/harness-v2/mint-app-token.sh']) {
+    const reviewGateSkip = evaluateAutoMerge({
+      pr: { ...basePr, user: { login: 'pycabbage' }, head: { ...basePr.head, ref: 'harness/update-review' }, labels: ['auto-merge'] },
+      files: [reviewGateFile],
+      reviews: approvedReview,
+      checkRuns: [
+        okRun(CHECK_TIER0, 1),
+        okRun(CHECK_LLM_REVIEW, 2),
+        ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+        okRun('CodeQL', 99),
+      ],
+    });
+    assert.equal(reviewGateSkip.action, 'skip');
+    assert.match(reviewGateSkip.reason, /review\/token-minting/);
+  }
+
   // CodeQL matrix Analyze (*) checks must be recognized by isCodeQlCheck and arm-auto rather than deadlocking in wait
   for (const name of ['CodeQL', 'Analyze (actions)', 'Analyze (c-cpp)', 'Analyze (javascript-typescript)', 'Analyze (rust)']) {
     assert.equal(isCodeQlCheck(name), true, `${name} should be recognized as CodeQL`);
@@ -931,8 +953,8 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
     assert.equal(isCodeQlCheck(name), false, `${name} should NOT be treated as CodeQL`);
   }
 
-  // Pending Analyze (*) MUST wait fail-closed unless verified in branch ruleset required_status_checks
-  const waitAnalyzeUnenforced = evaluateAutoMerge({
+  // Pending Analyze (*) arms auto-merge when code_scanning enforces CodeQL; waits fail-closed only when ruleset explicitly excludes CodeQL
+  const armAnalyzeCodeScanning = evaluateAutoMerge({
     pr: basePr,
     files: ['app/src/main.ts'],
     reviews: approvedReview,
@@ -946,7 +968,22 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
     ],
     enforcedChecks: codeScanningOnly,
   });
-  assert.equal(waitAnalyzeUnenforced.action, 'wait');
+  assert.equal(armAnalyzeCodeScanning.action, 'arm-auto');
+
+  const waitCodeQlExplicitlyUnenforced = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      { id: 99, name: 'CodeQL', status: 'in_progress', conclusion: null },
+      { id: 101, name: 'Analyze (rust)', status: 'queued', conclusion: null },
+    ],
+    enforcedChecks: { hasCodeScanningCodeQl: false, requiredContexts: new Set([CHECK_TIER0]) },
+  });
+  assert.equal(waitCodeQlExplicitlyUnenforced.action, 'wait');
 
   const armAnalyzeMatrix = evaluateAutoMerge({
     pr: basePr,

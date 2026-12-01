@@ -76,6 +76,7 @@ jobs:
           name: pr-review-${{ github.event.pull_request.number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-out
           retention-days: 7
+          overwrite: true
       - run: test "$(jq -r .verdict "$RUNNER_TEMP/review-out/verdict.json")" = "APPROVE"
 
   submit-review:
@@ -89,6 +90,7 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       APP_CLIENT_ID: ${{ secrets.GH_REVIEW_APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.GH_REVIEW_APP_PEM }}
       APP_INSTALLATION_ID: ${{ vars.GH_REVIEW_APP_INSTALLATION_ID }}
@@ -115,10 +117,9 @@ jobs:
           export GIT_CONFIG_GLOBAL GH_CONFIG_DIR
           GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL)
           GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
-          if [ "$verdict" = "APPROVE" ]; then
-            gh pr review "$PR_NUMBER" --repo "$GH_REPO" --approve --body-file "$RUNNER_TEMP/review-in/review-body.md"
-          else
-            gh pr review "$PR_NUMBER" --repo "$GH_REPO" --request-changes --body-file "$RUNNER_TEMP/review-in/review-body.md"
+          event=REQUEST_CHANGES; [ "$verdict" = "APPROVE" ] && event=APPROVE
+          jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id:$c,event:$e,body:.}' "$RUNNER_TEMP/review-in/review-body.md" | gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null
+          if [ "$verdict" != "APPROVE" ]; then
             [ -z "$linked" ] || gh issue comment "$linked" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER: $(jq -r .summary "$RUNNER_TEMP/review-in/verdict.json")"
             exit 1
           fi

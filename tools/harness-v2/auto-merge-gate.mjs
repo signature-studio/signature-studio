@@ -33,11 +33,19 @@ export const APP_E2E_CHECKS = [
 const FAILING_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'stale']);
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/'];
+const REVIEW_GATE_FILES = new Set(['.github/workflows/pr-review.yml', 'tools/harness-v2/mint-app-token.sh']);
 
 export function touchesProtectedHarness(files = []) {
   return files.some((f) => {
     const name = typeof f === 'string' ? f : String(f?.filename ?? '');
     return PROTECTED_AUTOMERGE_PREFIXES.some((prefix) => name.startsWith(prefix));
+  });
+}
+
+export function touchesReviewGateFiles(files = []) {
+  return files.some((f) => {
+    const name = typeof f === 'string' ? f : String(f?.filename ?? '');
+    return REVIEW_GATE_FILES.has(name);
   });
 }
 
@@ -168,6 +176,9 @@ export function evaluateAutoMerge({
   if (!isWorkerPr && !labels.has(AUTO_MERGE_LABEL)) {
     return { action: 'skip', reason: `non-worker PR (${author}) without ${AUTO_MERGE_LABEL} label` };
   }
+  if (touchesReviewGateFiles(files)) {
+    return { action: 'skip', reason: 'PR modifies review/token-minting harness; requires human merge' };
+  }
   if (!labels.has(AUTO_MERGE_LABEL) && touchesProtectedHarness(files)) {
     return { action: 'skip', reason: 'PR touches protected CI/harness surface; requires human merge' };
   }
@@ -193,10 +204,10 @@ export function evaluateAutoMerge({
     if (isAutoMergeCheck(name, selfCheckName)) continue;
     if (run.status !== 'completed') {
       if (isCodeQlCheck(name)) {
-        const isMatrixAnalyze = /^Analyze \([^)]+\)$/i.test(String(name).trim());
         const enforced =
-          Boolean(enforcedChecks?.requiredContexts?.has(name)) ||
-          (!isMatrixAnalyze && Boolean(enforcedChecks?.hasCodeScanningCodeQl));
+          enforcedChecks == null ||
+          Boolean(enforcedChecks.requiredContexts?.has(name)) ||
+          Boolean(enforcedChecks.hasCodeScanningCodeQl);
         if (enforced) pendingCodeQl.push(name);
         else pendingNonCodeQl.push(name);
       } else {
@@ -284,14 +295,13 @@ function main(argv) {
   const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`);
   const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs');
   const baseRef = String(pr.base?.ref ?? 'main');
-  let branchRules = [];
+  let enforcedChecks = null;
   try {
-    branchRules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`);
+    const branchRules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`);
+    enforcedChecks = extractEnforcedBranchChecks(branchRules);
   } catch (err) {
     process.stderr.write(`auto-merge-gate: failed to read branch rules for ${baseRef}: ${err?.message ?? err}\n`);
-    branchRules = [];
   }
-  const enforcedChecks = extractEnforcedBranchChecks(branchRules);
 
   const decision = evaluateAutoMerge({ pr, files, reviews, checkRuns, selfCheckName, enforcedChecks });
   console.log(JSON.stringify(decision, null, 2));
