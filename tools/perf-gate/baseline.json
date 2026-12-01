@@ -249,7 +249,8 @@
       "unit": "%"
     },
     "asioOver100": {
-      "absMax": 0,
+      "absMaxGpu": 0,
+      "absMaxSw": 10,
       "unit": "quanta"
     },
     "uiBusyPct": {

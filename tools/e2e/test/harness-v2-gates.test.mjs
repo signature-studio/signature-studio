@@ -201,13 +201,27 @@ test('perceptual.mjs: catches drag inertia tail, low active present FPS, top/lef
   );
 });
 
-test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/ lazy prefetch while counting real failures', () => {
+test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/ and /_wv2/ reload prefetch while counting real failures', () => {
   assert.equal(
     shouldCountRequestFailed({
       url: 'http://127.0.0.1:37567/assets/fl-Oz/effects.fruity-panomatic.11840000.wasm',
       errorText: 'net::ERR_ABORTED',
     }),
     false,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:37567/_wv2/sounds.cloud.image-line.com/_next/data/abc/fl-studio.json',
+      errorText: 'net::ERR_ABORTED',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:37567/_wv2/sounds.cloud.image-line.com/_next/data/abc/fl-studio.json',
+      errorText: 'net::ERR_BLOCKED_BY_CSP',
+    }),
+    true,
   );
   assert.equal(
     shouldCountRequestFailed({
