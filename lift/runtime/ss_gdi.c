@@ -3753,8 +3753,9 @@ int32_t ss_gdi_cursor_display_count(void) { return show_count; }
 
 /* The memory-DC answer of gdi32!GetDeviceCaps (decision 0111, OPTIONAL: ss_gdc.c calls it only when the hook of g1-optional-getdevicecaps.diff is applied). Learn (CreateCompatibleBitmap, memory DCs): the bitmap
  * selected into a memory DC gives it its colour format ("an array large enough to store color information", the format of the bitmap); Learn (GetDeviceCaps): BITSPIXEL "Number of adjacent color bits for each
- * pixel" (16 for a 15 or 16 bit device), PLANES "Number of color planes". READING: a memory DC reports the bits and the planes of the bitmap selected into it. The pages say HORZRES, VERTRES and the others describe the
- * screen: every other index stops by name. Returns 0 when h is not a live memory DC (the caller goes on with its own rules). */
+ * pixel" (16 for a 15 or 16 bit device), PLANES "Number of color planes", LOGPIXELSX / LOGPIXELSY "Number of pixels per logical inch". READING: a memory DC reports the bits and the planes of the bitmap
+ * selected into it, and the virtual screen's LOGPIXELSX / LOGPIXELSY (ss_gdc.h, SS_SCREEN_PX_DPI). The pages say HORZRES, VERTRES and the others describe the screen: every other index stops by name.
+ * Returns 0 when h is not a live memory DC (the caller goes on with its own rules). */
 int ss_gdi_memdc_caps(uint64_t h, uint32_t idx, int32_t *out)
 {
     static const char api[] = "GetDeviceCaps";
@@ -3765,15 +3766,23 @@ int ss_gdi_memdc_caps(uint64_t h, uint32_t idx, int32_t *out)
     if (dc_class(h, &dc) != DCK_MEM) return 0;
     b = live_obj(dc->bmp);
     if (!b || b->kind != SS_GDI_KIND_BITMAP) ss_stop(api, "the bitmap selected into the memory DC is gone");
-    if (idx == 12u) {
+    if (idx == SS_GDC_IDX_BITSPIXEL) {
         *out = (int32_t)b->bm[3];
         return 1;
     }
-    if (idx == 14u) {
+    if (idx == SS_GDC_IDX_PLANES) {
         *out = (int32_t)b->bm[2];
         return 1;
     }
-    snprintf(why, sizeof why, "index %u of a memory DC: the page describes the screen for it (only BITSPIXEL 12 and PLANES 14 are answered, from the bitmap selected into the DC; decision 0111)", (unsigned)idx);
+    if (idx == SS_GDC_IDX_LOGPIXELSX) {
+        *out = SS_GDC_LOGPIXELSX;
+        return 1;
+    }
+    if (idx == SS_GDC_IDX_LOGPIXELSY) {
+        *out = SS_GDC_LOGPIXELSY;
+        return 1;
+    }
+    snprintf(why, sizeof why, "index %u of a memory DC: the page describes the screen for it (only BITSPIXEL 12, PLANES 14, LOGPIXELSX 88 and LOGPIXELSY 90 are answered; decision 0111)", (unsigned)idx);
     ss_stop(api, why);
 }
 

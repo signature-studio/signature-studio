@@ -1024,6 +1024,525 @@ int main(int argc, char **argv)
 }
 "#;
 
+const C_MEMDC_CAPS_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_gdc.h"
+#include "ss_gdi.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+static int g_expect_stop;
+static jmp_buf g_stop_jmp;
+static char g_stop_api[64];
+static char g_stop_why[512];
+
+void ss_stop(const char *api, const char *why)
+{
+    if (g_expect_stop) {
+        snprintf(g_stop_api, sizeof g_stop_api, "%s", api ? api : "");
+        snprintf(g_stop_why, sizeof g_stop_why, "%s", why ? why : "");
+        longjmp(g_stop_jmp, 1);
+    }
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+int ss_win_api_trace_on(void)
+{
+    return 0;
+}
+
+static int32_t call_get_device_caps(uint64_t hdc, uint32_t idx)
+{
+    R[1] = hdc;
+    R[2] = idx;
+    ss_imp_GetDeviceCaps();
+    return (int32_t)(uint32_t)R[0];
+}
+
+int main(int argc, char **argv)
+{
+    int32_t want_dpi = argc > 1 ? (int32_t)strtol(argv[1], NULL, 10) : 96;
+    uint64_t screen_dc, mem_dc, bmp, old_bmp;
+
+    R[1] = 0;
+    ss_imp_GetDC();
+    screen_dc = R[0];
+    CHECK(screen_dc != 0u);
+
+    R[1] = 0;
+    ss_imp_CreateCompatibleDC();
+    mem_dc = R[0];
+    CHECK(mem_dc != 0u);
+
+    /* Default 1x1 monochrome placeholder bitmap selected into a fresh memory DC. */
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_BITSPIXEL) == 1);
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_PLANES) == 1);
+
+    /* Selecting a screen-compatible bitmap switches BITSPIXEL to 32 while keeping PLANES = 1. */
+    R[1] = screen_dc;
+    R[2] = 4u;
+    R[8] = 4u;
+    ss_imp_CreateCompatibleBitmap();
+    bmp = R[0];
+    CHECK(bmp != 0u);
+
+    R[1] = mem_dc;
+    R[2] = bmp;
+    ss_imp_SelectObject();
+    old_bmp = R[0];
+    CHECK(old_bmp != 0u);
+
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_BITSPIXEL) == SS_GDC_BITSPIXEL);
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_PLANES) == SS_GDC_PLANES);
+
+    /* LOGPIXELSX (88) and LOGPIXELSY (90) on a memory DC report the virtual screen DPI. */
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_LOGPIXELSX) == want_dpi);
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_LOGPIXELSY) == want_dpi);
+    CHECK(call_get_device_caps(screen_dc, SS_GDC_IDX_LOGPIXELSX) == want_dpi);
+    CHECK(call_get_device_caps(screen_dc, SS_GDC_IDX_LOGPIXELSY) == want_dpi);
+
+    /* Unsupported index (8 = HORZRES) on a memory DC still stops by name. */
+    g_expect_stop = 1;
+    if (setjmp(g_stop_jmp) == 0) {
+        (void)call_get_device_caps(mem_dc, SS_GDC_IDX_HORZRES);
+        CHECK(0 && "expected ss_stop for index 8 of a memory DC");
+    }
+    g_expect_stop = 0;
+    CHECK(strcmp(g_stop_api, "GetDeviceCaps") == 0);
+    CHECK(strstr(g_stop_why, "index 8 of a memory DC") != NULL);
+
+    R[1] = mem_dc;
+    R[2] = old_bmp;
+    ss_imp_SelectObject();
+    R[1] = mem_dc;
+    ss_imp_DeleteDC();
+    CHECK(R[0] == 1u);
+    R[1] = bmp;
+    ss_imp_DeleteObject();
+    CHECK(R[0] == 1u);
+    R[1] = 0;
+    R[2] = screen_dc;
+    ss_imp_ReleaseDC();
+    CHECK(R[0] == 1u);
+    return 0;
+}
+"#;
+
+const C_ILVIDEO_WEAK_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+#include "ss_thread.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static int g_load_bitmap_called;
+
+int ss_modules_try_proc(uint64_t va);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+void ss_imp_ILVideo_LoadBitmap(void)
+{
+    g_load_bitmap_called++;
+    R[0] = 1u;
+}
+
+static uint16_t *to_utf16(const char *s, uint16_t *buf, size_t cap)
+{
+    size_t n = strlen(s);
+    CHECK(n + 1u <= cap);
+    for (size_t i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+    return buf;
+}
+
+int main(void)
+{
+    uint16_t wpath[256];
+    uint64_t mod, proc_bmp, proc_open;
+
+    /* ss_thread.c is NOT linked here: ss_thread_defer_slice must resolve to NULL via weak linkage. */
+    CHECK(ss_thread_defer_slice == NULL);
+
+    to_utf16("C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ffmpeg\\x64\\ilvideo_x64.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    mod = R[0];
+    CHECK(mod != 0u);
+
+    R[1] = mod;
+    R[2] = (uint64_t)(uintptr_t)"ILVideo_LoadBitmap";
+    ss_imp_GetProcAddress();
+    proc_bmp = R[0];
+    CHECK(proc_bmp != 0u);
+    CHECK(ss_modules_try_proc(proc_bmp) == 1);
+    CHECK(g_load_bitmap_called == 1);
+
+    R[1] = mod;
+    R[2] = (uint64_t)(uintptr_t)"ILVideo_openFile";
+    ss_imp_GetProcAddress();
+    proc_open = R[0];
+    CHECK(proc_open != 0u);
+    CHECK(ss_modules_try_proc(proc_open) == 1);
+    CHECK(R[0] == 1u);
+
+    return 0;
+}
+"#;
+
+const C_ILVIDEO_THREAD_HARNESS: &str = r#"
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_dispatch.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_x87ctl.h"
+#include "ss_callback.h"
+#include "ss_sys.h"
+#include "ss_event.h"
+#include "ss_vfs.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+#include "ss_thread.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+static uint64_t g_stack[32];
+static uint32_t g_last_err;
+static uint64_t g_vclock_ticks = SS_CLOCK_START_MS * SS_TICKS_PER_MS;
+static unsigned g_cb_depth = 1u;
+static double g_now_ms = 50.0;
+
+extern int __real_pthread_mutex_unlock(pthread_mutex_t *m);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    return 0;
+}
+
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+void ss_callback_depth_set(unsigned d) { g_cb_depth = d; }
+
+uint64_t ss_sys_clock_ticks(void) { return g_vclock_ticks; }
+void ss_sys_clock_advance_to(uint64_t ticks)
+{
+    if (ticks > g_vclock_ticks) g_vclock_ticks = ticks;
+}
+int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
+{
+    (void)addr;
+    (void)thread;
+    return 1;
+}
+
+int ss_event_wait_state(uint64_t h, int consume)
+{
+    (void)h;
+    (void)consume;
+    return -1;
+}
+int ss_event_wait_os(uint64_t h, uint32_t ms)
+{
+    (void)h;
+    (void)ms;
+    return -1;
+}
+uint32_t *ss_event_multi_futex(uint32_t **waiters_out)
+{
+    if (waiters_out) *waiters_out = NULL;
+    return NULL;
+}
+
+void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
+
+void ss_imp_VirtualAlloc(void)
+{
+    size_t sz = (size_t)R[2];
+    R[0] = (uint64_t)(uintptr_t)calloc(1, sz ? sz : 4096u);
+}
+
+void ss_imp_VirtualFree(void)
+{
+    R[0] = 1u;
+}
+
+void ss_imp_ILVideo_LoadBitmap(void)
+{
+    R[0] = 1u;
+}
+
+double ss_audio_now_ms(void)
+{
+    return g_now_ms;
+}
+
+int ss_audio_paced(void)
+{
+    return 1;
+}
+
+static uint16_t *to_utf16(const char *s, uint16_t *buf, size_t cap)
+{
+    size_t n = strlen(s);
+    CHECK(n + 1u <= cap);
+    for (size_t i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+    return buf;
+}
+
+int main(void)
+{
+    static const char *const ilvideo_exports[21] = {
+        "ILVideo_LoadBitmap",
+        "ILVideo_openFile",
+        "ILVideo_encoderOpenFile",
+        "ILVideo_createDecoder",
+        "ILVideo_destroyDecoder",
+        "ILVideo_closeFile",
+        "ILVideo_startDecoder",
+        "ILVideo_stopDecoder",
+        "ILVideo_setPlaybackPosition",
+        "ILVideo_getPlaybackPosition",
+        "ILVideo_isDecoderRunning",
+        "ILVideo_getDLLVersion",
+        "ILVideo_getSMPTETimecode",
+        "ILVideo_isSeeking",
+        "ILVideo_SetOptimalResolution",
+        "ILVideo_hasReachedEnd",
+        "ILVideo_createEncoder",
+        "ILVideo_destroyEncoder",
+        "ILVideo_encoderCloseFile",
+        "ILVideo_SaveBitmap",
+        "ILVideo_GetAudioDuration",
+    };
+    uint16_t wpath[256];
+    uint64_t th, k32, ilv;
+    ss_preempt_stats st;
+
+    CHECK(ss_thread_defer_slice != NULL);
+
+    /* Before CreateThread (preempt_armed == 0), ss_thread_defer_slice() is a no-op. */
+    CHECK(ss_progress_limit == UINT64_MAX);
+    CHECK(ss_loop_limit == UINT64_MAX);
+    ss_thread_defer_slice();
+    CHECK(ss_progress_limit == UINT64_MAX);
+    CHECK(ss_loop_limit == UINT64_MAX);
+
+    /* Arm cooperative preemption by creating a suspended worker thread (nthr == 2). */
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = SS_CREATE_SUSPENDED;
+    g_stack[6] = 0u;
+    R[1] = 0u;
+    R[2] = 0u;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = 0x401000u;
+    R[9] = 0u;
+    ss_imp_CreateThread();
+    th = R[0];
+    CHECK(th != 0u);
+    CHECK(ss_thread_count() == 2u);
+    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
+    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+
+    /* Loading an unrelated module (kernel32.dll) must NOT defer the slice. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    to_utf16("kernel32.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    k32 = R[0];
+    CHECK(k32 != 0u);
+    CHECK(ss_progress_limit == ss_progress_count + 1u);
+    CHECK(ss_loop_limit == ss_loop_count + 1u);
+
+    /* Loading ilvideo_x64.dll by full path defers both dispatch and backedge limits. */
+    g_now_ms = 123.0;
+    to_utf16("C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ffmpeg\\x64\\ilvideo_x64.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    ilv = R[0];
+    CHECK(ilv != 0u);
+    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
+    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+
+    /* Also test bare name "ilvideo_x64.dll" via load_by_name. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    to_utf16("ilvideo_x64.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == ilv);
+    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
+    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+
+    /* Across 21 GetProcAddress lookups on ilvideo_x64.dll, ss_progress_count stays below ss_progress_limit
+     * and ss_progress_slice never fires; even starting at ss_progress_limit - 1, GetProcAddress re-defers. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    for (size_t i = 0; i < 21u; i++) {
+        R[1] = ilv;
+        R[2] = (uint64_t)(uintptr_t)ilvideo_exports[i];
+        ss_imp_GetProcAddress();
+        CHECK(R[0] != 0u);
+        ss_progress_count++;
+        CHECK(ss_progress_count < ss_progress_limit);
+    }
+    ss_thread_preempt_stats(&st);
+    CHECK(st.armed == 1);
+    CHECK(st.slices == 0u);
+    CHECK(st.switches == 0u);
+
+    /* Verify ss_loop_slice does not switch right after defer updated last_sched_ms (dt < min_dt). */
+    g_now_ms = 123.1;
+    ss_loop_count = ss_loop_limit;
+    ss_loop_slice();
+    ss_thread_preempt_stats(&st);
+    CHECK(st.switches == 0u);
+
+    return 0;
+}
+"#;
+
 fn run_c_runtime_suite(suite: &str) {
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
     let pid = std::process::id();
@@ -1094,4 +1613,181 @@ fn ole_load_picture_and_ipicture_render() {
 #[test]
 fn webview2_host_object_dispatch_and_isolation() {
     run_c_runtime_suite("webview2");
+}
+
+fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let tag = dpr.unwrap_or("default");
+    let base = env::temp_dir().join(format!("ss_memdc_caps_{pid}_{tag}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_MEMDC_CAPS_HARNESS).expect("write C memdc caps harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_gdc.c"))
+        .arg(runtime_dir.join("ss_gdi.c"))
+        .arg(runtime_dir.join("ss_raster.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile memdc caps test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg(want_dpi)
+        .env_remove("SS_MONITOR_W")
+        .env_remove("SS_MONITOR_H")
+        .env_remove("SS_MONITOR_DPR");
+    if let Some(val) = dpr {
+        cmd.env("SS_MONITOR_DPR", val);
+    }
+    let run = cmd.output().expect("run compiled memdc caps test");
+
+    assert!(
+        run.status.success(),
+        "memdc caps test ({tag}) failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn memdc_get_device_caps_answers_dpi_and_bitmap_caps() {
+    run_memdc_caps_suite(None, "96");
+    run_memdc_caps_suite(Some("20000"), "192");
+}
+
+#[test]
+fn ilvideo_weak_link_without_ss_thread() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_ilvideo_weak_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_ILVIDEO_WEAK_HARNESS).expect("write C ilvideo weak harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile ilvideo weak test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled ilvideo weak test");
+
+    assert!(
+        run.status.success(),
+        "ilvideo weak test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn ilvideo_load_defers_cooperative_slice() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_ilvideo_thread_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_ILVIDEO_THREAD_HARNESS).expect("write C ilvideo thread harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            "-Wno-clobbered",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_thread.c"))
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .args([
+            "-Wl,--wrap=pthread_mutex_lock",
+            "-Wl,--wrap=pthread_mutex_unlock",
+            "-lpthread",
+            "-lm",
+        ])
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile ilvideo thread test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled ilvideo thread test");
+
+    assert!(
+        run.status.success(),
+        "ilvideo thread test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
 }

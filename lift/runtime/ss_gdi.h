@@ -429,7 +429,7 @@ void ss_imp_LoadBitmapW(void);
  * current position x y, window origin x y, viewport origin x y, brush origin x y, the depth of the DC stack (13 values); 0 for any other handle. A live created pen:
  * 1 and style, width, COLORREF; the number of live created pens. The current cursor of SetCursor (0 = none) and the display count of ShowCursor. The answer of
  * GetDeviceCaps for a live memory DC (the optional hook of decision 0111, not wired to the row by default): 1 and *out for BITSPIXEL (12) and PLANES (14) of the
- * bitmap selected into the DC, a stop by name for any other index, 0 when h is not a live memory DC. */
+ * bitmap selected into the DC or LOGPIXELSX (88) and LOGPIXELSY (90) of the virtual screen, a stop by name for any other index, 0 when h is not a live memory DC. */
 int ss_gdi_dc_attr(uint64_t h, int32_t out[13]);
 int ss_gdi_pen_info(uint64_t h, uint32_t out[3]);
 uint64_t ss_gdi_pen_live_count(void);

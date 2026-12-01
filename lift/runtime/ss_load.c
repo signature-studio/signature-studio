@@ -10,6 +10,7 @@
 #include "ss_load.h"
 #include "ss_realmod.h"
 #include "ss_vfs.h"
+#include "ss_thread.h"
 
 /* Library-loader answers (docs/decisions/0029-apis-a6-a12.md) over the virtual module table of ss_modules.c
  * (decision 0015). Pages: Microsoft Learn LoadLibraryW, LoadLibraryExW, FreeLibrary, SetDllDirectoryW (URLs in
@@ -397,6 +398,7 @@ static void load_with_path(const char *api, const uint16_t *u, size_t n)
                 for (i = 0; i < ss_module_count(); i++) {
                     if (strcmp(name, ss_module_name(i)) == 0) {
                         refs[i]++;
+                        if (ss_thread_defer_slice) ss_thread_defer_slice();
                         R[0] = ss_module_handle(i);
                         return;
                     }
@@ -499,6 +501,7 @@ static void load_by_name(const char *api, const uint16_t *u, size_t n)
     for (i = 0; i < ss_module_count(); i++) {
         if (strcmp(name, ss_module_name(i)) == 0) {
             refs[i]++;
+            if (strcmp(name, "ilvideo_x64.dll") == 0 && ss_thread_defer_slice) ss_thread_defer_slice();
             R[0] = ss_module_handle(i);
             return;
         }

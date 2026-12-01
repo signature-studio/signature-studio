@@ -6,6 +6,7 @@
 #include "ss_modules.h"
 #include "ss_realmod.h"
 #include "ss_env.h"
+#include "ss_thread.h"
 
 /* Virtual module table (decision 0015). The handle of entry i is SS_MODULE_HANDLE_BASE +
  * SS_MODULE_HANDLE_STEP * (i + 1), so the order below fixes the handles: append new names at the
@@ -427,6 +428,7 @@ static uint64_t ss_rt_proc_lookup(const char *mod, const char *name)
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0 || strcmp(mod, "ntdll.dll") == 0))
         return SS_RT_PROC_BASE + (uint64_t)RT_PROC_CAPTURE_STACK * SS_RT_PROC_STEP;
     if (strcmp(mod, "ilvideo_x64.dll") == 0) {
+        if (ss_thread_defer_slice) ss_thread_defer_slice();
         if (ss_imp_ILVideo_LoadBitmap != NULL && strcmp(name, "ILVideo_LoadBitmap") == 0)
             return SS_RT_PROC_BASE + (uint64_t)RT_PROC_ILVIDEO_LOAD_BITMAP * SS_RT_PROC_STEP;
         /* FLEngine's LoadILVideoLibrary (0x66d230) caches the non-NULL HMODULE before checking
