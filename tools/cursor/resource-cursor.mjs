@@ -1,7 +1,7 @@
 // The reference of a cursor of FL's own resources (#1392, decision 0260), read from the PE file and never from the engine: the measurement compares the picture the page shows with it.
 // readPeResourceCursor(file, {name} | {ordinal}): the RT_GROUP_CURSOR of that name (a string) or integer id, its one entry, the RT_CURSOR the entry names (Learn: Resource File Formats, NEWHEADER and RESDIR; the
 // cursor's hot spot is the two WORDs before the DIB; biHeight is twice the height). The pixels follow the decision: AND 0 is the XOR colour, opaque; AND 1 and XOR 0 is transparent (0, 0, 0, 0);
-// AND 1 and XOR not 0 (a screen inversion, which CSS cannot show) is opaque black. A 32-bit XOR with a non-zero alpha byte is drawn with its alpha and the AND mask is ignored (alpha: true; fle_cursor.h). Output: top row first, R, G, B, A.
+// AND 1 and XOR not 0 (a screen inversion, which CSS cannot show) is opaque black. A 32-bit XOR with a non-zero alpha byte is drawn with its alpha and the AND mask is ignored (alpha: true; ss_cursor.h). Output: top row first, R, G, B, A.
 // decodePngRgba(bytes): an 8-bit RGBA PNG (the page's picture, cursor.ts / png.ts) as {width, height, rgba}; filters 0..4 are undone.
 import fs from 'node:fs';
 import zlib from 'node:zlib';

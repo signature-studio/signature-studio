@@ -6,7 +6,7 @@ index af389f3..399fde8 100644
  #include "../../support/intops_p.h"
  #include "../../support/ptrops_p.h"
  
-+extern "C" void fle_b2d_tick(uint32_t units);
++extern "C" void ss_b2d_tick(uint32_t units);
 +
  //! \cond INTERNAL
  //! \addtogroup blend2d_pipeline_reference
@@ -18,7 +18,7 @@ index af389f3..399fde8 100644
      if (CompOp::kOptimizeOpaque && msk == 255) {
        while (h) {
 +        b2d_tick_acc += b2d_row_ticks;
-+        if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
++        if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { ss_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
          compOp.rectStartX(x0);
          dstPtr = compOp.compositeCSpanOpaque(dstPtr, w);
          dstPtr += dstStride;
@@ -29,7 +29,7 @@ index af389f3..399fde8 100644
      else {
        while (h) {
 +        b2d_tick_acc += b2d_row_ticks;
-+        if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
++        if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { ss_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
          compOp.rectStartX(x0);
          dstPtr = compOp.compositeCSpanMasked(dstPtr, w, msk);
          dstPtr += dstStride;
@@ -44,7 +44,7 @@ index af389f3..399fde8 100644
 +    uint32_t b2d_row_ticks = uint32_t(fillData->box.x1) / 128u + 1u;
      for (;;) {
 +      b2d_tick_acc += b2d_row_ticks;
-+      if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
++      if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { ss_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
        uint32_t x1AndType = cmdPtr->_x1AndType;
        uint32_t x = cmdPtr->x0();
  
@@ -60,7 +60,7 @@ index af389f3..399fde8 100644
  
  L_Scanline_Init:
 +      b2d_tick_acc += b2d_row_ticks;
-+      if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { fle_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
++      if (__builtin_expect(b2d_tick_acc >= 4096u, 0)) { ss_b2d_tick(b2d_tick_acc); b2d_tick_acc = 0u; }
        xOff = 0;
        bitWord = 0;
        bitPtrEnd = PtrOps::offset(bitPtr, bitStride);

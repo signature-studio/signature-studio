@@ -78,7 +78,7 @@ const run = (h: FrameHost): void => (h as unknown as { run: () => void }).run();
 
 describe('the engine environment (decision 0182)', () => {
   it('carries the SAME value for both variables, as decimal text', () => {
-    expect(hzEnv(120)).toEqual({ FLE_DWM_HZ: '120', FLE_DISPLAYSETTINGS_FREQUENCY: '120' });
+    expect(hzEnv(120)).toEqual({ SS_DWM_HZ: '120', SS_DISPLAYSETTINGS_FREQUENCY: '120' });
   });
 });
 
@@ -232,7 +232,7 @@ describe('measureFrameRate (a fake frame clock)', () => {
 });
 
 describe('applyHz: the measured rate goes into the engine environment (decision 0182)', () => {
-  const base = (): Record<string, string> => ({ FLE_CALL_FRUITY: '1', FLE_VFS_SEED: '/data/seed/x.tsv' });
+  const base = (): Record<string, string> => ({ SS_CALL_FRUITY: '1', SS_VFS_SEED: '/data/seed/x.tsv' });
   it('the measured rate: both variables, the same value, nothing else changed; the log says how it was measured', () => {
     const env = base();
     const r = applyHz(
@@ -244,7 +244,7 @@ describe('applyHz: the measured rate goes into the engine environment (decision 
       },
       env,
     );
-    expect(env).toEqual({ ...base(), FLE_DWM_HZ: '120', FLE_DISPLAYSETTINGS_FREQUENCY: '120' });
+    expect(env).toEqual({ ...base(), SS_DWM_HZ: '120', SS_DISPLAYSETTINGS_FREQUENCY: '120' });
     expect(r.hz).toBe(120);
     expect(r.warning).toBeNull();
     expect(r.lines[0]?.text).toContain('rounded to 120 Hz');
@@ -253,15 +253,15 @@ describe('applyHz: the measured rate goes into the engine environment (decision 
   it('an unmeasurable page is 60 Hz with a warning line', () => {
     const env = base();
     const r = applyHz({ measuredHz: null, intervals: 3, hz: 60, note: 'only 3 frame intervals were seen' }, env);
-    expect(env.FLE_DWM_HZ).toBe('60');
-    expect(env.FLE_DISPLAYSETTINGS_FREQUENCY).toBe('60');
+    expect(env.SS_DWM_HZ).toBe('60');
+    expect(env.SS_DISPLAYSETTINGS_FREQUENCY).toBe('60');
     expect(r.lines[0]?.level).toBe('warn');
   });
   it('no measurement at all is 60 Hz with a warning line', () => {
     const env = base();
     const r = applyHz(null, env);
     expect(r.hz).toBe(60);
-    expect(env.FLE_DWM_HZ).toBe('60');
+    expect(env.SS_DWM_HZ).toBe('60');
     expect(r.lines[0]?.level).toBe('warn');
   });
 });

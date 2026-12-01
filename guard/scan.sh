@@ -11,10 +11,11 @@ lockf='^ci/artifacts[.]lock$'   # ロックファイルのキー一覧。その 
 cfhost='[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com|[A-Za-z0-9-]+\.workers\.dev'
 pyword='(^|[^[:alnum:]_.-])python3?(\.[0-9]+)*(\.exe)?($|[^[:alnum:]_./\\-]|\\$)'
 mask='add-mask'   # 値を隠す命令(L-031)。ワークフローの中にだけ、規則として見る
-# L-104 Signature Studio 命名正規化 (Phase A): ゲスト PE 境界の allowlist に干渉せず、製品所有の旧 FL 識別子を再導入させない
-flname='fl-studio-web|fl-web-(assets|cache|artifacts)|fl\.cabbagelettuce\.com|FL Studio [Ww]eb|FL Studio asks:|\.flpack([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(fl-Oz|fl-engine-Oz|fl-engine|fl-render|fl-asset(-write)?|fl-probe-|data-fl-webview2|__flWorker|emscripten-fruity-v1|flpack1|flseedp1|FLSEEDP1|FLPK|fle-out|fle-open-url|fleAudioSab|FL_ASSETS_DIR|FL_PERF_LOG|flengine6\.wasm|extract-fl\.mjs|fl-installer|FruityEngine|FruityOptions|FruityHints|--fruity-hints|lastFle|PERF_EXIT_LAST_FLE_MAX)([^A-Za-z0-9_]|$)|/fl/(state|cache|license)([^A-Za-z0-9_]|$)|fle: restart-requested|(["'"'"'`^]|\[err\] )fruity: '
+# L-104 Signature Studio 命名正規化 (Phase A+B): ゲスト PE 境界の allowlist に干渉せず、製品所有の旧 FL 識別子・ファイル名を再導入させない
+flname='fl-studio-web|fl-web-(assets|cache|artifacts)|fl\.cabbagelettuce\.com|FL Studio [Ww]eb|FL Studio asks:|\.flpack([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(fl-Oz|fl-engine-Oz|fl-engine|fl-render|fl-asset(-write)?|fl-probe-|data-fl-webview2|__flWorker|emscripten-fruity-v1|flpack1|flseedp1|FLSEEDP1|FLPK|fle-out|fle-open-url|fleAudioSab|FL_ASSETS_DIR|FL_PERF_LOG|flengine6\.wasm|extract-fl\.mjs|fl-installer|FruityEngine|FruityOptions|FruityHints|--fruity-hints|lastFle|PERF_EXIT_LAST_FLE_MAX|fle_[A-Za-z0-9_]+|FLE_[A-Z0-9_]+|fe-(build|decode|interp|pe|rt-rust|wasmgen)|fe_(build|decode|interp|pe|rt_rust|wasmgen)|--fle-args|rust-fe-build)([^A-Za-z0-9_]|$)|/fl/(state|cache|license)([^A-Za-z0-9_]|$)|fle: restart-requested|(["'"'"'`^]|\[err\] )fruity: '
+flname_path='(^|/)(fle_|fe-|fruity|extract-fl|fl-installer)'
 # L-107 ゼロコストレンダリング: app/src/ 配下でピクセルを JS<->WASM / Main<->Worker 境界へコピーする API を禁止する
-zc_strict='\b(createImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)[[:space:]]*\(|\b(willReadFrequently|fle_b2d_flush)\b|b2d-skia'
+zc_strict='\b(createImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)[[:space:]]*\(|\b(willReadFrequently|(fle|ss)_b2d_flush)\b|b2d-skia'
 zc_imgdata='\b(getImageData|putImageData)[[:space:]]*\(|\bnew[[:space:]]+ImageData[[:space:]]*\('
 w='wrangler[.]jsonc'   # wrangler の設定ファイル(L-032)。名前の語の境界で見る。読むだけの呼び出しは、書きの判定の前に取り除く
 wb="(^|[^A-Za-z0-9_.-])$w"
@@ -81,6 +82,10 @@ for f in "${files[@]}"; do
   case "$f" in
     pm-work/*|docs/*|*.md|guard/scan.sh|spec/guard.test.sh|spec/harness-v2.test.mjs|tools/harness-v2/diff-review.mjs) ;;
     app/*|lift/*|.github/*|ci/*|tools/*|guard/*|spec/*)
+      case "$f" in
+        lift/plugins/fruity-*) ;;
+        *) [[ "$f" =~ $flname_path ]] && rep flname "$f:0" ;;
+      esac
       while read -r l; do rep flname "$f:$l"; done < <(grep -nE -- "$flname" "$f" | cut -d: -f1)
       case "$f" in
         app/index.html|app/src/main.ts|app/src/files/explorer.ts|app/src/ui/*)

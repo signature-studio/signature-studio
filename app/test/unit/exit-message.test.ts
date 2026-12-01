@@ -43,7 +43,7 @@ describe('sanitizeEngineText: home directories and names', () => {
   it('API names, hex addresses and the words of a normal stop message are not touched', () => {
     for (const m of [
       'fle: RaiseException: exception code 0xeedfade, flags 0x1, 8 argument(s) raised; no structured exception handling is modelled, stopped here',
-      'fle: pruned function 0x2001040 was executed (prune list, decision 0168; check the CPUID answer of fle_cpuid.c and calls of ippSetCpuFeatures)',
+      'fle: pruned function 0x2001040 was executed (prune list, decision 0168; check the CPUID answer of ss_cpuid.c and calls of ippSetCpuFeatures)',
       'fle: indirect call to 0x0 from 0x1800a2b10 (and/or a null function pointer)',
       'limit: the guest asked for 3000000000 bytes (read/write)',
     ])
@@ -132,7 +132,7 @@ describe('engineExitMessage: which line says why', () => {
     const rep = [
       'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
       'sigengine: runtime message: fle: unsupported instruction at 0x425030',
-      'sigengine: abort kind: fle_unsupported',
+      'sigengine: abort kind: ss_unsupported',
       'sigengine: the stop is in the lifted thunk f_425030 (innermost lifted function) = `jmp [IAT slot]` of import user32.dll!IsClipboardFormatAvailable (read from the image bytes there)',
       'sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0xa6bad8 0x13c11b98',
     ];
@@ -192,7 +192,7 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
     `[err] ${EVIDENCE}`,
     'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
     `sigengine: runtime message: ${EVIDENCE}`,
-    'sigengine: abort kind: fle_stop (a runtime message that names an API and the reason)',
+    'sigengine: abort kind: ss_stop (a runtime message that names an API and the reason)',
     'wf1: shadow stack depth, the largest of the whole run (lifted frames, not wasm frames): 12; linear memory now 1114112000 bytes; entries since program start 99',
     'sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0x1',
   ];
@@ -201,7 +201,7 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
     expect(f.stop).toEqual({
       lastEngine: 'fle: StopFixture: the last fle line of a stop (synthetic)',
       stopLine: '== stop: SIGABRT (runtime abort, see runtime message)',
-      abortKind: 'fle_stop (a runtime message that names an API and the reason)',
+      abortKind: 'ss_stop (a runtime message that names an API and the reason)',
       memoryBytes: 1114112000,
     });
     expect(f.evidence).toBe(EVIDENCE);
@@ -222,7 +222,7 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
     expect(f.evidence).toBeNull();
   });
   it('no stop line: stop is null (no stop facts), but the evidence line is still there', () => {
-    const f = engineStopFacts(['[err] fle: A: why', `[err] ${EVIDENCE}`, 'sigengine: abort kind: fle_stop']);
+    const f = engineStopFacts(['[err] fle: A: why', `[err] ${EVIDENCE}`, 'sigengine: abort kind: ss_stop']);
     expect(f.stop).toBeNull();
     expect(f.evidence).toBe(EVIDENCE);
     expect(engineStopFacts(['x', 'y'])).toEqual({ stop: null, evidence: null });
@@ -243,7 +243,7 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
     const f = engineStopFacts([
       '[err] fle: CreateFileW: C:\\Users\\Jane Doe\\Desktop\\mine.flp: not modelled',
       '== stop: SIGABRT',
-      'abort kind: fle_stop',
+      'abort kind: ss_stop',
     ]);
     expect(f.stop?.lastEngine).toBe('fle: CreateFileW: <path>.flp: not modelled');
     expect(JSON.stringify(f)).not.toMatch(/Jane|Desktop|mine/);

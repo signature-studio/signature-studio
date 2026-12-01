@@ -15,14 +15,22 @@ const REQUIRED_DIRS = ['lift/out-app/host'];
 const OPTIONAL_DIRS = ['lift/out-app/host-extra', 'lift/out-app/external'];
 const OPTIONAL_FILE = /^blend2d-[0-9a-f]+\.tar\.gz$/;
 const LINK_FALLBACK = new Set(['EXDEV', 'EPERM', 'EMLINK', 'ENOTSUP', 'EACCES']);
-// build output that the engine build writes into the host tree on every build (fe-build, crates/fe-build/src/plugins.rs: the Plugin database): not an input, so it is not linked
+// build output that the engine build writes into the host tree on every build (ss-build, crates/ss-build/src/plugins.rs: the Plugin database): not an input, so it is not linked
 // (a link would make the base build write the working tree's files, and verify would report them). The base build writes its own copy.
 const GENERATED_DIRS = ['lift/out-app/host/lift/out-plugindb'];
 const isGenerated = (rel) => GENERATED_DIRS.some((g) => rel === g || rel.startsWith(`${g}/`));
 
 // the tracked files of ref (under the given paths when there are some) into dest
 function gitArchive(tree, ref, dest, paths) {
-  execFileSync('bash', ['-c', 'ref=$1; dest=$2; shift 2; git archive "$ref" "$@" | tar -x -C "$dest"', 'base', ref, dest, ...paths], { cwd: tree, stdio: ['ignore', 'inherit', 'inherit'] });
+  const tarBuf = execFileSync('git', ['archive', ref, ...paths], {
+    cwd: tree,
+    maxBuffer: 512 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  execFileSync('tar', ['-x', '-C', dest], {
+    input: tarBuf,
+    stdio: ['pipe', 'inherit', 'inherit'],
+  });
 }
 
 // the input paths (relative to the tree) that exist: the required ones are an error when they are missing

@@ -2,7 +2,7 @@
 # idle4.sh ROUNDS NAME:PORT[:PAGEREF] ...   (ci1, 2026-11-07, PM 11:4x; Chrome only on the PM's signal)
 # ROUNDS rounds of single first idles (cold, a new profile each, Chrome 156, one at a time) of the given conditions in a rotated order (round i starts at condition i mod N), like verify-bundle.sh idle but for more than two bundles.
 # Each run: wait-quiet (load <= 8, I/O pressure 0, swap traffic 0; a run that did not get a quiet window is marked REFERENCE), entry-check.mjs, beacon.py -> one row of out/idle4.tsv: browser, NAME, round, first idle ms, start load, end load, WebGL renderer, desk.mode.
-# The ports are served by serve.sh PORT ASSETS PAGEREF: e13 5053 (E13 page + E13 bundle), rta 5101 (page-rt1 + RT-A), rta-w1 5108 (page-rt1 + RT-A + FLE_WORKERS=1: the cooperative scheduler of the RT build), cand1-nodiag 5109 (page d0447902 + cand1 without FLE_DIAG_*).
+# The ports are served by serve.sh PORT ASSETS PAGEREF: e13 5053 (E13 page + E13 bundle), rta 5101 (page-rt1 + RT-A), rta-w1 5108 (page-rt1 + RT-A + SS_WORKERS=1: the cooperative scheduler of the RT build), cand1-nodiag 5109 (page d0447902 + cand1 without SS_DIAG_*).
 set -u
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 R=$1; shift; conds=("$@"); N=${#conds[@]}; f=$K/out/idle4.tsv; : > $f

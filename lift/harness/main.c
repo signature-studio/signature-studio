@@ -9,19 +9,19 @@
 
 #include "a4.h"
 #include "boot.h"
-#include "fle_dispatch.h"
-#include "fle_runtime.h"
+#include "ss_dispatch.h"
+#include "ss_runtime.h"
 
 void a4_set_image(uint64_t base, uint64_t size) __attribute__((weak));
-/* census/census.c (decision 0097): weak, so that a build without it (harness/build.sh) is unchanged. With FLE_CENSUS unset
+/* census/census.c (decision 0097): weak, so that a build without it (harness/build.sh) is unchanged. With SS_CENSUS unset
  * census_begin returns 0 and nothing else is called: the run is the one it always was. */
 int census_begin(uint64_t base, uint64_t size) __attribute__((weak));
 void census_end(const char *how) __attribute__((weak));
-void fle_teb_set_stack(uint64_t lo, uint64_t hi); /* runtime/fle_vex.h (weak definition in every generated unit), decision 0076 */
+void ss_teb_set_stack(uint64_t lo, uint64_t hi); /* runtime/ss_vex.h (weak definition in every generated unit), decision 0076 */
 
 static void (*find_fn(uint64_t va))(void) {
-    for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-        if (fle_dispatch_table[i].va == va) return fle_dispatch_table[i].fn;
+    for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+        if (ss_dispatch_table[i].va == va) return ss_dispatch_table[i].fn;
     }
     return NULL;
 }
@@ -53,7 +53,7 @@ int main(int argc, char **argv) {
     entry = argc > 2 ? strtoull(argv[2], NULL, 0) : img.entry;
     fn = find_fn(entry);
     if (!fn) {
-        printf("entry %#llx is not in fle_dispatch_table (not a lifted function entry)\n",
+        printf("entry %#llx is not in ss_dispatch_table (not a lifted function entry)\n",
                (unsigned long long)entry);
         return 2;
     }
@@ -65,8 +65,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     R[4] = ((uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES - 64) & ~UINT64_C(15);
-    fle_teb_set_stack((uint64_t)(uintptr_t)stk, (uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES); /* decision 0076 */
-    if (getenv("FLE_STACK_SKEW")) R[4] -= 8; /* diagnostic only: shifts rsp by 8 */
+    ss_teb_set_stack((uint64_t)(uintptr_t)stk, (uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES); /* decision 0076 */
+    if (getenv("SS_STACK_SKEW")) R[4] -= 8; /* diagnostic only: shifts rsp by 8 */
     R[1] = img.base;
     R[2] = 1;
     R[8] = 0;
@@ -77,7 +77,7 @@ int main(int argc, char **argv) {
 
     if (census_begin) census = census_begin(img.base, img.size);
     R[4] -= 8;
-    fle_st(R[4], 8, HARNESS_SENTINEL_RET);
+    ss_st(R[4], 8, HARNESS_SENTINEL_RET);
     fn();
     R[4] += 8;
     if (census && census_end) census_end("returned from entry");

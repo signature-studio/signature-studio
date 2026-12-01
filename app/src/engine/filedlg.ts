@@ -1,9 +1,9 @@
 // The page's side of the engine's file dialogs (decision 0193, fpick1, PROVISIONAL). The engine's File > Open / Export call the Windows common item dialog (IFileOpenDialog / IFileSaveDialog); the runtime model
-// (lift/runtime/fle_filedlg.c) suspends the engine in Show() and asks the page: the PERSON at the page chooses a file of their computer (or names a file to save), the Worker reads the
+// (lift/runtime/ss_filedlg.c) suspends the engine in Show() and asks the page: the PERSON at the page chooses a file of their computer (or names a file to save), the Worker reads the
 // chosen File into the engine's memory and puts it on the engine's virtual volume at a guest path decided here. Nothing is uploaded: the bytes go from the File to the Worker's memory and nowhere else.
-// This module holds no DOM: the request / answer shapes, the guest-path rules (the same rules as the volume's, lift/runtime/fle_vfs.c put_name_ok) and the plans for Open and Save. src/ui/filedlg.ts is the view.
+// This module holds no DOM: the request / answer shapes, the guest-path rules (the same rules as the volume's, lift/runtime/ss_vfs.c put_name_ok) and the plans for Open and Save. src/ui/filedlg.ts is the view.
 
-/** what the engine asked (lift/runtime/fle_filedlg.c browser_picker writes it as JSON) */
+/** what the engine asked (lift/runtime/ss_filedlg.c browser_picker writes it as JSON) */
 export interface FileDlgRequest {
   save: boolean;
   /** FILEOPENDIALOGOPTIONS */
@@ -42,7 +42,7 @@ export interface PickedFile {
 export const FOS_PICKFOLDERS = 0x20;
 export const FOS_ALLOWMULTISELECT = 0x200;
 
-/** the volume refuses a file over 256 MiB (fle_vfs.c MAX_FILE_BYTES) */
+/** the volume refuses a file over 256 MiB (ss_vfs.c MAX_FILE_BYTES) */
 export const MAX_FILE_BYTES = 256 * 1024 * 1024;
 /** S-fpick1-total: the engine's WebAssembly memory is at most 4 GiB (#1382; 2 GiB before) and the engine itself uses about 1 GiB; what the person puts on the volume is limited to 384 MiB in all */
 export const MAX_TOTAL_BYTES = 384 * 1024 * 1024;

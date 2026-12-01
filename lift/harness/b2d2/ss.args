@@ -1,0 +1,1 @@
+--pdata --seeds lift/harness/seeds/sigengine-seeds-thunks.txt --hook-points lift/harness/hooks/sigengine-hook-points.txt --hle-entries lift/harness/hooks/sigengine-hle-entries.txt --extra-imports lift/harness/seeds/ship6-imports.txt --seh-handler 0x112c0

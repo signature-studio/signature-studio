@@ -1,11 +1,11 @@
 /* wasm harness trace (decision 0045). Derived from lift/out-pdata/trace.c (the native report), with three changes:
  * no signal handlers (wasm has none; abort() is redirected here by -Wl,--wrap=abort), the hset hash is a
  * multiplicative hash ((a >> 4) clusters on wasm function-table indices: 7.5 s -> 1.5 s), and abort_kind knows the
- * address stops of fle_runtime.h. lift/harness/trace.c is not changed. */
+ * address stops of ss_runtime.h. lift/harness/trace.c is not changed. */
 /* Harness-side tracing for the return-address probe. Same role as
  * lift/harness/trace.c, plus the guest return address at each lifted function
  * entry. A lifted call stores its guest return VA at R[4] before it enters the
- * callee, so the entry hook reads it with fle_ld(R[4], 8). Not part of the
+ * callee, so the entry hook reads it with ss_ld(R[4], 8). Not part of the
  * generated output. */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -14,8 +14,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "fle_dispatch.h"
-#include "fle_runtime.h"
+#include "ss_dispatch.h"
+#include "ss_runtime.h"
 #include "a4.h"
 #include "boot.h"
 
@@ -78,8 +78,8 @@ static int hset_has(const uintptr_t *t, uintptr_t a) {
 __attribute__((no_instrument_function))
 static int is_lifted(void *fn) {
     if (!lifted_ready) {
-        for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-            hset_add(lifted, (uintptr_t)fle_dispatch_table[i].fn);
+        for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+            hset_add(lifted, (uintptr_t)ss_dispatch_table[i].fn);
         }
         lifted_ready = 1;
     }
@@ -92,7 +92,7 @@ void __cyg_profile_func_enter(void *fn, void *call_site) {
     (void)call_site;
     if (!is_lifted(fn)) return;
     if (a4_sample) a4_sample();   /* decision 0113: InitContext is zeroed by the program's exit path; keep what it held (weak: not every link has a4.c) */
-    ret = fle_ld(R[4], 8);
+    ret = ss_ld(R[4], 8);
     calls++;
     if (!hset_has(seen, (uintptr_t)fn)) {
         hset_add(seen, (uintptr_t)fn);
@@ -105,9 +105,9 @@ void __cyg_profile_func_enter(void *fn, void *call_site) {
     if (log_n < LOG_MAX) {
         log_callee[log_n] = 0;
         log_ret[log_n] = ret;
-        for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-            if ((void *)fle_dispatch_table[i].fn == fn) {
-                log_callee[log_n] = fle_dispatch_table[i].va;
+        for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+            if ((void *)ss_dispatch_table[i].fn == fn) {
+                log_callee[log_n] = ss_dispatch_table[i].va;
                 break;
             }
         }
@@ -144,8 +144,8 @@ uint64_t trace_distinct_count(void) { return distinct; }
 uint64_t trace_call_count(void) { return calls; }
 
 static uint64_t fn_to_va(void *fn) {
-    for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-        if ((void *)fle_dispatch_table[i].fn == fn) return fle_dispatch_table[i].va;
+    for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+        if ((void *)ss_dispatch_table[i].fn == fn) return ss_dispatch_table[i].va;
     }
     return 0;
 }
@@ -158,11 +158,11 @@ static const char *fn_name(uint64_t va, char *buf, size_t n) {
 }
 
 static const char *abort_kind(void) {
-    if (strstr(last_msg, "not a known function entry")) return "fle_dispatch_miss";
-    if (strstr(last_msg, "unsupported instruction")) return "fle_unsupported";
-    if (strstr(last_msg, "undefined flag")) return "fle_rd (undefined flag read)";
-    if (strstr(last_msg, "shift count")) return "fle_bad_count";
-    if (strstr(last_msg, "[fle_addr_hi32]")) return "fle_addr_hi32 (guest address above 32 bits, wasm)";
+    if (strstr(last_msg, "not a known function entry")) return "ss_dispatch_miss";
+    if (strstr(last_msg, "unsupported instruction")) return "ss_unsupported";
+    if (strstr(last_msg, "undefined flag")) return "ss_rd (undefined flag read)";
+    if (strstr(last_msg, "shift count")) return "ss_bad_count";
+    if (strstr(last_msg, "[ss_addr_hi32]")) return "ss_addr_hi32 (guest address above 32 bits, wasm)";
     return "(not a runtime message)";
 }
 

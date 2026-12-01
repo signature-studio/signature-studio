@@ -1,5 +1,5 @@
 // Decision 0240 (gpu1): the desktop shown by WebGL2 instead of by putImageData of one composed picture. The worker chooses between the two once, by what the canvas can do (worker.ts makeDeskPresenter); nothing else chooses.
-// The runtime (lift/runtime/fle_desk.c, fle_desk_scene) does not compose: it describes the scene - the windows bottom to top with the origin on the picture, the surface (address, stride, size), the layering - and the rectangles of
+// The runtime (lift/runtime/ss_desk.c, ss_desk_scene) does not compose: it describes the scene - the windows bottom to top with the origin on the picture, the surface (address, stride, size), the layering - and the rectangles of
 // the surfaces that were written since the last call. This file keeps one texture per window the runtime names and does exactly what the description says: texSubImage2D of each written rectangle straight from the engine's linear
 // memory (UNPACK_ROW_LENGTH = the surface's stride; no JS copy and no conversion: the surface is B, G, R, X and the fragment shader reorders the bytes), then draws the windows as quads in the order given: only the rectangles that were written are drawn again (a scissor box each; the canvas keeps the rest of its picture), and an arrangement change draws the whole screen. It knows nothing about
 // windows: no class name, no window kind, no position is looked at, nothing is decided here. Moving, restacking or hiding a window uploads no pixel.
@@ -151,9 +151,9 @@ export function sceneGen(buffer: ArrayBufferLike, ptr: number): number {
 
 /** the part of the engine's exports the GL presenter uses (on top of the compositor's resync / describe) */
 export interface SceneApi {
-  /** fle_desk_scene(): the address of the description */
+  /** ss_desk_scene(): the address of the description */
   scene(): number;
-  /** fle_desk_scene_mode(on) */
+  /** ss_desk_scene_mode(on) */
   sceneMode(on: number): void;
   resync(): void;
   describe(): string;

@@ -47,7 +47,7 @@ export function detectLayer(issue = {}) {
   const text = `${issue.title ?? ''}\n${issue.body ?? ''}`;
   const touchesLift = labels.has('lift') || labels.has('runtime') || labels.has('plugin-builtin')
     || labels.has('plugin-external') || labels.has('audio')
-    || /\blift\/|fle_[a-z0-9_]+\.c|fe-build|fe-wasmgen|fe-interp|fe-rt-rust/.test(text);
+    || /\blift\/|ss_[a-z0-9_]+\.c|ss-build|ss-wasmgen|ss-interp|ss-rt-rust/.test(text);
   const touchesApp = labels.has('ui') || labels.has('app') || /\bapp\/(src|index\.html|worker)/.test(text);
   if (touchesLift) return 'engine';
   if (touchesApp) return 'app';

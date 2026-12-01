@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 // Decision 0222 (win2): the page shows what the engine's windows are, it does not decide what they do. One text check of the sources (a DOM is not needed to see it): when the engine has returned (the application ended and the
-// runtime destroyed the windows it left: lift/runtime/fle_win.c fle_win_process_ended), the Worker draws the desktop once more (the picture is made from the runtime's window table, decision 0223), so that the desktop shows
+// runtime destroyed the windows it left: lift/runtime/ss_win.c ss_win_process_ended), the Worker draws the desktop once more (the picture is made from the runtime's window table, decision 0223), so that the desktop shows
 // what the system would show; an engine that stopped or trapped keeps its last picture (its windows are not destroyed).
 const APP = path.resolve(import.meta.dirname, '../..');
 const read = (f: string): string => fs.readFileSync(path.join(APP, f), 'utf8');

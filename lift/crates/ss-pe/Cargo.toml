@@ -1,0 +1,15 @@
+[package]
+name = "ss-pe"
+description = "Bounds-checked PE32+ (x86-64) reader: headers, sections, exports, imports, RVA mapping"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ss_pe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ss-pe"
+path = "src/main.rs"

@@ -288,7 +288,7 @@ async function traceSince(guest, from) {
   return lines.map((l) => String(l)).filter((l) => !TRACE_NOISE.test(l));
 }
 
-/** the focus lid of the last key-down the input path sent (fle_win.c fle_win_input_note: `input-state: key down vk=0x1b target lid=N fg lid=N thread=N focus lid=N active lid=N`); null when none */
+/** the focus lid of the last key-down the input path sent (ss_win.c ss_win_input_note: `input-state: key down vk=0x1b target lid=N fg lid=N thread=N focus lid=N active lid=N`); null when none */
 export function keyDownFocus(lines) {
   let focus = null;
   for (const l of lines) {

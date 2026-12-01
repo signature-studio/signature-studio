@@ -1,5 +1,5 @@
 // The built-in plugins of the smoke scenario plugin-database-lists-builtins (Issues #1484, #1429): a plugin is a folder of lift/plugins/ whose plugin.tsv has a 本体
-// row; a folder of helpers only (補助, e.g. reverb's Shared\Reverb_x64.dll) has no Plugin database entry (lift/crates/fe-build/src/plugins.rs plugin_db_names).
+// row; a folder of helpers only (補助, e.g. reverb's Shared\Reverb_x64.dll) has no Plugin database entry (lift/crates/ss-build/src/plugins.rs plugin_db_names).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

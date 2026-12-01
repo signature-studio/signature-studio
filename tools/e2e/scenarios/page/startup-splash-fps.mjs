@@ -11,7 +11,7 @@ const WINDOW_MS = 1000;
 const MIN_WINDOWS = 3;
 /** the presents to the first idle, as a share of the composes that changed the picture (the judgement) */
 const PRESENTED_SHARE = 0.8;
-/** the virtual clock's start, in ms (fle_sys.h FLE_CLOCK_START_MS) and its ticks per ms (FLE_TICKS_PER_MS): the first idle's `now` is in ticks since the boot */
+/** the virtual clock's start, in ms (ss_sys.h SS_CLOCK_START_MS) and its ticks per ms (SS_TICKS_PER_MS): the first idle's `now` is in ticks since the boot */
 const CLOCK_START_MS = 3600000;
 const TICKS_PER_MS = 10000;
 

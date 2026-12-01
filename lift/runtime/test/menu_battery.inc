@@ -1,40 +1,40 @@
 /* decision 0209 (crash1): the menu family on Wine (or Windows) and on the runtime: the same calls, the same printed lines. Build for Wine: x86_64-w64-mingw32-gcc -O1 -x c -o menu_battery.exe menu_battery.inc ;
- * for the runtime: clang -x c -DFLE_RUNTIME -I<runtime> menu_battery.inc fle_crash1_menu.c fle_imports.c fle_env.c -o menu_battery_rt (a stub of fle_win_get is in the file). Handles are printed as h1, h2 ... in the order they were first seen. */
+ * for the runtime: clang -x c -DSS_RUNTIME -I<runtime> menu_battery.inc ss_crash1_menu.c ss_imports.c ss_env.c -o menu_battery_rt (a stub of ss_win_get is in the file). Handles are printed as h1, h2 ... in the order they were first seen. */
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdlib.h>
 typedef struct { uint32_t cbSize, fMask, fType, fState, wID; uint64_t hSubMenu, hbmpChecked, hbmpUnchecked, dwItemData; uint16_t *dwTypeData; uint32_t cch; uint64_t hbmpItem; } MII;
-#ifdef FLE_RUNTIME
-#include "fle_runtime.h"
-#include "fle_imports.h"
-#include "fle_win.h"
-#include "fle_crash1_menu.h"
+#ifdef SS_RUNTIME
+#include "ss_runtime.h"
+#include "ss_imports.h"
+#include "ss_win.h"
+#include "ss_crash1_menu.h"
 uint64_t R[16];
 static uint64_t st[16];
-void fle_stop(const char *api, const char *why);
-int fle_win_get(uint64_t hwnd, fle_win_view *v) { memset(v, 0, sizeof *v); v->live = hwnd == 0x7f990004ull; return hwnd == 0x7f990004ull || hwnd == 0x7f990008ull; }
+void ss_stop(const char *api, const char *why);
+int ss_win_get(uint64_t hwnd, ss_win_view *v) { memset(v, 0, sizeof *v); v->live = hwnd == 0x7f990004ull; return hwnd == 0x7f990004ull || hwnd == 0x7f990008ull; }
 #define P(x) ((uint64_t)(uintptr_t)(x))
-static void setle(uint32_t v) { fle_set_last_error(v); }
-static uint32_t getle(void) { fle_imp_GetLastError(); return (uint32_t)R[0]; }
+static void setle(uint32_t v) { ss_set_last_error(v); }
+static uint32_t getle(void) { ss_imp_GetLastError(); return (uint32_t)R[0]; }
 #define CALL(fn, a1, a2, a3, a4, a5, a6, a7) (R[1] = (uint64_t)(a1), R[2] = (uint64_t)(a2), R[8] = (uint64_t)(a3), R[9] = (uint64_t)(a4), st[5] = (uint64_t)(a5), st[6] = (uint64_t)(a6), st[7] = (uint64_t)(a7), R[4] = P(st), R[0] = 0xDEAD, fn(), R[0])
-static uint64_t X_CreateMenu(void) { return CALL(fle_imp_CreateMenu, 0, 0, 0, 0, 0, 0, 0); }
-static uint64_t X_CreatePopupMenu(void) { return CALL(fle_imp_CreatePopupMenu, 0, 0, 0, 0, 0, 0, 0); }
-static uint32_t X_DestroyMenu(uint64_t h) { return (uint32_t)CALL(fle_imp_DestroyMenu, h, 0, 0, 0, 0, 0, 0); }
-static uint32_t X_InsertMenuW(uint64_t h, uint32_t pos, uint32_t fl, uint64_t id, const void *s) { return (uint32_t)CALL(fle_imp_InsertMenuW, h, pos, fl, id, P(s), 0, 0); }
-static uint32_t X_InsertMenuItemW(uint64_t h, uint32_t it, int bypos, const MII *m) { return (uint32_t)CALL(fle_imp_InsertMenuItemW, h, it, bypos, P(m), 0, 0, 0); }
-static uint32_t X_SetMenuItemInfoW(uint64_t h, uint32_t it, int bypos, const MII *m) { return (uint32_t)CALL(fle_imp_SetMenuItemInfoW, h, it, bypos, P(m), 0, 0, 0); }
-static uint32_t X_GetMenuItemInfoW(uint64_t h, uint32_t it, int bypos, MII *m) { return (uint32_t)CALL(fle_imp_GetMenuItemInfoW, h, it, bypos, P(m), 0, 0, 0); }
-static int X_GetMenuItemCount(uint64_t h) { return (int)(uint32_t)CALL(fle_imp_GetMenuItemCount, h, 0, 0, 0, 0, 0, 0); }
-static uint32_t X_GetMenuItemID(uint64_t h, int pos) { return (uint32_t)CALL(fle_imp_GetMenuItemID, h, pos, 0, 0, 0, 0, 0); }
-static uint32_t X_GetMenuState(uint64_t h, uint32_t id, uint32_t fl) { return (uint32_t)CALL(fle_imp_GetMenuState, h, id, fl, 0, 0, 0, 0); }
-static int X_GetMenuStringW(uint64_t h, uint32_t id, uint16_t *b, int n, uint32_t fl) { return (int)(uint32_t)CALL(fle_imp_GetMenuStringW, h, id, b, n, fl, 0, 0); }
-static uint64_t X_GetSubMenu(uint64_t h, int pos) { return CALL(fle_imp_GetSubMenu, h, pos, 0, 0, 0, 0, 0); }
-static uint32_t X_RemoveMenu(uint64_t h, uint32_t id, uint32_t fl) { return (uint32_t)CALL(fle_imp_RemoveMenu, h, id, fl, 0, 0, 0, 0); }
-static uint32_t X_CheckMenuItem(uint64_t h, uint32_t id, uint32_t fl) { return fle_crash1_menu_check_item(h, id, fl); }
-static uint32_t X_EnableMenuItem(uint64_t h, uint32_t id, uint32_t fl) { return fle_crash1_menu_enable_item(h, id, fl); }
-static uint32_t X_DeleteMenu(uint64_t h, uint32_t id, uint32_t fl) { return fle_crash1_menu_delete_item(h, id, fl); }
+static uint64_t X_CreateMenu(void) { return CALL(ss_imp_CreateMenu, 0, 0, 0, 0, 0, 0, 0); }
+static uint64_t X_CreatePopupMenu(void) { return CALL(ss_imp_CreatePopupMenu, 0, 0, 0, 0, 0, 0, 0); }
+static uint32_t X_DestroyMenu(uint64_t h) { return (uint32_t)CALL(ss_imp_DestroyMenu, h, 0, 0, 0, 0, 0, 0); }
+static uint32_t X_InsertMenuW(uint64_t h, uint32_t pos, uint32_t fl, uint64_t id, const void *s) { return (uint32_t)CALL(ss_imp_InsertMenuW, h, pos, fl, id, P(s), 0, 0); }
+static uint32_t X_InsertMenuItemW(uint64_t h, uint32_t it, int bypos, const MII *m) { return (uint32_t)CALL(ss_imp_InsertMenuItemW, h, it, bypos, P(m), 0, 0, 0); }
+static uint32_t X_SetMenuItemInfoW(uint64_t h, uint32_t it, int bypos, const MII *m) { return (uint32_t)CALL(ss_imp_SetMenuItemInfoW, h, it, bypos, P(m), 0, 0, 0); }
+static uint32_t X_GetMenuItemInfoW(uint64_t h, uint32_t it, int bypos, MII *m) { return (uint32_t)CALL(ss_imp_GetMenuItemInfoW, h, it, bypos, P(m), 0, 0, 0); }
+static int X_GetMenuItemCount(uint64_t h) { return (int)(uint32_t)CALL(ss_imp_GetMenuItemCount, h, 0, 0, 0, 0, 0, 0); }
+static uint32_t X_GetMenuItemID(uint64_t h, int pos) { return (uint32_t)CALL(ss_imp_GetMenuItemID, h, pos, 0, 0, 0, 0, 0); }
+static uint32_t X_GetMenuState(uint64_t h, uint32_t id, uint32_t fl) { return (uint32_t)CALL(ss_imp_GetMenuState, h, id, fl, 0, 0, 0, 0); }
+static int X_GetMenuStringW(uint64_t h, uint32_t id, uint16_t *b, int n, uint32_t fl) { return (int)(uint32_t)CALL(ss_imp_GetMenuStringW, h, id, b, n, fl, 0, 0); }
+static uint64_t X_GetSubMenu(uint64_t h, int pos) { return CALL(ss_imp_GetSubMenu, h, pos, 0, 0, 0, 0, 0); }
+static uint32_t X_RemoveMenu(uint64_t h, uint32_t id, uint32_t fl) { return (uint32_t)CALL(ss_imp_RemoveMenu, h, id, fl, 0, 0, 0, 0); }
+static uint32_t X_CheckMenuItem(uint64_t h, uint32_t id, uint32_t fl) { return ss_crash1_menu_check_item(h, id, fl); }
+static uint32_t X_EnableMenuItem(uint64_t h, uint32_t id, uint32_t fl) { return ss_crash1_menu_enable_item(h, id, fl); }
+static uint32_t X_DeleteMenu(uint64_t h, uint32_t id, uint32_t fl) { return ss_crash1_menu_delete_item(h, id, fl); }
 #else
 #include <windows.h>
 static void setle(uint32_t v) { SetLastError(v); }

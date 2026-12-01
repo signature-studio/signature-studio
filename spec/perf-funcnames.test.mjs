@@ -24,7 +24,7 @@ const rowsOf = (out) => out.split('\n').filter((l) => l.startsWith('| '));
 const VA = 'aaaaaaaaaaaa';
 const VB = 'bbbbbbbbbbbb';
 const VC = 'cccccccccccc';
-const TABLE = 'index\tkind\tva\tname\n0\timport\t\tc.f1\n1\tf\t0x40\tf_40\n2\tc\t\tfle_progress_slice\n3\tc\t\tunnamed_3\n';
+const TABLE = 'index\tkind\tva\tname\n0\timport\t\tc.f1\n1\tf\t0x40\tf_40\n2\tc\t\tss_progress_slice\n3\tc\t\tunnamed_3\n';
 const TRAP_WHERE = 'engine worker, running (the engine trapped before it could stop by itself)';
 const trapWhat = (n, off) => `@https://h.example/fl/engine-glue.js line 2 > WebAssembly.compile:wasm-function[${n}]:0x${off} (other)`;
 const trap = (sid, version, n, off) => ({
@@ -39,7 +39,7 @@ const trap = (sid, version, n, off) => ({
 try {
   const { parseFuncNames } = await import(pathToFileURL(TOOL).href);
   const names = typeof parseFuncNames === 'function' ? parseFuncNames(TABLE) : null;
-  ok('parse: the table is read by its index (the header line is not a function)', names && [names.size, names.get(0)?.kind, names.get(2)?.name, names.get(3)?.name], [4, 'import', 'fle_progress_slice', 'unnamed_3']);
+  ok('parse: the table is read by its index (the header line is not a function)', names && [names.size, names.get(0)?.kind, names.get(2)?.name, names.get(3)?.name], [4, 'import', 'ss_progress_slice', 'unnamed_3']);
   ok('parse: a file whose first line is not the header is refused', (() => { try { parseFuncNames('0\tf\t0x40\tf_40\n'); return 'read'; } catch { return 'refused'; } })(), 'refused');
 
   const tables = path.join(TMP, 'tables');
@@ -64,7 +64,7 @@ try {
   const all = run([dir, '--stops', '--func-names-dir', tables, ...NOW]);
   ok('dir: the tables of the folder func-names-<版> name the traps of their versions (gzipped or plain)', all.status, 0);
   ok('dir: the named function is in the fingerprint, and the reasons are told apart',
-    [all.stdout.includes('[fn=fle_progress_slice]'), all.stdout.includes('[fn=f_40]'), all.stdout.includes('[fn=? 表が無い版]'), all.stdout.includes('[fn=? 表に無い番号]')],
+    [all.stdout.includes('[fn=ss_progress_slice]'), all.stdout.includes('[fn=f_40]'), all.stdout.includes('[fn=? 表が無い版]'), all.stdout.includes('[fn=? 表に無い番号]')],
     [true, true, true, true]);
   ok('dir: the version with no table says 表が無い版 (its row only)', rowsOf(all.stdout).filter((l) => l.includes('[fn=? 表が無い版]')).length, 1);
   ok('dir: the table has no such index: 表に無い番号 (its row only: 77 of the version aaaa)', rowsOf(all.stdout).filter((l) => l.includes('[fn=? 表に無い番号]')).length, 1);
@@ -74,7 +74,7 @@ try {
   ok('no table: every version says 表が無い版 (3 rows: aaaa, bbbb, cccc), and no name (the table is an option)', [none.status, rowsOf(none.stdout).filter((l) => l.includes('[fn=? 表が無い版]')).length, none.stdout.includes('[fn=f_')], [0, 3, false]);
 
   const one = run([dir, '--stops', '--func-names', path.join(tables, `func-names-${VA}`, 'wasm-func-names.tsv.gz'), ...NOW]);
-  ok('one file: a table in the folder func-names-<版> names that version only', [one.status, one.stdout.includes('[fn=fle_progress_slice]'), one.stdout.includes('[fn=f_40]'), rowsOf(one.stdout).filter((l) => l.includes('[fn=? 表が無い版]')).length], [0, true, false, 2]);
+  ok('one file: a table in the folder func-names-<版> names that version only', [one.status, one.stdout.includes('[fn=ss_progress_slice]'), one.stdout.includes('[fn=f_40]'), rowsOf(one.stdout).filter((l) => l.includes('[fn=? 表が無い版]')).length], [0, true, false, 2]);
 
   const loose = path.join(TMP, 'loose');
   fs.mkdirSync(loose);
@@ -104,7 +104,7 @@ try {
   const parsed = (() => { try { return JSON.parse(js.stdout); } catch { return null; } })();
   const fps = parsed ? parsed.rows.map((x) => x.fingerprint) : [];
   ok('--json: the same names in the full fingerprints (the table cell is cut; the JSON is not)',
-    [js.status, fps.filter((f) => f.includes('[fn=fle_progress_slice]')).length, fps.filter((f) => f.includes('[fn=f_40]')).length], [0, 1, 1]);
+    [js.status, fps.filter((f) => f.includes('[fn=ss_progress_slice]')).length, fps.filter((f) => f.includes('[fn=f_40]')).length], [0, 1, 1]);
   ok('--json: no session id', ['s1aaaaaaaaaaaa', 's2bbbbbbbbbbbb'].filter((s) => js.stdout.includes(s)), []);
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });

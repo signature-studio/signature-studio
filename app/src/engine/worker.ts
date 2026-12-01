@@ -154,14 +154,11 @@ async function handle(m: ToWorker): Promise<void> {
   }
 }
 
-// Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` loaded its document; wake the engine so fle_wv2_pump fires navigation events for that view
+// Issue #1362 / Multi-WebView2 isolation: the page's face for controller `id` loaded its document; wake the engine so ss_wv2_pump fires navigation events for that view
 function onWebView2Loaded(id: number): void {
   if (!fruity) return;
   if (!fruity.wv2Loaded(id)) {
-    log(
-      'warn',
-      'this engine build has no WebView2 page export (fle_g3_wv2_loaded_id): the navigation is not completed',
-    );
+    log('warn', 'this engine build has no WebView2 page export (ss_g3_wv2_loaded_id): the navigation is not completed');
     return;
   }
   driver?.wake();
@@ -172,7 +169,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   port = m.desk.port;
   port.onmessage = (ev: MessageEvent<RenderToEngine>) => onRender(ev.data);
   gate = new DeskGate(m.desk.ctl);
-  const envHz = Number(m.manifest.engine.env?.FLE_DWM_HZ);
+  const envHz = Number(m.manifest.engine.env?.SS_DWM_HZ);
   if (Number.isFinite(envHz) && envHz >= 24 && envHz <= 1000) activeHz = envHz;
   if (!m.assets.dll || !m.assets.seed) throw new Error('the engine needs the seed pack and the DLL pack');
   regState = await openRegState(log);
@@ -250,7 +247,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
 
 function readAsioStats(): AsioStatsSnapshot | null {
   if (runEnded) return null;
-  const fn = (fruity?.instance?.exports as Record<string, unknown> | undefined)?.fle_asio_stats;
+  const fn = (fruity?.instance?.exports as Record<string, unknown> | undefined)?.ss_asio_stats;
   const mem = fruity?.memory;
   if (typeof fn !== 'function' || !mem) return null;
   const ptr = (fn as () => number)() >>> 0;
@@ -272,8 +269,8 @@ function readInterpStats(): InterpStats | null {
   if (runEnded) return null;
   const ex = fruity?.instance?.exports as Record<string, unknown> | undefined;
   const mem = fruity?.memory;
-  if (!ex || !mem || typeof ex.fle_interp_stats_snapshot !== 'function') return null;
-  const ptr = (ex.fle_interp_stats_snapshot as () => number)() >>> 0;
+  if (!ex || !mem || typeof ex.ss_interp_stats_snapshot !== 'function') return null;
+  const ptr = (ex.ss_interp_stats_snapshot as () => number)() >>> 0;
   const bytes = 51 * 8;
   if (!ptr || ptr + bytes > mem.buffer.byteLength) return null;
   const dv = new DataView(mem.buffer, ptr, bytes);
@@ -400,7 +397,7 @@ function onInput(seq: number, tPage: number, ev: import('../input/events.ts').Ra
   driver.submit(ev, seq, tPage);
 }
 
-// ---- decision 0280 (PROVISIONAL): the engine's scheduler reads the input ring itself (lift/harness/fruity_idle.c fle_input_ring_poll; the import is called at every scheduler point, about 2,000 times a second while the engine runs) ----
+// ---- decision 0280 (PROVISIONAL): the engine's scheduler reads the input ring itself (lift/harness/sigengine_idle.c ss_input_ring_poll; the import is called at every scheduler point, about 2,000 times a second while the engine runs) ----
 // Before: an input waited in the ring until the engine reached an idle (the Worker's event loop ran only then), 133 ms (median, a click during playback) when the mixer is behind real time. Now the runtime takes the records at its next
 // scheduler point and queues them with the functions the exports use; this file stages the records into the runtime's buffer and keeps the books; the answer (a present that changed a pixel) is tried every INLINE_TRY_MS from here
 // too, since the Worker's own turn comes only at the idle. Nothing here calls a wasm export except deskTick (the present), which the idle path calls as well.
@@ -454,7 +451,7 @@ function takeDeferredAnswers(now: number): number[] | undefined {
   deferredAnswerSeqs.length = 0;
   return fresh;
 }
-// decision 0280, L1c (PROVISIONAL): which present may answer an inline input. The runtime writes fle_input_settled() into the word after the records (fruity_idle.c): 1 = the guest has taken every event the page sent out of its queue, has retrieved every message made of
+// decision 0280, L1c (PROVISIONAL): which present may answer an inline input. The runtime writes ss_input_settled() into the word after the records (sigengine_idle.c): 1 = the guest has taken every event the page sent out of its queue, has retrieved every message made of
 // them, and the thread that did waits in its message loop again. An input is answered only by a present that was started after a scheduler point that reported 1 (the picture then holds what the guest drew for it); a present before that, which shows
 // only another change (the playhead), does not answer. No class name, no window kind.
 let inlineSettledCount = 0,
@@ -1132,7 +1129,7 @@ function noteSwitch(sched: boolean): void {
   lastSchedAt = w;
   startCounts.switches++;
 }
-/** Issue #1578: a slice end of the engine inside a callback (lift/runtime/fle_thread.c, only while no window table is being written): offers a compose/present without reading input ring. */
+/** Issue #1578: a slice end of the engine inside a callback (lift/runtime/ss_thread.c, only while no window table is being written): offers a compose/present without reading input ring. */
 function deskNotify(): void {
   noteSwitch(false);
   sendDeskReady();

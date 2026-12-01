@@ -7,7 +7,7 @@ set -u -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 KIND=${KIND:?}; BIN=${BIN:?}; PLUGIN=${PLUGIN:?}; STATE_DIR=${STATE_DIR:?}; SEED=${SEED:?}
 STATES=${STATES:-"0 1 3 4 5"}; BLOCKS=${BLOCKS:-40}; REPS=${REPS:-1}; CHORD=${CHORD:-1}; OUTDIR=${OUTDIR:-}
-export FLE_VFS_SEED=$SEED
+export SS_VFS_SEED=$SEED
 run() {   # $1 label, rest = harness args
     local label=$1; shift
     local l0 l1 out

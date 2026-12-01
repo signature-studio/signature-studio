@@ -1,5 +1,5 @@
 # Issue #1395: the MSVC switch tables of ILSvg_x64.dll that end in `jmp reg` after `mov e,[B+I*4+RVA]; add r,B` with B = ImageBase (the entries are RVAs from the ImageBase;
-# the targets are functions of their own, with no .pdata entry). Read by fe-wasmgen and fe-lift --rva-tables (lift/crates/fe-decode/src/relocseeds.rs).
+# the targets are functions of their own, with no .pdata entry). Read by ss-wasmgen and fe-lift --rva-tables (lift/crates/ss-decode/src/relocseeds.rs).
 # Derived from `objdump -d` of the DLL: the 73 `jmp reg` sites, of which 40 tables have a bound check (`cmp` before the `ja`) and are listed with COUNT = bound + 1;
 # the table at 0xefff7 (the memcpy dispatch with `cmp r8,0x10; jbe`) is COUNT 17 from its code. The other 33 `jmp reg` sites are not listed (this extraction did not recognise their table form).
 # Format: RVA COUNT (hex RVA, decimal count).

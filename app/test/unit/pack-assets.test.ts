@@ -75,7 +75,7 @@ function wasmExporting(names: string[]): Buffer {
     ...body,
   ]);
 }
-const wasm = wasmExporting(['fle_desk_compose', 'fle_desk_resync']);
+const wasm = wasmExporting(['ss_desk_compose', 'ss_desk_resync']);
 const seed = seedPack({ 'seed/a.tsv': Buffer.from('a\tb\n'), 'seed/dir/b.bin': Buffer.from([1, 2, 3]) });
 fs.mkdirSync(path.join(tmp, 'dll'));
 fs.writeFileSync(path.join(tmp, 'dll/FLEngine_x64.dll'), Buffer.from('MZ-engine'));
@@ -116,9 +116,9 @@ describe('pack-assets.mjs', () => {
     '--args',
     '/data/FLEngine_x64.dll /data/m1.2000000.dll',
     '--env',
-    'FLE_CALL_FRUITY=1',
+    'SS_CALL_FRUITY=1',
     '--env',
-    'FLE_VFS_SEED_ROOT=/data/seed',
+    'SS_VFS_SEED_ROOT=/data/seed',
     '--engine-hints',
     'first=49,stop=55,variant=Oz',
     '--stop-note',
@@ -145,7 +145,7 @@ describe('pack-assets.mjs', () => {
     expect(o.hints).toEqual({ firstPixelSeconds: 49, stopSeconds: 55, variant: 'Oz' });
     expect(o.stopNotes).toEqual([{ contains: 'some stop', note: 'some note' }]);
     expect(m.engine.args).toEqual(['/data/FLEngine_x64.dll', '/data/m1.2000000.dll']);
-    expect(m.engine.env).toEqual({ FLE_CALL_FRUITY: '1', FLE_VFS_SEED_ROOT: '/data/seed' });
+    expect(m.engine.env).toEqual({ SS_CALL_FRUITY: '1', SS_VFS_SEED_ROOT: '/data/seed' });
   });
 
   it('needs --host-files and writes it as hostFilesAbi', () => {
@@ -175,7 +175,7 @@ describe('pack-assets.mjs', () => {
   });
 
   it('refuses an engine wasm that does not export the desktop compositor (decision 0223)', () => {
-    fs.writeFileSync(path.join(tmp, 'nodesk.wasm'), wasmExporting(['fle_desk_compose']));
+    fs.writeFileSync(path.join(tmp, 'nodesk.wasm'), wasmExporting(['ss_desk_compose']));
     const bad = spawnSync(
       process.execPath,
       [

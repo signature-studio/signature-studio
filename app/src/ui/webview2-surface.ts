@@ -16,7 +16,7 @@ import { suppressContextMenu } from '../input/context-menu.ts';
 export const FACE_ATTR = 'data-ss-webview2';
 /** per-controller id attribute placed on each face's iframe */
 export const FACE_ID_ATTR = 'data-ss-webview2-id';
-/** what the face shows where its document has no background: the desktop's colour (fle_desk.h FLE_DESK_BACKGROUND) */
+/** what the face shows where its document has no background: the desktop's colour (ss_desk.h SS_DESK_BACKGROUND) */
 export const FACE_BACKGROUND = '#05070a';
 
 export interface FaceBounds {
@@ -448,7 +448,7 @@ export class WebView2Face {
     }
   }
 
-  /** Handles untruncated WebView2 operations forwarded from env.fle_js_wv2_op. */
+  /** Handles untruncated WebView2 operations forwarded from env.ss_js_wv2_op. */
   handleOp(m: WebView2EngineOp): void {
     const inst = this.getOrCreate(m.id);
     switch (m.op) {

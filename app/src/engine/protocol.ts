@@ -74,7 +74,7 @@ export type ToWorker =
   | { cmd: 'desk-peek' }
   /** #1358 (a test aid, any display method): the text the engine's memory holds for the markers (read only; radius > 0 also lists the printable runs near each place) */
   | { cmd: 'guest-text'; markers: string[]; radius: number }
-  /** #1384 (a test aid): the window with logical id `lid` and its visible descendants are drawn again (fle_g3_redraw_tree); the engine is woken to paint them */
+  /** #1384 (a test aid): the window with logical id `lid` and its visible descendants are drawn again (ss_g3_redraw_tree); the engine is woken to paint them */
   | { cmd: 'settings-redraw'; lid: number }
   /** C-6 (#1310, a test aid): the engine's window-API trace (window-api: lines on its stderr) on or off; off at the start */
   | { cmd: 'window-api-trace'; on: boolean }
@@ -86,7 +86,7 @@ export type ToWorker =
   | { cmd: 'webview2-message'; json: string }
   /** Bidirectional untruncated WebView2 reply from page to guest runtime */
   | { cmd: 'webview2-reply'; id: number; kind: 'message' | 'exec-result' | 'new-window'; seq: number; payload: string }
-  /** Snapshot fe-interp fallback counters (calls, instructions, top-16 hot VAs) */
+  /** Snapshot ss-interp fallback counters (calls, instructions, top-16 hot VAs) */
   | { cmd: 'interp-stats' }
   /** #1389: the page's answer to a clipboard-read request (the operating system's text, or null when the page could not read it) */
   | { cmd: 'clipboard-text'; id: number; text: string | null }
@@ -207,7 +207,7 @@ export type FromWorker =
   /** #1392: the picture of a cursor the guest loaded from one of its modules (the resource's own pixels) or made with CreateIconIndirect (its bitmaps), decision 0260; sent before each osstate that names the handle; `picture` is null when the engine has none (`why`) */
   | { t: 'cursorpic'; handle: number; why: string; picture: CursorPictureMsg | null }
   /** decision 0223: the desktop presenter's counters and the instants (performance.timeOrigin + performance.now() of the Worker) of the presents since the last report, at most every 100 ms; `windows` is the compositor's text (?debug=1 only) */
-  /** decision 0272: the first minimized window that has a taskbar button, as the engine says it (fle_g3_taskbar_iconic; 0: none); sent when it changed, never by a build without the export */
+  /** decision 0272: the first minimized window that has a taskbar button, as the engine says it (ss_g3_taskbar_iconic; 0: none); sent when it changed, never by a build without the export */
   | { t: 'taskbar'; lid: number }
   /** Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages keyed by unique 1-based controller `id` */
   | {
@@ -236,7 +236,7 @@ export type FromWorker =
       seq: number;
       data: string;
     }
-  /** Snapshot of fe-interp fallback counters (null when build lacks export or engine exited) */
+  /** Snapshot of ss-interp fallback counters (null when build lacks export or engine exited) */
   | { t: 'interp-stats'; stats: InterpStats | null }
   /** External browser bridge: ShellExecuteW / ShellExecuteA / ShellExecuteExW asked to open a validated http(s):// URL */
   | { t: 'open-url'; url: string }

@@ -53,7 +53,7 @@ try {
   ok('cli: the fixture names its stop and its version, and prints no session id', [fx.stdout.includes('StopFixture'), fx.stdout.includes('## 版 d7a6e6f392f2'), fx.stdout.includes('5a0f1e2d3c4b')], [true, true, false]);
   ok('cli: the fixture fingerprint in the table is cut to 100 characters (the cell escapes "|")', fx.stdout.includes('fle: StopFixture: the last fle line of a stop (synthetic fixture) \\| == stop: SIGABRT (runtime abort…'), true);
   const fxJson = (() => { try { return JSON.parse(run([FIXTURE, '--stops', '--json', '--now', '2026-11-24T08:00:00Z']).stdout).rows.map((x) => x.fingerprint); } catch { return []; } })();
-  ok('cli --json: the fixture fingerprint is the five parts joined by " | " in full', fxJson, ['fle: StopFixture: the last fle line of a stop (synthetic fixture) | == stop: SIGABRT (runtime abort, see runtime message) | fle_stop (a runtime message that names an API and the reason) | - | -']);
+  ok('cli --json: the fixture fingerprint is the five parts joined by " | " in full', fxJson, ['fle: StopFixture: the last fle line of a stop (synthetic fixture) | == stop: SIGABRT (runtime abort, see runtime message) | ss_stop (a runtime message that names an API and the reason) | - | -']);
 
   const out = run([dir, '--stops', '--now', '2026-11-24T12:00:00Z']);
   ok('cli: the built records exit 0', out.status, 0);

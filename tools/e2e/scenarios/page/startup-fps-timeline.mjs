@@ -10,7 +10,7 @@ const WAIT_LIMIT_MS = 90000;
 const MARKS = ['first_pixel', 'wasm_instantiated', 'lazy_done', 'idle'];
 /** the marks kept in results.marks besides MARKS (the start's others: the engine's start and the lazy files' start) */
 const MORE_MARKS = ['engine_start', 'lazy_start'];
-/** the virtual clock's start (ms) and its ticks per ms (fle_sys.h FLE_CLOCK_START_MS, FLE_TICKS_PER_MS) */
+/** the virtual clock's start (ms) and its ticks per ms (ss_sys.h SS_CLOCK_START_MS, SS_TICKS_PER_MS) */
 const CLOCK_START_MS = 3600000;
 const TICKS_PER_MS = 10000;
 
@@ -135,7 +135,7 @@ export default defineScenario({
         displayedFrames: d.displayFrameTimes.length,
         // the render Worker's displayed frames (page time, ms): the intervals between them are the picture's own pace (a list of the window, for the analysis)
         displayAt: d.displayFrameTimes.map((t) => round(t - d.timeOrigin)).filter((t) => t < WINDOW_S * 1000),
-        // the engine's idles (page time, ms, and the virtual clock in ms from its start: the clock's value is in 100 ns ticks, fle_sys.h): the wake-ups of the guest, and the virtual clock's pace
+        // the engine's idles (page time, ms, and the virtual clock in ms from its start: the clock's value is in 100 ns ticks, ss_sys.h): the wake-ups of the guest, and the virtual clock's pace
         idles: d.idles.map(([at, now]) => [round(at - d.timeOrigin), round(now / TICKS_PER_MS - CLOCK_START_MS)]).filter(([t]) => t < WINDOW_S * 1000),
       },
     };

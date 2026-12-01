@@ -1,6 +1,6 @@
 // The rows of the plugins for the extraction (Issue #1369). Each folder lift/plugins/<name>/ holds one plugin.tsv: a header line (key, guest, role, sha256, size, hook, args, omit),
 // then one row per DLL of the plugin. pluginRows() turns those rows into rows of the DLL table (extract-installer.mjs --dlls: name, host path, SHA-256)
-// and of the seed table (--seed: guest path, host path, SHA-256), the same rows as fe-build's plugins stage writes (lift/crates/fe-build/src/plugins.rs). The two must agree.
+// and of the seed table (--seed: guest path, host path, SHA-256), the same rows as ss-build's plugins stage writes (lift/crates/ss-build/src/plugins.rs). The two must agree.
 // A folder without plugin.tsv is not a plugin: a missing lift/plugins gives no rows.
 // Issue #1478: a folder may also hold data.tsv: the files of the plugin's Data folder (guest, installer, sha256, size). Each one is a seed row of its own,
 // a @lazy-file row (the page serves it after the engine has started): the host file is plugins/ and the guest path (\ as /, a space as _).

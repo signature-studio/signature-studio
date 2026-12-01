@@ -1,18 +1,18 @@
 /* Seeding of the virtual volume with product files of the installer (decision 0110, PROVISIONAL).
  * Header-only helper of lift/harness/two/main_two.c and lift/harness/census/main_two.c; it is not part of the runtime and the runtime
- * gets no new code: the files are written through the guest-facing C stubs of lift/runtime/fle_vfs.c (CreateDirectoryW, CreateFileW,
+ * gets no new code: the files are written through the guest-facing C stubs of lift/runtime/ss_vfs.c (CreateDirectoryW, CreateFileW,
  * WriteFile, SetFilePointer, ReadFile, CloseHandle, GetFileAttributesW), called before the entry, exactly as lifted code would call them.
  *
- * Off by default. FLE_VFS_SEED unset or empty: vfs_seed_from_env() returns 0 at once, prints nothing and touches nothing, so the run is
+ * Off by default. SS_VFS_SEED unset or empty: vfs_seed_from_env() returns 0 at once, prints nothing and touches nothing, so the run is
  * the one of a harness without this file (the volume is empty, decision 0018).
  *
- * FLE_VFS_SEED=<list file>. One entry per line, three TAB-separated fields:
+ * SS_VFS_SEED=<list file>. One entry per line, three TAB-separated fields:
  *     <guest path> TAB <host file> TAB <SHA-256 of the host file, 64 hex digits>
  * Empty lines and lines that start with '#' are ignored.
  *   guest path  C:\dir\...\file: drive C: only, backslashes only, ASCII, no '.' or '..' component, at most 259 characters. The directories
  *               above the file are created when they are missing. This is the only thing the guest can see of the host: the files of
  *               the list, at these paths, and the directories on the way.
- *   host file   an absolute path, or a path relative to $FLE_VFS_SEED_ROOT (an absolute directory; a relative path without it, or with a
+ *   host file   an absolute path, or a path relative to $SS_VFS_SEED_ROOT (an absolute directory; a relative path without it, or with a
  *               ".." component, is refused). The repository holds no absolute host path.
  *   SHA-256     checked when the guest first reads the file (#1345: the start-up neither reads nor hashes the files of the list; pack-seed.mjs
  *               checks them when the pack is made). A file that cannot be stat'ed, one over 64 MiB, or a duplicate guest path stops the harness
@@ -24,10 +24,10 @@
  * caller exits 2 before the guest runs).
  *
  * What the seeding changes for the guest, besides the files and directories themselves (decision 0110, section "Side effects"): the
- * virtual clock of fle_vfs.c has advanced by one second per change, and the file handles issued afterwards start above the ones used here
+ * virtual clock of ss_vfs.c has advanced by one second per change, and the file handles issued afterwards start above the ones used here
  * (handle values are never reused). R[], and the last error, are put back as they were (R[] is saved and restored; the last error is set to 0). */
-#ifndef FLE_HARNESS_VFS_SEED_H
-#define FLE_HARNESS_VFS_SEED_H
+#ifndef SS_HARNESS_VFS_SEED_H
+#define SS_HARNESS_VFS_SEED_H
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -36,12 +36,12 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#include "fle_imports.h"
-#include "fle_runtime.h"
-#include "fle_vfs.h"
+#include "ss_imports.h"
+#include "ss_runtime.h"
+#include "ss_vfs.h"
 
-#define VFS_SEED_ENV "FLE_VFS_SEED"
-#define VFS_SEED_ROOT_ENV "FLE_VFS_SEED_ROOT"
+#define VFS_SEED_ENV "SS_VFS_SEED"
+#define VFS_SEED_ROOT_ENV "SS_VFS_SEED_ROOT"
 
 #define VS_MAX_ENTRIES 2048   /* decision 0129: was 256 */
 #define VS_MAX_FILE_BYTES (UINT64_C(64) << 20)
@@ -58,8 +58,8 @@
 #define VS_LAZYFILE_PREFIX "@lazy-file:"   /* #1345: the host field of a row whose bytes the page serves after the engine has started: the file is put on the volume by its size and read when the guest asks */
 
 /* Weak hook to detect verified browser host environment (loader.ts already SHA-256 verified the seed pack and lazy chunks; native builds/selftests leave this NULL or 0). */
-int fle_audio_external(void) __attribute__((weak));
-static int vs_browser_verified(void) { return fle_audio_external && fle_audio_external(); }
+int ss_audio_external(void) __attribute__((weak));
+static int vs_browser_verified(void) { return ss_audio_external && ss_audio_external(); }
 
 typedef struct {
     char guest[VS_GUEST_BYTES];
@@ -195,7 +195,7 @@ static int vs_ieq(const char *a, const char *b)
     return *a == *b;
 }
 
-/* The guest path rules of the list (stricter than fle_vfs.c, which stops by name on anything outside the Microsoft naming rules).
+/* The guest path rules of the list (stricter than ss_vfs.c, which stops by name on anything outside the Microsoft naming rules).
  * Returns NULL when the path is acceptable, else the reason. */
 static const char *vs_guest_problem(const char *g)
 {
@@ -390,7 +390,7 @@ static int vs_parse(const char *list, vs_entry *ent, size_t *count)
 }
 
 /* ---- the guest-facing stubs, called as the lifted code calls them: arguments in rcx, rdx, r8, r9 (R[1], R[2], R[8], R[9]) and
- * arguments 5.. at [rsp + 0x28 + 8 * (n - 5)] (fle_env.h fle_arg), the return value in R[0]. ---- */
+ * arguments 5.. at [rsp + 0x28 + 8 * (n - 5)] (ss_env.h ss_arg), the return value in R[0]. ---- */
 
 static uint64_t vs_callv(void (*fn)(void), const uint64_t *a)
 {
@@ -442,9 +442,9 @@ static int vs_ensure_dirs(const char *list, const vs_entry *e, size_t *ndirs)
         uint32_t attrs;
         if (i == n ? !e->is_dir : e->guest[i] != '\\') continue;   /* decision 0129: the whole path of a directory entry is a directory too */
         vs_wide(w, e->guest, i);
-        attrs = (uint32_t)VS_CALL(fle_imp_GetFileAttributesW, VS_A(w));
-        if (attrs == FLE_INVALID_FILE_ATTRIBUTES) {
-            if (VS_CALL(fle_imp_CreateDirectoryW, VS_A(w), 0) != 1)
+        attrs = (uint32_t)VS_CALL(ss_imp_GetFileAttributesW, VS_A(w));
+        if (attrs == SS_INVALID_FILE_ATTRIBUTES) {
+            if (VS_CALL(ss_imp_CreateDirectoryW, VS_A(w), 0) != 1)
                 return vs_fail(list, e->line, "CreateDirectoryW failed for %.*s", (int)i, e->guest);
             (*ndirs)++;
         } else if (!(attrs & VS_ATTR_DIRECTORY)) {
@@ -482,13 +482,13 @@ static int vs_put_lazy_file(const char *list, vs_entry *e, size_t *ndirs)
     vl_streams[vl_n_streams].fd = -1;
     vl_streams[vl_n_streams].checked = 0;
     memcpy(vl_streams[vl_n_streams].sha, e->sha, sizeof vl_streams[0].sha);
-    id = fle_vfs_lazy_add_stream((uint64_t)st.st_size);
+    id = ss_vfs_lazy_add_stream((uint64_t)st.st_size);
     if (id != (int)vl_n_streams) return vs_fail(list, e->line, "the volume cannot take the file %s (%d)", e->guest, id);
     vl_n_streams++;
-    fle_vfs_lazy_set_reader(vl_read, NULL);
+    ss_vfs_lazy_set_reader(vl_read, NULL);
     ft = (uint64_t)st.st_mtime * UINT64_C(10000000) + UINT64_C(116444736000000000);
     vs_wide(w, e->guest, strlen(e->guest));
-    rc = fle_vfs_put_lazy_file(w, (unsigned)id, 0, (uint64_t)st.st_size, VL_ATTR_ARCHIVE, ft);
+    rc = ss_vfs_put_lazy_file(w, (unsigned)id, 0, (uint64_t)st.st_size, VL_ATTR_ARCHIVE, ft);
     if (rc != 0) return vs_fail(list, e->line, "file %s: the volume answered %d", e->guest, rc);
     e->size = (size_t)st.st_size;
     return 0;
@@ -552,12 +552,12 @@ static int vfs_seed_from_env(void)
     int rc;
     if (!list || !list[0]) return 0;
     memcpy(saved, R, sizeof saved);
-    fle_vfs_note_quiet(1);   /* #1345: the directories made here are looked up first; those lookups are not the guest's requests */
+    ss_vfs_note_quiet(1);   /* #1345: the directories made here are looked up first; those lookups are not the guest's requests */
     rc = vs_run(list);
-    fle_vfs_note_quiet(0);
+    ss_vfs_note_quiet(0);
     memcpy(R, saved, sizeof saved);
-    if (rc == 0) fle_set_last_error(0);
+    if (rc == 0) ss_set_last_error(0);
     return rc;
 }
 
-#endif /* FLE_HARNESS_VFS_SEED_H */
+#endif /* SS_HARNESS_VFS_SEED_H */

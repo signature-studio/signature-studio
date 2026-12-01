@@ -128,7 +128,7 @@ export interface UiWindow {
 
 /**
  * Issue #1364: the top-level windows of the engine's window table, the front first (the smallest z), at most PERF_UI_WINDOWS_MAX. The log says `parent <handle>` for a child window and `owner <handle>` for every other one (`owner 0` when it has no
- * owner: lift/runtime/fle_win.c table_line), so a top-level window is one that is not a child, not one with an empty relation. Null: no window table in the log (none, or no window in it).
+ * owner: lift/runtime/ss_win.c table_line), so a top-level window is one that is not a child, not one with an empty relation. Null: no window table in the log (none, or no window in it).
  */
 export function uiWindowsOf(windows: readonly EngineWindow[] | null | undefined): UiWindow[] | null {
   if (!windows || windows.length === 0) return null;

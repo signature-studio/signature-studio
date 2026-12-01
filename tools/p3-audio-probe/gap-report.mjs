@@ -1,7 +1,7 @@
-// Publish-gap report (#1375): the gaps of the engine's output ring against the CPU profile of the engine's Worker. A gap is the interval between two publishes of the output ring (fle_js_publish) with both ends in the window and both found the output running (the engine's own rule for maxPubGap). The publish log comes from measure.mjs --boot --pubs FILE, the profile from measure.mjs --boot --profile FILE (its profile.fleClock maps the Worker's performance.now() to the CDP clock).
+// Publish-gap report (#1375): the gaps of the engine's output ring against the CPU profile of the engine's Worker. A gap is the interval between two publishes of the output ring (ss_js_publish) with both ends in the window and both found the output running (the engine's own rule for maxPubGap). The publish log comes from measure.mjs --boot --pubs FILE, the profile from measure.mjs --boot --profile FILE (its profile.fleClock maps the Worker's performance.now() to the CDP clock).
 // For each gap longer than --min-ms: the profile's samples that fall in it (self time by function, the switch-point samples in it, the most common stacks from the leaf up). A switch-point sample means a switch point was in the stack, so the gap had one there but no publish came of it (a point that did not refill the ring).
 // Usage: node tools/p3-audio-probe/gap-report.mjs <profile.json> <wasm-func-names.tsv> <pubs.json> [--min-ms 40] [--top 10] [--switch A,B] > report.json
-// Times are ms from the window start (w0 of the publish log). Stacks are labelled like burst-report.mjs (wasm-function[N] through the names table; fle_ and poll_ frames without the _N suffix).
+// Times are ms from the window start (w0 of the publish log). Stacks are labelled like burst-report.mjs (wasm-function[N] through the names table; ss_ and poll_ frames without the _N suffix).
 import fs from 'node:fs';
 
 const argv = process.argv.slice(2);
@@ -16,7 +16,7 @@ const whole = argv.includes('--all');
 const [profilePath, tablePath, pubsPath] = pos;
 const minMs = Number(val('--min-ms', '40'));
 const top = Number(val('--top', '10'));
-const switches = new Set(val('--switch', 'fle_progress_slice,fle_loop_slice').split(',').filter(Boolean));
+const switches = new Set(val('--switch', 'ss_progress_slice,ss_loop_slice').split(',').filter(Boolean));
 
 const table = new Map();
 for (const line of fs.readFileSync(tablePath, 'utf8').split('\n').slice(1)) {
@@ -47,7 +47,7 @@ const label = (id) => {
   const m = /^wasm-function\[(\d+)\]$/.exec(fn);
   const row = m ? table.get(Number(m[1])) : undefined;
   let l = m ? (row?.name ? row.name : `${fn} (not in the table)`) : fn;
-  if (/^(fle_|poll_)/.test(l)) l = l.replace(/_\d+$/, '');
+  if (/^(ss_|poll_)/.test(l)) l = l.replace(/_\d+$/, '');
   labelOf.set(id, l);
   return l;
 };

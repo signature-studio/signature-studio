@@ -1,5 +1,5 @@
 // The engine Worker's side of the audio output (decision 0175). The page sends { cmd: 'audio-init', sab, cap, dataOffset } BEFORE the engine starts; the engine's own JavaScript (EM_JS in
-// lift/runtime/fle_audio_ring.c, decision 0139) reads it as globalThis.ssAudioSab at its first audio call. Without the message nothing changes: the engine has no external consumer and uses its virtual clock.
+// lift/runtime/ss_audio_ring.c, decision 0139) reads it as globalThis.ssAudioSab at its first audio call. Without the message nothing changes: the engine has no external consumer and uses its virtual clock.
 // The same listener posts, every `reportMs`, the engine's own audio counters (fleAudioWorkerState / fleAudioPace of that EM_JS) with the Unlock times since the last post. It does not touch the engine's idle
 // protocol: it only reads, from timer turns of the Worker's event loop. Imported by worker.ts for its side effect (one line).
 export interface AsioStatsSnapshot {
@@ -80,7 +80,7 @@ export function stopAudioReport(): void {
 function report(s: WorkerScope): void {
   const st = s.fleAudioWorkerState?.();
   if (!st) return;
-  // Drain in place so fle_audio_transport's 4,000-entry cap never freezes unlock telemetry after ~6 minutes.
+  // Drain in place so ss_audio_transport's 4,000-entry cap never freezes unlock telemetry after ~6 minutes.
   const fresh = st.unlocks.splice(0);
   s.postMessage({
     type: 'aud2-worker',

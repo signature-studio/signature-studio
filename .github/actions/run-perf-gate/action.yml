@@ -1,5 +1,5 @@
 name: Run Tier-1 Performance Regression Gate (L-105)
-description: Restores cached engine bundle & demo projects, executes tools/perf-gate/run.mjs (P1/P2/P3 + fe-interp + CPU calibration), posts Markdown summary, and uploads perf-gate JSON artifact.
+description: Restores cached engine bundle & demo projects, executes tools/perf-gate/run.mjs (P1/P2/P3 + ss-interp + CPU calibration), posts Markdown summary, and uploads perf-gate JSON artifact.
 inputs:
   bundle-key:
     description: Primary R2 cache key for engine bundle

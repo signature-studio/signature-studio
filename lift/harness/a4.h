@@ -1,8 +1,8 @@
 /* A4 survey (docs/investigations/a4-survey-tool.md, decision 0060): at the stop report, read InitContext
  * (VA 0x15EAC90: +0 PackageUnitHeader*, +8 u32 InitCount) and the unit table from the guest image and print how far
  * DllMain -> InitUnits (f_4120c0) got. Harness only: nothing is added to the generated C. */
-#ifndef FLE_HARNESS_A4_H
-#define FLE_HARNESS_A4_H
+#ifndef SS_HARNESS_A4_H
+#define SS_HARNESS_A4_H
 
 #include <stdint.h>
 

@@ -5,7 +5,7 @@
  * by the InitUnits run (EnterCriticalSection, WaitForSingleObject, AcquireSRWLockExclusive), of three that do I/O (LoadLibraryW,
  * ReadFile, CreateFileW), and of the function-entry hook of trace.c (-finstrument-functions). At a call the configuration selects it
  * (globalThis.JSPI_CFG, set by the driver) either records the state (guest return address, guest rsp, live setjmp landings, depth of
- * fle_call_guest) or also suspends the wasm in a JS import made by EM_ASYNC_JS (a WebAssembly.Suspending function under -sJSPI) for
+ * ss_call_guest) or also suspends the wasm in a JS import made by EM_ASYNC_JS (a WebAssembly.Suspending function under -sJSPI) for
  * one microtask / one setTimeout(0) / one MessageChannel round trip, and then calls the real function. Neither the guest registers
  * nor the guest memory nor the real function's arguments are touched; nothing is printed, so the stdout of the engine is unchanged.
  *
@@ -21,9 +21,9 @@
 #include <stdlib.h>
 
 #include "a4.h"
-#include "fle_callback.h"
-#include "fle_dispatch.h"
-#include "fle_runtime.h"
+#include "ss_callback.h"
+#include "ss_dispatch.h"
+#include "ss_runtime.h"
 
 enum { K_ENTERCS, K_WAITSO, K_ACQSRW, K_ENTRY, K_LOADLIB, K_READFILE, K_CREATEFILE, K_N };
 
@@ -123,11 +123,11 @@ static void point(int kind) {
     if (!g.every[kind] || n < g.from[kind] || n > g.to[kind] || (n - g.from[kind]) % g.every[kind]) return;
     mode = g.mode;
     sp = R[4];
-    ret = fle_ld(sp, 8);
-    for (const fle_landing *l = fle_landing_top; l; l = l->prev) nland++;
+    ret = ss_ld(sp, 8);
+    for (const ss_landing *l = ss_landing_top; l; l = l->prev) nland++;
     if (mode == 0) {
         if (g.probe) jspi_probe();
-        jspi_rec(kind, (double)n, (double)ret, (double)sp, nland, (int)fle_callback_depth(), 0.0, 0.0, mode);
+        jspi_rec(kind, (double)n, (double)ret, (double)sp, nland, (int)ss_callback_depth(), 0.0, 0.0, mode);
         return;
     }
     if (g.probe) jspi_probe();
@@ -135,7 +135,7 @@ static void point(int kind) {
     if (mode == 4) js = jspi_nop(0);
     else js = jspi_suspend(mode);
     t1 = emscripten_get_now();
-    jspi_rec(kind, (double)n, (double)ret, (double)sp, nland, (int)fle_callback_depth(), t1 - t0, js, mode);
+    jspi_rec(kind, (double)n, (double)ret, (double)sp, nland, (int)ss_callback_depth(), t1 - t0, js, mode);
     if (g.exit_after && ++g.done >= g.exit_after) exit(0);
 }
 
@@ -146,12 +146,12 @@ static void point(int kind) {
         __real_##name();                                                                                                            \
     }
 
-WRAP(fle_imp_EnterCriticalSection, K_ENTERCS)
-WRAP(fle_imp_WaitForSingleObject, K_WAITSO)
-WRAP(fle_imp_AcquireSRWLockExclusive, K_ACQSRW)
-WRAP(fle_imp_LoadLibraryW, K_LOADLIB)
-WRAP(fle_imp_ReadFile, K_READFILE)
-WRAP(fle_imp_CreateFileW, K_CREATEFILE)
+WRAP(ss_imp_EnterCriticalSection, K_ENTERCS)
+WRAP(ss_imp_WaitForSingleObject, K_WAITSO)
+WRAP(ss_imp_AcquireSRWLockExclusive, K_ACQSRW)
+WRAP(ss_imp_LoadLibraryW, K_LOADLIB)
+WRAP(ss_imp_ReadFile, K_READFILE)
+WRAP(ss_imp_CreateFileW, K_CREATEFILE)
 
 /* The function-entry hook (-finstrument-functions) of trace.c, wrapped. A lifted function entry is the one that trace.c counted. */
 void __real___cyg_profile_func_enter(void *fn, void *call_site);

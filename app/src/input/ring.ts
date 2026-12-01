@@ -162,7 +162,7 @@ export class RingReader {
   }
 }
 
-/** decision 0280: the kinds of input that the runtime queues at a scheduler point, with the same functions the exports use (fle_g3_mouse / fle_g3_key / fle_g3_display). Any other kind (the task bar's syscmd, decision 0272, or a later one) is not taken there: it stays in the ring, with the records behind it, for the IdleDriver at the engine's next idle. */
+/** decision 0280: the kinds of input that the runtime queues at a scheduler point, with the same functions the exports use (ss_g3_mouse / ss_g3_key / ss_g3_display). Any other kind (the task bar's syscmd, decision 0272, or a later one) is not taken there: it stays in the ring, with the records behind it, for the IdleDriver at the engine's next idle. */
 export const takenAtSchedulerPoint = (ev: RawInput): ev is MouseRaw | KeyRaw | DisplayRaw =>
   ev.k === 'mouse' || ev.k === 'key' || ev.k === 'display';
 

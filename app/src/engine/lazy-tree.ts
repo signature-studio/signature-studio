@@ -14,7 +14,7 @@ export interface MountedLazyTree {
 }
 
 /**
- * `root` is the directory the seed list's host names are relative to (the engine's FLE_VFS_SEED_ROOT); the index goes to `<root>/vfs/index.bin` and the streams to `<root>/vfs/<name>`.
+ * `root` is the directory the seed list's host names are relative to (the engine's SS_VFS_SEED_ROOT); the index goes to `<root>/vfs/index.bin` and the streams to `<root>/vfs/<name>`.
  * `cacheBytes` is the budget of decoded chunks the page holds (the chunks of a file being read, and what was read lately).
  */
 export function mountLazyTree(

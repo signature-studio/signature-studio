@@ -1,0 +1,20 @@
+[package]
+name = "ss-wasmgen"
+description = "Prototype (decision 0157): x86-64 to WebAssembly, directly, over the ss-decode closure. Registers and status flags are wasm locals chosen per function; the C path (fe-lift) is not touched"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ss_wasmgen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ss-wasmgen"
+path = "src/main.rs"
+
+[dependencies]
+ss-pe = { path = "../ss-pe" }
+ss-decode = { path = "../ss-decode" }
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }

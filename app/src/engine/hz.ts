@@ -1,4 +1,4 @@
-// The refresh rate of the virtual display the guest is paced by (decision 0182; the runtime side is decision 0166: lift/runtime/fle_thread.c reads FLE_DWM_HZ and FLE_DISPLAYSETTINGS_FREQUENCY from the engine's
+// The refresh rate of the virtual display the guest is paced by (decision 0182; the runtime side is decision 0166: lift/runtime/ss_thread.c reads SS_DWM_HZ and SS_DISPLAYSETTINGS_FREQUENCY from the engine's
 // environment, 24..1000, default 60). The page measures the rate of requestAnimationFrame for `windowMs` and rounds it to the nearest standard rate (STANDARD_HZ, nearest in the ratio sense; the highest standard rate is 120, so a faster screen gets 120: decision 0268); if requestAnimationFrame
 // does not deliver enough frames (a hidden tab, a browser that stops it) the answer is the default and the page says so. It passes the SAME value for both variables.
 // Everything here is pure: the frame clock and the timer are passed in (test/unit/hz.test.ts), the page wires them to requestAnimationFrame and setTimeout (main.ts).
@@ -7,7 +7,7 @@ export const HZ_MIN = 24;
 export const HZ_MAX = 1000;
 /** S-hz-window: the stretch of frames that is measured, ms. 500 ms is 30 frames at 60 Hz and 120 at 240 Hz, which the median needs for the rounding to the standard rates (decision 0243: it was 1000 ms; the measurement runs while the assets download, and the part of it that is still running when they are done is added to the start-up) */
 export const HZ_WINDOW_MS = 500;
-/** the engine's default (fle_thread.c FLE_DWM_HZ, fle_monitor.h FLE_DISPLAYSETTINGS_FREQUENCY): what the engine runs at until the screen's rate is measured */
+/** the engine's default (ss_thread.c SS_DWM_HZ, ss_monitor.h SS_DISPLAYSETTINGS_FREQUENCY): what the engine runs at until the screen's rate is measured */
 export const HZ_DEFAULT = 60;
 /** S-hz-standard: the refresh rates displays are sold with that the measured rate is rounded to (50 and 100 Hz panels round to 60 and 90; Issue #1402 adds 30 at the low end for throttled pages; high-refresh displays run up to 300 Hz). */
 export const STANDARD_HZ: readonly number[] = [30, 60, 75, 90, 120, 144, 165, 180, 240, 300];
@@ -29,7 +29,7 @@ export function roundToStandardHz(measured: number): number {
 
 /** the engine environment for a rate: both variables, the same value */
 export function hzEnv(hz: number): Record<string, string> {
-  return { FLE_DWM_HZ: String(hz), FLE_DISPLAYSETTINGS_FREQUENCY: String(hz) };
+  return { SS_DWM_HZ: String(hz), SS_DISPLAYSETTINGS_FREQUENCY: String(hz) };
 }
 
 export interface FrameHost {
@@ -140,7 +140,7 @@ export function applyHz(measured: HzMeasurement | null, env: Record<string, stri
   Object.assign(env, hzEnv(hz));
   lines.push({
     level: 'info',
-    text: `display refresh rate ${hz} Hz for the engine (FLE_DWM_HZ=${hz}, FLE_DISPLAYSETTINGS_FREQUENCY=${hz})`,
+    text: `display refresh rate ${hz} Hz for the engine (SS_DWM_HZ=${hz}, SS_DISPLAYSETTINGS_FREQUENCY=${hz})`,
   });
   return { hz, warning: null, lines };
 }

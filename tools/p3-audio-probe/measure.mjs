@@ -1,7 +1,7 @@
 // P3 audio probe (Issue #1303): starts the page's AudioContext with CDP Input events (a press and a release on the page's status line, which the browser counts as a user gesture), starts the transport with a Space key, and reads the audio output's numbers (window.__app.audio.detail(): decision 0175 / 0211) over about 10 s. The product is not changed: every input is sent from here, and the start-up consent box is closed with "No thanks" from here too.
 // Usage: node tools/p3-audio-probe/measure.mjs <absolute path to the bundle directory raw/<name>> [<absolute path to a .flp project>] [--load none|ui] [--make-sound [--shot FILE]] > probe.json
 // --load ui: during the 10 s run the pointer moves over the guest's main window every 50 ms (CDP Input.dispatchMouseEvent), so the engine has UI work to do (#1304). The default is none.
-// --boot (#1334): the start-up window with nothing sent to the guest. The room is 1836x1056 CSS px at DPR 1.7647 (the guest screen is 3240x1863 device px). t0 is the first observation of engine-idle; the one key press (F24, the page has no status line to press since Issue #1481: it starts the AudioContext, no guest event) comes before the window; the numbers are read at t0+10 s and t0+70 s. maxRefillStallMs is the engine's own longest interval between two refills of the output ring (fle_audio_transport.c, the Worker's fleAudioWorkerState).
+// --boot (#1334): the start-up window with nothing sent to the guest. The room is 1836x1056 CSS px at DPR 1.7647 (the guest screen is 3240x1863 device px). t0 is the first observation of engine-idle; the one key press (F24, the page has no status line to press since Issue #1481: it starts the AudioContext, no guest event) comes before the window; the numbers are read at t0+10 s and t0+70 s. maxRefillStallMs is the engine's own longest interval between two refills of the output ring (ss_audio_transport.c, the Worker's fleAudioWorkerState).
 // --boot options (#1334, only with --boot): --press-at S: the press that starts the AudioContext comes S seconds (0 to 60) after engine-idle (default 0). --trace FILE: every 50 ms in the window, the page's underrun quanta and playing quanta and the engine's WR, RD (frames), publishes and maxPubGapMs, as TSV (tools/p3-audio-probe/trace-stats.mjs reads it). --profile FILE: the CDP CPU profile of the engine's Worker over the window (tools/p3-audio-probe/profile-names.mjs maps its wasm-function[N] to names); the page's main thread is profiled over the same window to FILE with ".main" before its extension (#1352). Both are measurements: they add CDP calls, so their runs are not the acceptance runs.
 // stdout: one JSON line. stderr: the log. Exit 1 when "error" is set, 2 when the arguments are wrong. Except (Issue #1400, #1403): once the project is being opened, "error" says why (the guest does not open it, or the engine stops during the open) and the exit is 0 (the open is a result to report, not a failure of the probe). The temporary directory is inside the repository (.tmp-p3-probe-*) and is removed.
 // end (Issue #1365): the engine's state, the page's title and its last 400 log lines, at the end of a run or after an error.
@@ -101,9 +101,9 @@ const SAMPLE_MISSING = /^(?:\[err\] )?missing-path: .*\\Data\\Patches\\.*\.wav"$
 const PROJECT_DIALOG_MS = 15000;
 // Issue #1335: the underruns of the page's audio output from its history (one entry per worklet post, 50 ms): the spans of posts whose count rose, as [fromMs, toMs] after the AudioContext started, with their quanta (a gap of 200 ms or less joins a span)
 const UNDERRUN_SPANS = `(() => { const a = window.__app.audio; const h = a.history; const t0 = a.startedAt; const out = []; let cur = null; for (let i = 1; i < h.length; i++) { const n = h[i].ur - h[i - 1].ur; if (n <= 0) continue; if (cur && h[i].page - cur.to <= 200) { cur.to = h[i].page; cur.quanta += n; } else { cur = { from: h[i].page, to: h[i].page, quanta: n }; out.push(cur); } } return { startedAtPage: t0 === null ? null : Math.round(t0), spans: out.map((s) => ({ fromMs: Math.round(s.from - t0), toMs: Math.round(s.to - t0), quanta: s.quanta })) }; })()`;
-// Issue #1373: the missing-path line (the runtime's fle_vfs_note_missing); the installer's list (the guest column, one path per line after the comment and the header); the number of first paths the breakdown lists; the two shapes a factory root can take (an absolute path's leading folder, on any drive; a %...%\ variable)
+// Issue #1373: the missing-path line (the runtime's ss_vfs_note_missing); the installer's list (the guest column, one path per line after the comment and the header); the number of first paths the breakdown lists; the two shapes a factory root can take (an absolute path's leading folder, on any drive; a %...%\ variable)
 const MISSING_LINE = /^(?:\[err\] )?missing-path: (\S+) (\d+) "(.*)"$/;
-// Issue #1412: the environment block's observation lines (the runtime's fle_env.c, first 200 per API): envLog is every one in the engine's log
+// Issue #1412: the environment block's observation lines (the runtime's ss_env.c, first 200 per API): envLog is every one in the engine's log
 const ENV_LINE = /^(?:\[err\] )?env: /;
 const INSTALLER_LIST = path.join(repo, 'inputs', 'installer-files.tsv');
 const NOT_IN_INSTALLER_FIRST = 10;
@@ -377,7 +377,7 @@ async function bootWindow(S, ev, audioNow, fromAudio, cdp, workers, out, tIdle, 
   }
 }
 
-// the engine's Worker: the one whose global fleAudioWorkerState exists (fle_audio_transport.c); null when none has it
+// the engine's Worker: the one whose global fleAudioWorkerState exists (ss_audio_transport.c); null when none has it
 async function engineWorker(cdp, workers) {
   const expr = "typeof globalThis.fleAudioWorkerState === 'function'";
   for (const sid of workers) {
@@ -387,7 +387,7 @@ async function engineWorker(cdp, workers) {
   return null;
 }
 
-// --trace (#1334): one row every TRACE_MS from engine-idle until the window ends: the page's underrun quanta and playing quanta (detail()), and the engine's WR and RD (frames; RD = rdHi + the low word, as fle_js_publish reads it), its publish count and maxPubGapMs. A failed sample ends the trace (the error goes to the log; the rows so far are written).
+// --trace (#1334): one row every TRACE_MS from engine-idle until the window ends: the page's underrun quanta and playing quanta (detail()), and the engine's WR and RD (frames; RD = rdHi + the low word, as ss_js_publish reads it), its publish count and maxPubGapMs. A failed sample ends the trace (the error goes to the log; the rows so far are written).
 async function traceLoop(audioNow, cdp, engine, tIdle, stop) {
   const rows = ['tMs\turQuanta\tplayingQuanta\tctxState\tpublishes\twr\trd\tmaxPubGapMs\twaits\tgapFrames\tpaceWaits\tpaceWaitMs'];
   const expr = '(() => { const A = globalThis.__fleAud; if (!A) return null; const f = globalThis.fleAudioWorkerState(); const p = globalThis.fleAudioPace ? globalThis.fleAudioPace() : {}; return { wr: A.wr, rd: A.rdHi + (Atomics.load(A.h, 0) >>> 0), publishes: f.publishes, maxPubGapMs: f.maxPubGapMs, waits: f.waits, gapFrames: f.gapFrames, paceWaits: p.waits, paceWaitMs: p.waitMs }; })()';
@@ -434,10 +434,10 @@ async function sleepUntil(at) {
   if (d > 0) await sleep(d);
 }
 
-// #1375: the publish log of the output ring. fle_js_publish (fle_audio_transport.c) sets A.runPub (whether the output was running) and then assigns A.lastPub = now at the end of each publish; a setter on lastPub appends [now, running] to A.__pl. Only this probe reads it; the product is not changed.
+// #1375: the publish log of the output ring. ss_js_publish (ss_audio_transport.c) sets A.runPub (whether the output was running) and then assigns A.lastPub = now at the end of each publish; a setter on lastPub appends [now, running] to A.__pl. Only this probe reads it; the product is not changed.
 const PUB_HOOK = "(() => { const A = globalThis.__fleAud; if (!A) return null; if (!A.__pl) { let lp = A.lastPub; A.__pl = []; Object.defineProperty(A, 'lastPub', { configurable: true, enumerable: true, get() { return lp; }, set(v) { lp = v; A.__pl.push([v, A.runPub ? 1 : 0]); } }); } return performance.now(); })()";
 const PUB_LOG = "(() => { const A = globalThis.__fleAud; return A && A.__pl ? A.__pl : null; })()";
-// #1375: the counts of the scheduler points (fle_thread.c sched_stat, read through fle_audio_sched_stat in fle_audio_transport.c)
+// #1375: the counts of the scheduler points (ss_thread.c sched_stat, read through ss_audio_sched_stat in ss_audio_transport.c)
 const SCHED_STATS = 'globalThis.fleSchedStats ? globalThis.fleSchedStats() : null';
 
 // the engine's Worker: an expression's value (returnByValue)
@@ -461,7 +461,7 @@ function windowMaxGap(entries, w0, w1) {
   return { maxMs: Math.round(maxMs * 10) / 10, publishes };
 }
 
-// the engine's own count (fle_audio_transport.c: the longest interval between two refills of the output ring since its first one). The Worker's global is read through CDP; the other Workers (the renderer) have no fleAudioWorkerState and answer null.
+// the engine's own count (ss_audio_transport.c: the longest interval between two refills of the output ring since its first one). The Worker's global is read through CDP; the other Workers (the renderer) have no fleAudioWorkerState and answer null.
 async function enginePublishGap(cdp, workers) {
   const expr = "(() => { const f = globalThis.fleAudioWorkerState; return typeof f === 'function' ? f().maxPubGapMs : null; })()";
   for (const sid of workers) {
@@ -616,8 +616,17 @@ async function ctrlO(S, ev) {
   await S('Input.dispatchKeyEvent', { type: 'keyUp', ...ctrl, modifiers: 0 });
 }
 
-async function clickSelector(S, ev, selector) {
-  const r = await ev(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+async function clickSelector(S, _ev, selector) {
+  const doc = await S('Runtime.evaluate', { expression: 'document', returnByValue: false });
+  const res = await S('Runtime.callFunctionOn', {
+    objectId: doc.result.objectId,
+    functionDeclaration:
+      'function(sel) { const e = this.querySelector(sel); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; }',
+    arguments: [{ value: selector }],
+    returnByValue: true,
+  });
+  if (res.exceptionDetails) throw new Error(`clickSelector: ${res.exceptionDetails.text}`);
+  const r = res.result.value;
   if (!r) throw new Error(`no element ${selector}`);
   await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y, button: 'none', buttons: 0, pointerType: 'mouse' });
   await sleep(60);

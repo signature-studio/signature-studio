@@ -5,16 +5,16 @@
 # variable that overrides it; a test whose file is missing prints SKIPPED and passes (or, when the variable is set to a missing file, fails). This script
 # sets the variables that need setting and reports every input it could not find, so that a SKIP is never a surprise.
 #
-# DSP_IPPV2_PE is deliberately left unset: fe-pe/tests/rebase.rs, jt_cpu.rs and gs_stacklimit.rs need the un-rebased dsp_ippv2_x64.dll (image base
-# 0x180000000), and two tests of fe-decode/tests/msvc_switch.rs read the same variable but need the copy rebased to 0x2000000 (otherwise they print
+# DSP_IPPV2_PE is deliberately left unset: ss-pe/tests/rebase.rs, jt_cpu.rs and gs_stacklimit.rs need the un-rebased dsp_ippv2_x64.dll (image base
+# 0x180000000), and two tests of ss-decode/tests/msvc_switch.rs read the same variable but need the copy rebased to 0x2000000 (otherwise they print
 # "SKIPPED: the image base is 0x180000000" and pass without checking anything). Unset, each test uses its own default path, which is the right file.
 #
-# FLE_INPUT_ROOT: a checkout that has the inputs (default: this checkout). In a worktree or a clean export, `FLE_INPUT_ROOT=/path/to/main/checkout
+# SS_INPUT_ROOT: a checkout that has the inputs (default: this checkout). In a worktree or a clean export, `SS_INPUT_ROOT=/path/to/main/checkout
 # harness/test-env.sh --link` makes symlinks to the inputs at their default places (they are all git-ignored paths).
 _here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 _lift=$(cd "$_here/.." && pwd)
 _repo=$(cd "$_lift/.." && pwd)
-_root=${FLE_INPUT_ROOT:-$_repo}
+_root=${SS_INPUT_ROOT:-$_repo}
 _link=0; [ "${1:-}" = "--link" ] && _link=1
 _missing=0
 _find() { # name relative-path (from the repo root)
@@ -39,7 +39,7 @@ for rel in lift/out-ext/dsp_ippv2_x64.dll lift/out-blend2d/Blend2D.dll lift/out-
 done
 export PYTHONDONTWRITEBYTECODE=1
 export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
-export FLE_TEST_MISSING_INPUTS=$_missing
+export SS_TEST_MISSING_INPUTS=$_missing
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     echo "test-env: repo $_repo, inputs from $_root, $_missing input(s) missing"
     env | grep -E '^(FLENGINE_PE|FLENGINE_DLL|ILTOOLS_DLL|BLEND2D_PE|DSP_IPPV2_PE_2000000|FREETYPE_PE|FL64_EXE)=' | sort

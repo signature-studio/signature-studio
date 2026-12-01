@@ -1,9 +1,9 @@
 #!/bin/bash
 # mk-rta-assets.sh   (ci1, 2026-11-07, PM 09:3x): the RT-A test bundle (real threads, GIL=1; mt3 0315) with engine.env changed ONLY by one key each, for the P3 sweep and the Export check. No browser, no server, no build.
 #   assets-rta     the manifest as it is (n = navigator.hardwareConcurrency, Workers N = clamp(n-1, 2, 8))
-#   assets-rta-w2  + FLE_WORKERS=2          (N = 2, n as the host's)
-#   assets-rta-p2  + FLE_PROCESSORS=2       (n = 2; N as the bundle derives it)
-#   assets-rta-p2w2 + FLE_PROCESSORS=2 FLE_WORKERS=2
+#   assets-rta-w2  + SS_WORKERS=2          (N = 2, n as the host's)
+#   assets-rta-p2  + SS_PROCESSORS=2       (n = 2; N as the bundle derives it)
+#   assets-rta-p2w2 + SS_PROCESSORS=2 SS_WORKERS=2
 set -eu
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 B=${1:-$HOME/work/mt3w-s1/ci-rt1/engine/bundle/ss-engine-test-rt1-91bf78f6}; BID=$(basename "$B")
@@ -22,6 +22,6 @@ PY
   echo "assets-$n: $* (diff vs bundle manifest: $(diff <(python3 -c "import json;print(json.dumps(json.load(open('$B/manifest.json')),indent=2,sort_keys=True))") <(python3 -c "import json;print(json.dumps(json.load(open('$a/manifest.json')),indent=2,sort_keys=True))") | grep -c '^[<>]') lines)"
 }
 mk rta
-mk rta-w2 FLE_WORKERS=2
-mk rta-p2 FLE_PROCESSORS=2
-mk rta-p2w2 FLE_PROCESSORS=2 FLE_WORKERS=2
+mk rta-w2 SS_WORKERS=2
+mk rta-p2 SS_PROCESSORS=2
+mk rta-p2w2 SS_PROCESSORS=2 SS_WORKERS=2

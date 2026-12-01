@@ -1,5 +1,5 @@
 // What the page says about the engine's state (decision 0141): waiting for input, computing (for how long), starting, stopped. Pure: the state is a function of the instants the page has seen, so the same code
-// serves the screen and the tests. The engine does not tell the page "I am busy": it is busy from the moment it was resumed until it calls fle_idle_wait again (the Worker cannot post while the engine computes),
+// serves the screen and the tests. The engine does not tell the page "I am busy": it is busy from the moment it was resumed until it calls ss_idle_wait again (the Worker cannot post while the engine computes),
 // so "computing for N s" is `now - the time of the last resume`.
 export interface EngineClockState {
   /** the page asked the Worker to start the engine (ms, same clock as `now`) */

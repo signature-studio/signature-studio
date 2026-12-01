@@ -9,7 +9,7 @@ import {
 } from '../../shared/perf.ts';
 export const EXIT_MESSAGE_MAX = 400;
 
-/** paths that belong to the virtual machine of the engine (lift/runtime/fle_env.h: C:\Windows, C:\Program Files\Image-Line\...) or to the host's own pseudo files: kept, because they say which module / file the engine asked for */
+/** paths that belong to the virtual machine of the engine (lift/runtime/ss_env.h: C:\Windows, C:\Program Files\Image-Line\...) or to the host's own pseudo files: kept, because they say which module / file the engine asked for */
 const KEEP_WINDOWS_ROOTS = /^[A-Za-z]:\\(?:Windows|Program Files(?: \(x86\))?|ProgramData)(?:\\|$)/i;
 const KEEP_POSIX_ROOTS = /^\/(?:proc|dev|sys)(?:\/|$)/;
 /** files a person owns (a project, a sample, an archive): the name is dropped wherever it stands */

@@ -16,28 +16,28 @@ import {
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
 const rt = (f: string): string => fs.readFileSync(path.join(REPO, 'lift/runtime', f), 'utf8');
 
-describe('the layout is the one of lift/runtime/fle_desk.h (read from the file)', () => {
-  const h = rt('fle_desk.h');
+describe('the layout is the one of lift/runtime/ss_desk.h (read from the file)', () => {
+  const h = rt('ss_desk.h');
   const def = (n: string): number => Number(new RegExp(`#define ${n}\\s+(0x[0-9a-fA-F]+|\\d+)u?`).exec(h)?.[1]);
   it('magic, version and the number of rectangles', () => {
-    expect(def('FLE_DESK_MAGIC')).toBe(DESK_MAGIC);
-    expect(def('FLE_DESK_VERSION')).toBe(DESK_VERSION);
-    expect(def('FLE_DESK_MAX_RECTS')).toBe(DESK_MAX_RECTS);
+    expect(def('SS_DESK_MAGIC')).toBe(DESK_MAGIC);
+    expect(def('SS_DESK_VERSION')).toBe(DESK_VERSION);
+    expect(def('SS_DESK_MAX_RECTS')).toBe(DESK_MAX_RECTS);
   });
   it('the struct declares the fields in the order the reader assumes (16 header words, then rectangles of 4 words)', () => {
-    const st = /typedef struct \{([^}]*)\} fle_desk_state;/.exec(h)?.[1] ?? '';
+    const st = /typedef struct \{([^}]*)\} ss_desk_state;/.exec(h)?.[1] ?? '';
     const flat = st.replace(/\/\*.*?\*\//g, '').replace(/\s+/g, ' ');
     expect(flat).toContain(
-      'uint32_t magic, version; uint32_t width, height, stride; uint32_t pixels; uint32_t gen; uint32_t n_rects; uint32_t n_windows; uint32_t flags; uint32_t reserved[6]; fle_desk_rect rects[FLE_DESK_MAX_RECTS];',
+      'uint32_t magic, version; uint32_t width, height, stride; uint32_t pixels; uint32_t gen; uint32_t n_rects; uint32_t n_windows; uint32_t flags; uint32_t reserved[6]; ss_desk_rect rects[SS_DESK_MAX_RECTS];',
     );
     expect(DESK_HEADER_BYTES).toBe(16 * 4);
     expect(DESK_RECT_BYTES).toBe(16);
-    const rect = /typedef struct \{([^}]*)\} fle_desk_rect;/.exec(h)?.[1] ?? '';
+    const rect = /typedef struct \{([^}]*)\} ss_desk_rect;/.exec(h)?.[1] ?? '';
     expect(rect.replace(/\/\*.*?\*\//g, '').replace(/\s+/g, ' ')).toContain('int32_t x0, y0, x1, y1;');
   });
   it('the picture is RGBA bytes: the header says so and the compositor converts BGRX to R, G, B, 255', () => {
     expect(h).toMatch(/R, G, B, A \(A = 255\)/);
-    expect(rt('fle_desk.c')).toContain('bgrx_to_rgba');
+    expect(rt('ss_desk.c')).toContain('bgrx_to_rgba');
   });
 });
 

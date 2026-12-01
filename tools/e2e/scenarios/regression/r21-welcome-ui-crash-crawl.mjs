@@ -147,7 +147,7 @@ export default {
         return result(false, first.state, [`initial boot failed: ${first.state}`]);
       }
 
-      // 1. Welcome -> Launch Loop Starter (catches Delphi SEH across fle_call_guest host callback)
+      // 1. Welcome -> Launch Loop Starter (catches Delphi SEH across ss_call_guest host callback)
       const welcome = await guest.findWindow((w) => w.cls === WELCOME);
       if (welcome) {
         await noThanks(guest);

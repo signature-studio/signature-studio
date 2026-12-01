@@ -1,4 +1,4 @@
-// The page's desktop (decision 0141, reduced by decisions 0223 and opt1/0243): the engine is shown on ONE canvas (deskCanvas()): its windows are composed by the runtime (lift/runtime/fle_desk.c), the engine
+// The page's desktop (decision 0141, reduced by decisions 0223 and opt1/0243): the engine is shown on ONE canvas (deskCanvas()): its windows are composed by the runtime (lift/runtime/ss_desk.c), the engine
 // Worker shows the picture on that canvas, and the page knows no window. DesktopView sizes the box and the canvas and answers the geometry the input code needs.
 import { SCREEN } from '../input/events.ts';
 import type { ViewRect } from '../input/tracker.ts';

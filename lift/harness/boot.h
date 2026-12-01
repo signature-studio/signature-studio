@@ -1,6 +1,6 @@
 /* Shared declarations for the native harness. Not part of the generated output. */
-#ifndef FLE_HARNESS_BOOT_H
-#define FLE_HARNESS_BOOT_H
+#ifndef SS_HARNESS_BOOT_H
+#define SS_HARNESS_BOOT_H
 
 #include <stddef.h>
 #include <stdint.h>

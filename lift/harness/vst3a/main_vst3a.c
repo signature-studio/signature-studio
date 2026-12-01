@@ -1,7 +1,7 @@
 /* vst3a copy of main_vst.c (decision 0165, PROVISIONAL): Serum 2 (an instrument, separate controller class, MIDI note events, TLS callback, per-function counters).
  * Minimal VST3 host for a lifted plugin (decision 0156, PROVISIONAL). Maps the plugin's PE at its ImageBase, runs the PE entry (DllMain) and then the VST3
  * module/component/processor calls of the public SDK documentation (the call order of the "Audio Processor Call Sequence" workflow diagram) through the lifted machine
- * code, with the plugin's vtables called as `call [vtable+8*slot]` (fle_dispatch). Native build (build_vst_native.sh); the wasm build uses the same source.
+ * code, with the plugin's vtables called as `call [vtable+8*slot]` (ss_dispatch). Native build (build_vst_native.sh); the wasm build uses the same source.
  * usage: vst-native FILE [--blocks N] [--frames F] [--scale S] [--silence] [--param-first V] [--out FILE] [--dump-in FILE] [--rate HZ] [--no-process]
  * Output lines "vst:" are logs; "RESULT" lines are for tools/. Nothing here is a measurement of a real Windows host. */
 #define _GNU_SOURCE
@@ -25,29 +25,29 @@
 #endif
 
 #include "boot.h"
-#include "fle_dispatch.h"
-#include "fle_runtime.h"
-#include "fle_vmap.h"
-#include "fle_modules.h"
-#include "fle_imports.h"
+#include "ss_dispatch.h"
+#include "ss_runtime.h"
+#include "ss_vmap.h"
+#include "ss_modules.h"
+#include "ss_imports.h"
 #include "vst_host.h"
 #include "vst3a.h"
-#include "fle_countf.h"
-#include "fle_mxcsr.h" /* the guest MXCSR (fle_mxcsr): printed at the stages, to tell whether the plugin sets FTZ/DAZ */
-#include "vfs_seed.h" /* decision 0110/0129: FLE_VFS_SEED, directories and files written to the virtual volume before the guest runs (off when unset) */
+#include "ss_countf.h"
+#include "ss_mxcsr.h" /* the guest MXCSR (ss_mxcsr): printed at the stages, to tell whether the plugin sets FTZ/DAZ */
+#include "vfs_seed.h" /* decision 0110/0129: SS_VFS_SEED, directories and files written to the virtual volume before the guest runs (off when unset) */
 
-void fle_teb_set_stack(uint64_t lo, uint64_t hi);
+void ss_teb_set_stack(uint64_t lo, uint64_t hi);
 extern uint64_t vst_module_base, vst_module_size;
-extern uint64_t fle_tls_values[];
-void fle_imp_TlsAlloc(void);
-void fle_imp_LoadLibraryW(void);
+extern uint64_t ss_tls_values[];
+void ss_imp_TlsAlloc(void);
+void ss_imp_LoadLibraryW(void);
 #ifndef VST_RM_NAME
 #error "VST_RM_NAME"
 #endif
-/* The instruction counters of a COUNT build (fle_count.h): all instructions, scalar SSE floating-point ones, other SSE ones. Zero in a build without -DFLE_COUNT. */
-uint64_t fle_icount, fle_icount_s, fle_icount_p, fle_icount_x, fle_icount_v;
-#ifdef FLE_MX_STATS
-void fle_mx_stats_dump(void);
+/* The instruction counters of a COUNT build (ss_count.h): all instructions, scalar SSE floating-point ones, other SSE ones. Zero in a build without -DSS_COUNT. */
+uint64_t ss_icount, ss_icount_s, ss_icount_p, ss_icount_x, ss_icount_v;
+#ifdef SS_MX_STATS
+void ss_mx_stats_dump(void);
 #endif
 
 #define ULL(x) ((unsigned long long)(x))
@@ -64,7 +64,7 @@ static double wall_now(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
 }
-static uint64_t icount(void) { return fle_icount; }
+static uint64_t icount(void) { return ss_icount; }
 
 /* export by name from the mapped image's export directory */
 static uint64_t export_va(uint64_t base, const char *name)
@@ -86,8 +86,8 @@ static uint64_t export_va(uint64_t base, const char *name)
 }
 
 /* Implicit TLS of the module (S-vst-tls): the loader's work for a PE with a TLS directory. Index = a slot that the runtime's own TlsAlloc hands out; the slot of the first
- * thread (fle_tls_values, which GS:[0x58] answers) holds a block made of the template and the zero fill; the index is written to AddressOfIndex. Threads that CreateThread
- * makes later start with zeroed slots (fle_imports.c) and would not find the block: the plugin's own threads are not modelled. TLS callbacks are not called (OTT has none). */
+ * thread (ss_tls_values, which GS:[0x58] answers) holds a block made of the template and the zero fill; the index is written to AddressOfIndex. Threads that CreateThread
+ * makes later start with zeroed slots (ss_imports.c) and would not find the block: the plugin's own threads are not modelled. TLS callbacks are not called (OTT has none). */
 uint64_t tls_cb[8];
 int ntls_cb;
 uint64_t vst3a_tls_idx, vst3a_tls_start, vst3a_tls_len;
@@ -107,19 +107,19 @@ static int tls_setup(uint64_t base, uint64_t size)
     block = (uint64_t)(uintptr_t)aligned_alloc(64, (n + 63) & ~(size_t)63);
     memset((void *)(uintptr_t)block, 0, (n + 63) & ~(size_t)63);
     memcpy((void *)(uintptr_t)block, (void *)(uintptr_t)start, (size_t)(end - start));
-    fle_imp_TlsAlloc();
+    ss_imp_TlsAlloc();
     idx = (uint32_t)R[0];
-    fle_tls_values[idx] = block;
-    fle_st(idxva, 4, idx);
+    ss_tls_values[idx] = block;
+    ss_st(idxva, 4, idx);
     vst3a_tls_idx = idx; vst3a_tls_start = start; vst3a_tls_len = n;
-    if (cbva) { for (int k = 0; k < 8 && fle_ld(cbva + 8u * k, 8); k++) { tls_cb[ntls_cb++] = fle_ld(cbva + 8u * k, 8); } }
+    if (cbva) { for (int k = 0; k < 8 && ss_ld(cbva + 8u * k, 8); k++) { tls_cb[ntls_cb++] = ss_ld(cbva + 8u * k, 8); } }
     printf("vst: TLS callbacks: %d\n", ntls_cb);
     printf("vst: tls raw %llu B + zero %u -> index %llu\n", ULL(end - start), zero, ULL(idx));
     return 1;
 }
 
 /* S-vst3a-iatptr: image_load fills every IAT slot with the slot's own VA (harness/image.c), which the lifted `call [IAT]` / `jmp [IAT]` never read (they call the row's function directly).
- * Serum 2's code also loads an IAT slot into a register and calls it later (`mov rdi,[GetModuleHandleW slot]; ...; call rdi`): fle_dispatch(slot VA) then finds no entry. As a loader
+ * Serum 2's code also loads an IAT slot into a register and calls it later (`mov rdi,[GetModuleHandleW slot]; ...; call rdi`): ss_dispatch(slot VA) then finds no entry. As a loader
  * would write the address of the function, this writes into each slot of an import that has a row the pseudo-VA of that row (the VA GetProcAddress also hands out), which the
  * dispatch table maps to the row's function. Imports without a row (ordinals) keep the slot VA. */
 static int iat_fixup(uint64_t base, uint64_t size)
@@ -144,14 +144,14 @@ static int iat_fixup(uint64_t base, uint64_t size)
                 unsigned o;
                 for (o = 0; o < vst3a_ord_count; o++)
                     if (!strcmp(vst3a_ord_table[o].dll, dll) && vst3a_ord_table[o].ordinal == (int)(th & 0xffff)) break;
-                if (o < vst3a_ord_count) { fle_st(base + ft + 8u * k, 8, vst3a_ord_table[o].va); nfix++; } else nmiss++;
+                if (o < vst3a_ord_count) { ss_st(base + ft + 8u * k, 8, vst3a_ord_table[o].va); nfix++; } else nmiss++;
                 continue;
             }
             nm = (const char *)m + (th & 0x7fffffffu) + 2;
-            for (j = 0; j < fle_resp_count; j++)
-                if (!strcmp(fle_resp_table[j].dll, dll) && !strcmp(fle_resp_table[j].name, nm)) break;
-            if (j == fle_resp_count) { nmiss++; printf("vst: IAT: no row for %s!%s\n", dll, nm); continue; }
-            fle_st(base + ft + 8u * k, 8, fle_resp_table[j].va);
+            for (j = 0; j < ss_resp_count; j++)
+                if (!strcmp(ss_resp_table[j].dll, dll) && !strcmp(ss_resp_table[j].name, nm)) break;
+            if (j == ss_resp_count) { nmiss++; printf("vst: IAT: no row for %s!%s\n", dll, nm); continue; }
+            ss_st(base + ft + 8u * k, 8, ss_resp_table[j].va);
             nfix++;
         }
     }
@@ -164,7 +164,7 @@ static void u16_to_ascii(uint64_t p, char *out, size_t cap)
 {
     size_t i;
     for (i = 0; i + 1 < cap; i++) {
-        uint16_t c = (uint16_t)fle_ld(p + 2 * i, 2);
+        uint16_t c = (uint16_t)ss_ld(p + 2 * i, 2);
         if (!c) break;
         out[i] = c < 0x80 ? (char)c : '?';
     }
@@ -173,7 +173,7 @@ static void u16_to_ascii(uint64_t p, char *out, size_t cap)
 
 static void hexid(uint64_t p, char *out)
 {
-    for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02X", (unsigned)fle_ld(p + i, 1));
+    for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02X", (unsigned)ss_ld(p + i, 1));
 }
 
 typedef struct { uint32_t id; char title[64]; double def; int32_t steps; int32_t flags; } pinfo;
@@ -203,25 +203,25 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n)
     return h;
 }
 
-/* Per-function instruction counts of a COUNT build (count_fn.py): fle_fn_* are indexed by the function number of fnlist.tsv. fprof_snap() remembers the counters;
+/* Per-function instruction counts of a COUNT build (count_fn.py): ss_fn_* are indexed by the function number of fnlist.tsv. fprof_snap() remembers the counters;
  * fprof_dump(what, file) writes the difference since the last snapshot (or since the start) as rows "fid calls n s p x v" sorted by n and prints the summary. */
-#ifdef FLE_COUNT
-#include "fle_countf_ext.h"
+#ifdef SS_COUNT
+#include "ss_countf_ext.h"
 static uint64_t *snap[6];
 static void fprof_snap(void)
 {
-    uint64_t *cur[6] = { fle_fn_n, fle_fn_s, fle_fn_p, fle_fn_x, fle_fn_v, fle_fn_calls };
-    for (int k = 0; k < 6; k++) { if (!snap[k]) snap[k] = calloc(fle_fn_nf, 8); memcpy(snap[k], cur[k], (size_t)fle_fn_nf * 8); }
+    uint64_t *cur[6] = { ss_fn_n, ss_fn_s, ss_fn_p, ss_fn_x, ss_fn_v, ss_fn_calls };
+    for (int k = 0; k < 6; k++) { if (!snap[k]) snap[k] = calloc(ss_fn_nf, 8); memcpy(snap[k], cur[k], (size_t)ss_fn_nf * 8); }
 }
 typedef struct { uint32_t fid; uint64_t n, s, p, x, v, calls; } frow;
 static int frow_cmp(const void *a, const void *b) { uint64_t x = ((const frow *)a)->n, y = ((const frow *)b)->n; return x < y ? 1 : x > y ? -1 : 0; }
 static void fprof_dump(const char *what, const char *file)
 {
-    uint64_t *cur[6] = { fle_fn_n, fle_fn_s, fle_fn_p, fle_fn_x, fle_fn_v, fle_fn_calls };
-    frow *rows = malloc((size_t)fle_fn_nf * sizeof *rows);
+    uint64_t *cur[6] = { ss_fn_n, ss_fn_s, ss_fn_p, ss_fn_x, ss_fn_v, ss_fn_calls };
+    frow *rows = malloc((size_t)ss_fn_nf * sizeof *rows);
     size_t nr = 0, nfn_called = 0;
     uint64_t tot = 0, tx = 0, tv = 0, ts = 0, tp = 0, tc = 0;
-    for (uint32_t i = 0; i < fle_fn_nf; i++) {
+    for (uint32_t i = 0; i < ss_fn_nf; i++) {
         uint64_t d[6];
         for (int k = 0; k < 6; k++) d[k] = cur[k][i] - (snap[k] ? snap[k][i] : 0);
         if (!d[0] && !d[5]) continue;
@@ -256,9 +256,9 @@ static void fprof_dump(const char *what, const char *file) { (void)what; (void)f
 
 /* S-vst3a-registry: a REG_SZ value in the runtime's in-memory registry, created through the guest-facing stubs (as vfs_seed.h calls the VFS stubs): RegCreateKeyExW(root, subkey, 0, NULL, 0,
  * KEY_ALL_ACCESS-less KEY_SET_VALUE|KEY_CREATE_SUB_KEY, NULL, &h, NULL), RegSetValueExW(h, name, 0, REG_SZ, data, bytes), RegCloseKey. R[] and the stack pointer are put back. */
-void fle_imp_RegCreateKeyExW(void);
-void fle_imp_RegSetValueExW(void);
-void fle_imp_RegCloseKey(void);
+void ss_imp_RegCreateKeyExW(void);
+void ss_imp_RegSetValueExW(void);
+void ss_imp_RegCloseKey(void);
 static uint64_t seed_call(void (*fn)(void), const uint64_t *a)
 {
     static uint64_t stk[32];
@@ -278,11 +278,11 @@ static int seed_registry_sz(uint64_t root, const char *subkey, const char *name,
     static uint64_t hk;
     uint64_t save4 = R[4], r;
     w_of(wsub, subkey); w_of(wname, name); w_of(wval, value);
-    r = seed_call(fle_imp_RegCreateKeyExW, (const uint64_t[12]){ root, (uint64_t)(uintptr_t)wsub, 0, 0, 0, 0x6, 0, (uint64_t)(uintptr_t)&hk, 0 });
+    r = seed_call(ss_imp_RegCreateKeyExW, (const uint64_t[12]){ root, (uint64_t)(uintptr_t)wsub, 0, 0, 0, 0x6, 0, (uint64_t)(uintptr_t)&hk, 0 });
     if (r != 0) { fprintf(stderr, "vst: RegCreateKeyExW -> %llu\n", ULL(r)); R[4] = save4; return -1; }
-    r = seed_call(fle_imp_RegSetValueExW, (const uint64_t[12]){ hk, (uint64_t)(uintptr_t)wname, 0, 1, (uint64_t)(uintptr_t)wval, 2 * (strlen(value) + 1) });
+    r = seed_call(ss_imp_RegSetValueExW, (const uint64_t[12]){ hk, (uint64_t)(uintptr_t)wname, 0, 1, (uint64_t)(uintptr_t)wval, 2 * (strlen(value) + 1) });
     if (r != 0) { fprintf(stderr, "vst: RegSetValueExW -> %llu\n", ULL(r)); R[4] = save4; return -1; }
-    seed_call(fle_imp_RegCloseKey, (const uint64_t[12]){ hk });
+    seed_call(ss_imp_RegCloseKey, (const uint64_t[12]){ hk });
     R[4] = save4;
     printf("vst: registry seeded: HKLM\\%s\\%s = \"%s\"\n", subkey, name, value);
     return 0;
@@ -350,27 +350,27 @@ static int mi_run(uint64_t fac, const char *cid, vst_host *host, proc_setup *ps,
         uint64_t i0 = icount();
         memset(x, 0, sizeof *x);
         x->state = atoi(t);
-        fle_st(pobj, 8, 0);
+        ss_st(pobj, 8, 0);
         r = vcall(fac, 6, (uint64_t)(uintptr_t)cid, (uint64_t)(uintptr_t)IID_IComponent, pobj, 0);
-        x->comp = fle_ld(pobj, 8);
+        x->comp = ss_ld(pobj, 8);
         if ((r & 0xffffffffu) || !x->comp) { printf("vst: multi: createInstance failed\n"); return 3; }
         vcall(x->comp, 3, host->host_app, 0, 0, 0);
-        fle_st(pobj, 8, 0);
+        ss_st(pobj, 8, 0);
         vcall(x->comp, 0, (uint64_t)(uintptr_t)IID_IAudioProcessor, pobj, 0, 0);
-        x->proc = fle_ld(pobj, 8);
+        x->proc = ss_ld(pobj, 8);
         r = vcall(x->comp, 5, tuid, 0, 0, 0);
         if ((r & 0xffffffffu) == 0) {
-            fle_st(pobj, 8, 0);
+            ss_st(pobj, 8, 0);
             vcall(fac, 6, tuid, (uint64_t)(uintptr_t)IID_IEditController, pobj, 0);
-            x->ctrl = fle_ld(pobj, 8);
+            x->ctrl = ss_ld(pobj, 8);
             if (x->ctrl) vcall(x->ctrl, 3, host->host_app, 0, 0, 0);
         }
         if (x->ctrl) {
             vst_iid cpid; uint64_t po = (uint64_t)(uintptr_t)calloc(1, 16), cpc, cpe;
             vst_iid_make(cpid, 0x70A4156F, 0x6E6E4026, 0x989148BF, 0xAA60D8D1);
-            vcall(x->comp, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpc = fle_ld(po, 8);
-            fle_st(po, 8, 0);
-            vcall(x->ctrl, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpe = fle_ld(po, 8);
+            vcall(x->comp, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpc = ss_ld(po, 8);
+            ss_st(po, 8, 0);
+            vcall(x->ctrl, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpe = ss_ld(po, 8);
             if (cpc && cpe) { vcall(cpc, 3, cpe, 0, 0, 0); vcall(cpe, 3, cpc, 0, 0, 0); }
             vcall(x->ctrl, 16, host->comp_handler, 0, 0, 0);
         }
@@ -389,11 +389,11 @@ static int mi_run(uint64_t fac, const char *cid, vst_host *host, proc_setup *ps,
             r = vcall(x->comp, 12, vst3a_stream_new(b, (size_t)ns), 0, 0, 0);
             free(b);
             if (r & 0xffffffffu) printf("vst: multi: setState(%d) -> %#llx\n", x->state, ULL(r & 0xffffffffu));
-            if (yield_ms > 0) { void fle_imp_Sleep(void); uint64_t sv4 = R[4]; for (int y = 0; y < yield_ms; y += 10) { R[1] = 10; fle_imp_Sleep(); } R[4] = sv4; }
+            if (yield_ms > 0) { void ss_imp_Sleep(void); uint64_t sv4 = R[4]; for (int y = 0; y < yield_ms; y += 10) { R[1] = 10; ss_imp_Sleep(); } R[4] = sv4; }
         }
         {
             uint64_t arr_out = (uint64_t)(uintptr_t)calloc(1, 8);
-            fle_st(arr_out, 8, 3);
+            ss_st(arr_out, 8, 3);
             vcall(x->comp, 10, 0, 1, 0, 1);   /* activateBus(audio, out, 0, true) */
             vcall(x->comp, 10, 1, 0, 0, 1);   /* activateBus(event, in, 0, true) */
             vcall(x->comp, 10, 1, 1, 0, 1);   /* activateBus(event, out, 0, true) */
@@ -521,7 +521,7 @@ int main(int argc, char **argv)
     }
 #endif
     if (image_load(path, &img, err, sizeof err) != 0) { fprintf(stderr, "image: %s\n", err); return 2; }
-    fle_vmap_register_image(img.base);
+    ss_vmap_register_image(img.base);
     iat_fixup(img.base, img.size);
     vst_module_base = img.base; vst_module_size = img.size;
     printf("vst: image base=%#llx size=%#llx entry=%#llx imports=%zu exports=%zu\n", ULL(img.base), ULL(img.size), ULL(img.entry), img.nimports, img.nexports);
@@ -532,8 +532,8 @@ int main(int argc, char **argv)
     stk = aligned_alloc(4096, HARNESS_STACK_BYTES);
 #endif
     R[4] = ((uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES - 64) & ~UINT64_C(15);
-    fle_teb_set_stack((uint64_t)(uintptr_t)stk, (uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES);
-    fle_vmap_register_range((uint64_t)(uintptr_t)stk, HARNESS_STACK_BYTES, 0x04u, 0x20000u);
+    ss_teb_set_stack((uint64_t)(uintptr_t)stk, (uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES);
+    ss_vmap_register_range((uint64_t)(uintptr_t)stk, HARNESS_STACK_BYTES, 0x04u, 0x20000u);
     tls_setup(img.base, img.size);
     if (vfs_seed_from_env() != 0) return 2;
     vst_host_init(&host);
@@ -547,7 +547,7 @@ int main(int argc, char **argv)
         gcall(tls_cb[k], a, NULL);
         printf("vst: TLS callback %d at %#llx (DLL_PROCESS_ATTACH) returned, icount %llu\n", k, ULL(tls_cb[k]), ULL(icount() - c0));
     }
-    /* ---- LoadLibraryW of the plugin: fle_realmod_load runs DllMain(hinst = base, DLL_PROCESS_ATTACH) (decision 0082) ---- */
+    /* ---- LoadLibraryW of the plugin: ss_realmod_load runs DllMain(hinst = base, DLL_PROCESS_ATTACH) (decision 0082) ---- */
     {
         uint16_t wname[128];
         const char *nm = VST_RM_NAME;
@@ -556,9 +556,9 @@ int main(int argc, char **argv)
         for (i = 0; nm[i]; i++) wname[i] = (unsigned char)nm[i];
         wname[i] = 0;
         R[4] -= 8;
-        fle_st(R[4], 8, HARNESS_SENTINEL_RET);
+        ss_st(R[4], 8, HARNESS_SENTINEL_RET);
         R[1] = (uint64_t)(uintptr_t)wname;
-        fle_imp_LoadLibraryW();
+        ss_imp_LoadLibraryW();
         R[4] += 8;
         r = R[0];
         t_dll = cpu_now(); ic_dll = icount();
@@ -582,8 +582,8 @@ int main(int argc, char **argv)
         char s[512];
         r = vcall(fac, 3, info, 0, 0, 0);
         u16_to_ascii(0, s, 1);
-        { char v[65], u[257], e[129]; for (int i = 0; i < 64; i++) v[i] = (char)fle_ld(info + i, 1); v[64] = 0; for (int i = 0; i < 256; i++) u[i] = (char)fle_ld(info + 64 + i, 1); u[256] = 0; for (int i = 0; i < 128; i++) e[i] = (char)fle_ld(info + 320 + i, 1); e[128] = 0;
-          printf("vst: getFactoryInfo -> %#llx vendor=\"%s\" url=\"%s\" email=\"%s\" flags=%#x\n", ULL(r), v, u, e, (unsigned)fle_ld(info + 448, 4)); }
+        { char v[65], u[257], e[129]; for (int i = 0; i < 64; i++) v[i] = (char)ss_ld(info + i, 1); v[64] = 0; for (int i = 0; i < 256; i++) u[i] = (char)ss_ld(info + 64 + i, 1); u[256] = 0; for (int i = 0; i < 128; i++) e[i] = (char)ss_ld(info + 320 + i, 1); e[128] = 0;
+          printf("vst: getFactoryInfo -> %#llx vendor=\"%s\" url=\"%s\" email=\"%s\" flags=%#x\n", ULL(r), v, u, e, (unsigned)ss_ld(info + 448, 4)); }
         ncls = (int)vcall(fac, 4, 0, 0, 0, 0);
         printf("vst: countClasses() = %d\n", ncls);
         for (int i = 0; i < ncls; i++) {
@@ -591,35 +591,35 @@ int main(int argc, char **argv)
             memset((void *)(uintptr_t)info, 0, 512);
             r = vcall(fac, 5, (uint64_t)i, info, 0, 0);
             hexid(info, h);
-            for (int k = 0; k < 32; k++) cat[k] = (char)fle_ld(info + 20 + k, 1); cat[32] = 0;
-            for (int k = 0; k < 64; k++) nm[k] = (char)fle_ld(info + 52 + k, 1); nm[64] = 0;
-            printf("vst: class %d: getClassInfo -> %#llx cid=%s cardinality=%#x category=\"%s\" name=\"%s\"\n", i, ULL(r), h, (unsigned)fle_ld(info + 16, 4), cat, nm);
-            if (!strcmp(cat, "Audio Module Class") && audio_cls < 0 && (!want_class || strstr(nm, want_class))) { audio_cls = i; for (int k = 0; k < 16; k++) cid[k] = (char)fle_ld(info + k, 1); }
+            for (int k = 0; k < 32; k++) cat[k] = (char)ss_ld(info + 20 + k, 1); cat[32] = 0;
+            for (int k = 0; k < 64; k++) nm[k] = (char)ss_ld(info + 52 + k, 1); nm[64] = 0;
+            printf("vst: class %d: getClassInfo -> %#llx cid=%s cardinality=%#x category=\"%s\" name=\"%s\"\n", i, ULL(r), h, (unsigned)ss_ld(info + 16, 4), cat, nm);
+            if (!strcmp(cat, "Audio Module Class") && audio_cls < 0 && (!want_class || strstr(nm, want_class))) { audio_cls = i; for (int k = 0; k < 16; k++) cid[k] = (char)ss_ld(info + k, 1); }
         }
         /* IPluginFactory2: getClassInfo2 for the vendor/version/subcategories */
         {
             uint64_t f2 = 0;
             r = vcall(fac, 0, (uint64_t)(uintptr_t)IID_IPluginFactory2, pobj, 0, 0);
-            f2 = fle_ld(pobj, 8);
+            f2 = ss_ld(pobj, 8);
             printf("vst: queryInterface(IPluginFactory2) -> %#llx\n", ULL(r));
             if ((r & 0xffffffffu) == 0 && f2) {
                 for (int i = 0; i < ncls; i++) {
                     char sub[129], ven[65], ver[65], sdk[65];
                     memset((void *)(uintptr_t)info, 0, 512);
                     r = vcall(f2, 7, (uint64_t)i, info, 0, 0);
-                    for (int k = 0; k < 128; k++) sub[k] = (char)fle_ld(info + 120 + k, 1); sub[128] = 0;
-                    for (int k = 0; k < 64; k++) ven[k] = (char)fle_ld(info + 248 + k, 1); ven[64] = 0;
-                    for (int k = 0; k < 64; k++) ver[k] = (char)fle_ld(info + 312 + k, 1); ver[64] = 0;
-                    for (int k = 0; k < 64; k++) sdk[k] = (char)fle_ld(info + 376 + k, 1); sdk[64] = 0;
-                    printf("vst: class %d: getClassInfo2 -> %#llx classFlags=%#x sub=\"%s\" vendor=\"%s\" version=\"%s\" sdk=\"%s\"\n", i, ULL(r), (unsigned)fle_ld(info + 116, 4), sub, ven, ver, sdk);
+                    for (int k = 0; k < 128; k++) sub[k] = (char)ss_ld(info + 120 + k, 1); sub[128] = 0;
+                    for (int k = 0; k < 64; k++) ven[k] = (char)ss_ld(info + 248 + k, 1); ven[64] = 0;
+                    for (int k = 0; k < 64; k++) ver[k] = (char)ss_ld(info + 312 + k, 1); ver[64] = 0;
+                    for (int k = 0; k < 64; k++) sdk[k] = (char)ss_ld(info + 376 + k, 1); sdk[64] = 0;
+                    printf("vst: class %d: getClassInfo2 -> %#llx classFlags=%#x sub=\"%s\" vendor=\"%s\" version=\"%s\" sdk=\"%s\"\n", i, ULL(r), (unsigned)ss_ld(info + 116, 4), sub, ven, ver, sdk);
                 }
             }
         }
         if (audio_cls < 0) { printf("vst: no Audio Module Class\n"); return 3; }
         /* createInstance(cid, IComponent) */
-        fle_st(pobj, 8, 0);
+        ss_st(pobj, 8, 0);
         r = vcall(fac, 6, (uint64_t)(uintptr_t)cid, (uint64_t)(uintptr_t)IID_IComponent, pobj, 0);
-        comp = fle_ld(pobj, 8);
+        comp = ss_ld(pobj, 8);
         printf("vst: createInstance(IComponent) -> %#llx component=%#llx\n", ULL(r), ULL(comp));
         if ((r & 0xffffffffu) != 0 || !comp) return 3;
     }
@@ -632,12 +632,12 @@ int main(int argc, char **argv)
     {
         uint64_t pobj = (uint64_t)(uintptr_t)calloc(1, 16), r;
         r = vcall(comp, 0, (uint64_t)(uintptr_t)IID_IAudioProcessor, pobj, 0, 0);
-        proc = fle_ld(pobj, 8);
+        proc = ss_ld(pobj, 8);
         printf("vst: queryInterface(IAudioProcessor) -> %#llx processor=%#llx\n", ULL(r & 0xffffffffu), ULL(proc));
         if ((r & 0xffffffffu) != 0 || !proc) return 3;
-        fle_st(pobj, 8, 0);
+        ss_st(pobj, 8, 0);
         r = vcall(comp, 0, (uint64_t)(uintptr_t)IID_IEditController, pobj, 0, 0);
-        ctrl = fle_ld(pobj, 8);
+        ctrl = ss_ld(pobj, 8);
         printf("vst: queryInterface(IEditController) on the component -> %#llx controller=%#llx\n", ULL(r & 0xffffffffu), ULL(ctrl));
         if ((r & 0xffffffffu) == 0 && ctrl) ctrl_same = 1;
         else {
@@ -645,9 +645,9 @@ int main(int argc, char **argv)
             r = vcall(comp, 5, tuid, 0, 0, 0);
             printf("vst: getControllerClassId -> %#llx\n", ULL(r & 0xffffffffu));
             if ((r & 0xffffffffu) == 0) {
-                fle_st(pobj, 8, 0);
+                ss_st(pobj, 8, 0);
                 r = vcall(fac, 6, tuid, (uint64_t)(uintptr_t)IID_IEditController, pobj, 0);
-                ctrl = fle_ld(pobj, 8);
+                ctrl = ss_ld(pobj, 8);
                 printf("vst: createInstance(IEditController) -> %#llx controller=%#llx\n", ULL(r & 0xffffffffu), ULL(ctrl));
                 if ((r & 0xffffffffu) == 0 && ctrl) {
                     r = vcall(ctrl, 3, host.host_app, 0, 0, 0);
@@ -660,10 +660,10 @@ int main(int argc, char **argv)
         /* S-vst3a-connect: IConnectionPoint (vst/ivstmessage.h, IID 70A4156F-6E6E-4026-9891-48BFAA60D8D1) of component and controller connected to each other, as a host does when the two are separate classes */
         vst_iid cpid; uint64_t po = (uint64_t)(uintptr_t)calloc(1, 16), cpc, cpe, r;
         vst_iid_make(cpid, 0x70A4156F, 0x6E6E4026, 0x989148BF, 0xAA60D8D1);
-        r = vcall(comp, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpc = fle_ld(po, 8);
+        r = vcall(comp, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpc = ss_ld(po, 8);
         printf("vst: queryInterface(IConnectionPoint) on the component -> %#llx %#llx\n", ULL(r & 0xffffffffu), ULL(cpc));
-        fle_st(po, 8, 0);
-        r = vcall(ctrl, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpe = fle_ld(po, 8);
+        ss_st(po, 8, 0);
+        r = vcall(ctrl, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpe = ss_ld(po, 8);
         printf("vst: queryInterface(IConnectionPoint) on the controller -> %#llx %#llx\n", ULL(r & 0xffffffffu), ULL(cpe));
         if (cpc && cpe) {
             r = vcall(cpc, 3, cpe, 0, 0, 0); printf("vst: component->connect(controller) -> %#llx\n", ULL(r & 0xffffffffu));
@@ -686,11 +686,11 @@ int main(int argc, char **argv)
             double d4[4] = {0, 0, 0, 0};
             memset((void *)(uintptr_t)info, 0, 800);
             r = vcall(ctrl, 9, (uint64_t)i, info, 0, 0);
-            pi[i].id = (uint32_t)fle_ld(info, 4);
+            pi[i].id = (uint32_t)ss_ld(info, 4);
             u16_to_ascii(info + 4, pi[i].title, sizeof pi[i].title);
-            pi[i].steps = (int32_t)fle_ld(info + 772, 4);
+            pi[i].steps = (int32_t)ss_ld(info + 772, 4);
             memcpy(&pi[i].def, (void *)(uintptr_t)(info + 776), 8);
-            pi[i].flags = (int32_t)fle_ld(info + 788, 4);
+            pi[i].flags = (int32_t)ss_ld(info + 788, 4);
             (void)d4;
             vcall(ctrl, 14, pi[i].id, 0, 0, 0);
             printf("vst: param %d: id=%u title=\"%s\" steps=%d default=%.6f flags=%#x value=%.6f\n", i, pi[i].id, pi[i].title, pi[i].steps, pi[i].def, (unsigned)pi[i].flags, gret_d());
@@ -732,9 +732,9 @@ int main(int argc, char **argv)
         }
         vst3a_stream_report();
         if (yield_ms > 0) {   /* S-vst3a-cv: the plugin's worker thread (multisample loader) runs while the host thread sleeps in the virtual clock */
-            void fle_imp_Sleep(void);
+            void ss_imp_Sleep(void);
             uint64_t sv4 = R[4];
-            for (int y = 0; y < yield_ms; y += 10) { R[1] = 10; fle_imp_Sleep(); }
+            for (int y = 0; y < yield_ms; y += 10) { R[1] = 10; ss_imp_Sleep(); }
             R[4] = sv4;
             printf("vst: yielded %d ms of virtual time to the plugin's threads\n", yield_ms);
         }
@@ -769,8 +769,8 @@ int main(int argc, char **argv)
                 memset((void *)(uintptr_t)bi, 0, 300);
                 r = vcall(comp, 8, 0, (uint64_t)d, (uint64_t)i, bi);
                 u16_to_ascii(bi + 12, nm, sizeof nm);
-                (d ? ch_out : ch_in)[i] = (int)fle_ld(bi + 8, 4);
-                printf("vst: getBusInfo(audio,%s,%d) -> %#llx channels=%d name=\"%s\" busType=%d flags=%#x\n", d ? "out" : "in", i, ULL(r & 0xffffffffu), (int)fle_ld(bi + 8, 4), nm, (int)fle_ld(bi + 268, 4), (unsigned)fle_ld(bi + 272, 4));
+                (d ? ch_out : ch_in)[i] = (int)ss_ld(bi + 8, 4);
+                printf("vst: getBusInfo(audio,%s,%d) -> %#llx channels=%d name=\"%s\" busType=%d flags=%#x\n", d ? "out" : "in", i, ULL(r & 0xffffffffu), (int)ss_ld(bi + 8, 4), nm, (int)ss_ld(bi + 268, 4), (unsigned)ss_ld(bi + 272, 4));
                 r = vcall(comp, 10, 0, (uint64_t)d, (uint64_t)i, 1);
                 printf("vst: activateBus(audio,%s,%d,true) -> %#llx\n", d ? "out" : "in", i, ULL(r & 0xffffffffu));
             }
@@ -782,13 +782,13 @@ int main(int argc, char **argv)
                 memset((void *)(uintptr_t)bi, 0, 300);
                 r = vcall(comp, 8, 1, (uint64_t)d, (uint64_t)i, bi);
                 u16_to_ascii(bi + 12, nm, sizeof nm);
-                printf("vst: getBusInfo(event,%s,%d) -> %#llx channels=%d name=\"%s\" busType=%d flags=%#x\n", d ? "out" : "in", i, ULL(r & 0xffffffffu), (int)fle_ld(bi + 8, 4), nm, (int)fle_ld(bi + 268, 4), (unsigned)fle_ld(bi + 272, 4));
+                printf("vst: getBusInfo(event,%s,%d) -> %#llx channels=%d name=\"%s\" busType=%d flags=%#x\n", d ? "out" : "in", i, ULL(r & 0xffffffffu), (int)ss_ld(bi + 8, 4), nm, (int)ss_ld(bi + 268, 4), (unsigned)ss_ld(bi + 272, 4));
                 r = vcall(comp, 10, 1, (uint64_t)d, (uint64_t)i, 1);
                 printf("vst: activateBus(event,%s,%d,true) -> %#llx\n", d ? "out" : "in", i, ULL(r & 0xffffffffu));
             }
         }
-        for (int i = 0; i < nin; i++) fle_st(arr_in + 8u * i, 8, ch_in[i] == 1 ? 1 : 3);
-        for (int i = 0; i < nout; i++) fle_st(arr_out + 8u * i, 8, ch_out[i] == 1 ? 1 : 3);
+        for (int i = 0; i < nin; i++) ss_st(arr_in + 8u * i, 8, ch_in[i] == 1 ? 1 : 3);
+        for (int i = 0; i < nout; i++) ss_st(arr_out + 8u * i, 8, ch_out[i] == 1 ? 1 : 3);
         r = vcall(proc, 3, arr_in, (uint64_t)nin, arr_out, (uint64_t)nout);
         printf("vst: setBusArrangements(%d in, %d out; mono if the bus has 1 channel, else stereo) -> %#llx\n", nin, nout, ULL(r & 0xffffffffu));
         r = vcall(proc, 5, 0, 0, 0, 0);
@@ -805,9 +805,9 @@ int main(int argc, char **argv)
         t_active = cpu_now(); ic_active = icount();
         printf("vst: IComponent::setActive(true) -> %#llx\n", ULL(r & 0xffffffffu));
         r = vcall(proc, 8, 1, 0, 0, 0);
-        printf("vst: setProcessing(true) -> %#llx   guest MXCSR now %#x\n", ULL(r & 0xffffffffu), (unsigned)fle_mxcsr);
+        printf("vst: setProcessing(true) -> %#llx   guest MXCSR now %#x\n", ULL(r & 0xffffffffu), (unsigned)ss_mxcsr);
         printf("vst: DllMain..setActive cpu %.3f ms  icount %llu\n", 1e3 * (t_active - t_start), ULL(ic_active - ic_start));
-        printf("RESULT init_cpu_ms=%.3f init_icount=%llu dllmain_cpu_ms=%.3f dllmain_icount=%llu init_icount_scalar_sse=%llu init_icount_other_sse=%llu\n", 1e3 * (t_active - t_start), ULL(ic_active - ic_start), 1e3 * (t_dll - t_start), ULL(ic_dll - ic_start), ULL(fle_icount_s), ULL(fle_icount_p));
+        printf("RESULT init_cpu_ms=%.3f init_icount=%llu dllmain_cpu_ms=%.3f dllmain_icount=%llu init_icount_scalar_sse=%llu init_icount_other_sse=%llu\n", 1e3 * (t_active - t_start), ULL(ic_active - ic_start), 1e3 * (t_dll - t_start), ULL(ic_dll - ic_start), ULL(ss_icount_s), ULL(ss_icount_p));
     }
     /* ---- the parameter, if asked ---- */
     if (pfirst >= 0 && ctrl && pfirst_idx >= 0) {
@@ -821,12 +821,12 @@ int main(int argc, char **argv)
     if (do_process && getenv("VST3A_DIAG_GUEST_FTZ")) {
         /* DIAGNOSTIC ONLY (decision 0165): the GUEST's MXCSR gets FTZ (bit 15) and DAZ (bit 6) before the first process call, as if the host had set them on the audio thread. The output is NOT the
          * plugin's with the real MXCSR (denormals are flushed); it tells how much of the time is spent in the exact handling of denormal operands. */
-        fle_mxcsr |= 0x8040u;
-        printf("vst: DIAGNOSTIC guest MXCSR now %#x (FTZ|DAZ set by the harness); the output below is not the plugin's with its own MXCSR\n", (unsigned)fle_mxcsr);
+        ss_mxcsr |= 0x8040u;
+        printf("vst: DIAGNOSTIC guest MXCSR now %#x (FTZ|DAZ set by the harness); the output below is not the plugin's with its own MXCSR\n", (unsigned)ss_mxcsr);
     }
     if (do_process && getenv("VST_DIAG_HOST_FTZ")) {
 #if defined(__x86_64__)
-        /* DIAGNOSTIC ONLY (decision 0156, worst-block analysis): FTZ|DAZ on the HOST's MXCSR. The guest's MXCSR (fle_mxcsr) is not touched; the output is NOT the plugin's
+        /* DIAGNOSTIC ONLY (decision 0156, worst-block analysis): FTZ|DAZ on the HOST's MXCSR. The guest's MXCSR (ss_mxcsr) is not touched; the output is NOT the plugin's
          * (denormal results differ), so the hash must not be compared. It tells whether the time of a denormal-heavy block is spent in the host's denormal handling. */
         _mm_setcsr(_mm_getcsr() | 0x8040u);
         printf("vst: DIAGNOSTIC host MXCSR FTZ|DAZ set; the output below is not the plugin's\n");
@@ -886,9 +886,9 @@ int main(int argc, char **argv)
             pc->proj_samples = (int64_t)n0;
             pc->proj_music = (double)n0 / rate * pc->tempo / 60.0;
             if (b == prof_block) fprof_snap();
-            t0 = cpu_now(); w0 = wall_now(); i0 = icount(); s0 = fle_icount_s; q0 = fle_icount_p;
+            t0 = cpu_now(); w0 = wall_now(); i0 = icount(); s0 = ss_icount_s; q0 = ss_icount_p;
             r = vcall(proc, 9, (uint64_t)(uintptr_t)pd, 0, 0, 0);
-            t1 = cpu_now(); w1 = wall_now(); i1 = icount(); s1 = fle_icount_s; q1 = fle_icount_p;
+            t1 = cpu_now(); w1 = wall_now(); i1 = icount(); s1 = ss_icount_s; q1 = ss_icount_p;
             if (b == prof_block) fprof_dump("process", getenv("VST3A_PROFILE_PROCESS"));
             ics_blocks += s1 - s0; icp_blocks += q1 - q0;
             if ((r & 0xffffffffu) != 0) { printf("vst: process returned %#llx at block %d\n", ULL(r & 0xffffffffu), b); return 3; }
@@ -910,7 +910,7 @@ int main(int argc, char **argv)
                 }
             }
             n0 += (uint64_t)frames;
-            if (b < 3 || b == blocks - 1 || getenv("VST_BLOCKS")) printf("vst: block %d  cpu %.3f ms  wall %.3f ms  icount %llu  events_out_added %llu  guest MXCSR %#x\n", b, 1e3 * (t1 - t0), 1e3 * (w1 - w0), ULL(i1 - i0), vst_ev_added(), (unsigned)fle_mxcsr);
+            if (b < 3 || b == blocks - 1 || getenv("VST_BLOCKS")) printf("vst: block %d  cpu %.3f ms  wall %.3f ms  icount %llu  events_out_added %llu  guest MXCSR %#x\n", b, 1e3 * (t1 - t0), 1e3 * (w1 - w0), ULL(i1 - i0), vst_ev_added(), (unsigned)ss_mxcsr);
         }
 #ifndef __EMSCRIPTEN__
         if (getenv("VST3A_SAMPLE")) samp_stop(getenv("VST3A_SAMPLE"));
@@ -935,8 +935,8 @@ int main(int argc, char **argv)
     vst3a_msg_report();
     vst3a_cv_report();
     if (multi_list) { int rc = mi_run(fac, cid, &host, ps, multi_list, state_dir, frames, rate, blocks, note_on, note_list, nnotes, yield_ms); if (rc) return rc; }
-#ifdef FLE_MX_STATS
-    fle_mx_stats_dump();
+#ifdef SS_MX_STATS
+    ss_mx_stats_dump();
 #endif
     /* ---- teardown ---- */
     {
@@ -954,14 +954,14 @@ int main(int argc, char **argv)
             uint64_t pobj = (uint64_t)(uintptr_t)calloc(1, 16), c2, p2;
             double t2a = cpu_now(), t2b;
             uint64_t i2a = icount();
-            fle_st(pobj, 8, 0);
+            ss_st(pobj, 8, 0);
             r = vcall(fac, 6, (uint64_t)(uintptr_t)cid, (uint64_t)(uintptr_t)IID_IComponent, pobj, 0);
-            c2 = fle_ld(pobj, 8);
+            c2 = ss_ld(pobj, 8);
             if ((r & 0xffffffffu) == 0 && c2) {
                 vcall(c2, 3, host.host_app, 0, 0, 0);
-                fle_st(pobj, 8, 0);
+                ss_st(pobj, 8, 0);
                 vcall(c2, 0, (uint64_t)(uintptr_t)IID_IAudioProcessor, pobj, 0, 0);
-                p2 = fle_ld(pobj, 8);
+                p2 = ss_ld(pobj, 8);
                 vcall(p2, 7, (uint64_t)(uintptr_t)ps, 0, 0, 0);
                 vcall(c2, 11, 1, 0, 0, 0);
                 t2b = cpu_now();

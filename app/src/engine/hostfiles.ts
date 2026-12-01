@@ -235,7 +235,7 @@ export class HostFiles {
   /**
    * The engine has read what it reads at start-up: closes the sources of the files that are not persistent, so that their bytes are freed in the Worker
    * (a stored copy is closed, which also gives its access handle back to other tabs). The names stay: an open of one of them from now on stops the engine by name instead of finding nothing.
-   * Issue #1357: the packs are persistent (sig-engine.ts). The guest reads a seed file at its first read (vfs_seed.h) and maps a real module at its LoadLibrary (fle_realmod_map_image), and both happen after the
+   * Issue #1357: the packs are persistent (sig-engine.ts). The guest reads a seed file at its first read (vfs_seed.h) and maps a real module at its LoadLibrary (ss_realmod_map_image), and both happen after the
    * first idle too: a pack released here made the Welcome window's "No thanks" and the Default project stop the engine. So only what is read at start-up is released (the index of the lazy install tree).
    */
   release(): void {

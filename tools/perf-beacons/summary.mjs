@@ -241,6 +241,7 @@ export function scrubWords(text) {
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<ip>')
     .replace(WIN_PATH, (p) => (VM_PATH.test(p) && !/^[A-Za-z]:\\Users(?:\\|$)/i.test(p) ? p : '<path>'))
     .replace(POSIX_PATH, (p) => (/^\/(?:proc|dev|sys)(?:\/|$)/.test(p) ? p : '<path>'))
+    .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
     .replace(/ {2,}/g, ' ')
     .trim()
@@ -406,7 +407,7 @@ const FUNC_NAMES_FILES = ['wasm-func-names.tsv.gz', 'wasm-func-names.tsv'];
 const FUNC_NAMES_DIR = /^func-names-(.+)$/;
 const WASM_FN = /wasm-function\[(\d+)\]/;
 
-/** the engine's function table (Issue #1404: lift/out-app/gen/wasm-func-names.tsv, written by fe-wasmgen): a header line, then index, kind, va, name per function. Returns index → { kind, va, name } */
+/** the engine's function table (Issue #1404: lift/out-app/gen/wasm-func-names.tsv, written by ss-wasmgen): a header line, then index, kind, va, name per function. Returns index → { kind, va, name } */
 export function parseFuncNames(text) {
   const lines = String(text).split('\n');
   if (lines[0].replace(/\r$/, '') !== FUNC_NAMES_HEADER) throw new Error('the function table has no header line (index, kind, va, name)');
@@ -569,7 +570,7 @@ export function stopsReport(recs, nowMs = Date.now(), { tables = null, json = fa
     out.push(`## 版 ${v}(停止したセッション ${xs.length} 件)`);
     out.push('');
     out.push(table(['指紋 (lastEngine・stopLine・abortKind・error.what・error.where の順)', '件数 (記録)', 'セッション', '終わり方', '最初 (UTC)', '最後 (UTC)', 'DPR の区分', '開く窓の答え: Demo の下 (files.engine)', '開く窓の答え: .flp (files.engine)', '起動からの時間 (pageMs)'],
-      rows.map((x) => [cellOf(x.fingerprint).replace(/\|/g, '\\|'), x.records, x.sessions, x.kinds, when(x.first), when(x.last), x.dpr, x.demo, x.flp, x.page])));
+      rows.map((x) => [cellOf(x.fingerprint).replace(/\\/g, '\\\\').replace(/\|/g, '\\|'), x.records, x.sessions, x.kinds, when(x.first), when(x.last), x.dpr, x.demo, x.flp, x.page])));
     out.push('');
   }
   return out.join('\n');

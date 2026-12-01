@@ -135,7 +135,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     expect(w.inR[128]).toBeCloseTo(0.42, 5);
   });
 
-  it('WasmRuntime fle_js_publish_planar and fle_js_capture_planar transfer planar Float32 directly', () => {
+  it('WasmRuntime ss_js_publish_planar and ss_js_capture_planar transfer planar Float32 directly', () => {
     const cap = 4096;
     const inCap = 1024;
     const sab = makeRingBuffer(cap, 44100);
@@ -169,7 +169,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       });
       rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
       const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
-      expect(env.fle_js_init!()).toBe(1);
+      expect(env.ss_js_init!()).toBe(1);
 
       // Planar publish: L at 0x1000, R at 0x2000, 256 frames
       const pL = 0x1000;
@@ -181,7 +181,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
         srcR[i] = -i / 256;
       }
       Atomics.store(new Int32Array(sab, 0, 32), W.STATE, STATE_PLAYING);
-      env.fle_js_publish_planar!(pL, pR, 256, 0, 44100);
+      env.ss_js_publish_planar!(pL, pR, 256, 0, 44100);
 
       const h = new Int32Array(sab, 0, 32);
       const d = new Float32Array(sab, DATA_OFFSET, cap * 2);
@@ -196,7 +196,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       const capR = 0x4000;
       const dstL = new Float32Array(rt.memory.buffer, capL, 128).fill(9.0);
       const dstR = new Float32Array(rt.memory.buffer, capR, 128).fill(9.0);
-      env.fle_js_capture_planar!(capL, capR, 128);
+      env.ss_js_capture_planar!(capL, capR, 128);
       expect(dstL[0]).toBe(0);
       expect(dstR[127]).toBe(0);
 
@@ -210,7 +210,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       }
       Atomics.store(ih, IN_W.WR, 128);
       Atomics.store(ih, IN_W.ACTIVE, 1);
-      env.fle_js_capture_planar!(capL, capR, 128);
+      env.ss_js_capture_planar!(capL, capR, 128);
       expect(dstL[0]).toBeCloseTo(0.25, 5);
       expect(dstR[0]).toBeCloseTo(-0.25, 5);
       expect(dstL[127]).toBeCloseTo(0.25 + 127 * 0.001, 5);
@@ -247,7 +247,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     expect(Atomics.load(w.h, W.ASIO_WAKE)).toBe(1);
   });
 
-  it('WasmRuntime fle_js_asio_wake arms W.ASIO_LEAD & W.ASIO_WAKE, fle_wasm_os_wake_main triggers onOsWake, and fle_wasm_os_thread_spawn falls back when Worker is absent', () => {
+  it('WasmRuntime ss_js_asio_wake arms W.ASIO_LEAD & W.ASIO_WAKE, ss_wasm_os_wake_main triggers onOsWake, and ss_wasm_os_thread_spawn falls back when Worker is absent', () => {
     const cap = 4096;
     const sab = makeRingBuffer(cap, 44100);
     const g = globalThis as unknown as {
@@ -277,14 +277,14 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       });
       rt.memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
       const env = rt.imports.env as Record<string, (...a: number[]) => number | void>;
-      expect(env.fle_js_init!()).toBe(1);
-      // In Node test env (no browser Worker / unshared memory), fle_wasm_os_thread_spawn returns 0 cleanly
-      expect(env.fle_wasm_os_thread_spawn!(1, 0x1000, 0x2000, 0x3000, 0x4000)).toBe(0);
-      env.fle_wasm_os_wake_main!();
+      expect(env.ss_js_init!()).toBe(1);
+      // In Node test env (no browser Worker / unshared memory), ss_wasm_os_thread_spawn returns 0 cleanly
+      expect(env.ss_wasm_os_thread_spawn!(1, 0x1000, 0x2000, 0x3000, 0x4000)).toBe(0);
+      env.ss_wasm_os_wake_main!();
       expect(osWakes).toBe(1);
 
       const h = new Int32Array(sab, 0, 32);
-      env.fle_js_asio_wake!(1536);
+      env.ss_js_asio_wake!(1536);
       expect(Atomics.load(h, W.ASIO_LEAD)).toBe(1536);
       expect(Atomics.load(h, W.ASIO_WAKE)).toBe(1);
 

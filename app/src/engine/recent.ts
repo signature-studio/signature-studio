@@ -1,6 +1,6 @@
 // Issue #1502: the Recent list of a project the person opened, kept across a reload. FL keeps its list in the registry (the values "1" to "49" under MRU: "1" is the newest, a REG_SZ
 // with the project's path; the reads are in #1409). FL's exit does not write it here (its shutdown does not return: pm-work/findings/recent-1502.md), so the page records the open:
-// the project's content goes into the journal as a user's file (reg-journal.ts op 5) and its path into the list (the value records, as lift/runtime/fle_reg.c writes them).
+// the project's content goes into the journal as a user's file (reg-journal.ts op 5) and its path into the list (the value records, as lift/runtime/ss_reg.c writes them).
 // Pure: the Worker holds the journal (regstore.ts). The key and the value names are FL's own (the ones FL reads), not a table of files.
 
 import { parseRecord, REG_OP } from './reg-journal.ts';
@@ -26,7 +26,7 @@ export function utf16Bytes(s: string): Uint8Array {
   return out;
 }
 
-/** a record as lift/runtime/fle_reg.c writes it: u8 op | u32 key bytes | key | u32 name bytes | name | u32 type | u32 data bytes | data (data for op 2 and 5 only) */
+/** a record as lift/runtime/ss_reg.c writes it: u8 op | u32 key bytes | key | u32 name bytes | name | u32 type | u32 data bytes | data (data for op 2 and 5 only) */
 export function recordBytes(op: number, key: string, name: string, type: number, data: Uint8Array): Uint8Array {
   const k = utf16Bytes(key),
     n = utf16Bytes(name);

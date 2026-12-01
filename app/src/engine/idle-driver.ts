@@ -1,6 +1,6 @@
-// The Worker's side of the engine's idle (decisions 0128 and 0136, wall-clock mode; decision 0141). While the engine waits for input it is suspended in the async import fle_idle_wait (lift/harness/web/fruity/
-// fle_idle_lib.js) and calls Module.fleIdle(n, nowTicks, nextTicks); the Worker's event loop then runs, and this class decides what the engine does next:
-//   - input events waiting (queued while the engine was busy) are given to the engine's input queue (fle_g3_mouse / fle_g3_key), the virtual clock first moved by the wall time that passed since the idle began
+// The Worker's side of the engine's idle (decisions 0128 and 0136, wall-clock mode; decision 0141). While the engine waits for input it is suspended in the async import ss_idle_wait (lift/harness/web/fruity/
+// ss_idle_lib.js) and calls Module.fleIdle(n, nowTicks, nextTicks); the Worker's event loop then runs, and this class decides what the engine does next:
+//   - input events waiting (queued while the engine was busy) are given to the engine's input queue (ss_g3_mouse / ss_g3_key), the virtual clock first moved by the wall time that passed since the idle began
 //     (never past the engine's next deadline), and the engine is resumed with code 0;
 //   - otherwise the engine's next deadline is paced against the wall clock (S-idle-clock-wall: virtual time runs at `rate` virtual ms per wall ms, and the clock is moved to the deadline exactly):
 //       (decision 0170) one mapping virtual <-> wall (the anchor, made at the first idle). A deadline that the wall clock has already reached is delivered at once, in the same turn of the event
@@ -22,11 +22,11 @@ export type ResumeWhy = 'input' | 'deadline' | 'end' | 'page';
 export interface EngineInput {
   mouse(kind: number, x: number, y: number, data: number): number;
   key(kind: number, vk: number, scan: number, ext: number): number;
-  /** decision 0212: the display changed to width x height (fle_g3_display); absent in a build that has no such export */
+  /** decision 0212: the display changed to width x height (ss_g3_display); absent in a build that has no such export */
   display?(width: number, height: number): number;
-  /** decision 0272: the taskbar button of window `lid` was pressed (fle_g3_taskbar_syscommand); absent in a build that has no such export */
+  /** decision 0272: the taskbar button of window `lid` was pressed (ss_g3_taskbar_syscommand); absent in a build that has no such export */
   syscommand?(lid: number, cmd: number): number;
-  /** Issue #1402: the page's measured rate of requestAnimationFrame (fle_g3_hz); absent in a build that has no such export */
+  /** Issue #1402: the page's measured rate of requestAnimationFrame (ss_g3_hz); absent in a build that has no such export */
   hz?(hz: number): number;
   clockTo(ticks: number): void;
 }
@@ -189,8 +189,8 @@ export class IdleDriver {
   }
 
   /**
-   * Decision 0280 (PROVISIONAL): inputs that the RUNTIME took from the ring itself, at one of its scheduler points while the engine was running (lift/harness/fruity_idle.c fle_input_ring_poll), not at an idle.
-   * They are in the engine's input queue already (fle_input_host_*); this only keeps the books the idle path keeps in apply(): the count, and the list of inputs that await their answer (the present that shows
+   * Decision 0280 (PROVISIONAL): inputs that the RUNTIME took from the ring itself, at one of its scheduler points while the engine was running (lift/harness/sigengine_idle.c ss_input_ring_poll), not at an idle.
+   * They are in the engine's input queue already (ss_input_host_*); this only keeps the books the idle path keeps in apply(): the count, and the list of inputs that await their answer (the present that shows
    * what the guest drew for them). The virtual clock is not moved (it is the engine's own: the engine is running, it is not waiting); an event is stamped with the virtual time of the moment it is queued.
    */
   injectedInline(done: Injected[]): void {
@@ -244,7 +244,7 @@ export class IdleDriver {
     this.pendingHz = hz;
   }
 
-  /** ends the session (the engine's fle_idle_wait returns < 0) */
+  /** ends the session (the engine's ss_idle_wait returns < 0) */
   end(): boolean {
     this.turnStart = this.host.now();
     return this.resume(-1, 'end');

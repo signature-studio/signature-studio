@@ -1,5 +1,5 @@
-// Decision 0223 (desk1): the desktop picture. The runtime's compositor (lift/runtime/fle_desk.c) keeps ONE picture of the virtual screen in the engine's linear memory (R, G, B, A bytes, 1920 x 1080) and
-// reports the rectangles that changed. This file reads that report (the layout is pinned to lift/runtime/fle_desk.h by test/unit/desk.test.ts) and shows the rectangles on the OffscreenCanvas the page handed to the Worker:
+// Decision 0223 (desk1): the desktop picture. The runtime's compositor (lift/runtime/ss_desk.c) keeps ONE picture of the virtual screen in the engine's linear memory (R, G, B, A bytes, 1920 x 1080) and
+// reports the rectangles that changed. This file reads that report (the layout is pinned to lift/runtime/ss_desk.h by test/unit/desk.test.ts) and shows the rectangles on the OffscreenCanvas the page handed to the Worker:
 // putImageData of an ImageData that is a VIEW of the picture in the engine's memory, with a dirty rectangle: no JS copy and no conversion of a pixel, no message to the page. The Worker knows nothing about windows here.
 export const DESK_MAGIC = 0x4b534544; // bytes 'D' 'E' 'S' 'K'
 export const DESK_VERSION = 1;
@@ -59,17 +59,17 @@ export function deskGen(buffer: ArrayBufferLike, ptr: number): number {
 
 /** the part of the engine's exports the presenter uses */
 export interface DeskApi {
-  /** fle_desk_compose(): the address of the state */
+  /** ss_desk_compose(): the address of the state */
   compose(): number;
-  /** fle_desk_resync(): the next compose reports the whole picture */
+  /** ss_desk_resync(): the next compose reports the whole picture */
   resync(): void;
-  /** fle_desk_describe(): a line per window drawn at the last compose (diagnostics) */
+  /** ss_desk_describe(): a line per window drawn at the last compose (diagnostics) */
   describe(): string;
-  /** decision 0240: fle_desk_scene(), fle_desk_scene_mode(), and fle_desk_scene_dirty(), or absent when the wasm was built before them */
+  /** decision 0240: ss_desk_scene(), ss_desk_scene_mode(), and ss_desk_scene_dirty(), or absent when the wasm was built before them */
   scene?(): number;
   sceneMode?(on: number): void;
   sceneDirty?(): number;
-  /** Multi-WebView2 isolation: fle_webview2_front_of(id), per-controller front rects (-1 word 0 when closed/destroyed) */
+  /** Multi-WebView2 isolation: ss_webview2_front_of(id), per-controller front rects (-1 word 0 when closed/destroyed) */
   frontOf?(id: number): number;
 }
 

@@ -1,7 +1,7 @@
 // (e) plugin-database-lists-builtins (Issue #1484): the Plugin database (the user's Presets\Plugin database\Installed\) lists the built-in plugins: one entry
 // for each plugin folder of lift/plugins/ that has a main DLL (本体; a folder of helpers only has none, Issue #1429). The engine's own listing of that folder
 // is the count: its enum-dir line (the number of names the listing returned). The plugins are counted here, from lift/plugins/ (no number is written in this
-// file); the names are the folders of the plugins' main DLLs, the same names fe-build writes (plugin_db_names).
+// file); the names are the folders of the plugins' main DLLs, the same names ss-build writes (plugin_db_names).
 import fs from 'node:fs';
 import path from 'node:path';
 import { closeWelcome, dismissProblems, noThanks, WELCOME, waitProjectOpen, waitStable } from '../../lib/flow.mjs';

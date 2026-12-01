@@ -11,7 +11,7 @@ const good = () => ({
     kind: 'signature-studio-v1',
     wasm: asset('/assets/ss/engine.abc.wasm'),
     args: ['/data/FLEngine_x64.dll', '/data/a.dll:/data/b.dll'],
-    env: { FLE_CALL_FRUITY: '1' },
+    env: { SS_CALL_FRUITY: '1' },
     options: {
       root: '/data',
       hostFilesAbi: 'crucible-wasm-v1',

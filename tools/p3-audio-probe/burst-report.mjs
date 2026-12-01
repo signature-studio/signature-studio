@@ -1,7 +1,7 @@
 // Burst report for a CDP CPU profile (#1352): the self time of each function by thread, the longest stretch of busy time that ran without a switch point for each function, and the longest switch-free runs of the whole profile.
 // Usage: node tools/p3-audio-probe/burst-report.mjs <profile.json> <wasm-func-names.tsv> [--hyb DIR] [--switch A,B] [--from-ms MS] [--to-ms MS] [--top N] [--runs N] > report.json
-// --switch: the names of the switch points (default fle_progress_slice,fle_loop_slice). A busy sample whose stack has one of them is a switch point; a switch-free run is a maximal run of consecutive busy samples without one (an idle sample ends it too).
-// --hyb DIR: the per-module tables of fe-wasmgen hybrid (lift/out-app/hyb, with dir/): a function whose status is "not selected for the new backend (hybrid)" is C (fe-lift output), "ok" is wasm.
+// --switch: the names of the switch points (default ss_progress_slice,ss_loop_slice). A busy sample whose stack has one of them is a switch point; a switch-free run is a maximal run of consecutive busy samples without one (an idle sample ends it too).
+// --hyb DIR: the per-module tables of ss-wasmgen hybrid (lift/out-app/hyb, with dir/): a function whose status is "not selected for the new backend (hybrid)" is C (fe-lift output), "ok" is wasm.
 // The per-function stretch is the longest run of consecutive busy samples without a switch point whose stacks all contain the function (the sample resolution is the profile's interval).
 // Times are ms from the start of the profile (the engine-idle of measure.mjs, for the Worker and the page alike). Sampled data: each sample's time is its interval to the next sample.
 import fs from 'node:fs';
@@ -16,7 +16,7 @@ if (pos.length !== 2) {
   process.exit(2);
 }
 const [profilePath, tablePath] = pos;
-const switches = new Set(val('--switch', 'fle_progress_slice,fle_loop_slice').split(',').filter(Boolean));
+const switches = new Set(val('--switch', 'ss_progress_slice,ss_loop_slice').split(',').filter(Boolean));
 const fromMs = Number(val('--from-ms', '0'));
 const toMs = Number(val('--to-ms', '1e12'));
 const top = Number(val('--top', '20'));
@@ -49,7 +49,7 @@ for (const f of hybFiles) {
 }
 const whereOf = (name) => {
   const m = /^f_([0-9a-f]+)$/.exec(name);
-  if (!m) return name.startsWith('fle_') || name.startsWith('poll_') ? 'C runtime' : name === '(program)' || name === '(garbage collector)' ? '-' : 'other';
+  if (!m) return name.startsWith('ss_') || name.startsWith('poll_') ? 'C runtime' : name === '(program)' || name === '(garbage collector)' ? '-' : 'other';
   const st = status.get(`0x${m[1]}`);
   if (st === undefined) return 'C (fe-lift; no status row)';
   return st === 'ok' ? 'wasm' : `C (fe-lift: ${st})`;
@@ -67,7 +67,7 @@ const label = (id) => {
   const m = /^wasm-function\[(\d+)\]$/.exec(fn);
   const row = m ? table.get(Number(m[1])) : undefined;
   let l = m ? (row?.name ? row.name : `${fn} (not in the table)`) : fn;
-  if (/^(fle_|poll_)/.test(l)) l = l.replace(/_\d+$/, '');
+  if (/^(ss_|poll_)/.test(l)) l = l.replace(/_\d+$/, '');
   labelOf.set(id, l);
   return l;
 };

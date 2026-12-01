@@ -1,5 +1,5 @@
 /* Host side of a VST3 session, shared by the vst3a harness (lift/harness/vst3a) and the plugin-worker wasm (lift/harness/web/mt1/plugin-worker).
- * The objects are static C structs whose method tables hold pseudo-VAs; the lifted plugin reaches them through fle_dispatch, and the generated
+ * The objects are static C structs whose method tables hold pseudo-VAs; the lifted plugin reaches them through ss_dispatch, and the generated
  * dispatch table maps each VST_HM_VA(...) to its vst_hm_* function (mkrows.sh writes those rows from vst_hm.def).
  * Interface IDs and HRESULTs: the VST3 SDK (vst3_pluginterfaces) and the Windows SDK. Not a copy of any vendor header. */
 #pragma once

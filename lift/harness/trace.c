@@ -14,7 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "fle_dispatch.h"
+#include "ss_dispatch.h"
 #include "boot.h"
 
 #define SHADOW_MAX 4096
@@ -69,8 +69,8 @@ static int hset_has(const uintptr_t *t, uintptr_t a) {
 __attribute__((no_instrument_function))
 static int is_lifted(void *fn) {
     if (!lifted_ready) {
-        for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-            hset_add(lifted, (uintptr_t)fle_dispatch_table[i].fn);
+        for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+            hset_add(lifted, (uintptr_t)ss_dispatch_table[i].fn);
         }
         lifted_ready = 1;
     }
@@ -102,8 +102,8 @@ void __cyg_profile_func_exit(void *fn, void *call_site) {
 }
 
 static uint64_t fn_to_va(void *fn) {
-    for (uint64_t i = 0; i < fle_dispatch_count; i++) {
-        if ((void *)fle_dispatch_table[i].fn == fn) return fle_dispatch_table[i].va;
+    for (uint64_t i = 0; i < ss_dispatch_count; i++) {
+        if ((void *)ss_dispatch_table[i].fn == fn) return ss_dispatch_table[i].va;
     }
     return 0;
 }
@@ -117,10 +117,10 @@ static const char *fn_name(uint64_t va, char *buf, size_t n) {
 }
 
 static const char *abort_kind(void) {
-    if (strstr(last_msg, "not a known function entry")) return "fle_dispatch_miss";
-    if (strstr(last_msg, "unsupported instruction")) return "fle_unsupported";
-    if (strstr(last_msg, "undefined flag")) return "fle_rd (undefined flag read)";
-    if (strstr(last_msg, "shift count")) return "fle_bad_count";
+    if (strstr(last_msg, "not a known function entry")) return "ss_dispatch_miss";
+    if (strstr(last_msg, "unsupported instruction")) return "ss_unsupported";
+    if (strstr(last_msg, "undefined flag")) return "ss_rd (undefined flag read)";
+    if (strstr(last_msg, "shift count")) return "ss_bad_count";
     return "(not a runtime message)";
 }
 

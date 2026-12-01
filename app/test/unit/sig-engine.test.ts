@@ -18,7 +18,7 @@ const u32 = (v: number): number[] => {
 const str = (s: string): number[] => [...u32(s.length), ...Array.from(new TextEncoder().encode(s))];
 const sec = (id: number, body: number[]): number[] => [id, ...u32(body.length), ...body];
 
-// Minimal wasm module: memory (2 pages) + fle_surface_table() -> 128 + __main_argc_argv(i32, i32) -> i32 (returns 0)
+// Minimal wasm module: memory (2 pages) + ss_surface_table() -> 128 + __main_argc_argv(i32, i32) -> i32 (returns 0)
 const MIN_ENGINE = new Uint8Array([
   0,
   0x61,
@@ -31,7 +31,7 @@ const MIN_ENGINE = new Uint8Array([
   ...sec(1, [2, 0x60, 0, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]),
   ...sec(3, [2, 0, 1]),
   ...sec(5, [1, 0, 2]),
-  ...sec(7, [3, ...str('memory'), 2, 0, ...str('fle_surface_table'), 0, 0, ...str('__main_argc_argv'), 0, 1]),
+  ...sec(7, [3, ...str('memory'), 2, 0, ...str('ss_surface_table'), 0, 0, ...str('__main_argc_argv'), 0, 1]),
   ...sec(10, [2, 5, 0, 0x41, 0x80, 0x01, 0x0b, 4, 0, 0x41, 0x00, 0x0b]),
 ]);
 
@@ -93,7 +93,7 @@ const manifest = (): Manifest => ({
     kind: 'signature-studio-v1',
     wasm: { url: '/e.wasm', size: 1, sha256: sha, compression: 'identity' },
     args: ['/data/FLEngine_x64.dll', '/data/m1.dll:/data/m2.dll'],
-    env: { FLE_CALL_FRUITY: '1', FLE_VFS_SEED_ROOT: '/data/seed' },
+    env: { SS_CALL_FRUITY: '1', SS_VFS_SEED_ROOT: '/data/seed' },
     options: { root: '/data', hostFilesAbi: 'crucible-wasm-v1' },
   },
   seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'ssseedp1' },
@@ -150,18 +150,18 @@ describe('SigEngine: the input exports and the window list (decision 0141)', () 
     if (mem) (eng as unknown as { memory: unknown }).memory = mem;
     return eng;
   };
-  it('inputApi passes the arguments of fle_g3_mouse / fle_g3_key / fle_g3_clock_to in the order of fruity_idle.c', async () => {
+  it('inputApi passes the arguments of ss_g3_mouse / ss_g3_key / ss_g3_clock_to in the order of sigengine_idle.c', async () => {
     const calls: string[] = [];
     const eng = await withExports({
-      fle_g3_mouse: (k: number, x: number, y: number, d: number) => {
+      ss_g3_mouse: (k: number, x: number, y: number, d: number) => {
         calls.push(`mouse ${k} ${x} ${y} ${d}`);
         return 1;
       },
-      fle_g3_key: (k: number, vk: number, sc: number, e: number) => {
+      ss_g3_key: (k: number, vk: number, sc: number, e: number) => {
         calls.push(`key ${k} ${vk} ${sc} ${e}`);
         return 1;
       },
-      fle_g3_clock_to: (t: number) => {
+      ss_g3_clock_to: (t: number) => {
         calls.push(`clock ${t}`);
       },
     });
@@ -171,20 +171,20 @@ describe('SigEngine: the input exports and the window list (decision 0141)', () 
     api.clockTo(36_000_160_000);
     expect(calls).toEqual(['mouse 2 958 599 0', 'key 5 32 57 0', 'clock 36000160000']);
   });
-  it('decision 0272: taskbarIconic needs both taskbar exports of fruity_idle.c; syscommand is in the inputApi only with both; a bundle built before decision 0267 has neither (null, nothing is shown)', async () => {
-    const base = { fle_g3_mouse: () => 1, fle_g3_key: () => 1, fle_g3_clock_to: () => undefined };
+  it('decision 0272: taskbarIconic needs both taskbar exports of sigengine_idle.c; syscommand is in the inputApi only with both; a bundle built before decision 0267 has neither (null, nothing is shown)', async () => {
+    const base = { ss_g3_mouse: () => 1, ss_g3_key: () => 1, ss_g3_clock_to: () => undefined };
     const none = await withExports(base);
     expect(none.taskbarIconic()).toBeNull();
     expect(Object.getOwnPropertyDescriptor(none.inputApi!, 'syscommand')?.value).toBeUndefined();
-    const half = await withExports({ ...base, fle_g3_taskbar_iconic: () => 7 });
+    const half = await withExports({ ...base, ss_g3_taskbar_iconic: () => 7 });
     expect(half.taskbarIconic()).toBeNull();
     expect(Object.getOwnPropertyDescriptor(half.inputApi!, 'syscommand')?.value).toBeUndefined();
     const calls: string[] = [];
     let iconic = 0;
     const full = await withExports({
       ...base,
-      fle_g3_taskbar_iconic: () => iconic,
-      fle_g3_taskbar_syscommand: (lid: number, cmd: number) => {
+      ss_g3_taskbar_iconic: () => iconic,
+      ss_g3_taskbar_syscommand: (lid: number, cmd: number) => {
         calls.push(`syscmd ${lid} ${cmd.toString(16)}`);
         return 1;
       },
@@ -196,12 +196,12 @@ describe('SigEngine: the input exports and the window list (decision 0141)', () 
     expect(calls).toEqual(['syscmd 7 f120']);
   });
   it('a wasm without the input exports (built before decision 0136) has no inputApi and no window list', async () => {
-    const eng = await withExports({ fle_surface_table: () => 128 });
+    const eng = await withExports({ ss_surface_table: () => 128 });
     expect(eng.inputApi).toBeNull();
     expect(eng.hasAppView).toBe(false);
     expect(eng.readAppView()).toBeNull();
   });
-  it("readAppView reads the structure fle_av_poll() points at, in the engine's memory", async () => {
+  it("readAppView reads the structure ss_av_poll() points at, in the engine's memory", async () => {
     const mem = new WebAssembly.Memory({ initial: 1 });
     const dv = new DataView(mem.buffer, 256);
     dv.setUint32(0, 0x50414c46, true);
@@ -211,7 +211,7 @@ describe('SigEngine: the input exports and the window list (decision 0141)', () 
     dv.setUint32(16, 7, true);
     dv.setUint32(20, 0x7fca0004, true);
     dv.setUint32(24, 32512, true);
-    const eng = await withExports({ fle_av_poll: () => 256 }, mem);
+    const eng = await withExports({ ss_av_poll: () => 256 }, mem);
     expect(eng.hasAppView).toBe(true);
     expect(eng.readAppView()).toMatchObject({ seq: 7, cursor: 0x7fca0004, cursorIdc: 32512, windows: [] });
   });
@@ -248,7 +248,7 @@ describe('SigEngine (zero-Emscripten WasmRuntime)', () => {
     expect((r as { message: string }).message).toMatch(/unreachable/i);
   });
 
-  it('stays pending while fle_idle_wait is suspended, and endIdle() delivers -1', async () => {
+  it('stays pending while ss_idle_wait is suspended, and endIdle() delivers -1', async () => {
     const h = host();
     const eng = await SigEngine.create(manifest(), await assets(MIN_ENGINE), h.h);
     await eng.runtime.instantiate(await WebAssembly.compile(MIN_ENGINE));

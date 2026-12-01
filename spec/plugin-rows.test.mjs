@@ -51,7 +51,7 @@ function error(dir) {
 }
 
 try {
-  // 1. Balance の 1 行。host の先はキー(Issue #1379)。fe-build の plugins 段が読む名前と同じ
+  // 1. Balance の 1 行。host の先はキー(Issue #1379)。ss-build の plugins 段が読む名前と同じ
   const b = plugins({ 'fruity-balance': `${HEADER}\n${BALANCE_ROW}\n` });
   const rb = pluginRows(b);
   ok('Balance: 抽出の行は、鍵の名前の host の先(installer の名前・host の先・SHA-256)',
@@ -96,7 +96,7 @@ try {
     ]);
 
   // 2c. Rust(plugins.rs)のテストの期待値と、同じ行になる(JS と Rust が同じ名前を作ることの検査)
-  const rs = fs.readFileSync(path.join(ROOT, 'lift/crates/fe-build/src/plugins.rs'), 'utf8');
+  const rs = fs.readFileSync(path.join(ROOT, 'lift/crates/ss-build/src/plugins.rs'), 'utf8');
   const rustLit = (s) => s.replaceAll('\\', '\\\\').replaceAll('\t', '\\t');
   ok('Rust の試験の期待値(extract_row)と、同じ抽出の行', rs.includes(rustLit(rb.extract[0].join('\t'))), true);
   ok('Rust の試験の期待値(seed_row)と、同じ seed の行', rs.includes(rustLit(rb.seed[0].join('\t'))), true);

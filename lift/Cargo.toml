@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fe-pe", "crates/fe-decode", "crates/fe-wasmgen", "crates/fe-build", "crates/fe-rt-rust"]
+members = ["crates/ss-pe", "crates/ss-decode", "crates/ss-wasmgen", "crates/ss-build", "crates/ss-rt-rust"]
 resolver = "2"
 
 [workspace.package]
@@ -14,11 +14,11 @@ debug = 0
 [profile.dev.package.iced-x86]
 opt-level = 2
 
-[profile.dev.package.fe-pe]
+[profile.dev.package.ss-pe]
 opt-level = 2
 
-[profile.dev.package.fe-decode]
+[profile.dev.package.ss-decode]
 opt-level = 2
 
-[profile.dev.package.fe-wasmgen]
+[profile.dev.package.ss-wasmgen]
 opt-level = 1

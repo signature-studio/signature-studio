@@ -1,6 +1,6 @@
 // Decision C-2: the handshake between the engine Worker (which composes the picture in the engine's shared memory) and the render Worker (which draws what changed). One small shared block of Int32 words:
 // GEN is the generation of the picture the engine published last; ACK is the generation the render Worker has finished reading. The engine composes only while ACK = GEN, so the picture (which only
-// fle_desk_compose writes) does not change while the render Worker reads it. Only the engine writes GEN and only the render Worker writes ACK.
+// ss_desk_compose writes) does not change while the render Worker reads it. Only the engine writes GEN and only the render Worker writes ACK.
 
 const GEN = 0,
   ACK = 1,

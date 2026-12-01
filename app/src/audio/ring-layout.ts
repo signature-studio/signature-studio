@@ -1,4 +1,4 @@
-// The layout of the SharedArrayBuffer ring between the engine's Worker (producer, written by the engine's own EM_JS in lift/runtime/fle_audio_ring.c) and the AudioWorklet (consumer), decision 0139 version 1, plus the words
+// The layout of the SharedArrayBuffer ring between the engine's Worker (producer, written by the engine's own EM_JS in lift/runtime/ss_audio_ring.c) and the AudioWorklet (consumer), decision 0139 version 1, plus the words
 // that this front end adds for its own counting (decision 0175). The engine never reads or writes words 17 and up. All counters are Int32 words read and written with Atomics; the frame counters are modulo 2^32.
 // Float32 data follows at DATA_OFFSET: interleaved L R, `cap` frames.
 export const W = {

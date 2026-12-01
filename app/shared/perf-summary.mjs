@@ -513,7 +513,7 @@ function countBy(list) {
   return o;
 }
 
-/** decision 0209: the soft stops of the real-engine runs (a -DFLE_SOFT_STOP build): per API, in how many runs it answered a documented failure and the largest count of one run; most runs first. A run's list is that of its last record that had one. */
+/** decision 0209: the soft stops of the real-engine runs (a -DSS_SOFT_STOP build): per API, in how many runs it answered a documented failure and the largest count of one run; most runs first. A run's list is that of its last record that had one. */
 function softTable(runs) {
   const by = new Map();
   for (const r of runs) {
@@ -655,7 +655,7 @@ export function format(s, opts = {}) {
   if (s.softStops.length) {
     out.push(
       '',
-      'Soft stops (APIs that answered a documented failure instead of stopping the engine; a -DFLE_SOFT_STOP build; per API: runs, largest count of one run, total)',
+      'Soft stops (APIs that answered a documented failure instead of stopping the engine; a -DSS_SOFT_STOP build; per API: runs, largest count of one run, total)',
     );
     for (const e of s.softStops)
       out.push(`  ${e.api.padEnd(32)} ${String(e.runs).padStart(3)} run(s)  max ${e.maxCount}  total ${e.total}`);

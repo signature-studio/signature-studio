@@ -1,5 +1,5 @@
 // The answer of a dialog (Issue #1550): the second key goes only when the first one's key went to a control inside the dialog. The focus comes from the trace's key-down
-// line (fle_win.c fle_win_input_note), and the window's place in the dialog from the window table's children.
+// line (ss_win.c ss_win_input_note), and the window's place in the dialog from the window table's children.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { keyDownFocus, isInside, okButtonOf } from '../lib/menus.mjs';

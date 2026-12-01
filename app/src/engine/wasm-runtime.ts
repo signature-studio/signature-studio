@@ -269,11 +269,11 @@ export class WasmRuntime {
   private tlsInitialized = false;
   private exitNotified = false;
 
-  // Idle suspension state (fle_idle_wait)
+  // Idle suspension state (ss_idle_wait)
   private idleCount = 0;
   private idleResolve: ((code: number) => void) | null = null;
 
-  // Cooperative JSPI thread switcher state (fle_thread_wasm.c)
+  // Cooperative JSPI thread switcher state (ss_thread_wasm.c)
   private readonly thrSp: number[] = [];
   private readonly thrResume: ((() => void) | null)[] = [];
   private readonly thrStarted: boolean[] = [];
@@ -692,11 +692,11 @@ export class WasmRuntime {
       this.stackRestore(sp);
       const entry = this.thrEntry;
       if (!entry) {
-        this.threadFail(to, new Error('fle_wasm_thread_entry is not initialized'));
+        this.threadFail(to, new Error('ss_wasm_thread_entry is not initialized'));
         return;
       }
       entry(to).then(
-        () => this.threadFail(to, new Error('fle_wasm_thread_entry returned (a thread body never returns)')),
+        () => this.threadFail(to, new Error('ss_wasm_thread_entry returned (a thread body never returns)')),
         (e: unknown) => this.threadEnded(to, e),
       );
     } else {
@@ -788,14 +788,14 @@ export class WasmRuntime {
       maxPubGapMs: A.maxPubGap,
     });
     scope.fleAudioRewrite = () => {
-      const f = this.instance?.exports.fle_audio_rewrite_stat as ((i: number) => number) | undefined;
+      const f = this.instance?.exports.ss_audio_rewrite_stat as ((i: number) => number) | undefined;
       const names = ['events', 'applied', 'lost'] as const;
       const o: Record<string, number> = {};
       if (typeof f === 'function') for (let i = 0; i < names.length; i++) o[names[i]!] = f(i);
       return o;
     };
     scope.fleAudioPace = () => {
-      const f = this.instance?.exports.fle_audio_pace_stat as ((i: number) => number) | undefined;
+      const f = this.instance?.exports.ss_audio_pace_stat as ((i: number) => number) | undefined;
       const names = [
         'waits',
         'waitMs',
@@ -939,10 +939,10 @@ export class WasmRuntime {
 
     const env: Record<string, unknown> = {
       // ---- Cooperative JSPI thread switcher ----
-      fle_wasm_thread_init: (): void => {
+      ss_wasm_thread_init: (): void => {
         if (this.thrEntry) return;
-        const rawEntry = this.exports().fle_wasm_thread_entry as ((idx: number) => void) | undefined;
-        if (typeof rawEntry !== 'function') throw new Error('wasm-runtime: export fle_wasm_thread_entry is missing');
+        const rawEntry = this.exports().ss_wasm_thread_entry as ((idx: number) => void) | undefined;
+        if (typeof rawEntry !== 'function') throw new Error('wasm-runtime: export ss_wasm_thread_entry is missing');
         this.thrEntry = wrapPromising(rawEntry);
         this.thrStarted[0] = true;
         this.thrLastYield = performance.now();
@@ -962,41 +962,41 @@ export class WasmRuntime {
           this.thrCh = ch;
         }
       },
-      fle_wasm_thread_switch: fleWasmThreadSwitch,
-      fle_wasm_thread_slot_new: (idx: number): void => {
+      ss_wasm_thread_switch: fleWasmThreadSwitch,
+      ss_wasm_thread_slot_new: (idx: number): void => {
         this.thrStarted[idx] = false;
         this.thrResume[idx] = null;
       },
-      fle_wasm_thread_exit: (to: number, spNew: number): never => {
+      ss_wasm_thread_exit: (to: number, spNew: number): never => {
         throw { fleThreadExit: true, to, sp: spNew >>> 0 };
       },
-      fle_wasm_os_thread_spawn: (
+      ss_wasm_os_thread_spawn: (
         idx: number,
         cstackTop: number,
         tlsPtr: number,
         pthreadPtr: number,
         doneFutexPtr: number,
       ): number => this.spawnOsWorker(idx >>> 0, cstackTop >>> 0, tlsPtr >>> 0, pthreadPtr >>> 0, doneFutexPtr >>> 0),
-      fle_wasm_os_wake_main: (): void => {
+      ss_wasm_os_wake_main: (): void => {
         this.opts.onOsWake?.();
       },
 
       // ---- Idle, input ring, registry, locale, xmod, progress, surface ----
-      fle_idle_wait: fleIdleWait,
-      fle_js_input_poll: (buf: number, max: number): number =>
+      ss_idle_wait: fleIdleWait,
+      ss_js_input_poll: (buf: number, max: number): number =>
         this.opts.inputPoll ? this.opts.inputPoll(buf >>> 0, max) : 0,
-      fle_js_input_done: (buf: number, n: number): void => {
+      ss_js_input_done: (buf: number, n: number): void => {
         this.opts.inputDone?.(buf >>> 0, n);
       },
-      fle_js_xmod_load: (ptr: number): number => this.opts.xmod.loadAt(ptr >>> 0),
-      fle_js_xmod_sync: (): number => this.opts.xmod.syncFromShared(),
-      fle_js_reg_put: (buf: number, len: number): void => {
+      ss_js_xmod_load: (ptr: number): number => this.opts.xmod.loadAt(ptr >>> 0),
+      ss_js_xmod_sync: (): number => this.opts.xmod.syncFromShared(),
+      ss_js_reg_put: (buf: number, len: number): void => {
         if (!this.opts.regPut) return;
         const p = buf >>> 0;
         const n = len >>> 0;
         this.opts.regPut(this.views().u8.slice(p, p + n));
       },
-      fle_js_reg_saved: (buf: number, cap: number): number => {
+      ss_js_reg_saved: (buf: number, cap: number): number => {
         const d = this.opts.regSaved?.() ?? null;
         if (!d) return 0;
         const p = buf >>> 0;
@@ -1004,7 +1004,7 @@ export class WasmRuntime {
         if (p !== 0 && c >= d.length) this.views().u8.set(d, p);
         return d.length;
       },
-      fle_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {
+      ss_js_collate: (flags: number, p1: number, n1: number, p2: number, n2: number): number => {
         const ic = (flags & 1) !== 0;
         const ins = (flags & 2) !== 0;
         const opt: Intl.CollatorOptions = {
@@ -1029,7 +1029,7 @@ export class WasmRuntime {
         const cmp = coll.compare(s1, s2);
         return cmp < 0 ? 1 : cmp > 0 ? 3 : 2;
       },
-      fle_js_normalize: (form: number, srcPtr: number, srcLen: number, dstPtr: number, dstCap: number): number => {
+      ss_js_normalize: (form: number, srcPtr: number, srcLen: number, dstPtr: number, dstCap: number): number => {
         const name = form === 1 ? 'NFC' : form === 2 ? 'NFD' : form === 5 ? 'NFKC' : form === 6 ? 'NFKD' : null;
         if (!name) return 0;
         const sp = srcPtr >>> 0;
@@ -1056,19 +1056,19 @@ export class WasmRuntime {
         }
         return ol | 0;
       },
-      fle_js_progress: (entries: number): void => {
+      ss_js_progress: (entries: number): void => {
         this.opts.onProgress?.(entries);
       },
-      fle_js_desk_poll: (): void => {
+      ss_js_desk_poll: (): void => {
         this.opts.onDeskPoll?.();
       },
-      fle_js_surface_event: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number): void => {
+      ss_js_surface_event: (kind: number, lid: number, pixels: number, w: number, h: number, stride: number): void => {
         this.opts.onSurfaceEvent?.(kind, lid >>> 0, pixels >>> 0, w >>> 0, h >>> 0, stride >>> 0);
       },
 
       // ---- Online WinINet HTTP relay (POST /_net, L-106) ----
-      fle_js_online: (): number => (typeof navigator === 'undefined' || navigator.onLine !== false ? 1 : 0),
-      fle_js_http_start: (
+      ss_js_online: (): number => (typeof navigator === 'undefined' || navigator.onLine !== false ? 1 : 0),
+      ss_js_http_start: (
         methodPtr: number,
         methodLen: number,
         urlPtr: number,
@@ -1143,7 +1143,7 @@ export class WasmRuntime {
         })();
         return id | 0;
       },
-      fle_js_http_poll: (
+      ss_js_http_poll: (
         handle: number,
         statusOutPtr: number,
         bodyLenOutPtr: number,
@@ -1165,7 +1165,7 @@ export class WasmRuntime {
         if (hdrLenOutPtr !== 0) dv.setUint32(hdrLenOutPtr >>> 0, copyLen >>> 0, true);
         return 1;
       },
-      fle_js_http_read: (handle: number, offset: number, dstPtr: number, cap: number): number => {
+      ss_js_http_read: (handle: number, offset: number, dstPtr: number, cap: number): number => {
         const slot = this.httpSlots.get(handle | 0);
         if (!slot || slot.state !== 'done') return -1;
         const off = offset >>> 0;
@@ -1175,12 +1175,12 @@ export class WasmRuntime {
         this.views().u8.set(slot.bodyBytes.subarray(off, off + n), dstPtr >>> 0);
         return n | 0;
       },
-      fle_js_http_close: (handle: number): void => {
+      ss_js_http_close: (handle: number): void => {
         this.httpSlots.delete(handle | 0);
       },
 
       // ---- Bidirectional untruncated WebView2 host bridge (L-106) ----
-      fle_js_wv2_op: (id: number, opCode: number, seq: number, dataPtr: number, len: number): void => {
+      ss_js_wv2_op: (id: number, opCode: number, seq: number, dataPtr: number, len: number): void => {
         const op = WV2_OP_NAMES[opCode >>> 0];
         if (!op || !this.wv2Handler) return;
         const p = dataPtr >>> 0;
@@ -1188,7 +1188,7 @@ export class WasmRuntime {
         const data = p !== 0 && n > 0 ? this.decUtf8.decode(this.views().u8.slice(p, p + n)) : '';
         this.wv2Handler({ id: id >>> 0, op, seq: seq >>> 0, data });
       },
-      fle_js_wv2_poll: (metaPtr: number, bufPtr: number, cap: number): number => {
+      ss_js_wv2_poll: (metaPtr: number, bufPtr: number, cap: number): number => {
         const next = this.wv2Replies.shift();
         if (!next) return -1;
         const { u8, dv } = this.views();
@@ -1205,17 +1205,17 @@ export class WasmRuntime {
       },
 
       // ---- Clipboard ----
-      fle_clip_host_write: (units: number, bytes: number): void => {
+      ss_clip_host_write: (units: number, bytes: number): void => {
         if (!this.opts.clipWrite) return;
         const u = units >>> 0;
         const b = bytes >>> 0;
         this.opts.clipWrite(this.decUtf16.decode(this.views().u8.slice(u, u + b)));
       },
-      fle_clip_host_read: fleClipHostRead,
-      fle_clip_host_probe: fleClipHostProbe,
+      ss_clip_host_read: fleClipHostRead,
+      ss_clip_host_probe: fleClipHostProbe,
 
       // ---- File dialog ----
-      fle_filedlg_host_pick: (requestJsonPtr: number): number => {
+      ss_filedlg_host_pick: (requestJsonPtr: number): number => {
         const request: unknown = JSON.parse(this.readCStr(requestJsonPtr));
         if (this.fileDlgPending) return this.writeCStringMalloc('CANCEL');
         const id = ++this.fileDlgCount;
@@ -1305,11 +1305,11 @@ export class WasmRuntime {
         else done('CANCEL');
         return 0;
       },
-      fle_filedlg_host_poll: fleFiledlgHostPoll,
+      ss_filedlg_host_poll: fleFiledlgHostPoll,
 
       // ---- Audio SAB transport ----
-      fle_js_init: (): number => this.audioInit(),
-      fle_js_consumed: (): number => {
+      ss_js_init: (): number => this.audioInit(),
+      ss_js_consumed: (): number => {
         const A = this.audState;
         if (!A) return 0;
         const lo = Atomics.load(A.h, 0) >>> 0;
@@ -1318,13 +1318,13 @@ export class WasmRuntime {
         A.rdPrev = lo;
         return A.rdHi + lo;
       },
-      fle_js_rd_age_ms: (): number => {
+      ss_js_rd_age_ms: (): number => {
         const A = this.audState;
         if (!A || !A.rdAt) return 0;
         const d = performance.now() - A.rdAt;
         return d < 0 ? 0 : d > 2.6 ? 2.6 : d;
       },
-      fle_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
+      ss_js_publish: (p: number, nRaw: number, first: number, _rate: number): void => {
         const A = this.audState;
         if (!A) return;
         const n = nRaw >>> 0;
@@ -1382,7 +1382,7 @@ export class WasmRuntime {
         A.rdPub = rdNow;
         A.lastPub = now;
       },
-      fle_js_publish_planar: (pL: number, pR: number, nRaw: number, first: number, _rate: number): void => {
+      ss_js_publish_planar: (pL: number, pR: number, nRaw: number, first: number, _rate: number): void => {
         const A = this.audState;
         if (!A) return;
         const n = nRaw >>> 0;
@@ -1446,7 +1446,7 @@ export class WasmRuntime {
         A.rdPub = rdNow;
         A.lastPub = now;
       },
-      fle_js_capture_planar: (pL: number, pR: number, nRaw: number): void => {
+      ss_js_capture_planar: (pL: number, pR: number, nRaw: number): void => {
         const n = nRaw >>> 0;
         if (n === 0) return;
         const { buf } = this.views();
@@ -1500,7 +1500,7 @@ export class WasmRuntime {
           }
         }
       },
-      fle_js_rewrite: (p: number, nRaw: number, first: number, guardRaw: number): void => {
+      ss_js_rewrite: (p: number, nRaw: number, first: number, guardRaw: number): void => {
         const A = this.audState;
         if (!A) return;
         const n = nRaw >>> 0;
@@ -1517,20 +1517,20 @@ export class WasmRuntime {
         A.d.set(src.subarray(sOff, sOff + c1 * 2), dst * 2);
         if (c1 < cnt) A.d.set(src.subarray(sOff + c1 * 2, sOff + cnt * 2), 0);
       },
-      fle_js_state: (state: number, rate: number): void => {
+      ss_js_state: (state: number, rate: number): void => {
         const A = this.audState;
         if (!A) return;
         Atomics.store(A.h, 3, rate >>> 0);
         Atomics.store(A.h, 2, state >>> 0);
       },
-      fle_js_now: (): number => performance.now(),
-      fle_js_unlock: (first: number, n: number): void => {
+      ss_js_now: (): number => performance.now(),
+      ss_js_unlock: (first: number, n: number): void => {
         const A = this.audState;
         if (!A) return;
         if (A.unlocks.length < 4000)
           A.unlocks.push({ first, n: n >>> 0, t: performance.timeOrigin + performance.now() });
       },
-      fle_js_pulse: (
+      ss_js_pulse: (
         real: number,
         virt: number,
         consumed: number,
@@ -1567,9 +1567,9 @@ export class WasmRuntime {
           unlockCompute: { n: ucN, sumMs: ucSum, maxMs: ucMax, over78: ucOver78 },
         });
       },
-      fle_js_wait: fleJsWait,
-      __asyncjs__fle_js_wait: fleJsWait,
-      fle_js_asio_wait: (leadRaw: number, timeoutMsRaw: number): void => {
+      ss_js_wait: fleJsWait,
+      __asyncjs__ss_js_wait: fleJsWait,
+      ss_js_asio_wait: (leadRaw: number, timeoutMsRaw: number): void => {
         const A = this.audState;
         if (!A) return;
         const lead = leadRaw >>> 0;
@@ -1581,7 +1581,7 @@ export class WasmRuntime {
         if (((wr - rd) | 0) < (lead | 0)) return;
         Atomics.wait(A.h, W.ASIO_WAKE, seen, timeoutMs);
       },
-      fle_js_asio_wake: (leadRaw: number): void => {
+      ss_js_asio_wake: (leadRaw: number): void => {
         const A = this.audState;
         if (!A) return;
         Atomics.store(A.h, W.ASIO_LEAD, (leadRaw >>> 0) | 0);

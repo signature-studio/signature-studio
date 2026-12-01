@@ -20,4 +20,4 @@
 -ffp-contract=off
 -fno-fast-math
 -Ilift/runtime
--DFLE_ALWAYS_INLINE
+-DSS_ALWAYS_INLINE

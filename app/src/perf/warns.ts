@@ -1,4 +1,4 @@
-// The calls that the engine answers without a model (lift/runtime/fle_env.c fle_warn, Issue #1418), as the measurement beacon carries them: `warns`, the number of calls per API name,
+// The calls that the engine answers without a model (lift/runtime/ss_env.c ss_warn, Issue #1418), as the measurement beacon carries them: `warns`, the number of calls per API name,
 // the top WARNS_TOP. The engine prints its counts as one line, "fle-warns: {"<API>":<calls>,...}", at its idle reports and before a stop; the page keeps the last such line of its
 // log. Names and counts only: nothing that the guest passed in, no path, no text.
 import { PERF_WARNS_TOP, warnsValid as sharedWarnsValid } from '../../shared/perf.ts';

@@ -1,5 +1,5 @@
-// Reader of lift/runtime/fle_appview.h (decision 0141): what the engine says about the cursor, the pointer, the number of queued input events and the top-level windows in z-order.
-// The structure is filled by the exported C function fle_av_poll() and read from the engine's linear memory as little-endian words. The layout below is pinned by test/unit/appview.test.ts to the C header.
+// Reader of lift/runtime/ss_appview.h (decision 0141): what the engine says about the cursor, the pointer, the number of queued input events and the top-level windows in z-order.
+// The structure is filled by the exported C function ss_av_poll() and read from the engine's linear memory as little-endian words. The layout below is pinned by test/unit/appview.test.ts to the C header.
 export const AV_MAGIC = 0x50414c46; // bytes 'F' 'L' 'A' 'P'
 export const AV_VERSION = 1;
 export const AV_HEADER_BYTES = 68; // 17 words: magic, version, entry_size, max_windows, seq, cursor, cursor_idc, cursor_shared, pointer_x, pointer_y, pending_events, n_windows, screen_w, screen_h (decision 0212), cursor_made (#1390), reserved[2]
@@ -52,7 +52,7 @@ export interface AppView {
   pointerX: number;
   pointerY: number;
   pendingEvents: number;
-  /** decision 0212: the size of the virtual screen the guest is told (lift/runtime/fle_screen.h); 0 from a build that does not report it (the page then takes 1920 x 1080) */
+  /** decision 0212: the size of the virtual screen the guest is told (lift/runtime/ss_screen.h); 0 from a build that does not report it (the page then takes 1920 x 1080) */
   screenW?: number;
   screenH?: number;
   /** top-level windows, top of the z-order first */
@@ -69,7 +69,7 @@ function sameWords(dv: DataView, at: number, words: Uint32Array): boolean {
   return true;
 }
 
-/** header: 12 words + screen_w, screen_h + cursor_made + reserved[2] = 68 bytes; then max_windows entries of 208 bytes (the C struct is fle_av_state; fle_appview.c asserts offsetof(windows) == 68) */
+/** header: 12 words + screen_w, screen_h + cursor_made + reserved[2] = 68 bytes; then max_windows entries of 208 bytes (the C struct is ss_av_state; ss_appview.c asserts offsetof(windows) == 68) */
 export function readAppView(buffer: ArrayBufferLike, ptr: number, sinceSeq?: number): AppView | null {
   const dv = new DataView(buffer, ptr);
   if (

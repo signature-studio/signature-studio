@@ -21,7 +21,7 @@ function fixture(root) {
   const tree = path.join(root, 'tree');
   const tracked = path.join(root, 'tracked');
   write(path.join(tracked, 'app/package.json'), '{}');
-  write(path.join(tracked, 'lift/runtime/fle_input.c'), 'int x;');
+  write(path.join(tracked, 'lift/runtime/ss_input.c'), 'int x;');
   write(path.join(tree, 'lift/out-app/host/binaries/win64/FLEngine_x64.dll'), 'DLL-A');
   write(path.join(tree, 'lift/out-app/host/Data/plugin.dll'), 'DLL-B');
   write(path.join(tree, 'lift/out-app/host-extra/resources/System/Internet/error-offline.html'), 'HTML');
@@ -78,7 +78,7 @@ test('the tracked tree is limited to the given paths (the app-only base of an ap
   prepareBase({ tree, dest, paths: ['app'], archive: (_ref, d, paths) => { seen = paths; fs.cpSync(path.join(tracked, 'app'), path.join(d, 'app'), { recursive: true }); } });
   assert.deepEqual(seen, ['app']);
   assert.equal(fs.existsSync(path.join(dest, 'app/package.json')), true);
-  assert.equal(fs.existsSync(path.join(dest, 'lift/runtime/fle_input.c')), false);
+  assert.equal(fs.existsSync(path.join(dest, 'lift/runtime/ss_input.c')), false);
 });
 
 test('a missing required input (the host extraction) stops the preparation', (t) => {

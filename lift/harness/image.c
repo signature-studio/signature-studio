@@ -1,6 +1,6 @@
 /* Maps the PE image at its ImageBase from the file's section table. Each IAT
- * slot is filled with its own slot VA (the pseudo-VA of fe-pe's iat_va), so a
- * call through an import reaches fle_dispatch_miss with that VA. */
+ * slot is filled with its own slot VA (the pseudo-VA of ss-pe's iat_va), so a
+ * call through an import reaches ss_dispatch_miss with that VA. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>

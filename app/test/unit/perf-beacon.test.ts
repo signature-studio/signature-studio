@@ -1083,7 +1083,7 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
   const STOP: EngineStop = {
     lastEngine: 'fle: StopFixture: the last fle line (synthetic)',
     stopLine: '== stop: SIGABRT (runtime abort, see runtime message)',
-    abortKind: 'fle_stop (a runtime message that names an API and the reason)',
+    abortKind: 'ss_stop (a runtime message that names an API and the reason)',
     memoryBytes: 1114112000,
   };
   const exit = {

@@ -11,23 +11,23 @@
 #include <string.h>
 
 #include "boot.h"
-#include "fle_dispatch.h"
-#include "fle_imports.h"
-#include "fle_modules.h"
-#include "fle_runtime.h"
-#include "fle_vmap.h"
+#include "ss_dispatch.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_runtime.h"
+#include "ss_vmap.h"
 #include "vfs_seed.h"
 #include "vst3a.h"
 #include "vst_host.h"
 
-void fle_teb_set_stack(uint64_t lo, uint64_t hi);
+void ss_teb_set_stack(uint64_t lo, uint64_t hi);
 /* ott-host.ts calls _emscripten_stack_alloc for the argument strings: the reference keeps the function in the link (and in the exports) */
 void *_emscripten_stack_alloc(unsigned long n);
 void *(*volatile vst_keep_stack_alloc)(unsigned long) = _emscripten_stack_alloc;
 extern uint64_t vst_module_base, vst_module_size;
-extern uint64_t fle_tls_values[];
-void fle_imp_TlsAlloc(void);
-void fle_imp_LoadLibraryW(void);
+extern uint64_t ss_tls_values[];
+void ss_imp_TlsAlloc(void);
+void ss_imp_LoadLibraryW(void);
 
 /* the host side of plugin-worker.ts: the block hooks of ott-host.ts (env.mt1_ext_wait, env.mt1_ext_done) */
 int mt1_ext_wait(uint32_t inL, uint32_t inR, uint32_t frames, uint32_t block);
@@ -99,11 +99,11 @@ static int tls_setup(uint64_t base, uint64_t size)
     block = (uint64_t)(uintptr_t)aligned_alloc(64, (n + 63) & ~(size_t)63);
     memset((void *)(uintptr_t)block, 0, (n + 63) & ~(size_t)63);
     memcpy((void *)(uintptr_t)block, (void *)(uintptr_t)start, (size_t)(end - start));
-    fle_imp_TlsAlloc();
+    ss_imp_TlsAlloc();
     idx = (uint32_t)R[0];
-    fle_tls_values[idx] = block;
-    fle_st(idxva, 4, idx);
-    if (cbva) for (int k = 0; k < 8 && fle_ld(cbva + 8u * k, 8); k++) tls_cb[ntls_cb++] = fle_ld(cbva + 8u * k, 8);
+    ss_tls_values[idx] = block;
+    ss_st(idxva, 4, idx);
+    if (cbva) for (int k = 0; k < 8 && ss_ld(cbva + 8u * k, 8); k++) tls_cb[ntls_cb++] = ss_ld(cbva + 8u * k, 8);
     return 1;
 }
 
@@ -130,18 +130,18 @@ static int iat_fixup(uint64_t base)
                 /* an ordinal import: the response row of "#<n>" when the lift has one (an answer of lift/harness/vst/ordinals-vst.txt), else the stop by number */
                 char on[16];
                 snprintf(on, sizeof on, "#%u", (unsigned)(th & 0xffff));
-                for (j = 0; j < fle_resp_count; j++)
-                    if (!strcmp(fle_resp_table[j].dll, dll) && !strcmp(fle_resp_table[j].name, on)) break;
-                if (j < fle_resp_count) { fle_st(base + ft + 8u * k, 8, fle_resp_table[j].va); nfix++; continue; }
+                for (j = 0; j < ss_resp_count; j++)
+                    if (!strcmp(ss_resp_table[j].dll, dll) && !strcmp(ss_resp_table[j].name, on)) break;
+                if (j < ss_resp_count) { ss_st(base + ft + 8u * k, 8, ss_resp_table[j].va); nfix++; continue; }
                 for (unsigned o = 0; o < vst3a_ord_count; o++)
-                    if (!strcmp(vst3a_ord_table[o].dll, dll) && vst3a_ord_table[o].ordinal == (int)(th & 0xffff)) { fle_st(base + ft + 8u * k, 8, vst3a_ord_table[o].va); nfix++; break; }
+                    if (!strcmp(vst3a_ord_table[o].dll, dll) && vst3a_ord_table[o].ordinal == (int)(th & 0xffff)) { ss_st(base + ft + 8u * k, 8, vst3a_ord_table[o].va); nfix++; break; }
                 continue;
             }
             nm = (const char *)m + (th & 0x7fffffffu) + 2;
-            for (j = 0; j < fle_resp_count; j++)
-                if (!strcmp(fle_resp_table[j].dll, dll) && !strcmp(fle_resp_table[j].name, nm)) break;
-            if (j == fle_resp_count) { nmiss++; continue; }
-            fle_st(base + ft + 8u * k, 8, fle_resp_table[j].va);
+            for (j = 0; j < ss_resp_count; j++)
+                if (!strcmp(ss_resp_table[j].dll, dll) && !strcmp(ss_resp_table[j].name, nm)) break;
+            if (j == ss_resp_count) { nmiss++; continue; }
+            ss_st(base + ft + 8u * k, 8, ss_resp_table[j].va);
             nfix++;
         }
     }
@@ -153,7 +153,7 @@ static void u16_to_ascii(uint64_t p, char *out, size_t cap)
 {
     size_t i;
     for (i = 0; i + 1 < cap; i++) {
-        uint16_t c = (uint16_t)fle_ld(p + 2 * i, 2);
+        uint16_t c = (uint16_t)ss_ld(p + 2 * i, 2);
         if (!c) break;
         out[i] = c < 0x80 ? (char)c : '?';
     }
@@ -162,7 +162,7 @@ static void u16_to_ascii(uint64_t p, char *out, size_t cap)
 
 static void hexid(uint64_t p, char *out)
 {
-    for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02X", (unsigned)fle_ld(p + i, 1));
+    for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02X", (unsigned)ss_ld(p + i, 1));
 }
 
 static uint64_t ncall(uint64_t obj, unsigned slot, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -199,14 +199,14 @@ int main(int argc, char **argv)
     if (!path) { fprintf(stderr, "usage: %s FILE\n", argv[0]); return 64; }
 
     if (image_load(path, &img, err, sizeof err) != 0) { fprintf(stderr, "image: %s\n", err); return 2; }
-    fle_vmap_register_image(img.base);
+    ss_vmap_register_image(img.base);
     iat_fixup(img.base);
     vst_module_base = img.base; vst_module_size = img.size;
     printf("vst: image base=%#llx size=%#llx entry=%#llx imports=%zu exports=%zu\n", ULL(img.base), ULL(img.size), ULL(img.entry), img.nimports, img.nexports);
     stk = aligned_alloc(4096, HARNESS_STACK_BYTES);
     R[4] = ((uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES - 64) & ~UINT64_C(15);
-    fle_teb_set_stack((uint64_t)(uintptr_t)stk, (uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES);
-    fle_vmap_register_range((uint64_t)(uintptr_t)stk, HARNESS_STACK_BYTES, 0x04u, 0x20000u);
+    ss_teb_set_stack((uint64_t)(uintptr_t)stk, (uint64_t)(uintptr_t)stk + HARNESS_STACK_BYTES);
+    ss_vmap_register_range((uint64_t)(uintptr_t)stk, HARNESS_STACK_BYTES, 0x04u, 0x20000u);
     tls_setup(img.base, img.size);
     if (vfs_seed_from_env() != 0) return 2;
     vst_host_init(&host);
@@ -217,7 +217,7 @@ int main(int argc, char **argv)
         gcall(tls_cb[k], a, NULL);
         printf("vst: TLS callback %d at %#llx (DLL_PROCESS_ATTACH) returned\n", k, ULL(tls_cb[k]));
     }
-    /* ---- LoadLibraryW of the module: DllMain runs inside (fle_realmod_load) ---- */
+    /* ---- LoadLibraryW of the module: DllMain runs inside (ss_realmod_load) ---- */
     {
         uint16_t wname[128];
         const char *nm = VST_RM_NAME;
@@ -226,9 +226,9 @@ int main(int argc, char **argv)
         for (i = 0; nm[i]; i++) wname[i] = (unsigned char)nm[i];
         wname[i] = 0;
         R[4] -= 8;
-        fle_st(R[4], 8, HARNESS_SENTINEL_RET);
+        ss_st(R[4], 8, HARNESS_SENTINEL_RET);
         R[1] = (uint64_t)(uintptr_t)wname;
-        fle_imp_LoadLibraryW();
+        ss_imp_LoadLibraryW();
         R[4] += 8;
         r = R[0];
         printf("vst: LoadLibraryW(\"%s\") = %#llx (DllMain ran inside)\n", nm, ULL(r));
@@ -255,15 +255,15 @@ int main(int argc, char **argv)
             memset((void *)(uintptr_t)info, 0, 512);
             r = vcall(fac, 5, (uint64_t)i, info, 0, 0);
             hexid(info, h);
-            for (int k = 0; k < 32; k++) cat[k] = (char)fle_ld(info + 20 + k, 1); cat[32] = 0;
-            for (int k = 0; k < 64; k++) nm[k] = (char)fle_ld(info + 52 + k, 1); nm[64] = 0;
+            for (int k = 0; k < 32; k++) cat[k] = (char)ss_ld(info + 20 + k, 1); cat[32] = 0;
+            for (int k = 0; k < 64; k++) nm[k] = (char)ss_ld(info + 52 + k, 1); nm[64] = 0;
             printf("vst: class %d: getClassInfo -> %#llx cid=%s category=\"%s\" name=\"%s\"\n", i, ULL(r & 0xffffffffu), h, cat, nm);
-            if (!strcmp(cat, "Audio Module Class") && audio_cls < 0) { audio_cls = i; for (int k = 0; k < 16; k++) cid[k] = (char)fle_ld(info + k, 1); }
+            if (!strcmp(cat, "Audio Module Class") && audio_cls < 0) { audio_cls = i; for (int k = 0; k < 16; k++) cid[k] = (char)ss_ld(info + k, 1); }
         }
         if (audio_cls < 0) { printf("vst: no Audio Module Class\n"); return 3; }
-        fle_st(pobj, 8, 0);
+        ss_st(pobj, 8, 0);
         r = vcall(fac, 6, (uint64_t)(uintptr_t)cid, (uint64_t)(uintptr_t)IID_IComponent, pobj, 0);
-        comp = fle_ld(pobj, 8);
+        comp = ss_ld(pobj, 8);
         printf("vst: createInstance(IComponent) -> %#llx component=%#llx\n", ULL(r & 0xffffffffu), ULL(comp));
         if ((r & 0xffffffffu) != 0 || !comp) return 3;
     }
@@ -276,12 +276,12 @@ int main(int argc, char **argv)
     {
         uint64_t pobj = (uint64_t)(uintptr_t)calloc(1, 16), r;
         r = ncall(comp, 0, (uint64_t)(uintptr_t)IID_IAudioProcessor, pobj, 0, 0);
-        proc = fle_ld(pobj, 8);
+        proc = ss_ld(pobj, 8);
         printf("vst: queryInterface(IAudioProcessor) -> %#llx processor=%#llx\n", ULL(r), ULL(proc));
         if (r != 0 || !proc) return 3;
-        fle_st(pobj, 8, 0);
+        ss_st(pobj, 8, 0);
         r = ncall(comp, 0, (uint64_t)(uintptr_t)IID_IEditController, pobj, 0, 0);
-        ctrl = fle_ld(pobj, 8);
+        ctrl = ss_ld(pobj, 8);
         printf("vst: queryInterface(IEditController) on the component -> %#llx controller=%#llx\n", ULL(r), ULL(ctrl));
         if (r == 0 && ctrl) ctrl_same = 1;
         else {
@@ -289,9 +289,9 @@ int main(int argc, char **argv)
             r = ncall(comp, 5, tuid, 0, 0, 0);
             printf("vst: getControllerClassId -> %#llx\n", ULL(r));
             if (r == 0) {
-                fle_st(pobj, 8, 0);
+                ss_st(pobj, 8, 0);
                 r = ncall(fac, 6, tuid, (uint64_t)(uintptr_t)IID_IEditController, pobj, 0);
-                ctrl = fle_ld(pobj, 8);
+                ctrl = ss_ld(pobj, 8);
                 printf("vst: createInstance(IEditController) -> %#llx controller=%#llx\n", ULL(r), ULL(ctrl));
                 if (r == 0 && ctrl) {
                     r = ncall(ctrl, 3, host.host_app, 0, 0, 0);
@@ -304,9 +304,9 @@ int main(int argc, char **argv)
         /* IConnectionPoint of the component and of the controller, connected to each other (IID 70A4156F-6E6E-4026-9891-48BFAA60D8D1) */
         vst_iid cpid; uint64_t po = (uint64_t)(uintptr_t)calloc(1, 16), cpc, cpe, r;
         vst_iid_make(cpid, 0x70A4156F, 0x6E6E4026, 0x989148BF, 0xAA60D8D1);
-        r = ncall(comp, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpc = fle_ld(po, 8);
-        fle_st(po, 8, 0);
-        r = ncall(ctrl, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpe = fle_ld(po, 8);
+        r = ncall(comp, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpc = ss_ld(po, 8);
+        ss_st(po, 8, 0);
+        r = ncall(ctrl, 0, (uint64_t)(uintptr_t)cpid, po, 0, 0); cpe = ss_ld(po, 8);
         if (cpc && cpe) {
             r = ncall(cpc, 3, cpe, 0, 0, 0); printf("vst: component->connect(controller) -> %#llx\n", ULL(r));
             r = ncall(cpe, 3, cpc, 0, 0, 0); printf("vst: controller->connect(component) -> %#llx\n", ULL(r));
@@ -330,8 +330,8 @@ int main(int argc, char **argv)
             for (int i = 0; i < n; i++) {
                 memset((void *)(uintptr_t)bi, 0, 300);
                 r = vcall(comp, 8, 0, (uint64_t)d, (uint64_t)i, bi);
-                (d ? ch_out : ch_in)[i] = (int)fle_ld(bi + 8, 4);
-                printf("vst: getBusInfo(audio,%s,%d) -> %#llx channels=%d\n", d ? "out" : "in", i, ULL(r & 0xffffffffu), (int)fle_ld(bi + 8, 4));
+                (d ? ch_out : ch_in)[i] = (int)ss_ld(bi + 8, 4);
+                printf("vst: getBusInfo(audio,%s,%d) -> %#llx channels=%d\n", d ? "out" : "in", i, ULL(r & 0xffffffffu), (int)ss_ld(bi + 8, 4));
                 r = vcall(comp, 10, 0, (uint64_t)d, (uint64_t)i, 1);
                 printf("vst: activateBus(audio,%s,%d,true) -> %#llx\n", d ? "out" : "in", i, ULL(r & 0xffffffffu));
             }
@@ -343,8 +343,8 @@ int main(int argc, char **argv)
                 printf("vst: activateBus(event,%s,%d,true) -> %#llx\n", d ? "out" : "in", i, ULL(r & 0xffffffffu));
             }
         }
-        for (int i = 0; i < nin; i++) fle_st(arr_in + 8u * i, 8, ch_in[i] == 1 ? 1 : 3);
-        for (int i = 0; i < nout; i++) fle_st(arr_out + 8u * i, 8, ch_out[i] == 1 ? 1 : 3);
+        for (int i = 0; i < nin; i++) ss_st(arr_in + 8u * i, 8, ch_in[i] == 1 ? 1 : 3);
+        for (int i = 0; i < nout; i++) ss_st(arr_out + 8u * i, 8, ch_out[i] == 1 ? 1 : 3);
         r = vcall(proc, 3, arr_in, (uint64_t)nin, arr_out, (uint64_t)nout);
         printf("vst: setBusArrangements(%d in, %d out) -> %#llx\n", nin, nout, ULL(r & 0xffffffffu));
         r = vcall(proc, 5, 0, 0, 0, 0);

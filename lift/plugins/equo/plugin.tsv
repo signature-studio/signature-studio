@@ -1,3 +1,3 @@
-# EQUO (Effects, Issue #1434): one main DLL. hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entries are found by fe-decode, #1370).
+# EQUO (Effects, Issue #1434): one main DLL. hook: the three Delphi hook points (inputs/plugin-hooks.tsv). omit: - (the setjmp entries are found by ss-decode, #1370).
 key	guest	role	sha256	size	hook	args	omit
 effects.equo.equo_x64.dll	Plugins\Fruity\Effects\EQUO\EQUO_x64.dll	本体	092f25dd7ce63483a9a4e727bc9b04a975df9cc2dddf79f5231db2b875129c91	3817472	rva:0x17e90,0x32060,0x32080	--pdata	-

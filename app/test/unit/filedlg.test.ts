@@ -25,7 +25,7 @@ import type { ToWorker } from '../../src/engine/protocol.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
 
-// decision 0193 (fpick1): the page's side of the engine's file dialogs. The rules for the guest path are the volume's (lift/runtime/fle_vfs.c put_name_ok / put_walk); the C side has the same cases in
+// decision 0193 (fpick1): the page's side of the engine's file dialogs. The rules for the guest path are the volume's (lift/runtime/ss_vfs.c put_name_ok / put_walk); the C side has the same cases in
 // lift/crates/fe-lift/tests/wall_fpick1.rs (the two lists are written separately from the rules, not from each other's code).
 
 const FILTERS: [string, string][] = [
@@ -453,8 +453,8 @@ describe('the protocol between the page and the Worker', () => {
     };
     const a = await mk(true),
       b = await mk(false);
-    expect(typeof (a.runtime.imports.env as Record<string, unknown>).fle_filedlg_host_pick).toBe('function');
-    expect(typeof (b.runtime.imports.env as Record<string, unknown>).fle_filedlg_host_pick).toBe('function');
+    expect(typeof (a.runtime.imports.env as Record<string, unknown>).ss_filedlg_host_pick).toBe('function');
+    expect(typeof (b.runtime.imports.env as Record<string, unknown>).ss_filedlg_host_pick).toBe('function');
     expect(a.pollSaved()).toBeNull();
     expect(a.answerFileDlg(1, { ok: false })).toBe(false);
   });

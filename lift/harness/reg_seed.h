@@ -1,13 +1,13 @@
 /* Seeding of the virtual registry (decision 0116, PROVISIONAL). Header-only helper of lift/harness/two/main_two.c, compiled only into a
- * build with FLE_FRUITY (build_two_native.sh FRUITY=1), so that the harness objects and the native binary of a build without it are the
+ * build with SS_FRUITY (build_two_native.sh FRUITY=1), so that the harness objects and the native binary of a build without it are the
  * ones of the harness before this file existed. It is not part of the runtime and the runtime gets no new code: the values are written
- * through the guest-facing C stubs of lift/runtime/fle_reg.c (RegCreateKeyExW, RegSetValueExW, RegCloseKey), called before the entry,
+ * through the guest-facing C stubs of lift/runtime/ss_reg.c (RegCreateKeyExW, RegSetValueExW, RegCloseKey), called before the entry,
  * exactly as lifted code would call them (the same way as vfs_seed.h, decision 0110, does for files).
  *
- * Off by default. FLE_REG_SEED unset or empty: reg_seed_from_env() returns 0 at once, prints nothing and touches nothing, so the run is the
+ * Off by default. SS_REG_SEED unset or empty: reg_seed_from_env() returns 0 at once, prints nothing and touches nothing, so the run is the
  * one of a harness without this file (the registry is empty, decisions 0018 and 0085).
  *
- * FLE_REG_SEED=<list file>[:<list file>...]. One entry per line, four TAB-separated fields:
+ * SS_REG_SEED=<list file>[:<list file>...]. One entry per line, four TAB-separated fields:
  *     <key> TAB <value name> TAB <type> TAB <data>
  * Empty lines and lines that start with '#' are ignored.
  *   key         HKCU\<subkey> or HKLM\<subkey> (case-insensitive root; no other root), backslashes only, ASCII, no empty component, no
@@ -20,12 +20,12 @@
  * and keys compare without regard to case, as the registry does) stops the harness by name with nothing written. Success prints "reg seed:"
  * lines on stdout; any failure prints "reg-seed: ..." on stderr and reg_seed_from_env() returns -1 (the caller exits 2 before the guest runs).
  *
- * What the seeding changes for the guest, besides the keys and values themselves (decision 0116): the virtual clock of fle_reg.c has advanced
+ * What the seeding changes for the guest, besides the keys and values themselves (decision 0116): the virtual clock of ss_reg.c has advanced
  * (one tick per key created and per value written) so the write times of the keys it touched are those ticks, and the key handles issued
  * afterwards start above the ones used here (handle values are never reused). R[], and the last error, are put back as they were (R[] is saved
  * and restored; the last error is set to 0). */
-#ifndef FLE_HARNESS_REG_SEED_H
-#define FLE_HARNESS_REG_SEED_H
+#ifndef SS_HARNESS_REG_SEED_H
+#define SS_HARNESS_REG_SEED_H
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -33,12 +33,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "fle_env.h"
-#include "fle_imports.h"
-#include "fle_reg.h"
-#include "fle_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_reg.h"
+#include "ss_runtime.h"
 
-#define REG_SEED_ENV "FLE_REG_SEED"
+#define REG_SEED_ENV "SS_REG_SEED"
 
 #define RS_MAX_ENTRIES 256
 #define RS_KEY_MAX 1024
@@ -47,7 +47,7 @@
 #define RS_LINE_MAX 4096
 #define RS_FILES_MAX 8
 #define RS_CALL_RETURN_ADDRESS UINT64_C(0xdead5eed)
-#define RS_KEY_WRITE 0x20006u /* KEY_SET_VALUE | KEY_CREATE_SUB_KEY | STANDARD_RIGHTS_WRITE: inside the sam bits fle_reg.c accepts */
+#define RS_KEY_WRITE 0x20006u /* KEY_SET_VALUE | KEY_CREATE_SUB_KEY | STANDARD_RIGHTS_WRITE: inside the sam bits ss_reg.c accepts */
 
 typedef struct {
     int root; /* 1 = HKCU, 2 = HKLM */
@@ -144,7 +144,7 @@ static int rs_parse_data(const char *list, unsigned line, rs_entry *e, const cha
         const char *why = rs_ascii_problem(data);
         if (why) return rs_fail(list, line, "the data %s", why);
         if (n > RS_DATA_MAX) return rs_fail(list, line, "the text is longer than %d characters", RS_DATA_MAX);
-        e->type = strcmp(ty, "REG_SZ") == 0 ? FLE_REG_SZ : FLE_REG_EXPAND_SZ;
+        e->type = strcmp(ty, "REG_SZ") == 0 ? SS_REG_SZ : SS_REG_EXPAND_SZ;
         for (i = 0; i < n; i++) {
             e->data[2 * i] = (uint8_t)data[i];
             e->data[2 * i + 1] = 0;
@@ -164,7 +164,7 @@ static int rs_parse_data(const char *list, unsigned line, rs_entry *e, const cha
             v = v * (hex ? 16u : 10u) + (uint64_t)d;
             if (v > 0xFFFFFFFFu) return rs_fail(list, line, "REG_DWORD data '%s' is larger than 0xFFFFFFFF", data);
         }
-        e->type = FLE_REG_DWORD;
+        e->type = SS_REG_DWORD;
         for (i = 0; i < 4; i++) e->data[i] = (uint8_t)(v >> (8 * i));
         e->size = 4;
         snprintf(e->shown, sizeof e->shown, "%u (0x%x)", (unsigned)v, (unsigned)v);
@@ -176,7 +176,7 @@ static int rs_parse_data(const char *list, unsigned line, rs_entry *e, const cha
             if (a < 0 || b < 0) return rs_fail(list, line, "REG_BINARY data is not hexadecimal");
             e->data[i / 2] = (uint8_t)(a * 16 + b);
         }
-        e->type = FLE_REG_BINARY;
+        e->type = SS_REG_BINARY;
         e->size = (uint32_t)(n / 2);
         snprintf(e->shown, sizeof e->shown, "%zu bytes", n / 2);
     } else {
@@ -285,19 +285,19 @@ static int rs_put(const rs_entry *e)
     uint32_t st;
     for (i = 0; i <= kl; i++) sub[i] = (uint16_t)(unsigned char)e->key[i];
     for (i = 0; i <= nl; i++) nm[i] = (uint16_t)(unsigned char)e->name[i];
-    st = (uint32_t)RS_CALL(fle_imp_RegCreateKeyExW, e->root == 1 ? FLE_HKEY_CURRENT_USER : FLE_HKEY_LOCAL_MACHINE, RS_A(sub), 0, 0, 0, RS_KEY_WRITE, 0,
+    st = (uint32_t)RS_CALL(ss_imp_RegCreateKeyExW, e->root == 1 ? SS_HKEY_CURRENT_USER : SS_HKEY_LOCAL_MACHINE, RS_A(sub), 0, 0, 0, RS_KEY_WRITE, 0,
                            RS_A(&h), 0);
     if (st != 0) return rs_fail(e->list, e->line, "RegCreateKeyExW failed (%u) for %s", st, e->key);
-    st = (uint32_t)RS_CALL(fle_imp_RegSetValueExW, h, RS_A(nm), 0, e->type, RS_A(e->data), e->size);
+    st = (uint32_t)RS_CALL(ss_imp_RegSetValueExW, h, RS_A(nm), 0, e->type, RS_A(e->data), e->size);
     if (st != 0) return rs_fail(e->list, e->line, "RegSetValueExW failed (%u) for %s [%s]", st, e->key, e->name);
-    st = (uint32_t)RS_CALL(fle_imp_RegCloseKey, h);
+    st = (uint32_t)RS_CALL(ss_imp_RegCloseKey, h);
     if (st != 0) return rs_fail(e->list, e->line, "RegCloseKey failed (%u) for %s", st, e->key);
     return 0;
 }
 
 static const char *rs_type_name(uint32_t t)
 {
-    return t == FLE_REG_SZ ? "REG_SZ" : t == FLE_REG_EXPAND_SZ ? "REG_EXPAND_SZ" : t == FLE_REG_DWORD ? "REG_DWORD" : "REG_BINARY";
+    return t == SS_REG_SZ ? "REG_SZ" : t == SS_REG_EXPAND_SZ ? "REG_EXPAND_SZ" : t == SS_REG_DWORD ? "REG_DWORD" : "REG_BINARY";
 }
 
 static int rs_run(char *lists)
@@ -354,9 +354,9 @@ static int reg_seed_from_env(void)
     memcpy(saved, R, sizeof saved);
     rc = rs_run(copy);
     memcpy(R, saved, sizeof saved);
-    if (rc == 0) fle_set_last_error(0);
+    if (rc == 0) ss_set_last_error(0);
     free(copy);
     return rc;
 }
 
-#endif /* FLE_HARNESS_REG_SEED_H */
+#endif /* SS_HARNESS_REG_SEED_H */

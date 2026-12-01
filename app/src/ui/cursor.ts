@@ -1,8 +1,8 @@
-// The cursor the guest chose (SetCursor / WM_SETCURSOR result, read through fle_av_poll: lift/runtime/fle_appview.h) as a CSS cursor value.
-// Windows names (Learn "About Cursors", numbers as in lift/runtime/fle_cursor.h) -> MDN CSS `cursor` keywords, one to one, only where both mean the same cursor (no look-alike: #1390).
+// The cursor the guest chose (SetCursor / WM_SETCURSOR result, read through ss_av_poll: lift/runtime/ss_appview.h) as a CSS cursor value.
+// Windows names (Learn "About Cursors", numbers as in lift/runtime/ss_cursor.h) -> MDN CSS `cursor` keywords, one to one, only where both mean the same cursor (no look-alike: #1390).
 // A standard cursor with no CSS equivalent (IDC_UPARROW) is shown as the arrow and is reported as `unmapped` (its name and value), so the page can count it.
 // A handle of 0 is "no cursor" (Learn SetCursor: NULL removes the cursor from the screen) -> `none`.
-// A cursor the guest loaded from one of its own modules (fle_cursor_is_shared_handle) is shown as the picture of its resource (#1392, decision 0260): the engine gives the resource's pixels
+// A cursor the guest loaded from one of its own modules (ss_cursor_is_shared_handle) is shown as the picture of its resource (#1392, decision 0260): the engine gives the resource's pixels
 // with each osstate that names the handle (cursor-picture.ts), and the page shows them as a PNG of the same pixels (png.ts), not scaled. Until the picture has come, or when the engine has none, it is the arrow and the reason says so.
 // A cursor the guest made itself (CreateIconIndirect, cursorMade) is shown as the picture of its bitmaps (the engine copies them when the cursor is made; #1392), and reported as `made`.
 // The picture is given once, as image-set of its PNG at the page's device pixel ratio (the ratio as it is, a fraction too): the browser shows it at its pixels ÷ the ratio in CSS px,

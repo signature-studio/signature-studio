@@ -4,7 +4,7 @@
 // Prints one VA per line (sorted, unique): (a) the case labels of MSVC switch tables, read as `mov r32,[base+idx*4+disp32]` with base = ImageBase and
 // ImageBase-relative int32 entries, taken while they lie in the same .pdata function (or in a window of 0x400 around the jump in a leaf function, which has no
 // .pdata entry); (b) the targets of `lea r64,[rip+disp32]` in .text. A case label or an address-taken function that is not a .pdata start is a function
-// entry only with its seed (fe-lift --seeds); without it the dispatch of the lifted code stops by name (fle_dispatch_miss).
+// entry only with its seed (fe-lift --seeds); without it the dispatch of the lifted code stops by name (ss_dispatch_miss).
 import fs from 'node:fs';
 
 const [pePath] = process.argv.slice(2);
@@ -74,7 +74,7 @@ for (let p = base; p + 8 < end; p++) {
 }
 
 // (c) switch tables relative to their own address (the MSVC form `lea rB,[rip+T]; movsxd rT,[rB+rI*4]; add rT,rB; jmp rT`, the case label is T + the int32 entry;
-// fe-decode's jumptab reads only the ImageBase form of (a)). The entry count is the bound of the cmp in front of the table. The same taking as (a): in the .pdata
+// ss-decode's jumptab reads only the ImageBase form of (a)). The entry count is the bound of the cmp in front of the table. The same taking as (a): in the .pdata
 // function of the jump, at least two targets. REX bits of the base, index and target registers are read (r8-r15 too).
 for (let p = base + 24; p + 16 < end; p++) {
   if ((b[p] & 0xf8) !== 0x48 || b[p + 1] !== 0x63) continue;

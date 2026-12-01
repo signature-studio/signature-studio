@@ -8,9 +8,9 @@
 #include <string.h>
 
 #include "boot.h"
-#include "fle_dispatch.h"
-#include "fle_runtime.h"
-#include "fle_sse.h"
+#include "ss_dispatch.h"
+#include "ss_runtime.h"
+#include "ss_sse.h"
 
 vst_iid IID_FUnknown, IID_IPluginFactory, IID_IPluginFactory2, IID_IPluginFactory3, IID_IComponent, IID_IAudioProcessor, IID_IEditController,
     IID_IHostApplication, IID_IComponentHandler, IID_IParameterChanges, IID_IParamValueQueue, IID_IEventList, IID_IPluginBase;
@@ -48,14 +48,14 @@ uint64_t gcall(uint64_t va, const uint64_t a[6], const double d[4])
     uint64_t call_sp = (entry_sp - 0x30) & ~UINT64_C(15);
     uint64_t r;
     R[1] = a[0]; R[2] = a[1]; R[8] = a[2]; R[9] = a[3];
-    fle_st(call_sp + 0x20, 8, a[4]);
-    fle_st(call_sp + 0x28, 8, a[5]);
+    ss_st(call_sp + 0x20, 8, a[4]);
+    ss_st(call_sp + 0x28, 8, a[5]);
     if (d) {
         for (int i = 0; i < 4; i++) { X[i].f64[0] = d[i]; X[i].u64[1] = 0; }
     }
     R[4] = call_sp - 8;
-    fle_st(R[4], 8, HARNESS_SENTINEL_RET);
-    fle_dispatch(va);
+    ss_st(R[4], 8, HARNESS_SENTINEL_RET);
+    ss_dispatch(va);
     if (R[4] != call_sp - 8) { fprintf(stderr, "vst: guest call %#llx returned with an unbalanced stack\n", (unsigned long long)va); abort(); }
     r = R[0];
     R[4] = entry_sp;
@@ -64,8 +64,8 @@ uint64_t gcall(uint64_t va, const uint64_t a[6], const double d[4])
 
 uint64_t vcall_d(uint64_t obj, unsigned slot, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, const double d[4])
 {
-    uint64_t vt = fle_ld(obj, 8);
-    uint64_t fn = fle_ld(vt + 8u * slot, 8);
+    uint64_t vt = ss_ld(obj, 8);
+    uint64_t fn = ss_ld(vt + 8u * slot, 8);
     uint64_t a[6] = { obj, a2, a3, a4, a5, 0 };
     return gcall(fn, a, d);
 }
@@ -173,13 +173,13 @@ void vst_hm_qi(void)
     uint8_t b[16];
     hm_note(VST_HM_qi, NULL);
     if (!iid || !pobj) { R[0] = K_INVALID_ARG; return; }
-    for (int i = 0; i < 16; i++) b[i] = (uint8_t)fle_ld(iid + i, 1);
-    if (memcmp(b, IID_FUnknown, 16) == 0) { fle_st(pobj, 8, self); R[0] = K_RESULT_OK; return; }
+    for (int i = 0; i < 16; i++) b[i] = (uint8_t)ss_ld(iid + i, 1);
+    if (memcmp(b, IID_FUnknown, 16) == 0) { ss_st(pobj, 8, self); R[0] = K_RESULT_OK; return; }
     for (int i = 0; i < nreg; i++) {
-        if (reg[i].obj == self && memcmp(b, reg[i].iid, 16) == 0) { fle_st(pobj, 8, self); R[0] = K_RESULT_OK; return; }
+        if (reg[i].obj == self && memcmp(b, reg[i].iid, 16) == 0) { ss_st(pobj, 8, self); R[0] = K_RESULT_OK; return; }
     }
     if (g_trace) { char s[64]; for (int i = 0; i < 16; i++) snprintf(s + 2 * i, 3, "%02x", b[i]); fprintf(stderr, "vst: host queryInterface of %s refused\n", s); }
-    fle_st(pobj, 8, 0);
+    ss_st(pobj, 8, 0);
     R[0] = K_NO_INTERFACE;
 }
 void vst_hm_addref(void) { hm_note(VST_HM_addref, NULL); R[0] = 2; }
@@ -193,8 +193,8 @@ void vst_hm_ha_getName(void)
     size_t i;
     hm_note(VST_HM_ha_getName, NULL);
     if (!p) { R[0] = K_INVALID_ARG; return; }
-    for (i = 0; s[i]; i++) fle_st(p + 2 * i, 2, (unsigned char)s[i]);
-    fle_st(p + 2 * i, 2, 0);
+    for (i = 0; s[i]; i++) ss_st(p + 2 * i, 2, (unsigned char)s[i]);
+    ss_st(p + 2 * i, 2, 0);
     R[0] = K_RESULT_OK;
 }
 /* IHostApplication::createInstance(TUID cid, TUID iid, void **obj): S-vst-hostmsg: the host offers no IMessage/IAttributeList (FL Studio does, TVST3Message/TVST3AttributeList), so
@@ -204,15 +204,15 @@ void vst_hm_ha_createInstance(void)
     uint64_t pobj = R[9];
     if (getenv("VST_TRACE")) {
         char a[40], b[40];
-        for (int i = 0; i < 16; i++) { snprintf(a + 2 * i, 3, "%02X", (unsigned)fle_ld(R[2] + i, 1)); snprintf(b + 2 * i, 3, "%02X", (unsigned)fle_ld(R[8] + i, 1)); }
+        for (int i = 0; i < 16; i++) { snprintf(a + 2 * i, 3, "%02X", (unsigned)ss_ld(R[2] + i, 1)); snprintf(b + 2 * i, 3, "%02X", (unsigned)ss_ld(R[8] + i, 1)); }
         fprintf(stderr, "vst: IHostApplication::createInstance(cid %s, iid %s)\n", a, b);
     }
     hm_note(VST_HM_ha_createInstance, NULL);
     {   /* S-vst3a-imessage: an IMessage for the plugin's own component/controller handshake (vst_msg3a.c) */
         uint64_t m = vst3a_msg_try_create(R[2], R[8]);
-        if (m && pobj) { fle_st(pobj, 8, m); R[0] = K_RESULT_OK; return; }
+        if (m && pobj) { ss_st(pobj, 8, m); R[0] = K_RESULT_OK; return; }
     }
-    if (pobj) fle_st(pobj, 8, 0);
+    if (pobj) ss_st(pobj, 8, 0);
     R[0] = K_NOT_IMPL;
 }
 void vst_hm_ch_beginEdit(void) { hm_note(VST_HM_ch_beginEdit, NULL); R[0] = K_RESULT_OK; }
@@ -238,7 +238,7 @@ void vst_hm_pc_data(void)
 void vst_hm_pc_add(void)
 {
     pcs *p = pc_of(R[1]);
-    uint32_t id = (uint32_t)fle_ld(R[2], 4);
+    uint32_t id = (uint32_t)ss_ld(R[2], 4);
     int k;
     hm_note(VST_HM_pc_add, NULL);
     for (k = 0; k < p->count; k++) if (p->q[k].id == id) break;
@@ -246,7 +246,7 @@ void vst_hm_pc_add(void)
         if (k >= PC_MAX) { R[0] = 0; return; }
         p->count++; p->q[k].id = id; p->q[k].n = 0;
     }
-    if (R[8]) fle_st(R[8], 4, (uint32_t)k);
+    if (R[8]) ss_st(R[8], 4, (uint32_t)k);
     R[0] = (uint64_t)(uintptr_t)&p->q[k];
 }
 static vq *vq_of(uint64_t o) { return (vq *)(uintptr_t)o; }
@@ -258,7 +258,7 @@ void vst_hm_vq_getPoint(void)
     int32_t i = (int32_t)R[2];
     hm_note(VST_HM_vq_getPoint, NULL);
     if (i < 0 || i >= q->n) { R[0] = K_RESULT_FALSE; return; }
-    fle_st(R[8], 4, (uint32_t)q->off[i]);
+    ss_st(R[8], 4, (uint32_t)q->off[i]);
     memcpy((void *)(uintptr_t)R[9], &q->val[i], 8);
     R[0] = K_RESULT_OK;
 }
@@ -269,7 +269,7 @@ void vst_hm_vq_addPoint(void)
     if (q->n >= 8) { R[0] = K_RESULT_FALSE; return; }
     q->off[q->n] = (int32_t)R[2];
     q->val[q->n] = X[2].f64[0];
-    if (R[9]) fle_st(R[9], 4, (uint32_t)q->n);
+    if (R[9]) ss_st(R[9], 4, (uint32_t)q->n);
     q->n++;
     R[0] = K_RESULT_OK;
 }

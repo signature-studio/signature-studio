@@ -34,12 +34,12 @@ function wasmWith(names: string[], dir: string): string {
 describe('wasmExportNames / wasmHasDesk', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wasm-exports-'));
   it('reads the export names without compiling', () => {
-    expect(wasmExportNames(wasmWith(['a', 'fle_desk_compose'], dir))).toEqual(['a', 'fle_desk_compose']);
+    expect(wasmExportNames(wasmWith(['a', 'ss_desk_compose'], dir))).toEqual(['a', 'ss_desk_compose']);
   });
   it('wasmHasDesk needs both entry points', () => {
-    expect(DESK_EXPORTS).toEqual(['fle_desk_compose', 'fle_desk_resync']);
-    expect(wasmHasDesk(wasmWith(['fle_desk_compose', 'fle_desk_resync', 'x'], dir))).toBe(true);
-    expect(wasmHasDesk(wasmWith(['fle_desk_compose'], dir))).toBe(false);
+    expect(DESK_EXPORTS).toEqual(['ss_desk_compose', 'ss_desk_resync']);
+    expect(wasmHasDesk(wasmWith(['ss_desk_compose', 'ss_desk_resync', 'x'], dir))).toBe(true);
+    expect(wasmHasDesk(wasmWith(['ss_desk_compose'], dir))).toBe(false);
     expect(wasmHasDesk(wasmWith([], dir))).toBe(false);
   });
   it('refuses a file that is not a wasm module', () => {

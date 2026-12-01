@@ -1,8 +1,8 @@
-// Issue #1342 (PROVISIONAL): a real module whose code is a wasm module of its own (fe-wasmgen hybrid --separate; the plugin Fruity Balance first). The engine wasm does not hold that code: its calls into the
-// module are imports env.f_<va> (the C part's dispatch table), and this file supplies them. The module imports the engine's memory, its __tls_base and its fle_imp_* functions from the engine's exports.
-// It is instantiated when the guest first asks for its real module: the engine calls fle_xmod_load (lift/harness/two/main_two.c, fle_realmod_map_image) with the DLL's path, and the module's bytes are
+// Issue #1342 (PROVISIONAL): a real module whose code is a wasm module of its own (ss-wasmgen hybrid --separate; the plugin Fruity Balance first). The engine wasm does not hold that code: its calls into the
+// module are imports env.f_<va> (the C part's dispatch table), and this file supplies them. The module imports the engine's memory, its __tls_base and its ss_imp_* functions from the engine's exports.
+// It is instantiated when the guest first asks for its real module: the engine calls ss_xmod_load (lift/harness/two/main_two.c, ss_realmod_map_image) with the DLL's path, and the module's bytes are
 // the lazy file <root>/<DLL stem>.wasm. The engine Worker runs the wasm synchronously, so the bytes are read in place (lazy-file.ts waits for them), and the module is compiled and instantiated in the same call.
-// A DLL with no such file is left alone (fle_xmod_load returns 0). Every failure throws: the engine's call stops by the error, never with a guessed answer.
+// A DLL with no such file is left alone (ss_xmod_load returns 0). Every failure throws: the engine's call stops by the error, never with a guessed answer.
 import type { LazyFileShared, LazyFileSource } from './lazy-file.ts';
 
 export interface XmodSyncDescriptor {
@@ -386,7 +386,7 @@ export class XmodLoader {
     return added;
   }
 
-  /** Bind the engine's single pure-Wasm separate-plugin dispatcher (`env.fle_xmod_dispatch_imp`), with zero JS frames. */
+  /** Bind the engine's single pure-Wasm separate-plugin dispatcher (`env.ss_xmod_dispatch_imp`), with zero JS frames. */
   bindDispatch(): DispatchFn {
     if (this.dispatchTable) throw new Error('xmod: engine dispatch is already bound');
     const initial = 512;
@@ -439,7 +439,7 @@ export class XmodLoader {
     return new WebAssembly.Instance(forwarders(names), { env: { table: this.table } }).exports as Record<string, Fn>;
   }
 
-  /** fle_xmod_load: the C string at ptr is the DLL's path. 1 when the separate module of that DLL is instantiated (now, or before), 0 when the DLL has none */
+  /** ss_xmod_load: the C string at ptr is the DLL's path. 1 when the separate module of that DLL is instantiated (now, or before), 0 when the DLL has none */
   loadAt(ptr: number): number {
     const mem = this.memory();
     const ex = this.engineExports();
@@ -465,12 +465,12 @@ export class XmodLoader {
   }
 }
 
-/** the engine's imports for the separate modules: supplies env.fle_xmod_dispatch_imp (pure-Wasm xmod_call relay) and/or legacy env.f_<va> forwarders. */
+/** the engine's imports for the separate modules: supplies env.ss_xmod_dispatch_imp (pure-Wasm xmod_call relay) and/or legacy env.f_<va> forwarders. */
 export function installXmod(imports: WebAssembly.Imports, module: WebAssembly.Module, loader: XmodLoader): void {
   const env = (imports.env ??= {}) as Record<string, unknown>;
   const imps = WebAssembly.Module.imports(module);
-  if (imps.some((i) => i.module === 'env' && i.kind === 'function' && i.name === 'fle_xmod_dispatch_imp')) {
-    env.fle_xmod_dispatch_imp = loader.bindDispatch();
+  if (imps.some((i) => i.module === 'env' && i.kind === 'function' && i.name === 'ss_xmod_dispatch_imp')) {
+    env.ss_xmod_dispatch_imp = loader.bindDispatch();
   }
   const names = [
     ...new Set(

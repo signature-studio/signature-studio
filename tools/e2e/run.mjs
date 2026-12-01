@@ -474,7 +474,7 @@ async function main() {
   if (plan.length === 0) throw new Error(`no selected scenario declares the displays ${names.join(', ')}`);
   const shotsDir = args.shots ? path.resolve(args.shots) : null;
   const logsDir = args['engine-logs'] ? path.resolve(args['engine-logs']) : null;
-  if (!fs.existsSync(bundleDir)) throw new Error(`no bundle at ${bundleDir} (fe-build bundle)`);
+  if (!fs.existsSync(bundleDir)) throw new Error(`no bundle at ${bundleDir} (ss-build bundle)`);
   const workDir = fs.mkdtempSync(path.join(repo, '.tmp-e2e-'));
   const wranglerDirs = [path.join(appDir, '.wrangler'), path.join(repo, '.wrangler')];
   const hadWrangler = wranglerDirs.map((d) => fs.existsSync(d));

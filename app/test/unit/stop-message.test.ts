@@ -32,13 +32,11 @@ describe('the message when the engine has stopped: what and where', () => {
   it('a limit of the harness is not called a wall; a Worker that was terminated has no exit code', () => {
     const l = stopLines(
       facts({
-        runtimeMessage: 'limit: wall time 60 s after CreateFruityInstance began (FLE_FRUITY_SECONDS)',
+        runtimeMessage: 'limit: wall time 60 s after CreateFruityInstance began (SS_FRUITY_SECONDS)',
         info: { reason: 'stopped', code: -1, message: 'terminated' },
       }),
     );
-    expect(l[0]).toBe(
-      'The engine stopped: limit: wall time 60 s after CreateFruityInstance began (FLE_FRUITY_SECONDS)',
-    );
+    expect(l[0]).toBe('The engine stopped: limit: wall time 60 s after CreateFruityInstance began (SS_FRUITY_SECONDS)');
     expect(l[1]).toContain('no exit code (the Worker was terminated)');
   });
   it('no message from the engine: the page says what it knows', () => {

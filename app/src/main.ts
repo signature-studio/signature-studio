@@ -166,7 +166,7 @@ interface AppApi {
   audio: typeof audio;
   /** decision 0182: the refresh rate the page measured and put into the engine's environment (`hz`; null: nothing, the engine runs at its own 60 Hz) */
   hz: { hz: number | null; measurement: HzMeasurement | null; warning: string | null };
-  /** decision 0212: the guest's screen. `asked` is what the page put into the engine's environment (null: nothing, the engine's own 1920x1080); `reported` is what the engine says it uses (fle_av_poll: screen_w, screen_h; null until the first
+  /** decision 0212: the guest's screen. `asked` is what the page put into the engine's environment (null: nothing, the engine's own 1920x1080); `reported` is what the engine says it uses (ss_av_poll: screen_w, screen_h; null until the first
    *  report, {0,0} from a build that does not report it); `guest` is what the desktop is drawn for now; `room` the room measured at the last layout */
   screen: {
     engineFollows: boolean | null;
@@ -202,7 +202,7 @@ interface AppApi {
   deskDumpBase64(peek?: boolean): Promise<{ windows: string; width: number; height: number; base64: string }>;
   /** Issue #1376 (a test aid): the windows painted over the WebView2 face, l, t, r, b each, in the guest's pixels on the guest's screen (the face's bounds' space); [] when none */
   webview2Front(): number[];
-  /** fe-interp fallback telemetry snapshot from the engine worker */
+  /** ss-interp fallback telemetry snapshot from the engine worker */
   interpStats(): Promise<{ calls: number; insns: number; top: { va: string; calls: number; insns: number }[] } | null>;
   /** #1358 (a test aid, the measurement only calls it): the text the engine's memory holds for the markers, read without writing it (ASCII and UTF-16LE); radius > 0 also lists the printable runs near each place */
   guestText(
@@ -613,7 +613,7 @@ watchDevicePixelRatio();
 window.addEventListener('resize', onDevicePixelRatio);
 setInterval(onDevicePixelRatio, 250);
 
-/** decision 0212: what the engine says about its screen (fle_av_poll); the desktop is drawn for what the engine uses, whatever the page asked for */
+/** decision 0212: what the engine says about its screen (ss_av_poll); the desktop is drawn for what the engine uses, whatever the page asked for */
 function syncGuestScreen(v: Pick<AppView, 'screenW' | 'screenH'>): void {
   const rep = { width: v.screenW ?? 0, height: v.screenH ?? 0 };
   const prev = app.screen.reported;
@@ -641,7 +641,7 @@ function syncGuestScreen(v: Pick<AppView, 'screenW' | 'screenH'>): void {
 }
 
 /** decision 0212: the room settled at a size for which the guest's screen would be another: the engine is told (a display change: WM_DISPLAYCHANGE and WM_SETTINGCHANGE to the guest's windows; the runtime then resizes the maximized windows
- *  by the change: fle_win_input_remaximize, S-remaximize, an inference that decision 0322 lists as unverified). */
+ *  by the change: ss_win_input_remaximize, S-remaximize, an inference that decision 0322 lists as unverified). */
 function followRoom(room: Room): void {
   const g = chooseGuestScreen(room);
   if (!app.screen.asked) return;
@@ -651,7 +651,7 @@ function followRoom(room: Room): void {
   if (app.screen.resizes.length > 50) app.screen.resizes.shift();
   if (app.screen.engineFollows === false) {
     const n =
-      'this engine build has no display-change entry (fle_g3_display): the screen keeps the size it started with';
+      'this engine build has no display-change entry (ss_g3_display): the screen keeps the size it started with';
     if (app.screen.notes[app.screen.notes.length - 1] !== n) {
       app.screen.notes.push(n);
       addLog('warn', n);
@@ -668,7 +668,7 @@ function followRoom(room: Room): void {
   );
 }
 
-/** decision 0212: measures the room just before the engine is given its environment and asks for a screen of that size (FLE_MONITOR_W / FLE_MONITOR_H) */
+/** decision 0212: measures the room just before the engine is given its environment and asks for a screen of that size (SS_MONITOR_W / SS_MONITOR_H) */
 function applyScreenParam(manifest: Manifest): void {
   const room = measureRoom();
   const g = chooseGuestScreen(room);
@@ -1243,7 +1243,7 @@ const client = new EngineClient({
       setState('engine-idle', 'engine idle (waiting for input)');
       addLog(
         'info',
-        `engine idle (${m.n}) at virtual clock ${(m.now / 10000).toFixed(0)} ms; input ${m.caps.input ? 'is accepted from now on' : 'is NOT supported by this build'}; window list ${m.caps.appview ? 'is read from the engine' : 'is not available (no fle_av_poll)'}`,
+        `engine idle (${m.n}) at virtual clock ${(m.now / 10000).toFixed(0)} ms; input ${m.caps.input ? 'is accepted from now on' : 'is NOT supported by this build'}; window list ${m.caps.appview ? 'is read from the engine' : 'is not available (no ss_av_poll)'}`,
       );
       if (m.caps.input && document.activeElement === document.body) $('desktop').focus({ preventScroll: true });
       renderDesktopInfo();

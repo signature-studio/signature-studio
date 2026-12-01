@@ -85,7 +85,7 @@ export class EngineClient {
   private readonly events: ClientEvents;
   private dumpWaiter: ((m: FromWorker) => void) | null = null;
   private interpWaiters: ((stats: InterpStats | null) => void)[] = [];
-  /** Snapshot fe-interp fallback counters (calls, insns, top-16 hot VAs) */
+  /** Snapshot ss-interp fallback counters (calls, insns, top-16 hot VAs) */
   interpStats(): Promise<InterpStats | null> {
     if (!this.worker || this.exitInfo) return Promise.resolve(null);
     return new Promise((res) => {

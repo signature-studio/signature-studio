@@ -8,7 +8,7 @@ set -u -o pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 BUILDS=${BUILDS:?}; PLUGIN_WASM=${PLUGIN_WASM:?}; PLUGIN_NATIVE=${PLUGIN_NATIVE:-$PLUGIN_WASM}; STATE_DIR=${STATE_DIR:?}; SEED=${SEED:?}; OUT=${OUT:?}
 CASES=${CASES:-"0 1 3 4 5 chord"}; REPS=${REPS:-3}; BLOCKS=${BLOCKS:-40}; NODEFLAGS=${NODEFLAGS:-}
-export FLE_VFS_SEED=$SEED
+export SS_VFS_SEED=$SEED
 : >> "$OUT"
 for rep in $(seq 1 "$REPS"); do
   for c in $CASES; do

@@ -44,7 +44,7 @@ const KEY_ESCAPE = 27, KEY_F7 = 118, KEY_D = 68;
 const PENCIL_POINTS = [[0.5, 0.5], [0.3, 0.5], [0.7, 0.5], [0.5, 0.75], [0.3, 0.75], [0.7, 0.75], [0.5, 0.3], [0.8, 0.9]];
 // the trace lines of a pencil probe: the hit test of the pointer, the cursor the guest set (SetCursor, with its handle and IDC) and the window messages of the cursor
 const PENCIL_TRACE_RE = '/hit: |SetCursor|WM_SETCURSOR|LoadCursor|CreateIconIndirect/';
-// the lifted DLL of the engine: the resources of FL's cursors are in its PE file (lift/out-app/host/binaries/win64/FLEngine_x64.dll, the image mapped at FLE_EXE_HANDLE)
+// the lifted DLL of the engine: the resources of FL's cursors are in its PE file (lift/out-app/host/binaries/win64/FLEngine_x64.dll, the image mapped at SS_EXE_HANDLE)
 const FL_ENGINE_DLL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../lift/out-app/host/binaries/win64/FLEngine_x64.dll');
 // the F-keys that open FL's own windows (a sweep: each key once, the windows it shows are looked at, then Escape closes them); a sizable window found there is measured while it is open
 const CTRL = 2;
