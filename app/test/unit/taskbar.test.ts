@@ -191,7 +191,9 @@ describe('lazy taskbar markup (index.html, style.css)', () => {
   const html = fs.readFileSync(path.join(APP, 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(APP, 'src/style.css'), 'utf8');
   it('index.html has zero hidden elements and zero HTML comments; #taskbar-restore is created lazily only when minimized', () => {
-    expect(html).not.toMatch(/<!--|-->/);
+    expect(html.includes('<!--')).toBe(false);
+    expect(html.includes('-->')).toBe(false);
+    expect(html.includes('--!>')).toBe(false);
     expect(html).not.toMatch(/\bhidden([\s=/>]|$)/);
     expect(html).not.toContain('taskbar-restore');
 

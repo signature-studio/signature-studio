@@ -66,7 +66,7 @@ for f in "${files[@]}"; do
   esac
   case "$f" in
     app/index.html)
-      while read -r l; do rep htmlclean "$f:$l"; done < <(grep -nE '<!--|-->|\bhidden([[:space:]=/>]|$)' "$f" | cut -d: -f1) ;;
+      while read -r l; do rep htmlclean "$f:$l"; done < <(grep -nE '<!--|--!?>|\bhidden([[:space:]=/>]|$)' "$f" | cut -d: -f1) ;;
   esac
   case "$f" in
     app/src/*)

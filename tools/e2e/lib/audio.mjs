@@ -291,8 +291,16 @@ export function childrenReport(table, lid, max = 40) {
 /** the child windows whose rectangle holds the guest px (x, y): what a click there reaches in the window table */
 const under = (kids, p) => kids.filter((c) => c.rect && p.x >= c.rect[0] && p.x < c.rect[0] + c.rect[2] && p.y >= c.rect[1] && p.y < c.rect[1] + c.rect[3]);
 
-/** the page's OPFS Save dialog (not an engine window: the window table does not list it): the centre (CSS px) of its button `label`, or null */
-const saveAsButton = (label) => `(() => { const win = document.querySelector('#filedlg[data-select="1"] .fx-window[data-mode="save"]'); if (!win) return null; const leaves = [...win.querySelectorAll('*')].filter((e) => e.childElementCount === 0 && (e.textContent || '').trim() === ${JSON.stringify(label)}); const el = leaves.find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`;
+/** the page's OPFS Save dialog (not an engine window: the window table does not list it): the centre (CSS px) of its Save or Cancel button, or null */
+const SAVE_AS_BUTTON_EXPR = {
+  Save: "(() => { const el = document.querySelector('#filedlg[data-select=\"1\"] .fx-window[data-mode=\"save\"] #fx-ok'); if (!el) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()",
+  Cancel: "(() => { const el = document.querySelector('#filedlg[data-select=\"1\"] .fx-window[data-mode=\"save\"] #fx-cancel-dialog'); if (!el) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()",
+};
+const saveAsButton = (label) => {
+  const expr = SAVE_AS_BUTTON_EXPR[label];
+  if (!expr) throw new Error(`unknown Save dialog button: ${label}`);
+  return expr;
+};
 const saveAsOpen = async (guest) => (await guest.ev(saveAsButton('Save'))) !== null;
 
 /** the render form and the Save box are closed when they are still open after a save that did not come: the box by its Cancel, the form by Escape or its Cancel or Close caption */

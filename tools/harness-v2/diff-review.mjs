@@ -34,7 +34,9 @@ const FORBIDDEN_LEGACY_COMPAT_RE =
 const POINTLESS_COMPAT_SHIM_RE =
   /^\+[^+].*(?:backwards[- ]?compat|for older builds|legacy fallback|legacy single-(?:controller|face)|fallback for old|compat(?:ibility)? (?:shim|layer|alias|fallback)|deprecated alias)/i;
 // L-106: Zero unauthorized custom UI outside the explicit OPFS dialog; never build offline-mode fallbacks; zero hidden DOM or HTML comments in app/index.html
-const HTML_COMMENT_OR_HIDDEN_RE = /^\+[^+].*(?:<!--|-->|\bhidden(?:[\s=/>]|$))/;
+const HTML_HIDDEN_ATTR_RE = /^\+[^+].*\bhidden(?:[\s=/>]|$)/;
+const hasHtmlCommentOrHidden = (addedLine) =>
+  addedLine.includes('<!--') || addedLine.includes('-->') || addedLine.includes('--!>') || HTML_HIDDEN_ATTR_RE.test(addedLine);
 const OFFLINE_MODE_RE =
   /^\+[^+].*(?:オフラインモード|\bbuildOfflineCard\b|\bbuildExternalCard\b|\boffline[- ]?mode\b|you'?re offline|\boffline fallback\b|アプリ内に直接表示できません)/i;
 const UNAUTHORIZED_UI_HTML_RE =
@@ -342,7 +344,7 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
     if (e.kind !== 'D' && isAppProductUi) {
       const added = addedByFile.get(e.file) ?? [];
       for (const l of added) {
-        if (e.file === 'app/index.html' && HTML_COMMENT_OR_HIDDEN_RE.test(l)) {
+        if (e.file === 'app/index.html' && hasHtmlCommentOrHidden(l)) {
           violations.push({
             rule: 'no-hidden-dom-or-html-comments',
             file: e.file,
