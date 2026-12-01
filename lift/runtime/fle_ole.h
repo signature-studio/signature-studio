@@ -64,6 +64,14 @@ void fle_imp_ILCreateFromPathW(void);
 void fle_imp_SHChangeNotifyRegister(void);
 void fle_imp_SHChangeNotifyDeregister(void);
 void fle_ole_il_free(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_find_last(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_remove_last(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_clone(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_clone_first(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_is_equal(const char *api, uint64_t p1, uint64_t p2);
+uint64_t fle_ole_il_combine(const char *api, uint64_t p1, uint64_t p2);
+uint64_t fle_ole_il_get_size(const char *api, uint64_t pidl);
+uint64_t fle_ole_il_get_next(const char *api, uint64_t pidl);
 uint32_t fle_ole_shchange_live(void);
 
 /* Decision 0126 (wall 90, PROVISIONAL; the notes are in fle_ole.c): ole32!RegisterDragDrop: HRESULT f(HWND, LPDROPTARGET) and ole32!RevokeDragDrop: HRESULT f(HWND): the registration of a window of the window table, with IUnknown::AddRef /

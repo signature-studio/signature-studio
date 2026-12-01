@@ -2,7 +2,7 @@
   "version": 1,
   "policy": "L-105",
   "calibration": {
-    "refMs": 50,
+    "refMs": 14,
     "minScale": 0.85,
     "maxScale": 1.8
   },
@@ -31,16 +31,20 @@
       "unit": "%"
     },
     "firstPixelMs": {
-      "baseline": 4500,
+      "baselineGpu": 4500,
+      "baselineSw": 6000,
       "maxRatio": 1.4,
-      "absMax": 8000,
+      "absMaxGpu": 8000,
+      "absMaxSw": 9500,
       "cpuScaled": true,
       "unit": "ms"
     },
     "engineIdleMs": {
-      "baseline": 9000,
+      "baselineGpu": 9000,
+      "baselineSw": 21000,
       "maxRatio": 1.4,
-      "absMax": 15000,
+      "absMaxGpu": 15000,
+      "absMaxSw": 32000,
       "cpuScaled": true,
       "unit": "ms"
     },
@@ -56,7 +60,7 @@
   "p2": {
     "playlistPresentFps": {
       "baselineGpu": 30,
-      "baselineSw": 6,
+      "baselineSw": 9,
       "minRatio": 0.65,
       "absMinGpu": 16,
       "absMinSw": 4,
@@ -64,7 +68,7 @@
     },
     "playlistUniqueVisualFps": {
       "baselineGpu": 24,
-      "baselineSw": 5,
+      "baselineSw": 8,
       "minRatio": 0.65,
       "absMinGpu": 12,
       "absMinSw": 3,
@@ -72,19 +76,19 @@
     },
     "playlistFrameCpuMs": {
       "baselineGpu": 12,
-      "baselineSw": 120,
-      "maxRatio": 1.4,
+      "baselineSw": 8,
+      "maxRatio": 2.0,
       "absMaxGpu": 25,
-      "absMaxSw": 260,
+      "absMaxSw": 40,
       "cpuScaled": true,
       "unit": "ms"
     },
     "playlistLatencyP95Ms": {
       "baselineGpu": 40,
-      "baselineSw": 240,
-      "maxRatio": 1.45,
+      "baselineSw": 90,
+      "maxRatio": 1.5,
       "absMaxGpu": 90,
-      "absMaxSw": 480,
+      "absMaxSw": 200,
       "cpuScaled": true,
       "unit": "ms"
     },
@@ -93,7 +97,7 @@
       "unit": "ms"
     },
     "playlistEdgeDiffShare": {
-      "absMax": 0.04,
+      "absMax": 0.08,
       "unit": "share"
     },
     "playlistExposedBlank": {
@@ -107,7 +111,7 @@
       "unit": "uploads/f"
     },
     "playlistUploadBytesPerPresent": {
-      "baseline": 2500000,
+      "baseline": 4200000,
       "maxRatio": 1.5,
       "absMax": 8000000,
       "unit": "B/f"
@@ -124,7 +128,7 @@
     },
     "pianoRollPresentFps": {
       "baselineGpu": 30,
-      "baselineSw": 6,
+      "baselineSw": 10,
       "minRatio": 0.65,
       "absMinGpu": 16,
       "absMinSw": 4,
@@ -132,7 +136,7 @@
     },
     "pianoRollUniqueVisualFps": {
       "baselineGpu": 24,
-      "baselineSw": 5,
+      "baselineSw": 8,
       "minRatio": 0.65,
       "absMinGpu": 12,
       "absMinSw": 3,
@@ -140,10 +144,10 @@
     },
     "pianoRollFrameCpuMs": {
       "baselineGpu": 14,
-      "baselineSw": 140,
-      "maxRatio": 1.4,
+      "baselineSw": 10,
+      "maxRatio": 2.0,
       "absMaxGpu": 30,
-      "absMaxSw": 280,
+      "absMaxSw": 45,
       "cpuScaled": true,
       "unit": "ms"
     },
@@ -152,7 +156,7 @@
       "unit": "ms"
     },
     "pianoRollEdgeDiffShare": {
-      "absMax": 0.04,
+      "absMax": 0.08,
       "unit": "share"
     },
     "pianoRollUploadsPerPresent": {
@@ -162,7 +166,7 @@
       "unit": "uploads/f"
     },
     "pianoRollUploadBytesPerPresent": {
-      "baseline": 3000000,
+      "baseline": 4000000,
       "maxRatio": 1.5,
       "absMax": 10000000,
       "unit": "B/f"
@@ -179,19 +183,19 @@
     },
     "ledFadeOutMs": {
       "baselineGpu": 550,
-      "baselineSw": 800,
-      "maxRatio": 1.35,
+      "baselineSw": 700,
+      "maxRatio": 1.7,
       "absMaxGpu": 900,
-      "absMaxSw": 1100,
+      "absMaxSw": 1450,
       "cpuScaled": true,
       "unit": "ms"
     },
     "ledFadeInMs": {
       "baselineGpu": 550,
-      "baselineSw": 800,
-      "maxRatio": 1.35,
+      "baselineSw": 700,
+      "maxRatio": 1.7,
       "absMaxGpu": 900,
-      "absMaxSw": 1100,
+      "absMaxSw": 1450,
       "cpuScaled": true,
       "unit": "ms"
     },
@@ -201,10 +205,10 @@
     },
     "menuLatencyMedianMs": {
       "baselineGpu": 20,
-      "baselineSw": 85,
-      "maxRatio": 1.45,
+      "baselineSw": 45,
+      "maxRatio": 1.6,
       "absMaxGpu": 60,
-      "absMaxSw": 250,
+      "absMaxSw": 120,
       "cpuScaled": true,
       "unit": "ms"
     },

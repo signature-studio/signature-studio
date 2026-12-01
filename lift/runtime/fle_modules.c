@@ -354,27 +354,35 @@ static const struct { const char *mod; uint16_t ord; const char *name; } fle_ord
 };
 #define FLE_ORDINAL_N (sizeof fle_ordinals / sizeof fle_ordinals[0])
 
-/* The nine shell32 PIDL (ITEMIDLIST) functions of the table above. The runtime has no shell namespace and no ITEMIDLIST model, so each is a
- * response-table row (GetProcAddress gives the guest a pseudo-VA, not NULL) and stops by name when it is called (decision 0099; the same shape as
- * msctf!SetInputScope, decision 0055). ILFree is also a normal import of the lifted DLL (the IAT thunk 0x593410): the row makes that thunk a named
- * stop instead of "unsupported instruction". */
+/* shell32 PIDL (ITEMIDLIST) functions fetched by ordinal: answered by fle_ole.c through weak hooks so
+ * TPIDLClipboardFormat ("Shell IDList Array") works for Picker pattern/clip OLE drag-and-drop; builds
+ * without fle_ole.c keep the named-stop fallback (decision 0099 / decision 0126). */
 static void shell32_pidl_stop(const char *api) __attribute__((noreturn));
 static void shell32_pidl_stop(const char *api)
 {
     fprintf(stderr, "fle: shell32!%s: not answered: a shell PIDL (ITEMIDLIST) function, and the runtime has no shell namespace or ITEMIDLIST model (decision 0099)\n", api);
     abort();
 }
-#define FLE_PIDL_STUB(n) void fle_imp_##n(void) { shell32_pidl_stop(#n); }
-FLE_PIDL_STUB(ILFindLastID)
-FLE_PIDL_STUB(ILRemoveLastID)
-FLE_PIDL_STUB(ILClone)
-FLE_PIDL_STUB(ILCloneFirst)
-FLE_PIDL_STUB(ILIsEqual)
-FLE_PIDL_STUB(ILCombine)
-FLE_PIDL_STUB(ILGetSize)
-FLE_PIDL_STUB(ILGetNext)
-/* Decision 0126 (wall 87, PROVISIONAL): ILFree frees an ITEMIDLIST of fle_ole.c (the Learn page: the same as CoTaskMemFree on Windows 2000 and later); a build without fle_ole.c still stops by name. */
+uint64_t fle_ole_il_find_last(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_remove_last(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_clone(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_clone_first(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_is_equal(const char *api, uint64_t p1, uint64_t p2) __attribute__((weak));
+uint64_t fle_ole_il_combine(const char *api, uint64_t p1, uint64_t p2) __attribute__((weak));
+uint64_t fle_ole_il_get_size(const char *api, uint64_t pidl) __attribute__((weak));
+uint64_t fle_ole_il_get_next(const char *api, uint64_t pidl) __attribute__((weak));
 void fle_ole_il_free(const char *api, uint64_t pidl) __attribute__((weak));
+
+#define FLE_PIDL_HOOK1(n, fn) void fle_imp_##n(void) { if ((fn) == NULL) shell32_pidl_stop(#n); R[0] = (fn)(#n, R[1]); }
+#define FLE_PIDL_HOOK2(n, fn) void fle_imp_##n(void) { if ((fn) == NULL) shell32_pidl_stop(#n); R[0] = (fn)(#n, R[1], R[2]); }
+FLE_PIDL_HOOK1(ILFindLastID, fle_ole_il_find_last)
+FLE_PIDL_HOOK1(ILRemoveLastID, fle_ole_il_remove_last)
+FLE_PIDL_HOOK1(ILClone, fle_ole_il_clone)
+FLE_PIDL_HOOK1(ILCloneFirst, fle_ole_il_clone_first)
+FLE_PIDL_HOOK2(ILIsEqual, fle_ole_il_is_equal)
+FLE_PIDL_HOOK2(ILCombine, fle_ole_il_combine)
+FLE_PIDL_HOOK1(ILGetSize, fle_ole_il_get_size)
+FLE_PIDL_HOOK1(ILGetNext, fle_ole_il_get_next)
 void fle_imp_ILFree(void)
 {
     if (fle_ole_il_free == NULL) shell32_pidl_stop("ILFree");

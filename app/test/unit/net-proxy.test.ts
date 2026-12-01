@@ -211,4 +211,35 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(out).toContain('style="--img: url(/_wv2/cdn.encoder.cloud.image-line.com/x.jpg)"');
     expect(out).toContain('"assetPrefix":"/_wv2/cdn.assets.cloud.image-line.com"');
   });
+
+  it('strips non-allowlisted external tracker scripts/links/pixels while preserving external <a> links and short-circuiting them in the bridge', async () => {
+    const html = [
+      '<!doctype html><html><head>',
+      '<link rel="preconnect" href="https://www.googletagmanager.com">',
+      '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">',
+      '<script src="https://www.googletagmanager.com/gtag/js?id=G-123" async></script>',
+      '<script src="https://static.hotjar.com/c/hotjar-123.js"></script>',
+      '<script src="https://cdn.assets.cloud.image-line.com/app.js"></script>',
+      '</head><body>',
+      '<img src="https://tracker.example/pixel.gif" alt="t">',
+      '<a href="https://external.example/docs" target="_blank">Docs</a>',
+      '</body></html>',
+    ].join('');
+    const out = rewriteWv2Html(html, 'sounds.cloud.image-line.com');
+    expect(out).not.toContain('googletagmanager.com');
+    expect(out).not.toContain('hotjar.com');
+    expect(out).not.toContain('tracker.example');
+    expect(out).toContain('href="/_wv2/fonts.googleapis.com/css2?family=Inter"');
+    expect(out).toContain('src="/_wv2/cdn.assets.cloud.image-line.com/app.js"');
+    expect(out).toContain('href="https://external.example/docs"');
+
+    expect(rewriteWv2Css('a{background:url(https://tracker.example/bg.png)}', 'sounds.cloud.image-line.com')).toBe(
+      'a{background:url(data:,)}',
+    );
+
+    const bridgeJs = await handleWv2BridgeScript().text();
+    expect(bridgeJs).toContain('isDisallowedExternal');
+    expect(bridgeJs).toContain('navigator.sendBeacon');
+    expect(bridgeJs).toContain('status: 204');
+  });
 });

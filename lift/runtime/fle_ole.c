@@ -349,6 +349,137 @@ void fle_ole_il_free(const char *api, uint64_t pidl)
     free((void *)(uintptr_t)pidl);
 }
 
+#define FLE_IL_MAX_BYTES 65536u
+
+/* Byte length of an ITEMIDLIST including the terminating 2-byte zero cb, or 0 for NULL/malformed. */
+static uint32_t il_byte_size(uint64_t pidl)
+{
+    uint32_t total = 0;
+
+    if (pidl == 0) return 0;
+    while (total <= FLE_IL_MAX_BYTES - 2u) {
+        uint16_t cb = (uint16_t)fle_ld(pidl + total, 2);
+
+        if (cb == 0) return total + 2u;
+        if (cb < 2u || cb > FLE_IL_MAX_BYTES - 2u - total) return 0;
+        total += cb;
+    }
+    return 0;
+}
+
+uint64_t fle_ole_il_find_last(const char *api, uint64_t pidl)
+{
+    uint64_t last = pidl;
+    uint32_t total = 0;
+
+    check_thread(api);
+    if (pidl == 0) return 0;
+    while (total <= FLE_IL_MAX_BYTES - 2u) {
+        uint16_t cb = (uint16_t)fle_ld(pidl + total, 2);
+
+        if (cb == 0 || cb < 2u || cb > FLE_IL_MAX_BYTES - 2u - total) break;
+        last = pidl + total;
+        total += cb;
+    }
+    return last;
+}
+
+uint64_t fle_ole_il_remove_last(const char *api, uint64_t pidl)
+{
+    uint64_t last;
+
+    check_thread(api);
+    if (pidl == 0 || (uint16_t)fle_ld(pidl, 2) == 0) return 0;
+    last = fle_ole_il_find_last(api, pidl);
+    if (last == 0) return 0;
+    fle_st(last, 2, 0u);
+    return 1u;
+}
+
+uint64_t fle_ole_il_clone(const char *api, uint64_t pidl)
+{
+    uint32_t sz;
+    uint64_t blk;
+
+    check_thread(api);
+    sz = il_byte_size(pidl);
+    if (sz == 0) return 0;
+    blk = task_alloc(api, sz);
+    if (blk == 0) return 0;
+    memcpy((void *)fle_addr(blk, sz, 1), (const void *)fle_addr(pidl, sz, 0), sz);
+    return blk;
+}
+
+uint64_t fle_ole_il_clone_first(const char *api, uint64_t pidl)
+{
+    uint16_t cb;
+    uint32_t sz;
+    uint64_t blk;
+
+    check_thread(api);
+    if (pidl == 0) return 0;
+    cb = (uint16_t)fle_ld(pidl, 2);
+    if (cb == 1u || cb > FLE_IL_MAX_BYTES - 2u) return 0;
+    sz = (uint32_t)cb + 2u;
+    blk = task_alloc(api, sz);
+    if (blk == 0) return 0;
+    if (cb > 0) memcpy((void *)fle_addr(blk, cb, 1), (const void *)fle_addr(pidl, cb, 0), cb);
+    fle_st(blk + cb, 2, 0u);
+    return blk;
+}
+
+uint64_t fle_ole_il_is_equal(const char *api, uint64_t p1, uint64_t p2)
+{
+    uint32_t s1, s2;
+
+    check_thread(api);
+    if (p1 == p2) return 1u;
+    if (p1 == 0 || p2 == 0) return 0;
+    s1 = il_byte_size(p1);
+    s2 = il_byte_size(p2);
+    if (s1 == 0 || s1 != s2) return 0;
+    return memcmp((const void *)fle_addr(p1, s1, 0), (const void *)fle_addr(p2, s2, 0), s1) == 0 ? 1u : 0u;
+}
+
+uint64_t fle_ole_il_combine(const char *api, uint64_t p1, uint64_t p2)
+{
+    uint32_t s1, s2, body1, tot;
+    uint64_t blk;
+
+    check_thread(api);
+    if (p1 == 0 && p2 == 0) return 0;
+    if (p1 == 0) return fle_ole_il_clone(api, p2);
+    if (p2 == 0) return fle_ole_il_clone(api, p1);
+    s1 = il_byte_size(p1);
+    s2 = il_byte_size(p2);
+    if (s1 < 2u || s2 < 2u) return 0;
+    body1 = s1 - 2u;
+    if (body1 > FLE_IL_MAX_BYTES - s2) return 0;
+    tot = body1 + s2;
+    blk = task_alloc(api, tot);
+    if (blk == 0) return 0;
+    if (body1 > 0) memcpy((void *)fle_addr(blk, body1, 1), (const void *)fle_addr(p1, body1, 0), body1);
+    memcpy((void *)fle_addr(blk + body1, s2, 1), (const void *)fle_addr(p2, s2, 0), s2);
+    return blk;
+}
+
+uint64_t fle_ole_il_get_size(const char *api, uint64_t pidl)
+{
+    check_thread(api);
+    return il_byte_size(pidl);
+}
+
+uint64_t fle_ole_il_get_next(const char *api, uint64_t pidl)
+{
+    uint16_t cb;
+
+    check_thread(api);
+    if (pidl == 0) return 0;
+    cb = (uint16_t)fle_ld(pidl, 2);
+    if (cb < 2u) return 0;
+    return pidl + cb;
+}
+
 /* shell32!SHChangeNotifyRegister: ULONG f(HWND hwnd rcx, int fSources edx, LONG fEvents r8d, UINT wMsg r9d, int cEntries [5], const SHChangeNotifyEntry *pshcne [6]). */
 void fle_imp_SHChangeNotifyRegister(void)
 {
@@ -1413,10 +1544,22 @@ static int ishellfolder_call_slot(uint64_t slot)
             R[0] = FLE_HR_E_INVALIDARG;
             return 1;
         }
-        blk = pidl_alloc_path("IShellFolder::ParseDisplayName", psz, &len);
-        if (blk == 0) {
-            R[0] = FLE_HR_E_INVALIDARG;
-            return 1;
+        if ((uint16_t)fle_ld(psz, 2) == 0u) {
+            /* Learn IShellFolder::ParseDisplayName: empty display name on the Desktop namespace folder
+             * parses to the 2-byte Desktop root ITEMIDLIST ({ 0x0000 }, allocated via CoTaskMemAlloc). */
+            blk = task_alloc("IShellFolder::ParseDisplayName", 2u);
+            if (blk == 0) {
+                R[0] = FLE_HR_E_OUTOFMEMORY;
+                return 1;
+            }
+            fle_st(blk, 2, 0u);
+            len = 0;
+        } else {
+            blk = pidl_alloc_path("IShellFolder::ParseDisplayName", psz, &len);
+            if (blk == 0) {
+                R[0] = FLE_HR_E_INVALIDARG;
+                return 1;
+            }
         }
         if (pch != 0) fle_st(pch, 4, (uint32_t)len);
         if (pattr != 0) fle_st(pattr, 4, 0u);

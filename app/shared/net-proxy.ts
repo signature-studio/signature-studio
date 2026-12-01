@@ -369,6 +369,45 @@ function rewriteSetCookie(rawCookie: string, host: string, isHttps: boolean): st
   return out.join('; ');
 }
 
+function isDisallowedExternalUrl(val: string): boolean {
+  const v = val.trim();
+  if (!v) return false;
+  if (v.startsWith('//')) return validateUpstreamUrl(`https:${v}`) === null;
+  if (/^https?:\/\//i.test(v)) return validateUpstreamUrl(v) === null;
+  return false;
+}
+
+function extractTagAttr(tag: string, targetAttr: string): string | null {
+  const n = tag.length;
+  let i = 1;
+  while (i < n && isTagCh(tag[i]!)) i++;
+  while (i < n) {
+    while (i < n && isWsCh(tag[i]!)) i++;
+    if (i >= n || tag[i] === '>' || (tag[i] === '/' && tag[i + 1] === '>')) break;
+    const ns = i;
+    while (i < n && !isWsCh(tag[i]!) && tag[i] !== '=' && tag[i] !== '>' && tag[i] !== '/') i++;
+    const name = tag.slice(ns, i).toLowerCase();
+    while (i < n && isWsCh(tag[i]!)) i++;
+    if (i >= n || tag[i] !== '=') continue;
+    i++;
+    while (i < n && isWsCh(tag[i]!)) i++;
+    let val = '';
+    if (i < n && (tag[i] === '"' || tag[i] === "'")) {
+      const q = tag[i]!;
+      const vs = ++i;
+      while (i < n && tag[i] !== q) i++;
+      val = tag.slice(vs, i);
+      if (i < n && tag[i] === q) i++;
+    } else {
+      const vs = i;
+      while (i < n && !isWsCh(tag[i]!) && tag[i] !== '>') i++;
+      val = tag.slice(vs, i);
+    }
+    if (name === targetAttr) return val;
+  }
+  return null;
+}
+
 function rewriteHtmlAttrUrl(val: string, host: string): string {
   const v = val.trim();
   const vl = v.toLowerCase();
@@ -413,6 +452,7 @@ function rewriteSrcset(val: string, host: string): string {
     let sp = 0;
     while (sp < trimmed.length && !isWsCh(trimmed[sp]!)) sp++;
     const rawUrl = trimmed.slice(0, sp);
+    if (isDisallowedExternalUrl(rawUrl)) continue;
     const desc = trimmed.slice(sp);
     out.push(`${rewriteHtmlAttrUrl(rawUrl, host)}${desc}`);
   }
@@ -429,6 +469,8 @@ function rewriteTagAttrs(tag: string, host: string): string {
   const n = tag.length;
   let i = 1;
   while (i < n && isTagCh(tag[i]!)) i++;
+  const tagName = tag.slice(1, i).toLowerCase();
+  const dropExternalSubres = tagName !== 'a' && tagName !== 'form';
   let out = tag.slice(0, i);
   while (i < n) {
     const wsStart = i;
@@ -455,6 +497,11 @@ function rewriteTagAttrs(tag: string, host: string): string {
       let vEnd = vStart;
       while (vEnd < n && tag[vEnd] !== q) vEnd++;
       const rawVal = tag.slice(vStart, vEnd);
+      const nextIdx = vEnd < n ? vEnd + 1 : vEnd;
+      if (dropExternalSubres && (name === 'src' || name === 'poster') && isDisallowedExternalUrl(rawVal)) {
+        i = nextIdx;
+        continue;
+      }
       const nextVal = URL_ATTRS.has(name)
         ? rewriteHtmlAttrUrl(rawVal, host)
         : name === 'srcset'
@@ -463,11 +510,15 @@ function rewriteTagAttrs(tag: string, host: string): string {
             ? rewriteInlineCssAttr(rawVal, host)
             : rawVal;
       out += `${eqPrefix}${q}${nextVal}${vEnd < n ? q : ''}`;
-      i = vEnd < n ? vEnd + 1 : vEnd;
+      i = nextIdx;
     } else {
       const vStart = j;
       while (j < n && !isWsCh(tag[j]!) && tag[j] !== '>') j++;
       const rawVal = tag.slice(vStart, j);
+      if (dropExternalSubres && (name === 'src' || name === 'poster') && isDisallowedExternalUrl(rawVal)) {
+        i = j;
+        continue;
+      }
       const nextVal = URL_ATTRS.has(name) ? rewriteHtmlAttrUrl(rawVal, host) : rawVal;
       out += `${eqPrefix}${nextVal}`;
       i = j;
@@ -590,8 +641,15 @@ export function rewriteWv2Html(html: string, host: string): string {
     const tagName = tag.slice(ns, p).toLowerCase();
 
     if (!isClose && (tagName === 'script' || tagName === 'style') && !tag.endsWith('/>')) {
-      out += rewriteTagAttrs(tag, safeHost);
       const close = findRawCloseTag(lower, end, tagName);
+      if (tagName === 'script') {
+        const scriptSrc = extractTagAttr(tag, 'src');
+        if (scriptSrc !== null && isDisallowedExternalUrl(scriptSrc)) {
+          i = close ? close.end : n;
+          continue;
+        }
+      }
+      out += rewriteTagAttrs(tag, safeHost);
       if (!close) {
         const rest = html.slice(end);
         out +=
@@ -614,6 +672,20 @@ export function rewriteWv2Html(html: string, host: string): string {
       out += html.slice(close.start, close.end);
       i = close.end;
       continue;
+    }
+    if (!isClose && tagName === 'link') {
+      const linkHref = extractTagAttr(tag, 'href');
+      if (linkHref !== null && isDisallowedExternalUrl(linkHref)) {
+        i = end;
+        continue;
+      }
+    }
+    if (!isClose && tagName === 'script' && tag.endsWith('/>')) {
+      const scriptSrc = extractTagAttr(tag, 'src');
+      if (scriptSrc !== null && isDisallowedExternalUrl(scriptSrc)) {
+        i = end;
+        continue;
+      }
     }
     if (!isClose && tagName.length > 0) {
       out += rewriteTagAttrs(tag, safeHost);
@@ -652,7 +724,7 @@ export function rewriteWv2Css(css: string, host: string): string {
     const vStart = p;
     while (p < n && (q ? css[p] !== q : css[p] !== ')')) p++;
     const raw = css.slice(vStart, p).trim();
-    const next = rewriteHtmlAttrUrl(raw, host);
+    const next = isDisallowedExternalUrl(raw) ? 'data:,' : rewriteHtmlAttrUrl(raw, host);
     out += `${q}${next}${q && p < n ? q : ''}`;
     if (q && p < n) p++;
     while (p < n && css[p] !== ')') p++;
@@ -709,6 +781,21 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     return false;
   }
 
+  function isDisallowedExternal(raw) {
+    if (typeof raw !== 'string') return false;
+    var s = raw.trim();
+    if (!s) return false;
+    if (s.startsWith('//')) s = 'https:' + s;
+    if (!/^https?:\\/\\//i.test(s)) return false;
+    try {
+      var u = new URL(s);
+      if (u.origin === window.location.origin) return false;
+      return !isAllowedHost(u.hostname);
+    } catch (_) {
+      return true;
+    }
+  }
+
   function rewriteUrl(raw) {
     if (typeof raw !== 'string') return raw;
     var s = raw.trim();
@@ -742,9 +829,11 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       var t = part.trim();
       if (!t) return '';
       var sp = t.search(/\\s/);
-      if (sp < 0) return rewriteUrl(t);
-      return rewriteUrl(t.slice(0, sp)) + t.slice(sp);
-    }).join(', ');
+      var urlPart = sp < 0 ? t : t.slice(0, sp);
+      if (isDisallowedExternal(urlPart)) return '';
+      if (sp < 0) return rewriteUrl(urlPart);
+      return rewriteUrl(urlPart) + t.slice(sp);
+    }).filter(Boolean).join(', ');
   }
 
   function rewriteCssUrls(raw) {
@@ -761,7 +850,9 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       var q = (p < n && (raw[p] === '"' || raw[p] === "'")) ? raw[p++] : '';
       var vs = p;
       while (p < n && (q ? raw[p] !== q : raw[p] !== ')')) p++;
-      out += q + rewriteUrl(raw.slice(vs, p).trim()) + (q && p < n ? q : '');
+      var rawU = raw.slice(vs, p).trim();
+      var nextU = isDisallowedExternal(rawU) ? 'data:,' : rewriteUrl(rawU);
+      out += q + nextU + (q && p < n ? q : '');
       if (q && p < n) p++;
       while (p < n && raw[p] !== ')') p++;
       if (p < n) { out += ')'; p++; }
@@ -770,7 +861,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     return out;
   }
 
-  function patchProp(proto, prop, fn) {
+  function patchProp(proto, prop, fn, blockExternal) {
     if (!proto) return;
     try {
       var desc = Object.getOwnPropertyDescriptor(proto, prop);
@@ -779,26 +870,31 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
           configurable: true,
           enumerable: desc.enumerable,
           get: desc.get,
-          set: function (v) { desc.set.call(this, fn(String(v))); }
+          set: function (v) {
+            var sv = String(v);
+            if (blockExternal && isDisallowedExternal(sv)) return;
+            desc.set.call(this, fn(sv));
+          }
         });
       }
     } catch (_) {}
   }
 
-  patchProp(window.HTMLScriptElement && window.HTMLScriptElement.prototype, 'src', rewriteUrl);
-  patchProp(window.HTMLLinkElement && window.HTMLLinkElement.prototype, 'href', rewriteUrl);
-  patchProp(window.HTMLImageElement && window.HTMLImageElement.prototype, 'src', rewriteUrl);
-  patchProp(window.HTMLImageElement && window.HTMLImageElement.prototype, 'srcset', rewriteSrcsetVal);
-  patchProp(window.HTMLMediaElement && window.HTMLMediaElement.prototype, 'src', rewriteUrl);
-  patchProp(window.HTMLSourceElement && window.HTMLSourceElement.prototype, 'src', rewriteUrl);
-  patchProp(window.HTMLSourceElement && window.HTMLSourceElement.prototype, 'srcset', rewriteSrcsetVal);
-  patchProp(window.HTMLIFrameElement && window.HTMLIFrameElement.prototype, 'src', rewriteUrl);
+  patchProp(window.HTMLScriptElement && window.HTMLScriptElement.prototype, 'src', rewriteUrl, true);
+  patchProp(window.HTMLLinkElement && window.HTMLLinkElement.prototype, 'href', rewriteUrl, true);
+  patchProp(window.HTMLImageElement && window.HTMLImageElement.prototype, 'src', rewriteUrl, true);
+  patchProp(window.HTMLImageElement && window.HTMLImageElement.prototype, 'srcset', rewriteSrcsetVal, false);
+  patchProp(window.HTMLMediaElement && window.HTMLMediaElement.prototype, 'src', rewriteUrl, true);
+  patchProp(window.HTMLSourceElement && window.HTMLSourceElement.prototype, 'src', rewriteUrl, true);
+  patchProp(window.HTMLSourceElement && window.HTMLSourceElement.prototype, 'srcset', rewriteSrcsetVal, false);
+  patchProp(window.HTMLIFrameElement && window.HTMLIFrameElement.prototype, 'src', rewriteUrl, true);
 
   var origSetAttr = Element.prototype.setAttribute;
   Element.prototype.setAttribute = function (name, value) {
     var ln = String(name || '').toLowerCase();
     var v = String(value);
     if (ln === 'src' || ln === 'poster' || ln === 'action' || (ln === 'href' && this.tagName !== 'A')) {
+      if (isDisallowedExternal(v)) return;
       v = rewriteUrl(v);
     } else if (ln === 'srcset') {
       v = rewriteSrcsetVal(v);
@@ -816,29 +912,106 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
         return origCssSetProp.call(this, prop, val, prio);
       };
     }
-    patchProp(CSSStyleDeclaration.prototype, 'backgroundImage', rewriteCssUrls);
-    patchProp(CSSStyleDeclaration.prototype, 'background', rewriteCssUrls);
+    patchProp(CSSStyleDeclaration.prototype, 'backgroundImage', rewriteCssUrls, false);
+    patchProp(CSSStyleDeclaration.prototype, 'background', rewriteCssUrls, false);
   }
 
   var origFetch = window.fetch;
   if (typeof origFetch === 'function') {
-    window.fetch = function (input, init) {
-      if (typeof input === 'string') return origFetch.call(this, rewriteUrl(input), init);
-      if (input instanceof URL) return origFetch.call(this, rewriteUrl(input.href), init);
+    var patchedFetch = function fetch(input, init) {
+      var raw = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && typeof input === 'object' && typeof input.url === 'string' ? input.url : '');
+      if (isDisallowedExternal(raw)) return Promise.resolve(new Response(null, { status: 204 }));
+      if (typeof input === 'string') return origFetch.call(window, rewriteUrl(input), init);
+      if (input instanceof URL) return origFetch.call(window, rewriteUrl(input.href), init);
       if (input && typeof input === 'object' && typeof input.url === 'string') {
         var next = rewriteUrl(input.url);
-        if (next !== input.url) return origFetch.call(this, new Request(next, input), init);
+        if (next !== input.url) return origFetch.call(window, new Request(next, input), init);
       }
-      return origFetch.call(this, input, init);
+      return origFetch.call(window, input, init);
+    };
+    try {
+      Object.defineProperty(patchedFetch, 'toString', {
+        value: function () { return 'function fetch() { [native code] }'; },
+        configurable: true,
+      });
+    } catch (_) {}
+    window.fetch = patchedFetch;
+  }
+
+  function patchSandboxIframe(node) {
+    if (!node || node.tagName !== 'IFRAME') return;
+    try {
+      var cw = node.contentWindow;
+      if (cw && cw !== window && typeof window.fetch === 'function') {
+        cw.fetch = window.fetch;
+      }
+    } catch (_) {}
+  }
+
+  if (window.Node && Node.prototype) {
+    var origAppendChild = Node.prototype.appendChild;
+    if (typeof origAppendChild === 'function') {
+      Node.prototype.appendChild = function (child) {
+        var res = origAppendChild.call(this, child);
+        patchSandboxIframe(child);
+        return res;
+      };
+    }
+    var origInsertBefore = Node.prototype.insertBefore;
+    if (typeof origInsertBefore === 'function') {
+      Node.prototype.insertBefore = function (child, ref) {
+        var res = origInsertBefore.call(this, child, ref);
+        patchSandboxIframe(child);
+        return res;
+      };
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    var origBeacon = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = function (url, data) {
+      var raw = url instanceof URL ? url.href : String(url || '');
+      if (isDisallowedExternal(raw)) return true;
+      return origBeacon(rewriteUrl(raw), data);
     };
   }
 
   var origOpen = XMLHttpRequest.prototype.open;
+  var origSetReqHdr = XMLHttpRequest.prototype.setRequestHeader;
+  var origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url) {
+    var raw = url instanceof URL ? url.href : (typeof url === 'string' ? url : '');
+    if (isDisallowedExternal(raw)) {
+      this.__wv2Blocked = true;
+      return;
+    }
+    this.__wv2Blocked = false;
     var args = Array.prototype.slice.call(arguments);
-    if (typeof url === 'string') args[1] = rewriteUrl(url);
-    else if (url instanceof URL) args[1] = rewriteUrl(url.href);
+    if (raw) args[1] = rewriteUrl(raw);
     return origOpen.apply(this, args);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function () {
+    if (this.__wv2Blocked) return;
+    return origSetReqHdr.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function () {
+    if (this.__wv2Blocked) {
+      var xhr = this;
+      try {
+        Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+        Object.defineProperty(xhr, 'status', { value: 204, configurable: true });
+        Object.defineProperty(xhr, 'statusText', { value: 'No Content', configurable: true });
+        Object.defineProperty(xhr, 'responseText', { value: '', configurable: true });
+        Object.defineProperty(xhr, 'response', { value: '', configurable: true });
+      } catch (_) {}
+      setTimeout(function () {
+        try { if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange(new Event('readystatechange')); } catch (_) {}
+        try { if (typeof xhr.onload === 'function') xhr.onload(new ProgressEvent('load')); } catch (_) {}
+        try { if (typeof xhr.onloadend === 'function') xhr.onloadend(new ProgressEvent('loadend')); } catch (_) {}
+      }, 0);
+      return;
+    }
+    return origSend.apply(this, arguments);
   };
 
   function unwrapProxyUrl(u) {

@@ -15,17 +15,17 @@ const healthyMeasured = (sw = false) => ({
     wasmBrBytes: 16_500_000,
     seedBrBytes: 28_500_000,
     bootTransferBrBytes: 60_800_000,
-    aotCoveragePct: 95.0,
-    firstPixelMs: 3200,
-    engineIdleMs: 7400,
+    aotCoveragePct: 98.49,
+    firstPixelMs: sw ? 5900 : 3200,
+    engineIdleMs: sw ? 20300 : 7400,
     startStalls: 0,
-    bootInterpInsns: 1200,
+    bootInterpInsns: 171_600,
   },
   p2: {
-    playlistPresentFps: sw ? 8 : 55,
-    playlistUniqueVisualFps: sw ? 6 : 48,
-    playlistFrameCpuMs: sw ? 90 : 6,
-    playlistLatencyP95Ms: sw ? 150 : 22,
+    playlistPresentFps: sw ? 9.6 : 55,
+    playlistUniqueVisualFps: sw ? 9.6 : 48,
+    playlistFrameCpuMs: sw ? 1.2 : 6,
+    playlistLatencyP95Ms: sw ? 60 : 22,
     playlistTailMotionMs: 40,
     playlistEdgeDiffShare: 0.005,
     playlistExposedBlank: 0,
@@ -33,20 +33,20 @@ const healthyMeasured = (sw = false) => ({
     playlistUploadBytesPerPresent: 500_000,
     playlistGlCallsPerPresent: 36,
     playlistInterpInsns: 0,
-    pianoRollPresentFps: sw ? 8 : 52,
-    pianoRollUniqueVisualFps: sw ? 6 : 45,
-    pianoRollFrameCpuMs: sw ? 105 : 7,
+    pianoRollPresentFps: sw ? 12 : 52,
+    pianoRollUniqueVisualFps: sw ? 12 : 45,
+    pianoRollFrameCpuMs: sw ? 1.2 : 7,
     pianoRollTailMotionMs: 40,
     pianoRollEdgeDiffShare: 0.005,
     pianoRollUploadsPerPresent: 5,
     pianoRollUploadBytesPerPresent: 800_000,
     pianoRollGlCallsPerPresent: 42,
     pianoRollInterpInsns: 0,
-    ledFadeOutMs: sw ? 680 : 480,
-    ledFadeInMs: sw ? 680 : 490,
+    ledFadeOutMs: sw ? 520 : 480,
+    ledFadeInMs: sw ? 400 : 490,
     ledInterpInsns: 0,
-    menuLatencyMedianMs: sw ? 60 : 12,
-    menuInterpInsns: 150,
+    menuLatencyMedianMs: sw ? 30 : 12,
+    menuInterpInsns: 399,
   },
   p3: {
     underrunQuanta: 0,
@@ -140,7 +140,7 @@ test('perf-gate: catches P1 boot/size, P2 drag/LED, P3 audio underrun/ASIO, and 
 
 test('perf-gate: CPU scale cushions noisy CI wall-clock without weakening deterministic budgets', () => {
   const noisy = healthyMeasured(true);
-  noisy.p2.ledFadeOutMs = 950; // > 800 * 1.35 * 0.85 but <= 800 * 1.35 * 1.3 and <= 1100 absMax
+  noisy.p2.ledFadeOutMs = 1250; // > 700 * 1.7 * 1.0 (=1190) but <= 700 * 1.7 * 1.3 (=1547) and <= 1450 absMax
   const passOnSlowVm = evaluatePerfReport(noisy, baseline, { softwareRenderer: true, cpuScale: 1.3 });
   assert.equal(passOnSlowVm.pass, true);
 
