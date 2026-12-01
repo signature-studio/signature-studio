@@ -23,9 +23,11 @@ interface Handle {
   close(): void;
 }
 
-function fakeFile(modes: Mode[], data: Uint8Array) {
+// `shortWrite` is the number (from 1) of the write that takes one byte less than it was given, as a browser may do
+function fakeFile(modes: Mode[], data: Uint8Array, shortWrite = 0) {
   const file = { data };
   const handles: Handle[] = [];
+  let writes = 0;
   const access = (): Handle => {
     const mode = modes[Math.min(handles.length, modes.length - 1)] ?? 'ok';
     const h: Handle = {
@@ -39,11 +41,12 @@ function fakeFile(modes: Mode[], data: Uint8Array) {
         return buf.length;
       },
       write(buf, o) {
-        const next = new Uint8Array(Math.max(file.data.length, o.at + buf.length));
+        const n = ++writes === shortWrite ? buf.length - 1 : buf.length;
+        const next = new Uint8Array(Math.max(file.data.length, o.at + n));
         next.set(file.data);
-        next.set(buf, o.at);
+        next.set(buf.subarray(0, n), o.at);
         file.data = next;
-        return buf.length;
+        return n;
       },
       truncate(size) {
         file.data = file.data.slice(0, size);
@@ -74,6 +77,79 @@ const value = (name: string, text: string): Uint8Array =>
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+const join = (...parts: Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+};
+
+describe('regstore: the records are kept whole and come back at the next start', () => {
+  it('keeps a binary value and a long string, and the next start loads them exactly', async () => {
+    const { file, root } = fakeFile(['ok'], new Uint8Array(0));
+    vi.stubGlobal('navigator', { storage: root });
+    const key = 'Software\\Image-Line\\Registrations';
+    const blob = recordBytes(
+      REG_OP.value,
+      key,
+      'Blob',
+      3,
+      Uint8Array.from({ length: 4096 }, (_, i) => i & 0xff),
+    );
+    const long = recordBytes(REG_OP.value, key, 'Long', 1, utf16Bytes('長い文字列'.repeat(40_000)));
+    const first = await openRegState(() => {});
+    expect(first.put(blob)).toBe(true);
+    expect(first.put(long)).toBe(true);
+    first.close();
+    const again = await openRegState(() => {});
+    expect(again.saved).toEqual(join(blob, long));
+    expect(file.data).toEqual(join(blob, long));
+    again.close();
+  });
+
+  it('keeps a .reg file as a user file, and a name that differs only by a leading U+FEFF apart', async () => {
+    const { root } = fakeFile(['ok'], new Uint8Array(0));
+    vi.stubGlobal('navigator', { storage: root });
+    // a dummy regedit export (UTF-16LE with a byte order mark); the names and values are made up for this test
+    const text =
+      '\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Image-Line\\Registrations]\r\n"DummyName"="Test User"\r\n';
+    const reg = recordBytes(REG_OP.filePut, 'C:\\Users\\user\\Documents\\DummyKey.reg', '', 0, utf16Bytes(text));
+    const bom = recordBytes(REG_OP.value, 'Software\\Example', '\uFEFFSerial', 1, utf16Bytes('one'));
+    const plain = recordBytes(REG_OP.value, 'Software\\Example', 'Serial', 1, utf16Bytes('two'));
+    const first = await openRegState(() => {});
+    for (const r of [reg, bom, plain]) expect(first.put(r)).toBe(true);
+    first.close();
+    const again = await openRegState(() => {});
+    expect(again.saved).toEqual(join(reg, bom, plain));
+    again.close();
+  });
+
+  it('a write that takes fewer bytes is a failure: the records before it are kept, and the partial record is dropped at the next start', async () => {
+    const { file, root } = fakeFile(['ok'], new Uint8Array(0), 2);
+    vi.stubGlobal('navigator', { storage: root });
+    const logs: [string, string][] = [];
+    const log = (level: 'info' | 'warn', text: string) => logs.push([level, text]);
+    const a = recordBytes(REG_OP.value, 'Software\\Example', 'First', 1, utf16Bytes('one'));
+    const b = recordBytes(REG_OP.value, 'Software\\Example', 'Second', 1, utf16Bytes('two'));
+    const c = recordBytes(REG_OP.value, 'Software\\Example', 'Third', 1, utf16Bytes('three'));
+    const state = await openRegState(log);
+    expect(state.put(a)).toBe(true);
+    expect(state.put(b)).toBe(false);
+    expect(state.put(c)).toBe(false);
+    state.close();
+    expect(logs).toContainEqual(['warn', expect.stringContaining('fewer bytes')]);
+    expect(file.data.length).toBe(a.length + b.length - 1);
+
+    const again = await openRegState(log);
+    expect(again.saved).toEqual(a);
+    expect(file.data).toEqual(a);
+    again.close();
+  });
 });
 
 describe('regstore: the saved registry when the file cannot be read', () => {

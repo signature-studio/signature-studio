@@ -19,7 +19,12 @@ export interface RegRecord {
   end: number;
 }
 
-const utf16 = new TextDecoder('utf-16le');
+/** the UTF-16LE bytes as a string, code unit by code unit: lossless. TextDecoder would drop a leading U+FEFF and replace an unpaired surrogate, so two names would become one */
+export function utf16Str(b: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i + 1 < b.length; i += 2) s += String.fromCharCode((b[i] ?? 0) | ((b[i + 1] ?? 0) << 8));
+  return s;
+}
 
 /** the record at `at`, or null when the bytes there are not a whole record */
 export function parseRecord(b: Uint8Array, at = 0): RegRecord | null {
@@ -35,11 +40,11 @@ export function parseRecord(b: Uint8Array, at = 0): RegRecord | null {
   p++;
   const kl = u32();
   if (kl === null || kl % 2 !== 0 || p + kl > b.length) return null;
-  const key = utf16.decode(b.slice(p, p + kl));
+  const key = utf16Str(b.subarray(p, p + kl));
   p += kl;
   const nl = u32();
   if (nl === null || nl % 2 !== 0 || p + nl > b.length) return null;
-  const name = utf16.decode(b.slice(p, p + nl));
+  const name = utf16Str(b.subarray(p, p + nl));
   p += nl;
   const type = u32();
   if (type === null) return null;

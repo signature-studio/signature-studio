@@ -3,7 +3,7 @@
 // the project's content goes into the journal as a user's file (reg-journal.ts op 5) and its path into the list (the value records, as lift/runtime/ss_reg.c writes them).
 // Pure: the Worker holds the journal (regstore.ts). The key and the value names are FL's own (the ones FL reads), not a table of files.
 
-import { parseRecord, REG_OP } from './reg-journal.ts';
+import { parseRecord, REG_OP, utf16Str } from './reg-journal.ts';
 
 /** FL's list: the registry key (below HKCU) and its value names (decimal, from "1") */
 export const RECENT_KEY = 'Software\\Image-Line\\FL Studio 26\\MRU';
@@ -12,7 +12,6 @@ export const RECENT_TYPE = 1;
 /** the values FL reads: "1" to "49" */
 export const RECENT_MAX = 49;
 
-const utf16 = new TextDecoder('utf-16le');
 const fold = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 /** a string as UTF-16LE bytes (no terminator) */
@@ -72,7 +71,7 @@ export function recentListOf(saved: Uint8Array): string[] {
     const i = Number(r.name);
     if (!Number.isInteger(i) || i < 1 || i > RECENT_MAX || String(i) !== r.name) continue;
     // oxlint-disable-next-line eslint/no-control-regex -- strip trailing UTF-16 NUL padding
-    list[i - 1] = utf16.decode(dataOf(r.bytes)).replace(/\u0000+$/, '');
+    list[i - 1] = utf16Str(dataOf(r.bytes)).replace(/\u0000+$/, '');
   }
   return Array.from(list, (s) => s ?? '');
 }

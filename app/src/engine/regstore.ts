@@ -43,6 +43,11 @@ export interface RegState {
   close(): void;
 }
 
+/** writes all of `bytes` at `at`: a write that takes fewer bytes leaves a gap in the file, and every record after it would be lost at the next start */
+function writeAll(h: SyncAccess, bytes: Uint8Array, at: number): void {
+  if (h.write(bytes, { at }) !== bytes.length) throw new Error('the registry file took fewer bytes than were written');
+}
+
 /** the access to the file: the browser refuses it while an earlier page's Worker still holds it (a reload), so it is asked again for a few seconds. A handle that cannot tell
  *  its size or be read (InvalidStateError, the same code the stores read as "locked": assetstore.ts) is closed and asked again the same way; the bytes are read with the handle */
 async function acquire(
@@ -106,7 +111,7 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
     const img = j.image();
     try {
       // Write compacted image at offset 0 BEFORE truncating, so QuotaExceededError or I/O failure never wipes hkcu.log to 0 bytes.
-      if (img.length > 0) h.write(img, { at: 0 });
+      if (img.length > 0) writeAll(h, img, 0);
       h.flush();
       if (img.length < bytes) {
         h.truncate(img.length);
@@ -143,7 +148,7 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
       if (bytes + r.bytes.length > REG_STATE_LIMIT || j.liveBytes + r.bytes.length > REG_STATE_LIMIT)
         return refuse(`the saved registry would be over ${REG_STATE_LIMIT} bytes`);
       try {
-        h.write(r.bytes, { at: bytes });
+        writeAll(h, r.bytes, bytes);
         h.flush();
       } catch (e) {
         broken = true;

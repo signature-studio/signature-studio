@@ -53,6 +53,11 @@ describe('recent: the list FL reads', () => {
     expect(recentListOf(journalOf(records).image())).toEqual(['C:\\c.flp', 'C:\\b.flp', 'C:\\a.flp']);
   });
 
+  it('reads a path that begins with U+FEFF back whole', () => {
+    const j = journalOf([recordBytes(REG_OP.value, RECENT_KEY, '1', 1, utf16Bytes('\uFEFFC:\\a.flp\u0000'))]);
+    expect(recentListOf(j.image())).toEqual(['\uFEFFC:\\a.flp']);
+  });
+
   it('a path that is listed again moves to the top, and the list is capped', () => {
     let list: string[] = [];
     for (let i = 0; i < RECENT_MAX + 5; i++) list = recentAfterOpen(list, `C:\\p${i}.flp`).list;

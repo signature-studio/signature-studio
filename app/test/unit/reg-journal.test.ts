@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRecord, RegJournal, REG_OP } from '../../src/engine/reg-journal.ts';
+import { parseRecord, RegJournal, REG_OP, utf16Str } from '../../src/engine/reg-journal.ts';
 
 // the records as lift/runtime/ss_reg.c writes them (reg_journal): u8 op | u32 key bytes | key | u32 name bytes | name | u32 type | u32 data bytes | data
 const u16 = (s: string): number[] => {
@@ -124,6 +124,60 @@ describe('reg-journal: the state the records make', () => {
       ),
     );
     expect(j.liveBytes).toBe(j.image().length);
+  });
+});
+
+describe('reg-journal: names and data come back whole', () => {
+  it('keeps names apart that differ only by a leading U+FEFF or an unpaired surrogate', () => {
+    expect(utf16Str(Uint8Array.from(u16('\uFEFFSerial')))).toBe('\uFEFFSerial');
+    expect(utf16Str(Uint8Array.from(u16('\uD800x')))).toBe('\uD800x');
+    const names = ['\uFEFFSerial', 'Serial', '\uD800x', '\uD801x'];
+    const j = new RegJournal();
+    j.load(cat(...names.map((n, i) => rec(REG_OP.value, 'Software\\A', n, 1, [i + 1]))));
+    expect(j.liveBytes).toBe(j.image().length);
+    const kept: string[] = [];
+    for (let at = 0; at < j.image().length;) {
+      const r = parseRecord(j.image(), at);
+      if (r === null) throw new Error('not a record');
+      kept.push(r.name);
+      at = r.end;
+    }
+    expect(kept).toEqual(names);
+  });
+
+  it('keeps binary data and a long string exactly, and loads them back to the same image', () => {
+    const blob = rec(
+      REG_OP.value,
+      'Software\\Image-Line\\Registrations',
+      'Blob',
+      3,
+      Array.from({ length: 4096 }, (_, i) => i & 0xff),
+    );
+    const long = rec(
+      REG_OP.value,
+      'Software\\Image-Line\\Registrations',
+      'Long',
+      1,
+      Array.from(u16('長い文字列🔑'.repeat(20_000))),
+    );
+    const j = new RegJournal();
+    j.load(cat(blob, long));
+    expect(j.image()).toEqual(cat(blob, long));
+    const again = new RegJournal();
+    again.load(j.image());
+    expect(again.image()).toEqual(cat(blob, long));
+  });
+
+  it('keeps a .reg file (a user file, op 5) byte for byte', () => {
+    const text =
+      '\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Image-Line\\Registrations]\r\n"DummyName"="Test User"\r\n';
+    const file = rec(REG_OP.filePut, 'C:\\Users\\user\\Documents\\DummyKey.reg', '', 0, u16(text));
+    const j = new RegJournal();
+    j.load(file);
+    expect(j.image()).toEqual(file);
+    expect(parseRecord(j.image(), 0)?.bytes.subarray(file.length - u16(text).length)).toEqual(
+      Uint8Array.from(u16(text)),
+    );
   });
 });
 

@@ -1641,6 +1641,78 @@ mod tests {
     }
 
     #[test]
+    fn binary_and_long_values_round_trip_through_the_journal() {
+        let mut h1 = RegHive::new();
+        h1.journal_on = true;
+        let k_sw = h1.kid_add(ROOT_HKCU, &w("Software"));
+        let k_il = h1.kid_add(k_sw, &w("Image-Line"));
+        let k_reg = h1.kid_add(k_il, &w("Registrations"));
+        let mut log = Vec::new();
+
+        // a binary value with every byte value (NUL included), and a name that differs only by a leading U+FEFF
+        let binary: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        let (_, rec) = h1.value_set(k_reg, &w("Blob"), SS_REG_BINARY, binary.clone());
+        log.extend_from_slice(&rec.unwrap());
+        let (_, rec) = h1.value_set(k_reg, &w("\u{feff}Blob"), SS_REG_BINARY, vec![1, 2]);
+        log.extend_from_slice(&rec.unwrap());
+
+        // a long REG_SZ (200 KB of UTF-16, under the 1 MiB a guest may write) with surrogate pairs and a terminating NUL
+        let long_units: Vec<u16> = w("キー🔑").into_iter().cycle().take(100_000).chain([0]).collect();
+        let long_sz: Vec<u8> = long_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        assert!(long_sz.len() < VALUE_DATA_MAX);
+        let (_, rec) = h1.value_set(k_reg, &w("Long"), SS_REG_SZ, long_sz.clone());
+        log.extend_from_slice(&rec.unwrap());
+
+        // REG_QWORD, REG_MULTI_SZ (two NULs at the end), an empty binary value
+        let qword = 0x0123_4567_89AB_CDEFu64.to_le_bytes().to_vec();
+        let (_, rec) = h1.value_set(k_reg, &w("Serial"), SS_REG_QWORD, qword.clone());
+        log.extend_from_slice(&rec.unwrap());
+        let multi: Vec<u8> = w("a\0b\0\0").iter().flat_map(|u| u.to_le_bytes()).collect();
+        let (_, rec) = h1.value_set(k_reg, &w("List"), SS_REG_MULTI_SZ, multi.clone());
+        log.extend_from_slice(&rec.unwrap());
+        let (_, rec) = h1.value_set(k_reg, &w("Empty"), SS_REG_BINARY, Vec::new());
+        log.extend_from_slice(&rec.unwrap());
+
+        // the last value of a name is the one kept
+        let short = vec![0xFF, 0x00, 0x7F];
+        let (_, rec) = h1.value_set(k_reg, &w("short"), SS_REG_BINARY, vec![0; 8]);
+        log.extend_from_slice(&rec.unwrap());
+        let (_, rec) = h1.value_set(k_reg, &w("SHORT"), SS_REG_BINARY, short.clone());
+        log.extend_from_slice(&rec.unwrap());
+
+        let mut h2 = RegHive::new();
+        h2.replay_journal(&log, |_, _, _| {});
+        let k = h2
+            .hkcu_path_key(&w(r"software\IMAGE-LINE\registrations"), false)
+            .unwrap();
+        let get = |name: &str| {
+            let v = &h2.node(k).vals[h2.val_find_idx(k, &w(name)).unwrap()];
+            (v.val_type, v.data.clone())
+        };
+        assert_eq!(get("Blob"), (SS_REG_BINARY, binary));
+        assert_eq!(get("\u{feff}BLOB"), (SS_REG_BINARY, vec![1, 2]));
+        assert_eq!(get("long"), (SS_REG_SZ, long_sz));
+        assert_eq!(get("Serial"), (SS_REG_QWORD, qword));
+        assert_eq!(get("List"), (SS_REG_MULTI_SZ, multi));
+        assert_eq!(get("Empty"), (SS_REG_BINARY, Vec::new()));
+        assert_eq!(get("Short"), (SS_REG_BINARY, short));
+    }
+
+    #[test]
+    fn synthetic_reg_file_bytes_round_trip_as_a_user_file() {
+        // a dummy regedit export: UTF-16LE with a byte order mark and CRLF line ends. The names and values are made up for this test.
+        let text = "\u{feff}Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Image-Line\\Registrations]\r\n\"DummyName\"=\"Test User\"\r\n\"DummyBlob\"=hex:00,ff,10,80\r\n";
+        let file: Vec<u8> = w(text).iter().flat_map(|u| u.to_le_bytes()).collect();
+        let path = w(r"C:\Users\user\Documents\DummyKey.reg");
+        let log = encode_journal_record(REG_OP_FILE_PUT, &path, &[], 0, &file);
+
+        let mut got = Vec::new();
+        let mut h = RegHive::new();
+        h.replay_journal(&log, |op, key, data| got.push((op, key.to_vec(), data.to_vec())));
+        assert_eq!(got, vec![(REG_OP_FILE_PUT, path, file)]);
+    }
+
+    #[test]
     fn corrupt_and_truncated_registry_journal_payloads_never_panic_or_oob() {
         let good = encode_journal_record(REG_OP_VALUE, &w("Software\\OK"), &w("V"), SS_REG_DWORD, &[1, 2, 3, 4]);
 
