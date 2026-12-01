@@ -1,0 +1,24 @@
+{
+  "name": "signature-studio-project-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "fmt": "oxfmt src/index.ts",
+    "fmt:check": "oxfmt --check src/index.ts",
+    "lint": "oxlint --type-aware --deny-warnings src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run fmt:check && npm run lint && npm run typecheck"
+  },
+  "dependencies": {
+    "hono": "^4.13.23"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261116.1",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.96.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.168.0"
+  }
+}

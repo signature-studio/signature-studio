@@ -1,0 +1,304 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  app,
+  BRIDGE_CONFIG,
+  matchRules,
+  pemToPkcs8,
+  RULES,
+  signAppJwt,
+  verifySignature,
+} from '../pm-work/project-bridge/src/index.ts';
+import {
+  BRIDGE_BOT_LOGIN,
+  BRIDGE_RUN_MARKER,
+  BRIDGE_SENDBACK_MARKER,
+  candidates,
+  parseTriggerComment,
+  reason,
+} from '../tools/select-targets.mjs';
+import { countFailedAttempts, extractReviewFeedback, routeTask } from '../tools/harness-v2/model-router.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(here, '..');
+const bridgeDir = path.join(repo, 'pm-work', 'project-bridge');
+
+function signBody(secret, body) {
+  return `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
+}
+
+test('project-bridge structure: single source file, zero comments, top-level RULES array, persisted logs & traces', () => {
+  const srcFiles = fs.readdirSync(path.join(bridgeDir, 'src'));
+  assert.deepEqual(srcFiles, ['index.ts']);
+
+  const src = fs.readFileSync(path.join(bridgeDir, 'src', 'index.ts'), 'utf8');
+  const withoutUrls = src.replace(/https?:\/\/[^\s'"]+/g, '');
+  assert.doesNotMatch(withoutUrls, /\/\/|\/\*|\*\//, 'src/index.ts must contain zero comments');
+  assert.ok(src.indexOf('export const RULES') < src.indexOf('export const app'), 'RULES must be declared at top of file');
+  assert.ok(RULES.length >= 6);
+
+  const wranglerRaw = fs.readFileSync(path.join(bridgeDir, 'wrangler.jsonc'), 'utf8');
+  assert.doesNotMatch(wranglerRaw, /\/\/|\/\*|\*\//, 'wrangler.jsonc must contain zero comments');
+  const wrangler = JSON.parse(wranglerRaw);
+  assert.equal(wrangler.name, 'signature-studio-project-bridge');
+  assert.equal(wrangler.main, 'src/index.ts');
+  assert.equal(wrangler.account_id, undefined, 'must not hardcode Cloudflare account_id');
+  assert.equal(wrangler.observability.enabled, true);
+  assert.equal(wrangler.observability.logs.enabled, true);
+  assert.equal(wrangler.observability.logs.invocation_logs, true);
+  assert.equal(wrangler.observability.logs.persist, true);
+  assert.equal(wrangler.observability.traces.enabled, true);
+  assert.equal(wrangler.observability.traces.persist, true);
+});
+
+test('project-bridge crypto: verifies HMAC-SHA256 webhook signatures and signs RS256 JWT for PKCS#1 & PKCS#8 PEMs', async () => {
+  const secret = 'test-webhook-secret-value';
+  const payload = JSON.stringify({ action: 'edited' });
+  const goodSig = signBody(secret, payload);
+  assert.equal(await verifySignature(secret, payload, goodSig), true);
+  assert.equal(await verifySignature(secret, payload, 'sha256=' + '0'.repeat(64)), false);
+  assert.equal(await verifySignature(secret, payload, undefined), false);
+  assert.equal(await verifySignature('', payload, goodSig), false);
+
+  for (const format of ['pkcs1', 'pkcs8']) {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: format, format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    assert.ok(pemToPkcs8(privateKey).byteLength > 100);
+    const jwt = await signAppJwt('123456', privateKey.replace(/\n/g, '\\n'), 1700000000);
+    const parts = jwt.split('.');
+    assert.equal(parts.length, 3);
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    assert.equal(verifier.verify(publicKey, Buffer.from(parts[2], 'base64url')), true, `JWT verify failed for ${format}`);
+  }
+});
+
+test('project-bridge rules: Ready starts, In progress/comment sends back, finish moves to In review, zero loops', () => {
+  const readyEdit = {
+    action: 'edited',
+    sender: { login: 'pycabbage', type: 'User' },
+    projects_v2_item: {
+      project_node_id: BRIDGE_CONFIG.projectId,
+      content_type: 'Issue',
+      content_node_id: 'I_test',
+      archived_at: null,
+    },
+    changes: {
+      field_value: {
+        field_node_id: BRIDGE_CONFIG.statusFieldId,
+        from: { id: BRIDGE_CONFIG.statusOptions.Backlog },
+        to: { id: BRIDGE_CONFIG.statusOptions.Ready },
+      },
+    },
+  };
+  assert.deepEqual(matchRules('projects_v2_item', readyEdit).map((r) => r.name), ['project-ready-start']);
+
+  const humanSendback = structuredClone(readyEdit);
+  humanSendback.changes.field_value.from.id = BRIDGE_CONFIG.statusOptions['In review'];
+  humanSendback.changes.field_value.to.id = BRIDGE_CONFIG.statusOptions['In progress'];
+  assert.deepEqual(matchRules('projects_v2_item', humanSendback).map((r) => r.name), ['project-in-progress-sendback']);
+
+  const botSelfUpdate = structuredClone(humanSendback);
+  botSelfUpdate.sender = { login: BRIDGE_CONFIG.botLogin, type: 'Bot' };
+  assert.deepEqual(matchRules('projects_v2_item', botSelfUpdate), [], 'bot self status updates must never loop');
+
+  const humanComment = {
+    action: 'created',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    sender: { login: 'pycabbage', type: 'User' },
+    issue: { number: 1597, node_id: 'I_1597', state: 'open' },
+    comment: { body: 'ここを修正してください', author_association: 'MEMBER' },
+  };
+  assert.deepEqual(matchRules('issue_comment', humanComment).map((r) => r.name), ['issue-comment-sendback']);
+
+  const strangerComment = structuredClone(humanComment);
+  strangerComment.comment.author_association = 'NONE';
+  assert.deepEqual(matchRules('issue_comment', strangerComment), [], 'stranger comments on public repo must not trigger');
+
+  const startedComment = {
+    action: 'created',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    sender: { login: 'github-actions[bot]', type: 'Bot' },
+    issue: { number: 1597, node_id: 'I_1597', state: 'open' },
+    comment: { body: `${BRIDGE_CONFIG.startedMarker} Worker started`, author_association: 'NONE' },
+  };
+  assert.deepEqual(matchRules('issue_comment', startedComment).map((r) => r.name), ['agent-started-in-progress']);
+
+  const finishedComment = structuredClone(startedComment);
+  finishedComment.comment.body = '<!-- harness-v2:attempt:pr-opened --> PR opened';
+  assert.deepEqual(matchRules('issue_comment', finishedComment).map((r) => r.name), ['agent-finished-in-review']);
+
+  const failedComment = structuredClone(startedComment);
+  failedComment.comment.body = '<!-- harness-v2:attempt:failed --> Pipeline blocked';
+  assert.deepEqual(matchRules('issue_comment', failedComment).map((r) => r.name), ['agent-finished-in-review']);
+
+  const breakerComment = structuredClone(startedComment);
+  breakerComment.comment.body = `${BRIDGE_CONFIG.breakerMarker} Circuit breaker tripped`;
+  assert.deepEqual(matchRules('issue_comment', breakerComment).map((r) => r.name), ['agent-finished-in-review']);
+
+  const closedIssue = {
+    action: 'closed',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+  };
+  assert.deepEqual(matchRules('issues', closedIssue).map((r) => r.name), ['issue-closed-unblock-ready']);
+
+  const otherRepo = structuredClone(closedIssue);
+  otherRepo.repository.full_name = 'signature-studio/other-repo';
+  assert.deepEqual(matchRules('issues', otherRepo), []);
+});
+
+test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end sendback dispatch', async () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const env = {
+    GITHUB_APP_ID: '999999',
+    GITHUB_APP_INSTALLATION_ID: '888888',
+    GITHUB_APP_PRIVATE_KEY: privateKey,
+    GITHUB_WEBHOOK_SECRET: 'super-secret-hook',
+  };
+
+  const health = await app.request('/health', {}, env);
+  assert.equal(health.status, 200);
+  assert.equal((await health.json()).ok, true);
+
+  const badReq = await app.request('/webhook', { method: 'POST', body: '{}' }, env);
+  assert.equal(badReq.status, 401);
+
+  const pingBody = JSON.stringify({ zen: 'ok' });
+  const ping = await app.request(
+    '/webhook',
+    {
+      method: 'POST',
+      body: pingBody,
+      headers: { 'x-github-event': 'ping', 'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, pingBody) },
+    },
+    env,
+  );
+  assert.equal(ping.status, 200);
+  assert.equal((await ping.json()).pong, true);
+
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ url: String(url), method: init?.method ?? 'GET', body: reqBody });
+    if (String(url).endsWith('/access_tokens')) return Response.json({ token: 'ghs_test_token' });
+    if (String(url).endsWith('/graphql')) {
+      const q = String(reqBody?.query ?? '');
+      if (q.includes('projectItems')) {
+        return Response.json({
+          data: {
+            node: {
+              projectItems: {
+                nodes: [
+                  {
+                    project: { id: BRIDGE_CONFIG.projectId },
+                    fieldValueByName: { optionId: BRIDGE_CONFIG.statusOptions['In review'] },
+                  },
+                ],
+              },
+            },
+          },
+        });
+      }
+      if (q.includes('addProjectV2ItemById')) {
+        return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_item1' } } } });
+      }
+      return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_item1' } } } });
+    }
+    return Response.json({ id: 1 });
+  };
+  try {
+    const commentBody = JSON.stringify({
+      action: 'created',
+      repository: { full_name: 'signature-studio/signature-studio' },
+      sender: { login: 'pycabbage', type: 'User' },
+      issue: { number: 1597, node_id: 'I_1597', state: 'open' },
+      comment: { body: 'レイアウト崩れを修正して', author_association: 'MEMBER' },
+    });
+    const res = await app.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body: commentBody,
+        headers: {
+          'x-github-event': 'issue_comment',
+          'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, commentBody),
+        },
+      },
+      env,
+    );
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.equal(json.results[0].rule, 'issue-comment-sendback');
+    assert.equal(json.results[0].actions[0].status, 'In progress');
+    const postComment = calls.find((c) => c.url.endsWith('/issues/1597/comments'));
+    assert.equal(postComment.body.body, BRIDGE_CONFIG.sendbackMarker);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('select-targets & model-router: /retry abolished, Bridge bot triggers only, send-back resets failure streak & passes feedback', () => {
+  assert.deepEqual(
+    parseTriggerComment({ user: { type: 'User', login: 'pycabbage' }, body: '/retry' }),
+    { ok: false, sendback: false },
+    '/retry must be abolished',
+  );
+  assert.deepEqual(
+    parseTriggerComment({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_RUN_MARKER }),
+    { ok: true, sendback: false },
+  );
+  assert.deepEqual(
+    parseTriggerComment({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER }),
+    { ok: true, sendback: true },
+  );
+  assert.deepEqual(
+    candidates('issue_comment', {
+      issue: { number: 1597 },
+      sender: { login: 'pycabbage', type: 'User' },
+      comment: { user: { login: 'pycabbage', type: 'User' }, body: '/retry' },
+    }),
+    { numbers: [], sendback: false },
+  );
+  assert.deepEqual(
+    candidates('issue_comment', {
+      issue: { number: 1597 },
+      sender: { login: BRIDGE_BOT_LOGIN, type: 'Bot' },
+      comment: { user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' }, body: BRIDGE_SENDBACK_MARKER },
+    }),
+    { numbers: [1597], sendback: true },
+  );
+  assert.equal(reason({ state: 'open', type: { name: 'Task' }, labels: [] }, { openBlockers: 0, subIssues: 0 }), '');
+  assert.match(reason({ state: 'open', type: { name: 'Task' }, labels: [] }, { openBlockers: 1, subIssues: 0 }), /blocked by/);
+
+  const commentsAfterSendback = [
+    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:attempt:failed --> fail 1' },
+    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:attempt:failed --> fail 2' },
+    { user: { type: 'User', login: 'pycabbage' }, body: 'DPI 計算の式を修正してください', created_at: '2026-12-01T16:00:00Z' },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER },
+  ];
+  assert.equal(countFailedAttempts(commentsAfterSendback), 0);
+  const routed = routeTask({
+    issue: { title: 'Fix DPI', labels: [] },
+    comments: commentsAfterSendback,
+    models: { fast: 'haiku', standard: 'haiku', escalated: 'sonnet' },
+  });
+  assert.equal(routed.action, 'run');
+  const feedback = extractReviewFeedback(commentsAfterSendback);
+  assert.equal(feedback.length, 1);
+  assert.equal(feedback[0].author, 'pycabbage');
+  assert.match(feedback[0].excerpt, /DPI/);
+});

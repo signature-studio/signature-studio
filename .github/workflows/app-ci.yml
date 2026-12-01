@@ -12,6 +12,7 @@ on:
       - tools/harness-v2/**
       - tools/perf-gate/**
       - spec/**
+      - pm-work/project-bridge/**
       - .github/workflows/app-ci.yml
       - .github/actions/**
   pull_request:
@@ -67,8 +68,9 @@ jobs:
           bash guard/scan.sh
           bash guard/flags.sh "$BASE" HEAD
           bash spec/guard.test.sh
+          npm ci --prefix pm-work/project-bridge && npm run check --prefix pm-work/project-bridge
           bash spec/workflow.test.sh
-          node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs
+          node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
       - name: Independent Diff-Reviewer Gate (PR)
         if: github.event_name == 'pull_request'
         env:
