@@ -256,7 +256,7 @@ jobs:
           branch="agent/issue-$ISSUE"
           git checkout -B "$branch" "$base"
           git apply --3way --index "$RUNNER_TEMP/in/pr.patch"
-          if git diff --cached --no-renames --name-only | grep -qE '^\.github/(workflows|actions)/'; then
+          if git diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/'; then
             echo "::error::worker PRs must not modify .github/workflows or .github/actions"
             exit 1
           fi

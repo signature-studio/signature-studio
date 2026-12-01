@@ -81,8 +81,23 @@ ok "agent-v2: worker configures local repo git user.name, user.email & commit.gp
   "$(jq -r '[.jobs.worker.steps[] | .run // ""] | join("\n") | [contains("git config user.name"), contains("git config user.email"), contains("git config commit.gpgsign false")] | all' "$AJ")" true
 ok "agent-v2: open-pr pushes ONLY to agent/issue- branch (never HEAD:main)" \
   "$(grep -cE 'git push[^#]*(HEAD:main|origin[[:space:]]+main)' "$WF/agent-v2.yml")" 0
-ok "agent-v2: open-pr blocks .github/(workflows|actions)/ changes before git commit/push" \
-  "$(jq -r '[.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push")) | (index(".github/(workflows|actions)/") != null) and (index("exit 1") != null) and (index("git commit") != null) and (index(".github/(workflows|actions)/") < index("exit 1")) and (index("exit 1") < index("git commit")) and (index("git commit") < index("git push"))] | length == 1' "$AJ")" true
+ok "agent-v2: open-pr blocks .github/(workflows|actions)/ changes (-z | grep -zqE) before git commit/push" \
+  "$(jq -r '[.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push")) | (index("git diff --cached --no-renames --name-only -z") != null) and (index("grep -zqE") != null) and (index(".github/(workflows|actions)/") != null) and (index("exit 1") != null) and (index("git commit") != null) and (index("git diff --cached --no-renames --name-only -z") < index("grep -zqE")) and (index("grep -zqE") < index(".github/(workflows|actions)/")) and (index(".github/(workflows|actions)/") < index("exit 1")) and (index("exit 1") < index("git commit")) and (index("git commit") < index("git push")) and test("git\\s+diff\\s+--cached\\s+--no-renames\\s+--name-only\\s+-z\\s*\\|\\s*grep\\s+-zqE\\s+'\''\\^\\\\\\.github/\\(workflows\\|actions\\)/'\''")] | length == 1' "$AJ")" true
+ok "agent-v2: open-pr -z | grep -zqE guard blocks UTF-8, quoted, tab, and renamed paths while allowing benign UTF-8" "$(
+  R=$T/open-pr-guard; git init -q -b main "$R"
+  git -C "$R" config user.name t && git -C "$R" config user.email t@e
+  echo ok > "$R/ok.txt" && git -C "$R" add -A && git -C "$R" commit -q -m base
+  res=""
+  for p in '.github/workflows/テスト.yml' '.github/actions/テスト/action.yml' '.github/workflows/"evil".yml' $'.github/workflows/a\tb.yml' 'app/src/テスト.ts'; do
+    git -C "$R" reset -q --hard HEAD && git -C "$R" clean -fdq
+    mkdir -p "$R/$(dirname "$p")" && echo x > "$R/$p" && git -C "$R" add -A
+    git -C "$R" diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/' && res="${res}B" || res="${res}A"
+  done
+  git -C "$R" reset -q --hard HEAD && git -C "$R" clean -fdq
+  mkdir -p "$R/.github/workflows" && git -C "$R" mv ok.txt '.github/workflows/テスト.yml'
+  git -C "$R" diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/' && res="${res}B" || res="${res}A"
+  echo "$res"
+)" "BBBBAB"
 ok "agent-v2: worker skips redundant full rebuild via JUDGE_SKIP_REBUILD=1" \
   "$(grep -c 'JUDGE_SKIP_REBUILD=1' "$WF/agent-v2.yml")" 1
 ok "agent-v2: diff-review runs immutable main checkout with persist-credentials=false" \
