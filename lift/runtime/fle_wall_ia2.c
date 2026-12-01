@@ -183,6 +183,22 @@ void fle_imp_MessageBoxA(void)
  * extension"), SE_ERR_DLLNOTFOUND 32. S-ia2-shellexecute-noassoc (a CHOICE WITHOUT A SOURCE): the virtual machine has no program for a URL or a file type (its registry holds no association: decision 0129) and no process is ever
  * started; the call answers SE_ERR_NOASSOC (31) and writes one line with the verb, the file and the parameters on stderr. This is NOT 'the browser opened': the engine sees a failure and reacts to it. A host that
  * opens URLs would replace it. A NULL lpFile stops (the page gives no behaviour). */
+static int par_has_restartfl(const char *s)
+{
+    static const char needle[] = "/restartfl";
+    size_t i, j;
+
+    for (i = 0; s[i]; i++) {
+        for (j = 0; needle[j]; j++) {
+            char c = s[i + j];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+            if (c != needle[j]) break;
+        }
+        if (needle[j] == '\0') return 1;
+    }
+    return 0;
+}
+
 void fle_imp_ShellExecuteW(void)
 {
     char op[40], file[300], par[200];
@@ -202,6 +218,13 @@ void fle_imp_ShellExecuteW(void)
     msg_ascii(op, sizeof op, R[2]);
     msg_ascii(file, sizeof file, R[8]);
     msg_ascii(par, sizeof par, R[9]);
+    /* Belt-and-suspenders alongside fle_hle_restart_fl: FL language-change restart passes /restartfl to ShellExecuteW. */
+    if (par_has_restartfl(par)) {
+        fprintf(stderr, "fle: restart-requested\n");
+        fflush(stderr);
+        R[0] = 33;
+        return;
+    }
     fprintf(stderr, "fle: ShellExecuteW NOT CARRIED OUT (no association in the virtual machine; S-ia2-shellexecute-noassoc): verb \"%s\", file \"%s\", parameters \"%s\"; answered SE_ERR_NOASSOC (31)\n", op, file, par);
     R[0] = 31;
 }

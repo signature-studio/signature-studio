@@ -69,7 +69,7 @@
 #define FLE_VIRTUAL_LOCALAPPDATA_DIR     FLE_VIRTUAL_USER_PROFILE_DIR "\\AppData\\Local"
 #define FLE_VIRTUAL_TEMP_DIR             FLE_VIRTUAL_LOCALAPPDATA_DIR "\\Temp"
 #define FLE_VIRTUAL_DOCUMENTS_DIR        FLE_VIRTUAL_USER_PROFILE_DIR "\\Documents"
-/* the answer of GetSystemInfo (fle_sys.c: dwNumberOfProcessors 1, wProcessorArchitecture AMD64) as the environment variables spell it */
+/* fallback value of NUMBER_OF_PROCESSORS when fle_sys_nproc() is not linked (fle_env.c uses fle_sys_nproc() dynamically when present) */
 #define FLE_VIRTUAL_NUMBER_OF_PROCESSORS "4"
 #define FLE_VIRTUAL_PROCESSOR_ARCHITECTURE "AMD64"
 

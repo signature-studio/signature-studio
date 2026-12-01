@@ -115,6 +115,11 @@ void fle_imp_QueryPerformanceFrequency(void);
 /* kernel32!GetSystemInfo: VOID GetSystemInfo(LPSYSTEM_INFO). rcx = the output (48 bytes). */
 void fle_imp_GetSystemInfo(void);
 
+/* Logical processor count reported by GetSystemInfo / GetLogicalProcessorInformation / NUMBER_OF_PROCESSORS,
+ * clamped to [2, 8] from emscripten_num_logical_cores() (fallback 4 when unavailable). */
+uint32_t fle_sys_nproc(void);
+uint64_t fle_sys_proc_mask(void);
+
 /* kernel32!VirtualAlloc: LPVOID VirtualAlloc(LPVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType,
  * DWORD flProtect). rcx, rdx, r8, r9. kernel32!VirtualFree: BOOL VirtualFree(LPVOID lpAddress,
  * SIZE_T dwSize, DWORD dwFreeType). rcx, rdx, r8. */

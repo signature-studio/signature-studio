@@ -484,6 +484,7 @@ static void ulw(const char *api, int indirect, uint64_t hwnd, uint64_t hdc_dst, 
         }
     }
     R[0] = 1;
+    if (fle_thread_dwm_catchup) fle_thread_dwm_catchup();
 }
 
 /* user32!UpdateLayeredWindow: BOOL f(HWND hWnd rcx, HDC hdcDst rdx, POINT *pptDst r8, SIZE *psize r9, HDC hdcSrc [5], POINT *pptSrc [6], COLORREF crKey [7], BLENDFUNCTION *pblend [8], DWORD dwFlags [9]). */

@@ -321,8 +321,8 @@ static uint32_t asio_target_lead(const asio_drv *d)
     uint32_t blocks, lead;
 
     if (d && (__atomic_load_n(&d->os_worker, __ATOMIC_ACQUIRE) || fle_is_os_worker)) {
-        /* Dedicated OS Web Worker pthread: direct AudioWorklet Atomics.notify wakes us in ~15 us, so 4x512 (46.4 ms) or 2x1024 keeps headroom bulletproof with zero UI jitter. */
-        blocks = (bs >= 1024u) ? 2u : 4u;
+        /* Dedicated OS Web Worker pthread: 6x512 (69.7 ms) or 3x1024 (69.7 ms) absorbs multi-track DSP / JIT / GC spikes without underruns. */
+        blocks = (bs >= 1024u) ? 3u : 6u;
     } else {
         uint32_t want = (uint32_t)(((uint64_t)rate * ASIO_LEAD_TARGET_MS) / 1000u);
         blocks = (want + bs - 1u) / bs;

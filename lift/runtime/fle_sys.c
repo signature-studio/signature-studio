@@ -35,7 +35,21 @@ static void fle_sys_check_thread(const char *api)
 }
 
 double fle_audio_now_ms(void) __attribute__((weak));
-int fle_audio_paced(void) __attribute__((weak));
+int fle_thread_wall_paced(void) __attribute__((weak));
+extern int emscripten_num_logical_cores(void) __attribute__((weak));
+
+uint32_t fle_sys_nproc(void)
+{
+    int n = emscripten_num_logical_cores ? emscripten_num_logical_cores() : 4;
+    if (n < 2) n = 2;
+    if (n > 8) n = 8;
+    return (uint32_t)n;
+}
+
+uint64_t fle_sys_proc_mask(void)
+{
+    return (UINT64_C(1) << fle_sys_nproc()) - UINT64_C(1);
+}
 
 /* ---- Virtual clock (atomic across OS workers) ---- */
 static uint64_t fle_clock_elapsed;   /* 100 ns ticks added since the start value */
@@ -70,7 +84,7 @@ static void os_qpc_sync(void)
     double now_ms;
     uint64_t now, target;
 
-    if (!fle_is_os_worker || !fle_audio_now_ms || !fle_audio_paced || !fle_audio_paced()) return;
+    if (!fle_is_os_worker || !fle_audio_now_ms || !fle_thread_wall_paced || !fle_thread_wall_paced()) return;
     now_ms = fle_audio_now_ms();
     if (now_ms < 0.0) return;
     now = fle_clock_now();
@@ -848,9 +862,9 @@ void fle_imp_GetSystemInfo(void)
     uint64_t out = R[1];
     uint8_t si[FLE_SI_SIZE];
     uint16_t arch = FLE_ARCH_AMD64;
-    uint32_t page = (uint32_t)FLE_PAGE_SIZE, nproc = 4, ptype = FLE_PROC_AMD_X8664;
+    uint32_t page = (uint32_t)FLE_PAGE_SIZE, nproc = fle_sys_nproc(), ptype = FLE_PROC_AMD_X8664;
     uint32_t gran = (uint32_t)FLE_ALLOC_GRANULARITY;
-    uint64_t lo = FLE_MIN_APP_ADDR, hi = FLE_MAX_APP_ADDR, mask = 15;
+    uint64_t lo = FLE_MIN_APP_ADDR, hi = FLE_MAX_APP_ADDR, mask = fle_sys_proc_mask();
 
     fle_sys_check_thread("GetSystemInfo");
     if (out == 0) STOP("GetSystemInfo(NULL) is not defined\n");

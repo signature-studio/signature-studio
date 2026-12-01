@@ -249,4 +249,62 @@ describe('readAppView', () => {
     expect(changed?.windows[0]?.className).toBe('TNewClass');
     expect(changed?.windows[0]?.title).toBe('New title');
   });
+  it('decodes UTF-8 Japanese window titles up to AV_TITLE_BYTES (128 bytes)', () => {
+    const jpTitle = '設定 - オーディオデバイス / ミキサー';
+    const longJp = '設定 - オーディオデバイス / ミキサー / プラグインマネージャー (日本語タイトル)';
+    expect(new TextEncoder().encode(longJp).byteLength).toBeGreaterThan(64);
+    expect(new TextEncoder().encode(longJp).byteLength).toBeLessThan(AV_TITLE_BYTES);
+    const { buf, ptr } = build({
+      seq: 42,
+      windows: [
+        {
+          lid: 21,
+          flags: W_VISIBLE | W_ACTIVE,
+          owner: 0,
+          x: 100,
+          y: 100,
+          w: 600,
+          h: 400,
+          cls: 'TConfigForm',
+          title: jpTitle,
+        },
+        { lid: 22, flags: W_VISIBLE, owner: 0, x: 120, y: 120, w: 600, h: 400, cls: 'TConfigForm', title: longJp },
+      ],
+    });
+    const v = readAppView(buf, ptr);
+    expect(v?.windows[0]?.title).toBe(jpTitle);
+    expect(v?.windows[1]?.title).toBe(longJp);
+  });
+  it('strips FL Studio PUA skin glyph markers (U+E000..U+F8FF) and trims whitespace while keeping Japanese/Latin/emoji intact', () => {
+    const { buf, ptr } = build({
+      seq: 43,
+      windows: [
+        {
+          lid: 31,
+          flags: W_VISIBLE | W_ACTIVE,
+          owner: 0,
+          x: 0,
+          y: 0,
+          w: 800,
+          h: 600,
+          cls: 'TWelcomeWizard',
+          title: '\uE409  Welcome to FL Studio \uE4FF',
+        },
+        {
+          lid: 32,
+          flags: W_VISIBLE,
+          owner: 0,
+          x: 0,
+          y: 0,
+          w: 800,
+          h: 600,
+          cls: 'TConfigForm',
+          title: '\uE409 設定 - オーディオデバイス / ミキサー \uE4FF 🎹 ',
+        },
+      ],
+    });
+    const v = readAppView(buf, ptr);
+    expect(v?.windows[0]?.title).toBe('Welcome to FL Studio');
+    expect(v?.windows[1]?.title).toBe('設定 - オーディオデバイス / ミキサー 🎹');
+  });
 });

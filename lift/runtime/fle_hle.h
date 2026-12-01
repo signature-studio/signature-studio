@@ -27,4 +27,11 @@ int fle_hle_warp_bilin(void);
 int fle_hle_warp_bilin_run(void);
 const fle_hle_stats *fle_hle_warp_bilin_stats(void);
 
+int fle_hle_manage_files_click(void);
+int fle_hle_msvc_memcpy(void);
+int fle_hle_restart_fl(void);
+int fle_hle_gr32_alpha_scale(void);
+int fle_hle_gr32_fill_u32(void);
+int fle_hle_gr32_fill_pat16(void);
+
 #endif

@@ -1,0 +1,4 @@
+# HLE entries of elastique_x64.dll (fe-wasmgen --hle-entries). One entry per line: ADDR NAME.
+# 0xb2ca5b0 (rva:0x2ca5b0) is MSVC memcpy/memmove; its <16B switch table cannot be recovered statically,
+# bouncing +148k calls/run through fe-interp. fle_hle_msvc_memcpy runs native memmove (WASM bulk memory.copy).
+rva:0x2ca5b0 msvc_memcpy

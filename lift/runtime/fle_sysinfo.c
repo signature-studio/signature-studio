@@ -112,7 +112,7 @@ void fle_imp_IsProcessorFeaturePresent(void)
 /* ---- GetLogicalProcessorInformation ---- */
 static void fle_glpi_record(uint8_t *r, uint32_t relationship)
 {
-    uint64_t mask = FLE_SYSINFO_PROC_MASK;
+    uint64_t mask = fle_sys_proc_mask();
 
     memset(r, 0, FLE_GLPI_RECORD_SIZE);
     memcpy(r + 0, &mask, 8);
@@ -275,28 +275,31 @@ void fle_imp_K32GetProcessMemoryInfo(void)
  * processor that is not configured in the system, the last error code is ERROR_INVALID_PARAMETER" (87); the mask
  * must be a subset of the system mask; nonzero on success. The page does not say what an empty mask does, so a
  * zero mask stops the run. The system mask is FLE_SYSINFO_PROC_MASK; the process mask starts equal to it. */
-static uint64_t fle_proc_affinity = FLE_SYSINFO_PROC_MASK;
+static uint64_t fle_proc_affinity;
 
 void fle_imp_GetProcessAffinityMask(void)
 {
     uint64_t h = R[1], pp = R[2], ps = R[8];
+    uint64_t sys_mask = fle_sys_proc_mask();
+    uint64_t proc_mask = fle_proc_affinity ? (fle_proc_affinity & sys_mask) : sys_mask;
 
     fle_sysinfo_check_thread("GetProcessAffinityMask");
     if (h != FLE_PSEUDO_PROCESS_HANDLE) fle_stop("GetProcessAffinityMask", "a handle that GetCurrentProcess did not return");
     if (pp == 0 || ps == 0) fle_stop("GetProcessAffinityMask", "an output pointer is NULL (the page does not define it)");
-    fle_st(pp, 8, fle_proc_affinity);
-    fle_st(ps, 8, FLE_SYSINFO_PROC_MASK);
+    fle_st(pp, 8, proc_mask);
+    fle_st(ps, 8, sys_mask);
     R[0] = 1;
 }
 
 void fle_imp_SetProcessAffinityMask(void)
 {
     uint64_t h = R[1], mask = R[2];
+    uint64_t sys_mask = fle_sys_proc_mask();
 
     fle_sysinfo_check_thread("SetProcessAffinityMask");
     if (h != FLE_PSEUDO_PROCESS_HANDLE) fle_stop("SetProcessAffinityMask", "a handle that GetCurrentProcess did not return");
     if (mask == 0) fle_stop("SetProcessAffinityMask", "an empty mask (the page does not define it)");
-    if (mask & ~FLE_SYSINFO_PROC_MASK) {
+    if (mask & ~sys_mask) {
         fle_set_last_error(FLE_W32_ERR_INVALID_PARAMETER);
         R[0] = 0;
         return;

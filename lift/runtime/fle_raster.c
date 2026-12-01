@@ -12,6 +12,7 @@
 void fle_desk_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1) __attribute__((weak));   /* fle_desk.c; a link list without it (the native tests) leaves it null */
 void fle_win_surface_made(uint32_t lid) __attribute__((weak));   /* fle_win.c (Issue #1483): a surface of new pixels was made for lid */
 void fle_win_area_wrote(uint32_t lid, fle_rrect r) __attribute__((weak));   /* fle_win.c (Issue #1483): the written rectangle of lid gets the controllers' colour where it is zero */
+void fle_thread_dwm_catchup(void) __attribute__((weak));   /* fle_thread.c: catch up DwmFlush missed vblanks after heavy blits */
 
 
 uint64_t trace_call_count(void) __attribute__((weak));
@@ -496,7 +497,7 @@ static const uint8_t fle_r_z16[16] = { 0 };
 
 static inline __attribute__((always_inline)) int diff_vec_nz(fle_r_v2u64 d)
 {
-    return memcmp(&d, fle_r_z16, 16) != 0;
+    return (d[0] | d[1]) != 0u;
 }
 
 static inline __attribute__((always_inline)) fle_r_v2u64 diff_load_px4(const uint8_t *p, fle_r_v2u64 vm, int mask_alpha)
@@ -506,13 +507,6 @@ static inline __attribute__((always_inline)) fle_r_v2u64 diff_load_px4(const uin
     memcpy(&v, p, 16);
     if (mask_alpha) v &= vm;
     return v;
-}
-
-static inline __attribute__((always_inline)) void diff_store_px4(uint8_t *tp, const uint8_t *fp, fle_r_v2u64 vm, int mask_alpha)
-{
-    fle_r_v2u64 v = diff_load_px4(fp, vm, mask_alpha);
-
-    memcpy(tp, &v, 16);
 }
 
 static inline __attribute__((always_inline)) void diff_blit_row(uint8_t *to, const uint8_t *from, int64_t x0, int64_t y, int64_t cnt, int mask_alpha)
@@ -544,17 +538,21 @@ static inline __attribute__((always_inline)) void diff_blit_row(uint8_t *to, con
                 if (__builtin_expect(diff_vec_nz(d), 0)) break;
             }
             for (; k + 16 <= cnt; k += 16, fp += 64, tp += 64) {
-                fle_r_v2u64 o, d;
+                fle_r_v2u64 o, v0, v1, v2, v3, d;
 
-                memcpy(&o, tp, 16);      d  = o ^ diff_load_px4(fp, vm, mask_alpha);
-                memcpy(&o, tp + 16, 16); d |= o ^ diff_load_px4(fp + 16, vm, mask_alpha);
-                memcpy(&o, tp + 32, 16); d |= o ^ diff_load_px4(fp + 32, vm, mask_alpha);
-                memcpy(&o, tp + 48, 16); d |= o ^ diff_load_px4(fp + 48, vm, mask_alpha);
+                v0 = diff_load_px4(fp, vm, mask_alpha);
+                v1 = diff_load_px4(fp + 16, vm, mask_alpha);
+                v2 = diff_load_px4(fp + 32, vm, mask_alpha);
+                v3 = diff_load_px4(fp + 48, vm, mask_alpha);
+                memcpy(&o, tp, 16);      d  = o ^ v0;
+                memcpy(&o, tp + 16, 16); d |= o ^ v1;
+                memcpy(&o, tp + 32, 16); d |= o ^ v2;
+                memcpy(&o, tp + 48, 16); d |= o ^ v3;
                 if (__builtin_expect(diff_vec_nz(d), 0)) {
-                    diff_store_px4(tp, fp, vm, mask_alpha);
-                    diff_store_px4(tp + 16, fp + 16, vm, mask_alpha);
-                    diff_store_px4(tp + 32, fp + 32, vm, mask_alpha);
-                    diff_store_px4(tp + 48, fp + 48, vm, mask_alpha);
+                    memcpy(tp, &v0, 16);
+                    memcpy(tp + 16, &v1, 16);
+                    memcpy(tp + 32, &v2, 16);
+                    memcpy(tp + 48, &v3, 16);
                     span_x0 = x0 + k;
                     span_x1 = x0 + k + 16;
                     span_open = 1;
@@ -567,12 +565,16 @@ static inline __attribute__((always_inline)) void diff_blit_row(uint8_t *to, con
         }
         if (span_open) {
             for (; k + 16 <= cnt; k += 16, fp += 64, tp += 64) {
-                fle_r_v2u64 o, d;
+                fle_r_v2u64 o, v0, v1, v2, v3, d;
 
-                memcpy(&o, tp, 16);      d  = o ^ diff_load_px4(fp, vm, mask_alpha);
-                memcpy(&o, tp + 16, 16); d |= o ^ diff_load_px4(fp + 16, vm, mask_alpha);
-                memcpy(&o, tp + 32, 16); d |= o ^ diff_load_px4(fp + 32, vm, mask_alpha);
-                memcpy(&o, tp + 48, 16); d |= o ^ diff_load_px4(fp + 48, vm, mask_alpha);
+                v0 = diff_load_px4(fp, vm, mask_alpha);
+                v1 = diff_load_px4(fp + 16, vm, mask_alpha);
+                v2 = diff_load_px4(fp + 32, vm, mask_alpha);
+                v3 = diff_load_px4(fp + 48, vm, mask_alpha);
+                memcpy(&o, tp, 16);      d  = o ^ v0;
+                memcpy(&o, tp + 16, 16); d |= o ^ v1;
+                memcpy(&o, tp + 32, 16); d |= o ^ v2;
+                memcpy(&o, tp + 48, 16); d |= o ^ v3;
                 if (__builtin_expect(!diff_vec_nz(d), 1)) {
                     gap += 16;
                     if (gap >= 128) {
@@ -582,10 +584,10 @@ static inline __attribute__((always_inline)) void diff_blit_row(uint8_t *to, con
                         break;
                     }
                 } else {
-                    diff_store_px4(tp, fp, vm, mask_alpha);
-                    diff_store_px4(tp + 16, fp + 16, vm, mask_alpha);
-                    diff_store_px4(tp + 32, fp + 32, vm, mask_alpha);
-                    diff_store_px4(tp + 48, fp + 48, vm, mask_alpha);
+                    memcpy(tp, &v0, 16);
+                    memcpy(tp + 16, &v1, 16);
+                    memcpy(tp + 32, &v2, 16);
+                    memcpy(tp + 48, &v3, 16);
                     span_x1 = x0 + k + 16;
                     gap = 0;
                 }
@@ -631,6 +633,39 @@ static inline __attribute__((always_inline)) void diff_blit_row(uint8_t *to, con
     if (span_open) df_add_span(span_x0, y, span_x1, y + 1);
 }
 
+static void fast_mask_copy_row(uint8_t *to, const uint8_t *from, int64_t cnt)
+{
+    static const uint8_t keep3d[8] = { 0xFFu, 0xFFu, 0xFFu, 0x00u, 0xFFu, 0xFFu, 0xFFu, 0x00u };
+    uint64_t m64;
+    fle_r_v2u64 vm;
+    int64_t k = 0;
+
+    memcpy(&m64, keep3d, 8);
+    vm = (fle_r_v2u64){ m64, m64 };
+    for (; k + 16 <= cnt; k += 16, from += 64, to += 64) {
+        fle_r_v2u64 v0, v1, v2, v3;
+
+        memcpy(&v0, from, 16);      v0 &= vm; memcpy(to, &v0, 16);
+        memcpy(&v1, from + 16, 16); v1 &= vm; memcpy(to + 16, &v1, 16);
+        memcpy(&v2, from + 32, 16); v2 &= vm; memcpy(to + 32, &v2, 16);
+        memcpy(&v3, from + 48, 16); v3 &= vm; memcpy(to + 48, &v3, 16);
+    }
+    for (; k + 4 <= cnt; k += 4, from += 16, to += 16) {
+        fle_r_v2u64 v;
+
+        memcpy(&v, from, 16);
+        v &= vm;
+        memcpy(to, &v, 16);
+    }
+    for (; k < cnt; k++, from += 4, to += 4) {
+        uint32_t v;
+
+        memcpy(&v, from, 4);
+        v &= 0x00FFFFFFu;
+        memcpy(to, &v, 4);
+    }
+}
+
 static __attribute__((noinline)) uint64_t diff_blit_rect(const fle_rsurf *d, const fle_rsurf *s, const fle_rrect *r, int64_t dx, int64_t dy, int64_t sx, int64_t sy, int mask_alpha)
 {
     int64_t cnt = r->x1 - r->x0, rows = r->y1 - r->y0;
@@ -640,6 +675,48 @@ static __attribute__((noinline)) uint64_t diff_blit_rect(const fle_rsurf *d, con
     const uint8_t *from = fle_r_row(s, (uint32_t)(sy + (r->y0 - dy))) + (uint64_t)(sx + (r->x0 - dx)) * 4u;
     int64_t y = r->y0;
 
+    /* 32-point spread probe (4 rows x 8 cols): when a large rect is densely changed (fullscreen glass blur/fade
+     * or scrolled canvas), bypass per-pixel dst read + XOR diff and stream directly to dst. Idle/topbar/meter
+     * repaints fail the probe (< 3 spread rows differ) and keep exact span diffing. */
+    if (rows >= 32 && cnt >= 64) {
+        uint32_t mask = mask_alpha ? 0x00FFFFFFu : 0xFFFFFFFFu;
+        int diff_rows = 0, diff_pts = 0;
+
+        for (int pi = 0; pi < 4; pi++) {
+            int64_t ri = (rows * (2 * pi + 1)) / 8;
+            const uint8_t *tr = to + ri * dstep;
+            const uint8_t *fr = from + ri * sstep;
+            int row_hit = 0;
+
+            for (int pj = 0; pj < 8; pj++) {
+                int64_t ci = (cnt * (2 * pj + 1)) / 16;
+                uint32_t dv, sv;
+
+                memcpy(&dv, tr + (size_t)ci * 4u, 4);
+                memcpy(&sv, fr + (size_t)ci * 4u, 4);
+                if (dv != (sv & mask)) {
+                    diff_pts++;
+                    row_hit = 1;
+                }
+            }
+            diff_rows += row_hit;
+        }
+        if (diff_rows >= 3 && diff_pts >= 16) {
+            if (!mask_alpha) {
+                if (!d->bottom_up && !s->bottom_up && (size_t)cnt * 4u == d->stride && (size_t)cnt * 4u == s->stride) {
+                    memcpy(to, from, (size_t)rows * (size_t)cnt * 4u);
+                } else {
+                    for (int64_t i = 0; i < rows; i++, to += dstep, from += sstep)
+                        memcpy(to, from, (size_t)cnt * 4u);
+                }
+            } else {
+                for (int64_t i = 0; i < rows; i++, to += dstep, from += sstep)
+                    fast_mask_copy_row(to, from, cnt);
+            }
+            df_add_span(r->x0, r->y0, r->x1, r->y1);
+            return (uint64_t)rows * (uint64_t)cnt;
+        }
+    }
     for (int64_t i = 0; i < rows; i++, y++, to += dstep, from += sstep) {
         if (mask_alpha) diff_blit_row(to, from, r->x0, y, cnt, 1);
         else diff_blit_row(to, from, r->x0, y, cnt, 0);
@@ -1300,7 +1377,12 @@ void fle_raster_wrote(const fle_rsurf *surf, fle_rrect r, const char *api)
     s->writes++;
     if (fle_desk_wrote) fle_desk_wrote(s->lid, r.x0, r.y0, r.x1, r.y1);   /* decision 0223: the desktop compositor (fle_desk.c) learns which part of a window's picture changed */
     if (fle_win_area_wrote) fle_win_area_wrote(s->lid, r);
-    if (evidence_seen || s->first_done) return;
+    if (evidence_seen || s->first_done) {
+        if (fle_thread_dwm_catchup && r.x1 > r.x0 && r.y1 > r.y0 &&
+            (uint64_t)(r.x1 - r.x0) * (uint64_t)(r.y1 - r.y0) >= 65536u)
+            fle_thread_dwm_catchup();
+        return;
+    }
     fle_r_clip(&r, &(fle_rrect){ 0, 0, (int64_t)s->w, (int64_t)s->h });
     for (int64_t y = r.y0; y < r.y1 && !any; y++) {
         const uint8_t *p = fle_r_row(&s->view, (uint32_t)y) + (uint64_t)r.x0 * 4u;

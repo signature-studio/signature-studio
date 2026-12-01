@@ -661,6 +661,14 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         let report = dir.join(format!("n-{}.tsv", m.name));
         let is_sep = separate.contains(&m.name);
         let mut mod_extra = extra.clone();
+        let mut mod_opt_args = opt_args.clone();
+        if m.name == "dsp" || m.name == "elastique" {
+            for a in &mut mod_opt_args {
+                if a == "-O2" {
+                    *a = "-O3".into();
+                }
+            }
+        }
         if let Some(lists_dir) = &lists {
             let Some(want) = list_of(lists_dir, &m.name)? else {
                 return Ok(None);
@@ -671,7 +679,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             }
             compile_module(m, &dll_dir, &mod_extra, Some(&list_path), &raw, &report)?;
             check_listed(&m.name, &want, &report)?;
-            let mut argv = opt_args.clone();
+            let mut argv = mod_opt_args;
             argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
             run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
         } else {
@@ -688,7 +696,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             hash_str(&mut h1, &mut h2, &m.name);
             hash_str(&mut h1, &mut h2, &m.pe);
             hash_file(&mut h1, &mut h2, &dll_dir.join(&m.pe));
-            for a in m.args.iter().chain(mod_extra.iter()).chain(opt_args.iter()) {
+            for a in m.args.iter().chain(mod_extra.iter()).chain(mod_opt_args.iter()) {
                 hash_str(&mut h1, &mut h2, a);
                 let p = Path::new(a);
                 if p.is_file() {
@@ -703,7 +711,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
                 }
             } else {
                 compile_module(m, &dll_dir, &mod_extra, None, &raw, &report)?;
-                let mut argv = opt_args.clone();
+                let mut argv = mod_opt_args;
                 argv.extend(["-o".into(), oz.display().to_string(), raw.display().to_string()]);
                 run_tool(&format!("wasm-opt of the direct module {}", m.name), opt_bin, &argv)?;
                 let tmp_cache = cache_dir.join(format!("{}-{:016x}{:016x}.tmp", m.name, h1, h2));

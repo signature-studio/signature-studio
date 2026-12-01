@@ -85,7 +85,7 @@ uint64_t fle_win_input_active(void);                              /* the active 
 uint64_t fle_win_input_key_target(unsigned *thread);              /* the focus window of the foreground thread (else its active window), 0 = none */
 void fle_win_input_activate(const char *api, uint64_t hwnd, uint64_t how);   /* activate the top-level window of hwnd (WM_NCACTIVATE, WM_ACTIVATE how) */
 unsigned fle_win_input_toplevels(uint64_t *handles, unsigned max);   /* decision 0141: the live top-level windows in z-order, top first (read-only) */
-void fle_win_input_text(uint64_t hwnd, char *out, unsigned cap, uint32_t *owner_lid);   /* decision 0141: the window text (ASCII) and the lid of its owner window (0 = none) */
+void fle_win_input_text(uint64_t hwnd, char *out, unsigned cap, uint32_t *owner_lid);   /* decision 0141: the window text (UTF-8) and the lid of its owner window (0 = none) */
 int fle_win_host_timer(uint64_t hwnd, uint64_t id, uint32_t ms);   /* a timer for a window of the table made by the host (a probe, not a guest call) */
 void fle_win_pointer_set(int32_t x, int32_t y);
 void fle_win_pointer_get(int32_t *x, int32_t *y);

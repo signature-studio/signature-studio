@@ -22,6 +22,7 @@ export interface ExitInfo {
   code: number;
   message: string;
   presents: number;
+  restart?: boolean;
 }
 
 /** Issue #1502: the time the engine has, after the page is left, to close FL and run FL's shutdown (a frame: the engine is ended when it is longer) */
@@ -351,7 +352,13 @@ export class EngineClient {
         this.events.log(m.level, m.text);
         break;
       case 'exit':
-        this.finishExit({ reason: m.reason, code: m.code, message: m.message, presents: m.presents });
+        this.finishExit({
+          reason: m.reason,
+          code: m.code,
+          message: m.message,
+          presents: m.presents,
+          ...(m.restart ? { restart: true } : {}),
+        });
         break;
       case 'error':
         this.events.error(m.phase, m.message);

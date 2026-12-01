@@ -11,6 +11,8 @@ const LIST = { dx: 235, dy: 180 };
 const DEFAULT_ROW = { dx: 235, dy: 117 };
 const PROBLEMS = /Problems loading/;
 const PROBLEMS_OK = { dx: 368, dyFromBottom: 29 };
+export const MISSING_PLUGINS = 'TMissingPluginsForm';
+const isProblemsWindow = (x) => x.cls === MISSING_PLUGINS || PROBLEMS.test(x.title);
 
 /** waits until the engine is idle, or has stopped (error, exited), or the limit; returns the last state with `waitedMs` */
 export async function waitStable(guest, ms) {
@@ -41,35 +43,61 @@ export async function closeWelcome(guest) {
   await guest.escape();
 }
 
-/** the title and the Welcome window: the project is open when the title has changed and the Welcome window is gone, and the engine is idle */
-export async function waitProjectOpen(guest, titleBefore, ms) {
+/** the title and the Welcome window: the project is open when the title has changed, the Welcome window is gone, and engine-idle has settled (not merely a brief gap before default-project load / TMissingPluginsForm) */
+export async function waitProjectOpen(guest, titleBefore, ms, { settleMs = 1500, quietMs = 4000, pollMs = 300 } = {}) {
   const t0 = Date.now();
   let last = null;
   while (Date.now() - t0 < ms) {
     last = await guest.state().catch(() => null);
     if (last && (last.state === 'error' || last.state === 'exited')) break;
     if (last && last.state === 'engine-idle' && last.title !== titleBefore && !(await guest.findWindow((x) => x.cls === WELCOME))) {
-      await sleep(1500);
-      return { ...(await guest.state()), opened: true, waitedMs: Date.now() - t0 };
+      const s0 = Date.now();
+      while (Date.now() - t0 < ms) {
+        await sleep(pollMs);
+        const cur = await guest.state().catch(() => null);
+        if (cur && (cur.state === 'error' || cur.state === 'exited')) {
+          return { ...cur, opened: false, waitedMs: Date.now() - t0 };
+        }
+        if (!cur || cur.state !== 'engine-idle' || (await guest.findWindow((x) => x.cls === WELCOME))) {
+          last = cur ?? last;
+          break;
+        }
+        last = cur;
+        const quiet = Date.now() - s0;
+        if ((quiet >= settleMs && (await guest.findWindow(isProblemsWindow))) || quiet >= quietMs) {
+          return { ...cur, opened: true, waitedMs: Date.now() - t0 };
+        }
+      }
     }
-    await sleep(300);
+    await sleep(pollMs);
   }
   return { ...(last ?? { state: 'unreadable' }), opened: false, waitedMs: Date.now() - t0 };
 }
 
-/** the "Problems loading the project" box (it comes with the default project): its Ok is clicked; returns true when it was there.
+/** the "Problems loading the project" box (it comes with the default project): its Ok is clicked (with Enter/Escape fallback if still open); returns true when it was there.
  *  The offsets are CSS px (measured at DPR 1); a window's size in guest px grows with the DPR, so they are scaled by guest px per CSS px */
-export async function dismissProblems(guest) {
-  const box = await guest.findWindow((x) => PROBLEMS.test(x.title));
+export async function dismissProblems(guest, { waitMs = 0, pollMs = 250 } = {}) {
+  const t0 = Date.now();
+  let box = await guest.findWindow(isProblemsWindow);
+  while (!box && waitMs > 0 && Date.now() - t0 < waitMs) {
+    await sleep(pollMs);
+    box = await guest.findWindow(isProblemsWindow);
+  }
   if (!box) return false;
   const k = await guest.guestPerCss();
   await guest.click(box.x + PROBLEMS_OK.dx * k, box.y + box.h - PROBLEMS_OK.dyFromBottom * k);
-  await guest.waitFor(async () => ((await guest.findWindow((x) => PROBLEMS.test(x.title))) ? null : true), 10000, 'the Problems box closes');
+  let gone = await guest.waitFor(async () => ((await guest.findWindow(isProblemsWindow)) ? null : true), 3000, 'the Problems box closes');
+  if (!gone) {
+    await guest.key('Enter', 'Enter', 13);
+    gone = await guest.waitFor(async () => ((await guest.findWindow(isProblemsWindow)) ? null : true), 2000, 'the Problems box closes (Enter)');
+  }
+  if (!gone) {
+    await guest.escape();
+    await guest.waitFor(async () => ((await guest.findWindow(isProblemsWindow)) ? null : true), 5000, 'the Problems box closes (Escape)');
+  }
   await sleep(500);
   return true;
 }
-
-export const MISSING_PLUGINS = 'TMissingPluginsForm';
 
 /**
  * the "Problems loading the project" box (TMissingPluginsForm) that a project with missing plugins brings: Enter answers it (its default button), and Escape when it stays.
@@ -147,12 +175,20 @@ export async function openProjectFile(guest, cdp, projectPath, log) {
   if (!fs.existsSync(projectPath)) throw new Error(`no project file ${projectPath}`);
   // the page answers the engine in its window (Issue #1519). If a browser chooser opened anyway, the interception reports it (filechooser) instead of showing it
   await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
+  await dismissProblems(guest);
   await guest.focusDesktop();
   await guest.ctrl('KeyO', 'o', 79);
   let box = null;
+  let retried = false;
   const t0 = Date.now();
   while (!box && Date.now() - t0 < 40000) {
     box = await guest.ev(WINDOW);
+    if (!box && !retried && Date.now() - t0 >= 5000 && (await dismissProblems(guest))) {
+      retried = true;
+      await guest.focusDesktop();
+      await guest.ctrl('KeyO', 'o', 79);
+      continue;
+    }
     if (!box) await sleep(500);
   }
   if (!box) {

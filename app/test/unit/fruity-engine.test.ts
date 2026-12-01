@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
+import { AV_WINDOW_BYTES } from '../../src/engine/appview.ts';
 import { classifyEngineError, FruityEngine, type FruityAssets, type FruityHost } from '../../src/engine/fruity.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
 
@@ -205,7 +206,7 @@ describe('FruityEngine: the input exports and the window list (decision 0141)', 
     const dv = new DataView(mem.buffer, 256);
     dv.setUint32(0, 0x50414c46, true);
     dv.setUint32(4, 1, true);
-    dv.setUint32(8, 144, true);
+    dv.setUint32(8, AV_WINDOW_BYTES, true);
     dv.setUint32(12, 32, true);
     dv.setUint32(16, 7, true);
     dv.setUint32(20, 0x7fca0004, true);

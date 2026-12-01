@@ -3,11 +3,15 @@
 export const AV_MAGIC = 0x50414c46; // bytes 'F' 'L' 'A' 'P'
 export const AV_VERSION = 1;
 export const AV_HEADER_BYTES = 68; // 17 words: magic, version, entry_size, max_windows, seq, cursor, cursor_idc, cursor_shared, pointer_x, pointer_y, pending_events, n_windows, screen_w, screen_h (decision 0212), cursor_made (#1390), reserved[2]
-export const AV_WINDOW_BYTES = 144;
+export const AV_WINDOW_BYTES = 208;
 export const AV_CLASS_BYTES = 32;
-export const AV_TITLE_BYTES = 64;
+export const AV_TITLE_BYTES = 128;
 
-const LATIN1 = new TextDecoder('latin1'); // one decoder (a new one per string cost about as much as the decoding)
+const UTF8 = new TextDecoder('utf-8'); // one decoder (a new one per string cost about as much as the decoding)
+const PUA_GLYPHS = /[\uE000-\uF8FF]/g;
+function cleanTitle(raw: string): string {
+  return raw.replace(PUA_GLYPHS, '').replace(/\s+/g, ' ').trim();
+}
 export const W_VISIBLE = 0x1,
   W_ENABLED = 0x2,
   W_TOPMOST = 0x4,
@@ -55,7 +59,7 @@ export interface AppView {
   windows: AvWindow[];
 }
 
-// the class name and the title of a window entry are the 96 bytes at TEXT_AT; their strings depend on nothing else, so a slot whose words did not change keeps its strings
+// the class name and the title of a window entry are the 160 bytes at TEXT_AT; their strings depend on nothing else, so a slot whose words did not change keeps its strings
 // (the decoding of the two strings of every window was the largest part of a read, and a read follows each change of the picture: the pointer moves it)
 const TEXT_AT = 48;
 const TEXT_WORDS = (AV_CLASS_BYTES + AV_TITLE_BYTES) / 4;
@@ -65,7 +69,7 @@ function sameWords(dv: DataView, at: number, words: Uint32Array): boolean {
   return true;
 }
 
-/** header: 12 words + screen_w, screen_h + cursor_made + reserved[2] = 68 bytes; then max_windows entries of 144 bytes (the C struct is fle_av_state; fle_appview.c asserts offsetof(windows) == 68) */
+/** header: 12 words + screen_w, screen_h + cursor_made + reserved[2] = 68 bytes; then max_windows entries of 208 bytes (the C struct is fle_av_state; fle_appview.c asserts offsetof(windows) == 68) */
 export function readAppView(buffer: ArrayBufferLike, ptr: number, sinceSeq?: number): AppView | null {
   const dv = new DataView(buffer, ptr);
   if (
@@ -82,7 +86,7 @@ export function readAppView(buffer: ArrayBufferLike, ptr: number, sinceSeq?: num
   const text = (off: number, len: number): string => {
     let e = off;
     while (e < off + len && u8[e] !== 0) e++;
-    return LATIN1.decode(
+    return UTF8.decode(
       typeof SharedArrayBuffer !== 'undefined' && u8.buffer instanceof SharedArrayBuffer
         ? u8.slice(off, e)
         : u8.subarray(off, e),
@@ -99,7 +103,7 @@ export function readAppView(buffer: ArrayBufferLike, ptr: number, sinceSeq?: num
       names = {
         words,
         className: text(b + TEXT_AT, AV_CLASS_BYTES),
-        title: text(b + TEXT_AT + AV_CLASS_BYTES, AV_TITLE_BYTES),
+        title: cleanTitle(text(b + TEXT_AT + AV_CLASS_BYTES, AV_TITLE_BYTES)),
       };
       textCache[i] = names;
     }

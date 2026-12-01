@@ -15,9 +15,11 @@ import {
   SCENE_KEY,
   SCENE_LAYERED,
   SCENE_MAGIC,
+  SCENE_MAX_SCROLLS,
   SCENE_MAX_UPDATES,
   SCENE_MAX_WINDOWS,
   SCENE_PREMUL,
+  SCENE_SCROLL_BYTES,
   SCENE_UPD_BYTES,
   SCENE_VERSION,
   SCENE_WIN_BYTES,
@@ -50,14 +52,18 @@ describe('the layout is the one of lift/runtime/fle_desk.h (read from the file)'
       'uint32_t lid, x, y, w, h; uint32_t bits, stride; uint32_t layer, alpha, key; uint32_t fresh; uint32_t reserved; int32_t gx0, gy0, gx1, gy1; int32_t cl, ct, cr, cb;',
     );
     expect(flat('fle_scene_upd')).toContain('uint32_t lid; int32_t x0, y0, x1, y1;');
+    expect(flat('fle_scene_scroll')).toContain('uint32_t lid; int32_t x0, y0, x1, y1, dx, dy;');
     expect(flat('fle_scene')).toContain(
-      'uint32_t magic, version, width, height, gen, n_windows, n_updates, flags, background; uint32_t reserved[7]; fle_scene_win win[FLE_SCENE_MAX_WINDOWS]; fle_scene_upd upd[FLE_SCENE_MAX_UPDATES];',
+      'uint32_t magic, version, width, height, gen, n_windows, n_updates, flags, background; uint32_t n_scrolls; uint32_t reserved[6]; fle_scene_win win[FLE_SCENE_MAX_WINDOWS]; fle_scene_upd upd[FLE_SCENE_MAX_UPDATES]; fle_scene_scroll scrolls[FLE_SCENE_MAX_SCROLLS];',
     );
     expect(SCENE_HEADER_BYTES).toBe(16 * 4);
     expect(SCENE_WIN_BYTES).toBe(20 * 4);
     expect(SCENE_UPD_BYTES).toBe(5 * 4);
+    expect(SCENE_SCROLL_BYTES).toBe(7 * 4);
     expect(SCENE_MAX_WINDOWS).toBe(64);
     expect(SCENE_MAX_UPDATES).toBe(64);
+    expect(def('FLE_SCENE_MAX_SCROLLS')).toBe(SCENE_MAX_SCROLLS);
+    expect(SCENE_MAX_SCROLLS).toBe(16);
   });
   it('the runtime says: no pixel is converted, the surface is B, G, R, X', () => {
     expect(h).toMatch(/B, G, R, X bytes, top-down/);
@@ -86,12 +92,22 @@ interface U {
   x1: number;
   y1: number;
 }
+interface S {
+  lid: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  dx: number;
+  dy: number;
+}
 function writeScene(
   mem: ArrayBuffer,
   ptr: number,
-  o: { w?: number; h?: number; flags: number; wins: W[]; upds: U[]; gen?: number; bg?: number },
+  o: { w?: number; h?: number; flags: number; wins: W[]; upds: U[]; scrolls?: S[]; gen?: number; bg?: number },
 ): void {
   const dv = new DataView(mem, ptr);
+  const scrolls = o.scrolls ?? [];
   dv.setUint32(0, SCENE_MAGIC, true);
   dv.setUint32(4, SCENE_VERSION, true);
   dv.setUint32(8, o.w ?? 1920, true);
@@ -101,6 +117,7 @@ function writeScene(
   dv.setUint32(24, o.upds.length, true);
   dv.setUint32(28, o.flags, true);
   dv.setUint32(32, o.bg ?? 5 | (7 << 8) | (10 << 16), true);
+  dv.setUint32(36, scrolls.length, true);
   o.wins.forEach((w, i) => {
     const b = SCENE_HEADER_BYTES + i * SCENE_WIN_BYTES;
     [
@@ -123,6 +140,12 @@ function writeScene(
   const ub = SCENE_HEADER_BYTES + SCENE_MAX_WINDOWS * SCENE_WIN_BYTES;
   o.upds.forEach((u, i) =>
     [u.lid, u.x0, u.y0, u.x1, u.y1].forEach((v, k) => dv.setInt32(ub + i * SCENE_UPD_BYTES + k * 4, v, true)),
+  );
+  const sb = ub + SCENE_MAX_UPDATES * SCENE_UPD_BYTES;
+  scrolls.forEach((s, i) =>
+    [s.lid, s.x0, s.y0, s.x1, s.y1, s.dx, s.dy].forEach((v, k) =>
+      dv.setInt32(sb + i * SCENE_SCROLL_BYTES + k * 4, v, true),
+    ),
   );
 }
 
@@ -184,6 +207,7 @@ type Call = [string, ...unknown[]];
 function fakeGl(): { gl: unknown; calls: Call[] } {
   const calls: Call[] = [];
   let tex = 0;
+  let fbo = 0;
   const consts: Record<string, number> = {
     VERTEX_SHADER: 1,
     FRAGMENT_SHADER: 2,
@@ -209,6 +233,9 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
     ONE_MINUS_SRC_ALPHA: 27,
     TEXTURE0: 28,
     SCISSOR_TEST: 29,
+    READ_FRAMEBUFFER: 30,
+    DRAW_FRAMEBUFFER: 31,
+    COLOR_ATTACHMENT0: 32,
   };
   const gl = new Proxy(
     {},
@@ -219,6 +246,7 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
           calls.push([name, ...a]);
           if (name === 'getShaderParameter' || name === 'getProgramParameter') return true;
           if (name === 'createTexture') return { id: ++tex };
+          if (name === 'createFramebuffer') return { id: ++fbo };
           if (name === 'createShader' || name === 'createProgram') return {};
           if (name === 'getUniformLocation') return { name: a[1] };
           return undefined;
@@ -235,7 +263,7 @@ function setup(opts?: GlDeskOptions): {
   calls: Call[];
   surface: { width: number; height: number };
   ctxAttrs: WebGLContextAttributes[];
-  set(o: { flags: number; wins: W[]; upds: U[]; w?: number; h?: number; gen?: number }): void;
+  set(o: { flags: number; wins: W[]; upds: U[]; scrolls?: S[]; w?: number; h?: number; gen?: number }): void;
   api: SceneApi & { modes: number[]; resyncs: number };
 } {
   const mem = new ArrayBuffer(1 << 20);
@@ -614,6 +642,64 @@ describe('GlDeskPresenter', () => {
     expect(t.p.present()).toBe(1);
     expect(names(t.calls)).toEqual(['texSubImage2D', 'drawArrays']);
     expect(t.p.stats.glCalls - callsBefore).toBe(2);
+  });
+  it('GPU blitFramebuffer scroll shifts scrolled interior in VRAM before uploading only the exposed edge strip, reuses scratch FBOs/texture, and unbinds FBOs before drawArrays', () => {
+    const t = setup();
+    const win: W = { lid: 5, x: 100, y: 50, w: 1000, h: 600, bits: 0x8000, stride: 1000 * 4, fresh: true };
+    t.set({
+      gen: 1,
+      flags: SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE,
+      wins: [win],
+      upds: [{ lid: 5, x0: 0, y0: 0, x1: 1000, y1: 600 }],
+    });
+    t.p.present();
+    // Scroll [10, 20, 970, 580) by (-20, -10) -> src [30, 30, 990, 590), plus exposed 20px right edge strip only
+    t.set({
+      gen: 2,
+      flags: 0,
+      wins: [{ ...win, fresh: false }],
+      scrolls: [{ lid: 5, x0: 10, y0: 20, x1: 970, y1: 580, dx: -20, dy: -10 }],
+      upds: [{ lid: 5, x0: 970, y0: 20, x1: 990, y1: 580 }],
+    });
+    const parsed = readScene(t.mem, 4096);
+    expect(parsed?.scrolls).toEqual([{ lid: 5, x0: 10, y0: 20, x1: 970, y1: 580, dx: -20, dy: -10 }]);
+    const bytesBefore = t.p.stats.uploadBytes;
+    t.calls.length = 0;
+    expect(t.p.present()).toBe(2);
+    const blits = t.calls.filter((c) => c[0] === 'blitFramebuffer');
+    expect(blits).toHaveLength(2);
+    expect(blits[0]?.slice(1, 9)).toEqual([30, 30, 990, 590, 0, 0, 960, 560]);
+    expect(blits[1]?.slice(1, 9)).toEqual([0, 0, 960, 560, 10, 20, 970, 580]);
+    const n = names(t.calls);
+    expect(n.lastIndexOf('blitFramebuffer')).toBeLessThan(n.indexOf('texSubImage2D'));
+    expect(n.lastIndexOf('bindFramebuffer')).toBeLessThan(n.indexOf('drawArrays'));
+    // Last two bindFramebuffer calls restore READ/DRAW to null before drawArrays
+    const binds = t.calls.filter((c) => c[0] === 'bindFramebuffer');
+    expect(binds.slice(-2)).toEqual([
+      ['bindFramebuffer', 30, null],
+      ['bindFramebuffer', 31, null],
+    ]);
+    // Only the 20x560 exposed strip (44,800 B) was uploaded via texSubImage2D (not the 2.15 MB scrolled interior!)
+    expect(t.p.stats.uploadBytes - bytesBefore).toBe(20 * 560 * 4);
+    // Second scroll reuses scratch texture + FBOs with zero new allocations
+    t.calls.length = 0;
+    t.set({
+      gen: 3,
+      flags: 0,
+      wins: [{ ...win, fresh: false }],
+      scrolls: [{ lid: 5, x0: 10, y0: 20, x1: 970, y1: 580, dx: -16, dy: 0 }],
+      upds: [],
+    });
+    expect(t.p.present()).toBe(1);
+    expect(names(t.calls)).not.toContain('texStorage2D');
+    expect(names(t.calls)).not.toContain('createFramebuffer');
+    expect(names(t.calls)).not.toContain('texSubImage2D');
+    expect(t.calls.filter((c) => c[0] === 'blitFramebuffer')).toHaveLength(2);
+    // resync cleans up FBOs + scratch texture
+    t.calls.length = 0;
+    t.p.resync();
+    expect(t.calls.filter((c) => c[0] === 'deleteFramebuffer')).toHaveLength(2);
+    expect(t.calls.filter((c) => c[0] === 'deleteTexture')).toHaveLength(1);
   });
 });
 

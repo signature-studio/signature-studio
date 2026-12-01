@@ -19,7 +19,7 @@
 #include "fle_screen.h"
 
 /* the layout app/src/engine/appview.ts reads (app/test/unit/appview.test.ts reads these lines and compares them with its constants) */
-_Static_assert(sizeof(fle_av_window) == 144, "AV_WINDOW_BYTES");
+_Static_assert(sizeof(fle_av_window) == 208, "AV_WINDOW_BYTES");
 _Static_assert(offsetof(fle_av_window, x) == 16 && offsetof(fle_av_window, style) == 32 && offsetof(fle_av_window, cls) == 48 && offsetof(fle_av_window, title) == 80, "window fields");
 _Static_assert(offsetof(fle_av_state, seq) == 16 && offsetof(fle_av_state, cursor) == 20 && offsetof(fle_av_state, pointer_x) == 32 && offsetof(fle_av_state, n_windows) == 44 && offsetof(fle_av_state, screen_w) == 48 && offsetof(fle_av_state, screen_h) == 52, "header fields");
 _Static_assert(offsetof(fle_av_state, windows) == 68, "AV_HEADER_BYTES");
