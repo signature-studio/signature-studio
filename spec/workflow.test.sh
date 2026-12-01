@@ -77,6 +77,8 @@ ok "agent-v2: worker has ZERO GH_APP_ secrets or botid" \
   "$(jq -r '.jobs.worker | tostring | test("GH_APP_|botid")' "$AJ")" false
 ok "agent-v2: worker has contents:read only" \
   "$(jq -r '.jobs.worker.permissions.contents' "$AJ")" read
+ok "agent-v2: worker configures local repo git user.name, user.email & commit.gpgsign=false" \
+  "$(jq -r '[.jobs.worker.steps[] | .run // ""] | join("\n") | [contains("git config user.name"), contains("git config user.email"), contains("git config commit.gpgsign false")] | all' "$AJ")" true
 ok "agent-v2: open-pr pushes ONLY to agent/issue- branch (never HEAD:main)" \
   "$(grep -cE 'git push[^#]*(HEAD:main|origin[[:space:]]+main)' "$WF/agent-v2.yml")" 0
 ok "agent-v2: worker skips redundant full rebuild via JUDGE_SKIP_REBUILD=1" \
