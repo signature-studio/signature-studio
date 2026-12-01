@@ -193,7 +193,45 @@ ok "engine-build.yml gates startStalls == 0" "$(grep -c 'startStalls // 0' "$WF/
 # 9. Zero add-mask, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
 ok "workflows & actions: zero add-mask" "$(grep -cF 'add-mask' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "workflows & actions: zero python commands" "$(grep -cE '(^|[^a-zA-Z0-9_])python3?(\s|$)' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
-ok "workflows: opencode run avoids \$(cat ...) CLI arg (uses stdin)" "$(grep -cE 'opencode run.*\$\(cat' "$WF"/*.yml | awk -F: '{s+=$2} END{print s}')" 0
+ok "workflows & actions: opencode run avoids \$(cat ...) CLI arg (single-line & multi-line)" "$("$PY" -c '
+import glob, json, re, sys
+def has_bad_opencode(script):
+    s = re.sub(r"\\[ \t]*\n", " ", script)
+    cmds, cur, q, esc, depth = [], [], None, False, 0
+    for ch in s:
+        if esc:
+            cur.append(ch); esc = False; continue
+        if ch == "\\" and q != "\x27":
+            cur.append(ch); esc = True; continue
+        if q:
+            if ch == q: q = None
+            cur.append(ch)
+        elif ch in ("\"", "\x27"):
+            q = ch; cur.append(ch)
+        elif ch == "(":
+            depth += 1; cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1); cur.append(ch)
+        elif depth == 0 and ch in ("\n", ";", "|", "&"):
+            cmds.append("".join(cur)); cur = []
+        else:
+            cur.append(ch)
+    if cur: cmds.append("".join(cur))
+    return any(re.search(r"\bopencode\s+run\b", c) and re.search(r"\$\(\s*cat\b|`\s*cat\b", c) for c in cmds)
+
+bad = 0
+for p in sorted(glob.glob(sys.argv[1] + "/*.json")):
+    d = json.load(open(p, encoding="utf-8"))
+    runs = []
+    for j in (d.get("jobs") or {}).values():
+        for st in (j.get("steps") or []):
+            if st.get("run"): runs.append(st["run"])
+    for st in ((d.get("runs") or {}).get("steps") or []):
+        if st.get("run"): runs.append(st["run"])
+    for r in runs:
+        if has_bad_opencode(r): bad += 1
+print(bad)
+' "$T")" 0
 
 # 10. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do

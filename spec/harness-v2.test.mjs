@@ -142,14 +142,32 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
       id: 2,
       state: 'CHANGES_REQUESTED',
       user: { login: 'github-actions[bot]' },
-      body: '## Automated LLM Code Review: CHANGES REQUESTED\n\n### Blocking Findings\n- `app/src/main.ts`: missing guard',
+      body: '<!-- harness-v2:llm-review:abcdef123456 -->\n## Automated LLM Code Review: CHANGES REQUESTED\n\n### Blocking Findings\n- `app/src/main.ts`: missing guard',
       submitted_at: '2026-12-01T18:05:00Z',
     },
   ];
+  // Deduplication: when prReviews has an effective CHANGES_REQUESTED review with a body,
+  // exclude redundant LLM_REVIEW_CHANGES_REQUESTED_MARKER issue comments so it is not duplicated
   const extractedWithPrReview = extractReviewFeedback(reviewComments, prReviewsChanges);
-  assert.equal(extractedWithPrReview.length, 2);
-  assert.match(extractedWithPrReview[1].excerpt, /Blocking Findings/);
-  assert.match(extractedWithPrReview[1].excerpt, /missing guard/);
+  assert.equal(extractedWithPrReview.length, 1);
+  assert.match(extractedWithPrReview[0].excerpt, /Blocking Findings/);
+  assert.match(extractedWithPrReview[0].excerpt, /missing guard/);
+  assert.doesNotMatch(extractedWithPrReview[0].excerpt, /requested changes on PR #1606/);
+
+  // Non-bot human comments remain alongside deduplicated PR review; empty CHANGES_REQUESTED body still falls back to marker comment
+  const withHumanComment = [
+    ...reviewComments,
+    { user: { type: 'User', login: 'pycabbage' }, created_at: '2026-12-01T18:02:00Z', body: 'Also check DPI scaling' },
+  ];
+  const extractedHumanAndPr = extractReviewFeedback(withHumanComment, prReviewsChanges);
+  assert.equal(extractedHumanAndPr.length, 2);
+  assert.equal(extractedHumanAndPr[0].author, 'pycabbage');
+  assert.match(extractedHumanAndPr[1].excerpt, /Blocking Findings/);
+
+  const emptyPrReviewBody = [{ id: 2, state: 'CHANGES_REQUESTED', user: { login: 'github-actions[bot]' }, body: '   ' }];
+  const extractedFallback = extractReviewFeedback(reviewComments, emptyPrReviewBody);
+  assert.equal(extractedFallback.length, 1);
+  assert.match(extractedFallback[0].excerpt, /requested changes on PR #1606/);
 
   // Latest APPROVED supersedes earlier CHANGES_REQUESTED in prReviews
   const prReviewsResolved = [
@@ -165,20 +183,48 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   assert.match(reviewHandoff, /## Prior Attempt Notes \/ Comments/);
   assert.match(reviewHandoff, /missing guard/);
 
-  // CLI handoff accepts optional 5th prReviewsFile argument
+  // CLI handoff deduplicates, prioritizes feedbackText BEFORE 3x1,200-char failed attempts, and keeps Blocking Findings intact
   const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-handoff-'));
   try {
     const commentsPath = path.join(tmpDir, 'comments.json');
     const reviewsPath = path.join(tmpDir, 'pr-reviews.json');
-    fs.writeFileSync(commentsPath, JSON.stringify(reviewComments));
-    fs.writeFileSync(reviewsPath, JSON.stringify(prReviewsChanges));
+    const bigFailedComments = [
+      ...reviewComments,
+      { user: { type: 'Bot', login: 'github-actions[bot]' }, created_at: '2026-12-01T15:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'A'.repeat(1300)}` },
+      { user: { type: 'Bot', login: 'github-actions[bot]' }, created_at: '2026-12-01T16:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'B'.repeat(1300)}` },
+      { user: { type: 'Bot', login: 'github-actions[bot]' }, created_at: '2026-12-01T17:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'C'.repeat(1300)}` },
+    ];
+    const detailedReviews = [
+      {
+        id: 5,
+        state: 'CHANGES_REQUESTED',
+        user: { login: 'github-actions[bot]' },
+        submitted_at: '2026-12-01T18:05:00Z',
+        body: [
+          '<!-- harness-v2:llm-review:deadbeef1234 -->',
+          '## Automated LLM Code Review: CHANGES REQUESTED',
+          '',
+          `Summary: ${'S'.repeat(1200)}`,
+          '',
+          '### Blocking Findings',
+          '- `tools/harness-v2/model-router.mjs`: CRITICAL_FINDING_PRESERVED_INTACT_AT_END',
+        ].join('\n'),
+      },
+    ];
+    fs.writeFileSync(commentsPath, JSON.stringify(bigFailedComments));
+    fs.writeFileSync(reviewsPath, JSON.stringify(detailedReviews));
     const cliOut = execFileSync(
       process.execPath,
-      [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'handoff', '1606', '1', 'standard', commentsPath, reviewsPath],
+      [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'handoff', '1606', '2', 'escalated', commentsPath, reviewsPath],
       { encoding: 'utf8' },
     );
-    assert.match(cliOut, /requested changes on PR #1606/);
-    assert.match(cliOut, /Blocking Findings/);
+    assert.doesNotMatch(cliOut, /requested changes on PR #1606/);
+    assert.match(cliOut, /### Blocking Findings/);
+    assert.match(cliOut, /CRITICAL_FINDING_PRESERVED_INTACT_AT_END/);
+    const feedbackIdx = cliOut.indexOf('### Reviewer Feedback');
+    const failedIdx = cliOut.indexOf('### Failed Attempt');
+    assert.ok(feedbackIdx !== -1 && failedIdx !== -1 && feedbackIdx < failedIdx, 'Reviewer feedback must precede failed attempts');
+    assert.match(cliOut, /Failed Attempt \(2026-12-01T17:00:00Z\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -956,4 +1002,28 @@ test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement,
   assert.ok(clipped.startsWith('HEAD_MARKER_'));
   assert.ok(clipped.endsWith('_TAIL_MARKER'));
   assert.match(clipped, /middle truncated/);
+
+  // CLI build-prompt reaches beyond 40 lines of instructionsFile up to MAX_INSTRUCTIONS_CHARS (16,000)
+  const pmTmp = fs.mkdtempSync(path.join(repo, '.tmp-pm-prompt-'));
+  try {
+    const agentsPath = path.join(pmTmp, 'AGENTS.md');
+    const planPath = path.join(pmTmp, 'plan.md');
+    const instPath = path.join(pmTmp, 'instructions.tsv');
+    const snapPath = path.join(pmTmp, 'snap.json');
+    fs.writeFileSync(agentsPath, '# AGENTS');
+    fs.writeFileSync(planPath, '# Plan');
+    fs.writeFileSync(snapPath, JSON.stringify({ openIssues: [], closedIssues: [], openPrs: [] }));
+    const instRows = Array.from({ length: 110 }, (_, i) => `L-${String(i + 1).padStart(3, '0')}\t${'D'.repeat(120)}`);
+    fs.writeFileSync(instPath, instRows.join('\n'));
+    const cliPrompt = execFileSync(
+      process.execPath,
+      [path.join(repo, 'tools/harness-v2/pm-triage.mjs'), 'build-prompt', agentsPath, planPath, instPath, snapPath],
+      { encoding: 'utf8' },
+    );
+    // Line 50 from start is 60 lines from tail (beyond the old 40-line cap, well within 16,000 chars)
+    assert.match(cliPrompt, /L-050\t/);
+    assert.match(cliPrompt, /L-110\t/);
+  } finally {
+    fs.rmSync(pmTmp, { recursive: true, force: true });
+  }
 });

@@ -34,12 +34,35 @@ export function countFailedAttempts(comments = []) {
 }
 
 export function extractReviewFeedback(comments = [], prReviews = []) {
+  let latestPrFeedback = null;
+  if (Array.isArray(prReviews) && prReviews.length > 0) {
+    let latestVerdict = null;
+    for (const r of prReviews) {
+      const state = String(r?.state ?? '').toUpperCase();
+      if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
+      if (!latestVerdict || Number(r?.id ?? 0) >= Number(latestVerdict.id ?? 0)) {
+        latestVerdict = r;
+      }
+    }
+    if (latestVerdict && String(latestVerdict.state ?? '').toUpperCase() === 'CHANGES_REQUESTED') {
+      const rawBody = typeof latestVerdict.body === 'string' ? latestVerdict.body.trim() : '';
+      const cleanedBody = rawBody.replace(/^<!--\s*harness-v2:llm-review:[^>]*-->\s*/, '').trim();
+      if (cleanedBody) {
+        latestPrFeedback = {
+          author: latestVerdict?.user?.login ?? 'pr-reviewer',
+          createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
+          excerpt: cleanedBody.split('\n').slice(0, 40).join('\n').slice(0, 3500),
+        };
+      }
+    }
+  }
   const out = [];
   if (Array.isArray(comments)) {
     for (const c of comments) {
       const body = typeof c?.body === 'string' ? c.body.trim() : '';
       if (!body) continue;
       const isLlmChangesRequested = body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
+      if (isLlmChangesRequested && latestPrFeedback) continue;
       if (c?.user?.type === 'Bot' && !isLlmChangesRequested) continue;
       if (
         !isLlmChangesRequested &&
@@ -63,29 +86,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
       });
     }
   }
-  if (Array.isArray(prReviews) && prReviews.length > 0) {
-    let latestVerdict = null;
-    for (const r of prReviews) {
-      const state = String(r?.state ?? '').toUpperCase();
-      if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
-      if (!latestVerdict || Number(r?.id ?? 0) >= Number(latestVerdict.id ?? 0)) {
-        latestVerdict = r;
-      }
-    }
-    if (latestVerdict && String(latestVerdict.state ?? '').toUpperCase() === 'CHANGES_REQUESTED') {
-      const rawBody = typeof latestVerdict.body === 'string' ? latestVerdict.body.trim() : '';
-      const cleanedBody = rawBody.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER)
-        ? rawBody.slice(LLM_REVIEW_CHANGES_REQUESTED_MARKER.length).trim()
-        : rawBody;
-      if (cleanedBody) {
-        out.push({
-          author: latestVerdict?.user?.login ?? 'pr-reviewer',
-          createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
-          excerpt: cleanedBody.split('\n').slice(0, 20).join('\n').slice(0, 1500),
-        });
-      }
-    }
-  }
+  if (latestPrFeedback) out.push(latestPrFeedback);
   return out.slice(-5);
 }
 
@@ -188,7 +189,7 @@ export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary 
     '```',
     '',
     '## Prior Attempt Notes / Comments',
-    priorSummary ? priorSummary.trim().slice(0, 3000) : '(first retry)',
+    priorSummary ? priorSummary.trim().slice(0, 8000) : '(first retry)',
     '',
     '## Mandatory Rules for This Attempt',
     '1. Address the root cause directly; do NOT weaken tests, add `expectFail`/`expectStop`, or move goalposts.',
@@ -230,8 +231,8 @@ function main(argv) {
     const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
     const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
     const failedText = extractFailedSummaries(comments).map((s) => `### Failed Attempt (${s.createdAt})\n${s.excerpt}`).join('\n\n');
-    const feedbackText = extractReviewFeedback(comments, prReviews).map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`).join('\n\n');
-    const summaries = [failedText, feedbackText].filter(Boolean).join('\n\n');
+    const feedbackText = extractReviewFeedback(comments, prReviews).reverse().map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`).join('\n\n');
+    const summaries = [feedbackText, failedText].filter(Boolean).join('\n\n');
     const md = buildHandoffMarkdown({
       issueNumber,
       attempt,

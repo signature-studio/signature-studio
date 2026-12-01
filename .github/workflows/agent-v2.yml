@@ -4,7 +4,7 @@
 # - ZERO ready/pm-hold/running/failed state labels and ZERO /retry comments; all ticket/agent states live in GitHub Project #3.
 # - 100% 40-char SHA-pinned third-party actions + Composite Actions only.
 # - Haiku 5.5 carries 90%+ of coding tokens; Sonnet 5.5 strictly capped to retry-2 / explicit escalation.
-# - Untrusted `worker` job has ZERO GH_APP_PEM / botid credentials and `contents: read` only.
+# - Untrusted `worker` job has ZERO GH_APP_PEM / botid credentials and read-only permissions (`contents: read`, `issues: read`, `pull-requests: read`).
 # - Isolated `open-pr` job uses `oc-worker-for-signature-studio` (`pull_requests: write`) to push `agent/issue-<N>` only.
 name: agent-v2
 run-name: agent-v2 ${{ github.event_name }} #${{ github.event.issue.number }}

@@ -338,7 +338,7 @@ function main(argv) {
   if (cmd === 'build-prompt') {
     const [agentsFile, planFile, instructionsFile, snapshotFile] = rest;
     const snapshot = JSON.parse(readFileSync(snapshotFile, 'utf8'));
-    const instLines = readOpt(instructionsFile).split('\n').slice(-40).join('\n');
+    const instLines = readOpt(instructionsFile).split('\n').slice(-120).join('\n');
     process.stdout.write(
       buildPmPrompt({
         agentsMd: readOpt(agentsFile),
