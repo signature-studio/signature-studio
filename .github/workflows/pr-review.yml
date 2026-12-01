@@ -1,0 +1,121 @@
+# Automated Read-Only LLM Code Review + Auto-Merge Trigger (Strict GitHub Workflow Policy compliant)
+# - Loads AGENTS.md & llm-review.mjs strictly from immutable `origin/main` worktree (tamper-proof).
+# - Runs sandboxed read-only OpenCode reviewer with ZERO GH_TOKEN / GH_APP_* secrets and bash/webfetch/edit denied.
+# - Triggers isolated immutable `ref: main` auto-merge gate once review approves.
+name: pr-review
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  llm-review:
+    name: LLM Code Review
+    if: "!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      REVIEW_MODEL: ${{ vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - name: Build review context using immutable base-branch rules & parser
+        id: ctx
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/trusted-main" "origin/$BASE_REF"
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
+          linked=$(node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" linked-issue "$RUNNER_TEMP/pr.json" || true)
+          echo "linked=$linked" >> "$GITHUB_OUTPUT"
+          if [ -n "$linked" ]; then
+            gh api "repos/$GH_REPO/issues/$linked" > "$RUNNER_TEMP/issue.json" || rm -f "$RUNNER_TEMP/issue.json"
+          fi
+          git diff --stat "origin/$BASE_REF...HEAD" > "$RUNNER_TEMP/diff-stat.txt"
+          git log --no-merges --oneline "origin/$BASE_REF..HEAD" > "$RUNNER_TEMP/commits.txt"
+          git diff --no-renames "origin/$BASE_REF...HEAD" > "$RUNNER_TEMP/diff.patch"
+          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" build-prompt \
+            "$RUNNER_TEMP/trusted-main/AGENTS.md" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/diff-stat.txt" "$RUNNER_TEMP/commits.txt" "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/issue.json" \
+            > "$RUNNER_TEMP/review-prompt.md"
+      - uses: $/.github/actions/setup-opencode
+        with:
+          opencode-auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
+      - name: Run sandboxed read-only OpenCode reviewer (zero GitHub token)
+        run: |
+          set -euo pipefail
+          cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; }
+          trap cleanup EXIT
+          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc
+          if ! opencode run --agent reviewer "$(cat "$RUNNER_TEMP/review-prompt.md")" > "$RUNNER_TEMP/raw-review.txt" 2> "$RUNNER_TEMP/review-stderr.log" < /dev/null; then
+            tail -n 80 "$RUNNER_TEMP/review-stderr.log" >&2 || true
+            exit 1
+          fi
+      - name: Parse verdict with immutable base-branch parser & submit PR review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINKED_ISSUE: ${{ steps.ctx.outputs.linked }}
+        run: |
+          set -euo pipefail
+          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/raw-review.txt" "$HEAD_SHA" "$REVIEW_MODEL" > "$RUNNER_TEMP/verdict.json"
+          verdict=$(jq -r .verdict "$RUNNER_TEMP/verdict.json")
+          jq -r .markdown "$RUNNER_TEMP/verdict.json" > "$RUNNER_TEMP/review-body.md"
+          cat "$RUNNER_TEMP/review-body.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$verdict" = "APPROVE" ]; then
+            gh pr review "$PR_NUMBER" --repo "$GH_REPO" --approve --body-file "$RUNNER_TEMP/review-body.md"
+          else
+            gh pr review "$PR_NUMBER" --repo "$GH_REPO" --request-changes --body-file "$RUNNER_TEMP/review-body.md"
+            if [ -n "$LINKED_ISSUE" ]; then
+              summary=$(jq -r .summary "$RUNNER_TEMP/verdict.json")
+              gh issue comment "$LINKED_ISSUE" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER: $summary"
+            fi
+            exit 1
+          fi
+
+  auto-merge:
+    name: Auto-Merge Gate (pr-review)
+    needs: llm-review
+    if: "success() && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge'))"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: auto-merge-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number }}" "${{ github.event.pull_request.head.sha }}" "Auto-Merge Gate (pr-review)"

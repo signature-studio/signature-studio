@@ -1,0 +1,155 @@
+# Event-Driven PM Issue-Filing Workflow (Strict GitHub Workflow Policy compliant: zero schedule/dispatch/call/workflow_run)
+# - Triggered strictly on issues:closed or merged pull_request:closed.
+# - Privilege-separated: untrusted `pm-plan` job runs sandboxed read-only OpenCode with ZERO GH_TOKEN / GH_APP_* secrets;
+#   isolated `pm-apply` job re-validates caps/schema and files Backlog Task issues into Project #3 via App token.
+name: pm-triage
+on:
+  issues:
+    types:
+      - closed
+  pull_request:
+    branches:
+      - main
+    types:
+      - closed
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pm-triage-singleton
+  cancel-in-progress: false
+
+jobs:
+  pm-plan:
+    name: Event-Driven PM Plan (Isolated, Read-Only)
+    if: "github.event_name == 'issues' || github.event.pull_request.merged == true"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      has_actions: ${{ steps.validate.outputs.has_actions }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      PM_MODEL: ${{ vars.HARNESS_MODEL_ESCALATED || vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - name: Collect live backlog snapshot & check hard anti-runaway budget
+        id: precheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pm-out"
+          [ "$EVENT_NAME" = "issues" ] && trigger="issue #$ISSUE_NUM closed: $ISSUE_TITLE" || trigger="PR #$PR_NUM merged: $PR_TITLE"
+          since_iso=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" | jq '[.[][]]' > "$RUNNER_TEMP/open-issues.json"
+          gh api "repos/$GH_REPO/issues?state=closed&sort=updated&direction=desc&per_page=30" > "$RUNNER_TEMP/closed-issues.json"
+          gh api --paginate --slurp "repos/$GH_REPO/issues?state=all&since=$since_iso&per_page=100" | jq '[.[][]]' > "$RUNNER_TEMP/recent-24h.json"
+          gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&per_page=100" | jq '[.[][]]' > "$RUNNER_TEMP/open-prs.json"
+          jq -n --arg trigger "$trigger" --slurpfile open "$RUNNER_TEMP/open-issues.json" --slurpfile closed "$RUNNER_TEMP/closed-issues.json" --slurpfile recent24h "$RUNNER_TEMP/recent-24h.json" --slurpfile prs "$RUNNER_TEMP/open-prs.json" \
+            '{trigger: $trigger, openIssues: $open[0], closedIssues: $closed[0], recentIssues24h: $recent24h[0], openPrs: $prs[0]}' > "$RUNNER_TEMP/pm-out/snapshot.json"
+          budget=$(node tools/harness-v2/pm-triage.mjs precheck "$RUNNER_TEMP/pm-out/snapshot.json")
+          echo "$budget"
+          allow=$(jq -r .allow <<<"$budget")
+          echo "allow=$allow" >> "$GITHUB_OUTPUT"
+          [ "$allow" != "true" ] || node tools/harness-v2/pm-triage.mjs build-prompt AGENTS.md pm-work/plan.md pm-work/ledger/instructions.tsv "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-prompt.md"
+      - name: Install pinned OpenCode CLI (only when budget allows)
+        if: steps.precheck.outputs.allow == 'true'
+        uses: $/.github/actions/setup-opencode
+        with:
+          opencode-auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
+      - name: Run sandboxed read-only PM planner (zero GitHub token)
+        if: steps.precheck.outputs.allow == 'true'
+        run: |
+          set -euo pipefail
+          cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; }
+          trap cleanup EXIT
+          node tools/harness-v2/llm-review.mjs write-readonly-config pm "$PM_MODEL" .opencode/opencode.jsonc
+          if ! opencode run --agent pm "$(cat "$RUNNER_TEMP/pm-prompt.md")" > "$RUNNER_TEMP/pm-out/raw-plan.txt" 2> "$RUNNER_TEMP/pm-stderr.log" < /dev/null; then
+            tail -n 80 "$RUNNER_TEMP/pm-stderr.log" >&2 || true
+            exit 1
+          fi
+      - name: Validate plan JSON & guard scan
+        id: validate
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.precheck.outputs.allow }}" != "true" ]; then
+            echo "has_actions=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json"
+          bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json"
+          action=$(jq -r .action "$RUNNER_TEMP/pm-out/plan.json")
+          count=$(jq -r '.issues | length' "$RUNNER_TEMP/pm-out/plan.json")
+          if [ "$action" = "create" ] && [ "$count" -gt 0 ]; then
+            echo "has_actions=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_actions=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.validate.outputs.has_actions == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pm-triage-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/pm-out
+          retention-days: 7
+
+  pm-apply:
+    name: File Validated Backlog Issues (Isolated App Token)
+    needs: pm-plan
+    if: success() && needs.pm-plan.outputs.has_actions == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+      APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v7.0.0
+        with:
+          name: pm-triage-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/pm-in
+      - name: Re-validate plan & file Backlog Task issues into Project #3
+        run: |
+          set -euo pipefail
+          node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-in/raw-plan.txt" "$RUNNER_TEMP/pm-in/snapshot.json" > "$RUNNER_TEMP/verified-plan.json"
+          bash guard/scan.sh "$RUNNER_TEMP/verified-plan.json"
+          v=0.2.3; f=botid_${v}_linux_amd64.tar.gz; b=$RUNNER_TEMP/botid-bin
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
+          echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
+          mkdir -p "$b" ~/.config/botid && tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
+          cleanup() { rm -f ~/.config/botid/config.json "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml"; }
+          trap cleanup EXIT
+          umask 077
+          jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" \
+            '{default: "worker", identities: {worker: {clientId: $c, privateKey: $k, installationId: $i}}}' \
+            > ~/.config/botid/config.json
+          "$b/botid" issue 2>/dev/null
+          e=$("$b/botid" env --format json --cwd "$GITHUB_WORKSPACE")
+          export GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL)
+          export GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
+          node tools/harness-v2/pm-triage.mjs apply "$RUNNER_TEMP/verified-plan.json"

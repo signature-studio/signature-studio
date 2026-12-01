@@ -13,7 +13,7 @@
 - 作業者（Haiku 5.5 が既定・90% 以上のトークンを担当）: GitHub Actions（`.github/workflows/agent-v2.yml`）の隔離された `worker` ジョブで、Issue ごとに専用ブランチ `agent/issue-<N>` を作って作業します。push 権限は隔離された `open-pr` ジョブだけが持ち、`main` へ直接 push しません。
 - 状態管理（GitHub Project #3 + `pm-work/project-bridge/`）: チケットとエージェントの状態はすべて GitHub Project `#3` の `Status`（`Backlog`・`Ready`・`In progress`・`In review`・`Done`）で管理します（`ready`・`pm-hold`・`running`・`failed` ラベルや `/retry` コメントは廃止）。`Ready` への移動で起動し、実行開始時に `In progress`、エージェント終了時に自動で `In review` へ移動します。差し戻しは `Status` を `In progress` に戻すか、`In review` の Issue にコメントを投稿します。
 - 再試行とエスカレーション: 失敗・差し戻し時は構造化ハンドオフ `.handoff.md` を生成し、2 回目のみ上限付きで Sonnet 5.5 へ昇格します。2 回連続失敗でサーキットブレーカーが停止し `In review` へ移動します（常駐 PM セッションは使いません）。
-- 自動レビューと CI ゲート: PR ごとに `.github/workflows/app-ci.yml`（Tier-0 高速チェック + `tools/harness-v2/diff-review.mjs --strict` + キャッシュ済み WASM 再利用の Tier-1 E2E）および `.github/workflows/engine-build.yml`（`lift/`・`ci/` 変更時の Zero-emsdk ビルド + Tier-1 E2E + 本番デプロイ）が走ります。`workflow_dispatch`・`schedule`・`workflow_run`・`workflow_call` は置きません。
+- 自動レビュー・自動マージ・CI ゲート: PR ごとに `.github/workflows/app-ci.yml`（Tier-0 高速チェック + `tools/harness-v2/diff-review.mjs --strict` + キャッシュ済み WASM 再利用の Tier-1 E2E）、`.github/workflows/engine-build.yml`（`lift/`・`ci/` 変更時の Zero-emsdk ビルド + Tier-1 E2E + 本番デプロイ）、および `.github/workflows/pr-review.yml`（読み取り専用 OpenCode による LLM コードレビューと Approve / Request changes）が走ります。全ゲート（Tier-0・該当 Tier-1 E2E・Perf Gate・CodeQL・LLM レビュー承認）通過後に `main` チェックアウト上の `tools/harness-v2/run-auto-merge.sh` が自動マージし、Issue/PR クローズ時にイベント駆動の `.github/workflows/pm-triage.yml` が `pm-work/plan.md` と残タスクを照合して上限付きで `Backlog` へ起票します。`workflow_dispatch`・`schedule`・`workflow_run`・`workflow_call` は置きません。
 
 ワークフローとハーネス（駆動、判定ツール、テスト、設定）はテストを通してから改善します。
 
@@ -55,6 +55,6 @@
 - `tools/`: 製品の検査ツールとハーネス V2 ツール（`tools/harness-v2/`・`select-targets.mjs`・`task-accept.mjs`・`tools/e2e/`）
 - `guard/`: 判定ツール（`judge.sh`・`scan.sh`・`flags.sh`・`deploy-lint.sh`）
 - `spec/`: テスト（`spec/guard.test.sh`・`spec/workflow.test.sh`・`spec/harness-v2.test.mjs`・`spec/ab-*.test.mjs`）
-- `.github/workflows/`: `agent-v2.yml`（作業フロー）、`app-ci.yml`（アプリ・ハーネス CI とプレビュー/本番デプロイ）、`engine-build.yml`（エンジンビルド・E2E・プレビュー/本番デプロイ）、`quarantine.yml`（`run-quarantine` ラベル起動の非ゲート計測）
-- `.github/actions/`: `setup-r2`・`run-e2e`・`deploy-worker`（Composite Actions）
+- `.github/workflows/`: `agent-v2.yml`（作業フロー）、`app-ci.yml`（アプリ・ハーネス CI とプレビュー/本番デプロイ）、`engine-build.yml`（エンジンビルド・E2E・プレビュー/本番デプロイ）、`pr-review.yml`（LLM コードレビューと自動マージ）、`pm-triage.yml`（イベント駆動の PM 起票）、`quarantine.yml`（`run-quarantine` ラベル起動の非ゲート計測）
+- `.github/actions/`: `setup-r2`・`setup-opencode`・`run-e2e`・`run-perf-gate`・`deploy-worker`（Composite Actions）
 - `pm-work/`: PM 資料。計画（`pm-work/plan.md`）、依頼者の指示一覧（`pm-work/ledger/instructions.tsv`）
