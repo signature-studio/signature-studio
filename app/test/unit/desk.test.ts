@@ -8,9 +8,8 @@ import {
   DESK_MAX_RECTS,
   DESK_RECT_BYTES,
   DESK_VERSION,
-  DeskPresenter,
+  deskGen,
   readDeskState,
-  type DeskApi,
 } from '../../src/engine/desk.ts';
 
 const REPO = process.env.APP_REPO_ROOT || path.resolve(__dirname, '../../..');
@@ -100,194 +99,28 @@ describe('readDeskState', () => {
   });
 });
 
-describe('DeskPresenter', () => {
-  function rig(rectsPerCall: number[][][]) {
-    const mem = new ArrayBuffer(1 << 16);
-    const puts: number[][] = [];
-    const surface = {
-      width: 1920,
-      height: 1080,
-      getContext: () => ({
-        putImageData: (_i: unknown, dx: number, dy: number, sx: number, sy: number, sw: number, sh: number) => {
-          puts.push([dx, dy, sx, sy, sw, sh]);
-        },
-      }),
-    };
-    let call = 0,
-      resyncs = 0,
-      buf: ArrayBuffer = mem;
-    const api: DeskApi = {
-      compose: () => {
-        state(buf, 0x200, { gen: call + 1, rects: rectsPerCall[call++] ?? [] });
-        return 0x200;
-      },
-      resync: () => {
-        resyncs++;
-      },
-      describe: () => '',
-    };
-    const images: ArrayBuffer[] = [];
-    const p = new DeskPresenter(
-      surface as never,
-      api,
-      () => buf,
-      (b) => {
-        images.push(b as ArrayBuffer);
-        return {} as ImageData;
-      },
-    );
-    return {
-      p,
-      puts,
-      images,
-      grow: () => {
-        buf = new ArrayBuffer(1 << 16);
-      },
-      get resyncs() {
-        return resyncs;
-      },
-    };
-  }
-  it('puts each changed rectangle with the dirty rectangle of one ImageData over the picture (no pixel is copied by JS)', () => {
-    const r = rig([
-      [[0, 0, 1920, 1080]],
-      [
-        [5, 6, 15, 26],
-        [100, 100, 101, 101],
-      ],
-      [],
-    ]);
-    expect(r.p.present()).toBe(1);
-    expect(r.p.present()).toBe(2);
-    expect(r.p.present()).toBe(0);
-    expect(r.puts).toEqual([
-      [0, 0, 0, 0, 1920, 1080],
-      [0, 0, 5, 6, 10, 20],
-      [0, 0, 100, 100, 1, 1],
-    ]);
-    expect(r.p.stats.presents).toBe(2);
-    expect(r.p.stats.pixels).toBe(1920 * 1080 + 200 + 1);
+describe('deskGen', () => {
+  it('reads the generation word of the header', () => {
+    const mem = new ArrayBuffer(4096);
+    state(mem, 256, { gen: 42 });
+    expect(deskGen(mem, 256)).toBe(42);
   });
-  it('follows a change of the screen size: the canvas is resized, the compositor is asked for the whole picture, and the new picture is shown', () => {
-    const mem = new ArrayBuffer(1 << 16);
-    const puts: number[][] = [];
-    const surface = {
-      width: 1920,
-      height: 1080,
-      getContext: () => ({
-        putImageData: (_i: unknown, dx: number, dy: number, sx: number, sy: number, sw: number, sh: number) => {
-          puts.push([dx, dy, sx, sy, sw, sh]);
-        },
-      }),
-    };
-    let resyncs = 0,
-      calls = 0;
-    const api: DeskApi = {
-      compose: () => {
-        calls++;
-        state(mem, 0x200, { w: 2060, h: 1264, rects: [[0, 0, 2060, 1264]], flags: DESK_FLAG_WHOLE });
-        return 0x200;
-      },
-      resync: () => {
-        resyncs++;
-      },
-      describe: () => '',
-    };
-    const p = new DeskPresenter(
-      surface as never,
-      api,
-      () => mem,
-      () => ({}) as ImageData,
-    );
-    expect(p.present()).toBe(1);
-    expect([surface.width, surface.height]).toEqual([2060, 1264]);
-    expect(resyncs).toBe(1);
-    expect(calls).toBe(2);
-    expect(puts).toEqual([[0, 0, 0, 0, 2060, 1264]]);
-  });
-  it('an empty rectangle is not put', () => {
-    const r = rig([
-      [
-        [5, 5, 5, 9],
-        [7, 7, 9, 7],
-        [1, 1, 3, 3],
-      ],
-    ]);
-    expect(r.p.present()).toBe(3);
-    expect(r.puts).toEqual([[0, 0, 1, 1, 2, 2]]);
-  });
-  it('compose() that grows the engine memory (the old buffer is detached): the report is read from the new buffer, not lost, and nothing throws', () => {
-    let buf = new ArrayBuffer(1 << 16);
-    const puts: number[][] = [];
-    const surface = {
-      width: 1920,
-      height: 1080,
-      getContext: () => ({
-        putImageData: (_i: unknown, dx: number, dy: number, sx: number, sy: number, sw: number, sh: number) => {
-          puts.push([dx, dy, sx, sy, sw, sh]);
-        },
-      }),
-    };
-    let resyncs = 0;
-    const api: DeskApi = {
-      compose: () => {
-        const old = buf;
-        buf = new ArrayBuffer(1 << 16);
-        structuredClone(old, { transfer: [old] });
-        state(buf, 0x200, {
-          gen: 1,
-          rects: [
-            [0, 0, 1920, 6],
-            [0, 0, 1, 1080],
-          ],
+});
+
+describe('the engine shows the desktop without a pixel copy (L-107)', () => {
+  const dir = path.resolve(__dirname, '../../src/engine');
+  it('no ImageData, no putImageData / getImageData / createImageData and no 2D canvas context in the code of app/src/engine (comments aside)', () => {
+    const banned = /\b(ImageData|putImageData|getImageData|createImageData)\b|getContext\(\s*['"]2d['"]\s*\)/;
+    const hits: string[] = [];
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.ts')) continue;
+      fs.readFileSync(path.join(dir, f), 'utf8')
+        .split('\n')
+        .forEach((line, i) => {
+          if (/^\s*(\/\/|\/\*|\*)/.test(line)) return;
+          if (banned.test(line)) hits.push(`${f}:${i + 1}`);
         });
-        return 0x200;
-      },
-      resync: () => {
-        resyncs++;
-      },
-      describe: () => '',
-    };
-    const p = new DeskPresenter(
-      surface as never,
-      api,
-      () => buf,
-      () => ({}) as ImageData,
-    );
-    expect(() => p.present()).not.toThrow();
-    expect(puts).toEqual([
-      [0, 0, 0, 0, 1920, 6],
-      [0, 0, 0, 0, 1, 1080],
-    ]);
-    expect(resyncs).toBe(0);
-  });
-  it('a failure to read the report asks for the whole picture next time (the rectangles that were lost are shown again) and still reports the error', () => {
-    const buf = new ArrayBuffer(1 << 16);
-    const surface = { width: 1920, height: 1080, getContext: () => ({ putImageData: () => {} }) };
-    let resyncs = 0;
-    const api: DeskApi = {
-      compose: () => 0x7fff0000,
-      resync: () => {
-        resyncs++;
-      },
-      describe: () => '',
-    };
-    const p = new DeskPresenter(
-      surface as never,
-      api,
-      () => buf,
-      () => ({}) as ImageData,
-    );
-    expect(() => p.present()).toThrow();
-    expect(resyncs).toBe(1);
-  });
-  it('makes the ImageData again only when the engine memory was replaced (memory.grow)', () => {
-    const r = rig([[[0, 0, 2, 2]], [[0, 0, 2, 2]], [[0, 0, 2, 2]]]);
-    r.p.present();
-    r.p.present();
-    expect(r.images.length).toBe(1);
-    r.grow();
-    r.p.present();
-    expect(r.images.length).toBe(2);
+    }
+    expect(hits).toEqual([]);
   });
 });

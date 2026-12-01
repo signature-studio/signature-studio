@@ -8,10 +8,9 @@ const GEN = 0,
   MODE = 3;
 export const DESK_CTL_BYTES = 64;
 
-/** the render Worker's presenter, once it exists: none yet, the picture with putImageData, or the scene with WebGL2 */
+/** the render Worker's presenter, once it exists: none yet, or the scene with WebGL2 */
 export const PRESENTER_NONE = 0,
-  PRESENTER_IMAGE = 1,
-  PRESENTER_SCENE = 2;
+  PRESENTER_SCENE = 1;
 
 export const newDeskControl = (): SharedArrayBuffer => new SharedArrayBuffer(DESK_CTL_BYTES);
 

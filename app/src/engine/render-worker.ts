@@ -1,12 +1,12 @@
 // The render Worker (module worker; decision C-2). It shows the desktop picture on the one canvas the page transferred to it. The engine Worker (worker.ts) composes the picture in the engine's shared memory and says
-// when it changed (EngineToRender, protocol.ts); this Worker reads the changed rectangles from that memory and draws them, with putImageData (desk.ts) or WebGL2 (desk-gl.ts). The engine's thread neither draws
+// when it changed (EngineToRender, protocol.ts); this Worker reads the changed rectangles from that memory and draws them with WebGL2 (desk-gl.ts). The engine's thread neither draws
 // nor waits for the canvas. The engine composes only while this Worker has read the last picture (desk-link.ts), so the picture does not change while it is read.
 // The frame loop is this Worker's own requestAnimationFrame, so the engine's business does not hold it back: it asks the engine to compose while the picture moves. When nothing has changed for DESK_SLEEP_AFTER_MS
 // the loop sleeps and asks once every DESK_WAKE_MS; the first change that the engine reports wakes the loop.
 import { sha256Hex } from '../bundle/sha256.ts';
-import { DeskPresenter, type DeskApi, type DeskSurface } from './desk.ts';
-import { GlDeskPresenter, webgl2Probe, type DeskShow, type GlSurface, type SceneApi } from './desk-gl.ts';
-import { DeskGate, PRESENTER_IMAGE, PRESENTER_SCENE } from './desk-link.ts';
+import type { DeskApi } from './desk.ts';
+import { GL_MIN_TEXTURE_SIZE, GlDeskPresenter, webgl2Probe, type GlSurface, type SceneApi } from './desk-gl.ts';
+import { DeskGate, PRESENTER_SCENE } from './desk-link.ts';
 import { QuietClock } from './desk-sleep.ts';
 import { watchContextLoss, type ContextLossTarget } from './ctx-resync.ts';
 import type { EngineToRender, FromWorker, RenderToEngine, ToRender } from './protocol.ts';
@@ -24,13 +24,13 @@ const mark = (name: string, detail?: Record<string, unknown>): void =>
 const DESK_SLEEP_AFTER_MS = 2000;
 /** C-2: while the picture does not move, wake at 30 Hz (zero compose cost when sceneDirty === 0) */
 const DESK_WAKE_MS = 33;
-/** Software-2D / software-GL frame request floor (~30 Hz) to avoid saturating headless CPU hosts; hardware WebGL2 stays unthrottled. */
+/** software-GL frame request floor (~30 Hz) to avoid saturating headless CPU hosts; hardware WebGL2 stays unthrottled. */
 const SW_WANT_MS = 33;
 
 let canvas: OffscreenCanvas | null = null;
 let port: MessagePort | null = null;
 let gate: DeskGate | null = null;
-let presenter: DeskShow | null = null;
+let presenter: GlDeskPresenter | null = null;
 let softwareRender = false;
 let lastSwWantAt = -Infinity;
 let memory: ArrayBufferLike | null = null;
@@ -58,7 +58,6 @@ const displayedAt: number[] = [];
 let answers: number[] = [];
 const hasRaf = typeof (self as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame === 'function';
 let displayFrames: number | null = hasRaf ? 0 : null;
-let presentedThisRaf = false;
 let pendingCommit = false;
 const pendingAnswers: number[] = [];
 
@@ -93,14 +92,13 @@ function nextFrame(): void {
 
 /** Commits uploaded WebGL2 textures to the drawing buffer strictly inside requestAnimationFrame so swapchain presentation stays vsync-aligned and tear-free. */
 function commitPending(): void {
-  if (!pendingCommit || !presenter?.commit) return;
+  if (!pendingCommit || !presenter) return;
   pendingCommit = false;
   try {
     const shown = presenter.commit();
     if (shown > 0) {
       const at = nowAbs();
       presentedAt.push(at);
-      presentedThisRaf = true;
       if (displayFrames !== null) displayFrames++;
       displayedAt.push(at);
       if (displayedAt.length > 256) displayedAt.shift();
@@ -127,32 +125,12 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
     if (f.buffer) memory = f.buffer;
     ptr = f.ptr;
     if (f.changed && presenter && memory) {
-      if (presenter.upload && presenter.commit) {
-        deferredCommit = true;
-        const uploaded = presenter.upload();
-        if (uploaded > 0) {
-          pendingCommit = true;
-          if (f.answers) pendingAnswers.push(...f.answers);
-          if (quiet.changed(performance.now()) || !loopOn) startLoop();
-        }
-      } else {
-        const shown = presenter.present();
-        if (shown > 0) {
-          const at = nowAbs();
-          presentedAt.push(at);
-          if (!presentedThisRaf) {
-            presentedThisRaf = true;
-            if (displayFrames !== null) displayFrames++;
-            displayedAt.push(at);
-            if (displayedAt.length > 256) displayedAt.shift();
-          }
-          if (!firstPixel) {
-            firstPixel = true;
-            mark('first_pixel', { source: 'desktop', width: canvas?.width, height: canvas?.height });
-          }
-          if (f.answers) answers.push(...f.answers);
-          if (quiet.changed(performance.now())) startLoop();
-        }
+      deferredCommit = true;
+      const uploaded = presenter.upload();
+      if (uploaded > 0) {
+        pendingCommit = true;
+        if (f.answers) pendingAnswers.push(...f.answers);
+        if (quiet.changed(performance.now()) || !loopOn) startLoop();
       }
     }
   } catch (e) {
@@ -170,7 +148,6 @@ function presentFrame(f: Extract<EngineToRender, { t: 'frame' }>): void {
 
 function frame(): void {
   if (!loopOn) return;
-  presentedThisRaf = false;
   commitPending();
   if (softwareRender) {
     const now = performance.now();
@@ -215,7 +192,6 @@ function sleepPoll(): void {
 function poll(): void {
   pollTimer = null;
   if (loopOn) return;
-  presentedThisRaf = false;
   if (ask()) counters.idleTicks++;
   sleepPoll();
 }
@@ -271,46 +247,31 @@ function onEngine(m: EngineToRender): void {
   onFrame(m);
 }
 
-/** decision 0240: the description is drawn with WebGL2 when the engine has one and the canvas gives a WebGL2 context; otherwise the one picture is shown with putImageData (the choice of the Worker, once) */
-function makeDeskPresenter(scene: boolean): DeskShow {
+/** decision 0240: the desktop is shown with WebGL2 from the runtime's scene description. Without a scene description or a usable WebGL2 there is no desktop: the error is the page's, and nothing is drawn in its place */
+function makeDeskPresenter(scene: boolean): GlDeskPresenter {
+  if (!scene) throw new Error('this engine build has no scene description (ss_desk_scene)');
+  const probe = webgl2Probe(() => new OffscreenCanvas(1, 1) as unknown as GlSurface);
+  if (!probe.usable) throw new Error(`no usable WebGL2 (a largest texture of at least ${GL_MIN_TEXTURE_SIZE})`);
   const memFn = (): ArrayBufferLike | null => memory;
-  const probe = scene
-    ? webgl2Probe(() => new OffscreenCanvas(1, 1) as unknown as GlSurface)
-    : { usable: false, software: false };
-  if (probe.usable) {
-    try {
-      const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn, undefined, {
-        partialScissor: probe.software,
-      });
-      const target = canvas as unknown as { addEventListener(type: string, listener: (ev: Event) => void): void };
-      target.addEventListener('webglcontextlost', (ev) => {
-        ev.preventDefault();
-        pendingCommit = false;
-        gl.setLost(true);
-      });
-      target.addEventListener('webglcontextrestored', () => {
-        gl.setLost(false);
-        wakeDesk();
-      });
-      softwareRender = probe.software;
-      log(
-        'info',
-        `display method D: WebGL2 presenter (${probe.software ? 'software-GL partial scissor' : 'GPU zero-copy swapchain flip'})`,
-      );
-      return gl;
-    } catch (e) {
-      log(
-        'info',
-        `display method D: no WebGL2 for the desktop canvas (${String((e as Error)?.message ?? e)}); the runtime composes one picture and the render Worker shows it with putImageData`,
-      );
-    }
-  } else
-    log(
-      'info',
-      'display method D: no scene description in this engine build (ss_desk_scene) or no usable WebGL2 (a context with a largest texture of at least 8192); the runtime composes one picture and the render Worker shows it with putImageData',
-    );
-  softwareRender = true;
-  return new DeskPresenter(canvas as unknown as DeskSurface, engineApi, memFn);
+  const gl = new GlDeskPresenter(canvas as unknown as GlSurface, engineApi, memFn, undefined, {
+    partialScissor: probe.software,
+  });
+  const target = canvas as unknown as { addEventListener(type: string, listener: (ev: Event) => void): void };
+  target.addEventListener('webglcontextlost', (ev) => {
+    ev.preventDefault();
+    pendingCommit = false;
+    gl.setLost(true);
+  });
+  target.addEventListener('webglcontextrestored', () => {
+    gl.setLost(false);
+    wakeDesk();
+  });
+  softwareRender = probe.software;
+  log(
+    'info',
+    `display method D: WebGL2 presenter (${probe.software ? 'software-GL partial scissor' : 'GPU zero-copy swapchain flip'})`,
+  );
+  return gl;
 }
 
 function startDesk(scene: boolean): void {
@@ -318,11 +279,11 @@ function startDesk(scene: boolean): void {
   try {
     presenter = makeDeskPresenter(scene);
   } catch (e) {
-    log('error', `desktop not shown: ${String((e as Error)?.stack ?? e)}`);
+    post({ t: 'error', phase: 'desk', message: `desktop not shown: ${String((e as Error)?.message ?? e)}` });
     return;
   }
   // Issue #1520: the engine composes while it runs (its scheduler's points), and only for a presenter that exists: the mode is told through the shared block
-  gate?.setPresenter(presenter instanceof GlDeskPresenter ? PRESENTER_SCENE : PRESENTER_IMAGE);
+  gate?.setPresenter(PRESENTER_SCENE);
   startLoop();
 }
 
@@ -374,28 +335,20 @@ async function readback(key: string): Promise<void> {
     post({ t: 'readback-error', key, message: `no OffscreenCanvas bound to ${key}` });
     return;
   }
-  if (presenter instanceof GlDeskPresenter) {
-    const r = presenter.readPixels();
-    if (!r) {
-      post({ t: 'readback-error', key, message: 'no scene has been drawn yet' });
-      return;
-    }
-    post({ t: 'readback', key, width: r.width, height: r.height, sha256: await sha256Hex(r.data) });
+  if (!presenter) {
+    post({ t: 'readback-error', key, message: 'the desktop is not shown with WebGL' });
     return;
   }
-  const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
-  const d = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  post({
-    t: 'readback',
-    key,
-    width: canvas.width,
-    height: canvas.height,
-    sha256: await sha256Hex(new Uint8Array(d.data.buffer)),
-  });
+  const r = presenter.readPixels();
+  if (!r) {
+    post({ t: 'readback-error', key, message: 'no scene has been drawn yet' });
+    return;
+  }
+  post({ t: 'readback', key, width: r.width, height: r.height, sha256: await sha256Hex(r.data) });
 }
 
 function deskGlRead(): void {
-  if (!(presenter instanceof GlDeskPresenter)) {
+  if (!presenter) {
     post({ t: 'desk-dump-error', message: 'the desktop is not shown with WebGL (the canvas gave no WebGL2 context)' });
     return;
   }
@@ -410,7 +363,7 @@ function deskGlRead(): void {
 
 /** a test aid of the engine (desk-peek with WebGL): the scene drawn again, read back from the GL canvas */
 function readPixelsForEngine(): void {
-  const r = presenter instanceof GlDeskPresenter ? presenter.readPixels() : null;
+  const r = presenter ? presenter.readPixels() : null;
   if (!r) {
     toEngine({ cmd: 'pixels-error', message: 'the desktop is not shown with WebGL' });
     return;

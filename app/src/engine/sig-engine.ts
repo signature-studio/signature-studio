@@ -23,7 +23,7 @@ import type { LazyFileSource } from './lazy-file.ts';
 import { hasJspi, WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
 import { XmodLoader } from './xmod.ts';
 
-/** decision 0234: TextDecoder, ImageData and Blob refuse a view of a SharedArrayBuffer (Chrome 156, Firefox 158); a view of a shared memory is copied first (nothing happens for an ordinary memory) */
+/** decision 0234: TextDecoder and Blob refuse a view of a SharedArrayBuffer (Chrome 156, Firefox 158); a view of a shared memory is copied first (nothing happens for an ordinary memory) */
 export function unshared<T extends Uint8Array>(v: T): T {
   return typeof SharedArrayBuffer !== 'undefined' && v.buffer instanceof SharedArrayBuffer ? (v.slice() as T) : v;
 }
