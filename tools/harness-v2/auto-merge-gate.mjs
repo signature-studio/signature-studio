@@ -281,7 +281,8 @@ function main(argv) {
   let branchRules = [];
   try {
     branchRules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`);
-  } catch {
+  } catch (err) {
+    process.stderr.write(`auto-merge-gate: failed to read branch rules for ${baseRef}: ${err?.message ?? err}\n`);
     branchRules = [];
   }
   const enforcedChecks = extractEnforcedBranchChecks(branchRules);

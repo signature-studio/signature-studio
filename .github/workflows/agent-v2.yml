@@ -152,9 +152,7 @@ jobs:
           if [ -n "$pr_num" ]; then
             gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json" || echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
           fi
-          latest_pr_verdict=$(jq -r '[.[] | select(.state == "CHANGES_REQUESTED" or .state == "APPROVED")] | sort_by(.id // 0) | if length > 0 then .[-1].state else "" end' "$RUNNER_TEMP/pr-reviews.json")
-          has_feedback=$(jq --arg v "$latest_pr_verdict" '[.[] | select(.user.type != "Bot" or ($v != "APPROVED" and ((.body // "") | startswith("<!-- harness-v2:llm-review:changes-requested -->")))) | .body // "" | select(length > 0)] | length' "$RUNNER_TEMP/comments.json")
-          if [ "$attempts" -gt 0 ] || [ "$has_feedback" -gt 0 ] || [ "$latest_pr_verdict" = "CHANGES_REQUESTED" ]; then
+          if [ "$attempts" -gt 0 ] || [ "$(node tools/harness-v2/model-router.mjs should-handoff "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json")" = "true" ]; then
             node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
           fi
           node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" || printf 'accept: true\n' > "$RUNNER_TEMP/task-accept.md"
@@ -284,9 +282,6 @@ jobs:
         issue: ${{ fromJSON(needs.select-and-route.outputs.claimed || '[]') }}
     env:
       ISSUE: ${{ matrix.issue }}
-      APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
-      APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -296,38 +291,50 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
-      - name: Run immutable main diff-review.mjs & conditional Japanese doc-lint
+      - name: Run immutable main diff-review.mjs (zero App secrets)
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          . tools/harness-v2/mint-app-token.sh
           branch="agent/issue-$ISSUE"
           git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
           gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.body // ""' > "$RUNNER_TEMP/spec.md"
           rc=0
           node tools/harness-v2/diff-review.mjs --base origin/main --head "origin/$branch" --spec "$RUNNER_TEMP/spec.md" --strict > "$RUNNER_TEMP/review.md" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
           md_targets=$(node tools/harness-v2/doc-lint.mjs --list --changed-against origin/main --head "origin/$branch" || true)
-          if [ -n "$md_targets" ]; then
-            tl_dir="$RUNNER_TEMP/textlint"
-            mkdir -p "$tl_dir"
-            pkgs=$(node tools/harness-v2/doc-lint.mjs --packages)
-            if npm --prefix "$tl_dir" install --no-save --no-audit --no-fund $pkgs >/dev/null 2>&1; then
-              tl_out=$(node tools/harness-v2/doc-lint.mjs --changed-against origin/main --head "origin/$branch" --bin "$tl_dir/node_modules/.bin/textlint" --advisory 2>&1 || true)
-              if [ -n "$tl_out" ]; then
-                {
-                  echo ""
-                  echo "### Advisory Japanese Doc Lint (textlint)"
-                  echo '```text'
-                  echo "$tl_out" | head -n 60
-                  echo '```'
-                } >> "$RUNNER_TEMP/review.md"
-              fi
+          echo "has_docs=$([ -n "$md_targets" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Run conditional Japanese doc-lint (zero tokens, --ignore-scripts)
+        if: steps.review.outputs.has_docs == 'true'
+        run: |
+          tl_dir="$RUNNER_TEMP/textlint"
+          mkdir -p "$tl_dir"
+          pkgs=$(node tools/harness-v2/doc-lint.mjs --packages)
+          if npm --prefix "$tl_dir" install --ignore-scripts --no-save --no-audit --no-fund $pkgs >/dev/null 2>&1; then
+            tl_out=$(node tools/harness-v2/doc-lint.mjs --changed-against origin/main --head "origin/agent/issue-$ISSUE" --bin "$tl_dir/node_modules/.bin/textlint" --advisory 2>&1 || true)
+            if [ -n "$tl_out" ]; then
+              {
+                echo ""
+                echo "### Advisory Japanese Doc Lint (textlint)"
+                echo '```text'
+                echo "$tl_out" | head -n 60
+                echo '```'
+              } >> "$RUNNER_TEMP/review.md"
             fi
           fi
-          pr=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')
+      - name: Post diff-review comment via App token & enforce verdict
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: |
+          . tools/harness-v2/mint-app-token.sh
+          pr=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty')
           if [ -n "$pr" ]; then
             gh pr comment "$pr" --repo "$GH_REPO" --body-file "$RUNNER_TEMP/review.md" || true
           fi
           cat "$RUNNER_TEMP/review.md"
-          exit "$rc"
+          exit "${{ steps.review.outputs.rc }}"
 
   report:
     name: Report outcome & signal Project In review

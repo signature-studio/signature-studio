@@ -31,7 +31,9 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/pr-review.yml':
         - 'actions/checkout@v7.0.1'
+        - 'actions/download-artifact@v7.0.0'
         - 'actions/setup-node@v7.1.0'
+        - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/quarantine.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v7.0.0'

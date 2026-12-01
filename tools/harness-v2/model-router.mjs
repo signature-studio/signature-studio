@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/harness-v2/model-router.mjs route | handoff
+// tools/harness-v2/model-router.mjs route | handoff | should-handoff
 // Deterministic Haiku-primary model-tier routing, 2-failure circuit breaker, and structured retry handoff generator.
 // Budget constraint (Project Crucible):
 // - Haiku 5.5 (`worker-standard` / `OPENCODE_MODEL`) carries 90%+ of implementation tokens on attempt 1
@@ -34,6 +34,29 @@ export function countFailedAttempts(comments = []) {
   return count;
 }
 
+export function formatPrReviewExcerpt(cleanedBody, maxLines = 40, maxChars = 3500) {
+  const text = String(cleanedBody ?? '').trim();
+  if (!text) return '';
+  const allLines = text.split('\n');
+  if (allLines.length <= maxLines && text.length <= maxChars) return text;
+  const m = /^###\s+Blocking Findings\b/m.exec(text);
+  if (!m) return allLines.slice(0, maxLines).join('\n').slice(0, maxChars);
+
+  const headPart = text.slice(0, m.index).trim();
+  const rest = text.slice(m.index);
+  const afterHeading = rest.slice(m[0].length);
+  const nextSection = /\n(?:###\s+|<sub>)/m.exec(afterHeading);
+  const blockingSection = (nextSection ? rest.slice(0, m[0].length + nextSection.index) : rest).trim();
+  const blockingExcerpt = blockingSection.split('\n').slice(0, maxLines).join('\n').slice(0, maxChars);
+  const remLines = maxLines - blockingExcerpt.split('\n').length - 1;
+  const remChars = maxChars - blockingExcerpt.length - 2;
+  if (headPart && remLines > 0 && remChars > 40) {
+    const headClipped = headPart.split('\n').slice(0, remLines).join('\n').slice(0, remChars).trimEnd();
+    if (headClipped) return `${headClipped}\n\n${blockingExcerpt}`;
+  }
+  return blockingExcerpt;
+}
+
 export function extractReviewFeedback(comments = [], prReviews = []) {
   let latestPrFeedback = null;
   let latestPrVerdictState = null;
@@ -58,7 +81,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
           latestPrFeedback = {
             author: latestVerdict?.user?.login ?? 'pr-reviewer',
             createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
-            excerpt: cleanedBody.split('\n').slice(0, 40).join('\n').slice(0, 3500),
+            excerpt: formatPrReviewExcerpt(cleanedBody),
           };
         }
       }
@@ -69,7 +92,8 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
     for (const c of comments) {
       const body = typeof c?.body === 'string' ? c.body.trim() : '';
       if (!body) continue;
-      const isLlmChangesRequested = body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
+      const login = String(c?.user?.login ?? '');
+      const isLlmChangesRequested = login === REVIEW_BOT_LOGIN && body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
       if (isLlmChangesRequested && (latestPrFeedback || latestPrVerdictState === 'APPROVED')) continue;
       if (c?.user?.type === 'Bot' && !isLlmChangesRequested) continue;
       if (
@@ -96,6 +120,11 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
   }
   if (latestPrFeedback) out.push(latestPrFeedback);
   return out.slice(-5);
+}
+
+export function shouldGenerateHandoff({ attempts = 0, comments = [], prReviews = [] } = {}) {
+  if (Number(attempts) > 0) return true;
+  return extractReviewFeedback(comments, prReviews).length > 0;
 }
 
 export function extractFailedSummaries(comments = []) {
@@ -252,7 +281,14 @@ function main(argv) {
     process.stdout.write(md);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON]\n');
+  if (cmd === 'should-handoff') {
+    const [commentsFile = '', prReviewsFile = ''] = rest;
+    const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
+    const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
+    process.stdout.write(`${shouldGenerateHandoff({ comments, prReviews })}\n`);
+    return 0;
+  }
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON]\n');
   return 2;
 }
 
