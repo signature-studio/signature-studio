@@ -117,6 +117,10 @@ ok "app/wrangler.jsonc uses signature-studio worker & signature-studio-* R2 buck
   "true|true|true"
 ok "setup-r2 action uses signature-studio-cache R2 bucket (L-104)" \
   "$(grep -c 'RUNS_ON_S3_BUCKET_CACHE=signature-studio-cache' "$ACT/setup-r2/action.yml")" 1
+ok "app-ci.yml pull_request has NO paths filter (prevents Protect main Ruleset deadlock)" \
+  "$(jq -r '.on.pull_request.paths == null' "$T/app-ci.yml.json")" true
+ok "app-ci.yml gates tier1-e2e, perf-gate, and deploy-preview on app_or_harness_changed == 'true'" \
+  "$(jq -r '[.jobs["tier1-e2e"].if, .jobs["perf-gate"].if, .jobs["deploy-preview"].if] | all(contains("app_or_harness_changed == '\''true'\''"))' "$T/app-ci.yml.json")" true
 
 # 7c. Zero-emsdk toolchain cache (matched bare LLVM + C/C++ headers for native SIMD Blend2D), fast R2 build caches, Rust fmt/clippy gates & LEFTHOOK=0
 ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-llvm-v3 + c++/v1 + lib/clang (zero apt clang-20)" \
