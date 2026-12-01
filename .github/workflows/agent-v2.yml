@@ -152,6 +152,9 @@ jobs:
           echo "layer=$layer" >> "$GITHUB_OUTPUT"
           echo "attempt=$((attempts + 1))" >> "$GITHUB_OUTPUT"
           echo "budget=$budget" >> "$GITHUB_OUTPUT"
+          git config user.name "signature-studio-worker[bot]"
+          git config user.email "signature-studio-worker[bot]@users.noreply.github.com"
+          git config commit.gpgsign false
           git checkout -B "agent/issue-$ISSUE"
           if [ "$attempts" -gt 0 ]; then
             node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" > .handoff.md
@@ -358,13 +361,24 @@ jobs:
       PR_RES: ${{ needs.open-pr.result }}
       REVIEW_RES: ${{ needs.diff-review.result }}
     steps:
+      - uses: actions/download-artifact@v7.0.0
+        continue-on-error: true
+        with:
+          pattern: agent-v2-*
+          path: ${{ runner.temp }}/artifacts
       - name: Comment PR status or failure marker on claimed issues
         run: |
           for n in $(jq -r '.[]' <<<"$CLAIMED"); do
             if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" = "success" ]; then
               gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:pr-opened --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Waiting on Tier-0/Tier-1 CI & Merge Queue. Run: $RUN_URL"
             else
-              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:failed --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES). Run: $RUN_URL"
+              diag=""
+              for f in "$RUNNER_TEMP/artifacts/agent-v2-$n/judge.txt" "$RUNNER_TEMP/artifacts/agent-v2-$n/diff-review.md"; do
+                if [ -s "$f" ]; then
+                  diag="${diag}"$'\n\n'"### $(basename "$f")"$'\n```text\n'"$(tail -n 20 "$f")"$'\n```'
+                fi
+              done
+              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:failed --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES). Run: $RUN_URL${diag}"
               gh issue edit "$n" --repo "$GH_REPO" --add-label failed
             fi
             gh issue edit "$n" --repo "$GH_REPO" --remove-label running || true
