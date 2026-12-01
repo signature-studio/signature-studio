@@ -2,7 +2,7 @@
 // pm-work/tools/create-issues.mjs [--apply [--resume]] [--drafts DIR] [--milestones FILE] [--state FILE] [--existing FILE] : 下書き(pm-work/issue-drafts/[0-9]*.md)と pm-work/milestones.md から、GitHub に Issue・マイルストーン・ラベル・プロジェクトの設定・Issue field の値を作る。PM が依頼者の承認の後に実行するツール。
 // --existing FILE: 既に作った下書きの表(pm-work/created-issues.tsv の形。下書き番号・#Issue 番号・題名・Type)。増分の起票(第 2 波)で、今回の下書きの parent・blocked_by・本文の #{{NNN}} が、この表の番号に解決される。全部作り終えたら、この表に追記する(途中で止まったときは追記しない)。表に在る下書き番号と重複すると止まる。
 // 既定は dry-run: 検査だけをして、実行する呼び出しの一覧を出す(gh を呼ばない)。--apply で実行する。
-// 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → プロジェクトに追加して Size → Issue field の Priority を Issue ごとに設定 → 全ての Issue から pm-hold を外す(最後)。
+// 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → プロジェクトに追加して Size → Issue field の Priority を Issue ごとに設定(Status は Project #3 の既定 Backlog で管理)。
 // 状態は --state に 1 手ごとに書く。既定は .tmp-create-state.json(--drafts を変えたときは .tmp-create-state-<下書きの場所の名前>.json)。途中で止まったら --apply --resume で続ける。作った Issue は作り直さない。
 // 読みと書きは gh api だけを使う(gh issue create は使わない。Issue Type と関係の API を使うため)。リポジトリは GH_REPO(無ければ GITHUB_REPOSITORY)。
 // 終了コード: 0 = 完了、1 = 検査か実行が失敗(理由を標準エラーに出す)、2 = 使い方の誤り。
@@ -17,7 +17,7 @@ const PRIORITIES = ['Urgent', 'High', 'Medium', 'Low'];
 // Priority は組織の Issue field で、プロジェクトの単一選択ではない(プロジェクトの同名のフィールドは選択肢が空)
 const FIELDS = { Size: SIZES };
 const KEYS = ['draft', 'title', 'type', 'milestone', 'parent', 'blocked_by', 'labels', 'size', 'priority', 'project'];
-const RESERVED = ['pm-hold', 'running', 'failed', 'needs-owner', 'task', 'epic', ...TYPES, ...SIZES, ...PRIORITIES].map((s) => s.toLowerCase());
+const RESERVED = ['needs-owner', 'task', 'epic', ...TYPES, ...SIZES, ...PRIORITIES].map((s) => s.toLowerCase());
 const REF = /#\{\{(\d{3})\}\}/g;
 const HAS_REF = /#\{\{\d{3}\}\}/;
 const FIELD_IN_BODY = /^\s*[#>*-]*\s*(規模|優先度|優先|Size|Priority|Type)\s*[:：]/m;
@@ -227,10 +227,10 @@ function plan({ drafts, sorted, byN, milestones, labels, project, ext }) {
   say(`1. 事前の検査(読みだけ): プロジェクト ${project} の Size の選択肢、組織の Issue field の Priority(${PRIORITIES.join('・')})、Issue Type(${[...new Set(drafts.map((d) => d.type))].join(', ')})`);
   say(`2. ラベルを作る(無い物だけ): ${labels.join(', ')}`);
   say(`3. マイルストーンを作る(無い物だけ): ${[...milestones.keys()].join(' | ')}`);
-  say('4. Issue を作る(依存の順。本文の #{{NNN}} はそのまま。labels に pm-hold を付ける):');
+  say('4. Issue を作る(依存の順。本文の #{{NNN}} はそのまま):');
   for (const n of sorted) {
     const d = byN.get(n);
-    say(`   作る ${n} ${d.type} [${['pm-hold', ...d.labels].join(',')}] ${d.milestone ?? '(マイルストーン無し)'} ${d.title}`);
+    say(`   作る ${n} ${d.type} [${d.labels.join(',')}] ${d.milestone ?? '(マイルストーン無し)'} ${d.title}`);
   }
   const bodies = sorted.filter((n) => HAS_REF.test(byN.get(n).body));
   const descs = [...milestones].filter(([, desc]) => HAS_REF.test(desc)).map(([t]) => t);
@@ -245,7 +245,6 @@ function plan({ drafts, sorted, byN, milestones, labels, project, ext }) {
   for (const n of sorted) say(`   追加 ${n} Size=${byN.get(n).size}`);
   say(`8. Priority を組織の Issue field に設定(Issue ごと): ${sorted.length} 件`);
   for (const n of sorted) say(`   設定 ${n} Priority=${byN.get(n).priority}`);
-  say(`9. 全ての Issue から pm-hold を外す(最後): ${sorted.length} 件`);
   return L.join('\n');
 }
 
@@ -361,7 +360,7 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
   save();
 
   const have = new Set(listAll(`repos/${repo}/labels`).map((l) => l.name));
-  for (const name of ['pm-hold', 'running', 'failed', ...drafts.flatMap((d) => d.labels)]) {
+  for (const name of drafts.flatMap((d) => d.labels)) {
     if (have.has(name)) continue;
     have.add(name);
     api('POST', `repos/${repo}/labels`, { name, color: colors.get(name) ?? 'ededed' });
@@ -375,7 +374,7 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
   for (const n of sorted) {
     if (st.drafts[n]) continue;
     const d = byN.get(n);
-    const body = { title: d.title, body: d.body, type: d.type, labels: ['pm-hold', ...d.labels] };
+    const body = { title: d.title, body: d.body, type: d.type, labels: [...d.labels] };
     if (d.milestone !== null) body.milestone = msNumber.get(d.milestone);
     const r = api('POST', `repos/${repo}/issues`, body);
     st.drafts[n] = { number: r.number, id: r.id, node: r.node_id, type: r.type?.name ?? null };
@@ -433,12 +432,6 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
     mark(k);
   }
 
-  for (const n of sorted) {
-    if (done(`hold:${n}`)) continue;
-    api('DELETE', `repos/${repo}/issues/${st.drafts[n].number}/labels/pm-hold`);
-    mark(`hold:${n}`);
-  }
-
   if (existingFile) appendExisting(existingFile, sorted.map((n) => ({ n, number: st.drafts[n].number, title: byN.get(n).title, type: byN.get(n).type })));
   for (const n of sorted) console.log(`${n} -> #${st.drafts[n].number} ${st.drafts[n].type} ${byN.get(n).title}`);
   console.log(`完了。状態ファイル: ${stateFile}`);
@@ -456,7 +449,7 @@ const ordered = order(drafts);
 if (ordered.cycle) die([`依存(親・blocked by)に循環がある: ${ordered.cycle.join(', ')}`]);
 const sorted = ordered.out;
 const project = drafts[0].project;
-const labels = [...new Set(['pm-hold', 'running', 'failed', ...drafts.flatMap((d) => d.labels)])];
+const labels = [...new Set(drafts.flatMap((d) => d.labels))];
 
 if (!apply) {
   console.log(plan({ drafts, sorted, byN, milestones, labels, project, ext: externalRefs(drafts, milestones, existing) }));

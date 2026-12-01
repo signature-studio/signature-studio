@@ -11,6 +11,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
+export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
 export const MAX_FAILED_ATTEMPTS = 2;
 
 const FAST_TIER_LABELS = new Set(['docs', 'chore', 'copy', 'style']);
@@ -21,10 +22,38 @@ export function countFailedAttempts(comments = []) {
   let count = 0;
   for (const c of comments) {
     const body = typeof c?.body === 'string' ? c.body : '';
+    if (body.includes(SENDBACK_MARKER)) {
+      count = 0;
+      continue;
+    }
     if (body.includes(`${ATTEMPT_MARKER}:failed`)) count++;
     else if (body.startsWith('落ちた:') || body.startsWith('時間切れで取り消された:')) count++;
   }
   return count;
+}
+
+export function extractReviewFeedback(comments = []) {
+  if (!Array.isArray(comments)) return [];
+  const out = [];
+  for (const c of comments) {
+    if (c?.user?.type === 'Bot') continue;
+    const body = typeof c?.body === 'string' ? c.body.trim() : '';
+    if (!body) continue;
+    if (
+      body.startsWith('<!-- project-bridge:') ||
+      body.startsWith('<!-- harness-v2:') ||
+      body.startsWith('落ちた:') ||
+      body.startsWith('時間切れで取り消された:')
+    ) {
+      continue;
+    }
+    out.push({
+      author: c?.user?.login ?? 'reviewer',
+      createdAt: c.created_at ?? c.createdAt ?? '',
+      excerpt: body.split('\n').slice(0, 20).join('\n').slice(0, 1500),
+    });
+  }
+  return out.slice(-5);
 }
 
 export function extractFailedSummaries(comments = []) {
@@ -166,7 +195,9 @@ function main(argv) {
   if (cmd === 'handoff') {
     const [issueNumber = '0', attempt = '2', tier = 'escalated', commentsFile = ''] = rest;
     const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
-    const summaries = extractFailedSummaries(comments).map((s) => `### ${s.createdAt}\n${s.excerpt}`).join('\n\n');
+    const failedText = extractFailedSummaries(comments).map((s) => `### Failed Attempt (${s.createdAt})\n${s.excerpt}`).join('\n\n');
+    const feedbackText = extractReviewFeedback(comments).map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`).join('\n\n');
+    const summaries = [failedText, feedbackText].filter(Boolean).join('\n\n');
     const md = buildHandoffMarkdown({
       issueNumber,
       attempt,

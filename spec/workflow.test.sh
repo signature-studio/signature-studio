@@ -85,6 +85,8 @@ ok "agent-v2: worker skips redundant full rebuild via JUDGE_SKIP_REBUILD=1" \
   "$(grep -c 'JUDGE_SKIP_REBUILD=1' "$WF/agent-v2.yml")" 1
 ok "agent-v2: diff-review runs immutable main checkout" \
   "$(jq -r '.jobs["diff-review"].steps[0].with.ref' "$AJ")" main
+ok "agent-v2: Project-driven issue_comment trigger only (zero ready/pm-hold/running/failed labels or /retry)" \
+  "$(jq -r '[(.on | keys) == ["issue_comment"], (.jobs | tostring | test("--(add|remove)-label|/retry") | not)] | all' "$AJ")" true
 
 # 6. Decoupled CI & Composite Action reuse: zero ss-build endpoint calls; read-endpoint.mjs in setup-r2
 ok "setup-r2 composite action uses tools/harness-v2/read-endpoint.mjs" "$(grep -c 'tools/harness-v2/read-endpoint.mjs' "$ACT/setup-r2/action.yml")" 1
@@ -181,6 +183,9 @@ for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tool
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
 done
 ok "node --test spec/harness-v2.test.mjs" "$(cd "$top" && node --test spec/harness-v2.test.mjs >/dev/null 2>&1; echo $?)" 0
+if [ -d "$top/pm-work/project-bridge/node_modules" ]; then
+  ok "node --test spec/project-bridge.test.mjs" "$(cd "$top" && node --test spec/project-bridge.test.mjs >/dev/null 2>&1; echo $?)" 0
+fi
 ok "node --test spec/perf-gate.test.mjs" "$(cd "$top" && node --test spec/perf-gate.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node --test spec/ab-gates.test.mjs" "$(cd "$top" && node --test spec/ab-gates.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node --test tools/e2e/test/*.test.mjs" "$(cd "$top" && node --test tools/e2e/test/*.test.mjs >/dev/null 2>&1; echo $?)" 0
