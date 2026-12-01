@@ -56,6 +56,7 @@ export default {
       rows.push({ code, error: why });
       notes.push(`${code}: ${why}`);
       log(notes.at(-1));
+      if (code === LANGUAGES.at(-1)) return;
       await page.reload({ waitUntil: 'load', timeout: 120000 });
       await startDefault(guest, log);
     };

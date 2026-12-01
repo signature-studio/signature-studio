@@ -10,11 +10,11 @@ const MAX_DETAILS = 40;
 
 /**
  * Returns true if a Playwright `requestfailed` event should count toward `failedRequests`.
- * Intentional `page.reload()` / navigation aborts background lazy `/assets/` and `/_wv2/` prefetches with `net::ERR_ABORTED`;
+ * Intentional `page.reload()` / navigation aborts background lazy `/assets/`, `/_wv2/` prefetches, and `/__perf` beacons with `net::ERR_ABORTED`;
  * HTTP 4xx/5xx responses are still caught by `page.on('response')`, and real network/CSP errors or non-asset aborts still fail.
  */
 export function shouldCountRequestFailed({ url = '', errorText = '' } = {}) {
-  if (errorText === 'net::ERR_ABORTED' && /\/(assets|_wv2)\//.test(String(url))) return false;
+  if (errorText === 'net::ERR_ABORTED' && /(\/(assets|_wv2)\/|\/__perf(\?|$))/.test(String(url))) return false;
   return true;
 }
 
