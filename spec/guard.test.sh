@@ -48,6 +48,9 @@ done
 { cat "$L/good-app.yml"; echo "      - uses: ./.github/actions/setup-r2"; } > "$L/w/app-ci.yml"; ok "deploy-lint: mutable ./ local action fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 { cat "$L/good-app.yml"; echo "      - uses: ./.github/workflows/other.yml"; } > "$L/w/app-ci.yml"; ok "deploy-lint: reusable workflow call fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 { cat "$L/good-app.yml"; printf '    permissions:\n      issues: write\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: issues: write permission fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions:\n      checks: write\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: checks: write permission fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions: write-all\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: permissions: write-all fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions: { contents: write }\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: flow-style permissions write fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 cp "$L/good-agent.yml" "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 branch push passes" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 0
 { cat "$L/good-agent.yml"; echo "      - run: git push origin HEAD:main"; } > "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 direct push to main fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
 cp "$L/good-app.yml" "$L/x/unknown.yml"; ok "deploy-lint: unknown workflow name fails" "$(rc bash "$g/deploy-lint.sh" "$L/x/unknown.yml")" 1

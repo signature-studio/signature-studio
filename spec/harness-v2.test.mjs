@@ -988,6 +988,42 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
     ],
   });
   assert.equal(waitOtherPending.action, 'wait');
+
+  // Plain CodeQL required via required_status_checks (without code_scanning rule) still arms auto-merge
+  const requiredCodeQlOnly = extractEnforcedBranchChecks([
+    { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CodeQL' }] } },
+  ]);
+  const armPlainRequiredCodeQl = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      { id: 99, name: 'CodeQL', status: 'in_progress', conclusion: null },
+    ],
+    enforcedChecks: requiredCodeQlOnly,
+  });
+  assert.equal(armPlainRequiredCodeQl.action, 'arm-auto');
+
+  // Enforced context in requiredContexts that has NO check run yet MUST wait (never merge-now)
+  const waitAbsentEnforced = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+    ],
+    enforcedChecks: {
+      hasCodeScanningCodeQl: false,
+      requiredContexts: new Set([CHECK_TIER0, 'Analyze (rust)']),
+    },
+  });
+  assert.equal(waitAbsentEnforced.action, 'wait');
+  assert.ok(waitAbsentEnforced.pending?.includes('Analyze (rust)'));
 });
 
 test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement, and single-line accept block', () => {

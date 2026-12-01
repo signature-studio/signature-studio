@@ -194,9 +194,9 @@ export function evaluateAutoMerge({
     if (run.status !== 'completed') {
       if (isCodeQlCheck(name)) {
         const isMatrixAnalyze = /^Analyze \([^)]+\)$/i.test(String(name).trim());
-        const enforced = isMatrixAnalyze
-          ? Boolean(enforcedChecks?.requiredContexts?.has(name))
-          : Boolean(enforcedChecks?.hasCodeScanningCodeQl);
+        const enforced =
+          Boolean(enforcedChecks?.requiredContexts?.has(name)) ||
+          (!isMatrixAnalyze && Boolean(enforcedChecks?.hasCodeScanningCodeQl));
         if (enforced) pendingCodeQl.push(name);
         else pendingNonCodeQl.push(name);
       } else {
@@ -204,6 +204,12 @@ export function evaluateAutoMerge({
       }
     } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
       failing.push(`${name}=${run.conclusion}`);
+    }
+  }
+
+  for (const ctx of enforcedChecks?.requiredContexts ?? []) {
+    if (ctx && ctx !== selfCheckName && !latest.has(ctx)) {
+      pendingNonCodeQl.push(ctx);
     }
   }
 

@@ -124,6 +124,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -o pipefail
           mkdir -p "$RUNNER_TEMP/out"
           gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
           gh api --paginate "repos/$GH_REPO/issues/$ISSUE/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments.json"
@@ -147,10 +148,10 @@ jobs:
           if git fetch origin "refs/heads/agent/issue-$ISSUE:refs/remotes/origin/agent/issue-$ISSUE" 2>/dev/null; then
             git merge --no-edit --no-gpg-sign "origin/agent/issue-$ISSUE" || { git merge --abort; git checkout -B "agent/issue-$ISSUE" origin/main; }
           fi
-          pr_num=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty' || true)
+          pr_num=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty')
           echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
           if [ -n "$pr_num" ]; then
-            gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json" || echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
+            gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json"
           fi
           if [ "$attempts" -gt 0 ] || [ "$(node tools/harness-v2/model-router.mjs should-handoff "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json")" = "true" ]; then
             node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
