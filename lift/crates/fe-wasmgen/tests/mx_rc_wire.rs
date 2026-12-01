@@ -686,6 +686,21 @@ fn rc_wiring_matches_the_host_cpu() {
     let (mut fast_total, mut cmp_total) = (0usize, 0usize);
     for c in cases() {
         let mut code: Vec<u8> = vec![0x0f, 0x10, 0x01, 0x0f, 0x10, 0x49, 0x10];
+        // Packed binary ops without stmxcsr take the direct WASM SIMD fast path when (mxcsr & 0x7f80) == 0x1f80;
+        // add a never-taken stmxcsr (r8 == 0) so this test continues to exercise the exact MX_PK_*_OK_* window path.
+        if matches!(
+            c.cls,
+            Cls::P32Add
+                | Cls::P32Sub
+                | Cls::P32Mul
+                | Cls::P32Div
+                | Cls::P64Add
+                | Cls::P64Sub
+                | Cls::P64Mul
+                | Cls::P64Div
+        ) {
+            code.extend_from_slice(&[0x4d, 0x85, 0xc0, 0x74, 0x03, 0x0f, 0xae, 0x1a]);
+        }
         code.extend_from_slice(&c.insn);
         code.extend_from_slice(&[0x0f, 0x11, 0x02, 0xc3]);
         let mut ci: HashMap<String, String> = HashMap::new();
@@ -806,4 +821,188 @@ fn rc_wiring_matches_the_host_cpu() {
     eprintln!("mx_rc_wire: {} instruction forms x 7 MXCSR states x {} inputs; {} compiled-path results compared with the host CPU", cases().len(), ins.len(), cmp_total);
     let _ = fast_total;
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn packed_simd_fast_path_without_stmxcsr() {
+    if !have("node") {
+        eprintln!("SKIPPED node: not installed");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("fe-wasmgen-pkfast-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Normal & zero audio-range inputs (no FTZ/DAZ denormals, no NaN payload divergence)
+    let mut ins: Vec<[u8; 32]> = Vec::new();
+    let f32_vals: &[f32] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.25,
+        -0.75,
+        1e-20,
+        -1e-20,
+        1e10,
+        -1e10,
+        std::f32::consts::PI,
+        42.5,
+    ];
+    for i in 0..f32_vals.len() {
+        let mut b = [0u8; 32];
+        for l in 0..4 {
+            let a = f32_vals[(i + l) % f32_vals.len()];
+            let c = f32_vals[(i * 3 + l + 2) % f32_vals.len()];
+            b[4 * l..4 * l + 4].copy_from_slice(&a.to_bits().to_le_bytes());
+            b[16 + 4 * l..16 + 4 * l + 4].copy_from_slice(&c.to_bits().to_le_bytes());
+        }
+        ins.push(b);
+    }
+    let f64_vals: &[f64] = &[0.0, -0.0, 1.0, -1.0, 0.5, -2.25, 1e-100, -1e100];
+    for i in 0..f64_vals.len() {
+        let mut b = [0u8; 32];
+        for l in 0..2 {
+            let a = f64_vals[(i + l) % f64_vals.len()];
+            let c = f64_vals[(i * 3 + l + 1) % f64_vals.len()];
+            b[8 * l..8 * l + 8].copy_from_slice(&a.to_bits().to_le_bytes());
+            b[16 + 8 * l..16 + 8 * l + 8].copy_from_slice(&c.to_bits().to_le_bytes());
+        }
+        ins.push(b);
+    }
+    let flat: Vec<u8> = ins.iter().flat_map(|b| b.iter().copied()).collect();
+    let inp = dir.join("in.bin");
+    std::fs::write(&inp, &flat).unwrap();
+    let js = dir.join("run.cjs");
+    std::fs::write(&js, JS).unwrap();
+
+    let packed_cases: Vec<Case> = cases()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c.cls,
+                Cls::P32Add
+                    | Cls::P32Sub
+                    | Cls::P32Mul
+                    | Cls::P32Div
+                    | Cls::P64Add
+                    | Cls::P64Sub
+                    | Cls::P64Mul
+                    | Cls::P64Div
+            )
+        })
+        .collect();
+
+    for c in packed_cases {
+        let mut code: Vec<u8> = vec![0x0f, 0x10, 0x01, 0x0f, 0x10, 0x49, 0x10];
+        code.extend_from_slice(&c.insn);
+        code.extend_from_slice(&[0x0f, 0x11, 0x02, 0xc3]);
+        let mut ci: HashMap<String, String> = HashMap::new();
+        ci.insert("dummy".into(), "fle_imp_dummy".into());
+        let conf = Config {
+            hybrid_r: Some(0x2000),
+            tls_ctx: Some(0x2000),
+            hybrid_x: Some(0x2200),
+            hybrid_mx: Some((0x3000, 0x3100)),
+            c_imports: Some(ci),
+            mem_import: Some(("c".into(), "memory".into())),
+            teb: Some(0x1000),
+            ..Config::default()
+        };
+        let comp = compile(&pe(&code), &[], &[], &conf).unwrap();
+        let w = dir.join(format!("{}.wasm", c.name));
+        std::fs::write(&w, &comp.wasm).unwrap();
+        if have("wasm-validate") {
+            let o = Command::new("wasm-validate")
+                .arg("--enable-all")
+                .arg(&w)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}: wasm-validate failed", c.name);
+        }
+
+        // 1) All 6 exceptions masked + RC=0 -> zero slow-path calls (even with PE=0 or FTZ/DAZ!)
+        for mx in ["1f80", "1fa0", "9f80", "9fe0"] {
+            let outp = dir.join("out.bin");
+            let o = Command::new("node")
+                .arg(&js)
+                .arg(&w)
+                .arg(&inp)
+                .arg(&outp)
+                .arg(mx)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{} / {mx}: {}",
+                c.name,
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let sl = std::fs::read(dir.join("out.bin.slow")).unwrap();
+            assert!(
+                sl.iter().all(|&s| s == 0),
+                "{} / {mx}: expected 0 slow-path calls in packed fast path, got {}",
+                c.name,
+                sl.iter().filter(|&&s| s != 0).count()
+            );
+            let got = std::fs::read(&outp).unwrap();
+            for (k, b) in ins.iter().enumerate() {
+                // Skip non-matching width batch (first 12 are f32, rest are f64) so div-by-zero NaN payload isn't compared
+                let is_f64 = matches!(c.cls, Cls::P64Add | Cls::P64Sub | Cls::P64Mul | Cls::P64Div);
+                if (is_f64 && k < 12) || (!is_f64 && k >= 12) {
+                    continue;
+                }
+                if matches!(c.cls, Cls::P32Div | Cls::P64Div) {
+                    // Skip lanes with zero divisor (0/0 -> NaN canonicalization)
+                    let has_zero_div = if is_f64 {
+                        (0..2).any(|l| (l64(&b[16..], l) << 1) == 0)
+                    } else {
+                        (0..4).any(|l| (l32(&b[16..], l) << 1) == 0)
+                    };
+                    if has_zero_div {
+                        continue;
+                    }
+                }
+                let a: __m128 = unsafe { std::mem::transmute::<[u8; 16], __m128>(b[..16].try_into().unwrap()) };
+                let bb: __m128 = unsafe { std::mem::transmute::<[u8; 16], __m128>(b[16..].try_into().unwrap()) };
+                let want: [u8; 16] = unsafe {
+                    let v = 0x1f80u32;
+                    std::arch::asm!("ldmxcsr [{0}]", in(reg) &v, options(nostack));
+                    std::mem::transmute::<__m128, [u8; 16]>((c.host)(a, bb))
+                };
+                let g: [u8; 16] = got[16 * k..16 * k + 16].try_into().unwrap();
+                assert_eq!(
+                    g, want,
+                    "{} / {mx} input #{k}: got {:02x?} want {:02x?}",
+                    c.name, g, want
+                );
+            }
+        }
+
+        // 2) Unmasked exception (IM=0: 0x1f00) or RC!=0 with PE=0 (0xff80) -> MUST fall back to slow path on every call
+        for mx in ["1f00", "ff80"] {
+            let outp = dir.join("out.bin");
+            let o = Command::new("node")
+                .arg(&js)
+                .arg(&w)
+                .arg(&inp)
+                .arg(&outp)
+                .arg(mx)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{} / {mx}: {}",
+                c.name,
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let sl = std::fs::read(dir.join("out.bin.slow")).unwrap();
+            assert!(
+                sl.iter().all(|&s| s == 1),
+                "{} / {mx}: expected slow path on every call when unmasked/RC!=0, got {}/{}",
+                c.name,
+                sl.iter().filter(|&&s| s != 0).count(),
+                sl.len()
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

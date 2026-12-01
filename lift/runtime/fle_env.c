@@ -276,14 +276,22 @@ static uint16_t *expand_units(const char *api, const uint16_t *s, size_t sl, siz
     return out;
 }
 
+extern uint32_t fle_sys_nproc(void) __attribute__((weak));
+
 static void env_boot(void)
 {
     size_t i;
+    char nproc_buf[16];
     env_booted = 1;
     for (i = 0; i < sizeof env_std / sizeof env_std[0]; i++) {
+        const char *val = env_std[i].value;
         size_t nl = strlen(env_std[i].name);
         uint16_t *n = fle_w_from_ascii(env_std[i].name);
-        env_store(n, nl, fle_w_from_ascii(env_std[i].value));
+        if (fle_sys_nproc && strcmp(env_std[i].name, "NUMBER_OF_PROCESSORS") == 0) {
+            snprintf(nproc_buf, sizeof nproc_buf, "%u", (unsigned)fle_sys_nproc());
+            val = nproc_buf;
+        }
+        env_store(n, nl, fle_w_from_ascii(val));
     }
 }
 

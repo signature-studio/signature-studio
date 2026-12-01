@@ -13,9 +13,9 @@
 
 #include "fle_sys.h"
 
-/* Setting: the one logical processor of the environment (decision 0017: one guest thread). It is the system
- * affinity mask here, the initial process affinity mask, and the processor mask of every record that
- * GetLogicalProcessorInformation returns; fle_sys.c reports the same bit as dwActiveProcessorMask. */
+/* Default fallback processor mask when emscripten_num_logical_cores() is unavailable (4 logical cores).
+ * Runtime callers query fle_sys_proc_mask() (clamped to [2, 8] logical cores) so GetSystemInfo,
+ * GetLogicalProcessorInformation, and GetProcessAffinityMask stay consistent. */
 #define FLE_SYSINFO_PROC_MASK UINT64_C(15)
 
 /* MEMORYSTATUS on x64 (MSDN: MEMORYSTATUS): DWORD dwLength, DWORD dwMemoryLoad and six SIZE_T members, 56 bytes.

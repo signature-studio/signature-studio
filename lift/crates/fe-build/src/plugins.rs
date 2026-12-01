@@ -13,6 +13,7 @@ use std::path::Path;
 pub const PLUGINS_DIR: &str = "lift/plugins";
 pub const OUT_DIR: &str = "lift/out-app/plugins";
 const HOST_DIR: &str = "lift/out-app/host";
+const HOST_EXTRA_DIR: &str = "lift/out-app/host-extra";
 const GUEST_ROOT: &str = "C:\\Program Files\\Image-Line\\FL Studio 21\\";
 const SEED_ROOT: &str = "lift/out-idle1/inputs/install";
 const EXTRA_IMPORTS: &str = "lift/harness/seeds/ship6-imports.txt";
@@ -75,6 +76,7 @@ const PLUGIN_DB_NODE_NFO: [(&str, &str); 9] = [
 ];
 const PLUGIN_DB_SIMPLE_DIR: &str = "resources/Data/System/Plugin databases/Plugin database (simple)";
 const PLUGIN_DB_DEFAULT_GEN_DIR: &str = "resources/Data/System/Default/Installed plugins/Generators/Fruity";
+const PLUGIN_DB_THUMBNAILS_DIR: &str = "resources/System/Config/Thumbnails";
 const PLUGIN_DB_HOST: &str = "lift/out-plugindb";
 const FIXED_SEED_ARGS: &str = "lift/harness/web/seed.args";
 const FIXED_MODULES: &str = "lift/harness/b2d2/modules.tsv";
@@ -814,6 +816,16 @@ pub fn build_fruity_fst(name: &str) -> Vec<u8> {
     out
 }
 
+/// Formats a favorite `.nfo` descriptor for a classic Fruity plugin (`Plugin database\Effects\Classic\<Name>.nfo`).
+/// Emits `Bitmap=<Name>.png` (matching stock FL Studio `.nfo` files) when a sibling thumbnail PNG is present.
+pub fn format_classic_fav_nfo(name: &str, has_bitmap: bool) -> String {
+    if has_bitmap {
+        format!("Bitmap={name}.png\r\nTip={name}\r\n")
+    } else {
+        format!("Tip={name}\r\n")
+    }
+}
+
 /// Formats an authentic FL Studio `fileversion=2` `.nfo` descriptor for `Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\`.
 pub fn format_installed_nfo(
     name: &str,
@@ -859,6 +871,40 @@ struct SimplePreset {
     fst_host: String,
     nfo_host: Option<String>,
     png_host: Option<String>,
+}
+
+/// Indexes `resources/System/Config/Thumbnails/*.png` by lowercase plugin name stem so classic Fruity plugins
+/// absent from `Plugin database (simple)` still ship authentic Plugin Picker thumbnails.
+/// Checks both `host_dir` (`lift/out-app/host`) and `host_extra_dir` (`lift/out-app/host-extra`, where CI
+/// extracts `ci/resources-prefixes.txt`), returning `(host_rel_or_empty, full_src_path)`.
+fn scan_config_thumbnails(
+    host_dir: &str,
+    host_extra_dir: &str,
+) -> Result<BTreeMap<String, (Option<String>, String)>, String> {
+    let mut map = BTreeMap::new();
+    for (base, is_host) in [(host_dir, true), (host_extra_dir, false)] {
+        let thumb_root = Path::new(base).join(PLUGIN_DB_THUMBNAILS_DIR);
+        if !thumb_root.is_dir() {
+            continue;
+        }
+        let mut entries: Vec<String> = fs::read_dir(&thumb_root)
+            .map_err(|e| format!("{}: {e}", thumb_root.display()))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        entries.sort();
+        for fname in entries {
+            let lower = fname.to_ascii_lowercase();
+            if let Some(stem) = lower.strip_suffix(".png") {
+                let rel = format!("{PLUGIN_DB_THUMBNAILS_DIR}/{fname}");
+                let full = format!("{base}/{rel}");
+                map.entry(stem.to_string())
+                    .or_insert_with(|| (if is_host { Some(rel) } else { None }, full));
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// Indexes categorized `.fst`/`.nfo`/`.png` presets from `Plugin database (simple)` in the extracted host tree.
@@ -1059,8 +1105,30 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
     }
 
     let simple = scan_simple_plugin_db(HOST_DIR)?;
+    let thumbnails = scan_config_thumbnails(HOST_DIR, HOST_EXTRA_DIR)?;
     let entries = collect_plugin_db_entries(dlls)?;
     let mut subcat_nfos = BTreeSet::new();
+    let resolve_thumb = |name: &str| -> Result<Option<String>, String> {
+        let Some((host_rel, src_full)) = thumbnails.get(&name.to_ascii_lowercase()) else {
+            return Ok(None);
+        };
+        if let Some(rel) = host_rel {
+            return Ok(Some(rel.clone()));
+        }
+        let fname = Path::new(src_full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("bad thumbnail path: {src_full}"))?;
+        let dst_rel = format!("{PLUGIN_DB_HOST}/thumbs/{fname}");
+        let dst_full = format!("{HOST_DIR}/{dst_rel}");
+        if let Some(parent) = Path::new(&dst_full).parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        if !Path::new(&dst_full).exists() {
+            fs::copy(src_full, &dst_full).map_err(|e| format!("{src_full} -> {dst_full}: {e}"))?;
+        }
+        Ok(Some(dst_rel))
+    };
 
     for entry in &entries {
         let key = (entry.category.clone(), entry.name.clone());
@@ -1101,6 +1169,8 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             }
             if let Some(ref png) = s.png_host {
                 push_row(&format!("{fav_prefix}.png"), png)?;
+            } else if let Some(thumb) = resolve_thumb(&entry.name)? {
+                push_row(&format!("{fav_prefix}.png"), &thumb)?;
             }
             subcat_nfos.insert((entry.category.clone(), subcat.to_string()));
         } else if entry.format == "Fruity" {
@@ -1109,10 +1179,14 @@ fn plugin_db_rows(dlls: &[Dll]) -> Result<Vec<String>, String> {
             if let Some(parent) = Path::new(&full_nfo).parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            write(&full_nfo, &format!("Tip={}\r\n", entry.name))?;
+            let thumb = resolve_thumb(&entry.name)?;
+            write(&full_nfo, &format_classic_fav_nfo(&entry.name, thumb.is_some()))?;
             let fav_prefix = format!("{}\\{subcat}\\{}", entry.category, entry.name);
             push_row(&format!("{fav_prefix}.fst"), &fst_host_rel)?;
             push_row(&format!("{fav_prefix}.nfo"), &fav_nfo)?;
+            if let Some(thumb) = thumb {
+                push_row(&format!("{fav_prefix}.png"), &thumb)?;
+            }
         }
 
         // 2) Installed tree (`Plugin database\Installed\{Effects,Generators}\{Fruity,VST3}\<Name>.{fst,nfo}`)
@@ -2177,5 +2251,40 @@ mod tests {
         assert!(gen_vst3.contains("ps_file_plugclass_0=8\r\n"));
         assert!(gen_vst3.contains("ps_file_type_0=2\r\n"));
         assert!(gen_vst3.contains("ps_file_bitsize_0=64\r\n"));
+    }
+
+    #[test]
+    fn scan_config_thumbnails_indexes_classic_effect_pngs_case_insensitively() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.tmp-config-thumbs");
+        let _scratch = Scratch::new(root);
+        let host = format!("{root}/host");
+        let extra = format!("{root}/host-extra");
+        // Absent directories -> empty map (no error).
+        assert!(scan_config_thumbnails(&host, &extra).unwrap().is_empty());
+        let host_dir = Path::new(&host).join(PLUGIN_DB_THUMBNAILS_DIR);
+        let extra_dir = Path::new(&extra).join(PLUGIN_DB_THUMBNAILS_DIR);
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::write(host_dir.join("Fruity Delay.png"), b"png-delay").unwrap();
+        fs::write(extra_dir.join("Fruity 7 Band EQ.PNG"), b"png-eq").unwrap();
+        fs::write(extra_dir.join("readme.txt"), b"ignore").unwrap();
+        let thumbs = scan_config_thumbnails(&host, &extra).unwrap();
+        assert_eq!(thumbs.len(), 2);
+        assert_eq!(
+            thumbs.get("fruity delay").and_then(|(r, _)| r.as_deref()),
+            Some("resources/System/Config/Thumbnails/Fruity Delay.png")
+        );
+        let (eq_rel, eq_full) = thumbs.get("fruity 7 band eq").unwrap();
+        assert!(eq_rel.is_none());
+        assert!(eq_full.ends_with("resources/System/Config/Thumbnails/Fruity 7 Band EQ.PNG"));
+        assert!(!thumbs.contains_key("readme"));
+    }
+
+    #[test]
+    fn format_classic_fav_nfo_includes_bitmap_line_when_thumbnail_present() {
+        let with_thumb = format_classic_fav_nfo("Fruity Delay", true);
+        assert_eq!(with_thumb, "Bitmap=Fruity Delay.png\r\nTip=Fruity Delay\r\n");
+        let without_thumb = format_classic_fav_nfo("Fruity Delay", false);
+        assert_eq!(without_thumb, "Tip=Fruity Delay\r\n");
     }
 }

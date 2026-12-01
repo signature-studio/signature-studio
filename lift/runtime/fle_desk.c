@@ -636,6 +636,8 @@ typedef struct {
 } su_entry;
 static su_entry su_list[FLE_SCENE_MAX_WINDOWS];
 static unsigned n_su;
+static fle_scene_scroll pend_scrolls[FLE_SCENE_MAX_SCROLLS];
+static unsigned n_pend_scrolls;
 static int scene_whole = 1;
 static int scene_layout_dirty = 1;
 /* What the browser holds of each window's surface, byte for byte (B, G, R, X as the surface has them): a written rectangle whose pixels are the ones the browser already has is not reported (the idle redraw of the main form writes
@@ -688,6 +690,19 @@ static int sh_get(const dwin *c, uint32_t **out)
     n_sh++;
     return 1;
 }
+static void sh_move_rect(uint32_t *sh, uint32_t sw, int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t dx, int32_t dy)
+{
+    size_t row_bytes = (size_t)(x1 - x0) * 4u;
+
+    if (dy > 0) {
+        for (int32_t y = y1 - 1; y >= y0; y--)
+            memmove(sh + (size_t)y * sw + (size_t)x0, sh + (size_t)(y - dy) * sw + (size_t)(x0 - dx), row_bytes);
+    } else {
+        for (int32_t y = y0; y < y1; y++)
+            memmove(sh + (size_t)y * sw + (size_t)x0, sh + (size_t)(y - dy) * sw + (size_t)(x0 - dx), row_bytes);
+    }
+}
+
 /* compares a written rectangle of the surface with the shadow, brings the shadow up to date, and splits vertically across >= 24 unchanged rows when update slots allow (avoids uploading huge unchanged bands between topbar and mixer meters) */
 #define SH_BAND_SPLIT_GAP 24
 static unsigned sh_trim_bands(const dwin *c, uint32_t *sh, const fle_desk_rect *r, fle_desk_rect *out, unsigned max_out)
@@ -695,8 +710,43 @@ static unsigned sh_trim_bands(const dwin *c, uint32_t *sh, const fle_desk_rect *
     unsigned n = 0;
     int active = 0, gap = 0;
     int32_t cx0 = r->x1, cy0 = r->y1, cx1 = r->x0, cy1 = r->y0;
+    int32_t rw = r->x1 - r->x0, rh = r->y1 - r->y0;
 
     if (max_out == 0) max_out = 1u;
+    /* 32-point spread probe (4 rows x 8 cols): when a large rect is densely changed (fullscreen glass blur/fade
+     * or full repaint), skip redundant per-row edge scanning and bulk-copy directly into the shadow snapshot. */
+    if (rh >= 32 && rw >= 64) {
+        int diff_rows = 0, diff_pts = 0;
+
+        for (int pi = 0; pi < 4; pi++) {
+            int32_t y = r->y0 + (rh * (2 * pi + 1)) / 8;
+            const uint32_t *s = (const uint32_t *)(const void *)(c->surf->bits + (size_t)y * c->surf->stride);
+            const uint32_t *d = sh + (size_t)y * c->w;
+            int row_hit = 0;
+
+            for (int pj = 0; pj < 8; pj++) {
+                int32_t x = r->x0 + (rw * (2 * pj + 1)) / 16;
+
+                if (d[x] != s[x]) {
+                    diff_pts++;
+                    row_hit = 1;
+                }
+            }
+            diff_rows += row_hit;
+        }
+        if (diff_rows >= 3 && diff_pts >= 16) {
+            if (r->x0 == 0 && r->x1 == (int32_t)c->w && c->surf->stride == (size_t)c->w * 4u) {
+                memcpy(sh + (size_t)r->y0 * c->w, c->surf->bits + (size_t)r->y0 * c->surf->stride, (size_t)rh * (size_t)c->w * 4u);
+            } else {
+                size_t row_bytes = (size_t)rw * 4u;
+
+                for (int32_t y = r->y0; y < r->y1; y++)
+                    memcpy(sh + (size_t)y * c->w + (size_t)r->x0, c->surf->bits + (size_t)y * c->surf->stride + (size_t)r->x0 * 4u, row_bytes);
+            }
+            out[0] = *r;
+            return 1u;
+        }
+    }
     for (int32_t y = r->y0; y < r->y1; y++) {
         const uint32_t *s = (const uint32_t *)(const void *)(c->surf->bits + (size_t)y * c->surf->stride);
         uint32_t *d = sh + (size_t)y * c->w;
@@ -813,11 +863,60 @@ static void scene_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_
     n_su++;
 }
 
+int fle_desk_scrolled(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t dx, int64_t dy)
+{
+    unsigned si, i;
+
+    if (!scene_on || scene_whole || need_full) return 0;
+    if ((dx == 0 && dy == 0) || x0 >= x1 || y0 >= y1) return 0;
+    if (n_pend_scrolls >= FLE_SCENE_MAX_SCROLLS) return 0;
+    si = sh_find(lid);
+    if (si == n_sh) return 0;
+    if (x0 < 0 || y0 < 0 || x1 > (int64_t)sh_w[si] || y1 > (int64_t)sh_h[si]) return 0;
+    if (x0 - dx < 0 || y0 - dy < 0 || x1 - dx > (int64_t)sh_w[si] || y1 - dy > (int64_t)sh_h[si]) return 0;
+    /* Preserve pixel-exactness when a prior un-uploaded write overlaps the scroll source:
+     * any destination pixels whose source was already dirty in su_list must also be marked dirty. */
+    for (i = 0; i < n_su; i++) {
+        if (su_list[i].lid == lid) {
+            su_entry *e = &su_list[i];
+            unsigned old_n = e->n;
+            fle_desk_rect old_r[SCENE_WIN_MAX_RECTS];
+
+            memcpy(old_r, e->r, old_n * sizeof old_r[0]);
+            for (unsigned k = 0; k < old_n; k++) {
+                int64_t mx0 = (int64_t)old_r[k].x0 + dx;
+                int64_t my0 = (int64_t)old_r[k].y0 + dy;
+                int64_t mx1 = (int64_t)old_r[k].x1 + dx;
+                int64_t my1 = (int64_t)old_r[k].y1 + dy;
+
+                if (mx0 < x0) mx0 = x0;
+                if (my0 < y0) my0 = y0;
+                if (mx1 > x1) mx1 = x1;
+                if (my1 > y1) my1 = y1;
+                if (mx0 < mx1 && my0 < my1)
+                    scene_rect_add(e->r, &e->n, (int32_t)mx0, (int32_t)my0, (int32_t)mx1, (int32_t)my1);
+            }
+            break;
+        }
+    }
+    pend_scrolls[n_pend_scrolls].lid = lid;
+    pend_scrolls[n_pend_scrolls].x0 = (int32_t)x0;
+    pend_scrolls[n_pend_scrolls].y0 = (int32_t)y0;
+    pend_scrolls[n_pend_scrolls].x1 = (int32_t)x1;
+    pend_scrolls[n_pend_scrolls].y1 = (int32_t)y1;
+    pend_scrolls[n_pend_scrolls].dx = (int32_t)dx;
+    pend_scrolls[n_pend_scrolls].dy = (int32_t)dy;
+    n_pend_scrolls++;
+    wrote_calls++;
+    return 1;
+}
+
 EMSCRIPTEN_KEEPALIVE void fle_desk_scene_mode(int on)
 {
     scene_on = on != 0;
     scene_whole = 1;
     n_su = 0;
+    n_pend_scrolls = 0;
     nprev = 0;
     need_full = 1;
 }
@@ -831,14 +930,14 @@ void fle_desk_mark_dirty(void)
 
 EMSCRIPTEN_KEEPALIVE int fle_desk_scene_dirty(void)
 {
-    if (!(n_su != 0 || scene_layout_dirty || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
+    if (!(n_su != 0 || n_pend_scrolls != 0 || scene_layout_dirty || scene_whole || need_full || W_ != fle_screen_w() || H_ != fle_screen_h())) return 0;
     if ((fle_win_paint_active && fle_win_paint_active()) || (fle_win_has_unc_paint && fle_win_has_unc_paint())) return 2;
     return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
 {
-    unsigned i, j, nu = 0;
+    unsigned i, j, nu = 0, ns = 0;
     int changed = 0, whole = 0;
 
     scene_layout_dirty = 0;
@@ -857,6 +956,7 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
         scene_whole = 0;
         nprev = 0;
         n_su = 0;
+        n_pend_scrolls = 0;
         while (n_sh) sh_drop(n_sh - 1);     /* the browser starts again: every window is sent whole */
     }
     gather();
@@ -930,6 +1030,19 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
                 nu++;
             }
         } else {
+            /* Apply any pending GPU scroll shifts to the shadow snapshot first (under !gate.busy) so sh stays
+             * byte-identical to what desk-gl.ts produces via gl.blitFramebuffer before uploading su_list diffs. */
+            if (sh != NULL && n_pend_scrolls > 0u) {
+                for (unsigned sk = 0; sk < n_pend_scrolls; sk++) {
+                    const fle_scene_scroll *ps = &pend_scrolls[sk];
+
+                    if (ps->lid != c->lid) continue;
+                    if (ps->x0 < 0 || ps->y0 < 0 || ps->x1 > (int32_t)c->w || ps->y1 > (int32_t)c->h) continue;
+                    if (ps->x0 - ps->dx < 0 || ps->y0 - ps->dy < 0 || ps->x1 - ps->dx > (int32_t)c->w || ps->y1 - ps->dy > (int32_t)c->h) continue;
+                    sh_move_rect(sh, c->w, ps->x0, ps->y0, ps->x1, ps->y1, ps->dx, ps->dy);
+                    if (ns < FLE_SCENE_MAX_SCROLLS) sc.scrolls[ns++] = *ps;
+                }
+            }
             for (j = 0; j < n_su; j++)
                 if (su_list[j].lid == c->lid) {
                     const su_entry *e = &su_list[j];
@@ -973,10 +1086,12 @@ EMSCRIPTEN_KEEPALIVE const fle_scene *fle_desk_scene(void)
         }
     }
     n_su = 0;
+    n_pend_scrolls = 0;
     sc.n_windows = ncur;
     sc.n_updates = nu;
+    sc.n_scrolls = ns;
     sc.flags = (whole ? FLE_SCENE_FLAG_WHOLE : 0u) | (changed ? FLE_SCENE_FLAG_CHANGED : 0u);
-    if (nu || changed || whole) sc.gen++;
+    if (nu || ns || changed || whole) sc.gen++;
     memcpy(prev, cur, ncur * sizeof cur[0]);
     nprev = ncur;
     return &sc;

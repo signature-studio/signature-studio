@@ -9,9 +9,11 @@ export const SCENE_MAGIC = 0x4e454353; // bytes 'S' 'C' 'E' 'N'
 export const SCENE_VERSION = 2;
 export const SCENE_MAX_WINDOWS = 64;
 export const SCENE_MAX_UPDATES = 64;
-export const SCENE_HEADER_BYTES = 64; // 16 words: magic, version, width, height, gen, n_windows, n_updates, flags, background, reserved[7]
+export const SCENE_MAX_SCROLLS = 16;
+export const SCENE_HEADER_BYTES = 64; // 16 words: magic, version, width, height, gen, n_windows, n_updates, flags, background, n_scrolls, reserved[6]
 export const SCENE_WIN_BYTES = 80; // 20 words: lid, x, y, w, h, bits, stride, layer, alpha, key, fresh, reserved, gx0, gy0, gx1, gy1, cl, ct, cr, cb
 export const SCENE_UPD_BYTES = 20; // 5 words: lid, x0, y0, x1, y1
+export const SCENE_SCROLL_BYTES = 28; // 7 words: lid, x0, y0, x1, y1, dx, dy
 export const SCENE_FLAG_WHOLE = 1;
 export const SCENE_FLAG_CHANGED = 2;
 export const SCENE_LAYERED = 8;
@@ -48,6 +50,15 @@ export interface SceneUpd {
   x1: number;
   y1: number;
 }
+export interface SceneScroll {
+  lid: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  dx: number;
+  dy: number;
+}
 export interface SceneState {
   width: number;
   height: number;
@@ -56,19 +67,18 @@ export interface SceneState {
   background: number;
   windows: SceneWin[];
   updates: SceneUpd[];
+  scrolls: SceneScroll[];
 }
 
 export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | null {
   const base = ptr >>> 0;
   if (base === 0) return null;
-  const dv = new DataView(
-    buffer,
-    base,
-    SCENE_HEADER_BYTES + SCENE_MAX_WINDOWS * SCENE_WIN_BYTES + SCENE_MAX_UPDATES * SCENE_UPD_BYTES,
-  );
+  const baseBytes = SCENE_HEADER_BYTES + SCENE_MAX_WINDOWS * SCENE_WIN_BYTES + SCENE_MAX_UPDATES * SCENE_UPD_BYTES;
+  const dv = new DataView(buffer, base, baseBytes);
   if (dv.getUint32(0, true) !== SCENE_MAGIC || dv.getUint32(4, true) !== SCENE_VERSION) return null;
   const nw = Math.min(dv.getUint32(20, true), SCENE_MAX_WINDOWS),
-    nu = Math.min(dv.getUint32(24, true), SCENE_MAX_UPDATES);
+    nu = Math.min(dv.getUint32(24, true), SCENE_MAX_UPDATES),
+    ns = Math.min(dv.getUint32(36, true), SCENE_MAX_SCROLLS);
   const windows: SceneWin[] = [];
   for (let i = 0; i < nw; i++) {
     const b = SCENE_HEADER_BYTES + i * SCENE_WIN_BYTES;
@@ -106,6 +116,22 @@ export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | nu
       y1: dv.getInt32(b + 16, true),
     });
   }
+  const scrolls: SceneScroll[] = [];
+  if (ns > 0 && base + baseBytes + ns * SCENE_SCROLL_BYTES <= buffer.byteLength) {
+    const sdv = new DataView(buffer, base + baseBytes, ns * SCENE_SCROLL_BYTES);
+    for (let i = 0; i < ns; i++) {
+      const b = i * SCENE_SCROLL_BYTES;
+      scrolls.push({
+        lid: sdv.getUint32(b, true),
+        x0: sdv.getInt32(b + 4, true),
+        y0: sdv.getInt32(b + 8, true),
+        x1: sdv.getInt32(b + 12, true),
+        y1: sdv.getInt32(b + 16, true),
+        dx: sdv.getInt32(b + 20, true),
+        dy: sdv.getInt32(b + 24, true),
+      });
+    }
+  }
   return {
     width: dv.getUint32(8, true),
     height: dv.getUint32(12, true),
@@ -114,6 +140,7 @@ export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | nu
     background: dv.getUint32(32, true),
     windows,
     updates,
+    scrolls,
   };
 }
 
@@ -303,6 +330,9 @@ export class GlDeskPresenter implements DeskShow {
   private gl: Gl;
   private loc: Record<string, WebGLUniformLocation | null> = {};
   private texs = new Map<number, Tex>();
+  private readFbo: WebGLFramebuffer | null = null;
+  private drawFbo: WebGLFramebuffer | null = null;
+  private scrollScratch: Tex | null = null;
   private readonly liveSet = new Set<number>();
   private readonly winByLid = new Map<number, SceneWin>();
   private readonly writtenRects: Rect[] = [];
@@ -424,6 +454,18 @@ export class GlDeskPresenter implements DeskShow {
 
   /** the canvas lost its context or got it back empty: every texture is made again and uploaded in full at the next present */
   resync(): void {
+    if (this.readFbo) {
+      this.gl.deleteFramebuffer(this.readFbo);
+      this.readFbo = null;
+    }
+    if (this.drawFbo) {
+      this.gl.deleteFramebuffer(this.drawFbo);
+      this.drawFbo = null;
+    }
+    if (this.scrollScratch) {
+      this.gl.deleteTexture(this.scrollScratch.tex);
+      this.scrollScratch = null;
+    }
     this.texs.clear();
     this.pending = null;
     this.boundTex = null;
@@ -436,6 +478,9 @@ export class GlDeskPresenter implements DeskShow {
     this.lost = lost;
     this.pending = null;
     if (!lost) {
+      this.readFbo = null;
+      this.drawFbo = null;
+      this.scrollScratch = null;
       this.gl = this.surface.getContext('webgl2') as Gl;
       this.build();
       this.texs.clear();
@@ -449,7 +494,73 @@ export class GlDeskPresenter implements DeskShow {
     return this.heap.u8;
   }
 
-  /** Phase 1 (immediate on frame arrival): reads the scene, syncs window textures, uploads dirty rects via texSubImage2D, and queues the scene for rAF-aligned commit(). */
+  /** Shifts scrolled window rectangles purely in GPU VRAM via a reusable scratch texture + two blitFramebuffer passes (spec-compliant: avoids overlapping self-blit feedback loops). */
+  private applyScrolls(sc: SceneState, byLid: Map<number, SceneWin>, whole: boolean, written: Rect[]): void {
+    const gl = this.gl;
+    if (!this.readFbo) {
+      this.readFbo = gl.createFramebuffer();
+      this.stats.glCalls++;
+    }
+    if (!this.drawFbo) {
+      this.drawFbo = gl.createFramebuffer();
+      this.stats.glCalls++;
+    }
+    if (!this.readFbo || !this.drawFbo) return;
+    let blitted = false;
+    for (const s of sc.scrolls) {
+      const w = byLid.get(s.lid),
+        t = this.texs.get(s.lid);
+      if (!w || !t || w.fresh) continue;
+      const cw = s.x1 - s.x0,
+        ch = s.y1 - s.y0;
+      const sx0 = s.x0 - s.dx,
+        sy0 = s.y0 - s.dy,
+        sx1 = s.x1 - s.dx,
+        sy1 = s.y1 - s.dy;
+      if (cw <= 0 || ch <= 0 || s.x0 < 0 || s.y0 < 0 || s.x1 > t.w || s.y1 > t.h) continue;
+      if (sx0 < 0 || sy0 < 0 || sx1 > t.w || sy1 > t.h) continue;
+      if (!this.scrollScratch || this.scrollScratch.w < cw || this.scrollScratch.h < ch) {
+        const sw = Math.max(this.scrollScratch?.w ?? 0, cw);
+        const sh = Math.max(this.scrollScratch?.h ?? 0, ch);
+        if (this.scrollScratch) {
+          gl.deleteTexture(this.scrollScratch.tex);
+          this.stats.glCalls++;
+          if (this.boundTex === this.scrollScratch.tex) this.boundTex = null;
+        }
+        const stex = gl.createTexture() as WebGLTexture;
+        this.stats.glCalls++;
+        this.bindTex(stex);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, sw, sh);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        this.stats.glCalls += 5;
+        this.scrollScratch = { tex: stex, w: sw, h: sh };
+        this.stats.texAllocs++;
+      }
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.readFbo);
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.drawFbo);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.scrollScratch.tex, 0);
+      gl.blitFramebuffer(sx0, sy0, sx1, sy1, 0, 0, cw, ch, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.scrollScratch.tex, 0);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+      gl.blitFramebuffer(0, 0, cw, ch, s.x0, s.y0, s.x1, s.y1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      this.stats.glCalls += 8;
+      blitted = true;
+      if (!whole) written.push({ x0: w.x + s.x0, y0: w.y + s.y0, x1: w.x + s.x1, y1: w.y + s.y1 });
+    }
+    if (blitted) {
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      this.stats.glCalls += 4;
+    }
+  }
+
+  /** Phase 1 (immediate on frame arrival): reads the scene, syncs window textures, applies GPU-side scroll blits, uploads dirty rects via texSubImage2D, and queues the scene for rAF-aligned commit(). */
   upload(): number {
     if (!this.memory() || this.lost) return 0;
     const t0 = this.now();
@@ -467,7 +578,7 @@ export class GlDeskPresenter implements DeskShow {
       this.api.resync();
     }
     const changed = (sc.flags & (SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE)) !== 0;
-    if (sc.updates.length === 0 && !changed && !this.needDraw) return 0;
+    if (sc.updates.length === 0 && sc.scrolls.length === 0 && !changed && !this.needDraw) return 0;
     const whole = !this.partialScissor || this.needDraw || changed || this.arrangementChanged(sc);
     const gl = this.gl;
     const live = this.liveSet;
@@ -508,6 +619,7 @@ export class GlDeskPresenter implements DeskShow {
     for (const w of sc.windows) byLid.set(w.lid, w);
     const written = this.writtenRects;
     written.length = 0;
+    if (sc.scrolls.length > 0) this.applyScrolls(sc, byLid, whole, written);
     for (const u of sc.updates) {
       const w = byLid.get(u.lid),
         t = this.texs.get(u.lid);
@@ -549,7 +661,7 @@ export class GlDeskPresenter implements DeskShow {
     if ((sc.flags & SCENE_FLAG_WHOLE) !== 0) this.stats.whole++;
     this.stats.putMs += t2 - t1;
     this.lastGen = sc.gen;
-    const count = Math.max(1, sc.updates.length);
+    const count = Math.max(1, sc.updates.length + sc.scrolls.length);
     if (this.pending === null) {
       this.pending = { sc, whole, rects: whole ? [] : written.slice(), count };
     } else {

@@ -1,4 +1,5 @@
 System\Languages\
+System\Config\Thumbnails\
 Artwork\
 Data\Templates\
 Data\Demo projects\

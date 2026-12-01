@@ -57,6 +57,8 @@ const fle_desk_state *fle_desk_compose(void);
 
 /* fle_raster.c calls this (a weak reference: a link list without fle_desk.c leaves it null) after the rectangle r of the surface of top-level window `lid` was written. The rectangle is in surface coordinates. */
 void fle_desk_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1);
+/* Records an in-place pixel scroll of destination rect [x0,x1)x[y0,y1) by (dx,dy) on top-level window `lid` for GPU-side shift; returns 1 if recorded, 0 if caller must fall back to fle_raster_wrote. */
+int fle_desk_scrolled(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t dx, int64_t dy);
 /* Issue #1548: the number of fle_desk_wrote calls so far (the writes to the surfaces of the top-level windows, the same whether or not a pixel changed; the page reads it at the first idle, fle_g3_wrote_count). */
 uint64_t fle_desk_wrote_count(void);
 /* Issue #1548: the number of the first writes whose site is kept, and the address of record i (56 bytes: proc, ret, lid, msg, api[32]; NULL when i is not one of them). */
@@ -82,6 +84,7 @@ const char *fle_desk_describe(void);
 #define FLE_SCENE_VERSION 2u
 #define FLE_SCENE_MAX_WINDOWS FLE_DESK_MAX_WINDOWS
 #define FLE_SCENE_MAX_UPDATES FLE_DESK_MAX_WINDOWS
+#define FLE_SCENE_MAX_SCROLLS 16u
 #define FLE_SCENE_FLAG_WHOLE 1u         /* every window is described as new (the first call, a new screen size, fle_desk_resync()) */
 #define FLE_SCENE_FLAG_CHANGED 2u       /* a window appeared, went, moved, was resized, restacked or re-layered since the previous call */
 #define FLE_SCENE_LAYERED 8u            /* fle_scene_win.layer: the window is layered; with FLE_SCENE_ALPHA / _KEY / _PREMUL the same meaning as in the compositor (LWA_ALPHA or UpdateLayeredWindow's constant alpha / LWA_COLORKEY / per-pixel alpha) */
@@ -100,11 +103,14 @@ typedef struct {
     int32_t cl, ct, cr, cb;             /* the box of the window region (SetWindowRgn), in the window's own coordinates, inside [0, w] x [0, h]; a pixel outside it is not drawn */
 } fle_scene_win;
 typedef struct { uint32_t lid; int32_t x0, y0, x1, y1; } fle_scene_upd;      /* [x0, x1) x [y0, y1) in the window's surface */
+typedef struct { uint32_t lid; int32_t x0, y0, x1, y1, dx, dy; } fle_scene_scroll; /* destination [x0,x1)x[y0,y1) shifted from (x-dx, y-dy) */
 typedef struct {
     uint32_t magic, version, width, height, gen, n_windows, n_updates, flags, background;   /* background: R, G, B in the low 24 bits */
-    uint32_t reserved[7];
+    uint32_t n_scrolls;                 /* ordered GPU-side texture scroll ops applied before upd[] */
+    uint32_t reserved[6];
     fle_scene_win win[FLE_SCENE_MAX_WINDOWS];
     fle_scene_upd upd[FLE_SCENE_MAX_UPDATES];
+    fle_scene_scroll scrolls[FLE_SCENE_MAX_SCROLLS];
 } fle_scene;
 
 /* 1: from now on the description is made by fle_desk_scene (and fle_desk_wrote only collects the rectangles); 0: the compositor of fle_desk_compose again. */

@@ -5,5 +5,5 @@ qfc	quickfontcache_x64.1d00000.dll	--pdata --hook-points lift/harness/hooks/qfc-
 ft	freetype_x64.4b00000.dll	--pdata --seeds lift/harness/seeds/ft-seeds-4b00000-c2.txt
 ilt	ILTools_x64.6000000.dll	--pdata --seeds lift/harness/seeds/iltools-6000000-seeds400.txt --hook-points lift/harness/hooks/iltools-hook-points.txt
 oggio	oggio_x64.c000000.dll	--pdata --seeds lift/harness/seeds/dec1-seeds-oggio-c000000.txt
-elastique	elastique_x64.b000000.dll	--pdata --seeds lift/harness/seeds/elastique-seeds-all3.txt
+elastique	elastique_x64.b000000.dll	--pdata --seeds lift/harness/seeds/elastique-seeds-all3.txt --hle-entries lift/harness/hooks/elastique-hle-entries.txt
 fruity_delay2	fruity_delay2_x64.7800000.dll	--pdata --hook-points lift/harness/hooks/fruity-delphi-effect-hook-points.txt

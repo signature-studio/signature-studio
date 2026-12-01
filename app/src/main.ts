@@ -1303,6 +1303,10 @@ const client = new EngineClient({
   inputDone: (items) => app.latency.done(items),
   inputDropped: (seq, reason) => app.latency.dropped(seq, reason),
   exit(info) {
+    if (info.restart) {
+      window.location.reload();
+      return;
+    }
     fileDlgView.hide(); // decision 0193: nobody is left to answer a box the ended engine asked
     app.taskbar.clear(); // decision 0272: nor to restore a window
     app.exit = info;

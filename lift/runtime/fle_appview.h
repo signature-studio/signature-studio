@@ -11,7 +11,7 @@
 #define FLE_AV_VERSION 1u
 #define FLE_AV_MAX_WINDOWS 32u
 #define FLE_AV_CLASS_BYTES 32u
-#define FLE_AV_TITLE_BYTES 64u
+#define FLE_AV_TITLE_BYTES 128u
 
 /* flags of a window */
 #define FLE_AV_W_VISIBLE 0x1u          /* the window and its parents have WS_VISIBLE and it is not minimised */
@@ -27,7 +27,7 @@ typedef struct {
     uint32_t style, exstyle, thread, reserved;
     char cls[FLE_AV_CLASS_BYTES];
     char title[FLE_AV_TITLE_BYTES];
-} fle_av_window;                       /* 144 bytes */
+} fle_av_window;                       /* 208 bytes */
 
 typedef struct {
     uint32_t magic, version, entry_size, max_windows;

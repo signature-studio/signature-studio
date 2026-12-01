@@ -374,3 +374,157 @@ int fle_hle_manage_files_click(void) {
     (void)fle_filedlg_manage_open();
     return 1;
 }
+
+typedef uint32_t fle_hle_v4u32 __attribute__((vector_size(16), aligned(1)));
+typedef uint16_t fle_hle_v8u16 __attribute__((vector_size(16)));
+
+/* elastique_x64.dll rva:0x2ca5b0 (0xb2ca5b0): MSVC memcpy/memmove (rcx=dst, rdx=src, r8=len -> rax=dst).
+ * Compiles to native WASM bulk memory.copy and eliminates <16B jump-table fallback to fe-interp. */
+int fle_hle_msvc_memcpy(void) {
+    uint64_t dst = R[1], src = R[2], len = R[8];
+    if (len == 0) {
+        R[0] = dst;
+        return 1;
+    }
+    if (dst == 0 || src == 0 || len > (UINT64_C(1) << 30) || !addr_ok(dst, len) || !addr_ok(src, len)) return 0;
+    memmove((void *)(uintptr_t)dst, (void *)(uintptr_t)src, (size_t)len);
+    R[0] = dst;
+    return 1;
+}
+
+/* FLEngine_x64.dll rva:0xe5d370 (0x125d370): restart helper called from CreateFruityInstance epilogue when GetWantRestart() == 1.
+ * Emits a structured stderr marker so the browser worker reloads cleanly after OPFS registry flush. */
+int fle_hle_restart_fl(void) {
+    fprintf(stderr, "fle: restart-requested\n");
+    fflush(stderr);
+    return 1;
+}
+
+/* FLEngine_x64.dll rva:0x2a77b0 (f_6a77b0): Graphics32 SSE2 pixel-byte alpha scale.
+ * rcx=src, rdx=dst, r8=count (32-bit pixels), r9d=scale (u16). Each byte b -> packuswb(pmulhuw(b<<8, scale)). */
+int fle_hle_gr32_alpha_scale(void) {
+    uint64_t src = R[1], dst = R[2], count = R[8], bytes;
+    uint16_t scale = (uint16_t)R[9];
+    const uint8_t *s;
+    uint8_t *d;
+    size_t i = 0, nbytes;
+
+    if (count == 0) {
+        R[8] = 0;
+        return 1;
+    }
+    if (count > (UINT64_C(1) << 26)) return 0;
+    bytes = count * 4u;
+    if (src == 0 || dst == 0 || !addr_ok(src, bytes) || !addr_ok(dst, bytes)) return 0;
+    if (dst != src && overlap(src, bytes, dst, bytes)) return 0;
+
+    s = (const uint8_t *)(uintptr_t)src;
+    d = (uint8_t *)(uintptr_t)dst;
+    nbytes = (size_t)bytes;
+    if (scale <= 256u) {
+        fle_hle_v8u16 vs = { scale, scale, scale, scale, scale, scale, scale, scale };
+        for (; i + 16u <= nbytes; i += 16u) {
+            fle_hle_v8u16 lo = { s[i + 0], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7] };
+            fle_hle_v8u16 hi = { s[i + 8], s[i + 9], s[i + 10], s[i + 11], s[i + 12], s[i + 13], s[i + 14], s[i + 15] };
+            lo = (lo * vs) >> 8;
+            hi = (hi * vs) >> 8;
+            d[i + 0] = (uint8_t)lo[0]; d[i + 1] = (uint8_t)lo[1]; d[i + 2] = (uint8_t)lo[2]; d[i + 3] = (uint8_t)lo[3];
+            d[i + 4] = (uint8_t)lo[4]; d[i + 5] = (uint8_t)lo[5]; d[i + 6] = (uint8_t)lo[6]; d[i + 7] = (uint8_t)lo[7];
+            d[i + 8] = (uint8_t)hi[0]; d[i + 9] = (uint8_t)hi[1]; d[i + 10] = (uint8_t)hi[2]; d[i + 11] = (uint8_t)hi[3];
+            d[i + 12] = (uint8_t)hi[4]; d[i + 13] = (uint8_t)hi[5]; d[i + 14] = (uint8_t)hi[6]; d[i + 15] = (uint8_t)hi[7];
+        }
+        for (; i < nbytes; i++) {
+            d[i] = (uint8_t)(((uint32_t)s[i] * (uint32_t)scale) >> 8);
+        }
+    } else {
+        for (; i < nbytes; i++) {
+            int16_t q = (int16_t)(((uint32_t)s[i] * (uint32_t)scale) >> 8);
+            d[i] = q < 0 ? 0u : (q > 255 ? 255u : (uint8_t)q);
+        }
+    }
+    R[1] = src + bytes;
+    R[2] = dst + bytes;
+    R[8] = 0;
+    return 1;
+}
+
+/* FLEngine_x64.dll rva:0x2a7b70 (f_6a7b70): Graphics32 SSE2 32-bit pixel fill (rcx=dst, edx=color32, r8=count). */
+int fle_hle_gr32_fill_u32(void) {
+    uint64_t dst = R[1], count = R[8], bytes;
+    uint32_t val = (uint32_t)R[2];
+    fle_hle_v4u32 v = { val, val, val, val };
+    uint8_t *d;
+    size_t n;
+
+    if (count == 0) {
+        X[0].u32[0] = val; X[0].u32[1] = val; X[0].u32[2] = val; X[0].u32[3] = val;
+        R[8] = 0;
+        return 1;
+    }
+    if (count > (UINT64_C(1) << 26)) return 0;
+    bytes = count * 4u;
+    if (dst == 0 || !addr_ok(dst, bytes)) return 0;
+
+    d = (uint8_t *)(uintptr_t)dst;
+    n = (size_t)count;
+    while (n >= 16u) {
+        fle_hle_v4u32 *p = (fle_hle_v4u32 *)d;
+        p[0] = v; p[1] = v; p[2] = v; p[3] = v;
+        d += 64;
+        n -= 16u;
+    }
+    while (n >= 4u) {
+        *(fle_hle_v4u32 *)d = v;
+        d += 16;
+        n -= 4u;
+    }
+    while (n > 0u) {
+        memcpy(d, &val, 4u);
+        d += 4;
+        n--;
+    }
+    X[0].u32[0] = val; X[0].u32[1] = val; X[0].u32[2] = val; X[0].u32[3] = val;
+    R[1] = dst + bytes;
+    R[8] = 0;
+    return 1;
+}
+
+/* FLEngine_x64.dll rva:0x2a7d20 (f_6a7d20): Graphics32 SSE2 16-byte (4-pixel) pattern fill (rcx=pat16, rdx=dst, r8=count). */
+int fle_hle_gr32_fill_pat16(void) {
+    uint64_t pat = R[1], dst = R[2], count = R[8], bytes;
+    fle_hle_v4u32 p;
+    uint32_t pat4[4];
+    uint8_t *d;
+    size_t n, k;
+
+    if (count > (UINT64_C(1) << 26) || pat == 0 || !addr_ok(pat, 16u)) return 0;
+    if (count == 0) {
+        R[8] = 0;
+        return 1;
+    }
+    bytes = count * 4u;
+    if (dst == 0 || !addr_ok(dst, bytes) || overlap(pat, 16u, dst, bytes)) return 0;
+
+    memcpy(&p, (const void *)(uintptr_t)pat, 16u);
+    memcpy(pat4, &p, 16u);
+    d = (uint8_t *)(uintptr_t)dst;
+    n = (size_t)count;
+    while (n >= 8u) {
+        fle_hle_v4u32 *out = (fle_hle_v4u32 *)d;
+        out[0] = p;
+        out[1] = p;
+        d += 32;
+        n -= 8u;
+    }
+    if (n >= 4u) {
+        *(fle_hle_v4u32 *)d = p;
+        d += 16;
+        n -= 4u;
+    }
+    for (k = 0; k < n; k++) {
+        memcpy(d + 4u * k, &pat4[k], 4u);
+    }
+    R[2] = dst + bytes;
+    R[8] = 0;
+    return 1;
+}

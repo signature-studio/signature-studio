@@ -187,6 +187,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     stdout: (line) => pushLog('out', line),
     stderr: (line) => {
       pushLog('err', line);
+      if (line.trim() === 'fle: restart-requested') restartRequested = true;
       const r = IMAGE_READ.exec(line); // Issue #1341: the read of a real module's image, with the page's time (the line's own clock is the engine's)
       if (r) mark('image_read', { name: r[1], requested: r[2] === '1' });
       const openUrl = parseOpenUrl(line);
@@ -789,6 +790,7 @@ function closeRegState(): void {
 const EXIT_SEQ = -1;
 let runEnded = false;
 let exitSent = false;
+let restartRequested = false;
 function onExitRequest(): void {
   if (exitSent || runEnded || !fruity) return;
   const lid = fruity.mainWindow();
@@ -842,6 +844,7 @@ async function startFruity(f: FruityEngine): Promise<void> {
       code: result.code ?? 0,
       message: result.kind === 'returned' ? 'Module() returned without an exit code' : 'the engine exited with code 0',
       presents: drawn,
+      ...(restartRequested ? { restart: true } : {}),
     });
   }
 }

@@ -152,7 +152,11 @@ typedef struct {
     int is_os;
     uint32_t os_done_futex; /* 0 = live, 1 = C body done, 2 = JS worker returned, 3 = reaped */
     uint8_t is_dwm;
+    uint8_t is_dwm_timer;        /* 1 once this thread calls DwmFlush (cleared if it calls UpdateLayeredWindow) */
     int8_t prog_slot;   /* sub-program slot (fle_realmod.c), inherited on CreateThread; -1 = main FL process */
+    uint32_t dwm_hz;             /* refresh rate used to compute dwm_vblank_k */
+    uint64_t dwm_vblank_k;       /* monotonic vblank index last returned by DwmFlush (0 = reset) */
+    uint64_t dwm_last_ret_ticks; /* virtual clock when DwmFlush last returned */
     uint64_t start, param;
     void (*nbody)(uint64_t); /* decision 0171: a thread made by fle_thread_spawn runs this C function (and the guest code it calls) instead of the guest function `start` */
     uint64_t narg;
@@ -725,6 +729,19 @@ static int pick_other_filtered(int mode)
 static int pick_other(void) { return pick_other_filtered(0); }
 static int pick_other_ui(void) { return pick_other_filtered(1); }
 
+static int pick_other_dwm(void)
+{
+    unsigned k;
+
+    for (k = 1; k < nthr; k++) {
+        unsigned i = (cur + k) % nthr;
+
+        if (!T[i].is_os && T[i].state == T_READY && T[i].suspend == 0 && T[i].is_dwm_timer)
+            return (int)i;
+    }
+    return -1;
+}
+
 static int pick_other_low_rr(void)
 {
     unsigned k, base = nthr ? (low_prio_rr % nthr) : 0u;
@@ -1024,10 +1041,6 @@ static void vclock_wall_sync(double now_ms)
     uint64_t now, target;
 
     if (now_ms < 0.0) return;
-    if (!fle_audio_paced || !fle_audio_paced()) {
-        vclock_wall_init = 0;
-        return;
-    }
     now = now_ticks();
     if (!vclock_wall_init) {
         vclock_wall_init = 1;
@@ -1137,7 +1150,7 @@ static int schedule_ex(int slice)
                 return 0;
             }
         }
-        if (boot_idle_seen && now_ms >= 0.0 && !is_ui_thread(cur) && prio_of(cur) <= 0 &&
+        if (boot_idle_seen && now_ms >= 0.0 && (!is_ui_thread(cur) || T[cur].is_dwm_timer) && prio_of(cur) <= 0 &&
             (o < 0 || (prio_of((unsigned)o) <= 0 && !is_ui_thread((unsigned)o)))) {
             int uo = pick_other_ui();
             if (uo >= 0) o = uo;
@@ -1331,6 +1344,7 @@ static void begin_wait(int kind, const char *api, uint32_t ms)
     memset(w, 0, sizeof *w);
     w->kind = kind;
     w->api = api;
+    if (!api || strcmp(api, "DwmFlush") != 0) T[cur].dwm_vblank_k = 0;
     if (trace_site_changed()) {   /* Issue #1502: the wait of each thread, with its kind, time-out and call site (a loop of Sleep at one site is one line; the trace is on with the window-API trace) */
         words_at(sw, sizeof sw, R[4], stack_top(cur));
         n = snprintf(buf, sizeof buf, "fle-thread: wait %s thread %u kind %d ms %u%s\n", api, cur, kind, ms, sw);
@@ -1388,14 +1402,14 @@ static void desk_offer_in_callback(void)
 static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
 {
     double now_ms;
-    int paced;
 
     if (fle_audio_poll_in_callback) fle_audio_poll_in_callback();
-    paced = fle_audio_paced && fle_audio_paced();
     desk_offer_in_callback();
     now_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
-    if (now_ms >= 0.0 && (boot_idle_seen || paced)) {
-        double poll_interval = !is_ui_thread(cur) ? 2.0 : (boot_idle_seen ? 4.0 : 16.0);
+    if (now_ms >= 0.0) {
+        double frame_ms = 1000.0 / (double)fle_display_hz();
+        double ui_poll = frame_ms < 4.0 ? frame_ms : 4.0;
+        double poll_interval = !is_ui_thread(cur) ? 2.0 : ui_poll;
 
         if (now_ms - deep_poll_ms >= poll_interval) {
             double before_poll = now_ms;
@@ -1408,22 +1422,57 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
             if (now_ms > before_poll) deep_poll_ms = now_ms;
         }
         /* At depth == 2 (DispatchMessageW WndProc / LoadLibraryW DllMain, never nested depth >= 3 SetWindowPos->SendMessageW),
-         * allow browser-mode preemption for higher-priority threads and for UI/DWM threads over non-UI background threads. */
+         * allow browser-mode preemption for DwmFlush timer catch-up (TTimerThread), higher-priority threads, and UI threads over non-UI background threads. */
         if (depth == 2u) {
-            int o = pick_other();
-            int low_hold = prio_of(cur) < 0 && now_ms < low_prio_until_ms;
-            int uo = (boot_idle_seen && !low_hold && !is_ui_thread(cur) && prio_of(cur) <= 0) ? pick_other_ui() : -1;
+            int dwm = (cur == 0 && !(fle_win_table_writing && fle_win_table_writing())) ? pick_other_dwm() : -1;
 
-            if ((o >= 0 && prio_of((unsigned)o) > prio_of(cur) && (!low_hold || prio_of((unsigned)o) > 0)) ||
-                (uo >= 0 && prio_of((unsigned)uo) >= prio_of(cur))) {
+            if (dwm >= 0) {
                 t->state = T_READY;
-                if (schedule_ex(1) && count_deferred) pst.switches++;
+                switch_to((unsigned)dwm);
+                if (count_deferred) pst.switches++;
                 return 1;
+            }
+            if (boot_idle_seen || (fle_audio_paced && fle_audio_paced())) {
+                int o = pick_other();
+                int low_hold = prio_of(cur) < 0 && now_ms < low_prio_until_ms;
+                int uo = (boot_idle_seen && !low_hold && !is_ui_thread(cur) && prio_of(cur) <= 0) ? pick_other_ui() : -1;
+
+                if ((o >= 0 && prio_of((unsigned)o) > prio_of(cur) && (!low_hold || prio_of((unsigned)o) > 0)) ||
+                    (uo >= 0 && prio_of((unsigned)uo) >= prio_of(cur))) {
+                    t->state = T_READY;
+                    if (schedule_ex(1) && count_deferred) pst.switches++;
+                    return 1;
+                }
             }
         }
     }
     if (count_deferred) pst.deferred++;
     return 0;
+}
+
+void fle_thread_dwm_catchup(void)
+{
+    double now_ms, min_dt;
+    int dwm;
+
+    if (fle_is_os_worker || !preempt_armed || nthr < 2 || cur != 0) return;
+    if (T[0].state != T_RUNNING) return;
+    if (fle_callback_depth() != 2u) return;
+    if (fle_win_table_writing && fle_win_table_writing()) return;
+    if (!fle_audio_now_ms) return;
+    now_ms = fle_audio_now_ms();
+    if (now_ms < 0.0) return;
+    min_dt = 1000.0 / (double)fle_display_hz();
+    if (min_dt > 4.0) min_dt = 4.0;
+    if (now_ms - deep_poll_ms < min_dt) return;
+    deep_poll_ms = now_ms;
+    vclock_wall_sync(now_ms);
+    poll_waiters();
+    dwm = pick_other_dwm();
+    if (dwm >= 0) {
+        T[0].state = T_READY;
+        switch_to((unsigned)dwm);
+    }
 }
 
 /* Decision 0147 (PROVISIONAL). Called by fle_dispatch (fle_dispatch.h) when fle_progress_count reaches fle_progress_limit, i.e. once per slice_dispatches indirect calls of the guest after the first CreateThread.
@@ -1449,7 +1498,7 @@ void fle_progress_slice(void)
         return;
     }
     pst.slices++;
-    if (!(fle_audio_now_ms && fle_audio_paced && fle_audio_paced())) {
+    if (!(fle_audio_now_ms && fle_audio_now_ms() >= 0.0)) {
         pst.ticks += slice_ticks;
         fle_sys_clock_advance_to(now_ticks() + slice_ticks);
     }
@@ -1475,7 +1524,7 @@ void fle_loop_slice(void)
         (void)try_deep_callback_step(t, depth, 0);
         return;
     }
-    if (fle_audio_now_ms && fle_audio_paced && fle_audio_paced()) {
+    if (fle_audio_now_ms && (boot_idle_seen || (fle_audio_paced && fle_audio_paced()))) {
         double now_ms = fle_audio_now_ms();
         double min_dt = (ui_turn_active || (cur != 0 && prio_of(cur) > 0)) ? 0.35 : 0.8;
         if (now_ms >= 0.0 && now_ms - last_sched_ms < min_dt) return;
@@ -1691,7 +1740,10 @@ uint64_t fle_thread_dwm_flushes(void)
 
 void fle_thread_mark_ui_overlay(void)
 {
-    if (nthr && !fle_is_os_worker) T[cur].is_dwm = 1;
+    if (nthr && !fle_is_os_worker) {
+        T[cur].is_dwm = 1;
+        T[cur].is_dwm_timer = 0;
+    }
 }
 
 /* ui1 (decision 0166): the refresh rate of the virtual display. FLE_DWM_HZ in the environment (read once) overrides the compile-time default FLE_DWM_HZ (60); 24..1000 are accepted. */
@@ -1750,21 +1802,59 @@ uint64_t fle_thread_next_frame_tick(uint64_t now)
     return (k * 10000000u + (hz - 1u)) / hz;
 }
 
+#define DWM_IDLE_RESET_TICKS (UINT64_C(250) * FLE_TICKS_PER_MS)
+#define DWM_MAX_CATCHUP_VBLANKS 30u
+
 void fle_imp_DwmFlush(void)
 {
-    uint64_t dl = fle_thread_next_frame_tick(now_ticks());
+    uint64_t now = now_ticks();
+    uint64_t hz = fle_display_hz();
+    uint64_t dl;
+    double now_ms;
 
-    if (nthr) T[cur].is_dwm = 1;
+    if (nthr) {
+        T[cur].is_dwm = 1;
+        T[cur].is_dwm_timer = 1;
+    }
     dwm_flushes++;
     if (nthr < 2) {
+        dl = fle_thread_next_frame_tick(now);
         fle_sys_clock_advance_to(dl);
         R[0] = 0;
         return;
+    }
+    now_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
+    if (now_ms >= 0.0) {
+        thr *t = &T[cur];
+        uint64_t cur_k, next_k;
+
+        vclock_wall_sync(now_ms);
+        now = now_ticks();
+        cur_k = now * hz / UINT64_C(10000000);
+        if (t->dwm_vblank_k == 0u || t->dwm_hz != (uint32_t)hz ||
+            now < t->dwm_last_ret_ticks || now - t->dwm_last_ret_ticks > DWM_IDLE_RESET_TICKS) {
+            t->dwm_hz = (uint32_t)hz;
+            t->dwm_vblank_k = cur_k;
+        } else if (cur_k > t->dwm_vblank_k + DWM_MAX_CATCHUP_VBLANKS) {
+            t->dwm_vblank_k = cur_k - DWM_MAX_CATCHUP_VBLANKS;
+        }
+        next_k = t->dwm_vblank_k + 1u;
+        if (next_k <= cur_k) {
+            t->dwm_vblank_k = next_k;
+            t->dwm_last_ret_ticks = now;
+            R[0] = 0;
+            return;
+        }
+        t->dwm_vblank_k = next_k;
+        dl = (next_k * UINT64_C(10000000) + (hz - 1u)) / hz;
+    } else {
+        dl = fle_thread_next_frame_tick(now);
     }
     begin_wait(W_SLEEP, "DwmFlush", INFINITE_);
     T[cur].w.has_deadline = 1;
     T[cur].w.deadline = dl;
     park();
+    T[cur].dwm_last_ret_ticks = now_ticks();
     R[0] = 0;
 }
 

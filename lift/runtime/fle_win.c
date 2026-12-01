@@ -598,6 +598,7 @@ int fle_gdc_is_window_dc(uint64_t h) __attribute__((weak));   /* decision 0323 *
 void fle_imp_FillRect(void) __attribute__((weak));   /* decision 0323: DefWindowProc(WM_ERASEBKGND) fills with the class background brush */
 void fle_imp_GetClipBox(void) __attribute__((weak));
 void fle_desk_wrote(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1) __attribute__((weak));   /* fle_desk.c; a link without it has no desk to tell */
+int fle_desk_scrolled(uint32_t lid, int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t dx, int64_t dy) __attribute__((weak));   /* fle_desk.c: GPU-side texture scroll shift */
 
 /* Issue #1483: the area of a WebView2 controller (its parent window h and the rectangle [l, t, r, b) of its client area, and the colour rgb 0xRRGGBB). A child window draws into the surface of its top-level window (fle_gdi.c: the DC of a child
  * has the root's surface), and the Browser's controller draws nothing, so the pixels of its area that no paint wrote stay zero, which the desk draws as black. The zero pixels of the area take the colour in that surface; the
@@ -873,6 +874,45 @@ static void u16_ascii(char *out, size_t cap, const uint16_t *u, size_t n)
 
     for (k = 0; k < n && k + 1 < cap; k++) out[k] = u[k] < 128 && u[k] >= 32 ? (char)u[k] : '?';
     out[k] = 0;
+}
+
+static void u16_utf8(char *out, size_t cap, const uint16_t *u, size_t n)
+{
+    size_t k = 0, o = 0;
+
+    if (cap == 0) return;
+    while (k < n) {
+        uint32_t cp = u[k++];
+
+        if (cp == 0u) break;
+        if (cp >= 0xD800u && cp <= 0xDBFFu && k < n && u[k] >= 0xDC00u && u[k] <= 0xDFFFu) {
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | ((uint32_t)u[k++] - 0xDC00u));
+        } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        } else if (cp < 0x20u || cp == 0x7Fu) {
+            cp = '?';
+        }
+        if (cp < 0x80u) {
+            if (o + 1u >= cap) break;
+            out[o++] = (char)cp;
+        } else if (cp < 0x800u) {
+            if (o + 2u >= cap) break;
+            out[o++] = (char)(0xC0u | (cp >> 6));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            if (o + 3u >= cap) break;
+            out[o++] = (char)(0xE0u | (cp >> 12));
+            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            if (o + 4u >= cap) break;
+            out[o++] = (char)(0xF0u | (cp >> 18));
+            out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[o] = 0;
 }
 
 /* One line for a window of the table (decision 0126: the G2 evidence of the main form and the first non-background pixel print the table in this form: class, title, rectangle, styles, parent, owner, visible, z position). */
@@ -3776,7 +3816,7 @@ static void unc_invalidate(int64_t w, const fle_visrgn *nv, int32_t rx, int32_t 
 
 /* Copies the region `c` (destination, surface coordinates) from its place moved by (-dx, -dy), in place. The rows are walked against the move (bottom up when dy > 0; with dy = 0, the spans of a row against dx), so that no row or
  * span is read after it has been written; a span that overlaps itself is moved with memmove. The same bits as gathering everything first and then writing. */
-static void unc_move_rows(const char *api, const fle_rsurf *surf, const fle_visrgn *c, int64_t dx, int64_t dy, uint32_t bpp)
+static void unc_move_rows_ex(const char *api, const fle_rsurf *surf, const fle_visrgn *c, int64_t dx, int64_t dy, uint32_t bpp, int notify)
 {
     uint32_t idx[FLE_VISRGN_MAX], k, j, n = c->n;
     fle_rrect b;
@@ -3804,7 +3844,14 @@ static void unc_move_rows(const char *api, const fle_rsurf *surf, const fle_visr
             memmove(drow + (size_t)r->x0 * bpp, srow + (size_t)(r->x0 - dx) * bpp, (size_t)(r->x1 - r->x0) * bpp);
         }
     }
-    for (k = 0; k < n; k++) fle_raster_wrote(surf, c->r[k], api);
+    if (notify) {
+        for (k = 0; k < n; k++) fle_raster_wrote(surf, c->r[k], api);
+    }
+}
+
+static void unc_move_rows(const char *api, const fle_rsurf *surf, const fle_visrgn *c, int64_t dx, int64_t dy, uint32_t bpp)
+{
+    unc_move_rows_ex(api, surf, c, dx, dy, bpp, 1);
 }
 
 /* The bits: the old visible region of the window (with its children), moved by (dx, dy), intersected with the new one; moved in place (unc_move_rows). */
@@ -4273,6 +4320,13 @@ static void scroll_copy_region(const char *api, int64_t root, const fle_visrgn *
     fle_visrgn_intersect_rect(&s2, sb);
     unc_translate(&s2, dx, dy);
     fle_visrgn_intersect(&c, &s2);
+    if (!c.n) return;
+    if (c.n == 1u && bpp == 4u && fle_desk_scrolled &&
+        fle_desk_scrolled(tab[root].lid, c.r[0].x0, c.r[0].y0, c.r[0].x1, c.r[0].y1, dx, dy)) {
+        unc_move_rows_ex(api, surf, &c, dx, dy, bpp, 0);
+        if (nfills) fle_win_area_wrote(tab[root].lid, c.r[0]);
+        return;
+    }
     unc_move_rows(api, surf, &c, dx, dy, bpp);
 }
 
@@ -6579,6 +6633,7 @@ void fle_imp_EndPaint(void)
     tab[i].in_paint = 0;
     if (paint_active_depth > 0u) paint_active_depth--;
     R[0] = 1;
+    if (fle_thread_dwm_catchup) fle_thread_dwm_catchup();
 }
 
 /* ---- the cursor position and the window under it ---- */
@@ -8286,7 +8341,7 @@ void fle_win_input_text(uint64_t h, char *out, unsigned cap, uint32_t *owner_lid
     if (cap == 0) return;
     out[0] = 0;
     if (i < 0) return;
-    u16_ascii(out, cap, tab[i].text, tab[i].text_len < cap ? tab[i].text_len : cap);
+    u16_utf8(out, cap, tab[i].text, tab[i].text_len);
     if (owner_lid && tab[i].owner_win >= 0 && tab[i].owner_win < (int64_t)tab_n) *owner_lid = tab[tab[i].owner_win].lid;
 }
 

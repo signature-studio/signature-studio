@@ -164,7 +164,14 @@ export type FromWorker =
   | { t: 'input-done'; items: { seq: number; tPage: number; tInject: number; tIdle: number }[] }
   | { t: 'input-dropped'; seq: number; reason: string }
   | { t: 'log'; level: 'info' | 'warn' | 'error'; text: string }
-  | { t: 'exit'; reason: 'finished' | 'stopped' | 'trap'; code: number; message: string; presents: number }
+  | {
+      t: 'exit';
+      reason: 'finished' | 'stopped' | 'trap';
+      code: number;
+      message: string;
+      presents: number;
+      restart?: boolean;
+    }
   | { t: 'error'; phase: string; message: string }
   | { t: 'readback'; key: string; width: number; height: number; sha256: string }
   | { t: 'readback-error'; key: string; message: string }

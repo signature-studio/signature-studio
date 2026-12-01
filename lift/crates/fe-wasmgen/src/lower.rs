@@ -174,6 +174,8 @@ struct L<'a> {
     mx_guard: u32,
     /// decision 0181 (--mx-rc): RC (0..3) of the C path's MXCSR when PE is set and PM masked, else 4; NONE when the option is off
     mx_rcl: u32,
+    /// packed-SIMD fast guard: (mxcsr & 0x7F80) == 0x1F80 (RC=0 and all 6 FP exceptions masked) in functions without stmxcsr/fxsave/xsave; NONE otherwise
+    mx_pk_fast: u32,
     mx_bypass: bool,
     lc_local: u32,
     src_ov: Option<u32>,
@@ -204,6 +206,33 @@ type R<T> = Result<T, String>;
 
 /// Test option (--mx-force-slow): every MXCSR window check fails, so the C path's own function runs for every floating-point instruction.
 pub static MX_FORCE_SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Instructions that observe MXCSR sticky status flags directly.
+fn mx_reads_csr(m: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        m,
+        M::Stmxcsr
+            | M::Vstmxcsr
+            | M::Fxsave
+            | M::Fxsave64
+            | M::Xsave
+            | M::Xsave64
+            | M::Xsaveopt
+            | M::Xsaveopt64
+            | M::Xsavec
+            | M::Xsavec64
+    )
+}
+
+/// Packed binary SSE FP arithmetic eligible for direct WASM SIMD when all exceptions are masked and RC=0.
+fn mx_packed_bin(m: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        m,
+        M::Addps | M::Subps | M::Mulps | M::Divps | M::Addpd | M::Subpd | M::Mulpd | M::Divpd
+    )
+}
 
 /// Instruction forms whose window rule needs the guard (RC = 0, PE and PM set).
 fn mx_guarded(m: Mnemonic) -> bool {
@@ -4614,6 +4643,30 @@ impl<'a> L<'a> {
             self.c.local_tee(self.mx_rcl);
             self.c.i32_eqz();
             self.c.local_set(self.mx_guard);
+            if self.mx_pk_fast != NONE {
+                self.c.local_get(t);
+                self.c.i32_const(0x7f80);
+                self.c.i32_and();
+                self.c.i32_const(0x1f80);
+                self.c.i32_eq();
+                self.mx_force();
+                self.c.local_set(self.mx_pk_fast);
+            }
+        } else if self.mx_pk_fast != NONE {
+            let t = self.tmp(Ty::I32);
+            self.c.local_tee(t);
+            self.c.i32_const(0x7020);
+            self.c.i32_and();
+            self.c.i32_const(0x1020);
+            self.c.i32_eq();
+            self.c.local_set(self.mx_guard);
+            self.c.local_get(t);
+            self.c.i32_const(0x7f80);
+            self.c.i32_and();
+            self.c.i32_const(0x1f80);
+            self.c.i32_eq();
+            self.mx_force();
+            self.c.local_set(self.mx_pk_fast);
         } else {
             self.c.i32_const(0x7020);
             self.c.i32_and();
@@ -5422,6 +5475,25 @@ impl<'a> L<'a> {
             M::Divpd => 0xf3,
             _ => unreachable!(),
         };
+        if self.mx_pk_fast != NONE {
+            self.c.local_get(self.mx_pk_fast);
+            self.c.if_();
+            self.c.local_get(d);
+            self.c.local_get(sv);
+            self.c.simd(simd_op);
+            self.c.local_set(d);
+            self.c.else_();
+            if refresh && !matches!(m, M::Divps | M::Divpd) {
+                self.mx_cold_rc_call(kind, 0, d, sv);
+            } else {
+                self.mx_slow(kind, 0, d, sv);
+                if refresh {
+                    self.mx_guard_refresh();
+                }
+            }
+            self.c.end();
+            return Ok(());
+        }
         let chk_h = match m {
             M::Addps | M::Subps => crate::rcgen::MX_PK_ADD_OK_F32,
             M::Addpd | M::Subpd => crate::rcgen::MX_PK_ADD_OK_F64,
@@ -8528,6 +8600,7 @@ fn lower_fn(
         xsite: None,
         mx_guard: NONE,
         mx_rcl: NONE,
+        mx_pk_fast: NONE,
         mx_bypass: false,
         src_ov: None,
         fall: None,
@@ -8569,6 +8642,17 @@ fn lower_fn(
     {
         l.mx_guard = l.new_local(Ty::I32);
         l.mx_rcl = l.new_local(Ty::I32);
+        let has_stmxcsr = f
+            .nodes
+            .values()
+            .any(|n| matches!(n, crate::ir::Node::Insn(i) if mx_reads_csr(i.mnemonic())));
+        let has_packed_bin = f
+            .nodes
+            .values()
+            .any(|n| matches!(n, crate::ir::Node::Insn(i) if mx_packed_bin(i.mnemonic())));
+        if !has_stmxcsr && has_packed_bin {
+            l.mx_pk_fast = l.new_local(Ty::I32);
+        }
         l.mx_guard_refresh();
     }
     l.c.block();
