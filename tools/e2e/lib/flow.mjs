@@ -193,7 +193,7 @@ export async function openProjectFile(guest, cdp, projectPath, log) {
   }
   if (!box) {
     // what the page knows of the engine's Open request (the count, the answers, the page's own lines about it): the names of files are not in these
-    const diag = await guest.ev("(() => { const a = window.__app; const lg = document.getElementById('log'); return { requests: a.fileDlg.requests.length, history: a.fileDlg.history, open: a.fileDlg.open, lines: (lg ? lg.textContent : '').split('\\n').filter((l) => /dialog|chooser|Open|Save/.test(l)).slice(-8) }; })()").catch((e) => String(e?.message ?? e));
+    const diag = await guest.ev("(() => { const a = window.__app; const lines = a && a.pageLog ? a.pageLog() : []; return { requests: a.fileDlg.requests.length, history: a.fileDlg.history, open: a.fileDlg.open, lines: lines.filter((l) => /dialog|chooser|Open|Save/.test(l)).slice(-8) }; })()").catch((e) => String(e?.message ?? e));
     throw new Error(`no file manager window (#fx-input-files) 40 s after Ctrl+O: ${JSON.stringify(diag)}`);
   }
   await waitListing(guest);

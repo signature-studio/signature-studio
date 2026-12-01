@@ -1205,7 +1205,7 @@ export async function clipPermChange(ctx) {
   }
 }
 
-const LIVE = `(() => { const exempt = ['status', 'audio-status', 'taskbar']; const shown = []; for (const el of document.querySelectorAll('[role="status"],[role="alert"],[aria-live]')) { if (exempt.includes(el.id)) continue; if (!el.textContent.trim()) continue; const cs = getComputedStyle(el); const r = el.getBoundingClientRect(); if (el.hidden || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0 || r.width <= 0 || r.height <= 0) continue; shown.push(el.id || el.getAttribute('role') || el.tagName); } return { shown, statusElement: !!document.querySelector('#clipboard-status') }; })()`;
+const LIVE = `(() => { const exempt = ['taskbar']; const shown = []; for (const el of document.querySelectorAll('[role="status"],[role="alert"],[aria-live]')) { if (exempt.includes(el.id)) continue; if (!el.textContent.trim()) continue; const cs = getComputedStyle(el); const r = el.getBoundingClientRect(); if (el.hidden || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0 || r.width <= 0 || r.height <= 0) continue; shown.push(el.id || el.getAttribute('role') || el.tagName); } return { shown, statusElement: !!document.querySelector('#clipboard-status') }; })()`;
 
 /** under denied, a paste and a copy show no notice: no visible live region with text, and no #clipboard-status element */
 export async function clipNotice(ctx) {
@@ -1236,7 +1236,7 @@ export async function clipNotice(ctx) {
 
 const CTX_INSTALL = `(() => { if (window.__e2eInputCtx) return true; const c = { seen: 0, prevented: 0 }; window.__e2eInputCtx = c; document.addEventListener('contextmenu', (e) => { c.seen++; if (e.defaultPrevented) c.prevented++; }, true); return true; })()`;
 const CTX_READ = `(() => (window.__e2eInputCtx ? { ...window.__e2eInputCtx } : { seen: 0, prevented: 0 }))()`;
-const REGIONS = { canvas: { sel: '#desktop canvas[data-desk="1"]', real: true }, desktop: { sel: '#desktop', real: true }, toolbar: { sel: '#toolbar', real: false }, sidebar: { sel: 'aside', real: false } };
+const REGIONS = { canvas: { sel: '#desktop canvas[data-desk="1"]', real: true }, desktop: { sel: '#desktop', real: true }, stage: { sel: '#stage', real: false }, filedlg: { sel: '#filedlg', real: false } };
 
 /** the browser's own context menu is cancelled in a region: its right presses (or its contextmenu events, where the region is hidden) all come with defaultPrevented */
 export async function ctxSuppressed({ guest, page }, region) {

@@ -513,8 +513,8 @@ export function liveRecords(buf) {
 /** the name as the guest writes it: ASCII or UTF-16LE */
 const holds = (data, name) => data.includes(Buffer.from(name, 'utf16le')) || data.includes(Buffer.from(name, 'latin1'));
 
-/** the page's own log lines about the saved records (regstore.ts: "not kept", "dropped", "not kept any more"); the page log is the element #log */
-const pageSaveLines = (sess) => sess.ev(`(document.getElementById('log')?.textContent ?? '').split('\\n').filter((l) => /kept|dropped|registry|saved/i.test(l)).slice(-30).map((l) => l.slice(0, 300))`);
+/** the page's own log lines about the saved records (regstore.ts: "not kept", "dropped", "not kept any more"); read from window.__app.pageLog() */
+const pageSaveLines = (sess) => sess.ev(`(window.__app?.pageLog?.() ?? []).filter((l) => /kept|dropped|registry|saved/i.test(l)).slice(-30).map((l) => l.slice(0, 300))`);
 
 /** the trace lines of the user's files (lift/runtime/ss_vfs.c: vfs-open, vfs-kept, vfs-gone, vfs-dir, vfs-dropped, vfs-restored), as the engine's log has them */
 const TRACE_RE = /vfs-(open|kept|empty|gone|dir|dropped|restored): /;

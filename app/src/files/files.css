@@ -1,28 +1,4 @@
-/* decision 0216 (opfs1): the browser-files window. A dialog above the engine's windows (they get z-index 1001 and up) and below the engine's file box (src/ui/filedlg.ts, z-index 2147483000). */
-#files-btn {
-  background: #1d2128;
-  color: #d8dce2;
-  border: 1px solid #3a4150;
-  font-size: 12px;
-  padding: 2px 10px;
-  cursor: pointer;
-}
-#files-btn:disabled {
-  color: #6b7380;
-  cursor: not-allowed;
-}
-#files-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 2147482000;
-  background: rgba(5, 7, 10, 0.72);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-#files-overlay[hidden] {
-  display: none;
-}
+/* decision 0216 (opfs1): OPFS file manager dialog above the engine's windows */
 .fx-window {
   position: relative;
   display: flex;
@@ -62,16 +38,12 @@
 }
 .fx-title {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
   padding: 6px 10px;
   border-bottom: 1px solid #2a2e36;
   background: #1b2230;
-}
-.fx-title .fx-sub {
-  color: #9db3d6;
-  font-size: 11px;
-  flex: 1;
 }
 .fx-toolbar {
   display: flex;
@@ -230,18 +202,6 @@
 .fx-status[data-error='1'] {
   color: #ff8b8b;
 }
-.fx-storage {
-  padding: 4px 10px;
-  border-top: 1px solid #2a2e36;
-  font-size: 12px;
-  color: #8a93a2;
-}
-.fx-storage .ok {
-  color: #8be28b;
-}
-.fx-storage .warn {
-  color: #e2d08b;
-}
 .fx-footer:empty {
   display: none;
 }
@@ -356,9 +316,4 @@
 .fx-window button.primary {
   border-color: #5a8ad8;
   background: #26354d;
-}
-.fx-note {
-  color: #9db3d6;
-  font-size: 12px;
-  margin-bottom: 4px;
 }

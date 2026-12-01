@@ -55,7 +55,7 @@ export default defineScenario({
     const stopped = await waitUntil(async () => { const s = await stateName(guest); return s === 'error' || s === 'exited'; }, 30000, 300);
     const st = await guest.state().catch(() => null);
     const shown = st ? (st.state === 'error' || st.state === 'exited') : false;
-    const statusText = await guest.ev("(document.getElementById('status') || {}).textContent ?? null").catch(() => null);
+    const statusText = await guest.ev('window.__app?.statusText ?? null').catch(() => null);
     let engineStop = null;
     if (stopped) {
       const lines = await guest.ev('window.__app.engineLog()').catch(() => []);

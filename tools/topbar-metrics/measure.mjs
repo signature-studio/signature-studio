@@ -79,7 +79,7 @@ const STATE = `(() => { const a = window.__app; if (!a) return null; return { st
 const GEOMETRY = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); const g = window.__app.screen.guest; return { x: r.x, y: r.y, w: r.width, h: r.height, gw: g.width, gh: g.height }; })()`;
 const WINDOWS = `(async () => (await window.__app.deskDumpBase64(false)).windows)()`;
 const AUDIO = `(() => { const a = window.__app; return a && a.audio ? a.audio.detail() : null; })()`;
-const AUDIO_AT = `(() => { const r = document.getElementById('audio-status').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`;
+const AUDIO_AT = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); return { x: r.left + 1, y: r.top + 1 }; })()`;
 const ROOM = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); return { sw: s.width, sh: s.height, iw: window.innerWidth, ih: window.innerHeight }; })()`;
 const RAF_START = `(() => { window.__raf = { n: 0, on: true }; const f = () => { if (!window.__raf.on) return; window.__raf.n++; requestAnimationFrame(f); }; requestAnimationFrame(f); return true; })()`;
 // the Worker's idles carry the absolute time (app.idles[].at = performance.timeOrigin + now), so the window is in that time too

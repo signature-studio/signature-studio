@@ -13,6 +13,52 @@ export interface RestoreButton {
   addEventListener(type: 'click', listener: () => void): void;
 }
 
+/** Lazily mounts `#taskbar` + `#taskbar-restore` into `container` only while visible, keeping static HTML free of hidden chrome. */
+export function createLazyTaskbarButton(container: HTMLElement): RestoreButton {
+  let isHidden: boolean | string = true;
+  let wrap: HTMLDivElement | null = null;
+  const listeners: (() => void)[] = [];
+  const mount = (): void => {
+    if (wrap) return;
+    const doc = container.ownerDocument;
+    const div = doc.createElement('div');
+    div.id = 'taskbar';
+    div.setAttribute('role', 'status');
+    const btn = doc.createElement('button');
+    btn.id = 'taskbar-restore';
+    btn.type = 'button';
+    btn.lang = 'ja';
+    btn.title = 'Restore the minimized window';
+    btn.textContent = '最小化されたウィンドウを元に戻す';
+    for (const fn of listeners) btn.addEventListener('click', fn);
+    div.append(btn);
+    container.append(div);
+    wrap = div;
+  };
+  const unmount = (): void => {
+    if (!wrap) return;
+    wrap.remove();
+    wrap = null;
+  };
+  return {
+    get hidden(): boolean | string {
+      return isHidden;
+    },
+    set hidden(v: boolean | string) {
+      isHidden = v;
+      if (v) unmount();
+      else mount();
+    },
+    addEventListener(_type: 'click', listener: () => void): void {
+      listeners.push(listener);
+      if (wrap) {
+        const btn = wrap.firstElementChild;
+        btn?.addEventListener('click', listener);
+      }
+    },
+  };
+}
+
 export interface TaskbarHooks {
   /** gives the raw event to the engine as the desktop's input does */
   send(ev: RawInput): void;

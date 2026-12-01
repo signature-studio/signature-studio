@@ -291,8 +291,8 @@ export function childrenReport(table, lid, max = 40) {
 /** the child windows whose rectangle holds the guest px (x, y): what a click there reaches in the window table */
 const under = (kids, p) => kids.filter((c) => c.rect && p.x >= c.rect[0] && p.x < c.rect[0] + c.rect[2] && p.y >= c.rect[1] && p.y < c.rect[1] + c.rect[3]);
 
-/** the page's "Signature Studio asks: Save as" box (the file manager of the page, not an engine window: the window table does not list it): the centre (CSS px) of its button `label`, or null */
-const saveAsButton = (label) => `(() => { const leaves = [...document.querySelectorAll('body *')].filter((e) => e.childElementCount === 0 && (e.textContent || '').trim() === ${JSON.stringify(label)}); const el = leaves.find((e) => { const r = e.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; let p = e; for (let i = 0; i < 12 && p; i++, p = p.parentElement) if (/Signature Studio asks: Save as/.test(p.textContent || '')) return true; return false; }); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`;
+/** the page's OPFS Save dialog (not an engine window: the window table does not list it): the centre (CSS px) of its button `label`, or null */
+const saveAsButton = (label) => `(() => { const win = document.querySelector('#filedlg[data-select="1"] .fx-window[data-mode="save"]'); if (!win) return null; const leaves = [...win.querySelectorAll('*')].filter((e) => e.childElementCount === 0 && (e.textContent || '').trim() === ${JSON.stringify(label)}); const el = leaves.find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`;
 const saveAsOpen = async (guest) => (await guest.ev(saveAsButton('Save'))) !== null;
 
 /** the render form and the Save box are closed when they are still open after a save that did not come: the box by its Cancel, the form by Escape or its Cancel or Close caption */

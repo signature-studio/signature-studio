@@ -36,8 +36,6 @@ export interface SelectConfig {
   multi: boolean;
   /** FOS_OVERWRITEPROMPT: ask before an existing file is replaced */
   overwritePrompt: boolean;
-  /** one line about what the engine asked, for the person (the guest folder it named) */
-  note: string;
   /** where to start: an OPFS folder */
   startDir: string;
 }
@@ -117,7 +115,6 @@ export function configOf(req: FileDlgRequest, startDir: string): SelectConfig {
     defaultExt: ext,
     multi: mode === 'open' && !!(req.options & FOS_ALLOWMULTISELECT),
     overwritePrompt: mode === 'save' && !!(req.options & FOS_OVERWRITEPROMPT),
-    note: req.folder ? `The engine started in ${req.folder}` : '',
     startDir: opfsPathOfGuestFolder(req.folder) ?? startDir,
   };
 }

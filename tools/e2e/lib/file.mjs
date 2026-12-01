@@ -30,9 +30,9 @@ export async function logSince(guest, from) {
   return guest.ev(`window.__app.engineLog().slice(${Number(from)})`).catch(() => []);
 }
 
-/** the page log lines that say the engine finished writing a file (the page's own log, '#log'): the sizes in them; the list (window.__app.saved) is the other read */
+/** the page log lines that say the engine finished writing a file (window.__app.pageLog()): the sizes in them; the list (window.__app.saved) is the other read */
 export async function pageWrites(guest) {
-  const lines = (await guest.ev("(() => { const lg = document.getElementById('log'); return lg ? lg.textContent.split('\\n') : []; })()")) ?? [];
+  const lines = (await guest.ev('window.__app && window.__app.pageLog ? window.__app.pageLog() : []')) ?? [];
   return lines.filter((l) => /finished writing a file/.test(l)).map((l) => {
     const m = /\((\d+) bytes\)/.exec(l);
     return { size: m ? Number(m[1]) : 0, line: l.slice(0, 160) };

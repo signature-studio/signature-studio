@@ -3,7 +3,7 @@ import './style.css';
 import { attachDesktopInput } from './input/pointer.ts';
 import { suppressContextMenu } from './input/context-menu.ts';
 import { describeRaw, IN, type RawInput } from './input/events.ts';
-import { TaskbarRestore } from './ui/taskbar.ts';
+import { createLazyTaskbarButton, TaskbarRestore } from './ui/taskbar.ts';
 import {
   fetchManifest,
   hashModeOfThisBrowser,
@@ -34,11 +34,10 @@ import type { FromWorker, GuestTextBest, GuestTextNear } from './engine/protocol
 import { type CursorChoice, type CursorPictureState, cursorCss } from './ui/cursor.ts';
 import { base64Of, pngDataUrl } from './ui/png.ts';
 import { DesktopView } from './ui/desktop.ts';
-import { engineState, meanCycle, type EngineClockState } from './ui/engine-status.ts';
-import { LatencyTracker, toAnyFrame, type InputMeta } from './ui/latency.ts';
+import { engineState, type EngineClockState } from './ui/engine-status.ts';
+import { LatencyTracker, type InputMeta } from './ui/latency.ts';
 import { stopLines } from './ui/stop-message.ts';
-import { EngineLogView, renderThreads, renderWindows } from './ui/panels.ts';
-import { stageRows, Timeline, type StageId } from './ui/phases.ts';
+import { Timeline, type StageId } from './ui/phases.ts';
 import { ProgressView } from './ui/progress.ts';
 import { LoadingModal } from './ui/loading-modal.ts';
 import {
@@ -75,11 +74,9 @@ import {
 import { DisplayMonitor, hzFit, type DisplaySnapshot, type HzInfo } from './perf/display.ts';
 import { browserDisplayHost } from './perf/display-host.ts';
 import { engineExitMessage, engineStopFacts, type EngineStop } from './perf/exit-message.ts';
-import { perfNotice, perfRows, renderPerfPanel, type PanelView } from './perf/panel.ts';
 import { warnsOf } from './perf/warns.ts';
 import { inputLatencyStats, PerfRecorder } from './perf/stats.ts';
-import { audioOffReason, installAudio } from './audio/install.ts';
-import { bindAudioStatus } from './audio/status.ts';
+import { installAudio } from './audio/install.ts';
 import { FileDialogView, SavedFilesView } from './ui/filedlg.ts';
 import { PageClipboard, type ClipboardState } from './engine/clipboard.ts';
 import type { FileDlgRequest } from './engine/filedlg.ts';
@@ -92,7 +89,6 @@ import {
   AssetsRecorder,
   assetLines,
   resourceLookupFromPerformance,
-  sourceSummary,
   type AssetsReport,
 } from './bundle/assets-report.ts';
 import type { AssetRef } from './bundle/manifest.ts';
@@ -109,13 +105,13 @@ const hzFrames: FrameHost = {
   setTimer: (fn, ms) => setTimeout(fn, ms),
   clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
 };
-// decision 0175/0211: the AudioWorklet output is always on; it wraps the Worker constructor, so it must run before the engine client makes the Worker. The numbers of the audio output are read from the URL until decision 0241 (aud1) is merged.
+// decision 0175/0211: the AudioWorklet output is always on; it wraps the Worker constructor, so it must run before the engine client makes the Worker.
 const audio = installAudio();
-bindAudioStatus(document.getElementById('audio-status'), audioOffReason(), audio);
 
 type AppState = 'idle' | 'loading' | 'loaded' | 'running' | 'engine-idle' | 'exited' | 'error';
 interface AppApi {
   state: AppState;
+  statusText: string;
   manifest: Manifest | null;
   /** the manifest's engine.kind once it is loaded, else null */
   engineKind: string | null;
@@ -137,11 +133,16 @@ interface AppApi {
   /** what the engine's printed lines say (stop message, windows, threads, surface reports); filled when the engine has exited */
   summary: EngineLogSummary | null;
   engineLog(): string[];
+  pageLog(): string[];
   /** decision 0199 / 0223: what document.title says and where it comes from (the title of the foreground window as the Worker reports it, else the page's own title) */
   pageTitle(): PageTitle;
   whenExited(): Promise<ExitInfo>;
   /** how many input events the page has sent to the engine Worker (decision 0141) */
   inputEvents: number;
+  /** last guest screen coordinate sent for pointer input, or null */
+  pointer: { x: number; y: number } | null;
+  /** description of the most recent user input sent to the engine, or null */
+  lastInputDesc: string | null;
   /** the input events with their latencies (page -> engine injection -> engine idle again -> frame drawn) */
   latency: LatencyTracker;
   /** the CSS cursor the desktop shows and why */
@@ -175,6 +176,8 @@ interface AppApi {
     reported: { width: number; height: number } | null;
     guest: { width: number; height: number };
     room: Room | null;
+    scale: number | null;
+    dpr: number;
     notes: string[];
   };
   /** decision 0193: the page's answers to the engine's file dialogs (no file names) and the files the engine wrote (Save dialog targets) */
@@ -259,23 +262,28 @@ const fileDlgView = new FileDialogView($('filedlg'), {
   select: engineFiles.select,
 });
 const savedView = new SavedFilesView();
-const logEl = $('log');
+const pageLogLines: string[] = [];
+const PAGE_LOG_LIMIT = 5000;
 const addLog = (level: string, text: string): void => {
-  logEl.textContent += `[${level}] ${text}\n`;
-  logEl.scrollTop = logEl.scrollHeight;
+  pageLogLines.push(`[${level}] ${text}`);
+  if (pageLogLines.length > PAGE_LOG_LIMIT) pageLogLines.splice(0, pageLogLines.length - PAGE_LOG_LIMIT);
 };
 const timeline = new Timeline();
 // Issue #1520 / Crucible M2: start-up downloads in the modal removed just before the engine starts
 const START_ASSETS = ['engine wasm', 'seed pack', 'DLL pack'];
 const loading = new LoadingModal($('loading-modal'), new ProgressView($('progress'), START_ASSETS));
-const engineLog = new EngineLogView($('engine-log'), $('log-count'));
-let hintFirstPixelS: number | undefined;
+const engineLogLines: string[] = [];
+const ENGINE_LOG_LIMIT = 50000;
+const addEngineLog = (stream: 'out' | 'err', lines: readonly string[]): void => {
+  for (const l of lines) engineLogLines.push(stream === 'err' ? `[err] ${l}` : l);
+  if (engineLogLines.length > ENGINE_LOG_LIMIT) engineLogLines.splice(0, engineLogLines.length - ENGINE_LOG_LIMIT);
+};
 let failedStage: StageId | null = null;
-let endKind: 'stopped' | 'finished' | 'trap' | 'idle' | null = null;
-let phaseTimer: ReturnType<typeof setInterval> | null = null;
 let cycleLast: number | null = null;
 let cycleLastN = 0;
 let endRequested = false;
+let errorEl: HTMLDivElement | null = null;
+let exitEl: HTMLDivElement | null = null;
 
 /** C-6 (#1310) / #1347: the window-API trace asked for (on, or off); the engine's start takes it, so the trace covers the start-up too */
 let apiTraceWanted = false;
@@ -288,6 +296,7 @@ suppressContextMenu(document);
 const app: AppApi = {
   assetsReport: () => assetsNow(),
   state: 'idle',
+  statusText: 'starting',
   manifest: null,
   engineKind: null,
   exit: null,
@@ -300,6 +309,8 @@ const app: AppApi = {
   lazy: [],
   imageReads: [],
   inputEvents: 0,
+  pointer: null,
+  lastInputDesc: null,
   latency: new LatencyTracker(400, { framesAreChanges: false }),
   cursor: { css: 'default', why: 'not asked yet' },
   cursorRecord: { unmapped: [], made: 0, unresolved: 0 },
@@ -317,9 +328,12 @@ const app: AppApi = {
     reported: null,
     guest: { width: SCREEN_DEFAULT.width, height: SCREEN_DEFAULT.height },
     room: null,
+    scale: null,
+    dpr: window.devicePixelRatio || 1,
     notes: [],
   },
-  engineLog: () => engineLog.lines,
+  engineLog: () => engineLogLines,
+  pageLog: () => pageLogLines,
   webview2Front: () => face.frontRects(),
   interpStats: () => client.interpStats(),
   engineStatus: () => engineState(clock, performance.timeOrigin + performance.now()),
@@ -400,9 +414,7 @@ function syncPageTitle(): void {
 
 function setState(s: AppState, text: string): void {
   app.state = s;
-  const el = $('status');
-  el.dataset.state = s;
-  el.textContent = text;
+  app.statusText = text;
 }
 
 // decision 0220: the loader's per-asset facts (recorder), the browser's resource timing for the network-path assets, and the stored copy (OPFS) with its clean-up
@@ -417,35 +429,6 @@ function stamp(name: string, at = performance.now()): void {
   app.timeline = timeline.toJSON();
 }
 
-// decision 0182: the DOM is written only when the text it would show changed (a write of an unchanged text still invalidates style and layout, and the page then produces a frame: 8 of them a second for nothing once the stages are done)
-let phasesKey = '';
-function renderPhases(): void {
-  const ar = assetsNow();
-  const rows = stageRows(timeline, {
-    now: performance.now(),
-    failedStage,
-    hintFirstPixelS,
-    endKind,
-    ...(ar && ar.items.length > 0 ? { assetSources: sourceSummary(ar) } : {}),
-  });
-  const key = rows.map((r) => `${r.id}\u0001${r.status}\u0001${r.label}\u0001${r.detail ?? ''}`).join('\u0002');
-  if (key === phasesKey) return;
-  phasesKey = key;
-  const ol = $('phases');
-  if (ol.children.length !== rows.length) ol.replaceChildren(...rows.map(() => document.createElement('li')));
-  rows.forEach((r, i) => {
-    const li = ol.children[i] as HTMLElement;
-    li.dataset.stage = r.id;
-    li.dataset.status = r.status;
-    li.replaceChildren(document.createTextNode(r.label));
-    if (r.detail) {
-      const small = document.createElement('small');
-      small.textContent = r.detail;
-      li.append(small);
-    }
-  });
-}
-
 function showError(
   what: string,
   where: string,
@@ -458,28 +441,30 @@ function showError(
   stamp('error');
   setState('error', 'failed');
   loading.close(); // the error note is the one to see: the modal of the downloads does not cover it
-  const el = $('error');
-  el.hidden = false;
-  $('exit').hidden = true; // one note at a time: the error is the one shown (Issue #1481)
-  el.replaceChildren();
+  if (exitEl) {
+    exitEl.remove();
+    exitEl = null;
+  }
+  if (!errorEl) {
+    errorEl = document.createElement('div');
+    errorEl.id = 'error';
+    errorEl.setAttribute('role', 'alert');
+    $('stage').prepend(errorEl);
+  }
+  errorEl.replaceChildren();
   const w = document.createElement('div');
   w.textContent = what;
   const wh = document.createElement('span');
   wh.className = 'where';
   wh.textContent = `where: ${where}`;
-  el.append(w, wh);
+  errorEl.append(w, wh);
   addLog('error', `${what} [${where}]`);
-  renderPhases();
-  if (phaseTimer) {
-    clearInterval(phaseTimer);
-    phaseTimer = null;
-  }
   beacons.end('error');
   void failures.report(kind, { stage: stage ?? failedStage, where, message: what }); // decision 0257: the small report of the failure, apart from the big beacon
 }
 
 // ---- display: CSS size of the desktop (the room); the engine's clock state; the input ----
-/** decision 0212: the room for the screen, in CSS pixels: the stage (everything below the header and left of the monitor panel) */
+/** decision 0212: the room for the screen, in CSS pixels: the stage */
 function measureRoom(): Room {
   const r = $('stage').getBoundingClientRect();
   return { width: r.width, height: r.height, dpr: window.devicePixelRatio || 1 };
@@ -495,10 +480,10 @@ function applyDisplay(): void {
     honoured = asked !== null && asked.width === g.width && asked.height === g.height;
   const d = drawScale(g, room, honoured);
   const scale = Math.max(0.05, d.scale);
+  app.screen.scale = scale;
+  app.screen.dpr = dpr;
   view.setScreen(g.width, g.height);
   view.setScale(scale);
-  $('canvas-info').textContent =
-    `guest screen ${g.width}x${g.height} device px in a room of ${room.width.toFixed(0)}x${room.height.toFixed(0)} CSS px (scale ${scale.toFixed(4)} CSS px per guest px, device pixel ratio ${dpr}, ${((g.width * g.height) / 1e6).toFixed(2)} Mpx)`;
 }
 // Issue #1481: the page is the guest's screen and nothing else (the header, the monitor panel and the notes are hidden in index.html; the stage fills the window)
 document.body.classList.add('screen-fit');
@@ -555,7 +540,6 @@ const face = new WebView2Face(view.root, {
 });
 view.onLayoutChange(() => {
   applyDisplay();
-  renderDesktopInfo();
   face.relayout();
 });
 window.addEventListener('resize', applyDisplay);
@@ -728,61 +712,25 @@ function sendRaw(ev: RawInput, from: string, meta?: InputMeta, user = true): voi
     at: tPage,
     screen: ev.k === 'mouse' ? { x: ev.x, y: ev.y } : (lastInput?.screen ?? null),
   };
+  app.lastInputDesc = lastInput.desc;
+  if (ev.k === 'mouse') app.pointer = { x: ev.x, y: ev.y };
   client.sendInput(seq, tPage, ev);
 }
-const sendTabBox = $<HTMLInputElement>('send-tab');
-// decision 0272: the button that restores a minimized window; shown only while the engine reports one (a bundle built before decision 0267 reports none)
-app.taskbar = new TaskbarRestore($('taskbar-restore') as HTMLButtonElement, {
+// decision 0272: lazily mounted button that restores a minimized window; shown only while the engine reports one
+app.taskbar = new TaskbarRestore(createLazyTaskbarButton($('stage')), {
   send: (ev) => sendRaw(ev, 'taskbar'),
   focusDesktop: () => $('desktop').focus({ preventScroll: true }),
 });
 attachDesktopInput($('desktop'), {
   enabled: inputEnabled,
-  sendTab: () => sendTabBox.checked,
+  sendTab: () => false,
   onRaw: sendRaw,
   rect: () => view.rect(),
   screen: () => view.screenSize,
 });
 
-let lastPointerInfoText = '';
-let lastCursorInfoText = '';
-function renderDesktopInfo(): void {
-  const ptrText = lastInput?.screen ? `pointer: screen (${lastInput.screen.x}, ${lastInput.screen.y})` : 'pointer: -';
-  if (ptrText !== lastPointerInfoText) {
-    lastPointerInfoText = ptrText;
-    $('pointer-info').textContent = ptrText;
-  }
-  const cssLabel = app.cursor.css.length > 160 ? 'custom image' : app.cursor.css;
-  const curText = `cursor: ${cssLabel}${app.cursor.why ? ` (${app.cursor.why})` : ''}`;
-  if (curText !== lastCursorInfoText) {
-    lastCursorInfoText = curText;
-    $('cursor-info').textContent = curText;
-  }
-}
-
 function renderStatus(): void {
   syncPageTitle();
-  const now = nowAbs();
-  const st = engineState(clock, now);
-  const el = $('engine-state');
-  if (el.dataset.state !== st.state) el.dataset.state = st.state;
-  if (el.textContent !== st.text) el.textContent = st.text;
-  const lat = app.latency;
-  const cyc = meanCycle(clock.cycles);
-  const parts: string[] = [];
-  parts.push(
-    `input: ${lat.sentTotal} sent, ${lat.processedTotal} processed, ${lat.pending} pending${lat.droppedTotal ? `, ${lat.droppedTotal} dropped/merged` : ''}`,
-  );
-  if (cyc !== null) parts.push(`engine cycle ${(cyc / 1000).toFixed(2)} s (${(1000 / cyc).toFixed(1)}/s)`);
-  const last = lat.last;
-  if (last && last.tIdle !== null)
-    parts.push(
-      `last input processed ${((last.tIdle - last.tPage) / 1000).toFixed(2)} s after the event${toAnyFrame(last) !== null ? `, drawn ${((toAnyFrame(last) as number) / 1000).toFixed(2)} s after it` : ''}`,
-    );
-  if (lastInput) parts.push(`last input: ${lastInput.desc}`);
-  const metrics = $('engine-metrics'),
-    metricsText = parts.join(' · ');
-  if (metrics.textContent !== metricsText) metrics.textContent = metricsText;
   const inputState = inputEnabled() ? 'on' : 'off',
     desktop = $('desktop');
   if (desktop.dataset.input !== inputState) desktop.dataset.input = inputState;
@@ -790,11 +738,7 @@ function renderStatus(): void {
 setInterval(renderStatus, 250);
 
 function refreshPanels(): void {
-  const s = summarizeEngineLog(engineLog.lines);
-  app.summary = s;
-  if (s.windows.length > 0)
-    renderWindows($('windows').querySelector('tbody') as HTMLElement, $('win-count'), s.windows);
-  renderThreads($('threads'), $('thr-count'), s.threadSummary, s.threads);
+  app.summary = summarizeEngineLog(engineLogLines);
 }
 
 function describeExit(
@@ -826,17 +770,11 @@ let exitMessage: string | null = null;
 // Issue #1380: the stop report's facts (engine.exit.stop) and the first non-background pixel line (engine.exit.evidence), made with the message
 let exitStop: EngineStop | null = null;
 let exitEvidence: string | null = null;
-// decision 0175 (S-ur-window): the P3 row counts the underrun quanta since the engine's first idle (the start-up before it is not listened to); the note gives the last minute and the device state
+// decision 0175 (S-ur-window): the P3 row counts the underrun quanta since the engine's first idle (the start-up before it is not listened to)
 const audioMeasured = (): boolean => (audio?.detail().quantaWhilePlaying ?? 0) > 0;
 const audioP3 = (): number => {
   const d = audio?.detail();
   return d ? (d.underrunQuantaSinceFirstIdle ?? d.underrunQuanta) : 0;
-};
-const audioNote = (): string => {
-  const d = audio?.detail();
-  return d
-    ? `last 60 s: ${d.underrunQuantaLast60s ?? 0}, since the first sound: ${d.underrunQuantaSinceFirstSound ?? 'no sound yet'}, device ${d.deviceState} ${d.playingSeconds.toFixed(0)} s, non-silent quanta ${d.nonSilentQuanta}, silence the engine filled in (last 60 s) ${d.engineGapFramesLast60s ?? 'n/a'} frames, status ${d.status}`
-    : '';
 };
 let glRenderer: string | null | undefined;
 let beaconSeq = 0;
@@ -942,7 +880,7 @@ function makeBeacon(reason: BeaconReason, seq: number): BeaconPayload {
     hz: displayMonitor.isRunning ? hzInfo() : null,
     guestScreen: guestScreenInfo(),
     files: filesUsage.snapshot(),
-    warns: warnsOf(engineLog.lines), // Issue #1418: the calls the engine answered without a model (its last counts line)
+    warns: warnsOf(engineLogLines), // Issue #1418: the calls the engine answered without a model (its last counts line)
     assets: assetsNow(),
     desk:
       app.engineKind === 'signature-studio-v1'
@@ -1041,45 +979,6 @@ app.perf = {
   hzInfo,
   history: perfState.history,
 };
-function panelView(): PanelView {
-  const snap = perfRecorder.snapshot(nowAbs());
-  const idleMs = app.timeline.idle;
-  const waiting = clock.startedAt !== null && idleMs === undefined && clock.ended === null && app.error === null;
-  return {
-    waitingSeconds: waiting ? performance.now() / 1000 : null,
-    firstIdleSeconds: typeof idleMs === 'number' ? idleMs / 1000 : null,
-    updates: snap.updates.recent,
-    input: inputLatencyStats(app.latency.records, app.latency.totals(), undefined, app.latency.framesAreChanges),
-    underruns: audioMeasured() ? audioP3() : null,
-    underrunsNote: audio ? audioNote() : undefined,
-    wasmMemoryBytes: app.engineMemoryBytes,
-    server: {
-      sent: perfState.sent,
-      accepted: perfState.accepted,
-      stored: perfState.stored,
-      lastNote: perfState.lastNote,
-      off: perfState.disabled,
-    },
-    exit: app.exit ? { reason: app.exit.reason, code: app.exit.code, message: exitMessage } : null,
-    display: displayMonitor.isRunning ? displaySnapshot() : null,
-    hz: displayMonitor.isRunning ? hzInfo() : null,
-    client: clientNow(),
-    browser: browserNow(),
-    assets: assetsNow(),
-  };
-}
-const perfPanel = $<HTMLDetailsElement>('perf-panel');
-function renderPerf(): void {
-  if (!perfPanel.open) return;
-  const v = panelView();
-  renderPerfPanel($('perf-body'), perfRows(v), perfNotice());
-}
-perfPanel.addEventListener('toggle', () => {
-  if (perfPanel.open) displayMonitor.start();
-  renderPerf();
-});
-$('perf-send-note').textContent = ' · 測定値はこのサーバーに送られます';
-setInterval(renderPerf, 1000);
 
 /** #1392: the pictures of the cursors the guest loaded from its modules or made with CreateIconIndirect, by handle (the engine sends one before each osstate that names its handle) */
 const cursorPictures = new Map<number, CursorPictureState>();
@@ -1164,7 +1063,6 @@ const client = new EngineClient({
     osTitle = m.title;
     syncPageTitle();
     syncGuestScreen({ screenW: m.screenW, screenH: m.screenH });
-    renderDesktopInfo();
   },
   taskbar(m) {
     app.taskbar.update(m.lid);
@@ -1226,7 +1124,7 @@ const client = new EngineClient({
     }
   },
   engineLog(stream, lines) {
-    engineLog.add(stream, lines);
+    addEngineLog(stream, lines);
   },
   idle(m) {
     const at = m.abs;
@@ -1239,14 +1137,12 @@ const client = new EngineClient({
       app.screen.engineFollows = m.caps.display ?? false;
       stamp('idle');
       refreshPanels();
-      endKind = 'idle';
       setState('engine-idle', 'engine idle (waiting for input)');
       addLog(
         'info',
         `engine idle (${m.n}) at virtual clock ${(m.now / 10000).toFixed(0)} ms; input ${m.caps.input ? 'is accepted from now on' : 'is NOT supported by this build'}; window list ${m.caps.appview ? 'is read from the engine' : 'is not available (no ss_av_poll)'}`,
       );
       if (m.caps.input && document.activeElement === document.body) $('desktop').focus({ preventScroll: true });
-      renderDesktopInfo();
       displayMonitor.markIdle(); // the "since the first idle" windows of the screen meter start here, before the beacon that reports them
       beacons.firstIdle(); // after the state is "engine-idle": the beacon carries it
       startPendingLazy(); // begin background lazy downloads and OPFS cleanup only after boot reaches first idle
@@ -1310,35 +1206,32 @@ const client = new EngineClient({
     fileDlgView.hide(); // decision 0193: nobody is left to answer a box the ended engine asked
     app.taskbar.clear(); // decision 0272: nor to restore a window
     app.exit = info;
-    exitMessage = engineExitMessage(engineLog.lines, info);
-    const facts = engineStopFacts(engineLog.lines);
+    exitMessage = engineExitMessage(engineLogLines, info);
+    const facts = engineStopFacts(engineLogLines);
     exitStop = facts.stop;
     exitEvidence = facts.evidence;
     clock.ended = { reason: info.reason, code: info.code };
     stamp('exit');
     const d = describeExit(info, app.manifest);
-    endKind = d.kind;
     if (info.reason === 'trap') failedStage = 'end';
     setState(
       'exited',
       `engine ${info.reason === 'finished' ? 'finished' : info.reason === 'trap' ? 'crashed' : 'stopped'}`,
     );
-    const el = $('exit');
-    el.hidden = false;
-    el.dataset.kind = d.kind;
-    el.replaceChildren(document.createTextNode(d.text));
+    if (!exitEl) {
+      exitEl = document.createElement('div');
+      exitEl.id = 'exit';
+      $('stage').prepend(exitEl);
+    }
+    exitEl.dataset.kind = d.kind;
+    exitEl.replaceChildren(document.createTextNode(d.text));
     for (const n of d.notes) {
       const s = document.createElement('span');
       s.className = 'note';
       s.textContent = n;
-      el.append(s);
+      exitEl.append(s);
     }
     addLog(info.reason === 'trap' ? 'error' : 'info', `exit ${info.reason} code ${info.code}: ${info.message}`);
-    renderPhases();
-    if (phaseTimer) {
-      clearInterval(phaseTimer);
-      phaseTimer = null;
-    }
     // a crash of the engine (including running out of memory while it starts) is also an error of the page: what and where
     if (info.reason === 'trap')
       showError(
@@ -1499,15 +1392,10 @@ async function boot(): Promise<void> {
 
     setState('loading', 'loading manifest');
     addLog('info', `bundle ${manifestUrl}`);
-    phaseTimer = setInterval(renderPhases, 250);
-    renderPhases();
     const manifest = await fetchManifest(manifestUrl);
     app.manifest = manifest;
     app.engineKind = manifest.engine.kind;
     stamp('manifest_loaded');
-    $('bundle-info').textContent =
-      `${manifest.bundle.name} ${manifest.bundle.version} · engine ${manifest.engine.kind}${manifest.bundle.description ? ` · ${manifest.bundle.description}` : ''}`;
-    $('bundle-info').title = $('bundle-info').textContent; // the header cuts a long text with an ellipsis (style.css): all of it is here
     baseTitle = `${manifest.bundle.name} · Signature Studio`;
     syncPageTitle();
     app.latency.framesAreChanges = true; // the desktop is presented only when a pixel changed (the compositor reports what differs), so a frame is a change
@@ -1515,8 +1403,6 @@ async function boot(): Promise<void> {
       'info',
       'the runtime composes the windows into one picture of the screen, the engine Worker shows it on one canvas',
     );
-    const fopts = manifest.engine.options;
-    hintFirstPixelS = fopts.hints?.firstPixelSeconds;
 
     setState('loading', 'downloading engine and data');
     const expected = START_ASSETS;

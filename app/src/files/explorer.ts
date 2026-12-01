@@ -144,18 +144,7 @@ export class Explorer {
     r.replaceChildren();
     const win = el('div', { class: 'fx-window' });
     const sc = this.select?.config;
-    const title = el(
-      'div',
-      { class: 'fx-title' },
-      el('strong', {}, sc ? `Signature Studio asks: ${sc.title}` : 'Browser files'),
-      el(
-        'span',
-        { class: 'fx-sub' },
-        sc
-          ? ` This is the page's file manager (${this.fs.persistent ? "the browser's storage, OPFS" : "this tab's memory"}), not an engine window and not your computer's disk. Nothing is uploaded; the file you choose is copied into the engine.`
-          : ` ${this.fs.persistent ? 'stored by this browser for this site (OPFS)' : "kept in this tab's memory"}. This is the page's own file manager, not the engine's and not your computer's disk. Nothing is uploaded.`,
-      ),
-    );
+    const title = el('div', { class: 'fx-title' }, el('strong', {}, sc ? sc.title : 'C:'));
     const close = el(
       'button',
       { type: 'button', id: 'fx-close', title: sc ? 'Cancel (Esc)' : 'Close (Esc)' },
@@ -215,22 +204,17 @@ export class Explorer {
       this.btn('refresh', '\u21BB', 'Refresh', () => {
         void this.refresh();
       }),
-      this.btn('new-folder', 'New folder', 'Create a folder here', () => {
+      this.btn('new-folder', 'New folder', 'New folder', () => {
         void this.newFolder();
       }),
-      this.btn('upload-files', 'Upload files', 'Copy files from your computer into this folder', () =>
-        (this.dom.fileInput as HTMLInputElement).click(),
-      ),
-      this.btn('upload-folder', 'Upload folder', 'Copy a whole folder from your computer into this folder', () =>
+      this.btn('upload-files', 'Upload files', 'Upload files', () => (this.dom.fileInput as HTMLInputElement).click()),
+      this.btn('upload-folder', 'Upload folder', 'Upload folder', () =>
         (this.dom.dirInput as HTMLInputElement).click(),
       ),
-      this.btn(
-        'upload-zip',
-        'Upload zip + extract',
-        'Choose a .zip from your computer and unpack it into a new folder here',
-        () => (this.dom.zipInput as HTMLInputElement).click(),
+      this.btn('upload-zip', 'Upload zip + extract', 'Upload zip and extract', () =>
+        (this.dom.zipInput as HTMLInputElement).click(),
       ),
-      this.btn('extract', 'Extract', 'Unpack the selected zip into a new folder here', () => {
+      this.btn('extract', 'Extract', 'Extract selected zip', () => {
         void this.extractSelected();
       }),
       this.btn('rename', 'Rename', 'Rename (F2)', () => {
@@ -238,13 +222,13 @@ export class Explorer {
       }),
       this.btn('copy', 'Copy', 'Copy (Ctrl+C)', () => this.setClipboard('copy')),
       this.btn('cut', 'Cut', 'Cut (Ctrl+X)', () => this.setClipboard('cut')),
-      this.btn('paste', 'Paste', 'Paste here (Ctrl+V)', () => {
+      this.btn('paste', 'Paste', 'Paste (Ctrl+V)', () => {
         void this.paste();
       }),
-      this.btn('delete', 'Delete', 'Delete (Del). This cannot be undone.', () => {
+      this.btn('delete', 'Delete', 'Delete (Del)', () => {
         void this.deleteSelected();
       }),
-      this.btn('download', 'Download', 'Save the selected file (or folder as a zip) to your computer', () => {
+      this.btn('download', 'Download', 'Download', () => {
         void this.downloadSelected();
       }),
     );
@@ -257,15 +241,14 @@ export class Explorer {
       role: 'listbox',
       'aria-multiselectable': 'true',
       tabindex: '0',
-      'aria-label': 'Files in this folder',
+      'aria-label': 'Files',
     });
     const body = el('div', { class: 'fx-body' }, this.dom.tree, this.dom.list);
     this.dom.progress = el('div', { class: 'fx-progress', id: 'fx-progress', hidden: '' });
     this.dom.status = el('div', { class: 'fx-status', id: 'fx-status', role: 'status' });
-    this.dom.storage = el('div', { class: 'fx-storage', id: 'fx-storage' });
     this.dom.footer = el('div', { class: 'fx-footer', id: 'fx-footer' });
     this.dom.modal = el('div', { class: 'fx-modal', id: 'fx-modal', hidden: '', role: 'dialog', 'aria-modal': 'true' });
-    this.dom.drop = el('div', { class: 'fx-drop', id: 'fx-drop', hidden: '' }, 'Drop files, folders or zips here');
+    this.dom.drop = el('div', { class: 'fx-drop', id: 'fx-drop', hidden: '' }, 'Drop files here');
     win.append(
       title,
       bar,
@@ -273,7 +256,6 @@ export class Explorer {
       body,
       this.dom.progress,
       this.dom.status,
-      this.dom.storage,
       this.dom.footer,
       this.dom.modal,
       this.dom.drop,
@@ -353,7 +335,7 @@ export class Explorer {
     this.render();
     this.syncName();
     void this.renderTree();
-    void this.renderStorage();
+    void storageInfo().then((s) => filesUsage.storage(s.usage, s.quota, s.persisted));
     // sizes and dates arrive after the first paint (a folder of thousands of files is usable at once)
     const list = this.entries;
     void this.fs
@@ -397,7 +379,7 @@ export class Explorer {
       });
       return b;
     };
-    crumbs.append(mk('Browser files', '/'));
+    crumbs.append(mk('C:', '/'));
     let acc = '/';
     for (const s of parts) {
       acc = joinPath(acc, s);
@@ -415,10 +397,7 @@ export class Explorer {
     );
     list.append(head);
     this.rowEls.clear();
-    if (this.entries.length === 0)
-      list.append(
-        el('div', { class: 'fx-empty' }, 'This folder is empty. Drop files, a folder or a zip here, or use Upload.'),
-      );
+    if (this.entries.length === 0) list.append(el('div', { class: 'fx-empty' }, 'Empty folder'));
     for (const e of this.entries) {
       const row = el(
         'div',
@@ -500,11 +479,7 @@ export class Explorer {
         else this.expanded.add(path);
         void this.renderTree();
       });
-      const lb = el(
-        'span',
-        { class: 'fx-label' },
-        path === '/' ? '\u{1F4BE} Browser files' : `\u{1F4C1} ${baseName(path)}`,
-      );
+      const lb = el('span', { class: 'fx-label' }, path === '/' ? '\u{1F4BE} C:' : `\u{1F4C1} ${baseName(path)}`);
       row.append(tg, lb);
       row.addEventListener('click', () => {
         void this.navigate(path);
@@ -527,64 +502,6 @@ export class Explorer {
     const frag = document.createDocumentFragment();
     await build('/', 0, frag);
     tree.replaceChildren(frag);
-  }
-
-  async renderStorage(): Promise<void> {
-    const s = await storageInfo();
-    filesUsage.storage(s.usage, s.quota, s.persisted);
-    const box = this.dom.storage!;
-    box.replaceChildren();
-    const used = s.usage !== null ? formatBytes(s.usage) : 'unknown';
-    const quota = s.quota !== null ? formatBytes(s.quota) : 'unknown';
-    box.append(
-      el(
-        'span',
-        { id: 'fx-usage' },
-        `This site uses ${used} of about ${quota} the browser allows (includes the engine's cache and other data of this site). `,
-      ),
-    );
-    if (s.persisted)
-      box.append(
-        el('span', { id: 'fx-persisted', class: 'ok' }, 'Protected: the browser will not delete this data on its own.'),
-      );
-    else {
-      box.append(
-        el(
-          'span',
-          { id: 'fx-persisted', class: 'warn' },
-          'Not protected: when the disk runs low the browser may delete this data without asking. ',
-        ),
-      );
-      const b = el('button', { type: 'button', id: 'fx-persist' }, 'Ask the browser to keep it');
-      b.addEventListener('click', () => {
-        void (async () => {
-          this.say('Asking the browser (it may show a permission prompt; answer it there)...');
-          filesUsage.c.persist.asked++;
-          let answered = false;
-          const t = setTimeout(() => {
-            if (!answered) filesUsage.c.persist.pending++;
-          }, 3000);
-          let granted = false;
-          try {
-            granted = await navigator.storage.persist();
-          } catch {
-            /* denied */
-          }
-          answered = true;
-          clearTimeout(t);
-          if (granted) filesUsage.c.persist.granted++;
-          else filesUsage.c.persist.denied++;
-          this.say(
-            granted
-              ? 'The browser will keep this data.'
-              : 'The browser did not grant it (it decides by its own rules, for example how often you use the site). The data stays until the browser needs the space or you clear site data.',
-            !granted,
-          );
-          void this.renderStorage();
-        })();
-      });
-      box.append(b);
-    }
   }
 
   say(text: string, error = false): void {
@@ -712,7 +629,6 @@ export class Explorer {
     const sc = this.select!.config;
     const ft = this.dom.footer!;
     ft.replaceChildren();
-    if (sc.note) ft.append(el('div', { class: 'fx-note', id: 'fx-note' }, sc.note));
     const row = el('div', { class: 'fx-selrow' });
     if (sc.mode !== 'folder') {
       const input = el('input', {
@@ -747,14 +663,7 @@ export class Explorer {
         void this.refresh();
       });
       row.append(sel);
-    } else
-      row.append(
-        el(
-          'span',
-          { id: 'fx-folder-hint' },
-          'Open the folder you want and press the button; the files inside are not shown.',
-        ),
-      );
+    }
     const ok = el('button', { type: 'button', id: 'fx-ok', class: 'primary' }, sc.okLabel);
     const cancel = el('button', { type: 'button', id: 'fx-cancel-dialog' }, 'Cancel');
     ok.addEventListener('click', () => {
@@ -966,13 +875,7 @@ export class Explorer {
     return this.modal<Conflict | 'cancel'>(
       'Name already in use',
       (box, done) => {
-        box.append(
-          el(
-            'p',
-            {},
-            `${existing === 'directory' ? 'A folder' : 'A file'} named "${name}" is already here. This choice is used for every name that clashes in this operation.`,
-          ),
-        );
+        box.append(el('p', {}, `${existing === 'directory' ? 'Folder' : 'File'} "${name}" already exists.`));
         const mk = (id: string, label: string, v: Conflict | 'cancel'): HTMLButtonElement => {
           const b = el('button', { type: 'button', id: `fx-conflict-${id}` }, label);
           b.addEventListener('click', () => done(v));
@@ -1059,11 +962,7 @@ export class Explorer {
         'Name:',
         uniqueName('New folder', taken),
         'Create',
-        (v) =>
-          nameProblem(v) ??
-          (taken.has(v.toLowerCase())
-            ? 'That name is already used here (names are not case-sensitive, like on Windows).'
-            : null),
+        (v) => nameProblem(v) ?? (taken.has(v.toLowerCase()) ? 'That name already exists.' : null),
       );
       if (name === null) return;
       await this.fs.mkdir(joinPath(this.cwd, name));
@@ -1117,7 +1016,7 @@ export class Explorer {
         hit &&
         !(await this.ask(
           'Rename',
-          `"${e.name}" holds the engine's saved registration / licence data (${hit}). Renaming it makes the engine forget what it was activated with. Rename anyway?`,
+          `Rename "${e.name}"? It contains saved settings/license data (${hit}).`,
           'Rename',
           true,
         ))
@@ -1146,9 +1045,7 @@ export class Explorer {
       }
       const what = sel.length === 1 ? `"${sel[0]!.name}"` : `${sel.length} items`;
       const hit = sel.map((e) => protectedHit(e.path)).find((x) => x !== null);
-      const warn = hit
-        ? ` WARNING: this holds the engine's saved registration / licence data (${hit}); without it the engine forgets what it was activated with.`
-        : '';
+      const warn = hit ? ` Contains saved settings/license data (${hit}).` : '';
       const ok = await this.ask(
         'Delete',
         `Delete ${what}${folders ? ` (${files} file${files === 1 ? '' : 's'}, ${formatBytes(bytes)} inside)` : ` (${formatBytes(bytes)})`}? This cannot be undone.${warn}`,
@@ -1178,9 +1075,7 @@ export class Explorer {
     const sel = this.selectedEntries();
     if (sel.length === 0) return;
     this.clipboard = { mode, paths: sel.map((e) => e.path) };
-    this.say(
-      `${mode === 'copy' ? 'Copied' : 'Cut'} ${sel.length} item${sel.length === 1 ? '' : 's'}; open a folder and press Paste.`,
-    );
+    this.say(`${mode === 'copy' ? 'Copied' : 'Cut'} ${sel.length} item${sel.length === 1 ? '' : 's'}.`);
     this.renderButtons();
   }
 
@@ -1190,15 +1085,7 @@ export class Explorer {
     return this.guard(async (ctx) => {
       const res = newResult();
       const hit = cb.mode === 'cut' ? cb.paths.map((p) => protectedHit(p)).find((x) => x !== null) : null;
-      if (
-        hit &&
-        !(await this.ask(
-          'Move',
-          `You are moving data that holds the engine's saved registration / licence data (${hit}). Moving it makes the engine forget what it was activated with. Move anyway?`,
-          'Move',
-          true,
-        ))
-      ) {
+      if (hit && !(await this.ask('Move', `Move saved settings/license data (${hit})?`, 'Move', true))) {
         res.cancelled = true;
         this.summarize('Move', res);
         return;
@@ -1267,10 +1154,7 @@ export class Explorer {
       const total = items.reduce((n, i) => n + i.blob.size, 0);
       const free = roomLeft(await storageInfo());
       if (free !== null && total > free) {
-        this.say(
-          `There is not enough room: ${formatBytes(total)} to add, ${formatBytes(free)} free by the browser's estimate.`,
-          true,
-        );
+        this.say(`Not enough room (${formatBytes(total)} needed, ${formatBytes(free)} free).`, true);
         return;
       }
       this.summarize('Upload', await putFiles(ctx, this.cwd, items));
@@ -1290,9 +1174,6 @@ export class Explorer {
     }
     const taken = await this.fs.names(this.cwd);
     const stem = zname.replace(/\.zip$/i, '');
-    const srcs = Object.entries(plan.nameSources)
-      .map(([k, v]) => `${v} ${k}`)
-      .join(', ');
     const folder = await this.modal<string | null>(
       'Extract zip',
       (box, done) => {
@@ -1300,7 +1181,7 @@ export class Explorer {
           el(
             'p',
             {},
-            `${zname}: ${plan.files.length} file${plan.files.length === 1 ? '' : 's'}, ${formatBytes(plan.totalBytes)} when unpacked. Names read from: ${srcs}.`,
+            `${zname}: ${plan.files.length} file${plan.files.length === 1 ? '' : 's'} (${formatBytes(plan.totalBytes)}).`,
           ),
         );
         const input = el('input', {
@@ -1338,7 +1219,7 @@ export class Explorer {
       const free = roomLeft(await storageInfo());
       if (free !== null && plan.totalBytes > free) {
         this.say(
-          `There is not enough room to unpack ${zname}: ${formatBytes(plan.totalBytes)} needed, ${formatBytes(free)} free by the browser's estimate.`,
+          `Not enough room to extract ${zname} (${formatBytes(plan.totalBytes)} needed, ${formatBytes(free)} free).`,
           true,
         );
         return;
@@ -1380,9 +1261,9 @@ export class Explorer {
       extract = this.zipPolicy
         ? this.zipPolicy === 'extract'
         : await this.ask(
-            'Zip file',
-            `${zips.length === 1 ? `"${zips[0]!.path}" is a zip` : `${zips.length} of the dropped files are zips`}. Unpack ${zips.length === 1 ? 'it' : 'them'} into a new folder${zips.length === 1 ? '' : 's'}? (Cancel keeps the zip as a file.)`,
-            'Unpack',
+            'Extract zip',
+            `Extract ${zips.length === 1 ? `"${zips[0]!.path}"` : `${zips.length} zip files`}?`,
+            'Extract',
           );
     }
     const rest = extract ? items.filter((i) => !zips.includes(i)) : items;
@@ -1401,7 +1282,7 @@ export class Explorer {
     if (e.kind === 'file') {
       saveBlob(await this.fs.read(e.path), e.name);
       filesUsage.c.download.file++;
-      this.say(`Sent "${e.name}" to the browser's download.`);
+      this.say(`Downloaded "${e.name}".`);
       return;
     }
     await this.guard(async (ctx) => {
@@ -1416,7 +1297,7 @@ export class Explorer {
       const zip = await folderToZip(ctx, e.path);
       saveBlob(zip, `${e.name}.zip`);
       filesUsage.c.download.folderZip++;
-      this.say(`Sent "${e.name}.zip" (${files} files, ${formatBytes(zip.size)}) to the browser's download.`);
+      this.say(`Downloaded "${e.name}.zip" (${files} files, ${formatBytes(zip.size)}).`);
     }, 'download');
   }
 }

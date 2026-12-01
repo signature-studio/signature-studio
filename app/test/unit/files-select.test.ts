@@ -76,7 +76,7 @@ describe('filters', () => {
 });
 
 describe('configOf', () => {
-  it("Open: no file name, project filter, the engine's folder is only a note (it is not an OPFS folder)", () => {
+  it('Open: no file name, project filter, keeps lastDir when guest folder is not mapped', () => {
     const c = configOf(OPEN, '/Last');
     expect(c).toMatchObject({
       mode: 'open',
@@ -87,7 +87,6 @@ describe('configOf', () => {
       overwritePrompt: false,
       startDir: '/Last',
     });
-    expect(c.note).toContain('Projects');
   });
   it("Save: the engine's suggested name, overwrite prompt from FOS_OVERWRITEPROMPT, start in the mapped folder", () => {
     const c = configOf(SAVE, '/Last');

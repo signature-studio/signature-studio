@@ -1,8 +1,7 @@
 // The detections of one scenario, all counted over the whole run of the scenario:
 //   pageErrors / consoleErrors: the page's uncaught errors and console.error messages (the page's own console; the engine's Worker logs into the engine log).
 //   failedRequests: requests that failed (requestfailed) and responses of 4xx or 5xx.
-//   stuckToasts: a live region (role=status, role=alert, aria-live) that is visible with text for more than 10 s without a change. The three persistent
-//     status regions of the page are not counted: #status (the engine's status line), #audio-status and #taskbar (both are on the page at all times).
+//   stuckToasts: a live region (role=status, role=alert, aria-live) that is visible with text for more than 10 s without a change (#taskbar is exempt while a window is minimized).
 //   engineStops: the engine reported exited or error. engineStuckRunning: the engine stayed in `running` for more than 90 s.
 //   permissionChanges: a clipboard permission whose state changed during an action that must not change it (the scenario says which).
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -35,7 +34,7 @@ export function attachDetectors(page) {
 }
 
 const TOAST_WATCH = `(() => {
-  const EXEMPT = ['status', 'audio-status', 'taskbar'];
+  const EXEMPT = ['taskbar'];
   const LIMIT = 10000;
   const since = new Map();
   const stuck = new Set();

@@ -1,14 +1,14 @@
-// audio/output-starts-on-click: a click on the page's status line (a user gesture) starts the audio context (its state is running). The worklet node is checked by the other audio scenarios.
+// audio/output-starts-on-click: a click on the page (a user gesture) starts the audio context (its state is running). The worklet node is checked by the other audio scenarios.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { sleep } from '../../lib/flow.mjs';
 
-const AT_STATUS = "(() => { const e = document.getElementById('status') || document.body; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()";
+const AT_GESTURE = "(() => { const e = document.getElementById('desktop') || document.body; const b = e.getBoundingClientRect(); return { x: b.left + 1, y: b.top + 1 }; })()";
 
 export default defineScenario({
   id: 'audio/output-starts-on-click',
   covers: ['page/module/audio-start', 'audio/output/context-running'],
   async run({ guest }) {
-    const c = await guest.ev(AT_STATUS);
+    const c = await guest.ev(AT_GESTURE);
     await guest.move(c);
     await guest.press(c, 'left', 1);
     const t0 = Date.now();

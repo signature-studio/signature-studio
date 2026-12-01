@@ -25,10 +25,10 @@ export async function deskInfo(page) {
       canvas: c ? { w: c.width, h: c.height, left: r.left, top: r.top, cssW: r.width, cssH: r.height } : null,
       stage: { w: stage.width, h: stage.height, left: stage.left, top: stage.top },
       guest: a ? { w: a.screen.guest.width, h: a.screen.guest.height } : null,
+      screen: a ? { dpr: a.screen.dpr, scale: a.screen.scale, room: a.screen.room } : null,
       state: a ? a.state : null,
       mode: snap && snap.desk ? snap.desk.mode : null,
       presents: snap && snap.desk ? snap.desk.presents : null,
-      info: document.getElementById('canvas-info')?.textContent ?? '',
     };
   }, CANVAS);
 }
@@ -245,9 +245,9 @@ export async function mainForm(guest) {
 }
 
 /** the page's visible elements: other than the canvas and the containers that hold it (they count only when they paint), and other than the WebView2 faces (counted apart);
- *  the standing elements of the page are the allowed ones (#status, #audio-status, #taskbar) */
+ *  #taskbar is allowed only when a minimized window is reported */
 export const VISIBLE_CHECK = `(() => {
-  const ALLOWED = ['status', 'audio-status', 'taskbar'];
+  const ALLOWED = ['taskbar'];
   const shown = (el) => {
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;

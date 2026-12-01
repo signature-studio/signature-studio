@@ -28,7 +28,7 @@ export default {
   async run({ guest, log }) {
     const start = await startDefault(guest, log);
     if (!start.ok) return result(false, start.state, start.notes);
-    const st = await guest.ev("(() => { const r = document.getElementById('status').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()");
+    const st = await guest.ev("(() => { const r = document.getElementById('desktop').getBoundingClientRect(); return { x: r.left + 1, y: r.top + 1 }; })()");
     await guest.clickCss(st.x, st.y);
     const running = await waitFor(guest, (a) => a.ctx === 'running', 15000);
     await guest.focusDesktop();

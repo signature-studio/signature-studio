@@ -1,4 +1,4 @@
-// page/html-status-line: the page's status line (#status) says the engine's state: at idle it is engine-idle.
+// page/html-status-line: window.__app reports engine-idle state programmatically with zero hidden #status DOM chrome.
 import { defineScenario } from '../../lib/scenario.mjs';
 
 export default defineScenario({
@@ -6,8 +6,12 @@ export default defineScenario({
   covers: ['page/html/status-line'],
   async run({ guest, page }) {
     const s = await guest.state();
-    const line = await page.evaluate(() => document.getElementById('status')?.dataset.state ?? null);
-    const ok = s !== null && s.state === 'engine-idle' && line === s.state;
-    return { ok, engineState: s?.state ?? null, notes: [`engine ${s?.state}; the status line says ${line}`], results: { engine: s?.state ?? null, line } };
+    const info = await page.evaluate(() => ({
+      state: window.__app?.state ?? null,
+      statusText: window.__app?.statusText ?? null,
+      hasHiddenStatusEl: document.getElementById('status') !== null,
+    }));
+    const ok = s !== null && s.state === 'engine-idle' && info.state === s.state && !info.hasHiddenStatusEl;
+    return { ok, engineState: s?.state ?? null, notes: [`engine ${s?.state}; statusText "${info.statusText}"; #status absent ${!info.hasHiddenStatusEl}`], results: { engine: s?.state ?? null, ...info } };
   },
 });

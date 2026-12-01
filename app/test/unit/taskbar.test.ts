@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { describeRaw, IN, SC, type RawInput } from '../../src/input/events.ts';
 import { IdleDriver, type EngineInput } from '../../src/engine/idle-driver.ts';
-import { TaskbarRestore, type RestoreButton } from '../../src/ui/taskbar.ts';
+import { createLazyTaskbarButton, TaskbarRestore, type RestoreButton } from '../../src/ui/taskbar.ts';
 import { TaskbarReport } from '../../src/engine/taskbar-report.ts';
 
 // Decision 0272: the page's restore button for a minimized window (the engine's taskbar entry, decision 0267). The Worker reads ss_g3_taskbar_iconic() and posts the window's number when it changes
@@ -186,17 +186,82 @@ describe('the syscmd event on the IdleDriver road (decision 0272: the same road 
   });
 });
 
-describe('the markup (index.html, style.css)', () => {
+describe('lazy taskbar markup (index.html, style.css)', () => {
   const APP = path.resolve(import.meta.dirname, '../..');
   const html = fs.readFileSync(path.join(APP, 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(APP, 'src/style.css'), 'utf8');
-  it('the restore control is a <button type="button"> (reachable by Tab, Enter and Space), hidden until the engine reports a window, in a status region that announces it', () => {
-    const m = /<div id="taskbar"([^>]*)>\s*<button id="taskbar-restore"([^>]*)>([^<]+)<\/button>\s*<\/div>/.exec(html);
-    expect(m, 'the #taskbar region with the #taskbar-restore button').not.toBeNull();
-    expect(m?.[1]).toContain('role="status"');
-    expect(m?.[2]).toContain('type="button"');
-    expect(m?.[2]).toMatch(/\bhidden\b/);
-    expect((m?.[3] ?? '').trim().length).toBeGreaterThan(0);
+  it('index.html has zero hidden elements and zero HTML comments; #taskbar-restore is created lazily only when minimized', () => {
+    expect(html).not.toMatch(/<!--|-->/);
+    expect(html).not.toMatch(/\bhidden([\s=/>]|$)/);
+    expect(html).not.toContain('taskbar-restore');
+
+    const children: FakeNode[] = [];
+    class FakeNode {
+      id = '';
+      type = '';
+      lang = '';
+      title = '';
+      textContent = '';
+      readonly attrs = new Map<string, string>();
+      readonly kids: FakeNode[] = [];
+      readonly listeners: (() => void)[] = [];
+      parent: FakeNode | null = null;
+      readonly tag: string;
+      constructor(tag: string) {
+        this.tag = tag;
+      }
+      setAttribute(k: string, v: string): void {
+        this.attrs.set(k, v);
+      }
+      append(...nodes: FakeNode[]): void {
+        for (const n of nodes) {
+          n.parent = this;
+          this.kids.push(n);
+        }
+      }
+      remove(): void {
+        if (!this.parent) return;
+        const i = this.parent.kids.indexOf(this);
+        if (i >= 0) this.parent.kids.splice(i, 1);
+        this.parent = null;
+      }
+      addEventListener(_type: string, fn: () => void): void {
+        this.listeners.push(fn);
+      }
+      get firstElementChild(): FakeNode | null {
+        return this.kids[0] ?? null;
+      }
+    }
+    const container = {
+      ownerDocument: { createElement: (tag: string) => new FakeNode(tag) },
+      append(...nodes: FakeNode[]) {
+        for (const n of nodes) {
+          n.parent = { kids: children } as FakeNode;
+          children.push(n);
+        }
+      },
+    } as unknown as HTMLElement;
+
+    const btn = createLazyTaskbarButton(container);
+    const sent: RawInput[] = [];
+    const restore = new TaskbarRestore(btn, {
+      send: (ev) => sent.push(ev),
+      focusDesktop: () => undefined,
+    });
+    expect(children.length).toBe(0);
+    restore.update(42);
+    expect(children.length).toBe(1);
+    const wrap = children[0]!;
+    expect(wrap.id).toBe('taskbar');
+    expect(wrap.attrs.get('role')).toBe('status');
+    const inner = wrap.firstElementChild!;
+    expect(inner.id).toBe('taskbar-restore');
+    expect(inner.type).toBe('button');
+    expect(inner.textContent.trim().length).toBeGreaterThan(0);
+    for (const fn of inner.listeners) fn();
+    expect(sent).toEqual([{ k: 'syscmd', kind: IN.SYSCMD, lid: 42, cmd: SC.RESTORE }]);
+    restore.update(0);
+    expect(children.length).toBe(0);
   });
   it("the button floats over the desktop and takes no room: it cannot change the room the screen is fitted into (no feedback into the guest's display size)", () => {
     expect(css).toMatch(/body\.screen-fit #taskbar \{[^}]*position: absolute;/);

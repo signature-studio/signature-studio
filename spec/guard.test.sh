@@ -118,6 +118,13 @@ printf 'key\tguest\n' > "$T/lift/plugins/fruity-balance/plugin.tsv"
 ( cd "$T" && ok "scan: L-104 Phase B allows lift/plugins/fruity-*/ stock plugin dir" "$(rc bash "$g/scan.sh" lift/plugins/fruity-balance/plugin.tsv)" 0 )
 printf '<title>FL Studio</title>\n' > "$T/app/index.html"
 ( cd "$T" && ok "scan: L-104 blocks FL Studio in app/index.html" "$(rc bash "$g/scan.sh" app/index.html)" 1 )
+printf '<!doctype html><html><body><!-- note --></body></html>\n' > "$T/app/index.html"
+( cd "$T" && ok "scan: L-106 htmlclean blocks HTML comment in app/index.html" "$(rc bash "$g/scan.sh" app/index.html)" 1 )
+printf '<!doctype html><html><body><div id="x" hidden></div></body></html>\n' > "$T/app/index.html"
+( cd "$T" && ok "scan: L-106 htmlclean blocks hidden attribute in app/index.html" "$(rc bash "$g/scan.sh" app/index.html)" 1 )
+printf '<!doctype html><html><body><main><div id="desktop"></div></main></body></html>\n' > "$T/app/index.html"
+( cd "$T" && ok "scan: L-106 htmlclean allows clean app/index.html" "$(rc bash "$g/scan.sh" app/index.html)" 0 )
+( cd "$here/.." && ok "scan: actual repo app/index.html passes scan.sh" "$(rc bash "$g/scan.sh" app/index.html)" 0 )
 printf 'const msg = "FL Studio";\n' > "$T/app/src/ui/x.ts"
 ( cd "$T" && ok "scan: L-104 blocks FL Studio in app/src/ui/*" "$(rc bash "$g/scan.sh" app/src/ui/x.ts)" 1 )
 cat > "$T/lift/harness/guest_ok.c" <<'EOF'
