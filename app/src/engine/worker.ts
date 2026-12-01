@@ -477,8 +477,10 @@ function serviceRenderWant(): void {
   const mode = gate.presenter;
   if (mode === PRESENTER_NONE) return;
   if (mode === PRESENTER_IMAGE) {
+    const now = performance.now();
     const swMinMs = driver?.ready ? DESK_POLL_SW_ACTIVE_MS : DESK_POLL_SW_BOOT_MS;
-    if (performance.now() - lastSwPresentAt < swMinMs) return;
+    if (now - lastSwPresentAt < swMinMs) return;
+    lastSwPresentAt = now;
   }
   if (mode === PRESENTER_SCENE) sceneOn();
   const api = compositor();

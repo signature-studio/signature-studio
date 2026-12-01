@@ -35,6 +35,7 @@ static void fle_sys_check_thread(const char *api)
 }
 
 double fle_audio_now_ms(void) __attribute__((weak));
+int fle_thread_wall_paced(void) __attribute__((weak));
 extern int emscripten_num_logical_cores(void) __attribute__((weak));
 
 uint32_t fle_sys_nproc(void)
@@ -83,7 +84,7 @@ static void os_qpc_sync(void)
     double now_ms;
     uint64_t now, target;
 
-    if (!fle_is_os_worker || !fle_audio_now_ms) return;
+    if (!fle_is_os_worker || !fle_audio_now_ms || !fle_thread_wall_paced || !fle_thread_wall_paced()) return;
     now_ms = fle_audio_now_ms();
     if (now_ms < 0.0) return;
     now = fle_clock_now();

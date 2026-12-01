@@ -691,6 +691,10 @@ static int prio_on;
 static int boot_idle_seen;
 static unsigned low_prio_rr;
 void fle_thread_set_priorities(int on) { prio_on = on; }
+int fle_thread_wall_paced(void)
+{
+    return __atomic_load_n(&boot_idle_seen, __ATOMIC_ACQUIRE) || (fle_audio_paced && fle_audio_paced());
+}
 static int32_t prio_of(unsigned i)
 {
     if (!prio_on) return 0;
@@ -1041,6 +1045,10 @@ static void vclock_wall_sync(double now_ms)
     uint64_t now, target;
 
     if (now_ms < 0.0) return;
+    if (!fle_thread_wall_paced()) {
+        vclock_wall_init = 0;
+        return;
+    }
     now = now_ticks();
     if (!vclock_wall_init) {
         vclock_wall_init = 1;
@@ -1186,7 +1194,7 @@ static int schedule_ex(int slice)
             int hr, have = next_deadline(&nx);
             double after_ms;
 
-            boot_idle_seen = 1;
+            __atomic_store_n(&boot_idle_seen, 1, __ATOMIC_RELEASE);
             if (fle_warn_idle) fle_warn_idle();
             if (fle_host_on_idle) fle_host_on_idle();
             if (fle_audio_idle_begin) fle_audio_idle_begin(cur);
@@ -1406,7 +1414,7 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
     if (fle_audio_poll_in_callback) fle_audio_poll_in_callback();
     desk_offer_in_callback();
     now_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
-    if (now_ms >= 0.0) {
+    if (now_ms >= 0.0 && fle_thread_wall_paced()) {
         double frame_ms = 1000.0 / (double)fle_display_hz();
         double ui_poll = frame_ms < 4.0 ? frame_ms : 4.0;
         double poll_interval = !is_ui_thread(cur) ? 2.0 : ui_poll;
@@ -1432,7 +1440,7 @@ static int try_deep_callback_step(thr *t, unsigned depth, int count_deferred)
                 if (count_deferred) pst.switches++;
                 return 1;
             }
-            if (boot_idle_seen || (fle_audio_paced && fle_audio_paced())) {
+            {
                 int o = pick_other();
                 int low_hold = prio_of(cur) < 0 && now_ms < low_prio_until_ms;
                 int uo = (boot_idle_seen && !low_hold && !is_ui_thread(cur) && prio_of(cur) <= 0) ? pick_other_ui() : -1;
@@ -1459,7 +1467,7 @@ void fle_thread_dwm_catchup(void)
     if (T[0].state != T_RUNNING) return;
     if (fle_callback_depth() != 2u) return;
     if (fle_win_table_writing && fle_win_table_writing()) return;
-    if (!fle_audio_now_ms) return;
+    if (!fle_audio_now_ms || !fle_thread_wall_paced()) return;
     now_ms = fle_audio_now_ms();
     if (now_ms < 0.0) return;
     min_dt = 1000.0 / (double)fle_display_hz();
@@ -1498,7 +1506,7 @@ void fle_progress_slice(void)
         return;
     }
     pst.slices++;
-    if (!(fle_audio_now_ms && fle_audio_now_ms() >= 0.0)) {
+    if (!(fle_audio_now_ms && fle_thread_wall_paced() && fle_audio_now_ms() >= 0.0)) {
         pst.ticks += slice_ticks;
         fle_sys_clock_advance_to(now_ticks() + slice_ticks);
     }
@@ -1824,7 +1832,7 @@ void fle_imp_DwmFlush(void)
         return;
     }
     now_ms = fle_audio_now_ms ? fle_audio_now_ms() : -1.0;
-    if (now_ms >= 0.0) {
+    if (now_ms >= 0.0 && fle_thread_wall_paced()) {
         thr *t = &T[cur];
         uint64_t cur_k, next_k;
 
