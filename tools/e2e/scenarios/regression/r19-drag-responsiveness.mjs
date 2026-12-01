@@ -45,9 +45,10 @@ async function dragWindowBottomRight(guest, win, dx, dy, minActivePresentFps, st
 
   // Bring window to front Z-order and focus its caption before capturing picBefore so uncovering an occluded
   // top/left edge or changing unfocused->focused titlebar tint does not false-positive topEdge/leftEdge.
+  // Sleep >=550ms to both let 4K software-2d finish painting (~280ms/frame) and clear Win32's 500ms double-click window.
   await guest.move(a);
   await guest.press(a, 'left', 1);
-  await sleep(120);
+  await sleep(550);
   const picBefore = await picture(guest);
   await guest.move(a);
   const p0 = await guest.ev(READ_PRESENTS);
@@ -89,7 +90,9 @@ async function dragWindowBottomRight(guest, win, dx, dy, minActivePresentFps, st
     prevPic = curPic;
   }
 
-  const picAfter = prevPic;
+  // If initial 33MB 4K dump exceeded the 480ms post-drop window (0 samples), take one fresh settled frame
+  // so picAfter always matches the final dropped window coordinates in rowsAfter (never stale tDrop+0ms!).
+  const picAfter = postDropSamples.length > 0 ? prevPic : (await sleep(250), await picture(guest));
   const rowsAfter = await table(guest);
   const moved = rowsAfter.find((w) => w.lid === win.lid) ?? win;
   const actualDx = moved.ax - win.ax;

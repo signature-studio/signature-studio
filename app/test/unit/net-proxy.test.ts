@@ -1,3 +1,4 @@
+import { Script } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
   WV2_BRIDGE_PATH,
@@ -241,5 +242,52 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(bridgeJs).toContain('isDisallowedExternal');
     expect(bridgeJs).toContain('navigator.sendBeacon');
     expect(bridgeJs).toContain('status: 204');
+  });
+
+  it('rewrites imagesrcset, commas inside srcset URLs, unclosed CSS url(...), and CSS image-set(...) strings, and ships valid bridge JS', async () => {
+    const bfUrl =
+      'https://cdn.encoder.cloud.image-line.com/image/https%3A%2F%2Fcdn.labels.cloud.image-line.com%2Fdynamic-objects%2Fflc-sounds%2Fb8b6cf13-b76f-4539-b7b7-a3e0c6543173-BF_FLC_Sale.png?f=webp&w=0&h=0&q=100';
+    const bfProxied =
+      '/_wv2/cdn.encoder.cloud.image-line.com/image/https%3A%2F%2Fcdn.labels.cloud.image-line.com%2Fdynamic-objects%2Fflc-sounds%2Fb8b6cf13-b76f-4539-b7b7-a3e0c6543173-BF_FLC_Sale.png?f=webp&w=0&h=0&q=100';
+
+    // Unclosed url(...) emitted by FL Cloud GenericBanner React style={{ backgroundImage: "url(".concat(...) }}
+    expect(rewriteWv2Css(`url(${bfUrl}`, 'sounds.cloud.image-line.com')).toBe(`url(${bfProxied}`);
+
+    // CSS image-set() and -webkit-image-set() bare quoted strings + disallowed external neutralization
+    expect(
+      rewriteWv2Css(
+        `background-image:-webkit-image-set("${bfUrl}" 1x, "/hi.webp" 2x);background-image:image-set("https://tracker.example/ad.png" 1x, url("${bfUrl}") 2x type("image/webp"))`,
+        'sounds.cloud.image-line.com',
+      ),
+    ).toBe(
+      `background-image:-webkit-image-set("${bfProxied}" 1x, "/_wv2/sounds.cloud.image-line.com/hi.webp" 2x);background-image:image-set("data:," 1x, url("${bfProxied}") 2x type("image/webp"))`,
+    );
+
+    // HTML <link rel="preload" imagesrcset="..."> + comma inside srcset URL + inline image-set style
+    const html = [
+      '<!doctype html><html><head>',
+      '<link rel="preload" as="image" imagesrcset="/poster-768.webp 768w, https://cdn.assets.cloud.image-line.com/p,1600.webp 1600w, https://tracker.example/bad.webp 2000w">',
+      '</head><body>',
+      '<div style="background-image: image-set(\'/card.webp\' 1x)"></div>',
+      '</body></html>',
+    ].join('');
+    const out = rewriteWv2Html(html, 'www.image-line.com');
+    expect(out).toContain(
+      'imagesrcset="/_wv2/www.image-line.com/poster-768.webp 768w, /_wv2/cdn.assets.cloud.image-line.com/p,1600.webp 1600w"',
+    );
+    expect(out).not.toContain('tracker.example');
+    expect(out).toContain('style="background-image: image-set(\'/_wv2/www.image-line.com/card.webp\' 1x)"');
+
+    // Bridge script parses cleanly and covers style Proxy, imageSrcset, CSSStyleSheet, setAttributeNS, and innerHTML
+    const bridgeJs = await handleWv2BridgeScript().text();
+    expect(() => new Script(bridgeJs)).not.toThrow();
+    expect(bridgeJs).toContain('patchStyleAccessor');
+    expect(bridgeJs).toContain('new Proxy(raw');
+    expect(bridgeJs).toContain("'imageSrcset'");
+    expect(bridgeJs).toContain('setAttributeNS');
+    expect(bridgeJs).toContain('CSSStyleSheet.prototype.insertRule');
+    expect(bridgeJs).toContain('CSSStyleSheet.prototype.replaceSync');
+    expect(bridgeJs).toContain('sanitizeHtmlFragment');
+    expect(bridgeJs).toContain('insertAdjacentHTML');
   });
 });

@@ -444,23 +444,40 @@ function isTagCh(c: string): boolean {
 }
 
 function rewriteSrcset(val: string, host: string): string {
-  const parts = val.split(',');
+  const n = val.length;
   const out: string[] = [];
-  for (const part of parts) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    let sp = 0;
-    while (sp < trimmed.length && !isWsCh(trimmed[sp]!)) sp++;
-    const rawUrl = trimmed.slice(0, sp);
-    if (isDisallowedExternalUrl(rawUrl)) continue;
-    const desc = trimmed.slice(sp);
+  let i = 0;
+  while (i < n) {
+    while (i < n && (isWsCh(val[i]!) || val[i] === ',')) i++;
+    if (i >= n) break;
+    const uStart = i;
+    while (i < n && !isWsCh(val[i]!)) i++;
+    let rawUrl = val.slice(uStart, i);
+    let desc = '';
+    if (rawUrl.endsWith(',')) {
+      while (rawUrl.endsWith(',')) rawUrl = rawUrl.slice(0, -1);
+    } else {
+      const dStart = i;
+      let parens = 0;
+      while (i < n) {
+        const ch = val[i]!;
+        if (ch === '(') parens++;
+        else if (ch === ')' && parens > 0) parens--;
+        else if (ch === ',' && parens === 0) break;
+        i++;
+      }
+      desc = val.slice(dStart, i).trimEnd();
+      if (i < n && val[i] === ',') i++;
+    }
+    if (!rawUrl || isDisallowedExternalUrl(rawUrl)) continue;
     out.push(`${rewriteHtmlAttrUrl(rawUrl, host)}${desc}`);
   }
   return out.join(', ');
 }
 
 function rewriteInlineCssAttr(val: string, host: string): string {
-  return val.toLowerCase().includes('url(') ? rewriteWv2Css(val, host) : val;
+  const low = val.toLowerCase();
+  return low.includes('url(') || low.includes('image-set(') ? rewriteWv2Css(val, host) : val;
 }
 
 const URL_ATTRS = new Set(['href', 'src', 'action', 'poster']);
@@ -504,7 +521,7 @@ function rewriteTagAttrs(tag: string, host: string): string {
       }
       const nextVal = URL_ATTRS.has(name)
         ? rewriteHtmlAttrUrl(rawVal, host)
-        : name === 'srcset'
+        : name === 'srcset' || name === 'imagesrcset'
           ? rewriteSrcset(rawVal, host)
           : name === 'style'
             ? rewriteInlineCssAttr(rawVal, host)
@@ -519,7 +536,13 @@ function rewriteTagAttrs(tag: string, host: string): string {
         i = j;
         continue;
       }
-      const nextVal = URL_ATTRS.has(name) ? rewriteHtmlAttrUrl(rawVal, host) : rawVal;
+      const nextVal = URL_ATTRS.has(name)
+        ? rewriteHtmlAttrUrl(rawVal, host)
+        : name === 'srcset' || name === 'imagesrcset'
+          ? rewriteSrcset(rawVal, host)
+          : name === 'style'
+            ? rewriteInlineCssAttr(rawVal, host)
+            : rawVal;
       out += `${eqPrefix}${nextVal}`;
       i = j;
     }
@@ -701,8 +724,13 @@ export function rewriteWv2Html(html: string, host: string): string {
   return injected ? out : `${bridgeTag}${out}`;
 }
 
-/** Linear O(n) CSS `url(...)` rewriter for proxied stylesheets (zero regex backtracking). */
+/** Linear O(n) CSS `url(...)` and `image-set(...)` rewriter for proxied stylesheets (zero regex backtracking). */
 export function rewriteWv2Css(css: string, host: string): string {
+  const step1 = rewriteCssUrlCalls(css, host);
+  return step1.toLowerCase().includes('image-set(') ? rewriteCssImageSetCalls(step1, host) : step1;
+}
+
+function rewriteCssUrlCalls(css: string, host: string): string {
   const lower = css.toLowerCase();
   const n = css.length;
   let out = '';
@@ -731,6 +759,49 @@ export function rewriteWv2Css(css: string, host: string): string {
     if (p < n) {
       out += ')';
       p++;
+    }
+    i = p;
+  }
+  return out;
+}
+
+function rewriteCssImageSetCalls(css: string, host: string): string {
+  const lower = css.toLowerCase();
+  const n = css.length;
+  let out = '';
+  let i = 0;
+  while (i < n) {
+    const idx = lower.indexOf('image-set(', i);
+    if (idx < 0) {
+      out += css.slice(i);
+      break;
+    }
+    out += css.slice(i, idx + 10);
+    let p = idx + 10;
+    let depth = 1;
+    while (p < n && depth > 0) {
+      const ch = css[p]!;
+      if (ch === '(') {
+        depth++;
+        out += ch;
+        p++;
+      } else if (ch === ')') {
+        depth--;
+        out += ch;
+        p++;
+      } else if ((ch === '"' || ch === "'") && depth === 1) {
+        const q = ch;
+        const vStart = ++p;
+        while (p < n && css[p] !== q) p++;
+        const raw = css.slice(vStart, p).trim();
+        const isUrlLike = raw.startsWith('/') || /^https?:\/\//i.test(raw);
+        const next = isUrlLike ? (isDisallowedExternalUrl(raw) ? 'data:,' : rewriteHtmlAttrUrl(raw, host)) : raw;
+        out += `${q}${next}${p < n ? q : ''}`;
+        if (p < n) p++;
+      } else {
+        out += ch;
+        p++;
+      }
     }
     i = p;
   }
@@ -823,21 +894,47 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     return raw;
   }
 
-  function rewriteSrcsetVal(raw) {
-    if (typeof raw !== 'string' || !raw.trim()) return raw;
-    return raw.split(',').map(function (part) {
-      var t = part.trim();
-      if (!t) return '';
-      var sp = t.search(/\\s/);
-      var urlPart = sp < 0 ? t : t.slice(0, sp);
-      if (isDisallowedExternal(urlPart)) return '';
-      if (sp < 0) return rewriteUrl(urlPart);
-      return rewriteUrl(urlPart) + t.slice(sp);
-    }).filter(Boolean).join(', ');
+  function isWs(c) {
+    return c === ' ' || c === '\\t' || c === '\\n' || c === '\\r' || c === '\\f';
   }
 
-  function rewriteCssUrls(raw) {
-    if (typeof raw !== 'string') return raw;
+  function rewriteSrcsetVal(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return raw;
+    var n = raw.length, out = [], i = 0;
+    while (i < n) {
+      while (i < n && (isWs(raw[i]) || raw[i] === ',')) i++;
+      if (i >= n) break;
+      var uStart = i;
+      while (i < n && !isWs(raw[i])) i++;
+      var urlPart = raw.slice(uStart, i);
+      var desc = '';
+      if (urlPart.endsWith(',')) {
+        while (urlPart.endsWith(',')) urlPart = urlPart.slice(0, -1);
+      } else {
+        var dStart = i, parens = 0;
+        while (i < n) {
+          var ch = raw[i];
+          if (ch === '(') parens++;
+          else if (ch === ')' && parens > 0) parens--;
+          else if (ch === ',' && parens === 0) break;
+          i++;
+        }
+        desc = raw.slice(dStart, i).trimEnd();
+        if (i < n && raw[i] === ',') i++;
+      }
+      if (!urlPart || isDisallowedExternal(urlPart)) continue;
+      out.push(rewriteUrl(urlPart) + desc);
+    }
+    return out.join(', ');
+  }
+
+  function hasCssUrl(raw) {
+    if (typeof raw !== 'string' || raw.length < 4) return false;
+    var low = raw.toLowerCase();
+    return low.indexOf('url(') >= 0 || low.indexOf('image-set(') >= 0;
+  }
+
+  function rewriteCssUrlCalls(raw) {
     var low = raw.toLowerCase();
     if (low.indexOf('url(') < 0) return raw;
     var out = '', i = 0, n = raw.length;
@@ -846,7 +943,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       if (idx < 0) { out += raw.slice(i); break; }
       out += raw.slice(i, idx + 4);
       var p = idx + 4;
-      while (p < n && (raw[p] === ' ' || raw[p] === '\\t' || raw[p] === '\\n' || raw[p] === '\\r')) p++;
+      while (p < n && isWs(raw[p])) p++;
       var q = (p < n && (raw[p] === '"' || raw[p] === "'")) ? raw[p++] : '';
       var vs = p;
       while (p < n && (q ? raw[p] !== q : raw[p] !== ')')) p++;
@@ -859,6 +956,39 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
       i = p;
     }
     return out;
+  }
+
+  function rewriteCssImageSetCalls(raw) {
+    var low = raw.toLowerCase();
+    if (low.indexOf('image-set(') < 0) return raw;
+    var out = '', i = 0, n = raw.length;
+    while (i < n) {
+      var idx = low.indexOf('image-set(', i);
+      if (idx < 0) { out += raw.slice(i); break; }
+      out += raw.slice(i, idx + 10);
+      var p = idx + 10, depth = 1;
+      while (p < n && depth > 0) {
+        var ch = raw[p];
+        if (ch === '(') { depth++; out += ch; p++; }
+        else if (ch === ')') { depth--; out += ch; p++; }
+        else if ((ch === '"' || ch === "'") && depth === 1) {
+          var q = ch, vs = ++p;
+          while (p < n && raw[p] !== q) p++;
+          var rawU = raw.slice(vs, p).trim();
+          var isUrlLike = rawU.startsWith('/') || /^https?:\\/\\//i.test(rawU);
+          var nextU = isUrlLike ? (isDisallowedExternal(rawU) ? 'data:,' : rewriteUrl(rawU)) : rawU;
+          out += q + nextU + (p < n ? q : '');
+          if (p < n) p++;
+        } else { out += ch; p++; }
+      }
+      i = p;
+    }
+    return out;
+  }
+
+  function rewriteCssUrls(raw) {
+    if (typeof raw !== 'string' || !hasCssUrl(raw)) return raw;
+    return rewriteCssImageSetCalls(rewriteCssUrlCalls(raw));
   }
 
   function patchProp(proto, prop, fn, blockExternal) {
@@ -882,6 +1012,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
 
   patchProp(window.HTMLScriptElement && window.HTMLScriptElement.prototype, 'src', rewriteUrl, true);
   patchProp(window.HTMLLinkElement && window.HTMLLinkElement.prototype, 'href', rewriteUrl, true);
+  patchProp(window.HTMLLinkElement && window.HTMLLinkElement.prototype, 'imageSrcset', rewriteSrcsetVal, false);
   patchProp(window.HTMLImageElement && window.HTMLImageElement.prototype, 'src', rewriteUrl, true);
   patchProp(window.HTMLImageElement && window.HTMLImageElement.prototype, 'srcset', rewriteSrcsetVal, false);
   patchProp(window.HTMLMediaElement && window.HTMLMediaElement.prototype, 'src', rewriteUrl, true);
@@ -889,31 +1020,251 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
   patchProp(window.HTMLSourceElement && window.HTMLSourceElement.prototype, 'srcset', rewriteSrcsetVal, false);
   patchProp(window.HTMLIFrameElement && window.HTMLIFrameElement.prototype, 'src', rewriteUrl, true);
 
+  function upperTag(el) {
+    return el && el.tagName ? String(el.tagName).toUpperCase() : '';
+  }
+
+  function rewriteAttrValue(el, attrName, value) {
+    var ln = String(attrName || '').toLowerCase();
+    var col = ln.indexOf(':');
+    if (col >= 0) ln = ln.slice(col + 1);
+    var v = String(value);
+    if (ln === 'src' || ln === 'poster' || ln === 'action' || (ln === 'href' && upperTag(el) !== 'A')) {
+      if (isDisallowedExternal(v)) return null;
+      return rewriteUrl(v);
+    }
+    if (ln === 'srcset' || ln === 'imagesrcset') return rewriteSrcsetVal(v);
+    if (ln === 'style' && hasCssUrl(v)) return rewriteCssUrls(v);
+    return v;
+  }
+
   var origSetAttr = Element.prototype.setAttribute;
   Element.prototype.setAttribute = function (name, value) {
-    var ln = String(name || '').toLowerCase();
-    var v = String(value);
-    if (ln === 'src' || ln === 'poster' || ln === 'action' || (ln === 'href' && this.tagName !== 'A')) {
-      if (isDisallowedExternal(v)) return;
-      v = rewriteUrl(v);
-    } else if (ln === 'srcset') {
-      v = rewriteSrcsetVal(v);
-    } else if (ln === 'style' && v.toLowerCase().indexOf('url(') >= 0) {
-      v = rewriteCssUrls(v);
-    }
-    return origSetAttr.call(this, name, v);
+    var next = rewriteAttrValue(this, name, value);
+    if (next === null) return;
+    return origSetAttr.call(this, name, next);
   };
 
+  var origSetAttrNS = Element.prototype.setAttributeNS;
+  if (typeof origSetAttrNS === 'function') {
+    Element.prototype.setAttributeNS = function (ns, name, value) {
+      var next = rewriteAttrValue(this, name, value);
+      if (next === null) return;
+      return origSetAttrNS.call(this, ns, name, next);
+    };
+  }
+
+  var origCssSetProp = window.CSSStyleDeclaration && CSSStyleDeclaration.prototype && CSSStyleDeclaration.prototype.setProperty;
+  if (typeof origCssSetProp === 'function') {
+    CSSStyleDeclaration.prototype.setProperty = function (prop, val, prio) {
+      if (typeof val === 'string' && hasCssUrl(val)) val = rewriteCssUrls(val);
+      return origCssSetProp.call(this, prop, val, prio);
+    };
+  }
   if (window.CSSStyleDeclaration && CSSStyleDeclaration.prototype) {
-    var origCssSetProp = CSSStyleDeclaration.prototype.setProperty;
-    if (typeof origCssSetProp === 'function') {
-      CSSStyleDeclaration.prototype.setProperty = function (prop, val, prio) {
-        if (typeof val === 'string' && val.toLowerCase().indexOf('url(') >= 0) val = rewriteCssUrls(val);
-        return origCssSetProp.call(this, prop, val, prio);
-      };
-    }
+    patchProp(CSSStyleDeclaration.prototype, 'cssText', rewriteCssUrls, false);
     patchProp(CSSStyleDeclaration.prototype, 'backgroundImage', rewriteCssUrls, false);
     patchProp(CSSStyleDeclaration.prototype, 'background', rewriteCssUrls, false);
+  }
+  if (window.CSSStyleProperties && window.CSSStyleProperties.prototype) {
+    patchProp(window.CSSStyleProperties.prototype, 'backgroundImage', rewriteCssUrls, false);
+    patchProp(window.CSSStyleProperties.prototype, 'background', rewriteCssUrls, false);
+  }
+
+  // Chromium exposes camelCase CSS properties (e.g. el.style.backgroundImage) as own named-interceptor
+  // properties on each CSSStyleDeclaration instance rather than on CSSStyleDeclaration.prototype.
+  // Wrap .style via a WeakMap-cached Proxy so every React/DOM style assignment is rewritten before fetch.
+  var styleProxyMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function wrapStyleObj(raw) {
+    if (!raw || typeof raw !== 'object' || !styleProxyMap || typeof Proxy !== 'function') return raw;
+    var cached = styleProxyMap.get(raw);
+    if (cached) return cached;
+    var p = new Proxy(raw, {
+      get: function (target, prop) {
+        var val = target[prop];
+        if (typeof val === 'function') {
+          if (prop === 'setProperty') {
+            return function (k, v, prio) {
+              if (typeof v === 'string' && hasCssUrl(v)) v = rewriteCssUrls(v);
+              return origCssSetProp ? origCssSetProp.call(target, k, v, prio) : target.setProperty(k, v, prio);
+            };
+          }
+          return val.bind(target);
+        }
+        return val;
+      },
+      set: function (target, prop, value) {
+        if (typeof value === 'string' && hasCssUrl(value)) value = rewriteCssUrls(value);
+        target[prop] = value;
+        return true;
+      }
+    });
+    styleProxyMap.set(raw, p);
+    return p;
+  }
+
+  function patchStyleAccessor(proto) {
+    if (!proto) return;
+    try {
+      var desc = Object.getOwnPropertyDescriptor(proto, 'style');
+      if (desc && typeof desc.get === 'function') {
+        Object.defineProperty(proto, 'style', {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: function () { return wrapStyleObj(desc.get.call(this)); },
+          set: typeof desc.set === 'function'
+            ? function (v) { desc.set.call(this, typeof v === 'string' && hasCssUrl(v) ? rewriteCssUrls(v) : v); }
+            : undefined
+        });
+      }
+    } catch (_) {}
+  }
+
+  patchStyleAccessor(window.HTMLElement && window.HTMLElement.prototype);
+  patchStyleAccessor(window.SVGElement && window.SVGElement.prototype);
+  patchStyleAccessor(window.MathMLElement && window.MathMLElement.prototype);
+  patchStyleAccessor(window.CSSStyleRule && window.CSSStyleRule.prototype);
+  patchStyleAccessor(window.CSSFontFaceRule && window.CSSFontFaceRule.prototype);
+  patchStyleAccessor(window.CSSKeyframeRule && window.CSSKeyframeRule.prototype);
+
+  if (window.CSSStyleSheet && CSSStyleSheet.prototype) {
+    var origInsertRule = CSSStyleSheet.prototype.insertRule;
+    if (typeof origInsertRule === 'function') {
+      CSSStyleSheet.prototype.insertRule = function (rule, idx) {
+        if (typeof rule === 'string' && hasCssUrl(rule)) rule = rewriteCssUrls(rule);
+        return arguments.length > 1 ? origInsertRule.call(this, rule, idx) : origInsertRule.call(this, rule);
+      };
+    }
+    var origReplace = CSSStyleSheet.prototype.replace;
+    if (typeof origReplace === 'function') {
+      CSSStyleSheet.prototype.replace = function (text) {
+        if (typeof text === 'string' && hasCssUrl(text)) text = rewriteCssUrls(text);
+        return origReplace.call(this, text);
+      };
+    }
+    var origReplaceSync = CSSStyleSheet.prototype.replaceSync;
+    if (typeof origReplaceSync === 'function') {
+      CSSStyleSheet.prototype.replaceSync = function (text) {
+        if (typeof text === 'string' && hasCssUrl(text)) text = rewriteCssUrls(text);
+        return origReplaceSync.call(this, text);
+      };
+    }
+  }
+
+  var textContentDesc = window.Node && Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+  var origTextContentSet = textContentDesc && typeof textContentDesc.set === 'function' ? textContentDesc.set : null;
+  if (origTextContentSet) {
+    try {
+      Object.defineProperty(Node.prototype, 'textContent', {
+        configurable: true,
+        enumerable: textContentDesc.enumerable,
+        get: textContentDesc.get,
+        set: function (v) {
+          if (upperTag(this) === 'STYLE' && typeof v === 'string' && hasCssUrl(v)) v = rewriteCssUrls(v);
+          origTextContentSet.call(this, v);
+        }
+      });
+    } catch (_) {}
+  }
+
+  var RAW_HTML_TAGS = { SCRIPT: 1, STYLE: 1, TEXTAREA: 1, TITLE: 1, NOSCRIPT: 1, TEMPLATE: 1 };
+  var innerHtmlDesc = window.Element && Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+  var origInnerHtmlGet = innerHtmlDesc && typeof innerHtmlDesc.get === 'function' ? innerHtmlDesc.get : null;
+  var origInnerHtmlSet = innerHtmlDesc && typeof innerHtmlDesc.set === 'function' ? innerHtmlDesc.set : null;
+
+  function mayContainDynamicUrl(html) {
+    var low = html.toLowerCase();
+    return low.indexOf('url(') >= 0 || low.indexOf('image-set(') >= 0 || low.indexOf('http://') >= 0 || low.indexOf('https://') >= 0 || low.indexOf('src=') >= 0 || low.indexOf('href=') >= 0 || low.indexOf('srcset=') >= 0 || low.indexOf('imagesrcset=') >= 0 || low.indexOf('poster=') >= 0;
+  }
+
+  function sanitizeHtmlFragment(html) {
+    if (!origInnerHtmlSet || !origInnerHtmlGet || typeof html !== 'string' || html.indexOf('<') < 0 || !mayContainDynamicUrl(html)) return html;
+    try {
+      var tpl = document.createElement('template');
+      origInnerHtmlSet.call(tpl, html);
+      var nodes = tpl.content.querySelectorAll('script,link,style,[src],[href],[srcset],[imagesrcset],[poster],[style]');
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var tag = el.tagName;
+        if (tag === 'STYLE') {
+          var txt = el.textContent || '';
+          if (hasCssUrl(txt) && origTextContentSet) origTextContentSet.call(el, rewriteCssUrls(txt));
+          continue;
+        }
+        if (tag === 'SCRIPT') {
+          var sSrc = el.getAttribute('src');
+          if (sSrc !== null) {
+            if (isDisallowedExternal(sSrc)) { el.remove(); continue; }
+            origSetAttr.call(el, 'src', rewriteUrl(sSrc));
+          }
+          continue;
+        }
+        if (tag === 'LINK') {
+          var lHref = el.getAttribute('href');
+          if (lHref !== null) {
+            if (isDisallowedExternal(lHref)) { el.remove(); continue; }
+            origSetAttr.call(el, 'href', rewriteUrl(lHref));
+          }
+          var lIs = el.getAttribute('imagesrcset');
+          if (lIs !== null) origSetAttr.call(el, 'imagesrcset', rewriteSrcsetVal(lIs));
+          continue;
+        }
+        var urlAttrs = ['src', 'poster', 'action'];
+        for (var j = 0; j < urlAttrs.length; j++) {
+          var aName = urlAttrs[j];
+          var aVal = el.getAttribute(aName);
+          if (aVal !== null) {
+            if (tag !== 'FORM' && isDisallowedExternal(aVal)) el.removeAttribute(aName);
+            else origSetAttr.call(el, aName, rewriteUrl(aVal));
+          }
+        }
+        if (tag !== 'A') {
+          var hVal = el.getAttribute('href');
+          if (hVal !== null) {
+            if (isDisallowedExternal(hVal)) el.removeAttribute('href');
+            else origSetAttr.call(el, 'href', rewriteUrl(hVal));
+          }
+        }
+        var ssVal = el.getAttribute('srcset');
+        if (ssVal !== null) origSetAttr.call(el, 'srcset', rewriteSrcsetVal(ssVal));
+        var isVal = el.getAttribute('imagesrcset');
+        if (isVal !== null) origSetAttr.call(el, 'imagesrcset', rewriteSrcsetVal(isVal));
+        var stVal = el.getAttribute('style');
+        if (stVal !== null && hasCssUrl(stVal)) origSetAttr.call(el, 'style', rewriteCssUrls(stVal));
+      }
+      return origInnerHtmlGet.call(tpl);
+    } catch (_) {
+      return html;
+    }
+  }
+
+  if (origInnerHtmlSet && origInnerHtmlGet) {
+    try {
+      Object.defineProperty(Element.prototype, 'innerHTML', {
+        configurable: true,
+        enumerable: innerHtmlDesc.enumerable,
+        get: origInnerHtmlGet,
+        set: function (v) {
+          if (typeof v === 'string') {
+            var ut = upperTag(this);
+            if (ut === 'STYLE') {
+              if (hasCssUrl(v)) v = rewriteCssUrls(v);
+            } else if (this instanceof HTMLElement && !RAW_HTML_TAGS[ut]) {
+              v = sanitizeHtmlFragment(v);
+            }
+          }
+          origInnerHtmlSet.call(this, v);
+        }
+      });
+    } catch (_) {}
+  }
+
+  var origInsertAdjHtml = Element.prototype.insertAdjacentHTML;
+  if (typeof origInsertAdjHtml === 'function') {
+    Element.prototype.insertAdjacentHTML = function (pos, html) {
+      if (typeof html === 'string' && this instanceof HTMLElement) html = sanitizeHtmlFragment(html);
+      return origInsertAdjHtml.call(this, pos, html);
+    };
   }
 
   var origFetch = window.fetch;
@@ -948,10 +1299,17 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     } catch (_) {}
   }
 
+  function rewriteStyleTextChild(parent, child) {
+    if (upperTag(parent) === 'STYLE' && child && child.nodeType === 3 && typeof child.nodeValue === 'string' && hasCssUrl(child.nodeValue)) {
+      child.nodeValue = rewriteCssUrls(child.nodeValue);
+    }
+  }
+
   if (window.Node && Node.prototype) {
     var origAppendChild = Node.prototype.appendChild;
     if (typeof origAppendChild === 'function') {
       Node.prototype.appendChild = function (child) {
+        rewriteStyleTextChild(this, child);
         var res = origAppendChild.call(this, child);
         patchSandboxIframe(child);
         return res;
@@ -960,6 +1318,7 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
     var origInsertBefore = Node.prototype.insertBefore;
     if (typeof origInsertBefore === 'function') {
       Node.prototype.insertBefore = function (child, ref) {
+        rewriteStyleTextChild(this, child);
         var res = origInsertBefore.call(this, child, ref);
         patchSandboxIframe(child);
         return res;
