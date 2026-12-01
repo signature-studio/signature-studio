@@ -216,12 +216,12 @@ describe('perfLine', () => {
 });
 
 describe('perfLogPath', () => {
-  it('FL_PERF_LOG wins; else perf-log.jsonl in the PARENT of FL_ASSETS_DIR; else not configured', () => {
-    expect(perfLogPath({ FL_PERF_LOG: '/x/y/log.jsonl', FL_ASSETS_DIR: '/a/b/assets' })).toBe('/x/y/log.jsonl');
-    expect(perfLogPath({ FL_ASSETS_DIR: '/a/b/assets' })).toBe('/a/b/perf-log.jsonl');
-    expect(perfLogPath({ FL_ASSETS_DIR: '/a/b/assets/' })).toBe('/a/b/perf-log.jsonl');
+  it('SS_PERF_LOG wins; else perf-log.jsonl in the PARENT of SS_ASSETS_DIR; else not configured', () => {
+    expect(perfLogPath({ SS_PERF_LOG: '/x/y/log.jsonl', SS_ASSETS_DIR: '/a/b/assets' })).toBe('/x/y/log.jsonl');
+    expect(perfLogPath({ SS_ASSETS_DIR: '/a/b/assets' })).toBe('/a/b/perf-log.jsonl');
+    expect(perfLogPath({ SS_ASSETS_DIR: '/a/b/assets/' })).toBe('/a/b/perf-log.jsonl');
     expect(perfLogPath({})).toBe('');
-    expect(perfLogPath({ FL_PERF_LOG: '', FL_ASSETS_DIR: '' })).toBe('');
+    expect(perfLogPath({ SS_PERF_LOG: '', SS_ASSETS_DIR: '' })).toBe('');
   });
 });
 
@@ -397,6 +397,6 @@ describe('the middleware', () => {
     const r = await call(noLogBase, { body: '{"a":1}' });
     expect(r.status).toBe(503);
     expect(r.headers['x-perf-stored']).toBe('no');
-    expect(r.body).toContain('FL_PERF_LOG');
+    expect(r.body).toContain('SS_PERF_LOG');
   });
 });

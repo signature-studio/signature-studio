@@ -1,4 +1,4 @@
-// Copy of serve-once-o9.mjs with head = work-r22 (R2-2b). Runs one R1-6b O9 scenario (tools/verify-kit/tools/scn-o9.json: close the wizard, open Settings → General, scroll it, shot before and after) once with sdriveg2-lat.mjs. Same serving as serve-once-r21.mjs. One positional argument: the bundle, `e13` (artifacts/bundles/fl-engine-ci-0363b050) or `head` (~/.cache/signature-studio/work-r21/bundle/fl-Oz, L01-L06 + L08). Output: out/o9-<e13|head>-<N>.
+// Copy of serve-once-o9.mjs with head = work-r22 (R2-2b). Runs one R1-6b O9 scenario (tools/verify-kit/tools/scn-o9.json: close the wizard, open Settings → General, scroll it, shot before and after) once with sdriveg2-lat.mjs. Same serving as serve-once-r21.mjs. One positional argument: the bundle, `e13` (artifacts/bundles/ss-engine-ci-0363b050) or `head` (~/.cache/signature-studio/work-r21/bundle/ss-Oz, L01-L06 + L08). Output: out/o9-<e13|head>-<N>.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { freePort } from './lib/cdp.mjs';
 const which = process.argv[2];
 const kit = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(kit, '..', '..');
-const bundleDirs = { e13: path.join(repo, 'artifacts', 'bundles', 'fl-engine-ci-0363b050'), head: path.join(os.homedir(), '.cache', 'signature-studio', 'work-r22', 'bundle', 'fl-Oz') };
+const bundleDirs = { e13: path.join(repo, 'artifacts', 'bundles', 'ss-engine-ci-0363b050'), head: path.join(os.homedir(), '.cache', 'signature-studio', 'work-r22', 'bundle', 'ss-Oz') };
 if (!bundleDirs[which]) { console.error('usage: node serve-once-o9.mjs <e13|head>'); process.exit(2); }
 const bundleDir = bundleDirs[which];
 if (!fs.existsSync(path.join(bundleDir, 'manifest.json'))) { console.error('no manifest.json in ' + bundleDir); process.exit(2); }
@@ -39,7 +39,7 @@ async function main() {
     fs.symlinkSync(bundleDir, path.join(assets, BUNDLE));
     fs.copyFileSync(path.join(bundleDir, 'manifest.json'), path.join(assets, 'manifest.json'));
     fs.symlinkSync(zip, path.join(assets, 'proj', 'serina1-serum2.zip'));
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });

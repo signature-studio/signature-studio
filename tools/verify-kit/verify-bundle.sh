@@ -22,15 +22,15 @@
 #   clean                   removes bundles, builds and profiles (keeps out/)
 # order: (Xvfb: exec ./start-xvfb.sh in the background) fetch NEW; fetch PREV; page REF; (exec ./serve.sh 5040 NEW REF; exec ./serve.sh 5041 PREV REF in the background); preflight; scenes chrome / scenes firefox; alpha7; idle chrome / idle firefox; play; ab; export; report; clean
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-NEW=${NEW:-}; PREV=${PREV:-fl-engine-ci-ff5ee429}; export NEW PREV REF WORKER   # NEW, REF (git ref of the page), WORKER (version) are set by the operator
+NEW=${NEW:-}; PREV=${PREV:-ss-engine-ci-ff5ee429}; export NEW PREV REF WORKER   # NEW, REF (git ref of the page), WORKER (version) are set by the operator
 mode=${1:-help}; shift
 log() { echo "$(date +%T) $* load $(cut -d' ' -f1 /proc/loadavg) io $(io)" | tee -a $K/out/steps.log; }
 need_x() { [ -S /tmp/.X11-unix/X77 ] || { echo "NO X SERVER :77: start it first (exec ./start-xvfb.sh in the background). Firefox without WebGL gives other values: stop."; exit 2; }; }
 case "$mode" in
 fetch)
   b=$1; d=$K/bundles/$b; mkdir -p $d; rm -rf $K/assets-$b; mkdir -p $K/assets-$b
-  wrangler r2 object get "fl-web-assets/$b/manifest.json" --remote --file $d/manifest.json 2>&1 | grep -E "complete|rror"
-  for f in $(python3 $K/tools/bundle-files.py $d); do wrangler r2 object get "fl-web-assets/$b/$f" --remote --file $d/$f 2>&1 | grep -E "rror"; done
+  wrangler r2 object get "signature-studio-assets/$b/manifest.json" --remote --file $d/manifest.json 2>&1 | grep -E "complete|rror"
+  for f in $(python3 $K/tools/bundle-files.py $d); do wrangler r2 object get "signature-studio-assets/$b/$f" --remote --file $d/$f 2>&1 | grep -E "rror"; done
   python3 $K/tools/bundle-files.py $d verify | tee $K/out/fetch-$b.txt; [ ${PIPESTATUS[0]} -eq 0 ] || { echo "MANIFEST MISMATCH"; exit 1; }
   node $K/tools/mkbr.mjs $d
   ln -sfn $d $K/assets-$b/$b; cp $d/manifest.json $K/assets-$b/manifest.json; ln -sfn $K/proj $K/assets-$b/proj

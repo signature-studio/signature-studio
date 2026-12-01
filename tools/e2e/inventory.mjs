@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The inventory of the features (Issue #1485): what the running FL and the repository hold, written as TSV (one file per area) and summary.json.
-// Usage: node tools/e2e/inventory.mjs --out <DIR> [--budget 20m]     (needs tools/e2e/node_modules (npm ci), Chromium, and the bundle lift/out-app/bundle/{raw,br}/fl-Oz)
+// Usage: node tools/e2e/inventory.mjs --out <DIR> [--budget 20m]     (needs tools/e2e/node_modules (npm ci), Chromium, and the bundle lift/out-app/bundle/{raw,br}/ss-Oz)
 // The FL side runs in the production delivery (lib/delivery.mjs), in one page: the start (lib/common.mjs startProject), then, read from the window table (lib/dump.mjs):
 //   menus.tsv    the 8 labels of the menu bar (their places are the bar's fractions: MENU_LABELS) and each drop-down's items: the count is the number of Down presses until
 //                the drop-down's picture repeats (its rectangle's hash); an item is `File > #n` (its number: the names are not read from the picture, no OCR). The memory names
@@ -26,7 +26,7 @@ import { sleep } from './lib/flow.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
 const appDir = path.join(repo, 'app');
-const BUNDLE = 'fl-Oz';
+const BUNDLE = 'ss-Oz';
 const bundleDir = path.join(repo, 'lift', 'out-app', 'bundle', 'raw', BUNDLE);
 const brDir = path.join(repo, 'lift', 'out-app', 'bundle', 'br', BUNDLE);
 const MAX_ITEMS = 80;
@@ -242,7 +242,7 @@ async function main() {
     plugins: pluginRows({ classes: read('inputs/plugin-classes.tsv'), external: read('inputs/external-plugins.tsv') }),
     delivery: deliveryRows({ manifest }),
     page: pageRows({ exists }),
-    resources: resourceRows({ installer: read('inputs/fl-installer-files.tsv') }),
+    resources: resourceRows({ installer: read('inputs/installer-files.tsv') }),
   };
   const fl = { ok: false, error: null, menus: 0, windows: 0, topbar: 0, settings: 0 };
   const flRows = { menus: [], windows: [], topbar: [], settings: [] };
@@ -286,7 +286,7 @@ async function main() {
     topbar: flRows.topbar,
     settings: flRows.settings,
     plugins: repoRows.plugins,
-    file: fileRows({ installer: read('inputs/fl-installer-files.tsv'), menuRows: menuItems }),
+    file: fileRows({ installer: read('inputs/installer-files.tsv'), menuRows: menuItems }),
     resources: repoRows.resources,
     page: repoRows.page,
     delivery: repoRows.delivery,

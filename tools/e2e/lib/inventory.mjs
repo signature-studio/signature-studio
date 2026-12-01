@@ -57,7 +57,7 @@ export function pluginRows({ classes, external }) {
   return rows;
 }
 
-/** the File menu's files: the templates (Data\Templates\*.flp), the demo songs and projects (Data\Demo projects\*.flp) of inputs/fl-installer-files.tsv, and the File drop-down's items of menus.tsv */
+/** the File menu's files: the templates (Data\Templates\*.flp), the demo songs and projects (Data\Demo projects\*.flp) of inputs/installer-files.tsv, and the File drop-down's items of menus.tsv */
 export function fileRows({ installer, menuRows = [] }) {
   const seen = new Map();
   const rows = [];
@@ -67,10 +67,10 @@ export function fileRows({ installer, menuRows = [] }) {
     if (!/\.flp$/i.test(g)) continue;
     if (g.startsWith('Data\\Templates\\')) {
       const rel = g.slice('Data\\Templates\\'.length).replace(/\.flp$/i, '');
-      add({ id: `file/template/${slug(rel)}`, kind: 'template', name: g.split('\\').pop().replace(/\.flp$/i, ''), source: `inputs/fl-installer-files.tsv ${g}`, how: `Data\\Templates, ${r.bytes} B`, nameSource: 'memory' });
+      add({ id: `file/template/${slug(rel)}`, kind: 'template', name: g.split('\\').pop().replace(/\.flp$/i, ''), source: `inputs/installer-files.tsv ${g}`, how: `Data\\Templates, ${r.bytes} B`, nameSource: 'memory' });
     } else if (g.startsWith('Data\\Demo projects\\')) {
       const rel = g.slice('Data\\Demo projects\\'.length).replace(/\.flp$/i, '');
-      add({ id: `file/demo/${slug(rel)}`, kind: 'demo', name: g.split('\\').pop().replace(/\.flp$/i, ''), source: `inputs/fl-installer-files.tsv ${g}`, how: `Data\\Demo projects, ${r.bytes} B`, nameSource: 'memory' });
+      add({ id: `file/demo/${slug(rel)}`, kind: 'demo', name: g.split('\\').pop().replace(/\.flp$/i, ''), source: `inputs/installer-files.tsv ${g}`, how: `Data\\Demo projects, ${r.bytes} B`, nameSource: 'memory' });
     }
   }
   for (const m of menuRows) {
@@ -80,7 +80,7 @@ export function fileRows({ installer, menuRows = [] }) {
   return rows;
 }
 
-/** the languages (System\Languages\<code>.moe) and the themes (Artwork\Themes\<name>.flstheme, one theme per file, in any folder) of inputs/fl-installer-files.tsv */
+/** the languages (System\Languages\<code>.moe) and the themes (Artwork\Themes\<name>.flstheme, one theme per file, in any folder) of inputs/installer-files.tsv */
 export function resourceRows({ installer }) {
   const seen = new Map();
   const rows = [];
@@ -90,14 +90,14 @@ export function resourceRows({ installer }) {
     const g = r.guest;
     let m = /^System\\Languages\\([a-z]{2})\.moe$/i.exec(g);
     if (m) {
-      add({ id: `settings/language/${slug(m[1])}`, kind: 'language', name: m[1].toLowerCase(), source: `inputs/fl-installer-files.tsv ${g}`, how: `System\\Languages, ${r.bytes} B`, nameSource: 'memory' });
+      add({ id: `settings/language/${slug(m[1])}`, kind: 'language', name: m[1].toLowerCase(), source: `inputs/installer-files.tsv ${g}`, how: `System\\Languages, ${r.bytes} B`, nameSource: 'memory' });
       continue;
     }
     const t = /^Artwork\\Themes\\(?:.+\\)?([^\\]+)\.flstheme$/i.exec(g);
     if (t) themes.add(t[1]);
   }
   for (const name of [...themes].sort()) {
-    add({ id: `settings/theme/${slug(name)}`, kind: 'theme', name, source: `inputs/fl-installer-files.tsv Artwork\\Themes\\${name}.flstheme`, how: 'the .flstheme file of the theme (its name is the file name)', nameSource: 'memory' });
+    add({ id: `settings/theme/${slug(name)}`, kind: 'theme', name, source: `inputs/installer-files.tsv Artwork\\Themes\\${name}.flstheme`, how: 'the .flstheme file of the theme (its name is the file name)', nameSource: 'memory' });
   }
   return rows;
 }

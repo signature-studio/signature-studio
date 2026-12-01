@@ -19,7 +19,7 @@ import {
   PERF_EXIT_EVIDENCE_MAX,
   PERF_EXIT_FACTS_MAX_BYTES,
   PERF_EXIT_KIND_MAX,
-  PERF_EXIT_LAST_FLE_MAX,
+  PERF_EXIT_LAST_ENGINE_MAX,
   PERF_EXIT_STOP_LINE_MAX,
   utf8Length,
 } from '../../shared/perf.ts';
@@ -27,7 +27,7 @@ import { sanitizeEngineText, type EngineStop } from './exit-message.ts';
 import type { GuestScreenInfo } from '../ui/screen-fit.ts';
 import type { FilesUsage } from '../files/usage.ts';
 import type { AssetsReport } from '../bundle/assets-report.ts';
-import type { EngineWindow } from '../engine/fruity-log.ts';
+import type { EngineWindow } from '../engine/engine-log.ts';
 
 export type BeaconReason = 'first-idle' | 'periodic' | 'exit' | 'error';
 export const BEACON_PERIOD_MS = 30_000;
@@ -38,7 +38,7 @@ export const BEACON_MAX_PERIODIC = 20;
  * flat `input.n / p50Ms / p95Ms / maxMs / lastMs` of versions 1 and 2 (listener -> putImageData) are gone from `input`, so that nothing reads the old definition as the new one. `input.stages` says where the time goes.
  * Still 3 (decision 0209): `engine.exit.message` is an OPTIONAL string added to the existing `engine.exit` object (the engine's last words, at most 400 characters, personal parts removed: exit-message.ts). A version 3 reader that
  * does not know it ignores it (the server stores the object as it is; shared/perf.ts beaconProblems checks the field only when it is there), and a record without it is a record of the engine before this change. * Still 3 (Issue #1364): `uiWindows` is an OPTIONAL array of the top-level windows of the engine's window table (class name and size, at most 8, the front first; no title, no position). The page works out no scale: the size of the FL window against the device pixel ratio is read from the records. Absent: the log has no window table yet (a record from before this change). * Decision 0205 (still version 3: it has not been deployed): the answer is the frame posted in the processing window; `input.answered / late / noAnswer` count the processed inputs by how they were answered, and an input with no answer is not in the percentiles.
- * Still 3 (Issue #1380): `engine.exit.stop` (the stop report's facts: lastFle, stopLine, abortKind, memoryBytes) and `engine.exit.evidence` (the first non-background pixel line) are OPTIONAL, added to `engine.exit`; `files.engine` gets the
+ * Still 3 (Issue #1380): `engine.exit.stop` (the stop report's facts: lastEngine, stopLine, abortKind, memoryBytes) and `engine.exit.evidence` (the first non-background pixel line) are OPTIONAL, added to `engine.exit`; `files.engine` gets the
  * answers' kinds (`answeredUnderDemo`, `answeredFlp`, `answeredBytes`: counts only). A record without them is a record from before this change.
  * Still 3 (Issue #1398): `desk.recent10s` (the presents of the last 10 s and their rate), `input.inputToPresentMsP50` / `input.inputToPresentMsP95` (the same numbers as `input.eventToRaf`'s p50Ms / p95Ms) and the top-level `rafIntervalMsP95`
  * (the same number as `display.raf.recent10s.p95Ms`) are OPTIONAL: a record from before this change has none of them.
@@ -373,14 +373,14 @@ export function exitFacts(
     stop === null
       ? null
       : {
-          lastFle: stop.lastFle === null ? null : sanitizeEngineText(stop.lastFle, PERF_EXIT_LAST_FLE_MAX),
+          lastEngine: stop.lastEngine === null ? null : sanitizeEngineText(stop.lastEngine, PERF_EXIT_LAST_ENGINE_MAX),
           stopLine: sanitizeEngineText(stop.stopLine, PERF_EXIT_STOP_LINE_MAX),
           abortKind: stop.abortKind === null ? null : sanitizeEngineText(stop.abortKind, PERF_EXIT_KIND_MAX),
           memoryBytes: stop.memoryBytes,
         };
   let ev: string | null = evidence === null ? null : sanitizeEngineText(evidence, PERF_EXIT_EVIDENCE_MAX);
   const over = (): boolean => utf8Length(JSON.stringify({ stop: s, evidence: ev })) > PERF_EXIT_FACTS_MAX_BYTES;
-  if (over() && s) s = { ...s, lastFle: null };
+  if (over() && s) s = { ...s, lastEngine: null };
   if (over()) ev = null;
   return { stop: s, evidence: ev || null };
 }

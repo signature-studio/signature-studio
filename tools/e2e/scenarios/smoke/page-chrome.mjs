@@ -1,6 +1,6 @@
 // (d) page-chrome (Issue #1481): the page is the guest's screen and nothing else. At the first idle: (i) the canvas fills the window (its width and height differ from the window's by at most 1 CSS px);
 // (ii) no other element of the body is shown: an element counts when it is displayed with a box, except the canvas and the containers that hold it (they count only when they paint: a background, a border, an outline or text),
-// and except the Browser face (WebView2: the iframe data-fl-webview2 and its box), which is the content of an FL window (#1376 / #1419 keep it as it is; it is reported apart);
+// and except the Browser face (WebView2: the iframe data-ss-webview2 and its box), which is the content of an FL window (#1376 / #1419 keep it as it is; it is reported apart);
 // (iii) the text of the page has no data: picture (a cursor's picture is never written out as text: Issue #1481).
 import { waitStable } from '../../lib/flow.mjs';
 
@@ -24,7 +24,7 @@ const CHECK = `(() => {
   for (let e = canvas ? canvas.parentElement : null; e && e !== document.body; e = e.parentElement) holders.add(e);
   // the Browser face (WebView2, #1376 / #1419) is the content of an FL window: its iframe and the box that holds it are counted apart
   const faceParts = new Set();
-  for (const f of document.querySelectorAll('iframe[data-fl-webview2]')) { faceParts.add(f); if (f.parentElement) faceParts.add(f.parentElement); }
+  for (const f of document.querySelectorAll('iframe[data-ss-webview2]')) { faceParts.add(f); if (f.parentElement) faceParts.add(f.parentElement); }
   const others = [];
   const faces = [];
   for (const el of document.body.querySelectorAll('*')) {

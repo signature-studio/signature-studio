@@ -3,7 +3,7 @@
 // Used by tools/assets-middleware.ts (vite dev / vite preview) and worker/index.ts (Cloudflare Worker + R2), so that both answer the same way.
 
 /** engine.kind values that run the lifted FL engine. Anything else at the default path is refused (an allow-list: nothing that is not the real engine slips through by being new). */
-export const REAL_ENGINE_KINDS: readonly string[] = ['emscripten-fruity-v1'];
+export const REAL_ENGINE_KINDS: readonly string[] = ['signature-studio-v1'];
 /** a manifest bigger than this is not inspected (a real manifest is a few KB) */
 export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 export const POLICY_DOC = 'docs/policies/progress-integrity.md';
@@ -54,7 +54,7 @@ export function brokenManifestBody(detail: string): string {
 
 /** the 404 for a missing default manifest: says what is missing, not just "not found" */
 export function notDeployedBody(extra = ''): string {
-  return `実エンジンのバンドルが未配置です。\n/assets/manifest.json が見つかりません。実エンジン(emscripten-fruity-v1)のバンドルの manifest.json をここ(FL_ASSETS_DIR の直下、R2 ならキー manifest.json)に置いてください。\nダミー実装で代用してはいけません。\n理由: ${POLICY_DOC}\n${extra}`;
+  return `実エンジンのバンドルが未配置です。\n/assets/manifest.json が見つかりません。実エンジン(signature-studio-v1)のバンドルの manifest.json をここ(SS_ASSETS_DIR の直下、R2 ならキー manifest.json)に置いてください。\nダミー実装で代用してはいけません。\n理由: ${POLICY_DOC}\n${extra}`;
 }
 
 /** decides from the text of the manifest the default path would serve */

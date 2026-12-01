@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// spec/fl-installer-extract.test.mjs : tools/fl-installer-extract.mjs(接頭辞に一致する全ファイルを、インストール先の相対のパスで書く)を確かめる。実物のインストーラは使わない。
-// NSIS は合成する(ヘッダは LZMA1 で圧縮する。テストの中の小さな符号化器で作る。ファイルの中身は無圧縮)。spec/fl-installer-files.test.mjs の合成と同じ作り。
+// spec/installer-extract.test.mjs : tools/installer-extract.mjs(接頭辞に一致する全ファイルを、インストール先の相対のパスで書く)を確かめる。実物のインストーラは使わない。
+// NSIS は合成する(ヘッダは LZMA1 で圧縮する。テストの中の小さな符号化器で作る。ファイルの中身は無圧縮)。spec/installer-files.test.mjs の合成と同じ作り。
 // 一時ファイルはリポジトリの .tmp-spec-fe-* に作り、終わったら消す。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TOOL = path.join(ROOT, 'tools/fl-installer-extract.mjs');
+const TOOL = path.join(ROOT, 'tools/installer-extract.mjs');
 let failed = 0;
 const ok = (name, got, want) => {
   if (JSON.stringify(got) === JSON.stringify(want)) console.log(`ok   ${name}`);

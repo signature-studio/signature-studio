@@ -29,7 +29,7 @@ afterEach(() => {
   sent.length = 0;
 });
 
-const manifest = { engine: { kind: 'emscripten-fruity-v1', env: {} } } as unknown as Manifest;
+const manifest = { engine: { kind: 'signature-studio-v1', env: {} } } as unknown as Manifest;
 const assets = {
   module: {} as WebAssembly.Module,
   seed: new Uint8Array(0),

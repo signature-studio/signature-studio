@@ -16,7 +16,7 @@
 //   blackShare (Issue #1362): the fraction (0..1) of the pixels whose R, G and B are all <= 16, in the PAGE's own picture (CDP Page.captureScreenshot of the Browser's area: x 0, y 76, 364 x 974 guest px at the desktop's scale).
 //   guestBlackShare: the same fraction of the compositor's picture (window.__app.deskDumpBase64(true), guest px), the measure of #1355. Not judged.
 //   cloudPressed: the cloud tab (guest 267,125) was pressed once before the judgement (probe-navigate.mjs's press).
-//   iframeCount: the iframes of the page that carry the mark data-fl-webview2 (the WebView2 face: app/src/ui/webview2-surface.ts). iframeRect: the first one's rectangle, CSS px from the room's origin (#stage), or null.
+//   iframeCount: the iframes of the page that carry the mark data-ss-webview2 (the WebView2 face: app/src/ui/webview2-surface.ts). iframeRect: the first one's rectangle, CSS px from the room's origin (#stage), or null.
 //   boundsRect: the last put_Bounds of the engine's log (its bounds and origin=X,Y of the window: the guest's pixels) in the same frame, at the desktop's scale. A window whose origin is negative (the list pane: x -5) is placed at its negative origin, and the face is clipped to the desktop (its rectangle is not).
 //   boundsMatch: true when iframeCount >= 1 and each of x, y, w, h of iframeRect and boundsRect differs by at most 2 CSS px.
 //   browserComponents: the number of 8-connected groups of the pixels of the rectangle that are not the background colour (the most common of the four corners' colours), with at least 16 pixels.
@@ -126,12 +126,12 @@ const HIT_POINTS = (rects) => {
     .map((r) => [Number(r.x), Number(r.y), Number(r.w), Number(r.h)])
     .filter((a) => a.every(Number.isFinite));
   const lit = safe.map(([x, y, w, h]) => `[${x},${y},${w},${h}]`).join(',');
-  return `(() => { const s = document.getElementById('stage').getBoundingClientRect(); let points = 0, hits = 0; for (const [rx, ry, rw, rh] of [${lit}]) { for (let x = rx + 2; x <= rx + rw - 2; x += 2) for (let y = ry + 2; y <= ry + rh - 2; y += 2) { points++; const e = document.elementFromPoint(Math.floor(s.x + x), Math.floor(s.y + y)); if (e && e.hasAttribute('data-fl-webview2')) hits++; } } return { points, hits }; })()`;
+  return `(() => { const s = document.getElementById('stage').getBoundingClientRect(); let points = 0, hits = 0; for (const [rx, ry, rw, rh] of [${lit}]) { for (let x = rx + 2; x <= rx + rw - 2; x += 2) for (let y = ry + 2; y <= ry + rh - 2; y += 2) { points++; const e = document.elementFromPoint(Math.floor(s.x + x), Math.floor(s.y + y)); if (e && e.hasAttribute('data-ss-webview2')) hits++; } } return { points, hits }; })()`;
 };
 /** the tagName of the element 4 CSS px inside the bottom edge of the rectangle r (the middle of its width) */
 const BOTTOM_HIT = (r) => `(() => { const s = document.getElementById('stage').getBoundingClientRect(); const e = document.elementFromPoint(Math.floor(s.x + ${r.x + r.w / 2}), Math.floor(s.y + ${r.y + r.h - 4})); return e ? e.tagName : null; })()`;
 const round3 = (r) => ({ x: Math.round(r.x * 1000) / 1000, y: Math.round(r.y * 1000) / 1000, w: Math.round(r.w * 1000) / 1000, h: Math.round(r.h * 1000) / 1000 });
-const FACE = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); const d = document.getElementById('desktop').getBoundingClientRect(); const a = window.__app; const g = a && a.screen && a.screen.guest ? a.screen.guest : null; const frames = Array.from(document.querySelectorAll('iframe[data-fl-webview2]')); const f = frames[0] ? frames[0].getBoundingClientRect() : null; return { stage: { x: s.x, y: s.y }, desk: { x: d.x, y: d.y, w: d.width, h: d.height }, guestW: g ? g.width : null, guestH: g ? g.height : null, clip: frames[0] ? frames[0].style.clipPath : null, count: frames.length, rect: f ? { x: f.x - s.x, y: f.y - s.y, w: f.width, h: f.height } : null, srcdocLength: frames[0] ? (frames[0].srcdoc || '').length : null, frameBackground: frames[0] ? getComputedStyle(frames[0]).backgroundColor : null }; })()`;
+const FACE = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); const d = document.getElementById('desktop').getBoundingClientRect(); const a = window.__app; const g = a && a.screen && a.screen.guest ? a.screen.guest : null; const frames = Array.from(document.querySelectorAll('iframe[data-ss-webview2]')); const f = frames[0] ? frames[0].getBoundingClientRect() : null; return { stage: { x: s.x, y: s.y }, desk: { x: d.x, y: d.y, w: d.width, h: d.height }, guestW: g ? g.width : null, guestH: g ? g.height : null, clip: frames[0] ? frames[0].style.clipPath : null, count: frames.length, rect: f ? { x: f.x - s.x, y: f.y - s.y, w: f.width, h: f.height } : null, srcdocLength: frames[0] ? (frames[0].srcdoc || '').length : null, frameBackground: frames[0] ? getComputedStyle(frames[0]).backgroundColor : null }; })()`;
 const PUT_BOUNDS = /put_Bounds \(\S+\) bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+)(?: origin=(-?\d+),(-?\d+))?/;
 /** the number of pixels of a PNG (base64, decoded in the page) whose R, G and B are all <= BLACK_MAX, and the number of pixels */
 const countBlack = (b64) => `(async () => { const img = new Image(); img.src = 'data:image/png;base64,${b64}'; await img.decode(); const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; const g = c.getContext('2d'); g.drawImage(img, 0, 0); const px = g.getImageData(0, 0, c.width, c.height).data; let black = 0; for (let i = 0; i < px.length; i += 4) if (px[i] <= ${BLACK_MAX} && px[i + 1] <= ${BLACK_MAX} && px[i + 2] <= ${BLACK_MAX}) black++; return { black, n: c.width * c.height }; })()`;
@@ -236,7 +236,7 @@ async function main() {
   let server = null, chrome = null, cdp = null, navAt = null;
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
 
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();

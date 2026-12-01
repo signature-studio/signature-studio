@@ -1,4 +1,4 @@
-// Runs the R2-4c-1 start scenario (tools/verify-kit/tools/scn-o20-start.json: close the wizard, wait 800 ms, shot `o20-start`, describe the windows) once with sdriveg2-lat.mjs, on the bare product URL (no query, no flags). Same serving as serve-once-o9.mjs. One positional argument: the bundle, `work-r24` (~/.cache/signature-studio/work-r24/bundle/fl-Oz, the bundle after the R2-4 intake) or `base` (~/.cache/signature-studio/work/bundle/fl-Oz, the bundle before it). Output: tools/verify-kit/out/o20-<work-r24|base>-<N>/ (gitignored: o20-start.png, report.json, report.md).
+// Runs the R2-4c-1 start scenario (tools/verify-kit/tools/scn-o20-start.json: close the wizard, wait 800 ms, shot `o20-start`, describe the windows) once with sdriveg2-lat.mjs, on the bare product URL (no query, no flags). Same serving as serve-once-o9.mjs. One positional argument: the bundle, `work-r24` (~/.cache/signature-studio/work-r24/bundle/ss-Oz, the bundle after the R2-4 intake) or `base` (~/.cache/signature-studio/work/bundle/ss-Oz, the bundle before it). Output: tools/verify-kit/out/o20-<work-r24|base>-<N>/ (gitignored: o20-start.png, report.json, report.md).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { freePort } from './lib/cdp.mjs';
 const which = process.argv[2];
 const kit = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(kit, '..', '..');
-const bundleDirs = { 'work-r24': path.join(os.homedir(), '.cache', 'signature-studio', 'work-r24', 'bundle', 'fl-Oz'), 'work-r25': path.join(os.homedir(), '.cache', 'signature-studio', 'work-r25', 'bundle', 'fl-Oz'), base: path.join(os.homedir(), '.cache', 'signature-studio', 'work', 'bundle', 'fl-Oz') };
+const bundleDirs = { 'work-r24': path.join(os.homedir(), '.cache', 'signature-studio', 'work-r24', 'bundle', 'ss-Oz'), 'work-r25': path.join(os.homedir(), '.cache', 'signature-studio', 'work-r25', 'bundle', 'ss-Oz'), base: path.join(os.homedir(), '.cache', 'signature-studio', 'work', 'bundle', 'ss-Oz') };
 if (!bundleDirs[which]) { console.error('usage: node serve-once-o20.mjs <work-r24|work-r25|base> [tempo|rclick|esc|rc1..rc6]'); process.exit(2); }
 const bundleDir = bundleDirs[which];
 if (!fs.existsSync(path.join(bundleDir, 'manifest.json'))) { console.error('no manifest.json in ' + bundleDir); process.exit(2); }
@@ -39,7 +39,7 @@ async function main() {
     fs.symlinkSync(bundleDir, path.join(assets, BUNDLE));
     fs.copyFileSync(path.join(bundleDir, 'manifest.json'), path.join(assets, 'manifest.json'));
     fs.symlinkSync(zip, path.join(assets, 'proj', 'serina1-serum2.zip'));
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });

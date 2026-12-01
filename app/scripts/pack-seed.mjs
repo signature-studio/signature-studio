@@ -9,7 +9,7 @@
 // A host field that starts with '@lazy-file:' (Issue #1345) is a --lazy HOST of the list itself: the list says the file is served after the start, and the same SHA-256 check applies.
 // --lazy HOST (repeatable, Issue #1315): a host file of the list that is NOT packed. It is checked against the list the same way and written to the side manifest under `left_out`;
 // pack-assets.mjs --lazy-file names it, and the page downloads it after the engine has started (the engine reads it from <root>/seed/<HOST> as it reads the packed files).
-// Layout (little endian): 'FLSEEDP1' (8 bytes) | u32 header_length | header (UTF-8 JSON) | the data region.
+// Layout (little endian): 'SSSEEDP1' (8 bytes) | u32 header_length | header (UTF-8 JSON) | the data region.
 // A JSON manifest is written next to the pack (<pack file>.manifest.json).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -113,7 +113,7 @@ function main(argv) {
   const header = Buffer.from(pyJson({ version: 1, root: 'seed', count: files.length, data_bytes: off, files }), 'utf8');
   const len = Buffer.alloc(4);
   len.writeUInt32LE(header.length);
-  const pack = Buffer.concat([Buffer.from('FLSEEDP1', 'ascii'), len, header, ...blobs]);
+  const pack = Buffer.concat([Buffer.from('SSSEEDP1', 'ascii'), len, header, ...blobs]);
   fs.writeFileSync(a.out, pack);
   const largest = files
     .map((f) => [f.size, f.path])

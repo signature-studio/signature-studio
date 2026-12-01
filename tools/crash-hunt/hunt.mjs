@@ -1,6 +1,6 @@
 // crash-hunt (Issue #1405, extended by #1417): walks the FL screen's operations in the lifted engine's page and records what each one did, one probe per path and DPR.
 // Usage: node tools/crash-hunt/hunt.mjs --out <directory> [--budget 50m] [--bundle <raw/<name>>] [--seed 20251125] [--resume] [--only <id>[,<id>...]]   (run through tools/crash-hunt/run.sh; needs app/node_modules and app/dist, as boot-bundle.mjs does).
-//   --budget: a number with s, m or h (50m). --bundle: the bundle directory (default lift/out-app/bundle/raw/fl-Oz). --seed: the seed of the random DPR (1.01 to 2.24).
+//   --budget: a number with s, m or h (50m). --bundle: the bundle directory (default lift/out-app/bundle/raw/ss-Oz). --seed: the seed of the random DPR (1.01 to 2.24).
 //   --resume: continues from <out>/crash-hunt-state.json. --skip-startup: a test aid (the startup check is not run; startup is then null).
 //   --only <id>[,<id>...] (e.g. View/11/1 or File/9/11,View/11/1): probes those items only (and the items on their paths, which open their submenus), in the DPR 1 walk, and stops after that walk.
 // Walk: two walks, one per DPR (1, then the random one). Each walk: (a) the menus: the 8 top labels of the bar (their places are the bar's fractions, the bar is found in the window table),
@@ -133,7 +133,7 @@ export function topBarParts(list) {
 /** the fingerprint of a stop: the last "fle: " line without digits and addresses, 80 characters at most */
 export function fingerprint(result, stop) {
   if (result === 'hung') return '(停滞)';
-  const fle = stop && stop.lastFle;
+  const fle = stop && stop.lastEngine;
   if (!fle) return '(fle 無し)';
   return fle.replace(/0x[0-9a-fA-F]+/g, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').slice(0, 80);
 }
@@ -177,7 +177,7 @@ function parseArgs(argv) {
   return {
     budgetMs: Number(m[1]) * { s: 1000, m: 60000, h: 3600000 }[m[2]],
     out: path.resolve(out),
-    bundle: path.resolve(get('--bundle') ?? path.join(repo, 'lift/out-app/bundle/raw/fl-Oz')),
+    bundle: path.resolve(get('--bundle') ?? path.join(repo, 'lift/out-app/bundle/raw/ss-Oz')),
     seed: Number(get('--seed') ?? 20251125),
     resume: argv.includes('--resume'),
     skipStartup: argv.includes('--skip-startup'),
@@ -707,7 +707,7 @@ function markdown(sum, date) {
   const remainingNotes = sum.remaining.filter((r) => r.startsWith('(')).map((r) => `- ${r}`).join('\n');
   return `# crash-hunt ${date} (Issue #1405, #1417)
 
-実エンジン: \`tools/crash-hunt/run.sh\` で、fe-build の bundle(raw/fl-Oz)の engine を、headless Chrome で起動し、FL の画面の操作(メニュー・キー・右クリック・上部バー・Settings・Browser・Mixer のインサート)を 1 件ずつ踏んだ。runner の値。この機械とは別枠。
+実エンジン: \`tools/crash-hunt/run.sh\` で、fe-build の bundle(raw/ss-Oz)の engine を、headless Chrome で起動し、FL の画面の操作(メニュー・キー・右クリック・上部バー・Settings・Browser・Mixer のインサート)を 1 件ずつ踏んだ。runner の値。この機械とは別枠。
 
 ## 概要
 
@@ -719,7 +719,7 @@ function markdown(sum, date) {
 
 ## フィンガープリントごとの一覧(期待される終了を除く)
 
-| フィンガープリント(\`stop.lastFle\` の先頭 80 字) | 件数 | 結果 | DPR | 代表の経路(3 件) |
+| フィンガープリント(\`stop.lastEngine\` の先頭 80 字) | 件数 | 結果 | DPR | 代表の経路(3 件) |
 |---|---|---|---|---|
 ${rows || '| (停止なし) | 0 | - | - | - |'}
 

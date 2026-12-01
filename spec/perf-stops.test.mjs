@@ -32,7 +32,7 @@ try {
   const V = { version: 'vtest00000001' };
   const stopPerf = {
     reason: 'exit', pageMs: 120000, bundle: V, guestScreen: { dpr: 1.7647 },
-    engine: { state: 'exited', exit: { reason: 'stopped', code: 134, presents: 1, stop: { lastFle: 'fle: RegOpenKeyExW: an empty component, reached after 3 keys', stopLine: '== stop: SIGABRT (runtime abort, see runtime message)', abortKind: '(not a runtime message)', memoryBytes: 1 } } },
+    engine: { state: 'exited', exit: { reason: 'stopped', code: 134, presents: 1, stop: { lastEngine: 'fle: RegOpenKeyExW: an empty component, reached after 3 keys', stopLine: '== stop: SIGABRT (runtime abort, see runtime message)', abortKind: '(not a runtime message)', memoryBytes: 1 } } },
   };
   const quietPerf = { reason: 'periodic', pageMs: 15000, bundle: V, engine: { state: 'engine-idle', exit: null } };
   const startedPerf = { reason: 'first-idle', pageMs: 9000, bundle: V, engine: { state: 'engine-idle', exit: null } };
@@ -66,7 +66,7 @@ try {
   const fle = (tail) => `fle: RaiseException: exception code 0xeedfade, flags 0x1, 8 argument(s) raised; ${tail}`;
   const LA = fle('no frame-based handler took it (11 frames searched)');
   const LB = fle('a frame-based handler took it, then the exit (11 frames searched)');
-  const stopRs = (lastFle) => [{ t: '2026-11-24T10:00:00.000Z', p: { engine: { exit: { reason: 'stopped', code: 134, stop: { lastFle, stopLine: '== stop: SIGABRT (runtime abort, see runtime message)', abortKind: '(not a runtime message)' } } } } }];
+  const stopRs = (lastEngine) => [{ t: '2026-11-24T10:00:00.000Z', p: { engine: { exit: { reason: 'stopped', code: 134, stop: { lastEngine, stopLine: '== stop: SIGABRT (runtime abort, see runtime message)', abortKind: '(not a runtime message)' } } } } }];
   ok('stop: the first 80 characters of the two last fle lines are the same (the old cut could not tell them apart)', [LA.slice(0, 80) === LB.slice(0, 80)], [true]);
   ok('stop: the same type of stop with another reason after 80 characters has another fingerprint', stopFingerprint(stopRs(LA)) !== stopFingerprint(stopRs(LB)), true);
   ok('stop: the last fle line is cut at 200 characters (the first part of the fingerprint)', stopFingerprint(stopRs('a'.repeat(300))).split(' | ')[0].length, 200);

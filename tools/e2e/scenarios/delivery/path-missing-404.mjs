@@ -7,7 +7,7 @@ export default defineScenario({
   covers: ['delivery/path/missing-404'],
   displays: ['4k-dpr1'],
   async run() {
-    const res = await workerFetch('/assets/fl-Oz/no-such-object.0000000000ff.bin', { method: 'HEAD' });
+    const res = await workerFetch('/assets/ss-Oz/no-such-object.0000000000ff.bin', { method: 'HEAD' });
     const ok = res.status === 404;
     return { ok, notes: [`a name the bucket does not hold: ${res.status}`], results: { status: res.status } };
   },

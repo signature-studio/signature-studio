@@ -1,13 +1,13 @@
-// Issue #1383: the page keeps the virtual registry's HKCU tree (lift/runtime/fle_reg.c). The records are one file in the browser's OPFS, /fl/state/hkcu.log: the page's origin, so it is
+// Issue #1383: the page keeps the virtual registry's HKCU tree (lift/runtime/fle_reg.c). The records are one file in the browser's OPFS, /ss/state/hkcu.log: the page's origin, so it is
 // kept when the page is reloaded or closed, and removed with the site's data. Only the engine's Worker opens it: a synchronous access handle, flushed after every record, so a record
 // is on the disk when the guest's call returns. Nothing leaves the browser (no beacon, no request carries the bytes).
 // Issue #1385: the same file keeps the user's files under the profile (C:\Users\user: the records filePut, dirMake and fileDel of reg-journal.ts). The name is kept from #1383.
 // The file holds the live records (reg-journal.ts). It is rewritten (compacted) when it is over 4 MiB and over twice the live records, and it never grows past REG_STATE_LIMIT.
-// /fl/state is a PROTECTED path of the file manager (paths.ts): the file manager cannot change it.
+// /ss/state is a PROTECTED path of the file manager (paths.ts): the file manager cannot change it.
 
 import { parseRecord, RegJournal } from './reg-journal.ts';
 
-export const REG_STATE_DIR: readonly string[] = ['fl', 'state'];
+export const REG_STATE_DIR: readonly string[] = ['ss', 'state'];
 export const REG_STATE_FILE = 'hkcu.log';
 /** the most bytes the saved records may take (Issue #1383: 100 MB) */
 export const REG_STATE_LIMIT = 100 * 1024 * 1024;
@@ -78,13 +78,13 @@ async function acquire(
   }
 }
 
-/** opens the saved registry of this page in OPFS (/fl/state/hkcu.log); throws when OPFS or its synchronous access handle is unavailable (no volatile fallback) */
+/** opens the saved registry of this page in OPFS (/ss/state/hkcu.log); throws when OPFS or its synchronous access handle is unavailable (no volatile fallback) */
 export async function openRegState(log: (level: 'info' | 'warn', text: string) => void): Promise<RegState> {
   const storage = (
     globalThis.navigator as unknown as { storage?: { getDirectory?: () => Promise<unknown> } } | undefined
   )?.storage;
   if (!storage?.getDirectory) {
-    const msg = 'OPFS persistent storage is required for the registry store (/fl/state/hkcu.log)';
+    const msg = 'OPFS persistent storage is required for the registry store (/ss/state/hkcu.log)';
     log('warn', msg);
     throw new Error(msg);
   }

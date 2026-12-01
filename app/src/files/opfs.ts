@@ -57,7 +57,7 @@ export async function detectRoot(nav: OpfsNavigator = navigator): Promise<Storag
     throw new FsError('unsupported', 'This browser has no Origin Private File System (OPFS) support.');
   try {
     const d = await nav.storage.getDirectory();
-    const probe = `.fl-probe-${Math.random().toString(36).slice(2, 10)}`; // unique per tab: Firefox allows one writable per file
+    const probe = `.ss-probe-${Math.random().toString(36).slice(2, 10)}`; // unique per tab: Firefox allows one writable per file
     try {
       const w = await (await d.getFileHandle(probe, { create: true })).createWritable();
       await w.write(new Uint8Array([1]));

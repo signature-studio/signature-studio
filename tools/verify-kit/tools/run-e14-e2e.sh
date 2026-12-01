@@ -1,6 +1,6 @@
 #!/bin/bash
 # run-e14-e2e.sh [--echo] [TARGET ...]   (ci1, 0321; started only on the PM's signal, in a quiet Chrome window; see E2E-INVENTORY.md)
-# The e2e of the final page of E14 (P + V7 = page-e14-PV7) with the engine bundle of the production E13 (fl-engine-ci-0363b050), target by target (default: preview dev worker; worker is the heavy one and goes last).
+# The e2e of the final page of E14 (P + V7 = page-e14-PV7) with the engine bundle of the production E13 (ss-engine-ci-0363b050), target by target (default: preview dev worker; worker is the heavy one and goes last).
 #   --echo   prints what it WOULD run and checks that the inputs exist; starts nothing (no Chrome, no server, no test)
 # Before each target: no other Chrome/Firefox/Wine/compiler/node-Export process, free -m and vmstat noted in out/steps.log (swap in/out must be 0), wait-quiet.mjs (load <= 8, I/O pressure 0, no swap traffic).
 # Results: $APP_LOGS-<target>/e2e-results.json and the output of each target in $LOGDIR/e2e-<target>.txt; a line per target in out/steps.log; copied to lift/out-git/ci1-results/0277/e14/e2e/.
@@ -14,7 +14,7 @@ PAGE=$K/page-$PAGEREF/app
 WQ_LOAD=${WQ_LOAD:-8}                  # the load limit of wait-quiet: 8 for a timed run; the PM allowed <= 12 for this functional (untimed) e2e on 2026-11-07 08:5x
 ONLY=${ONLY:-}                         # a comma list of e2e groups (run.mjs --only), to repeat the groups that failed
 TAG=${TAG:-pv7}
-BUNDLE=$K/bundles/fl-engine-ci-0363b050
+BUNDLE=$K/bundles/ss-engine-ci-0363b050
 EMCC_DIR=/opt/emsdk/upstream/emscripten
 BASE=$K/tmp/e2e-$TAG
 LOGDIR=$BASE/logs

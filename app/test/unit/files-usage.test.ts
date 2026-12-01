@@ -49,7 +49,7 @@ const base: BeaconInput = {
   pageMs: 123456.5,
   visibility: 'visible',
   browser,
-  bundle: { name: 'fl-Oz', version: '2', engineKind: 'emscripten-fruity-v1' },
+  bundle: { name: 'ss-Oz', version: '2', engineKind: 'signature-studio-v1' },
   state: 'engine-idle',
   exit: null,
   error: null,

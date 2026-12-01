@@ -29,7 +29,7 @@ export const MIME: Readonly<Record<string, string>> = {
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.txt': 'text/plain; charset=utf-8',
-  '.flpack': 'application/octet-stream',
+  '.sspack': 'application/octet-stream',
   '.map': 'application/json',
 };
 

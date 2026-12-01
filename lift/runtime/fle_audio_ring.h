@@ -21,7 +21,7 @@
 #define FLE_AUDIO_RING_CHANNELS   2u            /* interleaved L R; a mono buffer is copied to both */
 #define FLE_AUDIO_BLOCK_LOG       256u          /* the last 256 appends */
 #define FLE_AUDIO_LEAD_MS         300u          /* S-audio-lead (PM decision on decision 0139, raised by #1432): the DEFAULT lead of the write cursor over the play cursor, in ms. Learn gives "typically about 15 milliseconds' worth of audio data" (GetCurrentPosition; the value 15 is still
-                                                 * selectable); 300 ms rides out the stalls of the engine after its first idle (#1432: under load 150 to 280 ms with no audio refill; 60 ms let a 60 ms stall through as an underrun). Adjustable: FLE_AUDIO_LEAD_MS (native environment), leadMs of fleAudioSab (page), 1..1000 */
+                                                 * selectable); 300 ms rides out the stalls of the engine after its first idle (#1432: under load 150 to 280 ms with no audio refill; 60 ms let a 60 ms stall through as an underrun). Adjustable: FLE_AUDIO_LEAD_MS (native environment), leadMs of ssAudioSab (page), 1..1000 */
 
 /* state */
 #define FLE_AUDIO_CLOSED  0u   /* no device object yet */
@@ -88,9 +88,9 @@ void fle_audio_ring_sync_consumer(void);
 uint32_t fle_audio_ring_fill(void);
 
 /* ---- the browser transport ----
- * In a wasm build the transport is JavaScript embedded in fle_audio_ring.c (EM_JS): it works on the SharedArrayBuffer ring that the page made (harness/web/audio/ring.js), which the Worker hands over as globalThis.fleAudioSab
+ * In a wasm build the transport is JavaScript embedded in fle_audio_ring.c (EM_JS): it works on the SharedArrayBuffer ring that the page made (harness/web/audio/ring.js), which the Worker hands over as globalThis.ssAudioSab
  * ({ sab, cap, dataOffset }) before the engine starts. Without it (any other wasm build, any native build) there is no external consumer and the virtual clock is the source. */
-/* 1 when the consumer is external (wasm with fleAudioSab); the play position is then the AudioWorklet's read count. */
+/* 1 when the consumer is external (wasm with ssAudioSab); the play position is then the AudioWorklet's read count. */
 int fle_audio_external(void);
 /* A region of a secondary buffer was committed by Unlock: `first_frame` is the output frame at which the device will read its first frame (the consumed count plus the region's distance ahead of the play cursor), `frames` its
  * length. Lets the page measure the delay from the engine's write to the AudioWorklet's read. A no-op without an external consumer. */

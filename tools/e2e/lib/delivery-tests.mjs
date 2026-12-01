@@ -20,7 +20,7 @@ import { beaconProblems, PERF_PATH, PERF_MAX_BODY } from '../../../app/shared/pe
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const REPO = path.resolve(here, '..', '..', '..');
-export const BUNDLE = 'fl-Oz';
+export const BUNDLE = 'ss-Oz';
 const BUNDLE_DIR = path.join(REPO, 'lift', 'out-app', 'bundle', 'raw', BUNDLE);
 const BR_DIR = path.join(REPO, 'lift', 'out-app', 'bundle', 'br', BUNDLE);
 export const FEATURES_GENERATED = path.resolve(here, '..', 'features', 'generated', 'delivery.tsv');
@@ -49,7 +49,7 @@ export function bundle() {
   return cache;
 }
 
-/** the bucket key of a reference (its URL without /assets/): `fl-Oz/<file>` */
+/** the bucket key of a reference (its URL without /assets/): `ss-Oz/<file>` */
 export const keyOf = (ref) => decodeURIComponent(ref.url.slice('/assets/'.length));
 /** the stored (brotli) file of a reference in the bundle's br directory */
 export const brFileOf = (ref) => path.join(BR_DIR, keyOf(ref).slice(BUNDLE.length + 1));

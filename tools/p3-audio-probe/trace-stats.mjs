@@ -1,6 +1,6 @@
 // Counting check for the boot window (#1334): reads the TSV of measure.mjs --trace (one row per 50 ms: the page's underrun and playing quanta, the engine's WR and RD in frames, its publish count and maxPubGapMs) and prints what the two counts measure.
 // Usage: node tools/p3-audio-probe/trace-stats.mjs <trace.tsv> > stats.json
-// The output (AudioWorklet) quantum is 128 frames, an underrun is a quantum that starts with fewer than 128 frames ahead of RD (fle-out.worklet.js), so "fill" = WR - RD. The predicted starvation of a publish streak (no publish between two samples) is the streak minus the time the output takes to read the frames above 128 (at the RD rate measured over the streak).
+// The output (AudioWorklet) quantum is 128 frames, an underrun is a quantum that starts with fewer than 128 frames ahead of RD (ss-out.worklet.js), so "fill" = WR - RD. The predicted starvation of a publish streak (no publish between two samples) is the streak minus the time the output takes to read the frames above 128 (at the RD rate measured over the streak).
 // Resolution: the samples are 50 ms apart, so streak and run lengths are good to about 50 ms at each end. The engine's own maxPubGapMs is exact (the last row).
 import fs from 'node:fs';
 

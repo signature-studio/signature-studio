@@ -5,7 +5,7 @@
 // Reported, not judged: the face's iframes, the loads of the face's documents, and the engine's Navigate lines (with their URIs) and fire lines (the engine's log, up to its 600-line cap).
 import { closeWelcome, dismissProblems, noThanks, sleep, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
 
-const FACE_ATTR = 'data-fl-webview2';
+const FACE_ATTR = 'data-ss-webview2';
 // the Browser panel's two tabs, in the guest's pixels at DPR 1 (tools/browser-panel/measure.mjs: the first tab 35,125, the cloud tab 267,125). The layout is in CSS
 // pixels of the desktop (a DPR 2 guest has two guest pixels per CSS pixel), so the tabs are scaled by guest px per CSS px (as dismissProblems does)
 const TAB_OTHER = { gx: 35, gy: 125 };

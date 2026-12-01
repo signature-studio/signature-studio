@@ -112,7 +112,7 @@ export function formatBytes(n: number): string {
 }
 
 /** decision 0216 (R5 of act1's requirements): folders whose loss makes the engine forget its registration or licence; the file manager asks before it deletes, renames or moves them or a folder that holds them. The folders do not exist yet (act1/stage 3 create them). */
-export const PROTECTED_PATHS: readonly string[] = ['/fl/state', '/fl/license'];
+export const PROTECTED_PATHS: readonly string[] = ['/ss/state', '/ss/license'];
 
 /** the first protected folder that `path` is, is inside, or contains; null when none */
 export function protectedHit(path: string): string | null {

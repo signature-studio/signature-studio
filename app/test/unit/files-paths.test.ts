@@ -108,14 +108,14 @@ describe('paths', () => {
 
 describe('the folders the file manager asks about (act1 R5)', () => {
   it('knows the two folders and everything around them', () => {
-    expect(PROTECTED_PATHS).toEqual(['/fl/state', '/fl/license']);
-    expect(protectedHit('/fl/state')).toBe('/fl/state');
-    expect(protectedHit('/fl/state/registrations.bin')).toBe('/fl/state');
-    expect(protectedHit('/fl')).toBe('/fl/state');
-    expect(protectedHit('/')).toBe('/fl/state');
-    expect(protectedHit('/fl/license/x')).toBe('/fl/license');
-    expect(protectedHit('/fl/other')).toBeNull();
-    expect(protectedHit('/flstate')).toBeNull();
-    expect(protectedHit('/Projects/fl/state')).toBeNull();
+    expect(PROTECTED_PATHS).toEqual(['/ss/state', '/ss/license']);
+    expect(protectedHit('/ss/state')).toBe('/ss/state');
+    expect(protectedHit('/ss/state/registrations.bin')).toBe('/ss/state');
+    expect(protectedHit('/ss')).toBe('/ss/state');
+    expect(protectedHit('/')).toBe('/ss/state');
+    expect(protectedHit('/ss/license/x')).toBe('/ss/license');
+    expect(protectedHit('/ss/other')).toBeNull();
+    expect(protectedHit('/ssstate')).toBeNull();
+    expect(protectedHit('/Projects/ss/state')).toBeNull();
   });
 });

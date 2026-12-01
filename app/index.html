@@ -5,12 +5,12 @@
     <meta name="robots" content="noindex,nofollow" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="data:," />
-    <title>FL Studio web (private)</title>
+    <title>Signature Studio</title>
   </head>
   <body>
     <!-- Issue #1481: the page shows the engine's canvas and nothing else. Every element below except the canvas and the notes that appear when they are needed is hidden: their text stays in the DOM for the page's log and the tests. -->
     <header hidden>
-      <h1>FL Studio web <small>private build, F2</small></h1>
+      <h1>Signature Studio <small>private build, F2</small></h1>
       <div id="bundle-info" class="muted">no bundle loaded</div>
       <div id="audio-status" role="status" data-state="starting" class="muted">音: 準備中</div>
       <div id="status" role="status" data-state="idle">starting</div>
@@ -36,7 +36,7 @@
             id="desktop"
             tabindex="0"
             role="application"
-            aria-label="FL Studio virtual desktop (click it to give it the keyboard)"
+            aria-label="Signature Studio virtual desktop (click it to give it the keyboard)"
             data-input="off"
           ></div>
         </div>
@@ -94,7 +94,7 @@
     </main>
     <!-- Issue #1520: the start's modal, in the middle of the window on the black canvas, from the first paint until the engine starts (ui/loading-modal.ts removes it from the DOM). Its rows are the start-up's downloads. -->
     <div id="loading-modal" role="dialog" aria-modal="true" aria-labelledby="loading-title">
-      <h2 id="loading-title">Starting FL Studio web</h2>
+      <h2 id="loading-title">Starting Signature Studio</h2>
       <ul id="progress">
         <li data-label="engine wasm">
           <span>engine wasm</span><progress role="progressbar" aria-label="engine wasm" max="1" value="0"></progress>

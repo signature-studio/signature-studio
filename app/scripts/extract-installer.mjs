@@ -2,7 +2,7 @@
 // Extracts, from the FL Studio NSIS installer, the product files that the engine bundle build reads, into HOST_ROOT, and checks every file's SHA-256.
 // The port of ci/lib/extract_fl.py (the same rows, the same checks, the same manifest); the NSIS reading is in lib/nsis.mjs and lib/nsis-script.mjs.
 //
-//   node app/scripts/extract-fl.mjs INSTALLER HOST_ROOT --dlls ci/extract-dlls.tsv --seed lift/harness/seeds/vfs-seed-idle1.tsv [--plugins lift/plugins] [--manifest OUT.sha256]
+//   node app/scripts/extract-installer.mjs INSTALLER HOST_ROOT --dlls ci/extract-dlls.tsv --seed lift/harness/seeds/vfs-seed-idle1.tsv [--plugins lift/plugins] [--manifest OUT.sha256]
 //
 //   * --dlls: the engine DLL and the bundled DLLs, found by name in the installer's EXTRACTFILE list, each with the SHA-256 it must have.
 //   * --seed: every row of the VFS seed list that has a host file (guest path TAB host path TAB SHA-256): the guest path is looked up in the install tree of the NSIS
@@ -43,7 +43,7 @@ function place(dest, data) {
 
 function main(argv) {
   if (argv.length < 3 || !argv.includes('--dlls') || !argv.includes('--seed')) {
-    console.log('usage: extract-fl.mjs INSTALLER HOST_ROOT --dlls TSV --seed TSV [--manifest OUT]');
+    console.log('usage: extract-installer.mjs INSTALLER HOST_ROOT --dlls TSV --seed TSV [--manifest OUT]');
     return 64;
   }
   const [instFile, rootArg] = argv;

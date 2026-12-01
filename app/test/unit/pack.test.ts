@@ -3,7 +3,7 @@ import { buildPack, parsePack, PackError } from '../../src/bundle/pack.ts';
 
 const enc = (s: string) => new TextEncoder().encode(s);
 
-describe('flpack1', () => {
+describe('sspack1', () => {
   const files = [
     { path: 'a.txt', data: enc('hello') },
     { path: 'dir/b.bin', data: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]) },
@@ -63,7 +63,7 @@ describe('flpack1', () => {
   });
 });
 
-// ---- flseedp1: the seed pack of decision 0134 (app/scripts/pack-seed.mjs) ----
+// ---- ssseedp1: the seed pack of decision 0134 (app/scripts/pack-seed.mjs) ----
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -71,7 +71,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { detectPackFormat } from '../../src/bundle/pack.ts';
 
-// the layout written the way pack-seed.mjs writes it: 'FLSEEDP1' | u32 header length | JSON header | data region (offsets from the start of the data region, no padding)
+// the layout written the way pack-seed.mjs writes it: 'SSSEEDP1' | u32 header length | JSON header | data region (offsets from the start of the data region, no padding)
 function seedPack1(files: { path: string; data: Uint8Array }[]): Uint8Array {
   let off = 0;
   const entries = files.map((f) => {
@@ -88,7 +88,7 @@ function seedPack1(files: { path: string; data: Uint8Array }[]): Uint8Array {
     JSON.stringify({ version: 1, root: 'seed', count: files.length, data_bytes: off, files: entries }),
   );
   const out = new Uint8Array(12 + header.length + off);
-  out.set(new TextEncoder().encode('FLSEEDP1'), 0);
+  out.set(new TextEncoder().encode('SSSEEDP1'), 0);
   new DataView(out.buffer).setUint32(8, header.length, true);
   out.set(header, 12);
   let at = 12 + header.length;
@@ -99,7 +99,7 @@ function seedPack1(files: { path: string; data: Uint8Array }[]): Uint8Array {
   return out;
 }
 
-describe('flseedp1 (decision 0134 seed pack)', () => {
+describe('ssseedp1 (decision 0134 seed pack)', () => {
   const files = [
     { path: 'seed/vfs-seed-idle1.tsv', data: enc('# list\n') },
     { path: 'seed/Data/System/Empty.flp', data: new Uint8Array([9, 8, 7, 6, 5]) },
@@ -108,21 +108,21 @@ describe('flseedp1 (decision 0134 seed pack)', () => {
 
   it('is recognised by its magic and read, with every file at the right place', () => {
     const pack = seedPack1(files);
-    expect(detectPackFormat(pack)).toBe('flseedp1');
+    expect(detectPackFormat(pack)).toBe('ssseedp1');
     expect(detectPackFormat(buildPack(files.map((f) => ({ ...f, path: f.path.replace('seed/', '') }))))).toBe(
-      'flpack1',
+      'sspack1',
     );
-    const out = parsePack(pack, { verifyFiles: true, format: 'flseedp1' });
+    const out = parsePack(pack, { verifyFiles: true, format: 'ssseedp1' });
     expect([...out.keys()]).toEqual(files.map((f) => f.path));
     for (const f of files) expect(out.get(f.path)?.data).toEqual(f.data);
   });
 
   it('refuses a pack whose format is not the one the manifest names', () => {
-    expect(() => parsePack(seedPack1(files), { format: 'flpack1' })).toThrow(
-      'the manifest says flpack1 but the bytes are flseedp1',
+    expect(() => parsePack(seedPack1(files), { format: 'sspack1' })).toThrow(
+      'the manifest says sspack1 but the bytes are ssseedp1',
     );
-    expect(() => parsePack(buildPack([{ path: 'a', data: enc('x') }]), { format: 'flseedp1' })).toThrow(
-      'but the bytes are flpack1',
+    expect(() => parsePack(buildPack([{ path: 'a', data: enc('x') }]), { format: 'ssseedp1' })).toThrow(
+      'but the bytes are sspack1',
     );
   });
 
@@ -150,7 +150,7 @@ describe('flseedp1 (decision 0134 seed pack)', () => {
     new DataView(v2.buffer).setUint32(8, hdr.length, true);
     v2.set(new TextEncoder().encode(hdr), 12);
     v2.set(good.subarray(dataStart), 12 + hdr.length);
-    expect(() => parsePack(v2)).toThrow('unsupported flseedp1 version 2');
+    expect(() => parsePack(v2)).toThrow('unsupported ssseedp1 version 2');
   });
 
   // The real producer: scripts/pack-seed.mjs (the port of pack_seed.py, decision 0415).
@@ -187,7 +187,7 @@ describe('flseedp1 (decision 0134 seed pack)', () => {
       );
       expect(r.status, r.stderr).toBe(0);
       const pack = new Uint8Array(fs.readFileSync(path.join(dir, 'out.pack')));
-      const out = parsePack(pack, { verifyFiles: true, format: 'flseedp1' });
+      const out = parsePack(pack, { verifyFiles: true, format: 'ssseedp1' });
       expect(Buffer.from(out.get('seed/Data/a.txt')!.data).equals(a)).toBe(true);
       expect(Buffer.from(out.get('seed/Data/b.bin')!.data).equals(b)).toBe(true);
       expect(Buffer.from(out.get('seed/reg.tsv')!.data).equals(x)).toBe(true);

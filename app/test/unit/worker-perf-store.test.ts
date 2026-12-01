@@ -194,7 +194,7 @@ const rec = (
       seq,
       sid,
       reason: 'periodic',
-      bundle: { name: 'fl', version: '1', engineKind: 'emscripten-fruity-v1', standIn: false },
+      bundle: { name: 'fl', version: '1', engineKind: 'signature-studio-v1', standIn: false },
       startup: { firstIdleSeconds: 6.5 },
       browser: { userAgent: 'Mozilla/5.0 Chrome/156.0', hardwareConcurrency: 8 },
       ...extra,

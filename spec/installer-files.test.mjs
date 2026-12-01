@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// spec/fl-installer-files.test.mjs : tools/fl-installer-files.mjs(インストーラの全ファイルの表)を確かめる。実物のインストーラは使わない。
+// spec/installer-files.test.mjs : tools/installer-files.mjs(インストーラの全ファイルの表)を確かめる。実物のインストーラは使わない。
 // NSIS は合成する(ヘッダは LZMA1 で圧縮する。テストの中の小さな符号化器で作る。ファイルの中身は無圧縮)。PE はダミーの物を作る。
 // 一時ファイルはリポジトリの .tmp-spec-fi-* に作り、終わったら消す。終了コード 0 = 全部通った。
 import crypto from 'node:crypto';
@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TOOL = path.join(ROOT, 'tools/fl-installer-files.mjs');
+const TOOL = path.join(ROOT, 'tools/installer-files.mjs');
 let failed = 0;
 const ok = (name, got, want) => {
   if (JSON.stringify(got) === JSON.stringify(want)) console.log(`ok   ${name}`);
@@ -188,7 +188,7 @@ ok('hashed: 他の場所の other は計算しない。Plugins と Data の下�
 const T = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-fi-'));
 try {
   const inst = path.join(T, 'installer.exe');
-  const out = path.join(T, 'out', 'fl-installer-files.tsv');
+  const out = path.join(T, 'out', 'installer-files.tsv');
   fs.writeFileSync(inst, nsisInstaller(FILES));
   const run = spawnSync(process.execPath, [TOOL, inst, out], { encoding: 'utf8' });
   ok('CLI: 合成のインストーラから表を書き、終了コード 0', run.status, 0);

@@ -114,7 +114,7 @@ export async function partOperation(guest, slug, op) {
 /** the element under a guest px point (the page's element at the CSS point: its tag, id and the Browser face's webview mark); a diagnosis only, the verdict does not use it */
 async function elementAt(guest, c) {
   const p = await guest.pointAt(c.x, c.y);
-  return guest.ev(`(() => { const e = document.elementFromPoint(${p.x}, ${p.y}); if (!e) return null; return [e.tagName, e.id || null, e.hasAttribute('data-fl-webview2') ? 'webview2' : null].filter(Boolean).join(' '); })()`);
+  return guest.ev(`(() => { const e = document.elementFromPoint(${p.x}, ${p.y}); if (!e) return null; return [e.tagName, e.id || null, e.hasAttribute('data-ss-webview2') ? 'webview2' : null].filter(Boolean).join(' '); })()`);
 }
 
 /** a part that a drag moved (its place now differs from `before`, its rectangle): dragged back from its centre by the distance; the new distance { dx, dy }, or null when it did not move */

@@ -1,5 +1,5 @@
 /* The transport of the audio output between the engine and the page (decisions 0139 and 0175, PROVISIONAL; split from fle_audio_ring.c by decision 0241): on wasm, host-imported functions (env.fle_js_*) supplied by
- * app/src/engine/wasm-runtime.ts work on the SharedArrayBuffer ring of the page (globalThis.fleAudioSab, harness/web/audio/ring.js) - frames handed over, the read position of the AudioWorklet, the frames put over the
+ * app/src/engine/wasm-runtime.ts work on the SharedArrayBuffer ring of the page (globalThis.ssAudioSab, harness/web/audio/ring.js) - frames handed over, the read position of the AudioWorklet, the frames put over the
  * handed-over ones (fle_tp_rewrite), the state, the real-time wait of the pacing and the telemetry to the page; natively nothing (no external consumer). fle_audio_ring.c holds the ring, the lead and the pacing rules
  * and calls this file through fle_audio_transport.h. A test that needs another consumer links its own file with the same functions in place of this one (lift/harness/audio/sim_transport.c). */
 #include <stdint.h>

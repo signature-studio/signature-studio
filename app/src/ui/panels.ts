@@ -1,5 +1,5 @@
 // The collapsible panels: the guest's windows and threads (read from the engine's log) and the engine log itself.
-import type { EngineThread, EngineWindow } from '../engine/fruity-log.ts';
+import type { EngineThread, EngineWindow } from '../engine/engine-log.ts';
 
 export function renderWindows(tbody: HTMLElement, countEl: HTMLElement, windows: readonly EngineWindow[]): void {
   countEl.textContent = String(windows.length);

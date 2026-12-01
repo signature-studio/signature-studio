@@ -112,6 +112,11 @@ ok "deploy-worker action supports preview-name & guards R2 upload on preview-nam
 ok "app/wrangler.jsonc enables preview_urls with workers_dev=false and fail-closed previews Access vars" \
   "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); console.log([c.workers_dev===false,c.preview_urls===true,Boolean(c.previews?.vars?.ACCESS_TEAM_DOMAIN),Boolean(c.previews?.vars?.ACCESS_AUD),c.previews?.r2_buckets?.some(b=>b.binding==="ASSETS_BUCKET")].join("|"))' "$top/app/wrangler.jsonc")" \
   "true|true|true|true|true"
+ok "app/wrangler.jsonc uses signature-studio worker & signature-studio-* R2 buckets (L-104)" \
+  "$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8").replace(/^\s*\/\/.*$/gm,"").replace(/\s\/\/ .*$/gm,"").replace(/,(\s*[}\]])/g,"$1")); const bs=[...(c.r2_buckets??[]),...(c.previews?.r2_buckets??[])]; console.log([c.name==="signature-studio",bs.length>=4,bs.every(b=>String(b.bucket_name||"").startsWith("signature-studio-"))].join("|"))' "$top/app/wrangler.jsonc")" \
+  "true|true|true"
+ok "setup-r2 action uses signature-studio-cache R2 bucket (L-104)" \
+  "$(grep -c 'RUNS_ON_S3_BUCKET_CACHE=signature-studio-cache' "$ACT/setup-r2/action.yml")" 1
 
 # 7c. Zero-emsdk toolchain cache (matched bare LLVM + C/C++ headers for native SIMD Blend2D), fast R2 build caches, Rust fmt/clippy gates & LEFTHOOK=0
 ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-llvm-v3 + c++/v1 + lib/clang (zero apt clang-20)" \

@@ -235,7 +235,7 @@ export class HostFiles {
   /**
    * The engine has read what it reads at start-up: closes the sources of the files that are not persistent, so that their bytes are freed in the Worker
    * (a stored copy is closed, which also gives its access handle back to other tabs). The names stay: an open of one of them from now on stops the engine by name instead of finding nothing.
-   * Issue #1357: the packs are persistent (fruity.ts). The guest reads a seed file at its first read (vfs_seed.h) and maps a real module at its LoadLibrary (fle_realmod_map_image), and both happen after the
+   * Issue #1357: the packs are persistent (sig-engine.ts). The guest reads a seed file at its first read (vfs_seed.h) and maps a real module at its LoadLibrary (fle_realmod_map_image), and both happen after the
    * first idle too: a pack released here made the Welcome window's "No thanks" and the Default project stop the engine. So only what is read at start-up is released (the index of the lazy install tree).
    */
   release(): void {
@@ -553,17 +553,17 @@ export function installHostFiles(imports: WebAssembly.Imports, files: HostFiles)
 
 export class HostPackError extends Error {}
 
-/** Reads the index of a flpack1 / flseedp1 pack through its source (the first 12 bytes and the index text only: the members are not read). Offsets in the result count from the start of the source. */
+/** Reads the index of a sspack1 / ssseedp1 pack through its source (the first 12 bytes and the index text only: the members are not read). Offsets in the result count from the start of the source. */
 export function readPackIndex(source: ByteSource): { format: PackFormat; members: Map<string, PackMember> } {
   const head = new Uint8Array(12);
   if (source.readInto(head, 0) < 12) throw new HostPackError(`pack too short (${source.size} bytes)`);
   const dv = new DataView(head.buffer);
   const magic = new TextDecoder().decode(head.subarray(0, 8));
   let format: PackFormat;
-  if (magic === 'FLSEEDP1') format = 'flseedp1';
-  else if (magic.startsWith('FLPK')) {
+  if (magic === 'SSSEEDP1') format = 'ssseedp1';
+  else if (magic.startsWith('SSPK')) {
     if (dv.getUint32(4, true) !== 1) throw new HostPackError(`unsupported pack version ${dv.getUint32(4, true)}`);
-    format = 'flpack1';
+    format = 'sspack1';
   } else throw new HostPackError(`bad magic ${JSON.stringify(magic)}`);
   const hl = dv.getUint32(8, true);
   if (12 + hl > source.size) throw new HostPackError('the index runs past the end of the pack');
@@ -575,8 +575,8 @@ export function readPackIndex(source: ByteSource): { format: PackFormat; members
   } catch (e) {
     throw new HostPackError(`the index is not JSON: ${String(e)}`);
   }
-  if (format === 'flseedp1' && idx.version !== 1)
-    throw new HostPackError(`unsupported flseedp1 version ${String(idx.version)}`);
+  if (format === 'ssseedp1' && idx.version !== 1)
+    throw new HostPackError(`unsupported ssseedp1 version ${String(idx.version)}`);
   if (!Array.isArray(idx.files)) throw new HostPackError('the index has no "files" array');
   const base = 12 + hl;
   const members = new Map<string, PackMember>();

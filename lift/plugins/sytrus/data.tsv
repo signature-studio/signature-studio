@@ -1,4 +1,4 @@
-# Sytrus の Data（Issue #1414 から、Issue #1478 で宣言形式に移行）。guest: 抽出および seed 用のパス表記（インストール先からの相対パス）。installer: inputs/fl-installer-files.tsv の行と同じパス表記。sha256 と size は、その行の値。
+# Sytrus の Data（Issue #1414 から、Issue #1478 で宣言形式に移行）。guest: 抽出および seed 用のパス表記（インストール先からの相対パス）。installer: inputs/installer-files.tsv の行と同じパス表記。sha256 と size は、その行の値。
 guest	installer	sha256	size
 Plugins\Fruity\Generators\Sytrus\Data\Default.dat	Plugins\Fruity\Generators\Sytrus\Data\Default.dat	adc5842c0d5d63c9dfa93e9ae3f9fb487f656eaafa3e79202ec61c519372430f	1832
 Plugins\Fruity\Generators\Sytrus\Data\DX7Algos\Algo1.dat	Plugins\Fruity\Generators\Sytrus\Data\DX7Algos\Algo1.dat	8dd3fff997ee007fcae1e3f636fc10c1c110212a3e48058a9452ddfa73a77e54	37613

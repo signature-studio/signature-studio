@@ -1,4 +1,4 @@
-// How the page presents the worklet's counters (decision 0175). The counting itself is done per quantum by fle-out.worklet.js (unit-tested by running that file); this class turns the counters into the numbers of
+// How the page presents the worklet's counters (decision 0175). The counting itself is done per quantum by ss-out.worklet.js (unit-tested by running that file); this class turns the counters into the numbers of
 // P3 ("Song Mode playback without dropouts"): the strict count of underrun quanta (everything after the playing state began), the steady count (after warm-up), the episodes and the longest run, and the duration they
 // stand for. A quantum is 128 frames; at the ring's rate it is 128 / rate seconds.
 import { QUANTUM, type RingCounters } from './ring-layout.ts';

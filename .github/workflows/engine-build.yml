@@ -82,7 +82,7 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/host
-          key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-fl.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
+          key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
       - name: Extract FL host tree (on cache miss)
         if: steps.host-cache.outputs.cache-hit != 'true'
         env:
@@ -94,17 +94,17 @@ jobs:
         uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/host-extra/resources
-          key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/fl-installer-extract.mjs', 'tools/fl-installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
+          key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
       - name: Extract FL extra resources (on miss)
         if: steps.resources-cache.outputs.cache-hit != 'true'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-          SRC: s3://fl-web-artifacts/installers/flstudio_win64_26.1.7.5653.exe
+          SRC: s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe
         run: |
           aws s3 cp "$SRC" "$RUNNER_TEMP/i.exe"
           mapfile -t p < ci/resources-prefixes.txt
-          node tools/fl-installer-extract.mjs "$RUNNER_TEMP/i.exe" lift/out-app/host-extra/resources "${p[@]}"
+          node tools/installer-extract.mjs "$RUNNER_TEMP/i.exe" lift/out-app/host-extra/resources "${p[@]}"
           rm -f "$RUNNER_TEMP/i.exe"
       - name: Cache external plugin installers (R2)
         id: ext-cache
@@ -203,24 +203,24 @@ jobs:
         run: lift/target/release/fe-build bundle
       - name: Verify bundle manifest & seeds
         run: |
-          jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path == "ilsvg_x64.13480000.wasm")) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' lift/out-app/bundle/raw/fl-Oz/manifest.json
+          jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path == "ilsvg_x64.13480000.wasm")) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' lift/out-app/bundle/raw/ss-Oz/manifest.json
           for p in Artwork/Fonts/Cuprum/Cuprum.ttf Data/Templates/Other/Blocks/Blocks.flp; do
             grep -aqF "\"seed/resources/$p\"" lift/out-app/seed/seed.bin
           done
       - name: Gate boot latency & engine-idle (<=15s)
         timeout-minutes: 15
         run: |
-          node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/boot.json"
+          node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "$RUNNER_TEMP/boot.json"
           jq -e '.error == null and .standIn == false and .state == "engine-idle" and .elapsedMs != null and .elapsedMs <= 15000' "$RUNNER_TEMP/boot.json"
       - name: Gate Welcome flows A-D (startStalls == 0)
         timeout-minutes: 25
         run: |
-          node tools/smoke/welcome-flow.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" > "$RUNNER_TEMP/flow.jsonl"
+          node tools/smoke/welcome-flow.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "$RUNNER_TEMP/flow.jsonl"
           jq -e -s 'length == 4 and ([.[].flow] == ["A","B","C","D"]) and all(.[]; .error == null and .trapped == false and .state == "engine-idle" and .opened and .welcomeClosed and (.startStalls // 0) == 0)' "$RUNNER_TEMP/flow.jsonl"
       - name: Upload wasm function names map
         id: fn
         run: |
-          v=$(jq -er .bundle.version lift/out-app/bundle/raw/fl-Oz/manifest.json)
+          v=$(jq -er .bundle.version lift/out-app/bundle/raw/ss-Oz/manifest.json)
           gzip -9 -c lift/out-app/gen/wasm-func-names.tsv > "$RUNNER_TEMP/wasm-func-names.tsv.gz"
           echo "v=$v" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7.0.2

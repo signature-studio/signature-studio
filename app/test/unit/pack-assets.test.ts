@@ -5,7 +5,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { afterAll, describe, expect, it } from 'vitest';
-import { validateManifest, type FruityOptions } from '../../src/bundle/manifest.ts';
+import { validateManifest, type EngineOptions } from '../../src/bundle/manifest.ts';
 import { parsePack } from '../../src/bundle/pack.ts';
 
 const SCRIPT = path.resolve(import.meta.dirname, '../../scripts/pack-assets.mjs');
@@ -26,7 +26,7 @@ function seedPack(files: Record<string, Buffer>): Buffer {
     JSON.stringify({ version: 1, root: 'seed', count: entries.length, data_bytes: off, files: entries }),
   );
   const head = Buffer.alloc(12);
-  head.write('FLSEEDP1', 0, 'latin1');
+  head.write('SSSEEDP1', 0, 'latin1');
   head.writeUInt32LE(header.length, 8);
   return Buffer.concat([head, header, ...blobs]);
 }
@@ -95,7 +95,7 @@ const run = (extra: string[], out = 'out') =>
       '--prefix',
       'fl-x',
       '--name',
-      'fl-engine-x',
+      'ss-engine-x',
       '--version',
       '1',
       '--engine-wasm',
@@ -119,7 +119,7 @@ describe('pack-assets.mjs', () => {
     'FLE_CALL_FRUITY=1',
     '--env',
     'FLE_VFS_SEED_ROOT=/data/seed',
-    '--fruity-hints',
+    '--engine-hints',
     'first=49,stop=55,variant=Oz',
     '--stop-note',
     'some stop=>some note',
@@ -137,8 +137,8 @@ describe('pack-assets.mjs', () => {
 
   it('writes zero-Emscripten crucible bundle options without glue', () => {
     const m = manifest();
-    const o = m.engine.options as FruityOptions;
-    expect(m.engine.kind).toBe('emscripten-fruity-v1');
+    const o = m.engine.options as EngineOptions;
+    expect(m.engine.kind).toBe('signature-studio-v1');
     expect(o.root).toBe('/data');
     expect(o.hostFilesAbi).toBe('crucible-wasm-v1');
     expect(m.engine.desk).toBeUndefined();
@@ -203,11 +203,11 @@ describe('pack-assets.mjs', () => {
     expect(bad.stderr).toContain('desktop compositor');
   });
 
-  it('packs the DLL directory as flpack1 (pack path = file name) and takes the FLSEEDP1 seed pack as it is', () => {
+  it('packs the DLL directory as sspack1 (pack path = file name) and takes the SSSEEDP1 seed pack as it is', () => {
     const m = manifest();
-    expect(m.seedPack).toMatchObject({ format: 'flseedp1', size: seed.length, sha256: sha(seed) });
-    expect(m.dllPack.format).toBe('flpack1');
-    const file = fs.readdirSync(path.join(dir, 'br', 'fl-x')).find((f) => /^dll\.[0-9a-f]{12}\.flpack$/.test(f))!;
+    expect(m.seedPack).toMatchObject({ format: 'ssseedp1', size: seed.length, sha256: sha(seed) });
+    expect(m.dllPack.format).toBe('sspack1');
+    const file = fs.readdirSync(path.join(dir, 'br', 'fl-x')).find((f) => /^dll\.[0-9a-f]{12}\.sspack$/.test(f))!;
     const packed = zlib.brotliDecompressSync(fs.readFileSync(path.join(dir, 'br', 'fl-x', file)));
     const files = parsePack(new Uint8Array(packed), { verifyFiles: true });
     expect([...files.keys()].sort()).toEqual(['FLEngine_x64.dll', 'm1.2000000.dll']);
@@ -269,7 +269,7 @@ describe('pack-assets.mjs: a lazy DLL (Issue #1314)', () => {
     expect(lm.lazy[0].url).toMatch(/^\/assets\/fl-x\/fruity_balance_x64\.[0-9a-f]{12}\.dll$/);
     const file = fs
       .readdirSync(path.join(tmp, 'out-lazy', 'br', 'fl-x'))
-      .find((f) => /^dll\.[0-9a-f]{12}\.flpack$/.test(f))!;
+      .find((f) => /^dll\.[0-9a-f]{12}\.sspack$/.test(f))!;
     const files = parsePack(
       new Uint8Array(zlib.brotliDecompressSync(fs.readFileSync(path.join(tmp, 'out-lazy', 'br', 'fl-x', file)))),
       { verifyFiles: true },

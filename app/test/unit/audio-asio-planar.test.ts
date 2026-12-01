@@ -20,7 +20,7 @@ import { PageAudio } from '../../src/audio/page-audio.ts';
 import { WasmRuntime } from '../../src/engine/wasm-runtime.ts';
 
 const WORKLET_SRC = fs.readFileSync(
-  path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/audio/fle-out.worklet.js'),
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/audio/ss-out.worklet.js'),
   'utf8',
 );
 
@@ -89,9 +89,9 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     expect(msg.inSab).toBe(audio.inSab);
     expect(msg.inCap).toBe(IN_DEFAULT_CAP);
     expect(msg.inDataOffset).toBe(IN_DATA_OFFSET);
-    const scope: { fleAudioSab?: Record<string, unknown>; postMessage(m: unknown): void } = { postMessage() {} };
+    const scope: { ssAudioSab?: Record<string, unknown>; postMessage(m: unknown): void } = { postMessage() {} };
     expect(onAudioMessage(msg, scope as never)).toBe(true);
-    expect(scope.fleAudioSab).toEqual({
+    expect(scope.ssAudioSab).toEqual({
       sab: audio.sab,
       cap: 4096,
       dataOffset: DATA_OFFSET,
@@ -101,7 +101,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     });
   });
 
-  it('fle-out.worklet captures stereo and mono live inputs into planar Float32 input ring with wrap-around', () => {
+  it('ss-out.worklet captures stereo and mono live inputs into planar Float32 input ring with wrap-around', () => {
     const w = makeWorkletWithInput(4096, 512, 44100);
     const outL = new Float32Array(128);
     const outR = new Float32Array(128);
@@ -141,7 +141,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     const sab = makeRingBuffer(cap, 44100);
     const inSab = makeInputRingBuffer(inCap, 44100);
     const g = globalThis as unknown as {
-      fleAudioSab?: {
+      ssAudioSab?: {
         sab: SharedArrayBuffer;
         cap: number;
         dataOffset: number;
@@ -150,8 +150,8 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
         inDataOffset: number;
       };
     };
-    const prev = g.fleAudioSab;
-    g.fleAudioSab = { sab, cap, dataOffset: DATA_OFFSET, inSab, inCap, inDataOffset: IN_DATA_OFFSET };
+    const prev = g.ssAudioSab;
+    g.ssAudioSab = { sab, cap, dataOffset: DATA_OFFSET, inSab, inCap, inDataOffset: IN_DATA_OFFSET };
     try {
       const rt = new WasmRuntime({
         args: [],
@@ -217,11 +217,11 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       expect(dstR[127]).toBeCloseTo(-0.25 - 127 * 0.001, 5);
       expect(Atomics.load(ih, IN_W.RD)).toBe(128);
     } finally {
-      g.fleAudioSab = prev;
+      g.ssAudioSab = prev;
     }
   });
 
-  it('fle-out.worklet notifies W.ASIO_WAKE only when W.ASIO_LEAD > 0 and remaining fill drops below target lead', () => {
+  it('ss-out.worklet notifies W.ASIO_WAKE only when W.ASIO_LEAD > 0 and remaining fill drops below target lead', () => {
     const w = makeWorkletWithInput(4096, 512, 44100);
     const outL = new Float32Array(128);
     const outR = new Float32Array(128);
@@ -251,11 +251,11 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
     const cap = 4096;
     const sab = makeRingBuffer(cap, 44100);
     const g = globalThis as unknown as {
-      fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
       fleAudioWorkerState?: () => { publishes: number; skipped: number };
     };
-    const prev = g.fleAudioSab;
-    g.fleAudioSab = { sab, cap, dataOffset: DATA_OFFSET };
+    const prev = g.ssAudioSab;
+    g.ssAudioSab = { sab, cap, dataOffset: DATA_OFFSET };
     let osWakes = 0;
     try {
       const rt = new WasmRuntime({
@@ -294,7 +294,7 @@ describe('Virtual ASIO zero-copy planar Float32 output & input SPSC rings', () =
       expect(g.fleAudioWorkerState?.().publishes).toBe(42);
       expect(g.fleAudioWorkerState?.().skipped).toBe(7);
     } finally {
-      g.fleAudioSab = prev;
+      g.ssAudioSab = prev;
     }
   });
 });

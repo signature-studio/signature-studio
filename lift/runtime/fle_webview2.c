@@ -935,7 +935,7 @@ void fle_wv2_pump(void)
                 handled = a->handled;
             }
             if (!handled && n > 0 && (strncmp(reply_buf, "https://", 8) == 0 || strncmp(reply_buf, "http://", 7) == 0)) {
-                fprintf(stderr, "fle-open-url: %s\n", reply_buf);
+                fprintf(stderr, "ss-open-url: %s\n", reply_buf);
                 fflush(stderr);
             }
         }

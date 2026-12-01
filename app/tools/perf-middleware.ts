@@ -1,5 +1,5 @@
 // POST /__perf for the Vite dev server and `vite preview` (decision 0152): the page's measurement beacon (src/perf/) is appended, one JSON object per line, to a JSONL file.
-//   path of the file: FL_PERF_LOG, else perf-log.jsonl next to FL_ASSETS_DIR (its parent directory); with neither the endpoint answers 503 and stores nothing.
+//   path of the file: SS_PERF_LOG, else perf-log.jsonl next to SS_ASSETS_DIR (its parent directory); with neither the endpoint answers 503 and stores nothing.
 //   accepted: POST, same origin (Origin / Sec-Fetch-Site), Content-Type application/json, at most 16 KB (413 / 415 / 403 / 405 otherwise), one JSON object (400 otherwise).
 //   stored: {"t": ISO time, "remote": "loopback" | "lan" | "tailnet" | "other", "perf": <the beacon>}. The peer's address is NOT stored, only its class (decision 0192: behind `tailscale serve` the socket peer is 127.0.0.1, so a loopback peer is classified by the first address of X-Forwarded-For). Answer 204 + X-Perf-Stored: yes.
 import fs from 'node:fs';
@@ -20,10 +20,10 @@ import {
 type Next = (err?: unknown) => void;
 const one = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
 
-/** where the log goes: FL_PERF_LOG, else perf-log.jsonl in the parent directory of FL_ASSETS_DIR, else '' (not configured) */
+/** where the log goes: SS_PERF_LOG, else perf-log.jsonl in the parent directory of SS_ASSETS_DIR, else '' (not configured) */
 export function perfLogPath(env: Record<string, string | undefined> = process.env): string {
-  if (env.FL_PERF_LOG) return path.resolve(env.FL_PERF_LOG);
-  if (env.FL_ASSETS_DIR) return path.join(path.dirname(path.resolve(env.FL_ASSETS_DIR)), 'perf-log.jsonl');
+  if (env.SS_PERF_LOG) return path.resolve(env.SS_PERF_LOG);
+  if (env.SS_ASSETS_DIR) return path.join(path.dirname(path.resolve(env.SS_ASSETS_DIR)), 'perf-log.jsonl');
   return '';
 }
 
@@ -77,7 +77,7 @@ export function perfMiddleware(logPath: string, now: () => Date = () => new Date
     }
     if (!logPath) {
       req.resume();
-      reply(res, 503, 'the beacon is not stored: set FL_PERF_LOG (or FL_ASSETS_DIR) for this server\n', false);
+      reply(res, 503, 'the beacon is not stored: set SS_PERF_LOG (or SS_ASSETS_DIR) for this server\n', false);
       return;
     }
     const chunks: Buffer[] = [];

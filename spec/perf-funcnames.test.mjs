@@ -30,7 +30,7 @@ const trapWhat = (n, off) => `@https://h.example/fl/engine-glue.js line 2 > WebA
 const trap = (sid, version, n, off) => ({
   t: '2026-11-24T10:00:00.000Z',
   p: {
-    sid, seq: 1, reason: 'exit', pageMs: 85000, bundle: { name: 'fl-Oz', version }, guestScreen: { dpr: 1.75 },
+    sid, seq: 1, reason: 'exit', pageMs: 85000, bundle: { name: 'ss-Oz', version }, guestScreen: { dpr: 1.75 },
     engine: { state: 'error', exit: { reason: 'trap', code: -1, presents: 0 } },
     error: { what: trapWhat(n, off), where: TRAP_WHERE },
   },

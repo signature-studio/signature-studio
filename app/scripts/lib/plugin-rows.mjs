@@ -1,16 +1,16 @@
 // The rows of the plugins for the extraction (Issue #1369). Each folder lift/plugins/<name>/ holds one plugin.tsv: a header line (key, guest, role, sha256, size, hook, args, omit),
-// then one row per DLL of the plugin. pluginRows() turns those rows into rows of the DLL table (extract-fl.mjs --dlls: name, host path, SHA-256)
+// then one row per DLL of the plugin. pluginRows() turns those rows into rows of the DLL table (extract-installer.mjs --dlls: name, host path, SHA-256)
 // and of the seed table (--seed: guest path, host path, SHA-256), the same rows as fe-build's plugins stage writes (lift/crates/fe-build/src/plugins.rs). The two must agree.
 // A folder without plugin.tsv is not a plugin: a missing lift/plugins gives no rows.
 // Issue #1478: a folder may also hold data.tsv: the files of the plugin's Data folder (guest, installer, sha256, size). Each one is a seed row of its own,
 // a @lazy-file row (the page serves it after the engine has started): the host file is plugins/ and the guest path (\ as /, a space as _).
-// Its name and size are the ones of inputs/fl-installer-files.tsv (checked here).
+// Its name and size are the ones of inputs/installer-files.tsv (checked here).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-const INSTALLER_LIST = path.join(ROOT, 'inputs/fl-installer-files.tsv');
+const INSTALLER_LIST = path.join(ROOT, 'inputs/installer-files.tsv');
 const COLUMNS = ['key', 'guest', 'role', 'sha256', 'size', 'hook', 'args', 'omit'];
 const DATA_COLUMNS = ['guest', 'installer', 'sha256', 'size'];
 const DATA_PREFIX = 'Plugins\\Fruity\\';
@@ -99,7 +99,7 @@ function parseData(plugin, text) {
   return out;
 }
 
-// inputs/fl-installer-files.tsv: installer path → { size, sha256 }
+// inputs/installer-files.tsv: installer path → { size, sha256 }
 function installerRows() {
   const out = new Map();
   for (const line of fs.readFileSync(INSTALLER_LIST, 'utf8').split(/\r\n|\r|\n/)) {
@@ -136,7 +136,7 @@ function validateData(data, dlls) {
     }
     if (d.guest.toLowerCase().endsWith('.dll')) throw at('a DLL is a row of plugin.tsv, not of data.tsv');
     const row = list.get(d.installer);
-    if (!row) throw at(`installer ${d.installer}: not a row of inputs/fl-installer-files.tsv`);
+    if (!row) throw at(`installer ${d.installer}: not a row of inputs/installer-files.tsv`);
     if (d.installer.toLowerCase() !== d.guest.toLowerCase())
       throw at('the installer path is the guest path (the same spelling, case-insensitive)');
     if (!/^[0-9a-f]{64}$/.test(d.sha256)) throw at('sha256 is 64 lower case hex digits');

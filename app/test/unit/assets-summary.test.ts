@@ -41,7 +41,7 @@ const rec = (sid: string, ua: string, assets: unknown, idleMs: number, dl: [numb
       sid,
       seq: 0,
       reason: 'first-idle',
-      bundle: { name: 'fl', version: '1', engineKind: 'emscripten-fruity-v1', standIn: false },
+      bundle: { name: 'fl', version: '1', engineKind: 'signature-studio-v1', standIn: false },
       startup: { firstIdleSeconds: idleMs / 1000, targetSeconds: 10 },
       timeline: { download_start: dl[0], download_done: dl[1], compile_done: dl[1] + 300, idle: idleMs },
       audio: { underruns: null },

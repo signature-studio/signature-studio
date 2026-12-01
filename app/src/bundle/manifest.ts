@@ -7,11 +7,11 @@ import { validate, type Schema, type ValidationError } from './schema.ts';
 export const MANIFEST_SCHEMA_VERSION = 1;
 
 export type Compression = 'identity' | 'gzip' | 'br';
-/** the format tag of the engine (one engine: the lifted FL engine built with emscripten) */
-export type EngineKind = 'emscripten-fruity-v1';
+/** the format tag of the engine (one engine: the lifted Signature Studio engine) */
+export type EngineKind = 'signature-studio-v1';
 
 export interface AssetRef {
-  /** path on this origin, e.g. /assets/fl-Oz/engine.wasm */
+  /** path on this origin, e.g. /assets/ss-Oz/engine.wasm */
   url: string;
   /** size in bytes of the DECODED content (what the progress bar counts and what is hashed) */
   size: number;
@@ -26,9 +26,9 @@ export interface AssetRef {
   encodedSize?: number;
 }
 
-/** A pack of files: the guest's virtual files (seed pack) or DLL data (DLL pack). Formats: see pack.ts (flpack1; flseedp1 = the seed pack of decision 0134, app/scripts/pack-seed.mjs). */
+/** A pack of files: the guest's virtual files (seed pack) or DLL data (DLL pack). Formats: see pack.ts (sspack1; ssseedp1 = the seed pack of decision 0134, app/scripts/pack-seed.mjs). */
 export interface PackRef extends AssetRef {
-  format: 'flpack1' | 'flseedp1';
+  format: 'sspack1' | 'ssseedp1';
 }
 
 /**
@@ -48,7 +48,7 @@ export interface StopNote {
 }
 
 /** What the bundle says about how long its engine takes (measured on the build machine; only a hint for the progress display). */
-export interface FruityHints {
+export interface EngineHints {
   /** seconds from the start of the engine (main) to the first non-background pixel, on the machine that built the bundle */
   firstPixelSeconds: number;
   /** seconds from the start of the engine to its stop, when it stops by itself */
@@ -63,11 +63,11 @@ export interface FruityHints {
  *  - seedPack and dllPack are the files the engine reads from the host (open / stat / pread / fopen) under `root`: a pack path P is the file `root/P`. engine.args are the engine's argv (paths under `root`),
  *    engine.env its environment. The page answers the host file calls from the pack bytes (src/engine/hostfiles.ts).
  */
-export interface FruityOptions {
+export interface EngineOptions {
   root: string;
   /** System-call / host-file ABI tag ("crucible-wasm-v1"). */
   hostFilesAbi: string;
-  hints?: FruityHints;
+  hints?: EngineHints;
   stopNotes?: StopNote[];
 }
 
@@ -81,7 +81,7 @@ export interface Manifest {
     args: string[];
     /** the engine's environment */
     env: Record<string, string>;
-    options: FruityOptions;
+    options: EngineOptions;
   };
   /** the guest's virtual files */
   seedPack: PackRef;
@@ -112,7 +112,7 @@ const packSchema: Schema = {
   type: 'object',
   required: ['url', 'size', 'sha256', 'compression', 'format'],
   additionalProperties: false,
-  properties: { ...assetProps, format: { type: 'string', enum: ['flpack1', 'flseedp1'] } },
+  properties: { ...assetProps, format: { type: 'string', enum: ['sspack1', 'ssseedp1'] } },
 };
 
 const lazySchema: Schema = {
@@ -148,7 +148,7 @@ export const MANIFEST_SCHEMA: Schema = {
       required: ['kind', 'wasm', 'args', 'env', 'options'],
       additionalProperties: false,
       properties: {
-        kind: { type: 'string', enum: ['emscripten-fruity-v1'] },
+        kind: { type: 'string', enum: ['signature-studio-v1'] },
         wasm: assetSchema,
         args: { type: 'array', items: { type: 'string', maxLength: 4096 }, maxItems: 256 },
         env: { type: 'object', additionalProperties: { type: 'string', maxLength: 8192 } },
@@ -161,7 +161,7 @@ export const MANIFEST_SCHEMA: Schema = {
   },
 };
 
-export const FRUITY_OPTIONS_SCHEMA: Schema = {
+export const ENGINE_OPTIONS_SCHEMA: Schema = {
   type: 'object',
   required: ['root', 'hostFilesAbi'],
   additionalProperties: false,
@@ -208,7 +208,7 @@ export function validateManifest(input: unknown): ManifestResult {
   const errors = validate(MANIFEST_SCHEMA, input);
   if (errors.length === 0) {
     const m = input as Manifest;
-    validate(FRUITY_OPTIONS_SCHEMA, m.engine.options, '/engine/options', errors);
+    validate(ENGINE_OPTIONS_SCHEMA, m.engine.options, '/engine/options', errors);
     if (m.engine.args.length === 0)
       errors.push({ path: '/engine/args', message: 'must name the engine DLL (and the module list)' });
     else if (errors.length === 0) {

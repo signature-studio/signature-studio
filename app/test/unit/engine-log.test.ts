@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { matchStopNotes, summarizeEngineLog } from '../../src/engine/fruity-log.ts';
+import { matchStopNotes, summarizeEngineLog } from '../../src/engine/engine-log.ts';
 
 const SHA = 'b12c8eceb4e86199fe70ccd1d64a8c2e68e23a3e78999616b9832e836bee51db';
 // lines in the formats of a real stop (decision 0134's Chrome runs); the titles and numbers are shortened
@@ -8,8 +8,8 @@ const STOP = [
   `wf1-surface: event=first-non-background-pixel lid=13 size=1930x1092 stride=7720 pixels=0x339a0008 nonzero=201380 rgba_sha256=${'4'.repeat(64)} entries_since_program_start=0`,
   '[err] fle: RaiseException: exception code 0xeedfade, flags 0x1, 8 argument(s) raised; no structured exception handling is modelled, stopped here',
   `wf1-surface: event=stop lid=13 size=1930x1092 stride=7720 pixels=0x339a0008 nonzero=1917816 rgba_sha256=${SHA} entries_since_program_start=0`,
-  'fruity: == stop: SIGABRT (runtime abort, see runtime message)',
-  'fruity: runtime message: fle: RaiseException: exception code 0xeedfade, flags 0x1, 8 argument(s) raised; no structured exception handling is modelled, stopped here',
+  'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
+  'sigengine: runtime message: fle: RaiseException: exception code 0xeedfade, flags 0x1, 8 argument(s) raised; no structured exception handling is modelled, stopped here',
   '[err]   window table: 2 entries, 2 live; top-level windows in z-order, top first, each followed by its children (z = position in its group, top first):',
   '[err]     handle 0x7f990034 lid 13 class "TFLMain" title "FL Studio" rect (-5, -6, 1930 x 1092) style 0x94030000 exstyle 0x50000 owner 0 visible 1 enabled 1 z 0 thread 0',
   '[err]     handle 0x7f9900c8 lid 50 class "TQuickControlBar" title "" rect (5, 6, 1920 x 82) style 0x56000000 exstyle 0x10000 parent 0x7f990034 visible 1 enabled 1 z 5 thread 0',
@@ -19,7 +19,7 @@ const STOP = [
   '  thread 0: id 0x1001 handle 0 running start 0 param 0 exit 0 suspend 0 rsp 0x1399bec8; queue 0 posted 0 sent',
   '  thread 1: id 0x1002 handle 0x7ffaa0000008 done (handle closed) start 0x1d0fdb0 param 0x13c01130 exit 0 suspend 0 rsp 0x1410ffc0; queue none 0 posted 0 sent',
   '  thread 2: id 0x1003 handle 0x7ffaa000000c waiting start 0x412ae0 param 0x13ab2dd0 exit 0 suspend 0 rsp 0x1420fe38; queue 0 posted 0 sent',
-  'fruity: exit code 134 (the codes of harness/wasm/trace_native.c: 134 SIGABRT)',
+  'sigengine: exit code 134 (the codes of harness/wasm/trace_native.c: 134 SIGABRT)',
 ];
 
 describe('summarizeEngineLog', () => {

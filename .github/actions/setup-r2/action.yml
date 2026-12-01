@@ -25,7 +25,7 @@ runs:
       run: |
         {
           echo "AWS_REGION=auto"
-          echo "RUNS_ON_S3_BUCKET_CACHE=fl-web-cache"
+          echo "RUNS_ON_S3_BUCKET_CACHE=signature-studio-cache"
           echo "RUNS_ON_S3_FORCE_PATH_STYLE=true"
         } >> "$GITHUB_ENV"
         node tools/harness-v2/read-endpoint.mjs

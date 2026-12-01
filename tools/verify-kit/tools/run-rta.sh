@@ -1,5 +1,5 @@
 #!/bin/bash
-# run-rta.sh MODE ...   (ci1, 2026-11-07, PM 09:3x: RT-A = the real-thread test bundle fl-engine-test-rt1-91bf78f6; Chrome only on the PM's signal, one at a time)
+# run-rta.sh MODE ...   (ci1, 2026-11-07, PM 09:3x: RT-A = the real-thread test bundle ss-engine-test-rt1-91bf78f6; Chrome only on the PM's signal, one at a time)
 #   smoke COND            first idle, n (navigator.hardwareConcurrency), the windows, the per-Worker CPU of 5 idle seconds (the number of Workers), the engine log (Filter LoadLibraryW, unsupported). untimed
 #   export COND           the Export of the original FLP (scn-export-g9b.json); the sha256 of the WAV against cand1's 94c93666...4090. untimed; MemAvailable >= 12 GB
 #   song COND             the 5 minute playback of the reference project (scn-s3a-song.json), timed (the gate of the S3a runs: load <= 8, I/O 0, swap 0, other Chrome 0, MemAvailable >= 8 GB, Wine 0)

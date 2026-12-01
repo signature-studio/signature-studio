@@ -69,8 +69,8 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       run: |
         lift/target/release/fe-build upload
-        aws s3 cp s3://fl-web-assets/manifest.json "$RUNNER_TEMP/live.json"
-        cmp -s "$RUNNER_TEMP/live.json" lift/out-app/bundle/raw/fl-Oz/manifest.json
+        aws s3 cp s3://signature-studio-assets/manifest.json "$RUNNER_TEMP/live.json"
+        cmp -s "$RUNNER_TEMP/live.json" lift/out-app/bundle/raw/ss-Oz/manifest.json
     - name: Deploy Worker (Production)
       if: inputs.preview-name == ''
       uses: cloudflare/wrangler-action@v4.1.3

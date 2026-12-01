@@ -238,14 +238,14 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
 
   it('implements all audio SAB transport imports (fle_js_init, fle_js_publish, fle_js_consumed, fle_js_state)', async () => {
     const g = globalThis as unknown as {
-      fleAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
+      ssAudioSab?: { sab: SharedArrayBuffer; cap: number; dataOffset: number };
       fleAudioWorkerState?: () => { publishes: number; unlocks: unknown[] };
     };
-    const prev = g.fleAudioSab;
+    const prev = g.ssAudioSab;
     const cap = 64;
     const dataOffset = 128;
     const sab = new SharedArrayBuffer(dataOffset + cap * 2 * 4);
-    g.fleAudioSab = { sab, cap, dataOffset };
+    g.ssAudioSab = { sab, cap, dataOffset };
     try {
       const { rt, attachRefs } = makeRuntime();
       const { memory } = await attachRefs(makeSharedMemModule());
@@ -266,7 +266,7 @@ describe('WasmRuntime (zero-Emscripten direct WASM host)', () => {
       Atomics.store(hdr, 0, 2);
       expect(env.fle_js_consumed!()).toBe(2);
     } finally {
-      g.fleAudioSab = prev;
+      g.ssAudioSab = prev;
     }
   });
 

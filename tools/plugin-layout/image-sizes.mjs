@@ -2,7 +2,7 @@
 // Issue #1379: the SizeOfImage of each plugin DLL of the installer, the input of the layout test of fe-build (plugins.rs). Usage:
 //   node tools/plugin-layout/image-sizes.mjs > inputs/plugin-image-sizes.tsv
 // Input: inputs/plugin-classes.tsv (the installer's DLLs: path, size, SHA-256) and the installer's tree lift/out-app/host (extracted by
-// app/scripts/extract-fl.mjs; not committed). The DLLs of the tree are matched by SHA-256 with the rows; a row without a DLL of the tree is left out
+// app/scripts/extract-installer.mjs; not committed). The DLLs of the tree are matched by SHA-256 with the rows; a row without a DLL of the tree is left out
 // (the VFX folders are not extracted; the layout test reads only the plan's folders and says so when a row it needs is missing).
 // Output (stdout): one row per matched DLL: SHA-256, file size, SizeOfImage (the PE optional header), and the installer path.
 // Nothing is written except stdout. Exit code 0 on success, 1 when a matched file is not a PE, 2 on a usage error.

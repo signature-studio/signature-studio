@@ -33,7 +33,7 @@ servers)
   for c in w2:b2w2 w4:b2w4 w8:b2w8 w16:b2w16; do n=${c%%:*}; echo "cd $K && exec ./serve.sh $(port_of $n) ${c##*:} $REF      # condition $n"; done ;;
 check)
   ok=1
-  for n in 2 4 8 16; do a=$K/assets-b2w$n; v=$(python3 -c "import json;print(json.load(open('$a/manifest.json'))['engine']['env'].get('FLE_WORKERS'))" 2>/dev/null); echo "assets-b2w$n: FLE_WORKERS=$v $( [ "$v" = "$n" ] || { echo MISMATCH; ok=0; } )"; [ -e $a/fl-engine-ci-8b2eb5d7/engine.e1e2bf8a072d.wasm ] || { echo "  the B2 wasm is missing under $a"; ok=0; }; done
+  for n in 2 4 8 16; do a=$K/assets-b2w$n; v=$(python3 -c "import json;print(json.load(open('$a/manifest.json'))['engine']['env'].get('FLE_WORKERS'))" 2>/dev/null); echo "assets-b2w$n: FLE_WORKERS=$v $( [ "$v" = "$n" ] || { echo MISMATCH; ok=0; } )"; [ -e $a/ss-engine-ci-8b2eb5d7/engine.e1e2bf8a072d.wasm ] || { echo "  the B2 wasm is missing under $a"; ok=0; }; done
   [ -d $K/page-$REF/app/dist ] || { echo "page-$REF has no dist"; ok=0; }
   [ -f $K/proj/serina1-serum2.zip ] || { echo "the reference zip is missing"; ok=0; }
   [ -f $K/proj-solo12/serina1-serum2.zip ] && echo "proj-solo12: $(ls -la $K/proj-solo12/serina1-serum2.zip | awk '{print $5}') bytes" || { echo "proj-solo12/serina1-serum2.zip is missing: the solo12 runs cannot start (tools/mk-solo-zip.py ORIG.zip solo12.flp OUT.zip)"; ok=0; }

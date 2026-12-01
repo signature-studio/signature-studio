@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Manifest } from '../../src/bundle/manifest.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { AV_WINDOW_BYTES } from '../../src/engine/appview.ts';
-import { classifyEngineError, FruityEngine, type FruityAssets, type FruityHost } from '../../src/engine/fruity.ts';
+import { classifyEngineError, SigEngine, type EngineAssets, type EngineHost } from '../../src/engine/sig-engine.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
 
 const u32 = (v: number): number[] => {
@@ -90,14 +90,14 @@ const manifest = (): Manifest => ({
   schema: 1,
   bundle: { name: 'fl', version: '1' },
   engine: {
-    kind: 'emscripten-fruity-v1',
+    kind: 'signature-studio-v1',
     wasm: { url: '/e.wasm', size: 1, sha256: sha, compression: 'identity' },
     args: ['/data/FLEngine_x64.dll', '/data/m1.dll:/data/m2.dll'],
     env: { FLE_CALL_FRUITY: '1', FLE_VFS_SEED_ROOT: '/data/seed' },
     options: { root: '/data', hostFilesAbi: 'crucible-wasm-v1' },
   },
-  seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'flseedp1' },
-  dllPack: { url: '/d', size: 1, sha256: sha, compression: 'identity', format: 'flpack1' },
+  seedPack: { url: '/s', size: 1, sha256: sha, compression: 'identity', format: 'ssseedp1' },
+  dllPack: { url: '/d', size: 1, sha256: sha, compression: 'identity', format: 'sspack1' },
 });
 
 function host() {
@@ -107,7 +107,7 @@ function host() {
     err: string[] = [],
     logs: string[] = [];
   let idles = 0;
-  const h: FruityHost = {
+  const h: EngineHost = {
     mark: (n, d) => {
       marks.push(n);
       details[n] = d;
@@ -138,14 +138,14 @@ const packs = () => {
   );
   return { seed, dll };
 };
-const assets = async (bytes: Uint8Array = MIN_ENGINE): Promise<FruityAssets> => ({
+const assets = async (bytes: Uint8Array = MIN_ENGINE): Promise<EngineAssets> => ({
   module: await WebAssembly.compile(bytes as BufferSource),
   ...packs(),
 });
 
-describe('FruityEngine: the input exports and the window list (decision 0141)', () => {
+describe('SigEngine: the input exports and the window list (decision 0141)', () => {
   const withExports = async (ex: Record<string, unknown>, mem?: WebAssembly.Memory) => {
-    const eng = await FruityEngine.create(manifest(), await assets(), host().h);
+    const eng = await SigEngine.create(manifest(), await assets(), host().h);
     (eng as unknown as { instance: unknown }).instance = { exports: ex };
     if (mem) (eng as unknown as { memory: unknown }).memory = mem;
     return eng;
@@ -217,10 +217,10 @@ describe('FruityEngine: the input exports and the window list (decision 0141)', 
   });
 });
 
-describe('FruityEngine (zero-Emscripten WasmRuntime)', () => {
+describe('SigEngine (zero-Emscripten WasmRuntime)', () => {
   it('runs directly without Emscripten glue: mounts packs, runs wasm, reports proc_exit code', async () => {
     const h = host();
-    const eng = await FruityEngine.create(manifest(), await assets(wasmCallingProcExit(134)), h.h);
+    const eng = await SigEngine.create(manifest(), await assets(wasmCallingProcExit(134)), h.h);
     const r = await eng.run();
     expect(r).toEqual({ kind: 'exit', code: 134 });
     expect(h.marks).toEqual(['wasm_instantiated', 'files_ready', 'main_start', 'exit']);
@@ -237,12 +237,12 @@ describe('FruityEngine (zero-Emscripten WasmRuntime)', () => {
   });
 
   it('a normal return of __main_argc_argv without proc_exit is "returned"', async () => {
-    const eng = await FruityEngine.create(manifest(), await assets(MIN_ENGINE), host().h);
+    const eng = await SigEngine.create(manifest(), await assets(MIN_ENGINE), host().h);
     expect(await eng.run()).toEqual({ kind: 'returned', code: null });
   });
 
   it('a wasm trap (unreachable) settles as "trap" with the stack', async () => {
-    const eng = await FruityEngine.create(manifest(), await assets(TRAP_ENGINE), host().h);
+    const eng = await SigEngine.create(manifest(), await assets(TRAP_ENGINE), host().h);
     const r = await eng.run();
     expect(r.kind).toBe('trap');
     expect((r as { message: string }).message).toMatch(/unreachable/i);
@@ -250,7 +250,7 @@ describe('FruityEngine (zero-Emscripten WasmRuntime)', () => {
 
   it('stays pending while fle_idle_wait is suspended, and endIdle() delivers -1', async () => {
     const h = host();
-    const eng = await FruityEngine.create(manifest(), await assets(MIN_ENGINE), h.h);
+    const eng = await SigEngine.create(manifest(), await assets(MIN_ENGINE), h.h);
     await eng.runtime.instantiate(await WebAssembly.compile(MIN_ENGINE));
     let resolved: number | null = null;
     const p = eng.runtime.enterIdle(99, 0).then((c) => {

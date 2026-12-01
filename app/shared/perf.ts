@@ -61,7 +61,7 @@ export function classifyPeer(socketAddr: string | undefined | null, forwardedFor
   return wellFormed ? classifyRemote(a) : direct;
 }
 
-/** decision 0224: where the Worker keeps the beacons: bucket PERF_BUCKET (fl-web-cache), one object per beacon, key `perf/<UTC date>/<sid>-<seq>.json`; the object is one JSONL line (perfLine), so `cat` of a synced directory is a log */
+/** decision 0224: where the Worker keeps the beacons: bucket PERF_BUCKET (signature-studio-cache), one object per beacon, key `perf/<UTC date>/<sid>-<seq>.json`; the object is one JSONL line (perfLine), so `cat` of a synced directory is a log */
 export const PERF_PREFIX = 'perf/';
 /** the summary route of the Worker (GET), behind the same Access check as everything else */
 export const PERF_SUMMARY_PATH = '/__perf/summary';
@@ -150,7 +150,7 @@ export const PERF_RAF_BINS = 10;
 /** decision 0209: the longest `engine.exit.message` (characters); src/perf/exit-message.ts EXIT_MESSAGE_MAX is the same number */
 export const PERF_EXIT_MESSAGE_MAX = 400;
 /** Issue #1380: the stop facts of the engine's stop report (`engine.exit.stop`, `engine.exit.evidence`): the longest of each text (characters), and the bytes that the two take together as JSON. src/perf/exit-message.ts and beacon.ts use the same numbers */
-export const PERF_EXIT_LAST_FLE_MAX = 400;
+export const PERF_EXIT_LAST_ENGINE_MAX = 400;
 export const PERF_EXIT_STOP_LINE_MAX = 200;
 export const PERF_EXIT_KIND_MAX = 80;
 export const PERF_EXIT_EVIDENCE_MAX = 400;
@@ -343,9 +343,9 @@ export function beaconProblems(b: unknown): string[] {
         if (!isObj(s)) out.push('engine.exit.stop: not an object');
         else {
           for (const k of Object.keys(s))
-            if (!['lastFle', 'stopLine', 'abortKind', 'memoryBytes'].includes(k))
+            if (!['lastEngine', 'stopLine', 'abortKind', 'memoryBytes'].includes(k))
               out.push(`engine.exit.stop.${k}: not a field of this block`);
-          freeText('engine.exit.stop.lastFle', s.lastFle, PERF_EXIT_LAST_FLE_MAX, true);
+          freeText('engine.exit.stop.lastEngine', s.lastEngine, PERF_EXIT_LAST_ENGINE_MAX, true);
           freeText('engine.exit.stop.stopLine', s.stopLine, PERF_EXIT_STOP_LINE_MAX);
           freeText('engine.exit.stop.abortKind', s.abortKind, PERF_EXIT_KIND_MAX, true);
           num('engine.exit.stop.memoryBytes', s.memoryBytes, 0, 1e12, true, true);

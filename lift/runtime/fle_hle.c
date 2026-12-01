@@ -395,7 +395,7 @@ int fle_hle_msvc_memcpy(void) {
 /* FLEngine_x64.dll rva:0xe5d370 (0x125d370): restart helper called from CreateFruityInstance epilogue when GetWantRestart() == 1.
  * Emits a structured stderr marker so the browser worker reloads cleanly after OPFS registry flush. */
 int fle_hle_restart_fl(void) {
-    fprintf(stderr, "fle: restart-requested\n");
+    fprintf(stderr, "ss: restart-requested\n");
     fflush(stderr);
     return 1;
 }

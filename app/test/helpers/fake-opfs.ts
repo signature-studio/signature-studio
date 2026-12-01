@@ -90,7 +90,7 @@ export class FakeDir implements StoreDirectory {
     for (const n of this.dirs.keys()) yield [n, { kind: 'directory' }];
     for (const n of this.files.keys()) yield [n, { kind: 'file' }];
   }
-  /** the file at a path like 'fl/cache/assets/NAME', or undefined */
+  /** the file at a path like 'ss/cache/assets/NAME', or undefined */
   at(path: string): FakeFile | undefined {
     const parts = path.split('/');
     let d: FakeDir | undefined = this.dirs.get(parts[0] as string);

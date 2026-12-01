@@ -1,4 +1,4 @@
-// Serves $FL_ASSETS_DIR at /assets/ for the Vite dev server and `vite preview` (the large, product-derived assets are not in git).
+// Serves $SS_ASSETS_DIR at /assets/ for the Vite dev server and `vite preview` (the large, product-derived assets are not in git).
 // Same behaviour as worker/index.ts serves from R2: single byte Range (206 / 416), ETag + If-None-Match (304), If-Range, HEAD, Content-Type application/wasm,
 // pre-compressed variants (NAME.br / NAME.gz next to NAME are sent with Content-Encoding when the client accepts it), COOP / COEP / CORP / X-Robots-Tag on every response.
 import fs from 'node:fs';
@@ -53,7 +53,7 @@ function resolveInside(root: string, urlPath: string): string | null {
   return full === root || full.startsWith(root + path.sep) ? full : null;
 }
 
-const NO_DIR = 'FL_ASSETS_DIR is not set: no assets directory is served at /assets/';
+const NO_DIR = 'SS_ASSETS_DIR is not set: no assets directory is served at /assets/';
 
 function safeDecode(rel: string): string | null {
   try {

@@ -1,8 +1,8 @@
 {
-  "name": "fl-studio-web-app",
+  "name": "signature-studio-app",
   "version": "0.0.0",
   "private": true,
-  "description": "Front end (lane F, stage F1) for the browser build of the lifted FL engine: Vite + TypeScript, an engine bundle loader, an engine Worker that runs the real emscripten engine, and a Cloudflare Worker that serves large assets from R2. Private; not for public release.",
+  "description": "Front end for Signature Studio: Vite + TypeScript, an engine bundle loader, an engine Worker running the lifted WebAssembly engine, and a Cloudflare Worker serving large assets from R2. Private; not for public release.",
   "type": "module",
   "scripts": {
     "dev": "vite",

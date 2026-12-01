@@ -7,7 +7,7 @@ export default defineScenario({
   covers: ['delivery/cache/no-transform'],
   displays: ['4k-dpr1'],
   async run({ page }) {
-    const urls = [...bundle().all.map((r) => r.ref.url), '/assets/manifest.json', '/assets/fl-Oz/manifest.json'];
+    const urls = [...bundle().all.map((r) => r.ref.url), '/assets/manifest.json', '/assets/ss-Oz/manifest.json'];
     const missing = [];
     for (const u of urls) {
       const r = await pageFetch(page, u, 'HEAD');

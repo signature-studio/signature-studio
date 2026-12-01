@@ -1,9 +1,9 @@
 #!/bin/bash
 # mk-s3a-assets.sh [B2DIR]   (S3a sweep, 0312c 5c; ci1 0326). Makes assets-b2w{2,4,8,16}/ next to the kit's other assets dirs: the manifest of the B2 bundle with ONE change, engine.env FLE_WORKERS = n; the bundle's files are linked, not copied.
-# Reads and writes files only (no browser, no server, no build). The bundle must be the B2 bundle of mt3 (fl-engine-ci-8b2eb5d7); its SHA256SUMS is checked first.
+# Reads and writes files only (no browser, no server, no build). The bundle must be the B2 bundle of mt3 (ss-engine-ci-8b2eb5d7); its SHA256SUMS is checked first.
 set -eu
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
-B2=${1:-$HOME/work/mt3w-s1/ci-b2/engine/bundle/fl-engine-ci-8b2eb5d7}; BID=$(basename "$B2")
+B2=${1:-$HOME/work/mt3w-s1/ci-b2/engine/bundle/ss-engine-ci-8b2eb5d7}; BID=$(basename "$B2")
 [ -f "$B2/manifest.json" ] || { echo "no manifest in $B2"; exit 2; }
 (cd "$B2" && sha256sum -c SHA256SUMS >/dev/null) || { echo "SHA256SUMS of $B2 does not verify: stop"; exit 3; }
 for n in 2 4 8 16; do
@@ -20,4 +20,4 @@ PY
   echo "assets-b2w$n: FLE_WORKERS=$n (only difference from $B2/manifest.json: $(diff <(python3 -c "import json;print(json.dumps(json.load(open('$B2/manifest.json')),indent=2,sort_keys=True))") <(python3 -c "import json;print(json.dumps(json.load(open('$a/manifest.json')),indent=2,sort_keys=True))") | grep -c '^[<>]') line(s))"
 done
 # the control E13 (production): its assets dir exists (verify-bundle.sh fetch); it needs the link to the solo project too
-c=$K/assets-fl-engine-ci-0363b050; [ -d "$K/proj-solo12" ] && [ -d "$c" ] && ln -sfn "$K/proj-solo12" "$c/proj-solo12" || true
+c=$K/assets-ss-engine-ci-0363b050; [ -d "$K/proj-solo12" ] && [ -d "$c" ] && ln -sfn "$K/proj-solo12" "$c/proj-solo12" || true

@@ -1,4 +1,4 @@
-// delivery/manifest-root-equals-bundle: the two manifests the deploy writes (/assets/manifest.json and /assets/fl-Oz/manifest.json) are the bundle's own manifest, byte for byte.
+// delivery/manifest-root-equals-bundle: the two manifests the deploy writes (/assets/manifest.json and /assets/ss-Oz/manifest.json) are the bundle's own manifest, byte for byte.
 import fs from 'node:fs';
 import { defineScenario } from '../../lib/scenario.mjs';
 import { rawManifestPath, sha256Hex, workerFetch } from '../../lib/delivery-tests.mjs';
@@ -10,7 +10,7 @@ export default defineScenario({
   async run() {
     const want = sha256Hex(fs.readFileSync(rawManifestPath()));
     const rows = [];
-    for (const p of ['/assets/manifest.json', '/assets/fl-Oz/manifest.json']) {
+    for (const p of ['/assets/manifest.json', '/assets/ss-Oz/manifest.json']) {
       const res = await workerFetch(p);
       const buf = Buffer.from(await res.arrayBuffer());
       rows.push({ path: p, status: res.status, same: sha256Hex(buf) === want });

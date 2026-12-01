@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tools/place-plugin-dlls.mjs [--root DIR] : 作業の抽出ツリー(lift/out-app/host)に無い、lift/plugins/<名前>/plugin.tsv・data.tsv の行の実物を、内蔵のプラグインの取り出し(lift/out-app/host-extra/plugins)から複写する。
-// 置き先と綴りは app/scripts/extract-fl.mjs と同じ(app/scripts/lib/plugin-rows.mjs の pluginRows())。在る置き先は触らず、sha256 が違えば警告だけ。
+// 置き先と綴りは app/scripts/extract-installer.mjs と同じ(app/scripts/lib/plugin-rows.mjs の pluginRows())。在る置き先は触らず、sha256 が違えば警告だけ。
 // .exe の行(Issue #1499: PluginManager.exe)は、取り出しツリー(host-extra/plugins)でなく、resources の実物(lift/out-app/host/resources)から複写する(接頭辞の外でも置く)。
 // 源が無い行は missing、源の sha256 が行と違う行は mismatch。接頭辞(ci/plugin-builtin-prefixes.txt)の外の DLL の行は skipped(ci/extract-dlls.tsv が扱う)。
 // 標準出力に JSON の 1 行(placed・present・missing・mismatch は行の数)。標準エラーに、missing・mismatch・warning の行を 1 件ずつ。

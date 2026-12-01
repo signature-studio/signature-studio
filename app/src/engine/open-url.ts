@@ -1,5 +1,5 @@
-// Strict validation and stderr marker parser for ShellExecuteW/ShellExecuteA/ShellExecuteExW external URL requests (`fle-open-url: <url>`).
-const OPEN_URL_LINE = /^(?:\[err\] )?fle-open-url: (\S+)$/;
+// Strict validation and stderr marker parser for ShellExecuteW/ShellExecuteA/ShellExecuteExW external URL requests (`ss-open-url: <url>`).
+const OPEN_URL_LINE = /^(?:\[err\] )?ss-open-url: (\S+)$/;
 
 /** Returns a normalized http:// or https:// URL string if safe to open externally, else null. Rejects javascript:, file:, data:, blob:, vbscript:, control characters, and malformed URLs. */
 export function isSafeExternalUrl(raw: string): string | null {
@@ -19,7 +19,7 @@ export function isSafeExternalUrl(raw: string): string | null {
   }
 }
 
-/** Parses one engine stderr line for a `fle-open-url:` external browser request; returns the validated URL or null. */
+/** Parses one engine stderr line for a `ss-open-url:` external browser request; returns the validated URL or null. */
 export function parseOpenUrl(line: string): string | null {
   const m = OPEN_URL_LINE.exec(line);
   if (!m) return null;

@@ -13,9 +13,9 @@ import { resourceOf } from '../engine/webview2-log.ts';
 import { suppressContextMenu } from '../input/context-menu.ts';
 
 /** the mark this Issue puts on each face's iframe (tools/browser-panel/measure.mjs counts the iframes that carry it) */
-export const FACE_ATTR = 'data-fl-webview2';
+export const FACE_ATTR = 'data-ss-webview2';
 /** per-controller id attribute placed on each face's iframe */
-export const FACE_ID_ATTR = 'data-fl-webview2-id';
+export const FACE_ID_ATTR = 'data-ss-webview2-id';
 /** what the face shows where its document has no background: the desktop's colour (fle_desk.h FLE_DESK_BACKGROUND) */
 export const FACE_BACKGROUND = '#05070a';
 

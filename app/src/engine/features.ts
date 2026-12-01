@@ -1,4 +1,4 @@
-// What the browser must have for the real engine (engine.kind emscripten-fruity-v1), checked BEFORE the big downloads start, so that a missing feature is reported by name.
+// What the browser must have for the real engine (engine.kind signature-studio-v1), checked BEFORE the big downloads start, so that a missing feature is reported by name.
 //  - JSPI: WebAssembly.Suspending / WebAssembly.promising. The engine's cooperative guest threads, its idle wait and its window loop switch stacks with them (decisions 0122, 0124).
 //  - WebAssembly.compileStreaming: the engine wasm is compiled while it downloads (the 250-670 MB module is never held twice).
 //  - WebAssembly exceptions (the legacy encoding emcc 6.0.12 emits for -sSUPPORT_LONGJMP=wasm): the module does not validate without them.

@@ -1,5 +1,5 @@
 // Theme switch (Issue #1382): boots the bundle in headless Chrome as the page is served, opens the Settings window (F10), shows its Theme page, and selects each
-// .flstheme of the installer list (inputs/fl-installer-files.tsv, Artwork\Themes\) in turn. The Theme page's themes are tiles of one grid (TQuickStringGrid, no text in the window
+// .flstheme of the installer list (inputs/installer-files.tsv, Artwork\Themes\) in turn. The Theme page's themes are tiles of one grid (TQuickStringGrid, no text in the window
 // table): the tile of a theme is found by its order (themeOrder); the grid is scrolled by dragging its scroll bar's thumb to the top and to the bottom, and the largest offset is measured
 // on the picture (gridProfile, scrollShift). Before each selection, and 2 s after it, the tool reads the presents (window.__app.deskStats.presents), the picture (window.__app.deskDumpBase64)
 // and the colour of the main window.
@@ -478,11 +478,11 @@ async function main() {
   let server = null, failed = false;
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });
-    const order = themeOrder(themeFiles(fs.readFileSync(path.join(repo, 'inputs', 'fl-installer-files.tsv'), 'utf8')));
+    const order = themeOrder(themeFiles(fs.readFileSync(path.join(repo, 'inputs', 'installer-files.tsv'), 'utf8')));
     // one DPR: the themes in order; after a stop the engine is started again (a new profile) at the theme after the one that stopped, so that every theme is tried
     const runDpr = async (id, dpr, rnd) => {
       const merged = { dpr, randomDprs: rnd ?? null, room: null, error: null, stopped: false, themes: order.length, switched: 0, items: [], elapsedMs: null, preBootBytes: null, gl: null,

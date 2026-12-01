@@ -23,8 +23,8 @@ let base = '';
 const routes: Record<string, Buffer> = {};
 beforeAll(async () => {
   routes['/w/engine.wasm'] = wasm;
-  routes['/d/big.flpack'] = big;
-  routes['/d/pack.flpack'] = pack;
+  routes['/d/big.sspack'] = big;
+  routes['/d/pack.sspack'] = pack;
   server = http.createServer((req, res) => {
     const b = routes[req.url ?? ''];
     if (!b) {
@@ -60,7 +60,7 @@ const ref = (url: string, body: Buffer, over: Partial<AssetRef> = {}): AssetRef 
   compression: 'identity',
   ...over,
 });
-const PATH = 'fl/cache/assets/';
+const PATH = 'ss/cache/assets/';
 const traces = (): { list: AssetTrace[]; fn: (t: AssetTrace) => void } => {
   const list: AssetTrace[] = [];
   return {
@@ -83,11 +83,11 @@ describe('the stored copy (decision 0220)', () => {
     hits = {};
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
-    const r = ref(`${base}/d/big.flpack`, big);
+    const r = ref(`${base}/d/big.sspack`, big);
     const t1 = traces();
     const a = await fetchAsset(r, 'DLL pack', { baseUrl: base, store, onTrace: t1.fn });
     expect(Buffer.from(a).equals(big)).toBe(true);
-    expect(hits['/d/big.flpack']).toBe(1);
+    expect(hits['/d/big.sspack']).toBe(1);
     await settle(store, r, root);
     const file = root.at(PATH + entryName(r))!;
     expect(file.data.length).toBe(big.length);
@@ -98,16 +98,16 @@ describe('the stored copy (decision 0220)', () => {
     const t2 = traces();
     const b = await fetchAsset(r, 'DLL pack', { baseUrl: base, store, onTrace: t2.fn });
     expect(Buffer.from(b).equals(big)).toBe(true);
-    expect(hits['/d/big.flpack']).toBe(1);
+    expect(hits['/d/big.sspack']).toBe(1);
     expect(last(t2.list)).toMatchObject({ origin: 'storage-cache', store: 'hit' });
   });
 
   it('the stored copy is whole even when the caller transfers the returned buffer to a Worker before the write has run (a detached view would write nothing)', async () => {
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
-    const r = ref(`${base}/d/big.flpack`, big);
+    const r = ref(`${base}/d/big.sspack`, big);
     const dirs = await (
-      await (await root.getDirectoryHandle('fl', { create: true })).getDirectoryHandle('cache', { create: true })
+      await (await root.getDirectoryHandle('ss', { create: true })).getDirectoryHandle('cache', { create: true })
     ).getDirectoryHandle('assets', { create: true });
     ((await dirs.getFileHandle(entryName(r), { create: true })) as unknown as { writeDelayMs: number }).writeDelayMs =
       15; // the writes run after the caller has the bytes
@@ -140,13 +140,13 @@ describe('the stored copy (decision 0220)', () => {
     hits = {};
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
-    const r = ref(`${base}/d/big.flpack`, big);
+    const r = ref(`${base}/d/big.sspack`, big);
     await fetchAsset(r, 'DLL pack', { baseUrl: base, store });
     await settle(store, r, root);
     const tHit = traces();
     const hitOut = await fetchAsset(r, 'DLL pack', { baseUrl: base, store, onTrace: tHit.fn });
     expect(Buffer.from(hitOut).equals(big)).toBe(true);
-    expect(hits['/d/big.flpack']).toBe(1);
+    expect(hits['/d/big.sspack']).toBe(1);
     expect(last(tHit.list)).toMatchObject({ origin: 'storage-cache', store: 'hit', hashMs: 0 });
 
     // Corrupt cached wasm bytes (same size) fail WebAssembly.compile -> discarded and refetched cleanly
@@ -167,18 +167,18 @@ describe('the stored copy (decision 0220)', () => {
     hits = {};
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
-    const r = ref(`${base}/d/big.flpack`, big);
+    const r = ref(`${base}/d/big.sspack`, big);
     await fetchAsset(r, 'DLL pack', { baseUrl: base, store });
     await settle(store, r, root);
     root.at(PATH + entryName(r))!.data = big.subarray(0, 58_720_256 % big.length);
     await fetchAsset(r, 'DLL pack', { baseUrl: base, store });
-    expect(hits['/d/big.flpack']).toBe(2);
+    expect(hits['/d/big.sspack']).toBe(2);
   });
 
   it('bytes that do not match the manifest are never stored (the network path verifies before the commit)', async () => {
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
-    const r = ref(`${base}/d/big.flpack`, big, { sha256: '0'.repeat(64) });
+    const r = ref(`${base}/d/big.sspack`, big, { sha256: '0'.repeat(64) });
     await expect(fetchAsset(r, 'DLL pack', { baseUrl: base, store })).rejects.toThrow(/SHA-256 mismatch/);
     await new Promise((x) => setTimeout(x, 50));
     const f = root.at(PATH + entryName(r));
@@ -188,9 +188,9 @@ describe('the stored copy (decision 0220)', () => {
   it('a failing write falls back silently: the load succeeds and the trace says failed with a code', async () => {
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
-    const r = ref(`${base}/d/big.flpack`, big);
+    const r = ref(`${base}/d/big.sspack`, big);
     const f = await (
-      await (await root.getDirectoryHandle('fl', { create: true })).getDirectoryHandle('cache', { create: true })
+      await (await root.getDirectoryHandle('ss', { create: true })).getDirectoryHandle('cache', { create: true })
     ).getDirectoryHandle('assets', { create: true });
     const fh = (await f.getFileHandle(entryName(r), { create: true })) as unknown as { failWriteAfter: number };
     fh.failWriteAfter = 1;
@@ -203,7 +203,7 @@ describe('the stored copy (decision 0220)', () => {
 
   it('without a store (a browser without OPFS) the bytes come from the network and the trace says the store is off', async () => {
     const t = traces();
-    const out = await fetchAsset(ref(`${base}/d/big.flpack`, big), 'DLL pack', { baseUrl: base, onTrace: t.fn });
+    const out = await fetchAsset(ref(`${base}/d/big.sspack`, big), 'DLL pack', { baseUrl: base, onTrace: t.fn });
     expect(Buffer.from(out).equals(big)).toBe(true);
     expect(last(t.list)).toMatchObject({ origin: 'network', store: 'off', hash: 'subtle' });
   });
@@ -212,7 +212,7 @@ describe('the stored copy (decision 0220)', () => {
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
     const t = traces();
-    const r = ref(`${base}/d/big.flpack`, big);
+    const r = ref(`${base}/d/big.sspack`, big);
     const saved = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
     Object.defineProperty(globalThis, 'crypto', { value: { subtle: undefined }, configurable: true });
     try {
@@ -230,7 +230,7 @@ describe('packs and the other checks of the new path', () => {
   it('loadPack: the pack is parsed on both loads, the second from the verified stored copy', async () => {
     const root = new FakeDir();
     const store = AssetStore.open(fakeEnv(root))!;
-    const r = { ...ref(`${base}/d/pack.flpack`, pack), format: 'flpack1' as const };
+    const r = { ...ref(`${base}/d/pack.sspack`, pack), format: 'sspack1' as const };
     const t = traces();
     const p1 = await loadPack(r, 'DLL pack', { baseUrl: base, store, onTrace: t.fn });
     expect([...p1.files.keys()]).toEqual(['a/one.bin', 'b/two.bin']);
@@ -240,7 +240,7 @@ describe('packs and the other checks of the new path', () => {
     expect(p2.files.size).toBe(2);
   });
   it('the new path rejects bytes that do not match the manifest, with or without a store: SHA-256 (WebCrypto), too many bytes, too few bytes', async () => {
-    const good = ref(`${base}/d/big.flpack`, big);
+    const good = ref(`${base}/d/big.sspack`, big);
     for (const store of [null, AssetStore.open(fakeEnv(new FakeDir()))]) {
       const o = { baseUrl: base, store };
       let e = await fetchAsset({ ...good, sha256: '1'.repeat(64) }, 'x', o).then(
@@ -267,8 +267,8 @@ describe('packs and the other checks of the new path', () => {
   it("a pack with a wrong member hash is taken when the whole-pack SHA-256 of the manifest matches (it covers the index and every member); a pack whose bytes are not the manifest's is refused at the verify stage", async () => {
     const bad = Buffer.from(pack);
     bad[bad.length - 5] ^= 1; // a byte of the last member, not of the index
-    routes['/d/badmember.flpack'] = bad;
-    const r = { ...ref(`${base}/d/badmember.flpack`, bad), format: 'flpack1' as const };
+    routes['/d/badmember.sspack'] = bad;
+    const r = { ...ref(`${base}/d/badmember.sspack`, bad), format: 'sspack1' as const };
     const ok = await loadPack(r, 'seed pack', { baseUrl: base });
     expect(ok.files.size).toBe(2);
     const e = await loadPack({ ...r, sha256: '3'.repeat(64) }, 'seed pack', { baseUrl: base }).then(
@@ -306,7 +306,7 @@ describe('packs and the other checks of the new path', () => {
 describe('clean-up and locks', () => {
   const mk = async (names: string[], root: FakeDir): Promise<void> => {
     let d = root;
-    for (const p of ['fl', 'cache', 'assets']) d = (await d.getDirectoryHandle(p, { create: true })) as FakeDir;
+    for (const p of ['ss', 'cache', 'assets']) d = (await d.getDirectoryHandle(p, { create: true })) as FakeDir;
     for (const n of names) {
       const fh = await d.getFileHandle(n, { create: true });
       const w = await fh.createWritable();
@@ -319,11 +319,11 @@ describe('clean-up and locks', () => {
     C = 'c'.repeat(64);
   it('removes the stored copies the manifest does not name and leaves foreign files alone', async () => {
     const root = new FakeDir();
-    await mk([`${A}.wasm`, `${B}.flpack`, `${C}.js`, 'notes.txt', `${'d'.repeat(63)}.wasm`], root);
+    await mk([`${A}.wasm`, `${B}.sspack`, `${C}.js`, 'notes.txt', `${'d'.repeat(63)}.wasm`], root);
     const store = AssetStore.open(fakeEnv(root))!;
     const keep: AssetRef[] = [
       { url: '/assets/x/e.wasm', size: 3, sha256: A, compression: 'br' },
-      { url: '/assets/x/d.flpack', size: 3, sha256: B, compression: 'br' },
+      { url: '/assets/x/d.sspack', size: 3, sha256: B, compression: 'br' },
     ];
     const r = await store.clean(keep);
     expect(r).toEqual({ removed: 1, kept: 2, busy: 0, failed: 0 });
@@ -340,7 +340,7 @@ describe('clean-up and locks', () => {
     const other = AssetStore.open(env)!;
     const rc: AssetRef = { url: '/assets/x/g.js', size: 3, sha256: C, compression: 'br' };
     expect(await reader.get(rc)).not.toBeNull();
-    expect(env.locks.held()).toContain(`fl-asset:${C}`);
+    expect(env.locks.held()).toContain(`ss-asset:${C}`);
     const r = await other.clean([]);
     expect(r).toMatchObject({ removed: 0, busy: 1 });
     expect(root.at(`${PATH}${C}.js`)).toBeDefined();
@@ -379,8 +379,8 @@ describe('names and codes', () => {
       entryName({ url: '/assets/b/engine.f4a57e84a5e1.wasm', size: 1, sha256: 'ab'.repeat(32), compression: 'br' }),
     ).toBe(`${'ab'.repeat(32)}.wasm`);
     expect(
-      entryName({ url: '/assets/b/seed.0f4b547e6656.flpack?x=1', size: 1, sha256: 'cd'.repeat(32), compression: 'br' }),
-    ).toBe(`${'cd'.repeat(32)}.flpack`);
+      entryName({ url: '/assets/b/seed.0f4b547e6656.sspack?x=1', size: 1, sha256: 'cd'.repeat(32), compression: 'br' }),
+    ).toBe(`${'cd'.repeat(32)}.sspack`);
     expect(entryName({ url: '/assets/b/noext', size: 1, sha256: 'ef'.repeat(32), compression: 'br' })).toBe(
       `${'ef'.repeat(32)}.bin`,
     );

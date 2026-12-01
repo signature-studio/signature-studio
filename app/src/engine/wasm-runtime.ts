@@ -196,7 +196,7 @@ interface FileDlgAnswerShape {
 }
 
 interface AudioGlobalScope {
-  fleAudioSab?: {
+  ssAudioSab?: {
     sab: SharedArrayBuffer;
     cap: number;
     dataOffset: number;
@@ -625,7 +625,7 @@ export class WasmRuntime {
       this.osWorkers.delete(tid);
     }
     const scope = globalThis as unknown as AudioGlobalScope;
-    const g = scope.fleAudioSab;
+    const g = scope.ssAudioSab;
     const audioSab: PthreadAudioSab | null = g
       ? {
           sab: g.sab,
@@ -739,7 +739,7 @@ export class WasmRuntime {
   private audioInit(): number {
     if (this.audState !== undefined) return this.audState ? 1 : 0;
     const scope = globalThis as unknown as AudioGlobalScope;
-    const g = scope.fleAudioSab;
+    const g = scope.ssAudioSab;
     if (!g) {
       this.audState = null;
       return 0;

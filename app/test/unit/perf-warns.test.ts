@@ -49,7 +49,7 @@ const base: BeaconInput = {
   pageMs: 1000,
   visibility: 'visible',
   browser,
-  bundle: { name: 'fl-Oz', version: '2', engineKind: 'emscripten-fruity-v1' },
+  bundle: { name: 'ss-Oz', version: '2', engineKind: 'signature-studio-v1' },
   state: 'engine-idle',
   exit: null,
   error: null,
@@ -64,7 +64,7 @@ describe('warnsOf (the last counts line of the engine log)', () => {
   it('is empty when the engine has printed no counts', () => {
     expect(warnsOf([])).toEqual({});
     expect(
-      warnsOf(['fle: warn: GetProcAddress: not modelled, returned 0 (caller 0x1)', '[err] fruity: == stop: x']),
+      warnsOf(['fle: warn: GetProcAddress: not modelled, returned 0 (caller 0x1)', '[err] sigengine: == stop: x']),
     ).toEqual({});
   });
 

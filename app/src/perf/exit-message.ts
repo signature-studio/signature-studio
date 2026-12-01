@@ -4,7 +4,7 @@
 import {
   PERF_EXIT_EVIDENCE_MAX,
   PERF_EXIT_KIND_MAX,
-  PERF_EXIT_LAST_FLE_MAX,
+  PERF_EXIT_LAST_ENGINE_MAX,
   PERF_EXIT_STOP_LINE_MAX,
 } from '../../shared/perf.ts';
 export const EXIT_MESSAGE_MAX = 400;
@@ -49,11 +49,11 @@ export function sanitizeEngineText(text: string, max = EXIT_MESSAGE_MAX): string
 }
 
 const stripStream = (l: string): string => l.replace(/^\[err\] ?/, '');
-const stripFruity = (l: string): string => l.replace(/^fruity: /, '');
+const stripHarness = (l: string): string => l.replace(/^sigengine: /, '');
 
 /** Issue #1380: the stop report's facts that the message does not keep, as the beacon carries them in engine.exit.stop: the engine's last "fle: " line, the stop line, the abort kind, and the size of the wasm memory at the stop ("wf1:" line) */
 export interface EngineStop {
-  lastFle: string | null;
+  lastEngine: string | null;
   stopLine: string;
   abortKind: string | null;
   memoryBytes: number | null;
@@ -78,7 +78,7 @@ export function engineStopFacts(lines: readonly string[]): { stop: EngineStop | 
     evidence: string | null = null;
   for (let i = lines.length - 1; i >= from; i--) {
     const raw = stripStream(lines[i] as string);
-    const l = stripFruity(raw);
+    const l = stripHarness(raw);
     let m: RegExpExecArray | null;
     if (fle === null && l.startsWith('fle: ')) fle = l;
     if (stop === null && l.startsWith(STOP_PREFIX)) stop = l;
@@ -93,7 +93,7 @@ export function engineStopFacts(lines: readonly string[]): { stop: EngineStop | 
       stop === null
         ? null
         : {
-            lastFle: clean(fle, PERF_EXIT_LAST_FLE_MAX),
+            lastEngine: clean(fle, PERF_EXIT_LAST_ENGINE_MAX),
             stopLine: sanitizeEngineText(stop, PERF_EXIT_STOP_LINE_MAX),
             abortKind: clean(kind, PERF_EXIT_KIND_MAX),
             memoryBytes: mem,
@@ -109,11 +109,11 @@ export interface ExitFacts {
 }
 
 const IMPORT_LINE =
-  /^fruity: the stop is in the lifted thunk f_[0-9a-f]+ \([^)]*\) = `jmp \[IAT slot\]` of import (\S+)/;
-const STACK_LINE = /^fruity: guest stack at rsp \(return address[^)]*\):\s*(0x[0-9a-f]+)/;
+  /^sigengine: the stop is in the lifted thunk f_[0-9a-f]+ \([^)]*\) = `jmp \[IAT slot\]` of import (\S+)/;
+const STACK_LINE = /^sigengine: guest stack at rsp \(return address[^)]*\):\s*(0x[0-9a-f]+)/;
 
 /**
- * Which of the engine's lines says why it stopped: the last "runtime message: " (the harness' own copy of the last "fle: ..." line; with or without the "fruity: " prefix, decision 0197), else the last "fle: " / "limit: " line,
+ * Which of the engine's lines says why it stopped: the last "runtime message: " (the harness' own copy of the last "fle: ..." line; with or without the "sigengine: " prefix, decision 0197), else the last "fle: " / "limit: " line,
  * else the stop line ("== stop: ..."), else the first line of the trap's message (a wasm trap prints nothing). null: none of them (the engine finished, or the Worker was terminated). Never throws.
  * Two facts of the harness' stop report are added in brackets, so that the server's log can tell the walls apart without the engine log: "[import dll!Name]" (the import whose thunk the stop is in; a stop that says only
  * "unsupported instruction at 0x..." names no API itself, decision 0209) unless the message already names that API, and "[guest return 0x...]" (the first word at the guest stack pointer at the stop = the return address into the caller).
@@ -126,7 +126,7 @@ export function engineExitMessage(lines: readonly string[], info: ExitFacts | nu
   let imp: string | null = null,
     ret: string | null = null;
   for (let i = lines.length - 1; i >= from && runtime === null; i--) {
-    const l = stripFruity(stripStream(lines[i] as string));
+    const l = stripHarness(stripStream(lines[i] as string));
     if (l.startsWith('runtime message: ')) runtime = l.slice('runtime message: '.length);
     else if (wall === null && (l.startsWith('fle: ') || l.startsWith('limit: '))) wall = l;
     else if (stop === null && l.startsWith('== stop:')) stop = l;

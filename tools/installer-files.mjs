@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// tools/fl-installer-files.mjs INSTALLER OUT.tsv : FL Studio のインストーラ(NSIS)が入れる、インストール先の全ファイルの表を作る(指示一覧 L-033。pm-work/issue-drafts/013-*.md)。
-// 読みは app/scripts/extract-fl.mjs と同じ(lib/nsis.mjs と lib/nsis-script.mjs)。インストーラは読むだけで、app/ は変えない。
+// tools/installer-files.mjs INSTALLER OUT.tsv : FL Studio のインストーラ(NSIS)が入れる、インストール先の全ファイルの表を作る(指示一覧 L-033。pm-work/issue-drafts/013-*.md)。
+// 読みは app/scripts/extract-installer.mjs と同じ(lib/nsis.mjs と lib/nsis-script.mjs)。インストーラは読むだけで、app/ は変えない。
 // 表(TAB 区切り): 先頭は # で始まる方針のコメント、次が見出し、残りが行。列は guest(インストール先からの相対パス)・bytes(展開後の大きさ)・sha256(展開後)・kind(dll・exe・other)・imports。
 // bytes と sha256 は、dll・exe と、Plugins\ と Data\ の下の物だけ計算する。他の行は空にする。imports は dll と exe の PE が import する DLL の名前(小文字、; 区切り)。
 // インストール先の既定の値は会社名を含む絶対パスなので、表には書かない。installTree には中立の接頭辞(install)を渡し、表では接頭辞を外す。
-// 同じ guest パスが 2 回出たら、後の物を使う(extract-fl.mjs の Map と同じ)。行は guest パスの小文字の順。
+// 同じ guest パスが 2 回出たら、後の物を使う(extract-installer.mjs の Map と同じ)。行は guest パスの小文字の順。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -95,7 +95,7 @@ export function tsv(rows) {
 function main(argv) {
   const [installer, out] = argv;
   if (!installer || !out) {
-    console.log('usage: tools/fl-installer-files.mjs INSTALLER OUT.tsv');
+    console.log('usage: tools/installer-files.mjs INSTALLER OUT.tsv');
     return 64;
   }
   const inst = new Installer(installer);
@@ -105,7 +105,7 @@ function main(argv) {
     const rows = buildInventory({ files, read: (off) => streamFile(inst, script.info.dataStart, off) });
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, tsv(rows));
-    console.log(`fl-installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.filter((r) => r.sha256).length} 件)`);
+    console.log(`installer-files: ${rows.length} 件を書いた(sha256 がある物は ${rows.filter((r) => r.sha256).length} 件)`);
     return 0;
   } finally {
     inst.close();

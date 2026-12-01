@@ -1,9 +1,9 @@
-// delivery/assets-cache-manifest: both manifests (/assets/manifest.json and the bundle's /assets/fl-Oz/manifest.json) are served no-cache, so a new version is seen at once
+// delivery/assets-cache-manifest: both manifests (/assets/manifest.json and the bundle's /assets/ss-Oz/manifest.json) are served no-cache, so a new version is seen at once
 // (the rule of app/shared/headers.ts cacheControlFor: a mutable name is no-cache; the Worker adds no-transform).
 import { defineScenario } from '../../lib/scenario.mjs';
 import { cacheMissing, pageFetch } from '../../lib/delivery-tests.mjs';
 
-const PATHS = ['/assets/manifest.json', '/assets/fl-Oz/manifest.json'];
+const PATHS = ['/assets/manifest.json', '/assets/ss-Oz/manifest.json'];
 
 export default defineScenario({
   id: 'delivery/assets-cache-manifest',

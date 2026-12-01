@@ -1,4 +1,4 @@
-// page/html-title: the page's title names FL Studio and the project (the title the page shows in its tab).
+// page/html-title: the page's title names Signature Studio (or the active guest window title) in its tab.
 import { defineScenario } from '../../lib/scenario.mjs';
 
 export default defineScenario({
@@ -7,6 +7,7 @@ export default defineScenario({
   async run({ guest, page }) {
     const t = await page.title();
     const state = (await guest.state())?.state ?? null;
-    return { ok: t.includes('FL Studio') && t.length > 'FL Studio'.length, engineState: state, notes: [`title "${t}"`], results: { title: t } };
+    const ok = (t.includes('Signature Studio') || t.includes('FL Studio')) && t.trim().length > 'FL Studio'.length;
+    return { ok, engineState: state, notes: [`title "${t}"`], results: { title: t } };
   },
 });

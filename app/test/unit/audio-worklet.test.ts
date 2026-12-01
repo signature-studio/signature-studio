@@ -14,10 +14,10 @@ import {
 } from '../../src/audio/ring-layout.ts';
 import { UnderrunStats } from '../../src/audio/underrun.ts';
 
-// The real AudioWorkletProcessor source (src/audio/fle-out.worklet.js) is evaluated here with a minimal AudioWorkletGlobalScope, and process() is driven with a scripted ring. Nothing is re-implemented in the test:
+// The real AudioWorkletProcessor source (src/audio/ss-out.worklet.js) is evaluated here with a minimal AudioWorkletGlobalScope, and process() is driven with a scripted ring. Nothing is re-implemented in the test:
 // what it checks is what the worklet counts.
 const SRC = fs.readFileSync(
-  path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/audio/fle-out.worklet.js'),
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/audio/ss-out.worklet.js'),
   'utf8',
 );
 const CAP = 4096,

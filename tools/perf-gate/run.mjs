@@ -24,7 +24,7 @@ import { calibrateCpu, deltaInterpStats, evaluatePerfReport, formatSummaryMarkdo
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
 const appDir = path.join(repo, 'app');
-const BUNDLE = 'fl-Oz';
+const BUNDLE = 'ss-Oz';
 const bundleDir = path.join(repo, 'lift', 'out-app', 'bundle', 'raw', BUNDLE);
 const brDir = path.join(repo, 'lift', 'out-app', 'bundle', 'br', BUNDLE);
 const DEFAULT_BASELINE = path.join(here, 'baseline.json');

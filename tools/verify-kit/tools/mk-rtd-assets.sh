@@ -3,7 +3,7 @@
 # assets-rtd (original FLP + diagnostic env, port 5115) and assets-rtd-ins1lp (ins1-lp + diagnostic env, port 5116) are made; servers: bash serve.sh 5115 rtd rt1 ; bash serve.sh 5116 rtd-ins1lp rt1
 set -eu
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
-B=$(readlink -f "${1:-$HOME/work/mt3w-s1/ci-rtd/engine/bundle/fl-engine-test-rtd-b9eacd3c}")
+B=$(readlink -f "${1:-$HOME/work/mt3w-s1/ci-rtd/engine/bundle/ss-engine-test-rtd-b9eacd3c}")
 [ -f "$B/manifest.json" ] || { echo "no manifest in $B (the RT-D bundle is not there yet)"; exit 2; }
 (cd "$B" && sha256sum -c SHA256SUMS | grep -vc ': OK$' | grep -qx 0) || { echo "SHA256SUMS of $B has a non-OK line: stop"; exit 3; }
 bash $K/tools/mk-bundle-assets.sh "$B" rtd FLE_DIAG_G9F=1 FLE_DIAG_WIN=1 FLE_DIAG_CB=1

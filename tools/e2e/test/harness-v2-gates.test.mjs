@@ -205,7 +205,7 @@ test('perceptual.mjs: catches drag inertia tail, low active present FPS, top/lef
 test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/, /_wv2/, and /__perf reload prefetch/beacon while counting real failures', () => {
   assert.equal(
     shouldCountRequestFailed({
-      url: 'http://127.0.0.1:37567/assets/fl-Oz/effects.fruity-panomatic.11840000.wasm',
+      url: 'http://127.0.0.1:37567/assets/ss-Oz/effects.fruity-panomatic.11840000.wasm',
       errorText: 'net::ERR_ABORTED',
     }),
     false,
@@ -240,7 +240,7 @@ test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/, /_wv2/, and /__pe
   );
   assert.equal(
     shouldCountRequestFailed({
-      url: 'http://127.0.0.1:37567/assets/fl-Oz/effects.fruity-panomatic.11840000.wasm',
+      url: 'http://127.0.0.1:37567/assets/ss-Oz/effects.fruity-panomatic.11840000.wasm',
       errorText: 'net::ERR_FAILED',
     }),
     true,

@@ -99,7 +99,7 @@ try {
 
 // 9) 再生の判定(Issue #1371): 失敗の行は、スレッドの失敗・サスペンドの誤り・エンジンの停止。それ以外の行は失敗ではない
 ok('isPlayFailure: fle thread の失敗の行', isPlayFailure('[err] [js] fle thread 23 failed: SuspendError: trying to suspend JS frames'));
-ok('isPlayFailure: 停止の行', isPlayFailure('fruity: runtime message: fle: RaiseException: exception code 0xeedfade, flags 0x1, 8 argument(s) raised; no structured exception handling is modelled, stopped here'));
+ok('isPlayFailure: 停止の行', isPlayFailure('sigengine: runtime message: fle: RaiseException: exception code 0xeedfade, flags 0x1, 8 argument(s) raised; no structured exception handling is modelled, stopped here'));
 ok('isPlayFailure: メモリの行は失敗ではない', !isPlayFailure('[err] memory-usage: K32GetProcessMemoryInfo WorkingSetSize 198091964'));
 ok('playFailuresOf: 再生が増え、失敗の行が無く、engine-idle なら空', playFailuresOf({ lines: ['[err] missing-path x'], state: 'engine-idle', quanta: 400 }).length === 0);
 const fl = playFailuresOf({ lines: ['[err] [js] fle thread 23 failed: SuspendError: x', 'ok line'], state: 'engine-idle', quanta: 400 });
@@ -311,8 +311,8 @@ try {
 {
   const before = [
     '[err] fle: LoadLibraryW: the module is not in the table',
-    '[err] fruity: == stop: exit code 134',
-    '[err] fruity: runtime message: fle: indirect call to 0 is not a known function entry',
+    '[err] sigengine: == stop: exit code 134',
+    '[err] sigengine: runtime message: fle: indirect call to 0 is not a known function entry',
     '[err] fle: indirect call to 0 is not a known function entry',
   ];
   const during = ['[err] fle thread 23 failed: SuspendError: x', 'ok line'];
@@ -320,16 +320,16 @@ try {
   const from = before.length;
   const es = called(engineStopOf, [...before, ...during], exit);
   ok('engineStopOf: 再生の前に出た停止も入る(stop の行と、終了の理由・終了コード)', es?.exit?.code === 134 && es?.stop !== null && es?.stop?.stopLine?.includes('exit code 134') === true, JSON.stringify(es?.stop));
-  ok('engineStopOf: 最後の fle: の行は再生の前の物を含む', Array.isArray(es?.lastFle) && es.lastFle.includes('fle: indirect call to 0 is not a known function entry'), JSON.stringify(es?.lastFle));
-  ok('engineStopOf: 再生の後の行(from より後)は fle: として入らない', Array.isArray(es?.lastFle) && !es.lastFle.some((l) => l.includes('SuspendError')) && from === 4, JSON.stringify(es?.lastFle));
+  ok('engineStopOf: 最後の fle: の行は再生の前の物を含む', Array.isArray(es?.lastEngine) && es.lastEngine.includes('fle: indirect call to 0 is not a known function entry'), JSON.stringify(es?.lastEngine));
+  ok('engineStopOf: 再生の後の行(from より後)は fle: として入らない', Array.isArray(es?.lastEngine) && !es.lastEngine.some((l) => l.includes('SuspendError')) && from === 4, JSON.stringify(es?.lastEngine));
   const many = Array.from({ length: 7 }, (_, i) => `[err] fle: line ${i}`);
-  const cut = called(engineStopOf, [...many, '[err] fruity: == stop: exit code 1'], { reason: 'exited', code: 1, message: '' });
-  ok('engineStopOf: fle: の行は最後の 5 本', Array.isArray(cut?.lastFle) && cut.lastFle.length === 5 && cut.lastFle[0] === 'fle: line 2' && cut.lastFle[4] === 'fle: line 6', JSON.stringify(cut?.lastFle));
+  const cut = called(engineStopOf, [...many, '[err] sigengine: == stop: exit code 1'], { reason: 'exited', code: 1, message: '' });
+  ok('engineStopOf: fle: の行は最後の 5 本', Array.isArray(cut?.lastEngine) && cut.lastEngine.length === 5 && cut.lastEngine[0] === 'fle: line 2' && cut.lastEngine[4] === 'fle: line 6', JSON.stringify(cut?.lastEngine));
   ok('engineStopOf: 停止が無ければ null(終了の情報も停止の行も無い)', called(engineStopOf, ['[err] fle: x'], null) === null);
-  const returned = called(engineStopOf, ['[err] fruity: == stop: returned from entry'], null);
+  const returned = called(engineStopOf, ['[err] sigengine: == stop: returned from entry'], null);
   ok('engineStopOf: 終了の情報が無ければ、正常な戻りの停止の行が在っても null', returned === null, JSON.stringify(returned));
   const noFle = called(engineStopOf, ['[err] fle: x'], { reason: 'stopped', code: 2, message: '' });
-  ok('engineStopOf: 終了の情報が在れば、fle: の行が無くても記録される', noFle !== null && JSON.stringify(noFle?.lastFle) === JSON.stringify(['fle: x']), JSON.stringify(noFle));
+  ok('engineStopOf: 終了の情報が在れば、fle: の行が無くても記録される', noFle !== null && JSON.stringify(noFle?.lastEngine) === JSON.stringify(['fle: x']), JSON.stringify(noFle));
 }
 
 console.log(failed === 0 ? 'ok   spec/plugin-run.test.mjs: 全部通った' : `FAIL spec/plugin-run.test.mjs: ${failed} 件`);

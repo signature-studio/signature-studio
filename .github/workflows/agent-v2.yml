@@ -24,7 +24,7 @@ on:
 env:
   NODE_OPTIONS: "--max-old-space-size=12288"
   AWS_REGION: auto
-  RUNS_ON_S3_BUCKET_CACHE: fl-web-cache
+  RUNS_ON_S3_BUCKET_CACHE: signature-studio-cache
   RUNS_ON_S3_FORCE_PATH_STYLE: "true"
   LEFTHOOK: "0"
 

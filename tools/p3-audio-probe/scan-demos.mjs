@@ -1,4 +1,4 @@
-// Scan of the installer's demo projects (Issue #1401): each .flp under Data\Demo projects\ in inputs/fl-installer-files.tsv is opened once, in its own launch of measure.mjs (the same method: the page, the project, Space, 10 s of audio). The project file is read from the extracted installer (lift/out-app/host/resources, the tree that the build copies); nothing is copied.
+// Scan of the installer's demo projects (Issue #1401): each .flp under Data\Demo projects\ in inputs/installer-files.tsv is opened once, in its own launch of measure.mjs (the same method: the page, the project, Space, 10 s of audio). The project file is read from the extracted installer (lift/out-app/host/resources, the tree that the build copies); nothing is copied.
 // Usage: node tools/p3-audio-probe/scan-demos.mjs <absolute path to the bundle directory raw/<name>> > scan.json
 // stdout: one JSON line {"songs":[...]}, in the installer list's order. Per song: name (the file name without .flp), path (the guest path), error (null, or what measure.mjs reported; a file the tree does not have is not launched), notInInstaller (the count of the open's missing requests that the installer's list does not have; 0 when the open did not start, and then error says why), notInInstallerList (their paths), nonSilentQuanta and underrunDelta (null when not measured), elapsedMs (measure.mjs's).
 // A launch that runs past SONG_LIMIT_MS is killed and the song gets an error. The launches run one after another.
@@ -14,7 +14,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
 const measureFile = path.join(here, 'measure.mjs');
 const TREE = path.join(repo, 'lift', 'out-app', 'host', 'resources');
-const INSTALLER_LIST = path.join(repo, 'inputs', 'fl-installer-files.tsv');
+const INSTALLER_LIST = path.join(repo, 'inputs', 'installer-files.tsv');
 
 if (process.argv.length !== 3) {
   process.stderr.write(USAGE);
@@ -30,7 +30,7 @@ const candidates = fs.readFileSync(INSTALLER_LIST, 'utf8').split('\n')
   .map((l) => l.replace(/\r$/, '').split('\t')[0])
   .filter((g) => g.startsWith(DEMO_ROOT) && g.toLowerCase().endsWith('.flp'));
 if (candidates.length === 0) {
-  process.stderr.write('no demo projects in inputs/fl-installer-files.tsv\n');
+  process.stderr.write('no demo projects in inputs/installer-files.tsv\n');
   process.exit(1);
 }
 

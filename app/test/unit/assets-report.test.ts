@@ -21,8 +21,8 @@ const SHA = {
 };
 const URLS = {
   'engine wasm': 'http://x/assets/b/engine.wasm',
-  'DLL pack': 'http://x/assets/b/dll.flpack',
-  'seed pack': 'http://x/assets/b/seed.flpack',
+  'DLL pack': 'http://x/assets/b/dll.sspack',
+  'seed pack': 'http://x/assets/b/seed.sspack',
 };
 const SHAS: Record<string, string> = {
   'engine wasm': SHA.wasm,
@@ -175,7 +175,7 @@ describe('the beacon block', () => {
       webglRenderer: null,
       jsHeap: null,
     },
-    bundle: { name: 'b', version: '1', engineKind: 'emscripten-fruity-v1' },
+    bundle: { name: 'b', version: '1', engineKind: 'signature-studio-v1' },
     state: 'engine-idle',
     exit: null,
     error: null,

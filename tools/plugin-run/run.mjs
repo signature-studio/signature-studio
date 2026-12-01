@@ -16,7 +16,7 @@
 //      outputRms and nonSilentQuanta are recorded only: the samples of a project may be missing (the demo projects often play silence), so they are not part of processed.
 // stdout: one JSON line per main DLL: {"plugin":"Fruity Balance","instantiated":true,"processed":false,"error":null,"elapsedMs":1234.5,"playFailures":["..."],"outputRms":0,"nonSilentQuanta":0,"quantaWhilePlaying":400,"engineStop":null,"sceneKind":"c","sceneFile":"...","candidatesTried":1}
 //   engineStop (Issue #1537): null when the engine did not stop; else the stop report's facts (tools/e2e/lib/stop.mjs stopOf: exit {reason, code}, message, stop, evidence, returnAddress, registers, report)
-//   and lastFle, the last 5 "fle: " lines of the whole engine log, the ones printed before the play too (a stop during the scene is not in playFailures, which read the play's window only).
+//   and lastEngine, the last 5 "fle: " lines of the whole engine log, the ones printed before the play too (a stop during the scene is not in playFailures, which read the play's window only).
 //   quantaWhilePlaying and nonSilentQuanta are the rises during the play; outputRms is audio.detail().rms after it. error is set only when the scene failed or the guest did not ask for the plug-in (a failure of the play is in playFailures).
 //   sceneKind is "c" or "d" for the scene that asked for the plug-in (null when none did); sceneFile is the project of scene (c) relative to the repository (null for scene (d) and when none asked); candidatesTried is the number of scene (c)'s projects tried (0 to 5).
 // stderr: the scene's steps, the play's numbers, and on a scene error the last engine lines. A failed scene leaves its screen in .tmp-plugin-run-fail-<name>.png (the name in lower case, spaces as hyphens).
@@ -226,10 +226,10 @@ function parseWindows(text) {
 /** the engine's stop of a run (Issue #1537): null when the page recorded no exit of the engine (a "== stop: returned from entry" line is a normal return, not a stop); else the stop report's facts (tools/e2e/lib/stop.mjs stopOf: exit, message, stop, registers, report)
  *  and the last 5 "fle: " lines of the WHOLE log, the ones printed before the play too (a stop during the scene is not in the play's window) */
 export function engineStopOf(lines, exit) {
-  const strip = (l) => l.replace(/^\[err\] ?/, '').replace(/^fruity: /, '');
+  const strip = (l) => l.replace(/^\[err\] ?/, '').replace(/^sigengine: /, '');
   if (exit === null) return null;
-  const lastFle = lines.map(strip).filter((l) => l.startsWith('fle: ')).slice(-5).map((l) => l.slice(0, 400));
-  return { ...stopOf(lines, exit), lastFle };
+  const lastEngine = lines.map(strip).filter((l) => l.startsWith('fle: ')).slice(-5).map((l) => l.slice(0, 400));
+  return { ...stopOf(lines, exit), lastEngine };
 }
 
 /** a result line with nothing measured (the fields of the JSON line, in their order) */
@@ -510,7 +510,7 @@ async function measureOnce(port, target, scene, shotDir) {
       process.stderr.write(`scene (${scene.kind}): ${sc.steps.join('; ')}${sc.error ? ` ERROR ${sc.error}` : ''}\n`);
     }
     out.engineStop = await engineStopNow(ev);
-    if (out.engineStop) process.stderr.write(`engine stop: exit ${JSON.stringify(out.engineStop.exit)}, lastFle ${JSON.stringify(out.engineStop.lastFle)}\n`);
+    if (out.engineStop) process.stderr.write(`engine stop: exit ${JSON.stringify(out.engineStop.exit)}, lastEngine ${JSON.stringify(out.engineStop.lastEngine)}\n`);
     if (out.error !== null) {
       const s = await S('Page.captureScreenshot', { format: 'png' }).catch(() => null);
       if (s) fs.writeFileSync(path.join(shotDir, `.tmp-plugin-run-fail-${target.folder.toLowerCase().replace(/\s+/g, '-')}.png`), Buffer.from(s.data, 'base64'));
@@ -599,7 +599,7 @@ async function main() {
   try {
     if (!fs.existsSync(brDir)) throw new Error(`no ${brDir}: the brotli directory of the bundle must be next to raw/`);
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });
