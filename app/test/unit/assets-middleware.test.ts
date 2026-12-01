@@ -58,10 +58,10 @@ describe('assets middleware: what is specific to it', () => {
     const r = await rawGet(`${base}/index.html`);
     expect(r.body.toString()).toBe('next');
   });
-  it('without FL_ASSETS_DIR it says so instead of failing silently', async () => {
+  it('without SS_ASSETS_DIR it says so instead of failing silently', async () => {
     const r = await rawGet(`${noDirBase}/assets/x`);
     expect(r.status).toBe(404);
-    expect(r.body.toString()).toContain('FL_ASSETS_DIR');
+    expect(r.body.toString()).toContain('SS_ASSETS_DIR');
   });
   it('a symlink-free traversal attempt with a NUL byte is refused', async () => {
     expect((await rawGet(`${base}/assets/blob.bin%00.png`)).status).toBeGreaterThanOrEqual(400);

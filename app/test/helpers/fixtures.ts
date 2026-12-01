@@ -38,12 +38,12 @@ const manifestWith = (kind: string): string =>
     null,
     2,
   ) + '\n';
-export const MANIFEST_REAL = manifestWith('emscripten-fruity-v1');
+export const MANIFEST_REAL = manifestWith('signature-studio-v1');
 export const MANIFEST_UNKNOWN_KIND = manifestWith('unknown-engine-kind-v0');
 /** the words every refusal must carry (the PM's text, decision 0152) */
 export const REFUSAL_WORDS = [
   'このパスは実エンジンのバンドル専用です',
-  'engine.kind "unknown-engine-kind-v0" は実エンジンの種類(emscripten-fruity-v1)ではありません',
+  'engine.kind "unknown-engine-kind-v0" は実エンジンの種類(signature-studio-v1)ではありません',
   'docs/policies/progress-integrity.md',
 ];
 export const NOT_DEPLOYED_WORDS = [

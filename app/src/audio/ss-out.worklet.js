@@ -1,4 +1,4 @@
-// AudioWorkletProcessor 'fle-out' (decision 0139 prototype, decision 0175 counting). Plain JavaScript: it is loaded by audioWorklet.addModule() and by the unit test, which runs process() with a scripted ring.
+// AudioWorkletProcessor 'ss-out' (decision 0139 prototype, decision 0175 counting). Plain JavaScript: it is loaded by audioWorklet.addModule() and by the unit test, which runs process() with a scripted ring.
 // While STATE == PLAYING (2) it reads 128 frames per quantum and advances RD by 128 whether or not the engine has published them: a frame the engine had not published is played as silence and counted (the output is a
 // timeline, like a sound card's). While STATE != PLAYING it outputs silence and RD does not move.
 // What is counted per quantum (the definition is in docs/0175-g7-audio-retry.md, S-ur-*):
@@ -36,7 +36,7 @@ const W = {
 const TELEM_OFFSET = 128;
 const TELEM_F64_OFFSET = 160;
 
-class FleOut extends AudioWorkletProcessor {
+class SsOut extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const o = options.processorOptions;
@@ -212,4 +212,4 @@ class FleOut extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor('fle-out', FleOut);
+registerProcessor('ss-out', SsOut);

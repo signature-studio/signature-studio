@@ -1,4 +1,4 @@
-// Adapter for the lifted FL Studio WebAssembly engine (Project Crucible M2: zero Emscripten glue).
+// Adapter for the lifted Signature Studio WebAssembly engine (Project Crucible M2: zero Emscripten glue).
 // Instantiates the compiled WebAssembly.Module directly through WasmRuntime (app/src/engine/wasm-runtime.ts):
 //   1. validates the manifest's hostFilesAbi and checks unsupportedImports(module);
 //   2. mounts the seed pack, DLL pack, and lazy files into HostFiles under `root`;
@@ -6,7 +6,7 @@
 //   4. wires all env.* / wasi_snapshot_preview1.* / xmod / JSPI imports and calls __wasm_call_ctors + __main_argc_argv.
 // Display: the runtime composes the windows into one picture (fle_desk_compose / fle_desk_scene) and the render Worker draws it.
 
-import type { FruityOptions, Manifest } from '../bundle/manifest.ts';
+import type { EngineOptions, Manifest } from '../bundle/manifest.ts';
 import { type AppView, readAppView } from './appview.ts';
 import { type CursorPictureRead, readCursorPicture } from './cursor-picture.ts';
 import type { DeskApi } from './desk.ts';
@@ -28,7 +28,7 @@ export function unshared<T extends Uint8Array>(v: T): T {
   return typeof SharedArrayBuffer !== 'undefined' && v.buffer instanceof SharedArrayBuffer ? (v.slice() as T) : v;
 }
 
-export interface FruityHost {
+export interface EngineHost {
   /** a named instant of the start-up (wasm_instantiated, files_ready, main_start, idle, exit ...) */
   mark(name: string, detail?: Record<string, unknown>): void;
   stdout(line: string): void;
@@ -56,12 +56,12 @@ export interface FruityHost {
   onOsWake?(): void;
 }
 
-export type FruityExit =
+export type EngineExit =
   | { kind: 'exit'; code: number }
   | { kind: 'returned'; code: number | null }
   | { kind: 'trap'; message: string };
 
-export interface FruityAssets {
+export interface EngineAssets {
   module: WebAssembly.Module;
   seed: HostPack;
   dll: HostPack;
@@ -71,22 +71,22 @@ export interface FruityAssets {
   memoryOptions?: WasmMemoryOptions;
 }
 
-export class FruityEngine {
-  readonly options: FruityOptions;
+export class SigEngine {
+  readonly options: EngineOptions;
   memory: WebAssembly.Memory | null = null;
   instance: WebAssembly.Instance | null = null;
   readonly hostFiles: HostFiles;
   readonly runtime: WasmRuntime;
-  private readonly assets: FruityAssets;
-  private readonly host: FruityHost;
+  private readonly assets: EngineAssets;
+  private readonly host: EngineHost;
   private exitCode: number | null = null;
   private idleSince: number | null = null;
   private onExitHook: ((code: number) => void) | null = null;
   /** #1347: the window-API trace as last asked (windowApiTrace); the start applies it */
   private traceOn = false;
 
-  private constructor(manifest: Manifest, assets: FruityAssets, host: FruityHost) {
-    this.options = manifest.engine.options as unknown as FruityOptions;
+  private constructor(manifest: Manifest, assets: EngineAssets, host: EngineHost) {
+    this.options = manifest.engine.options as unknown as EngineOptions;
     this.assets = assets;
     this.host = host;
     const root = this.options.root;
@@ -142,8 +142,8 @@ export class FruityEngine {
   }
 
   /** Validates the bundle ABI & WASM imports and builds the direct WasmRuntime; nothing of the engine runs yet. */
-  static async create(manifest: Manifest, assets: FruityAssets, host: FruityHost): Promise<FruityEngine> {
-    const o = manifest.engine.options as unknown as FruityOptions;
+  static async create(manifest: Manifest, assets: EngineAssets, host: EngineHost): Promise<SigEngine> {
+    const o = manifest.engine.options as unknown as EngineOptions;
     const abi = o.hostFilesAbi;
     if (!isSupportedHostFilesAbi(abi)) {
       throw new Error(
@@ -156,7 +156,7 @@ export class FruityEngine {
         `The engine wasm imports ${bad.join(', ')} from the system-call layer; src/engine/hostfiles.ts neither implements nor knows these to be harmless (it implements the read-only file calls only).`,
       );
     }
-    return new FruityEngine(manifest, assets, host);
+    return new SigEngine(manifest, assets, host);
   }
 
   /** what the engine has asked of the host files so far */
@@ -389,10 +389,10 @@ export class FruityEngine {
     return this.deliver(-1);
   }
 
-  run(): Promise<FruityExit> {
-    return new Promise<FruityExit>((resolve) => {
+  run(): Promise<EngineExit> {
+    return new Promise<EngineExit>((resolve) => {
       let settled = false;
-      const finish = (x: FruityExit): void => {
+      const finish = (x: EngineExit): void => {
         if (!settled) {
           settled = true;
           this.runtime.dispose();

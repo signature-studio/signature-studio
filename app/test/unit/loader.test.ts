@@ -85,8 +85,8 @@ beforeAll(async () => {
     },
     '/d/big.bin': { body: big, headers: { 'Content-Type': 'application/octet-stream' } },
     '/d/big.bin.gz': { body: zlib.gzipSync(big), headers: { 'Content-Type': 'application/gzip' } },
-    '/d/seed.flpack': { body: pack },
-    '/d/notapack.flpack': { body: Buffer.from('FLPKxxxxxxxxxxxxxxxxxxxxxxxx') },
+    '/d/seed.sspack': { body: pack },
+    '/d/notapack.sspack': { body: Buffer.from('SSPKxxxxxxxxxxxxxxxxxxxxxxxx') },
     '/gone': { body: Buffer.from('nope'), status: 404 },
     '/m/good.json': { body: Buffer.from('{}') },
   };
@@ -350,16 +350,16 @@ describe("fetchManifest: the server's explanation of an error status is shown as
 
 describe('loadPack and fetchManifest', () => {
   it('loads a pack and verifies every file inside it', async () => {
-    const p = await loadPack({ ...ref('/d/seed.flpack', pack), format: 'flpack1' }, 'seed', { baseUrl: base });
+    const p = await loadPack({ ...ref('/d/seed.sspack', pack), format: 'sspack1' }, 'seed', { baseUrl: base });
     expect(new TextDecoder().decode(p.files.get('a.txt')?.data)).toBe('hello');
   });
   it('a pack whose bytes match the manifest but are not a pack is a pack error', async () => {
     await expectLoadError(
-      loadPack({ ...ref('/d/notapack.flpack', routes['/d/notapack.flpack']!.body), format: 'flpack1' }, 'seed', {
+      loadPack({ ...ref('/d/notapack.sspack', routes['/d/notapack.sspack']!.body), format: 'sspack1' }, 'seed', {
         baseUrl: base,
       }),
       'pack',
-      'not a valid flpack1 pack',
+      'not a valid sspack1 pack',
     );
   });
   it('fetchManifest lists the schema errors', async () => {

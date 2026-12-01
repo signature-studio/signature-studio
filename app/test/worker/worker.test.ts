@@ -231,7 +231,7 @@ describe('Worker + local R2: the default manifest is for the real engine only (d
     await put('manifest.json', JSON.stringify({ engine: { kind: 'surface-table-v2' } }));
     const b = await get('/assets/manifest.json');
     expect(b.status).toBe(409);
-    words(b, ['"surface-table-v2"', '実エンジンの種類(emscripten-fruity-v1)ではありません']);
+    words(b, ['"surface-table-v2"', '実エンジンの種類(signature-studio-v1)ではありません']);
   });
 
   it('a manifest stored gzip-encoded is judged after decoding: stand-in 409, real 200 with its Content-Encoding, broken gzip 500; brotli cannot be inspected: 500 that says so', async () => {
@@ -481,7 +481,7 @@ describe('Worker (dev mode): GET /__perf/summary', () => {
         seq: 0,
         sid,
         reason: 'exit',
-        bundle: { name: 'fl', version: '1', engineKind: 'emscripten-fruity-v1', standIn: false },
+        bundle: { name: 'fl', version: '1', engineKind: 'signature-studio-v1', standIn: false },
         startup: { firstIdleSeconds: 4.5 },
       }),
     );

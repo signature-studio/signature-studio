@@ -316,7 +316,7 @@ static int stack_readable(uint64_t a, uint64_t n, uint64_t stk_lo, uint64_t stk_
     return 1;
 }
 
-/* Appends the record of the search to b (its text is used bytes long). The stop line keeps 400 bytes (engine.exit.stop.lastFle), so the order is the order of what matters:
+/* Appends the record of the search to b (its text is used bytes long). The stop line keeps 400 bytes (engine.exit.stop.lastEngine), so the order is the order of what matters:
  * where the search ended (`ended`: the return address 0 after the last frame, read from the slot of that frame), the last frames (the chain's end, the root of the stack), the
  * classes of the first two arguments (the object of a Delphi exception is the second), and the first frames (TRAIL_HEAD). A frame is ControlPc:r<UNWIND flags> or ControlPc:- (no RUNTIME_FUNCTION). */
 static size_t record_append(char *b, size_t cap, size_t used, int ended)

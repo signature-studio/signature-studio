@@ -1,7 +1,7 @@
-// Reads the JSONL the measurement beacon writes (FL_PERF_LOG, decision 0152) and prints the summary of shared/perf-summary.mjs (the library: the tables, what they mean and how the records are read are described there).
+// Reads the JSONL the measurement beacon writes (SS_PERF_LOG, decision 0152) and prints the summary of shared/perf-summary.mjs (the library: the tables, what they mean and how the records are read are described there).
 // usage: node scripts/perf-log-summary.mjs <perf-log.jsonl> [--json] [--machine tailnet|loopback|lan|other|workers|all]
 //        node scripts/perf-log-summary.mjs --dir <directory> [--json] [--machine ...]   (decision 0224: the objects the Worker stores in R2, copied to a directory, e.g.
-//          aws s3 sync s3://fl-web-cache/perf/ <directory> --endpoint-url https://<account>.r2.cloudflarestorage.com ; every *.json under it is one beacon record)
+//          aws s3 sync s3://signature-studio-cache/perf/ <directory> --endpoint-url https://<account>.r2.cloudflarestorage.com ; every *.json under it is one beacon record)
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

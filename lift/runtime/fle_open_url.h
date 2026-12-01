@@ -1,6 +1,6 @@
 /* External URL bridge for shell32!ShellExecuteW / ShellExecuteA / ShellExecuteExW:
  * Accepts direct http:// and https:// URIs as well as .url [InternetShortcut] files in the virtual volume (VFS),
- * validates the scheme and characters strictly, emits one single-line `fle-open-url: <url>\n` marker on stderr,
+ * validates the scheme and characters strictly, emits one single-line `ss-open-url: <url>\n` marker on stderr,
  * and signals the caller to return HINSTANCE 42 (> 32). */
 #pragma once
 
@@ -172,7 +172,7 @@ static inline int fle_url_ends_with_dot_url(const uint16_t *w, size_t n)
 static inline int fle_url_emit(const char *api, const char *url)
 {
     (void)api;
-    fprintf(stderr, "fle-open-url: %s\n", url);
+    fprintf(stderr, "ss-open-url: %s\n", url);
     fflush(stderr);
     return 1;
 }

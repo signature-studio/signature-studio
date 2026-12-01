@@ -517,7 +517,7 @@ async function main() {
   const rows = [];
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });

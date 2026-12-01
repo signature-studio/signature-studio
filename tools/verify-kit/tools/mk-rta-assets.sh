@@ -6,7 +6,7 @@
 #   assets-rta-p2w2 + FLE_PROCESSORS=2 FLE_WORKERS=2
 set -eu
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
-B=${1:-$HOME/work/mt3w-s1/ci-rt1/engine/bundle/fl-engine-test-rt1-91bf78f6}; BID=$(basename "$B")
+B=${1:-$HOME/work/mt3w-s1/ci-rt1/engine/bundle/ss-engine-test-rt1-91bf78f6}; BID=$(basename "$B")
 [ -f "$B/manifest.json" ] || { echo "no manifest in $B"; exit 2; }
 (cd "$B" && sha256sum -c SHA256SUMS | grep -vc ': OK$' | grep -qx 0) || { echo "SHA256SUMS of $B has a non-OK line: stop"; exit 3; }
 mk() { # name key=value ...

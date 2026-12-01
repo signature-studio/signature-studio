@@ -9,7 +9,7 @@
     "pageMs": 311500.4,
     "visibility": "visible",
     "browser": { "hardwareConcurrency": 4, "deviceMemoryGB": 4, "userAgent": "Fixture/1.0", "screen": { "width": 1600, "height": 900 }, "devicePixelRatio": 1.5, "crossOriginIsolated": true, "isSecureContext": true, "webglRenderer": null, "jsHeap": null },
-    "bundle": { "name": "fixture", "version": "PerfFpsFixture", "engineKind": "emscripten-fruity-v1" },
+    "bundle": { "name": "fixture", "version": "PerfFpsFixture", "engineKind": "signature-studio-v1" },
     "engine": { "present": "D", "updatesObservable": true, "state": "engine-idle", "exit": null },
     "error": null,
     "timeline": { "download_start": 150, "idle": 10400 },

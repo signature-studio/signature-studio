@@ -1,4 +1,4 @@
-// Cloudflare Worker of the private FL Studio web app.
+// Cloudflare Worker of the private Signature Studio web app.
 //   /assets/*   large assets (engine wasm, packs, manifests) from the R2 bucket bound as ASSETS_BUCKET: single byte Range, ETag / If-None-Match, stored Content-Encoding.
 //   everything else   the built app (HTML / JS / CSS) from the Static Assets binding ASSETS (run_worker_first, so this code sees every request).
 // Every response carries COOP / COEP / CORP and X-Robots-Tag. Cloudflare Access is configured at the edge; checkAccess() is the second layer (see access.ts).
@@ -34,7 +34,7 @@ import {
 export interface Env {
   ASSETS: Fetcher;
   ASSETS_BUCKET: R2Bucket;
-  /** decision 0224: where the measurement beacons are kept (fl-web-cache, prefix perf/). Optional: without it a beacon is still checked and answered 204, but X-Perf-Stored says "no". */
+  /** decision 0224: where the measurement beacons are kept (signature-studio-cache, prefix perf/). Optional: without it a beacon is still checked and answered 204, but X-Perf-Stored says "no". */
   PERF_BUCKET?: R2Bucket;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;

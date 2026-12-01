@@ -58,7 +58,7 @@ const mkFacts = (o: Partial<FailureFacts> = {}): FailureFacts => ({
   visibility: 'visible',
   browser,
   client,
-  bundle: { name: 'fl-Oz', version: '1', engineKind: 'emscripten-fruity-v1' },
+  bundle: { name: 'ss-Oz', version: '1', engineKind: 'signature-studio-v1' },
   timeline: {},
   state: 'loading',
   ...o,
@@ -76,7 +76,7 @@ function setup(
     visibility: 'visible',
     browser,
     client,
-    bundle: { name: 'fl-Oz', version: '9b3a91d2d8ee', engineKind: 'emscripten-fruity-v1' },
+    bundle: { name: 'ss-Oz', version: '9b3a91d2d8ee', engineKind: 'signature-studio-v1' },
     timeline: over.timeline ?? { page_script: 90.2, manifest_loaded: 120.7, download_start: 150 },
     state: 'loading',
   });

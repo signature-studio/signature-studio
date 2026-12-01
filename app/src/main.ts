@@ -14,7 +14,7 @@ import {
   type Progress,
 } from './bundle/loader.ts';
 import { sha256Hex } from './bundle/sha256.ts';
-import type { FruityOptions, Manifest } from './bundle/manifest.ts';
+import type { EngineOptions, Manifest } from './bundle/manifest.ts';
 import { EngineClient, type ExitInfo } from './engine/client.ts';
 import { stateAfterFirstPixel } from './engine/start-state.ts';
 import {
@@ -27,7 +27,7 @@ import {
   type HzMeasurement,
 } from './engine/hz.ts';
 import { blockingMissing, describeMissing, detectFeatures, type FeatureReport } from './engine/features.ts';
-import { matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './engine/fruity-log.ts';
+import { matchStopNotes, summarizeEngineLog, type EngineLogSummary } from './engine/engine-log.ts';
 import type { AppView } from './engine/appview.ts';
 import type { HostFileStats } from './engine/hostfiles.ts';
 import type { FromWorker, GuestTextBest, GuestTextNear } from './engine/protocol.ts';
@@ -579,7 +579,7 @@ function renderRestartNotice(): void {
   restartNoted = true;
   addLog(
     'warn',
-    'the browser zoom changed after FL Studio started: FL Studio keeps the scale of its start until it is restarted',
+    'the browser zoom changed after Signature Studio started: Signature Studio keeps the scale of its start until it is restarted',
   );
 }
 // #1348: the ratio changes (a browser zoom, a move to another monitor): the room is measured again, so that the guest's screen follows it (the engine is told the new size),
@@ -803,7 +803,7 @@ function describeExit(
 ): { text: string; notes: string[]; kind: 'stopped' | 'finished' | 'trap' } {
   refreshPanels();
   const s = app.summary as EngineLogSummary;
-  const opts = manifest?.engine.options as unknown as FruityOptions | undefined;
+  const opts = manifest?.engine.options as unknown as EngineOptions | undefined;
   const notes = matchStopNotes(s.runtimeMessage, opts?.stopNotes);
   if (info.reason === 'trap') return { text: `The engine crashed: ${info.message}`, notes: [], kind: 'trap' };
   const lines = stopLines({
@@ -945,7 +945,7 @@ function makeBeacon(reason: BeaconReason, seq: number): BeaconPayload {
     warns: warnsOf(engineLog.lines), // Issue #1418: the calls the engine answered without a model (its last counts line)
     assets: assetsNow(),
     desk:
-      app.engineKind === 'emscripten-fruity-v1'
+      app.engineKind === 'signature-studio-v1'
         ? deskBeacon(app.deskStats as Record<string, unknown> | null, prevDeskBeacon, nowAbs(), deskHistory.samples)
         : null,
     engineRun: engineRunBeacon(app.idles, nowAbs()),
@@ -1508,7 +1508,7 @@ async function boot(): Promise<void> {
     $('bundle-info').textContent =
       `${manifest.bundle.name} ${manifest.bundle.version} · engine ${manifest.engine.kind}${manifest.bundle.description ? ` · ${manifest.bundle.description}` : ''}`;
     $('bundle-info').title = $('bundle-info').textContent; // the header cuts a long text with an ellipsis (style.css): all of it is here
-    baseTitle = `${manifest.bundle.name} · FL Studio web (private)`;
+    baseTitle = `${manifest.bundle.name} · Signature Studio`;
     syncPageTitle();
     app.latency.framesAreChanges = true; // the desktop is presented only when a pixel changed (the compositor reports what differs), so a frame is a change
     addLog(

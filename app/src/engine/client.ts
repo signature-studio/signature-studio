@@ -159,7 +159,7 @@ export class EngineClient {
   async init(manifest: Manifest, assets: BundleAssets): Promise<void> {
     const workerCreatedAt = performance.now();
     // NOTE (decision 0189): keep `new Worker(new URL('./worker.ts', import.meta.url), …)` as ONE expression: Vite recognises the Worker only in this form (a `new URL(…)` kept in a variable is emitted as a plain asset `worker-*.ts`, which the server sends with the wrong MIME type and the Worker does not start)
-    const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: 'fl-engine' });
+    const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: 'ss-engine' });
     this.worker = w;
     w.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data);
     w.onerror = (ev) => {
@@ -167,14 +167,14 @@ export class EngineClient {
       // decision 0189: a plain event (no message) = the main script was not loaded; record what the page can still learn (no retry, nothing hidden)
       if (isPlainWorkerStartEvent(ev))
         void diagnoseWorkerStart(ev, browserWorkerDiagHost(), workerCreatedAt).then((d) => {
-          (globalThis as { __flWorkerStartFailure?: unknown }).__flWorkerStartFailure = d;
+          (globalThis as { __ssWorkerStartFailure?: unknown }).__ssWorkerStartFailure = d;
           this.events.log('warn', `worker start failure diagnostics: ${JSON.stringify(d)}`);
         });
     };
     w.onmessageerror = () => this.events.error('worker', 'a message from the engine Worker could not be deserialised');
     // C-2: the desktop is drawn by a second Worker (render-worker.ts); the one canvas goes to it, and the engine composes and says when the picture changed (the link is a MessageChannel between the two)
     // NOTE: as for the engine Worker, the constructor is one expression (decision 0189)
-    const r = new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module', name: 'fl-render' });
+    const r = new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module', name: 'ss-render' });
     this.render = r;
     r.onmessage = (ev: MessageEvent<FromWorker>) => this.onMessage(ev.data);
     r.onerror = (ev) =>

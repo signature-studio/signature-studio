@@ -2,14 +2,14 @@
 // Why: the browser's HTTP cache can serve a stored response but the page still pays for decoding (brotli, ~215 MB) and for hashing it in JS; and the HTTP cache is shared with everything else, evicted
 // in LRU order, limited per entry (cache size / 8) and absent in private windows. A file named by the SHA-256 that the manifest names needs none of that: it is found by the hash, read as it is, and
 // verified again (WebCrypto) before it is used. A damaged, truncated or tampered file is simply a miss.
-//   OPFS  /fl/cache/assets/<sha256 hex>.<wasm|flpack|js>      one file per asset; written through createWritable, which only shows the file once it is closed (after the page verified the bytes)
-// Web Locks keep a page's files from being removed by another page's clean-up (shared lock 'fl-asset:<sha>' held for the life of the page, clean-up takes the exclusive lock with ifAvailable).
-// Persistent storage is required and gated before boot (files/storage-gate.ts). The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
+//   OPFS  /ss/cache/assets/<sha256 hex>.<wasm|sspack|js>      one file per asset; written through createWritable, which only shows the file once it is closed (after the page verified the bytes)
+// Web Locks keep a page's files from being removed by another page's clean-up (shared lock 'ss-asset:<sha>' held for the life of the page, clean-up takes the exclusive lock with ifAvailable).
+// Persistent storage is required and gated before boot (engine/persist-check.ts). The state is reported (navigator.storage.persisted / estimate) so that it can be seen.
 
 import type { AssetCache, AssetWriter } from './loader.ts';
 import type { AssetRef } from './manifest.ts';
 
-export const STORE_PATH: readonly string[] = ['fl', 'cache', 'assets'];
+export const STORE_PATH: readonly string[] = ['ss', 'cache', 'assets'];
 /** the failure codes of the report: a fixed list, the text of an error never leaves the page */
 export type StoreFail = 'unsupported' | 'quota' | 'security' | 'locked' | 'io' | 'other';
 
@@ -79,7 +79,7 @@ export const entryName = (ref: AssetRef): string => {
   return `${ref.sha256}.${ext}`;
 };
 const ENTRY_RE = /^([0-9a-f]{64})\.[a-z0-9]{1,8}$/;
-const lockName = (sha: string): string => `fl-asset:${sha}`;
+const lockName = (sha: string): string => `ss-asset:${sha}`;
 
 export interface StoreStats {
   usedMiB: number | null;
@@ -146,7 +146,7 @@ export class AssetStore implements AssetCache {
     let release: (() => void) | null = null;
     if (locks) {
       const got = await new Promise<boolean>((resolve) => {
-        void locks.request(`fl-asset-write:${ref.sha256}`, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+        void locks.request(`ss-asset-write:${ref.sha256}`, { mode: 'exclusive', ifAvailable: true }, (lock) => {
           if (!lock) {
             resolve(false);
             return undefined;

@@ -104,15 +104,15 @@ function netProxyMiddleware() {
 }
 
 // /assets/ is reserved for the big assets (R2 in production), so the build puts its own files under /static/.
-// FL_ASSETS_DIR: the directory served at /assets/ (large, product-derived assets are not in git: wasm, packs, manifest.json)
-const assetsDir = process.env.FL_ASSETS_DIR ?? '';
+// SS_ASSETS_DIR: the directory served at /assets/ (large, product-derived assets are not in git: wasm, packs, manifest.json)
+const assetsDir = process.env.SS_ASSETS_DIR ?? '';
 
-// FL_PERF_LOG: where POST /__perf (the page's measurement beacon, decision 0152) appends its JSONL; default: perf-log.jsonl in the parent directory of FL_ASSETS_DIR
+// SS_PERF_LOG: where POST /__perf (the page's measurement beacon, decision 0152) appends its JSONL; default: perf-log.jsonl in the parent directory of SS_ASSETS_DIR
 const perfLog = perfLogPath(process.env);
 
 function flAssets(): Plugin {
   return {
-    name: 'fl-assets',
+    name: 'ss-assets',
     configureServer(server) {
       server.middlewares.use(netProxyMiddleware());
       server.middlewares.use(perfMiddleware(perfLog));

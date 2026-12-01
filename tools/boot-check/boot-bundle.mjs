@@ -62,7 +62,7 @@ export async function bootBundle(bundleDir, { afterIdle } = {}) {
   let server = null, chrome = null, cdp = null, navAt = null;
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
 
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();

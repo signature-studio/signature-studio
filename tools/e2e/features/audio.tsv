@@ -1,5 +1,5 @@
 id	kind	name	expected	how
-audio/output/worklet-loaded	output	出力のワークレット(fle-out)が読み込まれる	nodeReady が trueで、error が無い	detail().nodeReady, error
+audio/output/worklet-loaded	output	出力のワークレット(ss-out)が読み込まれる	nodeReady が trueで、error が無い	detail().nodeReady, error
 audio/output/context-running	output	最初の操作の後、AudioContext が動く	ctxState が running、status が running	detail().ctxState, status
 audio/output/sample-rate	output	出力の標本レートが設定の値と一致する	context と ring の rate が設定の値と同じ	audio.opts.sampleRate, ctx.sampleRate, counters().rate
 audio/output/device-playing	output	再生の操作で、出力の装置が playing になる	トランスポートが動き、deviceState が playing	detail().deviceState と時刻表示の画素

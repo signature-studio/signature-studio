@@ -10,7 +10,7 @@ lift/out-app/hyb
 --link-map
 lift/out-app/web/link.map
 --c-part
-lift/out-app/web/flengine6.c.opt.wasm
+lift/out-app/web/sigengine.c.opt.wasm
 --out
 lift/out-app/web/engine.wasm
 --wasm-opt

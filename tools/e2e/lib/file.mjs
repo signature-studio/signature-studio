@@ -1,7 +1,7 @@
 // The file area's steps (Issue #1488): a project file given to the open box (Ctrl+O, File > Open, an Import), the files the engine wrote (Save, Save new version, Export:
 // `window.__app.saved`, the page's list of the written files with their names and sizes), the trial window that a Save or an Export brings up (TInAppShopForm), a drop
 // of a file onto the desktop, and the engine's log since a mark. The data files are the installer's, in the bundle's host resources (lift/out-app/host/resources);
-// the names are the installer's (inputs/fl-installer-files.tsv). The save and the export are checked by what the engine wrote, not by the browser's download.
+// the names are the installer's (inputs/installer-files.tsv). The save and the export are checked by what the engine wrote, not by the browser's download.
 import path from 'node:path';
 import { clearProblems, clickElement, clickRow, MISSING_PLUGINS, openProjectFile, sleep, uploadToWindow, WINDOW, waitListing } from './flow.mjs';
 import { closeNew, MAIN_FORM, menuPath, openLids, newWindows, windowTable } from './common.mjs';
@@ -20,7 +20,7 @@ export async function mainTitle(guest) {
 export function clearMissingPlugins(guest, settleMs = 3000) {
   return clearProblems(guest, { settleMs });
 }
-/** the absolute path of an installer file (`Data\Templates\...` as in inputs/fl-installer-files.tsv) in the host resources of the bundle */
+/** the absolute path of an installer file (`Data\Templates\...` as in inputs/installer-files.tsv) in the host resources of the bundle */
 export function dataPath(repo, rel) {
   return path.join(repo, 'lift', 'out-app', 'host', 'resources', ...String(rel).split('\\'));
 }

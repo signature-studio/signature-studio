@@ -1,5 +1,5 @@
 -o
-lift/out-app/web/flengine6.wasm
+lift/out-app/web/sigengine.wasm
 -Bstatic
 --no-entry
 --import-undefined

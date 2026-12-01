@@ -9,7 +9,7 @@
 // --app <dir> (#1422): the page measured is the app of that directory (default: this repository's app). --sound (#1422, run mode only): after Space the metronome button is pressed (the Default project then makes sound); soundStartMs is the time to a rise of 20 non-silent quanta (5 s at most, else the run fails).
 // PCM repeat (#1422, run mode): the output of the 10 s window's first 8 s is taken and summarised in the page (tools/p3-audio-probe/waveform.mjs): pcmRepeat8192, pcmEligible, pcmNeighbors, pcmCaptureFrames, pcmCaptureValid, pcmNonFiniteSamples.
 // With a project (Issue #1412): envLog (the engine's environment-block lines, "env: <API> "<name>" <what> <n>", the first 200 of each API, from the start of the run to the end of the open, or to the failure of the open).
-// With a project (Issue #1373): missingDistinct (the distinct missing-path requests of the open, any extension; a request is keyed by its path without the factory root, case ignored), dll (those ending in .dll), inventory (the rest that inputs/fl-installer-files.tsv lists, with the root taken off; inventoryList: their guest spelling, bytes and sha256 from that list), notInInstaller (the rest), notInInstallerFirst10 (the first 10 of the rest, as the engine wrote them), rootStripped ({absolute, variable}: the requests each root was taken off). The two roots are read from the log, not written here: the absolute install folder and the %...% variable that the most requests lead to a row of the list under.
+// With a project (Issue #1373): missingDistinct (the distinct missing-path requests of the open, any extension; a request is keyed by its path without the factory root, case ignored), dll (those ending in .dll), inventory (the rest that inputs/installer-files.tsv lists, with the root taken off; inventoryList: their guest spelling, bytes and sha256 from that list), notInInstaller (the rest), notInInstallerFirst10 (the first 10 of the rest, as the engine wrote them), rootStripped ({absolute, variable}: the requests each root was taken off). The two roots are read from the log, not written here: the absolute install folder and the %...% variable that the most requests lead to a row of the list under.
 // With a project (Issue #1403): missingInInventory (the distinct absolute spellings that a GetFileAttributesW, CreateFileW or FindFirstFileW request found nothing for, which the list has once the absolute root is taken off, and which are not .dll; missingInInventoryFirst10: {api, path} of the first 10), rawVariableProbes ({count, first10}: the distinct %...%\ spellings as the guest wrote them; FL's own probes, not counted in the others). notInInstaller then excludes the %...%\ spellings and the .dll ones. After an error during the open, the same fields are read from the whole log of the open (not only the end tail).
 // Issue #1401: notInInstallerList (every path that notInInstaller counts, not only the first 10; scan-demos.mjs reads it). The wait for the project's title ends at once when the engine is 'exited' or 'error' (the state), not after its 180 s limit.
 // Issue #1335: underrunSpans (the page's underrun spans after the AudioContext started, from its history: ms after the start and the quanta; read at the end of a run). The title wait of a project also ends on a title that changed from the one before the open (other than "Song info").
@@ -105,7 +105,7 @@ const UNDERRUN_SPANS = `(() => { const a = window.__app.audio; const h = a.histo
 const MISSING_LINE = /^(?:\[err\] )?missing-path: (\S+) (\d+) "(.*)"$/;
 // Issue #1412: the environment block's observation lines (the runtime's fle_env.c, first 200 per API): envLog is every one in the engine's log
 const ENV_LINE = /^(?:\[err\] )?env: /;
-const INSTALLER_LIST = path.join(repo, 'inputs', 'fl-installer-files.tsv');
+const INSTALLER_LIST = path.join(repo, 'inputs', 'installer-files.tsv');
 const NOT_IN_INSTALLER_FIRST = 10;
 const ABSOLUTE_PATH = /^[A-Za-z]:\\/;
 const VARIABLE_PATH = /^%[^%\\]+%\\/;
@@ -157,7 +157,7 @@ async function main() {
   const engineEnd = () => (evAfterError === null ? null : evAfterError("(() => { const a = window.__app; if (!a) return null; const log = a.engineLog() ?? []; return { state: a.state, title: a.pageTitle().title, tail: log.slice(-400) }; })()").catch((x) => String(x?.message ?? x).slice(0, 200)));
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });
@@ -663,7 +663,7 @@ async function openBreakdownAfterError(ev, from, out) {
   if (Array.isArray(log)) Object.assign(out, missingBreakdown(log.slice(from)));
 }
 
-// Issue #1373: the installer's list as a map from the guest path (lower case) to its row: the guest's spelling, bytes and sha256 (inputs/fl-installer-files.tsv; the header and the comment are skipped)
+// Issue #1373: the installer's list as a map from the guest path (lower case) to its row: the guest's spelling, bytes and sha256 (inputs/installer-files.tsv; the header and the comment are skipped)
 function installerRows() {
   const rows = new Map();
   for (const line of fs.readFileSync(INSTALLER_LIST, 'utf8').split('\n')) {

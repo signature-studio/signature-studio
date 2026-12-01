@@ -1,5 +1,5 @@
-// "flpack1": one object that holds many files (the guest's virtual files, DLL data). One object instead of hundreds keeps the R2 object count and the request count low.
-//   bytes 0..3   "FLPK"
+// "sspack1": one object that holds many files (the guest's virtual files, DLL data). One object instead of hundreds keeps the R2 object count and the request count low.
+//   bytes 0..3   "SSPK"
 //   bytes 4..7   version (u32 LE) = 1
 //   bytes 8..11  index length in bytes (u32 LE)
 //   then         index: UTF-8 JSON {"files":[{"path","offset","size","sha256"}]}, padded with spaces to a multiple of 8 (the payload starts at 12 + padded length - the header
@@ -7,18 +7,18 @@
 //   payload      the files, each starting at a multiple of 8 relative to the payload start; `offset` is relative to the payload start
 // Integers are little-endian. The file SHA-256 is of the file content. The whole pack is also hashed by the manifest (PackRef.sha256).
 //
-// parsePack() also reads "flseedp1", the seed pack of decision 0134 (app/scripts/pack-seed.mjs, which is what the engine's Worker of that decision reads):
-//   'FLSEEDP1' (8 bytes) | u32 header_length | header (UTF-8 JSON) | data region
+// parsePack() also reads "ssseedp1", the seed pack of decision 0134 (app/scripts/pack-seed.mjs, which is what the engine's Worker of that decision reads):
+//   'SSSEEDP1' (8 bytes) | u32 header_length | header (UTF-8 JSON) | data region
 //   header = {"version":1,"root":"seed","count":N,"data_bytes":B,"files":[{"path":"seed/<path>","size","offset","sha256"}]}   offset: from the start of the data region
-// so that a pack built by that script can be named in a manifest as it is (PackRef.format = "flseedp1"). Building is only implemented for flpack1.
+// so that a pack built by that script can be named in a manifest as it is (PackRef.format = "ssseedp1"). Building is only implemented for sspack1.
 
 import { isRelativePackPath } from './schema.ts';
 import { sha256HexSync } from './sha256.ts';
 
-export const PACK_MAGIC = 'FLPK';
+export const PACK_MAGIC = 'SSPK';
 export const PACK_VERSION = 1;
-export const SEED_MAGIC = 'FLSEEDP1';
-export type PackFormat = 'flpack1' | 'flseedp1';
+export const SEED_MAGIC = 'SSSEEDP1';
+export type PackFormat = 'sspack1' | 'ssseedp1';
 const ALIGN = 8;
 
 export interface PackFile {
@@ -59,7 +59,7 @@ export function buildPack(files: readonly PackFile[]): Uint8Array {
 
 export class PackError extends Error {}
 
-function parseFlpack1(bytes: Uint8Array, opts: { verifyFiles?: boolean }): Map<string, PackEntry> {
+function parseSspack1(bytes: Uint8Array, opts: { verifyFiles?: boolean }): Map<string, PackEntry> {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = dv.getUint32(4, true);
   if (version !== PACK_VERSION) throw new PackError(`unsupported pack version ${version}`);
@@ -90,8 +90,8 @@ function parseFlpack1(bytes: Uint8Array, opts: { verifyFiles?: boolean }): Map<s
 }
 
 export function detectPackFormat(bytes: Uint8Array): PackFormat | null {
-  if (bytes.length >= 8 && new TextDecoder().decode(bytes.subarray(0, 8)) === SEED_MAGIC) return 'flseedp1';
-  if (bytes.length >= 4 && new TextDecoder().decode(bytes.subarray(0, 4)) === PACK_MAGIC) return 'flpack1';
+  if (bytes.length >= 8 && new TextDecoder().decode(bytes.subarray(0, 8)) === SEED_MAGIC) return 'ssseedp1';
+  if (bytes.length >= 4 && new TextDecoder().decode(bytes.subarray(0, 4)) === PACK_MAGIC) return 'sspack1';
   return null;
 }
 
@@ -125,7 +125,7 @@ function parseSeedPack1(bytes: Uint8Array, opts: { verifyFiles?: boolean }): Map
   } catch (e) {
     throw new PackError(`header is not JSON: ${String(e)}`);
   }
-  if (header.version !== 1) throw new PackError(`unsupported flseedp1 version ${String(header.version)}`);
+  if (header.version !== 1) throw new PackError(`unsupported ssseedp1 version ${String(header.version)}`);
   if (!Array.isArray(header.files)) throw new PackError('header has no "files" array');
   const base = 12 + headerLen;
   const out = new Map<string, PackEntry>();
@@ -157,5 +157,5 @@ export function parsePack(
     );
   if (opts.format !== undefined && opts.format !== fmt)
     throw new PackError(`the manifest says ${opts.format} but the bytes are ${fmt}`);
-  return fmt === 'flpack1' ? parseFlpack1(bytes, opts) : parseSeedPack1(bytes, opts);
+  return fmt === 'sspack1' ? parseSspack1(bytes, opts) : parseSeedPack1(bytes, opts);
 }

@@ -37,7 +37,7 @@ const BLUR = Buffer.from('blur map bytes\n');
 const BLUR_GUEST = 'Plugins\\Fruity\\Effects\\Edison\\Data\\Maps\\Blur - alt.fnv';
 const BLUR_SRC = 'Plugins/Fruity/Effects/Edison/Data/Maps/Blur - alt.fnv';
 const BLUR_HOST = 'plugins/Plugins/Fruity/Effects/Edison/Data/Maps/Blur_-_alt.fnv';
-// the installer's own row of this file (inputs/fl-installer-files.tsv): the name, the SHA-256 and the size it must have
+// the installer's own row of this file (inputs/installer-files.tsv): the name, the SHA-256 and the size it must have
 const BLUR_ROW = `${BLUR_GUEST}\t${BLUR_GUEST}\t5840b4347a0fdbc0dfe37d2fc372a2d181ea00b1fed6c9073268b729ca225030\t152\n`;
 
 const tmp = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-pd-'));

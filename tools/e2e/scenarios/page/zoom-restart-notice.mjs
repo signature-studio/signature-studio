@@ -1,9 +1,9 @@
-// page/zoom-restart-notice: after the ratio changes from the one FL Studio started with, the page's log says FL keeps its scale until it is restarted (Issue #1348).
+// page/zoom-restart-notice: after the ratio changes from the one Signature Studio started with, the page's log says it keeps its scale until restarted (Issue #1348).
 import { defineScenario } from '../../lib/scenario.mjs';
 import { baseOf, restoreBase, setRatio } from '../../lib/page.mjs';
 import { sleep } from '../../lib/flow.mjs';
 
-const NOTICE = 'the browser zoom changed after FL Studio started';
+const NOTICE = 'the browser zoom changed after Signature Studio started';
 
 export default defineScenario({
   id: 'page/zoom-restart-notice',

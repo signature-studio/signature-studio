@@ -28,7 +28,7 @@ import {
   type BrowserInfo,
 } from '../../src/perf/browser-info.ts';
 import { DisplayMeter, DisplayMonitor, hzFit, type DisplayHost, type DisplaySnapshot } from '../../src/perf/display.ts';
-import type { EngineWindow } from '../../src/engine/fruity-log.ts';
+import type { EngineWindow } from '../../src/engine/engine-log.ts';
 import { PERF_EXIT_FACTS_MAX_BYTES, PERF_MAX_BODY, beaconProblems, utf8Length } from '../../shared/perf.ts';
 
 const browser: BrowserInfo = {
@@ -74,7 +74,7 @@ const base: BeaconInput = {
   pageMs: 123456.5,
   visibility: 'visible',
   browser,
-  bundle: { name: 'fl-Oz', version: '2', engineKind: 'emscripten-fruity-v1' },
+  bundle: { name: 'ss-Oz', version: '2', engineKind: 'signature-studio-v1' },
   state: 'engine-idle',
   exit: null,
   error: null,
@@ -91,7 +91,7 @@ describe('buildBeacon', () => {
     expect(b.v).toBe(3);
     expect(b).toMatchObject({ seq: 4, reason: 'periodic', pageMs: 123456.5, visibility: 'visible' });
     expect(b.browser).toEqual(browser);
-    expect(b.bundle).toEqual({ name: 'fl-Oz', version: '2', engineKind: 'emscripten-fruity-v1' });
+    expect(b.bundle).toEqual({ name: 'ss-Oz', version: '2', engineKind: 'signature-studio-v1' });
     expect(b.timeline).toEqual({ download_start: 100, idle: 38750 });
     expect(b.startup).toEqual({ firstIdleSeconds: 38.75, targetSeconds: 10 });
     expect(b.ui.updates).toEqual({ total: 500, recent10s: stat(10) });
@@ -1081,7 +1081,7 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
   const EVIDENCE =
     'first non-background pixel on a drawing surface (decision 0126): written by fixture into the surface of top-level window lid 3; function entries since the program began: 0';
   const STOP: EngineStop = {
-    lastFle: 'fle: StopFixture: the last fle line (synthetic)',
+    lastEngine: 'fle: StopFixture: the last fle line (synthetic)',
     stopLine: '== stop: SIGABRT (runtime abort, see runtime message)',
     abortKind: 'fle_stop (a runtime message that names an API and the reason)',
     memoryBytes: 1114112000,
@@ -1122,7 +1122,7 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
         ...exit,
         stop: {
           ...STOP,
-          lastFle: 'fle: X: C:\\Users\\Jane Doe\\mix.flp and /home/ubuntu/a.b',
+          lastEngine: 'fle: X: C:\\Users\\Jane Doe\\mix.flp and /home/ubuntu/a.b',
           abortKind: 'k /Users/taro/z',
         },
         evidence: 'first non-background pixel: mail jane@example.co.jp https://x.y/z',
@@ -1135,16 +1135,21 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
     expect(exitFacts(STOP, EVIDENCE)).toEqual({ stop: STOP, evidence: EVIDENCE });
     expect(exitFacts(null, null)).toEqual({ stop: null, evidence: null });
     const big = exitFacts(
-      { lastFle: 'é'.repeat(400), stopLine: '== stop: ' + 'é'.repeat(190), abortKind: 'é'.repeat(80), memoryBytes: 1 },
+      {
+        lastEngine: 'é'.repeat(400),
+        stopLine: '== stop: ' + 'é'.repeat(190),
+        abortKind: 'é'.repeat(80),
+        memoryBytes: 1,
+      },
       'é'.repeat(400),
     );
-    expect(big.stop?.lastFle).toBeNull();
+    expect(big.stop?.lastEngine).toBeNull();
     expect(big.evidence).toBeNull();
     expect(big.stop?.stopLine).toHaveLength(199);
     expect(total(big)).toBeLessThanOrEqual(PERF_EXIT_FACTS_MAX_BYTES);
     const worst = exitFacts(
       {
-        lastFle: 'a"'.repeat(200),
+        lastEngine: 'a"'.repeat(200),
         stopLine: '== stop: ' + '"'.repeat(200),
         abortKind: '\\'.repeat(80),
         memoryBytes: 0,
@@ -1162,7 +1167,7 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
       exit: {
         ...exit,
         stop: {
-          lastFle: 'fle: ' + 'w'.repeat(400),
+          lastEngine: 'fle: ' + 'w'.repeat(400),
           stopLine: '== stop: ' + 's'.repeat(200),
           abortKind: 'k'.repeat(80),
           memoryBytes: 4294967296,
@@ -1213,9 +1218,9 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
         },
       }).filter((p) => p.startsWith('engine.exit'));
     expect(probs({ stop: STOP, evidence: EVIDENCE })).toEqual([]);
-    expect(probs({ stop: { ...STOP, lastFle: null, abortKind: null, memoryBytes: null } })).toEqual([]);
-    expect(probs({ stop: { ...STOP, lastFle: 'x'.repeat(401) } })).toEqual([
-      expect.stringContaining('engine.exit.stop.lastFle: longer than 400'),
+    expect(probs({ stop: { ...STOP, lastEngine: null, abortKind: null, memoryBytes: null } })).toEqual([]);
+    expect(probs({ stop: { ...STOP, lastEngine: 'x'.repeat(401) } })).toEqual([
+      expect.stringContaining('engine.exit.stop.lastEngine: longer than 400'),
     ]);
     expect(probs({ stop: { ...STOP, stopLine: 'y'.repeat(201) } })).toEqual([
       expect.stringContaining('engine.exit.stop.stopLine: longer than 200'),
@@ -1230,11 +1235,11 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
     expect(probs({ stop: { ...STOP, title: 'x' } })).toEqual([
       expect.stringContaining('engine.exit.stop.title: not a field of this block'),
     ]);
-    expect(probs({ stop: { ...STOP, lastFle: 'fle: a\nb' } })).toEqual([
-      expect.stringContaining('engine.exit.stop.lastFle: contains a control character'),
+    expect(probs({ stop: { ...STOP, lastEngine: 'fle: a\nb' } })).toEqual([
+      expect.stringContaining('engine.exit.stop.lastEngine: contains a control character'),
     ]);
-    expect(probs({ stop: { ...STOP, lastFle: 'fle: open /home/ubuntu/x' } })).toEqual([
-      expect.stringContaining('engine.exit.stop.lastFle: contains a home directory path'),
+    expect(probs({ stop: { ...STOP, lastEngine: 'fle: open /home/ubuntu/x' } })).toEqual([
+      expect.stringContaining('engine.exit.stop.lastEngine: contains a home directory path'),
     ]);
     expect(probs({ evidence: 'mail a@b.cc' })).toEqual([
       expect.stringContaining('engine.exit.evidence: contains an e-mail address'),
@@ -1245,7 +1250,7 @@ describe('engine.exit.stop and engine.exit.evidence (Issue #1380)', () => {
     expect(probs({ evidence: 'x'.repeat(401) })).toEqual([
       expect.stringContaining('engine.exit.evidence: longer than 400'),
     ]);
-    expect(probs({ stop: { ...STOP, lastFle: 'a'.repeat(400) }, evidence: '"'.repeat(400) })).toEqual([
+    expect(probs({ stop: { ...STOP, lastEngine: 'a'.repeat(400) }, evidence: '"'.repeat(400) })).toEqual([
       expect.stringContaining(`more than ${PERF_EXIT_FACTS_MAX_BYTES} bytes together`),
     ]);
   });

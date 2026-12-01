@@ -74,7 +74,7 @@ for (const [name, outs, pick, want] of [
 ]) {
   const calls = [];
   try {
-    const o = await bootSeries('/bundle/raw/fl-Oz', queue(outs, calls));
+    const o = await bootSeries('/bundle/raw/ss-Oz', queue(outs, calls));
     ok(name, [calls.length, ...pick(o)], [4, ...want]);
   } catch (e) {
     failed++;

@@ -400,3 +400,54 @@ test('diff-review: enforces L-105 perf-gate protection, L-106 zero custom UI/off
   });
   assert.equal(glZeroCopyOk.pass, true);
 });
+
+test('diff-review: Rule 12 (L-104) blocks legacy FL naming & unpinned wrangler/package names while allowing guest-PE allowlist', () => {
+  const badSamples = [
+    ['M\ttools/e2e/run.mjs', '+const BUNDLE = "fl-Oz";\n'],
+    ['M\tapp/src/bundle/manifest.ts', '+const kind = "emscripten-fruity-v1";\n'],
+    ['M\tapp/src/files/paths.ts', '+const p = "/fl/state";\n'],
+    ['M\tapp/src/audio/page-audio.ts', '+new AudioWorkletNode(ctx, "fle-out");\n'],
+    ['M\tapp/src/ui/webview2-surface.ts', '+el.setAttribute("data-fl-webview2", "1");\n'],
+    ['M\tapp/index.html', '+<title>FL Studio</title>\n'],
+    ['M\tlift/runtime/fle_hle.c', '+fprintf(stderr, "fle: restart-requested\\n");\n'],
+    ['M\tapp/scripts/pack-assets.mjs', '+const ext = "seed.flpack";\n'],
+    ['A\ttools/fl-installer-extract.mjs', '+export const ok = true;\n'],
+    ['M\tapp/wrangler.jsonc', '+  "name": "legacy-worker",\n'],
+    ['M\tapp/wrangler.jsonc', '+      "bucket_name": "fl-web-assets",\n'],
+    ['M\tapp/package.json', '+  "name": "legacy-app",\n'],
+  ];
+  for (const [statusLine, addedLine] of badSamples) {
+    const file = statusLine.split('\t')[1];
+    const r = reviewDiff({
+      entries: parseStatusLines(statusLine),
+      patchText: `+++ b/${file}\n${addedLine}`,
+    });
+    assert.equal(r.pass, false, `expected Rule 12 block for ${statusLine} ${addedLine.trim()}`);
+    assert.ok(
+      r.violations.some((v) => v.rule === 'no-legacy-fl-naming'),
+      `expected no-legacy-fl-naming violation for ${statusLine}`,
+    );
+  }
+
+  // Guest-PE allowlist + valid Signature Studio wrangler/package names MUST pass
+  const allowOk = reviewDiff({
+    entries: parseStatusLines(
+      'M\tlift/harness/fruity_idle.c\nM\tapp/wrangler.jsonc\nM\tapp/package.json',
+    ),
+    patchText: [
+      '+++ b/lift/harness/fruity_idle.c',
+      '+#define FRUITY_PRODUCT_NAME "FL Studio"',
+      '+const char *pe = "FLEngine_x64.dll FL64.exe CreateFruityInstance TFruityLoopsMainForm song.flp";',
+      '+const char *vfs = "C:\\\\Program Files\\\\Image-Line\\\\FL Studio 21\\\\Plugins\\\\Fruity\\\\Fruity Balance_x64.dll";',
+      '+const char *inst = "installers/flstudio_win64_26.1.7.5653.exe";',
+      '+if (strstr(text, "FL Studio")) return 1;',
+      '+++ b/app/wrangler.jsonc',
+      '+  "name": "signature-studio",',
+      '+      "bucket_name": "signature-studio-assets",',
+      '+++ b/app/package.json',
+      '+  "name": "signature-studio-app",',
+      '',
+    ].join('\n'),
+  });
+  assert.equal(allowOk.pass, true, JSON.stringify(allowOk.violations));
+});

@@ -12,5 +12,5 @@
 --enable-tail-call
 --enable-extended-const
 -o
-lift/out-app/web/flengine6.c.opt.wasm
-lift/out-app/web/flengine6.wasm
+lift/out-app/web/sigengine.c.opt.wasm
+lift/out-app/web/sigengine.wasm

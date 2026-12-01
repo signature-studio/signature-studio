@@ -1,8 +1,8 @@
 {
-  // Private FL Studio web app. NOT for public release.
+  // Private Signature Studio web app. NOT for public release.
   // Everything the deployment needs is in this file: deploy.yml runs wrangler deploy and nothing else (decision 0402).
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "fl-studio-web",
+  "name": "signature-studio",
   "main": "worker/index.ts",
   "compatibility_date": "2026-10-01",
   "account_id": "20de35ff3b74a604752032383451f8ed",
@@ -15,9 +15,9 @@
     "run_worker_first": true,
   },
   "r2_buckets": [
-    { "binding": "ASSETS_BUCKET", "bucket_name": "fl-web-assets" },
+    { "binding": "ASSETS_BUCKET", "bucket_name": "signature-studio-assets" },
     // decision 0224: the measurement beacons (POST /__perf) are kept in this bucket under perf/. A bucket that is NOT the serving one.
-    { "binding": "PERF_BUCKET", "bucket_name": "fl-web-cache" },
+    { "binding": "PERF_BUCKET", "bucket_name": "signature-studio-cache" },
   ],
   "vars": {
     // Fail closed: with these two empty the Worker answers 403 to every request.
@@ -26,8 +26,8 @@
   },
   "previews": {
     "r2_buckets": [
-      { "binding": "ASSETS_BUCKET", "bucket_name": "fl-web-assets" },
-      { "binding": "PERF_BUCKET", "bucket_name": "fl-web-cache" },
+      { "binding": "ASSETS_BUCKET", "bucket_name": "signature-studio-assets" },
+      { "binding": "PERF_BUCKET", "bucket_name": "signature-studio-cache" },
     ],
     "vars": {
       "ACCESS_TEAM_DOMAIN": "cabbage916.cloudflareaccess.com",

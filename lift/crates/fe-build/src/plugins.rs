@@ -83,7 +83,7 @@ const FIXED_MODULES: &str = "lift/harness/b2d2/modules.tsv";
 const FIXED_HYB_ARGS: &str = "lift/harness/hyb/hyb-args.tsv";
 const FIXED_HYBRID_CMD: &str = "lift/harness/hyb/hybrid.cmd";
 const FIXED_PACK_ARGS: &str = "lift/harness/web/pack.args";
-const INSTALLER_LIST: &str = "inputs/fl-installer-files.tsv";
+const INSTALLER_LIST: &str = "inputs/installer-files.tsv";
 const COLUMNS: [&str; 8] = ["key", "guest", "role", "sha256", "size", "hook", "args", "omit"];
 const DATA_COLUMNS: [&str; 4] = ["guest", "installer", "sha256", "size"];
 const LAZY_FILE: &str = "@lazy-file:";
@@ -235,7 +235,7 @@ pub struct Data {
     pub plugin: String,
     /// the path in the installer, without the install folder: `Plugins\Fruity\Generators\Sytrus\Data\Default.dat`
     pub guest: String,
-    /// the same spelling as the row of inputs/fl-installer-files.tsv (the installer path; the same as guest, case-insensitive)
+    /// the same spelling as the row of inputs/installer-files.tsv (the installer path; the same as guest, case-insensitive)
     pub installer: String,
     pub sha256: String,
     pub size: u64,
@@ -304,7 +304,7 @@ pub fn parse_data(plugin: &str, text: &str) -> Result<Vec<Data>, String> {
     Ok(out)
 }
 
-/// inputs/fl-installer-files.tsv: the installer path → (size, SHA-256) of each row.
+/// inputs/installer-files.tsv: the installer path → (size, SHA-256) of each row.
 pub fn installer_list(path: &str) -> Result<BTreeMap<String, (u64, String)>, String> {
     let mut out = BTreeMap::new();
     for line in read_text(path)?.lines() {
@@ -320,7 +320,7 @@ pub fn installer_list(path: &str) -> Result<BTreeMap<String, (u64, String)>, Str
     Ok(out)
 }
 
-/// The checks of the Data rows (Issue #1478; plugins.rs and extract-fl.mjs read the same rows): the guest path is the folder's own Data
+/// The checks of the Data rows (Issue #1478; plugins.rs and extract-installer.mjs read the same rows): the guest path is the folder's own Data
 /// (`Plugins\Fruity\<kind>\<folder>\Data\...`), it is not a DLL and not a DLL row's, and its installer row is in the list with the same
 /// SHA-256 and size. The guest paths and the host files are unique.
 pub fn validate_data(data: &[Data], dlls: &[Dll], list: &BTreeMap<String, (u64, String)>) -> Result<(), String> {
@@ -1937,7 +1937,7 @@ mod tests {
     fn installer() -> BTreeMap<String, (u64, String)> {
         installer_list(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../inputs/fl-installer-files.tsv"
+            "/../../../inputs/installer-files.tsv"
         ))
         .unwrap()
     }
@@ -2005,7 +2005,7 @@ mod tests {
     /// and not the first wave's), each one a non-DLL file of the folder's own Data. 551 files, 9,438,441 B (the drafts of the second wave say 551).
     fn wave2_data_tsv() -> String {
         let classes = include_str!("../../../../inputs/plugin-classes.tsv");
-        let list = include_str!("../../../../inputs/fl-installer-files.tsv");
+        let list = include_str!("../../../../inputs/installer-files.tsv");
         let first_wave = [
             "Plugins\\Fruity\\Effects\\Fruity Balance",
             "Plugins\\Fruity\\Effects\\Fruity Filter",

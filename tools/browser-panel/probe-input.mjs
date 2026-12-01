@@ -22,15 +22,15 @@ const FACE_WAIT_MS = 15000;
 const TAB_SETTLE_MS = 3000;
 const TABS = [{ x: 35, y: 125 }, { x: 267, y: 125 }];
 /** a point on the desktop (CSS px) that is not the face: the first of the fractions of #desktop's box that the element there is inside #desktop and outside the face */
-const CONTROL = `(() => { const d = document.getElementById('desktop').getBoundingClientRect(); for (const fx of [0.9, 0.75, 0.6, 0.5]) for (const fy of [0.9, 0.7, 0.5, 0.3]) { const x = d.x + d.width * fx, y = d.y + d.height * fy; const e = document.elementFromPoint(x, y); if (e && e.closest('#desktop') && !e.closest('iframe[data-fl-webview2]')) return { x, y, tag: e.tagName, id: e.id || null }; } return null; })()`;
+const CONTROL = `(() => { const d = document.getElementById('desktop').getBoundingClientRect(); for (const fx of [0.9, 0.75, 0.6, 0.5]) for (const fy of [0.9, 0.7, 0.5, 0.3]) { const x = d.x + d.width * fx, y = d.y + d.height * fy; const e = document.elementFromPoint(x, y); if (e && e.closest('#desktop') && !e.closest('iframe[data-ss-webview2]')) return { x, y, tag: e.tagName, id: e.id || null }; } return null; })()`;
 
 const STATE = `(() => { const a = window.__app; if (!a) return null; return { state: a.state, title: document.title }; })()`;
 const RECT = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`;
 const DIMS = `(async () => { const d = await window.__app.deskDumpBase64(true); return { w: d.width, h: d.height }; })()`;
-const FACE = `(() => { const f = document.querySelector('iframe[data-fl-webview2]'); if (!f) return { count: document.querySelectorAll('iframe[data-fl-webview2]').length, rect: null, loaded: false }; const r = f.getBoundingClientRect(); const d = f.contentDocument; return { count: document.querySelectorAll('iframe[data-fl-webview2]').length, rect: { x: r.x, y: r.y, w: r.width, h: r.height }, loaded: !!(d && d.readyState === 'complete' && d.body) }; })()`;
+const FACE = `(() => { const f = document.querySelector('iframe[data-ss-webview2]'); if (!f) return { count: document.querySelectorAll('iframe[data-ss-webview2]').length, rect: null, loaded: false }; const r = f.getBoundingClientRect(); const d = f.contentDocument; return { count: document.querySelectorAll('iframe[data-ss-webview2]').length, rect: { x: r.x, y: r.y, w: r.width, h: r.height }, loaded: !!(d && d.readyState === 'complete' && d.body) }; })()`;
 const ATTACH = `(() => {
   const desk = document.getElementById('desktop');
-  const frame = document.querySelector('iframe[data-fl-webview2]');
+  const frame = document.querySelector('iframe[data-ss-webview2]');
   const c = { desktop: 0, document: 0, face: 0 };
   window.__inputProbe = c;
   desk.addEventListener('pointerdown', () => { c.desktop++; }, true);
@@ -42,7 +42,7 @@ const ATTACH = `(() => {
   return true;
 })()`;
 const COUNTS = `window.__inputProbe ? { ...window.__inputProbe } : null`;
-const HIT = (c) => `(() => { const e = document.elementFromPoint(${c.x}, ${c.y}); if (!e) return null; return { tag: e.tagName, id: e.id || null, inDesktop: !!e.closest('#desktop'), inFace: !!e.closest('iframe[data-fl-webview2]') || e.tagName === 'IFRAME' }; })()`;
+const HIT = (c) => `(() => { const e = document.elementFromPoint(${c.x}, ${c.y}); if (!e) return null; return { tag: e.tagName, id: e.id || null, inDesktop: !!e.closest('#desktop'), inFace: !!e.closest('iframe[data-ss-webview2]') || e.tagName === 'IFRAME' }; })()`;
 const strip = (l) => String(l).replace(/^\[err\] /, '');
 const log = (...a) => process.stderr.write(a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ') + '\n');
 
@@ -109,7 +109,7 @@ async function session(page, steps, out) {
   }
   const face = await page.evaluate(FACE);
   out.face = face;
-  if (face.count < 1 || !face.rect) throw new Error('the face (iframe[data-fl-webview2]) is not on the page');
+  if (face.count < 1 || !face.rect) throw new Error('the face (iframe[data-ss-webview2]) is not on the page');
   await page.evaluate(ATTACH);
   const center = { x: face.rect.x + face.rect.w / 2, y: face.rect.y + face.rect.h / 2 };
   const control = await page.evaluate(CONTROL);

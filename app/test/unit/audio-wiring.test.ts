@@ -21,20 +21,20 @@ describe('audio wiring (decision 0175): the constants and the messages between t
     expect('leadMs' in m).toBe(false); // the lead is the engine's own constant (60 ms), not a message
   });
 
-  it("the Worker hook sets globalThis.fleAudioSab for the engine's EM_JS and ignores every other message", () => {
-    const scope: { fleAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
+  it("the Worker hook sets globalThis.ssAudioSab for the engine's EM_JS and ignores every other message", () => {
+    const scope: { ssAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
     const sab = new SharedArrayBuffer(DATA_OFFSET + 1024 * 8);
     expect(onAudioMessage({ cmd: 'init' }, scope as never)).toBe(false);
     expect(onAudioMessage({ cmd: 'start', sab, cap: 1024, dataOffset: DATA_OFFSET }, scope as never)).toBe(false); // a SharedArrayBuffer in another command is not the ring
-    expect(scope.fleAudioSab).toBeUndefined();
+    expect(scope.ssAudioSab).toBeUndefined();
     expect(onAudioMessage(null, scope as never)).toBe(false);
     expect(onAudioMessage({ cmd: 'audio-init', sab: new ArrayBuffer(8) }, scope as never)).toBe(false); // not shared
-    expect(scope.fleAudioSab).toBeUndefined();
+    expect(scope.ssAudioSab).toBeUndefined();
     expect(onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET }, scope as never)).toBe(true);
-    expect(scope.fleAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET });
-    const noLead: { fleAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
+    expect(scope.ssAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET });
+    const noLead: { ssAudioSab?: unknown; postMessage(m: unknown): void } = { postMessage() {} };
     onAudioMessage({ cmd: 'audio-init', sab, cap: 1024, dataOffset: DATA_OFFSET }, noLead as never);
-    expect(noLead.fleAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET });
+    expect(noLead.ssAudioSab).toEqual({ sab, cap: 1024, dataOffset: DATA_OFFSET });
   });
 
   it('the Worker hook drains unlocks via splice(0) so telemetry never stalls at the 4,000-entry transport cap', () => {

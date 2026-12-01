@@ -9,7 +9,7 @@
 // If the engine stops on that start, it is recorded and not an error: stopReason is "missing-ilsvg" (missing-path: LoadLibraryW ... "ILSvg_x64.dll"), "compare-string" (fle: CompareStringW: ...) or "other"; the page is reloaded once more.
 // error is set only when the engine neither reaches idle nor stops.
 // Default run (another profile, English): the engine's first idle, then Page.reload; defaultReloadState is the engine's state after that reload.
-// bytes: the size of /fl/state in the browser's OPFS (the saved registry) after the change, before the reload; bytesAfterReload: after the reload.
+// bytes: the size of /ss/state in the browser's OPFS (the saved registry) after the change, before the reload; bytesAfterReload: after the reload.
 // elapsedMs: navigation to the first engine-idle; reloadElapsedMs: Page.reload to the idle after it; preBootBytes: the start-up assets (assetsReport, as welcome-flow.mjs reads them) at the first idle.
 // Issue #1385, the files row (step "files"): a new profile; the Welcome window is closed (Escape) and the start-up consent box is pressed at its measured guest pixel (on the 780x480 screen only);
 // the project is opened with File > Open (Ctrl+O, the file box: openProjectFile follows tools/p3-audio-probe/measure.mjs openProject, which is only read). The project is the smallest .flp at the top of
@@ -33,8 +33,8 @@
 // readSide (files run): the read-side lines (missing-path, vfs-open, enum-dir, RegQueryValueExW, RegCreateKeyExW) up to the Welcome window; matched: those about Recent, Settings, Browser, tabconfig or .scr. readSideAfterReload: the same after the reload.
 // recentOps: also saveAs (Ctrl+Alt+S, its binding in FL not checked), settingsWrites (writes under Settings\) and settingsWhere. A vfs-open that asks for write access counts as a write.
 // browserWindows: the Browser's windows of the window table (class Browser, Tree, Tab or Explorer) before the open. recentKept: the module after the reload has a caption (no name is looked for).
-// savedFiles, savedPaths and recentFiles: the saved records (the page's log, /fl/state/hkcu.log,
-// parsed here as lift/runtime/fle_reg.c writes them). closeRun: the time from the exit request to the engine's stop, and /fl/state's bytes before and after it.
+// savedFiles, savedPaths and recentFiles: the saved records (the page's log, /ss/state/hkcu.log,
+// parsed here as lift/runtime/fle_reg.c writes them). closeRun: the time from the exit request to the engine's stop, and /ss/state's bytes before and after it.
 // logFilesBefore / logFilesAfter: the Startup logs the page keeps (the saved records under Support\Logs\Startup\, read before the reload and after it). A log whose content is empty is not kept,
 // so the count does not grow with each reload.
 // The output is two JSON lines: the language row (as before, with languageKept = registryKept) and the files row.
@@ -1087,7 +1087,7 @@ async function main() {
   let result = null;
   try {
     stageAssets({ rawDir: bundleDir, brDir, assets, bundle: BUNDLE });
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();
     server = await vite.preview({ root: appDir, logLevel: 'silent', preview: { host: '127.0.0.1', port, strictPort: true } });

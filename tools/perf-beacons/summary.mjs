@@ -293,7 +293,7 @@ function exitRow(rs) {
     err ? scrubWords(str(err.where) ?? '-') : fail && str(fail.where) ? scrubWords(fail.where) : '-',
     num(last.p.pageMs) === null ? '-' : f1(last.p.pageMs / 1000),
     top ? `${top[0]} (${f1(top[1] / 1000)} s)` : '-',
-    stop ? textOf(stop.lastFle) : '-',
+    stop ? textOf(stop.lastEngine) : '-',
     stop ? textOf(stop.stopLine) : '-',
     stop ? textOf(stop.abortKind) : '-',
     stop && num(stop.memoryBytes) !== null ? String(stop.memoryBytes) : '-',
@@ -318,7 +318,7 @@ export function exitsReport(recs, nowMs = Date.now()) {
   out.push(`- error の記録: ${flagged.filter((r) => r.p.error).length} 件、failure の記録: ${flagged.filter((r) => r.p.failure).length} 件`);
   out.push('');
   out.push('1 行が 1 セッション(読み込みごとの乱数で束ねた。乱数は出さない)。各項目は、そのセッションの最後の記録の値(項目ごとに、値の在る最後の記録)。pageMs は最後の記録の、起動からの時間(秒)。timeline の最後の印は、最後の記録で最も遅い印。');
-  out.push('停止の列(lastFle・stopLine・abortKind・wasm メモリ)は engine.exit.stop、証拠の列は engine.exit.evidence(Issue #1380。古い記録には無いので -)。答えの列は files.engine の答えの種類(名前・パスは無い。数だけ)。');
+  out.push('停止の列(lastEngine・stopLine・abortKind・wasm メモリ)は engine.exit.stop、証拠の列は engine.exit.evidence(Issue #1380。古い記録には無いので -)。答えの列は files.engine の答えの種類(名前・パスは無い。数だけ)。');
   out.push('');
   out.push(table(['最初 (UTC)', '最後 (UTC)', '版 (bundle.version)', 'DPR の区分', '記録数', 'engine.state', 'engine.exit.reason', 'engine.exit.code', 'engine.exit.message', 'error.what', 'error.where', 'pageMs (秒)', 'timeline の最後の印',
     '停止: 最後の fle: 行', '停止: == stop: 行', '停止: abort kind', '停止: wasm メモリ (bytes)', '証拠: first non-background pixel', '開く窓の答え (files.engine)'],
@@ -396,7 +396,7 @@ export function hangsReport(recs) {
   return out.join('\n');
 }
 
-const STOP_FP_LAST_FLE = 200;
+const STOP_FP_LAST_ENGINE = 200;
 const STOP_FP_MAX = 600;
 const FP_CELL = 100;
 const STOP_KINDS = ['停止', 'エラー', '届かず離脱'];
@@ -480,7 +480,7 @@ export function stopFingerprint(rs, tables = null) {
   const version = lastWith(rs, (p) => str(p.bundle?.version));
   const part = (x, n = Infinity) => (str(x) ? fingerprintPart(x.slice(0, n)) : '-');
   const what = part(err?.what) + (str(err?.what) ? fnNoteOf(err.what, version, tables) : '');
-  return [part(stop?.lastFle, STOP_FP_LAST_FLE), part(stop?.stopLine), part(stop?.abortKind), what, part(err?.where)].join(' | ').slice(0, STOP_FP_MAX);
+  return [part(stop?.lastEngine, STOP_FP_LAST_ENGINE), part(stop?.stopLine), part(stop?.abortKind), what, part(err?.where)].join(' | ').slice(0, STOP_FP_MAX);
 }
 
 /** the fingerprint as a table cell (Issue #1404): at most FP_CELL characters, the last one "…" when it is cut; "|" is escaped by the caller */
@@ -557,7 +557,7 @@ export function stopsReport(recs, nowMs = Date.now(), { tables = null, json = fa
   out.push(`- 停止したセッション: ${stops.length} 件(記録 ${stops.reduce((a, x) => a + x.records, 0)} 件)。内訳: ${STOP_KINDS.map((k) => `${k} ${stops.filter((x) => x.kinds.includes(k)).length} 件`).join('、')}(1 つのセッションが複数に入ることがある)`);
   out.push(`- 版ごと(停止したセッション数): ${versions.length ? versions.map((v) => `${v} ${stops.filter((x) => x.version === v).length} 件`).join(', ') : '-'}`);
   out.push('- 停止したセッションは、engine.exit.reason が stopped か error の記録が在るもの、error の記録が在るもの、最初の idle に届かなかったもの(--hangs と同じ定義)。');
-  out.push('- 指紋は、engine.exit.stop の lastFle(先頭 200 字)・stopLine・abortKind と、error の what・where を ` | ` でつないだもの(先頭 600 字)。数字と 16 進の番地は #、X:\\ で始まるパスは <path>。what に wasm-function[N] が在れば、その版の関数名の表で名前を引き、` [fn=名前]` を足す(引けない時は ` [fn=? 表が無い版]` か ` [fn=? 表に無い番号]`)。表の列は 100 字で切る(全文は --json)。件数(記録)は、その指紋のセッションの記録の数(全部)。並びは件数の多い順。');
+  out.push('- 指紋は、engine.exit.stop の lastEngine(先頭 200 字)・stopLine・abortKind と、error の what・where を ` | ` でつないだもの(先頭 600 字)。数字と 16 進の番地は #、X:\\ で始まるパスは <path>。what に wasm-function[N] が在れば、その版の関数名の表で名前を引き、` [fn=名前]` を足す(引けない時は ` [fn=? 表が無い版]` か ` [fn=? 表に無い番号]`)。表の列は 100 字で切る(全文は --json)。件数(記録)は、その指紋のセッションの記録の数(全部)。並びは件数の多い順。');
   out.push('');
   if (stops.length === 0) {
     out.push('停止したセッションは無い。版ごとの表は出さない。');
@@ -568,7 +568,7 @@ export function stopsReport(recs, nowMs = Date.now(), { tables = null, json = fa
     const rows = stopRowsOf(xs);
     out.push(`## 版 ${v}(停止したセッション ${xs.length} 件)`);
     out.push('');
-    out.push(table(['指紋 (lastFle・stopLine・abortKind・error.what・error.where の順)', '件数 (記録)', 'セッション', '終わり方', '最初 (UTC)', '最後 (UTC)', 'DPR の区分', '開く窓の答え: Demo の下 (files.engine)', '開く窓の答え: .flp (files.engine)', '起動からの時間 (pageMs)'],
+    out.push(table(['指紋 (lastEngine・stopLine・abortKind・error.what・error.where の順)', '件数 (記録)', 'セッション', '終わり方', '最初 (UTC)', '最後 (UTC)', 'DPR の区分', '開く窓の答え: Demo の下 (files.engine)', '開く窓の答え: .flp (files.engine)', '起動からの時間 (pageMs)'],
       rows.map((x) => [cellOf(x.fingerprint).replace(/\|/g, '\\|'), x.records, x.sessions, x.kinds, when(x.first), when(x.last), x.dpr, x.demo, x.flp, x.page])));
     out.push('');
   }

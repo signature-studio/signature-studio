@@ -212,7 +212,7 @@ export function cursorReading(css) {
 
 /** the order of the themes on the Theme page (the sub-folders first, then the others; the list's order in each), as tools/theme-switch reads it */
 export function themeOrderNames() {
-  const tsv = fs.readFileSync(path.join(repo, 'inputs', 'fl-installer-files.tsv'), 'utf8');
+  const tsv = fs.readFileSync(path.join(repo, 'inputs', 'installer-files.tsv'), 'utf8');
   const files = tsv.replace(/\r/g, '').split('\n').map((l) => l.split('\t')[0])
     .filter((p) => /^Artwork\\Themes\\.*\.flstheme$/i.test(p))
     .map((file) => ({ file, name: file.split('\\').pop().replace(/\.flstheme$/i, '') }));
@@ -224,7 +224,7 @@ export function themeOrderNames() {
 export function tileOfTheme(name) {
   if (name === DEFAULT_THEME) return 0;
   const i = themeOrderNames().indexOf(name);
-  if (i < 0) throw new Error(`theme ${name} is not in inputs/fl-installer-files.tsv`);
+  if (i < 0) throw new Error(`theme ${name} is not in inputs/installer-files.tsv`);
   return i + 1;
 }
 

@@ -1,4 +1,4 @@
-# Fruity Convolver の Data（Issue #1478 の書式）。guest: 抽出および seed 用のパス表記（インストール先からの相対パス）。installer: inputs/fl-installer-files.tsv の行と同じパス表記。sha256 と size は、その行の値。
+# Fruity Convolver の Data（Issue #1478 の書式）。guest: 抽出および seed 用のパス表記（インストール先からの相対パス）。installer: inputs/installer-files.tsv の行と同じパス表記。sha256 と size は、その行の値。
 guest	installer	sha256	size
 Plugins\Fruity\Effects\Fruity Convolver\Data\Artwork\EQ.bmp	Plugins\Fruity\Effects\Fruity Convolver\Data\Artwork\EQ.bmp	70cf4f36888b5e5d337cb8695b166c9fa3c68f7ef7bcf71bf3929c54f21f1b97	1592
 Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - alt.fnv	Plugins\Fruity\Effects\Fruity Convolver\Data\Maps\Blur - alt.fnv	5840b4347a0fdbc0dfe37d2fc372a2d181ea00b1fed6c9073268b729ca225030	152

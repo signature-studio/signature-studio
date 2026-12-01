@@ -1,4 +1,4 @@
-# ci/artifacts.lock - the installers kept in the ARTIFACT R2 bucket (fl-web-artifacts). Only the installers are there: no extracted file, no build output.
+# ci/artifacts.lock - the installers kept in the ARTIFACT R2 bucket (signature-studio-artifacts). Only the installers are there: no extracted file, no build output.
 # The installers themselves are never in git. The workflow verifies every object it uses against this file (size, then SHA-256 of what it downloaded; the ETag is checked from the bucket's listing).
 # Uploaded 2026-11-03 from the owner's ~/ダウンロード (multipart through a local `wrangler dev` with a remote R2 binding: wrangler's own `r2 object put` stops at 300 MiB).
 # Fields (TAB separated): key <TAB> size in bytes <TAB> SHA-256 <TAB> ETag (R2: md5, or md5-of-part-md5s-N for a multipart object; 64 MiB parts) <TAB> used for

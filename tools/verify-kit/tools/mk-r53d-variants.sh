@@ -3,15 +3,15 @@
 # Makes four bundle dirs under ~/.cache/signature-studio/work-r53d/v<k>/<host dir name>/. Each has the HOST bundle's engine wasm, glue and DLL pack (symlinks, with their .br),
 # the SEED PACK of the DONOR bundle (copied, with its .br), and a manifest.json that is the host's manifest with only seedPack replaced by the donor's entry
 # (url renamed to the host dir, encodedSize = the byte size of the .br that was written).
-#   v1: host E13 (fl-engine-ci-0363b050),  donor work-r25 (its seed pack)
-#   v2: host work-r25 (fl-Oz),             donor E13 (its seed pack)
+#   v1: host E13 (ss-engine-ci-0363b050),  donor work-r25 (its seed pack)
+#   v2: host work-r25 (ss-Oz),             donor E13 (its seed pack)
 #   v3: host E13,                          donor E13 (control of the procedure)
 #   v4: host work-r25,                     donor work-r25 (control of the procedure)
 # The bundles are read only. Stops if work-r53d already exists.
 set -eu
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
-E13=$REPO/artifacts/bundles/fl-engine-ci-0363b050
-W25=$HOME/.cache/signature-studio/work-r25/bundle/fl-Oz
+E13=$REPO/artifacts/bundles/ss-engine-ci-0363b050
+W25=$HOME/.cache/signature-studio/work-r25/bundle/ss-Oz
 W=$HOME/.cache/signature-studio/work-r53d
 [ ! -e "$W" ] || { echo "$W exists: stop (this script removes nothing)"; exit 2; }
 for d in "$E13" "$W25"; do [ -f "$d/manifest.json" ] || { echo "no manifest in $d"; exit 2; }; done
@@ -20,12 +20,12 @@ mk() {
   local v=$1 H=$2 D=$3 hn A f
   hn=$(basename "$H"); A=$W/$v/$hn
   mkdir -p "$A"
-  for f in "$H"/engine.*.wasm "$H"/engine.*.wasm.br "$H"/engine-glue.*.js "$H"/engine-glue.*.js.br "$H"/dll.*.flpack "$H"/dll.*.flpack.br; do
+  for f in "$H"/engine.*.wasm "$H"/engine.*.wasm.br "$H"/engine-glue.*.js "$H"/engine-glue.*.js.br "$H"/dll.*.sspack "$H"/dll.*.sspack.br; do
     [ -f "$f" ] || { echo "missing in host: $f"; exit 3; }
     ln -s "$f" "$A/$(basename "$f")"
   done
-  local dseeds=( "$D"/seed.*.flpack )
-  [ "${#dseeds[@]}" -eq 1 ] && [ -f "${dseeds[0]}" ] && [ -f "${dseeds[0]}.br" ] || { echo "donor seed in $D: want exactly one seed.*.flpack with its .br"; exit 3; }
+  local dseeds=( "$D"/seed.*.sspack )
+  [ "${#dseeds[@]}" -eq 1 ] && [ -f "${dseeds[0]}" ] && [ -f "${dseeds[0]}.br" ] || { echo "donor seed in $D: want exactly one seed.*.sspack with its .br"; exit 3; }
   local sn; sn=$(basename "${dseeds[0]}")
   cp "${dseeds[0]}" "$A/$sn"
   cp "${dseeds[0]}.br" "$A/$sn.br"

@@ -7,10 +7,10 @@
  *   fruity_precheck   (before the guest runs)   reads FLE_CALL_FRUITY / FLE_FRUITY_*, checks the three stub rows of the dispatch table;
  *   fruity_run        (after DllMain returned)  finds CreateFruityInstance in the PE export table of the mapped FLEngine image, builds the
  *                     fake host object, arms the limits and the stop report, calls fle_call_guest(va, 0xC0, 0xEDE95A, host, &instance),
- *                     prints "fruity: rax=... instance=...".
- * It never answers an API for the guest. A stop of the guest (abort, fault, limit) ends the process with a "fruity:" report; the report
+ *                     prints "sigengine: rax=... instance=...".
+ * It never answers an API for the guest. A stop of the guest (abort, fault, limit) ends the process with a "sigengine:" report; the report
  * of harness/wasm/trace_native.c (trace_report) is not used for it because that function prints once only (it already printed the
- * DllMain report) and would print the a4 lines a second time. Every line of this file's output starts with "fruity: ". */
+ * DllMain report) and would print the a4 lines a second time. Every line of this file's output starts with "sigengine: ". */
 #define _GNU_SOURCE
 #include <errno.h>
 #include "fle_test_env.h"
@@ -419,7 +419,7 @@ static void describe_value(const char *label, uint64_t v) {
     uint8_t b[64];
     size_t got = 0, i, m;
     char s[80];
-    printf("fruity:   %s=%#llx", label, ULL(v));
+    printf("sigengine:   %s=%#llx", label, ULL(v));
     if (v >= 0x10000) got = peek_some(v, b, sizeof b);
     if (got) {
         printf("  bytes[%zu]=", got > 32 ? (size_t)32 : got);
@@ -449,23 +449,23 @@ static void decode_wvt(void) {
     static const uint8_t generic_v2[16] = {0x6b, 0xc5, 0xaa, 0x00, 0x44, 0xcd, 0xd0, 0x11, 0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee};
     uint64_t pfile;
     size_t i;
-    printf("fruity: WinVerifyTrust arguments: hWnd=%#llx pgActionID=%#llx pWVTData=%#llx\n", ULL(R[1]), ULL(R[2]), ULL(R[8]));
+    printf("sigengine: WinVerifyTrust arguments: hWnd=%#llx pgActionID=%#llx pWVTData=%#llx\n", ULL(R[1]), ULL(R[2]), ULL(R[8]));
     if (peek(R[2], g, sizeof g)) {
         uint32_t d1;
         uint16_t d2, d3;
         memcpy(&d1, g, 4);
         memcpy(&d2, g + 4, 2);
         memcpy(&d3, g + 6, 2);
-        printf("fruity:   action GUID {%08x-%04x-%04x-%02X%02X-%02X%02X%02X%02X%02X%02X}%s\n", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13],
+        printf("sigengine:   action GUID {%08x-%04x-%04x-%02X%02X-%02X%02X%02X%02X%02X%02X}%s\n", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13],
                g[14], g[15], memcmp(g, generic_v2, 16) == 0 ? " = WINTRUST_ACTION_GENERIC_VERIFY_V2" : " (not GENERIC_VERIFY_V2)");
     } else {
-        printf("fruity:   pgActionID is not readable\n");
+        printf("sigengine:   pgActionID is not readable\n");
     }
     if (!peek(R[8], d, sizeof d)) {
-        printf("fruity:   pWVTData is not readable\n");
+        printf("sigengine:   pWVTData is not readable\n");
         return;
     }
-    printf("fruity:   WINTRUST_DATA bytes[0x58]=");
+    printf("sigengine:   WINTRUST_DATA bytes[0x58]=");
     for (i = 0; i < sizeof d; i++) printf("%02x", d[i]);
     printf("\n");
     {
@@ -477,7 +477,7 @@ static void decode_wvt(void) {
         memcpy(&pfile, d + 40, 8);
         memcpy(&st, d + 48, 4);
         memcpy(&pf, d + 72, 4);
-        printf("fruity:   cbStruct=%u dwUIChoice=%u fdwRevocationChecks=%u dwUnionChoice=%u pFile=%#llx dwStateAction=%u dwProvFlags=%#x (offsets 0,24,28,32,40,48,72)\n",
+        printf("sigengine:   cbStruct=%u dwUIChoice=%u fdwRevocationChecks=%u dwUnionChoice=%u pFile=%#llx dwStateAction=%u dwProvFlags=%#x (offsets 0,24,28,32,40,48,72)\n",
                cb, ui, rev, un, ULL(pfile), st, pf);
     }
     if (pfile && peek(pfile, fi, sizeof fi)) {
@@ -489,7 +489,7 @@ static void decode_wvt(void) {
         memcpy(&hfile, fi + 16, 8);
         memcpy(&known, fi + 24, 8);
         read_utf16(path, ws, sizeof ws);
-        printf("fruity:   WINTRUST_FILE_INFO cbStruct=%u pcwszFilePath=%#llx hFile=%#llx pgKnownSubject=%#llx path=\"%s\" (offsets 0,8,16,24)\n", cb,
+        printf("sigengine:   WINTRUST_FILE_INFO cbStruct=%u pcwszFilePath=%#llx hFile=%#llx pgKnownSubject=%#llx path=\"%s\" (offsets 0,8,16,24)\n", cb,
                ULL(path), ULL(hfile), ULL(known), ws);
     }
 }
@@ -511,7 +511,7 @@ static const char *stop_import(const char *msg, uint64_t *va_out, int *from_msg)
 
 static void print_shadow(void) {
     size_t depth = trace_depth(), k, shown = 0;
-    printf("fruity: shadow call stack (lifted functions entered and not left): depth %zu; the lowest %zu are frames left over from before this call "
+    printf("sigengine: shadow call stack (lifted functions entered and not left): depth %zu; the lowest %zu are frames left over from before this call "
            "(frames that the guest's own longjmp discarded are never popped)\n",
            depth, depth_at_start);
     for (k = 0; k < depth && shown < 40; k++) {
@@ -519,7 +519,7 @@ static void print_shadow(void) {
         char nb[160];
         if (depth - k <= depth_at_start) break;
         if (!trace_frame(k, &va, &ret)) break;
-        printf("fruity:   #%zu %#llx %s guest-return=%#llx\n", k, ULL(va), func_name(va, nb, sizeof nb), ULL(ret));
+        printf("sigengine:   #%zu %#llx %s guest-return=%#llx\n", k, ULL(va), func_name(va, nb, sizeof nb), ULL(ret));
         shown++;
     }
 }
@@ -555,9 +555,9 @@ static void text_string(uint64_t p, uint64_t n, char *out, size_t cap) {
 
 static void text_rect(const char *label, uint64_t p) {
     int32_t q[4];
-    if (!p) { printf("fruity:   %s = NULL\n", label); return; }
-    if (!peek(p, q, sizeof q)) { printf("fruity:   %s = %#llx (unreadable)\n", label, ULL(p)); return; }
-    printf("fruity:   %s = %#llx {left %d, top %d, right %d, bottom %d}\n", label, ULL(p), q[0], q[1], q[2], q[3]);
+    if (!p) { printf("sigengine:   %s = NULL\n", label); return; }
+    if (!peek(p, q, sizeof q)) { printf("sigengine:   %s = %#llx (unreadable)\n", label, ULL(p)); return; }
+    printf("sigengine:   %s = %#llx {left %d, top %d, right %d, bottom %d}\n", label, ULL(p), q[0], q[1], q[2], q[3]);
 }
 
 void fle_text_hook(const char *api, uint64_t hdc) {
@@ -569,33 +569,33 @@ void fle_text_hook(const char *api, uint64_t hdc) {
     static int done;
     if (done || !active) return;
     done = 1;
-    printf("fruity: ==== TEXT DRAWING REACHED (decision 0129, stop condition (d')): the first call of %s; entries since the call began %llu; virtual clock %llu ms\n", api,
+    printf("sigengine: ==== TEXT DRAWING REACHED (decision 0129, stop condition (d')): the first call of %s; entries since the call began %llu; virtual clock %llu ms\n", api,
            ULL(trace_call_count() - calls_at_start), ULL(fle_sys_clock_ticks() / FLE_TICKS_PER_MS));
     if (trace_depth() > depth_at_start && trace_frame(0, &sva, &f)) {
-        printf("fruity:   caller: innermost lifted function %s, guest return address of this call %#llx (stack top [rsp] = %#llx)\n", func_name(sva, nb, sizeof nb), ULL(fle_ld(R[4], 8)), ULL(R[4]));
+        printf("sigengine:   caller: innermost lifted function %s, guest return address of this call %#llx (stack top [rsp] = %#llx)\n", func_name(sva, nb, sizeof nb), ULL(fle_ld(R[4], 8)), ULL(R[4]));
     }
-    for (k = 1; k < 8 && trace_frame(k, &sva, &r); k++) printf("fruity:   caller chain #%llu: %s (guest return %#llx)\n", ULL(k), func_name(sva, nb, sizeof nb), ULL(r));
-    printf("fruity:   hdc = %#llx\n", ULL(hdc));
+    for (k = 1; k < 8 && trace_frame(k, &sva, &r); k++) printf("sigengine:   caller chain #%llu: %s (guest return %#llx)\n", ULL(k), func_name(sva, nb, sizeof nb), ULL(r));
+    printf("sigengine:   hdc = %#llx\n", ULL(hdc));
     if (strcmp(api, "ExtTextOutW") == 0) {
         /* BOOL ExtTextOutW(HDC hdc, int x, int y, UINT options, const RECT *lprect, LPCWSTR lpString, UINT c, const INT *lpDx) */
         text_string(a6, (uint32_t)a7, str, sizeof str);
-        printf("fruity:   x = %d, y = %d, options = %#x, c = %u, lpDx = %#llx\n", (int32_t)R[2], (int32_t)R[8], (uint32_t)R[9], (uint32_t)a7, ULL(a8));
+        printf("sigengine:   x = %d, y = %d, options = %#x, c = %u, lpDx = %#llx\n", (int32_t)R[2], (int32_t)R[8], (uint32_t)R[9], (uint32_t)a7, ULL(a8));
         text_rect("lprect", a5);
-        printf("fruity:   string (%#llx) = \"%s\"\n", ULL(a6), str);
+        printf("sigengine:   string (%#llx) = \"%s\"\n", ULL(a6), str);
     } else if (strcmp(api, "DrawTextW") == 0 || strcmp(api, "DrawTextExW") == 0) {
         /* int DrawTextW(HDC hdc, LPCWSTR lpchText, int cchText, LPRECT lprc, UINT format); DrawTextExW(..., LPDRAWTEXTPARAMS lpdtp) */
         text_string(R[2], (uint32_t)R[8], str, sizeof str);
-        printf("fruity:   cchText = %d, format = %#x%s\n", (int32_t)R[8], (uint32_t)a5, strcmp(api, "DrawTextExW") == 0 ? "" : "");
+        printf("sigengine:   cchText = %d, format = %#x%s\n", (int32_t)R[8], (uint32_t)a5, strcmp(api, "DrawTextExW") == 0 ? "" : "");
         text_rect("lprc", R[9]);
-        if (strcmp(api, "DrawTextExW") == 0) printf("fruity:   lpdtp = %#llx\n", ULL(a6));
-        printf("fruity:   string (%#llx) = \"%s\"\n", ULL(R[2]), str);
+        if (strcmp(api, "DrawTextExW") == 0) printf("sigengine:   lpdtp = %#llx\n", ULL(a6));
+        printf("sigengine:   string (%#llx) = \"%s\"\n", ULL(R[2]), str);
     } else if (strcmp(api, "GetTextExtentPoint32W") == 0 || strcmp(api, "GetTextExtentPointW") == 0) {
         /* BOOL GetTextExtentPoint32W(HDC hdc, LPCWSTR lpString, int c, LPSIZE psizl) */
         text_string(R[2], (uint32_t)R[8], str, sizeof str);
-        printf("fruity:   c = %d, psizl = %#llx\n", (int32_t)R[8], ULL(R[9]));
-        printf("fruity:   string (%#llx) = \"%s\"\n", ULL(R[2]), str);
+        printf("sigengine:   c = %d, psizl = %#llx\n", (int32_t)R[8], ULL(R[9]));
+        printf("sigengine:   string (%#llx) = \"%s\"\n", ULL(R[2]), str);
     } else {
-        printf("fruity:   lptm = %#llx (GetTextMetricsW has no string)\n", ULL(R[2]));
+        printf("sigengine:   lptm = %#llx (GetTextMetricsW has no string)\n", ULL(R[2]));
     }
     if (hfont && fle_gdi_font_logfont(hfont, lf)) {
         int32_t h32, w32, esc, ori, wt;
@@ -604,40 +604,40 @@ void fle_text_hook(const char *api, uint64_t hdc) {
         memcpy(&h32, lf, 4); memcpy(&w32, lf + 4, 4); memcpy(&esc, lf + 8, 4); memcpy(&ori, lf + 12, 4); memcpy(&wt, lf + 16, 4);
         for (i = 0; i < 31; i++) { uint16_t u = (uint16_t)(lf[28 + 2 * i] | (lf[29 + 2 * i] << 8)); if (!u) break; face[i] = (u >= 0x20 && u < 0x7f) ? (char)u : '?'; }
         face[i] = 0;
-        printf("fruity:   font selected into hdc: handle %#llx LOGFONTW lfHeight %d lfWidth %d lfEscapement %d lfOrientation %d lfWeight %d lfItalic %u lfUnderline %u lfStrikeOut %u lfCharSet %u lfOutPrecision %u lfClipPrecision %u lfQuality %u lfPitchAndFamily %#x lfFaceName \"%s\"\n",
+        printf("sigengine:   font selected into hdc: handle %#llx LOGFONTW lfHeight %d lfWidth %d lfEscapement %d lfOrientation %d lfWeight %d lfItalic %u lfUnderline %u lfStrikeOut %u lfCharSet %u lfOutPrecision %u lfClipPrecision %u lfQuality %u lfPitchAndFamily %#x lfFaceName \"%s\"\n",
                ULL(hfont), h32, w32, esc, ori, wt, lf[20], lf[21], lf[22], lf[23], lf[24], lf[25], lf[26], lf[27], face);
-        printf("fruity:   LOGFONTW bytes[92] =");
-        for (i = 0; i < sizeof lf; i++) printf("%s%02x", i % 28 == 0 ? "\nfruity:     " : "", lf[i]);
+        printf("sigengine:   LOGFONTW bytes[92] =");
+        for (i = 0; i < sizeof lf; i++) printf("%s%02x", i % 28 == 0 ? "\nsigengine:     " : "", lf[i]);
         printf("\n");
     } else {
-        printf("fruity:   font selected into hdc: handle %#llx (a stock or default font of the virtual DC table: no LOGFONTW is recorded for it; decision 0066 gives a LOGFONT only to the fonts CreateFontIndirectW made)\n", ULL(hfont));
+        printf("sigengine:   font selected into hdc: handle %#llx (a stock or default font of the virtual DC table: no LOGFONTW is recorded for it; decision 0066 gives a LOGFONT only to the fonts CreateFontIndirectW made)\n", ULL(hfont));
     }
     n = ering_n < 30 ? ering_n : 30;
-    printf("fruity:   the last %llu lifted function entries before this call, newest first (seq = entries since the call began):\n", ULL(n));
+    printf("sigengine:   the last %llu lifted function entries before this call, newest first (seq = entries since the call began):\n", ULL(n));
     for (k = 0; k < n; k++) {
         const erec *e = &ering[(ering_n - 1 - k) % RING];
         cinfo *c = cache_get(e->fn);
-        printf("fruity:     #%llu %s guest-return=%#llx seq=%llu\n", ULL(k), func_name(c->va, nb, sizeof nb), ULL(e->ret), ULL(ering_n - k));
+        printf("sigengine:     #%llu %s guest-return=%#llx seq=%llu\n", ULL(k), func_name(c->va, nb, sizeof nb), ULL(e->ret), ULL(ering_n - k));
     }
-    printf("fruity: ==== the stop that follows is the named stop of the runtime (the text API is not answered)\n");
+    printf("sigengine: ==== the stop that follows is the named stop of the runtime (the text API is not answered)\n");
     fflush(stdout);
 }
 
 static void print_host_log(void) {
     uint64_t total = fruity_host_log_total(), i;
-    printf("fruity: calls the engine made into the fake host object: slot0=%llu slot1=%llu slot2=%llu\n", ULL(fruity_host_calls(0)),
+    printf("sigengine: calls the engine made into the fake host object: slot0=%llu slot1=%llu slot2=%llu\n", ULL(fruity_host_calls(0)),
            ULL(fruity_host_calls(1)), ULL(fruity_host_calls(2)));
     for (i = 0; i < total && i < FRUITY_LOG_MAX; i++) {
         const fruity_call *c = fruity_host_log_at(i);
         if (!c) break;
         if (c->slot == 1) {
-            printf("fruity:   #%llu slot1 edx=%lld r8d=%lld -> (no result)\n", ULL(i), (long long)c->id, (long long)c->index);
+            printf("sigengine:   #%llu slot1 edx=%lld r8d=%lld -> (no result)\n", ULL(i), (long long)c->id, (long long)c->index);
         } else {
-            printf("fruity:   #%llu slot2%s id=%lld index=%lld value=%lld -> %llu\n", ULL(i), c->via_slot0 ? " (via slot 0)" : "", (long long)c->id,
+            printf("sigengine:   #%llu slot2%s id=%lld index=%lld value=%lld -> %llu\n", ULL(i), c->via_slot0 ? " (via slot 0)" : "", (long long)c->id,
                    (long long)c->index, (long long)c->value, ULL(c->result));
         }
     }
-    if (total > FRUITY_LOG_MAX) printf("fruity:   ... %llu more calls not logged\n", ULL(total - FRUITY_LOG_MAX));
+    if (total > FRUITY_LOG_MAX) printf("sigengine:   ... %llu more calls not logged\n", ULL(total - FRUITY_LOG_MAX));
 }
 
 static void report(const char *reason, int code) {
@@ -668,51 +668,51 @@ static void report(const char *reason, int code) {
         if (im0 && from0 && !strstr(msg, "[import ") && strlen(msg) + strlen(im0) + 12 < sizeof msg) snprintf(msg + strlen(msg), sizeof msg - strlen(msg), " [import %s]", im0);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    printf("fruity: == stop: %s\n", reason);
-    printf("fruity: runtime message: %s\n", msg[0] ? msg : "(none)");
-    printf("fruity: abort kind: %s\n", kind_of(msg));
+    printf("sigengine: == stop: %s\n", reason);
+    printf("sigengine: runtime message: %s\n", msg[0] ? msg : "(none)");
+    printf("sigengine: abort kind: %s\n", kind_of(msg));
     {
         const char *p = strstr(msg, "0x");
         if (p && strstr(msg, "not a known function entry")) {
             uint64_t va = strtoull(p, NULL, 16);
             const char *im = image_import_name(va);
-            printf("fruity: dispatch target: %#llx%s%s\n", ULL(va), im ? " import " : "", im ? im : "");
+            printf("sigengine: dispatch target: %#llx%s%s\n", ULL(va), im ? " import " : "", im ? im : "");
         }
     }
     imp = stop_import(msg, &sva, &from_msg);
     if (imp) {
-        printf("fruity: the stop is in the lifted thunk f_%llx (%s) = `jmp [IAT slot]` of import %s (read from the image bytes there)\n", ULL(sva),
+        printf("sigengine: the stop is in the lifted thunk f_%llx (%s) = `jmp [IAT slot]` of import %s (read from the image bytes there)\n", ULL(sva),
                from_msg ? "named by the message" : "innermost lifted function", imp);
     } else if (sva) {
-        printf("fruity: %s %#llx is not a `jmp [IAT slot]` thunk of the mapped images (or its bytes are not in an image)\n",
+        printf("sigengine: %s %#llx is not a `jmp [IAT slot]` thunk of the mapped images (or its bytes are not in an image)\n",
                from_msg ? "the instruction that the message names," : "the innermost lifted function", ULL(sva));
     }
-    printf("fruity: CreateFruityInstance at %#llx; elapsed %.2f s; lifted entries since the call began: %llu; new distinct functions: %llu\n",
+    printf("sigengine: CreateFruityInstance at %#llx; elapsed %.2f s; lifted entries since the call began: %llu; new distinct functions: %llu\n",
            ULL(call_va), (double)(t1.tv_sec - t_start.tv_sec) + (double)(t1.tv_nsec - t_start.tv_nsec) / 1e9, ULL(trace_call_count() - calls_at_start),
            ULL(trace_distinct_count() - distinct_at_start));
     print_shadow();
 #ifdef __EMSCRIPTEN__
     {
         extern size_t trace_depth_max(void);
-        /* decision 0128: what only a wasm run has. "wf1:" lines are not "fruity:" lines (the native report has no such line) */
+        /* decision 0128: what only a wasm run has. "wf1:" lines are not "sigengine:" lines (the native report has no such line) */
         printf("wf1: shadow stack depth, the largest of the whole run (lifted frames, not wasm frames): %zu; linear memory now %llu bytes; entries since program start %llu\n", trace_depth_max(),
                ULL((uint64_t)__builtin_wasm_memory_size(0) * 65536u), ULL(trace_call_count()));
     }
 #endif
-    printf("fruity: guest registers at the stop (R[], eager):\n");
+    printf("sigengine: guest registers at the stop (R[], eager):\n");
     for (i = 0; i < 16; i += 4) {
-        printf("fruity:   %s=%#llx %s=%#llx %s=%#llx %s=%#llx\n", rn[i], ULL(R[i]), rn[i + 1], ULL(R[i + 1]), rn[i + 2], ULL(R[i + 2]), rn[i + 3],
+        printf("sigengine:   %s=%#llx %s=%#llx %s=%#llx %s=%#llx\n", rn[i], ULL(R[i]), rn[i + 1], ULL(R[i + 1]), rn[i + 2], ULL(R[i + 2]), rn[i + 3],
                ULL(R[i + 3]));
     }
     {
         uint64_t q[8];
         if (peek(R[4], q, sizeof q)) {
-            printf("fruity: guest stack at rsp (return address, 4 shadow slots, then stack arguments):");
+            printf("sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments):");
             for (i = 0; i < 8; i++) printf(" %#llx", ULL(q[i]));
             printf("\n");
         }
     }
-    printf("fruity: argument registers (rcx rdx r8 r9) and what they point at (best effort, process_vm_readv):\n");
+    printf("sigengine: argument registers (rcx rdx r8 r9) and what they point at (best effort, process_vm_readv):\n");
     describe_value("rcx", R[1]);
     describe_value("rdx", R[2]);
     describe_value("r8 ", R[8]);
@@ -732,28 +732,28 @@ static void report(const char *reason, int code) {
     }
     if (imp && strstr(imp, "!WinVerifyTrust")) decode_wvt();
     n = iring_n < RING ? iring_n : RING;
-    printf("fruity: last %llu entries into import thunks, newest first (a `jmp [IAT]` thunk entered from lifted code; calls through pseudo-VAs or "
+    printf("sigengine: last %llu entries into import thunks, newest first (a `jmp [IAT]` thunk entered from lifted code; calls through pseudo-VAs or "
            "`call [IAT]` do not show here; args = rcx rdx r8 r9 at the entry):\n",
            ULL(n));
     for (k = 0; k < n; k++) {
         const irec *r = &iring[(iring_n - 1 - k) % RING];
-        printf("fruity:   #%llu %s guest-return=%#llx args=%#llx %#llx %#llx %#llx seq=%llu\n", ULL(k), r->imp, ULL(r->ret), ULL(r->a1), ULL(r->a2),
+        printf("sigengine:   #%llu %s guest-return=%#llx args=%#llx %#llx %#llx %#llx seq=%llu\n", ULL(k), r->imp, ULL(r->ret), ULL(r->a1), ULL(r->a2),
                ULL(r->a3), ULL(r->a4), ULL(r->seq));
     }
     n = ering_n < RING ? ering_n : RING;
-    printf("fruity: last %llu lifted function entries, newest first (seq = entries since the call began):\n", ULL(n));
+    printf("sigengine: last %llu lifted function entries, newest first (seq = entries since the call began):\n", ULL(n));
     for (k = 0; k < n; k++) {
         const erec *e = &ering[(ering_n - 1 - k) % RING];
         cinfo *c = cache_get(e->fn);
-        printf("fruity:   #%llu %s guest-return=%#llx seq=%llu\n", ULL(k), func_name(c->va, nb, sizeof nb), ULL(e->ret), ULL(ering_n - k));
+        printf("sigengine:   #%llu %s guest-return=%#llx seq=%llu\n", ULL(k), func_name(c->va, nb, sizeof nb), ULL(e->ret), ULL(ering_n - k));
     }
     print_host_log();
     if (fle_thread_report) {
         /* decision 0122: the guest threads, their queues, the virtual clock and the windows at the stop. The report is printed from the stop handler: it reads the tables only. */
-        printf("fruity: guest threads at the stop (decision 0122):\n");
+        printf("sigengine: guest threads at the stop (decision 0122):\n");
         fle_thread_report(stdout);
     }
-    printf("fruity: the host object is at %#llx (vtable %#llx, base directory \"%s\"); instance slot at %#llx holds %#llx\n", ULL(host.obj),
+    printf("sigengine: the host object is at %#llx (vtable %#llx, base directory \"%s\"); instance slot at %#llx holds %#llx\n", ULL(host.obj),
            ULL(host.vtable), host.mem ? (const char *)(host.mem + FRUITY_BLOCK_BASEDIR) : "", ULL((uint64_t)(uintptr_t)&instance_slot),
            ULL(instance_slot));
     fflush(stdout);
@@ -761,13 +761,13 @@ static void report(const char *reason, int code) {
     {
         void *bt[64];
         int nb2 = backtrace(bt, 64);
-        printf("fruity: C stack of the harness at the stop (backtrace(); lines below are written by backtrace_symbols_fd, so they have no "
-               "\"fruity:\" prefix; PIE offsets: use `addr2line -f -e <two-native> <offset>`, or run under gdb with FLE_FRUITY_TRAP=1 and use bt):\n");
+        printf("sigengine: C stack of the harness at the stop (backtrace(); lines below are written by backtrace_symbols_fd, so they have no "
+               "\"sigengine:\" prefix; PIE offsets: use `addr2line -f -e <two-native> <offset>`, or run under gdb with FLE_FRUITY_TRAP=1 and use bt):\n");
         fflush(stdout);
         backtrace_symbols_fd(bt, nb2, 1);
     }
 #endif
-    printf("fruity: exit code %d (the codes of harness/wasm/trace_native.c: 134 SIGABRT, 139 SIGSEGV, 135 SIGBUS, 132 SIGILL, 136 SIGFPE, 4 wall time, 3 "
+    printf("sigengine: exit code %d (the codes of harness/wasm/trace_native.c: 134 SIGABRT, 139 SIGSEGV, 135 SIGBUS, 132 SIGILL, 136 SIGFPE, 4 wall time, 3 "
            "entry limit; 6 = named stop of this file)\n",
            code);
     fflush(stdout);
@@ -777,7 +777,7 @@ static void report(const char *reason, int code) {
 static void finish(int code) {
     fflush(stdout);
     if (cfg_trap) {
-        fprintf(stderr, "fruity: FLE_FRUITY_TRAP=1: raising SIGTRAP; under gdb `bt` shows the C stack\n");
+        fprintf(stderr, "sigengine: FLE_FRUITY_TRAP=1: raising SIGTRAP; under gdb `bt` shows the C stack\n");
         raise(SIGTRAP);
     }
     _exit(code);
@@ -872,7 +872,7 @@ static int parse_num(const char *name, uint64_t lo, uint64_t hi, uint64_t *out) 
     errno = 0;
     v = strtoull(s, &end, 10);
     if (errno != 0 || end == s || *end != 0 || v < lo || v > hi) {
-        fprintf(stderr, "fruity: %s=\"%s\" is not a decimal number from %llu to %llu\n", name, s, ULL(lo), ULL(hi));
+        fprintf(stderr, "sigengine: %s=\"%s\" is not a decimal number from %llu to %llu\n", name, s, ULL(lo), ULL(hi));
         return -1;
     }
     *out = v;
@@ -887,7 +887,7 @@ int fruity_precheck(void) {
     unsigned k;
     size_t i;
     if (e && *e && strcmp(e, "0") != 0 && strcmp(e, "1") != 0) {
-        fprintf(stderr, "fruity: FLE_CALL_FRUITY=\"%s\": only unset, empty, 0 or 1 are defined\n", e);
+        fprintf(stderr, "sigengine: FLE_CALL_FRUITY=\"%s\": only unset, empty, 0 or 1 are defined\n", e);
         return -1;
     }
 #ifdef __EMSCRIPTEN__
@@ -899,7 +899,7 @@ int fruity_precheck(void) {
         for (i = 0; i < sizeof others / sizeof others[0]; i++) {
             s = getenv(others[i]);
             if (s && *s) {
-                fprintf(stderr, "fruity: %s is set but FLE_CALL_FRUITY=1 is not: refused (nothing runs)\n", others[i]);
+                fprintf(stderr, "sigengine: %s is set but FLE_CALL_FRUITY=1 is not: refused (nothing runs)\n", others[i]);
                 return -1;
             }
         }
@@ -911,7 +911,7 @@ int fruity_precheck(void) {
     {
         const char *i1 = FLE_TEST_GETENV("FLE_FRUITY_STABLE_SECONDS"), *i2 = FLE_TEST_GETENV("FLE_FRUITY_VIRTUAL_SECONDS");
         if ((i1 && *i1) || (i2 && *i2)) {
-            fprintf(stderr, "fruity: FLE_FRUITY_STABLE_SECONDS / FLE_FRUITY_VIRTUAL_SECONDS need a build with IDLE=1 (build_two_native.sh): refused (nothing runs)\n");
+            fprintf(stderr, "sigengine: FLE_FRUITY_STABLE_SECONDS / FLE_FRUITY_VIRTUAL_SECONDS need a build with IDLE=1 (build_two_native.sh): refused (nothing runs)\n");
             return -1;
         }
     }
@@ -921,7 +921,7 @@ int fruity_precheck(void) {
     s = FLE_TEST_GETENV("FLE_FRUITY_TRAP");
     if (s && *s) {
         if (strcmp(s, "0") != 0 && strcmp(s, "1") != 0) {
-            fprintf(stderr, "fruity: FLE_FRUITY_TRAP=\"%s\": only 0 or 1 are defined\n", s);
+            fprintf(stderr, "sigengine: FLE_FRUITY_TRAP=\"%s\": only 0 or 1 are defined\n", s);
             return -1;
         }
         cfg_trap = (strcmp(s, "1") == 0);
@@ -930,19 +930,19 @@ int fruity_precheck(void) {
     if (s && *s) {
         char *tok, *save = NULL;
         if (strlen(s) >= sizeof stop_buf) {
-            fprintf(stderr, "fruity: FLE_FRUITY_STOP_AT is longer than %zu characters\n", sizeof stop_buf - 1);
+            fprintf(stderr, "sigengine: FLE_FRUITY_STOP_AT is longer than %zu characters\n", sizeof stop_buf - 1);
             return -1;
         }
         snprintf(stop_buf, sizeof stop_buf, "%s", s);
         for (tok = strtok_r(stop_buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             if (n_stop == MAX_STOP_NAMES) {
-                fprintf(stderr, "fruity: FLE_FRUITY_STOP_AT names more than %d APIs\n", MAX_STOP_NAMES);
+                fprintf(stderr, "sigengine: FLE_FRUITY_STOP_AT names more than %d APIs\n", MAX_STOP_NAMES);
                 return -1;
             }
             stop_names[n_stop++] = tok;
         }
         if (n_stop == 0) {
-            fprintf(stderr, "fruity: FLE_FRUITY_STOP_AT=\"%s\" names no API\n", s);
+            fprintf(stderr, "sigengine: FLE_FRUITY_STOP_AT=\"%s\" names no API\n", s);
             return -1;
         }
     }
@@ -962,7 +962,7 @@ int fruity_precheck(void) {
             int reg = 2;
 
             if (n_peek_at == MAX_PEEK) {
-                fprintf(stderr, "fruity: FLE_FRUITY_PEEK_AT names more than %d functions\n", MAX_PEEK);
+                fprintf(stderr, "sigengine: FLE_FRUITY_PEEK_AT names more than %d functions\n", MAX_PEEK);
                 return -1;
             }
             if (colon) {
@@ -971,7 +971,7 @@ int fruity_precheck(void) {
                 if (at) *at++ = 0;
                 reg = strcmp(colon, "rcx") == 0 ? 1 : strcmp(colon, "rdx") == 0 ? 2 : strcmp(colon, "r8") == 0 ? 8 : strcmp(colon, "r9") == 0 ? 9 : -1;
                 if (reg < 0) {
-                    fprintf(stderr, "fruity: FLE_FRUITY_PEEK_AT register must be rcx, rdx, r8 or r9\n");
+                    fprintf(stderr, "sigengine: FLE_FRUITY_PEEK_AT register must be rcx, rdx, r8 or r9\n");
                     return -1;
                 }
             }
@@ -985,7 +985,7 @@ int fruity_precheck(void) {
     for (k = 0; k < 3; k++) {
         if (find_fn(FRUITY_STUB_VA(k)) != stubs[k]) {
             fprintf(stderr,
-                    "fruity: the dispatch table has no row %#llx -> fruity_host_slot%u: this binary was not linked from a common.c merged with "
+                    "sigengine: the dispatch table has no row %#llx -> fruity_host_slot%u: this binary was not linked from a common.c merged with "
                     "lift/harness/fruity-rows.txt (build it with FLE_CALL_FRUITY=1 through lift/harness/a4-multi.sh, or FRUITY_ROWS=... for gen_two.sh and "
                     "FRUITY=1 for build_two_native.sh); nothing runs\n",
                     ULL(FRUITY_STUB_VA(k)), k);
@@ -1003,10 +1003,10 @@ static void exit_sequence(uint64_t instance) {
     char nb[160];
 
     if (!instance || !peek(instance, &vt, 8) || !peek(vt, &s0, 8)) {
-        printf("fruity: exit: the instance is not readable: instance->vtable[0] is not called\n");
+        printf("sigengine: exit: the instance is not readable: instance->vtable[0] is not called\n");
         return;
     }
-    printf("fruity: exit: calling instance->vtable[0] slot0=%#llx (%s) with rcx=instance %#llx\n", ULL(s0), func_name(s0, nb, sizeof nb), ULL(instance));
+    printf("sigengine: exit: calling instance->vtable[0] slot0=%#llx (%s) with rcx=instance %#llx\n", ULL(s0), func_name(s0, nb, sizeof nb), ULL(instance));
     fflush(stdout);
     if (fle_thread_set_trace) fle_thread_set_trace(fle_win_api_trace_on());
     if (fle_thread_trace_table) fle_thread_trace_table();
@@ -1015,7 +1015,7 @@ static void exit_sequence(uint64_t instance) {
     rax2 = fle_call_guest(s0, instance, 0, 0, 0);
     active = 0;
     if (fle_thread_set_trace) fle_thread_set_trace(0);
-    printf("fruity: exit: instance->vtable[0] RETURNED (rax=%#llx) after %llu lifted entries\n", ULL(rax2), ULL(trace_call_count() - calls_at_start));
+    printf("sigengine: exit: instance->vtable[0] RETURNED (rax=%#llx) after %llu lifted entries\n", ULL(rax2), ULL(trace_call_count() - calls_at_start));
     fflush(stdout);
 }
 
@@ -1027,53 +1027,53 @@ int fruity_run(uint64_t entry_sp) {
     void (*fn)(void);
     char nb[160];
     if (!cfg_on) return 0;
-    printf("fruity: DllMain returned (the report above is its report). Stage 1: calling CreateFruityInstance as FL64.exe does "
+    printf("sigengine: DllMain returned (the report above is its report). Stage 1: calling CreateFruityInstance as FL64.exe does "
            "(docs/investigations/host-engine-boundary.md 5.1 #10)\n");
     if (nimgs < 1) {
-        printf("fruity: no image was registered (fruity_add_image); nothing to call\n");
+        printf("sigengine: no image was registered (fruity_add_image); nothing to call\n");
         return 2;
     }
     call_va = export_va(imgs[0].base, imgs[0].size, "CreateFruityInstance", &ord);
     if (!call_va) {
-        printf("fruity: the PE export table of the image at %#llx has no (non-forwarded) CreateFruityInstance\n", ULL(imgs[0].base));
+        printf("sigengine: the PE export table of the image at %#llx has no (non-forwarded) CreateFruityInstance\n", ULL(imgs[0].base));
         return 2;
     }
     fn = find_fn(call_va);
     if (!fn && !fle_dispatch_has(call_va)) {
-        printf("fruity: CreateFruityInstance %#llx is not a row of fle_dispatch_table (not a lifted function entry)\n", ULL(call_va));
+        printf("sigengine: CreateFruityInstance %#llx is not a row of fle_dispatch_table (not a lifted function entry)\n", ULL(call_va));
         return 2;
     }
-    printf("fruity: CreateFruityInstance: export ordinal %u, va %#llx (PE export table of the image at %#llx)\n", ord, ULL(call_va), ULL(imgs[0].base));
+    printf("sigengine: CreateFruityInstance: export ordinal %u, va %#llx (PE export table of the image at %#llx)\n", ord, ULL(call_va), ULL(imgs[0].base));
     if (fruity_host_make(&host, FLE_VIRTUAL_DLL_PATH) != 0) {
-        printf("fruity: cannot build the host object (engine path \"%s\")\n", FLE_VIRTUAL_DLL_PATH);
+        printf("sigengine: cannot build the host object (engine path \"%s\")\n", FLE_VIRTUAL_DLL_PATH);
         return 2;
     }
     {
         uint64_t vt = fle_ld(host.obj + FRUITY_OFF_VTABLE, 8);
-        printf("fruity: host object at %#llx (0x%x bytes): vtable=%#llx [slot0=%#llx slot1=%#llx slot2=%#llx] version=%llu flags=%#llx +0x10=%#llx\n",
+        printf("sigengine: host object at %#llx (0x%x bytes): vtable=%#llx [slot0=%#llx slot1=%#llx slot2=%#llx] version=%llu flags=%#llx +0x10=%#llx\n",
                ULL(host.obj), FRUITY_HOST_SIZE, ULL(vt), ULL(fle_ld(vt, 8)), ULL(fle_ld(vt + 8, 8)), ULL(fle_ld(vt + 16, 8)),
                ULL(fle_ld(host.obj + FRUITY_OFF_VERSION, 4)), ULL(fle_ld(host.obj + FRUITY_OFF_FLAGS, 4)), ULL(fle_ld(host.obj + FRUITY_OFF_QWORD10, 8)));
-        printf("fruity:   +0x18 name=%#llx \"%s\"  +0x20=%#llx \"%s\"  +0x28=%#llx \"%s\"  +0x30 base directory=%#llx \"%s\" (buffer 0x%x bytes)\n",
+        printf("sigengine:   +0x18 name=%#llx \"%s\"  +0x20=%#llx \"%s\"  +0x28=%#llx \"%s\"  +0x30 base directory=%#llx \"%s\" (buffer 0x%x bytes)\n",
                ULL(fle_ld(host.obj + FRUITY_OFF_NAME, 8)), (const char *)(uintptr_t)fle_ld(host.obj + FRUITY_OFF_NAME, 8),
                ULL(fle_ld(host.obj + FRUITY_OFF_STR2, 8)), (const char *)(uintptr_t)fle_ld(host.obj + FRUITY_OFF_STR2, 8),
                ULL(fle_ld(host.obj + FRUITY_OFF_STR3, 8)), (const char *)(uintptr_t)fle_ld(host.obj + FRUITY_OFF_STR3, 8),
                ULL(fle_ld(host.obj + FRUITY_OFF_BASEDIR, 8)), (const char *)(uintptr_t)fle_ld(host.obj + FRUITY_OFF_BASEDIR, 8), FRUITY_BASEDIR_CAP);
     }
     if (R[4] != entry_sp) {
-        printf("fruity: note: R[4] after DllMain is %#llx, not the %#llx it had before the entry call; the call uses the latter\n", ULL(R[4]),
+        printf("sigengine: note: R[4] after DllMain is %#llx, not the %#llx it had before the entry call; the call uses the latter\n", ULL(R[4]),
                ULL(entry_sp));
         R[4] = entry_sp;
     }
-    if (fle_callback_depth() != 0) printf("fruity: note: fle_call_guest nesting depth is %u before the call (frames of an earlier callback were discarded)\n", fle_callback_depth());
+    if (fle_callback_depth() != 0) printf("sigengine: note: fle_call_guest nesting depth is %u before the call (frames of an earlier callback were discarded)\n", fle_callback_depth());
     instance_slot = 0; /* FL64.exe's `instance` variable is zeroed before the call (0x14000764d) */
     calls_at_start = trace_call_count();
     distinct_at_start = trace_distinct_count();
     depth_at_start = trace_depth();
-    printf("fruity: before the call: functions executed (distinct) %llu, entries %llu, shadow depth %zu (frames left over from DllMain's longjmps)\n",
+    printf("sigengine: before the call: functions executed (distinct) %llu, entries %llu, shadow depth %zu (frames left over from DllMain's longjmps)\n",
            ULL(distinct_at_start), ULL(calls_at_start), depth_at_start);
-    printf("fruity: limits: %llu lifted entries, %llu s wall%s%s%s\n", ULL(cfg_max_calls), ULL(cfg_seconds), n_stop ? ", named stop at: " : "",
+    printf("sigengine: limits: %llu lifted entries, %llu s wall%s%s%s\n", ULL(cfg_max_calls), ULL(cfg_seconds), n_stop ? ", named stop at: " : "",
            n_stop ? stop_names[0] : "", n_stop > 1 ? ", ..." : "");
-    printf("fruity: calling %s(rcx=%#llx, rdx=%#llx, r8=host %#llx, r9=&instance %#llx) with rsp=%#llx\n", func_name(call_va, nb, sizeof nb),
+    printf("sigengine: calling %s(rcx=%#llx, rdx=%#llx, r8=host %#llx, r9=&instance %#llx) with rsp=%#llx\n", func_name(call_va, nb, sizeof nb),
            ULL(FRUITY_CALL_RCX), ULL(FRUITY_CALL_RDX), ULL(host.obj), ULL((uint64_t)(uintptr_t)&instance_slot), ULL(R[4]));
     fflush(stdout);
 
@@ -1108,30 +1108,30 @@ int fruity_run(uint64_t entry_sp) {
     trace_limit_hook = NULL;
 
     eax = (int32_t)(uint32_t)rax;
-    printf("fruity: rax=%#llx instance=%#llx\n", ULL(rax), ULL(instance_slot));
-    printf("fruity: CreateFruityInstance RETURNED (eax=%d) after %llu lifted entries\n", eax, ULL(trace_call_count() - calls_at_start));
+    printf("sigengine: rax=%#llx instance=%#llx\n", ULL(rax), ULL(instance_slot));
+    printf("sigengine: CreateFruityInstance RETURNED (eax=%d) after %llu lifted entries\n", eax, ULL(trace_call_count() - calls_at_start));
     if ((eax & ~2) == 0) {
         exit_sequence(instance_slot);
     } else if (eax == -2) {
-        printf("fruity: FL64.exe would show MessageBoxA \"Verification error\" for -2 (0x140007791-0x1400077aa; a reading). Not done\n");
+        printf("sigengine: FL64.exe would show MessageBoxA \"Verification error\" for -2 (0x140007791-0x1400077aa; a reading). Not done\n");
     } else {
-        printf("fruity: FL64.exe does nothing for this return value (0x140007789-0x140007794; a reading)\n");
+        printf("sigengine: FL64.exe does nothing for this return value (0x140007789-0x140007794; a reading)\n");
     }
     if (instance_slot) {
         uint64_t vt = 0, s0 = 0;
         if (peek(instance_slot, &vt, 8)) {
-            printf("fruity: instance->vtable=%#llx", ULL(vt));
+            printf("sigengine: instance->vtable=%#llx", ULL(vt));
             if (peek(vt, &s0, 8)) printf(" slot0=%#llx (%s)", ULL(s0), func_name(s0, nb, sizeof nb));
             printf("\n");
         } else {
-            printf("fruity: instance %#llx is not readable\n", ULL(instance_slot));
+            printf("sigengine: instance %#llx is not readable\n", ULL(instance_slot));
         }
     }
     if (fle_win_process_ended) {   /* decision 0222: FL64.exe ends here, and the system destroys the windows the application left (fle_win.c) */
         uint32_t before = fle_win_visible_toplevel_count ? fle_win_visible_toplevel_count() : 0;
 
         fle_win_process_ended();
-        printf("fruity: the process ended: visible top-level windows %u before, %u after the system destroyed the windows the application left\n", before, fle_win_visible_toplevel_count ? fle_win_visible_toplevel_count() : 0);
+        printf("sigengine: the process ended: visible top-level windows %u before, %u after the system destroyed the windows the application left\n", before, fle_win_visible_toplevel_count ? fle_win_visible_toplevel_count() : 0);
     }
     print_host_log();
     fflush(stdout);

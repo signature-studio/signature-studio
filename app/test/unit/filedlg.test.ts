@@ -20,7 +20,7 @@ import {
   type FileDlgRequest,
   type PickedFile,
 } from '../../src/engine/filedlg.ts';
-import { FruityEngine } from '../../src/engine/fruity.ts';
+import { SigEngine } from '../../src/engine/sig-engine.ts';
 import type { ToWorker } from '../../src/engine/protocol.ts';
 import { buildPack } from '../../src/bundle/pack.ts';
 import { hostPackFromBytes } from '../../src/engine/hostfiles.ts';
@@ -340,7 +340,7 @@ describe('the protocol between the page and the Worker', () => {
     }
   }
   const g = globalThis as unknown as { Worker?: unknown };
-  const manifest = { engine: { kind: 'emscripten-fruity-v1', env: {} } } as never;
+  const manifest = { engine: { kind: 'signature-studio-v1', env: {} } } as never;
   const assets = {
     module: {} as WebAssembly.Module,
     seed: new Uint8Array(0),
@@ -420,7 +420,7 @@ describe('the protocol between the page and the Worker', () => {
       g.Worker = saved;
     }
   });
-  it('FruityEngine: file dialog host hook is optional; pollSaved is null for an engine without the export', async () => {
+  it('SigEngine: file dialog host hook is optional; pollSaved is null for an engine without the export', async () => {
     const mk = (withDlg: boolean) => {
       const host = {
         mark: () => undefined,
@@ -434,7 +434,7 @@ describe('the protocol between the page and the Worker', () => {
         schema: 1,
         bundle: { name: 'f', version: '1' },
         engine: {
-          kind: 'emscripten-fruity-v1',
+          kind: 'signature-studio-v1',
           wasm: { url: '/e', size: 1, sha256: 'a'.repeat(64), compression: 'identity' },
           args: [],
           env: {},
@@ -444,7 +444,7 @@ describe('the protocol between the page and the Worker', () => {
         dllPack: null,
       };
       return WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])).then((module) =>
-        FruityEngine.create(
+        SigEngine.create(
           m as never,
           { module, seed: hostPackFromBytes(buildPack([])), dll: hostPackFromBytes(buildPack([])) },
           host,

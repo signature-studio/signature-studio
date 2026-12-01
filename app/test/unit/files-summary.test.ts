@@ -29,7 +29,7 @@ const rec = (sid: string, seq: number, f: unknown, ua = 'Firefox/159.0'): string
       sid,
       seq,
       reason: seq ? 'periodic' : 'first-idle',
-      bundle: { name: 'fl', version: '1', engineKind: 'emscripten-fruity-v1', standIn: false },
+      bundle: { name: 'fl', version: '1', engineKind: 'signature-studio-v1', standIn: false },
       startup: { firstIdleSeconds: 11 },
       ui: { updates: { total: 9, recent10s: { n: 9, perSecond: 60, intervalP95Ms: 20 } } },
       audio: { underruns: null },

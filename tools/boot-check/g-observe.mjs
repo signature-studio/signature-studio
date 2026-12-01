@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from './cdp.mjs';
 
-const BUNDLE = 'fl-engine-ci-0363b050';
+const BUNDLE = 'ss-engine-ci-0363b050';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
 const appDir = path.join(repo, 'app');
@@ -69,7 +69,7 @@ async function main() {
     fs.mkdirSync(assets);
     fs.symlinkSync(bundleDir, path.join(assets, BUNDLE));
     fs.copyFileSync(path.join(bundleDir, 'manifest.json'), path.join(assets, 'manifest.json'));
-    process.env.FL_ASSETS_DIR = assets;
+    process.env.SS_ASSETS_DIR = assets;
 
     const vite = await import(pathToFileURL(createRequire(path.join(appDir, 'package.json')).resolve('vite')).href);
     const port = await freePort();

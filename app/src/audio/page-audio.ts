@@ -1,4 +1,4 @@
-// The page's side of the audio output (decision 0175; always on since decision 0211 and decision 0243). It owns the AudioContext, the 'fle-out' AudioWorkletNode and the SharedArrayBuffer ring, hands the ring to the engine Worker
+// The page's side of the audio output (decision 0175; always on since decision 0211 and decision 0243). It owns the AudioContext, the 'ss-out' AudioWorkletNode and the SharedArrayBuffer ring, hands the ring to the engine Worker
 // (worker-hook.ts) and keeps the numbers the worklet and the engine report. It never changes what the engine writes into the ring: the worklet plays the frames as they are.
 import {
   DATA_OFFSET,
@@ -317,7 +317,7 @@ export class PageAudio {
       this.changed();
       void this.resume('start');
       await ctx.audioWorklet.addModule(this.opts.workletUrl);
-      const node = new AudioWorkletNode(ctx, 'fle-out', {
+      const node = new AudioWorkletNode(ctx, 'ss-out', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2],

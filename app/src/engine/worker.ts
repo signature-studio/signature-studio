@@ -1,7 +1,7 @@
 // The engine Worker (module worker). Owns the engine instance. The lifted FL engine runs in Module(). The runtime composes the windows into one picture of the screen (decision 0223). Since C-2 this Worker only
 // composes: it says to the render Worker (render-worker.ts, over a MessagePort) that the picture changed, and that Worker draws it from the engine's shared memory (desk-link.ts is the handshake). The page gets no pixel and knows no window.
 // Input arrives through a SharedArrayBuffer ring (input/ring.ts), the cursor and the title as small messages.
-import { classifyEngineError, FruityEngine, type FruityHost } from './fruity.ts';
+import { classifyEngineError, SigEngine, type EngineHost } from './sig-engine.ts';
 import { hostPackFromBytes } from './hostfiles.ts';
 import { parseOpenUrl } from './open-url.ts';
 import { webView2Message } from './webview2-log.ts';
@@ -47,7 +47,7 @@ const mark = (name: string, detail?: Record<string, unknown>): void =>
 const LAZY_TIMEOUT_MS = 120000;
 /** Issue #1341: the engine's line for the read of a real module's image (harness/two/main_two.c): the file name and whether the guest asked for it */
 const IMAGE_READ = /^image-read: (.+) requested=([01]) /;
-let fruity: FruityEngine | null = null;
+let fruity: SigEngine | null = null;
 let driver: IdleDriver | null = null;
 /** Issue #1383: the saved HKCU tree of the virtual registry (regstore.ts); null when the browser keeps none */
 let regState: RegState | null = null;
@@ -178,7 +178,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
   regState = await openRegState(log);
   mark('reg_state', { saved: regState.saved.length, bytes: regState.bytes });
   recentList = recentListOf(regState.saved);
-  const host: FruityHost = {
+  const host: EngineHost = {
     regSaved: () => regState?.saved ?? null,
     regPut: (record) => {
       regState?.put(record);
@@ -187,7 +187,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
     stdout: (line) => pushLog('out', line),
     stderr: (line) => {
       pushLog('err', line);
-      if (line.trim() === 'fle: restart-requested') restartRequested = true;
+      if (line.trim() === 'ss: restart-requested') restartRequested = true;
       const r = IMAGE_READ.exec(line); // Issue #1341: the read of a real module's image, with the page's time (the line's own clock is the engine's)
       if (r) mark('image_read', { name: r[1], requested: r[2] === '1' });
       const openUrl = parseOpenUrl(line);
@@ -235,7 +235,7 @@ async function init(m: Extract<ToWorker, { cmd: 'init' }>): Promise<void> {
         onWait: (path, ms) => mark('lazy_wait', { path, ms: Math.round(ms) }),
       }),
   );
-  fruity = await FruityEngine.create(m.manifest, { module: m.assets.module, seed: seedPack, dll: dllPack, lazy }, host);
+  fruity = await SigEngine.create(m.manifest, { module: m.assets.module, seed: seedPack, dll: dllPack, lazy }, host);
   fruity.runtime.setWebView2Handler((ev: Omit<Extract<FromWorker, { t: 'webview2-op' }>, 't'>) => {
     activeWebView2Ids.add(ev.id);
     post({ t: 'webview2-op', ...ev });
@@ -806,7 +806,7 @@ function onExitRequest(): void {
   mark('exit_request', { lid });
 }
 
-async function startFruity(f: FruityEngine): Promise<void> {
+async function startFruity(f: SigEngine): Promise<void> {
   mark('engine_start');
   const result = await f.run();
   runEnded = true;
@@ -1162,7 +1162,7 @@ function deskPoll(): void {
 }
 
 /** #1392: the picture of a cursor the guest loaded from one of its modules or made with CreateIconIndirect, read now (before the osstate that names the handle, which is posted when the key changes: a handle number can be made again for another cursor, so it is not kept) */
-function sendCursorPicture(f: FruityEngine, handle: number, shared: boolean): void {
+function sendCursorPicture(f: SigEngine, handle: number, shared: boolean): void {
   const p = f.cursorPicture(handle);
   if (p === null) {
     post({ t: 'cursorpic', handle, why: 'this engine build has no cursor picture export', picture: null });

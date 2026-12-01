@@ -30,7 +30,7 @@ for d in h mod fle rt; do
   for o in lift/out-app/obj/$d/*.o; do set -- "$@" "$o"; done
 done
 emcc "@lift/out-base/link.rsp" "@lift/out-app/exports.rsp" "$@" || fail "link"
-[ -f lift/out-base/web/flengine6.wasm ] || fail "link: no lift/out-base/web/flengine6.wasm"
+[ -f lift/out-base/web/sigengine.wasm ] || fail "link: no lift/out-base/web/sigengine.wasm"
 
 # 2. wasm-opt of the C part (the arguments of fe-build's wasm-opt stage, under lift/out-base/)
 sed 's|lift/out-app/web/|lift/out-base/web/|g' lift/harness/web/wasm-opt-c.cmd > lift/out-base/wasm-opt-c.cmd || fail "wasm-opt-c.cmd"
@@ -60,5 +60,5 @@ ver=$(sha256sum lift/out-base/web/engine.wasm | cut -c1-12) || fail "sha256 of t
 set -- node app/scripts/pack-assets.mjs --version "$ver"
 while IFS= read -r line; do set -- "$@" "$line"; done < lift/out-base/pack.args
 "$@" > lift/out-base/bundle.log 2>&1 || fail "bundle (see lift/out-base/bundle.log)"
-[ -f lift/out-base/bundle/raw/fl-Oz/manifest.json ] || fail "bundle: no manifest"
-echo "make-base: lift/out-base/bundle/raw/fl-Oz (GLOBAL_BASE 268435456, INITIAL_MEMORY 671088640, engine.wasm sha256 $ver...)"
+[ -f lift/out-base/bundle/raw/ss-Oz/manifest.json ] || fail "bundle: no manifest"
+echo "make-base: lift/out-base/bundle/raw/ss-Oz (GLOBAL_BASE 268435456, INITIAL_MEMORY 671088640, engine.wasm sha256 $ver...)"

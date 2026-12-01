@@ -86,7 +86,7 @@ describe('worker start diagnostics (decision 0189)', () => {
     expect(isWorkerScriptName('http://h/static/worker-DrJewceX.js')).toBe(true);
     expect(isWorkerScriptName('http://h/src/engine/worker.ts?worker_file&type=module')).toBe(true);
     expect(isWorkerScriptName('http://h/static/index-1.js')).toBe(false);
-    expect(isWorkerScriptName('http://h/static/fle-out.worklet-B_LXwIiH.js')).toBe(false);
+    expect(isWorkerScriptName('http://h/static/ss-out.worklet-B_LXwIiH.js')).toBe(false);
   });
   it("GUARD: client.ts creates the Worker with `new Worker(new URL('./worker.ts', import.meta.url), …)` as ONE expression (Vite bundles the Worker only in that form; a URL kept in a variable is emitted as an asset `worker-*.ts` and the Worker never starts)", () => {
     const src = readFileSync(new URL('../../src/engine/client.ts', import.meta.url), 'utf8');
@@ -95,14 +95,14 @@ describe('worker start diagnostics (decision 0189)', () => {
 });
 
 describe('EngineClient: a plain Worker event is reported as before and then diagnosed', () => {
-  const g = globalThis as unknown as { Worker?: unknown; fetch?: unknown; __flWorkerStartFailure?: unknown };
+  const g = globalThis as unknown as { Worker?: unknown; fetch?: unknown; __ssWorkerStartFailure?: unknown };
   const saved = { Worker: g.Worker, fetch: g.fetch };
   afterEach(() => {
     g.Worker = saved.Worker;
     g.fetch = saved.fetch;
-    delete g.__flWorkerStartFailure;
+    delete g.__ssWorkerStartFailure;
   });
-  const manifest = { engine: { kind: 'emscripten-fruity-v1', env: {} } } as unknown as Manifest;
+  const manifest = { engine: { kind: 'signature-studio-v1', env: {} } } as unknown as Manifest;
   const assets = {
     module: {} as WebAssembly.Module,
     seed: new Uint8Array(0),
@@ -115,7 +115,7 @@ describe('EngineClient: a plain Worker event is reported as before and then diag
       onerror: ((e: unknown) => void) | null = null;
       onmessageerror: unknown = null;
       constructor(_url: unknown, opts: unknown) {
-        if ((opts as { name?: string }).name === 'fl-engine') workers.push(this);
+        if ((opts as { name?: string }).name === 'ss-engine') workers.push(this);
       }
       postMessage(): void {
         /* nothing */
@@ -147,7 +147,7 @@ describe('EngineClient: a plain Worker event is reported as before and then diag
     const { errors, logs } = await run({ message: '', filename: '', lineno: 0 });
     expect(errors).toEqual(['worker: the engine Worker raised an error (:0)']);
     expect(logs.filter((l) => l.startsWith('worker start failure diagnostics: '))).toHaveLength(1);
-    expect(g.__flWorkerStartFailure).toBeTruthy();
+    expect(g.__ssWorkerStartFailure).toBeTruthy();
   });
   it('an event with a message is not diagnosed', async () => {
     const { errors, logs } = await run({ message: 'Uncaught boom', filename: 'worker.js', lineno: 3 });

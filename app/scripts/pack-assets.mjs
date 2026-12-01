@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Builds an engine BUNDLE directory: manifest.json, the engine wasm, the emscripten glue, the seed pack (the guest's virtual files, FLSEEDP1) and the DLL pack,
+// Builds an engine BUNDLE directory: manifest.json, the engine wasm, the emscripten glue, the seed pack (the guest's virtual files, SSSEEDP1) and the DLL pack,
 // with SHA-256s, and the brotli-compressed form of each of the four files. It never uploads anything and never needs credentials.
 //
 //   node scripts/pack-assets.mjs --out DIR --name NAME --version VER --engine-wasm FILE --glue FILE --seed-pack FILE --dll-dir DIR --host-files emscripten-X.Y.Z --args "/data/FLEngine_x64.dll /data/mod1.dll:/data/mod2.dll"
-//        [--env K=V]... [--root /data] [--fruity-hints first=49,stop=55,variant=Oz] [--stop-note "TEXT CONTAINED IN THE ENGINE'S STOP MESSAGE=>NOTE"]... [--lazy-dll FILE]... [--lazy-file SRC=PATH]... [--brotli-quality 5] [--lazy-quality 6] [--cache-dir DIR|off] [--jobs N] [--prefix KEY_PREFIX] [--description TEXT]
+//        [--env K=V]... [--root /data] [--engine-hints first=49,stop=55,variant=Oz] [--stop-note "TEXT CONTAINED IN THE ENGINE'S STOP MESSAGE=>NOTE"]... [--lazy-dll FILE]... [--lazy-file SRC=PATH]... [--brotli-quality 5] [--lazy-quality 6] [--cache-dir DIR|off] [--jobs N] [--prefix KEY_PREFIX] [--description TEXT]
 //   scripts/build-engine-bundle.sh calls it (decision 0137). --glue is the emscripten ES module flengine6.js (-sMODULARIZE=1 -sEXPORT_ES6=1) linked with -sFILESYSTEM=0 by the Emscripten named in --host-files (decision 0221: the page
-//   answers the engine's file reads from the pack bytes). --seed-pack is an FLSEEDP1 pack (app/scripts/pack-seed.mjs), --dll-dir the engine and module DLLs (packed as flpack1: pack path = file name).
+//   answers the engine's file reads from the pack bytes). --seed-pack is an SSSEEDP1 pack (app/scripts/pack-seed.mjs), --dll-dir the engine and module DLLs (packed as sspack1: pack path = file name).
 //   --stop-note texts are shown by the UI when the engine's stop message contains the text before `=>` (repeatable). The engine wasm must export the desktop compositor (fle_desk_compose, fle_desk_resync): the page shows
 //   the engine through it and has no other way (decision 0223).
 //   --lazy-dll FILE (repeatable, Issue #1314): a file of --dll-dir that the page downloads AFTER the engine has started. It is not in the DLL pack; the manifest names it under `lazy` with its path under the
@@ -16,7 +16,7 @@
 // The layout is the bucket's: br/<KEY_PREFIX>/<file> is each of the four files brotli-compressed, to be uploaded under the key <KEY_PREFIX>/<file> with Content-Encoding br;
 // raw/<KEY_PREFIX>/manifest.json is the manifest (no encoding). SHA256SUMS lists every file of the directory. Nothing else is written.
 // The keys are <KEY_PREFIX>/<base>.<12 hex of sha256>.<ext>, so `aws s3 sync out/br s3://BUCKET/` and `aws s3 cp out/raw/PREFIX/manifest.json s3://BUCKET/PREFIX/` put the bundle in place.
-// FL_ASSETS_DIR=<DIR>/.. (the parent of PREFIX, see README) serves them at /assets/ for `npm run dev` and `npm run preview`.
+// SS_ASSETS_DIR=<DIR>/.. (the parent of PREFIX, see README) serves them at /assets/ for `npm run dev` and `npm run preview`.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -300,11 +300,11 @@ if (!isMainThread) {
       throw new Error(
         'this engine wasm does not export the desktop compositor (fle_desk_compose, fle_desk_resync): build the runtime with fle_desk.c',
       );
-    // a seed pack in the FLSEEDP1 format (app/scripts/pack-seed.mjs, decision 0134): named in the manifest as it is
+    // a seed pack in the SSSEEDP1 format (app/scripts/pack-seed.mjs, decision 0134): named in the manifest as it is
     const magic = fs.readFileSync(seedFile).subarray(0, 8).toString('latin1');
-    if (magic !== 'FLSEEDP1') throw new Error(`${seedFile} is not an FLSEEDP1 pack (magic ${JSON.stringify(magic)})`);
+    if (magic !== 'SSSEEDP1') throw new Error(`${seedFile} is not an SSSEEDP1 pack (magic ${JSON.stringify(magic)})`);
 
-    const hints = parseKv(args['fruity-hints']);
+    const hints = parseKv(args['engine-hints']);
     const stopNotes = [];
     for (const t of args['stop-note'] ?? []) {
       const j = t.indexOf('=>');
@@ -331,7 +331,7 @@ if (!isMainThread) {
 
     const tmp = path.join(out, '.tmp');
     fs.mkdirSync(tmp, { recursive: true });
-    const dllPackPath = path.join(tmp, 'dll.flpack');
+    const dllPackPath = path.join(tmp, 'dll.sspack');
     fs.writeFileSync(dllPackPath, buildPack(dllFiles));
 
     const tasks = [];
@@ -344,8 +344,8 @@ if (!isMainThread) {
     };
 
     const wasmIdx = queueEmit(wasmSrc, 'engine', 'wasm', false);
-    const seedIdx = queueEmit(seedFile, 'seed', 'flpack', false);
-    const dllIdx = queueEmit(dllPackPath, 'dll', 'flpack', false);
+    const seedIdx = queueEmit(seedFile, 'seed', 'sspack', false);
+    const dllIdx = queueEmit(dllPackPath, 'dll', 'sspack', false);
     const lazyMeta = [];
     for (const n of lazyNames) {
       const ext = path.extname(n);
@@ -386,15 +386,15 @@ if (!isMainThread) {
         : {}),
       ...(stopNotes.length ? { stopNotes } : {}),
     };
-    const seedPack = { ...emitted[seedIdx].ref, format: 'flseedp1' };
-    const dllPack = { ...emitted[dllIdx].ref, format: 'flpack1' };
+    const seedPack = { ...emitted[seedIdx].ref, format: 'ssseedp1' };
+    const dllPack = { ...emitted[dllIdx].ref, format: 'sspack1' };
     const lazy = lazyMeta.map((m) => ({ name: m.name, path: m.path, ...emitted[m.idx].ref }));
 
     const manifest = {
       schema: 1,
       bundle: { name, version, created: new Date().toISOString(), ...(description ? { description } : {}) },
       engine: {
-        kind: 'emscripten-fruity-v1',
+        kind: 'signature-studio-v1',
         wasm,
         args: args.args.split(/\s+/).filter(Boolean),
         env: args.env,

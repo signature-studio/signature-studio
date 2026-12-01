@@ -23,13 +23,13 @@ describe('external browser URL validation and ShellExecute marker parser', () =>
     expect(isSafeExternalUrl(`https://example.com/${'a'.repeat(2100)}`)).toBeNull();
   });
 
-  it('parses fle-open-url stderr lines with or without [err] prefix', () => {
-    expect(parseOpenUrl('fle-open-url: https://forum.image-line.com/')).toBe('https://forum.image-line.com/');
-    expect(parseOpenUrl('[err] fle-open-url: https://www.image-line.com/support/')).toBe(
+  it('parses ss-open-url stderr lines with or without [err] prefix', () => {
+    expect(parseOpenUrl('ss-open-url: https://forum.image-line.com/')).toBe('https://forum.image-line.com/');
+    expect(parseOpenUrl('[err] ss-open-url: https://www.image-line.com/support/')).toBe(
       'https://www.image-line.com/support/',
     );
-    expect(parseOpenUrl('fle-open-url: javascript:alert(1)')).toBeNull();
-    expect(parseOpenUrl('fle-open-url: file://C:/Windows/cmd.exe')).toBeNull();
+    expect(parseOpenUrl('ss-open-url: javascript:alert(1)')).toBeNull();
+    expect(parseOpenUrl('ss-open-url: file://C:/Windows/cmd.exe')).toBeNull();
     expect(parseOpenUrl('fle: ShellExecuteW NOT CARRIED OUT')).toBeNull();
   });
 });

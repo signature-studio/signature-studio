@@ -10,7 +10,7 @@ import { absoluteRect, childrenOfClass } from './dump.mjs';
 
 export const CANVAS = '#desktop canvas[data-desk="1"]';
 export const SCREEN_LIMIT = { min: [640, 480], max: [7680, 4320] };
-export const FACE = 'iframe[data-fl-webview2]';
+export const FACE = 'iframe[data-ss-webview2]';
 
 /** the page's state: the device pixel ratio, the viewport (CSS px), the canvas (device px and CSS px), the room (CSS px), the guest's screen, the engine state, the presenter's mode and count */
 export async function deskInfo(page) {
@@ -265,7 +265,7 @@ export const VISIBLE_CHECK = `(() => {
   const holders = new Set();
   for (let e = canvas ? canvas.parentElement : null; e && e !== document.body; e = e.parentElement) holders.add(e);
   const faceParts = new Set();
-  for (const f of document.querySelectorAll('iframe[data-fl-webview2]')) { faceParts.add(f); if (f.parentElement) faceParts.add(f.parentElement); }
+  for (const f of document.querySelectorAll('iframe[data-ss-webview2]')) { faceParts.add(f); if (f.parentElement) faceParts.add(f.parentElement); }
   const others = [];
   const allowed = [];
   let faces = 0;

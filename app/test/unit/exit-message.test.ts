@@ -91,8 +91,8 @@ describe('engineExitMessage: which line says why', () => {
     expect(
       engineExitMessage(
         [
-          'fruity: == stop: SIGABRT (runtime abort, see runtime message)',
-          'fruity: runtime message: fle: CreateFileW: not modelled',
+          'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
+          'sigengine: runtime message: fle: CreateFileW: not modelled',
         ],
         info,
       ),
@@ -103,36 +103,38 @@ describe('engineExitMessage: which line says why', () => {
         info,
       ),
     ).toBe('fle: A: why');
-    expect(engineExitMessage(['[err] fruity: runtime message: fle: B: why'], info)).toBe('fle: B: why');
+    expect(engineExitMessage(['[err] sigengine: runtime message: fle: B: why'], info)).toBe('fle: B: why');
   });
   it('a runtime message wins over a "fle:" line printed after it', () => {
-    expect(engineExitMessage(['fruity: runtime message: fle: first: why', '[err] fle: later: noise'], info)).toBe(
+    expect(engineExitMessage(['sigengine: runtime message: fle: first: why', '[err] fle: later: noise'], info)).toBe(
       'fle: first: why',
     );
   });
   it('the LAST runtime message of the log is the one', () => {
-    expect(engineExitMessage(['fruity: runtime message: old', 'x', 'fruity: runtime message: new'], info)).toBe('new');
+    expect(engineExitMessage(['sigengine: runtime message: old', 'x', 'sigengine: runtime message: new'], info)).toBe(
+      'new',
+    );
   });
   it('without it: the last "fle:" or "limit:" line, then the stop line, then the trap\'s first line; else null', () => {
-    expect(engineExitMessage(['fle: first', 'noise', '[err] fle: second: why', 'fruity: exit code 134'], info)).toBe(
+    expect(engineExitMessage(['fle: first', 'noise', '[err] fle: second: why', 'sigengine: exit code 134'], info)).toBe(
       'fle: second: why',
     );
     expect(engineExitMessage(['limit: out of memory', 'x'], info)).toBe('limit: out of memory');
-    expect(engineExitMessage(['x', 'fruity: == stop: SIGSEGV'], info)).toBe('== stop: SIGSEGV');
+    expect(engineExitMessage(['x', 'sigengine: == stop: SIGSEGV'], info)).toBe('== stop: SIGSEGV');
     expect(engineExitMessage(['x'], { reason: 'trap', code: 1, message: 'RuntimeError: unreachable\n at f' })).toBe(
       'RuntimeError: unreachable',
     );
     expect(engineExitMessage(['x'], info)).toBeNull();
     expect(engineExitMessage([], null)).toBeNull();
-    expect(engineExitMessage(['fruity: runtime message: '], info)).toBeNull();
+    expect(engineExitMessage(['sigengine: runtime message: '], info)).toBeNull();
   });
   it('the import of the thunk and the guest return address of the stop report are added in brackets; the import only when the message does not name the API', () => {
     const rep = [
-      'fruity: == stop: SIGABRT (runtime abort, see runtime message)',
-      'fruity: runtime message: fle: unsupported instruction at 0x425030',
-      'fruity: abort kind: fle_unsupported',
-      'fruity: the stop is in the lifted thunk f_425030 (innermost lifted function) = `jmp [IAT slot]` of import user32.dll!IsClipboardFormatAvailable (read from the image bytes there)',
-      'fruity: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0xa6bad8 0x13c11b98',
+      'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
+      'sigengine: runtime message: fle: unsupported instruction at 0x425030',
+      'sigengine: abort kind: fle_unsupported',
+      'sigengine: the stop is in the lifted thunk f_425030 (innermost lifted function) = `jmp [IAT slot]` of import user32.dll!IsClipboardFormatAvailable (read from the image bytes there)',
+      'sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0xa6bad8 0x13c11b98',
     ];
     expect(engineExitMessage(rep, info)).toBe(
       'fle: unsupported instruction at 0x425030 [import user32.dll!IsClipboardFormatAvailable] [guest return 0x4505f9]',
@@ -141,22 +143,22 @@ describe('engineExitMessage: which line says why', () => {
     expect(
       engineExitMessage(
         [
-          'fruity: runtime message: fle: LCMapStringW: character of 0x80 or above',
-          'fruity: the stop is in the lifted thunk f_1 (x) = `jmp [IAT slot]` of import kernel32.dll!LCMapStringW (read from the image bytes there)',
-          'fruity: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0x1',
+          'sigengine: runtime message: fle: LCMapStringW: character of 0x80 or above',
+          'sigengine: the stop is in the lifted thunk f_1 (x) = `jmp [IAT slot]` of import kernel32.dll!LCMapStringW (read from the image bytes there)',
+          'sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0x1',
         ],
         info,
       ),
     ).toBe('fle: LCMapStringW: character of 0x80 or above [guest return 0x4505f9]');
     // no stop report: just the message
-    expect(engineExitMessage(['fruity: runtime message: fle: A: why'], info)).toBe('fle: A: why');
+    expect(engineExitMessage(['sigengine: runtime message: fle: A: why'], info)).toBe('fle: A: why');
   });
   it('a long message is cut before its suffix, so that the import and the return address always survive and the whole is at most 400 characters', () => {
     const m = engineExitMessage(
       [
-        'fruity: runtime message: fle: X: ' + 'w'.repeat(900),
-        'fruity: the stop is in the lifted thunk f_1 (x) = `jmp [IAT slot]` of import a.dll!Foo (read from the image bytes there)',
-        'fruity: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0x1',
+        'sigengine: runtime message: fle: X: ' + 'w'.repeat(900),
+        'sigengine: the stop is in the lifted thunk f_1 (x) = `jmp [IAT slot]` of import a.dll!Foo (read from the image bytes there)',
+        'sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0x1',
       ],
       info,
     ) as string;
@@ -166,14 +168,14 @@ describe('engineExitMessage: which line says why', () => {
   it('the message has the personal parts removed before it is returned', () => {
     expect(
       engineExitMessage(
-        ['fruity: runtime message: fle: CreateFileW: C:\\Users\\Jane Doe\\Desktop\\mine.flp: not modelled'],
+        ['sigengine: runtime message: fle: CreateFileW: C:\\Users\\Jane Doe\\Desktop\\mine.flp: not modelled'],
         info,
       ),
     ).toBe('fle: CreateFileW: <path>.flp: not modelled');
   });
   it('a log of 200,000 lines is read from the end, not whole', () => {
     const lines = Array.from({ length: 200000 }, (_, i) => `line ${i}`);
-    lines.push('fruity: runtime message: fle: Z: why');
+    lines.push('sigengine: runtime message: fle: Z: why');
     expect(engineExitMessage(lines, info)).toBe('fle: Z: why');
     const t0 = performance.now();
     expect(engineExitMessage(lines.slice(0, -1), info)).toBeNull();
@@ -188,23 +190,23 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
   const report = [
     '[err] fle: StopFixture: the last fle line of a stop (synthetic)',
     `[err] ${EVIDENCE}`,
-    'fruity: == stop: SIGABRT (runtime abort, see runtime message)',
-    `fruity: runtime message: ${EVIDENCE}`,
-    'fruity: abort kind: fle_stop (a runtime message that names an API and the reason)',
+    'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
+    `sigengine: runtime message: ${EVIDENCE}`,
+    'sigengine: abort kind: fle_stop (a runtime message that names an API and the reason)',
     'wf1: shadow stack depth, the largest of the whole run (lifted frames, not wasm frames): 12; linear memory now 1114112000 bytes; entries since program start 99',
-    'fruity: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0x1',
+    'sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x4505f9 0x1',
   ];
   it('the stop report: the last fle line (prefixes off), the stop line, the abort kind, the wasm memory in bytes; the evidence line without its [err] marker', () => {
     const f = engineStopFacts(report);
     expect(f.stop).toEqual({
-      lastFle: 'fle: StopFixture: the last fle line of a stop (synthetic)',
+      lastEngine: 'fle: StopFixture: the last fle line of a stop (synthetic)',
       stopLine: '== stop: SIGABRT (runtime abort, see runtime message)',
       abortKind: 'fle_stop (a runtime message that names an API and the reason)',
       memoryBytes: 1114112000,
     });
     expect(f.evidence).toBe(EVIDENCE);
   });
-  it('the wasm harness writes the stop lines without the "fruity: " prefix too', () => {
+  it('the wasm harness writes the stop lines without the "sigengine: " prefix too', () => {
     const f = engineStopFacts([
       'fle: A: why',
       '== stop: SIGABRT (runtime abort, see runtime message)',
@@ -212,7 +214,7 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
       'wf1: x; linear memory now 67108864 bytes; y',
     ]);
     expect(f.stop).toEqual({
-      lastFle: 'fle: A: why',
+      lastEngine: 'fle: A: why',
       stopLine: '== stop: SIGABRT (runtime abort, see runtime message)',
       abortKind: '(not a runtime message)',
       memoryBytes: 67108864,
@@ -220,7 +222,7 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
     expect(f.evidence).toBeNull();
   });
   it('no stop line: stop is null (no stop facts), but the evidence line is still there', () => {
-    const f = engineStopFacts(['[err] fle: A: why', `[err] ${EVIDENCE}`, 'fruity: abort kind: fle_stop']);
+    const f = engineStopFacts(['[err] fle: A: why', `[err] ${EVIDENCE}`, 'sigengine: abort kind: fle_stop']);
     expect(f.stop).toBeNull();
     expect(f.evidence).toBe(EVIDENCE);
     expect(engineStopFacts(['x', 'y'])).toEqual({ stop: null, evidence: null });
@@ -232,10 +234,10 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
       '== stop: SIGABRT',
       '== stop: SIGSEGV',
     ]);
-    expect(f.stop?.lastFle).toBe('fle: new: second');
+    expect(f.stop?.lastEngine).toBe('fle: new: second');
     expect(f.stop?.stopLine).toBe('== stop: SIGSEGV');
     const far = ['[err] fle: far away', ...Array.from({ length: 2000 }, (_, i) => `line ${i}`), '== stop: SIGABRT'];
-    expect(engineStopFacts(far).stop?.lastFle).toBeNull();
+    expect(engineStopFacts(far).stop?.lastEngine).toBeNull();
   });
   it('names and paths of the person go, the file name goes, the API and the reason stay', () => {
     const f = engineStopFacts([
@@ -243,13 +245,13 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
       '== stop: SIGABRT',
       'abort kind: fle_stop',
     ]);
-    expect(f.stop?.lastFle).toBe('fle: CreateFileW: <path>.flp: not modelled');
+    expect(f.stop?.lastEngine).toBe('fle: CreateFileW: <path>.flp: not modelled');
     expect(JSON.stringify(f)).not.toMatch(/Jane|Desktop|mine/);
     const g = engineStopFacts([
       '[err] fle: ReadFile: /home/ubuntu/work/ mail jane.doe@example.co.jp from https://example.com/x 10.0.0.1',
       '== stop: SIGABRT',
     ]);
-    expect(g.stop?.lastFle).toBe('fle: ReadFile: <path> mail <email> from <url> <ip>');
+    expect(g.stop?.lastEngine).toBe('fle: ReadFile: <path> mail <email> from <url> <ip>');
     expect(JSON.stringify(g)).not.toMatch(/ubuntu|jane|example|10\.0\.0\.1/);
     const h = engineStopFacts([
       '[err] first non-background pixel on a drawing surface: written into C:\\Users\\Jane\\a.flp',
@@ -264,14 +266,16 @@ describe('engineStopFacts: the stop report, the evidence line', () => {
       'abort kind: ' + 'k'.repeat(300),
       '[err] first non-background pixel ' + 'e'.repeat(900),
     ]);
-    expect(f.stop?.lastFle).toHaveLength(400);
+    expect(f.stop?.lastEngine).toHaveLength(400);
     expect(f.stop?.stopLine).toHaveLength(200);
     expect(f.stop?.abortKind).toHaveLength(80);
     expect(f.evidence).toHaveLength(400);
-    expect(f.stop?.lastFle?.endsWith('…')).toBe(true);
+    expect(f.stop?.lastEngine?.endsWith('…')).toBe(true);
   });
   it('an empty log gives nothing, and nothing throws on lines that are not text', () => {
     expect(engineStopFacts([])).toEqual({ stop: null, evidence: null });
-    expect(() => engineStopFacts(['', 'fruity: ', '[err] ', '== stop:', 'wf1: linear memory now bytes'])).not.toThrow();
+    expect(() =>
+      engineStopFacts(['', 'sigengine: ', '[err] ', '== stop:', 'wf1: linear memory now bytes']),
+    ).not.toThrow();
   });
 });

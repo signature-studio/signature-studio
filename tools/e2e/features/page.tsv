@@ -61,7 +61,7 @@ page/console/warnings-bounded	console	the console writes few warnings at idle	at
 page/html/only-canvas	html	the page shows the canvas and nothing else	no visible element other than the canvas, its holders and the WebView2 faces, besides the standing ones	lib/page.mjs VISIBLE_CHECK (computed style and box of every element)
 page/html/no-data-image	html	no image is written out as text	the page's text has no data: picture	document.body.textContent
 page/html/status-line	html	the status line says the engine's state	#status data-state equals the engine state (engine-idle)	#status dataset against window.__app.state
-page/html/title	html	the title names FL Studio and the project	the title has FL Studio and more	document.title
+page/html/title	html	the title names Signature Studio and the project	the title has Signature Studio (or guest window title) and more	document.title
 page/html/desktop-focusable	html	the desktop can take the keyboard and is named	#desktop has tabindex 0, role application and an aria-label	the attributes of #desktop
 page/frame/not-mostly-black	frame	the first picture is not mostly black	fewer than half of the 64 x 64 tiles are black	noBlackRegions against the picture size
 page/frame/no-black-in-windows	frame	no window is left black	no 64 x 64 tile whose centre lies in a window is black	blackInWindows: the picture and the window table

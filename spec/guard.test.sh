@@ -74,6 +74,53 @@ printf 'ctx.putImageData(img, 0, 0);\n' > "$T/app/src/zc3.ts"; ( cd "$T" && ok "
 printf 'const c = off.getContext("2d", { willReadFrequently: true });\n' > "$T/app/src/zc4.ts"; ( cd "$T" && ok "scan: L-107 willReadFrequently blocked in app/src" "$(rc bash "$g/scan.sh" app/src/zc4.ts)" 1 )
 printf 'import { fle_b2d_flush } from "./b2d-skia.ts";\n' > "$T/app/src/zc5.ts"; ( cd "$T" && ok "scan: L-107 b2d-skia/fle_b2d_flush blocked in app/src" "$(rc bash "$g/scan.sh" app/src/zc5.ts)" 1 )
 printf 'gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, heap, off);\n' > "$T/app/src/zc_ok.ts"; ( cd "$T" && ok "scan: L-107 zero-copy WebGL2 texSubImage2D passes" "$(rc bash "$g/scan.sh" app/src/zc_ok.ts)" 0 )
+# L-104 Signature Studio naming normalization (flname) guard checks
+mkdir -p "$T/app/src/ui" "$T/app/src/files" "$T/lift/harness" "$T/ci"
+for bad_tok in \
+  'fl-studio-web' \
+  'fl-web-assets' \
+  'fl-web-cache' \
+  'fl-web-artifacts' \
+  'FL Studio web' \
+  'FL Studio asks: Open' \
+  'seed.flpack' \
+  'bundle/raw/fl-Oz/manifest.json' \
+  'fl-engine-Oz' \
+  '/fl/state' \
+  'fle-out' \
+  'fle-open-url: https://example.invalid' \
+  'fle: restart-requested' \
+  'data-fl-webview2' \
+  'emscripten-fruity-v1' \
+  'FL_ASSETS_DIR' \
+  'FL_PERF_LOG' \
+  'fleAudioSab' \
+  'stop.lastFle' \
+  'FruityEngine' \
+  'fruity: == stop: exit code 1'
+do
+  printf 'const x = "%s";\n' "$bad_tok" > "$T/tools/bad-fl.mjs"
+  ( cd "$T" && ok "scan: L-104 blocks legacy token ($bad_tok)" "$(rc bash "$g/scan.sh" tools/bad-fl.mjs)" 1 )
+done
+printf '<title>FL Studio</title>\n' > "$T/app/index.html"
+( cd "$T" && ok "scan: L-104 blocks FL Studio in app/index.html" "$(rc bash "$g/scan.sh" app/index.html)" 1 )
+printf 'const msg = "FL Studio";\n' > "$T/app/src/ui/x.ts"
+( cd "$T" && ok "scan: L-104 blocks FL Studio in app/src/ui/*" "$(rc bash "$g/scan.sh" app/src/ui/x.ts)" 1 )
+cat > "$T/lift/harness/guest_ok.c" <<'EOF'
+#define FRUITY_PRODUCT_NAME "FL Studio"
+const char *dll = "FLEngine_x64.dll";
+const char *exe = "FL64.exe FL64 (scaled).exe FL.ico";
+const char *fn = "CreateFruityInstance";
+const char *cls = "TFruityLoopsMainForm";
+const char *vfs = "C:\\Program Files\\Image-Line\\FL Studio 21\\Plugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll";
+const char *reg = "HKCU\\Software\\Image-Line\\FL Studio 26\\MRU";
+const char *mob = "FL Studio Mobile";
+const char *flp = "song.flp";
+const char *inst = "installers/flstudio_win64_26.1.7.5653.exe";
+const char *url = "https://www.image-line.com/fl-studio/";
+int is_main(const char *text) { return strstr(text, "FL Studio") != 0; }
+EOF
+( cd "$T" && ok "scan: L-104 allows all immutable guest-PE allowlist strings" "$(rc bash "$g/scan.sh" lift/harness/guest_ok.c)" 0 )
 ok "app/wrangler.jsonc tracked and not ignored" "$(git -C "$here/.." ls-files --error-unmatch app/wrangler.jsonc >/dev/null 2>&1 && echo yes)" yes
 ok "guard/ does not reference paths outside repo" "$(grep -nE '\$HOME|~/|systemctl|/\.local/|/\.config/|/tmp|TMPDIR|mktemp' "$g"/*.sh | wc -l)" 0
 ( cd "$here/.." && ok "ci/artifacts.lock clean under scan.sh" "$(bash guard/scan.sh ci/artifacts.lock 2>/dev/null | wc -l | tr -d ' ')" 0 )

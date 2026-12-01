@@ -168,7 +168,7 @@ describe('buildBeacon carries the blocks only when it is given them', () => {
     pageMs: 1,
     visibility: 'visible',
     browser: { userAgent: 'u', webglRenderer: null },
-    bundle: { name: 'b', version: 'v', engineKind: 'emscripten-fruity-v1' },
+    bundle: { name: 'b', version: 'v', engineKind: 'signature-studio-v1' },
     present: 'D',
     state: 'engine-idle',
     exit: null,

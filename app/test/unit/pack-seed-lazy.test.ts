@@ -28,7 +28,7 @@ const pack = (out: string, extra: string[] = [], listFile = tsv) =>
   spawnSync(process.execPath, [SCRIPT, '--root', root, '--tsv', listFile, '--out', out, ...extra], {
     encoding: 'utf8',
   });
-/** the guest paths of the files in a FLSEEDP1 pack */
+/** the guest paths of the files in a SSSEEDP1 pack */
 const packed = (file: string): string[] => {
   const buf = fs.readFileSync(file);
   const n = buf.readUInt32LE(8);

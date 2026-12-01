@@ -24,10 +24,10 @@ const expectWords = (r: Raw, words: string[]): void => {
 
 describe('manifest-guard: the engine kinds', () => {
   it('the allow-list is the real engine only; the stand-in is named as such', () => {
-    expect(REAL_ENGINE_KINDS).toEqual(['emscripten-fruity-v1']);
+    expect(REAL_ENGINE_KINDS).toEqual(['signature-studio-v1']);
   });
   it('a real-engine manifest passes and says its kind', () => {
-    expect(judgeManifestText(MANIFEST_REAL)).toEqual({ ok: true, kind: 'emscripten-fruity-v1' });
+    expect(judgeManifestText(MANIFEST_REAL)).toEqual({ ok: true, kind: 'signature-studio-v1' });
   });
   it("a stand-in manifest is 409 with the PM's words", () => {
     const v = judgeManifestText(MANIFEST_UNKNOWN_KIND);
@@ -38,11 +38,11 @@ describe('manifest-guard: the engine kinds', () => {
   });
   it.each([
     ['no engine', '{}'],
-    ['engine is a string', '{"engine":"emscripten-fruity-v1"}'],
-    ['engine is an array', '{"engine":["emscripten-fruity-v1"]}'],
+    ['engine is a string', '{"engine":"signature-studio-v1"}'],
+    ['engine is an array', '{"engine":["signature-studio-v1"]}'],
     ['kind is a number', '{"engine":{"kind":1}}'],
     ['kind missing', '{"engine":{}}'],
-    ['top level is an array', '[{"engine":{"kind":"emscripten-fruity-v1"}}]'],
+    ['top level is an array', '[{"engine":{"kind":"signature-studio-v1"}}]'],
     ['top level is null', 'null'],
   ])('%s: 409, because the kind cannot be read', (_n, body) => {
     const v = judgeManifestText(body);
@@ -52,12 +52,12 @@ describe('manifest-guard: the engine kinds', () => {
       expect(v.body).toContain('engine.kind が読めません');
     }
   });
-  it.each(['surface-table-v2', 'Emscripten-Fruity-V1', 'emscripten-fruity-v1 ', 'emscripten-fruity-v2', ''])(
+  it.each(['surface-table-v2', 'Signature-Studio-V1', 'signature-studio-v1 ', 'signature-studio-v2', ''])(
     'an unknown kind %j is refused too (an allow-list: a new stand-in must not pass by being new)',
     (kind) => {
       const v = judgeManifestText(JSON.stringify({ engine: { kind } }));
       expect(v).toMatchObject({ ok: false, status: 409 });
-      if (!v.ok) expect(v.body).toContain('実エンジンの種類(emscripten-fruity-v1)ではありません');
+      if (!v.ok) expect(v.body).toContain('実エンジンの種類(signature-studio-v1)ではありません');
     },
   );
   it('a kind with a huge name is cut in the message, not echoed whole', () => {
@@ -65,7 +65,7 @@ describe('manifest-guard: the engine kinds', () => {
     expect(v.ok).toBe(false);
     if (!v.ok) expect(v.body.length).toBeLessThan(800);
   });
-  it.each(['', '{', '{"engine":{"kind":"emscripten-fruity-v1"}', 'not json', '<html>', "{'engine':{}}"])(
+  it.each(['', '{', '{"engine":{"kind":"signature-studio-v1"}', 'not json', '<html>', "{'engine':{}}"])(
     'JSON that does not parse (%j) is 500 and says so',
     (body) => {
       const v = judgeManifestText(body);
@@ -411,7 +411,7 @@ describe('middleware: /assets/manifest.json', () => {
     it.each([
       ['empty file', ''],
       ['truncated', MANIFEST_REAL.slice(0, 40)],
-      ['not JSON', 'ZZQ engine: emscripten-fruity-v1'],
+      ['not JSON', 'ZZQ engine: signature-studio-v1'],
       ['HTML', '<!doctype html><title>ZZQ</title>'],
       ['NUL bytes', '\u0000\u0000\u0000'],
     ])('%s: 500 that names the file as broken, and the content is not served', async (_n, body) => {
@@ -435,7 +435,7 @@ describe('middleware: /assets/manifest.json', () => {
       put(
         'manifest.json',
         Buffer.concat([
-          Buffer.from('{"engine":{"kind":"emscripten-fruity-v1"},"pad":"'),
+          Buffer.from('{"engine":{"kind":"signature-studio-v1"},"pad":"'),
           Buffer.alloc(3 * 1024 * 1024, 0x61),
           Buffer.from('"}'),
         ]),
@@ -454,7 +454,7 @@ describe('middleware: /assets/manifest.json', () => {
       put('manifest.json', JSON.stringify({ engine: { kind: 'surface-table-v2' } }));
       const r = await rawGet(`${base}/assets/manifest.json`);
       expect(r.status).toBe(409);
-      expectWords(r, ['"surface-table-v2"', '実エンジンの種類(emscripten-fruity-v1)ではありません']);
+      expectWords(r, ['"surface-table-v2"', '実エンジンの種類(signature-studio-v1)ではありません']);
     });
     it('the answer follows the file: stand-in, then real, then removed (no caching of the verdict)', async () => {
       put('manifest.json', MANIFEST_UNKNOWN_KIND);
@@ -468,11 +468,11 @@ describe('middleware: /assets/manifest.json', () => {
     });
   });
 
-  it("without FL_ASSETS_DIR the default path says both: the real engine's bundle is not in place, and FL_ASSETS_DIR is not set", async () => {
+  it("without SS_ASSETS_DIR the default path says both: the real engine's bundle is not in place, and SS_ASSETS_DIR is not set", async () => {
     const r = await rawGet(`${noDirBase}/assets/manifest.json`);
     expect(r.status).toBe(404);
-    expectWords(r, [...NOT_DEPLOYED_WORDS, 'FL_ASSETS_DIR is not set']);
+    expectWords(r, [...NOT_DEPLOYED_WORDS, 'SS_ASSETS_DIR is not set']);
     const o = await rawGet(`${noDirBase}/assets/x/manifest.json`);
-    expect(text(o)).toBe('FL_ASSETS_DIR is not set: no assets directory is served at /assets/');
+    expect(text(o)).toBe('SS_ASSETS_DIR is not set: no assets directory is served at /assets/');
   });
 });

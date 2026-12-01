@@ -44,6 +44,17 @@ const UNAUTHORIZED_UI_TS_RE =
 // L-107: Zero-copy rendering invariant — forbid pixel copies across JS<->WASM or Main<->Worker boundaries in app/src/
 const PIXEL_COPY_RE =
   /^\+[^+].*(?:\b(?:createImageData|getImageData|putImageData|toDataURL|toBlob|convertToBlob|createImageBitmap|drawImage)\s*\(|\bnew\s+ImageData\s*\(|\b(?:willReadFrequently|fle_b2d_flush)\b|getContext\s*\(\s*['"]2d['"]|b2d-skia)/;
+// L-104: Signature Studio naming normalization (Phase A) — forbid product-owned legacy FL identifiers while preserving immutable guest-PE boundary strings
+const LEGACY_FL_NAME_RE =
+  /fl-studio-web|fl-web-(?:assets|cache|artifacts)|fl\.cabbagelettuce\.com|FL Studio [Ww]eb|FL Studio asks:|\.flpack(?:[^A-Za-z0-9_]|$)|(?:^|[^A-Za-z0-9_])(?:fl-Oz|fl-engine-Oz|fl-engine|fl-render|fl-asset(?:-write)?|fl-probe-|data-fl-webview2|__flWorker|emscripten-fruity-v1|flpack1|flseedp1|FLSEEDP1|FLPK|fle-out|fle-open-url|fleAudioSab|FL_ASSETS_DIR|FL_PERF_LOG|flengine6\.wasm|extract-fl\.mjs|fl-installer|FruityEngine|FruityOptions|FruityHints|--fruity-hints|lastFle|PERF_EXIT_LAST_FLE_MAX)(?:[^A-Za-z0-9_]|$)|\/fl\/(?:state|cache|license)(?:[^A-Za-z0-9_]|$)|fle: restart-requested|(?:["'`^]|\[err\] )fruity: /;
+const LEGACY_FL_PATH_RE =
+  /(?:^|\/)(?:extract-fl\.mjs|fl-installer-(?:extract|files)\.(?:mjs|tsv|test\.mjs)|fle-out\.worklet\.js|fruity(?:-log)?\.ts)$/;
+const LEGACY_FL_SKIP_FILES = new Set([
+  'guard/scan.sh',
+  'spec/guard.test.sh',
+  'spec/harness-v2.test.mjs',
+  'tools/harness-v2/diff-review.mjs',
+]);
 const COMMENT_ONLY_ADDED_RE = /^\+\s*(?:\/\/|\/\*|\*)/;
 
 const JARGON_SKIP_FILES = new Set([
@@ -351,6 +362,68 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
             file: e.file,
             message: `Forbidden pixel-copy API in ${e.file} (L-107 zero-copy rendering invariant): ${l.slice(1).trim().slice(0, 120)}`,
           });
+        }
+      }
+    }
+
+    // 12. Block legacy FL product naming & pin Signature Studio wrangler/package names (L-104)
+    const inFlNameScope =
+      e.kind !== 'D' &&
+      !LEGACY_FL_SKIP_FILES.has(e.file) &&
+      !e.file.endsWith('.md') &&
+      !e.file.startsWith('pm-work/') &&
+      !e.file.startsWith('docs/') &&
+      /^(?:app|lift|\.github|ci|tools|guard|spec)\//.test(e.file);
+    if (inFlNameScope) {
+      if (LEGACY_FL_PATH_RE.test(e.file)) {
+        violations.push({
+          rule: 'no-legacy-fl-naming',
+          file: e.file,
+          message: `Legacy FL product filename added/retained in ${e.file} (L-104 Signature Studio naming invariant)`,
+        });
+      }
+      const isStrictUiFile =
+        e.file === 'app/index.html' ||
+        e.file === 'app/src/main.ts' ||
+        e.file === 'app/src/files/explorer.ts' ||
+        e.file.startsWith('app/src/ui/');
+      const added = addedByFile.get(e.file) ?? [];
+      for (const l of added) {
+        const body = l.slice(1);
+        if (LEGACY_FL_NAME_RE.test(body) || (isStrictUiFile && body.includes('FL Studio'))) {
+          violations.push({
+            rule: 'no-legacy-fl-naming',
+            file: e.file,
+            message: `Legacy FL product naming in ${e.file} (L-104): ${body.trim().slice(0, 120)}`,
+          });
+        }
+        if (e.file === 'app/wrangler.jsonc') {
+          const nameM = /"name"\s*:\s*"([^"]+)"/.exec(body);
+          if (nameM && nameM[1] !== 'signature-studio') {
+            violations.push({
+              rule: 'no-legacy-fl-naming',
+              file: e.file,
+              message: `app/wrangler.jsonc worker name must be "signature-studio" (got "${nameM[1]}")`,
+            });
+          }
+          const bucketM = /"bucket_name"\s*:\s*"([^"]+)"/.exec(body);
+          if (bucketM && !bucketM[1].startsWith('signature-studio-')) {
+            violations.push({
+              rule: 'no-legacy-fl-naming',
+              file: e.file,
+              message: `app/wrangler.jsonc bucket_name must start with "signature-studio-" (got "${bucketM[1]}")`,
+            });
+          }
+        }
+        if (e.file === 'app/package.json') {
+          const pkgM = /^\s{2}"name"\s*:\s*"([^"]+)"/.exec(body);
+          if (pkgM && pkgM[1] !== 'signature-studio-app') {
+            violations.push({
+              rule: 'no-legacy-fl-naming',
+              file: e.file,
+              message: `app/package.json package name must be "signature-studio-app" (got "${pkgM[1]}")`,
+            });
+          }
         }
       }
     }

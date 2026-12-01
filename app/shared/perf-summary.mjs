@@ -1,4 +1,4 @@
-// Reads the JSONL the measurement beacon writes (FL_PERF_LOG, decision 0152) and prints one line per record, then the numbers against the targets P1-P3 of docs/milestones/performance-targets.md,
+// Reads the JSONL the measurement beacon writes (SS_PERF_LOG, decision 0152) and prints one line per record, then the numbers against the targets P1-P3 of docs/milestones/performance-targets.md,
 // then (decision 0192) a table per kind of machine / browser / screen rate: whose numbers are these, how fast did the engine start, how fast did the screen run, how many frames were slow.
 // usage: node scripts/perf-log-summary.mjs <perf-log.jsonl> [--json] [--machine tailnet|loopback|lan|other|all]
 // Only what was measured is printed; a stand-in's records are marked STAND-IN and are not counted in the verdict lines. A record of beacon version 1 has no screen measurement: its columns are dashes.
@@ -259,7 +259,7 @@ export function summarize(text) {
     runs.get(key).push(r);
   }
   const runList = [...runs.values()].map((rs) => {
-    const real = rs.filter((r) => !r.standIn && r.kind === 'emscripten-fruity-v1');
+    const real = rs.filter((r) => !r.standIn && r.kind === 'signature-studio-v1');
     const last = (field) => {
       for (let i = rs.length - 1; i >= 0; i--)
         if (rs[i][field] !== null && rs[i][field] !== undefined && !rs[i].standIn) return rs[i][field];
@@ -314,7 +314,7 @@ export function summarize(text) {
           .at(-1) ?? [],
     };
   });
-  const real = rows.filter((r) => !r.standIn && r.kind === 'emscripten-fruity-v1');
+  const real = rows.filter((r) => !r.standIn && r.kind === 'signature-studio-v1');
   const firstIdles = real.map((r) => r.firstIdleSeconds).filter((x) => typeof x === 'number');
   const rates = real.map((r) => r.updatesPerSecond).filter((x) => typeof x === 'number');
   const inputs = real.map((r) => r.inputP95Ms).filter((x) => typeof x === 'number');

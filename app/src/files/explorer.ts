@@ -1,4 +1,4 @@
-// The file manager: folder tree + list + breadcrumb over the browser's OPFS, in plain DOM (decision 0216, opfs1). Not part of FL Studio (it has no file manager); it is the page's own, so that
+// The file manager: folder tree + list + breadcrumb over the browser's OPFS, in plain DOM (decision 0216, opfs1). Not part of the guest engine (it has no file manager); it is the page's own, so that
 // the person can put a project (a folder or a zip) into the browser's storage and the engine's Open / Save can later choose from it. Everything stays in this browser; nothing is uploaded.
 // Modal questions are DOM elements inside the window (not window.confirm), so a test can answer them and the keyboard stays in the window.
 import { fromEvent } from 'file-selector';
@@ -147,7 +147,7 @@ export class Explorer {
     const title = el(
       'div',
       { class: 'fx-title' },
-      el('strong', {}, sc ? `FL Studio asks: ${sc.title}` : 'Browser files'),
+      el('strong', {}, sc ? `Signature Studio asks: ${sc.title}` : 'Browser files'),
       el(
         'span',
         { class: 'fx-sub' },
@@ -519,7 +519,7 @@ export class Explorer {
         }
         for (const s of subs) {
           const child = joinPath(path, s);
-          if (child === '/fl' || child.startsWith('/fl/')) continue;
+          if (child === '/ss' || child.startsWith('/ss/')) continue;
           await build(child, depth + 1, into);
         }
       }
@@ -697,7 +697,7 @@ export class Explorer {
 
   /** a name the dialog shows: hide internal OPFS cache/state folder (/fl), show user folders, and apply the selected file filter */
   private visible(e: FsEntry): boolean {
-    if (e.path === '/fl' || e.path.startsWith('/fl/')) return false;
+    if (e.path === '/ss' || e.path.startsWith('/ss/')) return false;
     if (!this.select) return true;
     if (e.kind === 'directory') return true;
     if (this.select.config.mode === 'folder') return false;

@@ -220,7 +220,7 @@ void fle_imp_ShellExecuteW(void)
     msg_ascii(par, sizeof par, R[9]);
     /* Belt-and-suspenders alongside fle_hle_restart_fl: FL language-change restart passes /restartfl to ShellExecuteW. */
     if (par_has_restartfl(par)) {
-        fprintf(stderr, "fle: restart-requested\n");
+        fprintf(stderr, "ss: restart-requested\n");
         fflush(stderr);
         R[0] = 33;
         return;

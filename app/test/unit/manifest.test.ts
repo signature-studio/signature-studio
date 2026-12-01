@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { MANIFEST_SCHEMA, FRUITY_OPTIONS_SCHEMA, validateManifest } from '../../src/bundle/manifest.ts';
+import { MANIFEST_SCHEMA, ENGINE_OPTIONS_SCHEMA, validateManifest } from '../../src/bundle/manifest.ts';
 import { validate, isSameOriginPath, isRelativePackPath } from '../../src/bundle/schema.ts';
 
 const sha = 'a'.repeat(64);
 const asset = (url: string) => ({ url, size: 10, sha256: sha, compression: 'identity' });
 const good = () => ({
   schema: 1,
-  bundle: { name: 'fl-engine-Oz', version: 'abc123' },
+  bundle: { name: 'ss-engine-Oz', version: 'abc123' },
   engine: {
-    kind: 'emscripten-fruity-v1',
-    wasm: asset('/assets/fl/engine.abc.wasm'),
+    kind: 'signature-studio-v1',
+    wasm: asset('/assets/ss/engine.abc.wasm'),
     args: ['/data/FLEngine_x64.dll', '/data/a.dll:/data/b.dll'],
     env: { FLE_CALL_FRUITY: '1' },
     options: {
@@ -19,8 +19,8 @@ const good = () => ({
       stopNotes: [{ contains: 'RaiseException', note: 'a still picture' }],
     },
   },
-  seedPack: { ...asset('/assets/fl/seed.abc.flpack'), format: 'flseedp1' },
-  dllPack: { ...asset('/assets/fl/dll.abc.flpack'), format: 'flpack1' },
+  seedPack: { ...asset('/assets/ss/seed.abc.sspack'), format: 'ssseedp1' },
+  dllPack: { ...asset('/assets/ss/dll.abc.sspack'), format: 'sspack1' },
 });
 
 describe('manifest schema 1', () => {
@@ -190,7 +190,7 @@ describe('manifest schema 1', () => {
         .map((e) => e.message)
         .join(),
     ).toContain('unknown keyword bogus');
-    const own = [...validate(MANIFEST_SCHEMA, good()), ...validate(FRUITY_OPTIONS_SCHEMA, good().engine.options)];
+    const own = [...validate(MANIFEST_SCHEMA, good()), ...validate(ENGINE_OPTIONS_SCHEMA, good().engine.options)];
     expect(own.filter((e) => e.message.startsWith('schema error'))).toEqual([]);
   });
 
@@ -205,7 +205,7 @@ describe('manifest schema 1', () => {
 });
 
 describe('manifest schema 1: the lazy files (Issue #1314: downloaded after the engine started)', () => {
-  const lazy = (name: string, path: string) => ({ ...asset(`/assets/fl/${name}.${'b'.repeat(12)}.dll`), name, path });
+  const lazy = (name: string, path: string) => ({ ...asset(`/assets/ss/${name}.${'b'.repeat(12)}.dll`), name, path });
   const withLazy = (list: unknown) => {
     const m = good() as any;
     m.lazy = list;
@@ -267,7 +267,7 @@ describe('manifest schema 1: the options of the engine', () => {
   );
   it('rejects legacy Emscripten glue and legacy emscripten-* hostFilesAbi (L-103)', () => {
     const withGlue = good() as any;
-    withGlue.engine.options.glue = asset('/assets/fl/engine-glue.abc.js');
+    withGlue.engine.options.glue = asset('/assets/ss/engine-glue.abc.js');
     expect(validateManifest(withGlue).ok).toBe(false);
     const oldAbi = good() as any;
     oldAbi.engine.options.hostFilesAbi = 'emscripten-6.0.12';

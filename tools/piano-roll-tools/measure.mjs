@@ -22,7 +22,7 @@
 // Each JSON line: tool, dpr, error (the page's error, or the tool's failure; null when none), engine (the engine's state 3 s after the action), stopped (the state is stopped, exited or error, or a "== stop:" line is in the log),
 //   presentedDelta (the desktop's presents in the 3 s after the action: window.__app.deskStats.presents), notes and noteRects (riff machine: the Piano roll's notes counted after the press that closed the window (acceptSearch.found); null when no candidate was found; null for the others), warnings (the texts of every Warning box that appeared, closed by the tool or not: [] when none), warningBox (the Warning box that came first, with its children and the guest's text near the markers; null when none), missingPaths (the missing-path: lines since the first idle),
 //   acceptSearch (riff machine: { grid, candidates, tried (the candidates pressed), reopened (the window opened again after a close), pressedAt (the ratios of the candidates whose press changed the window's look), closed ({ fx, fy, notes } of each press that closed the window), popups, warnings, found ({ fx, fy } or null), foundWindows (the top-level windows after the Accept's press) }),
-//   stopLines (the engine's stop lines: "== stop:" (also "returned from entry", which a run that goes on prints too), "fle:", "fruity: exit code", "runtime message:"), windowNew (the top-level windows that appeared with the action: { cls, title, x, y, w, h, visible, painted (its most common colour covers less than 95%), dominantShare, children }; null when none; children: { cls, text, vis, x, y, w, h } with x, y the guest's absolute position),
+//   stopLines (the engine's stop lines: "== stop:" (also "returned from entry", which a run that goes on prints too), "fle:", "sigengine: exit code", "runtime message:"), windowNew (the top-level windows that appeared with the action: { cls, title, x, y, w, h, visible, painted (its most common colour covers less than 95%), dominantShare, children }; null when none; children: { cls, text, vis, x, y, w, h } with x, y the guest's absolute position),
 //   elapsedMs (the page's timeline: the first idle, in ms from the navigation), preBootBytes (the assetsReport bytes), nproc, loadavg, room (the guest's screen, window.__app.screen.guest),
 //   logTail (the last 12 lines of the engine's log, in order: the order of the stop), steps (what the tool did, in order).
 import fs from 'node:fs';
@@ -62,8 +62,8 @@ const OPEN_LIMIT_MS = 120000;
 const POLL_MS = 500;
 // a "== stop:" line is a stop, except "returned from entry": the harness prints that one when the entry returns, in a run that goes on (idle)
 // a guest thread that failed ("[js] fle thread N failed: ...", fle_thread_lib.js) is a stop too: the guest's threads stop answering
-const STOP_LINE = /^(?:fruity: )?== stop: (?!returned from entry)|^\[js\] fle thread \d+ failed/;
-const STOP_LINES = /^(?:fruity: == stop:|== stop:|fle: |fruity: exit code|fruity: runtime message|runtime message: |\[js\] fle thread \d+ failed)/;
+const STOP_LINE = /^(?:sigengine: )?== stop: (?!returned from entry)|^\[js\] fle thread \d+ failed/;
+const STOP_LINES = /^(?:sigengine: == stop:|== stop:|fle: |sigengine: exit code|sigengine: runtime message|runtime message: |\[js\] fle thread \d+ failed)/;
 
 const WINDOWS = `(async () => { for (let i = 0; ; i++) { try { return (await window.__app.deskDumpBase64(false)).windows; } catch (e) { if (!/ask again/.test(String(e?.message ?? e)) || i > 150) throw e; await new Promise((r) => setTimeout(r, 100)); } } })()`;
 const PICTURE = `(async () => { const d = await window.__app.deskDumpBase64(true); return { width: d.width, height: d.height, base64: d.base64 }; })()`;

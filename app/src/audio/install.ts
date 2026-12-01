@@ -1,8 +1,8 @@
 // Wiring of the audio output into the page: always on (decision 0211; decision 0243: no URL parameter at all, the ring and the rate are constants).
-// The engine Worker is made by EngineClient (client.ts, unchanged): this wraps the Worker constructor for the Worker named 'fl-engine' only, so that the ring reaches it before its first message.
+// The engine Worker is made by EngineClient (client.ts, unchanged): this wraps the Worker constructor for the Worker named 'ss-engine' only, so that the ring reaches it before its first message.
 import { PageAudio } from './page-audio.ts';
 // the worklet is a plain JavaScript file that Vite copies as an asset (new URL(..., import.meta.url)); addModule() loads it from this origin
-const workletUrl = new URL('./fle-out.worklet.js', import.meta.url).href;
+const workletUrl = new URL('./ss-out.worklet.js', import.meta.url).href;
 
 /** the ring and the output (decision 0243: constants, no URL parameter): the AudioContext runs at the engine's device rate (S-ur-rate), the ring holds the engine's own 32,768 frames (S-audio-ring) */
 export const AUDIO = { sampleRate: 44100, capFrames: 32768 } as const;
@@ -42,7 +42,7 @@ export function installAudio(win: Window & typeof globalThis = window): PageAudi
   class AudioWorkerCtor extends Orig {
     constructor(url: string | URL, o?: WorkerOptions) {
       super(url, o);
-      if (o?.name === 'fl-engine') {
+      if (o?.name === 'ss-engine') {
         this.postMessage(audio.initMessage());
         audio.watch(this);
         // the AudioContext is made for a page that has an engine only (a page whose manifest failed has none), and after the client has gone on with the engine's start-up: the first AudioContext of a page costs the main thread tens of ms (76 ms measured, decision 0211)

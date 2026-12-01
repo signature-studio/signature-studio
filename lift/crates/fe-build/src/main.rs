@@ -23,15 +23,15 @@ const HARNESS_DIR: &str = "lift/harness";
 /// Browser panel's face shows it after the Navigate of the cloud tab (app/src/ui/webview2-surface.ts). Nothing is packed when it is not there.
 const OFFLINE_PAGE_SRC: &str = "lift/out-app/host-extra/resources/System/Internet/error-offline.html";
 const OFFLINE_PAGE_PATH: &str = "resources/System/Internet/error-offline.html";
-const R2_BUCKET: &str = "s3://fl-web-assets/";
-const R2_BUCKET_NAME: &str = "fl-web-assets";
-const ARTIFACT_BUCKET: &str = "s3://fl-web-artifacts/";
+const R2_BUCKET: &str = "s3://signature-studio-assets/";
+const R2_BUCKET_NAME: &str = "signature-studio-assets";
+const ARTIFACT_BUCKET: &str = "s3://signature-studio-artifacts/";
 /// The external plugins' wasm (the lazy files of pack.args whose source is here) is built from the installers (external_present).
 const PLUGINS_DIR: &str = "lift/out-app/plugins/";
 /// The external plugins' installers (keys of ci/artifacts.lock) that `external` takes, one per line: the three that plugin_steps builds from. The other rows of
 /// the lock are not taken here. tools/external-inputs/check.mjs and the external steps of agent.yml read the same file. A new plugin is added there together with its build in plugin_steps.
 const EXTERNAL_INSTALLERS: &str = include_str!("../../../../ci/external-installers.txt");
-const INSTALLER: &str = "s3://fl-web-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
+const INSTALLER: &str = "s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe";
 const RUST_RT_LIB: &str = "lift/target/wasm32-unknown-unknown/release/libfe_rt_rust.a";
 const RUST_RT_FORCE_SYMS: [&str; 18] = [
     "fle_reg_restore_saved",
@@ -126,9 +126,9 @@ enum Step {
     Copy(String, String),
     /// the plugin tables under lift/out-app/plugins (with the bases when true)
     Generate(bool),
-    /// emits `lift/out-app/bundle/raw/fl-Oz/build-stats.json` (AOT coverage + bundle transfer sizes)
+    /// emits `lift/out-app/bundle/raw/ss-Oz/build-stats.json` (AOT coverage + bundle transfer sizes)
     WriteBuildStats,
-    /// removes stale objects from s3://fl-web-assets/ not referenced by the newly uploaded manifest.json (L-103)
+    /// removes stale objects from s3://signature-studio-assets/ not referenced by the newly uploaded manifest.json (L-103)
     PruneR2Assets,
 }
 
@@ -158,9 +158,9 @@ impl Step {
             Step::CopyDlls => format!("copy {OUT_APP_DIR}/gen/dll/*.dll and {OUT_APP_DIR}/host/binaries/win64/FLEngine_x64.dll to {OUT_APP_DIR}/dll/"),
             Step::Copy(from, to) => format!("copy {from} to {to}"),
             Step::Generate(with_bases) => format!("plugins: tables under {} from lift/plugins/*/plugin.tsv (bases: {with_bases})", plugins::OUT_DIR),
-            Step::WriteBuildStats => format!("write {OUT_APP_DIR}/bundle/raw/fl-Oz/build-stats.json"),
+            Step::WriteBuildStats => format!("write {OUT_APP_DIR}/bundle/raw/ss-Oz/build-stats.json"),
             Step::PruneR2Assets => format!(
-                "prune stale {R2_BUCKET} objects not referenced by {OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json"
+                "prune stale {R2_BUCKET} objects not referenced by {OUT_APP_DIR}/bundle/raw/ss-Oz/manifest.json"
             ),
         }
     }
@@ -1236,8 +1236,8 @@ fn build_stats_json(hyb_dir: &Path, manifest_json: &str) -> Result<String, Strin
 
 fn write_build_stats() -> Result<(), String> {
     let hyb_dir = PathBuf::from(format!("{OUT_APP_DIR}/hyb/dir"));
-    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json");
-    let stats_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/build-stats.json");
+    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/ss-Oz/manifest.json");
+    let stats_file = format!("{OUT_APP_DIR}/bundle/raw/ss-Oz/build-stats.json");
     let manifest_json = fs::read_to_string(&manifest_file).map_err(|e| format!("{manifest_file}: {e}"))?;
     let stats_json = build_stats_json(&hyb_dir, &manifest_json)?;
     fs::write(&stats_file, stats_json).map_err(|e| format!("{stats_file}: {e}"))
@@ -1367,7 +1367,7 @@ fn upload_sync_steps() -> Vec<Step> {
 /// The copy that makes the new bundle live. It is always the last step of upload(), after the bundle's files are up,
 /// so the manifest never names a file that is not there yet.
 fn upload_manifest_step() -> Step {
-    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json");
+    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/ss-Oz/manifest.json");
     let manifest_key = format!("{R2_BUCKET}manifest.json");
     aws_step(&[
         "s3",
@@ -1515,8 +1515,8 @@ fn json_escape(s: &str) -> String {
 fn manifest_r2_allowlist(manifest_json: &str) -> Result<BTreeSet<String>, String> {
     let mut keep = BTreeSet::new();
     keep.insert("manifest.json".to_string());
-    keep.insert("fl-Oz/manifest.json".to_string());
-    keep.insert("fl-Oz/build-stats.json".to_string());
+    keep.insert("ss-Oz/manifest.json".to_string());
+    keep.insert("ss-Oz/build-stats.json".to_string());
     for raw_url in extract_json_string_field(manifest_json, "url")? {
         let rel = raw_url
             .strip_prefix("/assets/")
@@ -1586,9 +1586,9 @@ fn delete_r2_keys(bucket: &str, keys: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes every object in `fl-web-assets` not referenced by the newly uploaded `manifest.json` (L-103).
+/// Removes every object in `signature-studio-assets` not referenced by the newly uploaded `manifest.json` (L-103).
 fn prune_stale_r2_assets() -> Result<(), String> {
-    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/fl-Oz/manifest.json");
+    let manifest_file = format!("{OUT_APP_DIR}/bundle/raw/ss-Oz/manifest.json");
     let text = fs::read_to_string(&manifest_file).map_err(|e| format!("{manifest_file}: {e}"))?;
     let keep = manifest_r2_allowlist(&text)?;
     let remote = list_r2_bucket_keys(R2_BUCKET_NAME)?;
@@ -1646,7 +1646,7 @@ fn extract_steps() -> Vec<Step> {
         aws_step(&["s3", "cp", INSTALLER, &installer]),
         Step::Run(vec![
             "node".into(),
-            "app/scripts/extract-fl.mjs".into(),
+            "app/scripts/extract-installer.mjs".into(),
             installer,
             host,
             "--dlls".into(),
@@ -1873,8 +1873,8 @@ mod tests {
     #[test]
     fn percent_decode_handles_hash_and_spaces() {
         assert_eq!(
-            percent_decode("fl-Oz/PL_TLO_05_With%20You_A_D%23m_Dry.7e6295fff198.ogg").expect("decode"),
-            "fl-Oz/PL_TLO_05_With You_A_D#m_Dry.7e6295fff198.ogg"
+            percent_decode("ss-Oz/PL_TLO_05_With%20You_A_D%23m_Dry.7e6295fff198.ogg").expect("decode"),
+            "ss-Oz/PL_TLO_05_With You_A_D#m_Dry.7e6295fff198.ogg"
         );
         assert!(percent_decode("bad%2").is_err());
         assert!(percent_decode("bad%ZZ").is_err());
@@ -1883,29 +1883,29 @@ mod tests {
     #[test]
     fn manifest_allowlist_and_stale_prune_work() {
         let sample = r#"{
-            "engine": { "wasm": { "url": "/assets/fl-Oz/engine.aaaa.wasm" } },
-            "seedPack": { "url": "/assets/fl-Oz/seed.bbbb.flpack" },
-            "dllPack": { "url": "/assets/fl-Oz/dll.cccc.flpack" },
+            "engine": { "wasm": { "url": "/assets/ss-Oz/engine.aaaa.wasm" } },
+            "seedPack": { "url": "/assets/ss-Oz/seed.bbbb.sspack" },
+            "dllPack": { "url": "/assets/ss-Oz/dll.cccc.sspack" },
             "lazy": [
-                { "url": "/assets/fl-Oz/A%20D%23m.dddd.ogg" }
+                { "url": "/assets/ss-Oz/A%20D%23m.dddd.ogg" }
             ]
         }"#;
         let keep = manifest_r2_allowlist(sample).expect("allowlist");
         assert!(keep.contains("manifest.json"));
-        assert!(keep.contains("fl-Oz/manifest.json"));
-        assert!(keep.contains("fl-Oz/build-stats.json"));
-        assert!(keep.contains("fl-Oz/engine.aaaa.wasm"));
-        assert!(keep.contains("fl-Oz/A D#m.dddd.ogg"));
+        assert!(keep.contains("ss-Oz/manifest.json"));
+        assert!(keep.contains("ss-Oz/build-stats.json"));
+        assert!(keep.contains("ss-Oz/engine.aaaa.wasm"));
+        assert!(keep.contains("ss-Oz/A D#m.dddd.ogg"));
         let remote = vec![
             "manifest.json".into(),
-            "fl-Oz/engine.aaaa.wasm".into(),
-            "fl-Oz/engine.old.wasm".into(),
-            "fl-Oz/A D#m.dddd.ogg".into(),
-            "fl-engine-ci-dead/old.wasm".into(),
+            "ss-Oz/engine.aaaa.wasm".into(),
+            "ss-Oz/engine.old.wasm".into(),
+            "ss-Oz/A D#m.dddd.ogg".into(),
+            "ss-engine-ci-dead/old.wasm".into(),
         ];
         assert_eq!(
             stale_r2_keys(&remote, &keep),
-            vec!["fl-Oz/engine.old.wasm", "fl-engine-ci-dead/old.wasm"]
+            vec!["ss-Oz/engine.old.wasm", "ss-engine-ci-dead/old.wasm"]
         );
         assert!(manifest_r2_allowlist("{}").is_err());
         let list_json = r#"{"Contents":[{"Key":"a/b\"c.wasm"},{"Key":"d.ogg"}],"NextContinuationToken":"tok1"}"#;
@@ -2002,10 +2002,10 @@ mod tests {
         .expect("n-dsp.tsv");
         let manifest = r#"{
             "engine": {
-                "wasm": { "url": "/assets/fl-Oz/engine.wasm", "size": 140000000, "encodedSize": 16000000 }
+                "wasm": { "url": "/assets/ss-Oz/engine.wasm", "size": 140000000, "encodedSize": 16000000 }
             },
-            "seedPack": { "url": "/assets/fl-Oz/seed.flpack", "size": 63000000, "encodedSize": 28000000 },
-            "dllPack": { "url": "/assets/fl-Oz/dll.flpack", "size": 77000000, "encodedSize": 15000000 }
+            "seedPack": { "url": "/assets/ss-Oz/seed.sspack", "size": 63000000, "encodedSize": 28000000 },
+            "dllPack": { "url": "/assets/ss-Oz/dll.sspack", "size": 77000000, "encodedSize": 15000000 }
         }"#;
         let json = build_stats_json(Path::new(&dir.dir()), manifest).expect("build-stats");
         assert!(json.contains("\"aotFunctions\": 3,"));

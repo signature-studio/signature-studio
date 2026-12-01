@@ -199,7 +199,7 @@ export async function cycleWindow(guest, { cls, open, close }, n) {
 }
 
 /** the engine's stop as lib/stop.mjs reads it from the page's log (taken before any load of the page, which clears the log); null when the engine is not stopped.
- *  The report's last lines reach the page late: the harness' "fruity: exit code" line ends its stdout report, and the engine's stderr line of the stop ("fle: ...") comes after it,
+ *  The report's last lines reach the page late: the harness' "sigengine: exit code" line ends its stdout report, and the engine's stderr line of the stop ("fle: ...") comes after it,
  *  so the log is read once the exit code line is in it (6 s at most), and again 1 s later for the stderr line. */
 export async function stopReport(guest) {
   const st = await guest.state().catch(() => null);

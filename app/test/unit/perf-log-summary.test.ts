@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { NO_STOP_MESSAGE, format, hzClass, machineOf, summarize } from '../../scripts/perf-log-summary.mjs';
 
-const rec = (over: Record<string, unknown>, standIn = false, kind = 'emscripten-fruity-v1'): string =>
+const rec = (over: Record<string, unknown>, standIn = false, kind = 'signature-studio-v1'): string =>
   JSON.stringify({
     t: '2026-11-03T01:00:00.000Z',
     remote: 'tailnet',
@@ -145,7 +145,7 @@ const rec2 = (
       sid,
       seq,
       reason,
-      bundle: { name: 'fl', version: '1', engineKind: 'emscripten-fruity-v1', standIn: false },
+      bundle: { name: 'fl', version: '1', engineKind: 'signature-studio-v1', standIn: false },
       startup: { firstIdleSeconds: idle, targetSeconds: 10 },
       ui: { updates: { total: 9, recent10s: { n: 9, intervalMedianMs: 8, intervalP95Ms: 9, perSecond: hz } } },
       input: { n: 4, p95Ms: 30 },

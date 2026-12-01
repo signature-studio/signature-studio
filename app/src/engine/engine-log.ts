@@ -1,5 +1,5 @@
 // Reads what the lifted engine prints (stdout and stderr lines, in the order they were printed) into the few things the UI shows: why and how it stopped, the guest's windows,
-// the guest's threads, and the surfaces it reported with their SHA-256. The line formats are those of lift/harness/fruity.c (the "fruity:" lines), lift/runtime (window and thread
+// the guest's threads, and the surfaces it reported with their SHA-256. The line formats are those of lift/harness/fruity.c (the "sigengine:" lines), lift/runtime (window and thread
 // tables) and lift/harness/fruity_surface.c ("wf1-surface:"), as captured in decision 0134's Chrome runs. A line that does not match is ignored: nothing here can fail.
 
 export interface EngineWindow {
@@ -34,9 +34,9 @@ export interface EngineSurfaceReport {
 }
 
 export interface EngineLogSummary {
-  /** "fruity: == stop: ..." */
+  /** "sigengine: == stop: ..." */
   stopLine: string;
-  /** the engine's own words for why it stopped ("fle: RaiseException: ... stopped here"), without a "fruity: runtime message: " prefix */
+  /** the engine's own words for why it stopped ("fle: RaiseException: ... stopped here"), without a "sigengine: runtime message: " prefix */
   runtimeMessage: string;
   exitCode: number | null;
   threadSummary: string;
@@ -70,15 +70,15 @@ export function summarizeEngineLog(lines: readonly string[]): EngineLogSummary {
   for (const raw of lines) {
     const l = stripStream(raw);
     let m: RegExpExecArray | null;
-    if (l.startsWith('fruity: == stop:')) {
-      out.stopLine = l.slice('fruity: '.length);
+    if (l.startsWith('sigengine: == stop:')) {
+      out.stopLine = l.slice('sigengine: '.length);
       continue;
     }
-    if (l.startsWith('fruity: runtime message: ')) {
-      out.runtimeMessage = l.slice('fruity: runtime message: '.length);
+    if (l.startsWith('sigengine: runtime message: ')) {
+      out.runtimeMessage = l.slice('sigengine: runtime message: '.length);
       continue;
     }
-    // decision 0197: the wasm harness' abort path (trace_fruity.c __wrap_abort, e.g. fle_pruned()) writes these two lines without the "fruity: " prefix
+    // decision 0197: the wasm harness' abort path (trace_fruity.c __wrap_abort, e.g. fle_pruned()) writes these two lines without the "sigengine: " prefix
     if (l.startsWith('== stop:') && !out.stopLine) {
       out.stopLine = l;
       continue;
@@ -87,7 +87,7 @@ export function summarizeEngineLog(lines: readonly string[]): EngineLogSummary {
       out.runtimeMessage = l.slice('runtime message: '.length);
       continue;
     }
-    if ((m = /^fruity: exit code (-?\d+)/.exec(l))) {
+    if ((m = /^sigengine: exit code (-?\d+)/.exec(l))) {
       out.exitCode = Number(m[1]);
       continue;
     }
