@@ -7,7 +7,7 @@
 # - Inline production deploy in app-ci.yml & engine-build.yml (zero standalone deploy.yml).
 # - Credential isolation in agent-v2.yml, Tier-1 E2E (smoke + regression), and guard/scan.sh clean.
 set -u
-export GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
 here=$(cd "$(dirname "$0")" && pwd); top=$here/..; fail=0; T=$(mktemp -d "$here/../.tmp-spec.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 ok() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $3, got $2"; fail=1; : > "$T/failed"; fi; }
@@ -85,8 +85,8 @@ ok "agent-v2: open-pr blocks .github/(workflows|actions)/ changes (-z | grep -zq
   "$(jq -r '[.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push")) | (index("git diff --cached --no-renames --name-only -z") != null) and (index("grep -zqE") != null) and (index(".github/(workflows|actions)/") != null) and (index("exit 1") != null) and (index("git commit") != null) and (index("git diff --cached --no-renames --name-only -z") < index("grep -zqE")) and (index("grep -zqE") < index(".github/(workflows|actions)/")) and (index(".github/(workflows|actions)/") < index("exit 1")) and (index("exit 1") < index("git commit")) and (index("git commit") < index("git push")) and test("git\\s+diff\\s+--cached\\s+--no-renames\\s+--name-only\\s+-z\\s*\\|\\s*grep\\s+-zqE\\s+'\''\\^\\\\\\.github/\\(workflows\\|actions\\)/'\''")] | (length == 1) and all' "$AJ")" true
 ok "agent-v2: open-pr -z | grep -zqE guard blocks UTF-8, quoted, tab, and renamed paths while allowing benign UTF-8" "$(
   R=$T/open-pr-guard; git init -q -b main "$R"
-  git -C "$R" config user.name t && git -C "$R" config user.email t@e
-  echo ok > "$R/ok.txt" && git -C "$R" add -A && git -C "$R" commit -q -m base
+  git -C "$R" config user.name t && git -C "$R" config user.email t@e && git -C "$R" config commit.gpgsign false && git -C "$R" config tag.gpgSign false
+  echo ok > "$R/ok.txt" && git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q -m base
   res=""
   for p in '.github/workflows/テスト.yml' '.github/actions/テスト/action.yml' '.github/workflows/"evil".yml' $'.github/workflows/a\tb.yml' 'app/src/テスト.ts'; do
     git -C "$R" reset -q --hard HEAD && git -C "$R" clean -fdq

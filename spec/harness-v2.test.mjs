@@ -551,6 +551,8 @@ test('diff-review: blocks retired Emscripten/ramfs compat and per-commit backwar
   try {
     const gitEnv = {
       ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
     };
     const runGit = (...args) =>
