@@ -1211,6 +1211,106 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
   assert.equal(mergedTruncated.verdict, 'REQUEST_CHANGES');
 });
 
+test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays and parse emits fail-closed diagnostics', () => {
+  // 1. JSON object inside ```json fence containing ``` inside a string + prose {foo} outside
+  const fencedBackticks = [
+    'Reviewing {foo} and `${{ github.event.pull_request.number }}`:',
+    '```json',
+    JSON.stringify({
+      verdict: 'APPROVE',
+      summary: 'Verified ```accept\nnpm test --prefix app\n``` and literal braces {a} [b] with \\"quotes\\".',
+      findings: [],
+    }),
+    '```',
+    'Trailing prose with {bar}.',
+  ].join('\n');
+  const parsedFencedBackticks = extractJsonBlock(fencedBackticks);
+  assert.equal(parsedFencedBackticks?.verdict, 'APPROVE');
+  assert.match(parsedFencedBackticks?.summary ?? '', /```accept/);
+  assert.equal(validateReviewVerdict(parsedFencedBackticks).verdict, 'APPROVE');
+
+  // 2. Single-line fence and pm-triage ```accept payload compatibility
+  const singleLineFenced = '```json {"action":"create","reason":"ok","issues":[{"title":"Add MIDI input","size":"M","body":"Goal\\n```accept\\nnpm test\\n```"}]}```';
+  const parsedSingleLine = extractJsonBlock(singleLineFenced);
+  assert.equal(parsedSingleLine?.action, 'create');
+  assert.match(parsedSingleLine?.issues?.[0]?.body ?? '', /```accept/);
+
+  // 3. Unfenced JSON object surrounded by prose ${{ ... }} / {bar}
+  const unfencedWithProseBraces = [
+    'Checking workflow expression ${{ needs.resolve.outputs.head_sha }} and {foo}:',
+    '{"verdict":"REQUEST_CHANGES","summary":"Missing check","findings":[{"severity":"blocking","file":"tools/harness-v2/llm-review.mjs","message":"Handle {edge} case"}]}',
+    'Done {bar}.',
+  ].join('\n');
+  const parsedUnfenced = extractJsonBlock(unfencedWithProseBraces);
+  assert.equal(parsedUnfenced?.verdict, 'REQUEST_CHANGES');
+  assert.equal(parsedUnfenced?.findings?.length, 1);
+
+  // 4. Multiple fenced blocks where trailing block is [] and earlier block is { verdict: 'APPROVE', ... }
+  const trailingArrayAfterObject = [
+    '```json',
+    '{"verdict":"APPROVE","summary":"Chunk 1 ok","findings":[]}',
+    '```',
+    '```json',
+    '[]',
+    '```',
+  ].join('\n');
+  const parsedPreferObject = extractJsonBlock(trailingArrayAfterObject);
+  assert.equal(parsedPreferObject?.verdict, 'APPROVE');
+  assert.equal(validateReviewVerdict(parsedPreferObject).verdict, 'APPROVE');
+
+  // 5. Standalone JSON array [{"verdict":"APPROVE"}] returns the array and validateReviewVerdict rejects it fail-closed
+  const standaloneArrayRaw = '[{"verdict":"APPROVE","summary":"ok","findings":[]}]';
+  const extractedArray = extractJsonBlock(standaloneArrayRaw);
+  assert.equal(Array.isArray(extractedArray), true);
+  assert.equal(extractedArray.length, 1);
+  const rejectedArray = validateReviewVerdict(extractedArray);
+  assert.equal(rejectedArray.ok, false);
+  assert.equal(rejectedArray.error, 'review output must be a JSON object');
+
+  // 6. CLI `llm-review.mjs parse` fails closed on non-JSON stdout and emits diagnostic byte-count/preview to stderr
+  const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-llm-parse-diag-'));
+  try {
+    const rawPath = path.join(tmpDir, 'raw.txt');
+    const badText = 'Reviewer prose without JSON\nLine 2\twith control\x07chars ```fence``` tail marker';
+    fs.writeFileSync(rawPath, badText, 'utf8');
+    const cli = spawnSync(
+      process.execPath,
+      [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', rawPath, 'abcdef123456', 'haiku'],
+      { cwd: repo, encoding: 'utf8' },
+    );
+    assert.equal(cli.status, 1);
+    assert.equal(cli.stdout, '');
+    assert.match(cli.stderr, /llm-review: fail-closed \(review output must be a JSON object\)/);
+    assert.match(cli.stderr, new RegExp(`bytes=${Buffer.byteLength(badText, 'utf8')}`));
+    assert.match(cli.stderr, /lines=2 fences=2/);
+    assert.match(cli.stderr, /head="Reviewer prose without JSON Line 2 with control chars ```fence``` tail marker"/);
+
+    // Long non-JSON output emits both head and tail previews with newlines collapsed
+    const longPath = path.join(tmpDir, 'long.txt');
+    const longText = `HEAD_START_${'A'.repeat(240)}\nMIDDLE\n${'Z'.repeat(240)}_TAIL_END`;
+    fs.writeFileSync(longPath, longText, 'utf8');
+    const longCli = spawnSync(
+      process.execPath,
+      [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', longPath, 'abcdef123456', 'haiku'],
+      { cwd: repo, encoding: 'utf8' },
+    );
+    assert.equal(longCli.status, 1);
+    assert.match(longCli.stderr, /head="HEAD_START_/);
+    assert.match(longCli.stderr, /tail=".*_TAIL_END"/);
+
+    // 7. Pathological unclosed/nested brackets stay O(n) and fail closed (or still recover trailing valid JSON)
+    assert.equal(extractJsonBlock('{'.repeat(100000)), null);
+    assert.equal(validateReviewVerdict(extractJsonBlock('{'.repeat(100000))).ok, false);
+    assert.equal(extractJsonBlock(`${'{'.repeat(50000)}${'}'.repeat(50000)}`), null);
+    const trailingAfterUnclosed = extractJsonBlock(
+      `${'{'.repeat(100000)}{"verdict":"APPROVE","summary":"Recovered trailing JSON","findings":[]}`,
+    );
+    assert.equal(trailingAfterUnclosed?.verdict, 'APPROVE');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, arms auto-merge for CodeQL only, and blocks failures', () => {
   assert.equal(REVIEW_BOT_LOGIN, 'oc-pm-for-signature-studio[bot]');
   const headSha = '1111222233334444555566667777888899990000';

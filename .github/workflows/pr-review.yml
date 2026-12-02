@@ -19,7 +19,7 @@ jobs:
     name: LLM Code Review
     if: "!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'"
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: read
       issues: read
@@ -35,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7.1.0
@@ -44,33 +45,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/review-out"
-          git worktree add --detach "$RUNNER_TEMP/trusted-main" "origin/$BASE_REF"
-          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
-          linked=$(node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" linked-issue "$RUNNER_TEMP/pr.json" || true)
-          printf '%s' "$linked" > "$RUNNER_TEMP/review-out/linked.txt"
-          [ -z "$linked" ] || gh api "repos/$GH_REPO/issues/$linked" > "$RUNNER_TEMP/issue.json" || rm -f "$RUNNER_TEMP/issue.json"
-          git diff --stat "origin/$BASE_REF...HEAD" > "$RUNNER_TEMP/diff-stat.txt"
-          git log --no-merges --oneline "origin/$BASE_REF..HEAD" > "$RUNNER_TEMP/commits.txt"
-          git diff --no-renames "origin/$BASE_REF...HEAD" > "$RUNNER_TEMP/diff.patch"
-          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" build-prompt "$RUNNER_TEMP/trusted-main/AGENTS.md" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/diff-stat.txt" "$RUNNER_TEMP/commits.txt" "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/review-prompt.md"
+          set -euo pipefail; mkdir -p "$RUNNER_TEMP/review-out" "$RUNNER_TEMP/chunks" "$RUNNER_TEMP/verdicts"; git worktree add --detach "$RUNNER_TEMP/trusted-main" "origin/$BASE_REF"
+          git -c "credential.helper=!gh auth git-credential" fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"; linked=$(node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" linked-issue "$RUNNER_TEMP/pr.json" || true); printf '%s' "$linked" > "$RUNNER_TEMP/review-out/linked.txt"; [ -z "$linked" ] || gh api "repos/$GH_REPO/issues/$linked" > "$RUNNER_TEMP/issue.json" || rm -f "$RUNNER_TEMP/issue.json"
+          git diff --stat "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff-stat.txt"; git log --no-merges --oneline "origin/$BASE_REF..FETCH_HEAD" > "$RUNNER_TEMP/commits.txt"; git diff --no-renames "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff.patch"; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" prepare-chunks "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/chunks"
       - uses: $/.github/actions/setup-opencode
         with:
           opencode-auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
       - name: Run sandboxed read-only OpenCode reviewer & parse verdict (zero GitHub token)
         id: parse
         run: |
-          set -euo pipefail
-          cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; }
-          trap cleanup EXIT
-          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc
-          opencode run --agent reviewer < "$RUNNER_TEMP/review-prompt.md" > "$RUNNER_TEMP/raw-review.txt" 2> "$RUNNER_TEMP/review-stderr.log" || { tail -n 80 "$RUNNER_TEMP/review-stderr.log" >&2 || true; exit 1; }
-          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/raw-review.txt" "$HEAD_SHA" "$REVIEW_MODEL" > "$RUNNER_TEMP/review-out/verdict.json"
-          jq -r .markdown "$RUNNER_TEMP/review-out/verdict.json" > "$RUNNER_TEMP/review-out/review-body.md"
-          cat "$RUNNER_TEMP/review-out/review-body.md" >> "$GITHUB_STEP_SUMMARY"
-          echo "parsed=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7.0.2
+          set -euo pipefail; trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"' EXIT; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc; count=$(jq -er '.count' "$RUNNER_TEMP/chunks/manifest.json"); vf=()
+          for idx in $(seq 0 $((count - 1))); do num=$((idx + 1)); pad=$(printf '%03d' "$idx"); chunk_file="$RUNNER_TEMP/chunks/chunk-${pad}.patch"; pf="$RUNNER_TEMP/p-${pad}.md"; rf="$RUNNER_TEMP/review-out/r-${pad}.txt"; v="$RUNNER_TEMP/verdicts/v-${pad}.json"
+            node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" build-prompt --chunk "${num}/${count}" "$RUNNER_TEMP/trusted-main/AGENTS.md" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/diff-stat.txt" "$RUNNER_TEMP/commits.txt" "$chunk_file" "$RUNNER_TEMP/issue.json" > "$pf"
+            for _t in 1 2; do if opencode run --agent reviewer < "$pf" > "$rf" 2> "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" && node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$chunk_file" "$rf" "$HEAD_SHA" "$REVIEW_MODEL" > "$v"; then break; fi; tail -n 80 "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" >&2 || true; [ "$_t" -lt 2 ] || exit 1; done; vf+=("$v"); done
+          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" merge-chunks "$HEAD_SHA" "$REVIEW_MODEL" "$count" "${vf[@]}" > "$RUNNER_TEMP/review-out/verdict.json" && jq -r .markdown "$RUNNER_TEMP/review-out/verdict.json" > "$RUNNER_TEMP/review-out/review-body.md" && cat "$RUNNER_TEMP/review-out/review-body.md" >> "$GITHUB_STEP_SUMMARY" && echo "parsed=true" >> "$GITHUB_OUTPUT"
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: pr-review-${{ github.event.pull_request.number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-out

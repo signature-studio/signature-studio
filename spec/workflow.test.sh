@@ -62,9 +62,37 @@ ok "actions.lock tracks exact 6 workflows" \
 ok "actions.lock pins every dep to 40-char sha1" \
   "$(jq -r '[.dependencies | to_entries[] | select((.value.commit // "") | test("^sha1-[0-9a-f]{40}$") | not)] | length' "$T/actions.lock.json")" 0
 if gh actions-lock --version >/dev/null 2>&1; then
-  ok "gh actions-lock --verify-local valid" \
+  ok "gh actions-lock --verify-local valid with zero findings" \
     "$(cd "$top" && gh actions-lock --verify-local --json=valid,findings 2>/dev/null | jq -r '(.valid == true) and ((.findings | length) == 0)')" true
 fi
+ok "actions.lock covers 100% of external uses: in workflows & composite actions" "$("$PY" -c '
+import glob, os, re, sys, yaml
+top = sys.argv[1]
+lock = yaml.safe_load(open(os.path.join(top, ".github/workflows/actions.lock"), encoding="utf-8"))
+wf_map = lock.get("workflows") or {}
+deps = lock.get("dependencies") or {}
+norm = lambda r: re.sub(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/[^@]+(@.+)$", r"\1\2", r)
+def uses_in(p):
+    d = yaml.safe_load(open(p, encoding="utf-8")) or {}
+    out = [str(s["uses"]).strip() for j in (d.get("jobs") or {}).values() for s in (j.get("steps") or []) if s.get("uses")]
+    out += [str(s["uses"]).strip() for s in ((d.get("runs") or {}).get("steps") or []) if s.get("uses")]
+    return out
+acts = {f"$/.github/actions/{os.path.basename(os.path.dirname(p))}": uses_in(p) for p in glob.glob(os.path.join(top, ".github/actions/*/action.yml"))}
+bad = []
+for wf in sorted(glob.glob(os.path.join(top, ".github/workflows/*.yml"))):
+    rel = os.path.relpath(wf, top)
+    locked = set(wf_map.get(rel) or [])
+    for raw in uses_in(wf):
+        refs = acts.get(raw) if raw.startswith("$/") else [raw]
+        if refs is None:
+            bad.append(f"{rel}: missing composite {raw}"); continue
+        for r in refs:
+            n = norm(r)
+            if n not in locked or n not in deps:
+                bad.append(f"{rel}: {n}")
+if bad: print("\n".join(bad), file=sys.stderr)
+print(len(bad))
+' "$top")" 0
 
 # 4. Guard scan passes across all workflows, actions.lock, composite actions, guards, harness-v2, docs
 ok "guard/scan.sh clean across Harness V2" "$(cd "$top" && bash guard/scan.sh .github/workflows/*.yml .github/workflows/actions.lock .github/actions/*/action.yml guard/*.sh tools/harness-v2/* tools/harness-v2/.textlintrc.json docs/HARNESS_V2.md >/dev/null 2>&1; echo $?)" 0
@@ -120,6 +148,8 @@ ok "pr-review: llm-review exposes outputs.parsed, uploads review-out before fail
   "$(jq -r '[(.jobs["llm-review"].outputs.parsed == "${{ steps.parse.outputs.parsed }}"), (.jobs["llm-review"].steps | (map(.id == "parse") | index(true)) as $p | (map((.uses // "") | startswith("actions/upload-artifact@")) | index(true)) as $u | (map((.run // "") | contains("jq -r .verdict") and contains("APPROVE")) | index(true)) as $g | ($p != null and $u != null and $g != null and $p < $u and $u < $g and (.[$p].run | contains("parsed=true") and contains("GITHUB_OUTPUT")))), ((.jobs["submit-review"].if // "") | contains("!cancelled()") and contains("needs.llm-review.outputs.parsed == '\''true'\''"))] | all' "$PRJ")" true
 ok "pr-review: upload-artifact enables overwrite and submit-review pins review to HEAD_SHA via commit_id" \
   "$(jq -r '[([.jobs["llm-review"].steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | .with.overwrite == true] | (length >= 1) and all), ((.jobs["submit-review"].env.HEAD_SHA // "") == "${{ github.event.pull_request.head.sha }}" and ([.jobs["submit-review"].steps[] | .run // ""] | join("\n") | contains("commit_id") and contains("/reviews")))] | all' "$PRJ")" true
+ok "pr-review: llm-review verifies FETCH_HEAD == HEAD_SHA, wires prepare-chunks + chunk loop + merge-chunks, and uploads !cancelled()" \
+  "$(jq -r '[(.jobs["llm-review"].steps[0].with.ref == "main"), (.jobs["llm-review"]["timeout-minutes"] == 45), ([.jobs["llm-review"].steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | ((.if // "") | contains("!cancelled()"))] | (length >= 1) and all), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git rev-parse FETCH_HEAD") and contains("prepare-chunks") and contains("--chunk ") and contains("parse --diff-file \"$chunk_file\"") and contains("merge-chunks"))] | all' "$PRJ")" true
 ok "pm-triage: event-driven issues/PR closed only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, state=all 24h cap, read-only config + auth scrub" \
   "$(jq -r '[((.on | keys | sort) == ["issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
 for f in app-ci.yml engine-build.yml pr-review.yml; do
