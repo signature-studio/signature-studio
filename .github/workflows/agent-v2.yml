@@ -236,9 +236,6 @@ jobs:
     env:
       ISSUE: ${{ matrix.issue }}
       GH_REPO: ${{ github.repository }}
-      APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
-      APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -249,6 +246,10 @@ jobs:
           name: agent-v2-${{ matrix.issue }}
           path: ${{ runner.temp }}/in
       - name: Mint isolated App token (pull_requests:write), push agent/issue-N & open PR (NEVER main)
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
         run: |
           . tools/harness-v2/mint-app-token.sh
           base=$(cat "$RUNNER_TEMP/in/base-sha.txt")
@@ -356,9 +357,6 @@ jobs:
       contents: read
     env:
       CLAIMED: ${{ needs.select-and-route.outputs.claimed }}
-      APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
-      APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
       GH_REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       WORKER_RES: ${{ needs.worker.result }}
@@ -375,6 +373,10 @@ jobs:
           pattern: agent-v2-*
           path: ${{ runner.temp }}/artifacts
       - name: Comment outcome on claimed issues (Project Bridge moves Status to In review)
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
         run: |
           . tools/harness-v2/mint-app-token.sh
           for n in $(jq -r '.[]' <<<"$CLAIMED"); do

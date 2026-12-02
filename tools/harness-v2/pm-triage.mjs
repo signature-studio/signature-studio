@@ -20,6 +20,31 @@ export const VALID_SIZES = ['S', 'M', 'L', 'XL'];
 export const PROJECT_ORG = 'signature-studio';
 export const PROJECT_NUMBER = 3;
 
+const GLOBAL_LEGACY_FL_RE = new RegExp(LEGACY_FL_NAME_RE.source, `${LEGACY_FL_NAME_RE.flags.replace(/g/g, '')}g`);
+
+export function sanitizePromptLegacyTokens(text = '') {
+  let out = String(text ?? '');
+  if (!out) return '';
+  for (let pass = 0; pass < 5 && LEGACY_FL_NAME_RE.test(out); pass++) {
+    const next = out.replace(GLOBAL_LEGACY_FL_RE, (match) => {
+      let lead = '';
+      let core = match;
+      if (core.length > 1 && /[^A-Za-z0-9_]/.test(core[0]) && LEGACY_FL_NAME_RE.test(core.slice(1))) {
+        lead = core[0];
+        core = core.slice(1);
+      }
+      let trail = '';
+      if (core.length > 1 && /[^A-Za-z0-9_]/.test(core[core.length - 1]) && LEGACY_FL_NAME_RE.test(core.slice(0, -1))) {
+        trail = core[core.length - 1];
+      }
+      return `${lead}[retired-legacy-name]${trail}`;
+    });
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
 const Q_PROJECT =
   'query($login: String!, $number: Int!) { organization(login: $login) { projectV2(number: $number) { id fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }';
 const M_ADD =
@@ -150,9 +175,10 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
       return { ok: false, error: `issue "${title}" missing valid single-line \`\`\`accept block` };
     }
     const legacyHit = LEGACY_FL_NAME_RE.exec(title) ?? LEGACY_FL_NAME_RE.exec(body);
-    if (legacyHit) {
+    if (legacyHit || title.includes('[retired-legacy-name]') || body.includes('[retired-legacy-name]')) {
+      const token = legacyHit ? legacyHit[0].trim() : '[retired-legacy-name]';
       rejected.push(
-        `issue "${title}" contains retired legacy naming (${JSON.stringify(legacyHit[0].trim())}); expected Signature Studio / ss-* naming (L-104)`,
+        `issue "${title}" contains retired legacy naming (${JSON.stringify(token)}); expected Signature Studio / ss-* naming (L-104)`,
       );
       continue;
     }
@@ -233,7 +259,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line verification command).',
     '5. All newly filed issues enter GitHub Project #3 as Status=Backlog (owner promotes to Ready on the board).',
     '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-108).',
-    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss_*`); never copy retired legacy prefixes from historical notes into issue titles, bodies, or accept blocks.',
+    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders into issue titles, bodies, or accept blocks.',
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block:',
@@ -268,11 +294,11 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '',
     '---',
     '## pm-work/plan.md',
-    clipPlanMd(planMd),
+    clipPlanMd(sanitizePromptLegacyTokens(planMd)),
     '',
     '---',
     '## Recent Owner Instructions (pm-work/ledger/instructions.tsv tail)',
-    clipInstructionsTail(instructionsTail),
+    clipInstructionsTail(sanitizePromptLegacyTokens(instructionsTail)),
     '',
   ].join('\n');
 }

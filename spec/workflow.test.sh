@@ -151,6 +151,24 @@ ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh,
       ) | .name
     ] | length' \
     "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/pr-review.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json" "$T"/act-*.json)" 0
+ok "L-109 zero GIT_CONFIG_GLOBAL or GH_CONFIG_DIR writes to GITHUB_ENV across workflows & actions" \
+  "$(jq -s -r '
+    [ .[] |
+      ((.jobs // {})[]?.steps // []), ((.runs // {}).steps // []) | .[] |
+      select(((.run // "") | test("GIT_CONFIG_GLOBAL|GH_CONFIG_DIR")) and ((.run // "") | test("GITHUB_ENV")))
+    ] | length' \
+    "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/pr-review.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json" "$T"/act-*.json)" 0
+ok "every job calling \$/.github/actions/* has an earlier actions/checkout@ step" \
+  "$(jq -s -r '
+    [ .[] | (.jobs // {}) | to_entries[] |
+      .key as $jname | (.value.steps // []) as $steps |
+      ($steps | [to_entries[] | select((.value.uses // "") | startswith("actions/checkout@")) | .key] | min // -1) as $chk |
+      $steps | to_entries[] |
+      select((.value.uses // "") | startswith("$/.github/actions/")) |
+      select(($chk < 0) or (.key <= $chk)) |
+      $jname
+    ] | length' \
+    "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/pr-review.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json")" 0
 ok "agent-v2: report step 0 checks out immutable main" \
   "$(jq -r '[(.jobs.report.steps[0].uses | startswith("actions/checkout@")), (.jobs.report.steps[0].with.ref == "main")] | all' "$AJ")" true
 ok "auto-merge-gate: zero github-actions[bot] literal (L-109)" \

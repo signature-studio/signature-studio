@@ -38,9 +38,9 @@
 ### C-2 描画が音声を圧迫しない(Worker 分離の完了)
 
 - 現状(コードから。答え: 分離は途中である):
-  - ページ(メインスレッド)、エンジンの Worker(fl-engine)、音声の出力(AudioWorklet)は分かれている(app/src/engine/client.ts:75、app/src/audio/page-audio.ts:159)。
-  - しかし、エンジン(wasm)、デスクトップの合成と提示(app/src/engine/worker.ts:381 の deskTick)、音声の書き込み(lift/runtime/fle_audio_transport.c:54)、音声の実時間の待ち(同 108 行)は、同じ fl-engine の Worker のイベントループで動く。
-  - ゲストの複数のスレッドも、1 つのホストのスレッドで協調して動く(lift/runtime/fle_thread.h:1〜6)。
+  - ページ(メインスレッド)、エンジンの Worker(ss-engine)、音声の出力(AudioWorklet)は分かれている(app/src/engine/client.ts:75、app/src/audio/page-audio.ts:159)。
+  - しかし、エンジン(wasm)、デスクトップの合成と提示(app/src/engine/worker.ts:381 の deskTick)、音声の書き込み(lift/runtime/ss_audio_transport.c:54)、音声の実時間の待ち(同 108 行)は、同じ ss-engine の Worker のイベントループで動く。
+  - ゲストの複数のスレッドも、1 つのホストのスレッドで協調して動く(lift/runtime/ss_thread.h:1〜6)。
 - 実測が要ること: スレッドの配置(CDP の Target の数と Worker の URL)と、描画の所要(window.__app.deskStats の composeMs・putMs)(survey-c2-worker-split)。P3 の underrun は、所定のプロジェクトが runner に無いので、未確認になる。
 - 前提: P3 の所定のプロジェクトは依頼者の個人のファイルで、runner に無い。入力が無いと作業者は報告して止まる。
 - 受け入れの条件(案): (a) 描画の合成と提示が、音声の書き込みと別の Worker で動く(実測: Target の数と、Worker の URL)。(b) P3 の実測(所定のプロジェクト、Song Mode、n=3)で underrun が 0。
@@ -49,7 +49,7 @@
 
 - 現状(コードから):
   - seed の表(lift/harness/seeds/vfs-seed-idle1.tsv、247 行)には、言語パックが en.svg の 1 件(239 行)、テーマが Artwork\Skins\Default の 3 件(24〜26 行)、テンプレートは Data\Templates\ のディレクトリだけ(18 行。ファイルは 0 件)、既定のプロジェクトが Data\System\Empty.flp の 1 件(161 行)、デモが NewStuff.flp の 1 件(30 行)。
-  - 抽出は app/scripts/extract-fl.mjs。作業ジョブが持つ抽出ツリーは、DLL の表と seed の行の物だけ(.github/workflows/agent.yml の extract ジョブ)。
+  - 抽出は app/scripts/extract-installer.mjs。作業ジョブが持つ抽出ツリーは、DLL の表と seed の行の物だけ(extract ステップ)。
 - 未確認: インストーラの全件の一覧。runner に無い(R2 のキーは extract ジョブにだけある)。必要な全件の数。
 - 実測が要ること: seed の行と抽出ツリーの突き合わせ、起動時に見つからないパスの記録(survey-c3-fl-resources)。
 - 前提: 共通の前提の inventory(インストーラの一覧)。作る経路と実現可能性は、下の「共通の前提」の節。
@@ -81,14 +81,14 @@
   - 単体の VST3 ホストの wasm(別の Worker)は、Serum 2(#1336)・OTT(#1337)・Vital(#1338)の 1 ブロック(4,096 フレーム)を処理し、非無音の出力を返すところまで実測した(pm-work/findings/serum2-1336.md・c5-ott-1337.md・vital-read-1338.md)。子の Issue は、これで閉じた。
   - その wasm は FL のゲストに届いていない。app/src/plugins/ の外からの import は 0 件(grep)。Channel Rack と Plugin database からは使えない。
   - 未接続の内容(c5-ott-1337.md の 4): OTT が guest の VFS に無い(seed の表に VST3 の行が無い)・実モジュールの表(lift/harness/b2d2/modules.tsv)に無い・PE(.vst3)の配信が無い・ブラウザの WorkerHandle が無い・guest の COM 呼び出しの代理が無い。
-  - Plugin database に、外部の項目を作っていない。項目は内蔵の 15 件だけ(lift/crates/fe-build/src/plugins.rs の plugin_db_rows。pm-work/findings/plugin-database-rows.md)。E2E の external-ott・external-serum-2・external-vital は expectFail '#1324' のまま。これを直す Issue は、これまで無かった。
+  - Plugin database に、外部の項目を作っていない。項目は内蔵の 15 件だけ(lift/crates/ss-build/src/plugins.rs の plugin_db_rows。pm-work/findings/plugin-database-rows.md)。E2E の external-ott・external-serum-2・external-vital は expectFail '#1324' のまま。これを直す Issue は、これまで無かった。
   - Sampler の UI が出る理由: 記録が無い。推定: FL から VST3 が見えず、代替の表示になった(未検証)。
-  - 入力は作業ジョブまで届く(旧記述の訂正): 外部のインストーラは、extract ジョブが R2 から取ってキャッシュに置く。作業ジョブは同じキャッシュから lift/out-app/external に置き、照合する(.github/workflows/agent.yml の 219〜263 行・588〜611 行。spec/workflow.test.sh の (k) が検査する)。e2e.yml は fe-build external を実行する(49 行)。
+  - 入力は作業ジョブまで届く(旧記述の訂正): 外部のインストーラは、extract ジョブが R2 から取ってキャッシュに置く。作業ジョブは同じキャッシュから lift/out-app/external に置き、照合する。E2E ビルドは ss-build external を実行する。
   - 製品のプラグインの処理は、最後に 2026-11-25 に変わった(#1338 の載せ直し)。
 - 設計の論点(未決。次の測定で決める):
   - 案 A: プラグインを別の Worker のホストで動かし、guest の COM 呼び出しを代理する。プラグイン自身のウィンドウを、FL のウィンドウに出しにくい。
   - 案 B: .vst3 を、内蔵のプラグインと同じ形(lift/plugins/<名前>/plugin.tsv・guest のアドレス空間の module・1 プラグイン 1 wasm の lazy)で lift し、FL の VST3 のホストの code が、LoadLibraryW → GetPluginFactory → COM を guest の中で実行する。プラグインのウィンドウは、guest の GDI で描かれる。
-  - AVX: cpuid は AVX 無し・OSXSAVE 無しを答える(lift/runtime/fle_cpuid.c)。VEX 系の命令は、リフタが扱わない(vital-read-1338.md に "mnemonic outside minimal set" の行が 228 件)。プラグインが SSE の経路を選ぶかは未確認。
+  - AVX: cpuid は AVX 無し・OSXSAVE 無しを答える(lift/runtime/ss_cpuid.c)。VEX 系の命令は、リフタが扱わない(vital-read-1338.md に "mnemonic outside minimal set" の行が 228 件)。プラグインが SSE の経路を選ぶかは未確認。
   - 次の測定: FL の走査(Plugin Manager の Find installed plugins)で、止まる所と欠けている物を表にする(#1569。#1324 の子。2026-11-29 に起票)。
 - 完了の条件(実測。E2E と画像で確かめる。5 つ全て):
   1. Plugin database の Installed\Effects か Installed\Generators に、Serum 2・OTT・Vital の名前が出る。
@@ -105,8 +105,8 @@
 
 - 現状(コードから):
   - トップバーの部品(Tempo・Song Position・Pattern Selector)は、ページには無い(app/index.html:23〜27 の #toolbar は 3 つの要素だけ)。FL 本体の部品として、エンジンのウィンドウの中で描かれる。
-  - 右クリックは、ページが contextmenu の既定の動作を止め(app/src/input/pointer.ts:68・104)、エンジンのウィンドウへ WM_CONTEXTMENU として届く(lift/runtime/fle_input.c:973〜993)。
-  - しかし、TrackPopupMenu は何も表示せず、選ばれないまま閉じる(lift/runtime/fle_crash1_menu.c:600〜615。同 fle_crash1_menu.h:5)。これが、メニューが出ない原因の候補である(推定。実測で確かめる)。
+  - 右クリックは、ページが contextmenu の既定の動作を止め(app/src/input/pointer.ts:68・104)、エンジンのウィンドウへ WM_CONTEXTMENU として届く(lift/runtime/ss_input.c:973〜993)。
+  - しかし、TrackPopupMenu は何も表示せず、選ばれないまま閉じる(lift/runtime/ss_crash1_menu.c:600〜615。同 ss_crash1_menu.h:5)。これが、メニューが出ない原因の候補である(推定。実測で確かめる)。
 - 実測が要ること: headless Chrome で、右クリック後の画面の差と、ログ(survey-c6-topbar-menus)。
 - 前提: メニューの描画は、画面の合成(C-2 の分離)の上に載る。C-4 の UI からの選択が、このメニューに依る。
 - 受け入れの条件(案): Tempo・Song Position・Pattern Selector の右クリックで、メニューが画面に出る(前後の画面の差が 0 でない)。項目を選ぶと、値が変わる(Tempo の値など)。
@@ -121,7 +121,7 @@
 - 現状(コードから。この方針と比べる):
   - 起動時の取得は 4 つで、すべて起動の前にまとめて取る: エンジン wasm・seed pack・DLL pack・glue(app/src/main.ts:714〜717 行)。起動前と起動後の区分は、今は無い。
   - DLL pack は 11 ファイル(FLEngine と 10 モジュール。88675800 B。run 44673024703 の判定の出力の `dll pack` の行)。エンジンへは起動引数(lift/harness/web/pack.args の --args 行)で並べて渡され、Fruity の 3 つを含む。
-  - モジュールの PE の扱い: lift/runtime/fle_realmod.h の冒頭は、「ビルドが同じプログラムにリンクし、リベース・lift した第 2 の PE」を real module と呼ぶ。10 モジュールがどちらの扱いか、読みでは分からない(未確認)。
+  - モジュールの PE の扱い: lift/runtime/ss_realmod.h の冒頭は、「ビルドが同じプログラムにリンクし、リベース・lift した第 2 の PE」を real module と呼ぶ。10 モジュールがどちらの扱いか、読みでは分からない(未確認)。
   - lowered の一覧は、モジュール別に lift/harness/hyb/lists/ の 8 件(b2d・dsp・elastique・fle・ft・ilt・oggio・qfc)。Fruity の一覧は無い。
   - 取得の先例: app/src/engine/chunk-io.ts(1〜10 行。decision 0314: 遅延の install tree の chunk を、別の I/O Worker が取り、エンジンは Atomics.wait で待つ)。プラグインごとに Worker を持つ先例: app/src/plugins/plugin-client.ts と app/src/plugins/ott-host.ts(OTT の 1 インスタンス 1 Worker)。
   - 配信: app/worker/index.ts の 2 行目(/assets/* は R2 から、単一の Range・ETag・保存された Content-Encoding で返す)。ページは app/src/bundle/loader.ts の fetchAsset(185 行)と loadPack(219 行)で、manifest の SHA-256 と大きさを検査する(verifyingStream 138 行)。
@@ -131,7 +131,7 @@
   3. 検証と版: 各 wasm の SHA-256 と大きさを、manifest で検査する(今の loader と同じ作り)。ブラウザのキャッシュの扱い。
   4. 起動前の予算: 起動前に取る物の大きさ。今の bundle は、engine wasm 165848536 B(br 17510392 B)、seed pack 20780949 B、DLL pack 88675800 B(同じ判定の出力)。起動前に残す物と、P1 の 10 秒に入るかは、起動の実測(P1)で決める。
   5. 音声への負荷: 取得と wasm のコンパイル・インスタンス化を、音声を作る Worker の外で行う(C-2 の分離と同じ考え)。今は、取得もコンパイルも、ページのメインスレッドで行われている(app/src/main.ts:714〜717 行が loadWasm と loadPack を呼ぶ)。
-  6. 1 プラグイン 1 wasm の作り方: fe-build の bundle(lift/crates/fe-build/src/main.rs の pack_step_for)と、wasm の出し方(lift/crates/fe-wasmgen)。survey-c4 で読む。
+  6. 1 プラグイン 1 wasm の作り方: ss-build の bundle(lift/crates/ss-build/src/main.rs の pack_step_for)と、wasm の出し方(lift/crates/ss-wasmgen)。survey-c4 で読む。
   7. Worker 数の上限: 1 プラグイン 1 wasm が上限に当たるかは、事前に考えない(依頼者の指示)。試行で当たったら、その時点で方針を見直す。
 
 ## 共通の前提: インストーラの一覧(inventory)
@@ -139,20 +139,20 @@
 - 定義: インストーラ(FL Studio の exe)の中の、インストール先の全ファイルの表。列は、guest のパス、抽出先(lift/out-app/host の中の相対パス)、大きさ(バイト)、SHA-256、(DLL などの実行形式なら)import した DLL の名前。C-3 と C-4 が使う。C-5 の外部プラグインのインストーラにも使えるかは未確認(形式を確かめていない)。
 - 経路(案): extract ジョブ(R2 のキーを持つ)で一覧を作り、キャッシュツリー(lift/out-app/host)の中に置く。作業ジョブは、復元されたツリーから読む。commit が要るなら、作業ジョブが queue/inputs/ にコピーして commit する(案。判定ステップで scan される)。
 - 実現可能性(読みのみ。2026-11-21。この機械では製品を build・実行していない):
-  1. 件数と guest パスは、既に作られている。app/scripts/lib/nsis-script.mjs の installTree(102〜124 行)は、section 0 の EXTRACTFILE のうち、インストール先の下の物を [番号, guest パス, ストリームの位置] で返す($PLUGINSDIR と $TEMP は 118 行で除く)。app/scripts/extract-fl.mjs は 69〜70 行でこの表を Map にしているが、出力はしていない。section 0 の外の EXTRACTFILE は、この表に入らない(差の件数は未確認)。
+  1. 件数と guest パスは、既に作られている。app/scripts/lib/nsis-script.mjs の installTree(102〜124 行)は、section 0 の EXTRACTFILE のうち、インストール先の下の物を [番号, guest パス, ストリームの位置] で返す($PLUGINSDIR と $TEMP は 118 行で除く)。app/scripts/extract-installer.mjs は 69〜70 行でこの表を Map にしているが、出力はしていない。section 0 の外の EXTRACTFILE は、この表に入らない(差の件数は未確認)。
   2. 大きさと SHA-256 は、復号しないと分からない。各ファイルのストリームは独立で(app/scripts/lib/nsis.mjs の streamFile、116〜121 行: 4 バイトの長さ語、LZMA1 の 5 バイトの props、データ)、展開後の長さはストリームに無い。圧縮されていない物(長さ語の最上位ビットが 0)だけは、長さ = clen。復号の所要は、pure JS の app/scripts/lib/lzma1.mjs の速さに依るので、全件の所要は未確認(推定の材料が無い)。
-  3. DLL の import は、読み取りツールが既にある。Rust の fe-pe(lift/crates/fe-pe)の CLI `pe-info FILE` は、import した DLL の名前を出す(lift/crates/fe-pe/src/main.rs の 67〜105 行)。ただし extract ジョブは lift を build しない(agent.yml の extract ジョブは aws と node ステップだけで、cargo は動かさない)。extract ジョブで fe-pe だけを cargo build すれば、lift/ を変えずに済む(ビルドの所要は未確認)。
+  3. DLL の import は、読み取りツールが既にある。Rust の ss-pe(lift/crates/ss-pe)の CLI `pe-info FILE` は、import した DLL の名前を出す(lift/crates/ss-pe/src/main.rs の 67〜105 行)。ただし extract ジョブは lift を build しない(agent.yml の extract ジョブは aws と node ステップだけで、cargo は動かさない)。extract ジョブで ss-pe だけを cargo build すれば、lift/ を変えずに済む(ビルドの所要は未確認)。
   4. 作る場所: driver/ に新規の 1 ファイル(案: driver/inventory.mjs)。app/scripts/lib/nsis.mjs と nsis-script.mjs を、読むだけで import する。agent.yml の extract ジョブの「インストーラを取り、抽出する」ステップで、rm -f の前に呼ぶ。出力は $RUNNER_TEMP/host/inventory.tsv(ツリーの中なので、キャッシュに入り、lift/out-app/host に移る)。
   5. キャッシュキー: 既存のツリーには一覧が無いので、一覧を入れるにはキーを変えて抽出し直すしかない。キーは agent.yml の 2 か所(64 行: extract ジョブの cache、154 行: run ジョブの restore。どちらも extract-tree-<hashFiles(...)>)にあり、両方に driver/inventory.mjs を足す。run ジョブの restore は fail-on-cache-miss なので、2 か所のキーがずれると、作業ジョブは全件落ちる。キーを変えた直後は、同時に並ぶ作業ジョブが全部 cache miss で抽出し直す(重複。推定)。
   6. 失敗時: 一覧生成ステップが落ちると、extract ジョブが失敗する。キャッシュが保存されるのが成功した時だけかは未確認(runs-on/cache の仕様)。保存されなければ、全件が毎回 miss になる。
-  7. 触れないもの: app/・lift/・ci/・deploy.yml は変えない。deploy.yml の抽出は、lift/target/release/fe-build extract(deploy.yml の 37 行)で、別のキー(host-...。32 行)を使う別経路なので、影響しない。ただし、agent.yml の抽出ステップは lift/crates/fe-build/src/main.rs の extract_steps(531〜548 行)と同じ手順になるので、2 か所の手順がずれないように注意する。
+  7. 触れないもの: app/・lift/・ci/・deploy.yml は変えない。deploy.yml の抽出は、lift/target/release/ss-build extract(deploy.yml の 37 行)で、別のキー(host-...。32 行)を使う別経路なので、影響しない。ただし、agent.yml の抽出ステップは lift/crates/ss-build/src/main.rs の extract_steps(531〜548 行)と同じ手順になるので、2 か所の手順がずれないように注意する。
   8. 結論: agent.yml と driver/ の新規 1 ファイルで、app/・lift/・ci/・deploy.yml に触れずに、一覧は作れる。queue/ の中だけでは置けない(queue/ はキューの状態と入力の置き場所で、ツールは置かない)。deploy.yml の paths は app/**・lift/**・ci/**・deploy.yml の 4 つだけ(deploy.yml の 4〜8 行)。
-  9. 代案(app/ を変える): app/scripts/extract-fl.mjs に一覧の出力を足すのが一番小さいが、app/** が deploy.yml を動かすので、報告が要る。監査・受付が決める。
+  9. 代案(app/ を変える): app/scripts/extract-installer.mjs に一覧の出力を足すのが一番小さいが、app/** が deploy.yml を動かすので、報告が要る。監査・受付が決める。
 - 未確認: 全件の展開の所要と大きさ、section 0 の外の EXTRACTFILE の件数、キャッシュの保存の条件、installTree の件数と extractFiles の件数の差。これらは、一覧生成ステップを入れた後の extract ジョブの計測で測る。
 - 実装(2026-11-21。タスク inventory-0。上の 4〜5 の案は、次の形に変えた: extract-tree のキーとツリーは変えず、一覧を別のキャッシュに入れる):
   - .github/workflows/agent.yml の extract ジョブに、`if: startsWith(inputs.task, 'inventory')` の 2 段階を足した。「一覧(inventory)を作る」は、インストーラを取り直し(既存の抽出と同じ s3 cp)、driver/inventory.mjs で表を作る。「一覧(inventory)を R2 のキャッシュに保存する」は runs-on/cache/save で、キーは inventory-<run_id>-<run_attempt>、path は $RUNNER_TEMP/inventory。run ジョブに同じ if ステップを 1 つ足した(runs-on/cache/restore。fail-on-cache-miss: true。同じ path とキー)。R2_ARTIFACT のキーは extract ステップにだけ渡し、run ステップには無い。
   - driver/inventory.mjs(新規): app/scripts/lib/nsis.mjs と nsis-script.mjs を読むだけで使う(app/ は変えない)。installTree の結果から、接頭辞を外した guest パスを作る。表の列は guest・bytes・sha256・kind(dll・exe・other)・imports(dll と exe の PE の import した DLL の名前。小文字、; 区切り)。展開するのは dll・exe と Plugins\・Data\ の下の物だけ(全件の展開の所要は未計測のため)。インストール先の既定値は会社名を含むので、表にもファイルにも書かない。
-  - driver/inventory-commit.sh(新規): $RUNNER_TEMP/inventory/fl-installer-files.tsv を、見出しを残して C ロケールで並べ、queue/inputs/fl-installer-files.tsv に置き、1 つの commit にする。
+  - driver/inventory-commit.sh(新規): $RUNNER_TEMP/inventory/ss-installer-files.tsv を、見出しを残して C ロケールで並べ、queue/inputs/ss-installer-files.tsv に置き、1 つの commit にする。
   - queue/tasks/inventory-0.md: mode: script・run: bash driver/inventory-commit.sh・accept: の行(表の行数 100 以上、Effects の dll 20 以上、Generators の dll 10 以上、dll の全行に 64 桁の SHA-256)。
   - 通常のタスク(inventory で始まらない)は、新しいステップが全て skip される。spec/driver.test.sh で、inventory の if が 3 つで、他の if: は変更前の 11 件のままであることを検査する。app/・lift/・ci/・deploy.yml は変えない。
   - 未確認: 実インストーラでの動作(NSIS の読み、表の行数と Effects・Generators の dll の件数、展開の所要)。ダミー PE とモック読み込みで確かめただけ。inventory-0 の run の結果(表の件数)は、その run の後に確かめる。
@@ -191,3 +191,6 @@
 - 2026-11-21(機能タスク 5 件): survey の 6 件は完了し、実測が入った。依頼者の是正(1800 件のコミットで、HiDPI・右クリック・テンプレートが 1 つも解決していない。タスクの粒度を大きくして開発を加速する)を受けて、機能の課題を大きなタスク 5 件にした: feat-c2-render-worker・feat-c1-hidpi・feat-c6-popup-menus・feat-delivery-lazy-load・feat-c3-resources-seed(queue/tasks/feat-*.md)。Issue は ready で作った(題名は同じ名前)。C-4・C-5 は、inventory と lazy-load の後にバッチにする。feat-c3-resources-seed は、抽出ツリーが seed 表と同じ範囲(238 件 = 227 + 11)なので、件数の増加は受け入れに入れていない(survey-c3 の実測による)。
 - 2026-11-21(inventory): インストーラの全ファイルの一覧の経路を入れた(タスク inventory-0。extract ジョブの 2 段階と run ジョブの 1 ステップが inventory の作業だけで動く。driver/inventory.mjs・driver/inventory-commit.sh・queue/tasks/inventory-0.md)。spec/driver.test.sh は 182 件が通る。queue/tasks の検査は、mode: script なら run: の行、mode: agent なら 規模: 大を要求する形に直した。実インストーラでの動作は未確認。
 - 2026-11-21(L-038): 依頼者の是正で、エージェントのタスクは 1 件ごとに queue/tasks/<名前>.md を持ち、内容が互いに異なる決まりにした。型(queue/kinds)から機械的に出した本文は、mode: agent でも起動しない(fill が検査し、閉じる)。spec/driver.test.sh は、accept の行と見出しの重複が 0 であることと、型に mode: agent が無いことを検査する。lower-0x の古い型は、型の行が無いので、この検査の対象外(指示一覧 L-037)。
+- 2026-12-02(L-104 命名正規化および Issue 起票済み・対応済み項目の整理): `pm-work/plan.md` 内の旧称トークンを Signature Studio 標準命名(`ss-build`・`ss-engine`・`ss_*`・`extract-installer.mjs`)へ正規化した。また、重複起票を防ぐため、既に起票済み・対応済みの項目を明記する:
+  - 完了・クローズ済み: `#1575`（起動時 2 fps 調査およびスプラッシュ描画の改善）、`#1395`（多言語起動および `ILSvg_x64.dll` 対応）。
+  - 起票済み（Open / Project #3 管理中）: `#1596`（Unlock / ライセンス登録のオフライン認証・OPFS 永続化）、`#1597`（Detached Window の Document PiP / 独立ポップアップウィンドウ対応）、`#1598`（外部 VST3 プラグイン統合・Fruity Wrapper / Serum 2 / Vital / OTT 等）、`#1599`（`FLEX_x64.dll` の lift と組み込みシンセ統合）、`#1604`（内蔵インストゥルメント第 1 段 16 件の 1 プラグイン 1 wasm 化、`#1599` 待ち）、`#1605`（内蔵エフェクト未着地 16 件の 1 プラグイン 1 wasm 化）。

@@ -62,8 +62,8 @@
 ## 4. Stateless Control Plane (`tools/harness-v2/reconcile.mjs`)
 
 Replaces `.tmp-watch.sh` (which blocked 3–5h inside single-run `gh run watch` and capped closed issues at `--limit 500`) and the `$584` sticky PM session:
-- Run via a stateless periodic check: `node tools/harness-v2/reconcile.mjs --apply`.
-- Inspects all open PRs, active runs, and labeled issues in one non-blocking `<3s` paginated pass: clears stale `running` labels, tags 2-failure `needs-split`, identifies merge-ready green PRs, and alerts on red `main`.
+- Run via a stateless periodic check: `node tools/harness-v2/reconcile.mjs --json`.
+- Inspects all open PRs, active runs, Project `In progress` issues, and 2-failure circuit breakers in one non-blocking `<3s` paginated pass, identifying merge-ready green PRs and alerting on red `main`.
 
 ---
 

@@ -10,9 +10,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REVIEW_BOT_LOGIN, TRUSTED_REVIEW_ASSOC } from './auto-merge-gate.mjs';
+import { BRIDGE_BOT_LOGIN, WORKER_BOT_LOGIN } from './constants.mjs';
 
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
+export const LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v2:llm-review:changes-requested -->';
 export const MAX_FAILED_ATTEMPTS = 2;
 
@@ -22,14 +24,25 @@ const EXPLICIT_ESCALATION_LABELS = new Set(['escalate-sonnet', 'needs-sonnet']);
 export function countFailedAttempts(comments = []) {
   if (!Array.isArray(comments)) return 0;
   let count = 0;
+  const seenReviewHeads = new Set();
   for (const c of comments) {
     const body = typeof c?.body === 'string' ? c.body : '';
-    if (body.includes(SENDBACK_MARKER)) {
+    const login = String(c?.user?.login ?? '');
+    if (body.includes(SENDBACK_MARKER) && login === BRIDGE_BOT_LOGIN) {
       count = 0;
+      seenReviewHeads.clear();
       continue;
     }
-    if (body.includes(`${ATTEMPT_MARKER}:failed`)) count++;
-    else if (body.startsWith('落ちた:') || body.startsWith('時間切れで取り消された:')) count++;
+    if (body.includes(`${ATTEMPT_MARKER}:failed`) && login === WORKER_BOT_LOGIN) count++;
+    else if (body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER) && login === REVIEW_BOT_LOGIN) {
+      const m = /PR #(\d+) \(([0-9a-f]{7,40})\)/.exec(body);
+      if (m) {
+        const key = `${m[1]}:${m[2]}`;
+        if (seenReviewHeads.has(key)) continue;
+        seenReviewHeads.add(key);
+      }
+      count++;
+    }
   }
   return count;
 }
@@ -80,7 +93,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
         if (cleanedBody) {
           latestPrFeedback = {
             author: latestVerdict?.user?.login ?? 'pr-reviewer',
-            createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
+            createdAt: latestVerdict.submitted_at ?? '',
             excerpt: formatPrReviewExcerpt(cleanedBody),
           };
         }
@@ -96,13 +109,15 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
       const isLlmChangesRequested = login === REVIEW_BOT_LOGIN && body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
       if (isLlmChangesRequested && (latestPrFeedback || latestPrVerdictState === 'APPROVED')) continue;
       if (c?.user?.type === 'Bot' && !isLlmChangesRequested) continue;
+      if (!isLlmChangesRequested) {
+        const assoc = String(c?.author_association ?? '').toUpperCase();
+        if (!TRUSTED_REVIEW_ASSOC.has(assoc)) continue;
+      }
       if (
         !isLlmChangesRequested &&
         (
           body.startsWith('<!-- project-bridge:') ||
-          body.startsWith('<!-- harness-v2:') ||
-          body.startsWith('落ちた:') ||
-          body.startsWith('時間切れで取り消された:')
+          body.startsWith('<!-- harness-v2:')
         )
       ) {
         continue;
@@ -113,7 +128,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
       if (!cleanedBody) continue;
       out.push({
         author: c?.user?.login ?? 'reviewer',
-        createdAt: c.created_at ?? c.createdAt ?? '',
+        createdAt: c.created_at ?? '',
         excerpt: cleanedBody.split('\n').slice(0, 20).join('\n').slice(0, 1500),
       });
     }
@@ -132,9 +147,10 @@ export function extractFailedSummaries(comments = []) {
   const out = [];
   for (const c of comments) {
     const body = typeof c?.body === 'string' ? c.body : '';
-    if (body.includes(`${ATTEMPT_MARKER}:failed`) || body.startsWith('落ちた:') || body.startsWith('時間切れで取り消された:')) {
+    const login = String(c?.user?.login ?? '');
+    if (login === WORKER_BOT_LOGIN && body.includes(`${ATTEMPT_MARKER}:failed`)) {
       out.push({
-        createdAt: c.created_at ?? c.createdAt ?? '',
+        createdAt: c.created_at ?? '',
         excerpt: body.split('\n').slice(0, 14).join('\n').slice(0, 1200),
       });
     }
@@ -168,7 +184,7 @@ export function routeTask({ issue = {}, comments = [], models = {}, maxAttempts 
       failedAttempts,
       maxAttempts,
       budgetNote: 'circuit-breaker tripped; decompose issue before retrying',
-      reason: `circuit-breaker: ${failedAttempts} failed attempts reached limit (${maxAttempts}); add needs-split label and decompose task instead of blind retries`,
+      reason: `circuit-breaker: ${failedAttempts} failed attempts reached limit (${maxAttempts}); moved to In review — decompose task instead of blind retries`,
     };
   }
 

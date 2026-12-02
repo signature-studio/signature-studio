@@ -39,6 +39,7 @@ export const BRIDGE_CONFIG = {
   repo: "signature-studio",
   botLogin: "oc-bridge-for-signature-studio[bot]",
   workerBotLogin: "oc-worker-for-signature-studio[bot]",
+  reviewBotLogin: "oc-pm-for-signature-studio[bot]",
   projectId: "PVT_kwDOFElKxM4Bsk_I",
   statusFieldId: "PVTSSF_lADOFElKxM4Bsk_Izhqygbw",
   statusOptions: {
@@ -50,9 +51,11 @@ export const BRIDGE_CONFIG = {
   } satisfies Record<StatusName, string>,
   runMarker: "<!-- project-bridge:run -->",
   sendbackMarker: "<!-- project-bridge:run:sendback -->",
+  llmSendbackMarker: "<!-- project-bridge:run:llm-sendback -->",
   startedMarker: "<!-- harness-v2:status:in-progress -->",
   attemptPrefix: "<!-- harness-v2:attempt:",
   breakerMarker: "<!-- harness-v2:circuit-breaker -->",
+  llmReviewMarker: "<!-- harness-v2:llm-review:changes-requested -->",
 } as const;
 
 export const RULES: readonly Rule[] = [
@@ -97,6 +100,18 @@ export const RULES: readonly Rule[] = [
       "comment.author_association": ["OWNER", "MEMBER", "COLLABORATOR"],
     },
     run: [{ kind: "sendback-if-in-review", body: BRIDGE_CONFIG.sendbackMarker }],
+  },
+  {
+    name: "llm-review-sendback",
+    event: "issue_comment",
+    action: "created",
+    match: {
+      "issue.pull_request": undefined,
+      "issue.state": "open",
+      "sender.login": BRIDGE_CONFIG.reviewBotLogin,
+      "comment.body": { startsWith: BRIDGE_CONFIG.llmReviewMarker },
+    },
+    run: [{ kind: "sendback-if-in-review", body: BRIDGE_CONFIG.llmSendbackMarker }],
   },
   {
     name: "agent-started-in-progress",

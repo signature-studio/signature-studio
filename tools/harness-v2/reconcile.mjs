@@ -1,20 +1,16 @@
 #!/usr/bin/env node
-// tools/harness-v2/reconcile.mjs [--dry-run] [--json] [--snapshot FILE]
-// Stateless Event-Driven Reconciler replacing `.tmp-watch.sh` (which blocked for 3-5h inside `gh run watch`
-// and silently capped closed issues at `--limit 500`) and eliminating the $584 monolithic PM session.
-// Run on a 60s systemd timer or webhook trigger: inspects ALL open PRs, active runs, and labeled issues in <3s.
+// tools/harness-v2/reconcile.mjs [--json] [--snapshot FILE]
+// Stateless read-only Reconciler inspecting open PRs, active runs, 2-failure circuit breakers, and main health in <3s.
+// All issue state transitions live in GitHub Project #3 + pm-work/project-bridge (zero V1 labels).
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { countFailedAttempts, MAX_FAILED_ATTEMPTS } from './model-router.mjs';
 
-const STALE_RUNNING_MS = 15 * 60 * 1000;
-
 export function reconcileState(snapshot, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const maxAttempts = opts.maxAttempts ?? MAX_FAILED_ATTEMPTS;
-  const staleMs = opts.staleRunningMs ?? STALE_RUNNING_MS;
 
   const activeIssueNumbers = new Set();
   for (const run of snapshot.activeRuns ?? []) {
@@ -28,29 +24,21 @@ export function reconcileState(snapshot, opts = {}) {
   }
 
   const actions = [];
-  const runningIssues = [];
+  const inProgressIssues = [];
+  const truncatedCommentsIssues = [];
+  const truncatedBlockedIssues = [];
   const blockedCount = (snapshot.openIssues ?? []).filter((i) => i.blocked).length;
 
   for (const issue of snapshot.openIssues ?? []) {
-    const labels = new Set((issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)));
-    const updatedMs = issue.updatedAt ? Date.parse(issue.updatedAt) : nowMs;
     const failedAttempts = issue.failedAttempts ?? countFailedAttempts(issue.comments ?? []);
-
-    if (labels.has('running')) {
-      runningIssues.push(issue.number);
-      const hasActiveRun = activeIssueNumbers.has(issue.number);
-      if (!hasActiveRun && nowMs - updatedMs >= staleMs) {
-        actions.push({
-          kind: 'clear-stale-running',
-          issue: issue.number,
-          reason: `labeled running with no active workflow run for ${Math.round((nowMs - updatedMs) / 60000)}m`,
-        });
-      }
+    if (issue.commentsTruncated) truncatedCommentsIssues.push(issue.number);
+    if (issue.blockedTruncated) truncatedBlockedIssues.push(issue.number);
+    if (issue.projectStatus === 'In progress' || activeIssueNumbers.has(issue.number)) {
+      inProgressIssues.push(issue.number);
     }
-
-    if (failedAttempts >= maxAttempts && !labels.has('needs-split')) {
+    if (failedAttempts >= maxAttempts) {
       actions.push({
-        kind: 'mark-needs-split',
+        kind: 'circuit-breaker-tripped',
         issue: issue.number,
         failedAttempts,
         reason: `circuit breaker: ${failedAttempts} failed attempts >= ${maxAttempts}`,
@@ -88,8 +76,10 @@ export function reconcileState(snapshot, opts = {}) {
     timestamp: new Date(nowMs).toISOString(),
     summary: {
       openIssues: (snapshot.openIssues ?? []).length,
-      runningIssues: runningIssues.length,
+      inProgressIssues: inProgressIssues.length,
       blockedIssues: blockedCount,
+      truncatedCommentsIssues,
+      truncatedBlockedIssues,
       activeRuns: (snapshot.activeRuns ?? []).filter((r) => r.status !== 'completed').length,
       openPrs: (snapshot.openPrs ?? []).length,
       mergeReadyPrs: mergeReadyPrs.length,
@@ -100,16 +90,93 @@ export function reconcileState(snapshot, opts = {}) {
   };
 }
 
+const LIVE_ISSUES_GRAPHQL = `
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN, first: 50, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        updatedAt
+        blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } }
+        projectItems(first: 10) {
+          nodes {
+            project { number }
+            fieldValueByName(name: "Status") {
+              ... on ProjectV2ItemFieldSingleSelectValue { name }
+            }
+          }
+        }
+        comments(last: 100) {
+          pageInfo { hasPreviousPage }
+          nodes {
+            author { __typename login }
+            body
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+export function normalizeGraphqlAuthorLogin(author) {
+  const login = String(author?.login ?? '').trim();
+  if (!login) return '';
+  if (author?.__typename === 'Bot' && !login.endsWith('[bot]')) {
+    return `${login}[bot]`;
+  }
+  return login;
+}
+
+export function mapGraphqlIssueNode(node, projectNumber = 3) {
+  const projectItem = (node?.projectItems?.nodes ?? []).find(
+    (item) => Number(item?.project?.number) === projectNumber,
+  );
+  return {
+    number: Number(node?.number ?? 0),
+    title: String(node?.title ?? ''),
+    updatedAt: String(node?.updatedAt ?? ''),
+    projectStatus: projectItem?.fieldValueByName?.name ?? null,
+    blocked: (node?.blockedBy?.nodes ?? []).some((b) => String(b?.state ?? '').toUpperCase() === 'OPEN'),
+    blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
+    commentsTruncated: Boolean(node?.comments?.pageInfo?.hasPreviousPage),
+    comments: (node?.comments?.nodes ?? []).map((c) => ({
+      user: {
+        type: c?.author?.__typename === 'Bot' ? 'Bot' : 'User',
+        login: normalizeGraphqlAuthorLogin(c?.author),
+      },
+      body: typeof c?.body === 'string' ? c.body : '',
+    })),
+  };
+}
+
+export function mapGraphqlIssuesPages(pages, projectNumber = 3) {
+  const list = Array.isArray(pages) ? pages : pages ? [pages] : [];
+  const out = [];
+  for (const page of list) {
+    for (const node of page?.data?.repository?.issues?.nodes ?? []) {
+      if (node) out.push(mapGraphqlIssueNode(node, projectNumber));
+    }
+  }
+  return out;
+}
+
 function ghJson(args) {
   const out = execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return JSON.parse(out);
 }
 
 function fetchLiveSnapshot(repo) {
-  const openIssues = ghJson([
-    'api', '--paginate', `repos/${repo}/issues?state=open&per_page=100`,
-    '--jq', '[.[] | select(.pull_request == null) | {number, title, updatedAt: .updated_at, labels: [.labels[].name]}]',
+  const [owner, name] = String(repo).split('/');
+  const issuePages = ghJson([
+    'api', 'graphql', '--paginate', '--slurp',
+    '-F', `owner=${owner}`,
+    '-F', `name=${name}`,
+    '-f', `query=${LIVE_ISSUES_GRAPHQL}`,
   ]);
+  const openIssues = mapGraphqlIssuesPages(issuePages, 3);
   const openPrs = ghJson([
     'pr', 'list', '--repo', repo, '--state', 'open', '--limit', '100',
     '--json', 'number,title,isDraft,headRefName,mergeable,statusCheckRollup',
@@ -122,39 +189,25 @@ function fetchLiveSnapshot(repo) {
   return { openIssues, openPrs, activeRuns, mainRuns };
 }
 
-function applyActions(repo, actions) {
-  for (const a of actions) {
-    if (a.kind === 'clear-stale-running') {
-      execFileSync('gh', ['issue', 'edit', String(a.issue), '--repo', repo, '--remove-label', 'running'], { stdio: 'inherit' });
-    } else if (a.kind === 'mark-needs-split') {
-      execFileSync('gh', ['issue', 'edit', String(a.issue), '--repo', repo, '--add-label', 'needs-split', '--remove-label', 'running'], { stdio: 'inherit' });
-    }
-  }
-}
-
 function main(argv) {
-  let dryRun = true;
   let asJson = false;
   let snapshotFile = null;
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--apply') dryRun = false;
-    else if (argv[i] === '--dry-run') dryRun = true;
-    else if (argv[i] === '--json') asJson = true;
+    if (argv[i] === '--json') asJson = true;
     else if (argv[i] === '--snapshot' && argv[i + 1]) snapshotFile = argv[++i];
     else {
-      process.stderr.write('usage: reconcile.mjs [--dry-run|--apply] [--json] [--snapshot FILE]\n');
+      process.stderr.write('usage: reconcile.mjs [--json] [--snapshot FILE]\n');
       return 2;
     }
   }
   const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY || 'signature-studio/signature-studio';
   const snapshot = snapshotFile ? JSON.parse(readFileSync(snapshotFile, 'utf8')) : fetchLiveSnapshot(repo);
   const result = reconcileState(snapshot);
-  if (!dryRun && !snapshotFile) applyActions(repo, result.actions);
   if (asJson) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else {
     const s = result.summary;
-    process.stdout.write(`[reconcile ${result.timestamp}] open=${s.openIssues} running=${s.runningIssues} activeRuns=${s.activeRuns} prs=${s.openPrs} (ready=${s.mergeReadyPrs}, failing=${s.failingPrs}) actions=${result.actions.length}\n`);
+    process.stdout.write(`[reconcile ${result.timestamp}] open=${s.openIssues} inProgress=${s.inProgressIssues} activeRuns=${s.activeRuns} prs=${s.openPrs} (ready=${s.mergeReadyPrs}, failing=${s.failingPrs}) actions=${result.actions.length}\n`);
     for (const a of result.actions) process.stdout.write(`  - ${a.kind}: ${JSON.stringify(a)}\n`);
   }
   return 0;

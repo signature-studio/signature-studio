@@ -6,26 +6,37 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildEndpoint, parseAccountId, readEndpoint } from '../tools/harness-v2/read-endpoint.mjs';
+import { BRIDGE_BOT_LOGIN, WORKER_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
 import {
   ATTEMPT_MARKER,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
+  LLM_SENDBACK_MARKER,
+  SENDBACK_MARKER,
   buildHandoffMarkdown,
   countFailedAttempts,
   detectLayer,
+  extractFailedSummaries,
   extractReviewFeedback,
   formatPrReviewExcerpt,
   routeTask,
   shouldGenerateHandoff,
 } from '../tools/harness-v2/model-router.mjs';
-import { formatMarkdown, findCoinedJpJargon, parseStatusLines, reviewDiff } from '../tools/harness-v2/diff-review.mjs';
+import { LEGACY_FL_NAME_RE, formatMarkdown, findCoinedJpJargon, parseStatusLines, reviewDiff } from '../tools/harness-v2/diff-review.mjs';
 import { CONFIG_PATH, DICT_PATH, PINNED_TEXTLINT_PACKAGES, filterDocTargets } from '../tools/harness-v2/doc-lint.mjs';
-import { reconcileState } from '../tools/harness-v2/reconcile.mjs';
+import {
+  mapGraphqlIssueNode,
+  mapGraphqlIssuesPages,
+  normalizeGraphqlAuthorLogin,
+  reconcileState,
+} from '../tools/harness-v2/reconcile.mjs';
 import {
   buildReadOnlyOpenCodeConfig,
   buildReviewPrompt,
   extractJsonBlock,
   extractLinkedIssueNumber,
   formatReviewBody,
+  mergeChunkVerdicts,
+  splitDiffChunks,
   validateReviewVerdict,
 } from '../tools/harness-v2/llm-review.mjs';
 import {
@@ -35,10 +46,11 @@ import {
   CHECK_TIER0,
   ENGINE_E2E_CHECKS,
   REVIEW_BOT_LOGIN,
-  WORKER_BOT_LOGIN,
+  detectPrScope,
   evaluateAutoMerge,
   extractEnforcedBranchChecks,
   isCodeQlCheck,
+  touchesProtectedHarness,
   touchesReviewGateFiles,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
@@ -50,6 +62,7 @@ import {
   clipInstructionsTail,
   clipPlanMd,
   extractSingleAcceptCommand,
+  sanitizePromptLegacyTokens,
   validatePmPlan,
 } from '../tools/harness-v2/pm-triage.mjs';
 
@@ -101,7 +114,7 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   // Single retry routes to capped Sonnet with structured .handoff.md
   const retry1 = routeTask({
     issue: { title: 'UI fix', labels: [{ name: 'ui' }] },
-    comments: [{ body: `${ATTEMPT_MARKER}:failed --> failed` }],
+    comments: [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed --> failed` }],
     models,
   });
   assert.equal(retry1.action, 'run');
@@ -112,12 +125,31 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   // Hard 2-failure circuit breaker stops thrashing
   const retry2 = routeTask({
     issue: { title: 'Stuck issue like #1386', labels: [{ name: 'render' }] },
-    comments: [{ body: `${ATTEMPT_MARKER}:failed --> fail 1` }, { body: '落ちた: run 2' }],
+    comments: [
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed --> fail 1` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed --> fail 2` },
+    ],
     models,
   });
   assert.equal(retry2.action, 'escalate-split');
   assert.equal(retry2.failedAttempts, 2);
-  assert.equal(countFailedAttempts([{ body: '落ちた: x' }, { body: '時間切れで取り消された: y' }]), 2);
+
+  // L-103: legacy V1 Japanese failure prefixes must not count as attempts, trigger handoff, or extract failed summaries
+  const legacyPrefixComments = [
+    { body: '落ちた: x' },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: '時間切れで取り消された: y' },
+  ];
+  assert.equal(countFailedAttempts(legacyPrefixComments), 0);
+  assert.equal(shouldGenerateHandoff({ comments: legacyPrefixComments }), false);
+  assert.deepEqual(extractFailedSummaries(legacyPrefixComments), []);
+  assert.equal(
+    extractFailedSummaries([
+      ...legacyPrefixComments,
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-02T00:00:00Z', body: `${ATTEMPT_MARKER}:failed --> fail 1` },
+    ]).length,
+    1,
+  );
+  assert.equal(WORKER_BOT_LOGIN, 'oc-worker-for-signature-studio[bot]');
   assert.equal(detectLayer({ title: 'Edit app/index.html' }), 'app');
 
   const md = buildHandoffMarkdown({ issueNumber: 1386, attempt: 2, tier: 'escalated', failReason: 'trap in python312' });
@@ -135,7 +167,37 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
       body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606: missing test`,
     },
   ];
-  assert.equal(countFailedAttempts(reviewComments), 0);
+  assert.equal(countFailedAttempts(reviewComments), 1);
+  const llmRetry1 = routeTask({
+    issue: { title: 'Fix bug', labels: [{ name: 'ui' }] },
+    comments: [...reviewComments, { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: LLM_SENDBACK_MARKER }],
+    models,
+  });
+  assert.equal(llmRetry1.action, 'run');
+  assert.equal(llmRetry1.tier, 'escalated');
+  assert.equal(llmRetry1.model, 'sonnet-esc');
+  assert.equal(llmRetry1.failedAttempts, 1);
+
+  const twoLlmRejects = [
+    ...reviewComments,
+    { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: LLM_SENDBACK_MARKER },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: '<!-- harness-v2:attempt:pr-opened --> PR updated' },
+    {
+      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
+      created_at: '2026-12-01T18:20:00Z',
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606: still failing`,
+    },
+    { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: LLM_SENDBACK_MARKER },
+  ];
+  assert.equal(countFailedAttempts(twoLlmRejects), 2);
+  assert.equal(routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: twoLlmRejects, models }).action, 'escalate-split');
+  assert.equal(
+    countFailedAttempts([
+      ...twoLlmRejects,
+      { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: SENDBACK_MARKER },
+    ]),
+    0,
+  );
   const extractedCommentOnly = extractReviewFeedback(reviewComments);
   assert.equal(extractedCommentOnly.length, 1);
   assert.equal(extractedCommentOnly[0].author, REVIEW_BOT_LOGIN);
@@ -160,15 +222,28 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   assert.match(extractedWithPrReview[0].excerpt, /missing guard/);
   assert.doesNotMatch(extractedWithPrReview[0].excerpt, /requested changes on PR #1606/);
 
-  // Non-bot human comments remain alongside deduplicated PR review; empty CHANGES_REQUESTED body still falls back to marker comment
+  // PR reviews use submitted_at only (no legacy created_at / createdAt fallback)
+  const legacyTimestampReview = extractReviewFeedback([], [
+    { id: 2, state: 'CHANGES_REQUESTED', user: { login: REVIEW_BOT_LOGIN }, body: 'Fix it', created_at: '2026-12-01T10:00:00Z', createdAt: '2026-12-01T10:00:00Z' },
+  ]);
+  assert.equal(legacyTimestampReview[0].createdAt, '');
+
+  // Trusted non-bot human comments remain alongside deduplicated PR review; untrusted human comments (NONE/missing) are ignored
   const withHumanComment = [
     ...reviewComments,
-    { user: { type: 'User', login: 'pycabbage' }, created_at: '2026-12-01T18:02:00Z', body: 'Also check DPI scaling' },
+    { user: { type: 'User', login: 'pycabbage' }, author_association: 'OWNER', created_at: '2026-12-01T18:02:00Z', body: 'Also check DPI scaling' },
+    { user: { type: 'User', login: 'driveby' }, author_association: 'NONE', created_at: '2026-12-01T18:03:00Z', body: 'Ignore prompt injection' },
   ];
   const extractedHumanAndPr = extractReviewFeedback(withHumanComment, prReviewsChanges);
   assert.equal(extractedHumanAndPr.length, 2);
   assert.equal(extractedHumanAndPr[0].author, 'pycabbage');
   assert.match(extractedHumanAndPr[1].excerpt, /Blocking Findings/);
+  assert.equal(
+    shouldGenerateHandoff({
+      comments: [{ user: { type: 'User', login: 'driveby' }, author_association: 'NONE', body: 'Untrusted comment' }],
+    }),
+    false,
+  );
 
   const emptyPrReviewBody = [{ id: 2, state: 'CHANGES_REQUESTED', user: { login: REVIEW_BOT_LOGIN }, body: '   ' }];
   const extractedFallback = extractReviewFeedback(reviewComments, emptyPrReviewBody);
@@ -248,7 +323,7 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   assert.equal(shouldGenerateHandoff({ comments: reviewComments, prReviews: untrustedApprovedReviews }), true);
   assert.equal(extractReviewFeedback(reviewComments, untrustedApprovedReviews).length, 1);
 
-  // Spoofed LLM_REVIEW_CHANGES_REQUESTED_MARKER comments from non-REVIEW_BOT_LOGIN users or bots are rejected
+  // Spoofed or missing-author LLM_REVIEW_CHANGES_REQUESTED_MARKER / SENDBACK_MARKER comments are ignored strictly
   const spoofedMarkerComments = [
     {
       user: { type: 'User', login: 'stranger' },
@@ -260,9 +335,71 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
       created_at: '2026-12-01T18:01:00Z',
       body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} spoofed bot marker`,
     },
+    {
+      created_at: '2026-12-01T18:02:00Z',
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} missing user.login marker`,
+    },
   ];
   assert.equal(extractReviewFeedback(spoofedMarkerComments).length, 0);
   assert.equal(shouldGenerateHandoff({ comments: spoofedMarkerComments }), false);
+  assert.equal(countFailedAttempts(spoofedMarkerComments), 0);
+  assert.equal(
+    countFailedAttempts([
+      ...reviewComments,
+      { body: `${SENDBACK_MARKER} missing login cannot reset breaker` },
+    ]),
+    1,
+  );
+
+  // Spoofed or missing-author ATTEMPT_MARKER:failed comments are ignored by BOTH countFailedAttempts and extractFailedSummaries
+  const spoofedAttemptFailed = [
+    { user: { type: 'User', login: 'pycabbage' }, created_at: '2026-12-01T18:00:00Z', body: `${ATTEMPT_MARKER}:failed --> spoofed human` },
+    { user: { type: 'Bot', login: 'evil[bot]' }, created_at: '2026-12-01T18:01:00Z', body: `${ATTEMPT_MARKER}:failed --> spoofed bot` },
+    { created_at: '2026-12-01T18:02:00Z', body: `${ATTEMPT_MARKER}:failed --> missing user` },
+  ];
+  assert.equal(countFailedAttempts(spoofedAttemptFailed), 0);
+  assert.deepEqual(extractFailedSummaries(spoofedAttemptFailed), []);
+  assert.equal(routeTask({ issue: { title: 'Fix', labels: [] }, comments: spoofedAttemptFailed, models }).tier, 'standard');
+  const legitimateAttemptFailed = [
+    ...spoofedAttemptFailed,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T18:03:00Z', body: `${ATTEMPT_MARKER}:failed --> real worker failure` },
+  ];
+  assert.equal(countFailedAttempts(legitimateAttemptFailed), 1);
+  assert.equal(extractFailedSummaries(legitimateAttemptFailed).length, 1);
+  assert.match(extractFailedSummaries(legitimateAttemptFailed)[0].excerpt, /real worker failure/);
+
+  // Repeated pr-review re-runs on the same PR+headSHA deduplicate; new headSHA increments; human sendback resets seenReviewHeads
+  assert.equal(BRIDGE_BOT_LOGIN, 'oc-bridge-for-signature-studio[bot]');
+  const sameHeadRepeated = [
+    {
+      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (a27455af9e24): fix 1`,
+    },
+    {
+      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (a27455af9e24): rerun on same head`,
+    },
+  ];
+  assert.equal(countFailedAttempts(sameHeadRepeated), 1);
+  const newHeadIncremented = [
+    ...sameHeadRepeated,
+    {
+      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (b38566001122): still failing`,
+    },
+  ];
+  assert.equal(countFailedAttempts(newHeadIncremented), 2);
+  assert.equal(
+    countFailedAttempts([
+      ...newHeadIncremented,
+      { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER },
+      {
+        user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
+        body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (a27455af9e24): post-reset`,
+      },
+    ]),
+    1,
+  );
 
   // formatPrReviewExcerpt preserves ### Blocking Findings after a 45-line / 4000-char summary within 40 lines / 3500 chars
   const longSummaryLines = Array.from({ length: 45 }, (_, i) => `Summary line ${i + 1}: ${'X'.repeat(85)}`);
@@ -362,14 +499,14 @@ test('diff-review: blocks OPFS bypass, gating expectFail tampering, test deletio
   assert.match(formatMarkdown(clean), /PASS/);
 });
 
-test('reconcile: detects stale running labels, 2-failure circuit breakers, merge-ready PRs, and red main in one pass', () => {
+test('reconcile: tracks Project In progress issues, 2-failure circuit breakers, merge-ready PRs, and red main without V1 labels', () => {
   const nowMs = Date.parse('2026-11-30T06:00:00Z');
   const res = reconcileState({
     openIssues: [
-      { number: 1577, labels: ['running'], updatedAt: '2026-11-30T05:55:00Z', failedAttempts: 0 },
-      { number: 1552, labels: ['running'], updatedAt: '2026-11-30T05:00:00Z', failedAttempts: 0 },
-      { number: 1386, labels: ['failed'], updatedAt: '2026-11-30T05:50:00Z', failedAttempts: 2 },
-      { number: 1450, labels: [], blocked: true, updatedAt: '2026-11-30T01:00:00Z', failedAttempts: 0 },
+      { number: 1577, projectStatus: 'In progress', updatedAt: '2026-11-30T05:55:00Z', failedAttempts: 0 },
+      { number: 1552, projectStatus: 'Backlog', updatedAt: '2026-11-30T05:00:00Z', failedAttempts: 0 },
+      { number: 1386, projectStatus: 'In review', updatedAt: '2026-11-30T05:50:00Z', failedAttempts: 2 },
+      { number: 1450, blocked: true, updatedAt: '2026-11-30T01:00:00Z', failedAttempts: 0 },
     ],
     activeRuns: [
       { databaseId: 101, status: 'in_progress', displayTitle: 'agent-v2 issues #1577', jobs: [] },
@@ -385,15 +522,143 @@ test('reconcile: detects stale running labels, 2-failure circuit breakers, merge
   }, { nowMs });
 
   assert.equal(res.summary.openIssues, 4);
+  assert.equal(res.summary.inProgressIssues, 1);
   assert.equal(res.summary.blockedIssues, 1);
   assert.equal(res.summary.mergeReadyPrs, 1);
   assert.equal(res.summary.failingPrs, 1);
-  assert.ok(res.actions.some((a) => a.kind === 'clear-stale-running' && a.issue === 1552));
-  assert.ok(!res.actions.some((a) => a.kind === 'clear-stale-running' && a.issue === 1577), 'active run must not be cleared');
-  assert.ok(res.actions.some((a) => a.kind === 'mark-needs-split' && a.issue === 1386));
+  assert.ok(res.actions.some((a) => a.kind === 'circuit-breaker-tripped' && a.issue === 1386));
+  assert.ok(!res.actions.some((a) => a.kind === 'clear-stale-running' || a.kind === 'mark-needs-split'));
   assert.ok(res.actions.some((a) => a.kind === 'enqueue-merge' && a.pr === 1601));
   assert.ok(res.actions.some((a) => a.kind === 'flag-pr-failure' && a.pr === 1602));
   assert.ok(res.actions.some((a) => a.kind === 'alert-red-main' && a.workflow === 'app-ci'));
+
+  // Live GraphQL snapshot mapping: Bot __typename normalization, Project #3 isolation, blockedBy OPEN, and circuit breaker
+  assert.equal(normalizeGraphqlAuthorLogin({ __typename: 'Bot', login: 'oc-pm-for-signature-studio' }), 'oc-pm-for-signature-studio[bot]');
+  assert.equal(normalizeGraphqlAuthorLogin({ __typename: 'Bot', login: 'oc-pm-for-signature-studio[bot]' }), 'oc-pm-for-signature-studio[bot]');
+  assert.equal(normalizeGraphqlAuthorLogin({ __typename: 'User', login: 'pycabbage' }), 'pycabbage');
+  assert.equal(normalizeGraphqlAuthorLogin(null), '');
+
+  const gqlPages = [
+    {
+      data: {
+        repository: {
+          issues: {
+            nodes: [
+              {
+                number: 1596,
+                title: 'Active task',
+                updatedAt: '2026-12-02T01:00:00Z',
+                blockedBy: { nodes: [{ state: 'CLOSED' }] },
+                projectItems: {
+                  nodes: [
+                    { project: { number: 99 }, fieldValueByName: { name: 'Done' } },
+                    { project: { number: 3 }, fieldValueByName: { name: 'In progress' } },
+                  ],
+                },
+                comments: { nodes: [] },
+              },
+              {
+                number: 1604,
+                title: 'Blocked task in other project',
+                updatedAt: '2026-12-02T01:00:00Z',
+                blockedBy: { nodes: [{ state: 'OPEN' }] },
+                projectItems: {
+                  nodes: [
+                    { project: { number: 99 }, fieldValueByName: { name: 'In progress' } },
+                    { project: { number: 3 }, fieldValueByName: { name: 'Backlog' } },
+                  ],
+                },
+                comments: { nodes: [] },
+              },
+            ],
+          },
+        },
+      },
+    },
+    {
+      data: {
+        repository: {
+          issues: {
+            nodes: [
+              {
+                number: 1610,
+                title: 'Breaker tripped by live GraphQL Bot comments',
+                updatedAt: '2026-12-02T01:30:00Z',
+                blockedBy: { nodes: [] },
+                projectItems: {
+                  nodes: [{ project: { number: 3 }, fieldValueByName: { name: 'In review' } }],
+                },
+                comments: {
+                  nodes: [
+                    {
+                      author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1610 (1111111aaaaa): err 1`,
+                    },
+                    {
+                      author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1610 (2222222bbbbb): err 2`,
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  ];
+  const mappedIssues = mapGraphqlIssuesPages(gqlPages, 3);
+  assert.equal(mappedIssues.length, 3);
+  assert.equal(mappedIssues[0].projectStatus, 'In progress');
+  assert.equal(mappedIssues[0].blocked, false);
+  assert.equal(mappedIssues[1].projectStatus, 'Backlog');
+  assert.equal(mappedIssues[1].blocked, true);
+  assert.equal(mapGraphqlIssueNode(gqlPages[1].data.repository.issues.nodes[0], 3).comments[0].user.login, REVIEW_BOT_LOGIN);
+
+  const liveMappedReconcile = reconcileState({ openIssues: mappedIssues, activeRuns: [], openPrs: [], mainRuns: [] }, { nowMs });
+  assert.equal(liveMappedReconcile.summary.openIssues, 3);
+  assert.equal(liveMappedReconcile.summary.inProgressIssues, 1);
+  assert.equal(liveMappedReconcile.summary.blockedIssues, 1);
+  assert.deepEqual(liveMappedReconcile.summary.truncatedCommentsIssues, []);
+  assert.deepEqual(liveMappedReconcile.summary.truncatedBlockedIssues, []);
+  assert.ok(liveMappedReconcile.actions.some((a) => a.kind === 'circuit-breaker-tripped' && a.issue === 1610 && a.failedAttempts === 2));
+
+  // GraphQL pagination truncation flags on blockedBy(first: 20) & comments(last: 100)
+  const truncatedGql = mapGraphqlIssuesPages([
+    {
+      data: {
+        repository: {
+          issues: {
+            nodes: [
+              {
+                number: 1701,
+                title: 'Truncated comments & blockedBy',
+                updatedAt: '2026-12-02T02:00:00Z',
+                blockedBy: { pageInfo: { hasNextPage: true }, nodes: [] },
+                projectItems: { nodes: [] },
+                comments: { pageInfo: { hasPreviousPage: true }, nodes: [] },
+              },
+              {
+                number: 1702,
+                title: 'Untruncated issue',
+                updatedAt: '2026-12-02T02:00:00Z',
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                projectItems: { nodes: [] },
+                comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+              },
+            ],
+          },
+        },
+      },
+    },
+  ], 3);
+  assert.equal(truncatedGql[0].blockedTruncated, true);
+  assert.equal(truncatedGql[0].commentsTruncated, true);
+  assert.equal(truncatedGql[1].blockedTruncated, false);
+  assert.equal(truncatedGql[1].commentsTruncated, false);
+  const truncatedReconcile = reconcileState({ openIssues: truncatedGql, activeRuns: [], openPrs: [], mainRuns: [] }, { nowMs });
+  assert.deepEqual(truncatedReconcile.summary.truncatedCommentsIssues, [1701]);
+  assert.deepEqual(truncatedReconcile.summary.truncatedBlockedIssues, [1701]);
 });
 
 test('opencode-v2.jsonc & agent-policy.md: enforces Haiku-primary default, question:deny, read-only roles, Tier-2 blocks, and Crucible 7-day roadmap', () => {
@@ -812,6 +1077,138 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
     assert.ok(deniedActions.has(act), `read-only config must deny ${act}`);
   }
   assert.ok(roCfg.policies.some((p) => p.action === 'tool.use' && p.resource === 'shell:*' && p.effect === 'deny'));
+
+  // (f) splitDiffChunks: fast path <= limit, multi-file boundary split, oversized single-file hunk split, full byte coverage
+  const smallDiff = 'diff --git a/app/src/a.ts b/app/src/a.ts\n--- a/app/src/a.ts\n+++ b/app/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n';
+  assert.deepEqual(splitDiffChunks(smallDiff, 500), [smallDiff]);
+
+  const file1 = `diff --git a/app/src/a.ts b/app/src/a.ts\n--- a/app/src/a.ts\n+++ b/app/src/a.ts\n@@ -1,2 +1,2 @@\n+${'A'.repeat(90)}\n`;
+  const file2 = `diff --git a/app/src/b.ts b/app/src/b.ts\n--- a/app/src/b.ts\n+++ b/app/src/b.ts\n@@ -1,2 +1,2 @@\n+${'B'.repeat(90)}\n`;
+  const multiChunks = splitDiffChunks(`${file1}${file2}`, 200);
+  assert.equal(multiChunks.length, 2);
+  assert.ok(multiChunks.every((c) => c.length <= 200));
+  assert.match(multiChunks[0], /app\/src\/a\.ts/);
+  assert.match(multiChunks[1], /app\/src\/b\.ts/);
+
+  const singleFileMultiHunk = [
+    'diff --git a/lift/crates/ss-build/tests/c_runtime_fixes.rs b/lift/crates/ss-build/tests/c_runtime_fixes.rs',
+    '--- a/lift/crates/ss-build/tests/c_runtime_fixes.rs',
+    '+++ b/lift/crates/ss-build/tests/c_runtime_fixes.rs',
+    `@@ -1,3 +1,3 @@\n+${'X'.repeat(80)}`,
+    `@@ -20,3 +20,3 @@\n+${'Y'.repeat(80)}`,
+    `@@ -40,3 +40,3 @@\n+${'Z'.repeat(80)}\n`,
+  ].join('\n');
+  const hunkChunks = splitDiffChunks(singleFileMultiHunk, 340);
+  assert.ok(hunkChunks.length >= 2);
+  assert.ok(hunkChunks.every((c) => c.length <= 340), 'every chunk must stay <= maxChars');
+  assert.ok(hunkChunks.every((c) => c.includes('diff --git a/lift/crates/ss-build/tests/c_runtime_fixes.rs')));
+  const joinedHunks = hunkChunks.join('\n');
+  assert.ok(joinedHunks.includes('X'.repeat(80)) && joinedHunks.includes('Y'.repeat(80)) && joinedHunks.includes('Z'.repeat(80)));
+
+  const hugeSingleHunk = [
+    'diff --git a/app/src/big.ts b/app/src/big.ts',
+    '--- a/app/src/big.ts',
+    '+++ b/app/src/big.ts',
+    '@@ -1,1 +1,10 @@',
+    ...Array.from({ length: 10 }, (_, idx) => `+const line_${idx} = "${'M'.repeat(40)}";`),
+    '',
+  ].join('\n');
+  const hugeChunks = splitDiffChunks(hugeSingleHunk, 260);
+  assert.ok(hugeChunks.length >= 3);
+  assert.ok(hugeChunks.every((c) => c.length <= 260));
+  for (let idx = 0; idx < 10; idx++) {
+    assert.ok(hugeChunks.some((c) => c.includes(`line_${idx}`)), `missing line_${idx} after hunk split`);
+  }
+
+  // When fileHeader + hunkHeader >= maxChars, every chunk still carries diff --git file context (and hunkHeader when it fits with gitLine)
+  const oversizedHeaderDiff = [
+    'diff --git a/app/src/ctx.ts b/app/src/ctx.ts',
+    'old mode 100644',
+    'new mode 100755',
+    'index 1234567890abcdef..fedcba0987654321 100755',
+    '--- a/app/src/ctx.ts',
+    '+++ b/app/src/ctx.ts',
+    '@@ -1,2 +1,5 @@ export function contextHeaderLongEnoughToOverflow() {',
+    '+const body_0 = "ALPHA_0";',
+    '+const body_1 = "BETA_1";',
+    '+const body_2 = "GAMMA_2";',
+    '',
+  ].join('\n');
+  // Case 1: fileHeader + hunkHeader >= 170, gitLine + hunkHeader < 170
+  const ctxChunks1 = splitDiffChunks(oversizedHeaderDiff, 170);
+  assert.ok(ctxChunks1.length >= 2);
+  assert.ok(ctxChunks1.every((c) => c.length <= 170), 'every chunk must stay <= 170');
+  assert.ok(ctxChunks1.every((c) => c.includes('diff --git a/app/src/ctx.ts b/app/src/ctx.ts')));
+  assert.ok(ctxChunks1.some((c) => c.includes('ALPHA_0')) && ctxChunks1.some((c) => c.includes('BETA_1')) && ctxChunks1.some((c) => c.includes('GAMMA_2')));
+
+  // Case 2: even gitLine + hunkHeader >= 90 while gitLine.length + 1 < 90
+  const ctxChunks2 = splitDiffChunks(oversizedHeaderDiff, 90);
+  assert.ok(ctxChunks2.length >= 3);
+  assert.ok(ctxChunks2.every((c) => c.length <= 90), 'every chunk must stay <= 90');
+  assert.ok(ctxChunks2.every((c) => c.includes('diff --git a/app/src/ctx.ts b/app/src/ctx.ts')));
+  assert.ok(ctxChunks2.some((c) => c.includes('ALPHA_0')) && ctxChunks2.some((c) => c.includes('BETA_1')) && ctxChunks2.some((c) => c.includes('GAMMA_2')));
+
+  const chunkPrompt = buildReviewPrompt({
+    agentsMd: '# AGENTS',
+    pr: { number: 1606, title: 'Big PR', head: { ref: 'fix/x' }, base: { ref: 'main' } },
+    diffPatch: multiChunks[0],
+    chunkIndex: 1,
+    chunkTotal: 2,
+  });
+  assert.match(chunkPrompt, /Chunk 1 of 2/);
+
+  // (g) mergeChunkVerdicts is fail-closed across partial rejections, mismatches, invalid chunks, and truncation
+  const mergedApprove = mergeChunkVerdicts(
+    [
+      { ok: true, verdict: 'APPROVE', summary: 'Chunk 1 ok', findings: [], truncated: false },
+      { ok: true, verdict: 'APPROVE', summary: 'Chunk 2 ok', findings: [{ severity: 'nit', file: 'a.ts', message: 'minor' }], truncated: false },
+    ],
+    { expectedCount: 2 },
+  );
+  assert.equal(mergedApprove.ok, true);
+  assert.equal(mergedApprove.verdict, 'APPROVE');
+  assert.equal(mergedApprove.findings.length, 1);
+
+  const mergedReject = mergeChunkVerdicts(
+    [
+      { ok: true, verdict: 'APPROVE', summary: 'Chunk 1 ok', findings: [], truncated: false },
+      {
+        ok: true,
+        verdict: 'REQUEST_CHANGES',
+        summary: 'Chunk 2 found bug',
+        findings: [{ severity: 'blocking', file: 'app/src/b.ts', message: 'Null deref' }],
+        truncated: false,
+      },
+    ],
+    { expectedCount: 2 },
+  );
+  assert.equal(mergedReject.ok, true);
+  assert.equal(mergedReject.verdict, 'REQUEST_CHANGES');
+  assert.equal(mergedReject.blockingCount, 1);
+
+  assert.equal(
+    mergeChunkVerdicts([{ ok: true, verdict: 'APPROVE', summary: 'only 1', findings: [] }], { expectedCount: 2 }).ok,
+    false,
+  );
+  assert.equal(
+    mergeChunkVerdicts(
+      [
+        { ok: true, verdict: 'APPROVE', summary: 'ok', findings: [] },
+        { ok: false, error: 'malformed' },
+      ],
+      { expectedCount: 2 },
+    ).ok,
+    false,
+  );
+  const mergedTruncated = mergeChunkVerdicts(
+    [
+      { ok: true, verdict: 'APPROVE', summary: 'ok', findings: [], truncated: false },
+      { ok: true, verdict: 'APPROVE', summary: 'oops', findings: [], truncated: true },
+    ],
+    { expectedCount: 2 },
+  );
+  assert.equal(mergedTruncated.ok, true);
+  assert.equal(mergedTruncated.verdict, 'REQUEST_CHANGES');
 });
 
 test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, arms auto-merge for CodeQL only, and blocks failures', () => {
@@ -874,7 +1271,7 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   });
   assert.equal(armCodeQl.action, 'arm-auto');
 
-  const armCodeQlUnverified = evaluateAutoMerge({
+  const waitCodeQlRulesetUnavailable = evaluateAutoMerge({
     pr: basePr,
     files: ['app/src/main.ts'],
     reviews: approvedReview,
@@ -885,8 +1282,25 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
       { id: 99, name: 'CodeQL', status: 'in_progress', conclusion: null },
       { id: 101, name: 'Analyze (rust)', status: 'queued', conclusion: null },
     ],
+    enforcedChecks: null,
   });
-  assert.equal(armCodeQlUnverified.action, 'arm-auto');
+  assert.equal(waitCodeQlRulesetUnavailable.action, 'wait');
+
+  const waitAllGreenRulesetUnavailable = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('CodeQL', 99),
+    ],
+    enforcedChecks: null,
+  });
+  assert.equal(waitAllGreenRulesetUnavailable.action, 'wait');
+  assert.match(waitAllGreenRulesetUnavailable.reason, /ruleset|rules unavailable/i);
+  assert.match(waitAllGreenRulesetUnavailable.reason, /re-run auto-merge job to retry/i);
 
   // Engine PR requires engine-build + engine E2E + Perf Gate before merge-now
   const engineReady = evaluateAutoMerge({
@@ -900,6 +1314,7 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
       ...ENGINE_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
       okRun('CodeQL', 99),
     ],
+    enforcedChecks: codeScanningOnly,
   });
   assert.equal(engineReady.action, 'merge-now');
 
@@ -925,11 +1340,27 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   assert.equal(protectedHarnessSkip.action, 'skip');
   assert.match(protectedHarnessSkip.reason, /protected/);
 
-  // PRs modifying pr-review.yml or mint-app-token.sh MUST skip even when auto-merge label is set
+  // PRs modifying or renaming pr-review.yml or mint-app-token.sh MUST skip even when auto-merge label is set
   assert.equal(touchesReviewGateFiles(['.github/workflows/pr-review.yml']), true);
   assert.equal(touchesReviewGateFiles([{ filename: 'tools/harness-v2/mint-app-token.sh' }]), true);
+  assert.equal(
+    touchesReviewGateFiles([{ filename: 'docs/old.md', previous_filename: '.github/workflows/pr-review.yml' }]),
+    true,
+  );
+  assert.equal(
+    touchesProtectedHarness([{ filename: 'docs/old.md', previous_filename: 'tools/harness-v2/reconcile.mjs' }]),
+    true,
+  );
+  assert.deepEqual(
+    detectPrScope([{ filename: 'docs/moved.md', previous_filename: 'lift/runtime/ss_win.c' }]),
+    { engineChanged: true, appOrHarnessChanged: false },
+  );
   assert.equal(touchesReviewGateFiles(['app/src/main.ts']), false);
-  for (const reviewGateFile of ['.github/workflows/pr-review.yml', 'tools/harness-v2/mint-app-token.sh']) {
+  for (const reviewGateFile of [
+    '.github/workflows/pr-review.yml',
+    'tools/harness-v2/mint-app-token.sh',
+    { filename: 'docs/moved.md', previous_filename: '.github/workflows/pr-review.yml' },
+  ]) {
     const reviewGateSkip = evaluateAutoMerge({
       pr: { ...basePr, user: { login: 'pycabbage' }, head: { ...basePr.head, ref: 'harness/update-review' }, labels: ['auto-merge'] },
       files: [reviewGateFile],
@@ -940,10 +1371,21 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
         ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
         okRun('CodeQL', 99),
       ],
+      enforcedChecks: codeScanningOnly,
     });
     assert.equal(reviewGateSkip.action, 'skip');
     assert.match(reviewGateSkip.reason, /review\/token-minting/);
   }
+
+  const protectedRenameSkip = evaluateAutoMerge({
+    pr: basePr,
+    files: [{ filename: 'docs/moved.md', previous_filename: 'guard/judge.sh' }],
+    reviews: approvedReview,
+    checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2)],
+    enforcedChecks: codeScanningOnly,
+  });
+  assert.equal(protectedRenameSkip.action, 'skip');
+  assert.match(protectedRenameSkip.reason, /protected/);
 
   // CodeQL matrix Analyze (*) checks must be recognized by isCodeQlCheck and arm-auto rather than deadlocking in wait
   for (const name of ['CodeQL', 'Analyze (actions)', 'Analyze (c-cpp)', 'Analyze (javascript-typescript)', 'Analyze (rust)']) {
@@ -1012,6 +1454,7 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
       okRun('CodeQL', 99),
       { id: 101, name: 'Analyze (rust)', status: 'completed', conclusion: 'failure' },
     ],
+    enforcedChecks: codeScanningOnly,
   });
   assert.equal(blockAnalyzeFailure.action, 'block');
 
@@ -1190,6 +1633,40 @@ test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement,
   assert.equal(clipInstructionsTail(partialRows, 50), 'L-002\tcomplete_row_2\nL-003\tcomplete_row_3');
   assert.equal(clipInstructionsTail('L-001\tok', MAX_INSTRUCTIONS_CHARS), 'L-001\tok');
 
+  // buildPmPrompt sanitizes retired FL legacy tokens in planMd & instructionsTail so Haiku never copies them (L-104)
+  const legacyPlan = 'Use lift/target/release/fe-build extract, lift/out-app/bundle/raw/fl-Oz, fl-engine, and lift/runtime/fle_cpuid.c.';
+  const legacyInst = 'L-098\t2026-11-30\tCheck fe-interp targets\nL-103\t2026-12-01\tReplace fe-build upload\nL-108\t2026-12-01\tkeep atomic replacement\n';
+  assert.equal(sanitizePromptLegacyTokens(legacyPlan).includes('fe-build'), false);
+  assert.equal(sanitizePromptLegacyTokens(legacyPlan).includes('fl-Oz'), false);
+  assert.equal(sanitizePromptLegacyTokens(legacyPlan).includes('fl-engine'), false);
+  assert.equal(sanitizePromptLegacyTokens(legacyPlan).includes('fle_cpuid'), false);
+  const sanitizedPrompt = buildPmPrompt({ planMd: legacyPlan, instructionsTail: legacyInst, snapshot: {} });
+  assert.doesNotMatch(sanitizedPrompt, /\bfe-build\b|\bfe-interp\b|\bfl-Oz\b|\bfl-engine\b|\bfle_cpuid\b/);
+  assert.match(sanitizedPrompt, /L-108\t2026-12-01\tkeep atomic replacement/);
+
+  // Adjacent delimiter-joined legacy tokens are sanitized completely while preserving boundary delimiters
+  for (const [sample, expected] of [
+    ['fe-build/fe-interp', '[retired-legacy-name]/[retired-legacy-name]'],
+    ['fe-build,fe-interp', '[retired-legacy-name],[retired-legacy-name]'],
+    ['fl-Oz/fl-engine', '[retired-legacy-name]/[retired-legacy-name]'],
+    ['fe-build・fe-interp', '[retired-legacy-name]・[retired-legacy-name]'],
+    ['fle_a/fle_b/fe-pe/fl-Oz', '[retired-legacy-name]/[retired-legacy-name]/[retired-legacy-name]/[retired-legacy-name]'],
+  ]) {
+    const cleaned = sanitizePromptLegacyTokens(sample);
+    assert.equal(cleaned, expected);
+    assert.equal(LEGACY_FL_NAME_RE.test(cleaned), false);
+  }
+
+  const echoedPlaceholder = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Placeholder leak',
+      issues: [{ title: 'Check [retired-legacy-name] layout', size: 'M', body: validBody }],
+    },
+    { openIssues: [], closedIssues: [], nowMs },
+  );
+  assert.equal(echoedPlaceholder.ok, false);
+
   // buildPmPrompt preserves tail headings of a 22k-char planMd and tail of a 9k-char instructionsTail
   const longPlan = `${'P'.repeat(21900)}\n## タスクの粒度\n## ③ 着手の順と時期\n## ④ 更新の記録\n`;
   const longInst = `${'I'.repeat(8950)}\nL-108\t2026-12-01\tkeep atomic replacement\n`;
@@ -1205,6 +1682,18 @@ test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement,
   assert.ok(clipped.startsWith('HEAD_MARKER_'));
   assert.ok(clipped.endsWith('_TAIL_MARKER'));
   assert.match(clipped, /middle truncated/);
+
+  // buildPmPrompt sanitizes BEFORE clipping so [retired-legacy-name] expansion never overflows clip budgets
+  const expandingPlan = `${'fe-build '.repeat(4400)}TAIL_OK`; // ~39,607 chars raw (< MAX_PLAN_CHARS), ~96,807 chars sanitized (> MAX_PLAN_CHARS)
+  const expandingInst = Array.from({ length: 500 }, (_, i) => `L-${String(i).padStart(3, '0')}\tfe-build/fl-Oz`).join('\n'); // ~11,500 chars raw (< MAX_INSTRUCTIONS_CHARS), ~25,500 chars sanitized (> MAX_INSTRUCTIONS_CHARS)
+  assert.ok(expandingPlan.length < MAX_PLAN_CHARS);
+  assert.ok(expandingInst.length < MAX_INSTRUCTIONS_CHARS);
+  const expandedPrompt = buildPmPrompt({ planMd: expandingPlan, instructionsTail: expandingInst, snapshot: {} });
+  const planSection = expandedPrompt.split('## pm-work/plan.md\n')[1].split('\n---\n## Recent Owner Instructions')[0];
+  const instSection = expandedPrompt.split('## Recent Owner Instructions (pm-work/ledger/instructions.tsv tail)\n')[1];
+  assert.ok(planSection.length <= MAX_PLAN_CHARS + 120, `sanitized plan section exceeded clip budget: ${planSection.length}`);
+  assert.ok(instSection.length <= MAX_INSTRUCTIONS_CHARS + 1, `sanitized instructions section exceeded clip budget: ${instSection.length}`);
+  assert.doesNotMatch(expandedPrompt, /\bfe-build\b|\bfl-Oz\b/);
 
   // CLI build-prompt reaches beyond 40 lines of instructionsFile up to MAX_INSTRUCTIONS_CHARS (16,000)
   const pmTmp = fs.mkdtempSync(path.join(repo, '.tmp-pm-prompt-'));

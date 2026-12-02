@@ -6,8 +6,8 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WORKER_BOT_LOGIN } from './constants.mjs';
 
-export const WORKER_BOT_LOGIN = 'oc-worker-for-signature-studio[bot]';
 export const REVIEW_BOT_LOGIN = 'oc-pm-for-signature-studio[bot]';
 export const AUTO_MERGE_LABEL = 'auto-merge';
 export const HOLD_MERGE_LABEL = 'do-not-merge';
@@ -33,24 +33,28 @@ export const APP_E2E_CHECKS = [
 const FAILING_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'stale']);
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/'];
-const REVIEW_GATE_FILES = new Set(['.github/workflows/pr-review.yml', 'tools/harness-v2/mint-app-token.sh']);
+const REVIEW_GATE_FILES = new Set([
+  '.github/workflows/pr-review.yml',
+  'tools/harness-v2/mint-app-token.sh',
+]);
+
+function fileNames(f) {
+  if (typeof f === 'string') return [f];
+  return [f?.filename, f?.previous_filename].filter(Boolean).map(String);
+}
 
 export function touchesProtectedHarness(files = []) {
-  return files.some((f) => {
-    const name = typeof f === 'string' ? f : String(f?.filename ?? '');
-    return PROTECTED_AUTOMERGE_PREFIXES.some((prefix) => name.startsWith(prefix));
-  });
+  return files.some((f) =>
+    fileNames(f).some((name) => PROTECTED_AUTOMERGE_PREFIXES.some((prefix) => name.startsWith(prefix))),
+  );
 }
 
 export function touchesReviewGateFiles(files = []) {
-  return files.some((f) => {
-    const name = typeof f === 'string' ? f : String(f?.filename ?? '');
-    return REVIEW_GATE_FILES.has(name);
-  });
+  return files.some((f) => fileNames(f).some((name) => REVIEW_GATE_FILES.has(name)));
 }
 
 export function detectPrScope(files = []) {
-  const names = files.map((f) => (typeof f === 'string' ? f : String(f?.filename ?? '')));
+  const names = files.flatMap(fileNames);
   const engineChanged = names.some(
     (p) =>
       p.startsWith('lift/') ||
@@ -205,9 +209,9 @@ export function evaluateAutoMerge({
     if (run.status !== 'completed') {
       if (isCodeQlCheck(name)) {
         const enforced =
-          enforcedChecks == null ||
-          Boolean(enforcedChecks.requiredContexts?.has(name)) ||
-          Boolean(enforcedChecks.hasCodeScanningCodeQl);
+          enforcedChecks != null &&
+          (Boolean(enforcedChecks.requiredContexts?.has(name)) ||
+            Boolean(enforcedChecks.hasCodeScanningCodeQl));
         if (enforced) pendingCodeQl.push(name);
         else pendingNonCodeQl.push(name);
       } else {
@@ -239,6 +243,13 @@ export function evaluateAutoMerge({
   if (missingOrUnmet.length > 0 || pendingNonCodeQl.length > 0) {
     const pending = [...new Set([...missingOrUnmet, ...pendingNonCodeQl])];
     return { action: 'wait', reason: `waiting for required/active checks: ${pending.join(', ')}`, pending };
+  }
+
+  if (enforcedChecks === null) {
+    return {
+      action: 'wait',
+      reason: 'waiting: branch protection rules unavailable (fail-closed; re-run auto-merge job to retry)',
+    };
   }
 
   if (pendingCodeQl.length > 0) {
@@ -296,11 +307,16 @@ function main(argv) {
   const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs');
   const baseRef = String(pr.base?.ref ?? 'main');
   let enforcedChecks = null;
-  try {
-    const branchRules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`);
-    enforcedChecks = extractEnforcedBranchChecks(branchRules);
-  } catch (err) {
-    process.stderr.write(`auto-merge-gate: failed to read branch rules for ${baseRef}: ${err?.message ?? err}\n`);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const branchRules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`);
+      enforcedChecks = extractEnforcedBranchChecks(branchRules);
+      break;
+    } catch (err) {
+      process.stderr.write(
+        `auto-merge-gate: failed to read branch rules for ${baseRef} (attempt ${attempt}/2): ${err?.message ?? err}\n`,
+      );
+    }
   }
 
   const decision = evaluateAutoMerge({ pr, files, reviews, checkRuns, selfCheckName, enforcedChecks });
