@@ -2514,6 +2514,55 @@ esac
       `uncompleted recheck (${status}) with empty jobs must wait, not fall through to older passing run`,
     );
   }
+  for (const conclusion of ['startup_failure', 'failure', 'action_required', 'cancelled', 'timed_out', 'stale']) {
+    assert.equal(
+      evaluateAutoMerge({
+        pr: depPr,
+        files: npmFiles,
+        reviews: ocPmApproved,
+        checkRuns: npmDirectChecks,
+        externalCheckRuns: selectDependabotExternalRunJobs([
+          { id: 10, status: 'completed', conclusion: 'success', display_title: runTitle, jobs: passAppJobs },
+          { id: 33, status: 'completed', conclusion, name: 'app-ci', display_title: recheckTitle, jobs: [] },
+        ]),
+        enforcedChecks: codeScanningOnly,
+      }).action,
+      'block',
+      `failed completed recheck (${conclusion}) with empty jobs must block, not fall through to older passing run`,
+    );
+  }
+  assert.equal(
+    evaluateAutoMerge({
+      pr: depPr,
+      files: npmFiles,
+      reviews: ocPmApproved,
+      checkRuns: npmDirectChecks,
+      externalCheckRuns: selectDependabotExternalRunJobs([
+        { id: 10, status: 'completed', conclusion: 'success', display_title: runTitle, jobs: passAppJobs },
+        { id: 34, status: 'completed', conclusion: 'unknown_state', name: 'app-ci', display_title: recheckTitle, jobs: [] },
+      ]),
+      enforcedChecks: codeScanningOnly,
+    }).action,
+    'wait',
+    'completed recheck with unknown non-noop conclusion and empty jobs must fail closed (wait)',
+  );
+  for (const conclusion of ['skipped', 'neutral', 'success']) {
+    assert.equal(
+      evaluateAutoMerge({
+        pr: depPr,
+        files: npmFiles,
+        reviews: ocPmApproved,
+        checkRuns: npmDirectChecks,
+        externalCheckRuns: selectDependabotExternalRunJobs([
+          { id: 10, status: 'completed', conclusion: 'success', display_title: runTitle, jobs: passAppJobs },
+          { id: 35, status: 'completed', conclusion, display_title: recheckTitle, jobs: [] },
+        ]),
+        enforcedChecks: codeScanningOnly,
+      }).action,
+      'merge-now',
+      `completed noop recheck (${conclusion}) with empty jobs preserves earlier passing run`,
+    );
+  }
 
   // 3. cargo PR requires main-defined external CHECK_TIER0 + Dependabot engine jobs + ENGINE_E2E_CHECKS
   const cargoFiles = ['lift/Cargo.toml', 'lift/Cargo.lock'];
@@ -2759,7 +2808,7 @@ esac
       path.join(fakeBin, 'npm'),
       `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(npmLog)}
-printf 'ACTIONS_RUNTIME_TOKEN=%s|ACTIONS_CACHE_URL=%s|ACTIONS_RESULTS_URL=%s|ACTIONS_ID_TOKEN_REQUEST_TOKEN=%s|GH_TOKEN=%s|GITHUB_TOKEN=%s\\n' "\${ACTIONS_RUNTIME_TOKEN:-}" "\${ACTIONS_CACHE_URL:-}" "\${ACTIONS_RESULTS_URL:-}" "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" "\${GH_TOKEN:-}" "\${GITHUB_TOKEN:-}" >> ${JSON.stringify(npmEnvLog)}
+printf 'ACTIONS_RUNTIME_TOKEN=%s|ACTIONS_CACHE_URL=%s|ACTIONS_RESULTS_URL=%s|ACTIONS_ID_TOKEN_REQUEST_TOKEN=%s|GH_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_OUTPUT=%s|GITHUB_STEP_SUMMARY=%s\\n' "\${ACTIONS_RUNTIME_TOKEN:-}" "\${ACTIONS_CACHE_URL:-}" "\${ACTIONS_RESULTS_URL:-}" "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" "\${GH_TOKEN:-}" "\${GITHUB_TOKEN:-}" "\${GITHUB_OUTPUT:-}" "\${GITHUB_STEP_SUMMARY:-}" >> ${JSON.stringify(npmEnvLog)}
 exit 0
 `,
       { mode: 0o755 },
@@ -2773,6 +2822,7 @@ exit 0
         RUNNER_TEMP: depGatesTmp,
         GITHUB_EVENT_NAME: 'issue_comment',
         GITHUB_OUTPUT: ghOut,
+        GITHUB_STEP_SUMMARY: path.join(depGatesTmp, 'step_summary'),
         PATH: `${fakeBin}:${process.env.PATH}`,
         ACTIONS_RUNTIME_TOKEN: 'leak-rt',
         ACTIONS_CACHE_URL: 'https://leak.cache',
@@ -2804,7 +2854,7 @@ exit 0
     for (const line of fs.readFileSync(npmEnvLog, 'utf8').trim().split('\n')) {
       assert.equal(
         line,
-        'ACTIONS_RUNTIME_TOKEN=|ACTIONS_CACHE_URL=|ACTIONS_RESULTS_URL=|ACTIONS_ID_TOKEN_REQUEST_TOKEN=|GH_TOKEN=|GITHUB_TOKEN=',
+        'ACTIONS_RUNTIME_TOKEN=|ACTIONS_CACHE_URL=|ACTIONS_RESULTS_URL=|ACTIONS_ID_TOKEN_REQUEST_TOKEN=|GH_TOKEN=|GITHUB_TOKEN=|GITHUB_OUTPUT=|GITHUB_STEP_SUMMARY=',
       );
     }
     assert.equal(fs.existsSync(path.join(depGatesTmp, 'dep-app')), false);

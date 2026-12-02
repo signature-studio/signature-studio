@@ -157,7 +157,7 @@ ok "L-110 Dependabot Option A: pr-review, app-ci, engine-build isolate untrusted
     [
       ([ $pr, $ac, $eb ] | all(
         ((.on | keys) | index("issue_comment") != null) and
-        ((."run-name" // "") | contains("PR #") and contains("oc-bridge-for-signature-studio[bot]")) and
+        ((."run-name" // "") | contains("PR #") and contains("oc-bridge-for-signature-studio[bot]") and contains("github.event.comment.body")) and
         (([.jobs[] | .name // empty] | length) == ([.jobs[] | .name // empty] | unique | length))
       )),
       (($pr.jobs.resolve.if // "") | contains("oc-bridge-for-signature-studio[bot]") and contains("<!-- project-bridge:dependabot:")),

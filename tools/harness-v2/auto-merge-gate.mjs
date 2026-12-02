@@ -34,7 +34,14 @@ export const APP_E2E_CHECKS = [
   'Tier-1 Perf Gate (L-105, Cached WASM)',
 ];
 
-const FAILING_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'stale']);
+const FAILING_CONCLUSIONS = new Set([
+  'failure',
+  'cancelled',
+  'timed_out',
+  'action_required',
+  'stale',
+  'startup_failure',
+]);
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/'];
 const REVIEW_GATE_FILES = new Set([
@@ -85,6 +92,7 @@ export function matchesDependabotRunTitle(title = '', prNumber, headSha) {
 }
 
 const DEPENDABOT_RECHECK_TITLE_RE = /<!-- project-bridge:dependabot:recheck [0-9a-f]{40} -->/i;
+const NOOP_RECHECK_CONCLUSIONS = new Set(['', 'skipped', 'neutral', 'success']);
 
 export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (r) => r?.jobs ?? []) {
   const sorted = [...matchingRuns].sort((a, b) => Number(b?.id ?? 0) - Number(a?.id ?? 0));
@@ -94,8 +102,19 @@ export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (
     if (fallbackJobs === null) fallbackJobs = runJobs;
     const isRecheck = DEPENDABOT_RECHECK_TITLE_RE.test(String(run?.display_title ?? ''));
     const isCompleted = String(run?.status ?? '').toLowerCase() === 'completed';
+    const conclusion = String(run?.conclusion ?? '').toLowerCase();
     const hasExecutedJob = runJobs.some((j) => String(j?.conclusion ?? '').toLowerCase() !== 'skipped');
-    if (isRecheck && isCompleted && !hasExecutedJob) continue;
+    if (isRecheck && isCompleted && NOOP_RECHECK_CONCLUSIONS.has(conclusion) && !hasExecutedJob) continue;
+    if (isCompleted && FAILING_CONCLUSIONS.has(conclusion) && !hasExecutedJob) {
+      return [
+        {
+          id: Number(run?.id ?? 0),
+          name: String(run?.name || run?.display_title || 'Dependabot External Run'),
+          status: 'completed',
+          conclusion,
+        },
+      ];
+    }
     return runJobs;
   }
   return fallbackJobs ?? [];

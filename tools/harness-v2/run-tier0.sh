@@ -45,11 +45,11 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
 
   if [ "$out_app" = "true" ]; then
     [ -d "$dep_app/app" ] || { echo "run-tier0: missing staged worktree $dep_app/app" >&2; exit 1; }
-    npm ci --prefix "$dep_app/app"
-    npm run fmt:check --prefix "$dep_app/app"
-    npm run lint --prefix "$dep_app/app"
-    npm run build --prefix "$dep_app/app"
-    npm test --prefix "$dep_app/app"
+    env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm ci --prefix "$dep_app/app"
+    env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run fmt:check --prefix "$dep_app/app"
+    env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run lint --prefix "$dep_app/app"
+    env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run build --prefix "$dep_app/app"
+    env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm test --prefix "$dep_app/app"
     if [ "$out_eng" != "true" ]; then
       [ -d "$dep_app/app/dist" ] && [ ! -L "$dep_app/app/dist" ] || {
         echo "run-tier0: invalid $dep_app/app/dist" >&2

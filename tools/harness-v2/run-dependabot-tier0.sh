@@ -33,7 +33,7 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c http.https://github.com/.extr
 test "$(git rev-parse FETCH_HEAD)" = "$head_sha"
 
 wt="$RUNNER_TEMP/pr-head"
-test_rt=$(mktemp -d)
+test_rt=$(mktemp -d "$RUNNER_TEMP/test-rt.XXXXXX")
 cleanup() {
   git worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
   rm -rf "$test_rt"
