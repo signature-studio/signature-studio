@@ -1,0 +1,113 @@
+name: Restore Engine Worker Caches
+description: Read-only restore of R2 engine caches and bare wasm-tc toolchain for agent-v2 worker.
+inputs:
+  r2-key-id:
+    description: R2 cache access key ID
+    required: true
+  r2-secret-key:
+    description: R2 cache secret access key
+    required: true
+runs:
+  using: composite
+  # Subpath action runs-on/cache/restore@v5.0.7 normalizes to runs-on/cache@v5.0.7 in .github/workflows/actions.lock (verified by gh actions-lock --verify & guard/deploy-lint.sh).
+  steps:
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: ${{ runner.temp }}/wasm-tc
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: |
+          lift/target/release/ss-build
+          lift/target/release/deps
+          lift/target/wasm32-unknown-unknown/release
+          lift/crates/ss-interp/target/wasm32-unknown-unknown/release
+          ~/.cargo/registry/cache
+        key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+        restore-keys: rust-ss-build-
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/host
+        key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/host-extra/resources
+        key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/host-extra/plugins
+        key: plugin-builtin-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/plugin-builtin-prefixes.txt') }}
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external
+        key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/blend2d-*.tar.gz
+        key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
+        restore-keys: blend2d-src-
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/obj-cache
+        key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
+        restore-keys: obj-cache-llvm23-
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/hyb/cache
+        key: hyb-cache-${{ hashFiles('ci/artifacts.lock', 'lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
+        restore-keys: hyb-cache-
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: |
+          lift/out-app/plugins/ott
+          lift/out-app/plugins/serum2
+          lift/out-app/plugins/vital
+        key: vst-ext-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
+        restore-keys: vst-ext-
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/.br-cache
+        key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
+        restore-keys: br-cache-v1-
+    - name: Verify restored wasm-tc (fail-closed) & register toolchain PATH
+      shell: bash
+      run: |
+        test -x "$RUNNER_TEMP/wasm-tc/bin/clang++" && test -x "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" && test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
+        for d in lift/out-app/host lift/out-app/host-extra/resources lift/out-app/host-extra/plugins lift/out-app/external; do
+          [ -d "$d" ] || echo "::warning::restore-engine-worker: exact-key cache miss for $d (read-only worker cannot re-extract installer)"
+        done
+        rustup target add wasm32-unknown-unknown
+        echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"

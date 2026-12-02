@@ -3848,23 +3848,115 @@ test('verify-engine-bundle.sh verifies brotli seedPack integrity, SSSEEDP1 entri
   }
 });
 
-test('run-engine-assets.sh requires explicit SRC env only on resources cache miss', () => {
+test('run-engine-assets.sh requires 5th arg plugins_hit and explicit SRC env on resources or plugins cache miss', () => {
   const envWithoutSrc = { ...process.env };
   delete envWithoutSrc.SRC;
-  const failRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', 'false', 'true', '0'], {
+
+  const missingArg5 = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', 'true', 'true', '0'], {
     cwd: repo,
     encoding: 'utf8',
     env: envWithoutSrc,
   });
-  assert.notEqual(failRes.status, 0);
-  assert.match(failRes.stderr, /SRC required/);
+  assert.notEqual(missingArg5.status, 0);
+  assert.match(missingArg5.stderr, /plugins_hit required/);
 
-  const okRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', 'true', 'true', '0'], {
+  for (const [resHit, pluginsHit] of [
+    ['false', 'true'],
+    ['true', 'false'],
+    ['true', ''],
+  ]) {
+    const failRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', resHit, 'true', '0', pluginsHit], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: envWithoutSrc,
+    });
+    assert.notEqual(failRes.status, 0);
+    assert.match(failRes.stderr, /SRC required/);
+  }
+
+  const okRes = spawnSync('bash', ['tools/harness-v2/run-engine-assets.sh', 'true', 'true', 'true', '0', 'true'], {
     cwd: repo,
     encoding: 'utf8',
     env: envWithoutSrc,
   });
   assert.equal(okRes.status, 0, `run-engine-assets.sh failed with all hits and SRC unset: ${okRes.stderr}`);
+});
+
+test('extract-resources.sh downloads installer once, extracts missing resources/plugins selectively, and removes i.exe', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-extract-res-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const rt = path.join(tmp, 'rt');
+    const logPath = path.join(tmp, 'calls.log');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(rt, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(binDir, 'aws'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf 'aws:%s\\n' "$*" >> ${JSON.stringify(logPath)}
+: > "$4"
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(binDir, 'node'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf 'node:%s:%s:%s\\n' "$1" "$3" "$#" >> ${JSON.stringify(logPath)}
+`,
+      { mode: 0o755 },
+    );
+
+    const baseEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, RUNNER_TEMP: rt };
+    const runExtract = (...args) =>
+      spawnSync('bash', ['tools/harness-v2/extract-resources.sh', ...args], {
+        cwd: repo,
+        encoding: 'utf8',
+        env: baseEnv,
+      });
+
+    const missingResHit = runExtract('s3://bucket/i.exe');
+    assert.notEqual(missingResHit.status, 0);
+    assert.match(missingResHit.stderr, /RES_HIT required/);
+
+    const missingPluginsHit = runExtract('s3://bucket/i.exe', 'true');
+    assert.notEqual(missingPluginsHit.status, 0);
+    assert.match(missingPluginsHit.stderr, /PLUGINS_HIT required/);
+
+    const allHit = runExtract('s3://bucket/i.exe', 'true', 'true');
+    assert.equal(allHit.status, 0, allHit.stderr);
+    assert.equal(fs.existsSync(logPath), false);
+
+    const resMiss = runExtract('s3://bucket/i.exe', 'false', 'true');
+    assert.equal(resMiss.status, 0, resMiss.stderr);
+    assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
+    const resMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(resMissLines.filter((l) => l.startsWith('aws:')).length, 1);
+    assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources')).length, 1);
+    assert.equal(resMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 0);
+
+    fs.rmSync(logPath, { force: true });
+    const pluginsMiss = runExtract('s3://bucket/i.exe', 'true', '');
+    assert.equal(pluginsMiss.status, 0, pluginsMiss.stderr);
+    assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
+    const pluginsMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(pluginsMissLines.filter((l) => l.startsWith('aws:')).length, 1);
+    assert.equal(pluginsMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources')).length, 0);
+    assert.equal(pluginsMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 1);
+
+    fs.rmSync(logPath, { force: true });
+    const bothMiss = runExtract('s3://bucket/i.exe', 'false', 'false');
+    assert.equal(bothMiss.status, 0, bothMiss.stderr);
+    assert.equal(fs.existsSync(path.join(rt, 'i.exe')), false);
+    const bothMissLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(bothMissLines.filter((l) => l.startsWith('aws:')).length, 1);
+    assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/resources')).length, 1);
+    assert.equal(bothMissLines.filter((l) => l.includes('lift/out-app/host-extra/plugins')).length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('run-tier0.sh handles push and pull_request scopes including Dependabot empty --spec', () => {
