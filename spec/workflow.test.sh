@@ -16,7 +16,7 @@ WF=$top/.github/workflows
 ACT=$top/.github/actions
 REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml pr-review.yml pm-triage.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
-ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets verify-dependabot-engine)
+ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets verify-dependabot-engine restore-engine-worker)
 
 # 1. Presence of 4 Policy-compliant workflows & 3 Composite Actions; removal of legacy/policy-violating files
 for f in "${REQUIRED[@]}"; do
@@ -106,6 +106,16 @@ ok "agent-v2: worker has ZERO GH_APP_ secrets or botid" \
   "$(jq -r '.jobs.worker | tostring | test("GH_APP_|botid|mint-app-token")' "$AJ")" false
 ok "agent-v2: worker has contents:read only" \
   "$(jq -r '.jobs.worker.permissions.contents' "$AJ")" read
+ok "agent-v2: worker has ZERO R2_ARTIFACT_ secrets, ZERO job-level AWS creds, ZERO cache/save, and isolated opencode run" \
+  "$(jq -r '[(.jobs.worker | tostring | test("R2_ARTIFACT_|r2-art|runs-on/cache@|runs-on/cache/save") | not), ((.jobs.worker.env // {}) | tostring | test("AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_") | not), ([.jobs.worker.steps[] | select((.run // "") | contains("opencode run")) | ((.env // {}) | tostring | test("AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_|GH_APP_") | not)] | (length == 1) and all), ([.jobs.worker.steps[] | select(.uses == "$/.github/actions/restore-engine-worker") | (.if == "steps.prep.outputs.layer == '\''engine'\''") and ((.with | keys | sort) == ["r2-key-id","r2-secret-key"]) and (.with["r2-key-id"] == "${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}") and (.with["r2-secret-key"] == "${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}")] | (length == 1) and all)] | all' "$AJ")" true
+ok "restore-engine-worker: strictly read-only runs-on/cache/restore@v5.0.7 (11 caches, zero save/R2_ARTIFACT_/GH_APP_, verifies wasm-tc)" \
+  "$(jq -r '[(. | tostring | test("R2_ARTIFACT_|r2-art|GH_APP_|GH_REVIEW_APP_|APP_PRIVATE_KEY|botid|mint-app-token|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not), ((.inputs | keys | sort) == ["r2-key-id","r2-secret-key"]), ([.runs.steps[] | select(.uses != null) | .uses == "runs-on/cache/restore@v5.0.7"] | (length == 11) and all), ([.runs.steps[] | select(.run != null) | ((.env // {}) | length == 0) and (.run | contains("wasm32-unknown-unknown") and contains("GITHUB_PATH") and contains("clang++") and contains("wasm-ld") and contains("wasi-sysroot/include/c++/v1") and contains("lib/clang"))] | (length == 1) and all)] | all' "$T/act-restore-engine-worker.json")" true
+ok "restore-engine-worker: all 11 (path, key) pairs match engine-build.yml & setup-engine-assets" \
+  "$(jq -s -r '
+    .[0] as $rew | .[1] as $eb | .[2] as $sea |
+    ([($eb.jobs["build-engine"].steps[] | select(.uses == "runs-on/cache@v5.0.7")), ($sea.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7"))] | map({path: .with.path, key: .with.key})) as $prod |
+    [$rew.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key} as $p | ($prod | index($p) != null)] | (length == 11) and all
+  ' "$T/act-restore-engine-worker.json" "$T/engine-build.yml.json" "$T/act-setup-engine-assets.json")" true
 ok "agent-v2: worker configures local repo git user.name, user.email & commit.gpgsign=false" \
   "$(jq -r '[.jobs.worker.steps[] | .run // ""] | join("\n") | [contains("git config user.name"), contains("git config user.email"), contains("git config commit.gpgsign false")] | all' "$AJ")" true
 ok "agent-v2: open-pr pushes ONLY to agent/issue- branch (never HEAD:main)" \
@@ -215,7 +225,7 @@ ok "setup-dependabot-engine omits hyb-cache and vst-ext restores so Dependabot C
   "$(jq -r '(.runs.steps | tostring | test("hyb-cache|hyb/cache|vst-ext|plugins/ott|plugins/serum2|plugins/vital") | not)' "$T/act-setup-dependabot-engine.json")" true
 ok "verify-dependabot-engine strips ACTIONS_*, GH/GITHUB_TOKEN, and AWS/R2/RUNS_ON_S3/CLOUDFLARE_* around npm ci & run-dependabot-bundle-verify.sh" \
   "$(jq -r '[.runs.steps[] | select((.run // "") | contains("tools/harness-v2/run-dependabot-bundle-verify.sh")) | ((.env.GH_TOKEN // "") == "") and (["npm ci --prefix app", "bash tools/harness-v2/run-dependabot-bundle-verify.sh"] as $cmds | .run | split("\n") as $lines | [ $cmds[] as $cmd | [$lines[] | select(contains($cmd)) | (contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u ACTIONS_RUNTIME_URL") and contains("-u ACTIONS_CACHE_URL") and contains("-u ACTIONS_RESULTS_URL") and contains("-u ACTIONS_CACHE_SERVICE_V2") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GH_TOKEN") and contains("-u GITHUB_TOKEN") and contains("-u AWS_ACCESS_KEY_ID") and contains("-u AWS_SECRET_ACCESS_KEY") and contains("-u AWS_SESSION_TOKEN") and contains("-u AWS_REGION") and contains("-u AWS_DEFAULT_REGION") and contains("-u AWS_ENDPOINT_URL") and contains("-u RUNS_ON_S3_BUCKET_CACHE") and contains("-u RUNS_ON_S3_BUCKET_ENDPOINT") and contains("-u RUNS_ON_S3_FORCE_PATH_STYLE") and contains("-u R2_CACHE_ASSETS_ACCESS_KEY_ID") and contains("-u R2_CACHE_ASSETS_SECRET_ACCESS_KEY") and contains("-u R2_ARTIFACT_ACCESS_KEY_ID") and contains("-u R2_ARTIFACT_SECRET_ACCESS_KEY") and contains("-u CLOUDFLARE_API_TOKEN") and contains("-u CLOUDFLARE_ACCOUNT_ID"))] | (length == 1) and all ] | all)] | (length == 1) and all' "$T/act-verify-dependabot-engine.json")" true
-for act_r2 in run-e2e run-perf-gate verify-dependabot-engine; do
+for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker; do
   ok "$act_r2 scopes r2-key-id/r2-secret-key & AWS_ACCESS_KEY_ID strictly to runs-on/cache steps" \
     "$(jq -r '[([.runs.steps[] | select(.run != null) | select(((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_")) or (.run | test("inputs\\.r2-|secrets\\.R2_")))] | length == 0), ([.runs.steps[] | select((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY")) | ((.uses // "") | startswith("runs-on/cache"))] | all)] | all' "$T/act-$act_r2.json")" true
 done
@@ -364,6 +374,10 @@ ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-llvm-v3 + c
 ok "engine-build.yml caches blend2d archive, b2d1 in obj-cache, .br-cache, vst-ext, and hyb/cache" \
   "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/blend2d-*.tar.gz"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.key // "") | contains("lift/harness/b2d1/**"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/engine-build.yml.json")" \
   "true|true|true|true|true"
+ok "setup-engine-assets caches plugin-builtin-* (host-extra/plugins) and passes 5th arg to run-engine-assets.sh" \
+  "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt"))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains("steps.plugins-cache.outputs.cache-hit"))] | length == 1)] | all' "$T/act-setup-engine-assets.json")" true
+ok "setup-dependabot-engine passes explicit 5th arg true to run-engine-assets.sh (L-108)" \
+  "$(jq -r '[.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | (.run | test("run-engine-assets\\.sh.* 1 \"true\"$"))] | length == 1' "$T/act-setup-dependabot-engine.json")" true
 ok "engine-build.yml build-engine invokes run-engine-pre.sh" \
   "$(jq -r '[.jobs["build-engine"].steps[] | .run // ""] | join("\n") | contains("bash tools/harness-v2/run-engine-pre.sh")' "$T/engine-build.yml.json")" \
   true
