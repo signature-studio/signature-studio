@@ -11,7 +11,11 @@ unset _dep_env_var
 for d in lift/out-app/bundle app/dist; do
   [ -d "$d" ] && [ ! -L "$d" ] || { echo "run-dependabot-bundle-verify: invalid directory $d" >&2; exit 1; }
 done
-if [ -n "$(find lift/out-app/bundle app/dist ! -type f ! -type d)" ]; then
+bad_entries=$(find lift/out-app/bundle app/dist ! -type f ! -type d) || {
+  echo "run-dependabot-bundle-verify: failed to scan untrusted artifact" >&2
+  exit 1
+}
+if [ -n "$bad_entries" ]; then
   echo "run-dependabot-bundle-verify: symlink rejected (non-regular entry) in untrusted artifact" >&2
   exit 1
 fi

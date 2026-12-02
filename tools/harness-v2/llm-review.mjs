@@ -46,11 +46,11 @@ export function buildReadOnlyOpenCodeConfig(agentName, model) {
 }
 
 export function extractLinkedIssueNumber(pr = {}) {
-  if (String(pr.user?.login ?? '') === DEPENDABOT_LOGIN) return null;
+  const headRef = String(pr.head?.ref ?? pr.headRefName ?? '');
+  if (String(pr.user?.login ?? '') === DEPENDABOT_LOGIN || headRef.startsWith('dependabot/')) return null;
   const body = String(pr.body ?? '');
   const closeMatch = /\b(?:closes|fixes|resolves)\s+#(\d+)\b/i.exec(body);
   if (closeMatch) return Number(closeMatch[1]);
-  const headRef = String(pr.head?.ref ?? pr.headRefName ?? '');
   const branchMatch = /^agent\/issue-(\d+)$/.exec(headRef);
   if (branchMatch) return Number(branchMatch[1]);
   return null;
@@ -497,7 +497,8 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
       ].join('\n\n')
     : '## Linked Issue\n(none linked)';
 
-  const isDependabot = String(pr.user?.login ?? '') === DEPENDABOT_LOGIN;
+  const isDependabot =
+    String(pr.user?.login ?? '') === DEPENDABOT_LOGIN || String(pr.head?.ref ?? '').startsWith('dependabot/');
   const prTitle = isDependabot
     ? '(Dependabot PR title omitted for prompt-injection defense)'
     : (pr.title ?? '');

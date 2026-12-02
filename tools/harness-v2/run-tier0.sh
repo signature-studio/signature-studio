@@ -45,6 +45,11 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
 
   if [ "$out_app" = "true" ]; then
     [ -d "$dep_app/app" ] || { echo "run-tier0: missing staged worktree $dep_app/app" >&2; exit 1; }
+    if [ -n "$(git config --get-regexp '^http\..*extraheader' 2>/dev/null || true)" ]; then
+      echo "run-tier0: refusing untrusted npm run with persisted git http extraheader" >&2
+      exit 1
+    fi
+    rm -rf app/dist
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm ci --prefix "$dep_app/app"
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run fmt:check --prefix "$dep_app/app"
     env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY npm run lint --prefix "$dep_app/app"
@@ -55,11 +60,14 @@ if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
         echo "run-tier0: invalid $dep_app/app/dist" >&2
         exit 1
       }
-      if [ -n "$(find "$dep_app/app/dist" ! -type f ! -type d)" ]; then
+      bad_entries=$(find "$dep_app/app/dist" ! -type f ! -type d) || {
+        echo "run-tier0: failed to scan $dep_app/app/dist" >&2
+        exit 1
+      }
+      if [ -n "$bad_entries" ]; then
         echo "run-tier0: symlink or non-regular entry rejected in $dep_app/app/dist" >&2
         exit 1
       fi
-      rm -rf app/dist
       mkdir -p app
       cp -a "$dep_app/app/dist" app/dist
     fi

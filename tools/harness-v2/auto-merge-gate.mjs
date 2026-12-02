@@ -49,7 +49,7 @@ const REVIEW_GATE_FILES = new Set([
   'tools/harness-v2/mint-app-token.sh',
 ]);
 const DEPENDABOT_ALLOWED_FILE_RE =
-  /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.\.(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
+  /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
 
 function fileNames(f) {
   if (typeof f === 'string') return [f];

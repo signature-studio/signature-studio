@@ -56,9 +56,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: node tools/harness-v2/dependabot-pr.mjs resolve "$GITHUB_EVENT_PATH"
       - if: github.event_name == 'issue_comment'
-        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-dependabot-tier0.sh
+        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-dependabot-tier0.sh # verifies main guards & stages PR head worktree $RUNNER_TEMP/dep-app
       - id: scope
-        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-tier0.sh
+        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-tier0.sh # on issue_comment: clears app/dist, builds PR head in $RUNNER_TEMP/dep-app & copies validated dist to app/dist
       - if: (github.event_name != 'issue_comment' || steps.resolve.outputs.ok == 'true') && (steps.resolve.outputs.head_sha || steps.scope.outputs.sha) != '' && (steps.resolve.outputs.engine_changed || steps.scope.outputs.engine_changed) != 'true' && (steps.resolve.outputs.app_or_harness_changed || steps.scope.outputs.app_or_harness_changed) == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:

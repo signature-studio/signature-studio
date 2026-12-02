@@ -4,6 +4,7 @@
 set -euo pipefail
 
 src=${1:?SRC_S3_URI required}
+: "${RUNNER_TEMP:?RUNNER_TEMP required}"
 trap 'rm -f "$RUNNER_TEMP/i.exe"' EXIT
 aws s3 cp "$src" "$RUNNER_TEMP/i.exe"
 mapfile -t p < ci/resources-prefixes.txt
