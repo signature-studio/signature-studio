@@ -297,14 +297,11 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     sender: { login: 'pycabbage', type: 'User' },
     issue: { number: 1630, node_id: 'I_1630', state: 'open', author_association: 'MEMBER' },
   };
-  for (const assoc of ['OWNER', 'MEMBER']) {
+  for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
     const ev = structuredClone(openedTask);
     ev.issue.author_association = assoc;
     assert.deepEqual(matchRules('issues', ev).map((r) => r.name), ['issue-opened-autostart']);
   }
-  const openedByCollaborator = structuredClone(openedTask);
-  openedByCollaborator.issue.author_association = 'COLLABORATOR';
-  assert.deepEqual(matchRules('issues', openedByCollaborator), [], 'COLLABORATOR (may be read-only) must not autostart');
 
   const openedByWorker = structuredClone(openedTask);
   openedByWorker.sender = { login: BRIDGE_CONFIG.workerBotLogin, type: 'Bot' };
@@ -544,10 +541,51 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       assert.equal(calls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/1615/comments')), true);
     }
 
-    // 2. issues:opened -> autostart-opened-issue (unblocked -> Ready+comment immediately per L-039; blocked -> Backlog;
-    // non-Task/already-Ready/archived/truncated-items -> skipped; comment POST failure reverts Ready -> Backlog)
+    // 1c. /webhook isolates per-action errors: if set-status Done fails on issues:closed, unblock-ready STILL runs and promotes #1605
+    calls.length = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_iso_token' });
+      if (u.includes('/dependencies/blocking')) {
+        return Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]);
+      }
+      if (u.endsWith('/graphql')) {
+        const q = String(reqBody?.query ?? '');
+        if (q.includes('addProjectV2ItemById') && reqBody.variables.content === 'I_1596') {
+          return new Response('transient gql error', { status: 502 });
+        }
+        if (q.includes('node(id: $id)')) return Response.json({ data: { node: downstreamNodes.I_1605 } });
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } } });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: reqBody.variables.item } } } });
+        }
+      }
+      return Response.json({ id: 1 });
+    };
+    const setStatusFailRes = await sendWebhook('issues', {
+      action: 'closed',
+      repository: { full_name: 'signature-studio/signature-studio' },
+      issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+    });
+    assert.equal(setStatusFailRes.status, 500);
+    assert.equal(setStatusFailRes.json.ok, false);
+    assert.match(setStatusFailRes.json.results[0].actions[0].error, /502/);
+    assert.deepEqual(setStatusFailRes.json.results[0].actions[1].promoted, [1605]);
+    assert.deepEqual(setStatusFailRes.json.results[0].actions[1].triggered, [1605]);
+    assert.equal(calls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/1605/comments')), true);
+
+    // 2. issues:opened -> autostart-opened-issue (verifies repo write/admin permission via collaborators endpoint;
+    // rejects read-only MEMBER/COLLABORATOR and 404; unblocked -> Ready+comment per L-039; blocked -> Backlog;
+    // non-Task/already-Ready/archived/truncated-items -> skipped; comment POST failure reverts Ready -> Backlog with structured error)
     for (const scenario of [
       'autostart-ready',
+      'autostart-ready-write',
+      'reject-readonly-member',
+      'reject-404-user',
       'queue-backlog-blocked',
       'skip-non-task',
       'skip-already-ready',
@@ -573,6 +611,12 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
         if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_open_token' });
+        if (u.includes('/collaborators/') && u.endsWith('/permission')) {
+          if (scenario === 'reject-readonly-member') return Response.json({ permission: 'read', role_name: 'read' });
+          if (scenario === 'reject-404-user') return new Response('not found', { status: 404 });
+          if (scenario === 'autostart-ready-write') return Response.json({ permission: 'write', role_name: 'maintain' });
+          return Response.json({ permission: 'admin', role_name: 'admin' });
+        }
         if (scenario === 'comment-fail-reverts' && u.endsWith('/issues/1630/comments')) {
           return new Response('upstream error', { status: 503 });
         }
@@ -600,12 +644,17 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         .map((c) => c.body.variables.option);
       if (scenario === 'comment-fail-reverts') {
         assert.equal(openRes.status, 500);
+        assert.equal(openRes.json.ok, false);
+        const failAct = openRes.json.results[0].actions[0];
+        assert.equal(failAct.status, 'Backlog');
+        assert.equal(failAct.triggered, false);
+        assert.match(failAct.error, /503/);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Ready, BRIDGE_CONFIG.statusOptions.Backlog]);
         continue;
       }
       assert.equal(openRes.status, 200);
       const act = openRes.json.results[0].actions[0];
-      if (scenario === 'autostart-ready') {
+      if (scenario === 'autostart-ready' || scenario === 'autostart-ready-write') {
         assert.equal(act.status, 'Ready');
         assert.equal(act.triggered, true);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Ready]);
@@ -614,6 +663,11 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         assert.equal(act.status, 'Backlog');
         assert.equal(act.triggered, false);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Backlog]);
+        assert.equal(commentPosted, undefined);
+      } else if (scenario === 'reject-readonly-member' || scenario === 'reject-404-user') {
+        assert.equal(act.skipped, true);
+        assert.equal(act.reason, 'insufficient-permission');
+        assert.deepEqual(statusMutations, []);
         assert.equal(commentPosted, undefined);
       } else {
         assert.equal(act.skipped, true);

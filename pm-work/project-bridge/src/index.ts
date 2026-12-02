@@ -191,7 +191,7 @@ export const RULES: readonly Rule[] = [
       "issue.state": "open",
       "sender.type": { not: "Bot" },
       "sender.login": { not: BRIDGE_CONFIG.workerBotLogin },
-      "issue.author_association": ["OWNER", "MEMBER"],
+      "issue.author_association": ["OWNER", "MEMBER", "COLLABORATOR"],
     },
     run: [{ kind: "autostart-opened-issue", body: BRIDGE_CONFIG.runMarker }],
   },
@@ -494,6 +494,24 @@ const fetchIssueDetails = async (
   return data.node;
 };
 
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+
+const hasRepoWritePermission = async (token: string, login: unknown): Promise<boolean> => {
+  if (typeof login !== "string" || !GITHUB_LOGIN_RE.test(login)) return false;
+  const res = await fetch(
+    `${API_BASE}/repos/${REPO_FULL}/collaborators/${encodeURIComponent(login)}/permission`,
+    { method: "GET", headers: ghHeaders(token) },
+  );
+  if (res.status === 404) return false;
+  if (!res.ok) {
+    throw new Error(
+      `GitHub REST GET collaborator permission failed (${res.status}): ${await res.text()}`,
+    );
+  }
+  const data = (await res.json()) as { permission?: string };
+  return data.permission === "admin" || data.permission === "write";
+};
+
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 const revertReadyToBacklog = async (token: string, issueId: string): Promise<string | null> => {
@@ -502,30 +520,6 @@ const revertReadyToBacklog = async (token: string, issueId: string): Promise<str
     return null;
   } catch (rollbackErr) {
     return errorMessage(rollbackErr);
-  }
-};
-
-const postRunCommentOrRevert = async (
-  token: string,
-  issueId: string,
-  issueNumber: number,
-  body: string,
-): Promise<void> => {
-  try {
-    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issueNumber}/comments`, { body });
-  } catch (err) {
-    const rollbackError = await revertReadyToBacklog(token, issueId);
-    if (rollbackError !== null) {
-      console.error(
-        JSON.stringify({
-          kind: "autostart-opened-issue",
-          issue: issueNumber,
-          error: errorMessage(err),
-          rollbackError,
-        }),
-      );
-    }
-    throw err;
   }
 };
 
@@ -732,6 +726,14 @@ const runAction = async (
   }
   const target = await resolveIssueTarget(token, payload);
   if (!target || !target.open) return { kind: spec.kind, skipped: true };
+  if (!(await hasRepoWritePermission(token, getPath(payload, "sender.login")))) {
+    return {
+      kind: spec.kind,
+      issue: target.number,
+      skipped: true,
+      reason: "insufficient-permission",
+    };
+  }
   const issue = await fetchIssueDetails(token, target.nodeId);
   if (
     !issue?.id ||
@@ -755,8 +757,26 @@ const runAction = async (
   }
   if (isIssueUnblocked(issue)) {
     const itemId = await setProjectStatus(token, issue.id, "Ready");
-    await postRunCommentOrRevert(token, issue.id, issue.number, spec.body);
-    return { kind: spec.kind, issue: issue.number, status: "Ready", itemId, triggered: true };
+    try {
+      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issue.number}/comments`, {
+        body: spec.body,
+      });
+      return { kind: spec.kind, issue: issue.number, status: "Ready", itemId, triggered: true };
+    } catch (err) {
+      const error = errorMessage(err);
+      const rollbackError = await revertReadyToBacklog(token, issue.id);
+      const entry: Record<string, unknown> = {
+        kind: spec.kind,
+        issue: issue.number,
+        status: rollbackError === null ? "Backlog" : "Ready",
+        itemId,
+        triggered: false,
+        error,
+        ...(rollbackError !== null ? { rollbackError } : {}),
+      };
+      console.error(JSON.stringify(entry));
+      return entry;
+    }
   }
   const itemId = await setProjectStatus(token, issue.id, "Backlog");
   return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId, triggered: false };
@@ -788,11 +808,21 @@ app.post("/webhook", async (c) => {
   const results: Array<{ rule: string; actions: Array<Record<string, unknown>> }> = [];
   for (const rule of matched) {
     const actions: Array<Record<string, unknown>> = [];
-    for (const spec of rule.run) actions.push(await runAction(token, spec, payload));
+    for (const spec of rule.run) {
+      try {
+        actions.push(await runAction(token, spec, payload));
+      } catch (err) {
+        const entry = { kind: spec.kind, error: errorMessage(err) };
+        console.error(JSON.stringify({ delivery, event, rule: rule.name, ...entry }));
+        actions.push(entry);
+      }
+    }
     results.push({ rule: rule.name, actions });
   }
   const hasActionErrors = results.some((r) =>
-    r.actions.some((a) => Array.isArray(a.errors) && a.errors.length > 0),
+    r.actions.some(
+      (a) => typeof a.error === "string" || (Array.isArray(a.errors) && a.errors.length > 0),
+    ),
   );
   console.log(JSON.stringify({ delivery, event, action: getPath(payload, "action"), results }));
   return c.json({ ok: !hasActionErrors, results }, hasActionErrors ? 500 : 200);

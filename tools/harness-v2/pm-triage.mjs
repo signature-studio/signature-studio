@@ -52,8 +52,8 @@ const M_ADD =
 const M_SET =
   'mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }';
 
-export function selectInitialProjectStatus({ blockedBy = [] } = {}) {
-  if (!Array.isArray(blockedBy) || blockedBy.length > 0) return 'Backlog';
+export function selectInitialProjectStatus(opts) {
+  if (!opts || !Array.isArray(opts.blockedBy) || opts.blockedBy.length > 0) return 'Backlog';
   return 'Ready';
 }
 
@@ -70,7 +70,7 @@ export function attachLiveOpenBlockers(blockerNums = [], fetchBlocker, attachBlo
 
 export function shouldPromoteAfterBacklogWrite(openBlockers = [], fetchBlocker) {
   if (!Array.isArray(openBlockers) || openBlockers.length === 0) return false;
-  return !openBlockers.some((blockerNum) => fetchBlocker(blockerNum)?.state === 'open');
+  return openBlockers.every((blockerNum) => fetchBlocker(blockerNum)?.state === 'closed');
 }
 
 export function extractSingleAcceptCommand(body = '') {

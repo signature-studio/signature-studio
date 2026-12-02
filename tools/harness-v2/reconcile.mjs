@@ -197,7 +197,7 @@ function fetchLiveSnapshot(repo) {
   const mainRuns = selectMainPushRuns(
     MAIN_WORKFLOWS.flatMap((wf) =>
       ghJson([
-        'run', 'list', '--repo', repo, '--workflow', `${wf}.yml`, '--branch', 'main', '--event', 'push', '--limit', '5',
+        'run', 'list', '--repo', repo, '--workflow', `${wf}.yml`, '--branch', 'main', '--event', 'push', '--status', 'completed', '--limit', '5',
         '--json', 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha,headBranch,event',
       ]),
     ),

@@ -1750,7 +1750,9 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   assert.ok(good.issues[0].body.includes(PM_MARKER));
 
   assert.equal(selectInitialProjectStatus({ blockedBy: [] }), 'Ready');
-  assert.equal(selectInitialProjectStatus(), 'Ready');
+  assert.equal(selectInitialProjectStatus(), 'Backlog');
+  assert.equal(selectInitialProjectStatus({}), 'Backlog');
+  assert.equal(selectInitialProjectStatus({ blockedBy: undefined }), 'Backlog');
   assert.equal(selectInitialProjectStatus({ blockedBy: [1599] }), 'Backlog');
   assert.equal(selectInitialProjectStatus({ blockedBy: null }), 'Backlog');
 
@@ -1778,6 +1780,7 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   // Post-Backlog-write re-check closes the race window if a blocker closes after attachLiveOpenBlockers and before Status=Backlog lands
   assert.equal(shouldPromoteAfterBacklogWrite([], () => ({ state: 'closed' })), false);
   assert.equal(shouldPromoteAfterBacklogWrite([1601], () => ({ state: 'open' })), false);
+  assert.equal(shouldPromoteAfterBacklogWrite([1601], () => null), false);
   assert.equal(shouldPromoteAfterBacklogWrite([1601], () => ({ state: 'closed' })), true);
   assert.equal(
     shouldPromoteAfterBacklogWrite([1601, 1602], (n) => ({ 1601: { state: 'closed' }, 1602: { state: 'open' } })[n]),
