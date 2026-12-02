@@ -54,27 +54,141 @@ export function extractLinkedIssueNumber(pr = {}) {
   return null;
 }
 
+function isPlainJsonObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function createJsonScanState(text) {
+  return {
+    unclosed: new Uint8Array(text.length),
+    steps: 0,
+    maxSteps: text.length * 8 + 100000,
+  };
+}
+
+function extractBalancedJsonAt(text, startIdx, state = null) {
+  const open = text[startIdx];
+  if (open !== '{' && open !== '[') return null;
+  if (state?.unclosed[startIdx]) return null;
+  if (state && state.steps >= state.maxSteps) return null;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  const openStack = state ? [] : null;
+  for (let i = startIdx; i < text.length; i++) {
+    if (state && ++state.steps > state.maxSteps) return null;
+    const ch = text[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      depth++;
+      if (openStack) openStack.push(i);
+    } else if (ch === '}' || ch === ']') {
+      depth--;
+      if (openStack) openStack.pop();
+      if (depth === 0) {
+        try {
+          return { value: JSON.parse(text.slice(startIdx, i + 1)), end: i + 1 };
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  if (openStack) {
+    for (const idx of openStack) state.unclosed[idx] = 1;
+  }
+  return null;
+}
+
+function scanFencedJsonBlocks(text, state = createJsonScanState(text)) {
+  const candidates = [];
+  const fenceRe = /```(?:json\b)?/gi;
+  let match;
+  while ((match = fenceRe.exec(text)) !== null) {
+    if (state.steps >= state.maxSteps) break;
+    let pos = match.index + match[0].length;
+    const isJsonTag = match[0].length > 3;
+    if (!isJsonTag && pos < text.length && !/[\s{[]/.test(text[pos])) {
+      continue;
+    }
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+    if (pos >= text.length) break;
+    if (text[pos] === '{' || text[pos] === '[') {
+      const res = extractBalancedJsonAt(text, pos, state);
+      if (res) {
+        let tail = res.end;
+        while (tail < text.length && /\s/.test(text[tail])) tail++;
+        if (text.startsWith('```', tail)) {
+          candidates.push(res.value);
+          fenceRe.lastIndex = tail + 3;
+          continue;
+        }
+      }
+    } else {
+      const closeIdx = text.indexOf('```', pos);
+      if (closeIdx > pos) {
+        try {
+          candidates.push(JSON.parse(text.slice(pos, closeIdx).trim()));
+          fenceRe.lastIndex = closeIdx + 3;
+          continue;
+        } catch {
+          /* continue scanning */
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+function scanTopLevelJson(text, state = createJsonScanState(text)) {
+  const candidates = [];
+  for (let i = 0; i < text.length; i++) {
+    if (state.steps >= state.maxSteps) break;
+    const ch = text[i];
+    if ((ch !== '{' && ch !== '[') || state.unclosed[i]) continue;
+    const res = extractBalancedJsonAt(text, i, state);
+    if (res) {
+      candidates.push(res.value);
+      i = res.end - 1;
+    }
+  }
+  return candidates;
+}
+
 export function extractJsonBlock(rawText) {
   const text = String(rawText ?? '').trim();
   if (!text) return null;
-  const fenced = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi)];
+
+  const state = createJsonScanState(text);
+  const fenced = scanFencedJsonBlocks(text, state);
   for (let i = fenced.length - 1; i >= 0; i--) {
-    try {
-      return JSON.parse(fenced[i][1].trim());
-    } catch {
-      /* continue searching earlier blocks */
-    }
+    if (isPlainJsonObject(fenced[i])) return fenced[i];
   }
-  const first = text.indexOf('{');
-  const last = text.lastIndexOf('}');
-  if (first >= 0 && last > first) {
-    try {
-      return JSON.parse(text.slice(first, last + 1));
-    } catch {
-      return null;
-    }
+
+  const topLevel = scanTopLevelJson(text, state);
+  for (let i = topLevel.length - 1; i >= 0; i--) {
+    if (isPlainJsonObject(topLevel[i])) return topLevel[i];
   }
-  return null;
+
+  if (fenced.length > 0) return fenced[fenced.length - 1];
+  if (topLevel.length > 0) return topLevel[topLevel.length - 1];
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 export function validateReviewVerdict(raw, { truncated = false } = {}) {
@@ -378,6 +492,7 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
   return [
     'You are the automated, read-only LLM Code Reviewer for Signature Studio.',
     'Review this Pull Request strictly against repository rules in AGENTS.md and the linked Issue specification.',
+    'The local workspace is checked out at the trusted base branch (not the PR head); audit all PR additions and edits from the Unified Diff (using workspace files only for base-branch context).',
     ...(chunkNote ? ['', chunkNote] : []),
     '',
     '### Mandatory Audit Checklist',
@@ -385,7 +500,7 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
     '2. Zero Backwards-Compatibility Shims per Commit (L-103 / L-108): reject any legacy fallback, alias, or temporary compat shim.',
     '3. Scope & Non-Goals: reject unrequested feature deletion, OPFS bypasses, fake metrics, or test/gate weakening.',
     '4. Product Invariants: L-104 (Signature Studio naming), L-105 (perf-gate intact), L-106 (no unauthorized custom UI, no hidden DOM/comments in app/index.html, no offline-mode fallbacks), L-107 (zero-copy WebGL2 rendering in app/src/), L-002 (no new product flags/env vars).',
-    '5. Workflow Policy: zero workflow_run, workflow_dispatch, workflow_call, schedule, or pull_request_target; SHA-pinned actions only.',
+    '5. Workflow Policy: zero workflow_run, workflow_dispatch, workflow_call, schedule, or pull_request_target; all third-party actions must be SHA-pinned via .github/workflows/actions.lock (@v* tag locked in actions.lock, never bare SHAs missing from actions.lock) or local $/.github/actions/*.',
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block matching this exact schema:',
@@ -432,6 +547,20 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
 
 function readOpt(filePath) {
   return filePath && existsSync(filePath) ? readFileSync(filePath, 'utf8') : '';
+}
+
+function formatFailClosedDiagnostics(rawText) {
+  const text = String(rawText ?? '');
+  const bytes = Buffer.byteLength(text, 'utf8');
+  const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length;
+  const fences = (text.match(/```/g) ?? []).length;
+  const collapsed = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+  if (!collapsed) {
+    return `llm-review: diagnostics bytes=${bytes} lines=${lines} fences=${fences} preview=(empty)\n`;
+  }
+  const head = collapsed.slice(0, 200);
+  const tail = collapsed.length > 200 ? ` tail=${JSON.stringify(collapsed.slice(-200))}` : '';
+  return `llm-review: diagnostics bytes=${bytes} lines=${lines} fences=${fences} head=${JSON.stringify(head)}${tail}\n`;
 }
 
 function main(argv) {
@@ -523,6 +652,7 @@ function main(argv) {
     const validated = validateReviewVerdict(parsed, { truncated });
     if (!validated.ok) {
       process.stderr.write(`llm-review: fail-closed (${validated.error})\n`);
+      process.stderr.write(formatFailClosedDiagnostics(rawText));
       return 1;
     }
     const markdown = formatReviewBody(validated, { headSha, model });
