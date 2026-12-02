@@ -9,6 +9,7 @@ inputs:
     required: true
 runs:
   using: composite
+  # Subpath action runs-on/cache/restore@v5.0.7 normalizes to runs-on/cache@v5.0.7 in .github/workflows/actions.lock (verified by gh actions-lock --verify & guard/deploy-lint.sh).
   steps:
     - uses: runs-on/cache/restore@v5.0.7
       env:
@@ -105,5 +106,8 @@ runs:
       shell: bash
       run: |
         test -x "$RUNNER_TEMP/wasm-tc/bin/clang++" && test -x "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" && test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
+        for d in lift/out-app/host lift/out-app/host-extra/resources lift/out-app/host-extra/plugins lift/out-app/external; do
+          [ -d "$d" ] || echo "::warning::restore-engine-worker: exact-key cache miss for $d (read-only worker cannot re-extract installer)"
+        done
         rustup target add wasm32-unknown-unknown
         echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"

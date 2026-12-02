@@ -119,6 +119,8 @@ ok "restore-engine-worker: all 11 (path, key, restore-keys) tuples match engine-
       ([$rew.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | select((.with.path | IN("lift/out-app/host","lift/out-app/host-extra/resources","lift/out-app/host-extra/plugins","lift/out-app/external","${{ runner.temp }}/wasm-tc"))) | (.with["restore-keys"] // null) == null] | (length == 5) and all)
     )
   ' "$T/act-restore-engine-worker.json" "$T/engine-build.yml.json" "$T/act-setup-engine-assets.json")" true
+ok "restore-engine-worker: subpath runs-on/cache/restore@v5.0.7 normalizes to SHA-pinned runs-on/cache@v5.0.7 in actions.lock for agent-v2.yml" \
+  "$(jq -r '[((.workflows[".github/workflows/agent-v2.yml"] // []) | index("runs-on/cache@v5.0.7") != null), ((.dependencies["runs-on/cache@v5.0.7"].commit // "") | test("^sha1-[0-9a-f]{40}$"))] | all' "$T/actions.lock.json")" true
 ok "agent-v2: worker configures local repo git user.name, user.email & commit.gpgsign=false" \
   "$(jq -r '[.jobs.worker.steps[] | .run // ""] | join("\n") | [contains("git config user.name"), contains("git config user.email"), contains("git config commit.gpgsign false")] | all' "$AJ")" true
 ok "agent-v2: open-pr pushes ONLY to agent/issue- branch (never HEAD:main)" \
