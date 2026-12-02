@@ -30,6 +30,7 @@ import {
   mapGraphqlIssuesPages,
   normalizeGraphqlAuthorLogin,
   reconcileState,
+  selectMainPushRuns,
 } from '../tools/harness-v2/reconcile.mjs';
 import {
   buildReadOnlyOpenCodeConfig,
@@ -79,8 +80,10 @@ import {
   checkBudget,
   clipInstructionsTail,
   clipPlanMd,
+  countActiveProjectIssues,
   extractSingleAcceptCommand,
   sanitizePromptLegacyTokens,
+  selectInitialProjectStatus,
   validatePmPlan,
 } from '../tools/harness-v2/pm-triage.mjs';
 
@@ -534,8 +537,11 @@ test('reconcile: tracks Project In progress issues, 2-failure circuit breakers, 
       { number: 1602, isDraft: false, headRefName: 'agent/issue-1579', mergeable: 'MERGEABLE', statusCheckRollup: [{ conclusion: 'FAILURE' }] },
     ],
     mainRuns: [
-      { databaseId: 201, workflowName: 'app-ci', status: 'completed', conclusion: 'failure', headSha: 'deadbeef' },
-      { databaseId: 202, workflowName: 'engine-build', status: 'completed', conclusion: 'success', headSha: 'cafebabe' },
+      { databaseId: 203, workflowName: 'engine-build', status: 'completed', conclusion: 'failure', headSha: '11111111', headBranch: 'agent/issue-1606', event: 'pull_request' },
+      { databaseId: 204, workflowName: 'app-ci', status: 'completed', conclusion: 'failure', headSha: '22222222', headBranch: 'main', event: 'pull_request' },
+      { databaseId: 205, workflowName: 'deploy', status: 'completed', conclusion: 'failure', headSha: '33333333', headBranch: 'main', event: 'push' },
+      { databaseId: 201, workflowName: 'app-ci', status: 'completed', conclusion: 'failure', headSha: 'deadbeef', headBranch: 'main', event: 'push' },
+      { databaseId: 202, workflowName: 'engine-build', status: 'completed', conclusion: 'success', headSha: 'cafebabe', headBranch: 'main', event: 'push' },
     ],
   }, { nowMs });
 
@@ -548,7 +554,28 @@ test('reconcile: tracks Project In progress issues, 2-failure circuit breakers, 
   assert.ok(!res.actions.some((a) => a.kind === 'clear-stale-running' || a.kind === 'mark-needs-split'));
   assert.ok(res.actions.some((a) => a.kind === 'enqueue-merge' && a.pr === 1601));
   assert.ok(res.actions.some((a) => a.kind === 'flag-pr-failure' && a.pr === 1602));
-  assert.ok(res.actions.some((a) => a.kind === 'alert-red-main' && a.workflow === 'app-ci'));
+  assert.deepEqual(
+    res.actions.filter((a) => a.kind === 'alert-red-main').map((a) => ({ workflow: a.workflow, runId: a.runId })),
+    [{ workflow: 'app-ci', runId: 201 }],
+  );
+  assert.equal(res.summary.mainHealth['engine-build']?.conclusion, 'success');
+  assert.equal(res.summary.mainHealth['engine-build']?.id, 202);
+  assert.equal('deploy' in res.summary.mainHealth, false);
+
+  // selectMainPushRuns: strictly main + push for active main workflows only
+  assert.deepEqual(
+    selectMainPushRuns([
+      { databaseId: 1, workflowName: 'engine-build', headBranch: 'main', event: 'push' },
+      { databaseId: 2, workflowName: 'app-ci', headBranch: 'main', event: 'push' },
+      { databaseId: 3, workflowName: 'engine-build', headBranch: 'agent/issue-1606', event: 'pull_request' },
+      { databaseId: 4, workflowName: 'app-ci', headBranch: 'main', event: 'pull_request' },
+      { databaseId: 5, workflowName: 'deploy', headBranch: 'main', event: 'push' },
+      { databaseId: 6, workflowName: 'agent-v2', headBranch: 'main', event: 'push' },
+      null,
+    ]).map((r) => r.databaseId),
+    [1, 2],
+  );
+  assert.deepEqual(selectMainPushRuns(null), []);
 
   // Live GraphQL snapshot mapping: Bot __typename normalization, Project #3 isolation, blockedBy OPEN, and circuit breaker
   assert.equal(normalizeGraphqlAuthorLogin({ __typename: 'Bot', login: 'oc-pm-for-signature-studio' }), 'oc-pm-for-signature-studio[bot]');
@@ -1655,7 +1682,7 @@ test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, ar
   assert.ok(waitAbsentEnforced.pending?.includes('Analyze (rust)'));
 });
 
-test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement, and single-line accept block', () => {
+test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/Backlog status selection, and single-line accept block', () => {
   assert.equal(extractSingleAcceptCommand('Goal\n```accept\nnpm test --prefix app\n```\n'), 'npm test --prefix app');
   assert.equal(extractSingleAcceptCommand('Missing accept block'), null);
   assert.equal(extractSingleAcceptCommand('```accept\ncmd1\ncmd2\n```'), null);
@@ -1716,10 +1743,44 @@ test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement,
   assert.equal(good.ok, true);
   assert.equal(good.action, 'create');
   assert.equal(good.issues.length, 1);
-  assert.equal(good.issues[0].status, 'Backlog');
+  assert.equal(good.issues[0].status, undefined);
   assert.equal(good.issues[0].type, 'Task');
   assert.deepEqual(good.issues[0].blocked_by, [1599]);
   assert.ok(good.issues[0].body.includes(PM_MARKER));
+
+  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: 0 }), 'Ready');
+  assert.equal(selectInitialProjectStatus(), 'Ready');
+  assert.equal(selectInitialProjectStatus({ blockedBy: [1599], activeCount: 0 }), 'Backlog');
+  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: 1 }), 'Backlog');
+  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: 0, truncated: true }), 'Backlog');
+  assert.equal(selectInitialProjectStatus({ blockedBy: null, activeCount: 0 }), 'Backlog');
+  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: Number.NaN }), 'Backlog');
+
+  const projId = 'PVT_kwDOFElKxM4Bsk_I';
+  assert.equal(
+    countActiveProjectIssues(
+      [
+        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'Ready' } }] } },
+        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'In progress' } }] } },
+        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: true, project: { id: projId }, fieldValueByName: { name: 'Ready' } }] } },
+        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: 'PVT_other' }, fieldValueByName: { name: 'Ready' } }] } },
+        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'Backlog' } }] } },
+        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'In review' } }] } },
+      ],
+      projId,
+    ),
+    2,
+  );
+  assert.equal(
+    countActiveProjectIssues(
+      [
+        { projectItems: { pageInfo: { hasNextPage: true }, nodes: [] } },
+        null,
+      ],
+      projId,
+    ),
+    2,
+  );
 
   // L-104: reject retired FL identifiers in title/body/accept while allowing legitimate guest/plugin names with ss-Oz
   const retiredAccept = validatePmPlan(
@@ -1789,6 +1850,8 @@ test('pm-triage: enforces budget caps, duplicate suppression, Backlog placement,
   assert.equal(sanitizePromptLegacyTokens(legacyPlan).includes('fle_cpuid'), false);
   const sanitizedPrompt = buildPmPrompt({ planMd: legacyPlan, instructionsTail: legacyInst, snapshot: {} });
   assert.doesNotMatch(sanitizedPrompt, /\bfe-build\b|\bfe-interp\b|\bfl-Oz\b|\bfl-engine\b|\bfle_cpuid\b/);
+  assert.doesNotMatch(sanitizedPrompt, /owner promotes to Ready|pm-hold/i);
+  assert.match(sanitizedPrompt, /Status=Ready when unblocked/);
   assert.match(sanitizedPrompt, /L-108\t2026-12-01\tkeep atomic replacement/);
 
   // Adjacent delimiter-joined legacy tokens are sanitized completely while preserving boundary delimiters

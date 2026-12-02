@@ -8,9 +8,11 @@ import {
   app,
   BRIDGE_CONFIG,
   matchRules,
+  parseAgentIssueBranch,
   pemToPkcs8,
   RULES,
   signAppJwt,
+  summarizeOpenProjectIssues,
   verifySignature,
 } from '../pm-work/project-bridge/src/index.ts';
 import { BRIDGE_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
@@ -45,7 +47,7 @@ test('project-bridge structure: single source file, zero comments, top-level RUL
   const withoutUrls = src.replace(/https?:\/\/[^\s'"]+/g, '');
   assert.doesNotMatch(withoutUrls, /\/\/|\/\*|\*\//, 'src/index.ts must contain zero comments');
   assert.ok(src.indexOf('export const RULES') < src.indexOf('export const app'), 'RULES must be declared at top of file');
-  assert.equal(RULES.length, 9);
+  assert.equal(RULES.length, 11);
 
   const wranglerRaw = fs.readFileSync(path.join(bridgeDir, 'wrangler.jsonc'), 'utf8');
   assert.doesNotMatch(wranglerRaw, /\/\/|\/\*|\*\//, 'wrangler.jsonc must contain zero comments');
@@ -182,7 +184,7 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
   assert.deepEqual(closedRules.map((r) => r.name), ['issue-closed-unblock-ready']);
   assert.deepEqual(
     closedRules[0].run.map((a) => a.kind),
-    ['set-status', 'unblock-ready'],
+    ['set-status', 'unblock-ready', 'promote-next-backlog'],
   );
   assert.equal(closedRules[0].run[0].status, 'Done');
 
@@ -289,6 +291,525 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
   const checkSuiteMissingApp = structuredClone(checkSuiteOk);
   delete checkSuiteMissingApp.check_suite.app;
   assert.deepEqual(matchRules('check_suite', checkSuiteMissingApp), []);
+
+  const openedTask = {
+    action: 'opened',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    sender: { login: 'pycabbage', type: 'User' },
+    issue: { number: 1630, node_id: 'I_1630', state: 'open', author_association: 'MEMBER' },
+  };
+  for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+    const ev = structuredClone(openedTask);
+    ev.issue.author_association = assoc;
+    assert.deepEqual(matchRules('issues', ev).map((r) => r.name), ['issue-opened-autostart']);
+  }
+  const openedByWorker = structuredClone(openedTask);
+  openedByWorker.sender = { login: BRIDGE_CONFIG.workerBotLogin, type: 'Bot' };
+  openedByWorker.issue.author_association = 'NONE';
+  assert.deepEqual(matchRules('issues', openedByWorker), [], 'pm-triage worker bot must not race Rule 10');
+
+  const openedByOtherBot = structuredClone(openedTask);
+  openedByOtherBot.sender = { login: 'other-bot[bot]', type: 'Bot' };
+  assert.deepEqual(matchRules('issues', openedByOtherBot), []);
+
+  const openedByStranger = structuredClone(openedTask);
+  openedByStranger.issue.author_association = 'NONE';
+  assert.deepEqual(matchRules('issues', openedByStranger), [], 'stranger issues on public repo must not autostart');
+
+  const openedClosedState = structuredClone(openedTask);
+  openedClosedState.issue.state = 'closed';
+  assert.deepEqual(matchRules('issues', openedClosedState), []);
+
+  const openedMissingRepo = structuredClone(openedTask);
+  delete openedMissingRepo.repository;
+  assert.deepEqual(matchRules('issues', openedMissingRepo), []);
+
+  const closedUnmergedAgentPr = {
+    action: 'closed',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    pull_request: {
+      number: 1640,
+      merged: false,
+      head: {
+        ref: 'agent/issue-1597',
+        repo: { full_name: 'signature-studio/signature-studio' },
+      },
+      base: {
+        ref: 'main',
+        repo: { full_name: 'signature-studio/signature-studio' },
+      },
+    },
+  };
+  assert.deepEqual(matchRules('pull_request', closedUnmergedAgentPr).map((r) => r.name), ['unmerged-agent-pr-requeue']);
+
+  const mergedAgentPr = structuredClone(closedUnmergedAgentPr);
+  mergedAgentPr.pull_request.merged = true;
+  assert.deepEqual(matchRules('pull_request', mergedAgentPr), []);
+
+  const forkAgentPr = structuredClone(closedUnmergedAgentPr);
+  forkAgentPr.pull_request.head.repo.full_name = 'attacker/signature-studio';
+  assert.deepEqual(matchRules('pull_request', forkAgentPr), []);
+
+  const nonMainAgentPr = structuredClone(closedUnmergedAgentPr);
+  nonMainAgentPr.pull_request.base.ref = 'release';
+  assert.deepEqual(matchRules('pull_request', nonMainAgentPr), []);
+
+  const nonAgentBranchPr = structuredClone(closedUnmergedAgentPr);
+  nonAgentBranchPr.pull_request.head.ref = 'harness/m3a';
+  assert.deepEqual(matchRules('pull_request', nonAgentBranchPr), []);
+
+  assert.equal(parseAgentIssueBranch('agent/issue-1597'), 1597);
+  for (const badRef of ['agent/issue-0', 'agent/issue-0123', 'agent/issue-1597-extra', 'agent/issue-', 'feat/x', null]) {
+    assert.equal(parseAgentIssueBranch(badRef), null);
+  }
+});
+
+test('project-bridge snapshot & autonomous queue: fail-closed promotion, autostart, and unmerged PR requeue', async () => {
+  const makeNode = ({
+    id,
+    number,
+    state = 'OPEN',
+    type = 'Task',
+    subIssues = 0,
+    blockedBy = [],
+    blockedHasNext = false,
+    status = 'Backlog',
+    isArchived = false,
+    projectId = BRIDGE_CONFIG.projectId,
+    itemsHasNext = false,
+  }) => ({
+    id,
+    number,
+    state,
+    repository: { nameWithOwner: 'signature-studio/signature-studio' },
+    issueType: type ? { name: type } : null,
+    subIssues: { totalCount: subIssues },
+    blockedBy: { pageInfo: { hasNextPage: blockedHasNext }, nodes: blockedBy },
+    projectItems: {
+      pageInfo: { hasNextPage: itemsHasNext },
+      nodes:
+        status === null
+          ? []
+          : [
+              {
+                isArchived,
+                project: { id: projectId },
+                fieldValueByName: { optionId: BRIDGE_CONFIG.statusOptions[status] },
+              },
+            ],
+    },
+  });
+
+  // Unit tests for summarizeOpenProjectIssues
+  const pickLowest = summarizeOpenProjectIssues([
+    makeNode({ id: 'I_1610', number: 1610, status: 'Backlog' }),
+    makeNode({ id: 'I_1601', number: 1601, status: 'Backlog', type: 'Bug' }),
+    makeNode({ id: 'I_1602', number: 1602, status: 'Backlog', subIssues: 1 }),
+    makeNode({ id: 'I_1603', number: 1603, status: 'Backlog', blockedBy: [{ state: 'OPEN' }] }),
+    makeNode({ id: 'I_1604', number: 1604, status: 'Backlog', blockedHasNext: true }),
+    makeNode({ id: 'I_1606', number: 1606, status: 'Backlog', isArchived: true }),
+    makeNode({ id: 'I_1607', number: 1607, status: 'In review' }),
+    makeNode({ id: 'I_1608', number: 1608, status: 'Ready', isArchived: true }),
+    makeNode({ id: 'I_1605', number: 1605, status: 'Backlog', blockedBy: [{ state: 'CLOSED' }] }),
+  ]);
+  assert.equal(pickLowest.activeCount, 0);
+  assert.equal(pickLowest.truncated, false);
+  assert.deepEqual(pickLowest.nextBacklog, { id: 'I_1605', number: 1605 });
+
+  const hasReady = summarizeOpenProjectIssues([
+    makeNode({ id: 'I_1605', number: 1605, status: 'Backlog' }),
+    makeNode({ id: 'I_1609', number: 1609, status: 'Ready' }),
+  ]);
+  assert.equal(hasReady.activeCount, 1);
+  assert.equal(hasReady.nextBacklog, null);
+
+  const hasInProgress = summarizeOpenProjectIssues([
+    makeNode({ id: 'I_1605', number: 1605, status: 'Backlog' }),
+    makeNode({ id: 'I_1609', number: 1609, status: 'In progress', type: null }),
+  ]);
+  assert.equal(hasInProgress.activeCount, 1);
+  assert.equal(hasInProgress.nextBacklog, null);
+
+  const truncatedItems = summarizeOpenProjectIssues([
+    makeNode({ id: 'I_1605', number: 1605, status: 'Backlog' }),
+    makeNode({ id: 'I_1611', number: 1611, status: 'Backlog', itemsHasNext: true }),
+  ]);
+  assert.equal(truncatedItems.activeCount, 1);
+  assert.equal(truncatedItems.nextBacklog, null);
+
+  const truncatedPages = summarizeOpenProjectIssues([makeNode({ id: 'I_1605', number: 1605, status: 'Backlog' })], true);
+  assert.equal(truncatedPages.truncated, true);
+  assert.equal(truncatedPages.nextBacklog, null);
+
+  const nullNodeFailClosed = summarizeOpenProjectIssues([
+    null,
+    makeNode({ id: 'I_1605', number: 1605, status: 'Backlog' }),
+  ]);
+  assert.equal(nullNodeFailClosed.activeCount, 1);
+  assert.equal(nullNodeFailClosed.nextBacklog, null);
+
+  const { privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const env = {
+    GITHUB_APP_ID: '999999',
+    GITHUB_APP_INSTALLATION_ID: '888888',
+    GITHUB_APP_PRIVATE_KEY: privateKey,
+    GITHUB_WEBHOOK_SECRET: 'queue-secret-hook',
+  };
+  const sendWebhook = async (event, payload) => {
+    const body = JSON.stringify(payload);
+    const res = await app.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body,
+        headers: {
+          'x-github-event': event,
+          'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, body),
+        },
+      },
+      env,
+    );
+    return { status: res.status, json: await res.json() };
+  };
+
+  const origFetch = globalThis.fetch;
+
+  // 1. issues:closed -> set-status Done + unblock-ready + promote-next-backlog (paginated, promotes lowest #1605)
+  try {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_q_token' });
+      if (u.includes('/dependencies/blocking')) return Response.json([]);
+      if (u.endsWith('/graphql')) {
+        const q = String(reqBody?.query ?? '');
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } } });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: reqBody.variables.item } } } });
+        }
+        if (q.includes('issues(states: OPEN')) {
+          if (reqBody.variables.cursor === null) {
+            return Response.json({
+              data: {
+                repository: {
+                  issues: {
+                    pageInfo: { hasNextPage: true, endCursor: 'cursor_p2' },
+                    nodes: [
+                      makeNode({ id: 'I_1610', number: 1610, status: 'Backlog' }),
+                      makeNode({ id: 'I_1607', number: 1607, status: 'In review' }),
+                    ],
+                  },
+                },
+              },
+            });
+          }
+          return Response.json({
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [makeNode({ id: 'I_1605', number: 1605, status: 'Backlog', blockedBy: [{ state: 'CLOSED' }] })],
+                },
+              },
+            },
+          });
+        }
+      }
+      return Response.json({ id: 1 });
+    };
+    const closedRes = await sendWebhook('issues', {
+      action: 'closed',
+      repository: { full_name: 'signature-studio/signature-studio' },
+      issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+    });
+    assert.equal(closedRes.status, 200);
+    assert.equal(closedRes.json.results[0].actions[2].kind, 'promote-next-backlog');
+    assert.equal(closedRes.json.results[0].actions[2].promoted, 1605);
+    assert.equal(closedRes.json.results[0].actions[2].status, 'Ready');
+    const promotedComment = calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/1605/comments'));
+    assert.equal(promotedComment?.body?.body, BRIDGE_CONFIG.runMarker);
+    const setReadyCall = calls.find(
+      (c) =>
+        c.url.endsWith('/graphql') &&
+        String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+        c.body?.variables?.item === 'PVTI_I_1605',
+    );
+    assert.equal(setReadyCall?.body?.variables?.option, BRIDGE_CONFIG.statusOptions.Ready);
+
+    // 1b. issues:closed skips promotion when activeCount >= 1 (e.g. Ready downstream exists)
+    calls.length = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_q_token' });
+      if (u.includes('/dependencies/blocking')) {
+        return Response.json([{ number: 1602, node_id: 'I_1602', state: 'open' }]);
+      }
+      if (u.endsWith('/graphql')) {
+        const q = String(reqBody?.query ?? '');
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1596' } } } });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1596' } } } });
+        }
+        if (q.includes('issues(states: OPEN')) {
+          return Response.json({
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    makeNode({ id: 'I_1602', number: 1602, status: 'Ready' }),
+                    makeNode({ id: 'I_1605', number: 1605, status: 'Backlog' }),
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (q.includes('projectItems(first: 10)')) {
+          return Response.json({
+            data: {
+              node: {
+                projectItems: {
+                  nodes: [
+                    {
+                      project: { id: BRIDGE_CONFIG.projectId },
+                      fieldValueByName: { optionId: BRIDGE_CONFIG.statusOptions.Ready },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+      }
+      return Response.json({ id: 1 });
+    };
+    const skipActiveRes = await sendWebhook('issues', {
+      action: 'closed',
+      repository: { full_name: 'signature-studio/signature-studio' },
+      issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+    });
+    assert.equal(skipActiveRes.status, 200);
+    assert.deepEqual(skipActiveRes.json.results[0].actions[1].triggered, [1602]);
+    assert.equal(skipActiveRes.json.results[0].actions[2].skipped, true);
+    assert.equal(skipActiveRes.json.results[0].actions[2].activeCount, 1);
+    assert.equal(calls.some((c) => c.url.endsWith('/issues/1605/comments')), false);
+
+    // 1c. issues:closed fails closed when pagination hits 20-page cap
+    calls.length = 0;
+    let pageCalls = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_q_token' });
+      if (u.includes('/dependencies/blocking')) return Response.json([]);
+      if (u.endsWith('/graphql')) {
+        const q = String(reqBody?.query ?? '');
+        if (q.includes('addProjectV2ItemById')) {
+          return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1596' } } } });
+        }
+        if (q.includes('updateProjectV2ItemFieldValue')) {
+          return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1596' } } } });
+        }
+        if (q.includes('issues(states: OPEN')) {
+          pageCalls++;
+          return Response.json({
+            data: {
+              repository: {
+                issues: {
+                  pageInfo: { hasNextPage: true, endCursor: `cur_${pageCalls}` },
+                  nodes: [makeNode({ id: `I_${2000 + pageCalls}`, number: 2000 + pageCalls, status: 'Backlog' })],
+                },
+              },
+            },
+          });
+        }
+      }
+      return Response.json({ id: 1 });
+    };
+    const truncatedRes = await sendWebhook('issues', {
+      action: 'closed',
+      repository: { full_name: 'signature-studio/signature-studio' },
+      issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+    });
+    assert.equal(truncatedRes.status, 200);
+    assert.equal(pageCalls, 20);
+    assert.equal(truncatedRes.json.results[0].actions[2].skipped, true);
+    assert.equal(truncatedRes.json.results[0].actions[2].truncated, true);
+    assert.equal(calls.some((c) => c.method === 'POST' && c.url.includes('/comments')), false);
+
+    // 2. issues:opened -> autostart-opened-issue (unblocked+active=0 -> Ready+comment; active>0/blocked/truncated-snapshot -> Backlog; non-Task/already-Ready/truncated-items -> skipped)
+    for (const scenario of ['autostart-ready', 'queue-backlog-active', 'queue-backlog-blocked', 'queue-backlog-truncated', 'skip-non-task', 'skip-already-ready', 'skip-truncated-items']) {
+      calls.length = 0;
+      const issueNode =
+        scenario === 'skip-non-task'
+          ? makeNode({ id: 'I_1630', number: 1630, type: 'Bug', status: null })
+          : scenario === 'queue-backlog-blocked'
+            ? makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: null })
+            : scenario === 'skip-already-ready'
+              ? makeNode({ id: 'I_1630', number: 1630, status: 'Ready' })
+              : scenario === 'skip-truncated-items'
+                ? makeNode({ id: 'I_1630', number: 1630, status: null, itemsHasNext: true })
+                : makeNode({ id: 'I_1630', number: 1630, status: null });
+      const snapshotNodes =
+        scenario === 'queue-backlog-active'
+          ? [makeNode({ id: 'I_1597', number: 1597, status: 'In progress' }), issueNode]
+          : [issueNode];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+        if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_open_token' });
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('node(id: $id)')) return Response.json({ data: { node: issueNode } });
+          if (q.includes('issues(states: OPEN')) {
+            return Response.json({
+              data: {
+                repository: {
+                  issues: {
+                    pageInfo: { hasNextPage: scenario === 'queue-backlog-truncated', endCursor: null },
+                    nodes: snapshotNodes,
+                  },
+                },
+              },
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1630' } } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1630' } } } });
+          }
+        }
+        return Response.json({ id: 1 });
+      };
+      const openRes = await sendWebhook('issues', {
+        action: 'opened',
+        repository: { full_name: 'signature-studio/signature-studio' },
+        sender: { login: 'pycabbage', type: 'User' },
+        issue: { number: 1630, node_id: 'I_1630', state: 'open', author_association: 'MEMBER' },
+      });
+      assert.equal(openRes.status, 200);
+      const act = openRes.json.results[0].actions[0];
+      const commentPosted = calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/1630/comments'));
+      const statusMutation = calls.find(
+        (c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue'),
+      );
+      if (scenario === 'autostart-ready') {
+        assert.equal(act.status, 'Ready');
+        assert.equal(act.triggered, true);
+        assert.equal(statusMutation?.body?.variables?.option, BRIDGE_CONFIG.statusOptions.Ready);
+        assert.equal(commentPosted?.body?.body, BRIDGE_CONFIG.runMarker);
+      } else if (scenario === 'queue-backlog-active' || scenario === 'queue-backlog-blocked' || scenario === 'queue-backlog-truncated') {
+        assert.equal(act.status, 'Backlog');
+        assert.equal(act.triggered, false);
+        assert.equal(statusMutation?.body?.variables?.option, BRIDGE_CONFIG.statusOptions.Backlog);
+        assert.equal(commentPosted, undefined);
+      } else {
+        assert.equal(act.skipped, true);
+        assert.equal(statusMutation, undefined);
+        assert.equal(commentPosted, undefined);
+      }
+    }
+
+    // 3. pull_request:closed (unmerged agent/issue-*) -> requeue-closed-agent-pr
+    for (const scenario of ['in-progress', 'in-review', 'done', 'ready', 'closed-issue', 'archived', 'truncated', 'bad-ref', 'not-found']) {
+      calls.length = 0;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+        if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_pr_token' });
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('issue(number: $number)')) {
+            if (scenario === 'not-found') {
+              return Response.json({
+                data: { repository: { issue: null } },
+                errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue' }],
+              });
+            }
+            const statusMap = {
+              'in-progress': 'In progress',
+              'in-review': 'In review',
+              done: 'Done',
+              ready: 'Ready',
+              'closed-issue': 'In review',
+              archived: 'In review',
+              truncated: 'In review',
+            };
+            return Response.json({
+              data: {
+                repository: {
+                  issue: makeNode({
+                    id: 'I_1597',
+                    number: 1597,
+                    state: scenario === 'closed-issue' ? 'CLOSED' : 'OPEN',
+                    status: statusMap[scenario],
+                    isArchived: scenario === 'archived',
+                    itemsHasNext: scenario === 'truncated',
+                  }),
+                },
+              },
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1597' } } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: 'PVTI_1597' } } } });
+          }
+        }
+        return Response.json({ id: 1 });
+      };
+      const prRes = await sendWebhook('pull_request', {
+        action: 'closed',
+        repository: { full_name: 'signature-studio/signature-studio' },
+        pull_request: {
+          number: 1640,
+          merged: false,
+          head: {
+            ref: scenario === 'bad-ref' ? 'agent/issue-1597-wip' : 'agent/issue-1597',
+            repo: { full_name: 'signature-studio/signature-studio' },
+          },
+          base: {
+            ref: 'main',
+            repo: { full_name: 'signature-studio/signature-studio' },
+          },
+        },
+      });
+      assert.equal(prRes.status, 200);
+      const act = prRes.json.results[0].actions[0];
+      const statusMutation = calls.find(
+        (c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue'),
+      );
+      assert.equal(calls.some((c) => c.method === 'POST' && c.url.includes('/comments')), false, 'requeue must never post trigger comments');
+      if (scenario === 'in-progress' || scenario === 'in-review') {
+        assert.equal(act.status, 'Backlog');
+        assert.equal(act.issue, 1597);
+        assert.equal(statusMutation?.body?.variables?.option, BRIDGE_CONFIG.statusOptions.Backlog);
+      } else {
+        assert.equal(act.skipped, true, `expected skipped for ${scenario}`);
+        assert.equal(statusMutation, undefined, `must not mutate status for ${scenario}`);
+      }
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end sendback dispatch', async () => {
