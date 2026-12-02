@@ -95,7 +95,7 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.GH_REVIEW_APP_PEM }}
       APP_INSTALLATION_ID: ${{ vars.GH_REVIEW_APP_INSTALLATION_ID }}
     steps:
-      - uses: actions/download-artifact@v7.0.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: pr-review-${{ github.event.pull_request.number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-in
