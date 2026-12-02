@@ -116,7 +116,7 @@ function scanFencedJsonBlocks(text, state = createJsonScanState(text)) {
   const fenceRe = /```(?:json\b)?/gi;
   let match;
   while ((match = fenceRe.exec(text)) !== null) {
-    if (state.steps >= state.maxSteps) break;
+    if (state.steps >= state.maxSteps) return null;
     let pos = match.index + match[0].length;
     const isJsonTag = match[0].length > 3;
     if (!isJsonTag && pos < text.length && !/[\s{[]/.test(text[pos])) {
@@ -148,13 +148,15 @@ function scanFencedJsonBlocks(text, state = createJsonScanState(text)) {
       }
     }
   }
+  if (state.steps >= state.maxSteps) return null;
+  if (candidates.filter(isPlainJsonObject).length > 1) return null;
   return candidates;
 }
 
 function scanTopLevelJson(text, state = createJsonScanState(text)) {
   const candidates = [];
   for (let i = 0; i < text.length; i++) {
-    if (state.steps >= state.maxSteps) break;
+    if (state.steps >= state.maxSteps) return null;
     const ch = text[i];
     if ((ch !== '{' && ch !== '[') || state.unclosed[i]) continue;
     const res = extractBalancedJsonAt(text, i, state);
@@ -163,6 +165,8 @@ function scanTopLevelJson(text, state = createJsonScanState(text)) {
       i = res.end - 1;
     }
   }
+  if (state.steps >= state.maxSteps) return null;
+  if (candidates.filter(isPlainJsonObject).length > 1) return null;
   return candidates;
 }
 
@@ -172,14 +176,16 @@ export function extractJsonBlock(rawText) {
 
   const state = createJsonScanState(text);
   const fenced = scanFencedJsonBlocks(text, state);
-  for (let i = fenced.length - 1; i >= 0; i--) {
-    if (isPlainJsonObject(fenced[i])) return fenced[i];
-  }
+  if (fenced === null) return null;
 
   const topLevel = scanTopLevelJson(text, state);
-  for (let i = topLevel.length - 1; i >= 0; i--) {
-    if (isPlainJsonObject(topLevel[i])) return topLevel[i];
-  }
+  if (topLevel === null) return null;
+
+  const fencedObject = fenced.find(isPlainJsonObject);
+  if (fencedObject) return fencedObject;
+
+  const topLevelObject = topLevel.find(isPlainJsonObject);
+  if (topLevelObject) return topLevelObject;
 
   if (fenced.length > 0) return fenced[fenced.length - 1];
   if (topLevel.length > 0) return topLevel[topLevel.length - 1];
@@ -500,7 +506,7 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
     '2. Zero Backwards-Compatibility Shims per Commit (L-103 / L-108): reject any legacy fallback, alias, or temporary compat shim.',
     '3. Scope & Non-Goals: reject unrequested feature deletion, OPFS bypasses, fake metrics, or test/gate weakening.',
     '4. Product Invariants: L-104 (Signature Studio naming), L-105 (perf-gate intact), L-106 (no unauthorized custom UI, no hidden DOM/comments in app/index.html, no offline-mode fallbacks), L-107 (zero-copy WebGL2 rendering in app/src/), L-002 (no new product flags/env vars).',
-    '5. Workflow Policy: zero workflow_run, workflow_dispatch, workflow_call, schedule, or pull_request_target; all third-party actions must be SHA-pinned via .github/workflows/actions.lock (@v* tag locked in actions.lock, never bare SHAs missing from actions.lock) or local $/.github/actions/*.',
+    '5. Workflow Policy: zero workflow_run, workflow_dispatch, workflow_call, schedule, or pull_request_target; every third-party uses: ref must be listed in .github/workflows/actions.lock with a 40-char sha1 commit (or local $/.github/actions/*), never bare SHAs missing from actions.lock.',
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block matching this exact schema:',
