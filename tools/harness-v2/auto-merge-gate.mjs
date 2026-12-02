@@ -69,7 +69,7 @@ export function isDependabotPr(pr = {}) {
 }
 
 export function isDependabotAllowedFiles(files = []) {
-  if (!Array.isArray(files) || files.length === 0) return false;
+  if (!Array.isArray(files) || files.length === 0 || files.length >= 3000) return false;
   return files.every((f) => {
     if (typeof f === 'object' && f !== null && String(f.status ?? '').toLowerCase() === 'removed') {
       return false;

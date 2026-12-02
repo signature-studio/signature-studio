@@ -501,6 +501,9 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
   const prTitle = isDependabot
     ? '(Dependabot PR title omitted for prompt-injection defense)'
     : (pr.title ?? '');
+  const prHeadRef = isDependabot
+    ? '(Dependabot head ref omitted for prompt-injection defense)'
+    : (pr.head?.ref ?? '');
   const prBodySection = isDependabot
     ? '(Dependabot PR body omitted for prompt-injection defense)'
     : String(pr.body ?? '').slice(0, 4000);
@@ -537,7 +540,7 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
     '',
     '---',
     `## Pull Request #${pr.number ?? '?'}: ${prTitle}`,
-    `Head: \`${pr.head?.ref ?? ''}\` -> Base: \`${pr.base?.ref ?? 'main'}\``,
+    `Head: \`${prHeadRef}\` -> Base: \`${pr.base?.ref ?? 'main'}\``,
     '',
     prBodySection,
     '',
