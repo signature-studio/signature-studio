@@ -1756,14 +1756,14 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   assert.equal(selectInitialProjectStatus({ blockedBy: [1599] }), 'Backlog');
   assert.equal(selectInitialProjectStatus({ blockedBy: null }), 'Backlog');
 
-  // Live open blocker check in applyPlan: blockers closed during LLM run or missing id are skipped so new Task enters Ready instead of stranding in Backlog
+  // Live open blocker check in applyPlan: attaches all resolvable blockers (preserving dependency history) while counting only live open blockers toward Backlog placement
   const attachedIds = [];
   const liveOpen = attachLiveOpenBlockers(
     [1599, 1600, 1601],
     (n) => ({ 1599: { id: 901, state: 'closed' }, 1600: { state: 'open' }, 1601: { id: 903, state: 'open' } })[n] ?? null,
     (id) => attachedIds.push(id),
   );
-  assert.deepEqual(attachedIds, [903]);
+  assert.deepEqual(attachedIds, [901, 903]);
   assert.deepEqual(liveOpen, [1601]);
   assert.equal(selectInitialProjectStatus({ blockedBy: liveOpen }), 'Backlog');
 
@@ -1773,7 +1773,7 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
     (n) => ({ 1599: { id: 901, state: 'closed' }, 1600: null })[n] ?? null,
     (id) => closedOnlyAttached.push(id),
   );
-  assert.deepEqual(closedOnlyAttached, []);
+  assert.deepEqual(closedOnlyAttached, [901]);
   assert.deepEqual(allClosedBlockers, []);
   assert.equal(selectInitialProjectStatus({ blockedBy: allClosedBlockers }), 'Ready');
 

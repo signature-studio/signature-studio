@@ -579,7 +579,8 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     assert.equal(calls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/1605/comments')), true);
 
     // 2. issues:opened -> autostart-opened-issue (verifies repo write/admin permission via collaborators endpoint;
-    // rejects read-only MEMBER/COLLABORATOR and 404; unblocked -> Ready+comment per L-039; blocked -> Backlog;
+    // rejects read-only MEMBER/COLLABORATOR and 404; unblocked -> Ready+comment per L-039; blocked -> Backlog with
+    // post-write re-check promoting to Ready if blocker closed before Backlog landed;
     // non-Task/already-Ready/archived/truncated-items -> skipped; comment POST failure reverts Ready -> Backlog with structured error)
     for (const scenario of [
       'autostart-ready',
@@ -587,6 +588,8 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       'reject-readonly-member',
       'reject-404-user',
       'queue-backlog-blocked',
+      'backlog-recheck-promotes',
+      'backlog-recheck-already-ready',
       'skip-non-task',
       'skip-already-ready',
       'skip-archived',
@@ -594,10 +597,13 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       'comment-fail-reverts',
     ]) {
       calls.length = 0;
+      let nodeQueryCount = 0;
       const issueNode =
         scenario === 'skip-non-task'
           ? makeNode({ id: 'I_1630', number: 1630, type: 'Bug', status: null })
-          : scenario === 'queue-backlog-blocked'
+          : scenario === 'queue-backlog-blocked' ||
+              scenario === 'backlog-recheck-promotes' ||
+              scenario === 'backlog-recheck-already-ready'
             ? makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: null })
             : scenario === 'skip-already-ready'
               ? makeNode({ id: 'I_1630', number: 1630, status: 'Ready' })
@@ -622,7 +628,25 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         }
         if (u.endsWith('/graphql')) {
           const q = String(reqBody?.query ?? '');
-          if (q.includes('node(id: $id)')) return Response.json({ data: { node: issueNode } });
+          if (q.includes('node(id: $id)')) {
+            nodeQueryCount++;
+            if (nodeQueryCount > 1 && scenario === 'backlog-recheck-promotes') {
+              return Response.json({
+                data: { node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'CLOSED' }], status: 'Backlog' }) },
+              });
+            }
+            if (nodeQueryCount > 1 && scenario === 'backlog-recheck-already-ready') {
+              return Response.json({
+                data: { node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'CLOSED' }], status: 'Ready' }) },
+              });
+            }
+            if (nodeQueryCount > 1 && scenario === 'queue-backlog-blocked') {
+              return Response.json({
+                data: { node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: 'Backlog' }) },
+              });
+            }
+            return Response.json({ data: { node: issueNode } });
+          }
           if (q.includes('addProjectV2ItemById')) {
             return Response.json({ data: { addProjectV2ItemById: { item: { id: 'PVTI_1630' } } } });
           }
@@ -659,7 +683,12 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         assert.equal(act.triggered, true);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Ready]);
         assert.equal(commentPosted?.body?.body, BRIDGE_CONFIG.runMarker);
-      } else if (scenario === 'queue-backlog-blocked') {
+      } else if (scenario === 'backlog-recheck-promotes') {
+        assert.equal(act.status, 'Ready');
+        assert.equal(act.triggered, true);
+        assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Backlog, BRIDGE_CONFIG.statusOptions.Ready]);
+        assert.equal(commentPosted?.body?.body, BRIDGE_CONFIG.runMarker);
+      } else if (scenario === 'queue-backlog-blocked' || scenario === 'backlog-recheck-already-ready') {
         assert.equal(act.status, 'Backlog');
         assert.equal(act.triggered, false);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Backlog]);

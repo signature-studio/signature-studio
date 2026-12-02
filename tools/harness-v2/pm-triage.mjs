@@ -61,9 +61,9 @@ export function attachLiveOpenBlockers(blockerNums = [], fetchBlocker, attachBlo
   const openBlockers = [];
   for (const blockerNum of blockerNums ?? []) {
     const blocker = fetchBlocker(blockerNum);
-    if (!blocker?.id || blocker.state !== 'open') continue;
+    if (!blocker?.id) continue;
     attachBlocker(blocker.id);
-    openBlockers.push(blockerNum);
+    if (blocker.state === 'open') openBlockers.push(blockerNum);
   }
   return openBlockers;
 }

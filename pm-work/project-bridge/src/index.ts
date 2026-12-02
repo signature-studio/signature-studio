@@ -523,6 +523,34 @@ const revertReadyToBacklog = async (token: string, issueId: string): Promise<str
   }
 };
 
+const launchAsReady = async (
+  token: string,
+  kind: string,
+  issueId: string,
+  issueNumber: number,
+  body: string,
+): Promise<Record<string, unknown>> => {
+  const itemId = await setProjectStatus(token, issueId, "Ready");
+  try {
+    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issueNumber}/comments`, { body });
+    return { kind, issue: issueNumber, status: "Ready", itemId, triggered: true };
+  } catch (err) {
+    const error = errorMessage(err);
+    const rollbackError = await revertReadyToBacklog(token, issueId);
+    const entry: Record<string, unknown> = {
+      kind,
+      issue: issueNumber,
+      status: rollbackError === null ? "Backlog" : "Ready",
+      itemId,
+      triggered: false,
+      error,
+      ...(rollbackError !== null ? { rollbackError } : {}),
+    };
+    console.error(JSON.stringify(entry));
+    return entry;
+  }
+};
+
 type DependabotPull = {
   number?: number;
   state?: string;
@@ -724,62 +752,55 @@ const runAction = async (
       ...(errors.length > 0 ? { errors } : {}),
     };
   }
-  const target = await resolveIssueTarget(token, payload);
-  if (!target || !target.open) return { kind: spec.kind, skipped: true };
-  if (!(await hasRepoWritePermission(token, getPath(payload, "sender.login")))) {
-    return {
-      kind: spec.kind,
-      issue: target.number,
-      skipped: true,
-      reason: "insufficient-permission",
-    };
-  }
-  const issue = await fetchIssueDetails(token, target.nodeId);
-  if (
-    !issue?.id ||
-    typeof issue.number !== "number" ||
-    issue.state !== "OPEN" ||
-    issue.repository?.nameWithOwner !== REPO_FULL ||
-    issue.issueType?.name !== "Task"
-  ) {
-    return { kind: spec.kind, issue: target.number, skipped: true };
-  }
-  if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
-    return { kind: spec.kind, issue: issue.number, skipped: true };
-  }
-  const existingItem = getProjectItem(issue);
-  if (existingItem?.isArchived === true) {
-    return { kind: spec.kind, issue: issue.number, skipped: true };
-  }
-  const existingStatus = existingItem?.fieldValueByName?.optionId ?? null;
-  if (existingStatus !== null && existingStatus !== BRIDGE_CONFIG.statusOptions.Backlog) {
-    return { kind: spec.kind, issue: issue.number, skipped: true, status: existingStatus };
-  }
-  if (isIssueUnblocked(issue)) {
-    const itemId = await setProjectStatus(token, issue.id, "Ready");
-    try {
-      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issue.number}/comments`, {
-        body: spec.body,
-      });
-      return { kind: spec.kind, issue: issue.number, status: "Ready", itemId, triggered: true };
-    } catch (err) {
-      const error = errorMessage(err);
-      const rollbackError = await revertReadyToBacklog(token, issue.id);
-      const entry: Record<string, unknown> = {
+  if (spec.kind === "autostart-opened-issue") {
+    const target = await resolveIssueTarget(token, payload);
+    if (!target || !target.open) return { kind: spec.kind, skipped: true };
+    if (!(await hasRepoWritePermission(token, getPath(payload, "sender.login")))) {
+      return {
         kind: spec.kind,
-        issue: issue.number,
-        status: rollbackError === null ? "Backlog" : "Ready",
-        itemId,
-        triggered: false,
-        error,
-        ...(rollbackError !== null ? { rollbackError } : {}),
+        issue: target.number,
+        skipped: true,
+        reason: "insufficient-permission",
       };
-      console.error(JSON.stringify(entry));
-      return entry;
     }
+    const issue = await fetchIssueDetails(token, target.nodeId);
+    if (
+      !issue?.id ||
+      typeof issue.number !== "number" ||
+      issue.state !== "OPEN" ||
+      issue.repository?.nameWithOwner !== REPO_FULL ||
+      issue.issueType?.name !== "Task"
+    ) {
+      return { kind: spec.kind, issue: target.number, skipped: true };
+    }
+    if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
+      return { kind: spec.kind, issue: issue.number, skipped: true };
+    }
+    const existingItem = getProjectItem(issue);
+    if (existingItem?.isArchived === true) {
+      return { kind: spec.kind, issue: issue.number, skipped: true };
+    }
+    const existingStatus = existingItem?.fieldValueByName?.optionId ?? null;
+    if (existingStatus !== null && existingStatus !== BRIDGE_CONFIG.statusOptions.Backlog) {
+      return { kind: spec.kind, issue: issue.number, skipped: true, status: existingStatus };
+    }
+    if (isIssueUnblocked(issue)) {
+      return launchAsReady(token, spec.kind, issue.id, issue.number, spec.body);
+    }
+    const itemId = await setProjectStatus(token, issue.id, "Backlog");
+    const rechecked = await fetchIssueDetails(token, issue.id);
+    if (
+      rechecked?.state === "OPEN" &&
+      rechecked.projectItems?.pageInfo?.hasNextPage === false &&
+      getProjectItem(rechecked)?.fieldValueByName?.optionId ===
+        BRIDGE_CONFIG.statusOptions.Backlog &&
+      isIssueUnblocked(rechecked)
+    ) {
+      return launchAsReady(token, spec.kind, issue.id, issue.number, spec.body);
+    }
+    return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId, triggered: false };
   }
-  const itemId = await setProjectStatus(token, issue.id, "Backlog");
-  return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId, triggered: false };
+  return { kind: (spec as ActionSpec).kind, skipped: true };
 };
 
 export const app = new Hono<{ Bindings: Bindings }>();
