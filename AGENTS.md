@@ -32,7 +32,7 @@
 ## 守ること（依頼者の指示。指示一覧 `pm-work/ledger/instructions.tsv` にある）
 - 不要な後方互換性（旧バージョン形式の読込フォールバック、旧 API・エクスポートのエイリアス維持、過去バージョンの R2 / OPFS データ保持、マイグレーションコード、後続コミットで削除する前提の一時的な互換シム）を**いかなるコミット単位でも**一切作らない（L-103・L-108）。仕様を変えたら呼び出し元・スキーマ・テストをすべて単一コミット内で新しい形に一括置換し、古いコードとアセットを同時に削除する（`tools/harness-v2/diff-review.mjs` Rule 9 が PR 内の全コミットを個別に検査する）。
 - プロダクト名は Signature Studio とし、プロダクトコード・インフラ構成へ新しい旧称表記を増やさない（L-104）。
-- GitHub Actions では常にパフォーマンス測定を含む回帰ゲート（`perf-gate`）を実行し、P1・P2・P3・`fe-interp` フォールバック予算の悪化を自動阻止する（L-105）。
+- GitHub Actions では常にパフォーマンス測定を含む回帰ゲート（`perf-gate`）を実行し、P1・P2・P3・`ss-interp` フォールバック予算の悪化を自動阻止する（L-105）。
 - 依頼者が明示した例外（OPFS ダイアログ）を除き、`app/` 配下に独自の UI・バナー・モーダル・カードを作成しない。`app/index.html` に `hidden` 要素や HTML コメントを残さず、また「オフラインモード」の代替画面やフォールバックを作らず、オンラインで動作させる実装を行う（L-106）。
 - ゼロコストレンダリングを厳守し、SharedArrayBuffer・OffscreenCanvas・WASM 線形メモリ直読（WebGL2 `texSubImage2D`）で完結させ、1 ピクセルも JS↔WASM 境界やメイン↔Worker 境界へコピーしない（L-107）。`getImageData`・`putImageData`・`createImageData` 等のピクセルコピー API は `app/src/` への新規追加を禁止する。
 - 製品に新しい環境変数・`#ifdef`・URL パラメータ・ビルド変数を追加しない（オプションは作らず、デフォルトで全部有効にする）。
@@ -45,10 +45,11 @@
 - 製品の作業は Actions で行う。`gh workflow run` を手動実行しない。`schedule` と `workflow_dispatch` は置かない。
 - 日本語のドキュメント・コメントには現代の標準的な IT 用語を使い、独自造語を使わない。
 - 答えがリポジトリ・PR・run・Issue の状態に依る質問には、必ず状態を確かめてから答える（L-091）。
+- `github-actions[bot]`（`github.token` / `GITHUB_TOKEN`）による PR の作成・レビュー・修正・コメント・コミット・push・マージを禁止し、書き込み系の GitHub 操作はすべて GitHub App トークン（`tools/harness-v2/mint-app-token.sh`）で処理する（L-109）。PR レビュー投稿には PR 作成者（`oc-worker-for-signature-studio[bot]`）とは別のレビュー用 App（`oc-pm-for-signature-studio[bot]`）のトークンを使う。
 
 ## GitHub に登録済みの値
-- Secrets: `OPENCODE_AUTH_JSON`、`R2_CACHE_ASSETS_ACCESS_KEY_ID`・`R2_CACHE_ASSETS_SECRET_ACCESS_KEY`、`R2_ARTIFACT_ACCESS_KEY_ID`・`R2_ARTIFACT_SECRET_ACCESS_KEY`、`CLOUDFLARE_API_TOKEN`、`GH_APP_CLIENT_ID`・`GH_APP_PEM`
-- Variables: `HARNESS_MODEL_FAST`・`HARNESS_MODEL_STANDARD`・`HARNESS_MODEL_ESCALATED`・`OPENCODE_MODEL`、`CLOUDFLARE_ACCOUNT_ID`、`GH_APP_INSTALLATION_ID`
+- Secrets: `OPENCODE_AUTH_JSON`、`R2_CACHE_ASSETS_ACCESS_KEY_ID`・`R2_CACHE_ASSETS_SECRET_ACCESS_KEY`、`R2_ARTIFACT_ACCESS_KEY_ID`・`R2_ARTIFACT_SECRET_ACCESS_KEY`、`CLOUDFLARE_API_TOKEN`、`GH_APP_CLIENT_ID`・`GH_APP_PEM`、`GH_REVIEW_APP_CLIENT_ID`・`GH_REVIEW_APP_PEM`
+- Variables: `HARNESS_MODEL_FAST`・`HARNESS_MODEL_STANDARD`・`HARNESS_MODEL_ESCALATED`・`OPENCODE_MODEL`、`CLOUDFLARE_ACCOUNT_ID`、`GH_APP_INSTALLATION_ID`、`GH_REVIEW_APP_INSTALLATION_ID`
 
 ## 置き場所
 - `app/` `lift/` `ci/`: 製品

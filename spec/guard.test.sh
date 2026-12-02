@@ -2,7 +2,7 @@
 # spec/guard.test.sh : Verifies guard/ (scan.sh, flags.sh, judge.sh, deploy-lint.sh) for Harness V2.
 unset JUDGE_IN_SPEC
 unset RUNNER_TEMP
-export GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
 here=$(cd "$(dirname "$0")" && pwd); g=$here/../guard; fail=0; T=$(mktemp -d "$here/../.tmp-spec.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 ok() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $3, got $2"; fail=1; : > "$T/failed"; fi; }
@@ -47,6 +47,10 @@ done
 { cat "$L/good-app.yml"; echo "      - uses: actions/checkout@v4"; } > "$L/w/app-ci.yml"; ok "deploy-lint: unpinned tag uses fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 { cat "$L/good-app.yml"; echo "      - uses: ./.github/actions/setup-r2"; } > "$L/w/app-ci.yml"; ok "deploy-lint: mutable ./ local action fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 { cat "$L/good-app.yml"; echo "      - uses: ./.github/workflows/other.yml"; } > "$L/w/app-ci.yml"; ok "deploy-lint: reusable workflow call fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions:\n      issues: write\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: issues: write permission fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions:\n      checks: write\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: checks: write permission fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions: write-all\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: permissions: write-all fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions: { contents: write }\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: flow-style permissions write fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 cp "$L/good-agent.yml" "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 branch push passes" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 0
 { cat "$L/good-agent.yml"; echo "      - run: git push origin HEAD:main"; } > "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 direct push to main fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
 cp "$L/good-app.yml" "$L/x/unknown.yml"; ok "deploy-lint: unknown workflow name fails" "$(rc bash "$g/deploy-lint.sh" "$L/x/unknown.yml")" 1
@@ -148,7 +152,7 @@ ok "guard/ does not reference paths outside repo" "$(grep -nE '\$HOME|~/|systemc
 
 # 3. flags.sh & judge.sh tests (including Harness V2 --diff-filter=AMD deletion guard, gating-test suppression block, JUDGE_SKIP_REBUILD=1)
 R=$T/repo; mkdir -p "$R"; git -C "$R" init -q .
-git -C "$R" config user.name test; git -C "$R" config user.email test@example.invalid
+git -C "$R" config user.name test; git -C "$R" config user.email test@example.invalid; git -C "$R" config commit.gpgsign false; git -C "$R" config tag.gpgSign false
 cm() { git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q --allow-empty -m "$1"; }
   mkdir -p "$R/lift/runtime" "$R/app/src/files" "$R/tools/e2e/scenarios/smoke"
   printf 'int x;\n' > "$R/lift/runtime/a.c"
@@ -206,7 +210,7 @@ exit "$(cat "$FAKE_T/rc-$n")"
 FAKE
   H=$T/harness; mkdir -p "$H/spec" "$H/tools"
   cp "$fp/fake-spec.sh" "$H/spec/guard.test.sh"; cp "$fp/fake-spec.sh" "$H/spec/workflow.test.sh"
-  printf '1\n' > "$H/tools/x.mjs"; git -C "$H" init -q && git -C "$H" config user.name test && git -C "$H" config user.email test@example.invalid && git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m base
+  printf '1\n' > "$H/tools/x.mjs"; git -C "$H" init -q && git -C "$H" config user.name test && git -C "$H" config user.email test@example.invalid && git -C "$H" config commit.gpgsign false && git -C "$H" config tag.gpgSign false && git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m base
   HB=$(git -C "$H" rev-parse HEAD)
   printf '2\n' > "$H/tools/x.mjs"; git -C "$H" commit --no-gpg-sign -qam s1
   printf '0\n' > "$T/rc-guard.test.sh"; printf '0\n' > "$T/rc-workflow.test.sh"

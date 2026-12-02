@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/harness-v2/model-router.mjs route | handoff
+// tools/harness-v2/model-router.mjs route | handoff | should-handoff
 // Deterministic Haiku-primary model-tier routing, 2-failure circuit breaker, and structured retry handoff generator.
 // Budget constraint (Project Crucible):
 // - Haiku 5.5 (`worker-standard` / `OPENCODE_MODEL`) carries 90%+ of implementation tokens on attempt 1
@@ -9,9 +9,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { REVIEW_BOT_LOGIN, TRUSTED_REVIEW_ASSOC } from './auto-merge-gate.mjs';
 
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
+export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v2:llm-review:changes-requested -->';
 export const MAX_FAILED_ATTEMPTS = 2;
 
 const FAST_TIER_LABELS = new Set(['docs', 'chore', 'copy', 'style']);
@@ -32,28 +34,97 @@ export function countFailedAttempts(comments = []) {
   return count;
 }
 
-export function extractReviewFeedback(comments = []) {
-  if (!Array.isArray(comments)) return [];
-  const out = [];
-  for (const c of comments) {
-    if (c?.user?.type === 'Bot') continue;
-    const body = typeof c?.body === 'string' ? c.body.trim() : '';
-    if (!body) continue;
-    if (
-      body.startsWith('<!-- project-bridge:') ||
-      body.startsWith('<!-- harness-v2:') ||
-      body.startsWith('落ちた:') ||
-      body.startsWith('時間切れで取り消された:')
-    ) {
-      continue;
-    }
-    out.push({
-      author: c?.user?.login ?? 'reviewer',
-      createdAt: c.created_at ?? c.createdAt ?? '',
-      excerpt: body.split('\n').slice(0, 20).join('\n').slice(0, 1500),
-    });
+export function formatPrReviewExcerpt(cleanedBody, maxLines = 40, maxChars = 3500) {
+  const text = String(cleanedBody ?? '').trim();
+  if (!text) return '';
+  const allLines = text.split('\n');
+  if (allLines.length <= maxLines && text.length <= maxChars) return text;
+  const m = /^###\s+Blocking Findings\b/m.exec(text);
+  if (!m) return allLines.slice(0, maxLines).join('\n').slice(0, maxChars);
+
+  const headPart = text.slice(0, m.index).trim();
+  const rest = text.slice(m.index);
+  const afterHeading = rest.slice(m[0].length);
+  const nextSection = /\n(?:###\s+|<sub>)/m.exec(afterHeading);
+  const blockingSection = (nextSection ? rest.slice(0, m[0].length + nextSection.index) : rest).trim();
+  const blockingExcerpt = blockingSection.split('\n').slice(0, maxLines).join('\n').slice(0, maxChars);
+  const remLines = maxLines - blockingExcerpt.split('\n').length - 1;
+  const remChars = maxChars - blockingExcerpt.length - 2;
+  if (headPart && remLines > 0 && remChars > 40) {
+    const headClipped = headPart.split('\n').slice(0, remLines).join('\n').slice(0, remChars).trimEnd();
+    if (headClipped) return `${headClipped}\n\n${blockingExcerpt}`;
   }
+  return blockingExcerpt;
+}
+
+export function extractReviewFeedback(comments = [], prReviews = []) {
+  let latestPrFeedback = null;
+  let latestPrVerdictState = null;
+  if (Array.isArray(prReviews) && prReviews.length > 0) {
+    let latestVerdict = null;
+    for (const r of prReviews) {
+      const login = String(r?.user?.login ?? '');
+      const assoc = String(r?.author_association ?? '').toUpperCase();
+      if (login !== REVIEW_BOT_LOGIN && !TRUSTED_REVIEW_ASSOC.has(assoc)) continue;
+      const state = String(r?.state ?? '').toUpperCase();
+      if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
+      if (!latestVerdict || Number(r?.id ?? 0) >= Number(latestVerdict.id ?? 0)) {
+        latestVerdict = r;
+      }
+    }
+    if (latestVerdict) {
+      latestPrVerdictState = String(latestVerdict.state ?? '').toUpperCase();
+      if (latestPrVerdictState === 'CHANGES_REQUESTED') {
+        const rawBody = typeof latestVerdict.body === 'string' ? latestVerdict.body.trim() : '';
+        const cleanedBody = rawBody.replace(/^<!--\s*harness-v2:llm-review:[^>]*-->\s*/, '').trim();
+        if (cleanedBody) {
+          latestPrFeedback = {
+            author: latestVerdict?.user?.login ?? 'pr-reviewer',
+            createdAt: latestVerdict.submitted_at ?? latestVerdict.created_at ?? latestVerdict.createdAt ?? '',
+            excerpt: formatPrReviewExcerpt(cleanedBody),
+          };
+        }
+      }
+    }
+  }
+  const out = [];
+  if (Array.isArray(comments)) {
+    for (const c of comments) {
+      const body = typeof c?.body === 'string' ? c.body.trim() : '';
+      if (!body) continue;
+      const login = String(c?.user?.login ?? '');
+      const isLlmChangesRequested = login === REVIEW_BOT_LOGIN && body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
+      if (isLlmChangesRequested && (latestPrFeedback || latestPrVerdictState === 'APPROVED')) continue;
+      if (c?.user?.type === 'Bot' && !isLlmChangesRequested) continue;
+      if (
+        !isLlmChangesRequested &&
+        (
+          body.startsWith('<!-- project-bridge:') ||
+          body.startsWith('<!-- harness-v2:') ||
+          body.startsWith('落ちた:') ||
+          body.startsWith('時間切れで取り消された:')
+        )
+      ) {
+        continue;
+      }
+      const cleanedBody = isLlmChangesRequested
+        ? body.slice(LLM_REVIEW_CHANGES_REQUESTED_MARKER.length).trim()
+        : body;
+      if (!cleanedBody) continue;
+      out.push({
+        author: c?.user?.login ?? 'reviewer',
+        createdAt: c.created_at ?? c.createdAt ?? '',
+        excerpt: cleanedBody.split('\n').slice(0, 20).join('\n').slice(0, 1500),
+      });
+    }
+  }
+  if (latestPrFeedback) out.push(latestPrFeedback);
   return out.slice(-5);
+}
+
+export function shouldGenerateHandoff({ attempts = 0, comments = [], prReviews = [] } = {}) {
+  if (Number(attempts) > 0) return true;
+  return extractReviewFeedback(comments, prReviews).length > 0;
 }
 
 export function extractFailedSummaries(comments = []) {
@@ -155,7 +226,7 @@ export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary 
     '```',
     '',
     '## Prior Attempt Notes / Comments',
-    priorSummary ? priorSummary.trim().slice(0, 3000) : '(first retry)',
+    priorSummary ? priorSummary.trim().slice(0, 8000) : '(first retry)',
     '',
     '## Mandatory Rules for This Attempt',
     '1. Address the root cause directly; do NOT weaken tests, add `expectFail`/`expectStop`, or move goalposts.',
@@ -193,11 +264,12 @@ function main(argv) {
     return 0;
   }
   if (cmd === 'handoff') {
-    const [issueNumber = '0', attempt = '2', tier = 'escalated', commentsFile = ''] = rest;
+    const [issueNumber = '0', attempt = '2', tier = 'escalated', commentsFile = '', prReviewsFile = ''] = rest;
     const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
+    const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
     const failedText = extractFailedSummaries(comments).map((s) => `### Failed Attempt (${s.createdAt})\n${s.excerpt}`).join('\n\n');
-    const feedbackText = extractReviewFeedback(comments).map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`).join('\n\n');
-    const summaries = [failedText, feedbackText].filter(Boolean).join('\n\n');
+    const feedbackText = extractReviewFeedback(comments, prReviews).reverse().map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`).join('\n\n');
+    const summaries = [feedbackText, failedText].filter(Boolean).join('\n\n');
     const md = buildHandoffMarkdown({
       issueNumber,
       attempt,
@@ -209,7 +281,14 @@ function main(argv) {
     process.stdout.write(md);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON]\n');
+  if (cmd === 'should-handoff') {
+    const [commentsFile = '', prReviewsFile = ''] = rest;
+    const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
+    const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
+    process.stdout.write(`${shouldGenerateHandoff({ comments, prReviews })}\n`);
+    return 0;
+  }
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON]\n');
   return 2;
 }
 

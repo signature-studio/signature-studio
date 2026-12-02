@@ -7,12 +7,15 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const MAX_ISSUES_PER_RUN = 2;
 export const MAX_OPEN_TASKS = 8;
 export const MAX_PM_ISSUES_24H = 4;
+export const MAX_PLAN_CHARS = 40000;
+export const MAX_INSTRUCTIONS_CHARS = 16000;
 export const VALID_SIZES = ['S', 'M', 'L', 'XL'];
 export const PROJECT_ORG = 'signature-studio';
 export const PROJECT_NUMBER = 3;
@@ -131,6 +134,7 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
 
   const validated = [];
   const acceptedTitles = [];
+  const rejected = [];
   for (const item of rawPlan.issues) {
     if (!item || typeof item !== 'object') return { ok: false, error: 'issue entry must be an object' };
     const title = String(item.title ?? '').trim();
@@ -144,6 +148,13 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
     }
     if (!extractSingleAcceptCommand(body)) {
       return { ok: false, error: `issue "${title}" missing valid single-line \`\`\`accept block` };
+    }
+    const legacyHit = LEGACY_FL_NAME_RE.exec(title) ?? LEGACY_FL_NAME_RE.exec(body);
+    if (legacyHit) {
+      rejected.push(
+        `issue "${title}" contains retired legacy naming (${JSON.stringify(legacyHit[0].trim())}); expected Signature Studio / ss-* naming (L-104)`,
+      );
+      continue;
     }
     const duplicate = [...existingTitles, ...acceptedTitles].find((t) => titleSimilarity(t, title) >= 0.65);
     if (duplicate) {
@@ -163,7 +174,32 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
     });
   }
 
-  return { ok: true, action: 'create', reason: reason.slice(0, 1000), issues: validated };
+  if (validated.length === 0) {
+    return { ok: false, error: rejected.join('; ') || 'no valid issues proposed' };
+  }
+  return {
+    ok: true,
+    action: 'create',
+    reason: reason.slice(0, 1000),
+    issues: validated,
+    ...(rejected.length > 0 ? { skipped: rejected } : {}),
+  };
+}
+
+export function clipPlanMd(planMd = '', maxChars = MAX_PLAN_CHARS) {
+  const text = String(planMd ?? '');
+  if (text.length <= maxChars) return text;
+  const headChars = Math.floor(maxChars * 0.6);
+  const tailChars = maxChars - headChars;
+  return `${text.slice(0, headChars)}\n\n... [middle truncated at ${maxChars} chars to preserve roadmap tail] ...\n\n${text.slice(-tailChars)}`;
+}
+
+export function clipInstructionsTail(instructionsTail = '', maxChars = MAX_INSTRUCTIONS_CHARS) {
+  const text = String(instructionsTail ?? '');
+  if (text.length <= maxChars) return text;
+  const sliced = text.slice(-maxChars);
+  const nl = sliced.indexOf('\n');
+  return nl >= 0 ? sliced.slice(nl + 1) : sliced;
 }
 
 export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '', snapshot = {} }) {
@@ -197,6 +233,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line verification command).',
     '5. All newly filed issues enter GitHub Project #3 as Status=Backlog (owner promotes to Ready on the board).',
     '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-108).',
+    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss_*`); never copy retired legacy prefixes from historical notes into issue titles, bodies, or accept blocks.',
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block:',
@@ -230,12 +267,12 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     agentsMd,
     '',
     '---',
-    '## pm-work/plan.md (excerpt)',
-    planMd.slice(0, 12000),
+    '## pm-work/plan.md',
+    clipPlanMd(planMd),
     '',
     '---',
     '## Recent Owner Instructions (pm-work/ledger/instructions.tsv tail)',
-    instructionsTail.slice(0, 4000),
+    clipInstructionsTail(instructionsTail),
     '',
   ].join('\n');
 }
@@ -319,7 +356,7 @@ function main(argv) {
   if (cmd === 'build-prompt') {
     const [agentsFile, planFile, instructionsFile, snapshotFile] = rest;
     const snapshot = JSON.parse(readFileSync(snapshotFile, 'utf8'));
-    const instLines = readOpt(instructionsFile).split('\n').slice(-40).join('\n');
+    const instLines = readOpt(instructionsFile).split('\n').slice(-120).join('\n');
     process.stdout.write(
       buildPmPrompt({
         agentsMd: readOpt(agentsFile),

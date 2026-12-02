@@ -38,6 +38,7 @@ export const BRIDGE_CONFIG = {
   owner: "signature-studio",
   repo: "signature-studio",
   botLogin: "oc-bridge-for-signature-studio[bot]",
+  workerBotLogin: "oc-worker-for-signature-studio[bot]",
   projectId: "PVT_kwDOFElKxM4Bsk_I",
   statusFieldId: "PVTSSF_lADOFElKxM4Bsk_Izhqygbw",
   statusOptions: {
@@ -103,7 +104,7 @@ export const RULES: readonly Rule[] = [
     action: "created",
     match: {
       "issue.pull_request": undefined,
-      "sender.login": "github-actions[bot]",
+      "sender.login": BRIDGE_CONFIG.workerBotLogin,
       "comment.body": { startsWith: BRIDGE_CONFIG.startedMarker },
     },
     run: [{ kind: "set-status", status: "In progress" }],
@@ -114,7 +115,7 @@ export const RULES: readonly Rule[] = [
     action: "created",
     match: {
       "issue.pull_request": undefined,
-      "sender.login": "github-actions[bot]",
+      "sender.login": BRIDGE_CONFIG.workerBotLogin,
       "comment.body": { startsWithAny: [BRIDGE_CONFIG.attemptPrefix, BRIDGE_CONFIG.breakerMarker] },
     },
     run: [{ kind: "set-status", status: "In review" }],

@@ -4,7 +4,7 @@
 # - ZERO ready/pm-hold/running/failed state labels and ZERO /retry comments; all ticket/agent states live in GitHub Project #3.
 # - 100% 40-char SHA-pinned third-party actions + Composite Actions only.
 # - Haiku 5.5 carries 90%+ of coding tokens; Sonnet 5.5 strictly capped to retry-2 / explicit escalation.
-# - Untrusted `worker` job has ZERO GH_APP_PEM / botid credentials and `contents: read` only.
+# - Untrusted `worker` job has ZERO GH_APP_PEM / botid credentials and read-only permissions (`contents: read`, `issues: read`, `pull-requests: read`).
 # - Isolated `open-pr` job uses `oc-worker-for-signature-studio` (`pull_requests: write`) to push `agent/issue-<N>` only.
 name: agent-v2
 run-name: agent-v2 ${{ github.event_name }} #${{ github.event.issue.number }}
@@ -31,11 +31,12 @@ concurrency:
 jobs:
   select-and-route:
     name: Select target, route model tier & check 2-failure breaker
+    if: "github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- project-bridge:run')"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-      issues: write
+      issues: read
     outputs:
       claimed: ${{ steps.route.outputs.claimed }}
       routes: ${{ steps.route.outputs.routes }}
@@ -50,13 +51,16 @@ jobs:
       - name: Select eligible issues, apply Haiku-primary routing & signal In progress
         id: route
         env:
-          GH_TOKEN: ${{ github.token }}
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           HARNESS_MODEL_FAST: ${{ vars.HARNESS_MODEL_FAST || vars.OPENCODE_MODEL }}
           HARNESS_MODEL_STANDARD: ${{ vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
           HARNESS_MODEL_ESCALATED: ${{ vars.HARNESS_MODEL_ESCALATED || vars.OPENCODE_MODEL }}
         run: |
+          . tools/harness-v2/mint-app-token.sh
           sel=$(node tools/select-targets.mjs select)
           targets=$(jq -c .targets <<<"$sel")
           eligible="[]"
@@ -98,6 +102,7 @@ jobs:
     permissions:
       contents: read
       issues: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +124,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -o pipefail
           mkdir -p "$RUNNER_TEMP/out"
           gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
           gh api --paginate "repos/$GH_REPO/issues/$ISSUE/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments.json"
@@ -139,12 +145,16 @@ jobs:
           git config user.email "signature-studio-worker[bot]@users.noreply.github.com"
           git config commit.gpgsign false
           git checkout -B "agent/issue-$ISSUE" origin/main
-          if git fetch origin "refs/heads/agent/issue-$ISSUE:refs/remotes/origin/agent/issue-$ISSUE" 2>/dev/null; then
+          if git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/agent/issue-$ISSUE:refs/remotes/origin/agent/issue-$ISSUE" 2>/dev/null; then
             git merge --no-edit --no-gpg-sign "origin/agent/issue-$ISSUE" || { git merge --abort; git checkout -B "agent/issue-$ISSUE" origin/main; }
           fi
-          has_feedback=$(jq '[.[] | select(.user.type != "Bot") | .body // "" | select(length > 0)] | length' "$RUNNER_TEMP/comments.json")
-          if [ "$attempts" -gt 0 ] || [ "$has_feedback" -gt 0 ]; then
-            node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" > .handoff.md
+          pr_num=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty')
+          echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
+          if [ -n "$pr_num" ]; then
+            gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json"
+          fi
+          if [ "$attempts" -gt 0 ] || [ "$(node tools/harness-v2/model-router.mjs should-handoff "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json")" = "true" ]; then
+            node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
           fi
           node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" || printf 'accept: true\n' > "$RUNNER_TEMP/task-accept.md"
       - name: Install app dependencies (cached)
@@ -180,7 +190,7 @@ jobs:
             fi
           } > "$RUNNER_TEMP/prompt.md"
           rc=0
-          opencode run --agent worker "$(cat "$RUNNER_TEMP/prompt.md")" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" < /dev/null || rc=$?
+          opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" || rc=$?
           rm -rf .opencode .handoff.md
           if [ "$rc" -ne 0 ] && git diff --quiet origin/main...HEAD; then
             echo "worker: opencode crashed (exit $rc) with zero commits; failing fast"
@@ -240,23 +250,16 @@ jobs:
           path: ${{ runner.temp }}/in
       - name: Mint isolated App token (pull_requests:write), push agent/issue-N & open PR (NEVER main)
         run: |
-          v=0.2.3; f=botid_${v}_linux_amd64.tar.gz; b=$RUNNER_TEMP/botid-bin
-          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
-          echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
-          mkdir -p "$b" ~/.config/botid && tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
-          umask 077
-          jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" \
-            '{default: "worker", identities: {worker: {clientId: $c, privateKey: $k, installationId: $i}}}' \
-            > ~/.config/botid/config.json
-          "$b/botid" issue 2>/dev/null
-          e=$("$b/botid" env --format json --cwd "$GITHUB_WORKSPACE")
-          export GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL)
-          export GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
+          . tools/harness-v2/mint-app-token.sh
           base=$(cat "$RUNNER_TEMP/in/base-sha.txt")
           title=$(sed -E 's/skip ci|ci skip|no ci|skip actions|actions skip|NO_CI//gI' "$RUNNER_TEMP/in/title.txt")
           branch="agent/issue-$ISSUE"
           git checkout -B "$branch" "$base"
           git apply --3way --index "$RUNNER_TEMP/in/pr.patch"
+          if git diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/'; then
+            echo "::error::worker PRs must not modify .github/workflows or .github/actions"
+            exit 1
+          fi
           git commit -m "$title (Closes #$ISSUE)"
           git push --force-with-lease origin "HEAD:refs/heads/$branch"
           existing=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')
@@ -266,7 +269,6 @@ jobs:
           else
             gh pr create --repo "$GH_REPO" --base main --head "$branch" --title "$title" --body "$body"
           fi
-          rm -f ~/.config/botid/config.json "$GH_CONFIG_DIR/hosts.yml"
 
   diff-review:
     name: Independent Diff-Reviewer #${{ matrix.issue }} (Immutable main rules)
@@ -279,54 +281,66 @@ jobs:
     permissions:
       contents: read
       issues: read
-      pull-requests: write
     strategy:
       fail-fast: false
       matrix:
         issue: ${{ fromJSON(needs.select-and-route.outputs.claimed || '[]') }}
     env:
       ISSUE: ${{ matrix.issue }}
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
-      - name: Run immutable main diff-review.mjs & conditional Japanese doc-lint
+      - name: Run immutable main diff-review.mjs (zero App secrets)
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           branch="agent/issue-$ISSUE"
-          git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
           gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.body // ""' > "$RUNNER_TEMP/spec.md"
           rc=0
           node tools/harness-v2/diff-review.mjs --base origin/main --head "origin/$branch" --spec "$RUNNER_TEMP/spec.md" --strict > "$RUNNER_TEMP/review.md" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
           md_targets=$(node tools/harness-v2/doc-lint.mjs --list --changed-against origin/main --head "origin/$branch" || true)
-          if [ -n "$md_targets" ]; then
-            tl_dir="$RUNNER_TEMP/textlint"
-            mkdir -p "$tl_dir"
-            pkgs=$(node tools/harness-v2/doc-lint.mjs --packages)
-            if npm --prefix "$tl_dir" install --no-save --no-audit --no-fund $pkgs >/dev/null 2>&1; then
-              tl_out=$(node tools/harness-v2/doc-lint.mjs --changed-against origin/main --head "origin/$branch" --bin "$tl_dir/node_modules/.bin/textlint" --advisory 2>&1 || true)
-              if [ -n "$tl_out" ]; then
-                {
-                  echo ""
-                  echo "### Advisory Japanese Doc Lint (textlint)"
-                  echo '```text'
-                  echo "$tl_out" | head -n 60
-                  echo '```'
-                } >> "$RUNNER_TEMP/review.md"
-              fi
+          echo "has_docs=$([ -n "$md_targets" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Run conditional Japanese doc-lint (zero tokens, --ignore-scripts)
+        if: steps.review.outputs.has_docs == 'true'
+        run: |
+          tl_dir="$RUNNER_TEMP/textlint"
+          mkdir -p "$tl_dir"
+          pkgs=$(node tools/harness-v2/doc-lint.mjs --packages)
+          if npm --prefix "$tl_dir" install --ignore-scripts --no-save --no-audit --no-fund $pkgs >/dev/null 2>&1; then
+            tl_out=$(node tools/harness-v2/doc-lint.mjs --changed-against origin/main --head "origin/agent/issue-$ISSUE" --bin "$tl_dir/node_modules/.bin/textlint" --advisory 2>&1 || true)
+            if [ -n "$tl_out" ]; then
+              {
+                echo ""
+                echo "### Advisory Japanese Doc Lint (textlint)"
+                echo '```text'
+                echo "$tl_out" | head -n 60
+                echo '```'
+              } >> "$RUNNER_TEMP/review.md"
             fi
           fi
-          pr=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')
+      - name: Post diff-review comment via App token & enforce verdict
+        env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: |
+          . tools/harness-v2/mint-app-token.sh
+          pr=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty')
           if [ -n "$pr" ]; then
             gh pr comment "$pr" --repo "$GH_REPO" --body-file "$RUNNER_TEMP/review.md" || true
           fi
           cat "$RUNNER_TEMP/review.md"
-          exit "$rc"
+          exit "${{ steps.review.outputs.rc }}"
 
   report:
     name: Report outcome & signal Project In review
@@ -340,16 +354,21 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      issues: write
     env:
       CLAIMED: ${{ needs.select-and-route.outputs.claimed }}
-      GH_TOKEN: ${{ github.token }}
+      APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+      APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
       GH_REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       WORKER_RES: ${{ needs.worker.result }}
       PR_RES: ${{ needs.open-pr.result }}
       REVIEW_RES: ${{ needs.diff-review.result }}
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
       - uses: actions/download-artifact@v7.0.0
         continue-on-error: true
         with:
@@ -357,6 +376,7 @@ jobs:
           path: ${{ runner.temp }}/artifacts
       - name: Comment outcome on claimed issues (Project Bridge moves Status to In review)
         run: |
+          . tools/harness-v2/mint-app-token.sh
           for n in $(jq -r '.[]' <<<"$CLAIMED"); do
             if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" = "success" ]; then
               gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:pr-opened --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL"

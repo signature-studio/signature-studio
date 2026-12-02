@@ -125,7 +125,7 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
   const startedComment = {
     action: 'created',
     repository: { full_name: 'signature-studio/signature-studio' },
-    sender: { login: 'github-actions[bot]', type: 'Bot' },
+    sender: { login: BRIDGE_CONFIG.workerBotLogin, type: 'Bot' },
     issue: { number: 1597, node_id: 'I_1597', state: 'open' },
     comment: { body: `${BRIDGE_CONFIG.startedMarker} Worker started`, author_association: 'NONE' },
   };
@@ -291,8 +291,8 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
   assert.match(reason({ state: 'open', type: { name: 'Task' }, labels: [] }, { openBlockers: 1, subIssues: 0 }), /blocked by/);
 
   const commentsAfterSendback = [
-    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:attempt:failed --> fail 1' },
-    { user: { type: 'Bot', login: 'github-actions[bot]' }, body: '<!-- harness-v2:attempt:failed --> fail 2' },
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 1' },
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 2' },
     { user: { type: 'User', login: 'pycabbage' }, body: 'DPI 計算の式を修正してください', created_at: '2026-12-01T16:00:00Z' },
     { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER },
   ];

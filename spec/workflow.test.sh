@@ -7,7 +7,7 @@
 # - Inline production deploy in app-ci.yml & engine-build.yml (zero standalone deploy.yml).
 # - Credential isolation in agent-v2.yml, Tier-1 E2E (smoke + regression), and guard/scan.sh clean.
 set -u
-export GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
 here=$(cd "$(dirname "$0")" && pwd); top=$here/..; fail=0; T=$(mktemp -d "$here/../.tmp-spec.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 ok() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $3, got $2"; fail=1; : > "$T/failed"; fi; }
@@ -74,27 +74,54 @@ AJ=$T/agent-v2.yml.json
 ok "agent-v2: jobs are select-and-route, worker, open-pr, diff-review, report" \
   "$(jq -r '.jobs | keys | sort | join(",")' "$AJ")" "diff-review,open-pr,report,select-and-route,worker"
 ok "agent-v2: worker has ZERO GH_APP_ secrets or botid" \
-  "$(jq -r '.jobs.worker | tostring | test("GH_APP_|botid")' "$AJ")" false
+  "$(jq -r '.jobs.worker | tostring | test("GH_APP_|botid|mint-app-token")' "$AJ")" false
 ok "agent-v2: worker has contents:read only" \
   "$(jq -r '.jobs.worker.permissions.contents' "$AJ")" read
 ok "agent-v2: worker configures local repo git user.name, user.email & commit.gpgsign=false" \
   "$(jq -r '[.jobs.worker.steps[] | .run // ""] | join("\n") | [contains("git config user.name"), contains("git config user.email"), contains("git config commit.gpgsign false")] | all' "$AJ")" true
 ok "agent-v2: open-pr pushes ONLY to agent/issue- branch (never HEAD:main)" \
   "$(grep -cE 'git push[^#]*(HEAD:main|origin[[:space:]]+main)' "$WF/agent-v2.yml")" 0
+ok "agent-v2: open-pr blocks .github/(workflows|actions)/ changes (-z | grep -zqE) before git commit/push" \
+  "$(jq -r '[.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push")) | (index("git diff --cached --no-renames --name-only -z") != null) and (index("grep -zqE") != null) and (index(".github/(workflows|actions)/") != null) and (index("exit 1") != null) and (index("git commit") != null) and (index("git diff --cached --no-renames --name-only -z") < index("grep -zqE")) and (index("grep -zqE") < index(".github/(workflows|actions)/")) and (index(".github/(workflows|actions)/") < index("exit 1")) and (index("exit 1") < index("git commit")) and (index("git commit") < index("git push")) and test("git\\s+diff\\s+--cached\\s+--no-renames\\s+--name-only\\s+-z\\s*\\|\\s*grep\\s+-zqE\\s+'\''\\^\\\\\\.github/\\(workflows\\|actions\\)/'\''")] | (length == 1) and all' "$AJ")" true
+ok "agent-v2: open-pr -z | grep -zqE guard blocks UTF-8, quoted, tab, and renamed paths while allowing benign UTF-8" "$(
+  R=$T/open-pr-guard; git init -q -b main "$R"
+  git -C "$R" config user.name t && git -C "$R" config user.email t@e && git -C "$R" config commit.gpgsign false && git -C "$R" config tag.gpgSign false
+  echo ok > "$R/ok.txt" && git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q -m base
+  res=""
+  for p in '.github/workflows/テスト.yml' '.github/actions/テスト/action.yml' '.github/workflows/"evil".yml' $'.github/workflows/a\tb.yml' 'app/src/テスト.ts'; do
+    git -C "$R" reset -q --hard HEAD && git -C "$R" clean -fdq
+    mkdir -p "$R/$(dirname "$p")" && echo x > "$R/$p" && git -C "$R" add -A
+    git -C "$R" diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/' && res="${res}B" || res="${res}A"
+  done
+  git -C "$R" reset -q --hard HEAD && git -C "$R" clean -fdq
+  mkdir -p "$R/.github/workflows" && git -C "$R" mv ok.txt '.github/workflows/テスト.yml'
+  git -C "$R" diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/' && res="${res}B" || res="${res}A"
+  echo "$res"
+)" "BBBBAB"
 ok "agent-v2: worker skips redundant full rebuild via JUDGE_SKIP_REBUILD=1" \
   "$(grep -c 'JUDGE_SKIP_REBUILD=1' "$WF/agent-v2.yml")" 1
-ok "agent-v2: diff-review runs immutable main checkout" \
-  "$(jq -r '.jobs["diff-review"].steps[0].with.ref' "$AJ")" main
+ok "agent-v2: diff-review runs immutable main checkout with persist-credentials=false" \
+  "$(jq -r '[(.jobs["diff-review"].steps[0].with.ref == "main"), (.jobs["diff-review"].steps[0].with["persist-credentials"] == false)] | all' "$AJ")" true
+ok "agent-v2: diff-review isolates APP_ secrets from job env & npm install --ignore-scripts step" \
+  "$(jq -r '[((.jobs["diff-review"].env // {}) | tostring | test("APP_|GH_APP_|PRIVATE_KEY") | not), ([.jobs["diff-review"].steps[] | select((.run // "") | test("npm\\b.*\\binstall")) | ((.env // {}) | tostring | test("APP_|GH_APP_|PRIVATE_KEY|github\\.token|GITHUB_TOKEN") | not) and ((.run // "") | contains("--ignore-scripts"))] | all), ([.jobs["diff-review"].steps[] | select((.run // "") | test("gh\\s+pr\\s+comment")) | ((tostring | contains("secrets.GH_APP_PEM")) and ((.run // "") | contains("mint-app-token.sh")))] | (length == 1) and all)] | all' "$AJ")" true
+ok "agent-v2: diff-review & worker git fetch pass ephemeral credentials under persist-credentials=false" \
+  "$(jq -r '([.jobs["diff-review"].steps[] | select((.run // "") | test("\\bgit\\b.*\\bfetch\\b")) | ((.env.GH_TOKEN // "") != "" and ((.run // "") | test("credential\\.helper=.*gh auth git-credential|http\\.[^\\n]*\\.extraheader=")))] | (length >= 1) and all) and ([.jobs.worker.steps[] | select((.run // "") | test("\\bgit\\b.*\\bfetch\\b")) | ((.env.GH_TOKEN // "") != "" and ((.run // "") | test("credential\\.helper=.*gh auth git-credential|http\\.[^\\n]*\\.extraheader=")))] | (length >= 1) and all)' "$AJ")" true
 ok "agent-v2: Project-driven issue_comment trigger only (zero ready/pm-hold/running/failed labels or /retry)" \
   "$(jq -r '[(.on | keys) == ["issue_comment"], (.jobs | tostring | test("--(add|remove)-label|/retry") | not)] | all' "$AJ")" true
 
 # 5b. Security isolation & tamper-resistance in pr-review.yml, pm-triage.yml, and auto-merge wiring across all 3 PR workflows
 PRJ=$T/pr-review.yml.json
 PMJ=$T/pm-triage.yml.json
-ok "pr-review: llm-review uses immutable base-branch worktree, ZERO GH_APP_/job-GH_TOKEN, and runs read-only config + auth scrub" \
-  "$(jq -r '[(.jobs["llm-review"] | tostring | test("GH_APP_|botid") | not), (.jobs["llm-review"].env.GH_TOKEN == null), (.jobs["llm-review"].permissions.contents == "read"), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | length == 1), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/$BASE_REF\"") and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs"))] | all' "$PRJ")" true
+ok "pr-review: llm-review has ZERO GH_APP_/botid/mint-app-token, read-only permissions, immutable trusted-main, isolated opencode run" \
+  "$(jq -r '[(.jobs["llm-review"] | tostring | test("GH_APP_|APP_|botid|mint-app-token") | not), (.jobs["llm-review"].permissions.contents == "read"), ((.jobs["llm-review"].permissions | to_entries | map(select(.value == "write")) | length) == 0), (.jobs["llm-review"].env.GH_TOKEN == null), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/$BASE_REF\"") and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs"))] | all' "$PRJ")" true
+ok "pr-review: submit-review runs isolated after llm-review with ZERO checkout, Reviewer App botid, and gates auto-merge" \
+  "$(jq -r '[((.jobs["submit-review"].needs == "llm-review") or ((.jobs["submit-review"].needs // []) | index("llm-review") != null)), (.jobs["submit-review"].permissions.contents == "read"), ([.jobs["submit-review"].steps[] | select((.uses // "") | startswith("actions/checkout@"))] | length == 0), (.jobs["submit-review"] | tostring | contains("secrets.GH_REVIEW_APP_PEM")), (.jobs["submit-review"] | tostring | test("github\\.token|GITHUB_TOKEN") | not), (.jobs["submit-review"] | tostring | contains("botid")), ((.jobs["auto-merge"].needs | index("llm-review") != null) and (.jobs["auto-merge"].needs | index("submit-review") != null))] | all' "$PRJ")" true
+ok "pr-review: llm-review exposes outputs.parsed, uploads review-out before failing on non-APPROVE, and submit-review gates on !cancelled() && parsed == true" \
+  "$(jq -r '[(.jobs["llm-review"].outputs.parsed == "${{ steps.parse.outputs.parsed }}"), (.jobs["llm-review"].steps | (map(.id == "parse") | index(true)) as $p | (map((.uses // "") | startswith("actions/upload-artifact@")) | index(true)) as $u | (map((.run // "") | contains("jq -r .verdict") and contains("APPROVE")) | index(true)) as $g | ($p != null and $u != null and $g != null and $p < $u and $u < $g and (.[$p].run | contains("parsed=true") and contains("GITHUB_OUTPUT")))), ((.jobs["submit-review"].if // "") | contains("!cancelled()") and contains("needs.llm-review.outputs.parsed == '\''true'\''"))] | all' "$PRJ")" true
+ok "pr-review: upload-artifact enables overwrite and submit-review pins review to HEAD_SHA via commit_id" \
+  "$(jq -r '[([.jobs["llm-review"].steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | .with.overwrite == true] | (length >= 1) and all), ((.jobs["submit-review"].env.HEAD_SHA // "") == "${{ github.event.pull_request.head.sha }}" and ([.jobs["submit-review"].steps[] | .run // ""] | join("\n") | contains("commit_id") and contains("/reviews")))] | all' "$PRJ")" true
 ok "pm-triage: event-driven issues/PR closed only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, state=all 24h cap, read-only config + auth scrub" \
-  "$(jq -r '[((.on | keys | sort) == ["issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | length == 1), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
+  "$(jq -r '[((.on | keys | sort) == ["issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
 for f in app-ci.yml engine-build.yml pr-review.yml; do
   ok "$f wires immutable ref:main auto-merge runner gated on agent/issue- or auto-merge label" \
     "$(jq -r '[(.jobs["auto-merge"].steps[0].with.ref == "main"), ([.jobs["auto-merge"].steps[] | select((.run // "") | contains("bash tools/harness-v2/run-auto-merge.sh"))] | length == 1), (.jobs["auto-merge"].if | contains("head.repo.full_name == github.repository") and contains("!github.event.pull_request.draft") and contains("agent/issue-") and contains("auto-merge"))] | all' "$T/$f.json")" true
@@ -103,6 +130,33 @@ for f in "${REQUIRED[@]}"; do
   ok "no unclosed GitHub expression (e.g. unquoted # comment truncation): $f" \
     "$(jq -r '[.. | strings | select(contains("${{")) | select(contains("}}") | not)] | length' "$T/$f.json")" 0
 done
+
+# 5c. L-109 regression checks across all 6 workflows, composite actions, auto-merge-gate, and project-bridge
+for f in "${REQUIRED[@]}"; do
+  ok "L-109 zero :write permissions in $f" \
+    "$(jq -r '[((.permissions // {}) | to_entries[] | select(.value == "write")), ((.jobs // {})[] | (.permissions // {}) | to_entries[] | select(.value == "write"))] | length' "$T/$f.json")" 0
+done
+ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or botid" \
+  "$(jq -s -r '
+    [ .[] as $doc |
+      (
+        (($doc.jobs // {}) | to_entries[] | .key as $jname | .value as $job | ($job.steps // [])[] | { name: $jname, jenv: ($job.env // {}), step: . }),
+        ((($doc.runs // {}).steps // [])[] | { name: "action", jenv: {}, step: . })
+      ) |
+      select((.step.run // "") | test("\\bgh\\s+(pr\\s+(create|edit|review|comment|merge|close|ready)|issue\\s+(comment|create|edit|close|reopen)|api\\s+-X\\s+(POST|PUT|PATCH|DELETE))\\b|\\bgit\\s+(commit|push)\\b|pm-triage\\.mjs\\s+apply")) |
+      select(
+        (((.jenv + (.step.env // {})) | tostring) | test("github\\.token|GITHUB_TOKEN")) or
+        ((.step.run // "") | test("github\\.token|GITHUB_TOKEN")) or
+        (((.step.run // "") | test("mint-app-token\\.sh|run-auto-merge\\.sh|botid")) | not)
+      ) | .name
+    ] | length' \
+    "$T/agent-v2.yml.json" "$T/pm-triage.yml.json" "$T/pr-review.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/quarantine.yml.json" "$T"/act-*.json)" 0
+ok "agent-v2: report step 0 checks out immutable main" \
+  "$(jq -r '[(.jobs.report.steps[0].uses | startswith("actions/checkout@")), (.jobs.report.steps[0].with.ref == "main")] | all' "$AJ")" true
+ok "auto-merge-gate: zero github-actions[bot] literal (L-109)" \
+  "$(grep -cF 'github-actions[bot]' "$top/tools/harness-v2/auto-merge-gate.mjs")" 0
+ok "project-bridge: zero github-actions[bot] literal (L-109)" \
+  "$(grep -cF 'github-actions[bot]' "$top/pm-work/project-bridge/src/index.ts")" 0
 
 # 6. Decoupled CI & Composite Action reuse: zero ss-build endpoint calls; read-endpoint.mjs in setup-r2
 ok "setup-r2 composite action uses tools/harness-v2/read-endpoint.mjs" "$(grep -c 'tools/harness-v2/read-endpoint.mjs' "$ACT/setup-r2/action.yml")" 1
@@ -190,9 +244,53 @@ done
 ok "engine-build.yml gates boot elapsedMs <= 15000" "$(grep -c 'elapsedMs <= 15000' "$WF/engine-build.yml")" 1
 ok "engine-build.yml gates startStalls == 0" "$(grep -c 'startStalls // 0' "$WF/engine-build.yml")" 1
 
-# 9. Zero add-mask and zero python commands across all workflows & composite actions
+# 9. Zero add-mask, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
 ok "workflows & actions: zero add-mask" "$(grep -cF 'add-mask' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "workflows & actions: zero python commands" "$(grep -cE '(^|[^a-zA-Z0-9_])python3?(\s|$)' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
+ok "workflows & actions: opencode run avoids \$(cat ...) CLI arg (single-line & multi-line)" "$("$PY" -c '
+import glob, json, re, sys
+def has_bad_opencode(script):
+    s = re.sub(r"\\[ \t]*\n", " ", script)
+    cmds, cur, q, esc, depth = [], [], None, False, 0
+    for ch in s:
+        if esc:
+            cur.append(ch); esc = False; continue
+        if ch == "\\" and q != "\x27":
+            cur.append(ch); esc = True; continue
+        if q:
+            if ch == q: q = None
+            cur.append(ch)
+        elif ch in ("\"", "\x27"):
+            q = ch; cur.append(ch)
+        elif ch == "(":
+            depth += 1; cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1); cur.append(ch)
+        elif depth == 0 and ch in ("\n", ";", "|", "&"):
+            cmds.append("".join(cur)); cur = []
+        else:
+            cur.append(ch)
+    if cur: cmds.append("".join(cur))
+    return any(re.search(r"\bopencode\s+run\b", c) and re.search(r"\$\(\s*(?:cat\b|<)|`\s*(?:cat\b|<)", c) for c in cmds)
+
+assert has_bad_opencode("opencode run --agent x \"$(< f)\"")
+assert has_bad_opencode("opencode run --agent x \"$(cat f)\"")
+assert has_bad_opencode("opencode run --agent x \"`< f`\"")
+assert not has_bad_opencode("opencode run --agent x < f")
+
+bad = 0
+for p in sorted(glob.glob(sys.argv[1] + "/*.json")):
+    d = json.load(open(p, encoding="utf-8"))
+    runs = []
+    for j in (d.get("jobs") or {}).values():
+        for st in (j.get("steps") or []):
+            if st.get("run"): runs.append(st["run"])
+    for st in ((d.get("runs") or {}).get("steps") or []):
+        if st.get("run"): runs.append(st["run"])
+    for r in runs:
+        if has_bad_opencode(r): bad += 1
+print(bad)
+' "$T")" 0
 
 # 10. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
