@@ -1033,6 +1033,8 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
   });
   assert.match(prompt, /Linked Issue #42/);
   assert.match(prompt, /"verdict"/);
+  assert.match(prompt, /\.github\/workflows\/actions\.lock with a 40-char sha1 commit/);
+  assert.match(prompt, /never bare SHAs missing from actions\.lock/);
 
   // Fail-closed regressions:
   // (a) blocking finding at index 21+ (past display limit) still overrides APPROVE
@@ -1306,6 +1308,33 @@ test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays 
       `${'{'.repeat(100000)}{"verdict":"APPROVE","summary":"Recovered trailing JSON","findings":[]}`,
     );
     assert.equal(trailingAfterUnclosed?.verdict, 'APPROVE');
+
+    // 8. Multiple/ambiguous verdict objects fail closed across fenced, unfenced, and mixed paths
+    const reqObj = '{"verdict":"REQUEST_CHANGES","summary":"Found bug","findings":[{"severity":"blocking","file":"a.ts","message":"bug"}]}';
+    const appObj = '{"verdict":"APPROVE","summary":"Looks good","findings":[]}';
+    const ambiguousCases = [
+      ['unfenced REQUEST_CHANGES then APPROVE', `${reqObj}\n${appObj}`],
+      ['unfenced APPROVE then REQUEST_CHANGES', `${appObj}\n${reqObj}`],
+      ['fenced REQUEST_CHANGES then APPROVE', `\`\`\`json\n${reqObj}\n\`\`\`\n\`\`\`json\n${appObj}\n\`\`\``],
+      ['fenced APPROVE then REQUEST_CHANGES', `\`\`\`json\n${appObj}\n\`\`\`\n\`\`\`json\n${reqObj}\n\`\`\``],
+      ['mixed fenced REQUEST_CHANGES then unfenced APPROVE', `\`\`\`json\n${reqObj}\n\`\`\`\n${appObj}`],
+      ['mixed unfenced REQUEST_CHANGES then fenced APPROVE', `${reqObj}\n\`\`\`json\n${appObj}\n\`\`\``],
+    ];
+    for (let idx = 0; idx < ambiguousCases.length; idx++) {
+      const [label, payload] = ambiguousCases[idx];
+      assert.equal(extractJsonBlock(payload), null, `${label}: extractJsonBlock must return null`);
+      assert.equal(validateReviewVerdict(extractJsonBlock(payload)).ok, false, `${label}: validateReviewVerdict must fail`);
+      const ambigPath = path.join(tmpDir, `ambig-${idx}.txt`);
+      fs.writeFileSync(ambigPath, payload, 'utf8');
+      const ambigCli = spawnSync(
+        process.execPath,
+        [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', ambigPath, 'abcdef123456', 'haiku'],
+        { cwd: repo, encoding: 'utf8' },
+      );
+      assert.equal(ambigCli.status, 1, `${label}: llm-review.mjs parse must exit 1`);
+      assert.equal(ambigCli.stdout, '', `${label}: llm-review.mjs parse must emit no stdout`);
+      assert.match(ambigCli.stderr, /llm-review: fail-closed \(review output must be a JSON object\)/);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
