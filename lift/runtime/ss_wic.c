@@ -10,6 +10,7 @@
 #include "ss_env.h"
 #include "ss_imports.h"
 #include "ss_callback.h"
+#include "ss_gdc.h"
 #include "ss_vfs.h"
 #include "ss_wic.h"
 
@@ -19,6 +20,9 @@ extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_
 extern uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) __attribute__((weak));
 extern uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
                                     const uint64_t *extra, unsigned n_extra) __attribute__((weak));
+extern int ss_gdi_blit_bgra(uint64_t hdc, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                            const uint8_t *bgra, uint32_t img_w, uint32_t img_h,
+                            int32_t sx, int32_t sy, int32_t sw, int32_t sh) __attribute__((weak));
 
 /* ---- HRESULT codes ---- */
 #define HR_S_OK                          0x00000000u
@@ -100,6 +104,10 @@ static const uint8_t IID_ISTREAM[16] = {
 };
 static const uint8_t IID_ISEQSTREAM[16] = {
     0x30, 0x3A, 0x73, 0x0C, 0x1C, 0x2A, 0xCE, 0x11, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D
+};
+/* IID_IPicture: {7BF80980-BF32-101A-8BBB-00AA00300CAB} */
+static const uint8_t IID_IPICTURE[16] = {
+    0x80, 0x09, 0xF8, 0x7B, 0x32, 0xBF, 0x1A, 0x10, 0x8B, 0xBB, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB
 };
 
 /* Container format GUIDs */
@@ -234,7 +242,8 @@ enum {
     WIC_KIND_CONVERTER,
     WIC_KIND_SCALER,
     WIC_KIND_CLIPPER,
-    WIC_KIND_STREAM
+    WIC_KIND_STREAM,
+    WIC_KIND_PICTURE
 };
 
 typedef struct wic_obj {
@@ -324,6 +333,14 @@ enum {
     S_STM_INIT_FILE,
     S_STM_INIT_MEM,
     S_STM_INIT_REGION,
+    /* IPicture (oleaut32!OleLoadPicture) */
+    S_PIC_ZERO_U32,
+    S_PIC_ZERO_PTR,
+    S_PIC_TYPE,
+    S_PIC_WIDTH,
+    S_PIC_HEIGHT,
+    S_PIC_RENDER,
+    S_PIC_OK,
     S_SLOT_COUNT
 };
 
@@ -336,6 +353,7 @@ static uint64_t vt_converter[10];
 static uint64_t vt_scaler[9];
 static uint64_t vt_clipper[9];
 static uint64_t vt_stream[18];
+static uint64_t vt_picture[18];
 static int wic_vt_ready;
 
 static uint64_t slot_va(unsigned s)
@@ -455,6 +473,24 @@ static void wic_vt_init(void)
     vt_stream[15] = slot_va(S_STM_INIT_FILE);
     vt_stream[16] = slot_va(S_STM_INIT_MEM);
     vt_stream[17] = slot_va(S_STM_INIT_REGION);
+
+    for (i = 0; i < 18; i++) vt_picture[i] = slot_va(S_NOTIMPL);
+    vt_picture[0] = slot_va(S_QI);
+    vt_picture[1] = slot_va(S_ADDREF);
+    vt_picture[2] = slot_va(S_RELEASE);
+    vt_picture[3] = slot_va(S_PIC_ZERO_U32);  /* get_Handle */
+    vt_picture[4] = slot_va(S_PIC_ZERO_U32);  /* get_hPal */
+    vt_picture[5] = slot_va(S_PIC_TYPE);      /* get_Type */
+    vt_picture[6] = slot_va(S_PIC_WIDTH);     /* get_Width */
+    vt_picture[7] = slot_va(S_PIC_HEIGHT);    /* get_Height */
+    vt_picture[8] = slot_va(S_PIC_RENDER);    /* Render */
+    vt_picture[9] = slot_va(S_PIC_OK);        /* set_hPal */
+    vt_picture[10] = slot_va(S_PIC_ZERO_PTR); /* get_CurDC */
+    vt_picture[12] = slot_va(S_PIC_ZERO_U32); /* get_KeepOriginalFormat */
+    vt_picture[13] = slot_va(S_PIC_OK);       /* put_KeepOriginalFormat */
+    vt_picture[14] = slot_va(S_PIC_OK);       /* PictureChanged */
+    vt_picture[16] = slot_va(S_PIC_ZERO_U32); /* get_Attributes */
+    vt_picture[17] = slot_va(S_PIC_OK);       /* SetHdc */
 
     wic_vt_ready = 1;
 }
@@ -674,8 +710,8 @@ static void pf_to_bgra_row(const uint8_t *src, uint8_t *dst_bgra, uint32_t w, in
     }
 }
 
-/* ---- Read all bytes from a guest COM IStream* (or our own IWICStream) ---- */
-static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
+/* ---- Read up to max_bytes (0 = all) from a guest COM IStream* (or our own IWICStream) ---- */
+static uint8_t *read_com_stream_n(uint64_t pstream, size_t max_bytes, size_t *out_len)
 {
     *out_len = 0;
     if (pstream == 0) return NULL;
@@ -683,11 +719,12 @@ static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
         wic_obj *s = (wic_obj *)(uintptr_t)pstream;
         size_t avail = s->stream_pos < s->stream_len ? s->stream_len - s->stream_pos : 0;
         uint8_t *cp;
+        if (max_bytes > 0 && avail > max_bytes) avail = max_bytes;
         if (avail == 0 || !s->stream_data) return NULL;
         cp = malloc(avail);
         if (!cp) return NULL;
         memcpy(cp, s->stream_data + s->stream_pos, avail);
-        s->stream_pos = s->stream_len;
+        s->stream_pos += avail;
         *out_len = avail;
         return cp;
     }
@@ -700,6 +737,7 @@ static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
         size_t len = 0, cap = 0;
         const size_t CHUNK = 65536u;
         const size_t MAX_STREAM = 64u * 1024u * 1024u;
+        const size_t limit = (max_bytes > 0 && max_bytes < MAX_STREAM) ? max_bytes : MAX_STREAM;
 
         if (!fn_read) return NULL;
         chunk = malloc(CHUNK);
@@ -712,12 +750,17 @@ static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
         for (;;) {
             int32_t hr;
             uint32_t got = 0;
+            size_t want = CHUNK;
+            if (max_bytes > 0) {
+                if (len >= limit) break;
+                if (limit - len < want) want = limit - len;
+            }
             *got_ptr = 0;
             hr = (int32_t)(uint32_t)ss_call_guest(
                 fn_read,
                 pstream,
                 (uint64_t)(uintptr_t)chunk,
-                (uint64_t)CHUNK,
+                (uint64_t)want,
                 (uint64_t)(uintptr_t)got_ptr
             );
             got = *got_ptr;
@@ -728,7 +771,7 @@ static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
                 return NULL;
             }
             if (got == 0) break;
-            if (got > CHUNK) got = (uint32_t)CHUNK;
+            if (got > want) got = (uint32_t)want;
             if (len + got > MAX_STREAM) {
                 free(acc);
                 free(chunk);
@@ -751,13 +794,18 @@ static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
             }
             memcpy(acc + len, chunk, got);
             len += got;
-            if ((uint32_t)hr == HR_S_FALSE && got < CHUNK) break;
+            if ((uint32_t)hr == HR_S_FALSE && got < want) break;
         }
         free(chunk);
         free(got_ptr);
         *out_len = len;
         return acc;
     }
+}
+
+static uint8_t *read_com_stream(uint64_t pstream, size_t *out_len)
+{
+    return read_com_stream_n(pstream, 0, out_len);
 }
 
 static wic_buf *decode_bytes_to_buf(const uint8_t *data, size_t len)
@@ -867,6 +915,9 @@ static void m_qi(void)
         break;
     case WIC_KIND_STREAM:
         if (guid_eq(riid, IID_WIC_STREAM) || guid_eq(riid, IID_ISTREAM) || guid_eq(riid, IID_ISEQSTREAM)) ok = 1;
+        break;
+    case WIC_KIND_PICTURE:
+        if (guid_eq(riid, IID_IPICTURE)) ok = 1;
         break;
     default:
         break;
@@ -1617,6 +1668,125 @@ static void m_stm_init_mem(void)
     R[0] = HR_S_OK;
 }
 
+/* ---- IPicture (oleaut32!OleLoadPicture) methods ----
+ * HIMETRIC extents are the exact inverse of ss_gdi.c LPtoDP(MM_HIMETRIC) so TOleGraphic::HimetricToPixels
+ * round-trips every pixel dimension without off-by-one drift. */
+static int32_t pic_hm_w(uint32_t px)
+{
+    int64_t hr = (int64_t)SS_GDC_HORZRES;
+    int64_t hs = (int64_t)SS_GDC_HORZSIZE * 100;
+    if (hr <= 0) return (int32_t)px;
+    return (int32_t)(((int64_t)px * hs + hr / 2) / hr);
+}
+
+static int32_t pic_hm_h(uint32_t px)
+{
+    int64_t vr = (int64_t)SS_GDC_VERTRES;
+    int64_t vs = (int64_t)SS_GDC_VERTSIZE * 100;
+    if (vr <= 0) return (int32_t)px;
+    return (int32_t)(((int64_t)px * vs + vr / 2) / vr);
+}
+
+static int32_t clamp_i32(int64_t v, int32_t lo, int32_t hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return (int32_t)v;
+}
+
+static void m_pic_zero_u32(void)
+{
+    wic_obj *o = wic_from_guest(R[1]);
+    if (!o || !R[2]) { R[0] = HR_E_POINTER; return; }
+    ss_st(R[2], 4, 0u);
+    R[0] = HR_S_OK;
+}
+
+static void m_pic_zero_ptr(void)
+{
+    wic_obj *o = wic_from_guest(R[1]);
+    if (!o || !R[2]) { R[0] = HR_E_POINTER; return; }
+    ss_st(R[2], 8, 0u);
+    R[0] = HR_S_OK;
+}
+
+static void m_pic_type(void)
+{
+    wic_obj *o = wic_from_guest(R[1]);
+    if (!o || !R[2]) { R[0] = HR_E_POINTER; return; }
+    ss_st(R[2], 2, (o->buf && o->buf->bgra) ? 1u : 0u); /* PICTYPE_BITMAP = 1 */
+    R[0] = HR_S_OK;
+}
+
+static void m_pic_width(void)
+{
+    wic_obj *o = wic_from_guest(R[1]);
+    if (!o || !R[2]) { R[0] = HR_E_POINTER; return; }
+    ss_st(R[2], 4, (uint32_t)(o->buf ? pic_hm_w(o->buf->w) : 0));
+    R[0] = HR_S_OK;
+}
+
+static void m_pic_height(void)
+{
+    wic_obj *o = wic_from_guest(R[1]);
+    if (!o || !R[2]) { R[0] = HR_E_POINTER; return; }
+    ss_st(R[2], 4, (uint32_t)(o->buf ? pic_hm_h(o->buf->h) : 0));
+    R[0] = HR_S_OK;
+}
+
+static void m_pic_render(void)
+{
+    /* IPicture::Render(this rcx, HDC hdc rdx, LONG x r8d, LONG y r9d, LONG cx [5], LONG cy [6],
+     *                  OLE_XPOS_HIMETRIC xSrc [7], OLE_YPOS_HIMETRIC ySrc [8],
+     *                  OLE_XSIZE_HIMETRIC cxSrc [9], OLE_YSIZE_HIMETRIC cySrc [10], LPCRECT prcWBounds [11]) */
+    wic_obj *o = wic_from_guest(R[1]);
+    uint64_t hdc = R[2];
+    int32_t dx = (int32_t)(uint32_t)R[8];
+    int32_t dy = (int32_t)(uint32_t)R[9];
+    int32_t dw = (int32_t)(uint32_t)ss_arg(5);
+    int32_t dh = (int32_t)(uint32_t)ss_arg(6);
+    int32_t x_src = (int32_t)(uint32_t)ss_arg(7);
+    int32_t y_src = (int32_t)(uint32_t)ss_arg(8);
+    int32_t cx_src = (int32_t)(uint32_t)ss_arg(9);
+    int32_t cy_src = (int32_t)(uint32_t)ss_arg(10);
+    int32_t mm_w, mm_h, sx, sy, sw, sh;
+
+    if (!o || !o->buf || !o->buf->bgra || !hdc || !ss_gdi_blit_bgra) {
+        R[0] = HR_E_FAIL;
+        return;
+    }
+    if (dw == 0 || dh == 0 || cx_src == 0 || cy_src == 0) {
+        R[0] = HR_S_OK;
+        return;
+    }
+    mm_w = pic_hm_w(o->buf->w);
+    mm_h = pic_hm_h(o->buf->h);
+    if (mm_w <= 0 || mm_h <= 0) {
+        R[0] = HR_E_FAIL;
+        return;
+    }
+    if (x_src == 0 && cx_src == mm_w && (y_src == mm_h || y_src == mm_h - 1) && cy_src == -mm_h) {
+        sx = 0;
+        sy = 0;
+        sw = (int32_t)o->buf->w;
+        sh = (int32_t)o->buf->h;
+    } else {
+        int32_t px0 = clamp_i32(((int64_t)x_src * (int64_t)o->buf->w + mm_w / 2) / mm_w, 0, (int32_t)o->buf->w);
+        int32_t px1 = clamp_i32((((int64_t)x_src + (int64_t)cx_src) * (int64_t)o->buf->w + mm_w / 2) / mm_w, 0, (int32_t)o->buf->w);
+        int32_t py0 = clamp_i32((((int64_t)mm_h - (int64_t)y_src) * (int64_t)o->buf->h) / mm_h, 0, (int32_t)o->buf->h);
+        int32_t py1 = clamp_i32((((int64_t)mm_h - ((int64_t)y_src + (int64_t)cy_src)) * (int64_t)o->buf->h) / mm_h, 0, (int32_t)o->buf->h);
+        sx = px0;
+        sy = py0;
+        sw = px1 - px0;
+        sh = py1 - py0;
+        if (sw <= 0 || sh <= 0) {
+            R[0] = HR_E_INVALIDARG;
+            return;
+        }
+    }
+    R[0] = ss_gdi_blit_bgra(hdc, dx, dy, dw, dh, o->buf->bgra, o->buf->w, o->buf->h, sx, sy, sw, sh) ? HR_S_OK : HR_E_FAIL;
+}
+
 static void dispatch_slot(unsigned s)
 {
     switch (s) {
@@ -1672,6 +1842,13 @@ static void dispatch_slot(unsigned s)
     case S_STM_INIT_FILE: m_stm_init_file(); break;
     case S_STM_INIT_MEM: m_stm_init_mem(); break;
     case S_STM_INIT_REGION: m_stm_init_stream(); break;
+    case S_PIC_ZERO_U32: m_pic_zero_u32(); break;
+    case S_PIC_ZERO_PTR: m_pic_zero_ptr(); break;
+    case S_PIC_TYPE: m_pic_type(); break;
+    case S_PIC_WIDTH: m_pic_width(); break;
+    case S_PIC_HEIGHT: m_pic_height(); break;
+    case S_PIC_RENDER: m_pic_render(); break;
+    case S_PIC_OK: R[0] = HR_S_OK; break;
     default: R[0] = HR_E_NOTIMPL; break;
     }
 }
@@ -1810,4 +1987,51 @@ void ss_imp_ILVideo_LoadBitmap(void)
     (void)ss_call_guest_args(cb_va, user_data, (uint64_t)w, (uint64_t)h, (uint64_t)w * 4u, extra, 2u);
     free(px);
     R[0] = 0;
+}
+
+/* oleaut32!OleLoadPicture(LPSTREAM lpstream rcx, LONG lSize edx, BOOL fRunmode r8d, REFIID riid r9, LPVOID *lplpvObj [5]).
+ * Used by Delphi TOleGraphic::LoadFromStream (Browser Presets JPEG thumbnails). */
+void ss_imp_OleLoadPicture(void)
+{
+    uint64_t pstream = R[1], riid = R[9], ppv = ss_arg(5);
+    int32_t lsize = (int32_t)(uint32_t)R[2];
+    size_t len = 0;
+    uint8_t *bytes;
+    wic_buf *buf;
+    wic_obj *pic;
+
+    if (!ppv) {
+        R[0] = HR_E_POINTER;
+        return;
+    }
+    ss_st(ppv, 8, 0);
+    if (!pstream || lsize < 0) {
+        R[0] = HR_E_INVALIDARG;
+        return;
+    }
+    if (!guid_eq(riid, IID_IPICTURE) && !guid_eq(riid, GUID_IUNKNOWN)) {
+        R[0] = HR_E_NOINTERFACE;
+        return;
+    }
+    bytes = read_com_stream_n(pstream, lsize > 0 ? (size_t)lsize : 0u, &len);
+    if (!bytes || len == 0) {
+        free(bytes);
+        R[0] = HR_E_FAIL;
+        return;
+    }
+    buf = decode_bytes_to_buf(bytes, len);
+    free(bytes);
+    if (!buf) {
+        R[0] = HR_E_FAIL;
+        return;
+    }
+    pic = wic_new(WIC_KIND_PICTURE, vt_picture);
+    if (!pic) {
+        wic_buf_release(buf);
+        R[0] = HR_E_OUTOFMEMORY;
+        return;
+    }
+    pic->buf = buf;
+    ss_st(ppv, 8, (uint64_t)(uintptr_t)pic);
+    R[0] = HR_S_OK;
 }

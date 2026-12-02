@@ -86,6 +86,8 @@ uint64_t ss_thread_dwm_flushes(void) SS_THREAD_REF;
 void ss_thread_mark_ui_overlay(void) SS_THREAD_REF;
 /* Lets a ready DwmFlush timer thread (TTimerThread) catch up missed vblanks after a heavy paint/blit before WndProc clears posted_pending. */
 void ss_thread_dwm_catchup(void) SS_THREAD_REF;
+/* Defers cooperative slice preemption (resets dispatch/backedge limits and last_sched_ms) across multi-call guest init sequences that must not yield mid-way. */
+void ss_thread_defer_slice(void) SS_THREAD_REF;
 /* True once cold boot reached its first idle (or external audio is actively pacing), enabling wall-clock sync without letting boot splash starve init. */
 int ss_thread_wall_paced(void) SS_THREAD_REF;
 

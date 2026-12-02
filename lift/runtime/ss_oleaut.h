@@ -53,4 +53,8 @@ void ss_imp_GetErrorInfo(void);
 uint64_t ss_oleaut_bstr_live(void);
 uint64_t ss_oleaut_array_live(void);
 
+/* Runtime helpers for allocating/freeing tracked BSTRs from host-to-guest COM dispatch (ss_webview2.c). */
+uint64_t ss_oleaut_bstr_alloc_utf16(const uint16_t *w, uint32_t chars);
+void ss_oleaut_bstr_free(uint64_t bstr);
+
 #endif

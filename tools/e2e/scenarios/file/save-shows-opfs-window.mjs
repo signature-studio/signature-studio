@@ -33,7 +33,18 @@ export default defineScenario({
         return id;
       });
       const listed = r.saved.find((f) => f.name === name) ?? null;
-      const inStore = await guest.ev(`(async () => { try { const root = await navigator.storage.getDirectory(); const f = await (await root.getFileHandle(${JSON.stringify(name)})).getFile(); return f.size; } catch (e) { return -1; } })()`);
+      const inStore = await guest.ev(`(async () => {
+        const gp = ${JSON.stringify(listed?.guestPath ?? null)};
+        if (!gp || !/^[Cc]:\\\\/.test(gp)) return -1;
+        const parts = gp.slice(3).split('\\\\').filter(Boolean);
+        if (parts.length === 0) return -1;
+        try {
+          let dir = await navigator.storage.getDirectory();
+          for (let i = 0; i < parts.length - 1; i++) dir = await dir.getDirectoryHandle(parts[i]);
+          const f = await (await dir.getFileHandle(parts[parts.length - 1])).getFile();
+          return f.size;
+        } catch { return -1; }
+      })()`);
       const st = (await guest.state())?.state ?? null;
       return {
         ok: shown && listed !== null && listed.size > 0 && inStore === listed.size && choosers === 0 && st === 'engine-idle',

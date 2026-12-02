@@ -457,6 +457,18 @@ export class Explorer {
 
   private async renderTree(): Promise<void> {
     const tree = this.dom.tree!;
+    const quickTargets: readonly { label: string; icon: string; path: string }[] = [
+      { label: 'Desktop', icon: '\u{1F5A5}', path: '/Users/user/Desktop' },
+      { label: 'Downloads', icon: '\u2B07', path: '/Users/user/Downloads' },
+      { label: 'Documents', icon: '\u{1F4C4}', path: '/Users/user/Documents' },
+      { label: 'Music', icon: '\u{1F3B5}', path: '/Users/user/Music' },
+      { label: 'Image-Line', icon: '\u{1F4C1}', path: '/Users/user/Documents/Image-Line' },
+    ];
+    const quickItems: { label: string; icon: string; path: string }[] = [];
+    for (const q of quickTargets) {
+      if (await this.fs.stat(q.path)) quickItems.push(q);
+    }
+
     const build = async (path: string, depth: number, into: DocumentFragment): Promise<void> => {
       const isOpen = this.expanded.has(path);
       const row = el('div', {
@@ -499,7 +511,28 @@ export class Explorer {
         }
       }
     };
+
     const frag = document.createDocumentFragment();
+    if (quickItems.length > 0) {
+      frag.append(el('div', { class: 'fx-section-hd', role: 'presentation' }, 'Quick access'));
+      for (const q of quickItems) {
+        const row = el(
+          'div',
+          {
+            class: 'fx-node fx-quick' + (q.path === this.cwd ? ' cur' : ''),
+            role: 'treeitem',
+            'data-path': q.path,
+            'aria-selected': String(q.path === this.cwd),
+          },
+          el('span', { class: 'fx-label' }, `${q.icon} ${q.label}`),
+        );
+        row.addEventListener('click', () => {
+          void this.navigate(q.path);
+        });
+        frag.append(row);
+      }
+      frag.append(el('div', { class: 'fx-section-hd', role: 'presentation' }, 'This PC'));
+    }
     await build('/', 0, frag);
     tree.replaceChildren(frag);
   }

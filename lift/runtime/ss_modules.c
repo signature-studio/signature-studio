@@ -6,6 +6,7 @@
 #include "ss_modules.h"
 #include "ss_realmod.h"
 #include "ss_env.h"
+#include "ss_thread.h"
 
 /* Virtual module table (decision 0015). The handle of entry i is SS_MODULE_HANDLE_BASE +
  * SS_MODULE_HANDLE_STEP * (i + 1), so the order below fixes the handles: append new names at the
@@ -396,6 +397,7 @@ void ss_imp_ILFree(void)
 extern void ss_imp_NormalizeString(void) __attribute__((weak));
 extern void ss_imp_ILVideo_LoadBitmap(void) __attribute__((weak));
 extern void ss_imp_GlobalMemoryStatusEx(void) __attribute__((weak));
+extern void ss_imp_OleLoadPicture(void) __attribute__((weak));
 
 enum {
     RT_PROC_NORMALIZE_STRING = 0,
@@ -406,7 +408,8 @@ enum {
     RT_PROC_RET_ZERO = 5,
     RT_PROC_RET_E_NOTIMPL = 6,
     RT_PROC_DPI_CONTEXT = 7,
-    RT_PROC_FINAL_PATH = 8
+    RT_PROC_FINAL_PATH = 8,
+    RT_PROC_OLE_LOAD_PICTURE = 9
 };
 
 static void ss_rt_RtlCaptureStackBackTrace(void)
@@ -425,6 +428,7 @@ static uint64_t ss_rt_proc_lookup(const char *mod, const char *name)
         (strcmp(mod, "kernel32.dll") == 0 || strcmp(mod, "kernelbase.dll") == 0 || strcmp(mod, "ntdll.dll") == 0))
         return SS_RT_PROC_BASE + (uint64_t)RT_PROC_CAPTURE_STACK * SS_RT_PROC_STEP;
     if (strcmp(mod, "ilvideo_x64.dll") == 0) {
+        if (ss_thread_defer_slice) ss_thread_defer_slice();
         if (ss_imp_ILVideo_LoadBitmap != NULL && strcmp(name, "ILVideo_LoadBitmap") == 0)
             return SS_RT_PROC_BASE + (uint64_t)RT_PROC_ILVIDEO_LOAD_BITMAP * SS_RT_PROC_STEP;
         /* FLEngine's LoadILVideoLibrary (0x66d230) caches the non-NULL HMODULE before checking
@@ -469,6 +473,8 @@ static uint64_t ss_rt_proc_lookup(const char *mod, const char *name)
     }
     if (strcmp(mod, "shell32.dll") == 0 && strcmp(name, "SHOpenFolderAndSelectItems") == 0)
         return SS_RT_PROC_BASE + (uint64_t)RT_PROC_RET_E_NOTIMPL * SS_RT_PROC_STEP;
+    if (ss_imp_OleLoadPicture != NULL && strcmp(mod, "oleaut32.dll") == 0 && strcmp(name, "OleLoadPicture") == 0)
+        return SS_RT_PROC_BASE + (uint64_t)RT_PROC_OLE_LOAD_PICTURE * SS_RT_PROC_STEP;
     return 0;
 }
 
@@ -508,6 +514,10 @@ int ss_modules_try_proc(uint64_t va)
     case RT_PROC_FINAL_PATH:
         ss_set_last_error(1u); /* ERROR_INVALID_FUNCTION */
         R[0] = 0;
+        return 1;
+    case RT_PROC_OLE_LOAD_PICTURE:
+        if (ss_imp_OleLoadPicture == NULL) return 0;
+        ss_imp_OleLoadPicture();
         return 1;
     default:
         return 0;

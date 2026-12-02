@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { parseRecord, RegJournal, REG_OP } from '../../src/engine/reg-journal.ts';
+import {
+  encodeRecord,
+  guestPathToOpfsParts,
+  isFileOp,
+  opfsPartsToGuestPath,
+  parseRecord,
+  RegJournal,
+  REG_OP,
+} from '../../src/engine/reg-journal.ts';
 
 // the records as lift/runtime/ss_reg.c writes them (reg_journal): u8 op | u32 key bytes | key | u32 name bytes | name | u32 type | u32 data bytes | data
 const u16 = (s: string): number[] => {
@@ -110,7 +118,7 @@ describe('reg-journal: the state the records make', () => {
     const j = new RegJournal();
     const whole = rec(REG_OP.key, 'A');
     const part = rec(REG_OP.key, 'B').slice(0, 5);
-    expect(j.load(cat(whole, part))).toEqual({ records: 1, dropped: 5 });
+    expect(j.load(cat(whole, part))).toEqual({ records: 1, dropped: 5, skipped: 0 });
     expect(j.image()).toEqual(whole);
   });
 
@@ -127,45 +135,44 @@ describe('reg-journal: the state the records make', () => {
   });
 });
 
-describe("reg-journal: the user's files (Issue #1385)", () => {
-  it('refuses data on a directory or a deletion, and takes data on a file', () => {
+describe('reg-journal: profile file records and Windows <-> OPFS path mapping', () => {
+  it('refuses data on a directory or a deletion, and preserves data payload on filePut', () => {
     expect(parseRecord(rec(REG_OP.dirMake, 'C:\\A', '', 0, [1]), 0)).toBeNull();
     expect(parseRecord(rec(REG_OP.fileDel, 'C:\\A', '', 0, [1]), 0)).toBeNull();
-    const f = rec(REG_OP.filePut, 'C:\\A\\f', '', 0, [1, 2]);
-    expect(parseRecord(f, 0)?.end).toBe(f.length);
+    const f = rec(REG_OP.filePut, 'C:\\Users\\user\\Documents\\a.txt', '', 0, [1, 2]);
+    const parsed = parseRecord(f, 0);
+    expect(parsed?.end).toBe(f.length);
+    expect(parsed?.data).toEqual(Uint8Array.from([1, 2]));
+    expect(isFileOp(REG_OP.filePut)).toBe(true);
+    expect(isFileOp(REG_OP.value)).toBe(false);
   });
 
-  it('keeps the last content of a file (paths compare without regard to ASCII case) and the directories made', () => {
+  it('keeps only HKCU registry ops in RegJournal and reports skipped file ops for immediate compaction', () => {
     const j = new RegJournal();
+    const regVal = rec(REG_OP.value, 'Software\\Example', 'Theme', 1, [...u16('Ash'), 0, 0]);
     const dir = rec(REG_OP.dirMake, 'C:\\Users\\user\\Documents');
-    const first = rec(REG_OP.filePut, 'C:\\Users\\user\\Documents\\a.scr', '', 0, [1, 2]);
-    const last = rec(REG_OP.filePut, 'c:\\users\\user\\documents\\A.scr', '', 0, [3]);
-    j.load(cat(dir, first, last));
-    expect(j.image()).toEqual(cat(dir, last));
-    expect(j.liveBytes).toBe(dir.length + last.length);
+    const file = rec(REG_OP.filePut, 'C:\\Users\\user\\Documents\\a.scr', '', 0, [1, 2]);
+    expect(j.load(cat(regVal, dir, file))).toEqual({ records: 1, dropped: 0, skipped: 2 });
+    expect(j.image()).toEqual(regVal);
+    expect(j.liveBytes).toBe(regVal.length);
   });
 
-  it('a deletion takes the file, or the directory tree, out, and not another path that starts the same', () => {
-    const j = new RegJournal();
-    j.load(
-      cat(
-        rec(REG_OP.filePut, 'C:\\Users\\user\\X\\f', '', 0, [1]),
-        rec(REG_OP.filePut, 'C:\\Users\\user\\Xy\\g', '', 0, [2]),
-        rec(REG_OP.dirMake, 'C:\\Users\\user\\X\\sub'),
-        rec(REG_OP.fileDel, 'C:\\Users\\user\\X'),
-      ),
-    );
-    expect(ops(j.image())).toEqual([REG_OP.filePut]);
-    expect(parseRecord(j.image(), 0)?.key).toBe('C:\\Users\\user\\Xy\\g');
-  });
-
-  it('a deleted file is gone from the image, and the image loads back to the same records', () => {
-    const j = new RegJournal();
-    const kept = rec(REG_OP.filePut, 'C:\\Users\\user\\k', '', 0, [9]);
-    j.load(cat(rec(REG_OP.filePut, 'C:\\Users\\user\\d', '', 0, [1]), kept, rec(REG_OP.fileDel, 'C:\\Users\\user\\d')));
-    expect(j.image()).toEqual(kept);
-    const again = new RegJournal();
-    again.load(j.image());
-    expect(again.image()).toEqual(kept);
+  it('maps C:\\... paths cleanly to OPFS segments and rejects traversal, /ss, or probe files', () => {
+    expect(guestPathToOpfsParts('C:\\Users\\user\\Documents\\Image-Line\\Fruity Convolver\\Data')).toEqual([
+      'Users',
+      'user',
+      'Documents',
+      'Image-Line',
+      'Fruity Convolver',
+      'Data',
+    ]);
+    expect(guestPathToOpfsParts('C:\\Projects\\beat.flp')).toEqual(['Projects', 'beat.flp']);
+    expect(opfsPartsToGuestPath(['Users', 'user', 'Documents'])).toBe('C:\\Users\\user\\Documents');
+    expect(guestPathToOpfsParts('C:\\ss\\state\\hkcu.log')).toBeNull();
+    expect(guestPathToOpfsParts('C:\\.ss-probe-1234')).toBeNull();
+    expect(guestPathToOpfsParts('C:\\Users\\..\\secret')).toBeNull();
+    expect(guestPathToOpfsParts('D:\\other')).toBeNull();
+    const encoded = encodeRecord(REG_OP.filePut, 'C:\\Users\\user\\a.bin', '', 0, Uint8Array.from([7, 8]));
+    expect(parseRecord(encoded, 0)?.data).toEqual(Uint8Array.from([7, 8]));
   });
 });

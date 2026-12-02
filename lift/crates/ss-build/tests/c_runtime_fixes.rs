@@ -1,0 +1,1793 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+const C_TEST_HARNESS: &str = r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_callback.h"
+#include "ss_com.h"
+#include "ss_gdc.h"
+#include "ss_ole.h"
+#include "ss_oleaut.h"
+#include "ss_vfs.h"
+#include "ss_wic.h"
+#include "ss_webview2.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define VT_EMPTY    0u
+#define VT_NULL     1u
+#define VT_I2       2u
+#define VT_I4       3u
+#define VT_R4       4u
+#define VT_R8       5u
+#define VT_BSTR     8u
+#define VT_DISPATCH 9u
+#define VT_BOOL     11u
+#define VT_UI1      17u
+#define VT_UI4      19u
+#define VT_BYREF    0x4000u
+
+#define VARIANT_ALPHABOOL 0x0002u
+
+#define WV_REPLY_HOST_SET 4u
+#define DISPATCH_PROPERTYPUT 4u
+#define DISPID_PROPERTYPUT (-3)
+
+/* ICoreWebView2Environment / Controller / View vtable slots matching ss_webview2.c. */
+#define ENV_SLOT_CREATE_CTRL 3u
+#define CTRL_SLOT_CLOSE      24u
+#define CTRL_SLOT_GET_VIEW   25u
+#define VIEW_SLOT_ADD_HOST   49u
+#define VIEW_SLOT_REM_HOST   50u
+
+/* IPicture vtable slots matching ss_wic.c. */
+#define PIC_SLOT_RELEASE     2u
+#define PIC_SLOT_GET_TYPE    5u
+#define PIC_SLOT_GET_WIDTH   6u
+#define PIC_SLOT_GET_HEIGHT  7u
+#define PIC_SLOT_RENDER      8u
+
+/* Guest pseudo-VAs for callbacks invoked via ss_call_guest / ss_call_guest_args. */
+enum {
+    GUEST_VA_STREAM_READ  = 0x100100,
+    GUEST_VA_ENV_ADDREF   = 0x100200,
+    GUEST_VA_ENV_RELEASE  = 0x100210,
+    GUEST_VA_ENV_INVOKE   = 0x100220,
+    GUEST_VA_CTRL_ADDREF  = 0x100300,
+    GUEST_VA_CTRL_RELEASE = 0x100310,
+    GUEST_VA_CTRL_INVOKE  = 0x100320,
+    GUEST_VA_DISP_ADDREF  = 0x100400,
+    GUEST_VA_DISP_RELEASE = 0x100410,
+    GUEST_VA_DISP_GETIDS  = 0x100420,
+    GUEST_VA_DISP_INVOKE  = 0x100430,
+};
+
+uint64_t R[16];
+static uint64_t g_stack[64];
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+int ss_vfs_file_info(const char *api, uint64_t h, const uint8_t **data, uint64_t *size,
+                     unsigned *can_read, unsigned *can_write)
+{
+    (void)api;
+    (void)h;
+    (void)data;
+    (void)size;
+    (void)can_read;
+    (void)can_write;
+    return 0;
+}
+
+void ss_imp_CoTaskMemAlloc(void)
+{
+    size_t n = (size_t)R[1];
+    R[0] = (uint64_t)(uintptr_t)calloc(1, n ? n : 1u);
+}
+
+/* ---- Guest COM stream & BMP decode / GDI blit hooks for ss_wic.c ---- */
+typedef struct {
+    uint64_t vtbl;
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+    int read_calls;
+} test_stream;
+
+static uint64_t test_stream_vtbl[4] = { 0, 0, 0, GUEST_VA_STREAM_READ };
+
+typedef struct {
+    int calls;
+    uint64_t hdc;
+    int32_t dx, dy, dw, dh;
+    uint32_t img_w, img_h;
+    int32_t sx, sy, sw, sh;
+    uint8_t px0[4];
+    uint8_t px_last[4];
+} blit_record;
+
+static blit_record g_blit;
+
+int ss_gdi_blit_bgra(uint64_t hdc, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                     const uint8_t *bgra, uint32_t img_w, uint32_t img_h,
+                     int32_t sx, int32_t sy, int32_t sw, int32_t sh)
+{
+    g_blit.calls++;
+    g_blit.hdc = hdc;
+    g_blit.dx = dx;
+    g_blit.dy = dy;
+    g_blit.dw = dw;
+    g_blit.dh = dh;
+    g_blit.img_w = img_w;
+    g_blit.img_h = img_h;
+    g_blit.sx = sx;
+    g_blit.sy = sy;
+    g_blit.sw = sw;
+    g_blit.sh = sh;
+    if (bgra && img_w > 0u && img_h > 0u) {
+        memcpy(g_blit.px0, bgra, 4u);
+        memcpy(g_blit.px_last, bgra + ((size_t)img_w * (size_t)img_h - 1u) * 4u, 4u);
+    }
+    return 1;
+}
+
+static uint16_t rd_u16le(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t rd_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void wr_u16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void wr_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/* Minimal real 24-bit uncompressed BMP decoder for ss_wic.c's OleLoadPicture decode hook. */
+int ss_rt_img_decode(const uint8_t *data, uint32_t len, uint32_t *w_out, uint32_t *h_out,
+                     uint32_t *fmt_out, uint8_t **px_out)
+{
+    if (!data || len < 54u || data[0] != 'B' || data[1] != 'M') return 0;
+    uint32_t off = rd_u32le(data + 10);
+    uint32_t hdr = rd_u32le(data + 14);
+    int32_t w = (int32_t)rd_u32le(data + 18);
+    int32_t h_raw = (int32_t)rd_u32le(data + 22);
+    uint16_t bpp = rd_u16le(data + 28);
+    uint32_t comp = rd_u32le(data + 30);
+    if (hdr < 40u || w <= 0 || h_raw == 0 || bpp != 24u || comp != 0u) return 0;
+    int top_down = h_raw < 0;
+    uint32_t h = (uint32_t)(top_down ? -h_raw : h_raw);
+    uint32_t row_stride = ((uint32_t)w * 3u + 3u) & ~3u;
+    if (off > len || (uint64_t)off + (uint64_t)row_stride * (uint64_t)h > (uint64_t)len) return 0;
+    uint8_t *bgra = malloc((size_t)w * (size_t)h * 4u);
+    if (!bgra) return 0;
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t src_y = top_down ? y : (h - 1u - y);
+        const uint8_t *sr = data + off + (size_t)src_y * (size_t)row_stride;
+        uint8_t *dr = bgra + (size_t)y * (size_t)w * 4u;
+        for (uint32_t x = 0; x < (uint32_t)w; x++) {
+            dr[x * 4u + 0u] = sr[x * 3u + 0u];
+            dr[x * 4u + 1u] = sr[x * 3u + 1u];
+            dr[x * 4u + 2u] = sr[x * 3u + 2u];
+            dr[x * 4u + 3u] = 0xFFu;
+        }
+    }
+    *w_out = (uint32_t)w;
+    *h_out = h;
+    *fmt_out = 3u; /* BMP */
+    *px_out = bgra;
+    return 1;
+}
+
+/* ---- WebView2 completion handlers, mock IDispatch, and JS poll queue ---- */
+typedef struct {
+    uint64_t vtbl;
+    uint64_t captured_obj;
+    int addref_calls;
+    int release_calls;
+    int invoke_calls;
+} wv_handler;
+
+static uint64_t env_handler_vtbl[4] = { 0, GUEST_VA_ENV_ADDREF, GUEST_VA_ENV_RELEASE, GUEST_VA_ENV_INVOKE };
+static uint64_t ctrl_handler_vtbl[4] = { 0, GUEST_VA_CTRL_ADDREF, GUEST_VA_CTRL_RELEASE, GUEST_VA_CTRL_INVOKE };
+
+typedef struct {
+    uint64_t vtbl;
+    int addref_calls;
+    int release_calls;
+    int getids_calls;
+    int invoke_calls;
+    char last_prop[64];
+    int32_t last_dispid;
+    uint32_t last_wflags;
+    uint32_t last_cargs;
+    uint32_t last_cnamed;
+    int32_t last_named_arg;
+    uint16_t last_vt;
+    int32_t last_i4;
+    double last_r8;
+    int16_t last_bool;
+    char last_str[64];
+    uint64_t bstr_live_during_invoke;
+} mock_dispatch;
+
+static uint64_t mock_disp_vtbl[7] = {
+    0,
+    GUEST_VA_DISP_ADDREF,
+    GUEST_VA_DISP_RELEASE,
+    0,
+    0,
+    GUEST_VA_DISP_GETIDS,
+    GUEST_VA_DISP_INVOKE,
+};
+
+typedef struct {
+    uint32_t cid;
+    uint32_t kind;
+    uint32_t seq;
+    char payload[256];
+} wv_reply_item;
+
+static wv_reply_item g_replies[16];
+static unsigned g_reply_head;
+static unsigned g_reply_tail;
+
+static void queue_reply(uint32_t cid, uint32_t kind, uint32_t seq, const char *payload)
+{
+    wv_reply_item *it = &g_replies[g_reply_tail % 16u];
+    it->cid = cid;
+    it->kind = kind;
+    it->seq = seq;
+    snprintf(it->payload, sizeof it->payload, "%s", payload);
+    g_reply_tail++;
+}
+
+void ss_js_wv2_op(uint32_t id, uint32_t op, uint32_t seq, const char *utf8, uint32_t len)
+{
+    (void)id;
+    (void)op;
+    (void)seq;
+    (void)utf8;
+    (void)len;
+}
+
+int ss_js_wv2_poll(uint32_t *meta_out, char *buf, uint32_t cap)
+{
+    if (g_reply_head >= g_reply_tail) return -1;
+    wv_reply_item *it = &g_replies[g_reply_head % 16u];
+    g_reply_head++;
+    size_t n = strlen(it->payload);
+    if (n >= cap) n = cap - 1u;
+    memcpy(buf, it->payload, n);
+    buf[n] = 0;
+    meta_out[0] = it->cid;
+    meta_out[1] = it->kind;
+    meta_out[2] = it->seq;
+    return (int)n;
+}
+
+static void read_utf16_ascii(uint64_t waddr, char *out, size_t cap)
+{
+    size_t i = 0;
+    while (i + 1u < cap) {
+        uint16_t c = (uint16_t)ss_ld(waddr + 2u * i, 2);
+        if (c == 0) break;
+        out[i++] = (char)(c & 0x7Fu);
+    }
+    out[i] = 0;
+}
+
+uint64_t ss_call_guest_args(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
+                            const uint64_t *extra, unsigned n_extra)
+{
+    switch (va) {
+    case GUEST_VA_STREAM_READ: {
+        test_stream *s = (test_stream *)(uintptr_t)rcx;
+        size_t avail = s->pos < s->len ? s->len - s->pos : 0u;
+        size_t req = (size_t)(uint32_t)r8;
+        size_t chunk = avail < req ? avail : req;
+        s->read_calls++;
+        if (chunk > 256u) chunk = 256u;
+        if (chunk > 0u) {
+            memcpy((void *)(uintptr_t)rdx, s->data + s->pos, chunk);
+            s->pos += chunk;
+        }
+        if (r9 != 0u) *(uint32_t *)(uintptr_t)r9 = (uint32_t)chunk;
+        return (s->pos >= s->len && chunk < req) ? 1u : 0u;
+    }
+    case GUEST_VA_ENV_ADDREF:
+    case GUEST_VA_CTRL_ADDREF: {
+        wv_handler *h = (wv_handler *)(uintptr_t)rcx;
+        return (uint64_t)(++h->addref_calls);
+    }
+    case GUEST_VA_ENV_RELEASE:
+    case GUEST_VA_CTRL_RELEASE: {
+        wv_handler *h = (wv_handler *)(uintptr_t)rcx;
+        h->release_calls++;
+        return 0;
+    }
+    case GUEST_VA_ENV_INVOKE:
+    case GUEST_VA_CTRL_INVOKE: {
+        wv_handler *h = (wv_handler *)(uintptr_t)rcx;
+        CHECK(rdx == 0u);
+        h->invoke_calls++;
+        h->captured_obj = r8;
+        return 0;
+    }
+    case GUEST_VA_DISP_ADDREF: {
+        mock_dispatch *d = (mock_dispatch *)(uintptr_t)rcx;
+        return (uint64_t)(++d->addref_calls);
+    }
+    case GUEST_VA_DISP_RELEASE: {
+        mock_dispatch *d = (mock_dispatch *)(uintptr_t)rcx;
+        d->release_calls++;
+        return 0;
+    }
+    case GUEST_VA_DISP_GETIDS: {
+        mock_dispatch *d = (mock_dispatch *)(uintptr_t)rcx;
+        uint64_t name_ptr;
+        int32_t dispid = -1;
+        CHECK(n_extra == 2u);
+        CHECK(r9 == 1u);
+        CHECK(extra[0] == 0x0400u);
+        name_ptr = ss_ld(r8, 8);
+        read_utf16_ascii(name_ptr, d->last_prop, sizeof d->last_prop);
+        d->getids_calls++;
+        if (strcmp(d->last_prop, "title") == 0) dispid = 101;
+        else if (strcmp(d->last_prop, "count") == 0) dispid = 102;
+        else if (strcmp(d->last_prop, "gain") == 0) dispid = 103;
+        else if (strcmp(d->last_prop, "active") == 0) dispid = 104;
+        else if (strcmp(d->last_prop, "muted") == 0) dispid = 105;
+        ss_st(extra[1], 4, (uint32_t)dispid);
+        return dispid >= 0 ? 0u : 0x80020006u;
+    }
+    case GUEST_VA_DISP_INVOKE: {
+        mock_dispatch *d = (mock_dispatch *)(uintptr_t)rcx;
+        uint64_t dp, rgvarg, rgnamed;
+        CHECK(n_extra == 5u);
+        CHECK(r9 == 0x0400u);
+        d->invoke_calls++;
+        d->last_dispid = (int32_t)(uint32_t)rdx;
+        d->last_wflags = (uint32_t)extra[0];
+        dp = extra[1];
+        rgvarg = ss_ld(dp + 0u, 8);
+        rgnamed = ss_ld(dp + 8u, 8);
+        d->last_cargs = (uint32_t)ss_ld(dp + 16u, 4);
+        d->last_cnamed = (uint32_t)ss_ld(dp + 20u, 4);
+        d->last_named_arg = (int32_t)(uint32_t)ss_ld(rgnamed, 4);
+        d->last_vt = (uint16_t)ss_ld(rgvarg + 0u, 2);
+        d->bstr_live_during_invoke = ss_oleaut_bstr_live();
+        d->last_i4 = 0;
+        d->last_r8 = 0.0;
+        d->last_bool = 0;
+        d->last_str[0] = 0;
+        if (d->last_vt == VT_BSTR) {
+            uint64_t bstr = ss_ld(rgvarg + 8u, 8);
+            CHECK(bstr != 0u);
+            read_utf16_ascii(bstr, d->last_str, sizeof d->last_str);
+        } else if (d->last_vt == VT_I4) {
+            d->last_i4 = (int32_t)(uint32_t)ss_ld(rgvarg + 8u, 4);
+        } else if (d->last_vt == VT_R8) {
+            uint64_t bits = ss_ld(rgvarg + 8u, 8);
+            memcpy(&d->last_r8, &bits, 8u);
+        } else if (d->last_vt == VT_BOOL) {
+            d->last_bool = (int16_t)(uint16_t)ss_ld(rgvarg + 8u, 2);
+        }
+        return 0;
+    }
+    default:
+        fprintf(stderr, "UNEXPECTED guest callback va=%#llx\n", (unsigned long long)va);
+        abort();
+    }
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    return ss_call_guest_args(va, rcx, rdx, r8, r9, NULL, 0u);
+}
+
+/* ---- Helpers for VariantChangeType tests ---- */
+typedef struct {
+    uint8_t bytes[24];
+} var_t;
+
+static void var_init(var_t *v)
+{
+    memset(v, 0, sizeof *v);
+    R[1] = (uint64_t)(uintptr_t)v;
+    ss_imp_VariantInit();
+}
+
+static void var_clear_ok(var_t *v)
+{
+    R[1] = (uint64_t)(uintptr_t)v;
+    ss_imp_VariantClear();
+    CHECK(R[0] == SS_HR_S_OK);
+}
+
+static void var_set_bool(var_t *v, int16_t b)
+{
+    var_init(v);
+    ss_st((uint64_t)(uintptr_t)v + 0u, 2, VT_BOOL);
+    ss_st((uint64_t)(uintptr_t)v + 8u, 2, (uint16_t)b);
+}
+
+static void var_set_r8(var_t *v, double d)
+{
+    uint64_t bits = 0;
+    memcpy(&bits, &d, 8u);
+    var_init(v);
+    ss_st((uint64_t)(uintptr_t)v + 0u, 2, VT_R8);
+    ss_st((uint64_t)(uintptr_t)v + 8u, 8, bits);
+}
+
+static void var_set_r4(var_t *v, float f)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &f, 4u);
+    var_init(v);
+    ss_st((uint64_t)(uintptr_t)v + 0u, 2, VT_R4);
+    ss_st((uint64_t)(uintptr_t)v + 8u, 4, bits);
+}
+
+static void var_set_bstr_utf16(var_t *v, const uint16_t *w, uint32_t n)
+{
+    uint64_t bstr;
+    var_init(v);
+    R[1] = (uint64_t)(uintptr_t)w;
+    R[2] = n;
+    ss_imp_SysAllocStringLen();
+    bstr = R[0];
+    CHECK(bstr != 0u);
+    ss_st((uint64_t)(uintptr_t)v + 0u, 2, VT_BSTR);
+    ss_st((uint64_t)(uintptr_t)v + 8u, 8, bstr);
+}
+
+static void var_set_bstr_ascii(var_t *v, const char *s)
+{
+    uint16_t buf[256];
+    size_t n = strlen(s);
+    CHECK(n < 256u);
+    for (size_t i = 0; i < n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+    var_set_bstr_utf16(v, buf, (uint32_t)n);
+}
+
+static uint32_t var_change_type(var_t *dst, const var_t *src, uint16_t flags, uint16_t vt)
+{
+    R[1] = (uint64_t)(uintptr_t)dst;
+    R[2] = (uint64_t)(uintptr_t)src;
+    R[8] = flags;
+    R[9] = vt;
+    ss_imp_VariantChangeType();
+    return (uint32_t)R[0];
+}
+
+static void check_bstr_eq(const var_t *v, const char *want)
+{
+    uint16_t vt = (uint16_t)ss_ld((uint64_t)(uintptr_t)v + 0u, 2);
+    uint64_t bstr = ss_ld((uint64_t)(uintptr_t)v + 8u, 8);
+    uint32_t bytes;
+    size_t want_n = strlen(want);
+    CHECK(vt == VT_BSTR);
+    CHECK(bstr != 0u);
+    bytes = (uint32_t)ss_ld(bstr - 4u, 4);
+    CHECK(bytes == (uint32_t)(want_n * 2u));
+    for (size_t i = 0; i < want_n; i++) {
+        CHECK((uint16_t)ss_ld(bstr + 2u * i, 2) == (uint16_t)(unsigned char)want[i]);
+    }
+    CHECK((uint16_t)ss_ld(bstr + 2u * want_n, 2) == 0u);
+}
+
+static void test_variant_change_type(void)
+{
+    var_t src, dst;
+
+    /* VT_BOOL(-1 / 0) -> VT_BSTR with wFlags=0 and VARIANT_ALPHABOOL (0x2). */
+    var_set_bool(&src, -1);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_BSTR) == SS_HR_S_OK);
+    check_bstr_eq(&dst, "-1");
+    var_clear_ok(&dst);
+
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, VARIANT_ALPHABOOL, VT_BSTR) == SS_HR_S_OK);
+    check_bstr_eq(&dst, "True");
+    var_clear_ok(&dst);
+    var_clear_ok(&src);
+
+    var_set_bool(&src, 0);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_BSTR) == SS_HR_S_OK);
+    check_bstr_eq(&dst, "0");
+    var_clear_ok(&dst);
+
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, VARIANT_ALPHABOOL, VT_BSTR) == SS_HR_S_OK);
+    check_bstr_eq(&dst, "False");
+    var_clear_ok(&dst);
+    var_clear_ok(&src);
+
+    /* Unsupported flags (0x0010 VARIANT_LOCALBOOL and 0x0100) return E_INVALIDARG. */
+    var_set_bool(&src, -1);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0x0010u, VT_BSTR) == SS_HR_E_INVALIDARG);
+    CHECK(var_change_type(&dst, &src, 0x0100u, VT_BSTR) == SS_HR_E_INVALIDARG);
+    var_clear_ok(&src);
+
+    /* NaN, +Inf, -Inf -> integer, float, bool, and BSTR return DISP_E_OVERFLOW. */
+    const double non_finite[3] = { (double)NAN, (double)INFINITY, -(double)INFINITY };
+    const uint16_t nf_targets[4] = { VT_I4, VT_R4, VT_BOOL, VT_BSTR };
+    for (size_t i = 0; i < 3; i++) {
+        var_set_r8(&src, non_finite[i]);
+        for (size_t j = 0; j < 4; j++) {
+            var_init(&dst);
+            CHECK(var_change_type(&dst, &src, 0u, nf_targets[j]) == SS_HR_DISP_E_OVERFLOW);
+        }
+        var_clear_ok(&src);
+    }
+    var_set_r4(&src, (float)NAN);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_BSTR) == SS_HR_DISP_E_OVERFLOW);
+    CHECK(var_change_type(&dst, &src, 0u, VT_R8) == SS_HR_DISP_E_OVERFLOW);
+    var_clear_ok(&src);
+
+    var_set_r4(&src, (float)INFINITY);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_BSTR) == SS_HR_DISP_E_OVERFLOW);
+    var_clear_ok(&src);
+
+    /* Out-of-range doubles return DISP_E_OVERFLOW. */
+    var_set_r8(&src, 1e20);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_I4) == SS_HR_DISP_E_OVERFLOW);
+    var_clear_ok(&src);
+
+    var_set_r8(&src, -1.0);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_UI4) == SS_HR_DISP_E_OVERFLOW);
+    var_clear_ok(&src);
+
+    var_set_r8(&src, 300.0);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_UI1) == SS_HR_DISP_E_OVERFLOW);
+    var_clear_ok(&src);
+
+    var_set_r8(&src, 1e40);
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_R4) == SS_HR_DISP_E_OVERFLOW);
+    var_clear_ok(&src);
+
+    /* Banker's rounding to nearest even. */
+    const struct { double in; int32_t want; } round_cases[4] = {
+        { 1.6, 2 },
+        { -1.6, -2 },
+        { 2.5, 2 },
+        { 3.5, 4 },
+    };
+    for (size_t i = 0; i < 4; i++) {
+        var_set_r8(&src, round_cases[i].in);
+        var_init(&dst);
+        CHECK(var_change_type(&dst, &src, 0u, VT_I4) == SS_HR_S_OK);
+        CHECK((uint16_t)ss_ld((uint64_t)(uintptr_t)&dst + 0u, 2) == VT_I4);
+        CHECK((int32_t)(uint32_t)ss_ld((uint64_t)(uintptr_t)&dst + 8u, 4) == round_cases[i].want);
+        var_clear_ok(&dst);
+        var_clear_ok(&src);
+    }
+
+    /* Non-ASCII BSTR ("12\u00e9"), over-length BSTR (130 '1's), empty BSTR (""), and garbage BSTR ("abc"). */
+    {
+        const uint16_t non_ascii[3] = { '1', '2', 0x00E9u };
+        var_set_bstr_utf16(&src, non_ascii, 3u);
+        var_init(&dst);
+        CHECK(var_change_type(&dst, &src, 0u, VT_I4) == SS_HR_DISP_E_TYPEMISMATCH);
+        var_clear_ok(&src);
+    }
+    {
+        uint16_t long_ones[130];
+        for (size_t i = 0; i < 130; i++) long_ones[i] = '1';
+        var_set_bstr_utf16(&src, long_ones, 130u);
+        var_init(&dst);
+        CHECK(var_change_type(&dst, &src, 0u, VT_I4) == SS_HR_DISP_E_TYPEMISMATCH);
+        var_clear_ok(&src);
+    }
+    var_set_bstr_ascii(&src, "");
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_I4) == SS_HR_DISP_E_TYPEMISMATCH);
+    CHECK(var_change_type(&dst, &src, 0u, VT_R8) == SS_HR_DISP_E_TYPEMISMATCH);
+    CHECK(var_change_type(&dst, &src, 0u, VT_BOOL) == SS_HR_DISP_E_TYPEMISMATCH);
+    /* Same-type empty BSTR -> VT_BSTR still succeeds. */
+    CHECK(var_change_type(&dst, &src, 0u, VT_BSTR) == SS_HR_S_OK);
+    check_bstr_eq(&dst, "");
+    var_clear_ok(&dst);
+    var_clear_ok(&src);
+
+    var_set_bstr_ascii(&src, "abc");
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_I4) == SS_HR_DISP_E_TYPEMISMATCH);
+    var_clear_ok(&src);
+
+    /* Valid BSTR coercions ("42" -> VT_I4, " true " -> VT_BOOL, " false\t" -> VT_BOOL, "-3.5" -> VT_R4). */
+    var_set_bstr_ascii(&src, "42");
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_I4) == SS_HR_S_OK);
+    CHECK((uint16_t)ss_ld((uint64_t)(uintptr_t)&dst + 0u, 2) == VT_I4);
+    CHECK((int32_t)(uint32_t)ss_ld((uint64_t)(uintptr_t)&dst + 8u, 4) == 42);
+    var_clear_ok(&dst);
+    var_clear_ok(&src);
+
+    var_set_bstr_ascii(&src, " true ");
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_BOOL) == SS_HR_S_OK);
+    CHECK((uint16_t)ss_ld((uint64_t)(uintptr_t)&dst + 0u, 2) == VT_BOOL);
+    CHECK((int16_t)(uint16_t)ss_ld((uint64_t)(uintptr_t)&dst + 8u, 2) == -1);
+    var_clear_ok(&dst);
+    var_clear_ok(&src);
+
+    var_set_bstr_ascii(&src, " FALSE\t");
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_BOOL) == SS_HR_S_OK);
+    CHECK((uint16_t)ss_ld((uint64_t)(uintptr_t)&dst + 0u, 2) == VT_BOOL);
+    CHECK((int16_t)(uint16_t)ss_ld((uint64_t)(uintptr_t)&dst + 8u, 2) == 0);
+    var_clear_ok(&dst);
+    var_clear_ok(&src);
+
+    var_set_bstr_ascii(&src, "-3.5");
+    var_init(&dst);
+    CHECK(var_change_type(&dst, &src, 0u, VT_R4) == SS_HR_S_OK);
+    CHECK((uint16_t)ss_ld((uint64_t)(uintptr_t)&dst + 0u, 2) == VT_R4);
+    {
+        uint32_t bits = (uint32_t)ss_ld((uint64_t)(uintptr_t)&dst + 8u, 4);
+        float f = 0.0f;
+        memcpy(&f, &bits, 4u);
+        CHECK(f == -3.5f);
+    }
+    var_clear_ok(&dst);
+    var_clear_ok(&src);
+
+    /* VT_BYREF | VT_I4 dereferences and coerces to VT_BSTR ("123"). */
+    {
+        int32_t byref_val = 123;
+        var_init(&src);
+        ss_st((uint64_t)(uintptr_t)&src + 0u, 2, VT_BYREF | VT_I4);
+        ss_st((uint64_t)(uintptr_t)&src + 8u, 8, (uint64_t)(uintptr_t)&byref_val);
+        var_init(&dst);
+        CHECK(var_change_type(&dst, &src, 0u, VT_BSTR) == SS_HR_S_OK);
+        check_bstr_eq(&dst, "123");
+        var_clear_ok(&dst);
+        var_clear_ok(&src);
+    }
+
+    CHECK(ss_oleaut_bstr_live() == 0u);
+}
+
+/* ---- OleLoadPicture + IPicture tests ---- */
+static uint32_t wic_vcall(uint64_t obj, unsigned slot)
+{
+    uint64_t vtbl = ss_ld(obj, 8);
+    uint64_t fn = ss_ld(vtbl + (uint64_t)slot * 8u, 8);
+    CHECK(ss_wic_try_slot(fn) == 1);
+    return (uint32_t)R[0];
+}
+
+static int32_t muldiv_i32(int32_t n, int32_t num, int32_t den)
+{
+    int64_t p = (int64_t)n * (int64_t)num;
+    int64_t q = p / den;
+    int64_t r = p % den;
+    if (2 * (r < 0 ? -r : r) >= den) q += (p < 0) ? -1 : 1;
+    return (int32_t)q;
+}
+
+static uint8_t *make_test_bmp24(uint32_t w, uint32_t h, size_t *out_len)
+{
+    uint32_t row_stride = (w * 3u + 3u) & ~3u;
+    uint32_t px_bytes = row_stride * h;
+    uint32_t total = 54u + px_bytes;
+    uint8_t *buf = calloc(1, total);
+    CHECK(buf != NULL);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    wr_u32le(buf + 2, total);
+    wr_u32le(buf + 10, 54u);
+    wr_u32le(buf + 14, 40u);
+    wr_u32le(buf + 18, w);
+    wr_u32le(buf + 22, h); /* bottom-up BMP */
+    wr_u16le(buf + 26, 1u);
+    wr_u16le(buf + 28, 24u);
+    wr_u32le(buf + 30, 0u);
+    wr_u32le(buf + 34, px_bytes);
+    /* Top-left pixel (x=0, y=0) sits in the last BMP row (src_y = h - 1). */
+    buf[54u + (size_t)(h - 1u) * row_stride + 0u] = 0x11u;
+    buf[54u + (size_t)(h - 1u) * row_stride + 1u] = 0x22u;
+    buf[54u + (size_t)(h - 1u) * row_stride + 2u] = 0x33u;
+    /* Bottom-right pixel (x=w-1, y=h-1) sits in BMP row 0. */
+    buf[54u + (size_t)(w - 1u) * 3u + 0u] = 0xAAu;
+    buf[54u + (size_t)(w - 1u) * 3u + 1u] = 0xBBu;
+    buf[54u + (size_t)(w - 1u) * 3u + 2u] = 0xCCu;
+    *out_len = total;
+    return buf;
+}
+
+static void test_ole_load_picture(void)
+{
+    static const uint8_t iid_ipicture[16] = {
+        0x80, 0x09, 0xF8, 0x7B, 0x32, 0xBF, 0x1A, 0x10,
+        0x8B, 0xBB, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB,
+    };
+    const uint32_t w = 64u, h = 48u;
+    size_t bmp_len = 0;
+    uint8_t *bmp = make_test_bmp24(w, h, &bmp_len);
+    test_stream stm;
+    uint64_t pic = 0;
+    uint16_t pic_type = 0;
+    int32_t hm_w = 0, hm_h = 0;
+
+    memset(&stm, 0, sizeof stm);
+    stm.vtbl = (uint64_t)(uintptr_t)test_stream_vtbl;
+    stm.data = bmp;
+    stm.len = bmp_len;
+
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = (uint64_t)(uintptr_t)&pic;
+    R[1] = (uint64_t)(uintptr_t)&stm;
+    R[2] = (uint64_t)bmp_len;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = 0u;
+    R[9] = (uint64_t)(uintptr_t)iid_ipicture;
+    ss_imp_OleLoadPicture();
+    CHECK(R[0] == SS_HR_S_OK);
+    CHECK(pic != 0u);
+    CHECK(stm.read_calls > 1);
+
+    /* get_Type == 1 (PICTYPE_BITMAP). */
+    R[1] = pic;
+    R[2] = (uint64_t)(uintptr_t)&pic_type;
+    CHECK(wic_vcall(pic, PIC_SLOT_GET_TYPE) == SS_HR_S_OK);
+    CHECK(pic_type == 1u);
+
+    /* get_Width / get_Height positive HIMETRIC values whose MulDiv & MM_HIMETRIC inverse match exact dimensions. */
+    R[1] = pic;
+    R[2] = (uint64_t)(uintptr_t)&hm_w;
+    CHECK(wic_vcall(pic, PIC_SLOT_GET_WIDTH) == SS_HR_S_OK);
+    R[1] = pic;
+    R[2] = (uint64_t)(uintptr_t)&hm_h;
+    CHECK(wic_vcall(pic, PIC_SLOT_GET_HEIGHT) == SS_HR_S_OK);
+    CHECK(hm_w > 0 && hm_h > 0);
+    CHECK(muldiv_i32(hm_w, SS_GDC_LOGPIXELSX, 2540) == (int32_t)w);
+    CHECK(muldiv_i32(hm_h, SS_GDC_LOGPIXELSY, 2540) == (int32_t)h);
+    CHECK(muldiv_i32(hm_w, SS_GDC_HORZRES, SS_GDC_HORZSIZE * 100) == (int32_t)w);
+    CHECK(muldiv_i32(hm_h, SS_GDC_VERTRES, SS_GDC_VERTSIZE * 100) == (int32_t)h);
+
+    /* IPicture::Render with standard inverted cySrc = -hm_h calls ss_gdi_blit_bgra with sx=0, sy=0, sw=w, sh=h. */
+    memset(&g_blit, 0, sizeof g_blit);
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = w;
+    g_stack[6] = h;
+    g_stack[7] = 0u;
+    g_stack[8] = (uint64_t)(uint32_t)hm_h;
+    g_stack[9] = (uint64_t)(uint32_t)hm_w;
+    g_stack[10] = (uint64_t)(uint32_t)(-hm_h);
+    g_stack[11] = 0u;
+    R[1] = pic;
+    R[2] = 0x1234u;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = 10u;
+    R[9] = 20u;
+    CHECK(wic_vcall(pic, PIC_SLOT_RENDER) == SS_HR_S_OK);
+    CHECK(g_blit.calls == 1);
+    CHECK(g_blit.hdc == 0x1234u);
+    CHECK(g_blit.dx == 10 && g_blit.dy == 20 && g_blit.dw == (int32_t)w && g_blit.dh == (int32_t)h);
+    CHECK(g_blit.img_w == w && g_blit.img_h == h);
+    CHECK(g_blit.sx == 0 && g_blit.sy == 0 && g_blit.sw == (int32_t)w && g_blit.sh == (int32_t)h);
+    CHECK(g_blit.px0[0] == 0x11u && g_blit.px0[1] == 0x22u && g_blit.px0[2] == 0x33u && g_blit.px0[3] == 0xFFu);
+    CHECK(g_blit.px_last[0] == 0xAAu && g_blit.px_last[1] == 0xBBu && g_blit.px_last[2] == 0xCCu && g_blit.px_last[3] == 0xFFu);
+
+    /* IPicture::Render with positive cySrc yielding sh == 0 returns E_INVALIDARG and does NOT blit. */
+    memset(&g_blit, 0, sizeof g_blit);
+    g_stack[7] = 0u;
+    g_stack[8] = (uint64_t)(uint32_t)hm_h;
+    g_stack[9] = (uint64_t)(uint32_t)hm_w;
+    g_stack[10] = (uint64_t)(uint32_t)hm_h;
+    R[1] = pic;
+    R[2] = 0x1234u;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = 0u;
+    R[9] = 0u;
+    CHECK(wic_vcall(pic, PIC_SLOT_RENDER) == SS_HR_E_INVALIDARG);
+    CHECK(g_blit.calls == 0);
+
+    /* IPicture::Render with positive cySrc yielding sh < 0 also returns E_INVALIDARG and does NOT blit. */
+    g_stack[8] = 0u;
+    g_stack[10] = (uint64_t)(uint32_t)hm_h;
+    R[1] = pic;
+    R[2] = 0x1234u;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    CHECK(wic_vcall(pic, PIC_SLOT_RENDER) == SS_HR_E_INVALIDARG);
+    CHECK(g_blit.calls == 0);
+
+    /* Release() frees the picture cleanly (refcount drops to 0). */
+    R[1] = pic;
+    CHECK(wic_vcall(pic, PIC_SLOT_RELEASE) == 0u);
+    free(bmp);
+}
+
+/* ---- WebView2 AddHostObjectToScript + wv_dispatch_host_set tests ---- */
+static uint32_t wv2_vcall(uint64_t obj, unsigned slot)
+{
+    uint64_t vtbl = ss_ld(obj, 8);
+    uint64_t fn = ss_ld(vtbl + (uint64_t)slot * 8u, 8);
+    CHECK(ss_wv2_try_slot(fn) == 1);
+    return (uint32_t)R[0];
+}
+
+static void test_webview2_host_object(void)
+{
+    wv_handler env_h, ctrl_a_h, ctrl_b_h;
+    uint64_t env_obj = 0, ctrl_a = 0, ctrl_b = 0, view_a = 0, view_b = 0;
+    mock_dispatch disp;
+    var_t host_var;
+    const uint16_t host_name[] = { 'b', 'r', 'i', 'd', 'g', 'e', 0 };
+
+    memset(&env_h, 0, sizeof env_h);
+    memset(&ctrl_a_h, 0, sizeof ctrl_a_h);
+    memset(&ctrl_b_h, 0, sizeof ctrl_b_h);
+    memset(&disp, 0, sizeof disp);
+    env_h.vtbl = (uint64_t)(uintptr_t)env_handler_vtbl;
+    ctrl_a_h.vtbl = (uint64_t)(uintptr_t)ctrl_handler_vtbl;
+    ctrl_b_h.vtbl = (uint64_t)(uintptr_t)ctrl_handler_vtbl;
+    disp.vtbl = (uint64_t)(uintptr_t)mock_disp_vtbl;
+
+    /* Create ICoreWebView2Environment. */
+    R[1] = (uint64_t)(uintptr_t)&env_h;
+    ss_imp_CreateCoreWebView2Environment();
+    CHECK(R[0] == SS_HR_S_OK);
+    ss_wv2_pump();
+    CHECK(env_h.invoke_calls == 1 && env_h.captured_obj != 0u);
+    env_obj = env_h.captured_obj;
+
+    /* Create Controller A (id = 1) and Controller B (id = 2). */
+    R[1] = env_obj;
+    R[2] = 0x1000u;
+    R[8] = (uint64_t)(uintptr_t)&ctrl_a_h;
+    CHECK(wv2_vcall(env_obj, ENV_SLOT_CREATE_CTRL) == SS_HR_S_OK);
+
+    R[1] = env_obj;
+    R[2] = 0x2000u;
+    R[8] = (uint64_t)(uintptr_t)&ctrl_b_h;
+    CHECK(wv2_vcall(env_obj, ENV_SLOT_CREATE_CTRL) == SS_HR_S_OK);
+
+    ss_wv2_pump();
+    CHECK(ctrl_a_h.invoke_calls == 1 && ctrl_a_h.captured_obj != 0u);
+    CHECK(ctrl_b_h.invoke_calls == 1 && ctrl_b_h.captured_obj != 0u);
+    ctrl_a = ctrl_a_h.captured_obj;
+    ctrl_b = ctrl_b_h.captured_obj;
+
+    /* Obtain ICoreWebView2 for both controllers. */
+    R[1] = ctrl_a;
+    R[2] = (uint64_t)(uintptr_t)&view_a;
+    CHECK(wv2_vcall(ctrl_a, CTRL_SLOT_GET_VIEW) == SS_HR_S_OK);
+    CHECK(view_a != 0u);
+
+    R[1] = ctrl_b;
+    R[2] = (uint64_t)(uintptr_t)&view_b;
+    CHECK(wv2_vcall(ctrl_b, CTRL_SLOT_GET_VIEW) == SS_HR_S_OK);
+    CHECK(view_b != 0u);
+
+    /* Register mock IDispatch on controller A -> calls AddRef. */
+    var_init(&host_var);
+    ss_st((uint64_t)(uintptr_t)&host_var + 0u, 2, VT_DISPATCH);
+    ss_st((uint64_t)(uintptr_t)&host_var + 8u, 8, (uint64_t)(uintptr_t)&disp);
+    R[1] = view_a;
+    R[2] = (uint64_t)(uintptr_t)host_name;
+    R[8] = (uint64_t)(uintptr_t)&host_var;
+    CHECK(wv2_vcall(view_a, VIEW_SLOT_ADD_HOST) == SS_HR_S_OK);
+    CHECK(disp.addref_calls == 1);
+    CHECK(disp.release_calls == 0);
+
+    /* String property set on controller A (cid = 1). */
+    queue_reply(1u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"title\",\"v\":\"hello\"}");
+    ss_wv2_pump();
+    CHECK(disp.getids_calls == 1);
+    CHECK(disp.invoke_calls == 1);
+    CHECK(strcmp(disp.last_prop, "title") == 0);
+    CHECK(disp.last_dispid == 101);
+    CHECK(disp.last_wflags == DISPATCH_PROPERTYPUT);
+    CHECK(disp.last_cargs == 1u && disp.last_cnamed == 1u);
+    CHECK(disp.last_named_arg == DISPID_PROPERTYPUT);
+    CHECK(disp.last_vt == VT_BSTR);
+    CHECK(strcmp(disp.last_str, "hello") == 0);
+    CHECK(disp.bstr_live_during_invoke == 1u);
+    CHECK(ss_oleaut_bstr_live() == 0u);
+
+    /* Integer number property set on controller A. */
+    queue_reply(1u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"count\",\"v\":42}");
+    ss_wv2_pump();
+    CHECK(disp.getids_calls == 2 && disp.invoke_calls == 2);
+    CHECK(disp.last_dispid == 102);
+    CHECK(disp.last_wflags == DISPATCH_PROPERTYPUT);
+    CHECK(disp.last_cargs == 1u && disp.last_cnamed == 1u && disp.last_named_arg == DISPID_PROPERTYPUT);
+    CHECK(disp.last_vt == VT_I4 && disp.last_i4 == 42);
+
+    /* Floating-point number property set on controller A. */
+    queue_reply(1u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"gain\",\"v\":0.75}");
+    ss_wv2_pump();
+    CHECK(disp.getids_calls == 3 && disp.invoke_calls == 3);
+    CHECK(disp.last_dispid == 103);
+    CHECK(disp.last_wflags == DISPATCH_PROPERTYPUT);
+    CHECK(disp.last_cargs == 1u && disp.last_cnamed == 1u && disp.last_named_arg == DISPID_PROPERTYPUT);
+    CHECK(disp.last_vt == VT_R8 && disp.last_r8 == 0.75);
+
+    /* Bool true / false property sets on controller A. */
+    queue_reply(1u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"active\",\"v\":true}");
+    ss_wv2_pump();
+    CHECK(disp.getids_calls == 4 && disp.invoke_calls == 4);
+    CHECK(disp.last_dispid == 104);
+    CHECK(disp.last_wflags == DISPATCH_PROPERTYPUT);
+    CHECK(disp.last_cargs == 1u && disp.last_cnamed == 1u && disp.last_named_arg == DISPID_PROPERTYPUT);
+    CHECK(disp.last_vt == VT_BOOL && disp.last_bool == -1);
+
+    queue_reply(1u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"muted\",\"v\":false}");
+    ss_wv2_pump();
+    CHECK(disp.getids_calls == 5 && disp.invoke_calls == 5);
+    CHECK(disp.last_dispid == 105);
+    CHECK(disp.last_wflags == DISPATCH_PROPERTYPUT);
+    CHECK(disp.last_cargs == 1u && disp.last_cnamed == 1u && disp.last_named_arg == DISPID_PROPERTYPUT);
+    CHECK(disp.last_vt == VT_BOOL && disp.last_bool == 0);
+
+    /* Strict per-controller isolation: controller B (cid = 2) has NO host object registered. */
+    queue_reply(2u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"title\",\"v\":\"cross\"}");
+    queue_reply(99u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"title\",\"v\":\"unknown\"}");
+    ss_wv2_pump();
+    CHECK(disp.getids_calls == 5);
+    CHECK(disp.invoke_calls == 5);
+
+    /* RemoveHostObjectFromScript releases IDispatch and stops further dispatch. */
+    R[1] = view_a;
+    R[2] = (uint64_t)(uintptr_t)host_name;
+    CHECK(wv2_vcall(view_a, VIEW_SLOT_REM_HOST) == SS_HR_S_OK);
+    CHECK(disp.release_calls == 1);
+
+    queue_reply(1u, WV_REPLY_HOST_SET, 0u, "{\"h\":\"bridge\",\"p\":\"title\",\"v\":\"after_remove\"}");
+    ss_wv2_pump();
+    CHECK(disp.getids_calls == 5 && disp.invoke_calls == 5);
+
+    /* Re-register on controller A, then controller Close() must Release IDispatch cleanly. */
+    R[1] = view_a;
+    R[2] = (uint64_t)(uintptr_t)host_name;
+    R[8] = (uint64_t)(uintptr_t)&host_var;
+    CHECK(wv2_vcall(view_a, VIEW_SLOT_ADD_HOST) == SS_HR_S_OK);
+    CHECK(disp.addref_calls == 2);
+
+    R[1] = ctrl_a;
+    CHECK(wv2_vcall(ctrl_a, CTRL_SLOT_CLOSE) == SS_HR_S_OK);
+    CHECK(disp.release_calls == 2);
+
+    R[1] = ctrl_b;
+    CHECK(wv2_vcall(ctrl_b, CTRL_SLOT_CLOSE) == SS_HR_S_OK);
+
+    CHECK(ss_oleaut_bstr_live() == 0u);
+}
+
+int main(int argc, char **argv)
+{
+    const char *suite = argc > 1 ? argv[1] : "all";
+    if (strcmp(suite, "variant") == 0 || strcmp(suite, "all") == 0) {
+        test_variant_change_type();
+    }
+    if (strcmp(suite, "picture") == 0 || strcmp(suite, "all") == 0) {
+        test_ole_load_picture();
+    }
+    if (strcmp(suite, "webview2") == 0 || strcmp(suite, "all") == 0) {
+        test_webview2_host_object();
+    }
+    return 0;
+}
+"#;
+
+const C_MEMDC_CAPS_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_gdc.h"
+#include "ss_gdi.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+
+static int g_expect_stop;
+static jmp_buf g_stop_jmp;
+static char g_stop_api[64];
+static char g_stop_why[512];
+
+void ss_stop(const char *api, const char *why)
+{
+    if (g_expect_stop) {
+        snprintf(g_stop_api, sizeof g_stop_api, "%s", api ? api : "");
+        snprintf(g_stop_why, sizeof g_stop_why, "%s", why ? why : "");
+        longjmp(g_stop_jmp, 1);
+    }
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+int ss_win_api_trace_on(void)
+{
+    return 0;
+}
+
+static int32_t call_get_device_caps(uint64_t hdc, uint32_t idx)
+{
+    R[1] = hdc;
+    R[2] = idx;
+    ss_imp_GetDeviceCaps();
+    return (int32_t)(uint32_t)R[0];
+}
+
+int main(int argc, char **argv)
+{
+    int32_t want_dpi = argc > 1 ? (int32_t)strtol(argv[1], NULL, 10) : 96;
+    uint64_t screen_dc, mem_dc, bmp, old_bmp;
+
+    R[1] = 0;
+    ss_imp_GetDC();
+    screen_dc = R[0];
+    CHECK(screen_dc != 0u);
+
+    R[1] = 0;
+    ss_imp_CreateCompatibleDC();
+    mem_dc = R[0];
+    CHECK(mem_dc != 0u);
+
+    /* Default 1x1 monochrome placeholder bitmap selected into a fresh memory DC. */
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_BITSPIXEL) == 1);
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_PLANES) == 1);
+
+    /* Selecting a screen-compatible bitmap switches BITSPIXEL to 32 while keeping PLANES = 1. */
+    R[1] = screen_dc;
+    R[2] = 4u;
+    R[8] = 4u;
+    ss_imp_CreateCompatibleBitmap();
+    bmp = R[0];
+    CHECK(bmp != 0u);
+
+    R[1] = mem_dc;
+    R[2] = bmp;
+    ss_imp_SelectObject();
+    old_bmp = R[0];
+    CHECK(old_bmp != 0u);
+
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_BITSPIXEL) == SS_GDC_BITSPIXEL);
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_PLANES) == SS_GDC_PLANES);
+
+    /* LOGPIXELSX (88) and LOGPIXELSY (90) on a memory DC report the virtual screen DPI. */
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_LOGPIXELSX) == want_dpi);
+    CHECK(call_get_device_caps(mem_dc, SS_GDC_IDX_LOGPIXELSY) == want_dpi);
+    CHECK(call_get_device_caps(screen_dc, SS_GDC_IDX_LOGPIXELSX) == want_dpi);
+    CHECK(call_get_device_caps(screen_dc, SS_GDC_IDX_LOGPIXELSY) == want_dpi);
+
+    /* Unsupported index (8 = HORZRES) on a memory DC still stops by name. */
+    g_expect_stop = 1;
+    if (setjmp(g_stop_jmp) == 0) {
+        (void)call_get_device_caps(mem_dc, SS_GDC_IDX_HORZRES);
+        CHECK(0 && "expected ss_stop for index 8 of a memory DC");
+    }
+    g_expect_stop = 0;
+    CHECK(strcmp(g_stop_api, "GetDeviceCaps") == 0);
+    CHECK(strstr(g_stop_why, "index 8 of a memory DC") != NULL);
+
+    R[1] = mem_dc;
+    R[2] = old_bmp;
+    ss_imp_SelectObject();
+    R[1] = mem_dc;
+    ss_imp_DeleteDC();
+    CHECK(R[0] == 1u);
+    R[1] = bmp;
+    ss_imp_DeleteObject();
+    CHECK(R[0] == 1u);
+    R[1] = 0;
+    R[2] = screen_dc;
+    ss_imp_ReleaseDC();
+    CHECK(R[0] == 1u);
+    return 0;
+}
+"#;
+
+const C_ILVIDEO_WEAK_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+#include "ss_thread.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+static uint32_t g_last_err;
+static int g_load_bitmap_called;
+
+int ss_modules_try_proc(uint64_t va);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+void ss_imp_ILVideo_LoadBitmap(void)
+{
+    g_load_bitmap_called++;
+    R[0] = 1u;
+}
+
+static uint16_t *to_utf16(const char *s, uint16_t *buf, size_t cap)
+{
+    size_t n = strlen(s);
+    CHECK(n + 1u <= cap);
+    for (size_t i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+    return buf;
+}
+
+int main(void)
+{
+    uint16_t wpath[256];
+    uint64_t mod, proc_bmp, proc_open;
+
+    /* ss_thread.c is NOT linked here: ss_thread_defer_slice must resolve to NULL via weak linkage. */
+    CHECK(ss_thread_defer_slice == NULL);
+
+    to_utf16("C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ffmpeg\\x64\\ilvideo_x64.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    mod = R[0];
+    CHECK(mod != 0u);
+
+    R[1] = mod;
+    R[2] = (uint64_t)(uintptr_t)"ILVideo_LoadBitmap";
+    ss_imp_GetProcAddress();
+    proc_bmp = R[0];
+    CHECK(proc_bmp != 0u);
+    CHECK(ss_modules_try_proc(proc_bmp) == 1);
+    CHECK(g_load_bitmap_called == 1);
+
+    R[1] = mod;
+    R[2] = (uint64_t)(uintptr_t)"ILVideo_openFile";
+    ss_imp_GetProcAddress();
+    proc_open = R[0];
+    CHECK(proc_open != 0u);
+    CHECK(ss_modules_try_proc(proc_open) == 1);
+    CHECK(R[0] == 1u);
+
+    return 0;
+}
+"#;
+
+const C_ILVIDEO_THREAD_HARNESS: &str = r#"
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_dispatch.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_sse.h"
+#include "ss_x87.h"
+#include "ss_x87ctl.h"
+#include "ss_callback.h"
+#include "ss_sys.h"
+#include "ss_event.h"
+#include "ss_vfs.h"
+#include "ss_modules.h"
+#include "ss_load.h"
+#include "ss_thread.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+uint64_t R[16];
+ss_eflags FL;
+ss_xmm X[16];
+_Thread_local ss_f80 ss_x87_r[8];
+_Thread_local ss_x87_state ss_x87;
+
+static uint64_t g_stack[32];
+static uint32_t g_last_err;
+static uint64_t g_vclock_ticks = SS_CLOCK_START_MS * SS_TICKS_PER_MS;
+static unsigned g_cb_depth = 1u;
+static double g_now_ms = 50.0;
+
+extern int __real_pthread_mutex_unlock(pthread_mutex_t *m);
+
+void ss_stop(const char *api, const char *why)
+{
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    g_last_err = code;
+}
+
+size_t ss_w_len(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+uint16_t *ss_w_read_alloc(const char *api, uint64_t guest, size_t maxlen, size_t *len)
+{
+    const uint16_t *s = (const uint16_t *)(uintptr_t)guest;
+    size_t n = ss_w_len(s);
+    uint16_t *out;
+    if (n > maxlen) ss_stop(api, "too long");
+    out = (uint16_t *)malloc((n + 1u) * sizeof(uint16_t));
+    CHECK(out != NULL);
+    memcpy(out, s, (n + 1u) * sizeof(uint16_t));
+    if (len) *len = n;
+    return out;
+}
+
+uint64_t ss_call_guest(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9)
+{
+    (void)va;
+    (void)rcx;
+    (void)rdx;
+    (void)r8;
+    (void)r9;
+    return 0;
+}
+
+unsigned ss_callback_depth(void) { return g_cb_depth; }
+void ss_callback_depth_set(unsigned d) { g_cb_depth = d; }
+
+uint64_t ss_sys_clock_ticks(void) { return g_vclock_ticks; }
+void ss_sys_clock_advance_to(uint64_t ticks)
+{
+    if (ticks > g_vclock_ticks) g_vclock_ticks = ticks;
+}
+int ss_sys_cs_try_take(uint64_t addr, unsigned thread)
+{
+    (void)addr;
+    (void)thread;
+    return 1;
+}
+
+int ss_event_wait_state(uint64_t h, int consume)
+{
+    (void)h;
+    (void)consume;
+    return -1;
+}
+int ss_event_wait_os(uint64_t h, uint32_t ms)
+{
+    (void)h;
+    (void)ms;
+    return -1;
+}
+uint32_t *ss_event_multi_futex(uint32_t **waiters_out)
+{
+    if (waiters_out) *waiters_out = NULL;
+    return NULL;
+}
+
+void ss_vfs_add_close_hook(int (*hook)(uint64_t h)) { (void)hook; }
+
+void ss_imp_VirtualAlloc(void)
+{
+    size_t sz = (size_t)R[2];
+    R[0] = (uint64_t)(uintptr_t)calloc(1, sz ? sz : 4096u);
+}
+
+void ss_imp_VirtualFree(void)
+{
+    R[0] = 1u;
+}
+
+void ss_imp_ILVideo_LoadBitmap(void)
+{
+    R[0] = 1u;
+}
+
+double ss_audio_now_ms(void)
+{
+    return g_now_ms;
+}
+
+int ss_audio_paced(void)
+{
+    return 1;
+}
+
+static uint16_t *to_utf16(const char *s, uint16_t *buf, size_t cap)
+{
+    size_t n = strlen(s);
+    CHECK(n + 1u <= cap);
+    for (size_t i = 0; i <= n; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+    return buf;
+}
+
+int main(void)
+{
+    static const char *const ilvideo_exports[21] = {
+        "ILVideo_LoadBitmap",
+        "ILVideo_openFile",
+        "ILVideo_encoderOpenFile",
+        "ILVideo_createDecoder",
+        "ILVideo_destroyDecoder",
+        "ILVideo_closeFile",
+        "ILVideo_startDecoder",
+        "ILVideo_stopDecoder",
+        "ILVideo_setPlaybackPosition",
+        "ILVideo_getPlaybackPosition",
+        "ILVideo_isDecoderRunning",
+        "ILVideo_getDLLVersion",
+        "ILVideo_getSMPTETimecode",
+        "ILVideo_isSeeking",
+        "ILVideo_SetOptimalResolution",
+        "ILVideo_hasReachedEnd",
+        "ILVideo_createEncoder",
+        "ILVideo_destroyEncoder",
+        "ILVideo_encoderCloseFile",
+        "ILVideo_SaveBitmap",
+        "ILVideo_GetAudioDuration",
+    };
+    uint16_t wpath[256];
+    uint64_t th, k32, ilv;
+    ss_preempt_stats st;
+
+    CHECK(ss_thread_defer_slice != NULL);
+
+    /* Before CreateThread (preempt_armed == 0), ss_thread_defer_slice() is a no-op. */
+    CHECK(ss_progress_limit == UINT64_MAX);
+    CHECK(ss_loop_limit == UINT64_MAX);
+    ss_thread_defer_slice();
+    CHECK(ss_progress_limit == UINT64_MAX);
+    CHECK(ss_loop_limit == UINT64_MAX);
+
+    /* Arm cooperative preemption by creating a suspended worker thread (nthr == 2). */
+    memset(g_stack, 0, sizeof g_stack);
+    g_stack[5] = SS_CREATE_SUSPENDED;
+    g_stack[6] = 0u;
+    R[1] = 0u;
+    R[2] = 0u;
+    R[4] = (uint64_t)(uintptr_t)g_stack;
+    R[8] = 0x401000u;
+    R[9] = 0u;
+    ss_imp_CreateThread();
+    th = R[0];
+    CHECK(th != 0u);
+    CHECK(ss_thread_count() == 2u);
+    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
+    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+
+    /* Loading an unrelated module (kernel32.dll) must NOT defer the slice. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    to_utf16("kernel32.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    k32 = R[0];
+    CHECK(k32 != 0u);
+    CHECK(ss_progress_limit == ss_progress_count + 1u);
+    CHECK(ss_loop_limit == ss_loop_count + 1u);
+
+    /* Loading ilvideo_x64.dll by full path defers both dispatch and backedge limits. */
+    g_now_ms = 123.0;
+    to_utf16("C:\\Program Files\\Image-Line\\FL Studio 21\\Shared\\ffmpeg\\x64\\ilvideo_x64.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    ilv = R[0];
+    CHECK(ilv != 0u);
+    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
+    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+
+    /* Also test bare name "ilvideo_x64.dll" via load_by_name. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    to_utf16("ilvideo_x64.dll", wpath, 256u);
+    R[1] = (uint64_t)(uintptr_t)wpath;
+    ss_imp_LoadLibraryW();
+    CHECK(R[0] == ilv);
+    CHECK(ss_progress_limit == ss_progress_count + SS_PREEMPT_SLICE_DISPATCHES);
+    CHECK(ss_loop_limit == ss_loop_count + SS_LOOP_SLICE_BACKEDGES);
+
+    /* Across 21 GetProcAddress lookups on ilvideo_x64.dll, ss_progress_count stays below ss_progress_limit
+     * and ss_progress_slice never fires; even starting at ss_progress_limit - 1, GetProcAddress re-defers. */
+    ss_progress_count = ss_progress_limit - 1u;
+    ss_loop_count = ss_loop_limit - 1u;
+    for (size_t i = 0; i < 21u; i++) {
+        R[1] = ilv;
+        R[2] = (uint64_t)(uintptr_t)ilvideo_exports[i];
+        ss_imp_GetProcAddress();
+        CHECK(R[0] != 0u);
+        ss_progress_count++;
+        CHECK(ss_progress_count < ss_progress_limit);
+    }
+    ss_thread_preempt_stats(&st);
+    CHECK(st.armed == 1);
+    CHECK(st.slices == 0u);
+    CHECK(st.switches == 0u);
+
+    /* Verify ss_loop_slice does not switch right after defer updated last_sched_ms (dt < min_dt). */
+    g_now_ms = 123.1;
+    ss_loop_count = ss_loop_limit;
+    ss_loop_slice();
+    ss_thread_preempt_stats(&st);
+    CHECK(st.switches == 0u);
+
+    return 0;
+}
+"#;
+
+fn run_c_runtime_suite(suite: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_c_runtime_fixes_{pid}_{suite}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_TEST_HARNESS).expect("write C test harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_oleaut.c"))
+        .arg(runtime_dir.join("ss_wic.c"))
+        .arg(runtime_dir.join("ss_webview2.c"))
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile C runtime test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .arg(suite)
+        .env_remove("SS_MONITOR_W")
+        .env_remove("SS_MONITOR_H")
+        .env_remove("SS_MONITOR_DPR")
+        .output()
+        .expect("run compiled C runtime test");
+
+    assert!(
+        run.status.success(),
+        "C runtime test `{suite}` failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn variant_change_type_coercions_and_guards() {
+    run_c_runtime_suite("variant");
+}
+
+#[test]
+fn ole_load_picture_and_ipicture_render() {
+    run_c_runtime_suite("picture");
+}
+
+#[test]
+fn webview2_host_object_dispatch_and_isolation() {
+    run_c_runtime_suite("webview2");
+}
+
+fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let tag = dpr.unwrap_or("default");
+    let base = env::temp_dir().join(format!("ss_memdc_caps_{pid}_{tag}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_MEMDC_CAPS_HARNESS).expect("write C memdc caps harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_gdc.c"))
+        .arg(runtime_dir.join("ss_gdi.c"))
+        .arg(runtime_dir.join("ss_raster.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile memdc caps test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg(want_dpi)
+        .env_remove("SS_MONITOR_W")
+        .env_remove("SS_MONITOR_H")
+        .env_remove("SS_MONITOR_DPR");
+    if let Some(val) = dpr {
+        cmd.env("SS_MONITOR_DPR", val);
+    }
+    let run = cmd.output().expect("run compiled memdc caps test");
+
+    assert!(
+        run.status.success(),
+        "memdc caps test ({tag}) failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn memdc_get_device_caps_answers_dpi_and_bitmap_caps() {
+    run_memdc_caps_suite(None, "96");
+    run_memdc_caps_suite(Some("20000"), "192");
+}
+
+#[test]
+fn ilvideo_weak_link_without_ss_thread() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_ilvideo_weak_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_ILVIDEO_WEAK_HARNESS).expect("write C ilvideo weak harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile ilvideo weak test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled ilvideo weak test");
+
+    assert!(
+        run.status.success(),
+        "ilvideo weak test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}
+
+#[test]
+fn ilvideo_load_defers_cooperative_slice() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_ilvideo_thread_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_ILVIDEO_THREAD_HARNESS).expect("write C ilvideo thread harness");
+
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+            "-Wno-clobbered",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_thread.c"))
+        .arg(runtime_dir.join("ss_load.c"))
+        .arg(runtime_dir.join("ss_modules.c"))
+        .args([
+            "-Wl,--wrap=pthread_mutex_lock",
+            "-Wl,--wrap=pthread_mutex_unlock",
+            "-lpthread",
+            "-lm",
+        ])
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile ilvideo thread test");
+
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled ilvideo thread test");
+
+    assert!(
+        run.status.success(),
+        "ilvideo thread test failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+}

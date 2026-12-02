@@ -2553,6 +2553,63 @@ int ss_gdi_dc_put32(const char *api, uint64_t hdc, int32_t x, int32_t y, int32_t
     return 1;
 }
 
+int ss_gdi_blit_bgra(uint64_t hdc, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                     const uint8_t *bgra, uint32_t img_w, uint32_t img_h,
+                     int32_t sx, int32_t sy, int32_t sw, int32_t sh)
+{
+    static const char api[] = "IPicture::Render";
+    static const char pre[] = "rendering a decoded picture onto a DC";
+    target t;
+    gdi_dc *dc;
+    ss_rsurf img;
+    ss_rrect dr;
+    int chk = 0;
+    uint64_t n = 0;
+
+    if (!bgra || img_w == 0 || img_h == 0 || dw == 0 || dh == 0) return 1;
+    if (sw <= 0 || sh <= 0 || sx < 0 || sy < 0 ||
+        (uint64_t)sx + (uint64_t)sw > (uint64_t)img_w || (uint64_t)sy + (uint64_t)sh > (uint64_t)img_h) return 0;
+    ss_gdi_check_thread(api);
+    get_target(api, pre, hdc, "hdc", &t);
+    dc = target_attrs(hdc);
+    if (!target_live(api, &t)) return 1;
+    if (!ss_r_direct(&t.s)) return 0;
+    memset(&img, 0, sizeof img);
+    img.bits = (uint8_t *)(uintptr_t)bgra;
+    img.width = img_w;
+    img.height = img_h;
+    img.stride = img_w * 4u;
+    img.bpp = 32u;
+    img.comp = 0u;
+    img.bottom_up = 0;
+    img.keep_x = 1;
+    dr = dev_rect(dc, &t, dx, dy, dw, dh);
+    if (dw == sw && dh == sh && dw > 0 && dh > 0) {
+        chk = blit_begin_rect(&t);
+        EACH_CLIP(t, n += ss_r_blit(&t.s, CL_, dr.x0, dr.y0, dw, dh, &img, sx, sy, SS_R_SRCCOPY_IDX, 0));
+    } else {
+        uint32_t mode = dc->stretch ? dc->stretch : SS_GDI_HALFTONE;
+        EACH_CLIP(t, n += ss_r_stretch(&t.s, CL_, dr.x0, dr.y0, dw, dh, &img, sx, sy, sw, sh, SS_R_SRCCOPY_IDX, 0, mode));
+        /* ss_r_stretch writes BGRX (alpha byte = 0); restore opaque alpha (0xFF) on 32-bit DIB targets
+         * to match IPicture::Render opaque bitmap semantics (matching 1:1 ss_r_blit for decoded JPEGs). */
+        if (n > 0 && t.s.bpp == 32u && t.s.keep_x) {
+            ss_rrect fill = dr;
+            ss_rrect sb = ss_r_bounds(&t.s);
+            ss_r_clip(&fill, &sb);
+            if (!ss_r_empty(&fill)) {
+                for (int64_t py = fill.y0; py < fill.y1; py++) {
+                    uint8_t *row = ss_r_row(&t.s, (uint32_t)py);
+                    for (int64_t px = fill.x0; px < fill.x1; px++) {
+                        if (target_has_point(&t, px, py)) row[(size_t)px * 4u + 3u] = 0xFFu;
+                    }
+                }
+            }
+        }
+    }
+    blit_finish(chk, api, &t, dr, n);
+    return 1;
+}
+
 /* gdi32!PatBlt: BOOL f(HDC hdc rcx, int x edx, int y r8d, int w r9d, int h [5], DWORD rop [6]). Learn (PatBlt): "paints the specified rectangle using the brush that is currently selected into the specified device
  * context. The brush color and the surface color or colors are combined by using the specified raster operation"; PATCOPY, PATINVERT, DSTINVERT, BLACKNESS, WHITENESS; "an operation code that refers to a source
  * rectangle cannot be used" (failure, 0, with ERROR_INVALID_PARAMETER: S-patblt-source); the return value is nonzero on success. Answered: every ternary code that uses no source (the sixteen of the page's table that
@@ -3696,8 +3753,9 @@ int32_t ss_gdi_cursor_display_count(void) { return show_count; }
 
 /* The memory-DC answer of gdi32!GetDeviceCaps (decision 0111, OPTIONAL: ss_gdc.c calls it only when the hook of g1-optional-getdevicecaps.diff is applied). Learn (CreateCompatibleBitmap, memory DCs): the bitmap
  * selected into a memory DC gives it its colour format ("an array large enough to store color information", the format of the bitmap); Learn (GetDeviceCaps): BITSPIXEL "Number of adjacent color bits for each
- * pixel" (16 for a 15 or 16 bit device), PLANES "Number of color planes". READING: a memory DC reports the bits and the planes of the bitmap selected into it. The pages say HORZRES, VERTRES and the others describe the
- * screen: every other index stops by name. Returns 0 when h is not a live memory DC (the caller goes on with its own rules). */
+ * pixel" (16 for a 15 or 16 bit device), PLANES "Number of color planes", LOGPIXELSX / LOGPIXELSY "Number of pixels per logical inch". READING: a memory DC reports the bits and the planes of the bitmap
+ * selected into it, and the virtual screen's LOGPIXELSX / LOGPIXELSY (ss_gdc.h, SS_SCREEN_PX_DPI). The pages say HORZRES, VERTRES and the others describe the screen: every other index stops by name.
+ * Returns 0 when h is not a live memory DC (the caller goes on with its own rules). */
 int ss_gdi_memdc_caps(uint64_t h, uint32_t idx, int32_t *out)
 {
     static const char api[] = "GetDeviceCaps";
@@ -3708,15 +3766,23 @@ int ss_gdi_memdc_caps(uint64_t h, uint32_t idx, int32_t *out)
     if (dc_class(h, &dc) != DCK_MEM) return 0;
     b = live_obj(dc->bmp);
     if (!b || b->kind != SS_GDI_KIND_BITMAP) ss_stop(api, "the bitmap selected into the memory DC is gone");
-    if (idx == 12u) {
+    if (idx == SS_GDC_IDX_BITSPIXEL) {
         *out = (int32_t)b->bm[3];
         return 1;
     }
-    if (idx == 14u) {
+    if (idx == SS_GDC_IDX_PLANES) {
         *out = (int32_t)b->bm[2];
         return 1;
     }
-    snprintf(why, sizeof why, "index %u of a memory DC: the page describes the screen for it (only BITSPIXEL 12 and PLANES 14 are answered, from the bitmap selected into the DC; decision 0111)", (unsigned)idx);
+    if (idx == SS_GDC_IDX_LOGPIXELSX) {
+        *out = SS_GDC_LOGPIXELSX;
+        return 1;
+    }
+    if (idx == SS_GDC_IDX_LOGPIXELSY) {
+        *out = SS_GDC_LOGPIXELSY;
+        return 1;
+    }
+    snprintf(why, sizeof why, "index %u of a memory DC: the page describes the screen for it (only BITSPIXEL 12, PLANES 14, LOGPIXELSX 88 and LOGPIXELSY 90 are answered; decision 0111)", (unsigned)idx);
     ss_stop(api, why);
 }
 

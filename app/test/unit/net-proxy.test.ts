@@ -290,4 +290,88 @@ describe('same-origin /_wv2/ reverse proxy and bridge', () => {
     expect(bridgeJs).toContain('sanitizeHtmlFragment');
     expect(bridgeJs).toContain('insertAdjacentHTML');
   });
+
+  it('resolves Promise.resolve(chrome.webview.hostObjects.script_handler) without thenable deadlock and forwards property sets as host-set', async () => {
+    const bridgeJs = await handleWv2BridgeScript().text();
+    const posted: unknown[] = [];
+    const sandboxWindow: Record<string, unknown> = {
+      location: {
+        origin: 'https://app.example',
+        href: 'https://app.example/_wv2/sounds.cloud.image-line.com/fl-studio',
+        pathname: '/_wv2/sounds.cloud.image-line.com/fl-studio',
+        search: '',
+        hash: '',
+      },
+      parent: {
+        postMessage: (msg: unknown) => {
+          posted.push(msg);
+        },
+      },
+      addEventListener: () => undefined,
+      history: { pushState: () => undefined, replaceState: () => undefined },
+      fetch: async () => new Response(''),
+    };
+    const noopProto = { prototype: {} };
+    const ctx: Record<string, unknown> = {
+      window: sandboxWindow,
+      self: sandboxWindow,
+      document: {
+        currentScript: { getAttribute: () => 'sounds.cloud.image-line.com' },
+        addEventListener: () => undefined,
+        createElement: () => ({}),
+      },
+      navigator: {},
+      location: sandboxWindow.location,
+      Element: noopProto,
+      HTMLElement: noopProto,
+      SVGElement: noopProto,
+      HTMLImageElement: noopProto,
+      HTMLSourceElement: noopProto,
+      HTMLLinkElement: noopProto,
+      HTMLScriptElement: noopProto,
+      HTMLAnchorElement: noopProto,
+      HTMLIFrameElement: noopProto,
+      CSSStyleSheet: noopProto,
+      XMLHttpRequest: noopProto,
+      MutationObserver: class {
+        observe(): void {}
+      },
+      URL,
+      Request,
+      Response,
+      Headers,
+      Proxy,
+      Promise,
+      Object,
+      Array,
+      String,
+      JSON,
+      RegExp,
+      Math,
+    };
+    const vm = await import('node:vm');
+    vm.runInNewContext(bridgeJs, ctx);
+    const webview = (sandboxWindow.chrome as { webview: { hostObjects: Record<string, Record<string, unknown>> } })
+      .webview;
+    const handler = await new Promise<Record<string, unknown>>((resolve) =>
+      resolve(webview.hostObjects.script_handler!),
+    );
+    expect(handler.then).toBeUndefined();
+    handler.playbackLoop = true;
+    handler.startPlayback = '/_wv2/cdn.producercloud-secure.b-cdn.net/s/kick.ogg,temporary,120,0';
+    await (handler.ping as (arg: string) => Promise<unknown>)('hello');
+    expect(posted).toEqual([
+      { __wv2: 'host-set', host: 'script_handler', prop: 'playbackLoop', value: true },
+      {
+        __wv2: 'host-set',
+        host: 'script_handler',
+        prop: 'startPlayback',
+        value: 'https://cdn.producercloud-secure.b-cdn.net/s/kick.ogg,temporary,120,0',
+      },
+      {
+        __wv2: 'message',
+        payload: JSON.stringify({ hostObject: 'script_handler', method: 'ping', args: ['hello'] }),
+      },
+    ]);
+  });
 });

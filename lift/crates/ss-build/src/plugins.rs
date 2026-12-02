@@ -859,7 +859,7 @@ pub fn format_installed_nfo(
          ps_file_type_0={file_type}\r\n\
          ps_file_bitsize_0=64\r\n\
          ps_file_arch_0=x64\r\n\
-         ps_file_scanflags_0=0\r\n\
+         ps_file_scanflags_0=1\r\n\
          ps_file_vendorname_0={vendor}\r\n\
          ps_file_category_0={subcategory}\r\n\
          Tip={name}\r\n"
@@ -2236,6 +2236,7 @@ mod tests {
         assert!(fx.contains("ps_presetfilename=%FLPluginDBPath%\\Installed\\Effects\\Fruity\\Fruity Balance.fst\r\n"));
         assert!(fx.contains("ps_file_plugclass_0=2\r\n"));
         assert!(fx.contains("ps_file_type_0=1\r\n"));
+        assert!(fx.contains("ps_file_scanflags_0=1\r\n"));
         assert!(fx.contains("ps_file_size_0=123456\r\n"));
 
         let gen_vst3 = format_installed_nfo(
@@ -2250,6 +2251,7 @@ mod tests {
         assert!(gen_vst3.contains("ps_presetfilename=%FLPluginDBPath%\\Installed\\Generators\\VST3\\Serum 2.fst\r\n"));
         assert!(gen_vst3.contains("ps_file_plugclass_0=8\r\n"));
         assert!(gen_vst3.contains("ps_file_type_0=2\r\n"));
+        assert!(gen_vst3.contains("ps_file_scanflags_0=1\r\n"));
         assert!(gen_vst3.contains("ps_file_bitsize_0=64\r\n"));
     }
 

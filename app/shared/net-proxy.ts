@@ -1431,25 +1431,37 @@ export const WV2_BRIDGE_SCRIPT = `(function () {
   }, false);
 
   var msgListeners = [];
-  var hostProxy = new Proxy({}, {
-    get: function (_t, prop) {
-      return new Proxy(function () {
-        var args = Array.prototype.slice.call(arguments);
+  function unwrapHostValue(v) {
+    if (typeof v !== 'string' || v.indexOf('/_wv2/') < 0) return v;
+    return v.replace(/(?:https?:\\/\\/[^\\/,'"]+)?\\/_wv2\\/([a-z0-9.-]+)\\//gi, 'https://$1/');
+  }
+  function makeHostObj(hostName) {
+    return new Proxy({}, {
+      get: function (_t, prop) {
+        if (prop === 'then' || prop === 'catch' || prop === 'finally' || prop === 'toJSON' || typeof prop === 'symbol') return undefined;
+        return function () {
+          var args = Array.prototype.slice.call(arguments).map(unwrapHostValue);
+          try {
+            window.parent.postMessage({ __wv2: 'message', payload: JSON.stringify({ hostObject: hostName, method: String(prop), args: args }) }, window.location.origin);
+          } catch (_) {}
+          return Promise.resolve(null);
+        };
+      },
+      set: function (_t, prop, value) {
+        if (typeof prop === 'symbol') return true;
         try {
-          window.parent.postMessage({ __wv2: 'message', payload: JSON.stringify({ hostObjectCall: String(prop), args: args }) }, window.location.origin);
+          window.parent.postMessage({ __wv2: 'host-set', host: hostName, prop: String(prop), value: unwrapHostValue(value) }, window.location.origin);
         } catch (_) {}
-        return Promise.resolve(null);
-      }, {
-        get: function (_t2, method) {
-          return function () {
-            var args = Array.prototype.slice.call(arguments);
-            try {
-              window.parent.postMessage({ __wv2: 'message', payload: JSON.stringify({ hostObject: String(prop), method: String(method), args: args }) }, window.location.origin);
-            } catch (_) {}
-            return Promise.resolve(null);
-          };
-        }
-      });
+        return true;
+      }
+    });
+  }
+  var hostProxy = new Proxy({}, {
+    get: function (_t, name) {
+      if (name === 'then' || name === 'catch' || name === 'finally' || name === 'toJSON' || typeof name === 'symbol') return undefined;
+      if (name === 'sync') return hostProxy;
+      if (name === 'options') return {};
+      return makeHostObj(String(name));
     }
   });
 

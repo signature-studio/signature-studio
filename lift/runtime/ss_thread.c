@@ -1541,6 +1541,18 @@ void ss_loop_slice(void)
     schedule_ex(1);
 }
 
+/* Defers cooperative slice preemption across multi-call guest initialization sequences (e.g. LoadILVideoLibrary: LoadLibraryW + GetProcAddress). */
+void ss_thread_defer_slice(void)
+{
+    if (ss_is_os_worker || !preempt_armed || nthr < 2) return;
+    ss_progress_limit = ss_progress_count + slice_dispatches;
+    ss_loop_limit = ss_loop_count + SS_LOOP_SLICE_BACKEDGES;
+    if (ss_audio_now_ms) {
+        double now_ms = ss_audio_now_ms();
+        if (now_ms >= 0.0) last_sched_ms = now_ms;
+    }
+}
+
 /* #1393: the back edge of a spin-wait (ss_spin_tick, ss_dispatch.h). The thread waits for the holder of the lock it spins on, and only a ready thread can release it: the holder may
  * be preempted inside the lock, and inside a callback (depth above SS_PREEMPT_MAX_DEPTH) ss_loop_slice never gives the processor. So a spin that has run inside a callback for
  * SS_SPIN_DEEP_BACKEDGES back edges gives the processor to any ready thread (schedule(), as Sleep(0) does). A shorter spin is not interrupted there, and outside a callback every spin
