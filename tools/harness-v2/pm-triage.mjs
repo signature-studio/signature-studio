@@ -2,7 +2,7 @@
 // tools/harness-v2/pm-triage.mjs precheck | build-prompt | validate | apply
 // Event-driven Actions PM issue-filing controller (zero schedule, zero sticky session).
 // Enforces hard anti-runaway caps, duplicate suppression, valid single-line ```accept blocks,
-// and Project #3 Backlog placement (Backlog = pm-hold) so human owners retain launch authority.
+// and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -51,6 +51,27 @@ const M_ADD =
   'mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }';
 const M_SET =
   'mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }';
+
+export function selectInitialProjectStatus(opts) {
+  if (!opts || !Array.isArray(opts.blockedBy) || opts.blockedBy.length > 0) return 'Backlog';
+  return 'Ready';
+}
+
+export function attachLiveOpenBlockers(blockerNums = [], fetchBlocker, attachBlocker) {
+  const openBlockers = [];
+  for (const blockerNum of blockerNums ?? []) {
+    const blocker = fetchBlocker(blockerNum);
+    if (!blocker?.id) continue;
+    attachBlocker(blocker.id);
+    if (blocker.state === 'open') openBlockers.push(blockerNum);
+  }
+  return openBlockers;
+}
+
+export function shouldPromoteAfterBacklogWrite(openBlockers = [], fetchBlocker) {
+  if (!Array.isArray(openBlockers) || openBlockers.length === 0) return false;
+  return openBlockers.every((blockerNum) => fetchBlocker(blockerNum)?.state === 'closed');
+}
 
 export function extractSingleAcceptCommand(body = '') {
   const lines = String(body).replace(/\r/g, '').split('\n');
@@ -194,7 +215,6 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
       title,
       type: 'Task',
       size,
-      status: 'Backlog',
       blocked_by: blockedBy,
       body: body.includes(PM_MARKER) ? body : `${body}\n\n${PM_MARKER}`,
     });
@@ -257,7 +277,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '2. If existing open issues already cover the active roadmap cleanly, return `{"action":"noop","reason":"...","issues":[]}`.',
     '3. Every Task must be high-granularity (user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line verification command).',
-    '5. All newly filed issues enter GitHub Project #3 as Status=Backlog (owner promotes to Ready on the board).',
+    '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
     '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-108).',
     '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders into issue titles, bodies, or accept blocks.',
     '',
@@ -334,7 +354,10 @@ function applyPlan(repo, plan) {
   if (!proj) throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} not accessible`);
   const statusField = proj.fields.nodes.find((f) => f?.name === 'Status' && f.options);
   const sizeField = proj.fields.nodes.find((f) => f?.name === 'Size' && f.options);
-  const backlogOpt = statusField?.options.find((o) => o.name === 'Backlog')?.id;
+  const statusOpts = new Map((statusField?.options ?? []).map((o) => [o.name, o.id]));
+  if (!statusField || !statusOpts.get('Ready') || !statusOpts.get('Backlog')) {
+    throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} Status field missing Ready/Backlog options`);
+  }
 
   const created = [];
   for (const item of plan.issues) {
@@ -343,22 +366,25 @@ function applyPlan(repo, plan) {
       body: item.body,
       type: item.type,
     });
-    for (const blockerNum of item.blocked_by ?? []) {
-      const blocker = ghApi('GET', `repos/${repo}/issues/${blockerNum}`);
-      if (blocker?.id) {
-        ghApi('POST', `repos/${repo}/issues/${issue.number}/dependencies/blocked_by`, { issue_id: blocker.id });
-      }
-    }
+    const fetchBlocker = (blockerNum) => ghApi('GET', `repos/${repo}/issues/${blockerNum}`);
+    const openBlockers = attachLiveOpenBlockers(
+      item.blocked_by ?? [],
+      fetchBlocker,
+      (blockerId) => ghApi('POST', `repos/${repo}/issues/${issue.number}/dependencies/blocked_by`, { issue_id: blockerId }),
+    );
     const added = ghGql(M_ADD, { project: proj.id, content: issue.node_id });
     const itemId = added.addProjectV2ItemById.item.id;
-    if (statusField && backlogOpt) {
-      ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: backlogOpt });
-    }
     const sizeOpt = sizeField?.options.find((o) => o.name === item.size)?.id;
     if (sizeField && sizeOpt) {
       ghGql(M_SET, { project: proj.id, item: itemId, field: sizeField.id, option: sizeOpt });
     }
-    created.push({ number: issue.number, title: item.title, size: item.size, status: 'Backlog' });
+    let targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
+    ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get(targetStatus) });
+    if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchBlocker)) {
+      targetStatus = 'Ready';
+      ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get('Ready') });
+    }
+    created.push({ number: issue.number, title: item.title, size: item.size, status: targetStatus });
   }
   console.log(JSON.stringify({ applied: created, reason: plan.reason }, null, 2));
 }

@@ -8,6 +8,14 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { countFailedAttempts, MAX_FAILED_ATTEMPTS } from './model-router.mjs';
 
+const MAIN_WORKFLOWS = ['engine-build', 'app-ci'];
+
+export function selectMainPushRuns(runs = []) {
+  return (Array.isArray(runs) ? runs : []).filter(
+    (r) => r && MAIN_WORKFLOWS.includes(r.workflowName) && r.headBranch === 'main' && r.event === 'push',
+  );
+}
+
 export function reconcileState(snapshot, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const maxAttempts = opts.maxAttempts ?? MAX_FAILED_ATTEMPTS;
@@ -64,8 +72,9 @@ export function reconcileState(snapshot, opts = {}) {
   }
 
   const mainHealth = {};
-  for (const wf of ['engine-build', 'app-ci', 'deploy']) {
-    const latest = (snapshot.mainRuns ?? []).find((r) => r.workflowName === wf && r.status === 'completed');
+  const mainPushRuns = selectMainPushRuns(snapshot.mainRuns ?? []);
+  for (const wf of MAIN_WORKFLOWS) {
+    const latest = mainPushRuns.find((r) => r.workflowName === wf && r.status === 'completed');
     mainHealth[wf] = latest ? { id: latest.databaseId, conclusion: latest.conclusion, headSha: latest.headSha } : null;
     if (latest && latest.conclusion === 'failure') {
       actions.push({ kind: 'alert-red-main', workflow: wf, runId: latest.databaseId, headSha: latest.headSha });
@@ -185,7 +194,14 @@ function fetchLiveSnapshot(repo) {
     'run', 'list', '--repo', repo, '--limit', '50',
     '--json', 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha',
   ]);
-  const mainRuns = activeRuns.filter((r) => ['engine-build', 'app-ci', 'deploy'].includes(r.workflowName));
+  const mainRuns = selectMainPushRuns(
+    MAIN_WORKFLOWS.flatMap((wf) =>
+      ghJson([
+        'run', 'list', '--repo', repo, '--workflow', `${wf}.yml`, '--branch', 'main', '--event', 'push', '--status', 'completed', '--limit', '5',
+        '--json', 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha,headBranch,event',
+      ]),
+    ),
+  );
   return { openIssues, openPrs, activeRuns, mainRuns };
 }
 

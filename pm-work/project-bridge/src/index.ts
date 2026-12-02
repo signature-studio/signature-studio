@@ -16,6 +16,7 @@ type ActionSpec =
   | { kind: "set-status"; status: StatusName }
   | { kind: "sendback-if-in-review"; body: string }
   | { kind: "unblock-ready"; body: string }
+  | { kind: "autostart-opened-issue"; body: string }
   | { kind: "trigger-dependabot"; mode: "run" | "recheck" };
 
 type Rule = {
@@ -146,7 +147,9 @@ export const RULES: readonly Rule[] = [
     name: "issue-closed-unblock-ready",
     event: "issues",
     action: "closed",
-    match: {},
+    match: {
+      "repository.full_name": REPO_FULL,
+    },
     run: [
       { kind: "set-status", status: "Done" },
       { kind: "unblock-ready", body: BRIDGE_CONFIG.runMarker },
@@ -178,6 +181,19 @@ export const RULES: readonly Rule[] = [
       "check_suite.head_branch": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
     },
     run: [{ kind: "trigger-dependabot", mode: "recheck" }],
+  },
+  {
+    name: "issue-opened-autostart",
+    event: "issues",
+    action: "opened",
+    match: {
+      "repository.full_name": REPO_FULL,
+      "issue.state": "open",
+      "sender.type": { not: "Bot" },
+      "sender.login": { not: BRIDGE_CONFIG.workerBotLogin },
+      "issue.author_association": ["OWNER", "MEMBER", "COLLABORATOR"],
+    },
+    run: [{ kind: "autostart-opened-issue", body: BRIDGE_CONFIG.runMarker }],
   },
 ];
 
@@ -433,6 +449,108 @@ const setProjectStatus = async (
   return itemId;
 };
 
+type IssueProjectItem = {
+  isArchived?: boolean;
+  project?: { id?: string } | null;
+  fieldValueByName?: { optionId?: string } | null;
+};
+
+type IssueDetailsNode = {
+  id?: string;
+  number?: number;
+  state?: string;
+  repository?: { nameWithOwner?: string } | null;
+  issueType?: { name?: string } | null;
+  blockedBy?: {
+    pageInfo?: { hasNextPage?: boolean } | null;
+    nodes?: Array<{ state?: string } | null> | null;
+  } | null;
+  projectItems?: {
+    pageInfo?: { hasNextPage?: boolean } | null;
+    nodes?: Array<IssueProjectItem | null> | null;
+  } | null;
+};
+
+const ISSUE_DETAILS_QUERY =
+  'query($id: ID!) { node(id: $id) { ... on Issue { id number state repository { nameWithOwner } issueType { name } blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } } projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } } } }';
+
+const getProjectItem = (node: IssueDetailsNode): IssueProjectItem | undefined =>
+  node.projectItems?.nodes?.find(
+    (entry): entry is IssueProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
+  );
+
+export const isIssueUnblocked = (node: IssueDetailsNode): boolean =>
+  node.blockedBy?.pageInfo?.hasNextPage === false &&
+  Array.isArray(node.blockedBy.nodes) &&
+  node.blockedBy.nodes.every((blocker) => blocker?.state === "CLOSED");
+
+const fetchIssueDetails = async (
+  token: string,
+  nodeId: string,
+): Promise<IssueDetailsNode | null> => {
+  const data = await ghGraphql<{ node: IssueDetailsNode | null }>(token, ISSUE_DETAILS_QUERY, {
+    id: nodeId,
+  });
+  return data.node;
+};
+
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+
+const hasRepoWritePermission = async (token: string, login: unknown): Promise<boolean> => {
+  if (typeof login !== "string" || !GITHUB_LOGIN_RE.test(login)) return false;
+  const res = await fetch(
+    `${API_BASE}/repos/${REPO_FULL}/collaborators/${encodeURIComponent(login)}/permission`,
+    { method: "GET", headers: ghHeaders(token) },
+  );
+  if (res.status === 404) return false;
+  if (!res.ok) {
+    throw new Error(
+      `GitHub REST GET collaborator permission failed (${res.status}): ${await res.text()}`,
+    );
+  }
+  const data = (await res.json()) as { permission?: string };
+  return data.permission === "admin" || data.permission === "write";
+};
+
+const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+const revertReadyToBacklog = async (token: string, issueId: string): Promise<string | null> => {
+  try {
+    await setProjectStatus(token, issueId, "Backlog");
+    return null;
+  } catch (rollbackErr) {
+    return errorMessage(rollbackErr);
+  }
+};
+
+const launchAsReady = async (
+  token: string,
+  kind: string,
+  issueId: string,
+  issueNumber: number,
+  body: string,
+): Promise<Record<string, unknown>> => {
+  const itemId = await setProjectStatus(token, issueId, "Ready");
+  try {
+    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issueNumber}/comments`, { body });
+    return { kind, issue: issueNumber, status: "Ready", itemId, triggered: true };
+  } catch (err) {
+    const error = errorMessage(err);
+    const rollbackError = await revertReadyToBacklog(token, issueId);
+    const entry: Record<string, unknown> = {
+      kind,
+      issue: issueNumber,
+      status: rollbackError === null ? "Backlog" : "Ready",
+      itemId,
+      triggered: false,
+      error,
+      ...(rollbackError !== null ? { rollbackError } : {}),
+    };
+    console.error(JSON.stringify(entry));
+    return entry;
+  }
+};
+
 type DependabotPull = {
   number?: number;
   state?: string;
@@ -567,24 +685,122 @@ const runAction = async (
     });
     return { kind: spec.kind, issue: target.number, status: "In progress", itemId };
   }
-  const closedNumber = getPath(payload, "issue.number");
-  if (typeof closedNumber !== "number") return { kind: spec.kind, skipped: true };
-  const blocking = await ghRest<Array<{ number: number; node_id: string; state: string }>>(
-    token,
-    "GET",
-    `/repos/${REPO_FULL}/issues/${closedNumber}/dependencies/blocking?per_page=100`,
-  );
-  const triggered: number[] = [];
-  for (const downstream of blocking) {
-    if (downstream.state !== "open") continue;
-    const status = await getProjectStatusOptionId(token, downstream.node_id);
-    if (status !== BRIDGE_CONFIG.statusOptions.Ready) continue;
-    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${downstream.number}/comments`, {
-      body: spec.body,
-    });
-    triggered.push(downstream.number);
+  if (spec.kind === "unblock-ready") {
+    const closedNumber = getPath(payload, "issue.number");
+    if (typeof closedNumber !== "number") return { kind: spec.kind, skipped: true };
+    const blocking = await ghRest<Array<{ number: number; node_id: string; state: string }>>(
+      token,
+      "GET",
+      `/repos/${REPO_FULL}/issues/${closedNumber}/dependencies/blocking?per_page=100`,
+    );
+    const triggered: number[] = [];
+    const promoted: number[] = [];
+    const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
+    for (const downstream of blocking) {
+      if (downstream.state !== "open") continue;
+      let promotedCurrent = false;
+      let targetId: string | null = null;
+      let targetNumber = downstream.number;
+      try {
+        const issue = await fetchIssueDetails(token, downstream.node_id);
+        if (
+          !issue?.id ||
+          typeof issue.number !== "number" ||
+          issue.state !== "OPEN" ||
+          issue.repository?.nameWithOwner !== REPO_FULL ||
+          issue.issueType?.name !== "Task" ||
+          !isIssueUnblocked(issue)
+        ) {
+          continue;
+        }
+        targetId = issue.id;
+        targetNumber = issue.number;
+        if (issue.projectItems?.pageInfo?.hasNextPage !== false) continue;
+        const projectItem = getProjectItem(issue);
+        if (!projectItem || projectItem.isArchived !== false) continue;
+        const currentStatus = projectItem.fieldValueByName?.optionId ?? null;
+        const wasBacklog = currentStatus === BRIDGE_CONFIG.statusOptions.Backlog;
+        const wasReady = currentStatus === BRIDGE_CONFIG.statusOptions.Ready;
+        if (!wasBacklog && !wasReady) continue;
+        if (wasBacklog) {
+          await setProjectStatus(token, issue.id, "Ready");
+          promotedCurrent = true;
+        }
+        await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issue.number}/comments`, {
+          body: spec.body,
+        });
+        if (wasBacklog) promoted.push(issue.number);
+        triggered.push(issue.number);
+      } catch (err) {
+        const entry: { issue: number; error: string; rollbackError?: string } = {
+          issue: targetNumber,
+          error: errorMessage(err),
+        };
+        if (promotedCurrent && targetId !== null) {
+          const rollbackError = await revertReadyToBacklog(token, targetId);
+          if (rollbackError !== null) entry.rollbackError = rollbackError;
+        }
+        console.error(JSON.stringify({ kind: spec.kind, closed: closedNumber, ...entry }));
+        errors.push(entry);
+      }
+    }
+    return {
+      kind: spec.kind,
+      closed: closedNumber,
+      triggered,
+      promoted,
+      ...(errors.length > 0 ? { errors } : {}),
+    };
   }
-  return { kind: spec.kind, closed: closedNumber, triggered };
+  if (spec.kind === "autostart-opened-issue") {
+    const target = await resolveIssueTarget(token, payload);
+    if (!target || !target.open) return { kind: spec.kind, skipped: true };
+    if (!(await hasRepoWritePermission(token, getPath(payload, "sender.login")))) {
+      return {
+        kind: spec.kind,
+        issue: target.number,
+        skipped: true,
+        reason: "insufficient-permission",
+      };
+    }
+    const issue = await fetchIssueDetails(token, target.nodeId);
+    if (
+      !issue?.id ||
+      typeof issue.number !== "number" ||
+      issue.state !== "OPEN" ||
+      issue.repository?.nameWithOwner !== REPO_FULL ||
+      issue.issueType?.name !== "Task"
+    ) {
+      return { kind: spec.kind, issue: target.number, skipped: true };
+    }
+    if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
+      return { kind: spec.kind, issue: issue.number, skipped: true };
+    }
+    const existingItem = getProjectItem(issue);
+    if (existingItem?.isArchived === true) {
+      return { kind: spec.kind, issue: issue.number, skipped: true };
+    }
+    const existingStatus = existingItem?.fieldValueByName?.optionId ?? null;
+    if (existingStatus !== null && existingStatus !== BRIDGE_CONFIG.statusOptions.Backlog) {
+      return { kind: spec.kind, issue: issue.number, skipped: true, status: existingStatus };
+    }
+    if (isIssueUnblocked(issue)) {
+      return launchAsReady(token, spec.kind, issue.id, issue.number, spec.body);
+    }
+    const itemId = await setProjectStatus(token, issue.id, "Backlog");
+    const rechecked = await fetchIssueDetails(token, issue.id);
+    if (
+      rechecked?.state === "OPEN" &&
+      rechecked.projectItems?.pageInfo?.hasNextPage === false &&
+      getProjectItem(rechecked)?.fieldValueByName?.optionId ===
+        BRIDGE_CONFIG.statusOptions.Backlog &&
+      isIssueUnblocked(rechecked)
+    ) {
+      return launchAsReady(token, spec.kind, issue.id, issue.number, spec.body);
+    }
+    return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId, triggered: false };
+  }
+  return { kind: (spec as ActionSpec).kind, skipped: true };
 };
 
 export const app = new Hono<{ Bindings: Bindings }>();
@@ -613,11 +829,24 @@ app.post("/webhook", async (c) => {
   const results: Array<{ rule: string; actions: Array<Record<string, unknown>> }> = [];
   for (const rule of matched) {
     const actions: Array<Record<string, unknown>> = [];
-    for (const spec of rule.run) actions.push(await runAction(token, spec, payload));
+    for (const spec of rule.run) {
+      try {
+        actions.push(await runAction(token, spec, payload));
+      } catch (err) {
+        const entry = { kind: spec.kind, error: errorMessage(err) };
+        console.error(JSON.stringify({ delivery, event, rule: rule.name, ...entry }));
+        actions.push(entry);
+      }
+    }
     results.push({ rule: rule.name, actions });
   }
+  const hasActionErrors = results.some((r) =>
+    r.actions.some(
+      (a) => typeof a.error === "string" || (Array.isArray(a.errors) && a.errors.length > 0),
+    ),
+  );
   console.log(JSON.stringify({ delivery, event, action: getPath(payload, "action"), results }));
-  return c.json({ ok: true, results });
+  return c.json({ ok: !hasActionErrors, results }, hasActionErrors ? 500 : 200);
 });
 
 export default app;
