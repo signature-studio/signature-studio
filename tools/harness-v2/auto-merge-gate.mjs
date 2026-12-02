@@ -6,13 +6,17 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WORKER_BOT_LOGIN } from './constants.mjs';
+import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN, WORKER_BOT_LOGIN } from './constants.mjs';
 
 export const REVIEW_BOT_LOGIN = 'oc-pm-for-signature-studio[bot]';
 export const AUTO_MERGE_LABEL = 'auto-merge';
 export const HOLD_MERGE_LABEL = 'do-not-merge';
 
 export const CHECK_TIER0 = 'Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)';
+export const CHECK_RESOLVE_DEPENDABOT_ENGINE = 'Resolve Dependabot Engine Target';
+export const CHECK_BUILD_DEPENDABOT_ENGINE = 'Build Dependabot Rust & App (Zero-Secret)';
+export const CHECK_BUNDLE_DEPENDABOT_ENGINE = 'Bundle Dependabot Engine (Zero-emsdk Cached)';
+export const CHECK_VERIFY_DEPENDABOT_ENGINE = 'Verify Dependabot Engine Bundle (Trusted Main)';
 export const CHECK_LLM_REVIEW = 'LLM Code Review';
 export const CHECK_BUILD_ENGINE = 'Build Engine & Bundle (Zero-emsdk Cached)';
 export const ENGINE_E2E_CHECKS = [
@@ -30,17 +34,95 @@ export const APP_E2E_CHECKS = [
   'Tier-1 Perf Gate (L-105, Cached WASM)',
 ];
 
-const FAILING_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'stale']);
+const FAILING_CONCLUSIONS = new Set([
+  'failure',
+  'cancelled',
+  'timed_out',
+  'action_required',
+  'stale',
+  'startup_failure',
+]);
 export const TRUSTED_REVIEW_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const PROTECTED_AUTOMERGE_PREFIXES = ['.github/', 'guard/', 'tools/harness-v2/'];
 const REVIEW_GATE_FILES = new Set([
   '.github/workflows/pr-review.yml',
   'tools/harness-v2/mint-app-token.sh',
 ]);
+const DEPENDABOT_ALLOWED_FILE_RE =
+  /^(?:app\/package(?:-lock)?\.json|lift\/(?:(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+\/)*Cargo\.(?:toml|lock))$/;
 
 function fileNames(f) {
   if (typeof f === 'string') return [f];
   return [f?.filename, f?.previous_filename].filter(Boolean).map(String);
+}
+
+export function isDependabotPr(pr = {}) {
+  const headRepo = String(pr.head?.repo?.full_name ?? '');
+  const baseRepo = String(pr.base?.repo?.full_name ?? '');
+  return (
+    String(pr.user?.login ?? '') === DEPENDABOT_LOGIN &&
+    String(pr.head?.ref ?? '').startsWith('dependabot/') &&
+    String(pr.base?.ref ?? '') === 'main' &&
+    Boolean(headRepo) &&
+    headRepo === baseRepo
+  );
+}
+
+export function isDependabotAllowedFiles(files = []) {
+  if (!Array.isArray(files) || files.length === 0 || files.length >= 3000) return false;
+  return files.every((f) => {
+    if (typeof f === 'object' && f !== null && String(f.status ?? '').toLowerCase() === 'removed') {
+      return false;
+    }
+    const names = fileNames(f);
+    return names.length > 0 && names.every((name) => DEPENDABOT_ALLOWED_FILE_RE.test(name));
+  });
+}
+
+export function matchesDependabotRunTitle(title = '', prNumber, headSha) {
+  const s = String(title ?? '');
+  const num = Number(prNumber);
+  if (!s || !Number.isInteger(num) || num <= 0 || !/^[0-9a-f]{40}$/i.test(String(headSha ?? ''))) {
+    return false;
+  }
+  const prRe = new RegExp(`(?:^|\\s)#${num}(?:\\s|$)`);
+  const shaLower = String(headSha).toLowerCase();
+  const markerRe = new RegExp(`<!-- project-bridge:dependabot:(?:run|recheck) ${shaLower} -->`, 'i');
+  return prRe.test(s) && markerRe.test(s);
+}
+
+const DEPENDABOT_RECHECK_TITLE_RE = /<!-- project-bridge:dependabot:recheck [0-9a-f]{40} -->/i;
+const NOOP_RECHECK_CONCLUSIONS = new Set(['', 'skipped', 'neutral', 'success']);
+
+export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (r) => r?.jobs ?? []) {
+  const sorted = [...matchingRuns].sort((a, b) => Number(b?.id ?? 0) - Number(a?.id ?? 0));
+  let fallbackJobs = null;
+  for (const run of sorted) {
+    const runJobs = fetchJobs(run) ?? [];
+    if (fallbackJobs === null) fallbackJobs = runJobs;
+    const isRecheck = DEPENDABOT_RECHECK_TITLE_RE.test(String(run?.display_title ?? ''));
+    const isCompleted = String(run?.status ?? '').toLowerCase() === 'completed';
+    const conclusion = String(run?.conclusion ?? '').toLowerCase();
+    const hasExecutedJob = runJobs.some((j) => String(j?.conclusion ?? '').toLowerCase() !== 'skipped');
+    if (isRecheck && isCompleted && NOOP_RECHECK_CONCLUSIONS.has(conclusion) && !hasExecutedJob) continue;
+    if (
+      isCompleted &&
+      FAILING_CONCLUSIONS.has(conclusion) &&
+      !runJobs.some((j) => FAILING_CONCLUSIONS.has(String(j?.conclusion ?? '').toLowerCase()))
+    ) {
+      return [
+        ...runJobs,
+        {
+          id: Number(run?.id ?? 0),
+          name: String(run?.name || run?.display_title || 'Dependabot External Run'),
+          status: 'completed',
+          conclusion,
+        },
+      ];
+    }
+    return runJobs;
+  }
+  return fallbackJobs ?? [];
 }
 
 export function touchesProtectedHarness(files = []) {
@@ -159,6 +241,7 @@ export function evaluateAutoMerge({
   files = [],
   reviews = [],
   checkRuns = [],
+  externalCheckRuns = [],
   selfCheckName = '',
   enforcedChecks = null,
 }) {
@@ -177,13 +260,17 @@ export function evaluateAutoMerge({
   const headRef = String(pr.head?.ref ?? '');
   const author = String(pr.user?.login ?? '');
   const isWorkerPr = headRef.startsWith('agent/issue-') && author === WORKER_BOT_LOGIN;
-  if (!isWorkerPr && !labels.has(AUTO_MERGE_LABEL)) {
+  const dependabotPr = isDependabotPr(pr);
+  if (!isWorkerPr && !dependabotPr && !labels.has(AUTO_MERGE_LABEL)) {
     return { action: 'skip', reason: `non-worker PR (${author}) without ${AUTO_MERGE_LABEL} label` };
   }
   if (touchesReviewGateFiles(files)) {
     return { action: 'skip', reason: 'PR modifies review/token-minting harness; requires human merge' };
   }
-  if (!labels.has(AUTO_MERGE_LABEL) && touchesProtectedHarness(files)) {
+  if (dependabotPr && !isDependabotAllowedFiles(files)) {
+    return { action: 'skip', reason: 'dependabot PR modifies files outside dependency allowlist; requires human merge' };
+  }
+  if ((dependabotPr || !labels.has(AUTO_MERGE_LABEL)) && touchesProtectedHarness(files)) {
     return { action: 'skip', reason: 'PR touches protected CI/harness surface; requires human merge' };
   }
 
@@ -195,30 +282,36 @@ export function evaluateAutoMerge({
   if (approvedBy.length === 0) {
     return { action: 'wait', reason: 'waiting for APPROVED review on HEAD SHA' };
   }
+  if (dependabotPr && !approvedBy.includes(REVIEW_BOT_LOGIN)) {
+    return { action: 'wait', reason: `waiting for ${REVIEW_BOT_LOGIN} APPROVED review on HEAD SHA` };
+  }
 
   const scope = detectPrScope(files);
   const required = requiredChecksForScope(scope);
   const latest = latestCheckRunsByName(checkRuns);
+  const externalLatest = dependabotPr ? latestCheckRunsByName(externalCheckRuns) : new Map();
 
   const failing = [];
   const pendingNonCodeQl = [];
   const pendingCodeQl = [];
 
-  for (const [name, run] of latest.entries()) {
-    if (isAutoMergeCheck(name, selfCheckName)) continue;
-    if (run.status !== 'completed') {
-      if (isCodeQlCheck(name)) {
-        const enforced =
-          enforcedChecks != null &&
-          (Boolean(enforcedChecks.requiredContexts?.has(name)) ||
-            Boolean(enforcedChecks.hasCodeScanningCodeQl));
-        if (enforced) pendingCodeQl.push(name);
-        else pendingNonCodeQl.push(name);
-      } else {
-        pendingNonCodeQl.push(name);
+  for (const runMap of [latest, externalLatest]) {
+    for (const [name, run] of runMap.entries()) {
+      if (isAutoMergeCheck(name, selfCheckName)) continue;
+      if (run.status !== 'completed') {
+        if (isCodeQlCheck(name)) {
+          const enforced =
+            enforcedChecks != null &&
+            (Boolean(enforcedChecks.requiredContexts?.has(name)) ||
+              Boolean(enforcedChecks.hasCodeScanningCodeQl));
+          if (enforced) pendingCodeQl.push(name);
+          else pendingNonCodeQl.push(name);
+        } else {
+          pendingNonCodeQl.push(name);
+        }
+      } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
+        failing.push(`${name}=${run.conclusion}`);
       }
-    } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
-      failing.push(`${name}=${run.conclusion}`);
     }
   }
 
@@ -232,12 +325,43 @@ export function evaluateAutoMerge({
     return { action: 'block', reason: `failing check runs: ${failing.join(', ')}` };
   }
 
+  const isSuccessRun = (r) =>
+    Boolean(r && r.status === 'completed' && String(r.conclusion).toLowerCase() === 'success');
   const missingOrUnmet = [];
   for (const name of required) {
-    const run = latest.get(name);
-    if (!run || run.status !== 'completed' || String(run.conclusion).toLowerCase() !== 'success') {
-      missingOrUnmet.push(name);
+    if (name === CHECK_LLM_REVIEW && dependabotPr) {
+      const run = latest.get(name);
+      const extRun = externalLatest.get(name);
+      const failedOrPendingRun = [run, extRun].some(
+        (r) => r && (r.status !== 'completed' || FAILING_CONCLUSIONS.has(String(r.conclusion ?? '').toLowerCase())),
+      );
+      if (failedOrPendingRun || !approvedBy.includes(REVIEW_BOT_LOGIN)) {
+        missingOrUnmet.push(name);
+      }
+      continue;
     }
+    if (dependabotPr) {
+      if (name === CHECK_TIER0) {
+        if (!isSuccessRun(externalLatest.get(name)) || !isSuccessRun(latest.get(name))) {
+          missingOrUnmet.push(name);
+        }
+      } else if (name === CHECK_BUILD_ENGINE) {
+        for (const depEngineCheck of [
+          CHECK_RESOLVE_DEPENDABOT_ENGINE,
+          CHECK_BUILD_DEPENDABOT_ENGINE,
+          CHECK_BUNDLE_DEPENDABOT_ENGINE,
+          CHECK_VERIFY_DEPENDABOT_ENGINE,
+        ]) {
+          if (!isSuccessRun(externalLatest.get(depEngineCheck))) {
+            missingOrUnmet.push(depEngineCheck);
+          }
+        }
+      } else if (!isSuccessRun(externalLatest.get(name))) {
+        missingOrUnmet.push(name);
+      }
+      continue;
+    }
+    if (!isSuccessRun(latest.get(name))) missingOrUnmet.push(name);
   }
 
   if (missingOrUnmet.length > 0 || pendingNonCodeQl.length > 0) {
@@ -285,6 +409,57 @@ function ghApiPaginateArray(path, field = null) {
   return pages.flatMap((p) => (Array.isArray(p) ? p : [p]));
 }
 
+export function dependabotExternalWorkflows({ engineChanged = false, appOrHarnessChanged = false } = {}) {
+  if (!engineChanged && !appOrHarnessChanged) return [];
+  const workflows = ['app-ci.yml'];
+  if (engineChanged) workflows.push('engine-build.yml');
+  return workflows;
+}
+
+export const DEPENDABOT_EXTERNAL_RUN_STATUSES = new Set([
+  'completed',
+  'in_progress',
+  'queued',
+  'waiting',
+  'requested',
+  'pending',
+]);
+
+export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
+  return runs.filter(
+    (r) =>
+      r?.head_branch === 'main' &&
+      r?.actor?.login === BRIDGE_BOT_LOGIN &&
+      DEPENDABOT_EXTERNAL_RUN_STATUSES.has(r?.status) &&
+      matchesDependabotRunTitle(r?.display_title, prNum, headSha),
+  );
+}
+
+function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha) {
+  if (!isDependabotPr(pr) || !isDependabotAllowedFiles(files)) {
+    return [];
+  }
+  const workflows = dependabotExternalWorkflows(detectPrScope(files));
+  if (workflows.length === 0) return [];
+  const actor = encodeURIComponent(BRIDGE_BOT_LOGIN);
+  const jobs = [];
+  for (const workflowFile of workflows) {
+    const runs = ghApiPaginateArray(
+      `repos/${repo}/actions/workflows/${workflowFile}/runs?event=issue_comment&branch=main&actor=${actor}`,
+      'workflow_runs',
+    );
+    const matchingRuns = filterDependabotExternalRuns(runs, prNum, headSha);
+    if (matchingRuns.length > 0) {
+      jobs.push(
+        ...selectDependabotExternalRunJobs(matchingRuns, (r) =>
+          ghApiPaginateArray(`repos/${repo}/actions/runs/${r.id}/jobs`, 'jobs'),
+        ),
+      );
+    }
+  }
+  return jobs;
+}
+
 function main(argv) {
   const [cmd, prNum, headSha, selfCheckName = ''] = argv;
   if (cmd !== 'check-and-merge' || !prNum || !headSha) {
@@ -319,7 +494,15 @@ function main(argv) {
     }
   }
 
-  const decision = evaluateAutoMerge({ pr, files, reviews, checkRuns, selfCheckName, enforcedChecks });
+  const decision = evaluateAutoMerge({
+    pr,
+    files,
+    reviews,
+    checkRuns,
+    externalCheckRuns: fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha),
+    selfCheckName,
+    enforcedChecks,
+  });
   console.log(JSON.stringify(decision, null, 2));
 
   if (decision.action === 'merge-now') {

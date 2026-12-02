@@ -1,0 +1,97 @@
+name: Setup Dependabot Engine Caches & Toolchain
+description: Restores R2 engine caches and extracts bare wasm-tc & assets on main.
+inputs:
+  r2-key-id:
+    description: R2 cache access key ID
+    required: true
+  r2-secret-key:
+    description: R2 cache secret access key
+    required: true
+  r2-art-key-id:
+    description: R2 artifacts access key ID
+    required: true
+  r2-art-secret-key:
+    description: R2 artifacts secret access key
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: host-cache
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/host
+        key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
+    - id: resources-cache
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/host-extra/resources
+        key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
+    - id: ext-cache
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/external
+        key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/host-extra/resources/Data/Demo projects
+        key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
+    - id: wasm-tc
+      uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: ${{ runner.temp }}/wasm-tc
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
+    - if: steps.wasm-tc.outputs.cache-hit != 'true'
+      uses: emscripten-core/setup-emsdk@v16
+      with:
+        version: 7.0.0
+    - shell: bash
+      run: |
+        [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
+        test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
+    - if: steps.host-cache.outputs.cache-hit != 'true' || steps.resources-cache.outputs.cache-hit != 'true' || steps.ext-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-art-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-art-secret-key }}
+        SRC: s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe
+      run: bash tools/harness-v2/run-engine-assets.sh "${{ steps.host-cache.outputs.cache-hit }}" "${{ steps.resources-cache.outputs.cache-hit }}" "${{ steps.ext-cache.outputs.cache-hit }}" 1
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/blend2d-*.tar.gz
+        key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
+        restore-keys: blend2d-src-
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/obj-cache
+        key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
+        restore-keys: obj-cache-llvm23-
+    # Intentionally omit hyb-cache & vst-ext restores so Dependabot Cargo bumps re-run PR-built Rust translators/runtimes.
+    - uses: runs-on/cache/restore@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: lift/out-app/.br-cache
+        key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
+        restore-keys: br-cache-v1-

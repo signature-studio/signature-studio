@@ -1,5 +1,5 @@
-# Automated Read-Only LLM Code Review (immutable origin/main rules, zero-token reviewer, isolated submit-review).
-name: pr-review
+name: pr-review # Automated LLM Code Review + Auto-Merge Gate (PR/Dependabot-comment events only; zero workflow_run/dispatch/call/schedule)
+run-name: "pr-review PR #${{ github.event.pull_request.number || github.event.issue.number || 0 }} ${{ github.event.pull_request.head.sha || (github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.comment.body) || github.sha }}"
 on:
   pull_request:
     branches:
@@ -9,15 +9,43 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+  issue_comment:
+    types:
+      - created
 permissions:
   contents: read
 concurrency:
-  group: pr-review-${{ github.event.pull_request.number }}
+  group: pr-review-${{ (github.event_name == 'pull_request' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.number) || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:run ') && github.event.issue.number) || format('noop-{0}', github.run_id) }}
   cancel-in-progress: true
 jobs:
+  resolve:
+    if: "(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:'))"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.out.outputs.mode }}
+      ok: ${{ steps.out.outputs.ok }}
+      pr_number: ${{ steps.out.outputs.pr_number }}
+      head_sha: ${{ steps.out.outputs.head_sha }}
+      base_ref: ${{ steps.out.outputs.base_ref }}
+    steps:
+      - if: github.event_name == 'issue_comment'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then jq -r '"ok=true\nmode=run\npr_number=\(.pull_request.number)\nhead_sha=\(.pull_request.head.sha)\nbase_ref=\(.pull_request.base.ref)"' "$GITHUB_EVENT_PATH" >> "$GITHUB_OUTPUT"; else node tools/harness-v2/dependabot-pr.mjs resolve "$GITHUB_EVENT_PATH"; fi
   llm-review:
     name: LLM Code Review
-    if: "!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'"
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true' && needs.resolve.outputs.mode == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -28,9 +56,9 @@ jobs:
       parsed: ${{ steps.parse.outputs.parsed }}
     env:
       GH_REPO: ${{ github.repository }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+      BASE_REF: ${{ needs.resolve.outputs.base_ref }}
       REVIEW_MODEL: ${{ vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -41,20 +69,18 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
-      - name: Build review context using immutable base-branch rules & parser
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail; mkdir -p "$RUNNER_TEMP/review-out" "$RUNNER_TEMP/chunks" "$RUNNER_TEMP/verdicts"; git worktree add --detach "$RUNNER_TEMP/trusted-main" "origin/$BASE_REF"
           git -c "credential.helper=!gh auth git-credential" fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
           test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
-          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"; linked=$(node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" linked-issue "$RUNNER_TEMP/pr.json" || true); printf '%s' "$linked" > "$RUNNER_TEMP/review-out/linked.txt"; [ -z "$linked" ] || gh api "repos/$GH_REPO/issues/$linked" > "$RUNNER_TEMP/issue.json" || rm -f "$RUNNER_TEMP/issue.json"
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" | jq 'if .user.login == "dependabot[bot]" then .body = "" else . end' > "$RUNNER_TEMP/pr.json"; linked=$(node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" linked-issue "$RUNNER_TEMP/pr.json" || true); printf '%s' "$linked" > "$RUNNER_TEMP/review-out/linked.txt"; [ -z "$linked" ] || gh api "repos/$GH_REPO/issues/$linked" > "$RUNNER_TEMP/issue.json" || rm -f "$RUNNER_TEMP/issue.json"
           git diff --stat "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff-stat.txt"; git log --no-merges --oneline "origin/$BASE_REF..FETCH_HEAD" > "$RUNNER_TEMP/commits.txt"; git diff --no-renames "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff.patch"; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" prepare-chunks "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/chunks"
       - uses: $/.github/actions/setup-opencode
         with:
           opencode-auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
-      - name: Run sandboxed read-only OpenCode reviewer & parse verdict (zero GitHub token)
-        id: parse
+      - id: parse
         run: |
           set -euo pipefail; trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"' EXIT; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc; count=$(jq -er '.count' "$RUNNER_TEMP/chunks/manifest.json"); vf=()
           for idx in $(seq 0 $((count - 1))); do num=$((idx + 1)); pad=$(printf '%03d' "$idx"); chunk_file="$RUNNER_TEMP/chunks/chunk-${pad}.patch"; pf="$RUNNER_TEMP/p-${pad}.md"; rf="$RUNNER_TEMP/review-out/r-${pad}.txt"; v="$RUNNER_TEMP/verdicts/v-${pad}.json"
@@ -64,15 +90,16 @@ jobs:
       - if: "!cancelled()"
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: pr-review-${{ github.event.pull_request.number }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/review-out
+          name: pr-review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
           retention-days: 7
+          path: ${{ runner.temp }}/review-out
           overwrite: true
       - run: test "$(jq -r .verdict "$RUNNER_TEMP/review-out/verdict.json")" = "APPROVE"
-
   submit-review:
     name: Submit LLM Review Verdict
-    needs: llm-review
+    needs:
+      - resolve
+      - llm-review
     if: "!cancelled() && needs.llm-review.outputs.parsed == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -80,57 +107,44 @@ jobs:
       contents: read
     env:
       GH_REPO: ${{ github.repository }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
       APP_CLIENT_ID: ${{ secrets.GH_REVIEW_APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.GH_REVIEW_APP_PEM }}
       APP_INSTALLATION_ID: ${{ vars.GH_REVIEW_APP_INSTALLATION_ID }}
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: pr-review-${{ github.event.pull_request.number }}-${{ github.run_id }}
+          name: pr-review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-in
-      - name: Mint Reviewer App token & submit PR review
-        run: |
-          set -euo pipefail
-          v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"
+      - run: |
+          set -euo pipefail; v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"
           curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
           echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
           mkdir -p "$b" ~/.config/botid
           tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
-          trap 'rm -f ~/.config/botid/config.json "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml"' EXIT
-          (umask 077; jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" '{default: "worker", identities: {worker: {clientId: $c, privateKey: $k, installationId: $i}}}' > ~/.config/botid/config.json)
-          "$b/botid" issue 2>/dev/null
-          e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}")
-          rm -f ~/.config/botid/config.json
-          export GIT_CONFIG_GLOBAL GH_CONFIG_DIR
-          GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL); GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
-          verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json"); linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true)
-          event=REQUEST_CHANGES; [ "$verdict" = "APPROVE" ] && event=APPROVE
-          jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id:$c,event:$e,body:.}' "$RUNNER_TEMP/review-in/review-body.md" | gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null
-          [ "$verdict" = "APPROVE" ] || { [ -z "$linked" ] || gh issue comment "$linked" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER (${HEAD_SHA:0:12}): $(jq -r .summary "$RUNNER_TEMP/review-in/verdict.json")"; exit 1; }
-
+          trap 'rm -f ~/.config/botid/config.json "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml"' EXIT; (umask 077; jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" '{default:"worker",identities:{worker:{clientId:$c,privateKey:$k,installationId:$i}}}' > ~/.config/botid/config.json)
+          "$b/botid" issue 2>/dev/null; e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}"); rm -f ~/.config/botid/config.json; export GIT_CONFIG_GLOBAL GH_CONFIG_DIR; GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL); GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
+          verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json"); linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true); event=REQUEST_CHANGES; [ "$verdict" = "APPROVE" ] && event=APPROVE; jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id:$c,event:$e,body:.}' "$RUNNER_TEMP/review-in/review-body.md" | gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null; [ "$verdict" = "APPROVE" ] || { [ -z "$linked" ] || gh issue comment "$linked" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER (${HEAD_SHA:0:12}): $(jq -r .summary "$RUNNER_TEMP/review-in/verdict.json")"; exit 1; }
   auto-merge:
     name: Auto-Merge Gate (pr-review)
     needs:
+      - resolve
       - llm-review
       - submit-review
-    if: "success() && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge'))"
+    if: "always() && !cancelled() && needs.resolve.result == 'success' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.llm-review.result == 'success' && needs.submit-review.result == 'success') || (github.event_name == 'issue_comment' && needs.resolve.outputs.ok == 'true' && (needs.resolve.outputs.mode == 'recheck' || (needs.llm-review.result == 'success' && needs.submit-review.result == 'success'))))"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: auto-merge-pr-${{ github.event.pull_request.number }}
+      group: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: 26
       - env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
-        run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number }}" "${{ github.event.pull_request.head.sha }}" "Auto-Merge Gate (pr-review)"
+        run: bash tools/harness-v2/run-auto-merge.sh "${{ needs.resolve.outputs.pr_number }}" "${{ needs.resolve.outputs.head_sha }}" "Auto-Merge Gate (pr-review)"

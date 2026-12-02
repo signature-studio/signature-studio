@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEPENDABOT_LOGIN } from './constants.mjs';
 
 export const REVIEW_MARKER_PREFIX = '<!-- harness-v2:llm-review:';
 export const MAX_DIFF_CHARS = 160000;
@@ -44,11 +45,17 @@ export function buildReadOnlyOpenCodeConfig(agentName, model) {
   };
 }
 
+function isDependabotPr(pr = {}) {
+  const headRef = String(pr.head?.ref ?? pr.headRefName ?? '');
+  return String(pr.user?.login ?? '') === DEPENDABOT_LOGIN || headRef.startsWith('dependabot/');
+}
+
 export function extractLinkedIssueNumber(pr = {}) {
+  const headRef = String(pr.head?.ref ?? pr.headRefName ?? '');
+  if (isDependabotPr(pr)) return null;
   const body = String(pr.body ?? '');
   const closeMatch = /\b(?:closes|fixes|resolves)\s+#(\d+)\b/i.exec(body);
   if (closeMatch) return Number(closeMatch[1]);
-  const headRef = String(pr.head?.ref ?? pr.headRefName ?? '');
   const branchMatch = /^agent\/issue-(\d+)$/.exec(headRef);
   if (branchMatch) return Number(branchMatch[1]);
   return null;
@@ -495,6 +502,17 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
       ].join('\n\n')
     : '## Linked Issue\n(none linked)';
 
+  const isDependabot = isDependabotPr(pr);
+  const prTitle = isDependabot
+    ? '(Dependabot PR title omitted for prompt-injection defense)'
+    : (pr.title ?? '');
+  const prHeadRef = isDependabot
+    ? '(Dependabot head ref omitted for prompt-injection defense)'
+    : (pr.head?.ref ?? pr.headRefName ?? '');
+  const prBodySection = isDependabot
+    ? '(Dependabot PR body omitted for prompt-injection defense)'
+    : String(pr.body ?? '').slice(0, 4000);
+
   return [
     'You are the automated, read-only LLM Code Reviewer for Signature Studio.',
     'Review this Pull Request strictly against repository rules in AGENTS.md and the linked Issue specification.',
@@ -526,10 +544,10 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
     agentsMd,
     '',
     '---',
-    `## Pull Request #${pr.number ?? '?'}: ${pr.title ?? ''}`,
-    `Head: \`${pr.head?.ref ?? ''}\` -> Base: \`${pr.base?.ref ?? 'main'}\``,
+    `## Pull Request #${pr.number ?? '?'}: ${prTitle}`,
+    `Head: \`${prHeadRef}\` -> Base: \`${pr.base?.ref ?? 'main'}\``,
     '',
-    String(pr.body ?? '').slice(0, 4000),
+    prBodySection,
     '',
     '---',
     issueSection,

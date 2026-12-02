@@ -15,7 +15,8 @@ type ActionSpec =
   | { kind: "trigger-agent"; body: string }
   | { kind: "set-status"; status: StatusName }
   | { kind: "sendback-if-in-review"; body: string }
-  | { kind: "unblock-ready"; body: string };
+  | { kind: "unblock-ready"; body: string }
+  | { kind: "trigger-dependabot"; mode: "run" | "recheck" };
 
 type Rule = {
   name: string;
@@ -56,7 +57,13 @@ export const BRIDGE_CONFIG = {
   attemptPrefix: "<!-- harness-v2:attempt:",
   breakerMarker: "<!-- harness-v2:circuit-breaker -->",
   llmReviewMarker: "<!-- harness-v2:llm-review:changes-requested -->",
+  dependabotLogin: "dependabot[bot]",
+  dependabotBranchPrefix: "dependabot/",
+  dependabotRunPrefix: "<!-- project-bridge:dependabot:run ",
+  dependabotRecheckPrefix: "<!-- project-bridge:dependabot:recheck ",
 } as const;
+
+const REPO_FULL = `${BRIDGE_CONFIG.owner}/${BRIDGE_CONFIG.repo}`;
 
 export const RULES: readonly Rule[] = [
   {
@@ -145,9 +152,35 @@ export const RULES: readonly Rule[] = [
       { kind: "unblock-ready", body: BRIDGE_CONFIG.runMarker },
     ],
   },
+  {
+    name: "dependabot-pr-open-sync",
+    event: "pull_request",
+    action: ["opened", "synchronize", "reopened", "ready_for_review"],
+    match: {
+      "pull_request.state": "open",
+      "pull_request.draft": false,
+      "pull_request.user.login": BRIDGE_CONFIG.dependabotLogin,
+      "pull_request.head.ref": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
+      "pull_request.base.ref": "main",
+      "pull_request.head.repo.full_name": REPO_FULL,
+      "pull_request.base.repo.full_name": REPO_FULL,
+    },
+    run: [{ kind: "trigger-dependabot", mode: "run" }],
+  },
+  {
+    name: "dependabot-check-suite-recheck",
+    event: "check_suite",
+    action: "completed",
+    match: {
+      "repository.full_name": REPO_FULL,
+      "check_suite.app.slug": "github-actions",
+      "check_suite.conclusion": "success",
+      "check_suite.head_branch": { startsWith: BRIDGE_CONFIG.dependabotBranchPrefix },
+    },
+    run: [{ kind: "trigger-dependabot", mode: "recheck" }],
+  },
 ];
 
-const REPO_FULL = `${BRIDGE_CONFIG.owner}/${BRIDGE_CONFIG.repo}`;
 const API_BASE = "https://api.github.com";
 const PKCS8_RSA_PREFIX = new Uint8Array([
   0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
@@ -400,11 +433,111 @@ const setProjectStatus = async (
   return itemId;
 };
 
+type DependabotPull = {
+  number?: number;
+  state?: string;
+  draft?: boolean;
+  user?: { login?: string };
+  head?: { ref?: string; sha?: string; repo?: { id?: number; full_name?: string } };
+  base?: { ref?: string; repo?: { id?: number; full_name?: string } };
+};
+
+type CheckSuitePull = {
+  number?: unknown;
+  head?: { ref?: unknown; sha?: unknown; repo?: { id?: unknown } };
+  base?: { ref?: unknown; repo?: { id?: unknown } };
+};
+
+const isValidDependabotPull = (
+  pr: DependabotPull,
+  headSha: string,
+): pr is DependabotPull & { number: number } =>
+  typeof pr.number === "number" &&
+  pr.state === "open" &&
+  pr.draft === false &&
+  pr.user?.login === BRIDGE_CONFIG.dependabotLogin &&
+  typeof pr.head?.ref === "string" &&
+  pr.head.ref.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix) &&
+  pr.base?.ref === "main" &&
+  pr.head.sha === headSha &&
+  pr.head.repo?.full_name === REPO_FULL &&
+  pr.base?.repo?.full_name === REPO_FULL;
+
 const runAction = async (
   token: string,
   spec: ActionSpec,
   payload: Payload,
 ): Promise<Record<string, unknown>> => {
+  if (spec.kind === "trigger-dependabot") {
+    if (spec.mode === "run") {
+      const prNumber = getPath(payload, "pull_request.number");
+      const headSha = getPath(payload, "pull_request.head.sha");
+      if (
+        typeof prNumber !== "number" ||
+        typeof headSha !== "string" ||
+        !/^[0-9a-f]{40}$/i.test(headSha)
+      ) {
+        return { kind: spec.kind, mode: spec.mode, skipped: true };
+      }
+      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${prNumber}/comments`, {
+        body: `${BRIDGE_CONFIG.dependabotRunPrefix}${headSha} -->`,
+      });
+      return { kind: spec.kind, mode: spec.mode, issue: prNumber, sha: headSha };
+    }
+    const headSha = getPath(payload, "check_suite.head_sha");
+    if (typeof headSha !== "string" || !/^[0-9a-f]{40}$/i.test(headSha)) {
+      return { kind: spec.kind, mode: spec.mode, skipped: true };
+    }
+    const rawPrs = getPath(payload, "check_suite.pull_requests");
+    const candidateNums: number[] = [];
+    if (Array.isArray(rawPrs)) {
+      for (const entry of rawPrs) {
+        const p = entry as CheckSuitePull;
+        if (
+          typeof p.number === "number" &&
+          p.base?.ref === "main" &&
+          typeof p.head?.ref === "string" &&
+          p.head.ref.startsWith(BRIDGE_CONFIG.dependabotBranchPrefix) &&
+          p.head.sha === headSha &&
+          typeof p.head.repo?.id === "number" &&
+          p.head.repo.id === p.base?.repo?.id &&
+          !candidateNums.includes(p.number)
+        ) {
+          candidateNums.push(p.number);
+        }
+      }
+    }
+    const verified: Array<DependabotPull & { number: number }> = [];
+    if (candidateNums.length > 0) {
+      for (const num of candidateNums) {
+        const pr = await ghRest<DependabotPull>(token, "GET", `/repos/${REPO_FULL}/pulls/${num}`);
+        if (isValidDependabotPull(pr, headSha)) verified.push(pr);
+      }
+    } else if (!Array.isArray(rawPrs) || rawPrs.length === 0) {
+      const pulls = await ghRest<DependabotPull[]>(
+        token,
+        "GET",
+        `/repos/${REPO_FULL}/commits/${headSha}/pulls?per_page=20`,
+      );
+      for (const pr of pulls) {
+        if (
+          isValidDependabotPull(pr, headSha) &&
+          !verified.some((existing) => existing.number === pr.number)
+        ) {
+          verified.push(pr);
+        }
+      }
+    }
+    if (verified.length === 0) return { kind: spec.kind, mode: spec.mode, skipped: true };
+    const triggered: number[] = [];
+    for (const pr of verified) {
+      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${pr.number}/comments`, {
+        body: `${BRIDGE_CONFIG.dependabotRecheckPrefix}${headSha} -->`,
+      });
+      triggered.push(pr.number);
+    }
+    return { kind: spec.kind, mode: spec.mode, sha: headSha, triggered };
+  }
   if (spec.kind === "trigger-agent") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };

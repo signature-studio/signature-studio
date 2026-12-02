@@ -46,6 +46,7 @@
 - 日本語のドキュメント・コメントには現代の標準的な IT 用語を使い、独自造語を使わない。
 - 答えがリポジトリ・PR・run・Issue の状態に依る質問には、必ず状態を確かめてから答える（L-091）。
 - `github-actions[bot]`（`github.token` / `GITHUB_TOKEN`）による PR の作成・レビュー・修正・コメント・コミット・push・マージを禁止し、書き込み系の GitHub 操作はすべて GitHub App トークン（`tools/harness-v2/mint-app-token.sh`）で処理する（L-109）。PR レビュー投稿には PR 作成者（`oc-worker-for-signature-studio[bot]`）とは別のレビュー用 App（`oc-pm-for-signature-studio[bot]`）のトークンを使う。
+- 今後、Dependabot PR（`dependabot[bot]` かつ同一リポジトリの `dependabot/*` ブランチ）はエージェントが自動でマージする（L-110）。対象は `app/package*.json`・`lift/**/Cargo.{toml,lock}` の依存関係更新とし（`.github/`・`guard/`・`tools/harness-v2/` 等の保護領域は作業者 PR と同様に人間マージ）、`pull_request_target`・`workflow_run` 等の禁止イベントや `github-actions[bot]` による書き込みを使わず、`pm-work/project-bridge/` と GitHub App 経由で `main` 定義の Tier-0・該当 Tier-1 E2E/Perf Gate・CodeQL・`oc-pm-for-signature-studio[bot]` LLM レビューの全ゲート通過を検証したうえで自動マージする。
 
 ## GitHub に登録済みの値
 - Secrets: `OPENCODE_AUTH_JSON`、`R2_CACHE_ASSETS_ACCESS_KEY_ID`・`R2_CACHE_ASSETS_SECRET_ACCESS_KEY`、`R2_ARTIFACT_ACCESS_KEY_ID`・`R2_ARTIFACT_SECRET_ACCESS_KEY`、`CLOUDFLARE_API_TOKEN`、`GH_APP_CLIENT_ID`・`GH_APP_PEM`、`GH_REVIEW_APP_CLIENT_ID`・`GH_REVIEW_APP_PEM`
