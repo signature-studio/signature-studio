@@ -2,7 +2,7 @@
 // pm-work/tools/create-issues.mjs [--apply [--resume]] [--drafts DIR] [--milestones FILE] [--state FILE] [--existing FILE] : 下書き(pm-work/issue-drafts/[0-9]*.md)と pm-work/milestones.md から、GitHub に Issue・マイルストーン・ラベル・プロジェクトの設定・Issue field の値を作る。PM が依頼者の承認の後に実行するツール。
 // --existing FILE: 既に作った下書きの表(pm-work/created-issues.tsv の形。下書き番号・#Issue 番号・題名・Type)。増分の起票(第 2 波)で、今回の下書きの parent・blocked_by・本文の #{{NNN}} が、この表の番号に解決される。全部作り終えたら、この表に追記する(途中で止まったときは追記しない)。表に在る下書き番号と重複すると止まる。
 // 既定は dry-run: 検査だけをして、実行する呼び出しの一覧を出す(gh を呼ばない)。--apply で実行する。
-// 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → プロジェクトに追加して Size → Issue field の Priority を Issue ごとに設定(Status は Project #3 の既定 Backlog で管理)。
+// 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size・Status、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(Type 未設定で作成し、本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → Issue Type 設定 → プロジェクトに追加して Size・Priority → 最後に Status(ブロックなしの Task は Ready、ブロック中や非 Task は Backlog)を設定。
 // 状態は --state に 1 手ごとに書く。既定は .tmp-create-state.json(--drafts を変えたときは .tmp-create-state-<下書きの場所の名前>.json)。途中で止まったら --apply --resume で続ける。作った Issue は作り直さない。
 // 読みと書きは gh api だけを使う(gh issue create は使わない。Issue Type と関係の API を使うため)。リポジトリは GH_REPO(無ければ GITHUB_REPOSITORY)。
 // 終了コード: 0 = 完了、1 = 検査か実行が失敗(理由を標準エラーに出す)、2 = 使い方の誤り。
@@ -16,6 +16,7 @@ const SIZES = ['XS', 'S', 'M', 'L', 'XL'];
 const PRIORITIES = ['Urgent', 'High', 'Medium', 'Low'];
 // Priority は組織の Issue field で、プロジェクトの単一選択ではない(プロジェクトの同名のフィールドは選択肢が空)
 const FIELDS = { Size: SIZES };
+const STATUS_OPTIONS = ['Backlog', 'Ready'];
 const KEYS = ['draft', 'title', 'type', 'milestone', 'parent', 'blocked_by', 'labels', 'size', 'priority', 'project'];
 const RESERVED = ['needs-owner', 'task', 'epic', ...TYPES, ...SIZES, ...PRIORITIES].map((s) => s.toLowerCase());
 const REF = /#\{\{(\d{3})\}\}/g;
@@ -227,7 +228,7 @@ function plan({ drafts, sorted, byN, milestones, labels, project, ext }) {
   say(`1. 事前の検査(読みだけ): プロジェクト ${project} の Size の選択肢、組織の Issue field の Priority(${PRIORITIES.join('・')})、Issue Type(${[...new Set(drafts.map((d) => d.type))].join(', ')})`);
   say(`2. ラベルを作る(無い物だけ): ${labels.join(', ')}`);
   say(`3. マイルストーンを作る(無い物だけ): ${[...milestones.keys()].join(' | ')}`);
-  say('4. Issue を作る(依存の順。本文の #{{NNN}} はそのまま):');
+  say('4. Issue を作る(依存の順。Type は依存接続後に設定、本文の #{{NNN}} はそのまま):');
   for (const n of sorted) {
     const d = byN.get(n);
     say(`   作る ${n} ${d.type} [${d.labels.join(',')}] ${d.milestone ?? '(マイルストーン無し)'} ${d.title}`);
@@ -241,10 +242,13 @@ function plan({ drafts, sorted, byN, milestones, labels, project, ext }) {
     if (d.parent !== null) say(`   親子 ${d.parent} -> ${n}`);
     for (const b of d.blocked_by) say(`   blocked by ${n} <- ${b}`);
   }
-  say(`7. プロジェクトに追加し、Size を設定: ${sorted.length} 件`);
-  for (const n of sorted) say(`   追加 ${n} Size=${byN.get(n).size}`);
-  say(`8. Priority を組織の Issue field に設定(Issue ごと): ${sorted.length} 件`);
-  for (const n of sorted) say(`   設定 ${n} Priority=${byN.get(n).priority}`);
+  say(`7. Issue Type を設定(PATCH): ${sorted.length} 件`);
+  say(`8. プロジェクトに追加し、Size・Priority・Status を設定: ${sorted.length} 件`);
+  for (const n of sorted) {
+    const d = byN.get(n);
+    const initialStatus = d.type === 'Task' && d.blocked_by.length === 0 ? 'Ready' : 'Backlog';
+    say(`   追加 ${n} Size=${d.size} Priority=${d.priority} Status=${initialStatus}`);
+  }
   return L.join('\n');
 }
 
@@ -284,7 +288,7 @@ function precheck(project, drafts) {
   if (!p) die([`プロジェクト ${project} が読めない(無い、または App に読む権限が無い)`]);
   const problems = [];
   const fields = {};
-  for (const [name, want] of Object.entries(FIELDS)) {
+  for (const [name, want] of [...Object.entries(FIELDS), ['Status', STATUS_OPTIONS]]) {
     const f = p.fields.nodes.find((x) => x?.name === name && x.options);
     if (!f) { problems.push(`プロジェクトに単一選択のフィールド ${name} が無い`); continue; }
     const options = new Map(f.options.map((o) => [o.name, o.id]));
@@ -374,13 +378,12 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
   for (const n of sorted) {
     if (st.drafts[n]) continue;
     const d = byN.get(n);
-    const body = { title: d.title, body: d.body, type: d.type, labels: [...d.labels] };
+    const body = { title: d.title, body: d.body, labels: [...d.labels] };
     if (d.milestone !== null) body.milestone = msNumber.get(d.milestone);
     const r = api('POST', `repos/${repo}/issues`, body);
     st.drafts[n] = { number: r.number, id: r.id, node: r.node_id, type: r.type?.name ?? null };
     save();
     console.log(`作った ${n} -> #${r.number}`);
-    if (st.drafts[n].type !== d.type) die([`#${r.number}(下書き ${n})の Issue Type が ${d.type} でない(実際: ${st.drafts[n].type ?? '無し'})。状態ファイルに記録した。直してから --apply --resume`]);
   }
 
   for (const n of sorted) {
@@ -412,6 +415,17 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
 
   for (const n of sorted) {
     const d = byN.get(n);
+    const k = `type:${n}`;
+    if (done(k)) continue;
+    const patched = api('PATCH', `repos/${repo}/issues/${st.drafts[n].number}`, { type: d.type });
+    st.drafts[n].type = patched?.type?.name ?? null;
+    save();
+    if (st.drafts[n].type !== d.type) die([`#${st.drafts[n].number}(下書き ${n})の Issue Type が ${d.type} でない(実際: ${st.drafts[n].type ?? '無し'})。状態ファイルに記録した。直してから --apply --resume`]);
+    mark(k);
+  }
+
+  for (const n of sorted) {
+    const d = byN.get(n);
     const rec = st.drafts[n];
     if (!rec.item) {
       rec.item = gql(M_ADD, { project: pre.projectId, content: rec.node }).addProjectV2ItemById.item.id;
@@ -429,6 +443,22 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
     const k = `issue-priority:${n}`;
     if (done(k)) continue;
     api('POST', `repos/${repo}/issues/${st.drafts[n].number}/issue-field-values`, { issue_field_values: [{ field_id: pre.priorityFieldId, value: byN.get(n).priority }] });
+    mark(k);
+  }
+
+  for (const n of sorted) {
+    const k = `status:${n}`;
+    if (done(k)) continue;
+    const d = byN.get(n);
+    const item = st.drafts[n];
+    const hasOpenBlocker = () =>
+      listAll(`repos/${repo}/issues/${item.number}/dependencies/blocked_by`).some((b) => b?.state === 'open');
+    let status = d.type === 'Task' && !hasOpenBlocker() ? 'Ready' : 'Backlog';
+    gql(M_SET, { project: pre.projectId, item: item.item, field: pre.fields.Status.id, option: pre.fields.Status.options.get(status) });
+    if (d.type === 'Task' && status === 'Backlog' && !hasOpenBlocker()) {
+      status = 'Ready';
+      gql(M_SET, { project: pre.projectId, item: item.item, field: pre.fields.Status.id, option: pre.fields.Status.options.get(status) });
+    }
     mark(k);
   }
 

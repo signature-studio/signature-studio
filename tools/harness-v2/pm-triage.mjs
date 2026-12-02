@@ -68,6 +68,11 @@ export function attachLiveOpenBlockers(blockerNums = [], fetchBlocker, attachBlo
   return openBlockers;
 }
 
+export function shouldPromoteAfterBacklogWrite(openBlockers = [], fetchBlocker) {
+  if (!Array.isArray(openBlockers) || openBlockers.length === 0) return false;
+  return !openBlockers.some((blockerNum) => fetchBlocker(blockerNum)?.state === 'open');
+}
+
 export function extractSingleAcceptCommand(body = '') {
   const lines = String(body).replace(/\r/g, '').split('\n');
   const fence = /^```accept[ \t]*$/;
@@ -361,9 +366,10 @@ function applyPlan(repo, plan) {
       body: item.body,
       type: item.type,
     });
+    const fetchBlocker = (blockerNum) => ghApi('GET', `repos/${repo}/issues/${blockerNum}`);
     const openBlockers = attachLiveOpenBlockers(
       item.blocked_by ?? [],
-      (blockerNum) => ghApi('GET', `repos/${repo}/issues/${blockerNum}`),
+      fetchBlocker,
       (blockerId) => ghApi('POST', `repos/${repo}/issues/${issue.number}/dependencies/blocked_by`, { issue_id: blockerId }),
     );
     const added = ghGql(M_ADD, { project: proj.id, content: issue.node_id });
@@ -372,8 +378,12 @@ function applyPlan(repo, plan) {
     if (sizeField && sizeOpt) {
       ghGql(M_SET, { project: proj.id, item: itemId, field: sizeField.id, option: sizeOpt });
     }
-    const targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
+    let targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
     ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get(targetStatus) });
+    if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchBlocker)) {
+      targetStatus = 'Ready';
+      ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get('Ready') });
+    }
     created.push({ number: issue.number, title: item.title, size: item.size, status: targetStatus });
   }
   console.log(JSON.stringify({ applied: created, reason: plan.reason }, null, 2));

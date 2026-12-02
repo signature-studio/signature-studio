@@ -84,6 +84,7 @@ import {
   extractSingleAcceptCommand,
   sanitizePromptLegacyTokens,
   selectInitialProjectStatus,
+  shouldPromoteAfterBacklogWrite,
   validatePmPlan,
 } from '../tools/harness-v2/pm-triage.mjs';
 
@@ -1773,6 +1774,126 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   assert.deepEqual(closedOnlyAttached, []);
   assert.deepEqual(allClosedBlockers, []);
   assert.equal(selectInitialProjectStatus({ blockedBy: allClosedBlockers }), 'Ready');
+
+  // Post-Backlog-write re-check closes the race window if a blocker closes after attachLiveOpenBlockers and before Status=Backlog lands
+  assert.equal(shouldPromoteAfterBacklogWrite([], () => ({ state: 'closed' })), false);
+  assert.equal(shouldPromoteAfterBacklogWrite([1601], () => ({ state: 'open' })), false);
+  assert.equal(shouldPromoteAfterBacklogWrite([1601], () => ({ state: 'closed' })), true);
+  assert.equal(
+    shouldPromoteAfterBacklogWrite([1601, 1602], (n) => ({ 1601: { state: 'closed' }, 1602: { state: 'open' } })[n]),
+    false,
+  );
+
+  // create-issues.mjs defers Issue Type until after blocked_by attachment so Rule 10 never races wave creation,
+  // and sets Project #3 Status last (Ready for unblocked Task, Backlog for blocked Task)
+  const ciTmp = fs.mkdtempSync(path.join(repo, '.tmp-create-issues-'));
+  try {
+    const draftsDir = path.join(ciTmp, 'drafts');
+    const binDir = path.join(ciTmp, 'bin');
+    const logPath = path.join(ciTmp, 'gh-log.jsonl');
+    fs.mkdirSync(draftsDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(draftsDir, 'LABELS.md'), '| label | color |\n| --- | --- |\n| `ui` | `#112233` |\n');
+    fs.writeFileSync(
+      path.join(ciTmp, 'milestones.md'),
+      '# Milestones\n\n| 番号 | タイトル | 対応 |\n| --- | --- | --- |\n| M1 | Wave Test | - |\n\n### Wave Test\n\n- 説明: test\n',
+    );
+    fs.writeFileSync(
+      path.join(draftsDir, '001-base.md'),
+      '---\ndraft: 001\ntitle: Base task for wave ordering\ntype: Task\nmilestone: Wave Test\nparent: null\nblocked_by: []\nlabels: []\nsize: M\npriority: High\nproject: signature-studio/3\n---\n\nBase body\n',
+    );
+    fs.writeFileSync(
+      path.join(draftsDir, '002-dep.md'),
+      '---\ndraft: 002\ntitle: Dependent task blocked by 001\ntype: Task\nmilestone: Wave Test\nparent: null\nblocked_by: [001]\nlabels: []\nsize: L\npriority: Medium\nproject: signature-studio/3\n---\n\nDepends on #{{001}}\n',
+    );
+    const ghShim = path.join(binDir, 'gh');
+    fs.writeFileSync(
+      ghShim,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const methodIdx = args.indexOf('-X');
+const method = methodIdx >= 0 ? args[methodIdx + 1] : 'GET';
+const endpoint = args[methodIdx >= 0 ? methodIdx + 2 : 1] || '';
+const stdin = args.includes('--input') ? fs.readFileSync(0, 'utf8') : '';
+const body = stdin ? JSON.parse(stdin) : null;
+const logFile = process.env.GH_LOG;
+fs.appendFileSync(logFile, JSON.stringify({ method, endpoint, body }) + '\\n');
+const statePath = logFile + '.state';
+const st = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : { nextNum: 500, blockers: {} };
+const out = (v) => process.stdout.write(JSON.stringify(v));
+if (endpoint === 'graphql') {
+  const q = String(body?.query || '');
+  if (q.includes('projectV2')) {
+    out({ data: { organization: { projectV2: { id: 'PVT_3', fields: { nodes: [
+      { id: 'F_SIZE', name: 'Size', options: ['XS','S','M','L','XL'].map((n) => ({ id: 'O_' + n, name: n })) },
+      { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Backlog', name: 'Backlog' }, { id: 'O_Ready', name: 'Ready' }] },
+    ] } } } } });
+  } else if (q.includes('addProjectV2ItemById')) {
+    out({ data: { addProjectV2ItemById: { item: { id: 'PVTI_' + body.variables.content } } } });
+  } else {
+    out({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: body.variables.item } } } });
+  }
+} else if (endpoint.includes('/issue-fields')) {
+  out([{ id: 77, name: 'Priority', data_type: 'single_select', options: ['Urgent','High','Medium','Low'].map((n) => ({ name: n })) }]);
+} else if (endpoint.includes('/issue-types')) {
+  out([{ name: 'Task' }, { name: 'Feature' }, { name: 'Bug' }]);
+} else if (method === 'GET' && endpoint.includes('/dependencies/blocked_by')) {
+  const m = /issues\\/(\\d+)\\/dependencies/.exec(endpoint);
+  out((st.blockers[m[1]] || []).map((id) => ({ id, state: 'open' })));
+} else if (method === 'GET') {
+  out([]);
+} else if (method === 'POST' && /\\/milestones$/.test(endpoint)) {
+  out({ number: 1 });
+} else if (method === 'POST' && /\\/issues$/.test(endpoint)) {
+  const num = ++st.nextNum;
+  fs.writeFileSync(statePath, JSON.stringify(st));
+  out({ number: num, id: 1000 + num, node_id: 'I_' + num, type: body?.type ? { name: body.type } : null });
+} else if (method === 'POST' && endpoint.includes('/dependencies/blocked_by')) {
+  const m = /issues\\/(\\d+)\\/dependencies/.exec(endpoint);
+  st.blockers[m[1]] = [...(st.blockers[m[1]] || []), body.issue_id];
+  fs.writeFileSync(statePath, JSON.stringify(st));
+  out({});
+} else if (method === 'PATCH' && /\\/issues\\/\\d+$/.test(endpoint)) {
+  out({ type: body?.type ? { name: body.type } : null });
+} else {
+  out({});
+}
+`,
+      { mode: 0o755 },
+    );
+    const res = spawnSync(
+      process.execPath,
+      [
+        path.join(repo, 'pm-work/tools/create-issues.mjs'),
+        '--apply',
+        '--drafts', draftsDir,
+        '--milestones', path.join(ciTmp, 'milestones.md'),
+        '--state', path.join(ciTmp, 'state.json'),
+      ],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, GH_REPO: 'signature-studio/signature-studio', GH_LOG: logPath, PATH: `${binDir}:${process.env.PATH}` },
+      },
+    );
+    assert.equal(res.status, 0, `create-issues failed: ${res.stderr}`);
+    const calls = fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const postIssues = calls.filter((c) => c.method === 'POST' && c.endpoint === 'repos/signature-studio/signature-studio/issues');
+    assert.equal(postIssues.length, 2);
+    assert.ok(postIssues.every((c) => c.body.type === undefined), 'POST issues must omit type so Rule 10 never races blocked_by');
+    const blkIdx = calls.findIndex((c) => c.method === 'POST' && c.endpoint.includes('/dependencies/blocked_by'));
+    const firstTypePatchIdx = calls.findIndex((c) => c.method === 'PATCH' && c.body?.type === 'Task');
+    assert.ok(blkIdx !== -1 && firstTypePatchIdx > blkIdx, 'blocked_by must attach before Issue Type is set');
+    const statusWrites = calls
+      .filter((c) => c.endpoint === 'graphql' && c.body?.variables?.field === 'F_STATUS')
+      .map((c) => ({ item: c.body.variables.item, option: c.body.variables.option }));
+    assert.deepEqual(statusWrites, [
+      { item: 'PVTI_I_501', option: 'O_Ready' },
+      { item: 'PVTI_I_502', option: 'O_Backlog' },
+    ]);
+  } finally {
+    fs.rmSync(ciTmp, { recursive: true, force: true });
+  }
 
   // L-104: reject retired FL identifiers in title/body/accept while allowing legitimate guest/plugin names with ss-Oz
   const retiredAccept = validatePmPlan(
