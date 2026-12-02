@@ -2,7 +2,7 @@
 // tools/harness-v2/pm-triage.mjs precheck | build-prompt | validate | apply
 // Event-driven Actions PM issue-filing controller (zero schedule, zero sticky session).
 // Enforces hard anti-runaway caps, duplicate suppression, valid single-line ```accept blocks,
-// and Project #3 placement (Ready when unblocked with zero active tasks, otherwise Backlog).
+// and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -47,41 +47,14 @@ export function sanitizePromptLegacyTokens(text = '') {
 
 const Q_PROJECT =
   'query($login: String!, $number: Int!) { organization(login: $login) { projectV2(number: $number) { id fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }';
-const Q_ACTIVE_ISSUES =
-  'query($owner: String!, $name: String!, $cursor: String) { repository(owner: $owner, name: $name) { issues(states: OPEN, first: 50, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } } }';
 const M_ADD =
   'mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }';
 const M_SET =
   'mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }) { projectV2Item { id } } }';
-const MAX_ACTIVE_PAGES = 20;
 
-export function selectInitialProjectStatus({ blockedBy = [], activeCount = 0, truncated = false } = {}) {
-  if (truncated) return 'Backlog';
+export function selectInitialProjectStatus({ blockedBy = [] } = {}) {
   if (!Array.isArray(blockedBy) || blockedBy.length > 0) return 'Backlog';
-  if (!Number.isFinite(activeCount) || activeCount !== 0) return 'Backlog';
   return 'Ready';
-}
-
-export function countActiveProjectIssues(nodes = [], projectId) {
-  let count = 0;
-  for (const node of nodes ?? []) {
-    if (!node) {
-      count++;
-      continue;
-    }
-    if (node.projectItems?.pageInfo?.hasNextPage !== false) {
-      count++;
-      continue;
-    }
-    const items = node.projectItems?.nodes ?? [];
-    const active = items.some((item) => {
-      if (!item || item.project?.id !== projectId || item.isArchived === true) return false;
-      const name = item.fieldValueByName?.name;
-      return name === 'Ready' || name === 'In progress';
-    });
-    if (active) count++;
-  }
-  return count;
 }
 
 export function extractSingleAcceptCommand(body = '') {
@@ -288,7 +261,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '2. If existing open issues already cover the active roadmap cleanly, return `{"action":"noop","reason":"...","issues":[]}`.',
     '3. Every Task must be high-granularity (user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line verification command).',
-    '5. Newly filed issues enter GitHub Project #3 as Status=Ready when unblocked and no Ready/In progress task exists, otherwise Status=Backlog (promoted automatically as active tasks close).',
+    '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
     '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-108).',
     '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders into issue titles, bodies, or accept blocks.',
     '',
@@ -356,31 +329,6 @@ function ghGql(query, variables) {
   return res.data;
 }
 
-function fetchActiveProjectCount(repo, projectId) {
-  const [owner, name] = String(repo).split('/');
-  const nodes = [];
-  let cursor = null;
-  let truncated = false;
-  for (let page = 0; page < MAX_ACTIVE_PAGES; page++) {
-    const data = ghGql(Q_ACTIVE_ISSUES, { owner, name, cursor });
-    const conn = data?.repository?.issues;
-    if (!conn || !Array.isArray(conn.nodes) || typeof conn.pageInfo?.hasNextPage !== 'boolean') {
-      truncated = true;
-      break;
-    }
-    for (const node of conn.nodes) {
-      nodes.push(node);
-    }
-    if (!conn.pageInfo.hasNextPage) break;
-    if (page === MAX_ACTIVE_PAGES - 1 || !conn.pageInfo.endCursor) {
-      truncated = true;
-      break;
-    }
-    cursor = conn.pageInfo.endCursor;
-  }
-  return { activeCount: countActiveProjectIssues(nodes, projectId), truncated };
-}
-
 function applyPlan(repo, plan) {
   if (plan.action !== 'create' || plan.issues.length === 0) {
     console.log(JSON.stringify({ applied: [], reason: plan.reason }));
@@ -394,7 +342,6 @@ function applyPlan(repo, plan) {
   if (!statusField || !statusOpts.get('Ready') || !statusOpts.get('Backlog')) {
     throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} Status field missing Ready/Backlog options`);
   }
-  let { activeCount, truncated } = fetchActiveProjectCount(repo, proj.id);
 
   const created = [];
   for (const item of plan.issues) {
@@ -415,13 +362,8 @@ function applyPlan(repo, plan) {
     if (sizeField && sizeOpt) {
       ghGql(M_SET, { project: proj.id, item: itemId, field: sizeField.id, option: sizeOpt });
     }
-    const targetStatus = selectInitialProjectStatus({
-      blockedBy: item.blocked_by ?? [],
-      activeCount,
-      truncated,
-    });
+    const targetStatus = selectInitialProjectStatus({ blockedBy: item.blocked_by ?? [] });
     ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get(targetStatus) });
-    if (targetStatus === 'Ready') activeCount++;
     created.push({ number: issue.number, title: item.title, size: item.size, status: targetStatus });
   }
   console.log(JSON.stringify({ applied: created, reason: plan.reason }, null, 2));

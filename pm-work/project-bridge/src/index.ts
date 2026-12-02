@@ -16,9 +16,7 @@ type ActionSpec =
   | { kind: "set-status"; status: StatusName }
   | { kind: "sendback-if-in-review"; body: string }
   | { kind: "unblock-ready"; body: string }
-  | { kind: "promote-next-backlog"; body: string }
   | { kind: "autostart-opened-issue"; body: string }
-  | { kind: "requeue-closed-agent-pr" }
   | { kind: "trigger-dependabot"; mode: "run" | "recheck" };
 
 type Rule = {
@@ -60,7 +58,6 @@ export const BRIDGE_CONFIG = {
   attemptPrefix: "<!-- harness-v2:attempt:",
   breakerMarker: "<!-- harness-v2:circuit-breaker -->",
   llmReviewMarker: "<!-- harness-v2:llm-review:changes-requested -->",
-  agentBranchPrefix: "agent/issue-",
   dependabotLogin: "dependabot[bot]",
   dependabotBranchPrefix: "dependabot/",
   dependabotRunPrefix: "<!-- project-bridge:dependabot:run ",
@@ -156,7 +153,6 @@ export const RULES: readonly Rule[] = [
     run: [
       { kind: "set-status", status: "Done" },
       { kind: "unblock-ready", body: BRIDGE_CONFIG.runMarker },
-      { kind: "promote-next-backlog", body: BRIDGE_CONFIG.runMarker },
     ],
   },
   {
@@ -195,23 +191,9 @@ export const RULES: readonly Rule[] = [
       "issue.state": "open",
       "sender.type": { not: "Bot" },
       "sender.login": { not: BRIDGE_CONFIG.workerBotLogin },
-      "issue.author_association": ["OWNER", "MEMBER", "COLLABORATOR"],
+      "issue.author_association": ["OWNER", "MEMBER"],
     },
     run: [{ kind: "autostart-opened-issue", body: BRIDGE_CONFIG.runMarker }],
-  },
-  {
-    name: "unmerged-agent-pr-requeue",
-    event: "pull_request",
-    action: "closed",
-    match: {
-      "repository.full_name": REPO_FULL,
-      "pull_request.merged": false,
-      "pull_request.head.ref": { startsWith: BRIDGE_CONFIG.agentBranchPrefix },
-      "pull_request.base.ref": "main",
-      "pull_request.head.repo.full_name": REPO_FULL,
-      "pull_request.base.repo.full_name": REPO_FULL,
-    },
-    run: [{ kind: "requeue-closed-agent-pr" }],
   },
 ];
 
@@ -364,7 +346,6 @@ const ghGraphql = async <T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
-  allowNotFound = false,
 ): Promise<T> => {
   const res = await fetch(`${API_BASE}/graphql`, {
     method: "POST",
@@ -372,16 +353,9 @@ const ghGraphql = async <T>(
     body: JSON.stringify({ query, variables }),
   });
   if (!res.ok) throw new Error(`GitHub GraphQL failed (${res.status}): ${await res.text()}`);
-  const json = (await res.json()) as {
-    data?: T;
-    errors?: Array<{ type?: string; message: string }>;
-  };
-  if (json.errors && json.errors.length > 0) {
-    if (allowNotFound && json.errors.every((e) => e.type === "NOT_FOUND")) {
-      return (json.data ?? {}) as T;
-    }
+  const json = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
+  if (json.errors && json.errors.length > 0)
     throw new Error(json.errors.map((e) => e.message).join("; "));
-  }
   return json.data as T;
 };
 
@@ -475,13 +449,13 @@ const setProjectStatus = async (
   return itemId;
 };
 
-type SnapshotProjectItem = {
+type IssueProjectItem = {
   isArchived?: boolean;
   project?: { id?: string } | null;
   fieldValueByName?: { optionId?: string } | null;
 };
 
-type SnapshotIssueNode = {
+type IssueDetailsNode = {
   id?: string;
   number?: number;
   state?: string;
@@ -494,132 +468,49 @@ type SnapshotIssueNode = {
   } | null;
   projectItems?: {
     pageInfo?: { hasNextPage?: boolean } | null;
-    nodes?: Array<SnapshotProjectItem | null> | null;
+    nodes?: Array<IssueProjectItem | null> | null;
   } | null;
 };
-
-type OpenProjectSnapshot = {
-  activeCount: number;
-  truncated: boolean;
-  nextBacklog: { id: string; number: number } | null;
-};
-
-const MAX_SNAPSHOT_PAGES = 20;
-const AGENT_BRANCH_RE = /^agent\/issue-(\d+)$/;
-
-const OPEN_PROJECT_SNAPSHOT_QUERY =
-  'query($owner: String!, $name: String!, $cursor: String) { repository(owner: $owner, name: $name) { issues(states: OPEN, first: 50, after: $cursor, orderBy: { field: CREATED_AT, direction: ASC }) { pageInfo { hasNextPage endCursor } nodes { id number state issueType { name } subIssues(first: 1) { totalCount } blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } } projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } } } } }';
 
 const ISSUE_DETAILS_QUERY =
   'query($id: ID!) { node(id: $id) { ... on Issue { id number state repository { nameWithOwner } issueType { name } subIssues(first: 1) { totalCount } blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } } projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } } } }';
 
-const ISSUE_BY_NUMBER_QUERY =
-  'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { id number state projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } } } }';
-
-export const parseAgentIssueBranch = (ref: unknown): number | null => {
-  if (typeof ref !== "string") return null;
-  const match = AGENT_BRANCH_RE.exec(ref);
-  const digits = match?.[1];
-  if (!digits) return null;
-  const num = Number(digits);
-  return Number.isSafeInteger(num) && num > 0 && String(num) === digits ? num : null;
-};
-
-const getProjectItem = (node: SnapshotIssueNode): SnapshotProjectItem | undefined =>
+const getProjectItem = (node: IssueDetailsNode): IssueProjectItem | undefined =>
   node.projectItems?.nodes?.find(
-    (entry): entry is SnapshotProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
+    (entry): entry is IssueProjectItem => entry?.project?.id === BRIDGE_CONFIG.projectId,
   );
 
-const isIssueUnblocked = (node: SnapshotIssueNode): boolean =>
+export const isIssueUnblocked = (node: IssueDetailsNode): boolean =>
   node.subIssues?.totalCount === 0 &&
   node.blockedBy?.pageInfo?.hasNextPage === false &&
   Array.isArray(node.blockedBy.nodes) &&
   node.blockedBy.nodes.every((blocker) => blocker?.state === "CLOSED");
 
-export const summarizeOpenProjectIssues = (
-  nodes: readonly (SnapshotIssueNode | null)[],
-  truncated = false,
-): OpenProjectSnapshot => {
-  let activeCount = 0;
-  const backlogCandidates: Array<{ id: string; number: number }> = [];
-  for (const node of nodes) {
-    if (!node) {
-      activeCount++;
-      continue;
-    }
-    if (node.state !== "OPEN") continue;
-    if (node.projectItems?.pageInfo?.hasNextPage !== false) {
-      activeCount++;
-      continue;
-    }
-    const projectItem = getProjectItem(node);
-    const optionId = projectItem?.fieldValueByName?.optionId;
-    if (
-      projectItem &&
-      projectItem.isArchived !== true &&
-      (optionId === BRIDGE_CONFIG.statusOptions.Ready ||
-        optionId === BRIDGE_CONFIG.statusOptions["In progress"])
-    ) {
-      activeCount++;
-      continue;
-    }
-    if (
-      typeof node.id === "string" &&
-      node.id.length > 0 &&
-      typeof node.number === "number" &&
-      node.issueType?.name === "Task" &&
-      isIssueUnblocked(node) &&
-      projectItem?.isArchived === false &&
-      optionId === BRIDGE_CONFIG.statusOptions.Backlog
-    ) {
-      backlogCandidates.push({ id: node.id, number: node.number });
-    }
-  }
-  backlogCandidates.sort((a, b) => a.number - b.number);
-  return {
-    activeCount,
-    truncated,
-    nextBacklog: truncated || activeCount > 0 ? null : (backlogCandidates[0] ?? null),
-  };
+const fetchIssueDetails = async (
+  token: string,
+  nodeId: string,
+): Promise<IssueDetailsNode | null> => {
+  const data = await ghGraphql<{ node: IssueDetailsNode | null }>(token, ISSUE_DETAILS_QUERY, {
+    id: nodeId,
+  });
+  return data.node;
 };
 
-type OpenIssuesPageData = {
-  repository?: {
-    issues?: {
-      pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
-      nodes?: Array<SnapshotIssueNode | null>;
-    };
-  } | null;
-};
-
-const fetchOpenProjectSnapshot = async (token: string): Promise<OpenProjectSnapshot> => {
-  const nodes: Array<SnapshotIssueNode | null> = [];
-  let cursor: string | null = null;
-  let truncated = false;
-  for (let page = 0; page < MAX_SNAPSHOT_PAGES; page++) {
-    const data: OpenIssuesPageData = await ghGraphql<OpenIssuesPageData>(
-      token,
-      OPEN_PROJECT_SNAPSHOT_QUERY,
-      {
-        owner: BRIDGE_CONFIG.owner,
-        name: BRIDGE_CONFIG.repo,
-        cursor,
-      },
-    );
-    const conn = data.repository?.issues;
-    if (!conn || !Array.isArray(conn.nodes) || typeof conn.pageInfo?.hasNextPage !== "boolean") {
-      truncated = true;
-      break;
+const postRunCommentOrRevert = async (
+  token: string,
+  issueId: string,
+  issueNumber: number,
+  body: string,
+  revertToBacklog: boolean,
+): Promise<void> => {
+  try {
+    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issueNumber}/comments`, { body });
+  } catch (err) {
+    if (revertToBacklog) {
+      await setProjectStatus(token, issueId, "Backlog").catch(() => undefined);
     }
-    nodes.push(...conn.nodes);
-    if (!conn.pageInfo.hasNextPage) break;
-    if (page === MAX_SNAPSHOT_PAGES - 1 || !conn.pageInfo.endCursor) {
-      truncated = true;
-      break;
-    }
-    cursor = conn.pageInfo.endCursor;
+    throw err;
   }
-  return summarizeOpenProjectIssues(nodes, truncated);
 };
 
 type DependabotPull = {
@@ -765,102 +656,64 @@ const runAction = async (
       `/repos/${REPO_FULL}/issues/${closedNumber}/dependencies/blocking?per_page=100`,
     );
     const triggered: number[] = [];
+    const promoted: number[] = [];
     for (const downstream of blocking) {
       if (downstream.state !== "open") continue;
-      const status = await getProjectStatusOptionId(token, downstream.node_id);
-      if (status !== BRIDGE_CONFIG.statusOptions.Ready) continue;
-      await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${downstream.number}/comments`, {
-        body: spec.body,
-      });
-      triggered.push(downstream.number);
-    }
-    return { kind: spec.kind, closed: closedNumber, triggered };
-  }
-  if (spec.kind === "promote-next-backlog") {
-    const snapshot = await fetchOpenProjectSnapshot(token);
-    if (snapshot.truncated || snapshot.activeCount > 0 || !snapshot.nextBacklog) {
-      return {
-        kind: spec.kind,
-        skipped: true,
-        activeCount: snapshot.activeCount,
-        truncated: snapshot.truncated,
-      };
-    }
-    const candidate = snapshot.nextBacklog;
-    const itemId = await setProjectStatus(token, candidate.id, "Ready");
-    await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${candidate.number}/comments`, {
-      body: spec.body,
-    });
-    return { kind: spec.kind, promoted: candidate.number, status: "Ready", itemId };
-  }
-  if (spec.kind === "autostart-opened-issue") {
-    const target = await resolveIssueTarget(token, payload);
-    if (!target || !target.open) return { kind: spec.kind, skipped: true };
-    const data = await ghGraphql<{ node: SnapshotIssueNode | null }>(token, ISSUE_DETAILS_QUERY, {
-      id: target.nodeId,
-    });
-    const issue = data.node;
-    if (
-      !issue?.id ||
-      typeof issue.number !== "number" ||
-      issue.state !== "OPEN" ||
-      issue.repository?.nameWithOwner !== REPO_FULL ||
-      issue.issueType?.name !== "Task"
-    ) {
-      return { kind: spec.kind, issue: target.number, skipped: true };
-    }
-    if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
-      return { kind: spec.kind, issue: issue.number, skipped: true };
-    }
-    const existingItem = getProjectItem(issue);
-    if (existingItem?.isArchived === true) {
-      return { kind: spec.kind, issue: issue.number, skipped: true };
-    }
-    const existingStatus = existingItem?.fieldValueByName?.optionId ?? null;
-    if (existingStatus !== null && existingStatus !== BRIDGE_CONFIG.statusOptions.Backlog) {
-      return { kind: spec.kind, issue: issue.number, skipped: true, status: existingStatus };
-    }
-    if (isIssueUnblocked(issue)) {
-      const snapshot = await fetchOpenProjectSnapshot(token);
-      if (!snapshot.truncated && snapshot.activeCount === 0) {
-        const itemId = await setProjectStatus(token, issue.id, "Ready");
-        await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issue.number}/comments`, {
-          body: spec.body,
-        });
-        return { kind: spec.kind, issue: issue.number, status: "Ready", itemId, triggered: true };
+      const issue = await fetchIssueDetails(token, downstream.node_id);
+      if (
+        !issue?.id ||
+        typeof issue.number !== "number" ||
+        issue.state !== "OPEN" ||
+        issue.repository?.nameWithOwner !== REPO_FULL ||
+        issue.issueType?.name !== "Task" ||
+        !isIssueUnblocked(issue)
+      ) {
+        continue;
       }
+      if (issue.projectItems?.pageInfo?.hasNextPage !== false) continue;
+      const projectItem = getProjectItem(issue);
+      if (!projectItem || projectItem.isArchived !== false) continue;
+      const currentStatus = projectItem.fieldValueByName?.optionId ?? null;
+      const wasBacklog = currentStatus === BRIDGE_CONFIG.statusOptions.Backlog;
+      const wasReady = currentStatus === BRIDGE_CONFIG.statusOptions.Ready;
+      if (!wasBacklog && !wasReady) continue;
+      if (wasBacklog) await setProjectStatus(token, issue.id, "Ready");
+      await postRunCommentOrRevert(token, issue.id, issue.number, spec.body, wasBacklog);
+      if (wasBacklog) promoted.push(issue.number);
+      triggered.push(issue.number);
     }
-    const itemId = await setProjectStatus(token, issue.id, "Backlog");
-    return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId, triggered: false };
+    return { kind: spec.kind, closed: closedNumber, triggered, promoted };
   }
-  const issueNumber = parseAgentIssueBranch(getPath(payload, "pull_request.head.ref"));
-  if (issueNumber === null) return { kind: spec.kind, skipped: true };
-  const data = await ghGraphql<{ repository?: { issue?: SnapshotIssueNode | null } | null }>(
-    token,
-    ISSUE_BY_NUMBER_QUERY,
-    { owner: BRIDGE_CONFIG.owner, name: BRIDGE_CONFIG.repo, number: issueNumber },
-    true,
-  );
-  const issue = data.repository?.issue;
-  if (!issue?.id || typeof issue.number !== "number" || issue.state !== "OPEN") {
-    return { kind: spec.kind, issue: issueNumber, skipped: true };
+  const target = await resolveIssueTarget(token, payload);
+  if (!target || !target.open) return { kind: spec.kind, skipped: true };
+  const issue = await fetchIssueDetails(token, target.nodeId);
+  if (
+    !issue?.id ||
+    typeof issue.number !== "number" ||
+    issue.state !== "OPEN" ||
+    issue.repository?.nameWithOwner !== REPO_FULL ||
+    issue.issueType?.name !== "Task"
+  ) {
+    return { kind: spec.kind, issue: target.number, skipped: true };
   }
   if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
     return { kind: spec.kind, issue: issue.number, skipped: true };
   }
-  const projectItem = getProjectItem(issue);
-  if (!projectItem || projectItem.isArchived !== false) {
+  const existingItem = getProjectItem(issue);
+  if (existingItem?.isArchived === true) {
     return { kind: spec.kind, issue: issue.number, skipped: true };
   }
-  const current = projectItem.fieldValueByName?.optionId ?? null;
-  if (
-    current !== BRIDGE_CONFIG.statusOptions["In progress"] &&
-    current !== BRIDGE_CONFIG.statusOptions["In review"]
-  ) {
-    return { kind: spec.kind, issue: issue.number, skipped: true, status: current };
+  const existingStatus = existingItem?.fieldValueByName?.optionId ?? null;
+  if (existingStatus !== null && existingStatus !== BRIDGE_CONFIG.statusOptions.Backlog) {
+    return { kind: spec.kind, issue: issue.number, skipped: true, status: existingStatus };
+  }
+  if (isIssueUnblocked(issue)) {
+    const itemId = await setProjectStatus(token, issue.id, "Ready");
+    await postRunCommentOrRevert(token, issue.id, issue.number, spec.body, true);
+    return { kind: spec.kind, issue: issue.number, status: "Ready", itemId, triggered: true };
   }
   const itemId = await setProjectStatus(token, issue.id, "Backlog");
-  return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId };
+  return { kind: spec.kind, issue: issue.number, status: "Backlog", itemId, triggered: false };
 };
 
 export const app = new Hono<{ Bindings: Bindings }>();

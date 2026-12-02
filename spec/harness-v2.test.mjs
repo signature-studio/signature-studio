@@ -80,7 +80,6 @@ import {
   checkBudget,
   clipInstructionsTail,
   clipPlanMd,
-  countActiveProjectIssues,
   extractSingleAcceptCommand,
   sanitizePromptLegacyTokens,
   selectInitialProjectStatus,
@@ -1748,39 +1747,10 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   assert.deepEqual(good.issues[0].blocked_by, [1599]);
   assert.ok(good.issues[0].body.includes(PM_MARKER));
 
-  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: 0 }), 'Ready');
+  assert.equal(selectInitialProjectStatus({ blockedBy: [] }), 'Ready');
   assert.equal(selectInitialProjectStatus(), 'Ready');
-  assert.equal(selectInitialProjectStatus({ blockedBy: [1599], activeCount: 0 }), 'Backlog');
-  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: 1 }), 'Backlog');
-  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: 0, truncated: true }), 'Backlog');
-  assert.equal(selectInitialProjectStatus({ blockedBy: null, activeCount: 0 }), 'Backlog');
-  assert.equal(selectInitialProjectStatus({ blockedBy: [], activeCount: Number.NaN }), 'Backlog');
-
-  const projId = 'PVT_kwDOFElKxM4Bsk_I';
-  assert.equal(
-    countActiveProjectIssues(
-      [
-        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'Ready' } }] } },
-        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'In progress' } }] } },
-        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: true, project: { id: projId }, fieldValueByName: { name: 'Ready' } }] } },
-        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: 'PVT_other' }, fieldValueByName: { name: 'Ready' } }] } },
-        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'Backlog' } }] } },
-        { projectItems: { pageInfo: { hasNextPage: false }, nodes: [{ isArchived: false, project: { id: projId }, fieldValueByName: { name: 'In review' } }] } },
-      ],
-      projId,
-    ),
-    2,
-  );
-  assert.equal(
-    countActiveProjectIssues(
-      [
-        { projectItems: { pageInfo: { hasNextPage: true }, nodes: [] } },
-        null,
-      ],
-      projId,
-    ),
-    2,
-  );
+  assert.equal(selectInitialProjectStatus({ blockedBy: [1599] }), 'Backlog');
+  assert.equal(selectInitialProjectStatus({ blockedBy: null }), 'Backlog');
 
   // L-104: reject retired FL identifiers in title/body/accept while allowing legitimate guest/plugin names with ss-Oz
   const retiredAccept = validatePmPlan(
@@ -1851,7 +1821,7 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   const sanitizedPrompt = buildPmPrompt({ planMd: legacyPlan, instructionsTail: legacyInst, snapshot: {} });
   assert.doesNotMatch(sanitizedPrompt, /\bfe-build\b|\bfe-interp\b|\bfl-Oz\b|\bfl-engine\b|\bfle_cpuid\b/);
   assert.doesNotMatch(sanitizedPrompt, /owner promotes to Ready|pm-hold/i);
-  assert.match(sanitizedPrompt, /Status=Ready when unblocked/);
+  assert.match(sanitizedPrompt, /Status=Ready immediately when unblocked \(L-039\)/);
   assert.match(sanitizedPrompt, /L-108\t2026-12-01\tkeep atomic replacement/);
 
   // Adjacent delimiter-joined legacy tokens are sanitized completely while preserving boundary delimiters

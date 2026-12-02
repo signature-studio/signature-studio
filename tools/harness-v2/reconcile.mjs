@@ -195,10 +195,12 @@ function fetchLiveSnapshot(repo) {
     '--json', 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha',
   ]);
   const mainRuns = selectMainPushRuns(
-    ghJson([
-      'run', 'list', '--repo', repo, '--branch', 'main', '--event', 'push', '--limit', '20',
-      '--json', 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha,headBranch,event',
-    ]),
+    MAIN_WORKFLOWS.flatMap((wf) =>
+      ghJson([
+        'run', 'list', '--repo', repo, '--workflow', `${wf}.yml`, '--branch', 'main', '--event', 'push', '--limit', '5',
+        '--json', 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha,headBranch,event',
+      ]),
+    ),
   );
   return { openIssues, openPrs, activeRuns, mainRuns };
 }
