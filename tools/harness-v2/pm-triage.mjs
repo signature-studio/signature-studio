@@ -57,6 +57,17 @@ export function selectInitialProjectStatus({ blockedBy = [] } = {}) {
   return 'Ready';
 }
 
+export function attachLiveOpenBlockers(blockerNums = [], fetchBlocker, attachBlocker) {
+  const openBlockers = [];
+  for (const blockerNum of blockerNums ?? []) {
+    const blocker = fetchBlocker(blockerNum);
+    if (!blocker?.id || blocker.state !== 'open') continue;
+    attachBlocker(blocker.id);
+    openBlockers.push(blockerNum);
+  }
+  return openBlockers;
+}
+
 export function extractSingleAcceptCommand(body = '') {
   const lines = String(body).replace(/\r/g, '').split('\n');
   const fence = /^```accept[ \t]*$/;
@@ -350,19 +361,18 @@ function applyPlan(repo, plan) {
       body: item.body,
       type: item.type,
     });
-    for (const blockerNum of item.blocked_by ?? []) {
-      const blocker = ghApi('GET', `repos/${repo}/issues/${blockerNum}`);
-      if (blocker?.id) {
-        ghApi('POST', `repos/${repo}/issues/${issue.number}/dependencies/blocked_by`, { issue_id: blocker.id });
-      }
-    }
+    const openBlockers = attachLiveOpenBlockers(
+      item.blocked_by ?? [],
+      (blockerNum) => ghApi('GET', `repos/${repo}/issues/${blockerNum}`),
+      (blockerId) => ghApi('POST', `repos/${repo}/issues/${issue.number}/dependencies/blocked_by`, { issue_id: blockerId }),
+    );
     const added = ghGql(M_ADD, { project: proj.id, content: issue.node_id });
     const itemId = added.addProjectV2ItemById.item.id;
     const sizeOpt = sizeField?.options.find((o) => o.name === item.size)?.id;
     if (sizeField && sizeOpt) {
       ghGql(M_SET, { project: proj.id, item: itemId, field: sizeField.id, option: sizeOpt });
     }
-    const targetStatus = selectInitialProjectStatus({ blockedBy: item.blocked_by ?? [] });
+    const targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
     ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get(targetStatus) });
     created.push({ number: issue.number, title: item.title, size: item.size, status: targetStatus });
   }

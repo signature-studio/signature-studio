@@ -335,7 +335,6 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     state = 'OPEN',
     repoName = 'signature-studio/signature-studio',
     type = 'Task',
-    subIssues = 0,
     blockedBy = [],
     blockedHasNext = false,
     status = 'Backlog',
@@ -348,7 +347,6 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     state,
     repository: { nameWithOwner: repoName },
     issueType: type ? { name: type } : null,
-    subIssues: { totalCount: subIssues },
     blockedBy: { pageInfo: { hasNextPage: blockedHasNext }, nodes: blockedBy },
     projectItems: {
       pageInfo: { hasNextPage: itemsHasNext },
@@ -371,7 +369,6 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
   assert.equal(isIssueUnblocked(makeNode({ id: 'I_3', number: 3, blockedBy: [{ state: 'OPEN' }] })), false);
   assert.equal(isIssueUnblocked(makeNode({ id: 'I_4', number: 4, blockedBy: [null] })), false);
   assert.equal(isIssueUnblocked(makeNode({ id: 'I_5', number: 5, blockedHasNext: true })), false);
-  assert.equal(isIssueUnblocked(makeNode({ id: 'I_6', number: 6, subIssues: 1 })), false);
 
   const { privateKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 2048,
@@ -413,13 +410,12 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     const calls = [];
 
     // 1. issues:closed -> unblock-ready promotes unblocked Backlog Task (#1605), triggers unblocked Ready Task (#1602),
-    // and skips still-blocked/parent/non-Task/archived/truncated/other-repo/In-progress/In-review/Done dependents
+    // and skips still-blocked/non-Task/archived/truncated/other-repo/In-progress/In-review/Done dependents
     const downstreamNodes = {
       I_1605: makeNode({ id: 'I_1605', number: 1605, status: 'Backlog', blockedBy: [{ state: 'CLOSED' }] }),
       I_1602: makeNode({ id: 'I_1602', number: 1602, status: 'Ready', blockedBy: [{ state: 'CLOSED' }] }),
       I_1603: makeNode({ id: 'I_1603', number: 1603, status: 'Backlog', blockedBy: [{ state: 'CLOSED' }, { state: 'OPEN' }] }),
       I_1604: makeNode({ id: 'I_1604', number: 1604, status: 'Backlog', blockedHasNext: true }),
-      I_1606: makeNode({ id: 'I_1606', number: 1606, status: 'Backlog', subIssues: 1 }),
       I_1607: makeNode({ id: 'I_1607', number: 1607, status: 'Backlog', type: 'Bug' }),
       I_1608: makeNode({ id: 'I_1608', number: 1608, status: 'Backlog', isArchived: true }),
       I_1609: makeNode({ id: 'I_1609', number: 1609, status: 'Backlog', itemsHasNext: true }),
@@ -476,46 +472,77 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       ],
     );
 
-    // 1b. issues:closed reverts Backlog -> Ready promotion back to Backlog if comment POST fails
-    calls.length = 0;
-    globalThis.fetch = async (url, init) => {
-      const u = String(url);
-      const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
-      calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
-      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_unblock_token' });
-      if (u.includes('/dependencies/blocking')) {
-        return Response.json([{ number: 1605, node_id: 'I_1605', state: 'open' }]);
-      }
-      if (u.endsWith('/issues/1605/comments')) {
-        return new Response('server error', { status: 502 });
-      }
-      if (u.endsWith('/graphql')) {
-        const q = String(reqBody?.query ?? '');
-        if (q.includes('node(id: $id)')) return Response.json({ data: { node: downstreamNodes.I_1605 } });
-        if (q.includes('addProjectV2ItemById')) {
-          return Response.json({ data: { addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } } });
+    // 1b. issues:closed isolates per-dependent failures: failing #1605 reverts to Backlog (and surfaces rollbackError if revert fails)
+    // while subsequent unblocked Backlog dependent #1615 STILL gets promoted and triggered (returns HTTP 500 with errors)
+    const siblingBacklog = makeNode({ id: 'I_1615', number: 1615, status: 'Backlog', blockedBy: [{ state: 'CLOSED' }] });
+    for (const rollbackFails of [false, true]) {
+      calls.length = 0;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+        if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_unblock_token' });
+        if (u.includes('/dependencies/blocking')) {
+          return Response.json([
+            { number: 1605, node_id: 'I_1605', state: 'open' },
+            { number: 1615, node_id: 'I_1615', state: 'open' },
+          ]);
         }
-        if (q.includes('updateProjectV2ItemFieldValue')) {
-          return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: reqBody.variables.item } } } });
+        if (u.endsWith('/issues/1605/comments')) {
+          return new Response('server error', { status: 502 });
         }
+        if (u.endsWith('/graphql')) {
+          const q = String(reqBody?.query ?? '');
+          if (q.includes('node(id: $id)')) {
+            return Response.json({
+              data: { node: reqBody.variables.id === 'I_1615' ? siblingBacklog : downstreamNodes.I_1605 },
+            });
+          }
+          if (q.includes('addProjectV2ItemById')) {
+            return Response.json({ data: { addProjectV2ItemById: { item: { id: `PVTI_${reqBody.variables.content}` } } } });
+          }
+          if (q.includes('updateProjectV2ItemFieldValue')) {
+            if (
+              rollbackFails &&
+              reqBody.variables.item === 'PVTI_I_1605' &&
+              reqBody.variables.option === BRIDGE_CONFIG.statusOptions.Backlog
+            ) {
+              return new Response('rollback error', { status: 503 });
+            }
+            return Response.json({ data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: reqBody.variables.item } } } });
+          }
+        }
+        return Response.json({ id: 1 });
+      };
+      const revertUnblockRes = await sendWebhook('issues', {
+        action: 'closed',
+        repository: { full_name: 'signature-studio/signature-studio' },
+        issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
+      });
+      assert.equal(revertUnblockRes.status, 500);
+      assert.equal(revertUnblockRes.json.ok, false);
+      const unblockAct = revertUnblockRes.json.results[0].actions[1];
+      assert.deepEqual(unblockAct.promoted, [1615]);
+      assert.deepEqual(unblockAct.triggered, [1615]);
+      assert.equal(unblockAct.errors.length, 1);
+      assert.equal(unblockAct.errors[0].issue, 1605);
+      assert.match(unblockAct.errors[0].error, /502/);
+      if (rollbackFails) {
+        assert.match(unblockAct.errors[0].rollbackError, /503/);
+      } else {
+        assert.equal(unblockAct.errors[0].rollbackError, undefined);
       }
-      return Response.json({ id: 1 });
-    };
-    const revertUnblockRes = await sendWebhook('issues', {
-      action: 'closed',
-      repository: { full_name: 'signature-studio/signature-studio' },
-      issue: { number: 1596, node_id: 'I_1596', state: 'closed' },
-    });
-    assert.equal(revertUnblockRes.status, 500);
-    const revertOptions = calls
-      .filter(
-        (c) =>
-          c.url.endsWith('/graphql') &&
-          String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
-          c.body?.variables?.item === 'PVTI_I_1605',
-      )
-      .map((c) => c.body.variables.option);
-    assert.deepEqual(revertOptions, [BRIDGE_CONFIG.statusOptions.Ready, BRIDGE_CONFIG.statusOptions.Backlog]);
+      const revertOptions = calls
+        .filter(
+          (c) =>
+            c.url.endsWith('/graphql') &&
+            String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue') &&
+            c.body?.variables?.item === 'PVTI_I_1605',
+        )
+        .map((c) => c.body.variables.option);
+      assert.deepEqual(revertOptions, [BRIDGE_CONFIG.statusOptions.Ready, BRIDGE_CONFIG.statusOptions.Backlog]);
+      assert.equal(calls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/1615/comments')), true);
+    }
 
     // 2. issues:opened -> autostart-opened-issue (unblocked -> Ready+comment immediately per L-039; blocked -> Backlog;
     // non-Task/already-Ready/archived/truncated-items -> skipped; comment POST failure reverts Ready -> Backlog)

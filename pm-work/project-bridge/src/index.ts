@@ -461,7 +461,6 @@ type IssueDetailsNode = {
   state?: string;
   repository?: { nameWithOwner?: string } | null;
   issueType?: { name?: string } | null;
-  subIssues?: { totalCount?: number } | null;
   blockedBy?: {
     pageInfo?: { hasNextPage?: boolean } | null;
     nodes?: Array<{ state?: string } | null> | null;
@@ -473,7 +472,7 @@ type IssueDetailsNode = {
 };
 
 const ISSUE_DETAILS_QUERY =
-  'query($id: ID!) { node(id: $id) { ... on Issue { id number state repository { nameWithOwner } issueType { name } subIssues(first: 1) { totalCount } blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } } projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } } } }';
+  'query($id: ID!) { node(id: $id) { ... on Issue { id number state repository { nameWithOwner } issueType { name } blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } } projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } } } }';
 
 const getProjectItem = (node: IssueDetailsNode): IssueProjectItem | undefined =>
   node.projectItems?.nodes?.find(
@@ -481,7 +480,6 @@ const getProjectItem = (node: IssueDetailsNode): IssueProjectItem | undefined =>
   );
 
 export const isIssueUnblocked = (node: IssueDetailsNode): boolean =>
-  node.subIssues?.totalCount === 0 &&
   node.blockedBy?.pageInfo?.hasNextPage === false &&
   Array.isArray(node.blockedBy.nodes) &&
   node.blockedBy.nodes.every((blocker) => blocker?.state === "CLOSED");
@@ -496,18 +494,36 @@ const fetchIssueDetails = async (
   return data.node;
 };
 
+const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+const revertReadyToBacklog = async (token: string, issueId: string): Promise<string | null> => {
+  try {
+    await setProjectStatus(token, issueId, "Backlog");
+    return null;
+  } catch (rollbackErr) {
+    return errorMessage(rollbackErr);
+  }
+};
+
 const postRunCommentOrRevert = async (
   token: string,
   issueId: string,
   issueNumber: number,
   body: string,
-  revertToBacklog: boolean,
 ): Promise<void> => {
   try {
     await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issueNumber}/comments`, { body });
   } catch (err) {
-    if (revertToBacklog) {
-      await setProjectStatus(token, issueId, "Backlog").catch(() => undefined);
+    const rollbackError = await revertReadyToBacklog(token, issueId);
+    if (rollbackError !== null) {
+      console.error(
+        JSON.stringify({
+          kind: "autostart-opened-issue",
+          issue: issueNumber,
+          error: errorMessage(err),
+          rollbackError,
+        }),
+      );
     }
     throw err;
   }
@@ -657,32 +673,62 @@ const runAction = async (
     );
     const triggered: number[] = [];
     const promoted: number[] = [];
+    const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
     for (const downstream of blocking) {
       if (downstream.state !== "open") continue;
-      const issue = await fetchIssueDetails(token, downstream.node_id);
-      if (
-        !issue?.id ||
-        typeof issue.number !== "number" ||
-        issue.state !== "OPEN" ||
-        issue.repository?.nameWithOwner !== REPO_FULL ||
-        issue.issueType?.name !== "Task" ||
-        !isIssueUnblocked(issue)
-      ) {
-        continue;
+      let promotedCurrent = false;
+      let targetId: string | null = null;
+      let targetNumber = downstream.number;
+      try {
+        const issue = await fetchIssueDetails(token, downstream.node_id);
+        if (
+          !issue?.id ||
+          typeof issue.number !== "number" ||
+          issue.state !== "OPEN" ||
+          issue.repository?.nameWithOwner !== REPO_FULL ||
+          issue.issueType?.name !== "Task" ||
+          !isIssueUnblocked(issue)
+        ) {
+          continue;
+        }
+        targetId = issue.id;
+        targetNumber = issue.number;
+        if (issue.projectItems?.pageInfo?.hasNextPage !== false) continue;
+        const projectItem = getProjectItem(issue);
+        if (!projectItem || projectItem.isArchived !== false) continue;
+        const currentStatus = projectItem.fieldValueByName?.optionId ?? null;
+        const wasBacklog = currentStatus === BRIDGE_CONFIG.statusOptions.Backlog;
+        const wasReady = currentStatus === BRIDGE_CONFIG.statusOptions.Ready;
+        if (!wasBacklog && !wasReady) continue;
+        if (wasBacklog) {
+          await setProjectStatus(token, issue.id, "Ready");
+          promotedCurrent = true;
+        }
+        await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issue.number}/comments`, {
+          body: spec.body,
+        });
+        if (wasBacklog) promoted.push(issue.number);
+        triggered.push(issue.number);
+      } catch (err) {
+        const entry: { issue: number; error: string; rollbackError?: string } = {
+          issue: targetNumber,
+          error: errorMessage(err),
+        };
+        if (promotedCurrent && targetId !== null) {
+          const rollbackError = await revertReadyToBacklog(token, targetId);
+          if (rollbackError !== null) entry.rollbackError = rollbackError;
+        }
+        console.error(JSON.stringify({ kind: spec.kind, closed: closedNumber, ...entry }));
+        errors.push(entry);
       }
-      if (issue.projectItems?.pageInfo?.hasNextPage !== false) continue;
-      const projectItem = getProjectItem(issue);
-      if (!projectItem || projectItem.isArchived !== false) continue;
-      const currentStatus = projectItem.fieldValueByName?.optionId ?? null;
-      const wasBacklog = currentStatus === BRIDGE_CONFIG.statusOptions.Backlog;
-      const wasReady = currentStatus === BRIDGE_CONFIG.statusOptions.Ready;
-      if (!wasBacklog && !wasReady) continue;
-      if (wasBacklog) await setProjectStatus(token, issue.id, "Ready");
-      await postRunCommentOrRevert(token, issue.id, issue.number, spec.body, wasBacklog);
-      if (wasBacklog) promoted.push(issue.number);
-      triggered.push(issue.number);
     }
-    return { kind: spec.kind, closed: closedNumber, triggered, promoted };
+    return {
+      kind: spec.kind,
+      closed: closedNumber,
+      triggered,
+      promoted,
+      ...(errors.length > 0 ? { errors } : {}),
+    };
   }
   const target = await resolveIssueTarget(token, payload);
   if (!target || !target.open) return { kind: spec.kind, skipped: true };
@@ -709,7 +755,7 @@ const runAction = async (
   }
   if (isIssueUnblocked(issue)) {
     const itemId = await setProjectStatus(token, issue.id, "Ready");
-    await postRunCommentOrRevert(token, issue.id, issue.number, spec.body, true);
+    await postRunCommentOrRevert(token, issue.id, issue.number, spec.body);
     return { kind: spec.kind, issue: issue.number, status: "Ready", itemId, triggered: true };
   }
   const itemId = await setProjectStatus(token, issue.id, "Backlog");
@@ -745,8 +791,11 @@ app.post("/webhook", async (c) => {
     for (const spec of rule.run) actions.push(await runAction(token, spec, payload));
     results.push({ rule: rule.name, actions });
   }
+  const hasActionErrors = results.some((r) =>
+    r.actions.some((a) => Array.isArray(a.errors) && a.errors.length > 0),
+  );
   console.log(JSON.stringify({ delivery, event, action: getPath(payload, "action"), results }));
-  return c.json({ ok: true, results });
+  return c.json({ ok: !hasActionErrors, results }, hasActionErrors ? 500 : 200);
 });
 
 export default app;
