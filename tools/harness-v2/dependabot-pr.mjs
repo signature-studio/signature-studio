@@ -100,6 +100,14 @@ export function validateDependabotPrPayload({
       reason: `PR file list truncated at API limit (${files.length} >= 3000)`,
     };
   }
+  if (Array.isArray(files) && Number.isInteger(pr?.changed_files) && files.length !== pr.changed_files) {
+    return {
+      ...baseFail,
+      headSha: actualSha,
+      baseRef,
+      reason: `PR file list incomplete (${files.length} != ${pr.changed_files})`,
+    };
+  }
   if (!isDependabotAllowedFiles(files)) {
     return {
       ...baseFail,

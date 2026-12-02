@@ -86,8 +86,10 @@ BASE="HEAD~1"
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
   BASE="origin/${GITHUB_BASE_REF:?GITHUB_BASE_REF required}"
 fi
-eng=$([ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)" ] && echo true || echo false)
-app=$([ -n "$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)" ] && echo true || echo false)
+eng_diff=$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)
+app_diff=$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)
+eng=$([ -n "$eng_diff" ] && echo true || echo false)
+app=$([ -n "$app_diff" ] && echo true || echo false)
 {
   echo "engine_changed=$eng"
   echo "app_or_harness_changed=$app"

@@ -105,8 +105,13 @@ export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (
     const conclusion = String(run?.conclusion ?? '').toLowerCase();
     const hasExecutedJob = runJobs.some((j) => String(j?.conclusion ?? '').toLowerCase() !== 'skipped');
     if (isRecheck && isCompleted && NOOP_RECHECK_CONCLUSIONS.has(conclusion) && !hasExecutedJob) continue;
-    if (isCompleted && FAILING_CONCLUSIONS.has(conclusion) && !hasExecutedJob) {
+    if (
+      isCompleted &&
+      FAILING_CONCLUSIONS.has(conclusion) &&
+      !runJobs.some((j) => FAILING_CONCLUSIONS.has(String(j?.conclusion ?? '').toLowerCase()))
+    ) {
       return [
+        ...runJobs,
         {
           id: Number(run?.id ?? 0),
           name: String(run?.name || run?.display_title || 'Dependabot External Run'),
