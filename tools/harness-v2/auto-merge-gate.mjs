@@ -93,8 +93,9 @@ export function selectDependabotExternalRunJobs(matchingRuns = [], fetchJobs = (
     const runJobs = fetchJobs(run) ?? [];
     if (fallbackJobs === null) fallbackJobs = runJobs;
     const isRecheck = DEPENDABOT_RECHECK_TITLE_RE.test(String(run?.display_title ?? ''));
+    const isCompleted = String(run?.status ?? '').toLowerCase() === 'completed';
     const hasExecutedJob = runJobs.some((j) => String(j?.conclusion ?? '').toLowerCase() !== 'skipped');
-    if (isRecheck && !hasExecutedJob) continue;
+    if (isRecheck && isCompleted && !hasExecutedJob) continue;
     return runJobs;
   }
   return fallbackJobs ?? [];

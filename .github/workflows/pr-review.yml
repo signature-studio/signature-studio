@@ -1,4 +1,4 @@
-name: pr-review
+name: pr-review # Automated LLM Code Review + Auto-Merge Gate (PR/Dependabot-comment events only; zero workflow_run/dispatch/call/schedule)
 run-name: "pr-review PR #${{ github.event.pull_request.number || github.event.issue.number || 0 }} ${{ github.event.pull_request.head.sha || (github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.comment.body) || github.sha }}"
 on:
   pull_request:

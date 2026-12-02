@@ -1,4 +1,4 @@
-name: app-ci
+name: app-ci # App & Harness CI + Preview/Prod Deploy (Branch/PR/Dependabot-comment events only; zero workflow_run/dispatch/call/schedule)
 run-name: "app-ci PR #${{ github.event.pull_request.number || github.event.issue.number || 0 }} ${{ github.event.pull_request.head.sha || (github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.comment.body) || github.sha }}"
 on:
   push:
@@ -34,9 +34,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      engine_changed: ${{ steps.scope.outputs.engine_changed }}
-      app_or_harness_changed: ${{ steps.scope.outputs.app_or_harness_changed }}
-      sha: ${{ steps.scope.outputs.sha }}
+      ok: ${{ steps.resolve.outputs.ok }}
+      engine_changed: ${{ steps.resolve.outputs.engine_changed || steps.scope.outputs.engine_changed }}
+      app_or_harness_changed: ${{ steps.resolve.outputs.app_or_harness_changed || steps.scope.outputs.app_or_harness_changed }}
+      sha: ${{ steps.resolve.outputs.head_sha || steps.scope.outputs.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -48,7 +49,8 @@ jobs:
           node-version: 26
           cache: ${{ github.event_name != 'issue_comment' && 'npm' || '' }}
           cache-dependency-path: app/package-lock.json
-      - if: github.event_name == 'issue_comment'
+      - id: resolve
+        if: github.event_name == 'issue_comment'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -57,16 +59,16 @@ jobs:
         run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-dependabot-tier0.sh
       - id: scope
         run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-tier0.sh
-      - if: steps.scope.outputs.sha != '' && steps.scope.outputs.engine_changed != 'true' && steps.scope.outputs.app_or_harness_changed == 'true'
+      - if: (github.event_name != 'issue_comment' || steps.resolve.outputs.ok == 'true') && (steps.resolve.outputs.head_sha || steps.scope.outputs.sha) != '' && (steps.resolve.outputs.engine_changed || steps.scope.outputs.engine_changed) != 'true' && (steps.resolve.outputs.app_or_harness_changed || steps.scope.outputs.app_or_harness_changed) == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: app-dist-${{ steps.scope.outputs.sha }}
+          name: app-dist-${{ steps.resolve.outputs.head_sha || steps.scope.outputs.sha }}
           path: app/dist
           retention-days: 7
   tier1-e2e:
     name: Tier-1 E2E (${{ matrix.name }}, Reusing Cached WASM)
     needs: tier0-fast
-    if: "!cancelled() && needs.tier0-fast.result == 'success' && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')"
+    if: "!cancelled() && needs.tier0-fast.result == 'success' && (github.event_name != 'issue_comment' || needs.tier0-fast.outputs.ok == 'true') && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')"
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -101,7 +103,7 @@ jobs:
   perf-gate:
     name: Tier-1 Perf Gate (L-105, Cached WASM)
     needs: tier0-fast
-    if: "!cancelled() && needs.tier0-fast.result == 'success' && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')"
+    if: "!cancelled() && needs.tier0-fast.result == 'success' && (github.event_name != 'issue_comment' || needs.tier0-fast.outputs.ok == 'true') && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -147,8 +149,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
-    concurrency:
-      group: deploy-production
+    concurrency: deploy-production
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/deploy-worker
@@ -163,11 +164,10 @@ jobs:
       - tier1-e2e
       - perf-gate
       - deploy-preview
-    if: "always() && !cancelled() && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.tier0-fast.result == 'success' && (needs.tier1-e2e.result == 'success' || needs.tier1-e2e.result == 'skipped') && (needs.perf-gate.result == 'success' || needs.perf-gate.result == 'skipped') && (needs.deploy-preview.result == 'success' || needs.deploy-preview.result == 'skipped')) || (github.event_name == 'issue_comment' && needs.tier0-fast.result == 'success' && needs.tier0-fast.outputs.sha != '' && (needs.tier1-e2e.result == 'success' || needs.tier1-e2e.result == 'skipped') && (needs.perf-gate.result == 'success' || needs.perf-gate.result == 'skipped')))"
+    if: "always() && !cancelled() && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.tier0-fast.result == 'success' && (needs.tier1-e2e.result == 'success' || needs.tier1-e2e.result == 'skipped') && (needs.perf-gate.result == 'success' || needs.perf-gate.result == 'skipped') && (needs.deploy-preview.result == 'success' || needs.deploy-preview.result == 'skipped')) || (github.event_name == 'issue_comment' && needs.tier0-fast.result == 'success' && needs.tier0-fast.outputs.ok == 'true' && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && needs.tier0-fast.outputs.sha != '' && needs.tier1-e2e.result == 'success' && needs.perf-gate.result == 'success'))"
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    concurrency:
-      group: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
+    concurrency: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:

@@ -2,8 +2,8 @@
 # tools/harness-v2/run-dependabot-bundle-verify.sh
 # Fail-closed pre-validation of untrusted Dependabot bundle/app artifacts on a fresh main VM before verification gates.
 set -euo pipefail
-unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GH_TOKEN GITHUB_TOKEN GITHUB_ENV GITHUB_PATH AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
-for _dep_env_var in $(compgen -e | grep -E '^(AWS|R2|RUNS_ON_S3|CLOUDFLARE)_' || true); do
+unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GH_TOKEN GITHUB_TOKEN GITHUB_ENV GITHUB_PATH GH_APP_CLIENT_ID GH_APP_PEM GH_REVIEW_APP_CLIENT_ID GH_REVIEW_APP_PEM APP_PRIVATE_KEY OPENCODE_AUTH_JSON AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+for _dep_env_var in $(compgen -e | grep -E '^(ACTIONS|AWS|R2|RUNS_ON_S3|CLOUDFLARE|GH_APP|GH_REVIEW_APP|OPENCODE)_' || true); do
   unset "$_dep_env_var"
 done
 unset _dep_env_var
@@ -29,18 +29,16 @@ if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
 }
 if (manifest.schema !== 1) throw new Error("manifest.schema must be 1");
 const assets = [manifest.engine?.wasm, manifest.seedPack, manifest.dllPack];
-if (manifest.lazy !== undefined) {
-  if (!Array.isArray(manifest.lazy)) throw new Error("manifest.lazy must be an array");
-  for (const item of manifest.lazy) {
-    if (!item || typeof item.name !== "string" || item.name.length === 0) {
-      throw new Error("manifest.lazy item missing non-empty name");
-    }
-    if (typeof item.path !== "string" || item.path.length === 0) {
-      throw new Error("manifest.lazy item missing non-empty path");
-    }
+if (!Array.isArray(manifest.lazy)) throw new Error("manifest.lazy must be an array");
+for (const item of manifest.lazy) {
+  if (!item || typeof item.name !== "string" || item.name.length === 0) {
+    throw new Error("manifest.lazy item missing non-empty name");
   }
-  assets.push(...manifest.lazy);
+  if (typeof item.path !== "string" || item.path.length === 0) {
+    throw new Error("manifest.lazy item missing non-empty path");
+  }
 }
+assets.push(...manifest.lazy);
 for (const item of assets) {
   if (!item || typeof item.url !== "string") throw new Error("manifest asset missing string url");
   if (!item.url.startsWith("/assets/ss-Oz/")) {

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 src=${1:?SRC_S3_URI required}
+trap 'rm -f "$RUNNER_TEMP/i.exe"' EXIT
 aws s3 cp "$src" "$RUNNER_TEMP/i.exe"
 mapfile -t p < ci/resources-prefixes.txt
 node tools/installer-extract.mjs "$RUNNER_TEMP/i.exe" lift/out-app/host-extra/resources "${p[@]}"
-rm -f "$RUNNER_TEMP/i.exe"

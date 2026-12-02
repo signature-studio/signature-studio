@@ -168,6 +168,10 @@ ok "L-110 Dependabot Option A: pr-review, app-ci, engine-build isolate untrusted
       (($ac.jobs["tier0-fast"].steps[0].with.ref // "") | contains("'\''main'\''")),
       ([$ac.jobs["tier0-fast"].steps[] | select((.run // "") | contains("run-dependabot-tier0.sh")) | ((.env.GH_TOKEN // "") == "") and ((.run // "") | contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u ACTIONS_CACHE_URL") and contains("-u ACTIONS_RESULTS_URL") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u GH_TOKEN") and contains("-u GITHUB_TOKEN"))] | (length == 1) and all),
       ([$ac.jobs["tier0-fast"].steps[] | select(.id == "scope") | ((.run // "") | contains("run-tier0.sh")) and ((.env.GH_TOKEN // "") == "") and ((.run // "") | contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u ACTIONS_CACHE_URL") and contains("-u ACTIONS_RESULTS_URL") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u GH_TOKEN") and contains("-u GITHUB_TOKEN"))] | (length == 1) and all),
+      ([$ac.jobs["tier0-fast"].steps[] | select(.id == "resolve") | ((.run // "") | contains("dependabot-pr.mjs resolve")) and ((.env.GH_TOKEN // "") | contains("github.token"))] | (length == 1) and all),
+      (($ac.jobs["tier0-fast"].outputs.ok // "") == "${{ steps.resolve.outputs.ok }}"),
+      (($ac.jobs["tier0-fast"].outputs.engine_changed // "") | contains("steps.resolve.outputs.engine_changed") and contains("steps.scope.outputs.engine_changed")),
+      (($ac.jobs["auto-merge"].if // "") | (split("github.event_name == '\''issue_comment'\''")[1] // "") | contains("needs.tier0-fast.outputs.ok == '\''true'\''") and contains("needs.tier0-fast.outputs.engine_changed != '\''true'\''") and contains("needs.tier0-fast.outputs.app_or_harness_changed == '\''true'\''") and contains("needs.tier1-e2e.result == '\''success'\''") and contains("needs.perf-gate.result == '\''success'\''") and (contains("skipped") | not)),
       (($ac.jobs["tier0-fast"] | tostring) | test("secrets\\.|GH_APP_|GH_REVIEW_APP_|OPENCODE_|R2_|CLOUDFLARE_|AWS_") | not),
       (($ac.jobs["tier1-e2e"].if // "") | contains("!cancelled()")),
       (($ac.jobs["perf-gate"].if // "") | contains("!cancelled()")),
@@ -222,13 +226,13 @@ for dep_sh in run-dependabot-tier0.sh run-dependabot-engine-pre.sh run-dependabo
     done
     echo "$all_u"
   )" true
-  ok "$dep_sh also unsets GITHUB_ENV, GITHUB_PATH, and AWS/R2/RUNS_ON_S3/CLOUDFLARE_* variables" "$(
+  ok "$dep_sh also unsets GITHUB_ENV, GITHUB_PATH, App/OpenCode secrets, and ACTIONS/AWS/R2/RUNS_ON_S3/CLOUDFLARE/GH_APP/GH_REVIEW_APP/OPENCODE_* variables" "$(
     nc=$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/$dep_sh")
     all_u=true
-    for v in GITHUB_ENV GITHUB_PATH AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+    for v in GITHUB_ENV GITHUB_PATH GH_APP_CLIENT_ID GH_APP_PEM GH_REVIEW_APP_CLIENT_ID GH_REVIEW_APP_PEM APP_PRIVATE_KEY OPENCODE_AUTH_JSON AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
       printf '%s\n' "$nc" | grep -qE "^[[:space:]]*unset[[:space:]].*\\b${v}\\b" || { all_u=false; break; }
     done
-    printf '%s\n' "$nc" | grep -qF "compgen -e | grep -E '^(AWS|R2|RUNS_ON_S3|CLOUDFLARE)_'" || all_u=false
+    printf '%s\n' "$nc" | grep -qF "compgen -e | grep -E '^(ACTIONS|AWS|R2|RUNS_ON_S3|CLOUDFLARE|GH_APP|GH_REVIEW_APP|OPENCODE)_'" || all_u=false
     echo "$all_u"
   )" true
 done

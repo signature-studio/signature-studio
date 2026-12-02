@@ -2398,8 +2398,8 @@ esac
 
   // Case 1: real recheck (non-skipped jobs) supersedes older failed run -> merge-now
   const realRecheckJobs = selectDependabotExternalRunJobs([
-    { id: 10, display_title: runTitle, jobs: failAppJobs },
-    { id: 20, display_title: recheckTitle, jobs: passAppJobs },
+    { id: 10, status: 'completed', display_title: runTitle, jobs: failAppJobs },
+    { id: 20, status: 'completed', display_title: recheckTitle, jobs: passAppJobs },
   ]);
   assert.equal(
     evaluateAutoMerge({
@@ -2413,11 +2413,11 @@ esac
     'merge-now',
   );
 
-  // Case 2: noop recheck (all skipped or 0 jobs) does NOT shadow earlier passing run -> merge-now
+  // Case 2: completed noop recheck (all skipped or 0 jobs) does NOT shadow earlier passing run -> merge-now
   const noopRecheckPassingJobs = selectDependabotExternalRunJobs([
-    { id: 10, display_title: runTitle, jobs: passAppJobs },
-    { id: 20, display_title: recheckTitle, jobs: [skippedRun(CHECK_TIER0, 300)] },
-    { id: 21, display_title: recheckTitle, jobs: [] },
+    { id: 10, status: 'completed', display_title: runTitle, jobs: passAppJobs },
+    { id: 20, status: 'completed', display_title: recheckTitle, jobs: [skippedRun(CHECK_TIER0, 300)] },
+    { id: 21, status: 'completed', display_title: recheckTitle, jobs: [] },
   ]);
   assert.equal(
     evaluateAutoMerge({
@@ -2431,10 +2431,10 @@ esac
     'merge-now',
   );
 
-  // Case 3: noop recheck preserves earlier failed run -> block
+  // Case 3: completed noop recheck preserves earlier failed run -> block
   const noopRecheckFailingJobs = selectDependabotExternalRunJobs([
-    { id: 10, display_title: runTitle, jobs: failAppJobs },
-    { id: 20, display_title: recheckTitle, jobs: [skippedRun(CHECK_TIER0, 301)] },
+    { id: 10, status: 'completed', display_title: runTitle, jobs: failAppJobs },
+    { id: 20, status: 'completed', display_title: recheckTitle, jobs: [skippedRun(CHECK_TIER0, 301)] },
   ]);
   assert.equal(
     evaluateAutoMerge({
@@ -2469,8 +2469,8 @@ esac
     [1, 2, 3, 4, 5, 6],
   );
   const queuedNewerRunJobs = selectDependabotExternalRunJobs([
-    { id: 10, display_title: runTitle, jobs: passAppJobs },
-    { id: 30, display_title: runTitle, jobs: [queuedRun(CHECK_TIER0, 400)] },
+    { id: 10, status: 'completed', display_title: runTitle, jobs: passAppJobs },
+    { id: 30, status: 'in_progress', display_title: runTitle, jobs: [queuedRun(CHECK_TIER0, 400)] },
   ]);
   assert.equal(
     evaluateAutoMerge({
@@ -2490,13 +2490,30 @@ esac
       reviews: ocPmApproved,
       checkRuns: npmDirectChecks,
       externalCheckRuns: selectDependabotExternalRunJobs([
-        { id: 10, display_title: runTitle, jobs: passAppJobs },
-        { id: 31, display_title: runTitle, jobs: [] },
+        { id: 10, status: 'completed', display_title: runTitle, jobs: passAppJobs },
+        { id: 31, status: 'queued', display_title: runTitle, jobs: [] },
       ]),
       enforcedChecks: codeScanningOnly,
     }).action,
     'wait',
   );
+  for (const status of ['queued', 'waiting', 'requested', 'pending', 'in_progress']) {
+    assert.equal(
+      evaluateAutoMerge({
+        pr: depPr,
+        files: npmFiles,
+        reviews: ocPmApproved,
+        checkRuns: npmDirectChecks,
+        externalCheckRuns: selectDependabotExternalRunJobs([
+          { id: 10, status: 'completed', display_title: runTitle, jobs: passAppJobs },
+          { id: 32, status, display_title: recheckTitle, jobs: [] },
+        ]),
+        enforcedChecks: codeScanningOnly,
+      }).action,
+      'wait',
+      `uncompleted recheck (${status}) with empty jobs must wait, not fall through to older passing run`,
+    );
+  }
 
   // 3. cargo PR requires main-defined external CHECK_TIER0 + Dependabot engine jobs + ENGINE_E2E_CHECKS
   const cargoFiles = ['lift/Cargo.toml', 'lift/Cargo.lock'];
@@ -3222,8 +3239,15 @@ test('run-dependabot-bundle-verify.sh strips secrets/R2/Cloudflare env and valid
   try {
     const poisonedEnv = {
       ACTIONS_RUNTIME_TOKEN: 'leak-rt',
+      ACTIONS_EXTRA_KEY: 'leak-actions-extra',
       GH_TOKEN: 'leak-gh',
       GITHUB_TOKEN: 'leak-ght',
+      GH_APP_CLIENT_ID: 'leak-app-id',
+      GH_APP_PEM: 'leak-app-pem',
+      GH_REVIEW_APP_CLIENT_ID: 'leak-rev-id',
+      GH_REVIEW_APP_PEM: 'leak-rev-pem',
+      APP_PRIVATE_KEY: 'leak-priv-key',
+      OPENCODE_AUTH_JSON: 'leak-opencode',
       AWS_ACCESS_KEY_ID: 'leak-aws-id',
       AWS_SECRET_ACCESS_KEY: 'leak-aws-sec',
       AWS_REGION: 'auto',
@@ -3358,6 +3382,12 @@ node -e 'const fs=require("node:fs");const keys=JSON.parse(process.argv[1]);fs.w
         delete m.lazy[0].path;
       }).stderr,
       /manifest\.lazy item missing non-empty path/,
+    );
+    assert.match(
+      writeManifest(setupFixture('missing-lazy'), (m) => {
+        delete m.lazy;
+      }).stderr,
+      /manifest\.lazy must be an array/,
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
