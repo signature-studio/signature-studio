@@ -13,15 +13,21 @@ import {
   signAppJwt,
   verifySignature,
 } from '../pm-work/project-bridge/src/index.ts';
+import { BRIDGE_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
 import {
-  BRIDGE_BOT_LOGIN,
+  BRIDGE_LLM_SENDBACK_MARKER,
   BRIDGE_RUN_MARKER,
   BRIDGE_SENDBACK_MARKER,
   candidates,
   parseTriggerComment,
   reason,
 } from '../tools/select-targets.mjs';
-import { countFailedAttempts, extractReviewFeedback, routeTask } from '../tools/harness-v2/model-router.mjs';
+import {
+  LLM_REVIEW_CHANGES_REQUESTED_MARKER,
+  countFailedAttempts,
+  extractReviewFeedback,
+  routeTask,
+} from '../tools/harness-v2/model-router.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -121,6 +127,30 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
   const strangerComment = structuredClone(humanComment);
   strangerComment.comment.author_association = 'NONE';
   assert.deepEqual(matchRules('issue_comment', strangerComment), [], 'stranger comments on public repo must not trigger');
+
+  const llmReviewComment = {
+    action: 'created',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    sender: { login: BRIDGE_CONFIG.reviewBotLogin, type: 'Bot' },
+    issue: { number: 1597, node_id: 'I_1597', state: 'open' },
+    comment: {
+      body: `${BRIDGE_CONFIG.llmReviewMarker} Automated LLM Code Review requested changes on PR #1608: fix bug`,
+      author_association: 'NONE',
+    },
+  };
+  assert.deepEqual(matchRules('issue_comment', llmReviewComment).map((r) => r.name), ['llm-review-sendback']);
+
+  const llmReviewOtherComment = structuredClone(llmReviewComment);
+  llmReviewOtherComment.comment.body = 'Informational comment without marker';
+  assert.deepEqual(matchRules('issue_comment', llmReviewOtherComment), []);
+
+  const llmReviewOtherBot = structuredClone(llmReviewComment);
+  llmReviewOtherBot.sender = { login: 'other-bot[bot]', type: 'Bot' };
+  assert.deepEqual(matchRules('issue_comment', llmReviewOtherBot), []);
+
+  const llmReviewOnPr = structuredClone(llmReviewComment);
+  llmReviewOnPr.issue.pull_request = { url: 'https://api.github.com/repos/x/y/pulls/1' };
+  assert.deepEqual(matchRules('issue_comment', llmReviewOnPr), []);
 
   const startedComment = {
     action: 'created',
@@ -252,6 +282,37 @@ test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end se
     assert.equal(json.results[0].actions[0].status, 'In progress');
     const postComment = calls.find((c) => c.url.endsWith('/issues/1597/comments'));
     assert.equal(postComment.body.body, BRIDGE_CONFIG.sendbackMarker);
+
+    calls.length = 0;
+    const llmCommentBody = JSON.stringify({
+      action: 'created',
+      repository: { full_name: 'signature-studio/signature-studio' },
+      sender: { login: BRIDGE_CONFIG.reviewBotLogin, type: 'Bot' },
+      issue: { number: 1597, node_id: 'I_1597', state: 'open' },
+      comment: {
+        body: `${BRIDGE_CONFIG.llmReviewMarker} Automated LLM Code Review requested changes on PR #1608`,
+        author_association: 'NONE',
+      },
+    });
+    const llmRes = await app.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body: llmCommentBody,
+        headers: {
+          'x-github-event': 'issue_comment',
+          'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, llmCommentBody),
+        },
+      },
+      env,
+    );
+    assert.equal(llmRes.status, 200);
+    const llmJson = await llmRes.json();
+    assert.equal(llmJson.ok, true);
+    assert.equal(llmJson.results[0].rule, 'llm-review-sendback');
+    assert.equal(llmJson.results[0].actions[0].status, 'In progress');
+    const llmPostComment = calls.find((c) => c.url.endsWith('/issues/1597/comments'));
+    assert.equal(llmPostComment.body.body, BRIDGE_CONFIG.llmSendbackMarker);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -272,6 +333,10 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
     { ok: true, sendback: true },
   );
   assert.deepEqual(
+    parseTriggerComment({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER }),
+    { ok: true, sendback: true },
+  );
+  assert.deepEqual(
     candidates('issue_comment', {
       issue: { number: 1597 },
       sender: { login: 'pycabbage', type: 'User' },
@@ -287,13 +352,58 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
     }),
     { numbers: [1597], sendback: true },
   );
+  assert.deepEqual(
+    candidates('issue_comment', {
+      issue: { number: 1597 },
+      sender: { login: BRIDGE_BOT_LOGIN, type: 'Bot' },
+      comment: { user: { login: BRIDGE_BOT_LOGIN, type: 'Bot' }, body: BRIDGE_LLM_SENDBACK_MARKER },
+    }),
+    { numbers: [1597], sendback: true },
+  );
   assert.equal(reason({ state: 'open', type: { name: 'Task' }, labels: [] }, { openBlockers: 0, subIssues: 0 }), '');
   assert.match(reason({ state: 'open', type: { name: 'Task' }, labels: [] }, { openBlockers: 1, subIssues: 0 }), /blocked by/);
+
+  const llmBounce1 = [
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened --> PR opened' },
+    {
+      user: { type: 'Bot', login: BRIDGE_CONFIG.reviewBotLogin },
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608: add test`,
+    },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER },
+  ];
+  assert.equal(countFailedAttempts(llmBounce1), 1);
+  const llmRetry = routeTask({
+    issue: { title: 'Fix DPI', labels: [] },
+    comments: llmBounce1,
+    models: { fast: 'haiku', standard: 'haiku', escalated: 'sonnet' },
+  });
+  assert.equal(llmRetry.action, 'run');
+  assert.equal(llmRetry.tier, 'escalated');
+  assert.equal(llmRetry.model, 'sonnet');
+
+  const llmBounce2 = [
+    ...llmBounce1,
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened --> PR updated' },
+    {
+      user: { type: 'Bot', login: BRIDGE_CONFIG.reviewBotLogin },
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608: still broken`,
+    },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER },
+  ];
+  assert.equal(countFailedAttempts(llmBounce2), 2);
+  assert.equal(
+    routeTask({
+      issue: { title: 'Fix DPI', labels: [] },
+      comments: llmBounce2,
+      models: { fast: 'haiku', standard: 'haiku', escalated: 'sonnet' },
+    }).action,
+    'escalate-split',
+  );
 
   const commentsAfterSendback = [
     { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 1' },
     { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 2' },
-    { user: { type: 'User', login: 'pycabbage' }, body: 'DPI 計算の式を修正してください', created_at: '2026-12-01T16:00:00Z' },
+    { user: { type: 'User', login: 'pycabbage' }, author_association: 'OWNER', body: 'DPI 計算の式を修正してください', created_at: '2026-12-01T16:00:00Z' },
     { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER },
   ];
   assert.equal(countFailedAttempts(commentsAfterSendback), 0);

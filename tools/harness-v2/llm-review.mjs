@@ -3,7 +3,7 @@
 // Stateless LLM Pull Request code reviewer parser, validator, and prompt builder.
 // Enforces fail-closed verdict parsing so malformed output or any blocking finding never approves a PR.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const REVIEW_MARKER_PREFIX = '<!-- harness-v2:llm-review:';
@@ -169,10 +169,205 @@ export function formatReviewBody(result, { headSha = '', model = '' } = {}) {
   return `${lines.join('\n')}\n`;
 }
 
-export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffStat = '', commits = '', diffPatch = '' }) {
+function splitLinesWithPrefix(text, prefix, maxChars) {
+  const out = [];
+  const pieces = text.split(/(?<=\n)/);
+  let cur = prefix;
+  for (const piece of pieces) {
+    if (!piece) continue;
+    if (cur.length + piece.length <= maxChars) {
+      cur += piece;
+      continue;
+    }
+    if (cur.length > prefix.length) {
+      out.push(cur);
+      cur = prefix;
+    }
+    if (prefix.length + piece.length <= maxChars) {
+      cur += piece;
+      continue;
+    }
+    const avail = Math.max(1, maxChars - prefix.length);
+    for (let off = 0; off < piece.length; off += avail) {
+      const slice = piece.slice(off, off + avail);
+      if (off + avail < piece.length) out.push(`${prefix}${slice}`);
+      else cur = `${prefix}${slice}`;
+    }
+  }
+  if (cur.length > prefix.length) out.push(cur);
+  return out;
+}
+
+export function splitDiffChunks(diffPatch = '', maxChars = MAX_DIFF_CHARS) {
+  const text = String(diffPatch ?? '');
+  const limit = Math.max(1, Number(maxChars) || MAX_DIFF_CHARS);
+  if (text.length <= limit) return [text];
+
+  const fileSections = text.split(/(?=^diff --git )/m).filter(Boolean);
+  const units = [];
+
+  for (const section of fileSections) {
+    if (section.length <= limit) {
+      units.push(section);
+      continue;
+    }
+    const firstHunkIdx = section.search(/^@@ /m);
+    if (firstHunkIdx === -1) {
+      const gitNl = section.startsWith('diff --git ') ? section.indexOf('\n') : -1;
+      const gitLine = gitNl >= 0 ? section.slice(0, gitNl + 1) : '';
+      if (gitLine && gitLine.length + 1 < limit && section.length > gitLine.length) {
+        units.push(...splitLinesWithPrefix(section.slice(gitLine.length), gitLine, limit));
+      } else {
+        units.push(...splitLinesWithPrefix(section, '', limit));
+      }
+      continue;
+    }
+    const fileHeader = section.slice(0, firstHunkIdx);
+    const gitNl = fileHeader.startsWith('diff --git ') ? fileHeader.indexOf('\n') : -1;
+    const gitLine = gitNl >= 0 ? fileHeader.slice(0, gitNl + 1) : '';
+    const hunks = section.slice(firstHunkIdx).split(/(?=^@@ )/m).filter(Boolean);
+    let curFileChunk = '';
+    for (const hunk of hunks) {
+      if (fileHeader.length + hunk.length <= limit) {
+        const candidate = curFileChunk ? `${curFileChunk}${hunk}` : `${fileHeader}${hunk}`;
+        if (candidate.length <= limit) {
+          curFileChunk = candidate;
+          continue;
+        }
+        if (curFileChunk) {
+          units.push(curFileChunk);
+          curFileChunk = '';
+        }
+        curFileChunk = `${fileHeader}${hunk}`;
+        continue;
+      }
+      if (curFileChunk) {
+        units.push(curFileChunk);
+        curFileChunk = '';
+      }
+      const nl = hunk.indexOf('\n');
+      const hunkHeader = nl >= 0 ? hunk.slice(0, nl + 1) : '';
+      const hunkBody = nl >= 0 ? hunk.slice(nl + 1) : hunk;
+      if (fileHeader.length + hunkHeader.length < limit && hunkBody) {
+        units.push(...splitLinesWithPrefix(hunkBody, `${fileHeader}${hunkHeader}`, limit));
+      } else if (gitLine && gitLine.length + hunkHeader.length < limit && hunkBody) {
+        units.push(
+          ...(fileHeader.length > limit && gitLine.length + 1 < limit
+            ? splitLinesWithPrefix(fileHeader.slice(gitLine.length), gitLine, limit)
+            : splitLinesWithPrefix(fileHeader, '', limit)),
+        );
+        units.push(...splitLinesWithPrefix(hunkBody, `${gitLine}${hunkHeader}`, limit));
+      } else if (gitLine && gitLine.length + 1 < limit) {
+        units.push(
+          ...(fileHeader.length > limit
+            ? splitLinesWithPrefix(fileHeader.slice(gitLine.length), gitLine, limit)
+            : [fileHeader]),
+        );
+        units.push(...splitLinesWithPrefix(hunk, gitLine, limit));
+      } else {
+        units.push(...splitLinesWithPrefix(fileHeader, '', limit));
+        units.push(...splitLinesWithPrefix(hunk, '', limit));
+      }
+    }
+    if (curFileChunk) units.push(curFileChunk);
+  }
+
+  const chunks = [];
+  let current = '';
+  for (const unit of units) {
+    if (current && current.length + unit.length <= limit) {
+      current += unit;
+    } else {
+      if (current) chunks.push(current);
+      current = unit;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks.length > 0 ? chunks : [''];
+}
+
+export function mergeChunkVerdicts(chunkVerdicts = [], { expectedCount = chunkVerdicts.length } = {}) {
+  if (!Array.isArray(chunkVerdicts) || chunkVerdicts.length === 0) {
+    return { ok: false, error: 'no chunk verdicts provided' };
+  }
+  if (!Number.isInteger(expectedCount) || expectedCount <= 0 || chunkVerdicts.length !== expectedCount) {
+    return { ok: false, error: `chunk verdict count mismatch: expected ${expectedCount}, got ${chunkVerdicts.length}` };
+  }
+  const blocking = [];
+  const nits = [];
+  const rejectedSummaries = [];
+  const allSummaries = [];
+  let anyRejected = false;
+
+  for (let i = 0; i < chunkVerdicts.length; i++) {
+    const cv = chunkVerdicts[i];
+    if (!cv || cv.ok !== true || (cv.verdict !== 'APPROVE' && cv.verdict !== 'REQUEST_CHANGES')) {
+      return { ok: false, error: `chunk ${i + 1}/${expectedCount} verdict is invalid or failed validation` };
+    }
+    if (cv.truncated === true) {
+      anyRejected = true;
+      blocking.push({
+        severity: 'blocking',
+        file: '(diff)',
+        message: `Chunk ${i + 1}/${expectedCount} exceeded ${MAX_DIFF_CHARS} characters and was truncated.`,
+      });
+    }
+    const findings = Array.isArray(cv.findings) ? cv.findings : [];
+    for (const f of findings) {
+      if (f?.severity === 'nit') nits.push(f);
+      else blocking.push({ severity: 'blocking', file: f?.file ?? '(general)', message: f?.message ?? '(blocking finding)' });
+    }
+    if (cv.verdict !== 'APPROVE') anyRejected = true;
+    const sum = String(cv.summary ?? '').trim();
+    if (sum) {
+      allSummaries.push(`[${i + 1}/${expectedCount}] ${sum}`);
+      if (cv.verdict !== 'APPROVE') rejectedSummaries.push(`[${i + 1}/${expectedCount}] ${sum}`);
+    }
+  }
+
+  const verdict = !anyRejected && blocking.length === 0 ? 'APPROVE' : 'REQUEST_CHANGES';
+  const displayBlocking = blocking.slice(0, MAX_DISPLAY_FINDINGS);
+  if (blocking.length > MAX_DISPLAY_FINDINGS) {
+    displayBlocking[MAX_DISPLAY_FINDINGS - 1] = {
+      severity: 'blocking',
+      file: '(summary)',
+      message: `${blocking.length - MAX_DISPLAY_FINDINGS + 1} additional blocking finding(s) omitted for brevity`,
+    };
+  }
+  const remainingSlots = Math.max(0, MAX_DISPLAY_FINDINGS - displayBlocking.length);
+  const findings = [...displayBlocking, ...nits.slice(0, remainingSlots)];
+
+  let summary;
+  if (chunkVerdicts.length === 1) {
+    summary = String(chunkVerdicts[0].summary ?? '').trim().slice(0, 2000);
+  } else if (verdict === 'APPROVE') {
+    summary = `Reviewed ${expectedCount} diff chunks (100% coverage): ${allSummaries.join(' ')}`.slice(0, 2000);
+  } else {
+    const detail = (rejectedSummaries.length > 0 ? rejectedSummaries : allSummaries).join(' ');
+    summary = `Reviewed ${expectedCount} diff chunks (${rejectedSummaries.length || 1} requested changes): ${detail}`.slice(0, 2000);
+  }
+
+  return {
+    ok: true,
+    verdict,
+    summary,
+    findings,
+    blockingCount: blocking.length,
+    chunkCount: expectedCount,
+  };
+}
+
+export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffStat = '', commits = '', diffPatch = '', chunkIndex = 1, chunkTotal = 1 }) {
   const clippedDiff = diffPatch.length > MAX_DIFF_CHARS
     ? `${diffPatch.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated at ${MAX_DIFF_CHARS} chars; use read-only file inspection if needed] ...`
     : diffPatch;
+  const isChunked = Number(chunkTotal) > 1;
+  const diffHeading = isChunked
+    ? `## Unified Diff (Chunk ${chunkIndex} of ${chunkTotal})`
+    : '## Unified Diff';
+  const chunkNote = isChunked
+    ? `Note: This large PR diff is split into ${chunkTotal} complete chunks with zero omitted hunks. You are reviewing Chunk ${chunkIndex}/${chunkTotal}. Audit every hunk in this chunk thoroughly against AGENTS.md and the linked Issue; do NOT reject solely because other files listed in Diff Stat appear in other chunks.`
+    : '';
   const issueSection = issue
     ? [
         `## Linked Issue #${issue.number}: ${issue.title ?? ''}`,
@@ -183,6 +378,7 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
   return [
     'You are the automated, read-only LLM Code Reviewer for Signature Studio.',
     'Review this Pull Request strictly against repository rules in AGENTS.md and the linked Issue specification.',
+    ...(chunkNote ? ['', chunkNote] : []),
     '',
     '### Mandatory Audit Checklist',
     '1. Correctness & Regressions: logic bugs, race conditions, null/bounds safety, missing error handling, or regressions.',
@@ -226,7 +422,7 @@ export function buildReviewPrompt({ agentsMd = '', pr = {}, issue = null, diffSt
     diffStat || '(empty)',
     '',
     '---',
-    '## Unified Diff',
+    diffHeading,
     '```diff',
     clippedDiff,
     '```',
@@ -256,8 +452,43 @@ function main(argv) {
     if (num !== null) process.stdout.write(`${num}\n`);
     return 0;
   }
+  if (cmd === 'prepare-chunks') {
+    const [diffFile, outDir] = rest;
+    if (!diffFile || !outDir) {
+      process.stderr.write('usage: llm-review.mjs prepare-chunks DIFF_FILE OUT_DIR\n');
+      return 2;
+    }
+    const diffText = readOpt(diffFile);
+    const chunks = splitDiffChunks(diffText, MAX_DIFF_CHARS);
+    mkdirSync(outDir, { recursive: true });
+    const files = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const name = `chunk-${String(i).padStart(3, '0')}.patch`;
+      const outPath = join(outDir, name);
+      writeFileSync(outPath, chunks[i], 'utf8');
+      files.push(outPath);
+    }
+    const manifest = { count: chunks.length, totalChars: diffText.length, chunked: chunks.length > 1, files };
+    writeFileSync(join(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    process.stdout.write(`${JSON.stringify(manifest)}\n`);
+    return 0;
+  }
   if (cmd === 'build-prompt') {
-    const [agentsFile, prFile, diffStatFile, commitsFile, diffFile, issueFile] = rest;
+    let chunkIndex = 1;
+    let chunkTotal = 1;
+    const pos = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--chunk' && rest[i + 1]) {
+        const m = /^(\d+)\/(\d+)$/.exec(rest[++i]);
+        if (m) {
+          chunkIndex = Number(m[1]);
+          chunkTotal = Number(m[2]);
+        }
+      } else {
+        pos.push(rest[i]);
+      }
+    }
+    const [agentsFile, prFile, diffStatFile, commitsFile, diffFile, issueFile] = pos;
     const pr = JSON.parse(readFileSync(prFile, 'utf8'));
     const issue = issueFile && existsSync(issueFile) ? JSON.parse(readFileSync(issueFile, 'utf8')) : null;
     process.stdout.write(
@@ -268,6 +499,8 @@ function main(argv) {
         diffStat: readOpt(diffStatFile),
         commits: readOpt(commitsFile),
         diffPatch: readOpt(diffFile),
+        chunkIndex,
+        chunkTotal,
       }),
     );
     return 0;
@@ -293,10 +526,23 @@ function main(argv) {
       return 1;
     }
     const markdown = formatReviewBody(validated, { headSha, model });
-    process.stdout.write(`${JSON.stringify({ ...validated, markdown }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...validated, truncated, markdown }, null, 2)}\n`);
     return 0;
   }
-  process.stderr.write('usage: llm-review.mjs linked-issue PR_JSON | build-prompt AGENTS PR STAT COMMITS DIFF [ISSUE] | parse [--truncated] [--diff-file DIFF] RAW_OUT HEAD_SHA MODEL\n');
+  if (cmd === 'merge-chunks') {
+    const [headSha = '', model = '', expectedRaw = '0', ...verdictFiles] = rest;
+    const expectedCount = Number(expectedRaw);
+    const chunkVerdicts = verdictFiles.map((f) => JSON.parse(readFileSync(f, 'utf8')));
+    const merged = mergeChunkVerdicts(chunkVerdicts, { expectedCount });
+    if (!merged.ok) {
+      process.stderr.write(`llm-review: fail-closed (${merged.error})\n`);
+      return 1;
+    }
+    const markdown = formatReviewBody(merged, { headSha, model });
+    process.stdout.write(`${JSON.stringify({ ...merged, markdown }, null, 2)}\n`);
+    return 0;
+  }
+  process.stderr.write('usage: llm-review.mjs linked-issue PR_JSON | prepare-chunks DIFF OUT_DIR | build-prompt [--chunk I/N] AGENTS PR STAT COMMITS DIFF [ISSUE] | parse [--truncated] [--diff-file DIFF] RAW_OUT HEAD_SHA MODEL | merge-chunks HEAD_SHA MODEL N VERDICT...\n');
   return 2;
 }
 

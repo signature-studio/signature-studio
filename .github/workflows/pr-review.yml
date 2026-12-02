@@ -14,7 +14,6 @@ permissions:
 concurrency:
   group: pr-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
-
 jobs:
   llm-review:
     name: LLM Code Review
@@ -102,27 +101,22 @@ jobs:
       - name: Mint Reviewer App token & submit PR review
         run: |
           set -euo pipefail
-          verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json")
-          linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true)
-          # Keep inline botid install aligned with tools/harness-v2/mint-app-token.sh (no checkout in this job).
           v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"
           curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
           echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
-          mkdir -p "$b" ~/.config/botid && tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
+          mkdir -p "$b" ~/.config/botid
+          tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
           trap 'rm -f ~/.config/botid/config.json "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml"' EXIT
           (umask 077; jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" '{default: "worker", identities: {worker: {clientId: $c, privateKey: $k, installationId: $i}}}' > ~/.config/botid/config.json)
           "$b/botid" issue 2>/dev/null
-          e=$("$b/botid" env --format json --cwd "$GITHUB_WORKSPACE")
+          e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}")
           rm -f ~/.config/botid/config.json
           export GIT_CONFIG_GLOBAL GH_CONFIG_DIR
-          GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL)
-          GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
+          GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL); GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
+          verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json"); linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true)
           event=REQUEST_CHANGES; [ "$verdict" = "APPROVE" ] && event=APPROVE
           jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id:$c,event:$e,body:.}' "$RUNNER_TEMP/review-in/review-body.md" | gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null
-          if [ "$verdict" != "APPROVE" ]; then
-            [ -z "$linked" ] || gh issue comment "$linked" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER: $(jq -r .summary "$RUNNER_TEMP/review-in/verdict.json")"
-            exit 1
-          fi
+          [ "$verdict" = "APPROVE" ] || { [ -z "$linked" ] || gh issue comment "$linked" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER (${HEAD_SHA:0:12}): $(jq -r .summary "$RUNNER_TEMP/review-in/verdict.json")"; exit 1; }
 
   auto-merge:
     name: Auto-Merge Gate (pr-review)

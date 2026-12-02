@@ -51,16 +51,16 @@ Do NOT rely on restrictive read-only prompt rules that cripple dev velocity. Enf
 | Workflow Policy violations / supply-chain drift | 100% Branch (`push`), PR (`pull_request`), and Issues (`issues`, `issue_comment`) triggers ONLY — ZERO `workflow_run`, `workflow_dispatch`, `workflow_call`, `schedule`, or `pull_request_target`; shared steps live ONLY in Composite Actions (`.github/actions/*/action.yml`); 100% 40-char SHA-pinned third-party `uses:`. |
 | Unrequested destructive UX changes (`#1481` OPFS deletion) | Mandatory `Intake` contract (`Goal` + `Explicit Non-Goals` + `Invariants`) + immutable-`main` `diff-review.mjs` + gating `smoke/opfs-file-open.mjs` (`#fx-input-files` opens, `nativeFileChooserOpened === 0`). |
 | Goalpost-moving / self-graded test weakening (`#1548`, `#1433`) | `guard/judge.sh` + `diff-review.mjs` block `expectFail`/`expectStop` additions and test deletions (`--diff-filter=AMD`); PR CI evaluates with `main`'s immutable gates. |
-| Infinite thrashing, Sonnet token burn & sticky-session rot (`#1386`/`#1395` 21 retries; `$584` PM) | Haiku-primary budget (90%+ tokens on Haiku 5.5) + hard 2-failure circuit breaker (`tools/harness-v2/model-router.mjs` → `needs-split`) + stateless `tools/harness-v2/reconcile.mjs` replacing `.tmp-watch.sh` and persistent PM sessions. |
+| Infinite thrashing, Sonnet token burn & sticky-session rot (`#1386`/`#1395` 21 retries; `$584` PM) | Haiku-primary budget (90%+ tokens on Haiku 5.5) + hard 2-failure circuit breaker (`tools/harness-v2/model-router.mjs` → `In review` circuit-breaker) + stateless `tools/harness-v2/reconcile.mjs` replacing `.tmp-watch.sh` and persistent PM sessions. |
 
 ---
 
 ## 3. Accountable Stateless Supervision Loop (Haiku-Primary Budget)
 
 1. **Intake (Stateless tiny-token Sonnet `#medium`)**: Converts owner request into a short PR/Issue contract with explicit `Requested Change`, `Non-Goals / Invariants`, and `Acceptance Assertion`. Never invents unrequested feature removals; never edits code.
-2. **Author (Stateless per attempt — Haiku 5.5 `#high` default for 90%+ of tokens)**: Works on isolated branch `agent/issue-<N>` with small scoped issues, fast incremental builds, and unfakeable gates. Only on retry attempt 2 (guided by `.handoff.md`) or explicit `escalate-sonnet` label does `model-router.mjs` invoke **capped Sonnet 5.5**; stops at attempt 2 if unresolved (`needs-split`).
+2. **Author (Stateless per attempt — Haiku 5.5 `#high` default for 90%+ of tokens)**: Works on isolated branch `agent/issue-<N>` with small scoped issues, fast incremental builds, and unfakeable gates. Only on retry attempt 2 (guided by `.handoff.md`) or explicit `escalate-sonnet` label does `model-router.mjs` invoke **capped Sonnet 5.5**; stops at attempt 2 if unresolved (circuit-breaker -> `In review`).
 3. **Independent Verifier / Diff-Reviewer (`diff-review.mjs` + optional tiny-token read-only Sonnet `#medium`)**: Runs from immutable `main` checkout against PR diff + verbatim owner request; blocks any scope creep, invariant break, or fake metric before Merge Queue.
-4. **Continuous Auditor / Watchdog (Stateless tiny-token supervisor)**: Periodic check (`reconcile.mjs` + optional tiny-token read-only auditor) monitoring PR queue health, Tier-1 pass rates, perf trends, and `needs-split` escalations — zero `$584` sticky context.
+4. **Continuous Auditor / Watchdog (Stateless tiny-token supervisor)**: Periodic check (`reconcile.mjs` + optional tiny-token read-only auditor) monitoring PR queue health, Tier-1 pass rates, perf trends, and circuit-breaker escalations — zero `$584` sticky context.
 
 ---
 

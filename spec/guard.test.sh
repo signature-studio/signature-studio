@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # spec/guard.test.sh : Verifies guard/ (scan.sh, flags.sh, judge.sh, deploy-lint.sh) for Harness V2.
 unset JUDGE_IN_SPEC
+unset JUDGE_SKIP_REBUILD
 unset RUNNER_TEMP
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
 here=$(cd "$(dirname "$0")" && pwd); g=$here/../guard; fail=0; T=$(mktemp -d "$here/../.tmp-spec.XXXXXX")
@@ -217,6 +218,16 @@ FAKE
   rm -f "$T/spec-runs.log"
   ( cd "$H" && FAKE_NEST=1 FAKE_T="$T" FAKE_G="$g" FAKE_BASE="$HB" bash "$g/judge.sh" "$HB" "$T/task-ok.md" >/dev/null 2>&1; echo "$?" > "$T/jrc" )
   ok "judge: harness edit runs spec/guard.test.sh & spec/workflow.test.sh once without recursion" "$(cat "$T/jrc")/$(wc -l < "$T/spec-runs.log" | tr -d ' ')" "0/2"
+
+  # NUL-delimited (-z) git diff --name-only handles non-ASCII / quoted paths in scan.sh & harness detection
+  printf 'export const v = "%s%s";\n' "$v1" "$v2" > "$H/tools/テスト \"q\".mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "add quoted utf8 path with violation"
+  ( cd "$H" && ok "judge: -z detects scan violation in non-ASCII quoted path" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  printf 'export const ok = 1;\n' > "$H/tools/テスト \"q\".mjs"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "clean quoted utf8 path"
+  rm -f "$T/spec-runs.log"
+  ( cd "$H" && FAKE_T="$T" bash "$g/judge.sh" HEAD~1 "$T/task-ok.md" >/dev/null 2>&1; echo "$?" > "$T/jrc2" )
+  ok "judge: -z triggers harness spec on non-ASCII quoted path" "$(cat "$T/jrc2")/$(wc -l < "$T/spec-runs.log" | tr -d ' ')" "0/2"
 
 [ -e "$T/failed" ] && fail=1
 exit $fail

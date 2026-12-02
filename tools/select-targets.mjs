@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // tools/select-targets.mjs select | claim TARGETS : 作業フロー(.github/workflows/agent-v2.yml)が起動する Issue を決める。
 // チケット・エージェントの状態は全て GitHub Project #3 と pm-work/project-bridge で管理する(ready/pm-hold/running/failed ラベルや /retry は廃止)。
-// 起動トリガーは Bridge App (oc-bridge-for-signature-studio[bot]) が投稿した <!-- project-bridge:run --> / <!-- project-bridge:run:sendback --> コメントのみ。
+// 起動トリガーは Bridge App (oc-bridge-for-signature-studio[bot]) が投稿した <!-- project-bridge:run --> / <!-- project-bridge:run:sendback --> / <!-- project-bridge:run:llm-sendback --> コメントのみ。
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BRIDGE_BOT_LOGIN } from './harness-v2/constants.mjs';
 
-export const BRIDGE_BOT_LOGIN = 'oc-bridge-for-signature-studio[bot]';
 export const BRIDGE_RUN_MARKER = '<!-- project-bridge:run -->';
 export const BRIDGE_SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
+export const BRIDGE_LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
 
 const maxBuffer = 256 * 1024 * 1024;
 const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', maxBuffer, stdio: ['ignore', 'pipe', 'inherit'] });
@@ -23,7 +24,9 @@ export function parseTriggerComment(comment) {
   }
   const body = String(comment.body ?? '').trim();
   if (body === BRIDGE_RUN_MARKER) return { ok: true, sendback: false };
-  if (body === BRIDGE_SENDBACK_MARKER) return { ok: true, sendback: true };
+  if (body === BRIDGE_SENDBACK_MARKER || body === BRIDGE_LLM_SENDBACK_MARKER) {
+    return { ok: true, sendback: true };
+  }
   return { ok: false, sendback: false };
 }
 

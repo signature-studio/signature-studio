@@ -11,8 +11,9 @@
 # 6) Runs BASE's spec/guard.test.sh and spec/workflow.test.sh whenever harness files change (no recursion).
 base=${1:?usage: guard/judge.sh BASE TASKFILE}; task=${2:?usage: guard/judge.sh BASE TASKFILE}
 here=$(cd "$(dirname "$0")" && pwd)
-changed_amd=$(git diff --name-only --diff-filter=AMD "$base"...HEAD) || { echo "judge: base の ref を読めない: $base"; exit 1; }
-changed_am=$(git diff --name-only --diff-filter=AM "$base"...HEAD) || { echo "judge: base の ref を読めない: $base"; exit 1; }
+git diff -z --name-only --diff-filter=AMD "$base"...HEAD >/dev/null || { echo "judge: base の ref を読めない: $base"; exit 1; }
+mapfile -d '' changed_amd < <(git diff -z --name-only --diff-filter=AMD "$base"...HEAD)
+mapfile -d '' files < <(git diff -z --name-only --diff-filter=AM "$base"...HEAD)
 if [ -n "$(git status --porcelain)" ]; then echo "judge: commit していない変更がある"; git status --short | head -20; exit 1; fi
 if git log --format=%B "$base..HEAD" | grep -qiE 'skip ci|ci skip|no ci|skip actions|actions skip|NO_CI'; then echo "judge: commit の題名・本文に、deploy を止めるマーカー(skip ci など)がある"; exit 1; fi
 
@@ -41,23 +42,20 @@ if [ -n "$cmd" ] && [ "${JUDGE_SKIP_REBUILD:-0}" != "1" ]; then
   bash -c "$cmd" || { accept_report "$cmd"; echo "judge: 受け入れコマンドが失敗した"; exit 1; }
 fi
 
-files=()
-if [ -n "$changed_am" ]; then mapfile -t files <<<"$changed_am"; fi
 if [ "${#files[@]}" -gt 0 ]; then bash "$here/scan.sh" "${files[@]}" || { echo "judge: 違反がある"; exit 1; }; fi
 bash "$here/flags.sh" "$base" HEAD || { echo "judge: 製品に新しいフラグがある、または保護されたファイルが削除された"; exit 1; }
 
 # Run baseline unit tests when product directories changed (when dependencies exist locally)
 if [ -z "${JUDGE_IN_SPEC:-}" ]; then
-  if printf '%s\n' "$changed_amd" | grep -qE '^app/' && [ -d app/node_modules ]; then
+  if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^app/' && [ -d app/node_modules ]; then
     npm test --prefix app || { echo "judge: app の単体テストが失敗した"; exit 1; }
   fi
-  if printf '%s\n' "$changed_amd" | grep -qE '^lift/crates/ss-build/' && [ -f lift/Cargo.toml ]; then
+  if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^lift/crates/ss-build/' && [ -f lift/Cargo.toml ]; then
     cargo test --locked --manifest-path lift/Cargo.toml -p ss-build || { echo "judge: ss-build の単体テストが失敗した"; exit 1; }
   fi
 fi
 
-harness=$(git diff --name-only --no-renames "$base"...HEAD | grep -E '^(tools|guard|spec|[.]github)/' || true)
-if [ -n "$harness" ] && [ -z "${JUDGE_IN_SPEC:-}" ]; then
+if [ -z "${JUDGE_IN_SPEC:-}" ] && git diff -z --name-only --no-renames "$base"...HEAD | grep -zqE '^(tools|guard|spec|[.]github)/'; then
   for s in spec/guard.test.sh spec/workflow.test.sh; do
     git cat-file -e "$base:$s" 2>/dev/null || continue
     out=$(JUDGE_IN_SPEC=1 bash "$s" 2>&1) || { grep -v '^ok' <<<"$out" | tail -n 20; echo "judge: ハーネスの変更がテストに通らない($s)"; exit 1; }
