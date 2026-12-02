@@ -1,5 +1,6 @@
-# Engine Build, Tier-1 E2E, Preview & Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
+# Engine Build, Tier-1 E2E, Preview & Production Deploy (Branch/PR/Dependabot-comment events only; zero workflow_run/dispatch/call/schedule)
 name: engine-build
+run-name: "engine-build PR #${{ github.event.pull_request.number || github.event.issue.number || 0 }} ${{ github.event.pull_request.head.sha || (github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.comment.body) || github.sha }}"
 on:
   push:
     branches:
@@ -17,17 +18,121 @@ on:
       - ci/**
       - .github/workflows/engine-build.yml
       - .github/actions/**
-
+  issue_comment:
+    types:
+      - created
 env:
   NODE_OPTIONS: "--max-old-space-size=12288"
 concurrency:
-  group: engine-build-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'issue_comment' && ((github.event.issue.pull_request != null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:run ') && format('engine-build-dependabot-{0}', github.event.issue.number)) || format('engine-build-noop-{0}', github.run_id)) || format('engine-build-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:run ')) }}
 permissions:
   contents: read
+  pull-requests: read
 jobs:
+  resolve-dependabot:
+    name: Resolve Dependabot Engine Target
+    if: "github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:run ')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ok: ${{ steps.out.outputs.ok }}
+      head_sha: ${{ steps.out.outputs.head_sha }}
+      engine_changed: ${{ steps.out.outputs.engine_changed }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node tools/harness-v2/dependabot-pr.mjs resolve "$GITHUB_EVENT_PATH"
+  build-dependabot-engine:
+    name: Build Dependabot Rust & App (Zero-Secret)
+    needs: resolve-dependabot
+    if: "!cancelled() && github.event_name == 'issue_comment' && needs.resolve-dependabot.result == 'success' && needs.resolve-dependabot.outputs.ok == 'true' && needs.resolve-dependabot.outputs.engine_changed == 'true'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.resolve-dependabot.outputs.head_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          path: _main
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 26
+      - run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash _main/tools/harness-v2/run-dependabot-engine-pre.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: app-dist-engine-${{ needs.resolve-dependabot.outputs.head_sha }}
+          path: app/dist
+          retention-days: 1
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dependabot-engine-rust-${{ needs.resolve-dependabot.outputs.head_sha }}
+          path: ${{ runner.temp }}/dep-rust
+          retention-days: 1
+  bundle-dependabot-engine:
+    name: Bundle Dependabot Engine (Zero-emsdk Cached)
+    needs:
+      - resolve-dependabot
+      - build-dependabot-engine
+    if: "!cancelled() && github.event_name == 'issue_comment' && needs.build-dependabot-engine.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: $/.github/actions/setup-r2
+      - uses: $/.github/actions/setup-dependabot-engine
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          r2-art-key-id: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
+          r2-art-secret-key: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
+      - uses: actions/download-artifact@v7.0.0
+        with:
+          name: dependabot-engine-rust-${{ needs.resolve-dependabot.outputs.head_sha }}
+          path: ${{ runner.temp }}/dep-rust
+      - timeout-minutes: 45
+        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-dependabot-engine-gates.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dependabot-bundle-unverified-dependabot-bundle-${{ needs.resolve-dependabot.outputs.head_sha }}-${{ github.run_id }}
+          path: lift/out-app/bundle
+          retention-days: 1
+  verify-dependabot-engine:
+    name: Verify Dependabot Engine Bundle (Trusted Main)
+    needs:
+      - resolve-dependabot
+      - bundle-dependabot-engine
+    if: "!cancelled() && github.event_name == 'issue_comment' && needs.bundle-dependabot-engine.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: $/.github/actions/setup-r2
+      - uses: $/.github/actions/verify-dependabot-engine
+        with:
+          head-sha: ${{ needs.resolve-dependabot.outputs.head_sha }}
+          bundle-key: dependabot-bundle-${{ needs.resolve-dependabot.outputs.head_sha }}-${{ github.run_id }}
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
   build-engine:
     name: Build Engine & Bundle (Zero-emsdk Cached)
+    if: "!cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'))"
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -40,16 +145,9 @@ jobs:
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: app/package-lock.json
-      - name: Compute content-addressed cache keys
-        id: keys
+      - id: keys
         run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}" >> "$GITHUB_OUTPUT"
-      - name: Install Rust wasm32 target & lint components
-        run: |
-          rustup target add wasm32-unknown-unknown
-          rustup component add rustfmt clippy
-      - name: Cache Rust ss-build, ss-rt-rust & ss-interp targets
-        id: rust-cache
-        uses: runs-on/cache@v5.0.7
+      - uses: runs-on/cache@v5.0.7
         with:
           path: |
             lift/target/release/ss-build
@@ -59,128 +157,41 @@ jobs:
             ~/.cargo/registry/cache
           key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
           restore-keys: rust-ss-build-
-      - name: Rust format & clippy gates (workspace + ss-interp + wasm32)
-        run: |
-          cargo fmt --manifest-path lift/Cargo.toml --all -- --check
-          cargo fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check
-          cargo clippy --locked --manifest-path lift/Cargo.toml --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path lift/Cargo.toml -p ss-rt-rust --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked --manifest-path lift/crates/ss-interp/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-      - name: Build app & ss-build + Rust unit tests
-        run: |
-          npm ci --prefix app
-          npm run build --prefix app
-          cargo build --release --locked --manifest-path lift/Cargo.toml
-          cargo test --locked --manifest-path lift/Cargo.toml -p ss-build
-          cargo test --locked --manifest-path lift/crates/ss-interp/Cargo.toml
-      - name: Cache extracted FL host tree (R2)
-        id: host-cache
-        uses: runs-on/cache@v5.0.7
-        with:
-          path: lift/out-app/host
-          key: host-${{ hashFiles('ci/artifacts.lock', 'ci/extract-dlls.tsv', 'app/scripts/extract-installer.mjs', 'app/scripts/lib/*.mjs', 'lift/harness/seeds/os-fonts/**', 'lift/harness/seeds/vfs-seed-idle1.tsv', 'lift/plugins/*/plugin.tsv') }}
-      - name: Extract FL host tree (on cache miss)
-        if: steps.host-cache.outputs.cache-hit != 'true'
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-        run: lift/target/release/ss-build extract
-      - name: Cache FL extra resources (R2)
-        id: resources-cache
-        uses: runs-on/cache@v5.0.7
-        with:
-          path: lift/out-app/host-extra/resources
-          key: extra-resources-${{ hashFiles('ci/artifacts.lock', 'tools/installer-extract.mjs', 'tools/installer-files.mjs', 'app/scripts/lib/*.mjs', 'ci/resources-prefixes.txt') }}
-      - name: Extract FL extra resources (on miss)
-        if: steps.resources-cache.outputs.cache-hit != 'true'
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-          SRC: s3://signature-studio-artifacts/installers/flstudio_win64_26.1.7.5653.exe
-        run: |
-          aws s3 cp "$SRC" "$RUNNER_TEMP/i.exe"
-          mapfile -t p < ci/resources-prefixes.txt
-          node tools/installer-extract.mjs "$RUNNER_TEMP/i.exe" lift/out-app/host-extra/resources "${p[@]}"
-          rm -f "$RUNNER_TEMP/i.exe"
-      - name: Cache external plugin installers (R2)
-        id: ext-cache
-        uses: runs-on/cache@v5.0.7
-        with:
-          path: lift/out-app/external
-          key: external-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'tools/external-inputs/check.mjs') }}
-      - name: Fetch external plugin installers (on miss)
-        if: steps.ext-cache.outputs.cache-hit != 'true'
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-        run: lift/target/release/ss-build external
-      - name: Cache demo projects for E2E shards
-        uses: runs-on/cache@v5.0.7
-        with:
-          path: lift/out-app/host-extra/resources/Data/Demo projects
-          key: demo-${{ hashFiles('ci/artifacts.lock', 'ci/resources-prefixes.txt') }}
-      - name: Restore matched bare LLVM/Binaryen & C+C++hdr sysroot cache (R2)
-        id: wasm-tc
+      - id: wasm-tc
         uses: runs-on/cache@v5.0.7
         with:
           path: ${{ runner.temp }}/wasm-tc
           key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
-      - name: Bootstrap emsdk (1-time cold cache miss only)
-        if: steps.wasm-tc.outputs.cache-hit != 'true'
+      - if: steps.wasm-tc.outputs.cache-hit != 'true'
         uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.0
-      - name: Extract matched bare LLVM/Binaryen binaries & minimal sysroot (on miss)
-        if: steps.wasm-tc.outputs.cache-hit != 'true'
-        run: |
-          emsdk_root="${EMSDK:-$(dirname "$(dirname "$(dirname "$(command -v emcc)")")")}"
-          up="$emsdk_root/upstream"
-          src="$up/emscripten/cache/sysroot"
-          tc="$RUNNER_TEMP/wasm-tc"
-          dst="$tc/share/wasi-sysroot"
-          mkdir -p "$tc/bin" "$tc/lib" "$dst/include/c++" "$dst/lib/wasm32-emscripten"
-          cp -L "$up/bin/clang" "$tc/bin/clang"
-          ln -sf clang "$tc/bin/clang++"
-          cp -L "$up/bin/wasm-ld" "$tc/bin/wasm-ld"
-          cp -L "$up/bin/llvm-ar" "$tc/bin/llvm-ar"
-          cp -L "$up/bin/wasm-opt" "$tc/bin/wasm-opt"
-          cp -L "$up/bin/wasm-merge" "$tc/bin/wasm-merge"
-          cp -a "$up/lib/clang" "$tc/lib/clang"
-          find "$up/lib" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' -exec cp -a {} "$tc/lib/" \;
-          find "$src/include" -maxdepth 1 -type f ! -name 'arm_neon.h' -exec cp -a {} "$dst/include/" \;
-          for d in arpa bits compat emscripten net netinet sys wasi; do
-            cp -a "$src/include/$d" "$dst/include/"
-          done
-          cp -a "$src/include/c++/v1" "$dst/include/c++/v1"
-          for f in crtbegin-mt.o libstubs.a libc-mt.a libc.a libdlmalloc-mt.a libdlmalloc.a libemcc-legacysjlj-mt.a libemcc-legacysjlj.a libclang_rt.builtins-mt.a libclang_rt.builtins.a; do
-            cp -a "$src/lib/wasm32-emscripten/$f" "$dst/lib/wasm32-emscripten/"
-          done
-      - name: Add matched bare wasm-tc toolchain to PATH
-        run: |
-          echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/wasm-tc/bin/clang++" --version
-          "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" --version
-      - name: Cache Blend2D source archive (R2)
-        uses: runs-on/cache@v5.0.7
+      - run: |
+          [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
+          test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
+          bash tools/harness-v2/run-engine-pre.sh
+      - uses: $/.github/actions/setup-engine-assets
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          r2-art-key-id: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
+          r2-art-secret-key: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
+      - uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/blend2d-*.tar.gz
           key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
           restore-keys: blend2d-src-
-      - name: Cache compiled C/C++ object files (obj-cache)
-        uses: runs-on/cache@v5.0.7
+      - uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/obj-cache
           key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
           restore-keys: obj-cache-llvm23-
-      - name: Cache content-addressed ss-wasmgen DLL modules (hyb/cache)
-        uses: runs-on/cache@v5.0.7
+      - uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/hyb/cache
           key: hyb-cache-${{ hashFiles('ci/artifacts.lock', 'lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
           restore-keys: hyb-cache-
-      - name: Cache external VST3 plugin builds (ott/serum2/vital)
-        uses: runs-on/cache@v5.0.7
+      - uses: runs-on/cache@v5.0.7
         with:
           path: |
             lift/out-app/plugins/ott
@@ -188,58 +199,35 @@ jobs:
             lift/out-app/plugins/vital
           key: vst-ext-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
           restore-keys: vst-ext-
-      - name: Cache Brotli-11 compressed assets (.br-cache)
-        uses: runs-on/cache@v5.0.7
+      - uses: runs-on/cache@v5.0.7
         with:
           path: lift/out-app/.br-cache
           key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
           restore-keys: br-cache-v1-
-      - name: Build engine
-        run: lift/target/release/ss-build engine
-      - name: Build bundle
-        run: lift/target/release/ss-build bundle
-      - name: Verify bundle manifest & seeds
-        run: |
-          jq -e --arg o resources/System/Internet/error-offline.html --rawfile a lift/harness/web/pack.args '(.lazy | any(.path == $o)) and (.lazy | any(.path == "seed/resources/System/Languages/de.moe")) and (.lazy | any(.path == "seed/resources/System/Languages/de.svg")) and (.lazy | any(.path == "ilsvg_x64.13480000.wasm")) and ([$a | split("\n")[] | select(test("^lift/out-app/plugins/")) | split("=")[1]] - [.lazy[].path] == [])' lift/out-app/bundle/raw/ss-Oz/manifest.json
-          for p in Artwork/Fonts/Cuprum/Cuprum.ttf Data/Templates/Other/Blocks/Blocks.flp; do
-            grep -aqF "\"seed/resources/$p\"" lift/out-app/seed/seed.bin
-          done
-      - name: Gate boot latency & engine-idle (<=15s)
-        timeout-minutes: 15
-        run: |
-          node tools/boot-check/boot-bundle.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "$RUNNER_TEMP/boot.json"
-          jq -e '.error == null and .standIn == false and .state == "engine-idle" and .elapsedMs != null and .elapsedMs <= 15000' "$RUNNER_TEMP/boot.json"
-      - name: Gate Welcome flows A-D (startStalls == 0)
-        timeout-minutes: 25
-        run: |
-          node tools/smoke/welcome-flow.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" > "$RUNNER_TEMP/flow.jsonl"
-          jq -e -s 'length == 4 and ([.[].flow] == ["A","B","C","D"]) and all(.[]; .error == null and .trapped == false and .state == "engine-idle" and .opened and .welcomeClosed and (.startStalls // 0) == 0)' "$RUNNER_TEMP/flow.jsonl"
-      - name: Upload wasm function names map
-        id: fn
-        run: |
-          v=$(jq -er .bundle.version lift/out-app/bundle/raw/ss-Oz/manifest.json)
-          gzip -9 -c lift/out-app/gen/wasm-func-names.tsv > "$RUNNER_TEMP/wasm-func-names.tsv.gz"
-          echo "v=$v" >> "$GITHUB_OUTPUT"
+      - id: fn
+        timeout-minutes: 45
+        run: bash tools/harness-v2/run-engine-gates.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
           path: ${{ runner.temp }}/wasm-func-names.tsv.gz
-      - name: Upload built app/dist for E2E, PR preview & deploy
-        uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ github.sha }}
           retention-days: 7
           path: app/dist
-      - name: Publish content-addressed engine bundle cache (reused by E2E, deploy, app-ci & agent-v2)
-        uses: runs-on/cache/save@v5.0.7
+      - uses: runs-on/cache/save@v5.0.7
         with:
           path: lift/out-app/bundle
           key: ${{ steps.keys.outputs.engine_key }}
-
   e2e-tier1:
     name: Tier-1 E2E (${{ matrix.name }})
-    needs: build-engine
+    needs:
+      - resolve-dependabot
+      - build-engine
+      - verify-dependabot-engine
+    if: "!cancelled() && (needs.build-engine.result == 'success' || (github.event_name == 'issue_comment' && needs.verify-dependabot-engine.result == 'success'))"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -256,36 +244,44 @@ jobs:
             args: "--scenarios regression --displays 4k-dpr2"
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
+          persist-credentials: false
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: tools/e2e/package-lock.json
       - uses: $/.github/actions/run-e2e
         with:
           e2e-args: ${{ matrix.args }}
-          bundle-key: ${{ needs.build-engine.outputs.engine_key }}
-          app-dist-artifact: app-dist-engine-${{ github.sha }}
-          artifact-name: e2e-tier1-${{ matrix.name }}-${{ github.sha }}
+          bundle-key: ${{ github.event_name == 'issue_comment' && format('dependabot-bundle-{0}-{1}', needs.resolve-dependabot.outputs.head_sha, github.run_id) || needs.build-engine.outputs.engine_key }}
+          app-dist-artifact: app-dist-engine-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
+          artifact-name: e2e-tier1-${{ matrix.name }}-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
-
   perf-gate:
     name: Tier-1 Perf Gate (L-105)
-    needs: build-engine
+    needs:
+      - resolve-dependabot
+      - build-engine
+      - verify-dependabot-engine
+    if: "!cancelled() && (needs.build-engine.result == 'success' || (github.event_name == 'issue_comment' && needs.verify-dependabot-engine.result == 'success'))"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
+          persist-credentials: false
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: tools/e2e/package-lock.json
       - uses: $/.github/actions/run-perf-gate
         with:
-          bundle-key: ${{ needs.build-engine.outputs.engine_key }}
-          app-dist-artifact: app-dist-engine-${{ github.sha }}
-          artifact-name: perf-gate-engine-${{ github.sha }}
+          bundle-key: ${{ github.event_name == 'issue_comment' && format('dependabot-bundle-{0}-{1}', needs.resolve-dependabot.outputs.head_sha, github.run_id) || needs.build-engine.outputs.engine_key }}
+          app-dist-artifact: app-dist-engine-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
+          artifact-name: perf-gate-engine-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
-
   deploy-preview:
     name: Deploy PR Worker Preview (no production R2 writes)
     needs:
@@ -304,7 +300,6 @@ jobs:
           preview-name: pr-${{ github.event.pull_request.number }}
           app-dist-artifact: app-dist-engine-${{ github.sha }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-
   deploy:
     name: Deploy Production Engine Bundle + Worker
     needs:
@@ -329,30 +324,26 @@ jobs:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-
   auto-merge:
     name: Auto-Merge Gate (engine-build)
     needs:
-      - build-engine
+      - resolve-dependabot
       - e2e-tier1
       - perf-gate
       - deploy-preview
-    if: "success() && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge'))"
+    if: "always() && !cancelled() && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.e2e-tier1.result == 'success' && needs.perf-gate.result == 'success' && needs.deploy-preview.result == 'success') || (github.event_name == 'issue_comment' && needs.resolve-dependabot.result == 'success' && needs.resolve-dependabot.outputs.ok == 'true' && needs.resolve-dependabot.outputs.engine_changed == 'true' && needs.e2e-tier1.result == 'success' && needs.perf-gate.result == 'success'))"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: auto-merge-pr-${{ github.event.pull_request.number }}
+      group: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: 26
       - env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
-        run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number }}" "${{ github.event.pull_request.head.sha }}" "Auto-Merge Gate (engine-build)"
+        run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number || github.event.issue.number }}" "${{ needs.resolve-dependabot.outputs.head_sha || github.event.pull_request.head.sha }}" "Auto-Merge Gate (engine-build)"

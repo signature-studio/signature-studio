@@ -1,5 +1,5 @@
-# App & Harness CI + PR Preview + Production Deploy (Branch/PR events only; zero workflow_run/dispatch/call/schedule)
 name: app-ci
+run-name: "app-ci PR #${{ github.event.pull_request.number || github.event.issue.number || 0 }} ${{ github.event.pull_request.head.sha || (github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.comment.body) || github.sha }}"
 on:
   push:
     branches:
@@ -18,52 +18,55 @@ on:
   pull_request:
     branches:
       - main
+  issue_comment:
+    types:
+      - created
 concurrency:
-  group: app-ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'issue_comment' && ((github.event.issue.pull_request != null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:run ') && format('app-ci-dependabot-{0}', github.event.issue.number)) || format('app-ci-noop-{0}', github.run_id)) || format('app-ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:run ')) }}
 permissions:
   contents: read
+  pull-requests: read
 jobs:
   tier0-fast:
     name: Tier-0 Fast Gate (<3m, App Build + Guards + Diff Review)
+    if: "github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:run '))"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       engine_changed: ${{ steps.scope.outputs.engine_changed }}
       app_or_harness_changed: ${{ steps.scope.outputs.app_or_harness_changed }}
+      sha: ${{ steps.scope.outputs.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
           fetch-depth: 0
-      - id: scope
-        run: |
-          BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
-          echo "engine_changed=$([ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          echo "app_or_harness_changed=$([ -n "$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          persist-credentials: false
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
-          cache: npm
+          cache: ${{ github.event_name != 'issue_comment' && 'npm' || '' }}
           cache-dependency-path: app/package-lock.json
-      - name: App build/test, Harness V2 guards & Diff-Reviewer Gate
+      - if: github.event_name == 'issue_comment'
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          BASE="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}"
-          [ "${{ steps.scope.outputs.app_or_harness_changed }}" != "true" ] || (npm ci --prefix app && npm run fmt:check --prefix app && npm run lint --prefix app && npm run build --prefix app && npm test --prefix app)
-          bash guard/scan.sh && bash guard/flags.sh "$BASE" HEAD && bash spec/guard.test.sh && npm ci --prefix pm-work/project-bridge && npm run check --prefix pm-work/project-bridge && bash spec/workflow.test.sh && node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
-          [ "${{ github.event_name }}" != "pull_request" ] || (printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pr-spec.md" && node tools/harness-v2/diff-review.mjs --base "origin/${{ github.base_ref }}" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict)
-      - if: steps.scope.outputs.app_or_harness_changed == 'true'
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node tools/harness-v2/dependabot-pr.mjs resolve "$GITHUB_EVENT_PATH"
+      - if: github.event_name == 'issue_comment'
+        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-dependabot-tier0.sh
+      - id: scope
+        run: env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GH_TOKEN -u GITHUB_TOKEN bash tools/harness-v2/run-tier0.sh
+      - if: steps.scope.outputs.sha != '' && steps.scope.outputs.engine_changed != 'true' && steps.scope.outputs.app_or_harness_changed == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: app-dist-${{ github.sha }}
-          retention-days: 7
+          name: app-dist-${{ steps.scope.outputs.sha }}
           path: app/dist
+          retention-days: 7
   tier1-e2e:
     name: Tier-1 E2E (${{ matrix.name }}, Reusing Cached WASM)
     needs: tier0-fast
-    if: needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
+    if: "!cancelled() && needs.tier0-fast.result == 'success' && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')"
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -80,6 +83,9 @@ jobs:
             args: "--scenarios regression --displays 4k-dpr2"
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
+          persist-credentials: false
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: tools/e2e/package-lock.json
@@ -88,19 +94,21 @@ jobs:
           e2e-args: ${{ matrix.args }}
           bundle-key: engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}
           bundle-restore-keys: engine-bundle-
-          bundle-paths: lift/out-app/bundle
-          app-dist-artifact: app-dist-${{ github.sha }}
-          artifact-name: app-e2e-${{ matrix.name }}-${{ github.sha }}
+          app-dist-artifact: app-dist-${{ needs.tier0-fast.outputs.sha }}
+          artifact-name: app-e2e-${{ matrix.name }}-${{ needs.tier0-fast.outputs.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
   perf-gate:
     name: Tier-1 Perf Gate (L-105, Cached WASM)
     needs: tier0-fast
-    if: needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
+    if: "!cancelled() && needs.tier0-fast.result == 'success' && needs.tier0-fast.outputs.engine_changed != 'true' && needs.tier0-fast.outputs.app_or_harness_changed == 'true' && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
+          persist-credentials: false
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: tools/e2e/package-lock.json
@@ -108,8 +116,8 @@ jobs:
         with:
           bundle-key: engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}
           bundle-restore-keys: engine-bundle-
-          app-dist-artifact: app-dist-${{ github.sha }}
-          artifact-name: perf-gate-app-${{ github.sha }}
+          app-dist-artifact: app-dist-${{ needs.tier0-fast.outputs.sha }}
+          artifact-name: perf-gate-app-${{ needs.tier0-fast.outputs.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
   deploy-preview:
@@ -123,12 +131,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: $/.github/actions/setup-r2
       - uses: $/.github/actions/deploy-worker
         with:
           sync-r2: "false"
           preview-name: pr-${{ github.event.pull_request.number }}
-          app-dist-artifact: app-dist-${{ github.sha }}
+          app-dist-artifact: app-dist-${{ needs.tier0-fast.outputs.sha }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
   deploy:
     name: Deploy Production Worker (app-only, skips 600 MB R2 upload)
@@ -142,14 +149,12 @@ jobs:
     environment: production
     concurrency:
       group: deploy-production
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: $/.github/actions/setup-r2
       - uses: $/.github/actions/deploy-worker
         with:
           sync-r2: "false"
-          app-dist-artifact: app-dist-${{ github.sha }}
+          app-dist-artifact: app-dist-${{ needs.tier0-fast.outputs.sha }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
   auto-merge:
     name: Auto-Merge Gate (app-ci)
@@ -158,22 +163,18 @@ jobs:
       - tier1-e2e
       - perf-gate
       - deploy-preview
-    if: "always() && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.tier0-fast.result == 'success' && (needs.tier1-e2e.result == 'success' || needs.tier1-e2e.result == 'skipped') && (needs.perf-gate.result == 'success' || needs.perf-gate.result == 'skipped') && (needs.deploy-preview.result == 'success' || needs.deploy-preview.result == 'skipped')"
+    if: "always() && !cancelled() && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.tier0-fast.result == 'success' && (needs.tier1-e2e.result == 'success' || needs.tier1-e2e.result == 'skipped') && (needs.perf-gate.result == 'success' || needs.perf-gate.result == 'skipped') && (needs.deploy-preview.result == 'success' || needs.deploy-preview.result == 'skipped')) || (github.event_name == 'issue_comment' && needs.tier0-fast.result == 'success' && needs.tier0-fast.outputs.sha != '' && (needs.tier1-e2e.result == 'success' || needs.tier1-e2e.result == 'skipped') && (needs.perf-gate.result == 'success' || needs.perf-gate.result == 'skipped')))"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: auto-merge-pr-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
+      group: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: 26
       - env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
-        run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number }}" "${{ github.event.pull_request.head.sha }}" "Auto-Merge Gate (app-ci)"
+        run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number || github.event.issue.number }}" "${{ github.event.pull_request.head.sha || needs.tier0-fast.outputs.sha }}" "Auto-Merge Gate (app-ci)"

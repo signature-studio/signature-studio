@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# tools/harness-v2/run-tier0.sh
+# Runs Tier-0 Fast Gate for app-ci.yml (both normal push/pull_request and secret-free Step 2 Dependabot issue_comment).
+# In issue_comment mode, expects Step 1 (dependabot-pr.mjs resolve && run-dependabot-tier0.sh) to have run first to validate main guards/specs and stage $RUNNER_TEMP/dep-app.
+set -euo pipefail
+
+if [ "${GITHUB_EVENT_NAME:-}" = "issue_comment" ]; then
+  unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GH_TOKEN GITHUB_TOKEN GITHUB_ENV GITHUB_PATH AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+  for _dep_env_var in $(compgen -e | grep -E '^(AWS|R2|RUNS_ON_S3|CLOUDFLARE)_' || true); do
+    unset "$_dep_env_var"
+  done
+  unset _dep_env_var
+  resolve_json="${RUNNER_TEMP:?RUNNER_TEMP required}/resolve.json"
+  [ -s "$resolve_json" ] || { echo "run-tier0: missing $resolve_json" >&2; exit 1; }
+  dep_app="$RUNNER_TEMP/dep-app"
+  cleanup_dep_app() {
+    if [ -e "$dep_app" ]; then
+      git worktree remove --force "$dep_app" 2>/dev/null || rm -rf "$dep_app"
+      git worktree prune 2>/dev/null || true
+    fi
+  }
+  trap cleanup_dep_app EXIT
+
+  ok=$(jq -r '.ok // false' "$resolve_json")
+  allowed=$(jq -r '.allowedFiles // false' "$resolve_json")
+  eng=$(jq -r '.engineChanged // false' "$resolve_json")
+  app=$(jq -r '.appOrHarnessChanged // false' "$resolve_json")
+  sha=$(jq -r '.headSha // ""' "$resolve_json")
+
+  if [ "$ok" != "true" ] || [ "$allowed" != "true" ]; then
+    reason=$(jq -r '.reason // "resolve check not satisfied" | gsub("[\\r\\n]+"; " ")' "$resolve_json")
+    echo "run-tier0: validation failed (ok=$ok allowedFiles=$allowed reason=$reason)" >&2
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      {
+        echo "engine_changed=false"
+        echo "app_or_harness_changed=false"
+        echo "sha="
+      } >> "$GITHUB_OUTPUT"
+    fi
+    exit 1
+  fi
+
+  out_eng=$([ "$eng" = "true" ] && echo true || echo false)
+  out_app=$([ "$app" = "true" ] && echo true || echo false)
+
+  if [ "$out_app" = "true" ]; then
+    [ -d "$dep_app/app" ] || { echo "run-tier0: missing staged worktree $dep_app/app" >&2; exit 1; }
+    npm ci --prefix "$dep_app/app"
+    npm run fmt:check --prefix "$dep_app/app"
+    npm run lint --prefix "$dep_app/app"
+    npm run build --prefix "$dep_app/app"
+    npm test --prefix "$dep_app/app"
+    if [ "$out_eng" != "true" ]; then
+      [ -d "$dep_app/app/dist" ] && [ ! -L "$dep_app/app/dist" ] || {
+        echo "run-tier0: invalid $dep_app/app/dist" >&2
+        exit 1
+      }
+      if [ -n "$(find "$dep_app/app/dist" ! -type f ! -type d)" ]; then
+        echo "run-tier0: symlink or non-regular entry rejected in $dep_app/app/dist" >&2
+        exit 1
+      fi
+      rm -rf app/dist
+      mkdir -p app
+      cp -a "$dep_app/app/dist" app/dist
+    fi
+    cleanup_dep_app
+  fi
+
+  {
+    echo "engine_changed=$out_eng"
+    echo "app_or_harness_changed=$out_app"
+    echo "sha=$sha"
+  } >> "$GITHUB_OUTPUT"
+  exit 0
+fi
+
+BASE="HEAD~1"
+if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+  BASE="origin/${GITHUB_BASE_REF:?GITHUB_BASE_REF required}"
+fi
+eng=$([ -n "$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)" ] && echo true || echo false)
+app=$([ -n "$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)" ] && echo true || echo false)
+{
+  echo "engine_changed=$eng"
+  echo "app_or_harness_changed=$app"
+  echo "sha=${GITHUB_SHA:?GITHUB_SHA required}"
+} >> "$GITHUB_OUTPUT"
+
+if [ "$app" = "true" ]; then
+  npm ci --prefix app
+  npm run fmt:check --prefix app
+  npm run lint --prefix app
+  npm run build --prefix app
+  npm test --prefix app
+fi
+
+bash guard/scan.sh
+bash guard/flags.sh "$BASE" HEAD
+bash spec/guard.test.sh
+npm ci --prefix pm-work/project-bridge
+npm run check --prefix pm-work/project-bridge
+bash spec/workflow.test.sh
+node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
+
+if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+  if [ "$(jq -r '.pull_request.user.login // ""' "$GITHUB_EVENT_PATH")" = "dependabot[bot]" ]; then
+    : > "$RUNNER_TEMP/pr-spec.md"
+  else
+    jq -r '"\(.pull_request.title // "")\n\n\(.pull_request.body // "")"' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/pr-spec.md"
+  fi
+  node tools/harness-v2/diff-review.mjs --base "$BASE" --head HEAD --spec "$RUNNER_TEMP/pr-spec.md" --strict
+fi

@@ -45,7 +45,7 @@ test('project-bridge structure: single source file, zero comments, top-level RUL
   const withoutUrls = src.replace(/https?:\/\/[^\s'"]+/g, '');
   assert.doesNotMatch(withoutUrls, /\/\/|\/\*|\*\//, 'src/index.ts must contain zero comments');
   assert.ok(src.indexOf('export const RULES') < src.indexOf('export const app'), 'RULES must be declared at top of file');
-  assert.ok(RULES.length >= 6);
+  assert.equal(RULES.length, 9);
 
   const wranglerRaw = fs.readFileSync(path.join(bridgeDir, 'wrangler.jsonc'), 'utf8');
   assert.doesNotMatch(wranglerRaw, /\/\/|\/\*|\*\//, 'wrangler.jsonc must contain zero comments');
@@ -189,6 +189,106 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
   const otherRepo = structuredClone(closedIssue);
   otherRepo.repository.full_name = 'signature-studio/other-repo';
   assert.deepEqual(matchRules('issues', otherRepo), []);
+
+  const dependabotSha = 'a'.repeat(40);
+  const dependabotPrOpen = {
+    action: 'opened',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    pull_request: {
+      number: 1584,
+      state: 'open',
+      draft: false,
+      user: { login: BRIDGE_CONFIG.dependabotLogin },
+      head: {
+        ref: 'dependabot/github_actions/actions/download-artifact-8.0.2',
+        sha: dependabotSha,
+        repo: { id: 1, full_name: 'signature-studio/signature-studio' },
+      },
+      base: {
+        ref: 'main',
+        repo: { id: 1, full_name: 'signature-studio/signature-studio' },
+      },
+    },
+  };
+  for (const act of ['opened', 'synchronize', 'reopened', 'ready_for_review']) {
+    const ev = structuredClone(dependabotPrOpen);
+    ev.action = act;
+    assert.deepEqual(matchRules('pull_request', ev).map((r) => r.name), ['dependabot-pr-open-sync']);
+  }
+
+  const dependabotDraft = structuredClone(dependabotPrOpen);
+  dependabotDraft.pull_request.draft = true;
+  assert.deepEqual(matchRules('pull_request', dependabotDraft), []);
+
+  const dependabotClosed = structuredClone(dependabotPrOpen);
+  dependabotClosed.pull_request.state = 'closed';
+  assert.deepEqual(matchRules('pull_request', dependabotClosed), []);
+
+  const dependabotFork = structuredClone(dependabotPrOpen);
+  dependabotFork.pull_request.head.repo.full_name = 'attacker/signature-studio';
+  assert.deepEqual(matchRules('pull_request', dependabotFork), []);
+
+  const nonDependabotAuthor = structuredClone(dependabotPrOpen);
+  nonDependabotAuthor.pull_request.user.login = 'pycabbage';
+  assert.deepEqual(matchRules('pull_request', nonDependabotAuthor), []);
+
+  const nonDependabotBranch = structuredClone(dependabotPrOpen);
+  nonDependabotBranch.pull_request.head.ref = 'feat/bump';
+  assert.deepEqual(matchRules('pull_request', nonDependabotBranch), []);
+
+  const nonMainBase = structuredClone(dependabotPrOpen);
+  nonMainBase.pull_request.base.ref = 'release';
+  assert.deepEqual(matchRules('pull_request', nonMainBase), []);
+
+  const otherRepoPr = structuredClone(dependabotPrOpen);
+  otherRepoPr.pull_request.base.repo.full_name = 'signature-studio/other';
+  assert.deepEqual(matchRules('pull_request', otherRepoPr), []);
+
+  const checkSuiteOk = {
+    action: 'completed',
+    repository: { full_name: 'signature-studio/signature-studio' },
+    check_suite: {
+      app: { slug: 'github-actions' },
+      conclusion: 'success',
+      head_branch: 'dependabot/npm_and_yarn/app/vite-8.4.0',
+      head_sha: dependabotSha,
+      pull_requests: [],
+    },
+  };
+  assert.deepEqual(matchRules('check_suite', checkSuiteOk).map((r) => r.name), ['dependabot-check-suite-recheck']);
+
+  for (const badConclusion of ['failure', 'cancelled', 'skipped', 'neutral']) {
+    const badCs = structuredClone(checkSuiteOk);
+    badCs.check_suite.conclusion = badConclusion;
+    assert.deepEqual(matchRules('check_suite', badCs), []);
+  }
+  const checkSuiteMain = structuredClone(checkSuiteOk);
+  checkSuiteMain.check_suite.head_branch = 'main';
+  assert.deepEqual(matchRules('check_suite', checkSuiteMain), []);
+
+  const checkSuiteRequested = structuredClone(checkSuiteOk);
+  checkSuiteRequested.action = 'requested';
+  assert.deepEqual(matchRules('check_suite', checkSuiteRequested), []);
+
+  const checkSuiteOtherRepo = structuredClone(checkSuiteOk);
+  checkSuiteOtherRepo.repository.full_name = 'signature-studio/other';
+  assert.deepEqual(matchRules('check_suite', checkSuiteOtherRepo), []);
+
+  const checkSuiteMissingRepo = structuredClone(checkSuiteOk);
+  delete checkSuiteMissingRepo.repository;
+  assert.deepEqual(matchRules('check_suite', checkSuiteMissingRepo), []);
+
+  const checkSuiteOtherApp = structuredClone(checkSuiteOk);
+  checkSuiteOtherApp.check_suite.app.slug = 'oc-worker-for-signature-studio';
+  assert.deepEqual(matchRules('check_suite', checkSuiteOtherApp), []);
+
+  const checkSuiteMissingAppSlug = structuredClone(checkSuiteOk);
+  delete checkSuiteMissingAppSlug.check_suite.app.slug;
+  assert.deepEqual(matchRules('check_suite', checkSuiteMissingAppSlug), []);
+
+  const checkSuiteMissingApp = structuredClone(checkSuiteOk);
+  delete checkSuiteMissingApp.check_suite.app;
+  assert.deepEqual(matchRules('check_suite', checkSuiteMissingApp), []);
 });
 
 test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end sendback dispatch', async () => {
@@ -313,8 +413,135 @@ test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end se
     assert.equal(llmJson.results[0].actions[0].status, 'In progress');
     const llmPostComment = calls.find((c) => c.url.endsWith('/issues/1597/comments'));
     assert.equal(llmPostComment.body.body, BRIDGE_CONFIG.llmSendbackMarker);
+
+    const depSha = 'b'.repeat(40);
+    calls.length = 0;
+    const depPrBody = JSON.stringify({
+      action: 'opened',
+      repository: { full_name: 'signature-studio/signature-studio' },
+      pull_request: {
+        number: 1620,
+        state: 'open',
+        draft: false,
+        user: { login: BRIDGE_CONFIG.dependabotLogin },
+        head: {
+          ref: 'dependabot/npm_and_yarn/app/vite-8.4.0',
+          sha: depSha,
+          repo: { id: 10, full_name: 'signature-studio/signature-studio' },
+        },
+        base: {
+          ref: 'main',
+          repo: { id: 10, full_name: 'signature-studio/signature-studio' },
+        },
+      },
+    });
+    const depPrRes = await app.request(
+      '/webhook',
+      {
+        method: 'POST',
+        body: depPrBody,
+        headers: {
+          'x-github-event': 'pull_request',
+          'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, depPrBody),
+        },
+      },
+      env,
+    );
+    assert.equal(depPrRes.status, 200);
+    const depPrJson = await depPrRes.json();
+    assert.equal(depPrJson.results[0].rule, 'dependabot-pr-open-sync');
+    assert.equal(calls.some((c) => c.url.endsWith('/graphql')), false);
+    const depRunComment = calls.find((c) => c.url.endsWith('/issues/1620/comments'));
+    assert.equal(depRunComment.body.body, `<!-- project-bridge:dependabot:run ${depSha} -->`);
   } finally {
     globalThis.fetch = origFetch;
+  }
+
+  const csSha = 'c'.repeat(40);
+  const fullPrPayload = {
+    number: 1621,
+    state: 'open',
+    draft: false,
+    user: { login: BRIDGE_CONFIG.dependabotLogin },
+    head: {
+      ref: 'dependabot/github_actions/actions/download-artifact-8.0.2',
+      sha: csSha,
+      repo: { id: 10, full_name: 'signature-studio/signature-studio' },
+    },
+    base: {
+      ref: 'main',
+      repo: { id: 10, full_name: 'signature-studio/signature-studio' },
+    },
+  };
+
+  for (const mode of ['minimal-pr-list', 'empty-pr-list', 'invalid-pr-skipped']) {
+    const csCalls = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
+      csCalls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
+      if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_cs_token' });
+      if (u.endsWith('/pulls/1621')) {
+        if (mode === 'invalid-pr-skipped') {
+          return Response.json({ ...fullPrPayload, state: 'closed' });
+        }
+        return Response.json(fullPrPayload);
+      }
+      if (u.includes(`/commits/${csSha}/pulls`)) {
+        return Response.json([fullPrPayload]);
+      }
+      return Response.json({ id: 1 });
+    };
+    try {
+      const csBody = JSON.stringify({
+        action: 'completed',
+        repository: { full_name: 'signature-studio/signature-studio' },
+        check_suite: {
+          app: { slug: 'github-actions' },
+          conclusion: 'success',
+          head_branch: 'dependabot/github_actions/actions/download-artifact-8.0.2',
+          head_sha: csSha,
+          pull_requests:
+            mode === 'empty-pr-list'
+              ? []
+              : [
+                  {
+                    id: 1,
+                    number: 1621,
+                    url: 'https://api.github.com/repos/signature-studio/signature-studio/pulls/1621',
+                    head: { ref: 'dependabot/github_actions/actions/download-artifact-8.0.2', sha: csSha, repo: { id: 10, name: 'signature-studio' } },
+                    base: { ref: 'main', sha: 'd'.repeat(40), repo: { id: 10, name: 'signature-studio' } },
+                  },
+                ],
+        },
+      });
+      const csRes = await app.request(
+        '/webhook',
+        {
+          method: 'POST',
+          body: csBody,
+          headers: {
+            'x-github-event': 'check_suite',
+            'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, csBody),
+          },
+        },
+        env,
+      );
+      assert.equal(csRes.status, 200);
+      const csJson = await csRes.json();
+      assert.equal(csJson.results[0].rule, 'dependabot-check-suite-recheck');
+      const posted = csCalls.filter((c) => c.method === 'POST' && c.url.endsWith('/issues/1621/comments'));
+      if (mode === 'invalid-pr-skipped') {
+        assert.equal(csJson.results[0].actions[0].skipped, true);
+        assert.equal(posted.length, 0);
+      } else {
+        assert.deepEqual(csJson.results[0].actions[0].triggered, [1621]);
+        assert.equal(posted.length, 1);
+        assert.equal(posted[0].body.body, `<!-- project-bridge:dependabot:recheck ${csSha} -->`);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   }
 });
 

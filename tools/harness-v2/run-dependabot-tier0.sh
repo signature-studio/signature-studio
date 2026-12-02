@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# tools/harness-v2/run-dependabot-tier0.sh
+# Step 1 of app-ci.yml tier0-fast (runs without GH_TOKEN; paired with Step 2 run-tier0.sh).
+# Runs trusted main-branch guards, unit tests, and strict diff-review against a resolved Dependabot PR head.
+# Fails closed (exit 1) when resolve.json ok != true or allowedFiles != true so unvalidated Dependabot PRs never receive a green Tier-0 check run.
+set -euo pipefail
+unset ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2 ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GH_TOKEN GITHUB_TOKEN GITHUB_ENV GITHUB_PATH AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+for _dep_env_var in $(compgen -e | grep -E '^(AWS|R2|RUNS_ON_S3|CLOUDFLARE)_' || true); do
+  unset "$_dep_env_var"
+done
+unset _dep_env_var
+
+resolve_json="$RUNNER_TEMP/resolve.json"
+[ -s "$resolve_json" ] || { echo "run-dependabot-tier0: missing $resolve_json" >&2; exit 1; }
+ok=$(jq -r '.ok // false' "$resolve_json")
+allowed=$(jq -r '.allowedFiles // false' "$resolve_json")
+if [ "$ok" != "true" ] || [ "$allowed" != "true" ]; then
+  reason=$(jq -r '.reason // "resolve check not satisfied" | gsub("[\\r\\n]+"; " ")' "$resolve_json")
+  echo "run-dependabot-tier0: validation failed (ok=$ok allowedFiles=$allowed reason=$reason)" >&2
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf 'Dependabot Tier-0 validation failed (`ok=%s`, `allowedFiles=%s`): %s\n' "$ok" "$allowed" "$reason" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit 1
+fi
+
+pr=$(jq -er '.prNumber' "$resolve_json")
+head_sha=$(jq -er '.headSha' "$resolve_json")
+base_ref=$(jq -er '.baseRef' "$resolve_json")
+app_changed=$(jq -r '.appOrHarnessChanged // false' "$resolve_json")
+
+# Public repo: anonymous fetch with credential helpers and extraheaders explicitly cleared (persist-credentials: false)
+GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c http.https://github.com/.extraheader= fetch --no-tags origin "refs/pull/$pr/head"
+test "$(git rev-parse FETCH_HEAD)" = "$head_sha"
+
+wt="$RUNNER_TEMP/pr-head"
+test_rt=$(mktemp -d)
+cleanup() {
+  git worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
+  rm -rf "$test_rt"
+}
+trap cleanup EXIT
+git worktree add --detach "$wt" FETCH_HEAD
+
+diff_list="$test_rt/am-files.z"
+git -C "$wt" diff -z --no-renames --name-only --diff-filter=AM "origin/$base_ref...HEAD" > "$diff_list"
+mapfile -d '' am_files < "$diff_list"
+if [ "${#am_files[@]}" -gt 0 ]; then
+  (cd "$wt" && bash "${GITHUB_WORKSPACE:-$PWD}/guard/scan.sh" "${am_files[@]}")
+fi
+
+bash guard/flags.sh "origin/$base_ref" FETCH_HEAD
+RUNNER_TEMP="$test_rt" bash spec/guard.test.sh
+npm ci --prefix pm-work/project-bridge
+npm run check --prefix pm-work/project-bridge
+RUNNER_TEMP="$test_rt" bash spec/workflow.test.sh
+RUNNER_TEMP="$test_rt" node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
+node tools/harness-v2/diff-review.mjs --base "origin/$base_ref" --head FETCH_HEAD --strict
+
+if [ "$app_changed" = "true" ]; then
+  dep_app="$RUNNER_TEMP/dep-app"
+  git worktree remove --force "$dep_app" 2>/dev/null || rm -rf "$dep_app"
+  git worktree prune
+  git worktree add --detach "$dep_app" FETCH_HEAD
+fi
