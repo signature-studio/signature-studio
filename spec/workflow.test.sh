@@ -307,7 +307,7 @@ ok "OIDC migration: zero OPENCODE_AUTH_JSON / opencode-auth-json / auth import i
   "$(grep -rnE 'OPENCODE_AUTH_JSON|opencode-auth-json|auth[[:space:]]+import' "$WF"/*.yml "$ACT"/*/action.yml "$top"/tools/harness-v2/* "$top/AGENTS.md" | wc -l | tr -d ' ')" 0
 ok "setup-opencode: fail-closed OIDC token exchange via stdin --config - with ::add-mask:: for \$oidc and \$token and OPENCODE_API_KEY" \
   "$(jq -r '[((.inputs | keys) == ["client-id"]), (.inputs["client-id"].required == true), ([.runs.steps[] | select((.run // "") | contains("opencode.ai/console/auth/oauth/token")) | (.env.AUDIENCE == "https://opencode.ai/console") and (.env.OPENCODE_OIDC_CLIENT_ID == "${{ inputs.client-id }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("--config -") and (contains("--oauth2-bearer") | not) and (contains("subject_token=$oidc") | not) and contains("urn:ietf:params:oauth:grant-type:token-exchange") and contains("urn:ietf:params:oauth:token-type:jwt") and contains("jq -er") and contains("::add-mask::$oidc") and contains("::add-mask::$token") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)] | all' "$T/act-setup-opencode.json")" true
-ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_ID and scrub OIDC/OPENCODE_API_KEY across every job run step" \
+ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_ID and exec-scrub OIDC/OPENCODE_API_KEY across every job run step" \
   "$(jq -s -r '
     [
       { doc: .[0], job: "worker" },
@@ -318,9 +318,9 @@ ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_
       ($steps | map(.uses == "$/.github/actions/setup-opencode") | index(true)) as $sidx |
       ($sidx != null) and
       ([$steps[] | select(.uses == "$/.github/actions/setup-opencode") | ((.with | keys) == ["client-id"]) and (.with["client-id"] == "${{ vars.OPENCODE_OIDC_CLIENT_ID }}")] | (length == 1) and all) and
-      ([$steps[] | select((.run // "") | contains("opencode run")) | (.run | contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GITHUB_ENV") and contains("-u GITHUB_PATH") and contains("OPENCODE_API_KEY="))] | (length == 1) and all) and
-      ([$steps[] | select(.run != null) | .run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL")] | all) and
-      ([$steps[($sidx + 1):][] | select(.run != null) | select((.run | contains("opencode run")) | not) | .run | contains("unset OPENCODE_API_KEY ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL")] | all)
+      ([$steps[] | select((.run // "") | contains("opencode run")) | (.run | contains("exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GITHUB_ENV") and contains("-u GITHUB_PATH") and contains("OPENCODE_API_KEY="))] | (length == 1) and all) and
+      ([$steps[] | select(.run != null) | .run | contains("exec env -u") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL")] | all) and
+      ([$steps[($sidx + 1):][] | select(.run != null) | select((.run | contains("opencode run")) | not) | .run | contains("exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL")] | all)
     )
   ' "$AJ" "$PRJ" "$PMJ")" true
 ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or botid" \

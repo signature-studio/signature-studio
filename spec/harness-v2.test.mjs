@@ -4380,6 +4380,30 @@ fi
       assert.notEqual(r.res.status, 0, `${c.label} must fail closed`);
       assert.equal(r.envOut, '', `${c.label} must not write GITHUB_ENV`);
     }
+
+    // Verify exec env -u re-exec wipes OIDC request vars from BOTH /proc/self/environ AND parent step /proc/$PPID/environ
+    const probeScript = path.join(tmp, 'step-reexec.sh');
+    fs.writeFileSync(
+      probeScript,
+      `[ -z "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}\${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
+bash -c '
+  tr "\\0" "\\n" < /proc/self/environ | grep -E "^ACTIONS_ID_TOKEN_REQUEST_(TOKEN|URL)=" && exit 10 || true
+  tr "\\0" "\\n" < /proc/$PPID/environ | grep -E "^ACTIONS_ID_TOKEN_REQUEST_(TOKEN|URL)=" && exit 11 || true
+  printf "clean:%s" "\${OPENCODE_API_KEY:-}"
+'
+`,
+    );
+    const probeRes = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', probeScript], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'leaked-oidc-req-token',
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example.test/idtoken',
+        OPENCODE_API_KEY: 'oc_live_tok',
+      },
+    });
+    assert.equal(probeRes.status, 0, `re-exec /proc/$PPID/environ scrub failed: ${probeRes.stderr}`);
+    assert.equal(probeRes.stdout, 'clean:oc_live_tok');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

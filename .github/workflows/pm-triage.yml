@@ -54,7 +54,7 @@ jobs:
           PR_NUM: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          set -euo pipefail; unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pm-out"
           [ "$EVENT_NAME" = "issues" ] && trigger="issue #$ISSUE_NUM closed: $ISSUE_TITLE" || trigger="PR #$PR_NUM merged: $PR_TITLE"
           since_iso=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
@@ -77,7 +77,7 @@ jobs:
       - name: Run sandboxed read-only PM planner (zero GitHub token)
         if: steps.precheck.outputs.allow == 'true'
         run: |
-          set -euo pipefail; unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
           cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf 'OPENCODE_API_KEY=\n' >> "$GITHUB_ENV" || true; }
           trap cleanup EXIT
           node tools/harness-v2/llm-review.mjs write-readonly-config pm "$PM_MODEL" .opencode/opencode.jsonc
@@ -88,8 +88,7 @@ jobs:
       - name: Validate plan JSON & guard scan
         id: validate
         run: |
-          set -euo pipefail
-          unset OPENCODE_API_KEY ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
           if [ "${{ steps.precheck.outputs.allow }}" != "true" ]; then
             echo "has_actions=false" >> "$GITHUB_OUTPUT"
             exit 0
