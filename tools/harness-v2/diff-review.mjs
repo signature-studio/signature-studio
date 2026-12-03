@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/harness-v2/diff-review.mjs --base REF --head REF [--spec FILE] [--json] [--strict]
+// tools/harness-v2/diff-review.mjs --base REF --head REF [--spec FILE] [--issue-body-file FILE] [--head-ref REF] [--json] [--strict]
 // Independent automated Diff-Reviewer Gate:
 // Stops unrequested destructive changes (e.g., #1481 replacing OPFS with native file picker),
 // test/gate tampering (adding expectFail/expectStop to gating suites or deleting tests),
@@ -71,6 +71,174 @@ const DOC_EXT_RE = /\.(md|txt)$/i;
 const HASH_COMMENT_EXT_RE = /\.(sh|bash|ya?ml|toml|env)$/i;
 const SLASH_COMMENT_EXT_RE = /\.(ts|tsx|js|mjs|cjs|rs|c|cc|cpp|h|hpp|jsonc|jq)$/i;
 
+const AGENT_ISSUE_REF_RE = /^(?:refs\/(?:heads|remotes\/origin)\/|origin\/)?(agent\/issue-[1-9][0-9]*)$/;
+const DOC_FILE_RE = /\.md$/i;
+const DOC_DIR_RE = /^(?:docs|pm-work\/findings)\//;
+const DOC_BASENAME_RE = /(?:^|\/)(?:README|AGENTS|CHANGELOG|LICENSE|CONTRIBUTING)(?:\.md|\.txt)?$/i;
+const HASH_LINE_COMMENT_EXT_RE = /\.(?:sh|bash|ya?ml|toml|env|tsv|py|rb|mk|conf|ini|cfg)$/i;
+const SLASH_LINE_COMMENT_EXT_RE = /\.(?:ts|tsx|js|mjs|cjs|rs|c|cc|cpp|h|hpp|jsonc|jq|css|scss|less|go|cs|java|kt|swift|glsl|wgsl|vert|frag|proto)$/i;
+const HTML_EXT_RE = /\.html?$/i;
+const EXPLICIT_NO_CODE_TASK_RE =
+  /(?<!\bnot\s)\b(?:docs?-only|documentation[- ]only|findings[- ]only)\b|ドキュメントのみ|所見のみ|測定のみ|実装は無し|製品は変えない/i;
+const EXPLICIT_DOC_TASK_RE =
+  /(?:^|[\s(`'"\[])(?:doc(?:s|umentation)?(?:\([^)]*\))?:(?=\s|$)|doc(?:s|umentation)?\s+(?:sync|update|fix|cleanup)\b|(?:sync|update|refresh|document|revise|edit|add|write)\s+(?:the\s+)?(?:docs?(?:\/|\b)|pm-work\/(?:plan\.md\b|findings\/)|README(?:\.md)?\b|AGENTS(?:\.md)?\b|CHANGELOG(?:\.md)?\b|documentation\b))|ドキュメント(?:を?更新|を?同期|を?修正)/i;
+const ZERO_WIDTH_FORMAT_RE = /[\u00ad\u200b-\u200f\u2060-\u206f\ufeff]/g;
+const PRODUCT_CODE_TASK_RE =
+  /(?:^|[\s(`'"\[（【:：])(?:lift\/|ci\/|app\/(?:src|worker)(?:\/|$|[\s`'"/),.:;\]])|app\/(?:index\.html|package\.json|wrangler\.jsonc)(?=$|[\s`'"/),.:;\]])|(?:ss_[a-z0-9_]+\.c|ss-build|ss-wasmgen|ss-interp|ss-rt-rust|plugin\.tsv)\b)/;
+const HARNESS_CODE_TASK_RE =
+  /(?:^|[\s(`'"\[（【:：])(?:tools\/(?:harness-v2|e2e|perf-gate|ab|select-targets|task-accept)|guard\/|spec\/|\.github\/(?:workflows|actions)\/|pm-work\/project-bridge\/)/;
+
+export function normalizeAgentIssueRef(headRef = '') {
+  const m = AGENT_ISSUE_REF_RE.exec(String(headRef ?? '').trim());
+  return m ? m[1] : '';
+}
+
+export function isDocFile(file = '') {
+  const f = String(file ?? '');
+  return DOC_FILE_RE.test(f) || DOC_DIR_RE.test(f) || DOC_BASENAME_RE.test(f);
+}
+
+const SAFE_GIT_ARGS = ['-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.renames=false', '-c', 'core.quotePath=false', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null'];
+const ACCEPT_VERIFY_SECTION_RE =
+  /(?:<!--\s*runner-accept-verified\s*-->\s*)?###\s+Mechanical\s+`accept`\s+Verification\b[\s\S]*$/i;
+
+export function stripAcceptVerificationSection(text = '') {
+  return String(text ?? '').replace(ACCEPT_VERIFY_SECTION_RE, '');
+}
+
+const RUST_CHAR_LIT_RE = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^'\\])'/;
+
+function stripAndNormalizeCodeLine(raw, { isSlash, isHash, isHtml, isRust, isIndentSensitive }, state) {
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i], next = raw[i + 1] ?? '';
+    if (state.inBlock) {
+      if (isSlash && ch === '*' && next === '/') { state.inBlock = false; i += 1; }
+      else if (isHtml && raw.startsWith('-->', i)) { state.inBlock = false; i += 2; }
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < raw.length) { out += raw[++i]; } else if (ch === quote) { quote = ''; }
+      continue;
+    }
+    if (isSlash) {
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') { state.inBlock = true; i += 1; continue; }
+      if (ch === '"' || ch === '`' || (ch === "'" && !isRust)) { quote = ch; out += ch; continue; }
+      if (ch === "'" && isRust) {
+        const m = RUST_CHAR_LIT_RE.exec(raw.slice(i));
+        if (m) { out += m[0]; i += m[0].length - 1; continue; }
+      }
+    } else if (isHtml) {
+      if (raw.startsWith('<!--', i)) { state.inBlock = true; i += 3; continue; }
+    } else if (isHash) {
+      if (ch === '"' || ch === "'") { quote = ch; out += ch; continue; }
+      if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) break;
+    }
+    out += ch;
+  }
+  const trimmed = out.trim();
+  if (!trimmed || !trimmed.replace(ZERO_WIDTH_FORMAT_RE, '').trim()) return '';
+  if (isSlash && (trimmed === '*/' || (trimmed.startsWith('*') && (trimmed.length === 1 || ((trimmed[1] === '/' || /\s/.test(trimmed[1])) && !/[;={}()]/.test(trimmed)))))) return '';
+  if (isIndentSensitive) return out.replace(ZERO_WIDTH_FORMAT_RE, '').replace(/[ \t]+$/g, '');
+  if (!isSlash) return trimmed.replace(ZERO_WIDTH_FORMAT_RE, '').replace(/\s+/g, ' ').trim();
+  let norm = '', q = '', seg = '';
+  const flush = () => { if (seg) { norm += seg.replace(ZERO_WIDTH_FORMAT_RE, '').replace(/\s+/g, ' ').replace(/\s*([^\w\s$])\s*/g, '$1'); seg = ''; } };
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (q) {
+      norm += ch;
+      if (ch === '\\' && i + 1 < trimmed.length) { norm += trimmed[++i]; } else if (ch === q) { q = ''; }
+      continue;
+    }
+    if (ch === '"' || ch === '`' || (ch === "'" && !isRust)) { flush(); q = ch; norm += ch; continue; }
+    if (ch === "'" && isRust) {
+      const m = RUST_CHAR_LIT_RE.exec(trimmed.slice(i));
+      if (m) { flush(); norm += m[0]; i += m[0].length - 1; continue; }
+    }
+    seg += ch;
+  }
+  flush();
+  return norm.trim();
+}
+
+export function extractNormalizedSubstantiveLines(file, diffLines = []) {
+  const opts = {
+    isSlash: SLASH_LINE_COMMENT_EXT_RE.test(file),
+    isHash: HASH_LINE_COMMENT_EXT_RE.test(file),
+    isHtml: HTML_EXT_RE.test(file),
+    isRust: /\.rs$/i.test(file),
+    isIndentSensitive: /\.(?:ya?ml|tsv)$/i.test(file),
+  };
+  const out = [];
+  const state = { inBlock: false };
+  for (const diffLine of diffLines) {
+    if (diffLine === null) {
+      state.inBlock = false;
+      continue;
+    }
+    const raw = String(diffLine ?? '').slice(1);
+    const norm = stripAndNormalizeCodeLine(raw, opts, state);
+    if (norm) out.push(norm);
+  }
+  return out;
+}
+
+export function hasSubstantiveCodeChanges(file, diffLines = []) {
+  return extractNormalizedSubstantiveLines(file, diffLines).length > 0;
+}
+
+export function hasSubstantiveFileDelta(file, addedLines = [], removedLines = []) {
+  const addedNorm = extractNormalizedSubstantiveLines(file, addedLines);
+  const removedNorm = extractNormalizedSubstantiveLines(file, removedLines);
+  if (addedNorm.length === 0 && removedNorm.length === 0) return false;
+  if (addedNorm.length === removedNorm.length && addedNorm.every((line, idx) => line === removedNorm[idx])) {
+    return false;
+  }
+  return true;
+}
+
+export function isBlankOrCommentDiffLine(file, diffLine) {
+  return !hasSubstantiveCodeChanges(file, [diffLine]);
+}
+
+export function parseBinaryFiles(numstatText = '', patchText = '') {
+  const binaries = new Set();
+  for (const line of String(numstatText).split(/\0|\r?\n/)) {
+    const m = /^-\t-\t(.+)$/.exec(line);
+    if (m) binaries.add(m[1]);
+  }
+  for (const line of String(patchText).split(/\r?\n/)) {
+    const m = /^Binary files .* and b\/(.+) differ$/.exec(line);
+    if (m) binaries.add(m[1]);
+  }
+  return binaries;
+}
+
+export function parseStatusLinesZ(text = '') {
+  const tokens = String(text ?? '').split('\0');
+  const entries = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const status = tokens[i];
+    if (!status) break;
+    const kind = status[0];
+    if (kind === 'R' || kind === 'C') { const to = tokens[i + 2]; if (to) entries.push({ status, kind, file: to }); i += 1; }
+    else { const file = tokens[i + 1]; if (file) entries.push({ status, kind, file }); }
+  }
+  return entries;
+}
+
+export function isExplicitlyDocScopedTask(taskText = '') {
+  const text = String(taskText ?? '').trim();
+  if (!text) return false;
+  const firstLine = text.split(/\r?\n/).find((l) => l.trim()) ?? '';
+  if (EXPLICIT_NO_CODE_TASK_RE.test(firstLine)) return true;
+  if (PRODUCT_CODE_TASK_RE.test(firstLine) || HARNESS_CODE_TASK_RE.test(firstLine)) return false;
+  return EXPLICIT_DOC_TASK_RE.test(firstLine);
+}
+
 export const COINED_JP_JARGON_RULES = [
   { term: '枝', replacement: 'ブランチ', re: /(?:(?<![\p{Script=Han}])|[主親元])枝(?![\p{Script=Han}])/u },
   { term: '窓', replacement: 'ウィンドウ/ダイアログ', re: /(?:(?<![\p{Script=Han}])|[子親主別])窓(?![\p{Script=Han}])/u },
@@ -122,44 +290,62 @@ export function parseStatusLines(text) {
   return entries;
 }
 
-export function parseAddedLinesByFile(patchText) {
+function unquoteGitPath(raw) {
+  const s = raw.replace(/\t$/, '');
+  if (!s.startsWith('"') || !s.endsWith('"')) return s;
+  const inner = s.slice(1, -1), bytes = [];
+  const escMap = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, '\\': 92, '"': 34 };
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] === '\\' && i + 1 < inner.length) {
+      const nxt = inner[i + 1];
+      if (/^[0-7]{3}/.test(inner.slice(i + 1, i + 4))) { bytes.push(parseInt(inner.slice(i + 1, i + 4), 8)); i += 3; continue; }
+      if (escMap[nxt] !== undefined) { bytes.push(escMap[nxt]); i += 1; continue; }
+    }
+    const cp = inner.codePointAt(i);
+    bytes.push(...Buffer.from(String.fromCodePoint(cp), 'utf8'));
+    if (cp > 0xffff) i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function parseDiffPlusHeader(line) {
+  if (!line.startsWith('+++ ')) return undefined;
+  const target = unquoteGitPath(line.slice(4));
+  if (target === '/dev/null') return null;
+  return target.startsWith('b/') ? target.slice(2) : target;
+}
+
+function parsePatchLinesByFile(patchText, prefix, withHunkBreaks = false) {
   const byFile = new Map();
   let current = null;
+  let inHunk = false;
   for (const line of String(patchText).split(/\r?\n/)) {
-    if (line.startsWith('+++ b/')) {
-      current = line.slice(6);
-      if (!byFile.has(current)) byFile.set(current, []);
+    if (line.startsWith('diff --git ')) { current = null; inHunk = false; continue; }
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      if (withHunkBreaks && current && byFile.get(current).length > 0) byFile.get(current).push(null);
       continue;
     }
-    if (line.startsWith('+++ /dev/null')) {
-      current = null;
-      continue;
+    if (!inHunk) {
+      const hdr = parseDiffPlusHeader(line);
+      if (hdr !== undefined) {
+        current = hdr;
+        if (current && !byFile.has(current)) byFile.set(current, []);
+        continue;
+      }
+      if (line.startsWith('--- ')) continue;
     }
-    if (current && line.startsWith('+') && !line.startsWith('+++')) {
-      byFile.get(current).push(line);
-    }
+    if (current && line.startsWith(prefix)) byFile.get(current).push(line);
   }
   return byFile;
 }
 
+export function parseAddedLinesByFile(patchText) {
+  return parsePatchLinesByFile(patchText, '+');
+}
+
 export function parseRemovedLinesByFile(patchText) {
-  const byFile = new Map();
-  let current = null;
-  for (const line of String(patchText).split(/\r?\n/)) {
-    if (line.startsWith('+++ b/')) {
-      current = line.slice(6);
-      if (!byFile.has(current)) byFile.set(current, []);
-      continue;
-    }
-    if (line.startsWith('+++ /dev/null')) {
-      current = null;
-      continue;
-    }
-    if (current && line.startsWith('-') && !line.startsWith('---')) {
-      byFile.get(current).push(line);
-    }
-  }
-  return byFile;
+  return parsePatchLinesByFile(patchText, '-');
 }
 
 function collectCompatViolations(entries, addedByFile, commitSha = null) {
@@ -195,11 +381,20 @@ function collectCompatViolations(entries, addedByFile, commitSha = null) {
   return found;
 }
 
-export function reviewDiff({ entries = [], patchText = '', specText = '', numstatText = '', commits = [] } = {}) {
+export function reviewDiff({
+  entries = [],
+  patchText = '',
+  specText = '',
+  numstatText = '',
+  commits = [],
+  headRef = '',
+  issueBody = '',
+} = {}) {
   const violations = [];
   const warnings = [];
-  const specLower = String(specText).toLowerCase();
-  const allowsGateEdit = /allow-gate-edit|harness-v2|guard\/|spec\/workflow\.test\.sh/.test(specLower);
+  const sanitizedSpec = stripAcceptVerificationSection(specText);
+  const specLower = `${sanitizedSpec}\n${String(issueBody)}`.toLowerCase();
+  const allowsGateEdit = /\ballow-gate-edit\b/.test(specLower);
   const allowsNativePicker = /allow-native-file-picker|showopenfilepicker/.test(specLower);
 
   const addedByFile = parseAddedLinesByFile(patchText);
@@ -207,7 +402,7 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
 
   let totalAdded = 0;
   let totalDeleted = 0;
-  for (const line of String(numstatText).split(/\r?\n/)) {
+  for (const line of String(numstatText).split(/\0|\r?\n/)) {
     const m = /^(\d+)\t(\d+)\t(.+)$/.exec(line);
     if (!m) continue;
     totalAdded += Number(m[1]);
@@ -299,17 +494,26 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
       }
     }
 
-    // 6. Product PR modifying guard/, .github/workflows/, or tools/perf-gate/ without authorization (L-105)
+    // 6. Product PR modifying guard/, .github/(workflows|actions)/, tools/perf-gate/, tools/harness-v2/, tools/place-plugin-dlls.mjs, or core guard/workflow specs without authorization (L-105)
     const touchesProduct = entries.some((x) => x.file.startsWith('app/') || x.file.startsWith('lift/'));
     if (
       touchesProduct &&
-      (e.file.startsWith('guard/') || e.file.startsWith('.github/workflows/') || e.file.startsWith('tools/perf-gate/')) &&
+      (e.file.startsWith('guard/') ||
+        e.file.startsWith('.github/workflows/') ||
+        e.file.startsWith('.github/actions/') ||
+        e.file.startsWith('tools/perf-gate/') ||
+        e.file.startsWith('tools/harness-v2/') ||
+        e.file === 'tools/place-plugin-dlls.mjs' ||
+        e.file === 'spec/guard.test.sh' ||
+        e.file === 'spec/workflow.test.sh' ||
+        e.file === 'spec/harness-v2.test.mjs' ||
+        /^spec\/(?:ab-.*|perf-gate|project-bridge)\.test\.mjs$/.test(e.file)) &&
       !allowsGateEdit
     ) {
       violations.push({
         rule: 'no-self-grading-guard-edit',
         file: e.file,
-        message: `Product change also modifies guard/workflow/perf-gate file ${e.file}; split into separate reviewed harness PR`,
+        message: `Product change also modifies guard/workflow/perf-gate/harness/spec file ${e.file}; split into separate reviewed harness PR`,
       });
     }
 
@@ -460,7 +664,10 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
     violations.push({ rule: v.rule, file: v.file, message: v.message });
   }
   for (const c of commits) {
-    const cEntries = c.entries ?? parseStatusLines(c.statusText ?? '');
+    if (!Array.isArray(c?.entries)) {
+      throw new Error(`diff-review: commit ${c?.sha ?? 'unknown'} missing entries array`);
+    }
+    const cEntries = c.entries;
     const cAdded = parseAddedLinesByFile(c.patchText ?? '');
     for (const v of collectCompatViolations(cEntries, cAdded, c.sha ?? 'unknown')) {
       const key = `${v.file}\0${v.line.trim()}`;
@@ -477,6 +684,59 @@ export function reviewDiff({ entries = [], patchText = '', specText = '', numsta
       file: '(diff)',
       message: `Large net deletion (+${totalAdded}/-${totalDeleted} lines); verify no requested functionality (e.g. OPFS/splash) was removed`,
     });
+  }
+
+  // 13. Substance Gate (Anti-Divergence): block empty/no-op, comment-only/whitespace-only,
+  // or unauthorized markdown-only diffs on agent/issue-* branches for non-doc tasks.
+  const agentBranch = normalizeAgentIssueRef(headRef);
+  if (agentBranch) {
+    const binaryFiles = parseBinaryFiles(numstatText, patchText);
+    const taskContext = String(issueBody ?? '').trim() || sanitizedSpec.trim();
+    if (entries.length === 0) {
+      violations.push({
+        rule: 'insufficient-substance',
+        file: '(diff)',
+        message: `Agent branch ${agentBranch} has zero changed files (empty/no-op diff)`,
+      });
+    } else {
+      const nonDocEntries = entries.filter((e) => !isDocFile(e.file));
+      const docEntries = entries.filter((e) => isDocFile(e.file));
+      const addedHunksByFile = parsePatchLinesByFile(patchText, '+', true);
+      const removedHunksByFile = parsePatchLinesByFile(patchText, '-', true);
+      const hasSubstantiveNonDoc = (file) =>
+        hasSubstantiveFileDelta(file, addedHunksByFile.get(file) ?? [], removedHunksByFile.get(file) ?? []);
+      const hasSubstantiveDoc = (file) =>
+        [...(addedByFile.get(file) ?? []), ...(removedByFile.get(file) ?? [])].some((l) => l.slice(1).replace(ZERO_WIDTH_FORMAT_RE, '').trim() !== '');
+      // Deletions (D) and binary assets count as substantive for this deterministic anti-divergence check;
+      // protected deletions are blocked by Rule 1 / flags.sh and task relevance is audited by oc-pm LLM review.
+      const substantiveNonDoc = nonDocEntries.filter(
+        (e) => e.kind === 'D' || binaryFiles.has(e.file) || hasSubstantiveNonDoc(e.file),
+      );
+      if (substantiveNonDoc.length === 0) {
+        const substantiveDoc = docEntries.filter(
+          (e) => e.kind === 'D' || binaryFiles.has(e.file) || hasSubstantiveDoc(e.file),
+        );
+        if (nonDocEntries.length > 0) {
+          violations.push({
+            rule: 'insufficient-substance',
+            file: nonDocEntries[0].file,
+            message: `Agent branch ${agentBranch} modifies code/config files with comment-only or whitespace-only changes (zero substantive code/config edits)`,
+          });
+        } else if (substantiveDoc.length === 0) {
+          violations.push({
+            rule: 'insufficient-substance',
+            file: docEntries[0]?.file ?? '(diff)',
+            message: `Agent branch ${agentBranch} contains only whitespace/no-op changes`,
+          });
+        } else if (!isExplicitlyDocScopedTask(taskContext)) {
+          violations.push({
+            rule: 'insufficient-substance',
+            file: docEntries[0].file,
+            message: `Agent branch ${agentBranch} modifies only documentation/markdown files (${docEntries.map((e) => e.file).join(', ')}) for a non-doc task (zero substantive code/config edits)`,
+          });
+        }
+      }
+    }
   }
 
   return {
@@ -513,44 +773,70 @@ export function formatMarkdown(report) {
 }
 
 function git(...args) {
-  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return execFileSync('git', [...SAFE_GIT_ARGS, ...args], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1' },
+  });
 }
 
 function main(argv) {
   let base = 'origin/main';
   let head = 'HEAD';
   let specFile = null;
+  let issueBodyFile = null;
+  let headRef = '';
   let asJson = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--base' && argv[i + 1]) base = argv[++i];
     else if (argv[i] === '--head' && argv[i + 1]) head = argv[++i];
     else if (argv[i] === '--spec' && argv[i + 1]) specFile = argv[++i];
+    else if (argv[i] === '--issue-body-file' && argv[i + 1]) issueBodyFile = argv[++i];
+    else if (argv[i] === '--head-ref' && argv[i + 1]) headRef = argv[++i];
     else if (argv[i] === '--json') asJson = true;
     else if (argv[i] === '--strict') { /* strict is default */ }
     else {
-      process.stderr.write('usage: diff-review.mjs --base REF --head REF [--spec FILE] [--json] [--strict]\n');
+      process.stderr.write('usage: diff-review.mjs --base REF --head REF [--spec FILE] [--issue-body-file FILE] [--head-ref REF] [--json] [--strict]\n');
       return 2;
     }
   }
+  if (!headRef) {
+    const inferred = normalizeAgentIssueRef(head);
+    if (inferred) {
+      headRef = inferred;
+    } else if (head === 'HEAD') {
+      headRef = process.env.GITHUB_HEAD_REF || '';
+      if (!headRef) {
+        try {
+          headRef = git('rev-parse', '--abbrev-ref', 'HEAD').trim();
+        } catch {
+          headRef = '';
+        }
+      }
+    }
+  }
   const range = `${base}...${head}`;
-  const statusOut = git('diff', '--name-status', '--no-renames', range);
-  const patchOut = git('diff', '--unified=0', '--no-renames', range);
-  const numstatOut = git('diff', '--numstat', '--no-renames', range);
+  const statusOut = git('diff', '--no-ext-diff', '--no-textconv', '--name-status', '--no-renames', '-z', range);
+  const patchOut = git('diff', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--unified=0', '--no-renames', range);
+  const numstatOut = git('diff', '--no-ext-diff', '--no-textconv', '--numstat', '--no-renames', '-z', range);
   const commitShas = git('rev-list', '--no-merges', `${base}..${head}`)
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
   const commits = commitShas.map((sha) => ({
     sha,
-    statusText: git('diff-tree', '--no-commit-id', '--name-status', '-r', '--no-renames', '--root', sha),
-    patchText: git('diff-tree', '--no-commit-id', '-p', '--unified=0', '--no-renames', '--root', sha),
+    entries: parseStatusLinesZ(git('diff-tree', '--no-ext-diff', '--no-textconv', '--no-commit-id', '--name-status', '-r', '--no-renames', '--root', '-z', sha)),
+    patchText: git('diff-tree', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--no-commit-id', '-p', '--unified=0', '--no-renames', '--root', sha),
   }));
   const specText = specFile && existsSync(specFile) ? readFileSync(specFile, 'utf8') : '';
+  const issueBody = issueBodyFile && existsSync(issueBodyFile) ? readFileSync(issueBodyFile, 'utf8') : '';
   const report = reviewDiff({
-    entries: parseStatusLines(statusOut),
+    entries: parseStatusLinesZ(statusOut),
     patchText: patchOut,
     numstatText: numstatOut,
     specText,
+    issueBody,
+    headRef,
     commits,
   });
   process.stdout.write(asJson ? `${JSON.stringify(report, null, 2)}\n` : formatMarkdown(report));

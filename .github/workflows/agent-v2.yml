@@ -111,44 +111,41 @@ jobs:
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: app/package-lock.json
-      - name: Prepare PR branch & structured .handoff.md (retries & send-backs)
+      - name: Resolve task metadata, base branch & accept spec (on origin/main)
         id: prep
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -o pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
+          mkdir -p "$RUNNER_TEMP/out"; gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
           gh api --paginate "repos/$GH_REPO/issues/$ISSUE/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments.json"
           jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/task.md"
-          jq -r '.title' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/out/title.txt"
           route=$(jq -c --arg k "$ISSUE" '.[$k]' <<<"$ROUTE_JSON")
-          tier=$(jq -r '.tier' <<<"$route")
-          layer=$(jq -r '.layer' <<<"$route")
-          attempts=$(jq -r '.failedAttempts' <<<"$route")
-          budget=$(jq -r '.budgetNote // ""' <<<"$route")
-          printf 'tier=%s\nlayer=%s\nattempt=%s\nbudget=%s\n' "$tier" "$layer" "$((attempts + 1))" "$budget" >> "$GITHUB_OUTPUT"
+          tier=$(jq -r '.tier' <<<"$route"); layer=$(jq -r '.layer' <<<"$route"); attempts=$(jq -r '.failedAttempts' <<<"$route"); budget=$(jq -r '.budgetNote // ""' <<<"$route")
+          main_sha=$(git rev-parse origin/main); base_branch=$(node tools/harness-v2/resolve-base-branch.mjs "$ISSUE"); node_bin=$(readlink -f "$(command -v node)"); node_sha=$(sha256sum "$node_bin" | awk '{print $1}')
+          if awk '{ gsub(/\r/, ""); if ($0 ~ /^```accept[ \t]*$/) f = 1 } END { exit !f }' "$RUNNER_TEMP/task.md"; then node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md"; else : > "$RUNNER_TEMP/task-accept.md"; fi
+          accept_b64=$(base64 -w0 < "$RUNNER_TEMP/task-accept.md")
+          printf 'tier=%s\nlayer=%s\nfailed_attempts=%s\nattempt=%s\nbudget=%s\nbase_branch=%s\nmain_sha=%s\naccept_b64=%s\nnode_bin=%s\nnode_sha=%s\n' "$tier" "$layer" "$attempts" "$((attempts + 1))" "$budget" "$base_branch" "$main_sha" "$accept_b64" "$node_bin" "$node_sha" >> "$GITHUB_OUTPUT"
           printf '{"stage":"infra"}\n' > "$RUNNER_TEMP/out/meta.json"
-          git config user.name "signature-studio-worker[bot]"
-          git config user.email "signature-studio-worker[bot]@users.noreply.github.com"
-          git config commit.gpgsign false
-          git checkout -B "agent/issue-$ISSUE" origin/main
-          if git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/agent/issue-$ISSUE:refs/remotes/origin/agent/issue-$ISSUE" 2>/dev/null; then
-            git merge --no-edit --no-gpg-sign "origin/agent/issue-$ISSUE" || { git merge --abort; git checkout -B "agent/issue-$ISSUE" origin/main; }
-          fi
-          pr_num=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty')
-          echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
-          if [ -n "$pr_num" ]; then
-            gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json"
-          fi
-          if [ "$attempts" -gt 0 ] || [ "$(node tools/harness-v2/model-router.mjs should-handoff "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json")" = "true" ]; then
-            node tools/harness-v2/model-router.mjs handoff "$ISSUE" "$((attempts + 1))" "$tier" "$RUNNER_TEMP/comments.json" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
-          fi
-          node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" || printf 'accept: true\n' > "$RUNNER_TEMP/task-accept.md"
-      - name: Install app dependencies (cached)
-        run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL npm ci --prefix app
-      - name: Restore prebuilt engine bundle (for app/harness tasks; exact-key only so E2E accept fails loudly on miss instead of using stale WASM)
+      - name: Restore read-only engine caches & wasm-tc (for engine tasks, on origin/main)
+        if: steps.prep.outputs.layer == 'engine'
+        uses: $/.github/actions/restore-engine-worker
+        with:
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+      - name: Prepare PR branch & structured .handoff.md (immutable main helper, conflict-preserving)
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+        run: |
+          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -o pipefail
+          tm="$RUNNER_TEMP/trusted-main-prep"; cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }; trap cleanup EXIT; cleanup
+          git worktree add --detach "$tm" "$MAIN_SHA"
+          bash "$tm/tools/harness-v2/prepare-worker-branch.sh" "$ISSUE" "${{ steps.prep.outputs.base_branch }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.failed_attempts }}"
+      - name: Restore prebuilt engine bundle (for app/harness tasks; exact-key on merged branch tree so E2E fails loudly on stale WASM)
         if: steps.prep.outputs.layer != 'engine'
         uses: runs-on/cache/restore@v5.0.7
         env:
@@ -157,12 +154,8 @@ jobs:
         with:
           path: lift/out-app/bundle
           key: engine-bundle-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}
-      - name: Restore read-only engine caches & wasm-tc (for engine tasks)
-        if: steps.prep.outputs.layer == 'engine'
-        uses: $/.github/actions/restore-engine-worker
-        with:
-          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
-          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+      - name: Install app dependencies (cached)
+        run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL npm ci --prefix app
       - uses: $/.github/actions/setup-opencode
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
@@ -176,38 +169,48 @@ jobs:
           node tools/harness-v2/model-router.mjs write-worker-config "$ROUTED_TIER" .opencode/opencode.jsonc
       - name: Run worker agent (fail fast on crash; zero secrets on disk)
         run: |
-          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; ran=0; trap 'rm -rf .opencode .handoff.md; [ "$ran" = "1" ] && printf "{\"stage\":\"agent\"}\n" > "$RUNNER_TEMP/out/meta.json" || true; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
-          {
-            cat AGENTS.md
-            printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"
-            cat "$RUNNER_TEMP/task.md"
-            if [ -s .handoff.md ]; then
-              printf '\n\n---\n\n'
-              cat .handoff.md
-            fi
-          } > "$RUNNER_TEMP/prompt.md"
-          rc=0; ran=1; printf '{"stage":"agent"}\n' > "$RUNNER_TEMP/out/meta.json"
-          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" || rc=$?
-          rm -rf .opencode .handoff.md
-          if [ "$rc" -ne 0 ] && git diff --quiet origin/main...HEAD; then
-            echo "worker: opencode crashed (exit $rc) with zero commits; failing fast"
-            exit 1
-          fi
-      - name: Fast pre-PR guard & diff-review (zero duplicate WASM rebuild)
+          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_RUNTIME_TOKEN+x}${ACTIONS_RUNTIME_URL+x}${ACTIONS_CACHE_URL+x}${ACTIONS_RESULTS_URL+x}${ACTIONS_CACHE_SERVICE_V2+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 bash --noprofile --norc -eo pipefail "$0"; ran=0; op=""; trap 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; [ -n "$op" ] && kill -KILL -- "-$op" 2>/dev/null || true; rm -rf .opencode .handoff.md "$HOME/.opencode/bin"; [ "$ran" = "1" ] && printf "{\"stage\":\"agent\"}\n" > "$RUNNER_TEMP/out/meta.json" || true; if [ -n "${GITHUB_ENV:-}" ]; then [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true; printf "OPENCODE_API_KEY=\n" > "$GITHUB_ENV" || true; fi; if [ -n "${GITHUB_PATH:-}" ]; then [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || chmod u+w "$GITHUB_PATH" 2>/dev/null || true; : > "$GITHUB_PATH" || true; fi' EXIT
+          { cat AGENTS.md; printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"; cat "$RUNNER_TEMP/task.md"; [ -s .handoff.md ] && { printf '\n\n---\n\n'; cat .handoff.md; } || true; } > "$RUNNER_TEMP/prompt.md"
+          before_sha=$(git rev-parse HEAD); rc=0; ran=1; printf '{"stage":"agent"}\n' > "$RUNNER_TEMP/out/meta.json"
+          setsid env -u GITHUB_ENV -u GITHUB_PATH opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" &
+          op=$!; wait "$op" || rc=$?; kill -KILL -- "-$op" 2>/dev/null || true; op=""
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
+          head_now=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse HEAD) || exit 1
+          if [ "$head_now" = "$before_sha" ]; then echo "worker: opencode exited ($rc) with zero new commits; failing fast"; exit 1; fi
+      - name: Mechanical post-OpenCode accept, guard & diff-review (immutable main)
+        env:
+          BASH_ENV: ""
+          BASE_SHA: ${{ steps.branch.outputs.base_sha }}
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          ACCEPT_B64: ${{ steps.prep.outputs.accept_b64 }}
+          NODE_BIN: ${{ steps.prep.outputs.node_bin }}
+          NODE_SHA: ${{ steps.prep.outputs.node_sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -o pipefail; printf '{"stage":"judge"}\n' > "$RUNNER_TEMP/out/meta.json"
-          JUDGE_SKIP_REBUILD=1 bash guard/judge.sh origin/main "$RUNNER_TEMP/task-accept.md" 2>&1 | tee "$RUNNER_TEMP/out/judge.txt"
-          node tools/harness-v2/diff-review.mjs --base origin/main --head HEAD --spec "$RUNNER_TEMP/task.md" --strict | tee "$RUNNER_TEMP/out/diff-review.md"
+          orig_path=${ACCEPT_PATH:-$PATH}; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; unset BASH_ENV ENV GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
+          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL ACCEPT_PATH="$orig_path" bash --noprofile --norc -eo pipefail "$0"; set -o pipefail
+          accept_path=$(awk -v h="$HOME/.opencode/bin" 'BEGIN{RS=":";ORS=":"} { gsub(/\r|\n/, ""); if ($0!=h && $0!=(h "/") && $0!="") print }' <<<"$orig_path"); accept_path=${accept_path%:}; rm -rf "$HOME/.opencode/bin" "$RUNNER_TEMP/issue-spec-verified.md" "$RUNNER_TEMP/task-accept-verified.md" "$RUNNER_TEMP/trusted-node-bin"
+          test -f "$NODE_BIN" && test ! -L "$NODE_BIN" && [ "$(sha256sum "$NODE_BIN" | awk '{print $1}')" = "$NODE_SHA" ] || exit 1; mkdir -p "$RUNNER_TEMP/trusted-node-bin" && ln -s "$NODE_BIN" "$RUNNER_TEMP/trusted-node-bin/node" || exit 1
+          gh api "repos/$GH_REPO/issues/$ISSUE" --jq '"\(.title // "")\n\n\(.body // "")"' > "$RUNNER_TEMP/issue-spec-verified.md"; if [ -n "$ACCEPT_B64" ]; then printf '%s' "$ACCEPT_B64" | base64 -d > "$RUNNER_TEMP/task-accept-verified.md"; else : > "$RUNNER_TEMP/task-accept-verified.md"; fi
+          [ -d .git ] && [ ! -L .git ] || exit 1; rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree; printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config; tm="$RUNNER_TEMP/trusted-main"; rm -rf "$tm"; HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null worktree prune 2>/dev/null || true; HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null worktree add --detach "$tm" "$MAIN_SHA"
+          exec env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 -u GITHUB_ENV -u GITHUB_PATH -u GH_TOKEN -u GITHUB_TOKEN TRUSTED_SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin PATH="$RUNNER_TEMP/trusted-node-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ACCEPT_PATH="$accept_path" bash "$tm/tools/harness-v2/run-worker-judge.sh" "$BASE_SHA" "$RUNNER_TEMP/issue-spec-verified.md" "$RUNNER_TEMP/task-accept-verified.md" "$RUNNER_TEMP/out" "agent/issue-$ISSUE"
       - name: Export clean PR patch artifact
+        env:
+          BASH_ENV: ""
+          BASE_BRANCH: ${{ steps.prep.outputs.base_branch }}
+          BASE_SHA: ${{ steps.branch.outputs.base_sha }}
         run: |
-          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; printf '{"stage":"export"}\n' > "$RUNNER_TEMP/out/meta.json"; git diff --binary origin/main...HEAD > "$RUNNER_TEMP/out/pr.patch"
-          test -s "$RUNNER_TEMP/out/pr.patch" || { echo "worker: empty diff"; exit 1; }
-          git rev-parse origin/main > "$RUNNER_TEMP/out/base-sha.txt"
-      - name: Redact report & upload PR patch artifact
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; unset BASH_ENV ENV GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD; [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; [ -d .git ] && [ ! -L .git ] || exit 1; rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree "$RUNNER_TEMP/out/pr.patch" "$RUNNER_TEMP/out/base-sha.txt" "$RUNNER_TEMP/out/base-branch.txt"; printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config; printf '{"stage":"export"}\n' > "$RUNNER_TEMP/out/meta.json"; HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null diff --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ --binary "$BASE_SHA...HEAD" > "$RUNNER_TEMP/out/pr.patch"
+          test -s "$RUNNER_TEMP/out/pr.patch" || { echo "worker: empty diff"; exit 1; }; printf '%s\n' "$BASE_SHA" > "$RUNNER_TEMP/out/base-sha.txt"; printf '%s\n' "$BASE_BRANCH" > "$RUNNER_TEMP/out/base-branch.txt"
+      - name: Redact report & accept output before artifact upload
         if: always()
+        env:
+          BASH_ENV: ""
+          MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
         run: |
-          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; [ -n "${GITHUB_ENV:-}" ] && printf 'OPENCODE_API_KEY=\n' >> "$GITHUB_ENV" || true; touch "$RUNNER_TEMP/out/report.md"
-          if scan=$(git show origin/main:guard/scan.sh); then bash -s -- --redact "$RUNNER_TEMP/out/report.md" <<<"$scan" || echo "::warning::scan.sh --redact reported findings"; else echo "::warning::unable to load origin/main:guard/scan.sh; skipping redaction"; fi
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; unset BASH_ENV ENV GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD; [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; [ -n "${GITHUB_ENV:-}" ] && { [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || true; printf 'OPENCODE_API_KEY=\n' > "$GITHUB_ENV"; } || true; [ -n "${GITHUB_PATH:-}" ] && { [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || true; : > "$GITHUB_PATH"; } || true; [ -d .git ] && [ ! -L .git ] && { rm -rf .git/hooks .git/info/attributes .git/info/grafts .git/shallow .git/objects/info/alternates .git/refs/replace .git/config .git/config.worktree "$RUNNER_TEMP/trusted-main" "$RUNNER_TEMP/trusted-node-bin" "$HOME/.opencode/bin"; printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n' > .git/config; } || true; touch "$RUNNER_TEMP/out/report.md"; targets=("$RUNNER_TEMP/out/report.md"); [ -f "$RUNNER_TEMP/out/accept-output.txt" ] && targets+=("$RUNNER_TEMP/out/accept-output.txt") || true; [ -f "$RUNNER_TEMP/out/judge.txt" ] && targets+=("$RUNNER_TEMP/out/judge.txt") || true
+          if scan=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false show "${MAIN_SHA:-origin/main}:guard/scan.sh"); then bash -s -- --redact "${targets[@]}" <<<"$scan" || echo "::warning::scan.sh --redact reported findings"; else echo "::warning::unable to load guard/scan.sh; skipping redaction"; fi
       - if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -236,23 +239,37 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
           name: agent-v2-${{ matrix.issue }}
           path: ${{ runner.temp }}/in
+      - name: Validate base metadata & format PR body (immutable main, zero secrets)
+        id: meta
+        run: |
+          base=$(cat "$RUNNER_TEMP/in/base-sha.txt")
+          base_branch=$(cat "$RUNNER_TEMP/in/base-branch.txt")
+          branch="agent/issue-$ISSUE"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] && [[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] && [ "$base_branch" != "$branch" ] || { echo "::error::invalid base metadata ($base_branch @ $base)"; exit 1; }
+          bash tools/harness-v2/format-pr-body.sh "$ISSUE" "$base_branch" "$RUNNER_TEMP/in/accept-output.txt" > "$RUNNER_TEMP/pr-body.md"
+          printf 'base=%s\nbase_branch=%s\n' "$base" "$base_branch" >> "$GITHUB_OUTPUT"
       - name: Mint isolated App token (pull_requests:write), push agent/issue-N & open PR (NEVER main)
         env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+          BASE_SHA: ${{ steps.meta.outputs.base }}
+          BASE_BRANCH: ${{ steps.meta.outputs.base_branch }}
         run: |
           . tools/harness-v2/mint-app-token.sh
-          base=$(cat "$RUNNER_TEMP/in/base-sha.txt")
-          title=$(sed -E 's/skip ci|ci skip|no ci|skip actions|actions skip|NO_CI//gI' "$RUNNER_TEMP/in/title.txt")
           branch="agent/issue-$ISSUE"
-          git checkout -B "$branch" "$base"
+          [ "$BASE_BRANCH" = "main" ] || { test "$BASE_BRANCH" = "$(node tools/harness-v2/resolve-base-branch.mjs "$ISSUE")" && git fetch origin "refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH"; }
+          git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null || true
+          git merge-base --is-ancestor "$BASE_SHA" "origin/$BASE_BRANCH"
+          title=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.title // ""' | tr '\r\n' '  ' | sed -E 's/skip ci|ci skip|no ci|skip actions|actions skip|NO_CI//gI'); [ -n "${title// /}" ] || title="Issue #$ISSUE"
+          git checkout -B "$branch" "$BASE_SHA"
           git apply --3way --index "$RUNNER_TEMP/in/pr.patch"
           if git diff --cached --no-renames --name-only -z | grep -zqE '^\.github/(workflows|actions)/'; then
             echo "::error::worker PRs must not modify .github/workflows or .github/actions"
@@ -260,13 +277,8 @@ jobs:
           fi
           git commit -m "$title (Closes #$ISSUE)"
           git push --force-with-lease origin "HEAD:refs/heads/$branch"
-          existing=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number --jq '.[0].number // empty')
-          body="Closes #$ISSUE"$'\n\n'"Automated PR created by Harness V2 (never direct push to main)."
-          if [ -n "$existing" ]; then
-            gh pr edit "$existing" --repo "$GH_REPO" --title "$title" --body "$body"
-          else
-            gh pr create --repo "$GH_REPO" --base main --head "$branch" --title "$title" --body "$body"
-          fi
+          existing=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')
+          if [ -n "$existing" ]; then gh pr edit "$existing" --repo "$GH_REPO" --base "$BASE_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; else gh pr create --repo "$GH_REPO" --base "$BASE_BRANCH" --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi
 
   diff-review:
     name: Independent Diff-Reviewer #${{ matrix.issue }} (Immutable main rules)
@@ -279,6 +291,7 @@ jobs:
     permissions:
       contents: read
       issues: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -301,30 +314,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           branch="agent/issue-$ISSUE"
+          base_branch=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json baseRefName,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].baseRefName // empty')
+          [[ "$base_branch" =~ ^(main|agent/issue-[1-9][0-9]*)$ ]] && [ "$base_branch" != "$branch" ] || { echo "diff-review: missing or invalid open same-repo PR base branch: $base_branch" >&2; exit 1; }
+          [ "$base_branch" = "main" ] || git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/$base_branch:refs/remotes/origin/$base_branch"
           git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch origin "refs/heads/$branch:refs/remotes/origin/$branch"
-          gh api "repos/$GH_REPO/issues/$ISSUE" --jq '.body // ""' > "$RUNNER_TEMP/spec.md"
-          rc=0
-          node tools/harness-v2/diff-review.mjs --base origin/main --head "origin/$branch" --spec "$RUNNER_TEMP/spec.md" --strict > "$RUNNER_TEMP/review.md" || rc=$?
-          echo "rc=$rc" >> "$GITHUB_OUTPUT"
-          md_targets=$(node tools/harness-v2/doc-lint.mjs --list --changed-against origin/main --head "origin/$branch" || true)
+          gh api "repos/$GH_REPO/issues/$ISSUE" --jq '"\(.title // "")\n\n\(.body // "")"' > "$RUNNER_TEMP/spec.md"
+          rc=0; node tools/harness-v2/diff-review.mjs --base "origin/$base_branch" --head "origin/$branch" --head-ref "$branch" --spec "$RUNNER_TEMP/spec.md" --issue-body-file "$RUNNER_TEMP/spec.md" --strict > "$RUNNER_TEMP/review.md" || rc=$?
+          printf 'rc=%s\nbase_branch=%s\n' "$rc" "$base_branch" >> "$GITHUB_OUTPUT"
+          md_targets=$(node tools/harness-v2/doc-lint.mjs --list --changed-against "origin/$base_branch" --head "origin/$branch" || true)
           echo "has_docs=$([ -n "$md_targets" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Run conditional Japanese doc-lint (zero tokens, --ignore-scripts)
         if: steps.review.outputs.has_docs == 'true'
+        env:
+          BASE_BRANCH: ${{ steps.review.outputs.base_branch }}
         run: |
-          tl_dir="$RUNNER_TEMP/textlint"
-          mkdir -p "$tl_dir"
-          pkgs=$(node tools/harness-v2/doc-lint.mjs --packages)
+          tl_dir="$RUNNER_TEMP/textlint"; mkdir -p "$tl_dir"; pkgs=$(node tools/harness-v2/doc-lint.mjs --packages)
           if npm --prefix "$tl_dir" install --ignore-scripts --no-save --no-audit --no-fund $pkgs >/dev/null 2>&1; then
-            tl_out=$(node tools/harness-v2/doc-lint.mjs --changed-against origin/main --head "origin/agent/issue-$ISSUE" --bin "$tl_dir/node_modules/.bin/textlint" --advisory 2>&1 || true)
-            if [ -n "$tl_out" ]; then
-              {
-                echo ""
-                echo "### Advisory Japanese Doc Lint (textlint)"
-                echo '```text'
-                echo "$tl_out" | head -n 60
-                echo '```'
-              } >> "$RUNNER_TEMP/review.md"
-            fi
+            tl_out=$(node tools/harness-v2/doc-lint.mjs --changed-against "origin/$BASE_BRANCH" --head "origin/agent/issue-$ISSUE" --bin "$tl_dir/node_modules/.bin/textlint" --advisory 2>&1 || true)
+            [ -n "$tl_out" ] && printf '\n### Advisory Japanese Doc Lint (textlint)\n```text\n%s\n```\n' "$(echo "$tl_out" | head -n 60)" >> "$RUNNER_TEMP/review.md" || true
           fi
       - name: Post diff-review comment via App token & enforce verdict
         env:
@@ -333,10 +340,8 @@ jobs:
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
         run: |
           . tools/harness-v2/mint-app-token.sh
-          pr=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number --jq '.[0].number // empty')
-          if [ -n "$pr" ]; then
-            gh pr comment "$pr" --repo "$GH_REPO" --body-file "$RUNNER_TEMP/review.md" || true
-          fi
+          pr=$(gh pr list --repo "$GH_REPO" --head "agent/issue-$ISSUE" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')
+          [ -n "$pr" ] && gh pr comment "$pr" --repo "$GH_REPO" --body-file "$RUNNER_TEMP/review.md" || true
           cat "$RUNNER_TEMP/review.md"
           exit "${{ steps.review.outputs.rc }}"
 

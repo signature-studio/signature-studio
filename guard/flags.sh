@@ -4,7 +4,8 @@
 #    while permitting pure net-zero in-place/rename identifier migrations (e.g. FLE_* -> SS_*).
 # 2) Uses --diff-filter=AMD (not AM) to also catch deletions of protected OPFS/guard/gating-test invariants.
 base=${1:?usage: guard/flags.sh BASE [HEAD]}; head=${2:-HEAD}
-diff=$(git diff --no-renames --unified=0 --diff-filter=AMD "$base" "$head" -- app/src lift/runtime lift/crates lift/harness) || { echo "flags: git diff が失敗した: $base $head" >&2; exit 1; }
+sgit() { GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=false -c core.quotePath=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"; }
+diff=$(sgit diff --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --no-renames --unified=0 --diff-filter=AMD "$base" "$head" -- app/src lift/runtime lift/crates lift/harness) || { echo "flags: git diff が失敗した: $base $head" >&2; exit 1; }
 cats=(
   'getenv[[:space:]]*\('
   '^[[:space:]]*#[[:space:]]*(ifdef|ifndef)|^[[:space:]]*#[[:space:]]*if[[:space:]]+(!?defined|[A-Z_]+)'
@@ -22,7 +23,7 @@ for re in "${cats[@]}"; do
   fi
 done
 # Check protected deletions (OPFS file explorer, guards, perf-gate, gating smoke/regression tests; memory.ts/storage-gate.ts/mount.ts were retired per L-103/L-106)
-del_files=$(git diff --name-only --diff-filter=D "$base" "$head" -- app/src/files ':(exclude)app/src/files/memory.ts' ':(exclude)app/src/files/storage-gate.ts' ':(exclude)app/src/files/mount.ts' guard tools/perf-gate tools/e2e/scenarios/smoke tools/e2e/scenarios/regression tools/e2e/judge.jq) || { echo "flags: git diff(D) が失敗した: $base $head" >&2; exit 1; }
+del_files=$(sgit diff --no-ext-diff --no-textconv --no-renames --name-only --diff-filter=D "$base" "$head" -- app/src/files ':(exclude)app/src/files/memory.ts' ':(exclude)app/src/files/storage-gate.ts' ':(exclude)app/src/files/mount.ts' guard tools/perf-gate tools/e2e/scenarios/smoke tools/e2e/scenarios/regression tools/e2e/judge.jq) || { echo "flags: git diff(D) が失敗した: $base $head" >&2; exit 1; }
 d=0
 if [ -n "$del_files" ]; then
   while IFS= read -r df; do

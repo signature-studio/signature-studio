@@ -65,7 +65,7 @@ select ──(対象が空なら終わり)──> start ──> extract ──> 
 
 ## 4. 作業ステップの中身
 
-1. 本文と題名を取る: `gh api repos/<repo>/issues/<番号>` の結果を `$RUNNER_TEMP/issue.json` に置き、本文を `task.md`、題名を `title.txt` に取り出す。
+1. 本文を取る: `gh api repos/<repo>/issues/<番号>` の結果を `$RUNNER_TEMP/issue.json` に置き、本文を `task.md` に取り出す（PR 題名は `open-pr` が信頼済み GitHub API から直接取得する）。
 2. 受け入れコマンドを取り出す: `node tools/task-accept.mjs < task.md > task-accept.md`。` ```accept ` ブロックが 1 つで中身が 1 行のときだけ成功。無ければ、理由を `out/judge.txt` に残して失敗する(report が Issue にコメントする)。
 3. 作業者のプロンプト: `AGENTS.md` + `---` + 「## タスク(Issue #番号)」+ 本文。本文以外の情報は渡さない。
 4. 作業者を 1 回動かす(opencode の導入・認証・起動は現行ステップのまま)。作業者ステップには token が無い。
