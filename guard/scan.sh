@@ -10,7 +10,7 @@ tdata='^lift/crates/[^/]+/tests/.+[.](rs|txt|tsv|hex)$'   # テストデータ�
 lockf='^ci/artifacts[.]lock$'   # ロックファイルのキー一覧。その 4 列目(ETag)は R2 の object の md5 で、識別子ではない(依頼者の承認)
 cfhost='[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com|[A-Za-z0-9-]+\.workers\.dev'
 pyword='(^|[^[:alnum:]_.-])python3?(\.[0-9]+)*(\.exe)?($|[^[:alnum:]_./\\-]|\\$)'
-mask='add-mask'   # 値を隠す命令(L-031)。ワークフローの中にだけ、規則として見る
+mask='add-mask'   # 値を隠す命令(L-031)。ただし L-112 により setup-opencode/action.yml 内の $oidc/$token マスク行のみ限定許可
 # L-104 Signature Studio 命名正規化 (Phase A+B): ゲスト PE 境界の allowlist に干渉せず、製品所有の旧 FL 識別子・ファイル名を再導入させない
 flname='fl-studio-web|fl-web-(assets|cache|artifacts)|fl\.cabbagelettuce\.com|FL Studio [Ww]eb|FL Studio asks:|\.flpack([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(fl-Oz|fl-engine-Oz|fl-engine|fl-render|fl-asset(-write)?|fl-probe-|data-fl-webview2|__flWorker|emscripten-fruity-v1|flpack1|flseedp1|FLSEEDP1|FLPK|fle-out|fle-open-url|fleAudioSab|FL_ASSETS_DIR|FL_PERF_LOG|flengine6\.wasm|extract-fl\.mjs|fl-installer|FruityEngine|FruityOptions|FruityHints|--fruity-hints|lastFle|PERF_EXIT_LAST_FLE_MAX|fle_[A-Za-z0-9_]+|FLE_[A-Z0-9_]+|fe-(build|decode|interp|pe|rt-rust|wasmgen)|fe_(build|decode|interp|pe|rt_rust|wasmgen)|--fle-args|rust-fe-build)([^A-Za-z0-9_]|$)|/fl/(state|cache|license)([^A-Za-z0-9_]|$)|fle: restart-requested|(["'"'"'`^]|\[err\] )fruity: '
 flname_path='(^|/)(fle_|fe-|fruity|extract-fl|fl-installer)'
@@ -60,7 +60,12 @@ for f in "${files[@]}"; do
   # テスト用の機械語・ピクセルデータは、32 桁の 16 進を多く含み、識別子ではない。テスト外の場所では、今まで通り検査する
   [[ "$f" =~ $tdata ]] || while read -r l; do rep cfhex "$f:$l"; done < <(cfhex_src "$f" | grep -nE -- "$cfhex" | cut -d: -f1)
   while read -r l; do rep cfhost "$f:$l"; done < <(grep -nE -- "$cfhost" "$f" | cut -d: -f1)
-  case "$f" in .github/workflows/*|.github/actions/*) while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;; esac
+  case "$f" in
+    .github/actions/setup-opencode/action.yml)
+      while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | grep -vE '^[0-9]+:[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token)"[[:space:]]*$' | cut -d: -f1) ;;
+    .github/workflows/*|.github/actions/*)
+      while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;;
+  esac
   case "$f" in spec/*|pm-work/*|*.md) ;; *)
     while read -r l; do rep wranglergen "$f:$l"; done < <({ grep -nE -- "$wg_redir" "$f"; grep -nE -- "$wg_tee" "$f"; grep -nE -- "$wg_inplace" "$f"; grep -nE -- "$wg_dd" "$f"; grep -nE -- "$wg_lastarg" "$f"; sed -E "s/$wg_read//g" "$f" | grep -nE -- "$wg_js" | grep -E -- "$wb"; } | cut -d: -f1 | sort -un) ;;
   esac

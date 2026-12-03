@@ -52,11 +52,27 @@ done
 { cat "$L/good-app.yml"; printf '    permissions:\n      checks: write\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: checks: write permission fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 { cat "$L/good-app.yml"; printf '    permissions: write-all\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: permissions: write-all fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 { cat "$L/good-app.yml"; printf '    permissions: { contents: write }\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: flow-style permissions write fails (L-109)" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+{ cat "$L/good-app.yml"; printf '    permissions:\n      id-token: write\n'; } > "$L/w/app-ci.yml"; ok "deploy-lint: id-token: write in app-ci.yml fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 cp "$L/good-agent.yml" "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 branch push passes" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 0
+{ printf 'permissions:\n  contents: read\n  id-token: write\n'; cat "$L/good-agent.yml"; } > "$L/a/agent-v2.yml"; ok "deploy-lint: workflow-level id-token: write in agent-v2.yml fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
+{ cat "$L/good-agent.yml"; printf '    permissions: { id-token: write }\n'; } > "$L/a/agent-v2.yml"; ok "deploy-lint: flow-style id-token: write in agent-v2.yml fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
+{ cat "$L/good-agent.yml"; printf '  open-pr:\n    runs-on: ubuntu-latest\n    permissions:\n      id-token: write\n    steps:\n      - run: true\n'; } > "$L/a/agent-v2.yml"; ok "deploy-lint: job-level id-token: write on non-worker job fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
+{ cat "$L/good-agent.yml"; printf '    permissions:\n      contents: read\n      id-token: write\n'; } > "$L/a/agent-v2.yml"; ok "deploy-lint: job-level id-token: write on agent-v2 worker passes" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 0
+mkdir -p "$L/act/setup-r2" "$L/act/setup-opencode"
+printf 'name: r2\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo "::add-mask::$token"\n' > "$L/act/setup-r2/action.yml"
+ok "deploy-lint: add-mask in non-setup-opencode action fails" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-r2/action.yml")" 1
+printf 'name: oc\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo "::add-mask::$ACCOUNT_ID"\n' > "$L/act/setup-opencode/action.yml"
+ok "deploy-lint: arbitrary add-mask in setup-opencode fails" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-opencode/action.yml")" 1
+printf 'name: oc\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        echo "::add-mask::$oidc"\n        echo "::add-mask::$token"\n' > "$L/act/setup-opencode/action.yml"
+ok "deploy-lint: OIDC token add-mask in setup-opencode passes" "$(rc bash "$g/deploy-lint.sh" "$L/act/setup-opencode/action.yml")" 0
 { cat "$L/good-agent.yml"; echo "      - run: git push origin HEAD:main"; } > "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 direct push to main fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
 cp "$L/good-app.yml" "$L/x/unknown.yml"; ok "deploy-lint: unknown workflow name fails" "$(rc bash "$g/deploy-lint.sh" "$L/x/unknown.yml")" 1
 ok "deploy-lint: actual repo app-ci.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/app-ci.yml")" 0
 ok "deploy-lint: actual repo setup-r2 action.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/actions/setup-r2/action.yml")" 0
+ok "deploy-lint: actual repo setup-opencode action.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/actions/setup-opencode/action.yml")" 0
+ok "deploy-lint: actual repo agent-v2.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/agent-v2.yml")" 0
+ok "deploy-lint: actual repo pr-review.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/pr-review.yml")" 0
+ok "deploy-lint: actual repo pm-triage.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/pm-triage.yml")" 0
 
 # 2. scan.sh tests (vendor, cfhex, cfhost, python, mask, wranglergen, --redact)
 mkdir -p "$T/app" "$T/app/src" "$T/lift/crates/ss-lift/tests" "$T/.github/workflows" "$T/tools" "$T/spec" "$T/pm-work"
@@ -70,6 +86,10 @@ printf 'const id = "%s";\n' "$hx" > "$T/app/src/x.ts"; ( cd "$T" && ok "scan: cf
 printf 'let data = "%s";\n' "$hx" > "$T/lift/crates/ss-lift/tests/x.rs"; ( cd "$T" && ok "scan: cfhex allowed in crate tests/*.rs" "$(rc bash "$g/scan.sh" lift/crates/ss-lift/tests/x.rs)" 0 )
 printf 'let _ = Command::new("python3");\n' > "$T/lift/crates/ss-lift/tests/py.rs"; ( cd "$T" && ok "scan: python allowed in crate verification tests/*.rs" "$(rc bash "$g/scan.sh" lift/crates/ss-lift/tests/py.rs)" 0 )
 printf 'run: echo "::add-mask::a"\n' > "$T/.github/workflows/mk.yml"; ( cd "$T" && ok "scan: add-mask detected in workflows" "$(rc bash "$g/scan.sh" .github/workflows/mk.yml)" 1 )
+mkdir -p "$T/.github/actions/setup-r2" "$T/.github/actions/setup-opencode"
+printf 'run: echo "::add-mask::$token"\n' > "$T/.github/actions/setup-r2/action.yml"; ( cd "$T" && ok "scan: add-mask detected in non-setup-opencode action" "$(rc bash "$g/scan.sh" .github/actions/setup-r2/action.yml)" 1 )
+printf '        echo "::add-mask::$ACCOUNT_ID"\n' > "$T/.github/actions/setup-opencode/action.yml"; ( cd "$T" && ok "scan: arbitrary add-mask detected in setup-opencode" "$(rc bash "$g/scan.sh" .github/actions/setup-opencode/action.yml)" 1 )
+printf '        echo "::add-mask::$oidc"\n        echo "::add-mask::$token"\n' > "$T/.github/actions/setup-opencode/action.yml"; ( cd "$T" && ok "scan: OIDC token add-mask allowed in setup-opencode" "$(rc bash "$g/scan.sh" .github/actions/setup-opencode/action.yml)" 0 )
 printf 'cat <<EOT > app/wrangler.jsonc\n' > "$T/tools/w.txt"; ( cd "$T" && ok "scan: wrangler write detected" "$(rc bash "$g/scan.sh" tools/w.txt)" 1 )
 printf 'const t = readFileSync("app/wrangler.jsonc");\n' > "$T/tools/r.txt"; ( cd "$T" && ok "scan: wrangler read allowed" "$(rc bash "$g/scan.sh" tools/r.txt)" 0 )
 # L-107 zero-copy rendering guard checks

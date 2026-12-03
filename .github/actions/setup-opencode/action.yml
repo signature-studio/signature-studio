@@ -1,8 +1,8 @@
 name: Setup Pinned OpenCode CLI
-description: Installs checksum-verified OpenCode CLI and imports standalone auth without storing plaintext secrets in workspace.
+description: Installs checksum-verified OpenCode CLI and authenticates to OpenCode Console via GitHub Actions OIDC.
 inputs:
-  opencode-auth-json:
-    description: JSON credential payload for opencode auth import
+  client-id:
+    description: OpenCode Console OIDC client ID
     required: true
 runs:
   using: composite
@@ -15,8 +15,30 @@ runs:
         tar -xzf "$RUNNER_TEMP/cli.tgz" -C "$RUNNER_TEMP"
         install -D -m 755 "$RUNNER_TEMP/package/bin/opencode" "$HOME/.opencode/bin/opencode"
         echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-    - name: Import standalone opencode auth
+    - name: Sign in to OpenCode via OIDC
       shell: bash
       env:
-        OPENCODE_AUTH_JSON: ${{ inputs.opencode-auth-json }}
-      run: printf '%s' "$OPENCODE_AUTH_JSON" | "$HOME/.opencode/bin/opencode" auth import --standalone
+        AUDIENCE: https://opencode.ai/console
+        OPENCODE_OIDC_CLIENT_ID: ${{ inputs.client-id }}
+      run: |
+        set -euo pipefail
+        [ -n "${OPENCODE_OIDC_CLIENT_ID:-}" ] || { echo "setup-opencode: missing client-id (OPENCODE_OIDC_CLIENT_ID)" >&2; exit 1; }
+        [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || { echo "setup-opencode: missing GitHub OIDC request environment (id-token: write required)" >&2; exit 1; }
+        case "$ACTIONS_ID_TOKEN_REQUEST_URL" in https://*) ;; *) echo "setup-opencode: ACTIONS_ID_TOKEN_REQUEST_URL must use https://" >&2; exit 1 ;; esac
+        [ -n "${GITHUB_ENV:-}" ] || { echo "setup-opencode: missing GITHUB_ENV" >&2; exit 1; }
+        oidc_resp=$(jq -rn '"oauth2-bearer = " + (env.ACTIONS_ID_TOKEN_REQUEST_TOKEN | tojson)' | curl --fail --silent --show-error --connect-timeout 15 --max-time 30 \
+          --config - \
+          --get --data-urlencode "audience=$AUDIENCE" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL")
+        oidc=$(jq -er '.value | select(type == "string" and length > 0 and . != "null" and (test("[\r\n]") | not))' <<<"$oidc_resp")
+        echo "::add-mask::$oidc"
+        unset oidc_resp
+        token_resp=$(OIDC_SUBJECT_TOKEN="$oidc" jq -rn '"data-urlencode = " + ("client_id=" + env.OPENCODE_OIDC_CLIENT_ID | tojson), "data-urlencode = " + ("subject_token=" + env.OIDC_SUBJECT_TOKEN | tojson)' | curl --fail --silent --show-error --connect-timeout 15 --max-time 30 \
+          --config - \
+          https://opencode.ai/console/auth/oauth/token \
+          --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+          --data-urlencode subject_token_type=urn:ietf:params:oauth:token-type:jwt)
+        token=$(jq -er '.access_token | select(type == "string" and length > 0 and . != "null" and (test("[\r\n]") | not))' <<<"$token_resp")
+        echo "::add-mask::$token"
+        unset token_resp oidc
+        printf 'OPENCODE_API_KEY=%s\n' "$token" >> "$GITHUB_ENV"

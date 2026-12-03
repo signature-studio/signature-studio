@@ -3528,7 +3528,10 @@ test('run-dependabot-bundle-verify.sh strips secrets/R2/Cloudflare env and valid
       GH_REVIEW_APP_CLIENT_ID: 'leak-rev-id',
       GH_REVIEW_APP_PEM: 'leak-rev-pem',
       APP_PRIVATE_KEY: 'leak-priv-key',
-      OPENCODE_AUTH_JSON: 'leak-opencode',
+      OPENCODE_API_KEY: 'leak-opencode-key',
+      OPENCODE_OIDC_CLIENT_ID: 'leak-opencode-cid',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'leak-oidc-tok',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.invalid',
       AWS_ACCESS_KEY_ID: 'leak-aws-id',
       AWS_SECRET_ACCESS_KEY: 'leak-aws-sec',
       AWS_REGION: 'auto',
@@ -4276,6 +4279,131 @@ if (specIdx !== -1 && args[specIdx + 1]) {
     });
     assert.equal(depPrRes.status, 0, `dependabot PR run-tier0 failed: ${depPrRes.stderr}`);
     assert.equal(fs.readFileSync(diffReviewSpecCopy, 'utf8'), '');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('setup-opencode OIDC step masks oidc/token, writes OPENCODE_API_KEY, and fails closed on missing/invalid inputs', () => {
+  const actionYml = fs.readFileSync(path.join(repo, '.github/actions/setup-opencode/action.yml'), 'utf8');
+  const m = /name:\s*Sign in to OpenCode via OIDC[\s\S]*?run:\s*\|\n([\s\S]+)$/.exec(actionYml);
+  assert.ok(m, 'Sign in to OpenCode via OIDC run block not found');
+  const stepScript = m[1].replace(/^ {8}/gm, '');
+
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-oidc-step-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const logFile = path.join(tmp, 'curl.log');
+    const stdinLog = path.join(tmp, 'curl-stdin.log');
+    fs.writeFileSync(
+      path.join(binDir, 'curl'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${logFile}"
+cat >> "${stdinLog}"
+printf -- '---\\n' >> "${stdinLog}"
+if [[ "$*" == *"https://opencode.ai/console/auth/oauth/token"* ]]; then
+  [ "\${MOCK_TOKEN_RC:-0}" -eq 0 ] || exit "\${MOCK_TOKEN_RC}"
+  printf '%s' "\${MOCK_TOKEN_BODY:-}"
+else
+  [ "\${MOCK_OIDC_RC:-0}" -eq 0 ] || exit "\${MOCK_OIDC_RC}"
+  printf '%s' "\${MOCK_OIDC_BODY:-}"
+fi
+`,
+      { mode: 0o755 },
+    );
+
+    const runStep = (envOverrides = {}) => {
+      const ghEnv = path.join(tmp, `gh-env-${Math.random().toString(16).slice(2)}`);
+      fs.writeFileSync(ghEnv, '');
+      fs.rmSync(logFile, { force: true });
+      fs.rmSync(stdinLog, { force: true });
+      const res = spawnSync('bash', ['-c', stepScript], {
+        encoding: 'utf8',
+        env: {
+          PATH: `${binDir}:${process.env.PATH}`,
+          AUDIENCE: 'https://opencode.ai/console',
+          OPENCODE_OIDC_CLIENT_ID: 'cid_test_123',
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-bearer-tok',
+          ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example.test/token?api-version=2.0',
+          GITHUB_ENV: ghEnv,
+          MOCK_OIDC_BODY: JSON.stringify({ value: 'hdr.payload.sig' }),
+          MOCK_TOKEN_BODY: JSON.stringify({ access_token: 'oc_access_token_xyz' }),
+          ...envOverrides,
+        },
+      });
+      const envOut = fs.readFileSync(ghEnv, 'utf8');
+      const curlCalls = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean) : [];
+      const curlStdin = fs.existsSync(stdinLog) ? fs.readFileSync(stdinLog, 'utf8').split('---\n').filter(Boolean) : [];
+      return { res, envOut, curlCalls, curlStdin };
+    };
+
+    // Happy path: credentials passed strictly via stdin --config - (zero secrets in argv)
+    const okRun = runStep();
+    assert.equal(okRun.res.status, 0, `OIDC step failed: ${okRun.res.stderr}`);
+    assert.equal(okRun.envOut, 'OPENCODE_API_KEY=oc_access_token_xyz\n');
+    assert.equal(okRun.res.stdout, '::add-mask::hdr.payload.sig\n::add-mask::oc_access_token_xyz\n');
+    assert.equal(okRun.curlCalls.length, 2);
+    assert.equal(okRun.curlCalls[0].includes('req-bearer-tok'), false, 'request token must not appear in curl argv');
+    assert.match(okRun.curlCalls[0], /--config -/);
+    assert.match(okRun.curlCalls[0], /--get --data-urlencode audience=https:\/\/opencode\.ai\/console/);
+    assert.match(okRun.curlStdin[0], /^oauth2-bearer = "req-bearer-tok"\n$/);
+    assert.equal(okRun.curlCalls[1].includes('hdr.payload.sig'), false, 'OIDC JWT must not appear in curl argv');
+    assert.equal(okRun.curlCalls[1].includes('cid_test_123'), false, 'client_id must not appear in curl argv');
+    assert.match(okRun.curlCalls[1], /--config -/);
+    assert.match(okRun.curlCalls[1], /https:\/\/opencode\.ai\/console\/auth\/oauth\/token/);
+    assert.match(okRun.curlCalls[1], /grant_type=urn:ietf:params:oauth:grant-type:token-exchange/);
+    assert.match(okRun.curlCalls[1], /subject_token_type=urn:ietf:params:oauth:token-type:jwt/);
+    assert.match(okRun.curlStdin[1], /data-urlencode = "client_id=cid_test_123"/);
+    assert.match(okRun.curlStdin[1], /data-urlencode = "subject_token=hdr\.payload\.sig"/);
+
+    // Fail-closed cases: none may write anything to GITHUB_ENV
+    const badCases = [
+      { label: 'empty client-id', env: { OPENCODE_OIDC_CLIENT_ID: '' } },
+      { label: 'missing request token', env: { ACTIONS_ID_TOKEN_REQUEST_TOKEN: '' } },
+      { label: 'missing request url', env: { ACTIONS_ID_TOKEN_REQUEST_URL: '' } },
+      { label: 'non-https request url', env: { ACTIONS_ID_TOKEN_REQUEST_URL: 'http://oidc.example.test/token' } },
+      { label: 'oidc curl failure', env: { MOCK_OIDC_RC: '22' } },
+      { label: 'oidc null value', env: { MOCK_OIDC_BODY: JSON.stringify({ value: null }) } },
+      { label: 'oidc literal null string', env: { MOCK_OIDC_BODY: JSON.stringify({ value: 'null' }) } },
+      { label: 'oidc empty value', env: { MOCK_OIDC_BODY: JSON.stringify({ value: '' }) } },
+      { label: 'oidc multiline value', env: { MOCK_OIDC_BODY: JSON.stringify({ value: 'a\nb' }) } },
+      { label: 'token curl failure', env: { MOCK_TOKEN_RC: '22' } },
+      { label: 'token null access_token', env: { MOCK_TOKEN_BODY: JSON.stringify({ access_token: null }) } },
+      { label: 'token literal null string', env: { MOCK_TOKEN_BODY: JSON.stringify({ access_token: 'null' }) } },
+      { label: 'token empty access_token', env: { MOCK_TOKEN_BODY: JSON.stringify({ access_token: '' }) } },
+      { label: 'token multiline access_token', env: { MOCK_TOKEN_BODY: JSON.stringify({ access_token: 'tok\nEVIL=1' }) } },
+    ];
+    for (const c of badCases) {
+      const r = runStep(c.env);
+      assert.notEqual(r.res.status, 0, `${c.label} must fail closed`);
+      assert.equal(r.envOut, '', `${c.label} must not write GITHUB_ENV`);
+    }
+
+    // Verify exec env -u re-exec wipes OIDC request vars from BOTH /proc/self/environ AND parent step /proc/$PPID/environ
+    const probeScript = path.join(tmp, 'step-reexec.sh');
+    fs.writeFileSync(
+      probeScript,
+      `[ -z "\${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}\${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
+bash -c '
+  tr "\\0" "\\n" < /proc/self/environ | grep -E "^ACTIONS_ID_TOKEN_REQUEST_(TOKEN|URL)=" && exit 10 || true
+  tr "\\0" "\\n" < /proc/$PPID/environ | grep -E "^ACTIONS_ID_TOKEN_REQUEST_(TOKEN|URL)=" && exit 11 || true
+  printf "clean:%s" "\${OPENCODE_API_KEY:-}"
+'
+`,
+    );
+    const probeRes = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', probeScript], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'leaked-oidc-req-token',
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example.test/idtoken',
+        OPENCODE_API_KEY: 'oc_live_tok',
+      },
+    });
+    assert.equal(probeRes.status, 0, `re-exec /proc/$PPID/environ scrub failed: ${probeRes.stderr}`);
+    assert.equal(probeRes.stdout, 'clean:oc_live_tok');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
