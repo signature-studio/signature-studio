@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # guard/deploy-lint.sh [FILE] : Strict GitHub Workflow Policy & Harness V2 workflow/action lint.
 # Enforces across all workflows (.github/workflows/*.yml) and Composite Actions (.github/actions/*/action.yml):
-# - Allowed events ONLY (push, pull_request, pull_request_review, issues, issue_comment, projects_v2_item).
+# - Allowed events ONLY (push, pull_request, pull_request_review, issues, issue_comment, projects_v2_item, plus merge_group in app-ci.yml & engine-build.yml only).
 # - ZERO workflow_run, workflow_dispatch, workflow_call, schedule, or pull_request_target.
 # - ZERO reusable workflow calls (`uses: .../.github/workflows/...`).
 # - 100% immutable action pinning: either inherently-pinned local Composite Action (`$/...`),
@@ -32,6 +32,9 @@ else
 fi
 grep -nE '^[[:space:]]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)[[:space:]]*:' "$f" >/dev/null && chk "禁止イベント(workflow_run/workflow_dispatch/workflow_call/schedule/pull_request_target)を含んでいる"
 grep -nE '^[[:space:]]*on:[[:space:]]*\[?[^#]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)' "$f" >/dev/null && chk "on: 行に禁止イベントを含んでいる"
+if [ "$bn" != "app-ci.yml" ] && [ "$bn" != "engine-build.yml" ]; then
+  grep -nE '^[[:space:]]*merge_group[[:space:]]*:|^[[:space:]]*on:[[:space:]]*\[?[^#]*\bmerge_group\b' "$f" >/dev/null && chk "merge_group イベントは app-ci.yml と engine-build.yml のみ許可"
+fi
 grep -nE '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*.*[.]github/workflows/' "$f" >/dev/null && chk "reusable workflow (workflow_call) 呼び出しは禁止(Composite Action のみ)"
 PERMS='actions|attestations|checks|contents|deployments|issues|models|packages|pages|pull-requests|repository-projects|security-events|statuses'
 grep -nE "^[[:space:]]+(${PERMS})[[:space:]]*:[[:space:]]*['\"]?write(['\"]|[[:space:]#},]|$)|^[[:space:]]*permissions[[:space:]]*:[[:space:]]*(['\"]?write-all(['\"]|[[:space:]#]|$)|\{[^}]*(${PERMS}|id-token)[[:space:]]*:[[:space:]]*['\"]?write(['\"]|[[:space:]#},]))" "$f" >/dev/null && chk "github.token への write 権限付与は禁止(L-109: App トークンを使う)"

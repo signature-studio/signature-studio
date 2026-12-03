@@ -39,6 +39,8 @@ jobs:
 Y
 pad "$L/good-app.yml" 169 "$L/w/app-ci.yml"; ok "deploy-lint: app-ci.yml 180 lines passes" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 0
 pad "$L/good-app.yml" 170 "$L/w/app-ci.yml"; ok "deploy-lint: app-ci.yml 181 lines fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
+awk '/^jobs:/ { print "  merge_group:\n    types:\n      - checks_requested" } { print }' "$L/good-app.yml" > "$L/w/app-ci.yml"; ok "deploy-lint: merge_group under on: in app-ci.yml passes" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 0
+awk '/^jobs:/ { print "  merge_group:\n    types:\n      - checks_requested" } { print }' "$L/good-agent.yml" > "$L/a/agent-v2.yml"; ok "deploy-lint: merge_group under on: in non-CI workflow fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
 { cat "$L/good-app.yml"; echo "      - run: echo '[skip ci]'"; } > "$L/w/app-ci.yml"; ok "deploy-lint: [skip ci] fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 { cat "$L/good-app.yml"; echo "      - run: echo '::add-mask::x'"; } > "$L/w/app-ci.yml"; ok "deploy-lint: add-mask fails" "$(rc bash "$g/deploy-lint.sh" "$L/w/app-ci.yml")" 1
 for ev in workflow_run workflow_dispatch workflow_call schedule pull_request_target; do
@@ -68,6 +70,7 @@ ok "deploy-lint: OIDC token add-mask in setup-opencode passes" "$(rc bash "$g/de
 { cat "$L/good-agent.yml"; echo "      - run: git push origin HEAD:main"; } > "$L/a/agent-v2.yml"; ok "deploy-lint: agent-v2 direct push to main fails" "$(rc bash "$g/deploy-lint.sh" "$L/a/agent-v2.yml")" 1
 cp "$L/good-app.yml" "$L/x/unknown.yml"; ok "deploy-lint: unknown workflow name fails" "$(rc bash "$g/deploy-lint.sh" "$L/x/unknown.yml")" 1
 ok "deploy-lint: actual repo app-ci.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/app-ci.yml")" 0
+ok "deploy-lint: actual repo engine-build.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/engine-build.yml")" 0
 ok "deploy-lint: actual repo setup-r2 action.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/actions/setup-r2/action.yml")" 0
 ok "deploy-lint: actual repo setup-opencode action.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/actions/setup-opencode/action.yml")" 0
 ok "deploy-lint: actual repo agent-v2.yml passes" "$(rc bash "$g/deploy-lint.sh" "$here/../.github/workflows/agent-v2.yml")" 0

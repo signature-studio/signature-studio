@@ -146,8 +146,15 @@ export function detectPrScope(files = []) {
     (p) =>
       p.startsWith('lift/') ||
       p.startsWith('ci/') ||
+      p.startsWith('inputs/') ||
+      p.startsWith('app/scripts/') ||
+      p.startsWith('app/src/bundle/') ||
+      /^tools\/installer-[^/]+\.mjs$/.test(p) ||
+      p.startsWith('tools/external-inputs/') ||
+      p.startsWith('tools/plugin-layout/') ||
       p === '.github/workflows/engine-build.yml' ||
-      p.startsWith('.github/actions/'),
+      p.startsWith('.github/actions/') ||
+      /^tools\/harness-v2\/(?:run-engine-|extract-).*\.sh$/.test(p),
   );
   const appOrHarnessChanged = names.some(
     (p) =>
@@ -229,6 +236,7 @@ export function isCodeQlCheck(name = '') {
 
 export function extractEnforcedBranchChecks(branchRules = []) {
   let hasCodeScanningCodeQl = false;
+  let hasMergeQueue = false;
   const requiredContexts = new Set();
   for (const rule of branchRules) {
     if (rule?.type === 'code_scanning') {
@@ -240,14 +248,28 @@ export function extractEnforcedBranchChecks(branchRules = []) {
       for (const chk of rule?.parameters?.required_status_checks ?? []) {
         if (chk?.context) requiredContexts.add(String(chk.context));
       }
+    } else if (rule?.type === 'merge_queue') {
+      hasMergeQueue = true;
     }
   }
-  return { hasCodeScanningCodeQl, requiredContexts };
+  return { hasCodeScanningCodeQl, hasMergeQueue, requiredContexts };
 }
 
 export function isAutoMergeCheck(name = '', selfCheckName = '') {
   if (selfCheckName && name === selfCheckName) return true;
   return String(name).startsWith('Auto-Merge Gate');
+}
+
+export function isNonBlockingPreviewCheck(name = '') {
+  return String(name).startsWith('Deploy PR Worker Preview');
+}
+
+export function buildMergeCommandArgs({ prNum, repo, headSha, action, hasMergeQueue = false }) {
+  if (action !== 'merge-now' && action !== 'arm-auto') return null;
+  if (hasMergeQueue || action === 'arm-auto') {
+    return ['pr', 'merge', String(prNum), '--repo', repo, '--auto', '--merge', '--match-head-commit', headSha];
+  }
+  return ['pr', 'merge', String(prNum), '--repo', repo, '--merge', '--match-head-commit', headSha];
 }
 
 export function evaluateAutoMerge({
@@ -258,10 +280,12 @@ export function evaluateAutoMerge({
   externalCheckRuns = [],
   selfCheckName = '',
   enforcedChecks = null,
+  mergeQueueLookupFailed = false,
 }) {
   const state = String(pr.state ?? '').toLowerCase();
   if (state !== 'open') return { action: 'skip', reason: `PR state is ${state}` };
   if (pr.draft) return { action: 'skip', reason: 'PR is draft' };
+  if (pr.mergeQueueEntry != null) return { action: 'skip', reason: 'PR is already in merge queue' };
   const baseRef = String(pr.base?.ref ?? '');
   if (baseRef !== 'main') return { action: 'skip', reason: `base ref is ${baseRef} (not main)` };
   const headRepo = String(pr.head?.repo?.full_name ?? '');
@@ -309,9 +333,14 @@ export function evaluateAutoMerge({
   const pendingNonCodeQl = [];
   const pendingCodeQl = [];
 
+  let sawCodeQlSummary = false;
   for (const runMap of [latest, externalLatest]) {
     for (const [name, run] of runMap.entries()) {
       if (isAutoMergeCheck(name, selfCheckName)) continue;
+      if (isNonBlockingPreviewCheck(name) && !enforcedChecks?.requiredContexts?.has(name)) continue;
+      if (runMap === latest && String(name).trim().toLowerCase() === 'codeql') {
+        sawCodeQlSummary = true;
+      }
       if (run.status !== 'completed') {
         if (isCodeQlCheck(name)) {
           const enforced =
@@ -327,6 +356,10 @@ export function evaluateAutoMerge({
         failing.push(`${name}=${run.conclusion}`);
       }
     }
+  }
+
+  if (enforcedChecks?.hasCodeScanningCodeQl && !sawCodeQlSummary) {
+    pendingCodeQl.push('CodeQL');
   }
 
   for (const ctx of enforcedChecks?.requiredContexts ?? []) {
@@ -390,20 +423,31 @@ export function evaluateAutoMerge({
     };
   }
 
+  const hasMergeQueue = Boolean(enforcedChecks.hasMergeQueue);
+  if (hasMergeQueue && mergeQueueLookupFailed) {
+    return {
+      action: 'wait',
+      reason: 'waiting: mergeQueueEntry lookup unavailable (fail-closed; re-run auto-merge job to retry)',
+    };
+  }
   if (pendingCodeQl.length > 0) {
     return {
       action: 'arm-auto',
       reason: `all CI + E2E + Perf + LLM Review gates passed; arming auto-merge for pending CodeQL (${pendingCodeQl.join(', ')})`,
       approvedBy,
       scope,
+      hasMergeQueue,
     };
   }
 
   return {
     action: 'merge-now',
-    reason: 'all required CI, E2E, Perf Gate, CodeQL, and LLM Review checks passed',
+    reason: hasMergeQueue
+      ? 'all required CI, E2E, Perf Gate, CodeQL, and LLM Review checks passed; enabling auto-merge for merge queue'
+      : 'all required CI, E2E, Perf Gate, CodeQL, and LLM Review checks passed',
     approvedBy,
     scope,
+    hasMergeQueue,
   };
 }
 
@@ -474,6 +518,24 @@ function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha) {
   return jobs;
 }
 
+function fetchPrMergeQueueEntry(repo, prNum) {
+  const [owner, name] = String(repo).split('/');
+  if (!owner || !name) return null;
+  const raw = gh([
+    'api',
+    'graphql',
+    '-F',
+    `owner=${owner}`,
+    '-F',
+    `name=${name}`,
+    '-F',
+    `number=${Number(prNum)}`,
+    '-f',
+    'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){mergeQueueEntry{id state position}}}}',
+  ]);
+  return JSON.parse(raw)?.data?.repository?.pullRequest?.mergeQueueEntry ?? null;
+}
+
 function main(argv) {
   const [cmd, prNum, headSha, selfCheckName = ''] = argv;
   if (cmd !== 'check-and-merge' || !prNum || !headSha) {
@@ -508,6 +570,23 @@ function main(argv) {
     }
   }
 
+  let mergeQueueLookupFailed = false;
+  if (enforcedChecks?.hasMergeQueue && pr.mergeQueueEntry === undefined) {
+    let fetched = false;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        pr.mergeQueueEntry = fetchPrMergeQueueEntry(repo, prNum);
+        fetched = true;
+        break;
+      } catch (err) {
+        process.stderr.write(
+          `auto-merge-gate: failed to read mergeQueueEntry for PR #${prNum} (attempt ${attempt}/2): ${err?.message ?? err}\n`,
+        );
+      }
+    }
+    if (!fetched) mergeQueueLookupFailed = true;
+  }
+
   const decision = evaluateAutoMerge({
     pr,
     files,
@@ -516,13 +595,19 @@ function main(argv) {
     externalCheckRuns: fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha),
     selfCheckName,
     enforcedChecks,
+    mergeQueueLookupFailed,
   });
   console.log(JSON.stringify(decision, null, 2));
 
-  if (decision.action === 'merge-now') {
-    gh(['pr', 'merge', String(prNum), '--repo', repo, '--merge', '--match-head-commit', headSha]);
-  } else if (decision.action === 'arm-auto') {
-    gh(['pr', 'merge', String(prNum), '--repo', repo, '--auto', '--merge', '--match-head-commit', headSha]);
+  const mergeArgs = buildMergeCommandArgs({
+    prNum,
+    repo,
+    headSha,
+    action: decision.action,
+    hasMergeQueue: Boolean(decision.hasMergeQueue),
+  });
+  if (mergeArgs) {
+    gh(mergeArgs);
   }
   return 0;
 }

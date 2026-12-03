@@ -2,10 +2,7 @@ name: Run Tier-1 Performance Regression Gate (L-105)
 description: Restores cached engine bundle & demo projects, executes tools/perf-gate/run.mjs (P1/P2/P3 + ss-interp + CPU calibration), posts Markdown summary, and uploads perf-gate JSON artifact.
 inputs:
   bundle-key:
-    description: Primary R2 cache key for engine bundle
-    required: true
-  bundle-restore-keys:
-    description: Optional fallback restore-keys prefix for engine bundle
+    description: Optional R2 cache key for engine bundle (defaults to complete exact engine-bundle hash)
     required: false
     default: ""
   app-dist-artifact:
@@ -30,8 +27,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/out-app/bundle
-        key: ${{ inputs.bundle-key }}
-        restore-keys: ${{ inputs.bundle-restore-keys }}
+        key: ${{ inputs.bundle-key || format('engine-bundle-{0}', hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh')) }}
         fail-on-cache-miss: true
     - name: Overlay freshly built app/dist artifact
       uses: actions/download-artifact@v7.0.0
@@ -53,6 +49,15 @@ runs:
       run: |
         mkdir -p lift/out-app/host/resources/Data
         cp -a "lift/out-app/host-extra/resources/Data/Demo projects" lift/out-app/host/resources/Data/
+    - name: Cache npm downloads (app + e2e)
+      uses: runs-on/cache@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: ~/.npm
+        key: npm-e2e-${{ hashFiles('app/package-lock.json', 'tools/e2e/package-lock.json') }}
+        restore-keys: npm-e2e-
     - name: Cache Playwright Chromium browser
       id: pw-cache
       uses: runs-on/cache@v5.0.7

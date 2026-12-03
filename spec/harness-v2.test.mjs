@@ -63,6 +63,7 @@ import {
   CHECK_VERIFY_DEPENDABOT_ENGINE,
   ENGINE_E2E_CHECKS,
   REVIEW_BOT_LOGIN,
+  buildMergeCommandArgs,
   dependabotExternalWorkflows,
   detectPrScope,
   evaluateAutoMerge,
@@ -71,6 +72,7 @@ import {
   isCodeQlCheck,
   isDependabotAllowedFiles,
   isDependabotPr,
+  isNonBlockingPreviewCheck,
   isTrustedHumanActor,
   matchesDependabotRunTitle,
   selectDependabotExternalRunJobs,
@@ -78,6 +80,17 @@ import {
   touchesProtectedHarness,
   touchesReviewGateFiles,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
+import {
+  applyRestackTargets,
+  extractMergedParentBranches,
+  restackExitCode,
+  selectRestackTargets,
+} from '../tools/harness-v2/restack-open-prs.mjs';
+import {
+  collectQueuePrNumbersUpToHead,
+  evaluateMergeGroupTrust,
+  extractMergeGroupPrNumbers,
+} from '../tools/harness-v2/verify-merge-group.mjs';
 import {
   DEPENDABOT_RUN_RE,
   extractDependabotEventTrigger,
@@ -4708,4 +4721,570 @@ bash -c '
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking preview): fail-closed and race-free', () => {
+  const headSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const repoName = 'signature-studio/signature-studio';
+  const basePr = {
+    state: 'open',
+    draft: false,
+    user: { login: WORKER_BOT_LOGIN },
+    head: { ref: 'agent/issue-1609', sha: headSha, repo: { full_name: repoName } },
+    base: { ref: 'main', repo: { full_name: repoName } },
+    labels: [],
+    mergeQueueEntry: null,
+  };
+  const approvedReview = [{ id: 1, state: 'APPROVED', commit_id: headSha, user: { login: REVIEW_BOT_LOGIN } }];
+  const okRun = (name, id = 1) => ({ id, name, status: 'completed', conclusion: 'success' });
+
+  // 1. extractEnforcedBranchChecks detects rule.type === 'merge_queue' alongside code_scanning & required_status_checks
+  const mqRules = extractEnforcedBranchChecks([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+    { type: 'merge_queue', parameters: { merge_method: 'MERGE', grouping_strategy: 'HEADGREEN' } },
+    { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Merge Gate (app-ci)' }] } },
+  ]);
+  assert.equal(mqRules.hasCodeScanningCodeQl, true);
+  assert.equal(mqRules.hasMergeQueue, true);
+  assert.equal(mqRules.requiredContexts.has('Merge Gate (app-ci)'), true);
+
+  const nonMqRules = extractEnforcedBranchChecks([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+  ]);
+  assert.equal(nonMqRules.hasMergeQueue, false);
+
+  // 2. pr.mergeQueueEntry != null skips idempotently (prevents concurrent gate races)
+  const queuedSkip = evaluateAutoMerge({
+    pr: { ...basePr, mergeQueueEntry: { id: 'MQE_123', state: 'AWAITING_CHECKS', position: 1 } },
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)), okRun('CodeQL', 99)],
+    enforcedChecks: mqRules,
+  });
+  assert.equal(queuedSkip.action, 'skip');
+  assert.match(queuedSkip.reason, /merge queue/i);
+
+  // 2b. mergeQueueLookupFailed under hasMergeQueue: true fails closed (wait, never bypasses idempotency skip)
+  const mqLookupFail = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('Merge Gate (app-ci)', 30),
+      okRun('CodeQL', 99),
+    ],
+    enforcedChecks: mqRules,
+    mergeQueueLookupFailed: true,
+  });
+  assert.equal(mqLookupFail.action, 'wait');
+  assert.match(mqLookupFail.reason, /mergeQueueEntry lookup unavailable/i);
+
+  // detectPrScope treats complete engine bundle inputs (inputs/**, app/scripts/**, app/src/bundle/**, tools/installer-*.mjs, tools/external-inputs/**, tools/plugin-layout/**, run-engine-*.sh, extract-*.sh) as engineChanged
+  assert.equal(detectPrScope(['inputs/installer-files.tsv']).engineChanged, true);
+  assert.equal(detectPrScope(['app/scripts/pack-assets.mjs']).engineChanged, true);
+  assert.equal(detectPrScope(['app/src/bundle/pack.ts']).engineChanged, true);
+  assert.equal(detectPrScope(['tools/installer-extract.mjs']).engineChanged, true);
+  assert.equal(detectPrScope(['tools/external-inputs/check.mjs']).engineChanged, true);
+  assert.equal(detectPrScope(['tools/plugin-layout/wave2-plugins.mjs']).engineChanged, true);
+  assert.equal(detectPrScope(['tools/harness-v2/run-engine-gates.sh']).engineChanged, true);
+  assert.equal(detectPrScope(['tools/harness-v2/extract-wasm-tc.sh']).engineChanged, true);
+
+  // 3. CodeQL not-yet-registered race: when code_scanning enforces CodeQL and NO CodeQL check run exists yet on headSha,
+  // MUST return arm-auto (NEVER merge-now -> HTTP 405)
+  const codeQlUnregistered = evaluateAutoMerge({
+    pr: basePr,
+    files: ['docs/guide.md'],
+    reviews: approvedReview,
+    checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), okRun('Merge Gate (app-ci)', 3)],
+    enforcedChecks: mqRules,
+  });
+  assert.equal(codeQlUnregistered.action, 'arm-auto');
+  assert.equal(codeQlUnregistered.hasMergeQueue, true);
+  assert.match(codeQlUnregistered.reason, /CodeQL/);
+
+  // Even if Analyze (rust) finished, absent CodeQL summary check run still returns arm-auto
+  const analyzeOnlyNoSummary = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('Merge Gate (app-ci)', 30),
+      okRun('Analyze (javascript-typescript)', 31),
+    ],
+    enforcedChecks: mqRules,
+  });
+  assert.equal(analyzeOnlyNoSummary.action, 'arm-auto');
+
+  // Once CodeQL summary finishes (neutral or success), returns merge-now with hasMergeQueue: true
+  const readyForQueue = evaluateAutoMerge({
+    pr: basePr,
+    files: ['app/src/main.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      okRun(CHECK_TIER0, 1),
+      okRun(CHECK_LLM_REVIEW, 2),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+      okRun('Merge Gate (app-ci)', 30),
+      { id: 99, name: 'CodeQL', status: 'completed', conclusion: 'neutral' },
+    ],
+    enforcedChecks: mqRules,
+  });
+  assert.equal(readyForQueue.action, 'merge-now');
+  assert.equal(readyForQueue.hasMergeQueue, true);
+
+  // 4. Deploy PR Worker Preview check runs are non-blocking (in_progress or Cloudflare flake failure does not stall auto-merge)
+  assert.equal(isNonBlockingPreviewCheck('Deploy PR Worker Preview (app-only, no production R2 writes)'), true);
+  assert.equal(isNonBlockingPreviewCheck('Deploy PR Worker Preview (no production R2 writes)'), true);
+  assert.equal(isNonBlockingPreviewCheck('Tier-1 E2E (smoke-dpr1)'), false);
+  for (const previewRun of [
+    { id: 200, name: 'Deploy PR Worker Preview (app-only, no production R2 writes)', status: 'in_progress', conclusion: null },
+    { id: 201, name: 'Deploy PR Worker Preview (no production R2 writes)', status: 'completed', conclusion: 'failure' },
+  ]) {
+    const res = evaluateAutoMerge({
+      pr: basePr,
+      files: ['app/src/main.ts'],
+      reviews: approvedReview,
+      checkRuns: [
+        okRun(CHECK_TIER0, 1),
+        okRun(CHECK_LLM_REVIEW, 2),
+        ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+        okRun('Merge Gate (app-ci)', 30),
+        okRun('CodeQL', 99),
+        previewRun,
+      ],
+      enforcedChecks: mqRules,
+    });
+    assert.equal(res.action, 'merge-now', `preview state ${previewRun.status}/${previewRun.conclusion} must not stall auto-merge`);
+  }
+
+  // 5. buildMergeCommandArgs: uses --auto --merge --match-head-commit for BOTH merge-now & arm-auto when hasMergeQueue is true (zero merge_queues:write perm)
+  assert.deepEqual(
+    buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'merge-now', hasMergeQueue: true }),
+    ['pr', 'merge', '1625', '--repo', repoName, '--auto', '--merge', '--match-head-commit', headSha],
+  );
+  assert.deepEqual(
+    buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'arm-auto', hasMergeQueue: true }),
+    ['pr', 'merge', '1625', '--repo', repoName, '--auto', '--merge', '--match-head-commit', headSha],
+  );
+  assert.deepEqual(
+    buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'merge-now', hasMergeQueue: false }),
+    ['pr', 'merge', '1625', '--repo', repoName, '--merge', '--match-head-commit', headSha],
+  );
+  assert.deepEqual(
+    buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'arm-auto', hasMergeQueue: false }),
+    ['pr', 'merge', '1625', '--repo', repoName, '--auto', '--merge', '--match-head-commit', headSha],
+  );
+  assert.equal(buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'skip', hasMergeQueue: true }), null);
+  assert.equal(buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'wait', hasMergeQueue: true }), null);
+});
+
+test('restack-open-prs: targets ONLY true stacked child agent/issue-* PRs (Case A retarget + Case B timeline) and never spams parallel PRs', () => {
+  const repoName = 'signature-studio/signature-studio';
+  const sha1 = '1111111111111111111111111111111111111111';
+  const sha2 = '2222222222222222222222222222222222222222';
+  const shaOld = '3333333333333333333333333333333333333333';
+  const mergedAt = '2026-12-03T15:00:00Z';
+
+  // Multi-PR merge group batch merged both agent/issue-1609 (sha1) and agent/issue-1599 (sha2)
+  const mergedParents = extractMergedParentBranches(
+    [
+      { number: 1700, merged_at: mergedAt, merge_commit_sha: sha1, base: { ref: 'main' }, head: { ref: 'agent/issue-1609' } },
+      { number: 1701, merged_at: mergedAt, merge_commit_sha: sha2, base: { ref: 'main' }, head: { ref: 'agent/issue-1599' } },
+      { number: 1699, merged_at: '2026-12-01T00:00:00Z', merge_commit_sha: shaOld, base: { ref: 'main' }, head: { ref: 'agent/issue-1500' } },
+      { number: 1698, merged_at: null, merge_commit_sha: sha1, base: { ref: 'main' }, head: { ref: 'agent/issue-1501' } },
+    ],
+    new Set([sha1, sha2]),
+  );
+  assert.deepEqual([...mergedParents.keys()].sort(), ['agent/issue-1599', 'agent/issue-1609']);
+
+  const childShaA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const childShaB1 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const childShaB2 = 'cccccccccccccccccccccccccccccccccccccccc';
+  const makeOpenPr = (overrides) => ({
+    number: 1710,
+    isDraft: false,
+    baseRefName: 'main',
+    headRefName: 'agent/issue-1610',
+    headRefOid: childShaA,
+    headRepository: { nameWithOwner: repoName },
+    baseRepository: { nameWithOwner: repoName },
+    mergeQueueEntry: null,
+    timelineItems: { nodes: [] },
+    ...overrides,
+  });
+
+  const openPrs = [
+    // Case A: still targeting merged parent branch agent/issue-1609 -> needsRetarget: true
+    makeOpenPr({ number: 1710, baseRefName: 'agent/issue-1609', headRefName: 'agent/issue-1610', headRefOid: childShaA }),
+    // Case B1: GitHub auto-retargeted to main on parent branch delete via AutomaticBaseChangeSucceededEvent
+    makeOpenPr({
+      number: 1711,
+      baseRefName: 'main',
+      headRefName: 'agent/issue-1598',
+      headRefOid: childShaB1,
+      timelineItems: {
+        nodes: [{ __typename: 'AutomaticBaseChangeSucceededEvent', oldBase: 'agent/issue-1599', newBase: 'main', createdAt: '2026-12-03T15:00:04Z' }],
+      },
+    }),
+    // Case B2: BaseRefChangedEvent from merged parent within window
+    makeOpenPr({
+      number: 1712,
+      baseRefName: 'main',
+      headRefName: 'agent/issue-1597',
+      headRefOid: childShaB2,
+      timelineItems: {
+        nodes: [{ __typename: 'BaseRefChangedEvent', previousRefName: 'agent/issue-1609', currentRefName: 'main', createdAt: '2026-12-03T15:01:00Z' }],
+      },
+    }),
+    // Unrelated parallel agent PR targeting main -> MUST NOT BE TOUCHED
+    makeOpenPr({ number: 1720, baseRefName: 'main', headRefName: 'agent/issue-1605' }),
+    // Stale timeline event (hours before merge) -> MUST NOT BE TOUCHED
+    makeOpenPr({
+      number: 1721,
+      baseRefName: 'main',
+      headRefName: 'agent/issue-1606',
+      timelineItems: {
+        nodes: [{ __typename: 'AutomaticBaseChangeSucceededEvent', oldBase: 'agent/issue-1609', newBase: 'main', createdAt: '2026-12-02T10:00:00Z' }],
+      },
+    }),
+    // Non-agent PR targeting merged branch -> MUST NOT BE TOUCHED
+    makeOpenPr({ number: 1722, baseRefName: 'agent/issue-1609', headRefName: 'feat/human-work' }),
+    // Draft child PR -> MUST NOT BE TOUCHED
+    makeOpenPr({ number: 1723, isDraft: true, baseRefName: 'agent/issue-1609', headRefName: 'agent/issue-1611' }),
+    // Already in merge queue -> MUST NOT BE TOUCHED
+    makeOpenPr({ number: 1724, baseRefName: 'agent/issue-1609', headRefName: 'agent/issue-1612', mergeQueueEntry: { id: 'MQE_1' } }),
+    // Fork PR -> MUST NOT BE TOUCHED
+    makeOpenPr({ number: 1725, baseRefName: 'agent/issue-1609', headRefName: 'agent/issue-1613', headRepository: { nameWithOwner: 'evil/fork' } }),
+  ];
+
+  const targets = selectRestackTargets({ repo: repoName, mergedParents, openPrs });
+  assert.deepEqual(
+    targets.map((t) => ({ number: t.number, parentBranch: t.parentBranch, needsRetarget: t.needsRetarget })),
+    [
+      { number: 1710, parentBranch: 'agent/issue-1609', needsRetarget: true },
+      { number: 1711, parentBranch: 'agent/issue-1599', needsRetarget: false },
+      { number: 1712, parentBranch: 'agent/issue-1609', needsRetarget: false },
+    ],
+  );
+
+  // applyRestackTargets runs PATCH+PUT for Case A, PUT-only for Case B, and continues past HTTP 422 merge conflict
+  const calls = [];
+  const results = applyRestackTargets(repoName, targets, (args) => {
+    calls.push(args);
+    if (args.includes(`repos/${repoName}/pulls/1711/update-branch`)) {
+      throw new Error('gh: merge conflict between base and head (HTTP 422)');
+    }
+    return '{}';
+  });
+  assert.deepEqual(
+    results.map((r) => ({ number: r.number, retargeted: r.retargeted, status: r.status })),
+    [
+      { number: 1710, retargeted: true, status: 'updated' },
+      { number: 1711, retargeted: false, status: 'conflict-or-skipped' },
+      { number: 1712, retargeted: false, status: 'updated' },
+    ],
+  );
+  assert.equal(calls.length, 4); // PATCH 1710 + PUT 1710 + PUT 1711 (422) + PUT 1712
+  assert.ok(calls[0].includes('PATCH') && calls[0].includes('base=main'));
+  assert.ok(calls[1].includes('PUT') && calls[1].includes(`expected_head_sha=${childShaA}`));
+  assert.ok(calls[3].includes('PUT') && calls[3].includes(`expected_head_sha=${childShaB2}`));
+  assert.equal(restackExitCode(results), 0, '422 merge conflict should remain non-fatal exit 0');
+  assert.equal(
+    restackExitCode([...results, { number: 1713, status: 'error', error: 'HTTP 502 Bad Gateway' }]),
+    1,
+    'non-422 API error must surface exit 1',
+  );
+  // PATCH validation 422 must record retargeted=false and status='error' (not misclassified as update-branch conflict)
+  const patchFailResults = applyRestackTargets(repoName, [targets[0]], (args) => {
+    if (args.includes('PATCH')) throw new Error('gh: Validation Failed (HTTP 422)');
+    return '{}';
+  });
+  assert.equal(patchFailResults[0].retargeted, false);
+  assert.equal(patchFailResults[0].status, 'error');
+  assert.equal(restackExitCode(patchFailResults), 1);
+});
+
+test('detect-engine-scope.sh & run-tier0.sh: resolve merge_group.base_sha across multi-PR merge groups and skip diff-review on merge_group', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-mq-scope-'));
+  try {
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_PARAMETERS: "'commit.gpgsign=false' 'tag.gpgSign=false'",
+    };
+    const gitIn = (...args) =>
+      execFileSync('git', ['-C', tmp, ...args], { encoding: 'utf8', env: gitEnv }).trim();
+    gitIn('init', '-q', '-b', 'main');
+    gitIn('config', 'user.name', 'test');
+    gitIn('config', 'user.email', 'test@example.invalid');
+    fs.mkdirSync(path.join(tmp, 'lift', 'runtime'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'lift', 'runtime', 'a.c'), 'int a = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'docs', 'note.md'), 'base\n');
+    gitIn('add', '-A');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'base');
+    const baseSha = gitIn('rev-parse', 'HEAD');
+
+    // Commit 1 in merge group touches lift/
+    fs.writeFileSync(path.join(tmp, 'lift', 'runtime', 'a.c'), 'int a = 2;\n');
+    gitIn('add', '-A');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'PR 1 engine change');
+
+    // Commit 2 in merge group touches ONLY docs/ (so HEAD~1...HEAD misses lift/!)
+    fs.writeFileSync(path.join(tmp, 'docs', 'note.md'), 'updated\n');
+    gitIn('add', '-A');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'PR 2 docs change');
+
+    const headSha = gitIn('rev-parse', 'HEAD');
+    const eventPath = path.join(tmp, 'merge_group.json');
+    const outPath = path.join(tmp, 'github_output.txt');
+    fs.writeFileSync(eventPath, JSON.stringify({ merge_group: { base_sha: baseSha, head_sha: headSha } }));
+    fs.writeFileSync(outPath, '');
+
+    const res = spawnSync('bash', [path.join(repo, 'tools', 'harness-v2', 'detect-engine-scope.sh')], {
+      cwd: tmp,
+      encoding: 'utf8',
+      env: {
+        ...gitEnv,
+        GITHUB_EVENT_NAME: 'merge_group',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_OUTPUT: outPath,
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(fs.readFileSync(outPath, 'utf8'), /^engine_changed=true$/m);
+
+    // Docs-only merge group outputs engine_changed=false
+    const commit1Sha = gitIn('rev-parse', 'HEAD~1');
+    fs.writeFileSync(eventPath, JSON.stringify({ merge_group: { base_sha: commit1Sha, head_sha: headSha } }));
+    fs.writeFileSync(outPath, '');
+    const resFalse = spawnSync('bash', [path.join(repo, 'tools', 'harness-v2', 'detect-engine-scope.sh')], {
+      cwd: tmp,
+      encoding: 'utf8',
+      env: {
+        ...gitEnv,
+        GITHUB_EVENT_NAME: 'merge_group',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_OUTPUT: outPath,
+      },
+    });
+    assert.equal(resFalse.status, 0, resFalse.stderr);
+    assert.match(fs.readFileSync(outPath, 'utf8'), /^engine_changed=false$/m);
+
+    // Bundle packer edits (app/scripts/**) also trigger engine_changed=true
+    fs.mkdirSync(path.join(tmp, 'app', 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'app', 'scripts', 'pack-assets.mjs'), '// packer\n');
+    gitIn('add', '-A');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'PR 3 packer change');
+    const packerHead = gitIn('rev-parse', 'HEAD');
+    fs.writeFileSync(eventPath, JSON.stringify({ merge_group: { base_sha: headSha, head_sha: packerHead } }));
+    fs.writeFileSync(outPath, '');
+    const resPacker = spawnSync('bash', [path.join(repo, 'tools', 'harness-v2', 'detect-engine-scope.sh')], {
+      cwd: tmp,
+      encoding: 'utf8',
+      env: {
+        ...gitEnv,
+        GITHUB_EVENT_NAME: 'merge_group',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_OUTPUT: outPath,
+      },
+    });
+    assert.equal(resPacker.status, 0, resPacker.stderr);
+    assert.match(fs.readFileSync(outPath, 'utf8'), /^engine_changed=true$/m);
+
+    // Bundle packer transitive imports (app/src/bundle/**) and installer extractors also trigger engine_changed=true
+    fs.mkdirSync(path.join(tmp, 'app', 'src', 'bundle'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'app', 'src', 'bundle', 'pack.ts'), '// pack\n');
+    gitIn('add', '-A');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'PR 4 bundle schema change');
+    const bundleHead = gitIn('rev-parse', 'HEAD');
+    fs.writeFileSync(eventPath, JSON.stringify({ merge_group: { base_sha: packerHead, head_sha: bundleHead } }));
+    fs.writeFileSync(outPath, '');
+    const resBundle = spawnSync('bash', [path.join(repo, 'tools', 'harness-v2', 'detect-engine-scope.sh')], {
+      cwd: tmp,
+      encoding: 'utf8',
+      env: {
+        ...gitEnv,
+        GITHUB_EVENT_NAME: 'merge_group',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_OUTPUT: outPath,
+      },
+    });
+    assert.equal(resBundle.status, 0, resBundle.stderr);
+    assert.match(fs.readFileSync(outPath, 'utf8'), /^engine_changed=true$/m);
+
+    // inputs/** edits (read by ss-build plugins.rs & app/scripts/lib/plugin-rows.mjs) also trigger engine_changed=true
+    fs.mkdirSync(path.join(tmp, 'inputs'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'inputs', 'installer-files.tsv'), 'guest\tbytes\n');
+    gitIn('add', '-A');
+    gitIn('commit', '--no-gpg-sign', '-q', '-m', 'PR 5 inputs change');
+    const inputsHead = gitIn('rev-parse', 'HEAD');
+    fs.writeFileSync(eventPath, JSON.stringify({ merge_group: { base_sha: bundleHead, head_sha: inputsHead } }));
+    fs.writeFileSync(outPath, '');
+    const resInputs = spawnSync('bash', [path.join(repo, 'tools', 'harness-v2', 'detect-engine-scope.sh')], {
+      cwd: tmp,
+      encoding: 'utf8',
+      env: {
+        ...gitEnv,
+        GITHUB_EVENT_NAME: 'merge_group',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_OUTPUT: outPath,
+      },
+    });
+    assert.equal(resInputs.status, 0, resInputs.stderr);
+    assert.match(fs.readFileSync(outPath, 'utf8'), /^engine_changed=true$/m);
+
+    // Verify run-tier0.sh uses merge_group.base_sha (not HEAD~1), matches detect-engine-scope.sh eng_diff paths, and gates diff-review.mjs strictly on pull_request
+    const tier0Src = fs.readFileSync(path.join(repo, 'tools', 'harness-v2', 'run-tier0.sh'), 'utf8');
+    assert.match(tier0Src, /GITHUB_EVENT_NAME:-.*=.*"merge_group"/);
+    assert.match(tier0Src, /jq -er '\.merge_group\.base_sha'/);
+    assert.match(tier0Src, /inputs\/.*app\/scripts\/.*app\/src\/bundle\/.*tools\/installer-\*\.mjs.*tools\/external-inputs\/.*tools\/plugin-layout\/.*engine-build\.yml.*\.github\/actions\/.*run-engine-\*\.sh.*extract-\*\.sh/);
+    assert.match(tier0Src, /if \[ "\$\{GITHUB_EVENT_NAME:-\}" = "pull_request" \]; then[\s\S]*diff-review\.mjs/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('verify-merge-group.mjs: extracts PR numbers and fail-closed rejects fork PRs, untrusted authors, and unauthorized file edits', () => {
+  const repoName = 'signature-studio/signature-studio';
+  assert.deepEqual(
+    extractMergeGroupPrNumbers({
+      headRef: 'refs/heads/gh-readonly-queue/main/pr-1623-abcdef1234',
+      commitMessages: ['Merge pull request #1621 from signature-studio/agent/issue-1609', 'regular commit'],
+      commitPrs: [{ number: 1622 }],
+      queuePrs: [1621, 1623],
+    }),
+    [1621, 1622, 1623],
+  );
+
+  const mkPr = (overrides = {}) => ({
+    number: 1623,
+    user: { login: 'pycabbage' },
+    head: { ref: 'harness/merge-queue-foundation', repo: { full_name: repoName } },
+    base: { ref: 'main', repo: { full_name: repoName } },
+    isCrossRepository: false,
+    ...overrides,
+  });
+
+  // 1. Fail-closed on empty PR list
+  assert.equal(evaluateMergeGroupTrust({ repo: repoName, prs: [] }).ok, false);
+
+  // 2. Trusted operator same-repo PR passes (even with .github/ edits)
+  const opVerdict = evaluateMergeGroupTrust({ repo: repoName, prs: [mkPr()] });
+  assert.equal(opVerdict.ok, true);
+  assert.equal(opVerdict.hasDependabot, false);
+
+  // 3. Same-repo oc-worker PR without protected CI/harness edits passes; .github/, guard/, tools/harness-v2/, or truncated files rejected fail-closed
+  const workerPr = mkPr({
+    number: 1700,
+    changed_files: 1,
+    user: { login: 'oc-worker-for-signature-studio[bot]' },
+    head: { ref: 'agent/issue-1609', repo: { full_name: repoName } },
+  });
+  assert.equal(
+    evaluateMergeGroupTrust({
+      repo: repoName,
+      prs: [workerPr],
+      filesByPr: new Map([[1700, [{ filename: 'app/src/main.ts' }]]]),
+    }).ok,
+    true,
+  );
+  for (const protectedPath of ['.github/workflows/app-ci.yml', 'guard/judge.sh', 'tools/harness-v2/run-tier0.sh']) {
+    const workerProtected = evaluateMergeGroupTrust({
+      repo: repoName,
+      prs: [workerPr],
+      filesByPr: new Map([[1700, [{ filename: protectedPath }]]]),
+    });
+    assert.equal(workerProtected.ok, false);
+    assert.match(workerProtected.reason, /protected CI\/harness/i);
+  }
+  const workerTruncated = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [{ ...workerPr, changed_files: 2 }],
+    filesByPr: new Map([[1700, [{ filename: 'app/src/main.ts' }]]]),
+  });
+  assert.equal(workerTruncated.ok, false);
+  assert.match(workerTruncated.reason, /truncated/i);
+
+  // 4. Fork PR (cross-repo) rejected fail-closed even if authored by a trusted operator login
+  const forkPr = mkPr({
+    number: 1701,
+    head: { ref: 'evil-patch', repo: { full_name: 'attacker/signature-studio' } },
+    isCrossRepository: true,
+  });
+  const forkVerdict = evaluateMergeGroupTrust({ repo: repoName, prs: [mkPr(), forkPr] });
+  assert.equal(forkVerdict.ok, false);
+  assert.match(forkVerdict.reason, /fork or cross-repo PR #1701/i);
+
+  // 5. Same-repo Dependabot PR passes ONLY for non-engine app/package*.json (flags hasDependabot=true); Cargo/engine & disallowed/truncated files rejected fail-closed
+  const depPr = mkPr({
+    number: 1702,
+    changed_files: 2,
+    user: { login: 'dependabot[bot]' },
+    head: { ref: 'dependabot/npm_and_yarn/app/vite-6.0.0', repo: { full_name: repoName } },
+  });
+  const depOk = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [depPr],
+    filesByPr: new Map([[1702, [{ filename: 'app/package.json' }, { filename: 'app/package-lock.json' }]]]),
+  });
+  assert.equal(depOk.ok, true);
+  assert.equal(depOk.hasDependabot, true);
+
+  const depCargo = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [{ ...depPr, number: 1704, changed_files: 2, head: { ref: 'dependabot/cargo/lift/serde-1.0', repo: { full_name: repoName } } }],
+    filesByPr: new Map([[1704, [{ filename: 'lift/Cargo.toml' }, { filename: 'lift/Cargo.lock' }]]]),
+  });
+  assert.equal(depCargo.ok, false);
+  assert.match(depCargo.reason, /engine\/Cargo/i);
+
+  const depBad = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [depPr],
+    filesByPr: new Map([[1702, [{ filename: 'app/package.json' }, { filename: '.github/workflows/app-ci.yml' }]]]),
+  });
+  assert.equal(depBad.ok, false);
+  assert.match(depBad.reason, /outside dependency allowlist/i);
+
+  const depTruncated = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [{ ...depPr, changed_files: 3 }],
+    filesByPr: new Map([[1702, [{ filename: 'app/package.json' }, { filename: 'app/package-lock.json' }]]]),
+  });
+  assert.equal(depTruncated.ok, false);
+  assert.match(depTruncated.reason, /truncated/i);
+
+  // 6. Mixed Dependabot + non-Dependabot merge group rejected fail-closed (never silently downgrade non-Dependabot PRs to ref:main)
+  const mixedDep = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [mkPr(), depPr],
+    filesByPr: new Map([[1702, [{ filename: 'app/package.json' }, { filename: 'app/package-lock.json' }]]]),
+  });
+  assert.equal(mixedDep.ok, false);
+  assert.match(mixedDep.reason, /mixed dependabot/i);
+
+  // 7. Unknown author on same-repo branch rejected fail-closed
+  const unknownAuthor = evaluateMergeGroupTrust({
+    repo: repoName,
+    prs: [mkPr({ number: 1703, user: { login: 'random-user' } })],
+  });
+  assert.equal(unknownAuthor.ok, false);
+  assert.match(unknownAuthor.reason, /untrusted PR #1703 author/i);
+
+  // 8. collectQueuePrNumbersUpToHead returns exact prefix up to headSha and reports found=false when headSha is absent
+  const qNodes = [
+    { headCommit: { oid: '1'.repeat(40) }, pullRequest: { number: 1621 } },
+    { headCommit: { oid: '2'.repeat(40) }, pullRequest: { number: 1622 } },
+    { headCommit: { oid: '3'.repeat(40) }, pullRequest: { number: 1623 } },
+  ];
+  assert.deepEqual(collectQueuePrNumbersUpToHead(qNodes, '2'.repeat(40)), { found: true, prNumbers: [1621, 1622] });
+  assert.deepEqual(collectQueuePrNumbersUpToHead(qNodes, 'f'.repeat(40)), { found: false, prNumbers: [] });
 });

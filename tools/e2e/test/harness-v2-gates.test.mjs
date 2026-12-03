@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { shouldCountRequestFailed } from '../lib/detect.mjs';
+import { attachDetectors, shouldCountRequestFailed } from '../lib/detect.mjs';
 import { dismissProblems, MISSING_PLUGINS, waitProjectOpen } from '../lib/flow.mjs';
 import { rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
@@ -202,7 +202,7 @@ test('perceptual.mjs: catches drag inertia tail, low active present FPS, top/lef
   );
 });
 
-test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/, /_wv2/, and /__perf reload prefetch/beacon while counting real failures', () => {
+test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/, /_wv2/, /__perf and reload-scoped /_net while counting non-reload /_net aborts and real failures', async () => {
   assert.equal(
     shouldCountRequestFailed({
       url: 'http://127.0.0.1:37567/assets/ss-Oz/effects.fruity-panomatic.11840000.wasm',
@@ -223,6 +223,62 @@ test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/, /_wv2/, and /__pe
       errorText: 'net::ERR_ABORTED',
     }),
     false,
+  );
+  // /_net net::ERR_ABORTED is ignored ONLY when duringReload === true (intentional page.reload())
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:35153/_net',
+      errorText: 'net::ERR_ABORTED',
+      duringReload: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:35153/_net',
+      errorText: 'net::ERR_ABORTED',
+    }),
+    true,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:35153/_net',
+      errorText: 'net::ERR_ABORTED',
+      duringReload: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:35153/_net?host=example.invalid',
+      errorText: 'net::ERR_ABORTED',
+      duringReload: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:35153/_net/proxy',
+      errorText: 'net::ERR_ABORTED',
+      duringReload: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:35153/_net',
+      errorText: 'net::ERR_CONNECTION_REFUSED',
+      duringReload: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldCountRequestFailed({
+      url: 'http://127.0.0.1:35153/_net2',
+      errorText: 'net::ERR_ABORTED',
+      duringReload: true,
+    }),
+    true,
   );
   assert.equal(
     shouldCountRequestFailed({
@@ -249,9 +305,68 @@ test('detect.mjs: ignores benign net::ERR_ABORTED on /assets/, /_wv2/, and /__pe
     shouldCountRequestFailed({
       url: 'http://127.0.0.1:37567/static/index.js',
       errorText: 'net::ERR_ABORTED',
+      duringReload: true,
     }),
     true,
   );
+
+  // attachDetectors(page) ignores ONLY pre-navigation-commit /_net net::ERR_ABORTED (even if delivered after reload settles)
+  // while still failing new-document /_net aborts after framenavigated, non-reload aborts, and non-abort errors
+  const listeners = new Map();
+  const emit = (ev, payload) => { for (const fn of [...(listeners.get(ev) ?? [])]) fn(payload); };
+  const fakeReq = (url, errorText) => ({ method: () => 'POST', url: () => url, failure: () => ({ errorText }) });
+  const mainFrame = { name: 'main' };
+  let reloadBody = async () => {};
+  const mockPage = {
+    mainFrame: () => mainFrame,
+    on(ev, fn) { listeners.set(ev, [...(listeners.get(ev) ?? []), fn]); },
+    off(ev, fn) { listeners.set(ev, (listeners.get(ev) ?? []).filter((f) => f !== fn)); },
+    async reload() { return reloadBody(); },
+  };
+  const det = attachDetectors(mockPage);
+  // Outside reload: /_net abort counts
+  const rOut = fakeReq('http://127.0.0.1:35153/_net', 'net::ERR_ABORTED');
+  emit('request', rOut);
+  emit('requestfailed', rOut);
+  assert.equal(det.failedRequests, 1);
+
+  // Pre-reload in-flight /_net request aborted on reload (and another delivered slightly AFTER reload() resolves) are both ignored
+  const rPre = fakeReq('http://127.0.0.1:35153/_net', 'net::ERR_ABORTED');
+  const rLate = fakeReq('http://127.0.0.1:35153/_net/session', 'net::ERR_ABORTED');
+  emit('request', rPre);
+  emit('request', rLate);
+  reloadBody = async () => {
+    emit('requestfailed', rPre);
+    emit('framenavigated', mainFrame);
+  };
+  await mockPage.reload();
+  emit('requestfailed', rLate);
+  assert.equal(det.failedRequests, 1);
+
+  // New-document /_net request started AFTER framenavigated (while reload({ waitUntil: 'load' }) is still pending) MUST count
+  reloadBody = async () => {
+    emit('framenavigated', mainFrame);
+    const rNewDoc = fakeReq('http://127.0.0.1:35153/_net', 'net::ERR_ABORTED');
+    emit('request', rNewDoc);
+    emit('requestfailed', rNewDoc);
+  };
+  await mockPage.reload();
+  assert.equal(det.failedRequests, 2);
+
+  // Pre-reload /_net request failing with non-abort error during reload MUST count
+  const rConnErr = fakeReq('http://127.0.0.1:35153/_net', 'net::ERR_CONNECTION_REFUSED');
+  emit('request', rConnErr);
+  reloadBody = async () => { emit('requestfailed', rConnErr); };
+  await mockPage.reload();
+  assert.equal(det.failedRequests, 3);
+
+  // Reload rejection before commit cleans up awaitingCommit via finally so subsequent /_net aborts still count
+  reloadBody = async () => { throw new Error('reload interrupted'); };
+  await assert.rejects(() => mockPage.reload(), /reload interrupted/);
+  const rAfterErr = fakeReq('http://127.0.0.1:35153/_net', 'net::ERR_ABORTED');
+  emit('request', rAfterErr);
+  emit('requestfailed', rAfterErr);
+  assert.equal(det.failedRequests, 4);
 });
 
 test('perceptual.mjs: decodePngRgba & meanRgbOfPng decode clipped PNG buffers accurately', () => {

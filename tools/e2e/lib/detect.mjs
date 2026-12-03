@@ -9,23 +9,68 @@ const MAX_DETAILS = 40;
 
 /**
  * Returns true if a Playwright `requestfailed` event should count toward `failedRequests`.
- * Intentional `page.reload()` / navigation aborts background lazy `/assets/`, `/_wv2/` prefetches, and `/__perf` beacons with `net::ERR_ABORTED`;
- * HTTP 4xx/5xx responses are still caught by `page.on('response')`, and real network/CSP errors or non-asset aborts still fail.
+ * Intentional `page.reload()` / navigation aborts background lazy `/assets/`, `/_wv2/` prefetches, and `/__perf` beacons with `net::ERR_ABORTED`,
+ * and during an active `page.reload()` (`duringReload: true`) also aborts in-flight `/_net` requests with `net::ERR_ABORTED`.
+ * Outside an intentional reload, `/_net` aborts still count; HTTP 4xx/5xx responses and non-abort network/CSP errors always fail.
  */
-export function shouldCountRequestFailed({ url = '', errorText = '' } = {}) {
-  if (errorText === 'net::ERR_ABORTED' && /(\/(assets|_wv2)\/|\/__perf(\?|$))/.test(String(url))) return false;
+export function shouldCountRequestFailed({ url = '', errorText = '', duringReload = false } = {}) {
+  if (errorText === 'net::ERR_ABORTED') {
+    if (/(\/(assets|_wv2)\/|\/__perf(\?|$))/.test(String(url))) return false;
+    if (duringReload && /\/_net(\/|\?|$)/.test(String(url))) return false;
+  }
   return true;
 }
 
 /** page events: attached when the page is made, read at the end */
 export function attachDetectors(page) {
   const d = { pageErrors: 0, consoleErrors: 0, failedRequests: 0, details: [] };
+  const activeNet = new Set();
+  const reloadExpectedAborts = new Set();
+  let awaitingCommit = 0;
+  const isNetRequest = (r) => /\/_net(\/|\?|$)/.test(String(r?.url?.() ?? ''));
+  page.on('request', (r) => {
+    if (!isNetRequest(r)) return;
+    activeNet.add(r);
+    if (awaitingCommit > 0) reloadExpectedAborts.add(r);
+  });
+  page.on('requestfinished', (r) => {
+    activeNet.delete(r);
+    reloadExpectedAborts.delete(r);
+  });
+  const origReload = typeof page.reload === 'function' ? page.reload.bind(page) : null;
+  // Track exact /_net requests in flight before main-frame navigation commit so only
+  // Chromium's unavoidable previous-document navigation teardown aborts during page.reload()
+  // are ignored (even if CDP delivers requestfailed after reload() settles). Never widen this
+  // exemption: new-document /_net aborts during load, non-reload aborts, and non-abort errors must still fail.
+  if (origReload) {
+    page.reload = async (...args) => {
+      for (const r of activeNet) reloadExpectedAborts.add(r);
+      awaitingCommit += 1;
+      let committed = false;
+      const mainFrame = typeof page.mainFrame === 'function' ? page.mainFrame() : null;
+      const onNav = (frame) => {
+        if (committed || (mainFrame && frame && frame !== mainFrame)) return;
+        committed = true;
+        awaitingCommit -= 1;
+      };
+      page.on('framenavigated', onNav);
+      try {
+        return await origReload(...args);
+      } finally {
+        if (typeof page.off === 'function') page.off('framenavigated', onNav);
+        else if (typeof page.removeListener === 'function') page.removeListener('framenavigated', onNav);
+        if (!committed) awaitingCommit -= 1;
+      }
+    };
+  }
   const note = (s) => { if (d.details.length < MAX_DETAILS) d.details.push(s.slice(0, 300)); };
   page.on('pageerror', (e) => { d.pageErrors++; note(`pageerror: ${String(e?.message ?? e)}`); });
   page.on('console', (m) => { if (m.type() === 'error') { d.consoleErrors++; note(`console.error: ${m.text()} (at ${m.location().url || '-'})`); } });
   page.on('requestfailed', (r) => {
+    activeNet.delete(r);
+    const duringReload = reloadExpectedAborts.delete(r);
     const errorText = r.failure()?.errorText ?? '';
-    if (!shouldCountRequestFailed({ url: r.url(), errorText })) return;
+    if (!shouldCountRequestFailed({ url: r.url(), errorText, duringReload })) return;
     d.failedRequests++;
     note(`requestfailed: ${r.method()} ${r.url()} ${errorText}`);
   });

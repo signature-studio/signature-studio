@@ -85,8 +85,18 @@ fi
 BASE="HEAD~1"
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
   BASE="origin/${GITHUB_BASE_REF:?GITHUB_BASE_REF required}"
+  if ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1 && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+    BASE=$(jq -er '.pull_request.base.sha' "$GITHUB_EVENT_PATH")
+  fi
+elif [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
+  BASE=$(jq -er '.merge_group.base_sha' "${GITHUB_EVENT_PATH:?GITHUB_EVENT_PATH required}")
+elif [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+  before=$(jq -r '.before // ""' "$GITHUB_EVENT_PATH")
+  if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${before}^{commit}" >/dev/null 2>&1; then
+    BASE="$before"
+  fi
 fi
-eng_diff=$(git diff --name-only "$BASE"...HEAD -- lift/ ci/)
+eng_diff=$(git diff --name-only "$BASE"...HEAD -- lift/ ci/ inputs/ app/scripts/ app/src/bundle/ 'tools/installer-*.mjs' tools/external-inputs/ tools/plugin-layout/ .github/workflows/engine-build.yml .github/actions/ 'tools/harness-v2/run-engine-*.sh' 'tools/harness-v2/extract-*.sh')
 app_diff=$(git diff --name-only "$BASE"...HEAD -- app/ guard/ tools/e2e/ tools/ab/ tools/harness-v2/ tools/perf-gate/ spec/ .github/workflows/app-ci.yml .github/actions/)
 eng=$([ -n "$eng_diff" ] && echo true || echo false)
 app=$([ -n "$app_diff" ] && echo true || echo false)
@@ -112,6 +122,7 @@ npm run check --prefix pm-work/project-bridge
 bash spec/workflow.test.sh
 node --test tools/e2e/test/*.test.mjs spec/ab-*.test.mjs spec/harness-v2.test.mjs spec/perf-gate.test.mjs spec/project-bridge.test.mjs
 
+# diff-review.mjs runs per-commit on pull_request only (skipped on merge_group and push).
 if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
   if [ "$(jq -r '.pull_request.user.login // ""' "$GITHUB_EVENT_PATH")" = "dependabot[bot]" ]; then
     : > "$RUNNER_TEMP/pr-spec.md"

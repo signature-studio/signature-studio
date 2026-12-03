@@ -43,8 +43,6 @@ jobs:
       - uses: $/.github/actions/run-e2e
         with:
           e2e-args: --area ${{ matrix.area }} --budget 35m --displays 4k-dpr1 --report-only
-          bundle-key: engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}
-          bundle-restore-keys: engine-bundle-
           artifact-name: quarantine-${{ matrix.area }}
           retention-days: "14"
           report-only: "true"
