@@ -98,18 +98,36 @@ import {
   validateDependabotPrPayload,
 } from '../tools/harness-v2/dependabot-pr.mjs';
 import {
+  CLOSED_DEDUP_WINDOW,
+  HIGH_TITLE_DUP_THRESHOLD,
   MAX_INSTRUCTIONS_CHARS,
+  MAX_ISSUES_PER_RUN,
+  MAX_OPEN_TASKS,
   MAX_PLAN_CHARS,
+  MAX_PM_ISSUES_24H,
   PM_MARKER,
+  SHARED_HOT_FILES,
+  VALID_SIZES,
+  applyPlan,
   attachLiveOpenBlockers,
   buildPmPrompt,
+  charNgrams,
   checkBudget,
   clipInstructionsTail,
   clipPlanMd,
+  extractReferencedPaths,
   extractSingleAcceptCommand,
+  extractWaveOrdinals,
+  inferHotFileBlockers,
+  inferHotFiles,
+  issueSimilarity,
+  ngramDice,
+  ngramJaccard,
+  prHasLinkedIssue,
   sanitizePromptLegacyTokens,
   selectInitialProjectStatus,
   shouldPromoteAfterBacklogWrite,
+  validateAcceptCommand,
   validatePmPlan,
 } from '../tools/harness-v2/pm-triage.mjs';
 
@@ -2217,7 +2235,7 @@ if (endpoint === 'graphql') {
     {
       action: 'create',
       reason: 'Bundle check task',
-      issues: [{ title: 'Verify extracted bundle layout for built-in plugins', size: 'M', body: '## Goal\nCheck\n```accept\ntest -d "$PWD/lift/out-app/bundle/raw/fl-Oz"\n```' }],
+      issues: [{ title: 'Verify extracted bundle layout for built-in plugins', size: 'M', body: '## Goal\nCheck\n```accept\nnode tools/e2e/run.mjs --scenarios smoke --bundle "$PWD/lift/out-app/bundle/raw/fl-Oz"\n```' }],
     },
     { openIssues: [], closedIssues: [], nowMs },
   );
@@ -2242,7 +2260,7 @@ if (endpoint === 'graphql') {
       issues: [{
         title: 'Builtin plugins fl-keys fl-slayer fruity-scratcher parity',
         size: 'L',
-        body: '## Goal\nVerify fl-studio-mobile-rack-fx and Plugins\\Fruity\\Generators\\ for FL Studio compatibility in lift/out-app/bundle/raw/ss-Oz.\n```accept\ntest -d "$PWD/lift/out-app/bundle/raw/ss-Oz"\n```',
+        body: '## Goal\nVerify fl-studio-mobile-rack-fx and Plugins\\Fruity\\Generators\\ for FL Studio compatibility in lift/out-app/bundle/raw/ss-Oz.\n```accept\nnode tools/e2e/run.mjs --scenarios smoke --bundle "$PWD/lift/out-app/bundle/raw/ss-Oz"\n```',
       }],
     },
     { openIssues: [], closedIssues: [], nowMs },
@@ -2357,6 +2375,702 @@ if (endpoint === 'graphql') {
     assert.match(cliPrompt, /L-110\t/);
   } finally {
     fs.rmSync(pmTmp, { recursive: true, force: true });
+  }
+});
+
+test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open PR dedupe, L-037 size cap, non-trivial accept, linked-PR suppression, live applyPlan caps, and hot-file serialization', () => {
+  const nowMs = Date.parse('2026-12-03T12:00:00Z');
+  const validBody = '## 目的\n検証用タスク。\n\n```accept\nnpm test --prefix app\n```';
+
+  // 1. Japanese-safe character 2-gram + 3-gram dedupe catches changed particles with zero spaces
+  assert.ok(charNgrams('トップバー').has('2:トッ'));
+  assert.ok(charNgrams('トップバー').has('3:トップ'));
+  const jpParticleDice = ngramDice('トップバーのコンテキストメニューを表示する', 'トップバーでコンテキストメニューを表示する');
+  assert.ok(jpParticleDice >= 0.8, `expected high Japanese n-gram Dice, got ${jpParticleDice}`);
+  assert.ok(ngramJaccard('トップバーのコンテキストメニューを表示する', 'トップバーでコンテキストメニューを表示する') >= 0.7);
+  assert.equal(ngramDice('abc', 'abc'), 1);
+
+  // Identical or near-identical (>= 0.85) titles without disjoint wave ordinals MUST stay blocked even with disjoint paths & accept
+  const identicalTitleDisjointBody = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Re-filing identical title with different body paths and accept',
+      issues: [{
+        title: 'トップバーのコンテキストメニューを表示する',
+        size: 'M',
+        body: '## 対象\n- app/src/input/pointer.ts\n```accept\nnpm test --prefix app\n```',
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{
+        number: 1346,
+        title: 'トップバーのコンテキストメニューを表示する',
+        body: '## 対象\n- lift/runtime/ss_input.c\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
+      }],
+      nowMs,
+    },
+  );
+  assert.equal(identicalTitleDisjointBody.ok, false);
+  assert.match(identicalTitleDisjointBody.error, /duplicates/);
+
+  const jpParticleDup = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Re-filing Japanese task with changed particle',
+      issues: [{ title: 'トップバーでコンテキストメニューを表示する', size: 'L', body: validBody }],
+    },
+    {
+      openIssues: [{ number: 1620, title: 'トップバーのコンテキストメニューを表示する', body: '' }],
+      closedIssues: [],
+      nowMs,
+    },
+  );
+  assert.equal(jpParticleDup.ok, false);
+  assert.match(jpParticleDup.error, /duplicates/);
+
+  // Composite title + accept + referenced paths catches reworded Japanese duplicates even when title alone is moderate
+  const rewordBodyA =
+    '## 対象\n- app/src/ui/screen-fit.ts\n- app/src/ui/desktop.ts\n```accept\nnode tools/e2e/run.mjs --scenarios regression --filter r01-hidpi-edge-and-text\n```';
+  const rewordBodyB =
+    '## 変更ファイル\n- app/src/ui/screen-fit.ts\n- app/src/ui/desktop.ts\n```accept\nnode tools/e2e/run.mjs --scenarios regression --filter r01-hidpi-edge-and-text\n```';
+  const rewordSim = issueSimilarity(
+    { title: 'HiDPI 対応により画面のぼやけを修正する', body: rewordBodyB },
+    { title: 'HiDPI 対応で画面がぼやける問題を修正する', body: rewordBodyA },
+  );
+  assert.equal(rewordSim.isDuplicate, true);
+  assert.ok(rewordSim.compositeScore >= 0.7);
+
+  const rewordDup = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Reworded HiDPI task',
+      issues: [{ title: 'HiDPI 対応により画面のぼやけを修正する', size: 'L', body: rewordBodyB }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{ number: 1347, title: 'HiDPI 対応で画面がぼやける問題を修正する', body: rewordBodyA }],
+      nowMs,
+    },
+  );
+  assert.equal(rewordDup.ok, false);
+  assert.match(rewordDup.error, /duplicates/);
+
+  // Open PR title dedupe blocks filing work already covered by an open PR
+  const openPrDup = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Duplicate of open PR',
+      issues: [{ title: 'Implement WebMIDI clock sync support for external synths', size: 'M', body: validBody }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [],
+      openPrs: [{ number: 1625, title: 'Add WebMIDI clock sync support for external synths', body: '' }],
+      nowMs,
+    },
+  );
+  assert.equal(openPrDup.ok, false);
+  assert.match(openPrDup.error, /duplicates/);
+
+  // Distinct real-style P2 vs P3 issues are NOT falsely treated as duplicates
+  const distinctP2P3 = issueSimilarity(
+    {
+      title: 'マウス 1000 Hz の入力の下で、画面の 1 秒区間の最低更新 fps を 120 に上げる（P2）',
+      body: 'app/src/engine/render-worker.ts app/src/engine/worker.ts\n```accept\nnode tools/p2-frames/measure.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" --dpr 1.75 --load a\n```',
+    },
+    {
+      title: '音が鳴る状態で、マウス 1000 Hz 入力と再生を続けても音声の途切れ（underrun）を 0 にする（P3）',
+      body: 'app/src/engine/render-worker.ts app/src/engine/worker.ts\n```accept\nnode tools/p3-audio-probe/measure-live.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" --dpr 1.75 --play 1\n```',
+    },
+  );
+  assert.equal(distinctP2P3.isDuplicate, false);
+
+  // Sequential Wave-2 C-4 milestones & disjoint target paths/accept must NOT be false-positived as duplicates
+  assert.deepEqual(extractWaveOrdinals('内蔵インストゥルメント第 2 段 16 件の 1 プラグイン 1 wasm 化'), [2]);
+  assert.deepEqual(extractWaveOrdinals('Wave 1 builtin plugins'), [1]);
+  const wave2GenAllowed = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Next sequential C-4 generators wave after #1604 closes',
+      issues: [{
+        title: '内蔵インストゥルメント第 2 段 16 件の 1 プラグイン 1 wasm 化',
+        size: 'XL',
+        body: '## 対象\n- lift/plugins/fruity-granulizer/plugin.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" fruity-granulizer\n```',
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{
+        number: 1604,
+        title: '内蔵インストゥルメント第 1 段 16 件の 1 プラグイン 1 wasm 化',
+        body: '## 対象\n- lift/plugins/3x-osc/plugin.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" 3x-osc\n```',
+      }],
+      nowMs,
+    },
+  );
+  assert.equal(wave2GenAllowed.ok, true);
+
+  const wave2FxAllowed = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Next sequential C-4 effects wave after #1605 closes',
+      issues: [{
+        title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化',
+        size: 'XL',
+        body: '## 対象\n- lift/plugins/gross-beat/plugin.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" gross-beat\n```',
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{
+        number: 1605,
+        title: '内蔵エフェクト未着地 16 件の 1 プラグイン 1 wasm 化',
+        body: '## 対象\n- lift/plugins/effector/plugin.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" effector\n```',
+      }],
+      nowMs,
+    },
+  );
+  assert.equal(wave2FxAllowed.ok, true);
+
+  // Re-filing the SAME wave ordinal (Wave 2 vs Wave 2) is still blocked as duplicate
+  const sameWaveDup = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Duplicate Wave 2 filing',
+      issues: [{ title: '内蔵エフェクト第 2 段 16 件を 1 プラグイン 1 wasm 化する', size: 'XL', body: validBody }],
+    },
+    {
+      openIssues: [{ number: 1700, title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化', body: '' }],
+      closedIssues: [],
+      nowMs,
+    },
+  );
+  assert.equal(sameWaveDup.ok, false);
+  assert.match(sameWaveDup.error, /duplicates/);
+
+  // Spurious '第 2 段' / 'Wave 2' appended to a non-wave title is rejected even when body paths differ or are empty
+  const spuriousWaveEmpty = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Spurious wave label on existing feature',
+      issues: [{ title: 'C-6 トップバーのコンテキストメニュー実装 第 2 段', size: 'M', body: validBody }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{ number: 1346, title: 'C-6 トップバーのコンテキストメニュー実装', body: '' }],
+      nowMs,
+    },
+  );
+  assert.equal(spuriousWaveEmpty.ok, false);
+  assert.match(spuriousWaveEmpty.error, /duplicates/);
+
+  const spuriousWaveDisjointPath = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Spurious wave label with different paths',
+      issues: [{
+        title: 'C-6 トップバーのコンテキストメニュー実装 第 2 段',
+        size: 'M',
+        body: '## 対象\n- app/src/ui/desktop.ts\n```accept\nnode --test app/test/unit/desktop.test.ts\n```',
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{
+        number: 1346,
+        title: 'C-6 トップバーのコンテキストメニュー実装',
+        body: '## 対象\n- app/src/input/pointer.ts\n```accept\nnode tools/e2e/run.mjs --scenarios regression/r16-topbar-menu-value\n```',
+      }],
+      nowMs,
+    },
+  );
+  assert.equal(spuriousWaveDisjointPath.ok, false);
+  assert.match(spuriousWaveDisjointPath.error, /duplicates/);
+
+  // Near-identical Japanese title re-filing with same subject is STILL blocked even when file paths & accept commands are disjoint
+  assert.ok(HIGH_TITLE_DUP_THRESHOLD >= 0.8 && HIGH_TITLE_DUP_THRESHOLD <= 0.85);
+  const nearIdenticalTitleDisjointTargets = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Near-identical Japanese title re-filing with different paths and accept',
+      issues: [{
+        title: 'トップバーのコンテキストメニューを表示させる',
+        size: 'M',
+        body: '## 対象\n- app/src/ui/desktop.ts\n```accept\nnode --test app/test/unit/desktop.test.ts\n```',
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{
+        number: 1346,
+        title: 'トップバーのコンテキストメニューを表示する',
+        body: '## 対象\n- lift/runtime/ss_input.c\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-rt-rust\n```',
+      }],
+      nowMs,
+    },
+  );
+  assert.equal(nearIdenticalTitleDisjointTargets.ok, false);
+  assert.match(nearIdenticalTitleDisjointTargets.error, /duplicates/);
+
+  // Distinct named plugins/subjects targeting completely disjoint files and accept commands are NOT blocked (e.g. Flanger vs Flangus, EQ vs EQ 2)
+  const disjointTargetAllowed = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Distinct target module with similar phrasing',
+      issues: [{
+        title: 'Fruity Flangus を 1 プラグイン 1 wasm 化する',
+        size: 'M',
+        body: '## 対象\n- lift/plugins/fruity-flangus/plugin.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" fruity-flangus\n```',
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{
+        number: 1650,
+        title: 'Fruity Flanger を 1 プラグイン 1 wasm 化する',
+        body: '## 対象\n- lift/plugins/fruity-flanger/plugin.tsv\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build -- fruity_flanger\n```',
+      }],
+      nowMs,
+    },
+  );
+  assert.equal(disjointTargetAllowed.ok, true);
+
+  const distinctVersionAllowed = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Distinct versioned plugin (Parametric EQ vs Parametric EQ 2)',
+      issues: [{
+        title: 'Fruity Parametric EQ 2 を 1 プラグイン 1 wasm 化する',
+        size: 'M',
+        body: '## 対象\n- lift/plugins/fruity-parametric-eq-2/plugin.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" fruity-parametric-eq-2\n```',
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{
+        number: 1651,
+        title: 'Fruity Parametric EQ を 1 プラグイン 1 wasm 化する',
+        body: '## 対象\n- lift/plugins/fruity-parametric-eq/plugin.tsv\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build -- fruity_parametric_eq\n```',
+      }],
+      nowMs,
+    },
+  );
+  assert.equal(distinctVersionAllowed.ok, true);
+
+  // Per-issue duplicate filtering drops only the duplicate sibling while keeping a valid sibling issue
+  const mixedDupAndValid = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Mixed duplicate and valid sibling',
+      issues: [
+        { title: 'トップバーでコンテキストメニューを表示する', size: 'M', body: validBody },
+        { title: 'オーディオ書き出し FLAC エンコーダ統合対応', size: 'L', body: validBody },
+      ],
+    },
+    {
+      openIssues: [{ number: 1620, title: 'トップバーのコンテキストメニューを表示する', body: '' }],
+      closedIssues: [],
+      nowMs,
+    },
+  );
+  assert.equal(mixedDupAndValid.ok, true);
+  assert.equal(mixedDupAndValid.issues.length, 1);
+  assert.equal(mixedDupAndValid.issues[0].title, 'オーディオ書き出し FLAC エンコーダ統合対応');
+  assert.equal(mixedDupAndValid.skipped?.length, 1);
+  assert.match(mixedDupAndValid.skipped[0], /duplicates/);
+
+  // 2. 100-closed-issue window (non-PR issues only, filtered before slicing)
+  assert.equal(CLOSED_DEDUP_WINDOW, 100);
+  const closedPool = [];
+  for (let i = 0; i < 99; i++) {
+    closedPool.push({ number: 3000 - i, title: `クローズ済み無関係タスク番号 ${i + 1}`, body: '' });
+    if (i < 10) closedPool.push({ number: 4000 - i, pull_request: { url: 'https://example.invalid/pr' }, title: `PR ${i}` });
+  }
+  closedPool.push({ number: 2900, title: 'ピアノロールのコード進行生成機能を安定化する', body: '' }); // 100th non-PR closed issue
+  closedPool.push({ number: 2899, title: 'サンプルブラウザの波形プレビュー描画を高速化する', body: '' }); // 101st non-PR closed issue
+
+  const hitAt100 = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Matches 100th closed issue',
+      issues: [{ title: 'ピアノロールでコード進行生成機能を安定化する', size: 'L', body: validBody }],
+    },
+    { openIssues: [], closedIssues: closedPool, nowMs },
+  );
+  assert.equal(hitAt100.ok, false);
+  assert.match(hitAt100.error, /duplicates/);
+
+  const outsideAt101 = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Matches 101st closed issue outside 100-issue window',
+      issues: [{ title: 'サンプルブラウザの波形プレビュー描画を高速化する', size: 'L', body: validBody }],
+    },
+    { openIssues: [], closedIssues: closedPool, nowMs },
+  );
+  assert.equal(outsideAt101.ok, true);
+
+  // 3. Size cap (L-037): VALID_SIZES is strictly M/L/XL ('S' is rejected)
+  assert.deepEqual(VALID_SIZES, ['M', 'L', 'XL']);
+  const smallRejected = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Too granular',
+      issues: [{ title: '小さなラベル文言を修正するだけのタスク', size: 'S', body: validBody }],
+    },
+    { openIssues: [], closedIssues: [], nowMs },
+  );
+  assert.equal(smallRejected.ok, false);
+  assert.match(smallRejected.error, /invalid size "S"; expected M\/L\/XL/);
+
+  // 4. Non-trivial accept validator rejects no-ops, bare ls/test -f, quoted tricks, subshell/semicolon/pipe bypasses, and accepts valid cargo/npm/npx forms
+  for (const badCmd of [
+    'true',
+    ':',
+    'echo ok',
+    'echo "npm test --prefix app"',
+    'ls -la app/src',
+    'test -f app/src/main.ts',
+    'test -d "$PWD/lift/out-app/bundle/raw/ss-Oz"',
+    'test -f app/src/main.ts && echo ok',
+    'npm test --prefix app || true',
+    'npm test --prefix app || (true)',
+    'npm test --prefix app || ls',
+    'npm test --prefix app || bash -c true',
+    'npm test --prefix app || { echo fail; true; }',
+    'npm test --prefix app || :',
+    'npm test --prefix app || echo ok',
+    'npm test --prefix app; true',
+    'npm test --prefix app; ls',
+    'npm test --prefix app; echo ok && :',
+    'exit 0; npm test --prefix app',
+    'exit 0 && npm test --prefix app',
+    '! npm test --prefix app',
+    'npm test --prefix app &',
+    'npm test --prefix app & echo ok',
+    'true || npm test --prefix app',
+    'if false; then npm test --prefix app; fi',
+    'while false; do npm test --prefix app; done',
+    'until true; do npm test --prefix app; done',
+    '(npm test --prefix app; ls)',
+    'echo ok && (node --test spec/harness-v2.test.mjs || (true))',
+    'for i in 1; do node --test spec/harness-v2.test.mjs; ls; done',
+    'node --test spec/harness-v2.test.mjs | cat',
+    'npm test --prefix app | grep -q ok',
+    'npm test --prefix app | jq .',
+    'set -o pipefail && npm test --prefix app | cat',
+    'node -e "process.exit(0)"',
+    '# comment only',
+  ]) {
+    assert.equal(validateAcceptCommand(badCmd).ok, false, `expected trivial accept rejection for: ${badCmd}`);
+    const planRes = validatePmPlan(
+      {
+        action: 'create',
+        reason: 'Trivial accept attempt',
+        issues: [{ title: '新しい MIDI ルーティング機能を実装する', size: 'M', body: `## Goal\nTest\n\`\`\`accept\n${badCmd}\n\`\`\`` }],
+      },
+      { openIssues: [], closedIssues: [], nowMs },
+    );
+    assert.equal(planRes.ok, false, `validatePmPlan must reject trivial accept: ${badCmd}`);
+  }
+  for (const goodCmd of [
+    'npm test --prefix app',
+    'npm --prefix app run build',
+    'npm --prefix app run type-check',
+    'npm --prefix app run e2e',
+    'cd app && npx tsc --noEmit',
+    'npx playwright test',
+    'node --test spec/harness-v2.test.mjs',
+    'bash guard/scan.sh',
+    'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    'cargo --manifest-path lift/Cargo.toml test',
+    'cargo run --manifest-path lift/Cargo.toml -p ss-build -- --help',
+    'node tools/e2e/run.mjs --scenarios smoke',
+    'test -f lift/plugins/foo/plugin.tsv && cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    'for i in 1 2 3; do node tools/p3-audio-probe/measure-live.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" || exit 1; done',
+    'node --test spec/harness-v2.test.mjs || { echo failed >&2; exit 1; }',
+    'npm test --prefix app 2>&1',
+    'set -o pipefail && npm test --prefix app | grep -q pass',
+  ]) {
+    assert.equal(validateAcceptCommand(goodCmd).ok, true, `expected real accept command to pass: ${goodCmd}`);
+  }
+
+  // 5. Linked-PR double-fire suppression (same-repo only, ignores cross-repo Closes)
+  assert.equal(prHasLinkedIssue({ headRef: 'agent/issue-1616', body: '' }), true);
+  assert.equal(prHasLinkedIssue({ headRef: 'fix/misc', body: 'Fixes #1599' }), true);
+  assert.equal(prHasLinkedIssue({ headRef: 'fix/misc', body: 'Resolves signature-studio/signature-studio#1604' }), true);
+  assert.equal(prHasLinkedIssue({ headRef: 'fix/misc', body: 'Closes other-org/other-repo#5', closingIssuesCount: 0 }), false);
+  assert.equal(prHasLinkedIssue({ headRef: 'fix/misc', body: '', closingIssuesCount: 1 }), true);
+  assert.equal(prHasLinkedIssue({ headRef: 'harness/chore', body: 'Standalone refactor', closingIssuesCount: 0 }), false);
+  assert.equal(checkBudget({ openIssues: [], triggerPr: { headRef: 'agent/issue-1616', body: 'Closes #1616' }, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: [], triggerPr: { headRef: 'harness/chore', body: 'Standalone refactor', closingIssuesCount: 0 }, nowMs }).allow, true);
+
+  // 6. Live re-check cap enforcement in applyPlan()
+  const mockProject = () => ({
+    id: 'PVT_3',
+    fields: {
+      nodes: [
+        { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] },
+        { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+      ],
+    },
+  });
+
+  // 6a. Concurrent run already filled MAX_OPEN_TASKS (8/8) before applyPlan creates any issue
+  let createdCalls = 0;
+  let openFetchCalls = 0;
+  const fullLiveOpen = Array.from({ length: MAX_OPEN_TASKS }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
+  const resFull = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Stale plan from earlier snapshot',
+      issues: [{ title: '新規 MIDI クロック同期機能を実装する', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` }],
+    },
+    {
+      nowMs: () => nowMs,
+      fetchOpenIssues: () => {
+        openFetchCalls++;
+        return fullLiveOpen;
+      },
+      fetchOpenPrs: () => [],
+      fetchRecentIssues24h: () => [],
+      fetchProject: mockProject,
+      createIssue: () => {
+        createdCalls++;
+        return { number: 9001, node_id: 'I_9001' };
+      },
+    },
+  );
+  assert.equal(openFetchCalls, 1);
+  assert.equal(createdCalls, 0);
+  assert.equal(resFull.applied.length, 0);
+  assert.equal(resFull.skipped?.length, 1);
+  assert.match(resFull.skipped[0].reason, /budget cap reached/);
+
+  // 6b. 7/8 open issues + GitHub read-replica lag: creates 1st issue, refuses 2nd issue so MAX_OPEN_TASKS (8) is never exceeded
+  let nextNum = 1700;
+  let lagFetchCalls = 0;
+  const sevenOpen = Array.from({ length: MAX_OPEN_TASKS - 1 }, (_, i) => ({ number: 1600 + i, title: `Existing open ${i}`, body: '' }));
+  const resLag = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Two issues proposed',
+      issues: [
+        { title: 'WebMIDI デバイス入出力の統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+        { title: 'OPFS プロジェクト自動バックアップを実装する', type: 'Task', size: 'M', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+      ],
+    },
+    {
+      nowMs: () => nowMs,
+      fetchOpenIssues: () => {
+        lagFetchCalls++;
+        return sevenOpen; // intentionally unchanged to simulate GitHub API read-after-write lag
+      },
+      fetchOpenPrs: () => [],
+      fetchRecentIssues24h: () => [],
+      fetchProject: mockProject,
+      createIssue: (_repo, payload) => ({ number: ++nextNum, node_id: `I_${nextNum}`, ...payload }),
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => ({}),
+    },
+  );
+  assert.equal(lagFetchCalls, 2);
+  assert.equal(resLag.applied.length, 1);
+  assert.equal(resLag.skipped?.length, 1);
+  assert.match(resLag.skipped[0].reason, /open=8\/8/);
+
+  // 6c. MAX_PM_ISSUES_24H (4) enforced live across iterations
+  let nextDailyNum = 1800;
+  const threeRecentPm = Array.from({ length: MAX_PM_ISSUES_24H - 1 }, (_, i) => ({
+    number: 1500 + i,
+    title: `Recent PM ${i}`,
+    created_at: '2026-12-03T06:00:00Z',
+    body: `Done\n\n${PM_MARKER}`,
+  }));
+  const resDaily = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Two issues when 3/4 daily used',
+      issues: [
+        { title: 'WebMIDI デバイス入出力の統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+        { title: 'OPFS プロジェクト自動バックアップを実装する', type: 'Task', size: 'M', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+      ],
+    },
+    {
+      nowMs: () => nowMs,
+      fetchOpenIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchRecentIssues24h: () => threeRecentPm,
+      fetchProject: mockProject,
+      createIssue: (_repo, payload) => ({ number: ++nextDailyNum, node_id: `I_${nextDailyNum}`, ...payload }),
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => ({}),
+    },
+  );
+  assert.equal(resDaily.applied.length, 1);
+  assert.equal(resDaily.skipped?.length, 1);
+  assert.match(resDaily.skipped[0].reason, /pm24h=4\/4/);
+
+  // 6d. MAX_ISSUES_PER_RUN (2) hard cap + live concurrent duplicate skip
+  let nextRunNum = 1900;
+  const resRunCap = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Oversized plan with 3 issues + 1 live duplicate',
+      issues: [
+        { title: 'トップバーでコンテキストメニューを表示する', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+        { title: 'WebMIDI デバイス入出力の統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+        { title: 'OPFS プロジェクト自動バックアップを実装する', type: 'Task', size: 'M', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+        { title: 'オーディオ書き出し FLAC エンコーダ統合対応', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+      ],
+    },
+    {
+      nowMs: () => nowMs,
+      fetchOpenIssues: () => [{ number: 1650, title: 'トップバーのコンテキストメニューを表示する', body: '' }],
+      fetchOpenPrs: () => [{ number: 1660, title: 'オーディオ書き出し FLAC エンコーダ統合対応', body: '' }],
+      fetchRecentIssues24h: () => [],
+      fetchProject: mockProject,
+      createIssue: (_repo, payload) => ({ number: ++nextRunNum, node_id: `I_${nextRunNum}`, ...payload }),
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => ({}),
+    },
+  );
+  assert.equal(resRunCap.applied.length, MAX_ISSUES_PER_RUN);
+  assert.equal(resRunCap.skipped?.length, 2);
+  assert.match(resRunCap.skipped[0].reason, /live duplicate/);
+  assert.match(resRunCap.skipped[1].reason, /per-run cap reached/);
+
+  // 6e. Live open PR duplicate is also caught inside applyPlan()
+  const resPrDup = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Concurrent PR already opened for same feature',
+      issues: [{ title: 'オーディオ書き出しで FLAC エンコーダ統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` }],
+    },
+    {
+      nowMs: () => nowMs,
+      fetchOpenIssues: () => [],
+      fetchOpenPrs: () => [{ number: 1660, title: 'オーディオ書き出し FLAC エンコーダ統合対応', body: '' }],
+      fetchRecentIssues24h: () => [],
+      fetchProject: mockProject,
+      createIssue: () => {
+        throw new Error('must not create live duplicate of open PR');
+      },
+    },
+  );
+  assert.equal(resPrDup.applied.length, 0);
+  assert.equal(resPrDup.skipped?.length, 1);
+  assert.match(resPrDup.skipped[0].reason, /live duplicate/);
+
+  // 7. Proactive file-overlap serialization hints & prompt instructions
+  assert.deepEqual(extractReferencedPaths('Edit app/src/engine/{worker,render-worker,desk-gl}.ts and lift/runtime/ss_desk.c.'), [
+    'app/src/engine/desk-gl.ts',
+    'app/src/engine/render-worker.ts',
+    'app/src/engine/worker.ts',
+    'lift/runtime/ss_desk.c',
+  ]);
+  const renderOnlyHot = inferHotFiles({ title: 'Update render worker', body: 'Modify app/src/engine/render-worker.ts only.' });
+  assert.deepEqual(renderOnlyHot.hotFiles, ['render-worker.ts']);
+  const multiHot = inferHotFiles({
+    title: 'Serialize audio & plugins',
+    body: 'Touches app/src/engine/worker.ts, lift/runtime/ss_thread.c, and lift/crates/ss-build/src/plugins.rs',
+  });
+  assert.deepEqual(multiHot.hotFiles, ['worker.ts', 'ss_thread.c', 'plugins.rs']);
+
+  // Deterministic hot-file blocked_by auto-attachment in validatePmPlan() and applyPlan()
+  const hotOpenIssues = [
+    { number: 1609, title: 'P3 Audio zero underruns', body: 'Touches app/src/engine/worker.ts and lift/runtime/ss_thread.c' },
+    { number: 1599, title: 'FLEX integration', body: 'Touches lift/crates/ss-build/src/plugins.rs' },
+  ];
+  assert.deepEqual(
+    inferHotFileBlockers({ title: 'Audio worker tuning', body: 'Edit app/src/engine/worker.ts' }, hotOpenIssues),
+    [1609],
+  );
+  const autoBlockedPlan = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Touches shared worker.ts without listing blocked_by',
+      issues: [{
+        title: '音声リングバッファの計測トレースを worker.ts へ統合する',
+        size: 'L',
+        blocked_by: [],
+        body: '## 対象\n- app/src/engine/worker.ts\n```accept\nnode --test app/test/unit/audio-ring.test.ts\n```',
+      }],
+    },
+    { openIssues: hotOpenIssues, closedIssues: [], nowMs },
+  );
+  assert.equal(autoBlockedPlan.ok, true);
+  assert.deepEqual(autoBlockedPlan.issues[0].blocked_by, [1609]);
+
+  // applyPlan() also serializes same-run sibling tasks sharing a hot file (task #2 blocked by task #1 -> Backlog)
+  let nextHotNum = 1950;
+  const attachedHotDeps = [];
+  const resHotSibling = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Two sibling tasks both touching desk-gl.ts',
+      issues: [
+        {
+          title: 'WebGL2 テクスチャアップロード統計の計測を追加する',
+          type: 'Task',
+          size: 'M',
+          blocked_by: [],
+          body: `## 対象\n- app/src/engine/desk-gl.ts\n\`\`\`accept\nnode --test app/test/unit/desk-gl.test.ts\n\`\`\`\n\n${PM_MARKER}`,
+        },
+        {
+          title: 'HiDPI 1.5 倍率での WebGL2 スケーリング検証を追加する',
+          type: 'Task',
+          size: 'M',
+          blocked_by: [],
+          body: `## 対象\n- app/src/engine/desk-gl.ts\n\`\`\`accept\nnode tools/e2e/run.mjs --scenarios regression/r01-hidpi-edge-and-text\n\`\`\`\n\n${PM_MARKER}`,
+        },
+      ],
+    },
+    {
+      nowMs: () => nowMs,
+      fetchOpenIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchRecentIssues24h: () => [],
+      fetchProject: mockProject,
+      createIssue: (_repo, payload) => ({ number: ++nextHotNum, id: 90000 + nextHotNum, node_id: `I_${nextHotNum}`, ...payload }),
+      fetchBlocker: (_repo, n) => ({ number: n, id: 90000 + n, state: 'open' }),
+      attachBlocker: (_repo, issueNum, blockerId) => {
+        attachedHotDeps.push({ issueNum, blockerId });
+      },
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => ({}),
+    },
+  );
+  assert.equal(resHotSibling.applied.length, 2);
+  assert.equal(resHotSibling.applied[0].status, 'Ready');
+  assert.equal(resHotSibling.applied[1].status, 'Backlog');
+  assert.deepEqual(attachedHotDeps, [{ issueNum: 1952, blockerId: 91951 }]);
+
+  const hotPrompt = buildPmPrompt({
+    snapshot: {
+      openIssues: [
+        { number: 1609, title: 'P3 Audio zero underruns', body: 'Touches app/src/engine/worker.ts, app/src/engine/render-worker.ts, lift/runtime/ss_thread.c' },
+        { number: 1599, title: 'FLEX integration', body: 'Touches lift/crates/ss-build/src/plugins.rs' },
+      ],
+      closedIssues: Array.from({ length: 100 }, (_, i) => ({ number: 2000 - i, title: `Closed item ${i + 1}`, body: '' })),
+      openPrs: [],
+    },
+  });
+  assert.match(hotPrompt, /#1609: P3 Audio zero underruns \[hot files: worker\.ts, render-worker\.ts, ss_thread\.c\]/);
+  assert.match(hotPrompt, /#1599: FLEX integration \[hot files: plugins\.rs\]/);
+  assert.match(hotPrompt, /#1901: Closed item 100/);
+  assert.match(hotPrompt, /set -o pipefail/);
+  assert.match(hotPrompt, /Proactive file-overlap serialization/);
+  assert.match(hotPrompt, /blocked_by/);
+  for (const f of SHARED_HOT_FILES) {
+    assert.ok(hotPrompt.includes(`\`${f}\``), `buildPmPrompt must list shared hot file ${f}`);
   }
 });
 

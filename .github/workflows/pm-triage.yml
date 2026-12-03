@@ -1,5 +1,5 @@
 # Event-Driven PM Issue-Filing Workflow (Strict GitHub Workflow Policy compliant: zero schedule/dispatch/call/workflow_run)
-# - Triggered strictly on issues:closed or merged pull_request:closed.
+# - Triggered on issues:closed, or merged pull_request:closed only when the PR has no linked issue (avoids double-firing on Closes #N).
 # - Privilege-separated: untrusted `pm-plan` job runs sandboxed read-only OpenCode with ZERO GH_TOKEN / GH_APP_* secrets;
 #   isolated `pm-apply` job re-validates caps/schema and files Backlog Task issues into Project #3 via App token.
 name: pm-triage
@@ -23,7 +23,8 @@ concurrency:
 jobs:
   pm-plan:
     name: Event-Driven PM Plan (Isolated, Read-Only)
-    if: "github.event_name == 'issues' || github.event.pull_request.merged == true"
+    if: >-
+      github.event_name == 'issues' || (github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -56,14 +57,19 @@ jobs:
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pm-out"
-          [ "$EVENT_NAME" = "issues" ] && trigger="issue #$ISSUE_NUM closed: $ISSUE_TITLE" || trigger="PR #$PR_NUM merged: $PR_TITLE"
+          trigger_pr=null
+          if [ "$EVENT_NAME" = "issues" ]; then trigger="issue #$ISSUE_NUM closed: $ISSUE_TITLE"; else
+            trigger="PR #$PR_NUM merged: $PR_TITLE"
+            closing=$(gh api graphql -f query='query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){closingIssuesReferences(first:1){totalCount}}}}' -F o="${GH_REPO%%/*}" -F n="${GH_REPO#*/}" -F p="$PR_NUM" --jq '.data.repository.pullRequest.closingIssuesReferences.totalCount // 0')
+            trigger_pr=$(jq -c --argjson c "$closing" '{number:.pull_request.number,headRef:(.pull_request.head.ref//""),body:(.pull_request.body//""),closingIssuesCount:$c}' "$GITHUB_EVENT_PATH")
+          fi
           since_iso=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
           gh api --paginate --slurp "repos/$GH_REPO/issues?state=open&per_page=100" | jq '[.[][]]' > "$RUNNER_TEMP/open-issues.json"
-          gh api "repos/$GH_REPO/issues?state=closed&sort=updated&direction=desc&per_page=30" > "$RUNNER_TEMP/closed-issues.json"
+          gh api graphql -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){issues(states:CLOSED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title body createdAt}}}}' -F o="${GH_REPO%%/*}" -F n="${GH_REPO#*/}" --jq '[.data.repository.issues.nodes[]|{number,title,body,created_at:.createdAt}]' > "$RUNNER_TEMP/closed-issues.json"
           gh api --paginate --slurp "repos/$GH_REPO/issues?state=all&since=$since_iso&per_page=100" | jq '[.[][]]' > "$RUNNER_TEMP/recent-24h.json"
           gh api --paginate --slurp "repos/$GH_REPO/pulls?state=open&per_page=100" | jq '[.[][]]' > "$RUNNER_TEMP/open-prs.json"
-          jq -n --arg trigger "$trigger" --slurpfile open "$RUNNER_TEMP/open-issues.json" --slurpfile closed "$RUNNER_TEMP/closed-issues.json" --slurpfile recent24h "$RUNNER_TEMP/recent-24h.json" --slurpfile prs "$RUNNER_TEMP/open-prs.json" \
-            '{trigger: $trigger, openIssues: $open[0], closedIssues: $closed[0], recentIssues24h: $recent24h[0], openPrs: $prs[0]}' > "$RUNNER_TEMP/pm-out/snapshot.json"
+          jq -n --arg trigger "$trigger" --argjson triggerPr "$trigger_pr" --slurpfile open "$RUNNER_TEMP/open-issues.json" --slurpfile closed "$RUNNER_TEMP/closed-issues.json" --slurpfile recent24h "$RUNNER_TEMP/recent-24h.json" --slurpfile prs "$RUNNER_TEMP/open-prs.json" \
+            '{trigger: $trigger, triggerPr: $triggerPr, openIssues: $open[0], closedIssues: $closed[0], recentIssues24h: $recent24h[0], openPrs: $prs[0]}' > "$RUNNER_TEMP/pm-out/snapshot.json"
           budget=$(node tools/harness-v2/pm-triage.mjs precheck "$RUNNER_TEMP/pm-out/snapshot.json")
           echo "$budget"
           allow=$(jq -r .allow <<<"$budget")
