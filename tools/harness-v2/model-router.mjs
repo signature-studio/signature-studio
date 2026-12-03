@@ -9,7 +9,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REVIEW_BOT_LOGIN, TRUSTED_REVIEW_ASSOC } from './auto-merge-gate.mjs';
+import { REVIEW_BOT_LOGIN, isTrustedHumanActor } from './auto-merge-gate.mjs';
 import { BRIDGE_BOT_LOGIN, WORKER_BOT_LOGIN } from './constants.mjs';
 
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
@@ -77,8 +77,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
     let latestVerdict = null;
     for (const r of prReviews) {
       const login = String(r?.user?.login ?? '');
-      const assoc = String(r?.author_association ?? '').toUpperCase();
-      if (login !== REVIEW_BOT_LOGIN && !TRUSTED_REVIEW_ASSOC.has(assoc)) continue;
+      if (login !== REVIEW_BOT_LOGIN && !isTrustedHumanActor(r?.user, r?.author_association)) continue;
       const state = String(r?.state ?? '').toUpperCase();
       if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
       if (!latestVerdict || Number(r?.id ?? 0) >= Number(latestVerdict.id ?? 0)) {
@@ -108,11 +107,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
       const login = String(c?.user?.login ?? '');
       const isLlmChangesRequested = login === REVIEW_BOT_LOGIN && body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER);
       if (isLlmChangesRequested && (latestPrFeedback || latestPrVerdictState === 'APPROVED')) continue;
-      if (c?.user?.type === 'Bot' && !isLlmChangesRequested) continue;
-      if (!isLlmChangesRequested) {
-        const assoc = String(c?.author_association ?? '').toUpperCase();
-        if (!TRUSTED_REVIEW_ASSOC.has(assoc)) continue;
-      }
+      if (!isLlmChangesRequested && !isTrustedHumanActor(c?.user, c?.author_association)) continue;
       if (
         !isLlmChangesRequested &&
         (

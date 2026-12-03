@@ -6,7 +6,12 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN, WORKER_BOT_LOGIN } from './constants.mjs';
+import {
+  BRIDGE_BOT_LOGIN,
+  DEPENDABOT_LOGIN,
+  TRUSTED_OPERATOR_LOGINS,
+  WORKER_BOT_LOGIN,
+} from './constants.mjs';
 
 export const REVIEW_BOT_LOGIN = 'oc-pm-for-signature-studio[bot]';
 export const AUTO_MERGE_LABEL = 'auto-merge';
@@ -181,6 +186,16 @@ export function latestCheckRunsByName(checkRuns = []) {
   return map;
 }
 
+export function isTrustedHumanActor(user, authorAssociation) {
+  const login = String(user?.login ?? '');
+  if (!login) return false;
+  if (String(user?.type ?? '').toLowerCase() === 'bot' || login.toLowerCase().endsWith('[bot]')) {
+    return false;
+  }
+  const assoc = String(authorAssociation ?? '').toUpperCase();
+  return TRUSTED_OPERATOR_LOGINS.has(login) || TRUSTED_REVIEW_ASSOC.has(assoc);
+}
+
 export function summarizeReviews(reviews = [], headSha = '') {
   const latestByUser = new Map();
   for (const r of reviews) {
@@ -188,8 +203,7 @@ export function summarizeReviews(reviews = [], headSha = '') {
     if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED' && state !== 'DISMISSED') continue;
     const login = String(r?.user?.login ?? '');
     if (!login) continue;
-    const assoc = String(r?.author_association ?? '').toUpperCase();
-    const trusted = login === REVIEW_BOT_LOGIN || TRUSTED_REVIEW_ASSOC.has(assoc);
+    const trusted = login === REVIEW_BOT_LOGIN || isTrustedHumanActor(r?.user, r?.author_association);
     if (!trusted) continue;
     const prev = latestByUser.get(login);
     if (!prev || Number(r.id ?? 0) >= Number(prev.id ?? 0)) {
