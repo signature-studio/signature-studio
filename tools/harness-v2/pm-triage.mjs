@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // tools/harness-v2/pm-triage.mjs precheck | build-prompt | validate | apply
 // Event-driven Actions PM issue-filing controller (zero schedule, zero sticky session).
-// Enforces hard anti-runaway caps, duplicate suppression, valid single-line ```accept blocks,
+// Enforces hard anti-runaway caps, Japanese-safe duplicate suppression, non-trivial single-line
+// ```accept validation, proactive hot-file serialization, live pre-create budget re-checks,
 // and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -14,13 +15,37 @@ export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const MAX_ISSUES_PER_RUN = 2;
 export const MAX_OPEN_TASKS = 8;
 export const MAX_PM_ISSUES_24H = 4;
+export const CLOSED_DEDUP_WINDOW = 100;
+export const TITLE_DUP_THRESHOLD = 0.65;
+export const HIGH_TITLE_DUP_THRESHOLD = 0.82;
+export const COMPOSITE_DUP_THRESHOLD = 0.7;
 export const MAX_PLAN_CHARS = 40000;
 export const MAX_INSTRUCTIONS_CHARS = 16000;
-export const VALID_SIZES = ['S', 'M', 'L', 'XL'];
+export const VALID_SIZES = ['M', 'L', 'XL'];
+export const SHARED_HOT_FILES = [
+  'worker.ts',
+  'render-worker.ts',
+  'desk-gl.ts',
+  'ss_thread.c',
+  'ss_desk.c',
+  'plugins.rs',
+];
 export const PROJECT_ORG = 'signature-studio';
 export const PROJECT_NUMBER = 3;
 
 const GLOBAL_LEGACY_FL_RE = new RegExp(LEGACY_FL_NAME_RE.source, `${LEGACY_FL_NAME_RE.flags.replace(/g/g, '')}g`);
+const LINKED_ISSUE_BODY_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/gi;
+const AGENT_ISSUE_BRANCH_RE = /^agent\/issue-\d+$/;
+const REPO_PATH_RE =
+  /(?:^|[^\w./-])((?:app|lift|ci|tools|guard|spec|pm-work|inputs|docs|\.github)\/[A-Za-z0-9_./*{},-]+)/g;
+const NOOP_SEGMENT_RE = /^(?:true|:|echo(?:\s|$).*|printf(?:\s|$).*|ls(?:\s|$).*|pwd|date|whoami|exit\s+0)$/i;
+const EARLY_ZERO_EXIT_RE = /^(?:(?:exit|return)\s+0(?:\s|$)|exit$|exec\s+(?:true|:|echo|printf|ls)(?:\s|$))/i;
+const SET_PIPEFAIL_RE = /^set\s+(?:-[a-zA-Z]*o\s+pipefail|-o\s+pipefail)\b/;
+const NOOP_PIPE_SINK_RE = /^(?:true|:|cat(?:\s|$).*|head(?:\s|$).*|tail(?:\s|$).*|wc(?:\s|$).*|echo(?:\s|$).*|printf(?:\s|$).*|tee(?:\s|$).*)$/i;
+const EXPLICIT_FAIL_RE = /^(?:false|exit\s+(?:[1-9]\d*|\$\?))(?:\s|$)/;
+const REAL_VERIFY_SEGMENT_RE =
+  /^(?:node\s+--test\b|(?:node|bash|sh)\s+(?:\.\/)?(?:tools|guard|spec)\/\S+|(?:\.\/)?(?:tools|guard|spec)\/\S+|npm\s+(?:(?:--prefix\s+\S+|-C\s+\S+)\s+)*(?:test\b|run\s+(?:test|build|lint|fmt|check|typecheck|type-check|e2e)(?:[:._-][A-Za-z0-9._-]+)?\b)|cargo\s+(?:(?:--manifest-path(?:=|\s+)\S+|--locked|--release|--offline|--frozen|--quiet|-q|--verbose|-v|-p\s+\S+|--package(?:=|\s+)\S+)\s+)*(?:test|build|check|clippy|fmt|run)\b|(?:(?:\.\/)?lift\/target\/(?:release|debug)\/)?ss-build\s+[a-z]|(?:(?:npx\s+(?:(?:--no-install|--yes|-y|--prefix\s+\S+)\s+)*|(?:\.\/)?node_modules\/\.bin\/))?(?:vitest|tsc|oxlint|oxfmt|playwright)\b)/;
+const WAVE_ORDINAL_RE = /(?:第\s*(\d+)\s*(?:段|波|弾|段階|フェーズ|部|章)|\b(?:wave|phase|stage|batch|part|round)\s*[-#]?\s*(\d+)\b)/gi;
 
 export function sanitizePromptLegacyTokens(text = '') {
   let out = String(text ?? '');
@@ -73,6 +98,20 @@ export function shouldPromoteAfterBacklogWrite(openBlockers = [], fetchBlocker) 
   return openBlockers.every((blockerNum) => fetchBlocker(blockerNum)?.state === 'closed');
 }
 
+export function prHasLinkedIssue(pr = null, repo = 'signature-studio/signature-studio') {
+  if (!pr || typeof pr !== 'object') return false;
+  if (Number(pr.closingIssuesCount ?? 0) > 0) return true;
+  const headRef = String(pr.headRef ?? pr.head?.ref ?? pr.headRefName ?? '').trim();
+  if (AGENT_ISSUE_BRANCH_RE.test(headRef)) return true;
+  const targetRepo = String(pr.repo ?? repo ?? '').trim().toLowerCase();
+  const body = String(pr.body ?? '');
+  for (const m of body.matchAll(LINKED_ISSUE_BODY_RE)) {
+    const refRepo = m[1] ? m[1].toLowerCase() : '';
+    if (!refRepo || (targetRepo && refRepo === targetRepo)) return true;
+  }
+  return false;
+}
+
 export function extractSingleAcceptCommand(body = '') {
   const lines = String(body).replace(/\r/g, '').split('\n');
   const fence = /^```accept[ \t]*$/;
@@ -90,26 +129,575 @@ export function extractSingleAcceptCommand(body = '') {
   return cmds.length === 1 ? cmds[0] : null;
 }
 
-export function tokenizeTitle(title = '') {
-  return new Set(
-    String(title)
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, ' ')
-      .split(/\s+/)
-      .filter((t) => t.length >= 2),
-  );
+function unwrapOuterGroup(text = '') {
+  let s = String(text ?? '').trim();
+  for (;;) {
+    if (s.length < 2) break;
+    const open = s[0];
+    const close = open === '(' ? ')' : open === '{' ? '}' : null;
+    if (!close || s[s.length - 1] !== close) break;
+    let depth = 0;
+    let quote = null;
+    let escape = false;
+    let wrapsAll = true;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (ch === '\\' && quote !== "'") {
+        escape = true;
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === open) depth++;
+      else if (ch === close) {
+        depth--;
+        if (depth === 0 && i < s.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll || depth !== 0) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
 }
 
-export function titleSimilarity(a, b) {
-  const sa = tokenizeTitle(a);
-  const sb = tokenizeTitle(b);
+function splitTopLevelStatements(cmd = '') {
+  const s = unwrapOuterGroup(cmd);
+  const stmts = [];
+  let cur = '';
+  let quote = null;
+  let escape = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let blockDepth = 0;
+  let word = '';
+  const flushWord = () => {
+    if (!word) return;
+    if (word === 'for' || word === 'while' || word === 'until' || word === 'if' || word === 'case') blockDepth++;
+    else if ((word === 'done' || word === 'fi' || word === 'esac') && blockDepth > 0) blockDepth--;
+    word = '';
+  };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escape) {
+      cur += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      flushWord();
+      cur += ch;
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      flushWord();
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      word += ch;
+      cur += ch;
+      continue;
+    }
+    flushWord();
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (ch === ';' && parenDepth === 0 && braceDepth === 0 && blockDepth === 0) {
+      if (cur.trim()) stmts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  flushWord();
+  if (cur.trim()) stmts.push(cur.trim());
+  return stmts;
+}
+
+function splitShellSegments(cmd = '') {
+  const segments = [];
+  let cur = '';
+  let prevOp = '';
+  let quote = null;
+  let escape = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  const push = (nextOp) => {
+    const text = cur.trim();
+    if (text) segments.push({ op: prevOp, text });
+    cur = '';
+    prevOp = nextOp;
+  };
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escape) {
+      cur += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      cur += ch;
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+      cur += ch;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      cur += ch;
+      continue;
+    }
+    if (parenDepth === 0 && braceDepth === 0) {
+      if ((ch === '&' && cmd[i + 1] === '&') || (ch === '|' && cmd[i + 1] === '|')) {
+        push(cmd.slice(i, i + 2));
+        i++;
+        continue;
+      }
+      if (ch === ';' || ch === '|') {
+        push(ch);
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  push('');
+  return segments;
+}
+
+function hasUnquotedBackgroundOperator(cmd = '') {
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch !== '&') continue;
+    const prev = cmd[i - 1] ?? '';
+    const next = cmd[i + 1] ?? '';
+    if (next === '&') {
+      i++;
+      continue;
+    }
+    if (prev === '>' || prev === '<' || next === '>') continue;
+    return true;
+  }
+  return false;
+}
+
+function stripSegmentPreamble(segment = '') {
+  let s = unwrapOuterGroup(segment);
+  for (;;) {
+    const unwrapped = unwrapOuterGroup(s);
+    if (unwrapped !== s) {
+      s = unwrapped;
+      continue;
+    }
+    const kw = /^do\b\s*/.exec(s);
+    if (kw) {
+      s = s.slice(kw[0].length);
+      continue;
+    }
+    const env = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+/.exec(s);
+    if (env) {
+      s = s.slice(env[0].length);
+      continue;
+    }
+    break;
+  }
+  return s.replace(/[;)}]+$/g, '').trim();
+}
+
+function isExplicitFailFallback(segment = '') {
+  const innerStmts = splitTopLevelStatements(segment);
+  if (innerStmts.length === 0) return false;
+  const tail = stripSegmentPreamble(innerStmts[innerStmts.length - 1]);
+  return EXPLICIT_FAIL_RE.test(tail);
+}
+
+function inspectStatementSegments(stmt = '', initialPipefail = false) {
+  const segments = splitShellSegments(unwrapOuterGroup(stmt));
+  let hasRealVerification = false;
+  let verifiedBeforeLoop = false;
+  let inLoop = false;
+  let pipefail = initialPipefail;
+  let lastMeaningful = null;
+  for (const seg of segments) {
+    const trimmed = seg.text.trim();
+    const rawCore = stripSegmentPreamble(trimmed);
+    if (!rawCore || rawCore === 'done' || rawCore === 'fi' || rawCore === 'esac') {
+      if (rawCore === 'done') inLoop = false;
+      continue;
+    }
+    if (SET_PIPEFAIL_RE.test(rawCore)) {
+      pipefail = true;
+      lastMeaningful = { op: seg.op, core: rawCore };
+      continue;
+    }
+    if (/^!\s*/.test(rawCore)) {
+      return { ok: false, reason: `accept command negates exit status with "!" (${rawCore.slice(0, 60)})` };
+    }
+    if (EARLY_ZERO_EXIT_RE.test(rawCore)) {
+      return { ok: false, reason: `accept command exits early with "${rawCore}"` };
+    }
+    if (/^(?:if|elif|else|then|while|until)\b/.test(rawCore)) {
+      return { ok: false, reason: `accept command uses conditional branch "${rawCore.slice(0, 40)}" that can skip verification` };
+    }
+    if (/^for\b/.test(rawCore)) {
+      if (hasRealVerification) verifiedBeforeLoop = true;
+      inLoop = true;
+      continue;
+    }
+    if (seg.op === ';') {
+      hasRealVerification = verifiedBeforeLoop;
+    }
+    if (seg.op === '||') {
+      if (!isExplicitFailFallback(trimmed)) {
+        return { ok: false, reason: `accept command masks failures with non-failing fallback "|| ${rawCore}"` };
+      }
+      continue;
+    }
+    if (seg.op === '|') {
+      if (!pipefail) {
+        return { ok: false, reason: `accept command uses unquoted pipe "| ${rawCore.slice(0, 40)}" without "set -o pipefail"` };
+      }
+      if (NOOP_PIPE_SINK_RE.test(rawCore)) {
+        return { ok: false, reason: `accept command pipes into trivial sink "| ${rawCore}"` };
+      }
+    }
+    const unwrapped = unwrapOuterGroup(trimmed);
+    if (unwrapped !== trimmed) {
+      const innerStmts = splitTopLevelStatements(unwrapped);
+      let innerFinal = null;
+      let innerPipefail = pipefail;
+      for (const innerStmt of innerStmts) {
+        const innerRes = inspectStatementSegments(innerStmt, innerPipefail);
+        if (!innerRes.ok) return innerRes;
+        innerFinal = innerRes;
+        innerPipefail = innerRes.pipefail;
+      }
+      if (innerFinal?.hasRealVerification) hasRealVerification = true;
+      lastMeaningful = { op: seg.op, core: innerFinal?.lastCore ?? rawCore };
+      continue;
+    }
+    if (REAL_VERIFY_SEGMENT_RE.test(rawCore)) hasRealVerification = true;
+    lastMeaningful = { op: seg.op, core: rawCore };
+    if (!inLoop && hasRealVerification) verifiedBeforeLoop = false;
+  }
+  return { ok: true, hasRealVerification, pipefail, lastCore: lastMeaningful?.core ?? '', lastOp: lastMeaningful?.op ?? '' };
+}
+
+export function validateAcceptCommand(cmd = '') {
+  const raw = String(cmd ?? '').trim();
+  if (!raw || raw.startsWith('#')) {
+    return { ok: false, reason: 'accept command is empty or comment-only' };
+  }
+  if (hasUnquotedBackgroundOperator(raw)) {
+    return { ok: false, reason: 'accept command backgrounds a job with "&"' };
+  }
+  const stmts = splitTopLevelStatements(raw);
+  if (stmts.length === 0) {
+    return { ok: false, reason: 'accept command is empty' };
+  }
+  let finalCheck = null;
+  let pipefail = false;
+  for (const stmt of stmts) {
+    const res = inspectStatementSegments(stmt, pipefail);
+    if (!res.ok) return res;
+    finalCheck = res;
+    pipefail = res.pipefail;
+  }
+  if (!finalCheck || !finalCheck.lastCore) {
+    return { ok: false, reason: 'accept command is empty' };
+  }
+  if (finalCheck.lastOp === '' && NOOP_SEGMENT_RE.test(finalCheck.lastCore)) {
+    return { ok: false, reason: `accept command ends with trivial no-op "${finalCheck.lastCore}"` };
+  }
+  if (!finalCheck.hasRealVerification) {
+    return {
+      ok: false,
+      reason: 'accept command is trivial/no-op (final command chain must execute a real build, test, guard, measure, or probe command)',
+    };
+  }
+  return { ok: true };
+}
+
+export function normalizeDedupText(text = '') {
+  return String(text ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+export function charNgrams(text = '') {
+  const norm = normalizeDedupText(text);
+  const grams = new Set();
+  if (!norm) return grams;
+  if (norm.length < 2) {
+    grams.add(norm);
+    return grams;
+  }
+  for (let i = 0; i <= norm.length - 2; i++) grams.add(`2:${norm.slice(i, i + 2)}`);
+  for (let i = 0; i <= norm.length - 3; i++) grams.add(`3:${norm.slice(i, i + 3)}`);
+  return grams;
+}
+
+function setDice(sa, sb) {
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let common = 0;
+  for (const tok of sa) if (sb.has(tok)) common++;
+  return (2 * common) / (sa.size + sb.size);
+}
+
+function setJaccard(sa, sb) {
   if (sa.size === 0 || sb.size === 0) return 0;
   let common = 0;
   for (const tok of sa) if (sb.has(tok)) common++;
   return common / (sa.size + sb.size - common);
 }
 
-export function checkBudget({ openIssues = [], closedIssues = [], recentIssues24h = null, nowMs = Date.now() } = {}) {
+export function ngramDice(a = '', b = '') {
+  return setDice(charNgrams(a), charNgrams(b));
+}
+
+export function ngramJaccard(a = '', b = '') {
+  return setJaccard(charNgrams(a), charNgrams(b));
+}
+
+function expandBracePath(rawPath) {
+  const m = /^([^{}]*)\{([^{}]+)\}([^{}]*)$/.exec(rawPath);
+  if (!m) return [rawPath];
+  return m[2]
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => `${m[1]}${part}${m[3]}`);
+}
+
+export function extractReferencedPaths(text = '') {
+  const out = new Set();
+  const src = String(text ?? '');
+  for (const match of src.matchAll(REPO_PATH_RE)) {
+    const cleaned = match[1].replace(/[.,;:)\]'"`]+$/g, '');
+    if (cleaned.length < 4) continue;
+    for (const expanded of expandBracePath(cleaned)) {
+      const normalized = expanded.replace(/\/+$/, '').toLowerCase();
+      if (normalized.length >= 4) out.add(normalized);
+    }
+  }
+  return [...out].sort();
+}
+
+export function inferHotFiles(issue = {}) {
+  const combined = `${issue?.title ?? ''}\n${issue?.body ?? ''}`;
+  const paths = extractReferencedPaths(combined);
+  const hot = new Set();
+  const haystack = `${combined}\n${paths.join('\n')}`;
+  for (const file of SHARED_HOT_FILES) {
+    const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?<![A-Za-z0-9_.-])${escaped}(?![A-Za-z0-9_.-])`, 'i');
+    if (re.test(haystack)) hot.add(file);
+  }
+  return { hotFiles: [...hot], referencedPaths: paths };
+}
+
+function toIssueEntry(item) {
+  if (typeof item === 'string') return { title: item, body: '' };
+  return { title: String(item?.title ?? ''), body: String(item?.body ?? '') };
+}
+
+export function extractWaveOrdinals(title = '') {
+  const norm = String(title ?? '').normalize('NFKC');
+  const out = new Set();
+  for (const match of norm.matchAll(WAVE_ORDINAL_RE)) {
+    const n = Number(match[1] ?? match[2]);
+    if (Number.isInteger(n) && n > 0) out.add(n);
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+function hasDisjointWaveOrdinals(titleA, titleB) {
+  const oa = extractWaveOrdinals(titleA);
+  const ob = extractWaveOrdinals(titleB);
+  if (oa.length > 0 && ob.length > 0) {
+    const sb = new Set(ob);
+    return !oa.some((n) => sb.has(n));
+  }
+  // Treat an explicit sequential follow-up wave (>= 2, e.g. "第 2 段" / "Wave 2") as distinct from an unnumbered Wave-1 title
+  if (oa.length > 0 && ob.length === 0) return oa.some((n) => n >= 2);
+  if (ob.length > 0 && oa.length === 0) return ob.some((n) => n >= 2);
+  return false;
+}
+
+const GENERIC_TITLE_SUBJECT_TOKENS = new Set([
+  'wasm',
+  'dll',
+  'x64',
+  'ui',
+  'api',
+  'e2e',
+  'ci',
+  'pr',
+  'v2',
+  'ok',
+  'fix',
+  'add',
+  'task',
+  '0',
+  '1',
+]);
+
+function extractTitleSubjectTokens(title = '') {
+  const cleaned = String(title ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(WAVE_ORDINAL_RE, ' ')
+    .replace(/\b(?:c-\d+|p[123]|l-\d+)\b/g, ' ');
+  const tokens = cleaned.match(/[a-z][a-z0-9_.-]*|\b\d+(?:\.\d+)?\b/g) ?? [];
+  return new Set(tokens.filter((t) => !GENERIC_TITLE_SUBJECT_TOKENS.has(t)));
+}
+
+function hasDistinctTitleSubjects(titleA, titleB) {
+  const sa = extractTitleSubjectTokens(titleA);
+  const sb = extractTitleSubjectTokens(titleB);
+  const onlyA = [...sa].filter((t) => !sb.has(t));
+  const onlyB = [...sb].filter((t) => !sa.has(t));
+  if (onlyA.length > 0 && onlyB.length > 0) return true;
+  const isNum = (t) => /^\d+(?:\.\d+)?$/.test(t);
+  const sharedAlpha = [...sa].some((t) => sb.has(t) && /[a-z]/.test(t));
+  if (sharedAlpha && (onlyA.some(isNum) || onlyB.some(isNum))) return true;
+  return false;
+}
+
+export function inferHotFileBlockers(candidate = {}, openIssues = []) {
+  const candidateHot = new Set(inferHotFiles(candidate).hotFiles);
+  if (candidateHot.size === 0) return [];
+  const blockers = new Set();
+  for (const issue of openIssues) {
+    if (!issue || issue.pull_request) continue;
+    const num = Number(issue.number);
+    if (!Number.isInteger(num)) continue;
+    if (inferHotFiles(issue).hotFiles.some((hf) => candidateHot.has(hf))) {
+      blockers.add(num);
+    }
+  }
+  return [...blockers].sort((a, b) => a - b);
+}
+
+export function issueSimilarity(a, b) {
+  const ea = toIssueEntry(a);
+  const eb = toIssueEntry(b);
+  const titleScore = ngramDice(ea.title, eb.title);
+  const acceptA = extractSingleAcceptCommand(ea.body);
+  const acceptB = extractSingleAcceptCommand(eb.body);
+  const acceptScore = acceptA && acceptB ? ngramDice(acceptA, acceptB) : null;
+  const stripAcceptBlock = (body) => String(body ?? '').replace(/```accept[^\n]*\n[\s\S]*?```/g, ' ');
+  const pathsA = extractReferencedPaths(`${ea.title}\n${stripAcceptBlock(ea.body)}`);
+  const pathsB = extractReferencedPaths(`${eb.title}\n${stripAcceptBlock(eb.body)}`);
+  const pathScore = pathsA.length > 0 && pathsB.length > 0 ? setDice(new Set(pathsA), new Set(pathsB)) : null;
+
+  let weight = 0.6;
+  let weightedSum = 0.6 * titleScore;
+  if (acceptScore !== null) {
+    weight += 0.2;
+    weightedSum += 0.2 * acceptScore;
+  }
+  if (pathScore !== null) {
+    weight += 0.2;
+    weightedSum += 0.2 * pathScore;
+  }
+  const compositeScore = weightedSum / weight;
+  const disjointOrdinals = hasDisjointWaveOrdinals(ea.title, eb.title);
+  const disjointConcretePaths = pathScore !== null && pathScore < 0.25;
+  const disjointTargets = disjointConcretePaths || (acceptScore !== null && acceptScore < 0.45);
+
+  const strippedTitleA = String(ea.title ?? '').normalize('NFKC').replace(WAVE_ORDINAL_RE, ' ');
+  const strippedTitleB = String(eb.title ?? '').normalize('NFKC').replace(WAVE_ORDINAL_RE, ' ');
+  const normStrippedA = normalizeDedupText(strippedTitleA);
+  const normStrippedB = normalizeDedupText(strippedTitleB);
+  const exactStrippedTitle = Boolean(normStrippedA) && normStrippedA === normStrippedB;
+  const bothExplicitOrdinals = extractWaveOrdinals(ea.title).length > 0 && extractWaveOrdinals(eb.title).length > 0;
+  const sameAccept = Boolean(acceptA && acceptB && (acceptA === acceptB || (acceptScore !== null && acceptScore >= 0.95)));
+  const waveExemption =
+    disjointOrdinals &&
+    disjointConcretePaths &&
+    !sameAccept &&
+    (bothExplicitOrdinals || !exactStrippedTitle);
+
+  const effectiveTitleScore = waveExemption ? titleScore : Math.max(titleScore, ngramDice(strippedTitleA, strippedTitleB));
+  const exactNormalizedTitle = Boolean(normalizeDedupText(ea.title)) && normalizeDedupText(ea.title) === normalizeDedupText(eb.title);
+  const distinctSubjects = hasDistinctTitleSubjects(ea.title, eb.title);
+  let isDuplicate = false;
+  if (waveExemption) {
+    isDuplicate = false;
+  } else if (exactNormalizedTitle || (!distinctSubjects && effectiveTitleScore >= HIGH_TITLE_DUP_THRESHOLD)) {
+    isDuplicate = true;
+  } else if (disjointTargets) {
+    isDuplicate = compositeScore >= COMPOSITE_DUP_THRESHOLD;
+  } else {
+    isDuplicate = effectiveTitleScore >= TITLE_DUP_THRESHOLD || compositeScore >= COMPOSITE_DUP_THRESHOLD;
+  }
+  return { titleScore, acceptScore, pathScore, compositeScore, disjointOrdinals, isDuplicate };
+}
+
+export function checkBudget({ openIssues = [], closedIssues = [], recentIssues24h = null, triggerPr = null, nowMs = Date.now() } = {}) {
   const nonPrOpen = openIssues.filter((i) => !i?.pull_request);
   const openTaskCount = nonPrOpen.length;
   const cutoff = nowMs - 24 * 60 * 60 * 1000;
@@ -126,6 +714,15 @@ export function checkBudget({ openIssues = [], closedIssues = [], recentIssues24
     if (Number.isFinite(created) && created >= cutoff && String(i.body ?? '').includes(PM_MARKER)) {
       recentPmCount++;
     }
+  }
+  if (prHasLinkedIssue(triggerPr)) {
+    return {
+      allow: false,
+      reason: 'merged PR has linked issue (handled by issues:closed)',
+      openTaskCount,
+      recentPmCount,
+      remainingSlots: 0,
+    };
   }
   const openSlots = Math.max(0, MAX_OPEN_TASKS - openTaskCount);
   const dailySlots = Math.max(0, MAX_PM_ISSUES_24H - recentPmCount);
@@ -148,7 +745,10 @@ export function checkBudget({ openIssues = [], closedIssues = [], recentIssues24
   };
 }
 
-export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], recentIssues24h = null, nowMs = Date.now() } = {}) {
+export function validatePmPlan(
+  rawPlan,
+  { openIssues = [], closedIssues = [], openPrs = [], recentIssues24h = null, triggerPr = null, nowMs = Date.now() } = {},
+) {
   if (!rawPlan || typeof rawPlan !== 'object' || Array.isArray(rawPlan)) {
     return { ok: false, error: 'PM plan must be a JSON object' };
   }
@@ -161,7 +761,7 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
   if (action !== 'create') {
     return { ok: false, error: `invalid action: ${JSON.stringify(rawPlan.action)}` };
   }
-  const budget = checkBudget({ openIssues, closedIssues, recentIssues24h, nowMs });
+  const budget = checkBudget({ openIssues, closedIssues, recentIssues24h, triggerPr, nowMs });
   if (!budget.allow) {
     return { ok: true, action: 'noop', reason: `suppressed by budget cap: ${budget.reason}`, issues: [] };
   }
@@ -172,14 +772,19 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
     return { ok: false, error: `proposed ${rawPlan.issues.length} issues exceeds remaining slot limit (${budget.remainingSlots})` };
   }
 
-  const existingTitles = [
-    ...openIssues.filter((i) => !i?.pull_request).map((i) => String(i.title ?? '')),
-    ...closedIssues.slice(0, 30).filter((i) => !i?.pull_request).map((i) => String(i.title ?? '')),
+  const existingEntries = [
+    ...openIssues.filter((i) => !i?.pull_request).map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
+    ...openPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') })),
+    ...closedIssues
+      .filter((i) => !i?.pull_request)
+      .slice(0, CLOSED_DEDUP_WINDOW)
+      .map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
   ];
-  const openIssueNums = new Set(openIssues.filter((i) => !i?.pull_request).map((i) => Number(i.number)));
+  const openNonPrIssues = openIssues.filter((i) => !i?.pull_request);
+  const openIssueNums = new Set(openNonPrIssues.map((i) => Number(i.number)));
 
   const validated = [];
-  const acceptedTitles = [];
+  const acceptedEntries = [];
   const rejected = [];
   for (const item of rawPlan.issues) {
     if (!item || typeof item !== 'object') return { ok: false, error: 'issue entry must be an object' };
@@ -192,8 +797,13 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
     if (!VALID_SIZES.includes(size)) {
       return { ok: false, error: `invalid size ${JSON.stringify(size)}; expected ${VALID_SIZES.join('/')}` };
     }
-    if (!extractSingleAcceptCommand(body)) {
+    const acceptCmd = extractSingleAcceptCommand(body);
+    if (!acceptCmd) {
       return { ok: false, error: `issue "${title}" missing valid single-line \`\`\`accept block` };
+    }
+    const acceptCheck = validateAcceptCommand(acceptCmd);
+    if (!acceptCheck.ok) {
+      return { ok: false, error: `issue "${title}" rejected: ${acceptCheck.reason}` };
     }
     const legacyHit = LEGACY_FL_NAME_RE.exec(title) ?? LEGACY_FL_NAME_RE.exec(body);
     if (legacyHit || title.includes('[retired-legacy-name]') || body.includes('[retired-legacy-name]')) {
@@ -203,14 +813,18 @@ export function validatePmPlan(rawPlan, { openIssues = [], closedIssues = [], re
       );
       continue;
     }
-    const duplicate = [...existingTitles, ...acceptedTitles].find((t) => titleSimilarity(t, title) >= 0.65);
+    const candidate = { title, body };
+    const duplicate = [...existingEntries, ...acceptedEntries].find((entry) => issueSimilarity(candidate, entry).isDuplicate);
     if (duplicate) {
-      return { ok: false, error: `issue "${title}" duplicates existing issue "${duplicate}"` };
+      rejected.push(`issue "${title}" duplicates existing issue "${duplicate.title}"`);
+      continue;
     }
-    const blockedBy = Array.isArray(item.blocked_by)
-      ? [...new Set(item.blocked_by.map(Number).filter((n) => Number.isInteger(n) && openIssueNums.has(n)))]
+    const explicitBlockedBy = Array.isArray(item.blocked_by)
+      ? item.blocked_by.map(Number).filter((n) => Number.isInteger(n) && openIssueNums.has(n))
       : [];
-    acceptedTitles.push(title);
+    const inferredHotBlockers = inferHotFileBlockers(candidate, openNonPrIssues);
+    const blockedBy = [...new Set([...explicitBlockedBy, ...inferredHotBlockers])].sort((a, b) => a - b);
+    acceptedEntries.push(candidate);
     validated.push({
       title,
       type: 'Task',
@@ -249,22 +863,35 @@ export function clipInstructionsTail(instructionsTail = '', maxChars = MAX_INSTR
 }
 
 export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '', snapshot = {} }) {
-  const openSummary = (snapshot.openIssues ?? [])
-    .filter((i) => !i?.pull_request)
-    .map((i) => `- #${i.number}: ${i.title}`)
-    .join('\n') || '(none)';
-  const closedSummary = (snapshot.closedIssues ?? [])
-    .slice(0, 15)
-    .filter((i) => !i?.pull_request)
-    .map((i) => `- #${i.number}: ${i.title}`)
-    .join('\n') || '(none)';
-  const openPrSummary = (snapshot.openPrs ?? [])
-    .map((p) => `- PR #${p.number} (${p.headRefName ?? p.head?.ref ?? ''}): ${p.title}`)
-    .join('\n') || '(none)';
+  const openSummary =
+    (snapshot.openIssues ?? [])
+      .filter((i) => !i?.pull_request)
+      .map((i) => {
+        const { hotFiles, referencedPaths } = inferHotFiles(i);
+        const hint =
+          hotFiles.length > 0
+            ? ` [hot files: ${hotFiles.join(', ')}]`
+            : referencedPaths.length > 0
+              ? ` [files: ${referencedPaths.slice(0, 4).join(', ')}]`
+              : '';
+        return `- #${i.number}: ${i.title}${hint}`;
+      })
+      .join('\n') || '(none)';
+  const closedSummary =
+    (snapshot.closedIssues ?? [])
+      .filter((i) => !i?.pull_request)
+      .slice(0, CLOSED_DEDUP_WINDOW)
+      .map((i) => `- #${i.number}: ${i.title}`)
+      .join('\n') || '(none)';
+  const openPrSummary =
+    (snapshot.openPrs ?? [])
+      .map((p) => `- PR #${p.number} (${p.headRefName ?? p.head?.ref ?? ''}): ${p.title}`)
+      .join('\n') || '(none)';
   const budget = checkBudget({
     openIssues: snapshot.openIssues ?? [],
     closedIssues: snapshot.closedIssues ?? [],
     recentIssues24h: snapshot.recentIssues24h ?? null,
+    triggerPr: snapshot.triggerPr ?? null,
   });
 
   return [
@@ -273,13 +900,14 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     `Budget: at most ${budget.remainingSlots} new Task issue(s) this run (open=${budget.openTaskCount}/${MAX_OPEN_TASKS}).`,
     '',
     '### Planning Rules',
-    '1. Only propose a new Task issue when a concrete unaddressed gap remains in pm-work/plan.md or recent owner instructions AND is not already covered by an open Issue or PR.',
+    '1. Only propose a new Task issue when a concrete unaddressed gap remains in pm-work/plan.md or recent owner instructions AND is not already covered by an open Issue, open PR, or recently closed Issue.',
     '2. If existing open issues already cover the active roadmap cleanly, return `{"action":"noop","reason":"...","issues":[]}`.',
-    '3. Every Task must be high-granularity (user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
-    '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line verification command).',
+    '3. Every Task must be high-granularity (size M, L, or XL — never S; user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
+    '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches).',
     '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
     '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-108).',
     '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders into issue titles, bodies, or accept blocks.',
+    `8. Proactive file-overlap serialization: inspect the inferred hot-file hints in Current Open Issues below; when a new Task will edit any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) already touched by an open Issue, you MUST add that open Issue number to \`blocked_by\` so concurrent edits serialize cleanly.`,
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block:',
@@ -339,54 +967,144 @@ function ghApi(method, path, body) {
   return out.trim() ? JSON.parse(out) : null;
 }
 
+function ghApiPaginate(path) {
+  const out = gh(['api', '--paginate', '--slurp', path]);
+  if (!out.trim()) return [];
+  const pages = JSON.parse(out);
+  return Array.isArray(pages) ? pages.flat() : [];
+}
+
 function ghGql(query, variables) {
   const res = ghApi('POST', 'graphql', { query, variables });
   if (res?.errors?.length) throw new Error(res.errors.map((e) => e.message).join('; '));
   return res.data;
 }
 
-function applyPlan(repo, plan) {
-  if (plan.action !== 'create' || plan.issues.length === 0) {
-    console.log(JSON.stringify({ applied: [], reason: plan.reason }));
-    return;
+export function applyPlan(repo, plan, deps = {}) {
+  if (plan.action !== 'create' || !Array.isArray(plan.issues) || plan.issues.length === 0) {
+    return { applied: [], skipped: [], reason: plan.reason };
   }
-  const proj = ghGql(Q_PROJECT, { login: PROJECT_ORG, number: PROJECT_NUMBER }).organization?.projectV2;
-  if (!proj) throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} not accessible`);
-  const statusField = proj.fields.nodes.find((f) => f?.name === 'Status' && f.options);
-  const sizeField = proj.fields.nodes.find((f) => f?.name === 'Size' && f.options);
-  const statusOpts = new Map((statusField?.options ?? []).map((o) => [o.name, o.id]));
-  if (!statusField || !statusOpts.get('Ready') || !statusOpts.get('Backlog')) {
-    throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} Status field missing Ready/Backlog options`);
-  }
+  const now = deps.nowMs ?? (() => Date.now());
+  const fetchOpenIssues = deps.fetchOpenIssues ?? ((r) => ghApiPaginate(`repos/${r}/issues?state=open&per_page=100`));
+  const fetchOpenPrs = deps.fetchOpenPrs ?? ((r) => ghApiPaginate(`repos/${r}/pulls?state=open&per_page=100`));
+  const fetchRecentIssues24h =
+    deps.fetchRecentIssues24h ??
+    ((r, sinceIso) => ghApiPaginate(`repos/${r}/issues?state=all&since=${encodeURIComponent(sinceIso)}&per_page=100`));
+  const fetchProject =
+    deps.fetchProject ?? (() => ghGql(Q_PROJECT, { login: PROJECT_ORG, number: PROJECT_NUMBER }).organization?.projectV2);
+  const createIssue =
+    deps.createIssue ??
+    ((r, payload) => ghApi('POST', `repos/${r}/issues`, payload));
+  const fetchBlocker = deps.fetchBlocker ?? ((r, blockerNum) => ghApi('GET', `repos/${r}/issues/${blockerNum}`));
+  const attachBlocker =
+    deps.attachBlocker ??
+    ((r, issueNum, blockerId) => ghApi('POST', `repos/${r}/issues/${issueNum}/dependencies/blocked_by`, { issue_id: blockerId }));
+  const addProjectItem =
+    deps.addProjectItem ?? ((projectId, nodeId) => ghGql(M_ADD, { project: projectId, content: nodeId }).addProjectV2ItemById.item.id);
+  const setProjectField =
+    deps.setProjectField ?? ((projectId, itemId, fieldId, optionId) => ghGql(M_SET, { project: projectId, item: itemId, field: fieldId, option: optionId }));
+
+  let projectMeta = null;
+  const ensureProject = () => {
+    if (projectMeta) return projectMeta;
+    const proj = fetchProject();
+    if (!proj) throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} not accessible`);
+    const statusField = proj.fields.nodes.find((f) => f?.name === 'Status' && f.options);
+    const sizeField = proj.fields.nodes.find((f) => f?.name === 'Size' && f.options);
+    const statusOpts = new Map((statusField?.options ?? []).map((o) => [o.name, o.id]));
+    if (!statusField || !statusOpts.get('Ready') || !statusOpts.get('Backlog')) {
+      throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} Status field missing Ready/Backlog options`);
+    }
+    projectMeta = { proj, statusField, sizeField, statusOpts };
+    return projectMeta;
+  };
+
+  const mergeByNumber = (baseList = [], extraList = []) => {
+    const byNum = new Map();
+    const anon = [];
+    for (const entry of [...baseList, ...extraList]) {
+      if (!entry || entry.pull_request) continue;
+      if (entry.number != null) {
+        if (!byNum.has(entry.number)) byNum.set(entry.number, entry);
+      } else {
+        anon.push(entry);
+      }
+    }
+    return [...byNum.values(), ...anon];
+  };
 
   const created = [];
+  const skipped = [];
   for (const item of plan.issues) {
-    const issue = ghApi('POST', `repos/${repo}/issues`, {
+    if (created.length >= MAX_ISSUES_PER_RUN) {
+      skipped.push({ title: item.title, reason: `per-run cap reached (${created.length}/${MAX_ISSUES_PER_RUN})` });
+      break;
+    }
+    const nowMs = now();
+    const sinceIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    const liveOpenIssues = fetchOpenIssues(repo) ?? [];
+    const liveOpenPrs = fetchOpenPrs(repo) ?? [];
+    const liveRecent24h = fetchRecentIssues24h(repo, sinceIso) ?? [];
+    const effectiveOpen = mergeByNumber(liveOpenIssues, created);
+    const effectiveRecent24h = mergeByNumber(liveRecent24h, created);
+    const liveBudget = checkBudget({
+      openIssues: effectiveOpen,
+      recentIssues24h: effectiveRecent24h,
+      nowMs,
+    });
+    if (!liveBudget.allow) {
+      skipped.push({ title: item.title, reason: `live ${liveBudget.reason}` });
+      break;
+    }
+    const livePool = [
+      ...mergeByNumber(effectiveOpen, effectiveRecent24h),
+      ...liveOpenPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') })),
+    ];
+    const liveDup = livePool.find((existing) => issueSimilarity(item, existing).isDuplicate);
+    if (liveDup) {
+      skipped.push({ title: item.title, reason: `live duplicate of "${liveDup.title}"` });
+      continue;
+    }
+
+    const { proj, statusField, sizeField, statusOpts } = ensureProject();
+    const issue = createIssue(repo, {
       title: item.title,
       body: item.body,
       type: item.type,
     });
-    const fetchBlocker = (blockerNum) => ghApi('GET', `repos/${repo}/issues/${blockerNum}`);
+    const fetchOneBlocker = (blockerNum) => fetchBlocker(repo, blockerNum);
+    const liveHotBlockers = inferHotFileBlockers(item, effectiveOpen);
+    const requestedBlockers = [...new Set([...(item.blocked_by ?? []), ...liveHotBlockers])].sort((a, b) => a - b);
     const openBlockers = attachLiveOpenBlockers(
-      item.blocked_by ?? [],
-      fetchBlocker,
-      (blockerId) => ghApi('POST', `repos/${repo}/issues/${issue.number}/dependencies/blocked_by`, { issue_id: blockerId }),
+      requestedBlockers,
+      fetchOneBlocker,
+      (blockerId) => attachBlocker(repo, issue.number, blockerId),
     );
-    const added = ghGql(M_ADD, { project: proj.id, content: issue.node_id });
-    const itemId = added.addProjectV2ItemById.item.id;
+    const itemId = addProjectItem(proj.id, issue.node_id);
     const sizeOpt = sizeField?.options.find((o) => o.name === item.size)?.id;
     if (sizeField && sizeOpt) {
-      ghGql(M_SET, { project: proj.id, item: itemId, field: sizeField.id, option: sizeOpt });
+      setProjectField(proj.id, itemId, sizeField.id, sizeOpt);
     }
     let targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
-    ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get(targetStatus) });
-    if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchBlocker)) {
+    setProjectField(proj.id, itemId, statusField.id, statusOpts.get(targetStatus));
+    if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchOneBlocker)) {
       targetStatus = 'Ready';
-      ghGql(M_SET, { project: proj.id, item: itemId, field: statusField.id, option: statusOpts.get('Ready') });
+      setProjectField(proj.id, itemId, statusField.id, statusOpts.get('Ready'));
     }
-    created.push({ number: issue.number, title: item.title, size: item.size, status: targetStatus });
+    created.push({
+      number: issue.number,
+      title: item.title,
+      body: item.body,
+      created_at: issue.created_at ?? new Date(nowMs).toISOString(),
+      size: item.size,
+      status: targetStatus,
+    });
   }
-  console.log(JSON.stringify({ applied: created, reason: plan.reason }, null, 2));
+  return {
+    applied: created.map(({ number, title, size, status }) => ({ number, title, size, status })),
+    ...(skipped.length > 0 ? { skipped } : {}),
+    reason: plan.reason,
+  };
 }
 
 function readOpt(filePath) {
@@ -398,10 +1116,11 @@ function main(argv) {
   if (cmd === 'precheck') {
     const snapshot = JSON.parse(readFileSync(rest[0], 'utf8'));
     const budget = checkBudget({
-    openIssues: snapshot.openIssues ?? [],
-    closedIssues: snapshot.closedIssues ?? [],
-    recentIssues24h: snapshot.recentIssues24h ?? null,
-  });
+      openIssues: snapshot.openIssues ?? [],
+      closedIssues: snapshot.closedIssues ?? [],
+      recentIssues24h: snapshot.recentIssues24h ?? null,
+      triggerPr: snapshot.triggerPr ?? null,
+    });
     process.stdout.write(`${JSON.stringify(budget)}\n`);
     return 0;
   }
@@ -427,7 +1146,9 @@ function main(argv) {
     const validated = validatePmPlan(parsed, {
       openIssues: snapshot.openIssues ?? [],
       closedIssues: snapshot.closedIssues ?? [],
+      openPrs: snapshot.openPrs ?? [],
       recentIssues24h: snapshot.recentIssues24h ?? null,
+      triggerPr: snapshot.triggerPr ?? null,
     });
     if (!validated.ok) {
       process.stderr.write(`pm-triage: validation failed (${validated.error})\n`);
@@ -444,7 +1165,8 @@ function main(argv) {
       return 2;
     }
     const plan = JSON.parse(readFileSync(planFile, 'utf8'));
-    applyPlan(repo, plan);
+    const result = applyPlan(repo, plan);
+    console.log(JSON.stringify(result, null, 2));
     return 0;
   }
   process.stderr.write('usage: pm-triage.mjs precheck SNAP | build-prompt AGENTS PLAN INST SNAP | validate RAW SNAP | apply PLAN\n');
