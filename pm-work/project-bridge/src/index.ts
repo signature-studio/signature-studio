@@ -42,6 +42,7 @@ export const BRIDGE_CONFIG = {
   botLogin: "oc-bridge-for-signature-studio[bot]",
   workerBotLogin: "oc-worker-for-signature-studio[bot]",
   reviewBotLogin: "oc-pm-for-signature-studio[bot]",
+  trustedAutostartLogins: ["pycabbage"],
   projectId: "PVT_kwDOFElKxM4Bsk_I",
   statusFieldId: "PVTSSF_lADOFElKxM4Bsk_Izhqygbw",
   statusOptions: {
@@ -191,8 +192,10 @@ export const RULES: readonly Rule[] = [
       "issue.state": "open",
       "issue.type.name": "Task",
       "sender.type": { not: "Bot" },
-      "sender.login": { not: BRIDGE_CONFIG.workerBotLogin },
-      "issue.author_association": ["OWNER", "MEMBER", "COLLABORATOR"],
+      "sender.login": BRIDGE_CONFIG.trustedAutostartLogins,
+      "issue.user.type": { not: "Bot" },
+      "issue.user.login": BRIDGE_CONFIG.trustedAutostartLogins,
+      "issue.author_association": ["OWNER", "MEMBER"],
     },
     run: [{ kind: "autostart-opened-issue", body: BRIDGE_CONFIG.runMarker }],
   },
@@ -541,24 +544,6 @@ const fetchIssueDetails = async (
   return data.node;
 };
 
-const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-
-const hasRepoWritePermission = async (token: string, login: unknown): Promise<boolean> => {
-  if (typeof login !== "string" || !GITHUB_LOGIN_RE.test(login)) return false;
-  const res = await fetch(
-    `${API_BASE}/repos/${REPO_FULL}/collaborators/${encodeURIComponent(login)}/permission`,
-    { method: "GET", headers: ghHeaders(token) },
-  );
-  if (res.status === 404) return false;
-  if (!res.ok) {
-    throw new Error(
-      `GitHub REST GET collaborator permission failed (${res.status}): ${await res.text()}`,
-    );
-  }
-  const data = (await res.json()) as { permission?: string };
-  return data.permission === "admin" || data.permission === "write";
-};
-
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 const revertReadyToBacklog = async (token: string, issueId: string): Promise<string | null> => {
@@ -802,24 +787,6 @@ const runAction = async (
   if (spec.kind === "autostart-opened-issue") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
-    const senderLogin = getPath(payload, "sender.login");
-    if (!(await hasRepoWritePermission(token, senderLogin))) {
-      return {
-        kind: spec.kind,
-        issue: target.number,
-        skipped: true,
-        reason: "insufficient-permission",
-      };
-    }
-    const issueUserLogin = getPath(payload, "issue.user.login");
-    if (issueUserLogin !== senderLogin && !(await hasRepoWritePermission(token, issueUserLogin))) {
-      return {
-        kind: spec.kind,
-        issue: target.number,
-        skipped: true,
-        reason: "insufficient-permission",
-      };
-    }
     const issue = await fetchIssueDetails(token, target.nodeId);
     if (
       !issue?.id ||

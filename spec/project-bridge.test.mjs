@@ -46,6 +46,8 @@ test('project-bridge structure: single source file, zero comments, top-level RUL
   const src = fs.readFileSync(path.join(bridgeDir, 'src', 'index.ts'), 'utf8');
   const withoutUrls = src.replace(/https?:\/\/[^\s'"]+/g, '');
   assert.doesNotMatch(withoutUrls, /\/\/|\/\*|\*\//, 'src/index.ts must contain zero comments');
+  assert.doesNotMatch(src, /\/collaborators\//, 'L-111: src/index.ts must not call Administration-gated /collaborators/ endpoints');
+  assert.deepEqual(BRIDGE_CONFIG.trustedAutostartLogins, ['pycabbage']);
   assert.ok(src.indexOf('export const RULES') < src.indexOf('export const app'), 'RULES must be declared at top of file');
   assert.equal(RULES.length, 10);
 
@@ -306,13 +308,13 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     },
   };
   for (const act of ['opened', 'typed']) {
-    for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+    for (const assoc of ['OWNER', 'MEMBER']) {
       const ev = structuredClone(openedTask);
       ev.action = act;
       ev.issue.author_association = assoc;
       assert.deepEqual(matchRules('issues', ev).map((r) => r.name), ['issue-opened-autostart']);
     }
-    for (const assoc of ['CONTRIBUTOR', 'NONE']) {
+    for (const assoc of ['COLLABORATOR', 'CONTRIBUTOR', 'NONE']) {
       const ev = structuredClone(openedTask);
       ev.action = act;
       ev.issue.author_association = assoc;
@@ -331,6 +333,44 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     bugTyped.action = act;
     bugTyped.issue.type = { name: 'Bug' };
     assert.deepEqual(matchRules('issues', bugTyped), [], `non-Task issue.type on ${act} must not match Rule 10`);
+
+    const readonlyMember = structuredClone(openedTask);
+    readonlyMember.action = act;
+    readonlyMember.sender = { login: 'readonly-member', type: 'User' };
+    readonlyMember.issue.user = { login: 'readonly-member', type: 'User' };
+    assert.deepEqual(matchRules('issues', readonlyMember), [], `read-only MEMBER on ${act} must not match Rule 10`);
+
+    const ghostUser = structuredClone(openedTask);
+    ghostUser.action = act;
+    ghostUser.sender = { login: 'ghost-404', type: 'User' };
+    ghostUser.issue.user = { login: 'ghost-404', type: 'User' };
+    assert.deepEqual(matchRules('issues', ghostUser), [], `unknown/404 user on ${act} must not match Rule 10`);
+
+    const triageTyper = structuredClone(openedTask);
+    triageTyper.action = act;
+    triageTyper.issue.author_association = 'OWNER';
+    triageTyper.sender = { login: 'triage-collab', type: 'User' };
+    assert.deepEqual(matchRules('issues', triageTyper), [], `untrusted sender on ${act} must not match Rule 10`);
+
+    const readonlyAuthor = structuredClone(openedTask);
+    readonlyAuthor.action = act;
+    readonlyAuthor.issue.user = { login: 'readonly-member', type: 'User' };
+    assert.deepEqual(matchRules('issues', readonlyAuthor), [], `untrusted issue author on ${act} must not match Rule 10`);
+
+    const missingIssueUser = structuredClone(openedTask);
+    missingIssueUser.action = act;
+    delete missingIssueUser.issue.user;
+    assert.deepEqual(matchRules('issues', missingIssueUser), [], `missing issue.user on ${act} must not match Rule 10`);
+
+    const botIssueUser = structuredClone(openedTask);
+    botIssueUser.action = act;
+    botIssueUser.issue.user = { login: 'pycabbage', type: 'Bot' };
+    assert.deepEqual(matchRules('issues', botIssueUser), [], `Bot issue.user on ${act} must not match Rule 10`);
+
+    const botSpoofSender = structuredClone(openedTask);
+    botSpoofSender.action = act;
+    botSpoofSender.sender = { login: 'pycabbage', type: 'Bot' };
+    assert.deepEqual(matchRules('issues', botSpoofSender), [], `Bot sender on ${act} must not match Rule 10`);
   }
 
   const labeledTask = structuredClone(openedTask);
@@ -717,13 +757,53 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     assert.deepEqual(setStatusFailRes.json.results[0].actions[1].triggered, [1605]);
     assert.equal(calls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/1605/comments')), true);
 
-    // 2. issues:opened & issues:typed (with issue.type.name === 'Task') -> autostart-opened-issue
-    // (verifies write/admin permission for sender AND issue author via collaborators endpoint; rejects read-only
-    // members, 404 users, triage typers, and untrusted authors even when typed by a maintainer; unblocked -> Ready+comment
-    // per L-039; blocked -> Backlog with post-write re-check promoting to Ready if blocker closed before Backlog landed;
-    // GraphQL Bot __typename + login dedupe with distinct 'already-triggered' vs fail-closed 'unverified-comments' reasons;
-    // human/non-Bot spoofed markers do NOT suppress; non-Task/already-Ready/archived/truncated-items -> skipped;
-    // comment POST failure reverts Ready -> Backlog with structured error)
+    // 2. issues:opened & issues:typed (with issue.type.name === 'Task') -> autostart-opened-issue (L-039 & L-111)
+    // (least-privilege: ZERO /collaborators/ API calls; authorized fail-closed at matchRules via
+    // BRIDGE_CONFIG.trustedAutostartLogins for both sender.login and issue.user.login + non-Bot sender/author +
+    // issue.author_association OWNER/MEMBER + Task; read-only MEMBER, 404 users, triage typers, read-only authors,
+    // missing issue.user, Bot authors, COLLABORATOR, and NONE are rejected before token minting with 0 fetches;
+    // unblocked -> Ready+comment per L-039; blocked -> Backlog with post-write re-check promoting to Ready if blocker
+    // closed before Backlog landed; GraphQL Bot __typename + login dedupe with distinct 'already-triggered' vs
+    // fail-closed 'unverified-comments' reasons; human/non-Bot spoofed markers do NOT suppress;
+    // non-Task/already-Ready/archived/truncated-items -> skipped; comment POST failure reverts Ready -> Backlog)
+    const rejectedWebhooks = [
+      { name: 'reject-collaborator-opened', action: 'opened', assoc: 'COLLABORATOR', sender: { login: 'pycabbage', type: 'User' }, author: { login: 'pycabbage', type: 'User' } },
+      { name: 'reject-collaborator-typed', action: 'typed', assoc: 'COLLABORATOR', sender: { login: 'pycabbage', type: 'User' }, author: { login: 'pycabbage', type: 'User' } },
+      { name: 'reject-none-opened', action: 'opened', assoc: 'NONE', sender: { login: 'external-user', type: 'User' }, author: { login: 'external-user', type: 'User' } },
+      { name: 'reject-none-typed', action: 'typed', assoc: 'NONE', sender: { login: 'external-user', type: 'User' }, author: { login: 'external-user', type: 'User' } },
+      { name: 'reject-readonly-member-opened', action: 'opened', assoc: 'MEMBER', sender: { login: 'readonly-member', type: 'User' }, author: { login: 'readonly-member', type: 'User' } },
+      { name: 'reject-readonly-member-typed', action: 'typed', assoc: 'MEMBER', sender: { login: 'readonly-member', type: 'User' }, author: { login: 'readonly-member', type: 'User' } },
+      { name: 'reject-404-user', action: 'opened', assoc: 'MEMBER', sender: { login: 'ghost-404', type: 'User' }, author: { login: 'ghost-404', type: 'User' } },
+      { name: 'reject-triage-typer', action: 'typed', assoc: 'OWNER', sender: { login: 'triage-collab', type: 'User' }, author: { login: 'pycabbage', type: 'User' } },
+      { name: 'reject-typed-readonly-author', action: 'typed', assoc: 'MEMBER', sender: { login: 'pycabbage', type: 'User' }, author: { login: 'readonly-member', type: 'User' } },
+      { name: 'reject-missing-issue-user', action: 'typed', assoc: 'MEMBER', sender: { login: 'pycabbage', type: 'User' }, author: null },
+      { name: 'reject-empty-sender-login', action: 'typed', assoc: 'MEMBER', sender: { login: '', type: 'User' }, author: { login: '', type: 'User' } },
+      { name: 'reject-bot-issue-user', action: 'typed', assoc: 'MEMBER', sender: { login: 'pycabbage', type: 'User' }, author: { login: 'pycabbage', type: 'Bot' } },
+    ];
+    for (const { name, action, assoc, sender, author } of rejectedWebhooks) {
+      calls.length = 0;
+      globalThis.fetch = async (url, init) => {
+        calls.push({ url: String(url), method: init?.method ?? 'GET' });
+        throw new Error(`Unexpected fetch for rejected ${name}: ${String(url)}`);
+      };
+      const rejRes = await sendWebhook('issues', {
+        action,
+        repository: { full_name: 'signature-studio/signature-studio' },
+        sender,
+        issue: {
+          number: 1630,
+          node_id: 'I_1630',
+          state: 'open',
+          author_association: assoc,
+          type: { name: 'Task' },
+          ...(author !== null ? { user: author } : {}),
+        },
+      });
+      assert.equal(rejRes.status, 200, `${name} should return 200 unmatched`);
+      assert.deepEqual(rejRes.json, { ok: true, matched: [] }, `${name} must not match Rule 10`);
+      assert.equal(calls.length, 0, `${name} must make zero HTTP requests`);
+    }
+
     const autostartScenarios = [
       {
         name: 'autostart-ready',
@@ -734,11 +814,11 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         node: makeNode({ id: 'I_1630', number: 1630, status: null }),
       },
       {
-        name: 'autostart-ready-write',
+        name: 'autostart-ready-owner',
         action: 'opened',
-        assoc: 'COLLABORATOR',
-        sender: 'writer-collab',
-        author: 'writer-collab',
+        assoc: 'OWNER',
+        sender: 'pycabbage',
+        author: 'pycabbage',
         node: makeNode({ id: 'I_1630', number: 1630, status: null }),
       },
       {
@@ -756,54 +836,6 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         sender: 'pycabbage',
         author: 'pycabbage',
         node: makeNode({ id: 'I_1630', number: 1630, status: 'Backlog' }),
-      },
-      {
-        name: 'autostart-typed-two-writers',
-        action: 'typed',
-        assoc: 'COLLABORATOR',
-        sender: 'writer-collab',
-        author: 'pycabbage',
-        node: makeNode({ id: 'I_1630', number: 1630, status: 'Backlog' }),
-      },
-      {
-        name: 'reject-readonly-member',
-        action: 'opened',
-        assoc: 'MEMBER',
-        sender: 'readonly-member',
-        author: 'readonly-member',
-        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
-      },
-      {
-        name: 'reject-404-user',
-        action: 'opened',
-        assoc: 'COLLABORATOR',
-        sender: 'ghost-404',
-        author: 'ghost-404',
-        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
-      },
-      {
-        name: 'reject-typed-triage-sender',
-        action: 'typed',
-        assoc: 'MEMBER',
-        sender: 'readonly-member',
-        author: 'pycabbage',
-        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
-      },
-      {
-        name: 'reject-typed-readonly-author',
-        action: 'typed',
-        assoc: 'COLLABORATOR',
-        sender: 'pycabbage',
-        author: 'readonly-member',
-        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
-      },
-      {
-        name: 'reject-missing-issue-user',
-        action: 'typed',
-        assoc: 'MEMBER',
-        sender: 'pycabbage',
-        author: null,
-        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
       },
       {
         name: 'autostart-human-spoof-not-suppressed',
@@ -991,17 +1023,8 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
         if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_open_token' });
-        if (u.includes('/collaborators/') && u.endsWith('/permission')) {
-          if (u.includes('/collaborators/readonly-member/')) {
-            return Response.json({ permission: 'read', role_name: 'read' });
-          }
-          if (u.includes('/collaborators/ghost-404/')) {
-            return new Response('not found', { status: 404 });
-          }
-          if (u.includes('/collaborators/writer-collab/')) {
-            return Response.json({ permission: 'write', role_name: 'maintain' });
-          }
-          return Response.json({ permission: 'admin', role_name: 'admin' });
+        if (u.includes('/collaborators/')) {
+          return new Response('Must have push access to view repository collaborators', { status: 403 });
         }
         if (scenario === 'comment-fail-reverts' && u.endsWith('/issues/1630/comments')) {
           return new Response('upstream error', { status: 503 });
@@ -1081,7 +1104,8 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         sender: { login: sender, type: 'User' },
         issue: issuePayload,
       });
-      const permCalls = calls.filter((c) => c.url.includes('/collaborators/') && c.url.endsWith('/permission'));
+      const collaboratorCalls = calls.filter((c) => c.url.includes('/collaborators/'));
+      assert.equal(collaboratorCalls.length, 0, `L-111: ${scenario} must make zero /collaborators/ HTTP requests`);
       const commentPosted = calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/1630/comments'));
       const statusMutations = calls
         .filter((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue'))
@@ -1100,17 +1124,15 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       const act = openRes.json.results[0].actions[0];
       if (
         scenario === 'autostart-ready' ||
-        scenario === 'autostart-ready-write' ||
+        scenario === 'autostart-ready-owner' ||
         scenario === 'autostart-typed-ready' ||
         scenario === 'autostart-typed-from-backlog' ||
-        scenario === 'autostart-typed-two-writers' ||
         scenario === 'autostart-human-spoof-not-suppressed'
       ) {
         assert.equal(act.status, 'Ready');
         assert.equal(act.triggered, true);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Ready]);
         assert.equal(commentPosted?.body?.body, BRIDGE_CONFIG.runMarker);
-        assert.equal(permCalls.length, scenario === 'autostart-typed-two-writers' ? 2 : 1);
       } else if (scenario === 'backlog-recheck-promotes') {
         assert.equal(act.status, 'Ready');
         assert.equal(act.triggered, true);
@@ -1126,19 +1148,6 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         assert.equal(act.triggered, false);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Backlog]);
         assert.equal(commentPosted, undefined);
-      } else if (
-        scenario === 'reject-readonly-member' ||
-        scenario === 'reject-404-user' ||
-        scenario === 'reject-typed-triage-sender' ||
-        scenario === 'reject-typed-readonly-author' ||
-        scenario === 'reject-missing-issue-user'
-      ) {
-        assert.equal(act.skipped, true);
-        assert.equal(act.reason, 'insufficient-permission');
-        assert.deepEqual(statusMutations, []);
-        assert.equal(commentPosted, undefined);
-        assert.equal(calls.some((c) => c.url.endsWith('/graphql')), false);
-        assert.equal(permCalls.length, scenario === 'reject-typed-readonly-author' ? 2 : 1);
       } else if (scenario.startsWith('skip-already-triggered-')) {
         assert.equal(act.skipped, true);
         assert.equal(act.reason, 'already-triggered');
