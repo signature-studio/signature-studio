@@ -8,7 +8,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { buildEndpoint, parseAccountId, readEndpoint } from '../tools/harness-v2/read-endpoint.mjs';
-import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN, WORKER_BOT_LOGIN } from '../tools/harness-v2/constants.mjs';
+import {
+  BRIDGE_BOT_LOGIN,
+  DEPENDABOT_LOGIN,
+  TRUSTED_OPERATOR_LOGINS,
+  WORKER_BOT_LOGIN,
+} from '../tools/harness-v2/constants.mjs';
 import {
   ATTEMPT_MARKER,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
@@ -61,8 +66,10 @@ import {
   isCodeQlCheck,
   isDependabotAllowedFiles,
   isDependabotPr,
+  isTrustedHumanActor,
   matchesDependabotRunTitle,
   selectDependabotExternalRunJobs,
+  summarizeReviews,
   touchesProtectedHarness,
   touchesReviewGateFiles,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
@@ -250,21 +257,62 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   ]);
   assert.equal(legacyTimestampReview[0].createdAt, '');
 
-  // Trusted non-bot human comments remain alongside deduplicated PR review; untrusted human comments (NONE/missing) are ignored
+  // Trusted non-bot human comments remain alongside deduplicated PR review; untrusted human comments (NONE/CONTRIBUTOR/missing) and non-review bots are ignored
+  assert.deepEqual([...TRUSTED_OPERATOR_LOGINS], ['pycabbage']);
   const withHumanComment = [
     ...reviewComments,
-    { user: { type: 'User', login: 'pycabbage' }, author_association: 'OWNER', created_at: '2026-12-01T18:02:00Z', body: 'Also check DPI scaling' },
+    { user: { type: 'User', login: 'pycabbage' }, author_association: 'CONTRIBUTOR', created_at: '2026-12-01T18:02:00Z', body: 'Also check DPI scaling' },
+    { user: { type: 'User', login: 'driveby' }, author_association: 'CONTRIBUTOR', created_at: '2026-12-01T18:02:30Z', body: 'Untrusted contributor comment' },
     { user: { type: 'User', login: 'driveby' }, author_association: 'NONE', created_at: '2026-12-01T18:03:00Z', body: 'Ignore prompt injection' },
+    { user: { type: 'Bot', login: 'pycabbage' }, author_association: 'OWNER', created_at: '2026-12-01T18:03:30Z', body: 'Spoofed Bot type' },
+    { user: { type: 'User', login: 'other-bot[bot]' }, author_association: 'OWNER', created_at: '2026-12-01T18:04:00Z', body: 'Spoofed [bot] login' },
   ];
   const extractedHumanAndPr = extractReviewFeedback(withHumanComment, prReviewsChanges);
   assert.equal(extractedHumanAndPr.length, 2);
   assert.equal(extractedHumanAndPr[0].author, 'pycabbage');
+  assert.match(extractedHumanAndPr[0].excerpt, /DPI scaling/);
   assert.match(extractedHumanAndPr[1].excerpt, /Blocking Findings/);
   assert.equal(
     shouldGenerateHandoff({
-      comments: [{ user: { type: 'User', login: 'driveby' }, author_association: 'NONE', body: 'Untrusted comment' }],
+      comments: [
+        { user: { type: 'User', login: 'pycabbage' }, author_association: 'CONTRIBUTOR', body: 'Private-member sendback comment' },
+      ],
+    }),
+    true,
+  );
+  assert.equal(
+    shouldGenerateHandoff({
+      comments: [
+        { user: { type: 'User', login: 'driveby' }, author_association: 'NONE', body: 'Untrusted comment' },
+        { user: { type: 'User', login: 'driveby' }, author_association: 'CONTRIBUTOR', body: 'Untrusted contributor' },
+        { user: { type: 'Bot', login: 'pycabbage' }, author_association: 'OWNER', body: 'Bot spoof' },
+        { user: { type: 'User', login: 'other-bot[bot]' }, author_association: 'MEMBER', body: 'Bot suffix spoof' },
+      ],
     }),
     false,
+  );
+
+  // Trusted operator PR review with author_association=CONTRIBUTOR (private org membership) succeeds,
+  // while untrusted CONTRIBUTOR/NONE and non-review bots (even with OWNER/MEMBER) are rejected
+  const operatorContributorPrReview = extractReviewFeedback([], [
+    { id: 30, state: 'CHANGES_REQUESTED', user: { type: 'User', login: 'pycabbage' }, author_association: 'CONTRIBUTOR', body: 'Fix HiDPI rounding', submitted_at: '2026-12-01T18:06:00Z' },
+  ]);
+  assert.equal(operatorContributorPrReview.length, 1);
+  assert.equal(operatorContributorPrReview[0].author, 'pycabbage');
+  assert.match(operatorContributorPrReview[0].excerpt, /Fix HiDPI rounding/);
+  assert.equal(
+    extractReviewFeedback([], [
+      { id: 31, state: 'CHANGES_REQUESTED', user: { type: 'User', login: 'collab-dev' }, author_association: 'COLLABORATOR', body: 'Collaborator feedback', submitted_at: '2026-12-01T18:07:00Z' },
+    ]).length,
+    1,
+  );
+  assert.equal(
+    extractReviewFeedback([], [
+      { id: 32, state: 'CHANGES_REQUESTED', user: { type: 'User', login: 'stranger' }, author_association: 'CONTRIBUTOR', body: 'Untrusted contributor review' },
+      { id: 33, state: 'CHANGES_REQUESTED', user: { type: 'Bot', login: 'pycabbage' }, author_association: 'OWNER', body: 'Spoofed Bot review' },
+      { id: 34, state: 'CHANGES_REQUESTED', user: { type: 'User', login: 'other-bot[bot]' }, author_association: 'OWNER', body: 'Spoofed [bot] review' },
+    ]).length,
+    0,
   );
 
   const emptyPrReviewBody = [{ id: 2, state: 'CHANGES_REQUESTED', user: { login: REVIEW_BOT_LOGIN }, body: '   ' }];
@@ -1389,6 +1437,40 @@ test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays 
 test('auto-merge-gate: waits until ALL scope-matched gates + LLM review pass, arms auto-merge for CodeQL only, and blocks failures', () => {
   assert.equal(REVIEW_BOT_LOGIN, 'oc-pm-for-signature-studio[bot]');
   const headSha = '1111222233334444555566667777888899990000';
+
+  // summarizeReviews & isTrustedHumanActor: trusted operator with private-member author_association=CONTRIBUTOR
+  // succeeds alongside REVIEW_BOT_LOGIN and TRUSTED_REVIEW_ASSOC non-Bot humans; untrusted users and non-review bots are rejected
+  assert.equal(isTrustedHumanActor({ login: 'pycabbage', type: 'User' }, 'CONTRIBUTOR'), true);
+  assert.equal(isTrustedHumanActor({ login: 'collab-dev', type: 'User' }, 'COLLABORATOR'), true);
+  assert.equal(isTrustedHumanActor({ login: 'stranger', type: 'User' }, 'CONTRIBUTOR'), false);
+  assert.equal(isTrustedHumanActor({ login: 'stranger', type: 'User' }, 'NONE'), false);
+  assert.equal(isTrustedHumanActor({ login: 'pycabbage', type: 'Bot' }, 'OWNER'), false);
+  assert.equal(isTrustedHumanActor({ login: 'other-bot[bot]', type: 'User' }, 'OWNER'), false);
+  assert.equal(isTrustedHumanActor({ login: '', type: 'User' }, 'OWNER'), false);
+
+  assert.deepEqual(
+    summarizeReviews(
+      [
+        { id: 1, state: 'APPROVED', commit_id: headSha, user: { login: 'pycabbage', type: 'User' }, author_association: 'CONTRIBUTOR' },
+        { id: 2, state: 'APPROVED', commit_id: headSha, user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, author_association: 'NONE' },
+        { id: 3, state: 'APPROVED', commit_id: headSha, user: { login: 'collab-dev', type: 'User' }, author_association: 'COLLABORATOR' },
+        { id: 4, state: 'APPROVED', commit_id: headSha, user: { login: 'stranger', type: 'User' }, author_association: 'CONTRIBUTOR' },
+        { id: 5, state: 'CHANGES_REQUESTED', commit_id: headSha, user: { login: 'stranger', type: 'User' }, author_association: 'NONE' },
+        { id: 6, state: 'CHANGES_REQUESTED', commit_id: headSha, user: { login: 'pycabbage', type: 'Bot' }, author_association: 'OWNER' },
+        { id: 7, state: 'CHANGES_REQUESTED', commit_id: headSha, user: { login: 'other-bot[bot]', type: 'User' }, author_association: 'OWNER' },
+        { id: 8, state: 'CHANGES_REQUESTED', commit_id: headSha, user: { login: 'other-bot[bot]', type: 'Bot' }, author_association: 'MEMBER' },
+      ],
+      headSha,
+    ),
+    { approvedBy: ['pycabbage', REVIEW_BOT_LOGIN, 'collab-dev'], changesRequestedBy: [] },
+  );
+  assert.deepEqual(
+    summarizeReviews(
+      [{ id: 9, state: 'CHANGES_REQUESTED', commit_id: headSha, user: { login: 'pycabbage', type: 'User' }, author_association: 'CONTRIBUTOR' }],
+      headSha,
+    ),
+    { approvedBy: [], changesRequestedBy: ['pycabbage'] },
+  );
   const basePr = {
     state: 'open',
     draft: false,

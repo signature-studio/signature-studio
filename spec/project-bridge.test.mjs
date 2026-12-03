@@ -47,7 +47,7 @@ test('project-bridge structure: single source file, zero comments, top-level RUL
   const withoutUrls = src.replace(/https?:\/\/[^\s'"]+/g, '');
   assert.doesNotMatch(withoutUrls, /\/\/|\/\*|\*\//, 'src/index.ts must contain zero comments');
   assert.doesNotMatch(src, /\/collaborators\//, 'L-111: src/index.ts must not call Administration-gated /collaborators/ endpoints');
-  assert.deepEqual(BRIDGE_CONFIG.trustedAutostartLogins, ['pycabbage']);
+  assert.deepEqual(BRIDGE_CONFIG.trustedOperatorLogins, ['pycabbage']);
   assert.ok(src.indexOf('export const RULES') < src.indexOf('export const app'), 'RULES must be declared at top of file');
   assert.equal(RULES.length, 10);
 
@@ -124,13 +124,53 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     repository: { full_name: 'signature-studio/signature-studio' },
     sender: { login: 'pycabbage', type: 'User' },
     issue: { number: 1597, node_id: 'I_1597', state: 'open' },
-    comment: { body: 'ここを修正してください', author_association: 'MEMBER' },
+    comment: {
+      body: 'ここを修正してください',
+      user: { login: 'pycabbage', type: 'User' },
+      author_association: 'CONTRIBUTOR',
+    },
   };
-  assert.deepEqual(matchRules('issue_comment', humanComment).map((r) => r.name), ['issue-comment-sendback']);
+  for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR', 'NONE']) {
+    const ev = structuredClone(humanComment);
+    ev.comment.author_association = assoc;
+    assert.deepEqual(
+      matchRules('issue_comment', ev).map((r) => r.name),
+      ['issue-comment-sendback'],
+      `trusted operator comment with author_association=${assoc} must match Rule 3`,
+    );
+  }
 
-  const strangerComment = structuredClone(humanComment);
-  strangerComment.comment.author_association = 'NONE';
-  assert.deepEqual(matchRules('issue_comment', strangerComment), [], 'stranger comments on public repo must not trigger');
+  for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR', 'NONE']) {
+    const untrustedComment = structuredClone(humanComment);
+    untrustedComment.sender = { login: 'untrusted-member', type: 'User' };
+    untrustedComment.comment.user = { login: 'untrusted-member', type: 'User' };
+    untrustedComment.comment.author_association = assoc;
+    assert.deepEqual(
+      matchRules('issue_comment', untrustedComment),
+      [],
+      `untrusted user comment with author_association=${assoc} must not trigger Rule 3`,
+    );
+  }
+
+  const mismatchedCommentAuthor = structuredClone(humanComment);
+  mismatchedCommentAuthor.comment.user = { login: 'untrusted-member', type: 'User' };
+  assert.deepEqual(matchRules('issue_comment', mismatchedCommentAuthor), []);
+
+  const mismatchedCommentSender = structuredClone(humanComment);
+  mismatchedCommentSender.sender = { login: 'untrusted-member', type: 'User' };
+  assert.deepEqual(matchRules('issue_comment', mismatchedCommentSender), []);
+
+  const missingCommentUser = structuredClone(humanComment);
+  delete missingCommentUser.comment.user;
+  assert.deepEqual(matchRules('issue_comment', missingCommentUser), []);
+
+  const botCommentUser = structuredClone(humanComment);
+  botCommentUser.comment.user = { login: 'pycabbage', type: 'Bot' };
+  assert.deepEqual(matchRules('issue_comment', botCommentUser), []);
+
+  const botCommentSender = structuredClone(humanComment);
+  botCommentSender.sender = { login: 'pycabbage', type: 'Bot' };
+  assert.deepEqual(matchRules('issue_comment', botCommentSender), []);
 
   const llmReviewComment = {
     action: 'created',
@@ -302,26 +342,32 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
       number: 1630,
       node_id: 'I_1630',
       state: 'open',
-      author_association: 'MEMBER',
+      author_association: 'CONTRIBUTOR',
       user: { login: 'pycabbage', type: 'User' },
       type: { name: 'Task' },
     },
   };
   for (const act of ['opened', 'typed']) {
-    for (const assoc of ['OWNER', 'MEMBER']) {
-      const ev = structuredClone(openedTask);
-      ev.action = act;
-      ev.issue.author_association = assoc;
-      assert.deepEqual(matchRules('issues', ev).map((r) => r.name), ['issue-opened-autostart']);
-    }
-    for (const assoc of ['COLLABORATOR', 'CONTRIBUTOR', 'NONE']) {
+    for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR', 'NONE']) {
       const ev = structuredClone(openedTask);
       ev.action = act;
       ev.issue.author_association = assoc;
       assert.deepEqual(
-        matchRules('issues', ev),
+        matchRules('issues', ev).map((r) => r.name),
+        ['issue-opened-autostart'],
+        `trusted operator with author_association=${assoc} on ${act} must match Rule 10`,
+      );
+    }
+    for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR', 'NONE']) {
+      const untrustedEv = structuredClone(openedTask);
+      untrustedEv.action = act;
+      untrustedEv.sender = { login: 'readonly-member', type: 'User' };
+      untrustedEv.issue.user = { login: 'readonly-member', type: 'User' };
+      untrustedEv.issue.author_association = assoc;
+      assert.deepEqual(
+        matchRules('issues', untrustedEv),
         [],
-        `${assoc} issues on ${act} must not autostart`,
+        `untrusted user with author_association=${assoc} on ${act} must not match Rule 10`,
       );
     }
     const untyped = structuredClone(openedTask);
@@ -333,12 +379,6 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     bugTyped.action = act;
     bugTyped.issue.type = { name: 'Bug' };
     assert.deepEqual(matchRules('issues', bugTyped), [], `non-Task issue.type on ${act} must not match Rule 10`);
-
-    const readonlyMember = structuredClone(openedTask);
-    readonlyMember.action = act;
-    readonlyMember.sender = { login: 'readonly-member', type: 'User' };
-    readonlyMember.issue.user = { login: 'readonly-member', type: 'User' };
-    assert.deepEqual(matchRules('issues', readonlyMember), [], `read-only MEMBER on ${act} must not match Rule 10`);
 
     const ghostUser = structuredClone(openedTask);
     ghostUser.action = act;
@@ -759,16 +799,19 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
 
     // 2. issues:opened & issues:typed (with issue.type.name === 'Task') -> autostart-opened-issue (L-039 & L-111)
     // (least-privilege: ZERO /collaborators/ API calls; authorized fail-closed at matchRules via
-    // BRIDGE_CONFIG.trustedAutostartLogins for both sender.login and issue.user.login + non-Bot sender/author +
-    // issue.author_association OWNER/MEMBER + Task; read-only MEMBER, 404 users, triage typers, read-only authors,
-    // missing issue.user, Bot authors, COLLABORATOR, and NONE are rejected before token minting with 0 fetches;
+    // BRIDGE_CONFIG.trustedOperatorLogins for both sender.login and issue.user.login + non-Bot sender/author +
+    // Task (independent of author_association because private org membership delivers CONTRIBUTOR in webhooks);
+    // untrusted users even with OWNER/MEMBER/COLLABORATOR, 404 users, triage typers, read-only authors,
+    // missing issue.user, and Bot senders/authors are rejected before token minting with 0 fetches;
     // unblocked -> Ready+comment per L-039; blocked -> Backlog with post-write re-check promoting to Ready if blocker
     // closed before Backlog landed; GraphQL Bot __typename + login dedupe with distinct 'already-triggered' vs
     // fail-closed 'unverified-comments' reasons; human/non-Bot spoofed markers do NOT suppress;
     // non-Task/already-Ready/archived/truncated-items -> skipped; comment POST failure reverts Ready -> Backlog)
     const rejectedWebhooks = [
-      { name: 'reject-collaborator-opened', action: 'opened', assoc: 'COLLABORATOR', sender: { login: 'pycabbage', type: 'User' }, author: { login: 'pycabbage', type: 'User' } },
-      { name: 'reject-collaborator-typed', action: 'typed', assoc: 'COLLABORATOR', sender: { login: 'pycabbage', type: 'User' }, author: { login: 'pycabbage', type: 'User' } },
+      { name: 'reject-untrusted-owner-opened', action: 'opened', assoc: 'OWNER', sender: { login: 'untrusted-owner', type: 'User' }, author: { login: 'untrusted-owner', type: 'User' } },
+      { name: 'reject-untrusted-owner-typed', action: 'typed', assoc: 'OWNER', sender: { login: 'untrusted-owner', type: 'User' }, author: { login: 'untrusted-owner', type: 'User' } },
+      { name: 'reject-untrusted-collaborator-opened', action: 'opened', assoc: 'COLLABORATOR', sender: { login: 'external-collab', type: 'User' }, author: { login: 'external-collab', type: 'User' } },
+      { name: 'reject-untrusted-collaborator-typed', action: 'typed', assoc: 'COLLABORATOR', sender: { login: 'external-collab', type: 'User' }, author: { login: 'external-collab', type: 'User' } },
       { name: 'reject-none-opened', action: 'opened', assoc: 'NONE', sender: { login: 'external-user', type: 'User' }, author: { login: 'external-user', type: 'User' } },
       { name: 'reject-none-typed', action: 'typed', assoc: 'NONE', sender: { login: 'external-user', type: 'User' }, author: { login: 'external-user', type: 'User' } },
       { name: 'reject-readonly-member-opened', action: 'opened', assoc: 'MEMBER', sender: { login: 'readonly-member', type: 'User' }, author: { login: 'readonly-member', type: 'User' } },
@@ -779,6 +822,7 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       { name: 'reject-missing-issue-user', action: 'typed', assoc: 'MEMBER', sender: { login: 'pycabbage', type: 'User' }, author: null },
       { name: 'reject-empty-sender-login', action: 'typed', assoc: 'MEMBER', sender: { login: '', type: 'User' }, author: { login: '', type: 'User' } },
       { name: 'reject-bot-issue-user', action: 'typed', assoc: 'MEMBER', sender: { login: 'pycabbage', type: 'User' }, author: { login: 'pycabbage', type: 'Bot' } },
+      { name: 'reject-bot-sender', action: 'opened', assoc: 'CONTRIBUTOR', sender: { login: 'pycabbage', type: 'Bot' }, author: { login: 'pycabbage', type: 'User' } },
     ];
     for (const { name, action, assoc, sender, author } of rejectedWebhooks) {
       calls.length = 0;
@@ -805,6 +849,22 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     }
 
     const autostartScenarios = [
+      {
+        name: 'autostart-ready-contributor-opened',
+        action: 'opened',
+        assoc: 'CONTRIBUTOR',
+        sender: 'pycabbage',
+        author: 'pycabbage',
+        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
+      },
+      {
+        name: 'autostart-ready-contributor-typed',
+        action: 'typed',
+        assoc: 'CONTRIBUTOR',
+        sender: 'pycabbage',
+        author: 'pycabbage',
+        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
+      },
       {
         name: 'autostart-ready',
         action: 'opened',
@@ -1123,6 +1183,8 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       assert.equal(openRes.status, 200);
       const act = openRes.json.results[0].actions[0];
       if (
+        scenario === 'autostart-ready-contributor-opened' ||
+        scenario === 'autostart-ready-contributor-typed' ||
         scenario === 'autostart-ready' ||
         scenario === 'autostart-ready-owner' ||
         scenario === 'autostart-typed-ready' ||
@@ -1239,7 +1301,11 @@ test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end se
       repository: { full_name: 'signature-studio/signature-studio' },
       sender: { login: 'pycabbage', type: 'User' },
       issue: { number: 1597, node_id: 'I_1597', state: 'open' },
-      comment: { body: 'レイアウト崩れを修正して', author_association: 'MEMBER' },
+      comment: {
+        body: 'レイアウト崩れを修正して',
+        user: { login: 'pycabbage', type: 'User' },
+        author_association: 'CONTRIBUTOR',
+      },
     });
     const res = await app.request(
       '/webhook',
@@ -1260,6 +1326,43 @@ test('project-bridge HTTP app: /health, fail-closed 401, ping, and end-to-end se
     assert.equal(json.results[0].actions[0].status, 'In progress');
     const postComment = calls.find((c) => c.url.endsWith('/issues/1597/comments'));
     assert.equal(postComment.body.body, BRIDGE_CONFIG.sendbackMarker);
+
+    for (const [label, sender, commentUser, assoc] of [
+      ['untrusted-owner', { login: 'stranger', type: 'User' }, { login: 'stranger', type: 'User' }, 'OWNER'],
+      ['untrusted-member', { login: 'readonly-member', type: 'User' }, { login: 'readonly-member', type: 'User' }, 'MEMBER'],
+      ['untrusted-collaborator', { login: 'external-collab', type: 'User' }, { login: 'external-collab', type: 'User' }, 'COLLABORATOR'],
+      ['bot-comment-user', { login: 'pycabbage', type: 'User' }, { login: 'pycabbage', type: 'Bot' }, 'OWNER'],
+      ['bot-sender', { login: 'pycabbage', type: 'Bot' }, { login: 'pycabbage', type: 'User' }, 'CONTRIBUTOR'],
+      ['missing-comment-user', { login: 'pycabbage', type: 'User' }, null, 'OWNER'],
+    ]) {
+      calls.length = 0;
+      const rejCommentBody = JSON.stringify({
+        action: 'created',
+        repository: { full_name: 'signature-studio/signature-studio' },
+        sender,
+        issue: { number: 1597, node_id: 'I_1597', state: 'open' },
+        comment: {
+          body: 'Unauthorized sendback attempt',
+          author_association: assoc,
+          ...(commentUser !== null ? { user: commentUser } : {}),
+        },
+      });
+      const rejCommentRes = await app.request(
+        '/webhook',
+        {
+          method: 'POST',
+          body: rejCommentBody,
+          headers: {
+            'x-github-event': 'issue_comment',
+            'x-hub-signature-256': signBody(env.GITHUB_WEBHOOK_SECRET, rejCommentBody),
+          },
+        },
+        env,
+      );
+      assert.equal(rejCommentRes.status, 200, `${label} should return 200 unmatched`);
+      assert.deepEqual(await rejCommentRes.json(), { ok: true, matched: [] }, `${label} must not trigger Rule 3`);
+      assert.equal(calls.length, 0, `${label} must make zero HTTP requests`);
+    }
 
     calls.length = 0;
     const llmCommentBody = JSON.stringify({
@@ -1508,7 +1611,7 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
   const commentsAfterSendback = [
     { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 1' },
     { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 2' },
-    { user: { type: 'User', login: 'pycabbage' }, author_association: 'OWNER', body: 'DPI 計算の式を修正してください', created_at: '2026-12-01T16:00:00Z' },
+    { user: { type: 'User', login: 'pycabbage' }, author_association: 'CONTRIBUTOR', body: 'DPI 計算の式を修正してください', created_at: '2026-12-01T16:00:00Z' },
     { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER },
   ];
   assert.equal(countFailedAttempts(commentsAfterSendback), 0);
