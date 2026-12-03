@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   app,
   BRIDGE_CONFIG,
+  hasExistingRunSignal,
   isIssueUnblocked,
   matchRules,
   pemToPkcs8,
@@ -297,24 +298,42 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
     sender: { login: 'pycabbage', type: 'User' },
     issue: { number: 1630, node_id: 'I_1630', state: 'open', author_association: 'MEMBER' },
   };
-  for (const assoc of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
-    const ev = structuredClone(openedTask);
-    ev.issue.author_association = assoc;
-    assert.deepEqual(matchRules('issues', ev).map((r) => r.name), ['issue-opened-autostart']);
+  for (const act of ['opened', 'typed']) {
+    for (const assoc of ['OWNER', 'MEMBER']) {
+      const ev = structuredClone(openedTask);
+      ev.action = act;
+      ev.issue.author_association = assoc;
+      assert.deepEqual(matchRules('issues', ev).map((r) => r.name), ['issue-opened-autostart']);
+    }
+    for (const assoc of ['COLLABORATOR', 'CONTRIBUTOR', 'NONE']) {
+      const ev = structuredClone(openedTask);
+      ev.action = act;
+      ev.issue.author_association = assoc;
+      assert.deepEqual(
+        matchRules('issues', ev),
+        [],
+        `${assoc} issues on ${act} must not autostart`,
+      );
+    }
   }
+
+  const labeledTask = structuredClone(openedTask);
+  labeledTask.action = 'labeled';
+  assert.deepEqual(matchRules('issues', labeledTask), []);
 
   const openedByWorker = structuredClone(openedTask);
   openedByWorker.sender = { login: BRIDGE_CONFIG.workerBotLogin, type: 'Bot' };
   openedByWorker.issue.author_association = 'NONE';
   assert.deepEqual(matchRules('issues', openedByWorker), [], 'pm-triage worker bot must not race Rule 10');
 
+  const typedByWorker = structuredClone(openedTask);
+  typedByWorker.action = 'typed';
+  typedByWorker.sender = { login: BRIDGE_CONFIG.workerBotLogin, type: 'Bot' };
+  assert.deepEqual(matchRules('issues', typedByWorker), []);
+
   const openedByOtherBot = structuredClone(openedTask);
   openedByOtherBot.sender = { login: 'other-bot[bot]', type: 'Bot' };
   assert.deepEqual(matchRules('issues', openedByOtherBot), []);
-
-  const openedByStranger = structuredClone(openedTask);
-  openedByStranger.issue.author_association = 'NONE';
-  assert.deepEqual(matchRules('issues', openedByStranger), [], 'stranger issues on public repo must not autostart');
 
   const openedClosedState = structuredClone(openedTask);
   openedClosedState.issue.state = 'closed';
@@ -338,6 +357,8 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     isArchived = false,
     projectId = BRIDGE_CONFIG.projectId,
     itemsHasNext = false,
+    comments = [],
+    commentsHasNext = false,
   }) => ({
     id,
     number,
@@ -358,6 +379,7 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
               },
             ],
     },
+    comments: { pageInfo: { hasNextPage: commentsHasNext }, nodes: comments },
   });
 
   // Unit tests for isIssueUnblocked
@@ -366,6 +388,72 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
   assert.equal(isIssueUnblocked(makeNode({ id: 'I_3', number: 3, blockedBy: [{ state: 'OPEN' }] })), false);
   assert.equal(isIssueUnblocked(makeNode({ id: 'I_4', number: 4, blockedBy: [null] })), false);
   assert.equal(isIssueUnblocked(makeNode({ id: 'I_5', number: 5, blockedHasNext: true })), false);
+
+  // Unit tests for hasExistingRunSignal
+  assert.equal(hasExistingRunSignal(makeNode({ id: 'I_10', number: 10, comments: [] })), false);
+  assert.equal(
+    hasExistingRunSignal(
+      makeNode({
+        id: 'I_11',
+        number: 11,
+        comments: [{ author: { login: 'oc-bridge-for-signature-studio' }, body: BRIDGE_CONFIG.runMarker }],
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    hasExistingRunSignal(
+      makeNode({
+        id: 'I_12',
+        number: 12,
+        comments: [{ author: { login: BRIDGE_CONFIG.botLogin }, body: BRIDGE_CONFIG.sendbackMarker }],
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    hasExistingRunSignal(
+      makeNode({
+        id: 'I_13',
+        number: 13,
+        comments: [{ author: { login: 'oc-worker-for-signature-studio' }, body: `${BRIDGE_CONFIG.startedMarker} started` }],
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    hasExistingRunSignal(
+      makeNode({
+        id: 'I_14',
+        number: 14,
+        comments: [{ author: { login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened --> PR' }],
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    hasExistingRunSignal(
+      makeNode({
+        id: 'I_15',
+        number: 15,
+        comments: [
+          { author: { login: 'pycabbage' }, body: BRIDGE_CONFIG.runMarker },
+          { author: { login: 'stranger' }, body: `${BRIDGE_CONFIG.startedMarker} spoofed` },
+          { author: { login: 'other-bot' }, body: BRIDGE_CONFIG.runMarker },
+          { author: null, body: BRIDGE_CONFIG.runMarker },
+          { author: { login: 'oc-bridge-for-signature-studio' }, body: 'non-marker note' },
+        ],
+      }),
+    ),
+    false,
+  );
+  assert.equal(hasExistingRunSignal(makeNode({ id: 'I_16', number: 16, commentsHasNext: true })), true);
+  assert.equal(hasExistingRunSignal(makeNode({ id: 'I_16b', number: 16, comments: [null] })), true);
+  assert.equal(hasExistingRunSignal({ id: 'I_17', number: 17 }), true);
+  assert.equal(
+    hasExistingRunSignal({ id: 'I_18', number: 18, comments: { pageInfo: { hasNextPage: false }, nodes: null } }),
+    true,
+  );
 
   const { privateKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 2048,
@@ -578,51 +666,98 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
     assert.deepEqual(setStatusFailRes.json.results[0].actions[1].triggered, [1605]);
     assert.equal(calls.some((c) => c.method === 'POST' && c.url.endsWith('/issues/1605/comments')), true);
 
-    // 2. issues:opened -> autostart-opened-issue (verifies repo write/admin permission via collaborators endpoint;
-    // rejects read-only MEMBER/COLLABORATOR and 404; unblocked -> Ready+comment per L-039; blocked -> Backlog with
-    // post-write re-check promoting to Ready if blocker closed before Backlog landed;
-    // non-Task/already-Ready/archived/truncated-items -> skipped; comment POST failure reverts Ready -> Backlog with structured error)
-    for (const scenario of [
-      'autostart-ready',
-      'autostart-ready-write',
-      'reject-readonly-member',
-      'reject-404-user',
-      'queue-backlog-blocked',
-      'backlog-recheck-promotes',
-      'backlog-recheck-already-ready',
-      'skip-non-task',
-      'skip-already-ready',
-      'skip-archived',
-      'skip-truncated-items',
-      'comment-fail-reverts',
-    ]) {
+    // 2. issues:opened & issues:typed -> autostart-opened-issue (zero /collaborators/.../permission calls;
+    // unblocked -> Ready+comment per L-039; blocked -> Backlog with post-write re-check promoting to Ready if blocker
+    // closed before Backlog landed; bot-marker idempotency dedupe for oc-bridge/oc-worker comments with or without [bot],
+    // fail-closed on truncated comments, human spoofed markers do NOT suppress; non-Task/already-Ready/archived/truncated-items
+    // -> skipped; comment POST failure reverts Ready -> Backlog with structured error)
+    const autostartScenarios = [
+      { name: 'autostart-opened-ready', action: 'opened', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, status: null }) },
+      { name: 'autostart-typed-ready', action: 'typed', assoc: 'OWNER', node: makeNode({ id: 'I_1630', number: 1630, status: null }) },
+      { name: 'autostart-typed-from-backlog', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, status: 'Backlog' }) },
+      {
+        name: 'autostart-human-spoof-not-suppressed',
+        action: 'typed',
+        assoc: 'MEMBER',
+        node: makeNode({
+          id: 'I_1630',
+          number: 1630,
+          status: 'Backlog',
+          comments: [
+            { author: { login: 'pycabbage' }, body: BRIDGE_CONFIG.runMarker },
+            { author: { login: 'external-user' }, body: `${BRIDGE_CONFIG.startedMarker} fake` },
+          ],
+        }),
+      },
+      {
+        name: 'skip-already-triggered-bridge-graphql',
+        action: 'typed',
+        assoc: 'MEMBER',
+        node: makeNode({
+          id: 'I_1630',
+          number: 1630,
+          status: 'Backlog',
+          comments: [{ author: { login: 'oc-bridge-for-signature-studio' }, body: BRIDGE_CONFIG.runMarker }],
+        }),
+      },
+      {
+        name: 'skip-already-triggered-bridge-bot',
+        action: 'typed',
+        assoc: 'MEMBER',
+        node: makeNode({
+          id: 'I_1630',
+          number: 1630,
+          status: 'Backlog',
+          comments: [{ author: { login: BRIDGE_CONFIG.botLogin }, body: BRIDGE_CONFIG.sendbackMarker }],
+        }),
+      },
+      {
+        name: 'skip-already-triggered-worker-graphql',
+        action: 'typed',
+        assoc: 'MEMBER',
+        node: makeNode({
+          id: 'I_1630',
+          number: 1630,
+          status: 'Backlog',
+          comments: [{ author: { login: 'oc-worker-for-signature-studio' }, body: `${BRIDGE_CONFIG.startedMarker} started` }],
+        }),
+      },
+      {
+        name: 'skip-already-triggered-worker-bot',
+        action: 'typed',
+        assoc: 'MEMBER',
+        node: makeNode({
+          id: 'I_1630',
+          number: 1630,
+          status: 'Backlog',
+          comments: [{ author: { login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened --> PR' }],
+        }),
+      },
+      {
+        name: 'skip-truncated-comments',
+        action: 'typed',
+        assoc: 'MEMBER',
+        node: makeNode({ id: 'I_1630', number: 1630, status: 'Backlog', commentsHasNext: true }),
+      },
+      { name: 'queue-backlog-blocked', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: null }) },
+      { name: 'backlog-recheck-promotes', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: null }) },
+      { name: 'backlog-recheck-already-ready', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: null }) },
+      { name: 'backlog-recheck-already-triggered', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: null }) },
+      { name: 'skip-null-type-on-opened', action: 'opened', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, type: null, status: null }) },
+      { name: 'skip-non-task', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, type: 'Bug', status: null }) },
+      { name: 'skip-already-ready', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, status: 'Ready' }) },
+      { name: 'skip-archived', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, status: 'Backlog', isArchived: true }) },
+      { name: 'skip-truncated-items', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, status: null, itemsHasNext: true }) },
+      { name: 'comment-fail-reverts', action: 'typed', assoc: 'MEMBER', node: makeNode({ id: 'I_1630', number: 1630, status: null }) },
+    ];
+    for (const { name: scenario, action, assoc, node: issueNode } of autostartScenarios) {
       calls.length = 0;
       let nodeQueryCount = 0;
-      const issueNode =
-        scenario === 'skip-non-task'
-          ? makeNode({ id: 'I_1630', number: 1630, type: 'Bug', status: null })
-          : scenario === 'queue-backlog-blocked' ||
-              scenario === 'backlog-recheck-promotes' ||
-              scenario === 'backlog-recheck-already-ready'
-            ? makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'OPEN' }], status: null })
-            : scenario === 'skip-already-ready'
-              ? makeNode({ id: 'I_1630', number: 1630, status: 'Ready' })
-              : scenario === 'skip-archived'
-                ? makeNode({ id: 'I_1630', number: 1630, status: 'Backlog', isArchived: true })
-                : scenario === 'skip-truncated-items'
-                  ? makeNode({ id: 'I_1630', number: 1630, status: null, itemsHasNext: true })
-                  : makeNode({ id: 'I_1630', number: 1630, status: null });
       globalThis.fetch = async (url, init) => {
         const u = String(url);
         const reqBody = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url: u, method: init?.method ?? 'GET', body: reqBody });
         if (u.endsWith('/access_tokens')) return Response.json({ token: 'ghs_open_token' });
-        if (u.includes('/collaborators/') && u.endsWith('/permission')) {
-          if (scenario === 'reject-readonly-member') return Response.json({ permission: 'read', role_name: 'read' });
-          if (scenario === 'reject-404-user') return new Response('not found', { status: 404 });
-          if (scenario === 'autostart-ready-write') return Response.json({ permission: 'write', role_name: 'maintain' });
-          return Response.json({ permission: 'admin', role_name: 'admin' });
-        }
         if (scenario === 'comment-fail-reverts' && u.endsWith('/issues/1630/comments')) {
           return new Response('upstream error', { status: 503 });
         }
@@ -638,6 +773,19 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
             if (nodeQueryCount > 1 && scenario === 'backlog-recheck-already-ready') {
               return Response.json({
                 data: { node: makeNode({ id: 'I_1630', number: 1630, blockedBy: [{ state: 'CLOSED' }], status: 'Ready' }) },
+              });
+            }
+            if (nodeQueryCount > 1 && scenario === 'backlog-recheck-already-triggered') {
+              return Response.json({
+                data: {
+                  node: makeNode({
+                    id: 'I_1630',
+                    number: 1630,
+                    blockedBy: [{ state: 'CLOSED' }],
+                    status: 'Backlog',
+                    comments: [{ author: { login: 'oc-bridge-for-signature-studio' }, body: BRIDGE_CONFIG.runMarker }],
+                  }),
+                },
               });
             }
             if (nodeQueryCount > 1 && scenario === 'queue-backlog-blocked') {
@@ -657,11 +805,16 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         return Response.json({ id: 1 });
       };
       const openRes = await sendWebhook('issues', {
-        action: 'opened',
+        action,
         repository: { full_name: 'signature-studio/signature-studio' },
         sender: { login: 'pycabbage', type: 'User' },
-        issue: { number: 1630, node_id: 'I_1630', state: 'open', author_association: 'MEMBER' },
+        issue: { number: 1630, node_id: 'I_1630', state: 'open', author_association: assoc },
       });
+      assert.equal(
+        calls.some((c) => c.url.includes('/collaborators/')),
+        false,
+        `${scenario}: must never call /collaborators/.../permission`,
+      );
       const commentPosted = calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/1630/comments'));
       const statusMutations = calls
         .filter((c) => c.url.endsWith('/graphql') && String(c.body?.query ?? '').includes('updateProjectV2ItemFieldValue'))
@@ -678,7 +831,12 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
       }
       assert.equal(openRes.status, 200);
       const act = openRes.json.results[0].actions[0];
-      if (scenario === 'autostart-ready' || scenario === 'autostart-ready-write') {
+      if (
+        scenario === 'autostart-opened-ready' ||
+        scenario === 'autostart-typed-ready' ||
+        scenario === 'autostart-typed-from-backlog' ||
+        scenario === 'autostart-human-spoof-not-suppressed'
+      ) {
         assert.equal(act.status, 'Ready');
         assert.equal(act.triggered, true);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Ready]);
@@ -688,14 +846,21 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         assert.equal(act.triggered, true);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Backlog, BRIDGE_CONFIG.statusOptions.Ready]);
         assert.equal(commentPosted?.body?.body, BRIDGE_CONFIG.runMarker);
-      } else if (scenario === 'queue-backlog-blocked' || scenario === 'backlog-recheck-already-ready') {
+      } else if (
+        scenario === 'queue-backlog-blocked' ||
+        scenario === 'backlog-recheck-already-ready' ||
+        scenario === 'backlog-recheck-already-triggered'
+      ) {
         assert.equal(act.status, 'Backlog');
         assert.equal(act.triggered, false);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Backlog]);
         assert.equal(commentPosted, undefined);
-      } else if (scenario === 'reject-readonly-member' || scenario === 'reject-404-user') {
+      } else if (
+        scenario.startsWith('skip-already-triggered-') ||
+        scenario === 'skip-truncated-comments'
+      ) {
         assert.equal(act.skipped, true);
-        assert.equal(act.reason, 'insufficient-permission');
+        assert.equal(act.reason, 'already-triggered');
         assert.deepEqual(statusMutations, []);
         assert.equal(commentPosted, undefined);
       } else {

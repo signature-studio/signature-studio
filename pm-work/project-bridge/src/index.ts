@@ -185,13 +185,13 @@ export const RULES: readonly Rule[] = [
   {
     name: "issue-opened-autostart",
     event: "issues",
-    action: "opened",
+    action: ["opened", "typed"],
     match: {
       "repository.full_name": REPO_FULL,
       "issue.state": "open",
       "sender.type": { not: "Bot" },
       "sender.login": { not: BRIDGE_CONFIG.workerBotLogin },
-      "issue.author_association": ["OWNER", "MEMBER", "COLLABORATOR"],
+      "issue.author_association": ["OWNER", "MEMBER"],
     },
     run: [{ kind: "autostart-opened-issue", body: BRIDGE_CONFIG.runMarker }],
   },
@@ -455,6 +455,11 @@ type IssueProjectItem = {
   fieldValueByName?: { optionId?: string } | null;
 };
 
+type IssueCommentNode = {
+  author?: { login?: string } | null;
+  body?: string | null;
+};
+
 type IssueDetailsNode = {
   id?: string;
   number?: number;
@@ -469,10 +474,14 @@ type IssueDetailsNode = {
     pageInfo?: { hasNextPage?: boolean } | null;
     nodes?: Array<IssueProjectItem | null> | null;
   } | null;
+  comments?: {
+    pageInfo?: { hasNextPage?: boolean } | null;
+    nodes?: Array<IssueCommentNode | null> | null;
+  } | null;
 };
 
 const ISSUE_DETAILS_QUERY =
-  'query($id: ID!) { node(id: $id) { ... on Issue { id number state repository { nameWithOwner } issueType { name } blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } } projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } } } }';
+  'query($id: ID!) { node(id: $id) { ... on Issue { id number state repository { nameWithOwner } issueType { name } blockedBy(first: 20) { pageInfo { hasNextPage } nodes { state } } projectItems(first: 20) { pageInfo { hasNextPage } nodes { isArchived project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } } } } comments(first: 50) { pageInfo { hasNextPage } nodes { author { login } body } } } } }';
 
 const getProjectItem = (node: IssueDetailsNode): IssueProjectItem | undefined =>
   node.projectItems?.nodes?.find(
@@ -484,6 +493,33 @@ export const isIssueUnblocked = (node: IssueDetailsNode): boolean =>
   Array.isArray(node.blockedBy.nodes) &&
   node.blockedBy.nodes.every((blocker) => blocker?.state === "CLOSED");
 
+const stripBotSuffix = (login: string): string =>
+  login.endsWith("[bot]") ? login.slice(0, -5) : login;
+
+const RUN_SIGNAL_LOGINS = new Set([
+  stripBotSuffix(BRIDGE_CONFIG.botLogin),
+  stripBotSuffix(BRIDGE_CONFIG.workerBotLogin),
+]);
+
+const RUN_SIGNAL_PREFIXES = ["<!-- project-bridge:run", "<!-- harness-v2:"] as const;
+
+export const hasExistingRunSignal = (node: IssueDetailsNode): boolean => {
+  if (node.comments?.pageInfo?.hasNextPage !== false || !Array.isArray(node.comments.nodes)) {
+    return true;
+  }
+  return node.comments.nodes.some((comment) => {
+    if (comment === null) return true;
+    const login = comment.author?.login;
+    const body = comment.body;
+    return (
+      typeof login === "string" &&
+      typeof body === "string" &&
+      RUN_SIGNAL_LOGINS.has(stripBotSuffix(login)) &&
+      RUN_SIGNAL_PREFIXES.some((prefix) => body.startsWith(prefix))
+    );
+  });
+};
+
 const fetchIssueDetails = async (
   token: string,
   nodeId: string,
@@ -492,24 +528,6 @@ const fetchIssueDetails = async (
     id: nodeId,
   });
   return data.node;
-};
-
-const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-
-const hasRepoWritePermission = async (token: string, login: unknown): Promise<boolean> => {
-  if (typeof login !== "string" || !GITHUB_LOGIN_RE.test(login)) return false;
-  const res = await fetch(
-    `${API_BASE}/repos/${REPO_FULL}/collaborators/${encodeURIComponent(login)}/permission`,
-    { method: "GET", headers: ghHeaders(token) },
-  );
-  if (res.status === 404) return false;
-  if (!res.ok) {
-    throw new Error(
-      `GitHub REST GET collaborator permission failed (${res.status}): ${await res.text()}`,
-    );
-  }
-  const data = (await res.json()) as { permission?: string };
-  return data.permission === "admin" || data.permission === "write";
 };
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -755,14 +773,6 @@ const runAction = async (
   if (spec.kind === "autostart-opened-issue") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
-    if (!(await hasRepoWritePermission(token, getPath(payload, "sender.login")))) {
-      return {
-        kind: spec.kind,
-        issue: target.number,
-        skipped: true,
-        reason: "insufficient-permission",
-      };
-    }
     const issue = await fetchIssueDetails(token, target.nodeId);
     if (
       !issue?.id ||
@@ -772,6 +782,9 @@ const runAction = async (
       issue.issueType?.name !== "Task"
     ) {
       return { kind: spec.kind, issue: target.number, skipped: true };
+    }
+    if (hasExistingRunSignal(issue)) {
+      return { kind: spec.kind, issue: issue.number, skipped: true, reason: "already-triggered" };
     }
     if (issue.projectItems?.pageInfo?.hasNextPage !== false) {
       return { kind: spec.kind, issue: issue.number, skipped: true };
@@ -794,7 +807,8 @@ const runAction = async (
       rechecked.projectItems?.pageInfo?.hasNextPage === false &&
       getProjectItem(rechecked)?.fieldValueByName?.optionId ===
         BRIDGE_CONFIG.statusOptions.Backlog &&
-      isIssueUnblocked(rechecked)
+      isIssueUnblocked(rechecked) &&
+      !hasExistingRunSignal(rechecked)
     ) {
       return launchAsReady(token, spec.kind, issue.id, issue.number, spec.body);
     }
