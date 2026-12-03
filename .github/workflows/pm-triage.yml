@@ -35,7 +35,7 @@ jobs:
       has_actions: ${{ steps.validate.outputs.has_actions }}
     env:
       GH_REPO: ${{ github.repository }}
-      PM_MODEL: ${{ vars.HARNESS_MODEL_ESCALATED || vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
+      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -80,7 +80,7 @@ jobs:
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
           cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf 'OPENCODE_API_KEY=\n' >> "$GITHUB_ENV" || true; }
           trap cleanup EXIT
-          node tools/harness-v2/llm-review.mjs write-readonly-config pm "$PM_MODEL" .opencode/opencode.jsonc
+          node tools/harness-v2/llm-review.mjs write-readonly-config pm "$OPENCODE_MODEL" .opencode/opencode.jsonc
           if ! env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent pm < "$RUNNER_TEMP/pm-prompt.md" > "$RUNNER_TEMP/pm-out/raw-plan.txt" 2> "$RUNNER_TEMP/pm-stderr.log"; then
             tail -n 80 "$RUNNER_TEMP/pm-stderr.log" >&2 || true
             exit 1

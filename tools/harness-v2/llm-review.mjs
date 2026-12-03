@@ -5,16 +5,21 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEPENDABOT_LOGIN } from './constants.mjs';
+import { DEPENDABOT_LOGIN, MODEL_REF_RE, isValidModelRef } from './constants.mjs';
 
+export { MODEL_REF_RE, isValidModelRef };
 export const REVIEW_MARKER_PREFIX = '<!-- harness-v2:llm-review:';
 export const MAX_DIFF_CHARS = 160000;
 export const MAX_ISSUE_CHARS = 6000;
 export const MAX_DISPLAY_FINDINGS = 20;
 
 export function buildReadOnlyOpenCodeConfig(agentName, model) {
+  if (!isValidModelRef(model)) {
+    throw new Error(`invalid OpenCode model reference: ${JSON.stringify(model)}`);
+  }
+  const normalized = model;
   return {
-    model,
+    model: normalized,
     policies: [
       { action: 'tool.use', resource: 'shell:*', effect: 'deny' },
       { action: 'tool.use', resource: 'bash*', effect: 'deny' },
@@ -26,7 +31,7 @@ export function buildReadOnlyOpenCodeConfig(agentName, model) {
     ],
     agents: {
       [agentName]: {
-        model,
+        model: normalized,
         permissions: [
           { action: 'edit', resource: '*', effect: 'deny' },
           { action: 'bash', resource: '*', effect: 'deny' },
@@ -39,8 +44,8 @@ export function buildReadOnlyOpenCodeConfig(agentName, model) {
           { action: 'skill', resource: '*', effect: 'deny' },
         ],
       },
-      title: { model },
-      summary: { model },
+      title: { model: normalized },
+      summary: { model: normalized },
     },
   };
 }

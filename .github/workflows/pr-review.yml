@@ -60,7 +60,7 @@ jobs:
       PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
       HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
       BASE_REF: ${{ needs.resolve.outputs.base_ref }}
-      REVIEW_MODEL: ${{ vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
+      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -82,11 +82,11 @@ jobs:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
       - id: parse
         run: |
-          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail; trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc; count=$(jq -er '.count' "$RUNNER_TEMP/chunks/manifest.json"); vf=()
+          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail; trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$OPENCODE_MODEL" .opencode/opencode.jsonc; count=$(jq -er '.count' "$RUNNER_TEMP/chunks/manifest.json"); vf=()
           for idx in $(seq 0 $((count - 1))); do num=$((idx + 1)); pad=$(printf '%03d' "$idx"); chunk_file="$RUNNER_TEMP/chunks/chunk-${pad}.patch"; pf="$RUNNER_TEMP/p-${pad}.md"; rf="$RUNNER_TEMP/review-out/r-${pad}.txt"; v="$RUNNER_TEMP/verdicts/v-${pad}.json"
             node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" build-prompt --chunk "${num}/${count}" "$RUNNER_TEMP/trusted-main/AGENTS.md" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/diff-stat.txt" "$RUNNER_TEMP/commits.txt" "$chunk_file" "$RUNNER_TEMP/issue.json" > "$pf"
-            for _t in 1 2; do if env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent reviewer < "$pf" > "$rf" 2> "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" && node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$chunk_file" "$rf" "$HEAD_SHA" "$REVIEW_MODEL" > "$v"; then break; fi; tail -n 80 "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" >&2 || true; [ "$_t" -lt 2 ] || exit 1; done; vf+=("$v"); done
-          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" merge-chunks "$HEAD_SHA" "$REVIEW_MODEL" "$count" "${vf[@]}" > "$RUNNER_TEMP/review-out/verdict.json" && jq -r .markdown "$RUNNER_TEMP/review-out/verdict.json" > "$RUNNER_TEMP/review-out/review-body.md" && cat "$RUNNER_TEMP/review-out/review-body.md" >> "$GITHUB_STEP_SUMMARY" && echo "parsed=true" >> "$GITHUB_OUTPUT"
+            for _t in 1 2; do if env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent reviewer < "$pf" > "$rf" 2> "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" && node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$chunk_file" "$rf" "$HEAD_SHA" "$OPENCODE_MODEL" > "$v"; then break; fi; tail -n 80 "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" >&2 || true; [ "$_t" -lt 2 ] || exit 1; done; vf+=("$v"); done
+          node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" merge-chunks "$HEAD_SHA" "$OPENCODE_MODEL" "$count" "${vf[@]}" > "$RUNNER_TEMP/review-out/verdict.json" && jq -r .markdown "$RUNNER_TEMP/review-out/verdict.json" > "$RUNNER_TEMP/review-out/review-body.md" && cat "$RUNNER_TEMP/review-out/review-body.md" >> "$GITHUB_STEP_SUMMARY" && echo "parsed=true" >> "$GITHUB_OUTPUT"
       - if: "!cancelled()"
         uses: actions/upload-artifact@v7.0.2
         with:

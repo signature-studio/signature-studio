@@ -1,6 +1,6 @@
 # Project Crucible — Harness V2 Agent Operating Policy (Model-Agnostic)
 
-This **Crucible** operating policy applies to every autonomous agent (`worker-standard`, `worker-escalated`, `intake`, `reviewer`, `watchdog`) running on OpenCode / Claude (**Haiku 5.5 carrying 90%+ of coding tokens**, with Sonnet 5.5 strictly capped to tiny-token stateless supervision & retry-2 escalation) or any external auditor model.
+This **Crucible** operating policy applies to every autonomous agent (`worker`, `worker-slow`, `intake`, `reviewer`, `watchdog`) running on OpenCode under the strict 2-variable model policy (`L-113`: `OPENCODE_MODEL` primary for ~100% of coding/review/PM tokens; `OPENCODE_MODEL_SLOW` single-shot last-resort ONLY when `OPENCODE_MODEL` is definitively confirmed unable to continue) or any external auditor model.
 
 It solves two historical failure modes simultaneously:
 1. **Micro-question fatigue**: agents interrupting the owner with trivial, reversible questions ("What port should preview use?", "Can I edit this helper?").
@@ -51,16 +51,16 @@ Do NOT rely on restrictive read-only prompt rules that cripple dev velocity. Enf
 | Workflow Policy violations / supply-chain drift | 100% Branch (`push`), PR (`pull_request`), and Issues (`issues`, `issue_comment`) triggers ONLY — ZERO `workflow_run`, `workflow_dispatch`, `workflow_call`, `schedule`, or `pull_request_target`; shared steps live ONLY in Composite Actions (`.github/actions/*/action.yml`); 100% SHA-pinned third-party `uses:` via `.github/workflows/actions.lock` (plus inherently-pinned `$/.github/actions/*`). |
 | Unrequested destructive UX changes (`#1481` OPFS deletion) | Mandatory `Intake` contract (`Goal` + `Explicit Non-Goals` + `Invariants`) + immutable-`main` `diff-review.mjs` + gating `smoke/opfs-file-open.mjs` (`#fx-input-files` opens, `nativeFileChooserOpened === 0`). |
 | Goalpost-moving / self-graded test weakening (`#1548`, `#1433`) | `guard/judge.sh` + `diff-review.mjs` block `expectFail`/`expectStop` additions and test deletions (`--diff-filter=AMD`); PR CI evaluates with `main`'s immutable gates. |
-| Infinite thrashing, Sonnet token burn & sticky-session rot (`#1386`/`#1395` 21 retries; `$584` PM) | Haiku-primary budget (90%+ tokens on Haiku 5.5) + hard 2-failure circuit breaker (`tools/harness-v2/model-router.mjs` → `In review` circuit-breaker) + stateless `tools/harness-v2/reconcile.mjs` replacing `.tmp-watch.sh` and persistent PM sessions. |
+| Infinite thrashing, high-cost model burn & sticky-session rot (`#1386`/`#1395` 21 retries; `$584` PM) | Strict 2-variable model policy (`L-113`: `OPENCODE_MODEL` primary; `OPENCODE_MODEL_SLOW` strictly single-shot last-resort ONLY after confirmed `OPENCODE_MODEL` inability) + stage-aware circuit breaker (`tools/harness-v2/model-router.mjs` → `In review` circuit-breaker) + stateless `tools/harness-v2/reconcile.mjs` replacing `.tmp-watch.sh` and persistent PM sessions. |
 
 ---
 
-## 3. Accountable Stateless Supervision Loop (Haiku-Primary Budget)
+## 3. Accountable Stateless Supervision Loop (L-113 Strict 2-Variable Model Policy)
 
-1. **Intake (Stateless tiny-token Sonnet `#medium`)**: Converts owner request into a short PR/Issue contract with explicit `Requested Change`, `Non-Goals / Invariants`, and `Acceptance Assertion`. Never invents unrequested feature removals; never edits code.
-2. **Author (Stateless per attempt — Haiku 5.5 `#high` default for 90%+ of tokens)**: Works on isolated branch `agent/issue-<N>` with small scoped issues, fast incremental builds, and unfakeable gates. Only on retry attempt 2 (guided by `.handoff.md`) or explicit `escalate-sonnet` label does `model-router.mjs` invoke **capped Sonnet 5.5**; stops at attempt 2 if unresolved (circuit-breaker -> `In review`).
-3. **Independent Verifier / Diff-Reviewer (`diff-review.mjs` + optional tiny-token read-only Sonnet `#medium`)**: Runs from immutable `main` checkout against PR diff + verbatim owner request; blocks any scope creep, invariant break, or fake metric before Merge Queue.
-4. **Continuous Auditor / Watchdog (Stateless tiny-token supervisor)**: Periodic check (`reconcile.mjs` + optional tiny-token read-only auditor) monitoring PR queue health, Tier-1 pass rates, perf trends, and circuit-breaker escalations — zero `$584` sticky context.
+1. **Intake / PM Triage (Stateless `OPENCODE_MODEL` ONLY)**: Converts owner request into a short PR/Issue contract with explicit `Requested Change`, `Non-Goals / Invariants`, and `Acceptance Assertion`. Never invents unrequested feature removals; never edits code; never uses `OPENCODE_MODEL_SLOW`.
+2. **Author (Stateless per attempt — `OPENCODE_MODEL` primary)**: Works on isolated branch `agent/issue-<N>` with small scoped issues, fast incremental builds, and unfakeable gates. Attempt 1, human send-backs, and first retries (with `.handoff.md`) ALWAYS use `OPENCODE_MODEL`. Only after `OPENCODE_MODEL` is definitively confirmed unable to complete the task (`>=2` primary build/guard/diff-review failures, `>=2` distinct-SHA `oc-pm` rejections, or `>=3` mixed substantive failures; infra & `open-pr` failures excluded) does `model-router.mjs` allow a single-shot `OPENCODE_MODEL_SLOW` attempt (`MAX_SLOW_FAILURES = 1`); stops immediately on failure (circuit-breaker -> `In review`).
+3. **Independent Verifier / Diff-Reviewer (`diff-review.mjs` + read-only `OPENCODE_MODEL` ONLY)**: Runs from immutable `main` checkout against PR diff + verbatim owner request; blocks any scope creep, invariant break, or fake metric before merge; never uses `OPENCODE_MODEL_SLOW`.
+4. **Continuous Auditor / Watchdog (Stateless tiny-token supervisor on `OPENCODE_MODEL`)**: Periodic check (`reconcile.mjs` + optional tiny-token read-only auditor) monitoring PR queue health, Tier-1 pass rates, perf trends, and circuit-breaker escalations — zero `$584` sticky context.
 
 ---
 

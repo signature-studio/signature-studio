@@ -98,7 +98,7 @@ print(len(bad))
 # 4. Guard scan passes across all workflows, actions.lock, composite actions, guards, harness-v2, docs
 ok "guard/scan.sh clean across Harness V2" "$(cd "$top" && bash guard/scan.sh .github/workflows/*.yml .github/workflows/actions.lock .github/actions/*/action.yml guard/*.sh tools/harness-v2/* tools/harness-v2/.textlintrc.json docs/HARNESS_V2.md >/dev/null 2>&1; echo $?)" 0
 
-# 5. Security isolation in agent-v2.yml: worker has ZERO GH_APP_* secrets, ZERO push to main, Haiku-primary
+# 5. Security isolation in agent-v2.yml: worker has ZERO GH_APP_* secrets, ZERO push to main, L-113 2-model policy
 AJ=$T/agent-v2.yml.json
 ok "agent-v2: jobs are select-and-route, worker, open-pr, diff-review, report" \
   "$(jq -r '.jobs | keys | sort | join(",")' "$AJ")" "diff-review,open-pr,report,select-and-route,worker"
@@ -305,6 +305,13 @@ done
 # 5d. OpenCode Console OIDC migration (atomic L-103/L-108: zero OPENCODE_AUTH_JSON references, fail-closed OIDC exchange)
 ok "OIDC migration: zero OPENCODE_AUTH_JSON / opencode-auth-json / auth import in workflows, actions, harness tools, AGENTS.md" \
   "$(grep -rnE 'OPENCODE_AUTH_JSON|opencode-auth-json|auth[[:space:]]+import' "$WF"/*.yml "$ACT"/*/action.yml "$top"/tools/harness-v2/* "$top/AGENTS.md" | wc -l | tr -d ' ')" 0
+# 5e. L-113 strict 2-variable model policy (ONLY OPENCODE_MODEL & OPENCODE_MODEL_SLOW; zero legacy model vars/labels/hardcoded names)
+ok "L-113: zero retired model vars/aliases/labels/hardcoded names across workflows, actions, harness-v2, AGENTS.md, docs/HARNESS_V2.md, README.md" \
+  "$(grep -rnE 'HARNESS_MODEL_|HARNESS_MAX_ATTEMPTS|REVIEW_MODEL|PM_MODEL|ROUTED_MODEL|escalate-sonnet|needs-sonnet|worker-standard|worker-escalated|claude-haiku-5-5|claude-sonnet-5-5|Haiku 5\.5|Sonnet 5\.5' "$WF"/*.yml "$ACT"/*/action.yml "$top"/tools/harness-v2/* "$top/AGENTS.md" "$top/docs/HARNESS_V2.md" "$top/README.md" | wc -l | tr -d ' ')" 0
+ok "L-113: agent-v2 wires ONLY OPENCODE_MODEL & OPENCODE_MODEL_SLOW + write-worker-config + tier/stage markers" \
+  "$(jq -r '[([.jobs["select-and-route"].steps[] | select(.id == "route") | (.env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}") and (.env.OPENCODE_MODEL_SLOW == "${{ vars.OPENCODE_MODEL_SLOW }}")] | (length == 1) and all), ([.jobs.worker.steps[] | select((.run // "") | contains("model-router.mjs write-worker-config")) | (.env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}") and (.env.OPENCODE_MODEL_SLOW == "${{ vars.OPENCODE_MODEL_SLOW }}") and (.env.ROUTED_TIER == "${{ steps.prep.outputs.tier }}")] | (length == 1) and all), (.jobs.report.env.ROUTES_JSON == "${{ needs.select-and-route.outputs.routes }}"), ([.jobs.report.steps[] | .run // ""] | join("\n") | contains("attempt:pr-opened tier=$tier") and contains("attempt:failed tier=$tier stage=$stage"))] | all' "$AJ")" true
+ok "L-113: pr-review and pm-triage use ONLY vars.OPENCODE_MODEL (zero OPENCODE_MODEL_SLOW)" \
+  "$(jq -s -r '.[0] as $pr | .[1] as $pm | [($pr.jobs["llm-review"].env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}"), (($pr | tostring) | contains("OPENCODE_MODEL_SLOW") | not), ($pm.jobs["pm-plan"].env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}"), (($pm | tostring) | contains("OPENCODE_MODEL_SLOW") | not)] | all' "$PRJ" "$PMJ")" true
 ok "setup-opencode: fail-closed OIDC token exchange via stdin --config - with ::add-mask:: for \$oidc and \$token and OPENCODE_API_KEY" \
   "$(jq -r '[((.inputs | keys) == ["client-id"]), (.inputs["client-id"].required == true), ([.runs.steps[] | select((.run // "") | contains("opencode.ai/console/auth/oauth/token")) | (.env.AUDIENCE == "https://opencode.ai/console") and (.env.OPENCODE_OIDC_CLIENT_ID == "${{ inputs.client-id }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("--config -") and (contains("--oauth2-bearer") | not) and (contains("subject_token=$oidc") | not) and contains("urn:ietf:params:oauth:grant-type:token-exchange") and contains("urn:ietf:params:oauth:token-type:jwt") and contains("jq -er") and contains("::add-mask::$oidc") and contains("::add-mask::$token") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)] | all' "$T/act-setup-opencode.json")" true
 ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_ID and exec-scrub OIDC/OPENCODE_API_KEY across every job run step" \
