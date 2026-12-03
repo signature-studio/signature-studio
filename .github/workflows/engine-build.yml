@@ -1,23 +1,18 @@
-# Engine Build, Tier-1 E2E, Preview & Production Deploy (Branch/PR/Dependabot-comment events only; zero workflow_run/dispatch/call/schedule)
-name: engine-build
+name: engine-build # Engine Build, Tier-1 E2E, Preview & Production Deploy (Branch/PR/Merge-Group/Dependabot-comment only; zero workflow_run/dispatch/call/schedule)
 run-name: "engine-build PR #${{ github.event.pull_request.number || github.event.issue.number || 0 }} ${{ github.event.pull_request.head.sha || (github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && github.event.comment.body) || github.sha }}"
 on:
   push:
     branches:
       - main
-    paths:
-      - lift/**
-      - ci/**
-      - .github/workflows/engine-build.yml
-      - .github/actions/**
   pull_request:
     branches:
       - main
-    paths:
-      - lift/**
-      - ci/**
-      - .github/workflows/engine-build.yml
-      - .github/actions/**
+      - 'agent/issue-*'
+  merge_group:
+    types:
+      - checks_requested
+    branches:
+      - main
   issue_comment:
     types:
       - created
@@ -130,94 +125,83 @@ jobs:
           bundle-key: dependabot-bundle-${{ needs.resolve-dependabot.outputs.head_sha }}-${{ github.run_id }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+  scope: # Replaces on.pull_request.paths (L-105 scope parity; app/harness PRs run perf-gate in app-ci.yml)
+    name: Detect Engine Scope
+    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      engine_changed: ${{ steps.detect.outputs.engine_changed }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: verify-mg
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: base=$(jq -er '.merge_group.base_sha' "$GITHUB_EVENT_PATH") && git worktree add --detach "$RUNNER_TEMP/mg-base" "$base" && { rc=0; node "$RUNNER_TEMP/mg-base/tools/harness-v2/verify-merge-group.mjs" "$GITHUB_EVENT_PATH" || rc=$?; git worktree remove --force "$RUNNER_TEMP/mg-base"; exit "$rc"; }
+      - id: detect
+        run: bash tools/harness-v2/detect-engine-scope.sh
   build-engine:
     name: Build Engine & Bundle (Zero-emsdk Cached)
-    if: "!cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'))"
+    needs: scope
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.engine_changed == 'true' && (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))"
     runs-on: ubuntu-latest
     timeout-minutes: 150
-    env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
     outputs:
       engine_key: ${{ steps.keys.outputs.engine_key }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: $/.github/actions/setup-r2
         with:
           cache-dependency-path: app/package-lock.json
       - id: keys
-        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}" >> "$GITHUB_OUTPUT"
-      - uses: runs-on/cache@v5.0.7
+        run: echo "engine_key=engine-bundle-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}" >> "$GITHUB_OUTPUT"
+      - id: bundle-hit # Safe fast-path: cache/save runs strictly AFTER setup-engine-toolchain (run-engine-pre.sh) & run-engine-gates.sh (verify-engine-bundle.sh)
+        if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: runs-on/cache/restore@v5.0.7
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
-          path: |
-            lift/target/release/ss-build
-            lift/target/release/deps
-            lift/target/wasm32-unknown-unknown/release
-            lift/crates/ss-interp/target/wasm32-unknown-unknown/release
-            ~/.cargo/registry/cache
-          key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
-          restore-keys: rust-ss-build-
-      - id: wasm-tc
-        uses: runs-on/cache@v5.0.7
-        with:
-          path: ${{ runner.temp }}/wasm-tc
-          key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
-      - if: steps.wasm-tc.outputs.cache-hit != 'true'
-        uses: emscripten-core/setup-emsdk@v16
-        with:
-          version: 7.0.0
-      - run: |
-          [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
-          test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
-          bash tools/harness-v2/run-engine-pre.sh
-      - uses: $/.github/actions/setup-engine-assets
+          path: lift/out-app/bundle
+          key: ${{ steps.keys.outputs.engine_key }}
+      - if: steps.bundle-hit.outputs.cache-hit != 'true'
+        uses: $/.github/actions/setup-engine-toolchain
         with:
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
-          r2-art-key-id: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
-          r2-art-secret-key: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-      - uses: runs-on/cache@v5.0.7
+      - if: steps.bundle-hit.outputs.cache-hit != 'true'
+        uses: $/.github/actions/setup-engine-assets
         with:
-          path: lift/out-app/blend2d-*.tar.gz
-          key: blend2d-src-${{ hashFiles('lift/harness/b2d1/blend2d-sources.txt', 'lift/crates/ss-build/src/main.rs') }}
-          restore-keys: blend2d-src-
-      - uses: runs-on/cache@v5.0.7
-        with:
-          path: lift/out-app/obj-cache
-          key: obj-cache-llvm23-${{ hashFiles('ci/versions.env', 'lift/harness/web/*.args', 'lift/harness/web/link.rsp', 'lift/runtime/**', 'lift/harness/b2d1/**', 'lift/harness/hyb1/**', 'lift/harness/sigengine*') }}
-          restore-keys: obj-cache-llvm23-
-      - uses: runs-on/cache@v5.0.7
-        with:
-          path: lift/out-app/hyb/cache
-          key: hyb-cache-${{ hashFiles('ci/artifacts.lock', 'lift/crates/ss-wasmgen/**', 'lift/crates/ss-pe/**', 'lift/crates/ss-decode/**', 'lift/harness/hyb/**', 'lift/harness/hooks/**', 'lift/harness/web/wasm-opt.args', 'lift/plugins/**') }}
-          restore-keys: hyb-cache-
-      - uses: runs-on/cache@v5.0.7
-        with:
-          path: |
-            lift/out-app/plugins/ott
-            lift/out-app/plugins/serum2
-            lift/out-app/plugins/vital
-          key: vst-ext-${{ hashFiles('ci/artifacts.lock', 'ci/external-installers.txt', 'lift/harness/web/mt1/plugin-worker/**', 'lift/harness/vst/**', 'lift/harness/vst3a/**', 'lift/runtime/**', 'lift/crates/ss-wasmgen/src/**', 'lift/crates/ss-pe/src/**', 'lift/crates/ss-decode/src/**', 'lift/crates/ss-rt-rust/src/**', 'lift/crates/ss-interp/src/**') }}
-          restore-keys: vst-ext-
-      - uses: runs-on/cache@v5.0.7
-        with:
-          path: lift/out-app/.br-cache
-          key: br-cache-v1-${{ hashFiles('ci/artifacts.lock', 'lift/runtime/**', 'lift/plugins/**') }}
-          restore-keys: br-cache-v1-
+          r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+          r2-art-key-id: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_ACCESS_KEY_ID || '' }}
+          r2-art-secret-key: ${{ github.event_name != 'merge_group' && secrets.R2_ARTIFACT_SECRET_ACCESS_KEY || '' }}
       - id: fn
-        name: Build engine & bundle, enforce boot <=15s & Welcome startStalls==0 gates
+        env:
+          BUNDLE_HIT: ${{ steps.bundle-hit.outputs.cache-hit }}
         run: bash tools/harness-v2/run-engine-gates.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: func-names-${{ steps.fn.outputs.v }}
           retention-days: 90
-          path: ${{ runner.temp }}/wasm-func-names.tsv.gz
+          path: lift/out-app/bundle/wasm-func-names.tsv.gz
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: app-dist-engine-${{ github.sha }}
           retention-days: 7
           path: app/dist
-      - uses: runs-on/cache/save@v5.0.7
+      - if: steps.bundle-hit.outputs.cache-hit != 'true'
+        uses: runs-on/cache/save@v5.0.7
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: lift/out-app/bundle
           key: ${{ steps.keys.outputs.engine_key }}
@@ -248,8 +232,6 @@ jobs:
           ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
-        with:
-          cache-dependency-path: tools/e2e/package-lock.json
       - uses: $/.github/actions/run-e2e
         with:
           e2e-args: ${{ matrix.args }}
@@ -273,8 +255,6 @@ jobs:
           ref: ${{ github.event_name == 'issue_comment' && 'main' || '' }}
           persist-credentials: false
       - uses: $/.github/actions/setup-r2
-        with:
-          cache-dependency-path: tools/e2e/package-lock.json
       - uses: $/.github/actions/run-perf-gate
         with:
           bundle-key: ${{ github.event_name == 'issue_comment' && format('dependabot-bundle-{0}-{1}', needs.resolve-dependabot.outputs.head_sha, github.run_id) || needs.build-engine.outputs.engine_key }}
@@ -282,13 +262,27 @@ jobs:
           artifact-name: perf-gate-engine-${{ needs.resolve-dependabot.outputs.head_sha || github.sha }}
           r2-key-id: ${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
+  merge-gate: # Dependabot pull_request defers engine build/E2E/Perf to L-110 main issue_comment + merge_group
+    name: Merge Gate (engine-build)
+    needs:
+      - scope
+      - build-engine
+      - e2e-tier1
+      - perf-gate
+    if: always() && !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          STATE: "${{ needs.scope.result }}|${{ needs.scope.outputs.engine_changed == 'true' && (github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]')) }}|${{ needs.build-engine.result }}|${{ needs.e2e-tier1.result }}|${{ needs.perf-gate.result }}"
+        run: 'IFS="|" read -r SC REQ B E P <<< "$STATE"; echo "merge-gate(engine-build): sc=$SC req=$REQ b=$B e=$E p=$P" && [ "$SC" = "success" ] && { [ "$REQ" = "true" ] && [ "$B" = "success" ] && [ "$E" = "success" ] && [ "$P" = "success" ] || { [ "$REQ" != "true" ] && [[ "$B" =~ ^(success|skipped)$ ]] && [[ "$E" =~ ^(success|skipped)$ ]] && [[ "$P" =~ ^(success|skipped)$ ]]; }; }'
   deploy-preview:
     name: Deploy PR Worker Preview (no production R2 writes)
     needs:
       - build-engine
       - e2e-tier1
       - perf-gate
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    if: "!cancelled() && needs.build-engine.result == 'success' && needs.e2e-tier1.result == 'success' && needs.perf-gate.result == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -306,13 +300,11 @@ jobs:
       - build-engine
       - e2e-tier1
       - perf-gate
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: "!cancelled() && needs.build-engine.result == 'success' && needs.e2e-tier1.result == 'success' && needs.perf-gate.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: production
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
+    concurrency: deploy-production
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/setup-r2
@@ -330,13 +322,11 @@ jobs:
       - resolve-dependabot
       - e2e-tier1
       - perf-gate
-      - deploy-preview
-    if: "always() && !cancelled() && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.e2e-tier1.result == 'success' && needs.perf-gate.result == 'success' && needs.deploy-preview.result == 'success') || (github.event_name == 'issue_comment' && needs.resolve-dependabot.result == 'success' && needs.resolve-dependabot.outputs.ok == 'true' && needs.resolve-dependabot.outputs.engine_changed == 'true' && needs.e2e-tier1.result == 'success' && needs.perf-gate.result == 'success'))"
+      - merge-gate
+    if: "always() && !cancelled() && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.merge-gate.result == 'success') || (github.event_name == 'issue_comment' && needs.resolve-dependabot.result == 'success' && needs.resolve-dependabot.outputs.ok == 'true' && needs.resolve-dependabot.outputs.engine_changed == 'true' && needs.e2e-tier1.result == 'success' && needs.perf-gate.result == 'success'))"
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    concurrency:
-      group: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
-      cancel-in-progress: false
+    concurrency: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -347,3 +337,19 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
         run: bash tools/harness-v2/run-auto-merge.sh "${{ github.event.pull_request.number || github.event.issue.number }}" "${{ needs.resolve-dependabot.outputs.head_sha || github.event.pull_request.head.sha }}" "Auto-Merge Gate (engine-build)"
+  restack-children:
+    name: Restack Stacked Child PRs
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: restack-children
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - env:
+          APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
+          APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
+        run: bash tools/harness-v2/run-restack-children.sh

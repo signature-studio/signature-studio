@@ -16,7 +16,7 @@ WF=$top/.github/workflows
 ACT=$top/.github/actions
 REQUIRED=(engine-build.yml app-ci.yml agent-v2.yml pr-review.yml pm-triage.yml quarantine.yml)
 REMOVED=(agent.yml e2e.yml e2e-full.yml deploy.yml quarantine-nightly.yml)
-ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets verify-dependabot-engine restore-engine-worker)
+ACTIONS=(setup-r2 setup-opencode run-e2e run-perf-gate deploy-worker setup-dependabot-engine setup-engine-assets setup-engine-toolchain verify-dependabot-engine restore-engine-worker)
 
 # 1. Presence of 4 Policy-compliant workflows & 3 Composite Actions; removal of legacy/policy-violating files
 for f in "${REQUIRED[@]}"; do
@@ -43,8 +43,12 @@ for f in "${REQUIRED[@]}"; do
   pj "$WF/$f" > "$T/$f.json" 2>"$T/$f.err"
   ok "valid YAML: $f" "$(test -s "$T/$f.json" && echo yes || echo no)" yes
   ok "deploy-lint passes: $f" "$(bash "$top/guard/deploy-lint.sh" "$WF/$f" >/dev/null 2>&1; echo $?)" 0
-  # Strict Workflow Policy: ONLY Branch/PR/Issues/Projects events allowed
-  ok "workflow policy events only: $f" "$(jq -r '[.on | keys[] | select(IN("push","pull_request","pull_request_review","issues","issue_comment","projects_v2_item") | not)] | length' "$T/$f.json")" 0
+  # Strict Workflow Policy: ONLY Branch/PR/Issues/Projects events allowed (merge_group permitted ONLY in app-ci.yml & engine-build.yml)
+  if [ "$f" = "app-ci.yml" ] || [ "$f" = "engine-build.yml" ]; then
+    ok "workflow policy events only: $f" "$(jq -r '[.on | keys[] | select(IN("push","pull_request","merge_group","pull_request_review","issues","issue_comment","projects_v2_item") | not)] | length' "$T/$f.json")" 0
+  else
+    ok "workflow policy events only (no merge_group): $f" "$(jq -r '[.on | keys[] | select(IN("push","pull_request","pull_request_review","issues","issue_comment","projects_v2_item") | not)] | length' "$T/$f.json")" 0
+  fi
 done
 
 for a in "${ACTIONS[@]}"; do
@@ -110,15 +114,15 @@ ok "agent-v2: worker has ZERO R2_ARTIFACT_ secrets, ZERO job-level AWS creds, ZE
   "$(jq -r '[(.jobs.worker | tostring | test("R2_ARTIFACT_|r2-art|runs-on/cache@|runs-on/cache/save") | not), ((.jobs.worker.env // {}) | tostring | test("AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_") | not), ([.jobs.worker.steps[] | select((.run // "") | contains("opencode run")) | ((.env // {}) | tostring | test("AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_|GH_APP_") | not)] | (length == 1) and all), ([.jobs.worker.steps[] | select(.uses == "$/.github/actions/restore-engine-worker") | (.if == "steps.prep.outputs.layer == '\''engine'\''") and ((.with | keys | sort) == ["r2-key-id","r2-secret-key"]) and (.with["r2-key-id"] == "${{ secrets.R2_CACHE_ASSETS_ACCESS_KEY_ID }}") and (.with["r2-secret-key"] == "${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}")] | (length == 1) and all)] | all' "$AJ")" true
 ok "restore-engine-worker: strictly read-only runs-on/cache/restore@v5.0.7 (11 caches, zero save/R2_ARTIFACT_/GH_APP_, verifies wasm-tc)" \
   "$(jq -r '[(. | tostring | test("R2_ARTIFACT_|r2-art|GH_APP_|GH_REVIEW_APP_|APP_PRIVATE_KEY|botid|mint-app-token|runs-on/cache@|runs-on/cache/save|aws[[:space:]]+s3") | not), ((.inputs | keys | sort) == ["r2-key-id","r2-secret-key"]), ([.runs.steps[] | select(.uses != null) | .uses == "runs-on/cache/restore@v5.0.7"] | (length == 11) and all), ([.runs.steps[] | select(.run != null) | ((.env // {}) | length == 0) and (.run | contains("wasm32-unknown-unknown") and contains("GITHUB_PATH") and contains("clang++") and contains("wasm-ld") and contains("wasi-sysroot/include/c++/v1") and contains("lib/clang"))] | (length == 1) and all)] | all' "$T/act-restore-engine-worker.json")" true
-ok "restore-engine-worker: all 11 (path, key, restore-keys) tuples match engine-build.yml & setup-engine-assets (exact-key only on install trees)" \
+ok "restore-engine-worker: all 11 (path, key, restore-keys) tuples match engine-build.yml, setup-engine-toolchain & setup-engine-assets (exact-key only on install trees)" \
   "$(jq -s -r '
-    .[0] as $rew | .[1] as $eb | .[2] as $sea |
-    ([($eb.jobs["build-engine"].steps[] | select(.uses == "runs-on/cache@v5.0.7")), ($sea.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7"))] | map({path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null)})) as $prod |
+    .[0] as $rew | .[1] as $eb | .[2] as $sea | .[3] as $set |
+    ([($eb.jobs["build-engine"].steps[] | select(.uses == "runs-on/cache@v5.0.7")), ($sea.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7")), ($set.runs.steps[] | select(.uses == "runs-on/cache@v5.0.7"))] | map({path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null)})) as $prod |
     (
       ([$rew.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | {path: .with.path, key: .with.key, restoreKeys: (.with["restore-keys"] // null)} as $p | ($prod | index($p) != null)] | (length == 11) and all) and
       ([$rew.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | select((.with.path | IN("lift/out-app/host","lift/out-app/host-extra/resources","lift/out-app/host-extra/plugins","lift/out-app/external","${{ runner.temp }}/wasm-tc"))) | (.with["restore-keys"] // null) == null] | (length == 5) and all)
     )
-  ' "$T/act-restore-engine-worker.json" "$T/engine-build.yml.json" "$T/act-setup-engine-assets.json")" true
+  ' "$T/act-restore-engine-worker.json" "$T/engine-build.yml.json" "$T/act-setup-engine-assets.json" "$T/act-setup-engine-toolchain.json")" true
 ok "restore-engine-worker: subpath runs-on/cache/restore@v5.0.7 normalizes to SHA-pinned runs-on/cache@v5.0.7 in actions.lock for agent-v2.yml" \
   "$(jq -r '[((.workflows[".github/workflows/agent-v2.yml"] // []) | index("runs-on/cache@v5.0.7") != null), ((.dependencies["runs-on/cache@v5.0.7"].commit // "") | test("^sha1-[0-9a-f]{40}$"))] | all' "$T/actions.lock.json")" true
 ok "agent-v2: worker configures local repo git user.name, user.email & commit.gpgsign=false" \
@@ -230,12 +234,12 @@ ok "setup-dependabot-engine omits hyb-cache and vst-ext restores so Dependabot C
   "$(jq -r '(.runs.steps | tostring | test("hyb-cache|hyb/cache|vst-ext|plugins/ott|plugins/serum2|plugins/vital") | not)' "$T/act-setup-dependabot-engine.json")" true
 ok "verify-dependabot-engine strips ACTIONS_*, GH/GITHUB_TOKEN, and AWS/R2/RUNS_ON_S3/CLOUDFLARE_* around npm ci & run-dependabot-bundle-verify.sh" \
   "$(jq -r '[.runs.steps[] | select((.run // "") | contains("tools/harness-v2/run-dependabot-bundle-verify.sh")) | ((.env.GH_TOKEN // "") == "") and (["npm ci --prefix app", "bash tools/harness-v2/run-dependabot-bundle-verify.sh"] as $cmds | .run | split("\n") as $lines | [ $cmds[] as $cmd | [$lines[] | select(contains($cmd)) | (contains("-u ACTIONS_RUNTIME_TOKEN") and contains("-u ACTIONS_RUNTIME_URL") and contains("-u ACTIONS_CACHE_URL") and contains("-u ACTIONS_RESULTS_URL") and contains("-u ACTIONS_CACHE_SERVICE_V2") and contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GH_TOKEN") and contains("-u GITHUB_TOKEN") and contains("-u AWS_ACCESS_KEY_ID") and contains("-u AWS_SECRET_ACCESS_KEY") and contains("-u AWS_SESSION_TOKEN") and contains("-u AWS_REGION") and contains("-u AWS_DEFAULT_REGION") and contains("-u AWS_ENDPOINT_URL") and contains("-u RUNS_ON_S3_BUCKET_CACHE") and contains("-u RUNS_ON_S3_BUCKET_ENDPOINT") and contains("-u RUNS_ON_S3_FORCE_PATH_STYLE") and contains("-u R2_CACHE_ASSETS_ACCESS_KEY_ID") and contains("-u R2_CACHE_ASSETS_SECRET_ACCESS_KEY") and contains("-u R2_ARTIFACT_ACCESS_KEY_ID") and contains("-u R2_ARTIFACT_SECRET_ACCESS_KEY") and contains("-u CLOUDFLARE_API_TOKEN") and contains("-u CLOUDFLARE_ACCOUNT_ID"))] | (length == 1) and all ] | all)] | (length == 1) and all' "$T/act-verify-dependabot-engine.json")" true
-for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker; do
+for act_r2 in run-e2e run-perf-gate verify-dependabot-engine restore-engine-worker setup-engine-toolchain; do
   ok "$act_r2 scopes r2-key-id/r2-secret-key & AWS_ACCESS_KEY_ID strictly to runs-on/cache steps" \
     "$(jq -r '[([.runs.steps[] | select(.run != null) | select(((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_")) or (.run | test("inputs\\.r2-|secrets\\.R2_")))] | length == 0), ([.runs.steps[] | select((.env // {}) | tostring | test("r2-key-id|r2-secret-key|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY")) | ((.uses // "") | startswith("runs-on/cache"))] | all)] | all' "$T/act-$act_r2.json")" true
 done
-ok "engine-build: e2e-tier1, perf-gate, and verify-dependabot-engine have zero job-level R2/AWS env" \
-  "$(jq -r '[((.jobs["e2e-tier1"].env // {}) | tostring | test("R2_|AWS_") | not), ((.jobs["perf-gate"].env // {}) | tostring | test("R2_|AWS_") | not), ((.jobs["verify-dependabot-engine"].env // {}) | tostring | test("R2_|AWS_") | not)] | all' "$T/engine-build.yml.json")" true
+ok "engine-build: scope, build-engine, e2e-tier1, perf-gate, and verify-dependabot-engine have zero job-level R2/AWS env" \
+  "$(jq -r '[((.jobs.scope.env // {}) | tostring | test("R2_|AWS_") | not), ((.jobs["build-engine"].env // {}) | tostring | test("R2_|AWS_") | not), ((.jobs["e2e-tier1"].env // {}) | tostring | test("R2_|AWS_") | not), ((.jobs["perf-gate"].env // {}) | tostring | test("R2_|AWS_") | not), ((.jobs["verify-dependabot-engine"].env // {}) | tostring | test("R2_|AWS_") | not), ([.jobs["build-engine"].steps[] | select(.run != null) | ((.env // {}) | tostring | test("AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|R2_") | not)] | all)] | all' "$T/engine-build.yml.json")" true
 for dep_sh in run-dependabot-tier0.sh run-dependabot-engine-pre.sh run-dependabot-engine-gates.sh run-dependabot-bundle-verify.sh run-tier0.sh; do
   ok "$dep_sh unsets ACTIONS_* and GH/GITHUB_TOKEN" "$(
     nc=$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/$dep_sh")
@@ -408,19 +412,120 @@ ok "app-ci.yml pull_request has NO paths filter (prevents Protect main Ruleset d
 ok "app-ci.yml gates tier1-e2e, perf-gate, and deploy-preview on app_or_harness_changed == 'true'" \
   "$(jq -r '[.jobs["tier1-e2e"].if, .jobs["perf-gate"].if, .jobs["deploy-preview"].if] | all(contains("app_or_harness_changed == '\''true'\''"))' "$T/app-ci.yml.json")" true
 
+# 7b2. Merge Queue foundation, stacked PR triggers, decoupled deploy-preview, fast-path bundle cache, and deploy transitive-skip fix
+ok "app-ci & engine-build configure block-style merge_group and stacked agent/issue-* PR branches; engine-build drops pull_request.paths" \
+  "$(jq -s -r '
+    .[0] as $ac | .[1] as $eb |
+    [
+      ([ $ac, $eb ] | all(
+        ((.on.merge_group.types // []) == ["checks_requested"]) and
+        ((.on.merge_group.branches // []) == ["main"]) and
+        ((.on.pull_request.branches // []) | index("main") != null and index("agent/issue-*") != null)
+      )),
+      ($eb.on.pull_request.paths == null),
+      (($ac.jobs["tier0-fast"].if // "") | contains("merge_group")),
+      (($ac.jobs["merge-gate"].name // "") == "Merge Gate (app-ci)"),
+      (($ac.jobs["merge-gate"].if // "") | contains("always()") and contains("!cancelled()") and contains("pull_request") and contains("merge_group")),
+      (($ac.jobs["merge-gate"].steps[0].env.STATE // "") | contains("engine_changed") and contains("app_or_harness_changed") and contains("github.actor != '\''dependabot[bot]'\''") and contains("github.event.pull_request.user.login != '\''dependabot[bot]'\''")),
+      (($ac.jobs["merge-gate"].steps[0].run // "") | contains("[ \"$REQ\" = \"true\" ] && [ \"$E2E\" = \"success\" ] && [ \"$PF\" = \"success\" ]")),
+      (($eb.jobs["merge-gate"].name // "") == "Merge Gate (engine-build)"),
+      (($eb.jobs["merge-gate"].if // "") | contains("always()") and contains("!cancelled()") and contains("pull_request") and contains("merge_group")),
+      (($eb.jobs["merge-gate"].steps[0].env.STATE // "") | contains("needs.scope.outputs.engine_changed == '\''true'\''") and contains("github.actor != '\''dependabot[bot]'\''") and contains("github.event.pull_request.user.login != '\''dependabot[bot]'\''")),
+      (($eb.jobs["merge-gate"].steps[0].run // "") | contains("[ \"$REQ\" = \"true\" ] && [ \"$B\" = \"success\" ] && [ \"$E\" = \"success\" ] && [ \"$P\" = \"success\" ]")),
+      ([$ac.jobs["tier1-e2e"].if, $ac.jobs["perf-gate"].if, $ac.jobs["deploy-preview"].if, $ac.jobs["auto-merge"].if, $eb.jobs["build-engine"].if, $eb.jobs["deploy-preview"].if, $eb.jobs["auto-merge"].if] | all(contains("github.actor != '\''dependabot[bot]'\''") and contains("github.event.pull_request.user.login != '\''dependabot[bot]'\''"))),
+      ([ $ac, $eb ] | all(
+        ((.jobs["deploy-preview"].if // "") | (contains("merge_group") | not)) and
+        ((.jobs.deploy.if // "") | (contains("merge_group") | not)) and
+        ((.jobs["auto-merge"].if // "") | (contains("merge_group") | not)) and
+        ((.jobs["auto-merge"].needs // []) | index("deploy-preview") == null) and
+        ((.jobs["auto-merge"].if // "") | (contains("deploy-preview") | not))
+      ))
+    ] | all
+  ' "$T/app-ci.yml.json" "$T/engine-build.yml.json")" true
+ok "engine-build: scope job + complete exact-hash bundle-hit fast-path + deploy/deploy-preview transitive-skip guard" \
+  "$(jq -r '
+    [
+      (.jobs.scope.outputs.engine_changed == "${{ steps.detect.outputs.engine_changed }}"),
+      (.jobs.scope.steps[0].with["fetch-depth"] == 0 and .jobs.scope.steps[0].with["persist-credentials"] == false),
+      ([.jobs.scope.steps[] | (.run // "") | select(contains("tools/harness-v2/detect-engine-scope.sh"))] | length == 1),
+      ((.jobs["build-engine"].needs == "scope") or ((.jobs["build-engine"].needs // []) | index("scope") != null)),
+      ((.jobs["build-engine"].if // "") | contains("needs.scope.outputs.engine_changed == '\''true'\''") and contains("merge_group")),
+      ([.jobs["build-engine"].steps[] | select(.id == "keys") | (.run // "") | contains("inputs/**") and contains("app/scripts/**") and contains("app/src/bundle/**") and contains("tools/installer-*.mjs") and contains("tools/external-inputs/**") and contains("tools/plugin-layout/**") and contains(".github/workflows/engine-build.yml") and contains(".github/actions/setup-engine-*/action.yml") and contains("tools/harness-v2/run-engine-*.sh") and contains("tools/harness-v2/extract-*.sh")] | (length == 1) and all),
+      ([.jobs["build-engine"].steps[] | select(.id == "bundle-hit") | (.uses == "runs-on/cache/restore@v5.0.7") and (.with["restore-keys"] == null) and (.with.path == "lift/out-app/bundle") and ((.if // "") | contains("merge_group") and contains("refs/heads/main"))] | (length == 1) and all),
+      ([.jobs["build-engine"].steps[] | select(.uses == "runs-on/cache/save@v5.0.7") | (.with.path == "lift/out-app/bundle")] | (length == 1) and all),
+      ([.jobs["build-engine"].steps[] | select((.with.name // "") | startswith("func-names-")) | (.if == null) and (.with.path == "lift/out-app/bundle/wasm-func-names.tsv.gz")] | (length == 1) and all),
+      (.jobs["build-engine"].steps | (map(.uses == "$/.github/actions/setup-engine-toolchain") | index(true)) as $tc | (map(.id == "fn") | index(true)) as $fn | (map(.uses == "runs-on/cache/save@v5.0.7") | index(true)) as $sv | ($tc != null and $fn != null and $sv != null and $tc < $fn and $fn < $sv)),
+      ([.jobs["build-engine"].steps[] | select(.id == "fn") | (.env.BUNDLE_HIT == "${{ steps.bundle-hit.outputs.cache-hit }}") and ((.run // "") | contains("tools/harness-v2/run-engine-gates.sh"))] | (length == 1) and all),
+      ((.jobs.deploy.if // "") | contains("!cancelled()") and contains("needs.build-engine.result == '\''success'\''") and contains("needs.e2e-tier1.result == '\''success'\''") and contains("needs.perf-gate.result == '\''success'\''")),
+      ((.jobs["deploy-preview"].if // "") | contains("!cancelled()") and contains("needs.build-engine.result == '\''success'\''") and contains("needs.e2e-tier1.result == '\''success'\''") and contains("needs.perf-gate.result == '\''success'\''"))
+    ] | all
+  ' "$T/engine-build.yml.json")" true
+ok "runs-on/cache path parity: bundle-hit, cache/save, run-e2e, run-perf-gate, agent-v2, and deploy-worker all use identical lift/out-app/bundle path" \
+  "$(jq -s -r '
+    .[0] as $eb | .[1] as $e2e | .[2] as $pg | .[3] as $dw | .[4] as $ag |
+    [
+      ([$eb.jobs["build-engine"].steps[] | select(.id == "bundle-hit" or .uses == "runs-on/cache/save@v5.0.7") | .with.path == "lift/out-app/bundle"] | (length == 2) and all),
+      ($e2e.inputs["bundle-paths"].default == "lift/out-app/bundle"),
+      ([$pg.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with.path == "lift/out-app/bundle")] | length == 1),
+      ([$dw.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with.path == "lift/out-app/bundle")] | length == 1),
+      ([$ag.jobs.worker.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7" and .with.path == "lift/out-app/bundle") | ((.with.key // "") | contains("inputs/**") and contains("app/src/bundle/**") and contains("tools/plugin-layout/**")) and (.with["restore-keys"] == null)] | (length == 1) and all)
+    ] | all
+  ' "$T/engine-build.yml.json" "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T/act-deploy-worker.json" "$T/agent-v2.yml.json")" true
+ok "run-e2e, run-perf-gate, quarantine, and agent-v2 use complete exact engine-bundle key with ZERO legacy prefix fallback (L-103/L-108)" \
+  "$(jq -s -r '
+    .[0] as $e2e | .[1] as $pg | .[2] as $qr |
+    [
+      ([$e2e, $pg] | all(
+        (.inputs["bundle-key"].required == false) and
+        (.inputs["bundle-key"].default == "") and
+        (.inputs["bundle-restore-keys"] == null) and
+        ([.runs.steps[] | select(.uses == "runs-on/cache/restore@v5.0.7") | select(.with.path == "${{ inputs.bundle-paths }}" or .with.path == "lift/out-app/bundle") | ((.with.key // "") | contains("inputs/**") and contains("app/scripts/**") and contains("app/src/bundle/**") and contains("tools/installer-*.mjs") and contains("tools/external-inputs/**") and contains("tools/plugin-layout/**") and contains(".github/workflows/engine-build.yml") and contains(".github/actions/setup-engine-*/action.yml") and contains("tools/harness-v2/run-engine-*.sh") and contains("tools/harness-v2/extract-*.sh")) and (.with["restore-keys"] == null)] | (length == 1) and all)
+      )),
+      ([$qr.jobs.quarantine.steps[] | select(.uses == "$/.github/actions/run-e2e") | (.with["bundle-key"] == null) and (.with["bundle-restore-keys"] == null)] | (length == 1) and all)
+    ] | all
+  ' "$T/act-run-e2e.json" "$T/act-run-perf-gate.json" "$T/quarantine.yml.json")" true
+ok "zero legacy engine-bundle- prefix fallback or bundle-restore-keys anywhere in .github/" \
+  "$(grep -rnE 'restore-keys:[[:space:]]*engine-bundle-|bundle-restore-keys' "$WF"/*.yml "$ACT"/*/action.yml | wc -l | tr -d ' ')" 0
+ok "merge_group security: verify-merge-group.mjs runs from immutable base_sha worktree before secret jobs, build-engine omits R2_ARTIFACT_* on merge_group, and app-ci isolates dependabot merge_group to ref:main" \
+  "$(jq -s -r '
+    .[0] as $ac | .[1] as $eb | .[2] as $sea |
+    [
+      ([$ac.jobs["tier0-fast"].steps[] | select(.id == "resolve") | ((.if // "") | contains("merge_group")) and ((.run // "") | contains(".merge_group.base_sha") and contains("git worktree add --detach") and contains("verify-merge-group.mjs"))] | (length == 1) and all),
+      ([$ac.jobs["tier1-e2e"].steps[0].with.ref, $ac.jobs["perf-gate"].steps[0].with.ref] | all(contains("needs.tier0-fast.outputs.ok == '\''dependabot'\''") and contains("'\''main'\''"))),
+      ([$eb.jobs.scope.steps[] | select(.id == "verify-mg") | ((.if // "") == "github.event_name == '\''merge_group'\''") and ((.env.GH_TOKEN // "") | contains("github.token")) and ((.run // "") | contains(".merge_group.base_sha") and contains("git worktree add --detach") and contains("verify-merge-group.mjs"))] | (length == 1) and all),
+      ([$eb.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/setup-engine-assets") | ((.with["r2-art-key-id"] // "") | contains("github.event_name != '\''merge_group'\''")) and ((.with["r2-art-secret-key"] // "") | contains("github.event_name != '\''merge_group'\''"))] | (length == 1) and all),
+      ($sea.inputs["r2-art-key-id"].required == false and $sea.inputs["r2-art-secret-key"].required == false),
+      ([$sea.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | (.run | contains("AWS_ACCESS_KEY_ID:-") and contains("AWS_SECRET_ACCESS_KEY:-") and contains("exit 1"))] | (length == 1) and all)
+    ] | all
+  ' "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/act-setup-engine-assets.json")" true
+ok "engine-build: restack-children runs on push:main via immutable github.sha run-restack-children.sh with concurrency, persist-credentials=false and zero github.token" \
+  "$(jq -r '
+    .jobs["restack-children"] as $rc |
+    [
+      ($rc != null),
+      ($rc.concurrency == "restack-children"),
+      (($rc.if // "") | contains("push") and contains("refs/heads/main")),
+      ($rc.steps[0].with.ref == "${{ github.sha }}" and $rc.steps[0].with["persist-credentials"] == false),
+      (($rc | tostring) | test("github\\.token|GITHUB_TOKEN") | not),
+      ([ $rc.steps[] | select((.run // "") | contains("bash tools/harness-v2/run-restack-children.sh")) | ((.env.APP_PRIVATE_KEY // "") | contains("secrets.GH_APP_PEM")) ] | (length == 1) and all)
+    ] | all
+  ' "$T/engine-build.yml.json")" true
+ok "run-restack-children.sh sources mint-app-token.sh and runs restack-open-prs.mjs without github.token" \
+  "$(grep -qF 'mint-app-token.sh' "$top/tools/harness-v2/run-restack-children.sh" && grep -qF 'restack-open-prs.mjs' "$top/tools/harness-v2/run-restack-children.sh" && ! grep -qE 'github\.token|GITHUB_TOKEN' "$top/tools/harness-v2/run-restack-children.sh" && echo true || echo false)" true
+
 # 7c. Zero-emsdk toolchain cache (matched bare LLVM + C/C++ headers for native SIMD Blend2D), fast R2 build caches, Rust fmt/clippy gates & LEFTHOOK=0
-ok "engine-build.yml uses conditional emsdk bootstrap behind wasm-tc-llvm-v3 + c++/v1 + lib/clang (zero apt clang-20)" \
-  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.key // "") | startswith("wasm-tc-llvm-v3-"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.uses // "") == "emscripten-core/setup-emsdk@v16") | .if | contains("steps.wasm-tc.outputs.cache-hit != '\''true'\''")][0]), ([.jobs["build-engine"].steps[] | select((.run // "") | contains("include/c++/v1") and contains("lib/clang"))] | length >= 1), ([.jobs["build-engine"].steps[] | select((.run // "") | contains("clang-20"))] | length == 0)] | join("|")' "$T/engine-build.yml.json")" \
-  "true|true|true|true"
-ok "engine-build.yml caches blend2d archive, b2d1 in obj-cache, .br-cache, vst-ext, and hyb/cache" \
-  "$(jq -r '[([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/blend2d-*.tar.gz"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.key // "") | contains("lift/harness/b2d1/**"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.jobs["build-engine"].steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/engine-build.yml.json")" \
+ok "setup-engine-toolchain uses conditional emsdk bootstrap behind wasm-tc-llvm-v3 + c++/v1 + lib/clang (zero apt clang-20) and is wired into engine-build.yml" \
+  "$(jq -s -r '.[0] as $eb | .[1] as $set | [([ $eb.jobs["build-engine"].steps[] | select(.uses == "$/.github/actions/setup-engine-toolchain") ] | length == 1), ([ $set.runs.steps[] | select((.with.key // "") | startswith("wasm-tc-llvm-v3-")) ] | length == 1), ([ $set.runs.steps[] | select((.uses // "") == "emscripten-core/setup-emsdk@v16") | .if | contains("steps.wasm-tc.outputs.cache-hit != '\''true'\''") ][0]), ([ $set.runs.steps[] | select((.run // "") | contains("include/c++/v1") and contains("lib/clang")) ] | length >= 1), ([ $set.runs.steps[] | select((.run // "") | contains("clang-20")) ] | length == 0)] | join("|")' "$T/engine-build.yml.json" "$T/act-setup-engine-toolchain.json")" \
+  "true|true|true|true|true"
+ok "setup-engine-assets caches blend2d archive, b2d1 in obj-cache, .br-cache, vst-ext, and hyb/cache" \
+  "$(jq -r '[([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/blend2d-*.tar.gz"))] | length == 1), ([.runs.steps[] | select((.with.key // "") | contains("lift/harness/b2d1/**"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/.br-cache"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/plugins/ott") and contains("lift/out-app/plugins/serum2") and contains("lift/out-app/plugins/vital"))] | length == 1), ([.runs.steps[] | select((.with.path // "") | contains("lift/out-app/hyb/cache"))] | length == 1)] | join("|")' "$T/act-setup-engine-assets.json")" \
   "true|true|true|true|true"
 ok "setup-engine-assets caches plugin-builtin-* (host-extra/plugins) and passes 5th arg to run-engine-assets.sh" \
   "$(jq -r '[([.runs.steps[] | select(.id == "plugins-cache") | (.uses == "runs-on/cache@v5.0.7") and (.with.path == "lift/out-app/host-extra/plugins") and ((.with.key // "") | startswith("plugin-builtin-") and contains("ci/plugin-builtin-prefixes.txt"))] | length == 1), ([.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | ((.if // "") | contains("steps.plugins-cache.outputs.cache-hit != '\''true'\''")) and (.run | contains("steps.plugins-cache.outputs.cache-hit"))] | length == 1)] | all' "$T/act-setup-engine-assets.json")" true
 ok "setup-dependabot-engine passes explicit 5th arg true to run-engine-assets.sh (L-108)" \
   "$(jq -r '[.runs.steps[] | select((.run // "") | contains("run-engine-assets.sh")) | (.run | test("run-engine-assets\\.sh.* 1 \"true\"$"))] | length == 1' "$T/act-setup-dependabot-engine.json")" true
-ok "engine-build.yml build-engine invokes run-engine-pre.sh" \
-  "$(jq -r '[.jobs["build-engine"].steps[] | .run // ""] | join("\n") | contains("bash tools/harness-v2/run-engine-pre.sh")' "$T/engine-build.yml.json")" \
+ok "setup-engine-toolchain invokes run-engine-pre.sh" \
+  "$(jq -r '[.runs.steps[] | .run // ""] | join("\n") | contains("bash tools/harness-v2/run-engine-pre.sh")' "$T/act-setup-engine-toolchain.json")" \
   true
 for pre in run-engine-pre.sh run-dependabot-engine-pre.sh; do
   ok "$pre enforces Rust fmt, clippy, and unit test gates (non-comment)" "$(

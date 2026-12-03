@@ -1,0 +1,42 @@
+name: Setup Engine Rust & Bare WASI-LLVM Toolchain
+description: Restores rust-ss-build and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
+inputs:
+  r2-key-id:
+    description: R2 cache access key ID
+    required: true
+  r2-secret-key:
+    description: R2 cache secret access key
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: runs-on/cache@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: |
+          lift/target/release/ss-build
+          lift/target/release/deps
+          lift/target/wasm32-unknown-unknown/release
+          lift/crates/ss-interp/target/wasm32-unknown-unknown/release
+          ~/.cargo/registry/cache
+        key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+        restore-keys: rust-ss-build-
+    - id: wasm-tc
+      uses: runs-on/cache@v5.0.7
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
+      with:
+        path: ${{ runner.temp }}/wasm-tc
+        key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
+    - if: steps.wasm-tc.outputs.cache-hit != 'true'
+      uses: emscripten-core/setup-emsdk@v16
+      with:
+        version: 7.0.0
+    - shell: bash
+      run: |
+        [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
+        test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
+        bash tools/harness-v2/run-engine-pre.sh

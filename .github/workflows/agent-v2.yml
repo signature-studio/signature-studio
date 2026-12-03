@@ -148,7 +148,7 @@ jobs:
           node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" || printf 'accept: true\n' > "$RUNNER_TEMP/task-accept.md"
       - name: Install app dependencies (cached)
         run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL npm ci --prefix app
-      - name: Restore prebuilt engine bundle (for app/harness tasks)
+      - name: Restore prebuilt engine bundle (for app/harness tasks; exact-key only so E2E accept fails loudly on miss instead of using stale WASM)
         if: steps.prep.outputs.layer != 'engine'
         uses: runs-on/cache/restore@v5.0.7
         env:
@@ -156,8 +156,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
         with:
           path: lift/out-app/bundle
-          key: engine-bundle-${{ hashFiles('lift/**', 'ci/**') }}
-          restore-keys: engine-bundle-
+          key: engine-bundle-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}
       - name: Restore read-only engine caches & wasm-tc (for engine tasks)
         if: steps.prep.outputs.layer == 'engine'
         uses: $/.github/actions/restore-engine-worker
