@@ -60,7 +60,12 @@ for f in "${files[@]}"; do
   # テスト用の機械語・ピクセルデータは、32 桁の 16 進を多く含み、識別子ではない。テスト外の場所では、今まで通り検査する
   [[ "$f" =~ $tdata ]] || while read -r l; do rep cfhex "$f:$l"; done < <(cfhex_src "$f" | grep -nE -- "$cfhex" | cut -d: -f1)
   while read -r l; do rep cfhost "$f:$l"; done < <(grep -nE -- "$cfhost" "$f" | cut -d: -f1)
-  case "$f" in .github/workflows/*|.github/actions/*) while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;; esac
+  case "$f" in
+    .github/actions/setup-opencode/action.yml)
+      while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | grep -vE '^[0-9]+:[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token)"[[:space:]]*$' | cut -d: -f1) ;;
+    .github/workflows/*|.github/actions/*)
+      while read -r l; do rep mask "$f:$l"; done < <(grep -nF -- "$mask" "$f" | cut -d: -f1) ;;
+  esac
   case "$f" in spec/*|pm-work/*|*.md) ;; *)
     while read -r l; do rep wranglergen "$f:$l"; done < <({ grep -nE -- "$wg_redir" "$f"; grep -nE -- "$wg_tee" "$f"; grep -nE -- "$wg_inplace" "$f"; grep -nE -- "$wg_dd" "$f"; grep -nE -- "$wg_lastarg" "$f"; sed -E "s/$wg_read//g" "$f" | grep -nE -- "$wg_js" | grep -E -- "$wb"; } | cut -d: -f1 | sort -un) ;;
   esac

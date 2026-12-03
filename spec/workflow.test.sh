@@ -156,8 +156,8 @@ ok "agent-v2: Project-driven issue_comment trigger only (zero ready/pm-hold/runn
 # 5b. Security isolation & tamper-resistance in pr-review.yml, pm-triage.yml, and auto-merge wiring across all 3 PR workflows
 PRJ=$T/pr-review.yml.json
 PMJ=$T/pm-triage.yml.json
-ok "pr-review: llm-review has ZERO GH_APP_/botid/mint-app-token, read-only permissions, immutable trusted-main, isolated opencode run" \
-  "$(jq -r '[(.jobs["llm-review"] | tostring | test("GH_APP_|APP_|botid|mint-app-token") | not), (.jobs["llm-review"].permissions.contents == "read"), ((.jobs["llm-review"].permissions | to_entries | map(select(.value == "write")) | length) == 0), (.jobs["llm-review"].env.GH_TOKEN == null), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/$BASE_REF\"") and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs"))] | all' "$PRJ")" true
+ok "pr-review: llm-review has ZERO GH_APP_/botid/mint-app-token, read-only GitHub perms + job id-token:write, immutable trusted-main, isolated opencode run" \
+  "$(jq -r '[(.jobs["llm-review"] | tostring | test("GH_APP_|APP_|botid|mint-app-token") | not), (.jobs["llm-review"].permissions.contents == "read"), (.jobs["llm-review"].permissions["id-token"] == "write"), ((.jobs["llm-review"].permissions | to_entries | map(select(.key != "id-token" and .value == "write")) | length) == 0), (.jobs["llm-review"].env.GH_TOKEN == null), ([.jobs["llm-review"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["llm-review"].steps[] | .run // ""] | join("\n") | contains("git worktree add --detach \"$RUNNER_TEMP/trusted-main\" \"origin/$BASE_REF\"") and contains("trusted-main/AGENTS.md") and contains("trusted-main/tools/harness-v2/llm-review.mjs"))] | all' "$PRJ")" true
 ok "pr-review: submit-review runs isolated after llm-review with ZERO checkout, Reviewer App botid, and gates auto-merge" \
   "$(jq -r '[((.jobs["submit-review"].needs == "llm-review") or ((.jobs["submit-review"].needs // []) | index("llm-review") != null)), (.jobs["submit-review"].permissions.contents == "read"), ([.jobs["submit-review"].steps[] | select((.uses // "") | startswith("actions/checkout@"))] | length == 0), (.jobs["submit-review"] | tostring | contains("secrets.GH_REVIEW_APP_PEM")), (.jobs["submit-review"] | tostring | test("github\\.token|GITHUB_TOKEN") | not), (.jobs["submit-review"] | tostring | contains("botid")), ((.jobs["auto-merge"].needs | index("llm-review") != null) and (.jobs["auto-merge"].needs | index("submit-review") != null))] | all' "$PRJ")" true
 ok "pr-review: llm-review exposes outputs.parsed, uploads review-out before failing on non-APPROVE, and submit-review gates on !cancelled() && parsed == true" \
@@ -248,7 +248,7 @@ for dep_sh in run-dependabot-tier0.sh run-dependabot-engine-pre.sh run-dependabo
   ok "$dep_sh also unsets GITHUB_ENV, GITHUB_PATH, App/OpenCode secrets, and ACTIONS/AWS/R2/RUNS_ON_S3/CLOUDFLARE/GH_APP/GH_REVIEW_APP/OPENCODE_* variables" "$(
     nc=$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/$dep_sh")
     all_u=true
-    for v in GITHUB_ENV GITHUB_PATH GH_APP_CLIENT_ID GH_APP_PEM GH_REVIEW_APP_CLIENT_ID GH_REVIEW_APP_PEM APP_PRIVATE_KEY OPENCODE_AUTH_JSON AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+    for v in GITHUB_ENV GITHUB_PATH GH_APP_CLIENT_ID GH_APP_PEM GH_REVIEW_APP_CLIENT_ID GH_REVIEW_APP_PEM APP_PRIVATE_KEY OPENCODE_API_KEY OPENCODE_OIDC_CLIENT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION AWS_ENDPOINT_URL RUNS_ON_S3_BUCKET_CACHE RUNS_ON_S3_BUCKET_ENDPOINT RUNS_ON_S3_FORCE_PATH_STYLE R2_CACHE_ASSETS_ACCESS_KEY_ID R2_CACHE_ASSETS_SECRET_ACCESS_KEY R2_ARTIFACT_ACCESS_KEY_ID R2_ARTIFACT_SECRET_ACCESS_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
       printf '%s\n' "$nc" | grep -qE "^[[:space:]]*unset[[:space:]].*\\b${v}\\b" || { all_u=false; break; }
     done
     printf '%s\n' "$nc" | grep -qF "compgen -e | grep -E '^(ACTIONS|AWS|R2|RUNS_ON_S3|CLOUDFLARE|GH_APP|GH_REVIEW_APP|OPENCODE)_'" || all_u=false
@@ -291,9 +291,34 @@ done
 
 # 5c. L-109 regression checks across all 6 workflows, composite actions, auto-merge-gate, and project-bridge
 for f in "${REQUIRED[@]}"; do
-  ok "L-109 zero :write permissions in $f" \
-    "$(jq -r '[((.permissions // {}) | to_entries[] | select(.value == "write")), ((.jobs // {})[] | (.permissions // {}) | to_entries[] | select(.value == "write"))] | length' "$T/$f.json")" 0
+  ok "L-109 zero GitHub API :write permissions in $f" \
+    "$(jq -r '[((.permissions // {}) | to_entries[] | select(.value == "write")), ((.jobs // {})[] | (.permissions // {}) | to_entries[] | select(.key != "id-token" and .value == "write"))] | length' "$T/$f.json")" 0
+  expected_oidc='[]'
+  case "$f" in
+    agent-v2.yml) expected_oidc='["worker"]' ;;
+    pr-review.yml) expected_oidc='["llm-review"]' ;;
+    pm-triage.yml) expected_oidc='["pm-plan"]' ;;
+  esac
+  ok "OIDC job-level id-token:write strictly scoped in $f" \
+    "$(jq -c '[(.jobs // {}) | to_entries[] | select((.value.permissions // {})["id-token"] == "write") | .key] | sort' "$T/$f.json")" "$expected_oidc"
 done
+# 5d. OpenCode Console OIDC migration (atomic L-103/L-108: zero OPENCODE_AUTH_JSON references, fail-closed OIDC exchange)
+ok "OIDC migration: zero OPENCODE_AUTH_JSON / opencode-auth-json / auth import in workflows, actions, harness tools, AGENTS.md" \
+  "$(grep -rnE 'OPENCODE_AUTH_JSON|opencode-auth-json|auth[[:space:]]+import' "$WF"/*.yml "$ACT"/*/action.yml "$top"/tools/harness-v2/* "$top/AGENTS.md" | wc -l | tr -d ' ')" 0
+ok "setup-opencode: fail-closed OIDC token exchange with ::add-mask:: for \$oidc and \$token and OPENCODE_API_KEY" \
+  "$(jq -r '[((.inputs | keys) == ["client-id"]), (.inputs["client-id"].required == true), ([.runs.steps[] | select((.run // "") | contains("opencode.ai/console/auth/oauth/token")) | (.env.AUDIENCE == "https://opencode.ai/console") and (.env.OPENCODE_OIDC_CLIENT_ID == "${{ inputs.client-id }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("urn:ietf:params:oauth:grant-type:token-exchange") and contains("urn:ietf:params:oauth:token-type:jwt") and contains("jq -er") and contains("::add-mask::$oidc") and contains("::add-mask::$token") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)] | all' "$T/act-setup-opencode.json")" true
+ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_ID, isolate opencode run env, and scrub OPENCODE_API_KEY on exit" \
+  "$(jq -s -r '
+    [
+      { doc: .[0], job: "worker" },
+      { doc: .[1], job: "llm-review" },
+      { doc: .[2], job: "pm-plan" }
+    ] | all(
+      .doc.jobs[.job].steps as $steps |
+      ([$steps[] | select(.uses == "$/.github/actions/setup-opencode") | ((.with | keys) == ["client-id"]) and (.with["client-id"] == "${{ vars.OPENCODE_OIDC_CLIENT_ID }}")] | (length == 1) and all) and
+      ([$steps[] | select((.run // "") | contains("opencode run")) | (.run | contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GITHUB_ENV") and contains("-u GITHUB_PATH") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)
+    )
+  ' "$AJ" "$PRJ" "$PMJ")" true
 ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or botid" \
   "$(jq -s -r '
     [ .[] as $doc |
@@ -457,8 +482,14 @@ ok "verify-engine-bundle.sh gates startStalls == 0 (non-comment)" \
   "$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/verify-engine-bundle.sh" | grep -cF 'startStalls // 0')" \
   1
 
-# 9. Zero add-mask, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
-ok "workflows & actions: zero add-mask" "$(grep -cF 'add-mask' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
+# 9. Zero add-mask outside setup-opencode OIDC tokens, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
+ok "workflows & non-setup-opencode actions: zero add-mask" "$(
+  mask_files=("$WF"/*.yml)
+  for p in "$ACT"/*/action.yml; do
+    [ "$p" = "$ACT/setup-opencode/action.yml" ] || mask_files+=("$p")
+  done
+  grep -cF 'add-mask' "${mask_files[@]}" | awk -F: '{s+=$2} END{print s+0}'
+)" 0
 ok "workflows & actions: zero python commands" "$(grep -cE '(^|[^a-zA-Z0-9_])python3?(\s|$)' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "workflows & actions: opencode run avoids \$(cat ...) CLI arg (single-line & multi-line)" "$("$PY" -c '
 import glob, json, re, sys

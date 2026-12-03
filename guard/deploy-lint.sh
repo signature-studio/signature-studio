@@ -21,17 +21,37 @@ case "$bn" in
   *) max=0; chk "未対応のワークフロー/アクション名($bn)" ;;
 esac
 [ -f "$f" ] || { chk "ファイルが無い($f)"; exit 1; }
+fdir=$(cd "$(dirname "$f")" && pwd)
 [ "$(wc -l < "$f")" -le "$max" ] || chk "$max 行を超えている($(wc -l < "$f") 行)"
 [ -z "$(git ls-files -- Makefile makefile GNUmakefile '*/Makefile' 2>/dev/null)" ] || chk "Makefile がある"
-grep -nE '\[skip ci\]|\[ci skip\]|add-mask' "$f" >/dev/null && chk "[skip ci] または add-mask を置いている"
+grep -nE '\[skip ci\]|\[ci skip\]' "$f" >/dev/null && chk "[skip ci] を置いている"
+if [ "$bn" = "action.yml" ] && [ "$(basename "$fdir")" = "setup-opencode" ]; then
+  grep -nF 'add-mask' "$f" | grep -vE '^[0-9]+:[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token)"[[:space:]]*$' >/dev/null && chk "setup-opencode で許可外の add-mask を置いている"
+else
+  grep -nF 'add-mask' "$f" >/dev/null && chk "add-mask を置いている"
+fi
 grep -nE '^[[:space:]]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)[[:space:]]*:' "$f" >/dev/null && chk "禁止イベント(workflow_run/workflow_dispatch/workflow_call/schedule/pull_request_target)を含んでいる"
 grep -nE '^[[:space:]]*on:[[:space:]]*\[?[^#]*(workflow_run|workflow_dispatch|workflow_call|schedule|pull_request_target)' "$f" >/dev/null && chk "on: 行に禁止イベントを含んでいる"
 grep -nE '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*.*[.]github/workflows/' "$f" >/dev/null && chk "reusable workflow (workflow_call) 呼び出しは禁止(Composite Action のみ)"
-PERMS='actions|attestations|checks|contents|deployments|id-token|issues|models|packages|pages|pull-requests|repository-projects|security-events|statuses'
-grep -nE "^[[:space:]]+(${PERMS})[[:space:]]*:[[:space:]]*['\"]?write(['\"]|[[:space:]#},]|$)|^[[:space:]]*permissions[[:space:]]*:[[:space:]]*(['\"]?write-all(['\"]|[[:space:]#]|$)|\{[^}]*(${PERMS})[[:space:]]*:[[:space:]]*['\"]?write(['\"]|[[:space:]#},]))" "$f" >/dev/null && chk "github.token への write 権限付与は禁止(L-109: App トークンを使う)"
+PERMS='actions|attestations|checks|contents|deployments|issues|models|packages|pages|pull-requests|repository-projects|security-events|statuses'
+grep -nE "^[[:space:]]+(${PERMS})[[:space:]]*:[[:space:]]*['\"]?write(['\"]|[[:space:]#},]|$)|^[[:space:]]*permissions[[:space:]]*:[[:space:]]*(['\"]?write-all(['\"]|[[:space:]#]|$)|\{[^}]*(${PERMS}|id-token)[[:space:]]*:[[:space:]]*['\"]?write(['\"]|[[:space:]#},]))" "$f" >/dev/null && chk "github.token への write 権限付与は禁止(L-109: App トークンを使う)"
+allowed_oidc_job=""
+case "$bn" in
+  agent-v2.yml) allowed_oidc_job="worker" ;;
+  pr-review.yml) allowed_oidc_job="llm-review" ;;
+  pm-triage.yml) allowed_oidc_job="pm-plan" ;;
+esac
+awk -v allowed="$allowed_oidc_job" '
+  /^jobs[[:space:]]*:/ { in_jobs = 1; job = ""; next }
+  /^[^[:space:]#]/ { in_jobs = 0; job = "" }
+  in_jobs && /^[[:space:]]{2}[A-Za-z0-9_-]+[[:space:]]*:/ { job = $1; sub(/:.*/, "", job) }
+  /^[[:space:]]+id-token[[:space:]]*:[[:space:]]*['"'"'"]?write(['"'"'"]|[[:space:]#},]|$)/ {
+    if (!(in_jobs && allowed != "" && job == allowed)) bad = 1
+  }
+  END { exit(bad ? 1 : 0) }
+' "$f" || chk "id-token: write は OpenCode OIDC ジョブのジョブ単位のみ許可"
 
 # Locate actions.lock relative to workflow/action file (repo root/.github/workflows/actions.lock)
-fdir=$(cd "$(dirname "$f")" && pwd)
 lock=""
 for cand in "$fdir/actions.lock" "$fdir/../../workflows/actions.lock"; do
   [ -f "$cand" ] && { lock=$cand; break; }

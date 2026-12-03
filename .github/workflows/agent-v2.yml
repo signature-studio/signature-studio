@@ -1,7 +1,7 @@
 # Harness V2 Autonomous Agent Workflow (Project-driven, isolated credentials, Haiku-primary budget, zero direct push to main)
 # Strict Policy: issue_comment only (Project #3 via project-bridge App; zero state labels or /retry), 100% 40-char SHA-pinned actions.lock + Composite Actions.
 # Budget: Haiku 5.5 carries 90%+ of coding tokens; Sonnet 5.5 strictly capped to retry-2 / explicit escalation.
-# Untrusted `worker` job has ZERO GH_APP_PEM / botid / R2_ARTIFACT_* credentials and read-only permissions (`contents: read`, `issues: read`, `pull-requests: read`).
+# Untrusted `worker` job has ZERO GH_APP_PEM / botid / R2_ARTIFACT_* credentials and read-only GitHub permissions (`contents: read`, `issues: read`, `pull-requests: read`) plus job-only `id-token: write` for OpenCode Console OIDC.
 # Isolated `open-pr` job uses `oc-worker-for-signature-studio` (`pull_requests: write`) to push `agent/issue-<N>` only.
 name: agent-v2
 run-name: agent-v2 ${{ github.event_name }} #${{ github.event.issue.number }}
@@ -100,6 +100,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -174,7 +175,7 @@ jobs:
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
       - uses: $/.github/actions/setup-opencode
         with:
-          opencode-auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
+          client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
       - name: Configure routed model tier
         env:
           ROUTED_MODEL: ${{ steps.prep.outputs.model }}
@@ -183,6 +184,7 @@ jobs:
           printf '{"model":"%s","agents":{"worker":{"model":"%s","permissions":[{"action":"question","resource":"*","effect":"deny"}]},"title":{"model":"%s"},"summary":{"model":"%s"}}}\n' "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" > .opencode/opencode.jsonc
       - name: Run worker agent (fail fast on crash; zero secrets on disk)
         run: |
+          trap 'rm -rf .opencode .handoff.md; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
           {
             cat AGENTS.md
             printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"
@@ -193,7 +195,7 @@ jobs:
             fi
           } > "$RUNNER_TEMP/prompt.md"
           rc=0
-          opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" || rc=$?
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" || rc=$?
           rm -rf .opencode .handoff.md
           if [ "$rc" -ne 0 ] && git diff --quiet origin/main...HEAD; then
             echo "worker: opencode crashed (exit $rc) with zero commits; failing fast"
@@ -201,7 +203,7 @@ jobs:
           fi
       - name: Fast pre-PR guard & diff-review (zero duplicate WASM rebuild)
         run: |
-          set -o pipefail
+          set -o pipefail; unset OPENCODE_API_KEY ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           JUDGE_SKIP_REBUILD=1 bash guard/judge.sh origin/main "$RUNNER_TEMP/task-accept.md" 2>&1 | tee "$RUNNER_TEMP/out/judge.txt"
           node tools/harness-v2/diff-review.mjs --base origin/main --head HEAD --spec "$RUNNER_TEMP/task.md" --strict | tee "$RUNNER_TEMP/out/diff-review.md"
       - name: Export clean PR patch artifact

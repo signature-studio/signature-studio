@@ -52,6 +52,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      id-token: write
     outputs:
       parsed: ${{ steps.parse.outputs.parsed }}
     env:
@@ -79,13 +80,13 @@ jobs:
           git diff --stat "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff-stat.txt"; git log --no-merges --oneline "origin/$BASE_REF..FETCH_HEAD" > "$RUNNER_TEMP/commits.txt"; git diff --no-renames "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff.patch"; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" prepare-chunks "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/chunks"
       - uses: $/.github/actions/setup-opencode
         with:
-          opencode-auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
+          client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
       - id: parse
         run: |
-          set -euo pipefail; trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"' EXIT; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc; count=$(jq -er '.count' "$RUNNER_TEMP/chunks/manifest.json"); vf=()
+          set -euo pipefail; trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" write-readonly-config reviewer "$REVIEW_MODEL" .opencode/opencode.jsonc; count=$(jq -er '.count' "$RUNNER_TEMP/chunks/manifest.json"); vf=()
           for idx in $(seq 0 $((count - 1))); do num=$((idx + 1)); pad=$(printf '%03d' "$idx"); chunk_file="$RUNNER_TEMP/chunks/chunk-${pad}.patch"; pf="$RUNNER_TEMP/p-${pad}.md"; rf="$RUNNER_TEMP/review-out/r-${pad}.txt"; v="$RUNNER_TEMP/verdicts/v-${pad}.json"
             node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" build-prompt --chunk "${num}/${count}" "$RUNNER_TEMP/trusted-main/AGENTS.md" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/diff-stat.txt" "$RUNNER_TEMP/commits.txt" "$chunk_file" "$RUNNER_TEMP/issue.json" > "$pf"
-            for _t in 1 2; do if opencode run --agent reviewer < "$pf" > "$rf" 2> "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" && node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$chunk_file" "$rf" "$HEAD_SHA" "$REVIEW_MODEL" > "$v"; then break; fi; tail -n 80 "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" >&2 || true; [ "$_t" -lt 2 ] || exit 1; done; vf+=("$v"); done
+            for _t in 1 2; do if env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent reviewer < "$pf" > "$rf" 2> "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" && node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" parse --diff-file "$chunk_file" "$rf" "$HEAD_SHA" "$REVIEW_MODEL" > "$v"; then break; fi; tail -n 80 "$RUNNER_TEMP/review-out/review-stderr-${pad}.log" >&2 || true; [ "$_t" -lt 2 ] || exit 1; done; vf+=("$v"); done
           node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" merge-chunks "$HEAD_SHA" "$REVIEW_MODEL" "$count" "${vf[@]}" > "$RUNNER_TEMP/review-out/verdict.json" && jq -r .markdown "$RUNNER_TEMP/review-out/verdict.json" > "$RUNNER_TEMP/review-out/review-body.md" && cat "$RUNNER_TEMP/review-out/review-body.md" >> "$GITHUB_STEP_SUMMARY" && echo "parsed=true" >> "$GITHUB_OUTPUT"
       - if: "!cancelled()"
         uses: actions/upload-artifact@v7.0.2
@@ -121,8 +122,7 @@ jobs:
           set -euo pipefail; v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"
           curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
           echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
-          mkdir -p "$b" ~/.config/botid
-          tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
+          mkdir -p "$b" ~/.config/botid; tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
           trap 'rm -f ~/.config/botid/config.json "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml"' EXIT; (umask 077; jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" '{default:"worker",identities:{worker:{clientId:$c,privateKey:$k,installationId:$i}}}' > ~/.config/botid/config.json)
           "$b/botid" issue 2>/dev/null; e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}"); rm -f ~/.config/botid/config.json; export GIT_CONFIG_GLOBAL GH_CONFIG_DIR; GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL); GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
           verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json"); linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true); event=REQUEST_CHANGES; [ "$verdict" = "APPROVE" ] && event=APPROVE; jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id:$c,event:$e,body:.}' "$RUNNER_TEMP/review-in/review-body.md" | gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null; [ "$verdict" = "APPROVE" ] || { [ -z "$linked" ] || gh issue comment "$linked" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER (${HEAD_SHA:0:12}): $(jq -r .summary "$RUNNER_TEMP/review-in/verdict.json")"; exit 1; }

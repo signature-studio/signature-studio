@@ -50,8 +50,8 @@
 - `oc-bridge-for-signature-studio` には `Administration` 権限を読み取り専用であっても一切付与せず、既存の最小権限（`issues: write`・`organization_projects: write`・`metadata: read`・`pull_requests: read`・`checks: read`）のみで運用する（L-111）。`pm-work/project-bridge/src/index.ts` では `/collaborators/{login}/permission` 等の実行時書き込み権限照会 API を呼ばず、Rule 10 の自動起動は `issues` イベント（`opened`・`typed`）に対して次の全条件を fail-closed で検証したうえで、GraphQL `Bot` `__typename` マーカー確認で重複抑止する: `issue.type.name === "Task"`、`issue.author_association` が `OWNER` / `MEMBER`、`sender.type !== "Bot"`、`issue.user.type !== "Bot"`、および `sender.login` と `issue.user.login` の双方が `BRIDGE_CONFIG.trustedAutostartLogins`（明示的な許可リスト）に含まれること。
 
 ## GitHub に登録済みの値
-- Secrets: `OPENCODE_AUTH_JSON`、`R2_CACHE_ASSETS_ACCESS_KEY_ID`・`R2_CACHE_ASSETS_SECRET_ACCESS_KEY`、`R2_ARTIFACT_ACCESS_KEY_ID`・`R2_ARTIFACT_SECRET_ACCESS_KEY`、`CLOUDFLARE_API_TOKEN`、`GH_APP_CLIENT_ID`・`GH_APP_PEM`、`GH_REVIEW_APP_CLIENT_ID`・`GH_REVIEW_APP_PEM`
-- Variables: `HARNESS_MODEL_FAST`・`HARNESS_MODEL_STANDARD`・`HARNESS_MODEL_ESCALATED`・`OPENCODE_MODEL`、`CLOUDFLARE_ACCOUNT_ID`、`GH_APP_INSTALLATION_ID`、`GH_REVIEW_APP_INSTALLATION_ID`
+- Secrets: `R2_CACHE_ASSETS_ACCESS_KEY_ID`・`R2_CACHE_ASSETS_SECRET_ACCESS_KEY`、`R2_ARTIFACT_ACCESS_KEY_ID`・`R2_ARTIFACT_SECRET_ACCESS_KEY`、`CLOUDFLARE_API_TOKEN`、`GH_APP_CLIENT_ID`・`GH_APP_PEM`、`GH_REVIEW_APP_CLIENT_ID`・`GH_REVIEW_APP_PEM`
+- Variables: `HARNESS_MODEL_FAST`・`HARNESS_MODEL_STANDARD`・`HARNESS_MODEL_ESCALATED`・`OPENCODE_MODEL`、`OPENCODE_OIDC_CLIENT_ID`、`CLOUDFLARE_ACCOUNT_ID`、`GH_APP_INSTALLATION_ID`、`GH_REVIEW_APP_INSTALLATION_ID`
 
 ## 置き場所
 - `app/` `lift/` `ci/`: 製品
