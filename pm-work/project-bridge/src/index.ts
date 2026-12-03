@@ -42,6 +42,7 @@ export const BRIDGE_CONFIG = {
   botLogin: "oc-bridge-for-signature-studio[bot]",
   workerBotLogin: "oc-worker-for-signature-studio[bot]",
   reviewBotLogin: "oc-pm-for-signature-studio[bot]",
+  trustedAutostartLogins: ["pycabbage"],
   projectId: "PVT_kwDOFElKxM4Bsk_I",
   statusFieldId: "PVTSSF_lADOFElKxM4Bsk_Izhqygbw",
   statusOptions: {
@@ -191,7 +192,9 @@ export const RULES: readonly Rule[] = [
       "issue.state": "open",
       "issue.type.name": "Task",
       "sender.type": { not: "Bot" },
-      "sender.login": { not: BRIDGE_CONFIG.workerBotLogin },
+      "sender.login": BRIDGE_CONFIG.trustedAutostartLogins,
+      "issue.user.type": { not: "Bot" },
+      "issue.user.login": BRIDGE_CONFIG.trustedAutostartLogins,
       "issue.author_association": ["OWNER", "MEMBER"],
     },
     run: [{ kind: "autostart-opened-issue", body: BRIDGE_CONFIG.runMarker }],
@@ -784,20 +787,6 @@ const runAction = async (
   if (spec.kind === "autostart-opened-issue") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
-    const senderLogin = getPath(payload, "sender.login");
-    const issueUserLogin = getPath(payload, "issue.user.login");
-    if (
-      typeof senderLogin !== "string" ||
-      senderLogin.length === 0 ||
-      senderLogin !== issueUserLogin
-    ) {
-      return {
-        kind: spec.kind,
-        issue: target.number,
-        skipped: true,
-        reason: "sender-not-author",
-      };
-    }
     const issue = await fetchIssueDetails(token, target.nodeId);
     if (
       !issue?.id ||
