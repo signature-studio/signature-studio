@@ -4295,11 +4295,14 @@ test('setup-opencode OIDC step masks oidc/token, writes OPENCODE_API_KEY, and fa
     const binDir = path.join(tmp, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
     const logFile = path.join(tmp, 'curl.log');
+    const stdinLog = path.join(tmp, 'curl-stdin.log');
     fs.writeFileSync(
       path.join(binDir, 'curl'),
       `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${logFile}"
+cat >> "${stdinLog}"
+printf -- '---\\n' >> "${stdinLog}"
 if [[ "$*" == *"https://opencode.ai/console/auth/oauth/token"* ]]; then
   [ "\${MOCK_TOKEN_RC:-0}" -eq 0 ] || exit "\${MOCK_TOKEN_RC}"
   printf '%s' "\${MOCK_TOKEN_BODY:-}"
@@ -4315,6 +4318,7 @@ fi
       const ghEnv = path.join(tmp, `gh-env-${Math.random().toString(16).slice(2)}`);
       fs.writeFileSync(ghEnv, '');
       fs.rmSync(logFile, { force: true });
+      fs.rmSync(stdinLog, { force: true });
       const res = spawnSync('bash', ['-c', stepScript], {
         encoding: 'utf8',
         env: {
@@ -4331,22 +4335,28 @@ fi
       });
       const envOut = fs.readFileSync(ghEnv, 'utf8');
       const curlCalls = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean) : [];
-      return { res, envOut, curlCalls };
+      const curlStdin = fs.existsSync(stdinLog) ? fs.readFileSync(stdinLog, 'utf8').split('---\n').filter(Boolean) : [];
+      return { res, envOut, curlCalls, curlStdin };
     };
 
-    // Happy path
+    // Happy path: credentials passed strictly via stdin --config - (zero secrets in argv)
     const okRun = runStep();
     assert.equal(okRun.res.status, 0, `OIDC step failed: ${okRun.res.stderr}`);
     assert.equal(okRun.envOut, 'OPENCODE_API_KEY=oc_access_token_xyz\n');
     assert.equal(okRun.res.stdout, '::add-mask::hdr.payload.sig\n::add-mask::oc_access_token_xyz\n');
     assert.equal(okRun.curlCalls.length, 2);
-    assert.match(okRun.curlCalls[0], /--oauth2-bearer req-bearer-tok/);
+    assert.equal(okRun.curlCalls[0].includes('req-bearer-tok'), false, 'request token must not appear in curl argv');
+    assert.match(okRun.curlCalls[0], /--config -/);
     assert.match(okRun.curlCalls[0], /--get --data-urlencode audience=https:\/\/opencode\.ai\/console/);
+    assert.match(okRun.curlStdin[0], /^oauth2-bearer = "req-bearer-tok"\n$/);
+    assert.equal(okRun.curlCalls[1].includes('hdr.payload.sig'), false, 'OIDC JWT must not appear in curl argv');
+    assert.equal(okRun.curlCalls[1].includes('cid_test_123'), false, 'client_id must not appear in curl argv');
+    assert.match(okRun.curlCalls[1], /--config -/);
     assert.match(okRun.curlCalls[1], /https:\/\/opencode\.ai\/console\/auth\/oauth\/token/);
     assert.match(okRun.curlCalls[1], /grant_type=urn:ietf:params:oauth:grant-type:token-exchange/);
     assert.match(okRun.curlCalls[1], /subject_token_type=urn:ietf:params:oauth:token-type:jwt/);
-    assert.match(okRun.curlCalls[1], /client_id=cid_test_123/);
-    assert.match(okRun.curlCalls[1], /subject_token=hdr\.payload\.sig/);
+    assert.match(okRun.curlStdin[1], /data-urlencode = "client_id=cid_test_123"/);
+    assert.match(okRun.curlStdin[1], /data-urlencode = "subject_token=hdr\.payload\.sig"/);
 
     // Fail-closed cases: none may write anything to GITHUB_ENV
     const badCases = [

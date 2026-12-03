@@ -305,9 +305,9 @@ done
 # 5d. OpenCode Console OIDC migration (atomic L-103/L-108: zero OPENCODE_AUTH_JSON references, fail-closed OIDC exchange)
 ok "OIDC migration: zero OPENCODE_AUTH_JSON / opencode-auth-json / auth import in workflows, actions, harness tools, AGENTS.md" \
   "$(grep -rnE 'OPENCODE_AUTH_JSON|opencode-auth-json|auth[[:space:]]+import' "$WF"/*.yml "$ACT"/*/action.yml "$top"/tools/harness-v2/* "$top/AGENTS.md" | wc -l | tr -d ' ')" 0
-ok "setup-opencode: fail-closed OIDC token exchange with ::add-mask:: for \$oidc and \$token and OPENCODE_API_KEY" \
-  "$(jq -r '[((.inputs | keys) == ["client-id"]), (.inputs["client-id"].required == true), ([.runs.steps[] | select((.run // "") | contains("opencode.ai/console/auth/oauth/token")) | (.env.AUDIENCE == "https://opencode.ai/console") and (.env.OPENCODE_OIDC_CLIENT_ID == "${{ inputs.client-id }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("urn:ietf:params:oauth:grant-type:token-exchange") and contains("urn:ietf:params:oauth:token-type:jwt") and contains("jq -er") and contains("::add-mask::$oidc") and contains("::add-mask::$token") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)] | all' "$T/act-setup-opencode.json")" true
-ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_ID, isolate opencode run env, and scrub OPENCODE_API_KEY on exit" \
+ok "setup-opencode: fail-closed OIDC token exchange via stdin --config - with ::add-mask:: for \$oidc and \$token and OPENCODE_API_KEY" \
+  "$(jq -r '[((.inputs | keys) == ["client-id"]), (.inputs["client-id"].required == true), ([.runs.steps[] | select((.run // "") | contains("opencode.ai/console/auth/oauth/token")) | (.env.AUDIENCE == "https://opencode.ai/console") and (.env.OPENCODE_OIDC_CLIENT_ID == "${{ inputs.client-id }}") and (.run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL") and contains("--config -") and (contains("--oauth2-bearer") | not) and (contains("subject_token=$oidc") | not) and contains("urn:ietf:params:oauth:grant-type:token-exchange") and contains("urn:ietf:params:oauth:token-type:jwt") and contains("jq -er") and contains("::add-mask::$oidc") and contains("::add-mask::$token") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)] | all' "$T/act-setup-opencode.json")" true
+ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_ID and scrub OIDC/OPENCODE_API_KEY across every job run step" \
   "$(jq -s -r '
     [
       { doc: .[0], job: "worker" },
@@ -315,8 +315,12 @@ ok "agent-v2, pr-review, pm-triage wire client-id via vars.OPENCODE_OIDC_CLIENT_
       { doc: .[2], job: "pm-plan" }
     ] | all(
       .doc.jobs[.job].steps as $steps |
+      ($steps | map(.uses == "$/.github/actions/setup-opencode") | index(true)) as $sidx |
+      ($sidx != null) and
       ([$steps[] | select(.uses == "$/.github/actions/setup-opencode") | ((.with | keys) == ["client-id"]) and (.with["client-id"] == "${{ vars.OPENCODE_OIDC_CLIENT_ID }}")] | (length == 1) and all) and
-      ([$steps[] | select((.run // "") | contains("opencode run")) | (.run | contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GITHUB_ENV") and contains("-u GITHUB_PATH") and contains("OPENCODE_API_KEY="))] | (length == 1) and all)
+      ([$steps[] | select((.run // "") | contains("opencode run")) | (.run | contains("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("-u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("-u GITHUB_ENV") and contains("-u GITHUB_PATH") and contains("OPENCODE_API_KEY="))] | (length == 1) and all) and
+      ([$steps[] | select(.run != null) | .run | contains("ACTIONS_ID_TOKEN_REQUEST_TOKEN") and contains("ACTIONS_ID_TOKEN_REQUEST_URL")] | all) and
+      ([$steps[($sidx + 1):][] | select(.run != null) | select((.run | contains("opencode run")) | not) | .run | contains("unset OPENCODE_API_KEY ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL")] | all)
     )
   ' "$AJ" "$PRJ" "$PMJ")" true
 ok "L-109 write steps avoid github.token/GITHUB_TOKEN and use mint-app-token.sh, run-auto-merge.sh, or botid" \
@@ -482,7 +486,7 @@ ok "verify-engine-bundle.sh gates startStalls == 0 (non-comment)" \
   "$(grep -vE '^[[:space:]]*#' "$top/tools/harness-v2/verify-engine-bundle.sh" | grep -cF 'startStalls // 0')" \
   1
 
-# 9. Zero add-mask outside setup-opencode OIDC tokens, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
+# 9. Zero add-mask outside setup-opencode OIDC token lines, zero python commands, and stdin redirection for opencode run across all workflows & composite actions
 ok "workflows & non-setup-opencode actions: zero add-mask" "$(
   mask_files=("$WF"/*.yml)
   for p in "$ACT"/*/action.yml; do
@@ -490,6 +494,8 @@ ok "workflows & non-setup-opencode actions: zero add-mask" "$(
   done
   grep -cF 'add-mask' "${mask_files[@]}" | awk -F: '{s+=$2} END{print s+0}'
 )" 0
+ok "setup-opencode: zero disallowed add-mask lines (only \$oidc and \$token)" \
+  "$(grep -F 'add-mask' "$ACT/setup-opencode/action.yml" | grep -cvE '^[[:space:]]*echo[[:space:]]+"::add-mask::\$(oidc|token)"[[:space:]]*$')" 0
 ok "workflows & actions: zero python commands" "$(grep -cE '(^|[^a-zA-Z0-9_])python3?(\s|$)' "$WF"/*.yml "$ACT"/*/action.yml | awk -F: '{s+=$2} END{print s}')" 0
 ok "workflows & actions: opencode run avoids \$(cat ...) CLI arg (single-line & multi-line)" "$("$PY" -c '
 import glob, json, re, sys

@@ -122,7 +122,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          set -o pipefail
+          set -o pipefail; unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           mkdir -p "$RUNNER_TEMP/out"
           gh api "repos/$GH_REPO/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
           gh api --paginate "repos/$GH_REPO/issues/$ISSUE/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments.json"
@@ -156,7 +156,7 @@ jobs:
           fi
           node tools/task-accept.mjs < "$RUNNER_TEMP/task.md" > "$RUNNER_TEMP/task-accept.md" || printf 'accept: true\n' > "$RUNNER_TEMP/task-accept.md"
       - name: Install app dependencies (cached)
-        run: npm ci --prefix app
+        run: env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL npm ci --prefix app
       - name: Restore prebuilt engine bundle (for app/harness tasks)
         if: steps.prep.outputs.layer != 'engine'
         uses: runs-on/cache/restore@v5.0.7
@@ -180,11 +180,11 @@ jobs:
         env:
           ROUTED_MODEL: ${{ steps.prep.outputs.model }}
         run: |
-          mkdir -p .opencode
+          unset OPENCODE_API_KEY ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL; mkdir -p .opencode
           printf '{"model":"%s","agents":{"worker":{"model":"%s","permissions":[{"action":"question","resource":"*","effect":"deny"}]},"title":{"model":"%s"},"summary":{"model":"%s"}}}\n' "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" > .opencode/opencode.jsonc
       - name: Run worker agent (fail fast on crash; zero secrets on disk)
         run: |
-          trap 'rm -rf .opencode .handoff.md; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL; trap 'rm -rf .opencode .handoff.md; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
           {
             cat AGENTS.md
             printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"
@@ -208,14 +208,14 @@ jobs:
           node tools/harness-v2/diff-review.mjs --base origin/main --head HEAD --spec "$RUNNER_TEMP/task.md" --strict | tee "$RUNNER_TEMP/out/diff-review.md"
       - name: Export clean PR patch artifact
         run: |
-          git diff --binary origin/main...HEAD > "$RUNNER_TEMP/out/pr.patch"
+          unset OPENCODE_API_KEY ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL; git diff --binary origin/main...HEAD > "$RUNNER_TEMP/out/pr.patch"
           test -s "$RUNNER_TEMP/out/pr.patch" || { echo "worker: empty diff"; exit 1; }
           git rev-parse origin/main > "$RUNNER_TEMP/out/base-sha.txt"
       - name: Redact report & upload PR patch artifact
         if: always()
         run: |
-          touch "$RUNNER_TEMP/out/report.md"
-          bash guard/scan.sh --redact "$RUNNER_TEMP/out/report.md" || true
+          unset OPENCODE_API_KEY ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL; [ -n "${GITHUB_ENV:-}" ] && printf 'OPENCODE_API_KEY=\n' >> "$GITHUB_ENV" || true; touch "$RUNNER_TEMP/out/report.md"
+          bash <(git show origin/main:guard/scan.sh) --redact "$RUNNER_TEMP/out/report.md" || true
       - if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
