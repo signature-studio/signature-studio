@@ -16,15 +16,20 @@ import {
 } from '../tools/harness-v2/constants.mjs';
 import {
   ATTEMPT_MARKER,
+  CIRCUIT_BREAKER_MARKER,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
   LLM_SENDBACK_MARKER,
   SENDBACK_MARKER,
+  STATUS_IN_PROGRESS_MARKER,
+  analyzeAttemptHistory,
   buildHandoffMarkdown,
+  buildWorkerOpenCodeConfig,
   countFailedAttempts,
   detectLayer,
   extractFailedSummaries,
   extractReviewFeedback,
   formatPrReviewExcerpt,
+  isValidModelRef,
   routeTask,
   shouldGenerateHandoff,
 } from '../tools/harness-v2/model-router.mjs';
@@ -113,55 +118,158 @@ test('read-endpoint: parses account_id from wrangler config and builds R2 URL in
   assert.ok(elapsed < 500, `readEndpoint should be instant (took ${elapsed.toFixed(1)}ms)`);
 });
 
-test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escalation, and 2-failure breaker', () => {
-  const models = { fast: 'haiku-fast', standard: 'haiku-std', escalated: 'sonnet-esc' };
+test('model-router: enforces L-113 strict 2-variable model policy, confirmed-only slow escalation, and stage-aware circuit breaker', () => {
+  const models = { primary: 'console-test/primary-model', slow: 'console-openrouter/openai/gpt-6.2-sol' };
+
+  // Model reference validation matches OpenCode schema (including 2-slash OpenRouter IDs)
+  assert.equal(isValidModelRef('console-test/primary-model'), true);
+  assert.equal(isValidModelRef('console-openrouter/openai/gpt-6.2-sol'), true);
+  assert.equal(isValidModelRef('console-openrouter/openai/gpt-6.2-sol#high'), true);
+  for (const bad of ['', '   ', 'bare-model', '/missing-provider', 'provider/', 'bad#var/model', 'p/m#a#b', 'provider/model name', 'bad provider/model', 'provider/model\t', 'provider/model\x07', null]) {
+    assert.equal(isValidModelRef(bad), false, `must reject invalid model ref ${JSON.stringify(bad)}`);
+  }
+
+  // Attempt 1 ALWAYS uses OPENCODE_MODEL regardless of layer or legacy labels (escalate-sonnet abolished)
   const docs = routeTask({ issue: { title: 'Update docs', labels: [{ name: 'docs' }] }, comments: [], models });
   assert.equal(docs.action, 'run');
-  assert.equal(docs.tier, 'fast');
-  assert.equal(docs.model, 'haiku-fast');
+  assert.equal(docs.tier, 'primary');
+  assert.equal(docs.model, models.primary);
 
   const ui = routeTask({ issue: { title: 'Fix CSS in app/src/main.ts', labels: [{ name: 'ui' }] }, comments: [], models });
   assert.equal(ui.action, 'run');
-  assert.equal(ui.tier, 'standard');
-  assert.equal(ui.model, 'haiku-std');
+  assert.equal(ui.tier, 'primary');
+  assert.equal(ui.model, models.primary);
   assert.equal(ui.layer, 'app');
 
-  // Haiku-primary budget: even engine/render attempt 1 defaults to standard (Haiku) unless explicitly escalated
   const engine = routeTask({ issue: { title: 'Fix lift/runtime/fle_gdi.c scroll', labels: [{ name: 'render' }] }, comments: [], models });
   assert.equal(engine.action, 'run');
-  assert.equal(engine.tier, 'standard');
-  assert.equal(engine.model, 'haiku-std');
+  assert.equal(engine.tier, 'primary');
+  assert.equal(engine.model, models.primary);
   assert.equal(engine.layer, 'engine');
 
-  // Explicit escalate-sonnet label routes to capped Sonnet tier
-  const explicitEsc = routeTask({ issue: { title: 'Hard SEH unwind bug', labels: [{ name: 'escalate-sonnet' }] }, comments: [], models });
-  assert.equal(explicitEsc.action, 'run');
-  assert.equal(explicitEsc.tier, 'escalated');
-  assert.equal(explicitEsc.model, 'sonnet-esc');
-  assert.match(explicitEsc.budgetNote, /CAPPED Sonnet/);
-
-  // Single retry routes to capped Sonnet with structured .handoff.md
-  const retry1 = routeTask({
-    issue: { title: 'UI fix', labels: [{ name: 'ui' }] },
-    comments: [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed --> failed` }],
+  // Legacy escalation labels (escalate-sonnet / needs-sonnet) are abolished and NEVER bypass OPENCODE_MODEL
+  const legacyLabel = routeTask({
+    issue: { title: 'Hard SEH unwind bug', labels: [{ name: 'escalate-sonnet' }, { name: 'needs-sonnet' }] },
+    comments: [],
     models,
   });
+  assert.equal(legacyLabel.action, 'run');
+  assert.equal(legacyLabel.tier, 'primary');
+  assert.equal(legacyLabel.model, models.primary);
+
+  // First substantive build/guard failure stays on OPENCODE_MODEL (armed with .handoff.md)
+  const buildFail1 = [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=judge --> failed` }];
+  const retry1 = routeTask({ issue: { title: 'UI fix', labels: [{ name: 'ui' }] }, comments: buildFail1, models });
   assert.equal(retry1.action, 'run');
-  assert.equal(retry1.tier, 'escalated');
-  assert.equal(retry1.model, 'sonnet-esc');
+  assert.equal(retry1.tier, 'primary');
+  assert.equal(retry1.model, models.primary);
   assert.equal(retry1.failedAttempts, 1);
+  assert.equal(retry1.primaryBuildFailures, 1);
 
-  // Hard 2-failure circuit breaker stops thrashing
-  const retry2 = routeTask({
-    issue: { title: 'Stuck issue like #1386', labels: [{ name: 'render' }] },
-    comments: [
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed --> fail 1` },
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed --> fail 2` },
-    ],
-    models,
-  });
-  assert.equal(retry2.action, 'escalate-split');
-  assert.equal(retry2.failedAttempts, 2);
+  // 2 consecutive substantive primary build failures confirm OPENCODE_MODEL cannot continue -> single-shot OPENCODE_MODEL_SLOW
+  const buildFail2 = [
+    ...buildFail1,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> fail 2` },
+  ];
+  const escSlow = routeTask({ issue: { title: 'Stuck issue like #1386', labels: [{ name: 'render' }] }, comments: buildFail2, models });
+  assert.equal(escSlow.action, 'run');
+  assert.equal(escSlow.tier, 'slow');
+  assert.equal(escSlow.model, models.slow);
+  assert.equal(escSlow.failedAttempts, 2);
+  assert.equal(escSlow.primaryBuildFailures, 2);
+  assert.match(escSlow.budgetNote, /OPENCODE_MODEL_SLOW/);
+
+  // Single-shot cap: failure after OPENCODE_MODEL_SLOW trips circuit breaker immediately (NEVER runs slow twice)
+  const slowFailed = [
+    ...buildFail2,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=judge --> slow failed` },
+  ];
+  const breakerAfterSlow = routeTask({ issue: { title: 'Stuck issue like #1386', labels: [{ name: 'render' }] }, comments: slowFailed, models });
+  assert.equal(breakerAfterSlow.action, 'escalate-split');
+  assert.equal(breakerAfterSlow.slowFailures, 1);
+  assert.equal(breakerAfterSlow.failedAttempts, 3);
+  assert.equal(breakerAfterSlow.model, '');
+
+  // Infra / open-pr failures NEVER escalate to OPENCODE_MODEL_SLOW; 2 infra failures trip breaker on primary
+  const infra1 = [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=infra --> R2 timeout` }];
+  const afterInfra1 = routeTask({ issue: { title: 'UI fix', labels: [] }, comments: infra1, models });
+  assert.equal(afterInfra1.action, 'run');
+  assert.equal(afterInfra1.tier, 'primary');
+  assert.equal(afterInfra1.infraFailures, 1);
+  assert.equal(afterInfra1.primaryBuildFailures, 0);
+  assert.equal(shouldGenerateHandoff({ comments: infra1 }), true);
+
+  const infra2 = [
+    ...infra1,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=open-pr --> GitHub 502` },
+  ];
+  const afterInfra2 = routeTask({ issue: { title: 'UI fix', labels: [] }, comments: infra2, models });
+  assert.equal(afterInfra2.action, 'escalate-split');
+  assert.equal(afterInfra2.tier, 'primary');
+  assert.equal(afterInfra2.infraFailures, 2);
+  assert.equal(afterInfra2.model, '');
+
+  // If slow already ran in this cycle and opened a PR, a subsequent retry never runs slow a 2nd time
+  const slowAlreadyUsed = [
+    ...buildFail2,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:pr-opened tier=slow --> PR opened` },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> later primary failure` },
+  ];
+  assert.equal(routeTask({ issue: { title: 'Slow already spent', labels: [] }, comments: slowAlreadyUsed, models }).action, 'escalate-split');
+
+  // Regression: tier=slow failing in stage=open-pr (after worker already ran OPENCODE_MODEL_SLOW) consumes the slow slot and trips breaker,
+  // while pre-agent stage=infra does NOT consume the slow slot before opencode executes
+  const slowOpenPrFailed = [
+    ...buildFail2,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=open-pr --> forbidden diff or API 502` },
+  ];
+  const afterSlowOpenPr = routeTask({ issue: { title: 'Slow open-pr fail', labels: [] }, comments: slowOpenPrFailed, models });
+  assert.equal(afterSlowOpenPr.action, 'escalate-split');
+  assert.equal(afterSlowOpenPr.infraFailures, 1);
+  assert.equal(analyzeAttemptHistory(slowOpenPrFailed).slowSubstantiveAttempts, 1);
+
+  const slowPreAgentInfraFailed = [
+    ...buildFail2,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=infra --> R2 cache timeout before opencode` },
+  ];
+  const afterSlowPreInfra = routeTask({ issue: { title: 'Slow pre-agent infra fail', labels: [] }, comments: slowPreAgentInfraFailed, models });
+  assert.equal(afterSlowPreInfra.action, 'run');
+  assert.equal(afterSlowPreInfra.tier, 'slow');
+  assert.equal(afterSlowPreInfra.infraFailures, 1);
+  assert.equal(analyzeAttemptHistory(slowPreAgentInfraFailed).slowSubstantiveAttempts, 0);
+
+  // Explicit circuit-breaker marker keeps routing halted until human sendback resets cycle
+  const alreadyHalted = [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${CIRCUIT_BREAKER_MARKER} halted` }];
+  assert.equal(routeTask({ issue: { title: 'Halted', labels: [] }, comments: alreadyHalted, models }).action, 'escalate-split');
+  assert.equal(
+    routeTask({
+      issue: { title: 'Halted', labels: [] },
+      comments: [...alreadyHalted, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER }],
+      models,
+    }).tier,
+    'primary',
+  );
+
+  // Fail-closed on missing/invalid OPENCODE_MODEL or OPENCODE_MODEL_SLOW (zero fallback shims)
+  assert.throws(() => routeTask({ issue: { title: 'Fix' }, comments: [], models: { primary: '', slow: models.slow } }), /OPENCODE_MODEL/);
+  assert.throws(() => routeTask({ issue: { title: 'Fix' }, comments: buildFail2, models: { primary: models.primary, slow: '' } }), /OPENCODE_MODEL_SLOW/);
+
+  // buildWorkerOpenCodeConfig enforces Tier-2 policies, question:deny, pins title/summary to OPENCODE_MODEL even on slow tier, and fails closed
+  const primaryCfg = buildWorkerOpenCodeConfig('primary', models);
+  assert.equal(primaryCfg.model, models.primary);
+  assert.equal(primaryCfg.agents.worker.model, models.primary);
+  assert.equal(primaryCfg.agents.title.model, models.primary);
+  assert.equal(primaryCfg.agents.summary.model, models.primary);
+  assert.ok(primaryCfg.agents.worker.permissions.some((p) => p.action === 'question' && p.effect === 'deny'));
+  assert.ok(primaryCfg.policies.some((p) => p.action === 'tool.use' && p.resource === 'shell:wrangler*' && p.effect === 'deny'));
+
+  const slowCfg = buildWorkerOpenCodeConfig('slow', models);
+  assert.equal(slowCfg.model, models.slow);
+  assert.equal(slowCfg.agents.worker.model, models.slow);
+  assert.equal(slowCfg.agents.title.model, models.primary);
+  assert.equal(slowCfg.agents.summary.model, models.primary);
+  assert.throws(() => buildWorkerOpenCodeConfig('escalated', models), /invalid worker model tier/);
+  assert.throws(() => buildWorkerOpenCodeConfig('slow', { primary: models.primary, slow: 'bad-ref' }), /OPENCODE_MODEL_SLOW/);
 
   // L-103: legacy V1 Japanese failure prefixes must not count as attempts, trigger handoff, or extract failed summaries
   const legacyPrefixComments = [
@@ -174,59 +282,96 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   assert.equal(
     extractFailedSummaries([
       ...legacyPrefixComments,
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-02T00:00:00Z', body: `${ATTEMPT_MARKER}:failed --> fail 1` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-02T00:00:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> fail 1` },
     ]).length,
     1,
   );
   assert.equal(WORKER_BOT_LOGIN, 'oc-worker-for-signature-studio[bot]');
   assert.equal(detectLayer({ title: 'Edit app/index.html' }), 'app');
 
-  const md = buildHandoffMarkdown({ issueNumber: 1386, attempt: 2, tier: 'escalated', failReason: 'trap in python312' });
+  const md = buildHandoffMarkdown({ issueNumber: 1386, attempt: 3, tier: 'slow', failReason: 'trap in python312' });
   assert.match(md, /Issue #1386/);
   assert.match(md, /trap in python312/);
+  assert.match(md, /OPENCODE_MODEL_SLOW/);
 
   // LLM review CHANGES_REQUESTED comments & PR reviews must survive bot filtering into .handoff.md
   const reviewComments = [
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: '<!-- harness-v2:status:in-progress --> started' },
-    { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: '<!-- project-bridge:run -->' },
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: '<!-- harness-v2:attempt:pr-opened --> PR opened' },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${STATUS_IN_PROGRESS_MARKER} Worker started (attempt 1, tier primary).` },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: '<!-- project-bridge:run -->' },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened` },
     {
       user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
       created_at: '2026-12-01T18:00:00Z',
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606: missing test`,
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606 (1111111aaaaa): missing test`,
     },
   ];
   assert.equal(countFailedAttempts(reviewComments), 1);
+
+  // First oc-pm CHANGES_REQUESTED stays on OPENCODE_MODEL (NEVER escalates on 1st review rejection)
   const llmRetry1 = routeTask({
     issue: { title: 'Fix bug', labels: [{ name: 'ui' }] },
-    comments: [...reviewComments, { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: LLM_SENDBACK_MARKER }],
+    comments: [...reviewComments, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER }],
     models,
   });
   assert.equal(llmRetry1.action, 'run');
-  assert.equal(llmRetry1.tier, 'escalated');
-  assert.equal(llmRetry1.model, 'sonnet-esc');
+  assert.equal(llmRetry1.tier, 'primary');
+  assert.equal(llmRetry1.model, models.primary);
   assert.equal(llmRetry1.failedAttempts, 1);
+  assert.equal(llmRetry1.primaryReviewFailures, 1);
 
+  // Forward progress: 1 build failure -> PR opened -> 1st oc-pm CHANGES_REQUESTED STILL stays on OPENCODE_MODEL
+  const mixedProgress = [
+    ...buildFail1,
+    ...reviewComments,
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER },
+  ];
+  const onMixedProgress = routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: mixedProgress, models });
+  assert.equal(onMixedProgress.action, 'run');
+  assert.equal(onMixedProgress.tier, 'primary');
+  assert.equal(onMixedProgress.primaryBuildFailures, 1);
+  assert.equal(onMixedProgress.primaryReviewFailures, 1);
+  assert.equal(onMixedProgress.primaryTotalFailures, 2);
+
+  // 2nd distinct-SHA oc-pm CHANGES_REQUESTED confirms primary unable -> single-shot OPENCODE_MODEL_SLOW
   const twoLlmRejects = [
     ...reviewComments,
-    { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: LLM_SENDBACK_MARKER },
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: '<!-- harness-v2:attempt:pr-opened --> PR updated' },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR updated` },
     {
       user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
       created_at: '2026-12-01T18:20:00Z',
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606: still failing`,
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606 (2222222bbbbb): still failing`,
     },
-    { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: LLM_SENDBACK_MARKER },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER },
   ];
   assert.equal(countFailedAttempts(twoLlmRejects), 2);
-  assert.equal(routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: twoLlmRejects, models }).action, 'escalate-split');
-  assert.equal(
-    countFailedAttempts([
-      ...twoLlmRejects,
-      { user: { type: 'Bot', login: 'oc-bridge-for-signature-studio[bot]' }, body: SENDBACK_MARKER },
-    ]),
-    0,
-  );
+  const escAfterTwoReviews = routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: twoLlmRejects, models });
+  assert.equal(escAfterTwoReviews.action, 'run');
+  assert.equal(escAfterTwoReviews.tier, 'slow');
+  assert.equal(escAfterTwoReviews.model, models.slow);
+
+  // Rejection of the single-shot OPENCODE_MODEL_SLOW PR immediately trips circuit breaker
+  const slowPrRejected = [
+    ...twoLlmRejects,
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${STATUS_IN_PROGRESS_MARKER} Worker started (attempt 3, tier slow).` },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:pr-opened tier=slow --> PR updated by slow` },
+    {
+      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
+      created_at: '2026-12-01T18:40:00Z',
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606 (3333333ccccc): still failing after slow`,
+    },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER },
+  ];
+  assert.equal(analyzeAttemptHistory(slowPrRejected).slowFailures, 1);
+  assert.equal(routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: slowPrRejected, models }).action, 'escalate-split');
+
+  // Human sendback resets all failure streaks (including slowFailures) back to primary
+  const resetAfterSlow = [
+    ...slowPrRejected,
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER },
+  ];
+  assert.equal(countFailedAttempts(resetAfterSlow), 0);
+  assert.equal(routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: resetAfterSlow, models }).tier, 'primary');
   const extractedCommentOnly = extractReviewFeedback(reviewComments);
   assert.equal(extractedCommentOnly.length, 1);
   assert.equal(extractedCommentOnly[0].author, REVIEW_BOT_LOGIN);
@@ -336,20 +481,23 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
   const feedbackSummary = extractedWithPrReview
     .map((f) => `### Reviewer Feedback (@${f.author}, ${f.createdAt})\n${f.excerpt}`)
     .join('\n\n');
-  const reviewHandoff = buildHandoffMarkdown({ issueNumber: 1606, attempt: 1, tier: 'standard', priorSummary: feedbackSummary });
+  const reviewHandoff = buildHandoffMarkdown({ issueNumber: 1606, attempt: 1, tier: 'primary', priorSummary: feedbackSummary });
   assert.match(reviewHandoff, /## Prior Attempt Notes \/ Comments/);
   assert.match(reviewHandoff, /missing guard/);
 
-  // CLI handoff deduplicates, prioritizes feedbackText BEFORE 3x1,200-char failed attempts, and keeps Blocking Findings intact
+  // CLI handoff, route (strict OPENCODE_MODEL/OPENCODE_MODEL_SLOW only, zero legacy env fallback), and write-worker-config
   const tmpDir = fs.mkdtempSync(path.join(repo, '.tmp-handoff-'));
   try {
+    const issuePath = path.join(tmpDir, 'issue.json');
     const commentsPath = path.join(tmpDir, 'comments.json');
     const reviewsPath = path.join(tmpDir, 'pr-reviews.json');
+    const cfgPath = path.join(tmpDir, 'opencode.jsonc');
+    fs.writeFileSync(issuePath, JSON.stringify({ title: 'Fix UI bug', labels: [] }));
     const bigFailedComments = [
       ...reviewComments,
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T15:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'A'.repeat(1300)}` },
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T16:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'B'.repeat(1300)}` },
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T17:00:00Z', body: `${ATTEMPT_MARKER}:failed --> ${'C'.repeat(1300)}` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T15:00:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> ${'A'.repeat(1300)}` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T16:00:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=judge --> ${'B'.repeat(1300)}` },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T17:00:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> ${'C'.repeat(1300)}` },
     ];
     const detailedReviews = [
       {
@@ -372,7 +520,7 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
     fs.writeFileSync(reviewsPath, JSON.stringify(detailedReviews));
     const cliOut = execFileSync(
       process.execPath,
-      [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'handoff', '1606', '2', 'escalated', commentsPath, reviewsPath],
+      [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'handoff', '1606', '3', 'slow', commentsPath, reviewsPath],
       { encoding: 'utf8' },
     );
     assert.doesNotMatch(cliOut, /requested changes on PR #1606/);
@@ -382,6 +530,43 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
     const failedIdx = cliOut.indexOf('### Failed Attempt');
     assert.ok(feedbackIdx !== -1 && failedIdx !== -1 && feedbackIdx < failedIdx, 'Reviewer feedback must precede failed attempts');
     assert.match(cliOut, /Failed Attempt \(2026-12-01T17:00:00Z\)/);
+
+    // CLI route fails closed when OPENCODE_MODEL is unset even if retired legacy env vars are present
+    const legacyOnlyEnv = {
+      PATH: process.env.PATH,
+      OPENCODE_MODEL: '',
+      OPENCODE_MODEL_SLOW: '',
+      HARNESS_MODEL_STANDARD: 'console-test/legacy-ignored',
+    };
+    const emptyCommentsPath = path.join(tmpDir, 'empty.json');
+    fs.writeFileSync(emptyCommentsPath, '[]');
+    const routeFail = spawnSync(
+      process.execPath,
+      [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'route', issuePath, emptyCommentsPath],
+      { env: legacyOnlyEnv, encoding: 'utf8' },
+    );
+    assert.equal(routeFail.status, 1);
+    assert.match(routeFail.stderr, /OPENCODE_MODEL/);
+
+    // CLI write-worker-config writes valid JSON with slow worker + primary title/summary + Tier-2 policies
+    execFileSync(
+      process.execPath,
+      [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'write-worker-config', 'slow', cfgPath],
+      {
+        env: {
+          PATH: process.env.PATH,
+          OPENCODE_MODEL: models.primary,
+          OPENCODE_MODEL_SLOW: models.slow,
+        },
+        encoding: 'utf8',
+      },
+    );
+    const writtenCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(writtenCfg.model, models.slow);
+    assert.equal(writtenCfg.agents.worker.model, models.slow);
+    assert.equal(writtenCfg.agents.title.model, models.primary);
+    assert.equal(writtenCfg.agents.summary.model, models.primary);
+    assert.ok(writtenCfg.policies.length > 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -421,18 +606,20 @@ test('model-router: enforces Haiku-primary attempt-1 budget, capped Sonnet escal
     1,
   );
 
-  // Spoofed or missing-author ATTEMPT_MARKER:failed comments are ignored by BOTH countFailedAttempts and extractFailedSummaries
+  // Spoofed, missing-author, or unattributed legacy (L-103/L-108) ATTEMPT_MARKER comments are ignored by BOTH countFailedAttempts and extractFailedSummaries
   const spoofedAttemptFailed = [
-    { user: { type: 'User', login: 'pycabbage' }, created_at: '2026-12-01T18:00:00Z', body: `${ATTEMPT_MARKER}:failed --> spoofed human` },
-    { user: { type: 'Bot', login: 'evil[bot]' }, created_at: '2026-12-01T18:01:00Z', body: `${ATTEMPT_MARKER}:failed --> spoofed bot` },
-    { created_at: '2026-12-01T18:02:00Z', body: `${ATTEMPT_MARKER}:failed --> missing user` },
+    { user: { type: 'User', login: 'pycabbage' }, created_at: '2026-12-01T18:00:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> spoofed human` },
+    { user: { type: 'Bot', login: 'evil[bot]' }, created_at: '2026-12-01T18:01:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> spoofed bot` },
+    { created_at: '2026-12-01T18:02:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> missing user` },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T18:02:30Z', body: `${ATTEMPT_MARKER}:failed --> legacy unattributed marker` },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T18:02:40Z', body: `${ATTEMPT_MARKER}:pr-opened --> legacy unattributed pr-opened` },
   ];
   assert.equal(countFailedAttempts(spoofedAttemptFailed), 0);
   assert.deepEqual(extractFailedSummaries(spoofedAttemptFailed), []);
-  assert.equal(routeTask({ issue: { title: 'Fix', labels: [] }, comments: spoofedAttemptFailed, models }).tier, 'standard');
+  assert.equal(routeTask({ issue: { title: 'Fix', labels: [] }, comments: spoofedAttemptFailed, models }).tier, 'primary');
   const legitimateAttemptFailed = [
     ...spoofedAttemptFailed,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T18:03:00Z', body: `${ATTEMPT_MARKER}:failed --> real worker failure` },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-01T18:03:00Z', body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> real worker failure` },
   ];
   assert.equal(countFailedAttempts(legitimateAttemptFailed), 1);
   assert.equal(extractFailedSummaries(legitimateAttemptFailed).length, 1);
@@ -569,14 +756,23 @@ test('diff-review: blocks OPFS bypass, gating expectFail tampering, test deletio
   assert.match(formatMarkdown(clean), /PASS/);
 });
 
-test('reconcile: tracks Project In progress issues, 2-failure circuit breakers, merge-ready PRs, and red main without V1 labels', () => {
+test('reconcile: tracks Project In progress issues, stage-aware circuit breakers, merge-ready PRs, and red main without V1 labels', () => {
   const nowMs = Date.parse('2026-11-30T06:00:00Z');
   const res = reconcileState({
     openIssues: [
-      { number: 1577, projectStatus: 'In progress', updatedAt: '2026-11-30T05:55:00Z', failedAttempts: 0 },
-      { number: 1552, projectStatus: 'Backlog', updatedAt: '2026-11-30T05:00:00Z', failedAttempts: 0 },
-      { number: 1386, projectStatus: 'In review', updatedAt: '2026-11-30T05:50:00Z', failedAttempts: 2 },
-      { number: 1450, blocked: true, updatedAt: '2026-11-30T01:00:00Z', failedAttempts: 0 },
+      { number: 1577, projectStatus: 'In progress', updatedAt: '2026-11-30T05:55:00Z', comments: [] },
+      { number: 1552, projectStatus: 'Backlog', updatedAt: '2026-11-30T05:00:00Z', comments: [] },
+      {
+        number: 1386,
+        projectStatus: 'In review',
+        updatedAt: '2026-11-30T05:50:00Z',
+        comments: [
+          { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> fail 1` },
+          { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=judge --> fail 2` },
+          { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=judge --> fail 3` },
+        ],
+      },
+      { number: 1450, blocked: true, updatedAt: '2026-11-30T01:00:00Z', comments: [] },
     ],
     activeRuns: [
       { databaseId: 101, status: 'in_progress', displayTitle: 'agent-v2 issues #1577', jobs: [] },
@@ -692,6 +888,14 @@ test('reconcile: tracks Project In progress issues, 2-failure circuit breakers, 
                       author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
                       body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1610 (2222222bbbbb): err 2`,
                     },
+                    {
+                      author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' },
+                      body: `${ATTEMPT_MARKER}:pr-opened tier=slow --> PR updated by slow`,
+                    },
+                    {
+                      author: { __typename: 'Bot', login: 'oc-pm-for-signature-studio' },
+                      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1610 (3333333ccccc): err 3 after slow`,
+                    },
                   ],
                 },
               },
@@ -715,7 +919,7 @@ test('reconcile: tracks Project In progress issues, 2-failure circuit breakers, 
   assert.equal(liveMappedReconcile.summary.blockedIssues, 1);
   assert.deepEqual(liveMappedReconcile.summary.truncatedCommentsIssues, []);
   assert.deepEqual(liveMappedReconcile.summary.truncatedBlockedIssues, []);
-  assert.ok(liveMappedReconcile.actions.some((a) => a.kind === 'circuit-breaker-tripped' && a.issue === 1610 && a.failedAttempts === 2));
+  assert.ok(liveMappedReconcile.actions.some((a) => a.kind === 'circuit-breaker-tripped' && a.issue === 1610 && a.failedAttempts === 3));
 
   // GraphQL pagination truncation flags on blockedBy(first: 20) & comments(last: 100)
   const truncatedGql = mapGraphqlIssuesPages([
@@ -755,18 +959,24 @@ test('reconcile: tracks Project In progress issues, 2-failure circuit breakers, 
   assert.deepEqual(truncatedReconcile.summary.truncatedBlockedIssues, [1701]);
 });
 
-test('opencode-v2.jsonc & agent-policy.md: enforces Haiku-primary default, question:deny, read-only roles, Tier-2 blocks, and Crucible 7-day roadmap', () => {
+test('opencode-v2.jsonc & agent-policy.md: enforces L-113 2-variable model policy, question:deny, read-only roles, Tier-2 blocks, and Crucible 7-day roadmap', () => {
   const jsoncRaw = fs.readFileSync(path.join(repo, 'tools', 'harness-v2', 'opencode-v2.jsonc'), 'utf8');
   // Strip whole-line // comments without touching https:// inside quoted strings
   const stripped = jsoncRaw.replace(/^\s*\/\/.*$/gm, '');
   const cfg = JSON.parse(stripped);
 
-  assert.equal(cfg.default_agent, 'worker-standard');
-  assert.match(cfg.model, /claude-haiku-5-5/);
-  assert.match(cfg.agents['worker-standard'].model, /claude-haiku-5-5/);
-  assert.match(cfg.agents['worker-escalated'].model, /claude-sonnet-5-5/);
+  assert.equal(cfg.default_agent, 'worker');
+  assert.equal(cfg.model, '{env:OPENCODE_MODEL}');
+  assert.equal(cfg.agents.worker.model, '{env:OPENCODE_MODEL}');
+  assert.equal(cfg.agents['worker-slow'].model, '{env:OPENCODE_MODEL_SLOW}');
+  assert.equal(cfg.agents.intake.model, '{env:OPENCODE_MODEL}');
+  assert.equal(cfg.agents.reviewer.model, '{env:OPENCODE_MODEL}');
+  assert.equal(cfg.agents.watchdog.model, '{env:OPENCODE_MODEL}');
+  assert.equal(cfg.agents.title.model, '{env:OPENCODE_MODEL}');
+  assert.equal(cfg.agents.summary.model, '{env:OPENCODE_MODEL}');
+  assert.doesNotMatch(jsoncRaw, /Haiku|Sonnet|claude-haiku|claude-sonnet|worker-standard|worker-escalated|escalate-sonnet/i);
 
-  for (const agentName of ['worker-standard', 'worker-escalated', 'intake', 'reviewer', 'watchdog']) {
+  for (const agentName of ['worker', 'worker-slow', 'intake', 'reviewer', 'watchdog']) {
     const a = cfg.agents[agentName];
     assert.ok(a, `missing agent ${agentName}`);
     assert.ok(
@@ -795,7 +1005,9 @@ test('opencode-v2.jsonc & agent-policy.md: enforces Haiku-primary default, quest
 
   const policy = fs.readFileSync(path.join(repo, 'tools', 'harness-v2', 'agent-policy.md'), 'utf8');
   assert.match(policy, /Project Crucible/);
-  assert.match(policy, /Haiku 5\.5/);
+  assert.match(policy, /OPENCODE_MODEL/);
+  assert.match(policy, /OPENCODE_MODEL_SLOW/);
+  assert.doesNotMatch(policy, /Haiku 5\.5|Sonnet 5\.5|escalate-sonnet|worker-standard|worker-escalated/);
   assert.match(policy, /Tier 1/);
   assert.match(policy, /Tier 2/);
   assert.match(policy, /Tier 3/);
@@ -808,8 +1020,11 @@ test('opencode-v2.jsonc & agent-policy.md: enforces Haiku-primary default, quest
   const doc = fs.readFileSync(path.join(repo, 'docs', 'HARNESS_V2.md'), 'utf8');
   assert.match(doc, /Project Crucible/);
   assert.match(doc, /Composite Actions/);
-  assert.match(doc, /Haiku 5\.5/);
-  assert.match(doc, /## 5\..*Haiku-Primary/);
+  assert.match(doc, /OPENCODE_MODEL/);
+  assert.match(doc, /OPENCODE_MODEL_SLOW/);
+  assert.match(doc, /L-113/);
+  assert.doesNotMatch(doc, /Haiku 5\.5|Sonnet 5\.5|escalate-sonnet|worker-standard|worker-escalated/);
+  assert.match(doc, /## 5\..*L-113/);
   assert.match(doc, /## 6\..*GitHub-Hosted Team Runners/);
   assert.match(doc, /## 7\..*Crucible.*7-Day/);
   for (let d = 1; d <= 7; d++) {
@@ -1113,7 +1328,7 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
   const ok = validateReviewVerdict({ verdict: 'APPROVE', summary: 'Clean scoped change.', findings: [] });
   assert.equal(ok.ok, true);
   assert.equal(ok.verdict, 'APPROVE');
-  const md = formatReviewBody(ok, { headSha: 'abcdef1234567890', model: 'haiku' });
+  const md = formatReviewBody(ok, { headSha: 'abcdef1234567890', model: 'console-test/primary-model' });
   assert.match(md, /<!-- harness-v2:llm-review:abcdef123456 -->/);
   assert.match(md, /APPROVED/);
 
@@ -1166,8 +1381,12 @@ test('llm-review: extracts linked issue, fail-closed JSON validation, and forces
   assert.equal(truncatedApprove.ok, true);
   assert.equal(truncatedApprove.verdict, 'REQUEST_CHANGES');
 
-  // (e) read-only OpenCode config denies bash, webfetch, websearch, edit, question, external_directory
+  // (e) read-only OpenCode config denies bash, webfetch, websearch, edit, question, external_directory & validates model refs (incl. 2-slash OpenRouter IDs)
   const roCfg = buildReadOnlyOpenCodeConfig('reviewer', 'test/model');
+  const roOpenRouterCfg = buildReadOnlyOpenCodeConfig('reviewer', 'console-openrouter/openai/gpt-6.2-sol');
+  assert.equal(roOpenRouterCfg.model, 'console-openrouter/openai/gpt-6.2-sol');
+  assert.throws(() => buildReadOnlyOpenCodeConfig('reviewer', ''), /invalid OpenCode model reference/);
+  assert.throws(() => buildReadOnlyOpenCodeConfig('reviewer', 'bare-no-slash'), /invalid OpenCode model reference/);
   const deniedActions = new Set(roCfg.agents.reviewer.permissions.filter((p) => p.effect === 'deny').map((p) => p.action));
   for (const act of ['edit', 'bash', 'webfetch', 'websearch', 'question', 'task', 'external_directory']) {
     assert.ok(deniedActions.has(act), `read-only config must deny ${act}`);
@@ -1371,7 +1590,7 @@ test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays 
     fs.writeFileSync(rawPath, badText, 'utf8');
     const cli = spawnSync(
       process.execPath,
-      [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', rawPath, 'abcdef123456', 'haiku'],
+      [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', rawPath, 'abcdef123456', 'console-test/primary-model'],
       { cwd: repo, encoding: 'utf8' },
     );
     assert.equal(cli.status, 1);
@@ -1387,7 +1606,7 @@ test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays 
     fs.writeFileSync(longPath, longText, 'utf8');
     const longCli = spawnSync(
       process.execPath,
-      [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', longPath, 'abcdef123456', 'haiku'],
+      [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', longPath, 'abcdef123456', 'console-test/primary-model'],
       { cwd: repo, encoding: 'utf8' },
     );
     assert.equal(longCli.status, 1);
@@ -1422,7 +1641,7 @@ test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays 
       fs.writeFileSync(ambigPath, payload, 'utf8');
       const ambigCli = spawnSync(
         process.execPath,
-        [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', ambigPath, 'abcdef123456', 'haiku'],
+        [path.join(repo, 'tools/harness-v2/llm-review.mjs'), 'parse', ambigPath, 'abcdef123456', 'console-test/primary-model'],
         { cwd: repo, encoding: 'utf8' },
       );
       assert.equal(ambigCli.status, 1, `${label}: llm-review.mjs parse must exit 1`);
@@ -2039,7 +2258,7 @@ if (endpoint === 'graphql') {
   assert.equal(clipInstructionsTail(partialRows, 50), 'L-002\tcomplete_row_2\nL-003\tcomplete_row_3');
   assert.equal(clipInstructionsTail('L-001\tok', MAX_INSTRUCTIONS_CHARS), 'L-001\tok');
 
-  // buildPmPrompt sanitizes retired FL legacy tokens in planMd & instructionsTail so Haiku never copies them (L-104)
+  // buildPmPrompt sanitizes retired FL legacy tokens in planMd & instructionsTail so OPENCODE_MODEL never copies them (L-104)
   const legacyPlan = 'Use lift/target/release/fe-build extract, lift/out-app/bundle/raw/fl-Oz, fl-engine, and lift/runtime/fle_cpuid.c.';
   const legacyInst = 'L-098\t2026-11-30\tCheck fe-interp targets\nL-103\t2026-12-01\tReplace fe-build upload\nL-108\t2026-12-01\tkeep atomic replacement\n';
   assert.equal(sanitizePromptLegacyTokens(legacyPlan).includes('fe-build'), false);

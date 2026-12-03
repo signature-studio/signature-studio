@@ -1,50 +1,195 @@
 #!/usr/bin/env node
-// tools/harness-v2/model-router.mjs route | handoff | should-handoff
-// Deterministic Haiku-primary model-tier routing, 2-failure circuit breaker, and structured retry handoff generator.
-// Budget constraint (Project Crucible):
-// - Haiku 5.5 (`worker-standard` / `OPENCODE_MODEL`) carries 90%+ of implementation tokens on attempt 1
-//   (kept accurate via small scoped issues, fast incremental builds, unfakeable gates, and `.handoff.md`).
-// - Sonnet 5.5 (`escalated`) is strictly capped to single retry attempt 2 (with `.handoff.md`) or explicit
-//   `escalate-sonnet` label — NEVER default worker, NEVER sticky session, NEVER >2 blind retries.
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+// tools/harness-v2/model-router.mjs route | handoff | should-handoff | write-worker-config
+// Deterministic L-113 2-variable model routing (OPENCODE_MODEL primary; OPENCODE_MODEL_SLOW last-resort single-shot),
+// stage-aware failure & circuit-breaker accounting, worker OpenCode config writer, and structured retry handoff generator.
+// Strict 2-variable cost policy (L-113):
+// - ONLY OPENCODE_MODEL and OPENCODE_MODEL_SLOW are permitted as model variables.
+// - OPENCODE_MODEL handles 100% of initial attempts, human send-backs, and first retries.
+// - OPENCODE_MODEL_SLOW is strictly single-shot (max 1 per cycle) ONLY after OPENCODE_MODEL is definitively confirmed
+//   unable to complete the task (>=2 primary build/guard/diff-review failures, >=2 distinct-SHA LLM review rejections,
+//   or >=3 mixed substantive primary failures). Pre-agent infra and open-pr failures NEVER escalate to OPENCODE_MODEL_SLOW.
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REVIEW_BOT_LOGIN, isTrustedHumanActor } from './auto-merge-gate.mjs';
-import { BRIDGE_BOT_LOGIN, WORKER_BOT_LOGIN } from './constants.mjs';
+import { BRIDGE_BOT_LOGIN, MODEL_REF_RE, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
 
+export { MODEL_REF_RE, isValidModelRef };
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
+export const STATUS_IN_PROGRESS_MARKER = '<!-- harness-v2:status:in-progress -->';
+export const CIRCUIT_BREAKER_MARKER = '<!-- harness-v2:circuit-breaker -->';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
 export const LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v2:llm-review:changes-requested -->';
-export const MAX_FAILED_ATTEMPTS = 2;
 
-const FAST_TIER_LABELS = new Set(['docs', 'chore', 'copy', 'style']);
-const EXPLICIT_ESCALATION_LABELS = new Set(['escalate-sonnet', 'needs-sonnet']);
+export const PRIMARY_BUILD_FAILURE_THRESHOLD = 2;
+export const PRIMARY_REVIEW_FAILURE_THRESHOLD = 2;
+export const PRIMARY_TOTAL_FAILURE_THRESHOLD = 3;
+export const MAX_SLOW_FAILURES = 1;
+export const MAX_INFRA_FAILURES = 2;
+export const MAX_FAILED_ATTEMPTS = 3;
 
-export function countFailedAttempts(comments = []) {
-  if (!Array.isArray(comments)) return 0;
-  let count = 0;
+const ATTEMPT_PR_OPENED_RE = /<!--\s*harness-v2:attempt:pr-opened\s+tier=(primary|slow)\s*-->/;
+const ATTEMPT_FAILED_RE = /<!--\s*harness-v2:attempt:failed\s+tier=(primary|slow)\s+stage=(infra|agent|judge|export|open-pr|diff-review)\s*-->/;
+const INFRA_STAGES = new Set(['infra', 'open-pr']);
+const OPENCODE_POLICY_TEMPLATE_URL = new URL('./opencode-v2.jsonc', import.meta.url);
+
+export function loadTier2Policies() {
+  const raw = readFileSync(OPENCODE_POLICY_TEMPLATE_URL, 'utf8');
+  const stripped = raw.replace(/^\s*\/\/.*$/gm, '');
+  const parsed = JSON.parse(stripped);
+  if (!Array.isArray(parsed?.policies) || parsed.policies.length === 0) {
+    throw new Error('opencode-v2.jsonc must define non-empty Tier-2 policies');
+  }
+  return parsed.policies;
+}
+
+export function buildWorkerOpenCodeConfig(tier, models = {}) {
+  if (tier !== 'primary' && tier !== 'slow') {
+    throw new Error(`invalid worker model tier: ${JSON.stringify(tier)} (expected "primary" or "slow")`);
+  }
+  const primary = typeof models.primary === 'string' ? models.primary : '';
+  if (!isValidModelRef(primary)) {
+    throw new Error(`invalid OPENCODE_MODEL reference: ${JSON.stringify(models.primary)}`);
+  }
+  const slow = typeof models.slow === 'string' ? models.slow : '';
+  if (tier === 'slow' && !isValidModelRef(slow)) {
+    throw new Error(`invalid OPENCODE_MODEL_SLOW reference: ${JSON.stringify(models.slow)}`);
+  }
+  const workerModel = tier === 'slow' ? slow : primary;
+  return {
+    model: workerModel,
+    policies: loadTier2Policies(),
+    agents: {
+      worker: {
+        model: workerModel,
+        permissions: [{ action: 'question', resource: '*', effect: 'deny' }],
+      },
+      title: { model: primary },
+      summary: { model: primary },
+    },
+  };
+}
+
+export function analyzeAttemptHistory(comments = []) {
+  let primaryBuildFailures = 0;
+  let primaryReviewFailures = 0;
+  let primaryTotalFailures = 0;
+  let slowFailures = 0;
+  let slowSubstantiveAttempts = 0;
+  let infraFailures = 0;
+  let lastAttemptTier = 'primary';
+  let breakerCommentSeen = false;
   const seenReviewHeads = new Set();
-  for (const c of comments) {
-    const body = typeof c?.body === 'string' ? c.body : '';
-    const login = String(c?.user?.login ?? '');
-    if (body.includes(SENDBACK_MARKER) && login === BRIDGE_BOT_LOGIN) {
-      count = 0;
-      seenReviewHeads.clear();
-      continue;
-    }
-    if (body.includes(`${ATTEMPT_MARKER}:failed`) && login === WORKER_BOT_LOGIN) count++;
-    else if (body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER) && login === REVIEW_BOT_LOGIN) {
-      const m = /PR #(\d+) \(([0-9a-f]{7,40})\)/.exec(body);
-      if (m) {
-        const key = `${m[1]}:${m[2]}`;
-        if (seenReviewHeads.has(key)) continue;
-        seenReviewHeads.add(key);
+
+  if (Array.isArray(comments)) {
+    for (const c of comments) {
+      const body = typeof c?.body === 'string' ? c.body : '';
+      const login = String(c?.user?.login ?? '');
+
+      if (login === BRIDGE_BOT_LOGIN && body.includes(SENDBACK_MARKER)) {
+        primaryBuildFailures = 0;
+        primaryReviewFailures = 0;
+        primaryTotalFailures = 0;
+        slowFailures = 0;
+        slowSubstantiveAttempts = 0;
+        infraFailures = 0;
+        lastAttemptTier = 'primary';
+        breakerCommentSeen = false;
+        seenReviewHeads.clear();
+        continue;
       }
-      count++;
+
+      if (login === WORKER_BOT_LOGIN) {
+        if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
+          breakerCommentSeen = true;
+          continue;
+        }
+        if (body.startsWith(STATUS_IN_PROGRESS_MARKER)) {
+          const tm = /\btier[= ](primary|slow)\b/.exec(body);
+          if (tm) lastAttemptTier = tm[1];
+          continue;
+        }
+        const prOpenedMatch = ATTEMPT_PR_OPENED_RE.exec(body);
+        if (prOpenedMatch) {
+          const tier = prOpenedMatch[1];
+          if (tier === 'slow') slowSubstantiveAttempts++;
+          lastAttemptTier = tier;
+          continue;
+        }
+        const failedMatch = ATTEMPT_FAILED_RE.exec(body);
+        if (failedMatch) {
+          const tier = failedMatch[1];
+          const stage = failedMatch[2];
+          if (INFRA_STAGES.has(stage)) {
+            infraFailures++;
+            if (tier === 'slow' && stage === 'open-pr') {
+              slowSubstantiveAttempts++;
+            }
+          } else if (tier === 'slow') {
+            slowFailures++;
+            slowSubstantiveAttempts++;
+          } else {
+            primaryBuildFailures++;
+            primaryTotalFailures++;
+          }
+          lastAttemptTier = tier;
+          continue;
+        }
+      }
+
+      if (login === REVIEW_BOT_LOGIN && body.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER)) {
+        const m = /PR #(\d+) \(([0-9a-f]{7,40})\)/.exec(body);
+        if (m) {
+          const key = `${m[1]}:${m[2]}`;
+          if (seenReviewHeads.has(key)) continue;
+          seenReviewHeads.add(key);
+        }
+        if (lastAttemptTier === 'slow') {
+          slowFailures++;
+        } else {
+          primaryReviewFailures++;
+          primaryTotalFailures++;
+        }
+      }
     }
   }
-  return count;
+
+  const failedAttempts = primaryTotalFailures + slowFailures;
+  const confirmedPrimaryUnable =
+    primaryBuildFailures >= PRIMARY_BUILD_FAILURE_THRESHOLD ||
+    primaryReviewFailures >= PRIMARY_REVIEW_FAILURE_THRESHOLD ||
+    primaryTotalFailures >= PRIMARY_TOTAL_FAILURE_THRESHOLD;
+
+  let breakerReason = '';
+  if (slowFailures >= MAX_SLOW_FAILURES) {
+    breakerReason = `circuit-breaker: OPENCODE_MODEL_SLOW single-shot failed (${slowFailures} >= ${MAX_SLOW_FAILURES}); moved to In review — decompose task instead of retrying OPENCODE_MODEL_SLOW`;
+  } else if (infraFailures >= MAX_INFRA_FAILURES) {
+    breakerReason = `circuit-breaker: ${infraFailures} infra/open-pr failures reached limit (${MAX_INFRA_FAILURES}); halted without escalating to OPENCODE_MODEL_SLOW`;
+  } else if (breakerCommentSeen) {
+    breakerReason = 'circuit-breaker: already tripped in current cycle; awaiting human send-back before retrying';
+  } else if (confirmedPrimaryUnable && slowSubstantiveAttempts >= 1) {
+    breakerReason = `circuit-breaker: OPENCODE_MODEL exhausted (${primaryBuildFailures} build, ${primaryReviewFailures} review) and OPENCODE_MODEL_SLOW single-shot already used in this cycle`;
+  }
+
+  return {
+    failedAttempts,
+    primaryBuildFailures,
+    primaryReviewFailures,
+    primaryTotalFailures,
+    slowFailures,
+    slowSubstantiveAttempts,
+    infraFailures,
+    lastAttemptTier,
+    breakerCommentSeen,
+    confirmedPrimaryUnable,
+    breakerTripped: Boolean(breakerReason),
+    breakerReason,
+  };
+}
+
+export function countFailedAttempts(comments = []) {
+  return analyzeAttemptHistory(comments).failedAttempts;
 }
 
 export function formatPrReviewExcerpt(cleanedBody, maxLines = 40, maxChars = 3500) {
@@ -134,6 +279,8 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
 
 export function shouldGenerateHandoff({ attempts = 0, comments = [], prReviews = [] } = {}) {
   if (Number(attempts) > 0) return true;
+  const history = analyzeAttemptHistory(comments);
+  if (history.failedAttempts > 0 || history.infraFailures > 0) return true;
   return extractReviewFeedback(comments, prReviews).length > 0;
 }
 
@@ -143,7 +290,7 @@ export function extractFailedSummaries(comments = []) {
   for (const c of comments) {
     const body = typeof c?.body === 'string' ? c.body : '';
     const login = String(c?.user?.login ?? '');
-    if (login === WORKER_BOT_LOGIN && body.includes(`${ATTEMPT_MARKER}:failed`)) {
+    if (login === WORKER_BOT_LOGIN && ATTEMPT_FAILED_RE.test(body)) {
       out.push({
         createdAt: c.created_at ?? '',
         excerpt: body.split('\n').slice(0, 14).join('\n').slice(0, 1200),
@@ -165,59 +312,65 @@ export function detectLayer(issue = {}) {
   return 'harness';
 }
 
-export function routeTask({ issue = {}, comments = [], models = {}, maxAttempts = MAX_FAILED_ATTEMPTS } = {}) {
-  const labels = new Set((issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)).filter(Boolean));
-  const failedAttempts = countFailedAttempts(comments);
+export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
+  const history = analyzeAttemptHistory(comments);
   const layer = detectLayer(issue);
+  const primary = typeof models.primary === 'string' ? models.primary : '';
+  const slow = typeof models.slow === 'string' ? models.slow : '';
 
-  if (failedAttempts >= maxAttempts) {
+  const stats = {
+    layer,
+    failedAttempts: history.failedAttempts,
+    primaryBuildFailures: history.primaryBuildFailures,
+    primaryReviewFailures: history.primaryReviewFailures,
+    primaryTotalFailures: history.primaryTotalFailures,
+    slowFailures: history.slowFailures,
+    infraFailures: history.infraFailures,
+    maxAttempts: MAX_FAILED_ATTEMPTS,
+  };
+
+  if (history.breakerTripped) {
     return {
       action: 'escalate-split',
-      tier: 'escalated',
-      model: models.escalated ?? models.standard ?? '',
-      layer,
-      failedAttempts,
-      maxAttempts,
-      budgetNote: 'circuit-breaker tripped; decompose issue before retrying',
-      reason: `circuit-breaker: ${failedAttempts} failed attempts reached limit (${maxAttempts}); moved to In review — decompose task instead of blind retries`,
+      tier: history.slowFailures >= MAX_SLOW_FAILURES ? 'slow' : 'primary',
+      model: '',
+      ...stats,
+      budgetNote: 'circuit-breaker tripped; decompose issue or inspect root cause before retrying',
+      reason: history.breakerReason,
     };
   }
 
-  // Haiku-primary budget: attempt 1 defaults to `standard` (Haiku 5.5, 90%+ of coding tokens).
-  // Sonnet (`escalated`) is reserved strictly for attempt 2 with `.handoff.md` or explicit `escalate-sonnet`.
-  let tier = 'standard';
-  let reason = `Haiku-primary standard tier (${layer} attempt 1)`;
-  let budgetNote = 'Haiku-primary standard budget (scoped diff, fail fast if blocked)';
-
-  if (failedAttempts > 0) {
-    tier = 'escalated';
-    reason = `escalated to capped Sonnet tier after ${failedAttempts} prior failure(s) with .handoff.md`;
-    budgetNote = 'CAPPED Sonnet retry budget (read .handoff.md first, target root cause in minimal turns, <=45m)';
-  } else if ([...labels].some((l) => EXPLICIT_ESCALATION_LABELS.has(l))) {
-    tier = 'escalated';
-    reason = 'explicit escalate-sonnet label (capped Sonnet budget)';
-    budgetNote = 'CAPPED Sonnet budget (explicit escalation, minimal focused turns, <=45m)';
-  } else if (labels.size > 0 && [...labels].every((l) => FAST_TIER_LABELS.has(l))) {
-    tier = 'fast';
-    reason = 'Haiku fast tier for mechanical/docs-only scoped task';
-    budgetNote = 'Haiku fast budget (docs/chore scoped edit)';
+  if (history.confirmedPrimaryUnable) {
+    if (!isValidModelRef(primary)) {
+      throw new Error(`invalid OPENCODE_MODEL reference: ${JSON.stringify(models.primary)}`);
+    }
+    if (!isValidModelRef(slow)) {
+      throw new Error(`invalid OPENCODE_MODEL_SLOW reference: ${JSON.stringify(models.slow)}`);
+    }
+    return {
+      action: 'run',
+      tier: 'slow',
+      model: slow,
+      ...stats,
+      budgetNote: 'LAST-RESORT OPENCODE_MODEL_SLOW single-shot (read .handoff.md first, resolve exact root cause in minimal turns)',
+      reason: `confirmed OPENCODE_MODEL unable to continue (${history.primaryBuildFailures} build, ${history.primaryReviewFailures} review, ${history.primaryTotalFailures} total failures); single-shot escalation to OPENCODE_MODEL_SLOW`,
+    };
   }
 
-  const resolvedModel = tier === 'fast'
-    ? (models.fast || models.standard || '')
-    : tier === 'escalated'
-      ? (models.escalated || models.standard || '')
-      : (models.standard || models.fast || '');
+  if (!isValidModelRef(primary)) {
+    throw new Error(`invalid OPENCODE_MODEL reference: ${JSON.stringify(models.primary)}`);
+  }
 
+  const attemptNum = history.failedAttempts + 1;
   return {
     action: 'run',
-    tier,
-    model: resolvedModel,
-    layer,
-    failedAttempts,
-    maxAttempts,
-    budgetNote,
-    reason,
+    tier: 'primary',
+    model: primary,
+    ...stats,
+    budgetNote: 'OPENCODE_MODEL primary budget (scoped diff, fail fast if blocked)',
+    reason: attemptNum === 1
+      ? `OPENCODE_MODEL primary tier (${layer} attempt 1)`
+      : `OPENCODE_MODEL primary retry (attempt ${attemptNum} with .handoff.md; ${history.primaryBuildFailures} build, ${history.primaryReviewFailures} review failures)`,
   };
 }
 
@@ -226,7 +379,7 @@ export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary 
     `# Structured Handoff — Issue #${issueNumber} (Attempt ${attempt}, tier: ${tier})`,
     '',
     'Read this BEFORE editing any files. Do NOT repeat previously failed hypotheses.',
-    'Budget rule: If running on escalated Sonnet tier, resolve the exact root cause in minimal turns and commit cleanly.',
+    'Budget rule: If running on last-resort `OPENCODE_MODEL_SLOW` (`slow` tier), resolve the exact root cause in minimal turns and commit cleanly (single-shot cap).',
     '',
     '## Failure Summary from Previous Attempt',
     failReason ? failReason.trim().slice(0, 2000) : '(none recorded)',
@@ -265,17 +418,29 @@ function main(argv) {
       issue,
       comments,
       models: {
-        fast: process.env.HARNESS_MODEL_FAST || process.env.OPENCODE_MODEL || '',
-        standard: process.env.HARNESS_MODEL_STANDARD || process.env.OPENCODE_MODEL || '',
-        escalated: process.env.HARNESS_MODEL_ESCALATED || process.env.OPENCODE_MODEL || '',
+        primary: process.env.OPENCODE_MODEL || '',
+        slow: process.env.OPENCODE_MODEL_SLOW || '',
       },
-      maxAttempts: Number(process.env.HARNESS_MAX_ATTEMPTS || MAX_FAILED_ATTEMPTS),
     });
     process.stdout.write(`${JSON.stringify(decision)}\n`);
     return 0;
   }
+  if (cmd === 'write-worker-config') {
+    const [tier, outPath] = rest;
+    if (!tier || !outPath) {
+      process.stderr.write('usage: model-router.mjs write-worker-config TIER OUT_PATH\n');
+      return 2;
+    }
+    const cfg = buildWorkerOpenCodeConfig(tier, {
+      primary: process.env.OPENCODE_MODEL || '',
+      slow: process.env.OPENCODE_MODEL_SLOW || '',
+    });
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${JSON.stringify(cfg)}\n`, 'utf8');
+    return 0;
+  }
   if (cmd === 'handoff') {
-    const [issueNumber = '0', attempt = '2', tier = 'escalated', commentsFile = '', prReviewsFile = ''] = rest;
+    const [issueNumber = '0', attempt = '2', tier = 'primary', commentsFile = '', prReviewsFile = ''] = rest;
     const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
     const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
     const failedText = extractFailedSummaries(comments).map((s) => `### Failed Attempt (${s.createdAt})\n${s.excerpt}`).join('\n\n');
@@ -299,7 +464,7 @@ function main(argv) {
     process.stdout.write(`${shouldGenerateHandoff({ comments, prReviews })}\n`);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON]\n');
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON]\n');
   return 2;
 }
 

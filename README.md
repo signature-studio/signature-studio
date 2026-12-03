@@ -11,6 +11,6 @@ FL Studio(Windows 版)のエンジンを x86-64 から C / wasm へ変換し、�
 | `driver/` | 駆動（閾値補充・生成器・タスク本文・キューの状態） |
 | `queue/` | 閾値、生成器の入力と型、手動で作成したタスク |
 | `ledger/` | 依頼者の指示一覧 |
-| `opencode.jsonc` | エージェントの設定（作業者は Haiku 5.5、監査・受付は Sonnet 5.5） |
+| `tools/harness-v2/opencode-v2.jsonc` | エージェントの設定テンプレート（`OPENCODE_MODEL` が既定、`OPENCODE_MODEL_SLOW` は継続不能確定時のみの単発フォールバック） |
 
 駆動は `.github/workflows/agent.yml` の fill です（`driver/fill.sh`）。キューは Issues です。

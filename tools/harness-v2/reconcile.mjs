@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // tools/harness-v2/reconcile.mjs [--json] [--snapshot FILE]
-// Stateless read-only Reconciler inspecting open PRs, active runs, 2-failure circuit breakers, and main health in <3s.
+// Stateless read-only Reconciler inspecting open PRs, active runs, circuit breakers, and main health in <3s.
 // All issue state transitions live in GitHub Project #3 + pm-work/project-bridge (zero V1 labels).
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { countFailedAttempts, MAX_FAILED_ATTEMPTS } from './model-router.mjs';
+import { analyzeAttemptHistory } from './model-router.mjs';
 
 const MAIN_WORKFLOWS = ['engine-build', 'app-ci'];
 
@@ -18,7 +18,6 @@ export function selectMainPushRuns(runs = []) {
 
 export function reconcileState(snapshot, opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
-  const maxAttempts = opts.maxAttempts ?? MAX_FAILED_ATTEMPTS;
 
   const activeIssueNumbers = new Set();
   for (const run of snapshot.activeRuns ?? []) {
@@ -38,18 +37,18 @@ export function reconcileState(snapshot, opts = {}) {
   const blockedCount = (snapshot.openIssues ?? []).filter((i) => i.blocked).length;
 
   for (const issue of snapshot.openIssues ?? []) {
-    const failedAttempts = issue.failedAttempts ?? countFailedAttempts(issue.comments ?? []);
+    const history = analyzeAttemptHistory(issue.comments ?? []);
     if (issue.commentsTruncated) truncatedCommentsIssues.push(issue.number);
     if (issue.blockedTruncated) truncatedBlockedIssues.push(issue.number);
     if (issue.projectStatus === 'In progress' || activeIssueNumbers.has(issue.number)) {
       inProgressIssues.push(issue.number);
     }
-    if (failedAttempts >= maxAttempts) {
+    if (history.breakerTripped) {
       actions.push({
         kind: 'circuit-breaker-tripped',
         issue: issue.number,
-        failedAttempts,
-        reason: `circuit breaker: ${failedAttempts} failed attempts >= ${maxAttempts}`,
+        failedAttempts: history.failedAttempts,
+        reason: history.breakerReason,
       });
     }
   }

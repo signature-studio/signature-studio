@@ -1,6 +1,6 @@
-# Harness V2 Autonomous Agent Workflow (Project-driven, isolated credentials, Haiku-primary budget, zero direct push to main)
+# Harness V2 Autonomous Agent Workflow (Project-driven, isolated credentials, L-113 2-model policy, zero direct push to main)
 # Strict Policy: issue_comment only (Project #3 via project-bridge App; zero state labels or /retry), 100% 40-char SHA-pinned actions.lock + Composite Actions.
-# Budget: Haiku 5.5 carries 90%+ of coding tokens; Sonnet 5.5 strictly capped to retry-2 / explicit escalation.
+# L-113 Model Policy: OPENCODE_MODEL handles ~100% of runs; OPENCODE_MODEL_SLOW is strictly single-shot last-resort ONLY when OPENCODE_MODEL is confirmed unable to continue.
 # Untrusted `worker` job has ZERO GH_APP_PEM / botid / R2_ARTIFACT_* credentials, read-only GitHub perms, and job-only `id-token: write` (OIDC env wiped via `exec env -u` on every step outside `setup-opencode`).
 # Isolated `open-pr` job uses `oc-worker-for-signature-studio` (`pull_requests: write`) to push `agent/issue-<N>` only.
 name: agent-v2
@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   select-and-route:
-    name: Select target, route model tier & check 2-failure breaker
+    name: Select target, route model & check circuit breaker
     if: "github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- project-bridge:run')"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 26
-      - name: Select eligible issues, apply Haiku-primary routing & signal In progress
+      - name: Select eligible issues, apply L-113 model routing & signal In progress
         id: route
         env:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
@@ -53,23 +53,20 @@ jobs:
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          HARNESS_MODEL_FAST: ${{ vars.HARNESS_MODEL_FAST || vars.OPENCODE_MODEL }}
-          HARNESS_MODEL_STANDARD: ${{ vars.HARNESS_MODEL_STANDARD || vars.OPENCODE_MODEL }}
-          HARNESS_MODEL_ESCALATED: ${{ vars.HARNESS_MODEL_ESCALATED || vars.OPENCODE_MODEL }}
+          OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+          OPENCODE_MODEL_SLOW: ${{ vars.OPENCODE_MODEL_SLOW }}
         run: |
           . tools/harness-v2/mint-app-token.sh
-          sel=$(node tools/select-targets.mjs select)
-          targets=$(jq -c .targets <<<"$sel")
-          eligible="[]"
-          routes="{}"
-          halted="[]"
+          sel=$(node tools/select-targets.mjs select); targets=$(jq -c .targets <<<"$sel")
+          eligible="[]"; routes="{}"; halted="[]"
           for n in $(jq -r '.[]' <<<"$targets"); do
             gh api "repos/$GH_REPO/issues/$n" > "$RUNNER_TEMP/issue-$n.json"
             gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments-$n.json"
             dec=$(node tools/harness-v2/model-router.mjs route "$RUNNER_TEMP/issue-$n.json" "$RUNNER_TEMP/comments-$n.json")
             action=$(jq -r .action <<<"$dec")
             if [ "$action" = "escalate-split" ]; then
-              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:circuit-breaker --> Circuit breaker tripped (>=2 failed attempts). Moved to In review; update Project Status to In progress or comment on this issue to send back."
+              reason=$(jq -r .reason <<<"$dec")
+              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:circuit-breaker --> Circuit breaker tripped (${reason#circuit-breaker: }). Moved to In review; update Project Status to In progress or comment on this issue to send back."
               halted=$(jq -c --argjson n "$n" '. + [$n]' <<<"$halted")
             else
               eligible=$(jq -c --argjson n "$n" '. + [$n]' <<<"$eligible")
@@ -86,9 +83,7 @@ jobs:
             attempt=$(( $(jq -r --arg k "$n" '.[$k].failedAttempts' <<<"$routes") + 1 ))
             gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:status:in-progress --> Worker started (attempt $attempt, tier $tier). Run: $RUN_URL"
           done
-          echo "claimed=$claimed" >> "$GITHUB_OUTPUT"
-          echo "routes=$routes" >> "$GITHUB_OUTPUT"
-          echo "halted=$halted" >> "$GITHUB_OUTPUT"
+          printf 'claimed=%s\nroutes=%s\nhalted=%s\n' "$claimed" "$routes" "$halted" >> "$GITHUB_OUTPUT"
 
   worker:
     name: Worker #${{ matrix.issue }} (Isolated, Zero Push Credentials)
@@ -129,16 +124,12 @@ jobs:
           jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/task.md"
           jq -r '.title' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/out/title.txt"
           route=$(jq -c --arg k "$ISSUE" '.[$k]' <<<"$ROUTE_JSON")
-          model=$(jq -r '.model' <<<"$route")
           tier=$(jq -r '.tier' <<<"$route")
           layer=$(jq -r '.layer' <<<"$route")
           attempts=$(jq -r '.failedAttempts' <<<"$route")
           budget=$(jq -r '.budgetNote // ""' <<<"$route")
-          echo "model=$model" >> "$GITHUB_OUTPUT"
-          echo "tier=$tier" >> "$GITHUB_OUTPUT"
-          echo "layer=$layer" >> "$GITHUB_OUTPUT"
-          echo "attempt=$((attempts + 1))" >> "$GITHUB_OUTPUT"
-          echo "budget=$budget" >> "$GITHUB_OUTPUT"
+          printf 'tier=%s\nlayer=%s\nattempt=%s\nbudget=%s\n' "$tier" "$layer" "$((attempts + 1))" "$budget" >> "$GITHUB_OUTPUT"
+          printf '{"stage":"infra"}\n' > "$RUNNER_TEMP/out/meta.json"
           git config user.name "signature-studio-worker[bot]"
           git config user.email "signature-studio-worker[bot]@users.noreply.github.com"
           git config commit.gpgsign false
@@ -176,15 +167,17 @@ jobs:
       - uses: $/.github/actions/setup-opencode
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
-      - name: Configure routed model tier
+      - name: Configure routed model tier (L-113)
         env:
-          ROUTED_MODEL: ${{ steps.prep.outputs.model }}
+          ROUTED_TIER: ${{ steps.prep.outputs.tier }}
+          OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+          OPENCODE_MODEL_SLOW: ${{ vars.OPENCODE_MODEL_SLOW }}
         run: |
-          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; mkdir -p .opencode
-          printf '{"model":"%s","agents":{"worker":{"model":"%s","permissions":[{"action":"question","resource":"*","effect":"deny"}]},"title":{"model":"%s"},"summary":{"model":"%s"}}}\n' "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" "$ROUTED_MODEL" > .opencode/opencode.jsonc
+          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
+          node tools/harness-v2/model-router.mjs write-worker-config "$ROUTED_TIER" .opencode/opencode.jsonc
       - name: Run worker agent (fail fast on crash; zero secrets on disk)
         run: |
-          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; trap 'rm -rf .opencode .handoff.md; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
+          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; ran=0; trap 'rm -rf .opencode .handoff.md; [ "$ran" = "1" ] && printf "{\"stage\":\"agent\"}\n" > "$RUNNER_TEMP/out/meta.json" || true; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
           {
             cat AGENTS.md
             printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"
@@ -194,7 +187,7 @@ jobs:
               cat .handoff.md
             fi
           } > "$RUNNER_TEMP/prompt.md"
-          rc=0
+          rc=0; ran=1; printf '{"stage":"agent"}\n' > "$RUNNER_TEMP/out/meta.json"
           env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" || rc=$?
           rm -rf .opencode .handoff.md
           if [ "$rc" -ne 0 ] && git diff --quiet origin/main...HEAD; then
@@ -203,12 +196,12 @@ jobs:
           fi
       - name: Fast pre-PR guard & diff-review (zero duplicate WASM rebuild)
         run: |
-          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -o pipefail
+          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -o pipefail; printf '{"stage":"judge"}\n' > "$RUNNER_TEMP/out/meta.json"
           JUDGE_SKIP_REBUILD=1 bash guard/judge.sh origin/main "$RUNNER_TEMP/task-accept.md" 2>&1 | tee "$RUNNER_TEMP/out/judge.txt"
           node tools/harness-v2/diff-review.mjs --base origin/main --head HEAD --spec "$RUNNER_TEMP/task.md" --strict | tee "$RUNNER_TEMP/out/diff-review.md"
       - name: Export clean PR patch artifact
         run: |
-          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; git diff --binary origin/main...HEAD > "$RUNNER_TEMP/out/pr.patch"
+          [ -z "${OPENCODE_API_KEY+x}${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u OPENCODE_API_KEY -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; printf '{"stage":"export"}\n' > "$RUNNER_TEMP/out/meta.json"; git diff --binary origin/main...HEAD > "$RUNNER_TEMP/out/pr.patch"
           test -s "$RUNNER_TEMP/out/pr.patch" || { echo "worker: empty diff"; exit 1; }
           git rev-parse origin/main > "$RUNNER_TEMP/out/base-sha.txt"
       - name: Redact report & upload PR patch artifact
@@ -362,6 +355,7 @@ jobs:
       contents: read
     env:
       CLAIMED: ${{ needs.select-and-route.outputs.claimed }}
+      ROUTES_JSON: ${{ needs.select-and-route.outputs.routes }}
       GH_REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       WORKER_RES: ${{ needs.worker.result }}
@@ -385,15 +379,17 @@ jobs:
         run: |
           . tools/harness-v2/mint-app-token.sh
           for n in $(jq -r '.[]' <<<"$CLAIMED"); do
+            tier=$(jq -r --arg k "$n" '.[$k].tier // "primary"' <<<"$ROUTES_JSON"); case "$tier" in primary|slow) ;; *) tier=primary ;; esac
             if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" = "success" ]; then
-              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:pr-opened --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL"
+              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:pr-opened tier=$tier --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL"
             else
+              stage=$(jq -r '.stage // "infra"' "$RUNNER_TEMP/artifacts/agent-v2-$n/meta.json" 2>/dev/null || echo infra)
+              if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" != "success" ]; then stage="open-pr"; elif [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" != "success" ]; then stage="diff-review"; fi
+              case "$stage" in infra|agent|judge|export|open-pr|diff-review) ;; *) stage=agent ;; esac
               diag=""
               for f in "$RUNNER_TEMP/artifacts/agent-v2-$n/judge.txt" "$RUNNER_TEMP/artifacts/agent-v2-$n/diff-review.md"; do
-                if [ -s "$f" ]; then
-                  diag="${diag}"$'\n\n'"### $(basename "$f")"$'\n```text\n'"$(tail -n 20 "$f")"$'\n```'
-                fi
+                if [ -s "$f" ]; then diag="${diag}"$'\n\n'"### $(basename "$f")"$'\n```text\n'"$(tail -n 20 "$f")"$'\n```'; fi
               done
-              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:failed --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES). Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL${diag}"
+              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:failed tier=$tier stage=$stage --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES, tier=$tier, stage=$stage). Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL${diag}"
             fi
           done

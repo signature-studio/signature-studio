@@ -206,11 +206,11 @@ test('project-bridge rules: Ready starts, In progress/comment sends back, finish
   assert.deepEqual(matchRules('issue_comment', startedComment).map((r) => r.name), ['agent-started-in-progress']);
 
   const finishedComment = structuredClone(startedComment);
-  finishedComment.comment.body = '<!-- harness-v2:attempt:pr-opened --> PR opened';
+  finishedComment.comment.body = '<!-- harness-v2:attempt:pr-opened tier=primary --> PR opened';
   assert.deepEqual(matchRules('issue_comment', finishedComment).map((r) => r.name), ['agent-finished-in-review']);
 
   const failedComment = structuredClone(startedComment);
-  failedComment.comment.body = '<!-- harness-v2:attempt:failed --> Pipeline blocked';
+  failedComment.comment.body = '<!-- harness-v2:attempt:failed tier=primary stage=agent --> Pipeline blocked';
   assert.deepEqual(matchRules('issue_comment', failedComment).map((r) => r.name), ['agent-finished-in-review']);
 
   const breakerComment = structuredClone(startedComment);
@@ -540,7 +540,7 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         comments: [
           {
             author: { __typename: 'Bot', login: BRIDGE_CONFIG.workerBotLogin },
-            body: '<!-- harness-v2:attempt:pr-opened --> PR',
+            body: '<!-- harness-v2:attempt:pr-opened tier=primary --> PR',
           },
         ],
       }),
@@ -973,7 +973,7 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
           comments: [
             {
               author: { __typename: 'Bot', login: BRIDGE_CONFIG.workerBotLogin },
-              body: '<!-- harness-v2:attempt:pr-opened --> PR',
+              body: '<!-- harness-v2:attempt:pr-opened tier=primary --> PR',
             },
           ],
         }),
@@ -1571,11 +1571,12 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
   assert.equal(reason({ state: 'open', type: { name: 'Task' }, labels: [] }, { openBlockers: 0, subIssues: 0 }), '');
   assert.match(reason({ state: 'open', type: { name: 'Task' }, labels: [] }, { openBlockers: 1, subIssues: 0 }), /blocked by/);
 
+  const models = { primary: 'console-test/primary-model', slow: 'console-openrouter/openai/gpt-6.2-sol' };
   const llmBounce1 = [
-    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened --> PR opened' },
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened tier=primary --> PR opened' },
     {
       user: { type: 'Bot', login: BRIDGE_CONFIG.reviewBotLogin },
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608: add test`,
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (1111111aaaaa): add test`,
     },
     { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER },
   ];
@@ -1583,34 +1584,68 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
   const llmRetry = routeTask({
     issue: { title: 'Fix DPI', labels: [] },
     comments: llmBounce1,
-    models: { fast: 'haiku', standard: 'haiku', escalated: 'sonnet' },
+    models,
   });
   assert.equal(llmRetry.action, 'run');
-  assert.equal(llmRetry.tier, 'escalated');
-  assert.equal(llmRetry.model, 'sonnet');
+  assert.equal(llmRetry.tier, 'primary');
+  assert.equal(llmRetry.model, models.primary);
 
   const llmBounce2 = [
     ...llmBounce1,
-    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened --> PR updated' },
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened tier=primary --> PR updated' },
     {
       user: { type: 'Bot', login: BRIDGE_CONFIG.reviewBotLogin },
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608: still broken`,
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (2222222bbbbb): still broken`,
     },
     { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER },
   ];
   assert.equal(countFailedAttempts(llmBounce2), 2);
+  const llmSlow = routeTask({
+    issue: { title: 'Fix DPI', labels: [] },
+    comments: llmBounce2,
+    models,
+  });
+  assert.equal(llmSlow.action, 'run');
+  assert.equal(llmSlow.tier, 'slow');
+  assert.equal(llmSlow.model, models.slow);
+
+  const llmBounce3AfterSlow = [
+    ...llmBounce2,
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened tier=slow --> PR updated by slow' },
+    {
+      user: { type: 'Bot', login: BRIDGE_CONFIG.reviewBotLogin },
+      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (3333333ccccc): still broken after slow`,
+    },
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER },
+  ];
+  assert.equal(countFailedAttempts(llmBounce3AfterSlow), 3);
   assert.equal(
     routeTask({
       issue: { title: 'Fix DPI', labels: [] },
-      comments: llmBounce2,
-      models: { fast: 'haiku', standard: 'haiku', escalated: 'sonnet' },
+      comments: llmBounce3AfterSlow,
+      models,
     }).action,
     'escalate-split',
   );
 
+  const resetAfterSlow = [
+    ...llmBounce3AfterSlow,
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER },
+  ];
+  assert.equal(countFailedAttempts(resetAfterSlow), 0);
+  const routedAfterSlow = routeTask({
+    issue: { title: 'Fix DPI', labels: [] },
+    comments: resetAfterSlow,
+    models,
+  });
+  assert.equal(routedAfterSlow.action, 'run');
+  assert.equal(routedAfterSlow.tier, 'primary');
+  assert.equal(routedAfterSlow.model, models.primary);
+
   const commentsAfterSendback = [
-    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 1' },
-    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed --> fail 2' },
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed tier=primary stage=agent --> fail 1' },
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed tier=primary stage=judge --> fail 2' },
+    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:failed tier=slow stage=judge --> fail 3' },
     { user: { type: 'User', login: 'pycabbage' }, author_association: 'CONTRIBUTOR', body: 'DPI 計算の式を修正してください', created_at: '2026-12-01T16:00:00Z' },
     { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER },
   ];
@@ -1618,9 +1653,11 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
   const routed = routeTask({
     issue: { title: 'Fix DPI', labels: [] },
     comments: commentsAfterSendback,
-    models: { fast: 'haiku', standard: 'haiku', escalated: 'sonnet' },
+    models,
   });
   assert.equal(routed.action, 'run');
+  assert.equal(routed.tier, 'primary');
+  assert.equal(routed.model, models.primary);
   const feedback = extractReviewFeedback(commentsAfterSendback);
   assert.equal(feedback.length, 1);
   assert.equal(feedback[0].author, 'pycabbage');
