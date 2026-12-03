@@ -19,6 +19,9 @@ import {
   CIRCUIT_BREAKER_MARKER,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
   LLM_SENDBACK_MARKER,
+  MAX_CI_FAILURE_RETRIES,
+  MAX_CONFLICT_RETRIES,
+  MERGE_CONFLICT_MARKER,
   SENDBACK_MARKER,
   STATUS_IN_PROGRESS_MARKER,
   analyzeAttemptHistory,
@@ -254,6 +257,48 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   assert.equal(afterInfra2.infraFailures, 2);
   assert.equal(afterInfra2.model, '');
 
+  const wb = (body) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body });
+  const bb = (body) => ({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body });
+  const rt = (comments, title = 'Merge conflict') => routeTask({ issue: { title, labels: [] }, comments, models });
+
+  // Merge-conflict retries are excluded from substantive failures and OPENCODE_MODEL_SLOW escalation (capped at MAX_CONFLICT_RETRIES = 2)
+  assert.equal(MAX_CONFLICT_RETRIES, 2);
+  const conflict1 = [...buildFail2, wb(`${ATTEMPT_MARKER}:pr-opened tier=slow --> PR opened`), bb(MERGE_CONFLICT_MARKER)];
+  const onConflict1 = rt(conflict1);
+  assert.deepEqual([onConflict1.action, onConflict1.tier, onConflict1.model, onConflict1.conflictRetries, onConflict1.conflictFailures, shouldGenerateHandoff({ comments: conflict1 })], ['run', 'primary', models.primary, 1, 0, true]);
+
+  const conflict2 = [...conflict1, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> rebased`), bb(MERGE_CONFLICT_MARKER)];
+  assert.deepEqual((({ action, tier, conflictRetries }) => [action, tier, conflictRetries])(rt(conflict2)), ['run', 'primary', 2]);
+
+  const conflict3 = [...conflict2, bb(MERGE_CONFLICT_MARKER)];
+  assert.deepEqual((({ action, tier, conflictRetries }) => [action, tier, conflictRetries])(rt(conflict3)), ['escalate-split', 'primary', 3]);
+
+  const resetAfterConflict = rt([...conflict3, bb(SENDBACK_MARKER)]);
+  assert.deepEqual([resetAfterConflict.action, resetAfterConflict.tier, resetAfterConflict.conflictRetries, resetAfterConflict.conflictFailures], ['run', 'primary', 0, 0]);
+  assert.equal(rt([...conflict1, wb(`${ATTEMPT_MARKER}:failed tier=primary stage=agent --> conflict rebase failed`)]).action, 'escalate-split');
+
+  const afterConflictFail1 = rt([...buildFail1, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened`), bb(MERGE_CONFLICT_MARKER), wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> conflict test fail`), bb('<!-- project-bridge:run:retry -->')]);
+  assert.deepEqual([afterConflictFail1.action, afterConflictFail1.tier, afterConflictFail1.primaryBuildFailures, afterConflictFail1.conflictFailures], ['run', 'primary', 1, 1]);
+
+  const afterConflictFail2 = rt([wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened`), bb(MERGE_CONFLICT_MARKER), wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> c1`), bb(MERGE_CONFLICT_MARKER), wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> c2`)]);
+  assert.deepEqual([afterConflictFail2.action, afterConflictFail2.tier, afterConflictFail2.primaryBuildFailures, afterConflictFail2.conflictFailures], ['escalate-split', 'primary', 0, 2]);
+
+  // Review comment arriving between merge-conflict trigger and routing does NOT clear activeMergeConflict into slow tier
+  const reviewDuringConflict = rt([...buildFail2, bb(MERGE_CONFLICT_MARKER), { user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} PR #10 (1111111aaaa): nit` }]);
+  assert.deepEqual([reviewDuringConflict.action, reviewDuringConflict.tier], ['run', 'primary']);
+
+  // CI-failure retries are bounded per cycle (MAX_CI_FAILURE_RETRIES = 2) and reset only by human sendback
+  assert.equal(MAX_CI_FAILURE_RETRIES, 2);
+  const ciSha = (c) => `<!-- project-bridge:run:ci-failure sha=${c.repeat(40)} -->`;
+  const ci1 = [wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR`), bb(ciSha('1'))];
+  const onCi1 = rt(ci1);
+  assert.deepEqual([onCi1.action, onCi1.tier, onCi1.ciFailureRetries, shouldGenerateHandoff({ comments: ci1 })], ['run', 'primary', 1, true]);
+  const ci2 = [...ci1, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR`), bb(ciSha('2'))];
+  assert.deepEqual((({ action, ciFailureRetries }) => [action, ciFailureRetries])(rt(ci2)), ['run', 2]);
+  const ci3 = [...ci2, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR`), bb(ciSha('3'))];
+  assert.deepEqual((({ action, ciFailureRetries }) => [action, ciFailureRetries])(rt(ci3)), ['escalate-split', 3]);
+  assert.deepEqual((({ action, tier, ciFailureRetries }) => [action, tier, ciFailureRetries])(rt([...ci3, bb(SENDBACK_MARKER)])), ['run', 'primary', 0]);
+
   // If slow already ran in this cycle and opened a PR, a subsequent retry never runs slow a 2nd time
   const slowAlreadyUsed = [
     ...buildFail2,
@@ -294,6 +339,8 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
     }).tier,
     'primary',
   );
+  const bridgeHalted = [bb(`${CIRCUIT_BREAKER_MARKER} halted after expired runs`)];
+  assert.deepEqual([rt(bridgeHalted).action, rt([...bridgeHalted, bb(SENDBACK_MARKER)]).tier], ['escalate-split', 'primary']);
 
   // Fail-closed on missing/invalid OPENCODE_MODEL or OPENCODE_MODEL_SLOW (zero fallback shims)
   assert.throws(() => routeTask({ issue: { title: 'Fix' }, comments: [], models: { primary: '', slow: models.slow } }), /OPENCODE_MODEL/);
@@ -2141,8 +2188,8 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
     false,
   );
 
-  // create-issues.mjs defers Issue Type until after blocked_by attachment so Rule 10 never races wave creation,
-  // and sets Project #3 Status last (Ready for unblocked Task, Backlog for blocked Task)
+  // create-issues.mjs defers Issue Type until AFTER blocked_by, sub_issues, and Project #3 Status are all set
+  // so Rule 1 (skips untyped issues) and Rule 10 (issues:typed) never double-trigger, and parent Tasks stay Backlog
   const ciTmp = fs.mkdtempSync(path.join(repo, '.tmp-create-issues-'));
   try {
     const draftsDir = path.join(ciTmp, 'drafts');
@@ -2162,6 +2209,14 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
     fs.writeFileSync(
       path.join(draftsDir, '002-dep.md'),
       '---\ndraft: 002\ntitle: Dependent task blocked by 001\ntype: Task\nmilestone: Wave Test\nparent: null\nblocked_by: [001]\nlabels: []\nsize: L\npriority: Medium\nproject: signature-studio/3\n---\n\nDepends on #{{001}}\n',
+    );
+    fs.writeFileSync(
+      path.join(draftsDir, '003-parent.md'),
+      '---\ndraft: 003\ntitle: Parent tracking task\ntype: Task\nmilestone: Wave Test\nparent: null\nblocked_by: []\nlabels: []\nsize: L\npriority: Medium\nproject: signature-studio/3\n---\n\nParent body\n',
+    );
+    fs.writeFileSync(
+      path.join(draftsDir, '004-child.md'),
+      '---\ndraft: 004\ntitle: Leaf child task under 003\ntype: Task\nmilestone: Wave Test\nparent: 003\nblocked_by: []\nlabels: []\nsize: M\npriority: Medium\nproject: signature-studio/3\n---\n\nChild of #{{003}}\n',
     );
     const ghShim = path.join(binDir, 'gh');
     fs.writeFileSync(
@@ -2236,17 +2291,21 @@ if (endpoint === 'graphql') {
     assert.equal(res.status, 0, `create-issues failed: ${res.stderr}`);
     const calls = fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     const postIssues = calls.filter((c) => c.method === 'POST' && c.endpoint === 'repos/signature-studio/signature-studio/issues');
-    assert.equal(postIssues.length, 2);
+    assert.equal(postIssues.length, 4);
     assert.ok(postIssues.every((c) => c.body.type === undefined), 'POST issues must omit type so Rule 10 never races blocked_by');
     const blkIdx = calls.findIndex((c) => c.method === 'POST' && c.endpoint.includes('/dependencies/blocked_by'));
+    const lastStatusIdx = calls.findLastIndex((c) => c.endpoint === 'graphql' && c.body?.variables?.field === 'F_STATUS');
     const firstTypePatchIdx = calls.findIndex((c) => c.method === 'PATCH' && c.body?.type === 'Task');
-    assert.ok(blkIdx !== -1 && firstTypePatchIdx > blkIdx, 'blocked_by must attach before Issue Type is set');
+    assert.ok(blkIdx !== -1 && lastStatusIdx > blkIdx, 'blocked_by must attach before Project #3 Status is set');
+    assert.ok(firstTypePatchIdx > lastStatusIdx, 'Project #3 Status must be written before Issue Type PATCH so Rule 1 and Rule 10 never double-trigger');
     const statusWrites = calls
       .filter((c) => c.endpoint === 'graphql' && c.body?.variables?.field === 'F_STATUS')
       .map((c) => ({ item: c.body.variables.item, option: c.body.variables.option }));
     assert.deepEqual(statusWrites, [
       { item: 'PVTI_I_501', option: 'O_Ready' },
       { item: 'PVTI_I_502', option: 'O_Backlog' },
+      { item: 'PVTI_I_503', option: 'O_Backlog' },
+      { item: 'PVTI_I_504', option: 'O_Ready' },
     ]);
   } finally {
     fs.rmSync(ciTmp, { recursive: true, force: true });

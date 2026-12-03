@@ -2,7 +2,7 @@
 // pm-work/tools/create-issues.mjs [--apply [--resume]] [--drafts DIR] [--milestones FILE] [--state FILE] [--existing FILE] : 下書き(pm-work/issue-drafts/[0-9]*.md)と pm-work/milestones.md から、GitHub に Issue・マイルストーン・ラベル・プロジェクトの設定・Issue field の値を作る。PM が依頼者の承認の後に実行するツール。
 // --existing FILE: 既に作った下書きの表(pm-work/created-issues.tsv の形。下書き番号・#Issue 番号・題名・Type)。増分の起票(第 2 波)で、今回の下書きの parent・blocked_by・本文の #{{NNN}} が、この表の番号に解決される。全部作り終えたら、この表に追記する(途中で止まったときは追記しない)。表に在る下書き番号と重複すると止まる。
 // 既定は dry-run: 検査だけをして、実行する呼び出しの一覧を出す(gh を呼ばない)。--apply で実行する。
-// 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size・Status、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(Type 未設定で作成し、本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → Issue Type 設定 → プロジェクトに追加して Size・Priority → 最後に Status(ブロックなしの Task は Ready、ブロック中や非 Task は Backlog)を設定。
+// 順序: 検査(ローカル) → 事前の検査(--apply のみ。gh の読みだけ: プロジェクトの Size・Status、組織の Issue field の Priority、Issue Type) → ラベル → マイルストーン → Issue を依存の順に作る(Type 未設定で作成し、本文の #{{NNN}} はそのまま) → 本文とマイルストーンの説明の #{{NNN}} を実番号に直す → 親子・blocked by → プロジェクトに追加して Size・Priority・Status(ブロック無し・sub-issue 無しの Task は Ready、それ以外は Backlog)を設定 → 最後に Issue Type を設定(二重起動レースを防止)。
 // 状態は --state に 1 手ごとに書く。既定は .tmp-create-state.json(--drafts を変えたときは .tmp-create-state-<下書きの場所の名前>.json)。途中で止まったら --apply --resume で続ける。作った Issue は作り直さない。
 // 読みと書きは gh api だけを使う(gh issue create は使わない。Issue Type と関係の API を使うため)。リポジトリは GH_REPO(無ければ GITHUB_REPOSITORY)。
 // 終了コード: 0 = 完了、1 = 検査か実行が失敗(理由を標準エラーに出す)、2 = 使い方の誤り。
@@ -242,13 +242,14 @@ function plan({ drafts, sorted, byN, milestones, labels, project, ext }) {
     if (d.parent !== null) say(`   親子 ${d.parent} -> ${n}`);
     for (const b of d.blocked_by) say(`   blocked by ${n} <- ${b}`);
   }
-  say(`7. Issue Type を設定(PATCH): ${sorted.length} 件`);
-  say(`8. プロジェクトに追加し、Size・Priority・Status を設定: ${sorted.length} 件`);
+  const parentDrafts = new Set(drafts.map((d) => d.parent).filter((p) => p !== null));
+  say(`7. プロジェクトに追加し、Size・Priority・Status を設定: ${sorted.length} 件`);
   for (const n of sorted) {
     const d = byN.get(n);
-    const initialStatus = d.type === 'Task' && d.blocked_by.length === 0 ? 'Ready' : 'Backlog';
+    const initialStatus = d.type === 'Task' && !parentDrafts.has(n) && d.blocked_by.length === 0 ? 'Ready' : 'Backlog';
     say(`   追加 ${n} Size=${d.size} Priority=${d.priority} Status=${initialStatus}`);
   }
+  say(`8. Issue Type を設定(PATCH。Project Status 設定後に確定): ${sorted.length} 件`);
   return L.join('\n');
 }
 
@@ -415,17 +416,6 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
 
   for (const n of sorted) {
     const d = byN.get(n);
-    const k = `type:${n}`;
-    if (done(k)) continue;
-    const patched = api('PATCH', `repos/${repo}/issues/${st.drafts[n].number}`, { type: d.type });
-    st.drafts[n].type = patched?.type?.name ?? null;
-    save();
-    if (st.drafts[n].type !== d.type) die([`#${st.drafts[n].number}(下書き ${n})の Issue Type が ${d.type} でない(実際: ${st.drafts[n].type ?? '無し'})。状態ファイルに記録した。直してから --apply --resume`]);
-    mark(k);
-  }
-
-  for (const n of sorted) {
-    const d = byN.get(n);
     const rec = st.drafts[n];
     if (!rec.item) {
       rec.item = gql(M_ADD, { project: pre.projectId, content: rec.node }).addProjectV2ItemById.item.id;
@@ -446,19 +436,30 @@ function run({ drafts, byN, sorted, milestones, colors, project, existing, exist
     mark(k);
   }
 
+  const parentDrafts = new Set(drafts.map((d) => d.parent).filter((p) => p !== null));
   for (const n of sorted) {
     const k = `status:${n}`;
     if (done(k)) continue;
     const d = byN.get(n);
     const item = st.drafts[n];
+    const hasSubIssues = () =>
+      parentDrafts.has(n) || listAll(`repos/${repo}/issues/${item.number}/sub_issues`).length > 0;
     const hasOpenBlocker = () =>
       listAll(`repos/${repo}/issues/${item.number}/dependencies/blocked_by`).some((b) => b?.state === 'open');
-    let status = d.type === 'Task' && !hasOpenBlocker() ? 'Ready' : 'Backlog';
+    const isLeafTask = d.type === 'Task' && !hasSubIssues();
+    const status = isLeafTask && !hasOpenBlocker() ? 'Ready' : 'Backlog';
     gql(M_SET, { project: pre.projectId, item: item.item, field: pre.fields.Status.id, option: pre.fields.Status.options.get(status) });
-    if (d.type === 'Task' && status === 'Backlog' && !hasOpenBlocker()) {
-      status = 'Ready';
-      gql(M_SET, { project: pre.projectId, item: item.item, field: pre.fields.Status.id, option: pre.fields.Status.options.get(status) });
-    }
+    mark(k);
+  }
+
+  for (const n of sorted) {
+    const d = byN.get(n);
+    const k = `type:${n}`;
+    if (done(k)) continue;
+    const patched = api('PATCH', `repos/${repo}/issues/${st.drafts[n].number}`, { type: d.type });
+    st.drafts[n].type = patched?.type?.name ?? null;
+    save();
+    if (st.drafts[n].type !== d.type) die([`#${st.drafts[n].number}(下書き ${n})の Issue Type が ${d.type} でない(実際: ${st.drafts[n].type ?? '無し'})。状態ファイルに記録した。直してから --apply --resume`]);
     mark(k);
   }
 
