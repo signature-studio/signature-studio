@@ -720,7 +720,8 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
 
     // 2. issues:opened & issues:typed (with issue.type.name === 'Task') -> autostart-opened-issue (L-039 & L-111)
     // (least-privilege: ZERO /collaborators/ API calls; authorized via issue.author_association OWNER/MEMBER + Task +
-    // non-Bot sender; COLLABORATOR and NONE are rejected before token minting; unblocked -> Ready+comment per L-039;
+    // non-Bot sender + sender.login === issue.user.login so triage/third-party typers cannot trigger autostart;
+    // COLLABORATOR and NONE are rejected before token minting; unblocked -> Ready+comment per L-039;
     // blocked -> Backlog with post-write re-check promoting to Ready if blocker closed before Backlog landed;
     // GraphQL Bot __typename + login dedupe with distinct 'already-triggered' vs fail-closed 'unverified-comments' reasons;
     // human/non-Bot spoofed markers do NOT suppress; non-Task/already-Ready/archived/truncated-items -> skipped;
@@ -783,6 +784,38 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         sender: 'pycabbage',
         author: 'pycabbage',
         node: makeNode({ id: 'I_1630', number: 1630, status: 'Backlog' }),
+      },
+      {
+        name: 'reject-typed-triage-sender',
+        action: 'typed',
+        assoc: 'OWNER',
+        sender: 'triage-collab',
+        author: 'pycabbage',
+        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
+      },
+      {
+        name: 'reject-opened-sender-mismatch',
+        action: 'opened',
+        assoc: 'MEMBER',
+        sender: 'other-user',
+        author: 'pycabbage',
+        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
+      },
+      {
+        name: 'reject-missing-issue-user',
+        action: 'typed',
+        assoc: 'MEMBER',
+        sender: 'pycabbage',
+        author: null,
+        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
+      },
+      {
+        name: 'reject-empty-sender-login',
+        action: 'typed',
+        assoc: 'MEMBER',
+        sender: '',
+        author: '',
+        node: makeNode({ id: 'I_1630', number: 1630, status: null }),
       },
       {
         name: 'autostart-human-spoof-not-suppressed',
@@ -1095,6 +1128,17 @@ test('project-bridge L-039 autostart & unblock-ready: immediate unblocked launch
         assert.equal(act.triggered, false);
         assert.deepEqual(statusMutations, [BRIDGE_CONFIG.statusOptions.Backlog]);
         assert.equal(commentPosted, undefined);
+      } else if (
+        scenario === 'reject-typed-triage-sender' ||
+        scenario === 'reject-opened-sender-mismatch' ||
+        scenario === 'reject-missing-issue-user' ||
+        scenario === 'reject-empty-sender-login'
+      ) {
+        assert.equal(act.skipped, true);
+        assert.equal(act.reason, 'sender-not-author');
+        assert.deepEqual(statusMutations, []);
+        assert.equal(commentPosted, undefined);
+        assert.equal(calls.some((c) => c.url.endsWith('/graphql')), false);
       } else if (scenario.startsWith('skip-already-triggered-')) {
         assert.equal(act.skipped, true);
         assert.equal(act.reason, 'already-triggered');

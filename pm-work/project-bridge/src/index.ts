@@ -784,6 +784,20 @@ const runAction = async (
   if (spec.kind === "autostart-opened-issue") {
     const target = await resolveIssueTarget(token, payload);
     if (!target || !target.open) return { kind: spec.kind, skipped: true };
+    const senderLogin = getPath(payload, "sender.login");
+    const issueUserLogin = getPath(payload, "issue.user.login");
+    if (
+      typeof senderLogin !== "string" ||
+      senderLogin.length === 0 ||
+      senderLogin !== issueUserLogin
+    ) {
+      return {
+        kind: spec.kind,
+        issue: target.number,
+        skipped: true,
+        reason: "sender-not-author",
+      };
+    }
     const issue = await fetchIssueDetails(token, target.nodeId);
     if (
       !issue?.id ||
