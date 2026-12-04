@@ -27,7 +27,7 @@ export default {
     const hasWelcome = !!(await guest.findWindow((w) => w.cls === WELCOME));
     if (!hasWelcome) return { ok: false, engineState: first.state, notes: [...notes, 'no Welcome window at first idle'] };
     await noThanks(guest);
-    await closeWelcome(guest);
+    await closeWelcome(guest, { retries: 1 });
     const opened = await waitProjectOpen(guest, first.title, 120000);
     if (!opened.opened) return { ok: false, engineState: opened.state, notes: [...notes, 'project did not open after closing Welcome'] };
     await dismissProblems(guest);
