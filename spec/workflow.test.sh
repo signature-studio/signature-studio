@@ -146,6 +146,10 @@ ok "agent-v2: prepare-worker-branch.sh sets git identity, uses trusted model-rou
 )" true
 ok "agent-v2: open-pr pushes ONLY to agent/issue- branch (never HEAD:main)" \
   "$(grep -cE 'git push[^#]*(HEAD:main|origin[[:space:]]+main)' "$WF/agent-v2.yml")" 0
+ok "agent-v2: open-pr avoids redundant --base edit after push (edits title/body before push when base unchanged, --base only on create or base change)" \
+  "$(jq -r '[.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push")) | (index("number,baseRefName,isCrossRepository") != null) and (index("if [ -n \"$existing\" ] && [ \"$cur_base\" = \"$BASE_BRANCH\" ]; then gh pr edit \"$existing\" --repo \"$GH_REPO\" --title \"$title\" --body-file \"$RUNNER_TEMP/pr-body.md\"; fi") != null) and (index("if [ -n \"$existing\" ] && [ \"$cur_base\" = \"$BASE_BRANCH\" ]") < index("git push")) and (index("git push") < index("elif [ \"$cur_base\" != \"$BASE_BRANCH\" ]; then gh pr edit \"$existing\" --repo \"$GH_REPO\" --base \"$BASE_BRANCH\""))] | (length == 1) and all' "$AJ")" true
+ok "agent-v2 & agent-policy: document 45m OIDC turn budget and empirical verification on current HEAD" \
+  "$(jq -r '[.jobs.worker.steps[] | select(.id == "agent") | (.run | contains("60m") and contains("45m") and contains("pm-work/findings/*") and contains("current HEAD"))] | (length == 1) and all' "$AJ")/$(grep -c '45-Minute Commit Cap' "$top/tools/harness-v2/agent-policy.md")/$(grep -c 'restore-engine-worker' "$top/tools/harness-v2/agent-policy.md")" "true/1/1"
 ok "agent-v2: open-pr blocks .github/(workflows|actions)/ changes (-z | grep -zqE) before git commit/push" \
   "$(jq -r '[.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push")) | (index("git diff --cached --no-renames --name-only -z") != null) and (index("grep -zqE") != null) and (index(".github/(workflows|actions)/") != null) and (index("exit 1") != null) and (index("git commit") != null) and (index("git diff --cached --no-renames --name-only -z") < index("grep -zqE")) and (index("grep -zqE") < index(".github/(workflows|actions)/")) and (index(".github/(workflows|actions)/") < index("exit 1")) and (index("exit 1") < index("git commit")) and (index("git commit") < index("git push")) and test("git\\s+diff\\s+--cached\\s+--no-renames\\s+--name-only\\s+-z\\s*\\|\\s*grep\\s+-zqE\\s+'\''\\^\\\\\\.github/\\(workflows\\|actions\\)/'\''")] | (length == 1) and all' "$AJ")" true
 ok "agent-v2: open-pr -z | grep -zqE guard blocks UTF-8, quoted, tab, and renamed paths while allowing benign UTF-8" "$(
@@ -565,6 +569,8 @@ ok "engine-build: restack-children runs on push:main via immutable github.sha ru
   ' "$T/engine-build.yml.json")" true
 ok "run-restack-children.sh sources mint-app-token.sh and runs restack-open-prs.mjs without github.token" \
   "$(grep -qF 'mint-app-token.sh' "$top/tools/harness-v2/run-restack-children.sh" && grep -qF 'restack-open-prs.mjs' "$top/tools/harness-v2/run-restack-children.sh" && ! grep -qE 'github\.token|GITHUB_TOKEN' "$top/tools/harness-v2/run-restack-children.sh" && echo true || echo false)" true
+ok "restack-open-prs.mjs reuses auto-merge-gate.mjs for post-push enqueueMergeReadyPrs sweep" \
+  "$(grep -qF "from './auto-merge-gate.mjs'" "$top/tools/harness-v2/restack-open-prs.mjs" && grep -qF 'enqueueMergeReadyPrs' "$top/tools/harness-v2/restack-open-prs.mjs" && echo true || echo false)" true
 
 # 7c. Zero-emsdk toolchain cache (matched bare LLVM + C/C++ headers for native SIMD Blend2D), fast R2 build caches, Rust fmt/clippy gates & LEFTHOOK=0
 ok "setup-engine-toolchain uses conditional emsdk bootstrap behind wasm-tc-llvm-v3 + c++/v1 + lib/clang (zero apt clang-20) and is wired into engine-build.yml" \

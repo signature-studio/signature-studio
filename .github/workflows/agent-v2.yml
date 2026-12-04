@@ -172,7 +172,7 @@ jobs:
         id: agent
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_RUNTIME_TOKEN+x}${ACTIONS_RUNTIME_URL+x}${ACTIONS_CACHE_URL+x}${ACTIONS_RESULTS_URL+x}${ACTIONS_CACHE_SERVICE_V2+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 bash --noprofile --norc -eo pipefail "$0"; ran=0; op=""; trap 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; [ -n "$op" ] && kill -KILL -- "-$op" 2>/dev/null || true; rm -rf .opencode .handoff.md "$HOME/.opencode/bin"; [ "$ran" = "1" ] && { rm -f "$RUNNER_TEMP/out/meta.json" "$RUNNER_TEMP/out/judge.txt" "$RUNNER_TEMP/out/diff-review.md" "$RUNNER_TEMP/out/accept-output.txt"; printf "{\"issue\":%s,\"stage\":\"agent\"}\n" "$ISSUE" > "$RUNNER_TEMP/out/meta.json"; } || true; if [ -n "${GITHUB_ENV:-}" ]; then [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true; printf "OPENCODE_API_KEY=\n" > "$GITHUB_ENV" || true; fi; if [ -n "${GITHUB_PATH:-}" ]; then [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || chmod u+w "$GITHUB_PATH" 2>/dev/null || true; : > "$GITHUB_PATH" || true; fi' EXIT
-          { cat AGENTS.md; printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"; cat "$RUNNER_TEMP/task.md"; [ -s .handoff.md ] && { printf '\n\n---\n\n'; cat .handoff.md; } || true; } > "$RUNNER_TEMP/prompt.md"
+          { cat AGENTS.md; printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n> Time budget & empirical verification: OpenCode Console OIDC tokens expire at 60m; finish verification and commit within ~45m (0 commits loses the attempt). You ARE running inside GitHub Actions with warmed engine caches (~15-18m build); never quit with 0 commits citing stale pm-work/findings/* notes without reproducing on current HEAD.\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"; cat "$RUNNER_TEMP/task.md"; [ -s .handoff.md ] && { printf '\n\n---\n\n'; cat .handoff.md; } || true; } > "$RUNNER_TEMP/prompt.md"
           before_sha=$(git rev-parse HEAD); rc=0; ran=1; rm -f "$RUNNER_TEMP/out/meta.json"; printf '{"issue":%s,"stage":"agent"}\n' "$ISSUE" > "$RUNNER_TEMP/out/meta.json"
           setsid env -u GITHUB_ENV -u GITHUB_PATH opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" &
           op=$!; wait "$op" || rc=$?; kill -KILL -- "-$op" 2>/dev/null || true; op=""
@@ -287,9 +287,11 @@ jobs:
             exit 1
           fi
           git commit -m "$title (Closes #$ISSUE)"
+          pr_info=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number,baseRefName,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0] | if . then "\(.number)\t\(.baseRefName)" else "" end')
+          existing=${pr_info%%$'\t'*}; cur_base=${pr_info#*$'\t'}
+          if [ -n "$existing" ] && [ "$cur_base" = "$BASE_BRANCH" ]; then gh pr edit "$existing" --repo "$GH_REPO" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi
           git push --force-with-lease origin "HEAD:refs/heads/$branch"
-          existing=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')
-          if [ -n "$existing" ]; then gh pr edit "$existing" --repo "$GH_REPO" --base "$BASE_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; else gh pr create --repo "$GH_REPO" --base "$BASE_BRANCH" --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi
+          if [ -z "$existing" ]; then gh pr create --repo "$GH_REPO" --base "$BASE_BRANCH" --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; elif [ "$cur_base" != "$BASE_BRANCH" ]; then gh pr edit "$existing" --repo "$GH_REPO" --base "$BASE_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi
 
   diff-review:
     name: Independent Diff-Reviewer #${{ matrix.issue }} (Immutable main rules)

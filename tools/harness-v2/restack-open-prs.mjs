@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // tools/harness-v2/restack-open-prs.mjs [BEFORE_SHA] [AFTER_SHA]
-// Invoked on push: main (via oc-worker App token) to retarget and update-branch ONLY true stacked
-// child agent/issue-* PRs whose parent branch just merged into main. Never spams unrelated parallel PRs.
+// Invoked on push: main (via oc-worker App token) to:
+// 1) retarget and update-branch ONLY true stacked child agent/issue-* PRs whose parent branch just merged into main, and
+// 2) sweep open same-repo agent/issue-* PRs targeting main via auto-merge-gate.mjs to enqueue merge-ready PRs.
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { evaluateLivePrAutoMerge, fetchEnforcedBranchChecks } from './auto-merge-gate.mjs';
 
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 const SHA_RE = /^[0-9a-f]{40}$/i;
@@ -24,6 +26,7 @@ const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $cursor: String) 
         headRepository { nameWithOwner }
         baseRepository { nameWithOwner }
         mergeQueueEntry { id }
+        autoMergeRequest { enabledAt }
         timelineItems(last: 10, itemTypes: [AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_CHANGED_EVENT]) {
           nodes {
             __typename
@@ -196,8 +199,91 @@ export function applyRestackTargets(repo, targets, execGh = gh) {
   return results;
 }
 
-export function restackExitCode(results = []) {
-  return results.some((r) => r?.status === 'error') ? 1 : 0;
+export function selectMergeReadyCandidates({ repo = '', openPrs = [], skipNumbers = new Set() } = {}) {
+  const skip = skipNumbers instanceof Set ? skipNumbers : new Set(skipNumbers);
+  const candidates = [];
+  for (const pr of openPrs) {
+    if (!pr || pr.isDraft) continue;
+    const num = Number(pr.number);
+    if (!Number.isInteger(num) || num <= 0 || skip.has(num)) continue;
+    if (pr.mergeQueueEntry != null || pr.autoMergeRequest != null) continue;
+    if (String(pr.baseRefName ?? '') !== 'main') continue;
+    const headRef = String(pr.headRefName ?? '');
+    if (!headRef.startsWith('agent/issue-')) continue;
+    const headRepo = String(pr.headRepository?.nameWithOwner ?? '');
+    const baseRepo = String(pr.baseRepository?.nameWithOwner ?? '');
+    if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) continue;
+    const headSha = String(pr.headRefOid ?? '');
+    if (!SHA_RE.test(headSha)) continue;
+    candidates.push({ number: num, headRef, headSha });
+  }
+  return candidates;
+}
+
+export function enqueueMergeReadyPrs({
+  repo = '',
+  openPrs = [],
+  skipNumbers = new Set(),
+  execGh = gh,
+  enforcedChecks = undefined,
+} = {}) {
+  const candidates = selectMergeReadyCandidates({ repo, openPrs, skipNumbers });
+  if (candidates.length === 0) return [];
+  const resolvedEnforced =
+    enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, 'main', { execGh });
+  const results = [];
+  for (const c of candidates) {
+    try {
+      const { decision, mergeArgs } = evaluateLivePrAutoMerge({
+        repo,
+        prNum: c.number,
+        headSha: c.headSha,
+        enforcedChecks: resolvedEnforced,
+        skipIfAutoMergeArmed: true,
+        execGh,
+      });
+      if (!mergeArgs) {
+        results.push({
+          number: c.number,
+          headRef: c.headRef,
+          headSha: c.headSha,
+          action: decision.action,
+          status: decision.action,
+          reason: decision.reason,
+        });
+        continue;
+      }
+      execGh(mergeArgs);
+      results.push({
+        number: c.number,
+        headRef: c.headRef,
+        headSha: c.headSha,
+        action: decision.action,
+        status: decision.hasMergeQueue || decision.action === 'arm-auto' ? 'enqueued' : 'merged',
+        reason: decision.reason,
+        mergeArgs,
+      });
+    } catch (err) {
+      const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300);
+      const isBenignRace =
+        /already in(?: the)? merge queue|already enabled|already merged|not open|head branch was modified|does not match/i.test(
+          msg,
+        );
+      results.push({
+        number: c.number,
+        headRef: c.headRef,
+        headSha: c.headSha,
+        action: isBenignRace ? 'skip' : 'error',
+        status: isBenignRace ? 'race-skipped' : 'error',
+        error: msg,
+      });
+    }
+  }
+  return results;
+}
+
+export function restackExitCode(results = [], enqueueResults = []) {
+  return [...results, ...enqueueResults].some((r) => r?.status === 'error') ? 1 : 0;
 }
 
 function main(argv) {
@@ -210,25 +296,24 @@ function main(argv) {
   const pushedShas = fetchPushedShas(repo, beforeSha, afterSha);
   const closedPrs = ghApiJson(`repos/${repo}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100`);
   const mergedParents = extractMergedParentBranches(Array.isArray(closedPrs) ? closedPrs : [], pushedShas);
-  if (mergedParents.size === 0) {
-    console.log(JSON.stringify({ mergedParents: [], targets: [], results: [] }));
-    return 0;
-  }
   const openPrs = fetchOpenPrsGraphql(repo);
-  const targets = selectRestackTargets({ repo, mergedParents, openPrs });
+  const targets = mergedParents.size > 0 ? selectRestackTargets({ repo, mergedParents, openPrs }) : [];
   const results = applyRestackTargets(repo, targets);
+  const restackedNumbers = new Set(targets.map((t) => t.number));
+  const enqueueResults = enqueueMergeReadyPrs({ repo, openPrs, skipNumbers: restackedNumbers });
   console.log(
     JSON.stringify(
       {
         mergedParents: [...mergedParents.entries()].map(([branch, info]) => ({ branch, ...info })),
         targets,
         results,
+        enqueueResults,
       },
       null,
       2,
     ),
   );
-  return restackExitCode(results);
+  return restackExitCode(results, enqueueResults);
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

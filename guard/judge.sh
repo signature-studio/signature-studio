@@ -74,7 +74,7 @@ main() {
     case "$1" in *boot.json*) ;; *) return 0 ;; esac
     if [ -z "${RUNNER_TEMP:-}" ] || [ ! -s "$RUNNER_TEMP/boot.json" ]; then echo "judge: 起動確認の結果が無い(boot-bundle の前ステップで失敗したか、boot-bundle が何も出力しなかった)"; return 0; fi
     local r
-    if r=$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const e=typeof r.error==="string"?r.error.slice(0,300):r.error;console.log(JSON.stringify({state:r.state,error:e,standIn:r.standIn,elapsedMs:r.elapsedMs}))' "$RUNNER_TEMP/boot.json" 2>/dev/null); then
+    if r=$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const e=typeof r.error==="string"?r.error.slice(0,300):r.error;const o={state:r.state,error:e,standIn:r.standIn,elapsedMs:r.elapsedMs};if(r.state!=="engine-idle"&&r.state!=="idle"&&Array.isArray(r.engineLog30)&&r.engineLog30.length>0)o.engineLog30=r.engineLog30.slice(-10).map((s)=>String(s).slice(0,200));console.log(JSON.stringify(o))' "$RUNNER_TEMP/boot.json" 2>/dev/null); then
       echo "judge: 起動確認の結果: $r"
     else
       echo "judge: 起動確認の結果が読めない: $(head -c 300 "$RUNNER_TEMP/boot.json" | tr '\n\r' '  ' | sed 's/ *$//')"
