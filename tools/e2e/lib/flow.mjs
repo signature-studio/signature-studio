@@ -181,47 +181,227 @@ export async function uploadToWindow(guest, cdp, paths) {
   }
 }
 
+const ROW_EVAL_LIMIT_MS = 20000;
+
+const DIALOG_STATE_EXPR =
+  "(() => { const open = Boolean(document.getElementById('fx-input-files')); const rows = Array.from(document.querySelectorAll('#fx-list [data-name]'), (r) => ({ name: r.getAttribute('data-name'), ariaSelected: r.getAttribute('aria-selected') })); const statusEl = document.getElementById('fx-status'); const status = (statusEl?.textContent ?? '').trim(); const statusError = statusEl?.dataset?.error === '1'; return { open, rows, status, statusError }; })()";
+
+async function rowPoint(guest, name, limitMs = ROW_EVAL_LIMIT_MS) {
+  let timer;
+  const evalPromise = guest.page.evaluate((targetName) => {
+    const e = Array.from(document.querySelectorAll('#fx-list [data-name]')).find(
+      (el) => el.getAttribute('data-name') === targetName,
+    );
+    if (!e) return null;
+    // Scroll only #fx-list itself (never ancestors such as #desktop) when the row is outside the list viewport
+    const list = document.getElementById('fx-list');
+    if (list && list.scrollHeight > list.clientHeight) {
+      const lb = list.getBoundingClientRect();
+      const rb = e.getBoundingClientRect();
+      if (rb.top < lb.top) list.scrollTop -= lb.top - rb.top;
+      else if (rb.bottom > lb.bottom) list.scrollTop += rb.bottom - lb.bottom;
+    }
+    const b = e.getBoundingClientRect();
+    return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+  }, name);
+  return Promise.race([
+    evalPromise,
+    new Promise((_, rej) => {
+      timer = setTimeout(() => rej(new Error(`timeout ${limitMs} ms: evaluate`)), limitMs);
+    }),
+  ])
+    .finally(() => clearTimeout(timer))
+    .catch((e) => {
+      throw new Error(`evaluate: ${String(e?.message ?? e).slice(0, 300)}`);
+    });
+}
+
 /** a row of the window's list (by its name) is pressed; with `ctrl` it is added to the selection */
-export async function clickRow(guest, name, { ctrl = false } = {}) {
-  const row = `#fx-list [data-name="${name}"]`;
-  const r = await guest.ev(`(() => { const e = document.querySelector(${JSON.stringify(row)}); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+export async function clickRow(guest, name, { ctrl = false, limitMs = ROW_EVAL_LIMIT_MS } = {}) {
+  const r = await rowPoint(guest, name, limitMs);
   if (!r) throw new Error(`no row ${name} in the file manager`);
   await guest.move(r);
   await guest.press(r, 'left', 1, ctrl ? 2 : 0);
 }
 
-/** Ctrl+O (File > Open) shows the page's file manager window in selection mode; the project file is uploaded into it, chosen in its list and answered with Open */
-export async function openProjectFile(guest, cdp, projectPath, log) {
+/** Ctrl+O (File > Open) shows the page's file manager window in selection mode; the project file is uploaded into it, chosen in its list and answered with Open.
+ *  Bounded phase limits: Ctrl+O <= 40 s (up to 2 focus-slip retries 5 s apart, 500 ms probe, when a Problems box is dismissed or when engine-idle with no new fileDlg requests), waitListing <= 20 s, uploadToWindow <= 30 s, up to 3 selection/Open attempts (up to 3 s row wait + 3 s close wait each; #fx-ok is only pressed once the named row has aria-selected="true"), plus up to 15 s read-only settle wait; if #fx-ok was pressed and the dialog stays selected without a fresh error past settleTimeoutMs, returns box with closure left unconfirmed so caller waits (e.g. openDataFile's 150 s waitOpened) can accept slow valid reads. */
+export async function openProjectFile(
+  guest,
+  cdp,
+  projectPath,
+  log,
+  { openRetries = 2, openRetryDelayMs = 5000, openTimeoutMs = 40000, openPollMs = 500, confirmRetries = 3, closeWaitMs = 3000, settleTimeoutMs = 15000, pollMs = 150 } = {},
+) {
   if (!fs.existsSync(projectPath)) throw new Error(`no project file ${projectPath}`);
   // the page answers the engine in its window (Issue #1519). If a browser chooser opened anyway, the interception reports it (filechooser) instead of showing it
   await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
   await dismissProblems(guest);
+  const reqBefore = await guest.ev('window.__app?.fileDlg?.requests?.length ?? 0').catch(() => 0);
   await guest.focusDesktop();
   await guest.ctrl('KeyO', 'o', 79);
   let box = null;
-  let retried = false;
+  let openAttempts = 0;
+  let lastOpenAt = Date.now();
+  const maxOpenRetries = Math.max(0, Number(openRetries) || 0);
+  const windowPollMs = Math.max(1, Number(openPollMs) || 500);
   const t0 = Date.now();
-  while (!box && Date.now() - t0 < 40000) {
+  while (!box && Date.now() - t0 < openTimeoutMs) {
     box = await guest.ev(WINDOW);
-    if (!box && !retried && Date.now() - t0 >= 5000 && (await dismissProblems(guest))) {
-      retried = true;
-      await guest.focusDesktop();
-      await guest.ctrl('KeyO', 'o', 79);
-      continue;
+    if (box) break;
+    if (openAttempts < maxOpenRetries && Date.now() - lastOpenAt >= openRetryDelayMs) {
+      lastOpenAt = Date.now();
+      const reqCount = await guest.ev('window.__app?.fileDlg?.requests?.length ?? 0').catch(() => 0);
+      if (reqCount === reqBefore) {
+        const dismissed = await dismissProblems(guest);
+        const st = dismissed ? null : (typeof guest.state === 'function' ? await guest.state().catch(() => null) : null);
+        if (dismissed || st?.state === 'engine-idle') {
+          openAttempts++;
+          await guest.focusDesktop();
+          await guest.ctrl('KeyO', 'o', 79);
+          continue;
+        }
+      }
     }
-    if (!box) await sleep(500);
+    await sleep(windowPollMs);
   }
   if (!box) {
     // what the page knows of the engine's Open request (the count, the answers, the page's own lines about it): the names of files are not in these
     const diag = await guest.ev("(() => { const a = window.__app; const lines = a && a.pageLog ? a.pageLog() : []; return { requests: a.fileDlg.requests.length, history: a.fileDlg.history, open: a.fileDlg.open, lines: lines.filter((l) => /dialog|chooser|Open|Save/.test(l)).slice(-8) }; })()").catch((e) => String(e?.message ?? e));
-    throw new Error(`no file manager window (#fx-input-files) 40 s after Ctrl+O: ${JSON.stringify(diag)}`);
+    throw new Error(`no file manager window (#fx-input-files) ${Math.round(openTimeoutMs / 1000)} s after Ctrl+O: ${JSON.stringify(diag)}`);
   }
   await waitListing(guest);
   const name = path.basename(projectPath);
   await uploadToWindow(guest, cdp, [projectPath]);
-  await clickRow(guest, name);
-  await clickElement(guest, '#fx-ok');
-  log(`${name} uploaded into the file manager window, chosen and Open pressed`);
+  const readDialogState = async () => {
+    const snap = await guest.ev(DIALOG_STATE_EXPR);
+    if (!snap) return null;
+    const row = Array.isArray(snap.rows) ? snap.rows.find((r) => r.name === name) : null;
+    return {
+      open: Boolean(snap.open),
+      rowPresent: Boolean(row),
+      ariaSelected: row ? row.ariaSelected : null,
+      status: snap.status ?? '',
+      statusError: Boolean(snap.statusError),
+    };
+  };
+  const attempts = Math.max(1, Number(confirmRetries) || 1);
+  let closed = false;
+  let usedAttempt = 0;
+  let okPressedCount = 0;
+  let lastState = null;
+  // Snapshot #fx-status right before the first #fx-ok press with the row selected: Explorer.choose() never clears an earlier error on success, so only a new/changed data-error="1" after selected Open counts as a rejection.
+  let okBaseline = null;
+  const hasFreshError = (st) =>
+    Boolean(st?.statusError) && (!okBaseline?.statusError || st.status !== okBaseline.status);
+  const waitForRow = async () => {
+    let st = await readDialogState();
+    lastState = st;
+    if (st && st.open === false) return { closed: true, state: st };
+    if (st?.rowPresent) return { closed: false, state: st };
+    const waitRowDeadline = Date.now() + closeWaitMs;
+    while (Date.now() < waitRowDeadline) {
+      await sleep(pollMs);
+      st = await readDialogState();
+      lastState = st;
+      if (st && st.open === false) return { closed: true, state: st };
+      if (st?.rowPresent) break;
+    }
+    return { closed: false, state: st };
+  };
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const pre = await waitForRow();
+    if (pre.closed) {
+      closed = true;
+      break;
+    }
+    if (!pre.state?.rowPresent) continue;
+    let beforeOk = pre.state;
+    if (pre.state.ariaSelected !== 'true') {
+      const pt = await rowPoint(guest, name);
+      if (!pt) {
+        const afterMissing = await readDialogState();
+        lastState = afterMissing;
+        if (afterMissing && afterMissing.open === false) {
+          closed = true;
+          break;
+        }
+        continue;
+      }
+      await guest.move(pt);
+      await guest.press(pt, 'left', 1, 0);
+      beforeOk = await readDialogState();
+      lastState = beforeOk;
+      if (beforeOk && beforeOk.open === false) {
+        closed = true;
+        break;
+      }
+      // Never press #fx-ok unless the target row is actually selected; otherwise Explorer.choose() could submit another file or stale input value
+      if (beforeOk?.ariaSelected !== 'true') {
+        if (attempt + 1 < attempts) await sleep(pollMs);
+        continue;
+      }
+    }
+    if (beforeOk?.ariaSelected === 'true' && !okBaseline) {
+      okBaseline = { status: beforeOk.status, statusError: Boolean(beforeOk.statusError) };
+    }
+    // Explorer.choose() guards `this.finished || this.busy`, so re-clicking #fx-ok is a no-op once answer() has started and only recovers an earlier ignored press
+    const okClicked = await clickElement(guest, '#fx-ok');
+    if (!okClicked) {
+      const afterMissingOk = await readDialogState();
+      lastState = afterMissingOk;
+      if (afterMissingOk && afterMissingOk.open === false) {
+        closed = true;
+        break;
+      }
+      if (attempt + 1 < attempts) await sleep(pollMs);
+      continue;
+    }
+    okPressedCount++;
+    usedAttempt = attempt;
+    const deadline = Date.now() + closeWaitMs;
+    for (;;) {
+      lastState = await readDialogState();
+      if (lastState && lastState.open === false) {
+        closed = true;
+        break;
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(pollMs);
+    }
+    if (closed) break;
+  }
+  let settledLate = false;
+  if (!closed && okPressedCount > 0 && lastState?.ariaSelected === 'true' && !hasFreshError(lastState)) {
+    const settleDeadline = Date.now() + Math.max(0, Number(settleTimeoutMs) || 0);
+    while (Date.now() < settleDeadline) {
+      await sleep(pollMs);
+      lastState = await readDialogState();
+      if (lastState && lastState.open === false) {
+        closed = true;
+        settledLate = true;
+        break;
+      }
+      if (hasFreshError(lastState)) break;
+    }
+  }
+  const stillSettlingValidOpen = !closed && okPressedCount > 0 && lastState?.ariaSelected === 'true' && !hasFreshError(lastState);
+  if (!closed && !stillSettlingValidOpen) {
+    throw new Error(
+      `file manager window did not close after ${attempts} attempts (${okPressedCount} Open presses) for ${name}: ${JSON.stringify({
+        ariaSelected: lastState?.ariaSelected ?? null,
+        rowPresent: lastState?.rowPresent ?? null,
+        status: lastState?.status ?? '',
+        statusError: Boolean(lastState?.statusError),
+      })}`,
+    );
+  }
+  const notes = [];
+  if (openAttempts > 0) notes.push(`Ctrl+O retry ${openAttempts}`);
+  if (usedAttempt > 0) notes.push(`Open attempt ${usedAttempt + 1}`);
+  if (settledLate) notes.push('settled after answer');
+  if (stillSettlingValidOpen) notes.push('dialog still settling');
+  log(`${name} uploaded into the file manager window, chosen and Open pressed${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`);
   return box;
 }
 
