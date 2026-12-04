@@ -77,6 +77,38 @@ pub struct RegValue {
     pub data: Vec<u8>,
 }
 
+// All registry payloads are private except the locale tag read by the language regression probe.
+fn trace_language(b: &mut ByteFmt, name: &[u16], v: &RegValue) {
+    let label = b"Program language";
+    if v.val_type != SS_REG_SZ
+        || name.len() != label.len()
+        || !name
+            .iter()
+            .zip(label)
+            .all(|(&w, c)| u8::try_from(w).is_ok_and(|b| b.eq_ignore_ascii_case(c)))
+    {
+        return;
+    }
+    let Some(tag) = v.data.strip_suffix(&[0, 0]) else {
+        return;
+    };
+    let (chars, rest) = tag.as_chunks::<2>();
+    if !(2..=8).contains(&chars.len()) || !rest.is_empty() {
+        return;
+    }
+    if chars
+        .iter()
+        .any(|&[c, hi]| hi != 0 || !(c.is_ascii_alphabetic() || c == b'-'))
+    {
+        return;
+    }
+    b.push_str(" value=\"");
+    for &[c, _] in chars {
+        b.push_byte(c);
+    }
+    b.push_str("?\"");
+}
+
 #[derive(Clone, Debug)]
 pub struct KeyNode {
     pub name: Vec<u16>,
@@ -755,18 +787,7 @@ mod ffi {
         b.push_str("\" \"");
         b.push_trace_units(&v.name, VALUE_NAME_MAX);
         let _ = write!(b, "\" type={} size={}", v.val_type, v.data.len());
-        if (v.val_type == 1 || v.val_type == 2) && v.data.len() >= 2 {
-            b.push_str(" value=\"");
-            let mut units = Vec::with_capacity((v.data.len() / 2).min(120));
-            for &ch in v.data.as_chunks::<2>().0.iter().take(120) {
-                units.push(u16::from_le_bytes(ch));
-            }
-            b.push_trace_units(&units, 120);
-            b.push_byte(b'"');
-        } else if v.val_type == 4 && v.data.len() >= 4 {
-            let dw = u32::from_le_bytes([v.data[0], v.data[1], v.data[2], v.data[3]]);
-            let _ = write!(b, " value={}", dw);
-        }
+        trace_language(&mut b, &v.name, v);
         b.push_byte(b'\n');
         stderr_write(&b.0);
     }
@@ -784,18 +805,7 @@ mod ffi {
             return;
         };
         let _ = write!(b, "found type={} size={}", v.val_type, v.data.len());
-        if (v.val_type == 1 || v.val_type == 2) && v.data.len() >= 2 {
-            b.push_str(" value=\"");
-            let mut units = Vec::with_capacity((v.data.len() / 2).min(120));
-            for &ch in v.data.as_chunks::<2>().0.iter().take(120) {
-                units.push(u16::from_le_bytes(ch));
-            }
-            b.push_trace_units(&units, 120);
-            b.push_byte(b'"');
-        } else if v.val_type == 4 && v.data.len() >= 4 {
-            let dw = u32::from_le_bytes([v.data[0], v.data[1], v.data[2], v.data[3]]);
-            let _ = write!(b, " value={}", dw);
-        }
+        trace_language(&mut b, name, v);
         b.push_byte(b'\n');
         stderr_write(&b.0);
     }
@@ -1532,6 +1542,24 @@ mod ffi {
 mod tests {
     use super::*;
 
+    #[test]
+    fn trace_omits_registry_payloads_other_than_locale_tags() {
+        let mut b = ByteFmt::with_capacity(32);
+        let mut v = RegValue {
+            name: w("Owner"),
+            val_type: SS_REG_SZ,
+            data: b"A\0B\0\0\0".to_vec(),
+        };
+        trace_language(&mut b, &v.name, &v);
+        assert!(b.0.is_empty());
+        v.data = b"1\0A\0\0\0".to_vec();
+        trace_language(&mut b, &w("Program Language"), &v);
+        assert!(b.0.is_empty());
+        v.data = b"d\0e\0\0\0".to_vec();
+        trace_language(&mut b, &w("Program Language"), &v);
+        assert_eq!(b.0, b" value=\"de?\"");
+    }
+
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
     }
@@ -1802,5 +1830,108 @@ mod tests {
             assert_eq!(g.node(kt).kids.len(), 50);
             assert_eq!(g.node(kt).opens, 0);
         }
+    }
+
+    /// The values a synthetic `.reg` import writes (no real licence data): (key below HKCU, value name, type, data)
+    fn synthetic_registration() -> Vec<(&'static str, &'static str, u32, Vec<u8>)> {
+        let utf16z = |s: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            for u in s.encode_utf16().chain(core::iter::once(0)) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            b
+        };
+        let reg = r"Software\Image-Line\Registrations";
+        let sub = r"Software\Image-Line\Registrations\Sub";
+        let mut multi = utf16z("A");
+        multi.extend(utf16z("B"));
+        multi.extend([0, 0]);
+        vec![
+            (reg, "Owner", SS_REG_SZ, utf16z("SYNTHETIC-OWNER")),
+            (reg, "Flags", SS_REG_DWORD, 0x0403u32.to_le_bytes().to_vec()),
+            (
+                reg,
+                "Stamp",
+                SS_REG_QWORD,
+                0x0123_4567_89AB_CDEFu64.to_le_bytes().to_vec(),
+            ),
+            (
+                reg,
+                "Blob",
+                SS_REG_BINARY,
+                (0..4096u32).map(|i| (i * 7 % 256) as u8).collect(),
+            ),
+            (sub, "Long", SS_REG_SZ, utf16z(&"S".repeat(6000))),
+            (sub, "Empty", SS_REG_BINARY, Vec::new()),
+            (sub, "Multi", SS_REG_MULTI_SZ, multi),
+        ]
+    }
+
+    /// Creates `path` below HKCU as RegCreateKeyExW does (a key record for each level it makes), and returns the key.
+    fn create_hkcu_key(hive: &mut RegHive, path: &str, log: &mut Vec<u8>) -> KeyId {
+        let mut cur = ROOT_HKCU;
+        for seg in path.split('\\') {
+            cur = match hive.kid_find(cur, &w(seg)) {
+                Some(k) => k,
+                None => {
+                    let k = hive.kid_add(cur, &w(seg));
+                    let rel = hive.hkcu_relative_path(k).unwrap();
+                    log.extend_from_slice(&encode_journal_record(REG_OP_KEY, &rel, &[], 0, &[]));
+                    k
+                }
+            };
+        }
+        cur
+    }
+
+    fn value_of(hive: &RegHive, path: &str, name: &str) -> Option<(u32, Vec<u8>)> {
+        let mut k = ROOT_HKCU;
+        for seg in path.split('\\') {
+            k = hive.kid_find(k, &w(seg))?;
+        }
+        let vi = hive.val_find_idx(k, &w(name))?;
+        let v = &hive.node(k).vals[vi];
+        Some((v.val_type, v.data.clone()))
+    }
+
+    #[test]
+    fn registration_values_round_trip_through_the_journal() {
+        let mut h1 = RegHive::new();
+        h1.journal_on = true;
+        let mut log = Vec::new();
+        for (path, name, ty, data) in synthetic_registration() {
+            let k = create_hkcu_key(&mut h1, path, &mut log);
+            let (_, rec) = h1.value_set(k, &w(name), ty, data);
+            log.extend_from_slice(&rec.expect("a value under HKCU is kept"));
+        }
+        // a shorter binary value written under another casing replaces the first one
+        let k = create_hkcu_key(&mut h1, r"Software\Image-Line\Registrations", &mut log);
+        let (_, rec) = h1.value_set(k, &w("blob"), SS_REG_BINARY, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        log.extend_from_slice(&rec.unwrap());
+        // a deleted value stays deleted after the reload
+        let sub = create_hkcu_key(&mut h1, r"Software\Image-Line\Registrations\Sub", &mut log);
+        let vi = h1.val_find_idx(sub, &w("EMPTY")).unwrap();
+        log.extend_from_slice(&h1.value_remove(sub, vi).unwrap());
+
+        let mut h2 = RegHive::new();
+        h2.replay_journal(&log, |_, _, _| {});
+        for (path, name, ty, data) in synthetic_registration() {
+            let want = match name {
+                "Empty" => None,
+                "Blob" => Some((SS_REG_BINARY, vec![0xDE, 0xAD, 0xBE, 0xEF])),
+                _ => Some((ty, data)),
+            };
+            assert_eq!(value_of(&h2, path, name), want, "{path}\\{name}");
+        }
+    }
+
+    #[test]
+    fn binary_value_record_is_the_page_wire_format() {
+        // the bytes app/test/unit/reg-journal.test.ts checks as well (the page reads this record)
+        let rec = encode_journal_record(REG_OP_VALUE, &w("K"), &w("N"), SS_REG_BINARY, &[0, 0xFF]);
+        assert_eq!(
+            rec,
+            [2, 2, 0, 0, 0, 0x4B, 0, 2, 0, 0, 0, 0x4E, 0, 3, 0, 0, 0, 2, 0, 0, 0, 0, 0xFF]
+        );
     }
 }

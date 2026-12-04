@@ -12,7 +12,7 @@ class DomErr extends Error {
   }
 }
 
-type Mode = 'ok' | 'broken';
+type Mode = 'ok' | 'broken' | 'short' | 'stalled-write';
 interface Handle {
   closed: boolean;
   getSize(): number;
@@ -35,15 +35,18 @@ function fakeFile(modes: Mode[], data: Uint8Array) {
         return file.data.length;
       },
       read(buf, o) {
-        buf.set(file.data.subarray(o.at, o.at + buf.length));
-        return buf.length;
+        const part = file.data.subarray(o.at, o.at + (mode === 'short' ? Math.min(1024, buf.length) : buf.length));
+        buf.set(part);
+        return part.length;
       },
       write(buf, o) {
-        const next = new Uint8Array(Math.max(file.data.length, o.at + buf.length));
+        if (mode === 'stalled-write' && o.at > data.length) return 0;
+        const part = mode === 'short' || mode === 'stalled-write' ? buf.subarray(0, 1024) : buf;
+        const next = new Uint8Array(Math.max(file.data.length, o.at + part.length));
         next.set(file.data);
-        next.set(buf, o.at);
+        next.set(part, o.at);
         file.data = next;
-        return buf.length;
+        return part.length;
       },
       truncate(size) {
         file.data = file.data.slice(0, size);
@@ -74,6 +77,37 @@ const value = (name: string, text: string): Uint8Array =>
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe('regstore: partial journal transfers', () => {
+  const blob = Uint8Array.from({ length: 4096 }, (_, i) => (i * 7) & 255);
+  const record = recordBytes(REG_OP.value, 'Software\\Synthetic', 'Blob', 3, blob);
+
+  it('flushes the complete binary record and reads it back across short transfers', async () => {
+    const { file, root } = fakeFile(['short'], new Uint8Array(0));
+    vi.stubGlobal('navigator', { storage: root });
+    const state = await openRegState(vi.fn());
+    expect(state.put(record)).toBe(true);
+    expect(file.data).toEqual(record);
+    state.close();
+    const reopened = await openRegState(vi.fn());
+    expect(reopened.saved).toEqual(record);
+    reopened.close();
+  });
+
+  it('rolls an incomplete append back without replacing an existing value', async () => {
+    const original = value('Theme', 'Ash');
+    const { file, root } = fakeFile(['stalled-write', 'ok'], original);
+    vi.stubGlobal('navigator', { storage: root });
+    const state = await openRegState(vi.fn());
+    expect(state.put(record)).toBe(false);
+    expect(state.bytes).toBe(original.length);
+    expect(file.data).toEqual(original);
+    state.close();
+    const reopened = await openRegState(vi.fn());
+    expect(reopened.saved).toEqual(original);
+    reopened.close();
+  });
 });
 
 describe('regstore: the saved registry when the file cannot be read', () => {
