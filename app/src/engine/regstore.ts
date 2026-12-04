@@ -29,6 +29,15 @@ interface SyncAccess {
   flush(): void;
   close(): void;
 }
+
+/** A sync access handle can transfer fewer bytes than requested. Never advance the journal past a partial record. */
+function transferAll(buf: Uint8Array, at: number, transfer: (part: Uint8Array, at: number) => number): void {
+  for (let done = 0; done < buf.length;) {
+    const n = transfer(buf.subarray(done), at + done);
+    if (n <= 0) throw new Error('incomplete registry file transfer');
+    done += n;
+  }
+}
 interface StateFile {
   readonly kind?: 'file';
   createSyncAccessHandle(): Promise<SyncAccess>;
@@ -84,7 +93,7 @@ async function acquire(
     }
     try {
       const buf = new Uint8Array(h.getSize());
-      if (buf.length > 0) h.read(buf, { at: 0 });
+      transferAll(buf, 0, (part, at) => h.read(part, { at }));
       return { h, buf };
     } catch (e) {
       try {
@@ -292,7 +301,7 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
     const img = j.image();
     try {
       // Write compacted image at offset 0 BEFORE truncating, so QuotaExceededError or I/O failure never wipes hkcu.log to 0 bytes.
-      if (img.length > 0) h.write(img, { at: 0 });
+      transferAll(img, 0, (part, at) => h.write(part, { at }));
       h.flush();
       if (img.length < bytes) {
         h.truncate(img.length);
@@ -347,12 +356,17 @@ export async function openRegState(log: (level: 'info' | 'warn', text: string) =
       if (bytes + r.bytes.length > REG_STATE_LIMIT || j.liveBytes + r.bytes.length > REG_STATE_LIMIT)
         return refuse(`the saved registry would be over ${REG_STATE_LIMIT} bytes`);
       try {
-        h.write(r.bytes, { at: bytes });
+        transferAll(r.bytes, bytes, (part, at) => h.write(part, { at }));
         h.flush();
-      } catch (e) {
+      } catch {
         broken = true;
-        log('warn', `the registry is not kept any more: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
-        return false;
+        try {
+          h.truncate(bytes);
+          h.flush();
+        } catch {
+          // Startup replays only complete records if the failed append cannot be rolled back.
+        }
+        return refuse('the journal append or flush failed');
       }
       bytes += r.bytes.length;
       j.add(r);

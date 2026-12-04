@@ -63,6 +63,12 @@ describe('reg-journal: the record format', () => {
     expect(p?.bytes).toEqual(r);
   });
 
+  it('writes a binary value as the engine reads it (the same bytes lift/crates/ss-rt-rust checks)', () => {
+    expect(encodeRecord(REG_OP.value, 'K', 'N', 3, Uint8Array.from([0, 0xff]))).toEqual(
+      Uint8Array.from([2, 2, 0, 0, 0, 0x4b, 0, 2, 0, 0, 0, 0x4e, 0, 3, 0, 0, 0, 2, 0, 0, 0, 0, 0xff]),
+    );
+  });
+
   it('refuses a record that is cut short, an unknown op and data on a key record', () => {
     const r = rec(REG_OP.value, 'A', 'b', 4, [1, 0, 0, 0]);
     expect(parseRecord(r.slice(0, r.length - 1), 0)).toBeNull();

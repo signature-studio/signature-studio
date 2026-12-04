@@ -717,6 +717,9 @@ function onFileDlgAnswer(id: number, answer: FileDlgAnswer): void {
 function keepOpened(items: FileDlgItem[]): void {
   const item = items.find((i) => i.role === 'R');
   if (!regState || !item || !item.file || item.file.size === 0 || item.file.size > REG_STATE_LIMIT) return;
+  // Other guest dialogs (including license file import) also return R items.
+  // An OPFS file is already stored; only projects belong in the guest's Recent list.
+  if (!item.path.toLowerCase().endsWith('.flp')) return;
   const state = regState;
   const path = item.path;
   void item.file
