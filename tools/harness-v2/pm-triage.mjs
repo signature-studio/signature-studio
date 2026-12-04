@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/harness-v2/pm-triage.mjs precheck | build-prompt | validate | apply
+// tools/harness-v2/pm-triage.mjs collect-open | collect-decompose | precheck | build-prompt | validate | apply
 // Event-driven Actions PM issue-filing controller (zero schedule, zero sticky session).
 // Enforces hard anti-runaway caps, Japanese-safe duplicate suppression, non-trivial single-line
 // ```accept validation, proactive hot-file serialization, live pre-create budget re-checks,
@@ -12,12 +12,14 @@ import { REVIEW_BOT_LOGIN } from './auto-merge-gate.mjs';
 import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
+import { normalizeGraphqlAuthorLogin } from './reconcile.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
 export const CIRCUIT_BREAKER_MARKER = '<!-- harness-v2:circuit-breaker -->';
 export const MAX_ISSUES_PER_RUN = 2;
 export const MAX_OPEN_TASKS = 8;
+export const MAX_OPEN_TASKS_HARD = 12;
 export const MAX_PM_ISSUES_24H = 4;
 export const MAX_DECOMPOSE_PER_ISSUE = 1;
 export const MAX_ISSUES_PER_DECOMPOSE = 1;
@@ -43,6 +45,8 @@ export const PROJECT_NUMBER = 3;
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BUILD_OUTPUT_PREFIXES = ['lift/out-app', 'lift/target', 'app/dist'];
+const PLANNED_PLUGIN_FILE_RE =
+  /^lift\/plugins\/([a-z0-9][a-z0-9-]*)\/(?:plugin\.tsv|data\.tsv|seeds\.tsv|rva-tables\.txt)$/;
 const MAX_DECOMPOSE_BODY_CHARS = 8000;
 const MAX_DECOMPOSE_COMMENTS_CHARS = 12000;
 const MAX_TRANSITIVE_DEPENDENTS = 50;
@@ -84,6 +88,33 @@ export function sanitizePromptLegacyTokens(text = '') {
   return out;
 }
 
+const Q_OPEN_ISSUES = `
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN, first: 100, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        body
+        createdAt
+        blockedBy(first: 20) {
+          pageInfo { hasNextPage }
+          nodes { number state }
+        }
+        comments(last: 100) {
+          pageInfo { hasPreviousPage }
+          nodes {
+            author { __typename login }
+            body
+            createdAt
+          }
+        }
+      }
+    }
+  }
+}
+`;
 const Q_PROJECT =
   'query($login: String!, $number: Int!) { organization(login: $login) { projectV2(number: $number) { id fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }';
 const M_ADD =
@@ -563,17 +594,45 @@ export function extractReferencedPaths(text = '') {
   return [...new Set(extractRawReferencedPaths(text).map((p) => p.toLowerCase()))].sort();
 }
 
-export function validateReferencedRepoPaths(candidate = {}, repoRoot = DEFAULT_REPO_ROOT) {
+function loadKnownPluginSlugs(root) {
+  const tsvPath = resolve(root, 'inputs/plugin-classes.tsv');
+  if (!existsSync(tsvPath)) return new Set();
+  const slugs = new Set();
+  for (const line of readFileSync(tsvPath, 'utf8').split(/\r?\n/).slice(1)) {
+    const guestPath = line.split('\t')[0]?.trim();
+    if (!guestPath) continue;
+    const folder = guestPath.split('\\')[3];
+    if (!folder) continue;
+    const slug = folder
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    if (slug) slugs.add(slug);
+  }
+  return slugs;
+}
+
+export function validateReferencedRepoPaths(
+  candidate = {},
+  repoRoot = DEFAULT_REPO_ROOT,
+  { requireAtLeastOne = true } = {},
+) {
   const root = resolve(repoRoot);
   const rawPaths = extractRawReferencedPaths(`${candidate?.title ?? ''}\n${candidate?.body ?? ''}`);
   if (rawPaths.length === 0) {
+    if (!requireAtLeastOne) {
+      return { ok: true, invalidPaths: [], existingPaths: [] };
+    }
     return {
       ok: false,
-      reason: 'decomposition issue must reference at least one concrete repository file path',
+      reason: 'issue must reference at least one concrete repository file path',
       invalidPaths: [],
       existingPaths: [],
     };
   }
+  const pluginsRoot = resolve(root, 'lift/plugins');
+  const hasPluginsRoot = existsSync(pluginsRoot) && statSync(pluginsRoot).isDirectory();
+  let knownPluginSlugs = null;
   const invalidPaths = [];
   const existingPaths = [];
   for (const rawPath of rawPaths) {
@@ -611,6 +670,13 @@ export function validateReferencedRepoPaths(candidate = {}, repoRoot = DEFAULT_R
       existingPaths.push(rawPath);
       continue;
     }
+    const plannedPluginMatch = hasPluginsRoot ? PLANNED_PLUGIN_FILE_RE.exec(rawPath) : null;
+    if (plannedPluginMatch) {
+      knownPluginSlugs ??= loadKnownPluginSlugs(root);
+      if (knownPluginSlugs.has(plannedPluginMatch[1])) {
+        continue;
+      }
+    }
     const parentDir = dirname(absPath);
     const relParent = relative(root, parentDir);
     if (!relParent || relParent.startsWith('..') || !existsSync(parentDir) || !statSync(parentDir).isDirectory()) {
@@ -620,15 +686,15 @@ export function validateReferencedRepoPaths(candidate = {}, repoRoot = DEFAULT_R
   if (invalidPaths.length > 0) {
     return {
       ok: false,
-      reason: `decomposition issue references non-existent repo path(s): ${invalidPaths.join(', ')}`,
+      reason: `issue references non-existent repo path(s): ${invalidPaths.join(', ')}`,
       invalidPaths,
       existingPaths,
     };
   }
-  if (existingPaths.length === 0) {
+  if (requireAtLeastOne && existingPaths.length === 0) {
     return {
       ok: false,
-      reason: 'decomposition issue must reference at least one existing repository file or directory',
+      reason: 'issue must reference at least one existing repository file or directory',
       invalidPaths: [],
       existingPaths: [],
     };
@@ -650,6 +716,38 @@ export function isSubstantiveBreakerComment(comment) {
   if (comment.user?.type !== 'Bot' || comment.user?.login !== WORKER_BOT_LOGIN) return false;
   const body = String(comment.body ?? '').trim();
   return body.startsWith(CIRCUIT_BREAKER_MARKER) && !NON_SUBSTANTIVE_BREAKER_RE.test(body);
+}
+
+export function deriveCircuitBreakerState(comments = []) {
+  if (!Array.isArray(comments)) return 'unknown';
+  let state = 'unknown';
+  for (const c of comments) {
+    const type = String(c?.user?.type ?? '');
+    const login = String(c?.user?.login ?? '');
+    const body = String(c?.body ?? '').trim();
+    if (type === 'Bot') {
+      if (login === BRIDGE_BOT_LOGIN) {
+        if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
+          state = 'active';
+        } else if (body.startsWith('<!-- project-bridge:run')) {
+          state = 'cleared';
+        }
+      } else if (login === WORKER_BOT_LOGIN) {
+        if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
+          state = 'active';
+        } else if (body.startsWith('<!-- harness-v2:status:in-progress')) {
+          state = 'cleared';
+        }
+      }
+    } else if (type === 'User' && TRUSTED_OPERATOR_LOGINS.has(login)) {
+      state = 'cleared';
+    }
+  }
+  return state;
+}
+
+export function hasActiveCircuitBreaker(comments = []) {
+  return deriveCircuitBreakerState(comments) === 'active';
 }
 
 export function hasActiveSubstantiveBreaker(comments = []) {
@@ -844,6 +942,16 @@ export function checkBudget({
 } = {}) {
   const nonPrOpen = openIssues.filter((i) => !i?.pull_request);
   const openTaskCount = nonPrOpen.length;
+  const isIssueBlocked = (i) =>
+    (Array.isArray(i?.openBlockers) && i.openBlockers.length > 0) || i?.blockedTruncated === true;
+  const haltedTaskCount = nonPrOpen.filter((i) => i?.circuitBroken === true).length;
+  const blockedTaskCount = nonPrOpen.filter((i) => i?.circuitBroken !== true && isIssueBlocked(i)).length;
+  const truncatedCommentsTaskCount = nonPrOpen.filter(
+    (i) => i?.circuitBroken !== true && !isIssueBlocked(i) && i?.commentsTruncated === true,
+  ).length;
+  const activeOpenCount = openTaskCount - haltedTaskCount;
+  const runnableOpenCount = Math.max(0, activeOpenCount - blockedTaskCount - truncatedCommentsTaskCount);
+  const queueStats = { openTaskCount, activeOpenCount, runnableOpenCount, blockedTaskCount, haltedTaskCount };
   const cutoff = nowMs - 24 * 60 * 60 * 1000;
   const byNumber = new Map();
   const recentPool = Array.isArray(recentIssues24h) ? recentIssues24h : [...openIssues, ...closedIssues];
@@ -866,7 +974,7 @@ export function checkBudget({
       mode: 'decompose',
       ...(Number.isInteger(targetNum) && targetNum > 0 ? { targetIssue: targetNum } : {}),
       reason,
-      openTaskCount,
+      ...queueStats,
       recentPmCount,
       remainingSlots: 0,
     });
@@ -925,7 +1033,7 @@ export function checkBudget({
       mode: 'decompose',
       targetIssue: targetNum,
       reason: `decompose budget available for #${targetNum} (open=${openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE}, maxNew=${remainingSlots})`,
-      openTaskCount,
+      ...queueStats,
       recentPmCount,
       remainingSlots,
     };
@@ -934,27 +1042,30 @@ export function checkBudget({
     return {
       allow: false,
       reason: 'merged PR has linked issue (handled by issues:closed)',
-      openTaskCount,
+      ...queueStats,
       recentPmCount,
       remainingSlots: 0,
     };
   }
-  const openSlots = Math.max(0, MAX_OPEN_TASKS - openTaskCount);
+  const openSlots = Math.min(
+    Math.max(0, MAX_OPEN_TASKS - activeOpenCount),
+    Math.max(0, MAX_OPEN_TASKS_HARD - openTaskCount),
+  );
   const dailySlots = Math.max(0, MAX_PM_ISSUES_24H - recentPmCount);
   const remainingSlots = Math.min(MAX_ISSUES_PER_RUN, openSlots, dailySlots);
   if (remainingSlots <= 0) {
     return {
       allow: false,
-      reason: `budget cap reached (open=${openTaskCount}/${MAX_OPEN_TASKS}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H})`,
-      openTaskCount,
+      reason: `budget cap reached (open=${activeOpenCount}/${MAX_OPEN_TASKS}, total=${openTaskCount}/${MAX_OPEN_TASKS_HARD}, runnable=${runnableOpenCount}, blocked=${blockedTaskCount}, halted=${haltedTaskCount}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H})`,
+      ...queueStats,
       recentPmCount,
       remainingSlots: 0,
     };
   }
   return {
     allow: true,
-    reason: `budget available (open=${openTaskCount}/${MAX_OPEN_TASKS}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H}, maxNew=${remainingSlots})`,
-    openTaskCount,
+    reason: `budget available (open=${activeOpenCount}/${MAX_OPEN_TASKS}, total=${openTaskCount}/${MAX_OPEN_TASKS_HARD}, runnable=${runnableOpenCount}, blocked=${blockedTaskCount}, halted=${haltedTaskCount}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H}, maxNew=${remainingSlots})`,
+    ...queueStats,
     recentPmCount,
     remainingSlots,
   };
@@ -1047,11 +1158,9 @@ export function validatePmPlan(
       continue;
     }
     const candidate = { title, body };
-    if (isDecompose) {
-      const pathCheck = validateReferencedRepoPaths(candidate, repoRoot);
-      if (!pathCheck.ok) {
-        return { ok: false, error: `issue "${title}" rejected: ${pathCheck.reason}` };
-      }
+    const pathCheck = validateReferencedRepoPaths(candidate, repoRoot, { requireAtLeastOne: isDecompose });
+    if (!pathCheck.ok) {
+      return { ok: false, error: `issue "${title}" rejected: ${pathCheck.reason}` };
     }
     const duplicate = [...existingEntries, ...acceptedEntries].find((entry) => issueSimilarity(candidate, entry).isDuplicate);
     if (duplicate) {
@@ -1103,6 +1212,17 @@ export function clipInstructionsTail(instructionsTail = '', maxChars = MAX_INSTR
 }
 
 function formatSnapshotSummaries(snapshot = {}) {
+  const prByIssue = new Map();
+  for (const p of snapshot.openPrs ?? []) {
+    const ref = String(p?.headRefName ?? p?.head?.ref ?? '');
+    const m = /^agent\/issue-(\d+)$/.exec(ref);
+    if (!m) continue;
+    const issueNum = Number(m[1]);
+    const prNum = Number(p?.number);
+    if (!Number.isInteger(prNum)) continue;
+    if (!prByIssue.has(issueNum)) prByIssue.set(issueNum, []);
+    prByIssue.get(issueNum).push(prNum);
+  }
   const openSummary =
     (snapshot.openIssues ?? [])
       .filter((i) => !i?.pull_request)
@@ -1114,7 +1234,21 @@ function formatSnapshotSummaries(snapshot = {}) {
             : referencedPaths.length > 0
               ? ` [files: ${referencedPaths.slice(0, 4).join(', ')}]`
               : '';
-        return `- #${i.number}: ${i.title}${hint}`;
+        const blockerNums = Array.isArray(i.openBlockers) ? i.openBlockers : [];
+        const blockerLabel =
+          blockerNums.length > 0
+            ? `BLOCKED by ${blockerNums.map((n) => `#${n}`).join(', ')}${i.blockedTruncated ? ', ...' : ''}`
+            : i.blockedTruncated === true
+              ? 'BLOCKED'
+              : '';
+        const stateParts = [];
+        if (i.circuitBroken === true) stateParts.push('HALTED: circuit-breaker');
+        if (blockerLabel) stateParts.push(blockerLabel);
+        if (i.circuitBroken !== true && i.commentsTruncated === true) stateParts.push('UNVERIFIED: comments truncated');
+        const stateTag = stateParts.length > 0 ? ` [${stateParts.join('; ')}]` : ' [RUNNABLE]';
+        const linkedPrs = prByIssue.get(Number(i.number)) ?? [];
+        const prTag = linkedPrs.length > 0 ? ` [${linkedPrs.map((n) => `PR #${n}`).join(', ')} open]` : '';
+        return `- #${i.number}: ${i.title}${hint}${stateTag}${prTag}`;
       })
       .join('\n') || '(none)';
   const closedSummary =
@@ -1181,7 +1315,7 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected.',
     '5. Size MUST be M, L, or XL (never S, L-037). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
     `6. Do NOT list #${targetNum} (or issues blocked by #${targetNum}) in \`blocked_by\` — the harness automatically links #${targetNum} as blocked_by your prerequisite Task, moves #${targetNum} to Backlog, and re-ignites #${targetNum} once the prerequisite closes.`,
-    '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-115).',
+    '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-115); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
     `8. If the prerequisite touches any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) already touched by an UNRELATED open Issue (excluding #${targetNum} and its dependents), list that open Issue number in \`blocked_by\`.`,
     '',
     '### Output Format (REQUIRED)',
@@ -1248,17 +1382,18 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
   return [
     'You are the stateless, read-only Event-Driven PM Planner for Signature Studio.',
     `Trigger: ${snapshot.trigger ?? 'issue/pr closed'}.`,
-    `Budget: at most ${budget.remainingSlots} new Task issue(s) this run (open=${budget.openTaskCount}/${MAX_OPEN_TASKS}).`,
+    `Budget: at most ${budget.remainingSlots} new Task issue(s) this run.`,
+    `Queue health: runnable=${budget.runnableOpenCount}, blocked=${budget.blockedTaskCount}, halted=${budget.haltedTaskCount}, totalOpen=${budget.openTaskCount}/${MAX_OPEN_TASKS_HARD} (active=${budget.activeOpenCount}/${MAX_OPEN_TASKS}, pm24h=${budget.recentPmCount}/${MAX_PM_ISSUES_24H}, maxNew=${budget.remainingSlots}).`,
     '',
     '### Planning Rules',
     '1. Only propose a new Task issue when a concrete unaddressed gap remains in pm-work/plan.md or recent owner instructions AND is not already covered by an open Issue, open PR, or recently closed Issue.',
-    '2. If existing open issues already cover the active roadmap cleanly, return `{"action":"noop","reason":"...","issues":[]}`.',
+    '2. When `runnable > 0` and existing runnable open issues already cover the active roadmap cleanly, return `{"action":"noop","reason":"...","issues":[]}`. However, when `runnable === 0` (all open issues are `[BLOCKED ...]` or `[HALTED: circuit-breaker]`), do NOT return `noop` merely because halted or blocked issues exist — file up to `maxNew` genuine, independent, unblocked milestone(s) from `pm-work/plan.md` whose edited files are disjoint from open issues\' hot files so they enter `Ready` immediately.',
     '3. Every Task must be high-granularity (size M, L, or XL — never S; user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
-    '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches).',
+    '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); hallucinated paths are deterministically rejected.',
     '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
-    '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-108).',
-    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders into issue titles, bodies, or accept blocks.',
-    `8. Proactive file-overlap serialization: inspect the inferred hot-file hints in Current Open Issues below; when a new Task will edit any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) already touched by an open Issue, you MUST add that open Issue number to \`blocked_by\` so concurrent edits serialize cleanly.`,
+    '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-115).',
+    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` into issue titles, bodies, or accept blocks — always verify symbols and paths directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
+    `8. Proactive file-overlap serialization (CRITICAL): ANY mention of a shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) ANYWHERE in an issue's title or body deterministically attaches \`blocked_by\` to every open Issue citing that file (placing the new Task in \`Backlog\`, NOT \`Ready\`). When a new Task genuinely edits a shared hot file already touched by an open Issue, list that open Issue number in \`blocked_by\`. Conversely, when a Task does NOT edit a shared hot file (e.g., pure \`lift/plugins/<dir>/plugin.tsv\` batches), you MUST NOT mention \`plugins.rs\` or other unrelated hot files anywhere in its title or body — reference non-hot pointer files such as \`lift/plugins/sytrus/plugin.tsv\`, \`inputs/plugin-classes.tsv\`, \`inputs/plugin-hooks.tsv\`, \`tools/place-plugin-dlls.mjs\`, and \`tools/plugin-run/run.mjs\` instead.`,
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block:',
@@ -1329,6 +1464,87 @@ function ghGql(query, variables) {
   const res = ghApi('POST', 'graphql', { query, variables });
   if (res?.errors?.length) throw new Error(res.errors.map((e) => e.message).join('; '));
   return res.data;
+}
+
+function ghGqlPaginate(query, variables = {}) {
+  const args = ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`];
+  for (const [k, v] of Object.entries(variables)) {
+    if (v === undefined || v === null) continue;
+    args.push('-F', `${k}=${v}`);
+  }
+  const out = gh(args);
+  if (!out.trim()) return [];
+  const parsed = JSON.parse(out);
+  const pages = Array.isArray(parsed) ? parsed : [parsed];
+  for (const page of pages) {
+    if (page?.errors?.length) throw new Error(page.errors.map((e) => e.message).join('; '));
+  }
+  return pages;
+}
+
+export function mapOpenIssueNode(node) {
+  const mappedComments = (node?.comments?.nodes ?? []).map((c) => ({
+    user: c?.author
+      ? {
+          type:
+            c.author.__typename === 'Bot'
+              ? 'Bot'
+              : c.author.__typename === 'User'
+                ? 'User'
+                : String(c.author.__typename ?? ''),
+          login: normalizeGraphqlAuthorLogin(c.author),
+        }
+      : null,
+    body: typeof c?.body === 'string' ? c.body : '',
+    created_at: String(c?.createdAt ?? ''),
+  }));
+  const openBlockers = (node?.blockedBy?.nodes ?? [])
+    .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
+    .map((b) => Number(b.number))
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  const breakerState = deriveCircuitBreakerState(mappedComments);
+  const commentsTruncated = Boolean(node?.comments?.pageInfo?.hasPreviousPage) && breakerState === 'unknown';
+  return {
+    number: Number(node?.number ?? 0),
+    title: String(node?.title ?? ''),
+    body: String(node?.body ?? ''),
+    created_at: String(node?.createdAt ?? ''),
+    openBlockers,
+    blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
+    commentsTruncated,
+    circuitBroken: breakerState === 'active',
+  };
+}
+
+export function mapOpenIssuePages(pages) {
+  const list = Array.isArray(pages) ? pages : pages ? [pages] : [];
+  const out = [];
+  for (const page of list) {
+    for (const node of page?.data?.repository?.issues?.nodes ?? []) {
+      if (node) out.push(mapOpenIssueNode(node));
+    }
+  }
+  return out;
+}
+
+export function collectOpenIssues(repo, deps = {}) {
+  const [owner, name] = String(repo ?? '').split('/');
+  if (!owner || !name) {
+    throw new Error(`invalid repo for collect-open: ${repo}`);
+  }
+  const fetchPages = deps.fetchOpenIssuePages ?? ((o, n) => ghGqlPaginate(Q_OPEN_ISSUES, { owner: o, name: n }));
+  const fetchIssueComments =
+    deps.fetchIssueComments ?? ((r, n) => ghApiPaginate(`repos/${r}/issues/${n}/comments?per_page=100`));
+  return mapOpenIssuePages(fetchPages(owner, name)).map((issue) => {
+    if (!issue.commentsTruncated) return issue;
+    const fullComments = fetchIssueComments(repo, issue.number) ?? [];
+    return {
+      ...issue,
+      circuitBroken: hasActiveCircuitBreaker(fullComments),
+      commentsTruncated: false,
+    };
+  });
 }
 
 export function collectTransitiveDependents(repo, rootIssueNum, fetchIssueBlocking, maxNodes = MAX_TRANSITIVE_DEPENDENTS) {
@@ -1439,7 +1655,7 @@ export function applyPlan(repo, plan, deps = {}) {
 
   const now = deps.nowMs ?? (() => Date.now());
   const repoRoot = deps.repoRoot ?? DEFAULT_REPO_ROOT;
-  const fetchOpenIssues = deps.fetchOpenIssues ?? ((r) => ghApiPaginate(`repos/${r}/issues?state=open&per_page=100`));
+  const fetchOpenIssues = deps.fetchOpenIssues ?? ((r) => collectOpenIssues(r));
   const fetchOpenPrs = deps.fetchOpenPrs ?? ((r) => ghApiPaginate(`repos/${r}/pulls?state=open&per_page=100`));
   const fetchRecentIssues24h =
     deps.fetchRecentIssues24h ??
@@ -1513,14 +1729,15 @@ export function applyPlan(repo, plan, deps = {}) {
     const effectiveOpen = mergeByNumber(liveOpenIssues, created);
     const effectiveRecent24h = mergeByNumber(liveRecent24h, created);
 
+    const pathCheck = validateReferencedRepoPaths(item, repoRoot, { requireAtLeastOne: isDecompose });
+    if (!pathCheck.ok) {
+      skipped.push({ title: item.title, reason: `live ${pathCheck.reason}` });
+      continue;
+    }
+
     let liveDecomposeTarget = null;
     let excludedCycleNums = new Set();
     if (isDecompose) {
-      const pathCheck = validateReferencedRepoPaths(item, repoRoot);
-      if (!pathCheck.ok) {
-        skipped.push({ title: item.title, reason: `live ${pathCheck.reason}` });
-        continue;
-      }
       liveDecomposeTarget = collectDecomposeTarget(repo, targetNum, null, {
         fetchIssue,
         fetchIssueComments,
@@ -1610,6 +1827,10 @@ export function applyPlan(repo, plan, deps = {}) {
       created_at: issue.created_at ?? new Date(nowMs).toISOString(),
       size: item.size,
       status: targetStatus,
+      openBlockers,
+      blockedTruncated: false,
+      commentsTruncated: false,
+      circuitBroken: false,
     });
   }
   return {
@@ -1626,6 +1847,16 @@ function readOpt(filePath) {
 
 function main(argv) {
   const [cmd, ...rest] = argv;
+  if (cmd === 'collect-open') {
+    const [repo] = rest;
+    if (!repo) {
+      process.stderr.write('usage: pm-triage.mjs collect-open REPO\n');
+      return 2;
+    }
+    const issues = collectOpenIssues(repo);
+    process.stdout.write(`${JSON.stringify(issues)}\n`);
+    return 0;
+  }
   if (cmd === 'collect-decompose') {
     const [repo, issueNum, eventPath] = rest;
     if (!repo || !issueNum) {
@@ -1699,7 +1930,7 @@ function main(argv) {
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }
-  process.stderr.write('usage: pm-triage.mjs collect-decompose REPO ISSUE [EVENT] | precheck SNAP | build-prompt AGENTS PLAN INST SNAP | validate RAW SNAP | apply PLAN\n');
+  process.stderr.write('usage: pm-triage.mjs collect-open REPO | collect-decompose REPO ISSUE [EVENT] | precheck SNAP | build-prompt AGENTS PLAN INST SNAP | validate RAW SNAP | apply PLAN\n');
   return 2;
 }
 

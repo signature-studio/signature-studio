@@ -36,11 +36,31 @@ export async function noThanks(guest) {
   return true;
 }
 
-/** the Welcome window is closed with Escape: the default project opens (tools/smoke/welcome-flow.mjs, flow B). The start list's rows are not read by
- *  name here (the pixels are the only text), so the Default project is taken this way and not by a row's place */
-export async function closeWelcome(guest) {
-  await guest.focusDesktop();
-  await guest.escape();
+/** the Welcome window is closed with Escape: the default project opens (tools/smoke/welcome-flow.mjs, flow B). Retries focusDesktop+Escape if headless focus slips and Welcome stays open while engine-idle (pass { retries: 1 } for strict single-shot Welcome-close gates) */
+export async function closeWelcome(guest, { retries = 3, waitMs = 2500, pollMs = 250 } = {}) {
+  const attempts = Math.max(1, Number(retries) || 1);
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    await guest.focusDesktop();
+    if (attempt > 0) {
+      const preState = await guest.state().catch(() => null);
+      if (preState && preState.state !== 'engine-idle') return;
+      const preWin = await guest.findWindow((x) => x.cls === WELCOME).catch(() => undefined);
+      if (!preWin) return;
+    }
+    await guest.escape();
+    if (attempt + 1 >= attempts) return;
+    const deadline = Date.now() + waitMs;
+    let stillWelcomeIdle = true;
+    while (Date.now() < deadline) {
+      await sleep(pollMs);
+      const cur = await guest.state().catch(() => null);
+      if (cur && cur.state !== 'engine-idle') return;
+      const win = await guest.findWindow((x) => x.cls === WELCOME).catch(() => undefined);
+      if (win === null) return;
+      stillWelcomeIdle = cur?.state === 'engine-idle' && Boolean(win);
+    }
+    if (!stillWelcomeIdle) return;
+  }
 }
 
 /** the title and the Welcome window: the project is open when the title has changed, the Welcome window is gone, and engine-idle has settled (not merely a brief gap before default-project load / TMissingPluginsForm) */

@@ -3,7 +3,7 @@
 // Issue #1421 (fixed): before the fix the engine stopped with exit code 134 about 5 s after the open (the stop reason is in the scenario's JSON, engineStop).
 // The mark is off now: the scenario must pass.
 import path from 'node:path';
-import { dismissProblems, noThanks, openProjectFile, sleep, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
+import { closeWelcome, dismissProblems, noThanks, openProjectFile, sleep, waitProjectOpen, waitStable, WELCOME } from '../../lib/flow.mjs';
 
 export const DEMO = path.join('Data', 'Demo projects', 'Demo songs', 'DEDZII - NIGHT TERROR.flp');
 
@@ -15,8 +15,10 @@ export default {
     const first = await waitStable(guest, 180000);
     notes.push(`first state ${first.state} after ${first.waitedMs} ms`);
     if (first.state !== 'engine-idle') return { ok: false, engineState: first.state, notes };
-    await noThanks(guest);
-    await guest.escape();
+    if (await guest.findWindow((w) => w.cls === WELCOME)) {
+      await noThanks(guest);
+      await closeWelcome(guest);
+    }
     const def = await waitProjectOpen(guest, first.title, 120000);
     notes.push(`default project ${def.opened ? 'open' : 'not open'}: title "${def.title}", state ${def.state}`);
     if (!def.opened) return { ok: false, engineState: def.state, notes };

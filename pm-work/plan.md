@@ -15,12 +15,12 @@
 
 依頼者の言葉の要点、関係する目標、コードから分かる現状(パスと行番号つき。推定は推定と書く)、実測、前提、受け入れの条件(案)の順に書く。
 
-| 課題 | 依頼者の言葉の要点 | 関係する目標 | 実測 | 現在の実装・追跡状況（2026-12-03 `main` `261f8e92` 監査済み） |
+| 課題 | 依頼者の言葉の要点 | 関係する目標 | 実測 | 現在の実装・追跡状況（2026-12-04 `main` `118ab0f4` 監査済み） |
 |---|---|---|---|---|
 | C-1 | HiDPI に対応しておらず、画面がぼやける | P2 | survey-c1-hidpi | **基本実装済み（`#1347`・`#1593` クローズ、Tier-1 `r01` DPR 1/2 稼働中。再実装起票不要／最終受理の DPR 1.5・P3 確認は `#1609` 完了後）** |
 | C-2 | 画面の描画が音声処理を圧迫する。Worker 分離は完了していないのか | P3(最優先)、P2 | survey-c2-worker-split | **Worker 分離は実装済み（`ss-engine`/`ss-render`/`AudioWorklet`）／P3・P2 性能目標は `#1609`・`#1610`（Open）で進行中（重複起票不要）** |
-| C-3 | 言語パック・テーマ・プロジェクトテンプレートなど、FL Studio 自体が必要とする物が揃っていない | P1、機能 | survey-c3-fl-resources | **配信基盤・テーマ・テンプレート・デモ曲は実装済み（`#1395` クローズ、`r10`/`r03` 稼働中。基本配信の再起票不要／`r11` 多言語 E2E と差分 0 確認が残件）** |
-| C-4 | 内蔵のエフェクトとインストゥルメントが 1 つも無い(目標は約 141。L-034) | P1、P3 | survey-c4-builtin-plugins | **基盤・1 プラグイン 1 wasm 完了（エフェクト 29 件・インストゥルメント 1 件・補助 4 件着地）／第 1 段は `#1599`・`#1604`・`#1605`（Open）で進行中（重複起票不要）** |
+| C-3 | 言語パック・テーマ・プロジェクトテンプレートなど、FL Studio 自体が必要とする物が揃っていない | P1、機能 | survey-c3-fl-resources | **配信基盤・テーマ・テンプレート・デモ曲は実装済み（`#1395` クローズ、`r10`/`r03` 稼働中、run `47363950773` で `r11` のドイツ語切替後リロードもエンジン停止なし確認済み。残件は `r11` の英語固定 `/^Language/` 照合修正・Browser コンソールエラー確認と差分 0 確認）** |
+| C-4 | 内蔵のエフェクトとインストゥルメントが 1 つも無い(目標は約 141。L-034) | P1、P3 | survey-c4-builtin-plugins | **基盤・1 プラグイン 1 wasm 完了（エフェクト 29 件・インストゥルメント 1 件・補助 4 件着地）／第 1 段は `#1599`・`#1604`・`#1605`（Open）。非重複・未ブロックの第 2 段（エフェクト 16 件・インストゥルメント 16 件）は独立着手可能** |
 | C-5 | Serum 2・OTT など、多数の外部プラグインが無い | P3 | survey-c5-external-plugins | **調査・単体ホスト検証完了（`#1336`〜`#1338`・`#1569`・`#1572`・`#1576` クローズ）／FL ゲスト統合は `#1598`（Open）で進行中（重複起票不要）** |
 | C-6 | Tempo・Song Position・Pattern Selector などトップバーのコンテキストメニューが機能しない | P2 | survey-c6-topbar-menus | **実装済み（`#1346`・`#1311` クローズ、Tier-1 `r16-topbar-menu-value` 稼働中。新規実装起票不要）** |
 
@@ -34,7 +34,7 @@
 - 実測が要ること: 拡大率 2 の headless Chrome で、canvas の幅 ÷(CSS の幅 × 拡大率)を測る(survey-c1-hidpi)。
 - 前提: 画素数を増やすと、描画の所要が増える(推定)。C-2 の後に行う。
 - 受け入れの条件(案): 拡大率 2 と 1.5 で、canvas の幅と高さが CSS の大きさ × 拡大率(±1 画素)に一致する。C-2 の受理の後に、P3 の underrun が 0 であることを確かめる。
-- **現在の実装状況（2026-12-03 `main` `261f8e92` 監査済み — 基本実装の再起票不要）**:
+- **現在の実装状況（2026-12-04 `main` `118ab0f4` 監査済み — 基本実装の再起票不要）**:
   - `app/src/ui/screen-fit.ts`（`chooseGuestScreen`）・`app/src/ui/desktop.ts` で CSS サイズ × `devicePixelRatio` の物理ピクセル描画および `1 / devicePixelRatio` 等倍表示を実装済み（`#1347` クローズ）。`#1593`（PR `#1600`）で 2D `ImageData` フォールバックも廃止し WebGL2 ゼロコピー描画（`app/src/engine/desk-gl.ts`）へ一本化済み（L-107）。カーソル HiDPI も L-087 確認済み（`smoke/cursor-size.mjs` は `expectFail: null`）。
   - Tier-1 回帰 E2E `tools/e2e/scenarios/regression/r01-hidpi-edge-and-text.mjs`（`expectFail: null`）が DPR 1・2 で常時検証中。最終受理の残り条件である DPR 1.5 の実測確認および C-2 受理後の P3 underrun=0 確認は、`#1609`（P3）完了後の最終検証フェーズで追跡する（HiDPI 基本実装の重複起票は不要）。
 
@@ -47,7 +47,7 @@
 - 実測が要ること: スレッドの配置(CDP の Target の数と Worker の URL)と、描画の所要(window.__app.deskStats の composeMs・putMs)(survey-c2-worker-split)。P3 の underrun は、所定のプロジェクトが runner に無いので、未確認になる。
 - 前提: P3 の所定のプロジェクトは依頼者の個人のファイルで、runner に無い。入力が無いと作業者は報告して止まる。
 - 受け入れの条件(案): (a) 描画の合成と提示が、音声の書き込みと別の Worker で動く(実測: Target の数と、Worker の URL)。(b) P3 の実測(所定のプロジェクト、Song Mode、n=3)で underrun が 0。
-- **現在の実装状況（2026-12-03 `main` `261f8e92` 監査済み — Worker 分離実装済み、性能目標は `#1609`/`#1610` で進行中、重複起票不要）**:
+- **現在の実装状況（2026-12-04 `main` `118ab0f4` 監査済み — Worker 分離実装済み、性能目標は `#1609`/`#1610` で進行中、重複起票不要）**:
   - Worker 分離実装済み（`app/src/engine/client.ts`）: エンジン Worker（`app/src/engine/worker.ts`、`ss-engine`）＋ゲストスレッド用 `pthread-worker.ts`、描画専用 Worker（`app/src/engine/render-worker.ts`、`ss-render`、OffscreenCanvas + WebGL2 `desk-gl.ts` ゼロコピー提示）、遅延 I/O Worker（`chunk-io-worker.ts`）、音声出力 `AudioWorklet`（`app/src/audio/page-audio.ts`）に分離済み。
   - Tier-1 回帰 E2E `r17-mouse-1000hz-no-dropout.mjs`・`r18-startup-no-dropout-10s.mjs`（双方 `expectFail: null`）および `tools/perf-gate/run.mjs`（`p3.underrunQuanta == 0`）稼働中。P3 実音・1000 Hz マウス条件の underrun 0 は Open Issue `#1609`、P2 120 fps は Open Issue `#1610` で対応中。
 
@@ -61,9 +61,9 @@
 - 前提: 共通の前提の inventory(インストーラの一覧)。作る経路と実現可能性は、下の「共通の前提」の節。
 - 配信の方針の分類: 起動前に取る物(配信の方針 L-035)。今の bundle では seed pack に入る(app/scripts/pack-seed.mjs の 1〜7 行: 「the guest runs の前にハーネスが読むホストファイル」を 1 つにまとめる。seed pack は 20780949 B。run 44673024703 の判定の出力)。言語・テーマ・テンプレートが、そのうち何バイトかは、survey-c3 で測る(推定: seed の行の中に在る)。
 - 受け入れの条件(案): 全件の一覧と抽出ツリーの差が 0。起動時の「見つからない」が 0。言語・テーマ・テンプレートの件数が一覧と一致する。起動前の取得に含まれ、P1 の 10 秒を超えない。
-- **現在の実装状況（2026-12-03 `main` `261f8e92` 監査済み — 基本リソース配信は実装済み、重複起票不要）**:
+- **現在の実装状況（2026-12-04 `main` `118ab0f4` 監査済み — 基本リソース配信は実装済み、重複起票不要）**:
   - インストーラ全件一覧 `inputs/installer-files.tsv`（27,403 行）確定済み。`ci/resources-prefixes.txt` により `System\Languages\`・`Artwork\`・`Data\Templates\`・`Data\Demo projects\`・`Data\System\`・`Data\Projects\` 等を抽出し VFS へ配信済み。`lift/plugins/ilsvg/`（`ILSvg_x64.dll`）も lift 済み（`#1395` クローズ）。
-  - Tier-1 回帰 E2E `r10-theme-switch-all-13.mjs`（全 13 テーマ、`expectFail` 指定なし・常時ゲート有効）・`r03-open-demo-project.mjs`（`expectFail: null`）・`smoke/file-open-demo.mjs`（`expectFail: null`）が稼働中。残確認は `tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs`（旧 `expectFail: ['#1395', 'new']` 印精査）と最終受理時のインベントリ差分 0 確認。
+  - Tier-1 回帰 E2E `r10-theme-switch-all-13.mjs`（全 13 テーマ、`expectFail` 指定なし・常時ゲート有効）・`r03-open-demo-project.mjs`（`expectFail: null`）・`smoke/file-open-demo.mjs`（`expectFail: null`）が稼働中。`r11-language-switch-all-7.mjs` は `#1395` クローズ後の run `47363950773`（`regression-dpr1`）で `de` リロードがエンジン停止なく通過済みであり、残件はドイツ語切替後に英語見出し `/^Language/`（`r11-language-switch-all-7.mjs:80`）を探す E2E 実装の多言語対応、Browser コンソールエラー 0 件確認、旧 `#1395` 印の精査（`tools/e2e/scenarios/regression/common.mjs:19`）、および最終受理時のインベントリ差分 0 確認。
 
 ### C-4 内蔵のエフェクトとインストゥルメント(目標 約 141)
 
@@ -82,11 +82,14 @@
 - 後回しの VFX 系(案): DLL の PE の import に OpenGL の DLL(opengl32 など)を含む物。一覧と理由を計画に書き、着手の条件は survey の結果で決める。
 - 受け入れの条件(案): (a) 目標の全件(後回しの VFX 系を除く)について、inventory の各 DLL に、ci/extract-dlls.tsv の行(SHA-256 つき)と、lift 対象の表の行と、hook 点が在る。(b) 全件が lift・compile・link を通る。(c) 全件が起動確認で通る(state が engine-idle、standIn が false、error が null)。(d) 各種類で 1 件以上が UI から選べる(C-6 の後)。(e) 後回しの VFX 系は、名前の一覧と理由(OpenGL)が計画に在る。(f) 各プラグインの wasm が、起動後のバックグラウンド取得で届き、起動(P1)を遅らせない。
 - 最初の 1 件(配信の方針の試行): 3 件の Fruity(Balance・Filter・Delay 2)のうち、Fruity Balance を案として始める。大きさは未確認。survey-c4 が測って、3 件のうち最も小さい物に替えてよい。lift/harness/hyb/lists/ には Fruity の lowered の一覧が無いので、最初の 1 件は、直接 wasm 化の一覧を作るところから始まる(推定)。
-- **現在の実装状況（2026-12-03 `main` `261f8e92` 監査済み — 基盤完了、第 1 段は `#1599`/`#1604`/`#1605` で進行中、重複起票不要）**:
+- **現在の実装状況（2026-12-04 `main` `118ab0f4` 監査済み — 基盤完了、第 1 段は `#1599`/`#1604`/`#1605` で追跡中、第 2 段クリーン組は独立起票可能）**:
   - 確定インベントリ `inputs/plugin-classes.tsv`（182 行）: 内蔵エフェクト本体 91 件（うち OpenGL VFX 1 件、非 VFX 90 件）、内蔵インストゥルメント本体 51 件。後回し VFX 一覧は `inputs/vfx-deferred.tsv`（11 行）に記録済み。
   - 基盤完了: `lift/crates/ss-build/src/plugins.rs` による `lift/plugins/<name>/plugin.tsv` テーブル・Plugin database `.nfo` 自動生成（`#1484`・`#1535` クローズ、`smoke/plugin-database-*`・`smoke/plugin-manager-opens` は `expectFail: null`）、1 プラグイン 1 wasm 分離（`xmod/*.wasm`、`app/src/engine/xmod.ts`）＋起動後遅延取得（`manifest.lazy`、`#1570`・`#1574`・`#1577` クローズ）、イメージ領域拡張（`GLOBAL_BASE = 0x4800_0000`、`RM_MAX = 512`、`#1573` クローズ）、`ci/plugin-builtin-prefixes.txt`＋`tools/place-plugin-dlls.mjs`＋`plugin-builtin-*` R2 キャッシュ整備済み。
   - `main` 着地済み（`lift/plugins/` 33 ディレクトリ＋`lift/harness/b2d2/modules.tsv` の `fruity_delay2_x64.dll`）: エフェクト本体 29 件、インストゥルメント本体 1 件（`sytrus`）、補助・共通 4 件（`ilsvg`・`lameenc`・`plugin-manager`・`reverb`）。
-  - 進行中 Open Issue: `#1599`（`FLEX_x64.dll`）、`#1604`（内蔵インストゥルメント第 1 段 16 件、`#1599` 待ち）、`#1605`（内蔵エフェクト未着地 16 件）。上記完了後の次段候補は内蔵エフェクト残り約 45 件（波 2 除外 10 件の修正含む）と内蔵インストゥルメント残り約 29 件。
+  - 進行中・停止中の Open Issue: `#1599`（`FLEX_x64.dll`、サーキットブレーカー停止中）、`#1604`（内蔵インストゥルメント第 1 段 16 件、`#1599` 待ち）、`#1605`（内蔵エフェクト第 1 段 16 件、サーキットブレーカー停止中）。
+  - **未着手・独立起票可能な第 2 段候補（`lift/plugins/<dir>/plugin.tsv` のみ追加、共有ファイル変更なし、参照先: `lift/plugins/sytrus/plugin.tsv`・`inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`・`tools/place-plugin-dlls.mjs`・`tools/plugin-run/run.mjs`）**:
+    - **C-4 内蔵エフェクト第 2 段（16 件、非 VFX・`pm-work/findings/wave2-round2.md` の除外 10 件・`edison`・`patcher`・`#1605` 対象を除くクリーン組）**: `fruity-db-meter`・`gross-beat`・`hardcore`・`hyper-chorus`・`low-lifter`・`luxeverb`・`maximus`・`multiband-delay`・`newtime`・`newtone`・`pitch-shifter`・`pitcher`・`razer-chroma`・`soundgoodizer`・`spreader`・`transient-processor`（残りのクリーン組および除外 10 件修正は次段で追跡）。
+    - **C-4 内蔵インストゥルメント第 2 段（16 件、非 VFX・`autogun`・`patcher`・`#1604`/`#1599`/`#1598` 対象を除くクリーン組）**: `fruity-granulizer`・`fruity-keyboard-controller`・`fruity-slicer`・`fruity-video-player`・`fruity-voltage-controller`・`gms`・`harmless`・`harmor`・`midi-out`・`minisynth`・`morphine`・`ogun`・`plucked`・`poizone`・`sakura`・`sawer`（残りは次段で追跡）。
 
 ### C-5 外部プラグイン(Serum 2・OTT・Vital)
 
@@ -114,7 +117,7 @@
 - 前提: 外部のインストーラは作業ジョブに届く(上の現状)。P3 の確認は、C-2 の後に行う。
 - 受け入れの条件: 上の 5 つ。
 - 依頼者の追加(2026-11-29): Fresh Air・GClip・Kilohearts 系一式を lift の対象に含める(R2 の 3 つの zip。SHA-256 の正は R2 のカスタムメタデータで、extract ステップが計算値と照らす。ci/r2-inspect.txt と agent.yml の「入力の調査」)。Issue は下書き 285(pm-work/issue-drafts/wave1ck/)。起票は保留: 判定の cfhex が ci/artifacts.lock の ETag を検出するため、guard/scan.sh の扱いの判断を待つ。
-- **現在の実装状況（2026-12-03 `main` `261f8e92` 監査済み — 統合は `#1598` で進行中、重複起票不要）**:
+- **現在の実装状況（2026-12-04 `main` `118ab0f4` 監査済み — 統合は `#1598` で進行中、重複起票不要）**:
   - 外部入力調査・一覧（`inputs/external-plugins.tsv` 102 行、`#1572` クローズ）、イメージ領域拡張（`#1573` クローズ）、`DispatchMessageW` 修正（`#1576` クローズ）、および Plugin Manager 走査調査（`#1569` クローズ）は完了済み。`ci/artifacts.lock` の ETag 扱いも `guard/scan.sh` で解決済み。
   - FL ゲスト統合（`Fruity Wrapper_x64.dll` の lift と Serum 2 / Vital / OTT / Fresh Air / GClip / Kilohearts 接続）は Open Issue `#1598` で進行中。
 
@@ -127,7 +130,7 @@
 - 実測が要ること: headless Chrome で、右クリック後の画面の差と、ログ(survey-c6-topbar-menus)。
 - 前提: メニューの描画は、画面の合成(C-2 の分離)の上に載る。C-4 の UI からの選択が、このメニューに依る。
 - 受け入れの条件(案): Tempo・Song Position・Pattern Selector の右クリックで、メニューが画面に出る(前後の画面の差が 0 でない)。項目を選ぶと、値が変わる(Tempo の値など)。
-- **現在の実装状況（2026-12-03 `main` `261f8e92` 監査済み — 実装済み・Tier-1 稼働中、新規実装起票不要）**:
+- **現在の実装状況（2026-12-04 `main` `118ab0f4` 監査済み — 実装済み・Tier-1 稼働中、新規実装起票不要）**:
   - 右クリック入力は `app/src/input/pointer.ts` → `lift/runtime/ss_input.c`（`WM_CONTEXTMENU`）経路で FL 本体のカスタムポップアップメニュー（`TQuickPopupMenuWindow`）を開き、項目選択で値が変化する（`#1346`・`#1311` クローズ）。Win32 `TrackPopupMenu` スタブは `lift/runtime/ss_crash1_menu.c` に残るがトップバー 3 部品は `TQuickPopupMenuWindow` を使用するため動作に影響しない。
   - Tier-1 回帰 E2E `tools/e2e/scenarios/regression/r16-topbar-menu-value.mjs`（`expectFail: null`）で Tempo・Song Position・Pattern Selector の 3 部品を継続検証中。
 
@@ -213,6 +216,7 @@
 - 2026-11-21(inventory): インストーラの全ファイルの一覧の経路を入れた(タスク inventory-0。extract ジョブの 2 段階と run ジョブの 1 ステップが inventory の作業だけで動く。driver/inventory.mjs・driver/inventory-commit.sh・queue/tasks/inventory-0.md)。spec/driver.test.sh は 182 件が通る。queue/tasks の検査は、mode: script なら run: の行、mode: agent なら 規模: 大を要求する形に直した。実インストーラでの動作は未確認。
 - 2026-11-21(L-038): 依頼者の是正で、エージェントのタスクは 1 件ごとに queue/tasks/<名前>.md を持ち、内容が互いに異なる決まりにした。型(queue/kinds)から機械的に出した本文は、mode: agent でも起動しない(fill が検査し、閉じる)。spec/driver.test.sh は、accept の行と見出しの重複が 0 であることと、型に mode: agent が無いことを検査する。lower-0x の古い型は、型の行が無いので、この検査の対象外(指示一覧 L-037)。
 - 2026-12-02(L-104 命名正規化および Issue 起票済み・対応済み項目の整理): `pm-work/plan.md` 内の旧称トークンを Signature Studio 標準命名(`ss-build`・`ss-engine`・`ss_*`・`extract-installer.mjs`)へ正規化した。また、重複起票を防ぐため、既に起票済み・対応済みの項目を明記する:
-  - 完了・クローズ済み: `#1575`（起動時 2 fps 調査およびスプラッシュ描画の改善）、`#1395`（多言語起動および `ILSvg_x64.dll` 対応）。
-  - 起票済み（Open / Project #3 管理中）: `#1596`（Unlock / ライセンス登録のオフライン認証・OPFS 永続化）、`#1597`（Detached Window の Document PiP / 独立ポップアップウィンドウ対応）、`#1598`（外部 VST3 プラグイン統合・Fruity Wrapper / Serum 2 / Vital / OTT 等）、`#1599`（`FLEX_x64.dll` の lift と組み込みシンセ統合）、`#1604`（内蔵インストゥルメント第 1 段 16 件の 1 プラグイン 1 wasm 化、`#1599` 待ち）、`#1605`（内蔵エフェクト未着地 16 件の 1 プラグイン 1 wasm 化）。
-- 2026-12-03(`main` `261f8e92` 実コード・Project `#3` 監査同期): L-033 の受理定義・C-1〜C-6 の受け入れ条件および過去の計測・調査記録をそのまま保持したうえで、各節に `main`（`261f8e92`）時点の実測・実装状況と現行 Harness V2 運用を追記した。現在の Project `#3` Open Issue は 8 件（上限 `8/8`: `#1596`・`#1597`・`#1598`・`#1599`・`#1604`・`#1605`・`#1609`・`#1610`、重複起票禁止）。スロット空き後の次期候補は C-4 内蔵エフェクト第 2 段（波 2 除外 10 件修正含む）、C-4 内蔵インストゥルメント第 2 段、C-3 `r11-language-switch-all-7` 旧 `#1395` 印精査、C-1 最終受理向け DPR 1.5 実測（`#1609` 完了後）、および `r14-chord-progression-start`（旧 `#1386` 印精査）。
+  - 完了・クローズ済み: `#1575`（起動時 2 fps 調査およびスプラッシュ描画の改善）、`#1395`（多言語起動および `ILSvg_x64.dll` 対応）、`#1386`（コード進行ツール起動）、`#1596`（PR `#1627` / `a1ad3ccfd`: Unlock / `.reg` オフライン認証および OPFS 永続化）。
+  - 起票済み（Open / Project #3 管理中）: `#1597`（Detached Window の Document PiP / 独立ポップアップウィンドウ対応、`#1610` 待ち）、`#1598`（外部 VST3 プラグイン統合・Fruity Wrapper / Serum 2 / Vital / OTT 等、`#1599` 待ち）、`#1599`（`FLEX_x64.dll` の lift と組み込みシンセ統合、サーキットブレーカー停止中）、`#1604`（内蔵インストゥルメント第 1 段 16 件の 1 プラグイン 1 wasm 化、`#1599` 待ち）、`#1605`（内蔵エフェクト第 1 段 16 件の 1 プラグイン 1 wasm 化、サーキットブレーカー停止中）、`#1609`（P3 音声途切れ 0、サーキットブレーカー停止中）、`#1610`（P2 120 fps、`#1609` 待ち）。
+- 2026-12-03(`main` `261f8e92` 実コード・Project `#3` 監査同期): L-033 の受理定義・C-1〜C-6 の受け入れ条件および過去の計測・調査記録をそのまま保持したうえで、各節に実測・実装状況と現行 Harness V2 運用を追記した。
+- 2026-12-04(`main` `118ab0f4` 実コード・GitHub GraphQL / Project `#3` 監査同期): `#1596`（PR `#1627` / `main` コミット `a1ad3ccfd`）のクローズおよびライブ GraphQL スナップショット（`tools/harness-v2/pm-triage.mjs collect-open` 確認）を反映し、Open Issue を 7 件（実行可能 `0` 件、サーキットブレーカー停止 `3` 件: `#1599`・`#1605`・`#1609`、ブロック中 `4` 件: `#1597`・`#1598`・`#1604`・`#1610`）へ更新した。既存の Open Issue とは変更ファイルが重複せず即座に `Ready` 投入可能な未着手マイルストーンは、(1) C-4 内蔵エフェクト第 2 段 16 件（`lift/plugins/<dir>/plugin.tsv` のみ、共有ファイル変更なし）、(2) C-4 内蔵インストゥルメント第 2 段 16 件（`lift/plugins/<dir>/plugin.tsv` のみ、共有ファイル変更なし）、(3) C-3 `r11-language-switch-all-7` 全 7 言語 E2E 修正・旧 `#1395` 印精査（`tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs`・`tools/e2e/scenarios/regression/common.mjs`、run `47363950773` で `de` リロード停止なし確認済み）および `r14-chord-progression-start` 実動確認・旧 `#1386` 印精査（`tools/e2e/scenarios/regression/r14-chord-progression-start.mjs`・`tools/e2e/scenarios/regression/common.mjs`）。C-1 最終受理向け DPR 1.5 実測は `#1609` 完了後に追跡する。

@@ -128,6 +128,7 @@ import {
   MAX_ISSUES_PER_RUN,
   MAX_OPEN_TASKS,
   MAX_OPEN_TASKS_DECOMPOSE,
+  MAX_OPEN_TASKS_HARD,
   MAX_PLAN_CHARS,
   MAX_PM_ISSUES_24H,
   MAX_PM_ISSUES_24H_DECOMPOSE,
@@ -144,17 +145,22 @@ import {
   clipInstructionsTail,
   clipPlanMd,
   collectDecomposeTarget,
+  collectOpenIssues,
   collectTransitiveDependents,
   countPmDecomposedComments,
+  deriveCircuitBreakerState,
   extractRawReferencedPaths,
   extractReferencedPaths,
   extractSingleAcceptCommand,
   extractWaveOrdinals,
+  hasActiveCircuitBreaker,
   hasActiveSubstantiveBreaker,
   inferHotFileBlockers,
   inferHotFiles,
   isSubstantiveBreakerComment,
   issueSimilarity,
+  mapOpenIssueNode,
+  mapOpenIssuePages,
   ngramDice,
   ngramJaccard,
   prHasLinkedIssue,
@@ -3498,6 +3504,257 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
   });
   assert.equal(alreadyDecompApply.applied.length, 0);
   assert.match(alreadyDecompApply.skipped[0].reason, /already decomposed/);
+});
+
+test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_TASKS_HARD cap, starvation prompt, and create-mode path check', () => {
+  const nowMs = Date.parse('2026-12-04T18:00:00Z');
+  assert.equal(MAX_OPEN_TASKS, 8);
+  assert.equal(MAX_OPEN_TASKS_HARD, 12);
+
+  const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+  const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+  const operatorUser = { type: 'User', login: 'pycabbage' };
+  const untrustedUser = { type: 'User', login: 'random-outsider' };
+  const workerInfraBreaker = {
+    user: workerUser,
+    body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (2 infra/open-pr failures reached limit (2)).`,
+  };
+  const bridgeBreaker = {
+    user: bridgeUser,
+    body: `${CIRCUIT_BREAKER_MARKER} Bridge circuit breaker tripped.`,
+  };
+
+  // 1. hasActiveCircuitBreaker strictly verifies trusted bot authors & clearing comments
+  assert.equal(hasActiveCircuitBreaker([]), false);
+  assert.equal(hasActiveCircuitBreaker([{ user: untrustedUser, body: workerInfraBreaker.body }]), false);
+  assert.equal(hasActiveCircuitBreaker([{ user: { type: 'Bot', login: 'other[bot]' }, body: workerInfraBreaker.body }]), false);
+  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker]), true);
+  assert.equal(hasActiveCircuitBreaker([bridgeBreaker]), true);
+  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: untrustedUser, body: 'please retry' }]), true);
+  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: bridgeUser, body: '<!-- project-bridge:run:sendback -->' }]), false);
+  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: workerUser, body: '<!-- harness-v2:status:in-progress -->' }]), false);
+  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: operatorUser, body: 'retrying after infra fix' }]), false);
+  assert.equal(
+    hasActiveCircuitBreaker([
+      workerInfraBreaker,
+      { user: bridgeUser, body: '<!-- project-bridge:run:retry -->' },
+      workerInfraBreaker,
+    ]),
+    true,
+  );
+
+  // 2. GraphQL collect-open mapping normalizes Bot __typename login, resolves truncated comments via REST fallback, and extracts openBlockers + circuitBroken
+  const mockPages = [
+    {
+      data: {
+        repository: {
+          issues: {
+            nodes: [
+              {
+                number: 1599,
+                title: 'FLEX integration',
+                body: 'Touches lift/crates/ss-build/src/plugins.rs',
+                createdAt: '2026-12-03T10:00:00Z',
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1500, state: 'CLOSED' }] },
+                comments: {
+                  pageInfo: { hasPreviousPage: false },
+                  nodes: [
+                    { author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' }, body: '<!-- project-bridge:run -->', createdAt: '2026-12-04T07:31:04Z' },
+                    { author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' }, body: workerInfraBreaker.body, createdAt: '2026-12-04T07:48:07Z' },
+                  ],
+                },
+              },
+              {
+                number: 1604,
+                title: 'Builtin generators wave 1',
+                body: 'Touches lift/plugins/sytrus/plugin.tsv',
+                createdAt: '2026-12-03T10:05:00Z',
+                blockedBy: { pageInfo: { hasNextPage: true }, nodes: [{ number: 1599, state: 'OPEN' }, { number: 1596, state: 'CLOSED' }] },
+                comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+              },
+              {
+                number: 1608,
+                title: 'Long-comment halted issue',
+                body: 'Touches tools/harness-v2/pm-triage.mjs',
+                createdAt: '2026-12-03T10:10:00Z',
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                comments: {
+                  pageInfo: { hasPreviousPage: true },
+                  nodes: [{ author: { __typename: 'User', login: 'random-outsider' }, body: 'status ping', createdAt: '2026-12-04T09:00:00Z' }],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  ];
+  // Standalone mapOpenIssueNode flags commentsTruncated when hasPreviousPage is true and tail has no breaker/clearing marker
+  const rawTruncatedNode = mapOpenIssueNode(mockPages[0].data.repository.issues.nodes[2]);
+  assert.deepEqual([rawTruncatedNode.circuitBroken, rawTruncatedNode.commentsTruncated], [false, true]);
+  assert.equal(deriveCircuitBreakerState([]), 'unknown');
+  assert.equal(deriveCircuitBreakerState([workerInfraBreaker]), 'active');
+  assert.equal(deriveCircuitBreakerState([workerInfraBreaker, { user: operatorUser, body: 'retry' }]), 'cleared');
+  // Unresolved truncated node is never silently counted as runnable nor mislabeled [RUNNABLE]
+  const truncBudget = checkBudget({ openIssues: [rawTruncatedNode], nowMs });
+  assert.deepEqual([truncBudget.openTaskCount, truncBudget.activeOpenCount, truncBudget.runnableOpenCount, truncBudget.haltedTaskCount], [1, 1, 0, 0]);
+  assert.match(buildPmPrompt({ snapshot: { openIssues: [rawTruncatedNode], closedIssues: [], openPrs: [] } }), /#1608: Long-comment halted issue .* \[UNVERIFIED: comments truncated\]/);
+
+  // collectOpenIssues falls back to full comment pagination ONLY for truncated-unknown issues and resolves circuitBroken accurately
+  const commentFallbackCalls = [];
+  const mappedOpen = collectOpenIssues('signature-studio/signature-studio', {
+    fetchOpenIssuePages: () => mockPages,
+    fetchIssueComments: (_repo, num) => {
+      commentFallbackCalls.push(num);
+      return [workerInfraBreaker, { user: untrustedUser, body: 'status ping' }];
+    },
+  });
+  assert.deepEqual(commentFallbackCalls, [1608]);
+  assert.equal(mappedOpen.length, 3);
+  assert.deepEqual(mappedOpen[0], mapOpenIssueNode(mockPages[0].data.repository.issues.nodes[0]));
+  assert.deepEqual([mappedOpen[0].circuitBroken, mappedOpen[0].commentsTruncated, mappedOpen[0].openBlockers, mappedOpen[0].blockedTruncated], [true, false, [], false]);
+  assert.deepEqual([mappedOpen[1].circuitBroken, mappedOpen[1].commentsTruncated, mappedOpen[1].openBlockers, mappedOpen[1].blockedTruncated, mappedOpen[1].created_at], [false, false, [1599], true, '2026-12-03T10:05:00Z']);
+  assert.deepEqual([mappedOpen[2].circuitBroken, mappedOpen[2].commentsTruncated], [true, false]);
+  assert.equal(mapOpenIssuePages(mockPages).length, 3);
+
+  // 3. checkBudget queue-health math: 7 open (3 halted + 4 blocked + 0 runnable) -> active=4/8, total=7/12 -> remainingSlots=2
+  const starvedLiveBoard = [
+    { number: 1597, title: 'Detached Window', body: '', openBlockers: [1610], circuitBroken: false },
+    { number: 1598, title: 'External VST3', body: '', openBlockers: [1599], circuitBroken: false },
+    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [], circuitBroken: true },
+    { number: 1604, title: 'Generators wave 1', body: '', openBlockers: [1599], circuitBroken: false },
+    { number: 1605, title: 'Effects wave 1', body: '', openBlockers: [], circuitBroken: true },
+    { number: 1609, title: 'P3 audio', body: '', openBlockers: [], circuitBroken: true },
+    { number: 1610, title: 'P2 120fps', body: '', openBlockers: [1609], circuitBroken: false },
+  ];
+  const starvedBudget = checkBudget({ openIssues: starvedLiveBoard, nowMs });
+  assert.equal(starvedBudget.allow, true);
+  assert.equal(starvedBudget.openTaskCount, 7);
+  assert.equal(starvedBudget.activeOpenCount, 4);
+  assert.equal(starvedBudget.runnableOpenCount, 0);
+  assert.equal(starvedBudget.blockedTaskCount, 4);
+  assert.equal(starvedBudget.haltedTaskCount, 3);
+  assert.equal(starvedBudget.remainingSlots, 2);
+
+  // Hard ceiling MAX_OPEN_TASKS_HARD=12 still blocks even when activeOpenCount < 8
+  const hardCapped = [
+    ...Array.from({ length: 6 }, (_, i) => ({ number: 1700 + i, title: `Halted ${i}`, body: '', openBlockers: [], circuitBroken: true })),
+    ...Array.from({ length: 6 }, (_, i) => ({ number: 1710 + i, title: `Active ${i}`, body: '', openBlockers: [], circuitBroken: false })),
+  ];
+  const hardBudget = checkBudget({ openIssues: hardCapped, nowMs });
+  assert.equal(hardBudget.allow, false);
+  assert.equal(hardBudget.activeOpenCount, 6);
+  assert.equal(hardBudget.openTaskCount, 12);
+  assert.equal(hardBudget.remainingSlots, 0);
+
+  // Active ceiling MAX_OPEN_TASKS=8 blocks even when total < 12
+  const activeCapped = [
+    { number: 1799, title: 'Halted 1', body: '', openBlockers: [], circuitBroken: true },
+    ...Array.from({ length: 8 }, (_, i) => ({ number: 1800 + i, title: `Active ${i}`, body: '', openBlockers: [], circuitBroken: false })),
+  ];
+  assert.equal(checkBudget({ openIssues: activeCapped, nowMs }).allow, false);
+
+  // 4. buildPmPrompt surfaces Queue health, status tags, PR tags, starvation rule, L-104 draft warning, and hot-file trap warning
+  const queuePrompt = buildPmPrompt({
+    snapshot: {
+      openIssues: starvedLiveBoard,
+      openPrs: [{ number: 1631, title: 'WIP FLEX', headRefName: 'agent/issue-1599' }],
+      closedIssues: [],
+    },
+  });
+  assert.match(queuePrompt, /Queue health: runnable=0, blocked=4, halted=3, totalOpen=7\/12 \(active=4\/8, pm24h=0\/4, maxNew=2\)/);
+  assert.match(queuePrompt, /#1599: FLEX integration \[hot files: plugins\.rs\] \[HALTED: circuit-breaker\] \[PR #1631 open\]/);
+  assert.match(queuePrompt, /#1604: Generators wave 1 \[BLOCKED by #1599\]/);
+  assert.match(queuePrompt, /when `runnable === 0`/);
+  assert.match(queuePrompt, /pm-work\/issue-drafts\/` or `pm-work\/findings\/`/);
+  assert.match(queuePrompt, /MUST NOT mention `plugins\.rs`/);
+
+  // 5. validateReferencedRepoPaths runs in normal create mode too: rejects hallucinated paths, accepts existing files & planned lift/plugins/<slug>/plugin.tsv
+  assert.equal(
+    validateReferencedRepoPaths({ title: 'No paths', body: 'Synthetic task without paths' }, repo, { requireAtLeastOne: false }).ok,
+    true,
+  );
+  assert.equal(
+    validateReferencedRepoPaths(
+      { title: 'Wave 2 Effects', body: 'Add lift/plugins/gross-beat/plugin.tsv using inputs/plugin-classes.tsv' },
+      repo,
+      { requireAtLeastOne: false },
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validateReferencedRepoPaths(
+      { title: 'Bad plugin file', body: 'Add lift/plugins/gross-beat/phantom.rs' },
+      repo,
+      { requireAtLeastOne: false },
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateReferencedRepoPaths(
+      { title: 'Hallucinated plugin slug', body: 'Add lift/plugins/phantom-nonexistent-plugin/plugin.tsv' },
+      repo,
+      { requireAtLeastOne: false },
+    ).ok,
+    false,
+  );
+  const normalHallucinated = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Hallucinated path in normal create mode',
+      issues: [{
+        title: '架空ディレクトリを参照する異常タスク',
+        size: 'M',
+        body: '## 対象\n- lift/runtime/phantom-dir/fake.c\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
+      }],
+    },
+    { openIssues: [], closedIssues: [], repoRoot: repo, nowMs },
+  );
+  assert.equal(normalHallucinated.ok, false);
+  assert.match(normalHallucinated.error, /non-existent repo path/);
+
+  const normalPlannedPlugin = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Valid Wave 2 Effects task',
+      issues: [{
+        title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化（Fruity dB Meter〜Transient Processor）',
+        size: 'XL',
+        body: '## 対象\n- lift/plugins/gross-beat/plugin.tsv\n- inputs/plugin-classes.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" gross-beat\n```',
+      }],
+    },
+    { openIssues: starvedLiveBoard, closedIssues: [], repoRoot: repo, nowMs },
+  );
+  assert.equal(normalPlannedPlugin.ok, true);
+  assert.deepEqual(normalPlannedPlugin.issues[0].blocked_by, [], 'disjoint plugin.tsv batch without plugins.rs mention must stay unblocked (Ready)');
+
+  // applyPlan also enforces create-mode repo path validation live
+  const applyHallucinated = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Hallucinated path in applyPlan',
+      issues: [{
+        title: '架空ディレクトリを参照する異常タスク',
+        type: 'Task',
+        size: 'M',
+        blocked_by: [],
+        body: `## 対象\n- app/src/phantom-dir/fake.ts\n\`\`\`accept\nnpm test --prefix app\n\`\`\`\n\n${PM_MARKER}`,
+      }],
+    },
+    {
+      repoRoot: repo,
+      nowMs: () => nowMs,
+      fetchOpenIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchRecentIssues24h: () => [],
+      createIssue: () => {
+        throw new Error('must not create issue with hallucinated repo path');
+      },
+    },
+  );
+  assert.equal(applyHallucinated.applied.length, 0);
+  assert.match(applyHallucinated.skipped[0].reason, /non-existent repo path/);
 });
 
 test('dependabot-pr & auto-merge-gate (L-110): fail-closed trigger resolution, allowlist enforcement, and main issue_comment check bridging', () => {

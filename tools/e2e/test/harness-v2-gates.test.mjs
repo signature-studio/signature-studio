@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachDetectors, shouldCountRequestFailed } from '../lib/detect.mjs';
-import { dismissProblems, MISSING_PLUGINS, waitProjectOpen } from '../lib/flow.mjs';
+import { closeWelcome, dismissProblems, MISSING_PLUGINS, waitProjectOpen, WELCOME } from '../lib/flow.mjs';
 import { rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
 import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
@@ -436,4 +436,76 @@ test('flow.mjs: waitProjectOpen waits out transient running gap and dismissProbl
   assert.equal(guest.clicks, 1);
   assert.deepEqual(guest.keys, ['Enter']);
   assert.equal(problemsOpen, false);
+});
+
+test('flow.mjs: closeWelcome retries focusDesktop+Escape when Welcome remains open in engine-idle and exits early on close or non-idle', async () => {
+  // 1. Flaky first Escape swallowed while engine-idle -> second Escape closes Welcome
+  let welcomeOpen = true;
+  let focusCalls = 0;
+  let escapeCalls = 0;
+  const flakyGuest = {
+    async focusDesktop() { focusCalls++; },
+    async escape() {
+      escapeCalls++;
+      if (escapeCalls >= 2) welcomeOpen = false;
+    },
+    async state() { return { state: 'engine-idle', title: welcomeOpen ? 'Welcome' : 'FL Studio' }; },
+    async findWindow(pred) {
+      const wins = welcomeOpen ? [{ cls: WELCOME, title: 'Welcome' }] : [];
+      return wins.find(pred) ?? null;
+    },
+  };
+  await closeWelcome(flakyGuest, { retries: 3, waitMs: 20, pollMs: 5 });
+  assert.equal(focusCalls, 2);
+  assert.equal(escapeCalls, 2);
+  assert.equal(welcomeOpen, false);
+
+  // 2. Engine leaves engine-idle immediately (loading default project) -> no redundant Escape retry
+  let runningFocus = 0;
+  let runningEscape = 0;
+  const loadingGuest = {
+    async focusDesktop() { runningFocus++; },
+    async escape() { runningEscape++; },
+    async state() { return { state: 'running', title: 'Welcome' }; },
+    async findWindow(pred) { return [{ cls: WELCOME, title: 'Welcome' }].find(pred) ?? null; },
+  };
+  await closeWelcome(loadingGuest, { retries: 3, waitMs: 30, pollMs: 5 });
+  assert.equal(runningFocus, 1);
+  assert.equal(runningEscape, 1);
+
+  // 3. Permanently stuck Welcome -> stops cleanly after bounded retries
+  let stuckEscape = 0;
+  const stuckGuest = {
+    async focusDesktop() {},
+    async escape() { stuckEscape++; },
+    async state() { return { state: 'engine-idle', title: 'Welcome' }; },
+    async findWindow(pred) { return [{ cls: WELCOME, title: 'Welcome' }].find(pred) ?? null; },
+  };
+  await closeWelcome(stuckGuest, { retries: 3, waitMs: 15, pollMs: 5 });
+  assert.equal(stuckEscape, 3);
+
+  // 4. Single-shot mode ({ retries: 1 }) used by Welcome-close regression gates never retries
+  let singleEscape = 0;
+  await closeWelcome({ ...stuckGuest, async escape() { singleEscape++; } }, { retries: 1, waitMs: 15, pollMs: 5 });
+  assert.equal(singleEscape, 1);
+
+  // 5. Re-checks Welcome right before retry Escape so closing between deadline and retry sends no stray Escape
+  let lateCloseWelcome = true;
+  let lateCloseFocus = 0;
+  let lateCloseEscape = 0;
+  const lateCloseGuest = {
+    async focusDesktop() {
+      lateCloseFocus++;
+      if (lateCloseFocus >= 2) lateCloseWelcome = false;
+    },
+    async escape() { lateCloseEscape++; },
+    async state() { return { state: 'engine-idle', title: lateCloseWelcome ? 'Welcome' : 'FL Studio' }; },
+    async findWindow(pred) {
+      const wins = lateCloseWelcome ? [{ cls: WELCOME, title: 'Welcome' }] : [];
+      return wins.find(pred) ?? null;
+    },
+  };
+  await closeWelcome(lateCloseGuest, { retries: 3, waitMs: 12, pollMs: 5 });
+  assert.equal(lateCloseFocus, 2);
+  assert.equal(lateCloseEscape, 1);
 });

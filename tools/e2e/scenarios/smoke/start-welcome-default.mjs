@@ -11,7 +11,7 @@ export default {
     if (first.state !== 'engine-idle') return { ok: false, engineState: first.state, notes };
     if (!(await guest.findWindow((w) => w.cls === WELCOME))) return { ok: false, engineState: first.state, notes: [...notes, 'no Welcome window at the first idle'] };
     await noThanks(guest);
-    await closeWelcome(guest);
+    await closeWelcome(guest, { retries: 1 });
     const end = await waitProjectOpen(guest, first.title, 120000);
     notes.push(`project open ${end.opened} (waited ${end.waitedMs} ms): title "${first.title}" -> "${end.title}", state ${end.state}`);
     if (await dismissProblems(guest)) notes.push('the "Problems loading the project" box was closed');
