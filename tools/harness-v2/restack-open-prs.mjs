@@ -190,10 +190,34 @@ export function applyRestackTargets(repo, targets, execGh = gh) {
       results.push({ number: t.number, headRef: t.headRef, parentBranch: t.parentBranch, retargeted, status: 'updated' });
     } catch (err) {
       const msg = String(err?.stderr ?? err?.message ?? err).trim().slice(0, 300);
-      // On a Case A update-branch 422 merge conflict, base is retargeted to main and the PR remains
-      // unmergeable until a conflict-resolution push fires pull_request: synchronize and re-evaluates gates.
+      const isStaleSha = /expected head sha|does not match|head branch was modified/i.test(msg);
+      const isConflict =
+        phase === 'update-branch' && (/merge conflict/i.test(msg) || (/422/i.test(msg) && !isStaleSha));
       const status = phase === 'update-branch' && /merge conflict|422/i.test(msg) ? 'conflict-or-skipped' : 'error';
-      results.push({ number: t.number, headRef: t.headRef, parentBranch: t.parentBranch, retargeted, status, error: msg });
+      let conflictNotified = false;
+      const issueMatch = /^agent\/issue-([1-9]\d*)$/.exec(String(t.headRef ?? ''));
+      if (isConflict && issueMatch) {
+        const issueNum = Number(issueMatch[1]);
+        const body = `<!-- harness-v2:restack-conflict pr=#${t.number} --> Stacked child PR #${t.number} (\`${t.headRef}\`) hit a merge conflict while restacking onto \`main\` after parent \`${t.parentBranch}\` merged; requesting merge-conflict recovery.`;
+        try {
+          execGh(['issue', 'comment', String(issueNum), '--repo', repo, '--body', body]);
+          conflictNotified = true;
+        } catch (commentErr) {
+          const cmsg = String(commentErr?.stderr ?? commentErr?.message ?? commentErr).trim().slice(0, 200);
+          process.stderr.write(
+            `restack-open-prs: failed to post restack-conflict on issue #${issueNum} for PR #${t.number}: ${cmsg}\n`,
+          );
+        }
+      }
+      results.push({
+        number: t.number,
+        headRef: t.headRef,
+        parentBranch: t.parentBranch,
+        retargeted,
+        status,
+        ...(conflictNotified ? { conflictNotified: true } : {}),
+        error: msg,
+      });
     }
   }
   return results;
