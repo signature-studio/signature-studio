@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# tools/harness-v2/run-worker-judge.sh BASE_REF TASK_SPEC_FILE TASK_ACCEPT_FILE OUT_DIR [HEAD_REF]
+# tools/harness-v2/run-worker-judge.sh BASE_REF TASK_SPEC_FILE TASK_ACCEPT_FILE OUT_DIR HEAD_REF
 # First-line fail-fast judge inside single-user worker VM (authoritative isolation is fresh-VM open-pr/diff-review/CI/oc-pm).
 set -euo pipefail
 
 main() {
-  local base_ref=${1:?usage: run-worker-judge.sh BASE_REF TASK_SPEC_FILE TASK_ACCEPT_FILE OUT_DIR [HEAD_REF]}
-  local task_spec=${2:?TASK_SPEC_FILE required} task_accept=${3:?TASK_ACCEPT_FILE required} out_dir=${4:?OUT_DIR required} head_ref=${5:-}
-  local script_dir root_dir git_common git_cfg expected_head accept_log judge_log review_log review_rc judge_rc
+  local base_ref=${1:?usage: run-worker-judge.sh BASE_REF TASK_SPEC_FILE TASK_ACCEPT_FILE OUT_DIR HEAD_REF}
+  local task_spec=${2:?TASK_SPEC_FILE required} task_accept=${3:?TASK_ACCEPT_FILE required} out_dir=${4:?OUT_DIR required} head_ref=${5:?HEAD_REF required}
+  local script_dir root_dir git_common git_cfg expected_head accept_log judge_log review_log review_rc judge_rc issue_num
   local -a dr_args
+  [[ "$head_ref" =~ ^agent/issue-([1-9][0-9]*)$ ]] || { echo "run-worker-judge: HEAD_REF must match agent/issue-<N>: $head_ref" >&2; exit 2; }
+  issue_num="${BASH_REMATCH[1]}"
   script_dir=$(cd "$(dirname "$0")" && pwd); root_dir=$(cd "$script_dir/../.." && pwd)
   unset BASH_ENV ENV GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH LD_PRELOAD
   export GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
@@ -23,19 +25,20 @@ main() {
   }
   trap cleanup_tm EXIT
 
+  mkdir -p "$out_dir"
+  accept_log="$out_dir/accept-output.txt"; judge_log="$out_dir/judge.txt"; review_log="$out_dir/diff-review.md"
+  rm -rf "$accept_log" "$judge_log" "$review_log"
   git_common=$(git rev-parse --git-common-dir 2>/dev/null) || { echo "run-worker-judge: not a git repo" >&2; exit 1; }
   git_cfg="$git_common/config"
   if [ -L .git ] || [ -L "$git_cfg" ] || [ -e "$git_common/info/grafts" ] || [ -e "$git_common/objects/info/alternates" ] || [ -d "$git_common/refs/replace" ] || { [ -f "$git_cfg" ] && git config --no-includes --file "$git_cfg" --name-only --get-regexp '^(filter\.|include\.|includeIf\.|extensions\.worktreeConfig)' >/dev/null 2>&1; }; then
     echo "run-worker-judge: forbidden local .git override or symlink" >&2; exit 1
   fi
 
-  mkdir -p "$out_dir"; printf '{"stage":"judge"}\n' > "$out_dir/meta.json"
-  accept_log="$out_dir/accept-output.txt"; judge_log="$out_dir/judge.txt"; review_log="$out_dir/diff-review.md"
-  rm -f "$accept_log" "$judge_log" "$review_log"
+  rm -f "$out_dir/meta.json"
+  printf '{"issue":%s,"stage":"judge"}\n' "$issue_num" > "$out_dir/meta.json"
   expected_head=$(git rev-parse HEAD)
 
-  dr_args=(--base "$base_ref" --head "$expected_head" --spec "$task_spec" --issue-body-file "$task_spec" --strict)
-  [ -n "$head_ref" ] && dr_args+=(--head-ref "$head_ref")
+  dr_args=(--base "$base_ref" --head "$expected_head" --head-ref "$head_ref" --spec "$task_spec" --issue-body-file "$task_spec" --strict)
   review_rc=0; node "$script_dir/diff-review.mjs" "${dr_args[@]}" 2>&1 | tee "$review_log" || review_rc=$?
   [ "$review_rc" -eq 0 ] || exit "$review_rc"
 

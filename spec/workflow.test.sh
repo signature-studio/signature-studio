@@ -337,8 +337,36 @@ ok "OIDC migration: zero OPENCODE_AUTH_JSON / opencode-auth-json / auth import i
 # 5e. L-113 strict 2-variable model policy (ONLY OPENCODE_MODEL & OPENCODE_MODEL_SLOW; zero legacy model vars/labels/hardcoded names)
 ok "L-113: zero retired model vars/aliases/labels/hardcoded names across workflows, actions, harness-v2, AGENTS.md, docs/HARNESS_V2.md, README.md" \
   "$(grep -rnE 'HARNESS_MODEL_|HARNESS_MAX_ATTEMPTS|REVIEW_MODEL|PM_MODEL|ROUTED_MODEL|escalate-sonnet|needs-sonnet|worker-standard|worker-escalated|claude-haiku-5-5|claude-sonnet-5-5|Haiku 5\.5|Sonnet 5\.5' "$WF"/*.yml "$ACT"/*/action.yml "$top"/tools/harness-v2/* "$top/AGENTS.md" "$top/docs/HARNESS_V2.md" "$top/README.md" | wc -l | tr -d ' ')" 0
-ok "L-113: agent-v2 wires ONLY OPENCODE_MODEL & OPENCODE_MODEL_SLOW + write-worker-config + tier/stage markers" \
-  "$(jq -r '[([.jobs["select-and-route"].steps[] | select(.id == "route") | (.env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}") and (.env.OPENCODE_MODEL_SLOW == "${{ vars.OPENCODE_MODEL_SLOW }}")] | (length == 1) and all), ([.jobs.worker.steps[] | select((.run // "") | contains("model-router.mjs write-worker-config")) | (.env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}") and (.env.OPENCODE_MODEL_SLOW == "${{ vars.OPENCODE_MODEL_SLOW }}") and (.env.ROUTED_TIER == "${{ steps.prep.outputs.tier }}")] | (length == 1) and all), (.jobs.report.env.ROUTES_JSON == "${{ needs.select-and-route.outputs.routes }}"), ([.jobs.report.steps[] | .run // ""] | join("\n") | contains("attempt:pr-opened tier=$tier") and contains("attempt:failed tier=$tier stage=$stage"))] | all' "$AJ")" true
+ok "L-113: agent-v2 wires ONLY OPENCODE_MODEL & OPENCODE_MODEL_SLOW + write-worker-config + report-worker-attempt.sh tier/stage markers" \
+  "$(jq -r '[([.jobs["select-and-route"].steps[] | select(.id == "route") | (.env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}") and (.env.OPENCODE_MODEL_SLOW == "${{ vars.OPENCODE_MODEL_SLOW }}")] | (length == 1) and all), ([.jobs.worker.steps[] | select((.run // "") | contains("model-router.mjs write-worker-config")) | (.env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}") and (.env.OPENCODE_MODEL_SLOW == "${{ vars.OPENCODE_MODEL_SLOW }}") and (.env.ROUTED_TIER == "${{ steps.prep.outputs.tier }}")] | (length == 1) and all), (.jobs.report.env.ROUTES_JSON == "${{ needs.select-and-route.outputs.routes }}"), ([.jobs.report.steps[] | select((.run // "") | contains("bash tools/harness-v2/report-worker-attempt.sh")) | (.run | contains("mint-app-token.sh")) and ((.env.APP_PRIVATE_KEY // "") == "${{ secrets.GH_APP_PEM }}")] | (length == 1) and all), ((.jobs.report | tostring) | test("github\\.token|GITHUB_TOKEN") | not)] | all' "$AJ")" true
+ok "agent-v2: canonical issue+stage meta.json, strict report-worker-attempt.sh delegation, and audited download-artifact pattern set" "$(
+  rwa="$top/tools/harness-v2/report-worker-attempt.sh"
+  rwj="$top/tools/harness-v2/run-worker-judge.sh"
+  rwa_nc=$(grep -vE '^[[:space:]]*#' "$rwa")
+  rwj_nc=$(grep -vE '^[[:space:]]*#' "$rwj")
+  jq_ok=$(jq -s -r '
+    .[0] as $ag | .[1] as $qr |
+    [
+      ([$ag.jobs.worker.steps[] | select(.id == "prep") | (.run | contains("{\"issue\":%s,\"stage\":\"infra\"}"))] | (length == 1) and all),
+      ([$ag.jobs.worker.steps[] | select(.id == "agent") | (.run | contains("{\"issue\":%s,\"stage\":\"agent\"}") and contains("{\\\"issue\\\":%s,\\\"stage\\\":\\\"agent\\\"}") and contains("$RUNNER_TEMP/out/judge.txt") and contains("$RUNNER_TEMP/out/diff-review.md"))] | (length == 1) and all),
+      ([$ag.jobs.worker.steps[] | select(.id == "judge") | (.run | contains("run-worker-judge.sh") and contains("$RUNNER_TEMP/out/judge.txt") and contains("$RUNNER_TEMP/out/diff-review.md"))] | (length == 1) and all),
+      ([$ag.jobs.worker.steps[] | select(.id == "export") | (.run | contains("{\"issue\":%s,\"stage\":\"export\"}"))] | (length == 1) and all),
+      ([$ag.jobs.worker.steps[] | select((.run // "") | contains("--redact")) | (.env.AGENT_OUTCOME == "${{ steps.agent.outcome }}") and (.env.JUDGE_OUTCOME == "${{ steps.judge.outcome }}") and (.env.EXPORT_OUTCOME == "${{ steps.export.outcome }}") and (.run | contains("diff-review.md") and contains("-type d -exec chmod -R u+rwX {} + -exec rm -rf {} +") and contains("-type l -delete") and contains("printf '\''{\"issue\":%s,\"stage\":\"%s\"}\\n'\'' \"$ISSUE\" \"$st\""))] | (length == 1) and all),
+      (([$ag.jobs.report.steps[] | .run // ""] | join("\n")) | (contains("artifacts/agent-v2-") | not) and contains("bash tools/harness-v2/report-worker-attempt.sh")),
+      (([$qr.jobs.burndown.steps[] | .run // ""] | join("\n")) | contains("find \"$RUNNER_TEMP/results\" -name")),
+      ([.[].jobs[]?.steps[]?, .[].runs?.steps[]? | select(((.uses // "") | startswith("actions/download-artifact@")) and ((.with.pattern // "") != "")) | .with.pattern] | sort == ["agent-v2-*","quarantine-*"])
+    ] | all
+  ' "$AJ" "$T/quarantine.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json" "$T/pm-triage.yml.json" "$T/pr-review.yml.json" "$T"/act-*.json)
+  [ "$jq_ok" = "true" ] && [ -x "$rwa" ] && bash -n "$rwa" \
+    && printf '%s\n' "$rwa_nc" | grep -qF 'attempt:pr-opened tier=$tier' \
+    && printf '%s\n' "$rwa_nc" | grep -qF 'attempt:failed tier=$tier stage=$stage' \
+    && printf '%s\n' "$rwa_nc" | grep -qF 'meta_matches_issue' \
+    && printf '%s\n' "$rwa_nc" | grep -qF 'resolve_artifact_dir' \
+    && ! printf '%s\n' "$rwa_nc" | grep -qE 'github\.token|GITHUB_TOKEN|claimed_count|report\.md' \
+    && printf '%s\n' "$rwj_nc" | grep -qF '{"issue":%s,"stage":"judge"}' \
+    && ! printf '%s\n' "$rwj_nc" | grep -qF '{"stage":"judge"}' \
+    && echo true || echo false
+)" true
 ok "L-113: pr-review and pm-triage use ONLY vars.OPENCODE_MODEL (zero OPENCODE_MODEL_SLOW)" \
   "$(jq -s -r '.[0] as $pr | .[1] as $pm | [($pr.jobs["llm-review"].env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}"), (($pr | tostring) | contains("OPENCODE_MODEL_SLOW") | not), ($pm.jobs["pm-plan"].env.OPENCODE_MODEL == "${{ vars.OPENCODE_MODEL }}"), (($pm | tostring) | contains("OPENCODE_MODEL_SLOW") | not)] | all' "$PRJ" "$PMJ")" true
 ok "setup-opencode: fail-closed OIDC token exchange via stdin --config - with ::add-mask:: for \$oidc and \$token and OPENCODE_API_KEY" \

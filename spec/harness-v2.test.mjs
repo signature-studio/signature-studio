@@ -6308,7 +6308,13 @@ test('run-worker-judge.sh & format-pr-body.sh: capture mechanical accept evidenc
     for (const bad of ['allow-gate-edit', 'showOpenFilePicker']) assert.equal(llmPrompt.includes(bad), false);
 
     assert.notEqual(runJudge('tools/harness-v2/run-worker-judge.sh', acceptFailFile).status, 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(outDir, 'meta.json'), 'utf8')), { issue: 1599, stage: 'judge' });
     assert.match(fs.readFileSync(acceptLogPath, 'utf8'), /accept_exit_code: 3/);
+    // run-worker-judge.sh must reject missing or non-issue HEAD_REF (never emit stage-only meta.json)
+    const missingHeadRef = spawnSync('bash', ['tools/harness-v2/run-worker-judge.sh', baseSha, specFile, acceptOkFile, outDir], { cwd: workDir, env: gitEnv, encoding: 'utf8' });
+    assert.notEqual(missingHeadRef.status, 0);
+    const badHeadRef = spawnSync('bash', ['tools/harness-v2/run-worker-judge.sh', baseSha, specFile, acceptOkFile, outDir, 'feature/not-issue'], { cwd: workDir, env: gitEnv, encoding: 'utf8' });
+    assert.equal(badHeadRef.status, 2);
     const failBody = fmtBody('main', acceptLogPath);
     assert.equal(failBody.status, 0); assert.equal(failBody.stdout.includes('runner-accept-verified'), false); assert.match(failBody.stdout, /unverified/);
     assert.equal(runJudge('tools/harness-v2/run-worker-judge.sh', acceptSkipFile).status, 0);
@@ -6344,5 +6350,277 @@ test('run-worker-judge.sh & format-pr-body.sh: capture mechanical accept evidenc
     }
     assert.equal(probeAwk('ok.md', `\`\`\`accept\necho ok\n\`\`\`\n${'あ'.repeat(40000)}\n`), 0);
     assert.notEqual(probeAwk('none.md', 'No accept block.\n'), 0);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('report-worker-attempt.sh: handles flat single-artifact, multi-artifact subdir, missing artifacts & post-wipe diagnostics', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-report-attempt-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!${process.execPath}\nconst fs = require('node:fs');\nfs.appendFileSync(process.env.GH_LOG_FILE, JSON.stringify(process.argv.slice(2)) + '\\n');\n`,
+      { mode: 0o755 },
+    );
+
+    const runReport = (caseName, extraEnv = {}) => {
+      const caseDir = path.join(tmp, caseName);
+      const logFile = path.join(caseDir, 'gh.jsonl');
+      fs.mkdirSync(caseDir, { recursive: true });
+      const res = spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], {
+        encoding: 'utf8',
+        env: {
+          PATH: `${binDir}:${process.env.PATH}`,
+          GH_LOG_FILE: logFile,
+          RUNNER_TEMP: caseDir,
+          GH_REPO: 'signature-studio/signature-studio',
+          RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/47289844279',
+          CLAIMED: '[1599]',
+          ROUTES_JSON: '{"1599":{"tier":"primary"}}',
+          WORKER_RES: 'failure',
+          PR_RES: 'skipped',
+          REVIEW_RES: 'skipped',
+          ...extraEnv,
+        },
+      });
+      assert.equal(res.status, 0, `${caseName} failed: ${res.stderr}`);
+      const lines = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean) : [];
+      return lines.map((line) => {
+        const args = JSON.parse(line);
+        const bodyIdx = args.indexOf('--body');
+        return { issue: args[2], repo: args[args.indexOf('--repo') + 1], body: bodyIdx >= 0 ? args[bodyIdx + 1] : '' };
+      });
+    };
+
+    // 1. Flat single-artifact extraction (stage=agent): classifies as stage=agent (NOT stage=infra), NEVER leaks raw report.md or pre-planted judge.txt into public comment, and feeds OPENCODE_MODEL_SLOW escalation
+    const flatArt = path.join(tmp, 'flat-agent', 'artifacts');
+    fs.mkdirSync(flatArt, { recursive: true });
+    fs.writeFileSync(path.join(flatArt, 'meta.json'), '{"issue":1599,"stage":"agent"}\n');
+    fs.writeFileSync(path.join(flatArt, 'report.md'), 'RAW_AGENT_STDOUT_MUST_NOT_BE_PUBLISHED\n');
+    fs.writeFileSync(path.join(flatArt, 'judge.txt'), 'PREPLANTED_JUDGE_MUST_NOT_PUBLISH_AT_STAGE_AGENT\n');
+    const flatCalls = runReport('flat-agent');
+    assert.equal(flatCalls.length, 1);
+    assert.equal(flatCalls[0].issue, '1599');
+    assert.match(flatCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=agent -->/);
+    assert.doesNotMatch(flatCalls[0].body, /stage=infra/);
+    assert.equal(flatCalls[0].body.includes('RAW_AGENT_STDOUT_MUST_NOT_BE_PUBLISHED'), false);
+    assert.equal(flatCalls[0].body.includes('PREPLANTED_JUDGE_MUST_NOT_PUBLISH_AT_STAGE_AGENT'), false);
+    assert.equal(flatCalls[0].body.includes('### '), false);
+
+    // Verify model-router counts stage=agent as primaryBuildFailures (not infraFailures) and escalates to OPENCODE_MODEL_SLOW after 2 failures
+    const models = { primary: 'console-test/primary-fast', slow: 'console-test/slow-deep' };
+    const twoAgentFails = [
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T07:40:00Z', body: flatCalls[0].body },
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T07:50:00Z', body: flatCalls[0].body },
+    ];
+    const hist = analyzeAttemptHistory(twoAgentFails);
+    assert.equal(hist.primaryBuildFailures, 2);
+    assert.equal(hist.infraFailures, 0);
+    const escalated = routeTask({ issue: { title: 'FLEX task', labels: [] }, comments: twoAgentFails, models });
+    assert.equal(escalated.action, 'run');
+    assert.equal(escalated.tier, 'slow');
+
+    // 2. Flat single-artifact extraction (stage=judge): includes sanitized judge.txt + diff-review.md (never report.md), strips ANSI/fences/HTML markers/tokens
+    const flatJudgeArt = path.join(tmp, 'flat-judge', 'artifacts');
+    fs.mkdirSync(flatJudgeArt, { recursive: true });
+    fs.writeFileSync(path.join(flatJudgeArt, 'meta.json'), '{"issue":1599,"stage":"judge"}\n');
+    const noisyJudge = [
+      '\x1b[31mERROR\x1b[0m \x1b]8;;https://example.test\x07link\x1b]8;;\x07',
+      '`````text',
+      '<!-- harness-v2:attempt:pr-opened tier=primary -->',
+      '<!-- project-bridge:run:sendback -->',
+      'token leak: ghp_TESTTOKEN1234567890 Bearer TEST_BEARER_TOKEN_XYZ123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0MTIzNDUifQ.sig_payload_xyz',
+      'judge: 受け入れコマンドが失敗した',
+      '',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(flatJudgeArt, 'judge.txt'), noisyJudge);
+    fs.writeFileSync(path.join(flatJudgeArt, 'diff-review.md'), '## Harness V2 Independent Diff Review: PASS\n');
+    fs.writeFileSync(path.join(flatJudgeArt, 'report.md'), 'RAW_AGENT_STDOUT_NEVER_PUBLISHED\n');
+    const flatJudgeCalls = runReport('flat-judge');
+    assert.match(flatJudgeCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=judge -->/);
+    assert.match(flatJudgeCalls[0].body, /### judge\.txt/);
+    assert.match(flatJudgeCalls[0].body, /judge: 受け入れコマンドが失敗した/);
+    assert.match(flatJudgeCalls[0].body, /### diff-review\.md/);
+    assert.equal(flatJudgeCalls[0].body.includes('RAW_AGENT_STDOUT_NEVER_PUBLISHED'), false);
+    assert.equal(flatJudgeCalls[0].body.includes('\x1b'), false);
+    assert.equal(flatJudgeCalls[0].body.includes('<!-- harness-v2:attempt:pr-opened'), false);
+    assert.equal(flatJudgeCalls[0].body.includes('<!-- project-bridge:run:sendback'), false);
+    assert.equal(flatJudgeCalls[0].body.includes('ghp_TESTTOKEN1234567890'), false);
+    assert.equal(flatJudgeCalls[0].body.includes('TEST_BEARER_TOKEN_XYZ123'), false);
+    assert.equal(flatJudgeCalls[0].body.includes('sig_payload_xyz'), false);
+    assert.match(flatJudgeCalls[0].body, /\[REDACTED_TOKEN\]/);
+    assert.equal((flatJudgeCalls[0].body.match(/```/g) ?? []).length, 4);
+
+    // 3. Multi-artifact subdir extraction (canonical issue+stage meta.json) has zero cross-issue leakage
+    const multiArt = path.join(tmp, 'multi-sub', 'artifacts');
+    fs.mkdirSync(path.join(multiArt, 'agent-v2-1599'), { recursive: true });
+    fs.mkdirSync(path.join(multiArt, 'agent-v2-1605'), { recursive: true });
+    fs.writeFileSync(path.join(multiArt, 'agent-v2-1599', 'meta.json'), '{"issue":1599,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(multiArt, 'agent-v2-1599', 'judge.txt'), 'DIAG_FOR_1599_ONLY\n');
+    fs.writeFileSync(path.join(multiArt, 'agent-v2-1605', 'meta.json'), '{"issue":1605,"stage":"export"}\n');
+    fs.writeFileSync(path.join(multiArt, 'agent-v2-1605', 'diff-review.md'), 'DIFF_REVIEW_FOR_1605_ONLY\n');
+    const multiCalls = runReport('multi-sub', {
+      CLAIMED: '[1599,1605]',
+      ROUTES_JSON: '{"1599":{"tier":"primary"},"1605":{"tier":"slow"}}',
+    });
+    assert.equal(multiCalls.length, 2);
+    assert.equal(multiCalls[0].issue, '1599');
+    assert.match(multiCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=judge -->/);
+    assert.match(multiCalls[0].body, /DIAG_FOR_1599_ONLY/);
+    assert.equal(multiCalls[0].body.includes('DIFF_REVIEW_FOR_1605_ONLY'), false);
+    assert.equal(multiCalls[1].issue, '1605');
+    assert.match(multiCalls[1].body, /^<!-- harness-v2:attempt:failed tier=slow stage=export -->/);
+    assert.match(multiCalls[1].body, /DIFF_REVIEW_FOR_1605_ONLY/);
+    assert.equal(multiCalls[1].body.includes('DIAG_FOR_1599_ONLY'), false);
+
+    // 4. Multi-claimed when only 1 worker uploaded (flat extraction): matched by meta.json .issue, zero bleed to missing issue
+    const partialFlat = path.join(tmp, 'multi-partial-flat', 'artifacts');
+    fs.mkdirSync(partialFlat, { recursive: true });
+    fs.writeFileSync(path.join(partialFlat, 'meta.json'), '{"issue":1599,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(partialFlat, 'judge.txt'), 'ONLY_1599_DIAG\n');
+    const partialCalls = runReport('multi-partial-flat', {
+      CLAIMED: '[1599,1605]',
+      ROUTES_JSON: '{"1599":{"tier":"primary"},"1605":{"tier":"primary"}}',
+    });
+    assert.equal(partialCalls.length, 2);
+    assert.match(partialCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=judge -->/);
+    assert.match(partialCalls[0].body, /ONLY_1599_DIAG/);
+    assert.match(partialCalls[1].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+    assert.equal(partialCalls[1].body.includes('ONLY_1599_DIAG'), false);
+
+    // 4b. Planted subtree bypass under flat root: worker 1599 plants agent-v2-1605/ and agent-v2-1599/ under flat root;
+    // resolve_artifact_dir must ignore ALL subdirectories when root meta.json exists (zero cross-issue or self-stage forgery)
+    const plantedFlat = path.join(tmp, 'planted-subtree-flat', 'artifacts');
+    fs.mkdirSync(path.join(plantedFlat, 'agent-v2-1605'), { recursive: true });
+    fs.mkdirSync(path.join(plantedFlat, 'agent-v2-1599'), { recursive: true });
+    fs.writeFileSync(path.join(plantedFlat, 'meta.json'), '{"issue":1599,"stage":"agent"}\n');
+    fs.writeFileSync(path.join(plantedFlat, 'agent-v2-1605', 'meta.json'), '{"issue":1605,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(plantedFlat, 'agent-v2-1605', 'judge.txt'), 'PLANTED_1605_LEAK\n');
+    fs.writeFileSync(path.join(plantedFlat, 'agent-v2-1599', 'meta.json'), '{"issue":1599,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(plantedFlat, 'agent-v2-1599', 'judge.txt'), 'PLANTED_1599_SELF_FORGERY\n');
+    const plantedCalls = runReport('planted-subtree-flat', {
+      CLAIMED: '[1599,1605]',
+      ROUTES_JSON: '{"1599":{"tier":"primary"},"1605":{"tier":"primary"}}',
+    });
+    assert.equal(plantedCalls.length, 2);
+    assert.match(plantedCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=agent -->/);
+    assert.equal(plantedCalls[0].body.includes('PLANTED_1599_SELF_FORGERY'), false);
+    assert.equal(plantedCalls[0].body.includes('### '), false);
+    assert.match(plantedCalls[1].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+    assert.equal(plantedCalls[1].body.includes('PLANTED_1605_LEAK'), false);
+    assert.equal(plantedCalls[1].body.includes('### '), false);
+
+    // 4c. Simulated SIGKILL of agent step (no EXIT trap ran): worker forged root meta.json (stage=judge) + root judge.txt + planted agent-v2-1605/;
+    // execute the actual Redact & finalize script from agent-v2.yml with AGENT_OUTCOME=failure, JUDGE_OUTCOME=skipped, EXPORT_OUTCOME=skipped
+    const sigkillDir = path.join(tmp, 'sigkill-bypass');
+    const sigkillOut = path.join(sigkillDir, 'out');
+    fs.mkdirSync(path.join(sigkillOut, 'agent-v2-1605'), { recursive: true });
+    fs.writeFileSync(path.join(sigkillOut, 'meta.json'), '{"issue":1599,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(sigkillOut, 'judge.txt'), 'SIGKILL_FORGED_OPENCODE_API_KEY\n');
+    fs.writeFileSync(path.join(sigkillOut, 'diff-review.md'), 'SIGKILL_FORGED_REVIEW\n');
+    fs.writeFileSync(path.join(sigkillOut, 'agent-v2-1605', 'meta.json'), '{"issue":1605,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(sigkillOut, 'agent-v2-1605', 'judge.txt'), 'SIGKILL_PLANTED_SUBTREE\n');
+    const wfText = fs.readFileSync(path.join(repo, '.github/workflows/agent-v2.yml'), 'utf8');
+    const redactIdx = wfText.indexOf('- name: Redact report & accept output before artifact upload');
+    const uploadIdx = wfText.indexOf('actions/upload-artifact@', redactIdx);
+    assert.ok(redactIdx > 0 && uploadIdx > redactIdx);
+    const finalizeLines = wfText.slice(redactIdx, uploadIdx).split('\n').filter((l) => /^\s{10}(?:\[ -L "\$RUNNER_TEMP\/out"|case "\$EXPORT_OUTCOME"|\[ "\$st" = "judge")/.test(l)).map((l) => l.trim());
+    assert.equal(finalizeLines.length, 3, 'expected 3 finalize lines in agent-v2.yml Redact step');
+    const finalizeRes = spawnSync('bash', ['-euo', 'pipefail', '-c', finalizeLines.join('\n')], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        RUNNER_TEMP: sigkillDir,
+        ISSUE: '1599',
+        AGENT_OUTCOME: 'failure',
+        JUDGE_OUTCOME: 'skipped',
+        EXPORT_OUTCOME: 'skipped',
+      },
+    });
+    assert.equal(finalizeRes.status, 0, finalizeRes.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(sigkillOut, 'meta.json'), 'utf8')), { issue: 1599, stage: 'agent' });
+    assert.equal(fs.existsSync(path.join(sigkillOut, 'judge.txt')), false);
+    assert.equal(fs.existsSync(path.join(sigkillOut, 'diff-review.md')), false);
+    assert.equal(fs.existsSync(path.join(sigkillOut, 'agent-v2-1605')), false);
+    fs.renameSync(sigkillOut, path.join(sigkillDir, 'artifacts'));
+    const sigkillCalls = runReport('sigkill-bypass', {
+      CLAIMED: '[1599,1605]',
+      ROUTES_JSON: '{"1599":{"tier":"primary"},"1605":{"tier":"primary"}}',
+    });
+    assert.match(sigkillCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=agent -->/);
+    assert.equal(sigkillCalls[0].body.includes('SIGKILL_FORGED'), false);
+    assert.match(sigkillCalls[1].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+    assert.equal(sigkillCalls[1].body.includes('SIGKILL_PLANTED'), false);
+
+    // 5. Strict fail-closed cases (L-103/L-108): stage-only meta.json without .issue (flat or subdir) and mismatched .issue all yield stage=infra
+    const missingIssueFlat = path.join(tmp, 'missing-issue-flat', 'artifacts');
+    fs.mkdirSync(missingIssueFlat, { recursive: true });
+    fs.writeFileSync(path.join(missingIssueFlat, 'meta.json'), '{"stage":"judge"}\n');
+    fs.writeFileSync(path.join(missingIssueFlat, 'judge.txt'), 'STAGE_ONLY_REJECTED\n');
+    const missingIssueFlatCalls = runReport('missing-issue-flat');
+    assert.match(missingIssueFlatCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+    assert.equal(missingIssueFlatCalls[0].body.includes('STAGE_ONLY_REJECTED'), false);
+
+    const missingIssueSub = path.join(tmp, 'missing-issue-sub', 'artifacts', 'agent-v2-1599');
+    fs.mkdirSync(missingIssueSub, { recursive: true });
+    fs.writeFileSync(path.join(missingIssueSub, 'meta.json'), '{"stage":"judge"}\n');
+    fs.writeFileSync(path.join(missingIssueSub, 'judge.txt'), 'SUB_STAGE_ONLY_REJECTED\n');
+    const missingIssueSubCalls = runReport('missing-issue-sub');
+    assert.match(missingIssueSubCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+    assert.equal(missingIssueSubCalls[0].body.includes('SUB_STAGE_ONLY_REJECTED'), false);
+
+    const mismatchFlat = path.join(tmp, 'mismatch-flat', 'artifacts');
+    fs.mkdirSync(mismatchFlat, { recursive: true });
+    fs.writeFileSync(path.join(mismatchFlat, 'meta.json'), '{"issue":1605,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(mismatchFlat, 'judge.txt'), 'OTHER_ISSUE_SECRET\n');
+    const mismatchCalls = runReport('mismatch-flat');
+    assert.match(mismatchCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+    assert.equal(mismatchCalls[0].body.includes('OTHER_ISSUE_SECRET'), false);
+
+    // 6. Missing artifact dir & symlinked files safely fall back to stage=infra
+    const missingCalls = runReport('missing-artifacts');
+    assert.match(missingCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+    assert.equal(missingCalls[0].body.includes('### '), false);
+
+    const symDir = path.join(tmp, 'symlink-art', 'artifacts');
+    const secretFile = path.join(tmp, 'outside-secret.txt');
+    fs.mkdirSync(symDir, { recursive: true });
+    fs.writeFileSync(secretFile, 'OUTSIDE_SYMLINK_DATA\n');
+    fs.writeFileSync(path.join(symDir, 'meta.json'), '{"issue":1599,"stage":"judge"}\n');
+    fs.symlinkSync(secretFile, path.join(symDir, 'judge.txt'));
+    const symCalls = runReport('symlink-art');
+    assert.match(symCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=judge -->/);
+    assert.equal(symCalls[0].body.includes('OUTSIDE_SYMLINK_DATA'), false);
+
+    const symMetaDir = path.join(tmp, 'symlink-meta', 'artifacts');
+    fs.mkdirSync(symMetaDir, { recursive: true });
+    fs.symlinkSync(secretFile, path.join(symMetaDir, 'meta.json'));
+    const symMetaCalls = runReport('symlink-meta');
+    assert.match(symMetaCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=infra -->/);
+
+    // 7. Large multibyte UTF-8 judge.txt truncates safely without crashing iconv/pipefail
+    const utf8Art = path.join(tmp, 'utf8-trunc', 'artifacts');
+    fs.mkdirSync(utf8Art, { recursive: true });
+    fs.writeFileSync(path.join(utf8Art, 'meta.json'), '{"issue":1599,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(utf8Art, 'judge.txt'), `${'あいうえお'.repeat(500)}\nUTF8_TAIL_OK\n`);
+    const utf8Calls = runReport('utf8-trunc');
+    assert.match(utf8Calls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=judge -->/);
+    assert.match(utf8Calls[0].body, /\.\.\. \(earlier output truncated\)/);
+    assert.match(utf8Calls[0].body, /UTF8_TAIL_OK/);
+
+    // 8. Stage overrides (open-pr, diff-review) and pr-opened success path
+    const openPrCalls = runReport('stage-open-pr', { WORKER_RES: 'success', PR_RES: 'failure', REVIEW_RES: 'skipped' });
+    assert.match(openPrCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=open-pr -->/);
+    const reviewFailCalls = runReport('stage-diff-review', { WORKER_RES: 'success', PR_RES: 'success', REVIEW_RES: 'failure' });
+    assert.match(reviewFailCalls[0].body, /^<!-- harness-v2:attempt:failed tier=primary stage=diff-review -->/);
+    const okCalls = runReport('pr-opened-ok', {
+      ROUTES_JSON: '{"1599":{"tier":"slow"}}',
+      WORKER_RES: 'success',
+      PR_RES: 'success',
+      REVIEW_RES: 'success',
+    });
+    assert.match(okCalls[0].body, /^<!-- harness-v2:attempt:pr-opened tier=slow -->/);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
