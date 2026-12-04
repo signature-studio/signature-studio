@@ -21,6 +21,7 @@ export const CIRCUIT_BREAKER_MARKER = '<!-- harness-v2:circuit-breaker -->';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
 export const LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
 export const MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
+export const UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -->';
 export const CI_FAILURE_MARKER_RE = /<!--\s*project-bridge:run:ci-failure\s+sha=([0-9a-f]{40})\s*-->/i;
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v2:llm-review:changes-requested -->';
 
@@ -31,6 +32,7 @@ export const MAX_SLOW_FAILURES = 1;
 export const MAX_INFRA_FAILURES = 2;
 export const MAX_CONFLICT_RETRIES = 2;
 export const MAX_CI_FAILURE_RETRIES = 2;
+export const MAX_UNBLOCKED_RETRIES = 1;
 export const MAX_FAILED_ATTEMPTS = 3;
 
 const ATTEMPT_PR_OPENED_RE = /<!--\s*harness-v2:attempt:pr-opened\s+tier=(primary|slow)\s*-->/;
@@ -85,6 +87,7 @@ export function analyzeAttemptHistory(comments = []) {
   let conflictRetries = 0;
   let conflictFailures = 0;
   let ciFailureRetries = 0;
+  let unblockedRetries = 0;
   let lastAttemptTier = 'primary';
   let activeMergeConflict = false;
   let breakerCommentSeen = false;
@@ -111,6 +114,26 @@ export function analyzeAttemptHistory(comments = []) {
           conflictRetries = 0;
           conflictFailures = 0;
           ciFailureRetries = 0;
+          unblockedRetries = 0;
+          lastAttemptTier = 'primary';
+          activeMergeConflict = false;
+          breakerCommentSeen = false;
+          seenReviewHeads.clear();
+          continue;
+        }
+        if (body.includes(UNBLOCKED_RETRY_MARKER)) {
+          // L-113: automatic post-prerequisite unblock resets primary/breaker state for a fresh OPENCODE_MODEL run
+          // while preserving OPENCODE_MODEL_SLOW single-shot consumption (never grants a second automatic SLOW run).
+          slowSubstantiveAttempts = Math.max(slowSubstantiveAttempts, slowFailures);
+          primaryBuildFailures = 0;
+          primaryReviewFailures = 0;
+          primaryTotalFailures = 0;
+          slowFailures = 0;
+          infraFailures = 0;
+          conflictRetries = 0;
+          conflictFailures = 0;
+          ciFailureRetries = 0;
+          unblockedRetries++;
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
           breakerCommentSeen = false;
@@ -185,6 +208,7 @@ export function analyzeAttemptHistory(comments = []) {
         }
         if (lastAttemptTier === 'slow') {
           slowFailures++;
+          slowSubstantiveAttempts = Math.max(slowSubstantiveAttempts, 1);
         } else {
           primaryReviewFailures++;
           primaryTotalFailures++;
@@ -208,6 +232,8 @@ export function analyzeAttemptHistory(comments = []) {
     breakerReason = `circuit-breaker: merge-conflict retries (${conflictRetries}) / failures (${conflictFailures}) reached limit (${MAX_CONFLICT_RETRIES}); halted without escalating to OPENCODE_MODEL_SLOW`;
   } else if (ciFailureRetries > MAX_CI_FAILURE_RETRIES) {
     breakerReason = `circuit-breaker: ci-failure retries (${ciFailureRetries}) exceeded limit (${MAX_CI_FAILURE_RETRIES}); halted until human send-back`;
+  } else if (unblockedRetries > MAX_UNBLOCKED_RETRIES) {
+    breakerReason = `circuit-breaker: unblocked-retry limit (${unblockedRetries} > ${MAX_UNBLOCKED_RETRIES}) exceeded; halted until human send-back`;
   } else if (breakerCommentSeen) {
     breakerReason = 'circuit-breaker: already tripped in current cycle; awaiting human send-back before retrying';
   } else if (confirmedPrimaryUnable && slowSubstantiveAttempts >= 1 && !activeMergeConflict) {
@@ -225,6 +251,7 @@ export function analyzeAttemptHistory(comments = []) {
     conflictRetries,
     conflictFailures,
     ciFailureRetries,
+    unblockedRetries,
     lastAttemptTier,
     activeMergeConflict,
     breakerCommentSeen,
@@ -326,7 +353,7 @@ export function extractReviewFeedback(comments = [], prReviews = []) {
 export function shouldGenerateHandoff({ attempts = 0, comments = [], prReviews = [] } = {}) {
   if (Number(attempts) > 0) return true;
   const history = analyzeAttemptHistory(comments);
-  if (history.failedAttempts > 0 || history.infraFailures > 0 || history.conflictRetries > 0 || history.conflictFailures > 0 || history.ciFailureRetries > 0) return true;
+  if (history.failedAttempts > 0 || history.infraFailures > 0 || history.conflictRetries > 0 || history.conflictFailures > 0 || history.ciFailureRetries > 0 || history.unblockedRetries > 0) return true;
   return extractReviewFeedback(comments, prReviews).length > 0;
 }
 
@@ -371,10 +398,12 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     primaryReviewFailures: history.primaryReviewFailures,
     primaryTotalFailures: history.primaryTotalFailures,
     slowFailures: history.slowFailures,
+    slowSubstantiveAttempts: history.slowSubstantiveAttempts,
     infraFailures: history.infraFailures,
     conflictRetries: history.conflictRetries,
     conflictFailures: history.conflictFailures,
     ciFailureRetries: history.ciFailureRetries,
+    unblockedRetries: history.unblockedRetries,
     maxAttempts: MAX_FAILED_ATTEMPTS,
   };
 

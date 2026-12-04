@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/select-targets.mjs select | claim TARGETS : 作業フロー(.github/workflows/agent-v2.yml)が起動する Issue を決める。
 // チケット・エージェントの状態は全て GitHub Project #3 と pm-work/project-bridge で管理する(ready/pm-hold/running/failed ラベルや /retry は廃止)。
-// 起動トリガーは Bridge App (oc-bridge-for-signature-studio[bot]) が投稿した <!-- project-bridge:run --> / <!-- project-bridge:run:sendback --> / <!-- project-bridge:run:llm-sendback --> / <!-- project-bridge:run:retry --> / <!-- project-bridge:run:merge-conflict --> / <!-- project-bridge:run:ci-failure sha=<40hex> --> コメントのみ。
+// 起動トリガーは Bridge App (oc-bridge-for-signature-studio[bot]) が投稿した <!-- project-bridge:run --> / <!-- project-bridge:run:sendback --> / <!-- project-bridge:run:llm-sendback --> / <!-- project-bridge:run:retry --> / <!-- project-bridge:run:merge-conflict --> / <!-- project-bridge:run:unblocked-retry --> / <!-- project-bridge:run:ci-failure sha=<40hex> --> コメントのみ。
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -13,6 +13,7 @@ export const BRIDGE_SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
 export const BRIDGE_LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
 export const BRIDGE_RETRY_MARKER = '<!-- project-bridge:run:retry -->';
 export const BRIDGE_MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
+export const BRIDGE_UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -->';
 export const BRIDGE_CI_FAILURE_RE = /^<!-- project-bridge:run:ci-failure sha=([0-9a-f]{40}) -->$/i;
 
 const maxBuffer = 256 * 1024 * 1024;
@@ -32,6 +33,7 @@ export function parseTriggerComment(comment) {
     body === BRIDGE_LLM_SENDBACK_MARKER ||
     body === BRIDGE_RETRY_MARKER ||
     body === BRIDGE_MERGE_CONFLICT_MARKER ||
+    body === BRIDGE_UNBLOCKED_RETRY_MARKER ||
     BRIDGE_CI_FAILURE_RE.test(body)
   ) {
     return { ok: true, sendback: true };

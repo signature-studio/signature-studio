@@ -21,9 +21,11 @@ import {
   LLM_SENDBACK_MARKER,
   MAX_CI_FAILURE_RETRIES,
   MAX_CONFLICT_RETRIES,
+  MAX_UNBLOCKED_RETRIES,
   MERGE_CONFLICT_MARKER,
   SENDBACK_MARKER,
   STATUS_IN_PROGRESS_MARKER,
+  UNBLOCKED_RETRY_MARKER,
   analyzeAttemptHistory,
   buildHandoffMarkdown,
   buildWorkerOpenCodeConfig,
@@ -120,26 +122,38 @@ import {
 import {
   CLOSED_DEDUP_WINDOW,
   HIGH_TITLE_DUP_THRESHOLD,
+  MAX_DECOMPOSE_PER_ISSUE,
   MAX_INSTRUCTIONS_CHARS,
+  MAX_ISSUES_PER_DECOMPOSE,
   MAX_ISSUES_PER_RUN,
   MAX_OPEN_TASKS,
+  MAX_OPEN_TASKS_DECOMPOSE,
   MAX_PLAN_CHARS,
   MAX_PM_ISSUES_24H,
+  MAX_PM_ISSUES_24H_DECOMPOSE,
+  PM_DECOMPOSED_MARKER_PREFIX,
   PM_MARKER,
   SHARED_HOT_FILES,
   VALID_SIZES,
   applyPlan,
   attachLiveOpenBlockers,
+  buildDecomposePrompt,
   buildPmPrompt,
   charNgrams,
   checkBudget,
   clipInstructionsTail,
   clipPlanMd,
+  collectDecomposeTarget,
+  collectTransitiveDependents,
+  countPmDecomposedComments,
+  extractRawReferencedPaths,
   extractReferencedPaths,
   extractSingleAcceptCommand,
   extractWaveOrdinals,
+  hasActiveSubstantiveBreaker,
   inferHotFileBlockers,
   inferHotFiles,
+  isSubstantiveBreakerComment,
   issueSimilarity,
   ngramDice,
   ngramJaccard,
@@ -149,6 +163,7 @@ import {
   shouldPromoteAfterBacklogWrite,
   validateAcceptCommand,
   validatePmPlan,
+  validateReferencedRepoPaths,
 } from '../tools/harness-v2/pm-triage.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -344,6 +359,30 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   );
   const bridgeHalted = [bb(`${CIRCUIT_BREAKER_MARKER} halted after expired runs`)];
   assert.deepEqual([rt(bridgeHalted).action, rt([...bridgeHalted, bb(SENDBACK_MARKER)]).tier], ['escalate-split', 'primary']);
+
+  // Event-driven unblocked-retry resets primary failure state onto OPENCODE_MODEL with handoff,
+  // while preserving OPENCODE_MODEL_SLOW single-shot consumption (L-113: never grants a 2nd automatic SLOW run without human sendback)
+  assert.equal(MAX_UNBLOCKED_RETRIES, 1);
+  const afterUnblockedRetry = [...slowFailed, wb(`${CIRCUIT_BREAKER_MARKER} slow failed`), bb(UNBLOCKED_RETRY_MARKER)];
+  const unblockedRoute = rt(afterUnblockedRetry);
+  assert.deepEqual(
+    [unblockedRoute.action, unblockedRoute.tier, unblockedRoute.model, unblockedRoute.failedAttempts, unblockedRoute.slowSubstantiveAttempts, unblockedRoute.unblockedRetries, shouldGenerateHandoff({ comments: afterUnblockedRetry })],
+    ['run', 'primary', models.primary, 0, 1, 1, true],
+  );
+  // If primary fails twice again post-unblocked-retry, breaker trips immediately instead of launching a 2nd OPENCODE_MODEL_SLOW run!
+  const postUnblockedPrimaryExhausted = [
+    ...afterUnblockedRetry,
+    wb(`${ATTEMPT_MARKER}:failed tier=primary stage=agent --> post-prereq fail 1`),
+    wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> post-prereq fail 2`),
+  ];
+  const exhaustedAfterUnblocked = rt(postUnblockedPrimaryExhausted);
+  assert.equal(exhaustedAfterUnblocked.action, 'escalate-split');
+  assert.match(exhaustedAfterUnblocked.reason, /OPENCODE_MODEL_SLOW single-shot already used/);
+  // 2nd automatic unblocked-retry trips MAX_UNBLOCKED_RETRIES=1; only human SENDBACK_MARKER resets both unblockedRetries and slowSubstantiveAttempts
+  const secondUnblockedRetry = [...afterUnblockedRetry, wb(`${CIRCUIT_BREAKER_MARKER} halted again`), bb(UNBLOCKED_RETRY_MARKER)];
+  assert.equal(rt(secondUnblockedRetry).action, 'escalate-split');
+  const humanResetAfterUnblocked = rt([...secondUnblockedRetry, bb(SENDBACK_MARKER)]);
+  assert.deepEqual([humanResetAfterUnblocked.action, humanResetAfterUnblocked.tier, humanResetAfterUnblocked.unblockedRetries, humanResetAfterUnblocked.slowSubstantiveAttempts], ['run', 'primary', 0, 0]);
 
   // Fail-closed on missing/invalid OPENCODE_MODEL or OPENCODE_MODEL_SLOW (zero fallback shims)
   assert.throws(() => routeTask({ issue: { title: 'Fix' }, comments: [], models: { primary: '', slow: models.slow } }), /OPENCODE_MODEL/);
@@ -3156,6 +3195,309 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   for (const f of SHARED_HOT_FILES) {
     assert.ok(hotPrompt.includes(`\`${f}\``), `buildPmPrompt must list shared hot file ${f}`);
   }
+});
+
+test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: caps, anti-loop, repo path-existence check, cycle prevention, and live applyPlan linking', () => {
+  const nowMs = Date.parse('2026-12-04T12:00:00Z');
+  assert.deepEqual(
+    [MAX_DECOMPOSE_PER_ISSUE, MAX_ISSUES_PER_DECOMPOSE, MAX_OPEN_TASKS_DECOMPOSE, MAX_PM_ISSUES_24H_DECOMPOSE, MAX_OPEN_TASKS, MAX_ISSUES_PER_RUN, MAX_PM_ISSUES_24H],
+    [1, 1, 12, 6, 8, 2, 4],
+  );
+
+  const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+  const humanUser = { type: 'User', login: 'pycabbage' };
+  const substantiveBreaker = {
+    user: workerUser,
+    created_at: '2026-12-04T11:00:00Z',
+    body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (OPENCODE_MODEL_SLOW single-shot failed (1 >= 1)).`,
+  };
+  const infraBreaker = {
+    user: workerUser,
+    created_at: '2026-12-04T11:00:00Z',
+    body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (2 infra/open-pr failures reached limit (2)).`,
+  };
+  const decomposedMarker = {
+    user: workerUser,
+    created_at: '2026-12-04T11:10:00Z',
+    body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1700 --> Prerequisite Task #1700 filed.`,
+  };
+
+  assert.equal(isSubstantiveBreakerComment(substantiveBreaker), true);
+  assert.equal(isSubstantiveBreakerComment(infraBreaker), false);
+  assert.equal(isSubstantiveBreakerComment({ user: humanUser, body: substantiveBreaker.body }), false);
+  assert.equal(countPmDecomposedComments([decomposedMarker]), 1);
+  assert.equal(countPmDecomposedComments([{ user: humanUser, body: decomposedMarker.body }]), 0);
+
+  const baseTarget = {
+    number: 1605,
+    node_id: 'I_1605',
+    title: '内蔵エフェクト未着地 16 件の 1 プラグイン 1 wasm 化',
+    body: '## 対象\n- lift/crates/ss-build/src/plugins.rs\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
+    state: 'open',
+    pull_request: false,
+    issueType: 'Task',
+    user: humanUser,
+    breakerComment: substantiveBreaker,
+    comments: [
+      { user: workerUser, created_at: '2026-12-04T10:30:00Z', body: '<!-- harness-v2:attempt:failed tier=slow stage=judge --> [err] vfs-seed: more than 1024 seed files' },
+      substantiveBreaker,
+    ],
+    openBlockers: [],
+    blockingDependents: [1604],
+  };
+
+  // 1. checkBudget in decompose mode: blocks infra breaker, already-decomposed, open blockers, and >=12 open / >=6 24h; allows 8/8 full board up to 12!
+  const eightOpen = Array.from({ length: 8 }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
+  const full12Open = Array.from({ length: 12 }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
+  const sixRecentPm = Array.from({ length: 6 }, (_, i) => ({ number: 2000 + i, title: `PM ${i}`, created_at: '2026-12-04T08:00:00Z', body: `x\n${PM_MARKER}` }));
+  const fourRecentPm = sixRecentPm.slice(0, 4);
+
+  assert.equal(checkBudget({ openIssues: eightOpen, recentIssues24h: fourRecentPm, nowMs }).allow, false);
+  const decompOn8 = checkBudget({ openIssues: eightOpen, recentIssues24h: fourRecentPm, decomposeTarget: baseTarget, nowMs });
+  assert.deepEqual([decompOn8.allow, decompOn8.mode, decompOn8.remainingSlots], [true, 'decompose', 1]);
+  assert.equal(checkBudget({ openIssues: full12Open, decomposeTarget: baseTarget, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: [], recentIssues24h: sixRecentPm, decomposeTarget: baseTarget, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, breakerComment: infraBreaker }, nowMs }).allow, false);
+  for (const noiseReason of [
+    'merge-conflict retries (3) / failures (0) reached limit (2); halted without escalating to OPENCODE_MODEL_SLOW',
+    'unblocked-retry limit (2 > 1) exceeded; halted until human send-back',
+    'already tripped in current cycle; awaiting human send-back before retrying',
+  ]) {
+    const noiseBreaker = { user: workerUser, created_at: '2026-12-04T11:05:00Z', body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (${noiseReason}).` };
+    assert.equal(isSubstantiveBreakerComment(noiseBreaker), false, `must reject non-substantive breaker: ${noiseReason}`);
+    assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker, noiseBreaker]), false, `must supersede substantive breaker: ${noiseReason}`);
+    assert.equal(
+      checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, breakerComment: noiseBreaker, comments: [...baseTarget.comments, noiseBreaker] }, nowMs }).allow,
+      false,
+      `checkBudget must block non-substantive breaker: ${noiseReason}`,
+    );
+  }
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, comments: [...baseTarget.comments, decomposedMarker] }, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, openBlockers: [{ number: 1700, state: 'open' }] }, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, openBlockers: null }, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, state: 'closed' }, nowMs }).allow, false);
+  // Substantive breaker superseded by human sendback or later infra breaker is no longer active
+  assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker]), true);
+  assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER }]), false);
+  assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker, infraBreaker]), false);
+  assert.equal(
+    checkBudget({
+      openIssues: [],
+      decomposeTarget: { ...baseTarget, breakerComment: null, comments: [...baseTarget.comments, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER }] },
+      nowMs,
+    }).allow,
+    false,
+  );
+
+  // 2. Deterministic repo path-existence sanity check (case-preserving, rejects hallucinated paths & traversal, allows existing files, new files in existing dirs, globs, and build outputs)
+  assert.deepEqual(extractRawReferencedPaths('Edit lift/Cargo.toml and docs/HARNESS_V2.md'), ['docs/HARNESS_V2.md', 'lift/Cargo.toml']);
+  const validPathBody = [
+    '## 検証済み根拠',
+    'lift/Cargo.toml と lift/crates/ss-build/src/plugins.rs、新規ファイル lift/crates/ss-build/src/seed_limit.rs を更新する。',
+    '対象バンドル: lift/out-app/bundle/raw/ss-Oz、既存プラグイン定義: lift/plugins/*/plugin.tsv、ワーカー: app/src/engine/{worker,render-worker}.ts。',
+    '```accept',
+    'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    '```',
+  ].join('\n');
+  assert.equal(validateReferencedRepoPaths({ title: 'VFS シードファイル 1024 件上限の動的拡張', body: validPathBody }, repo).ok, true);
+  assert.equal(validateReferencedRepoPaths({ title: 'Hallucinated dir', body: 'Edit lift/runtime/nonexistent-subdir/vfs_seed.c and lift/Cargo.toml' }, repo).ok, false);
+  assert.equal(validateReferencedRepoPaths({ title: 'Hallucinated app dir', body: 'Edit app/src/phantom/seed.ts and app/package.json' }, repo).ok, false);
+  assert.equal(validateReferencedRepoPaths({ title: 'Traversal', body: 'Edit lift/../etc/passwd and lift/Cargo.toml' }, repo).ok, false);
+  assert.equal(validateReferencedRepoPaths({ title: 'Build output only', body: 'Check lift/out-app/bundle/raw/ss-Oz only' }, repo).ok, false);
+  assert.equal(validateReferencedRepoPaths({ title: 'No paths at all', body: 'Just a vague description without concrete files' }, repo).ok, false);
+
+  // 3. validatePmPlan in decompose mode: allows noop, caps at 1 issue, rejects hallucinated paths, prevents dependency cycles with #N and #N's dependents
+  const noopRes = validatePmPlan({ action: 'noop', reason: 'No verifiable out-of-scope blocker found in HEAD', issues: [] }, { openIssues: eightOpen, decomposeTarget: baseTarget, repoRoot: repo, nowMs });
+  assert.deepEqual([noopRes.ok, noopRes.action, noopRes.decomposeTarget?.number], [true, 'noop', 1605]);
+
+  const twoIssuesRes = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Two prereqs',
+      issues: [
+        { title: 'VFS シードファイル 1024 件上限を動的配列へ拡張する', size: 'L', body: validPathBody },
+        { title: 'WebMIDI 同期クロック入力を追加するタスク', size: 'M', body: validPathBody },
+      ],
+    },
+    { openIssues: eightOpen, decomposeTarget: baseTarget, repoRoot: repo, nowMs },
+  );
+  assert.equal(twoIssuesRes.ok, false);
+  assert.match(twoIssuesRes.error, /exceeds remaining slot limit \(1\)/);
+
+  const hallucinatedRes = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Prereq with fake path',
+      issues: [{
+        title: 'VFS シードファイル 1024 件上限を動的配列へ拡張する',
+        size: 'L',
+        body: '## 対象\n- lift/runtime/fake_dir/seed.c\n- lift/Cargo.toml\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
+      }],
+    },
+    { openIssues: [], decomposeTarget: baseTarget, repoRoot: repo, nowMs },
+  );
+  assert.equal(hallucinatedRes.ok, false);
+  assert.match(hallucinatedRes.error, /non-existent repo path/);
+
+  const prereqBody = [
+    '## 検証済み根拠',
+    'Issue #1605 の失敗ログで `vfs-seed: more than 1024 seed files` が再現。lift/crates/ss-build/src/plugins.rs と lift/Cargo.toml のシード配列上限を拡張する。',
+    '```accept',
+    'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    '```',
+  ].join('\n');
+  const openWithHotCycle = [
+    { number: 1605, title: baseTarget.title, body: 'Touches lift/crates/ss-build/src/plugins.rs' },
+    { number: 1604, title: 'Downstream dependent of #1605', body: 'Touches lift/crates/ss-build/src/plugins.rs' },
+    { number: 1611, title: 'Unrelated open task on worker.ts', body: 'Touches app/src/engine/worker.ts' },
+  ];
+  const validDecomp = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Verified 1024 seed-file limit blocks #1605',
+      issues: [{ title: 'VFS シードファイル 1024 件上限を動的配列へ拡張する', size: 'L', blocked_by: [1605, 1604], body: prereqBody }],
+    },
+    { openIssues: openWithHotCycle, decomposeTarget: baseTarget, repoRoot: repo, nowMs },
+  );
+  assert.equal(validDecomp.ok, true);
+  assert.equal(validDecomp.issues.length, 1);
+  assert.deepEqual(validDecomp.issues[0].blocked_by, [], 'must strip #N and #N blockingDependents to prevent deadlock cycles');
+  assert.deepEqual(validDecomp.decomposeTarget, { number: 1605 });
+
+  // 4. buildDecomposePrompt / buildPmPrompt delegation includes target #N, failure logs, noop guidance, and path check
+  const decompPrompt = buildPmPrompt({
+    agentsMd: '# AGENTS',
+    planMd: '# Plan',
+    instructionsTail: 'L-115\t2026-12-04\tno timer repoke',
+    snapshot: { openIssues: openWithHotCycle, closedIssues: [], openPrs: [], decomposeTarget: baseTarget },
+  });
+  assert.equal(decompPrompt, buildDecomposePrompt({ agentsMd: '# AGENTS', planMd: '# Plan', instructionsTail: 'L-115\t2026-12-04\tno timer repoke', snapshot: { openIssues: openWithHotCycle, closedIssues: [], openPrs: [], decomposeTarget: baseTarget } }));
+  assert.match(decompPrompt, /Circuit-Broken Issue #1605/);
+  assert.match(decompPrompt, /vfs-seed: more than 1024 seed files/);
+  assert.match(decompPrompt, /"action":"noop"/);
+  assert.match(decompPrompt, /hallucinated paths are deterministically rejected/);
+
+  // 5. collectTransitiveDependents (fail-closed on truncation) & collectDecomposeTarget + live applyPlan() linking (#N blocked_by #P, #N -> Backlog, pm-decomposed comment, #P -> Ready, fail-closed event binding)
+  const depsGraph = { 1605: [{ number: 1604, state: 'open' }], 1604: [{ number: 1620, state: 'open' }, { number: 1621, state: 'closed' }], 1620: [] };
+  assert.deepEqual(collectTransitiveDependents('signature-studio/signature-studio', 1605, (_r, n) => depsGraph[n] ?? []), {
+    dependents: [1604, 1620],
+    truncated: false,
+  });
+  assert.deepEqual(collectTransitiveDependents('signature-studio/signature-studio', 1605, (_r, n) => depsGraph[n] ?? [], 2), {
+    dependents: [1604],
+    truncated: true,
+  });
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, blockingDependentsTruncated: true }, nowMs }).allow, false);
+
+  const collected = collectDecomposeTarget(
+    'signature-studio/signature-studio',
+    1605,
+    { comment: substantiveBreaker },
+    {
+      fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
+      fetchIssueComments: () => baseTarget.comments,
+      fetchIssueBlockers: () => [{ number: 1500, state: 'closed' }],
+      fetchIssueBlocking: (_r, n) => depsGraph[n] ?? [],
+    },
+  );
+  assert.deepEqual([collected.number, collected.openBlockers.length, collected.blockingDependents], [1605, 0, [1604, 1620]]);
+
+  for (const badEvent of ['', undefined, 'issues', 'pull_request']) {
+    assert.throws(
+      () => applyPlan('signature-studio/signature-studio', validDecomp, { triggerEvent: badEvent, triggerIssueNum: '1605' }),
+      /only permitted on issue_comment/,
+      `must reject decomposeTarget when triggerEvent=${JSON.stringify(badEvent)}`,
+    );
+  }
+  assert.throws(
+    () => applyPlan('signature-studio/signature-studio', validDecomp, { triggerEvent: 'issue_comment', triggerIssueNum: '9999' }),
+    /does not match trigger issue/,
+  );
+  // Privilege-separation fail-closed: issue_comment MUST NOT fall through to normal issue creation if decomposeTarget is omitted/null or TRIGGER_ISSUE_NUM is missing/invalid
+  const strippedPlan = { action: validDecomp.action, reason: validDecomp.reason, issues: validDecomp.issues };
+  assert.throws(
+    () => applyPlan('signature-studio/signature-studio', strippedPlan, { triggerEvent: 'issue_comment', triggerIssueNum: '1605' }),
+    /issue_comment event requires a valid decomposeTarget/,
+  );
+  for (const badIssueNum of ['', undefined, null, 'abc', '0', '-5']) {
+    assert.throws(
+      () => applyPlan('signature-studio/signature-studio', validDecomp, { triggerEvent: 'issue_comment', triggerIssueNum: badIssueNum }),
+      /issue_comment event requires a valid positive TRIGGER_ISSUE_NUM/,
+      `must reject invalid TRIGGER_ISSUE_NUM=${JSON.stringify(badIssueNum)}`,
+    );
+  }
+
+  const mockProject = () => ({
+    id: 'PVT_3',
+    fields: {
+      nodes: [
+        { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] },
+        { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+      ],
+    },
+  });
+  const callLog = [];
+  const appliedDecomp = applyPlan('signature-studio/signature-studio', validDecomp, {
+    triggerEvent: 'issue_comment',
+    triggerIssueNum: '1605',
+    repoRoot: repo,
+    nowMs: () => nowMs,
+    fetchOpenIssues: () => [...eightOpen, ...openWithHotCycle],
+    fetchOpenPrs: () => [],
+    fetchRecentIssues24h: () => fourRecentPm,
+    fetchProject: mockProject,
+    fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
+    fetchIssueComments: () => baseTarget.comments,
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: (_r, n) => depsGraph[n] ?? [],
+    createIssue: (_r, payload) => {
+      callLog.push({ op: 'createIssue', payload });
+      return { number: 1700, id: 91700, node_id: 'I_1700', ...payload };
+    },
+    attachBlocker: (_r, issueNum, blockerId) => callLog.push({ op: 'attachBlocker', issueNum, blockerId }),
+    addProjectItem: (_p, nodeId) => `PVTI_${nodeId}`,
+    setProjectField: (_p, itemId, fieldId, optionId) => callLog.push({ op: 'setField', itemId, fieldId, optionId }),
+    postIssueComment: (_r, issueNum, body) => callLog.push({ op: 'comment', issueNum, body }),
+  });
+  assert.deepEqual(appliedDecomp.applied, [{ number: 1700, title: validDecomp.issues[0].title, size: 'L', status: 'Ready' }]);
+  assert.deepEqual(appliedDecomp.decomposed, { target: 1605, prereq: 1700 });
+  assert.deepEqual(callLog.filter((c) => c.op === 'attachBlocker'), [{ op: 'attachBlocker', issueNum: 1605, blockerId: 91700 }]);
+  assert.deepEqual(
+    callLog.filter((c) => c.op === 'setField' && c.fieldId === 'F_STATUS'),
+    [
+      { op: 'setField', itemId: 'PVTI_I_1605', fieldId: 'F_STATUS', optionId: 'O_Backlog' },
+      { op: 'setField', itemId: 'PVTI_I_1700', fieldId: 'F_STATUS', optionId: 'O_Ready' },
+    ],
+  );
+  const postedDecompCmt = callLog.find((c) => c.op === 'comment');
+  assert.equal(postedDecompCmt?.issueNum, 1605);
+  assert.ok(postedDecompCmt?.body.startsWith(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1700 -->`));
+  const cmtIdx = callLog.findIndex((c) => c.op === 'comment');
+  const blkIdx = callLog.findIndex((c) => c.op === 'attachBlocker');
+  const backlogIdx = callLog.findIndex((c) => c.op === 'setField' && c.itemId === 'PVTI_I_1605' && c.optionId === 'O_Backlog');
+  const readyIdx = callLog.findIndex((c) => c.op === 'setField' && c.itemId === 'PVTI_I_1700' && c.optionId === 'O_Ready');
+  assert.ok(cmtIdx < blkIdx && blkIdx < backlogIdx && backlogIdx < readyIdx, 'pm-decomposed marker must be posted before attachBlocker/Backlog/Ready so partial failure cannot allow duplicate decomposition');
+
+  // Live re-check skips cleanly if #1605 was already decomposed between pm-plan and pm-apply
+  const alreadyDecompApply = applyPlan('signature-studio/signature-studio', validDecomp, {
+    triggerEvent: 'issue_comment',
+    triggerIssueNum: '1605',
+    repoRoot: repo,
+    nowMs: () => nowMs,
+    fetchOpenIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchRecentIssues24h: () => [],
+    fetchProject: mockProject,
+    fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
+    fetchIssueComments: () => [...baseTarget.comments, decomposedMarker],
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    createIssue: () => {
+      throw new Error('must not create duplicate decomposition prerequisite');
+    },
+  });
+  assert.equal(alreadyDecompApply.applied.length, 0);
+  assert.match(alreadyDecompApply.skipped[0].reason, /already decomposed/);
 });
 
 test('dependabot-pr & auto-merge-gate (L-110): fail-closed trigger resolution, allowlist enforcement, and main issue_comment check bridging', () => {
