@@ -305,10 +305,10 @@ ok "L-110 auto-merge-gate CHECK_* constants match workflow job names" "$(
     ].every(Boolean));
   ' "$T/pr-review.yml.json" "$T/app-ci.yml.json" "$T/engine-build.yml.json"
 )" true
-ok "pm-triage: event-driven issues/PR closed only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, state=all 24h cap, read-only config + auth scrub" \
-  "$(jq -r '[((.on | keys | sort) == ["issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
-ok "pm-triage: suppresses double-firing on linked-issue PR merges and fetches 100-closed-issue dedupe window" \
-  "$(jq -r '[((.jobs["pm-plan"].if // "") | contains("agent/issue-") and contains("closes #") and contains("fixes #") and contains("resolves #")), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("closingIssuesReferences") and contains("triggerPr") and contains("issues(states:CLOSED,first:100"))] | all' "$PMJ")" true
+ok "pm-triage: event-driven issues/PR closed + substantive circuit-breaker issue_comment only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, state=all 24h cap, read-only config + auth scrub" \
+  "$(jq -r '[((.on | keys | sort) == ["issue_comment","issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
+ok "pm-triage: suppresses double-firing on linked-issue PR merges, fetches 100-closed-issue dedupe window, and restricts issue_comment strictly to substantive worker circuit-breakers (L-115)" \
+  "$(jq -r '[((.jobs["pm-plan"].if // "") | contains("agent/issue-") and contains("closes #") and contains("fixes #") and contains("resolves #") and contains("issue_comment") and contains("oc-worker-for-signature-studio[bot]") and contains("<!-- harness-v2:circuit-breaker -->") and contains("!contains(github.event.comment.body, '\''infra/open-pr failures'\'')")), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("closingIssuesReferences") and contains("triggerPr") and contains("collect-decompose") and contains("decomposeTarget") and contains("issues(states:CLOSED,first:100")), ([.jobs[].steps[] | select((.run // "") | contains("${{"))] | length == 0), ([.jobs["pm-apply"].steps[] | select((.run // "") | contains("pm-triage.mjs apply")) | (.env.TRIGGER_EVENT == "${{ github.event_name }}") and (.env.TRIGGER_ISSUE_NUM == "${{ github.event.issue.number }}")] | (length == 1) and all)] | all' "$PMJ")" true
 for f in app-ci.yml engine-build.yml pr-review.yml; do
   ok "$f wires immutable ref:main auto-merge runner gated on agent/issue- or auto-merge label" \
     "$(jq -r '[(.jobs["auto-merge"].steps[0].with.ref == "main"), ([.jobs["auto-merge"].steps[] | select((.run // "") | contains("bash tools/harness-v2/run-auto-merge.sh"))] | length == 1), (.jobs["auto-merge"].if | contains("head.repo.full_name == github.repository") and contains("!github.event.pull_request.draft") and contains("agent/issue-") and contains("auto-merge"))] | all' "$T/$f.json")" true
@@ -430,6 +430,12 @@ ok "auto-merge-gate: zero github-actions[bot] literal (L-109)" \
   "$(grep -cF 'github-actions[bot]' "$top/tools/harness-v2/auto-merge-gate.mjs")" 0
 ok "project-bridge: zero github-actions[bot] literal (L-109)" \
   "$(grep -cF 'github-actions[bot]' "$top/pm-work/project-bridge/src/index.ts")" 0
+ok "L-115: project-bridge has ZERO timer-based re-poking of halted/In-progress/circuit-breaker tickets" "$(
+  no_cooldown=$(grep -cE 'infra-cooldown-recovery|infraCooldownMs' "$top/pm-work/project-bridge/src/index.ts" "$top/tools/harness-v2/model-router.mjs" "$top/tools/select-targets.mjs" | awk -F: '{s+=$2} END{print s+0}')
+  sweep_body=$(awk '/^export const sweepUnblocked = async/{f=1} f{print} f && /^};$/{exit}' "$top/pm-work/project-bridge/src/index.ts")
+  sweep_bad=$(printf '%s\n' "$sweep_body" | grep -cE 'unfinishedStartCount|maxUnfinishedStarts|healed|statusOptions\["In review"\]' || true)
+  [ "$no_cooldown" -eq 0 ] && [ -n "$sweep_body" ] && [ "$sweep_bad" -eq 0 ] && echo 0 || echo 1
+)" 0
 
 # 6. Decoupled CI & Composite Action reuse: zero ss-build endpoint calls; read-endpoint.mjs in setup-r2
 ok "setup-r2 composite action uses tools/harness-v2/read-endpoint.mjs" "$(grep -c 'tools/harness-v2/read-endpoint.mjs' "$ACT/setup-r2/action.yml")" 1

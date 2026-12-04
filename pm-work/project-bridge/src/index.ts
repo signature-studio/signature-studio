@@ -76,12 +76,14 @@ export const BRIDGE_CONFIG = {
   llmSendbackMarker: "<!-- project-bridge:run:llm-sendback -->",
   retryMarker: "<!-- project-bridge:run:retry -->",
   mergeConflictMarker: "<!-- project-bridge:run:merge-conflict -->",
+  unblockedRetryMarker: "<!-- project-bridge:run:unblocked-retry -->",
   ciFailurePrefix: "<!-- project-bridge:run:ci-failure ",
   requeueMarker: "<!-- project-bridge:requeue-unmerged-pr -->",
   startedMarker: "<!-- harness-v2:status:in-progress -->",
   attemptPrefix: "<!-- harness-v2:attempt:",
   attemptFailedPrefix: "<!-- harness-v2:attempt:failed",
   breakerMarker: "<!-- harness-v2:circuit-breaker -->",
+  pmDecomposedPrefix: "<!-- harness-v2:pm-decomposed",
   llmReviewMarker: "<!-- harness-v2:llm-review:changes-requested -->",
   llmReviewCheckNames: ["LLM Code Review", "Submit LLM Review Verdict"],
   nonBlockingCheckPrefixes: ["Deploy PR Worker Preview"],
@@ -96,6 +98,7 @@ const MAX_GRAPHQL_PAGES = 20;
 const MAX_REST_PAGES = 10;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const CI_FAILURE_COMMENT_RE = /^<!-- project-bridge:run:ci-failure sha=([0-9a-f]{40}) -->$/i;
+const PM_DECOMPOSED_RE = new RegExp(`^${BRIDGE_CONFIG.pmDecomposedPrefix} prereq=#([1-9]\\d*) -->`);
 const LLM_REVIEW_PR_SHA_RE = /PR #(\d+) \(([0-9a-f]{7,40})\)/i;
 const LLM_REVIEW_CHECK_NAME_SET = new Set<string>(BRIDGE_CONFIG.llmReviewCheckNames);
 const isIgnoredCiFailureCheckRun = (name: unknown): boolean =>
@@ -642,6 +645,8 @@ type CommentInspection = {
   verified: boolean;
   hasAnyRunSignal: boolean;
   haltedByBreaker: boolean;
+  hasPmDecomposed: boolean;
+  leaseActive: boolean;
   latestLeaseStartMs: number | null;
   inFlightLease: boolean;
   latestMergeConflictMs: number | null;
@@ -736,6 +741,7 @@ export const inspectIssueComments = (
   let hasNullNode = false;
   let hasAnyRunSignal = false;
   let haltedByBreaker = false;
+  let hasPmDecomposed = false;
   let leaseActive = false;
   let latestLeaseStartMs: number | null = null;
   let latestMergeConflictMs: number | null = null;
@@ -776,6 +782,8 @@ export const inspectIssueComments = (
       }
       if (body.startsWith(BRIDGE_CONFIG.requeueMarker)) {
         unmergedPrRequeueCount++;
+        leaseActive = false;
+        startOpenedWithoutOutcome = false;
         continue;
       }
       if (body.startsWith("<!-- project-bridge:run")) {
@@ -783,8 +791,12 @@ export const inspectIssueComments = (
         leaseActive = true;
         latestLeaseStartMs =
           latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
-        if (trimmed === BRIDGE_CONFIG.sendbackMarker) {
+        if (
+          trimmed === BRIDGE_CONFIG.sendbackMarker ||
+          trimmed === BRIDGE_CONFIG.unblockedRetryMarker
+        ) {
           haltedByBreaker = false;
+          hasPmDecomposed = false;
           retriedCiFailureShas.clear();
           latestMergeConflictMs = null;
           hasRetryAfterLatestFailed = false;
@@ -829,6 +841,10 @@ export const inspectIssueComments = (
         haltedByBreaker = true;
         leaseActive = false;
         startOpenedWithoutOutcome = false;
+      } else if (PM_DECOMPOSED_RE.test(trimmed)) {
+        if (haltedByBreaker) {
+          hasPmDecomposed = true;
+        }
       } else if (body.startsWith(BRIDGE_CONFIG.attemptPrefix)) {
         leaseActive = false;
         startOpenedWithoutOutcome = false;
@@ -863,6 +879,8 @@ export const inspectIssueComments = (
     verified,
     hasAnyRunSignal,
     haltedByBreaker,
+    hasPmDecomposed,
+    leaseActive,
     latestLeaseStartMs,
     inFlightLease,
     latestMergeConflictMs,
@@ -1179,6 +1197,8 @@ export const sweepUnblocked = async (
   }
 
   let openTasks = 0;
+  const inProgressIssues: number[] = [];
+  const expiredReadyRuns: number[] = [];
   const candidates: Array<{ id: string; number: number; status: string }> = [];
   for (const raw of rawIssues) {
     if (
@@ -1207,10 +1227,14 @@ export const sweepUnblocked = async (
     );
     if (projectItem?.isArchived === true) continue;
     const status = projectItem?.fieldValueByName?.optionId ?? null;
+    if (status === BRIDGE_CONFIG.statusOptions["In progress"]) {
+      activeIssues.add(raw.number);
+      inProgressIssues.push(raw.number);
+      continue;
+    }
     const isSweepableStatus =
       status === BRIDGE_CONFIG.statusOptions.Backlog ||
-      status === BRIDGE_CONFIG.statusOptions.Ready ||
-      status === BRIDGE_CONFIG.statusOptions["In progress"];
+      status === BRIDGE_CONFIG.statusOptions.Ready;
     if (!isSweepableStatus || openPrIssues.has(raw.number) || excluded?.has(raw.number)) {
       continue;
     }
@@ -1218,7 +1242,6 @@ export const sweepUnblocked = async (
   }
 
   const eligible: Array<{ id: string; number: number; status: string }> = [];
-  const halted: number[] = [];
   const errors: Array<{ issue: number; error: string; rollbackError?: string }> = [];
 
   for (let i = 0; i < candidates.length; i += SWEEP_HYDRATE_BATCH_SIZE) {
@@ -1251,20 +1274,8 @@ export const sweepUnblocked = async (
       if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) continue;
       if (inspectNeedsOwner(issue) !== "none") continue;
       if (!comments.verified || comments.haltedByBreaker) continue;
-      if (comments.unfinishedStartCount >= BRIDGE_CONFIG.maxUnfinishedStarts) {
-        try {
-          await setProjectStatus(token, issue.id, "In review");
-          await postComment(
-            token,
-            issue.number,
-            `${BRIDGE_CONFIG.breakerMarker} Halted after ${comments.unfinishedStartCount} expired runs without an attempt outcome; move back to In progress or comment to reset.`,
-          );
-          halted.push(issue.number);
-        } catch (err) {
-          const entry = { issue: issue.number, error: errorMessage(err) };
-          console.error(JSON.stringify({ kind: "sweep-unblocked", ...entry }));
-          errors.push(entry);
-        }
+      if (comments.leaseActive) {
+        expiredReadyRuns.push(issue.number);
         continue;
       }
       eligible.push({ id: issue.id, number: issue.number, status: cand.status });
@@ -1276,13 +1287,10 @@ export const sweepUnblocked = async (
   const selected = eligible.slice(0, availableSlots);
 
   const promoted: number[] = [];
-  const healed: number[] = [];
   const triggered: number[] = [];
 
   for (const { id, number, status } of selected) {
     const needsPromote = status !== BRIDGE_CONFIG.statusOptions.Ready;
-    const wasInProgress = status === BRIDGE_CONFIG.statusOptions["In progress"];
-    const rollbackTarget: StatusName = wasInProgress ? "In progress" : "Backlog";
     let statusMutated = false;
     try {
       if (needsPromote) {
@@ -1305,8 +1313,8 @@ export const sweepUnblocked = async (
         freshComments !== null &&
         freshComments.verified &&
         !freshComments.haltedByBreaker &&
+        !freshComments.leaseActive &&
         !freshComments.inFlightLease &&
-        freshComments.unfinishedStartCount < BRIDGE_CONFIG.maxUnfinishedStarts &&
         !(await hasOpenAgentPr(token, number));
       if (!stillLaunchable) {
         if (
@@ -1314,7 +1322,7 @@ export const sweepUnblocked = async (
           !freshComments?.inFlightLease &&
           freshStatus === BRIDGE_CONFIG.statusOptions.Ready
         ) {
-          const rollbackError = await revertStatus(token, id, rollbackTarget);
+          const rollbackError = await revertStatus(token, id, "Backlog");
           if (rollbackError !== null) {
             errors.push({ issue: number, error: "post-write-recheck-failed", rollbackError });
           }
@@ -1322,8 +1330,7 @@ export const sweepUnblocked = async (
         continue;
       }
       await postComment(token, number, body);
-      if (wasInProgress) healed.push(number);
-      else if (needsPromote) promoted.push(number);
+      if (needsPromote) promoted.push(number);
       triggered.push(number);
     } catch (err) {
       const entry: { issue: number; error: string; rollbackError?: string } = {
@@ -1331,7 +1338,7 @@ export const sweepUnblocked = async (
         error: errorMessage(err),
       };
       if (statusMutated) {
-        const rollbackError = await revertStatus(token, id, rollbackTarget);
+        const rollbackError = await revertStatus(token, id, "Backlog");
         if (rollbackError !== null) entry.rollbackError = rollbackError;
       }
       console.error(JSON.stringify({ kind: "sweep-unblocked", ...entry }));
@@ -1339,6 +1346,8 @@ export const sweepUnblocked = async (
     }
   }
 
+  inProgressIssues.sort((a, b) => a - b);
+  expiredReadyRuns.sort((a, b) => a - b);
   return {
     kind: "sweep-unblocked",
     openTasks,
@@ -1346,9 +1355,9 @@ export const sweepUnblocked = async (
     maxConcurrent,
     eligibleCount: eligible.length,
     promoted,
-    healed,
     triggered,
-    ...(halted.length > 0 ? { halted } : {}),
+    ...(inProgressIssues.length > 0 ? { inProgressIssues } : {}),
+    ...(expiredReadyRuns.length > 0 ? { expiredReadyRuns } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
 };
@@ -1712,7 +1721,14 @@ const runAction = async (
         targetId = issue.id;
         targetNumber = issue.number;
         const comments = inspectIssueComments(issue, nowMs);
-        if (!comments.verified || comments.haltedByBreaker || comments.inFlightLease) continue;
+        const isDecomposedUnblock = comments.haltedByBreaker && comments.hasPmDecomposed;
+        if (
+          !comments.verified ||
+          comments.inFlightLease ||
+          (comments.haltedByBreaker && !isDecomposedUnblock)
+        ) {
+          continue;
+        }
         if (issue.projectItems?.pageInfo?.hasNextPage !== false) continue;
         const projectItem = getProjectItem(issue);
         if (!projectItem || projectItem.isArchived !== false) continue;
@@ -1725,7 +1741,7 @@ const runAction = async (
           promotedCurrent = true;
         }
         await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${issue.number}/comments`, {
-          body: spec.body,
+          body: isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
         });
         if (wasBacklog) promoted.push(issue.number);
         triggered.push(issue.number);
