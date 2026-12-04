@@ -62,6 +62,12 @@ Do NOT rely on restrictive read-only prompt rules that cripple dev velocity. Enf
 3. **Independent Verifier / Diff-Reviewer (`diff-review.mjs` + read-only `OPENCODE_MODEL` ONLY)**: Runs from immutable `main` checkout against PR diff + verbatim owner request; blocks any scope creep, invariant break, or fake metric before merge; never uses `OPENCODE_MODEL_SLOW`.
 4. **Continuous Auditor / Watchdog (Stateless tiny-token supervisor on `OPENCODE_MODEL`)**: Periodic check (`reconcile.mjs` + optional tiny-token read-only auditor) monitoring PR queue health, Tier-1 pass rates, perf trends, and circuit-breaker escalations — zero `$584` sticky context.
 
+### OIDC Session Turn Budget (45-Minute Commit Cap) & Empirical Verification
+- OpenCode Console OIDC tokens exchanged via `setup-opencode` (`L-112`) expire at **60 minutes**.
+- Every `worker` attempt MUST complete investigation, implementation, verification (`accept` command), and `git commit` within **~45 minutes**, leaving a ~15-minute margin before OIDC token expiry.
+- Do not spend >45 minutes in open-ended exploration or repeated full rebuilds without committing verified progress; letting a session cross 60 minutes crashes OpenCode on expired OIDC auth with 0 commits.
+- **Empirical Verification on Current `HEAD` (No Stale-Findings Excuses)**: NEVER quit with 0 commits by citing outdated `pm-work/findings/*` notes or claiming "engine build takes 80-90 minutes / must be verified in GitHub Actions". The `agent-v2` `worker` job IS ALREADY running inside GitHub Actions with warmed `restore-engine-worker` caches (~15-18 minute engine build). Always reproduce and verify directly against current `HEAD` before declaring a blocker.
+
 ---
 
 ## 4. Language & Terminology Rule (Normal Modern Japanese)

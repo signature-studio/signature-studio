@@ -86,6 +86,7 @@ import {
   evaluateAutoMerge,
   extractEnforcedBranchChecks,
   filterDependabotExternalRuns,
+  isCancelledMatrixPlaceholderCheck,
   isCodeQlCheck,
   isDependabotAllowedFiles,
   isDependabotPr,
@@ -99,8 +100,10 @@ import {
 } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
   applyRestackTargets,
+  enqueueMergeReadyPrs,
   extractMergedParentBranches,
   restackExitCode,
+  selectMergeReadyCandidates,
   selectRestackTargets,
 } from '../tools/harness-v2/restack-open-prs.mjs';
 import {
@@ -5677,6 +5680,117 @@ test('auto-merge-gate (Merge Queue, CodeQL not-yet-registered race, non-blocking
   );
   assert.equal(buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'skip', hasMergeQueue: true }), null);
   assert.equal(buildMergeCommandArgs({ prNum: 1625, repo: repoName, headSha, action: 'wait', hasMergeQueue: true }), null);
+
+  // 6. Stale cancelled unexpanded matrix placeholder checks (e.g. PR #1627 Tier-1 E2E (${{ matrix.name }})=cancelled)
+  // are ignored ONLY when completed+cancelled+matrix placeholder AND not in enforcedChecks.requiredContexts;
+  // real cancelled checks, non-cancelled placeholders, and missing expanded matrix checks still block/wait.
+  const phantomName = 'Tier-1 E2E (${{ matrix.name }})';
+  const phantomAppName = 'Tier-1 E2E (${{ matrix.name }}, Reusing Cached WASM)';
+  assert.equal(isCancelledMatrixPlaceholderCheck(phantomName, { status: 'completed', conclusion: 'cancelled' }), true);
+  assert.equal(isCancelledMatrixPlaceholderCheck(phantomAppName, { status: 'completed', conclusion: 'cancelled' }), true);
+  assert.equal(isCancelledMatrixPlaceholderCheck(phantomName, { status: 'completed', conclusion: 'failure' }), false);
+  assert.equal(isCancelledMatrixPlaceholderCheck(phantomName, { status: 'in_progress', conclusion: null }), false);
+  assert.equal(isCancelledMatrixPlaceholderCheck('Tier-1 E2E (smoke-dpr1)', { status: 'completed', conclusion: 'cancelled' }), false);
+  assert.equal(
+    isCancelledMatrixPlaceholderCheck(
+      phantomName,
+      { status: 'completed', conclusion: 'cancelled' },
+      { requiredContexts: new Set([phantomName]) },
+    ),
+    false,
+  );
+
+  const engineMqRules = extractEnforcedBranchChecks([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+    { type: 'merge_queue', parameters: { merge_method: 'MERGE', grouping_strategy: 'HEADGREEN' } },
+    {
+      type: 'required_status_checks',
+      parameters: {
+        required_status_checks: [{ context: 'Merge Gate (app-ci)' }, { context: 'Merge Gate (engine-build)' }],
+      },
+    },
+  ]);
+  const fullEngineGreenRuns = [
+    okRun(CHECK_TIER0, 1),
+    okRun(CHECK_LLM_REVIEW, 2),
+    okRun(CHECK_BUILD_ENGINE, 3),
+    ...ENGINE_E2E_CHECKS.map((n, i) => okRun(n, i + 10)),
+    okRun('Merge Gate (app-ci)', 30),
+    okRun('Merge Gate (engine-build)', 31),
+    okRun('CodeQL', 99),
+  ];
+
+  // PR #1627 regression: phantom cancelled placeholder alongside all passing expanded checks -> merge-now
+  const withPhantom = evaluateAutoMerge({
+    pr: basePr,
+    files: ['lift/crates/ss-rt-rust/src/reg.rs', 'app/src/engine/regstore.ts'],
+    reviews: approvedReview,
+    checkRuns: [
+      ...fullEngineGreenRuns,
+      { id: 50, name: phantomName, status: 'completed', conclusion: 'cancelled' },
+    ],
+    enforcedChecks: engineMqRules,
+  });
+  assert.equal(withPhantom.action, 'merge-now');
+  assert.equal(withPhantom.hasMergeQueue, true);
+
+  // Missing real expanded check still waits even when phantom placeholder is skipped
+  const phantomMissingReal = evaluateAutoMerge({
+    pr: basePr,
+    files: ['lift/crates/ss-rt-rust/src/reg.rs'],
+    reviews: approvedReview,
+    checkRuns: [
+      ...fullEngineGreenRuns.filter((r) => r.name !== 'Tier-1 E2E (smoke-dpr1)'),
+      { id: 50, name: phantomName, status: 'completed', conclusion: 'cancelled' },
+    ],
+    enforcedChecks: engineMqRules,
+  });
+  assert.equal(phantomMissingReal.action, 'wait');
+  assert.match(phantomMissingReal.reason, /Tier-1 E2E \(smoke-dpr1\)/);
+
+  // Real expanded check cancelled MUST STILL block
+  const realCancelled = evaluateAutoMerge({
+    pr: basePr,
+    files: ['lift/crates/ss-rt-rust/src/reg.rs'],
+    reviews: approvedReview,
+    checkRuns: [
+      ...fullEngineGreenRuns.filter((r) => r.name !== 'Tier-1 E2E (smoke-dpr1)'),
+      { id: 60, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'cancelled' },
+    ],
+    enforcedChecks: engineMqRules,
+  });
+  assert.equal(realCancelled.action, 'block');
+  assert.match(realCancelled.reason, /Tier-1 E2E \(smoke-dpr1\)=cancelled/);
+
+  // Placeholder with conclusion=failure MUST STILL block
+  const phantomFailure = evaluateAutoMerge({
+    pr: basePr,
+    files: ['lift/crates/ss-rt-rust/src/reg.rs'],
+    reviews: approvedReview,
+    checkRuns: [
+      ...fullEngineGreenRuns,
+      { id: 51, name: phantomName, status: 'completed', conclusion: 'failure' },
+    ],
+    enforcedChecks: engineMqRules,
+  });
+  assert.equal(phantomFailure.action, 'block');
+  assert.match(phantomFailure.reason, /matrix\.name.*=failure/);
+
+  // Placeholder explicitly listed in enforcedChecks.requiredContexts MUST STILL block
+  const phantomRequired = evaluateAutoMerge({
+    pr: basePr,
+    files: ['lift/crates/ss-rt-rust/src/reg.rs'],
+    reviews: approvedReview,
+    checkRuns: [
+      ...fullEngineGreenRuns,
+      { id: 52, name: phantomName, status: 'completed', conclusion: 'cancelled' },
+    ],
+    enforcedChecks: {
+      ...engineMqRules,
+      requiredContexts: new Set([...engineMqRules.requiredContexts, phantomName]),
+    },
+  });
+  assert.equal(phantomRequired.action, 'block');
 });
 
 test('restack-open-prs: targets ONLY true stacked child agent/issue-* PRs (Case A retarget + Case B timeline) and never spams parallel PRs', () => {
@@ -5803,6 +5917,227 @@ test('restack-open-prs: targets ONLY true stacked child agent/issue-* PRs (Case 
   assert.equal(patchFailResults[0].retargeted, false);
   assert.equal(patchFailResults[0].status, 'error');
   assert.equal(restackExitCode(patchFailResults), 1);
+});
+
+test('restack-open-prs: enqueueMergeReadyPrs sweeps open agent/issue-* PRs via auto-merge-gate and enqueues merge-now/arm-auto only', () => {
+  const repoName = 'signature-studio/signature-studio';
+  const shaReady = '1111111111111111111111111111111111111111';
+  const shaArm = '2222222222222222222222222222222222222222';
+  const shaWait = '3333333333333333333333333333333333333333';
+  const shaRace = '4444444444444444444444444444444444444444';
+  const shaErr = '5555555555555555555555555555555555555555';
+
+  const makeNode = (overrides) => ({
+    number: 1627,
+    isDraft: false,
+    baseRefName: 'main',
+    headRefName: 'agent/issue-1596',
+    headRefOid: shaReady,
+    headRepository: { nameWithOwner: repoName },
+    baseRepository: { nameWithOwner: repoName },
+    mergeQueueEntry: null,
+    autoMergeRequest: null,
+    ...overrides,
+  });
+
+  const openPrs = [
+    makeNode({ number: 1627, headRefName: 'agent/issue-1596', headRefOid: shaReady }),
+    makeNode({ number: 1628, headRefName: 'agent/issue-1597', headRefOid: shaArm }),
+    makeNode({ number: 1629, headRefName: 'agent/issue-1598', headRefOid: shaWait }),
+    // Skipped by selectMergeReadyCandidates:
+    makeNode({ number: 1630, headRefName: 'agent/issue-1599', mergeQueueEntry: { id: 'MQE_1' } }),
+    makeNode({ number: 1631, headRefName: 'agent/issue-1600', autoMergeRequest: { enabledAt: '2026-12-04T10:00:00Z' } }),
+    makeNode({ number: 1632, headRefName: 'agent/issue-1601', isDraft: true }),
+    makeNode({ number: 1633, headRefName: 'agent/issue-1602', baseRefName: 'agent/issue-1596' }),
+    makeNode({ number: 1634, headRefName: 'harness/manual-pr' }),
+    makeNode({ number: 1635, headRefName: 'agent/issue-1603', headRepository: { nameWithOwner: 'fork/repo' } }),
+    makeNode({ number: 1636, headRefName: 'agent/issue-1604' }), // in skipNumbers (just restacked)
+  ];
+
+  const candidates = selectMergeReadyCandidates({ repo: repoName, openPrs, skipNumbers: new Set([1636]) });
+  assert.deepEqual(
+    candidates.map((c) => c.number),
+    [1627, 1628, 1629],
+  );
+
+  const okRun = (name, id) => ({ id, name, status: 'completed', conclusion: 'success' });
+  const branchRulesResp = JSON.stringify([
+    [
+      { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+      { type: 'merge_queue', parameters: { merge_method: 'MERGE' } },
+      {
+        type: 'required_status_checks',
+        parameters: {
+          required_status_checks: [{ context: 'Merge Gate (app-ci)' }, { context: 'Merge Gate (engine-build)' }],
+        },
+      },
+    ],
+  ]);
+
+  const fixtures = {
+    1627: {
+      sha: shaReady,
+      ref: 'agent/issue-1596',
+      files: [{ filename: 'lift/crates/ss-rt-rust/src/reg.rs' }],
+      reviews: [{ id: 1, state: 'APPROVED', commit_id: shaReady, user: { login: REVIEW_BOT_LOGIN } }],
+      checkRuns: [
+        okRun(CHECK_TIER0, 1),
+        okRun(CHECK_LLM_REVIEW, 2),
+        okRun(CHECK_BUILD_ENGINE, 3),
+        ...ENGINE_E2E_CHECKS.map((n, i) => okRun(n, 10 + i)),
+        okRun('Merge Gate (app-ci)', 30),
+        okRun('Merge Gate (engine-build)', 31),
+        okRun('CodeQL', 32),
+        { id: 20, name: 'Tier-1 E2E (${{ matrix.name }})', status: 'completed', conclusion: 'cancelled' },
+      ],
+    },
+    1628: {
+      sha: shaArm,
+      ref: 'agent/issue-1597',
+      files: [{ filename: 'app/src/main.ts' }],
+      reviews: [{ id: 2, state: 'APPROVED', commit_id: shaArm, user: { login: REVIEW_BOT_LOGIN } }],
+      checkRuns: [
+        okRun(CHECK_TIER0, 1),
+        okRun(CHECK_LLM_REVIEW, 2),
+        ...APP_E2E_CHECKS.map((n, i) => okRun(n, 10 + i)),
+        okRun('Merge Gate (app-ci)', 30),
+        okRun('Merge Gate (engine-build)', 31),
+      ],
+    },
+    1629: {
+      sha: shaWait,
+      ref: 'agent/issue-1598',
+      files: [{ filename: 'app/src/main.ts' }],
+      reviews: [],
+      checkRuns: [okRun(CHECK_TIER0, 1)],
+    },
+  };
+
+  const mergeCalls = [];
+  let rulesReads = 0;
+  const mockGh = (args) => {
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      mergeCalls.push(args);
+      return '';
+    }
+    if (args[0] === 'api' && args[1] === 'graphql') {
+      return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+    }
+    const url = args[args.length - 1];
+    if (url.startsWith(`repos/${repoName}/rules/branches/main`)) {
+      rulesReads += 1;
+      return branchRulesResp;
+    }
+    const prMatch = /^repos\/[^/]+\/[^/]+\/pulls\/(\d+)(?:\/(files|reviews))?/.exec(url);
+    if (prMatch) {
+      const f = fixtures[Number(prMatch[1])];
+      if (!prMatch[2]) {
+        return JSON.stringify({
+          state: 'open',
+          draft: false,
+          auto_merge: null,
+          user: { login: WORKER_BOT_LOGIN },
+          head: { ref: f.ref, sha: f.sha, repo: { full_name: repoName } },
+          base: { ref: 'main', repo: { full_name: repoName } },
+          labels: [],
+        });
+      }
+      if (prMatch[2] === 'files') return JSON.stringify([f.files]);
+      if (prMatch[2] === 'reviews') return JSON.stringify([f.reviews]);
+    }
+    const chkMatch = /^repos\/[^/]+\/[^/]+\/commits\/([0-9a-f]{40})\/check-runs/.exec(url);
+    if (chkMatch) {
+      const f = Object.values(fixtures).find((x) => x.sha === chkMatch[1]);
+      return JSON.stringify([{ check_runs: f.checkRuns }]);
+    }
+    throw new Error(`unexpected gh args: ${args.join(' ')}`);
+  };
+
+  const results = enqueueMergeReadyPrs({ repo: repoName, openPrs, skipNumbers: new Set([1636]), execGh: mockGh });
+  assert.equal(rulesReads, 1, 'branch protection rules should be fetched once per sweep');
+  assert.deepEqual(
+    results.map((r) => ({ number: r.number, action: r.action, status: r.status })),
+    [
+      { number: 1627, action: 'merge-now', status: 'enqueued' },
+      { number: 1628, action: 'arm-auto', status: 'enqueued' },
+      { number: 1629, action: 'wait', status: 'wait' },
+    ],
+  );
+  assert.deepEqual(mergeCalls, [
+    ['pr', 'merge', '1627', '--repo', repoName, '--auto', '--merge', '--match-head-commit', shaReady],
+    ['pr', 'merge', '1628', '--repo', repoName, '--auto', '--merge', '--match-head-commit', shaArm],
+  ]);
+  assert.equal(restackExitCode([], results), 0);
+
+  // Benign head-moved/already-queued race is non-fatal (exit 0); genuine HTTP 502 error surfaces exit 1
+  const raceAndErrFixtures = {
+    1640: { ...fixtures[1627], sha: shaRace, ref: 'agent/issue-1640' },
+    1641: { ...fixtures[1627], sha: shaErr, ref: 'agent/issue-1641' },
+  };
+  raceAndErrFixtures[1640].reviews = [{ id: 1, state: 'APPROVED', commit_id: shaRace, user: { login: REVIEW_BOT_LOGIN } }];
+  raceAndErrFixtures[1641].reviews = [{ id: 1, state: 'APPROVED', commit_id: shaErr, user: { login: REVIEW_BOT_LOGIN } }];
+  const raceRes = enqueueMergeReadyPrs({
+    repo: repoName,
+    openPrs: [
+      makeNode({ number: 1640, headRefName: 'agent/issue-1640', headRefOid: shaRace }),
+      makeNode({ number: 1641, headRefName: 'agent/issue-1641', headRefOid: shaErr }),
+    ],
+    enforcedChecks: extractEnforcedBranchChecks(JSON.parse(branchRulesResp)[0]),
+    execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        if (args[2] === '1640') throw new Error('GraphQL: Head branch was modified (headSha does not match)');
+        throw new Error('HTTP 502 Bad Gateway');
+      }
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      const url = args[args.length - 1];
+      const prMatch = /^repos\/[^/]+\/[^/]+\/pulls\/(\d+)(?:\/(files|reviews))?/.exec(url);
+      if (prMatch) {
+        const f = raceAndErrFixtures[Number(prMatch[1])];
+        if (!prMatch[2]) {
+          return JSON.stringify({
+            state: 'open',
+            draft: false,
+            auto_merge: null,
+            user: { login: WORKER_BOT_LOGIN },
+            head: { ref: f.ref, sha: f.sha, repo: { full_name: repoName } },
+            base: { ref: 'main', repo: { full_name: repoName } },
+            labels: [],
+          });
+        }
+        if (prMatch[2] === 'files') return JSON.stringify([f.files]);
+        if (prMatch[2] === 'reviews') return JSON.stringify([f.reviews]);
+      }
+      const chkMatch = /^repos\/[^/]+\/[^/]+\/commits\/([0-9a-f]{40})\/check-runs/.exec(url);
+      if (chkMatch) {
+        const f = Object.values(raceAndErrFixtures).find((x) => x.sha === chkMatch[1]);
+        return JSON.stringify([{ check_runs: f.checkRuns }]);
+      }
+      throw new Error(`unexpected gh args: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(raceRes[0].status, 'race-skipped');
+  assert.equal(raceRes[1].status, 'error');
+  assert.equal(restackExitCode([], [raceRes[0]]), 0);
+  assert.equal(restackExitCode([], raceRes), 1);
+
+  // Fail-closed when branch rules are unavailable (null): zero merge commands executed
+  const failClosedMerges = [];
+  const failClosedRes = enqueueMergeReadyPrs({
+    repo: repoName,
+    openPrs: [makeNode({ number: 1627, headRefName: 'agent/issue-1596', headRefOid: shaReady })],
+    enforcedChecks: null,
+    execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        failClosedMerges.push(args);
+        return '';
+      }
+      return mockGh(args);
+    },
+  });
+  assert.equal(failClosedRes[0].action, 'wait');
+  assert.equal(failClosedMerges.length, 0);
 });
 
 test('detect-engine-scope.sh & run-tier0.sh: resolve merge_group.base_sha across multi-PR merge groups and skip diff-review on merge_group', () => {

@@ -231,6 +231,21 @@ EOF
   ok "judge: boot.json failure outputs diagnostic line" "$(tail -n 2 "$T/bj.out" | head -n 1)" 'judge: 起動確認の結果: {"state":"running","error":null,"standIn":false,"elapsedMs":1234}'
   ok "judge: boot.json failure exits 1" "$(cat "$T/bj.rc")" 1
 
+  cat > "$T/task-b2.md" <<'EOF'
+accept: echo '{"state":"exited","error":"state exited before the first idle","standIn":false,"elapsedMs":850,"engineLog30":["l1","l2","l3","l4","l5","l6","l7","l8","l9","l10","l11","[err] vfs-seed: more than 1024 seed files"]}' > "$RUNNER_TEMP/boot.json"; false
+EOF
+  ( cd "$R" && RUNNER_TEMP="$rt" bash "$g/judge.sh" HEAD "$T/task-b2.md" > "$T/bj2.out" 2>&1; echo "$?" > "$T/bj2.rc" )
+  ok "judge: boot.json non-idle failure includes last 10 lines of engineLog30" \
+    "$(tail -n 2 "$T/bj2.out" | head -n 1)" \
+    'judge: 起動確認の結果: {"state":"exited","error":"state exited before the first idle","standIn":false,"elapsedMs":850,"engineLog30":["l3","l4","l5","l6","l7","l8","l9","l10","l11","[err] vfs-seed: more than 1024 seed files"]}'
+  cat > "$T/task-b3.md" <<'EOF'
+accept: echo '{"state":"engine-idle","error":null,"standIn":false,"elapsedMs":18000,"engineLog30":["ok1","ok2"]}' > "$RUNNER_TEMP/boot.json"; false
+EOF
+  ( cd "$R" && RUNNER_TEMP="$rt" bash "$g/judge.sh" HEAD "$T/task-b3.md" > "$T/bj3.out" 2>&1 )
+  ok "judge: boot.json engine-idle failure omits engineLog30" \
+    "$(tail -n 2 "$T/bj3.out" | head -n 1)" \
+    'judge: 起動確認の結果: {"state":"engine-idle","error":null,"standIn":false,"elapsedMs":18000}'
+
   # Harness change runs BASE spec without recursion
   fp=$T/fake; mkdir -p "$fp"
   cat > "$fp/fake-spec.sh" <<'FAKE'

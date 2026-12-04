@@ -264,6 +264,16 @@ export function isNonBlockingPreviewCheck(name = '') {
   return String(name).startsWith('Deploy PR Worker Preview');
 }
 
+export function isCancelledMatrixPlaceholderCheck(name = '', run = null, enforcedChecks = null) {
+  const s = String(name ?? '');
+  return (
+    run?.status === 'completed' &&
+    String(run?.conclusion ?? '').toLowerCase() === 'cancelled' &&
+    /\$\{\{\s*matrix\.[^}]+\}\}/.test(s) &&
+    !enforcedChecks?.requiredContexts?.has(s)
+  );
+}
+
 export function buildMergeCommandArgs({ prNum, repo, headSha, action, hasMergeQueue = false }) {
   if (action !== 'merge-now' && action !== 'arm-auto') return null;
   if (hasMergeQueue || action === 'arm-auto') {
@@ -338,6 +348,7 @@ export function evaluateAutoMerge({
     for (const [name, run] of runMap.entries()) {
       if (isAutoMergeCheck(name, selfCheckName)) continue;
       if (isNonBlockingPreviewCheck(name) && !enforcedChecks?.requiredContexts?.has(name)) continue;
+      if (isCancelledMatrixPlaceholderCheck(name, run, enforcedChecks)) continue;
       if (runMap === latest && String(name).trim().toLowerCase() === 'codeql') {
         sawCodeQlSummary = true;
       }
@@ -455,13 +466,13 @@ function gh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 }
 
-function ghApiJson(path) {
-  return JSON.parse(gh(['api', path]));
+function ghApiJson(path, execGh = gh) {
+  return JSON.parse(execGh(['api', path]));
 }
 
-function ghApiPaginateArray(path, field = null) {
+function ghApiPaginateArray(path, field = null, execGh = gh) {
   const sep = path.includes('?') ? '&' : '?';
-  const raw = gh(['api', '--paginate', '--slurp', `${path}${sep}per_page=100`]);
+  const raw = execGh(['api', '--paginate', '--slurp', `${path}${sep}per_page=100`]);
   const pages = JSON.parse(raw || '[]');
   if (field) return pages.flatMap((p) => p?.[field] ?? []);
   return pages.flatMap((p) => (Array.isArray(p) ? p : [p]));
@@ -493,7 +504,7 @@ export function filterDependabotExternalRuns(runs = [], prNum, headSha) {
   );
 }
 
-function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha) {
+function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha, execGh = gh) {
   if (!isDependabotPr(pr) || !isDependabotAllowedFiles(files)) {
     return [];
   }
@@ -505,12 +516,13 @@ function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha) {
     const runs = ghApiPaginateArray(
       `repos/${repo}/actions/workflows/${workflowFile}/runs?event=issue_comment&branch=main&actor=${actor}`,
       'workflow_runs',
+      execGh,
     );
     const matchingRuns = filterDependabotExternalRuns(runs, prNum, headSha);
     if (matchingRuns.length > 0) {
       jobs.push(
         ...selectDependabotExternalRunJobs(matchingRuns, (r) =>
-          ghApiPaginateArray(`repos/${repo}/actions/runs/${r.id}/jobs`, 'jobs'),
+          ghApiPaginateArray(`repos/${repo}/actions/runs/${r.id}/jobs`, 'jobs', execGh),
         ),
       );
     }
@@ -518,10 +530,10 @@ function fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha) {
   return jobs;
 }
 
-function fetchPrMergeQueueEntry(repo, prNum) {
+function fetchPrMergeQueueEntry(repo, prNum, execGh = gh) {
   const [owner, name] = String(repo).split('/');
   if (!owner || !name) return null;
-  const raw = gh([
+  const raw = execGh([
     'api',
     'graphql',
     '-F',
@@ -536,46 +548,53 @@ function fetchPrMergeQueueEntry(repo, prNum) {
   return JSON.parse(raw)?.data?.repository?.pullRequest?.mergeQueueEntry ?? null;
 }
 
-function main(argv) {
-  const [cmd, prNum, headSha, selfCheckName = ''] = argv;
-  if (cmd !== 'check-and-merge' || !prNum || !headSha) {
-    process.stderr.write('usage: auto-merge-gate.mjs check-and-merge PR_NUMBER HEAD_SHA [SELF_CHECK_NAME]\n');
-    return 2;
-  }
-  const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY;
-  if (!repo) {
-    process.stderr.write('auto-merge-gate: GH_REPO or GITHUB_REPOSITORY is required\n');
-    return 2;
-  }
-
-  const pr = ghApiJson(`repos/${repo}/pulls/${prNum}`);
-  if (pr.head?.sha !== headSha) {
-    console.log(JSON.stringify({ action: 'skip', reason: `PR head moved (${headSha} -> ${pr.head?.sha})` }));
-    return 0;
-  }
-  const files = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/files`);
-  const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`);
-  const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs');
-  const baseRef = String(pr.base?.ref ?? 'main');
-  let enforcedChecks = null;
+export function fetchEnforcedBranchChecks(repo, baseRef = 'main', { execGh = gh } = {}) {
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const branchRules = ghApiPaginateArray(`repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`);
-      enforcedChecks = extractEnforcedBranchChecks(branchRules);
-      break;
+      const branchRules = ghApiPaginateArray(
+        `repos/${repo}/rules/branches/${encodeURIComponent(baseRef)}`,
+        null,
+        execGh,
+      );
+      return extractEnforcedBranchChecks(branchRules);
     } catch (err) {
       process.stderr.write(
         `auto-merge-gate: failed to read branch rules for ${baseRef} (attempt ${attempt}/2): ${err?.message ?? err}\n`,
       );
     }
   }
+  return null;
+}
+
+export function evaluateLivePrAutoMerge({
+  repo,
+  prNum,
+  headSha,
+  selfCheckName = '',
+  enforcedChecks = undefined,
+  skipIfAutoMergeArmed = false,
+  execGh = gh,
+}) {
+  const pr = ghApiJson(`repos/${repo}/pulls/${prNum}`, execGh);
+  if (pr.head?.sha !== headSha) {
+    return { decision: { action: 'skip', reason: `PR head moved (${headSha} -> ${pr.head?.sha})` }, mergeArgs: null };
+  }
+  if (skipIfAutoMergeArmed && pr.auto_merge != null) {
+    return { decision: { action: 'skip', reason: 'PR auto-merge is already enabled' }, mergeArgs: null };
+  }
+  const files = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/files`, null, execGh);
+  const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`, null, execGh);
+  const checkRuns = ghApiPaginateArray(`repos/${repo}/commits/${headSha}/check-runs`, 'check_runs', execGh);
+  const baseRef = String(pr.base?.ref ?? 'main');
+  const resolvedEnforced =
+    enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, baseRef, { execGh });
 
   let mergeQueueLookupFailed = false;
-  if (enforcedChecks?.hasMergeQueue && pr.mergeQueueEntry === undefined) {
+  if (resolvedEnforced?.hasMergeQueue && pr.mergeQueueEntry === undefined) {
     let fetched = false;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        pr.mergeQueueEntry = fetchPrMergeQueueEntry(repo, prNum);
+        pr.mergeQueueEntry = fetchPrMergeQueueEntry(repo, prNum, execGh);
         fetched = true;
         break;
       } catch (err) {
@@ -592,13 +611,11 @@ function main(argv) {
     files,
     reviews,
     checkRuns,
-    externalCheckRuns: fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha),
+    externalCheckRuns: fetchDependabotExternalCheckRuns(repo, pr, files, prNum, headSha, execGh),
     selfCheckName,
-    enforcedChecks,
+    enforcedChecks: resolvedEnforced,
     mergeQueueLookupFailed,
   });
-  console.log(JSON.stringify(decision, null, 2));
-
   const mergeArgs = buildMergeCommandArgs({
     prNum,
     repo,
@@ -606,6 +623,23 @@ function main(argv) {
     action: decision.action,
     hasMergeQueue: Boolean(decision.hasMergeQueue),
   });
+  return { decision, mergeArgs };
+}
+
+function main(argv) {
+  const [cmd, prNum, headSha, selfCheckName = ''] = argv;
+  if (cmd !== 'check-and-merge' || !prNum || !headSha) {
+    process.stderr.write('usage: auto-merge-gate.mjs check-and-merge PR_NUMBER HEAD_SHA [SELF_CHECK_NAME]\n');
+    return 2;
+  }
+  const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY;
+  if (!repo) {
+    process.stderr.write('auto-merge-gate: GH_REPO or GITHUB_REPOSITORY is required\n');
+    return 2;
+  }
+
+  const { decision, mergeArgs } = evaluateLivePrAutoMerge({ repo, prNum, headSha, selfCheckName });
+  console.log(JSON.stringify(decision, null, 2));
   if (mergeArgs) {
     gh(mergeArgs);
   }
