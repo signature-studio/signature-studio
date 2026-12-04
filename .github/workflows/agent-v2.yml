@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: agent-v2-${{ github.event.issue.number }}
+  group: ${{ (github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- project-bridge:run')) && format('agent-v2-{0}', github.event.issue.number) || format('agent-v2-noop-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -57,33 +57,7 @@ jobs:
           OPENCODE_MODEL_SLOW: ${{ vars.OPENCODE_MODEL_SLOW }}
         run: |
           . tools/harness-v2/mint-app-token.sh
-          sel=$(node tools/select-targets.mjs select); targets=$(jq -c .targets <<<"$sel")
-          eligible="[]"; routes="{}"; halted="[]"
-          for n in $(jq -r '.[]' <<<"$targets"); do
-            gh api "repos/$GH_REPO/issues/$n" > "$RUNNER_TEMP/issue-$n.json"
-            gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/comments-$n.json"
-            dec=$(node tools/harness-v2/model-router.mjs route "$RUNNER_TEMP/issue-$n.json" "$RUNNER_TEMP/comments-$n.json")
-            action=$(jq -r .action <<<"$dec")
-            if [ "$action" = "escalate-split" ]; then
-              reason=$(jq -r .reason <<<"$dec")
-              gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:circuit-breaker --> Circuit breaker tripped (${reason#circuit-breaker: }). Moved to In review; update Project Status to In progress or comment on this issue to send back."
-              halted=$(jq -c --argjson n "$n" '. + [$n]' <<<"$halted")
-            else
-              eligible=$(jq -c --argjson n "$n" '. + [$n]' <<<"$eligible")
-              routes=$(jq -c --arg k "$n" --argjson v "$dec" '.[$k] = $v' <<<"$routes")
-            fi
-          done
-          claimed="[]"
-          if [ "$eligible" != "[]" ]; then
-            out=$(node tools/select-targets.mjs claim "$eligible")
-            claimed=$(jq -c .claimed <<<"$out")
-          fi
-          for n in $(jq -r '.[]' <<<"$claimed"); do
-            tier=$(jq -r --arg k "$n" '.[$k].tier' <<<"$routes")
-            attempt=$(( $(jq -r --arg k "$n" '.[$k].failedAttempts' <<<"$routes") + 1 ))
-            gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:status:in-progress --> Worker started (attempt $attempt, tier $tier). Run: $RUN_URL"
-          done
-          printf 'claimed=%s\nroutes=%s\nhalted=%s\n' "$claimed" "$routes" "$halted" >> "$GITHUB_OUTPUT"
+          bash tools/harness-v2/run-select-and-route.sh
 
   worker:
     name: Worker #${{ matrix.issue }} (Isolated, Zero Push Credentials)
@@ -95,6 +69,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      checks: read
       id-token: write
     strategy:
       fail-fast: false
@@ -157,10 +132,12 @@ jobs:
           key: engine-bundle-${{ hashFiles('lift/**', 'ci/**', 'inputs/**', 'app/scripts/**', 'app/src/bundle/**', 'tools/installer-*.mjs', 'tools/external-inputs/**', 'tools/plugin-layout/**', '.github/workflows/engine-build.yml', '.github/actions/setup-engine-*/action.yml', 'tools/harness-v2/run-engine-*.sh', 'tools/harness-v2/extract-*.sh') }}
       - name: Install app dependencies (cached)
         run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL npm ci --prefix app
-      - uses: $/.github/actions/setup-opencode
+      - if: steps.branch.outputs.clean_merge != 'true'
+        uses: $/.github/actions/setup-opencode
         with:
           client-id: ${{ vars.OPENCODE_OIDC_CLIENT_ID }}
       - name: Configure routed model tier (L-113)
+        if: steps.branch.outputs.clean_merge != 'true'
         env:
           ROUTED_TIER: ${{ steps.prep.outputs.tier }}
           OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
@@ -170,6 +147,7 @@ jobs:
           node tools/harness-v2/model-router.mjs write-worker-config "$ROUTED_TIER" .opencode/opencode.jsonc
       - name: Run worker agent (fail fast on crash; zero secrets on disk)
         id: agent
+        if: steps.branch.outputs.clean_merge != 'true'
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_RUNTIME_TOKEN+x}${ACTIONS_RUNTIME_URL+x}${ACTIONS_CACHE_URL+x}${ACTIONS_RESULTS_URL+x}${ACTIONS_CACHE_SERVICE_V2+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 bash --noprofile --norc -eo pipefail "$0"; ran=0; op=""; trap 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; [ -n "$op" ] && kill -KILL -- "-$op" 2>/dev/null || true; rm -rf .opencode .handoff.md "$HOME/.opencode/bin"; [ "$ran" = "1" ] && { rm -f "$RUNNER_TEMP/out/meta.json" "$RUNNER_TEMP/out/judge.txt" "$RUNNER_TEMP/out/diff-review.md" "$RUNNER_TEMP/out/accept-output.txt"; printf "{\"issue\":%s,\"stage\":\"agent\"}\n" "$ISSUE" > "$RUNNER_TEMP/out/meta.json"; } || true; if [ -n "${GITHUB_ENV:-}" ]; then [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true; printf "OPENCODE_API_KEY=\n" > "$GITHUB_ENV" || true; fi; if [ -n "${GITHUB_PATH:-}" ]; then [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || chmod u+w "$GITHUB_PATH" 2>/dev/null || true; : > "$GITHUB_PATH" || true; fi' EXIT
           { cat AGENTS.md; printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n> Time budget & empirical verification: OpenCode Console OIDC tokens expire at 60m; finish verification and commit within ~45m (0 commits loses the attempt). You ARE running inside GitHub Actions with warmed engine caches (~15-18m build); never quit with 0 commits citing stale pm-work/findings/* notes without reproducing on current HEAD.\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"; cat "$RUNNER_TEMP/task.md"; [ -s .handoff.md ] && { printf '\n\n---\n\n'; cat .handoff.md; } || true; } > "$RUNNER_TEMP/prompt.md"
@@ -365,12 +343,15 @@ jobs:
       - worker
       - open-pr
       - diff-review
-    if: always() && needs.select-and-route.result == 'success' && needs.select-and-route.outputs.claimed != '[]'
+    if: >-
+      always() && ((needs.select-and-route.result == 'success' && needs.select-and-route.outputs.claimed != '[]') || ((needs.select-and-route.result == 'failure' || needs.select-and-route.result == 'cancelled') && github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- project-bridge:run')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     env:
+      SELECT_RES: ${{ needs.select-and-route.result }}
+      EVENT_ISSUE: ${{ github.event.issue.number }}
       CLAIMED: ${{ needs.select-and-route.outputs.claimed }}
       ROUTES_JSON: ${{ needs.select-and-route.outputs.routes }}
       GH_REPO: ${{ github.repository }}

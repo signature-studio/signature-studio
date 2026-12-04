@@ -1,25 +1,28 @@
 # pm-work/
 
-PM(計画・監査・受付)の資料を置く場所です。依頼者の指示により、PM 資料は全てここに格納します。
+PM（計画・運用規律・状態管理ブリッジ・指示台帳）の資料と実装を格納するディレクトリです。
 
-| パス | 中身 |
+## 現行ファイル・ディレクトリ
+
+| パス | 役割 |
 |---|---|
-| `plan.md` | 旧計画(参考)。`queue/plan.md` から移動した |
-| `findings/` | survey の実測(`survey-c1`〜`c6`) |
-| `inputs/` | 旧入力の表(`lift-function-classes.tsv`、`lower-rejected.tsv`) |
-| `old-tasks/` | 旧タスク本文。Issue の下書きの材料 |
-| `old-tasks/queue-tasks/` | 旧 `queue/tasks/`(旧タスク本文) |
-| `old-tasks/queue-done/` | 旧 `queue/done/`(完了した survey の記録) |
-| `old-tasks/ci-tasks/` | 旧 `ci/tasks/`(計測タスクの本文) |
-| `ledger/` | 依頼者の指示一覧(`instructions.tsv`) |
-| `issue-drafts/`・`milestones.md` | 承認待ちの下書き(Issues・Milestones)。承認が出るまで GitHub へ書き込まない。別の担当が書く |
+| `AGENTS.md` | PM・ハーネス運用規律（`L-116`: キルスイッチ必須手順、プロダクトチケット不干渉境界、イベントチェーン無デッドエンド原則、継続的改善↔監視ループ、ドキュメント衛生） |
+| `plan.md` | 現行ロードマップの正本（完成までに達成する課題一覧、`L-033`）。`pm-triage.yml` が現行 `HEAD` と照合して参照する |
+| `project-bridge/` | GitHub Project `#3` 状態管理ブリッジ（Cloudflare Workers、`oc-bridge`） |
+| `ledger/instructions.tsv` | 依頼者の指示一覧（`L-001`〜`L-116`） |
 
-- マイルストーンは GitHub Milestones に、タスクは Issues とその Sub-Issues に格納する。
-- Issue の中に、タスクに関する全ての情報を含める。
-- 旧 `queue/`・`driver/`・`ci/tasks/` は削除した(下の「削除した物」を参照)。
+## 歴史的アーカイブ（参照専用・HEAD 未検証の転記禁止）
 
-## 削除した物
+以下のディレクトリ・ファイルは過去の調査・移行時の記録アーカイブです。現在の `HEAD` の実コードと照合せずに仕様・ファイルパス・旧識別子（`L-104` で廃止された旧称等）を引用・コピーしてはなりません。
 
-- 削除した driver/ の最後の版は commit c6f70096(`git show c6f70096:driver/<ファイル>` で読める)。
-- driver/inventory.mjs の最後の変更は commit c6418a78(`git show c6418a78:driver/inventory.mjs` で読める)。
-- 削除したファイル: `queue/kinds/lower.md`、`queue/kinds/lowerb.md`、`queue/threshold`、`driver/` の全ファイル、`ci/tasks/`(`pm-work/old-tasks/ci-tasks/` へ移動済み)。
+| パス | 内容 |
+|---|---|
+| `issue-drafts/` | 過去の Issue 下書きアーカイブ |
+| `findings/` | 過去の実測・調査ログ（`survey-c1`〜`c6` 等） |
+| `old-tasks/` | 旧タスク本文アーカイブ（`queue-tasks/`・`queue-done/`・`ci-tasks/`） |
+| `inputs/` | 過去調査時の静的分類表アーカイブ |
+| `milestones.md` | 過去マイルストーン整理メモ |
+
+## 運用ルール
+- マイルストーンは GitHub Milestones、タスクは GitHub Issues（Type: `Task`）および GitHub Project `#3` で管理し、各 Issue 本文に受け入れコマンド（単一行の ` ```accept ` ブロック）を含む全情報を記載する。
+- ハーネス・ワークフロー・`project-bridge/` の変更・デバッグ時は、必ず `pm-work/AGENTS.md`（`L-116`）に従い、事前にローカル `cf` CLI で `agent_kill_switch` を `"on"` にしてから着手し、プロダクトチケットへの手動介入を一切行わない。

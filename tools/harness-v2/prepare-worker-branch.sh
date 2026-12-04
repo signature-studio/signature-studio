@@ -65,22 +65,60 @@ EOF
   fi
 fi
 
-if ! pr_num=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].number // empty'); then
+pr_meta_ok=1
+if ! pr_info=$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number,headRefOid,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0] | if . then "\(.number)\t\(.headRefOid // "")" else "" end'); then
   echo "::warning::prepare-worker-branch: failed to query open PR for $branch; proceeding without PR review feedback" >&2
-  pr_num=""
+  pr_info=""
+  pr_meta_ok=0
+fi
+pr_num=${pr_info%%$'\t'*}
+pr_head_sha=""
+if [ -n "$pr_num" ] && [[ "$pr_info" == *$'\t'* ]]; then
+  pr_head_sha=${pr_info#*$'\t'}
 fi
 echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
+echo '[]' > "$RUNNER_TEMP/pr-check-runs.json"
 if [ -n "$pr_num" ]; then
   if ! gh api --paginate "repos/$GH_REPO/pulls/$pr_num/reviews?per_page=100" | jq -s '[.[][]]' > "$RUNNER_TEMP/pr-reviews.json"; then
     echo "::warning::prepare-worker-branch: failed to fetch reviews for PR #$pr_num; proceeding without PR review feedback" >&2
     echo '[]' > "$RUNNER_TEMP/pr-reviews.json"
+    pr_meta_ok=0
+  fi
+  if [ "$conflict_detected" -eq 0 ]; then
+    if [[ "$pr_head_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      if ! gh api --paginate "repos/$GH_REPO/commits/$pr_head_sha/check-runs?per_page=100" | jq -s '[.[].check_runs[]?]' > "$RUNNER_TEMP/pr-check-runs.json"; then
+        echo "::warning::prepare-worker-branch: failed to fetch check-runs for PR #$pr_num ($pr_head_sha); proceeding without CI check diagnostics" >&2
+        echo '[]' > "$RUNNER_TEMP/pr-check-runs.json"
+        pr_meta_ok=0
+      fi
+    else
+      pr_meta_ok=0
+    fi
   fi
 fi
 
 comments_file="$RUNNER_TEMP/comments.json"
 [ -f "$comments_file" ] || echo '[]' > "$comments_file"
+
+if [ "$conflict_detected" -eq 0 ] && [ -z "$prior_fail_reason" ]; then
+  prior_fail_reason=$(node "$script_dir/model-router.mjs" format-check-runs "$RUNNER_TEMP/pr-check-runs.json" "$pr_num" "$pr_head_sha")
+fi
+
+clean_merge="false"
+if [ -n "$remote_ref" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq 1 ] && [ -z "$prior_fail_reason" ] && ! git diff --quiet "$base_sha...HEAD"; then
+  if [ "$(node "$script_dir/model-router.mjs" check-clean-merge "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
+    clean_merge="true"
+  fi
+fi
+[ -n "${GITHUB_OUTPUT:-}" ] && printf 'clean_merge=%s\n' "$clean_merge" >> "$GITHUB_OUTPUT" || true
+
+if [ "$clean_merge" = "true" ]; then
+  rm -f .handoff.md
+  exit 0
+fi
+
 should_handoff=$(node "$script_dir/model-router.mjs" should-handoff "$comments_file" "$RUNNER_TEMP/pr-reviews.json")
-if [ "$conflict_detected" -eq 1 ] || [ "$failed_attempts" -gt 0 ] || [ "$should_handoff" = "true" ]; then
+if [ "$conflict_detected" -eq 1 ] || [ -n "$prior_fail_reason" ] || [ "$failed_attempts" -gt 0 ] || [ "$should_handoff" = "true" ]; then
   PRIOR_DIFF_STAT="$prior_diff_stat" PRIOR_FAIL_REASON="$prior_fail_reason" \
     node "$script_dir/model-router.mjs" handoff "$issue" "$((failed_attempts + 1))" "$tier" "$comments_file" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
 fi

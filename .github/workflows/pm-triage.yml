@@ -18,18 +18,16 @@ on:
 
 permissions:
   contents: read
-
 concurrency:
-  group: pm-triage-singleton
+  group: "${{ (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:circuit-breaker -->') && !contains(github.event.comment.body, 'infra/open-pr failures') && format('pm-triage-breaker-{0}', github.event.issue.number)) || ((github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #'))) && 'pm-triage-singleton') || format('pm-triage-noop-{0}', github.run_id) }}"
   cancel-in-progress: false
-
 jobs:
   pm-plan:
     name: Event-Driven PM Plan (Isolated, Read-Only)
     if: >-
       github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #')) || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:circuit-breaker -->') && !contains(github.event.comment.body, 'infra/open-pr failures'))
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       issues: read
@@ -91,13 +89,15 @@ jobs:
         if: steps.precheck.outputs.allow == 'true'
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail
-          cleanup() { rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf 'OPENCODE_API_KEY=\n' >> "$GITHUB_ENV" || true; }
-          trap cleanup EXIT
-          node tools/harness-v2/llm-review.mjs write-readonly-config pm "$OPENCODE_MODEL" .opencode/opencode.jsonc
-          if ! env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent pm < "$RUNNER_TEMP/pm-prompt.md" > "$RUNNER_TEMP/pm-out/raw-plan.txt" 2> "$RUNNER_TEMP/pm-stderr.log"; then
-            tail -n 80 "$RUNNER_TEMP/pm-stderr.log" >&2 || true
-            exit 1
-          fi
+          trap 'rm -rf .opencode "$HOME/.local/share/opencode" "$HOME/.config/opencode"; [ -n "${GITHUB_ENV:-}" ] && printf "OPENCODE_API_KEY=\n" >> "$GITHUB_ENV" || true' EXIT
+          node tools/harness-v2/llm-review.mjs write-readonly-config pm "$OPENCODE_MODEL" .opencode/opencode.jsonc; pf="$RUNNER_TEMP/pm-prompt.md"
+          for _t in 1 2; do
+            : > "$RUNNER_TEMP/pm-val.err"; : > "$RUNNER_TEMP/pm-scan.err"
+            if ! env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_ENV -u GITHUB_PATH opencode run --agent pm < "$pf" > "$RUNNER_TEMP/pm-out/raw-plan.txt" 2> "$RUNNER_TEMP/pm-stderr.log"; then tail -n 80 "$RUNNER_TEMP/pm-stderr.log" >&2 || true; exit 1; fi
+            if env -u OPENCODE_API_KEY node tools/harness-v2/pm-triage.mjs validate "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-out/snapshot.json" > "$RUNNER_TEMP/pm-out/plan.json" 2> "$RUNNER_TEMP/pm-val.err" && env -u OPENCODE_API_KEY bash guard/scan.sh "$RUNNER_TEMP/pm-out/plan.json" > "$RUNNER_TEMP/pm-scan.err" 2>&1; then break; fi
+            cat "$RUNNER_TEMP/pm-val.err" "$RUNNER_TEMP/pm-scan.err" > "$RUNNER_TEMP/pm-retry.err"; cat "$RUNNER_TEMP/pm-retry.err" >&2 || true; [ "$_t" -lt 2 ] || break
+            env -u OPENCODE_API_KEY node tools/harness-v2/pm-triage.mjs build-retry-prompt "$RUNNER_TEMP/pm-prompt.md" "$RUNNER_TEMP/pm-out/raw-plan.txt" "$RUNNER_TEMP/pm-retry.err" > "$RUNNER_TEMP/pm-prompt-retry.md"; pf="$RUNNER_TEMP/pm-prompt-retry.md"
+          done
       - name: Validate plan JSON & guard scan
         id: validate
         env:
@@ -121,6 +121,9 @@ jobs:
     name: File Validated Backlog Issues (Isolated App Token)
     needs: pm-plan
     if: success() && needs.pm-plan.outputs.has_actions == 'true'
+    concurrency:
+      group: pm-apply-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
