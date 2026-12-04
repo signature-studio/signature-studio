@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # spec/guard.test.sh : Verifies guard/ (scan.sh, flags.sh, judge.sh, deploy-lint.sh) for Harness V2.
 unset JUDGE_IN_SPEC
-unset JUDGE_SKIP_REBUILD
 unset RUNNER_TEMP
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_PARAMETERS="'commit.gpgsign=false' 'tag.gpgSign=false'"
 here=$(cd "$(dirname "$0")" && pwd); g=$here/../guard; fail=0; T=$(mktemp -d "$here/../.tmp-spec.XXXXXX")
@@ -174,7 +173,7 @@ ok "app/wrangler.jsonc tracked and not ignored" "$(git -C "$here/.." ls-files --
 ok "guard/ does not reference paths outside repo" "$(grep -nE '\$HOME|~/|systemctl|/\.local/|/\.config/|/tmp|TMPDIR|mktemp' "$g"/*.sh | wc -l)" 0
 ( cd "$here/.." && ok "ci/artifacts.lock clean under scan.sh" "$(bash guard/scan.sh ci/artifacts.lock 2>/dev/null | wc -l | tr -d ' ')" 0 )
 
-# 3. flags.sh & judge.sh tests (including Harness V2 --diff-filter=AMD deletion guard, gating-test suppression block, JUDGE_SKIP_REBUILD=1)
+# 3. flags.sh & judge.sh tests (including Harness V2 --diff-filter=AMD deletion guard, gating-test suppression block, mechanical accept capture)
 R=$T/repo; mkdir -p "$R"; git -C "$R" init -q .
 git -C "$R" config user.name test; git -C "$R" config user.email test@example.invalid; git -C "$R" config commit.gpgsign false; git -C "$R" config tag.gpgSign false
 cm() { git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q --allow-empty -m "$1"; }
@@ -202,7 +201,16 @@ cm() { git -C "$R" add -A && git -C "$R" commit --no-gpg-sign -q --allow-empty -
   printf 'int y;\n' > "$R/lift/runtime/b.c"; cm c-clean; base=$(git -C "$R" rev-parse HEAD~1)
   ( cd "$R" && ok "judge: clean tree + passing accept passes" "$(rc bash "$g/judge.sh" "$base" "$T/task-ok.md")" 0 )
   ( cd "$R" && ok "judge: failing accept fails" "$(rc bash "$g/judge.sh" "$base" "$T/task-ng.md")" 1 )
-  ( cd "$R" && ok "judge: JUDGE_SKIP_REBUILD=1 skips accept command (no duplicate full rebuild)" "$(JUDGE_SKIP_REBUILD=1 rc bash "$g/judge.sh" "$base" "$T/task-ng.md")" 0 )
+  ( cd "$R" && ok "judge: JUDGE_SKIP_REBUILD=1 cannot bypass accept command (L-103/L-108)" "$(JUDGE_SKIP_REBUILD=1 rc bash "$g/judge.sh" "$base" "$T/task-ng.md")" 1 )
+  ok "judge: zero JUDGE_SKIP_REBUILD references in guard/judge.sh" "$(grep -c 'JUDGE_SKIP_REBUILD' "$g/judge.sh")" 0
+  printf 'accept: echo "hello accept" && echo "err line" >&2\n' > "$T/task-cap-ok.md"
+  printf 'accept: echo "failing step"; exit 2\n' > "$T/task-cap-ng.md"
+  ( cd "$R" && ok "judge: 3rd arg ACCEPT_LOG captures passing accept stdout/stderr + exit 0" "$(rc bash "$g/judge.sh" "$base" "$T/task-cap-ok.md" "$T/accept-ok.log")" 0 )
+  ok "judge: passing ACCEPT_LOG contains command, output, and exit code 0" "$(grep -c '^accept_command: echo "hello accept"' "$T/accept-ok.log")/$(grep -c '^hello accept$' "$T/accept-ok.log")/$(grep -c '^err line$' "$T/accept-ok.log")/$(grep -c '^accept_exit_code: 0$' "$T/accept-ok.log")" "1/1/1/1"
+  ( cd "$R" && ok "judge: 3rd arg ACCEPT_LOG captures failing accept exit code and fails" "$(rc bash "$g/judge.sh" "$base" "$T/task-cap-ng.md" "$T/accept-ng.log")" 1 )
+  ok "judge: failing ACCEPT_LOG contains output and exit code 2" "$(grep -c '^failing step$' "$T/accept-ng.log")/$(grep -c '^accept_exit_code: 2$' "$T/accept-ng.log")" "1/1"
+  ( cd "$R" && ok "judge: 3rd arg ACCEPT_LOG records skipped when task has no accept block" "$(rc bash "$g/judge.sh" "$base" "$T/task-none.md" "$T/accept-skip.log")" 0 )
+  ok "judge: skipped ACCEPT_LOG contains none + skipped" "$(grep -c '^accept_command: (none)$' "$T/accept-skip.log")/$(grep -c '^accept_exit_code: skipped$' "$T/accept-skip.log")" "1/1"
   printf 'x\n' > "$R/untracked.txt"; ( cd "$R" && ok "judge: dirty tree fails" "$(rc bash "$g/judge.sh" "$base" "$T/task-ok.md")" 1 ); rm -f "$R/untracked.txt"
   ( cd "$R" && ok "judge: unreadable base ref fails" "$(rc bash "$g/judge.sh" no-such-ref "$T/task-ok.md")" 1 )
 
@@ -251,6 +259,48 @@ FAKE
   rm -f "$T/spec-runs.log"
   ( cd "$H" && FAKE_T="$T" bash "$g/judge.sh" HEAD~1 "$T/task-ok.md" >/dev/null 2>&1; echo "$?" > "$T/jrc2" )
   ok "judge: -z triggers harness spec on non-ASCII quoted path" "$(cat "$T/jrc2")/$(wc -l < "$T/spec-runs.log" | tr -d ' ')" "0/2"
+
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$H/spec/guard.test.sh"
+  git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "tamper spec"
+  ( cd "$H" && ok "judge: rejects tampered spec/guard.test.sh from external tree" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  ok "judge: invokes place-plugin-dlls.mjs from trusted \$root with --root" "$(grep -cF 'node "$root/tools/place-plugin-dlls.mjs" --root "$cwd_real"' "$g/judge.sh")" 1
+
+  # Static/policy gates run BEFORE accept; post-accept blocks HEAD/tree/ACCEPT_LOG tampering
+  rm -f "$T/accept-ran.flag"
+  printf 'accept: touch "%s/accept-ran.flag"\n' "$T" > "$T/task-touch.md"
+  printf 'export const leak = "%s%s";\n' "$v1" "$v2" > "$R/lift/runtime/leak.c"; cm c-scan-before-accept
+  ( cd "$R" && ok "judge: scan.sh fails before accept runs" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-touch.md")/$([ -e "$T/accept-ran.flag" ] && echo ran || echo skipped)" "1/skipped" )
+  git -C "$R" rm -q lift/runtime/leak.c; cm c-rm-leak
+
+  printf 'accept: echo hacked >> lift/runtime/b.c\n' > "$T/task-dirty-tracked.md"
+  ( cd "$R" && ok "judge: blocks accept dirtying tracked file" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-dirty-tracked.md")" 1 )
+  git -C "$R" checkout -- lift/runtime/b.c
+
+  printf 'accept: git commit --no-gpg-sign --allow-empty -q -m sneaky\n' > "$T/task-rewrite-head.md"
+  ( cd "$R" && ok "judge: blocks accept advancing HEAD" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-rewrite-head.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~1
+
+  printf 'accept: printf "accept_command: forged\\n---\\nfake\\n---\\naccept_exit_code: 0\\n" > "%s/forged.log"; echo real-out\n' "$T" > "$T/task-forge-log.md"
+  ( cd "$R" && ok "judge: writes ACCEPT_LOG after accept exits" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-forge-log.md" "$T/forged.log")" 0 )
+  ok "judge: ACCEPT_LOG preserves real command/output" "$(grep -c '^accept_command: printf ' "$T/forged.log")/$(grep -c '^real-out$' "$T/forged.log")/$(grep -c '^accept_command: forged$' "$T/forged.log")" "1/1/0"
+
+  # --no-renames, external-tree guard tamper, and .git filter/replace/grafts fail closed
+  printf 'int r1=1;\nint r2=2;\nint r3=3;\nint r4=4;\nint r5=5;\n' > "$R/lift/runtime/ren_a.c"; cm c-ren-base
+  git -C "$R" mv -q lift/runtime/ren_a.c lift/runtime/ren_b.c
+  printf 'const char *v = "%s%s";\n' "$v1" "$v2" >> "$R/lift/runtime/ren_b.c"; cm c-ren-edit
+  ( cd "$R" && ok "judge: --no-renames catches renamed+edited leak" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+  git -C "$R" reset --hard -q HEAD~2
+
+  mkdir -p "$H/guard"; printf '#!/usr/bin/env bash\nexit 0\n' > "$H/guard/scan.sh"
+  git -C "$H" checkout -q HEAD~1 -- spec/guard.test.sh && git -C "$H" add -A && git -C "$H" commit --no-gpg-sign -q -m "tamper guard"
+  ( cd "$H" && ok "judge: rejects tampered guard/scan.sh from external tree" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 )
+
+  rm -f "$T/filter-ran.flag"; printf '* filter=pwn\n' > "$R/.git/info/attributes"
+  git -C "$R" config filter.pwn.clean "touch $T/filter-ran.flag; cat"
+  ( cd "$R" && ok "judge: blocks .git/config filter.* before git status" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$([ -e "$T/filter-ran.flag" ] && echo ran || echo blocked)" "1/blocked" )
+  git -C "$R" config --unset filter.pwn.clean && rm -f "$R/.git/info/attributes"
+  mkdir -p "$R/.git/refs/replace" && ( cd "$R" && ok "judge: blocks .git/refs/replace" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 ); rm -rf "$R/.git/refs/replace"
+  : > "$R/.git/info/grafts" && ( cd "$R" && ok "judge: blocks .git/info/grafts" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 ); rm -f "$R/.git/info/grafts"
 
 [ -e "$T/failed" ] && fail=1
 exit $fail

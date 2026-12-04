@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'agent/issue-*'
     types:
       - opened
       - synchronize
@@ -73,8 +74,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail; mkdir -p "$RUNNER_TEMP/review-out" "$RUNNER_TEMP/chunks" "$RUNNER_TEMP/verdicts"; git worktree add --detach "$RUNNER_TEMP/trusted-main" "origin/$BASE_REF"
-          git -c "credential.helper=!gh auth git-credential" fetch --no-tags origin "refs/pull/$PR_NUMBER/head"; test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
+          [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -euo pipefail; mkdir -p "$RUNNER_TEMP/review-out" "$RUNNER_TEMP/chunks" "$RUNNER_TEMP/verdicts"; git worktree add --detach "$RUNNER_TEMP/trusted-main" "origin/main"
+          case "$BASE_REF" in main) ;; agent/issue-*) [[ "$BASE_REF" =~ ^agent/issue-[1-9][0-9]*$ ]] || { echo "pr-review: invalid BASE_REF: $BASE_REF" >&2; exit 1; }; git -c "credential.helper=!gh auth git-credential" fetch --no-tags origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" ;; *) echo "pr-review: unsupported BASE_REF: $BASE_REF" >&2; exit 1 ;; esac; git -c "credential.helper=!gh auth git-credential" fetch --no-tags origin "refs/pull/$PR_NUMBER/head"; test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
           gh api "repos/$GH_REPO/pulls/$PR_NUMBER" | jq 'if .user.login == "dependabot[bot]" then .body = "" else . end' > "$RUNNER_TEMP/pr.json"; linked=$(node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" linked-issue "$RUNNER_TEMP/pr.json" || true); printf '%s' "$linked" > "$RUNNER_TEMP/review-out/linked.txt"; [ -z "$linked" ] || gh api "repos/$GH_REPO/issues/$linked" > "$RUNNER_TEMP/issue.json" || rm -f "$RUNNER_TEMP/issue.json"
           git diff --stat "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff-stat.txt"; git log --no-merges --oneline "origin/$BASE_REF..FETCH_HEAD" > "$RUNNER_TEMP/commits.txt"; git diff --no-renames "origin/$BASE_REF...FETCH_HEAD" > "$RUNNER_TEMP/diff.patch"; node "$RUNNER_TEMP/trusted-main/tools/harness-v2/llm-review.mjs" prepare-chunks "$RUNNER_TEMP/diff.patch" "$RUNNER_TEMP/chunks"
       - uses: $/.github/actions/setup-opencode
@@ -118,11 +119,8 @@ jobs:
           name: pr-review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-in
       - run: |
-          set -euo pipefail; v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"
-          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
-          echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
-          mkdir -p "$b" ~/.config/botid
-          tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
+          set -euo pipefail; v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"; curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
+          echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -; mkdir -p "$b" ~/.config/botid; tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
           trap 'rm -f ~/.config/botid/config.json "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml"' EXIT; (umask 077; jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" '{default:"worker",identities:{worker:{clientId:$c,privateKey:$k,installationId:$i}}}' > ~/.config/botid/config.json)
           "$b/botid" issue 2>/dev/null; e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}"); rm -f ~/.config/botid/config.json; export GIT_CONFIG_GLOBAL GH_CONFIG_DIR; GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL); GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
           verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json"); linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true); event=REQUEST_CHANGES; [ "$verdict" = "APPROVE" ] && event=APPROVE; jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id:$c,event:$e,body:.}' "$RUNNER_TEMP/review-in/review-body.md" | gh api -X POST "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null; [ "$verdict" = "APPROVE" ] || { [ -z "$linked" ] || gh issue comment "$linked" --repo "$GH_REPO" --body "<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #$PR_NUMBER (${HEAD_SHA:0:12}): $(jq -r .summary "$RUNNER_TEMP/review-in/verdict.json")"; exit 1; }

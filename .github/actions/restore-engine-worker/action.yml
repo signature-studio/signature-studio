@@ -110,4 +110,5 @@ runs:
           [ -d "$d" ] || echo "::warning::restore-engine-worker: exact-key cache miss for $d (read-only worker cannot re-extract installer)"
         done
         rustup target add wasm32-unknown-unknown
+        rustup component add rustfmt clippy
         echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"
