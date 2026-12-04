@@ -13,7 +13,7 @@ _mint_app_token_main() {
   f="botid_${v}_linux_amd64.tar.gz"
   b="$RUNNER_TEMP/botid-bin"
   if [ ! -x "$b/botid" ]; then
-    curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
+    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
     echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -
     mkdir -p "$b"
     tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid

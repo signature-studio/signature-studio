@@ -70,15 +70,74 @@ sanitize_diag_tail() {
   printf '%s' "$body"
 }
 
+gh_api_retry() {
+  local attempt=1
+  while true; do
+    if gh "$@"; then return 0; fi
+    if [ "$attempt" -ge 3 ]; then return 1; fi
+    sleep $((attempt * 2))
+    attempt=$((attempt + 1))
+  done
+}
+
+post_comment_idempotent() {
+  local issue_num=$1 body=$2 attempt=1 existing
+  while true; do
+    if [ "$attempt" -gt 1 ]; then
+      if ! existing=$(gh api --paginate "repos/$GH_REPO/issues/$issue_num/comments?per_page=100" | jq -s '[.[][]]'); then
+        if [ "$attempt" -ge 3 ]; then return 1; fi
+        sleep $((attempt * 2))
+        attempt=$((attempt + 1))
+        continue
+      fi
+      if jq -e --arg url "$RUN_URL" 'any(.[]; .user.type == "Bot" and .user.login == "oc-worker-for-signature-studio[bot]" and ((.body // "") | startswith("<!-- harness-v2:attempt:") and contains($url)))' >/dev/null <<<"$existing"; then
+        return 0
+      fi
+    fi
+    if gh issue comment "$issue_num" --repo "$GH_REPO" --body "$body"; then return 0; fi
+    if [ "$attempt" -ge 3 ]; then return 1; fi
+    sleep $((attempt * 2))
+    attempt=$((attempt + 1))
+  done
+}
+
+report_select_failure() {
+  local select_res=$1 issue_num=$2 comments_json post_trigger tier
+  [[ "$issue_num" =~ ^[1-9][0-9]*$ ]] || { echo "report-worker-attempt: invalid EVENT_ISSUE: $issue_num" >&2; exit 2; }
+  comments_json=$(gh_api_retry api --paginate "repos/$GH_REPO/issues/$issue_num/comments?per_page=100" | jq -s '[.[][]]' 2>/dev/null || echo '[]')
+  post_trigger=$(jq -c '
+    (to_entries | map(select(.value.user.type == "Bot" and .value.user.login == "oc-bridge-for-signature-studio[bot]" and ((.value.body // "") | contains("<!-- project-bridge:run")))) | last | .key // -1) as $idx |
+    if $idx >= 0 then .[($idx + 1):] else . end
+  ' <<<"$comments_json")
+  if jq -e 'any(.[]; .user.type == "Bot" and ((.user.login == "oc-worker-for-signature-studio[bot]") or (.user.login == "oc-bridge-for-signature-studio[bot]")) and (((.body // "") | startswith("<!-- harness-v2:circuit-breaker -->")) or ((.body // "") | startswith("<!-- harness-v2:attempt:"))))' >/dev/null <<<"$post_trigger"; then
+    echo "report-worker-attempt: issue #$issue_num already has circuit-breaker or attempt marker after latest trigger; skipping fallback post" >&2
+    return 0
+  fi
+  tier=$(jq -r '[.[] | select(.user.type == "Bot" and .user.login == "oc-worker-for-signature-studio[bot]" and ((.body // "") | startswith("<!-- harness-v2:status:in-progress -->"))) | (.body // "") | capture("tier[= ](?<t>primary|slow)").t] | last // "primary"' <<<"$post_trigger")
+  case "$tier" in
+    primary|slow) ;;
+    *) tier=primary ;;
+  esac
+  local stage="infra"
+  post_comment_idempotent "$issue_num" "<!-- harness-v2:attempt:failed tier=$tier stage=$stage --> Pipeline blocked (select-and-route=$select_res, worker=${WORKER_RES:-skipped}, open-pr=${PR_RES:-skipped}, diff-review=${REVIEW_RES:-skipped}, tier=$tier, stage=$stage). Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL"
+}
+
 main() {
-  : "${CLAIMED:?CLAIMED is required}"
-  : "${ROUTES_JSON:?ROUTES_JSON is required}"
   : "${GH_REPO:?GH_REPO is required}"
   : "${RUN_URL:?RUN_URL is required}"
+  : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
+
+  local select_res="${SELECT_RES:-success}"
+  if [ "$select_res" = "failure" ] || [ "$select_res" = "cancelled" ]; then
+    report_select_failure "$select_res" "${EVENT_ISSUE:-}"
+    return 0
+  fi
+
+  : "${CLAIMED:?CLAIMED is required}"
+  : "${ROUTES_JSON:?ROUTES_JSON is required}"
   : "${WORKER_RES:?WORKER_RES is required}"
   : "${PR_RES:?PR_RES is required}"
   : "${REVIEW_RES:?REVIEW_RES is required}"
-  : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 
   local artifacts_root="$RUNNER_TEMP/artifacts"
   local n tier art_dir stage diag f snippet
@@ -93,7 +152,7 @@ main() {
     esac
 
     if [ "$WORKER_RES" = "success" ] && [ "$PR_RES" = "success" ] && [ "$REVIEW_RES" = "success" ]; then
-      gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:pr-opened tier=$tier --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL"
+      post_comment_idempotent "$n" "<!-- harness-v2:attempt:pr-opened tier=$tier --> PR opened/updated on \`agent/issue-$n\` and passed Independent Diff-Review. Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL"
       continue
     fi
 
@@ -122,7 +181,7 @@ main() {
       done
     fi
 
-    gh issue comment "$n" --repo "$GH_REPO" --body "<!-- harness-v2:attempt:failed tier=$tier stage=$stage --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES, tier=$tier, stage=$stage). Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL${diag}"
+    post_comment_idempotent "$n" "<!-- harness-v2:attempt:failed tier=$tier stage=$stage --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES, tier=$tier, stage=$stage). Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL${diag}"
   done
 }
 

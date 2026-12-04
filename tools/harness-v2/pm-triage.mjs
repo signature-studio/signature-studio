@@ -16,6 +16,7 @@ import { normalizeGraphqlAuthorLogin } from './reconcile.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
+export const PM_REPLENISHED_MARKER_PREFIX = '<!-- harness-v2:pm-replenished';
 export const CIRCUIT_BREAKER_MARKER = '<!-- harness-v2:circuit-breaker -->';
 export const MAX_ISSUES_PER_RUN = 2;
 export const MAX_OPEN_TASKS = 8;
@@ -709,7 +710,7 @@ function isTrustedIssueAuthor(user) {
 }
 
 const NON_SUBSTANTIVE_BREAKER_RE =
-  /infra\/open-pr failures|merge-conflict retries|unblocked-retry limit|already tripped in current cycle/;
+  /infra\/open-pr failures|merge-conflict retries|ci[- ]failure retries|unblocked-retry limit|already tripped in current cycle|unmerged PR closures|pr-review failure rerun/i;
 
 export function isSubstantiveBreakerComment(comment) {
   if (!comment || typeof comment !== 'object') return false;
@@ -775,7 +776,8 @@ export function countPmDecomposedComments(comments = []) {
   let count = 0;
   for (const c of comments) {
     if (c?.user?.type !== 'Bot' || c?.user?.login !== WORKER_BOT_LOGIN) continue;
-    if (String(c?.body ?? '').includes(PM_DECOMPOSED_MARKER_PREFIX)) count++;
+    const body = String(c?.body ?? '');
+    if (body.includes(PM_DECOMPOSED_MARKER_PREFIX) || body.includes(PM_REPLENISHED_MARKER_PREFIX)) count++;
   }
   return count;
 }
@@ -951,7 +953,7 @@ export function checkBudget({
   ).length;
   const activeOpenCount = openTaskCount - haltedTaskCount;
   const runnableOpenCount = Math.max(0, activeOpenCount - blockedTaskCount - truncatedCommentsTaskCount);
-  const queueStats = { openTaskCount, activeOpenCount, runnableOpenCount, blockedTaskCount, haltedTaskCount };
+  const queueStats = { openTaskCount, activeOpenCount, runnableOpenCount, blockedTaskCount, haltedTaskCount, truncatedCommentsTaskCount };
   const cutoff = nowMs - 24 * 60 * 60 * 1000;
   const byNumber = new Map();
   const recentPool = Array.isArray(recentIssues24h) ? recentIssues24h : [...openIssues, ...closedIssues];
@@ -969,9 +971,9 @@ export function checkBudget({
   }
   if (decomposeTarget != null) {
     const targetNum = Number(decomposeTarget?.number);
-    const denyDecompose = (reason) => ({
+    const denyBreaker = (mode, reason) => ({
       allow: false,
-      mode: 'decompose',
+      mode,
       ...(Number.isInteger(targetNum) && targetNum > 0 ? { targetIssue: targetNum } : {}),
       reason,
       ...queueStats,
@@ -979,60 +981,67 @@ export function checkBudget({
       remainingSlots: 0,
     });
     if (!Number.isInteger(targetNum) || targetNum <= 0) {
-      return denyDecompose('invalid decompose target issue number');
+      return denyBreaker('decompose', 'invalid decompose target issue number');
     }
     if (decomposeTarget.pull_request) {
-      return denyDecompose(`issue #${targetNum} is a pull request`);
+      return denyBreaker('decompose', `issue #${targetNum} is a pull request`);
     }
     if (String(decomposeTarget.state ?? '').toLowerCase() !== 'open') {
-      return denyDecompose(`issue #${targetNum} is not open`);
+      return denyBreaker('decompose', `issue #${targetNum} is not open`);
     }
     const issueType = String(decomposeTarget.issueType ?? decomposeTarget.type?.name ?? '');
     if (issueType !== 'Task') {
-      return denyDecompose(`issue #${targetNum} type is not Task (${issueType || 'none'})`);
+      return denyBreaker('decompose', `issue #${targetNum} type is not Task (${issueType || 'none'})`);
     }
     if (decomposeTarget.user !== undefined && !isTrustedIssueAuthor(decomposeTarget.user)) {
-      return denyDecompose(`issue #${targetNum} author is not trusted`);
+      return denyBreaker('decompose', `issue #${targetNum} author is not trusted`);
     }
     if (!Array.isArray(decomposeTarget.comments)) {
-      return denyDecompose(`issue #${targetNum} comments unverified`);
+      return denyBreaker('decompose', `issue #${targetNum} comments unverified`);
     }
     const hasExplicitBreaker = decomposeTarget.breakerComment !== undefined && decomposeTarget.breakerComment !== null;
     if (hasExplicitBreaker && !isSubstantiveBreakerComment(decomposeTarget.breakerComment)) {
-      return denyDecompose(`issue #${targetNum} trigger comment is not a substantive circuit-breaker from ${WORKER_BOT_LOGIN}`);
+      return denyBreaker('decompose', `issue #${targetNum} trigger comment is not a substantive circuit-breaker from ${WORKER_BOT_LOGIN}`);
     }
     if (!hasActiveSubstantiveBreaker(decomposeTarget.comments)) {
-      return denyDecompose(`issue #${targetNum} has no active substantive circuit-breaker (superseded or infra-only)`);
+      return denyBreaker('decompose', `issue #${targetNum} has no active substantive circuit-breaker (superseded or infra-only)`);
     }
+    const openSlots = Math.max(0, MAX_OPEN_TASKS_DECOMPOSE - openTaskCount);
+    const dailySlots = Math.max(0, MAX_PM_ISSUES_24H_DECOMPOSE - recentPmCount);
+    const remainingSlots = Math.min(MAX_ISSUES_PER_DECOMPOSE, openSlots, dailySlots);
+    const queueConfirmedStarved = runnableOpenCount === 0 && truncatedCommentsTaskCount === 0;
+
     const priorDecomposes = countPmDecomposedComments(decomposeTarget.comments);
     if (priorDecomposes >= MAX_DECOMPOSE_PER_ISSUE) {
-      return denyDecompose(`issue #${targetNum} already decomposed (${priorDecomposes}/${MAX_DECOMPOSE_PER_ISSUE})`);
+      return denyBreaker('decompose', `issue #${targetNum} already decomposed (${priorDecomposes}/${MAX_DECOMPOSE_PER_ISSUE})`);
     }
     if (!Array.isArray(decomposeTarget.openBlockers)) {
-      return denyDecompose(`issue #${targetNum} blocked_by state unverified`);
+      return denyBreaker('decompose', `issue #${targetNum} blocked_by state unverified`);
     }
     const openBlockerCount = decomposeTarget.openBlockers.filter(
       (b) => String(b?.state ?? 'open').toLowerCase() === 'open',
     ).length;
     if (openBlockerCount > 0) {
-      return denyDecompose(`issue #${targetNum} already has ${openBlockerCount} open blocked_by blocker(s)`);
+      return denyBreaker('decompose', `issue #${targetNum} already has ${openBlockerCount} open blocked_by blocker(s)`);
     }
     if (decomposeTarget.blockingDependentsTruncated === true) {
-      return denyDecompose(`issue #${targetNum} blocking dependents graph exceeded safety cap (${MAX_TRANSITIVE_DEPENDENTS}); fail-closed to avoid cycles`);
+      return denyBreaker(
+        'decompose',
+        `issue #${targetNum} blocking dependents graph exceeded safety cap (${MAX_TRANSITIVE_DEPENDENTS}); fail-closed to avoid cycles`,
+      );
     }
-    const openSlots = Math.max(0, MAX_OPEN_TASKS_DECOMPOSE - openTaskCount);
-    const dailySlots = Math.max(0, MAX_PM_ISSUES_24H_DECOMPOSE - recentPmCount);
-    const remainingSlots = Math.min(MAX_ISSUES_PER_DECOMPOSE, openSlots, dailySlots);
     if (remainingSlots <= 0) {
-      return denyDecompose(
+      return denyBreaker(
+        'decompose',
         `decompose budget cap reached (open=${openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE})`,
       );
     }
     return {
       allow: true,
       mode: 'decompose',
+      canReplenish: queueConfirmedStarved,
       targetIssue: targetNum,
-      reason: `decompose budget available for #${targetNum} (open=${openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE}, maxNew=${remainingSlots})`,
+      reason: `decompose budget available for #${targetNum} (open=${openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE}, runnable=${runnableOpenCount}, maxNew=${remainingSlots})`,
       ...queueStats,
       recentPmCount,
       remainingSlots,
@@ -1103,6 +1112,22 @@ export function validatePmPlan(
   if (!budget.allow) {
     return { ok: true, action: 'noop', reason: `suppressed by budget cap: ${budget.reason}`, issues: [], ...decomposeMeta };
   }
+  const rawMode = rawPlan.mode === undefined || rawPlan.mode === null ? '' : String(rawPlan.mode).trim().toLowerCase();
+  let effectiveMode = 'create';
+  if (isDecompose) {
+    if (rawMode === 'replenish') {
+      if (!budget.canReplenish) {
+        return { ok: false, error: 'mode "replenish" is only permitted when runnableOpenCount === 0' };
+      }
+      effectiveMode = 'replenish';
+    } else if (rawMode === '' || rawMode === 'decompose') {
+      effectiveMode = 'decompose';
+    } else {
+      return { ok: false, error: `invalid mode: ${JSON.stringify(rawPlan.mode)}` };
+    }
+  } else if (rawMode) {
+    return { ok: false, error: `mode ${JSON.stringify(rawPlan.mode)} is only permitted on circuit-breaker events` };
+  }
   if (!Array.isArray(rawPlan.issues) || rawPlan.issues.length === 0) {
     return { ok: false, error: 'action=create requires a non-empty issues array' };
   }
@@ -1119,10 +1144,12 @@ export function validatePmPlan(
       .map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
   ];
   const openNonPrIssues = openIssues.filter((i) => !i?.pull_request);
-  const excludedCycleNums = isDecompose
+  const isDecomposeLink = effectiveMode === 'decompose';
+  const isReplenishMode = effectiveMode === 'replenish';
+  const excludedCycleNums = isDecomposeLink
     ? new Set([targetNum, ...(decomposeTarget.blockingDependents ?? []).map(Number).filter(Number.isInteger)])
     : new Set();
-  const hotEligibleOpenIssues = isDecompose
+  const hotEligibleOpenIssues = isDecomposeLink
     ? openNonPrIssues.filter((i) => !excludedCycleNums.has(Number(i.number)))
     : openNonPrIssues;
   const openIssueNums = new Set(hotEligibleOpenIssues.map((i) => Number(i.number)));
@@ -1172,6 +1199,12 @@ export function validatePmPlan(
       : [];
     const inferredHotBlockers = inferHotFileBlockers(candidate, hotEligibleOpenIssues);
     const blockedBy = [...new Set([...explicitBlockedBy, ...inferredHotBlockers])].sort((a, b) => a - b);
+    if (isReplenishMode && blockedBy.length > 0) {
+      return {
+        ok: false,
+        error: `replenish issue "${title}" must be unblocked (collides with open issue(s): ${blockedBy.map((n) => `#${n}`).join(', ')})`,
+      };
+    }
     acceptedEntries.push(candidate);
     validated.push({
       title,
@@ -1188,6 +1221,7 @@ export function validatePmPlan(
   return {
     ok: true,
     action: 'create',
+    ...(isDecompose ? { mode: effectiveMode } : {}),
     reason: reason.slice(0, 1000),
     issues: validated,
     ...decomposeMeta,
@@ -1306,12 +1340,18 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
   return [
     'You are the stateless, read-only Event-Driven PM Prerequisite Decomposer for Signature Studio.',
     `Trigger: substantive circuit-breaker on Issue #${targetNum} (${target.title ?? ''}).`,
-    `Budget: at most ${budget.remainingSlots} prerequisite Task issue (decompose open=${budget.openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${budget.recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE}).`,
+    `Budget: at most ${budget.remainingSlots} prerequisite Task issue (decompose open=${budget.openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${budget.recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE}, runnable=${budget.runnableOpenCount}).`,
     '',
     '### Evidence-Grounded Decomposition Rules (L-115)',
     '1. Inspect the repository files directly (read-only) at current HEAD and verify every failure claim against real code before deciding.',
     `2. Propose AT MOST 1 concrete prerequisite unblocking Task (\`"action":"create"\` with 1 issue) ONLY when the failure/review logs AND current HEAD source code prove a concrete, out-of-scope architectural/runtime/build blocker that MUST land before Issue #${targetNum} can succeed (e.g., a shared VFS/runtime/toolchain limit or shared crash outside #${targetNum}'s scope).`,
-    '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[]}` — NEVER file vague, speculative, or busywork tickets.',
+    ...(budget.canReplenish
+      ? [
+          `3. Queue starvation fallback (\`runnable === 0\`): if NO verifiable out-of-scope prerequisite exists for #${targetNum}, instead of returning \`{"action":"noop","reason":"...","issues":[]}\` while the board has 0 runnable tasks, you MAY return \`"action":"create","mode":"replenish"\` with AT MOST 1 independent, UNBLOCKED Task (\`"blocked_by":[]\`) from \`pm-work/plan.md\` that does NOT link to #${targetNum} and does NOT mention or edit any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) touched by open issues so it enters \`Ready\` immediately. If no genuine unblocked milestone exists either, return \`{"action":"noop","reason":"...","issues":[]}\`.`,
+        ]
+      : [
+          '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[]}` — NEVER file vague, speculative, or busywork tickets.',
+        ]),
     '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected.',
     '5. Size MUST be M, L, or XL (never S, L-037). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
     `6. Do NOT list #${targetNum} (or issues blocked by #${targetNum}) in \`blocked_by\` — the harness automatically links #${targetNum} as blocked_by your prerequisite Task, moves #${targetNum} to Backlog, and re-ignites #${targetNum} once the prerequisite closes.`,
@@ -1363,6 +1403,38 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     '---',
     '## Recent Owner Instructions (pm-work/ledger/instructions.tsv tail)',
     clipInstructionsTail(sanitizePromptLegacyTokens(instructionsTail)),
+    '',
+  ].join('\n');
+}
+
+export function buildRetryPrompt({ originalPrompt = '', priorOutput = '', validationError = '' } = {}) {
+  const cleanErr = String(validationError ?? '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .trim()
+    .slice(0, 2000);
+  const cleanOut = String(priorOutput ?? '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .trim()
+    .slice(0, 4000);
+  return [
+    String(originalPrompt ?? '').trimEnd(),
+    '',
+    '---',
+    '## Corrective Retry (Attempt 2 of 2 — Previous Output Failed Deterministic Validation)',
+    'Your previous JSON plan failed mechanical validation or `guard/scan.sh` with the exact error below:',
+    '```text',
+    cleanErr || '(validation error unavailable)',
+    '```',
+    '',
+    '### Previous Output Excerpt',
+    '```text',
+    cleanOut || '(empty output)',
+    '```',
+    '',
+    '### Required Fix',
+    '- Fix the exact error above (for example: replace any retired L-104 legacy identifier with the real Signature Studio symbol verified in HEAD, fix non-existent repository paths, fix the single-line ```accept command, avoid hot-file collisions in replenish mode, or avoid duplicate titles).',
+    '- If no valid non-duplicate Task can satisfy all constraints, return `{"action":"noop","reason":"...","issues":[]}`.',
+    '- Respond with ONLY a single valid ```json code block.',
     '',
   ].join('\n');
 }
@@ -1632,15 +1704,16 @@ export function applyPlan(repo, plan, deps = {}) {
     return { applied: [], skipped: [], reason: plan.reason };
   }
   const isDecompose = plan.decomposeTarget != null;
+  const isReplenish = String(plan.mode ?? '').trim().toLowerCase() === 'replenish';
   const targetNum = isDecompose ? Number(plan.decomposeTarget.number) : null;
   const triggerEvent = String(deps.triggerEvent ?? '');
   const rawTriggerIssue =
     deps.triggerIssueNum !== undefined && deps.triggerIssueNum !== null && String(deps.triggerIssueNum).trim() !== ''
       ? Number(deps.triggerIssueNum)
       : null;
-  if (triggerEvent === 'issue_comment' || isDecompose) {
+  if (triggerEvent === 'issue_comment' || isDecompose || isReplenish) {
     if (triggerEvent !== 'issue_comment') {
-      throw new Error(`decomposeTarget is only permitted on issue_comment event (got ${JSON.stringify(triggerEvent)})`);
+      throw new Error(`decomposeTarget/replenish is only permitted on issue_comment event (got ${JSON.stringify(triggerEvent)})`);
     }
     if (!isDecompose || !Number.isInteger(targetNum) || targetNum <= 0) {
       throw new Error(`issue_comment event requires a valid decomposeTarget (got ${JSON.stringify(plan.decomposeTarget ?? null)})`);
@@ -1716,6 +1789,7 @@ export function applyPlan(repo, plan, deps = {}) {
   const created = [];
   const skipped = [];
   let decomposed = null;
+  let replenished = null;
   for (const item of plan.issues) {
     if (created.length >= maxPerRun) {
       skipped.push({ title: item.title, reason: `per-run cap reached (${created.length}/${maxPerRun})` });
@@ -1744,7 +1818,9 @@ export function applyPlan(repo, plan, deps = {}) {
         fetchIssueBlockers,
         fetchIssueBlocking,
       });
-      excludedCycleNums = new Set([targetNum, ...(liveDecomposeTarget.blockingDependents ?? [])]);
+      if (!isReplenish) {
+        excludedCycleNums = new Set([targetNum, ...(liveDecomposeTarget.blockingDependents ?? [])]);
+      }
     }
 
     const liveBudget = checkBudget({
@@ -1757,6 +1833,21 @@ export function applyPlan(repo, plan, deps = {}) {
       skipped.push({ title: item.title, reason: `live ${liveBudget.reason}` });
       break;
     }
+    if (isDecompose && isReplenish) {
+      if (liveBudget.runnableOpenCount !== 0 || liveBudget.truncatedCommentsTaskCount !== 0) {
+        skipped.push({
+          title: item.title,
+          reason: `live queue not confirmed starved (runnable=${liveBudget.runnableOpenCount}, unverified=${liveBudget.truncatedCommentsTaskCount})`,
+        });
+        break;
+      }
+    } else if (isDecompose && liveBudget.mode !== 'decompose') {
+      skipped.push({
+        title: item.title,
+        reason: `live target does not permit decompose mode (${liveBudget.mode})`,
+      });
+      break;
+    }
     const livePool = [
       ...mergeByNumber(effectiveOpen, effectiveRecent24h),
       ...liveOpenPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') })),
@@ -1767,25 +1858,43 @@ export function applyPlan(repo, plan, deps = {}) {
       continue;
     }
 
+    const fetchOneBlocker = (blockerNum) => fetchBlocker(repo, blockerNum);
+    const hotCandidates =
+      isDecompose && !isReplenish
+        ? effectiveOpen.filter((entry) => !excludedCycleNums.has(Number(entry.number)))
+        : effectiveOpen;
+    const liveHotBlockers = inferHotFileBlockers(item, hotCandidates);
+    const explicitBlockers = (item.blocked_by ?? []).filter((n) => !excludedCycleNums.has(Number(n)));
+    const requestedBlockers = [...new Set([...explicitBlockers, ...liveHotBlockers])].sort((a, b) => a - b);
+    if (isDecompose && isReplenish && requestedBlockers.length > 0) {
+      const liveOpenCollision = requestedBlockers.filter((n) => {
+        const blocker = fetchOneBlocker(n);
+        return !blocker || String(blocker.state ?? 'open').toLowerCase() !== 'closed';
+      });
+      if (liveOpenCollision.length > 0) {
+        skipped.push({
+          title: item.title,
+          reason: `live replenish task would be blocked by ${liveOpenCollision.map((n) => `#${n}`).join(', ')}`,
+        });
+        continue;
+      }
+    }
+
     const { proj, statusField, sizeField, statusOpts } = ensureProject();
     const issue = createIssue(repo, {
       title: item.title,
       body: item.body,
       type: item.type,
     });
-    const fetchOneBlocker = (blockerNum) => fetchBlocker(repo, blockerNum);
-    const hotCandidates = isDecompose
-      ? effectiveOpen.filter((entry) => !excludedCycleNums.has(Number(entry.number)))
-      : effectiveOpen;
-    const liveHotBlockers = inferHotFileBlockers(item, hotCandidates);
-    const explicitBlockers = (item.blocked_by ?? []).filter((n) => !excludedCycleNums.has(Number(n)));
-    const requestedBlockers = [...new Set([...explicitBlockers, ...liveHotBlockers])].sort((a, b) => a - b);
-    const openBlockers = attachLiveOpenBlockers(
-      requestedBlockers,
-      fetchOneBlocker,
-      (blockerId) => attachBlocker(repo, issue.number, blockerId),
-    );
-    if (isDecompose && liveDecomposeTarget) {
+    const openBlockers =
+      isDecompose && isReplenish
+        ? []
+        : attachLiveOpenBlockers(
+            requestedBlockers,
+            fetchOneBlocker,
+            (blockerId) => attachBlocker(repo, issue.number, blockerId),
+          );
+    if (isDecompose && !isReplenish && liveDecomposeTarget) {
       postIssueComment(
         repo,
         liveDecomposeTarget.number,
@@ -1808,6 +1917,13 @@ export function applyPlan(repo, plan, deps = {}) {
         throw err;
       }
       decomposed = { target: liveDecomposeTarget.number, prereq: issue.number };
+    } else if (isDecompose && isReplenish && liveDecomposeTarget) {
+      postIssueComment(
+        repo,
+        liveDecomposeTarget.number,
+        `${PM_REPLENISHED_MARKER_PREFIX} issue=#${issue.number} --> Filed independent unblocked Task #${issue.number} while queue was starved (0 runnable tasks).`,
+      );
+      replenished = { triggerIssue: liveDecomposeTarget.number, created: issue.number };
     }
     const itemId = addProjectItem(proj.id, issue.node_id);
     const sizeOpt = sizeField?.options.find((o) => o.name === item.size)?.id;
@@ -1836,6 +1952,7 @@ export function applyPlan(repo, plan, deps = {}) {
   return {
     applied: created.map(({ number, title, size, status }) => ({ number, title, size, status })),
     ...(decomposed ? { decomposed } : {}),
+    ...(replenished ? { replenished } : {}),
     ...(skipped.length > 0 ? { skipped } : {}),
     reason: plan.reason,
   };
@@ -1894,6 +2011,21 @@ function main(argv) {
     );
     return 0;
   }
+  if (cmd === 'build-retry-prompt') {
+    const [promptFile, rawPlanFile, errFile] = rest;
+    if (!promptFile || !rawPlanFile || !errFile) {
+      process.stderr.write('usage: pm-triage.mjs build-retry-prompt PROMPT RAW_PLAN ERR_FILE\n');
+      return 2;
+    }
+    process.stdout.write(
+      buildRetryPrompt({
+        originalPrompt: readOpt(promptFile),
+        priorOutput: readOpt(rawPlanFile),
+        validationError: readOpt(errFile),
+      }),
+    );
+    return 0;
+  }
   if (cmd === 'validate') {
     const [rawFile, snapshotFile] = rest;
     const rawText = readFileSync(rawFile, 'utf8');
@@ -1930,7 +2062,7 @@ function main(argv) {
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }
-  process.stderr.write('usage: pm-triage.mjs collect-open REPO | collect-decompose REPO ISSUE [EVENT] | precheck SNAP | build-prompt AGENTS PLAN INST SNAP | validate RAW SNAP | apply PLAN\n');
+  process.stderr.write('usage: pm-triage.mjs collect-open REPO | collect-decompose REPO ISSUE [EVENT] | precheck SNAP | build-prompt AGENTS PLAN INST SNAP | build-retry-prompt PROMPT RAW ERR | validate RAW SNAP | apply PLAN\n');
   return 2;
 }
 

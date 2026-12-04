@@ -11,7 +11,13 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REVIEW_BOT_LOGIN, isTrustedHumanActor } from './auto-merge-gate.mjs';
+import {
+  REVIEW_BOT_LOGIN,
+  isAutoMergeCheck,
+  isNonBlockingPreviewCheck,
+  isTrustedHumanActor,
+  latestCheckRunsByName,
+} from './auto-merge-gate.mjs';
 import { BRIDGE_BOT_LOGIN, MODEL_REF_RE, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
 
 export { MODEL_REF_RE, isValidModelRef };
@@ -263,6 +269,89 @@ export function analyzeAttemptHistory(comments = []) {
 
 export function countFailedAttempts(comments = []) {
   return analyzeAttemptHistory(comments).failedAttempts;
+}
+
+function hasPendingChangesRequested(prReviews = []) {
+  if (!Array.isArray(prReviews) || prReviews.length === 0) return false;
+  const latestByAuthor = new Map();
+  for (const r of prReviews) {
+    const login = String(r?.user?.login ?? '');
+    if (!login || (login !== REVIEW_BOT_LOGIN && !isTrustedHumanActor(r?.user, r?.author_association))) continue;
+    const state = String(r?.state ?? '').toUpperCase();
+    if (state !== 'APPROVED' && state !== 'CHANGES_REQUESTED') continue;
+    const prev = latestByAuthor.get(login);
+    if (!prev || Number(r?.id ?? 0) >= Number(prev.id ?? 0)) latestByAuthor.set(login, r);
+  }
+  for (const r of latestByAuthor.values()) {
+    if (String(r?.state ?? '').toUpperCase() === 'CHANGES_REQUESTED') return true;
+  }
+  return false;
+}
+
+export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = []) {
+  const history = analyzeAttemptHistory(comments);
+  if (!history.activeMergeConflict || history.conflictRetries > 1 || history.breakerTripped) return false;
+  if (hasPendingChangesRequested(prReviews)) return false;
+  if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (formatFailingCheckRunsSummary(checkRuns)) return false;
+  return true;
+}
+
+const CI_FAIL_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure']);
+
+function sanitizeCheckText(text = '', maxLen = 240) {
+  return String(text ?? '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/`{3,}/g, "'''")
+    .replace(/<!--/g, '< !--')
+    .replace(/--!?>/g, '-- >')
+    .replace(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}/g, '[REDACTED_TOKEN]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED_TOKEN]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function formatFailingCheckRunsSummary(
+  checkRuns = [],
+  { prNum = '', headSha = '', maxRuns = 10, maxChars = 1800 } = {},
+) {
+  if (!Array.isArray(checkRuns) || checkRuns.length === 0) return '';
+  const latest = latestCheckRunsByName(checkRuns);
+  const failing = [];
+  for (const [name, run] of latest.entries()) {
+    if (isAutoMergeCheck(name) || isNonBlockingPreviewCheck(name)) continue;
+    if (run?.status !== 'completed') continue;
+    const conclusion = String(run?.conclusion ?? '').toLowerCase();
+    if (!CI_FAIL_CONCLUSIONS.has(conclusion)) continue;
+    failing.push({ name, conclusion, run });
+  }
+  if (failing.length === 0) return '';
+  failing.sort((a, b) => a.name.localeCompare(b.name));
+  const shaShort = String(headSha ?? '').slice(0, 12);
+  const header = prNum
+    ? `Failing CI check runs on PR #${prNum}${shaShort ? ` (${shaShort})` : ''}:`
+    : `Failing CI check runs${shaShort ? ` (${shaShort})` : ''}:`;
+  const lines = [header];
+  for (const item of failing.slice(0, maxRuns)) {
+    const title = sanitizeCheckText(item.run?.output?.title ?? '', 120);
+    const summary = sanitizeCheckText(item.run?.output?.summary ?? '', 220);
+    const rawUrl = String(item.run?.details_url ?? '');
+    const safeUrl = /^https:\/\/github\.com\/[^\s)]+$/.test(rawUrl) ? rawUrl : '';
+    let line = `- **${sanitizeCheckText(item.name, 120)}** (\`${item.conclusion}\`)`;
+    if (title) line += ` — ${title}`;
+    if (safeUrl) line += ` (${safeUrl})`;
+    if (summary && summary !== title) line += `: ${summary}`;
+    lines.push(line);
+  }
+  if (failing.length > maxRuns) {
+    lines.push(`- ... (+${failing.length - maxRuns} more failing check runs)`);
+  }
+  const joined = lines.join('\n');
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 16)}\n... [truncated]` : joined;
 }
 
 export function formatPrReviewExcerpt(cleanedBody, maxLines = 40, maxChars = 3500) {
@@ -556,7 +645,22 @@ function main(argv) {
     process.stdout.write(`${shouldGenerateHandoff({ comments, prReviews })}\n`);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON]\n');
+  if (cmd === 'check-clean-merge') {
+    const [commentsFile = '', prReviewsFile = '', checkRunsFile = ''] = rest;
+    const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
+    const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
+    const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
+    process.stdout.write(`${isCleanMergeEligible(comments, prReviews, checkRuns)}\n`);
+    return 0;
+  }
+  if (cmd === 'format-check-runs') {
+    const [checkRunsFile = '', prNum = '', headSha = ''] = rest;
+    const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
+    const summary = formatFailingCheckRunsSummary(checkRuns, { prNum, headSha });
+    if (summary) process.stdout.write(`${summary}\n`);
+    return 0;
+  }
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA]\n');
   return 2;
 }
 

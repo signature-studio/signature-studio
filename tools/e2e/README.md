@@ -13,7 +13,7 @@ bash tools/e2e/run.sh --area page --shard 1/2 --displays 4k-dpr1 --budget 40m > 
 node tools/e2e/run.mjs --list
 ```
 
-前提: `app/node_modules` と `app/dist`(`npm run build --prefix app`)、bundle(`lift/out-app/bundle/{raw,br}/fl-Oz`、`fe-build bundle`)。
+前提: `app/node_modules` と `app/dist`(`npm run build --prefix app`)、bundle(`lift/out-app/bundle/{raw,br}/ss-Oz`、`ss-build bundle`)。
 
 - stdout: 表示の行ごとに 1 行の JSON。stderr: 経過。終了コードは、全ての行が受け入れを満たしたときだけ 0(`--report-only` のときは、下の「判定の基準」の規則)。
 - 各シナリオの結果: `displays`(宣言の表示)・`ms`(開始から終了までのミリ秒)・`dprOk`(ページの DPR が行の表示と同じか。`4k-random` の行は null)・`expectStop`(停止の宣言)・`failLog`(判定で落ちたシナリオだけ。エンジンのログの、そのシナリオの開始から後の末尾 200 行。画像は無い)。
@@ -166,7 +166,7 @@ export default defineScenario({
 | `topbar.tsv` | メインウィンドウの下の上部バーの部品(`TWPControl`・`TQuickControlBar`・`TQuickEditToolBar`・`TQuickEditToolbarPanel`・`TNewMenu`) | 22 |
 | `settings.tsv` | F10 の設定ウィンドウのページ(選択欄の走査で読んだ 10 ページ)と、ページごとの節・一覧・その他の子ウィンドウ。言語とテーマ(`resources.tsv`)を含めた数 | 97(FL 77 と、言語・テーマ 20) |
 | `plugins.tsv` | 本体のエフェクト・ジェネレータ、外部 3(OTT・Serum 2・Vital)、プラグインの データベース・マネージャ 2 | 147 |
-| `file.tsv` | テンプレート・デモの曲(`inputs/fl-installer-files.tsv`)、File メニューの項目 | 91 |
+| `file.tsv` | テンプレート・デモの曲(`inputs/installer-files.tsv`)、File メニューの項目 | 91 |
 | `resources.tsv` | 言語 7(`System\Languages\*.moe`)、テーマ 13(`Artwork\Themes\` の `.flstheme` の 1 件 = 1 テーマ) | 20 |
 | `page.tsv` | 本体のモジュールの機能 8(`app/src/`) | 8 |
 | `delivery.tsv` | bundle の manifest.json の lazy の全て | 235 |

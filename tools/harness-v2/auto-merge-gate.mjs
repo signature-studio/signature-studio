@@ -274,6 +274,36 @@ export function isCancelledMatrixPlaceholderCheck(name = '', run = null, enforce
   );
 }
 
+export const FAST_SETTLING_CHECKS = new Set([
+  'Merge Gate (app-ci)',
+  'Merge Gate (engine-build)',
+  'Submit LLM Review Verdict',
+  'Detect Engine Scope',
+  'resolve',
+]);
+export const DEFAULT_MAX_SETTLE_MS = 150_000;
+export const DEFAULT_SETTLE_POLL_DELAYS_MS = [5_000, 10_000, 10_000, 15_000];
+export const DEFAULT_MERGE_RETRY_DELAYS_MS = [3_000, 6_000, 12_000];
+const ALREADY_MERGED_RE = /already merged/i;
+const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
+const STALE_PR_RE =
+  /not open|head branch was modified|(?:head|commit)[^.\n]*does not match|does not match[^.\n]*(?:head|commit)/i;
+const CLEAN_STATUS_RE = /in clean status/i;
+
+export function isFastSettlingWait(decision) {
+  if (!decision || decision.action !== 'wait') return false;
+  if (typeof decision.settleable === 'boolean') return decision.settleable;
+  if (Array.isArray(decision.pending) && decision.pending.length > 0) {
+    return decision.pending.every((name) => FAST_SETTLING_CHECKS.has(name));
+  }
+  return false;
+}
+
+function sleepSync(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
+}
+
 export function buildMergeCommandArgs({ prNum, repo, headSha, action, hasMergeQueue = false }) {
   if (action !== 'merge-now' && action !== 'arm-auto') return null;
   if (hasMergeQueue || action === 'arm-auto') {
@@ -327,17 +357,41 @@ export function evaluateAutoMerge({
   if (changesRequestedBy.length > 0) {
     return { action: 'block', reason: `changes requested by: ${changesRequestedBy.join(', ')}` };
   }
-  if (approvedBy.length === 0) {
-    return { action: 'wait', reason: 'waiting for APPROVED review on HEAD SHA' };
-  }
-  if (dependabotPr && !approvedBy.includes(REVIEW_BOT_LOGIN)) {
-    return { action: 'wait', reason: `waiting for ${REVIEW_BOT_LOGIN} APPROVED review on HEAD SHA` };
+  const latest = latestCheckRunsByName(checkRuns);
+  const externalLatest = dependabotPr ? latestCheckRunsByName(externalCheckRuns) : new Map();
+  if (approvedBy.length === 0 || (dependabotPr && !approvedBy.includes(REVIEW_BOT_LOGIN))) {
+    const combinedChecks = latestCheckRunsByName([...checkRuns, ...(dependabotPr ? externalCheckRuns : [])]);
+    const llmCheck = combinedChecks.get(CHECK_LLM_REVIEW);
+    const submitCheck = combinedChecks.get('Submit LLM Review Verdict');
+    const hasLongRunningActive = [...combinedChecks.entries()].some(
+      ([name, run]) =>
+        run.status !== 'completed' &&
+        !isAutoMergeCheck(name, selfCheckName) &&
+        !isNonBlockingPreviewCheck(name) &&
+        !isCodeQlCheck(name) &&
+        !FAST_SETTLING_CHECKS.has(name),
+    );
+    const settleable =
+      !hasLongRunningActive &&
+      Boolean(llmCheck && llmCheck.status === 'completed' && String(llmCheck.conclusion).toLowerCase() === 'success') &&
+      !(
+        submitCheck &&
+        submitCheck.status === 'completed' &&
+        FAILING_CONCLUSIONS.has(String(submitCheck.conclusion ?? '').toLowerCase())
+      );
+    return {
+      action: 'wait',
+      reason:
+        approvedBy.length === 0
+          ? 'waiting for APPROVED review on HEAD SHA'
+          : `waiting for ${REVIEW_BOT_LOGIN} APPROVED review on HEAD SHA`,
+      waitKind: 'review',
+      settleable,
+    };
   }
 
   const scope = detectPrScope(files);
   const required = requiredChecksForScope(scope);
-  const latest = latestCheckRunsByName(checkRuns);
-  const externalLatest = dependabotPr ? latestCheckRunsByName(externalCheckRuns) : new Map();
 
   const failing = [];
   const pendingNonCodeQl = [];
@@ -424,13 +478,24 @@ export function evaluateAutoMerge({
 
   if (missingOrUnmet.length > 0 || pendingNonCodeQl.length > 0) {
     const pending = [...new Set([...missingOrUnmet, ...pendingNonCodeQl])];
-    return { action: 'wait', reason: `waiting for required/active checks: ${pending.join(', ')}`, pending };
+    const settleable =
+      pending.length > 0 &&
+      pending.every((name) => FAST_SETTLING_CHECKS.has(name) || (enforcedChecks === null && isCodeQlCheck(name)));
+    return {
+      action: 'wait',
+      reason: `waiting for required/active checks: ${pending.join(', ')}`,
+      pending,
+      waitKind: 'checks',
+      settleable,
+    };
   }
 
   if (enforcedChecks === null) {
     return {
       action: 'wait',
       reason: 'waiting: branch protection rules unavailable (fail-closed; re-run auto-merge job to retry)',
+      waitKind: 'lookup',
+      settleable: true,
     };
   }
 
@@ -439,6 +504,8 @@ export function evaluateAutoMerge({
     return {
       action: 'wait',
       reason: 'waiting: mergeQueueEntry lookup unavailable (fail-closed; re-run auto-merge job to retry)',
+      waitKind: 'lookup',
+      settleable: true,
     };
   }
   if (pendingCodeQl.length > 0) {
@@ -626,6 +693,151 @@ export function evaluateLivePrAutoMerge({
   return { decision, mergeArgs };
 }
 
+export function executeMergeWithRetry({
+  mergeArgs,
+  decision = {},
+  prNum,
+  repo,
+  headSha,
+  execGh = gh,
+  sleepFn = sleepSync,
+  retryDelaysMs = DEFAULT_MERGE_RETRY_DELAYS_MS,
+} = {}) {
+  let currentArgs = [...mergeArgs];
+  let fellBackToDirect = false;
+  let attempt = 0;
+  for (;;) {
+    try {
+      execGh(currentArgs);
+      const isAuto = currentArgs.includes('--auto');
+      const status = isAuto ? 'queued-or-armed' : fellBackToDirect ? 'merged-direct-fallback' : 'merged';
+      return {
+        ok: true,
+        outcome: status,
+        merged: !isAuto,
+        queued: isAuto,
+        attempts: attempt + 1,
+        args: currentArgs,
+        status,
+      };
+    } catch (err) {
+      const msg = String(err?.stderr ?? err?.message ?? err).trim();
+      if (ALREADY_MERGED_RE.test(msg)) {
+        process.stderr.write(`auto-merge-gate: already merged (${msg.slice(0, 200)}); treating as completed merge\n`);
+        return {
+          ok: true,
+          outcome: 'already-merged',
+          merged: true,
+          queued: false,
+          attempts: attempt + 1,
+          args: currentArgs,
+          status: 'already-merged',
+          message: msg,
+        };
+      }
+      if (ALREADY_QUEUED_RE.test(msg)) {
+        process.stderr.write(`auto-merge-gate: already queued or auto-merge armed (${msg.slice(0, 200)})\n`);
+        return {
+          ok: true,
+          outcome: 'already-queued-or-armed',
+          merged: false,
+          queued: true,
+          attempts: attempt + 1,
+          args: currentArgs,
+          status: 'already-queued-or-armed',
+          message: msg,
+        };
+      }
+      if (STALE_PR_RE.test(msg)) {
+        process.stderr.write(`auto-merge-gate: skipped merge (PR closed or head superseded: ${msg.slice(0, 200)})\n`);
+        return {
+          ok: true,
+          outcome: 'skipped-stale-race',
+          merged: false,
+          queued: false,
+          attempts: attempt + 1,
+          args: currentArgs,
+          status: 'skipped-stale-race',
+          message: msg,
+        };
+      }
+      if (!fellBackToDirect && !decision?.hasMergeQueue && currentArgs.includes('--auto') && CLEAN_STATUS_RE.test(msg)) {
+        const directArgs = buildMergeCommandArgs({
+          prNum,
+          repo,
+          headSha,
+          action: 'merge-now',
+          hasMergeQueue: false,
+        });
+        if (directArgs) {
+          process.stderr.write(
+            `auto-merge-gate: --auto rejected as clean status without merge queue; retrying with direct --merge\n`,
+          );
+          currentArgs = directArgs;
+          fellBackToDirect = true;
+          continue;
+        }
+      }
+      if (attempt < retryDelaysMs.length) {
+        const delayMs = retryDelaysMs[attempt];
+        process.stderr.write(
+          `auto-merge-gate: gh pr merge attempt ${attempt + 1}/${retryDelaysMs.length + 1} failed (${msg.slice(0, 200)}); retrying in ${Math.round(delayMs / 1000)}s\n`,
+        );
+        sleepFn(delayMs);
+        attempt++;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export function runCheckAndMerge({
+  repo,
+  prNum,
+  headSha,
+  selfCheckName = '',
+  evaluate = evaluateLivePrAutoMerge,
+  execGh = gh,
+  sleepFn = sleepSync,
+  nowFn = Date.now,
+  maxSettleMs = DEFAULT_MAX_SETTLE_MS,
+  pollDelaysMs = DEFAULT_SETTLE_POLL_DELAYS_MS,
+  retryDelaysMs = DEFAULT_MERGE_RETRY_DELAYS_MS,
+} = {}) {
+  const startedAt = nowFn();
+  let polls = 0;
+  let result;
+  for (;;) {
+    result = evaluate({ repo, prNum, headSha, selfCheckName, execGh });
+    if (!isFastSettlingWait(result.decision)) break;
+    const elapsed = nowFn() - startedAt;
+    if (elapsed >= maxSettleMs) break;
+    const baseDelay = pollDelaysMs[Math.min(polls, pollDelaysMs.length - 1)] ?? 10_000;
+    const delayMs = Math.min(baseDelay, Math.max(0, maxSettleMs - elapsed));
+    if (delayMs <= 0) break;
+    process.stderr.write(
+      `auto-merge-gate: fast-settling wait (${result.decision.reason}); retrying in ${Math.round(delayMs / 1000)}s (${Math.round(elapsed / 1000)}s/${Math.round(maxSettleMs / 1000)}s)\n`,
+    );
+    sleepFn(delayMs);
+    polls++;
+  }
+  let mergeOutcome = null;
+  if (result.mergeArgs) {
+    mergeOutcome = executeMergeWithRetry({
+      mergeArgs: result.mergeArgs,
+      decision: result.decision,
+      prNum,
+      repo,
+      headSha,
+      execGh,
+      sleepFn,
+      retryDelaysMs,
+    });
+  }
+  return { ...result, polls: polls + 1, mergeOutcome };
+}
+
 function main(argv) {
   const [cmd, prNum, headSha, selfCheckName = ''] = argv;
   if (cmd !== 'check-and-merge' || !prNum || !headSha) {
@@ -638,11 +850,25 @@ function main(argv) {
     return 2;
   }
 
-  const { decision, mergeArgs } = evaluateLivePrAutoMerge({ repo, prNum, headSha, selfCheckName });
-  console.log(JSON.stringify(decision, null, 2));
-  if (mergeArgs) {
-    gh(mergeArgs);
+  const { decision, mergeOutcome } = runCheckAndMerge({ repo, prNum, headSha, selfCheckName });
+  if (mergeOutcome) {
+    process.stderr.write(
+      `auto-merge-gate: outcome=${mergeOutcome.outcome} merged=${Boolean(mergeOutcome.merged)} queued=${Boolean(mergeOutcome.queued)} attempts=${mergeOutcome.attempts}\n`,
+    );
   }
+  const output = mergeOutcome
+    ? {
+        ...decision,
+        mergeOutcome: {
+          status: mergeOutcome.status,
+          outcome: mergeOutcome.outcome,
+          merged: Boolean(mergeOutcome.merged),
+          queued: Boolean(mergeOutcome.queued),
+          attempts: mergeOutcome.attempts,
+        },
+      }
+    : decision;
+  console.log(JSON.stringify(output, null, 2));
   return 0;
 }
 

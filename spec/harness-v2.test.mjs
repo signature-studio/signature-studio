@@ -33,7 +33,9 @@ import {
   detectLayer,
   extractFailedSummaries,
   extractReviewFeedback,
+  formatFailingCheckRunsSummary,
   formatPrReviewExcerpt,
+  isCleanMergeEligible,
   isValidModelRef,
   routeTask,
   shouldGenerateHandoff,
@@ -81,20 +83,24 @@ import {
   CHECK_TIER0,
   CHECK_VERIFY_DEPENDABOT_ENGINE,
   ENGINE_E2E_CHECKS,
+  FAST_SETTLING_CHECKS,
   REVIEW_BOT_LOGIN,
   buildMergeCommandArgs,
   dependabotExternalWorkflows,
   detectPrScope,
   evaluateAutoMerge,
+  executeMergeWithRetry,
   extractEnforcedBranchChecks,
   filterDependabotExternalRuns,
   isCancelledMatrixPlaceholderCheck,
   isCodeQlCheck,
   isDependabotAllowedFiles,
   isDependabotPr,
+  isFastSettlingWait,
   isNonBlockingPreviewCheck,
   isTrustedHumanActor,
   matchesDependabotRunTitle,
+  runCheckAndMerge,
   selectDependabotExternalRunJobs,
   summarizeReviews,
   touchesProtectedHarness,
@@ -140,6 +146,7 @@ import {
   attachLiveOpenBlockers,
   buildDecomposePrompt,
   buildPmPrompt,
+  buildRetryPrompt,
   charNgrams,
   checkBudget,
   clipInstructionsTail,
@@ -7556,5 +7563,207 @@ test('report-worker-attempt.sh: handles flat single-artifact, multi-artifact sub
       REVIEW_RES: 'success',
     });
     assert.match(okCalls[0].body, /^<!-- harness-v2:attempt:pr-opened tier=slow -->/);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('Wave 2A P0-2: auto-merge-gate settle loop and merge retry/race/clean-status fallback', () => {
+  const headSha = 'a'.repeat(40), repoName = 'signature-studio/signature-studio';
+  const basePr = { number: 1640, state: 'open', draft: false, user: { login: WORKER_BOT_LOGIN }, head: { ref: 'agent/issue-1640', sha: headSha, repo: { full_name: repoName } }, base: { ref: 'main', repo: { full_name: repoName } }, labels: [], mergeQueueEntry: null };
+  const okRun = (name, id = 1) => ({ id, name, status: 'completed', conclusion: 'success' });
+  const approvedReview = [{ id: 1, state: 'APPROVED', commit_id: headSha, user: { login: REVIEW_BOT_LOGIN } }];
+  const appGreen = [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), ...APP_E2E_CHECKS.map((n, i) => okRun(n, i + 10))];
+  const mqRules = extractEnforcedBranchChecks([
+    { type: 'code_scanning', parameters: { code_scanning_tools: [{ tool: 'CodeQL' }] } },
+    { type: 'merge_queue', parameters: { merge_method: 'MERGE', grouping_strategy: 'HEADGREEN' } },
+    { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Merge Gate (app-ci)' }] } },
+  ]);
+
+  assert.equal(FAST_SETTLING_CHECKS.has('Merge Gate (app-ci)') && FAST_SETTLING_CHECKS.has('Submit LLM Review Verdict'), true);
+  const waitMergeGate = evaluateAutoMerge({ pr: basePr, files: ['app/src/main.ts'], reviews: approvedReview, checkRuns: [...appGreen, okRun('CodeQL', 99)], enforcedChecks: mqRules });
+  const waitLongE2e = evaluateAutoMerge({ pr: basePr, files: ['app/src/main.ts'], reviews: approvedReview, checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), { id: 10, name: APP_E2E_CHECKS[0], status: 'in_progress', conclusion: null }], enforcedChecks: mqRules });
+  const waitReviewLag = evaluateAutoMerge({ pr: basePr, files: ['app/src/main.ts'], reviews: [], checkRuns: [...appGreen, { id: 30, name: 'Submit LLM Review Verdict', status: 'in_progress', conclusion: null }], enforcedChecks: mqRules });
+  const waitReviewBusy = evaluateAutoMerge({ pr: basePr, files: ['app/src/main.ts'], reviews: [], checkRuns: [okRun(CHECK_TIER0, 1), okRun(CHECK_LLM_REVIEW, 2), { id: 10, name: APP_E2E_CHECKS[0], status: 'in_progress', conclusion: null }], enforcedChecks: mqRules });
+  const waitLookup = evaluateAutoMerge({ pr: basePr, files: ['app/src/main.ts'], reviews: approvedReview, checkRuns: [...appGreen, okRun('Merge Gate (app-ci)', 30), okRun('CodeQL', 99)], enforcedChecks: null });
+  assert.deepEqual([waitMergeGate, waitLongE2e, waitReviewLag, waitReviewBusy, waitLookup].map(isFastSettlingWait), [true, false, true, false, true]);
+
+  let now = 0, evalCount = 0; const sleeps = [], mergeCalls = [];
+  const fakeSleep = (ms) => { sleeps.push(ms); now += ms; };
+  const settled = runCheckAndMerge({
+    repo: repoName, prNum: 1640, headSha, sleepFn: fakeSleep, nowFn: () => now,
+    evaluate: () => (++evalCount < 3 ? { decision: waitMergeGate, mergeArgs: null } : { decision: { action: 'merge-now', reason: 'ready', hasMergeQueue: true }, mergeArgs: buildMergeCommandArgs({ prNum: 1640, repo: repoName, headSha, action: 'merge-now', hasMergeQueue: true }) }),
+    execGh: (args) => { mergeCalls.push(args); return ''; },
+  });
+  assert.deepEqual([settled.polls, sleeps, mergeCalls.length], [3, [5000, 10000], 1]);
+  sleeps.length = 0;
+  assert.deepEqual([runCheckAndMerge({ repo: repoName, prNum: 1640, headSha, evaluate: () => ({ decision: waitLongE2e, mergeArgs: null }), sleepFn: fakeSleep, nowFn: () => now }).polls, sleeps.length], [1, 0]);
+
+  const autoArgs = ['pr', 'merge', '1640', '--repo', repoName, '--auto', '--merge', '--match-head-commit', headSha];
+  const retrySleeps = []; let tries = 0;
+  const retried = executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: true }, prNum: 1640, repo: repoName, headSha, execGh: () => { if (++tries < 3) throw new Error('HTTP 502 Bad Gateway'); return ''; }, sleepFn: (ms) => retrySleeps.push(ms) });
+  assert.deepEqual([retried.ok, retried.merged, retried.queued, retried.status, retried.attempts, retrySleeps], [true, false, true, 'queued-or-armed', 3, [3000, 6000]]);
+  const directMerged = executeMergeWithRetry({ mergeArgs: ['pr', 'merge', '1640', '--repo', repoName, '--merge', '--match-head-commit', headSha], decision: { hasMergeQueue: false }, prNum: 1640, repo: repoName, headSha, execGh: () => '', sleepFn: () => {} });
+  assert.deepEqual([directMerged.ok, directMerged.merged, directMerged.queued, directMerged.status], [true, true, false, 'merged']);
+  const alreadyMerged = executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: true }, prNum: 1640, repo: repoName, headSha, execGh: () => { throw new Error('Pull request is already merged'); }, sleepFn: () => { throw new Error('no sleep'); } });
+  assert.deepEqual([alreadyMerged.ok, alreadyMerged.merged, alreadyMerged.queued, alreadyMerged.status], [true, true, false, 'already-merged']);
+  for (const queuedMsg of ['Pull request is already in the merge queue', 'Auto-merge is already enabled']) {
+    const r = executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: true }, prNum: 1640, repo: repoName, headSha, execGh: () => { throw new Error(queuedMsg); }, sleepFn: () => { throw new Error('no sleep'); } });
+    assert.deepEqual([r.ok, r.merged, r.queued, r.status], [true, false, true, 'already-queued-or-armed']);
+  }
+  for (const staleMsg of ['Pull request is not open', 'Head commit aaa does not match bbb']) {
+    const r = executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: true }, prNum: 1640, repo: repoName, headSha, execGh: () => { throw new Error(staleMsg); }, sleepFn: () => { throw new Error('no sleep'); } });
+    assert.deepEqual([r.ok, r.merged, r.queued, r.status], [true, false, false, 'skipped-stale-race']);
+  }
+  assert.throws(() => executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: true }, prNum: 1640, repo: repoName, headSha, execGh: () => { throw new Error('required check context does not match'); }, sleepFn: () => {}, retryDelaysMs: [1] }), /required check context does not match/);
+  const fbCalls = [];
+  const fbRes = executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: false }, prNum: 1640, repo: repoName, headSha, execGh: (a) => { fbCalls.push(a); if (a.includes('--auto')) throw new Error('GraphQL: Pull request is in clean status'); return ''; }, sleepFn: () => {} });
+  assert.deepEqual([fbRes.status, fbRes.merged, fbRes.queued, fbCalls.length, fbCalls[1].includes('--auto')], ['merged-direct-fallback', true, false, 2, false]);
+});
+
+test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triage retry/replenish, clean_merge & CI check-runs handoff', () => {
+  const nowMs = Date.parse('2026-12-05T00:00:00Z');
+  const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN }, bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN }, humanUser = { type: 'User', login: 'pycabbage' };
+
+  const retryPrompt = buildRetryPrompt({ originalPrompt: 'Original PM prompt', priorOutput: '{"action":"create"}', validationError: 'retired legacy naming' });
+  assert.match(retryPrompt, /Corrective Retry \(Attempt 2 of 2[\s\S]*retired legacy naming/);
+
+  const bridgeCiBreaker = { user: bridgeUser, created_at: '2026-12-04T23:00:00Z', body: `${CIRCUIT_BREAKER_MARKER} Halted after 2 CI failure retries (latest sha aaaaaaaaaaaa).` };
+  const workerInfraBreaker = { user: workerUser, created_at: '2026-12-04T23:00:00Z', body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (2 infra/open-pr failures reached limit (2)).` };
+  const substantiveBreaker = { user: workerUser, created_at: '2026-12-04T23:00:00Z', body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (OPENCODE_MODEL_SLOW single-shot failed (1 >= 1)).` };
+  assert.deepEqual([isSubstantiveBreakerComment(bridgeCiBreaker), isSubstantiveBreakerComment(workerInfraBreaker), isSubstantiveBreakerComment(substantiveBreaker)], [false, false, true]);
+
+  const starvedBoard = [
+    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [], circuitBroken: true },
+    { number: 1604, title: 'Generators wave 1', body: 'lift/plugins/sytrus/plugin.tsv', openBlockers: [1599], circuitBroken: false },
+  ];
+  const nonStarvedBoard = [...starvedBoard, { number: 1620, title: 'Runnable task', body: '', openBlockers: [], circuitBroken: false }];
+  const truncatedBoard = [...starvedBoard, { number: 1621, title: 'Unverified task', body: '', openBlockers: [], circuitBroken: false, commentsTruncated: true }];
+  const subTarget = { number: 1599, node_id: 'I_1599', title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', state: 'open', pull_request: false, issueType: 'Task', user: humanUser, breakerComment: substantiveBreaker, comments: [substantiveBreaker], openBlockers: [], blockingDependents: [1604] };
+  assert.equal(checkBudget({ openIssues: starvedBoard, decomposeTarget: { ...subTarget, breakerComment: bridgeCiBreaker, comments: [bridgeCiBreaker] }, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: starvedBoard, decomposeTarget: { ...subTarget, breakerComment: workerInfraBreaker, comments: [workerInfraBreaker] }, nowMs }).allow, false);
+  const subStarvedBud = checkBudget({ openIssues: starvedBoard, decomposeTarget: subTarget, nowMs });
+  assert.deepEqual([subStarvedBud.allow, subStarvedBud.mode, subStarvedBud.canReplenish, subStarvedBud.remainingSlots], [true, 'decompose', true, 1]);
+  assert.equal(checkBudget({ openIssues: truncatedBoard, decomposeTarget: subTarget, nowMs }).canReplenish, false);
+  assert.match(buildPmPrompt({ snapshot: { openIssues: starvedBoard, closedIssues: [], openPrs: [], decomposeTarget: subTarget } }), /Queue starvation fallback/);
+
+  const unblockedIssue = { title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化（Fruity dB Meter〜Transient Processor）', size: 'XL', blocked_by: [], body: '## 対象\n- lift/plugins/gross-beat/plugin.tsv\n- inputs/plugin-classes.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" gross-beat\n```' };
+  const hotCollideIssue = { title: '内蔵エフェクト第 2 段 16 件の登録テーブル拡張タスク', size: 'L', blocked_by: [], body: '## 対象\n- lift/crates/ss-build/src/plugins.rs\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```' };
+  const validRep = validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Sub starvation fallback', issues: [unblockedIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs });
+  assert.deepEqual([validRep.ok, validRep.mode, validRep.issues.length], [true, 'replenish', 1]);
+  assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Hot collide', issues: [hotCollideIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
+  assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Not starved', issues: [unblockedIssue] }, { openIssues: nonStarvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
+  assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Truncated unverified', issues: [unblockedIssue] }, { openIssues: truncatedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
+
+  const mockProject = () => ({ id: 'PVT_3', fields: { nodes: [{ id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] }, { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) }] } });
+  const baseDeps = { triggerEvent: 'issue_comment', triggerIssueNum: '1599', repoRoot: repo, nowMs: () => nowMs, fetchOpenPrs: () => [], fetchRecentIssues24h: () => [], fetchProject: mockProject, fetchIssue: () => ({ number: 1599, node_id: 'I_1599', title: subTarget.title, body: subTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }), fetchIssueComments: () => [substantiveBreaker], fetchIssueBlockers: () => [], fetchIssueBlocking: () => [] };
+  const repComments = [];
+  const appliedRep = applyPlan('signature-studio/signature-studio', validRep, {
+    ...baseDeps, fetchOpenIssues: () => starvedBoard,
+    createIssue: (_r, payload) => ({ number: 1710, id: 91710, node_id: 'I_1710', ...payload }),
+    attachBlocker: () => { throw new Error('replenish must NOT attach blockers'); },
+    postIssueComment: (_r, n, body) => { repComments.push({ n, body }); },
+    addProjectItem: (_p, nodeId) => `PVTI_${nodeId}`, setProjectField: () => {},
+  });
+  assert.deepEqual([appliedRep.applied[0].status, appliedRep.replenished], ['Ready', { triggerIssue: 1599, created: 1710 }]);
+  assert.equal(repComments.length, 1);
+  assert.match(repComments[0].body, /^<!-- harness-v2:pm-replenished issue=#1710 -->/);
+  assert.equal(repComments[0].body.includes('pm-decomposed'), false);
+  // Once replenished, MAX_DECOMPOSE_PER_ISSUE blocks a second decompose/replenish on the same trigger Issue
+  const alreadyReplenishedTarget = { ...subTarget, comments: [substantiveBreaker, { user: workerUser, body: repComments[0].body }] };
+  assert.equal(checkBudget({ openIssues: starvedBoard, decomposeTarget: alreadyReplenishedTarget, nowMs }).allow, false);
+  assert.equal(applyPlan('signature-studio/signature-studio', validRep, { ...baseDeps, fetchOpenIssues: () => nonStarvedBoard, createIssue: () => { throw new Error('no create'); } }).applied.length, 0);
+
+  const reviewBot = { type: 'Bot', login: REVIEW_BOT_LOGIN };
+  const mcComments = [{ user: bridgeUser, body: MERGE_CONFLICT_MARKER }];
+  assert.deepEqual([
+    isCleanMergeEligible(mcComments),
+    isCleanMergeEligible(mcComments, [{ id: 1, user: reviewBot, state: 'APPROVED', body: 'ok' }], [{ id: 1, name: CHECK_TIER0, status: 'completed', conclusion: 'success' }]),
+    isCleanMergeEligible(mcComments, [{ id: 2, user: reviewBot, state: 'CHANGES_REQUESTED', body: 'Fix bug' }], []),
+    isCleanMergeEligible(mcComments, [{ id: 3, user: reviewBot, state: 'CHANGES_REQUESTED', body: '' }], []),
+    isCleanMergeEligible(mcComments, [], [{ id: 4, name: CHECK_TIER0, status: 'completed', conclusion: 'failure' }]),
+    isCleanMergeEligible([...mcComments, { user: reviewBot, body: '<!-- harness-v2:llm-review:changes-requested --> PR #1 (aaaaaaa): fix' }]),
+    isCleanMergeEligible([{ user: bridgeUser, body: MERGE_CONFLICT_MARKER }, { user: bridgeUser, body: MERGE_CONFLICT_MARKER }]),
+    isCleanMergeEligible([{ user: bridgeUser, body: '<!-- project-bridge:run:retry -->' }]),
+  ], [true, true, false, false, false, false, false, false]);
+  const chkSummary = formatFailingCheckRunsSummary([
+    { id: 1, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/1/job/1', output: { title: 'E2E failed', summary: '\x1b[31mboom\x1b[0m <!-- inject --> ghp_SECRETTOKEN1234567890' } },
+    { id: 2, name: 'Auto-Merge Gate (app-ci)', status: 'completed', conclusion: 'failure' },
+    { id: 3, name: 'Deploy PR Worker Preview', status: 'completed', conclusion: 'failure' },
+    { id: 4, name: 'CodeQL', status: 'completed', conclusion: 'timed_out' },
+  ], { prNum: '1640', headSha: 'a'.repeat(40) });
+  for (const re of [/Tier-1 E2E \(smoke-dpr1\)/, /CodeQL/, /\[REDACTED_TOKEN\]/]) assert.match(chkSummary, re);
+  for (const bad of ['Auto-Merge Gate', 'Deploy PR Worker Preview', '<!--']) assert.equal(chkSummary.includes(bad), false);
+
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave2a-'));
+  try {
+    const binDir = path.join(tmp, 'bin'), ghLog = path.join(tmp, 'gh.jsonl'), failFlag = path.join(tmp, 'fail1');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'gh'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]==='api'&&a.some(x=>x.includes('/comments')))process.stdout.write(process.env.MOCK_COMMENTS_JSON||'[]');else if(a[0]==='pr'&&a[1]==='list')process.stdout.write(process.env.MOCK_PR_INFO||'');else if(a[0]==='api'&&a.some(x=>x.includes('/check-runs'))){if(process.env.MOCK_CHECK_RUNS_FAIL)process.exit(1);process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON||'{"check_runs":[]}');}else if(a[0]==='api'&&a.some(x=>x.includes('/reviews')))process.stdout.write(process.env.MOCK_REVIEWS_JSON||'[]');else if(a[0]==='issue'&&a[1]==='comment'&&process.env.FAIL1&&!fs.existsSync(process.env.FAIL1)){fs.writeFileSync(process.env.FAIL1,'1');process.exit(1);}\n`, { mode: 0o755 });
+
+    const repEnv = { PATH: `${binDir}:${process.env.PATH}`, GH_LOG_FILE: ghLog, FAIL1: failFlag, RUNNER_TEMP: path.join(tmp, 'rt1'), GH_REPO: 'signature-studio/signature-studio', RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/999', SELECT_RES: 'failure', EVENT_ISSUE: '1640', WORKER_RES: 'skipped', PR_RES: 'skipped', REVIEW_RES: 'skipped', MOCK_COMMENTS_JSON: JSON.stringify([{ user: bridgeUser, body: '<!-- project-bridge:run -->' }, { user: workerUser, body: '<!-- harness-v2:status:in-progress --> Worker started (attempt 2, tier slow).' }]) };
+    fs.mkdirSync(repEnv.RUNNER_TEMP, { recursive: true });
+    assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: repEnv, encoding: 'utf8' }).status, 0);
+    const posted = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment');
+    assert.equal(posted.length, 2);
+    assert.match(posted[1][posted[1].indexOf('--body') + 1], /^<!-- harness-v2:attempt:failed tier=slow stage=infra -->/);
+
+    // Idempotent retry: if attempt 1 landed on GitHub (lost HTTP response), retry checks comments for RUN_URL and does NOT double-post
+    const lostFlag = path.join(tmp, 'lost1');
+    fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(path.join(binDir, 'gh-lost'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]==='api'&&a.some(x=>x.includes('/comments'))){const c=fs.existsSync(process.env.LOST1)?[{user:{type:'Bot',login:'oc-worker-for-signature-studio[bot]'},body:'<!-- harness-v2:attempt:failed tier=primary stage=infra --> Run: '+process.env.RUN_URL}]:[];process.stdout.write(JSON.stringify(c));}else if(a[0]==='issue'&&a[1]==='comment'){fs.writeFileSync(process.env.LOST1,'1');process.exit(1);}\n`, { mode: 0o755 });
+    fs.renameSync(path.join(binDir, 'gh'), path.join(binDir, 'gh-orig'));
+    fs.renameSync(path.join(binDir, 'gh-lost'), path.join(binDir, 'gh'));
+    assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: { ...repEnv, LOST1: lostFlag, SELECT_RES: 'success', CLAIMED: '[1640]', ROUTES_JSON: '{"1640":{"tier":"primary"}}', WORKER_RES: 'failure' }, encoding: 'utf8' }).status, 0);
+    assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment').length, 1, 'idempotent retry must not double-post after lost HTTP response');
+    fs.renameSync(path.join(binDir, 'gh-orig'), path.join(binDir, 'gh'));
+
+    // Read failure on idempotent retry MUST fail closed without blindly re-POSTing (never double-posts when GET /comments fails)
+    fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(path.join(binDir, 'gh-readfail'), `#!${process.execPath}\nconst fs=require('node:fs'),a=process.argv.slice(2);fs.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]==='api'&&a.some(x=>x.includes('/comments')))process.exit(1);else if(a[0]==='issue'&&a[1]==='comment')process.exit(1);\n`, { mode: 0o755 });
+    fs.renameSync(path.join(binDir, 'gh'), path.join(binDir, 'gh-orig2'));
+    fs.renameSync(path.join(binDir, 'gh-readfail'), path.join(binDir, 'gh'));
+    assert.notEqual(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: { ...repEnv, SELECT_RES: 'success', CLAIMED: '[1640]', ROUTES_JSON: '{"1640":{"tier":"primary"}}', WORKER_RES: 'failure' }, encoding: 'utf8' }).status, 0);
+    assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment').length, 1, 'read failure on retry must NOT blindly re-POST');
+    fs.renameSync(path.join(binDir, 'gh-orig2'), path.join(binDir, 'gh'));
+
+    fs.writeFileSync(ghLog, '');
+    assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: { ...repEnv, FAIL1: '', MOCK_COMMENTS_JSON: JSON.stringify([{ user: bridgeUser, body: '<!-- project-bridge:run -->' }, { user: workerUser, body: `${CIRCUIT_BREAKER_MARKER} tripped` }]) }, encoding: 'utf8' }).status, 0);
+    assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment').length, 0);
+
+    const ghOut = path.join(tmp, 'gh-out.txt'), rtPrep = path.join(tmp, 'rt-prep'); fs.mkdirSync(rtPrep, { recursive: true });
+    const [originDir, seedDir, workDir] = ['origin.git', 'seed', 'work'].map((d) => path.join(tmp, d));
+    const { env: gitEnv, g } = mkIsoGit({ PATH: `${binDir}:${process.env.PATH}`, GH_LOG_FILE: ghLog, RUNNER_TEMP: rtPrep, GH_REPO: 'signature-studio/signature-studio', GITHUB_OUTPUT: ghOut });
+    fs.mkdirSync(originDir, { recursive: true }); g(originDir, 'init', '--bare', '-b', 'main'); g(tmp, 'clone', originDir, seedDir);
+    g(seedDir, 'config', 'user.name', 't'); g(seedDir, 'config', 'user.email', 't@e');
+    fs.mkdirSync(path.join(seedDir, 'tools/harness-v2'), { recursive: true });
+    for (const f of ['prepare-worker-branch.sh', 'model-router.mjs', 'auto-merge-gate.mjs', 'constants.mjs', 'opencode-v2.jsonc']) fs.copyFileSync(path.join(repo, 'tools/harness-v2', f), path.join(seedDir, 'tools/harness-v2', f));
+    fs.writeFileSync(path.join(seedDir, '.gitignore'), '.handoff.md\n'); fs.writeFileSync(path.join(seedDir, 'a.txt'), 'base\n');
+    g(seedDir, 'add', '-A'); g(seedDir, 'commit', '--no-gpg-sign', '-m', 'base'); g(seedDir, 'push', 'origin', 'main');
+    g(seedDir, 'checkout', '-b', 'agent/issue-77'); fs.writeFileSync(path.join(seedDir, 'b.txt'), 'worker\n');
+    g(seedDir, 'add', '-A'); g(seedDir, 'commit', '--no-gpg-sign', '-m', 'worker'); const prSha = g(seedDir, 'rev-parse', 'HEAD'); g(seedDir, 'push', 'origin', 'agent/issue-77');
+    g(seedDir, 'checkout', 'main'); fs.writeFileSync(path.join(seedDir, 'c.txt'), 'main\n');
+    g(seedDir, 'add', '-A'); g(seedDir, 'commit', '--no-gpg-sign', '-m', 'main'); g(seedDir, 'push', 'origin', 'main');
+    g(tmp, 'clone', originDir, workDir);
+
+    fs.writeFileSync(path.join(rtPrep, 'comments.json'), JSON.stringify([{ user: bridgeUser, body: MERGE_CONFLICT_MARKER }]));
+    fs.writeFileSync(path.join(workDir, '.handoff.md'), 'stale\n');
+    assert.equal(spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '77', 'main', 'primary', '0'], { cwd: workDir, env: gitEnv, encoding: 'utf8' }).status, 0);
+    assert.match(fs.readFileSync(ghOut, 'utf8'), /clean_merge=true/);
+    assert.equal(fs.existsSync(path.join(workDir, '.handoff.md')), false, 'clean_merge=true must not leave untracked .handoff.md for judge.sh');
+
+    // Pending CHANGES_REQUESTED review OR failing check-run fetch MUST disable clean_merge and generate .handoff.md
+    fs.writeFileSync(ghOut, ''); fs.rmSync(path.join(workDir, '.handoff.md'), { force: true });
+    assert.equal(spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '77', 'main', 'primary', '0'], { cwd: workDir, env: { ...gitEnv, MOCK_PR_INFO: `1640\t${prSha}\n`, MOCK_REVIEWS_JSON: JSON.stringify([{ id: 5, user: reviewBot, state: 'CHANGES_REQUESTED', body: 'Address pending feedback' }]) }, encoding: 'utf8' }).status, 0);
+    assert.match(fs.readFileSync(ghOut, 'utf8'), /clean_merge=false/);
+    assert.match(fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8'), /Address pending feedback/);
+
+    fs.writeFileSync(ghOut, ''); fs.rmSync(path.join(workDir, '.handoff.md'), { force: true });
+    assert.equal(spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '77', 'main', 'primary', '0'], { cwd: workDir, env: { ...gitEnv, MOCK_PR_INFO: `1640\t${prSha}\n`, MOCK_CHECK_RUNS_FAIL: '1' }, encoding: 'utf8' }).status, 0);
+    assert.match(fs.readFileSync(ghOut, 'utf8'), /clean_merge=false/);
+
+    fs.writeFileSync(ghOut, ''); fs.rmSync(path.join(workDir, '.handoff.md'), { force: true });
+    fs.writeFileSync(path.join(rtPrep, 'comments.json'), JSON.stringify([{ user: bridgeUser, body: `<!-- project-bridge:run:ci-failure sha=${prSha} -->` }]));
+    assert.equal(spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '77', 'main', 'primary', '0'], { cwd: workDir, env: { ...gitEnv, MOCK_PR_INFO: `1640\t${prSha}\n`, MOCK_CHECK_RUNS_JSON: JSON.stringify({ check_runs: [{ id: 10, name: 'Tier-1 Perf Gate (L-105)', status: 'completed', conclusion: 'failure', output: { title: 'P2 regression', summary: 'fps dropped below threshold' } }] }) }, encoding: 'utf8' }).status, 0);
+    assert.match(fs.readFileSync(ghOut, 'utf8'), /clean_merge=false/);
+    assert.match(fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8'), /Failing CI check runs on PR #1640[\s\S]*Tier-1 Perf Gate \(L-105\)[\s\S]*fps dropped below threshold/);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

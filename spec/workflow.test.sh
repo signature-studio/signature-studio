@@ -100,7 +100,7 @@ print(len(bad))
 ' "$top")" 0
 
 # 4. Guard scan passes across all workflows, actions.lock, composite actions, guards, harness-v2, docs
-ok "guard/scan.sh clean across Harness V2" "$(cd "$top" && bash guard/scan.sh .github/workflows/*.yml .github/workflows/actions.lock .github/actions/*/action.yml guard/*.sh tools/harness-v2/* tools/harness-v2/.textlintrc.json docs/HARNESS_V2.md >/dev/null 2>&1; echo $?)" 0
+ok "guard/scan.sh clean across Harness V2" "$(cd "$top" && bash guard/scan.sh .github/workflows/*.yml .github/workflows/actions.lock .github/actions/*/action.yml guard/*.sh tools/harness-v2/* tools/harness-v2/.textlintrc.json AGENTS.md docs/HARNESS_V2.md pm-work/AGENTS.md pm-work/README.md pm-work/ledger/instructions.tsv >/dev/null 2>&1; echo $?)" 0
 
 # 5. Security isolation in agent-v2.yml: worker has ZERO GH_APP_* secrets, ZERO push to main, L-113 2-model policy
 AJ=$T/agent-v2.yml.json
@@ -307,8 +307,51 @@ ok "L-110 auto-merge-gate CHECK_* constants match workflow job names" "$(
 )" true
 ok "pm-triage: event-driven issues/PR closed + substantive circuit-breaker issue_comment only, pm-plan has ZERO GH_APP_/job-GH_TOKEN, state=all 24h cap, read-only config + auth scrub" \
   "$(jq -r '[((.on | keys | sort) == ["issue_comment","issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
-ok "pm-triage: suppresses double-firing on linked-issue PR merges, fetches 100-closed-issue dedupe window, and restricts issue_comment strictly to substantive worker circuit-breakers (L-115)" \
-  "$(jq -r '[((.jobs["pm-plan"].if // "") | contains("agent/issue-") and contains("closes #") and contains("fixes #") and contains("resolves #") and contains("issue_comment") and contains("oc-worker-for-signature-studio[bot]") and contains("<!-- harness-v2:circuit-breaker -->") and contains("!contains(github.event.comment.body, '\''infra/open-pr failures'\'')")), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("collect-open") and contains("closingIssuesReferences") and contains("triggerPr") and contains("collect-decompose") and contains("decomposeTarget") and contains("issues(states:CLOSED,first:100")), ([.jobs[].steps[] | select((.run // "") | contains("${{"))] | length == 0), ([.jobs["pm-apply"].steps[] | select((.run // "") | contains("pm-triage.mjs apply")) | (.env.TRIGGER_EVENT == "${{ github.event_name }}") and (.env.TRIGGER_ISSUE_NUM == "${{ github.event.issue.number }}")] | (length == 1) and all)] | all' "$PMJ")" true
+ok "pm-triage: suppresses double-firing on linked-issue PR merges, fetches 100-closed-issue dedupe window, isolates noop/breaker concurrency, wires 1-shot validate retry, and restricts issue_comment strictly to substantive worker circuit-breakers (L-115)" \
+  "$(jq -r '[((.concurrency.group // "") | contains("pm-triage-breaker-") and contains("pm-triage-singleton") and contains("pm-triage-noop-") and contains("!contains(github.event.comment.body, '\''infra/open-pr failures'\'')")), (.jobs["pm-plan"]["timeout-minutes"] >= 20), (.jobs["pm-apply"].concurrency.group == "pm-apply-singleton" and .jobs["pm-apply"].concurrency["cancel-in-progress"] == false), ((.jobs["pm-plan"].if // "") | contains("agent/issue-") and contains("closes #") and contains("fixes #") and contains("resolves #") and contains("issue_comment") and contains("oc-worker-for-signature-studio[bot]") and contains("<!-- harness-v2:circuit-breaker -->") and contains("!contains(github.event.comment.body, '\''infra/open-pr failures'\'')")), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("collect-open") and contains("closingIssuesReferences") and contains("triggerPr") and contains("collect-decompose") and contains("decomposeTarget") and contains("issues(states:CLOSED,first:100") and contains("build-retry-prompt") and contains("for _t in 1 2")), ([.jobs[].steps[] | select((.run // "") | contains("${{"))] | length == 0), ([.jobs["pm-apply"].steps[] | select((.run // "") | contains("pm-triage.mjs apply")) | (.env.TRIGGER_EVENT == "${{ github.event_name }}") and (.env.TRIGGER_ISSUE_NUM == "${{ github.event.issue.number }}")] | (length == 1) and all)] | all' "$PMJ")" true
+ok "Wave 2A event-chain hardening: agent-v2 noop concurrency + checks:read + run-select-and-route.sh + report fallback + clean_merge + idempotent retries" "$(
+  rsr="$top/tools/harness-v2/run-select-and-route.sh"
+  jq_ok=$(jq -s -r '
+    .[0] as $ag | .[1] as $pr | .[2] as $so |
+    [
+      (($ag.concurrency.group // "") | contains("agent-v2-noop-") and contains("oc-bridge-for-signature-studio[bot]") and contains("<!-- project-bridge:run")),
+      ($ag.jobs.worker.permissions.checks == "read"),
+      ([$ag.jobs["select-and-route"].steps[] | select(.id == "route") | (.run | contains("mint-app-token.sh") and contains("bash tools/harness-v2/run-select-and-route.sh"))] | (length == 1) and all),
+      ([$ag.jobs.worker.steps[] | select(.uses == "$/.github/actions/setup-opencode" or .id == "agent" or ((.run // "") | contains("write-worker-config"))) | (.if == "steps.branch.outputs.clean_merge != '\''true'\''")] | (length == 3) and all),
+      (($ag.jobs.report.if // "") | contains("needs.select-and-route.result == '\''failure'\''") and contains("needs.select-and-route.result == '\''cancelled'\''") and contains("<!-- project-bridge:run")),
+      ($ag.jobs.report.env.SELECT_RES == "${{ needs.select-and-route.result }}" and $ag.jobs.report.env.EVENT_ISSUE == "${{ github.event.issue.number }}"),
+      ([$pr.jobs["submit-review"].steps[] | (.run // "") | select(contains("/reviews")) | contains("--retry 4") and contains("for _a in 1 2 3") and contains("pulls/$PR_NUMBER/reviews?per_page=100") and contains("continue;")] | (length == 1) and all),
+      ([$so.runs.steps[] | (.run // "") | select(contains("curl")) | contains("--retry 4")] | (length == 2) and all)
+    ] | all
+  ' "$AJ" "$PRJ" "$T/act-setup-opencode.json")
+  [ "$jq_ok" = "true" ] && [ -x "$rsr" ] && bash -n "$rsr" \
+    && ! grep -vE '^[[:space:]]*#' "$rsr" | grep -qE 'github\.token|GITHUB_TOKEN' \
+    && grep -qF -- '--retry 4' "$top/tools/harness-v2/mint-app-token.sh" \
+    && grep -qF 'post_comment_idempotent' "$rsr" \
+    && grep -qF 'post_comment_idempotent' "$top/tools/harness-v2/report-worker-attempt.sh" \
+    && echo true || echo false
+)" true
+ok "L-116 operational constitution: pm-work/AGENTS.md, refreshed pm-work/README.md, AGENTS.md, docs/HARNESS_V2.md, instructions.tsv & normalized tools/e2e/README.md" "$(
+  pma="$top/pm-work/AGENTS.md"
+  pmr="$top/pm-work/README.md"
+  e2er="$top/tools/e2e/README.md"
+  [ -f "$pma" ] \
+    && grep -qF 'cf kv keys put agent_kill_switch --body on' "$pma" \
+    && grep -qF 'wrangler' "$pma" \
+    && grep -qF 'L-115' "$pma" \
+    && grep -qF 'L-116' "$pma" \
+    && grep -qF 'プロダクト' "$pma" \
+    && grep -qF 'pm-work/plan.md' "$pma" \
+    && ! grep -qF '旧計画(参考)' "$pmr" \
+    && grep -qF 'AGENTS.md' "$pmr" \
+    && grep -qF 'L-116' "$top/AGENTS.md" \
+    && grep -qF 'L-116' "$top/docs/HARNESS_V2.md" \
+    && grep -qE $'^L-116\t2026-12-04\t' "$top/pm-work/ledger/instructions.tsv" \
+    && grep -qF 'ss-Oz' "$e2er" \
+    && grep -qF 'ss-build bundle' "$e2er" \
+    && grep -qF 'inputs/installer-files.tsv' "$e2er" \
+    && echo true || echo false
+)" true
 for f in app-ci.yml engine-build.yml pr-review.yml; do
   ok "$f wires immutable ref:main auto-merge runner gated on agent/issue- or auto-merge label" \
     "$(jq -r '[(.jobs["auto-merge"].steps[0].with.ref == "main"), ([.jobs["auto-merge"].steps[] | select((.run // "") | contains("bash tools/harness-v2/run-auto-merge.sh"))] | length == 1), (.jobs["auto-merge"].if | contains("head.repo.full_name == github.repository") and contains("!github.event.pull_request.draft") and contains("agent/issue-") and contains("auto-merge"))] | all' "$T/$f.json")" true

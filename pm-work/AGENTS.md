@@ -1,0 +1,32 @@
+# pm-work/AGENTS.md — PM・ハーネス運用規律（L-116）
+
+このファイルは、Signature Studio のハーネス・GitHub Actions ワークフロー・`oc-bridge`（`pm-work/project-bridge/`）・PM 計画資料を保守・監視・改善する全エージェントが従う運用憲法です（ルートの `AGENTS.md` および `pm-work/ledger/instructions.tsv` `L-115`・`L-116` と併せて適用します）。
+
+## 1. キルスイッチ運用規律（必須・L-116）
+- ハーネス、GitHub Actions ワークフロー、Composite Action、または `pm-work/project-bridge/`（`oc-bridge`）の変更・デバッグ・設定確認に着手する**前に**、必ずローカルの `cf` CLI で `KILL_SWITCH_KV` の `agent_kill_switch` を `"on"` に切り替える（例: `cf kv keys put agent_kill_switch --body on`）。
+- 切り替え後、`GET /kill-switch` が `{"enabled":true}` を返すことを確認してから変更作業に入る。
+- `wrangler` CLI の実行は厳禁とし、Cloudflare のアカウント ID・KV Namespace ID（32 桁 16 進数）・ホスト名・ベンダー名を Git 管理ファイルへ一切記載しない（`L-005`・`L-006`・`L-032`）。
+- 関連するすべての修正 PR が Merge Queue 経由で `main` にマージされ、Cloudflare Workers Builds のデプロイおよび本番動作確認が完了するまで `agent_kill_switch` を `"on"` のまま維持する。
+- 全検証が完了した後にのみ `cf kv keys put agent_kill_switch --body off` で解除し、`GET /kill-switch` == `{"enabled":false}` および未着手・未ブロックタスクの自律起動を確認する。
+
+## 2. 厳格な非介入境界（プロダクトチケット不干渉・L-116）
+- ハーネス保守・監視担当エージェントは、**プロダクト開発チケットおよび作業者 PR に一切介入しない**。
+  - プロダクト Issue の作成・クローズ・本文編集・コメント投稿を行わない。
+  - GitHub Project `#3` のステータス・サイズ・依存関係を手動で変更しない。
+  - 作業者 PR（`agent/issue-*`）の編集・再実行コメント・手動マージ・手動リベースを行わない。
+- 業務範囲は **100% ハーネス、ワークフロー、Composite Action、`pm-work/project-bridge/`、E2E・計測ツール、ガード、テスト、および運用ドキュメント**（`pm-work/AGENTS.md`・`pm-work/README.md`・`AGENTS.md`・`docs/HARNESS_V2.md`・`pm-work/ledger/instructions.tsv`）の品質向上と監視のみに厳格限定する。
+
+## 3. イベントチェーン無デッドエンド原則と L-115 の遵守
+- Issue 作成 → 作業者実行（`agent-v2.yml`）→ PR 作成 → CI / CodeQL / LLM レビュー（`app-ci.yml`・`engine-build.yml`・`pr-review.yml`）→ Merge Queue → `main` マージ → 後続タスク起票・ブロック解除・スタック PR 更新（`pm-triage.yml`・`oc-bridge`・`restack-children`）の全遷移をイベント駆動で確実に連鎖させ、途切れや無言停止（デッドエンド）をゼロにする。
+- `L-115` を厳守し、停止中チケット・`In progress`・`In review`・`circuit-breaker` 状態を定期タイマーで再起動する仕組みは導入しない。定期実行は `oc-bridge` Workers 側の `scheduled()`（`*/2 * * * *`）による `KILL_SWITCH_KV` 監視および未着手・未ブロック `Backlog`/`Ready` タスクの起動のみに限定する（`In progress` は同時実行上限 6 の読み取り専用カウントのみ）。
+- 障害復旧（`select-and-route` 失敗時のフォールバック報告、自動マージの短時間反映待ち・再試行、`pm-triage` の検証失敗時 1 回リトライおよび枯渇時 `replenish`、Merge Queue 退去時の `clean_merge` 短絡、`ci-failure` チェック診断）はすべてイベント駆動かつ上限付き（fail-closed）で実装する。
+
+## 4. 継続的な改善 ↔ 監視ループ
+- 1 回の修正マージで完了とせず、本番の監視とハーネス改善を継続的に往復する。
+- 監視対象: GitHub Actions 実行履歴（`agent-v2`・`app-ci`・`engine-build`・`pr-review`・`pm-triage`・CodeQL）、Merge Queue、および `oc-bridge` の挙動とテレメトリ。
+- 失敗・フレーク・停滞・PM/作業者ハーネス欠陥を観測した場合は、プロダクトチケットへ手動介入せず、ただちにキルスイッチを `"on"` にして原因を特定し、テスト付きのハーネス修正 PR を投入して再発を恒久防止する。
+
+## 5. PM ドキュメント衛生
+- `pm-work/plan.md` が現行ロードマップの唯一の正本である（`L-033`）。
+- `pm-work/issue-drafts/`・`pm-work/findings/`・`pm-work/old-tasks/`・`pm-work/inputs/` は過去の調査・作業ログ（歴史的アーカイブ）であり、現在の `HEAD` の実コードと照合せずに内容や廃止済み旧識別子（`L-104` 違反の旧称等）を引用・転記してはならない。
+- 新規作成・更新するすべてのドキュメントおよびコードで、`guard/scan.sh` 指摘ゼロ・`L-104` 旧称ゼロ・現代の標準的な IT 用語（独自造語禁止）を維持する。
