@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { absoluteRect, childrenOfClass, parseDump, rootOf, subtree } from '../lib/dump.mjs';
-import { blackRegions, blackTiles, clipRect, decodePicture, regionHash } from '../lib/picture.mjs';
+import { blackRegions, blackTiles, changedPixels, clipRect, decodePicture, regionHash } from '../lib/picture.mjs';
 
 const TABLE = [
   'lid 14 at (0, 0) 3500x2124 style 0x94030000 alpha 0 key 000000 class "TFruityLoopsMainForm" title "FL Studio 2026"',
@@ -50,6 +50,14 @@ test('regionHash: the same pixels give the same hash, another pixel gives anothe
   assert.notEqual(regionHash(a, { x: 0, y: 0, w: 8, h: 8 }), regionHash(c, { x: 0, y: 0, w: 8, h: 8 }));
   assert.equal(regionHash(c, { x: 0, y: 0, w: 3, h: 8 }), regionHash(a, { x: 0, y: 0, w: 3, h: 8 }));
   assert.equal(clipRect(a, { x: 20, y: 20, w: 5, h: 5 }), null);
+});
+
+test('changedPixels counts the pixels of the rectangle whose RGB differs between two pictures (outside the rectangle is not counted)', () => {
+  const a = picture(8, 8, () => [10, 20, 30]);
+  const b = picture(8, 8, (x, y) => (x < 2 && y < 2 ? [0, 0, 0] : (x === 7 ? [1, 2, 3] : [10, 20, 30])));
+  assert.equal(changedPixels(a, b, { x: 0, y: 0, w: 8, h: 8 }), 4 + 8);
+  assert.equal(changedPixels(a, b, { x: 0, y: 0, w: 4, h: 4 }), 4);
+  assert.equal(changedPixels(a, b, { x: 20, y: 20, w: 5, h: 5 }), 0);
 });
 
 test('blackTiles counts the 64 x 64 tiles whose pixels are all 0 (a partial edge tile counts with its pixels)', () => {

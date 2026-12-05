@@ -66,15 +66,16 @@ test('the features of the repository have no duplicate ID (the hand-written and 
   assert.equal(new Set(features.map((f) => f.id)).size, features.length);
 });
 
-test('the Event editor value and close and the plugin picker value are covered by their scenarios (no expectFail mark, no unknown cover)', async () => {
+test('the Event editor value and close, the plugin picker value and the riff machine are covered by their scenarios (no expectFail mark, no unknown cover)', async () => {
   const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
   const scenarios = [];
-  for (const name of ['event-value', 'event-close', 'plugin-value']) {
+  for (const name of ['event-value', 'event-close', 'plugin-value', 'piano-riff']) {
     const file = path.join(repo, 'tools', 'e2e', 'scenarios', 'windows', `${name}.mjs`);
     const mod = await import(pathToFileURL(file).href);
     scenarios.push({ ...mod.default, ok: true, skipped: false });
   }
   const c = computeCoverage({ features, rows: [{ scenarios }] });
   assert.equal(c.unknownCovers, 0);
-  assert.equal(c.covered, 3);
+  assert.equal(c.covered, 4);
+  assert.ok(scenarios.find((s) => s.id === 'windows/piano-riff').covers.includes('windows/piano/riff'));
 });

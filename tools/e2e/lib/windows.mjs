@@ -2,10 +2,11 @@
 // window table (deskDumpBase64) and the picture's hash of a part of a window (pixelHashRegion). The places are the window table's rectangles plus the offsets inside a
 // window (guest px, measured on the 3840 x 2160 guest picture; the guest picture is the same size at every DPR).
 import { absoluteRect, childrenOfClass } from './dump.mjs';
-import { closeNew, newWindows, openLids, pixelHashRegion, waitGone, windowTable } from './common.mjs';
+import { closeNew, menuBarRect, menuLabelPlace, newWindows, openLids, openMenu, picture, pixelHashRegion, waitGone, windowTable } from './common.mjs';
 import { sleep } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
-import { ensurePianoRoll, pianoRollCentre, wheelAt } from './input.mjs';
+import { dropDown, ensurePianoRoll, findWin, pianoRollCentre, waitFor, wheelAt } from './input.mjs';
+import { changedPixels, regionHash } from './picture.mjs';
 
 export const RACK = 'TStepSeqForm';
 export const PLAYLIST = 'TEventEditForm';
@@ -15,7 +16,7 @@ export const SETTINGS = 'TMIDIForm';
 export const PLUGIN_LIST = 'TPlugListForm';
 
 /** the keys, as Guest.key takes them (code, key, Windows virtual key) */
-export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27], ArrowDown: ['ArrowDown', 'ArrowDown', 40] };
+export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27], ArrowDown: ['ArrowDown', 'ArrowDown', 40], Enter: ['Enter', 'Enter', 13] };
 
 const rect = (x, y, w, h) => ({ x, y, w, h });
 export { rect };
@@ -475,6 +476,82 @@ export async function eventClose(guest) {
   await guest.click(x, y);
   const gone = await waitChildGone(guest, pr.lid, 10000);
   return done(gone, { lid: pr.lid, point: { x, y }, gone }, [`event editor (Piano roll) closed by its close button at ${Math.round(x)},${Math.round(y)}: ${gone}`]);
+}
+
+// the riff machine (Piano roll > TOOLS > Riff machine, the window "Piano roll - riff machine"): the ArrowDown presses on the TOOLS drop-down (as r15-riff-machine-open).
+// Accept puts the riff's notes into the Piano roll and closes the window; Escape closes it without them (the control). The Accept button is the riff window's lower right
+// corner as a fraction of the window (not yet verified on the current HEAD: the first run's picture decides it).
+const RIFF_DOWNS = 4;
+const RIFF_ACCEPT = { fx: 0.958, fy: 0.953 };
+// the changed pixels of the Piano roll's rectangle that count as notes added: an Accept must change at least this many, and the control (Escape) fewer
+// (not yet measured on the current HEAD: adjust it from the first run's numbers, and record them in the PR)
+const RIFF_MIN_PIXELS = 300;
+
+/** the picture once it is still: two reads of the rectangle's hash 300 ms apart are the same; at the limit `still` is false (the picture is read either way) */
+async function stillPicture(guest, r, ms = 4000) {
+  const t0 = Date.now();
+  let pic = await picture(guest);
+  let h = regionHash(pic, r);
+  for (;;) {
+    await sleep(300);
+    pic = await picture(guest);
+    const h2 = regionHash(pic, r);
+    if (h2 === h) return { pic, still: true };
+    if (Date.now() - t0 >= ms) return { pic, still: false };
+    h = h2;
+  }
+}
+
+/**
+ * one run of the riff machine from TOOLS: Accept (accept true) or Escape. The pointer rests on the TOOLS label (over the menu bar, not the grid) for both reads of the
+ * Piano roll's picture, which are taken before the menu opens and 3 s after the window closed. Every early exit closes the windows that are new (closeNew).
+ */
+async function riffOnce(guest, pr, tools, accept) {
+  const park = await guest.pointAt(tools.x, tools.y);
+  await guest.move(park);
+  const before = await stillPicture(guest, pr.rect);
+  const base = await openLids(guest);
+  await openMenu(guest, 'Tools');
+  const pop = await waitFor(async () => dropDown(await windowTable(guest), base), 6000);
+  if (!pop) { await closeNew(guest, base); return { opened: false, still: before.still, gone: false, changed: 0, label: null }; }
+  for (let i = 0; i < RIFF_DOWNS; i++) { await guest.key(...KEYS.ArrowDown); await sleep(250); }
+  await guest.key(...KEYS.Enter);
+  const riff = await waitFor(async () => findWin(await windowTable(guest), (w) => !w.child && w.vis !== false && !base.has(w.lid) && /riff/i.test(w.label ?? '')), 15000);
+  if (!riff) { await closeNew(guest, base); return { opened: false, still: before.still, gone: false, changed: 0, label: null }; }
+  if (accept) {
+    const at = place(riff.rect, RIFF_ACCEPT.fx, RIFF_ACCEPT.fy);
+    await guest.click(at.x, at.y);
+  } else {
+    await guest.focusDesktop();
+    await guest.escape();
+  }
+  const gone = await waitGone(guest, [riff.lid], 10000);
+  await closeNew(guest, base);
+  await sleep(3000);
+  await guest.move(park);
+  const after = await stillPicture(guest, pr.rect);
+  return { opened: true, still: before.still && after.still, gone, changed: changedPixels(before.pic, after.pic, pr.rect), label: riff.label };
+}
+
+/**
+ * the riff machine (Issue #1674): the control (Escape: the Piano roll must change by fewer than RIFF_MIN_PIXELS pixels), then Accept (the notes stay: at least
+ * RIFF_MIN_PIXELS pixels change in the Piano roll's rectangle). Both pictures are settled before the reads. The engine is engine-idle after.
+ */
+export async function riffNotes(guest) {
+  await selectChannel(guest, 0);
+  const pr = await pianoRollCentre(guest);
+  if (!pr) return done(false, {}, ['no Piano roll (F7)']);
+  const bar = menuBarRect(await windowTable(guest));
+  if (!bar) return done(false, {}, ['the menu bar (TNewMenu) is not in the window table']);
+  const tools = menuLabelPlace(bar, 'Tools');
+  const control = await riffOnce(guest, pr, tools, false);
+  const accept = await riffOnce(guest, pr, tools, true);
+  const state = (await guest.state())?.state ?? null;
+  const ok = control.opened && control.gone && control.still && control.changed < RIFF_MIN_PIXELS
+    && accept.opened && accept.gone && accept.still && accept.changed >= RIFF_MIN_PIXELS && state === 'engine-idle';
+  const counts = { control: { changed: control.changed, gone: control.gone, still: control.still }, accept: { changed: accept.changed, gone: accept.gone, still: accept.still }, state };
+  return done(ok, counts, [`riff machine control (Escape): opened ${control.opened}, closed ${control.gone}, picture still ${control.still}, changed ${control.changed} px (must stay under ${RIFF_MIN_PIXELS})`,
+    `riff machine (Accept): opened ${accept.opened}, closed ${accept.gone}, picture still ${accept.still}, changed ${accept.changed} px (need ${RIFF_MIN_PIXELS}); engine ${state}`]);
 }
 
 /**
