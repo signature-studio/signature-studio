@@ -186,11 +186,12 @@ export function scrollShift(a, b, maxShift = 320, minOverlap = 0.5) {
   return best ? best.d : null;
 }
 
-function openPage(chrome, dpr, viewport) {
+function openPage(chrome, dpr, viewport, origin) {
   return (async () => {
     const cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
     const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin, browserContextId });
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     const S = (method, params = {}) => timed(cdp.send(method, params, sessionId), CDP_TIMEOUT_MS, method);
@@ -212,7 +213,7 @@ async function runOnce(chrome, { dpr, id, port, shots, order, from }) {
     themePage: null, topWindows: null, stoppedAt: null, stopLog: null, state: null, from };
   let cdp = null;
   try {
-    const p = await openPage(chrome, dpr, VIEW_START);
+    const p = await openPage(chrome, dpr, VIEW_START, `http://127.0.0.1:${port}`);
     cdp = p.cdp;
     const { S, ev } = p;
     const navAt = Date.now();

@@ -119,7 +119,27 @@ query($owner: String!, $name: String!) {
 const Q_PROJECT =
   'query($login: String!, $number: Int!) { organization(login: $login) { projectV2(number: $number) { id fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }';
 const Q_ITEM_STATUS =
-  'query($node: ID!) { node(id: $node) { ... on Issue { projectItems(first: 20) { nodes { project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }';
+  'query($node: ID!) { node(id: $node) { ... on Issue { projectItems(first: 20) { nodes { id project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }';
+const ALREADY_IN_PROJECT_RE = /already exists in this project/i;
+
+function isAlreadyInProjectError(err) {
+  const parts = [err?.message, err?.stderr, err?.stdout].filter((v) => v != null).map((v) => String(v));
+  return ALREADY_IN_PROJECT_RE.test(parts.join('\n'));
+}
+
+export function addProjectItemIdempotent(projectId, nodeId, { mutateAdd, queryProjectItems }) {
+  try {
+    const id = mutateAdd(projectId, nodeId);
+    if (typeof id === 'string' && id) return id;
+    throw new Error(`addProjectV2ItemById returned no item id for ${nodeId}`);
+  } catch (err) {
+    if (!isAlreadyInProjectError(err)) throw err;
+    const items = queryProjectItems(nodeId) ?? [];
+    const existing = items.find((i) => i?.project?.id === projectId && typeof i?.id === 'string' && i.id);
+    if (existing) return existing.id;
+    throw err;
+  }
+}
 const M_ADD =
   'mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }';
 const M_SET =
@@ -1622,17 +1642,21 @@ export function applyPlan(repo, plan, deps = {}) {
     deps.fetchIssueBlocking ?? ((r, n) => ghApiPaginate(`repos/${r}/issues/${n}/dependencies/blocking?per_page=100`));
   const postIssueComment =
     deps.postIssueComment ?? ((r, n, body) => ghApi('POST', `repos/${r}/issues/${n}/comments`, { body }));
+  const queryProjectItems = (nodeId) =>
+    nodeId ? (ghGql(Q_ITEM_STATUS, { node: nodeId })?.node?.projectItems?.nodes ?? []) : [];
   const addProjectItem =
-    deps.addProjectItem ?? ((projectId, nodeId) => ghGql(M_ADD, { project: projectId, content: nodeId }).addProjectV2ItemById.item.id);
+    deps.addProjectItem ??
+    ((projectId, nodeId) =>
+      addProjectItemIdempotent(projectId, nodeId, {
+        mutateAdd: (pId, nId) => ghGql(M_ADD, { project: pId, content: nId })?.addProjectV2ItemById?.item?.id,
+        queryProjectItems,
+      }));
   const setProjectField =
     deps.setProjectField ?? ((projectId, itemId, fieldId, optionId) => ghGql(M_SET, { project: projectId, item: itemId, field: fieldId, option: optionId }));
   const fetchProjectItemStatus =
     deps.fetchProjectItemStatus ??
-    ((projectId, nodeId) => {
-      if (!nodeId) return null;
-      const items = ghGql(Q_ITEM_STATUS, { node: nodeId })?.node?.projectItems?.nodes ?? [];
-      return items.find((i) => i?.project?.id === projectId)?.fieldValueByName?.name ?? null;
-    });
+    ((projectId, nodeId) =>
+      queryProjectItems(nodeId).find((i) => i?.project?.id === projectId)?.fieldValueByName?.name ?? null);
 
   let projectMeta = null;
   const ensureProject = () => {

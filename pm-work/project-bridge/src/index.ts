@@ -18,6 +18,7 @@ type ActionSpec =
       status: StatusName;
       onlyIfLatestStart?: boolean;
       preserveBlockedBacklog?: boolean;
+      readyOnKillSwitchFailure?: boolean;
     }
   | { kind: "flush-pending-llm-sendback"; body: string }
   | { kind: "sendback-if-in-review"; body: string; allowInProgress?: boolean }
@@ -224,7 +225,12 @@ export const RULES: readonly Rule[] = [
       "comment.body": { startsWith: BRIDGE_CONFIG.attemptPrefix },
     },
     run: [
-      { kind: "set-status", status: "In review", preserveBlockedBacklog: true },
+      {
+        kind: "set-status",
+        status: "In review",
+        preserveBlockedBacklog: true,
+        readyOnKillSwitchFailure: true,
+      },
       { kind: "flush-pending-llm-sendback", body: BRIDGE_CONFIG.llmSendbackMarker },
     ],
   },
@@ -1947,9 +1953,17 @@ const runAction = async (
         });
       }
     }
-    if (spec.preserveBlockedBacklog) {
+    const commentBody = getPath(payload, "comment.body");
+    const isKillSwitchFailure =
+      killSwitch &&
+      spec.readyOnKillSwitchFailure === true &&
+      typeof commentBody === "string" &&
+      commentBody.startsWith(BRIDGE_CONFIG.attemptFailedPrefix);
+    let targetStatus: StatusName = spec.status;
+    if (spec.preserveBlockedBacklog || isKillSwitchFailure) {
       const issue = await fetchIssueDetails(token, target.nodeId);
       if (
+        spec.preserveBlockedBacklog &&
         issue !== null &&
         issue.projectItems?.pageInfo?.hasNextPage === false &&
         getProjectItem(issue)?.fieldValueByName?.optionId === BRIDGE_CONFIG.statusOptions.Backlog &&
@@ -1961,9 +1975,12 @@ const runAction = async (
           reason: "blocked-backlog",
         });
       }
+      if (issue !== null && isKillSwitchFailure && !(await hasOpenAgentPr(token, target.number))) {
+        targetStatus = isIssueUnblocked(issue) ? "Ready" : "Backlog";
+      }
     }
-    const itemId = await setProjectStatus(token, target.nodeId, spec.status);
-    return { kind: spec.kind, issue: target.number, status: spec.status, itemId };
+    const itemId = await setProjectStatus(token, target.nodeId, targetStatus);
+    return { kind: spec.kind, issue: target.number, status: targetStatus, itemId };
   }
   if (spec.kind === "flush-pending-llm-sendback") {
     const commentBody = getPath(payload, "comment.body");

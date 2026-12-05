@@ -108,6 +108,7 @@ async function oneRun(port, profile, index) {
     await cdp.opened;
     // a new browser context per run (as before), or with --reuse-profile the profile's own context: its disk HTTP cache and storage are the profile's
     const browserContextId = REUSE ? undefined : (await cdp.send('Target.createBrowserContext', { disposeOnDetach: true })).browserContextId;
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}`, ...(browserContextId ? { browserContextId } : {}) });
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', ...(browserContextId ? { browserContextId } : {}) });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     const S = (method, params) => timed(cdp.send(method, params, sessionId), CDP_TIMEOUT_MS, method);

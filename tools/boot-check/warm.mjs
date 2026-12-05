@@ -91,6 +91,7 @@ async function iteration(i, url, root) {
     out.chromeVersion = chrome.version.Browser;
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: new URL(url).origin });
     out.visit1 = await visit(cdp, url);
     out.visit2 = await visit(cdp, url);
   } catch (e) {

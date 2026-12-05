@@ -9,6 +9,33 @@ import { fileURLToPath } from 'node:url';
 import { analyzeAttemptHistory } from './model-router.mjs';
 
 const MAIN_WORKFLOWS = ['engine-build', 'app-ci'];
+const ACTIVE_RUN_STATUSES = ['in_progress', 'queued'];
+const ACTIVE_RUN_FIELDS = 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha';
+
+export function mergeActiveRuns(...lists) {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    for (const run of Array.isArray(list) ? list : []) {
+      if (!run || run.status === 'completed') continue;
+      const key = run.databaseId ?? run.id;
+      if (key != null) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      out.push(run);
+    }
+  }
+  return out;
+}
+
+export function fetchActiveRuns(repo, runJson = ghJson) {
+  return mergeActiveRuns(
+    ...ACTIVE_RUN_STATUSES.map((status) =>
+      runJson(['run', 'list', '--repo', repo, '--status', status, '--limit', '100', '--json', ACTIVE_RUN_FIELDS]),
+    ),
+  );
+}
 
 export function selectMainPushRuns(runs = []) {
   return (Array.isArray(runs) ? runs : []).filter(
@@ -189,10 +216,7 @@ function fetchLiveSnapshot(repo) {
     'pr', 'list', '--repo', repo, '--state', 'open', '--limit', '100',
     '--json', 'number,title,isDraft,headRefName,mergeable,statusCheckRollup',
   ]);
-  const activeRuns = ghJson([
-    'run', 'list', '--repo', repo, '--limit', '50',
-    '--json', 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha',
-  ]);
+  const activeRuns = fetchActiveRuns(repo);
   const mainRuns = selectMainPushRuns(
     MAIN_WORKFLOWS.flatMap((wf) =>
       ghJson([
