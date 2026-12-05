@@ -477,6 +477,43 @@ export async function eventClose(guest) {
   return done(gone, { lid: pr.lid, point: { x, y }, gone }, [`event editor (Piano roll) closed by its close button at ${Math.round(x)},${Math.round(y)}: ${gone}`]);
 }
 
+/** the Piano roll's rectangle and its caption bar's (the visible ones), or null when no Piano roll is shown */
+async function pianoRollPlace(guest) {
+  const t = await windowTable(guest);
+  const pr = childrenOfClass(t, [PLAYLIST]).find((x) => x.vis && /^Piano roll/.test(x.text ?? '')) ?? null;
+  if (!pr) return null;
+  const cap = childrenOfClass(t, ['TNewCaption']).find((x) => x.vis && x.parent === pr.lid && x.w > 10 && x.h > 6) ?? null;
+  return { rect: absoluteRect(t, pr.lid), cap: cap ? absoluteRect(t, cap.lid) : null };
+}
+
+/**
+ * the Piano roll (the Event editor) minimized by the first button from the right of its caption bar, "—" (its hint is "Captionize"): the window rolls up to the
+ * caption bar, so its rectangle shrinks (2078 x 1662 to 392 x 31 guest px at DPR 1). The caption's buttons sit at fixed offsets from its right end ("—" 49 px,
+ * "□" 30 px, "×" 11 px at DPR 1; scaled by the caption's height, 23 px at DPR 1). Escape closes the rolled-up window; if it stays, its own "×" closes it.
+ */
+export async function eventMinimize(guest) {
+  await selectChannel(guest, 0);
+  await ensurePianoRoll(guest);
+  const before = await pianoRollPlace(guest);
+  if (!before?.cap) return done(false, { piano: !!before }, [`piano roll minimize: Piano roll ${before ? 'shown, caption bar not found' : 'not shown'}`]);
+  const k = before.cap.h / 23;
+  const p = { x: before.cap.x + before.cap.w - 49 * k, y: before.cap.y + before.cap.h / 2 };
+  await guest.click(p.x, p.y);
+  await sleep(1200);
+  const after = await pianoRollPlace(guest);
+  const rolled = !!after && after.rect.h > 0 && after.rect.h < before.rect.h / 4 && after.rect.w < before.rect.w;
+  await guest.focusDesktop();
+  await guest.escape();
+  await sleep(800);
+  if ((await childTexts(guest, PLAYLIST, 'Piano roll')).length > 0 && after?.cap) {
+    await guest.click(after.cap.x + after.cap.w - 11 * k, after.cap.y + after.cap.h / 2);
+    await sleep(800);
+  }
+  const closed = (await childTexts(guest, PLAYLIST, 'Piano roll')).length === 0;
+  const size = (r) => (r ? `${r.w}x${r.h}` : 'gone');
+  return done(rolled && closed, { point: p, before: before.rect, after: after?.rect ?? null, rolled, closed }, [`piano roll minimized by "—" at ${Math.round(p.x)},${Math.round(p.y)}: ${size(before.rect)} to ${size(after?.rect)}, closed ${closed}`]);
+}
+
 /**
  * the plugin list (F8, TPlugListForm): ArrowDown moves its selected row, so the list's picture changes. Its picture is read twice before the key (it must be still: a
  * caret or an animation would change it by itself). Escape closes the list.
