@@ -34,6 +34,21 @@ export function regionHash(pic, r) {
   return h.digest('hex');
 }
 
+/** the number of pixels of a rectangle whose RGB differs between two pictures of the same size (0 when nothing is left) */
+export function changedPixels(a, b, r) {
+  const c = clipRect(a, r);
+  if (c === null) return 0;
+  const [x0, y0, x1, y1] = c;
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = y * a.stride + 4 * x, j = y * b.stride + 4 * x;
+      if (a.bytes[i] !== b.bytes[j] || a.bytes[i + 1] !== b.bytes[j + 1] || a.bytes[i + 2] !== b.bytes[j + 2]) n++;
+    }
+  }
+  return n;
+}
+
 /** the number of different colours (RGB) in a rectangle of the picture, sampled over about 4096 pixels: 1 for a flat rectangle, 0 when nothing is left */
 export function regionColours(pic, r) {
   const c = clipRect(pic, r);
