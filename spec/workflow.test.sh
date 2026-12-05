@@ -322,8 +322,8 @@ ok "Wave 2A+2B event-chain hardening: agent-v2 noop concurrency + checks:read + 
       ($ag.jobs.report.env.SELECT_RES == "${{ needs.select-and-route.result }}" and $ag.jobs.report.env.EVENT_ISSUE == "${{ github.event.issue.number }}"),
       (($pr.concurrency.group // "") | (contains("pr-review:rerun") | not) and (contains("auto-merge:recheck") | not)),
       (($pr.jobs.resolve.if // "") | contains("<!-- project-bridge:auto-merge:recheck ") and contains("<!-- project-bridge:pr-review:rerun ")),
-      (($pr.jobs["auto-merge"].if // "") | contains("<!-- project-bridge:pr-review:rerun ")),
-      ([$pr.jobs["auto-merge"].steps[] | select((.run // "") | contains("run-auto-merge.sh")) | ((.env.PR_REVIEW_RERUN_FAILED // "") | contains("<!-- project-bridge:pr-review:rerun ") and contains("needs.llm-review.result") and contains("needs.submit-review.result"))] | (length == 1) and all),
+      (($pr.jobs["auto-merge"].if // "") | (contains("<!-- project-bridge:pr-review:rerun ") | not)),
+      ([$pr.jobs["auto-merge"].steps[] | select((.run // "") | contains("run-auto-merge.sh")) | ((.env.PR_REVIEW_RERUN_FAILED // "") == "")] | (length == 1) and all),
       ([$pr.jobs.resolve.steps[] | select(.id == "out") | (.run | contains("dependabot-pr.mjs resolve \"$GITHUB_EVENT_PATH\" --pr-review"))] | (length == 1) and all),
       ([$pr.jobs["submit-review"].steps[] | (.run // "") | select(contains("/reviews")) | contains("--retry 4") and contains("for _a in 1 2 3") and contains("pulls/$PR_NUMBER/reviews?per_page=100") and contains("continue;")] | (length == 1) and all),
       ([$so.runs.steps[] | (.run // "") | select(contains("curl")) | contains("--retry 4")] | (length == 2) and all)
@@ -332,7 +332,7 @@ ok "Wave 2A+2B event-chain hardening: agent-v2 noop concurrency + checks:read + 
   [ "$jq_ok" = "true" ] && [ -x "$rsr" ] && bash -n "$rsr" \
     && ! grep -vE '^[[:space:]]*#' "$rsr" | grep -qE 'github\.token|GITHUB_TOKEN' \
     && grep -qF -- '--retry 4' "$top/tools/harness-v2/mint-app-token.sh" \
-    && grep -qF 'halt-rerun-crash' "$top/tools/harness-v2/run-auto-merge.sh" \
+    && ! grep -qF 'halt-rerun-crash' "$top/tools/harness-v2/run-auto-merge.sh" \
     && grep -qF 'post_comment_idempotent' "$rsr" \
     && grep -qF 'post_comment_idempotent' "$top/tools/harness-v2/report-worker-attempt.sh" \
     && echo true || echo false
@@ -779,6 +779,7 @@ ok "Wave 4A-1 (L-117): worker actions:read + failing job log excerpts + zero pm-
     grep -qF 'actions/jobs/$job_id/logs' "$pwb" &&
     grep -qF '"$ci_job_logs_dir"' "$pwb" &&
     ! grep -qE 'MAX_OPEN_TASKS|MAX_PM_ISSUES_24H' "$pmjs" &&
+    ! grep -qE 'CIRCUIT_BREAKER_MARKER|halt-rerun-crash' "$top/tools/harness-v2/dependabot-pr.mjs" &&
     grep -qE '^L-117	' "$ledger"; then
     echo true
   else

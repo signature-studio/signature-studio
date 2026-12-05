@@ -131,7 +131,7 @@ jobs:
       - resolve
       - llm-review
       - submit-review
-    if: "always() && !cancelled() && needs.resolve.result == 'success' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.llm-review.result == 'success' && needs.submit-review.result == 'success') || (github.event_name == 'issue_comment' && needs.resolve.outputs.ok == 'true' && (needs.resolve.outputs.mode == 'recheck' || (needs.llm-review.result == 'success' && needs.submit-review.result == 'success') || startsWith(github.event.comment.body, '<!-- project-bridge:pr-review:rerun '))))"
+    if: "always() && !cancelled() && needs.resolve.result == 'success' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && (startsWith(github.head_ref, 'agent/issue-') || contains(github.event.pull_request.labels.*.name, 'auto-merge')) && needs.llm-review.result == 'success' && needs.submit-review.result == 'success') || (github.event_name == 'issue_comment' && needs.resolve.outputs.ok == 'true' && (needs.resolve.outputs.mode == 'recheck' || (needs.llm-review.result == 'success' && needs.submit-review.result == 'success'))))"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -146,5 +146,4 @@ jobs:
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
-          PR_REVIEW_RERUN_FAILED: ${{ github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '<!-- project-bridge:pr-review:rerun ') && (needs.llm-review.result != 'success' || needs.submit-review.result != 'success') }}
         run: bash tools/harness-v2/run-auto-merge.sh "${{ needs.resolve.outputs.pr_number }}" "${{ needs.resolve.outputs.head_sha }}" "Auto-Merge Gate (pr-review)"
