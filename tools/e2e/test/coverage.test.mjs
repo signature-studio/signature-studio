@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { computeCoverage, parseMin, parseTsv, readFeatures } from '../coverage.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -64,4 +64,20 @@ test('readFeatures: the IDs of the directory and of generated/, and a duplicate 
 test('the features of the repository have no duplicate ID (the hand-written and the generated ones)', () => {
   const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
   assert.equal(new Set(features.map((f) => f.id)).size, features.length);
+});
+
+test('the scenario of the window size after a restart lists its feature (a row of settings.tsv); a passing run as a known failure (expectFail new) does not cover it, and unmarked it does', async () => {
+  const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
+  const file = path.join(repo, 'tools', 'e2e', 'scenarios', 'settings', 'ui-scale-window-size-after-restart.mjs');
+  const sc = (await import(pathToFileURL(file).href)).default;
+  assert.deepEqual(sc.covers, ['settings/value/ui-scale-window-size']);
+  assert.equal(sc.expectFail, 'new');
+  assert.ok(features.some((f) => f.id === 'settings/value/ui-scale-window-size' && f.file === 'settings.tsv'));
+  const row = (expectFail) => [{ scenarios: [{ id: sc.id, area: sc.area, ok: true, expectFail, covers: sc.covers }] }];
+  const marked = computeCoverage({ features, rows: row(sc.expectFail) });
+  assert.equal(marked.unknownCovers, 0);
+  assert.equal(marked.perArea.settings.covered, 0);
+  const unmarked = computeCoverage({ features, rows: row(null) });
+  assert.equal(unmarked.unknownCovers, 0);
+  assert.equal(unmarked.perArea.settings.covered, 1);
 });
