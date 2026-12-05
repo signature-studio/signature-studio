@@ -43,11 +43,11 @@ windows/mixer/fader	mixer	Mixer: fader (value)	the fader's picture changes when 
 windows/mixer/meter	mixer	Mixer: meter	the meter's picture moves	not covered: the output is silent in the measured runs, so the meter does not move
 windows/browser/tab-1	browser	Browser tab 1	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
 windows/browser/tab-2	browser	Browser tab 2	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
-windows/browser/tab-3	browser	Browser tab 3	the tab strip's picture changes when pressed	not covered: the press does not change the strip's picture at the measured place
+windows/browser/tab-3	browser	Browser tab 3	the tab strip's picture changes when pressed	press the tab (the hash of the strip, read from the window table: the Browser's top TVectorPanel)
 windows/browser/tab-4	browser	Browser tab 4	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
 windows/browser/tab-5	browser	Browser tab 5	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
-windows/browser/tab-6	browser	Browser tab 6	the tab strip's picture changes when pressed	not covered: pressing tab 6 logs two console errors (a CSP violation for an inline style, and a font data URL), which fails the scenario
-windows/browser/tab-7	browser	Browser tab 7	the tab strip's picture changes when pressed	not covered: the press does not change the strip's picture at the measured place
+windows/browser/tab-6	browser	Browser tab 6	the tab strip's picture changes when pressed	press the tab after another tab (tab 6 is selected at the start); the hash of the strip; the console has no error (the offline page's inline style and data font are removed before its srcdoc: withoutCspBlocked)
+windows/browser/tab-7	browser	Browser tab 7	the tab strip's picture changes when pressed	press the tab (the hash of the strip, read from the window table: the Browser's top TVectorPanel)
 windows/browser/tab-8	browser	Browser tab 8	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
 windows/browser/search	browser	Browser: search (type a text)	the list is narrowed	not covered: the Browser's list is not drawn (the web view is not in the runtime)
 windows/browser/preview	browser	Browser: preview (a sound)	a preview starts	not covered: the list is not drawn (the web view is not in the runtime); the sound is checked in #1491
