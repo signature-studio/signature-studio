@@ -121,9 +121,13 @@ import {
 } from '../tools/harness-v2/verify-merge-group.mjs';
 import {
   DEPENDABOT_RUN_RE,
+  evaluatePrReviewRerunHalt,
+  executePrReviewRerunHalt,
   extractDependabotEventTrigger,
+  extractPrReviewEventTrigger,
   parseDependabotTriggerComment,
   validateDependabotPrPayload,
+  validatePrReviewCommentPayload,
 } from '../tools/harness-v2/dependabot-pr.mjs';
 import {
   CLOSED_DEDUP_WINDOW,
@@ -6498,18 +6502,29 @@ test('restack-open-prs: targets ONLY true stacked child agent/issue-* PRs (Case 
     return '{}';
   });
   assert.deepEqual(
-    results.map((r) => ({ number: r.number, retargeted: r.retargeted, status: r.status })),
+    results.map((r) => ({ number: r.number, retargeted: r.retargeted, status: r.status, conflictNotified: Boolean(r.conflictNotified) })),
     [
-      { number: 1710, retargeted: true, status: 'updated' },
-      { number: 1711, retargeted: false, status: 'conflict-or-skipped' },
-      { number: 1712, retargeted: false, status: 'updated' },
+      { number: 1710, retargeted: true, status: 'updated', conflictNotified: false },
+      { number: 1711, retargeted: false, status: 'conflict-or-skipped', conflictNotified: true },
+      { number: 1712, retargeted: false, status: 'updated', conflictNotified: false },
     ],
   );
-  assert.equal(calls.length, 4); // PATCH 1710 + PUT 1710 + PUT 1711 (422) + PUT 1712
+  assert.equal(calls.length, 5); // PATCH 1710 + PUT 1710 + PUT 1711 (422) + issue comment #1598 restack-conflict + PUT 1712
   assert.ok(calls[0].includes('PATCH') && calls[0].includes('base=main'));
   assert.ok(calls[1].includes('PUT') && calls[1].includes(`expected_head_sha=${childShaA}`));
-  assert.ok(calls[3].includes('PUT') && calls[3].includes(`expected_head_sha=${childShaB2}`));
+  assert.deepEqual(calls[3].slice(0, 5), ['issue', 'comment', '1598', '--repo', repoName]);
+  assert.match(calls[3][6], /^<!-- harness-v2:restack-conflict pr=#1711 -->/);
+  assert.ok(calls[4].includes('PUT') && calls[4].includes(`expected_head_sha=${childShaB2}`));
   assert.equal(restackExitCode(results), 0, '422 merge conflict should remain non-fatal exit 0');
+  // Stale expected_head_sha 422 must NOT post restack-conflict
+  const staleCalls = [];
+  const staleRes = applyRestackTargets(repoName, [targets[1]], (args) => {
+    staleCalls.push(args);
+    throw new Error("gh: expected head sha didn't match current head ref (HTTP 422)");
+  });
+  assert.equal(staleRes[0].status, 'conflict-or-skipped');
+  assert.equal(Boolean(staleRes[0].conflictNotified), false);
+  assert.equal(staleCalls.length, 1);
   assert.equal(
     restackExitCode([...results, { number: 1713, status: 'error', error: 'HTTP 502 Bad Gateway' }]),
     1,
@@ -7617,6 +7632,132 @@ test('Wave 2A P0-2: auto-merge-gate settle loop and merge retry/race/clean-statu
   const fbCalls = [];
   const fbRes = executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: false }, prNum: 1640, repo: repoName, headSha, execGh: (a) => { fbCalls.push(a); if (a.includes('--auto')) throw new Error('GraphQL: Pull request is in clean status'); return ''; }, sleepFn: () => {} });
   assert.deepEqual([fbRes.status, fbRes.merged, fbRes.queued, fbCalls.length, fbCalls[1].includes('--auto')], ['merged-direct-fallback', true, false, 2, false]);
+
+  // Wave 2B pr-review.yml / dependabot-pr.mjs --pr-review fail-closed consumer checks (auto-merge:recheck & pr-review:rerun)
+  const mkEv = (body, login = BRIDGE_BOT_LOGIN, type = 'Bot') => ({ action: 'created', issue: { number: 1640, pull_request: { url: 'u' } }, comment: { user: { login, type }, body } });
+  const rTrig = extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:auto-merge:recheck ${headSha} -->`));
+  const rrTrig = extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:pr-review:rerun ${headSha} -->`));
+  assert.deepEqual([rTrig.ok, rTrig.kind, rTrig.mode, rrTrig.ok, rrTrig.kind, rrTrig.mode], [true, 'auto-merge-recheck', 'recheck', true, 'pr-review-rerun', 'run']);
+  assert.equal(extractDependabotEventTrigger('issue_comment', mkEv(`<!-- project-bridge:auto-merge:recheck ${headSha} -->`)).ok, false);
+  assert.equal(extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:pr-review:rerun ${headSha} -->`, 'random-user', 'User')).ok, false);
+  assert.equal(extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:pr-review:rerun ${headSha} -->`, BRIDGE_BOT_LOGIN, 'User')).ok, false);
+  assert.equal(validatePrReviewCommentPayload({ pr: basePr, repo: repoName, expectedSha: headSha, mode: 'recheck', kind: 'auto-merge-recheck' }).ok, true);
+  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, base: { ref: 'agent/issue-1600', repo: { full_name: repoName } } }, repo: repoName, expectedSha: headSha, mode: 'recheck', kind: 'auto-merge-recheck' }).ok, false);
+  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, base: { ref: 'agent/issue-1600', repo: { full_name: repoName } } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, true);
+  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, ref: 'harness/manual-pr' }, labels: [] }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
+  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, ref: 'harness/manual-pr' }, labels: [{ name: 'auto-merge' }] }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, true);
+  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, user: { login: DEPENDABOT_LOGIN } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
+  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, sha: 'b'.repeat(40) } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
+
+  // Wave 2B pr-review:rerun 2nd-crash halt evaluator & idempotent executor (issue_comment runs on main, so pr-review.yml auto-merge halts directly)
+  const nowMs = Date.parse('2026-12-05T00:00:00Z');
+  const prOpenedComments = [
+    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, created_at: '2026-12-04T23:00:00Z', body: '<!-- project-bridge:run -->' },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:10:00Z', body: '<!-- harness-v2:attempt:pr-opened tier=primary -->' },
+  ];
+  const haltYes = evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: prOpenedComments, repo: repoName, expectedSha: headSha, nowMs });
+  assert.deepEqual([haltYes.shouldHalt, haltYes.issueNumber, haltYes.prNumber], [true, 1640, 1640]);
+  assert.equal(haltYes.body, `${CIRCUIT_BREAKER_MARKER} Halted after pr-review failure rerun on sha ${headSha.slice(0, 12)}; move back to In progress or comment to reset.`);
+  assert.equal(isSubstantiveBreakerComment({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: haltYes.body }), false);
+  // Skip when oc-pm legitimately delivered APPROVED or CHANGES_REQUESTED + issue sendback comment
+  assert.deepEqual(
+    evaluatePrReviewRerunHalt({
+      pr: basePr,
+      reviews: [{ user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, commit_id: headSha, state: 'APPROVED' }],
+      issueComments: prOpenedComments,
+      repo: repoName,
+      expectedSha: headSha,
+      nowMs,
+    }),
+    { shouldHalt: false, reason: 'review-submitted' },
+  );
+  const llmSendbackComment = {
+    user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
+    created_at: '2026-12-04T23:20:00Z',
+    body: `<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #1640 (${headSha.slice(0, 12)}): fix bug`,
+  };
+  assert.deepEqual(
+    evaluatePrReviewRerunHalt({
+      pr: basePr,
+      reviews: [{ user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, commit_id: headSha, state: 'CHANGES_REQUESTED' }],
+      issueComments: [...prOpenedComments, llmSendbackComment],
+      repo: repoName,
+      expectedSha: headSha,
+      nowMs,
+    }),
+    { shouldHalt: false, reason: 'review-submitted' },
+  );
+  // Half-crash (CHANGES_REQUESTED review posted but issue sendback comment failed) still halts instead of stalling
+  assert.equal(
+    evaluatePrReviewRerunHalt({
+      pr: basePr,
+      reviews: [{ user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, commit_id: headSha, state: 'CHANGES_REQUESTED' }],
+      issueComments: prOpenedComments,
+      repo: repoName,
+      expectedSha: headSha,
+      nowMs,
+    }).shouldHalt,
+    true,
+  );
+  // Skip stale SHA, non-agent PR, active breaker, active in-flight lease, non-array inputs; re-halt after sendback reset
+  assert.equal(evaluatePrReviewRerunHalt({ pr: { ...basePr, head: { ...basePr.head, sha: 'b'.repeat(40) } }, reviews: [], issueComments: [], repo: repoName, expectedSha: headSha, nowMs }).reason, 'stale-sha');
+  assert.equal(evaluatePrReviewRerunHalt({ pr: { ...basePr, head: { ...basePr.head, ref: 'harness/manual' } }, reviews: [], issueComments: [], repo: repoName, expectedSha: headSha, nowMs }).reason, 'not-agent-issue-pr');
+  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: null, issueComments: [], repo: repoName, expectedSha: headSha, nowMs }).reason, 'unverified-reviews');
+  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: null, repo: repoName, expectedSha: headSha, nowMs }).reason, 'unverified-comments');
+  const haltedComments = [...prOpenedComments, { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:25:00Z', body: haltYes.body }];
+  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: haltedComments, repo: repoName, expectedSha: headSha, nowMs }).reason, 'already-halted');
+  const sendbackInFlight = [...haltedComments, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, created_at: '2026-12-04T23:30:00Z', body: SENDBACK_MARKER }];
+  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: sendbackInFlight, repo: repoName, expectedSha: headSha, nowMs }).reason, 'in-flight-lease');
+  const sendbackFinished = [...sendbackInFlight, { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:40:00Z', body: '<!-- harness-v2:attempt:pr-opened tier=primary -->' }];
+  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: sendbackFinished, repo: repoName, expectedSha: headSha, nowMs }).shouldHalt, true);
+
+  // Idempotent executor avoids duplicate POST when attempt 1 landed despite transient error
+  let postCalls = 0;
+  const posted = [...prOpenedComments];
+  const execRes = executePrReviewRerunHalt({
+    prNumber: 1640,
+    headSha,
+    repo: repoName,
+    fetchPr: () => basePr,
+    fetchReviews: () => [],
+    fetchIssueComments: () => posted,
+    postIssueComment: (_n, body) => {
+      postCalls++;
+      posted.push({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:45:00Z', body });
+      throw new Error('simulated connection reset after server accepted comment');
+    },
+    sleepFn: () => {},
+    nowMs,
+    retryDelaysMs: [1, 1],
+  });
+  assert.deepEqual([execRes.ok, execRes.halted, execRes.reason, postCalls], [true, true, 'already-halted', 1]);
+  // Fail-closed retry: if re-read fails on retry after POST failure, never blindly re-POST
+  let blindPosts = 0;
+  let commentReads = 0;
+  assert.throws(
+    () =>
+      executePrReviewRerunHalt({
+        prNumber: 1640,
+        headSha,
+        repo: repoName,
+        fetchPr: () => basePr,
+        fetchReviews: () => [],
+        fetchIssueComments: () => {
+          commentReads++;
+          if (commentReads > 1) throw new Error('comments API 503');
+          return prOpenedComments;
+        },
+        postIssueComment: () => {
+          blindPosts++;
+          throw new Error('post timeout');
+        },
+        sleepFn: () => {},
+        nowMs,
+        retryDelaysMs: [1, 1],
+      }),
+    /comments API 503/,
+  );
+  assert.equal(blindPosts, 1);
 });
 
 test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triage retry/replenish, clean_merge & CI check-runs handoff', () => {

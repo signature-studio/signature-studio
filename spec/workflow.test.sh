@@ -309,7 +309,7 @@ ok "pm-triage: event-driven issues/PR closed + substantive circuit-breaker issue
   "$(jq -r '[((.on | keys | sort) == ["issue_comment","issues","pull_request"]), (.jobs["pm-plan"] | tostring | test("GH_APP_|botid") | not), (.jobs["pm-plan"].env.GH_TOKEN == null), (.jobs["pm-plan"].permissions.contents == "read"), ([.jobs["pm-plan"].steps[] | select((.run // "") | contains("opencode run")) | (.env.GH_TOKEN == null) and ((.run // "") | contains("write-readonly-config") and contains(".local/share/opencode"))] | (length == 1) and all), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("issues?state=all&since="))] | all' "$PMJ")" true
 ok "pm-triage: suppresses double-firing on linked-issue PR merges, fetches 100-closed-issue dedupe window, isolates noop/breaker concurrency, wires 1-shot validate retry, and restricts issue_comment strictly to substantive worker circuit-breakers (L-115)" \
   "$(jq -r '[((.concurrency.group // "") | contains("pm-triage-breaker-") and contains("pm-triage-singleton") and contains("pm-triage-noop-") and contains("!contains(github.event.comment.body, '\''infra/open-pr failures'\'')")), (.jobs["pm-plan"]["timeout-minutes"] >= 20), (.jobs["pm-apply"].concurrency.group == "pm-apply-singleton" and .jobs["pm-apply"].concurrency["cancel-in-progress"] == false), ((.jobs["pm-plan"].if // "") | contains("agent/issue-") and contains("closes #") and contains("fixes #") and contains("resolves #") and contains("issue_comment") and contains("oc-worker-for-signature-studio[bot]") and contains("<!-- harness-v2:circuit-breaker -->") and contains("!contains(github.event.comment.body, '\''infra/open-pr failures'\'')")), ([.jobs["pm-plan"].steps[] | .run // ""] | join("\n") | contains("collect-open") and contains("closingIssuesReferences") and contains("triggerPr") and contains("collect-decompose") and contains("decomposeTarget") and contains("issues(states:CLOSED,first:100") and contains("build-retry-prompt") and contains("for _t in 1 2")), ([.jobs[].steps[] | select((.run // "") | contains("${{"))] | length == 0), ([.jobs["pm-apply"].steps[] | select((.run // "") | contains("pm-triage.mjs apply")) | (.env.TRIGGER_EVENT == "${{ github.event_name }}") and (.env.TRIGGER_ISSUE_NUM == "${{ github.event.issue.number }}")] | (length == 1) and all)] | all' "$PMJ")" true
-ok "Wave 2A event-chain hardening: agent-v2 noop concurrency + checks:read + run-select-and-route.sh + report fallback + clean_merge + idempotent retries" "$(
+ok "Wave 2A+2B event-chain hardening: agent-v2 noop concurrency + checks:read + run-select-and-route.sh + report fallback + clean_merge + pr-review recheck/rerun + idempotent retries" "$(
   rsr="$top/tools/harness-v2/run-select-and-route.sh"
   jq_ok=$(jq -s -r '
     .[0] as $ag | .[1] as $pr | .[2] as $so |
@@ -320,6 +320,11 @@ ok "Wave 2A event-chain hardening: agent-v2 noop concurrency + checks:read + run
       ([$ag.jobs.worker.steps[] | select(.uses == "$/.github/actions/setup-opencode" or .id == "agent" or ((.run // "") | contains("write-worker-config"))) | (.if == "steps.branch.outputs.clean_merge != '\''true'\''")] | (length == 3) and all),
       (($ag.jobs.report.if // "") | contains("needs.select-and-route.result == '\''failure'\''") and contains("needs.select-and-route.result == '\''cancelled'\''") and contains("<!-- project-bridge:run")),
       ($ag.jobs.report.env.SELECT_RES == "${{ needs.select-and-route.result }}" and $ag.jobs.report.env.EVENT_ISSUE == "${{ github.event.issue.number }}"),
+      (($pr.concurrency.group // "") | (contains("pr-review:rerun") | not) and (contains("auto-merge:recheck") | not)),
+      (($pr.jobs.resolve.if // "") | contains("<!-- project-bridge:auto-merge:recheck ") and contains("<!-- project-bridge:pr-review:rerun ")),
+      (($pr.jobs["auto-merge"].if // "") | contains("<!-- project-bridge:pr-review:rerun ")),
+      ([$pr.jobs["auto-merge"].steps[] | select((.run // "") | contains("run-auto-merge.sh")) | ((.env.PR_REVIEW_RERUN_FAILED // "") | contains("<!-- project-bridge:pr-review:rerun ") and contains("needs.llm-review.result") and contains("needs.submit-review.result"))] | (length == 1) and all),
+      ([$pr.jobs.resolve.steps[] | select(.id == "out") | (.run | contains("dependabot-pr.mjs resolve \"$GITHUB_EVENT_PATH\" --pr-review"))] | (length == 1) and all),
       ([$pr.jobs["submit-review"].steps[] | (.run // "") | select(contains("/reviews")) | contains("--retry 4") and contains("for _a in 1 2 3") and contains("pulls/$PR_NUMBER/reviews?per_page=100") and contains("continue;")] | (length == 1) and all),
       ([$so.runs.steps[] | (.run // "") | select(contains("curl")) | contains("--retry 4")] | (length == 2) and all)
     ] | all
@@ -327,6 +332,7 @@ ok "Wave 2A event-chain hardening: agent-v2 noop concurrency + checks:read + run
   [ "$jq_ok" = "true" ] && [ -x "$rsr" ] && bash -n "$rsr" \
     && ! grep -vE '^[[:space:]]*#' "$rsr" | grep -qE 'github\.token|GITHUB_TOKEN' \
     && grep -qF -- '--retry 4' "$top/tools/harness-v2/mint-app-token.sh" \
+    && grep -qF 'halt-rerun-crash' "$top/tools/harness-v2/run-auto-merge.sh" \
     && grep -qF 'post_comment_idempotent' "$rsr" \
     && grep -qF 'post_comment_idempotent' "$top/tools/harness-v2/report-worker-attempt.sh" \
     && echo true || echo false
