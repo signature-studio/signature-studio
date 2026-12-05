@@ -884,9 +884,7 @@ export const inspectIssueComments = (
         latestFinishedAtMs =
           latestFinishedAtMs === null ? effectiveMs : Math.max(latestFinishedAtMs, effectiveMs);
       } else if (PM_DECOMPOSED_RE.test(trimmed)) {
-        if (haltedByBreaker) {
-          hasPmDecomposed = true;
-        }
+        hasPmDecomposed = true;
       } else if (body.startsWith(BRIDGE_CONFIG.attemptPrefix)) {
         leaseActive = false;
         startOpenedWithoutOutcome = false;
@@ -1493,6 +1491,8 @@ type PullSummary = {
   number?: number;
   state?: string;
   draft?: boolean;
+  mergeable?: boolean | null;
+  mergeable_state?: string | null;
   auto_merge?: unknown;
   user?: { login?: string };
   head?: { ref?: string; sha?: string; repo?: { id?: number; full_name?: string } };
@@ -1664,19 +1664,80 @@ const fetchAllPullReviews = (
 ): Promise<{ items: PullReviewSummary[]; truncated: boolean }> =>
   paginateRestArray<PullReviewSummary>(token, `/repos/${REPO_FULL}/pulls/${prNumber}/reviews`);
 
-const hasOpenAgentPr = async (token: string, issueNumber: number): Promise<boolean> => {
+const findOpenAgentPr = async (token: string, issueNumber: number): Promise<PullSummary | null> => {
   const ref = `${BRIDGE_CONFIG.agentBranchPrefix}${issueNumber}`;
   const pulls = await ghRest<PullSummary[]>(
     token,
     "GET",
     `/repos/${REPO_FULL}/pulls?state=open&head=${encodeURIComponent(`${BRIDGE_CONFIG.owner}:${ref}`)}&per_page=10`,
   );
-  return (
-    Array.isArray(pulls) &&
-    pulls.some(
-      (pr) => pr.state === "open" && pr.head?.ref === ref && pr.head?.repo?.full_name === REPO_FULL,
-    )
-  );
+  return Array.isArray(pulls)
+    ? (pulls.find(
+        (pr) =>
+          pr.state === "open" && pr.head?.ref === ref && pr.head?.repo?.full_name === REPO_FULL,
+      ) ?? null)
+    : null;
+};
+
+const hasOpenAgentPr = async (token: string, issueNumber: number): Promise<boolean> =>
+  (await findOpenAgentPr(token, issueNumber)) !== null;
+
+const openAgentPrNeedsRecovery = async (
+  token: string,
+  pr: PullSummary,
+  issue: IssueDetailsNode,
+  comments: CommentInspection,
+): Promise<boolean> => {
+  if (
+    comments.haltedByBreaker ||
+    comments.pendingLlmReview !== null ||
+    (comments.latestAttemptFailedAtMs !== null &&
+      comments.latestAttemptFailedAtMs === comments.latestFinishedAtMs)
+  ) {
+    return true;
+  }
+  const nodes = issue.comments?.nodes ?? [];
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const c = nodes[i];
+    if (c?.author?.__typename !== "Bot" || typeof c.author.login !== "string" || !c.body) continue;
+    const bot = stripBotSuffix(c.author.login);
+    const body = c.body.trim();
+    if (bot === WORKER_BOT_SHORT && RESTACK_CONFLICT_RE.test(body)) return true;
+    if (
+      (bot === BRIDGE_BOT_SHORT && body.startsWith("<!-- project-bridge:run")) ||
+      (bot === WORKER_BOT_SHORT &&
+        (body.startsWith(BRIDGE_CONFIG.startedMarker) ||
+          body.startsWith(BRIDGE_CONFIG.breakerMarker)))
+    ) {
+      break;
+    }
+  }
+  if (typeof pr.number === "number") {
+    const p = await ghRest<PullSummary>(token, "GET", `/repos/${REPO_FULL}/pulls/${pr.number}`);
+    if (p.mergeable === false || p.mergeable_state === "dirty") return true;
+  }
+  const sha = pr.head?.sha;
+  if (typeof sha === "string" && SHA40_RE.test(sha)) {
+    for (let page = 1; page <= MAX_REST_PAGES; page++) {
+      const { check_runs: runs = [] } = await ghRest<{ check_runs?: CheckRunSummary[] }>(
+        token,
+        "GET",
+        `/repos/${REPO_FULL}/commits/${sha}/check-runs?per_page=100${page > 1 ? `&page=${page}` : ""}`,
+      );
+      if (
+        runs.some(
+          (r) =>
+            !isNonBlockingCheckRun(r.name) &&
+            typeof r.conclusion === "string" &&
+            FATAL_CHECK_CONCLUSIONS.has(r.conclusion),
+        )
+      ) {
+        return true;
+      }
+      if (runs.length < 100) break;
+    }
+  }
+  return false;
 };
 
 const fetchAllCheckRuns = async (
@@ -2049,7 +2110,7 @@ const runAction = async (
           kind: "ready";
           id: string;
           number: number;
-          wasBacklog: boolean;
+          previousStatus: "Backlog" | "In review" | "Ready";
           isDecomposedUnblock: boolean;
         };
     const inspected = await mapWithConcurrency(
@@ -2069,7 +2130,7 @@ const runAction = async (
             return { kind: "skip" };
           }
           const comments = inspectIssueComments(issue, nowMs);
-          const isDecomposedUnblock = comments.haltedByBreaker && comments.hasPmDecomposed;
+          const isDecomposedUnblock = comments.hasPmDecomposed;
           if (
             !comments.verified ||
             comments.inFlightLease ||
@@ -2083,15 +2144,23 @@ const runAction = async (
           const currentStatus = projectItem.fieldValueByName?.optionId ?? null;
           const wasBacklog = currentStatus === BRIDGE_CONFIG.statusOptions.Backlog;
           const wasReady = currentStatus === BRIDGE_CONFIG.statusOptions.Ready;
-          if (!wasBacklog && !wasReady) return { kind: "skip" };
-          if (!isDecomposedUnblock && (await hasOpenAgentPr(token, issue.number))) {
+          const wasInReview = currentStatus === BRIDGE_CONFIG.statusOptions["In review"];
+          if (!wasBacklog && !wasReady && !(isDecomposedUnblock && wasInReview)) {
+            return { kind: "skip" };
+          }
+          const openPr = await findOpenAgentPr(token, issue.number);
+          if (
+            openPr !== null &&
+            (!isDecomposedUnblock ||
+              !(await openAgentPrNeedsRecovery(token, openPr, issue, comments)))
+          ) {
             return { kind: "skip" };
           }
           return {
             kind: "ready",
             id: issue.id,
             number: issue.number,
-            wasBacklog,
+            previousStatus: wasBacklog ? "Backlog" : wasInReview ? "In review" : "Ready",
             isDecomposedUnblock,
           };
         } catch (err) {
@@ -2110,16 +2179,17 @@ const runAction = async (
         errors.push(entry);
         continue;
       }
+      const needsPromote = item.previousStatus !== "Ready";
       let promotedCurrent = false;
       try {
-        if (item.wasBacklog) {
+        if (needsPromote) {
           await setProjectStatus(token, item.id, "Ready");
           promotedCurrent = true;
         }
         await ghRest(token, "POST", `/repos/${REPO_FULL}/issues/${item.number}/comments`, {
           body: item.isDecomposedUnblock ? BRIDGE_CONFIG.unblockedRetryMarker : spec.body,
         });
-        if (item.wasBacklog) promoted.push(item.number);
+        if (needsPromote) promoted.push(item.number);
         triggered.push(item.number);
       } catch (err) {
         const entry: { issue: number; error: string; rollbackError?: string } = {
@@ -2127,7 +2197,7 @@ const runAction = async (
           error: errorMessage(err),
         };
         if (promotedCurrent) {
-          const rollbackError = await revertStatus(token, item.id, "Backlog");
+          const rollbackError = await revertStatus(token, item.id, item.previousStatus);
           if (rollbackError !== null) entry.rollbackError = rollbackError;
         }
         console.error(JSON.stringify({ kind: spec.kind, closed: closedNumber, ...entry }));

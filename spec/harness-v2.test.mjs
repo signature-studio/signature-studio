@@ -16,13 +16,13 @@ import {
 } from '../tools/harness-v2/constants.mjs';
 import {
   ATTEMPT_MARKER,
-  CIRCUIT_BREAKER_MARKER,
+  DECOMPOSE_REQUEST_MARKER,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
   LLM_SENDBACK_MARKER,
-  MAX_CI_FAILURE_RETRIES,
-  MAX_CONFLICT_RETRIES,
-  MAX_UNBLOCKED_RETRIES,
   MERGE_CONFLICT_MARKER,
+  PRIMARY_BUILD_FAILURE_THRESHOLD,
+  PRIMARY_REVIEW_FAILURE_THRESHOLD,
+  PRIMARY_TOTAL_FAILURE_THRESHOLD,
   SENDBACK_MARKER,
   STATUS_IN_PROGRESS_MARKER,
   UNBLOCKED_RETRY_MARKER,
@@ -132,6 +132,7 @@ import {
   validatePrReviewCommentPayload,
 } from '../tools/harness-v2/dependabot-pr.mjs';
 import {
+  CIRCUIT_BREAKER_MARKER,
   CLOSED_DEDUP_WINDOW,
   HIGH_TITLE_DUP_THRESHOLD,
   MAX_DECOMPOSE_PER_ISSUE,
@@ -162,10 +163,10 @@ import {
   extractSingleAcceptCommand,
   extractWaveOrdinals,
   hasActiveCircuitBreaker,
-  hasActiveSubstantiveBreaker,
+  hasActiveDecomposeRequest,
   inferHotFileBlockers,
   inferHotFiles,
-  isSubstantiveBreakerComment,
+  isDecomposeRequestComment,
   issueSimilarity,
   mapOpenIssueNode,
   mapOpenIssuePages,
@@ -237,170 +238,40 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   assert.equal(legacyLabel.tier, 'primary');
   assert.equal(legacyLabel.model, models.primary);
 
-  // First substantive build/guard failure stays on OPENCODE_MODEL (armed with .handoff.md)
-  const buildFail1 = [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=judge --> failed` }];
-  const retry1 = routeTask({ issue: { title: 'UI fix', labels: [{ name: 'ui' }] }, comments: buildFail1, models });
-  assert.equal(retry1.action, 'run');
-  assert.equal(retry1.tier, 'primary');
-  assert.equal(retry1.model, models.primary);
-  assert.equal(retry1.failedAttempts, 1);
-  assert.equal(retry1.primaryBuildFailures, 1);
-
-  // 2 consecutive substantive primary build failures confirm OPENCODE_MODEL cannot continue -> single-shot OPENCODE_MODEL_SLOW
-  const buildFail2 = [
-    ...buildFail1,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> fail 2` },
-  ];
-  const escSlow = routeTask({ issue: { title: 'Stuck issue like #1386', labels: [{ name: 'render' }] }, comments: buildFail2, models });
-  assert.equal(escSlow.action, 'run');
-  assert.equal(escSlow.tier, 'slow');
-  assert.equal(escSlow.model, models.slow);
-  assert.equal(escSlow.failedAttempts, 2);
-  assert.equal(escSlow.primaryBuildFailures, 2);
-  assert.match(escSlow.budgetNote, /OPENCODE_MODEL_SLOW/);
-
-  // Single-shot cap: failure after OPENCODE_MODEL_SLOW trips circuit breaker immediately (NEVER runs slow twice)
-  const slowFailed = [
-    ...buildFail2,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=judge --> slow failed` },
-  ];
-  const breakerAfterSlow = routeTask({ issue: { title: 'Stuck issue like #1386', labels: [{ name: 'render' }] }, comments: slowFailed, models });
-  assert.equal(breakerAfterSlow.action, 'escalate-split');
-  assert.equal(breakerAfterSlow.slowFailures, 1);
-  assert.equal(breakerAfterSlow.failedAttempts, 3);
-  assert.equal(breakerAfterSlow.model, '');
-
-  // Infra / open-pr failures NEVER escalate to OPENCODE_MODEL_SLOW; 2 infra failures trip breaker on primary
-  const infra1 = [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=infra --> R2 timeout` }];
-  const afterInfra1 = routeTask({ issue: { title: 'UI fix', labels: [] }, comments: infra1, models });
-  assert.equal(afterInfra1.action, 'run');
-  assert.equal(afterInfra1.tier, 'primary');
-  assert.equal(afterInfra1.infraFailures, 1);
-  assert.equal(afterInfra1.primaryBuildFailures, 0);
-  assert.equal(shouldGenerateHandoff({ comments: infra1 }), true);
-
-  const infra2 = [
-    ...infra1,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=open-pr --> GitHub 502` },
-  ];
-  const afterInfra2 = routeTask({ issue: { title: 'UI fix', labels: [] }, comments: infra2, models });
-  assert.equal(afterInfra2.action, 'escalate-split');
-  assert.equal(afterInfra2.tier, 'primary');
-  assert.equal(afterInfra2.infraFailures, 2);
-  assert.equal(afterInfra2.model, '');
-
-  const wb = (body) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body });
-  const bb = (body) => ({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body });
-  const rt = (comments, title = 'Merge conflict') => routeTask({ issue: { title, labels: [] }, comments, models });
-
-  // Merge-conflict retries are excluded from substantive failures and OPENCODE_MODEL_SLOW escalation (capped at MAX_CONFLICT_RETRIES = 2)
-  assert.equal(MAX_CONFLICT_RETRIES, 2);
-  const conflict1 = [...buildFail2, wb(`${ATTEMPT_MARKER}:pr-opened tier=slow --> PR opened`), bb(MERGE_CONFLICT_MARKER)];
-  const onConflict1 = rt(conflict1);
-  assert.deepEqual([onConflict1.action, onConflict1.tier, onConflict1.model, onConflict1.conflictRetries, onConflict1.conflictFailures, shouldGenerateHandoff({ comments: conflict1 })], ['run', 'primary', models.primary, 1, 0, true]);
-
-  const conflict2 = [...conflict1, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> rebased`), bb(MERGE_CONFLICT_MARKER)];
-  assert.deepEqual((({ action, tier, conflictRetries }) => [action, tier, conflictRetries])(rt(conflict2)), ['run', 'primary', 2]);
-
-  const conflict3 = [...conflict2, bb(MERGE_CONFLICT_MARKER)];
-  assert.deepEqual((({ action, tier, conflictRetries }) => [action, tier, conflictRetries])(rt(conflict3)), ['escalate-split', 'primary', 3]);
-
-  const resetAfterConflict = rt([...conflict3, bb(SENDBACK_MARKER)]);
-  assert.deepEqual([resetAfterConflict.action, resetAfterConflict.tier, resetAfterConflict.conflictRetries, resetAfterConflict.conflictFailures], ['run', 'primary', 0, 0]);
-  assert.equal(rt([...conflict1, wb(`${ATTEMPT_MARKER}:failed tier=primary stage=agent --> conflict rebase failed`)]).action, 'escalate-split');
-
-  const afterConflictFail1 = rt([...buildFail1, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened`), bb(MERGE_CONFLICT_MARKER), wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> conflict test fail`), bb('<!-- project-bridge:run:retry -->')]);
-  assert.deepEqual([afterConflictFail1.action, afterConflictFail1.tier, afterConflictFail1.primaryBuildFailures, afterConflictFail1.conflictFailures], ['run', 'primary', 1, 1]);
-
-  const afterConflictFail2 = rt([wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR opened`), bb(MERGE_CONFLICT_MARKER), wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> c1`), bb(MERGE_CONFLICT_MARKER), wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> c2`)]);
-  assert.deepEqual([afterConflictFail2.action, afterConflictFail2.tier, afterConflictFail2.primaryBuildFailures, afterConflictFail2.conflictFailures], ['escalate-split', 'primary', 0, 2]);
-
-  // Review comment arriving between merge-conflict trigger and routing does NOT clear activeMergeConflict into slow tier
-  const reviewDuringConflict = rt([...buildFail2, bb(MERGE_CONFLICT_MARKER), { user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} PR #10 (1111111aaaa): nit` }]);
-  assert.deepEqual([reviewDuringConflict.action, reviewDuringConflict.tier], ['run', 'primary']);
-
-  // CI-failure retries are bounded per cycle (MAX_CI_FAILURE_RETRIES = 2) and reset only by human sendback
-  assert.equal(MAX_CI_FAILURE_RETRIES, 2);
+  assert.deepEqual([PRIMARY_BUILD_FAILURE_THRESHOLD, PRIMARY_REVIEW_FAILURE_THRESHOLD, PRIMARY_TOTAL_FAILURE_THRESHOLD], [4, 5, 6]);
+  const [P, S] = ['primary', 'slow'];
+  const M = { m: 'model', t: 'tier', f: 'failedAttempts', b: 'primaryBuildFailures', s: 'slowFailures', ps: 'postSlowPrimaryFailures', ss: 'slowSubstantiveAttempts', inf: 'infraFailures', cr: 'conflictRetries', cf: 'conflictFailures', ci: 'ciFailureRetries', u: 'unblockedRetries', rd: 'requestDecompose' };
+  const wb = (body) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body }), bb = (body) => ({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body });
+  const rb = (body, created_at = '2026-12-01T18:20:00Z') => ({ user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, created_at, body });
+  const rt = (comments, title = 'T') => routeTask({ issue: { title, labels: [] }, comments, models });
+  const ck = (c, e = {}, t) => { const r = rt(c, t); assert.deepEqual([r.action, r.tier, r.requestDecompose], ['run', e.t ?? P, e.rd ?? false]); for (const [k, v] of Object.entries(e)) assert.equal(r[M[k] ?? k], v, k); return r; };
+  const fl = (t, s, n = '') => wb(`${ATTEMPT_MARKER}:failed tier=${t} stage=${s} --> ${n}`), pr = (t, n = 'P') => wb(`${ATTEMPT_MARKER}:pr-opened tier=${t} --> ${n}`), rep = (n, fn) => Array.from({ length: n }, (_, i) => fn(i));
+  const buildFail1 = [fl(P, 'judge', 1)], f3 = [...buildFail1, fl(P, 'agent', 2), fl(P, 'judge', 3)], f4 = [...f3, fl(P, 'agent', 4)], sf = [...f4, fl(S, 'judge', 's')];
+  ck(buildFail1, { m: models.primary, f: 1, b: 1 }, 'UI'); ck(f3, { b: 3 });
+  assert.match(ck(f4, { t: S, m: models.slow, f: 4, b: 4 }, 'Stuck').budgetNote, /OPENCODE_MODEL_SLOW/);
+  ck(sf, { m: models.primary, s: 1, ps: 0, f: 5, rd: true });
+  ck([...sf, wb(`${DECOMPOSE_REQUEST_MARKER} g`), ...rep(12, (i) => fl(P, 'judge', i))], { m: models.primary, ps: 12 });
+  const inf1 = [fl(P, 'infra', 'R2')];
+  ck(inf1, { inf: 1, b: 0 }); ck([...inf1, ...rep(9, (i) => fl(P, 'open-pr', i))], { inf: 10 });
+  const cf1 = [...f4, pr(S), bb(MERGE_CONFLICT_MARKER)], cf15 = [...cf1, ...rep(14, (i) => [pr(P, i), bb(MERGE_CONFLICT_MARKER)]).flat()];
+  ck(cf1, { m: models.primary, cr: 1, cf: 0 }); ck(cf15, { cr: 15 }); ck([...cf15, bb(SENDBACK_MARKER)], { cr: 0, cf: 0 });
+  ck([...cf1, fl(P, 'agent', 'c')], { cf: 1, ps: 0 });
+  ck([...buildFail1, pr(P), bb(MERGE_CONFLICT_MARKER), fl(P, 'judge', 'c'), bb('<!-- project-bridge:run:retry -->')], { b: 1, cf: 1 });
+  ck([...f4, bb(MERGE_CONFLICT_MARKER), rb(`${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #10 (1111111aaaa): n`)]);
   const ciSha = (c) => `<!-- project-bridge:run:ci-failure sha=${c.repeat(40)} -->`;
-  const ci1 = [wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR`), bb(ciSha('1'))];
-  const onCi1 = rt(ci1);
-  assert.deepEqual([onCi1.action, onCi1.tier, onCi1.ciFailureRetries, shouldGenerateHandoff({ comments: ci1 })], ['run', 'primary', 1, true]);
-  const ci2 = [...ci1, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR`), bb(ciSha('2'))];
-  assert.deepEqual((({ action, ciFailureRetries }) => [action, ciFailureRetries])(rt(ci2)), ['run', 2]);
-  const ci3 = [...ci2, wb(`${ATTEMPT_MARKER}:pr-opened tier=primary --> PR`), bb(ciSha('3'))];
-  assert.deepEqual((({ action, ciFailureRetries }) => [action, ciFailureRetries])(rt(ci3)), ['escalate-split', 3]);
-  assert.deepEqual((({ action, tier, ciFailureRetries }) => [action, tier, ciFailureRetries])(rt([...ci3, bb(SENDBACK_MARKER)])), ['run', 'primary', 0]);
-
-  // If slow already ran in this cycle and opened a PR, a subsequent retry never runs slow a 2nd time
-  const slowAlreadyUsed = [
-    ...buildFail2,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:pr-opened tier=slow --> PR opened` },
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> later primary failure` },
-  ];
-  assert.equal(routeTask({ issue: { title: 'Slow already spent', labels: [] }, comments: slowAlreadyUsed, models }).action, 'escalate-split');
-
-  // Regression: tier=slow failing in stage=open-pr (after worker already ran OPENCODE_MODEL_SLOW) consumes the slow slot and trips breaker,
-  // while pre-agent stage=infra does NOT consume the slow slot before opencode executes
-  const slowOpenPrFailed = [
-    ...buildFail2,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=open-pr --> forbidden diff or API 502` },
-  ];
-  const afterSlowOpenPr = routeTask({ issue: { title: 'Slow open-pr fail', labels: [] }, comments: slowOpenPrFailed, models });
-  assert.equal(afterSlowOpenPr.action, 'escalate-split');
-  assert.equal(afterSlowOpenPr.infraFailures, 1);
-  assert.equal(analyzeAttemptHistory(slowOpenPrFailed).slowSubstantiveAttempts, 1);
-
-  const slowPreAgentInfraFailed = [
-    ...buildFail2,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=infra --> R2 cache timeout before opencode` },
-  ];
-  const afterSlowPreInfra = routeTask({ issue: { title: 'Slow pre-agent infra fail', labels: [] }, comments: slowPreAgentInfraFailed, models });
-  assert.equal(afterSlowPreInfra.action, 'run');
-  assert.equal(afterSlowPreInfra.tier, 'slow');
-  assert.equal(afterSlowPreInfra.infraFailures, 1);
-  assert.equal(analyzeAttemptHistory(slowPreAgentInfraFailed).slowSubstantiveAttempts, 0);
-
-  // Explicit circuit-breaker marker keeps routing halted until human sendback resets cycle
-  const alreadyHalted = [{ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${CIRCUIT_BREAKER_MARKER} halted` }];
-  assert.equal(routeTask({ issue: { title: 'Halted', labels: [] }, comments: alreadyHalted, models }).action, 'escalate-split');
-  assert.equal(
-    routeTask({
-      issue: { title: 'Halted', labels: [] },
-      comments: [...alreadyHalted, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER }],
-      models,
-    }).tier,
-    'primary',
-  );
-  const bridgeHalted = [bb(`${CIRCUIT_BREAKER_MARKER} halted after expired runs`)];
-  assert.deepEqual([rt(bridgeHalted).action, rt([...bridgeHalted, bb(SENDBACK_MARKER)]).tier], ['escalate-split', 'primary']);
-
-  // Event-driven unblocked-retry resets primary failure state onto OPENCODE_MODEL with handoff,
-  // while preserving OPENCODE_MODEL_SLOW single-shot consumption (L-113: never grants a 2nd automatic SLOW run without human sendback)
-  assert.equal(MAX_UNBLOCKED_RETRIES, 1);
-  const afterUnblockedRetry = [...slowFailed, wb(`${CIRCUIT_BREAKER_MARKER} slow failed`), bb(UNBLOCKED_RETRY_MARKER)];
-  const unblockedRoute = rt(afterUnblockedRetry);
-  assert.deepEqual(
-    [unblockedRoute.action, unblockedRoute.tier, unblockedRoute.model, unblockedRoute.failedAttempts, unblockedRoute.slowSubstantiveAttempts, unblockedRoute.unblockedRetries, shouldGenerateHandoff({ comments: afterUnblockedRetry })],
-    ['run', 'primary', models.primary, 0, 1, 1, true],
-  );
-  // If primary fails twice again post-unblocked-retry, breaker trips immediately instead of launching a 2nd OPENCODE_MODEL_SLOW run!
-  const postUnblockedPrimaryExhausted = [
-    ...afterUnblockedRetry,
-    wb(`${ATTEMPT_MARKER}:failed tier=primary stage=agent --> post-prereq fail 1`),
-    wb(`${ATTEMPT_MARKER}:failed tier=primary stage=judge --> post-prereq fail 2`),
-  ];
-  const exhaustedAfterUnblocked = rt(postUnblockedPrimaryExhausted);
-  assert.equal(exhaustedAfterUnblocked.action, 'escalate-split');
-  assert.match(exhaustedAfterUnblocked.reason, /OPENCODE_MODEL_SLOW single-shot already used/);
-  // 2nd automatic unblocked-retry trips MAX_UNBLOCKED_RETRIES=1; only human SENDBACK_MARKER resets both unblockedRetries and slowSubstantiveAttempts
-  const secondUnblockedRetry = [...afterUnblockedRetry, wb(`${CIRCUIT_BREAKER_MARKER} halted again`), bb(UNBLOCKED_RETRY_MARKER)];
-  assert.equal(rt(secondUnblockedRetry).action, 'escalate-split');
-  const humanResetAfterUnblocked = rt([...secondUnblockedRetry, bb(SENDBACK_MARKER)]);
-  assert.deepEqual([humanResetAfterUnblocked.action, humanResetAfterUnblocked.tier, humanResetAfterUnblocked.unblockedRetries, humanResetAfterUnblocked.slowSubstantiveAttempts], ['run', 'primary', 0, 0]);
-
-  // Fail-closed on missing/invalid OPENCODE_MODEL or OPENCODE_MODEL_SLOW (zero fallback shims)
-  assert.throws(() => routeTask({ issue: { title: 'Fix' }, comments: [], models: { primary: '', slow: models.slow } }), /OPENCODE_MODEL/);
-  assert.throws(() => routeTask({ issue: { title: 'Fix' }, comments: buildFail2, models: { primary: models.primary, slow: '' } }), /OPENCODE_MODEL_SLOW/);
+  const ci1 = [pr(P), bb(ciSha('1'))], ci12 = [...ci1, ...rep(11, (i) => [pr(P), bb(ciSha((i + 2).toString(16)))]).flat()];
+  ck(ci1, { ci: 1 }); ck(ci12, { ci: 12 }); ck([...ci12, bb(SENDBACK_MARKER)], { ci: 0 });
+  ck([...f4, pr(S), fl(P, 'agent', 1)], { ps: 1, rd: true });
+  const slowOp = [...f4, fl(S, 'open-pr', 502)], slowInf = [...f4, fl(S, 'infra', 'R2')];
+  ck(slowOp, { inf: 1 }); ck(slowInf, { t: S, inf: 1 });
+  assert.deepEqual([slowOp, slowInf].map((c) => analyzeAttemptHistory(c).slowSubstantiveAttempts), [1, 0]);
+  const unb = [...sf, wb(`${DECOMPOSE_REQUEST_MARKER} r`), wb(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1700 --> f`), bb(UNBLOCKED_RETRY_MARKER)];
+  ck(unb, { m: models.primary, f: 0, ss: 1, u: 1 });
+  assert.deepEqual([inf1, cf1, ci1, unb].map((comments) => shouldGenerateHandoff({ comments })), [true, true, true, true]);
+  const unbMany = [...unb, ...rep(PRIMARY_BUILD_FAILURE_THRESHOLD + 2, (i) => fl(P, 'agent', i))];
+  ck(unbMany); ck([...unbMany, bb(SENDBACK_MARKER)], { u: 0, ss: 0 });
+  assert.throws(() => routeTask({ issue: { title: 'F' }, comments: [], models: { primary: '', slow: models.slow } }), /OPENCODE_MODEL/);
+  assert.throws(() => routeTask({ issue: { title: 'F' }, comments: f4, models: { primary: models.primary, slow: '' } }), /OPENCODE_MODEL_SLOW/);
 
   // buildWorkerOpenCodeConfig enforces Tier-2 policies, question:deny, pins title/summary to OPENCODE_MODEL even on slow tier, and fails closed
   const primaryCfg = buildWorkerOpenCodeConfig('primary', models);
@@ -480,46 +351,15 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   assert.equal(onMixedProgress.primaryReviewFailures, 1);
   assert.equal(onMixedProgress.primaryTotalFailures, 2);
 
-  // 2nd distinct-SHA oc-pm CHANGES_REQUESTED confirms primary unable -> single-shot OPENCODE_MODEL_SLOW
-  const twoLlmRejects = [
-    ...reviewComments,
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER },
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:pr-opened tier=primary --> PR updated` },
-    {
-      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
-      created_at: '2026-12-01T18:20:00Z',
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606 (2222222bbbbb): still failing`,
-    },
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER },
-  ];
-  assert.equal(countFailedAttempts(twoLlmRejects), 2);
-  const escAfterTwoReviews = routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: twoLlmRejects, models });
-  assert.equal(escAfterTwoReviews.action, 'run');
-  assert.equal(escAfterTwoReviews.tier, 'slow');
-  assert.equal(escAfterTwoReviews.model, models.slow);
-
-  // Rejection of the single-shot OPENCODE_MODEL_SLOW PR immediately trips circuit breaker
-  const slowPrRejected = [
-    ...twoLlmRejects,
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${STATUS_IN_PROGRESS_MARKER} Worker started (attempt 3, tier slow).` },
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:pr-opened tier=slow --> PR updated by slow` },
-    {
-      user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
-      created_at: '2026-12-01T18:40:00Z',
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1606 (3333333ccccc): still failing after slow`,
-    },
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: LLM_SENDBACK_MARKER },
-  ];
-  assert.equal(analyzeAttemptHistory(slowPrRejected).slowFailures, 1);
-  assert.equal(routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: slowPrRejected, models }).action, 'escalate-split');
-
-  // Human sendback resets all failure streaks (including slowFailures) back to primary
-  const resetAfterSlow = [
-    ...slowPrRejected,
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER },
-  ];
-  assert.equal(countFailedAttempts(resetAfterSlow), 0);
-  assert.equal(routeTask({ issue: { title: 'Fix bug', labels: [{ name: 'ui' }] }, comments: resetAfterSlow, models }).tier, 'primary');
+  const r5 = [...reviewComments, bb(LLM_SENDBACK_MARKER), ...rep(PRIMARY_REVIEW_FAILURE_THRESHOLD - 1, (i) => [pr(P, i), rb(`${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #1606 (${String(i + 2).repeat(7)}bbbbb): f`, `2026-12-01T18:${12 + i}:00Z`), bb(LLM_SENDBACK_MARKER)]).flat()];
+  assert.equal(countFailedAttempts(r5), PRIMARY_REVIEW_FAILURE_THRESHOLD);
+  ck(r5, { t: S, m: models.slow }, 'F');
+  const sr = [...r5, wb(`${STATUS_IN_PROGRESS_MARKER} a6`), pr(S), rb(`${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #1606 (9999999ccccc): s`, '2026-12-01T18:40:00Z'), bb(LLM_SENDBACK_MARKER)];
+  ck(sr, { m: models.primary, s: 1, rd: true }, 'F');
+  const sc = [...sr, wb(`${DECOMPOSE_REQUEST_MARKER} g`), ...rep(6, (i) => [pr(P, i), rb(`${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #1606 (${String(i + 1).repeat(7)}ddddd): r`, `2026-12-01T18:${41 + i}:00Z`), bb(LLM_SENDBACK_MARKER)]).flat()];
+  ck(sc, {}, 'F');
+  const rst = [...sc, bb(SENDBACK_MARKER)];
+  assert.deepEqual([countFailedAttempts(rst), rt(rst, 'F').tier], [0, P]);
   const extractedCommentOnly = extractReviewFeedback(reviewComments);
   assert.equal(extractedCommentOnly.length, 1);
   assert.equal(extractedCommentOnly[0].author, REVIEW_BOT_LOGIN);
@@ -919,9 +759,8 @@ test('reconcile: tracks Project In progress issues, stage-aware circuit breakers
         projectStatus: 'In review',
         updatedAt: '2026-11-30T05:50:00Z',
         comments: [
-          { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> fail 1` },
-          { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=judge --> fail 2` },
-          { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=judge --> fail 3` },
+          ...Array.from({ length: PRIMARY_BUILD_FAILURE_THRESHOLD }, (_, i) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=primary stage=agent --> f${i}` })),
+          { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: `${ATTEMPT_MARKER}:failed tier=slow stage=judge --> sf` },
         ],
       },
       { number: 1450, blocked: true, updatedAt: '2026-11-30T01:00:00Z', comments: [] },
@@ -947,8 +786,10 @@ test('reconcile: tracks Project In progress issues, stage-aware circuit breakers
   assert.equal(res.summary.blockedIssues, 1);
   assert.equal(res.summary.mergeReadyPrs, 1);
   assert.equal(res.summary.failingPrs, 1);
-  assert.ok(res.actions.some((a) => a.kind === 'circuit-breaker-tripped' && a.issue === 1386));
-  assert.ok(!res.actions.some((a) => a.kind === 'clear-stale-running' || a.kind === 'mark-needs-split'));
+  assert.ok(res.actions.some((a) => a.kind === 'decompose-requested' && a.issue === 1386));
+  assert.ok(!res.actions.some((a) => /circuit-breaker-tripped|clear-stale-running|mark-needs-split/.test(a.kind)));
+  const wbR = (body) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body }), dC = wbR(`${DECOMPOSE_REQUEST_MARKER} p`);
+  assert.deepEqual([[dC], [dC, wbR(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1700 --> f`)]].map((comments) => reconcileState({ openIssues: [{ number: 1387, comments }] }, { nowMs }).actions.some((a) => a.kind === 'decompose-requested')), [true, false]);
   assert.ok(res.actions.some((a) => a.kind === 'enqueue-merge' && a.pr === 1601));
   assert.ok(res.actions.some((a) => a.kind === 'flag-pr-failure' && a.pr === 1602));
   assert.deepEqual(
@@ -1071,7 +912,7 @@ test('reconcile: tracks Project In progress issues, stage-aware circuit breakers
   assert.equal(liveMappedReconcile.summary.blockedIssues, 1);
   assert.deepEqual(liveMappedReconcile.summary.truncatedCommentsIssues, []);
   assert.deepEqual(liveMappedReconcile.summary.truncatedBlockedIssues, []);
-  assert.ok(liveMappedReconcile.actions.some((a) => a.kind === 'circuit-breaker-tripped' && a.issue === 1610 && a.failedAttempts === 3));
+  assert.ok(liveMappedReconcile.actions.some((a) => a.kind === 'decompose-requested' && a.issue === 1610 && a.failedAttempts === 3));
 
   // GraphQL pagination truncation flags on blockedBy(first: 20) & comments(last: 100)
   const truncatedGql = mapGraphqlIssuesPages([
@@ -3172,7 +3013,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   }
 });
 
-test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: caps, anti-loop, repo path-existence check, cycle prevention, and live applyPlan linking', () => {
+test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, anti-loop, repo path-existence check, cycle prevention, and live applyPlan linking', () => {
   const nowMs = Date.parse('2026-12-04T12:00:00Z');
   assert.deepEqual(
     [MAX_DECOMPOSE_PER_ISSUE, MAX_ISSUES_PER_DECOMPOSE, MAX_ISSUES_PER_RUN],
@@ -3181,15 +3022,15 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
 
   const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
   const humanUser = { type: 'User', login: 'pycabbage' };
-  const substantiveBreaker = {
+  const decomposeReq = {
     user: workerUser,
     created_at: '2026-12-04T11:00:00Z',
-    body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (OPENCODE_MODEL_SLOW single-shot failed (1 >= 1)).`,
+    body: `${DECOMPOSE_REQUEST_MARKER} Continuing on OPENCODE_MODEL.`,
   };
-  const infraBreaker = {
+  const otherCmt = {
     user: workerUser,
     created_at: '2026-12-04T11:00:00Z',
-    body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (2 infra/open-pr failures reached limit (2)).`,
+    body: `${STATUS_IN_PROGRESS_MARKER} run`,
   };
   const decomposedMarker = {
     user: workerUser,
@@ -3197,9 +3038,9 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
     body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1700 --> Prerequisite Task #1700 filed.`,
   };
 
-  assert.equal(isSubstantiveBreakerComment(substantiveBreaker), true);
-  assert.equal(isSubstantiveBreakerComment(infraBreaker), false);
-  assert.equal(isSubstantiveBreakerComment({ user: humanUser, body: substantiveBreaker.body }), false);
+  assert.equal(isDecomposeRequestComment(decomposeReq), true);
+  assert.equal(isDecomposeRequestComment(otherCmt), false);
+  assert.equal(isDecomposeRequestComment({ user: humanUser, body: decomposeReq.body }), false);
   assert.equal(countPmDecomposedComments([decomposedMarker]), 1);
   assert.equal(countPmDecomposedComments([{ user: humanUser, body: decomposedMarker.body }]), 0);
 
@@ -3212,10 +3053,11 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
     pull_request: false,
     issueType: 'Task',
     user: humanUser,
-    breakerComment: substantiveBreaker,
+    decomposeComment: decomposeReq,
     comments: [
       { user: workerUser, created_at: '2026-12-04T10:30:00Z', body: '<!-- harness-v2:attempt:failed tier=slow stage=judge --> [err] vfs-seed: more than 1024 seed files' },
-      substantiveBreaker,
+      decomposeReq,
+      otherCmt,
     ],
     openBlockers: [],
     blockingDependents: [1604],
@@ -3228,33 +3070,17 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
   assert.equal(checkBudget({ openIssues: eightOpen }).allow, true);
   const decompOn30 = checkBudget({ openIssues: full30Open, decomposeTarget: baseTarget });
   assert.deepEqual([decompOn30.allow, decompOn30.mode, decompOn30.remainingSlots], [true, 'decompose', 1]);
-  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, breakerComment: infraBreaker } }).allow, false);
-  for (const noiseReason of [
-    'merge-conflict retries (3) / failures (0) reached limit (2); halted without escalating to OPENCODE_MODEL_SLOW',
-    'unblocked-retry limit (2 > 1) exceeded; halted until human send-back',
-    'already tripped in current cycle; awaiting human send-back before retrying',
-  ]) {
-    const noiseBreaker = { user: workerUser, created_at: '2026-12-04T11:05:00Z', body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (${noiseReason}).` };
-    assert.equal(isSubstantiveBreakerComment(noiseBreaker), false, `must reject non-substantive breaker: ${noiseReason}`);
-    assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker, noiseBreaker]), false, `must supersede substantive breaker: ${noiseReason}`);
-    assert.equal(
-      checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, breakerComment: noiseBreaker, comments: [...baseTarget.comments, noiseBreaker] }, nowMs }).allow,
-      false,
-      `checkBudget must block non-substantive breaker: ${noiseReason}`,
-    );
-  }
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, decomposeComment: otherCmt } }).allow, false);
   assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, comments: [...baseTarget.comments, decomposedMarker] }, nowMs }).allow, false);
   assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, openBlockers: [{ number: 1700, state: 'open' }] }, nowMs }).allow, false);
   assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, openBlockers: null }, nowMs }).allow, false);
   assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, state: 'closed' }, nowMs }).allow, false);
-  // Substantive breaker superseded by human sendback or later infra breaker is no longer active
-  assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker]), true);
-  assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER }]), false);
-  assert.equal(hasActiveSubstantiveBreaker([substantiveBreaker, infraBreaker]), false);
+  const sb = { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER };
+  assert.deepEqual([hasActiveDecomposeRequest([decomposeReq, otherCmt]), hasActiveDecomposeRequest([decomposeReq, sb]), hasActiveDecomposeRequest([decomposeReq, decomposedMarker])], [true, false, false]);
   assert.equal(
     checkBudget({
       openIssues: [],
-      decomposeTarget: { ...baseTarget, breakerComment: null, comments: [...baseTarget.comments, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: SENDBACK_MARKER }] },
+      decomposeTarget: { ...baseTarget, decomposeComment: null, comments: [...baseTarget.comments, sb] },
       nowMs,
     }).allow,
     false,
@@ -3343,7 +3169,7 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
     snapshot: { openIssues: openWithHotCycle, closedIssues: [], openPrs: [], decomposeTarget: baseTarget },
   });
   assert.equal(decompPrompt, buildDecomposePrompt({ agentsMd: '# AGENTS', planMd: '# Plan', instructionsTail: 'L-115\t2026-12-04\tno timer repoke', snapshot: { openIssues: openWithHotCycle, closedIssues: [], openPrs: [], decomposeTarget: baseTarget } }));
-  assert.match(decompPrompt, /Circuit-Broken Issue #1605/);
+  assert.match(decompPrompt, /Decompose-Requested Issue #1605/);
   assert.match(decompPrompt, /vfs-seed: more than 1024 seed files/);
   assert.match(decompPrompt, /"action":"noop"/);
   assert.match(decompPrompt, /hallucinated paths are deterministically rejected/);
@@ -3363,7 +3189,7 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
   const collected = collectDecomposeTarget(
     'signature-studio/signature-studio',
     1605,
-    { comment: substantiveBreaker },
+    { comment: decomposeReq },
     {
       fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
       fetchIssueComments: () => baseTarget.comments,
@@ -3416,6 +3242,7 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
     fetchClosedIssues: () => [],
     fetchOpenPrs: () => [],
     fetchProject: mockProject,
+    fetchProjectItemStatus: () => 'In review',
     fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
     fetchIssueComments: () => baseTarget.comments,
     fetchIssueBlockers: () => [],
@@ -3447,6 +3274,11 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
   const backlogIdx = callLog.findIndex((c) => c.op === 'setField' && c.itemId === 'PVTI_I_1605' && c.optionId === 'O_Backlog');
   const readyIdx = callLog.findIndex((c) => c.op === 'setField' && c.itemId === 'PVTI_I_1700' && c.optionId === 'O_Ready');
   assert.ok(cmtIdx < blkIdx && blkIdx < backlogIdx && backlogIdx < readyIdx, 'pm-decomposed marker must be posted before attachBlocker/Backlog/Ready so partial failure cannot allow duplicate decomposition');
+
+  const ipL = [], no = () => [];
+  const ipR = applyPlan('signature-studio/signature-studio', validDecomp, { triggerEvent: 'issue_comment', triggerIssueNum: '1605', repoRoot: repo, fetchOpenIssues: () => eightOpen, fetchClosedIssues: no, fetchOpenPrs: no, fetchProject: mockProject, fetchProjectItemStatus: () => 'In progress', fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: 'T', body: 'B', state: 'open', type: { name: 'Task' }, user: humanUser }), fetchIssueComments: () => baseTarget.comments, fetchIssueBlockers: no, fetchIssueBlocking: no, createIssue: (_r, p) => ({ number: 1701, id: 91701, node_id: 'I_1701', ...p }), attachBlocker: (_r, n, id) => ipL.push(['b', n, id]), addProjectItem: (_p, id) => `PVTI_${id}`, setProjectField: (_p, i, f, o) => ipL.push(['s', i, f, o]), postIssueComment: (_r, n, b) => ipL.push(['c', n, b]) });
+  assert.deepEqual([ipR.decomposed, ipL.filter((c) => c[0] === 'b'), ipL.filter((c) => c[0] === 's' && c[2] === 'F_STATUS')], [{ target: 1605, prereq: 1701 }, [['b', 1605, 91701]], [['s', 'PVTI_I_1701', 'F_STATUS', 'O_Ready']]]);
+  assert.match(ipL.find((c) => c[0] === 'c')?.[2] ?? '', /keeping current In progress attempt running/);
 
   // Live re-check skips cleanly if #1605 was already decomposed between pm-plan and pm-apply
   const alreadyDecompApply = applyPlan('signature-studio/signature-studio', validDecomp, {
@@ -7297,14 +7129,11 @@ test('report-worker-attempt.sh: handles flat single-artifact, multi-artifact sub
     assert.equal(flatCalls[0].body.includes('PREPLANTED_JUDGE_MUST_NOT_PUBLISH_AT_STAGE_AGENT'), false);
     assert.equal(flatCalls[0].body.includes('### '), false);
 
-    // Verify model-router counts stage=agent as primaryBuildFailures (not infraFailures) and escalates to OPENCODE_MODEL_SLOW after 2 failures
+    // Verify model-router counts stage=agent as primaryBuildFailures (not infraFailures) and escalates to OPENCODE_MODEL_SLOW after 4 failures
     const models = { primary: 'console-test/primary-fast', slow: 'console-test/slow-deep' };
-    const twoAgentFails = [
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T07:40:00Z', body: flatCalls[0].body },
-      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T07:50:00Z', body: flatCalls[0].body },
-    ];
+    const twoAgentFails = Array.from({ length: PRIMARY_BUILD_FAILURE_THRESHOLD }, (_, i) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: `2026-12-04T07:${40 + i}:00Z`, body: flatCalls[0].body }));
     const hist = analyzeAttemptHistory(twoAgentFails);
-    assert.equal(hist.primaryBuildFailures, 2);
+    assert.equal(hist.primaryBuildFailures, PRIMARY_BUILD_FAILURE_THRESHOLD);
     assert.equal(hist.infraFailures, 0);
     const escalated = routeTask({ issue: { title: 'FLEX task', labels: [] }, comments: twoAgentFails, models });
     assert.equal(escalated.action, 'run');
@@ -7590,22 +7419,18 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   const retryPrompt = buildRetryPrompt({ originalPrompt: 'Original PM prompt', priorOutput: '{"action":"create"}', validationError: 'retired legacy naming' });
   assert.match(retryPrompt, /Corrective Retry \(Attempt 2 of 2[\s\S]*retired legacy naming/);
 
-  const bridgeCiBreaker = { user: bridgeUser, created_at: '2026-12-04T23:00:00Z', body: `${CIRCUIT_BREAKER_MARKER} Halted after 2 CI failure retries (latest sha aaaaaaaaaaaa).` };
-  const workerInfraBreaker = { user: workerUser, created_at: '2026-12-04T23:00:00Z', body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (2 infra/open-pr failures reached limit (2)).` };
-  const substantiveBreaker = { user: workerUser, created_at: '2026-12-04T23:00:00Z', body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (OPENCODE_MODEL_SLOW single-shot failed (1 >= 1)).` };
-  assert.deepEqual([isSubstantiveBreakerComment(bridgeCiBreaker), isSubstantiveBreakerComment(workerInfraBreaker), isSubstantiveBreakerComment(substantiveBreaker)], [false, false, true]);
+  const substantiveBreaker = { user: workerUser, created_at: '2026-12-04T23:00:00Z', body: `${DECOMPOSE_REQUEST_MARKER} go` };
+  assert.deepEqual([isDecomposeRequestComment({ user: bridgeUser, body: substantiveBreaker.body }), isDecomposeRequestComment(substantiveBreaker)], [false, true]);
 
   const starvedBoard = [
-    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [], circuitBroken: true },
+    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [], circuitBroken: false },
     { number: 1604, title: 'Generators wave 1', body: 'lift/plugins/sytrus/plugin.tsv', openBlockers: [1599], circuitBroken: false },
   ];
   const nonStarvedBoard = [...starvedBoard, { number: 1620, title: 'Runnable task', body: '', openBlockers: [], circuitBroken: false }];
   const truncatedBoard = [...starvedBoard, { number: 1621, title: 'Unverified task', body: '', openBlockers: [], circuitBroken: false, commentsTruncated: true }];
-  const subTarget = { number: 1599, node_id: 'I_1599', title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', state: 'open', pull_request: false, issueType: 'Task', user: humanUser, breakerComment: substantiveBreaker, comments: [substantiveBreaker], openBlockers: [], blockingDependents: [1604] };
-  assert.equal(checkBudget({ openIssues: starvedBoard, decomposeTarget: { ...subTarget, breakerComment: bridgeCiBreaker, comments: [bridgeCiBreaker] }, nowMs }).allow, false);
-  assert.equal(checkBudget({ openIssues: starvedBoard, decomposeTarget: { ...subTarget, breakerComment: workerInfraBreaker, comments: [workerInfraBreaker] }, nowMs }).allow, false);
+  const subTarget = { number: 1599, node_id: 'I_1599', title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', state: 'open', pull_request: false, issueType: 'Task', user: humanUser, decomposeComment: substantiveBreaker, comments: [substantiveBreaker], openBlockers: [], blockingDependents: [1604] };
   const subStarvedBud = checkBudget({ openIssues: starvedBoard, decomposeTarget: subTarget, nowMs });
-  assert.deepEqual([subStarvedBud.allow, subStarvedBud.mode, subStarvedBud.canReplenish, subStarvedBud.remainingSlots], [true, 'decompose', true, 1]);
+  assert.deepEqual([subStarvedBud.allow, subStarvedBud.mode, subStarvedBud.canReplenish, subStarvedBud.otherRunnableOpenCount, subStarvedBud.remainingSlots], [true, 'decompose', true, 0, 1]);
   assert.equal(checkBudget({ openIssues: truncatedBoard, decomposeTarget: subTarget, nowMs }).canReplenish, false);
   assert.match(buildPmPrompt({ snapshot: { openIssues: starvedBoard, closedIssues: [], openPrs: [], decomposeTarget: subTarget } }), /Queue starvation fallback/);
 
@@ -7688,10 +7513,14 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
     assert.notEqual(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: { ...repEnv, SELECT_RES: 'success', CLAIMED: '[1640]', ROUTES_JSON: '{"1640":{"tier":"primary"}}', WORKER_RES: 'failure' }, encoding: 'utf8' }).status, 0);
     assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment').length, 1, 'read failure on retry must NOT blindly re-POST');
     fs.renameSync(path.join(binDir, 'gh-orig2'), path.join(binDir, 'gh'));
-
-    fs.writeFileSync(ghLog, '');
-    assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], { env: { ...repEnv, FAIL1: '', MOCK_COMMENTS_JSON: JSON.stringify([{ user: bridgeUser, body: '<!-- project-bridge:run -->' }, { user: workerUser, body: `${CIRCUIT_BREAKER_MARKER} tripped` }]) }, encoding: 'utf8' }).status, 0);
-    assert.equal(fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'issue' && a[1] === 'comment').length, 0);
+    const ro = path.join(tmp, 'ro'), evP = path.join(tmp, 'ev'), rbD = path.join(tmp, 'rb');
+    fs.mkdirSync(rbD, { recursive: true }); fs.writeFileSync(ghLog, '');
+    fs.writeFileSync(evP, JSON.stringify({ issue: { number: 1640 }, comment: { id: 500, user: bridgeUser, body: '<!-- project-bridge:run:retry -->' } }));
+    fs.writeFileSync(path.join(rbD, 'gh'), `#!${process.execPath}\nconst f=require('node:fs'),a=process.argv.slice(2);f.appendFileSync(process.env.GH_LOG_FILE,JSON.stringify(a)+'\\n');if(a[0]=='api')process.stdout.write(a.some(x=>x.includes('/comments'))?process.env.MC:a.some(x=>/blocked_by|sub_issues/.test(x))?'[]':'{"number":1640,"title":"T","body":"a","state":"open","type":{"name":"Task"},"user":{"login":"pycabbage","type":"User"},"labels":[]}');\n`, { mode: 0o755 });
+    const mc = [...Array.from({ length: PRIMARY_BUILD_FAILURE_THRESHOLD }, (_, i) => ({ id: i + 1, user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=primary stage=judge --> f` })), { id: 9, user: workerUser, body: `${ATTEMPT_MARKER}:failed tier=slow stage=judge --> s` }, { id: 500, user: bridgeUser, body: '<!-- project-bridge:run:retry -->' }];
+    assert.equal(spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-select-and-route.sh')], { cwd: repo, env: { ...repEnv, PATH: `${rbD}:${process.env.PATH}`, GITHUB_OUTPUT: ro, GITHUB_EVENT_NAME: 'issue_comment', GITHUB_EVENT_PATH: evP, OPENCODE_MODEL: 'console-t/p', OPENCODE_MODEL_SLOW: 'console-t/s', MC: JSON.stringify(mc) } }).status, 0);
+    const o = fs.readFileSync(ro, 'utf8'), b = fs.readFileSync(ghLog, 'utf8').trim().split('\n').map(JSON.parse).filter((a) => a[0] === 'issue').map((a) => a[a.indexOf('--body') + 1]);
+    assert.ok(/^claimed=\[1640\]$/m.test(o) && !o.includes('halted=') && b.length === 2 && b[0].startsWith(DECOMPOSE_REQUEST_MARKER) && b[1].startsWith(STATUS_IN_PROGRESS_MARKER) && /tier primary/.test(b[1]));
 
     const ghOut = path.join(tmp, 'gh-out.txt'), rtPrep = path.join(tmp, 'rt-prep'); fs.mkdirSync(rtPrep, { recursive: true });
     const [originDir, seedDir, workDir] = ['origin.git', 'seed', 'work'].map((d) => path.join(tmp, d));

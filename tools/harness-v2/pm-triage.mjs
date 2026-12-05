@@ -12,6 +12,7 @@ import { REVIEW_BOT_LOGIN } from './auto-merge-gate.mjs';
 import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
+import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER } from './model-router.mjs';
 import { normalizeGraphqlAuthorLogin } from './reconcile.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
@@ -127,6 +128,8 @@ query($owner: String!, $name: String!) {
 `;
 const Q_PROJECT =
   'query($login: String!, $number: Int!) { organization(login: $login) { projectV2(number: $number) { id fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }';
+const Q_ITEM_STATUS =
+  'query($node: ID!) { node(id: $node) { ... on Issue { projectItems(first: 20) { nodes { project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }';
 const M_ADD =
   'mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }';
 const M_SET =
@@ -718,14 +721,11 @@ function isTrustedIssueAuthor(user) {
   return user.type === 'Bot' && user.login === WORKER_BOT_LOGIN;
 }
 
-const NON_SUBSTANTIVE_BREAKER_RE =
-  /infra\/open-pr failures|merge-conflict retries|ci[- ]failure retries|unblocked-retry limit|already tripped in current cycle|unmerged PR closures|pr-review failure rerun/i;
-
-export function isSubstantiveBreakerComment(comment) {
+export function isDecomposeRequestComment(comment) {
   if (!comment || typeof comment !== 'object') return false;
   if (comment.user?.type !== 'Bot' || comment.user?.login !== WORKER_BOT_LOGIN) return false;
   const body = String(comment.body ?? '').trim();
-  return body.startsWith(CIRCUIT_BREAKER_MARKER) && !NON_SUBSTANTIVE_BREAKER_RE.test(body);
+  return body.startsWith(DECOMPOSE_REQUEST_MARKER);
 }
 
 export function deriveCircuitBreakerState(comments = []) {
@@ -760,20 +760,20 @@ export function hasActiveCircuitBreaker(comments = []) {
   return deriveCircuitBreakerState(comments) === 'active';
 }
 
-export function hasActiveSubstantiveBreaker(comments = []) {
+export function hasActiveDecomposeRequest(comments = []) {
   if (!Array.isArray(comments)) return false;
   let active = false;
   for (const c of comments) {
     if (c?.user?.type !== 'Bot') continue;
     const login = String(c.user?.login ?? '');
     const body = String(c?.body ?? '').trim();
-    if (login === BRIDGE_BOT_LOGIN && (body.startsWith('<!-- project-bridge:run') || body.startsWith(CIRCUIT_BREAKER_MARKER))) {
+    if (login === BRIDGE_BOT_LOGIN && body.startsWith(SENDBACK_MARKER)) {
       active = false;
     } else if (login === WORKER_BOT_LOGIN) {
-      if (body.startsWith('<!-- harness-v2:status:in-progress')) {
+      if (body.includes(PM_DECOMPOSED_MARKER_PREFIX) || body.includes(PM_REPLENISHED_MARKER_PREFIX)) {
         active = false;
-      } else if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
-        active = !NON_SUBSTANTIVE_BREAKER_RE.test(body);
+      } else if (body.startsWith(DECOMPOSE_REQUEST_MARKER)) {
+        active = true;
       }
     }
   }
@@ -962,66 +962,45 @@ export function checkBudget({
   const queueStats = { openTaskCount, activeOpenCount, runnableOpenCount, blockedTaskCount, haltedTaskCount, truncatedCommentsTaskCount };
   if (decomposeTarget != null) {
     const targetNum = Number(decomposeTarget?.number);
-    const denyBreaker = (mode, reason) => ({
+    const pfx = `issue #${targetNum}`;
+    const denyDecompose = (reason) => ({
       allow: false,
-      mode,
+      mode: 'decompose',
       ...(Number.isInteger(targetNum) && targetNum > 0 ? { targetIssue: targetNum } : {}),
       reason,
       ...queueStats,
       remainingSlots: 0,
     });
-    if (!Number.isInteger(targetNum) || targetNum <= 0) {
-      return denyBreaker('decompose', 'invalid decompose target issue number');
-    }
-    if (decomposeTarget.pull_request) {
-      return denyBreaker('decompose', `issue #${targetNum} is a pull request`);
-    }
-    if (String(decomposeTarget.state ?? '').toLowerCase() !== 'open') {
-      return denyBreaker('decompose', `issue #${targetNum} is not open`);
-    }
     const issueType = String(decomposeTarget.issueType ?? decomposeTarget.type?.name ?? '');
-    if (issueType !== 'Task') {
-      return denyBreaker('decompose', `issue #${targetNum} type is not Task (${issueType || 'none'})`);
-    }
-    if (decomposeTarget.user !== undefined && !isTrustedIssueAuthor(decomposeTarget.user)) {
-      return denyBreaker('decompose', `issue #${targetNum} author is not trusted`);
-    }
-    if (!Array.isArray(decomposeTarget.comments)) {
-      return denyBreaker('decompose', `issue #${targetNum} comments unverified`);
-    }
-    const hasExplicitBreaker = decomposeTarget.breakerComment !== undefined && decomposeTarget.breakerComment !== null;
-    if (hasExplicitBreaker && !isSubstantiveBreakerComment(decomposeTarget.breakerComment)) {
-      return denyBreaker('decompose', `issue #${targetNum} trigger comment is not a substantive circuit-breaker from ${WORKER_BOT_LOGIN}`);
-    }
-    if (!hasActiveSubstantiveBreaker(decomposeTarget.comments)) {
-      return denyBreaker('decompose', `issue #${targetNum} has no active substantive circuit-breaker (superseded or infra-only)`);
+    const cmts = decomposeTarget.comments, blks = decomposeTarget.openBlockers;
+    const priorDecomposes = Array.isArray(cmts) ? countPmDecomposedComments(cmts) : 0;
+    const openBlockerCount = Array.isArray(blks) ? blks.filter((b) => String(b?.state ?? 'open').toLowerCase() === 'open').length : 0;
+    for (const [bad, reason] of [
+      [!Number.isInteger(targetNum) || targetNum <= 0, 'invalid decompose target issue number'],
+      [Boolean(decomposeTarget.pull_request), `${pfx} is a pull request`],
+      [String(decomposeTarget.state ?? '').toLowerCase() !== 'open', `${pfx} is not open`],
+      [issueType !== 'Task', `${pfx} type is not Task (${issueType || 'none'})`],
+      [decomposeTarget.user !== undefined && !isTrustedIssueAuthor(decomposeTarget.user), `${pfx} author is not trusted`],
+      [!Array.isArray(cmts), `${pfx} comments unverified`],
+      [decomposeTarget.decomposeComment != null && !isDecomposeRequestComment(decomposeTarget.decomposeComment), `${pfx} trigger comment is not a decompose-request from ${WORKER_BOT_LOGIN}`],
+      [priorDecomposes >= MAX_DECOMPOSE_PER_ISSUE, `${pfx} already decomposed (${priorDecomposes}/${MAX_DECOMPOSE_PER_ISSUE})`],
+      [Array.isArray(cmts) && !hasActiveDecomposeRequest(cmts), `${pfx} has no active decompose-request comment`],
+      [!Array.isArray(blks), `${pfx} blocked_by state unverified`],
+      [openBlockerCount > 0, `${pfx} already has ${openBlockerCount} open blocked_by blocker(s)`],
+      [decomposeTarget.blockingDependentsTruncated === true, `${pfx} blocking dependents graph exceeded safety cap (${MAX_TRANSITIVE_DEPENDENTS}); fail-closed to avoid cycles`],
+    ]) {
+      if (bad) return denyDecompose(reason);
     }
     const remainingSlots = MAX_ISSUES_PER_DECOMPOSE;
-    const queueConfirmedStarved = runnableOpenCount === 0 && truncatedCommentsTaskCount === 0;
-
-    const priorDecomposes = countPmDecomposedComments(decomposeTarget.comments);
-    if (priorDecomposes >= MAX_DECOMPOSE_PER_ISSUE) {
-      return denyBreaker('decompose', `issue #${targetNum} already decomposed (${priorDecomposes}/${MAX_DECOMPOSE_PER_ISSUE})`);
-    }
-    if (!Array.isArray(decomposeTarget.openBlockers)) {
-      return denyBreaker('decompose', `issue #${targetNum} blocked_by state unverified`);
-    }
-    const openBlockerCount = decomposeTarget.openBlockers.filter(
-      (b) => String(b?.state ?? 'open').toLowerCase() === 'open',
+    const otherRunnableOpenCount = nonPrOpen.filter(
+      (i) => Number(i?.number) !== targetNum && i?.circuitBroken !== true && !isIssueBlocked(i) && i?.commentsTruncated !== true,
     ).length;
-    if (openBlockerCount > 0) {
-      return denyBreaker('decompose', `issue #${targetNum} already has ${openBlockerCount} open blocked_by blocker(s)`);
-    }
-    if (decomposeTarget.blockingDependentsTruncated === true) {
-      return denyBreaker(
-        'decompose',
-        `issue #${targetNum} blocking dependents graph exceeded safety cap (${MAX_TRANSITIVE_DEPENDENTS}); fail-closed to avoid cycles`,
-      );
-    }
+    const queueConfirmedStarved = otherRunnableOpenCount === 0 && truncatedCommentsTaskCount === 0;
     return {
       allow: true,
       mode: 'decompose',
       canReplenish: queueConfirmedStarved,
+      otherRunnableOpenCount,
       targetIssue: targetNum,
       reason: `decompose eligible for #${targetNum} (open=${openTaskCount}, runnable=${runnableOpenCount}, maxNew=${remainingSlots})`,
       ...queueStats,
@@ -1080,7 +1059,7 @@ export function validatePmPlan(
   if (isDecompose) {
     if (rawMode === 'replenish') {
       if (!budget.canReplenish) {
-        return { ok: false, error: 'mode "replenish" is only permitted when runnableOpenCount === 0' };
+        return { ok: false, error: 'mode "replenish" is only permitted when 0 other runnable tasks exist (excluding target)' };
       }
       effectiveMode = 'replenish';
     } else if (rawMode === '' || rawMode === 'decompose') {
@@ -1089,7 +1068,7 @@ export function validatePmPlan(
       return { ok: false, error: `invalid mode: ${JSON.stringify(rawPlan.mode)}` };
     }
   } else if (rawMode) {
-    return { ok: false, error: `mode ${JSON.stringify(rawPlan.mode)} is only permitted on circuit-breaker events` };
+    return { ok: false, error: `mode ${JSON.stringify(rawPlan.mode)} is only permitted on decompose-request events` };
   }
   if (!Array.isArray(rawPlan.issues) || rawPlan.issues.length === 0) {
     return { ok: false, error: 'action=create requires a non-empty issues array' };
@@ -1269,7 +1248,7 @@ function formatDecomposeComments(comments = []) {
     const body = String(c?.body ?? '');
     return (
       body.includes('<!-- harness-v2:attempt:failed') ||
-      body.includes(CIRCUIT_BREAKER_MARKER) ||
+      body.includes(DECOMPOSE_REQUEST_MARKER) ||
       body.includes('<!-- harness-v2:llm-review:changes-requested -->')
     );
   });
@@ -1300,7 +1279,7 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
 
   return [
     'You are the stateless, read-only Event-Driven PM Prerequisite Decomposer for Signature Studio.',
-    `Trigger: substantive circuit-breaker on Issue #${targetNum} (${target.title ?? ''}).`,
+    `Trigger: non-halting decompose-request on Issue #${targetNum} (${target.title ?? ''}) after repeated failures (worker continues running on OPENCODE_MODEL per L-117).`,
     `Limit: at most ${budget.remainingSlots} prerequisite Task issue (open=${budget.openTaskCount}, runnable=${budget.runnableOpenCount}, no artificial open/24h cap per L-117).`,
     '',
     '### Evidence-Grounded Decomposition Rules (L-115)',
@@ -1308,14 +1287,14 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     `2. Propose AT MOST 1 concrete prerequisite unblocking Task (\`"action":"create"\` with 1 issue) ONLY when the failure/review logs AND current HEAD source code prove a concrete, out-of-scope architectural/runtime/build blocker that MUST land before Issue #${targetNum} can succeed (e.g., a shared VFS/runtime/toolchain limit or shared crash outside #${targetNum}'s scope).`,
     ...(budget.canReplenish
       ? [
-          `3. Queue starvation fallback (\`runnable === 0\`): if NO verifiable out-of-scope prerequisite exists for #${targetNum}, instead of returning \`{"action":"noop","reason":"...","issues":[]}\` while the board has 0 runnable tasks, you MAY return \`"action":"create","mode":"replenish"\` with AT MOST 1 independent, UNBLOCKED Task (\`"blocked_by":[]\`) from \`pm-work/plan.md\` that does NOT link to #${targetNum} and does NOT mention or edit any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) touched by open issues so it enters \`Ready\` immediately. If no genuine unblocked milestone exists either, return \`{"action":"noop","reason":"...","issues":[]}\`.`,
+          `3. Queue starvation fallback (\`otherRunnable === 0\`, excluding #${targetNum}): if no out-of-scope prerequisite exists, you MAY return \`"action":"create","mode":"replenish"\` with <=1 independent unblocked Task (\`"blocked_by":[]\`) from \`pm-work/plan.md\` not linking #${targetNum} and not touching open-issue shared hot files (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}); else \`{"action":"noop","reason":"...","issues":[]}\`.`,
         ]
       : [
           '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[]}` — NEVER file vague, speculative, or busywork tickets.',
         ]),
     '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected.',
     '5. Size MUST be M, L, or XL (never S, L-037). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
-    `6. Do NOT list #${targetNum} (or issues blocked by #${targetNum}) in \`blocked_by\` — the harness automatically links #${targetNum} as blocked_by your prerequisite Task, moves #${targetNum} to Backlog, and re-ignites #${targetNum} once the prerequisite closes.`,
+    `6. Do NOT list #${targetNum} (or its dependents) in \`blocked_by\` — the harness links #${targetNum} blocked_by your prerequisite, moves #${targetNum} to Backlog when not In progress, and re-ignites #${targetNum} (Backlog or In review) once the prerequisite closes.`,
     '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-115); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
     `8. If the prerequisite touches any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) already touched by an UNRELATED open Issue (excluding #${targetNum} and its dependents), list that open Issue number in \`blocked_by\`.`,
     '',
@@ -1337,7 +1316,7 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     '```',
     '',
     '---',
-    `## Circuit-Broken Issue #${targetNum}: ${target.title ?? ''}`,
+    `## Decompose-Requested Issue #${targetNum}: ${target.title ?? ''}`,
     clippedBody,
     '',
     `## Recent Worker / Reviewer Failure Comments on #${targetNum}`,
@@ -1643,7 +1622,7 @@ export function collectDecomposeTarget(repo, issueNum, eventPayload = null, deps
     fetchIssueBlocking,
   );
   const evComment = eventPayload?.comment;
-  const breakerComment = evComment
+  const decomposeComment = evComment
     ? {
         user: evComment.user ? { login: evComment.user.login, type: evComment.user.type } : null,
         body: String(evComment.body ?? ''),
@@ -1660,7 +1639,7 @@ export function collectDecomposeTarget(repo, issueNum, eventPayload = null, deps
     pull_request: Boolean(issue.pull_request),
     issueType: issue.type?.name ?? null,
     user: issue.user ? { login: issue.user.login, type: issue.user.type } : null,
-    breakerComment,
+    decomposeComment,
     comments: comments.map((c) => ({
       user: c?.user ? { login: c.user.login, type: c.user.type } : null,
       body: String(c?.body ?? ''),
@@ -1727,6 +1706,13 @@ export function applyPlan(repo, plan, deps = {}) {
     deps.addProjectItem ?? ((projectId, nodeId) => ghGql(M_ADD, { project: projectId, content: nodeId }).addProjectV2ItemById.item.id);
   const setProjectField =
     deps.setProjectField ?? ((projectId, itemId, fieldId, optionId) => ghGql(M_SET, { project: projectId, item: itemId, field: fieldId, option: optionId }));
+  const fetchProjectItemStatus =
+    deps.fetchProjectItemStatus ??
+    ((projectId, nodeId) => {
+      if (!nodeId) return null;
+      const items = ghGql(Q_ITEM_STATUS, { node: nodeId })?.node?.projectItems?.nodes ?? [];
+      return items.find((i) => i?.project?.id === projectId)?.fieldValueByName?.name ?? null;
+    });
 
   let projectMeta = null;
   const ensureProject = () => {
@@ -1801,10 +1787,10 @@ export function applyPlan(repo, plan, deps = {}) {
       break;
     }
     if (isDecompose && isReplenish) {
-      if (liveBudget.runnableOpenCount !== 0 || liveBudget.truncatedCommentsTaskCount !== 0) {
+      if (!liveBudget.canReplenish) {
         skipped.push({
           title: item.title,
-          reason: `live queue not confirmed starved (runnable=${liveBudget.runnableOpenCount}, unverified=${liveBudget.truncatedCommentsTaskCount})`,
+          reason: `live queue not confirmed starved (otherRunnable=${liveBudget.otherRunnableOpenCount ?? liveBudget.runnableOpenCount}, unverified=${liveBudget.truncatedCommentsTaskCount})`,
         });
         break;
       }
@@ -1848,6 +1834,10 @@ export function applyPlan(repo, plan, deps = {}) {
     }
 
     const { proj, statusField, sizeField, statusOpts } = ensureProject();
+    const liveTargetStatus =
+      isDecompose && !isReplenish && liveDecomposeTarget
+        ? fetchProjectItemStatus(proj.id, liveDecomposeTarget.node_id)
+        : null;
     const issue = createIssue(repo, {
       title: item.title,
       body: item.body,
@@ -1862,15 +1852,20 @@ export function applyPlan(repo, plan, deps = {}) {
             (blockerId) => attachBlocker(repo, issue.number, blockerId),
           );
     if (isDecompose && !isReplenish && liveDecomposeTarget) {
+      const targetInProgress = liveTargetStatus === 'In progress';
       postIssueComment(
         repo,
         liveDecomposeTarget.number,
-        `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${issue.number} --> Prerequisite Task #${issue.number} filed to unblock this issue; moved to Backlog until #${issue.number} closes.`,
+        targetInProgress
+          ? `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${issue.number} --> Prerequisite #${issue.number} filed and linked as blocked_by while keeping current In progress attempt running.`
+          : `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${issue.number} --> Prerequisite #${issue.number} filed; moved to Backlog until #${issue.number} closes.`,
       );
       try {
         attachBlocker(repo, liveDecomposeTarget.number, issue.id);
-        const targetItemId = addProjectItem(proj.id, liveDecomposeTarget.node_id);
-        setProjectField(proj.id, targetItemId, statusField.id, statusOpts.get('Backlog'));
+        if (!targetInProgress && fetchProjectItemStatus(proj.id, liveDecomposeTarget.node_id) !== 'In progress') {
+          const targetItemId = addProjectItem(proj.id, liveDecomposeTarget.node_id);
+          setProjectField(proj.id, targetItemId, statusField.id, statusOpts.get('Backlog'));
+        }
       } catch (err) {
         try {
           postIssueComment(

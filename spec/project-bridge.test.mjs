@@ -39,7 +39,9 @@ import {
   reason,
 } from '../tools/select-targets.mjs';
 import {
+  DECOMPOSE_REQUEST_MARKER,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
+  PRIMARY_REVIEW_FAILURE_THRESHOLD,
   UNBLOCKED_RETRY_MARKER,
   countFailedAttempts,
   extractReviewFeedback,
@@ -1736,48 +1738,13 @@ test('select-targets & model-router: /retry abolished, Bridge bot triggers only,
   assert.equal(llmRetry.tier, 'primary');
   assert.equal(llmRetry.model, models.primary);
 
-  const llmBounce2 = [
-    ...llmBounce1,
-    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened tier=primary --> PR updated' },
-    {
-      user: { type: 'Bot', login: BRIDGE_CONFIG.reviewBotLogin },
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (2222222bbbbb): still broken`,
-    },
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER },
-  ];
-  assert.equal(countFailedAttempts(llmBounce2), 2);
-  const llmSlow = routeTask({
-    issue: { title: 'Fix DPI', labels: [] },
-    comments: llmBounce2,
-    models,
-  });
-  assert.equal(llmSlow.action, 'run');
-  assert.equal(llmSlow.tier, 'slow');
-  assert.equal(llmSlow.model, models.slow);
-
-  const llmBounce3AfterSlow = [
-    ...llmBounce2,
-    { user: { type: 'Bot', login: BRIDGE_CONFIG.workerBotLogin }, body: '<!-- harness-v2:attempt:pr-opened tier=slow --> PR updated by slow' },
-    {
-      user: { type: 'Bot', login: BRIDGE_CONFIG.reviewBotLogin },
-      body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} Automated LLM Code Review requested changes on PR #1608 (3333333ccccc): still broken after slow`,
-    },
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_LLM_SENDBACK_MARKER },
-  ];
-  assert.equal(countFailedAttempts(llmBounce3AfterSlow), 3);
-  assert.equal(
-    routeTask({
-      issue: { title: 'Fix DPI', labels: [] },
-      comments: llmBounce3AfterSlow,
-      models,
-    }).action,
-    'escalate-split',
-  );
-
-  const resetAfterSlow = [
-    ...llmBounce3AfterSlow,
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: BRIDGE_SENDBACK_MARKER },
-  ];
+  const b = (login, body) => ({ user: { type: 'Bot', login }, body }), rt = (comments) => routeTask({ issue: { title: 'F', labels: [] }, comments, models });
+  const pr = (t) => b(BRIDGE_CONFIG.workerBotLogin, `<!-- harness-v2:attempt:pr-opened tier=${t} --> P`), rv = (s) => b(BRIDGE_CONFIG.reviewBotLogin, `${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #1608 (${s}): f`), sb = (m) => b(BRIDGE_BOT_LOGIN, m);
+  const bnc = [...llmBounce1, ...Array.from({ length: PRIMARY_REVIEW_FAILURE_THRESHOLD - 1 }, (_, i) => [pr('primary'), rv(`${String(i + 2).repeat(7)}bbbbb`), sb(BRIDGE_LLM_SENDBACK_MARKER)]).flat()];
+  const sR = rt(bnc), postS = [...bnc, pr('slow'), rv('9999999ccccc'), sb(BRIDGE_LLM_SENDBACK_MARKER)], pR = rt(postS);
+  const cont = [...postS, b(BRIDGE_CONFIG.workerBotLogin, `${DECOMPOSE_REQUEST_MARKER} g`), pr('primary'), rv('1111111ddddd'), sb(BRIDGE_LLM_SENDBACK_MARKER)], cR = rt(cont);
+  assert.deepEqual([countFailedAttempts(bnc), sR.action, sR.tier, sR.model, countFailedAttempts(postS), pR.action, pR.tier, pR.model, pR.requestDecompose, cR.action, cR.tier, cR.requestDecompose], [PRIMARY_REVIEW_FAILURE_THRESHOLD, 'run', 'slow', models.slow, PRIMARY_REVIEW_FAILURE_THRESHOLD + 1, 'run', 'primary', models.primary, true, 'run', 'primary', false]);
+  const resetAfterSlow = [...cont, sb(BRIDGE_SENDBACK_MARKER)];
   assert.equal(countFailedAttempts(resetAfterSlow), 0);
   const routedAfterSlow = routeTask({
     issue: { title: 'Fix DPI', labels: [] },
@@ -2037,7 +2004,7 @@ test('project-bridge L-115 event-driven unblocked-retry: pm-decomposed prerequis
     [true, true],
   );
   assert.equal(inspectIssueComments(mkBridgeNode({ number: 1599, comments: [breakerCmt, spoofDecompUser, spoofDecompBot] }), nowMs).hasPmDecomposed, false);
-  assert.equal(inspectIssueComments(mkBridgeNode({ number: 1599, comments: [decompCmt] }), nowMs).hasPmDecomposed, false);
+  assert.equal(inspectIssueComments(mkBridgeNode({ number: 1599, comments: [decompCmt] }), nowMs).hasPmDecomposed, true);
   const afterUnblocked = inspectIssueComments(
     mkBridgeNode({ number: 1599, comments: [breakerCmt, decompCmt, botCmt(minsAgo(20), B_BOT, BC.unblockedRetryMarker)] }),
     nowMs,
@@ -2078,33 +2045,34 @@ test('project-bridge L-115 event-driven unblocked-retry: pm-decomposed prerequis
       blockedBy: [{ state: 'CLOSED' }],
       comments: [breakerCmt, decompCmt, botCmt(minsAgo(60), B_BOT, BC.unblockedRetryMarker), botCmt(minsAgo(10), W_BOT, `${BC.breakerMarker} second fail`)],
     });
-    const byId = new Map([decompReady, plainBreaker, postRetryBreaker].map((n) => [n.id, n]));
+    const wc = (m, b) => botCmt(minsAgo(m), W_BOT, b), pO = wc(30, `${BC.attemptPrOpenedPrefix} tier=primary --> P`), fB = `${BC.attemptFailedPrefix} tier=primary stage=judge --> f`, rC = botCmt(minsAgo(15), 'oc-pm-for-signature-studio', `${BC.llmReviewMarker} #1616 (1111111aaaa): x`), kC = wc(12, '<!-- harness-v2:restack-conflict pr=#121 --> c'), sC = wc(10, `${BC.startedMarker} r`), U = BC.unblockedRetryMarker;
+    const mkIr = (number, comments, status = 'In review') => mkBridgeNode({ number, status, blockedBy: [{ state: 'CLOSED' }], comments });
+    const inRevD = mkIr(1612, [decompCmt]), ns = [1612, 1613, 1614, 1615, 1616, 1617, 1618, 1619, 1620, 1621];
+    const byId = new Map([decompReady, plainBreaker, postRetryBreaker, inRevD, mkIr(1613, []), mkIr(1614, [decompCmt, pO]), mkIr(1615, [decompCmt, pO, wc(20, fB)]), mkIr(1616, [decompCmt, pO, rC]), mkIr(1617, [sC, decompCmt], 'In progress'), mkIr(1618, [decompCmt, pO], 'Backlog'), mkIr(1619, [decompCmt, pO], 'Backlog'), mkIr(1620, [decompCmt, pO]), mkIr(1621, [decompCmt, pO, kC])].map((n) => [n.id, n]));
     const evCalls = [];
     globalThis.fetch = mkBridgeFetch(evCalls, {
-      rest: (u) =>
-        u.includes('/issues/1700/dependencies/blocking')
-          ? Response.json([
-              { number: 1599, node_id: 'I_1599', state: 'open' },
-              { number: 1605, node_id: 'I_1605', state: 'open' },
-              { number: 1609, node_id: 'I_1609', state: 'open' },
-            ])
-          : undefined,
-      graphql: (q, v) => {
-        if (q.includes('node(id: $id)')) return gJson({ node: byId.get(v.id) ?? null });
-        return emptySweepGql(q);
+      rest: (u) => {
+        if (u.includes('/blocking')) return Response.json([1599, 1605, 1609, ...ns].map((n) => ({ number: n, node_id: `I_${n}`, state: 'open' })));
+        const pm = /agent%2Fissue-(161[45689]|162[01])/.exec(u);
+        if (pm) { const n = Number(pm[1]); return Response.json([{ number: n - 1500, state: 'open', head: { ref: `agent/issue-${n}`, sha: String(n % 10).repeat(40), repo: { full_name: REPO } } }]); }
+        if (/\/pulls\/120$/.test(u)) return Response.json({ number: 120, mergeable: false, mergeable_state: 'dirty' });
+        if (/\/pulls\/11[489]$/.test(u)) return Response.json({ number: 114, mergeable: true, mergeable_state: 'clean' });
+        if (u.includes('/check-runs')) return Response.json({ check_runs: [u.includes('9'.repeat(40)) ? { name: 'Tier-0', status: 'completed', conclusion: 'failure' } : { name: 'Tier-0', status: 'in_progress', conclusion: null }] });
       },
+      graphql: (q, v) => (q.includes('node(id: $id)') ? gJson({ node: byId.get(v.id) ?? null }) : emptySweepGql(q)),
     });
-    const evRes = await sendWebhook('issues', {
-      action: 'closed',
-      repository: { full_name: REPO },
-      issue: { number: 1700, node_id: 'I_1700', state: 'closed' },
+    const evRes = await sendWebhook('issues', { action: 'closed', repository: { full_name: REPO }, issue: { number: 1700, node_id: 'I_1700', state: 'closed' } });
+    assert.deepEqual([evRes.status, acts(evRes)[1].promoted, acts(evRes)[1].triggered], [200, [1599, 1612, 1615, 1616, 1619, 1620, 1621], [1599, 1612, 1615, 1616, 1619, 1620, 1621]]);
+    assert.deepEqual([1599, 1605, 1609, ...ns].map((n) => postedCmt(evCalls, n)?.body?.body), [U, undefined, undefined, U, undefined, undefined, U, U, undefined, undefined, U, U, U]);
+    const rbCalls = [], finNode = mkIr(1617, [sC, decompCmt, wc(1, fB)]);
+    globalThis.fetch = mkBridgeFetch(rbCalls, {
+      rest: (u) => (u.includes('/blocking') ? Response.json([{ number: 1612, node_id: 'I_1612', state: 'open' }]) : u.includes('/1612/comments') ? new Response('e', { status: 502 }) : undefined),
+      graphql: (q, v) => (q.includes('node(id: $id)') ? gJson({ node: v.id === 'I_1617' ? finNode : inRevD }) : emptySweepGql(q)),
     });
-    assert.equal(evRes.status, 200);
-    assert.deepEqual(acts(evRes)[1].promoted, [1599]);
-    assert.deepEqual(acts(evRes)[1].triggered, [1599]);
-    assert.equal(postedCmt(evCalls, 1599)?.body?.body, BC.unblockedRetryMarker);
-    assert.equal(postedCmt(evCalls, 1605), undefined);
-    assert.equal(postedCmt(evCalls, 1609), undefined);
+    const rbRes = await sendWebhook('issues', { action: 'closed', repository: { full_name: REPO }, issue: { number: 1700, node_id: 'I_1700', state: 'closed' } });
+    assert.deepEqual([rbRes.status, rbRes.json.results[0].actions[1].errors[0].issue, rbCalls.filter((c) => c.body?.variables?.item === 'PVTI_I_1612' && c.body?.variables?.option).map((c) => c.body.variables.option)], [500, 1612, [BC.statusOptions.Ready, BC.statusOptions['In review']]]);
+    const finRes = await sendWebhook('issue_comment', { action: 'created', repository: { full_name: REPO }, sender: { login: BC.workerBotLogin, type: 'Bot' }, issue: { number: 1617, node_id: 'I_1617', state: 'open', user: { login: 'pycabbage', type: 'User' }, type: { name: 'Task' } }, comment: { created_at: minsAgo(1), user: { login: BC.workerBotLogin, type: 'Bot' }, body: fB } });
+    assert.deepEqual([finRes.status, postedCmt(rbCalls, 1617)?.body?.body], [200, BC.retryMarker]);
   } finally {
     globalThis.fetch = origFetch;
   }

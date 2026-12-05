@@ -1,13 +1,7 @@
 #!/usr/bin/env node
 // tools/harness-v2/model-router.mjs route | handoff | should-handoff | write-worker-config | select-failing-jobs | format-check-runs
-// Deterministic L-113 2-variable model routing (OPENCODE_MODEL primary; OPENCODE_MODEL_SLOW last-resort single-shot),
-// stage-aware failure & circuit-breaker accounting, worker OpenCode config writer, and structured retry handoff generator.
-// Strict 2-variable cost policy (L-113):
-// - ONLY OPENCODE_MODEL and OPENCODE_MODEL_SLOW are permitted as model variables.
-// - OPENCODE_MODEL handles 100% of initial attempts, human send-backs, merge-conflict retries, and first retries.
-// - OPENCODE_MODEL_SLOW is strictly single-shot (max 1 per cycle) ONLY after OPENCODE_MODEL is definitively confirmed
-//   unable to complete the task (>=2 primary build/guard/diff-review failures, >=2 distinct-SHA LLM review rejections,
-//   or >=3 mixed substantive primary failures). Pre-agent infra, open-pr, and merge-conflict retries NEVER escalate to OPENCODE_MODEL_SLOW.
+// L-113/L-117 2-variable non-halting model routing (OPENCODE_MODEL primary; single-shot OPENCODE_MODEL_SLOW after 4/5/6 substantive failures;
+// unlimited post-slow OPENCODE_MODEL continuation + non-halting decompose-request; infra/open-pr/merge-conflict excluded).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +17,7 @@ import { BRIDGE_BOT_LOGIN, MODEL_REF_RE, WORKER_BOT_LOGIN, isValidModelRef } fro
 export { MODEL_REF_RE, isValidModelRef };
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';
 export const STATUS_IN_PROGRESS_MARKER = '<!-- harness-v2:status:in-progress -->';
-export const CIRCUIT_BREAKER_MARKER = '<!-- harness-v2:circuit-breaker -->';
+export const DECOMPOSE_REQUEST_MARKER = '<!-- harness-v2:decompose-request -->';
 export const SENDBACK_MARKER = '<!-- project-bridge:run:sendback -->';
 export const LLM_SENDBACK_MARKER = '<!-- project-bridge:run:llm-sendback -->';
 export const MERGE_CONFLICT_MARKER = '<!-- project-bridge:run:merge-conflict -->';
@@ -31,15 +25,9 @@ export const UNBLOCKED_RETRY_MARKER = '<!-- project-bridge:run:unblocked-retry -
 export const CI_FAILURE_MARKER_RE = /<!--\s*project-bridge:run:ci-failure\s+sha=([0-9a-f]{40})\s*-->/i;
 export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v2:llm-review:changes-requested -->';
 
-export const PRIMARY_BUILD_FAILURE_THRESHOLD = 2;
-export const PRIMARY_REVIEW_FAILURE_THRESHOLD = 2;
-export const PRIMARY_TOTAL_FAILURE_THRESHOLD = 3;
-export const MAX_SLOW_FAILURES = 1;
-export const MAX_INFRA_FAILURES = 2;
-export const MAX_CONFLICT_RETRIES = 2;
-export const MAX_CI_FAILURE_RETRIES = 2;
-export const MAX_UNBLOCKED_RETRIES = 1;
-export const MAX_FAILED_ATTEMPTS = 3;
+export const PRIMARY_BUILD_FAILURE_THRESHOLD = 4;
+export const PRIMARY_REVIEW_FAILURE_THRESHOLD = 5;
+export const PRIMARY_TOTAL_FAILURE_THRESHOLD = 6;
 
 const ATTEMPT_PR_OPENED_RE = /<!--\s*harness-v2:attempt:pr-opened\s+tier=(primary|slow)\s*-->/;
 const ATTEMPT_FAILED_RE = /<!--\s*harness-v2:attempt:failed\s+tier=(primary|slow)\s+stage=(infra|agent|judge|export|open-pr|diff-review)\s*-->/;
@@ -89,6 +77,8 @@ export function analyzeAttemptHistory(comments = []) {
   let primaryTotalFailures = 0;
   let slowFailures = 0;
   let slowSubstantiveAttempts = 0;
+  let postSlowPrimaryFailures = 0;
+  let slowUsedBeforeUnblock = false;
   let infraFailures = 0;
   let conflictRetries = 0;
   let conflictFailures = 0;
@@ -96,7 +86,8 @@ export function analyzeAttemptHistory(comments = []) {
   let unblockedRetries = 0;
   let lastAttemptTier = 'primary';
   let activeMergeConflict = false;
-  let breakerCommentSeen = false;
+  let decomposeRequestedSeen = false;
+  let pmDecomposedSeen = false;
   const seenReviewHeads = new Set();
 
   if (Array.isArray(comments)) {
@@ -105,17 +96,14 @@ export function analyzeAttemptHistory(comments = []) {
       const login = String(c?.user?.login ?? '');
 
       if (login === BRIDGE_BOT_LOGIN) {
-        if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
-          breakerCommentSeen = true;
-          activeMergeConflict = false;
-          continue;
-        }
         if (body.includes(SENDBACK_MARKER)) {
           primaryBuildFailures = 0;
           primaryReviewFailures = 0;
           primaryTotalFailures = 0;
           slowFailures = 0;
           slowSubstantiveAttempts = 0;
+          postSlowPrimaryFailures = 0;
+          slowUsedBeforeUnblock = false;
           infraFailures = 0;
           conflictRetries = 0;
           conflictFailures = 0;
@@ -123,18 +111,20 @@ export function analyzeAttemptHistory(comments = []) {
           unblockedRetries = 0;
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
-          breakerCommentSeen = false;
+          decomposeRequestedSeen = false;
           seenReviewHeads.clear();
           continue;
         }
         if (body.includes(UNBLOCKED_RETRY_MARKER)) {
-          // L-113: automatic post-prerequisite unblock resets primary/breaker state for a fresh OPENCODE_MODEL run
+          // L-113: automatic post-prerequisite unblock resets primary failure counters for a fresh OPENCODE_MODEL run
           // while preserving OPENCODE_MODEL_SLOW single-shot consumption (never grants a second automatic SLOW run).
           slowSubstantiveAttempts = Math.max(slowSubstantiveAttempts, slowFailures);
+          if (slowSubstantiveAttempts >= 1) slowUsedBeforeUnblock = true;
           primaryBuildFailures = 0;
           primaryReviewFailures = 0;
           primaryTotalFailures = 0;
           slowFailures = 0;
+          postSlowPrimaryFailures = 0;
           infraFailures = 0;
           conflictRetries = 0;
           conflictFailures = 0;
@@ -142,7 +132,6 @@ export function analyzeAttemptHistory(comments = []) {
           unblockedRetries++;
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
-          breakerCommentSeen = false;
           seenReviewHeads.clear();
           continue;
         }
@@ -163,9 +152,13 @@ export function analyzeAttemptHistory(comments = []) {
       }
 
       if (login === WORKER_BOT_LOGIN) {
-        if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
-          breakerCommentSeen = true;
-          activeMergeConflict = false;
+        if (body.startsWith(DECOMPOSE_REQUEST_MARKER)) {
+          decomposeRequestedSeen = true;
+          continue;
+        }
+        if (body.includes('<!-- harness-v2:pm-decomposed') || body.includes('<!-- harness-v2:pm-replenished')) {
+          decomposeRequestedSeen = true;
+          pmDecomposedSeen = true;
           continue;
         }
         if (body.startsWith(STATUS_IN_PROGRESS_MARKER)) {
@@ -195,6 +188,8 @@ export function analyzeAttemptHistory(comments = []) {
             slowSubstantiveAttempts++;
           } else if (activeMergeConflict) {
             conflictFailures++;
+          } else if (slowSubstantiveAttempts >= 1 && !slowUsedBeforeUnblock) {
+            postSlowPrimaryFailures++;
           } else {
             primaryBuildFailures++;
             primaryTotalFailures++;
@@ -215,6 +210,8 @@ export function analyzeAttemptHistory(comments = []) {
         if (lastAttemptTier === 'slow') {
           slowFailures++;
           slowSubstantiveAttempts = Math.max(slowSubstantiveAttempts, 1);
+        } else if (slowSubstantiveAttempts >= 1 && !slowUsedBeforeUnblock) {
+          postSlowPrimaryFailures++;
         } else {
           primaryReviewFailures++;
           primaryTotalFailures++;
@@ -223,28 +220,18 @@ export function analyzeAttemptHistory(comments = []) {
     }
   }
 
-  const failedAttempts = primaryTotalFailures + slowFailures;
+  const failedAttempts = primaryTotalFailures + slowFailures + postSlowPrimaryFailures;
   const confirmedPrimaryUnable =
     primaryBuildFailures >= PRIMARY_BUILD_FAILURE_THRESHOLD ||
     primaryReviewFailures >= PRIMARY_REVIEW_FAILURE_THRESHOLD ||
     primaryTotalFailures >= PRIMARY_TOTAL_FAILURE_THRESHOLD;
-
-  let breakerReason = '';
-  if (slowFailures >= MAX_SLOW_FAILURES) {
-    breakerReason = `circuit-breaker: OPENCODE_MODEL_SLOW single-shot failed (${slowFailures} >= ${MAX_SLOW_FAILURES}); moved to In review — decompose task instead of retrying OPENCODE_MODEL_SLOW`;
-  } else if (infraFailures >= MAX_INFRA_FAILURES) {
-    breakerReason = `circuit-breaker: ${infraFailures} infra/open-pr failures reached limit (${MAX_INFRA_FAILURES}); halted without escalating to OPENCODE_MODEL_SLOW`;
-  } else if (conflictRetries > MAX_CONFLICT_RETRIES || conflictFailures >= MAX_CONFLICT_RETRIES) {
-    breakerReason = `circuit-breaker: merge-conflict retries (${conflictRetries}) / failures (${conflictFailures}) reached limit (${MAX_CONFLICT_RETRIES}); halted without escalating to OPENCODE_MODEL_SLOW`;
-  } else if (ciFailureRetries > MAX_CI_FAILURE_RETRIES) {
-    breakerReason = `circuit-breaker: ci-failure retries (${ciFailureRetries}) exceeded limit (${MAX_CI_FAILURE_RETRIES}); halted until human send-back`;
-  } else if (unblockedRetries > MAX_UNBLOCKED_RETRIES) {
-    breakerReason = `circuit-breaker: unblocked-retry limit (${unblockedRetries} > ${MAX_UNBLOCKED_RETRIES}) exceeded; halted until human send-back`;
-  } else if (breakerCommentSeen) {
-    breakerReason = 'circuit-breaker: already tripped in current cycle; awaiting human send-back before retrying';
-  } else if (confirmedPrimaryUnable && slowSubstantiveAttempts >= 1 && !activeMergeConflict) {
-    breakerReason = `circuit-breaker: OPENCODE_MODEL exhausted (${primaryBuildFailures} build, ${primaryReviewFailures} review) and OPENCODE_MODEL_SLOW single-shot already used in this cycle`;
-  }
+  const hasPostSlowSubstantiveFailure = slowFailures >= 1 || postSlowPrimaryFailures >= 1;
+  const requestDecompose =
+    !activeMergeConflict &&
+    slowSubstantiveAttempts >= 1 &&
+    hasPostSlowSubstantiveFailure &&
+    !decomposeRequestedSeen &&
+    !pmDecomposedSeen;
 
   return {
     failedAttempts,
@@ -253,6 +240,8 @@ export function analyzeAttemptHistory(comments = []) {
     primaryTotalFailures,
     slowFailures,
     slowSubstantiveAttempts,
+    postSlowPrimaryFailures,
+    slowUsedBeforeUnblock,
     infraFailures,
     conflictRetries,
     conflictFailures,
@@ -260,10 +249,10 @@ export function analyzeAttemptHistory(comments = []) {
     unblockedRetries,
     lastAttemptTier,
     activeMergeConflict,
-    breakerCommentSeen,
+    decomposeRequestedSeen,
+    pmDecomposedSeen,
     confirmedPrimaryUnable,
-    breakerTripped: Boolean(breakerReason),
-    breakerReason,
+    requestDecompose,
   };
 }
 
@@ -290,7 +279,7 @@ function hasPendingChangesRequested(prReviews = []) {
 
 export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = []) {
   const history = analyzeAttemptHistory(comments);
-  if (!history.activeMergeConflict || history.conflictRetries > 1 || history.breakerTripped) return false;
+  if (!history.activeMergeConflict || history.conflictRetries > 1) return false;
   if (hasPendingChangesRequested(prReviews)) return false;
   if (extractReviewFeedback(comments, prReviews).length > 0) return false;
   if (formatFailingCheckRunsSummary(checkRuns)) return false;
@@ -666,24 +655,14 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     primaryTotalFailures: history.primaryTotalFailures,
     slowFailures: history.slowFailures,
     slowSubstantiveAttempts: history.slowSubstantiveAttempts,
+    postSlowPrimaryFailures: history.postSlowPrimaryFailures,
     infraFailures: history.infraFailures,
     conflictRetries: history.conflictRetries,
     conflictFailures: history.conflictFailures,
     ciFailureRetries: history.ciFailureRetries,
     unblockedRetries: history.unblockedRetries,
-    maxAttempts: MAX_FAILED_ATTEMPTS,
+    requestDecompose: history.requestDecompose,
   };
-
-  if (history.breakerTripped) {
-    return {
-      action: 'escalate-split',
-      tier: history.slowFailures >= MAX_SLOW_FAILURES ? 'slow' : 'primary',
-      model: '',
-      ...stats,
-      budgetNote: 'circuit-breaker tripped; decompose issue or inspect root cause before retrying',
-      reason: history.breakerReason,
-    };
-  }
 
   if (history.activeMergeConflict) {
     if (!isValidModelRef(primary)) {
@@ -695,11 +674,11 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
       model: primary,
       ...stats,
       budgetNote: 'OPENCODE_MODEL merge-conflict resolution (rebase/resolve conflicts cleanly without escalating)',
-      reason: `merge-conflict retry ${history.conflictRetries}/${MAX_CONFLICT_RETRIES} on OPENCODE_MODEL (excluded from OPENCODE_MODEL_SLOW escalation)`,
+      reason: `merge-conflict retry #${history.conflictRetries} on OPENCODE_MODEL (excluded from OPENCODE_MODEL_SLOW escalation)`,
     };
   }
 
-  if (history.confirmedPrimaryUnable) {
+  if (history.confirmedPrimaryUnable && history.slowSubstantiveAttempts === 0) {
     if (!isValidModelRef(primary)) {
       throw new Error(`invalid OPENCODE_MODEL reference: ${JSON.stringify(models.primary)}`);
     }
@@ -720,13 +699,24 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     throw new Error(`invalid OPENCODE_MODEL reference: ${JSON.stringify(models.primary)}`);
   }
 
+  if (history.slowSubstantiveAttempts >= 1 && !history.slowUsedBeforeUnblock) {
+    return {
+      action: 'run',
+      tier: 'primary',
+      model: primary,
+      ...stats,
+      budgetNote: 'OPENCODE_MODEL post-slow continuation (single-shot OPENCODE_MODEL_SLOW already used)',
+      reason: `post-slow OPENCODE_MODEL continuation #${history.postSlowPrimaryFailures + 1}${history.requestDecompose ? ' (requesting PM prerequisite check)' : ''}`,
+    };
+  }
+
   const attemptNum = history.failedAttempts + 1;
   return {
     action: 'run',
     tier: 'primary',
     model: primary,
     ...stats,
-    budgetNote: 'OPENCODE_MODEL primary budget (scoped diff, fail fast if blocked)',
+    budgetNote: 'OPENCODE_MODEL primary budget (scoped diff, verify empirically on current HEAD)',
     reason: attemptNum === 1
       ? `OPENCODE_MODEL primary tier (${layer} attempt 1)`
       : `OPENCODE_MODEL primary retry (attempt ${attemptNum} with .handoff.md; ${history.primaryBuildFailures} build, ${history.primaryReviewFailures} review failures)`,
@@ -755,7 +745,7 @@ export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary 
     '1. Address the root cause directly; do NOT weaken tests, add `expectFail`/`expectStop`, or move goalposts.',
     '2. Keep changes strictly inside Issue scope and Non-Goals/Invariants (do NOT remove OPFS File->Open or unrelated UX).',
     '3. Commit clean incremental work to the PR branch; do NOT push directly to `main`.',
-    '4. If blocked on a deeper architectural defect, document exact evidence and stop so the circuit breaker splits the task.',
+    '4. If blocked on a deeper architectural defect outside Issue scope, document exact verified file paths and failure evidence so PM prerequisite decomposition can split out the blocker cleanly.',
     '',
   ];
   return lines.join('\n');

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tools/harness-v2/reconcile.mjs [--json] [--snapshot FILE]
-// Stateless read-only Reconciler inspecting open PRs, active runs, circuit breakers, and main health in <3s.
+// Stateless read-only Reconciler inspecting open PRs, active runs, decompose-requests, and main health in <3s.
 // All issue state transitions live in GitHub Project #3 + pm-work/project-bridge (zero V1 labels).
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -43,12 +43,12 @@ export function reconcileState(snapshot, opts = {}) {
     if (issue.projectStatus === 'In progress' || activeIssueNumbers.has(issue.number)) {
       inProgressIssues.push(issue.number);
     }
-    if (history.breakerTripped) {
+    if (history.requestDecompose || (history.decomposeRequestedSeen && !history.pmDecomposedSeen)) {
       actions.push({
-        kind: 'circuit-breaker-tripped',
+        kind: 'decompose-requested',
         issue: issue.number,
         failedAttempts: history.failedAttempts,
-        reason: history.breakerReason,
+        reason: `OPENCODE_MODEL_SLOW single-shot used (${history.slowSubstantiveAttempts}); continuing on OPENCODE_MODEL with PM prerequisite check`,
       });
     }
   }
