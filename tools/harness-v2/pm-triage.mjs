@@ -5,14 +5,14 @@
 // suppression, non-trivial single-line ```accept validation, proactive hot-file serialization,
 // live pre-create validation, and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REVIEW_BOT_LOGIN } from './auto-merge-gate.mjs';
 import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
-import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER } from './model-router.mjs';
+import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER, stripNonGoalsSections } from './model-router.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
@@ -26,7 +26,8 @@ export const HIGH_TITLE_DUP_THRESHOLD = 0.82;
 export const COMPOSITE_DUP_THRESHOLD = 0.7;
 export const MAX_PLAN_CHARS = 40000;
 export const MAX_INSTRUCTIONS_CHARS = 16000;
-export const VALID_SIZES = ['M', 'L', 'XL'];
+export const VALID_SIZES = ['S', 'M', 'L', 'XL'];
+export const MIN_E2E_UNCOVERED_FEATURES = 5;
 export const SHARED_HOT_FILES = [
   'worker.ts',
   'render-worker.ts',
@@ -59,6 +60,79 @@ const EXPLICIT_FAIL_RE = /^(?:false|exit\s+(?:[1-9]\d*|\$\?))(?:\s|$)/;
 const REAL_VERIFY_SEGMENT_RE =
   /^(?:node\s+--test\b|(?:node|bash|sh)\s+(?:\.\/)?(?:tools|guard|spec)\/\S+|(?:\.\/)?(?:tools|guard|spec)\/\S+|npm\s+(?:(?:--prefix\s+\S+|-C\s+\S+)\s+)*(?:test\b|run\s+(?:test|build|lint|fmt|check|typecheck|type-check|e2e)(?:[:._-][A-Za-z0-9._-]+)?\b)|cargo\s+(?:(?:--manifest-path(?:=|\s+)\S+|--locked|--release|--offline|--frozen|--quiet|-q|--verbose|-v|-p\s+\S+|--package(?:=|\s+)\S+)\s+)*(?:test|build|check|clippy|fmt|run)\b|(?:(?:\.\/)?lift\/target\/(?:release|debug)\/)?ss-build\s+[a-z]|(?:(?:npx\s+(?:(?:--no-install|--yes|-y|--prefix\s+\S+)\s+)*|(?:\.\/)?node_modules\/\.bin\/))?(?:vitest|tsc|oxlint|oxfmt|playwright)\b)/;
 const WAVE_ORDINAL_RE = /(?:第\s*(\d+)\s*(?:段|波|弾|段階|フェーズ|部|章)|\b(?:wave|phase|stage|batch|part|round)\s*[-#]?\s*(\d+)\b)/gi;
+const CORE_PRODUCT_PATH_RE = /^(?:app\/|lift\/|ci\/)/;
+const E2E_FEATURES_PATH_RE = /(?:tools\/e2e\/features\/|\.tsv\b)/i;
+const E2E_FEATURE_TSV_PATH_RE = /^tools\/e2e\/features\/(?:generated\/)?[^/]+\.tsv$/i;
+const E2E_COVERAGE_TABLE_ONLY_ACCEPT_RE =
+  /^(?:set\s+-[a-zA-Z]*o\s+pipefail\s*&&\s*)?node\s+--test\s+(?:\.\/)?tools\/e2e\/test\/coverage\.test\.mjs(?:\s+2>&1)?$/;
+const E2E_RUN_CMD_RE = /\btools\/e2e\/run\.(?:mjs|sh)\b/i;
+const E2E_ACCEPT_ONLY_ARG_RE = /--only(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"'&|;]+))/g;
+const TSV_BOOKKEEPING_ESCAPE_RE =
+  /(?:(?:not\s+covered|未網羅)\s*(?:(?:の)?行(?:は|を)?(?:そのまま)?(?:残す|残し)|のまま\s*(?:残す|残し|にする|にし(?!ない)|放置(?!しない)|留め(?!ない)|維持(?!しない)|保つ)|に留め(?!ない)|を(?:残す|残し)|として(?:残す|残し)|(?:(?:の)?行)?(?:の)?理由(?:欄|文|の表現)?(?:だけ|のみ)?(?:に|を)?(?:書(?!かない)|追記(?!しない)|更新(?!しない)|直(?!さない)|変(?!えない)|修正(?!しない)|整理(?!しない)))|(?<!\b(?:not|never)\s+)(?:(?:leave|keep)\s+(?:(?:the|those|these)\s+)?(?:rows?\s+)?(?:as\s+)?[`"']?not\s+covered[`"']?|update\s+(?:the\s+)?[`"']?not\s+covered[`"']?\s+reason))/i;
+const E2E_COVERAGE_TITLE_RE =
+  /(?:^E2E\s*(?:網羅|カバー|coverage)\s*[:：]|E2E\s*(?:の)?(?:シナリオ|テスト|網羅|カバー)(?:を|へ)?(?:追加|足す|網羅|拡充|作成)|E2E\s*(?:を|へ)(?:追加|足す|拡充)|(?:の)?シナリオ(?:を|へ)(?:追加|足す|拡充|作成)|(?:操作|項目|機能|シナリオ)(?:を|の)?網羅|\b(?:add|expand|cover)\s+e2e\b)/i;
+const E2E_SCENARIO_BUGFIX_TITLE_RE =
+  /(?:(?:フレーク|安定化|修正|解消|解決)(?:を|の|する|した|して|し|(?=[、,。]|$))|安定させ|直す|直し|(?:^|(?:\band\b|\bto\b|[,:&-])\s+)(?:fix|repair|stabilize)\b|\bflak(?:e|y)\b)/i;
+const CORE_PRODUCT_BUGFIX_TITLE_RE =
+  /(?:(?:修正|解消|解決|復旧|防止|抑制|除去|削除|安定化)(?:する|した|して|し|させ|(?=[、,。]|$))|直す|直し|防ぐ|防ぎ|抑える|抑え|安定させ|(?:^|(?:\band\b|\bto\b|[,:&-])\s+)(?:fix|repair|resolve|prevent|stabilize)\b)/i;
+const E2E_SCENARIO_ADD_TITLE_RE =
+  /(?:(?:追加|拡充|網羅|作成)(?:する|した|して|し|(?=[、,。]|$))|足す|足し|(?:^|(?:\band\b|\bto\b|[,:&-])\s+)(?:add|expand|cover)\b)/i;
+const BODY_ADDS_E2E_COVERAGE_RE =
+  /(?:tools\/e2e\/(?:features|scenarios)\/[^\n。]{0,120}(?:を追加|を足す|を拡充|を網羅|を作成)|(?:E2E\s*)?(?:の)?シナリオ(?:を|へ)(?:追加|足す|拡充|作成|網羅))/i;
+const E2E_UNCOVERED_HINT_RE = /(?:未網羅|\bnot\s+covered\b)/i;
+const E2E_KNOWN_AREA_TOKEN_RE = /(?:^|[^\w./-])(?:windows|settings|file|page|topbar|audio|resources)\/[a-z0-9-]+/i;
+const E2E_FEATURE_SEG = '(?:[a-z0-9_*.-]+(?:\\{[a-z0-9_,.-]+\\}[a-z0-9_*.-]*)?|\\{[a-z0-9_,.-]+\\}[a-z0-9_*.-]*)';
+const E2E_FEATURE_TOKEN_SRC = `(?:^|[^\\w./-])([a-z0-9-]+(?:\\/${E2E_FEATURE_SEG}){1,4})`;
+const E2E_FEATURE_TOKEN_RE = new RegExp(E2E_FEATURE_TOKEN_SRC, 'gi');
+const E2E_FEATURE_TOKEN_TEST_RE = new RegExp(E2E_FEATURE_TOKEN_SRC, 'i');
+const JP_SURU_STEMS =
+  '(?:修正|実装|追加|対応|改善|導入|削減|解消|削除|除去|置換|統合|整理|移行|有効化|無効化|分離|最適化|拡充|高速化|解決|接続|作成|構築|受理|変更|更新|除外|移植|拡張|改修|登録|生成|設定|調整|整備|適用|補強|補完|抑制|防止|制限|解除|解放|復元|復旧|切替|安定化|短縮|延長|拡大|縮小|圧縮|展開|分割|結合|起動|停止|終了|表示|非表示|描画|出力|保存|送信|受信|反映|同期|統一|固定|確保|保証|回避|吸収|排除|撤去|廃止|再構成|リファクタリング|キャッシュ|隔離)';
+const EN_ACTION_VERBS =
+  '(?:fix|implement|add|remove|replace|integrate|migrate|optimize|refactor|enable|disable|resolve|wire|build|create|update|improve|reduce|support|port|convert|extend|handle|prevent|tune|switch|rewrite|adjust|align|register|generate|configure|restrict|allow|block|enforce|eliminate|suppress|restore|stabilize|repair|lift|extract|split|merge|bundle|consolidate|ensure|deduplicate|cache|guard|shorten|shrink|expand|compress|launch|start|stop|render|display|open|close|avoid|isolate|drop|trim|clamp|debounce|throttle|coalesce)';
+const CONCRETE_CHANGE_VERB_RE = new RegExp(
+  `(?:${JP_SURU_STEMS}(?:する|した|して|し|させ|でき|せず|しない|(?=[、,。]|$))|(?:置き換え|書き換え|切り替え|差し替え|付け替え)(?:る|た|て|(?=[、,。]|$))|安定させ|直す|直し|足す|入れる|入れ|外す|外し|戻す|戻し|変える|変え|増やす|増やし|減らす|減らし|抑える|抑え|防ぐ|防ぎ|開く|開き|閉じる|閉じ|切る|切り|通す|通し|保つ|保ち|避ける|避け|省く|省き|削る|削り|縮める|縮め|広げる|広げ|分ける|分け|まとめる|まとめ|揃える|揃え|抜く|抜き|切り出す|切り出し|取り除く|取り除き|組み込む|組み込み|(?:^|(?:\\band\\b|\\bto\\b|[,:&-])\\s+)${EN_ACTION_VERBS}\\b)`,
+  'i',
+);
+const INVESTIGATION_ONLY_TITLE_RE =
+  /(?:(?:症状と原因|原因)を(?:突き止め|調査|特定|調べ|分析|究明|検証|把握|洗い出)|(?:原因|実態|現状)(?:調査|確認|特定|究明|分析|把握|評価|洗い出し)\s*$|現状を(?:確認|把握|分析|評価|調べ)|実態を(?:調べ|把握|分析|確認)|(?:存在(?:するか)?|有無)を確認|を(?:調査する|調べる|突き止める|特定する|分析する|把握する|洗い出す|評価する)\s*$|^(?:investigate|analyze|analyse|diagnose|verify|review|inspect|examine|survey|audit|check\s+whether|find\s+(?:the\s+)?root\s+cause)\b|\b(?:investigate|analyze|analyse|diagnose)\s+and\s+report\b)/i;
+const CHECK_ONLY_TITLE_SUFFIX_RE =
+  /(?:(?:を確認|を検証|を評価|を把握|を分析|を調査)(?:する(?:のみ|だけ)?|し(?:て)?報告する)|を確かめ(?:る(?:のみ|だけ)?|て報告する)|を洗い出(?:す(?:のみ|だけ)?|して報告する)|を調べ(?:る(?:のみ|だけ)?|て報告する)|を突き止め(?:る(?:のみ|だけ)?|て報告する))\s*$/;
+
+function stripTrailingTitleTags(title = '') {
+  let s = String(title ?? '').trim();
+  for (;;) {
+    const prev = s;
+    while (s.length > 0 && /[\s。．.]/.test(s[s.length - 1])) s = s.slice(0, -1);
+    const last = s[s.length - 1];
+    if (last === ')' || last === '）') {
+      const open = last === ')' ? '(' : '（';
+      const idx = s.lastIndexOf(open);
+      if (idx > 0) {
+        s = s.slice(0, idx).trimEnd();
+      }
+    }
+    if (s === prev) break;
+  }
+  return s;
+}
+
+function stripAcceptBlockForGranularity(body = '') {
+  const lines = String(body ?? '').replace(/\r/g, '').split('\n');
+  const out = [];
+  let inAccept = false;
+  for (const line of lines) {
+    if (!inAccept && /^```accept(?:\s|$)/.test(line)) {
+      inAccept = true;
+      continue;
+    }
+    if (inAccept) {
+      if (/^```[ \t]*$/.test(line)) inAccept = false;
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 
 export function sanitizePromptLegacyTokens(text = '') {
   let out = String(text ?? '');
@@ -672,6 +746,270 @@ function loadKnownPluginSlugs(root) {
   return slugs;
 }
 
+export function readUncoveredE2eFeatures(repoRoot = DEFAULT_REPO_ROOT) {
+  const featuresDir = resolve(repoRoot, 'tools/e2e/features');
+  const all = new Set();
+  const known = new Set();
+  const byFile = new Map();
+  const areas = new Set();
+  if (!existsSync(featuresDir) || !statSync(featuresDir).isDirectory()) {
+    return { hasFeaturesDir: false, all, known, byFile, areas };
+  }
+  const scanDir = (dirPath, relPrefix) => {
+    if (!existsSync(dirPath) || !statSync(dirPath).isDirectory()) return;
+    for (const name of readdirSync(dirPath).sort()) {
+      if (!name.endsWith('.tsv')) continue;
+      areas.add(name.slice(0, -4).toLowerCase());
+      const relPath = `${relPrefix}${name}`.toLowerCase();
+      const set = new Set();
+      const lines = readFileSync(resolve(dirPath, name), 'utf8').split(/\r?\n/);
+      let headerSeen = false;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        if (!headerSeen) {
+          headerSeen = true;
+          continue;
+        }
+        const cols = line.split('\t');
+        const id = cols[0]?.trim().toLowerCase();
+        if (!id) continue;
+        known.add(id);
+        if (cols.slice(1).some((col) => /\bnot covered\b/i.test(col))) {
+          set.add(id);
+          all.add(id);
+        }
+      }
+      byFile.set(relPath, set);
+    }
+  };
+  scanDir(featuresDir, 'tools/e2e/features/');
+  scanDir(resolve(featuresDir, 'generated'), 'tools/e2e/features/generated/');
+  return { hasFeaturesDir: true, all, known, byFile, areas };
+}
+
+function expandFeatureBraces(token) {
+  let current = [token];
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    const next = [];
+    for (const item of current) {
+      const expanded = expandBracePath(item);
+      if (expanded.length > 1 || expanded[0] !== item) changed = true;
+      next.push(...expanded);
+    }
+    current = next;
+    if (!changed) break;
+  }
+  return current;
+}
+
+function matchFeatureSegmentPattern(pattern, value) {
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return pattern === value;
+  const starIdx = pattern.indexOf('*');
+  if (pattern.indexOf('*', starIdx + 1) !== -1) return false;
+  const prefix = pattern.slice(0, starIdx);
+  const suffix = pattern.slice(starIdx + 1);
+  return value.length >= prefix.length + suffix.length && value.startsWith(prefix) && value.endsWith(suffix);
+}
+
+function matchUncoveredFeaturePattern(pattern, uncoveredAll) {
+  const matched = [];
+  const pSegs = pattern.split('/');
+  for (const id of uncoveredAll) {
+    const idSegs = id.split('/');
+    if (pSegs.length === 2 && pSegs[1] === '*') {
+      if (idSegs[0] === pSegs[0]) matched.push(id);
+      continue;
+    }
+    if (pSegs.length !== idSegs.length) continue;
+    let ok = true;
+    for (let i = 0; i < pSegs.length; i++) {
+      if (!matchFeatureSegmentPattern(pSegs[i], idSegs[i])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) matched.push(id);
+  }
+  return matched;
+}
+
+function extractE2eAcceptOnlyTargets(acceptCmd = '') {
+  const cmd = String(acceptCmd ?? '');
+  if (!E2E_RUN_CMD_RE.test(cmd)) return [];
+  const out = [];
+  for (const m of cmd.matchAll(E2E_ACCEPT_ONLY_ARG_RE)) {
+    const raw = m[1] ?? m[2] ?? m[3] ?? '';
+    for (const part of raw.split(',')) {
+      const token = part.trim();
+      if (token) out.push(token);
+    }
+  }
+  return out;
+}
+
+export function validateL037Granularity(
+  candidate = {},
+  { repoRoot = DEFAULT_REPO_ROOT } = {},
+) {
+  const title = String(candidate?.title ?? '').trim();
+  const body = String(candidate?.body ?? '').trim();
+  const acceptCmd = (extractSingleAcceptCommand(body) ?? '').trim();
+  const isCoverageTableOnlyAccept = Boolean(acceptCmd) && E2E_COVERAGE_TABLE_ONLY_ACCEPT_RE.test(acceptCmd);
+  const acceptOnlyTargets = extractE2eAcceptOnlyTargets(acceptCmd);
+  const fullNonAcceptText = `${title}\n${stripAcceptBlockForGranularity(body)}`;
+  const scopedBody = stripAcceptBlockForGranularity(stripNonGoalsSections(body));
+  const primaryText = `${title}\n${scopedBody}`;
+  const featureScanText = acceptOnlyTargets.length > 0 ? `${primaryText}\n${acceptOnlyTargets.join('\n')}` : primaryText;
+  const referencedPaths = extractRawReferencedPaths(primaryText);
+  const touchesCoreProduct = !isCoverageTableOnlyAccept && referencedPaths.some((p) => CORE_PRODUCT_PATH_RE.test(p));
+
+  if (E2E_FEATURES_PATH_RE.test(fullNonAcceptText) && TSV_BOOKKEEPING_ESCAPE_RE.test(fullNonAcceptText)) {
+    return {
+      ok: false,
+      reason:
+        'pure TSV bookkeeping / "not covered" reason-text edit escape hatch is forbidden (L-037/L-118); verify product behavior directly in pm-plan and file only real implementation or whole-area E2E coverage Tasks',
+    };
+  }
+
+  const coreTitle = stripTrailingTitleTags(title);
+  const hasConcreteChangeVerb = CONCRETE_CHANGE_VERB_RE.test(coreTitle);
+  const investigationError =
+    'investigation/check-only tasks ("〇〇を確認する" / "症状と原因を突き止める") must be performed directly by the PM agent in read-only mode — do not file an investigation ticket; file a concrete implementation/fix Task with the verified root cause or return noop (L-118)';
+  if (!hasConcreteChangeVerb && INVESTIGATION_ONLY_TITLE_RE.test(coreTitle)) {
+    return { ok: false, reason: investigationError };
+  }
+
+  const referencesFeatureTsv = referencedPaths.some((p) => E2E_FEATURE_TSV_PATH_RE.test(p));
+  const referencesE2eScenarios = referencedPaths.some((p) => /^tools\/e2e\/scenarios\//i.test(p));
+  const referencesRegressionOnly =
+    referencesE2eScenarios &&
+    referencedPaths.every((p) => !/^tools\/e2e\/scenarios\//i.test(p) || /^tools\/e2e\/scenarios\/regression\//i.test(p));
+  const referencesE2ePaths = referencesFeatureTsv || referencesE2eScenarios;
+  const titleDeclaresCoverage =
+    E2E_COVERAGE_TITLE_RE.test(title) || ((referencesE2ePaths || isCoverageTableOnlyAccept) && /網羅/.test(title));
+  const bodyAddsE2eCoverage = BODY_ADDS_E2E_COVERAGE_RE.test(scopedBody);
+  const isCoreProductBugfix =
+    touchesCoreProduct &&
+    !titleDeclaresCoverage &&
+    !isCoverageTableOnlyAccept &&
+    !bodyAddsE2eCoverage &&
+    CORE_PRODUCT_BUGFIX_TITLE_RE.test(coreTitle) &&
+    !E2E_SCENARIO_ADD_TITLE_RE.test(coreTitle);
+  const isE2eScenarioBugfix =
+    !referencesFeatureTsv &&
+    !titleDeclaresCoverage &&
+    !bodyAddsE2eCoverage &&
+    !E2E_UNCOVERED_HINT_RE.test(primaryText) &&
+    E2E_SCENARIO_BUGFIX_TITLE_RE.test(coreTitle) &&
+    !E2E_SCENARIO_ADD_TITLE_RE.test(coreTitle);
+  const isClosedMarksCleanup =
+    !referencesFeatureTsv &&
+    (referencedPaths.some((p) => /^tools\/e2e\/test\/closed-marks/i.test(p)) ||
+      /expectFail|閉じた\s*Issue/i.test(primaryText)) &&
+    !E2E_UNCOVERED_HINT_RE.test(primaryText) &&
+    !titleDeclaresCoverage &&
+    !bodyAddsE2eCoverage &&
+    !E2E_SCENARIO_ADD_TITLE_RE.test(coreTitle);
+  const explicitlyE2eCoverage =
+    !isE2eScenarioBugfix &&
+    !isCoreProductBugfix &&
+    (titleDeclaresCoverage ||
+      referencesFeatureTsv ||
+      (!touchesCoreProduct &&
+        !isClosedMarksCleanup &&
+        (referencesE2eScenarios || isCoverageTableOnlyAccept)));
+
+  const mayTargetE2eFeatures =
+    explicitlyE2eCoverage ||
+    (!touchesCoreProduct && (E2E_FEATURE_TOKEN_TEST_RE.test(primaryText) || acceptOnlyTargets.length > 0));
+
+  let isE2eCoverageTask = explicitlyE2eCoverage;
+  if (mayTargetE2eFeatures) {
+    const uncovered = readUncoveredE2eFeatures(repoRoot);
+    if (!uncovered.hasFeaturesDir) {
+      if (explicitlyE2eCoverage || acceptOnlyTargets.length > 0 || E2E_KNOWN_AREA_TOKEN_RE.test(primaryText)) {
+        return {
+          ok: false,
+          reason: 'cannot verify E2E coverage granularity: tools/e2e/features directory is missing (fail-closed, L-037/L-118)',
+        };
+      }
+    } else {
+      const matchedUncovered = new Set();
+      let explicitFeatureTokens = 0;
+      for (const m of featureScanText.matchAll(E2E_FEATURE_TOKEN_RE)) {
+        const cleaned = m[1].replace(/[.,;:]+$/g, '').toLowerCase();
+        for (const expanded of expandFeatureBraces(cleaned)) {
+          const area = expanded.split('/')[0];
+          if (!uncovered.areas.has(area)) continue;
+          if (expanded.includes('*')) {
+            if (matchUncoveredFeaturePattern(expanded, uncovered.known).length > 0) {
+              explicitFeatureTokens++;
+            }
+            for (const id of matchUncoveredFeaturePattern(expanded, uncovered.all)) {
+              matchedUncovered.add(id);
+            }
+          } else if (uncovered.known.has(expanded)) {
+            explicitFeatureTokens++;
+            if (uncovered.all.has(expanded)) {
+              matchedUncovered.add(expanded);
+            }
+          }
+        }
+      }
+      if (!isE2eCoverageTask && matchedUncovered.size > 0) {
+        isE2eCoverageTask = true;
+      }
+      if (isE2eCoverageTask) {
+        if (uncovered.all.size === 0) {
+          const isNonTsvRegressionTask =
+            referencesRegressionOnly &&
+            !referencesFeatureTsv &&
+            !isCoverageTableOnlyAccept &&
+            !E2E_UNCOVERED_HINT_RE.test(primaryText) &&
+            explicitFeatureTokens === 0 &&
+            !/E2E\s*(?:網羅|カバー|coverage)|網羅/i.test(title);
+          if (!isNonTsvRegressionTask) {
+            return {
+              ok: false,
+              reason: 'no uncovered E2E rows remain in tools/e2e/features/*.tsv; return noop or file a core product milestone (L-037/L-118)',
+            };
+          }
+        } else {
+          const requiredMin = Math.min(MIN_E2E_UNCOVERED_FEATURES, uncovered.all.size);
+          if (matchedUncovered.size > 0) {
+            if (matchedUncovered.size < requiredMin) {
+              return {
+                ok: false,
+                reason: `E2E coverage micro-slicing rejected (L-037/L-118): targets only ${matchedUncovered.size} uncovered feature(s) (${[...matchedUncovered].sort().join(', ')}); bundle at least ${requiredMin} uncovered features into a whole-area E2E Task or return noop`,
+              };
+            }
+          } else if (explicitFeatureTokens > 0) {
+            return {
+              ok: false,
+              reason: `E2E coverage Task rejected (L-037/L-118): all explicitly referenced feature IDs are already covered; enumerate at least ${requiredMin} uncovered feature IDs (or area globs like windows/mixer/*) or return noop`,
+            };
+          } else {
+            return {
+              ok: false,
+              reason: `E2E coverage micro-slicing rejected (L-037/L-118): must explicitly enumerate at least ${requiredMin} uncovered feature IDs (or area/group globs such as windows/mixer/*, file/*, settings/*) from tools/e2e/features/*.tsv`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  const allowedE2eVerifySuffix = isE2eCoverageTask && /を確かめる\s*$/.test(coreTitle);
+  if (!hasConcreteChangeVerb && !allowedE2eVerifySuffix && CHECK_ONLY_TITLE_SUFFIX_RE.test(coreTitle)) {
+    return { ok: false, reason: investigationError };
+  }
+
+  return { ok: true };
+}
+
 export function validateReferencedRepoPaths(
   candidate = {},
   repoRoot = DEFAULT_REPO_ROOT,
@@ -1141,6 +1479,10 @@ export function validatePmPlan(
     if (!pathCheck.ok) {
       return { ok: false, error: `issue "${title}" rejected: ${pathCheck.reason}` };
     }
+    const granularityCheck = validateL037Granularity(candidate, { repoRoot });
+    if (!granularityCheck.ok) {
+      return { ok: false, error: `issue "${title}" rejected: ${granularityCheck.reason}` };
+    }
     const duplicate = [...existingEntries, ...acceptedEntries].find((entry) => issueSimilarity(candidate, entry).isDuplicate);
     if (duplicate) {
       rejected.push(`issue "${title}" duplicates existing issue "${duplicate.title}"`);
@@ -1299,9 +1641,9 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
           '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[]}` — NEVER file vague, speculative, or busywork tickets.',
         ]),
     '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected.',
-    '5. Size MUST be M, L, or XL (never S, L-037). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — target specific `--only <id[,id]>` scenarios or fast unit/coverage tests like `node --test tools/e2e/test/coverage.test.mjs`, since full-area E2E runs in Tier-1 CI; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
+    '5. Size calibration (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Calibrate honestly: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」, whole-area E2E coverage), `L`/`XL` = multi-subsystem/multi-plugin/architectural milestone. NEVER file `XS` 2-second busywork, pure `.tsv` `not covered` reason-text edits, or investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」 — perform all code reading, existence checks, and root-cause investigation yourself during this read-only planning run and file only concrete implementation/fix Tasks, or return `noop`). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — target specific `--only <id[,id]>` scenarios or fast unit/coverage tests like `node --test tools/e2e/test/coverage.test.mjs`, since full-area E2E runs in Tier-1 CI; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
     `6. Do NOT list #${targetNum} (or its dependents) in \`blocked_by\` — the harness links #${targetNum} blocked_by your prerequisite, moves #${targetNum} to Backlog when not In progress, and re-ignites #${targetNum} (Backlog or In review) once the prerequisite closes.`,
-    '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-115); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
+    '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-118); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
     `8. If the prerequisite touches any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) already touched by an UNRELATED open Issue (excluding #${targetNum} and its dependents), list that open Issue number in \`blocked_by\`.`,
     '',
     '### Output Format (REQUIRED)',
@@ -1313,7 +1655,7 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     '  "issues": [',
     '    {',
     '      "title": "Concise prerequisite Task title (10-160 chars)",',
-    '      "size": "M" | "L" | "XL",',
+    '      "size": "S" | "M" | "L" | "XL",',
     '      "blocked_by": [],',
     '      "body": "Self-contained Markdown with verified evidence, concrete existing file paths, and exactly one single-line ```accept block"',
     '    }',
@@ -1378,7 +1720,7 @@ export function buildRetryPrompt({ originalPrompt = '', priorOutput = '', valida
     '```',
     '',
     '### Required Fix',
-    '- Fix the exact error above (for example: replace any retired L-104 legacy identifier with the real Signature Studio symbol verified in HEAD, fix non-existent repository paths, fix the single-line ```accept command, avoid hot-file collisions in replenish mode, or avoid duplicate titles).',
+    '- Fix the exact error above (for example: replace any retired L-104 legacy identifier with the real Signature Studio symbol verified in HEAD, fix non-existent repository paths, fix the single-line ```accept command, avoid hot-file collisions in replenish mode, avoid duplicate titles, bundle micro-E2E rows into a coherent whole-area Task of >= 5 uncovered features with no `not covered` reason-edit escape hatch, or perform code reading/root-cause investigation directly and convert any check/investigation-only title into a concrete fix/implementation Task per L-118).',
     '- If no valid non-duplicate Task can satisfy all constraints, return `{"action":"noop","reason":"...","issues":[]}`.',
     '- Respond with ONLY a single valid ```json code block.',
     '',
@@ -1403,11 +1745,11 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '',
     '### Planning Rules',
     '1. Only propose new Task issues for genuine, concrete unaddressed milestones in pm-work/plan.md or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue.',
-    '2. Actively parallelize disjoint milestones (L-117): file as many genuine, independent, unblocked milestones from `pm-work/plan.md` (up to `maxNew` per run) as remain uncovered — e.g., disjoint 5–6 plugin batches (`B1`–`B6`, `G1`–`G5`) and independent E2E tracks (`E2E-1`–`E2E-4`) whose edited files do not collide with open issues\' shared hot files so they enter `Ready` immediately. Return `{"action":"noop","reason":"...","issues":[]}` only when all ready/unblocked roadmap tracks are already covered by open issues/PRs or verified done.',
-    '3. Every Task must be high-granularity (size M, L, or XL — never S; user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
+    '2. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-4 built-in plugins, C-5 external VST3 plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. File genuine, independent, unblocked milestones from `pm-work/plan.md` (up to `maxNew` per run) whose edited files do not collide with open issues\' shared hot files so they enter `Ready` immediately. Return `{"action":"noop","reason":"...","issues":[]}` when all ready/unblocked roadmap tracks are already covered by open issues/PRs or verified done.',
+    '3. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」, coherent whole-area E2E coverage), `L`/`XL` = multi-subsystem/multi-plugin/architectural milestone. NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); hallucinated paths are deterministically rejected.',
     '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
-    '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-117).',
+    '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-118).',
     '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` into issue titles, bodies, or accept blocks — always verify symbols and paths directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
     `8. Proactive file-overlap serialization (CRITICAL): ANY mention of a shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) ANYWHERE in an issue's title or body deterministically attaches \`blocked_by\` to every open Issue citing that file (placing the new Task in \`Backlog\`, NOT \`Ready\`). When a new Task genuinely edits a shared hot file already touched by an open Issue, list that open Issue number in \`blocked_by\`. Conversely, when a Task does NOT edit a shared hot file (e.g., pure \`lift/plugins/<dir>/plugin.tsv\` batches), you MUST NOT mention \`plugins.rs\` or other unrelated hot files anywhere in its title or body — reference non-hot pointer files such as \`lift/plugins/sytrus/plugin.tsv\`, \`inputs/plugin-classes.tsv\`, \`inputs/plugin-hooks.tsv\`, \`tools/place-plugin-dlls.mjs\`, and \`tools/plugin-run/run.mjs\` instead.`,
     '',
@@ -1420,7 +1762,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '  "issues": [',
     '    {',
     '      "title": "Concise Task title (10-160 chars)",',
-    '      "size": "M" | "L" | "XL",',
+    '      "size": "S" | "M" | "L" | "XL",',
     '      "blocked_by": [],',
     '      "body": "Self-contained Markdown with exactly one single-line ```accept block"',
     '    }',
@@ -1703,10 +2045,17 @@ export function applyPlan(repo, plan, deps = {}) {
     const statusField = proj.fields.nodes.find((f) => f?.name === 'Status' && f.options);
     const sizeField = proj.fields.nodes.find((f) => f?.name === 'Size' && f.options);
     const statusOpts = new Map((statusField?.options ?? []).map((o) => [o.name, o.id]));
+    const sizeOpts = new Map((sizeField?.options ?? []).map((o) => [o.name, o.id]));
     if (!statusField || !statusOpts.get('Ready') || !statusOpts.get('Backlog')) {
       throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} Status field missing Ready/Backlog options`);
     }
-    projectMeta = { proj, statusField, sizeField, statusOpts };
+    const missingSizes = VALID_SIZES.filter((s) => !sizeOpts.get(s));
+    if (!sizeField || missingSizes.length > 0) {
+      throw new Error(
+        `Project ${PROJECT_ORG}/${PROJECT_NUMBER} Size field missing required options: ${missingSizes.join(', ') || 'field absent'}`,
+      );
+    }
+    projectMeta = { proj, statusField, sizeField, statusOpts, sizeOpts };
     return projectMeta;
   };
 
@@ -1814,7 +2163,10 @@ export function applyPlan(repo, plan, deps = {}) {
       }
     }
 
-    const { proj, statusField, sizeField, statusOpts } = ensureProject();
+    const { proj, statusField, sizeField, statusOpts, sizeOpts } = ensureProject();
+    if (!sizeOpts.get(item.size)) {
+      throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} Size field missing option "${item.size}"`);
+    }
     const liveTargetStatus =
       isDecompose && !isReplenish && liveDecomposeTarget
         ? fetchProjectItemStatus(proj.id, liveDecomposeTarget.node_id)
@@ -1869,10 +2221,7 @@ export function applyPlan(repo, plan, deps = {}) {
       replenished = { triggerIssue: liveDecomposeTarget.number, created: issue.number };
     }
     const itemId = addProjectItem(proj.id, issue.node_id);
-    const sizeOpt = sizeField?.options.find((o) => o.name === item.size)?.id;
-    if (sizeField && sizeOpt) {
-      setProjectField(proj.id, itemId, sizeField.id, sizeOpt);
-    }
+    setProjectField(proj.id, itemId, sizeField.id, sizeOpts.get(item.size));
     let targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
     setProjectField(proj.id, itemId, statusField.id, statusOpts.get(targetStatus));
     if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchOneBlocker)) {
