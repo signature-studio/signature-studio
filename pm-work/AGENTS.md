@@ -19,7 +19,7 @@
 ## 3. イベントチェーン無デッドエンド原則と L-115 の遵守
 - Issue 作成 → 作業者実行（`agent-v2.yml`）→ PR 作成 → CI / CodeQL / LLM レビュー（`app-ci.yml`・`engine-build.yml`・`pr-review.yml`）→ Merge Queue → `main` マージ → 後続タスク起票・ブロック解除・スタック PR 更新（`pm-triage.yml`・`oc-bridge`・`restack-children`）の全遷移をイベント駆動で確実に連鎖させ、途切れや無言停止（デッドエンド）をゼロにする。
 - `L-115` を厳守し、停止中チケット・`In progress`・`In review`・`circuit-breaker` 状態を定期タイマーで再起動する仕組みは導入しない。定期実行は `oc-bridge` Workers 側の `scheduled()`（`*/2 * * * *`）による `KILL_SWITCH_KV` 監視および未着手・未ブロック `Backlog`/`Ready` タスクの起動のみに限定する（`In progress` は同時実行上限 6 の読み取り専用カウントのみ）。
-- 障害復旧（`select-and-route` 失敗時のフォールバック報告、自動マージの短時間反映待ち・再試行・CodeQL 後着時の `auto-merge:recheck`、`pr-review` クラッシュ時の SHA 単位 1 回 `pr-review:rerun`、スタック子 PR 更新競合時の `restack-conflict`、`pm-triage` の検証失敗時 1 回リトライおよび枯渇時 `replenish`、Merge Queue 退去時の `clean_merge` 短絡、`ci-failure` チェック診断）はすべてイベント駆動かつ上限付き（fail-closed）で実装する。
+- 障害復旧（`select-and-route` 失敗時のフォールバック報告、自動マージの短時間反映待ち・再試行・CodeQL 後着時の `auto-merge:recheck`、`pr-review` クラッシュ時の SHA 単位 1 回 `pr-review:rerun`、スタック子 PR 更新競合時の `restack-conflict`、`pm-triage` の検証失敗時 1 回リトライおよび枯渇時 `replenish`、Merge Queue 退去時の `clean_merge` 短絡、`ci-failure` チェック診断＋失敗 Actions ジョブ最大 3 件のログ抜粋注入、および `perf-gate` 起動タイムアウト診断）はすべてイベント駆動かつ fail-closed で実装する（`L-116`・`L-117`）。
 
 ## 4. 継続的な改善 ↔ 監視ループ
 - 1 回の修正マージで完了とせず、本番の監視とハーネス改善を継続的に往復する。

@@ -70,6 +70,7 @@ jobs:
       issues: read
       pull-requests: read
       checks: read
+      actions: read
       id-token: write
     strategy:
       fail-fast: false

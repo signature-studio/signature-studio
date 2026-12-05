@@ -20,7 +20,7 @@
 | C-1 | HiDPI に対応しておらず、画面がぼやける | P2 | survey-c1-hidpi | **基本実装済み（`#1347`・`#1593` クローズ、Tier-1 `r01` DPR 1/2 稼働中。再実装起票不要／最終受理の DPR 1.5・P3 確認は `#1609` 完了後）** |
 | C-2 | 画面の描画が音声処理を圧迫する。Worker 分離は完了していないのか | P3(最優先)、P2 | survey-c2-worker-split | **Worker 分離は実装済み（`ss-engine`/`ss-render`/`AudioWorklet`）／P3・P2 性能目標は `#1609`・`#1610`（Open）で進行中（重複起票不要）** |
 | C-3 | 言語パック・テーマ・プロジェクトテンプレートなど、FL Studio 自体が必要とする物が揃っていない | P1、機能 | survey-c3-fl-resources | **配信基盤・テーマ・テンプレート・デモ曲は実装済み（`#1395` クローズ、`r10`/`r03` 稼働中、run `47363950773` で `r11` のドイツ語切替後リロードもエンジン停止なし確認済み。残件は `r11` の英語固定 `/^Language/` 照合修正・Browser コンソールエラー確認と差分 0 確認）** |
-| C-4 | 内蔵のエフェクトとインストゥルメントが 1 つも無い(目標は約 141。L-034) | P1、P3 | survey-c4-builtin-plugins | **基盤・1 プラグイン 1 wasm 完了（エフェクト 29 件・インストゥルメント 1 件・補助 4 件着地）／第 1 段は `#1599`・`#1604`・`#1605`（Open）。非重複・未ブロックの第 2 段（エフェクト 16 件・インストゥルメント 16 件）は独立着手可能** |
+| C-4 | 内蔵のエフェクトとインストゥルメントが 1 つも無い(目標は約 141。L-034) | P1、P3 | survey-c4-builtin-plugins | **基盤・1 プラグイン 1 wasm 完了（エフェクト 29 件・インストゥルメント 1 件・補助 4 件着地）／第 1 段は `#1599`・`#1604`・`#1605`（Open）。残りエフェクト 44 件・インストゥルメント 32 件を 5〜6 件単位の非重複バッチ（`B1`〜`B6`・`G1`〜`G5` 等）へ分割済みで即時並列起票可能** |
 | C-5 | Serum 2・OTT など、多数の外部プラグインが無い | P3 | survey-c5-external-plugins | **調査・単体ホスト検証完了（`#1336`〜`#1338`・`#1569`・`#1572`・`#1576` クローズ）／FL ゲスト統合は `#1598`（Open）で進行中（重複起票不要）** |
 | C-6 | Tempo・Song Position・Pattern Selector などトップバーのコンテキストメニューが機能しない | P2 | survey-c6-topbar-menus | **実装済み（`#1346`・`#1311` クローズ、Tier-1 `r16-topbar-menu-value` 稼働中。新規実装起票不要）** |
 
@@ -87,9 +87,27 @@
   - 基盤完了: `lift/crates/ss-build/src/plugins.rs` による `lift/plugins/<name>/plugin.tsv` テーブル・Plugin database `.nfo` 自動生成（`#1484`・`#1535` クローズ、`smoke/plugin-database-*`・`smoke/plugin-manager-opens` は `expectFail: null`）、1 プラグイン 1 wasm 分離（`xmod/*.wasm`、`app/src/engine/xmod.ts`）＋起動後遅延取得（`manifest.lazy`、`#1570`・`#1574`・`#1577` クローズ）、イメージ領域拡張（`GLOBAL_BASE = 0x4800_0000`、`RM_MAX = 512`、`#1573` クローズ）、`ci/plugin-builtin-prefixes.txt`＋`tools/place-plugin-dlls.mjs`＋`plugin-builtin-*` R2 キャッシュ整備済み。
   - `main` 着地済み（`lift/plugins/` 33 ディレクトリ＋`lift/harness/b2d2/modules.tsv` の `fruity_delay2_x64.dll`）: エフェクト本体 29 件、インストゥルメント本体 1 件（`sytrus`）、補助・共通 4 件（`ilsvg`・`lameenc`・`plugin-manager`・`reverb`）。
   - 進行中・停止中の Open Issue: `#1599`（`FLEX_x64.dll`、サーキットブレーカー停止中）、`#1604`（内蔵インストゥルメント第 1 段 16 件、`#1599` 待ち）、`#1605`（内蔵エフェクト第 1 段 16 件、サーキットブレーカー停止中）。
-  - **未着手・独立起票可能な第 2 段候補（`lift/plugins/<dir>/plugin.tsv` のみ追加、共有ファイル変更なし、参照先: `lift/plugins/sytrus/plugin.tsv`・`inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`・`tools/place-plugin-dlls.mjs`・`tools/plugin-run/run.mjs`）**:
-    - **C-4 内蔵エフェクト第 2 段（16 件、非 VFX・`pm-work/findings/wave2-round2.md` の除外 10 件・`edison`・`patcher`・`#1605` 対象を除くクリーン組）**: `fruity-db-meter`・`gross-beat`・`hardcore`・`hyper-chorus`・`low-lifter`・`luxeverb`・`maximus`・`multiband-delay`・`newtime`・`newtone`・`pitch-shifter`・`pitcher`・`razer-chroma`・`soundgoodizer`・`spreader`・`transient-processor`（残りのクリーン組および除外 10 件修正は次段で追跡）。
-    - **C-4 内蔵インストゥルメント第 2 段（16 件、非 VFX・`autogun`・`patcher`・`#1604`/`#1599`/`#1598` 対象を除くクリーン組）**: `fruity-granulizer`・`fruity-keyboard-controller`・`fruity-slicer`・`fruity-video-player`・`fruity-voltage-controller`・`gms`・`harmless`・`harmor`・`midi-out`・`minisynth`・`morphine`・`ogun`・`plucked`・`poizone`・`sakura`・`sawer`（残りは次段で追跡）。
+  - **未着手・即時並列起票可能な非重複バッチ一覧（`inputs/plugin-classes.tsv` と `inputs/vfx-deferred.tsv` に基づく 2026-12-05 実査済み。各バッチは `lift/plugins/<slug>/plugin.tsv` のみ追加し共有ホットファイル変更ゼロ。参照先: `lift/plugins/sytrus/plugin.tsv`・`inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`・`tools/place-plugin-dlls.mjs`・`tools/plugin-run/run.mjs`・`tools/boot-check/boot-bundle.mjs`・`tools/smoke/welcome-flow.mjs`）**:
+    - **C-4 内蔵エフェクト 残り 44 件の内訳（着地済み 29 件・`#1605` 16 件・OpenGL VFX `zgameeditor-visualizer` 除く）**:
+      - **エフェクト B1（5 件、クリーン・即時並列可）**: `fruity-db-meter`・`gross-beat`・`hardcore`・`hyper-chorus`・`low-lifter`
+      - **エフェクト B2（5 件、クリーン・即時並列可）**: `luxeverb`・`maximus`・`multiband-delay`・`newtime`・`newtone`
+      - **エフェクト B3（6 件、クリーン・即時並列可）**: `pitch-shifter`・`pitcher`・`razer-chroma`・`soundgoodizer`・`spreader`・`transient-processor`
+      - **エフェクト B4（5 件、クリーン・即時並列可）**: `edison`・`transmitter`・`transporter`・`tuner`・`vintage-chorus`
+      - **エフェクト B5（5 件、クリーン・即時並列可）**: `vintage-phaser`・`vocodex`・`wave-candy`・`vfx-color-mapper`・`vfx-envelope`
+      - **エフェクト B6（5 件、クリーン・即時並列可）**: `vfx-key-mapper`・`vfx-keyboard-splitter`・`vfx-level-scaler`・`vfx-script`・`vfx-sequencer`
+      - **エフェクト個別追跡（13 件）**: `patcher`（1 件、Effects/Generators 共通・単独タスク）、`fruity-delay-3`（1 件、補助 `engine_x64.dll` が `inputs/vfx-deferred.tsv` の `opengl32.dll` import 対象）、`fruity-wrapper`（1 件、`#1598` で追跡）、除外 10 件修正（`control-surface`・`distructor`・`frequency-splitter`・`fruity-bass-boost`・`fruity-big-clock`・`fruity-html-notebook`・`fruity-lsd`・`fruity-notebook`・`fruity-parametric-eq-2`・`fruity-peak-controller`、原因修正後に 5 件×2 バッチで追加）。
+    - **C-4 内蔵インストゥルメント 残り 32 件の内訳（着地済み `sytrus` 1 件・`#1604` 16 件・`#1599` `flex` 1 件・`#1598` `fruity-wrapper` 1 件除く）**:
+      - **インストゥルメント G1（5 件、クリーン・即時並列可）**: `fruity-granulizer`・`fruity-keyboard-controller`・`fruity-slicer`・`fruity-video-player`・`fruity-voltage-controller`
+      - **インストゥルメント G2（6 件、クリーン・即時並列可）**: `gms`・`harmless`・`harmor`・`midi-out`・`minisynth`・`morphine`
+      - **インストゥルメント G3（5 件、クリーン・即時並列可）**: `ogun`・`plucked`・`poizone`・`sakura`・`sawer`
+      - **インストゥルメント G4（6 件、クリーン・即時並列可）**: `autogun`・`fl-studio-mobile`・`fl-studio-mobile-rack`・`rewired`・`simsynth`・`slicex`
+      - **インストゥルメント G5（5 件、クリーン・即時並列可）**: `soundfont-player`・`toxic-biohazard`・`wasp`・`wasp-xt`・`wave-traveller`
+      - **インストゥルメント個別追跡（5 件）**: OpenGL 補助 DLL 4 件（`fruity-slicer-2`・`kepler`・`kepler-exo`・`transistor-bass`、`inputs/vfx-deferred.tsv` に記録済み）、`patcher`（1 件、エフェクト側と重複させず単独タスクで追跡）。
+  - **独立 E2E 網羅トラック（L-082、共有ホットファイル変更ゼロ・即時並列起票可能、`tools/e2e/test/coverage.test.mjs` 検証）**:
+    - **E2E-1（Channel Rack / Step Sequencer 操作網羅）**: `tools/e2e/features/windows.tsv` の未網羅 `windows/rack/{remove,solo,graph-editor}`・`windows/step/open` 等のシナリオを `tools/e2e/scenarios/windows/` へ追加。
+    - **E2E-2（Playlist ツール・クリップ操作網羅）**: `tools/e2e/features/windows.tsv` の未網羅 `windows/playlist/{tool-select,tool-draw}` 等のシナリオを `tools/e2e/scenarios/windows/` へ追加。
+    - **E2E-3（Topbar 値表示・ホイール・右クリック網羅）**: `tools/e2e/features/topbar.tsv` の未網羅 `topbar/value/{cpu,fps,tempo,position}`・`topbar/wheel/*` 等のシナリオを `tools/e2e/scenarios/topbar/` へ追加。
+    - **E2E-4（Settings・File・Audio 未網羅項目）**: `tools/e2e/features/settings.tsv`（`settings/value/{autosave-interval,backup-enabled,audio-buffer,ui-scale-window-size}`）・`tools/e2e/features/file.tsv`（`file/info/project-info`・`file/import/{audio,project}`）・`tools/e2e/features/audio.tsv`（`audio/transport/time-signature`・`audio/route/insert-output`）のシナリオを `tools/e2e/scenarios/{settings,file,audio}/` へ追加。
 
 ### C-5 外部プラグイン(Serum 2・OTT・Vital)
 

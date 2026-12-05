@@ -191,3 +191,80 @@ export function formatSummaryMarkdown(report, meta = {}) {
   }
   return `${lines.join('\n')}\n`;
 }
+
+function sanitizeDiagLine(line, maxLen = 240) {
+  return String(line ?? '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/`{3,}/g, "'''")
+    .replace(/`/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/** Formats boot timeout/error telemetry, pageLog, and engineLog into compact message + JSON + summary lines. */
+export function formatBootTimeoutDiagnostic({ run = 1, elapsedMs = 0, tel = null, diag = null } = {}) {
+  const rawTimeline = (diag && typeof diag.timeline === 'object' && diag.timeline)
+    || (tel && typeof tel.timeline === 'object' && tel.timeline)
+    || {};
+  const timeline = {};
+  for (const [k, v] of Object.entries(rawTimeline)) {
+    timeline[k] = typeof v === 'number' && Number.isFinite(v) ? round2(v) : v;
+  }
+  const state = diag?.state ?? tel?.state ?? 'null';
+  const error = diag?.error ? sanitizeDiagLine(diag.error, 400) : null;
+  const exit = diag?.exit && typeof diag.exit === 'object'
+    ? {
+        reason: diag.exit.reason ?? null,
+        code: diag.exit.code ?? null,
+        message: diag.exit.message ? sanitizeDiagLine(diag.exit.message, 300) : '',
+      }
+    : null;
+  const pageLog = Array.isArray(diag?.pageLog)
+    ? diag.pageLog.slice(-20).map((l) => sanitizeDiagLine(l, 240)).filter(Boolean)
+    : [];
+  const engineLog = Array.isArray(diag?.engineLog)
+    ? diag.engineLog.slice(-20).map((l) => sanitizeDiagLine(l, 240)).filter(Boolean)
+    : [];
+  const timelinePairs = Object.entries(timeline).map(([k, v]) => `${k}=${v}`);
+  const timelineText = timelinePairs.length > 0 ? timelinePairs.join(', ') : '(empty)';
+
+  const parts = [`boot run ${run} did not reach engine-idle (state=${state}, elapsed=${elapsedMs}ms, timeline=${timelineText})`];
+  if (diag?.appMissing) parts.push(`appMissing=true readyState=${diag.readyState ?? 'unknown'}`);
+  if (diag?.evalError) parts.push(`diagEvalError=${sanitizeDiagLine(diag.evalError, 160)}`);
+  if (error) parts.push(`error=${error}`);
+  if (exit) parts.push(`exit=${exit.reason ?? 'unknown'}(${exit.code ?? ''})${exit.message ? ` ${exit.message}` : ''}`);
+  if (pageLog.length > 0) parts.push(`lastPageLog=${pageLog[pageLog.length - 1]}`);
+  if (engineLog.length > 0) parts.push(`lastEngineLog=${engineLog[engineLog.length - 1]}`);
+
+  const summaryLines = [
+    `- **Boot Timeline**: \`${timelineText.slice(0, 350)}\``,
+  ];
+  if (error) summaryLines.push(`- **App Error**: \`${error.slice(0, 300)}\``);
+  if (exit) {
+    summaryLines.push(`- **Engine Exit**: \`${sanitizeDiagLine(`${exit.reason ?? 'unknown'} code=${exit.code ?? ''} ${exit.message}`, 300)}\``);
+  }
+  if (pageLog.length > 0) {
+    summaryLines.push('- **pageLog tail**:', ...pageLog.slice(-8).map((l) => `  - \`${l.slice(0, 200)}\``));
+  }
+  if (engineLog.length > 0) {
+    summaryLines.push('- **engineLog tail**:', ...engineLog.slice(-8).map((l) => `  - \`${l.slice(0, 200)}\``));
+  }
+
+  return {
+    message: parts.join(' | '),
+    diagnostics: {
+      run,
+      elapsedMs,
+      state,
+      appMissing: Boolean(diag?.appMissing),
+      evalError: diag?.evalError ? sanitizeDiagLine(diag.evalError, 240) : null,
+      timeline,
+      error,
+      exit,
+      pageLog,
+      engineLog,
+    },
+    summaryLines,
+  };
+}

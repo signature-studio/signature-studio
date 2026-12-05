@@ -31,14 +31,18 @@ import {
   buildWorkerOpenCodeConfig,
   countFailedAttempts,
   detectLayer,
+  extractActionJobId,
   extractFailedSummaries,
+  extractFailureLogExcerpt,
   extractReviewFeedback,
   formatFailingCheckRunsSummary,
   formatPrReviewExcerpt,
   isCleanMergeEligible,
   isValidModelRef,
   routeTask,
+  selectFailingActionJobIds,
   shouldGenerateHandoff,
+  stripNonGoalsSections,
 } from '../tools/harness-v2/model-router.mjs';
 import {
   LEGACY_FL_NAME_RE,
@@ -136,12 +140,7 @@ import {
   MAX_INSTRUCTIONS_CHARS,
   MAX_ISSUES_PER_DECOMPOSE,
   MAX_ISSUES_PER_RUN,
-  MAX_OPEN_TASKS,
-  MAX_OPEN_TASKS_DECOMPOSE,
-  MAX_OPEN_TASKS_HARD,
   MAX_PLAN_CHARS,
-  MAX_PM_ISSUES_24H,
-  MAX_PM_ISSUES_24H_DECOMPOSE,
   PM_DECOMPOSED_MARKER_PREFIX,
   PM_MARKER,
   SHARED_HOT_FILES,
@@ -2148,30 +2147,25 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   assert.equal(extractSingleAcceptCommand('Missing accept block'), null);
   assert.equal(extractSingleAcceptCommand('```accept\ncmd1\ncmd2\n```'), null);
 
-  const nowMs = Date.parse('2026-12-02T00:00:00Z');
-  const fullOpen = Array.from({ length: 8 }, (_, i) => ({ number: i + 1, title: `Task ${i}`, body: '' }));
-  assert.equal(checkBudget({ openIssues: fullOpen, nowMs }).allow, false);
+  // L-117: zero artificial open-task or 24h caps; MAX_ISSUES_PER_RUN (20) is the only per-run sanity limit
+  const manyOpen = Array.from({ length: 40 }, (_, i) => ({ number: i + 1, title: `Task ${i}`, body: '' }));
+  const openBudget = checkBudget({ openIssues: manyOpen });
+  assert.deepEqual([openBudget.allow, openBudget.remainingSlots, openBudget.openTaskCount], [true, MAX_ISSUES_PER_RUN, 40]);
 
-  // Closed PM issues created within the last 24h MUST count toward MAX_PM_ISSUES_24H (prevents close-and-refill bypass)
-  const closedRecentPm = Array.from({ length: 4 }, (_, i) => ({
-    number: 200 + i,
-    state: 'closed',
-    title: `Closed PM Task ${i}`,
-    created_at: '2026-12-01T12:00:00Z',
-    body: `Done\n\n${PM_MARKER}`,
-  }));
-  assert.equal(checkBudget({ openIssues: [], recentIssues24h: closedRecentPm, nowMs }).allow, false);
-  const cappedPlan = validatePmPlan(
+  const overRunCap = validatePmPlan(
     {
       action: 'create',
-      reason: 'Try to bypass cap',
-      issues: [{ title: 'Another unaddressed roadmap task title', size: 'L', body: '## Goal\nTest\n```accept\ntrue\n```' }],
+      reason: 'Exceed per-run sanity cap',
+      issues: Array.from({ length: MAX_ISSUES_PER_RUN + 1 }, (_, i) => ({
+        title: `Unique roadmap batch item ${i + 1}`,
+        size: 'L',
+        body: '## Goal\nTest\n```accept\nnpm test --prefix app\n```',
+      })),
     },
-    { openIssues: [], closedIssues: closedRecentPm, recentIssues24h: closedRecentPm, nowMs },
+    { openIssues: manyOpen, closedIssues: [] },
   );
-  assert.equal(cappedPlan.ok, true);
-  assert.equal(cappedPlan.action, 'noop');
-  assert.match(cappedPlan.reason, /budget cap/);
+  assert.equal(overRunCap.ok, false);
+  assert.match(overRunCap.error, /exceeds remaining slot limit/);
 
   const validBody = '## 目的\nテスト用タスク。\n\n```accept\nnpm test --prefix app\n```';
   const dup = validatePmPlan(
@@ -2183,7 +2177,6 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
     {
       openIssues: [{ number: 1599, title: 'FLEX_x64.dll の lift と組み込みシンセ統合（Sampler 解消）', body: '' }],
       closedIssues: [],
-      nowMs,
     },
   );
   assert.equal(dup.ok, false);
@@ -2198,7 +2191,6 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
     {
       openIssues: [{ number: 1599, title: 'FLEX_x64.dll の lift', body: '' }],
       closedIssues: [],
-      nowMs,
     },
   );
   assert.equal(good.ok, true);
@@ -2377,7 +2369,7 @@ if (endpoint === 'graphql') {
       reason: 'Bundle check task',
       issues: [{ title: 'Verify extracted bundle layout for built-in plugins', size: 'M', body: '## Goal\nCheck\n```accept\nnode tools/e2e/run.mjs --scenarios smoke --bundle "$PWD/lift/out-app/bundle/raw/fl-Oz"\n```' }],
     },
-    { openIssues: [], closedIssues: [], nowMs },
+    { openIssues: [], closedIssues: [] },
   );
   assert.equal(retiredAccept.ok, false);
   assert.match(retiredAccept.error, /L-104|retired legacy/);
@@ -2388,7 +2380,7 @@ if (endpoint === 'graphql') {
       reason: 'Build task',
       issues: [{ title: 'Update fl-engine pipeline with fe-build wrapper', size: 'M', body: validBody }],
     },
-    { openIssues: [], closedIssues: [], nowMs },
+    { openIssues: [], closedIssues: [] },
   );
   assert.equal(retiredTitle.ok, false);
   assert.match(retiredTitle.error, /L-104|retired legacy/);
@@ -2403,7 +2395,7 @@ if (endpoint === 'graphql') {
         body: '## Goal\nVerify fl-studio-mobile-rack-fx and Plugins\\Fruity\\Generators\\ for FL Studio compatibility in lift/out-app/bundle/raw/ss-Oz.\n```accept\nnode tools/e2e/run.mjs --scenarios smoke --bundle "$PWD/lift/out-app/bundle/raw/ss-Oz"\n```',
       }],
     },
-    { openIssues: [], closedIssues: [], nowMs },
+    { openIssues: [], closedIssues: [] },
   );
   assert.equal(guestAllowlistedOk.ok, true);
 
@@ -2417,7 +2409,7 @@ if (endpoint === 'graphql') {
         { title: 'Add WebMIDI clock sync support for external synths', size: 'L', body: validBody },
       ],
     },
-    { openIssues: [], closedIssues: [], nowMs },
+    { openIssues: [], closedIssues: [] },
   );
   assert.equal(mixedLegacyAndValid.ok, true);
   assert.equal(mixedLegacyAndValid.issues.length, 1);
@@ -2461,7 +2453,7 @@ if (endpoint === 'graphql') {
       reason: 'Placeholder leak',
       issues: [{ title: 'Check [retired-legacy-name] layout', size: 'M', body: validBody }],
     },
-    { openIssues: [], closedIssues: [], nowMs },
+    { openIssues: [], closedIssues: [] },
   );
   assert.equal(echoedPlaceholder.ok, false);
 
@@ -2957,123 +2949,71 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
     },
   });
 
-  // 6a. Concurrent run already filled MAX_OPEN_TASKS (8/8) before applyPlan creates any issue
-  let createdCalls = 0;
-  let openFetchCalls = 0;
-  const fullLiveOpen = Array.from({ length: MAX_OPEN_TASKS }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
-  const resFull = applyPlan(
+  // 6a. L-117: high open-issue count (e.g. 25 open) does NOT block applyPlan (zero artificial open/24h caps)
+  let nextOpenNum = 1700;
+  const manyLiveOpen = Array.from({ length: 25 }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
+  const resManyOpen = applyPlan(
     'signature-studio/signature-studio',
     {
       action: 'create',
-      reason: 'Stale plan from earlier snapshot',
-      issues: [{ title: '新規 MIDI クロック同期機能を実装する', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` }],
-    },
-    {
-      nowMs: () => nowMs,
-      fetchOpenIssues: () => {
-        openFetchCalls++;
-        return fullLiveOpen;
-      },
-      fetchOpenPrs: () => [],
-      fetchRecentIssues24h: () => [],
-      fetchProject: mockProject,
-      createIssue: () => {
-        createdCalls++;
-        return { number: 9001, node_id: 'I_9001' };
-      },
-    },
-  );
-  assert.equal(openFetchCalls, 1);
-  assert.equal(createdCalls, 0);
-  assert.equal(resFull.applied.length, 0);
-  assert.equal(resFull.skipped?.length, 1);
-  assert.match(resFull.skipped[0].reason, /budget cap reached/);
-
-  // 6b. 7/8 open issues + GitHub read-replica lag: creates 1st issue, refuses 2nd issue so MAX_OPEN_TASKS (8) is never exceeded
-  let nextNum = 1700;
-  let lagFetchCalls = 0;
-  const sevenOpen = Array.from({ length: MAX_OPEN_TASKS - 1 }, (_, i) => ({ number: 1600 + i, title: `Existing open ${i}`, body: '' }));
-  const resLag = applyPlan(
-    'signature-studio/signature-studio',
-    {
-      action: 'create',
-      reason: 'Two issues proposed',
+      reason: 'Two independent issues with 25 already open',
       issues: [
         { title: 'WebMIDI デバイス入出力の統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
         { title: 'OPFS プロジェクト自動バックアップを実装する', type: 'Task', size: 'M', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
       ],
     },
     {
-      nowMs: () => nowMs,
-      fetchOpenIssues: () => {
-        lagFetchCalls++;
-        return sevenOpen; // intentionally unchanged to simulate GitHub API read-after-write lag
-      },
+      fetchOpenIssues: () => manyLiveOpen,
+      fetchClosedIssues: () => [],
       fetchOpenPrs: () => [],
-      fetchRecentIssues24h: () => [],
       fetchProject: mockProject,
-      createIssue: (_repo, payload) => ({ number: ++nextNum, node_id: `I_${nextNum}`, ...payload }),
+      createIssue: (_repo, payload) => ({ number: ++nextOpenNum, node_id: `I_${nextOpenNum}`, ...payload }),
       addProjectItem: (_p, nid) => `PVTI_${nid}`,
       setProjectField: () => ({}),
     },
   );
-  assert.equal(lagFetchCalls, 2);
-  assert.equal(resLag.applied.length, 1);
-  assert.equal(resLag.skipped?.length, 1);
-  assert.match(resLag.skipped[0].reason, /open=8\/8/);
+  assert.equal(resManyOpen.applied.length, 2);
+  assert.equal(resManyOpen.skipped, undefined);
 
-  // 6c. MAX_PM_ISSUES_24H (4) enforced live across iterations
-  let nextDailyNum = 1800;
-  const threeRecentPm = Array.from({ length: MAX_PM_ISSUES_24H - 1 }, (_, i) => ({
-    number: 1500 + i,
-    title: `Recent PM ${i}`,
-    created_at: '2026-12-03T06:00:00Z',
-    body: `Done\n\n${PM_MARKER}`,
-  }));
-  const resDaily = applyPlan(
-    'signature-studio/signature-studio',
-    {
-      action: 'create',
-      reason: 'Two issues when 3/4 daily used',
-      issues: [
-        { title: 'WebMIDI デバイス入出力の統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
-        { title: 'OPFS プロジェクト自動バックアップを実装する', type: 'Task', size: 'M', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
-      ],
-    },
-    {
-      nowMs: () => nowMs,
-      fetchOpenIssues: () => [],
-      fetchOpenPrs: () => [],
-      fetchRecentIssues24h: () => threeRecentPm,
-      fetchProject: mockProject,
-      createIssue: (_repo, payload) => ({ number: ++nextDailyNum, node_id: `I_${nextDailyNum}`, ...payload }),
-      addProjectItem: (_p, nid) => `PVTI_${nid}`,
-      setProjectField: () => ({}),
-    },
-  );
-  assert.equal(resDaily.applied.length, 1);
-  assert.equal(resDaily.skipped?.length, 1);
-  assert.match(resDaily.skipped[0].reason, /pm24h=4\/4/);
-
-  // 6d. MAX_ISSUES_PER_RUN (2) hard cap + live concurrent duplicate skip
+  // 6d. MAX_ISSUES_PER_RUN (20) per-run JSON sanity cap + live concurrent duplicate skip
   let nextRunNum = 1900;
+  const uniqueTitles = [
+    'Sytrus synthesis preset rendering',
+    'Harmor resynthesis FFT kernel',
+    'Gross Beat time gate matrix',
+    'Maximus multiband limiter curve',
+    'Edison audio editor waveform trim',
+    'NewTone pitch correction warping',
+    'Vocodex carrier modulator bank',
+    'Slicex drum loop beat detection',
+    'Sakura physical string resonance',
+    'Poizone subtractive sawtooth bank',
+    'Toxic Biohazard FM operator routing',
+    'Morphine additive harmonic spline',
+    'Sawer vintage analog oscillator',
+    'Ogun metallic percussion timbre',
+    'Transistor Bass acid sequencer',
+    'DirectWave multisample zone mapper',
+    'Patcher modular graph cable layout',
+    'FPC velocity pad trigger engine',
+    'WaveShaper bipolar transfer curve',
+    'Convolver impulse response loader',
+    'ZGameEditor shader export pipeline',
+  ];
   const resRunCap = applyPlan(
     'signature-studio/signature-studio',
     {
       action: 'create',
-      reason: 'Oversized plan with 3 issues + 1 live duplicate',
+      reason: 'Oversized plan with 21 unique issues + 1 live duplicate',
       issues: [
         { title: 'トップバーでコンテキストメニューを表示する', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
-        { title: 'WebMIDI デバイス入出力の統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
-        { title: 'OPFS プロジェクト自動バックアップを実装する', type: 'Task', size: 'M', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
-        { title: 'オーディオ書き出し FLAC エンコーダ統合対応', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
+        ...uniqueTitles.map((title) => ({ title, type: 'Task', size: 'M', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` })),
       ],
     },
     {
-      nowMs: () => nowMs,
       fetchOpenIssues: () => [{ number: 1650, title: 'トップバーのコンテキストメニューを表示する', body: '' }],
+      fetchClosedIssues: () => [],
       fetchOpenPrs: () => [{ number: 1660, title: 'オーディオ書き出し FLAC エンコーダ統合対応', body: '' }],
-      fetchRecentIssues24h: () => [],
       fetchProject: mockProject,
       createIssue: (_repo, payload) => ({ number: ++nextRunNum, node_id: `I_${nextRunNum}`, ...payload }),
       addProjectItem: (_p, nid) => `PVTI_${nid}`,
@@ -3094,10 +3034,9 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
       issues: [{ title: 'オーディオ書き出しで FLAC エンコーダ統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` }],
     },
     {
-      nowMs: () => nowMs,
       fetchOpenIssues: () => [],
+      fetchClosedIssues: () => [],
       fetchOpenPrs: () => [{ number: 1660, title: 'オーディオ書き出し FLAC エンコーダ統合対応', body: '' }],
-      fetchRecentIssues24h: () => [],
       fetchProject: mockProject,
       createIssue: () => {
         throw new Error('must not create live duplicate of open PR');
@@ -3107,6 +3046,28 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   assert.equal(resPrDup.applied.length, 0);
   assert.equal(resPrDup.skipped?.length, 1);
   assert.match(resPrDup.skipped[0].reason, /live duplicate/);
+
+  // 6f. Live closed-issue duplicate is also caught inside applyPlan() via fetchClosedIssues
+  const resClosedDup = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'create',
+      reason: 'Issue created and closed between pm-plan and pm-apply',
+      issues: [{ title: 'オーディオ書き出しで FLAC エンコーダ統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` }],
+    },
+    {
+      fetchOpenIssues: () => [],
+      fetchClosedIssues: () => [{ number: 1661, title: 'オーディオ書き出し FLAC エンコーダ統合対応', body: '' }],
+      fetchOpenPrs: () => [],
+      fetchProject: mockProject,
+      createIssue: () => {
+        throw new Error('must not create live duplicate of recently closed issue');
+      },
+    },
+  );
+  assert.equal(resClosedDup.applied.length, 0);
+  assert.equal(resClosedDup.skipped?.length, 1);
+  assert.match(resClosedDup.skipped[0].reason, /live duplicate/);
 
   // 7. Proactive file-overlap serialization hints & prompt instructions
   assert.deepEqual(extractReferencedPaths('Edit app/src/engine/{worker,render-worker,desk-gl}.ts and lift/runtime/ss_desk.c.'), [
@@ -3174,10 +3135,9 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
       ],
     },
     {
-      nowMs: () => nowMs,
       fetchOpenIssues: () => [],
+      fetchClosedIssues: () => [],
       fetchOpenPrs: () => [],
-      fetchRecentIssues24h: () => [],
       fetchProject: mockProject,
       createIssue: (_repo, payload) => ({ number: ++nextHotNum, id: 90000 + nextHotNum, node_id: `I_${nextHotNum}`, ...payload }),
       fetchBlocker: (_repo, n) => ({ number: n, id: 90000 + n, state: 'open' }),
@@ -3217,8 +3177,8 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: caps, anti-loop, repo path-existence check, cycle prevention, and live applyPlan linking', () => {
   const nowMs = Date.parse('2026-12-04T12:00:00Z');
   assert.deepEqual(
-    [MAX_DECOMPOSE_PER_ISSUE, MAX_ISSUES_PER_DECOMPOSE, MAX_OPEN_TASKS_DECOMPOSE, MAX_PM_ISSUES_24H_DECOMPOSE, MAX_OPEN_TASKS, MAX_ISSUES_PER_RUN, MAX_PM_ISSUES_24H],
-    [1, 1, 12, 6, 8, 2, 4],
+    [MAX_DECOMPOSE_PER_ISSUE, MAX_ISSUES_PER_DECOMPOSE, MAX_ISSUES_PER_RUN],
+    [1, 1, 20],
   );
 
   const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
@@ -3263,18 +3223,14 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
     blockingDependents: [1604],
   };
 
-  // 1. checkBudget in decompose mode: blocks infra breaker, already-decomposed, open blockers, and >=12 open / >=6 24h; allows 8/8 full board up to 12!
+  // 1. checkBudget in decompose mode: zero artificial open/24h caps (L-117), still enforces 1/issue, non-substantive reject, open blockers
   const eightOpen = Array.from({ length: 8 }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
-  const full12Open = Array.from({ length: 12 }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
-  const sixRecentPm = Array.from({ length: 6 }, (_, i) => ({ number: 2000 + i, title: `PM ${i}`, created_at: '2026-12-04T08:00:00Z', body: `x\n${PM_MARKER}` }));
-  const fourRecentPm = sixRecentPm.slice(0, 4);
+  const full30Open = Array.from({ length: 30 }, (_, i) => ({ number: 1600 + i, title: `Open task ${i}`, body: '' }));
 
-  assert.equal(checkBudget({ openIssues: eightOpen, recentIssues24h: fourRecentPm, nowMs }).allow, false);
-  const decompOn8 = checkBudget({ openIssues: eightOpen, recentIssues24h: fourRecentPm, decomposeTarget: baseTarget, nowMs });
-  assert.deepEqual([decompOn8.allow, decompOn8.mode, decompOn8.remainingSlots], [true, 'decompose', 1]);
-  assert.equal(checkBudget({ openIssues: full12Open, decomposeTarget: baseTarget, nowMs }).allow, false);
-  assert.equal(checkBudget({ openIssues: [], recentIssues24h: sixRecentPm, decomposeTarget: baseTarget, nowMs }).allow, false);
-  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, breakerComment: infraBreaker }, nowMs }).allow, false);
+  assert.equal(checkBudget({ openIssues: eightOpen }).allow, true);
+  const decompOn30 = checkBudget({ openIssues: full30Open, decomposeTarget: baseTarget });
+  assert.deepEqual([decompOn30.allow, decompOn30.mode, decompOn30.remainingSlots], [true, 'decompose', 1]);
+  assert.equal(checkBudget({ openIssues: [], decomposeTarget: { ...baseTarget, breakerComment: infraBreaker } }).allow, false);
   for (const noiseReason of [
     'merge-conflict retries (3) / failures (0) reached limit (2); halted without escalating to OPENCODE_MODEL_SLOW',
     'unblocked-retry limit (2 > 1) exceeded; halted until human send-back',
@@ -3458,10 +3414,9 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
     triggerEvent: 'issue_comment',
     triggerIssueNum: '1605',
     repoRoot: repo,
-    nowMs: () => nowMs,
     fetchOpenIssues: () => [...eightOpen, ...openWithHotCycle],
+    fetchClosedIssues: () => [],
     fetchOpenPrs: () => [],
-    fetchRecentIssues24h: () => fourRecentPm,
     fetchProject: mockProject,
     fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
     fetchIssueComments: () => baseTarget.comments,
@@ -3500,10 +3455,9 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
     triggerEvent: 'issue_comment',
     triggerIssueNum: '1605',
     repoRoot: repo,
-    nowMs: () => nowMs,
     fetchOpenIssues: () => [],
+    fetchClosedIssues: () => [],
     fetchOpenPrs: () => [],
-    fetchRecentIssues24h: () => [],
     fetchProject: mockProject,
     fetchIssue: () => ({ number: 1605, node_id: 'I_1605', title: baseTarget.title, body: baseTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
     fetchIssueComments: () => [...baseTarget.comments, decomposedMarker],
@@ -3517,10 +3471,8 @@ test('pm-triage L-115 event-driven substantive circuit-breaker decomposition: ca
   assert.match(alreadyDecompApply.skipped[0].reason, /already decomposed/);
 });
 
-test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_TASKS_HARD cap, starvation prompt, and create-mode path check', () => {
-  const nowMs = Date.parse('2026-12-04T18:00:00Z');
-  assert.equal(MAX_OPEN_TASKS, 8);
-  assert.equal(MAX_OPEN_TASKS_HARD, 12);
+test('pm-triage queue-aware collect-open, circuit-breaker accounting, L-117 uncapped open queue, parallel prompt, and create-mode path check', () => {
+  assert.equal(MAX_ISSUES_PER_RUN, 20);
 
   const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
   const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
@@ -3607,7 +3559,7 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_T
   assert.equal(deriveCircuitBreakerState([workerInfraBreaker]), 'active');
   assert.equal(deriveCircuitBreakerState([workerInfraBreaker, { user: operatorUser, body: 'retry' }]), 'cleared');
   // Unresolved truncated node is never silently counted as runnable nor mislabeled [RUNNABLE]
-  const truncBudget = checkBudget({ openIssues: [rawTruncatedNode], nowMs });
+  const truncBudget = checkBudget({ openIssues: [rawTruncatedNode] });
   assert.deepEqual([truncBudget.openTaskCount, truncBudget.activeOpenCount, truncBudget.runnableOpenCount, truncBudget.haltedTaskCount], [1, 1, 0, 0]);
   assert.match(buildPmPrompt({ snapshot: { openIssues: [rawTruncatedNode], closedIssues: [], openPrs: [] } }), /#1608: Long-comment halted issue .* \[UNVERIFIED: comments truncated\]/);
 
@@ -3628,7 +3580,7 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_T
   assert.deepEqual([mappedOpen[2].circuitBroken, mappedOpen[2].commentsTruncated], [true, false]);
   assert.equal(mapOpenIssuePages(mockPages).length, 3);
 
-  // 3. checkBudget queue-health math: 7 open (3 halted + 4 blocked + 0 runnable) -> active=4/8, total=7/12 -> remainingSlots=2
+  // 3. checkBudget queue-health math (L-117: uncapped open queue -> remainingSlots=MAX_ISSUES_PER_RUN=20)
   const starvedLiveBoard = [
     { number: 1597, title: 'Detached Window', body: '', openBlockers: [1610], circuitBroken: false },
     { number: 1598, title: 'External VST3', body: '', openBlockers: [1599], circuitBroken: false },
@@ -3638,34 +3590,18 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_T
     { number: 1609, title: 'P3 audio', body: '', openBlockers: [], circuitBroken: true },
     { number: 1610, title: 'P2 120fps', body: '', openBlockers: [1609], circuitBroken: false },
   ];
-  const starvedBudget = checkBudget({ openIssues: starvedLiveBoard, nowMs });
-  assert.equal(starvedBudget.allow, true);
-  assert.equal(starvedBudget.openTaskCount, 7);
-  assert.equal(starvedBudget.activeOpenCount, 4);
-  assert.equal(starvedBudget.runnableOpenCount, 0);
-  assert.equal(starvedBudget.blockedTaskCount, 4);
-  assert.equal(starvedBudget.haltedTaskCount, 3);
-  assert.equal(starvedBudget.remainingSlots, 2);
+  const starvedBudget = checkBudget({ openIssues: starvedLiveBoard });
+  assert.deepEqual(
+    [starvedBudget.allow, starvedBudget.openTaskCount, starvedBudget.activeOpenCount, starvedBudget.runnableOpenCount, starvedBudget.blockedTaskCount, starvedBudget.haltedTaskCount, starvedBudget.remainingSlots],
+    [true, 7, 4, 0, 4, 3, 20],
+  );
 
-  // Hard ceiling MAX_OPEN_TASKS_HARD=12 still blocks even when activeOpenCount < 8
-  const hardCapped = [
-    ...Array.from({ length: 6 }, (_, i) => ({ number: 1700 + i, title: `Halted ${i}`, body: '', openBlockers: [], circuitBroken: true })),
-    ...Array.from({ length: 6 }, (_, i) => ({ number: 1710 + i, title: `Active ${i}`, body: '', openBlockers: [], circuitBroken: false })),
-  ];
-  const hardBudget = checkBudget({ openIssues: hardCapped, nowMs });
-  assert.equal(hardBudget.allow, false);
-  assert.equal(hardBudget.activeOpenCount, 6);
-  assert.equal(hardBudget.openTaskCount, 12);
-  assert.equal(hardBudget.remainingSlots, 0);
+  // Even 30 open issues stay eligible (zero artificial open-task ceiling per L-117)
+  const largeBoard = Array.from({ length: 30 }, (_, i) => ({ number: 1700 + i, title: `Active ${i}`, body: '', openBlockers: [], circuitBroken: false }));
+  const largeBudget = checkBudget({ openIssues: largeBoard });
+  assert.deepEqual([largeBudget.allow, largeBudget.openTaskCount, largeBudget.remainingSlots], [true, 30, 20]);
 
-  // Active ceiling MAX_OPEN_TASKS=8 blocks even when total < 12
-  const activeCapped = [
-    { number: 1799, title: 'Halted 1', body: '', openBlockers: [], circuitBroken: true },
-    ...Array.from({ length: 8 }, (_, i) => ({ number: 1800 + i, title: `Active ${i}`, body: '', openBlockers: [], circuitBroken: false })),
-  ];
-  assert.equal(checkBudget({ openIssues: activeCapped, nowMs }).allow, false);
-
-  // 4. buildPmPrompt surfaces Queue health, status tags, PR tags, starvation rule, L-104 draft warning, and hot-file trap warning
+  // 4. buildPmPrompt surfaces Queue health, status tags, PR tags, parallelization rule, L-104 draft warning, and hot-file trap warning
   const queuePrompt = buildPmPrompt({
     snapshot: {
       openIssues: starvedLiveBoard,
@@ -3673,10 +3609,10 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_T
       closedIssues: [],
     },
   });
-  assert.match(queuePrompt, /Queue health: runnable=0, blocked=4, halted=3, totalOpen=7\/12 \(active=4\/8, pm24h=0\/4, maxNew=2\)/);
+  assert.match(queuePrompt, /Queue health: runnable=0, blocked=4, halted=3, totalOpen=7 \(active=4, maxNew=20\)/);
   assert.match(queuePrompt, /#1599: FLEX integration \[hot files: plugins\.rs\] \[HALTED: circuit-breaker\] \[PR #1631 open\]/);
   assert.match(queuePrompt, /#1604: Generators wave 1 \[BLOCKED by #1599\]/);
-  assert.match(queuePrompt, /when `runnable === 0`/);
+  assert.match(queuePrompt, /Actively parallelize disjoint milestones \(L-117\)/);
   assert.match(queuePrompt, /pm-work\/issue-drafts\/` or `pm-work\/findings\/`/);
   assert.match(queuePrompt, /MUST NOT mention `plugins\.rs`/);
 
@@ -3719,7 +3655,7 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_T
         body: '## 対象\n- lift/runtime/phantom-dir/fake.c\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```',
       }],
     },
-    { openIssues: [], closedIssues: [], repoRoot: repo, nowMs },
+    { openIssues: [], closedIssues: [], repoRoot: repo },
   );
   assert.equal(normalHallucinated.ok, false);
   assert.match(normalHallucinated.error, /non-existent repo path/);
@@ -3734,7 +3670,7 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_T
         body: '## 対象\n- lift/plugins/gross-beat/plugin.tsv\n- inputs/plugin-classes.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" gross-beat\n```',
       }],
     },
-    { openIssues: starvedLiveBoard, closedIssues: [], repoRoot: repo, nowMs },
+    { openIssues: starvedLiveBoard, closedIssues: [], repoRoot: repo },
   );
   assert.equal(normalPlannedPlugin.ok, true);
   assert.deepEqual(normalPlannedPlugin.issues[0].blocked_by, [], 'disjoint plugin.tsv batch without plugins.rs mention must stay unblocked (Ready)');
@@ -3755,10 +3691,9 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, MAX_OPEN_T
     },
     {
       repoRoot: repo,
-      nowMs: () => nowMs,
       fetchOpenIssues: () => [],
+      fetchClosedIssues: () => [],
       fetchOpenPrs: () => [],
-      fetchRecentIssues24h: () => [],
       createIssue: () => {
         throw new Error('must not create issue with hallucinated repo path');
       },
@@ -7795,7 +7730,7 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Truncated unverified', issues: [unblockedIssue] }, { openIssues: truncatedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
 
   const mockProject = () => ({ id: 'PVT_3', fields: { nodes: [{ id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] }, { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) }] } });
-  const baseDeps = { triggerEvent: 'issue_comment', triggerIssueNum: '1599', repoRoot: repo, nowMs: () => nowMs, fetchOpenPrs: () => [], fetchRecentIssues24h: () => [], fetchProject: mockProject, fetchIssue: () => ({ number: 1599, node_id: 'I_1599', title: subTarget.title, body: subTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }), fetchIssueComments: () => [substantiveBreaker], fetchIssueBlockers: () => [], fetchIssueBlocking: () => [] };
+  const baseDeps = { triggerEvent: 'issue_comment', triggerIssueNum: '1599', repoRoot: repo, fetchClosedIssues: () => [], fetchOpenPrs: () => [], fetchProject: mockProject, fetchIssue: () => ({ number: 1599, node_id: 'I_1599', title: subTarget.title, body: subTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }), fetchIssueComments: () => [substantiveBreaker], fetchIssueBlockers: () => [], fetchIssueBlocking: () => [] };
   const repComments = [];
   const appliedRep = applyPlan('signature-studio/signature-studio', validRep, {
     ...baseDeps, fetchOpenIssues: () => starvedBoard,
@@ -7907,4 +7842,162 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
     assert.match(fs.readFileSync(ghOut, 'utf8'), /clean_merge=false/);
     assert.match(fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8'), /Failing CI check runs on PR #1640[\s\S]*Tier-1 Perf Gate \(L-105\)[\s\S]*fps dropped below threshold/);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('Wave 4A-1 (L-117): detectLayer strips Non-Goals, CI job log excerpts in handoff, and diff-review Rule 2 fail-closed strict-subset shrink', () => {
+  // 1. detectLayer & stripNonGoalsSections (exact #1636 pattern, Japanese 対象外, code fences, and app-with-lift-non-goal)
+  const issue1636Body = [
+    '## Goal',
+    'Add real-user E2E scenarios in `tools/e2e/scenarios/windows/` covering `tools/e2e/features/windows.tsv`.',
+    '',
+    '## Non-Goals / Invariants',
+    '- 製品コード（`app/`・`lift/`）は変えません。',
+    '### Sub-invariant',
+    '- `ss-build` / `lift/runtime/ss_desk.c` には一切触れない。',
+    '',
+    '## Verification',
+    '```accept',
+    'node --test tools/e2e/test/*.test.mjs',
+    '```',
+  ].join('\n');
+  assert.equal(detectLayer({ title: 'E2E: add real-user keyboard/menu coverage', body: issue1636Body }), 'harness');
+  assert.doesNotMatch(stripNonGoalsSections(issue1636Body), /lift\/|app\//);
+  assert.match(stripNonGoalsSections(issue1636Body), /tools\/e2e\/scenarios\/windows\//);
+
+  const jpNonGoalsBody = '## 目的\n`app/src/ui/filedlg.ts` のフォーカスを修正する。\n\n## 対象外（禁止事項）\n- `lift/runtime/ss_desk.c` は編集しない。\n';
+  assert.equal(detectLayer({ title: 'Fix OPFS dialog focus', body: jpNonGoalsBody }), 'app');
+
+  const fenceBody = [
+    '## Scope',
+    '```bash',
+    '## Non-Goals',
+    'cargo test --manifest-path lift/Cargo.toml',
+    '```',
+  ].join('\n');
+  assert.equal(detectLayer({ title: 'Engine check', body: fenceBody }), 'engine', 'headings inside fenced code blocks must not trigger Non-Goals stripping');
+
+  const mixedScopeHeading = '## Scope & Invariants\n- Edit `lift/plugins/gross-beat/plugin.tsv`\n';
+  assert.equal(detectLayer({ title: 'Plugin batch', body: mixedScopeHeading }), 'engine', 'Scope & Invariants heading must not be stripped');
+
+  // 2. selectFailingActionJobIds, extractFailureLogExcerpt, formatFailingCheckRunsSummary with jobLogs & prepare-worker-branch.sh E2E wiring
+  const runs = [
+    { id: 101, name: 'Merge Gate (app-ci)', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/50/job/101' },
+    { id: 102, name: 'Deploy PR Worker Preview', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/50/job/102' },
+    { id: 103, name: 'Tier-1 E2E (smoke-dpr1)', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/50/job/103' },
+    { id: 104, name: 'Tier-1 E2E (regression-dpr1)', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/50/job/104' },
+    { id: 105, name: 'Tier-0 Fast', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/50/job/105' },
+    { id: 106, name: 'Tier-1 Perf Gate (L-105)', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/50/job/106' },
+    { id: 107, name: 'CodeQL', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/signature-studio/signature-studio/security/code-scanning' },
+  ];
+  assert.equal(extractActionJobId(runs[2]), '103');
+  assert.equal(extractActionJobId(runs[6]), '');
+  assert.equal(extractActionJobId({ id: 999, app: { slug: 'github-actions' }, details_url: 'https://github.com/signature-studio/signature-studio/runs/999' }), '');
+  const picked = selectFailingActionJobIds(runs, 3);
+  assert.deepEqual(picked.map((p) => p.id), ['105', '104', '103'], 'must skip Merge Gate, preview, and non-Actions checks and cap at 3 sorted by name');
+
+  const fakeHex32 = 'abcdef0123456789'.repeat(2);
+  const rawJobLog = [
+    '2026-12-05T02:10:00.001Z ##[group]Run E2E',
+    '2026-12-05T02:10:01.100Z running file-open-demo (1/14)',
+    '2026-12-05T02:10:05.200Z [e2e] opening File menu',
+    '2026-12-05T02:10:08.300Z \x1b[31mok false file-open-demo 10234ms notes: expected title change\x1b[0m',
+    `2026-12-05T02:10:08.400Z failLog: token ghp_SECRETTOKEN1234567890 AKIAIOSFODNN7EXAMPLE https://${fakeHex32}.example.com/x <!-- bad --> \`\`\`fence\`\`\``,
+    '2026-12-05T02:10:15.000Z ##[error]Process completed with exit code 1.',
+    '2026-12-05T02:10:16.000Z Post job cleanup.',
+    '2026-12-05T02:10:17.000Z teardown noise that must be excluded',
+  ].join('\n');
+  const excerpt = extractFailureLogExcerpt(rawJobLog);
+  assert.match(excerpt, /opening File menu/);
+  assert.match(excerpt, /ok false file-open-demo/);
+  assert.match(excerpt, /\[REDACTED_TOKEN\]/);
+  assert.match(excerpt, /\[REDACTED_URL\]/);
+  for (const forbidden of ['ghp_SECRETTOKEN', 'AKIAIOSFODNN7EXAMPLE', fakeHex32, '<!--', '```', 'teardown noise']) {
+    assert.equal(excerpt.includes(forbidden), false, `excerpt must not contain ${forbidden}`);
+  }
+
+  const withLogs = formatFailingCheckRunsSummary(runs, { prNum: '1650', headSha: 'b'.repeat(40), jobLogs: new Map([['103', rawJobLog]]) });
+  assert.match(withLogs, /Tier-1 E2E \(smoke-dpr1\)[\s\S]*Log excerpt:[\s\S]*> ok false file-open-demo/);
+  assert.equal(buildHandoffMarkdown({ issueNumber: 1650, attempt: 2, tier: 'primary', failReason: 'X'.repeat(4000) }).includes('X'.repeat(4000)), true, 'buildHandoffMarkdown failReason limit must hold full check+log diagnostics (>2000 chars)');
+
+  // End-to-end prepare-worker-branch.sh fetches failing job logs into .handoff.md and cleans up temp log dir
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave4a-'));
+  try {
+    const binDir = path.join(tmp, 'bin'), rtPrep = path.join(tmp, 'rt'), ghOut = path.join(tmp, 'out.txt');
+    const [originDir, seedDir, workDir] = ['origin.git', 'seed', 'work'].map((d) => path.join(tmp, d));
+    fs.mkdirSync(binDir, { recursive: true }); fs.mkdirSync(rtPrep, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!${process.execPath}\nconst a=process.argv.slice(2);\nif(a[0]==='pr'&&a[1]==='list')process.stdout.write(process.env.MOCK_PR_INFO||'');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/reviews')))process.stdout.write('[]');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/check-runs')))process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON||'{"check_runs":[]}');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/actions/jobs/103/logs')))process.stdout.write(process.env.MOCK_JOB_LOG||'');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/actions/jobs/104/logs')))process.exit(1);\n`,
+      { mode: 0o755 },
+    );
+    const { env: gitEnv, g } = mkIsoGit({ PATH: `${binDir}:${process.env.PATH}`, RUNNER_TEMP: rtPrep, GH_REPO: 'signature-studio/signature-studio', GITHUB_OUTPUT: ghOut });
+    fs.mkdirSync(originDir, { recursive: true }); g(originDir, 'init', '--bare', '-b', 'main'); g(tmp, 'clone', originDir, seedDir);
+    g(seedDir, 'config', 'user.name', 't'); g(seedDir, 'config', 'user.email', 't@e');
+    fs.mkdirSync(path.join(seedDir, 'tools/harness-v2'), { recursive: true });
+    for (const f of ['prepare-worker-branch.sh', 'model-router.mjs', 'auto-merge-gate.mjs', 'constants.mjs', 'opencode-v2.jsonc']) fs.copyFileSync(path.join(repo, 'tools/harness-v2', f), path.join(seedDir, 'tools/harness-v2', f));
+    fs.writeFileSync(path.join(seedDir, '.gitignore'), '.handoff.md\n'); fs.writeFileSync(path.join(seedDir, 'a.txt'), 'base\n');
+    g(seedDir, 'add', '-A'); g(seedDir, 'commit', '--no-gpg-sign', '-m', 'base'); g(seedDir, 'push', 'origin', 'main');
+    g(seedDir, 'checkout', '-b', 'agent/issue-88'); fs.writeFileSync(path.join(seedDir, 'b.txt'), 'worker\n');
+    g(seedDir, 'add', '-A'); g(seedDir, 'commit', '--no-gpg-sign', '-m', 'worker'); const prSha = g(seedDir, 'rev-parse', 'HEAD'); g(seedDir, 'push', 'origin', 'agent/issue-88');
+    g(tmp, 'clone', originDir, workDir);
+    fs.writeFileSync(path.join(rtPrep, 'comments.json'), JSON.stringify([{ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:run:ci-failure sha=${prSha} -->` }]));
+    const prepRun = spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '88', 'main', 'primary', '1'], {
+      cwd: workDir,
+      env: {
+        ...gitEnv,
+        MOCK_PR_INFO: `1650\t${prSha}\n`,
+        MOCK_CHECK_RUNS_JSON: JSON.stringify({ check_runs: [runs[2], runs[3]] }),
+        MOCK_JOB_LOG: rawJobLog,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(prepRun.status, 0, prepRun.stderr);
+    const handoff = fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8');
+    assert.match(handoff, /Tier-1 E2E \(smoke-dpr1\)[\s\S]*Log excerpt:[\s\S]*ok false file-open-demo/);
+    assert.match(handoff, /Tier-1 E2E \(regression-dpr1\)/);
+    assert.equal(fs.existsSync(path.join(rtPrep, 'ci-job-logs')), false, 'temp raw CI job logs dir must be removed before worker starts');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. diff-review.mjs Rule 2 (no-gating-suppression): strict-subset shrink allowed, all additions/swaps/splits/cross-key/dynamic expressions blocked
+  const r11 = 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs';
+  const checkRule2 = (patchBody) => reviewDiff({
+    entries: [{ kind: 'M', file: r11 }],
+    patchText: `--- a/${r11}\n+++ b/${r11}\n${patchBody}`,
+    numstatText: `1\t2\t${r11}\n`,
+    specText: 'Fix #1395 language switch',
+  });
+
+  // Allowed strict-subset shrinks
+  assert.equal(checkRule2("-  expectFail: ['#1395', 'new'],\n-  expectStop: '#1395',\n+  expectFail: 'new',\n").violations.some((v) => v.rule === 'no-gating-suppression'), false);
+  assert.equal(checkRule2("-  expectFail: ['#1395', '#1400', 'new'],\n+  expectFail: ['#1400', 'new'],\n").violations.some((v) => v.rule === 'no-gating-suppression'), false);
+  assert.equal(checkRule2("-  expectFail: ['#1395', 'new'],\n+  expectFail: ['new'],\n").violations.some((v) => v.rule === 'no-gating-suppression'), false);
+  assert.equal(checkRule2("-  expectFail: ['#1395', 'new'],\n+  expectFail: null,\n").violations.some((v) => v.rule === 'no-gating-suppression'), false);
+
+  // Blocked fail-closed cases
+  const blockedCases = [
+    ["null -> non-null", "-  expectFail: null,\n+  expectFail: 'new',\n"],
+    ["null || dynamic suppression", "+  expectFail: null || '#1400',\n"],
+    ["null ?? array suppression", "+  expectFail: null ?? ['#1395'],\n"],
+    ["null prefix with expectStop bypass", "+  expectFail: null, expectStop: '#1400',\n"],
+    ["single token with trailing operator", "-  expectFail: ['#1395', 'new'],\n+  expectFail: 'new' || '#1400',\n"],
+    ["array token with trailing operator", "-  expectFail: ['#1395', 'new'],\n+  expectFail: ['new'] || '#1400',\n"],
+    ["swap single token", "-  expectFail: '#1395',\n+  expectFail: '#1400',\n"],
+    ["same token non-shrink", "-  expectFail: '#1395',\n+  expectFail: '#1395',\n"],
+    ["new token not in removed", "-  expectFail: ['#1395', 'new'],\n+  expectFail: '#1400',\n"],
+    ["duplicate token abuse", "-  expectFail: ['#1395', 'new'],\n+  expectFail: ['new', 'new'],\n"],
+    ["cross-key move expectFail -> expectStop", "-  expectFail: ['#1395', 'new'],\n+  expectStop: 'new',\n"],
+    ["splitting 1 removed array across 2 added scenarios", "-  expectFail: ['#1395', 'new'],\n-  expectFail: null,\n+  expectFail: '#1395',\n+  expectFail: 'new',\n"],
+    ["harvesting removed comment", "-  // expectFail: ['#1395', 'new'],\n+  expectFail: 'new',\n"],
+    ["dynamic expression", "-  expectFail: ['#1395', 'new'],\n+  expectFail: markVar,\n"],
+    ["empty array", "-  expectFail: ['#1395', 'new'],\n+  expectFail: [],\n"],
+  ];
+  for (const [label, patch] of blockedCases) {
+    assert.equal(
+      checkRule2(patch).violations.some((v) => v.rule === 'no-gating-suppression'),
+      true,
+      `diff-review Rule 2 MUST block: ${label}`,
+    );
+  }
 });

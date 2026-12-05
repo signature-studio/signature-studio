@@ -25,7 +25,78 @@ const PROTECTED_CORE_FILES = [
   'app/src/files/explorer.ts',
 ];
 
-const EXPECT_SUPPRESS_RE = /^\+[^+].*\b(expectFail|expectStop)\s*:(?!\s*null\b)/;
+const EXPECT_SUPPRESS_RE = /^\+[^+].*\b(expectFail|expectStop)\s*:/;
+
+function hasValidSuppressionTerminator(after = '') {
+  const trimmed = String(after ?? '').trimStart();
+  return trimmed === '' || /^[,});]|^\/\/|^\/\*/.test(trimmed);
+}
+
+function parseExpectSuppressionEntries(diffLine, { removedMode = false } = {}) {
+  const raw = String(diffLine ?? '').slice(1);
+  if (removedMode && /^\s*(?:\/\/|\/\*|\*)/.test(raw)) return [];
+  const entries = [];
+  const keyRe = /\b(expectFail|expectStop)\s*:/g;
+  let m;
+  while ((m = keyRe.exec(raw)) !== null) {
+    if (removedMode) {
+      const before = raw.slice(0, m.index);
+      if (before.includes('//') || before.includes('/*')) continue;
+      if (before.length > 0 && !/[{,\s]$/.test(before)) continue;
+      const singleQuotes = (before.match(/'/g) ?? []).length;
+      const doubleQuotes = (before.match(/"/g) ?? []).length;
+      if (singleQuotes % 2 !== 0 || doubleQuotes % 2 !== 0) continue;
+    }
+    const key = m[1];
+    const rest = raw.slice(m.index + m[0].length).trimStart();
+    if (rest.startsWith('null') && hasValidSuppressionTerminator(rest.slice(4))) {
+      entries.push({ key, isNull: true, tokens: [] });
+      continue;
+    }
+    const single = /^(['"])(#\d+|new)\1/.exec(rest);
+    if (single && hasValidSuppressionTerminator(rest.slice(single[0].length))) {
+      entries.push({ key, isNull: false, tokens: [single[2]] });
+      continue;
+    }
+    const arr = /^\[([^\]]*)\]/.exec(rest);
+    if (arr && hasValidSuppressionTerminator(rest.slice(arr[0].length))) {
+      const inner = arr[1].trim();
+      if (!inner) {
+        entries.push({ key, isNull: false, tokens: null });
+        continue;
+      }
+      const parts = inner.split(',').map((s) => s.trim());
+      if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+      const tokens = [];
+      let valid = parts.length > 0;
+      for (const p of parts) {
+        const pm = /^(['"])(#\d+|new)\1$/.exec(p);
+        if (!pm) {
+          valid = false;
+          break;
+        }
+        tokens.push(pm[2]);
+      }
+      entries.push({ key, isNull: false, tokens: valid ? tokens : null });
+      continue;
+    }
+    entries.push({ key, isNull: false, tokens: null });
+  }
+  return entries;
+}
+
+function isStrictMultisetSubset(addedTokens, removedTokens) {
+  if (!Array.isArray(addedTokens) || !Array.isArray(removedTokens)) return false;
+  if (addedTokens.length === 0 || addedTokens.length >= removedTokens.length) return false;
+  const counts = new Map();
+  for (const t of removedTokens) counts.set(t, (counts.get(t) ?? 0) + 1);
+  for (const t of addedTokens) {
+    const left = counts.get(t) ?? 0;
+    if (left <= 0) return false;
+    counts.set(t, left - 1);
+  }
+  return true;
+}
 const NATIVE_PICKER_RE = /^\+[^+].*\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/;
 const NATIVE_PICKER_TOKEN_RE = /\b(showOpenFilePicker|showSaveFilePicker|input\.click\(\)|createElement\(['"]input['"]\))/g;
 const FAKE_FPS_RE = /^\+[^+].*(?:achievedFps|presentFps|frameRate|fps)\s*[:=]\s*120\b/i;
@@ -423,11 +494,40 @@ export function reviewDiff({
       }
     }
 
-    // 2. Block adding expectFail / expectStop to gating smoke or regression scenarios
+    // 2. Block adding or altering expectFail / expectStop to gating smoke or regression scenarios,
+    //    while allowing fail-closed strict-subset shrinking of an existing suppression list on the same key.
     if ((e.file.startsWith('tools/e2e/scenarios/smoke/') || e.file.startsWith('tools/e2e/scenarios/regression/')) && e.kind !== 'D') {
       const added = addedByFile.get(e.file) ?? [];
+      const removed = removedByFile.get(e.file) ?? [];
+      const removedPool = { expectFail: [], expectStop: [] };
+      for (const rl of removed) {
+        for (const entry of parseExpectSuppressionEntries(rl, { removedMode: true })) {
+          if (!entry.isNull && Array.isArray(entry.tokens) && entry.tokens.length > 0) {
+            removedPool[entry.key].push({ tokens: entry.tokens, used: false });
+          }
+        }
+      }
+      removedPool.expectFail.sort((a, b) => a.tokens.length - b.tokens.length);
+      removedPool.expectStop.sort((a, b) => a.tokens.length - b.tokens.length);
       for (const l of added) {
-        if (EXPECT_SUPPRESS_RE.test(l)) {
+        if (!EXPECT_SUPPRESS_RE.test(l)) continue;
+        const allParsed = parseExpectSuppressionEntries(l);
+        const parsed = allParsed.filter((entry) => !entry.isNull);
+        if (allParsed.length > 0 && parsed.length === 0) continue;
+        let allowed = parsed.length > 0;
+        for (const entry of parsed) {
+          if (!Array.isArray(entry.tokens)) {
+            allowed = false;
+            break;
+          }
+          const match = removedPool[entry.key].find((r) => !r.used && isStrictMultisetSubset(entry.tokens, r.tokens));
+          if (!match) {
+            allowed = false;
+            break;
+          }
+          match.used = true;
+        }
+        if (!allowed) {
           violations.push({
             rule: 'no-gating-suppression',
             file: e.file,
