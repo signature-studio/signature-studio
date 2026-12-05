@@ -1,9 +1,9 @@
 // The window operations and the window checks of the windows area (Issue #1490). A person's actions are real mouse and key events (lib/guest.mjs); the checks read the
 // window table (deskDumpBase64) and the picture's hash of a part of a window (pixelHashRegion). The places are the window table's rectangles plus the offsets inside a
 // window (guest px, measured on the 3840 x 2160 guest picture; the guest picture is the same size at every DPR).
-import { absoluteRect, childrenOfClass } from './dump.mjs';
-import { closeNew, newWindows, openLids, pixelHashRegion, waitGone, windowTable } from './common.mjs';
-import { sleep } from './flow.mjs';
+import { absoluteRect, childrenOfClass, subtree } from './dump.mjs';
+import { closeNew, GDPR, newWindows, openLids, pixelHashRegion, waitGone, waitTable, windowTable } from './common.mjs';
+import { noThanks, sleep, waitStable, WELCOME } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
 import { ensurePianoRoll, pianoRollCentre, wheelAt } from './input.mjs';
 
@@ -15,7 +15,7 @@ export const SETTINGS = 'TMIDIForm';
 export const PLUGIN_LIST = 'TPlugListForm';
 
 /** the keys, as Guest.key takes them (code, key, Windows virtual key) */
-export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27], ArrowDown: ['ArrowDown', 'ArrowDown', 40] };
+export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27], ArrowUp: ['ArrowUp', 'ArrowUp', 38], ArrowDown: ['ArrowDown', 'ArrowDown', 40] };
 
 const rect = (x, y, w, h) => ({ x, y, w, h });
 export { rect };
@@ -500,4 +500,43 @@ export async function pluginValue(guest) {
   const left = await closeNew(guest, base);
   const changed = still && h1 !== h0;
   return done(changed && left.length === 0, { still, changed }, [`plugin list: picture still ${still}, changed by ArrowDown ${changed}`]);
+}
+
+/**
+ * The Welcome window (top-level, TWelcomeWizard) at first idle, read from the window table with no input sent. The table is read every 300 ms for up to 30 s after
+ * the idle. The usage-data box (TGDPRModule) is looked for among all child windows, as startProject does, not only under the Welcome window.
+ */
+export async function welcomeAtStart(guest) {
+  const { state } = await waitStable(guest, 180000);
+  if (state !== 'engine-idle') return { state, welcome: null, usagePrompt: false };
+  const welcome = await waitTable(guest, async (t) => t.top.find((w) => w.cls === WELCOME && w.w > 0 && w.h > 0) ?? null, 30000);
+  const usagePrompt = childrenOfClass(await windowTable(guest), [GDPR]).some((c) => c.vis);
+  return { state, welcome, usagePrompt };
+}
+
+/**
+ * The demo rows are drawn inside one grid, not separate windows: the "Load a demo project" module (TDemoSongsModule, under the Welcome window) is the grid's parent
+ * (TQuickStringGrid) in the window table. The "Start a new project" module has its own grid and is not read. Only that grid's picture is read, to observe its selection.
+ */
+export async function welcomeValue(guest, { welcome, usagePrompt }) {
+  if (usagePrompt) await noThanks(guest);
+  const t = await windowTable(guest);
+  const demo = subtree(t, welcome.lid).find((c) => c.cls === 'TDemoSongsModule' && c.vis);
+  const grid = demo && t.children.find((c) => c.parent === demo.lid && c.cls === 'TQuickStringGrid' && c.vis);
+  if (!grid) return done(false, {}, ['Welcome demo list is not shown in the window table']);
+
+  const area = absoluteRect(t, grid.lid);
+  await guest.focusDesktop();
+  const initial = await hash(guest, area);
+  await sleep(600);
+  const still = (await hash(guest, area)) === initial;
+  await guest.key(...KEYS.ArrowDown);
+  await sleep(800);
+  const changed = (await hash(guest, area)) !== initial;
+  await guest.key(...KEYS.ArrowUp);
+  await sleep(800);
+  const restored = (await hash(guest, area)) === initial;
+  const shown = (await windowTable(guest)).top.some((w) => w.lid === welcome.lid && w.cls === WELCOME);
+  return done(still && changed && restored && shown, { gridLid: grid.lid, still, changed, restored, shown },
+    [`Welcome demo list: still ${still}, ArrowDown changed the selection ${changed}, ArrowUp restored it ${restored}, Welcome still shown ${shown}`]);
 }

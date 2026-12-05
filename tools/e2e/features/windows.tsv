@@ -57,9 +57,9 @@ windows/event/close	event	Event editor: close	the window is gone from the table	
 windows/plugin/open	plugin	Plugin picker: open (F8)	the plugin list (TPlugListForm) is in the table	F8; the window is read from the table
 windows/plugin/value	plugin	Plugin picker: change a value	the value changes	ArrowDown in the plugin list (F8): the list's picture changes (its selected row moves); the picture is still before the key
 windows/plugin/close	plugin	Plugin picker: close	the window is gone from the table	Escape
-windows/project/open	project	Project picker: open	the project picker is shown	not covered: the project picker is the Welcome window, shown only at the start
-windows/project/value	project	Project picker: change a value	the value changes	not covered: the Welcome window is not shown after the start
-windows/project/close	project	Project picker: close	the window is gone from the table	not covered: the Welcome window is not shown after the start
+windows/project/open	project	Project picker: open	the project picker is shown	read TWelcomeWizard (top-level) in the window table at the first engine idle, before any input (waited for up to 30 s after the idle)
+windows/project/value	project	Project picker: change a value	the value changes	after the usage box's No thanks, the demo grid (TQuickStringGrid under TDemoSongsModule, "Load a demo project") is read in the window table; ArrowDown changes its selection picture and ArrowUp restores it
+windows/project/close	project	Project picker: close	the window is gone from the table	after the usage box's No thanks, Escape once; the Welcome window (top-level) is gone from the window table
 windows/op/move	op	Window: move (drag the title)	the window's rectangle moves by the drag	drag the Settings window's title; the table's rectangle is read before and after
 windows/op/resize	op	Window: resize (drag an edge)	the height grows by the drag, the width stays	drag the Settings window's bottom edge; the table's rectangle is read
 windows/op/minimize	op	Window: minimize	the window is minimized	not covered: no minimize control is found in the window table or by a double click on the title

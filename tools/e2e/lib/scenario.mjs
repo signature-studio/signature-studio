@@ -64,11 +64,11 @@ export function needsOf(ms, id = '?') {
 }
 
 /**
- * defineScenario({ id, area?, covers, displays, expectFail, expectStop?, needsMs?, run(ctx) }).
+ * defineScenario({ id, area?, covers, displays, expectFail, expectStop?, needsMs?, atStartup?, run(ctx) }).
  * id is `<領域>/<名前>` (area is its first part; `area`, when given, must agree). covers: the feature IDs the scenario checks (`<領域>/<種類>/<名前>`).
  * displays: the display names (default DEFAULT_DISPLAYS). expectFail: null, '#<Issue>' or 'new'. expectStop: null, '#<Issue>' or 'new': the engine's stop is a known
  * part of the failure (it needs expectFail; without it, a stop fails the scenario). needsMs: the least time left in the row's budget to start (default 0).
- * run(ctx) returns { ok, notes, results }.
+ * atStartup: run on a fresh page before the runner dismisses the startup windows. run(ctx) returns { ok, notes, results }.
  */
 export function defineScenario(s) {
   if (!s || typeof s !== 'object') throw new Error('defineScenario needs an object');
@@ -88,7 +88,7 @@ export function defineScenario(s) {
   if (typeof s.run !== 'function') throw new Error(`scenario ${s.id}: run(ctx) is a function`);
   const expectFail = checkMark(s.expectFail);
   const expectStop = stopMark(s.expectStop, s.id, expectFail);
-  return { kind: 'scenario', id: s.id, name: s.id, area: m[1], covers: [...covers], displays: [...displays], expectFail, expectStop, needsMs: needsOf(s.needsMs, s.id), run: s.run };
+  return { kind: 'scenario', id: s.id, name: s.id, area: m[1], covers: [...covers], displays: [...displays], expectFail, expectStop, needsMs: needsOf(s.needsMs, s.id), atStartup: s.atStartup === true, run: s.run };
 }
 
 /** a scenario of the older set form ({ name, expectFail, expectStop?, run, beforeLoad?, expect?, displays? }; scenarios/<set>/index.mjs, set = smoke, browser-face or regression):
