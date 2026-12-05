@@ -22,7 +22,7 @@
 //   --report-only: the run reports and does not judge the scenarios. Exit 0 when every row is printed with all its scenario lines and its error is null (runPasses), whatever the scenarios' ok and counters
 //     (the caller checks the rows' structure, e.g. servedHeadersMatch). A row or line missing, or an error (the setup, a row), still exits 1. The log says 'report-only: exit 0'.
 // A shard (or an area) starts the page ONCE per row: the scenarios run one after another in it, each after File > New (lib/common.mjs resetProject: an empty project in the file area,
-// the project kept in the other areas, Issue #1531). The smoke set runs each in a page of its own.
+// the project kept in the other areas, Issue #1531). Startup scenarios and the smoke set run each in a page of their own.
 // stdout: one JSON line per display row (the JSON is written also when the run failed: its error fields say what). stderr: the log.
 // Exit 0 only when every row meets the acceptance (rowPasses, the same rule as judge.jq, lib/plan.mjs scenarioPasses): servedHeadersMatch; the scenarios; no scenario is skipped or has an error (marked or not, Issue #1528);
 // each scenario has dprOk not false (its page is at the row's DPR); each scenario that has no expectFail is ok with 0 pageErrors, 0 consoleErrors, 0 stuckToasts and 0 failedRequests;
@@ -141,11 +141,11 @@ const RUNTIME_TELEMETRY = `(() => {
   return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
 })()`;
 
-/** Scenarios in runLegacy that strictly gate on post-first-idle audio engineLateWriteLost === 0 (pre-M3-B single-worker M1). */
+/** Legacy stability scenarios that strictly gate on post-first-idle audio engineLateWriteLost === 0. */
 const AUDIO_LATE_WRITE_GATED = new Set(['startup-no-dropout-10s', 'welcome-close-stability']);
 
-/** one scenario of the older set: a page of its own (the start is the scenario's own) */
-async function runLegacy(sc, d, env, budget) {
+/** one startup or legacy scenario: a page of its own, without opening a project first */
+async function runFreshPage(sc, d, env, budget) {
   const { browser, browserCdp, delivery, shotsDir } = env;
   const out = scenarioResult(sc, 1, d);
   const t0 = Date.now();
@@ -188,10 +188,10 @@ async function runLegacy(sc, d, env, budget) {
       frames.presents = tel.presents;
       if (frames.s > 0) out.presentFps = round2(tel.presents / frames.s);
     }
-    // Gate runLegacy strictly on post-first-idle audio late-write loss for audio/stability scenarios (r18, welcome-close-stability, area === 'audio');
+    // Gate fresh startup and audio/stability scenarios strictly on post-first-idle audio late-write loss;
     // on non-audio UI/file-load scenarios (single-worker M1 pre-M3-B), preserve post-idle count as telemetry (`observedLateWriteLost`) without failing silent UI loads.
     const postIdleLost = tel.postIdleLateWriteLost ?? 0;
-    const gateLateWrite = sc.area === 'audio' || sc.gateLateWriteLost === true || AUDIO_LATE_WRITE_GATED.has(sc.name);
+    const gateLateWrite = sc.atStartup || sc.area === 'audio' || sc.gateLateWriteLost === true || AUDIO_LATE_WRITE_GATED.has(sc.name);
     if (gateLateWrite) {
       out.engineLateWriteLost = postIdleLost;
     } else {
@@ -373,14 +373,16 @@ async function runRow(d, items, env, served, budget) {
   let index = 0;
   let recreate = false;
   try {
-    for (const { sc, repeat } of items) {
+    // Run startup checks before opening the shard's shared page so their input and frame sampling never compete with it.
+    const ordered = [...items.filter(({ sc }) => sc.atStartup), ...items.filter(({ sc }) => !sc.atStartup)];
+    for (const { sc, repeat } of ordered) {
       if (!budget.canStart(sc.needsMs)) {
         row.scenarios.push({ ...scenarioResult(sc, repeat, d), skipped: true, ok: false });
         log(`${sc.id}: skipped (the budget of ${d.name}: ${Math.round(budget.elapsedMs())} ms used, ${Math.round(budget.remainingMs())} ms left, the scenario needs ${sc.needsMs} ms)`);
         continue;
       }
-      if (sc.kind === 'legacy') {
-        const { result, frames: f } = await runLegacy(sc, d, env, budget);
+      if (sc.kind === 'legacy' || sc.atStartup) {
+        const { result, frames: f } = await runFreshPage(sc, d, env, budget);
         row.scenarios.push({ ...result, repeat });
         frames += f.n;
         seconds += f.s;

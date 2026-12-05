@@ -78,3 +78,16 @@ test('the Event editor value and close and the plugin picker value are covered b
   assert.equal(c.unknownCovers, 0);
   assert.equal(c.covered, 3);
 });
+
+test('each Welcome feature has an unmarked startup scenario', async () => {
+  const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
+  for (const [name, action] of [['project-open-start', 'open'], ['project-value', 'value'], ['project-close', 'close']]) {
+    const { default: scenario } = await import(`../scenarios/windows/${name}.mjs`);
+    const id = `windows/project/${action}`;
+    assert.ok(features.some((feature) => feature.id === id));
+    assert.deepEqual(scenario.covers, [id]);
+    assert.equal(scenario.atStartup, true);
+    assert.equal(scenario.expectFail, null);
+    assert.equal(scenario.expectStop, null);
+  }
+});
