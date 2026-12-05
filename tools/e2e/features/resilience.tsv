@@ -32,5 +32,5 @@ resilience/soak/idle-30min-no-stop	soak	操作無しで 30 分(上限 35 分)	�
 resilience/soak/idle-30min-no-underrun	soak	30 分の途切れ(音が出る状態の時)	音が出ていた時、途切れ(underrun)の増分が 0。出ていなければ数えない(印の下の注記に書く)	wait-idle-30min(audio.detail の underrunQuanta と quantaWhilePlaying)
 resilience/soak/idle-30min-memory-flat	soak	30 分の後のメモリの比(10 分の値に対して)	比 1.10 以下(エンジンの報告の wasm のメモリ。毎分)	wait-idle-30min(window.__app.engineMemoryBytes)
 resilience/soak/idle-10s-no-stuck-toast	soak	操作無しで 10 秒。消えない表示	消えない表示 0。停止 0	idle-10s-no-stuck-toast
-resilience/stop/state-shown	stop	engine が止まった時、状態(exited か error)がページに出る	状態が exited か error として読める。停止の理由(engineStop)を結果に残す	stop-chord-tool。既知の欠陥 #1386(コード進行ツールの Start creating)のマーク付きの経路。操作は通常の操作だけ
-resilience/stop/reload-recovers	stop	止まった後、再読み込みで起動が完了する	再読み込みの後に engine-idle に戻る	stop-chord-tool(#1386 の印)
+resilience/stop/state-shown	stop	engine が止まった時、状態(exited か error)がページに出る	状態が exited か error として読める。停止の理由(engineStop)を結果に残す	未カバー。Start creating は停止しないことを検証するため、この機能の対象外
+resilience/stop/reload-recovers	stop	止まった後、再読み込みで起動が完了する	再読み込みの後に engine-idle に戻る	未カバー。Start creating の後は停止からの復旧を試さない

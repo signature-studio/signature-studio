@@ -3,42 +3,45 @@
 // page's Language list chooses it; the engine writes it (window-API trace: RegSetValueExW "Program language"), the restart prompt appears; after the reload the
 // engine is idle and reads the same language back (RegQueryValueExW "Program Language" -> found, the same value).
 import { table, tops, under, settingsPageOf, newTops, startDefault, openSettings, engineLines, traceOn, kOf, sleep, result } from './common.mjs';
-import { waitStable } from '../../lib/flow.mjs';
 
 const SCENARIO = {
   name: 'language-switch-all-7',
   report: 'R11',
   expect: 'Settings > General > Language: each of de, es, fr, ja, ko, vi, zh chosen in turn; the restart prompt appears; after the reload the engine is idle and reads the same language back',
-  // #1395 (open): the engine stops after the reload (the start in a language other than English, the symptom of the Issue's title), declared as the stop;
-  // the Browser face's console errors (about:srcdoc, Blocked script execution) recur after #1419 closed, and no open Issue names them: new
-  expectFail: ['#1395', 'new'],
-  expectStop: '#1395',
 };
 export const LANGUAGES = ['de', 'es', 'fr', 'ja', 'ko', 'vi', 'zh'];
+const LIST = ['en', ...LANGUAGES];
 const NAME_OF = {
   de: /Deutsch|German/i, es: /Español|Espanol|Spanish/i, fr: /Français|Francais|French/i, ja: /日本語|Japanese/i,
   ko: /한국어|Korean/i, vi: /Tiếng Việt|Tieng Viet|Vietnamese/i, zh: /中文|简体|Chinese/i,
 };
-const RESTART_TITLE = 'Language change';
+const RESTART_TITLE = {
+  en: /^Language change$/, de: /^Sprachwechsel$/, es: /^Cambio de lenguaje$/, fr: /^Changer de langue$/,
+  // The window dump substitutes '?' for characters it cannot encode.
+  ja: /^(?:言語の変更|\?{4})$/, ko: /^(?:언어 변경|\?+\s*\?+)$/, vi: /^Thay .* ng.n ng.$/i,
+};
 const SET_LINE = /window-api: RegSetValueExW "[^"]*" "Program language" type=1 size=\d+ value="([^"]*)"/i;
 const FOUND_LINE = /window-api: RegQueryValueExW "[^"]*" "Program Language" -> found type=1 size=\d+ value="([^"]*)"/i;
 const CONTROL = { dx: 12, dy: 20, w: 174, h: 22 };
+const LAYOUT_KEYS = ['x', 'y', 'w', 'h'];
+const TAB_PROBES = 20;
 const TRACE_ON = '(function () { const t = setInterval(() => { if (window.__app) { clearInterval(t); window.__app.windowApiTrace(true); } }, 5); })();';
 
 const lastValue = (lines, re) => { const m = lines.map((l) => re.exec(l)).filter(Boolean); return m.length ? m.at(-1)[1].replace(/\?$/, '') : null; };
 
-/** the General page: the settings window opened and the tab slot pressed (the slot found in English is kept for the other languages) */
-async function generalAt(guest, slot) {
-  const st = await openSettings(guest);
-  if (!st) return null;
-  await sleep(500);
+/** Press a candidate tab in the already-open Settings window. */
+async function pageAt(guest, st, slot) {
   const t = await table(guest);
   const s = tops(t).find((w) => w.lid === st.lid);
   const bar = s ? under(t, s.lid).find((w) => w.cls === 'TQuickSheetSelector') : null;
   if (!bar) return null;
-  await guest.click(bar.ax + ((slot + 0.5) * bar.w) / 10, bar.ay + bar.h / 2);
+  await guest.click(bar.ax + ((slot + 0.5) * bar.w) / TAB_PROBES, bar.ay + bar.h / 2);
   await sleep(700);
-  return settingsPageOf(await table(guest), s);
+  const after = await table(guest);
+  const sheet = settingsPageOf(after, s);
+  if (!sheet) return null;
+  const panels = under(after, sheet.lid).filter((w) => w.cls === 'TVectorPanel' && w.vis && w.text);
+  return { sheet, panels, windows: after };
 }
 
 export default {
@@ -51,6 +54,8 @@ export default {
     const notes = [...start.notes];
     const rows = [];
     let slot = null;
+    let current = 'en';
+    let languagePanelLayout = null;
     // a language that cannot be run is recorded; only reload the page when the engine is no longer idle so healthy tabs do not repeat 2 GB WASM reloads
     const giveUp = async (code, why) => {
       rows.push({ code, error: why });
@@ -66,19 +71,27 @@ export default {
       await startDefault(guest, log);
     };
     for (const code of LANGUAGES) {
-      let general = null;
-      if (slot === null) {
-        for (let s = 0; s < 10 && !general; s++) {
-          const p = await generalAt(guest, s);
-          if (p && p.text === 'General') { general = p; slot = s; }
-        }
-      } else {
-        general = await generalAt(guest, slot);
+      const settings = await openSettings(guest);
+      let match = null;
+      // Translations change tab widths, so the English slot is only a hint. Match the panel's layout relative to the sheet,
+      // not its translated caption or its index in the window dump.
+      const slots = [...new Set([...(slot === null ? [] : [slot]), ...Array.from({ length: TAB_PROBES }, (_, i) => i)])];
+      const seen = new Map();
+      if (settings) for (const s of slots) {
+        const candidate = await pageAt(guest, settings, s);
+        if (!candidate) continue;
+        seen.set(candidate.sheet.lid, candidate.sheet.text);
+        const panels = languagePanelLayout
+          ? candidate.panels.filter((w) => LAYOUT_KEYS.every((key) => w[key] === languagePanelLayout[key]))
+          : candidate.panels.filter((w) => candidate.sheet.text === 'General' && /^Language\b/.test(w.text));
+        if (panels.length !== 1) continue;
+        match = { ...candidate, panel: panels[0] };
+        slot = s;
+        break;
       }
-      if (!general) { await giveUp(code, 'the General page was not reached'); continue; }
-      const t = await table(guest);
-      const panel = under(t, general.lid).find((w) => w.text && /^Language/.test(w.text));
-      if (!panel) { await giveUp(code, 'no Language panel'); continue; }
+      if (!match) { await giveUp(code, `no Language panel found in the Settings tabs (${[...seen.values()].join(', ')})`); continue; }
+      const { sheet: general, panel, windows: t } = match;
+      languagePanelLayout ??= panel;
       const before = t.map((w) => w.lid);
       const kk = await kOf(guest);
       await guest.click(panel.ax + (CONTROL.dx + CONTROL.w / 2) * kk, panel.ay + (CONTROL.dy + CONTROL.h / 2) * kk);
@@ -89,11 +102,14 @@ export default {
       if (target) {
         await guest.click(target.ax + target.w / 2, target.ay + target.h / 2);
       } else {
-        for (let i = 0; i <= LANGUAGES.indexOf(code); i++) { await guest.key('ArrowDown', 'ArrowDown', 40); await sleep(200); }
+        // the list opens at the language chosen before (the engine's last write) and wraps: the steps down are counted from there
+        const steps = (LIST.indexOf(code) - LIST.indexOf(current) + LIST.length) % LIST.length;
+        for (let i = 0; i < steps; i++) { await guest.key('ArrowDown', 'ArrowDown', 40); await sleep(200); }
         await guest.key('Enter', 'Enter', 13);
       }
       await sleep(2500);
-      const restart = newTops(await table(guest), before).some((w) => w.text === RESTART_TITLE);
+      const prompts = newTops(await table(guest), before).filter((w) => w.cls === 'TMsgForm');
+      const restart = prompts.some((w) => RESTART_TITLE[current]?.test(w.text));
       const written = lastValue(await engineLines(guest), SET_LINE);
       await page.reload({ waitUntil: 'load', timeout: 120000 });
       const again = await startDefault(guest, log);
@@ -102,7 +118,8 @@ export default {
       const kept = found !== null && found === code;
       const row = { code, target: target ? target.text : null, written, restart, reloadState, reloadOk: again.ok, found, kept };
       rows.push(row);
-      notes.push(`${code}: list ${target ? `"${target.text}"` : 'by keys'}, written ${written}, restart prompt ${restart}, reload ${reloadState}, read back ${found} (kept ${kept})`);
+      current = written ?? current;
+      notes.push(`${code}: list ${target ? `"${target.text}"` : 'by keys'}, written ${written}, restart prompt ${restart} (${JSON.stringify(prompts.map((w) => w.text))}), reload ${reloadState}, read back ${found} (kept ${kept})`);
       log(notes.at(-1));
       // a stopped engine (the reload did not reach the idle state) is reloaded once more, so that the next language starts from a running engine
       if (!again.ok) {
