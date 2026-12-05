@@ -19,7 +19,7 @@ import { snap, space } from '../e2e/lib/audio.mjs';
 import { evaluateDragResponsiveness, evaluateLedFadeCadence, isSoftwareRenderer, meanRgbOfPng, shiftedRegionDiff } from '../e2e/lib/perceptual.mjs';
 import { RACK, RACK_LAYOUT, rackPoint } from '../e2e/lib/windows.mjs';
 import { blankShare, changedIn, geometry, kOf, PIANO_ROLL, picture, startDefault, table, waitRow } from '../e2e/scenarios/regression/common.mjs';
-import { calibrateCpu, deltaInterpStats, evaluatePerfReport, formatSummaryMarkdown, median, percentile, round2 } from './eval.mjs';
+import { calibrateCpu, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown, median, percentile, round2 } from './eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -144,7 +144,33 @@ async function runBootProbe(browser, browserCdp, delivery, runs) {
       }
       const elapsed = Date.now() - t0;
       if (!tel || tel.state !== 'engine-idle') {
-        throw new Error(`boot run ${i + 1} did not reach engine-idle (state=${tel?.state ?? 'null'}, elapsed=${elapsed}ms)`);
+        const rawDiag = await pg.page.evaluate(() => {
+          const a = window.__app;
+          if (!a) return { appMissing: true, readyState: document.readyState, title: document.title };
+          const pageLines = typeof a.pageLog === 'function' ? a.pageLog() : [];
+          const engineLines = typeof a.engineLog === 'function' ? a.engineLog() : [];
+          return {
+            appMissing: false,
+            state: a.state ?? null,
+            timeline: a.timeline ?? {},
+            error: a.error ? String(a.error.what ?? a.error.message ?? a.error).slice(0, 600) : null,
+            exit: a.exit ? { reason: a.exit.reason ?? null, code: a.exit.code ?? null, message: String(a.exit.message ?? '').slice(0, 400) } : null,
+            pageLog: Array.isArray(pageLines) ? pageLines.slice(-20).map((l) => String(l).slice(0, 240)) : [],
+            engineLog: Array.isArray(engineLines) ? engineLines.slice(-20).map((l) => String(l).slice(0, 240)) : [],
+          };
+        }).catch((e) => ({ evalError: String(e?.message ?? e) }));
+        const info = formatBootTimeoutDiagnostic({ run: i + 1, elapsedMs: elapsed, tel, diag: rawDiag });
+        log(`P1 boot ${i + 1}/${runs} FAILED: ${info.message}`);
+        if (info.diagnostics.pageLog.length > 0) {
+          log(`P1 boot ${i + 1} pageLog tail:\n${info.diagnostics.pageLog.map((l) => `  [page] ${l}`).join('\n')}`);
+        }
+        if (info.diagnostics.engineLog.length > 0) {
+          log(`P1 boot ${i + 1} engineLog tail:\n${info.diagnostics.engineLog.map((l) => `  [engine] ${l}`).join('\n')}`);
+        }
+        const err = new Error(info.message);
+        err.diagnostics = info.diagnostics;
+        err.summaryLines = info.summaryLines;
+        throw err;
       }
       const fp = typeof tel.timeline?.first_pixel === 'number' ? tel.timeline.first_pixel : elapsed;
       const idleMs = typeof tel.timeline?.idle === 'number' ? tel.timeline.idle : elapsed;
@@ -472,6 +498,7 @@ async function main() {
       softwareRenderer: software,
       project: p3Out?.projectName ?? null,
       error: msg,
+      diagnostics: err?.diagnostics ?? null,
       measured: { p1, p2, p3: p3Out?.p3 ?? null, hotInterpTop: allHot },
       report: null,
     };
@@ -480,15 +507,18 @@ async function main() {
       fs.writeFileSync(args.out, `${JSON.stringify(partial, null, 2)}\n`);
     }
     if (args.summary) {
-      const md = [
+      const mdLines = [
         '## Tier-1 Performance Regression Gate (L-105): FAIL (Runner/Suite Error)',
         '',
         `- **Renderer**: ${software ? 'software-2d (CI headless)' : 'webgl2-gpu'} | **CPU Scale**: \`${calib.cpuScale}x\` (\`calibMs=${calib.calibMs}ms\`)`,
         `- **Error**: \`${msg.replace(/`/g, "'").slice(0, 400)}\``,
         `- **Completed suites before error**: P1=${p1 ? 'yes' : 'no'}, P2=${p2 ? 'yes' : 'no'}, P3=${p3Out ? 'yes' : 'no'}`,
-        '',
-      ].join('\n');
-      fs.appendFileSync(args.summary, md);
+      ];
+      if (Array.isArray(err?.summaryLines) && err.summaryLines.length > 0) {
+        mdLines.push(...err.summaryLines);
+      }
+      mdLines.push('');
+      fs.appendFileSync(args.summary, mdLines.join('\n'));
     }
   };
 

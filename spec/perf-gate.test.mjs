@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { calibrateCpu, deltaInterpStats, evaluatePerfReport, formatSummaryMarkdown } from '../tools/perf-gate/eval.mjs';
+import { calibrateCpu, deltaInterpStats, evaluatePerfReport, formatBootTimeoutDiagnostic, formatSummaryMarkdown } from '../tools/perf-gate/eval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -151,4 +151,44 @@ test('perf-gate: CPU scale cushions noisy CI wall-clock without weakening determ
   assert.equal(failDet.pass, false);
   assert.ok(failDet.failures.some((f) => f.name === 'underrunQuanta'));
   assert.ok(failDet.failures.some((f) => f.name === 'pianoRollInterpInsns'));
+});
+
+test('perf-gate: formatBootTimeoutDiagnostic preserves timeline, error/exit, pageLog, and engineLog tails', () => {
+  const info = formatBootTimeoutDiagnostic({
+    run: 2,
+    elapsedMs: 120045,
+    tel: { state: 'starting', timeline: { fetch_done: 420.123, first_pixel: 3100.5 } },
+    diag: {
+      appMissing: false,
+      state: 'starting',
+      timeline: { fetch_done: 420.123, first_pixel: 3100.5 },
+      error: 'wasm trap `unreachable`\x07',
+      exit: { reason: 'abort', code: 1, message: 'fatal `trap`' },
+      pageLog: Array.from({ length: 25 }, (_, i) => `page line ${i + 1}`),
+      engineLog: Array.from({ length: 25 }, (_, i) => `engine line ${i + 1}`),
+    },
+  });
+  assert.match(info.message, /boot run 2 did not reach engine-idle/);
+  assert.match(info.message, /fetch_done=420\.12, first_pixel=3100\.5/);
+  assert.match(info.message, /lastPageLog=page line 25/);
+  assert.match(info.message, /lastEngineLog=engine line 25/);
+  assert.equal(info.diagnostics.pageLog.length, 20);
+  assert.equal(info.diagnostics.pageLog[0], 'page line 6');
+  assert.equal(info.diagnostics.engineLog.length, 20);
+  assert.equal(info.diagnostics.engineLog[19], 'engine line 25');
+  assert.equal(info.diagnostics.error, "wasm trap 'unreachable'");
+  assert.equal(info.diagnostics.exit.message, "fatal 'trap'");
+  assert.ok(info.summaryLines.some((l) => l.includes('Boot Timeline') && l.includes('first_pixel=3100.5')));
+  assert.ok(info.summaryLines.some((l) => l.includes('page line 25')));
+  assert.ok(info.summaryLines.some((l) => l.includes('engine line 25')));
+
+  const missing = formatBootTimeoutDiagnostic({
+    run: 1,
+    elapsedMs: 120001,
+    tel: null,
+    diag: { appMissing: true, readyState: 'loading' },
+  });
+  assert.match(missing.message, /state=null.*appMissing=true readyState=loading/);
+  assert.equal(missing.diagnostics.appMissing, true);
+  assert.deepEqual(missing.diagnostics.pageLog, []);
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// tools/harness-v2/model-router.mjs route | handoff | should-handoff | write-worker-config
+// tools/harness-v2/model-router.mjs route | handoff | should-handoff | write-worker-config | select-failing-jobs | format-check-runs
 // Deterministic L-113 2-variable model routing (OPENCODE_MODEL primary; OPENCODE_MODEL_SLOW last-resort single-shot),
 // stage-aware failure & circuit-breaker accounting, worker OpenCode config writer, and structured retry handoff generator.
 // Strict 2-variable cost policy (L-113):
@@ -8,8 +8,8 @@
 // - OPENCODE_MODEL_SLOW is strictly single-shot (max 1 per cycle) ONLY after OPENCODE_MODEL is definitively confirmed
 //   unable to complete the task (>=2 primary build/guard/diff-review failures, >=2 distinct-SHA LLM review rejections,
 //   or >=3 mixed substantive primary failures). Pre-agent infra, open-pr, and merge-conflict retries NEVER escalate to OPENCODE_MODEL_SLOW.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   REVIEW_BOT_LOGIN,
@@ -298,6 +298,14 @@ export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = 
 }
 
 const CI_FAIL_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure']);
+const MERGE_GATE_CHECK_RE = /^Merge Gate\b/i;
+const ACTIONS_JOB_URL_RE = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/;
+const LOG_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?/;
+const LOG_NOISE_LINE_RE =
+  /^(?:##\[(?:group|endgroup|debug|command)\]|Post job cleanup\b|Cleaning up orphan processes\b|Complete job name:|Shell:\s|Run actions\/|Evaluating:|Waiting for all )/i;
+const LOG_CONCRETE_FAIL_RE =
+  /\b(?:ok false|not ok \d+|AssertionError|FAIL\b|FAILED\b|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:)/i;
+const LOG_EXIT_ERR_RE = /^##\[error\]|Process completed with exit code [1-9]/i;
 
 function sanitizeCheckText(text = '', maxLen = 240) {
   return String(text ?? '')
@@ -308,16 +316,113 @@ function sanitizeCheckText(text = '', maxLen = 240) {
     .replace(/<!--/g, '< !--')
     .replace(/--!?>/g, '-- >')
     .replace(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}/g, '[REDACTED_TOKEN]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_TOKEN]')
     .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED_TOKEN]')
     .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED_TOKEN]')
+    .replace(/https?:\/\/[0-9a-f]{32}\.[A-Za-z0-9.-]+/gi, '[REDACTED_URL]')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLen);
 }
 
+export function extractActionJobId(run) {
+  const rawUrl = String(run?.details_url ?? '');
+  const m = ACTIONS_JOB_URL_RE.exec(rawUrl);
+  return m ? m[1] : '';
+}
+
+export function selectFailingActionJobIds(checkRuns = [], maxJobs = 3) {
+  if (!Array.isArray(checkRuns) || checkRuns.length === 0 || maxJobs <= 0) return [];
+  const latest = latestCheckRunsByName(checkRuns);
+  const candidates = [];
+  for (const [name, run] of latest.entries()) {
+    if (isAutoMergeCheck(name) || isNonBlockingPreviewCheck(name) || MERGE_GATE_CHECK_RE.test(name)) continue;
+    if (run?.status !== 'completed') continue;
+    const conclusion = String(run?.conclusion ?? '').toLowerCase();
+    if (!CI_FAIL_CONCLUSIONS.has(conclusion)) continue;
+    const id = extractActionJobId(run);
+    if (!id) continue;
+    candidates.push({ id, name });
+  }
+  candidates.sort((a, b) => a.name.localeCompare(b.name));
+  const out = [];
+  const seen = new Set();
+  for (const item of candidates) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+    if (out.length >= maxJobs) break;
+  }
+  return out;
+}
+
+export function extractFailureLogExcerpt(rawLog = '', { maxLines = 14, maxChars = 950 } = {}) {
+  const text = String(rawLog ?? '');
+  if (!text.trim()) return '';
+  const cleaned = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const noTs = rawLine.replace(LOG_TIMESTAMP_RE, '');
+    const line = sanitizeCheckText(noTs, 220);
+    if (!line) continue;
+    if (/^Post job cleanup\b/i.test(line)) break;
+    if (LOG_NOISE_LINE_RE.test(line)) continue;
+    cleaned.push(line);
+  }
+  if (cleaned.length === 0) return '';
+
+  const concreteIdx = [];
+  const exitErrIdx = [];
+  for (let i = 0; i < cleaned.length; i++) {
+    const l = cleaned[i];
+    const isGenericExit = /^##\[error\]Process completed with exit code \d+/i.test(l);
+    if (LOG_CONCRETE_FAIL_RE.test(l) || (/^##\[error\]/i.test(l) && !isGenericExit)) {
+      concreteIdx.push(i);
+    } else if (LOG_EXIT_ERR_RE.test(l)) {
+      exitErrIdx.push(i);
+    }
+  }
+
+  let selectedIndices = [];
+  if (concreteIdx.length > 0) {
+    const windows = [];
+    for (const idx of concreteIdx.slice(-3)) {
+      const start = Math.max(0, idx - 3);
+      const end = Math.min(cleaned.length - 1, idx + 4);
+      if (windows.length > 0 && start <= windows[windows.length - 1][1] + 1) {
+        windows[windows.length - 1][1] = Math.max(windows[windows.length - 1][1], end);
+      } else {
+        windows.push([start, end]);
+      }
+    }
+    for (const [start, end] of windows) {
+      for (let i = start; i <= end; i++) selectedIndices.push(i);
+    }
+    if (selectedIndices.length > maxLines) {
+      selectedIndices = selectedIndices.slice(-maxLines);
+    }
+  } else if (exitErrIdx.length > 0) {
+    const lastErr = exitErrIdx[exitErrIdx.length - 1];
+    const start = Math.max(0, lastErr - (maxLines - 1));
+    for (let i = start; i <= lastErr; i++) selectedIndices.push(i);
+  } else {
+    const start = Math.max(0, cleaned.length - maxLines);
+    for (let i = start; i < cleaned.length; i++) selectedIndices.push(i);
+  }
+
+  const outLines = [];
+  let prevIdx = -1;
+  for (const idx of selectedIndices) {
+    if (prevIdx >= 0 && idx > prevIdx + 1) outLines.push('...');
+    outLines.push(cleaned[idx]);
+    prevIdx = idx;
+  }
+  const clipped = outLines.slice(0, maxLines).join('\n');
+  return clipped.length > maxChars ? `${clipped.slice(0, maxChars - 16)}\n... [truncated]` : clipped;
+}
+
 export function formatFailingCheckRunsSummary(
   checkRuns = [],
-  { prNum = '', headSha = '', maxRuns = 10, maxChars = 1800 } = {},
+  { prNum = '', headSha = '', maxRuns = 10, maxChars = 4800, jobLogs = null } = {},
 ) {
   if (!Array.isArray(checkRuns) || checkRuns.length === 0) return '';
   const latest = latestCheckRunsByName(checkRuns);
@@ -336,6 +441,15 @@ export function formatFailingCheckRunsSummary(
     ? `Failing CI check runs on PR #${prNum}${shaShort ? ` (${shaShort})` : ''}:`
     : `Failing CI check runs${shaShort ? ` (${shaShort})` : ''}:`;
   const lines = [header];
+  const lookupLog = (id) => {
+    if (!id || !jobLogs) return '';
+    if (jobLogs instanceof Map) return String(jobLogs.get(id) ?? '');
+    if (typeof jobLogs === 'object' && Object.prototype.hasOwnProperty.call(jobLogs, id)) {
+      return String(jobLogs[id] ?? '');
+    }
+    return '';
+  };
+  let excerptsIncluded = 0;
   for (const item of failing.slice(0, maxRuns)) {
     const title = sanitizeCheckText(item.run?.output?.title ?? '', 120);
     const summary = sanitizeCheckText(item.run?.output?.summary ?? '', 220);
@@ -346,6 +460,20 @@ export function formatFailingCheckRunsSummary(
     if (safeUrl) line += ` (${safeUrl})`;
     if (summary && summary !== title) line += `: ${summary}`;
     lines.push(line);
+    if (excerptsIncluded < 3 && !MERGE_GATE_CHECK_RE.test(item.name)) {
+      const jobId = extractActionJobId(item.run);
+      const rawLog = lookupLog(jobId);
+      if (rawLog) {
+        const excerpt = extractFailureLogExcerpt(rawLog, { maxLines: 14, maxChars: 950 });
+        if (excerpt) {
+          excerptsIncluded++;
+          lines.push('  Log excerpt:');
+          for (const el of excerpt.split('\n')) {
+            lines.push(`  > ${el}`);
+          }
+        }
+      }
+    }
   }
   if (failing.length > maxRuns) {
     lines.push(`- ... (+${failing.length - maxRuns} more failing check runs)`);
@@ -462,9 +590,59 @@ export function extractFailedSummaries(comments = []) {
   return out.slice(-3);
 }
 
+const NON_GOALS_HEADING_RE =
+  /^(?:\d+[.)]\s*)?(?:non[- ]?goals?|out[- ]?of[- ]?scope|not[- ]?in[- ]?scope|invariants?|対象外|非対象|スコープ外|やらないこと|不変条件)(?:$|\s*(?:[/&・、,+|(:（—–-]|\band\b))/i;
+
+export function stripNonGoalsSections(body = '') {
+  const lines = String(body ?? '').split(/\r?\n/);
+  const kept = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+  let skipLevel = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (fenceChar) {
+      const closeRe = fenceChar === '`' ? /^`+\s*$/ : /^~+\s*$/;
+      if (trimmed.startsWith(fenceChar) && closeRe.test(trimmed) && trimmed.trimEnd().length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      if (!skipLevel) kept.push(line);
+      continue;
+    }
+    const openFence = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (openFence) {
+      fenceChar = openFence[1][0];
+      fenceLen = openFence[1].length;
+      if (!skipLevel) kept.push(line);
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(\S.*)$/.exec(trimmed);
+    if (heading) {
+      const level = heading[1].length;
+      let title = heading[2].trimEnd();
+      let hashEnd = title.length;
+      while (hashEnd > 0 && title[hashEnd - 1] === '#') hashEnd--;
+      if (hashEnd === 0 || title[hashEnd - 1] === ' ' || title[hashEnd - 1] === '\t') {
+        title = title.slice(0, hashEnd).trimEnd();
+      }
+      if (skipLevel && level <= skipLevel) {
+        skipLevel = 0;
+      }
+      if (!skipLevel && NON_GOALS_HEADING_RE.test(title)) {
+        skipLevel = level;
+        continue;
+      }
+    }
+    if (!skipLevel) kept.push(line);
+  }
+  return kept.join('\n');
+}
+
 export function detectLayer(issue = {}) {
   const labels = new Set((issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)).filter(Boolean));
-  const text = `${issue.title ?? ''}\n${issue.body ?? ''}`;
+  const text = `${issue.title ?? ''}\n${stripNonGoalsSections(issue.body ?? '')}`;
   const touchesLift = labels.has('lift') || labels.has('runtime') || labels.has('plugin-builtin')
     || labels.has('plugin-external') || labels.has('audio')
     || /\blift\/|ss_[a-z0-9_]+\.c|ss-build|ss-wasmgen|ss-interp|ss-rt-rust/.test(text);
@@ -563,7 +741,7 @@ export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary 
     'Budget rule: If running on last-resort `OPENCODE_MODEL_SLOW` (`slow` tier), resolve the exact root cause in minimal turns and commit cleanly (single-shot cap).',
     '',
     '## Failure Summary from Previous Attempt',
-    failReason ? failReason.trim().slice(0, 2000) : '(none recorded)',
+    failReason ? failReason.trim().slice(0, 5500) : '(none recorded)',
     '',
     '## Prior Diff Stat on Branch',
     '```',
@@ -653,14 +831,40 @@ function main(argv) {
     process.stdout.write(`${isCleanMergeEligible(comments, prReviews, checkRuns)}\n`);
     return 0;
   }
-  if (cmd === 'format-check-runs') {
-    const [checkRunsFile = '', prNum = '', headSha = ''] = rest;
+  if (cmd === 'select-failing-jobs') {
+    const [checkRunsFile = '', maxJobsRaw = '3'] = rest;
     const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
-    const summary = formatFailingCheckRunsSummary(checkRuns, { prNum, headSha });
+    const maxJobs = Math.max(1, Math.min(10, Number(maxJobsRaw) || 3));
+    const jobs = selectFailingActionJobIds(checkRuns, maxJobs);
+    if (jobs.length > 0) process.stdout.write(`${jobs.map((j) => j.id).join('\n')}\n`);
+    return 0;
+  }
+  if (cmd === 'format-check-runs') {
+    const [checkRunsFile = '', prNum = '', headSha = '', jobLogsDir = ''] = rest;
+    const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
+    const jobLogs = new Map();
+    if (jobLogsDir && existsSync(jobLogsDir)) {
+      for (const job of selectFailingActionJobIds(checkRuns, 3)) {
+        if (!/^\d+$/.test(job.id)) continue;
+        const p = join(jobLogsDir, `${job.id}.log`);
+        if (existsSync(p)) {
+          try {
+            jobLogs.set(job.id, readFileSync(p, 'utf8'));
+          } catch {
+            // Best-effort log excerpt; keep summary even if a log file cannot be read.
+          }
+        }
+      }
+    }
+    const summary = formatFailingCheckRunsSummary(checkRuns, {
+      prNum,
+      headSha,
+      jobLogs: jobLogs.size > 0 ? jobLogs : null,
+    });
     if (summary) process.stdout.write(`${summary}\n`);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA]\n');
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR]\n');
   return 2;
 }
 

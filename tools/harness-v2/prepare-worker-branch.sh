@@ -100,8 +100,26 @@ fi
 comments_file="$RUNNER_TEMP/comments.json"
 [ -f "$comments_file" ] || echo '[]' > "$comments_file"
 
+ci_job_logs_dir="$RUNNER_TEMP/ci-job-logs"
+rm -rf "$ci_job_logs_dir"
 if [ "$conflict_detected" -eq 0 ] && [ -z "$prior_fail_reason" ]; then
-  prior_fail_reason=$(node "$script_dir/model-router.mjs" format-check-runs "$RUNNER_TEMP/pr-check-runs.json" "$pr_num" "$pr_head_sha")
+  failing_job_ids=$(node "$script_dir/model-router.mjs" select-failing-jobs "$RUNNER_TEMP/pr-check-runs.json" 3 || true)
+  if [ -n "$failing_job_ids" ]; then
+    mkdir -p "$ci_job_logs_dir"
+    while IFS= read -r job_id; do
+      [[ "$job_id" =~ ^[0-9]+$ ]] || continue
+      log_out="$ci_job_logs_dir/${job_id}.log"
+      tmp_log="$ci_job_logs_dir/${job_id}.raw"
+      if gh api "repos/$GH_REPO/actions/jobs/$job_id/logs" > "$tmp_log" 2>/dev/null; then
+        tail -c 4194304 "$tmp_log" > "$log_out" || cp "$tmp_log" "$log_out"
+      else
+        echo "::warning::prepare-worker-branch: failed to fetch logs for failing job $job_id; continuing with check summary only" >&2
+      fi
+      rm -f "$tmp_log"
+    done <<< "$failing_job_ids"
+  fi
+  prior_fail_reason=$(node "$script_dir/model-router.mjs" format-check-runs "$RUNNER_TEMP/pr-check-runs.json" "$pr_num" "$pr_head_sha" "$ci_job_logs_dir")
+  rm -rf "$ci_job_logs_dir"
 fi
 
 clean_merge="false"

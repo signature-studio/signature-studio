@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // tools/harness-v2/pm-triage.mjs collect-open | collect-decompose | precheck | build-prompt | validate | apply
 // Event-driven Actions PM issue-filing controller (zero schedule, zero sticky session).
-// Enforces hard anti-runaway caps, Japanese-safe duplicate suppression, non-trivial single-line
-// ```accept validation, proactive hot-file serialization, live pre-create budget re-checks,
-// and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
+// Enforces per-run JSON sanity cap (L-117: zero artificial open/24h caps), Japanese-safe duplicate
+// suppression, non-trivial single-line ```accept validation, proactive hot-file serialization,
+// live pre-create validation, and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -18,14 +18,9 @@ export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
 export const PM_REPLENISHED_MARKER_PREFIX = '<!-- harness-v2:pm-replenished';
 export const CIRCUIT_BREAKER_MARKER = '<!-- harness-v2:circuit-breaker -->';
-export const MAX_ISSUES_PER_RUN = 2;
-export const MAX_OPEN_TASKS = 8;
-export const MAX_OPEN_TASKS_HARD = 12;
-export const MAX_PM_ISSUES_24H = 4;
+export const MAX_ISSUES_PER_RUN = 20;
 export const MAX_DECOMPOSE_PER_ISSUE = 1;
 export const MAX_ISSUES_PER_DECOMPOSE = 1;
-export const MAX_OPEN_TASKS_DECOMPOSE = 12;
-export const MAX_PM_ISSUES_24H_DECOMPOSE = 6;
 export const CLOSED_DEDUP_WINDOW = 100;
 export const TITLE_DUP_THRESHOLD = 0.65;
 export const HIGH_TITLE_DUP_THRESHOLD = 0.82;
@@ -111,6 +106,20 @@ query($owner: String!, $name: String!, $endCursor: String) {
             createdAt
           }
         }
+      }
+    }
+  }
+}
+`;
+const Q_CLOSED_ISSUES = `
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(states: CLOSED, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        number
+        title
+        body
+        createdAt
       }
     }
   }
@@ -936,11 +945,8 @@ export function issueSimilarity(a, b) {
 
 export function checkBudget({
   openIssues = [],
-  closedIssues = [],
-  recentIssues24h = null,
   triggerPr = null,
   decomposeTarget = null,
-  nowMs = Date.now(),
 } = {}) {
   const nonPrOpen = openIssues.filter((i) => !i?.pull_request);
   const openTaskCount = nonPrOpen.length;
@@ -954,21 +960,6 @@ export function checkBudget({
   const activeOpenCount = openTaskCount - haltedTaskCount;
   const runnableOpenCount = Math.max(0, activeOpenCount - blockedTaskCount - truncatedCommentsTaskCount);
   const queueStats = { openTaskCount, activeOpenCount, runnableOpenCount, blockedTaskCount, haltedTaskCount, truncatedCommentsTaskCount };
-  const cutoff = nowMs - 24 * 60 * 60 * 1000;
-  const byNumber = new Map();
-  const recentPool = Array.isArray(recentIssues24h) ? recentIssues24h : [...openIssues, ...closedIssues];
-  for (const item of recentPool) {
-    if (!item || item.pull_request) continue;
-    const key = item.number ?? `${item.title ?? ''}:${item.created_at ?? ''}`;
-    if (!byNumber.has(key)) byNumber.set(key, item);
-  }
-  let recentPmCount = 0;
-  for (const i of byNumber.values()) {
-    const created = Date.parse(i.created_at ?? '');
-    if (Number.isFinite(created) && created >= cutoff && String(i.body ?? '').includes(PM_MARKER)) {
-      recentPmCount++;
-    }
-  }
   if (decomposeTarget != null) {
     const targetNum = Number(decomposeTarget?.number);
     const denyBreaker = (mode, reason) => ({
@@ -977,7 +968,6 @@ export function checkBudget({
       ...(Number.isInteger(targetNum) && targetNum > 0 ? { targetIssue: targetNum } : {}),
       reason,
       ...queueStats,
-      recentPmCount,
       remainingSlots: 0,
     });
     if (!Number.isInteger(targetNum) || targetNum <= 0) {
@@ -1006,9 +996,7 @@ export function checkBudget({
     if (!hasActiveSubstantiveBreaker(decomposeTarget.comments)) {
       return denyBreaker('decompose', `issue #${targetNum} has no active substantive circuit-breaker (superseded or infra-only)`);
     }
-    const openSlots = Math.max(0, MAX_OPEN_TASKS_DECOMPOSE - openTaskCount);
-    const dailySlots = Math.max(0, MAX_PM_ISSUES_24H_DECOMPOSE - recentPmCount);
-    const remainingSlots = Math.min(MAX_ISSUES_PER_DECOMPOSE, openSlots, dailySlots);
+    const remainingSlots = MAX_ISSUES_PER_DECOMPOSE;
     const queueConfirmedStarved = runnableOpenCount === 0 && truncatedCommentsTaskCount === 0;
 
     const priorDecomposes = countPmDecomposedComments(decomposeTarget.comments);
@@ -1030,20 +1018,13 @@ export function checkBudget({
         `issue #${targetNum} blocking dependents graph exceeded safety cap (${MAX_TRANSITIVE_DEPENDENTS}); fail-closed to avoid cycles`,
       );
     }
-    if (remainingSlots <= 0) {
-      return denyBreaker(
-        'decompose',
-        `decompose budget cap reached (open=${openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE})`,
-      );
-    }
     return {
       allow: true,
       mode: 'decompose',
       canReplenish: queueConfirmedStarved,
       targetIssue: targetNum,
-      reason: `decompose budget available for #${targetNum} (open=${openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE}, runnable=${runnableOpenCount}, maxNew=${remainingSlots})`,
+      reason: `decompose eligible for #${targetNum} (open=${openTaskCount}, runnable=${runnableOpenCount}, maxNew=${remainingSlots})`,
       ...queueStats,
-      recentPmCount,
       remainingSlots,
     };
   }
@@ -1052,30 +1033,14 @@ export function checkBudget({
       allow: false,
       reason: 'merged PR has linked issue (handled by issues:closed)',
       ...queueStats,
-      recentPmCount,
       remainingSlots: 0,
     };
   }
-  const openSlots = Math.min(
-    Math.max(0, MAX_OPEN_TASKS - activeOpenCount),
-    Math.max(0, MAX_OPEN_TASKS_HARD - openTaskCount),
-  );
-  const dailySlots = Math.max(0, MAX_PM_ISSUES_24H - recentPmCount);
-  const remainingSlots = Math.min(MAX_ISSUES_PER_RUN, openSlots, dailySlots);
-  if (remainingSlots <= 0) {
-    return {
-      allow: false,
-      reason: `budget cap reached (open=${activeOpenCount}/${MAX_OPEN_TASKS}, total=${openTaskCount}/${MAX_OPEN_TASKS_HARD}, runnable=${runnableOpenCount}, blocked=${blockedTaskCount}, halted=${haltedTaskCount}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H})`,
-      ...queueStats,
-      recentPmCount,
-      remainingSlots: 0,
-    };
-  }
+  const remainingSlots = MAX_ISSUES_PER_RUN;
   return {
     allow: true,
-    reason: `budget available (open=${activeOpenCount}/${MAX_OPEN_TASKS}, total=${openTaskCount}/${MAX_OPEN_TASKS_HARD}, runnable=${runnableOpenCount}, blocked=${blockedTaskCount}, halted=${haltedTaskCount}, pm24h=${recentPmCount}/${MAX_PM_ISSUES_24H}, maxNew=${remainingSlots})`,
+    reason: `triage eligible (open=${activeOpenCount}, total=${openTaskCount}, runnable=${runnableOpenCount}, blocked=${blockedTaskCount}, halted=${haltedTaskCount}, maxNew=${remainingSlots})`,
     ...queueStats,
-    recentPmCount,
     remainingSlots,
   };
 }
@@ -1086,11 +1051,9 @@ export function validatePmPlan(
     openIssues = [],
     closedIssues = [],
     openPrs = [],
-    recentIssues24h = null,
     triggerPr = null,
     decomposeTarget = null,
     repoRoot = DEFAULT_REPO_ROOT,
-    nowMs = Date.now(),
   } = {},
 ) {
   if (!rawPlan || typeof rawPlan !== 'object' || Array.isArray(rawPlan)) {
@@ -1108,7 +1071,7 @@ export function validatePmPlan(
   if (action !== 'create') {
     return { ok: false, error: `invalid action: ${JSON.stringify(rawPlan.action)}` };
   }
-  const budget = checkBudget({ openIssues, closedIssues, recentIssues24h, triggerPr, decomposeTarget, nowMs });
+  const budget = checkBudget({ openIssues, triggerPr, decomposeTarget });
   if (!budget.allow) {
     return { ok: true, action: 'noop', reason: `suppressed by budget cap: ${budget.reason}`, issues: [], ...decomposeMeta };
   }
@@ -1329,8 +1292,6 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
   const { openSummary, closedSummary, openPrSummary } = formatSnapshotSummaries(snapshot);
   const budget = checkBudget({
     openIssues: snapshot.openIssues ?? [],
-    closedIssues: snapshot.closedIssues ?? [],
-    recentIssues24h: snapshot.recentIssues24h ?? null,
     decomposeTarget: target,
   });
   const rawBody = String(target.body ?? '').trim();
@@ -1340,7 +1301,7 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
   return [
     'You are the stateless, read-only Event-Driven PM Prerequisite Decomposer for Signature Studio.',
     `Trigger: substantive circuit-breaker on Issue #${targetNum} (${target.title ?? ''}).`,
-    `Budget: at most ${budget.remainingSlots} prerequisite Task issue (decompose open=${budget.openTaskCount}/${MAX_OPEN_TASKS_DECOMPOSE}, pm24h=${budget.recentPmCount}/${MAX_PM_ISSUES_24H_DECOMPOSE}, runnable=${budget.runnableOpenCount}).`,
+    `Limit: at most ${budget.remainingSlots} prerequisite Task issue (open=${budget.openTaskCount}, runnable=${budget.runnableOpenCount}, no artificial open/24h cap per L-117).`,
     '',
     '### Evidence-Grounded Decomposition Rules (L-115)',
     '1. Inspect the repository files directly (read-only) at current HEAD and verify every failure claim against real code before deciding.',
@@ -1446,24 +1407,22 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
   const { openSummary, closedSummary, openPrSummary } = formatSnapshotSummaries(snapshot);
   const budget = checkBudget({
     openIssues: snapshot.openIssues ?? [],
-    closedIssues: snapshot.closedIssues ?? [],
-    recentIssues24h: snapshot.recentIssues24h ?? null,
     triggerPr: snapshot.triggerPr ?? null,
   });
 
   return [
     'You are the stateless, read-only Event-Driven PM Planner for Signature Studio.',
     `Trigger: ${snapshot.trigger ?? 'issue/pr closed'}.`,
-    `Budget: at most ${budget.remainingSlots} new Task issue(s) this run.`,
-    `Queue health: runnable=${budget.runnableOpenCount}, blocked=${budget.blockedTaskCount}, halted=${budget.haltedTaskCount}, totalOpen=${budget.openTaskCount}/${MAX_OPEN_TASKS_HARD} (active=${budget.activeOpenCount}/${MAX_OPEN_TASKS}, pm24h=${budget.recentPmCount}/${MAX_PM_ISSUES_24H}, maxNew=${budget.remainingSlots}).`,
+    `Per-run response limit: up to ${budget.remainingSlots} new Task issue(s) this run (L-117: zero artificial open-task or 24h caps; parallelize disjoint milestones cleanly across available runners).`,
+    `Queue health: runnable=${budget.runnableOpenCount}, blocked=${budget.blockedTaskCount}, halted=${budget.haltedTaskCount}, totalOpen=${budget.openTaskCount} (active=${budget.activeOpenCount}, maxNew=${budget.remainingSlots}).`,
     '',
     '### Planning Rules',
-    '1. Only propose a new Task issue when a concrete unaddressed gap remains in pm-work/plan.md or recent owner instructions AND is not already covered by an open Issue, open PR, or recently closed Issue.',
-    '2. When `runnable > 0` and existing runnable open issues already cover the active roadmap cleanly, return `{"action":"noop","reason":"...","issues":[]}`. However, when `runnable === 0` (all open issues are `[BLOCKED ...]` or `[HALTED: circuit-breaker]`), do NOT return `noop` merely because halted or blocked issues exist — file up to `maxNew` genuine, independent, unblocked milestone(s) from `pm-work/plan.md` whose edited files are disjoint from open issues\' hot files so they enter `Ready` immediately.',
+    '1. Only propose new Task issues for genuine, concrete unaddressed milestones in pm-work/plan.md or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue.',
+    '2. Actively parallelize disjoint milestones (L-117): file as many genuine, independent, unblocked milestones from `pm-work/plan.md` (up to `maxNew` per run) as remain uncovered — e.g., disjoint 5–6 plugin batches (`B1`–`B6`, `G1`–`G5`) and independent E2E tracks (`E2E-1`–`E2E-4`) whose edited files do not collide with open issues\' shared hot files so they enter `Ready` immediately. Return `{"action":"noop","reason":"...","issues":[]}` only when all ready/unblocked roadmap tracks are already covered by open issues/PRs or verified done.',
     '3. Every Task must be high-granularity (size M, L, or XL — never S; user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); hallucinated paths are deterministically rejected.',
     '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
-    '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-115).',
+    '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-117).',
     '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` into issue titles, bodies, or accept blocks — always verify symbols and paths directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
     `8. Proactive file-overlap serialization (CRITICAL): ANY mention of a shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) ANYWHERE in an issue's title or body deterministically attaches \`blocked_by\` to every open Issue citing that file (placing the new Task in \`Backlog\`, NOT \`Ready\`). When a new Task genuinely edits a shared hot file already touched by an open Issue, list that open Issue number in \`blocked_by\`. Conversely, when a Task does NOT edit a shared hot file (e.g., pure \`lift/plugins/<dir>/plugin.tsv\` batches), you MUST NOT mention \`plugins.rs\` or other unrelated hot files anywhere in its title or body — reference non-hot pointer files such as \`lift/plugins/sytrus/plugin.tsv\`, \`inputs/plugin-classes.tsv\`, \`inputs/plugin-hooks.tsv\`, \`tools/place-plugin-dlls.mjs\`, and \`tools/plugin-run/run.mjs\` instead.`,
     '',
@@ -1619,6 +1578,22 @@ export function collectOpenIssues(repo, deps = {}) {
   });
 }
 
+export function collectClosedIssues(repo, deps = {}) {
+  const [owner, name] = String(repo ?? '').split('/');
+  if (!owner || !name) {
+    throw new Error(`invalid repo for collect-closed: ${repo}`);
+  }
+  const fetchClosed =
+    deps.fetchClosedQuery ??
+    ((o, n) => ghGql(Q_CLOSED_ISSUES, { owner: o, name: n })?.repository?.issues?.nodes ?? []);
+  return (fetchClosed(owner, name) ?? []).slice(0, CLOSED_DEDUP_WINDOW).map((node) => ({
+    number: Number(node?.number ?? 0),
+    title: String(node?.title ?? ''),
+    body: String(node?.body ?? ''),
+    created_at: String(node?.createdAt ?? node?.created_at ?? ''),
+  }));
+}
+
 export function collectTransitiveDependents(repo, rootIssueNum, fetchIssueBlocking, maxNodes = MAX_TRANSITIVE_DEPENDENTS) {
   const rootNum = Number(rootIssueNum);
   if (!Number.isInteger(rootNum) || rootNum <= 0) return { dependents: [], truncated: false };
@@ -1726,13 +1701,10 @@ export function applyPlan(repo, plan, deps = {}) {
     }
   }
 
-  const now = deps.nowMs ?? (() => Date.now());
   const repoRoot = deps.repoRoot ?? DEFAULT_REPO_ROOT;
   const fetchOpenIssues = deps.fetchOpenIssues ?? ((r) => collectOpenIssues(r));
+  const fetchClosedIssues = deps.fetchClosedIssues ?? ((r) => collectClosedIssues(r));
   const fetchOpenPrs = deps.fetchOpenPrs ?? ((r) => ghApiPaginate(`repos/${r}/pulls?state=open&per_page=100`));
-  const fetchRecentIssues24h =
-    deps.fetchRecentIssues24h ??
-    ((r, sinceIso) => ghApiPaginate(`repos/${r}/issues?state=all&since=${encodeURIComponent(sinceIso)}&per_page=100`));
   const fetchProject =
     deps.fetchProject ?? (() => ghGql(Q_PROJECT, { login: PROJECT_ORG, number: PROJECT_NUMBER }).organization?.projectV2);
   const createIssue =
@@ -1795,13 +1767,10 @@ export function applyPlan(repo, plan, deps = {}) {
       skipped.push({ title: item.title, reason: `per-run cap reached (${created.length}/${maxPerRun})` });
       break;
     }
-    const nowMs = now();
-    const sinceIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
     const liveOpenIssues = fetchOpenIssues(repo) ?? [];
+    const liveClosedIssues = fetchClosedIssues(repo) ?? [];
     const liveOpenPrs = fetchOpenPrs(repo) ?? [];
-    const liveRecent24h = fetchRecentIssues24h(repo, sinceIso) ?? [];
     const effectiveOpen = mergeByNumber(liveOpenIssues, created);
-    const effectiveRecent24h = mergeByNumber(liveRecent24h, created);
 
     const pathCheck = validateReferencedRepoPaths(item, repoRoot, { requireAtLeastOne: isDecompose });
     if (!pathCheck.ok) {
@@ -1825,9 +1794,7 @@ export function applyPlan(repo, plan, deps = {}) {
 
     const liveBudget = checkBudget({
       openIssues: effectiveOpen,
-      recentIssues24h: effectiveRecent24h,
       decomposeTarget: liveDecomposeTarget,
-      nowMs,
     });
     if (!liveBudget.allow) {
       skipped.push({ title: item.title, reason: `live ${liveBudget.reason}` });
@@ -1849,7 +1816,7 @@ export function applyPlan(repo, plan, deps = {}) {
       break;
     }
     const livePool = [
-      ...mergeByNumber(effectiveOpen, effectiveRecent24h),
+      ...mergeByNumber(effectiveOpen, liveClosedIssues.slice(0, CLOSED_DEDUP_WINDOW)),
       ...liveOpenPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') })),
     ];
     const liveDup = livePool.find((existing) => issueSimilarity(item, existing).isDuplicate);
@@ -1940,7 +1907,7 @@ export function applyPlan(repo, plan, deps = {}) {
       number: issue.number,
       title: item.title,
       body: item.body,
-      created_at: issue.created_at ?? new Date(nowMs).toISOString(),
+      created_at: issue.created_at ?? new Date().toISOString(),
       size: item.size,
       status: targetStatus,
       openBlockers,
@@ -1989,8 +1956,6 @@ function main(argv) {
     const snapshot = JSON.parse(readFileSync(rest[0], 'utf8'));
     const budget = checkBudget({
       openIssues: snapshot.openIssues ?? [],
-      closedIssues: snapshot.closedIssues ?? [],
-      recentIssues24h: snapshot.recentIssues24h ?? null,
       triggerPr: snapshot.triggerPr ?? null,
       decomposeTarget: snapshot.decomposeTarget ?? null,
     });
@@ -2035,7 +2000,6 @@ function main(argv) {
       openIssues: snapshot.openIssues ?? [],
       closedIssues: snapshot.closedIssues ?? [],
       openPrs: snapshot.openPrs ?? [],
-      recentIssues24h: snapshot.recentIssues24h ?? null,
       triggerPr: snapshot.triggerPr ?? null,
       decomposeTarget: snapshot.decomposeTarget ?? null,
       repoRoot: DEFAULT_REPO_ROOT,
