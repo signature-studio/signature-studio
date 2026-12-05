@@ -8,8 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REVIEW_BOT_LOGIN } from './auto-merge-gate.mjs';
-import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
+import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
 import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER, stripNonGoalsSections } from './model-router.mjs';
@@ -185,11 +184,47 @@ query($owner: String!, $name: String!) {
         title
         body
         createdAt
+        closedAt
+        stateReason
       }
     }
   }
 }
 `;
+
+export function formatRecentMainCommits(raw = '', maxChars = 4000) {
+  const limit = Math.max(64, Number(maxChars) || 4000);
+  const rawText = Array.isArray(raw) ? raw.join('\n') : String(raw ?? '');
+  const sanitized = sanitizePromptLegacyTokens(
+    rawText.replace(/\r\n/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, ''),
+  );
+  const lines = sanitized
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return '(unavailable)';
+  const suffix = '\n... [truncated]';
+  const kept = [];
+  let total = 0;
+  let truncated = false;
+  for (const line of lines) {
+    const addLen = (kept.length > 0 ? 1 : 0) + line.length;
+    if (total + addLen > limit) {
+      truncated = true;
+      break;
+    }
+    kept.push(line);
+    total += addLen;
+  }
+  if (!truncated) return kept.join('\n');
+  while (kept.length > 0 && kept.join('\n').length + suffix.length > limit) {
+    kept.pop();
+  }
+  if (kept.length === 0) {
+    return `${lines[0].slice(0, Math.max(1, limit - suffix.length))}${suffix}`;
+  }
+  return `${kept.join('\n')}${suffix}`;
+}
 const Q_PROJECT =
   'query($login: String!, $number: Int!) { organization(login: $login) { projectV2(number: $number) { id fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }';
 const Q_ITEM_STATUS =
@@ -1579,13 +1614,18 @@ function formatSnapshotSummaries(snapshot = {}) {
     (snapshot.closedIssues ?? [])
       .filter((i) => !i?.pull_request)
       .slice(0, CLOSED_DEDUP_WINDOW)
-      .map((i) => `- #${i.number}: ${i.title}`)
+      .map((i) => {
+        const reason = String(i?.stateReason ?? '').trim().toUpperCase();
+        const tag = reason === 'COMPLETED' || reason === 'NOT_PLANNED' ? ` [${reason}]` : '';
+        return `- #${i.number}${tag}: ${i.title}`;
+      })
       .join('\n') || '(none)';
   const openPrSummary =
     (snapshot.openPrs ?? [])
       .map((p) => `- PR #${p.number} (${p.headRefName ?? p.head?.ref ?? ''}): ${p.title}`)
       .join('\n') || '(none)';
-  return { openSummary, closedSummary, openPrSummary };
+  const recentCommitsSummary = formatRecentMainCommits(snapshot.recentMainCommits);
+  return { openSummary, closedSummary, openPrSummary, recentCommitsSummary };
 }
 
 function formatDecomposeComments(comments = []) {
@@ -1616,7 +1656,7 @@ function formatDecomposeComments(comments = []) {
 export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsTail = '', snapshot = {} }) {
   const target = snapshot.decomposeTarget ?? {};
   const targetNum = target.number ?? '?';
-  const { openSummary, closedSummary, openPrSummary } = formatSnapshotSummaries(snapshot);
+  const { openSummary, closedSummary, openPrSummary, recentCommitsSummary } = formatSnapshotSummaries(snapshot);
   const budget = checkBudget({
     openIssues: snapshot.openIssues ?? [],
     decomposeTarget: target,
@@ -1680,6 +1720,9 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     '## Recently Closed Issues',
     closedSummary,
     '',
+    '## Recent main Commits (git log --first-parent -n 40)',
+    recentCommitsSummary,
+    '',
     '---',
     '## AGENTS.md',
     agentsMd,
@@ -1731,7 +1774,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
   if (snapshot?.decomposeTarget != null) {
     return buildDecomposePrompt({ agentsMd, planMd, instructionsTail, snapshot });
   }
-  const { openSummary, closedSummary, openPrSummary } = formatSnapshotSummaries(snapshot);
+  const { openSummary, closedSummary, openPrSummary, recentCommitsSummary } = formatSnapshotSummaries(snapshot);
   const budget = checkBudget({
     openIssues: snapshot.openIssues ?? [],
     triggerPr: snapshot.triggerPr ?? null,
@@ -1744,7 +1787,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     `Queue health: runnable=${budget.runnableOpenCount}, blocked=${budget.blockedTaskCount}, totalOpen=${budget.openTaskCount} (maxNew=${budget.remainingSlots}).`,
     '',
     '### Planning Rules',
-    '1. Only propose new Task issues for genuine, concrete unaddressed milestones in pm-work/plan.md or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue.',
+    '1. Only propose new Task issues for genuine, concrete unaddressed milestones in pm-work/plan.md or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]` or `[NOT_PLANNED]` — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
     '2. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-4 built-in plugins, C-5 external VST3 plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. File genuine, independent, unblocked milestones from `pm-work/plan.md` (up to `maxNew` per run) whose edited files do not collide with open issues\' shared hot files so they enter `Ready` immediately. Return `{"action":"noop","reason":"...","issues":[]}` when all ready/unblocked roadmap tracks are already covered by open issues/PRs or verified done.',
     '3. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」, coherent whole-area E2E coverage), `L`/`XL` = multi-subsystem/multi-plugin/architectural milestone. NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
     '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); hallucinated paths are deterministically rejected.',
@@ -1779,6 +1822,9 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '',
     '## Recently Closed Issues',
     closedSummary,
+    '',
+    '## Recent main Commits (git log --first-parent -n 40)',
+    recentCommitsSummary,
     '',
     '---',
     '## AGENTS.md',
@@ -1888,7 +1934,9 @@ export function collectClosedIssues(repo, deps = {}) {
     number: Number(node?.number ?? 0),
     title: String(node?.title ?? ''),
     body: String(node?.body ?? ''),
-    created_at: String(node?.createdAt ?? node?.created_at ?? ''),
+    created_at: String(node?.createdAt ?? ''),
+    closed_at: String(node?.closedAt ?? ''),
+    stateReason: String(node?.stateReason ?? '').trim().toUpperCase() || null,
   }));
 }
 

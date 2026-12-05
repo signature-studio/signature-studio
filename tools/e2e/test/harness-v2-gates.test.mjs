@@ -10,9 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachDetectors, shouldCountRequestFailed } from '../lib/detect.mjs';
 import { clickRow, closeWelcome, dismissProblems, MISSING_PLUGINS, openProjectFile, waitProjectOpen, WELCOME } from '../lib/flow.mjs';
-import { rowPasses, scenarioPasses } from '../lib/plan.mjs';
+import { formatFailureDiagnostics, rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
-import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
+import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, formatCrashCrawlFailureLines, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
 import smokeSet, { ALLOWED_MARKS } from '../scenarios/smoke/index.mjs';
 import r19 from '../scenarios/regression/r19-drag-responsiveness.mjs';
 import r20 from '../scenarios/regression/r20-led-fade-cadence.mjs';
@@ -1019,4 +1019,49 @@ test('flow.mjs: openProjectFile returns cleanly without falsely throwing when an
   assert.equal(h.state.rowClicks, 1);
   assert.equal(h.state.okClicks, 2);
   assert.match(logs[0], /\(Open attempt 2, dialog still settling\)$/);
+});
+
+test('Wave 9: formatCrashCrawlFailureLines and formatFailureDiagnostics emit bounded actionable stderr diagnostics on failure', () => {
+  const passVerdict = evaluateCrashCrawl({
+    steps: [{ name: 'welcome-launch-loop-starter', state: 'engine-idle', exitCode: null, error: null }],
+    consoleErrors: 0,
+    pageErrors: 0,
+  });
+  assert.deepEqual(formatCrashCrawlFailureLines(passVerdict, 'engine-idle'), []);
+
+  const failVerdict = evaluateCrashCrawl({
+    steps: [
+      { name: 'welcome-launch-loop-starter', state: 'engine-idle', exitCode: null, error: null },
+      { name: 'settings-all-10-tabs', state: 'error', exitCode: 1, error: 'Settings (TMIDIForm) did not open\n(top windows: TMsgForm)' },
+    ],
+    consoleErrors: 0,
+    pageErrors: 0,
+  });
+  const crawlLines = formatCrashCrawlFailureLines(failVerdict, 'error');
+  assert.equal(crawlLines.length, 1);
+  assert.match(crawlLines[0], /Crash crawl failed: step=settings-all-10-tabs state=error exit=1 error=Settings \(TMIDIForm\) did not open \(top windows: TMsgForm\)/);
+
+  const endStateOnly = formatCrashCrawlFailureLines(passVerdict, 'exited');
+  assert.deepEqual(endStateOnly, ['Crash crawl failed: endState=exited']);
+
+  // formatFailureDiagnostics: empty on passing and on expected expectFail without unexpected errors; reports skipped=true cleanly
+  assert.deepEqual(formatFailureDiagnostics({ ...baseScenario, ok: true }), []);
+  assert.deepEqual(formatFailureDiagnostics({ ...baseScenario, ok: false, expectFail: '#1395' }), []);
+  assert.deepEqual(formatFailureDiagnostics({ ...baseScenario, ok: false, skipped: true }), ['fail-reason: skipped=true']);
+
+  // formatFailureDiagnostics: emits bounded fail-reason, notes tail, and browser error details on real failure
+  const manyNotes = Array.from({ length: 12 }, (_, i) => `step-note-${i}`);
+  const diag = formatFailureDiagnostics({
+    ...baseScenario,
+    ok: false,
+    engineState: 'running',
+    error: 'waitStable timed out after 180000 ms',
+    consoleErrors: 1,
+    notes: manyNotes,
+    details: ['console.error: CSP violation on tab-6'],
+  });
+  assert.match(diag[0], /^fail-reason: error=waitStable timed out after 180000 ms; errors=0\/1\/0$/);
+  assert.ok(diag.includes('notes: (showing last 8 of 12)'));
+  assert.ok(diag.includes('note: step-note-11') && !diag.includes('note: step-note-0'));
+  assert.ok(diag.includes('detail: console.error: CSP violation on tab-6'));
 });

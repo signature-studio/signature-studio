@@ -817,6 +817,30 @@ ok "Wave 6: agent-v2 judge step timeout-minutes=45 + DIRTY PR self-healing + unb
   fi
 )" true
 
+ok "Wave 9A: llm-review safe trim/build-diff/prior-reviews, pm-triage NOT_PLANNED stateReason + fetch-depth=50 recentMainCommits, E2E stderr diagnostics" "$(
+  pm_ok=$(jq -r '
+    .jobs["pm-plan"] as $pp | .jobs["pm-apply"] as $pa |
+    [
+      ($pp.permissions.contents == "read" and $pp.permissions.issues == "read" and $pp.permissions["pull-requests"] == "read" and $pp.permissions["id-token"] == "write"),
+      ($pp.steps[0].with["fetch-depth"] == 50 and $pp.steps[0].with["persist-credentials"] == false),
+      ($pa.steps[0].with["fetch-depth"] == null and $pa.steps[0].with["persist-credentials"] == false),
+      ([$pp.steps[] | .run // ""] | join("\n") | contains("closedAt stateReason") and contains("git log --first-parent -n 40") and contains("recentMainCommits"))
+    ] | all
+  ' "$T/pm-triage.yml.json")
+  if [ "$pm_ok" = "true" ] &&
+    grep -qF 'trimMessageSafe' "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF 'buildContextualDiff' "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF 'extractPriorBlockingReviews' "$top/tools/harness-v2/llm-review.mjs" &&
+    grep -qF 'stateReason' "$top/tools/harness-v2/pm-triage.mjs" &&
+    grep -qF 'formatRecentMainCommits' "$top/tools/harness-v2/pm-triage.mjs" &&
+    grep -qF 'formatCrashCrawlFailureLines' "$top/tools/e2e/scenarios/regression/r21-welcome-ui-crash-crawl.mjs" &&
+    grep -qF 'formatFailureDiagnostics' "$top/tools/e2e/run.mjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0

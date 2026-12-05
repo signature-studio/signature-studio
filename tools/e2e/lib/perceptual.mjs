@@ -264,3 +264,41 @@ export function evaluateCrashCrawl({ steps = [], consoleErrors = 0, pageErrors =
     pageErrors,
   };
 }
+
+/**
+ * Formats bounded single-line failure diagnostics for crash-crawl runs so CI logs and .handoff.md show exact failing steps.
+ */
+export function formatCrashCrawlFailureLines(verdict = {}, endState = 'engine-idle', { maxSteps = 8, maxErrChars = 240 } = {}) {
+  const isOk = verdict?.ok === true && endState === 'engine-idle';
+  if (isOk) return [];
+  const stepLimit = Math.max(1, Number(maxSteps) || 8);
+  const errLimit = Math.max(32, Number(maxErrChars) || 240);
+  const failedSteps = Array.isArray(verdict?.failedSteps) ? verdict.failedSteps : [];
+  const lines = [];
+  for (const s of failedSteps.slice(0, stepLimit)) {
+    const parts = [
+      `step=${String(s?.name ?? 'unknown').replace(/\s+/g, ' ').trim()}`,
+      `state=${String(s?.state ?? 'unknown').replace(/\s+/g, ' ').trim()}`,
+    ];
+    if (s?.exitCode !== null && s?.exitCode !== undefined) {
+      parts.push(`exit=${s.exitCode}`);
+    }
+    if (s?.error) {
+      const errText = String(s.error).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (errText) parts.push(`error=${errText.slice(0, errLimit)}`);
+    }
+    lines.push(`Crash crawl failed: ${parts.join(' ')}`);
+  }
+  if (failedSteps.length > stepLimit) {
+    lines.push(`Crash crawl failed: ... (+${failedSteps.length - stepLimit} more failed step(s))`);
+  }
+  if (failedSteps.length === 0 && endState !== 'engine-idle') {
+    lines.push(`Crash crawl failed: endState=${String(endState ?? 'unknown')}`);
+  }
+  if (lines.length === 0) {
+    lines.push(
+      `Crash crawl failed: steps=${verdict?.totalSteps ?? 0} consoleErrors=${verdict?.consoleErrors ?? 0} pageErrors=${verdict?.pageErrors ?? 0}`,
+    );
+  }
+  return lines;
+}
