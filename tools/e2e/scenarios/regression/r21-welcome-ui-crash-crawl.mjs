@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { clearProblems, closeWelcome, dismissProblems, MISSING_PLUGINS, noThanks, openProjectFile, sleep, waitProjectOpen, waitStable, WELCOME } from '../../lib/flow.mjs';
-import { evaluateCrashCrawl } from '../../lib/perceptual.mjs';
+import { evaluateCrashCrawl, formatCrashCrawlFailureLines } from '../../lib/perceptual.mjs';
 import { closeRemix, engineLines, MAIN, openMenuLabel, openSettings, POPUP, result, table, tops, under } from './common.mjs';
 
 const SCENARIO = {
@@ -281,5 +281,8 @@ async function finalize(steps, consoleErrors, pageErrors, notes, guest, log) {
   const end = (await guest.state().catch(() => null)) ?? { state: 'unreadable' };
   notes.push(`Crash crawl: ok=${verdict.ok} steps=${verdict.totalSteps} failed=${verdict.failedCount} consoleErrors=${consoleErrors} pageErrors=${pageErrors}`);
   log(notes.at(-1));
+  for (const line of formatCrashCrawlFailureLines(verdict, end.state)) {
+    notes.push(line);
+  }
   return result(verdict.ok && end.state === 'engine-idle', end.state, notes, verdict);
 }

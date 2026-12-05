@@ -196,6 +196,57 @@ export function planScenarios(all, { only = null, shard = null, repeat = 1 } = {
 }
 
 /**
+ * Formats compact, bounded single-line failure diagnostics for stderr CI logs whenever a scenario fails acceptance (`!scenarioPasses(out)`).
+ * Keeps stdout JSONL untouched while giving `.handoff.md` failing-job excerpts actionable error, notes, and browser error details.
+ */
+export function formatFailureDiagnostics(out, { maxNotes = 8, maxDetails = 4, maxLineChars = 240 } = {}) {
+  if (!out || scenarioPasses(out)) return [];
+  const noteLimit = Math.max(1, Number(maxNotes) || 8);
+  const detailLimit = Math.max(1, Number(maxDetails) || 4);
+  const charLimit = Math.max(32, Number(maxLineChars) || 240);
+  const clean = (v) =>
+    String(v ?? '')
+      .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, charLimit);
+
+  const lines = [];
+  const reasons = [];
+  const hasBrowserErr = (out.pageErrors ?? 0) > 0 || (out.consoleErrors ?? 0) > 0 || (out.failedRequests ?? 0) > 0;
+  if (out.skipped === true) reasons.push('skipped=true');
+  if (out.error) reasons.push(`error=${clean(out.error)}`);
+  if ((out.engineStops ?? 0) > 0) reasons.push(`engineStops=${out.engineStops}`);
+  if (out.engineStopReason) reasons.push(`engineStopReason=${clean(out.engineStopReason)}`);
+  if (out.engineStuckRunning === true) reasons.push('engineStuckRunning=true');
+  if ((out.startStalls ?? 0) > 0) reasons.push(`startStalls=${out.startStalls}`);
+  if ((out.engineLateWriteLost ?? 0) > 0) reasons.push(`engineLateWriteLost=${out.engineLateWriteLost}`);
+  if (out.presentFps != null && !(typeof out.presentFps === 'number' && out.presentFps > 0)) {
+    reasons.push(`presentFps=${out.presentFps}`);
+  }
+  if (out.dprOk === false) reasons.push('dprOk=false');
+  if (hasBrowserErr) reasons.push(`errors=${out.pageErrors ?? 0}/${out.consoleErrors ?? 0}/${out.failedRequests ?? 0}`);
+  if ((out.stuckToasts ?? 0) > 0 && (out.expectFail ?? null) === null) reasons.push(`stuckToasts=${out.stuckToasts}`);
+  if (out.ok === false && reasons.length === 0) reasons.push(`ok=false engineState=${clean(out.engineState ?? 'unknown')}`);
+  if (reasons.length > 0) lines.push(`fail-reason: ${reasons.join('; ')}`);
+
+  const notes = Array.isArray(out.notes) ? out.notes.map(clean).filter(Boolean) : [];
+  if (notes.length > 0) {
+    const tail = notes.slice(-noteLimit);
+    if (notes.length > tail.length) {
+      lines.push(`notes: (showing last ${tail.length} of ${notes.length})`);
+    }
+    for (const n of tail) lines.push(`note: ${n}`);
+  }
+
+  const details = hasBrowserErr && Array.isArray(out.details) ? out.details.map(clean).filter(Boolean) : [];
+  for (const d of details.slice(-detailLimit)) {
+    lines.push(`detail: ${d}`);
+  }
+  return lines;
+}
+
+/**
  * a budget clock (one per display row): `expired()` is true once the budget has passed (no budget: never); `remainingMs()` is the time left (Infinity with no budget);
  * `canStart(needMs)` is true when the budget is not past and at least `needMs` is left (a scenario that needs 30 min does not start with less left).
  */

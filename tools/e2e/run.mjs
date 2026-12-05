@@ -44,7 +44,7 @@ import { bundleObjects, RAW_CACHE, startDelivery } from './lib/delivery.mjs';
 import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
 import { AREAS, checkMarks, legacyScenario, marksOf } from './lib/scenario.mjs';
-import { areasOfOnly, budgetClock, dprMatches, erroredScenario, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
+import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
 import { resetProject, startProject } from './lib/common.mjs';
 import { readFeatures } from './coverage.mjs';
 
@@ -101,6 +101,13 @@ function warnIfPassed(out) {
   const clean = out.ok === true && out.error === null && out.pageErrors === 0 && out.consoleErrors === 0 && out.stuckToasts === 0 && out.failedRequests === 0 && out.engineStops === 0;
   if (!clean) return;
   for (const m of marksOf(out.expectFail)) process.stderr.write(`warning: expectFail scenario passed: ${out.name} ${m}. remove the mark\n`);
+}
+
+/** logs bounded failure diagnostics (reason, notes tail, browser error details) to stderr so CI job logs and .handoff.md stay actionable without breaking JSONL stdout */
+function logFailureDiagnostics(label, out) {
+  for (const line of formatFailureDiagnostics(out)) {
+    log(`  ${label}: ${line}`);
+  }
 }
 
 /** the page's DPR is the row's declared one (lib/plan.mjs dprMatches; the random row is not checked). A page at another DPR does not run the scenario: it throws, and the error says why */
@@ -229,6 +236,7 @@ async function runFreshPage(sc, d, env, budget) {
     out.ms = Date.now() - t0;
   }
   log(`${sc.name} (${d.name}, DPR ${d.dpr}): ok ${out.ok}, engine ${out.engineState}, errors ${out.pageErrors}/${out.consoleErrors}/${out.failedRequests}, stuck ${out.stuckToasts}, fps ${out.achievedFps}, ${out.ms} ms`);
+  logFailureDiagnostics(sc.name, out);
   warnIfPassed(out);
   return { result: out, frames };
 }
@@ -353,6 +361,7 @@ async function runShared(sc, repeat, d, env, sh, index, budget) {
   }
   out.ms = Date.now() - t0;
   log(`${sc.id} (${d.name}, DPR ${d.dpr}): ok ${out.ok}, engine ${out.engineState}, errors ${out.pageErrors}/${out.consoleErrors}/${out.failedRequests}, stuck ${out.stuckToasts}, ${out.ms} ms`);
+  logFailureDiagnostics(sc.id, out);
   warnIfPassed(out);
   return out;
 }

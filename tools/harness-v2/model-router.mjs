@@ -6,13 +6,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  REVIEW_BOT_LOGIN,
   isAutoMergeCheck,
   isNonBlockingPreviewCheck,
   isTrustedHumanActor,
   latestCheckRunsByName,
 } from './auto-merge-gate.mjs';
-import { BRIDGE_BOT_LOGIN, MODEL_REF_RE, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
+import { BRIDGE_BOT_LOGIN, MODEL_REF_RE, REVIEW_BOT_LOGIN, WORKER_BOT_LOGIN, isValidModelRef } from './constants.mjs';
 
 export { MODEL_REF_RE, isValidModelRef };
 export const ATTEMPT_MARKER = '<!-- harness-v2:attempt';

@@ -86,7 +86,7 @@
   - 確定インベントリ `inputs/plugin-classes.tsv`（182 行）: 内蔵エフェクト本体 91 件（うち OpenGL VFX 1 件、非 VFX 90 件）、内蔵インストゥルメント本体 51 件。後回し VFX 一覧は `inputs/vfx-deferred.tsv`（11 行）に記録済み。
   - 基盤完了: `lift/crates/ss-build/src/plugins.rs` による `lift/plugins/<name>/plugin.tsv` テーブル・Plugin database `.nfo` 自動生成（`#1484`・`#1535` クローズ、`smoke/plugin-database-*`・`smoke/plugin-manager-opens` は `expectFail: null`）、1 プラグイン 1 wasm 分離（`xmod/*.wasm`、`app/src/engine/xmod.ts`）＋起動後遅延取得（`manifest.lazy`、`#1570`・`#1574`・`#1577` クローズ）、イメージ領域拡張（`GLOBAL_BASE = 0x4800_0000`、`RM_MAX = 512`、`#1573` クローズ）、`ci/plugin-builtin-prefixes.txt`＋`tools/place-plugin-dlls.mjs`＋`plugin-builtin-*` R2 キャッシュ整備済み。
   - `main` 着地済み（`lift/plugins/` 33 ディレクトリ＋`lift/harness/b2d2/modules.tsv` の `fruity_delay2_x64.dll`）: エフェクト本体 29 件、インストゥルメント本体 1 件（`sytrus`）、補助・共通 4 件（`ilsvg`・`lameenc`・`plugin-manager`・`reverb`）。
-  - 進行中・停止中の Open Issue: `#1599`（`FLEX_x64.dll`、サーキットブレーカー停止中）、`#1604`（内蔵インストゥルメント第 1 段 16 件、`#1599` 待ち）、`#1605`（内蔵エフェクト第 1 段 16 件、サーキットブレーカー停止中）。
+  - 進行中の Open Issue: `#1599`（`FLEX_x64.dll`、Open）、`#1604`（内蔵インストゥルメント第 1 段 16 件、`#1599` 待ち・Open）、`#1605`（内蔵エフェクト第 1 段 16 件、Open）。
   - **未着手・即時並列起票可能な非重複バッチ一覧（`inputs/plugin-classes.tsv` と `inputs/vfx-deferred.tsv` に基づく 2026-12-05 実査済み。各バッチは `lift/plugins/<slug>/plugin.tsv` のみ追加し共有ホットファイル変更ゼロ。参照先: `lift/plugins/sytrus/plugin.tsv`・`inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`・`tools/place-plugin-dlls.mjs`・`tools/plugin-run/run.mjs`・`tools/boot-check/boot-bundle.mjs`・`tools/smoke/welcome-flow.mjs`）**:
     - **C-4 内蔵エフェクト 残り 44 件の内訳（着地済み 29 件・`#1605` 16 件・OpenGL VFX `zgameeditor-visualizer` 除く）**:
       - **エフェクト B1（5 件、クリーン・即時並列可）**: `fruity-db-meter`・`gross-beat`・`hardcore`・`hyper-chorus`・`low-lifter`
@@ -95,7 +95,7 @@
       - **エフェクト B4（5 件、クリーン・即時並列可）**: `edison`・`transmitter`・`transporter`・`tuner`・`vintage-chorus`
       - **エフェクト B5（5 件、クリーン・即時並列可）**: `vintage-phaser`・`vocodex`・`wave-candy`・`vfx-color-mapper`・`vfx-envelope`
       - **エフェクト B6（5 件、クリーン・即時並列可）**: `vfx-key-mapper`・`vfx-keyboard-splitter`・`vfx-level-scaler`・`vfx-script`・`vfx-sequencer`
-      - **エフェクト個別追跡（13 件）**: `patcher`（1 件、Effects/Generators 共通・単独タスク）、`fruity-delay-3`（1 件、補助 `engine_x64.dll` が `inputs/vfx-deferred.tsv` の `opengl32.dll` import 対象）、`fruity-wrapper`（1 件、`#1598` で追跡）、除外 10 件修正（`control-surface`・`distructor`・`frequency-splitter`・`fruity-bass-boost`・`fruity-big-clock`・`fruity-html-notebook`・`fruity-lsd`・`fruity-notebook`・`fruity-parametric-eq-2`・`fruity-peak-controller`、原因修正後に 5 件×2 バッチで追加）。
+      - **エフェクト個別追跡（13 件）**: `patcher`（1 件、Effects/Generators 共通・単独タスク）、`fruity-delay-3`（1 件、補助 `engine_x64.dll` が `inputs/vfx-deferred.tsv` の `opengl32.dll` import 対象）、`fruity-wrapper`（1 件、`#1598` で追跡）、除外 10 件修正（`control-surface`・`distructor` は `#1660` で追跡中。残り 8 件 `frequency-splitter`・`fruity-bass-boost`・`fruity-big-clock`・`fruity-html-notebook`・`fruity-lsd`・`fruity-notebook`・`fruity-parametric-eq-2`・`fruity-peak-controller` は旧 `#1546` が未着地のまま `NOT_PLANNED` クローズ済みのため、現行 `HEAD` 実コードを読み取り専用で確認のうえ原因修正＋追加タスクを起票可能）。
     - **C-4 内蔵インストゥルメント 残り 32 件の内訳（着地済み `sytrus` 1 件・`#1604` 16 件・`#1599` `flex` 1 件・`#1598` `fruity-wrapper` 1 件除く）**:
       - **インストゥルメント G1（5 件、クリーン・即時並列可）**: `fruity-granulizer`・`fruity-keyboard-controller`・`fruity-slicer`・`fruity-video-player`・`fruity-voltage-controller`
       - **インストゥルメント G2（6 件、クリーン・即時並列可）**: `gms`・`harmless`・`harmor`・`midi-out`・`minisynth`・`morphine`

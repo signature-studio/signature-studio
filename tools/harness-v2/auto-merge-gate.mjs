@@ -9,11 +9,11 @@ import { fileURLToPath } from 'node:url';
 import {
   BRIDGE_BOT_LOGIN,
   DEPENDABOT_LOGIN,
+  REVIEW_BOT_LOGIN,
   TRUSTED_OPERATOR_LOGINS,
   WORKER_BOT_LOGIN,
 } from './constants.mjs';
 
-export const REVIEW_BOT_LOGIN = 'oc-pm-for-signature-studio[bot]';
 export const AUTO_MERGE_LABEL = 'auto-merge';
 export const HOLD_MERGE_LABEL = 'do-not-merge';
 
