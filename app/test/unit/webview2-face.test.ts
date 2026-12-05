@@ -371,6 +371,52 @@ describe('multi-WebView2 per-controller isolation', () => {
     expect(frame.style.visibility).toBe('');
     expect(frame.style.pointerEvents).toBe('auto');
   });
+
+  it('leaves no inline style and no data: font in the srcdoc the face builds for the offline page (Issue #1667: the tab 6 console errors)', async () => {
+    const html = [
+      '<!DOCTYPE html>',
+      '<html>',
+      '<head>',
+      '    <style type="text/css">',
+      '        @font-face {',
+      "            font-family: 'gilroy';",
+      "            src: url(data:font/truetype;charset=utf-8;base64,AAAA) format('truetype');",
+      '        }',
+      '        body { color: #cdcdcd; }',
+      '    </style>',
+      '</head>',
+      '<body>',
+      '    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" x="0px"',
+      '        y="0px" viewBox="0 0 58.1 43.7" style="enable-background:new 0 0 58.1 43.7;" xml:space="preserve">',
+      '        <g><path d="M0 0"/></g>',
+      '    </svg>',
+      '</body>',
+      '</html>',
+    ].join('\n');
+    const root = new FakeNode('div');
+    const face = new WebView2Face(root as unknown as HTMLElement, {
+      scale: () => 1,
+      resource: async (p) =>
+        p === 'resources/System/Internet/error-offline.html' ? new TextEncoder().encode(html) : null,
+      loaded: () => {},
+      posted: () => {},
+      openExternal: () => {},
+      log: () => {},
+    });
+    face.handle({
+      t: 'webview2',
+      id: 2,
+      op: 'navigate',
+      uri: 'file://C:\\Program Files\\Image-Line\\FL Studio 21\\System\\Internet\\error-offline.html',
+      resource: 'resources/System/Internet/error-offline.html',
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const frame = root.children[0]!.children[0]!;
+    expect(frame.srcdoc).toContain('xml:space="preserve">');
+    expect(frame.srcdoc).not.toMatch(/\sstyle\s*=/i);
+    expect(frame.srcdoc).not.toMatch(/<style/i);
+    expect(frame.srcdoc).not.toMatch(/data:/i);
+  });
 });
 
 describe('the part of the face that the windows over it do not cover (Issue #1376)', () => {

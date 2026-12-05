@@ -207,14 +207,36 @@ export async function playlistCell(guest, t, b) {
   return done(h0 !== h1, { track: t, bar: b, point: p, changed: h0 !== h1 }, [`playlist track ${t + 1} bar ${b + 1}: grid changed ${h0 !== h1}`]);
 }
 
-/** a Browser tab (k from 0): clicked; the tab strip's picture changes */
-export async function browserTab(guest, k) {
+/** the tab strip is 352 x 36 guest px at DPR 1: its shape (the ratio of its sides) is the same at every scale */
+const STRIP_ASPECT = 352 / 36;
+
+/** the Browser's tab strip (Issue #1667): the top-most visible TVectorPanel directly under the Browser (TSampleListForm), read from the window table; its shape is checked */
+export function browserStrip(t) {
+  const browser = childrenOfClass(t, [BROWSER]).find((c) => c.vis);
+  if (!browser) throw new Error('the Browser (TSampleListForm) is not shown');
+  const strip = childrenOfClass(t, ['TVectorPanel']).filter((c) => c.parent === browser.lid && c.vis && c.h > 0).sort((a, b) => a.y - b.y)[0];
+  const r = strip ? absoluteRect(t, strip.lid) : null;
+  if (!r) throw new Error('the Browser tab strip (the top-most TVectorPanel under the Browser) is not in the table');
+  if (Math.abs(r.w / r.h - STRIP_ASPECT) > 0.05 * STRIP_ASPECT) throw new Error(`the Browser tab strip (lid ${strip.lid}) is ${r.w} x ${r.h}, not the 352 x 36 strip of the tabs`);
+  return r;
+}
+
+/**
+ * a Browser tab (k from 0): clicked; the tab strip's picture changes. The strip is lid 107, or (`fromTable`) the Browser's top TVectorPanel read from the window table.
+ * A tab is 44 px apart from the first one, 22 px in from the strip's left. `after` is a tab pressed first: the cloud tab (k 5) is the selected one at the start,
+ * so its press changes nothing unless another tab is pressed before it.
+ */
+export async function browserTab(guest, k, { fromTable = false, after = null } = {}) {
   const t = await windowTable(guest);
-  const s = absoluteRect(t, 107);
+  const s = fromTable ? browserStrip(t) : absoluteRect(t, 107);
   if (!s) throw new Error('the Browser tab strip (lid 107) is not in the table');
+  const at = (i) => place(s, (22 + i * 44) / 352, 18 / 36);
+  if (after !== null) {
+    await guest.click(at(after).x, at(after).y);
+    await sleep(600);
+  }
   const h0 = await hash(guest, s);
-  // the strip is 352 x 36 guest px at DPR 1: a tab is 44 px apart from the first one, 22 px in from the strip's left
-  const tab = place(s, (22 + k * 44) / 352, 18 / 36);
+  const tab = at(k);
   await guest.click(tab.x, tab.y);
   await sleep(600);
   const h1 = await hash(guest, s);
