@@ -1,4 +1,4 @@
-// visual/language-zh-topbar: language zh: the top bar's picture is the golden of the language (language.tsv). The language is applied after a restart (#1395 is open): this is the screen after the choice, so it does not yet show the language.
+// visual/language-zh-topbar: language zh: the top bar's picture is the golden of the language (language.tsv). The language is applied at a restart: the page is loaded again after the choice, and the picture is taken then.
 import { defineScenario } from '../../lib/scenario.mjs';
 import { languageTopbar } from '../../lib/visual.mjs';
 
@@ -6,6 +6,5 @@ export default defineScenario({
   id: 'visual/language-zh-topbar',
   covers: ['visual/language/zh'],
   displays: ['4k-dpr1'],
-  expectFail: '#1395',
   run: (ctx) => languageTopbar(ctx, "zh"),
 });

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { absoluteRect, subtree } from './dump.mjs';
 import { clipRect, regionHash } from './picture.mjs';
 import { closeNew, menuBarRect, newWindows, openLids, picture, startProject, waitWindow, windowTable, MAIN_FORM } from './common.mjs';
-import { sleep } from './flow.mjs';
+import { clearProblems, sleep } from './flow.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..', '..');
@@ -250,12 +250,12 @@ export function scrollShift(a, b, maxShift = 320, minOverlap = 0.5) {
 /** the state of a row's page (each row has its own page: a new Guest): the theme and the language now (null until a scenario sets them: the first one always sets its own), and the ratio at the start */
 const STATE = new WeakMap();
 const stateOf = (guest) => {
-  if (!STATE.has(guest)) STATE.set(guest, { theme: null, language: null, dprBase: null });
+  if (!STATE.has(guest)) STATE.set(guest, { theme: null, language: null, languageLayout: null, restartedLanguage: null, dprBase: null });
   return STATE.get(guest);
 };
 
 /** the settings window (F10 when it is not open); its tab bar's slots are pressed in turn until the page's caption is `caption`. Returns { table, top, page } */
-export async function openSettingsPage(guest, caption) {
+export async function openSettingsPage(guest, caption, matches = (_t, page) => page.text === caption, probes = SLOTS) {
   let t = await windowTable(guest);
   if (!t.top.some((w) => w.cls === SETTINGS)) {
     await guest.focusDesktop();
@@ -267,19 +267,19 @@ export async function openSettingsPage(guest, caption) {
     await sleep(1000);
     t = await windowTable(guest);
   }
-  for (let s = 0; s <= SLOTS; s++) {
+  for (let s = 0; s <= probes; s++) {
     const top = t.top.find((w) => w.cls === SETTINGS) ?? null;
     const page = top ? t.children.find((c) => c.cls === SHEET && c.parent === top.lid && c.vis) ?? null : null;
-    if (page && page.text === caption) return { table: t, top, page };
-    if (s === SLOTS || !top) break;
+    if (page && matches(t, page)) return { table: t, top, page };
+    if (s === probes || !top) break;
     const bar = t.children.find((c) => c.cls === BAR && c.parent === top.lid);
     if (!bar) throw new Error('no tab bar (TQuickSheetSelector) in the Settings window');
     const b = absoluteRect(t, bar.lid);
-    await guest.click(b.x + ((s + 0.5) * b.w) / SLOTS, b.y + b.h / 2);
+    await guest.click(b.x + ((s + 0.5) * b.w) / probes, b.y + b.h / 2);
     await sleep(1000);
     t = await windowTable(guest);
   }
-  throw new Error(`the ${caption} page was not reached by the tab bar's ${SLOTS} slots`);
+  throw new Error(`the ${caption} page was not reached by ${probes} tab bar probes`);
 }
 
 /** the Settings window is closed (Escape while it is listed); returns true when it is gone */
@@ -342,12 +342,21 @@ export async function pickTheme(guest, name) {
   await closeSettings(guest);
 }
 
-/** the General page: the Language list is opened, its item of the language is pressed (by its name; else the keys: Down and Enter), the restart notice is closed */
+/** the General page: the Language list is opened and the language is selected, then the restart notice is dismissed for an explicit reload */
 export async function pickLanguage(guest, code) {
-  const page = await openSettingsPage(guest, 'General');
+  const st = stateOf(guest);
+  const keys = ['x', 'y', 'w', 'h'];
+  const findPanel = (t, sheet) => {
+    const panels = subtree(t, sheet.lid).filter((c) => c.cls === 'TVectorPanel' && c.vis && c.text);
+    const named = sheet.text === 'General' && panels.find((c) => /^Language\b/.test(c.text));
+    if (named) return named;
+    const matching = st.languageLayout ? panels.filter((c) => keys.every((k) => c[k] === st.languageLayout[k])) : [];
+    return matching.length === 1 ? matching[0] : null;
+  };
+  const page = await openSettingsPage(guest, 'General', (t, sheet) => Boolean(findPanel(t, sheet)), 2 * SLOTS);
   const t = page.table;
-  const panel = subtree(t, page.page.lid).find((c) => c.cls === 'TVectorPanel' && /^Language/.test(c.text));
-  if (!panel) throw new Error('no Language panel on the General page');
+  const panel = findPanel(t, page.page);
+  st.languageLayout ??= panel;
   const a = absoluteRect(t, panel.lid);
   const before = new Set([...t.top.map((w) => w.lid), ...t.children.map((c) => c.lid)]);
   await guest.click(a.x + 12 + 87, a.y + 20 + 11);
@@ -359,23 +368,22 @@ export async function pickLanguage(guest, code) {
     const r = absoluteRect(t2, target.lid);
     await guest.click(r.x + r.w / 2, r.y + r.h / 2);
   } else {
-    const k = code === 'en' ? 0 : 1 + Object.keys(LANGUAGES).indexOf(code);
+    const list = Object.keys(LANGUAGE_NAMES);
+    const k = (list.indexOf(code) - list.indexOf(st.language ?? 'en') + list.length) % list.length;
     for (let i = 0; i < k; i++) await guest.key('ArrowDown', 'ArrowDown', 40);
     await guest.key('Enter', 'Enter', 13);
   }
   await sleep(2500);
-  let notice = false;
-  for (let i = 0; i < 3; i++) {
-    const t3 = await windowTable(guest);
-    if (!t3.top.some((w) => w.title === 'Language change')) break;
-    notice = true;
+  const t3 = await windowTable(guest);
+  const notice = t3.top.find((w) => !before.has(w.lid) && w.cls === 'TMsgForm');
+  if (notice) {
     await guest.escape();
     await sleep(800);
   }
   const t4 = await windowTable(guest);
-  const shown = subtree(t4, page.page.lid).find((c) => c.cls === 'TVectorPanel' && /^Language/.test(c.text))?.text ?? null;
+  const shown = findPanel(t4, page.page)?.text ?? null;
   await closeSettings(guest);
-  return { matched: target !== null, label: target ? target.text : null, notice, shown };
+  return { matched: target !== null, label: target ? target.text : null, notice: notice?.title ?? null, shown };
 }
 
 /**
@@ -389,7 +397,7 @@ async function recover(ctx) {
   const start = await startProject(ctx.guest);
   const st = stateOf(ctx.guest);
   st.theme = null;
-  st.language = null;
+  st.restartedLanguage = null;
   if (st.dprBase) await restoreDpr(ctx);
   if (!start.opened) throw new Error(`the page was loaded again but the project did not open (state ${start.state})`);
   return true;
@@ -404,6 +412,7 @@ export async function ensure(ctx, { theme = DEFAULT_THEME, language = 'en' } = {
   if (st.language !== language) {
     const l = await pickLanguage(ctx.guest, language);
     st.language = language;
+    st.restartedLanguage = null;
     did.push(`language ${language} (${l.matched ? `item "${l.label}"` : 'by the keys'}; restart notice ${l.notice}; the Language panel reads ${JSON.stringify(l.shown)})`);
   }
   return did;
@@ -653,10 +662,27 @@ export async function themeEdge(ctx, slug) {
   }
 }
 
+/** the language is applied at a restart: the page is loaded again after the choice and the project started (the engine idle), then the picture is taken */
+async function ensureRestartedLanguage(ctx, code) {
+  const { guest, page } = ctx;
+  await clearProblems(guest, { settleMs: 2000 });
+  const did = await ensure(ctx, { language: code });
+  const st = stateOf(guest);
+  if (st.restartedLanguage !== code) {
+    await page.reload({ waitUntil: 'load', timeout: 120000 });
+    const start = await startProject(guest);
+    if (!start.opened) throw new Error(`after the language the page was loaded again but the project did not open (state ${start.state})`);
+    await clearProblems(guest, { settleMs: 2000 });
+    st.restartedLanguage = code;
+    did.push('page loaded again after the language (project open, engine idle)');
+  }
+  return did;
+}
+
 /** the top bar under the language: its picture is the golden of the language (language.tsv) */
 export async function languageTopbar(ctx, code) {
   const { guest } = ctx;
-  const did = await ensure(ctx, { language: code });
+  const did = await ensureRestartedLanguage(ctx, code);
   const rect = await topbarRect(guest);
   const dpr = await currentDpr(guest);
   const j = judgeGolden('language', `${code}/topbar@dpr${dpr}`, await picture(guest), rect);
@@ -666,7 +692,7 @@ export async function languageTopbar(ctx, code) {
 /** the Settings window under the language: its picture is the golden of the language */
 export async function languageSettings(ctx, code) {
   const { guest } = ctx;
-  const did = await ensure(ctx, { language: code });
+  const did = await ensureRestartedLanguage(ctx, code);
   const w = await openWindow(guest, 'tmidiform');
   try {
     await sleep(1500);
