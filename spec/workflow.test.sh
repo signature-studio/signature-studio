@@ -321,7 +321,9 @@ ok "Wave 2A+2B event-chain hardening: agent-v2 noop concurrency + checks:read + 
       (($ag.jobs.report.if // "") | contains("needs.select-and-route.result == '\''failure'\''") and contains("needs.select-and-route.result == '\''cancelled'\''") and contains("<!-- project-bridge:run")),
       ($ag.jobs.report.env.SELECT_RES == "${{ needs.select-and-route.result }}" and $ag.jobs.report.env.EVENT_ISSUE == "${{ github.event.issue.number }}"),
       (($pr.concurrency.group // "") | (contains("pr-review:rerun") | not) and (contains("auto-merge:recheck") | not)),
-      (($pr.jobs.resolve.if // "") | contains("<!-- project-bridge:auto-merge:recheck ") and contains("<!-- project-bridge:pr-review:rerun ")),
+      (($pr.jobs.resolve.if // "") | contains("github.event.issue.pull_request != null && startsWith(github.event.comment.body, '\''<!-- project-bridge:dependabot:'\'')") and contains("github.event.issue.pull_request == null") and contains("<!-- project-bridge:auto-merge:recheck ") and contains("<!-- project-bridge:pr-review:rerun ")),
+      (($pr.jobs["auto-merge"].concurrency.group // "") | contains("needs.resolve.outputs.pr_number")),
+      ([$pr.jobs[].steps[] | select((.run // "") | contains("${{"))] | length == 0),
       (($pr.jobs["auto-merge"].if // "") | (contains("<!-- project-bridge:pr-review:rerun ") | not)),
       ([$pr.jobs["auto-merge"].steps[] | select((.run // "") | contains("run-auto-merge.sh")) | ((.env.PR_REVIEW_RERUN_FAILED // "") == "")] | (length == 1) and all),
       ([$pr.jobs.resolve.steps[] | select(.id == "out") | (.run | contains("dependabot-pr.mjs resolve \"$GITHUB_EVENT_PATH\" --pr-review"))] | (length == 1) and all),
@@ -768,26 +770,33 @@ for p in sorted(glob.glob(sys.argv[1] + "/*.json")):
 print(bad)
 ' "$T")" 0
 
-# 10. Wave 4A (L-117): worker actions:read + failing job log excerpts + zero pm-triage caps + zero worker/workflow retry-limit circuit-breaker halts + L-117 ledger
-ok "Wave 4A (L-117): worker actions:read + failing job log excerpts + zero pm-triage caps + zero worker/workflow circuit-breaker halts + L-117 ledger" "$(
+# 10. Wave 4 (L-117): worker actions:read + failing job log excerpts + zero pm-triage/oc-bridge caps + zero retry-limit circuit-breaker halts + linked-issue recheck/rerun + L-117 ledger
+ok "Wave 4 (L-117): worker actions:read + failing job log excerpts + zero pm-triage/oc-bridge caps + zero circuit-breaker halts + linked-issue recheck/rerun + L-117 ledger" "$(
   pwb="$top/tools/harness-v2/prepare-worker-branch.sh"
   pmjs="$top/tools/harness-v2/pm-triage.mjs"
   mrjs="$top/tools/harness-v2/model-router.mjs"
   rsr="$top/tools/harness-v2/run-select-and-route.sh"
   rwa="$top/tools/harness-v2/report-worker-attempt.sh"
   dpjs="$top/tools/harness-v2/dependabot-pr.mjs"
+  pbts="$top/pm-work/project-bridge/src/index.ts"
   ledger="$top/pm-work/ledger/instructions.tsv"
   jq_ok=$(jq -r '[.jobs.worker.permissions.actions == "read", (.jobs["select-and-route"].outputs.halted == null)] | all' "$T/agent-v2.yml.json")
   if [ "$jq_ok" = "true" ] &&
     grep -qF 'select-failing-jobs' "$pwb" &&
     grep -qF 'actions/jobs/$job_id/logs' "$pwb" &&
     grep -qF '"$ci_job_logs_dir"' "$pwb" &&
-    ! grep -qE 'MAX_OPEN_TASKS|MAX_PM_ISSUES_24H|isSubstantiveBreakerComment|hasActiveSubstantiveBreaker' "$pmjs" &&
+    ! grep -qE 'MAX_OPEN_TASKS|MAX_PM_ISSUES_24H|isSubstantiveBreakerComment|hasActiveSubstantiveBreaker|CIRCUIT_BREAKER_MARKER|deriveCircuitBreakerState|hasActiveCircuitBreaker|haltedTaskCount|circuitBroken' "$pmjs" &&
     ! grep -qE 'CIRCUIT_BREAKER_MARKER|escalate-split|breakerTripped|MAX_SLOW_FAILURES|MAX_INFRA_FAILURES|MAX_CONFLICT_RETRIES|MAX_CI_FAILURE_RETRIES|MAX_UNBLOCKED_RETRIES|MAX_FAILED_ATTEMPTS' "$mrjs" &&
     grep -qF '<!-- harness-v2:decompose-request -->' "$rsr" &&
     ! grep -qE 'escalate-split|circuit-breaker' "$rsr" &&
     ! grep -qF 'circuit-breaker' "$rwa" &&
     ! grep -qE 'CIRCUIT_BREAKER_MARKER|halt-rerun-crash' "$dpjs" &&
+    ! grep -qF 'circuit-breaker' "$top/tools/select-targets.mjs" &&
+    ! grep -qE 'maxConcurrentWorkers|maxCiFailureRetries|maxUnmergedPrRequeues|maxUnfinishedStarts|breakerMarker|circuit-breaker' "$pbts" &&
+    grep -qF 'maxLaunchesPerSweep' "$pbts" &&
+    grep -qF 'prReviewRerunCooldownMs' "$pbts" &&
+    grep -qF 'inspectCommitChecksForRecheck' "$pbts" &&
+    grep -qF 'preserveBlockedBacklog' "$pbts" &&
     grep -qE '^L-117	' "$ledger"; then
     echo true
   else

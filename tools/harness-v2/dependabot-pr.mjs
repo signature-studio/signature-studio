@@ -6,7 +6,6 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  AUTO_MERGE_LABEL,
   detectPrScope,
   isDependabotAllowedFiles,
   isDependabotPr,
@@ -14,8 +13,10 @@ import {
 import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN } from './constants.mjs';
 
 export const DEPENDABOT_RUN_RE = /^<!-- project-bridge:dependabot:(run|recheck) ([0-9a-f]{40}) -->$/i;
-export const PR_AUTO_MERGE_RECHECK_RE = /^<!-- project-bridge:auto-merge:recheck ([0-9a-f]{40}) -->$/i;
-export const PR_REVIEW_RERUN_RE = /^<!-- project-bridge:pr-review:rerun ([0-9a-f]{40}) -->$/i;
+export const PR_AUTO_MERGE_RECHECK_RE =
+  /^<!-- project-bridge:auto-merge:recheck pr=#([1-9][0-9]*) sha=([0-9a-f]{40}) -->$/i;
+export const PR_REVIEW_RERUN_RE =
+  /^<!-- project-bridge:pr-review:rerun pr=#([1-9][0-9]*) sha=([0-9a-f]{40}) -->$/i;
 const STACKED_BASE_REF_RE = /^agent\/issue-[1-9][0-9]*$/;
 
 export function parseDependabotTriggerComment(comment = {}) {
@@ -53,17 +54,37 @@ export function parsePrReviewTriggerComment(comment = {}) {
   if (String(comment?.user?.login ?? '') !== BRIDGE_BOT_LOGIN) {
     return { ok: false, reason: `untrusted comment author: ${String(comment?.user?.login ?? '')}` };
   }
-  if (comment?.user?.type && String(comment.user.type) !== 'Bot') {
-    return { ok: false, reason: `untrusted comment author type: ${String(comment.user.type)}` };
+  if (String(comment?.user?.type ?? '') !== 'Bot') {
+    return { ok: false, reason: `untrusted comment author type: ${String(comment?.user?.type ?? '')}` };
   }
   const body = String(comment?.body ?? '').trim();
   const recheck = PR_AUTO_MERGE_RECHECK_RE.exec(body);
   if (recheck) {
-    return { ok: true, kind: 'auto-merge-recheck', mode: 'recheck', headSha: recheck[1].toLowerCase() };
+    const prNumber = Number(recheck[1]);
+    if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+      return { ok: false, reason: `invalid PR number in marker: ${recheck[1]}` };
+    }
+    return {
+      ok: true,
+      kind: 'auto-merge-recheck',
+      mode: 'recheck',
+      prNumber,
+      headSha: recheck[2].toLowerCase(),
+    };
   }
   const rerun = PR_REVIEW_RERUN_RE.exec(body);
   if (rerun) {
-    return { ok: true, kind: 'pr-review-rerun', mode: 'run', headSha: rerun[1].toLowerCase() };
+    const prNumber = Number(rerun[1]);
+    if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+      return { ok: false, reason: `invalid PR number in marker: ${rerun[1]}` };
+    }
+    return {
+      ok: true,
+      kind: 'pr-review-rerun',
+      mode: 'run',
+      prNumber,
+      headSha: rerun[2].toLowerCase(),
+    };
   }
   return { ok: false, reason: 'comment body does not match pr-review trigger marker' };
 }
@@ -77,22 +98,34 @@ export function extractPrReviewEventTrigger(eventName, event = {}) {
   if (String(event?.action ?? '') !== 'created') {
     return { ok: false, reason: `unsupported action: ${String(event?.action ?? '')}` };
   }
-  if (!event?.issue?.pull_request) {
-    return { ok: false, reason: 'issue_comment is not on a pull request' };
+  if (event?.issue?.pull_request != null) {
+    return { ok: false, reason: 'issue_comment must be on linked issue, not pull request' };
   }
-  const prNumber = Number(event?.issue?.number);
-  if (!Number.isInteger(prNumber) || prNumber <= 0) {
-    return { ok: false, reason: `invalid PR number: ${String(event?.issue?.number ?? '')}` };
+  const issueNumber = Number(event?.issue?.number);
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+    return { ok: false, reason: `invalid issue number: ${String(event?.issue?.number ?? '')}` };
   }
   const parsed = parsePrReviewTriggerComment(event?.comment);
   if (!parsed.ok) return parsed;
-  return { ok: true, kind: parsed.kind, mode: parsed.mode, prNumber, expectedSha: parsed.headSha };
+  if (parsed.prNumber === issueNumber) {
+    return { ok: false, reason: `PR number cannot match linked issue number (#${issueNumber})` };
+  }
+  return {
+    ok: true,
+    kind: parsed.kind,
+    mode: parsed.mode,
+    issueNumber,
+    prNumber: parsed.prNumber,
+    expectedSha: parsed.headSha,
+  };
 }
 
 export function validatePrReviewCommentPayload({
   pr = {},
   repo = '',
   expectedSha = '',
+  expectedIssueNumber = null,
+  expectedPrNumber = null,
   mode = '',
   kind = '',
 } = {}) {
@@ -114,6 +147,13 @@ export function validatePrReviewCommentPayload({
   if (mode !== expectedMode) {
     return { ...baseFail, reason: `mode mismatch for ${kind}: ${String(mode)}` };
   }
+  const issueNum = Number(expectedIssueNumber);
+  if (!Number.isSafeInteger(issueNum) || issueNum <= 0) {
+    return { ...baseFail, reason: `invalid linked issue number: ${String(expectedIssueNumber ?? '')}` };
+  }
+  if (expectedPrNumber != null && Number(pr?.number) !== Number(expectedPrNumber)) {
+    return { ...baseFail, reason: `PR number mismatch (${String(pr?.number ?? '')} != ${String(expectedPrNumber)})` };
+  }
   if (String(pr?.state ?? '').toLowerCase() !== 'open') {
     return { ...baseFail, reason: `PR is not open (${String(pr?.state ?? '')})` };
   }
@@ -133,10 +173,10 @@ export function validatePrReviewCommentPayload({
   if (!/^[0-9a-f]{40}$/.test(actualSha) || actualSha !== targetSha) {
     return { ...baseFail, reason: `stale or mismatched head SHA (${actualSha} != ${targetSha})` };
   }
+  const expectedHeadRef = `agent/issue-${issueNum}`;
   const headRef = String(pr?.head?.ref ?? '');
-  const labels = new Set((pr?.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean));
-  if (!headRef.startsWith('agent/issue-') && !labels.has(AUTO_MERGE_LABEL)) {
-    return { ...baseFail, headSha: actualSha, reason: `PR is neither agent/issue-* nor labeled ${AUTO_MERGE_LABEL}` };
+  if (headRef !== expectedHeadRef) {
+    return { ...baseFail, headSha: actualSha, reason: `PR head ref mismatch (${headRef} != ${expectedHeadRef})` };
   }
   const baseRef = String(pr?.base?.ref ?? '');
   if (kind === 'auto-merge-recheck') {
@@ -341,6 +381,8 @@ function main(argv) {
       pr,
       repo,
       expectedSha: trigger.expectedSha,
+      expectedIssueNumber: trigger.issueNumber,
+      expectedPrNumber: trigger.prNumber,
       mode: trigger.mode,
       kind: trigger.kind,
     });
