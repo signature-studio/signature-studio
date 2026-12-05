@@ -62,7 +62,7 @@ windows/project/value	project	Project picker: change a value	the value changes	n
 windows/project/close	project	Project picker: close	the window is gone from the table	not covered: the Welcome window is not shown after the start
 windows/op/move	op	Window: move (drag the title)	the window's rectangle moves by the drag	drag the Settings window's title; the table's rectangle is read before and after
 windows/op/resize	op	Window: resize (drag an edge)	the height grows by the drag, the width stays	drag the Settings window's bottom edge; the table's rectangle is read
-windows/op/minimize	op	Window: minimize	the window is minimized	not covered: no minimize control is found in the window table or by a double click on the title
-windows/op/maximize	op	Window: maximize	the window fills the desk	not covered: a double click on the Settings title does not maximize it
+windows/op/minimize	op	Window: minimize	the window is minimized	the Piano roll's "—" button (the first from the right of its caption bar; its hint is "Captionize"): the window rolls up to its caption bar, and its rectangle is read before and after (2078 x 1662 to 392 x 31 at DPR 1). The taskbar's minimize is not used: the Settings window's caption has only "×"
+windows/op/maximize	op	Window: maximize	the window fills the desk	not covered: the caption's "□" (its hint is "Maximize / restore"; 30 px from the caption's right end at DPR 1) is found, but a click on it leaves the window's rectangle as it was (the Piano roll 2078 x 1662 after two clicks, and the Playlist and the Channel rack the same); a double click on the Settings title leaves its rectangle (668 x 900) too
 windows/op/close	op	Window: close (Escape)	the window is gone from the table	Escape on the Settings window and on the plugin list
 windows/op/f12	op	Window: F12 (close all)	only the main form is left in the table	F12 with the Settings window or the plugin list open
