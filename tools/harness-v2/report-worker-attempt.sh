@@ -109,8 +109,8 @@ report_select_failure() {
     (to_entries | map(select(.value.user.type == "Bot" and .value.user.login == "oc-bridge-for-signature-studio[bot]" and ((.value.body // "") | contains("<!-- project-bridge:run")))) | last | .key // -1) as $idx |
     if $idx >= 0 then .[($idx + 1):] else . end
   ' <<<"$comments_json")
-  if jq -e 'any(.[]; .user.type == "Bot" and ((.user.login == "oc-worker-for-signature-studio[bot]") or (.user.login == "oc-bridge-for-signature-studio[bot]")) and (((.body // "") | startswith("<!-- harness-v2:circuit-breaker -->")) or ((.body // "") | startswith("<!-- harness-v2:attempt:"))))' >/dev/null <<<"$post_trigger"; then
-    echo "report-worker-attempt: issue #$issue_num already has circuit-breaker or attempt marker after latest trigger; skipping fallback post" >&2
+  if jq -e 'any(.[]; .user.type == "Bot" and .user.login == "oc-worker-for-signature-studio[bot]" and ((.body // "") | startswith("<!-- harness-v2:attempt:")))' >/dev/null <<<"$post_trigger"; then
+    echo "report-worker-attempt: issue #$issue_num already has attempt marker after latest trigger; skipping fallback post" >&2
     return 0
   fi
   tier=$(jq -r '[.[] | select(.user.type == "Bot" and .user.login == "oc-worker-for-signature-studio[bot]" and ((.body // "") | startswith("<!-- harness-v2:status:in-progress -->"))) | (.body // "") | capture("tier[= ](?<t>primary|slow)").t] | last // "primary"' <<<"$post_trigger")

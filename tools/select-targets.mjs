@@ -57,7 +57,7 @@ export function isTriggerSuperseded(comments, triggerCommentId) {
     if (login === BRIDGE_BOT_LOGIN && (parseTriggerComment(c).ok || body.startsWith('<!-- harness-v2:circuit-breaker'))) {
       return true;
     }
-    if (login === WORKER_BOT_LOGIN && (body.startsWith('<!-- harness-v2:status:in-progress') || body.startsWith('<!-- harness-v2:circuit-breaker'))) {
+    if (login === WORKER_BOT_LOGIN && body.startsWith('<!-- harness-v2:status:in-progress')) {
       return true;
     }
   }

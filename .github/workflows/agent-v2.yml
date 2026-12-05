@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   select-and-route:
-    name: Select target, route model & check circuit breaker
+    name: Select target & route model (L-113/L-117)
     if: "github.event.issue.pull_request == null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- project-bridge:run')"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -37,7 +37,6 @@ jobs:
     outputs:
       claimed: ${{ steps.route.outputs.claimed }}
       routes: ${{ steps.route.outputs.routes }}
-      halted: ${{ steps.route.outputs.halted }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:

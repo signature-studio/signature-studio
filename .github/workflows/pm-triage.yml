@@ -1,5 +1,5 @@
 # Event-Driven PM Issue-Filing & Prerequisite Decomposition Workflow (zero schedule/dispatch/call/workflow_run)
-# - Triggered on issues:closed, unlinked merged pull_request:closed, or substantive circuit-breaker issue_comment (L-115).
+# - Triggered on issues:closed, unlinked merged pull_request:closed, or non-halting decompose-request issue_comment (L-115/L-117).
 # - Privilege-separated: untrusted `pm-plan` job runs sandboxed read-only OpenCode with ZERO GH_TOKEN / GH_APP_* secrets;
 #   isolated `pm-apply` job re-validates caps/schema/paths and files Task issues into Project #3 via App token.
 name: pm-triage
@@ -19,13 +19,13 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: "${{ (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:circuit-breaker -->') && !contains(github.event.comment.body, 'infra/open-pr failures') && format('pm-triage-breaker-{0}', github.event.issue.number)) || ((github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #'))) && 'pm-triage-singleton') || format('pm-triage-noop-{0}', github.run_id) }}"
+  group: "${{ (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:decompose-request -->') && format('pm-triage-decompose-{0}', github.event.issue.number)) || ((github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #'))) && 'pm-triage-singleton') || format('pm-triage-noop-{0}', github.run_id) }}"
   cancel-in-progress: false
 jobs:
   pm-plan:
     name: Event-Driven PM Plan (Isolated, Read-Only)
     if: >-
-      github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #')) || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:circuit-breaker -->') && !contains(github.event.comment.body, 'infra/open-pr failures'))
+      github.event_name == 'issues' || (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !startsWith(format('{0}', github.event.pull_request.head.ref), 'agent/issue-') && !contains(format('{0}', github.event.pull_request.body), 'closes #') && !contains(format('{0}', github.event.pull_request.body), 'fixes #') && !contains(format('{0}', github.event.pull_request.body), 'resolves #')) || (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && github.event.issue.state == 'open' && github.event.comment.user.login == 'oc-worker-for-signature-studio[bot]' && contains(github.event.comment.body, '<!-- harness-v2:decompose-request -->'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -61,7 +61,7 @@ jobs:
           trigger_pr=null; decompose=null
           if [ "$EVENT_NAME" = "issues" ]; then trigger="issue #$ISSUE_NUM closed: $ISSUE_TITLE"
           elif [ "$EVENT_NAME" = "issue_comment" ]; then
-            trigger="circuit-breaker on issue #$ISSUE_NUM: $ISSUE_TITLE"
+            trigger="decompose-request on issue #$ISSUE_NUM: $ISSUE_TITLE"
             decompose=$(node tools/harness-v2/pm-triage.mjs collect-decompose "$GH_REPO" "$ISSUE_NUM" "$GITHUB_EVENT_PATH")
           else
             trigger="PR #$PR_NUM merged: $PR_TITLE"
