@@ -1849,7 +1849,12 @@ test('project-bridge kill-switch KV: read-only GET /kill-switch, no POST /sweep,
   try {
     const calls = [];
     globalThis.fetch = mkBridgeFetch(calls, {
-      graphql: (q) => (q.includes('issue(number: $number)') ? gJson({ repository: { issue: mkBridgeNode({ number: 1596, status: 'In progress' }) } }) : emptySweepGql(q)),
+      graphql: (q) =>
+        q.includes('issue(number: $number)')
+          ? gJson({ repository: { issue: mkBridgeNode({ number: 1596, status: 'In progress' }) } })
+          : q.includes('node(id: $id)')
+            ? gJson({ node: mkBridgeNode({ number: 1597, status: 'In progress' }) })
+            : emptySweepGql(q),
     });
 
     kvValue = 'on';
@@ -1866,7 +1871,36 @@ test('project-bridge kill-switch KV: read-only GET /kill-switch, no POST /sweep,
 
     calls.length = 0;
     const failedRes = await sendKs('issue_comment', mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, '<!-- harness-v2:attempt:failed tier=primary stage=agent --> fail', { created_at: '2026-12-03T12:00:00Z' }));
-    assert.deepEqual([acts(failedRes)[0].status, acts(failedRes, 1)[0].reason, calls.some((c) => c.url.includes('/comments'))], ['In review', 'kill-switch', false]);
+    assert.deepEqual([acts(failedRes)[0].status, acts(failedRes, 1)[0].reason, calls.some((c) => c.url.includes('/comments'))], ['Ready', 'kill-switch', false]);
+
+    calls.length = 0;
+    const prOpenedRes = await sendKs('issue_comment', mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, '<!-- harness-v2:attempt:pr-opened pr=#99 --> opened', { created_at: '2026-12-03T12:01:00Z' }));
+    assert.deepEqual([acts(prOpenedRes)[0].status, acts(prOpenedRes)[1].reason, calls.some((c) => c.url.includes('/comments'))], ['In review', 'kill-switch', false]);
+
+    // Kill-switch attempt:failed with an open PR or null node stays In review; blocked In progress moves to Backlog; blocked Backlog stays Backlog
+    for (const [label, issueNode, openPrs, exp] of [
+      ['open-pr-stays-in-review', mkBridgeNode({ number: 1597, status: 'In progress' }), [{ number: 500, state: 'open', head: { ref: 'agent/issue-1597', repo: { full_name: REPO } } }], 'In review'],
+      ['null-issue-stays-in-review', null, [], 'In review'],
+      ['blocked-in-progress-to-backlog', mkBridgeNode({ number: 1597, status: 'In progress', blockedBy: [{ state: 'OPEN' }] }), [], 'Backlog'],
+      ['blocked-backlog-preserved', mkBridgeNode({ number: 1597, status: 'Backlog', blockedBy: [{ state: 'OPEN' }] }), [], 'blocked-backlog'],
+    ]) {
+      const c = [];
+      globalThis.fetch = mkBridgeFetch(c, {
+        rest: (u) => (u.includes('/pulls?state=open') ? Response.json(openPrs) : undefined),
+        graphql: (q) => (q.includes('node(id: $id)') ? gJson({ node: issueNode }) : undefined),
+      });
+      const r = await sendKs('issue_comment', mkCmtEv({ login: BC.workerBotLogin, type: 'Bot' }, '<!-- harness-v2:attempt:failed tier=primary stage=agent --> fail', { created_at: '2026-12-03T12:02:00Z' }));
+      assert.deepEqual([acts(r)[0].reason ?? acts(r)[0].status, acts(r, 1)[0].reason, c.some((x) => x.url.includes('/comments'))], [exp, 'kill-switch', false], label);
+    }
+
+    globalThis.fetch = mkBridgeFetch(calls, {
+      graphql: (q) =>
+        q.includes('issue(number: $number)')
+          ? gJson({ repository: { issue: mkBridgeNode({ number: 1596, status: 'In progress' }) } })
+          : q.includes('node(id: $id)')
+            ? gJson({ node: mkBridgeNode({ number: 1597, status: 'In progress' }) })
+            : emptySweepGql(q),
+    });
 
     calls.length = 0;
     const unmergedPr = mkPrEv('closed', 'agent/issue-1596', 'closed');

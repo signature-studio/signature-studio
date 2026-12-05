@@ -145,6 +145,7 @@ async function start(env, point, viewStart) {
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
     const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}`, browserContextId });
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
     const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     sid = attached.sessionId;

@@ -61,8 +61,10 @@ import {
 import { isValidBaseBranch, resolveBaseBranch } from '../tools/harness-v2/resolve-base-branch.mjs';
 import { CONFIG_PATH, DICT_PATH, PINNED_TEXTLINT_PACKAGES, filterDocTargets } from '../tools/harness-v2/doc-lint.mjs';
 import {
+  fetchActiveRuns,
   mapGraphqlIssueNode,
   mapGraphqlIssuesPages,
+  mergeActiveRuns,
   normalizeGraphqlAuthorLogin,
   reconcileState,
   selectMainPushRuns,
@@ -143,6 +145,7 @@ import {
   PM_MARKER,
   SHARED_HOT_FILES,
   VALID_SIZES,
+  addProjectItemIdempotent,
   applyPlan,
   attachLiveOpenBlockers,
   buildDecomposePrompt,
@@ -7629,4 +7632,156 @@ test('Wave 4A-1 (L-117): detectLayer strips Non-Goals, CI job log excerpts in ha
       `diff-review Rule 2 MUST block: ${label}`,
     );
   }
+});
+
+test('Wave 5: persistent-storage CDP guard across tools/, detectLayer JP headings, pm-triage addProjectItem idempotency, reconcile active runs', () => {
+  // 1. Every CDP browser-launching script in tools/ must grant persistent-storage before navigating
+  const toolsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools');
+  const walkMjs = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkMjs(full));
+      else if (ent.isFile() && ent.name.endsWith('.mjs')) out.push(full);
+    }
+    return out;
+  };
+  const checkedBrowserTools = [];
+  const missingPersistentStorage = [];
+  for (const full of walkMjs(toolsDir)) {
+    const rel = path.relative(path.resolve(toolsDir, '..'), full).replaceAll('\\', '/');
+    if (rel.includes('/test/') || rel.endsWith('/cdp.mjs')) continue;
+    const src = fs.readFileSync(full, 'utf8');
+    if (/Target\.createBrowserContext|await\s+launchChrome\s*\(/.test(src)) {
+      checkedBrowserTools.push(rel);
+      if (!(/Browser\.setPermission/.test(src) && /persistent-storage/.test(src))) {
+        missingPersistentStorage.push(rel);
+      }
+    }
+  }
+  assert.ok(checkedBrowserTools.length >= 22, `expected >=22 CDP tools scripts, saw ${checkedBrowserTools.length}`);
+  assert.deepEqual(
+    missingPersistentStorage,
+    [],
+    `CDP browser scripts missing Browser.setPermission('persistent-storage'): ${missingPersistentStorage.join(', ')}`,
+  );
+
+  // 2. detectLayer() excludes Japanese 非目標 / 制約 headings (e.g. ## 非目標・不変条件)
+  const jpHarnessTask = [
+    '## 目的',
+    'tools/harness-v2/pm-triage.mjs と spec/harness-v2.test.mjs のみを改善する。',
+    '',
+    '## 非目標・不変条件',
+    '- app/ や lift/ の製品コードは一切変更しない。',
+    '',
+    '## 制約',
+    '- lift/src/main.rs や app/src/main.ts へ互換シムを置かない。',
+  ].join('\n');
+  assert.equal(detectLayer({ title: 'pm-triage 改善', body: jpHarnessTask }), 'harness');
+  assert.equal(stripNonGoalsSections(jpHarnessTask).includes('lift/'), false);
+  assert.equal(
+    detectLayer({
+      title: 'エンジン修正',
+      body: '## 目的\nlift/ss-wasmgen/src/lib.rs を修正する。\n\n## 非目標\n- app/ は触らない。\n',
+    }),
+    'engine',
+  );
+  assert.equal(
+    detectLayer({
+      title: 'UI 修正',
+      body: '## 目的\napp/src/canvas.ts を修正する。\n\n## 制約\n- lift/ は触らない。\n',
+    }),
+    'app',
+  );
+
+  // 3. pm-triage addProjectItemIdempotent handles Project #3 auto-add race cleanly
+  assert.equal(
+    addProjectItemIdempotent('PVT_3', 'I_1', {
+      mutateAdd: () => 'PVTI_NEW',
+      queryProjectItems: () => {
+        throw new Error('should not query when mutateAdd succeeds');
+      },
+    }),
+    'PVTI_NEW',
+  );
+  assert.equal(
+    addProjectItemIdempotent('PVT_3', 'I_2', {
+      mutateAdd: () => {
+        throw new Error('Content already exists in this project');
+      },
+      queryProjectItems: () => [
+        { id: 'PVTI_OTHER', project: { id: 'PVT_99' } },
+        { id: 'PVTI_EXISTING', project: { id: 'PVT_3' } },
+      ],
+    }),
+    'PVTI_EXISTING',
+  );
+  assert.equal(
+    addProjectItemIdempotent('PVT_3', 'I_3', {
+      mutateAdd: () => {
+        const err = new Error('Command failed: gh api -X POST graphql');
+        err.stderr = 'gh: Content already exists in this project';
+        throw err;
+      },
+      queryProjectItems: () => [{ id: 'PVTI_FROM_STDERR', project: { id: 'PVT_3' } }],
+    }),
+    'PVTI_FROM_STDERR',
+  );
+  assert.throws(
+    () =>
+      addProjectItemIdempotent('PVT_3', 'I_4', {
+        mutateAdd: () => {
+          throw new Error('502 Bad Gateway');
+        },
+        queryProjectItems: () => {
+          throw new Error('should not query on unrelated error');
+        },
+      }),
+    /502 Bad Gateway/,
+  );
+  assert.throws(
+    () =>
+      addProjectItemIdempotent('PVT_3', 'I_5', {
+        mutateAdd: () => {
+          throw new Error('Content already exists in this project');
+        },
+        queryProjectItems: () => [{ id: 'PVTI_OTHER', project: { id: 'PVT_99' } }],
+      }),
+    /already exists in this project/i,
+  );
+
+  // 4. reconcile.mjs queries --status in_progress and --status queued (--limit 100) and deduplicates active runs
+  const ghCalls = [];
+  const merged = fetchActiveRuns('signature-studio/signature-studio', (args) => {
+    ghCalls.push(args);
+    const statusIdx = args.indexOf('--status');
+    const st = statusIdx >= 0 ? args[statusIdx + 1] : '';
+    if (st === 'in_progress') {
+      return [
+        { databaseId: 101, workflowName: 'agent-v2', displayTitle: 'Issue #1', status: 'in_progress' },
+        { databaseId: 102, workflowName: 'app-ci', displayTitle: 'PR #2', status: 'in_progress' },
+      ];
+    }
+    if (st === 'queued') {
+      return [
+        { databaseId: 102, workflowName: 'app-ci', displayTitle: 'PR #2', status: 'queued' },
+        { databaseId: 103, workflowName: 'agent-v2', displayTitle: 'Issue #3', status: 'queued' },
+      ];
+    }
+    return [];
+  });
+  assert.equal(ghCalls.length, 2);
+  assert.ok(ghCalls.some((a) => a.includes('--status') && a.includes('in_progress') && a.includes('100')));
+  assert.ok(ghCalls.some((a) => a.includes('--status') && a.includes('queued') && a.includes('100')));
+  assert.deepEqual(
+    merged.map((r) => r.databaseId),
+    [101, 102, 103],
+  );
+  assert.deepEqual(
+    mergeActiveRuns(
+      [{ databaseId: 201, status: 'completed' }, { databaseId: 202, status: 'in_progress' }],
+      [{ databaseId: 202, status: 'queued' }, { databaseId: 203, status: 'queued' }],
+    ).map((r) => r.databaseId),
+    [202, 203],
+  );
 });

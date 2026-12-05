@@ -265,6 +265,7 @@ async function boot(dpr, port) {
   const cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
   await cdp.opened;
   const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
+  await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}`, browserContextId });
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const b = new Boot(cdp, sessionId);

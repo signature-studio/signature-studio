@@ -759,6 +759,7 @@ async function session(bundleDir, port, shots, out, repoRoot, mode) {
       cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
       await cdp.opened;
       const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
+      await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin, browserContextId });
       const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
       const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
       await cdp.send('Browser.grantPermissions', { browserContextId, origin, permissions: PERMISSIONS });

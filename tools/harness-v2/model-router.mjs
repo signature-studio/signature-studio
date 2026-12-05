@@ -580,7 +580,7 @@ export function extractFailedSummaries(comments = []) {
 }
 
 const NON_GOALS_HEADING_RE =
-  /^(?:\d+[.)]\s*)?(?:non[- ]?goals?|out[- ]?of[- ]?scope|not[- ]?in[- ]?scope|invariants?|対象外|非対象|スコープ外|やらないこと|不変条件)(?:$|\s*(?:[/&・、,+|(:（—–-]|\band\b))/i;
+  /^(?:\d+[.)]\s*)?(?:non[- ]?goals?|out[- ]?of[- ]?scope|not[- ]?in[- ]?scope|invariants?|対象外|非対象|非目標|スコープ外|やらないこと|不変条件|制約)(?:$|\s*(?:[/&・、,+|(:（—–-]|\band\b))/i;
 
 export function stripNonGoalsSections(body = '') {
   const lines = String(body ?? '').split(/\r?\n/);
