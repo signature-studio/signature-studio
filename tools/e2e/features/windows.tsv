@@ -52,10 +52,10 @@ windows/browser/tab-8	browser	Browser tab 8	the tab strip's picture changes when
 windows/browser/search	browser	Browser: search (type a text)	the list is narrowed	not covered: the Browser's list is not drawn (the web view is not in the runtime)
 windows/browser/preview	browser	Browser: preview (a sound)	a preview starts	not covered: the list is not drawn (the web view is not in the runtime); the sound is checked in #1491
 windows/event/open	event	Event editor: open	the Event editor (TEventEditForm) is in the table	F7 (the piano roll is the event editor's window)
-windows/event/value	event	Event editor: change a value	the value changes	not covered: the value's place is not identified
-windows/event/close	event	Event editor: close	the window is gone from the table	not covered as the event editor's own close (the piano roll's close is covered)
+windows/event/value	event	Event editor: change a value	the value changes	the wheel over the Piano roll (the Event editor's window): 15 notches to one end, then 3 back; the Piano roll's picture changes (its view moves); the picture is still before the wheel
+windows/event/close	event	Event editor: close	the window is gone from the table	the close button at the right end of the Piano roll's caption bar (a TNewCaption child, 98 % of its width, the middle of its height); the child is read from the table
 windows/plugin/open	plugin	Plugin picker: open (F8)	the plugin list (TPlugListForm) is in the table	F8; the window is read from the table
-windows/plugin/value	plugin	Plugin picker: change a value	the value changes	not covered: the list's rows are not read
+windows/plugin/value	plugin	Plugin picker: change a value	the value changes	ArrowDown in the plugin list (F8): the list's picture changes (its selected row moves); the picture is still before the key
 windows/plugin/close	plugin	Plugin picker: close	the window is gone from the table	Escape
 windows/project/open	project	Project picker: open	the project picker is shown	not covered: the project picker is the Welcome window, shown only at the start
 windows/project/value	project	Project picker: change a value	the value changes	not covered: the Welcome window is not shown after the start

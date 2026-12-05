@@ -5,6 +5,7 @@ import { absoluteRect, childrenOfClass } from './dump.mjs';
 import { closeNew, newWindows, openLids, pixelHashRegion, waitGone, windowTable } from './common.mjs';
 import { sleep } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
+import { ensurePianoRoll, pianoRollCentre, wheelAt } from './input.mjs';
 
 export const RACK = 'TStepSeqForm';
 export const PLAYLIST = 'TEventEditForm';
@@ -14,7 +15,7 @@ export const SETTINGS = 'TMIDIForm';
 export const PLUGIN_LIST = 'TPlugListForm';
 
 /** the keys, as Guest.key takes them (code, key, Windows virtual key) */
-export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27] };
+export const KEYS = { F6: ['F6', 'F6', 117], F7: ['F7', 'F7', 118], F8: ['F8', 'F8', 119], F10: ['F10', 'F10', 121], F11: ['F11', 'F11', 122], F12: ['F12', 'F12', 123], Escape: ['Escape', 'Escape', 27], ArrowDown: ['ArrowDown', 'ArrowDown', 40] };
 
 const rect = (x, y, w, h) => ({ x, y, w, h });
 export { rect };
@@ -60,6 +61,20 @@ export async function rackBack(guest) {
 export async function childTexts(guest, cls, prefix) {
   const t = await windowTable(guest);
   return childrenOfClass(t, [cls]).filter((c) => c.text.startsWith(prefix)).map((c) => ({ lid: c.lid, text: c.text, vis: c.vis, w: c.w, h: c.h }));
+}
+
+/**
+ * waits until the child window with this lid is gone from the window table's children (waitGone reads the top level only, so it never sees a child): the table is
+ * read every 200 ms, for up to `ms`. True when it is gone.
+ */
+export async function waitChildGone(guest, lid, ms) {
+  const t0 = Date.now();
+  for (;;) {
+    const t = await windowTable(guest);
+    if (!t.children.some((c) => c.lid === lid)) return true;
+    if (Date.now() - t0 >= ms) return false;
+    await sleep(200);
+  }
 }
 
 /**
@@ -415,4 +430,74 @@ export async function reopenSettings(guest) {
   const b = await settingsOpen(guest, 'F10');
   const ok = a.ok === true && b.ok === true;
   return done(ok, { closed: a.results, opened: b.results }, [...a.notes, ...b.notes]);
+}
+
+/**
+ * the Event editor (the Piano roll, TEventEditForm): a wheel over it moves its view, so its picture changes. The wheel goes 15 notches to one end first, so that the
+ * 3 notches back have room to move (the Piano roll may be left at the end of its range by an earlier scenario). Its picture is read twice before the wheel (it must be
+ * still: an animation would change it by itself). Escape closes it.
+ */
+export async function eventValue(guest) {
+  await selectChannel(guest, 0);
+  const pr = await pianoRollCentre(guest);
+  if (!pr) return done(false, {}, ['no Piano roll (F7)']);
+  await wheelAt(guest, pr.x, pr.y, 15, 0, -120);
+  await sleep(800);
+  const h0 = await hash(guest, pr.rect);
+  await sleep(600);
+  const still = (await hash(guest, pr.rect)) === h0;
+  await wheelAt(guest, pr.x, pr.y, 3, 0, 120);
+  await sleep(1000);
+  const h1 = await hash(guest, pr.rect);
+  await guest.focusDesktop();
+  await guest.escape();
+  await sleep(800);
+  const changed = still && h0 !== h1;
+  return done(changed, { still, changed, point: { x: pr.x, y: pr.y } }, [`event editor (Piano roll) wheel: picture still ${still}, changed by the wheel ${changed}`]);
+}
+
+/**
+ * the Event editor (the Piano roll) closed by its own close button: the one at the right end of its caption bar (a TNewCaption child; the buttons sit at 88-100 %
+ * of the caption's width, the close is the last one). The Piano roll is gone from the table after the click.
+ */
+export async function eventClose(guest) {
+  await selectChannel(guest, 0);
+  await ensurePianoRoll(guest);
+  const t = await windowTable(guest);
+  const pr = childrenOfClass(t, [PLAYLIST]).find((x) => x.vis && /^Piano roll/.test(x.text ?? '')) ?? null;
+  const cap = pr ? childrenOfClass(t, ['TNewCaption']).find((x) => x.vis && x.parent === pr.lid && x.w > 10 && x.h > 6) ?? null : null;
+  if (!pr || !cap) {
+    if (pr) { await guest.focusDesktop(); await guest.escape(); }
+    return done(false, { piano: !!pr, caption: !!cap }, [`event editor close: Piano roll ${pr ? 'shown' : 'not shown'}, caption bar ${cap ? 'found' : 'not found'}`]);
+  }
+  const r = absoluteRect(t, cap.lid);
+  const x = r.x + r.w * 0.98, y = r.y + r.h * 0.5;
+  await guest.click(x, y);
+  const gone = await waitChildGone(guest, pr.lid, 10000);
+  return done(gone, { lid: pr.lid, point: { x, y }, gone }, [`event editor (Piano roll) closed by its close button at ${Math.round(x)},${Math.round(y)}: ${gone}`]);
+}
+
+/**
+ * the plugin list (F8, TPlugListForm): ArrowDown moves its selected row, so the list's picture changes. Its picture is read twice before the key (it must be still: a
+ * caret or an animation would change it by itself). Escape closes the list.
+ */
+export async function pluginValue(guest) {
+  const base = await openLids(guest);
+  await press(guest, 'F8', 1500);
+  const { others } = await newWindows(guest, base);
+  const w = others.find((x) => x.cls === PLUGIN_LIST) ?? null;
+  if (!w) {
+    const left = await closeNew(guest, base);
+    return done(false, { left: left.length }, ['F8: no plugin list']);
+  }
+  const area = rect(w.x, w.y, w.w, w.h);
+  const h0 = await hash(guest, area);
+  await sleep(600);
+  const still = (await hash(guest, area)) === h0;
+  await guest.key(...KEYS.ArrowDown);
+  await sleep(800);
+  const h1 = await hash(guest, area);
+  const left = await closeNew(guest, base);
+  const changed = still && h1 !== h0;
+  return done(changed && left.length === 0, { still, changed }, [`plugin list: picture still ${still}, changed by ArrowDown ${changed}`]);
 }
