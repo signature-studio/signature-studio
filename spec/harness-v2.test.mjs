@@ -90,6 +90,7 @@ import {
   CHECK_VERIFY_DEPENDABOT_ENGINE,
   ENGINE_E2E_CHECKS,
   FAST_SETTLING_CHECKS,
+  MERGE_CONFLICT_DEDUPE_WINDOW_MS,
   REVIEW_BOT_LOGIN,
   buildMergeCommandArgs,
   dependabotExternalWorkflows,
@@ -97,15 +98,19 @@ import {
   evaluateAutoMerge,
   executeMergeWithRetry,
   extractEnforcedBranchChecks,
+  extractWorkerIssueNumber,
   filterDependabotExternalRuns,
   isCancelledMatrixPlaceholderCheck,
   isCodeQlCheck,
+  isConflictingPr,
   isDependabotAllowedFiles,
   isDependabotPr,
   isFastSettlingWait,
   isNonBlockingPreviewCheck,
   isTrustedHumanActor,
+  isUnknownMergeability,
   matchesDependabotRunTitle,
+  notifyMergeConflict,
   runCheckAndMerge,
   selectDependabotExternalRunJobs,
   summarizeReviews,
@@ -7768,20 +7773,384 @@ test('Wave 5: persistent-storage CDP guard across tools/, detectLayer JP heading
         { databaseId: 103, workflowName: 'agent-v2', displayTitle: 'Issue #3', status: 'queued' },
       ];
     }
+    if (st === 'pending') {
+      return [
+        { databaseId: 103, workflowName: 'agent-v2', displayTitle: 'Issue #3', status: 'pending' },
+        { databaseId: 104, workflowName: 'app-ci', displayTitle: 'PR #4', status: 'pending' },
+      ];
+    }
     return [];
   });
-  assert.equal(ghCalls.length, 2);
+  assert.equal(ghCalls.length, 3);
   assert.ok(ghCalls.some((a) => a.includes('--status') && a.includes('in_progress') && a.includes('100')));
   assert.ok(ghCalls.some((a) => a.includes('--status') && a.includes('queued') && a.includes('100')));
+  assert.ok(ghCalls.some((a) => a.includes('--status') && a.includes('pending') && a.includes('100')));
   assert.deepEqual(
     merged.map((r) => r.databaseId),
-    [101, 102, 103],
+    [101, 102, 103, 104],
   );
   assert.deepEqual(
     mergeActiveRuns(
       [{ databaseId: 201, status: 'completed' }, { databaseId: 202, status: 'in_progress' }],
-      [{ databaseId: 202, status: 'queued' }, { databaseId: 203, status: 'queued' }],
+      [{ databaseId: 202, status: 'queued' }, { databaseId: 203, status: 'pending' }],
     ).map((r) => r.databaseId),
     [202, 203],
   );
+});
+
+test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unbounded --area accept guard, JP と/および headings', () => {
+  const repoFull = 'signature-studio/signature-studio';
+  const sha = 'a'.repeat(40);
+  const enforced = {
+    requiredContexts: new Set(['Merge Gate (app-ci)']),
+    hasMergeQueue: true,
+    hasCodeScanningCodeQl: true,
+  };
+  const baseWorkerPr = {
+    number: 1670,
+    state: 'open',
+    draft: false,
+    base: { ref: 'main', repo: { full_name: repoFull } },
+    head: { ref: 'agent/issue-1669', sha, repo: { full_name: repoFull } },
+    user: { login: WORKER_BOT_LOGIN },
+    labels: [],
+    mergeQueueEntry: null,
+  };
+  const greenFiles = [{ filename: 'tools/e2e/test/coverage.test.mjs' }];
+  const greenReviews = [{ user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, state: 'APPROVED', commit_id: sha }];
+  const greenChecks = [
+    { name: CHECK_TIER0, status: 'completed', conclusion: 'success' },
+    { name: CHECK_LLM_REVIEW, status: 'completed', conclusion: 'success' },
+    { name: 'Merge Gate (app-ci)', status: 'completed', conclusion: 'success' },
+    { name: 'CodeQL', status: 'completed', conclusion: 'success' },
+    ...APP_E2E_CHECKS.map((name) => ({ name, status: 'completed', conclusion: 'success' })),
+  ];
+
+  // 1a. isConflictingPr & isUnknownMergeability helpers (REST + GraphQL + undefined backward-safe)
+  assert.equal(isConflictingPr({}), false);
+  assert.equal(isUnknownMergeability({}), false);
+  assert.equal(isConflictingPr({ mergeable: false }), true);
+  assert.equal(isConflictingPr({ mergeable_state: 'dirty' }), true);
+  assert.equal(isConflictingPr({ mergeable: 'CONFLICTING' }), true);
+  assert.equal(isConflictingPr({ mergeStateStatus: 'DIRTY' }), true);
+  assert.equal(isUnknownMergeability({ mergeable: null }), true);
+  assert.equal(isUnknownMergeability({ mergeable_state: 'unknown' }), true);
+  assert.equal(isUnknownMergeability({ mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }), true);
+  assert.equal(isUnknownMergeability({ mergeable: null, mergeStateStatus: 'DIRTY' }), false);
+  assert.equal(extractWorkerIssueNumber('agent/issue-1669'), 1669);
+  assert.equal(extractWorkerIssueNumber('dependabot/npm/vite'), null);
+
+  // 1b. evaluateAutoMerge: UNKNOWN mergeability waits via fast-settling poll; DIRTY worker PR emits merge-conflict (even with pending CodeQL)
+  const unknownDec = evaluateAutoMerge({
+    pr: { ...baseWorkerPr, mergeable: null, mergeable_state: 'unknown' },
+    files: greenFiles,
+    reviews: greenReviews,
+    checkRuns: greenChecks,
+    enforcedChecks: enforced,
+  });
+  assert.equal(unknownDec.action, 'wait');
+  assert.equal(unknownDec.waitKind, 'mergeable');
+  assert.equal(isFastSettlingWait(unknownDec), true);
+  assert.equal(buildMergeCommandArgs({ prNum: 1670, repo: repoFull, headSha: sha, action: unknownDec.action, hasMergeQueue: true }), null);
+
+  for (const [label, checks] of [
+    ['all-green-dirty', greenChecks],
+    ['pending-codeql-dirty', greenChecks.filter((c) => c.name !== 'CodeQL')],
+  ]) {
+    const dirtyDec = evaluateAutoMerge({
+      pr: { ...baseWorkerPr, mergeable: false, mergeable_state: 'dirty' },
+      files: greenFiles,
+      reviews: greenReviews,
+      checkRuns: checks,
+      enforcedChecks: enforced,
+    });
+    assert.equal(dirtyDec.action, 'merge-conflict', label);
+    assert.equal(dirtyDec.issueNumber, 1669, label);
+    assert.equal(dirtyDec.prNumber, 1670, label);
+    assert.equal(buildMergeCommandArgs({ prNum: 1670, repo: repoFull, headSha: sha, action: dirtyDec.action, hasMergeQueue: true }), null, label);
+  }
+
+  // Non-worker DIRTY PR blocks instead of arming --auto; worker PR with CHANGES_REQUESTED stays blocked (no collision with review-fix)
+  const nonWorkerDirty = evaluateAutoMerge({
+    pr: { ...baseWorkerPr, head: { ref: 'feature/x', sha, repo: { full_name: repoFull } }, user: { login: 'pycabbage' }, labels: [{ name: 'auto-merge' }], mergeable: false, mergeable_state: 'dirty' },
+    files: greenFiles,
+    reviews: greenReviews,
+    checkRuns: greenChecks,
+    enforcedChecks: enforced,
+  });
+  assert.equal(nonWorkerDirty.action, 'block');
+  const changesReqDirty = evaluateAutoMerge({
+    pr: { ...baseWorkerPr, mergeable: false, mergeable_state: 'dirty' },
+    files: greenFiles,
+    reviews: [{ user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, state: 'CHANGES_REQUESTED', commit_id: sha }],
+    checkRuns: greenChecks,
+    enforcedChecks: enforced,
+  });
+  assert.equal(changesReqDirty.action, 'block');
+
+  // 1c. notifyMergeConflict: posts exact Rule 12 marker, dedupes within 15m for same SHA, re-posts after >15m or new SHA
+  const nowMs = Date.parse('2026-12-06T00:30:00Z');
+  const postedBodies = [];
+  const mkNotifExec = (existingComments) => (args) => {
+    if (args[0] === 'api' && args.some((a) => String(a).includes('/issues/1669/comments'))) {
+      return JSON.stringify([existingComments]);
+    }
+    if (args[0] === 'issue' && args[1] === 'comment') {
+      postedBodies.push(args[args.indexOf('--body') + 1]);
+      return '';
+    }
+    throw new Error(`unexpected gh args: ${args.join(' ')}`);
+  };
+
+  const firstNotif = notifyMergeConflict({ repo: repoFull, issueNumber: 1669, prNum: 1670, headSha: sha, execGh: mkNotifExec([]), nowMs });
+  assert.equal(firstNotif.notified, true);
+  assert.equal(postedBodies.length, 1);
+  assert.ok(postedBodies[0].startsWith('<!-- harness-v2:restack-conflict pr=#1670 -->'));
+  assert.ok(postedBodies[0].includes(sha.slice(0, 12)));
+
+  // Recent duplicate within 15m from oc-worker -> deduped
+  const dedupedNotif = notifyMergeConflict({
+    repo: repoFull,
+    issueNumber: 1669,
+    prNum: 1670,
+    headSha: sha,
+    execGh: mkNotifExec([
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: postedBodies[0], created_at: new Date(nowMs - 5 * 60_000).toISOString() },
+    ]),
+    nowMs,
+  });
+  assert.equal(dedupedNotif.notified, false);
+  assert.equal(dedupedNotif.reason, 'recent-conflict-notified');
+  assert.equal(postedBodies.length, 1);
+
+  // Older than 15m (e.g., posted during kill-switch pause) -> re-posts cleanly
+  const expiredNotif = notifyMergeConflict({
+    repo: repoFull,
+    issueNumber: 1669,
+    prNum: 1670,
+    headSha: sha,
+    execGh: mkNotifExec([
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: postedBodies[0], created_at: new Date(nowMs - MERGE_CONFLICT_DEDUPE_WINDOW_MS - 1000).toISOString() },
+    ]),
+    nowMs,
+  });
+  assert.equal(expiredNotif.notified, true);
+  assert.equal(postedBodies.length, 2);
+
+  // Different SHA or non-worker comment -> not deduped
+  const diffShaNotif = notifyMergeConflict({
+    repo: repoFull,
+    issueNumber: 1669,
+    prNum: 1670,
+    headSha: 'b'.repeat(40),
+    execGh: mkNotifExec([
+      { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: postedBodies[0], created_at: new Date(nowMs - 60_000).toISOString() },
+      { user: { type: 'User', login: 'external' }, body: `<!-- harness-v2:restack-conflict pr=#1670 --> head \`${'b'.repeat(12)}\``, created_at: new Date(nowMs - 30_000).toISOString() },
+    ]),
+    nowMs,
+  });
+  assert.equal(diffShaNotif.notified, true);
+  assert.equal(postedBodies.length, 3);
+
+  // 1d. runCheckAndMerge polls UNKNOWN -> DIRTY, posts restack-conflict, NEVER runs gh pr merge
+  let evalCalls = 0;
+  let clock = nowMs;
+  const checkAndMergeGhCalls = [];
+  const cmRes = runCheckAndMerge({
+    repo: repoFull,
+    prNum: 1670,
+    headSha: sha,
+    evaluate: () => {
+      evalCalls++;
+      if (evalCalls === 1) return { decision: unknownDec, mergeArgs: null };
+      return {
+        decision: { action: 'merge-conflict', issueNumber: 1669, prNumber: 1670, headSha: sha, reason: 'DIRTY' },
+        mergeArgs: null,
+      };
+    },
+    execGh: (args) => {
+      checkAndMergeGhCalls.push(args);
+      if (args[0] === 'api' && args.some((a) => String(a).includes('/issues/1669/comments'))) return JSON.stringify([[]]);
+      if (args[0] === 'issue' && args[1] === 'comment') return '';
+      throw new Error(`unexpected merge or gh call: ${args.join(' ')}`);
+    },
+    sleepFn: (ms) => {
+      clock += ms;
+    },
+    nowFn: () => clock,
+    pollDelaysMs: [1000],
+  });
+  assert.equal(cmRes.polls, 2);
+  assert.equal(cmRes.mergeOutcome, null);
+  assert.equal(cmRes.conflictNotification?.notified, true);
+  assert.equal(checkAndMergeGhCalls.some((a) => a[0] === 'pr' && a[1] === 'merge'), false);
+
+  // 1e. restack-open-prs: selects armed DIRTY/UNKNOWN PRs (skips armed MERGEABLE), polls UNKNOWN -> DIRTY, and self-heals PR #1670
+  const openPrs = [
+    { number: 1670, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-1669', headRefOid: sha, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN', headRepository: { nameWithOwner: repoFull }, baseRepository: { nameWithOwner: repoFull }, mergeQueueEntry: null, autoMergeRequest: { enabledAt: '2026-12-05T15:26:18Z' } },
+    { number: 1671, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-1668', headRefOid: sha, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', headRepository: { nameWithOwner: repoFull }, baseRepository: { nameWithOwner: repoFull }, mergeQueueEntry: null, autoMergeRequest: { enabledAt: '2026-12-05T15:26:18Z' } },
+    { number: 1672, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-1667', headRefOid: sha, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN', headRepository: { nameWithOwner: repoFull }, baseRepository: { nameWithOwner: repoFull }, mergeQueueEntry: null, autoMergeRequest: { enabledAt: '2026-12-05T15:26:18Z' } },
+  ];
+  const selectedCands = selectMergeReadyCandidates({ repo: repoFull, openPrs });
+  assert.deepEqual(selectedCands.map((c) => c.number), [1670, 1672]);
+
+  let pr1670Gets = 0;
+  let pr1672Gets = 0;
+  const restackComments = [];
+  const restackMerges = [];
+  const restackResults = enqueueMergeReadyPrs({
+    repo: repoFull,
+    openPrs,
+    enforcedChecks: enforced,
+    sleepFn: () => {},
+    mergeablePollDelaysMs: [10, 10],
+    nowMs,
+    execGh: (args) => {
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        restackMerges.push(args);
+        return '';
+      }
+      if (args[0] === 'issue' && args[1] === 'comment') {
+        restackComments.push({ issue: args[2], body: args[args.indexOf('--body') + 1] });
+        return '';
+      }
+      const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (p === `repos/${repoFull}/pulls/1670`) {
+        pr1670Gets++;
+        return JSON.stringify({
+          ...baseWorkerPr,
+          auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+          mergeable: pr1670Gets === 1 ? null : false,
+          mergeable_state: pr1670Gets === 1 ? 'unknown' : 'dirty',
+        });
+      }
+      if (p === `repos/${repoFull}/pulls/1672`) {
+        pr1672Gets++;
+        return JSON.stringify({
+          ...baseWorkerPr,
+          number: 1672,
+          head: { ref: 'agent/issue-1667', sha, repo: { full_name: repoFull } },
+          auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } },
+          mergeable: pr1672Gets === 1 ? null : true,
+          mergeable_state: pr1672Gets === 1 ? 'unknown' : 'clean',
+        });
+      }
+      if (p.includes('/files')) return JSON.stringify([greenFiles]);
+      if (p.includes('/reviews')) return JSON.stringify([greenReviews]);
+      if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: greenChecks }]);
+      if (p.includes('/comments')) return JSON.stringify([[]]);
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      throw new Error(`unexpected restack gh call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(restackMerges.length, 0);
+  assert.equal(restackComments.length, 1);
+  assert.equal(restackComments[0].issue, '1669');
+  assert.ok(restackComments[0].body.startsWith('<!-- harness-v2:restack-conflict pr=#1670 -->'));
+  assert.deepEqual(
+    restackResults.map((r) => [r.number, r.status]),
+    [
+      [1670, 'conflict-notified'],
+      [1672, 'skip'],
+    ],
+  );
+
+  // Armed DIRTY PR with a pending non-CodeQL check still self-heals via isStuckArmedConflict, while mergeQueueEntry lookup failure fails closed
+  const armedDirtyPr = [
+    { number: 1670, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-1669', headRefOid: sha, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', headRepository: { nameWithOwner: repoFull }, baseRepository: { nameWithOwner: repoFull }, mergeQueueEntry: null, autoMergeRequest: { enabledAt: '2026-12-05T15:26:18Z' } },
+  ];
+  const pendingCheckNotifs = [];
+  const pendingCheckRes = enqueueMergeReadyPrs({
+    repo: repoFull,
+    openPrs: armedDirtyPr,
+    enforcedChecks: enforced,
+    sleepFn: () => {},
+    mergeablePollDelaysMs: [],
+    nowMs,
+    execGh: (args) => {
+      if (args[0] === 'issue' && args[1] === 'comment') {
+        pendingCheckNotifs.push(args[args.indexOf('--body') + 1]);
+        return '';
+      }
+      const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (p === `repos/${repoFull}/pulls/1670`) {
+        const { mergeQueueEntry: _omitted, ...restPr } = baseWorkerPr;
+        return JSON.stringify({ ...restPr, auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } }, mergeable: false, mergeable_state: 'dirty' });
+      }
+      if (p.includes('/files')) return JSON.stringify([greenFiles]);
+      if (p.includes('/reviews')) return JSON.stringify([greenReviews]);
+      if (p.includes('/check-runs')) {
+        return JSON.stringify([{ check_runs: [{ name: CHECK_TIER0, status: 'in_progress', conclusion: null }] }]);
+      }
+      if (p.includes('/comments')) return JSON.stringify([[]]);
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      throw new Error(`unexpected gh call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(pendingCheckNotifs.length, 1);
+  assert.equal(pendingCheckRes[0].status, 'conflict-notified');
+
+  const lookupFailNotifs = [];
+  const lookupFailRes = enqueueMergeReadyPrs({
+    repo: repoFull,
+    openPrs: armedDirtyPr,
+    enforcedChecks: enforced,
+    sleepFn: () => {},
+    mergeablePollDelaysMs: [],
+    nowMs,
+    execGh: (args) => {
+      if (args[0] === 'issue' && args[1] === 'comment') {
+        lookupFailNotifs.push(args);
+        return '';
+      }
+      const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (p === `repos/${repoFull}/pulls/1670`) {
+        const { mergeQueueEntry: _omitted, ...restPr } = baseWorkerPr;
+        return JSON.stringify({ ...restPr, auto_merge: { enabled_by: { login: WORKER_BOT_LOGIN } }, mergeable: false, mergeable_state: 'dirty' });
+      }
+      if (p.includes('/files')) return JSON.stringify([greenFiles]);
+      if (p.includes('/reviews')) return JSON.stringify([greenReviews]);
+      if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: greenChecks }]);
+      if (args[0] === 'api' && args[1] === 'graphql') throw new Error('502 graphql unavailable');
+      throw new Error(`unexpected gh call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(lookupFailNotifs.length, 0);
+  assert.equal(lookupFailRes[0].status, 'wait');
+
+  // 2. pm-triage.mjs rejects unbounded full-area tools/e2e/run --area without --only or --list
+  for (const bad of [
+    'node tools/e2e/run.mjs --area audio --displays 4k-dpr1',
+    'bash tools/e2e/run.sh --area=menus --displays 4k-dpr1',
+    'node ./tools/e2e/run.mjs --area plugins --only',
+    'node tools/e2e/run.mjs --area audio --only --displays 4k-dpr1',
+    'npm run build --prefix app && node tools/e2e/run.mjs --area audio',
+  ]) {
+    const res = validateAcceptCommand(bad);
+    assert.equal(res.ok, false, `must reject unbounded --area accept: ${bad}`);
+    assert.match(res.reason, /--area.*--only/i);
+  }
+  for (const good of [
+    'node tools/e2e/run.mjs --area audio --only audio/quanta-while-open-5s --displays 4k-dpr1',
+    'bash tools/e2e/run.sh --area=audio --only=audio/a,audio/b --displays 4k-dpr1',
+    'node tools/e2e/run.mjs --area audio --list',
+    'node tools/e2e/run.mjs --only audio/quanta-while-open-5s --displays 4k-dpr1',
+    'node --test tools/e2e/test/coverage.test.mjs',
+  ]) {
+    const res = validateAcceptCommand(good);
+    assert.equal(res.ok, true, `must accept bounded command: ${good} (${res.reason ?? ''})`);
+  }
+  assert.match(buildPmPrompt({ agentsMd: '', planMd: '', instructionsTail: '', snapshot: {} }), /--only/);
+  assert.match(buildDecomposePrompt({ agentsMd: '', planMd: '', instructionsTail: '', snapshot: { decomposeTarget: { number: 1654, title: 'x', body: 'y', comments: [] } } }), /--only/);
+
+  // 3. model-router.mjs strips Japanese conjunction headings (e.g. #1666 ## 非目標と不変条件)
+  for (const heading of ['## 非目標と不変条件', '## 非目標および制約', '## 制約及び対象外']) {
+    const body = `## 目的\ntools/e2e/test/coverage.test.mjs を更新する。\n\n${heading}\n- lift/ や app/ の製品コードは変更しない。\n`;
+    assert.equal(detectLayer({ title: 'E2E 網羅', body }), 'harness', heading);
+    assert.equal(stripNonGoalsSections(body).includes('lift/'), false, heading);
+  }
 });

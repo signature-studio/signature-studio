@@ -804,6 +804,19 @@ ok "Wave 4 (L-117): worker actions:read + failing job log excerpts + zero pm-tri
   fi
 )" true
 
+ok "Wave 6: agent-v2 judge step timeout-minutes=45 + DIRTY PR self-healing + unbounded --area accept guard" "$(
+  jq_ok=$(jq -r '[.jobs.worker.steps[] | select(.id == "judge") | .["timeout-minutes"] == 45] | length == 1 and all' "$T/agent-v2.yml.json")
+  if [ "$jq_ok" = "true" ] &&
+    grep -qF 'notifyMergeConflict' "$top/tools/harness-v2/auto-merge-gate.mjs" &&
+    grep -qF 'isConflictingPr' "$top/tools/harness-v2/auto-merge-gate.mjs" &&
+    grep -qF 'mergeStateStatus' "$top/tools/harness-v2/restack-open-prs.mjs" &&
+    grep -qF 'isUnboundedE2eAreaSegment' "$top/tools/harness-v2/pm-triage.mjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
