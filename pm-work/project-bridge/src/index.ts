@@ -13,7 +13,12 @@ type MatchPredicate =
 
 type ActionSpec =
   | { kind: "trigger-agent"; body: string; requireReadyTask?: boolean }
-  | { kind: "set-status"; status: StatusName; onlyIfLatestStart?: boolean }
+  | {
+      kind: "set-status";
+      status: StatusName;
+      onlyIfLatestStart?: boolean;
+      preserveBlockedBacklog?: boolean;
+    }
   | { kind: "flush-pending-llm-sendback"; body: string }
   | { kind: "sendback-if-in-review"; body: string; allowInProgress?: boolean }
   | { kind: "auto-retry-failed"; body: string }
@@ -58,10 +63,8 @@ export const BRIDGE_CONFIG = {
   killSwitchKey: "agent_kill_switch",
   leaseWindowMs: 130 * 60 * 1000,
   mergeConflictCooldownMs: 5 * 60 * 1000,
-  maxCiFailureRetries: 2,
-  maxUnfinishedStarts: 2,
-  maxUnmergedPrRequeues: 2,
-  maxConcurrentWorkers: 6,
+  prReviewRerunCooldownMs: 120 * 1000,
+  maxLaunchesPerSweep: 20,
   agentBranchPrefix: "agent/issue-",
   needsOwnerLabel: "needs-owner",
   projectId: "PVT_kwDOFElKxM4Bsk_I",
@@ -85,7 +88,6 @@ export const BRIDGE_CONFIG = {
   attemptPrefix: "<!-- harness-v2:attempt:",
   attemptPrOpenedPrefix: "<!-- harness-v2:attempt:pr-opened",
   attemptFailedPrefix: "<!-- harness-v2:attempt:failed",
-  breakerMarker: "<!-- harness-v2:circuit-breaker -->",
   pmDecomposedPrefix: "<!-- harness-v2:pm-decomposed",
   restackConflictPrefix: "<!-- harness-v2:restack-conflict ",
   llmReviewMarker: "<!-- harness-v2:llm-review:changes-requested -->",
@@ -105,6 +107,22 @@ const MAX_REST_PAGES = 10;
 const READ_CONCURRENCY = 5;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const CI_FAILURE_COMMENT_RE = /^<!-- project-bridge:run:ci-failure sha=([0-9a-f]{40}) -->$/i;
+const PR_REVIEW_RERUN_COMMENT_RE =
+  /^<!-- project-bridge:pr-review:rerun pr=#([1-9]\d*) sha=([0-9a-f]{40}) -->$/i;
+const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+const isMatrixPlaceholderCheckName = (name: unknown): boolean => {
+  if (typeof name !== "string") return false;
+  let pos = 0;
+  for (;;) {
+    const start = name.indexOf("${{", pos);
+    if (start < 0) return false;
+    const end = name.indexOf("}}", start + 3);
+    if (end < 0) return false;
+    const expr = name.slice(start + 3, end).trim();
+    if (expr.startsWith("matrix.") && expr.length > 7) return true;
+    pos = end + 2;
+  }
+};
 const PM_DECOMPOSED_RE = new RegExp(`^${BRIDGE_CONFIG.pmDecomposedPrefix} prereq=#([1-9]\\d*) -->`);
 const RESTACK_CONFLICT_RE = /^<!-- harness-v2:restack-conflict pr=#([1-9]\d*) -->/;
 const PULL_HEAD_REF_RE = /^refs\/pull\/([1-9]\d*)\/head$/;
@@ -203,10 +221,10 @@ export const RULES: readonly Rule[] = [
     match: {
       "issue.pull_request": undefined,
       "sender.login": BRIDGE_CONFIG.workerBotLogin,
-      "comment.body": { startsWithAny: [BRIDGE_CONFIG.attemptPrefix, BRIDGE_CONFIG.breakerMarker] },
+      "comment.body": { startsWith: BRIDGE_CONFIG.attemptPrefix },
     },
     run: [
-      { kind: "set-status", status: "In review" },
+      { kind: "set-status", status: "In review", preserveBlockedBacklog: true },
       { kind: "flush-pending-llm-sendback", body: BRIDGE_CONFIG.llmSendbackMarker },
     ],
   },
@@ -667,13 +685,13 @@ type PendingLlmReview = {
 type CommentInspection = {
   verified: boolean;
   hasAnyRunSignal: boolean;
-  haltedByBreaker: boolean;
   hasPmDecomposed: boolean;
   leaseActive: boolean;
   latestLeaseStartMs: number | null;
   inFlightLease: boolean;
   latestMergeConflictMs: number | null;
   retriedCiFailureShas: ReadonlySet<string>;
+  latestPrReviewRerunMs: ReadonlyMap<string, number>;
   llmReviewChangesRequestedShas: ReadonlySet<string>;
   pendingLlmReview: PendingLlmReview | null;
   latestWorkerLifecycleKind: "started" | "finished" | null;
@@ -681,8 +699,6 @@ type CommentInspection = {
   latestAttemptFailedAtMs: number | null;
   latestRetryAtMs: number | null;
   hasRetryAfterLatestFailed: boolean;
-  unfinishedStartCount: number;
-  unmergedPrRequeueCount: number;
 };
 
 const PROJECT_ITEMS_NODE_SEL =
@@ -766,7 +782,6 @@ export const inspectIssueComments = (
   const nodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : [];
   let hasNullNode = false;
   let hasAnyRunSignal = false;
-  let haltedByBreaker = false;
   let hasPmDecomposed = false;
   let leaseActive = false;
   let latestLeaseStartMs: number | null = null;
@@ -774,13 +789,11 @@ export const inspectIssueComments = (
   let latestAttemptFailedAtMs: number | null = null;
   let latestRetryAtMs: number | null = null;
   let hasRetryAfterLatestFailed = false;
-  let startOpenedWithoutOutcome = false;
-  let unfinishedStartCount = 0;
-  let unmergedPrRequeueCount = 0;
   let pendingLlmReview: PendingLlmReview | null = null;
   let latestWorkerLifecycleKind: "started" | "finished" | null = null;
   let latestFinishedAtMs: number | null = null;
   const retriedCiFailureShas = new Set<string>();
+  const latestPrReviewRerunMs = new Map<string, number>();
   const llmReviewChangesRequestedShas = new Set<string>();
 
   for (const comment of nodes) {
@@ -803,21 +816,19 @@ export const inspectIssueComments = (
     const effectiveMs = Number.isNaN(parsedMs) ? nowMs : parsedMs;
 
     if (bot === BRIDGE_BOT_SHORT) {
-      if (body.startsWith(BRIDGE_CONFIG.breakerMarker)) {
-        haltedByBreaker = true;
+      if (body.startsWith(BRIDGE_CONFIG.requeueMarker)) {
         leaseActive = false;
-        startOpenedWithoutOutcome = false;
         pendingLlmReview = null;
-        latestWorkerLifecycleKind = "finished";
-        latestFinishedAtMs =
-          latestFinishedAtMs === null ? effectiveMs : Math.max(latestFinishedAtMs, effectiveMs);
         continue;
       }
-      if (body.startsWith(BRIDGE_CONFIG.requeueMarker)) {
-        unmergedPrRequeueCount++;
-        leaseActive = false;
-        startOpenedWithoutOutcome = false;
-        pendingLlmReview = null;
+      const rerunMatch = PR_REVIEW_RERUN_COMMENT_RE.exec(trimmed);
+      if (rerunMatch?.[1] && rerunMatch[2]) {
+        const key = `${rerunMatch[1]}:${rerunMatch[2].toLowerCase()}`;
+        const prev = latestPrReviewRerunMs.get(key);
+        latestPrReviewRerunMs.set(
+          key,
+          prev === undefined ? effectiveMs : Math.max(prev, effectiveMs),
+        );
         continue;
       }
       if (body.startsWith("<!-- project-bridge:run")) {
@@ -831,17 +842,11 @@ export const inspectIssueComments = (
           trimmed === BRIDGE_CONFIG.sendbackMarker ||
           trimmed === BRIDGE_CONFIG.unblockedRetryMarker
         ) {
-          haltedByBreaker = false;
           hasPmDecomposed = false;
           retriedCiFailureShas.clear();
+          latestPrReviewRerunMs.clear();
           latestMergeConflictMs = null;
           hasRetryAfterLatestFailed = false;
-          unfinishedStartCount = 0;
-          unmergedPrRequeueCount = 0;
-          startOpenedWithoutOutcome = true;
-        } else {
-          if (startOpenedWithoutOutcome) unfinishedStartCount++;
-          startOpenedWithoutOutcome = true;
         }
         if (trimmed === BRIDGE_CONFIG.retryMarker) {
           latestRetryAtMs =
@@ -872,22 +877,12 @@ export const inspectIssueComments = (
         leaseActive = true;
         latestLeaseStartMs =
           latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
-        startOpenedWithoutOutcome = true;
         pendingLlmReview = null;
         latestWorkerLifecycleKind = "started";
-      } else if (body.startsWith(BRIDGE_CONFIG.breakerMarker)) {
-        haltedByBreaker = true;
-        leaseActive = false;
-        startOpenedWithoutOutcome = false;
-        pendingLlmReview = null;
-        latestWorkerLifecycleKind = "finished";
-        latestFinishedAtMs =
-          latestFinishedAtMs === null ? effectiveMs : Math.max(latestFinishedAtMs, effectiveMs);
       } else if (PM_DECOMPOSED_RE.test(trimmed)) {
         hasPmDecomposed = true;
       } else if (body.startsWith(BRIDGE_CONFIG.attemptPrefix)) {
         leaseActive = false;
-        startOpenedWithoutOutcome = false;
         latestWorkerLifecycleKind = "finished";
         latestFinishedAtMs =
           latestFinishedAtMs === null ? effectiveMs : Math.max(latestFinishedAtMs, effectiveMs);
@@ -918,20 +913,17 @@ export const inspectIssueComments = (
     leaseActive &&
     latestLeaseStartMs !== null &&
     nowMs - latestLeaseStartMs < BRIDGE_CONFIG.leaseWindowMs;
-  if (startOpenedWithoutOutcome && !inFlightLease) {
-    unfinishedStartCount++;
-  }
 
   return {
     verified,
     hasAnyRunSignal,
-    haltedByBreaker,
     hasPmDecomposed,
     leaseActive,
     latestLeaseStartMs,
     inFlightLease,
     latestMergeConflictMs,
     retriedCiFailureShas,
+    latestPrReviewRerunMs,
     llmReviewChangesRequestedShas,
     pendingLlmReview,
     latestWorkerLifecycleKind,
@@ -939,8 +931,6 @@ export const inspectIssueComments = (
     latestAttemptFailedAtMs,
     latestRetryAtMs,
     hasRetryAfterLatestFailed,
-    unfinishedStartCount,
-    unmergedPrRequeueCount,
   };
 };
 
@@ -1037,10 +1027,12 @@ const fetchIssueDetails = async (
   token: string,
   nodeId: string,
 ): Promise<IssueDetailsNode | null> => {
-  const data = await ghGraphql<{ node: IssueDetailsNode | null }>(token, ISSUE_DETAILS_QUERY, {
-    id: nodeId,
-  });
-  return data.node ? hydrateIssueConnections(token, data.node) : null;
+  const data = await ghGraphql<{ node?: IssueDetailsNode | null } | undefined>(
+    token,
+    ISSUE_DETAILS_QUERY,
+    { id: nodeId },
+  );
+  return data?.node ? hydrateIssueConnections(token, data.node) : null;
 };
 
 const fetchIssueDetailsByNumber = async (
@@ -1162,7 +1154,6 @@ const checkRecoveryTarget = (
   }
   const comments = inspectIssueComments(issue, nowMs);
   if (!comments.verified) return skip(issue.number, "unverified-comments");
-  if (comments.haltedByBreaker) return skip(issue.number, "circuit-breaker");
   return { ok: true, issue: issue as IssueDetailsNode & { id: string; number: number }, comments };
 };
 
@@ -1244,13 +1235,13 @@ export const sweepUnblocked = async (
   token: string,
   options?: {
     nowMs?: number;
-    maxConcurrent?: number;
+    maxLaunchesPerSweep?: number;
     body?: string;
     excludeIssues?: ReadonlySet<number>;
   },
 ): Promise<Record<string, unknown>> => {
   const nowMs = options?.nowMs ?? Date.now();
-  const maxConcurrent = options?.maxConcurrent ?? BRIDGE_CONFIG.maxConcurrentWorkers;
+  const maxLaunchesPerSweep = options?.maxLaunchesPerSweep ?? BRIDGE_CONFIG.maxLaunchesPerSweep;
   const body = options?.body ?? BRIDGE_CONFIG.runMarker;
   const excluded = options?.excludeIssues;
   const [issuesResp, prsResp] = await Promise.all([
@@ -1368,14 +1359,14 @@ export const sweepUnblocked = async (
       continue;
     }
     const comments = inspectIssueComments(issue, nowMs);
-    if (comments.inFlightLease && !comments.haltedByBreaker) {
+    if (comments.inFlightLease) {
       activeIssues.add(issue.number);
       continue;
     }
     if (openPrIssues.has(issue.number) || excluded?.has(issue.number)) continue;
     if (!isLeafTask(issue) || !isTrustedIssueAuthor(issue) || !isIssueUnblocked(issue)) continue;
     if (inspectNeedsOwner(issue) !== "none") continue;
-    if (!comments.verified || comments.haltedByBreaker) continue;
+    if (!comments.verified || comments.hasPmDecomposed) continue;
     if (comments.leaseActive) {
       expiredReadyRuns.push(issue.number);
       continue;
@@ -1384,8 +1375,8 @@ export const sweepUnblocked = async (
   }
 
   eligible.sort((a, b) => a.number - b.number);
-  const availableSlots = Math.max(0, maxConcurrent - activeIssues.size);
-  const selected = eligible.slice(0, availableSlots);
+  const launchLimit = Math.max(0, maxLaunchesPerSweep);
+  const selected = eligible.slice(0, launchLimit);
 
   const outcomes = await mapWithConcurrency(
     selected,
@@ -1424,7 +1415,7 @@ export const sweepUnblocked = async (
           freshStatus === BRIDGE_CONFIG.statusOptions.Ready &&
           freshComments !== null &&
           freshComments.verified &&
-          !freshComments.haltedByBreaker &&
+          !freshComments.hasPmDecomposed &&
           !freshComments.leaseActive &&
           !freshComments.inFlightLease &&
           !openPr;
@@ -1477,7 +1468,7 @@ export const sweepUnblocked = async (
     kind: "sweep-unblocked",
     openTasks,
     activeCount: activeIssues.size,
-    maxConcurrent,
+    maxLaunchesPerSweep,
     eligibleCount: eligible.length,
     promoted,
     triggered,
@@ -1506,7 +1497,9 @@ type CheckSuitePull = {
 };
 
 type CheckRunSummary = {
+  id?: number;
   name?: string;
+  status?: string | null;
   conclusion?: string | null;
 };
 
@@ -1689,7 +1682,6 @@ const openAgentPrNeedsRecovery = async (
   comments: CommentInspection,
 ): Promise<boolean> => {
   if (
-    comments.haltedByBreaker ||
     comments.pendingLlmReview !== null ||
     (comments.latestAttemptFailedAtMs !== null &&
       comments.latestAttemptFailedAtMs === comments.latestFinishedAtMs)
@@ -1705,9 +1697,7 @@ const openAgentPrNeedsRecovery = async (
     if (bot === WORKER_BOT_SHORT && RESTACK_CONFLICT_RE.test(body)) return true;
     if (
       (bot === BRIDGE_BOT_SHORT && body.startsWith("<!-- project-bridge:run")) ||
-      (bot === WORKER_BOT_SHORT &&
-        (body.startsWith(BRIDGE_CONFIG.startedMarker) ||
-          body.startsWith(BRIDGE_CONFIG.breakerMarker)))
+      (bot === WORKER_BOT_SHORT && body.startsWith(BRIDGE_CONFIG.startedMarker))
     ) {
       break;
     }
@@ -1718,31 +1708,67 @@ const openAgentPrNeedsRecovery = async (
   }
   const sha = pr.head?.sha;
   if (typeof sha === "string" && SHA40_RE.test(sha)) {
-    for (let page = 1; page <= MAX_REST_PAGES; page++) {
-      const { check_runs: runs = [] } = await ghRest<{ check_runs?: CheckRunSummary[] }>(
-        token,
-        "GET",
-        `/repos/${REPO_FULL}/commits/${sha}/check-runs?per_page=100${page > 1 ? `&page=${page}` : ""}`,
-      );
-      if (
-        runs.some(
-          (r) =>
-            !isNonBlockingCheckRun(r.name) &&
-            typeof r.conclusion === "string" &&
-            FATAL_CHECK_CONCLUSIONS.has(r.conclusion),
-        )
-      ) {
-        return true;
-      }
-      if (runs.length < 100) break;
+    const { runs } = await fetchCommitCheckRuns(token, sha);
+    if (
+      latestCheckRuns(runs).some(
+        (r) =>
+          !isNonBlockingCheckRun(r.name) &&
+          typeof r.conclusion === "string" &&
+          FATAL_CHECK_CONCLUSIONS.has(r.conclusion.toLowerCase()),
+      )
+    ) {
+      return true;
     }
   }
   return false;
 };
 
-const fetchAllCheckRuns = async (
+const latestCheckRuns = (runs: readonly CheckRunSummary[]): CheckRunSummary[] => {
+  const byName = new Map<string, CheckRunSummary>();
+  const unnamed: CheckRunSummary[] = [];
+  for (const run of runs) {
+    if (typeof run.name !== "string" || run.name.length === 0) {
+      unnamed.push(run);
+      continue;
+    }
+    const prev = byName.get(run.name);
+    if (!prev || typeof run.id !== "number" || typeof prev.id !== "number" || run.id >= prev.id) {
+      byName.set(run.name, run);
+    }
+  }
+  return [...byName.values(), ...unnamed];
+};
+
+export const inspectCommitChecksForRecheck = (
+  runs: readonly CheckRunSummary[],
+): "ready" | "checks-pending" | "checks-failing" => {
+  const relevant = latestCheckRuns(runs).filter(
+    (r) =>
+      !isNonBlockingCheckRun(r.name) &&
+      !(
+        r.status === "completed" &&
+        String(r.conclusion ?? "").toLowerCase() === "cancelled" &&
+        isMatrixPlaceholderCheckName(r.name)
+      ),
+  );
+  if (relevant.length === 0) return "checks-pending";
+  for (const r of relevant) {
+    if (r.status !== "completed") return "checks-pending";
+  }
+  for (const r of relevant) {
+    if (
+      typeof r.conclusion !== "string" ||
+      !PASSING_CHECK_CONCLUSIONS.has(r.conclusion.toLowerCase())
+    ) {
+      return "checks-failing";
+    }
+  }
+  return "ready";
+};
+
+const fetchPaginatedCheckRuns = async (
   token: string,
-  checkSuiteId: number,
+  basePath: string,
 ): Promise<{ runs: CheckRunSummary[]; truncated: boolean }> => {
   const runs: CheckRunSummary[] = [];
   for (let page = 1; page <= MAX_REST_PAGES; page++) {
@@ -1750,14 +1776,26 @@ const fetchAllCheckRuns = async (
     const resp = await ghRest<{ check_runs?: CheckRunSummary[] }>(
       token,
       "GET",
-      `/repos/${REPO_FULL}/check-suites/${checkSuiteId}/check-runs?${query}`,
+      `${basePath}?${query}`,
     );
-    const items = resp.check_runs ?? [];
-    runs.push(...items);
-    if (items.length < 100) return { runs, truncated: false };
+    if (!Array.isArray(resp.check_runs)) return { runs, truncated: true };
+    runs.push(...resp.check_runs);
+    if (resp.check_runs.length < 100) return { runs, truncated: false };
   }
   return { runs, truncated: true };
 };
+
+const fetchAllCheckRuns = (
+  token: string,
+  checkSuiteId: number,
+): Promise<{ runs: CheckRunSummary[]; truncated: boolean }> =>
+  fetchPaginatedCheckRuns(token, `/repos/${REPO_FULL}/check-suites/${checkSuiteId}/check-runs`);
+
+const fetchCommitCheckRuns = (
+  token: string,
+  headSha: string,
+): Promise<{ runs: CheckRunSummary[]; truncated: boolean }> =>
+  fetchPaginatedCheckRuns(token, `/repos/${REPO_FULL}/commits/${headSha}/check-runs`);
 
 const isPassiveAction = (spec: ActionSpec): boolean =>
   spec.kind === "set-status" || spec.kind === "requeue-unmerged-pr-issue";
@@ -1814,8 +1852,15 @@ const runAction = async (
     if (typeof headSha !== "string" || !SHA40_RE.test(headSha) || typeof headBranch !== "string") {
       return skipAct(spec.kind);
     }
-    if (parseAgentIssueNumber(headBranch) === null) return skipAct(spec.kind);
+    const issueNumber = parseAgentIssueNumber(headBranch);
+    if (issueNumber === null) return skipAct(spec.kind);
     const lowerSha = headSha.toLowerCase();
+    const skipRecheck = (reason: string) =>
+      skipAct(spec.kind, { issue: issueNumber, sha: lowerSha, reason });
+    const commitRuns = await fetchCommitCheckRuns(token, lowerSha);
+    if (commitRuns.truncated) return skipRecheck("unverified-check-runs");
+    const checkState = inspectCommitChecksForRecheck(commitRuns.runs);
+    if (checkState !== "ready") return skipRecheck(checkState);
     const verified = await resolveCheckSuitePulls(
       token,
       payload,
@@ -1826,36 +1871,23 @@ const runAction = async (
       true,
       true,
     );
-    if (verified.length === 0) {
-      return skipAct(spec.kind, { sha: lowerSha, reason: "no-matching-pr" });
-    }
-    const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}${lowerSha} -->`;
+    if (verified.length === 0) return skipRecheck("no-matching-pr");
+    const unarmed = verified.filter((pr) => pr.auto_merge == null);
+    if (unarmed.length === 0) return skipRecheck("auto-merge-armed");
+    const issueComments = await fetchAllIssueRestComments(token, issueNumber);
+    if (issueComments.truncated) return skipRecheck("unverified-issue-comments");
     const triggered: number[] = [];
-    let skipReason: string | undefined;
-    for (const pr of verified) {
-      if (pr.auto_merge != null) {
-        skipReason ??= "auto-merge-armed";
-        continue;
-      }
-      const prComments = await fetchAllIssueRestComments(token, pr.number);
-      if (prComments.truncated) {
-        skipReason ??= "unverified-pr-comments";
-        continue;
-      }
-      const alreadyRechecked = prComments.items.some(
+    for (const pr of unarmed) {
+      const marker = `${BRIDGE_CONFIG.autoMergeRecheckPrefix}pr=#${pr.number} sha=${lowerSha} -->`;
+      const alreadyRechecked = issueComments.items.some(
         (c) => isBridgeRestComment(c) && c.body.trim().toLowerCase() === marker,
       );
-      if (alreadyRechecked) {
-        skipReason ??= "already-rechecked";
-        continue;
-      }
-      await postComment(token, pr.number, marker);
+      if (alreadyRechecked) continue;
+      await postComment(token, issueNumber, marker);
       triggered.push(pr.number);
     }
-    if (triggered.length === 0) {
-      return skipAct(spec.kind, { sha: lowerSha, reason: skipReason ?? "already-rechecked" });
-    }
-    return { kind: spec.kind, sha: lowerSha, triggered };
+    if (triggered.length === 0) return skipRecheck("already-rechecked");
+    return { kind: spec.kind, issue: issueNumber, sha: lowerSha, triggered };
   }
   if (spec.kind === "trigger-agent") {
     const target = await resolveIssueTarget(token, payload);
@@ -1877,9 +1909,6 @@ const runAction = async (
       const comments = inspectIssueComments(issue, nowMs);
       if (!comments.verified) {
         return skipAct(spec.kind, { issue: target.number, reason: "unverified-comments" });
-      }
-      if (comments.haltedByBreaker) {
-        return skipAct(spec.kind, { issue: target.number, reason: "circuit-breaker" });
       }
       if (comments.inFlightLease) {
         return skipAct(spec.kind, { issue: target.number, reason: "in-flight-lease" });
@@ -1915,6 +1944,21 @@ const runAction = async (
           issue: target.number,
           status: spec.status,
           reason: "stale-in-progress",
+        });
+      }
+    }
+    if (spec.preserveBlockedBacklog) {
+      const issue = await fetchIssueDetails(token, target.nodeId);
+      if (
+        issue !== null &&
+        issue.projectItems?.pageInfo?.hasNextPage === false &&
+        getProjectItem(issue)?.fieldValueByName?.optionId === BRIDGE_CONFIG.statusOptions.Backlog &&
+        !isIssueUnblocked(issue)
+      ) {
+        return skipAct(spec.kind, {
+          issue: target.number,
+          status: spec.status,
+          reason: "blocked-backlog",
         });
       }
     }
@@ -2131,11 +2175,7 @@ const runAction = async (
           }
           const comments = inspectIssueComments(issue, nowMs);
           const isDecomposedUnblock = comments.hasPmDecomposed;
-          if (
-            !comments.verified ||
-            comments.inFlightLease ||
-            (comments.haltedByBreaker && !isDecomposedUnblock)
-          ) {
+          if (!comments.verified || comments.inFlightLease) {
             return { kind: "skip" };
           }
           if (issue.projectItems?.pageInfo?.hasNextPage !== false) return { kind: "skip" };
@@ -2233,12 +2273,8 @@ const runAction = async (
     if (!comments.verified)
       return skipAct(spec.kind, { issue: issue.number, reason: "unverified-comments" });
     if (isReopened) {
-      if (comments.haltedByBreaker)
-        return skipAct(spec.kind, { issue: issue.number, reason: "circuit-breaker" });
       if (comments.inFlightLease)
         return skipAct(spec.kind, { issue: issue.number, reason: "in-flight-lease" });
-      if (comments.unfinishedStartCount >= BRIDGE_CONFIG.maxUnfinishedStarts)
-        return skipAct(spec.kind, { issue: issue.number, reason: "unfinished-start-limit" });
     } else {
       const runSignal = inspectRunSignal(issue);
       if (runSignal !== "none")
@@ -2313,7 +2349,6 @@ const runAction = async (
           BRIDGE_CONFIG.statusOptions.Backlog &&
         inspectNeedsOwner(rechecked) === "none" &&
         recheckedComments.verified &&
-        !recheckedComments.haltedByBreaker &&
         (isReopened ? !recheckedComments.inFlightLease : !recheckedComments.hasAnyRunSignal);
       if (recheckedReady) {
         return launchWithStatus(
@@ -2394,15 +2429,6 @@ const runAction = async (
     const currentStatus = getProjectItem(issue)?.fieldValueByName?.optionId ?? null;
     if (currentStatus === BRIDGE_CONFIG.statusOptions.Done) {
       return skipAct(spec.kind, { issue: issue.number, status: currentStatus });
-    }
-    if (!killSwitch && comments.unmergedPrRequeueCount >= BRIDGE_CONFIG.maxUnmergedPrRequeues) {
-      const itemId = await setProjectStatus(token, issue.id, "In review");
-      await postComment(
-        token,
-        issue.number,
-        `${BRIDGE_CONFIG.breakerMarker} Halted after ${comments.unmergedPrRequeueCount} unmerged PR closures; move back to In progress or comment to reset.`,
-      );
-      return { kind: spec.kind, issue: issue.number, status: "In review", itemId, halted: true };
     }
     if (currentStatus === BRIDGE_CONFIG.statusOptions.Backlog) {
       return skipAct(spec.kind, { issue: issue.number, reason: "already-backlog" });
@@ -2499,61 +2525,28 @@ const runAction = async (
           (r.state === "CHANGES_REQUESTED" || r.state === "APPROVED"),
       );
       if (hasReviewVerdict) return skipCi("llm-review-handled");
-      const prComments = await fetchAllIssueRestComments(token, targetPr.number);
-      if (prComments.truncated) return skipCi("unverified-pr-comments");
-      const rerunMarker = `${BRIDGE_CONFIG.prReviewRerunPrefix}${lowerSha} -->`;
-      const alreadyReran = prComments.items.some(
-        (c) => isBridgeRestComment(c) && c.body.trim().toLowerCase() === rerunMarker,
-      );
-      if (!alreadyReran) {
-        await postComment(token, targetPr.number, rerunMarker);
-        return {
-          kind: spec.kind,
-          issue: issue.number,
-          pr: targetPr.number,
-          sha: lowerSha,
-          prReviewRerun: true,
-        };
+      const rerunKey = `${targetPr.number}:${lowerSha}`;
+      const lastRerunMs = comments.latestPrReviewRerunMs.get(rerunKey);
+      if (
+        lastRerunMs !== undefined &&
+        nowMs - lastRerunMs < BRIDGE_CONFIG.prReviewRerunCooldownMs
+      ) {
+        return skipCi("pr-review-rerun-cooldown");
       }
-      if (comments.inFlightLease) return skipCi("in-flight-lease");
-      const itemId = await setProjectStatus(token, issue.id, "In review");
-      await postComment(
-        token,
-        issue.number,
-        `${BRIDGE_CONFIG.breakerMarker} Halted after pr-review failure rerun on sha ${lowerSha.slice(0, 12)}; move back to In progress or comment to reset.`,
-      );
+      const rerunMarker = `${BRIDGE_CONFIG.prReviewRerunPrefix}pr=#${targetPr.number} sha=${lowerSha} -->`;
+      await postComment(token, issue.number, rerunMarker);
       return {
         kind: spec.kind,
         issue: issue.number,
         pr: targetPr.number,
         sha: lowerSha,
-        status: "In review",
-        itemId,
-        halted: true,
-        reason: "pr-review-rerun-failed",
+        prReviewRerun: true,
       };
     }
     if (comments.inFlightLease) return skipCi("in-flight-lease");
     if (comments.retriedCiFailureShas.has(lowerSha)) return skipCi("already-retried-sha");
     if ([...comments.llmReviewChangesRequestedShas].some((s) => lowerSha.startsWith(s))) {
       return skipCi("llm-review-handled");
-    }
-    if (comments.retriedCiFailureShas.size >= BRIDGE_CONFIG.maxCiFailureRetries) {
-      const itemId = await setProjectStatus(token, issue.id, "In review");
-      await postComment(
-        token,
-        issue.number,
-        `${BRIDGE_CONFIG.breakerMarker} Halted after ${BRIDGE_CONFIG.maxCiFailureRetries} CI failure retries (latest sha ${lowerSha.slice(0, 12)}); move back to In progress or comment to reset.`,
-      );
-      return {
-        kind: spec.kind,
-        issue: issue.number,
-        sha: lowerSha,
-        status: "In review",
-        itemId,
-        halted: true,
-        reason: "ci-failure-limit",
-      };
     }
     return launchWithStatus(
       token,
@@ -2676,7 +2669,7 @@ app.post("/webhook", async (c) => {
 export const handleScheduled = async (
   controller: { cron?: string; scheduledTime?: number },
   env: Bindings,
-  options?: { nowMs?: number; maxConcurrent?: number },
+  options?: { nowMs?: number; maxLaunchesPerSweep?: number },
 ): Promise<Record<string, unknown>> => {
   if (await isKillSwitchEnabled(env)) {
     const skipped = {

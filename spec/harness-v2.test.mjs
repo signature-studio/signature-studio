@@ -132,7 +132,6 @@ import {
   validatePrReviewCommentPayload,
 } from '../tools/harness-v2/dependabot-pr.mjs';
 import {
-  CIRCUIT_BREAKER_MARKER,
   CLOSED_DEDUP_WINDOW,
   HIGH_TITLE_DUP_THRESHOLD,
   MAX_DECOMPOSE_PER_ISSUE,
@@ -157,12 +156,10 @@ import {
   collectOpenIssues,
   collectTransitiveDependents,
   countPmDecomposedComments,
-  deriveCircuitBreakerState,
   extractRawReferencedPaths,
   extractReferencedPaths,
   extractSingleAcceptCommand,
   extractWaveOrdinals,
-  hasActiveCircuitBreaker,
   hasActiveDecomposeRequest,
   inferHotFileBlockers,
   inferHotFiles,
@@ -3301,133 +3298,36 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
   assert.match(alreadyDecompApply.skipped[0].reason, /already decomposed/);
 });
 
-test('pm-triage queue-aware collect-open, circuit-breaker accounting, L-117 uncapped open queue, parallel prompt, and create-mode path check', () => {
+test('pm-triage queue-aware collect-open, L-117 uncapped open queue (zero circuit-breaker halts), parallel prompt, and create-mode path check', () => {
   assert.equal(MAX_ISSUES_PER_RUN, 20);
 
-  const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
-  const bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
-  const operatorUser = { type: 'User', login: 'pycabbage' };
-  const untrustedUser = { type: 'User', login: 'random-outsider' };
-  const workerInfraBreaker = {
-    user: workerUser,
-    body: `${CIRCUIT_BREAKER_MARKER} Circuit breaker tripped (2 infra/open-pr failures reached limit (2)).`,
-  };
-  const bridgeBreaker = {
-    user: bridgeUser,
-    body: `${CIRCUIT_BREAKER_MARKER} Bridge circuit breaker tripped.`,
-  };
-
-  // 1. hasActiveCircuitBreaker strictly verifies trusted bot authors & clearing comments
-  assert.equal(hasActiveCircuitBreaker([]), false);
-  assert.equal(hasActiveCircuitBreaker([{ user: untrustedUser, body: workerInfraBreaker.body }]), false);
-  assert.equal(hasActiveCircuitBreaker([{ user: { type: 'Bot', login: 'other[bot]' }, body: workerInfraBreaker.body }]), false);
-  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker]), true);
-  assert.equal(hasActiveCircuitBreaker([bridgeBreaker]), true);
-  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: untrustedUser, body: 'please retry' }]), true);
-  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: bridgeUser, body: '<!-- project-bridge:run:sendback -->' }]), false);
-  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: workerUser, body: '<!-- harness-v2:status:in-progress -->' }]), false);
-  assert.equal(hasActiveCircuitBreaker([workerInfraBreaker, { user: operatorUser, body: 'retrying after infra fix' }]), false);
-  assert.equal(
-    hasActiveCircuitBreaker([
-      workerInfraBreaker,
-      { user: bridgeUser, body: '<!-- project-bridge:run:retry -->' },
-      workerInfraBreaker,
-    ]),
-    true,
-  );
-
-  // 2. GraphQL collect-open mapping normalizes Bot __typename login, resolves truncated comments via REST fallback, and extracts openBlockers + circuitBroken
-  const mockPages = [
-    {
-      data: {
-        repository: {
-          issues: {
-            nodes: [
-              {
-                number: 1599,
-                title: 'FLEX integration',
-                body: 'Touches lift/crates/ss-build/src/plugins.rs',
-                createdAt: '2026-12-03T10:00:00Z',
-                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1500, state: 'CLOSED' }] },
-                comments: {
-                  pageInfo: { hasPreviousPage: false },
-                  nodes: [
-                    { author: { __typename: 'Bot', login: 'oc-bridge-for-signature-studio' }, body: '<!-- project-bridge:run -->', createdAt: '2026-12-04T07:31:04Z' },
-                    { author: { __typename: 'Bot', login: 'oc-worker-for-signature-studio' }, body: workerInfraBreaker.body, createdAt: '2026-12-04T07:48:07Z' },
-                  ],
-                },
-              },
-              {
-                number: 1604,
-                title: 'Builtin generators wave 1',
-                body: 'Touches lift/plugins/sytrus/plugin.tsv',
-                createdAt: '2026-12-03T10:05:00Z',
-                blockedBy: { pageInfo: { hasNextPage: true }, nodes: [{ number: 1599, state: 'OPEN' }, { number: 1596, state: 'CLOSED' }] },
-                comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
-              },
-              {
-                number: 1608,
-                title: 'Long-comment halted issue',
-                body: 'Touches tools/harness-v2/pm-triage.mjs',
-                createdAt: '2026-12-03T10:10:00Z',
-                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
-                comments: {
-                  pageInfo: { hasPreviousPage: true },
-                  nodes: [{ author: { __typename: 'User', login: 'random-outsider' }, body: 'status ping', createdAt: '2026-12-04T09:00:00Z' }],
-                },
-              },
-            ],
-          },
-        },
-      },
-    },
-  ];
-  // Standalone mapOpenIssueNode flags commentsTruncated when hasPreviousPage is true and tail has no breaker/clearing marker
-  const rawTruncatedNode = mapOpenIssueNode(mockPages[0].data.repository.issues.nodes[2]);
-  assert.deepEqual([rawTruncatedNode.circuitBroken, rawTruncatedNode.commentsTruncated], [false, true]);
-  assert.equal(deriveCircuitBreakerState([]), 'unknown');
-  assert.equal(deriveCircuitBreakerState([workerInfraBreaker]), 'active');
-  assert.equal(deriveCircuitBreakerState([workerInfraBreaker, { user: operatorUser, body: 'retry' }]), 'cleared');
-  // Unresolved truncated node is never silently counted as runnable nor mislabeled [RUNNABLE]
-  const truncBudget = checkBudget({ openIssues: [rawTruncatedNode] });
-  assert.deepEqual([truncBudget.openTaskCount, truncBudget.activeOpenCount, truncBudget.runnableOpenCount, truncBudget.haltedTaskCount], [1, 1, 0, 0]);
-  assert.match(buildPmPrompt({ snapshot: { openIssues: [rawTruncatedNode], closedIssues: [], openPrs: [] } }), /#1608: Long-comment halted issue .* \[UNVERIFIED: comments truncated\]/);
-
-  // collectOpenIssues falls back to full comment pagination ONLY for truncated-unknown issues and resolves circuitBroken accurately
-  const commentFallbackCalls = [];
-  const mappedOpen = collectOpenIssues('signature-studio/signature-studio', {
-    fetchOpenIssuePages: () => mockPages,
-    fetchIssueComments: (_repo, num) => {
-      commentFallbackCalls.push(num);
-      return [workerInfraBreaker, { user: untrustedUser, body: 'status ping' }];
-    },
-  });
-  assert.deepEqual(commentFallbackCalls, [1608]);
-  assert.equal(mappedOpen.length, 3);
-  assert.deepEqual(mappedOpen[0], mapOpenIssueNode(mockPages[0].data.repository.issues.nodes[0]));
-  assert.deepEqual([mappedOpen[0].circuitBroken, mappedOpen[0].commentsTruncated, mappedOpen[0].openBlockers, mappedOpen[0].blockedTruncated], [true, false, [], false]);
-  assert.deepEqual([mappedOpen[1].circuitBroken, mappedOpen[1].commentsTruncated, mappedOpen[1].openBlockers, mappedOpen[1].blockedTruncated, mappedOpen[1].created_at], [false, false, [1599], true, '2026-12-03T10:05:00Z']);
-  assert.deepEqual([mappedOpen[2].circuitBroken, mappedOpen[2].commentsTruncated], [true, false]);
-  assert.equal(mapOpenIssuePages(mockPages).length, 3);
+  // 2. GraphQL collect-open mapping extracts openBlockers and blockedTruncated cleanly (zero comments overfetch)
+  const mockPages = [{ data: { repository: { issues: { nodes: [
+    { number: 1599, title: 'FLEX integration', body: 'Touches lift/crates/ss-build/src/plugins.rs', createdAt: '2026-12-03T10:00:00Z', blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1500, state: 'CLOSED' }] } },
+    { number: 1604, title: 'Builtin generators wave 1', body: 'Touches lift/plugins/sytrus/plugin.tsv', createdAt: '2026-12-03T10:05:00Z', blockedBy: { pageInfo: { hasNextPage: true }, nodes: [{ number: 1599, state: 'OPEN' }, { number: 1596, state: 'CLOSED' }] } },
+    { number: 1608, title: 'Runnable PM triage task', body: 'Touches tools/harness-v2/pm-triage.mjs', createdAt: '2026-12-03T10:10:00Z', blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] } },
+  ] } } } }];
+  const mappedOpen = collectOpenIssues('signature-studio/signature-studio', { fetchOpenIssuePages: () => mockPages });
+  assert.deepEqual([mappedOpen.length, mapOpenIssuePages(mockPages).length, mappedOpen[0], mappedOpen[0].openBlockers, mappedOpen[0].blockedTruncated, mappedOpen[1].openBlockers, mappedOpen[1].blockedTruncated, mappedOpen[1].created_at], [3, 3, mapOpenIssueNode(mockPages[0].data.repository.issues.nodes[0]), [], false, [1599], true, '2026-12-03T10:05:00Z']);
 
   // 3. checkBudget queue-health math (L-117: uncapped open queue -> remainingSlots=MAX_ISSUES_PER_RUN=20)
   const starvedLiveBoard = [
-    { number: 1597, title: 'Detached Window', body: '', openBlockers: [1610], circuitBroken: false },
-    { number: 1598, title: 'External VST3', body: '', openBlockers: [1599], circuitBroken: false },
-    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [], circuitBroken: true },
-    { number: 1604, title: 'Generators wave 1', body: '', openBlockers: [1599], circuitBroken: false },
-    { number: 1605, title: 'Effects wave 1', body: '', openBlockers: [], circuitBroken: true },
-    { number: 1609, title: 'P3 audio', body: '', openBlockers: [], circuitBroken: true },
-    { number: 1610, title: 'P2 120fps', body: '', openBlockers: [1609], circuitBroken: false },
+    { number: 1597, title: 'Detached Window', body: '', openBlockers: [1610] },
+    { number: 1598, title: 'External VST3', body: '', openBlockers: [1599] },
+    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [] },
+    { number: 1604, title: 'Generators wave 1', body: '', openBlockers: [1599] },
+    { number: 1605, title: 'Effects wave 1', body: '', openBlockers: [] },
+    { number: 1609, title: 'P3 audio', body: '', openBlockers: [] },
+    { number: 1610, title: 'P2 120fps', body: '', openBlockers: [1609] },
   ];
   const starvedBudget = checkBudget({ openIssues: starvedLiveBoard });
   assert.deepEqual(
-    [starvedBudget.allow, starvedBudget.openTaskCount, starvedBudget.activeOpenCount, starvedBudget.runnableOpenCount, starvedBudget.blockedTaskCount, starvedBudget.haltedTaskCount, starvedBudget.remainingSlots],
-    [true, 7, 4, 0, 4, 3, 20],
+    [starvedBudget.allow, starvedBudget.openTaskCount, starvedBudget.runnableOpenCount, starvedBudget.blockedTaskCount, starvedBudget.remainingSlots],
+    [true, 7, 3, 4, 20],
   );
 
   // Even 30 open issues stay eligible (zero artificial open-task ceiling per L-117)
-  const largeBoard = Array.from({ length: 30 }, (_, i) => ({ number: 1700 + i, title: `Active ${i}`, body: '', openBlockers: [], circuitBroken: false }));
+  const largeBoard = Array.from({ length: 30 }, (_, i) => ({ number: 1700 + i, title: `Active ${i}`, body: '', openBlockers: [] }));
   const largeBudget = checkBudget({ openIssues: largeBoard });
   assert.deepEqual([largeBudget.allow, largeBudget.openTaskCount, largeBudget.remainingSlots], [true, 30, 20]);
 
@@ -3439,8 +3339,8 @@ test('pm-triage queue-aware collect-open, circuit-breaker accounting, L-117 unca
       closedIssues: [],
     },
   });
-  assert.match(queuePrompt, /Queue health: runnable=0, blocked=4, halted=3, totalOpen=7 \(active=4, maxNew=20\)/);
-  assert.match(queuePrompt, /#1599: FLEX integration \[hot files: plugins\.rs\] \[HALTED: circuit-breaker\] \[PR #1631 open\]/);
+  assert.match(queuePrompt, /Queue health: runnable=3, blocked=4, totalOpen=7 \(maxNew=20\)/);
+  assert.match(queuePrompt, /#1599: FLEX integration \[hot files: plugins\.rs\] \[RUNNABLE\] \[PR #1631 open\]/);
   assert.match(queuePrompt, /#1604: Generators wave 1 \[BLOCKED by #1599\]/);
   assert.match(queuePrompt, /Actively parallelize disjoint milestones \(L-117\)/);
   assert.match(queuePrompt, /pm-work\/issue-drafts\/` or `pm-work\/findings\/`/);
@@ -7395,21 +7295,36 @@ test('Wave 2A P0-2: auto-merge-gate settle loop and merge retry/race/clean-statu
   const fbRes = executeMergeWithRetry({ mergeArgs: autoArgs, decision: { hasMergeQueue: false }, prNum: 1640, repo: repoName, headSha, execGh: (a) => { fbCalls.push(a); if (a.includes('--auto')) throw new Error('GraphQL: Pull request is in clean status'); return ''; }, sleepFn: () => {} });
   assert.deepEqual([fbRes.status, fbRes.merged, fbRes.queued, fbCalls.length, fbCalls[1].includes('--auto')], ['merged-direct-fallback', true, false, 2, false]);
 
-  // Wave 2B pr-review.yml / dependabot-pr.mjs --pr-review fail-closed consumer checks (auto-merge:recheck & pr-review:rerun)
-  const mkEv = (body, login = BRIDGE_BOT_LOGIN, type = 'Bot') => ({ action: 'created', issue: { number: 1640, pull_request: { url: 'u' } }, comment: { user: { login, type }, body } });
-  const rTrig = extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:auto-merge:recheck ${headSha} -->`));
-  const rrTrig = extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:pr-review:rerun ${headSha} -->`));
-  assert.deepEqual([rTrig.ok, rTrig.kind, rTrig.mode, rrTrig.ok, rrTrig.kind, rrTrig.mode], [true, 'auto-merge-recheck', 'recheck', true, 'pr-review-rerun', 'run']);
-  assert.equal(extractDependabotEventTrigger('issue_comment', mkEv(`<!-- project-bridge:auto-merge:recheck ${headSha} -->`)).ok, false);
-  assert.equal(extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:pr-review:rerun ${headSha} -->`, 'random-user', 'User')).ok, false);
-  assert.equal(extractPrReviewEventTrigger('issue_comment', mkEv(`<!-- project-bridge:pr-review:rerun ${headSha} -->`, BRIDGE_BOT_LOGIN, 'User')).ok, false);
-  assert.equal(validatePrReviewCommentPayload({ pr: basePr, repo: repoName, expectedSha: headSha, mode: 'recheck', kind: 'auto-merge-recheck' }).ok, true);
-  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, base: { ref: 'agent/issue-1600', repo: { full_name: repoName } } }, repo: repoName, expectedSha: headSha, mode: 'recheck', kind: 'auto-merge-recheck' }).ok, false);
-  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, base: { ref: 'agent/issue-1600', repo: { full_name: repoName } } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, true);
-  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, ref: 'harness/manual-pr' }, labels: [] }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
-  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, ref: 'harness/manual-pr' }, labels: [{ name: 'auto-merge' }] }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, true);
-  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, user: { login: DEPENDABOT_LOGIN } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
-  assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, sha: 'b'.repeat(40) } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
+  // Wave 4B linked-Issue auto-merge:recheck & pr-review:rerun fail-closed checks
+  const mkIssEv = (body, login = BRIDGE_BOT_LOGIN, type = 'Bot', issueNum = 1597, pullRequest = undefined) => ({ action: 'created', issue: { number: issueNum, ...(pullRequest !== undefined ? { pull_request: pullRequest } : {}) }, comment: { user: { login, type }, body } });
+  const mkM = (k, p = 1640) => `<!-- project-bridge:${k} pr=#${p} sha=${headSha} -->`;
+  const linkedPr = { ...basePr, number: 1640, head: { ...basePr.head, ref: 'agent/issue-1597' } };
+  const rT = extractPrReviewEventTrigger('issue_comment', mkIssEv(mkM('auto-merge:recheck')));
+  const rrT = extractPrReviewEventTrigger('issue_comment', mkIssEv(mkM('pr-review:rerun')));
+  assert.deepEqual([rT.ok, rT.kind, rT.mode, rT.issueNumber, rT.prNumber, rrT.ok, rrT.kind, rrT.mode, rrT.issueNumber, rrT.prNumber], [true, 'auto-merge-recheck', 'recheck', 1597, 1640, true, 'pr-review-rerun', 'run', 1597, 1640]);
+  const chkEv = (b, ...a) => extractPrReviewEventTrigger('issue_comment', mkIssEv(b, ...a)).ok;
+  const chkPr = (pr, ex = {}) => validatePrReviewCommentPayload({ pr, repo: repoName, expectedSha: headSha, expectedIssueNumber: 1597, expectedPrNumber: 1640, mode: 'run', kind: 'pr-review-rerun', ...ex }).ok;
+  assert.deepEqual([
+    chkEv(mkM('auto-merge:recheck'), BRIDGE_BOT_LOGIN, 'Bot', 1640, { url: 'u' }),
+    chkEv(`<!-- project-bridge:auto-merge:recheck ${headSha} -->`, BRIDGE_BOT_LOGIN, 'Bot', 1640, { url: 'u' }),
+    chkEv(mkM('pr-review:rerun', 1597), BRIDGE_BOT_LOGIN, 'Bot', 1597),
+    extractDependabotEventTrigger('issue_comment', mkIssEv(mkM('auto-merge:recheck'), BRIDGE_BOT_LOGIN, 'Bot', 1640, { url: 'u' })).ok,
+    chkEv(mkM('pr-review:rerun'), 'random-user', 'User'),
+    chkEv(mkM('pr-review:rerun'), BRIDGE_BOT_LOGIN, 'User'),
+    chkEv(mkM('pr-review:rerun'), BRIDGE_BOT_LOGIN, ''),
+  ], [false, false, false, false, false, false, false]);
+  const stackedPr = { ...linkedPr, base: { ref: 'agent/issue-1600', repo: { full_name: repoName } } };
+  const rec = { mode: 'recheck', kind: 'auto-merge-recheck' };
+  assert.deepEqual([
+    chkPr(linkedPr, rec),
+    chkPr(linkedPr, { ...rec, expectedIssueNumber: 9999 }),
+    chkPr(linkedPr, { ...rec, expectedPrNumber: 1641 }),
+    chkPr(stackedPr, rec),
+    chkPr(stackedPr),
+    chkPr({ ...linkedPr, head: { ...linkedPr.head, ref: 'harness/manual-pr' }, labels: [{ name: 'auto-merge' }] }),
+    chkPr({ ...linkedPr, user: { login: DEPENDABOT_LOGIN } }),
+    chkPr({ ...linkedPr, head: { ...linkedPr.head, sha: 'b'.repeat(40) } }),
+  ], [true, false, false, false, true, false, false, false]);
 });
 
 test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triage retry/replenish, clean_merge & CI check-runs handoff', () => {
@@ -7423,15 +7338,13 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   assert.deepEqual([isDecomposeRequestComment({ user: bridgeUser, body: substantiveBreaker.body }), isDecomposeRequestComment(substantiveBreaker)], [false, true]);
 
   const starvedBoard = [
-    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [], circuitBroken: false },
-    { number: 1604, title: 'Generators wave 1', body: 'lift/plugins/sytrus/plugin.tsv', openBlockers: [1599], circuitBroken: false },
+    { number: 1599, title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', openBlockers: [] },
+    { number: 1604, title: 'Generators wave 1', body: 'lift/plugins/sytrus/plugin.tsv', openBlockers: [1599] },
   ];
-  const nonStarvedBoard = [...starvedBoard, { number: 1620, title: 'Runnable task', body: '', openBlockers: [], circuitBroken: false }];
-  const truncatedBoard = [...starvedBoard, { number: 1621, title: 'Unverified task', body: '', openBlockers: [], circuitBroken: false, commentsTruncated: true }];
+  const nonStarvedBoard = [...starvedBoard, { number: 1620, title: 'Runnable task', body: '', openBlockers: [] }];
   const subTarget = { number: 1599, node_id: 'I_1599', title: 'FLEX integration', body: 'lift/crates/ss-build/src/plugins.rs', state: 'open', pull_request: false, issueType: 'Task', user: humanUser, decomposeComment: substantiveBreaker, comments: [substantiveBreaker], openBlockers: [], blockingDependents: [1604] };
   const subStarvedBud = checkBudget({ openIssues: starvedBoard, decomposeTarget: subTarget, nowMs });
   assert.deepEqual([subStarvedBud.allow, subStarvedBud.mode, subStarvedBud.canReplenish, subStarvedBud.otherRunnableOpenCount, subStarvedBud.remainingSlots], [true, 'decompose', true, 0, 1]);
-  assert.equal(checkBudget({ openIssues: truncatedBoard, decomposeTarget: subTarget, nowMs }).canReplenish, false);
   assert.match(buildPmPrompt({ snapshot: { openIssues: starvedBoard, closedIssues: [], openPrs: [], decomposeTarget: subTarget } }), /Queue starvation fallback/);
 
   const unblockedIssue = { title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化（Fruity dB Meter〜Transient Processor）', size: 'XL', blocked_by: [], body: '## 対象\n- lift/plugins/gross-beat/plugin.tsv\n- inputs/plugin-classes.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" gross-beat\n```' };
@@ -7440,7 +7353,6 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   assert.deepEqual([validRep.ok, validRep.mode, validRep.issues.length], [true, 'replenish', 1]);
   assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Hot collide', issues: [hotCollideIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
   assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Not starved', issues: [unblockedIssue] }, { openIssues: nonStarvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
-  assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Truncated unverified', issues: [unblockedIssue] }, { openIssues: truncatedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
 
   const mockProject = () => ({ id: 'PVT_3', fields: { nodes: [{ id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] }, { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) }] } });
   const baseDeps = { triggerEvent: 'issue_comment', triggerIssueNum: '1599', repoRoot: repo, fetchClosedIssues: () => [], fetchOpenPrs: () => [], fetchProject: mockProject, fetchIssue: () => ({ number: 1599, node_id: 'I_1599', title: subTarget.title, body: subTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }), fetchIssueComments: () => [substantiveBreaker], fetchIssueBlockers: () => [], fetchIssueBlocking: () => [] };

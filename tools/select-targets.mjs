@@ -54,7 +54,7 @@ export function isTriggerSuperseded(comments, triggerCommentId) {
     if (c.user?.type !== 'Bot') continue;
     const login = c.user?.login;
     const body = String(c.body ?? '').trim();
-    if (login === BRIDGE_BOT_LOGIN && (parseTriggerComment(c).ok || body.startsWith('<!-- harness-v2:circuit-breaker'))) {
+    if (login === BRIDGE_BOT_LOGIN && parseTriggerComment(c).ok) {
       return true;
     }
     if (login === WORKER_BOT_LOGIN && body.startsWith('<!-- harness-v2:status:in-progress')) {

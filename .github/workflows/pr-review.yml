@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   resolve:
-    if: "(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && (startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:') || startsWith(github.event.comment.body, '<!-- project-bridge:auto-merge:recheck ') || startsWith(github.event.comment.body, '<!-- project-bridge:pr-review:rerun ')))"
+    if: "(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') || (github.event_name == 'issue_comment' && github.event.comment.user.login == 'oc-bridge-for-signature-studio[bot]' && ((github.event.issue.pull_request != null && startsWith(github.event.comment.body, '<!-- project-bridge:dependabot:')) || (github.event.issue.pull_request == null && (startsWith(github.event.comment.body, '<!-- project-bridge:auto-merge:recheck ') || startsWith(github.event.comment.body, '<!-- project-bridge:pr-review:rerun ')))))"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -119,8 +119,7 @@ jobs:
           name: pr-review-${{ needs.resolve.outputs.pr_number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/review-in
       - run: |
-          set -euo pipefail; v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"; curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"
-          echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -; mkdir -p "$b" ~/.config/botid; tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
+          set -euo pipefail; v=0.2.3; f="botid_${v}_linux_amd64.tar.gz"; b="$RUNNER_TEMP/botid-bin"; curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -o "$RUNNER_TEMP/$f" "https://github.com/pycabbage/botid/releases/download/v$v/$f"; echo "fffa02853f88cf20637970f219f682c7a7768427169d4dc883491995d019fc50  $RUNNER_TEMP/$f" | sha256sum -c -; mkdir -p "$b" ~/.config/botid; tar -xzf "$RUNNER_TEMP/$f" -C "$b" botid
           trap 'rm -f ~/.config/botid/config.json "${GH_CONFIG_DIR:-/nonexistent}/hosts.yml"' EXIT; (umask 077; jq -n --arg c "$APP_CLIENT_ID" --arg k "$APP_PRIVATE_KEY" --argjson i "$APP_INSTALLATION_ID" '{default:"worker",identities:{worker:{clientId:$c,privateKey:$k,installationId:$i}}}' > ~/.config/botid/config.json)
           "$b/botid" issue 2>/dev/null; e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}"); rm -f ~/.config/botid/config.json; export GIT_CONFIG_GLOBAL GH_CONFIG_DIR; GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL); GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
           verdict=$(jq -r .verdict "$RUNNER_TEMP/review-in/verdict.json"); linked=$(cat "$RUNNER_TEMP/review-in/linked.txt" || true); event=REQUEST_CHANGES; st=CHANGES_REQUESTED; [ "$verdict" = "APPROVE" ] && { event=APPROVE; st=APPROVED; }; t0=$(date -u -d '5 seconds ago' +%Y-%m-%dT%H:%M:%SZ); jq -Rs --arg c "$HEAD_SHA" --arg e "$event" '{commit_id:$c,event:$e,body:.}' "$RUNNER_TEMP/review-in/review-body.md" > "$RUNNER_TEMP/review-payload.json"
@@ -135,7 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: auto-merge-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
+      group: auto-merge-pr-${{ needs.resolve.outputs.pr_number || github.event.pull_request.number || github.event.issue.number || github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7.0.1
@@ -143,7 +142,9 @@ jobs:
           ref: main
           persist-credentials: false
       - env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
           APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.GH_APP_PEM }}
           APP_INSTALLATION_ID: ${{ vars.GH_APP_INSTALLATION_ID }}
-        run: bash tools/harness-v2/run-auto-merge.sh "${{ needs.resolve.outputs.pr_number }}" "${{ needs.resolve.outputs.head_sha }}" "Auto-Merge Gate (pr-review)"
+        run: bash tools/harness-v2/run-auto-merge.sh "$PR_NUMBER" "$HEAD_SHA" "Auto-Merge Gate (pr-review)"

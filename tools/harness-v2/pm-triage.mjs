@@ -13,12 +13,10 @@ import { BRIDGE_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './c
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
 import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER } from './model-router.mjs';
-import { normalizeGraphqlAuthorLogin } from './reconcile.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
 export const PM_REPLENISHED_MARKER_PREFIX = '<!-- harness-v2:pm-replenished';
-export const CIRCUIT_BREAKER_MARKER = '<!-- harness-v2:circuit-breaker -->';
 export const MAX_ISSUES_PER_RUN = 20;
 export const MAX_DECOMPOSE_PER_ISSUE = 1;
 export const MAX_ISSUES_PER_DECOMPOSE = 1;
@@ -98,14 +96,6 @@ query($owner: String!, $name: String!, $endCursor: String) {
         blockedBy(first: 20) {
           pageInfo { hasNextPage }
           nodes { number state }
-        }
-        comments(last: 100) {
-          pageInfo { hasPreviousPage }
-          nodes {
-            author { __typename login }
-            body
-            createdAt
-          }
         }
       }
     }
@@ -728,38 +718,6 @@ export function isDecomposeRequestComment(comment) {
   return body.startsWith(DECOMPOSE_REQUEST_MARKER);
 }
 
-export function deriveCircuitBreakerState(comments = []) {
-  if (!Array.isArray(comments)) return 'unknown';
-  let state = 'unknown';
-  for (const c of comments) {
-    const type = String(c?.user?.type ?? '');
-    const login = String(c?.user?.login ?? '');
-    const body = String(c?.body ?? '').trim();
-    if (type === 'Bot') {
-      if (login === BRIDGE_BOT_LOGIN) {
-        if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
-          state = 'active';
-        } else if (body.startsWith('<!-- project-bridge:run')) {
-          state = 'cleared';
-        }
-      } else if (login === WORKER_BOT_LOGIN) {
-        if (body.startsWith(CIRCUIT_BREAKER_MARKER)) {
-          state = 'active';
-        } else if (body.startsWith('<!-- harness-v2:status:in-progress')) {
-          state = 'cleared';
-        }
-      }
-    } else if (type === 'User' && TRUSTED_OPERATOR_LOGINS.has(login)) {
-      state = 'cleared';
-    }
-  }
-  return state;
-}
-
-export function hasActiveCircuitBreaker(comments = []) {
-  return deriveCircuitBreakerState(comments) === 'active';
-}
-
 export function hasActiveDecomposeRequest(comments = []) {
   if (!Array.isArray(comments)) return false;
   let active = false;
@@ -952,14 +910,9 @@ export function checkBudget({
   const openTaskCount = nonPrOpen.length;
   const isIssueBlocked = (i) =>
     (Array.isArray(i?.openBlockers) && i.openBlockers.length > 0) || i?.blockedTruncated === true;
-  const haltedTaskCount = nonPrOpen.filter((i) => i?.circuitBroken === true).length;
-  const blockedTaskCount = nonPrOpen.filter((i) => i?.circuitBroken !== true && isIssueBlocked(i)).length;
-  const truncatedCommentsTaskCount = nonPrOpen.filter(
-    (i) => i?.circuitBroken !== true && !isIssueBlocked(i) && i?.commentsTruncated === true,
-  ).length;
-  const activeOpenCount = openTaskCount - haltedTaskCount;
-  const runnableOpenCount = Math.max(0, activeOpenCount - blockedTaskCount - truncatedCommentsTaskCount);
-  const queueStats = { openTaskCount, activeOpenCount, runnableOpenCount, blockedTaskCount, haltedTaskCount, truncatedCommentsTaskCount };
+  const blockedTaskCount = nonPrOpen.filter((i) => isIssueBlocked(i)).length;
+  const runnableOpenCount = Math.max(0, openTaskCount - blockedTaskCount);
+  const queueStats = { openTaskCount, runnableOpenCount, blockedTaskCount };
   if (decomposeTarget != null) {
     const targetNum = Number(decomposeTarget?.number);
     const pfx = `issue #${targetNum}`;
@@ -993,9 +946,9 @@ export function checkBudget({
     }
     const remainingSlots = MAX_ISSUES_PER_DECOMPOSE;
     const otherRunnableOpenCount = nonPrOpen.filter(
-      (i) => Number(i?.number) !== targetNum && i?.circuitBroken !== true && !isIssueBlocked(i) && i?.commentsTruncated !== true,
+      (i) => Number(i?.number) !== targetNum && !isIssueBlocked(i),
     ).length;
-    const queueConfirmedStarved = otherRunnableOpenCount === 0 && truncatedCommentsTaskCount === 0;
+    const queueConfirmedStarved = otherRunnableOpenCount === 0;
     return {
       allow: true,
       mode: 'decompose',
@@ -1018,7 +971,7 @@ export function checkBudget({
   const remainingSlots = MAX_ISSUES_PER_RUN;
   return {
     allow: true,
-    reason: `triage eligible (open=${activeOpenCount}, total=${openTaskCount}, runnable=${runnableOpenCount}, blocked=${blockedTaskCount}, halted=${haltedTaskCount}, maxNew=${remainingSlots})`,
+    reason: `triage eligible (open=${openTaskCount}, runnable=${runnableOpenCount}, blocked=${blockedTaskCount}, maxNew=${remainingSlots})`,
     ...queueStats,
     remainingSlots,
   };
@@ -1217,11 +1170,7 @@ function formatSnapshotSummaries(snapshot = {}) {
             : i.blockedTruncated === true
               ? 'BLOCKED'
               : '';
-        const stateParts = [];
-        if (i.circuitBroken === true) stateParts.push('HALTED: circuit-breaker');
-        if (blockerLabel) stateParts.push(blockerLabel);
-        if (i.circuitBroken !== true && i.commentsTruncated === true) stateParts.push('UNVERIFIED: comments truncated');
-        const stateTag = stateParts.length > 0 ? ` [${stateParts.join('; ')}]` : ' [RUNNABLE]';
+        const stateTag = blockerLabel ? ` [${blockerLabel}]` : ' [RUNNABLE]';
         const linkedPrs = prByIssue.get(Number(i.number)) ?? [];
         const prTag = linkedPrs.length > 0 ? ` [${linkedPrs.map((n) => `PR #${n}`).join(', ')} open]` : '';
         return `- #${i.number}: ${i.title}${hint}${stateTag}${prTag}`;
@@ -1393,7 +1342,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     'You are the stateless, read-only Event-Driven PM Planner for Signature Studio.',
     `Trigger: ${snapshot.trigger ?? 'issue/pr closed'}.`,
     `Per-run response limit: up to ${budget.remainingSlots} new Task issue(s) this run (L-117: zero artificial open-task or 24h caps; parallelize disjoint milestones cleanly across available runners).`,
-    `Queue health: runnable=${budget.runnableOpenCount}, blocked=${budget.blockedTaskCount}, halted=${budget.haltedTaskCount}, totalOpen=${budget.openTaskCount} (active=${budget.activeOpenCount}, maxNew=${budget.remainingSlots}).`,
+    `Queue health: runnable=${budget.runnableOpenCount}, blocked=${budget.blockedTaskCount}, totalOpen=${budget.openTaskCount} (maxNew=${budget.remainingSlots}).`,
     '',
     '### Planning Rules',
     '1. Only propose new Task issues for genuine, concrete unaddressed milestones in pm-work/plan.md or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue.',
@@ -1493,28 +1442,11 @@ function ghGqlPaginate(query, variables = {}) {
 }
 
 export function mapOpenIssueNode(node) {
-  const mappedComments = (node?.comments?.nodes ?? []).map((c) => ({
-    user: c?.author
-      ? {
-          type:
-            c.author.__typename === 'Bot'
-              ? 'Bot'
-              : c.author.__typename === 'User'
-                ? 'User'
-                : String(c.author.__typename ?? ''),
-          login: normalizeGraphqlAuthorLogin(c.author),
-        }
-      : null,
-    body: typeof c?.body === 'string' ? c.body : '',
-    created_at: String(c?.createdAt ?? ''),
-  }));
   const openBlockers = (node?.blockedBy?.nodes ?? [])
     .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
     .map((b) => Number(b.number))
     .filter((n) => Number.isInteger(n) && n > 0)
     .sort((a, b) => a - b);
-  const breakerState = deriveCircuitBreakerState(mappedComments);
-  const commentsTruncated = Boolean(node?.comments?.pageInfo?.hasPreviousPage) && breakerState === 'unknown';
   return {
     number: Number(node?.number ?? 0),
     title: String(node?.title ?? ''),
@@ -1522,8 +1454,6 @@ export function mapOpenIssueNode(node) {
     created_at: String(node?.createdAt ?? ''),
     openBlockers,
     blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
-    commentsTruncated,
-    circuitBroken: breakerState === 'active',
   };
 }
 
@@ -1544,17 +1474,7 @@ export function collectOpenIssues(repo, deps = {}) {
     throw new Error(`invalid repo for collect-open: ${repo}`);
   }
   const fetchPages = deps.fetchOpenIssuePages ?? ((o, n) => ghGqlPaginate(Q_OPEN_ISSUES, { owner: o, name: n }));
-  const fetchIssueComments =
-    deps.fetchIssueComments ?? ((r, n) => ghApiPaginate(`repos/${r}/issues/${n}/comments?per_page=100`));
-  return mapOpenIssuePages(fetchPages(owner, name)).map((issue) => {
-    if (!issue.commentsTruncated) return issue;
-    const fullComments = fetchIssueComments(repo, issue.number) ?? [];
-    return {
-      ...issue,
-      circuitBroken: hasActiveCircuitBreaker(fullComments),
-      commentsTruncated: false,
-    };
-  });
+  return mapOpenIssuePages(fetchPages(owner, name));
 }
 
 export function collectClosedIssues(repo, deps = {}) {
@@ -1790,7 +1710,7 @@ export function applyPlan(repo, plan, deps = {}) {
       if (!liveBudget.canReplenish) {
         skipped.push({
           title: item.title,
-          reason: `live queue not confirmed starved (otherRunnable=${liveBudget.otherRunnableOpenCount ?? liveBudget.runnableOpenCount}, unverified=${liveBudget.truncatedCommentsTaskCount})`,
+          reason: `live queue not confirmed starved (otherRunnable=${liveBudget.otherRunnableOpenCount})`,
         });
         break;
       }
@@ -1907,8 +1827,6 @@ export function applyPlan(repo, plan, deps = {}) {
       status: targetStatus,
       openBlockers,
       blockedTruncated: false,
-      commentsTruncated: false,
-      circuitBroken: false,
     });
   }
   return {

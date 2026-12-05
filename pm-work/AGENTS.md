@@ -18,8 +18,8 @@
 
 ## 3. イベントチェーン無デッドエンド原則と L-115 の遵守
 - Issue 作成 → 作業者実行（`agent-v2.yml`）→ PR 作成 → CI / CodeQL / LLM レビュー（`app-ci.yml`・`engine-build.yml`・`pr-review.yml`）→ Merge Queue → `main` マージ → 後続タスク起票・ブロック解除・スタック PR 更新（`pm-triage.yml`・`oc-bridge`・`restack-children`）の全遷移をイベント駆動で確実に連鎖させ、途切れや無言停止（デッドエンド）をゼロにする。
-- `L-115` を厳守し、停止中チケット・`In progress`・`In review`・`circuit-breaker` 状態を定期タイマーで再起動する仕組みは導入しない。定期実行は `oc-bridge` Workers 側の `scheduled()`（`*/2 * * * *`）による `KILL_SWITCH_KV` 監視および未着手・未ブロック `Backlog`/`Ready` タスクの起動のみに限定する（`In progress` は同時実行上限 6 の読み取り専用カウントのみ）。
-- 障害復旧（`select-and-route` 失敗時のフォールバック報告、自動マージの短時間反映待ち・再試行・CodeQL 後着時の `auto-merge:recheck`、`pr-review` クラッシュ時の `pr-review:rerun`、スタック子 PR 更新競合時の `restack-conflict`、`pm-triage` の検証失敗時 1 回リトライおよび枯渇時 `replenish`、Merge Queue 退去時の `clean_merge` 短絡、`ci-failure` チェック診断＋失敗 Actions ジョブ最大 3 件のログ抜粋注入、非停止 `decompose-request` による前提タスク分解、`OPENCODE_MODEL_SLOW` 単発実行後の `OPENCODE_MODEL` 無停止継続、および `perf-gate` 起動タイムアウト診断）はすべてイベント駆動で実装し、作業者・ワークフロー側の再試行回数上限で停止させない（`L-116`・`L-117`）。
+- `L-115` を厳守し、停止中チケット・`In progress`・`In review`・`pm-decomposed` 状態を定期タイマーで再起動する仕組みは導入しない。定期実行は `oc-bridge` Workers 側の `scheduled()`（`*/2 * * * *`）による `KILL_SWITCH_KV` 監視および未着手・未ブロック `Backlog`/`Ready` タスクの起動のみに限定する（人工的な同時実行上限は `L-117` により廃止し、単一スイープあたりの起動数のみ技術的安全上限 `maxLaunchesPerSweep=20` で制限。`In progress` は読み取り専用観測のみで再起動しない）。
+- 障害復旧（`select-and-route` 失敗時のフォールバック報告、自動マージの短時間反映待ち・再試行・CodeQL 後着時の紐付き Issue 経由 `auto-merge:recheck`、`pr-review` クラッシュ時の紐付き Issue 経由 `pr-review:rerun`（120 秒クールダウン）、スタック子 PR 更新競合時の `restack-conflict`、`pm-triage` の検証失敗時 1 回リトライおよび枯渇時 `replenish`、Merge Queue 退去時の `clean_merge` 短絡、`ci-failure` チェック診断＋失敗 Actions ジョブ最大 3 件のログ抜粋注入、非停止 `decompose-request` による前提タスク分解と `Backlog`/`In review` 競合保護、`OPENCODE_MODEL_SLOW` 単発実行後の `OPENCODE_MODEL` 無停止継続、および `perf-gate` 起動タイムアウト診断）はすべてイベント駆動で実装し、作業者・ワークフロー・`oc-bridge` 全体で再試行回数上限によるサーキットブレーカー停止を行わない（`L-116`・`L-117`）。
 
 ## 4. 継続的な改善 ↔ 監視ループ
 - 1 回の修正マージで完了とせず、本番の監視とハーネス改善を継続的に往復する。
