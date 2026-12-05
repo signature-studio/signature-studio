@@ -1,34 +1,22 @@
 #!/usr/bin/env node
-// tools/harness-v2/dependabot-pr.mjs resolve [EVENT_PATH] [--pr-review] | halt-rerun-crash PR_NUMBER HEAD_SHA
-// Fail-closed resolver & validator for project-bridge PR issue_comment triggers and pr-review rerun crash halt.
+// tools/harness-v2/dependabot-pr.mjs resolve [EVENT_PATH] [--pr-review]
+// Fail-closed resolver & validator for project-bridge PR issue_comment triggers.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AUTO_MERGE_LABEL,
-  REVIEW_BOT_LOGIN,
   detectPrScope,
   isDependabotAllowedFiles,
   isDependabotPr,
 } from './auto-merge-gate.mjs';
-import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN, WORKER_BOT_LOGIN } from './constants.mjs';
-import {
-  ATTEMPT_MARKER,
-  CIRCUIT_BREAKER_MARKER,
-  LLM_REVIEW_CHANGES_REQUESTED_MARKER,
-  SENDBACK_MARKER,
-  STATUS_IN_PROGRESS_MARKER,
-  UNBLOCKED_RETRY_MARKER,
-} from './model-router.mjs';
+import { BRIDGE_BOT_LOGIN, DEPENDABOT_LOGIN } from './constants.mjs';
 
 export const DEPENDABOT_RUN_RE = /^<!-- project-bridge:dependabot:(run|recheck) ([0-9a-f]{40}) -->$/i;
 export const PR_AUTO_MERGE_RECHECK_RE = /^<!-- project-bridge:auto-merge:recheck ([0-9a-f]{40}) -->$/i;
 export const PR_REVIEW_RERUN_RE = /^<!-- project-bridge:pr-review:rerun ([0-9a-f]{40}) -->$/i;
 const STACKED_BASE_REF_RE = /^agent\/issue-[1-9][0-9]*$/;
-const AGENT_ISSUE_REF_RE = /^agent\/issue-([1-9][0-9]*)$/;
-const REQUEUE_MARKER = '<!-- project-bridge:requeue-unmerged-pr -->';
-const LEASE_WINDOW_MS = 130 * 60 * 1000;
 
 export function parseDependabotTriggerComment(comment = {}) {
   if (String(comment?.user?.login ?? '') !== BRIDGE_BOT_LOGIN) {
@@ -259,218 +247,6 @@ export function validateDependabotPrPayload({
   };
 }
 
-export function evaluatePrReviewRerunHalt({
-  pr = {},
-  reviews = null,
-  issueComments = null,
-  repo = '',
-  expectedSha = '',
-  nowMs = Date.now(),
-} = {}) {
-  const prNumber = Number(pr?.number);
-  if (!Number.isInteger(prNumber) || prNumber <= 0) {
-    return { shouldHalt: false, reason: 'invalid-pr-number' };
-  }
-  if (String(pr?.state ?? '').toLowerCase() !== 'open') {
-    return { shouldHalt: false, reason: 'pr-not-open' };
-  }
-  if (pr?.draft) {
-    return { shouldHalt: false, reason: 'pr-draft' };
-  }
-  const headRepo = String(pr?.head?.repo?.full_name ?? '');
-  const baseRepo = String(pr?.base?.repo?.full_name ?? '');
-  if (!headRepo || headRepo !== baseRepo || (repo && baseRepo !== repo)) {
-    return { shouldHalt: false, reason: 'repo-mismatch' };
-  }
-  const actualSha = String(pr?.head?.sha ?? '').toLowerCase();
-  const targetSha = String(expectedSha ?? '').toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(actualSha) || actualSha !== targetSha) {
-    return { shouldHalt: false, reason: 'stale-sha' };
-  }
-  const branchMatch = AGENT_ISSUE_REF_RE.exec(String(pr?.head?.ref ?? ''));
-  if (!branchMatch) {
-    return { shouldHalt: false, reason: 'not-agent-issue-pr' };
-  }
-  const issueNumber = Number(branchMatch[1]);
-  if (!Array.isArray(reviews)) {
-    return { shouldHalt: false, reason: 'unverified-reviews' };
-  }
-  if (!Array.isArray(issueComments)) {
-    return { shouldHalt: false, reason: 'unverified-comments' };
-  }
-  const isReviewBot = (u) => u?.type === 'Bot' && String(u?.login ?? '') === REVIEW_BOT_LOGIN;
-  const approvedOnSha = reviews.some(
-    (r) => isReviewBot(r?.user) && String(r?.commit_id ?? '').toLowerCase() === actualSha && r?.state === 'APPROVED',
-  );
-  if (approvedOnSha) {
-    return { shouldHalt: false, reason: 'review-submitted' };
-  }
-  const changesRequestedOnSha = reviews.some(
-    (r) =>
-      isReviewBot(r?.user) &&
-      String(r?.commit_id ?? '').toLowerCase() === actualSha &&
-      r?.state === 'CHANGES_REQUESTED',
-  );
-  const shortSha = actualSha.slice(0, 12);
-  const prShaNeedle = `pr #${prNumber} (${shortSha})`;
-  let hasLlmReviewSendbackComment = false;
-  let haltedByBreaker = false;
-  let leaseActive = false;
-  let latestLeaseStartMs = null;
-  for (const c of issueComments) {
-    if (!c || typeof c !== 'object') continue;
-    const type = String(c?.user?.type ?? '');
-    const login = String(c?.user?.login ?? '');
-    const body = String(c?.body ?? '');
-    const trimmed = body.trim();
-    if (type !== 'Bot') continue;
-    const rawTime = c?.created_at ?? c?.createdAt;
-    const parsedMs = typeof rawTime === 'string' ? Date.parse(rawTime) : Number.NaN;
-    const effectiveMs = Number.isNaN(parsedMs) ? nowMs : parsedMs;
-    if (login === REVIEW_BOT_LOGIN) {
-      if (
-        trimmed.startsWith(LLM_REVIEW_CHANGES_REQUESTED_MARKER) &&
-        trimmed.toLowerCase().includes(prShaNeedle)
-      ) {
-        hasLlmReviewSendbackComment = true;
-      }
-      continue;
-    }
-    if (login === BRIDGE_BOT_LOGIN) {
-      if (trimmed.startsWith(CIRCUIT_BREAKER_MARKER)) {
-        haltedByBreaker = true;
-        leaseActive = false;
-      } else if (trimmed.startsWith(REQUEUE_MARKER)) {
-        leaseActive = false;
-      } else if (trimmed.startsWith('<!-- project-bridge:run')) {
-        leaseActive = true;
-        latestLeaseStartMs = latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
-        if (trimmed === SENDBACK_MARKER || trimmed === UNBLOCKED_RETRY_MARKER) {
-          haltedByBreaker = false;
-        }
-      }
-      continue;
-    }
-    if (login === WORKER_BOT_LOGIN) {
-      if (trimmed.startsWith(STATUS_IN_PROGRESS_MARKER)) {
-        leaseActive = true;
-        latestLeaseStartMs = latestLeaseStartMs === null ? effectiveMs : Math.max(latestLeaseStartMs, effectiveMs);
-      } else if (trimmed.startsWith(CIRCUIT_BREAKER_MARKER)) {
-        haltedByBreaker = true;
-        leaseActive = false;
-      } else if (trimmed.startsWith(`${ATTEMPT_MARKER}:`)) {
-        leaseActive = false;
-      }
-    }
-  }
-  if (changesRequestedOnSha && hasLlmReviewSendbackComment) {
-    return { shouldHalt: false, reason: 'review-submitted' };
-  }
-  if (haltedByBreaker) {
-    return { shouldHalt: false, reason: 'already-halted' };
-  }
-  const inFlightLease = leaseActive && latestLeaseStartMs !== null && nowMs - latestLeaseStartMs < LEASE_WINDOW_MS;
-  if (inFlightLease) {
-    return { shouldHalt: false, reason: 'in-flight-lease' };
-  }
-  return {
-    shouldHalt: true,
-    issueNumber,
-    prNumber,
-    headSha: actualSha,
-    body: `${CIRCUIT_BREAKER_MARKER} Halted after pr-review failure rerun on sha ${shortSha}; move back to In progress or comment to reset.`,
-  };
-}
-
-function sleepSync(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return;
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
-}
-
-export function executePrReviewRerunHalt({
-  prNumber,
-  headSha,
-  repo,
-  fetchPr,
-  fetchReviews,
-  fetchIssueComments,
-  postIssueComment,
-  sleepFn = sleepSync,
-  nowMs = Date.now(),
-  retryDelaysMs = [2000, 4000],
-}) {
-  const pr = fetchPr(prNumber);
-  const preCheck = evaluatePrReviewRerunHalt({
-    pr,
-    reviews: [],
-    issueComments: [],
-    repo,
-    expectedSha: headSha,
-    nowMs,
-  });
-  if (!preCheck.shouldHalt) {
-    return { ok: true, halted: false, reason: preCheck.reason };
-  }
-  const reviews = fetchReviews(prNumber);
-  const issueComments = fetchIssueComments(preCheck.issueNumber);
-  const decision = evaluatePrReviewRerunHalt({
-    pr,
-    reviews,
-    issueComments,
-    repo,
-    expectedSha: headSha,
-    nowMs,
-  });
-  if (!decision.shouldHalt) {
-    return { ok: true, halted: false, reason: decision.reason };
-  }
-  const maxAttempts = retryDelaysMs.length + 1;
-  let lastErr = null;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (attempt > 1) {
-      try {
-        const freshPr = fetchPr(prNumber);
-        const freshReviews = fetchReviews(prNumber);
-        const freshComments = fetchIssueComments(decision.issueNumber);
-        const recheck = evaluatePrReviewRerunHalt({
-          pr: freshPr,
-          reviews: freshReviews,
-          issueComments: freshComments,
-          repo,
-          expectedSha: headSha,
-          nowMs,
-        });
-        if (!recheck.shouldHalt) {
-          return { ok: true, halted: recheck.reason === 'already-halted', reason: recheck.reason };
-        }
-      } catch (readErr) {
-        lastErr = readErr;
-        if (attempt < maxAttempts) {
-          sleepFn(retryDelaysMs[attempt - 1]);
-          continue;
-        }
-        throw readErr;
-      }
-    }
-    try {
-      postIssueComment(decision.issueNumber, decision.body);
-      return {
-        ok: true,
-        halted: true,
-        issueNumber: decision.issueNumber,
-        prNumber: decision.prNumber,
-        headSha: decision.headSha,
-      };
-    } catch (postErr) {
-      lastErr = postErr;
-      if (attempt < maxAttempts) {
-        sleepFn(retryDelaysMs[attempt - 1]);
-      }
-    }
-  }
-  throw lastErr;
-}
-
 function writeResolveOutputs(result) {
   const outPath = process.env.GITHUB_OUTPUT;
   if (outPath) {
@@ -514,47 +290,18 @@ function ghApiPaginateArray(path) {
 
 function main(argv) {
   const [cmd, ...rest] = argv;
-  if (cmd === 'halt-rerun-crash') {
-    const [prArg, shaArg, extra] = rest;
-    const prNumber = Number(prArg);
-    const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY;
-    if (!Number.isInteger(prNumber) || prNumber <= 0 || !/^[0-9a-f]{40}$/i.test(String(shaArg ?? '')) || extra) {
-      process.stderr.write('usage: dependabot-pr.mjs halt-rerun-crash PR_NUMBER HEAD_SHA\n');
-      return 2;
-    }
-    if (!repo) {
-      process.stderr.write('dependabot-pr: GH_REPO or GITHUB_REPOSITORY is required\n');
-      return 2;
-    }
-    const result = executePrReviewRerunHalt({
-      prNumber,
-      headSha: String(shaArg).toLowerCase(),
-      repo,
-      fetchPr: (n) => ghApiJson(`repos/${repo}/pulls/${n}`),
-      fetchReviews: (n) => ghApiPaginateArray(`repos/${repo}/pulls/${n}/reviews`),
-      fetchIssueComments: (n) => ghApiPaginateArray(`repos/${repo}/issues/${n}/comments`),
-      postIssueComment: (issueNum, body) =>
-        gh(['issue', 'comment', String(issueNum), '--repo', repo, '--body', body]),
-    });
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    return 0;
-  }
   let allowPrReview = false;
   let eventPathArg = '';
   for (const arg of rest) {
     if (arg === '--pr-review') allowPrReview = true;
     else if (!eventPathArg) eventPathArg = arg;
     else {
-      process.stderr.write(
-        'usage: dependabot-pr.mjs resolve [EVENT_PATH] [--pr-review] | halt-rerun-crash PR_NUMBER HEAD_SHA\n',
-      );
+      process.stderr.write('usage: dependabot-pr.mjs resolve [EVENT_PATH] [--pr-review]\n');
       return 2;
     }
   }
   if (cmd !== 'resolve') {
-    process.stderr.write(
-      'usage: dependabot-pr.mjs resolve [EVENT_PATH] [--pr-review] | halt-rerun-crash PR_NUMBER HEAD_SHA\n',
-    );
+    process.stderr.write('usage: dependabot-pr.mjs resolve [EVENT_PATH] [--pr-review]\n');
     return 2;
   }
   const eventPath = eventPathArg || process.env.GITHUB_EVENT_PATH;

@@ -125,8 +125,6 @@ import {
 } from '../tools/harness-v2/verify-merge-group.mjs';
 import {
   DEPENDABOT_RUN_RE,
-  evaluatePrReviewRerunHalt,
-  executePrReviewRerunHalt,
   extractDependabotEventTrigger,
   extractPrReviewEventTrigger,
   parseDependabotTriggerComment,
@@ -7583,116 +7581,6 @@ test('Wave 2A P0-2: auto-merge-gate settle loop and merge retry/race/clean-statu
   assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, ref: 'harness/manual-pr' }, labels: [{ name: 'auto-merge' }] }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, true);
   assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, user: { login: DEPENDABOT_LOGIN } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
   assert.equal(validatePrReviewCommentPayload({ pr: { ...basePr, head: { ...basePr.head, sha: 'b'.repeat(40) } }, repo: repoName, expectedSha: headSha, mode: 'run', kind: 'pr-review-rerun' }).ok, false);
-
-  // Wave 2B pr-review:rerun 2nd-crash halt evaluator & idempotent executor (issue_comment runs on main, so pr-review.yml auto-merge halts directly)
-  const nowMs = Date.parse('2026-12-05T00:00:00Z');
-  const prOpenedComments = [
-    { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, created_at: '2026-12-04T23:00:00Z', body: '<!-- project-bridge:run -->' },
-    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:10:00Z', body: '<!-- harness-v2:attempt:pr-opened tier=primary -->' },
-  ];
-  const haltYes = evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: prOpenedComments, repo: repoName, expectedSha: headSha, nowMs });
-  assert.deepEqual([haltYes.shouldHalt, haltYes.issueNumber, haltYes.prNumber], [true, 1640, 1640]);
-  assert.equal(haltYes.body, `${CIRCUIT_BREAKER_MARKER} Halted after pr-review failure rerun on sha ${headSha.slice(0, 12)}; move back to In progress or comment to reset.`);
-  assert.equal(isSubstantiveBreakerComment({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body: haltYes.body }), false);
-  // Skip when oc-pm legitimately delivered APPROVED or CHANGES_REQUESTED + issue sendback comment
-  assert.deepEqual(
-    evaluatePrReviewRerunHalt({
-      pr: basePr,
-      reviews: [{ user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, commit_id: headSha, state: 'APPROVED' }],
-      issueComments: prOpenedComments,
-      repo: repoName,
-      expectedSha: headSha,
-      nowMs,
-    }),
-    { shouldHalt: false, reason: 'review-submitted' },
-  );
-  const llmSendbackComment = {
-    user: { type: 'Bot', login: REVIEW_BOT_LOGIN },
-    created_at: '2026-12-04T23:20:00Z',
-    body: `<!-- harness-v2:llm-review:changes-requested --> Automated LLM Code Review requested changes on PR #1640 (${headSha.slice(0, 12)}): fix bug`,
-  };
-  assert.deepEqual(
-    evaluatePrReviewRerunHalt({
-      pr: basePr,
-      reviews: [{ user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, commit_id: headSha, state: 'CHANGES_REQUESTED' }],
-      issueComments: [...prOpenedComments, llmSendbackComment],
-      repo: repoName,
-      expectedSha: headSha,
-      nowMs,
-    }),
-    { shouldHalt: false, reason: 'review-submitted' },
-  );
-  // Half-crash (CHANGES_REQUESTED review posted but issue sendback comment failed) still halts instead of stalling
-  assert.equal(
-    evaluatePrReviewRerunHalt({
-      pr: basePr,
-      reviews: [{ user: { type: 'Bot', login: REVIEW_BOT_LOGIN }, commit_id: headSha, state: 'CHANGES_REQUESTED' }],
-      issueComments: prOpenedComments,
-      repo: repoName,
-      expectedSha: headSha,
-      nowMs,
-    }).shouldHalt,
-    true,
-  );
-  // Skip stale SHA, non-agent PR, active breaker, active in-flight lease, non-array inputs; re-halt after sendback reset
-  assert.equal(evaluatePrReviewRerunHalt({ pr: { ...basePr, head: { ...basePr.head, sha: 'b'.repeat(40) } }, reviews: [], issueComments: [], repo: repoName, expectedSha: headSha, nowMs }).reason, 'stale-sha');
-  assert.equal(evaluatePrReviewRerunHalt({ pr: { ...basePr, head: { ...basePr.head, ref: 'harness/manual' } }, reviews: [], issueComments: [], repo: repoName, expectedSha: headSha, nowMs }).reason, 'not-agent-issue-pr');
-  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: null, issueComments: [], repo: repoName, expectedSha: headSha, nowMs }).reason, 'unverified-reviews');
-  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: null, repo: repoName, expectedSha: headSha, nowMs }).reason, 'unverified-comments');
-  const haltedComments = [...prOpenedComments, { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:25:00Z', body: haltYes.body }];
-  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: haltedComments, repo: repoName, expectedSha: headSha, nowMs }).reason, 'already-halted');
-  const sendbackInFlight = [...haltedComments, { user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, created_at: '2026-12-04T23:30:00Z', body: SENDBACK_MARKER }];
-  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: sendbackInFlight, repo: repoName, expectedSha: headSha, nowMs }).reason, 'in-flight-lease');
-  const sendbackFinished = [...sendbackInFlight, { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:40:00Z', body: '<!-- harness-v2:attempt:pr-opened tier=primary -->' }];
-  assert.equal(evaluatePrReviewRerunHalt({ pr: basePr, reviews: [], issueComments: sendbackFinished, repo: repoName, expectedSha: headSha, nowMs }).shouldHalt, true);
-
-  // Idempotent executor avoids duplicate POST when attempt 1 landed despite transient error
-  let postCalls = 0;
-  const posted = [...prOpenedComments];
-  const execRes = executePrReviewRerunHalt({
-    prNumber: 1640,
-    headSha,
-    repo: repoName,
-    fetchPr: () => basePr,
-    fetchReviews: () => [],
-    fetchIssueComments: () => posted,
-    postIssueComment: (_n, body) => {
-      postCalls++;
-      posted.push({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-04T23:45:00Z', body });
-      throw new Error('simulated connection reset after server accepted comment');
-    },
-    sleepFn: () => {},
-    nowMs,
-    retryDelaysMs: [1, 1],
-  });
-  assert.deepEqual([execRes.ok, execRes.halted, execRes.reason, postCalls], [true, true, 'already-halted', 1]);
-  // Fail-closed retry: if re-read fails on retry after POST failure, never blindly re-POST
-  let blindPosts = 0;
-  let commentReads = 0;
-  assert.throws(
-    () =>
-      executePrReviewRerunHalt({
-        prNumber: 1640,
-        headSha,
-        repo: repoName,
-        fetchPr: () => basePr,
-        fetchReviews: () => [],
-        fetchIssueComments: () => {
-          commentReads++;
-          if (commentReads > 1) throw new Error('comments API 503');
-          return prOpenedComments;
-        },
-        postIssueComment: () => {
-          blindPosts++;
-          throw new Error('post timeout');
-        },
-        sleepFn: () => {},
-        nowMs,
-        retryDelaysMs: [1, 1],
-      }),
-    /comments API 503/,
-  );
-  assert.equal(blindPosts, 1);
 });
 
 test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triage retry/replenish, clean_merge & CI check-runs handoff', () => {
