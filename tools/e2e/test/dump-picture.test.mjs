@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { absoluteRect, childrenOfClass, parseDump, rootOf, subtree } from '../lib/dump.mjs';
-import { blackRegions, blackTiles, clipRect, decodePicture, regionHash } from '../lib/picture.mjs';
+import { blackRegions, blackTiles, clipRect, decodePicture, noteSelectionDiff, regionHash } from '../lib/picture.mjs';
 
 const TABLE = [
   'lid 14 at (0, 0) 3500x2124 style 0x94030000 alpha 0 key 000000 class "TFruityLoopsMainForm" title "FL Studio 2026"',
@@ -58,6 +58,19 @@ test('blackTiles counts the 64 x 64 tiles whose pixels are all 0 (a partial edge
   const q = picture(130, 64, () => [0, 0, 0]);
   assert.equal(blackTiles(q, 64), 3);
   assert.throws(() => decodePicture({ base64: Buffer.alloc(10).toString('base64'), width: 8, height: 8 }), /picture/);
+});
+
+test('noteSelectionDiff separates highlighting a note from painting or erasing notes', () => {
+  const grid = { x: 0, y: 0, w: 12, h: 10 };
+  const bg = [10, 20, 30], green = [40, 160, 80], red = [180, 60, 90];
+  const note = (x) => x >= 2 && x < 7;
+  const empty = picture(12, 10, () => bg);
+  const added = picture(12, 10, (x) => note(x) ? green : bg);
+  const selected = picture(12, 10, (x) => note(x) ? red : bg);
+  const painted = picture(12, 10, (x) => note(x) || x >= 8 ? green : bg);
+  assert.deepEqual(noteSelectionDiff(empty, added, selected, grid), { note: 50, highlighted: 50, erased: 0, outside: 0 });
+  assert.deepEqual(noteSelectionDiff(empty, added, painted, grid), { note: 50, highlighted: 0, erased: 0, outside: 40 });
+  assert.deepEqual(noteSelectionDiff(empty, added, empty, grid), { note: 50, highlighted: 0, erased: 50, outside: 0 });
 });
 
 test('blackRegions counts the 4-connected pure-black groups whose box is min px wide and high (the desktop colour is not black)', () => {

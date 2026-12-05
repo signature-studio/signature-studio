@@ -2,9 +2,11 @@
 // window table (deskDumpBase64) and the picture's hash of a part of a window (pixelHashRegion). The places are the window table's rectangles plus the offsets inside a
 // window (guest px, measured on the 3840 x 2160 guest picture; the guest picture is the same size at every DPR).
 import { absoluteRect, childrenOfClass } from './dump.mjs';
-import { closeNew, newWindows, openLids, pixelHashRegion, waitGone, windowTable } from './common.mjs';
+import { closeNew, newWindows, openLids, picture, pixelHashRegion, waitGone, windowTable } from './common.mjs';
 import { sleep } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
+import { changedCount, noteSelectionDiff } from './picture.mjs';
+import { ensureChannelRack, ensurePianoRoll, findWin, isPianoRoll, shiftKey } from './input.mjs';
 
 export const RACK = 'TStepSeqForm';
 export const PLAYLIST = 'TEventEditForm';
@@ -363,6 +365,212 @@ export async function pianoRoll(guest, selectFirst = true) {
   await sleep(800);
   const after = await childTexts(guest, PLAYLIST, 'Piano roll');
   return done(open.length > 0 && after.length === 0, { open: open.length, afterEscape: after.length, selectFirst }, [`piano roll: open ${open.length}, after Escape ${after.length}`]);
+}
+
+// ---- the Piano roll's notes (windows/piano-note-*, windows/piano/...) -----------------------------------------------------
+// The note grid is the upper part of the Piano roll window: fractions of its rectangle (the keyboard is at its left, the toolbar above it, the Event editor below).
+// The checks are the grid's pixels: the changed pixels between two pictures. Each scenario opens the Piano roll (F7) and closes it after its work (the scenarios share the page),
+// and puts its note at a place of its own. The pointer rests outside the grid while a picture is read (a hovered grid draws differently).
+const NOTE_GRID = { x: 0.1, y: 0.1, w: 0.88, h: 0.6 };
+const NOTE_MIN_PX = 40;
+const NOTE_AT = { add: [0.5, 0.45], pencil: [0.3, 0.5], select: [0.62, 0.4], move: [0.45, 0.6], delete: [0.55, 0.5], undo: [0.4, 0.4], redo: [0.4, 0.55] };
+/** P selects Draw and E selects Select; Shift keeps typing-to-piano from intercepting them. */
+const TOOL = { pencil: ['KeyP', 'p', 80], select: ['KeyE', 'e', 69] };
+
+const noteGrid = (r) => box(r, NOTE_GRID.x, NOTE_GRID.y, NOTE_GRID.w, NOTE_GRID.h);
+/** a rectangle around a place (fractions of the Piano roll): `left` and `right` of the width from the place, `half` of the height either side of it */
+const around = (r, [fx, fy], left, right, half) => {
+  const p = place(r, fx, fy);
+  return { x: p.x - left * r.w, y: p.y - half * r.h, w: (left + right) * r.w, h: 2 * half * r.h };
+};
+
+/** the pointer rests outside the grid (near the bottom of the Piano roll, the Event editor) */
+async function rest(guest, r) {
+  const p = place(r, 0.02, 0.97);
+  await guest.move(await guest.pointAt(p.x, p.y));
+}
+
+/** the picture once the grid stops changing (two reads 300 ms apart are the same; 12 reads at most), with the pointer resting outside the grid */
+async function gridPicture(guest, r) {
+  await rest(guest, r);
+  let pic = await picture(guest);
+  for (let i = 0; i < 12; i++) {
+    await sleep(300);
+    const next = await picture(guest);
+    if (changedCount(pic, next, noteGrid(r)) === 0) return next;
+    pic = next;
+  }
+  return pic;
+}
+
+/** the Piano roll shown: its rectangle, or F7 for channel 1 (selected first) when it is not; the Channel rack is shown first (the channel's selection needs it) */
+async function noteRoll(guest) {
+  const shown = findWin(await windowTable(guest), isPianoRoll);
+  if (shown?.rect) return shown.rect;
+  await ensureChannelRack(guest);
+  await selectChannel(guest, 0);
+  const w = await ensurePianoRoll(guest);
+  if (!w?.rect) throw new Error('the Piano roll (TEventEditForm, "Piano roll") is not shown after F7');
+  return w.rect;
+}
+
+/** Escape closes the Piano roll (3 presses at most); each one is waited for, so that the next scenario starts without it */
+async function closeRoll(guest) {
+  const open = async () => (await childTexts(guest, PLAYLIST, 'Piano roll')).length > 0;
+  for (let i = 0; i < 3 && (await open()); i++) {
+    await guest.focusDesktop();
+    await guest.escape();
+    for (let t = 0; t < 15 && (await open()); t++) await sleep(200);
+  }
+}
+
+/** the work on the Piano roll: its rectangle is passed to `work`, and the Piano roll is closed after it (also when the work fails) */
+async function withRoll(guest, work) {
+  const r = await noteRoll(guest);
+  try {
+    return await work(r);
+  } finally {
+    await closeRoll(guest);
+  }
+}
+
+/** a tool's key, pressed with the desk focused (the Piano roll is the active window once F7 has shown it) */
+async function tool(guest, key) {
+  await guest.focusDesktop();
+  await shiftKey(guest, true);
+  try {
+    await guest.key(...key, 8);
+  } finally {
+    await shiftKey(guest, false);
+  }
+  await sleep(300);
+}
+
+/** a click on a place of the grid: the pictures before it and after it (700 ms on) */
+async function gridClick(guest, r, at) {
+  const before = await gridPicture(guest, r);
+  const p = place(r, at[0], at[1]);
+  await guest.click(p.x, p.y);
+  await sleep(700);
+  return { before, after: await gridPicture(guest, r) };
+}
+
+/** a click on the grid adds a note (the pencil): the grid's picture changes */
+export async function pianoNoteAdd(guest) {
+  return withRoll(guest, async (r) => {
+    await tool(guest, TOOL.pencil);
+    const { before, after } = await gridClick(guest, r, NOTE_AT.add);
+    const n = changedCount(before, after, noteGrid(r));
+    return done(n >= NOTE_MIN_PX, { at: NOTE_AT.add, changed: n }, [`a click at ${NOTE_AT.add}: ${n} px of the grid changed (need ${NOTE_MIN_PX})`]);
+  });
+}
+
+/** Switch from Select to Draw: a click adds a note in the clicked column. */
+export async function pianoPencilClick(guest) {
+  return withRoll(guest, async (r) => {
+    await tool(guest, TOOL.select);
+    await tool(guest, TOOL.pencil);
+    const g = noteGrid(r);
+    const { before, after } = await gridClick(guest, r, NOTE_AT.pencil);
+    const p = place(r, NOTE_AT.pencil[0], NOTE_AT.pencil[1]);
+    const total = changedCount(before, after, g);
+    const column = changedCount(before, after, { x: p.x - 0.03 * r.w, y: g.y, w: 0.08 * r.w, h: g.h });
+    const ok = column >= NOTE_MIN_PX && column >= 0.8 * total;
+    return done(ok, { at: NOTE_AT.pencil, total, column }, [`pencil click at ${NOTE_AT.pencil}: ${total} px of the grid changed, ${column} of them in the click's column`]);
+  });
+}
+
+/** The Select tool (E) highlights the existing note without drawing anything along the drag path. */
+export async function pianoSelectDrag(guest) {
+  return withRoll(guest, async (r) => {
+    const at = NOTE_AT.select;
+    await tool(guest, TOOL.pencil);
+    const first = await gridClick(guest, r, at);
+    try {
+      await tool(guest, TOOL.select);
+      await guest.drag(place(r, at[0] - 0.04, at[1] - 0.03), place(r, at[0] + 0.05, at[1] + 0.03), 12);
+      await sleep(800);
+      const dragged = await gridPicture(guest, r);
+      const diff = noteSelectionDiff(first.before, first.after, dragged, noteGrid(r));
+      const ok = diff.highlighted >= NOTE_MIN_PX && diff.erased === 0 && diff.outside === 0;
+      return done(ok, { at, ...diff }, [`select drag at ${at}: ${diff.highlighted}/${diff.note} note px highlighted, ${diff.erased} erased, ${diff.outside} changed outside the note`]);
+    } finally {
+      await tool(guest, TOOL.pencil);
+    }
+  });
+}
+
+/** a note dragged by 0.15 of the Piano roll's width: its old place is empty and the new place holds it */
+export async function pianoNoteMove(guest) {
+  return withRoll(guest, async (r) => {
+    const at = NOTE_AT.move;
+    await tool(guest, TOOL.pencil);
+    const { after: added } = await gridClick(guest, r, at);
+    const from = place(r, at[0] + 0.01, at[1]);
+    await guest.drag(from, place(r, at[0] + 0.16, at[1]), 12);
+    await sleep(800);
+    const moved = await gridPicture(guest, r);
+    const left = changedCount(added, moved, around(r, at, 0.01, 0.04, 0.03));
+    const arrived = changedCount(added, moved, around(r, [at[0] + 0.15, at[1]], 0.01, 0.04, 0.03));
+    const ok = left >= NOTE_MIN_PX && arrived >= NOTE_MIN_PX;
+    return done(ok, { at, left, arrived }, [`note at ${at} dragged 0.15 of the width: old place changed ${left} px, new place ${arrived} px`]);
+  });
+}
+
+/** a right-click on a note deletes it: the grid is the picture it was before the note */
+export async function pianoNoteDelete(guest) {
+  return withRoll(guest, async (r) => {
+    const g = noteGrid(r);
+    const at = NOTE_AT.delete;
+    await tool(guest, TOOL.pencil);
+    const { before, after: added } = await gridClick(guest, r, at);
+    const p = place(r, at[0] + 0.01, at[1]);
+    await guest.rightClick(p.x, p.y, 150);
+    await sleep(800);
+    const deleted = await gridPicture(guest, r);
+    const addedPx = changedCount(before, added, g);
+    const left = changedCount(before, deleted, g);
+    const ok = addedPx >= NOTE_MIN_PX && left < NOTE_MIN_PX;
+    return done(ok, { at, added: addedPx, left }, [`note at ${at}: added ${addedPx} px, after the right-click ${left} px differ from the picture before the note`]);
+  });
+}
+
+/** Ctrl+Z after a note is added: the note is taken back (the grid is the picture before it) */
+export async function pianoUndo(guest) {
+  return withRoll(guest, async (r) => {
+    const g = noteGrid(r);
+    await tool(guest, TOOL.pencil);
+    const { before, after: added } = await gridClick(guest, r, NOTE_AT.undo);
+    await guest.ctrl('KeyZ', 'z', 90);
+    await sleep(800);
+    const undone = await gridPicture(guest, r);
+    const n = changedCount(before, added, g);
+    const reverted = changedCount(added, undone, g);
+    const back = changedCount(before, undone, g);
+    const ok = n >= NOTE_MIN_PX && reverted >= NOTE_MIN_PX && back < NOTE_MIN_PX;
+    return done(ok, { at: NOTE_AT.undo, added: n, reverted, back }, [`undo: note added ${n} px, undone changed ${reverted} px, left ${back} px from the picture before`]);
+  });
+}
+
+/** Ctrl+Z twice toggles the last edit off and back on: the note should return. */
+export async function pianoRedo(guest) {
+  return withRoll(guest, async (r) => {
+    const g = noteGrid(r);
+    await tool(guest, TOOL.pencil);
+    const { before, after: added } = await gridClick(guest, r, NOTE_AT.redo);
+    await guest.ctrl('KeyZ', 'z', 90);
+    await sleep(800);
+    const undone = await gridPicture(guest, r);
+    await guest.ctrl('KeyZ', 'z', 90);
+    await sleep(800);
+    const redone = await gridPicture(guest, r);
+    const n = changedCount(before, added, g);
+    const back = changedCount(before, undone, g);
+    const again = changedCount(undone, redone, g);
+    const same = changedCount(added, redone, g);
+    const ok = n >= NOTE_MIN_PX && back < NOTE_MIN_PX && again >= NOTE_MIN_PX && same < NOTE_MIN_PX;
+    return done(ok, { at: NOTE_AT.redo, added: n, back, again, same }, [`redo: note added ${n} px, undone left ${back} px, redone changed ${again} px, differs from the note's picture by ${same} px`]);
+  });
 }
 
 /** the Playlist's right-click: a drop-down opens on the grid */
