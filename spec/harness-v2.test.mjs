@@ -146,6 +146,7 @@ import {
   MAX_ISSUES_PER_DECOMPOSE,
   MAX_ISSUES_PER_RUN,
   MAX_PLAN_CHARS,
+  MIN_E2E_UNCOVERED_FEATURES,
   PM_DECOMPOSED_MARKER_PREFIX,
   PM_MARKER,
   SHARED_HOT_FILES,
@@ -178,10 +179,12 @@ import {
   ngramDice,
   ngramJaccard,
   prHasLinkedIssue,
+  readUncoveredE2eFeatures,
   sanitizePromptLegacyTokens,
   selectInitialProjectStatus,
   shouldPromoteAfterBacklogWrite,
   validateAcceptCommand,
+  validateL037Granularity,
   validatePmPlan,
   validateReferencedRepoPaths,
 } from '../tools/harness-v2/pm-triage.mjs';
@@ -2687,18 +2690,30 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   );
   assert.equal(outsideAt101.ok, true);
 
-  // 3. Size cap (L-037): VALID_SIZES is strictly M/L/XL ('S' is rejected)
-  assert.deepEqual(VALID_SIZES, ['M', 'L', 'XL']);
-  const smallRejected = validatePmPlan(
+  // 3. Honest 4-tier sizing (L-037/L-118): VALID_SIZES is S/M/L/XL ('XS' is rejected; S/M/L/XL accepted)
+  assert.deepEqual(VALID_SIZES, ['S', 'M', 'L', 'XL']);
+  const xsRejected = validatePmPlan(
     {
       action: 'create',
       reason: 'Too granular',
-      issues: [{ title: '小さなラベル文言を修正するだけのタスク', size: 'S', body: validBody }],
+      issues: [{ title: '小さなラベル文言を修正するだけのタスク', size: 'XS', body: validBody }],
     },
     { openIssues: [], closedIssues: [], nowMs },
   );
-  assert.equal(smallRejected.ok, false);
-  assert.match(smallRejected.error, /invalid size "S"; expected M\/L\/XL/);
+  assert.equal(xsRejected.ok, false);
+  assert.match(xsRejected.error, /invalid size "XS"; expected S\/M\/L\/XL/);
+  for (const okSize of ['S', 'M', 'L', 'XL']) {
+    const okPlan = validatePmPlan(
+      {
+        action: 'create',
+        reason: `Valid ${okSize} task`,
+        issues: [{ title: `Channel Rack 切替時のクラッシュを修正する (${okSize})`, size: okSize, body: validBody }],
+      },
+      { openIssues: [], closedIssues: [], nowMs },
+    );
+    assert.equal(okPlan.ok, true, `size ${okSize} must be accepted: ${okPlan.error ?? ''}`);
+    assert.equal(okPlan.issues[0].size, okSize);
+  }
 
   // 4. Non-trivial accept validator rejects no-ops, bare ls/test -f, quoted tricks, subshell/semicolon/pipe bypasses, and accepts valid cargo/npm/npx forms
   for (const badCmd of [
@@ -2788,7 +2803,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
     fields: {
       nodes: [
         { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] },
-        { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+        { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
       ],
     },
   });
@@ -3234,7 +3249,7 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
     fields: {
       nodes: [
         { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] },
-        { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+        { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
       ],
     },
   });
@@ -7362,7 +7377,7 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Hot collide', issues: [hotCollideIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
   assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Not starved', issues: [unblockedIssue] }, { openIssues: nonStarvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
 
-  const mockProject = () => ({ id: 'PVT_3', fields: { nodes: [{ id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] }, { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) }] } });
+  const mockProject = () => ({ id: 'PVT_3', fields: { nodes: [{ id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] }, { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) }] } });
   const baseDeps = { triggerEvent: 'issue_comment', triggerIssueNum: '1599', repoRoot: repo, fetchClosedIssues: () => [], fetchOpenPrs: () => [], fetchProject: mockProject, fetchIssue: () => ({ number: 1599, node_id: 'I_1599', title: subTarget.title, body: subTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }), fetchIssueComments: () => [substantiveBreaker], fetchIssueBlockers: () => [], fetchIssueBlocking: () => [] };
   const repComments = [];
   const appliedRep = applyPlan('signature-studio/signature-studio', validRep, {
@@ -8152,5 +8167,597 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
     const body = `## 目的\ntools/e2e/test/coverage.test.mjs を更新する。\n\n${heading}\n- lift/ や app/ の製品コードは変更しない。\n`;
     assert.equal(detectLayer({ title: 'E2E 網羅', body }), 'harness', heading);
     assert.equal(stripNonGoalsSections(body).includes('lift/'), false, heading);
+  }
+});
+
+test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + anti-investigation-only guards', () => {
+  assert.equal(MIN_E2E_UNCOVERED_FEATURES, 5);
+  const liveUncovered = readUncoveredE2eFeatures(repo);
+  assert.equal(liveUncovered.hasFeaturesDir, true);
+  assert.ok(liveUncovered.areas.has('windows') && liveUncovered.areas.has('settings') && liveUncovered.areas.has('file'));
+
+  // Synthetic fixture repo for deterministic ground-truth back-testing independent of future TSV burndown
+  const tmpRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-l118-'));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/features/generated'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/scenarios/windows'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/scenarios/settings'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/scenarios/file'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/scenarios/regression'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tools/e2e/test'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'app/worker'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'app/src'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'lift/plugins/sytrus'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'inputs'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/run.mjs'), '// ok\n');
+    fs.mkdirSync(path.join(tmpRepo, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'spec'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'docs/HARNESS_V2.md'), '# docs\n');
+    fs.writeFileSync(path.join(tmpRepo, 'spec/harness-v2.test.mjs'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/test/coverage.test.mjs'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/test/closed-marks.test.mjs'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'app/worker/index.ts'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'app/src/main.ts'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'app/vite.config.ts'), '// ok\n');
+    fs.writeFileSync(path.join(tmpRepo, 'app/index.html'), '<!doctype html>\n');
+    fs.writeFileSync(path.join(tmpRepo, 'lift/plugins/sytrus/plugin.tsv'), 'ok\n');
+    fs.writeFileSync(
+      path.join(tmpRepo, 'inputs/plugin-classes.tsv'),
+      'guest\tclass\nPlugins\\Fruity\\Effects\\Fruity Balance\\Fruity Balance_x64.dll\teffect\n',
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/windows.tsv'),
+      [
+        '# comment',
+        'id\tgroup\texpected\thow',
+        'windows/op/move\top\tmoves\tscenarios/windows/settings-move-b.mjs',
+        'windows/op/resize\top\tresizes\tscenarios/windows/settings-resize.mjs',
+        'windows/op/close\top\tcloses\tscenarios/windows/settings-close.mjs',
+        'windows/op/f12\top\tf12\tscenarios/windows/zz-f12-settings.mjs',
+        'windows/op/minimize\top\tmin\tnot covered (no button)',
+        'windows/op/maximize\top\tmax\tnot covered (no dblclick)',
+        'windows/rack/remove\track\trem\tnot covered',
+        'windows/rack/solo\track\tsolo\tnot covered',
+        'windows/rack/graph-editor\track\tgraph\tnot covered',
+        'windows/step/open\tstep\topen\tnot covered',
+        'windows/mixer/insert-open\tmixer\topen\tnot covered',
+        'windows/mixer/insert-close\tmixer\tclose\tnot covered',
+        'windows/mixer/route\tmixer\troute\tnot covered',
+        'windows/mixer/fx-slot\tmixer\tfx\tnot covered',
+        'windows/mixer/meter\tmixer\tmeter\tnot covered',
+        'windows/piano/riff\tpiano\triff\tnot covered',
+        'windows/browser/tab-6\tbrowser\ttab6\tnot covered (CSP)',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/settings.tsv'),
+      [
+        'id\tgroup\texpected\thow',
+        'settings/value/autosave-interval\tvalue\tnot covered\t-',
+        'settings/value/backup-enabled\tvalue\tnot covered\t-',
+        'settings/value/audio-buffer\tvalue\tnot covered\t-',
+        'settings/value/ui-scale-window-size\tvalue\tnot covered\t-',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/file.tsv'),
+      [
+        'id\tgroup\texpected\thow',
+        'file/info/project-info\tinfo\tinfo\tnot covered',
+        'file/import/audio\timport\taudio\tnot covered',
+        'file/import/project\timport\tproject\tnot covered',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/page.tsv'),
+      ['id\tgroup\texpected\thow', 'page/webgl/context-loss-restore\twebgl\trestore\tnot covered'].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tools/e2e/features/generated/resources.tsv'),
+      ['id\tgroup\texpected\thow', 'resources/theme/dark\ttheme\tdark\tnot covered'].join('\n'),
+    );
+
+    const parsed = readUncoveredE2eFeatures(tmpRepo);
+    assert.equal(parsed.byFile.get('tools/e2e/features/windows.tsv')?.size, 13);
+    assert.equal(parsed.byFile.get('tools/e2e/features/settings.tsv')?.size, 4, 'detects not covered in expected column');
+    assert.equal(parsed.byFile.get('tools/e2e/features/file.tsv')?.size, 3);
+    assert.equal(parsed.byFile.get('tools/e2e/features/page.tsv')?.size, 1);
+    assert.equal(parsed.byFile.get('tools/e2e/features/generated/resources.tsv')?.size, 1, 'scans generated/*.tsv');
+    assert.equal(parsed.all.size, 22);
+
+    const covAccept = '\n```accept\nnode --test tools/e2e/test/coverage.test.mjs\n```';
+    const e2eOnlyAccept = '\n```accept\nnode tools/e2e/run.mjs --only windows/mixer/meter\n```';
+    const e2eMinOnlyAccept = '\n```accept\nnode tools/e2e/run.mjs --only windows/op/minimize\n```';
+    const tab6OnlyAccept = '\n```accept\nnode tools/e2e/run.mjs --only windows/browser/tab-6\n```';
+    const e2eListAccept = '\n```accept\nnode tools/e2e/run.mjs --list\n```';
+    const appAccept = '\n```accept\nnpm --prefix app run build\n```';
+    const plugAccept = '\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```';
+    const checkPlan = (title, body, size = 'M', extra = {}, accept = covAccept) =>
+      validatePmPlan(
+        { action: 'create', reason: 'L-118 test', issues: [{ title, size, body: `${body}${accept}` }] },
+        { openIssues: [], closedIssues: [], repoRoot: tmpRepo, ...extra },
+      );
+
+    // Check A: Pure TSV bookkeeping escape hatch (#1675 verbatim + English/Japanese variants) rejected in ALL modes
+    const issue1675Body = [
+      '## Goal',
+      'windows/op/minimize と windows/op/maximize の E2E を足す。tools/e2e/features/windows.tsv に理由が書かれている。',
+      '入口が製品に無いと確かめた場合は、その根拠を windows.tsv の理由に書き、行は not covered のまま残す。',
+      '## Concrete File Pointers',
+      '- tools/e2e/features/windows.tsv',
+      '- tools/e2e/test/coverage.test.mjs',
+      '## Non-Goals / Invariants',
+      '- windows/op/move・windows/op/resize・windows/op/close・windows/op/f12 は対象外。',
+      '- 画素を JS へコピーする API を app/src/ に足さない（L-107）。',
+    ].join('\n');
+    for (const mode of ['create', 'replenish', 'decompose']) {
+      const r = validateL037Granularity(
+        { title: 'E2E 網羅: ウィンドウの最小化と最大化を、窓の表（矩形）で確かめる', body: `${issue1675Body}${covAccept}` },
+        { repoRoot: tmpRepo },
+      );
+      assert.equal(r.ok, false, `Check A must reject #1675 in mode=${mode}`);
+      assert.match(r.reason, /bookkeeping|not covered/i);
+    }
+    assert.equal(
+      validateL037Granularity(
+        {
+          title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+          body: 'tools/e2e/features/windows.tsv の windows/mixer/* を追加。If absent, leave the rows as not covered.',
+        },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateL037Granularity(
+        {
+          title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+          body: 'tools/e2e/features/windows.tsv の windows/mixer/* の not covered の理由を更新する。',
+        },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateL037Granularity(
+        {
+          title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+          body: 'tools/e2e/features/windows.tsv の windows/mixer/* の not covered 理由を書き換える。',
+        },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'Check A catches "not covered 理由を書き換える" without の',
+    );
+    for (const phrase of ['not covered 行は残す', 'not covered の行の理由文を直す', 'not covered 行の理由を書き換える', 'not covered 行の理由を直す', 'not covered 行の理由だけ変える', 'not covered 理由文を修正する', 'not covered の理由を整理する', 'not covered の理由欄を書き換える', 'not covered の理由の表現を変える', '未網羅のまま残す']) {
+      assert.equal(
+        validateL037Granularity(
+          {
+            title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+            body: `tools/e2e/features/windows.tsv の windows/mixer/*。${phrase}。`,
+          },
+          { repoRoot: tmpRepo },
+        ).ok,
+        false,
+        `Check A catches bookkeeping variant: ${phrase}`,
+      );
+    }
+    assert.equal(
+      validateL037Granularity(
+        {
+          title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+          body: 'tools/e2e/features/windows.tsv の windows/mixer/* を追加する。\n## 厳守事項\n- 製品に無ければ行は not covered のまま残す。',
+        },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'requirements heading 厳守事項 must NOT hide Check A escape hatch',
+    );
+
+    assert.equal(
+      validateL037Granularity(
+        {
+          title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+          body: 'tools/e2e/features/windows.tsv の windows/mixer/* を追加する。\n## Invariants\n- 製品に無ければ行は not covered のまま残す。',
+        },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'Check A runs over full body so ## Invariants cannot hide "not covered のまま残す"',
+    );
+    assert.equal(
+      validateL037Granularity(
+        {
+          title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+          body: 'tools/e2e/features/windows.tsv の windows/mixer/* を追加する。\n## Invariants\n- 行は not covered のまま残さない。',
+        },
+        { repoRoot: tmpRepo },
+      ).ok,
+      true,
+      'negative prohibition "not covered のまま残さない" under ## Invariants must not false-positive',
+    );
+    assert.equal(
+      validateL037Granularity(
+        {
+          title: 'E2E 網羅: Mixer 全 5 項目をシナリオで網羅する',
+          body: 'tools/e2e/features/windows.tsv で not covered のまま残っている件数を減らすため、windows/mixer/* を追加する。',
+        },
+        { repoRoot: tmpRepo },
+      ).ok,
+      true,
+      'descriptive status "not covered のまま残っている件数を減らす" must not false-positive in Check A',
+    );
+
+    // Check B: Micro-slicing (< 5 uncovered features) rejected; Non-Goals, covered pointers, casual app/ mentions, single-scenario paths, and wording-only "全シナリオ" cannot bypass
+    for (const [label, title, body] of [
+      ['1-row-riff-with-plugin-pointer', 'E2E 網羅: Piano roll の Riff machine を確かめる', 'tools/e2e/features/windows.tsv の windows/piano/riff を追加する。参照: lift/plugins/sytrus/plugin.tsv'],
+      ['1-row-e2e-title-with-casual-app-path', 'Window 最小化の E2E シナリオを追加する', 'tools/e2e/features/windows.tsv の windows/op/minimize を追加する。参照: app/src/main.ts'],
+      ['1-row-scenario-only-no-tsv', 'Mixer insert-open のシナリオを追加する', 'tools/e2e/scenarios/windows/mixer-insert-open.mjs を追加する。'],
+      ['1-row-bare-feature-id-no-tsv-no-e2e-title', 'Window の最小化を追加する', 'windows/op/minimize を追加する。'],
+      ['1-row-wording-only-bypass', 'E2E 網羅: ウィンドウ最小化の行を追加する', 'tools/e2e/features/windows.tsv の最小化の行を追加する。全シナリオは別途。'],
+      ['1-row-settings', 'E2E 網羅: UI スケール設定を確かめる', 'tools/e2e/features/settings.tsv の settings/value/ui-scale-window-size を追加する。'],
+      ['1-row-page', 'E2E 網羅: WebGL context loss を確かめる', 'tools/e2e/features/page.tsv の page/webgl/context-loss-restore を追加する。'],
+      ['2-row-comma', 'E2E 網羅: 最小化と最大化を確かめる', 'tools/e2e/features/windows.tsv の windows/op/minimize,windows/op/maximize を追加する。\n## Non-Goals / Invariants\n- windows/mixer/* と app/src/main.ts は対象外。'],
+      ['3-row-file-standalone', 'E2E 網羅: file.tsv の残り全未網羅項目を網羅する', 'tools/e2e/features/file.tsv の残り全未網羅項目（file/info/project-info・file/import/{audio,project}）を追加する。'],
+      ['4-row-settings-standalone', 'E2E 網羅: settings.tsv の残り全未網羅項目を網羅する', 'tools/e2e/features/settings.tsv の残り全未網羅項目（settings/*）をすべて追加する。'],
+      ['4-row-rack-step', 'E2E 網羅: Rack と Step を網羅する', 'tools/e2e/features/windows.tsv の windows/rack/{remove,solo,graph-editor} と windows/step/open を追加する。\n見本: windows/op/{move,resize,close,f12}'],
+      ['all-already-covered', 'E2E 網羅: ウィンドウ移動を網羅する', 'tools/e2e/features/windows.tsv の windows/op/{move,resize,close,f12} を追加する。'],
+      ['vague-no-ids-no-sweep', 'E2E 網羅: windows.tsv のシナリオを追加する', 'tools/e2e/features/windows.tsv の一部シナリオを追加する。'],
+    ]) {
+      const res = checkPlan(title, body, 'M');
+      assert.equal(res.ok, false, `Check B must reject ${label}`);
+      assert.match(res.error, /L-037\/L-118/);
+    }
+    // Check B also blocks 1-row E2E micro-slicing in decompose mode and fails closed when features dir is missing
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window 最小化の E2E シナリオを追加する', body: `tools/e2e/features/windows.tsv の windows/op/minimize を追加する。${covAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      '1-row E2E micro-slicing must be rejected uniformly (including decompose)',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window の最小化を追加する', body: `windows/op/minimize を追加する。${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'bare uncovered feature ID + tools/e2e/run --only without .tsv/scenario path must be rejected by Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window の最小化を追加する', body: `tools/e2e/features/windows.tsv の windows/op/minimize を追加する。参照: app/src/main.ts${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      '1-row features/*.tsv task citing app/src/main.ts must NOT bypass Check B even without E2E title',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Piano roll の Riff machine を追加する', body: `tools/e2e/features/windows.tsv の windows/piano/riff を追加する。参照: tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      '1-row features/*.tsv task citing tools/e2e/scenarios/regression/ must NOT bypass Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window の最小化を追加する', body: `tools/e2e/features/windows.tsv の 1 項目を追加する。expectFail を参照。${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'features/*.tsv task citing expectFail must NOT bypass Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window の最小化を追加する', body: `tools/e2e/scenarios/windows/minimize.mjs を追加する。expectFail を参照。${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'scenario-add title citing expectFail must NOT bypass Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: '閉じた Issue の expectFail を除去する', body: `tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs の expectFail を外し、windows/op/minimize を対象にする。${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'closed-marks cleanup referencing an uncovered feature ID must NOT bypass Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'E2E カバー: windows/op/minimize を修正する', body: `tools/e2e/scenarios/windows/minimize.mjs を修正する。${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'E2E coverage title with fix verb must NOT bypass Check B via isE2eScenarioBugfix',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window 最小化のシナリオを追加する', body: `tools/e2e/run.mjs で動作を確認する。${e2eMinOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'accept-only --only <uncovered-id> with no body ID/TSV/scenario path must be rejected by Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window の最小化を追加する', body: `tools/e2e/run.mjs で実行する。${e2eMinOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'accept-only --only <uncovered-id> without scenario/E2E title must be rejected by Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window 最小化のシナリオを追加する', body: `参照: app/src/main.ts${e2eMinOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'scenario-add title with casual app/ reference and accept --only <uncovered-id> must be rejected by Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window 最小化の CSP 違反を修正する', body: `app/worker/index.ts と tools/e2e/features/windows.tsv の windows/op/minimize を直す。${covAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'coverage.test.mjs-only accept must NOT bypass Check B even with bugfix title and app/ path',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'windows シナリオの待機処理を安定化する', body: `windows/op/minimize の待機処理を安定化する。${e2eMinOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'bugfix-titled scenario task targeting uncovered feature ID in body/accept must NOT bypass Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'windows シナリオの待機処理を安定化する', body: `tools/e2e/scenarios/windows/settings-move-b.mjs を調整する。${e2eMinOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'bugfix-titled scenario task targeting uncovered feature ID ONLY via accept --only must NOT bypass Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Window 最小化の表示を修正する', body: `tools/e2e/features/windows.tsv の windows/op/minimize を追加する。参照: app/src/main.ts${e2eMinOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'bugfix-titled task whose body adds a 1-row features/*.tsv entry with casual app/ ref must NOT bypass Check B',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'Mixer insert-open 操作を網羅する', body: `tools/e2e/features/windows.tsv の windows/mixer/insert-open を追加する。参照: app/src/main.ts${e2eOnlyAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'coverage-titled 1-row E2E task citing app/src/main.ts must NOT bypass Check B',
+    );
+    for (const mode of ['create', 'replenish', 'decompose']) {
+      assert.equal(
+        validateL037Granularity(
+          { title: 'E2E 網羅: Mixer 全 5 項目を確認する', body: `tools/e2e/features/windows.tsv の windows/mixer/* を追加する。${covAccept}` },
+          { repoRoot: tmpRepo },
+        ).ok,
+        false,
+        `Check C rejects "を確認する" suffix uniformly across all modes (mode=${mode})`,
+      );
+      assert.equal(
+        validateL037Granularity(
+          { title: 'E2E 網羅: Mixer の 5 項目をシナリオで確かめる', body: `tools/e2e/features/windows.tsv の windows/mixer/* を追加する。${covAccept}` },
+          { repoRoot: tmpRepo },
+        ).ok,
+        true,
+        `Whole-area "を確かめる" E2E task passes uniformly across all modes (mode=${mode})`,
+      );
+    }
+    const missingFeatRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-l118-nofeat-'));
+    try {
+      const fc = validateL037Granularity(
+        { title: 'E2E 網羅: Mixer 全 5 項目を網羅する', body: 'tools/e2e/features/windows.tsv の windows/mixer/* を追加する。' },
+        { repoRoot: missingFeatRepo },
+      );
+      assert.equal(fc.ok, false, 'Check B must fail closed when tools/e2e/features is missing');
+      assert.match(fc.reason, /fail-closed/);
+      const fcBare = validateL037Granularity(
+        { title: 'Window の最小化を扱う', body: `windows/op/minimize を対象にする。${e2eMinOnlyAccept}` },
+        { repoRoot: missingFeatRepo },
+      );
+      assert.equal(fcBare.ok, false, 'Check B must also fail closed on bare feature ID / accept --only when tools/e2e/features is missing');
+      assert.match(fcBare.reason, /fail-closed/);
+    } finally {
+      fs.rmSync(missingFeatRepo, { recursive: true, force: true });
+    }
+
+    // Check B allows: >= 5 uncovered features (glob, brace, bundled file/* + settings/*, descriptive "理由が書かれている"), S core product fixes, M 1-plugin, #1635 regression cleanup
+    for (const [label, size, title, body, accept] of [
+      ['5-row-mixer-glob', 'M', 'E2E 網羅: Mixer の 5 項目をシナリオで確かめる', 'tools/e2e/features/windows.tsv では not covered の理由が書かれている。windows/mixer/* の 5 件を tools/e2e/scenarios/windows/ へ追加する。', covAccept],
+      ['7-row-file-plus-settings-enumerated', 'M', 'E2E 網羅: File と Settings の未網羅 7 項目を一括網羅する', 'tools/e2e/features/file.tsv（file/info/project-info・file/import/{audio,project}）と tools/e2e/features/settings.tsv（settings/value/{autosave-interval,backup-enabled,audio-buffer,ui-scale-window-size}）を追加する。', covAccept],
+      ['7-row-file-plus-settings-glob-with-scenario-example', 'M', 'E2E 網羅: File と Settings の残り全未網羅項目を一括網羅する', 'tools/e2e/features/file.tsv（file/*）と tools/e2e/features/settings.tsv（settings/*）の未網羅 7 件を tools/e2e/scenarios/ へ追加する。見本シナリオ: settings/f10-opens-after-reload。', covAccept],
+      ['s-crash-fix-core-product', 'S', 'Worker CSP ヘッダのコンソールエラーを修正する', 'app/worker/index.ts の CSP 設定を修正し、tools/e2e/features/windows.tsv のエラーを解消する。', appAccept],
+      ['s-core-fix-tab6-csp-with-tsv', 'S', 'Browser タブ 6 の CSP 違反を修正する', 'app/worker/index.ts の CSP 設定を修正し、tools/e2e/features/windows.tsv の windows/browser/tab-6 を通す。', tab6OnlyAccept],
+      ['s-vite-csp-fix-with-1-e2e-row', 'S', 'Preview CSP ヘッダの違反を修正する', 'app/vite.config.ts の CSP 設定を修正し、tools/e2e/features/windows.tsv の windows/piano/riff のエラーを解消する。', appAccept],
+      ['s-index-html-fix', 'S', '初期 canvas 配置の崩れを修正する', 'app/index.html のレイアウトを修正し、tools/e2e/features/windows.tsv の windows/op/minimize の表示崩れを防ぐ。', appAccept],
+      ['s-compound-noun-create-crash-fix', 'S', 'プロジェクト作成時のクラッシュを修正する', 'app/src/main.ts のプロジェクト作成処理を修正し、tools/e2e/features/file.tsv の file/import/project を通す。', appAccept],
+      ['m-single-plugin-with-e2e-row', 'M', 'Fruity Balance プラグインを 1 プラグイン 1 wasm で追加する', 'lift/plugins/fruity-balance/plugin.tsv を lift/plugins/sytrus/plugin.tsv と inputs/plugin-classes.tsv に従って追加する。', plugAccept],
+      ['regression-closed-marks-cleanup', 'M', '閉じた Issue #1395 の印を E2E から外して受理する', 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs と tools/e2e/test/closed-marks.test.mjs の expectFail を外す。', covAccept],
+      ['e2e-scenario-flake-fix', 'S', 'windows シナリオのフレークを修正する', 'tools/e2e/scenarios/windows/settings-move-b.mjs の待機条件を修正する。', covAccept],
+      ['e2e-scenario-stabilize', 'S', 'windows シナリオの待機処理を安定化する', 'tools/e2e/scenarios/windows/settings-move-b.mjs の待機条件を安定化する。', covAccept],
+      ['e2e-runner-tooling-list', 'S', 'tools/e2e/run.mjs に --list の件数表示を追加する', 'tools/e2e/run.mjs の --list 出力に件数集計を追加する。', e2eListAccept],
+      ['harness-doc-citing-covered-id', 'S', 'harness ドキュメントの E2E 見本を更新する', 'docs/HARNESS_V2.md に windows/op/move の例を追記する。', '\n```accept\nnode --test spec/harness-v2.test.mjs\n```'],
+    ]) {
+      const res = checkPlan(title, body, size, {}, accept);
+      assert.equal(res.ok, true, `Must allow ${label}: ${res.error ?? ''}`);
+    }
+
+    // Endgame (< 5 total uncovered repo-wide): requires bundling ALL remaining uncovered rows
+    const endRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-l118-end-'));
+    try {
+      fs.mkdirSync(path.join(endRepo, 'tools/e2e/features'), { recursive: true });
+      fs.writeFileSync(
+        path.join(endRepo, 'tools/e2e/features/file.tsv'),
+        ['id\tgroup\texpected\thow', 'file/info/project-info\tinfo\ti\tnot covered', 'file/import/audio\timport\ta\tnot covered', 'file/import/project\timport\tp\tnot covered'].join('\n'),
+      );
+      assert.equal(
+        validateL037Granularity(
+          { title: 'E2E 網羅: File の 2 項目を追加する', body: 'tools/e2e/features/file.tsv の file/import/{audio,project} を追加する。' },
+          { repoRoot: endRepo },
+        ).ok,
+        false,
+        'endgame must reject partial 2/3',
+      );
+      assert.equal(
+        validateL037Granularity(
+          { title: 'E2E 網羅: File の残り全 3 項目を網羅する', body: 'tools/e2e/features/file.tsv の file/info/project-info と file/import/{audio,project} を追加する。' },
+          { repoRoot: endRepo },
+        ).ok,
+        true,
+        'endgame must accept all 3/3 remaining uncovered features',
+      );
+    } finally {
+      fs.rmSync(endRepo, { recursive: true, force: true });
+    }
+
+    // Zero uncovered TSV rows: TSV/coverage tasks rejected, but pure non-TSV regression scenarios under scenarios/regression/ remain allowed
+    const zeroUncovRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-l118-zero-'));
+    try {
+      fs.mkdirSync(path.join(zeroUncovRepo, 'tools/e2e/features'), { recursive: true });
+      fs.writeFileSync(
+        path.join(zeroUncovRepo, 'tools/e2e/features/file.tsv'),
+        ['id\tgroup\texpected\thow', 'file/info/project-info\tinfo\ti\tscenarios/file/info.mjs'].join('\n'),
+      );
+      assert.equal(
+        validateL037Granularity(
+          { title: 'E2E 網羅: File を網羅する', body: 'tools/e2e/features/file.tsv の file/info/project-info を追加する。' },
+          { repoRoot: zeroUncovRepo },
+        ).ok,
+        false,
+        '0 uncovered TSV rows must reject TSV E2E coverage tasks',
+      );
+      assert.equal(
+        validateL037Granularity(
+          { title: 'ドラッグ追従の回帰テストを追加する', body: 'tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs に回帰テストを追加する。' },
+          { repoRoot: zeroUncovRepo },
+        ).ok,
+        true,
+        '0 uncovered TSV rows must still allow non-TSV regression scenario additions under tools/e2e/scenarios/regression/',
+      );
+    } finally {
+      fs.rmSync(zeroUncovRepo, { recursive: true, force: true });
+    }
+
+    // Check C: Investigation-only / check-only titles rejected in ALL modes (create, replenish, decompose)
+    for (const badTitle of [
+      'AudioWorklet 再生途切れの症状と原因を突き止める',
+      'Browser コンソールエラーの有無を確認する',
+      '除外 10 プラグインの失敗原因を調査する',
+      'Investigate root cause of audio underrun',
+      'Investigate root cause of build failure',
+      'Check whether create button works',
+      'E2E 網羅: ウィンドウ最小化の有無を確認する',
+      'HiDPI 対応の現状を確認する',
+      'VST3 統合の症状と原因を突き止める',
+      'Worker 分離の現状を確認する（C-2）',
+      'Browser の対応状況を確認する',
+      'CSP 違反の修正方針を確認する',
+      'Worker 分離を確認する',
+      'Song Mode の音途切れの原因を分析する',
+      'Song Mode の途切れを検証する',
+      'Browser の現状を把握する',
+      'Analyze root cause of audio dropout',
+      'Diagnose audio worklet stutter',
+      'Verify whether WebMIDI works in Chromium',
+      'Browser タブ 6 の CSP 違反を確認し報告する',
+      'Browser タブ 6 の CSP 違反を確認するのみ',
+      'Song Mode の音途切れを調査し報告する',
+      'Song Mode の音途切れを確認する（原因を調査したうえで必要なら将来バッファ長を変更するかを検討するためのメモ付き確認）',
+    ]) {
+      const res = validateL037Granularity(
+        { title: badTitle, body: 'app/src/main.ts を確認して報告する。' },
+        { repoRoot: tmpRepo },
+      );
+      assert.equal(res.ok, false, `Check C must reject "${badTitle}"`);
+      assert.match(res.reason, /PM agent in read-only mode.*L-118/);
+    }
+    // Check C allows actionable titles with root-cause verification + fix, S crash fixes, M plugin additions, and decompose prereqs
+    for (const [title, body] of [
+      ['Channel Rack 切替時のクラッシュを修正する', 'app/src/main.ts の null 参照を修正する。'],
+      ['Browser コンソールエラーの原因を特定して修正する', 'app/worker/index.ts のレスポンスヘッダを修正する。'],
+      ['Browser タブ 6 の CSP 違反を修正し、コンソールエラー 0 件を確認する', 'app/worker/index.ts の CSP 設定を修正する。'],
+      ['AudioWorklet の途切れの原因を調査し、バッファ長を変更する', 'app/src/main.ts のバッファ長を変更する。'],
+      ['AudioWorklet の途切れの原因を調査し、バッファ長を短縮する', 'app/src/main.ts のバッファ長を短縮する。'],
+      ['オーディオ圧縮の設定原因を調査し、キャッシュ上限を拡大する', 'app/src/main.ts の上限を拡大する。'],
+      ['設定ダイアログの挙動を調査し、モーダルを閉じる', 'app/src/main.ts の処理を変更する。'],
+      ['Investigate and improve audio buffer scheduling', 'app/src/main.ts を改善する。'],
+      ['Investigate and fix audio underrun in Song Mode', 'app/src/main.ts を修正する。'],
+      ['C-4: add Fruity Balance plugin', 'lift/plugins/fruity-balance/plugin.tsv を追加する。'],
+      ['Fruity Balance プラグインを追加する', 'lift/plugins/fruity-balance/plugin.tsv を追加する。'],
+      ['共有ランタイムのメモリ上限を拡張してクラッシュを修正する', 'app/src/main.ts の上限設定を修正する。'],
+    ]) {
+      assert.equal(validateL037Granularity({ title, body }, { repoRoot: tmpRepo }).ok, true, `Check C must allow "${title}"`);
+    }
+
+    // Prompts reflect L-118 S/M/L/XL calibration, XS prohibition, and PM self-investigation rule
+    const pmPrompt = buildPmPrompt({ agentsMd: '', planMd: '', instructionsTail: '', snapshot: {} });
+    const decPrompt = buildDecomposePrompt({ agentsMd: '', planMd: '', instructionsTail: '', snapshot: { decomposeTarget: { number: 1654, title: 'x', body: 'y', comments: [] } } });
+    const retPrompt = buildRetryPrompt({ originalPrompt: 'p', priorOutput: 'o', validationError: 'e' });
+    assert.match(pmPrompt, /"S" \| "M" \| "L" \| "XL"/);
+    assert.match(pmPrompt, /NEVER `XS`/);
+    assert.match(pmPrompt, /症状と原因を突き止める/);
+    assert.doesNotMatch(pmPrompt, /never S/i);
+    assert.match(decPrompt, /"S" \| "M" \| "L" \| "XL"/);
+    assert.match(decPrompt, /NEVER `XS`/);
+    assert.doesNotMatch(decPrompt, /never S/i);
+    assert.match(retPrompt, /L-118/);
+
+    // applyPlan fails closed before createIssue when Project #3 Size field lacks required S/M/L/XL options
+    let createdOnMissingSize = false;
+    assert.throws(
+      () =>
+        applyPlan(
+          'signature-studio/signature-studio',
+          {
+            action: 'create',
+            reason: 'L-118 S fail-closed check',
+            issues: [
+              {
+                title: 'Browser タブ 6 の CSP 違反を修正する',
+                type: 'Task',
+                size: 'S',
+                body: `app/worker/index.ts の CSP 設定を修正する。${appAccept}`,
+                blocked_by: [],
+              },
+            ],
+          },
+          {
+            repoRoot: tmpRepo,
+            fetchOpenIssues: () => [],
+            fetchClosedIssues: () => [],
+            fetchOpenPrs: () => [],
+            fetchProject: () => ({
+              id: 'PVT_3',
+              fields: {
+                nodes: [
+                  { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] },
+                  { id: 'F_SIZE', name: 'Size', options: ['M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+                ],
+              },
+            }),
+            createIssue: () => {
+              createdOnMissingSize = true;
+              return { number: 9999, node_id: 'I_9999' };
+            },
+          },
+        ),
+      /Size field missing required options: S/,
+    );
+    assert.equal(createdOnMissingSize, false, 'applyPlan must fail closed before createIssue if Size option S is absent');
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });
