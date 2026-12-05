@@ -6,12 +6,26 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluateLivePrAutoMerge, fetchEnforcedBranchChecks } from './auto-merge-gate.mjs';
+import {
+  evaluateLivePrAutoMerge,
+  extractWorkerIssueNumber,
+  fetchEnforcedBranchChecks,
+  isConflictingPr,
+  isUnknownMergeability,
+  notifyMergeConflict,
+} from './auto-merge-gate.mjs';
+import { WORKER_BOT_LOGIN } from './constants.mjs';
 
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const RETARGET_CLOCK_SKEW_MS = 60 * 1000;
 const RETARGET_WINDOW_MS = 30 * 60 * 1000;
+const DEFAULT_MERGEABLE_POLL_DELAYS_MS = [5000, 5000, 5000];
+
+function sleepSync(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
+}
 
 const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -23,6 +37,8 @@ const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $cursor: String) 
         baseRefName
         headRefName
         headRefOid
+        mergeable
+        mergeStateStatus
         headRepository { nameWithOwner }
         baseRepository { nameWithOwner }
         mergeQueueEntry { id }
@@ -230,7 +246,9 @@ export function selectMergeReadyCandidates({ repo = '', openPrs = [], skipNumber
     if (!pr || pr.isDraft) continue;
     const num = Number(pr.number);
     if (!Number.isInteger(num) || num <= 0 || skip.has(num)) continue;
-    if (pr.mergeQueueEntry != null || pr.autoMergeRequest != null) continue;
+    if (pr.mergeQueueEntry != null) continue;
+    const autoMergeArmed = pr.autoMergeRequest != null;
+    if (autoMergeArmed && !isConflictingPr(pr) && !isUnknownMergeability(pr)) continue;
     if (String(pr.baseRefName ?? '') !== 'main') continue;
     const headRef = String(pr.headRefName ?? '');
     if (!headRef.startsWith('agent/issue-')) continue;
@@ -239,9 +257,31 @@ export function selectMergeReadyCandidates({ repo = '', openPrs = [], skipNumber
     if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) continue;
     const headSha = String(pr.headRefOid ?? '');
     if (!SHA_RE.test(headSha)) continue;
-    candidates.push({ number: num, headRef, headSha });
+    candidates.push({
+      number: num,
+      headRef,
+      headSha,
+      autoMergeArmed,
+      ...(pr.mergeable !== undefined ? { mergeable: pr.mergeable } : {}),
+      ...(pr.mergeStateStatus !== undefined ? { mergeStateStatus: pr.mergeStateStatus } : {}),
+    });
   }
   return candidates;
+}
+
+function isStuckArmedConflict(livePr, headSha, { repo = '', hasMergeQueue = false } = {}) {
+  if (!livePr || livePr.auto_merge == null) return false;
+  if (hasMergeQueue ? livePr.mergeQueueEntry !== null : livePr.mergeQueueEntry != null) return false;
+  if (String(livePr.state ?? '').toLowerCase() !== 'open' || livePr.draft) return false;
+  if (String(livePr.base?.ref ?? '') !== 'main') return false;
+  const headRepo = String(livePr.head?.repo?.full_name ?? '');
+  const baseRepo = String(livePr.base?.repo?.full_name ?? '');
+  if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) return false;
+  if (String(livePr.head?.sha ?? '') !== headSha) return false;
+  if (String(livePr.user?.login ?? '') !== WORKER_BOT_LOGIN) return false;
+  const labels = (livePr.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name));
+  if (labels.includes('hold-merge')) return false;
+  return isConflictingPr(livePr);
 }
 
 export function enqueueMergeReadyPrs({
@@ -250,6 +290,9 @@ export function enqueueMergeReadyPrs({
   skipNumbers = new Set(),
   execGh = gh,
   enforcedChecks = undefined,
+  sleepFn = sleepSync,
+  mergeablePollDelaysMs = DEFAULT_MERGEABLE_POLL_DELAYS_MS,
+  nowMs = Date.now(),
 } = {}) {
   const candidates = selectMergeReadyCandidates({ repo, openPrs, skipNumbers });
   if (candidates.length === 0) return [];
@@ -258,14 +301,55 @@ export function enqueueMergeReadyPrs({
   const results = [];
   for (const c of candidates) {
     try {
-      const { decision, mergeArgs } = evaluateLivePrAutoMerge({
-        repo,
-        prNum: c.number,
-        headSha: c.headSha,
-        enforcedChecks: resolvedEnforced,
-        skipIfAutoMergeArmed: true,
-        execGh,
-      });
+      let evalRes;
+      for (let poll = 0; ; poll++) {
+        evalRes = evaluateLivePrAutoMerge({
+          repo,
+          prNum: c.number,
+          headSha: c.headSha,
+          enforcedChecks: resolvedEnforced,
+          skipIfAutoMergeArmed: true,
+          execGh,
+        });
+        const needsMergeablePoll =
+          evalRes.decision?.waitKind === 'mergeable' ||
+          (c.autoMergeArmed && evalRes.pr && isUnknownMergeability(evalRes.pr));
+        if (!needsMergeablePoll || poll >= mergeablePollDelaysMs.length) break;
+        sleepFn(mergeablePollDelaysMs[poll]);
+      }
+      const { decision, mergeArgs, pr: livePr } = evalRes;
+      const issueNumber =
+        decision?.action === 'merge-conflict'
+          ? decision.issueNumber
+          : c.autoMergeArmed &&
+              decision?.action === 'wait' &&
+              decision?.waitKind !== 'lookup' &&
+              isStuckArmedConflict(livePr, c.headSha, { repo, hasMergeQueue: Boolean(resolvedEnforced?.hasMergeQueue) })
+            ? extractWorkerIssueNumber(c.headRef)
+            : null;
+      if (issueNumber) {
+        const notif = notifyMergeConflict({
+          repo,
+          issueNumber,
+          prNum: c.number,
+          headSha: c.headSha,
+          execGh,
+          nowMs,
+        });
+        results.push({
+          number: c.number,
+          headRef: c.headRef,
+          headSha: c.headSha,
+          action: 'merge-conflict',
+          status: notif.notified ? 'conflict-notified' : 'conflict-deduped',
+          conflictNotified: notif.notified,
+          reason:
+            decision?.action === 'merge-conflict'
+              ? decision.reason
+              : `PR #${c.number} (${c.headRef}) has auto-merge armed while CONFLICTING/DIRTY with main; requesting merge-conflict recovery`,
+        });
+        continue;
+      }
       if (!mergeArgs) {
         results.push({
           number: c.number,

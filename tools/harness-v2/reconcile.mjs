@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { analyzeAttemptHistory } from './model-router.mjs';
 
 const MAIN_WORKFLOWS = ['engine-build', 'app-ci'];
-const ACTIVE_RUN_STATUSES = ['in_progress', 'queued'];
+const ACTIVE_RUN_STATUSES = ['in_progress', 'queued', 'pending'];
 const ACTIVE_RUN_FIELDS = 'databaseId,workflowName,displayTitle,status,conclusion,createdAt,headSha';
 
 export function mergeActiveRuns(...lists) {

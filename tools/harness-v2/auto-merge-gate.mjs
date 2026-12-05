@@ -289,6 +289,31 @@ const ALREADY_QUEUED_RE = /already in(?: the)? merge queue|already enabled/i;
 const STALE_PR_RE =
   /not open|head branch was modified|(?:head|commit)[^.\n]*does not match|does not match[^.\n]*(?:head|commit)/i;
 const CLEAN_STATUS_RE = /in clean status/i;
+export const MERGE_CONFLICT_DEDUPE_WINDOW_MS = 15 * 60 * 1000;
+
+export function extractWorkerIssueNumber(headRef = '') {
+  const m = /^agent\/issue-([1-9]\d*)$/.exec(String(headRef ?? ''));
+  return m ? Number(m[1]) : null;
+}
+
+export function isConflictingPr(pr = {}) {
+  if (!pr || typeof pr !== 'object') return false;
+  if (pr.mergeable === false) return true;
+  if (String(pr.mergeable ?? '').toUpperCase() === 'CONFLICTING') return true;
+  if (String(pr.mergeable_state ?? '').toLowerCase() === 'dirty') return true;
+  if (String(pr.mergeStateStatus ?? '').toUpperCase() === 'DIRTY') return true;
+  return false;
+}
+
+export function isUnknownMergeability(pr = {}) {
+  if (!pr || typeof pr !== 'object') return false;
+  if (isConflictingPr(pr)) return false;
+  if (pr.mergeable === null) return true;
+  if (String(pr.mergeable ?? '').toUpperCase() === 'UNKNOWN') return true;
+  if (String(pr.mergeable_state ?? '').toLowerCase() === 'unknown') return true;
+  if (String(pr.mergeStateStatus ?? '').toUpperCase() === 'UNKNOWN') return true;
+  return false;
+}
 
 export function isFastSettlingWait(decision) {
   if (!decision || decision.action !== 'wait') return false;
@@ -508,6 +533,33 @@ export function evaluateAutoMerge({
       settleable: true,
     };
   }
+  if (isUnknownMergeability(pr)) {
+    return {
+      action: 'wait',
+      reason: 'waiting: PR mergeability is still being computed by GitHub (UNKNOWN)',
+      waitKind: 'mergeable',
+      settleable: true,
+    };
+  }
+  if (isConflictingPr(pr)) {
+    const issueNumber = isWorkerPr ? extractWorkerIssueNumber(headRef) : null;
+    if (isWorkerPr && issueNumber) {
+      return {
+        action: 'merge-conflict',
+        reason: `PR #${pr.number ?? '?'} (${headRef}) has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge and requesting merge-conflict recovery`,
+        issueNumber,
+        prNumber: Number(pr.number ?? 0) || null,
+        headSha,
+        approvedBy,
+        scope,
+        hasMergeQueue,
+      };
+    }
+    return {
+      action: 'block',
+      reason: `PR has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge`,
+    };
+  }
   if (pendingCodeQl.length > 0) {
     return {
       action: 'arm-auto',
@@ -647,7 +699,21 @@ export function evaluateLivePrAutoMerge({
     return { decision: { action: 'skip', reason: `PR head moved (${headSha} -> ${pr.head?.sha})` }, mergeArgs: null };
   }
   if (skipIfAutoMergeArmed && pr.auto_merge != null) {
-    return { decision: { action: 'skip', reason: 'PR auto-merge is already enabled' }, mergeArgs: null };
+    if (isUnknownMergeability(pr)) {
+      return {
+        decision: {
+          action: 'wait',
+          reason: 'waiting: PR mergeability is still being computed by GitHub (UNKNOWN)',
+          waitKind: 'mergeable',
+          settleable: true,
+        },
+        mergeArgs: null,
+        pr,
+      };
+    }
+    if (!isConflictingPr(pr)) {
+      return { decision: { action: 'skip', reason: 'PR auto-merge is already enabled' }, mergeArgs: null, pr };
+    }
   }
   const files = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/files`, null, execGh);
   const reviews = ghApiPaginateArray(`repos/${repo}/pulls/${prNum}/reviews`, null, execGh);
@@ -690,7 +756,54 @@ export function evaluateLivePrAutoMerge({
     action: decision.action,
     hasMergeQueue: Boolean(decision.hasMergeQueue),
   });
-  return { decision, mergeArgs };
+  return { decision, mergeArgs, pr };
+}
+
+export function notifyMergeConflict({
+  repo,
+  issueNumber,
+  prNum,
+  headSha = '',
+  execGh = gh,
+  nowMs = Date.now(),
+  dedupeWindowMs = MERGE_CONFLICT_DEDUPE_WINDOW_MS,
+} = {}) {
+  const issueNum = Number(issueNumber);
+  const prNumber = Number(prNum);
+  if (!repo || !Number.isInteger(issueNum) || issueNum <= 0 || !Number.isInteger(prNumber) || prNumber <= 0) {
+    return { notified: false, skipped: true, reason: 'invalid-target' };
+  }
+  const shaShort = String(headSha ?? '').slice(0, 12).toLowerCase();
+  const marker = `<!-- harness-v2:restack-conflict pr=#${prNumber} -->`;
+  const comments = ghApiPaginateArray(`repos/${repo}/issues/${issueNum}/comments`, null, execGh);
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const c = comments[i];
+    if (c?.user?.type !== 'Bot' || String(c?.user?.login ?? '') !== WORKER_BOT_LOGIN) continue;
+    const body = String(c?.body ?? '').trim();
+    if (!body.startsWith(marker)) continue;
+    if (shaShort && !body.toLowerCase().includes(shaShort)) continue;
+    const createdMs = Date.parse(String(c?.created_at ?? ''));
+    if (Number.isFinite(createdMs) && nowMs - createdMs < dedupeWindowMs) {
+      return {
+        notified: false,
+        skipped: true,
+        reason: 'recent-conflict-notified',
+        issueNumber: issueNum,
+        prNumber,
+        headSha,
+      };
+    }
+  }
+  const body = `${marker} PR #${prNumber} (\`agent/issue-${issueNum}\`, head \`${shaShort || 'unknown'}\`) has merge conflicts with \`main\`; requesting merge-conflict recovery.`;
+  execGh(['issue', 'comment', String(issueNum), '--repo', repo, '--body', body]);
+  return {
+    notified: true,
+    skipped: false,
+    reason: 'posted-restack-conflict',
+    issueNumber: issueNum,
+    prNumber,
+    headSha,
+  };
 }
 
 export function executeMergeWithRetry({
@@ -823,7 +936,17 @@ export function runCheckAndMerge({
     polls++;
   }
   let mergeOutcome = null;
-  if (result.mergeArgs) {
+  let conflictNotification = null;
+  if (result.decision?.action === 'merge-conflict' && result.decision.issueNumber) {
+    conflictNotification = notifyMergeConflict({
+      repo,
+      issueNumber: result.decision.issueNumber,
+      prNum,
+      headSha,
+      execGh,
+      nowMs: nowFn(),
+    });
+  } else if (result.mergeArgs) {
     mergeOutcome = executeMergeWithRetry({
       mergeArgs: result.mergeArgs,
       decision: result.decision,
@@ -835,7 +958,7 @@ export function runCheckAndMerge({
       retryDelaysMs,
     });
   }
-  return { ...result, polls: polls + 1, mergeOutcome };
+  return { ...result, polls: polls + 1, mergeOutcome, conflictNotification };
 }
 
 function main(argv) {
@@ -850,24 +973,32 @@ function main(argv) {
     return 2;
   }
 
-  const { decision, mergeOutcome } = runCheckAndMerge({ repo, prNum, headSha, selfCheckName });
+  const { decision, mergeOutcome, conflictNotification } = runCheckAndMerge({ repo, prNum, headSha, selfCheckName });
+  if (conflictNotification) {
+    process.stderr.write(
+      `auto-merge-gate: conflict-notified=${Boolean(conflictNotification.notified)} reason=${conflictNotification.reason} issue=#${conflictNotification.issueNumber ?? '?'}\n`,
+    );
+  }
   if (mergeOutcome) {
     process.stderr.write(
       `auto-merge-gate: outcome=${mergeOutcome.outcome} merged=${Boolean(mergeOutcome.merged)} queued=${Boolean(mergeOutcome.queued)} attempts=${mergeOutcome.attempts}\n`,
     );
   }
-  const output = mergeOutcome
-    ? {
-        ...decision,
-        mergeOutcome: {
-          status: mergeOutcome.status,
-          outcome: mergeOutcome.outcome,
-          merged: Boolean(mergeOutcome.merged),
-          queued: Boolean(mergeOutcome.queued),
-          attempts: mergeOutcome.attempts,
-        },
-      }
-    : decision;
+  const output = {
+    ...decision,
+    ...(conflictNotification ? { conflictNotification } : {}),
+    ...(mergeOutcome
+      ? {
+          mergeOutcome: {
+            status: mergeOutcome.status,
+            outcome: mergeOutcome.outcome,
+            merged: Boolean(mergeOutcome.merged),
+            queued: Boolean(mergeOutcome.queued),
+            attempts: mergeOutcome.attempts,
+          },
+        }
+      : {}),
+  };
   console.log(JSON.stringify(output, null, 2));
   return 0;
 }

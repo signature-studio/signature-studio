@@ -159,6 +159,7 @@ jobs:
           if [ "$head_now" = "$before_sha" ]; then echo "worker: opencode exited ($rc) with zero new commits; failing fast"; exit 1; fi
       - name: Mechanical post-OpenCode accept, guard & diff-review (immutable main)
         id: judge
+        timeout-minutes: 45
         env:
           BASH_ENV: ""
           BASE_SHA: ${{ steps.branch.outputs.base_sha }}

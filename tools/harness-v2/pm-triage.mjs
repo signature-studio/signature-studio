@@ -505,11 +505,48 @@ function inspectStatementSegments(stmt = '', initialPipefail = false) {
       lastMeaningful = { op: seg.op, core: innerFinal?.lastCore ?? rawCore };
       continue;
     }
+    if (isUnboundedE2eAreaSegment(rawCore)) {
+      return {
+        ok: false,
+        reason:
+          'accept command runs unbounded full-area tools/e2e/run (--area without --only or --list); add --only <id[,id]> or use fast unit/coverage tests (full-area E2E runs in Tier-1 CI)',
+      };
+    }
     if (REAL_VERIFY_SEGMENT_RE.test(rawCore)) hasRealVerification = true;
     lastMeaningful = { op: seg.op, core: rawCore };
     if (!inLoop && hasRealVerification) verifiedBeforeLoop = false;
   }
   return { ok: true, hasRealVerification, pipefail, lastCore: lastMeaningful?.core ?? '', lastOp: lastMeaningful?.op ?? '' };
+}
+
+const E2E_RUNNER_TOKEN_RE = /^(?:\.\/)?tools\/e2e\/run\.(?:mjs|sh)$/;
+
+function stripSimpleQuotes(tok) {
+  if (
+    tok.length >= 2 &&
+    ((tok[0] === '"' && tok[tok.length - 1] === '"') || (tok[0] === "'" && tok[tok.length - 1] === "'"))
+  ) {
+    return tok.slice(1, -1);
+  }
+  return tok;
+}
+
+function isUnboundedE2eAreaSegment(core = '') {
+  const tokens = String(core ?? '')
+    .trim()
+    .split(/\s+/)
+    .map(stripSimpleQuotes)
+    .filter(Boolean);
+  if (!tokens.some((t) => E2E_RUNNER_TOKEN_RE.test(t))) return false;
+  const hasArea = tokens.some(
+    (t, i) => (t === '--area' && i + 1 < tokens.length && tokens[i + 1] && !tokens[i + 1].startsWith('-')) || /^--area=\S/.test(t),
+  );
+  if (!hasArea) return false;
+  if (tokens.includes('--list')) return false;
+  const hasOnly = tokens.some(
+    (t, i) => (t === '--only' && i + 1 < tokens.length && tokens[i + 1] && !tokens[i + 1].startsWith('-')) || /^--only=\S/.test(t),
+  );
+  return !hasOnly;
 }
 
 export function validateAcceptCommand(cmd = '') {
@@ -1262,7 +1299,7 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
           '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[]}` — NEVER file vague, speculative, or busywork tickets.',
         ]),
     '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected.',
-    '5. Size MUST be M, L, or XL (never S, L-037). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
+    '5. Size MUST be M, L, or XL (never S, L-037). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — target specific `--only <id[,id]>` scenarios or fast unit/coverage tests like `node --test tools/e2e/test/coverage.test.mjs`, since full-area E2E runs in Tier-1 CI; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
     `6. Do NOT list #${targetNum} (or its dependents) in \`blocked_by\` — the harness links #${targetNum} blocked_by your prerequisite, moves #${targetNum} to Backlog when not In progress, and re-ignites #${targetNum} (Backlog or In review) once the prerequisite closes.`,
     '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-115); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
     `8. If the prerequisite touches any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) already touched by an UNRELATED open Issue (excluding #${targetNum} and its dependents), list that open Issue number in \`blocked_by\`.`,
@@ -1368,7 +1405,7 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '1. Only propose new Task issues for genuine, concrete unaddressed milestones in pm-work/plan.md or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue.',
     '2. Actively parallelize disjoint milestones (L-117): file as many genuine, independent, unblocked milestones from `pm-work/plan.md` (up to `maxNew` per run) as remain uncovered — e.g., disjoint 5–6 plugin batches (`B1`–`B6`, `G1`–`G5`) and independent E2E tracks (`E2E-1`–`E2E-4`) whose edited files do not collide with open issues\' shared hot files so they enter `Ready` immediately. Return `{"action":"noop","reason":"...","issues":[]}` only when all ready/unblocked roadmap tracks are already covered by open issues/PRs or verified done.',
     '3. Every Task must be high-granularity (size M, L, or XL — never S; user-visible feature or architectural milestone, L-037 — never tiny 2-line edits).',
-    '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); hallucinated paths are deterministically rejected.',
+    '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); hallucinated paths are deterministically rejected.',
     '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
     '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-117).',
     '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); NEVER copy retired legacy names or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` into issue titles, bodies, or accept blocks — always verify symbols and paths directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
