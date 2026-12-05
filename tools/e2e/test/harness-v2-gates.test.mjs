@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachDetectors, shouldCountRequestFailed } from '../lib/detect.mjs';
-import { closeWelcome, dismissProblems, MISSING_PLUGINS, waitProjectOpen, WELCOME } from '../lib/flow.mjs';
+import { clickRow, closeWelcome, dismissProblems, MISSING_PLUGINS, openProjectFile, waitProjectOpen, WELCOME } from '../lib/flow.mjs';
 import { rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
 import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
@@ -508,4 +508,515 @@ test('flow.mjs: closeWelcome retries focusDesktop+Escape when Welcome remains op
   await closeWelcome(lateCloseGuest, { retries: 3, waitMs: 12, pollMs: 5 });
   assert.equal(lateCloseFocus, 2);
   assert.equal(lateCloseEscape, 1);
+});
+
+const OPEN_SAMPLE_FILE = fileURLToPath(import.meta.url);
+const OPEN_SAMPLE_NAME = path.basename(OPEN_SAMPLE_FILE);
+
+function makeDialogHarness({
+  onCtrlO,
+  onRowClick,
+  onOkClick,
+  onBeforeStateRead,
+  onBeforeRowPoint,
+  initialOpen = true,
+  initialRequests = 0,
+  initialRowPresent = true,
+  initialStatus = 'Uploaded 1 file.',
+  initialStatusError = false,
+  okPresent = true,
+} = {}) {
+  const state = {
+    open: initialOpen,
+    rowPresent: initialRowPresent,
+    okPresent,
+    ariaSelected: 'false',
+    status: initialStatus,
+    statusError: initialStatusError,
+    ctrlOCalls: 0,
+    focusCalls: 0,
+    rowClicks: 0,
+    okClicks: 0,
+    reqCountReads: 0,
+    requests: initialRequests,
+  };
+  const rowRect = { x: 100, y: 200, width: 80, height: 20 };
+  const okRect = { x: 400, y: 500, width: 60, height: 24 };
+  const winObj = {
+    get __app() {
+      return {
+        fileDlg: { requests: Array.from({ length: state.requests }), history: [], open: state.open },
+        pageLog: () => [],
+      };
+    },
+  };
+  const makeRowEl = () => ({
+    scrollIntoView() {},
+    getBoundingClientRect: () => rowRect,
+    getAttribute: (k) => (k === 'data-name' ? OPEN_SAMPLE_NAME : k === 'aria-selected' ? state.ariaSelected : null),
+  });
+  const document = {
+    getElementById(id) {
+      if (id === 'fx-input-files') return state.open ? {} : null;
+      if (id === 'fx-crumbs') return state.open ? { textContent: '/Projects' } : null;
+      if (id === 'fx-status') return { textContent: state.status, dataset: { error: state.statusError ? '1' : '0' } };
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (!state.open || !state.rowPresent) return [];
+      if (sel === '#fx-list [data-name]') return [makeRowEl()];
+      return [];
+    },
+    querySelector(sel) {
+      if (!state.open) return null;
+      if (sel === `#fx-list [data-name="${OPEN_SAMPLE_NAME}"]`) {
+        if (!state.rowPresent) return null;
+        return makeRowEl();
+      }
+      if (sel === '#fx-ok') return state.okPresent ? { getBoundingClientRect: () => okRect } : null;
+      return null;
+    },
+  };
+  const guest = {
+    page: {
+      async evaluate(fn, arg) {
+        if (onBeforeRowPoint) onBeforeRowPoint(state);
+        const prevDoc = globalThis.document;
+        globalThis.document = document;
+        try {
+          return fn(arg);
+        } finally {
+          if (prevDoc === undefined) delete globalThis.document;
+          else globalThis.document = prevDoc;
+        }
+      },
+    },
+    async state() { return { state: 'engine-idle', title: 'Signature Studio' }; },
+    async findWindow() { return null; },
+    async focusDesktop() { state.focusCalls++; },
+    async ctrl() {
+      state.ctrlOCalls++;
+      if (onCtrlO) onCtrlO(state);
+    },
+    async ev(expr) {
+      if (expr.includes('fileDlg?.requests')) state.reqCountReads++;
+      if (expr.includes('aria-selected') && onBeforeStateRead) onBeforeStateRead(state);
+      const fn = new Function('document', 'window', `return ${expr}`);
+      return fn(document, winObj);
+    },
+    async move() {},
+    async press(pt) {
+      if (pt.x === rowRect.x + rowRect.width / 2 && pt.y === rowRect.y + rowRect.height / 2) {
+        state.rowClicks++;
+        if (onRowClick) onRowClick(state);
+      } else if (pt.x === okRect.x + okRect.width / 2 && pt.y === okRect.y + okRect.height / 2) {
+        state.okClicks++;
+        if (onOkClick) onOkClick(state);
+      }
+    },
+  };
+  const cdp = { async send() { return {}; } };
+  return { state, guest, cdp };
+}
+
+test('flow.mjs: clickRow scrolls only overflowing #fx-list container before measuring coordinates and enforces timed evaluate limit', async () => {
+  const pressed = [];
+  const listEl = {
+    scrollHeight: 400,
+    clientHeight: 100,
+    scrollTop: 0,
+    getBoundingClientRect: () => ({ top: 100, bottom: 200 }),
+  };
+  const rowEl = {
+    getAttribute(k) {
+      return k === 'data-name' ? OPEN_SAMPLE_NAME : null;
+    },
+    getBoundingClientRect() {
+      // Row starts at top=260, bottom=284 (60-84 px below #fx-list bottom=200); shifts up by listEl.scrollTop
+      const y = 260 - listEl.scrollTop;
+      return { x: 100, y, top: y, bottom: y + 24, width: 80, height: 24 };
+    },
+  };
+  const scrollGuest = {
+    page: {
+      async evaluate(fn, arg) {
+        const prevDoc = globalThis.document;
+        globalThis.document = {
+          getElementById: (id) => (id === 'fx-list' ? listEl : null),
+          querySelectorAll: (sel) => (sel === '#fx-list [data-name]' ? [rowEl] : []),
+        };
+        try {
+          return fn(arg);
+        } finally {
+          if (prevDoc === undefined) delete globalThis.document;
+          else globalThis.document = prevDoc;
+        }
+      },
+    },
+    async move() {},
+    async press(pt, btn, clicks, mods) { pressed.push({ pt, btn, clicks, mods }); },
+  };
+  await clickRow(scrollGuest, OPEN_SAMPLE_NAME);
+  assert.equal(listEl.scrollTop, 84, 'must scroll #fx-list down by 84 px so row bottom aligns with list bottom');
+  assert.deepEqual(pressed, [{ pt: { x: 140, y: 188 }, btn: 'left', clicks: 1, mods: 0 }]);
+
+  // Verify hung page.evaluate times out with guest.ev-compatible 'evaluate: timeout ...' error instead of stalling
+  const hungGuest = {
+    page: { evaluate: () => new Promise(() => {}) },
+    async move() {},
+    async press() {},
+  };
+  await assert.rejects(
+    () => clickRow(hungGuest, OPEN_SAMPLE_NAME, { limitMs: 25 }),
+    /^Error: evaluate: timeout 25 ms: evaluate$/,
+  );
+});
+
+test('flow.mjs: openProjectFile happy path closes on attempt 1 with single row and #fx-ok clicks', async () => {
+  const logs = [];
+  const h = makeDialogHarness({
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+  });
+  const box = await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, (m) => logs.push(m), { confirmRetries: 3, closeWaitMs: 25, pollMs: 5 });
+  assert.equal(box, 'explorer');
+  assert.equal(h.state.rowClicks, 1);
+  assert.equal(h.state.okClicks, 1);
+  assert.match(logs[0], /uploaded into the file manager window, chosen and Open pressed$/);
+});
+
+test('flow.mjs: openProjectFile skips #fx-ok when row click is dropped, retries selection, and closes on attempt 2', async () => {
+  const logs = [];
+  const h = makeDialogHarness({
+    onRowClick: (s) => { if (s.rowClicks >= 2) s.ariaSelected = 'true'; },
+    onOkClick: (s) => {
+      assert.equal(s.ariaSelected, 'true', '#fx-ok must never be pressed while the target row is unselected');
+      s.open = false;
+    },
+  });
+  await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, (m) => logs.push(m), { confirmRetries: 3, closeWaitMs: 20, pollMs: 5 });
+  assert.equal(h.state.rowClicks, 2);
+  assert.equal(h.state.okClicks, 1);
+  assert.match(logs[0], /\(Open attempt 2\)$/);
+});
+
+test('flow.mjs: openProjectFile skips redundant row click when row is already selected and retries #fx-ok only', async () => {
+  const h = makeDialogHarness({
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.okClicks >= 2 && s.ariaSelected === 'true') s.open = false; },
+  });
+  await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, () => {}, { confirmRetries: 3, closeWaitMs: 20, pollMs: 5 });
+  assert.equal(h.state.rowClicks, 1, 'must not redundantly re-click already-selected row');
+  assert.equal(h.state.okClicks, 2);
+});
+
+test('flow.mjs: openProjectFile exits immediately without stray #fx-ok when dialog closes before retry', async () => {
+  let postOkReads = 0;
+  const logs = [];
+  const h = makeDialogHarness({
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: () => {},
+    onBeforeStateRead: (s) => {
+      // First read after okClicks===1 is attempt 0's post-click poll (stays open); next read is attempt 1's pre-check (closed)
+      if (s.okClicks === 1) {
+        postOkReads++;
+        if (postOkReads >= 2) s.open = false;
+      }
+    },
+  });
+  await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, (m) => logs.push(m), { confirmRetries: 3, closeWaitMs: 0, pollMs: 1 });
+  assert.ok(postOkReads >= 2);
+  assert.equal(h.state.rowClicks, 1);
+  assert.equal(h.state.okClicks, 1);
+  assert.match(logs[0], /Open pressed$/);
+});
+
+test('flow.mjs: openProjectFile never presses #fx-ok and fails fast without waiting settleTimeoutMs when row stays unselected', async () => {
+  const h = makeDialogHarness({
+    onRowClick: () => {},
+    onOkClick: () => { assert.fail('#fx-ok must never be pressed when target row is not selected'); },
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    () => openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, () => {}, { confirmRetries: 3, closeWaitMs: 15, settleTimeoutMs: 10000, pollMs: 5 }),
+    (err) => {
+      assert.match(err.message, /did not close after 3 attempts \(0 Open presses\)/);
+      assert.match(err.message, /"ariaSelected":"false"/);
+      assert.match(err.message, /"rowPresent":true/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - t0 < 2000, 'must fail fast without waiting settleTimeoutMs when selection failed');
+  assert.equal(h.state.rowClicks, 3);
+  assert.equal(h.state.okClicks, 0);
+});
+
+test('flow.mjs: openProjectFile waits up to settleTimeoutMs for slow valid answer() read and succeeds once hidden', async () => {
+  let readsAfterThirdOk = 0;
+  const logs = [];
+  const h = makeDialogHarness({
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: () => {},
+    onBeforeStateRead: (s) => {
+      if (s.okClicks >= 3) {
+        readsAfterThirdOk++;
+        // Close after confirmRetries's post-click poll, inside settleTimeoutMs
+        if (readsAfterThirdOk >= 4) s.open = false;
+      }
+    },
+  });
+  await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, (m) => logs.push(m), {
+    confirmRetries: 3,
+    closeWaitMs: 0,
+    settleTimeoutMs: 500,
+    pollMs: 2,
+  });
+  assert.equal(h.state.rowClicks, 1);
+  assert.equal(h.state.okClicks, 3);
+  assert.match(logs[0], /\(Open attempt 3, settled after answer\)$/);
+});
+
+test('flow.mjs: openProjectFile fails fast out of settleTimeoutMs when ex.reopen() sets #fx-status data-error=1', async () => {
+  let readsAfterThirdOk = 0;
+  const h = makeDialogHarness({
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: () => {},
+    onBeforeStateRead: (s) => {
+      if (s.okClicks >= 3) {
+        readsAfterThirdOk++;
+        if (readsAfterThirdOk >= 2) {
+          s.status = 'The engine could not be given that.';
+          s.statusError = true;
+        }
+      }
+    },
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    () => openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, () => {}, {
+      confirmRetries: 3,
+      closeWaitMs: 0,
+      settleTimeoutMs: 10000,
+      pollMs: 2,
+    }),
+    (err) => {
+      assert.match(err.message, /The engine could not be given that\./);
+      assert.match(err.message, /"statusError":true/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - t0 < 2000, 'must exit settleTimeoutMs immediately once statusError becomes true');
+});
+
+test('flow.mjs: openProjectFile retries focusDesktop+Ctrl+O on focus slip with no new fileDlg request and logs Ctrl+O retry', async () => {
+  const logs = [];
+  const h = makeDialogHarness({
+    initialOpen: false,
+    initialRequests: 1,
+    onCtrlO: (s) => {
+      if (s.ctrlOCalls >= 2) { s.open = true; s.requests++; }
+    },
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+  });
+  await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, (m) => logs.push(m), {
+    openRetries: 2,
+    openRetryDelayMs: 15,
+    openTimeoutMs: 200,
+    openPollMs: 5,
+    confirmRetries: 2,
+    closeWaitMs: 20,
+    pollMs: 5,
+  });
+  assert.equal(h.state.ctrlOCalls, 2);
+  assert.equal(h.state.focusCalls, 2);
+  assert.match(logs[0], /\(Ctrl\+O retry 1\)$/);
+});
+
+test('flow.mjs: openProjectFile does not redundantly re-send Ctrl+O once fileDlg.requests increments', async () => {
+  const h = makeDialogHarness({
+    initialOpen: false,
+    initialRequests: 1,
+    onCtrlO: (s) => { s.requests++; },
+  });
+  await assert.rejects(
+    () => openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, () => {}, {
+      openRetries: 2,
+      openRetryDelayMs: 10,
+      openTimeoutMs: 60,
+      openPollMs: 5,
+    }),
+    /no file manager window/,
+  );
+  assert.ok(h.state.reqCountReads >= 2, `retry guard must inspect fileDlg.requests after openRetryDelayMs (reads=${h.state.reqCountReads})`);
+  assert.equal(h.state.ctrlOCalls, 1, 'must not re-send Ctrl+O once fileDlg already recorded a new request');
+});
+
+test('flow.mjs: openProjectFile polls briefly detached row during refresh() re-render on attempt 0 and retry attempt 1', async () => {
+  // Attempt 0 detached row (row detaches right after uploadToWindow and re-appears during waitForRow polling before rowPoint runs)
+  let detachedPolls0 = 0;
+  const h0 = makeDialogHarness({
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+    onBeforeStateRead: (s) => {
+      if (s.rowClicks === 0) {
+        detachedPolls0++;
+        s.rowPresent = detachedPolls0 >= 2;
+      }
+    },
+  });
+  await openProjectFile(h0.guest, h0.cdp, OPEN_SAMPLE_FILE, () => {}, { confirmRetries: 2, closeWaitMs: 100, pollMs: 2 });
+  assert.ok(detachedPolls0 >= 2, `expected attempt 0 waitForRow to poll detached row before re-attach (polls=${detachedPolls0})`);
+  assert.equal(h0.state.rowClicks, 1);
+  assert.equal(h0.state.okClicks, 1);
+
+  // Retry attempt 1 (0-based): attempt 0 row click drops selection and detaches row, skipping #fx-ok so attempt 1's waitForRow immediately observes detachment and polls state-driven until re-attached
+  let detachedPollsAfterDrop = 0;
+  const h1 = makeDialogHarness({
+    onRowClick: (s) => {
+      if (s.rowClicks === 1) {
+        s.rowPresent = false;
+        s.ariaSelected = 'false';
+      } else {
+        s.ariaSelected = 'true';
+      }
+    },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+    onBeforeStateRead: (s) => {
+      if (s.rowClicks === 1 && !s.rowPresent) {
+        detachedPollsAfterDrop++;
+        // Poll 1: attempt 0 post-row-click beforeOk read (skips #fx-ok); Poll 2: attempt 1 waitForRow initial read (detached); Poll 3: attempt 1 waitForRow retry poll (re-attached)
+        if (detachedPollsAfterDrop >= 3) s.rowPresent = true;
+      }
+    },
+  });
+  await openProjectFile(h1.guest, h1.cdp, OPEN_SAMPLE_FILE, () => {}, { confirmRetries: 3, closeWaitMs: 100, pollMs: 2 });
+  assert.ok(detachedPollsAfterDrop >= 3, `expected retry attempt 1 waitForRow to poll detached row before re-attach (polls=${detachedPollsAfterDrop})`);
+  assert.equal(h1.state.rowClicks, 2);
+  assert.equal(h1.state.okClicks, 1);
+});
+
+test('flow.mjs: openProjectFile absorbs TOCTOU row detachment between waitForRow and row click without throwing', async () => {
+  let rowPointCalls = 0;
+  let reattachedAfterMiss = false;
+  const h = makeDialogHarness({
+    onBeforeRowPoint: (s) => {
+      rowPointCalls++;
+      // Detach row right as attempt 0 tries to measure/click it
+      if (rowPointCalls === 1) s.rowPresent = false;
+    },
+    onBeforeStateRead: (s) => {
+      if (rowPointCalls === 1 && !s.rowPresent && !reattachedAfterMiss) {
+        reattachedAfterMiss = true;
+        s.rowPresent = true;
+      }
+    },
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+  });
+  await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, () => {}, { confirmRetries: 3, closeWaitMs: 25, pollMs: 2 });
+  assert.ok(rowPointCalls >= 2);
+  assert.equal(h.state.rowClicks, 1);
+  assert.equal(h.state.okClicks, 1);
+});
+
+test('flow.mjs: openProjectFile still settles a slow valid Open despite a pre-existing stale status error, yet fails fast on a new reopen() error', async () => {
+  // Part 1: Pre-existing stale error in #fx-status (which Explorer.choose() never clears on success); slow answer() settles cleanly
+  let readsAfterThirdOk = 0;
+  const logs = [];
+  const slowAfterStale = makeDialogHarness({
+    initialStatus: 'Another operation is still running.',
+    initialStatusError: true,
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: () => {},
+    onBeforeStateRead: (s) => {
+      if (s.okClicks >= 3) {
+        readsAfterThirdOk++;
+        if (readsAfterThirdOk >= 4) s.open = false;
+      }
+    },
+  });
+  await openProjectFile(slowAfterStale.guest, slowAfterStale.cdp, OPEN_SAMPLE_FILE, (m) => logs.push(m), {
+    confirmRetries: 3,
+    closeWaitMs: 0,
+    settleTimeoutMs: 500,
+    pollMs: 2,
+  });
+  assert.equal(slowAfterStale.state.rowClicks, 1);
+  assert.equal(slowAfterStale.state.okClicks, 3);
+  assert.match(logs[0], /\(Open attempt 3, settled after answer\)$/);
+
+  // Part 2: Same stale error baseline, then answer() rejects via ex.reopen() with a new error -> exits settleTimeoutMs fail-fast
+  let reopenReads = 0;
+  const reopenAfterStale = makeDialogHarness({
+    initialStatus: 'Another operation is still running.',
+    initialStatusError: true,
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: () => {},
+    onBeforeStateRead: (s) => {
+      if (s.okClicks >= 3) {
+        reopenReads++;
+        if (reopenReads >= 2) {
+          s.status = 'The engine could not be given that.';
+          s.statusError = true;
+        }
+      }
+    },
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    () => openProjectFile(reopenAfterStale.guest, reopenAfterStale.cdp, OPEN_SAMPLE_FILE, () => {}, {
+      confirmRetries: 3,
+      closeWaitMs: 0,
+      settleTimeoutMs: 10000,
+      pollMs: 2,
+    }),
+    (err) => {
+      assert.match(err.message, /The engine could not be given that\./);
+      assert.match(err.message, /"statusError":true/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - t0 < 2000, 'must exit settleTimeoutMs immediately when reopen() replaces stale error with a new error');
+});
+
+test('flow.mjs: openProjectFile fails fast with 0 Open presses when #fx-ok button is absent even if row is selected', async () => {
+  const h = makeDialogHarness({
+    okPresent: false,
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    () => openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, () => {}, {
+      confirmRetries: 2,
+      closeWaitMs: 10,
+      settleTimeoutMs: 10000,
+      pollMs: 2,
+    }),
+    (err) => {
+      assert.match(err.message, /did not close after 2 attempts \(0 Open presses\)/);
+      assert.match(err.message, /"ariaSelected":"true"/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - t0 < 2000, 'must fail fast without entering settleTimeoutMs when #fx-ok was never clicked');
+  assert.equal(h.state.okClicks, 0);
+});
+
+test('flow.mjs: openProjectFile returns cleanly without falsely throwing when an ultra-slow valid Open is still selected without fresh error past settleTimeoutMs', async () => {
+  const logs = [];
+  const h = makeDialogHarness({
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: () => {},
+  });
+  const box = await openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, (m) => logs.push(m), {
+    confirmRetries: 2,
+    closeWaitMs: 5,
+    settleTimeoutMs: 15,
+    pollMs: 3,
+  });
+  assert.equal(box, 'explorer');
+  assert.equal(h.state.rowClicks, 1);
+  assert.equal(h.state.okClicks, 2);
+  assert.match(logs[0], /\(Open attempt 2, dialog still settling\)$/);
 });
