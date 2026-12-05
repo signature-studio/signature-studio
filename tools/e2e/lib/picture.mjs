@@ -34,6 +34,43 @@ export function regionHash(pic, r) {
   return h.digest('hex');
 }
 
+/** the number of pixels of a rectangle (RGB) that differ between two pictures of the same size, clipped to both (0 when nothing is left) */
+export function changedCount(a, b, r) {
+  const c = clipRect(a, r);
+  if (c === null) return 0;
+  const [x0, y0, x1, y1] = c;
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = y * a.stride + 4 * x, j = y * b.stride + 4 * x;
+      if (a.bytes[i] !== b.bytes[j] || a.bytes[i + 1] !== b.bytes[j + 1] || a.bytes[i + 2] !== b.bytes[j + 2]) n++;
+    }
+  }
+  return n;
+}
+
+/** Use the pixels changed by adding a note as its footprint, independent of the theme's note colour. */
+export function noteSelectionDiff(empty, added, dragged, grid) {
+  const c = clipRect(empty, grid);
+  const counts = { note: 0, highlighted: 0, erased: 0, outside: 0 };
+  if (c === null) return counts;
+  const [x0, y0, x1, y1] = c;
+  const rgb = (pic, x, y) => pic.bytes.readUInt32LE(y * pic.stride + 4 * x) & 0xffffff;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const before = rgb(empty, x, y), note = rgb(added, x, y), after = rgb(dragged, x, y);
+      if (before !== note) {
+        counts.note++;
+        if (after === before) counts.erased++;
+        else if (after !== note) counts.highlighted++;
+      } else if (after !== before) {
+        counts.outside++;
+      }
+    }
+  }
+  return counts;
+}
+
 /** the number of different colours (RGB) in a rectangle of the picture, sampled over about 4096 pixels: 1 for a flat rectangle, 0 when nothing is left */
 export function regionColours(pic, r) {
   const c = clipRect(pic, r);
