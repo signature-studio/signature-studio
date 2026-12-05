@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { sleep } from './flow.mjs';
-import { pixelHashRegion, openMenu, windowTable, picture } from './common.mjs';
+import { pixelHashRegion, openMenu, windowTable, picture, POPUP } from './common.mjs';
 import { absoluteRect, subtree } from './dump.mjs';
 import { armExpression, takeExpression, pcmReport } from '../../p3-audio-probe/waveform.mjs';
 
@@ -254,6 +254,57 @@ export async function captureStereo(guest, sec = 2) {
 }
 /** the left-right balance of a capture: -1 (all left) to 1 (all right); 0 when the channels are equal */
 export const balanceOf = (c) => (c && c.rmsL + c.rmsR > 0 ? (c.rmsL - c.rmsR) / (c.rmsL + c.rmsR) : null);
+
+// the clicks of a capture: each onset (the mono envelope crosses 0.3 of the capture's peak, at least 100 ms after the last onset) with its time (s) and its peak (the envelope's maximum in the next 100 ms)
+const takeClicksExpression = (index) => `(() => { const a = window.__app.audio; if (!a || a.captures.length <= ${index}) return null; const c = a.captures.splice(${index}, 1)[0]; const f = c.frames; const n = f.length / 2; const env = new Float32Array(n); let pk = 0; for (let i = 0; i < n; i++) { const e = Math.max(Math.abs(f[2 * i]), Math.abs(f[2 * i + 1])); env[i] = e; if (e > pk) pk = e; } const th = 0.3 * pk; const out = []; let last = -1e9; for (let i = 1; i < n; i++) { if (env[i] > th && env[i - 1] <= th && i - last >= 4410) { let m = 0; for (let j = i; j < Math.min(n, i + 4410); j++) if (env[j] > m) m = env[j]; out.push({ t: i / 44100, peak: m }); last = i; } } return { valid: c.valid, clicks: out }; })()`;
+
+/** the clicks of the output over `sec` seconds (armed now, as captureLevel): { valid, clicks: [{ t, peak }] }, or null when it did not complete in time */
+export async function clickPeaks(guest, sec) {
+  const frames = Math.floor(44100 * sec);
+  const index = await guest.ev(`(() => { const a = window.__app.audio; const i = a.captures.length; a.armCapture(${frames}, true); return i; })()`);
+  const t0 = Date.now();
+  while (Date.now() - t0 < sec * 1000 + 12000) {
+    const r = await guest.ev(takeClicksExpression(index)).catch(() => null);
+    if (r !== null) return r;
+    await sleep(250);
+  }
+  return null;
+}
+
+/** the beats of a bar from the metronome's clicks: the first beat of a bar is the louder click (the accent), so the beats of a bar are the clicks between two accents.
+ *  The beat is the median gap between clicks; the bar's beats are the median of the accents' spacing in beats. null when there are too few clicks or no two accents */
+export function beatsPerBar(clicks) {
+  if (!clicks || clicks.length < 4) return null;
+  const gaps = clicks.slice(1).map((c, i) => c.t - clicks[i].t).sort((a, b) => a - b);
+  const beat = gaps[Math.floor(gaps.length / 2)];
+  const top = Math.max(...clicks.map((c) => c.peak));
+  const accents = clicks.filter((c) => c.peak >= 0.85 * top).map((c) => c.t);
+  const counts = accents.slice(1).map((t, i) => Math.round((t - accents[i]) / beat)).sort((a, b) => a - b);
+  return counts.length === 0 ? null : counts[Math.floor(counts.length / 2)];
+}
+
+/** Options > Project general settings: the window "Settings - Current project" (its Project tab's Time settings: the Numerator box is drawn in the picture, not a window).
+ *  The box is at (+36, +96) from the Time settings panel's top left, measured on 4k-dpr1; null when the window or the panel is not in the table */
+export async function openTimeSettings(guest) {
+  await openMenu(guest, 'Options');
+  const pop = (await windowTable(guest)).top.find((w) => w.cls === POPUP);
+  if (!pop) throw new Error('the Options drop-down is not in the window table');
+  // the drop-down's row "Project general settings" (the 7th row of the Options drop-down, 157 px below its top edge at 4k-dpr1)
+  await guest.click(pop.x + 60, pop.y + 157);
+  await sleep(1200);
+  const t = await windowTable(guest);
+  const win = t.top.find((w) => w.title === 'Settings - Current project') ?? null;
+  const panel = t.children.find((c) => c.text === 'Time settings') ?? null;
+  const r = panel ? absoluteRect(t, panel.lid) : null;
+  if (!win || !r) return null;
+  return { win, box: { x: r.x + 36, y: r.y + 96 }, region: { x: r.x + 30, y: r.y + 90, w: 50, h: 24 } };
+}
+
+/** the Settings window closed by its title bar's close box (14 px in, 16 px down from the top right, as the other windows at 4k); true when it is gone */
+export async function closeTimeSettings(guest, win) {
+  await guest.click(win.x + win.w - 14, win.y + 16);
+  return waitUntil(async () => !(await windowTable(guest)).top.some((w) => w.title === 'Settings - Current project'), 3000, 200);
+}
 
 /** a WAV file's header and samples (16 or 32 bits, PCM or float): the rate, the channels, the frames, the duration, the peak and the share of non-zero samples */
 export function parseWav(b) {
@@ -816,6 +867,44 @@ export const CHECKS = {
     await playStop(guest);
     const ok = k.sound && before.nonSilent > SOUND_MIN && soloed.nonSilent <= SILENT_MAX && back.nonSilent > SOUND_MIN;
     return { ok, results: { metronomeOn: k.metronomeOn, beforeNonSilent: before.nonSilent, soloedNonSilent: soloed.nonSilent, backNonSilent: back.nonSilent }, notes: [`solo on insert 1: non-silent +${before.nonSilent} before, +${soloed.nonSilent} soloed, +${back.nonSilent} after the second click`] };
+  },
+
+  // the time signature (Options > Project general settings, Time settings: the Numerator). The metronome's accents mark a bar, so the beats of a bar are the clicks between two
+  // accents: one wheel notch on the Numerator changes that count, and the notch back gives the first count again. The metronome and the Numerator are put back as they were
+  async 'time-signature'(guest, { sec = 10 } = {}) {
+    const s = await openTimeSettings(guest);
+    if (s === null) return { ok: false, results: { settingsOpened: false }, notes: ['Options > Project general settings: the Time settings did not show'] };
+    const metronomeWas = await metronomeOn(guest);
+    const turned = { on: false };
+    let r;
+    try {
+      await setMetronome(guest, true);
+      await playStart(guest, WARM_MS);
+      await rest(guest);
+      const h0 = await pixelHashRegion(guest, s.region);
+      const before = await clickPeaks(guest, sec);
+      await guest.wheel(s.box.x, s.box.y, 1, 120);
+      turned.on = true;
+      await rest(guest);
+      await sleep(500);
+      const h1 = await pixelHashRegion(guest, s.region);
+      const after = await clickPeaks(guest, sec);
+      await guest.wheel(s.box.x, s.box.y, 1, -120);
+      turned.on = false;
+      await rest(guest);
+      await sleep(500);
+      const h2 = await pixelHashRegion(guest, s.region);
+      const back = await clickPeaks(guest, sec);
+      r = { h0, h1, h2, b0: beatsPerBar(before?.clicks), b1: beatsPerBar(after?.clicks), b2: beatsPerBar(back?.clicks) };
+    } finally {
+      if (turned.on) await guest.wheel(s.box.x, s.box.y, 1, -120);
+      await playStop(guest);
+      await setMetronome(guest, metronomeWas);
+      await closeTimeSettings(guest, s.win);
+    }
+    const changed = r.h0 !== r.h1;
+    const ok = changed && r.b0 !== null && r.b1 !== null && r.b1 !== r.b0 && r.b2 === r.b0;
+    return { ok, results: { beatsBefore: r.b0, beatsAfterNotch: r.b1, beatsBack: r.b2, numeratorPictureChanged: changed, numeratorPictureRestored: r.h2 === r.h0 }, notes: [`beats in a bar: ${r.b0} -> ${r.b1} after one notch on the Numerator -> ${r.b2} after the notch back; the box picture changed ${changed}`] };
   },
 };
 
