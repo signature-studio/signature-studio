@@ -4853,7 +4853,7 @@ printf '{"ok":false,"clobbered":"guard"}\\n' > "\${RUNNER_TEMP:?}/resolve.json"
   }
 });
 
-function writePackAssetsManifest(root, { includeCuprum = true, badSha = false, includeHashLazy = false } = {}) {
+function writePackAssetsManifest(root, { includeCuprum = true, badSha = false, includeHashLazy = false, ilsvgPath = 'ilsvg_x64.13480000.wasm' } = {}) {
   const rawDir = path.join(root, 'lift/out-app/bundle/raw/ss-Oz');
   const brDir = path.join(root, 'lift/out-app/bundle/br/ss-Oz');
   fs.mkdirSync(rawDir, { recursive: true });
@@ -4885,7 +4885,7 @@ function writePackAssetsManifest(root, { includeCuprum = true, badSha = false, i
     ['error-offline.html', 'resources/System/Internet/error-offline.html', 'html'],
     ['de.moe', 'seed/resources/System/Languages/de.moe', 'moe'],
     ['de.svg', 'seed/resources/System/Languages/de.svg', 'svg'],
-    ['ilsvg_x64.13480000.wasm', 'ilsvg_x64.13480000.wasm', 'wasm'],
+    ...(ilsvgPath ? [[ilsvgPath, ilsvgPath, 'wasm']] : []),
     ['ott.wasm', 'plugins/ott.wasm', 'wasm'],
   ];
   const lazy = lazySpecs.map(([name, lazyPath, ext]) => ({
@@ -5363,7 +5363,7 @@ test('Dependabot prebuild and cargo shim flags match production ss-build and plu
 test('verify-engine-bundle.sh verifies brotli seedPack integrity, SSSEEDP1 entries, and boot/flow gates', () => {
   const tmp = fs.mkdtempSync(path.join(repo, '.tmp-verify-bundle-'));
   try {
-    const setup = (name, { includeCuprum = true, badSha = false } = {}) => {
+    const setup = (name, { includeCuprum = true, badSha = false, ilsvgPath = 'ilsvg_x64.13480000.wasm' } = {}) => {
       const root = path.join(tmp, name);
       const rt = path.join(root, 'rt');
       for (const d of [rt, path.join(root, 'lift/harness/web'), path.join(root, 'tools/harness-v2'), path.join(root, 'tools/boot-check'), path.join(root, 'tools/smoke')]) {
@@ -5374,7 +5374,7 @@ test('verify-engine-bundle.sh verifies brotli seedPack integrity, SSSEEDP1 entri
         path.join(root, 'tools/harness-v2/verify-engine-bundle.sh'),
       );
       fs.writeFileSync(path.join(root, 'lift/harness/web/pack.args'), 'lift/out-app/plugins/ott/vst-ext.wasm=plugins/ott.wasm\n');
-      writePackAssetsManifest(root, { includeCuprum, badSha });
+      writePackAssetsManifest(root, { includeCuprum, badSha, ilsvgPath });
       fs.writeFileSync(
         path.join(root, 'tools/boot-check/boot-bundle.mjs'),
         'console.log(JSON.stringify({ error: null, standIn: false, state: "engine-idle", elapsedMs: 1200 }));\n',
@@ -5444,6 +5444,31 @@ test('verify-engine-bundle.sh verifies brotli seedPack integrity, SSSEEDP1 entri
     });
     assert.notEqual(hugeSizeRes.status, 0);
     assert.match(hugeSizeRes.stderr, /invalid seedPack\.size/);
+
+    // Wave 11: accept shifted ilsvg_x64.<hex>.wasm base addresses when new plugins sort before ilsvg, while still rejecting missing/malformed entries
+    const shiftedFx = setup('shifted-ilsvg', { ilsvgPath: 'ilsvg_x64.13840000.wasm' });
+    const shiftedRes = spawnSync('bash', ['tools/harness-v2/verify-engine-bundle.sh'], {
+      cwd: shiftedFx.root,
+      encoding: 'utf8',
+      env: { ...process.env, RUNNER_TEMP: shiftedFx.rt },
+    });
+    assert.equal(shiftedRes.status, 0, `shifted ilsvg base must pass: ${shiftedRes.stderr}`);
+
+    const missingIlsvgFx = setup('missing-ilsvg', { ilsvgPath: null });
+    const missingIlsvgRes = spawnSync('bash', ['tools/harness-v2/verify-engine-bundle.sh'], {
+      cwd: missingIlsvgFx.root,
+      encoding: 'utf8',
+      env: { ...process.env, RUNNER_TEMP: missingIlsvgFx.rt },
+    });
+    assert.notEqual(missingIlsvgRes.status, 0, 'missing ilsvg_x64.*.wasm must fail');
+
+    const badIlsvgFx = setup('bad-ilsvg', { ilsvgPath: 'ilsvg_x64.nothex.wasm' });
+    const badIlsvgRes = spawnSync('bash', ['tools/harness-v2/verify-engine-bundle.sh'], {
+      cwd: badIlsvgFx.root,
+      encoding: 'utf8',
+      env: { ...process.env, RUNNER_TEMP: badIlsvgFx.rt },
+    });
+    assert.notEqual(badIlsvgRes.status, 0, 'non-hex ilsvg_x64 path must fail');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

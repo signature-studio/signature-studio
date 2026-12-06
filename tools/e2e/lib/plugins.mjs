@@ -58,32 +58,71 @@ export async function mixerRect(guest) {
 }
 
 /** two clicks in a row on a guest px (a slow double-click: the engine reads the second press as a double-click) */
-export async function slowDoubleClick(guest, gx, gy) {
+export async function slowDoubleClick(guest, gx, gy, { pressMs = 80, gapMs = 150, settleMs = 1200 } = {}) {
   const c = await guest.pointAt(gx, gy);
   await guest.move(c);
   for (const k of [1, 2]) {
     await guest.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c.x, y: c.y, button: 'left', buttons: 1, clickCount: k, pointerType: 'mouse' });
-    await sleep(80);
+    if (pressMs > 0) await sleep(pressMs);
     await guest.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c.x, y: c.y, button: 'left', buttons: 0, clickCount: k, pointerType: 'mouse' });
-    await sleep(150);
+    if (gapMs > 0) await sleep(gapMs);
   }
-  await sleep(1200);
+  if (settleMs > 0) await sleep(settleMs);
 }
 
-/** the newest drop-down (the picker) after Slot 1 of Insert 1 is clicked; null when no picker opened */
-export async function openSlotPicker(guest) {
+/** the newest drop-down (the picker) after Slot 1 of Insert 1 is clicked; polls up to pollTimeoutMs and retries once on engine-idle focus slip */
+export async function openSlotPicker(
+  guest,
+  {
+    pollTimeoutMs = 3000,
+    pollMs = 200,
+    maxAttempts = 2,
+    escapeDelayMs = 500,
+    retryDelayMs = 300,
+    doubleClickOpts,
+  } = {},
+) {
   await guest.focusDesktop();
   await guest.escape();
-  await sleep(500);
+  if (escapeDelayMs > 0) await sleep(escapeDelayMs);
   await ensureMixer(guest);
   const r = await mixerRect(guest);
   if (!r) return { error: 'the Mixer (TFXForm) is not shown', pop: null };
-  await slowDoubleClick(guest, r.x + Math.round(INSERT1.fx * r.w), r.y + Math.round(INSERT1.fy * r.h));
-  const base = await openLids(guest);
-  await guest.click(r.x + Math.round(SLOT1.fx * r.w), r.y + Math.round(SLOT1.fy * r.h));
-  await sleep(1200);
-  const { pops } = await newWindows(guest, base);
-  return { error: null, pop: pops.at(-1) ?? null };
+  await slowDoubleClick(guest, r.x + Math.round(INSERT1.fx * r.w), r.y + Math.round(INSERT1.fy * r.h), doubleClickOpts);
+  const slotX = r.x + Math.round(SLOT1.fx * r.w);
+  const slotY = r.y + Math.round(SLOT1.fy * r.h);
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  const pollStep = Math.max(1, Number(pollMs) || 200);
+  let tried = 0;
+  let lastOthers = [];
+  let lastState = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    tried = attempt;
+    const base = await openLids(guest);
+    await guest.click(slotX, slotY);
+    const deadline = Date.now() + pollTimeoutMs;
+    for (;;) {
+      const { pops, others } = await newWindows(guest, base);
+      lastOthers = others;
+      if (pops.length > 0) return { error: null, pop: pops.at(-1) };
+      if (Date.now() >= deadline) break;
+      await sleep(pollStep);
+    }
+    lastState = (await guest.state().catch(() => null))?.state ?? null;
+    if (attempt < attempts && lastState === 'engine-idle') {
+      await guest.focusDesktop();
+      if (retryDelayMs > 0) await sleep(retryDelayMs);
+      continue;
+    }
+    break;
+  }
+  const otherDesc = lastOthers.length
+    ? lastOthers.map((w) => `${w.cls || '?'}(${JSON.stringify(w.title ?? '')})`).join(', ')
+    : 'none';
+  return {
+    error: `no picker after ${tried} Slot 1 click(s) at (${slotX},${slotY}) mixer=${r.x},${r.y} ${r.w}x${r.h} state=${lastState ?? 'unknown'} others=[${otherDesc}]`,
+    pop: null,
+  };
 }
 
 /** opens the Plugin database from the picker (its item): the Browser shows Plugin database > Installed; returns whether the picker was there */

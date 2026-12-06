@@ -13,6 +13,8 @@ import { clickRow, closeWelcome, dismissProblems, MISSING_PLUGINS, openProjectFi
 import { formatFailureDiagnostics, rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
 import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, formatCrashCrawlFailureLines, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
+import { openSlotPicker } from '../lib/plugins.mjs';
+import { BOOT_DIAG_EXPR, firstIdle, formatBootFailureDetail } from '../../smoke/welcome-flow.mjs';
 import smokeSet, { ALLOWED_MARKS } from '../scenarios/smoke/index.mjs';
 import r12, { formatProjectNotOpenedNote } from '../scenarios/regression/r12-recent-persists.mjs';
 import r15, { formatRiffFailureDetail } from '../scenarios/regression/r15-riff-machine-open.mjs';
@@ -1091,4 +1093,129 @@ test('Wave 10: r15 formatRiffFailureDetail and r12 formatProjectNotOpenedNote su
   assert.match(recentDiag, /endTitle="Default - Signature Studio"/);
   assert.match(recentDiag, /state=engine-idle/);
   assert.match(recentDiag, /"fxOpen":true/);
+});
+
+test('Wave 11: openSlotPicker polls for picker, retries once on engine-idle focus slip, and emits rich failure diagnostics', async () => {
+  const makePickerGuest = ({ onWindows, engineState = 'engine-idle' }) => {
+    const state = { focusCalls: 0, escapeCalls: 0, slotClicks: 0, winReads: 0 };
+    const dumpText = (extraTop = []) => [
+      'lid 1 at (0, 0) 3436x2160 class "TFruityLoopsMainForm" title "Default"',
+      'child lid 10 parent lid 1 at (0, 400) 3436x500 vis 1 class "TFXForm" text "Mixer"',
+      ...extraTop,
+    ].join('\n');
+    const guest = {
+      dumpRetries: 0,
+      async focusDesktop() { state.focusCalls++; },
+      async escape() { state.escapeCalls++; },
+      async pointAt(x, y) { return { x, y }; },
+      async move() {},
+      async send() {},
+      async click() { state.slotClicks++; },
+      async state() { return { state: engineState }; },
+      async ev(expr) {
+        if (expr.includes('deskDumpBase64')) return { windows: dumpText(onWindows(state)) };
+        return null;
+      },
+      async windows() {
+        state.winReads++;
+        const base = [{ lid: 1, x: 0, y: 0, w: 3436, h: 2160, cls: 'TFruityLoopsMainForm', title: 'Default' }];
+        return [...base, ...onWindows(state, true)];
+      },
+    };
+    return { guest, state };
+  };
+  const fastPickerOpts = { pollTimeoutMs: 25, pollMs: 5, maxAttempts: 2, escapeDelayMs: 0, retryDelayMs: 0, doubleClickOpts: { pressMs: 0, gapMs: 0, settleMs: 0 } };
+
+  // 1. Slow picker appears on 2nd poll after Slot 1 click -> succeeds on attempt 1 with zero retries
+  let polls1 = 0;
+  const g1 = makePickerGuest({
+    onWindows: (s, asObj) => {
+      if (asObj && s.slotClicks >= 1) {
+        polls1++;
+        if (polls1 >= 2) return [{ lid: 99, x: 3100, y: 470, w: 220, h: 300, cls: 'TQuickPopupMenuWindow', title: '' }];
+      }
+      return [];
+    },
+  });
+  const res1 = await openSlotPicker(g1.guest, fastPickerOpts);
+  assert.equal(res1.error, null);
+  assert.equal(res1.pop?.lid, 99);
+  assert.equal(g1.state.slotClicks, 1);
+
+  // 2. Attempt 1 focus-slip while engine-idle -> refocuses desktop, retries Slot 1 click once, succeeds on attempt 2
+  const g2 = makePickerGuest({
+    onWindows: (s, asObj) => (asObj && s.slotClicks >= 2 ? [{ lid: 105, x: 3100, y: 470, w: 220, h: 300, cls: 'TQuickPopupMenuWindow', title: '' }] : []),
+  });
+  const res2 = await openSlotPicker(g2.guest, fastPickerOpts);
+  assert.equal(res2.error, null);
+  assert.equal(res2.pop?.lid, 105);
+  assert.equal(g2.state.slotClicks, 2);
+  assert.equal(g2.state.focusCalls, 2);
+
+  // 3. Engine exited on attempt 1 -> does NOT retry, includes mixer rect, state, and visible others in error
+  const g3 = makePickerGuest({
+    engineState: 'exited',
+    onWindows: (s, asObj) => (asObj && s.slotClicks >= 1 ? [{ lid: 88, x: 500, y: 500, w: 300, h: 120, cls: 'TMsgForm', title: 'Notice' }] : []),
+  });
+  const res3 = await openSlotPicker(g3.guest, fastPickerOpts);
+  assert.equal(res3.pop, null);
+  assert.equal(g3.state.slotClicks, 1, 'must not retry Slot 1 click when engine is not idle');
+  assert.match(res3.error, /no picker after 1 Slot 1 click\(s\)/);
+  assert.match(res3.error, /mixer=0,400 3436x500/);
+  assert.match(res3.error, /state=exited/);
+  assert.match(res3.error, /others=\[TMsgForm\("Notice"\)\]/);
+});
+
+test('Wave 11: welcome-flow firstIdle exits immediately before ROOM resize on boot exit and attaches engineLog/pageLog diagnostics', async () => {
+  // 1. Evaluate BOOT_DIAG_EXPR directly against a mock window.__app
+  const engineLines = Array.from({ length: 20 }, (_, i) => (i === 18 ? '[err] memory-usage 100MB' : `[err] fle: boot line ${i}`));
+  const pageLines = Array.from({ length: 14 }, (_, i) => `page line ${i}`);
+  const mockWin = {
+    __app: {
+      exit: { reason: 'exited', code: 134, message: 'abort in startup' },
+      error: { what: 'engine stopped' },
+      engineLog: () => engineLines,
+      pageLog: () => pageLines,
+    },
+  };
+  const diag = new Function('window', `return (${BOOT_DIAG_EXPR})`)(mockWin);
+  assert.equal(diag.exit.code, 134);
+  assert.equal(diag.engineLog.length, 15);
+  assert.ok(diag.engineLog.every((l) => !/memory-usage/.test(l)));
+  assert.equal(diag.pageLog.length, 10);
+
+  const formatted = formatBootFailureDetail('exited', null, diag);
+  assert.match(formatted, /^state exited before the first idle;/);
+  assert.match(formatted, /error=engine stopped/);
+  assert.match(formatted, /exit=\{"reason":"exited","code":134,"message":"abort in startup"\}/);
+  assert.match(formatted, /engineLog=\[.*fle: boot line 19\]/);
+  assert.match(formatted, /pageLog=\[page line 4 \| .*page line 13\]/);
+
+  // 2. firstIdle breaks BEFORE ROOM resize loop when bootState is exited
+  let roomReads = 0;
+  let resizeCalls = 0;
+  const mockSess = {
+    async state() { return { state: 'exited', error: null }; },
+    async ev(expr) {
+      if (expr.includes("getElementById('stage')")) { roomReads++; return { sw: 1000, sh: 800, iw: 1000, ih: 800 }; }
+      if (expr === BOOT_DIAG_EXPR) return diag;
+      return null;
+    },
+    async send(method) {
+      if (method === 'Emulation.setDeviceMetricsOverride') resizeCalls++;
+      return {};
+    },
+  };
+  await assert.rejects(
+    () => firstIdle(mockSess, Date.now(), 2000),
+    (err) => {
+      assert.match(err.message, /state exited before the first idle/);
+      assert.match(err.message, /"code":134/);
+      assert.match(err.message, /fle: boot line 19/);
+      assert.match(err.message, /page line 13/);
+      return true;
+    },
+  );
+  assert.equal(roomReads, 0, 'firstIdle must break before ROOM resize loop on exited/error state');
+  assert.equal(resizeCalls, 0, 'firstIdle must not issue Emulation.setDeviceMetricsOverride after boot exit');
 });
