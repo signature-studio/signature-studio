@@ -18,7 +18,8 @@ import { BOOT_DIAG_EXPR, firstIdle, formatBootFailureDetail } from '../../smoke/
 import smokeSet, { ALLOWED_MARKS } from '../scenarios/smoke/index.mjs';
 import fileOpenDemo, { DEMO_OPEN_DIAG_EXPR, formatDemoOpenFailureNote } from '../scenarios/smoke/file-open-demo.mjs';
 import r12, { formatProjectNotOpenedNote } from '../scenarios/regression/r12-recent-persists.mjs';
-import r15, { formatRiffFailureDetail } from '../scenarios/regression/r15-riff-machine-open.mjs';
+import r13, { parkPointer } from '../scenarios/regression/r13-settings-general-scroll.mjs';
+import r15, { dismissPopups, formatRiffFailureDetail } from '../scenarios/regression/r15-riff-machine-open.mjs';
 import r19 from '../scenarios/regression/r19-drag-responsiveness.mjs';
 import r20 from '../scenarios/regression/r20-led-fade-cadence.mjs';
 import r21 from '../scenarios/regression/r21-welcome-ui-crash-crawl.mjs';
@@ -1100,14 +1101,15 @@ test('Wave 10: r15 formatRiffFailureDetail and r12 formatProjectNotOpenedNote su
   assert.equal(r12.name, 'recent-persists');
   assert.equal(r15.name, 'riff-machine-open');
   const rows = [
-    { child: false, lid: 1, cls: 'TFruityLoopsMainForm', text: 'Default', vis: true },
-    { child: false, lid: 2, cls: 'TEventEditForm', text: 'Piano roll - Pattern 1', vis: true },
-    { child: false, lid: 3, cls: 'TQuickPopupMenuWindow', text: '', vis: true },
-    { child: true, lid: 4, cls: 'TNewMenu', text: '', vis: true },
+    { child: false, lid: 1, ax: 0, ay: 0, w: 3840, h: 2160, cls: 'TFruityLoopsMainForm', text: 'Default', vis: true },
+    { child: false, lid: 2, ax: 400, ay: 200, w: 1600, h: 900, cls: 'TEventEditForm', text: 'Piano roll - Pattern 1', vis: true },
+    { child: false, lid: 3, ax: 100, ay: 40, w: 220, h: 320, cls: 'TQuickPopupMenuWindow', text: '', vis: true },
+    { child: true, lid: 4, ax: 0, ay: 0, w: 600, h: 40, cls: 'TNewMenu', text: '', vis: true },
   ];
   const riffDiag = formatRiffFailureDetail(rows, [1, 2]);
   assert.match(riffDiag, /newTops=\[TQuickPopupMenuWindow\("", vis=true\)\]/);
   assert.match(riffDiag, /visibleTops=\[TFruityLoopsMainForm\("Default"\), TEventEditForm\("Piano roll - Pattern 1"\), TQuickPopupMenuWindow\(""\)\]/);
+  assert.match(riffDiag, /popups=\[lid=3@\(100,40\) 220x320 vis=true\]/);
   assert.match(formatRiffFailureDetail(rows, [1, 2, 3]), /newTops=\[none\]/);
 
   const recentDiag = formatProjectNotOpenedNote({
@@ -1373,4 +1375,88 @@ test('Wave 12: file-open-demo DEMO_OPEN_DIAG_EXPR and formatDemoOpenFailureNote 
   assert.match(note, /"outcome":"cancelled"/);
   assert.match(note, /windows=\[TFruityLoopsMainForm\("FL Studio 2026"\), TMissingPluginsForm\("Problems loading"\)\]/);
   assert.match(note, /logLines=\["file dialog cancelled: storage unavailable"\]/);
+});
+
+test('Wave 15: r13 parkPointer clears hover hints via multi-step leave + post-leave border move without excluding topbar Hint Panel', async () => {
+  assert.equal(r13.name, 'settings-general-scroll');
+  const moved = [];
+  const guest = {
+    async pointAt(x, y) { return { x, y }; },
+    async move(pt) { moved.push(pt); },
+  };
+  await parkPointer(guest, { x: 1920, y: 1139 }, { x: 2584, y: 1976 });
+  assert.equal(moved.length, 6, 'expected 4 stepped leave moves + 2 post-leave border moves');
+  assert.deepEqual(moved[3], { x: 2584, y: 1976 });
+  assert.deepEqual(moved[4], { x: 2583, y: 1976 });
+  assert.deepEqual(moved[5], { x: 2584, y: 1976 });
+  assert.ok(moved[0].x > 1920 && moved[0].x < 2584 && moved[0].y > 1139 && moved[0].y < 1976);
+
+  const r13Src = fs.readFileSync(path.join(here, '..', 'scenarios/regression/r13-settings-general-scroll.mjs'), 'utf8');
+  assert.ok(!r13Src.includes('topbarHintRect'), 'r13 must not weaken excludedRects by exempting the topbar Hint Panel');
+  assert.match(r13Src, /const excludedRects = measured \? \[measured\] : \[\];/);
+  assert.equal((r13Src.match(/await parkPointer\(guest, activeWheel, park\);/g) || []).length, 4);
+});
+
+test('Wave 15: r15 dismissPopups clears nested popups and retry non-popup modals via Escape-only focusDesktop+Escape (zero stray clicks)', async () => {
+  const mainLine = 'lid 14 at (0, 0) 3840x2160 style 0x94030000 class "TFruityLoopsMainForm" title "FL Studio 2026"';
+  const popupLine = 'lid 99 at (0, 1800) 400x360 style 0x94000000 class "TQuickPopupMenuWindow" title ""';
+  const makeGuest = (popupClearsAt) => {
+    const state = { focusCalls: 0, escapeCalls: 0, clickCalls: 0 };
+    let popupVisible = popupClearsAt !== 'none';
+    const guest = {
+      async focusDesktop() { state.focusCalls++; },
+      async escape() {
+        state.escapeCalls++;
+        if (typeof popupClearsAt === 'number' && state.escapeCalls >= popupClearsAt) popupVisible = false;
+      },
+      async click() { state.clickCalls++; },
+      async ev() {
+        return popupVisible ? `${mainLine}\n${popupLine}` : mainLine;
+      },
+    };
+    return { guest, state };
+  };
+
+  // 1. Fast no-op when zero visible popups exist and forceEscape is false (attempt 1)
+  const none = makeGuest('none');
+  const rNone = await dismissPopups(none.guest, { settleMs: 0 });
+  assert.deepEqual(rNone, { cleared: true, escapes: 0, remaining: [] });
+  assert.equal(none.state.focusCalls, 0);
+  assert.equal(none.state.escapeCalls, 0);
+  assert.equal(none.state.clickCalls, 0);
+
+  // 2. Retry mode (forceEscape: true) still sends 1 generic focusDesktop+Escape even when no TQuickPopupMenuWindow is listed
+  const retryNonPopup = makeGuest('none');
+  const rRetry = await dismissPopups(retryNonPopup.guest, { settleMs: 0, forceEscape: true });
+  assert.deepEqual(rRetry, { cleared: true, escapes: 1, remaining: [] });
+  assert.equal(retryNonPopup.state.focusCalls, 1);
+  assert.equal(retryNonPopup.state.escapeCalls, 1);
+  assert.equal(retryNonPopup.state.clickCalls, 0);
+
+  // 3. Nested submenu/popup closes on 2nd focusDesktop()+Escape
+  const twoEsc = makeGuest(2);
+  const rTwo = await dismissPopups(twoEsc.guest, { settleMs: 0 });
+  assert.deepEqual(rTwo, { cleared: true, escapes: 2, remaining: [] });
+  assert.equal(twoEsc.state.focusCalls, 2);
+  assert.equal(twoEsc.state.escapeCalls, 2);
+  assert.equal(twoEsc.state.clickCalls, 0);
+
+  // 4. Stuck popup fails closed after 3 Escape rounds with zero stray clicks
+  const stuck = makeGuest('stuck');
+  const rStuck = await dismissPopups(stuck.guest, { settleMs: 0 });
+  assert.equal(rStuck.cleared, false);
+  assert.equal(rStuck.escapes, 3);
+  assert.equal(rStuck.remaining.length, 1);
+  assert.equal(rStuck.remaining[0].lid, 99);
+  assert.equal(stuck.state.clickCalls, 0);
+
+  // 5. r15 structural contract: MENU_OPEN_ATTEMPTS=3, dismissPopups with forceEscape on retry before openMenuLabel, post-settle focusDesktop before ArrowDown
+  const r15Src = fs.readFileSync(path.join(here, '..', 'scenarios/regression/r15-riff-machine-open.mjs'), 'utf8');
+  assert.match(r15Src, /const MENU_OPEN_ATTEMPTS = 3;/);
+  const dismissPos = r15Src.indexOf('const clear = await dismissPopups(guest, { forceEscape: attempt > 1 });');
+  const openPos = r15Src.indexOf('const pop = await openMenuLabel(guest, TOOLS_LABEL.fx, TOOLS_LABEL.fy);');
+  const settledPos = r15Src.indexOf('const settled = ');
+  const postFocusPos = r15Src.indexOf('await guest.focusDesktop();', settledPos);
+  const downPos = r15Src.indexOf("await guest.key('ArrowDown'");
+  assert.ok(dismissPos > 0 && openPos > dismissPos && settledPos > openPos && postFocusPos > settledPos && downPos > postFocusPos);
 });

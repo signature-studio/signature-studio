@@ -11,7 +11,7 @@ const SCENARIO = {
 };
 const TOOLS_LABEL = { fx: 0.819, fy: 0.45 };
 const RIFF_DOWNS = 4;
-const MENU_OPEN_ATTEMPTS = 2;
+const MENU_OPEN_ATTEMPTS = 3;
 
 export function formatRiffFailureDetail(rows = [], before = []) {
   const added = newTops(rows, before).map((w) => `${w.cls}(${JSON.stringify(w.text)}, vis=${w.vis})`);
@@ -19,7 +19,34 @@ export function formatRiffFailureDetail(rows = [], before = []) {
     .filter((w) => w.vis)
     .slice(0, 8)
     .map((w) => `${w.cls}(${JSON.stringify(w.text)})`);
-  return `newTops=[${added.join(', ') || 'none'}]; visibleTops=[${visibleTops.join(', ') || 'none'}]`;
+  const popups = tops(rows)
+    .filter((w) => w.cls === POPUP)
+    .map((w) => `lid=${w.lid}@(${w.ax},${w.ay}) ${w.w}x${w.h} vis=${w.vis}`);
+  return `newTops=[${added.join(', ') || 'none'}]; visibleTops=[${visibleTops.join(', ') || 'none'}]; popups=[${popups.join(', ') || 'none'}]`;
+}
+
+const visiblePopupsOf = (rows) => tops(rows).filter((w) => w.cls === POPUP && w.vis);
+
+/**
+ * Escape-only popup/modal dismissal (zero stray desktop clicks that could mutate project windows):
+ * sends up to `maxEscapes` rounds of focusDesktop() + Escape + settle until 0 visible TQuickPopupMenuWindow rows remain.
+ * When `forceEscape` is true (retry attempts), sends at least one Escape even if no popup is listed so unexpected non-popup modals also clear.
+ */
+export async function dismissPopups(guest, { maxEscapes = 3, settleMs = 300, forceEscape = false } = {}) {
+  let rows = await table(guest);
+  let remaining = visiblePopupsOf(rows);
+  if (remaining.length === 0 && !forceEscape) return { cleared: true, escapes: 0, remaining };
+  let escapes = 0;
+  for (let i = 1; i <= maxEscapes; i++) {
+    await guest.focusDesktop();
+    await guest.escape();
+    escapes = i;
+    if (settleMs > 0) await sleep(settleMs);
+    rows = await table(guest);
+    remaining = visiblePopupsOf(rows);
+    if (remaining.length === 0) return { cleared: true, escapes, remaining };
+  }
+  return { cleared: remaining.length === 0, escapes, remaining };
 }
 
 export default {
@@ -34,16 +61,18 @@ export default {
     const notes = [...start.notes];
     let riff = { row: null, t: [] };
     for (let attempt = 1; attempt <= MENU_OPEN_ATTEMPTS; attempt++) {
-      if (typeof guest.focusDesktop === 'function') await guest.focusDesktop();
+      const clear = await dismissPopups(guest, { forceEscape: attempt > 1 });
+      if (!clear.cleared) {
+        const cur = await table(guest);
+        notes.push(`TOOLS pre-open popup dismiss failed on attempt ${attempt} (escapes=${clear.escapes}; ${formatRiffFailureDetail(cur, before)})`);
+        return result(false, (await guest.state())?.state ?? null, notes);
+      }
+      await guest.focusDesktop();
       const pop = await openMenuLabel(guest, TOOLS_LABEL.fx, TOOLS_LABEL.fy);
       if (!pop) {
         const cur = await table(guest);
         notes.push(`TOOLS drop-down did not open on attempt ${attempt} (${formatRiffFailureDetail(cur, before)})`);
-        if (attempt < MENU_OPEN_ATTEMPTS && (await guest.state())?.state === 'engine-idle') {
-          await guest.escape();
-          await sleep(300);
-          continue;
-        }
+        if (attempt < MENU_OPEN_ATTEMPTS && (await guest.state())?.state === 'engine-idle') continue;
         return result(false, (await guest.state())?.state ?? null, notes);
       }
       // Wait briefly for the popup menu to settle and confirm it is still visible before navigating with ArrowDown
@@ -55,14 +84,13 @@ export default {
         if (attempt < MENU_OPEN_ATTEMPTS && (await guest.state())?.state === 'engine-idle') continue;
         return result(false, (await guest.state())?.state ?? null, notes);
       }
+      await guest.focusDesktop();
       for (let i = 0; i < RIFF_DOWNS; i++) { await guest.key('ArrowDown', 'ArrowDown', 40); await sleep(250); }
       await guest.key('Enter', 'Enter', 13);
       riff = await waitRow(guest, (w) => !w.child && w.vis && /riff/i.test(w.text) && !before.includes(w.lid), 15000);
       if (riff.row) break;
       if (attempt < MENU_OPEN_ATTEMPTS && (await guest.state())?.state === 'engine-idle') {
         notes.push(`TOOLS attempt ${attempt} did not open Riff machine (${formatRiffFailureDetail(riff.t, before)}); retrying`);
-        await guest.escape();
-        await sleep(300);
       }
     }
     await sleep(3000);
