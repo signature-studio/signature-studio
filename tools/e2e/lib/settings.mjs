@@ -118,15 +118,19 @@ export async function settingsNow(guest) {
 /**
  * runs fn with an open settings window: { guest, w, base, base2, s.reopen(), s.now() }. The window is closed at the end (and its drop-downs).
  * reopen() reloads the page (lib/common.mjs persist) and opens the settings window again; it returns the new settings window entry.
+ * When F10 does not open the window, it returns { ok: false } (a result), or throws with openFailureThrows (a setup failure).
  */
-export async function withSettings(ctx, fn, { page = null } = {}) {
+export async function withSettings(ctx, fn, { page = null, openFailureThrows = false } = {}) {
   const { guest } = ctx;
   const recovered = await ensureAlive(ctx);
   const s = { base: null, w: null, page };
   const opened = await openSettings(guest);
   s.base = opened.base;
   s.w = opened.w;
-  if (!s.w) return { ok: false, notes: ['F10 did not open the settings window (TMIDIForm)'] };
+  if (!s.w) {
+    if (openFailureThrows) throw new Error('F10 did not open the settings window (TMIDIForm): a setup failure, not a result');
+    return { ok: false, notes: ['F10 did not open the settings window (TMIDIForm)'] };
+  }
   s.base2 = opened.base2;
   s.reopen = async () => {
     await persist(ctx.page, guest);
@@ -431,6 +435,47 @@ export async function choicePickRun(ctx, page, title, dx, dy, pick, { gateKept =
     const ok = open === 0 && h1 !== h0 && state === 'engine-idle' && (!gateKept || h2 === h1);
     return { ok, engineState: state, notes: [`${title}: ${n} items, item ${k + 1} chosen; popup closed ${open === 0}; changed ${h1 !== h0}; picture after reload same ${h2 === h1} (not gated: the Display values take effect at a restart; bands differing ${JSON.stringify(diffBands)} of ${b1.length})`], results: { items: n, item: k + 1, changed: h1 !== h0, pictureSameAfterReload: h2 === h1, diffBands } };
   });
+}
+
+/**
+ * the Main GUI scaling drop-down (General > Display) is set to its last item. The settings window's size (the window table, guest px) is read at the start (the
+ * default), after a reload without a change (the control: it must be the default), before a restart (the scale takes effect at a restart: it must be the default),
+ * after a restart (a reload) and after a second restart (it must be the same as after the first). The size after the restart must differ from the default.
+ */
+export async function uiScaleWindowRun(ctx) {
+  return withSettings(ctx, async (s) => {
+    const g = ctx.guest;
+    const size = (w) => (w ? [w.w, w.h] : null);
+    const same = (a, b) => a !== null && b !== null && a[0] === b[0] && a[1] === b[1];
+    const fmt = (z) => (z ? `${z[0]}x${z[1]}` : 'none');
+    const dflt = size(s.w);
+    await s.reopen();
+    const control = size(s.w);
+    const sheet = await goTab(g, 'General');
+    const pn = sheet !== null && dflt ? await panelOnPage(g, 'General', /^Display/, s) : null;
+    if (!pn) throw new Error('setup failure: no Display panel on General (the drop-down cannot be opened, so this is not a result)');
+    const press = inPanel(pn.panel.rect, pn.w, 40, 40);
+    await g.click(press.x, press.y);
+    await sleep(900);
+    const pop = onePopup(await s.popups());
+    if (!pop) throw new Error('setup failure: the Main GUI scaling drop-down did not open (one popup), so the window size is not judged');
+    const n = Math.max(2, Math.round(pop.h / ((19.5 / SETTINGS_W1.h) * pn.w.h)));
+    const at = itemPlace(pop, n - 1, n);
+    await g.click(at.x, at.y);
+    await sleep(1000);
+    const before = size(settingsWin(await windowTable(g)));
+    await s.reopen();
+    const after = size(s.w);
+    await s.reopen();
+    const again = size(s.w);
+    const controlSame = same(control, dflt);
+    const beforeSame = same(before, dflt);
+    const changed = after !== null && !same(after, dflt);
+    const stable = same(after, again);
+    const state = await engineState(g);
+    const ok = controlSame && beforeSame && changed && stable && state === 'engine-idle';
+    return { ok, engineState: state, notes: [`Main GUI scaling: item ${n} of ${n} chosen; default ${fmt(dflt)}; after a reload without a change ${fmt(control)} (same ${controlSame}); before the restart ${fmt(before)} (same ${beforeSame}); after a restart ${fmt(after)}; after a second restart ${fmt(again)}; changed after the restart ${changed}; the same after the second restart ${stable}`], results: { items: n, default: dflt, control, beforeRestart: before, afterRestart: after, afterSecondRestart: again, controlSame, beforeSame, changed, stable } };
+  }, { openFailureThrows: true });
 }
 
 /** a check box (a small square at dx, dy of the panel): one click changes its picture; the value is kept after a reload */
