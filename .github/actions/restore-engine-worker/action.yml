@@ -18,19 +18,23 @@ runs:
       with:
         path: ${{ runner.temp }}/wasm-tc
         key: wasm-tc-llvm-v3-${{ hashFiles('ci/versions.env') }}
-    - uses: runs-on/cache/restore@v5.0.7
+    - id: rust-cache
+      uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: |
           lift/target/release/ss-build
+          lift/target/release/ss-wasmgen
+          lift/target/release/ss-pe
+          lift/target/release/ss-decode
           lift/target/release/deps
           lift/target/wasm32-unknown-unknown/release
           lift/crates/ss-interp/target/wasm32-unknown-unknown/release
           ~/.cargo/registry/cache
-        key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
-        restore-keys: rust-ss-build-
+        key: rust-ss-build-v2-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+        restore-keys: rust-ss-build-v2-
     - uses: runs-on/cache/restore@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
@@ -105,10 +109,12 @@ runs:
     - name: Verify restored wasm-tc (fail-closed) & register toolchain PATH
       shell: bash
       run: |
+        [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"
         test -x "$RUNNER_TEMP/wasm-tc/bin/clang++" && test -x "$RUNNER_TEMP/wasm-tc/bin/wasm-ld" && test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"
         for d in lift/out-app/host lift/out-app/host-extra/resources lift/out-app/host-extra/plugins lift/out-app/external; do
           [ -d "$d" ] || echo "::warning::restore-engine-worker: exact-key cache miss for $d (read-only worker cannot re-extract installer)"
         done
         rustup target add wasm32-unknown-unknown
         rustup component add rustfmt clippy
+        if [ "${{ steps.rust-cache.outputs.cache-hit }}" != "true" ] || [ ! -x lift/target/release/ss-build ] || [ ! -x lift/target/release/ss-wasmgen ] || [ ! -x lift/target/release/ss-pe ] || [ ! -x lift/target/release/ss-decode ]; then env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL cargo build --release --locked --manifest-path lift/Cargo.toml; fi
         echo "$RUNNER_TEMP/wasm-tc/bin" >> "$GITHUB_PATH"

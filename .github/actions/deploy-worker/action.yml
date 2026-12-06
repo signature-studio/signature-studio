@@ -56,7 +56,7 @@ runs:
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
       with:
         path: lift/target/release/ss-build
-        key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+        key: rust-ss-build-v2-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
     - name: Build ss-build fallback on binary cache miss
       if: inputs.sync-r2 == 'true' && inputs.preview-name == '' && steps.ss-bin.outputs.cache-hit != 'true'
       shell: bash

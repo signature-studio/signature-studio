@@ -1,5 +1,5 @@
 name: Setup Engine Rust & Bare WASI-LLVM Toolchain
-description: Restores rust-ss-build and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
+description: Restores rust-ss-build-v2 (all lift release binaries) and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
 inputs:
   r2-key-id:
     description: R2 cache access key ID
@@ -17,12 +17,15 @@ runs:
       with:
         path: |
           lift/target/release/ss-build
+          lift/target/release/ss-wasmgen
+          lift/target/release/ss-pe
+          lift/target/release/ss-decode
           lift/target/release/deps
           lift/target/wasm32-unknown-unknown/release
           lift/crates/ss-interp/target/wasm32-unknown-unknown/release
           ~/.cargo/registry/cache
-        key: rust-ss-build-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
-        restore-keys: rust-ss-build-
+        key: rust-ss-build-v2-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
+        restore-keys: rust-ss-build-v2-
     - id: wasm-tc
       uses: runs-on/cache@v5.0.7
       env:

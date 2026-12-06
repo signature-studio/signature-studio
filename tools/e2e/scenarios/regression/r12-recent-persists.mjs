@@ -16,6 +16,12 @@ const SCENARIO = {
 };
 
 const holds = (guest, mark) => guest.ev(`window.__app.guestText([${JSON.stringify(mark)}], 0).then((g) => g.best !== null && g.best !== undefined)`, 60000);
+const OPEN_DIALOG_DIAG_EXPR =
+  "(() => { const s = document.getElementById('fx-status'); return { fxOpen: Boolean(document.getElementById('fx-input-files')), status: (s?.textContent ?? '').trim(), statusError: s?.dataset?.error === '1', fileDlgOpen: Boolean(window.__app?.fileDlg?.open), fileDlgRequests: window.__app?.fileDlg?.requests?.length ?? null }; })()";
+
+export function formatProjectNotOpenedNote({ startTitle = null, opened = null, dialog = null } = {}) {
+  return `the project did not open (startTitle=${JSON.stringify(startTitle)}, endTitle=${JSON.stringify(opened?.title ?? null)}, state=${opened?.state ?? null}, dialog=${JSON.stringify(dialog)})`;
+}
 
 export default {
   ...SCENARIO,
@@ -30,7 +36,12 @@ export default {
       fs.copyFileSync(path.join(repo, 'lift', 'out-app', 'host', 'resources', DEMO), copy);
       await openProjectFile(guest, cdp, copy, log);
       const opened = await waitProjectOpen(guest, start.title, 240000);
-      if (!opened.opened) return result(false, opened.state, [...start.notes, 'the project did not open']);
+      if (!opened.opened) {
+        const dialog = await guest.ev(OPEN_DIALOG_DIAG_EXPR).catch(() => null);
+        const note = formatProjectNotOpenedNote({ startTitle: start.title, opened, dialog });
+        log(note);
+        return result(false, opened.state, [...start.notes, note]);
+      }
       const sanity = await holds(guest, mark);
       await page.reload({ waitUntil: 'load', timeout: 120000 });
       // read at the new run's first idle, before anything is opened in it (the default project is not opened here)
