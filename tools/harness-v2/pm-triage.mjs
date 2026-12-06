@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { BRIDGE_BOT_LOGIN, REVIEW_BOT_LOGIN, TRUSTED_OPERATOR_LOGINS, WORKER_BOT_LOGIN } from './constants.mjs';
 import { LEGACY_FL_NAME_RE } from './diff-review.mjs';
 import { extractJsonBlock } from './llm-review.mjs';
-import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER, stripNonGoalsSections } from './model-router.mjs';
+import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER, formatAttemptFailureExcerpt, stripNonGoalsSections } from './model-router.mjs';
 
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
@@ -1757,7 +1757,7 @@ function formatSnapshotSummaries(snapshot = {}) {
   return { openSummary, closedSummary, openPrSummary, recentCommitsSummary };
 }
 
-function formatDecomposeComments(comments = []) {
+export function formatDecomposeComments(comments = []) {
   if (!Array.isArray(comments)) return '(none)';
   const relevant = comments.filter((c) => {
     const login = String(c?.user?.login ?? '');
@@ -1775,7 +1775,11 @@ function formatDecomposeComments(comments = []) {
     .map((c) => {
       const login = String(c?.user?.login ?? 'bot');
       const at = String(c?.created_at ?? '');
-      const body = String(c?.body ?? '').trim().slice(0, 2200);
+      const rawBody = String(c?.body ?? '').trim();
+      const body =
+        login === WORKER_BOT_LOGIN && rawBody.includes('<!-- harness-v2:attempt:failed')
+          ? formatAttemptFailureExcerpt(rawBody, { maxLines: 28, maxChars: 2400 })
+          : rawBody.slice(0, 2200);
       return `### ${login} (${at})\n${body}`;
     })
     .join('\n\n');

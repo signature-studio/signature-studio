@@ -70,7 +70,7 @@ for n in $(jq -r '.[]' <<<"$claimed"); do
   attempt=$(( $(jq -r --arg k "$n" '.[$k].failedAttempts' <<<"$routes") + 1 ))
   req_decomp=$(jq -r --arg k "$n" '.[$k].requestDecompose // false' <<<"$routes")
   if [ "$req_decomp" = "true" ]; then
-    post_comment_idempotent "$n" "<!-- harness-v2:decompose-request -->" "<!-- harness-v2:decompose-request -->" "<!-- harness-v2:decompose-request --> Continuing on OPENCODE_MODEL after single-shot OPENCODE_MODEL_SLOW; requesting PM prerequisite check. Run: $RUN_URL"
+    post_comment_idempotent "$n" "<!-- harness-v2:decompose-request -->" "$RUN_URL" "<!-- harness-v2:decompose-request --> Continuing on OPENCODE_MODEL after single-shot OPENCODE_MODEL_SLOW; requesting PM prerequisite check. Run: $RUN_URL"
   fi
   post_comment_idempotent "$n" "<!-- harness-v2:status:in-progress -->" "$RUN_URL" "<!-- harness-v2:status:in-progress --> Worker started (attempt $attempt, tier $tier). Run: $RUN_URL"
 done
