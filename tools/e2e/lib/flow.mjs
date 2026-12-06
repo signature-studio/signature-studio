@@ -63,35 +63,49 @@ export async function closeWelcome(guest, { retries = 3, waitMs = 2500, pollMs =
   }
 }
 
-/** the title and the Welcome window: the project is open when the title has changed, the Welcome window is gone, and engine-idle has settled (not merely a brief gap before default-project load / TMissingPluginsForm) */
-export async function waitProjectOpen(guest, titleBefore, ms, { settleMs = 1500, quietMs = 4000, pollMs = 300 } = {}) {
+/** the title and the Welcome window: the project is open when the title has changed, the Welcome window is gone, and engine-idle has settled (not merely a brief gap before default-project load / TMissingPluginsForm). Pass { dismissProblemsOnWait: true } for non-startup demo/project opens so modal TMissingPluginsForm windows are dismissed while waiting instead of deadlocking title settlement. */
+export async function waitProjectOpen(
+  guest,
+  titleBefore,
+  ms,
+  { settleMs = 1500, quietMs = 4000, pollMs = 300, dismissProblemsOnWait = false } = {},
+) {
   const t0 = Date.now();
   let last = null;
+  let dismissedProblems = 0;
   while (Date.now() - t0 < ms) {
     last = await guest.state().catch(() => null);
     if (last && (last.state === 'error' || last.state === 'exited')) break;
+    if (dismissProblemsOnWait && (await dismissProblems(guest))) {
+      dismissedProblems++;
+      continue;
+    }
     if (last && last.state === 'engine-idle' && last.title !== titleBefore && !(await guest.findWindow((x) => x.cls === WELCOME))) {
       const s0 = Date.now();
       while (Date.now() - t0 < ms) {
         await sleep(pollMs);
+        if (dismissProblemsOnWait && (await dismissProblems(guest))) {
+          dismissedProblems++;
+          break;
+        }
         const cur = await guest.state().catch(() => null);
         if (cur && (cur.state === 'error' || cur.state === 'exited')) {
-          return { ...cur, opened: false, waitedMs: Date.now() - t0 };
+          return { ...cur, opened: false, waitedMs: Date.now() - t0, dismissedProblems };
         }
-        if (!cur || cur.state !== 'engine-idle' || (await guest.findWindow((x) => x.cls === WELCOME))) {
+        if (!cur || cur.state !== 'engine-idle' || cur.title === titleBefore || (await guest.findWindow((x) => x.cls === WELCOME))) {
           last = cur ?? last;
           break;
         }
         last = cur;
         const quiet = Date.now() - s0;
         if ((quiet >= settleMs && (await guest.findWindow(isProblemsWindow))) || quiet >= quietMs) {
-          return { ...cur, opened: true, waitedMs: Date.now() - t0 };
+          return { ...cur, opened: true, waitedMs: Date.now() - t0, dismissedProblems };
         }
       }
     }
     await sleep(pollMs);
   }
-  return { ...(last ?? { state: 'unreadable' }), opened: false, waitedMs: Date.now() - t0 };
+  return { ...(last ?? { state: 'unreadable' }), opened: false, waitedMs: Date.now() - t0, dismissedProblems };
 }
 
 /** the "Problems loading the project" box (it comes with the default project): its Ok is clicked (with Enter/Escape fallback if still open); returns true when it was there.
@@ -187,10 +201,22 @@ const DIALOG_STATE_EXPR =
   "(() => { const open = Boolean(document.getElementById('fx-input-files')); const rows = Array.from(document.querySelectorAll('#fx-list [data-name]'), (r) => ({ name: r.getAttribute('data-name'), ariaSelected: r.getAttribute('aria-selected') })); const statusEl = document.getElementById('fx-status'); const status = (statusEl?.textContent ?? '').trim(); const statusError = statusEl?.dataset?.error === '1'; return { open, rows, status, statusError }; })()";
 
 export const FILE_DLG_WAIT_STATE_EXPR =
-  '(() => { const hist = Array.isArray(window.__app?.fileDlg?.history) ? window.__app.fileDlg.history : []; const last = hist.length ? hist[hist.length - 1] : null; return { requests: window.__app?.fileDlg?.requests?.length ?? 0, open: Boolean(window.__app?.fileDlg?.open), lastOutcome: last?.outcome ?? null, lastId: last?.id ?? null }; })()';
+  '(() => { const hist = Array.isArray(window.__app?.fileDlg?.history) ? window.__app.fileDlg.history : []; const last = hist.length ? hist[hist.length - 1] : null; return { requests: window.__app?.fileDlg?.requests?.length ?? 0, open: Boolean(window.__app?.fileDlg?.open), lastOutcome: last?.outcome ?? null, lastId: last?.id ?? null, lastKind: last?.kind ?? null, lastFiles: typeof last?.files === "number" ? last.files : null, lastBytes: typeof last?.bytes === "number" ? last.bytes : null }; })()';
 
 export const FILE_DLG_DIAG_EXPR =
-  "(() => { const a = window.__app; const raw = a && a.pageLog ? a.pageLog() : []; const trim = (l) => String(l).slice(0, 120); const matched = raw.filter((l) => /dialog|chooser|Open|Save|cancelled|refused|unavailable|storage|reason|error/i.test(l)); const priority = matched.filter((l) => /cancelled|refused|unavailable|storage|reason|error/i.test(l) && !/\\boffers:/.test(l)); const prio = priority.slice(-6); const other = matched.filter((l) => !priority.includes(l)); const rest = other.slice(-Math.max(0, 8 - prio.length)); const hist = Array.isArray(a?.fileDlg?.history) ? a.fileDlg.history.slice(-5) : null; return { requests: a?.fileDlg?.requests?.length ?? null, open: a?.fileDlg?.open ?? null, state: a?.state ?? null, lines: [...prio, ...rest].map(trim), history: hist }; })()";
+  "(() => { const a = window.__app; const raw = a && a.pageLog ? a.pageLog() : []; const trim = (l) => String(l).slice(0, 120); const matched = raw.filter((l) => /dialog|chooser|Open|Save|cancelled|refused|unavailable|storage|reason|error|is in its memory/i.test(l)); const priority = matched.filter((l) => /cancelled|refused|unavailable|storage|reason|error|is in its memory/i.test(l) && !/\\boffers:/.test(l)); const prio = priority.slice(-6); const other = matched.filter((l) => !priority.includes(l)); const rest = other.slice(-Math.max(0, 8 - prio.length)); const hist = Array.isArray(a?.fileDlg?.history) ? a.fileDlg.history.slice(-5) : null; return { requests: a?.fileDlg?.requests?.length ?? null, open: a?.fileDlg?.open ?? null, state: a?.state ?? null, lines: [...prio, ...rest].map(trim), history: hist }; })()";
+
+export const DEMO_OPEN_DIAG_EXPR =
+  "(() => { const s = document.getElementById('fx-status'); const fd = window.__app?.fileDlg; const hist = Array.isArray(fd?.history) ? fd.history.slice(-5) : null; return { fxOpen: Boolean(document.getElementById('fx-input-files')), status: (s?.textContent ?? '').trim().slice(0, 120), statusError: s?.dataset?.error === '1', fileDlgOpen: Boolean(fd?.open), requests: fd?.requests?.length ?? null, history: hist }; })()";
+
+export function formatDemoOpenFailureNote({ startTitle = null, end = null, dialog = null, fileDlgDiag = null, windows = [] } = {}) {
+  const winSummary = Array.isArray(windows) && windows.length
+    ? windows.slice(0, 12).map((w) => `${w.cls || '?'}(${JSON.stringify(w.title ?? '')})`).join(', ')
+    : 'none';
+  const errPart = end?.error ? `, error=${JSON.stringify(String(end.error).slice(0, 200))}` : '';
+  const logPart = Array.isArray(fileDlgDiag?.lines) && fileDlgDiag.lines.length ? `, logLines=${JSON.stringify(fileDlgDiag.lines)}` : '';
+  return `demo did not open (startTitle=${JSON.stringify(startTitle)}, endTitle=${JSON.stringify(end?.title ?? null)}, state=${end?.state ?? null}${errPart}, dialog=${JSON.stringify(dialog)}, windows=[${winSummary}]${logPart})`;
+}
 
 async function rowPoint(guest, name, limitMs = ROW_EVAL_LIMIT_MS) {
   let timer;
@@ -250,17 +276,23 @@ export async function openProjectFile(
   } = {},
 ) {
   if (!fs.existsSync(projectPath)) throw new Error(`no project file ${projectPath}`);
+  const expectedBytes = fs.statSync(projectPath).size;
   // the page answers the engine in its window (Issue #1519). If a browser chooser opened anyway, the interception reports it (filechooser) instead of showing it
   await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
   await dismissProblems(guest);
   const readWaitState = async () => {
     const ws = await guest.ev(FILE_DLG_WAIT_STATE_EXPR).catch(() => null);
-    if (!ws || typeof ws !== 'object') return { requests: 0, open: false, lastOutcome: null, lastId: null };
+    if (!ws || typeof ws !== 'object') {
+      return { requests: 0, open: false, lastOutcome: null, lastId: null, lastKind: null, lastFiles: null, lastBytes: null };
+    }
     return {
       requests: Number(ws.requests) || 0,
       open: Boolean(ws.open),
       lastOutcome: ws.lastOutcome ?? null,
       lastId: ws.lastId ?? null,
+      lastKind: ws.lastKind ?? null,
+      lastFiles: typeof ws.lastFiles === 'number' ? ws.lastFiles : null,
+      lastBytes: typeof ws.lastBytes === 'number' ? ws.lastBytes : null,
     };
   };
   const initWs = await readWaitState();
@@ -449,7 +481,13 @@ export async function openProjectFile(
     if (closed) {
       const postWs = await readWaitState();
       const hasNewEntry = postWs.lastId !== null && postWs.lastId !== lastIdBefore;
-      if (hasNewEntry && postWs.lastOutcome === 'answered') {
+      const validPayload =
+        postWs.lastKind === 'open' &&
+        typeof postWs.lastFiles === 'number' &&
+        postWs.lastFiles >= 1 &&
+        typeof postWs.lastBytes === 'number' &&
+        (expectedBytes === 0 || postWs.lastBytes >= expectedBytes);
+      if (hasNewEntry && postWs.lastOutcome === 'answered' && validPayload) {
         const notes = [];
         if (openAttempts > 0) notes.push(`Ctrl+O retry ${openAttempts}`);
         if (cancelRecoveries > 0) notes.push(`recovered ${cancelRecoveries} cancelled dialog(s)`);
@@ -457,6 +495,12 @@ export async function openProjectFile(
         if (settledLate) notes.push('settled after answer');
         log(`${name} uploaded into the file manager window, chosen and Open pressed${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`);
         return box;
+      }
+      if (hasNewEntry && postWs.lastOutcome === 'answered' && !validPayload) {
+        const diag = await guest.ev(FILE_DLG_DIAG_EXPR).catch((e) => String(e?.message ?? e));
+        throw new Error(
+          `file manager dialog #${postWs.lastId} answered with invalid payload for ${name} (kind=${JSON.stringify(postWs.lastKind)}, files=${postWs.lastFiles}, bytes=${postWs.lastBytes}, expectedBytes>=${expectedBytes}): ${JSON.stringify(diag)}`,
+        );
       }
       const outcomeDesc = hasNewEntry ? postWs.lastOutcome : 'unsettled';
       const st = typeof guest.state === 'function' ? await guest.state().catch(() => null) : null;

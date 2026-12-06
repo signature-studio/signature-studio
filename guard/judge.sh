@@ -64,6 +64,12 @@ main() {
     if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^app/' && [ -d app/node_modules ]; then
       env PATH="${ACCEPT_PATH:-$PATH}" npm test --prefix app || { echo "judge: app の単体テストが失敗した"; exit 1; }
     fi
+    if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^lift/.*\.rs$' && [ -f lift/Cargo.toml ]; then
+      env PATH="${ACCEPT_PATH:-$PATH}" cargo fmt --manifest-path lift/Cargo.toml --all -- --check || { echo "judge: rustfmt チェック(lift/Cargo.toml)が失敗した (cargo fmt --manifest-path lift/Cargo.toml --all を実行してください)"; exit 1; }
+      if [ -f lift/crates/ss-interp/Cargo.toml ]; then
+        env PATH="${ACCEPT_PATH:-$PATH}" cargo fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check || { echo "judge: rustfmt チェック(lift/crates/ss-interp/Cargo.toml)が失敗した (cargo fmt --manifest-path lift/crates/ss-interp/Cargo.toml を実行してください)"; exit 1; }
+      fi
+    fi
     if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^(lift/crates/ss-build/|lift/plugins/|lift/harness/seeds/|inputs/plugin-|tools/plugin-layout/)' && [ -f lift/Cargo.toml ]; then
       env PATH="${ACCEPT_PATH:-$PATH}" cargo test --locked --manifest-path lift/Cargo.toml -p ss-build || { echo "judge: ss-build の単体テストが失敗した"; exit 1; }
     fi

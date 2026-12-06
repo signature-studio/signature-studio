@@ -295,11 +295,16 @@ export function isCiRerunEligible(comments = [], prReviews = [], checkRuns = [])
 const CI_FAIL_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure']);
 const MERGE_GATE_CHECK_RE = /^Merge Gate\b/i;
 const ACTIONS_JOB_URL_RE = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/;
-const LOG_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?/;
+const LOG_TIMESTAMP_RE = /^\uFEFF?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?/;
 const LOG_NOISE_LINE_RE =
-  /^(?:##\[(?:group|endgroup|debug|command)\]|Post job cleanup\b|Cleaning up orphan processes\b|Complete job name:|Shell:\s|Run actions\/|Evaluating:|Waiting for all )/i;
+  /^(?:##\[(?:group|endgroup|debug|command|start-action|end-action)(?:\]|\s)|Post job cleanup\b|Cleaning up orphan processes\b|Complete job name:|Shell:\s|Run actions\/|Evaluating:|Waiting for all )/i;
+const LOG_META_GROUP_RE =
+  /^##\[group\](?:Runner Image Provisioner|Operating System|Runner Image|GITHUB_TOKEN Permissions)\b/i;
+const LOG_RUN_GROUP_RE = /^##\[group\]Run\s+/i;
+const LOG_ACTION_RUN_GROUP_RE = /^##\[group\]Run\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@\S+|\.\/\S+)/i;
+const LOG_GROUP_META_MARKER_RE = /^(?:with:|shell:\s)/i;
 const LOG_CONCRETE_FAIL_RE =
-  /\b(?:ok false|not ok \d+|AssertionError|FAIL\b|FAILED\b|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:)/i;
+  /(?:^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^[×✖]\s+\S|(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
 const LOG_EXIT_ERR_RE = /^##\[error\]|Process completed with exit code [1-9]/i;
 
 function sanitizeCheckText(text = '', maxLen = 240) {
@@ -355,14 +360,54 @@ export function extractFailureLogExcerpt(rawLog = '', { maxLines = 14, maxChars 
   const text = String(rawLog ?? '');
   if (!text.trim()) return '';
   const cleaned = [];
+  let group = null;
+  const flushGroup = () => {
+    if (!group) return;
+    for (const gl of group.lines) {
+      if (!LOG_NOISE_LINE_RE.test(gl)) cleaned.push(gl);
+    }
+    group = null;
+  };
   for (const rawLine of text.split(/\r?\n/)) {
     const noTs = rawLine.replace(LOG_TIMESTAMP_RE, '');
     const line = sanitizeCheckText(noTs, 220);
     if (!line) continue;
-    if (/^Post job cleanup\b/i.test(line)) break;
+    if (/^Post job cleanup\b/i.test(line)) {
+      flushGroup();
+      break;
+    }
+    if (group) {
+      if (/^##\[endgroup\]/i.test(line)) {
+        const dropGroup = group.kind === 'meta' || group.isActionRef || group.hasMetaMarker;
+        if (!dropGroup) flushGroup();
+        else group = null;
+        continue;
+      }
+      if (/^##\[group\]/i.test(line)) {
+        flushGroup();
+      } else {
+        if (LOG_GROUP_META_MARKER_RE.test(line)) group.hasMetaMarker = true;
+        group.lines.push(line);
+        continue;
+      }
+    }
+    if (LOG_META_GROUP_RE.test(line)) {
+      group = { kind: 'meta', isActionRef: false, hasMetaMarker: false, lines: [] };
+      continue;
+    }
+    if (LOG_RUN_GROUP_RE.test(line)) {
+      group = {
+        kind: 'run',
+        isActionRef: LOG_ACTION_RUN_GROUP_RE.test(line),
+        hasMetaMarker: false,
+        lines: [],
+      };
+      continue;
+    }
     if (LOG_NOISE_LINE_RE.test(line)) continue;
     cleaned.push(line);
   }
+  flushGroup();
   if (cleaned.length === 0) return '';
 
   const concreteIdx = [];
@@ -377,17 +422,25 @@ export function extractFailureLogExcerpt(rawLog = '', { maxLines = 14, maxChars 
     }
   }
 
+  const lastExitErr = exitErrIdx.length > 0 ? exitErrIdx[exitErrIdx.length - 1] : -1;
+  const lastConcrete = concreteIdx.length > 0 ? concreteIdx[concreteIdx.length - 1] : -1;
+  const hasTrailingExit = lastExitErr >= 0 && lastConcrete >= 0 && lastExitErr > lastConcrete + 4;
   let selectedIndices = [];
   if (concreteIdx.length > 0) {
     const windows = [];
-    for (const idx of concreteIdx.slice(-3)) {
-      const start = Math.max(0, idx - 3);
-      const end = Math.min(cleaned.length - 1, idx + 4);
+    const mergeWindow = (start, end) => {
       if (windows.length > 0 && start <= windows[windows.length - 1][1] + 1) {
         windows[windows.length - 1][1] = Math.max(windows[windows.length - 1][1], end);
       } else {
         windows.push([start, end]);
       }
+    };
+    for (const idx of concreteIdx.slice(-3)) {
+      mergeWindow(Math.max(0, idx - 3), Math.min(cleaned.length - 1, idx + 4));
+    }
+    if (hasTrailingExit) {
+      const tailBudget = Math.min(maxLines, Math.max(6, Math.ceil(maxLines / 2)));
+      mergeWindow(Math.max(0, lastExitErr - (tailBudget - 1)), lastExitErr);
     }
     for (const [start, end] of windows) {
       for (let i = start; i <= end; i++) selectedIndices.push(i);
@@ -395,10 +448,9 @@ export function extractFailureLogExcerpt(rawLog = '', { maxLines = 14, maxChars 
     if (selectedIndices.length > maxLines) {
       selectedIndices = selectedIndices.slice(-maxLines);
     }
-  } else if (exitErrIdx.length > 0) {
-    const lastErr = exitErrIdx[exitErrIdx.length - 1];
-    const start = Math.max(0, lastErr - (maxLines - 1));
-    for (let i = start; i <= lastErr; i++) selectedIndices.push(i);
+  } else if (lastExitErr >= 0) {
+    const start = Math.max(0, lastExitErr - (maxLines - 1));
+    for (let i = start; i <= lastExitErr; i++) selectedIndices.push(i);
   } else {
     const start = Math.max(0, cleaned.length - maxLines);
     for (let i = start; i < cleaned.length; i++) selectedIndices.push(i);
@@ -411,8 +463,12 @@ export function extractFailureLogExcerpt(rawLog = '', { maxLines = 14, maxChars 
     outLines.push(cleaned[idx]);
     prevIdx = idx;
   }
-  const clipped = outLines.slice(0, maxLines).join('\n');
-  return clipped.length > maxChars ? `${clipped.slice(0, maxChars - 16)}\n... [truncated]` : clipped;
+  const bounded = outLines.length > maxLines ? outLines.slice(-maxLines) : outLines;
+  if (bounded[0] === '...') bounded.shift();
+  const clipped = bounded.join('\n');
+  if (clipped.length <= maxChars) return clipped;
+  if (hasTrailingExit) return `... [truncated]\n${clipped.slice(-(maxChars - 16))}`;
+  return `${clipped.slice(0, maxChars - 16)}\n... [truncated]`;
 }
 
 export function formatFailingCheckRunsSummary(

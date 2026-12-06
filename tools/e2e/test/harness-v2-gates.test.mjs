@@ -9,15 +9,29 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachDetectors, shouldCountRequestFailed } from '../lib/detect.mjs';
-import { clickRow, closeWelcome, dismissProblems, MISSING_PLUGINS, openProjectFile, waitProjectOpen, WELCOME } from '../lib/flow.mjs';
+import {
+  clickRow,
+  closeWelcome,
+  DEMO_OPEN_DIAG_EXPR,
+  dismissProblems,
+  FILE_DLG_DIAG_EXPR,
+  FILE_DLG_WAIT_STATE_EXPR,
+  formatDemoOpenFailureNote,
+  MISSING_PLUGINS,
+  openProjectFile,
+  waitProjectOpen,
+  WELCOME,
+} from '../lib/flow.mjs';
 import { formatFailureDiagnostics, rowPasses, scenarioPasses } from '../lib/plan.mjs';
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
 import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, formatCrashCrawlFailureLines, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
 import { openSlotPicker } from '../lib/plugins.mjs';
 import { BOOT_DIAG_EXPR, firstIdle, formatBootFailureDetail } from '../../smoke/welcome-flow.mjs';
 import smokeSet, { ALLOWED_MARKS } from '../scenarios/smoke/index.mjs';
-import fileOpenDemo, { DEMO_OPEN_DIAG_EXPR, formatDemoOpenFailureNote } from '../scenarios/smoke/file-open-demo.mjs';
-import r12, { formatProjectNotOpenedNote } from '../scenarios/regression/r12-recent-persists.mjs';
+import fileOpenDemo from '../scenarios/smoke/file-open-demo.mjs';
+import { startDefault } from '../scenarios/regression/common.mjs';
+import r03 from '../scenarios/regression/r03-open-demo-project.mjs';
+import r12 from '../scenarios/regression/r12-recent-persists.mjs';
 import r13, { parkPointer } from '../scenarios/regression/r13-settings-general-scroll.mjs';
 import r15, { dismissPopups, formatRiffFailureDetail } from '../scenarios/regression/r15-riff-machine-open.mjs';
 import r19 from '../scenarios/regression/r19-drag-responsiveness.mjs';
@@ -518,6 +532,7 @@ test('flow.mjs: closeWelcome retries focusDesktop+Escape when Welcome remains op
 
 const OPEN_SAMPLE_FILE = fileURLToPath(import.meta.url);
 const OPEN_SAMPLE_NAME = path.basename(OPEN_SAMPLE_FILE);
+const OPEN_SAMPLE_BYTES = fs.statSync(OPEN_SAMPLE_FILE).size;
 
 function makeDialogHarness({
   onCtrlO,
@@ -529,7 +544,10 @@ function makeDialogHarness({
   initialRequests = 0,
   initialHistory = [],
   initialPageLog = [],
+  closeKind = 'open',
   closeOutcome = 'answered',
+  closeFiles = undefined,
+  closeBytes = undefined,
   skipAutoHistory = false,
   initialRowPresent = true,
   initialStatus = 'Uploaded 1 file.',
@@ -544,16 +562,19 @@ function makeDialogHarness({
         this.nextHistoryId++;
         this.history.push({
           id: this.nextHistoryId,
-          kind: 'open',
+          kind: this.closeKind,
           outcome: this.closeOutcome,
-          files: this.closeOutcome === 'answered' ? 1 : 0,
-          bytes: this.closeOutcome === 'answered' ? 100 : 0,
+          files: this.closeFiles !== undefined ? this.closeFiles : (this.closeOutcome === 'answered' ? 1 : 0),
+          bytes: this.closeBytes !== undefined ? this.closeBytes : (this.closeOutcome === 'answered' ? OPEN_SAMPLE_BYTES : 0),
         });
         if (this.history.length > 50) this.history.shift();
       }
       this._open = v;
     },
+    closeKind,
     closeOutcome,
+    closeFiles,
+    closeBytes,
     skipAutoHistory,
     nextHistoryId: initialHistory.length ? initialHistory[initialHistory.length - 1].id : 0,
     history: initialHistory.map((h) => ({ ...h })),
@@ -1097,7 +1118,7 @@ test('Wave 9: formatCrashCrawlFailureLines and formatFailureDiagnostics emit bou
   assert.ok(diag.includes('detail: console.error: CSP violation on tab-6'));
 });
 
-test('Wave 10: r15 formatRiffFailureDetail and r12 formatProjectNotOpenedNote surface window and open-dialog diagnostics', () => {
+test('Wave 10: r15 formatRiffFailureDetail surfaces window diagnostics and r12 uses shared flow.mjs diagnostics', () => {
   assert.equal(r12.name, 'recent-persists');
   assert.equal(r15.name, 'riff-machine-open');
   const rows = [
@@ -1112,15 +1133,18 @@ test('Wave 10: r15 formatRiffFailureDetail and r12 formatProjectNotOpenedNote su
   assert.match(riffDiag, /popups=\[lid=3@\(100,40\) 220x320 vis=true\]/);
   assert.match(formatRiffFailureDetail(rows, [1, 2, 3]), /newTops=\[none\]/);
 
-  const recentDiag = formatProjectNotOpenedNote({
+  const recentDiag = formatDemoOpenFailureNote({
     startTitle: 'Default - Signature Studio',
-    opened: { title: 'Default - Signature Studio', state: 'engine-idle' },
-    dialog: { fxOpen: true, status: '', statusError: false, fileDlgOpen: true, fileDlgRequests: 1 },
+    end: { title: 'Default - Signature Studio', state: 'engine-idle' },
+    dialog: { fxOpen: true, status: '', statusError: false, fileDlgOpen: true, requests: 1, history: [] },
+    fileDlgDiag: { lines: ["the engine's file 1 is in its memory (4.2 MiB)"] },
+    windows: [{ cls: 'TFruityLoopsMainForm', title: 'Default - Signature Studio' }],
   });
   assert.match(recentDiag, /startTitle="Default - Signature Studio"/);
   assert.match(recentDiag, /endTitle="Default - Signature Studio"/);
   assert.match(recentDiag, /state=engine-idle/);
   assert.match(recentDiag, /"fxOpen":true/);
+  assert.match(recentDiag, /is in its memory/);
 });
 
 test('Wave 11: openSlotPicker polls for picker, retries once on engine-idle focus slip, and emits rich failure diagnostics', async () => {
@@ -1459,4 +1483,144 @@ test('Wave 15: r15 dismissPopups clears nested popups and retry non-popup modals
   const postFocusPos = r15Src.indexOf('await guest.focusDesktop();', settledPos);
   const downPos = r15Src.indexOf("await guest.key('ArrowDown'");
   assert.ok(dismissPos > 0 && openPos > dismissPos && settledPos > openPos && postFocusPos > settledPos && downPos > postFocusPos);
+});
+
+test('Wave 16: flow.mjs validates openProjectFile payload (kind/files/bytes), captures memory-transfer logs, supports waitProjectOpen dismissProblemsOnWait, and startDefault refreshes postTitle', async () => {
+  // 1. FILE_DLG_WAIT_STATE_EXPR surfaces lastKind/lastFiles/lastBytes and FILE_DLG_DIAG_EXPR prioritizes "is in its memory"
+  const diagWin = {
+    __app: {
+      state: 'engine-idle',
+      fileDlg: {
+        open: false,
+        requests: [{ id: 1 }],
+        history: [{ id: 7, kind: 'open', outcome: 'answered', files: 1, bytes: 42000 }],
+      },
+      pageLog: () => [
+        ...Array.from({ length: 12 }, (_, i) => `file dialog offers: item ${i}`),
+        "the engine's file 7 is in its memory (0.0 MiB)",
+      ],
+    },
+  };
+  const ws = new Function('window', `return (${FILE_DLG_WAIT_STATE_EXPR})`)(diagWin);
+  assert.deepEqual(ws, {
+    requests: 1,
+    open: false,
+    lastOutcome: 'answered',
+    lastId: 7,
+    lastKind: 'open',
+    lastFiles: 1,
+    lastBytes: 42000,
+  });
+  const fdDiag = new Function('window', `return (${FILE_DLG_DIAG_EXPR})`)(diagWin);
+  assert.ok(fdDiag.lines.some((l) => l.includes("the engine's file 7 is in its memory")), 'FILE_DLG_DIAG_EXPR must preserve Worker OPFS memory-transfer line');
+
+  // 2. openProjectFile strictly rejects answered payloads with wrong kind, 0 files, or truncated bytes
+  const fastOpts = { confirmRetries: 2, closeWaitMs: 20, settleTimeoutMs: 20, pollMs: 3 };
+  for (const [label, overrides, pattern] of [
+    ['wrong kind', { closeKind: 'save', closeFiles: 1, closeBytes: OPEN_SAMPLE_BYTES }, /kind="save"/],
+    ['zero files', { closeKind: 'open', closeFiles: 0, closeBytes: OPEN_SAMPLE_BYTES }, /files=0/],
+    ['truncated bytes', { closeKind: 'open', closeFiles: 1, closeBytes: Math.max(0, OPEN_SAMPLE_BYTES - 1) }, /bytes=/],
+  ]) {
+    const h = makeDialogHarness({
+      ...overrides,
+      initialPageLog: ["the engine's file 1 is in its memory (0.0 MiB)"],
+      onRowClick: (s) => { s.ariaSelected = 'true'; },
+      onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+    });
+    await assert.rejects(
+      () => openProjectFile(h.guest, h.cdp, OPEN_SAMPLE_FILE, () => {}, fastOpts),
+      (err) => {
+        assert.match(err.message, /answered with invalid payload/, `${label} must fail payload verification`);
+        assert.match(err.message, pattern);
+        assert.match(err.message, /is in its memory/);
+        return true;
+      },
+    );
+  }
+
+  // 3. waitProjectOpen({ dismissProblemsOnWait: true }) dismisses TMissingPluginsForm during demo open and returns updated title
+  let problemsModal = true;
+  let demoTitle = 'FL Studio 2026';
+  let okClicks = 0;
+  const modalGuest = {
+    async state() {
+      return { state: 'engine-idle', title: problemsModal ? 'Problems loading the project' : demoTitle };
+    },
+    async findWindow(pred) {
+      const wins = problemsModal ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project', x: 50, y: 50, w: 400, h: 200 }] : [];
+      return wins.find(pred) ?? null;
+    },
+    async guestPerCss() { return 1; },
+    async click() {
+      okClicks++;
+      problemsModal = false;
+      demoTitle = 'DEDZII - NIGHT TERROR.flp - FL Studio';
+    },
+    async key() {},
+    async escape() {},
+    async waitFor(pred) { return await pred(); },
+  };
+  const openedDemo = await waitProjectOpen(modalGuest, 'FL Studio 2026', 2000, {
+    settleMs: 10,
+    quietMs: 25,
+    pollMs: 5,
+    dismissProblemsOnWait: true,
+  });
+  assert.equal(openedDemo.opened, true);
+  assert.equal(openedDemo.title, 'DEDZII - NIGHT TERROR.flp - FL Studio');
+  assert.equal(openedDemo.dismissedProblems, 1);
+  assert.equal(okClicks, 1);
+
+  // 4. regression/common.mjs startDefault clears TMissingPluginsForm via clearProblems and re-reads postTitle (never stale "Problems loading the project")
+  let stateCalls = 0;
+  let problemsPhase = 1; // 1: initial Problems modal (closed by dismissProblems), 2: follow-up modal (closed by clearProblems), 3: cleared
+  const startGuest = {
+    async state() {
+      stateCalls++;
+      if (stateCalls === 1) return { state: 'engine-idle', title: 'Welcome to FL Studio - in trial mode' };
+      if (problemsPhase < 3) return { state: 'engine-idle', title: 'Problems loading the project' };
+      return { state: 'engine-idle', title: 'FL Studio 2026' };
+    },
+    async findWindow(pred) {
+      const wins = problemsPhase === 1 ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project', x: 100, y: 100, w: 400, h: 200 }] : [];
+      return wins.find(pred) ?? null;
+    },
+    async windows() {
+      return problemsPhase === 2 ? [{ cls: MISSING_PLUGINS, title: 'Problems loading the project' }] : [];
+    },
+    async guestPerCss() { return 1; },
+    async click() { if (problemsPhase === 1) problemsPhase = 2; },
+    async key(k) { if (k === 'Enter' && problemsPhase === 2) problemsPhase = 3; },
+    async escape() {},
+    async waitFor(pred) { return await pred(); },
+    async ev(expr) {
+      if (expr.includes('deskDumpBase64')) return 'lid 1 at (0, 0) 1920x1080 style 0x94030000 class "TFruityLoopsMainForm" title "FL Studio 2026"';
+      return null;
+    },
+  };
+  const started = await startDefault(startGuest, () => {});
+  assert.equal(started.ok, true);
+  assert.equal(started.title, 'FL Studio 2026', 'startDefault must return refreshed post-clearProblems title, not stale Problems loading title');
+  assert.equal(problemsPhase, 3);
+  assert.ok(started.notes.some((n) => n.includes('2 time(s)')));
+
+  // 5. Structural contract: r03, r12, file-open-demo, and resilience demo-open scenarios share flow.mjs helpers with zero duplicates
+  assert.equal(r03.name, 'open-demo-project');
+  for (const rel of [
+    'scenarios/regression/r03-open-demo-project.mjs',
+    'scenarios/regression/r12-recent-persists.mjs',
+    'scenarios/resilience/demo-open-replace-50.mjs',
+    'scenarios/resilience/reload-then-open-project.mjs',
+    'scenarios/resilience/stop-chord-tool.mjs',
+  ]) {
+    const src = fs.readFileSync(path.join(here, '..', rel), 'utf8');
+    assert.match(src, /dismissProblemsOnWait:\s*true/, `${rel} must pass dismissProblemsOnWait: true`);
+  }
+  const r03Src = fs.readFileSync(path.join(here, '..', 'scenarios/regression/r03-open-demo-project.mjs'), 'utf8');
+  const r12Src = fs.readFileSync(path.join(here, '..', 'scenarios/regression/r12-recent-persists.mjs'), 'utf8');
+  const fodSrc = fs.readFileSync(path.join(here, '..', 'scenarios/smoke/file-open-demo.mjs'), 'utf8');
+  assert.match(r03Src, /formatDemoOpenFailureNote/);
+  assert.match(r12Src, /formatDemoOpenFailureNote/);
+  assert.equal(r12Src.includes('formatProjectNotOpenedNote'), false);
+  assert.equal(fodSrc.includes('export function formatDemoOpenFailureNote'), false);
 });

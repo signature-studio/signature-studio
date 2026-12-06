@@ -33,7 +33,7 @@ export default defineScenario({
     const first = await waitStable(guest, 180000);
     const empty = first.title ?? null;
     await openProjectFile(guest, cdp, demo, () => {});
-    reached.demoOpen = (await waitProjectOpen(guest, empty, 120000)).opened;
+    reached.demoOpen = (await waitProjectOpen(guest, empty, 120000, { dismissProblemsOnWait: true })).opened;
     await dismissProblems(guest);
     await guest.focusDesktop();
     await press(guest, 'F7');

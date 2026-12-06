@@ -5,7 +5,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { openProjectFile, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
+import {
+  DEMO_OPEN_DIAG_EXPR,
+  FILE_DLG_DIAG_EXPR,
+  formatDemoOpenFailureNote,
+  openProjectFile,
+  waitProjectOpen,
+  waitStable,
+} from '../../lib/flow.mjs';
 import { startDefault, result } from './common.mjs';
 import { DEMO } from './r03-open-demo-project.mjs';
 
@@ -16,12 +23,6 @@ const SCENARIO = {
 };
 
 const holds = (guest, mark) => guest.ev(`window.__app.guestText([${JSON.stringify(mark)}], 0).then((g) => g.best !== null && g.best !== undefined)`, 60000);
-const OPEN_DIALOG_DIAG_EXPR =
-  "(() => { const s = document.getElementById('fx-status'); return { fxOpen: Boolean(document.getElementById('fx-input-files')), status: (s?.textContent ?? '').trim(), statusError: s?.dataset?.error === '1', fileDlgOpen: Boolean(window.__app?.fileDlg?.open), fileDlgRequests: window.__app?.fileDlg?.requests?.length ?? null }; })()";
-
-export function formatProjectNotOpenedNote({ startTitle = null, opened = null, dialog = null } = {}) {
-  return `the project did not open (startTitle=${JSON.stringify(startTitle)}, endTitle=${JSON.stringify(opened?.title ?? null)}, state=${opened?.state ?? null}, dialog=${JSON.stringify(dialog)})`;
-}
 
 export default {
   ...SCENARIO,
@@ -35,10 +36,12 @@ export default {
     try {
       fs.copyFileSync(path.join(repo, 'lift', 'out-app', 'host', 'resources', DEMO), copy);
       await openProjectFile(guest, cdp, copy, log);
-      const opened = await waitProjectOpen(guest, start.title, 240000);
+      const opened = await waitProjectOpen(guest, start.title, 240000, { dismissProblemsOnWait: true });
       if (!opened.opened) {
-        const dialog = await guest.ev(OPEN_DIALOG_DIAG_EXPR).catch(() => null);
-        const note = formatProjectNotOpenedNote({ startTitle: start.title, opened, dialog });
+        const dialog = await guest.ev(DEMO_OPEN_DIAG_EXPR).catch((e) => ({ evalError: String(e?.message ?? e).slice(0, 120) }));
+        const fileDlgDiag = await guest.ev(FILE_DLG_DIAG_EXPR).catch(() => null);
+        const windows = await guest.windows().catch(() => []);
+        const note = formatDemoOpenFailureNote({ startTitle: start.title, end: opened, dialog, fileDlgDiag, windows });
         log(note);
         return result(false, opened.state, [...start.notes, note]);
       }

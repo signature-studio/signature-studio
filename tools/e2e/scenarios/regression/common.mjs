@@ -1,7 +1,7 @@
 // The helpers of the regression scenarios (Issue #1408): the window table (top-level windows and their children, with absolute places), the start of
 // the default project, the menus and the settings pages found by their captions, the picture's pixels, and the engine's audio numbers.
 // Every position is in guest pixels, mapped to the page by lib/guest.mjs; a layout offset measured at DPR 1 is scaled by the guest px per CSS px (the DPR).
-import { closeWelcome, dismissProblems, noThanks, sleep, WELCOME, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
+import { clearProblems, closeWelcome, dismissProblems, noThanks, sleep, WELCOME, waitProjectOpen, waitStable } from '../../lib/flow.mjs';
 
 export { sleep, WELCOME };
 export const MAIN = 'TFruityLoopsMainForm';
@@ -111,10 +111,21 @@ export async function startDefault(guest, log) {
   const end = await waitProjectOpen(guest, first.title, 120000);
   if (!end.opened) return { ok: false, state: end.state, title: end.title, notes: ['the default project did not open'] };
   const notes = [];
-  if (await dismissProblems(guest)) notes.push('the "Problems loading the project" box was closed');
+  const dismissedInit = (await dismissProblems(guest)) ? 1 : 0;
+  const settledProblems = await clearProblems(guest, { settleMs: 1500, limitMs: 6000 });
+  if (dismissedInit + settledProblems > 0) {
+    notes.push(`the "Problems loading the project" box was closed (${dismissedInit + settledProblems} time(s))`);
+  }
   await closeRemix(guest);
-  log(`default project open: "${end.title}" (idle after ${first.waitedMs} ms)`);
-  return { ok: true, state: end.state, title: end.title, firstTitle: first.title, notes };
+  const postState = await guest.state().catch(() => null);
+  const postTitle = postState?.title ?? end.title;
+  const finalState = postState?.state ?? end.state;
+  if (finalState === 'error' || finalState === 'exited') {
+    notes.push(`engine stopped after default project open: state ${finalState}`);
+    return { ok: false, state: finalState, title: postTitle, firstTitle: first.title, notes };
+  }
+  log(`default project open: "${postTitle}" (idle after ${first.waitedMs} ms)`);
+  return { ok: true, state: finalState, title: postTitle, firstTitle: first.title, notes };
 }
 
 /** the "Remix a song" dialog of the default project takes the clicks of the rack: Escape closes it */

@@ -34,7 +34,7 @@ export default defineScenario({
     for (let i = 1; i <= 50; i++) {
       await openProjectFile(guest, cdp, demo, () => {});
       if (await boxAnswered(guest, 10000)) answers++; else fails.push({ cycle: i, step: 'answer', state: (await stateName(guest)) });
-      const end = await waitProjectOpen(guest, empty, 120000);
+      const end = await waitProjectOpen(guest, empty, 120000, { dismissProblemsOnWait: true });
       if (end.opened) opened++; else fails.push({ cycle: i, step: 'open', state: end.state });
       await dismissProblems(guest);
       await resetProject(guest);

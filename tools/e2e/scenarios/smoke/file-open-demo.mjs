@@ -3,20 +3,22 @@
 // Issue #1421 (fixed): before the fix the engine stopped with exit code 134 about 5 s after the open (the stop reason is in the scenario's JSON, engineStop).
 // The mark is off now: the scenario must pass.
 import path from 'node:path';
-import { clearProblems, closeWelcome, dismissProblems, FILE_DLG_DIAG_EXPR, noThanks, openProjectFile, sleep, waitProjectOpen, waitStable, WELCOME } from '../../lib/flow.mjs';
+import {
+  clearProblems,
+  closeWelcome,
+  DEMO_OPEN_DIAG_EXPR,
+  dismissProblems,
+  FILE_DLG_DIAG_EXPR,
+  formatDemoOpenFailureNote,
+  noThanks,
+  openProjectFile,
+  sleep,
+  waitProjectOpen,
+  waitStable,
+  WELCOME,
+} from '../../lib/flow.mjs';
 
 export const DEMO = path.join('Data', 'Demo projects', 'Demo songs', 'DEDZII - NIGHT TERROR.flp');
-export const DEMO_OPEN_DIAG_EXPR =
-  "(() => { const s = document.getElementById('fx-status'); const fd = window.__app?.fileDlg; const hist = Array.isArray(fd?.history) ? fd.history.slice(-5) : null; return { fxOpen: Boolean(document.getElementById('fx-input-files')), status: (s?.textContent ?? '').trim().slice(0, 120), statusError: s?.dataset?.error === '1', fileDlgOpen: Boolean(fd?.open), requests: fd?.requests?.length ?? null, history: hist }; })()";
-
-export function formatDemoOpenFailureNote({ startTitle = null, end = null, dialog = null, fileDlgDiag = null, windows = [] } = {}) {
-  const winSummary = Array.isArray(windows) && windows.length
-    ? windows.slice(0, 12).map((w) => `${w.cls || '?'}(${JSON.stringify(w.title ?? '')})`).join(', ')
-    : 'none';
-  const errPart = end?.error ? `, error=${JSON.stringify(String(end.error).slice(0, 200))}` : '';
-  const logPart = Array.isArray(fileDlgDiag?.lines) && fileDlgDiag.lines.length ? `, logLines=${JSON.stringify(fileDlgDiag.lines)}` : '';
-  return `demo did not open (startTitle=${JSON.stringify(startTitle)}, endTitle=${JSON.stringify(end?.title ?? null)}, state=${end?.state ?? null}${errPart}, dialog=${JSON.stringify(dialog)}, windows=[${winSummary}]${logPart})`;
-}
 
 export default {
   name: 'file-open-demo',
@@ -38,6 +40,7 @@ export default {
     if (dismissedInit + settledProblems > 0) {
       notes.push(`the "Problems loading the project" box of the default project was closed (${dismissedInit + settledProblems} time(s))`);
     }
+    const startTitle = (await guest.state().catch(() => null))?.title ?? def.title;
     const demoPath = path.join(repo, 'lift', 'out-app', 'host', 'resources', DEMO);
     await openProjectFile(guest, cdp, demoPath, (m) => { notes.push(m); log(m); });
     const t0 = Date.now();
@@ -46,19 +49,19 @@ export default {
     while (Date.now() - t0 < 240000) {
       last = await guest.state().catch(() => null);
       if (last && (last.state === 'error' || last.state === 'exited')) break;
-      if (last && last.state === 'engine-idle' && last.title !== def.title && Date.now() - t0 > 3000) break;
+      if (last && last.state === 'engine-idle' && last.title !== startTitle && Date.now() - t0 > 3000) break;
       if (await dismissProblems(guest)) problemsDuringOpen = true;
       await sleep(500);
     }
     await sleep(1500);
     const end = (await guest.state().catch(() => null)) ?? { state: 'unreadable', title: null };
-    const opened = end.state === 'engine-idle' && end.title !== def.title;
+    const opened = end.state === 'engine-idle' && end.title !== startTitle;
     notes.push(`demo open ${opened} after ${Date.now() - t0} ms: title "${end.title}", state ${end.state}${problemsDuringOpen ? ', a Problems box came' : ''}`);
     if (!opened) {
       const dialog = await guest.ev(DEMO_OPEN_DIAG_EXPR).catch((e) => ({ evalError: String(e?.message ?? e).slice(0, 120) }));
       const fileDlgDiag = await guest.ev(FILE_DLG_DIAG_EXPR).catch(() => null);
       const windows = await guest.windows().catch(() => []);
-      const diagNote = formatDemoOpenFailureNote({ startTitle: def.title, end, dialog, fileDlgDiag, windows });
+      const diagNote = formatDemoOpenFailureNote({ startTitle, end, dialog, fileDlgDiag, windows });
       notes.push(diagNote);
       log(diagNote);
     }
