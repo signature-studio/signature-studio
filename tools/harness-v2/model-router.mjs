@@ -2,7 +2,7 @@
 // tools/harness-v2/model-router.mjs route | handoff | should-handoff | write-worker-config | select-failing-jobs | format-check-runs
 // L-113/L-117 2-variable non-halting model routing (OPENCODE_MODEL primary; single-shot OPENCODE_MODEL_SLOW after 4/5/6 substantive failures;
 // unlimited post-slow OPENCODE_MODEL continuation + non-halting decompose-request; infra/open-pr/merge-conflict excluded).
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -27,6 +27,7 @@ export const LLM_REVIEW_CHANGES_REQUESTED_MARKER = '<!-- harness-v2:llm-review:c
 export const PRIMARY_BUILD_FAILURE_THRESHOLD = 4;
 export const PRIMARY_REVIEW_FAILURE_THRESHOLD = 5;
 export const PRIMARY_TOTAL_FAILURE_THRESHOLD = 6;
+export const DECOMPOSE_RETRIGGER_INTERVAL = 3;
 
 const ATTEMPT_PR_OPENED_RE = /<!--\s*harness-v2:attempt:pr-opened\s+tier=(primary|slow)\s*-->/;
 const ATTEMPT_FAILED_RE = /<!--\s*harness-v2:attempt:failed\s+tier=(primary|slow)\s+stage=(infra|agent|judge|export|open-pr|diff-review)\s*-->/;
@@ -87,6 +88,7 @@ export function analyzeAttemptHistory(comments = []) {
   let activeMergeConflict = false;
   let decomposeRequestedSeen = false;
   let pmDecomposedSeen = false;
+  let substantiveFailuresSinceDecomposeRequest = 0;
   const seenReviewHeads = new Set();
 
   if (Array.isArray(comments)) {
@@ -111,6 +113,7 @@ export function analyzeAttemptHistory(comments = []) {
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
           decomposeRequestedSeen = false;
+          substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
           continue;
         }
@@ -131,6 +134,7 @@ export function analyzeAttemptHistory(comments = []) {
           unblockedRetries++;
           lastAttemptTier = 'primary';
           activeMergeConflict = false;
+          substantiveFailuresSinceDecomposeRequest = 0;
           seenReviewHeads.clear();
           continue;
         }
@@ -153,11 +157,13 @@ export function analyzeAttemptHistory(comments = []) {
       if (login === WORKER_BOT_LOGIN) {
         if (body.startsWith(DECOMPOSE_REQUEST_MARKER)) {
           decomposeRequestedSeen = true;
+          substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
         if (body.includes('<!-- harness-v2:pm-decomposed') || body.includes('<!-- harness-v2:pm-replenished')) {
           decomposeRequestedSeen = true;
           pmDecomposedSeen = true;
+          substantiveFailuresSinceDecomposeRequest = 0;
           continue;
         }
         if (body.startsWith(STATUS_IN_PROGRESS_MARKER)) {
@@ -185,13 +191,16 @@ export function analyzeAttemptHistory(comments = []) {
           } else if (tier === 'slow') {
             slowFailures++;
             slowSubstantiveAttempts++;
+            if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else if (activeMergeConflict) {
             conflictFailures++;
           } else if (slowSubstantiveAttempts >= 1 && !slowUsedBeforeUnblock) {
             postSlowPrimaryFailures++;
+            if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           } else {
             primaryBuildFailures++;
             primaryTotalFailures++;
+            if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
           }
           lastAttemptTier = tier;
           activeMergeConflict = false;
@@ -215,6 +224,7 @@ export function analyzeAttemptHistory(comments = []) {
           primaryReviewFailures++;
           primaryTotalFailures++;
         }
+        if (decomposeRequestedSeen) substantiveFailuresSinceDecomposeRequest++;
       }
     }
   }
@@ -229,8 +239,8 @@ export function analyzeAttemptHistory(comments = []) {
     !activeMergeConflict &&
     slowSubstantiveAttempts >= 1 &&
     hasPostSlowSubstantiveFailure &&
-    !decomposeRequestedSeen &&
-    !pmDecomposedSeen;
+    !pmDecomposedSeen &&
+    (!decomposeRequestedSeen || substantiveFailuresSinceDecomposeRequest >= DECOMPOSE_RETRIGGER_INTERVAL);
 
   return {
     failedAttempts,
@@ -250,6 +260,7 @@ export function analyzeAttemptHistory(comments = []) {
     activeMergeConflict,
     decomposeRequestedSeen,
     pmDecomposedSeen,
+    substantiveFailuresSinceDecomposeRequest,
     confirmedPrimaryUnable,
     requestDecompose,
   };
@@ -625,6 +636,207 @@ export function shouldGenerateHandoff({ attempts = 0, comments = [], prReviews =
   return extractReviewFeedback(comments, prReviews).length > 0;
 }
 
+const JUDGE_NOISE_WINDOW_RE =
+  /^\s*(?:handle 0x[0-9a-f]+\s+lid \d+\s+class "|surface of top-level window lid \d+:|first non-background pixel on a drawing surface\b|window table:\s+\d+ entries\b)|^sigengine:\s+the host object is at\b/i;
+const JUDGE_NOISE_ASSET_LIST_RE = /\brequested=(?:true|false)\b.*\brequested=(?:true|false)\b/i;
+const JUDGE_TRUNC_MARKER_RE = /^\.\.\.\s*\(earlier output truncated\)$/i;
+const JUDGE_DIAG_FAIL_RE =
+  /(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:)|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^engine stop:|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
+const JUDGE_ENGINE_STOP_KEY_RE = /^engine stop:\s*(exit\s+\{[^}]*\})/i;
+const JUDGE_REGS_KEY_RE = /^\[err\]\s+fle:\s*regs\b/i;
+const DIFF_REVIEW_PASS_RE = /##\s*Harness V2 Independent Diff Review:\s*PASS\b/i;
+const DIFF_REVIEW_NON_PASS_RE = /\b(?:BLOCKED|FAIL|VIOLATION)\b/i;
+
+function sanitizeDiagLine(raw = '', maxLineLen = 300) {
+  let s = String(raw ?? '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/`{3,}/g, "'''")
+    .replace(/<!--/g, '< !--')
+    .replace(/--!?>/g, '-- >')
+    .replace(/<\/(\s*details)/gi, '< /$1')
+    .replace(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}/g, '[REDACTED_TOKEN]')
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_TOKEN]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED_TOKEN]')
+    .replace(/https?:\/\/[0-9a-f]{32}\.[A-Za-z0-9.-]+/gi, '[REDACTED_URL]')
+    .trimEnd();
+  if (maxLineLen > 0 && s.length > maxLineLen) {
+    s = `${s.slice(0, maxLineLen - 3)}...`;
+  }
+  return s;
+}
+
+export function extractJudgeDiagnostics(rawText = '', { maxLines = 35, maxChars = 3200 } = {}) {
+  const text = String(rawText ?? '');
+  if (!text.trim()) return '';
+  const filtered = [];
+  let anyLineClipped = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const cleanFull = sanitizeDiagLine(rawLine, 0);
+    if (!cleanFull.trim()) continue;
+    if (JUDGE_TRUNC_MARKER_RE.test(cleanFull.trim())) continue;
+    if (JUDGE_NOISE_WINDOW_RE.test(cleanFull)) continue;
+    if (JUDGE_NOISE_ASSET_LIST_RE.test(cleanFull)) continue;
+    let line = cleanFull;
+    if (line.length > 300) {
+      line = `${Array.from(line).slice(0, 297).join('')}...`;
+      anyLineClipped = true;
+    }
+    filtered.push(line);
+  }
+  if (filtered.length === 0) return '';
+
+  const lineCap = Math.max(1, Number(maxLines) || 35);
+  const charCap = Math.max(120, Number(maxChars) || 3200);
+
+  let selected = [];
+  if (filtered.length <= lineCap) {
+    selected = filtered.slice();
+  } else {
+    const tailCount = Math.min(filtered.length, Math.max(4, Math.floor(lineCap / 6)));
+    const tailStart = filtered.length - tailCount;
+    const lastFailByKey = new Map();
+    for (let i = 0; i < tailStart; i++) {
+      const l = filtered[i];
+      const trimmed = l.trimStart();
+      if (JUDGE_DIAG_FAIL_RE.test(trimmed)) {
+        const stopMatch = JUDGE_ENGINE_STOP_KEY_RE.exec(trimmed);
+        const key = stopMatch
+          ? `engine stop: ${stopMatch[1]}`
+          : JUDGE_REGS_KEY_RE.test(trimmed)
+            ? '[err] fle: regs'
+            : l;
+        lastFailByKey.set(key, i);
+      }
+    }
+    const failIndices = Array.from(lastFailByKey.values()).sort((a, b) => a - b);
+    const maxFailBeforeTail = Math.max(0, lineCap - tailCount);
+    const keptFailIndices = failIndices.length > maxFailBeforeTail
+      ? failIndices.slice(-maxFailBeforeTail)
+      : failIndices;
+    for (const idx of keptFailIndices) selected.push(filtered[idx]);
+    for (let i = tailStart; i < filtered.length; i++) selected.push(filtered[i]);
+  }
+
+  let truncated = anyLineClipped || selected.length < filtered.length;
+  const prefix = '... (earlier output truncated)\n';
+  const joined = selected.join('\n');
+  if (joined.length + (truncated ? prefix.length : 0) <= charCap) {
+    return truncated ? `${prefix}${joined}` : joined;
+  }
+  const budget = Math.max(80, charCap - prefix.length);
+  const kept = [];
+  let used = 0;
+  for (let i = selected.length - 1; i >= 0; i--) {
+    const line = selected[i];
+    const add = kept.length === 0 ? line.length : line.length + 1;
+    if (used + add > budget) {
+      if (kept.length === 0) {
+        kept.push(Array.from(line).slice(-budget).join(''));
+      }
+      truncated = true;
+      break;
+    }
+    kept.push(line);
+    used += add;
+  }
+  kept.reverse();
+  return truncated ? `${prefix}${kept.join('\n')}` : kept.join('\n');
+}
+
+function stripCodeFence(text = '') {
+  const lines = String(text ?? '').replace(/\r/g, '').trim().split('\n');
+  if (lines.length >= 2 && /^```/.test(lines[0].trim()) && /^```\s*$/.test(lines[lines.length - 1].trim())) {
+    return lines.slice(1, -1).join('\n');
+  }
+  return lines.join('\n');
+}
+
+export function formatAttemptFailureExcerpt(body = '', { maxLines = 28, maxChars = 2400 } = {}) {
+  const raw = String(body ?? '').replace(/\r/g, '').trim();
+  if (!raw) return '';
+  const lineCap = Math.max(4, Number(maxLines) || 28);
+  const charCap = Math.max(200, Number(maxChars) || 2400);
+
+  const lines = raw.split('\n');
+  const sections = new Map();
+  const headerLines = [];
+  let curSection = null;
+  let curBuf = [];
+  for (const line of lines) {
+    const secMatch = /^###\s+(judge\.txt|diff-review\.md)\s*$/i.exec(line.trim());
+    if (secMatch) {
+      if (curSection) sections.set(curSection, curBuf.join('\n'));
+      curSection = secMatch[1].toLowerCase();
+      curBuf = [];
+    } else if (curSection) {
+      curBuf.push(line);
+    } else {
+      headerLines.push(line);
+    }
+  }
+  if (curSection) sections.set(curSection, curBuf.join('\n'));
+
+  if (sections.size === 0) {
+    const nonEmpty = lines.map((l) => l.trimEnd()).filter((l) => l.trim());
+    if (nonEmpty.length === 0) return '';
+    const first = nonEmpty[0].slice(0, Math.min(500, charCap));
+    if (nonEmpty.length === 1) return first;
+    const restDiag = extractJudgeDiagnostics(nonEmpty.slice(1).join('\n'), {
+      maxLines: Math.max(1, lineCap - 1),
+      maxChars: Math.max(120, charCap - first.length - 2),
+    });
+    const combined = restDiag ? `${first}\n${restDiag}` : first;
+    return combined.length <= charCap ? combined : combined.slice(0, charCap);
+  }
+
+  const header = headerLines
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim())
+    .slice(0, 3)
+    .join('\n')
+    .slice(0, 500);
+
+  let diffBlock = '';
+  const rawDiff = sections.get('diff-review.md');
+  if (rawDiff) {
+    const innerDiff = stripCodeFence(rawDiff).trim();
+    const isRedundantPass = DIFF_REVIEW_PASS_RE.test(innerDiff) && !DIFF_REVIEW_NON_PASS_RE.test(innerDiff);
+    if (innerDiff && !isRedundantPass) {
+      const diffDiag = extractJudgeDiagnostics(innerDiff, {
+        maxLines: Math.min(12, Math.max(4, Math.floor(lineCap / 3))),
+        maxChars: Math.min(900, Math.floor(charCap * 0.4)),
+      });
+      if (diffDiag) {
+        diffBlock = `### diff-review.md\n\`\`\`text\n${diffDiag}\n\`\`\``;
+      }
+    }
+  }
+
+  let judgeBlock = '';
+  const rawJudge = sections.get('judge.txt');
+  if (rawJudge) {
+    const innerJudge = stripCodeFence(rawJudge);
+    const usedLines = (header ? header.split('\n').length : 0) + (diffBlock ? diffBlock.split('\n').length + 1 : 0) + 4;
+    const usedChars = header.length + (diffBlock ? diffBlock.length + 2 : 0) + 28;
+    const judgeMaxLines = Math.max(6, lineCap - usedLines);
+    const judgeMaxChars = Math.max(200, charCap - usedChars);
+    const judgeDiag = extractJudgeDiagnostics(innerJudge, {
+      maxLines: judgeMaxLines,
+      maxChars: judgeMaxChars,
+    });
+    if (judgeDiag) {
+      judgeBlock = `### judge.txt\n\`\`\`text\n${judgeDiag}\n\`\`\``;
+    }
+  }
+
+  return [header, judgeBlock, diffBlock].filter(Boolean).join('\n\n');
+}
+
 export function extractFailedSummaries(comments = []) {
   if (!Array.isArray(comments)) return [];
   const out = [];
@@ -634,7 +846,7 @@ export function extractFailedSummaries(comments = []) {
     if (login === WORKER_BOT_LOGIN && ATTEMPT_FAILED_RE.test(body)) {
       out.push({
         createdAt: c.created_at ?? '',
-        excerpt: body.split('\n').slice(0, 14).join('\n').slice(0, 1200),
+        excerpt: formatAttemptFailureExcerpt(body),
       });
     }
   }
@@ -723,6 +935,7 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
     conflictFailures: history.conflictFailures,
     ciFailureRetries: history.ciFailureRetries,
     unblockedRetries: history.unblockedRetries,
+    substantiveFailuresSinceDecomposeRequest: history.substantiveFailuresSinceDecomposeRequest,
     requestDecompose: history.requestDecompose,
   };
 
@@ -928,7 +1141,39 @@ function main(argv) {
     if (summary) process.stdout.write(`${summary}\n`);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-ci-rerun-eligible [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR]\n');
+  if (cmd === 'extract-judge-diag') {
+    const [filePath = '', maxLinesRaw = '35', maxCharsRaw = '3200'] = rest;
+    if (!filePath || !existsSync(filePath)) {
+      return 0;
+    }
+    const st = lstatSync(filePath);
+    if (!st.isFile()) {
+      return 0;
+    }
+    const maxBytes = 524288;
+    let raw = '';
+    if (st.size > maxBytes) {
+      const fd = openSync(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(maxBytes);
+        const bytesRead = readSync(fd, buf, 0, maxBytes, st.size - maxBytes);
+        raw = buf.subarray(0, bytesRead).toString('utf8');
+        const firstNl = raw.indexOf('\n');
+        if (firstNl >= 0) raw = raw.slice(firstNl + 1);
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      raw = readFileSync(filePath, 'utf8');
+    }
+    const diag = extractJudgeDiagnostics(raw, {
+      maxLines: Math.max(1, Number(maxLinesRaw) || 35),
+      maxChars: Math.max(120, Number(maxCharsRaw) || 3200),
+    });
+    if (diag) process.stdout.write(`${diag}\n`);
+    return 0;
+  }
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-ci-rerun-eligible [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR] | extract-judge-diag FILE [MAX_LINES] [MAX_CHARS]\n');
   return 2;
 }
 

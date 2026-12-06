@@ -1044,6 +1044,28 @@ ok "Wave 16: extractFailureLogExcerpt metadata filter & tail guard, judge.sh rus
   fi
 )" true
 
+ok "Wave 17: shared extractJudgeDiagnostics/formatAttemptFailureExcerpt, report setup-node + extract-judge-diag, pm-triage decompose excerpt, periodic re-decompose every 3 post-slow failures" "$(
+  mrjs="$top/tools/harness-v2/model-router.mjs"
+  rwa="$top/tools/harness-v2/report-worker-attempt.sh"
+  rsr="$top/tools/harness-v2/run-select-and-route.sh"
+  pmjs="$top/tools/harness-v2/pm-triage.mjs"
+  lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  jq_ok=$(jq -r '[.jobs.report.steps[] | select(.uses == "actions/setup-node@v7.1.0" and (.with["node-version"] == 26 or .with["node-version"] == "26"))] | length == 1' "$AJ")
+  if [ "$lines" -le 400 ] && [ "$jq_ok" = "true" ] &&
+    grep -qF 'export const DECOMPOSE_RETRIGGER_INTERVAL = 3;' "$mrjs" &&
+    grep -qF 'export function extractJudgeDiagnostics' "$mrjs" &&
+    grep -qF 'export function formatAttemptFailureExcerpt' "$mrjs" &&
+    grep -qF "cmd === 'extract-judge-diag'" "$mrjs" &&
+    grep -qF 'substantiveFailuresSinceDecomposeRequest' "$mrjs" &&
+    grep -qF 'extract-judge-diag "$art_dir/judge.txt"' "$rwa" &&
+    grep -qF 'formatAttemptFailureExcerpt' "$pmjs" &&
+    grep -qF 'post_comment_idempotent "$n" "<!-- harness-v2:decompose-request -->" "$RUN_URL"' "$rsr"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0

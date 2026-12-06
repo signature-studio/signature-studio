@@ -18,6 +18,7 @@ import {
 import {
   ATTEMPT_MARKER,
   DECOMPOSE_REQUEST_MARKER,
+  DECOMPOSE_RETRIGGER_INTERVAL,
   LLM_REVIEW_CHANGES_REQUESTED_MARKER,
   LLM_SENDBACK_MARKER,
   MERGE_CONFLICT_MARKER,
@@ -35,7 +36,9 @@ import {
   extractActionJobId,
   extractFailedSummaries,
   extractFailureLogExcerpt,
+  extractJudgeDiagnostics,
   extractReviewFeedback,
+  formatAttemptFailureExcerpt,
   formatFailingCheckRunsSummary,
   formatPrReviewExcerpt,
   isCiRerunEligible,
@@ -178,6 +181,7 @@ import {
   extractReferencedPaths,
   extractSingleAcceptCommand,
   extractWaveOrdinals,
+  formatDecomposeComments,
   formatRecentMainCommits,
   hasActiveDecomposeRequest,
   inferHotFileBlockers,
@@ -268,7 +272,7 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   ck(buildFail1, { m: models.primary, f: 1, b: 1 }, 'UI'); ck(f3, { b: 3 });
   assert.match(ck(f4, { t: S, m: models.slow, f: 4, b: 4 }, 'Stuck').budgetNote, /OPENCODE_MODEL_SLOW/);
   ck(sf, { m: models.primary, s: 1, ps: 0, f: 5, rd: true });
-  ck([...sf, wb(`${DECOMPOSE_REQUEST_MARKER} g`), ...rep(12, (i) => fl(P, 'judge', i))], { m: models.primary, ps: 12 });
+  ck([...sf, wb(`${DECOMPOSE_REQUEST_MARKER} g`), ...rep(12, (i) => fl(P, 'judge', i))], { m: models.primary, ps: 12, rd: true });
   const inf1 = [fl(P, 'infra', 'R2')];
   ck(inf1, { inf: 1, b: 0 }); ck([...inf1, ...rep(9, (i) => fl(P, 'open-pr', i))], { inf: 10 });
   const cf1 = [...f4, pr(S), bb(MERGE_CONFLICT_MARKER)], cf15 = [...cf1, ...rep(14, (i) => [pr(P, i), bb(MERGE_CONFLICT_MARKER)]).flat()];
@@ -375,7 +379,7 @@ test('model-router: enforces L-113 strict 2-variable model policy, confirmed-onl
   const sr = [...r5, wb(`${STATUS_IN_PROGRESS_MARKER} a6`), pr(S), rb(`${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #1606 (9999999ccccc): s`, '2026-12-01T18:40:00Z'), bb(LLM_SENDBACK_MARKER)];
   ck(sr, { m: models.primary, s: 1, rd: true }, 'F');
   const sc = [...sr, wb(`${DECOMPOSE_REQUEST_MARKER} g`), ...rep(6, (i) => [pr(P, i), rb(`${LLM_REVIEW_CHANGES_REQUESTED_MARKER} #1606 (${String(i + 1).repeat(7)}ddddd): r`, `2026-12-01T18:${41 + i}:00Z`), bb(LLM_SENDBACK_MARKER)]).flat()];
-  ck(sc, {}, 'F');
+  ck(sc, { rd: true }, 'F');
   const rst = [...sc, bb(SENDBACK_MARKER)];
   assert.deepEqual([countFailedAttempts(rst), rt(rst, 'F').tier], [0, P]);
   const extractedCommentOnly = extractReviewFeedback(reviewComments);
@@ -9686,4 +9690,304 @@ test('Wave 16: llm-review, pm-triage, and agent-v2 prompts guard against stale f
   assert.ok(agentYml.trimEnd().split('\n').length <= 400, 'agent-v2.yml must remain <= 400 lines');
   assert.match(agentYml, /NEVER background with & \+ PID-polling loops/);
   assert.match(agentYml, /prebuilt lift\/target\/release\/ss-build directly and do NOT run redundant cargo build --release/);
+});
+
+test('Wave 17: extractJudgeDiagnostics filters TPUtilWindow & requested=true spam, preserves cross-plugin errors, and sanitizes tokens/HTML', () => {
+  const fakeHex32 = '0123456789abcdef'.repeat(2);
+  const noisyAssetList = `${Array.from({ length: 24 }, (_, i) => `plugin_${i}.1000000.dll requested=true`).join(', ')}; the play: {"quantaWhilePlaying":2798,"nonSilentQuanta":0,"outputRms":0}, processed true`;
+  const rawJudge = [
+    '\uFEFF[boot] starting multi-plugin plugin-run',
+    '[err] missing-path: GetFileAttributesW 2 "C:\\Windows\\Fonts\\ILGlyphsEx.ilfont"',
+    '[err] missing-path: GetFileAttributesW 2 "C:\\Windows\\Fonts\\ILGlyphsEx.ilfont"',
+    '\x1b[31m[err] fle: ExitProcess(0) after act1-net HttpEndRequestW -> error 12007\x1b[0m',
+    'run: Autogun (generators.autogun.autogun_x64.dll) scene (d) scene ok, instantiated true, processed false, elapsedMs 11200.1',
+    '[err] fle: LoadLibraryW d3d8.dll failed (not found)',
+    'run: Fruity LSD (effects.fruity-lsd.fruity_lsd_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 9800.4',
+    '[err] fle: GetTextMetricsW unimplemented for font handle',
+    'run: Fruity NoteBook (effects.fruity-notebook.fruity_notebook_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 8700.2',
+    ...Array.from({ length: 18 }, (_, i) => `    handle 0x7f9900${String(i).padStart(2, '0')} lid ${i + 1} class "TPUtilWindow" title "" rect (0, 0, 0 x 0) style 0x80000000 exstyle 0x80 owner 0 visible 0 enabled 1 z ${i} thread 0`),
+    ...Array.from({ length: 25 }, (_, i) => `progress step ${i}: uploading asset chunk`),
+    `[err] fle: SetClassLongPtrW: nIndex -26 <!-- sneak --> </details> \`\`\`fence\`\`\` ghp_SECRETTOKEN1234567890 https://${fakeHex32}.example.com/a`,
+    'run: Fruity Peak Controller (effects.fruity-peak-controller.fruity_peak_controller_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 10193.6',
+    noisyAssetList,
+    'run: Fruity Balance (effects.fruity-balance.fruity_balance_x64.dll) scene (c) scene ok, instantiated true, processed true, elapsedMs 14250.4',
+    'loadavg 3.16 2.68 3.22, nproc 4',
+    'judge: 起動確認の結果: {"state":"engine-idle","error":null,"standIn":false,"elapsedMs":14271}',
+    'judge: 受け入れコマンドが失敗した',
+  ].join('\n');
+
+  const diag = extractJudgeDiagnostics(rawJudge);
+  assert.match(diag, /\[err\] fle: ExitProcess\(0\)/, 'must preserve early Autogun ExitProcess line');
+  assert.match(diag, /run: Autogun .*processed false/, 'must preserve early Autogun processed false line');
+  assert.match(diag, /LoadLibraryW d3d8\.dll/, 'must preserve Fruity LSD d3d8.dll error');
+  assert.match(diag, /GetTextMetricsW/, 'must preserve Fruity NoteBook GetTextMetricsW error');
+  assert.match(diag, /SetClassLongPtrW: nIndex -26/, 'must preserve Fruity Peak Controller SetClassLongPtrW error');
+  assert.match(diag, /judge: 受け入れコマンドが失敗した/, 'must preserve final judge failure line');
+  assert.equal(diag.includes('TPUtilWindow'), false, 'must filter handle 0x... lid ... class window dumps');
+  assert.equal(diag.includes('requested=true'), false, 'must filter multi-entry requested=true asset lists');
+  assert.equal(diag.includes('ILGlyphsEx.ilfont'), false, 'routine missing-path probes must not crowd out real failures');
+  for (const forbidden of ['\x1b', '<!--', '</details>', '```', 'ghp_SECRETTOKEN', fakeHex32]) {
+    assert.equal(diag.includes(forbidden), false, `extractJudgeDiagnostics must strip/redact ${forbidden}`);
+  }
+  assert.match(diag, /\[REDACTED_TOKEN\]/);
+  assert.match(diag, /\[REDACTED_URL\]/);
+
+  // Regression modeled on real #1688 (194 KB): 30+ routine [err] missing-path/missing-proc/enum-dir/webview2/env probes + 0 failed summary after Autogun must NOT erase Autogun ExitProcess
+  const real1688Shape = [
+    'test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s',
+    '[err] fle: ExitProcess: the program asked to end the process (exit code 0); stopped here, not exited',
+    'run: Autogun (generators.autogun.autogun_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 13152.7',
+    ...Array.from({ length: 12 }, (_, i) => `[err] missing-path: GetFileAttributesW 2 "C:\\Plugin_${i}.dll"`),
+    ...Array.from({ length: 6 }, (_, i) => `[err] missing-proc: GetProcAddress user32.dll "TouchProc_${i}" 127`),
+    ...Array.from({ length: 6 }, (_, i) => `[err] enum-dir: 4 "C:\\Installed\\Dir_${i}\\*.*"`),
+    ...Array.from({ length: 6 }, (_, i) => `[err] webview2: ExecuteScript script="onProgress(${i})" handler=0x4dfa6630`),
+    '[err] env: GetEnvironmentVariableW "LANG" absent 0',
+    noisyAssetList,
+    'run: Fruity Balance (effects.fruity-balance.fruity_balance_x64.dll) scene (c) scene ok, instantiated true, processed true, elapsedMs 12817',
+    'loadavg 2.32 2.20 2.84, nproc 4',
+    'judge: 起動確認の結果: {"state":"engine-idle","error":null,"standIn":false,"elapsedMs":13448}',
+    'judge: 受け入れコマンドが失敗した',
+  ].join('\n');
+  const diag1688 = extractJudgeDiagnostics(real1688Shape);
+  assert.match(diag1688, /\[err\] fle: ExitProcess:/, '#1688 regression: routine probes must not evict Autogun ExitProcess');
+  assert.match(diag1688, /run: Autogun .*processed false/, '#1688 regression: routine probes must not evict Autogun run line');
+  assert.equal(diag1688.includes('0 failed'), false, '0 failed passing test summary must not match FAIL');
+  assert.equal(diag1688.includes('missing-path:'), false);
+  assert.equal(diag1688.includes('webview2:'), false);
+  assert.equal(diag1688.includes('enum-dir:'), false);
+
+  // Regression modeled on real #1684 (575 KB): 4 failing plugins with surface/window dumps + repeated 300-char engine stop: act1-net spam must preserve ALL 4 plugins
+  const mkDump = (n) => [
+    `engine stop: exit {"reason":"stopped","code":134}, lastEngine ["fle: act1-net\\t#${n}\\tHttpEndRequestW\\turl=https://streamer.image-line.com/stream/download?<282>\\tverb=GET\\t-> error 12007","fle: act1-net\\t#${n + 1}\\tInternetConnectW\\thost=streamer.image-line.com\\tport=443\\t-> handle 0x7ffab10000${n}","fle: act1-net\\t#${n + 2}\\tHttpOpenRequestW"]`,
+    '    surface of top-level window lid 1: 3840x2160 rgba',
+    '    first non-background pixel on a drawing surface at (10, 20)',
+    '    window table: 9 entries',
+    '    handle 0x7f990004 lid 1 class "TPUtilWindow" title "" rect (0, 0, 0 x 0)',
+    'sigengine: the host object is at 0x4974b4f0 (vtable 0x4974b530)',
+    'sigengine: exit code 134 (the codes of harness/wasm/trace_native.c: 134 SIGABRT)',
+  ];
+  const real1684Shape = [
+    ...Array.from({ length: 15 }, (_, i) => `build progress line ${i}`),
+    ...mkDump(10),
+    '[err] fle: SetClassLongPtrW: nIndex -26 is not GCLP_HICON (-14)',
+    'run: Fruity Bass Boost (effects.fruity-bass-boost.fruity_bass_boost_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 10092.6',
+    ...mkDump(20),
+    '[err] fle: LoadLibraryW: module "d3d8.dll" is not a virtual module',
+    'run: Fruity LSD (effects.fruity-lsd.fruity_lsd_x64.dll) scene (d) scene ok, instantiated true, processed false, elapsedMs 10078.8',
+    ...mkDump(30),
+    '[err] fle: regs R[0]=0xfa9 R[1]=0x0',
+    '[err] fle: indirect call to 0 is not a known function entry (caller 0xe82533a)',
+    ...mkDump(40),
+    '[err] fle: GetTextMetricsW: text metrics and extents need the glyph data of the font: not modelled (decision 0111)',
+    'run: Fruity NoteBook (effects.fruity-notebook.fruity_notebook_x64.dll) scene (d) scene ok, instantiated true, processed false, elapsedMs 10369.9',
+    ...mkDump(50),
+    ...mkDump(60),
+    '[err] fle: SetClassLongPtrW: nIndex -26 is not GCLP_HICON (-14)',
+    'run: Fruity Peak Controller (effects.fruity-peak-controller.fruity_peak_controller_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 10193.6',
+    'loadavg 3.06 4.59 5.37, nproc 4',
+    'judge: 受け入れコマンドが失敗した',
+  ].join('\n');
+  const diag1684 = extractJudgeDiagnostics(real1684Shape);
+  assert.match(diag1684, /run: Fruity Bass Boost .*processed false/, '#1684 regression: Fruity Bass Boost must survive');
+  assert.match(diag1684, /LoadLibraryW: module "d3d8\.dll"/, '#1684 regression: Fruity LSD d3d8.dll must survive');
+  assert.match(diag1684, /run: Fruity LSD .*processed false/, '#1684 regression: Fruity LSD run line must survive');
+  assert.match(diag1684, /GetTextMetricsW:/, '#1684 regression: Fruity NoteBook GetTextMetricsW must survive');
+  assert.match(diag1684, /SetClassLongPtrW: nIndex -26/, '#1684 regression: Fruity Peak Controller SetClassLongPtrW must survive');
+  assert.match(diag1684, /run: Fruity Peak Controller .*processed false/);
+  assert.equal((diag1684.match(/^engine stop:/gm) ?? []).length, 1, 'repeated engine stop lines must collapse to 1 entry');
+  assert.equal(diag1684.includes('surface of top-level window'), false);
+  assert.equal(diag1684.includes('window table: 9 entries'), false);
+  assert.equal(diag1684.includes('the host object is at'), false);
+  assert.ok(diag1684.length <= 3200, `diag1684 must respect 3200-char cap (got ${diag1684.length})`);
+
+  // Direct CLI extract-judge-diag must refuse symlinks via lstatSync
+  const symTmp = fs.mkdtempSync(path.join(repo, '.tmp-wave17-sym-'));
+  try {
+    const target = path.join(symTmp, 'secret.txt');
+    const link = path.join(symTmp, 'judge.txt');
+    fs.writeFileSync(target, 'SYMLINK_SECRET_SHOULD_NOT_OUTPUT\n');
+    fs.symlinkSync(target, link);
+    const cliRes = spawnSync(process.execPath, [path.join(repo, 'tools/harness-v2/model-router.mjs'), 'extract-judge-diag', link], { encoding: 'utf8' });
+    assert.equal(cliRes.status, 0);
+    assert.equal(cliRes.stdout, '', 'extract-judge-diag CLI must refuse symlinks');
+  } finally {
+    fs.rmSync(symTmp, { recursive: true, force: true });
+  }
+});
+
+test('Wave 17: formatAttemptFailureExcerpt, extractFailedSummaries & formatDecomposeComments drop PASS diff-review boilerplate and keep bottom judge.txt errors', () => {
+  const real1684CommentBody = [
+    '<!-- harness-v2:attempt:failed tier=primary stage=judge --> Pipeline blocked (worker=failure, open-pr=skipped, diff-review=skipped, tier=primary, stage=judge). Moved to In review; change Status to In progress or comment on this issue to send back. Run: https://github.com/signature-studio/signature-studio/actions/runs/47700784076',
+    '',
+    '### judge.txt',
+    '```text',
+    '... (earlier output truncated)',
+    ...Array.from({ length: 12 }, (_, i) => `    handle 0x7f9900${String(i).padStart(2, '0')} lid ${i + 1} class "TPUtilWindow" title "" rect (0, 0, 0 x 0)`),
+    'sigengine: the host object is at 0x4974b4f0 (vtable 0x4974b530)',
+    'sigengine: exit code 134 (the codes of harness/wasm/trace_native.c)',
+    '[err] fle: SetClassLongPtrW: nIndex -26 is not GCLP_HICON (-14)',
+    'run: Fruity Peak Controller (effects.fruity-peak-controller.fruity_peak_controller_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 10193.6',
+    'judge: 受け入れコマンドが失敗した',
+    '```',
+    '',
+    '### diff-review.md',
+    '```text',
+    '## Harness V2 Independent Diff Review: PASS',
+    '',
+    '- Files changed: **6** (deleted: 0), lines: **+18 / -3**',
+    '',
+    'No invariant violations or scope anomalies detected.',
+    '```',
+  ].join('\n');
+
+  const excerpt = formatAttemptFailureExcerpt(real1684CommentBody);
+  assert.match(excerpt, /attempt:failed tier=primary stage=judge/);
+  assert.match(excerpt, /SetClassLongPtrW: nIndex -26/, 'must never chop off bottom [err] line');
+  assert.match(excerpt, /run: Fruity Peak Controller .*processed false/, 'must preserve bottom failing plugin line');
+  assert.equal(excerpt.includes('TPUtilWindow'), false, 'must filter TPUtilWindow spam');
+  assert.equal(excerpt.includes('### diff-review.md'), false, 'must omit redundant PASS diff-review.md boilerplate');
+
+  const blockedCommentBody = [
+    '<!-- harness-v2:attempt:failed tier=primary stage=diff-review --> Pipeline blocked (stage=diff-review). Run: https://github.com/signature-studio/signature-studio/actions/runs/47700784099',
+    '',
+    '### diff-review.md',
+    '```text',
+    '## Harness V2 Independent Diff Review: BLOCKED',
+    '- [insufficient-substance] zero product changes',
+    '```',
+  ].join('\n');
+  const blockedExcerpt = formatAttemptFailureExcerpt(blockedCommentBody);
+  assert.match(blockedExcerpt, /### diff-review\.md/);
+  assert.match(blockedExcerpt, /BLOCKED/);
+  assert.match(blockedExcerpt, /insufficient-substance/);
+
+  const workerComments = [
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-06T22:00:00Z', body: real1684CommentBody },
+    { user: { type: 'Bot', login: WORKER_BOT_LOGIN }, created_at: '2026-12-06T22:05:00Z', body: blockedCommentBody },
+  ];
+  const summaries = extractFailedSummaries(workerComments);
+  assert.equal(summaries.length, 2);
+  assert.match(summaries[0].excerpt, /SetClassLongPtrW: nIndex -26/);
+  assert.equal(summaries[0].excerpt.includes('Harness V2 Independent Diff Review: PASS'), false);
+  assert.match(summaries[1].excerpt, /insufficient-substance/);
+
+  const decompHistory = formatDecomposeComments(workerComments);
+  assert.match(decompHistory, /SetClassLongPtrW: nIndex -26/);
+  assert.equal(decompHistory.includes('TPUtilWindow'), false);
+  assert.equal(decompHistory.includes('Harness V2 Independent Diff Review: PASS'), false);
+  assert.match(decompHistory, /insufficient-substance/);
+});
+
+test('Wave 17: analyzeAttemptHistory re-triggers requestDecompose every 3 substantive post-slow failures when !pmDecomposedSeen and stays locked false once pmDecomposedSeen', () => {
+  assert.equal(DECOMPOSE_RETRIGGER_INTERVAL, 3);
+  const wb = (body) => ({ user: { type: 'Bot', login: WORKER_BOT_LOGIN }, body });
+  const bb = (body) => ({ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body });
+  const fl = (tier, stage, n = '') => wb(`${ATTEMPT_MARKER}:failed tier=${tier} stage=${stage} --> ${n}`);
+  const f4 = Array.from({ length: PRIMARY_BUILD_FAILURE_THRESHOLD }, (_, i) => fl('primary', 'judge', i + 1));
+  const afterSlowFail = [...f4, fl('slow', 'judge', 's1')];
+
+  // First post-slow substantive failure -> requestDecompose = true
+  const h0 = analyzeAttemptHistory(afterSlowFail);
+  assert.equal(h0.requestDecompose, true);
+  assert.equal(h0.substantiveFailuresSinceDecomposeRequest, 0);
+
+  // After 1st decompose-request (pm-triage returned noop, so pmDecomposedSeen === false):
+  // 0, 1, 2 substantive failures (plus infra / open-pr / merge-conflict noise) -> false
+  const withReq1 = [...afterSlowFail, wb(`${DECOMPOSE_REQUEST_MARKER} run-1`)];
+  assert.equal(analyzeAttemptHistory(withReq1).requestDecompose, false);
+  assert.equal(analyzeAttemptHistory([...withReq1, fl('primary', 'judge', 'p1')]).requestDecompose, false);
+  const with2AndNoise = [
+    ...withReq1,
+    fl('primary', 'judge', 'p1'),
+    fl('primary', 'infra', 'r2-hiccup'),
+    fl('primary', 'open-pr', '502'),
+    bb(MERGE_CONFLICT_MARKER),
+    fl('primary', 'judge', 'conflict-fail'),
+    bb('<!-- project-bridge:run:retry -->'),
+    fl('primary', 'agent', 'p2'),
+  ];
+  const h2 = analyzeAttemptHistory(with2AndNoise);
+  assert.equal(h2.substantiveFailuresSinceDecomposeRequest, 2);
+  assert.equal(h2.requestDecompose, false);
+
+  // 3rd substantive failure after decompose-request -> requestDecompose = true!
+  const with3 = [...with2AndNoise, fl('primary', 'judge', 'p3')];
+  const h3 = analyzeAttemptHistory(with3);
+  assert.equal(h3.substantiveFailuresSinceDecomposeRequest, 3);
+  assert.equal(h3.requestDecompose, true);
+
+  // 2nd decompose-request resets counter to 0 -> 1-2 failures false, 3rd failure true again
+  const withReq2 = [...with3, wb(`${DECOMPOSE_REQUEST_MARKER} run-2`)];
+  assert.equal(analyzeAttemptHistory(withReq2).substantiveFailuresSinceDecomposeRequest, 0);
+  assert.equal(analyzeAttemptHistory(withReq2).requestDecompose, false);
+  assert.equal(analyzeAttemptHistory([...withReq2, fl('primary', 'judge', 'q1'), fl('primary', 'judge', 'q2')]).requestDecompose, false);
+  assert.equal(analyzeAttemptHistory([...withReq2, fl('primary', 'judge', 'q1'), fl('primary', 'judge', 'q2'), fl('primary', 'judge', 'q3')]).requestDecompose, true);
+
+  // Once pm-decomposed lands -> requestDecompose stays permanently false regardless of failure count
+  const withPmDecomp = [
+    ...withReq2,
+    wb(`${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1710 --> split`),
+    ...Array.from({ length: 6 }, (_, i) => fl('primary', 'judge', `after-pm-${i}`)),
+  ];
+  const hPm = analyzeAttemptHistory(withPmDecomp);
+  assert.equal(hPm.pmDecomposedSeen, true);
+  assert.equal(hPm.requestDecompose, false);
+});
+
+test('Wave 17: report-worker-attempt.sh uses extract-judge-diag (filtering spam, never leaking report.md) and run-select-and-route.sh deduplicates decompose-request by RUN_URL', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave17-report-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const caseDir = path.join(tmp, 'case');
+    const artDir = path.join(caseDir, 'artifacts');
+    const logFile = path.join(caseDir, 'gh.jsonl');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(artDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!${process.execPath}\nconst fs = require('node:fs');\nfs.appendFileSync(process.env.GH_LOG_FILE, JSON.stringify(process.argv.slice(2)) + '\\n');\n`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(path.join(artDir, 'meta.json'), '{"issue":1688,"stage":"judge"}\n');
+    fs.writeFileSync(path.join(artDir, 'report.md'), 'SECRET_RAW_REPORT_MD_NEVER_LEAKED\n');
+    fs.writeFileSync(
+      path.join(artDir, 'judge.txt'),
+      [
+        '[err] fle: ExitProcess(0) in Autogun',
+        'run: Autogun (generators.autogun.autogun_x64.dll) scene (d) scene ok, instantiated true, processed false, elapsedMs 11200.0',
+        ...Array.from({ length: 12 }, (_, i) => `    handle 0x7f99000${i} lid ${i} class "TPUtilWindow" title ""`),
+        `${Array.from({ length: 20 }, (_, i) => `mod_${i}.dll requested=true`).join(', ')}, processed true`,
+        'run: Fruity Balance (effects.fruity-balance.fruity_balance_x64.dll) scene (c) scene ok, instantiated true, processed true, elapsedMs 14250.4',
+        'judge: 受け入れコマンドが失敗した',
+      ].join('\n'),
+    );
+    const res = spawnSync('bash', [path.join(repo, 'tools/harness-v2/report-worker-attempt.sh')], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${binDir}:${process.env.PATH}`,
+        GH_LOG_FILE: logFile,
+        RUNNER_TEMP: caseDir,
+        GH_REPO: 'signature-studio/signature-studio',
+        RUN_URL: 'https://github.com/signature-studio/signature-studio/actions/runs/47700784441',
+        CLAIMED: '[1688]',
+        ROUTES_JSON: '{"1688":{"tier":"primary"}}',
+        WORKER_RES: 'failure',
+        PR_RES: 'skipped',
+        REVIEW_RES: 'skipped',
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const args = JSON.parse(fs.readFileSync(logFile, 'utf8').trim());
+    const body = args[args.indexOf('--body') + 1];
+    assert.match(body, /\[err\] fle: ExitProcess\(0\) in Autogun/);
+    assert.match(body, /run: Autogun .*processed false/);
+    assert.equal(body.includes('TPUtilWindow'), false);
+    assert.equal(body.includes('requested=true'), false);
+    assert.equal(body.includes('SECRET_RAW_REPORT_MD_NEVER_LEAKED'), false);
+
+    const rsrSrc = fs.readFileSync(path.join(repo, 'tools/harness-v2/run-select-and-route.sh'), 'utf8');
+    assert.match(rsrSrc, /post_comment_idempotent "\$n" "<!-- harness-v2:decompose-request -->" "\$RUN_URL"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

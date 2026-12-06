@@ -140,7 +140,9 @@ main() {
   : "${REVIEW_RES:?REVIEW_RES is required}"
 
   local artifacts_root="$RUNNER_TEMP/artifacts"
-  local n tier art_dir stage diag f snippet
+  local script_dir
+  script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  local n tier art_dir stage diag snippet
   jq -e 'type == "array"' >/dev/null <<<"$CLAIMED" || { echo "report-worker-attempt: invalid CLAIMED JSON" >&2; exit 2; }
 
   for n in $(jq -r '.[]' <<<"$CLAIMED"); do
@@ -173,12 +175,16 @@ main() {
 
     diag=""
     if [ -n "$art_dir" ] && [ "$stage" != "infra" ] && [ "$stage" != "agent" ]; then
-      for f in "$art_dir/judge.txt" "$art_dir/diff-review.md"; do
-        snippet=$(sanitize_diag_tail "$f")
+      if [ -f "$art_dir/judge.txt" ] && [ ! -L "$art_dir/judge.txt" ] && [ -s "$art_dir/judge.txt" ]; then
+        snippet=$(node "$script_dir/model-router.mjs" extract-judge-diag "$art_dir/judge.txt" || true)
         if [ -n "$snippet" ]; then
-          diag="${diag}"$'\n\n'"### $(basename "$f")"$'\n```text\n'"${snippet}"$'\n```'
+          diag="${diag}"$'\n\n'"### judge.txt"$'\n```text\n'"${snippet}"$'\n```'
         fi
-      done
+      fi
+      snippet=$(sanitize_diag_tail "$art_dir/diff-review.md")
+      if [ -n "$snippet" ]; then
+        diag="${diag}"$'\n\n'"### diff-review.md"$'\n```text\n'"${snippet}"$'\n```'
+      fi
     fi
 
     post_comment_idempotent "$n" "<!-- harness-v2:attempt:failed tier=$tier stage=$stage --> Pipeline blocked (worker=$WORKER_RES, open-pr=$PR_RES, diff-review=$REVIEW_RES, tier=$tier, stage=$stage). Moved to In review; change Status to In progress or comment on this issue to send back. Run: $RUN_URL${diag}"
