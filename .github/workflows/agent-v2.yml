@@ -116,11 +116,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           MAIN_SHA: ${{ steps.prep.outputs.main_sha }}
+          LAYER: ${{ steps.prep.outputs.layer }}
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail "$0"; set -o pipefail
           tm="$RUNNER_TEMP/trusted-main-prep"; cleanup() { git worktree remove --force "$tm" 2>/dev/null || rm -rf "$tm"; git worktree prune 2>/dev/null || true; }; trap cleanup EXIT; cleanup
           git worktree add --detach "$tm" "$MAIN_SHA"
           bash "$tm/tools/harness-v2/prepare-worker-branch.sh" "$ISSUE" "${{ steps.prep.outputs.base_branch }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.failed_attempts }}"
+          if [ "$LAYER" = "engine" ] && [ -d lift/plugins ] && [ -d lift/out-app/host-extra/plugins ]; then node "$tm/tools/place-plugin-dlls.mjs" --root "$PWD" || echo "::warning::place-plugin-dlls exited non-zero on merged PR branch; continuing"; fi
       - name: Restore prebuilt engine bundle (for app/harness tasks; exact-key on merged branch tree so E2E fails loudly on stale WASM)
         if: steps.prep.outputs.layer != 'engine'
         uses: runs-on/cache/restore@v5.0.7
@@ -149,6 +151,8 @@ jobs:
         id: agent
         timeout-minutes: 70
         if: steps.branch.outputs.clean_merge != 'true'
+        env:
+          ALLOW_UNCHANGED_PR_DIFF: ${{ steps.branch.outputs.allow_unchanged_pr_diff }}
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_RUNTIME_TOKEN+x}${ACTIONS_RUNTIME_URL+x}${ACTIONS_CACHE_URL+x}${ACTIONS_RESULTS_URL+x}${ACTIONS_CACHE_SERVICE_V2+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 bash --noprofile --norc -eo pipefail "$0"; ran=0; op=""; trap 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; [ -n "$op" ] && kill -KILL -- "-$op" 2>/dev/null || true; rm -rf .opencode .handoff.md "$HOME/.opencode/bin"; [ "$ran" = "1" ] && { rm -f "$RUNNER_TEMP/out/meta.json" "$RUNNER_TEMP/out/judge.txt" "$RUNNER_TEMP/out/diff-review.md" "$RUNNER_TEMP/out/accept-output.txt"; printf "{\"issue\":%s,\"stage\":\"agent\"}\n" "$ISSUE" > "$RUNNER_TEMP/out/meta.json"; } || true; if [ -n "${GITHUB_ENV:-}" ]; then [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true; printf "OPENCODE_API_KEY=\n" > "$GITHUB_ENV" || true; fi; if [ -n "${GITHUB_PATH:-}" ]; then [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || chmod u+w "$GITHUB_PATH" 2>/dev/null || true; : > "$GITHUB_PATH" || true; fi' EXIT
           { cat AGENTS.md; printf '\n\n---\n\n## Task (Issue #%s, Attempt %s, Tier %s — %s)\n\n> Time budget & empirical verification: OpenCode Console OIDC tokens expire at 60m; finish verification and commit within ~45m (0 commits loses the attempt). You ARE running inside GitHub Actions with warmed engine caches (~15-18m build); never quit with 0 commits citing stale pm-work/findings/* notes without reproducing on current HEAD.\n\n' "$ISSUE" "${{ steps.prep.outputs.attempt }}" "${{ steps.prep.outputs.tier }}" "${{ steps.prep.outputs.budget }}"; cat "$RUNNER_TEMP/task.md"; [ -s .handoff.md ] && { printf '\n\n---\n\n'; cat .handoff.md; } || true; } > "$RUNNER_TEMP/prompt.md"
@@ -156,8 +160,9 @@ jobs:
           setsid env -u GITHUB_ENV -u GITHUB_PATH opencode run --agent worker < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/out/report.md" 2> "$RUNNER_TEMP/stderr.log" &
           op=$!; wait "$op" || rc=$?; kill -KILL -- "-$op" 2>/dev/null || true; op=""
           export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; rm -rf .opencode .handoff.md "$HOME/.opencode/bin"
-          head_now=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-parse HEAD) || exit 1
-          if [ "$head_now" = "$before_sha" ]; then echo "worker: opencode exited ($rc) with zero new commits; failing fast"; exit 1; fi
+          head_now=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null rev-parse HEAD) || exit 1
+          dirty=$(HOME=/nonexistent XDG_CONFIG_HOME=/nonexistent GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null status --porcelain) || exit 1
+          if [ "$head_now" = "$before_sha" ]; then if [ "$rc" -eq 0 ] && [ -z "$dirty" ] && [ "${ALLOW_UNCHANGED_PR_DIFF:-false}" = "true" ]; then echo "worker: opencode verified existing PR diff with clean tree (ci-rerun eligible); proceeding to judge"; else echo "worker: opencode exited ($rc) with zero new commits; failing fast"; exit 1; fi; fi
       - name: Mechanical post-OpenCode accept, guard & diff-review (immutable main)
         id: judge
         timeout-minutes: 45

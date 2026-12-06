@@ -24,7 +24,7 @@
 ## 4. 継続的な改善 ↔ 監視ループ
 - 1 回の修正マージで完了とせず、本番の監視とハーネス改善を継続的に往復する。
 - 監視対象: GitHub Actions 実行履歴（`agent-v2`・`app-ci`・`engine-build`・`pr-review`・`pm-triage`・CodeQL）、Merge Queue、および `oc-bridge` の挙動とテレメトリ。
-- 失敗・フレーク・停滞・PM/作業者ハーネス欠陥を観測した場合は、プロダクトチケットへ手動介入せず、ただちにキルスイッチを `"on"` にして原因を特定し、テスト付きのハーネス修正 PR を投入して再発を恒久防止する（例: `tools/plugin-run/flp.mjs` の `EV_NEW_PLUGIN` 212 保持・`EV_PLUGIN_PARAMS` 213 除去、`plugin-run`/`welcome-flow` の使い捨て `--user-data-dir` 既定コンテキストによるディスク OPFS 利用、`tools/e2e/lib/flow.mjs` と `file-open-demo.mjs` の `fileDlg.history` `answered` 検証および診断強化）。
+- 失敗・フレーク・停滞・PM/作業者ハーネス欠陥を観測した場合は、プロダクトチケットへ手動介入せず、ただちにキルスイッチを `"on"` にして原因を特定し、テスト付きのハーネス修正 PR を投入して再発を恒久防止する（例: `tools/plugin-run/flp.mjs` の `EV_NEW_PLUGIN` 212 保持・`EV_PLUGIN_PARAMS` 213 除去、`plugin-run`/`welcome-flow` の使い捨て `--user-data-dir` 既定コンテキストによるディスク OPFS 利用、`tools/e2e/lib/flow.mjs` と `file-open-demo.mjs` の `fileDlg.history` `answered` 検証および診断強化、`prepare-worker-branch.sh` の `--allow-escape-sequences` ログ取得・`allow_unchanged_pr_diff` 経由の CI 再実行復旧・マージ後 `place-plugin-dlls.mjs --root "$PWD"` 配置）。
 
 ## 5. PM ドキュメント衛生
 - `pm-work/plan.md` が現行ロードマップの唯一の正本である（`L-033`）。

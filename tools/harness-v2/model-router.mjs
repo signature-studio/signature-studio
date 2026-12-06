@@ -285,6 +285,13 @@ export function isCleanMergeEligible(comments = [], prReviews = [], checkRuns = 
   return true;
 }
 
+export function isCiRerunEligible(comments = [], prReviews = [], checkRuns = []) {
+  if (hasPendingChangesRequested(prReviews)) return false;
+  if (extractReviewFeedback(comments, prReviews).length > 0) return false;
+  if (!formatFailingCheckRunsSummary(checkRuns)) return false;
+  return true;
+}
+
 const CI_FAIL_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure']);
 const MERGE_GATE_CHECK_RE = /^Merge Gate\b/i;
 const ACTIONS_JOB_URL_RE = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/;
@@ -722,7 +729,7 @@ export function routeTask({ issue = {}, comments = [], models = {} } = {}) {
   };
 }
 
-export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary = '', diffStat = '', failReason = '' }) {
+export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary = '', diffStat = '', failReason = '', allowUnchangedPrDiff = false }) {
   const lines = [
     `# Structured Handoff — Issue #${issueNumber} (Attempt ${attempt}, tier: ${tier})`,
     '',
@@ -745,6 +752,9 @@ export function buildHandoffMarkdown({ issueNumber, attempt, tier, priorSummary 
     '2. Keep changes strictly inside Issue scope and Non-Goals/Invariants (do NOT remove OPFS File->Open or unrelated UX).',
     '3. Commit clean incremental work to the PR branch; do NOT push directly to `main`.',
     '4. If blocked on a deeper architectural defect outside Issue scope, document exact verified file paths and failure evidence so PM prerequisite decomposition can split out the blocker cleanly.',
+    ...(allowUnchangedPrDiff
+      ? ['5. CI-rerun note: fix and commit any real bug, or if local verification confirms the CI failure was purely transient jitter on an already-approved PR diff, leave a clean working tree and exit `0` so the harness runs full `judge` and pushes a fresh CI run without dummy edits.']
+      : []),
     '',
   ];
   return lines.join('\n');
@@ -801,6 +811,7 @@ function main(argv) {
       priorSummary: summaries,
       diffStat: process.env.PRIOR_DIFF_STAT || '',
       failReason: process.env.PRIOR_FAIL_REASON || '',
+      allowUnchangedPrDiff: process.env.ALLOW_UNCHANGED_PR_DIFF === 'true',
     });
     process.stdout.write(md);
     return 0;
@@ -818,6 +829,14 @@ function main(argv) {
     const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
     const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
     process.stdout.write(`${isCleanMergeEligible(comments, prReviews, checkRuns)}\n`);
+    return 0;
+  }
+  if (cmd === 'check-ci-rerun-eligible') {
+    const [commentsFile = '', prReviewsFile = '', checkRunsFile = ''] = rest;
+    const comments = commentsFile ? readJsonArg(commentsFile, []) : [];
+    const prReviews = prReviewsFile ? readJsonArg(prReviewsFile, []) : [];
+    const checkRuns = checkRunsFile ? readJsonArg(checkRunsFile, []) : [];
+    process.stdout.write(`${isCiRerunEligible(comments, prReviews, checkRuns)}\n`);
     return 0;
   }
   if (cmd === 'select-failing-jobs') {
@@ -853,7 +872,7 @@ function main(argv) {
     if (summary) process.stdout.write(`${summary}\n`);
     return 0;
   }
-  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR]\n');
+  process.stderr.write('usage: model-router.mjs route [ISSUE_JSON] [COMMENTS_JSON] | write-worker-config TIER OUT_PATH | handoff ISSUE ATTEMPT TIER [COMMENTS_JSON] [PR_REVIEWS_JSON] | should-handoff [COMMENTS_JSON] [PR_REVIEWS_JSON] | check-clean-merge [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | check-ci-rerun-eligible [COMMENTS_JSON] [PR_REVIEWS_JSON] [CHECK_RUNS_JSON] | select-failing-jobs [CHECK_RUNS_JSON] [MAX_JOBS] | format-check-runs [CHECK_RUNS_JSON] [PR_NUM] [HEAD_SHA] [JOB_LOGS_DIR]\n');
   return 2;
 }
 

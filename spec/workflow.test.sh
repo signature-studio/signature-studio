@@ -932,6 +932,29 @@ ok "Wave 12: flp EV_NEW_PLUGIN(212) preserved + EV_PLUGIN_PARAMS(213) stripped (
   fi
 )" true
 
+ok "Wave 13: prepare-worker-branch --allow-escape-sequences + allow_unchanged_pr_diff, model-router isCiRerunEligible, agent-v2 ci-rerun gate & post-branch place-plugin-dlls --root \$PWD (<=400 lines)" "$(
+  pwb="$top/tools/harness-v2/prepare-worker-branch.sh"
+  mrjs="$top/tools/harness-v2/model-router.mjs"
+  lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  jq_ok=$(jq -r '
+    .jobs.worker.steps as $s |
+    ([$s[] | select(.id == "branch") | (.env.LAYER == "${{ steps.prep.outputs.layer }}") and ((.run // "") | contains("node \"$tm/tools/place-plugin-dlls.mjs\" --root \"$PWD\"") and contains("::warning::place-plugin-dlls"))] | length == 1 and all) and
+    ([$s[] | select(.id == "agent") | (.env.ALLOW_UNCHANGED_PR_DIFF == "${{ steps.branch.outputs.allow_unchanged_pr_diff }}") and ((.run // "") | contains("-c core.attributesFile=/dev/null status --porcelain") and contains("${ALLOW_UNCHANGED_PR_DIFF:-false}") and contains("proceeding to judge"))] | length == 1 and all) and
+    ([$s[] | select(.id == "judge") | (.if == null)] | length == 1 and all)
+  ' "$AJ")
+  if [ "$lines" -le 400 ] && [ "$jq_ok" = "true" ] &&
+    grep -qF 'gh api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/$job_id/logs"' "$pwb" &&
+    grep -qF 'check-ci-rerun-eligible' "$pwb" &&
+    grep -qF 'allow_unchanged_pr_diff=' "$pwb" &&
+    grep -qF 'ALLOW_UNCHANGED_PR_DIFF="$allow_unchanged_pr_diff"' "$pwb" &&
+    grep -qF 'export function isCiRerunEligible' "$mrjs" &&
+    grep -qF "cmd === 'check-ci-rerun-eligible'" "$mrjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
