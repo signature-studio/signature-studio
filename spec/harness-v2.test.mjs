@@ -38,6 +38,7 @@ import {
   extractReviewFeedback,
   formatFailingCheckRunsSummary,
   formatPrReviewExcerpt,
+  isCiRerunEligible,
   isCleanMergeEligible,
   isValidModelRef,
   routeTask,
@@ -7613,7 +7614,7 @@ test('Wave 4A-1 (L-117): detectLayer strips Non-Goals, CI job log excerpts in ha
     fs.mkdirSync(binDir, { recursive: true }); fs.mkdirSync(rtPrep, { recursive: true });
     fs.writeFileSync(
       path.join(binDir, 'gh'),
-      `#!${process.execPath}\nconst a=process.argv.slice(2);\nif(a[0]==='pr'&&a[1]==='list')process.stdout.write(process.env.MOCK_PR_INFO||'');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/reviews')))process.stdout.write('[]');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/check-runs')))process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON||'{"check_runs":[]}');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/actions/jobs/103/logs')))process.stdout.write(process.env.MOCK_JOB_LOG||'');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/actions/jobs/104/logs')))process.exit(1);\n`,
+      `#!${process.execPath}\nconst a=process.argv.slice(2);\nif(a[0]==='pr'&&a[1]==='list')process.stdout.write(process.env.MOCK_PR_INFO||'');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/reviews')))process.stdout.write('[]');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/check-runs')))process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON||'{"check_runs":[]}');\nelse if(a[0]==='api'&&a.some(x=>x.includes('/actions/jobs/103/logs'))){if(!a.includes('--allow-escape-sequences'))process.exit(1);process.stdout.write(process.env.MOCK_JOB_LOG||'');}\nelse if(a[0]==='api'&&a.some(x=>x.includes('/actions/jobs/104/logs')))process.exit(1);\n`,
       { mode: 0o755 },
     );
     const { env: gitEnv, g } = mkIsoGit({ PATH: `${binDir}:${process.env.PATH}`, RUNNER_TEMP: rtPrep, GH_REPO: 'signature-studio/signature-studio', GITHUB_OUTPUT: ghOut });
@@ -9335,4 +9336,162 @@ test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope 
   );
   assert.equal(againstCompletedBatch.ok, false);
   assert.match(againstCompletedBatch.error, /duplicates/);
+});
+
+test('Wave 13: --allow-escape-sequences job log fetch, isCiRerunEligible/check-ci-rerun-eligible, and prepare-worker-branch allow_unchanged_pr_diff', () => {
+  const failingPerfCheck = {
+    id: 501,
+    name: 'Tier-1 Perf Gate (L-105)',
+    status: 'completed',
+    conclusion: 'failure',
+    details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/99/job/501',
+  };
+  const passingCheck = {
+    id: 502,
+    name: 'Tier-1 E2E (smoke-dpr1)',
+    status: 'completed',
+    conclusion: 'success',
+    details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/99/job/502',
+  };
+  const previewFailOnly = {
+    id: 503,
+    name: 'Deploy PR Worker Preview',
+    status: 'completed',
+    conclusion: 'failure',
+    details_url: 'https://github.com/signature-studio/signature-studio/actions/runs/99/job/503',
+  };
+  const ocPmApproved = { id: 10, user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, state: 'APPROVED', body: 'ok', submitted_at: '2026-12-06T10:00:00Z' };
+  const ocPmChanges = { id: 11, user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, state: 'CHANGES_REQUESTED', body: 'fix bug', submitted_at: '2026-12-06T10:01:00Z' };
+  const staleOcPmIssueComment = { user: { login: REVIEW_BOT_LOGIN, type: 'Bot' }, body: `${LLM_REVIEW_CHANGES_REQUESTED_MARKER}\nold blocker` };
+  const humanSendbackComment = { user: { login: [...TRUSTED_OPERATOR_LOGINS][0], type: 'User' }, author_association: 'OWNER', body: 'Please fix the handler' };
+
+  // 1. Unit assertions for isCiRerunEligible
+  assert.equal(isCiRerunEligible([staleOcPmIssueComment], [ocPmApproved], [failingPerfCheck, passingCheck]), true, 'APPROVED + failing blocking check must be eligible even with superseded oc-pm issue comment');
+  assert.equal(isCiRerunEligible([], [ocPmChanges], [failingPerfCheck]), false, 'pending CHANGES_REQUESTED must block unchanged PR diff');
+  assert.equal(isCiRerunEligible([humanSendbackComment], [ocPmApproved], [failingPerfCheck]), false, 'unaddressed trusted human comment must block unchanged PR diff');
+  assert.equal(isCiRerunEligible([], [ocPmApproved], [passingCheck]), false, 'no failing checks must not set ci-rerun eligible');
+  assert.equal(isCiRerunEligible([], [ocPmApproved], [previewFailOnly]), false, 'non-blocking preview failure alone must not set ci-rerun eligible');
+
+  // 2. buildHandoffMarkdown appends CI-rerun note ONLY when allowUnchangedPrDiff === true
+  const mdEligible = buildHandoffMarkdown({ issueNumber: 1691, attempt: 2, tier: 'primary', allowUnchangedPrDiff: true });
+  const mdNormal = buildHandoffMarkdown({ issueNumber: 1691, attempt: 2, tier: 'primary', allowUnchangedPrDiff: false });
+  assert.match(mdEligible, /CI-rerun note:.*leave a clean working tree and exit `0`/);
+  assert.doesNotMatch(mdNormal, /CI-rerun note:/);
+
+  // 3. End-to-end prepare-worker-branch.sh + check-ci-rerun-eligible CLI
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave13-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const rt = path.join(tmp, 'rt');
+    const [originDir, seedDir, workDir] = ['origin.git', 'seed', 'work'].map((d) => path.join(tmp, d));
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(rt, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'gh'),
+      `#!${process.execPath}
+const a = process.argv.slice(2);
+if (a[0] === 'pr' && a[1] === 'list') process.stdout.write(process.env.MOCK_PR_INFO || '');
+else if (a[0] === 'api' && a.some((x) => x.includes('/reviews'))) process.stdout.write(process.env.MOCK_REVIEWS_JSON || '[]');
+else if (a[0] === 'api' && a.some((x) => x.includes('/check-runs'))) process.stdout.write(process.env.MOCK_CHECK_RUNS_JSON || '{"check_runs":[]}');
+else if (a[0] === 'api' && a.some((x) => x.includes('/actions/jobs/501/logs'))) {
+  if (!a.includes('--allow-escape-sequences')) {
+    process.stderr.write('the response contains terminal escape sequences; pass --allow-escape-sequences\\n');
+    process.exit(1);
+  }
+  process.stdout.write('2026-12-06T11:00:00Z \\x1b[31mFAIL playlistLatencyP95Ms 139.57 > 130.95\\x1b[0m\\n');
+}
+`,
+      { mode: 0o755 },
+    );
+    const { env: baseEnv, g } = mkIsoGit({ PATH: `${binDir}:${process.env.PATH}`, RUNNER_TEMP: rt, GH_REPO: 'signature-studio/signature-studio' });
+    fs.mkdirSync(originDir, { recursive: true });
+    g(originDir, 'init', '--bare', '-b', 'main');
+    g(tmp, 'clone', originDir, seedDir);
+    g(seedDir, 'config', 'user.name', 't');
+    g(seedDir, 'config', 'user.email', 't@e');
+    fs.mkdirSync(path.join(seedDir, 'tools/harness-v2'), { recursive: true });
+    for (const f of ['prepare-worker-branch.sh', 'model-router.mjs', 'auto-merge-gate.mjs', 'constants.mjs', 'opencode-v2.jsonc']) {
+      fs.copyFileSync(path.join(repo, 'tools/harness-v2', f), path.join(seedDir, 'tools/harness-v2', f));
+    }
+    fs.writeFileSync(path.join(seedDir, '.gitignore'), '.handoff.md\n');
+    fs.writeFileSync(path.join(seedDir, 'base.txt'), 'base\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'base');
+    g(seedDir, 'push', 'origin', 'main');
+
+    g(seedDir, 'checkout', '-b', 'agent/issue-91');
+    fs.writeFileSync(path.join(seedDir, 'plugin.txt'), 'plugin\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'add plugin');
+    const prSha = g(seedDir, 'rev-parse', 'HEAD');
+    g(seedDir, 'push', 'origin', 'agent/issue-91');
+
+    // Advance main cleanly (non-conflicting) like PR #1695 merging while PR #1698 was open
+    g(seedDir, 'checkout', 'main');
+    fs.writeFileSync(path.join(seedDir, 'other.txt'), 'other\n');
+    g(seedDir, 'add', '-A');
+    g(seedDir, 'commit', '--no-gpg-sign', '-m', 'advance main');
+    g(seedDir, 'push', 'origin', 'main');
+
+    g(tmp, 'clone', originDir, workDir);
+    const runPrep = ({ reviews, prInfo, checkRuns, comments = [] }) => {
+      const outPath = path.join(rt, 'gh-out.txt');
+      fs.rmSync(outPath, { force: true });
+      fs.rmSync(path.join(workDir, '.handoff.md'), { force: true });
+      fs.writeFileSync(path.join(rt, 'comments.json'), JSON.stringify(comments));
+      const res = spawnSync('bash', ['tools/harness-v2/prepare-worker-branch.sh', '91', 'main', 'primary', '1'], {
+        cwd: workDir,
+        env: {
+          ...baseEnv,
+          GITHUB_OUTPUT: outPath,
+          MOCK_PR_INFO: prInfo,
+          MOCK_REVIEWS_JSON: JSON.stringify(reviews),
+          MOCK_CHECK_RUNS_JSON: JSON.stringify({ check_runs: checkRuns }),
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      const outputs = Object.fromEntries(
+        fs.readFileSync(outPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => {
+          const idx = l.indexOf('=');
+          return [l.slice(0, idx), l.slice(idx + 1)];
+        }),
+      );
+      const handoff = fs.existsSync(path.join(workDir, '.handoff.md'))
+        ? fs.readFileSync(path.join(workDir, '.handoff.md'), 'utf8')
+        : '';
+      return { outputs, handoff };
+    };
+
+    // Case A: APPROVED PR + failing perf check with ANSI log -> allow_unchanged_pr_diff=true + log excerpt + CI-rerun note
+    const caseA = runPrep({
+      prInfo: `1698\t${prSha}\n`,
+      reviews: [ocPmApproved],
+      checkRuns: [failingPerfCheck, passingCheck],
+      comments: [{ user: { type: 'Bot', login: BRIDGE_BOT_LOGIN }, body: `<!-- project-bridge:run:ci-failure sha=${prSha} -->` }],
+    });
+    assert.equal(caseA.outputs.clean_merge, 'false');
+    assert.equal(caseA.outputs.allow_unchanged_pr_diff, 'true');
+    assert.match(caseA.handoff, /FAIL playlistLatencyP95Ms 139\.57 > 130\.95/);
+    assert.match(caseA.handoff, /CI-rerun note:/);
+
+    // Case B: CHANGES_REQUESTED on PR -> allow_unchanged_pr_diff=false + no CI-rerun note
+    const caseB = runPrep({
+      prInfo: `1698\t${prSha}\n`,
+      reviews: [ocPmChanges],
+      checkRuns: [failingPerfCheck],
+    });
+    assert.equal(caseB.outputs.allow_unchanged_pr_diff, 'false');
+    assert.doesNotMatch(caseB.handoff, /CI-rerun note:/);
+
+    // Case C: No open PR -> allow_unchanged_pr_diff=false
+    const caseC = runPrep({
+      prInfo: '',
+      reviews: [],
+      checkRuns: [],
+    });
+    assert.equal(caseC.outputs.allow_unchanged_pr_diff, 'false');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -110,7 +110,7 @@ if [ "$conflict_detected" -eq 0 ] && [ -z "$prior_fail_reason" ]; then
       [[ "$job_id" =~ ^[0-9]+$ ]] || continue
       log_out="$ci_job_logs_dir/${job_id}.log"
       tmp_log="$ci_job_logs_dir/${job_id}.raw"
-      if gh api "repos/$GH_REPO/actions/jobs/$job_id/logs" > "$tmp_log" 2>/dev/null; then
+      if gh api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/$job_id/logs" > "$tmp_log" 2>/dev/null; then
         tail -c 4194304 "$tmp_log" > "$log_out" || cp "$tmp_log" "$log_out"
       else
         echo "::warning::prepare-worker-branch: failed to fetch logs for failing job $job_id; continuing with check summary only" >&2
@@ -128,7 +128,13 @@ if [ -n "$remote_ref" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq
     clean_merge="true"
   fi
 fi
-[ -n "${GITHUB_OUTPUT:-}" ] && printf 'clean_merge=%s\n' "$clean_merge" >> "$GITHUB_OUTPUT" || true
+allow_unchanged_pr_diff="false"
+if [ "$clean_merge" != "true" ] && [ -n "$remote_ref" ] && [ -n "$pr_num" ] && [ "$conflict_detected" -eq 0 ] && [ "$pr_meta_ok" -eq 1 ] && ! git diff --quiet "$base_sha...HEAD"; then
+  if [ "$(node "$script_dir/model-router.mjs" check-ci-rerun-eligible "$comments_file" "$RUNNER_TEMP/pr-reviews.json" "$RUNNER_TEMP/pr-check-runs.json")" = "true" ]; then
+    allow_unchanged_pr_diff="true"
+  fi
+fi
+[ -n "${GITHUB_OUTPUT:-}" ] && printf 'clean_merge=%s\nallow_unchanged_pr_diff=%s\n' "$clean_merge" "$allow_unchanged_pr_diff" >> "$GITHUB_OUTPUT" || true
 
 if [ "$clean_merge" = "true" ]; then
   rm -f .handoff.md
@@ -137,6 +143,6 @@ fi
 
 should_handoff=$(node "$script_dir/model-router.mjs" should-handoff "$comments_file" "$RUNNER_TEMP/pr-reviews.json")
 if [ "$conflict_detected" -eq 1 ] || [ -n "$prior_fail_reason" ] || [ "$failed_attempts" -gt 0 ] || [ "$should_handoff" = "true" ]; then
-  PRIOR_DIFF_STAT="$prior_diff_stat" PRIOR_FAIL_REASON="$prior_fail_reason" \
+  PRIOR_DIFF_STAT="$prior_diff_stat" PRIOR_FAIL_REASON="$prior_fail_reason" ALLOW_UNCHANGED_PR_DIFF="$allow_unchanged_pr_diff" \
     node "$script_dir/model-router.mjs" handoff "$issue" "$((failed_attempts + 1))" "$tier" "$comments_file" "$RUNNER_TEMP/pr-reviews.json" > .handoff.md
 fi
