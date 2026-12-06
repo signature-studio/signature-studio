@@ -1829,8 +1829,8 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| d.plugin == "ilsvg");
-        let want_dlls = 165 + usize::from(has_ilsvg);
-        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's .exe, LAMEenc, optional ILSvg) and the wave's 159 rows");
+        let want_dlls = 166 + usize::from(has_ilsvg);
+        assert_eq!(read_rows_from(&state).unwrap().len(), want_dlls, "the copy of lift/plugins (Balance, Filter, Sytrus, Reverb, the Plugin Manager's .exe, LAMEenc, Fruity Delay 3, optional ILSvg) and the wave's 159 rows");
         let stale = format!("{root}/stale");
         fs::create_dir_all(format!("{stale}/old")).unwrap();
         fs::write(format!("{stale}/old/plugin.tsv"), format!("key\tguest\trole\tsha256\tsize\thook\targs\tomit\neffects.old.old_x64.dll\tPlugins\\Fruity\\Effects\\Old\\Old_x64.dll\t本体\t{}\t10\tnone\t\t-\n", "a".repeat(64))).unwrap();
@@ -1855,7 +1855,11 @@ mod tests {
             let wave_total: u64 = dlls
                 .iter()
                 .filter(|d| {
-                    d.plugin != "fruity-balance" && d.plugin != "fruity-filter" && d.plugin != "ilsvg" && !d.is_exe()
+                    d.plugin != "fruity-balance"
+                        && d.plugin != "fruity-filter"
+                        && d.plugin != "fruity-delay-3"
+                        && d.plugin != "ilsvg"
+                        && !d.is_exe()
                 })
                 .map(|d| align_up(image_of(d), ALIGN))
                 .sum();
@@ -1904,11 +1908,13 @@ mod tests {
     /// The first wave's folders (tools/plugin-layout/wave2-plugins.mjs, FIRST_WAVE): their DLLs are in lift/plugins, and not in the table.
     /// Reverb_x64.dll (Issue #1429, a helper of Sytrus in Shared) is in lift/plugins too, and not in the table. The Plugin Manager's .exe (Issue #1499)
     /// is in lift/plugins too, and not in the table. LAMEenc_x64.dll (Issue #1512, the MP3 encoder) is too.
+    /// Fruity Delay 3 (Issue #1694) is in lift/plugins and not in the table: its helper engine_x64.dll is VFX yes, so the table leaves the folder out.
     fn first_wave_folder(guest: &str) -> bool {
-        const FIRST_WAVE: [&str; 8] = [
+        const FIRST_WAVE: [&str; 9] = [
             r"Plugins\Fruity\Effects\Fruity Balance",
             r"Plugins\Fruity\Effects\Fruity Filter",
             r"Plugins\Fruity\Effects\Fruity Delay 2",
+            r"Plugins\Fruity\Effects\Fruity Delay 3",
             r"Plugins\Fruity\Generators\Sytrus",
             r"Shared\Reverb_x64.dll",
             r"System\Tools\Plugin Manager\PluginManager.exe",
