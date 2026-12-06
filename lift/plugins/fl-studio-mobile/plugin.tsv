@@ -1,0 +1,15 @@
+# FL Studio Mobile_x64.dll (Issue #1690): the built-in instrument of the installer's Plugins\Fruity\Generators\FL Studio Mobile folder (12,141,568 B).
+# Its Plugin database name is the folder (FL Studio Mobile). It exports CreatePlugInstance only and has no Delphi mark, so hook none.
+# The lift plan (lift/out-app/plugins/plugins.tsv) uses --pdata and no hook or omit entries for the main DLL.
+# ss-pe pe-info: main SizeOfImage 0x2a89000 (44,601,344 B); the build checks the aligned images against GLOBAL_BASE (0x48000000).
+# The main DLL calls SetDllDirectoryW and then LoadLibraryW(L"FLMManagedBridge_x64.dll") at RVA 0x83622d in its cloud-storage path.
+# The plugin-run launch did not request the helper before the stop below. Do not register the cloud-storage helper here:
+# its mscoree.dll!_CorDllMain is unanswered, and with its real guest path ss-build bundle splits the generated seed.args
+# path at "FL Studio Mobile" (lift/crates/ss-build/src/main.rs, seed_step/RunWords), so the bundle fails before launch.
+# Unanswered main imports: d3d11.dll!D3D11CreateDevice, iphlpapi.dll!GetAdaptersInfo, and all 20 ws2_32.dll ordinal imports.
+# lift/runtime/ss_win_dll_roster.inc recognizes these DLL names but does not supply the imports.
+# Playback check after rebuilding: scene (d) requests the separate Wasm, but outputs no non-silent quanta.
+# The main DLL's C++ throw path (std::length_error metadata at RVA 0xac12a0) calls RtlPcToFileHeader at RVA
+# 0x85b33c. The named stop in lift/runtime/ss_proc.c aborts with exit 134; the trigger for the throw is not confirmed.
+key	guest	role	sha256	size	hook	args	omit
+generators.fl-studio-mobile.fl_studio_mobile_x64.dll	Plugins\Fruity\Generators\FL Studio Mobile\FL Studio Mobile_x64.dll	本体	33cb1a74623d0602cb9aaf2dde5c948aa11c4dccac9e5bbcbb50853c6b76f82b	12141568	none	--pdata	-
