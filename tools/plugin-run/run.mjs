@@ -8,8 +8,8 @@
 //      the characters before and after the name are not ASCII letters or digits, and a space after the name is not a boundary when a letter or digit follows it: "Fruity Delay Bank" and "Fruity Delay 2" are not "Fruity Delay".
 //      They are ordered by root (host-extra/resources first, then host/resources), then by the number of other effect plug-ins they name (fewer first, Issue #1537), then by size (the smaller first), and at most 5 are tried, one launch each; the first that asks for the plug-in is kept.
 //      scene (d): a project made from a template (Data/Templates under the roots, plus Data/Demo projects fallback for channel rack generators):
-//      for effects.* the first template with 1 mixer insert plug-in (else the first match in path order) has its first mixer insert plug-in renamed and state (212) zeroed;
-//      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed and state zeroed (tools/plugin-run/flp.mjs).
+//      for effects.* the first template with 1 native mixer insert plug-in (else the first match in path order) has its first mixer insert plug-in renamed (keeping EV_NEW_PLUGIN 212 intact and stripping foreign EV_PLUGIN_PARAMS 213);
+//      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest native channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed the same way (tools/plugin-run/flp.mjs).
 //      The project is written under the run's temporary directory and opened as scene (c) opens one.
 //      --scene c: scene (c) only; --scene d: scene (d) only; --scene auto (the default): scene (c) over the candidates, then scene (d) when no candidate asks for the plug-in (or there is none).
 //   3. instantiated: the page read the plug-in's separate wasm module with requested=1 (the line image-read: <stem>.c<base>.wasm requested=1 of the engine's stderr, xmod.ts);
@@ -83,7 +83,7 @@ export const FILE_DLG_WAIT_STATE_EXPR =
   '(() => { const fd = window.__app?.fileDlg; const hist = Array.isArray(fd?.history) ? fd.history : []; const last = hist.length ? hist[hist.length - 1] : null; return { requests: fd?.requests?.length ?? 0, open: Boolean(fd?.open), lastOutcome: last?.outcome ?? null, lastId: last?.id ?? null }; })()';
 const ENGINE_STATE_EXPR = 'window.__app?.state ?? null';
 export const FILE_DLG_DIAG_EXPR =
-  "(() => { const a = window.__app; const raw = a && a.pageLog ? a.pageLog() : []; const trim = (l) => String(l).slice(0, 120); const matched = raw.filter((l) => /dialog|chooser|Open|Save|cancelled|refused|unavailable|storage|reason|error/i.test(l)); const priority = matched.filter((l) => /cancelled|refused|unavailable|storage|reason|error/i.test(l) && !/\\boffers:/.test(l)); const prio = priority.slice(-6); const other = matched.filter((l) => !priority.includes(l)); const rest = other.slice(-Math.max(0, 8 - prio.length)); const hist = Array.isArray(a?.fileDlg?.history) ? a.fileDlg.history.slice(-5) : null; return { requests: a?.fileDlg?.requests?.length ?? null, open: a?.fileDlg?.open ?? null, state: a?.state ?? null, lines: [...prio, ...rest].map(trim), history: hist }; })()";
+  "(async () => { const a = window.__app; const raw = a && a.pageLog ? a.pageLog() : []; const trim = (l) => String(l).slice(0, 120); const matched = raw.filter((l) => /dialog|chooser|Open|Save|cancelled|refused|unavailable|storage|reason|error/i.test(l)); const priority = matched.filter((l) => /cancelled|refused|unavailable|storage|reason|error/i.test(l) && !/\\boffers:/.test(l)); const prio = priority.slice(-6); const other = matched.filter((l) => !priority.includes(l)); const rest = other.slice(-Math.max(0, 8 - prio.length)); const hist = Array.isArray(a?.fileDlg?.history) ? a.fileDlg.history.slice(-5) : null; const sg = a?.storageGate ? { ok: Boolean(a.storageGate.ok), status: a.storageGate.status ?? null, detail: a.storageGate.detail ? String(a.storageGate.detail).slice(0, 120) : null } : null; let est = null; try { const e = typeof navigator !== 'undefined' && navigator?.storage?.estimate ? await navigator.storage.estimate() : null; if (e) est = { usage: e.usage ?? null, quota: e.quota ?? null }; } catch {} return { requests: a?.fileDlg?.requests?.length ?? null, open: a?.fileDlg?.open ?? null, state: a?.state ?? null, storageGate: sg, storageEstimate: est, lines: [...prio, ...rest].map(trim), history: hist }; })()";
 const FX_CRUMBS_READY_EXPR = "(() => { const c = document.getElementById('fx-crumbs'); return !!c && c.textContent.trim() !== ''; })()";
 const FX_DIALOG_STATE_EXPR =
   "(() => { const open = Boolean(document.getElementById('fx-input-files')); const rows = Array.from(document.querySelectorAll('#fx-list [data-name]'), (r) => ({ name: r.getAttribute('data-name'), ariaSelected: r.getAttribute('aria-selected') })); const statusEl = document.getElementById('fx-status'); const status = (statusEl?.textContent ?? '').trim(); const statusError = statusEl?.dataset?.error === '1'; return { open, rows, status, statusError }; })()";
@@ -766,14 +766,14 @@ async function measureOnce(port, target, scene, shotDir) {
   const out = blankRow(target.name, null);
   const wasmRe = wasmReadRe(target.stem);
   const root = fs.mkdtempSync(path.join(repo, '.tmp-plugin-run-'));
-  let chrome = null, cdp = null;
+  let chrome = null, cdp = null, targetId = null;
   try {
     chrome = await launchChrome({ profile: path.join(root, 'profile'), extraArgs: ISOLATION });
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
-    const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
-    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}`, browserContextId });
-    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
+    // Use the throwaway --user-data-dir profile's default context (real disk-backed OPFS, avoiding OTR/Incognito RAM-quota starvation)
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}` });
+    ({ targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' }));
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     const S = (method, params) => timed(cdp.send(method, params, sessionId), CDP_TIMEOUT_MS, method);
     const ev = async (expression) => {
@@ -820,6 +820,7 @@ async function measureOnce(port, target, scene, shotDir) {
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 1200);
   } finally {
+    if (cdp && targetId !== null) await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
     else if (chrome) chrome.proc.kill('SIGKILL');
     fs.rmSync(root, { recursive: true, force: true });
@@ -848,7 +849,7 @@ async function measureSceneD(port, t, roots, workDir, tried) {
     const where = kind === 'generator' ? 'Data/Templates or Data/Demo projects' : 'Data/Templates';
     return { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`), sceneKind: null, sceneFile: null, candidatesTried: tried };
   }
-  process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (the state zeroed)\n`);
+  process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped)\n`);
   const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo);
   return { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried };
 }

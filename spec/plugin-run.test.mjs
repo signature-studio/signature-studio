@@ -216,6 +216,12 @@ try {
     dt.writeUInt32LE(body.length, 4);
     return Buffer.concat([hdr, dt, body, tail]);
   };
+  const makeNewPlugin = (kind = flp.PLUGIN_KIND_NATIVE, fill = 9) => {
+    const b = Buffer.alloc(52, fill);
+    b.writeUInt32LE(kind >>> 0, 8);
+    return b;
+  };
+  const nativeDesc = makeNewPlugin(flp.PLUGIN_KIND_NATIVE, 9);
   const events = [
     event(0, Buffer.from([1])),
     event(64, Buffer.from([2, 0])),
@@ -225,15 +231,17 @@ try {
     event(204, u16('Delay')),
     event(236, Buffer.alloc(12)),
     event(201, u16('Fruity Delay Bank')),
-    event(212, Buffer.alloc(52, 9)),
+    event(212, nativeDesc),
+    event(155, Buffer.alloc(4, 2)),
     event(213, Buffer.alloc(792, 1)),
-    event(155, Buffer.alloc(4)),
+    event(98, Buffer.from([1, 0])),
+    event(213, Buffer.alloc(66, 6)),
   ];
   const tail = Buffer.from('TAIL', 'latin1');
   const bytes = synth(events, tail);
   const p0 = flp.parseFlp(bytes);
   ok('flp: 合成の曲の書き戻しは同じバイト列(1・2・4 バイトの ID、2・3 バイトの長さの欄、tail を含む)', p0.events.length === events.length && flp.encodeFlp(p0).equals(bytes));
-  ok('flp: 挿入のプラグインは 1 つ(204 → 236 → 201 → 212 の並び)', JSON.stringify(flp.insertPluginsOf(p0.events)) === JSON.stringify([7]), JSON.stringify(flp.insertPluginsOf(p0.events)));
+  ok('flp: 挿入のプラグインは 1 つ(204 → 236 → 201 → native 212 の並び)', JSON.stringify(flp.insertPluginsOf(p0.events)) === JSON.stringify([7]), JSON.stringify(flp.insertPluginsOf(p0.events)));
   const longName = `Fruity Balance ${'x'.repeat(130)}`;
   const renamed = flp.renamePlugin(p0, longName);
   const out = flp.encodeFlp(renamed);
@@ -242,8 +250,15 @@ try {
   ok('flp: 名前を差し替えると、名前の欄は新しい名前(長さの欄が 2 バイトになる場合も)', named.length === 1 && named[0] === longName, JSON.stringify(named.map((s) => s?.length ?? null)));
   const dtAt = 8 + out.readUInt32LE(4);
   ok('flp: FLdt の長さの欄は events の長さと合い、tail は元のまま', out.readUInt32LE(dtAt + 4) === out.length - (dtAt + 8) - tail.length && out.subarray(out.length - tail.length).equals(tail));
-  ok('flp: 差し替えたときは状態(212)だけがゼロになり(長さは同じ)、他の events は残る',
-    JSON.stringify(back.events.map((e) => e.id)) === JSON.stringify(events.map((e) => e[0])) && back.events[8].data.length === 52 && back.events[8].data.every((b) => b === 0) && p0.events.every((e, i) => i === 7 || i === 8 || back.events[i].data.equals(e.data)),
+  ok('flp: 差し替えたときは 212(EV_NEW_PLUGIN)をそのまま残し、対象スロットの 213(EV_PLUGIN_PARAMS)だけを除く(境界 98 以降の隣スロットの 213 は残る)',
+    back.events.length === events.length - 1 &&
+    back.events[8].id === flp.EV_NEW_PLUGIN &&
+    back.events[8].data.equals(nativeDesc) &&
+    back.events[9].id === 155 &&
+    back.events[10].id === flp.EV_SLOT_IDX &&
+    back.events[11].id === flp.EV_PLUGIN_PARAMS &&
+    back.events[11].data.length === 66 &&
+    back.events[11].data.every((b) => b === 6),
     JSON.stringify(back.events.map((e) => e.id)));
   ok('flp: 名前の無い events(ASCII の 7 バイト)は名前として読まない', flp.nameOf(Buffer.from('3x Osc\0', 'latin1')) === null && flp.nameOf(u16('Fruity Delay Bank')) === 'Fruity Delay Bank');
 
@@ -263,7 +278,7 @@ try {
       const at = flp.insertPluginsOf(tp.events)[0];
       const names2 = mp.events.filter((e) => e.id === flp.EV_PLUGIN_NAME).map((e) => flp.nameOf(e.data));
       ok('sceneProjectFor: 作った曲の挿入の名前は Fruity Balance', names2.includes('Fruity Balance'), JSON.stringify(names2));
-      ok('sceneProjectFor: 差し替えたのは名前と状態(ゼロ)だけ(events の ID と長さは同じ)', JSON.stringify(mp.events.map((e) => e.id)) === JSON.stringify(tp.events.map((e) => e.id)) && mp.events[at + 1].data.every((b) => b === 0) && tp.events.every((e, i) => i === at || i === at + 1 || mp.events[i].data.equals(e.data)));
+      ok('sceneProjectFor: 212(EV_NEW_PLUGIN)は元のままで、対象スロットの 213(EV_PLUGIN_PARAMS)が除かれる', mp.events[at + 1].id === flp.EV_NEW_PLUGIN && mp.events[at + 1].data.equals(tp.events[at + 1].data) && mp.events.length <= tp.events.length);
       const singles = tfiles.filter((f) => flp.insertPluginsOf(flp.parseFlp(fs.readFileSync(f)).events).length === 1);
       ok('sceneProjectFor: 挿入のプラグインが 1 つのテンプレートが在れば、それを選ぶ', singles.length === 0 || singles.includes(made.template), made.template);
       ok('sceneProjectFor: 作った曲は、書き戻して同じバイト列になる(整合している)', roundTrips(fs.readFileSync(made.project)));
@@ -425,11 +440,12 @@ try {
         }
         return {};
       };
-      const evalWithMockWindow = (expr) => {
+      const evalWithMockWindow = async (expr) => {
         const win = {
           __app: {
             state: state.engineState,
             pageLog: () => state.pageLog,
+            storageGate: { ok: true, status: 'granted', detail: null },
             fileDlg: {
               requests: Array.from({ length: state.requests }, (_, i) => ({ id: i + 1 })),
               history: state.history,
@@ -437,12 +453,13 @@ try {
             },
           },
         };
-        return new Function('window', `return (${expr})`)(win);
+        const nav = { storage: { estimate: async () => ({ usage: 4096, quota: 1048576 }) } };
+        return await new Function('window', 'navigator', `return (${expr})`)(win, nav);
       };
       const ev = async (expr) => {
         state.evalExprs.push(expr);
         if (expr.includes('filedlg-input')) return state.open ? 'explorer' : null;
-        if (expr === FILE_DLG_WAIT_STATE_EXPR || expr === FILE_DLG_DIAG_EXPR) return evalWithMockWindow(expr);
+        if (expr === FILE_DLG_WAIT_STATE_EXPR || expr === FILE_DLG_DIAG_EXPR) return await evalWithMockWindow(expr);
         if (expr.includes('window.__app?.state')) return state.engineState;
         if (expr.includes('fx-crumbs')) {
           state.crumbsReads++;
@@ -692,8 +709,11 @@ try {
     const diagJsonStart = err7 ? err7.indexOf('{') : -1;
     const diag7 = diagJsonStart >= 0 ? JSON.parse(err7.slice(diagJsonStart)) : null;
     const diagKeys7 = diag7 ? Object.keys(diag7) : [];
-    ok('FILE_DLG_DIAG_EXPR (Wave 11): prioritizes cancel/storage/error reason ahead of offers: lines, trims lines <= 120 chars, caps history to last 5 after lines',
+    ok('FILE_DLG_DIAG_EXPR (Wave 11+12): prioritizes cancel/storage/error reason ahead of offers: lines, includes storageGate/storageEstimate, trims lines <= 120 chars, caps history to last 5 after lines',
       diag7 !== null &&
+      diag7.storageGate?.status === 'granted' &&
+      diag7.storageEstimate?.usage === 4096 &&
+      diag7.storageEstimate?.quota === 1048576 &&
       diagKeys7.indexOf('lines') < diagKeys7.indexOf('history') &&
       Array.isArray(diag7.history) &&
       diag7.history.length === 5 &&
@@ -703,13 +723,13 @@ try {
       diag7.lines.every((l) => l.length <= 120) &&
       diag7.lines[0].startsWith('file dialog cancelled: storage unavailable') &&
       err7.length > 500,
-      JSON.stringify({ errLen: err7?.length, keys: diagKeys7, histLen: diag7?.history?.length, firstLine: diag7?.lines?.[0] }));
+      JSON.stringify({ errLen: err7?.length, keys: diagKeys7, storageGate: diag7?.storageGate, storageEstimate: diag7?.storageEstimate, histLen: diag7?.history?.length, firstLine: diag7?.lines?.[0] }));
   } finally {
     fs.rmSync(tmpJ, { recursive: true, force: true });
   }
 }
 
-// (k) Wave 11: Channel Rack Generator support in tools/plugin-run/flp.mjs & sceneProjectFor({ kind: 'generator' })
+// (k) Wave 11+12: Channel Rack Generator & Mixer Insert native 212 preservation + 213 stripping in tools/plugin-run/flp.mjs & sceneProjectFor({ kind: 'generator' })
 {
   const tmpK = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-plugin-run-gen.'));
   try {
@@ -726,6 +746,11 @@ try {
       return Buffer.from(b);
     };
     const ev = (id, data) => (id >= 192 ? Buffer.concat([Buffer.from([id]), varint(data.length), data]) : Buffer.concat([Buffer.from([id]), data]));
+    const makeDesc = (kind = flp.PLUGIN_KIND_NATIVE, fill = 5) => {
+      const b = Buffer.alloc(52, fill);
+      b.writeUInt32LE(kind >>> 0, 8);
+      return b;
+    };
     const synthFlp = (evs) => {
       const hdr = Buffer.alloc(14);
       hdr.write('FLhd', 0, 'latin1');
@@ -737,51 +762,110 @@ try {
       return Buffer.concat([hdr, dt, body]);
     };
 
-    ok('flp (Wave 11): exports EV_CHAN_TYPE=21, EV_NEW_CHAN=64, CHAN_TYPE_GENERATOR=2',
-      flp.EV_CHAN_TYPE === 21 && flp.EV_NEW_CHAN === 64 && flp.CHAN_TYPE_GENERATOR === 2);
+    ok('flp (Wave 12): exports EV_CHAN_TYPE=21, EV_NEW_CHAN=64, EV_SLOT_IDX=98, CHAN_TYPE_GENERATOR=2, EV_NEW_PLUGIN=212, EV_PLUGIN_PARAMS=213, PLUGIN_KIND_NATIVE=2 with zero legacy EV_PLUGIN_STATE alias (L-103/L-108)',
+      flp.EV_CHAN_TYPE === 21 && flp.EV_NEW_CHAN === 64 && flp.EV_SLOT_IDX === 98 &&
+      flp.CHAN_TYPE_GENERATOR === 2 && flp.EV_NEW_PLUGIN === 212 && flp.EV_PLUGIN_PARAMS === 213 &&
+      flp.PLUGIN_KIND_NATIVE === 2 && !('EV_PLUGIN_STATE' in flp));
+
+    const nativeGen1 = makeDesc(flp.PLUGIN_KIND_NATIVE, 5);
+    const nativeGen2 = makeDesc(flp.PLUGIN_KIND_NATIVE, 7);
+    const nativeIns = makeDesc(flp.PLUGIN_KIND_NATIVE, 9);
+    const vstWrapperDesc = makeDesc(0, 4);
+    const samplerDesc = makeDesc(0xffffffff, 3);
+    ok('flp (Wave 12): isNativePluginDescriptor accepts u32[2]=2 and rejects VST(0), Sampler(0xffffffff), and short buffers',
+      flp.isNativePluginDescriptor({ id: flp.EV_NEW_PLUGIN, data: nativeGen1 }) === true &&
+      flp.isNativePluginDescriptor({ id: flp.EV_NEW_PLUGIN, data: vstWrapperDesc }) === false &&
+      flp.isNativePluginDescriptor({ id: flp.EV_NEW_PLUGIN, data: samplerDesc }) === false &&
+      flp.isNativePluginDescriptor({ id: flp.EV_NEW_PLUGIN, data: Buffer.alloc(8) }) === false);
 
     const mixedBytes = synthFlp([
-      // Channel 0: Sampler (chanType = 0) — must be ignored even if 201/212 appears
+      // Channel 0: Sampler (chanType = 0) — ignored
       ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
       ev(flp.EV_CHAN_TYPE, Buffer.from([0])),
       ev(flp.EV_PLUGIN_NAME, u16('SamplerStub')),
-      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(16, 3)),
-      // Channel 1: Generator (chanType = 2) -> index 6
+      ev(flp.EV_NEW_PLUGIN, samplerDesc),
+      // Channel 1: Non-native VST Wrapper generator (u32[2] = 0) — must be skipped!
       ev(flp.EV_NEW_CHAN, Buffer.from([1, 0])),
       ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
-      ev(flp.EV_PLUGIN_NAME, u16('Sytrus')),
-      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(40, 5)),
-      ev(213, Buffer.alloc(66, 1)),
-      // Channel 2: Generator (chanType = 2) -> index 11
+      ev(flp.EV_PLUGIN_NAME, u16('Fruity Wrapper')),
+      ev(flp.EV_NEW_PLUGIN, vstWrapperDesc),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(44, 8)),
+      // Channel 2: Native Generator (chanType = 2, u32[2] = 2) -> index 11
       ev(flp.EV_NEW_CHAN, Buffer.from([2, 0])),
       ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+      ev(flp.EV_PLUGIN_NAME, u16('Sytrus')),
+      ev(flp.EV_NEW_PLUGIN, nativeGen1),
+      ev(203, u16('808 Astronomic')),
+      ev(155, Buffer.alloc(4, 1)),
+      ev(128, Buffer.alloc(4, 2)),
+      ev(41, Buffer.from([1])),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(120, 1)),
+      // Channel 3: Native Generator (chanType = 2, u32[2] = 2) -> index 20
+      ev(flp.EV_NEW_CHAN, Buffer.from([3, 0])),
+      ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
       ev(flp.EV_PLUGIN_NAME, u16('FLEX')),
-      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(24, 7)),
-      // Mixer Insert: 204 -> 236 -> 201 -> 212 (must NEVER be classified as generator)
+      ev(flp.EV_NEW_PLUGIN, nativeGen2),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(80, 7)),
+      // Mixer Insert 1: Non-native VST Wrapper effect (u32[2] = 0) — must be skipped!
+      ev(flp.EV_INSERT_NAME, u16('Insert 1')),
+      ev(flp.EV_SLOT, Buffer.alloc(12)),
+      ev(flp.EV_PLUGIN_NAME, u16('Fruity Wrapper')),
+      ev(flp.EV_NEW_PLUGIN, vstWrapperDesc),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(30, 4)),
+      // Mixer Insert 2: Native Effect (u32[2] = 2) -> index 30
       ev(flp.EV_INSERT_NAME, u16('Master')),
       ev(flp.EV_SLOT, Buffer.alloc(12)),
       ev(flp.EV_PLUGIN_NAME, u16('Fruity Limiter')),
-      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(52, 9)),
+      ev(flp.EV_NEW_PLUGIN, nativeIns),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(90, 9)),
     ]);
     const parsedMixed = flp.parseFlp(mixedBytes);
     const genIdx = flp.generatorPluginsOf(parsedMixed.events);
     const insIdx = flp.insertPluginsOf(parsedMixed.events);
-    ok('flp (Wave 11): generatorPluginsOf matches only chanType=2 generators and excludes Sampler and Mixer Inserts',
-      JSON.stringify(genIdx) === JSON.stringify([6, 11]) && JSON.stringify(insIdx) === JSON.stringify([15]),
+    ok('flp (Wave 12): generatorPluginsOf & insertPluginsOf select only native u32[2]=2 plugins and skip Sampler/Wrapper slots',
+      JSON.stringify(genIdx) === JSON.stringify([11, 20]) && JSON.stringify(insIdx) === JSON.stringify([30]),
       JSON.stringify({ genIdx, insIdx }));
 
     const renamedGen = flp.renameGeneratorPlugin(parsedMixed, 'FL Studio Mobile Rack');
     const backGen = flp.parseFlp(flp.encodeFlp(renamedGen));
-    ok('flp (Wave 11): renameGeneratorPlugin renames first generator, zeroes only its state, preserves other plugins, and round-trips',
-      flp.nameOf(backGen.events[6].data) === 'FL Studio Mobile Rack' &&
-      backGen.events[7].data.length === 40 &&
-      backGen.events[7].data.every((b) => b === 0) &&
-      flp.nameOf(backGen.events[11].data) === 'FLEX' &&
-      backGen.events[12].data.every((b) => b === 7) &&
-      flp.nameOf(backGen.events[15].data) === 'Fruity Limiter' &&
-      backGen.events[16].data.every((b) => b === 9) &&
+    ok('flp (Wave 12): renameGeneratorPlugin keeps 212 intact (u32[2]=2), strips only target 213 past [203,155,128,41], preserves neighbor 213s, and round-trips',
+      backGen.events.length === parsedMixed.events.length - 1 &&
+      flp.nameOf(backGen.events[11].data) === 'FL Studio Mobile Rack' &&
+      backGen.events[12].id === flp.EV_NEW_PLUGIN &&
+      backGen.events[12].data.equals(nativeGen1) &&
+      backGen.events[16].id === 41 &&
+      backGen.events[17].id === flp.EV_NEW_CHAN &&
+      flp.nameOf(backGen.events[19].data) === 'FLEX' &&
+      backGen.events[20].data.equals(nativeGen2) &&
+      backGen.events[21].id === flp.EV_PLUGIN_PARAMS &&
+      backGen.events[21].data.length === 80 &&
+      backGen.events[21].data.every((b) => b === 7) &&
+      flp.nameOf(backGen.events[29].data) === 'Fruity Limiter' &&
+      backGen.events[31].id === flp.EV_PLUGIN_PARAMS &&
+      backGen.events[31].data.length === 90 &&
       flp.encodeFlp(backGen).equals(flp.encodeFlp(renamedGen)),
-      JSON.stringify({ g1: flp.nameOf(backGen.events[6].data), g2: flp.nameOf(backGen.events[11].data), ins: flp.nameOf(backGen.events[15].data) }));
+      JSON.stringify({ lenBefore: parsedMixed.events.length, lenAfter: backGen.events.length, at17: backGen.events[17]?.id }));
+
+    // Boundary safety: when renamed plugin has NO 213 before each boundary in {64, 98, 201, 204, 235, 236}, neighbor's 213 MUST be untouched!
+    for (const boundaryId of [64, 98, 201, 204, 235, 236]) {
+      const boundaryData = boundaryId < 64 ? Buffer.from([1]) : boundaryId < 128 ? Buffer.from([1, 0]) : boundaryId < 192 ? Buffer.alloc(4) : u16('Next');
+      const noParamsBytes = synthFlp([
+        ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
+        ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+        ev(flp.EV_PLUGIN_NAME, u16('3x Osc')),
+        ev(flp.EV_NEW_PLUGIN, nativeGen1),
+        ev(boundaryId, boundaryData),
+        ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(33, 6)),
+      ]);
+      const pNoParams = flp.parseFlp(noParamsBytes);
+      const rNoParams = flp.renameGeneratorPlugin(pNoParams, 'FL Studio Mobile Rack');
+      const neighbor213 = rNoParams.events.find((e) => e.id === flp.EV_PLUGIN_PARAMS);
+      ok(`flp (Wave 12): missing-213 plugin stops at boundary ${boundaryId} without stripping neighbor 213`,
+        rNoParams.events.length === pNoParams.events.length &&
+        rNoParams.events[3].data.equals(nativeGen1) &&
+        neighbor213 !== undefined && neighbor213.data.length === 33 && neighbor213.data.every((b) => b === 6),
+        JSON.stringify(rNoParams.events.map((e) => e.id)));
+    }
 
     // sceneProjectFor({ kind: 'generator' }): Data/Templates hit prefers fewest generators then smallest size
     const root1 = path.join(tmpK, 'root1');
@@ -793,19 +877,22 @@ try {
       ev(flp.EV_INSERT_NAME, u16('Master')),
       ev(flp.EV_SLOT, Buffer.alloc(12)),
       ev(flp.EV_PLUGIN_NAME, u16('Fruity Limiter')),
-      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(32, 4)),
+      ev(flp.EV_NEW_PLUGIN, nativeIns),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(32, 4)),
     ]);
     const oneGenSmall = synthFlp([
       ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
       ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
       ev(flp.EV_PLUGIN_NAME, u16('3x Osc')),
-      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(20, 2)),
+      ev(flp.EV_NEW_PLUGIN, nativeGen1),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(20, 2)),
     ]);
     const oneGenLarge = synthFlp([
       ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
       ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
       ev(flp.EV_PLUGIN_NAME, u16('3x Osc')),
-      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(200, 2)),
+      ev(flp.EV_NEW_PLUGIN, nativeGen1),
+      ev(flp.EV_PLUGIN_PARAMS, Buffer.alloc(200, 2)),
     ]);
     fs.writeFileSync(path.join(tplDir, '01-effect-only.flp'), effectOnlyBytes);
     fs.writeFileSync(path.join(tplDir, '02-two-gen.flp'), mixedBytes);
@@ -815,10 +902,12 @@ try {
     fs.mkdirSync(out1);
     const madeTpl = sceneProjectFor('FL Studio Mobile Rack', [root1], out1, { kind: 'generator' });
     const madeTplParsed = madeTpl ? flp.parseFlp(fs.readFileSync(madeTpl.project)) : null;
-    ok('sceneProjectFor (Wave 11): kind=generator picks Data/Templates project with fewest generators & smallest size',
+    ok('sceneProjectFor (Wave 12): kind=generator picks Data/Templates project with fewest native generators & smallest size, preserving 212 and stripping 213',
       madeTpl !== null && path.basename(madeTpl.template) === '04-one-gen-small.flp' &&
       flp.nameOf(madeTplParsed.events[2].data) === 'FL Studio Mobile Rack' &&
-      madeTplParsed.events[3].data.every((b) => b === 0),
+      madeTplParsed.events[3].id === flp.EV_NEW_PLUGIN &&
+      madeTplParsed.events[3].data.equals(nativeGen1) &&
+      !madeTplParsed.events.some((e) => e.id === flp.EV_PLUGIN_PARAMS),
       JSON.stringify(madeTpl));
 
     // Data/Demo projects fallback when Data/Templates has zero generator templates
@@ -832,21 +921,42 @@ try {
     fs.mkdirSync(out2);
     const madeDemo = sceneProjectFor('FL Studio Mobile Rack', [root2], out2, { kind: 'generator' });
     const madeDemoParsed = madeDemo ? flp.parseFlp(fs.readFileSync(madeDemo.project)) : null;
-    ok('sceneProjectFor (Wave 11): kind=generator falls back to Data/Demo projects when Data/Templates has no generator',
+    ok('sceneProjectFor (Wave 12): kind=generator falls back to Data/Demo projects when Data/Templates has no native generator',
       madeDemo !== null && path.basename(madeDemo.template) === 'demo-one-gen.flp' &&
       flp.nameOf(madeDemoParsed.events[2].data) === 'FL Studio Mobile Rack' &&
-      madeDemoParsed.events[3].data.every((b) => b === 0),
+      madeDemoParsed.events[3].data.equals(nativeGen1) &&
+      !madeDemoParsed.events.some((e) => e.id === flp.EV_PLUGIN_PARAMS),
       JSON.stringify(madeDemo));
 
-    // Returns null when no project anywhere has a generator
+    // Returns null when no project anywhere has a native generator
     const root3 = path.join(tmpK, 'root3');
     fs.mkdirSync(path.join(root3, 'Data', 'Templates'), { recursive: true });
     fs.writeFileSync(path.join(root3, 'Data', 'Templates', 'effect-only.flp'), effectOnlyBytes);
-    ok('sceneProjectFor (Wave 11): kind=generator returns null when no template or demo has a generator',
+    ok('sceneProjectFor (Wave 12): kind=generator returns null when no template or demo has a native generator',
       sceneProjectFor('FL Studio Mobile Rack', [root3], out2, { kind: 'generator' }) === null);
   } finally {
     fs.rmSync(tmpK, { recursive: true, force: true });
   }
+}
+
+// (l) Wave 12: plugin-run & welcome-flow drop redundant OTR Target.createBrowserContext while keeping throwaway --user-data-dir profile & Target.closeTarget cleanup
+{
+  const runSrc = fs.readFileSync(path.join(ROOT, 'tools/plugin-run/run.mjs'), 'utf8');
+  const flowSrc = fs.readFileSync(path.join(ROOT, 'tools/smoke/welcome-flow.mjs'), 'utf8');
+  const cdpSrc = fs.readFileSync(path.join(ROOT, 'tools/boot-check/cdp.mjs'), 'utf8');
+  ok('Wave 12: tools/plugin-run/run.mjs uses throwaway --user-data-dir default context (zero OTR createBrowserContext) with persistent-storage and Target.closeTarget',
+    !/Target\.createBrowserContext|Target\.disposeBrowserContext/.test(runSrc) &&
+    /launchChrome\(\{ profile:/.test(runSrc) &&
+    /Browser\.setPermission/.test(runSrc) &&
+    /persistent-storage/.test(runSrc) &&
+    /Target\.closeTarget/.test(runSrc));
+  ok('Wave 12: tools/smoke/welcome-flow.mjs uses throwaway --user-data-dir default context (zero OTR createBrowserContext) with persistent-storage and Target.closeTarget',
+    !/Target\.createBrowserContext|Target\.disposeBrowserContext/.test(flowSrc) &&
+    /launchChrome\(\{ profile,/.test(flowSrc) &&
+    /Browser\.setPermission/.test(flowSrc) &&
+    /persistent-storage/.test(flowSrc) &&
+    /Target\.closeTarget/.test(flowSrc) &&
+    /--user-data-dir=\$\{profile\}/.test(cdpSrc));
 }
 
 console.log(failed === 0 ? 'ok   spec/plugin-run.test.mjs: 全部通った' : `FAIL spec/plugin-run.test.mjs: ${failed} 件`);

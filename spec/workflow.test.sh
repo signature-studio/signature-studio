@@ -907,6 +907,31 @@ ok "Wave 11: agent-v2 agent step timeout-minutes=70, verify-engine-bundle dynami
   fi
 )" true
 
+ok "Wave 12: flp EV_NEW_PLUGIN(212) preserved + EV_PLUGIN_PARAMS(213) stripped (zero EV_PLUGIN_STATE), zero OTR createBrowserContext in plugin-run/welcome-flow, openProjectFile answered verification & file-open-demo diagnostics" "$(
+  flpjs="$top/tools/plugin-run/flp.mjs"
+  runjs="$top/tools/plugin-run/run.mjs"
+  wfjs="$top/tools/smoke/welcome-flow.mjs"
+  flowjs="$top/tools/e2e/lib/flow.mjs"
+  fodjs="$top/tools/e2e/scenarios/smoke/file-open-demo.mjs"
+  if grep -qF 'export const EV_NEW_PLUGIN = 212' "$flpjs" &&
+    grep -qF 'export const EV_PLUGIN_PARAMS = 213' "$flpjs" &&
+    grep -qF 'export const PLUGIN_KIND_NATIVE = 2' "$flpjs" &&
+    grep -qF 'export function isNativePluginDescriptor' "$flpjs" &&
+    ! grep -qF 'EV_PLUGIN_STATE' "$flpjs" &&
+    ! grep -qF 'Target.createBrowserContext' "$runjs" &&
+    ! grep -qF 'Target.createBrowserContext' "$wfjs" &&
+    grep -qF 'Target.closeTarget' "$runjs" &&
+    grep -qF 'Target.closeTarget' "$wfjs" &&
+    grep -qF 'storageEstimate' "$runjs" &&
+    grep -qF 'export const FILE_DLG_WAIT_STATE_EXPR' "$flowjs" &&
+    grep -qF "postWs.lastOutcome === 'answered'" "$flowjs" &&
+    grep -qF 'export function formatDemoOpenFailureNote' "$fodjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0

@@ -3,19 +3,24 @@
 // The file: the "FLhd" chunk (its uint32 length, then the data), the "FLdt" chunk (its uint32 length, then the events), and what follows.
 // An event: its ID (1 byte), then its data: 1 byte for an ID below 64, 2 bytes below 128, 4 bytes below 192; from 192 the data is preceded by its length,
 // a varint (7 bits a byte, the lowest group first, the high bit set on every byte but the last).
-// The mixer insert's plug-in: its name is the event 201 (UTF-16LE with a NUL end) and its state the event 212 right after it;
-// the insert's name (204) and the event 236 come before the name (the layout of the templates).
+// The mixer insert's plug-in: its name is event 201 (UTF-16LE with a NUL end) right after the insert's name (204) and event 236,
+// followed by its 52-byte EV_NEW_PLUGIN host descriptor (212, where u32[2] at byte offset 8 is 2 for a Native Fruity Plugin; 0 = VST/Wrapper, 0xffffffff = Sampler).
 // The channel rack generator's plug-in: inside a channel started by event 64 with channel type event 21 = 2 (generator),
-// its name (201) is followed by its state (212) before any mixer insert event (204/236).
-// The event 213 after the state (the plug-in's data, 66 or 792 bytes) is kept as it is.
+// its name (201) is followed by its native EV_NEW_PLUGIN descriptor (212, u32[2] = 2) before any mixer insert event (204/236).
+// Event 213 (EV_PLUGIN_PARAMS) within that channel/slot section (bounded by {64, 98, 201, 204, 235, 236}) holds the foreign plug-in's preset state blob and is stripped on rename while event 212 is preserved intact.
 
 export const EV_CHAN_TYPE = 21;
 export const EV_NEW_CHAN = 64;
+export const EV_SLOT_IDX = 98;
 export const CHAN_TYPE_GENERATOR = 2;
 export const EV_INSERT_NAME = 204;
 export const EV_SLOT = 236;
 export const EV_PLUGIN_NAME = 201;
-export const EV_PLUGIN_STATE = 212;
+export const EV_NEW_PLUGIN = 212;
+export const EV_PLUGIN_PARAMS = 213;
+export const PLUGIN_KIND_NATIVE = 2;
+
+const PLUGIN_SECTION_BOUNDARIES = new Set([EV_NEW_CHAN, EV_SLOT_IDX, EV_PLUGIN_NAME, EV_INSERT_NAME, 235, EV_SLOT]);
 
 const fixedLength = (id) => (id < 64 ? 1 : id < 128 ? 2 : 4);
 
@@ -91,16 +96,29 @@ export function nameOf(data) {
 /** the data of a plug-in name: UTF-16LE, NUL-terminated */
 export const nameData = (name) => Buffer.from(`${name}\0`, 'utf16le');
 
-/** the indexes of the mixer insert plug-ins: a name event (201, see nameOf) right after the insert's name (204) and its 236, and followed by the state (212) */
+/** whether `ev` is an EV_NEW_PLUGIN (212) host descriptor for a Native Fruity Plugin (u32[2] at byte offset 8 === 2) */
+export function isNativePluginDescriptor(ev) {
+  return Boolean(ev && ev.id === EV_NEW_PLUGIN && ev.data && ev.data.length >= 12 && ev.data.readUInt32LE(8) === PLUGIN_KIND_NATIVE);
+}
+
+/** the indexes of the native mixer insert plug-ins: a name event (201, see nameOf) right after the insert's name (204) and its 236, and followed by a native EV_NEW_PLUGIN descriptor (212) */
 export function insertPluginsOf(events) {
   const out = [];
   for (let i = 2; i + 1 < events.length; i++) {
-    if (events[i].id === EV_PLUGIN_NAME && events[i - 2].id === EV_INSERT_NAME && events[i - 1].id === EV_SLOT && events[i + 1].id === EV_PLUGIN_STATE && nameOf(events[i].data) !== null) out.push(i);
+    if (
+      events[i].id === EV_PLUGIN_NAME &&
+      events[i - 2].id === EV_INSERT_NAME &&
+      events[i - 1].id === EV_SLOT &&
+      isNativePluginDescriptor(events[i + 1]) &&
+      nameOf(events[i].data) !== null
+    ) {
+      out.push(i);
+    }
   }
   return out;
 }
 
-/** the indexes of the channel rack generator plug-ins: a name event (201, see nameOf) inside a generator channel (event 21 = 2 after event 64, before mixer insert events 204/236) followed by the state (212) */
+/** the indexes of the native channel rack generator plug-ins: a name event (201, see nameOf) inside a generator channel (event 21 = 2 after event 64, before mixer insert events 204/236) followed by a native EV_NEW_PLUGIN descriptor (212) */
 export function generatorPluginsOf(events) {
   const out = [];
   let chanType = null;
@@ -114,7 +132,7 @@ export function generatorPluginsOf(events) {
       chanType = e.data.length > 0 ? e.data[0] : null;
       continue;
     }
-    if (chanType === CHAN_TYPE_GENERATOR && e.id === EV_PLUGIN_NAME && events[i + 1].id === EV_PLUGIN_STATE && nameOf(e.data) !== null) {
+    if (chanType === CHAN_TYPE_GENERATOR && e.id === EV_PLUGIN_NAME && isNativePluginDescriptor(events[i + 1]) && nameOf(e.data) !== null) {
       out.push(i);
       chanType = null;
     }
@@ -123,23 +141,32 @@ export function generatorPluginsOf(events) {
 }
 
 function renamePluginAt(parsed, at, name) {
-  const events = parsed.events.map((e, i) => {
-    if (i === at) return { id: EV_PLUGIN_NAME, data: nameData(name) };
-    if (i === at + 1) return { id: EV_PLUGIN_STATE, data: Buffer.alloc(e.data.length) };
-    return e;
-  });
+  let dropParamsAt = -1;
+  for (let i = at + 2; i < parsed.events.length; i++) {
+    const id = parsed.events[i].id;
+    if (PLUGIN_SECTION_BOUNDARIES.has(id)) break;
+    if (id === EV_PLUGIN_PARAMS) {
+      dropParamsAt = i;
+      break;
+    }
+  }
+  const events = [];
+  for (let i = 0; i < parsed.events.length; i++) {
+    if (i === dropParamsAt) continue;
+    if (i === at) events.push({ id: EV_PLUGIN_NAME, data: nameData(name) });
+    else events.push(parsed.events[i]);
+  }
   return { ...parsed, events };
 }
 
-/** the project with its first mixer insert plug-in renamed to `name`. Its state (the event 212 after the name) keeps its place and length but is zeroed:
- *  the state is the other plug-in's, and a slot without its state event makes no plug-in (measured: the guest asked for nothing) */
+/** the project with its first native mixer insert plug-in renamed to `name`: EV_NEW_PLUGIN (212) is preserved intact and the slot's foreign EV_PLUGIN_PARAMS (213) blob is stripped */
 export function renamePlugin(parsed, name) {
   const [at] = insertPluginsOf(parsed.events);
   if (at === undefined) throw new Error('no mixer insert plug-in');
   return renamePluginAt(parsed, at, name);
 }
 
-/** the project with its first channel rack generator plug-in renamed to `name` and its state (212) zeroed */
+/** the project with its first native channel rack generator plug-in renamed to `name`: EV_NEW_PLUGIN (212) is preserved intact and the channel's foreign EV_PLUGIN_PARAMS (213) blob is stripped */
 export function renameGeneratorPlugin(parsed, name) {
   const [at] = generatorPluginsOf(parsed.events);
   if (at === undefined) throw new Error('no channel rack generator plug-in');
