@@ -21,8 +21,8 @@
 //   and lastEngine, the last 5 "fle: " lines of the whole engine log, the ones printed before the play too (a stop during the scene is not in playFailures, which read the play's window only).
 //   quantaWhilePlaying and nonSilentQuanta are the rises during the play; outputRms is audio.detail().rms after it. error is set only when the scene failed or the guest did not ask for the plug-in (a failure of the play is in playFailures).
 //   sceneKind is "c" or "d" for the scene that asked for the plug-in (null when none did); sceneFile is the project of scene (c) relative to the repository (null for scene (d) and when none asked); candidatesTried is the number of scene (c)'s projects tried (0 to 5).
-// stderr: the scene's steps, the play's numbers, and on a scene error the last engine lines. A failed scene leaves its screen in .tmp-plugin-run-fail-<name>.png (the name in lower case, spaces as hyphens).
-// Exit: 0 when every error is null, 1 otherwise (a name that is not an effect's or instrument's folder stops the run before anything starts), 64 for a usage error (nothing on stdout; also a --scene value that is not c, d or auto).
+// stderr: the scene's steps, the play's numbers, and on a scene error, play failure (!processed), or engine stop the last engine lines. A failed run leaves its screen in .tmp-plugin-run-fail-<name>.png (the name in lower case, spaces as hyphens).
+// Exit: 0 only when every target passes passes(r) (error === null, instantiated === true, processed === true, engineStop === null, sceneKind === 'c' or 'd'), 1 otherwise (a name that is not an effect's or instrument's folder stops the run before anything starts), 64 for a usage error (nothing on stdout; also a --scene value that is not c, d or auto).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -265,8 +265,14 @@ export function playFailuresOf({ lines, state, stateNote = '', quanta, note = ''
   return out;
 }
 
-/** a result line passes (Issue #1524): the guest asked for the plug-in in scene (c) or (d), the plug-in was instantiated and processed, and error is null */
-export const passes = (r) => r.error === null && r.instantiated === true && r.processed === true && (r.sceneKind === 'c' || r.sceneKind === 'd');
+/** a result line passes (Issue #1524): the guest asked for the plug-in in scene (c) or (d), the plug-in was instantiated and processed, error is null, and engineStop is null */
+export const passes = (r) =>
+  r !== null && typeof r === 'object' &&
+  r.error === null &&
+  r.instantiated === true &&
+  r.processed === true &&
+  r.engineStop === null &&
+  (r.sceneKind === 'c' || r.sceneKind === 'd');
 
 /** the windows of a window list: the lid at (x, y) and the class of each line (the page's format: lid N at (x, y) WxH ... class "..." title "...") */
 function parseWindows(text) {
@@ -811,7 +817,7 @@ async function measureOnce(port, target, scene, shotDir) {
     }
     out.engineStop = await engineStopNow(ev);
     if (out.engineStop) process.stderr.write(`engine stop: exit ${JSON.stringify(out.engineStop.exit)}, lastEngine ${JSON.stringify(out.engineStop.lastEngine)}\n`);
-    if (out.error !== null) {
+    if (out.error !== null || !out.processed || out.engineStop !== null) {
       const s = await S('Page.captureScreenshot', { format: 'png' }).catch(() => null);
       if (s) fs.writeFileSync(path.join(shotDir, `.tmp-plugin-run-fail-${target.folder.toLowerCase().replace(/\s+/g, '-')}.png`), Buffer.from(s.data, 'base64'));
       const lines = await ev('window.__app.engineLog().filter((l) => !/memory-usage/.test(l)).slice(-40)').catch(() => null);
@@ -912,7 +918,7 @@ async function main() {
     for (const t of targets) {
       const r = await measureTarget(port, t, roots, scene, top);
       process.stdout.write(`${JSON.stringify(r)}\n`);
-      if (r.error !== null) ok = false;
+      if (!passes(r)) ok = false;
     }
   } catch (e) {
     process.stderr.write(`${String(e?.message ?? e).split('\n')[0]}\n`);

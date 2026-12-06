@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { buildEndpoint, parseAccountId, readEndpoint } from '../tools/harness-v2/read-endpoint.mjs';
 import {
@@ -9494,4 +9494,61 @@ else if (a[0] === 'api' && a.some((x) => x.includes('/actions/jobs/501/logs'))) 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Wave 14: plugin-run passes(), welcome-flow flowPasses(), and boot-bundle cold STAND-IN enforce strict exit predicates', async () => {
+  const { passes } = await import(pathToFileURL(path.join(repo, 'tools/plugin-run/run.mjs')).href);
+  const { flowPasses } = await import(pathToFileURL(path.join(repo, 'tools/smoke/welcome-flow.mjs')).href);
+  const { composeBoot } = await import(pathToFileURL(path.join(repo, 'tools/boot-check/boot-bundle.mjs')).href);
+
+  // plugin-run passes(r)
+  const goodPlugin = { sceneKind: 'c', instantiated: true, processed: true, error: null, engineStop: null };
+  assert.equal(passes(goodPlugin), true);
+  assert.equal(passes({ ...goodPlugin, sceneKind: 'd' }), true);
+  assert.equal(passes({ ...goodPlugin, processed: false }), false);
+  assert.equal(passes({ ...goodPlugin, instantiated: false }), false);
+  assert.equal(passes({ ...goodPlugin, sceneKind: null }), false);
+  assert.equal(passes({ ...goodPlugin, error: 'failed' }), false);
+  assert.equal(passes({ ...goodPlugin, engineStop: undefined }), false);
+  assert.equal(passes({ ...goodPlugin, engineStop: { exit: { reason: 'exited', code: 134 } } }), false);
+  assert.equal(passes(null), false);
+
+  // welcome-flow flowPasses(r)
+  const goodFlow = { flow: 'A', error: null, trapped: false, state: 'engine-idle', standIn: false, opened: true, welcomeClosed: true, startStalls: 0 };
+  assert.equal(flowPasses(goodFlow), true);
+  for (const badPatch of [
+    { error: 'boom' },
+    { trapped: true },
+    { state: 'exited' },
+    { standIn: true },
+    { standIn: null },
+    { opened: false },
+    { welcomeClosed: false },
+    { startStalls: 1 },
+    { startStalls: undefined },
+  ]) {
+    assert.equal(flowPasses({ ...goodFlow, ...badPatch }), false, `expected flowPasses=false for ${JSON.stringify(badPatch)}`);
+  }
+  assert.equal(flowPasses(null), false);
+
+  // boot-bundle composeBoot cold STAND-IN parity
+  const mkStart = (overrides = {}) => ({
+    startedAt: '2026-12-06T00:00:00.000Z',
+    state: 'engine-idle',
+    engineKind: 'real',
+    timelineIdle: 5000,
+    engineLog30: [],
+    standIn: false,
+    documentTitle: 'Signature Studio',
+    elapsedMs: 5000,
+    loadavg: [0, 0, 0],
+    chromeVersion: 'test',
+    error: null,
+    ...overrides,
+  });
+  const warms = [mkStart(), mkStart(), mkStart()];
+  assert.equal(composeBoot(mkStart(), warms).error, null);
+  assert.equal(composeBoot(mkStart({ standIn: true }), warms).error, 'cold start: STAND-IN');
+  assert.equal(composeBoot(mkStart({ state: 'exited', standIn: true }), warms).error, 'cold start: state exited');
+  assert.equal(composeBoot(mkStart(), [mkStart(), mkStart({ standIn: true }), mkStart()]).error, 'warm start: STAND-IN');
 });

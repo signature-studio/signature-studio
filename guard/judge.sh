@@ -64,7 +64,7 @@ main() {
     if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^app/' && [ -d app/node_modules ]; then
       env PATH="${ACCEPT_PATH:-$PATH}" npm test --prefix app || { echo "judge: app の単体テストが失敗した"; exit 1; }
     fi
-    if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^lift/crates/ss-build/' && [ -f lift/Cargo.toml ]; then
+    if [ "${#changed_amd[@]}" -gt 0 ] && printf '%s\0' "${changed_amd[@]}" | grep -zqE '^(lift/crates/ss-build/|lift/plugins/|lift/harness/seeds/|inputs/plugin-|tools/plugin-layout/)' && [ -f lift/Cargo.toml ]; then
       env PATH="${ACCEPT_PATH:-$PATH}" cargo test --locked --manifest-path lift/Cargo.toml -p ss-build || { echo "judge: ss-build の単体テストが失敗した"; exit 1; }
     fi
   fi
