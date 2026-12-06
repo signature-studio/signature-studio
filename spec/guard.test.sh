@@ -368,5 +368,34 @@ EOF
   printf 'accept: touch "%s/ssbuild-accept.flag"\n' "$T" > "$T/task-ssbuild-accept.md"
   ( cd "$S" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: failing cargo test -p ss-build fails before accept" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ssbuild-accept.md")/$(grep -cxF 'test --locked --manifest-path lift/Cargo.toml -p ss-build' "$T/cargo-calls.log" 2>/dev/null || echo 0)/$([ -e "$T/ssbuild-accept.flag" ] && echo ran || echo skipped)" "1/1/skipped" )
 
+  # Wave 16: guard/judge.sh runs cargo fmt --check on lift/Cargo.toml and lift/crates/ss-interp/Cargo.toml for ^lift/.*\.rs$ edits before accept
+  F=$T/rustfmt; mkdir -p "$F/lift/crates/ss-wasmgen/src" "$F/lift/crates/ss-interp/src" "$F/lift/runtime"
+  git -C "$F" init -q .
+  git -C "$F" config user.name test; git -C "$F" config user.email test@example.invalid; git -C "$F" config commit.gpgsign false; git -C "$F" config tag.gpgSign false
+  printf '[workspace]\n' > "$F/lift/Cargo.toml"
+  printf '[package]\nname = "ss-interp"\n' > "$F/lift/crates/ss-interp/Cargo.toml"
+  printf 'fn main() {}\n' > "$F/lift/crates/ss-wasmgen/src/lib.rs"
+  printf 'int c = 0;\n' > "$F/lift/runtime/a.c"
+  git -C "$F" add -A && git -C "$F" commit --no-gpg-sign -q -m base
+  printf '0\n' > "$T/cargo.rc"
+
+  # Non-.rs edit skips cargo fmt --check
+  printf 'int c = 1;\n' > "$F/lift/runtime/a.c"
+  git -C "$F" add -A && git -C "$F" commit --no-gpg-sign -q -m "edit c file"
+  rm -f "$T/cargo-calls.log"
+  ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: non-.rs edit skips cargo fmt --check" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$([ -f "$T/cargo-calls.log" ] && wc -l < "$T/cargo-calls.log" | tr -d ' ' || echo 0)" "0/0" )
+
+  # lift/**/*.rs edit runs BOTH cargo fmt --check invocations when ss-interp/Cargo.toml exists
+  printf '// fmt edit\n' >> "$F/lift/crates/ss-wasmgen/src/lib.rs"
+  git -C "$F" add -A && git -C "$F" commit --no-gpg-sign -q -m "edit rs file"
+  rm -f "$T/cargo-calls.log"
+  ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: lift/**/*.rs triggers both cargo fmt --check invocations" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$(grep -cxF 'fmt --manifest-path lift/Cargo.toml --all -- --check' "$T/cargo-calls.log" 2>/dev/null || echo 0)/$(grep -cxF 'fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check' "$T/cargo-calls.log" 2>/dev/null || echo 0)" "0/1/1" )
+
+  # Failing cargo fmt --check fails judge BEFORE accept runs
+  printf '1\n' > "$T/cargo.rc"
+  rm -f "$T/cargo-calls.log" "$T/fmt-accept.flag"
+  printf 'accept: touch "%s/fmt-accept.flag"\n' "$T" > "$T/task-fmt-accept.md"
+  ( cd "$F" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: failing cargo fmt --check fails before accept" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-fmt-accept.md")/$(grep -cxF 'fmt --manifest-path lift/Cargo.toml --all -- --check' "$T/cargo-calls.log" 2>/dev/null || echo 0)/$([ -e "$T/fmt-accept.flag" ] && echo ran || echo skipped)" "1/1/skipped" )
+
 [ -e "$T/failed" ] && fail=1
 exit $fail

@@ -1,7 +1,15 @@
 // R03 (#1408) open-demo-project. Report (L-057): a demo project (the installer's Demo songs) is opened with File > Open. Expectation: the engine does not stop,
 // the window's title changes (the project is open), and the engine stays engine-idle for 20 s after that (read every 500 ms).
 import path from 'node:path';
-import { dismissProblems, openProjectFile, sleep, waitProjectOpen } from '../../lib/flow.mjs';
+import {
+  DEMO_OPEN_DIAG_EXPR,
+  dismissProblems,
+  FILE_DLG_DIAG_EXPR,
+  formatDemoOpenFailureNote,
+  openProjectFile,
+  sleep,
+  waitProjectOpen,
+} from '../../lib/flow.mjs';
 import { engineLines, startDefault, result } from './common.mjs';
 
 const SCENARIO = {
@@ -21,8 +29,15 @@ export default {
     if (!start.ok) return result(false, start.state, start.notes);
     const demo = path.join(repo, 'lift', 'out-app', 'host', 'resources', DEMO);
     await openProjectFile(guest, cdp, demo, log);
-    const opened = await waitProjectOpen(guest, start.title, 240000);
-    if (!opened.opened) return result(false, opened.state, [...start.notes, `the demo did not open: state ${opened.state}, title "${opened.title}"`]);
+    const opened = await waitProjectOpen(guest, start.title, 240000, { dismissProblemsOnWait: true });
+    if (!opened.opened) {
+      const dialog = await guest.ev(DEMO_OPEN_DIAG_EXPR).catch((e) => ({ evalError: String(e?.message ?? e).slice(0, 120) }));
+      const fileDlgDiag = await guest.ev(FILE_DLG_DIAG_EXPR).catch(() => null);
+      const windows = await guest.windows().catch(() => []);
+      const diagNote = formatDemoOpenFailureNote({ startTitle: start.title, end: opened, dialog, fileDlgDiag, windows });
+      log(diagNote);
+      return result(false, opened.state, [...start.notes, diagNote]);
+    }
     const notes = [`opened "${opened.title}" after ${opened.waitedMs} ms`];
     const seen = {};
     const t0 = Date.now();

@@ -22,7 +22,7 @@ export default defineScenario({
     if (r.state !== 'engine-idle') return { ok: false, engineState: r.state, notes: [`after the reload: state ${r.state}`] };
     const before = (await guest.state())?.title ?? null;
     await openProjectFile(guest, cdp, demo, () => {});
-    const end = await waitProjectOpen(guest, before, 120000);
+    const end = await waitProjectOpen(guest, before, 120000, { dismissProblemsOnWait: true });
     await dismissProblems(guest);
     const state = await stateName(guest);
     return {

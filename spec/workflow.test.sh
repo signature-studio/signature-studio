@@ -876,7 +876,7 @@ ok "Wave 10: rust-ss-build-v2 caches all 4 lift release binaries + worker fail-s
     ! grep -qFx 'Shared\dsp_ippv2.dll' "$pbp" &&
     grep -qF 'export async function openProjectInDialog' "$top/tools/plugin-run/run.mjs" &&
     grep -qF 'formatRiffFailureDetail' "$top/tools/e2e/scenarios/regression/r15-riff-machine-open.mjs" &&
-    grep -qF 'formatProjectNotOpenedNote' "$top/tools/e2e/scenarios/regression/r12-recent-persists.mjs" &&
+    grep -qF 'formatDemoOpenFailureNote' "$top/tools/e2e/scenarios/regression/r12-recent-persists.mjs" &&
     grep -qF 'export function extractPluginRunTargets' "$top/tools/harness-v2/pm-triage.mjs"; then
     echo true
   else
@@ -925,7 +925,8 @@ ok "Wave 12: flp EV_NEW_PLUGIN(212) preserved + EV_PLUGIN_PARAMS(213) stripped (
     grep -qF 'storageEstimate' "$runjs" &&
     grep -qF 'export const FILE_DLG_WAIT_STATE_EXPR' "$flowjs" &&
     grep -qF "postWs.lastOutcome === 'answered'" "$flowjs" &&
-    grep -qF 'export function formatDemoOpenFailureNote' "$fodjs"; then
+    grep -qF 'export function formatDemoOpenFailureNote' "$flowjs" &&
+    grep -qF 'formatDemoOpenFailureNote' "$fodjs"; then
     echo true
   else
     echo false
@@ -991,6 +992,52 @@ ok "Wave 15: r13 parkPointer hint stabilization (zero exclusion weakening), r15 
     grep -qF '1 プラグイン = 1 `M` タスク' "$plan" &&
     ! grep -qF '5〜6 件単位の非重複バッチ' "$plan" &&
     ! grep -qF 'プラグインのバッチ(型。mode: script)' "$plan"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 16: extractFailureLogExcerpt metadata filter & tail guard, judge.sh rustfmt pre-accept gate, llm-review/pm-triage/agent-v2 prompts, unified E2E demo-open hardening" "$(
+  mrjs="$top/tools/harness-v2/model-router.mjs"
+  jdg="$top/guard/judge.sh"
+  lrjs="$top/tools/harness-v2/llm-review.mjs"
+  pmjs="$top/tools/harness-v2/pm-triage.mjs"
+  flowjs="$top/tools/e2e/lib/flow.mjs"
+  fodjs="$top/tools/e2e/scenarios/smoke/file-open-demo.mjs"
+  regc="$top/tools/e2e/scenarios/regression/common.mjs"
+  r03="$top/tools/e2e/scenarios/regression/r03-open-demo-project.mjs"
+  r12="$top/tools/e2e/scenarios/regression/r12-recent-persists.mjs"
+  res1="$top/tools/e2e/scenarios/resilience/demo-open-replace-50.mjs"
+  res2="$top/tools/e2e/scenarios/resilience/reload-then-open-project.mjs"
+  res3="$top/tools/e2e/scenarios/resilience/stop-chord-tool.mjs"
+  lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  if [ "$lines" -le 400 ] &&
+    grep -qF 'LOG_ACTION_RUN_GROUP_RE' "$mrjs" &&
+    grep -qF 'hasTrailingExit' "$mrjs" &&
+    grep -qF 'cargo fmt --manifest-path lift/Cargo.toml --all -- --check' "$jdg" &&
+    grep -qF 'cargo fmt --manifest-path lift/crates/ss-interp/Cargo.toml -- --check' "$jdg" &&
+    grep -qF 'Base-Branch Code Verification Against Stale Findings' "$lrjs" &&
+    grep -qF '608 MB `hyb-cache`' "$pmjs" &&
+    grep -qF 'NEVER background with & + PID-polling loops' "$WF/agent-v2.yml" &&
+    grep -qF '608 MB hyb-cache' "$WF/agent-v2.yml" &&
+    grep -qF 'lastKind:' "$flowjs" &&
+    grep -qF 'lastFiles:' "$flowjs" &&
+    grep -qF 'lastBytes:' "$flowjs" &&
+    grep -qF 'is in its memory' "$flowjs" &&
+    grep -qF 'dismissProblemsOnWait = false' "$flowjs" &&
+    grep -qF 'export const DEMO_OPEN_DIAG_EXPR' "$flowjs" &&
+    grep -qF 'export function formatDemoOpenFailureNote' "$flowjs" &&
+    ! grep -qF 'export function formatDemoOpenFailureNote' "$fodjs" &&
+    ! grep -qF 'formatProjectNotOpenedNote' "$r12" &&
+    grep -qF 'clearProblems(guest' "$regc" &&
+    grep -qF 'dismissProblemsOnWait: true' "$r03" &&
+    grep -qF 'formatDemoOpenFailureNote' "$r03" &&
+    grep -qF 'dismissProblemsOnWait: true' "$r12" &&
+    grep -qF 'formatDemoOpenFailureNote' "$r12" &&
+    grep -qF 'dismissProblemsOnWait: true' "$res1" &&
+    grep -qF 'dismissProblemsOnWait: true' "$res2" &&
+    grep -qF 'dismissProblemsOnWait: true' "$res3"; then
     echo true
   else
     echo false
