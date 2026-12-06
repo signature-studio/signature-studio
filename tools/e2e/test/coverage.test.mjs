@@ -91,3 +91,19 @@ test('each Welcome feature has an unmarked startup scenario', async () => {
     assert.equal(scenario.expectStop, null);
   }
 });
+
+test('the scenario of the window size after a restart lists its feature (a row of settings.tsv); a passing run as a known failure (expectFail new) does not cover it, and unmarked it does', async () => {
+  const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
+  const file = path.join(repo, 'tools', 'e2e', 'scenarios', 'settings', 'ui-scale-window-size-after-restart.mjs');
+  const sc = (await import(pathToFileURL(file).href)).default;
+  assert.deepEqual(sc.covers, ['settings/value/ui-scale-window-size']);
+  assert.equal(sc.expectFail, 'new');
+  assert.ok(features.some((f) => f.id === 'settings/value/ui-scale-window-size' && f.file === 'settings.tsv'));
+  const row = (expectFail) => [{ scenarios: [{ id: sc.id, area: sc.area, ok: true, expectFail, covers: sc.covers }] }];
+  const marked = computeCoverage({ features, rows: row(sc.expectFail) });
+  assert.equal(marked.unknownCovers, 0);
+  assert.equal(marked.perArea.settings.covered, 0);
+  const unmarked = computeCoverage({ features, rows: row(null) });
+  assert.equal(unmarked.unknownCovers, 0);
+  assert.equal(unmarked.perArea.settings.covered, 1);
+});
