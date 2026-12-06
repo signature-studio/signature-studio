@@ -53,6 +53,7 @@ const ISOLATION = [
 ];
 
 const STATE = `(() => { const a = window.__app; if (!a) return null; return { state: a.state, title: document.title, standIn: document.body.innerText.includes('STAND-IN'), error: a.error ? String(a.error.what ?? a.error.message ?? a.error).slice(0, 600) : null, logLength: a.engineLog().length }; })()`;
+export const BOOT_DIAG_EXPR = `(() => { const a = window.__app; if (!a) return null; return { exit: a.exit ? { reason: a.exit.reason ?? null, code: a.exit.code ?? null, message: String(a.exit.message ?? '').slice(0, 200) } : null, error: a.error ? String(a.error.what ?? a.error.message ?? a.error).slice(0, 300) : null, engineLog: (typeof a.engineLog === 'function' ? a.engineLog() : []).filter((l) => !/memory-usage/.test(l)).slice(-15).map((l) => String(l).slice(0, 160)), pageLog: (typeof a.pageLog === 'function' ? a.pageLog() : []).slice(-10).map((l) => String(l).slice(0, 160)) }; })()`;
 const READ_TIMES = `(() => { const a = window.__app; return { timeOrigin: performance.timeOrigin, idle: a.timeline.idle ?? null, bytes: (a.assetsReport()?.items ?? []).reduce((n, i) => n + i.bytes, 0), imageReads: a.imageReads.map((r) => ({ name: r.name, atMs: r.atMs })) }; })()`;
 const GEOMETRY = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); const g = window.__app.screen.guest; return { x: r.x, y: r.y, w: r.width, h: r.height, gw: g.width, gh: g.height }; })()`;
 const ROOM = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); return { sw: s.width, sh: s.height, iw: window.innerWidth, ih: window.innerHeight }; })()`;
@@ -150,14 +151,42 @@ async function untilIdle(sess, cond, ms) {
   }
 }
 
+/** formats a non-idle boot failure before the first idle with exit info and bounded engineLog/pageLog tails */
+export function formatBootFailureDetail(state, errText, diag) {
+  const parts = [`state ${state ?? 'unknown'} before the first idle`];
+  const err = errText || diag?.error || null;
+  if (err) parts.push(`error=${err}`);
+  if (diag?.exit) {
+    const { reason, code, message } = diag.exit;
+    parts.push(`exit=${JSON.stringify({ reason: reason ?? null, code: code ?? null, ...(message ? { message } : {}) })}`);
+  }
+  const engineLines = Array.isArray(diag?.engineLog) ? diag.engineLog.filter(Boolean).slice(-15) : [];
+  if (engineLines.length) parts.push(`engineLog=[${engineLines.join(' | ')}]`);
+  const pageLines = Array.isArray(diag?.pageLog) ? diag.pageLog.filter(Boolean).slice(-10) : [];
+  if (pageLines.length) parts.push(`pageLog=[${pageLines.join(' | ')}]`);
+  return parts.join('; ');
+}
+
 /** the first idle of one start: the room is 1836 x 1056 CSS px (calibrated as tools/p2-frames does); returns the measures taken at the first idle */
-async function firstIdle(sess, navSentAt, limitMs = READY_LIMIT_MS) {
+export async function firstIdle(sess, navSentAt, limitMs = READY_LIMIT_MS) {
   const t0 = Date.now();
+  let bootState = null;
   for (;;) {
     const s = await sess.state().catch(() => null);
-    if (s && (s.state === 'engine-idle' || s.state === 'error' || s.state === 'exited')) break;
-    if (Date.now() - t0 >= limitMs) throw new Error(`no engine-idle within ${limitMs} ms (state ${s ? s.state : 'window.__app not set'})`);
+    if (s && (s.state === 'engine-idle' || s.state === 'error' || s.state === 'exited')) {
+      bootState = s;
+      break;
+    }
+    if (Date.now() - t0 >= limitMs) {
+      const diag = await sess.ev(BOOT_DIAG_EXPR).catch(() => null);
+      const detail = diag ? `; ${formatBootFailureDetail(s?.state ?? 'timeout', s?.error ?? null, diag)}` : '';
+      throw new Error(`no engine-idle within ${limitMs} ms (state ${s ? s.state : 'window.__app not set'})${detail}`);
+    }
     await sleep(POLL_MS);
+  }
+  if (bootState.state !== 'engine-idle') {
+    const diag = await sess.ev(BOOT_DIAG_EXPR).catch(() => null);
+    throw new Error(formatBootFailureDetail(bootState.state, bootState.error, diag));
   }
   for (let i = 0; i < 4; i++) {
     const r = await sess.ev(ROOM);
@@ -167,7 +196,10 @@ async function firstIdle(sess, navSentAt, limitMs = READY_LIMIT_MS) {
   }
   await sleep(1500);
   const st = await sess.state();
-  if (st.state !== 'engine-idle') throw new Error(`state ${st.state} before the first idle: ${st.error ?? ''}`.trim());
+  if (st.state !== 'engine-idle') {
+    const diag = await sess.ev(BOOT_DIAG_EXPR).catch(() => null);
+    throw new Error(formatBootFailureDetail(st.state, st.error, diag));
+  }
   const t = await sess.ev(READ_TIMES);
   if (t.idle === null) throw new Error('engine-idle without the idle mark');
   return { state: st, elapsedMs: round(t.timeOrigin + t.idle - navSentAt), preBootBytes: t.bytes, idleAt: t.idle };
@@ -282,8 +314,8 @@ async function runFlow(flow, port, shots) {
     out.imageReadsAfterIdle = reads ? reads.imageReads.filter((r) => r.atMs > start.idleAt).map((r) => r.name) : [];
     steps.push(`end: state ${end.state}, title "${end.title}", welcome window ${out.welcomeClosed ? 'closed' : 'open'}`);
   } catch (e) {
-    out.error = out.error ?? String(e?.message ?? e).slice(0, 600);
-    steps.push(`failed: ${String(e?.message ?? e).slice(0, 300)}`);
+    out.error = out.error ?? String(e?.message ?? e).slice(0, 1500);
+    steps.push(`failed: ${String(e?.message ?? e).slice(0, 1200)}`);
   } finally {
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
     else if (chrome) chrome.proc.kill('SIGKILL');

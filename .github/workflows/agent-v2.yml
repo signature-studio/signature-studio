@@ -147,6 +147,7 @@ jobs:
           node tools/harness-v2/model-router.mjs write-worker-config "$ROUTED_TIER" .opencode/opencode.jsonc
       - name: Run worker agent (fail fast on crash; zero secrets on disk)
         id: agent
+        timeout-minutes: 70
         if: steps.branch.outputs.clean_merge != 'true'
         run: |
           [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN+x}${ACTIONS_ID_TOKEN_REQUEST_URL+x}${ACTIONS_RUNTIME_TOKEN+x}${ACTIONS_RUNTIME_URL+x}${ACTIONS_CACHE_URL+x}${ACTIONS_RESULTS_URL+x}${ACTIONS_CACHE_SERVICE_V2+x}" ] || exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_SERVICE_V2 bash --noprofile --norc -eo pipefail "$0"; ran=0; op=""; trap 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; [ -n "$op" ] && kill -KILL -- "-$op" 2>/dev/null || true; rm -rf .opencode .handoff.md "$HOME/.opencode/bin"; [ "$ran" = "1" ] && { rm -f "$RUNNER_TEMP/out/meta.json" "$RUNNER_TEMP/out/judge.txt" "$RUNNER_TEMP/out/diff-review.md" "$RUNNER_TEMP/out/accept-output.txt"; printf "{\"issue\":%s,\"stage\":\"agent\"}\n" "$ISSUE" > "$RUNNER_TEMP/out/meta.json"; } || true; if [ -n "${GITHUB_ENV:-}" ]; then [ -L "$GITHUB_ENV" ] && rm -f "$GITHUB_ENV" || chmod u+w "$GITHUB_ENV" 2>/dev/null || true; printf "OPENCODE_API_KEY=\n" > "$GITHUB_ENV" || true; fi; if [ -n "${GITHUB_PATH:-}" ]; then [ -L "$GITHUB_PATH" ] && rm -f "$GITHUB_PATH" || chmod u+w "$GITHUB_PATH" 2>/dev/null || true; : > "$GITHUB_PATH" || true; fi' EXIT

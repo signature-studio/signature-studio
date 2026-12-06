@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, openProjectInDialog } = m;
+const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -340,9 +340,10 @@ try {
     const sampleFlp = path.join(tmpJ, weirdName);
     fs.writeFileSync(sampleFlp, 'FLhd');
     const fastOpts = {
-      openRetries: 2,
+      openRetries: 4,
       openRetryDelayMs: 5,
-      openTimeoutMs: 120,
+      cancelledRetryDelayMs: 5,
+      openTimeoutMs: 160,
       openPollMs: 2,
       listingTimeoutMs: 60,
       listingPollMs: 2,
@@ -358,16 +359,25 @@ try {
     };
     const makeHarness = ({
       initialOpen = false,
+      initialRequests = 0,
+      initialHistory = [],
+      initialFileDlgOpen = initialOpen,
       crumbsAfter = 2,
       onCtrlO = () => {},
       onRowClick = () => {},
       onOkClick = () => {},
       initialStatus = '',
       initialStatusError = false,
+      initialPageLog = [],
+      engineState = 'engine-idle',
     } = {}) => {
       const state = {
         open: initialOpen,
-        requests: 0,
+        fileDlgOpen: initialFileDlgOpen,
+        requests: initialRequests,
+        history: initialHistory.map((h) => ({ ...h })),
+        pageLog: [...initialPageLog],
+        engineState,
         ctrlOCalls: 0,
         crumbsReads: 0,
         uploaded: [],
@@ -415,11 +425,25 @@ try {
         }
         return {};
       };
+      const evalWithMockWindow = (expr) => {
+        const win = {
+          __app: {
+            state: state.engineState,
+            pageLog: () => state.pageLog,
+            fileDlg: {
+              requests: Array.from({ length: state.requests }, (_, i) => ({ id: i + 1 })),
+              history: state.history,
+              open: state.fileDlgOpen,
+            },
+          },
+        };
+        return new Function('window', `return (${expr})`)(win);
+      };
       const ev = async (expr) => {
         state.evalExprs.push(expr);
         if (expr.includes('filedlg-input')) return state.open ? 'explorer' : null;
-        if (expr.includes('fileDlg?.requests?.length')) return state.requests;
-        if (expr.includes('window.__app?.state')) return 'engine-idle';
+        if (expr === FILE_DLG_WAIT_STATE_EXPR || expr === FILE_DLG_DIAG_EXPR) return evalWithMockWindow(expr);
+        if (expr.includes('window.__app?.state')) return state.engineState;
         if (expr.includes('fx-crumbs')) {
           state.crumbsReads++;
           return state.crumbsReads >= crumbsAfter;
@@ -433,7 +457,6 @@ try {
           };
         }
         if (expr.includes("getElementById('fx-ok')")) return state.open ? { x: 333, y: 444 } : null;
-        if (expr.includes('pageLog')) return { requests: state.requests, state: 'engine-idle' };
         return null;
       };
       const ctrlO = async () => {
@@ -449,13 +472,13 @@ try {
       initialOpen: false,
       crumbsAfter: 2,
       onCtrlO: (s) => {
-        if (s.ctrlOCalls >= 2) { s.open = true; s.requests++; }
+        if (s.ctrlOCalls >= 2) { s.open = true; s.fileDlgOpen = true; s.requests++; }
       },
       onRowClick: (s) => {
         if (s.rowClicks >= 2) s.ariaSelected = 'true';
       },
       onOkClick: (s) => {
-        if (s.ariaSelected === 'true') s.open = false;
+        if (s.ariaSelected === 'true') { s.open = false; s.fileDlgOpen = false; }
       },
     });
     const steps1 = [];
@@ -523,8 +546,306 @@ try {
     ok('openProjectInDialog: tolerates slow valid open past settleTimeoutMs when selected without fresh error',
       box4 === 'explorer' && h4.state.okClicks === 3 && steps4.some((s) => s.includes('dialog still settling')),
       JSON.stringify({ box4, okClicks: h4.state.okClicks, steps4 }));
+
+    // j5 (Wave 11): Dialog #1 settles as outcome "cancelled" (requests=1, open=false) -> updates reqBefore/histBefore and retries Ctrl+O to succeed on dialog #2; also handles "refused"
+    const h5 = makeHarness({
+      initialOpen: false,
+      crumbsAfter: 1,
+      onCtrlO: (s) => {
+        s.requests++;
+        if (s.ctrlOCalls === 1) {
+          s.fileDlgOpen = false;
+          s.history.push({ id: 1, kind: 'open', outcome: 'cancelled', files: 0, bytes: 0 });
+        } else if (s.ctrlOCalls === 2) {
+          s.fileDlgOpen = false;
+          s.history.push({ id: 2, kind: 'open', outcome: 'refused', files: 0, bytes: 0 });
+        } else {
+          s.open = true;
+          s.fileDlgOpen = true;
+        }
+      },
+      onRowClick: (s) => { s.ariaSelected = 'true'; },
+      onOkClick: (s) => { if (s.ariaSelected === 'true') { s.open = false; s.fileDlgOpen = false; } },
+    });
+    const steps5 = [];
+    const box5 = await openProjectInDialog(
+      { S: h5.S, ev: h5.ev, projectPath: sampleFlp, ctrlO: h5.ctrlO, dismissProblems: h5.dismissProblems, steps: steps5 },
+      fastOpts,
+    );
+    ok('openProjectInDialog (Wave 11): recovers from outcome "cancelled" and "refused" dialogs by advancing baseline and retrying Ctrl+O',
+      box5 === 'explorer' && h5.state.ctrlOCalls === 3 &&
+      steps5.some((s) => s === 'dialog #1 settled as cancelled, Ctrl+O retry 1') &&
+      steps5.some((s) => s === 'dialog #2 settled as refused, Ctrl+O retry 2'),
+      JSON.stringify({ box5, ctrlO: h5.state.ctrlOCalls, steps5 }));
+
+    // j6 (Wave 11): Live open dialog (open=true, requests=1) or in-flight request #2 after prior cancel (historyLen unchanged) must NOT trigger redundant Ctrl+O
+    const h6a = makeHarness({
+      initialOpen: false,
+      onCtrlO: (s) => {
+        s.requests++;
+        s.fileDlgOpen = true; // dialog is live open (DOM just not yet mounted)
+      },
+    });
+    let err6a = null;
+    try {
+      await openProjectInDialog(
+        { S: h6a.S, ev: h6a.ev, projectPath: sampleFlp, ctrlO: h6a.ctrlO, dismissProblems: h6a.dismissProblems, steps: [] },
+        { ...fastOpts, openTimeoutMs: 45 },
+      );
+    } catch (e) {
+      err6a = String(e?.message ?? e);
+    }
+    ok('openProjectInDialog (Wave 11): does not redundantly re-send Ctrl+O while fileDlg.open is true',
+      err6a !== null && h6a.state.ctrlOCalls === 1,
+      JSON.stringify({ ctrlO: h6a.state.ctrlOCalls, err6a }));
+
+    const h6b = makeHarness({
+      initialOpen: false,
+      onCtrlO: (s) => {
+        s.requests++;
+        if (s.ctrlOCalls === 1) {
+          s.fileDlgOpen = false;
+          s.history.push({ id: 1, kind: 'open', outcome: 'cancelled', files: 0, bytes: 0 });
+        } else {
+          // Request #2 started (requests=2), but has NOT settled into history yet (historyLen still 1)
+          s.fileDlgOpen = false;
+        }
+      },
+    });
+    let err6b = null;
+    try {
+      await openProjectInDialog(
+        { S: h6b.S, ev: h6b.ev, projectPath: sampleFlp, ctrlO: h6b.ctrlO, dismissProblems: h6b.dismissProblems, steps: [] },
+        { ...fastOpts, openTimeoutMs: 45 },
+      );
+    } catch (e) {
+      err6b = String(e?.message ?? e);
+    }
+    ok('openProjectInDialog (Wave 11): does not re-trigger on stale dialog #1 history while request #2 is still pending',
+      err6b !== null && h6b.state.ctrlOCalls === 2,
+      JSON.stringify({ ctrlO: h6b.state.ctrlOCalls, err6b }));
+
+    // j6c (Wave 11): Recovers even when FileDialogView history is capped at 50 entries via shift() (length stays 50, monotonic lastId advances 50 -> 51)
+    const cap50 = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, kind: 'open', outcome: 'answered', files: 1, bytes: 10 }));
+    const h6c = makeHarness({
+      initialOpen: false,
+      initialRequests: 50,
+      initialHistory: cap50,
+      crumbsAfter: 1,
+      onCtrlO: (s) => {
+        s.requests++;
+        if (s.ctrlOCalls === 1) {
+          s.fileDlgOpen = false;
+          s.history.shift();
+          s.history.push({ id: 51, kind: 'open', outcome: 'cancelled', files: 0, bytes: 0 });
+        } else {
+          s.open = true;
+          s.fileDlgOpen = true;
+        }
+      },
+      onRowClick: (s) => { s.ariaSelected = 'true'; },
+      onOkClick: (s) => { if (s.ariaSelected === 'true') { s.open = false; s.fileDlgOpen = false; } },
+    });
+    const steps6c = [];
+    const box6c = await openProjectInDialog(
+      { S: h6c.S, ev: h6c.ev, projectPath: sampleFlp, ctrlO: h6c.ctrlO, dismissProblems: h6c.dismissProblems, steps: steps6c },
+      fastOpts,
+    );
+    ok('openProjectInDialog (Wave 11): recovers from cancelled dialog using monotonic lastId even at 50-entry history cap',
+      box6c === 'explorer' && h6c.state.ctrlOCalls === 2 && h6c.state.history.length === 50 &&
+      steps6c.some((s) => s === 'dialog #51 settled as cancelled, Ctrl+O retry 1'),
+      JSON.stringify({ box6c, ctrlO: h6c.state.ctrlOCalls, steps6c }));
+
+    // j7 (Wave 11): FILE_DLG_DIAG_EXPR trims lines to 120 chars, places lines before history (capped to last 5), and prioritizes cancel/storage/error reasons ahead of verbose offers: lines
+    const verboseOffers = `the engine's Open dialog offers: ${'FL Studio project (*.flp); '.repeat(12)}`;
+    const cancelReason = 'file dialog cancelled: storage unavailable (SecurityError: origin storage blocked in test) ' + 'z'.repeat(80);
+    const fiftyHistory = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, kind: 'open', outcome: 'cancelled', files: 0, bytes: 0 }));
+    const h7 = makeHarness({
+      initialOpen: false,
+      initialRequests: 50,
+      initialHistory: fiftyHistory,
+      initialPageLog: [
+        verboseOffers,
+        `${verboseOffers} #2`,
+        `${verboseOffers} #3`,
+        `${verboseOffers} #4`,
+        `${verboseOffers} #5`,
+        cancelReason,
+        `${verboseOffers} #6`,
+        `${verboseOffers} #7`,
+        `${verboseOffers} #8`,
+      ],
+      onCtrlO: (s) => {
+        s.requests++;
+        s.fileDlgOpen = true;
+      },
+    });
+    let err7 = null;
+    try {
+      await openProjectInDialog(
+        { S: h7.S, ev: h7.ev, projectPath: sampleFlp, ctrlO: h7.ctrlO, dismissProblems: h7.dismissProblems, steps: [] },
+        { ...fastOpts, openTimeoutMs: 30 },
+      );
+    } catch (e) {
+      err7 = String(e?.message ?? e);
+    }
+    const diagJsonStart = err7 ? err7.indexOf('{') : -1;
+    const diag7 = diagJsonStart >= 0 ? JSON.parse(err7.slice(diagJsonStart)) : null;
+    const diagKeys7 = diag7 ? Object.keys(diag7) : [];
+    ok('FILE_DLG_DIAG_EXPR (Wave 11): prioritizes cancel/storage/error reason ahead of offers: lines, trims lines <= 120 chars, caps history to last 5 after lines',
+      diag7 !== null &&
+      diagKeys7.indexOf('lines') < diagKeys7.indexOf('history') &&
+      Array.isArray(diag7.history) &&
+      diag7.history.length === 5 &&
+      diag7.history[4].id === 50 &&
+      Array.isArray(diag7.lines) &&
+      diag7.lines.length <= 8 &&
+      diag7.lines.every((l) => l.length <= 120) &&
+      diag7.lines[0].startsWith('file dialog cancelled: storage unavailable') &&
+      err7.length > 500,
+      JSON.stringify({ errLen: err7?.length, keys: diagKeys7, histLen: diag7?.history?.length, firstLine: diag7?.lines?.[0] }));
   } finally {
     fs.rmSync(tmpJ, { recursive: true, force: true });
+  }
+}
+
+// (k) Wave 11: Channel Rack Generator support in tools/plugin-run/flp.mjs & sceneProjectFor({ kind: 'generator' })
+{
+  const tmpK = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-plugin-run-gen.'));
+  try {
+    const u16 = (s) => Buffer.from(`${s}\0`, 'utf16le');
+    const varint = (n) => {
+      const b = [];
+      let v = n;
+      do {
+        let x = v % 128;
+        v = Math.floor(v / 128);
+        if (v > 0) x |= 0x80;
+        b.push(x);
+      } while (v > 0);
+      return Buffer.from(b);
+    };
+    const ev = (id, data) => (id >= 192 ? Buffer.concat([Buffer.from([id]), varint(data.length), data]) : Buffer.concat([Buffer.from([id]), data]));
+    const synthFlp = (evs) => {
+      const hdr = Buffer.alloc(14);
+      hdr.write('FLhd', 0, 'latin1');
+      hdr.writeUInt32LE(6, 4);
+      const body = Buffer.concat(evs);
+      const dt = Buffer.alloc(8);
+      dt.write('FLdt', 0, 'latin1');
+      dt.writeUInt32LE(body.length, 4);
+      return Buffer.concat([hdr, dt, body]);
+    };
+
+    ok('flp (Wave 11): exports EV_CHAN_TYPE=21, EV_NEW_CHAN=64, CHAN_TYPE_GENERATOR=2',
+      flp.EV_CHAN_TYPE === 21 && flp.EV_NEW_CHAN === 64 && flp.CHAN_TYPE_GENERATOR === 2);
+
+    const mixedBytes = synthFlp([
+      // Channel 0: Sampler (chanType = 0) — must be ignored even if 201/212 appears
+      ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
+      ev(flp.EV_CHAN_TYPE, Buffer.from([0])),
+      ev(flp.EV_PLUGIN_NAME, u16('SamplerStub')),
+      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(16, 3)),
+      // Channel 1: Generator (chanType = 2) -> index 6
+      ev(flp.EV_NEW_CHAN, Buffer.from([1, 0])),
+      ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+      ev(flp.EV_PLUGIN_NAME, u16('Sytrus')),
+      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(40, 5)),
+      ev(213, Buffer.alloc(66, 1)),
+      // Channel 2: Generator (chanType = 2) -> index 11
+      ev(flp.EV_NEW_CHAN, Buffer.from([2, 0])),
+      ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+      ev(flp.EV_PLUGIN_NAME, u16('FLEX')),
+      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(24, 7)),
+      // Mixer Insert: 204 -> 236 -> 201 -> 212 (must NEVER be classified as generator)
+      ev(flp.EV_INSERT_NAME, u16('Master')),
+      ev(flp.EV_SLOT, Buffer.alloc(12)),
+      ev(flp.EV_PLUGIN_NAME, u16('Fruity Limiter')),
+      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(52, 9)),
+    ]);
+    const parsedMixed = flp.parseFlp(mixedBytes);
+    const genIdx = flp.generatorPluginsOf(parsedMixed.events);
+    const insIdx = flp.insertPluginsOf(parsedMixed.events);
+    ok('flp (Wave 11): generatorPluginsOf matches only chanType=2 generators and excludes Sampler and Mixer Inserts',
+      JSON.stringify(genIdx) === JSON.stringify([6, 11]) && JSON.stringify(insIdx) === JSON.stringify([15]),
+      JSON.stringify({ genIdx, insIdx }));
+
+    const renamedGen = flp.renameGeneratorPlugin(parsedMixed, 'FL Studio Mobile Rack');
+    const backGen = flp.parseFlp(flp.encodeFlp(renamedGen));
+    ok('flp (Wave 11): renameGeneratorPlugin renames first generator, zeroes only its state, preserves other plugins, and round-trips',
+      flp.nameOf(backGen.events[6].data) === 'FL Studio Mobile Rack' &&
+      backGen.events[7].data.length === 40 &&
+      backGen.events[7].data.every((b) => b === 0) &&
+      flp.nameOf(backGen.events[11].data) === 'FLEX' &&
+      backGen.events[12].data.every((b) => b === 7) &&
+      flp.nameOf(backGen.events[15].data) === 'Fruity Limiter' &&
+      backGen.events[16].data.every((b) => b === 9) &&
+      flp.encodeFlp(backGen).equals(flp.encodeFlp(renamedGen)),
+      JSON.stringify({ g1: flp.nameOf(backGen.events[6].data), g2: flp.nameOf(backGen.events[11].data), ins: flp.nameOf(backGen.events[15].data) }));
+
+    // sceneProjectFor({ kind: 'generator' }): Data/Templates hit prefers fewest generators then smallest size
+    const root1 = path.join(tmpK, 'root1');
+    const tplDir = path.join(root1, 'Data', 'Templates');
+    const demoDir = path.join(root1, 'Data', 'Demo projects');
+    fs.mkdirSync(tplDir, { recursive: true });
+    fs.mkdirSync(demoDir, { recursive: true });
+    const effectOnlyBytes = synthFlp([
+      ev(flp.EV_INSERT_NAME, u16('Master')),
+      ev(flp.EV_SLOT, Buffer.alloc(12)),
+      ev(flp.EV_PLUGIN_NAME, u16('Fruity Limiter')),
+      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(32, 4)),
+    ]);
+    const oneGenSmall = synthFlp([
+      ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
+      ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+      ev(flp.EV_PLUGIN_NAME, u16('3x Osc')),
+      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(20, 2)),
+    ]);
+    const oneGenLarge = synthFlp([
+      ev(flp.EV_NEW_CHAN, Buffer.from([0, 0])),
+      ev(flp.EV_CHAN_TYPE, Buffer.from([flp.CHAN_TYPE_GENERATOR])),
+      ev(flp.EV_PLUGIN_NAME, u16('3x Osc')),
+      ev(flp.EV_PLUGIN_STATE, Buffer.alloc(200, 2)),
+    ]);
+    fs.writeFileSync(path.join(tplDir, '01-effect-only.flp'), effectOnlyBytes);
+    fs.writeFileSync(path.join(tplDir, '02-two-gen.flp'), mixedBytes);
+    fs.writeFileSync(path.join(tplDir, '03-one-gen-large.flp'), oneGenLarge);
+    fs.writeFileSync(path.join(tplDir, '04-one-gen-small.flp'), oneGenSmall);
+    const out1 = path.join(tmpK, 'out1');
+    fs.mkdirSync(out1);
+    const madeTpl = sceneProjectFor('FL Studio Mobile Rack', [root1], out1, { kind: 'generator' });
+    const madeTplParsed = madeTpl ? flp.parseFlp(fs.readFileSync(madeTpl.project)) : null;
+    ok('sceneProjectFor (Wave 11): kind=generator picks Data/Templates project with fewest generators & smallest size',
+      madeTpl !== null && path.basename(madeTpl.template) === '04-one-gen-small.flp' &&
+      flp.nameOf(madeTplParsed.events[2].data) === 'FL Studio Mobile Rack' &&
+      madeTplParsed.events[3].data.every((b) => b === 0),
+      JSON.stringify(madeTpl));
+
+    // Data/Demo projects fallback when Data/Templates has zero generator templates
+    const root2 = path.join(tmpK, 'root2');
+    fs.mkdirSync(path.join(root2, 'Data', 'Templates'), { recursive: true });
+    fs.mkdirSync(path.join(root2, 'Data', 'Demo projects'), { recursive: true });
+    fs.writeFileSync(path.join(root2, 'Data', 'Templates', 'effect-only.flp'), effectOnlyBytes);
+    fs.writeFileSync(path.join(root2, 'Data', 'Demo projects', 'demo-two-gen.flp'), mixedBytes);
+    fs.writeFileSync(path.join(root2, 'Data', 'Demo projects', 'demo-one-gen.flp'), oneGenSmall);
+    const out2 = path.join(tmpK, 'out2');
+    fs.mkdirSync(out2);
+    const madeDemo = sceneProjectFor('FL Studio Mobile Rack', [root2], out2, { kind: 'generator' });
+    const madeDemoParsed = madeDemo ? flp.parseFlp(fs.readFileSync(madeDemo.project)) : null;
+    ok('sceneProjectFor (Wave 11): kind=generator falls back to Data/Demo projects when Data/Templates has no generator',
+      madeDemo !== null && path.basename(madeDemo.template) === 'demo-one-gen.flp' &&
+      flp.nameOf(madeDemoParsed.events[2].data) === 'FL Studio Mobile Rack' &&
+      madeDemoParsed.events[3].data.every((b) => b === 0),
+      JSON.stringify(madeDemo));
+
+    // Returns null when no project anywhere has a generator
+    const root3 = path.join(tmpK, 'root3');
+    fs.mkdirSync(path.join(root3, 'Data', 'Templates'), { recursive: true });
+    fs.writeFileSync(path.join(root3, 'Data', 'Templates', 'effect-only.flp'), effectOnlyBytes);
+    ok('sceneProjectFor (Wave 11): kind=generator returns null when no template or demo has a generator',
+      sceneProjectFor('FL Studio Mobile Rack', [root3], out2, { kind: 'generator' }) === null);
+  } finally {
+    fs.rmSync(tmpK, { recursive: true, force: true });
   }
 }
 

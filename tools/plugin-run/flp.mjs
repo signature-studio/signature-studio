@@ -5,8 +5,13 @@
 // a varint (7 bits a byte, the lowest group first, the high bit set on every byte but the last).
 // The mixer insert's plug-in: its name is the event 201 (UTF-16LE with a NUL end) and its state the event 212 right after it;
 // the insert's name (204) and the event 236 come before the name (the layout of the templates).
+// The channel rack generator's plug-in: inside a channel started by event 64 with channel type event 21 = 2 (generator),
+// its name (201) is followed by its state (212) before any mixer insert event (204/236).
 // The event 213 after the state (the plug-in's data, 66 or 792 bytes) is kept as it is.
 
+export const EV_CHAN_TYPE = 21;
+export const EV_NEW_CHAN = 64;
+export const CHAN_TYPE_GENERATOR = 2;
 export const EV_INSERT_NAME = 204;
 export const EV_SLOT = 236;
 export const EV_PLUGIN_NAME = 201;
@@ -95,15 +100,48 @@ export function insertPluginsOf(events) {
   return out;
 }
 
-/** the project with its first mixer insert plug-in renamed to `name`. Its state (the event 212 after the name) keeps its place and length but is zeroed:
- *  the state is the other plug-in's, and a slot without its state event makes no plug-in (measured: the guest asked for nothing) */
-export function renamePlugin(parsed, name) {
-  const [at] = insertPluginsOf(parsed.events);
-  if (at === undefined) throw new Error('no mixer insert plug-in');
+/** the indexes of the channel rack generator plug-ins: a name event (201, see nameOf) inside a generator channel (event 21 = 2 after event 64, before mixer insert events 204/236) followed by the state (212) */
+export function generatorPluginsOf(events) {
+  const out = [];
+  let chanType = null;
+  for (let i = 0; i + 1 < events.length; i++) {
+    const e = events[i];
+    if (e.id === EV_NEW_CHAN || e.id === EV_INSERT_NAME || e.id === EV_SLOT) {
+      chanType = null;
+      continue;
+    }
+    if (e.id === EV_CHAN_TYPE) {
+      chanType = e.data.length > 0 ? e.data[0] : null;
+      continue;
+    }
+    if (chanType === CHAN_TYPE_GENERATOR && e.id === EV_PLUGIN_NAME && events[i + 1].id === EV_PLUGIN_STATE && nameOf(e.data) !== null) {
+      out.push(i);
+      chanType = null;
+    }
+  }
+  return out;
+}
+
+function renamePluginAt(parsed, at, name) {
   const events = parsed.events.map((e, i) => {
     if (i === at) return { id: EV_PLUGIN_NAME, data: nameData(name) };
     if (i === at + 1) return { id: EV_PLUGIN_STATE, data: Buffer.alloc(e.data.length) };
     return e;
   });
   return { ...parsed, events };
+}
+
+/** the project with its first mixer insert plug-in renamed to `name`. Its state (the event 212 after the name) keeps its place and length but is zeroed:
+ *  the state is the other plug-in's, and a slot without its state event makes no plug-in (measured: the guest asked for nothing) */
+export function renamePlugin(parsed, name) {
+  const [at] = insertPluginsOf(parsed.events);
+  if (at === undefined) throw new Error('no mixer insert plug-in');
+  return renamePluginAt(parsed, at, name);
+}
+
+/** the project with its first channel rack generator plug-in renamed to `name` and its state (212) zeroed */
+export function renameGeneratorPlugin(parsed, name) {
+  const [at] = generatorPluginsOf(parsed.events);
+  if (at === undefined) throw new Error('no channel rack generator plug-in');
+  return renamePluginAt(parsed, at, name);
 }

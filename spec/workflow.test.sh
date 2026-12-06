@@ -884,6 +884,29 @@ ok "Wave 10: rust-ss-build-v2 caches all 4 lift release binaries + worker fail-s
   fi
 )" true
 
+ok "Wave 11: agent-v2 agent step timeout-minutes=70, verify-engine-bundle dynamic ilsvg hex base, plugin-run cancelled-dialog retry + Generator scene(d), openSlotPicker retry, welcome-flow firstIdle boot diagnostics" "$(
+  jq_ok=$(jq -r '[([.jobs.worker.steps[] | select(.id == "agent") | .["timeout-minutes"] == 70] | length == 1 and all), ([.jobs.worker.steps[] | select(.id == "judge") | .["timeout-minutes"] == 45] | length == 1 and all)] | all' "$T/agent-v2.yml.json")
+  if [ "$jq_ok" = "true" ] &&
+    grep -qF 'test("^ilsvg_x64\\.[0-9a-f]+\\.wasm$")' "$top/tools/harness-v2/verify-engine-bundle.sh" &&
+    ! grep -qF 'ilsvg_x64.13480000.wasm' "$top/tools/harness-v2/verify-engine-bundle.sh" &&
+    grep -qF 'export const EV_CHAN_TYPE = 21' "$top/tools/plugin-run/flp.mjs" &&
+    grep -qF 'export const EV_NEW_CHAN = 64' "$top/tools/plugin-run/flp.mjs" &&
+    grep -qF 'export function generatorPluginsOf' "$top/tools/plugin-run/flp.mjs" &&
+    grep -qF 'export function renameGeneratorPlugin' "$top/tools/plugin-run/flp.mjs" &&
+    grep -qF 'export const FILE_DLG_WAIT_STATE_EXPR' "$top/tools/plugin-run/run.mjs" &&
+    grep -qF 'export const FILE_DLG_DIAG_EXPR' "$top/tools/plugin-run/run.mjs" &&
+    grep -qF 'settledCancelled' "$top/tools/plugin-run/run.mjs" &&
+    grep -qF "t.key.startsWith('generators.') ? 'generator' : 'effect'" "$top/tools/plugin-run/run.mjs" &&
+    grep -qF 'no picker after' "$top/tools/e2e/lib/plugins.mjs" &&
+    grep -qF 'export const BOOT_DIAG_EXPR' "$top/tools/smoke/welcome-flow.mjs" &&
+    grep -qF 'export function formatBootFailureDetail' "$top/tools/smoke/welcome-flow.mjs" &&
+    grep -qF 'export async function firstIdle' "$top/tools/smoke/welcome-flow.mjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0

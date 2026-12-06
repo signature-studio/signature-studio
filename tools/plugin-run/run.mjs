@@ -7,8 +7,10 @@
 //      scene (c): a project that names it. The candidates are the .flp files whose text holds the plug-in's name at a name boundary, as UTF-16LE or as ASCII (the internal name, the event 201 of a project):
 //      the characters before and after the name are not ASCII letters or digits, and a space after the name is not a boundary when a letter or digit follows it: "Fruity Delay Bank" and "Fruity Delay 2" are not "Fruity Delay".
 //      They are ordered by root (host-extra/resources first, then host/resources), then by the number of other effect plug-ins they name (fewer first, Issue #1537), then by size (the smaller first), and at most 5 are tried, one launch each; the first that asks for the plug-in is kept.
-//      scene (d): a project made from a template (Data/Templates under the roots): the template's first mixer insert plug-in is renamed to the plug-in and its state (212) is zeroed (tools/plugin-run/flp.mjs),
-//      and the project is opened as scene (c) opens one. The templates are taken in root order and path order; one with exactly one mixer insert plug-in is preferred. The project is written under the run's temporary directory.
+//      scene (d): a project made from a template (Data/Templates under the roots, plus Data/Demo projects fallback for channel rack generators):
+//      for effects.* the first template with 1 mixer insert plug-in (else the first match in path order) has its first mixer insert plug-in renamed and state (212) zeroed;
+//      for generators.* templates (then Data/Demo projects fallback) are sorted by fewest channel rack generator plug-ins then smallest size, and the first generator plug-in is renamed and state zeroed (tools/plugin-run/flp.mjs).
+//      The project is written under the run's temporary directory and opened as scene (c) opens one.
 //      --scene c: scene (c) only; --scene d: scene (d) only; --scene auto (the default): scene (c) over the candidates, then scene (d) when no candidate asks for the plug-in (or there is none).
 //   3. instantiated: the page read the plug-in's separate wasm module with requested=1 (the line image-read: <stem>.c<base>.wasm requested=1 of the engine's stderr, xmod.ts);
 //   4. processed: Space starts the play and PLAY_MS pass. True when all of these hold: quantaWhilePlaying rises in that time (audio.detail()); no engine line written in that time is a failure
@@ -28,7 +30,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Cdp, freePort, launchChrome, shutdown, sleep } from '../boot-check/cdp.mjs';
 import { stageAssets } from '../boot-check/stage-assets.mjs';
-import { encodeFlp, insertPluginsOf, parseFlp, renamePlugin } from './flp.mjs';
+import { encodeFlp, generatorPluginsOf, insertPluginsOf, parseFlp, renameGeneratorPlugin, renamePlugin } from './flp.mjs';
 import { stopOf } from '../e2e/lib/stop.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -77,10 +79,11 @@ const SCENE_GEOMETRY = `(() => { const r = document.getElementById('desktop').ge
 const SCENE_ROOM = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); return { sw: s.width, sh: s.height, iw: window.innerWidth, ih: window.innerHeight }; })()`;
 const SCENE_WINDOWS = `(async () => (await window.__app.deskDumpBase64(false)).windows)()`;
 const OPEN_BOX_EXPR = "document.getElementById('filedlg-input') ? 'filedlg' : (document.getElementById('fx-input-files') ? 'explorer' : null)";
-const FILE_DLG_REQ_COUNT_EXPR = 'window.__app?.fileDlg?.requests?.length ?? 0';
+export const FILE_DLG_WAIT_STATE_EXPR =
+  '(() => { const fd = window.__app?.fileDlg; const hist = Array.isArray(fd?.history) ? fd.history : []; const last = hist.length ? hist[hist.length - 1] : null; return { requests: fd?.requests?.length ?? 0, open: Boolean(fd?.open), lastOutcome: last?.outcome ?? null, lastId: last?.id ?? null }; })()';
 const ENGINE_STATE_EXPR = 'window.__app?.state ?? null';
-const FILE_DLG_DIAG_EXPR =
-  "(() => { const a = window.__app; const lines = a && a.pageLog ? a.pageLog() : []; return { requests: a?.fileDlg?.requests?.length ?? null, history: a?.fileDlg?.history ?? null, open: a?.fileDlg?.open ?? null, state: a?.state ?? null, lines: lines.filter((l) => /dialog|chooser|Open|Save/.test(l)).slice(-8) }; })()";
+export const FILE_DLG_DIAG_EXPR =
+  "(() => { const a = window.__app; const raw = a && a.pageLog ? a.pageLog() : []; const trim = (l) => String(l).slice(0, 120); const matched = raw.filter((l) => /dialog|chooser|Open|Save|cancelled|refused|unavailable|storage|reason|error/i.test(l)); const priority = matched.filter((l) => /cancelled|refused|unavailable|storage|reason|error/i.test(l) && !/\\boffers:/.test(l)); const prio = priority.slice(-6); const other = matched.filter((l) => !priority.includes(l)); const rest = other.slice(-Math.max(0, 8 - prio.length)); const hist = Array.isArray(a?.fileDlg?.history) ? a.fileDlg.history.slice(-5) : null; return { requests: a?.fileDlg?.requests?.length ?? null, open: a?.fileDlg?.open ?? null, state: a?.state ?? null, lines: [...prio, ...rest].map(trim), history: hist }; })()";
 const FX_CRUMBS_READY_EXPR = "(() => { const c = document.getElementById('fx-crumbs'); return !!c && c.textContent.trim() !== ''; })()";
 const FX_DIALOG_STATE_EXPR =
   "(() => { const open = Boolean(document.getElementById('fx-input-files')); const rows = Array.from(document.querySelectorAll('#fx-list [data-name]'), (r) => ({ name: r.getAttribute('data-name'), ariaSelected: r.getAttribute('aria-selected') })); const statusEl = document.getElementById('fx-status'); const status = (statusEl?.textContent ?? '').trim(); const statusError = statusEl?.dataset?.error === '1'; return { open, rows, status, statusError }; })()";
@@ -192,30 +195,58 @@ export function projectFor(name, roots) {
   return candidatesFor(name, roots, 1)[0] ?? null;
 }
 
-/** the template projects (Data/Templates under the roots): the .flp files, in root order, then path order */
-function templatesFor(roots) {
-  return roots.flatMap((root) => (fs.existsSync(path.join(root, 'Data', 'Templates')) ? flpFiles(path.join(root, 'Data', 'Templates')) : []));
+/** .flp files under a relative subfolder of the roots, in root order, then path order */
+function flpsUnder(roots, ...segments) {
+  return roots.flatMap((root) => {
+    const dir = path.join(root, ...segments);
+    return fs.existsSync(dir) ? flpFiles(dir) : [];
+  });
 }
 
-/** the project of scene (d) (Issue #1524): the first template with exactly one mixer insert plug-in (else the first with one), its plug-in renamed to `name` and its state zeroed (flp.mjs), written into `dir`;
- *  null when no template has a mixer insert plug-in */
-export function sceneProjectFor(name, roots, dir) {
-  const withInserts = [];
-  for (const f of templatesFor(roots)) {
-    let parsed;
-    try {
-      parsed = parseFlp(fs.readFileSync(f));
-    } catch {
-      continue;
+/** the template projects (Data/Templates under the roots): the .flp files, in root order, then path order */
+function templatesFor(roots) {
+  return flpsUnder(roots, 'Data', 'Templates');
+}
+
+/** the demo projects (Data/Demo projects under the roots): the .flp files, in root order, then path order */
+function demoProjectsFor(roots) {
+  return flpsUnder(roots, 'Data', 'Demo projects');
+}
+
+/** the project of scene (d) (Issue #1524):
+ *  - kind 'effect' (default): first template under Data/Templates with 1 mixer insert plug-in (else first with >=1), renamed via renamePlugin.
+ *  - kind 'generator': searches Data/Templates first, then Data/Demo projects fallback for an .flp with a channel rack generator plug-in (preferring fewest generators, then smallest size), renamed via renameGeneratorPlugin.
+ *  Written into `dir`; null when no matching project is found. */
+export function sceneProjectFor(name, roots, dir, { kind = 'effect' } = {}) {
+  const isGenerator = kind === 'generator';
+  const pools = isGenerator ? [templatesFor(roots), demoProjectsFor(roots)] : [templatesFor(roots)];
+  let pick = null;
+  for (const files of pools) {
+    const matches = [];
+    for (const f of files) {
+      let buf;
+      let parsed;
+      try {
+        buf = fs.readFileSync(f);
+        parsed = parseFlp(buf);
+      } catch {
+        continue;
+      }
+      const n = isGenerator ? generatorPluginsOf(parsed.events).length : insertPluginsOf(parsed.events).length;
+      if (n > 0) matches.push({ file: f, parsed, n, size: buf.length });
     }
-    const n = insertPluginsOf(parsed.events).length;
-    if (n > 0) withInserts.push({ file: f, parsed, n });
+    if (matches.length > 0) {
+      pick = isGenerator
+        ? matches.sort((a, b) => a.n - b.n || a.size - b.size)[0]
+        : (matches.find((t) => t.n === 1) ?? matches[0]);
+      break;
+    }
   }
-  const pick = withInserts.find((t) => t.n === 1) ?? withInserts[0];
   if (!pick) return null;
   const project = path.join(dir, `${name.toLowerCase().replace(/\s+/g, '-')}.flp`);
-  fs.writeFileSync(project, encodeFlp(renamePlugin(pick.parsed, name)));
-  return { template: pick.file, project };
+  const rewritten = isGenerator ? renameGeneratorPlugin(pick.parsed, name) : renamePlugin(pick.parsed, name);
+  fs.writeFileSync(project, encodeFlp(rewritten));
+  return { template: pick.file, project, kind };
 }
 
 /** the reads of the plug-in's separate wasm module (its image-read line is named <stem>.c<base>.wasm, xmod.ts) */
@@ -264,14 +295,15 @@ const timed = (p, ms, what) => {
 };
 
 /** Hardened Ctrl+O -> file-open flow (aligned with tools/e2e/lib/flow.mjs openProjectFile):
- *  multi-attempt Ctrl+O focus-slip retry guarded by fileDlg.requests.length, #fx-crumbs waitListing,
- *  #fx-list-only scroll via static CDP Runtime.callFunctionOn (zero dynamic eval interpolation),
- *  aria-selected="true" gate before #fx-ok, and close + late-settle verification. */
+ *  multi-attempt Ctrl+O retry for both focus-slip (no new fileDlg request) and cancelled/refused settled dialogs
+ *  (new request settled with open=false), #fx-crumbs waitListing, #fx-list-only scroll via static CDP
+ *  Runtime.callFunctionOn (zero dynamic eval interpolation), aria-selected="true" gate before #fx-ok, and close + late-settle verification. */
 export async function openProjectInDialog(
   { S, ev, projectPath, ctrlO, dismissProblems, steps = [] },
   {
-    openRetries = 2,
+    openRetries = 4,
     openRetryDelayMs = 5000,
+    cancelledRetryDelayMs = 500,
     openTimeoutMs = 40000,
     openPollMs = 500,
     listingTimeoutMs = 20000,
@@ -289,11 +321,24 @@ export async function openProjectInDialog(
 ) {
   if (!fs.existsSync(projectPath)) throw new Error(`no project file ${projectPath}`);
   await S('Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {});
-  const reqBefore = await ev(FILE_DLG_REQ_COUNT_EXPR).catch(() => 0);
+  const readWaitState = async () => {
+    const ws = await ev(FILE_DLG_WAIT_STATE_EXPR).catch(() => null);
+    if (!ws || typeof ws !== 'object') return { requests: 0, open: false, lastOutcome: null, lastId: null };
+    return {
+      requests: Number(ws.requests) || 0,
+      open: Boolean(ws.open),
+      lastOutcome: ws.lastOutcome ?? null,
+      lastId: ws.lastId ?? null,
+    };
+  };
+  const initWs = await readWaitState();
+  let reqBefore = initWs.requests;
+  let lastIdBefore = initWs.lastId;
   await ctrlO();
   steps.push('Ctrl+O');
   const maxOpenRetries = Math.max(0, Number(openRetries) || 0);
   const windowPollMs = Math.max(1, Number(openPollMs) || 500);
+  const cancelDelayMs = Math.max(0, Number(cancelledRetryDelayMs) || 0);
   let box = null;
   let openAttempts = 0;
   let lastOpenAt = Date.now();
@@ -301,17 +346,36 @@ export async function openProjectInDialog(
   while (!box && Date.now() - t0 < openTimeoutMs) {
     box = await ev(OPEN_BOX_EXPR);
     if (box) break;
-    if (openAttempts < maxOpenRetries && Date.now() - lastOpenAt >= openRetryDelayMs) {
-      lastOpenAt = Date.now();
-      const reqCount = await ev(FILE_DLG_REQ_COUNT_EXPR).catch(() => 0);
-      if (reqCount === reqBefore) {
-        const d = await dismissProblems();
-        const st = d ? null : await ev(ENGINE_STATE_EXPR).catch(() => null);
-        if (d > 0 || st === 'engine-idle') {
-          openAttempts++;
-          steps.push(d > 0 ? `the Problems box closed, Ctrl+O retry ${openAttempts}` : `Ctrl+O retry ${openAttempts} (focus-slip)`);
-          await ctrlO();
-          continue;
+    if (openAttempts < maxOpenRetries) {
+      const elapsedSinceOpen = Date.now() - lastOpenAt;
+      if (elapsedSinceOpen >= cancelDelayMs) {
+        const ws = await readWaitState();
+        const settledCancelled =
+          ws.requests > reqBefore &&
+          ws.lastId !== null &&
+          ws.lastId !== lastIdBefore &&
+          ws.open === false &&
+          (ws.lastOutcome === 'cancelled' || ws.lastOutcome === 'refused');
+        const focusSlip = ws.requests === reqBefore && elapsedSinceOpen >= openRetryDelayMs;
+        if (settledCancelled || focusSlip) {
+          const st = await ev(ENGINE_STATE_EXPR).catch(() => null);
+          if (st === 'error' || st === 'exited') break;
+          const d = await dismissProblems();
+          if (d > 0 || st === 'engine-idle') {
+            lastOpenAt = Date.now();
+            reqBefore = ws.requests;
+            lastIdBefore = ws.lastId;
+            openAttempts++;
+            if (settledCancelled) {
+              const idTag = ws.lastId !== null ? ` #${ws.lastId}` : '';
+              steps.push(`dialog${idTag} settled as ${ws.lastOutcome}, Ctrl+O retry ${openAttempts}`);
+            } else {
+              steps.push(d > 0 ? `the Problems box closed, Ctrl+O retry ${openAttempts}` : `Ctrl+O retry ${openAttempts} (focus-slip)`);
+            }
+            await ctrlO();
+            continue;
+          }
+          if (focusSlip) lastOpenAt = Date.now();
         }
       }
     }
@@ -643,7 +707,20 @@ async function runScene({ S, ev, scene, name, wasmRe }) {
     }
     await untilIdle(async () => (await ev('document.title')) !== titleBefore && !(await wizard()), 'the project open');
     steps.push('the project is open (the title changed, the Welcome closed)');
-    const dismissed = await dismissProblems();
+    // bounded quiet settle so a late TMissingPluginsForm ("Problems loading") is dismissed before the first Ctrl+O
+    let dismissed = 0;
+    const quietStart = Date.now();
+    let lastProblemsAt = quietStart;
+    while (Date.now() - quietStart < 6000) {
+      const n = await dismissProblems();
+      if (n > 0) {
+        dismissed += n;
+        lastProblemsAt = Date.now();
+        continue;
+      }
+      if (Date.now() - lastProblemsAt >= 2000) break;
+      await sleep(250);
+    }
     if (dismissed) steps.push(`the Problems box closed ${dismissed} time(s) before the scene`);
     await openProjectInDialog({ S, ev, projectPath: scene.projectPath, ctrlO, dismissProblems, steps });
     const t1 = Date.now();
@@ -667,7 +744,7 @@ async function runScene({ S, ev, scene, name, wasmRe }) {
       steps.push(`the play: ${JSON.stringify(out.block.numbers)}, processed ${out.block.processed}${out.block.playFailures.length ? `, playFailures ${out.block.playFailures.length}` : ''}`);
     }
   } catch (e) {
-    out.error = String(e?.message ?? e).slice(0, 500);
+    out.error = String(e?.message ?? e).slice(0, 1200);
   }
   return out;
 }
@@ -741,7 +818,7 @@ async function measureOnce(port, target, scene, shotDir) {
       if (lines) process.stderr.write(`engine log (last 40, the memory-usage lines left out):\n${lines.join('\n')}\n`);
     }
   } catch (e) {
-    out.error = String(e?.message ?? e).slice(0, 500);
+    out.error = String(e?.message ?? e).slice(0, 1200);
   } finally {
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
     else if (chrome) chrome.proc.kill('SIGKILL');
@@ -762,11 +839,16 @@ export async function firstAsking(candidates, attempt) {
   return { index: -1, row: null, last };
 }
 
-/** scene (d) (Issue #1524): the project made from a template (sceneProjectFor), opened as scene (c) opens its project; one line */
+/** scene (d) (Issue #1524): the project made from a template (or demo project for generators, sceneProjectFor), opened as scene (c) opens its project; one line */
 async function measureSceneD(port, t, roots, workDir, tried) {
-  const made = sceneProjectFor(t.name, roots, workDir);
-  if (!made) return { ...blankRow(t.name, `no template under host-extra/resources or host/resources (Data/Templates) has a mixer insert plug-in to rename to ${t.name}`), sceneKind: null, sceneFile: null, candidatesTried: tried };
-  process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first mixer insert plug-in renamed (the state zeroed)\n`);
+  const kind = t.key.startsWith('generators.') ? 'generator' : 'effect';
+  const slotLabel = kind === 'generator' ? 'channel rack generator plug-in' : 'mixer insert plug-in';
+  const made = sceneProjectFor(t.name, roots, workDir, { kind });
+  if (!made) {
+    const where = kind === 'generator' ? 'Data/Templates or Data/Demo projects' : 'Data/Templates';
+    return { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`), sceneKind: null, sceneFile: null, candidatesTried: tried };
+  }
+  process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (the state zeroed)\n`);
   const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo);
   return { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried };
 }
