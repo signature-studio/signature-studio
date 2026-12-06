@@ -817,7 +817,18 @@ ok "Wave 6: agent-v2 judge step timeout-minutes=45 + DIRTY PR self-healing + unb
   fi
 )" true
 
-ok "Wave 9A: llm-review safe trim/build-diff/prior-reviews, pm-triage NOT_PLANNED stateReason + fetch-depth=50 recentMainCommits, E2E stderr diagnostics" "$(
+ok "Wave 9: pr-review build-diff + paginated --prior-reviews wiring, llm-review safe trim, pm-triage NOT_PLANNED stateReason + fetch-depth=50 recentMainCommits, E2E stderr diagnostics" "$(
+  pr_ok=$(jq -r '
+    .jobs["llm-review"] as $lr |
+    ([$lr.steps[] | .run // ""] | join("\n")) as $runs |
+    [
+      ($lr.permissions.contents == "read" and $lr.permissions.issues == "read" and $lr.permissions["pull-requests"] == "read" and $lr.permissions["id-token"] == "write"),
+      ($runs | contains("gh api --paginate \"repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100\"")),
+      ($runs | contains("trusted-main/tools/harness-v2/llm-review.mjs\" build-diff \"origin/$BASE_REF\" FETCH_HEAD \"$RUNNER_TEMP/diff.patch\"")),
+      ($runs | contains("--prior-reviews \"$RUNNER_TEMP/prior-reviews.json\"")),
+      ($runs | contains("git diff --no-renames \"origin/$BASE_REF...FETCH_HEAD\"") | not)
+    ] | all
+  ' "$PRJ")
   pm_ok=$(jq -r '
     .jobs["pm-plan"] as $pp | .jobs["pm-apply"] as $pa |
     [
@@ -827,7 +838,7 @@ ok "Wave 9A: llm-review safe trim/build-diff/prior-reviews, pm-triage NOT_PLANNE
       ([$pp.steps[] | .run // ""] | join("\n") | contains("closedAt stateReason") and contains("git log --first-parent -n 40") and contains("recentMainCommits"))
     ] | all
   ' "$T/pm-triage.yml.json")
-  if [ "$pm_ok" = "true" ] &&
+  if [ "$pr_ok" = "true" ] && [ "$pm_ok" = "true" ] &&
     grep -qF 'trimMessageSafe' "$top/tools/harness-v2/llm-review.mjs" &&
     grep -qF 'buildContextualDiff' "$top/tools/harness-v2/llm-review.mjs" &&
     grep -qF 'extractPriorBlockingReviews' "$top/tools/harness-v2/llm-review.mjs" &&
