@@ -16,6 +16,7 @@ import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluate
 import { openSlotPicker } from '../lib/plugins.mjs';
 import { BOOT_DIAG_EXPR, firstIdle, formatBootFailureDetail } from '../../smoke/welcome-flow.mjs';
 import smokeSet, { ALLOWED_MARKS } from '../scenarios/smoke/index.mjs';
+import fileOpenDemo, { DEMO_OPEN_DIAG_EXPR, formatDemoOpenFailureNote } from '../scenarios/smoke/file-open-demo.mjs';
 import r12, { formatProjectNotOpenedNote } from '../scenarios/regression/r12-recent-persists.mjs';
 import r15, { formatRiffFailureDetail } from '../scenarios/regression/r15-riff-machine-open.mjs';
 import r19 from '../scenarios/regression/r19-drag-responsiveness.mjs';
@@ -525,13 +526,37 @@ function makeDialogHarness({
   onBeforeRowPoint,
   initialOpen = true,
   initialRequests = 0,
+  initialHistory = [],
+  initialPageLog = [],
+  closeOutcome = 'answered',
+  skipAutoHistory = false,
   initialRowPresent = true,
   initialStatus = 'Uploaded 1 file.',
   initialStatusError = false,
   okPresent = true,
 } = {}) {
   const state = {
-    open: initialOpen,
+    _open: initialOpen,
+    get open() { return this._open; },
+    set open(v) {
+      if (this._open && !v && !this.skipAutoHistory) {
+        this.nextHistoryId++;
+        this.history.push({
+          id: this.nextHistoryId,
+          kind: 'open',
+          outcome: this.closeOutcome,
+          files: this.closeOutcome === 'answered' ? 1 : 0,
+          bytes: this.closeOutcome === 'answered' ? 100 : 0,
+        });
+        if (this.history.length > 50) this.history.shift();
+      }
+      this._open = v;
+    },
+    closeOutcome,
+    skipAutoHistory,
+    nextHistoryId: initialHistory.length ? initialHistory[initialHistory.length - 1].id : 0,
+    history: initialHistory.map((h) => ({ ...h })),
+    pageLog: [...initialPageLog],
     rowPresent: initialRowPresent,
     okPresent,
     ariaSelected: 'false',
@@ -549,8 +574,9 @@ function makeDialogHarness({
   const winObj = {
     get __app() {
       return {
-        fileDlg: { requests: Array.from({ length: state.requests }), history: [], open: state.open },
-        pageLog: () => [],
+        state: 'engine-idle',
+        fileDlg: { requests: Array.from({ length: state.requests }), history: state.history, open: state.open },
+        pageLog: () => state.pageLog,
       };
     },
   };
@@ -1218,4 +1244,133 @@ test('Wave 11: welcome-flow firstIdle exits immediately before ROOM resize on bo
   );
   assert.equal(roomReads, 0, 'firstIdle must break before ROOM resize loop on exited/error state');
   assert.equal(resizeCalls, 0, 'firstIdle must not issue Emulation.setDeviceMetricsOverride after boot exit');
+});
+
+test('Wave 12: openProjectFile retries pre-open and post-open silent cancelled/refused dialogs via monotonic lastId and rejects unsettled closes', async () => {
+  const fastOpts = {
+    openRetries: 3,
+    openRetryDelayMs: 15,
+    cancelledRetryDelayMs: 5,
+    openTimeoutMs: 200,
+    openPollMs: 5,
+    confirmRetries: 2,
+    closeWaitMs: 20,
+    settleTimeoutMs: 25,
+    pollMs: 3,
+  };
+
+  // 1. Pre-open cancelled at 50-entry history cap -> monotonic lastId (50 -> 51) triggers Ctrl+O retry and succeeds
+  const cap50 = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, kind: 'open', outcome: 'answered', files: 1, bytes: 10 }));
+  const logs1 = [];
+  const h1 = makeDialogHarness({
+    initialOpen: false,
+    initialRequests: 50,
+    initialHistory: cap50,
+    onCtrlO: (s) => {
+      s.requests++;
+      if (s.ctrlOCalls === 1) {
+        s.nextHistoryId++;
+        s.history.shift();
+        s.history.push({ id: s.nextHistoryId, kind: 'open', outcome: 'cancelled', files: 0, bytes: 0 });
+      } else {
+        s.open = true;
+      }
+    },
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+  });
+  await openProjectFile(h1.guest, h1.cdp, OPEN_SAMPLE_FILE, (m) => logs1.push(m), fastOpts);
+  assert.equal(h1.state.ctrlOCalls, 2);
+  assert.match(logs1[0], /Ctrl\+O retry 1/);
+  assert.match(logs1[0], /recovered 1 cancelled dialog\(s\)/);
+
+  // 2. Post-open silent cancel after #fx-ok -> catches outcome="cancelled", retries Ctrl+O, and succeeds on dialog #2
+  const logs2 = [];
+  const h2 = makeDialogHarness({
+    initialOpen: false,
+    onCtrlO: (s) => {
+      s.requests++;
+      s.open = true;
+      s.ariaSelected = 'false';
+      s.closeOutcome = s.ctrlOCalls === 1 ? 'cancelled' : 'answered';
+    },
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+  });
+  await openProjectFile(h2.guest, h2.cdp, OPEN_SAMPLE_FILE, (m) => logs2.push(m), fastOpts);
+  assert.equal(h2.state.ctrlOCalls, 2);
+  assert.equal(h2.state.history.at(-1)?.outcome, 'answered');
+  assert.match(logs2[0], /recovered 1 cancelled dialog\(s\)/);
+
+  // 3. Repeated post-open cancelled dialogs exhausting openRetries -> throws immediately with diagnostics (no silent 240s hang)
+  const h3 = makeDialogHarness({
+    initialOpen: false,
+    closeOutcome: 'cancelled',
+    initialPageLog: ['file dialog cancelled: storage unavailable'],
+    onCtrlO: (s) => {
+      s.requests++;
+      s.open = true;
+      s.ariaSelected = 'false';
+    },
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { if (s.ariaSelected === 'true') s.open = false; },
+  });
+  await assert.rejects(
+    () => openProjectFile(h3.guest, h3.cdp, OPEN_SAMPLE_FILE, () => {}, { ...fastOpts, openRetries: 1 }),
+    (err) => {
+      assert.match(err.message, /closed with outcome "cancelled" instead of "answered"/);
+      assert.match(err.message, /storage unavailable/);
+      return true;
+    },
+  );
+  assert.equal(h3.state.ctrlOCalls, 2);
+
+  // 4. Silent close without settle() (no new history entry -> outcome "unsettled") -> throws immediately
+  const h4 = makeDialogHarness({
+    initialOpen: true,
+    skipAutoHistory: true,
+    onRowClick: (s) => { s.ariaSelected = 'true'; },
+    onOkClick: (s) => { s.open = false; },
+  });
+  await assert.rejects(
+    () => openProjectFile(h4.guest, h4.cdp, OPEN_SAMPLE_FILE, () => {}, fastOpts),
+    /closed with outcome "unsettled" instead of "answered"/,
+  );
+});
+
+test('Wave 12: file-open-demo DEMO_OPEN_DIAG_EXPR and formatDemoOpenFailureNote capture dialog, history, log lines, and windows', () => {
+  assert.equal(fileOpenDemo.name, 'file-open-demo');
+  const mockDoc = {
+    getElementById(id) {
+      if (id === 'fx-input-files') return null;
+      if (id === 'fx-status') return { textContent: 'Cancelled', dataset: { error: '1' } };
+      return null;
+    },
+  };
+  const mockWin = {
+    __app: {
+      fileDlg: {
+        open: false,
+        requests: [{ id: 1 }],
+        history: [{ id: 1, kind: 'open', outcome: 'cancelled', files: 0, bytes: 0 }],
+      },
+    },
+  };
+  const dialog = new Function('document', 'window', `return (${DEMO_OPEN_DIAG_EXPR})`)(mockDoc, mockWin);
+  assert.equal(dialog.fxOpen, false);
+  assert.equal(dialog.statusError, true);
+  assert.equal(dialog.history[0].outcome, 'cancelled');
+
+  const note = formatDemoOpenFailureNote({
+    startTitle: 'FL Studio 2026',
+    end: { state: 'engine-idle', title: 'FL Studio 2026', error: null },
+    dialog,
+    fileDlgDiag: { lines: ['file dialog cancelled: storage unavailable'] },
+    windows: [{ cls: 'TFruityLoopsMainForm', title: 'FL Studio 2026' }, { cls: 'TMissingPluginsForm', title: 'Problems loading' }],
+  });
+  assert.match(note, /startTitle="FL Studio 2026"/);
+  assert.match(note, /endTitle="FL Studio 2026"/);
+  assert.match(note, /"outcome":"cancelled"/);
+  assert.match(note, /windows=\[TFruityLoopsMainForm\("FL Studio 2026"\), TMissingPluginsForm\("Problems loading"\)\]/);
+  assert.match(note, /logLines=\["file dialog cancelled: storage unavailable"\]/);
 });

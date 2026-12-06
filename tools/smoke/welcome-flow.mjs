@@ -211,14 +211,14 @@ async function runFlow(flow, port, shots) {
   const out = { flow, error: null, state: null, standIn: null, trapped: true, hostErrors: 0, welcomeClosed: false, opened: false, elapsedMs: null, preBootBytes: null, startStalls: 0, hostErrorText: null, imageReadsAfterIdle: [], steps };
   const root = fs.mkdtempSync(path.join(repo, '.tmp-flow-'));
   const profile = path.join(root, 'profile');
-  let chrome = null, cdp = null, sess = null;
+  let chrome = null, cdp = null, sess = null, targetId = null;
   try {
     chrome = await launchChrome({ profile, extraArgs: ISOLATION });
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
     await cdp.opened;
-    const { browserContextId } = await cdp.send('Target.createBrowserContext', { disposeOnDetach: true });
-    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}`, browserContextId });
-    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
+    // Use the throwaway --user-data-dir profile's default context (real disk-backed OPFS, avoiding OTR/Incognito RAM-quota starvation)
+    await cdp.send('Browser.setPermission', { permission: { name: 'persistent-storage' }, setting: 'granted', origin: `http://127.0.0.1:${port}` });
+    ({ targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' }));
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     sess = new Session(cdp, sessionId, shots);
     await sess.send('Page.enable');
@@ -317,6 +317,7 @@ async function runFlow(flow, port, shots) {
     out.error = out.error ?? String(e?.message ?? e).slice(0, 1500);
     steps.push(`failed: ${String(e?.message ?? e).slice(0, 1200)}`);
   } finally {
+    if (cdp && targetId !== null) await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
     if (cdp) await shutdown(chrome, cdp).catch(() => {});
     else if (chrome) chrome.proc.kill('SIGKILL');
     fs.rmSync(root, { recursive: true, force: true });
