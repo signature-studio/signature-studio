@@ -172,6 +172,7 @@ import {
   collectOpenIssues,
   collectTransitiveDependents,
   countPmDecomposedComments,
+  extractPluginRunTargets,
   extractRawReferencedPaths,
   extractReferencedPaths,
   extractSingleAcceptCommand,
@@ -9105,4 +9106,208 @@ test('Wave 9A: llm-review 2000-char safe trim, contextual diff fallback, prior o
   } finally {
     fs.rmSync(tmpW9, { recursive: true, force: true });
   }
+});
+
+test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope from retired NOT_PLANNED batch and disjoint prefix-pair plugins while blocking exact/open/completed/single NOT_PLANNED re-filings', () => {
+  // extractPluginRunTargets parses quoted/unquoted plugin names, strips redirections & --scene, and drops control "Fruity Balance" when paired with another plugin
+  assert.deepEqual(
+    extractPluginRunTargets(
+      'npm run build --prefix app && node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "FL Studio Mobile" "Fruity Balance" > "$RUNNER_TEMP/plugin-run.jsonl"',
+      '内蔵インストゥルメント FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける',
+    ),
+    ['flstudiomobile'],
+  );
+  assert.deepEqual(
+    extractPluginRunTargets(
+      "node tools/plugin-run/run.mjs \"$PWD/lift/out-app/bundle/raw/ss-Oz\" --scene d 'fl-keys' 'fl-slayer' 'fl-studio-mobile' >\"$RUNNER_TEMP/out.jsonl\"",
+      '内蔵インストゥルメント 4: FL Keys・FL Slayer・FL Studio Mobile を、1 プラグイン 1 wasm で入れる',
+    ),
+    ['flkeys', 'flslayer', 'flstudiomobile'],
+  );
+  assert.deepEqual(
+    extractPluginRunTargets(
+      'node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "Fruity Balance"',
+      '内蔵エフェクト Fruity Balance を、1 プラグイン 1 wasm で起動後に届ける',
+    ),
+    ['fruitybalance'],
+  );
+  assert.deepEqual(
+    extractPluginRunTargets(
+      'node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "Fruity Balance" "Fruity Chorus"',
+      '内蔵エフェクト Fruity Balance・Fruity Chorus を、1 プラグイン 1 wasm で入れる',
+    ),
+    ['fruitybalance', 'fruitychorus'],
+  );
+  assert.deepEqual(
+    extractPluginRunTargets(
+      'node tools/plugin-run/run.mjs "FL Studio Mobile"',
+      '内蔵インストゥルメント FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける',
+    ),
+    ['flstudiomobile'],
+  );
+
+  const sharedRefs = [
+    '## 参照',
+    '- `inputs/plugin-classes.tsv`, `inputs/plugin-hooks.tsv`, `inputs/vfx-deferred.tsv`',
+    '- `tools/place-plugin-dlls.mjs`, `tools/plugin-run/run.mjs`, `tools/boot-check/boot-bundle.mjs`',
+    '- `lift/plugins/fruity-balance/plugin.tsv`, `lift/plugins/fruity-convolver/data.tsv`',
+  ].join('\n');
+  const makeSinglePluginBody = (name, slug) => [
+    `## 目的\n内蔵インストゥルメント ${name} を 1 プラグイン 1 wasm で起動後に届ける。`,
+    sharedRefs,
+    `## 対象\n- \`lift/plugins/${slug}/plugin.tsv\``,
+    '```accept',
+    `npm run build --prefix app && node tools/place-plugin-dlls.mjs && lift/target/release/ss-build engine && lift/target/release/ss-build bundle && node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "${name}" "Fruity Balance" > "$RUNNER_TEMP/plugin-run.jsonl"`,
+    '```',
+  ].join('\n\n');
+
+  const closedBatch1466 = {
+    number: 1466,
+    title: '内蔵インストゥルメント 4: FL Keys・FL Slayer・FL Studio Mobile を、1 プラグイン 1 wasm で入れる',
+    stateReason: 'NOT_PLANNED',
+    body: [
+      sharedRefs,
+      '```accept',
+      'npm run build --prefix app && node tools/place-plugin-dlls.mjs && lift/target/release/fe-build engine && lift/target/release/fe-build bundle && node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" \'fl-keys\' \'fl-slayer\' \'fl-studio-mobile\' > "$RUNNER_TEMP/plugin-run.jsonl"',
+      '```',
+    ].join('\n\n'),
+  };
+  const closedBatch1467 = {
+    number: 1467,
+    title: '内蔵インストゥルメント 5: FL Studio Mobile Rack・FPC・Fruit Kick を、1 プラグイン 1 wasm で入れる',
+    stateReason: 'NOT_PLANNED',
+    body: [
+      sharedRefs,
+      '```accept',
+      'npm run build --prefix app && node tools/place-plugin-dlls.mjs && lift/target/release/fe-build engine && lift/target/release/fe-build bundle && node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/fl-Oz" \'fl-studio-mobile-rack\' \'fpc\' \'fruit-kick\' > "$RUNNER_TEMP/plugin-run.jsonl"',
+      '```',
+    ].join('\n\n'),
+  };
+  const modernRejectedBatch = {
+    number: 1701,
+    title: '内蔵インストゥルメント 4: FL Keys・FL Slayer・FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける',
+    stateReason: 'NOT_PLANNED',
+    body: [
+      sharedRefs,
+      '```accept',
+      'npm run build --prefix app && node tools/place-plugin-dlls.mjs && lift/target/release/ss-build engine && lift/target/release/ss-build bundle && node tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "FL Keys" "FL Slayer" "FL Studio Mobile" > "$RUNNER_TEMP/plugin-run.jsonl"',
+      '```',
+    ].join('\n\n'),
+  };
+
+  const candMobile = {
+    title: '内蔵インストゥルメント FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける（本体のみ）',
+    size: 'M',
+    body: makeSinglePluginBody('FL Studio Mobile', 'fl-studio-mobile'),
+  };
+  const candMobileRack = {
+    title: '内蔵インストゥルメント FL Studio Mobile Rack を、1 プラグイン 1 wasm で起動後に届ける',
+    size: 'M',
+    body: makeSinglePluginBody('FL Studio Mobile Rack', 'fl-studio-mobile-rack'),
+  };
+
+  // Positive 1: Single-plugin FL Studio Mobile & FL Studio Mobile Rack BOTH pass against retired NOT_PLANNED 3-plugin batches #1466/#1467 AND against each other in the same plan
+  assert.equal(issueSimilarity(candMobile, closedBatch1466).isDuplicate, false);
+  assert.equal(issueSimilarity(candMobileRack, closedBatch1467).isDuplicate, false);
+  assert.equal(issueSimilarity(candMobile, candMobileRack).isDuplicate, false);
+
+  const bothAllowed = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'File remaining single-plugin G4 instruments',
+      issues: [candMobile, candMobileRack],
+    },
+    {
+      openIssues: [],
+      closedIssues: [closedBatch1466, closedBatch1467],
+    },
+  );
+  assert.equal(bothAllowed.ok, true, bothAllowed.error ?? '');
+  assert.equal(bothAllowed.issues.length, 2);
+
+  // Negative 1: Exact AND reworded re-filing of a retired pre-L-104 NOT_PLANNED 3-plugin batch (#1466) MUST STILL be rejected
+  assert.equal(issueSimilarity({ title: closedBatch1466.title, body: closedBatch1466.body }, closedBatch1466).isDuplicate, true);
+  const rewordBatchRefile = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Reworded re-filing of rejected batch #1466',
+      issues: [{
+        title: '内蔵インストゥルメント 4: FL Keys・FL Slayer・FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける',
+        size: 'L',
+        body: modernRejectedBatch.body,
+      }],
+    },
+    {
+      openIssues: [],
+      closedIssues: [closedBatch1466],
+    },
+  );
+  assert.equal(rewordBatchRefile.ok, false);
+  assert.match(rewordBatchRefile.error, /duplicates/);
+
+  // Negative 1b: A modern (non-retired, post-L-104) human-rejected NOT_PLANNED multi-plugin batch MUST STILL block single-plugin re-filings
+  assert.equal(issueSimilarity(candMobile, modernRejectedBatch).isDuplicate, true);
+  const againstModernRejectedBatch = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Attempt to re-file one plugin from modern human-rejected NOT_PLANNED batch',
+      issues: [candMobile],
+    },
+    {
+      openIssues: [],
+      closedIssues: [modernRejectedBatch],
+    },
+  );
+  assert.equal(againstModernRejectedBatch.ok, false);
+  assert.match(againstModernRejectedBatch.error, /duplicates/);
+
+  // Negative 2: Re-filing a human-rejected single-plugin NOT_PLANNED issue MUST STILL be rejected
+  const rejectedSingle = {
+    number: 1699,
+    title: '内蔵インストゥルメント FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける',
+    stateReason: 'NOT_PLANNED',
+    body: candMobile.body,
+  };
+  const singleRefile = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Attempt to re-file human-rejected single plugin',
+      issues: [candMobile],
+    },
+    {
+      openIssues: [],
+      closedIssues: [rejectedSingle],
+    },
+  );
+  assert.equal(singleRefile.ok, false);
+  assert.match(singleRefile.error, /duplicates/);
+
+  // Negative 3: Filing single-plugin FL Studio Mobile against an OPEN or COMPLETED batch #1466 MUST STILL be rejected
+  const againstOpenBatch = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Duplicate of open batch',
+      issues: [candMobile],
+    },
+    {
+      openIssues: [{ number: 1466, title: closedBatch1466.title, body: closedBatch1466.body }],
+      closedIssues: [],
+    },
+  );
+  assert.equal(againstOpenBatch.ok, false);
+  assert.match(againstOpenBatch.error, /duplicates/);
+
+  const againstCompletedBatch = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Duplicate of completed batch',
+      issues: [candMobile],
+    },
+    {
+      openIssues: [],
+      closedIssues: [{ ...closedBatch1466, stateReason: 'COMPLETED' }],
+    },
+  );
+  assert.equal(againstCompletedBatch.ok, false);
+  assert.match(againstCompletedBatch.error, /duplicates/);
 });

@@ -1193,8 +1193,119 @@ export function inferHotFiles(issue = {}) {
 }
 
 function toIssueEntry(item) {
-  if (typeof item === 'string') return { title: item, body: '' };
-  return { title: String(item?.title ?? ''), body: String(item?.body ?? '') };
+  if (typeof item === 'string') return { title: item, body: '', stateReason: null };
+  return {
+    title: String(item?.title ?? ''),
+    body: String(item?.body ?? ''),
+    stateReason: item?.stateReason ? String(item.stateReason).trim().toUpperCase() : null,
+  };
+}
+
+function tokenizeShellWords(segment = '') {
+  const s = String(segment ?? '');
+  const words = [];
+  let cur = '';
+  let hasToken = false;
+  let quote = null;
+  let escape = false;
+  let skipNextWord = false;
+  const flush = () => {
+    if (!hasToken) return;
+    if (skipNextWord) skipNextWord = false;
+    else words.push(cur);
+    cur = '';
+    hasToken = false;
+  };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escape) {
+      cur += ch;
+      hasToken = true;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escape = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    if (ch === '>' || ch === '<') {
+      // Flush any non-fd word preceding the redirection operator; drop pure fd prefix (e.g., 2>, 1>, &>)
+      if (hasToken && !/^(?:\d+|&)$/.test(cur)) flush();
+      else {
+        cur = '';
+        hasToken = false;
+      }
+      // Consume operator characters (>>, >&, <&, &>, etc.) and dup target (&1, &2)
+      let j = i + 1;
+      if (s[j] === ch) j++;
+      if (s[j] === '&') {
+        j++;
+        if (/[0-9-]/.test(s[j] ?? '')) {
+          while (j < s.length && /[0-9-]/.test(s[j])) j++;
+          i = j - 1;
+          continue;
+        }
+      }
+      // Next word is the redirection target (attached or whitespace-separated)
+      skipNextWord = true;
+      i = j - 1;
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  flush();
+  return words;
+}
+
+const normalizePluginTargetKey = (name) => String(name ?? '').trim().toLowerCase().replace(/[\s-]+/g, '');
+
+export function extractPluginRunTargets(acceptCmd = '', title = '') {
+  if (!acceptCmd) return [];
+  const found = new Set();
+  for (const seg of splitShellSegments(unwrapOuterGroup(String(acceptCmd)))) {
+    if (!seg.text.includes('tools/plugin-run/run.mjs')) continue;
+    const words = tokenizeShellWords(seg.text);
+    const scriptIdx = words.findIndex((w) => /(?:^|\/)tools\/plugin-run\/run\.mjs$/.test(w));
+    if (scriptIdx === -1) continue;
+    let skippedBundle = false;
+    for (let i = scriptIdx + 1; i < words.length; i++) {
+      const w = words[i];
+      if (w === '--scene') {
+        i++;
+        continue;
+      }
+      if (w.startsWith('--')) continue;
+      if (!skippedBundle && /[\/\\$]/.test(w)) {
+        skippedBundle = true;
+        continue;
+      }
+      const key = normalizePluginTargetKey(w);
+      if (key) found.add(key);
+    }
+  }
+  // Drop standard baseline regression control ("Fruity Balance") when paired with other target plugins
+  // unless the title itself explicitly names Fruity Balance.
+  if (found.size > 1 && found.has('fruitybalance') && !/fruity[\s-]*balance/i.test(String(title ?? ''))) {
+    found.delete('fruitybalance');
+  }
+  return [...found].sort();
 }
 
 export function extractWaveOrdinals(title = '') {
@@ -1318,8 +1429,26 @@ export function issueSimilarity(a, b) {
   const effectiveTitleScore = waveExemption ? titleScore : Math.max(titleScore, ngramDice(strippedTitleA, strippedTitleB));
   const exactNormalizedTitle = Boolean(normalizeDedupText(ea.title)) && normalizeDedupText(ea.title) === normalizeDedupText(eb.title);
   const distinctSubjects = hasDistinctTitleSubjects(ea.title, eb.title);
+  const targetsA = extractPluginRunTargets(acceptA, ea.title);
+  const targetsB = extractPluginRunTargets(acceptB, eb.title);
+  const hasBothPluginTargets = targetsA.length > 0 && targetsB.length > 0;
+  const setB = new Set(targetsB);
+  const pluginOverlapCount = hasBothPluginTargets ? targetsA.filter((t) => setB.has(t)).length : 0;
+  const disjointPluginTargets = hasBothPluginTargets && pluginOverlapCount === 0 && !exactNormalizedTitle;
+  const aNotPlanned = ea.stateReason === 'NOT_PLANNED';
+  const bNotPlanned = eb.stateReason === 'NOT_PLANNED';
+  // Narrow exemption strictly to retired pre-L-104 legacy multi-plugin NOT_PLANNED batches (e.g. #1466/#1467 bulk-closed
+  // with retired pre-L-104 naming before Project Crucible). Modern human-rejected NOT_PLANNED batches have zero
+  // LEGACY_FL_NAME_RE tokens (enforced by L-104) and STILL block single-plugin re-filing loops (L-117).
+  const isRetiredPreL104PluginBatch = (entry, targets) =>
+    entry.stateReason === 'NOT_PLANNED' && targets.length >= 2 && LEGACY_FL_NAME_RE.test(entry.body);
+  const rescopedFromNotPlannedBatch =
+    hasBothPluginTargets &&
+    !exactNormalizedTitle &&
+    ((isRetiredPreL104PluginBatch(eb, targetsB) && !aNotPlanned && targetsA.length === 1) ||
+      (isRetiredPreL104PluginBatch(ea, targetsA) && !bNotPlanned && targetsB.length === 1));
   let isDuplicate = false;
-  if (waveExemption) {
+  if (waveExemption || disjointPluginTargets || rescopedFromNotPlannedBatch) {
     isDuplicate = false;
   } else if (exactNormalizedTitle || (!distinctSubjects && effectiveTitleScore >= HIGH_TITLE_DUP_THRESHOLD)) {
     isDuplicate = true;
@@ -1466,7 +1595,7 @@ export function validatePmPlan(
     ...closedIssues
       .filter((i) => !i?.pull_request)
       .slice(0, CLOSED_DEDUP_WINDOW)
-      .map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
+      .map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? ''), stateReason: i?.stateReason ?? null })),
   ];
   const openNonPrIssues = openIssues.filter((i) => !i?.pull_request);
   const isDecomposeLink = effectiveMode === 'decompose';

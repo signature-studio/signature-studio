@@ -124,6 +124,19 @@ try {
   ok('接頭辞の外の DLL(Shared\\): missing に数えず、skipped と標準エラーに出し、exit 0',
     [rg.code, rg.out, /skipped 1/.test(rg.err)], [0, OUT(0, 0, 0, 0), true]);
 
+  // (g2) ci/plugin-builtin-prefixes.txt に入れた未抽出 Shared\*.dll(例: Shared\SG_x64.dll)は、host-extra/plugins から取り出し先と seed 先の両方へ複写する
+  const SG = Buffer.from('sg shared helper dll bytes\n');
+  const SG_OUT = 'lift/out-plugins/sg_x64.dll';
+  const SG_SEED = 'lift/out-idle1/inputs/install/sg_x64.dll';
+  const g2 = repo({
+    plugins: { vocodex: `${HEADER}\nsg_x64.dll\tShared\\SG_x64.dll\t補助\t${digest(SG)}\t${SG.length}\tnone\t\t-\n` },
+    extra: { 'Shared/SG_x64.dll': SG },
+  });
+  const rg2 = run(g2);
+  ok('一覧にある Shared\\SG_x64.dll: host-extra/plugins から取り出し先と seed 先の両方へ複写する',
+    [rg2.code, rg2.out, same(host(g2, SG_OUT), SG), same(host(g2, SG_SEED), SG)],
+    [0, OUT(1, 0, 0, 0), true, true]);
+
   // (f1) Data: 行の綴り。取り出しツリーは guest のまま(空白あり)、置き先は plugins/ の下で空白を _ にする。installer の実物の行を使う
   const f = repo({
     plugins: { edison: `${HEADER}\neffects.edison.edison_x64.dll\tPlugins\\Fruity\\Effects\\Edison\\Edison_x64.dll\t本体\t${digest(ALPHA)}\t${ALPHA.length}\tnone\t\t-\n` },

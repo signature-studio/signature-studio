@@ -14,6 +14,8 @@ import { formatFailureDiagnostics, rowPasses, scenarioPasses } from '../lib/plan
 import { ABS_LIMIT, sameRunBase } from '../lib/perf.mjs';
 import { decodePngRgba, evaluateCrashCrawl, evaluateDragResponsiveness, evaluateLedFadeCadence, formatCrashCrawlFailureLines, meanRgbOfPng, shiftedRegionDiff } from '../lib/perceptual.mjs';
 import smokeSet, { ALLOWED_MARKS } from '../scenarios/smoke/index.mjs';
+import r12, { formatProjectNotOpenedNote } from '../scenarios/regression/r12-recent-persists.mjs';
+import r15, { formatRiffFailureDetail } from '../scenarios/regression/r15-riff-machine-open.mjs';
 import r19 from '../scenarios/regression/r19-drag-responsiveness.mjs';
 import r20 from '../scenarios/regression/r20-led-fade-cadence.mjs';
 import r21 from '../scenarios/regression/r21-welcome-ui-crash-crawl.mjs';
@@ -1064,4 +1066,29 @@ test('Wave 9: formatCrashCrawlFailureLines and formatFailureDiagnostics emit bou
   assert.ok(diag.includes('notes: (showing last 8 of 12)'));
   assert.ok(diag.includes('note: step-note-11') && !diag.includes('note: step-note-0'));
   assert.ok(diag.includes('detail: console.error: CSP violation on tab-6'));
+});
+
+test('Wave 10: r15 formatRiffFailureDetail and r12 formatProjectNotOpenedNote surface window and open-dialog diagnostics', () => {
+  assert.equal(r12.name, 'recent-persists');
+  assert.equal(r15.name, 'riff-machine-open');
+  const rows = [
+    { child: false, lid: 1, cls: 'TFruityLoopsMainForm', text: 'Default', vis: true },
+    { child: false, lid: 2, cls: 'TEventEditForm', text: 'Piano roll - Pattern 1', vis: true },
+    { child: false, lid: 3, cls: 'TQuickPopupMenuWindow', text: '', vis: true },
+    { child: true, lid: 4, cls: 'TNewMenu', text: '', vis: true },
+  ];
+  const riffDiag = formatRiffFailureDetail(rows, [1, 2]);
+  assert.match(riffDiag, /newTops=\[TQuickPopupMenuWindow\("", vis=true\)\]/);
+  assert.match(riffDiag, /visibleTops=\[TFruityLoopsMainForm\("Default"\), TEventEditForm\("Piano roll - Pattern 1"\), TQuickPopupMenuWindow\(""\)\]/);
+  assert.match(formatRiffFailureDetail(rows, [1, 2, 3]), /newTops=\[none\]/);
+
+  const recentDiag = formatProjectNotOpenedNote({
+    startTitle: 'Default - Signature Studio',
+    opened: { title: 'Default - Signature Studio', state: 'engine-idle' },
+    dialog: { fxOpen: true, status: '', statusError: false, fileDlgOpen: true, fileDlgRequests: 1 },
+  });
+  assert.match(recentDiag, /startTitle="Default - Signature Studio"/);
+  assert.match(recentDiag, /endTitle="Default - Signature Studio"/);
+  assert.match(recentDiag, /state=engine-idle/);
+  assert.match(recentDiag, /"fxOpen":true/);
 });

@@ -76,6 +76,29 @@ const SCENE_DEFAULT_ROW = { dx: 235, dy: 117 };
 const SCENE_GEOMETRY = `(() => { const r = document.getElementById('desktop').getBoundingClientRect(); const g = window.__app.screen.guest; return { x: r.x, y: r.y, w: r.width, h: r.height, gw: g.width, gh: g.height }; })()`;
 const SCENE_ROOM = `(() => { const s = document.getElementById('stage').getBoundingClientRect(); return { sw: s.width, sh: s.height, iw: window.innerWidth, ih: window.innerHeight }; })()`;
 const SCENE_WINDOWS = `(async () => (await window.__app.deskDumpBase64(false)).windows)()`;
+const OPEN_BOX_EXPR = "document.getElementById('filedlg-input') ? 'filedlg' : (document.getElementById('fx-input-files') ? 'explorer' : null)";
+const FILE_DLG_REQ_COUNT_EXPR = 'window.__app?.fileDlg?.requests?.length ?? 0';
+const ENGINE_STATE_EXPR = 'window.__app?.state ?? null';
+const FILE_DLG_DIAG_EXPR =
+  "(() => { const a = window.__app; const lines = a && a.pageLog ? a.pageLog() : []; return { requests: a?.fileDlg?.requests?.length ?? null, history: a?.fileDlg?.history ?? null, open: a?.fileDlg?.open ?? null, state: a?.state ?? null, lines: lines.filter((l) => /dialog|chooser|Open|Save/.test(l)).slice(-8) }; })()";
+const FX_CRUMBS_READY_EXPR = "(() => { const c = document.getElementById('fx-crumbs'); return !!c && c.textContent.trim() !== ''; })()";
+const FX_DIALOG_STATE_EXPR =
+  "(() => { const open = Boolean(document.getElementById('fx-input-files')); const rows = Array.from(document.querySelectorAll('#fx-list [data-name]'), (r) => ({ name: r.getAttribute('data-name'), ariaSelected: r.getAttribute('aria-selected') })); const statusEl = document.getElementById('fx-status'); const status = (statusEl?.textContent ?? '').trim(); const statusError = statusEl?.dataset?.error === '1'; return { open, rows, status, statusError }; })()";
+const FX_OK_POINT_EXPR =
+  "(() => { const e = document.getElementById('fx-ok'); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()";
+const FX_ROW_POINT_FN = `function(targetName) {
+  const e = Array.from(document.querySelectorAll('#fx-list [data-name]')).find((el) => el.getAttribute('data-name') === targetName);
+  if (!e) return null;
+  const list = document.getElementById('fx-list');
+  if (list && list.scrollHeight > list.clientHeight) {
+    const lb = list.getBoundingClientRect();
+    const rb = e.getBoundingClientRect();
+    if (rb.top < lb.top) list.scrollTop -= lb.top - rb.top;
+    else if (rb.bottom > lb.bottom) list.scrollTop += rb.bottom - lb.bottom;
+  }
+  const b = e.getBoundingClientRect();
+  return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+}`;
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -240,6 +263,253 @@ const timed = (p, ms, what) => {
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`timeout ${ms} ms: ${what}`)), ms); })]).finally(() => clearTimeout(t));
 };
 
+/** Hardened Ctrl+O -> file-open flow (aligned with tools/e2e/lib/flow.mjs openProjectFile):
+ *  multi-attempt Ctrl+O focus-slip retry guarded by fileDlg.requests.length, #fx-crumbs waitListing,
+ *  #fx-list-only scroll via static CDP Runtime.callFunctionOn (zero dynamic eval interpolation),
+ *  aria-selected="true" gate before #fx-ok, and close + late-settle verification. */
+export async function openProjectInDialog(
+  { S, ev, projectPath, ctrlO, dismissProblems, steps = [] },
+  {
+    openRetries = 2,
+    openRetryDelayMs = 5000,
+    openTimeoutMs = 40000,
+    openPollMs = 500,
+    listingTimeoutMs = 20000,
+    listingPollMs = 200,
+    listingSettleMs = 300,
+    uploadTimeoutMs = 30000,
+    uploadPollMs = 500,
+    confirmRetries = 3,
+    closeWaitMs = 3000,
+    settleTimeoutMs = 15000,
+    pollMs = 150,
+    clickDelayMs = 60,
+    clickAfterMs = 150,
+  } = {},
+) {
+  if (!fs.existsSync(projectPath)) throw new Error(`no project file ${projectPath}`);
+  await S('Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {});
+  const reqBefore = await ev(FILE_DLG_REQ_COUNT_EXPR).catch(() => 0);
+  await ctrlO();
+  steps.push('Ctrl+O');
+  const maxOpenRetries = Math.max(0, Number(openRetries) || 0);
+  const windowPollMs = Math.max(1, Number(openPollMs) || 500);
+  let box = null;
+  let openAttempts = 0;
+  let lastOpenAt = Date.now();
+  const t0 = Date.now();
+  while (!box && Date.now() - t0 < openTimeoutMs) {
+    box = await ev(OPEN_BOX_EXPR);
+    if (box) break;
+    if (openAttempts < maxOpenRetries && Date.now() - lastOpenAt >= openRetryDelayMs) {
+      lastOpenAt = Date.now();
+      const reqCount = await ev(FILE_DLG_REQ_COUNT_EXPR).catch(() => 0);
+      if (reqCount === reqBefore) {
+        const d = await dismissProblems();
+        const st = d ? null : await ev(ENGINE_STATE_EXPR).catch(() => null);
+        if (d > 0 || st === 'engine-idle') {
+          openAttempts++;
+          steps.push(d > 0 ? `the Problems box closed, Ctrl+O retry ${openAttempts}` : `Ctrl+O retry ${openAttempts} (focus-slip)`);
+          await ctrlO();
+          continue;
+        }
+      }
+    }
+    await sleep(windowPollMs);
+  }
+  if (!box) {
+    const diag = await ev(FILE_DLG_DIAG_EXPR).catch((e) => String(e?.message ?? e));
+    throw new Error(`no open box (#filedlg-input or #fx-input-files) ${Math.round(openTimeoutMs / 1000)} s after Ctrl+O: ${JSON.stringify(diag)}`);
+  }
+  const fileName = path.basename(projectPath);
+  const setFile = async (selector) => {
+    const doc = await S('DOM.getDocument', {});
+    const q = await S('DOM.querySelector', { nodeId: doc.root.nodeId, selector });
+    if (!q.nodeId) throw new Error(`${selector} is not a node`);
+    await S('DOM.setFileInputFiles', { nodeId: q.nodeId, files: [projectPath] });
+  };
+  if (box === 'filedlg') {
+    await setFile('#filedlg-input');
+    steps.push(`${fileName} given to #filedlg-input`);
+    return 'filedlg';
+  }
+  const clickPoint = async (pt) => {
+    await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y, button: 'none', buttons: 0, pointerType: 'mouse' });
+    if (clickDelayMs > 0) await sleep(clickDelayMs);
+    await S('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
+    if (clickDelayMs > 0) await sleep(clickDelayMs);
+    await S('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
+    if (clickAfterMs > 0) await sleep(clickAfterMs);
+  };
+  const readDialogState = async () => {
+    const snap = await ev(FX_DIALOG_STATE_EXPR);
+    if (!snap) return null;
+    const row = Array.isArray(snap.rows) ? snap.rows.find((r) => r.name === fileName) : null;
+    return {
+      open: Boolean(snap.open),
+      rowPresent: Boolean(row),
+      ariaSelected: row ? row.ariaSelected : null,
+      status: snap.status ?? '',
+      statusError: Boolean(snap.statusError),
+    };
+  };
+  const rowPoint = async () => {
+    const docObj = await S('Runtime.evaluate', { expression: 'document', returnByValue: false });
+    const objectId = docObj?.result?.objectId;
+    if (!objectId) return null;
+    try {
+      const r = await S('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: FX_ROW_POINT_FN,
+        arguments: [{ value: fileName }],
+        returnByValue: true,
+      });
+      if (r?.exceptionDetails) throw new Error(`evaluate: ${r.exceptionDetails.text}`);
+      return r?.result?.value ?? null;
+    } finally {
+      await S('Runtime.releaseObject', { objectId }).catch(() => {});
+    }
+  };
+  // Wait for initial folder listing (#fx-crumbs populated) before uploading/selecting
+  const listStart = Date.now();
+  while (Date.now() - listStart < listingTimeoutMs) {
+    if (await ev(FX_CRUMBS_READY_EXPR)) {
+      if (listingSettleMs > 0) await sleep(listingSettleMs);
+      break;
+    }
+    await sleep(Math.max(1, Number(listingPollMs) || 200));
+  }
+  const beforeUpload = await readDialogState();
+  if (!beforeUpload?.rowPresent) {
+    await setFile('#fx-input-files');
+    const t2 = Date.now();
+    for (;;) {
+      const st = await readDialogState();
+      if (st?.rowPresent) break;
+      if (Date.now() - t2 >= uploadTimeoutMs) {
+        throw new Error(`${fileName} is not listed in the file manager ${Math.round(uploadTimeoutMs / 1000)} s after the upload`);
+      }
+      await sleep(Math.max(1, Number(uploadPollMs) || 500));
+    }
+  }
+  const attempts = Math.max(1, Number(confirmRetries) || 1);
+  const statePollMs = Math.max(1, Number(pollMs) || 150);
+  let closed = false;
+  let usedAttempt = 0;
+  let okPressedCount = 0;
+  let lastState = null;
+  let okBaseline = null;
+  const hasFreshError = (st) => Boolean(st?.statusError) && (!okBaseline?.statusError || st.status !== okBaseline.status);
+  const waitForRow = async () => {
+    let st = await readDialogState();
+    lastState = st;
+    if (st && st.open === false) return { closed: true, state: st };
+    if (st?.rowPresent) return { closed: false, state: st };
+    const deadline = Date.now() + closeWaitMs;
+    while (Date.now() < deadline) {
+      await sleep(statePollMs);
+      st = await readDialogState();
+      lastState = st;
+      if (st && st.open === false) return { closed: true, state: st };
+      if (st?.rowPresent) break;
+    }
+    return { closed: false, state: st };
+  };
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const pre = await waitForRow();
+    if (pre.closed) {
+      closed = true;
+      break;
+    }
+    if (!pre.state?.rowPresent) continue;
+    let beforeOk = pre.state;
+    if (pre.state.ariaSelected !== 'true') {
+      const pt = await rowPoint();
+      if (!pt) {
+        const afterMissing = await readDialogState();
+        lastState = afterMissing;
+        if (afterMissing && afterMissing.open === false) {
+          closed = true;
+          break;
+        }
+        continue;
+      }
+      await clickPoint(pt);
+      beforeOk = await readDialogState();
+      lastState = beforeOk;
+      if (beforeOk && beforeOk.open === false) {
+        closed = true;
+        break;
+      }
+      if (beforeOk?.ariaSelected !== 'true') {
+        if (attempt + 1 < attempts) await sleep(statePollMs);
+        continue;
+      }
+    }
+    if (beforeOk?.ariaSelected === 'true' && !okBaseline) {
+      okBaseline = { status: beforeOk.status, statusError: Boolean(beforeOk.statusError) };
+    }
+    const okPt = await ev(FX_OK_POINT_EXPR);
+    if (!okPt) {
+      const afterMissingOk = await readDialogState();
+      lastState = afterMissingOk;
+      if (afterMissingOk && afterMissingOk.open === false) {
+        closed = true;
+        break;
+      }
+      if (attempt + 1 < attempts) await sleep(statePollMs);
+      continue;
+    }
+    await clickPoint(okPt);
+    okPressedCount++;
+    usedAttempt = attempt;
+    const deadline = Date.now() + closeWaitMs;
+    for (;;) {
+      lastState = await readDialogState();
+      if (lastState && lastState.open === false) {
+        closed = true;
+        break;
+      }
+      if (hasFreshError(lastState)) break;
+      if (Date.now() >= deadline) break;
+      await sleep(statePollMs);
+    }
+    if (closed || hasFreshError(lastState)) break;
+  }
+  let settledLate = false;
+  if (!closed && okPressedCount > 0 && lastState?.ariaSelected === 'true' && !hasFreshError(lastState)) {
+    const settleDeadline = Date.now() + Math.max(0, Number(settleTimeoutMs) || 0);
+    while (Date.now() < settleDeadline) {
+      await sleep(statePollMs);
+      lastState = await readDialogState();
+      if (lastState && lastState.open === false) {
+        closed = true;
+        settledLate = true;
+        break;
+      }
+      if (hasFreshError(lastState)) break;
+    }
+  }
+  const stillSettlingValidOpen = !closed && okPressedCount > 0 && lastState?.ariaSelected === 'true' && !hasFreshError(lastState);
+  if (!closed && !stillSettlingValidOpen) {
+    throw new Error(
+      `file manager window did not close after ${attempts} attempts (${okPressedCount} Open presses) for ${fileName}: ${JSON.stringify({
+        ariaSelected: lastState?.ariaSelected ?? null,
+        rowPresent: lastState?.rowPresent ?? null,
+        status: lastState?.status ?? '',
+        statusError: Boolean(lastState?.statusError),
+      })}`,
+    );
+  }
+  const notes = [];
+  if (openAttempts > 0) notes.push(`Ctrl+O retry ${openAttempts}`);
+  if (usedAttempt > 0) notes.push(`Open attempt ${usedAttempt + 1}`);
+  if (settledLate) notes.push('settled after answer');
+  if (stillSettlingValidOpen) notes.push('dialog still settling');
+  steps.push(`${fileName} uploaded into the file manager, chosen and Open pressed${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`);
+  return 'explorer';
+}
+
 /** the scene: Welcome closed ("No thanks", then the Default row by a double click), then scene (c) or (d) (Ctrl+O, the project given to the open box),
  *  the plug-in's wasm read awaited, one block of the output */
 async function runScene({ S, ev, scene, name, wasmRe }) {
@@ -375,55 +645,7 @@ async function runScene({ S, ev, scene, name, wasmRe }) {
     steps.push('the project is open (the title changed, the Welcome closed)');
     const dismissed = await dismissProblems();
     if (dismissed) steps.push(`the Problems box closed ${dismissed} time(s) before the scene`);
-    await ctrlO();
-    steps.push('Ctrl+O');
-    if (!fs.existsSync(scene.projectPath)) throw new Error(`no project file ${scene.projectPath}`);
-    // the open box is the page's file box (#filedlg-input), or the file manager in selection mode (#fx-input-files: the file is copied in, then chosen in the list and Open is pressed)
-    const t0 = Date.now();
-    let box = null;
-    let again = false;
-    while (!box && Date.now() - t0 < 40000) {
-      box = await ev("document.getElementById('filedlg-input') ? 'filedlg' : (document.getElementById('fx-input-files') ? 'explorer' : null)");
-      if (!box && (await dismissProblems())) {
-        steps.push('the Problems box closed, Ctrl+O again');
-        if (!again) { again = true; await ctrlO(); }
-      }
-      if (!box) await sleep(500);
-    }
-    if (!box) throw new Error('no open box (#filedlg-input or #fx-input-files) 40 s after Ctrl+O');
-    const projectPath = scene.projectPath;
-    const fileName = path.basename(projectPath);
-    const setFile = async (selector) => {
-      const doc = await S('DOM.getDocument', {});
-      const q = await S('DOM.querySelector', { nodeId: doc.root.nodeId, selector });
-      if (!q.nodeId) throw new Error(`${selector} is not a node`);
-      await S('DOM.setFileInputFiles', { nodeId: q.nodeId, files: [projectPath] });
-    };
-    const clickSelector = async (selector) => {
-      const r = await ev(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
-      if (!r) throw new Error(`no element ${selector}`);
-      await S('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y, button: 'none', buttons: 0, pointerType: 'mouse' });
-      await sleep(60);
-      await S('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'mouse' });
-      await sleep(50);
-      await S('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', buttons: 0, clickCount: 1, pointerType: 'mouse' });
-      await sleep(300);
-    };
-    if (box === 'filedlg') {
-      await setFile('#filedlg-input');
-      steps.push(`${fileName} given to #filedlg-input`);
-    } else {
-      await setFile('#fx-input-files');
-      const row = `#fx-list [data-name="${fileName}"]`;
-      const t2 = Date.now();
-      while (!(await ev(`!!document.querySelector(${JSON.stringify(row)})`))) {
-        if (Date.now() - t2 >= 30000) throw new Error(`${fileName} is not listed in the file manager 30 s after the upload`);
-        await sleep(500);
-      }
-      await clickSelector(row);
-      await clickSelector('#fx-ok');
-      steps.push(`${fileName} uploaded into the file manager, chosen and Open pressed`);
-    }
+    await openProjectInDialog({ S, ev, projectPath: scene.projectPath, ctrlO, dismissProblems, steps });
     const t1 = Date.now();
     let snap = null;
     for (;;) {

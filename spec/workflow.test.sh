@@ -852,6 +852,38 @@ ok "Wave 9: pr-review build-diff + paginated --prior-reviews wiring, llm-review 
   fi
 )" true
 
+ok "Wave 10: rust-ss-build-v2 caches all 4 lift release binaries + worker fail-safe build, x64 Shared\\*.dll pre-extraction, plugin-run dialog hardening, r15/r12 diagnostics, pm-triage plugin target dedupe" "$(
+  cache_ok=$(jq -s -r '
+    .[0] as $set | .[1] as $rew | .[2] as $dw |
+    ([$set.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v2-"))] | .[0]) as $sc |
+    ([$rew.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v2-"))] | .[0]) as $rc |
+    ([$dw.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v2-"))] | .[0]) as $dc |
+    [
+      ($sc != null and $rc != null and $dc != null),
+      ($sc.with["restore-keys"] == "rust-ss-build-v2-" and $rc.with["restore-keys"] == "rust-ss-build-v2-"),
+      ($sc.with.path == $rc.with.path),
+      ($sc.with.path | contains("lift/target/release/ss-build") and contains("lift/target/release/ss-wasmgen") and contains("lift/target/release/ss-pe") and contains("lift/target/release/ss-decode")),
+      ([ $set, $rew, $dw ] | tostring | test("rust-ss-build-(?!v2)") | not),
+      ([$rew.runs.steps[] | .run // ""] | join("\n") | contains("exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("steps.rust-cache.outputs.cache-hit") and contains("lift/target/release/ss-wasmgen") and contains("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL cargo build --release --locked --manifest-path lift/Cargo.toml"))
+    ] | all
+  ' "$T/act-setup-engine-toolchain.json" "$T/act-restore-engine-worker.json" "$T/act-deploy-worker.json")
+  pbp="$top/ci/plugin-builtin-prefixes.txt"
+  if [ "$cache_ok" = "true" ] &&
+    grep -qFx 'Shared\SG_x64.dll' "$pbp" &&
+    grep -qFx 'Shared\DirectWaveCtEngine_x64.dll' "$pbp" &&
+    grep -qFx 'Shared\REX Shared Library_x64.dll' "$pbp" &&
+    ! grep -qFx 'Shared\Reverb_x64.dll' "$pbp" &&
+    ! grep -qFx 'Shared\dsp_ippv2.dll' "$pbp" &&
+    grep -qF 'export async function openProjectInDialog' "$top/tools/plugin-run/run.mjs" &&
+    grep -qF 'formatRiffFailureDetail' "$top/tools/e2e/scenarios/regression/r15-riff-machine-open.mjs" &&
+    grep -qF 'formatProjectNotOpenedNote' "$top/tools/e2e/scenarios/regression/r12-recent-persists.mjs" &&
+    grep -qF 'export function extractPluginRunTargets' "$top/tools/harness-v2/pm-triage.mjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
@@ -862,6 +894,8 @@ if [ -d "$top/pm-work/project-bridge/node_modules" ]; then
 fi
 ok "node --test spec/perf-gate.test.mjs" "$(cd "$top" && node --test spec/perf-gate.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node --test spec/ab-gates.test.mjs" "$(cd "$top" && node --test spec/ab-gates.test.mjs >/dev/null 2>&1; echo $?)" 0
+ok "node spec/place-plugin-dlls.test.mjs" "$(cd "$top" && node spec/place-plugin-dlls.test.mjs >/dev/null 2>&1; echo $?)" 0
+ok "node spec/plugin-run.test.mjs" "$(cd "$top" && node spec/plugin-run.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node --test tools/e2e/test/*.test.mjs" "$(cd "$top" && node --test tools/e2e/test/*.test.mjs >/dev/null 2>&1; echo $?)" 0
 
 [ -e "$T/failed" ] && fail=1

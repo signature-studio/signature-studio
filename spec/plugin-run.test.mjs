@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf } = m;
+const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, openProjectInDialog } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -330,6 +330,202 @@ try {
   ok('engineStopOf: 終了の情報が無ければ、正常な戻りの停止の行が在っても null', returned === null, JSON.stringify(returned));
   const noFle = called(engineStopOf, ['[err] fle: x'], { reason: 'stopped', code: 2, message: '' });
   ok('engineStopOf: 終了の情報が在れば、fle: の行が無くても記録される', noFle !== null && JSON.stringify(noFle?.lastEngine) === JSON.stringify(['fle: x']), JSON.stringify(noFle));
+}
+
+// (j) Wave 10: hardened openProjectInDialog (Ctrl+O focus-slip retry, #fx-crumbs waitListing, static CDP Runtime.callFunctionOn row scroll, aria-selected gate before #fx-ok, dialog close/settle)
+{
+  const tmpJ = fs.mkdtempSync(path.join(ROOT, '.tmp-spec-plugin-run-dlg.'));
+  try {
+    const weirdName = 'Weird "Demo".flp';
+    const sampleFlp = path.join(tmpJ, weirdName);
+    fs.writeFileSync(sampleFlp, 'FLhd');
+    const fastOpts = {
+      openRetries: 2,
+      openRetryDelayMs: 5,
+      openTimeoutMs: 120,
+      openPollMs: 2,
+      listingTimeoutMs: 60,
+      listingPollMs: 2,
+      listingSettleMs: 0,
+      uploadTimeoutMs: 60,
+      uploadPollMs: 2,
+      confirmRetries: 3,
+      closeWaitMs: 15,
+      settleTimeoutMs: 25,
+      pollMs: 2,
+      clickDelayMs: 0,
+      clickAfterMs: 0,
+    };
+    const makeHarness = ({
+      initialOpen = false,
+      crumbsAfter = 2,
+      onCtrlO = () => {},
+      onRowClick = () => {},
+      onOkClick = () => {},
+      initialStatus = '',
+      initialStatusError = false,
+    } = {}) => {
+      const state = {
+        open: initialOpen,
+        requests: 0,
+        ctrlOCalls: 0,
+        crumbsReads: 0,
+        uploaded: [],
+        rowPresent: false,
+        ariaSelected: 'false',
+        rowClicks: 0,
+        okClicks: 0,
+        rowPointArgs: [],
+        evalExprs: [],
+        released: 0,
+        status: initialStatus,
+        statusError: initialStatusError,
+      };
+      const S = async (method, params = {}) => {
+        if (method === 'Page.setInterceptFileChooserDialog') return {};
+        if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+        if (method === 'DOM.querySelector') return { nodeId: params.selector === '#fx-input-files' ? 2 : 0 };
+        if (method === 'DOM.setFileInputFiles') {
+          state.uploaded.push(...(params.files ?? []));
+          state.rowPresent = true;
+          return {};
+        }
+        if (method === 'Runtime.evaluate' && params.returnByValue === false) {
+          return { result: { objectId: 'doc-1' } };
+        }
+        if (method === 'Runtime.releaseObject') {
+          state.released++;
+          return {};
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          const arg = params.arguments?.[0]?.value;
+          state.rowPointArgs.push(arg);
+          if (!state.rowPresent) return { result: { value: null } };
+          return { result: { value: { x: 111, y: 222 } } };
+        }
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+          if (params.x === 111 && params.y === 222) {
+            state.rowClicks++;
+            onRowClick(state);
+          } else if (params.x === 333 && params.y === 444) {
+            state.okClicks++;
+            onOkClick(state);
+          }
+          return {};
+        }
+        return {};
+      };
+      const ev = async (expr) => {
+        state.evalExprs.push(expr);
+        if (expr.includes('filedlg-input')) return state.open ? 'explorer' : null;
+        if (expr.includes('fileDlg?.requests?.length')) return state.requests;
+        if (expr.includes('window.__app?.state')) return 'engine-idle';
+        if (expr.includes('fx-crumbs')) {
+          state.crumbsReads++;
+          return state.crumbsReads >= crumbsAfter;
+        }
+        if (expr.includes('fx-status')) {
+          return {
+            open: state.open,
+            rows: state.rowPresent ? [{ name: weirdName, ariaSelected: state.ariaSelected }] : [],
+            status: state.status,
+            statusError: state.statusError,
+          };
+        }
+        if (expr.includes("getElementById('fx-ok')")) return state.open ? { x: 333, y: 444 } : null;
+        if (expr.includes('pageLog')) return { requests: state.requests, state: 'engine-idle' };
+        return null;
+      };
+      const ctrlO = async () => {
+        state.ctrlOCalls++;
+        onCtrlO(state);
+      };
+      const dismissProblems = async () => 0;
+      return { state, S, ev, ctrlO, dismissProblems };
+    };
+
+    // j1: Focus-slip Ctrl+O retry + listing wait + row click retry (never presses #fx-ok until aria-selected="true") + zero dynamic eval interpolation of filename
+    const h1 = makeHarness({
+      initialOpen: false,
+      crumbsAfter: 2,
+      onCtrlO: (s) => {
+        if (s.ctrlOCalls >= 2) { s.open = true; s.requests++; }
+      },
+      onRowClick: (s) => {
+        if (s.rowClicks >= 2) s.ariaSelected = 'true';
+      },
+      onOkClick: (s) => {
+        if (s.ariaSelected === 'true') s.open = false;
+      },
+    });
+    const steps1 = [];
+    const box1 = await openProjectInDialog(
+      { S: h1.S, ev: h1.ev, projectPath: sampleFlp, ctrlO: h1.ctrlO, dismissProblems: h1.dismissProblems, steps: steps1 },
+      fastOpts,
+    );
+    ok('openProjectInDialog: focus-slip retry + crumbs wait + aria-selected gate + close succeeds',
+      box1 === 'explorer' && h1.state.ctrlOCalls === 2 && h1.state.crumbsReads >= 2 && h1.state.rowClicks === 2 && h1.state.okClicks === 1 && h1.state.released >= 2,
+      JSON.stringify({ box1, ctrlO: h1.state.ctrlOCalls, crumbs: h1.state.crumbsReads, rowClicks: h1.state.rowClicks, okClicks: h1.state.okClicks, released: h1.state.released }));
+    ok('openProjectInDialog: passes filename strictly via Runtime.callFunctionOn args (zero eval interpolation)',
+      h1.state.rowPointArgs.every((a) => a === weirdName) && h1.state.evalExprs.every((e) => !e.includes(weirdName)),
+      JSON.stringify(h1.state.rowPointArgs));
+    ok('openProjectInDialog: step notes record Ctrl+O retry and Open attempt',
+      steps1.some((s) => s.includes('Ctrl+O retry 1')) && steps1.some((s) => s.includes('Open attempt 2')),
+      JSON.stringify(steps1));
+
+    // j2: Never clicks #fx-ok when row never becomes aria-selected="true" and throws diagnostic error
+    const h2 = makeHarness({ initialOpen: true, crumbsAfter: 1 });
+    let err2 = null;
+    try {
+      await openProjectInDialog(
+        { S: h2.S, ev: h2.ev, projectPath: sampleFlp, ctrlO: h2.ctrlO, dismissProblems: h2.dismissProblems, steps: [] },
+        fastOpts,
+      );
+    } catch (e) {
+      err2 = String(e?.message ?? e);
+    }
+    ok('openProjectInDialog: never presses #fx-ok when aria-selected stays false and reports diagnostics',
+      err2 !== null && h2.state.okClicks === 0 && /0 Open presses/.test(err2) && /"ariaSelected":"false"/.test(err2),
+      JSON.stringify({ err2, okClicks: h2.state.okClicks }));
+
+    // j3: Fails fast on fresh statusError after #fx-ok
+    const h3 = makeHarness({
+      initialOpen: true,
+      crumbsAfter: 1,
+      onRowClick: (s) => { s.ariaSelected = 'true'; },
+      onOkClick: (s) => { s.status = 'Could not read project'; s.statusError = true; },
+    });
+    let err3 = null;
+    try {
+      await openProjectInDialog(
+        { S: h3.S, ev: h3.ev, projectPath: sampleFlp, ctrlO: h3.ctrlO, dismissProblems: h3.dismissProblems, steps: [] },
+        fastOpts,
+      );
+    } catch (e) {
+      err3 = String(e?.message ?? e);
+    }
+    ok('openProjectInDialog: fails fast on fresh #fx-status error after first Open press',
+      err3 !== null && h3.state.okClicks === 1 && /"statusError":true/.test(err3) && /Could not read project/.test(err3),
+      JSON.stringify({ err3, okClicks: h3.state.okClicks }));
+
+    // j4: Allows slow valid open past settleTimeoutMs when selected with no fresh error
+    const h4 = makeHarness({
+      initialOpen: true,
+      crumbsAfter: 1,
+      onRowClick: (s) => { s.ariaSelected = 'true'; },
+      onOkClick: () => {},
+    });
+    const steps4 = [];
+    const box4 = await openProjectInDialog(
+      { S: h4.S, ev: h4.ev, projectPath: sampleFlp, ctrlO: h4.ctrlO, dismissProblems: h4.dismissProblems, steps: steps4 },
+      fastOpts,
+    );
+    ok('openProjectInDialog: tolerates slow valid open past settleTimeoutMs when selected without fresh error',
+      box4 === 'explorer' && h4.state.okClicks === 3 && steps4.some((s) => s.includes('dialog still settling')),
+      JSON.stringify({ box4, okClicks: h4.state.okClicks, steps4 }));
+  } finally {
+    fs.rmSync(tmpJ, { recursive: true, force: true });
+  }
 }
 
 console.log(failed === 0 ? 'ok   spec/plugin-run.test.mjs: 全部通った' : `FAIL spec/plugin-run.test.mjs: ${failed} 件`);
