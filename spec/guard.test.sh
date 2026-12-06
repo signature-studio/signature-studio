@@ -317,5 +317,56 @@ FAKE
   mkdir -p "$R/.git/refs/replace" && ( cd "$R" && ok "judge: blocks .git/refs/replace" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 ); rm -rf "$R/.git/refs/replace"
   : > "$R/.git/info/grafts" && ( cd "$R" && ok "judge: blocks .git/info/grafts" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")" 1 ); rm -f "$R/.git/info/grafts"
 
+  # Wave 14: guard/judge.sh runs cargo test -p ss-build on ss-build, plugins, seeds, inputs/plugin-*, and tools/plugin-layout/ changes (A/M/D), before accept
+  S=$T/ssbuild; mkdir -p "$S/lift/crates/ss-build/src" "$S/lift/plugins/demo" "$S/lift/harness/seeds" "$S/lift/runtime" "$S/inputs" "$S/tools/plugin-layout" "$T/cargo-stub"
+  cat > "$T/cargo-stub/cargo" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/cargo-calls.log"
+exit "\$(cat "$T/cargo.rc")"
+EOF
+  chmod +x "$T/cargo-stub/cargo"
+  git -C "$S" init -q .
+  git -C "$S" config user.name test; git -C "$S" config user.email test@example.invalid; git -C "$S" config commit.gpgsign false; git -C "$S" config tag.gpgSign false
+  printf '[workspace]\n' > "$S/lift/Cargo.toml"
+  printf 'int u = 0;\n' > "$S/lift/runtime/unrelated.c"
+  printf 'fn a() {}\n' > "$S/lift/crates/ss-build/src/lib.rs"
+  printf 'key\tguest\trole\n' > "$S/lift/plugins/demo/plugin.tsv"
+  printf 'guest\thost\tsha256\n' > "$S/lift/harness/seeds/vfs-seed-idle1.tsv"
+  printf 'guest\tclass\n' > "$S/inputs/plugin-classes.tsv"
+  printf 'export const x = 1;\n' > "$S/tools/plugin-layout/wave2-plugins.mjs"
+  git -C "$S" add -A && git -C "$S" commit --no-gpg-sign -q -m base
+  printf '0\n' > "$T/cargo.rc"
+
+  # Unrelated path must NOT invoke cargo test -p ss-build
+  printf 'int u = 1;\n' > "$S/lift/runtime/unrelated.c"
+  git -C "$S" add -A && git -C "$S" commit --no-gpg-sign -q -m unrelated
+  rm -f "$T/cargo-calls.log"
+  ( cd "$S" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: unrelated path skips cargo test -p ss-build" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$([ -f "$T/cargo-calls.log" ] && wc -l < "$T/cargo-calls.log" | tr -d ' ' || echo 0)" "0/0" )
+
+  # Every matched prefix triggers cargo test --locked --manifest-path lift/Cargo.toml -p ss-build
+  for matched in \
+    lift/crates/ss-build/src/lib.rs \
+    lift/plugins/demo/plugin.tsv \
+    lift/harness/seeds/vfs-seed-idle1.tsv \
+    inputs/plugin-classes.tsv \
+    tools/plugin-layout/wave2-plugins.mjs
+  do
+    printf '# edit\n' >> "$S/$matched"
+    git -C "$S" add -A && git -C "$S" commit --no-gpg-sign -q -m "edit $matched"
+    rm -f "$T/cargo-calls.log"
+    ( cd "$S" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: $matched triggers cargo test -p ss-build" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$(grep -cxF 'test --locked --manifest-path lift/Cargo.toml -p ss-build' "$T/cargo-calls.log" 2>/dev/null || echo 0)" "0/1" )
+  done
+
+  # Deletion (D in --diff-filter=AMD) of a matched path also triggers cargo test -p ss-build
+  git -C "$S" rm -q lift/plugins/demo/plugin.tsv && git -C "$S" commit --no-gpg-sign -q -m "delete plugin.tsv"
+  rm -f "$T/cargo-calls.log"
+  ( cd "$S" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: deleting lift/plugins/* triggers cargo test -p ss-build" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ok.md")/$(grep -cxF 'test --locked --manifest-path lift/Cargo.toml -p ss-build' "$T/cargo-calls.log" 2>/dev/null || echo 0)" "0/1" )
+
+  # Failing cargo test -p ss-build fails judge BEFORE accept runs
+  printf '1\n' > "$T/cargo.rc"
+  rm -f "$T/cargo-calls.log" "$T/ssbuild-accept.flag"
+  printf 'accept: touch "%s/ssbuild-accept.flag"\n' "$T" > "$T/task-ssbuild-accept.md"
+  ( cd "$S" && export ACCEPT_PATH="$T/cargo-stub:$PATH" && ok "judge: failing cargo test -p ss-build fails before accept" "$(rc bash "$g/judge.sh" HEAD~1 "$T/task-ssbuild-accept.md")/$(grep -cxF 'test --locked --manifest-path lift/Cargo.toml -p ss-build' "$T/cargo-calls.log" 2>/dev/null || echo 0)/$([ -e "$T/ssbuild-accept.flag" ] && echo ran || echo skipped)" "1/1/skipped" )
+
 [ -e "$T/failed" ] && fail=1
 exit $fail

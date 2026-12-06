@@ -48,6 +48,8 @@ check('合成: 1 回目の error は、そのまま error として出る(温か
 }, ['x', 3000]);
 check('合成: 1 回目の error が null でも state が engine-idle でなければ、失敗(error が出る)', () => composeBoot(start('error', 3000), WARMS).error.includes('cold start: state error'), true);
 check('合成: 1 回目が exited でも失敗', () => composeBoot(start('exited', 3000), WARMS).error.includes('cold start: state exited'), true);
+check('合成: 1 回目が STAND-IN なら、error に cold start: STAND-IN が出る', () => composeBoot(start('engine-idle', 17000, { standIn: true }), WARMS).error, 'cold start: STAND-IN');
+check('合成: 1 回目の state 不正は STAND-IN より先に報告される', () => composeBoot(start('exited', 3000, { standIn: true }), WARMS).error, 'cold start: state exited');
 check('合成: 1 回目と温かい 1 回目が両方失敗なら、1 回目の error が出る', () => composeBoot(start('error', 3000, { error: 'x' }), [start('error', 2000, { error: 'y' }), WARM, WARM]).error, 'x');
 check('合成: 1 回目は正常で、温かい 1 回(2 回目)が失敗すれば、その error が出る', () => composeBoot(COLD, [WARM, start('error', 2000, { error: 'y' }), WARM]).error, 'y');
 check('合成: 温かい 1 回(3 回目)が idle でなければ、その state の error(中央値は正常でも)', () => composeBoot(COLD, [WARM, WARM, start('error', 2000)]).error, 'warm start: state error');

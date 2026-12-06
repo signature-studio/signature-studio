@@ -172,13 +172,16 @@ try {
   ok('firstAsking: 候補が 0 本なら試さず、最後の行は null', empty.index === -1 && empty.last === null);
 }
 
-const good = { sceneKind: 'c', instantiated: true, processed: true, error: null };
-ok('passes: 場面 (c) で instantiated と processed が true、error が null なら通る', called(passes, good) === true);
+const good = { sceneKind: 'c', instantiated: true, processed: true, error: null, engineStop: null };
+ok('passes: 場面 (c) で instantiated と processed が true、error と engineStop が null なら通る', called(passes, good) === true);
 ok('passes: 場面 (d) で、同じ条件なら通る', called(passes, { ...good, sceneKind: 'd' }) === true);
+ok('passes: engineStop が未定義なら落ちる', called(passes, { ...good, engineStop: undefined }) === false);
+ok('passes: engineStop が非 null なら落ちる', called(passes, { ...good, engineStop: { exit: { reason: 'exited', code: 134 } } }) === false);
 ok('passes: instantiated が false なら落ちる', called(passes, { ...good, instantiated: false }) === false);
 ok('passes: processed が false なら落ちる', called(passes, { ...good, processed: false }) === false);
 ok('passes: error が文字列なら落ちる', called(passes, { ...good, error: 'x' }) === false);
 ok('passes: sceneKind が null なら落ちる', called(passes, { ...good, sceneKind: null }) === false);
+ok('passes: null 行は落ちる', called(passes, null) === false);
 
 const scene = run([ROOT, 'Fruity Balance', '--scene', 'x']);
 ok('--scene の不明な値は終了コード 64', scene.status === 64, `status ${scene.status}`);
@@ -957,6 +960,32 @@ try {
     /persistent-storage/.test(flowSrc) &&
     /Target\.closeTarget/.test(flowSrc) &&
     /--user-data-dir=\$\{profile\}/.test(cdpSrc));
+
+  // (m) Wave 14: plugin-run & welcome-flow enforce strict pass predicates on exit code and dump play-crash diagnostics
+  ok('Wave 14: tools/plugin-run/run.mjs main() enforces !passes(r) instead of r.error !== null',
+    /if \(!passes\(r\)\) ok = false;/.test(runSrc) &&
+    !/if \(r\.error !== null\) ok = false;/.test(runSrc));
+  ok('Wave 14: tools/plugin-run/run.mjs fail-capture covers !out.processed || out.engineStop !== null',
+    /if \(out\.error !== null \|\| !out\.processed \|\| out\.engineStop !== null\)/.test(runSrc));
+
+  const wf = await import(pathToFileURL(path.join(ROOT, 'tools/smoke/welcome-flow.mjs')).href);
+  const goodFlow = { flow: 'A', error: null, trapped: false, state: 'engine-idle', standIn: false, opened: true, welcomeClosed: true, startStalls: 0 };
+  ok('Wave 14: welcome-flow flowPasses accepts valid flow row', wf.flowPasses(goodFlow) === true);
+  ok('Wave 14: welcome-flow flowPasses rejects error, trapped, non-idle state, standIn, unopened, welcome open, startStalls !== 0, and null',
+    wf.flowPasses({ ...goodFlow, error: 'boom' }) === false &&
+    wf.flowPasses({ ...goodFlow, trapped: true }) === false &&
+    wf.flowPasses({ ...goodFlow, state: 'exited' }) === false &&
+    wf.flowPasses({ ...goodFlow, standIn: true }) === false &&
+    wf.flowPasses({ ...goodFlow, standIn: null }) === false &&
+    wf.flowPasses({ ...goodFlow, opened: false }) === false &&
+    wf.flowPasses({ ...goodFlow, welcomeClosed: false }) === false &&
+    wf.flowPasses({ ...goodFlow, startStalls: 1 }) === false &&
+    wf.flowPasses({ ...goodFlow, startStalls: undefined }) === false &&
+    wf.flowPasses(null) === false);
+  const stdoutPos = flowSrc.indexOf("for (const r of results) process.stdout.write(JSON.stringify(r) + '\\n');");
+  const exitPos = flowSrc.indexOf('if (results.length !== 4 || !results.every(flowPasses)) process.exitCode = 1;');
+  ok('Wave 14: welcome-flow main() writes all JSONL lines before setting process.exitCode = 1 on !flowPasses',
+    stdoutPos > 0 && exitPos > stdoutPos);
 }
 
 console.log(failed === 0 ? 'ok   spec/plugin-run.test.mjs: 全部通った' : `FAIL spec/plugin-run.test.mjs: ${failed} 件`);

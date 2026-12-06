@@ -955,6 +955,26 @@ ok "Wave 13: prepare-worker-branch --allow-escape-sequences + allow_unchanged_pr
   fi
 )" true
 
+ok "Wave 14: plugin-run passes() + play-crash fail-capture, welcome-flow flowPasses() exit gate, boot-bundle cold STAND-IN parity, judge.sh widened ss-build regex" "$(
+  runjs="$top/tools/plugin-run/run.mjs"
+  wfjs="$top/tools/smoke/welcome-flow.mjs"
+  bbjs="$top/tools/boot-check/boot-bundle.mjs"
+  jdg="$top/guard/judge.sh"
+  if grep -qF 'r.engineStop === null' "$runjs" &&
+    grep -qF 'if (!passes(r)) ok = false;' "$runjs" &&
+    ! grep -qF 'if (r.error !== null) ok = false;' "$runjs" &&
+    grep -qF 'if (out.error !== null || !out.processed || out.engineStop !== null)' "$runjs" &&
+    grep -qF 'export const flowPasses = (r) =>' "$wfjs" &&
+    grep -qF 'r.startStalls === 0' "$wfjs" &&
+    grep -qF 'if (results.length !== 4 || !results.every(flowPasses)) process.exitCode = 1;' "$wfjs" &&
+    grep -qF "cold.standIn === true ? 'cold start: STAND-IN' : null" "$bbjs" &&
+    grep -qF "'^(lift/crates/ss-build/|lift/plugins/|lift/harness/seeds/|inputs/plugin-|tools/plugin-layout/)'" "$jdg"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
@@ -967,6 +987,7 @@ ok "node --test spec/perf-gate.test.mjs" "$(cd "$top" && node --test spec/perf-g
 ok "node --test spec/ab-gates.test.mjs" "$(cd "$top" && node --test spec/ab-gates.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node spec/place-plugin-dlls.test.mjs" "$(cd "$top" && node spec/place-plugin-dlls.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node spec/plugin-run.test.mjs" "$(cd "$top" && node spec/plugin-run.test.mjs >/dev/null 2>&1; echo $?)" 0
+ok "node spec/boot-bundle.test.mjs" "$(cd "$top" && node spec/boot-bundle.test.mjs >/dev/null 2>&1; echo $?)" 0
 ok "node --test tools/e2e/test/*.test.mjs" "$(cd "$top" && node --test tools/e2e/test/*.test.mjs >/dev/null 2>&1; echo $?)" 0
 
 [ -e "$T/failed" ] && fail=1

@@ -2,7 +2,7 @@
 // Each flow is a start of the bundle of its own (a new Chrome profile, a new engine), at DPR 1 in the room of 1836 x 1056 CSS px (the stage, as tools/p2-frames does), and begins at the engine's first idle.
 // Usage: node tools/smoke/welcome-flow.mjs <absolute path to the bundle directory raw/<name>> [--shots <directory>] > flow.jsonl   (needs app/node_modules and app/dist, as boot-bundle.mjs does).
 //   --shots DIR (a test aid): a PNG of the page at the points of each flow is written to DIR (the directory is made; nothing is removed).
-// Exit 0 when the four flows ran (stdout: four lines, one per flow, in the order A, B, C, D; nothing else goes to stdout), 1 when the tool itself failed, 2 when no bundle directory is given.
+// Exit 0 only when all four flows ran and pass flowPasses(r) (stdout: four lines, one per flow, in the order A, B, C, D; nothing else goes to stdout), 1 when any flow fails flowPasses(r) or the tool itself fails, 2 when no bundle directory is given.
 // The flows (after the first idle; the usage-data box is drawn in the picture over the Welcome window, not in the window list):
 //   A: "No thanks" of the box, then the Default row (in the start list, scrolled to its top and 3 notches down) is double-clicked; the project is open when the title has changed and the engine is idle again.
 //   B: Escape (the Welcome window is closed; the project opens when the title has changed).
@@ -150,6 +150,17 @@ async function untilIdle(sess, cond, ms) {
     await sleep(POLL_MS);
   }
 }
+
+/** a flow result passes (matching tools/harness-v2/verify-engine-bundle.sh plus standIn === false) */
+export const flowPasses = (r) =>
+  r !== null && typeof r === 'object' &&
+  r.error === null &&
+  r.trapped === false &&
+  r.state === 'engine-idle' &&
+  r.standIn === false &&
+  r.opened === true &&
+  r.welcomeClosed === true &&
+  r.startStalls === 0;
 
 /** formats a non-idle boot failure before the first idle with exit info and bounded engineLog/pageLog tails */
 export function formatBootFailureDetail(state, errText, diag) {
@@ -356,6 +367,7 @@ async function main() {
   }
   for (const r of results) process.stdout.write(JSON.stringify(r) + '\n');
   log('loadavg', os.loadavg(), 'nproc', os.availableParallelism());
+  if (results.length !== 4 || !results.every(flowPasses)) process.exitCode = 1;
 }
 
 // the flows run when this file is the program
