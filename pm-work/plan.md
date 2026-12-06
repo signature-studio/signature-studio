@@ -20,7 +20,7 @@
 | C-1 | HiDPI に対応しておらず、画面がぼやける | P2 | survey-c1-hidpi | **基本実装済み（`#1347`・`#1593` クローズ、Tier-1 `r01` DPR 1/2 稼働中。再実装起票不要／最終受理の DPR 1.5・P3 確認は `#1609` 完了後）** |
 | C-2 | 画面の描画が音声処理を圧迫する。Worker 分離は完了していないのか | P3(最優先)、P2 | survey-c2-worker-split | **Worker 分離は実装済み（`ss-engine`/`ss-render`/`AudioWorklet`）／P3・P2 性能目標は `#1609`・`#1610`（Open）で進行中（重複起票不要）** |
 | C-3 | 言語パック・テーマ・プロジェクトテンプレートなど、FL Studio 自体が必要とする物が揃っていない | P1、機能 | survey-c3-fl-resources | **配信基盤・テーマ・テンプレート・デモ曲は実装済み（`#1395` クローズ、`r10`/`r03` 稼働中、run `47363950773` で `r11` のドイツ語切替後リロードもエンジン停止なし確認済み。残件は `r11` の英語固定 `/^Language/` 照合修正・Browser コンソールエラー確認と差分 0 確認）** |
-| C-4 | 内蔵のエフェクトとインストゥルメントが 1 つも無い(目標は約 141。L-034) | P1、P3 | survey-c4-builtin-plugins | **基盤・1 プラグイン 1 wasm 完了（エフェクト 29 件・インストゥルメント 1 件・補助 4 件着地）／第 1 段は `#1599`・`#1604`・`#1605`（Open）。残りエフェクト 44 件・インストゥルメント 32 件を 5〜6 件単位の非重複バッチ（`B1`〜`B6`・`G1`〜`G5` 等）へ分割済みで即時並列起票可能** |
+| C-4 | 内蔵のエフェクトとインストゥルメントが 1 つも無い(目標は約 141。L-034) | P1、P3 | survey-c4-builtin-plugins | **基盤・1 プラグイン 1 wasm 完了（エフェクト 29 件・インストゥルメント 1 件・補助 4 件着地）／第 1 段は `#1599`・`#1604`・`#1605`（Open）。残りエフェクト 44 件・インストゥルメント 32 件を棚卸し区分（`B1`〜`B6`・`G1`〜`G5` 等）として整理済み。起票は 1 プラグイン = 1 `M` タスクで独立・並列起票する（複数プラグインバッチ起票は禁止）** |
 | C-5 | Serum 2・OTT など、多数の外部プラグインが無い | P3 | survey-c5-external-plugins | **調査・単体ホスト検証完了（`#1336`〜`#1338`・`#1569`・`#1572`・`#1576` クローズ）／FL ゲスト統合は `#1598`（Open）で進行中（重複起票不要）** |
 | C-6 | Tempo・Song Position・Pattern Selector などトップバーのコンテキストメニューが機能しない | P2 | survey-c6-topbar-menus | **実装済み（`#1346`・`#1311` クローズ、Tier-1 `r16-topbar-menu-value` 稼働中。新規実装起票不要）** |
 
@@ -87,21 +87,21 @@
   - 基盤完了: `lift/crates/ss-build/src/plugins.rs` による `lift/plugins/<name>/plugin.tsv` テーブル・Plugin database `.nfo` 自動生成（`#1484`・`#1535` クローズ、`smoke/plugin-database-*`・`smoke/plugin-manager-opens` は `expectFail: null`）、1 プラグイン 1 wasm 分離（`xmod/*.wasm`、`app/src/engine/xmod.ts`）＋起動後遅延取得（`manifest.lazy`、`#1570`・`#1574`・`#1577` クローズ）、イメージ領域拡張（`GLOBAL_BASE = 0x4800_0000`、`RM_MAX = 512`、`#1573` クローズ）、`ci/plugin-builtin-prefixes.txt`＋`tools/place-plugin-dlls.mjs`＋`plugin-builtin-*` R2 キャッシュ整備済み。
   - `main` 着地済み（`lift/plugins/` 33 ディレクトリ＋`lift/harness/b2d2/modules.tsv` の `fruity_delay2_x64.dll`）: エフェクト本体 29 件、インストゥルメント本体 1 件（`sytrus`）、補助・共通 4 件（`ilsvg`・`lameenc`・`plugin-manager`・`reverb`）。
   - 進行中の Open Issue: `#1599`（`FLEX_x64.dll`、Open）、`#1604`（内蔵インストゥルメント第 1 段 16 件、`#1599` 待ち・Open）、`#1605`（内蔵エフェクト第 1 段 16 件、Open）。
-  - **未着手・即時並列起票可能な非重複バッチ一覧（`inputs/plugin-classes.tsv` と `inputs/vfx-deferred.tsv` に基づく 2026-12-05 実査済み。各バッチは `lift/plugins/<slug>/plugin.tsv` のみ追加し共有ホットファイル変更ゼロ。参照先: `lift/plugins/sytrus/plugin.tsv`・`inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`・`tools/place-plugin-dlls.mjs`・`tools/plugin-run/run.mjs`・`tools/boot-check/boot-bundle.mjs`・`tools/smoke/welcome-flow.mjs`）**:
-    - **C-4 内蔵エフェクト 残り 44 件の内訳（着地済み 29 件・`#1605` 16 件・OpenGL VFX `zgameeditor-visualizer` 除く）**:
-      - **エフェクト B1（5 件、クリーン・即時並列可）**: `fruity-db-meter`・`gross-beat`・`hardcore`・`hyper-chorus`・`low-lifter`
-      - **エフェクト B2（5 件、クリーン・即時並列可）**: `luxeverb`・`maximus`・`multiband-delay`・`newtime`・`newtone`
-      - **エフェクト B3（6 件、クリーン・即時並列可）**: `pitch-shifter`・`pitcher`・`razer-chroma`・`soundgoodizer`・`spreader`・`transient-processor`
-      - **エフェクト B4（5 件、クリーン・即時並列可）**: `edison`・`transmitter`・`transporter`・`tuner`・`vintage-chorus`
-      - **エフェクト B5（5 件、クリーン・即時並列可）**: `vintage-phaser`・`vocodex`・`wave-candy`・`vfx-color-mapper`・`vfx-envelope`
-      - **エフェクト B6（5 件、クリーン・即時並列可）**: `vfx-key-mapper`・`vfx-keyboard-splitter`・`vfx-level-scaler`・`vfx-script`・`vfx-sequencer`
-      - **エフェクト個別追跡（13 件）**: `patcher`（1 件、Effects/Generators 共通・単独タスク）、`fruity-delay-3`（1 件、補助 `engine_x64.dll` が `inputs/vfx-deferred.tsv` の `opengl32.dll` import 対象）、`fruity-wrapper`（1 件、`#1598` で追跡）、除外 10 件修正（`control-surface`・`distructor` は `#1660` で追跡中。残り 8 件 `frequency-splitter`・`fruity-bass-boost`・`fruity-big-clock`・`fruity-html-notebook`・`fruity-lsd`・`fruity-notebook`・`fruity-parametric-eq-2`・`fruity-peak-controller` は旧 `#1546` が未着地のまま `NOT_PLANNED` クローズ済みのため、現行 `HEAD` 実コードを読み取り専用で確認のうえ原因修正＋追加タスクを起票可能）。
-    - **C-4 内蔵インストゥルメント 残り 32 件の内訳（着地済み `sytrus` 1 件・`#1604` 16 件・`#1599` `flex` 1 件・`#1598` `fruity-wrapper` 1 件除く）**:
-      - **インストゥルメント G1（5 件、クリーン・即時並列可）**: `fruity-granulizer`・`fruity-keyboard-controller`・`fruity-slicer`・`fruity-video-player`・`fruity-voltage-controller`
-      - **インストゥルメント G2（6 件、クリーン・即時並列可）**: `gms`・`harmless`・`harmor`・`midi-out`・`minisynth`・`morphine`
-      - **インストゥルメント G3（5 件、クリーン・即時並列可）**: `ogun`・`plucked`・`poizone`・`sakura`・`sawer`
-      - **インストゥルメント G4（6 件、クリーン・即時並列可）**: `autogun`・`fl-studio-mobile`・`fl-studio-mobile-rack`・`rewired`・`simsynth`・`slicex`
-      - **インストゥルメント G5（5 件、クリーン・即時並列可）**: `soundfont-player`・`toxic-biohazard`・`wasp`・`wasp-xt`・`wave-traveller`
+  - **未着手・即時並列起票可能な非重複プラグイン棚卸し一覧（`inputs/plugin-classes.tsv` と `inputs/vfx-deferred.tsv` に基づく実査済み。以下の `B1`〜`B6`・`G1`〜`G5` は棚卸し上の分類見出しでありバッチタスク単位ではない。C-4 内蔵プラグインの起票は `agent-v2.yml` の 70 分 `agent` ステップ枠内完走（run `47654657543` `#1683`・run `47654656998` `#1684` で 4 プラグインバッチが 70 分超過した実測に基づく）と 60 並列ランナー活用（L-117・L-118）のため、必ず 1 プラグイン = 1 `M` タスクとして独立起票する。各タスクは `lift/plugins/<slug>/plugin.tsv` のみ追加し共有ホットファイル変更ゼロ。参照先: `lift/plugins/sytrus/plugin.tsv`・`inputs/plugin-classes.tsv`・`inputs/plugin-hooks.tsv`・`tools/place-plugin-dlls.mjs`・`tools/plugin-run/run.mjs`・`tools/boot-check/boot-bundle.mjs`・`tools/smoke/welcome-flow.mjs`）**:
+    - **C-4 内蔵エフェクト 残り 44 件の内訳（着地済み 29 件・`#1605` 16 件・OpenGL VFX `zgameeditor-visualizer` 除く。各プラグインを 1 件ずつ独立 `M` タスクで起票）**:
+      - **エフェクト棚卸し区分 B1（5 件・各 1 件を独立 `M` タスクで起票）**: `fruity-db-meter`・`gross-beat`・`hardcore`・`hyper-chorus`・`low-lifter`
+      - **エフェクト棚卸し区分 B2（5 件・各 1 件を独立 `M` タスクで起票）**: `luxeverb`・`maximus`・`multiband-delay`・`newtime`・`newtone`
+      - **エフェクト棚卸し区分 B3（6 件・各 1 件を独立 `M` タスクで起票）**: `pitch-shifter`・`pitcher`・`razer-chroma`・`soundgoodizer`・`spreader`・`transient-processor`
+      - **エフェクト棚卸し区分 B4（5 件・各 1 件を独立 `M` タスクで起票）**: `edison`・`transmitter`・`transporter`・`tuner`・`vintage-chorus`
+      - **エフェクト棚卸し区分 B5（5 件・各 1 件を独立 `M` タスクで起票）**: `vintage-phaser`・`vocodex`・`wave-candy`・`vfx-color-mapper`・`vfx-envelope`
+      - **エフェクト棚卸し区分 B6（5 件・各 1 件を独立 `M` タスクで起票）**: `vfx-key-mapper`・`vfx-keyboard-splitter`・`vfx-level-scaler`・`vfx-script`・`vfx-sequencer`
+      - **エフェクト個別追跡（13 件）**: `patcher`（1 件、Effects/Generators 共通・単独タスク）、`fruity-delay-3`（1 件、補助 `engine_x64.dll` が `inputs/vfx-deferred.tsv` の `opengl32.dll` import 対象）、`fruity-wrapper`（1 件、`#1598` で追跡）、除外 10 件修正（`control-surface`・`distructor` は `#1660` で追跡中。残り 8 件 `frequency-splitter`・`fruity-bass-boost`・`fruity-big-clock`・`fruity-html-notebook`・`fruity-lsd`・`fruity-notebook`・`fruity-parametric-eq-2`・`fruity-peak-controller` は旧 `#1546` が未着地のまま `NOT_PLANNED` クローズ済みのため、現行 `HEAD` 実コードを読み取り専用で確認のうえ原因修正＋追加タスクを 1 プラグインずつ起票可能）。
+    - **C-4 内蔵インストゥルメント 残り 32 件の内訳（着地済み `sytrus` 1 件・`#1604` 16 件・`#1599` `flex` 1 件・`#1598` `fruity-wrapper` 1 件除く。各プラグインを 1 件ずつ独立 `M` タスクで起票）**:
+      - **インストゥルメント棚卸し区分 G1（5 件・各 1 件を独立 `M` タスクで起票）**: `fruity-granulizer`・`fruity-keyboard-controller`・`fruity-slicer`・`fruity-video-player`・`fruity-voltage-controller`
+      - **インストゥルメント棚卸し区分 G2（6 件・各 1 件を独立 `M` タスクで起票）**: `gms`・`harmless`・`harmor`・`midi-out`・`minisynth`・`morphine`
+      - **インストゥルメント棚卸し区分 G3（5 件・各 1 件を独立 `M` タスクで起票）**: `ogun`・`plucked`・`poizone`・`sakura`・`sawer`
+      - **インストゥルメント棚卸し区分 G4（6 件・各 1 件を独立 `M` タスクで起票）**: `autogun`・`fl-studio-mobile`・`fl-studio-mobile-rack`・`rewired`・`simsynth`・`slicex`
+      - **インストゥルメント棚卸し区分 G5（5 件・各 1 件を独立 `M` タスクで起票）**: `soundfont-player`・`toxic-biohazard`・`wasp`・`wasp-xt`・`wave-traveller`
       - **インストゥルメント個別追跡（5 件）**: OpenGL 補助 DLL 4 件（`fruity-slicer-2`・`kepler`・`kepler-exo`・`transistor-bass`、`inputs/vfx-deferred.tsv` に記録済み）、`patcher`（1 件、エフェクト側と重複させず単独タスクで追跡）。
   - **独立 E2E 網羅トラック（L-082・L-118。優先順位は C-1〜C-6 の製品実装より後ろ。`topbar.tsv`・`audio.tsv` は未網羅 0 件のため除外。残り未網羅 45 件のうち単独起票対象外の `page.tsv` 1 件を除く 44 件を領域単位へ集約し、1〜4 行の細切れ起票および `.tsv` の `not covered` 理由文書き換えのみの起票を禁止。共有ホットファイル変更ゼロ、`tools/e2e/test/coverage.test.mjs` 検証）**:
     - **E2E-1（Playlist 全 10 項目網羅、`tools/e2e/features/windows.tsv`）**: `windows/playlist/{tool-select,tool-draw,tool-erase,clip-move,clip-delete,track,zoom,snap,marker,range}`（10 件）を `tools/e2e/scenarios/windows/` へ追加。
@@ -207,7 +207,7 @@
 - 同じ型の作業を機械的に増やすときは、型(queue/kinds/。`mode: script`)にし、1 タスクで 30 件以上を扱う(バッチ)。lower は、1 タスク 40 関数のバッチ `lowerb-<k>`(`mode: script`)にする。
 - 型は `mode: script` だけ。`mode: script` のタスクは、本文の `run: ` の行のコマンドを、作業ジョブがスクリプトとして実行する(エージェントは動かさない)。
 - エージェントのタスクは、1 件ごとに `queue/tasks/<名前>.md` を持ち、内容が互いに異なる(指示一覧 L-038。fill が検査する)。
-- **現行 Harness V2 運用（2026-12-05 同期、`L-037`・`L-118`、`docs/HARNESS_V2.md` 参照）**: 旧 V1 の `queue/tasks/`・`driver/fill.sh`・`agent.yml`・`deploy.yml` は廃止され、GitHub Issue（種別 `Task`）・GitHub Project `#3`（`Backlog`/`Ready`/`In progress`/`In review`/`Done`）・`.github/workflows/{agent-v2,app-ci,engine-build,pr-review,pm-triage}.yml` へ移行済み。`pm-triage` は L-037・L-118 に従い `Size` を実態に合わせて `S`・`M`・`L`・`XL` の 4 段階で運用し（`S` = クラッシュ修正など焦点を絞った実コード修正、`M` = 単一プラグイン追加や領域単位の E2E 網羅、`L`/`XL` = 複数サブシステム・複数プラグインバッチ・大規模設計課題、`XS` の 2 秒雑務は起票禁止）、`validateL037Granularity` で (1) `.tsv` の `not covered` 理由文書き換えのみの事務作業、(2) 製品コードを触らない未網羅 5 件未満の E2E 細切れ切り出し、(3) 具体的な変更動詞を伴わない調査・確認のみの題名（「〇〇を確認する」「〇〇の症状と原因を突き止める」等。コード読解・存在確認・原因特定は PM エージェント自身が読み取り専用で直接実施し、具体的な実装・修正タスクのみを起票する）を機械的に拒否する。あわせて単一行の実測検証コマンドを含む ` ```accept ` ブロック 1 件と共有ホットファイル（`worker.ts`・`render-worker.ts`・`desk-gl.ts`・`ss_thread.c`・`ss_desk.c`・`plugins.rs`）の `blocked_by` 直列化を適用する。
+- **現行 Harness V2 運用（2026-12-07 同期、`L-037`・`L-118`、`docs/HARNESS_V2.md` 参照）**: 旧 V1 の `queue/tasks/`・`driver/fill.sh`・`agent.yml`・`deploy.yml` は廃止され、GitHub Issue（種別 `Task`）・GitHub Project `#3`（`Backlog`/`Ready`/`In progress`/`In review`/`Done`）・`.github/workflows/{agent-v2,app-ci,engine-build,pr-review,pm-triage}.yml` へ移行済み。`pm-triage` は L-037・L-118 に従い `Size` を実態に合わせて `S`・`M`・`L`・`XL` の 4 段階で運用し（`S` = クラッシュ修正など焦点を絞った実コード修正、`M` = C-4 内蔵プラグインの 1 プラグイン単独追加や領域単位の E2E 網羅、`L`/`XL` = C-5 VST3 ホストや M3 音声基盤など不可分な複数サブシステム・大規模設計課題のみ。C-4 内蔵プラグインは複数プラグインバッチにせず必ず 1 プラグイン = 1 `M` タスクで起票、`XS` の 2 秒雑務は起票禁止）、`validateL037Granularity` で (1) `.tsv` の `not covered` 理由文書き換えのみの事務作業、(2) 製品コードを触らない未網羅 5 件未満の E2E 細切れ切り出し、(3) 具体的な変更動詞を伴わない調査・確認のみの題名（「〇〇を確認する」「〇〇の症状と原因を突き止める」等。コード読解・存在確認・原因特定は PM エージェント自身が読み取り専用で直接実施し、具体的な実装・修正タスクのみを起票する）を機械的に拒否する。あわせて単一行の実測検証コマンドを含む ` ```accept ` ブロック 1 件と共有ホットファイル（`worker.ts`・`render-worker.ts`・`desk-gl.ts`・`ss_thread.c`・`ss_desk.c`・`plugins.rs`）の `blocked_by` 直列化を適用する。
 
 ## ③ 着手の順と時期
 
@@ -218,7 +218,7 @@
   - feat-c1-hidpi(C-1。P2)と feat-c6-popup-menus(C-6。P2)。
   - feat-delivery-lazy-load(L-035。P1 とサイズ)。最初の 1 件は Fruity Balance(survey-c4 の実測で、3 件のうち最小の 3,718,656 B)。
   - feat-c3-resources-seed(C-3。P1)。今の抽出ツリー(seed 表と同じ範囲)の中で、起動前の seed の扱いと、見つからなかったファイルの記録を実装する。
-  - C-4 と C-5 は、インストーラの一覧(inventory)と lazy-load の最初の 1 件の後に、プラグインのバッチ(型。mode: script)にする。今は作らない。
+  - C-4 と C-5 の現行 Harness V2 運用（2026-12-07 改訂、旧 2026-11-21 V1 `mode: script` バッチ案を置換）: C-4 内蔵プラグインは 1 プラグイン = 1 `M` タスクで独立・並列起票し（複数プラグインバッチにしない）、C-5 外部 VST3 統合は単一の設計課題（`#1598`）として追跡する。
 - 受け入れの条件: 機能のタスクの受け入れは、各タスク(queue/tasks/feat-*.md)の本文の受け入れが正。②の受け入れの条件(案)は、その後で合わせる。
 - 時期の目安: 数字の目安は置かない。survey の受理の後、監査・受付が実装のタスクに分けて、順に足す。
 - キューの前提: 非 lower のタスク(survey・計画の課題など)は、lower より先に起動する(driver/fill.sh。指示一覧 L-036)。どちらも番号の昇順。ready は約 100 件に保つ(生成器)。新しいタスクは、実行中のジョブが 1 件終わった時の fill で起動する(推定。最大で約 1 時間。作業ジョブは 60 並列、1 件あたり約 1 時間(推定))。2026-11-21 の時点では、survey 6 件は ready の lower の後ろに並び、1 件も起動していなかった(起動の確認は、push の後の run と Issue の状態で行う)。
@@ -239,3 +239,4 @@
 - 2026-12-03(`main` `261f8e92` 実コード・Project `#3` 監査同期): L-033 の受理定義・C-1〜C-6 の受け入れ条件および過去の計測・調査記録をそのまま保持したうえで、各節に実測・実装状況と現行 Harness V2 運用を追記した。
 - 2026-12-04(`main` `118ab0f4` 実コード・GitHub GraphQL / Project `#3` 監査同期): `#1596`（PR `#1627` / `main` コミット `a1ad3ccfd`）のクローズおよびライブ GraphQL スナップショット（`tools/harness-v2/pm-triage.mjs collect-open` 確認）を反映し、Open Issue を 7 件（実行可能 `0` 件、サーキットブレーカー停止 `3` 件: `#1599`・`#1605`・`#1609`、ブロック中 `4` 件: `#1597`・`#1598`・`#1604`・`#1610`）へ更新した。既存の Open Issue とは変更ファイルが重複せず即座に `Ready` 投入可能な未着手マイルストーンは、(1) C-4 内蔵エフェクト第 2 段 16 件（`lift/plugins/<dir>/plugin.tsv` のみ、共有ファイル変更なし）、(2) C-4 内蔵インストゥルメント第 2 段 16 件（`lift/plugins/<dir>/plugin.tsv` のみ、共有ファイル変更なし）、(3) C-3 `r11-language-switch-all-7` 全 7 言語 E2E 修正・旧 `#1395` 印精査（`tools/e2e/scenarios/regression/r11-language-switch-all-7.mjs`・`tools/e2e/scenarios/regression/common.mjs`、run `47363950773` で `de` リロード停止なし確認済み）および `r14-chord-progression-start` 実動確認・旧 `#1386` 印精査（`tools/e2e/scenarios/regression/r14-chord-progression-start.mjs`・`tools/e2e/scenarios/regression/common.mjs`）。C-1 最終受理向け DPR 1.5 実測は `#1609` 完了後に追跡する。
 - 2026-12-05(`L-118` サイズ基準適正化・`XS` 細切れ起票および調査確認のみ起票の禁止): `pm-triage.mjs` の `Size` を `S`・`M`・`L`・`XL`（`S` = クラッシュ修正など焦点を絞った不具合修正、`M` = 単一プラグイン追加や領域単位の E2E 網羅、`L`/`XL` = 大規模・複数サブシステム課題、`XS` = 起票禁止）へ整理し、未網羅 0 件となった `topbar.tsv`・`audio.tsv` を E2E トラックから除外したうえで、現行 `HEAD` の残り未網羅 45 件（`windows.tsv` 37 件・`settings.tsv` 4 件・`file.tsv` 3 件・`page.tsv` 1 件）のうち単独起票対象外の `page.tsv` 1 件を除く 44 件を領域単位（最小 5 件以上）の `E2E-1`〜`E2E-4` へ集約した。C-1〜C-6 の製品実装を E2E 網羅より優先し、コード確認や原因調査は PM エージェント自身が読み取り専用で実施して具体的な修正・実装タスクのみを起票する。
+- 2026-12-07(C-4 内蔵プラグイン起票単位の 1 プラグイン = 1 `M` タスク統一): `agent-v2.yml`（`agent` ステップ `timeout-minutes: 70`）で 4 プラグインバッチの `#1683`（run `47654657543`）・`#1684`（run `47654656998`）が 70 分上限でタイムアウトした一方、単一プラグインの `#1688`（run `47654658128`）は 38 分で `judge` に到達した実測を踏まえ、`pm-work/plan.md` 全箇所（② C-4 行・B1〜B6/G1〜G5 棚卸し区分・タスクの粒度・③ 着手の順）および `pm-triage.mjs` プロンプトを「C-4 内蔵プラグインは必ず 1 プラグイン = 1 `M` タスクで独立・並列起票し、`L`/`XL` は不可分な複数サブシステム・大規模設計課題のみに限定する」方針へ統一した。

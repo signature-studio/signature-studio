@@ -9552,3 +9552,24 @@ test('Wave 14: plugin-run passes(), welcome-flow flowPasses(), and boot-bundle c
   assert.equal(composeBoot(mkStart({ state: 'exited', standIn: true }), warms).error, 'cold start: state exited');
   assert.equal(composeBoot(mkStart(), [mkStart(), mkStart({ standIn: true }), mkStart()]).error, 'warm start: STAND-IN');
 });
+
+test('Wave 15: pm-triage buildPmPrompt & buildDecomposePrompt enforce 1-plugin-per-M-Task sizing for C-4 built-in plugins', () => {
+  const pmPrompt = buildPmPrompt({ agentsMd: '', planMd: '', instructionsTail: '', snapshot: {} });
+  const decPrompt = buildDecomposePrompt({
+    agentsMd: '',
+    planMd: '',
+    instructionsTail: '',
+    snapshot: { decomposeTarget: { number: 1683, title: 'C-4 batch', body: 'body', comments: [] } },
+  });
+  for (const [label, prompt] of [['buildPmPrompt', pmPrompt], ['buildDecomposePrompt', decPrompt]]) {
+    assert.match(prompt, /1 plugin per `M` Task/, `${label} must mandate 1 plugin per M Task for C-4`);
+    assert.match(prompt, /70m `agent` step budget/, `${label} must explain the 70m agent step budget`);
+    assert.match(prompt, /NOT multi-plugin C-4 batches/, `${label} must reserve L/XL away from multi-plugin C-4 batches`);
+    assert.doesNotMatch(prompt, /`lift\/plugins\/<dir>\/plugin\.tsv` batches/, `${label} must not nudge multi-plugin batches`);
+  }
+  const planMd = fs.readFileSync(path.join(repo, 'pm-work/plan.md'), 'utf8');
+  assert.match(planMd, /1 プラグイン = 1 `M` タスク/);
+  assert.doesNotMatch(planMd, /5〜6 件単位の非重複バッチ/);
+  assert.doesNotMatch(planMd, /プラグインのバッチ\(型。mode: script\)/);
+  assert.match(planMd, /47654657543/);
+});

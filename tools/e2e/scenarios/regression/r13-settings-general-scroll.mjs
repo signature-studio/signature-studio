@@ -20,6 +20,20 @@ const SETTLE_MS = 1300;
 const MAX_ROUNDTRIP_DIFF_SHARE = 0.02;
 const MIN_SCROLL_DELTA_SHARE = 0.01;
 
+/**
+ * Moves the pointer in steps from `from` to the neutral outer Settings border `park`, then performs a 1px post-leave move on that border.
+ * Matches tools/e2e/lib/input.mjs:1303: FL Studio clears topbar hover-hint text on a follow-up mouseMoved after leaving a hovered control, whereas a single jump leaves stale hint text.
+ */
+export async function parkPointer(guest, from, park) {
+  for (const f of [0.25, 0.5, 0.75, 1]) {
+    const x = Math.round(from.x + (park.x - from.x) * f);
+    const y = Math.round(from.y + (park.y - from.y) * f);
+    await guest.move(await guest.pointAt(x, y));
+  }
+  await guest.move(await guest.pointAt(Math.max(0, park.x - 1), park.y));
+  await guest.move(await guest.pointAt(park.x, park.y));
+}
+
 export default {
   ...SCENARIO,
   async run({ guest, log }) {
@@ -48,21 +62,20 @@ export default {
       { x: Math.round(pg.ax + pg.w * 0.5), y: Math.round(pg.ay + pg.h * 0.5) },
       { x: Math.round(pg.ax + pg.w * 0.92), y: Math.round(pg.ay + pg.h * 0.5) },
     ];
-    // Park pointer on Settings' outer bottom-right border (inside rect, outside innerRect & controls) before snapshots
-    // so control hover highlights never pollute roundTripDiffShare and topbar hint text stays identical across shots.
+    // Park pointer on Settings' outer bottom-right border (inside rect, outside innerRect & controls) in multi-step moves
+    // before snapshots so control hover highlights never pollute roundTripDiffShare and FL Studio clears topbar hint text identically across shots.
     const park = { x: st.ax + st.w - 4, y: st.ay + st.h - 4 };
-    const parkPt = await guest.pointAt(park.x, park.y);
     let activeWheel = wheelCandidates[0];
 
     // Warm-up 2 notches up at y=0 top clamp (matching tools/settings-scroll/measure.mjs:368) so initial scrollbox
     // focus/highlight state is identical between `top` and `up` snapshots.
     await guest.wheel(activeWheel.x, activeWheel.y, 2, -120);
-    await guest.move(parkPt);
+    await parkPointer(guest, activeWheel, park);
     await sleep(800);
     const top = await picture(guest);
 
     await guest.wheel(activeWheel.x, activeWheel.y, NOTCHES, 120);
-    await guest.move(parkPt);
+    await parkPointer(guest, activeWheel, park);
     await sleep(SETTLE_MS);
     let down = await picture(guest);
     let scrolled = changedIn(top, down, innerRect);
@@ -71,7 +84,7 @@ export default {
     if (scrolledShare < MIN_SCROLL_DELTA_SHARE && wheelCandidates.length > 1) {
       activeWheel = wheelCandidates[1];
       await guest.wheel(activeWheel.x, activeWheel.y, NOTCHES, 120);
-      await guest.move(parkPt);
+      await parkPointer(guest, activeWheel, park);
       await sleep(SETTLE_MS);
       down = await picture(guest);
       scrolled = changedIn(top, down, innerRect);
@@ -79,7 +92,7 @@ export default {
     }
 
     await guest.wheel(activeWheel.x, activeWheel.y, UP_NOTCHES, -120);
-    await guest.move(parkPt);
+    await parkPointer(guest, activeWheel, park);
     await sleep(SETTLE_MS);
     const up = await picture(guest);
     const measured = topbarMeasuredRect(top.windows);

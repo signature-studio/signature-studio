@@ -975,6 +975,28 @@ ok "Wave 14: plugin-run passes() + play-crash fail-capture, welcome-flow flowPas
   fi
 )" true
 
+ok "Wave 15: r13 parkPointer hint stabilization (zero exclusion weakening), r15 Escape-only dismissPopups + post-settle focusDesktop + MENU_OPEN_ATTEMPTS=3, pm-triage & plan.md single-plugin M sizing for C-4" "$(
+  r13="$top/tools/e2e/scenarios/regression/r13-settings-general-scroll.mjs"
+  r15="$top/tools/e2e/scenarios/regression/r15-riff-machine-open.mjs"
+  pmjs="$top/tools/harness-v2/pm-triage.mjs"
+  plan="$top/pm-work/plan.md"
+  if grep -qF 'export async function parkPointer' "$r13" &&
+    grep -qF 'const excludedRects = measured ? [measured] : [];' "$r13" &&
+    ! grep -qF 'topbarHintRect' "$r13" &&
+    grep -qF 'export async function dismissPopups' "$r15" &&
+    grep -qF 'const MENU_OPEN_ATTEMPTS = 3;' "$r15" &&
+    grep -qF 'const clear = await dismissPopups(guest, { forceEscape: attempt > 1 });' "$r15" &&
+    grep -qF '1 plugin per `M` Task' "$pmjs" &&
+    grep -qF 'NOT multi-plugin C-4 batches' "$pmjs" &&
+    grep -qF '1 プラグイン = 1 `M` タスク' "$plan" &&
+    ! grep -qF '5〜6 件単位の非重複バッチ' "$plan" &&
+    ! grep -qF 'プラグインのバッチ(型。mode: script)' "$plan"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0
