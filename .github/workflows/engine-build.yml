@@ -94,7 +94,7 @@ jobs:
           r2-secret-key: ${{ secrets.R2_CACHE_ASSETS_SECRET_ACCESS_KEY }}
           r2-art-key-id: ${{ secrets.R2_ARTIFACT_ACCESS_KEY_ID }}
           r2-art-secret-key: ${{ secrets.R2_ARTIFACT_SECRET_ACCESS_KEY }}
-      - uses: actions/download-artifact@v7.0.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: dependabot-engine-rust-${{ needs.resolve-dependabot.outputs.head_sha }}
           path: ${{ runner.temp }}/dep-rust
