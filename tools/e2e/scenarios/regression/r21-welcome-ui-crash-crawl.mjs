@@ -34,6 +34,65 @@ async function altKey(guest, code, key, vk) {
   await sleep(40);
 }
 
+export const SETTINGS_OPEN_ATTEMPTS = 3;
+
+/** Picks a safe uncovered bottom-edge focus point on TFruityLoopsMainForm (returning null if all candidates are occluded by visible child controls or other top-level windows) to restore Win32 foreground activation without hitting menus, floating windows, or transport controls. */
+export function pickMainFocusPoint(rows = []) {
+  const main = tops(rows).find((w) => w.cls === MAIN && w.w > 24 && w.h > 24);
+  if (!main) return null;
+  const occluders = [
+    ...under(rows, main.lid),
+    ...tops(rows).filter((w) => w.lid !== main.lid),
+  ].filter((w) => w.vis && w.w > 0 && w.h > 0);
+  const candidates = [
+    { x: main.ax + main.w - 12, y: main.ay + main.h - 12 },
+    { x: main.ax + Math.round(main.w * 0.5), y: main.ay + main.h - 8 },
+    { x: main.ax + 12, y: main.ay + main.h - 12 },
+  ];
+  const uncovered = candidates.find(
+    (p) => !occluders.some((w) => p.x >= w.ax && p.x <= w.ax + w.w && p.y >= w.ay && p.y <= w.ay + w.h),
+  );
+  return uncovered ?? null;
+}
+
+/** Focuses #desktop and TFruityLoopsMainForm before pressing F10 to open Settings (TMIDIForm), retrying up to `attempts` times on slow-VM focus slips without masking engine aborts. */
+export async function openSettingsWithFocus(
+  guest,
+  {
+    notes = null,
+    attempts = SETTINGS_OPEN_ATTEMPTS,
+    settleMs = 400,
+    dismissModals = dismissBlockingModals,
+    openFn = openSettings,
+    tableFn = table,
+    sleepFn = sleep,
+  } = {},
+) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const curState = await guest.state().catch(() => null);
+    if (curState && (curState.state === 'error' || curState.state === 'exited')) return null;
+    await dismissModals(guest, { notes });
+    await guest.focusDesktop();
+    if (attempt > 1) {
+      await guest.escape();
+      if (settleMs > 0) await sleepFn(settleMs);
+    }
+    const rows = await tableFn(guest).catch(() => []);
+    const focusPt = pickMainFocusPoint(rows);
+    if (focusPt) {
+      await guest.click(focusPt.x, focusPt.y);
+      if (settleMs > 0) await sleepFn(settleMs);
+      await guest.focusDesktop();
+    }
+    const st = await openFn(guest);
+    if (st) return st;
+    if (attempt < attempts && notes) {
+      notes.push(`openSettings attempt ${attempt}/${attempts} did not open TMIDIForm; retrying`);
+    }
+  }
+  return null;
+}
+
 /** Dismisses modal dialogs (Problems loading, Confirm/Save changes, Remix, Trial, stray popups) that block project load or F10. */
 async function dismissBlockingModals(guest, { discardSave = false, notes = null } = {}) {
   let dismissed = 0;
@@ -211,15 +270,7 @@ export default {
 
       // 3. Crawl all 10 Settings tabs (F10)
       const aliveSettings = await recordStep(guest, steps, 'settings-all-10-tabs', async () => {
-        await dismissBlockingModals(guest, { notes });
-        let st = await openSettings(guest);
-        if (!st) {
-          await dismissBlockingModals(guest, { notes });
-          await guest.focusDesktop();
-          await guest.escape();
-          await sleep(400);
-          st = await openSettings(guest);
-        }
+        const st = await openSettingsWithFocus(guest, { notes });
         if (!st) {
           const openWins = tops(await table(guest).catch(() => [])).map((w) => `${w.cls}[${w.text}]`).join(', ');
           throw new Error(`Settings (TMIDIForm) did not open (top windows: ${openWins || 'none'})`);

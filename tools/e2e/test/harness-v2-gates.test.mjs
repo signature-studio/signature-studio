@@ -36,7 +36,7 @@ import r13, { parkPointer } from '../scenarios/regression/r13-settings-general-s
 import r15, { dismissPopups, formatRiffFailureDetail } from '../scenarios/regression/r15-riff-machine-open.mjs';
 import r19 from '../scenarios/regression/r19-drag-responsiveness.mjs';
 import r20 from '../scenarios/regression/r20-led-fade-cadence.mjs';
-import r21 from '../scenarios/regression/r21-welcome-ui-crash-crawl.mjs';
+import r21, { openSettingsWithFocus, pickMainFocusPoint, SETTINGS_OPEN_ATTEMPTS } from '../scenarios/regression/r21-welcome-ui-crash-crawl.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const JUDGE = path.join(here, '..', 'judge.jq');
@@ -1623,4 +1623,86 @@ test('Wave 16: flow.mjs validates openProjectFile payload (kind/files/bytes), ca
   assert.match(r12Src, /formatDemoOpenFailureNote/);
   assert.equal(r12Src.includes('formatProjectNotOpenedNote'), false);
   assert.equal(fodSrc.includes('export function formatDemoOpenFailureNote'), false);
+});
+
+test('Wave 19: r21 openSettingsWithFocus focuses TFruityLoopsMainForm on uncovered safe point before F10, retries up to 3 attempts, and aborts immediately on engine exit', async () => {
+  assert.equal(SETTINGS_OPEN_ATTEMPTS, 3);
+
+  // 1. pickMainFocusPoint avoids both visible child controls and overlapping floating top-level windows (e.g. Playlist/Piano Roll)
+  const rowsWithCornerChild = [
+    { lid: 1, child: false, vis: true, cls: 'TFruityLoopsMainForm', ax: 0, ay: 0, w: 1920, h: 1080, parent: 0 },
+    { lid: 2, child: true, vis: true, cls: 'TBottomRightPanel', ax: 1800, ay: 1000, w: 120, h: 80, parent: 1 },
+  ];
+  const pt = pickMainFocusPoint(rowsWithCornerChild);
+  assert.deepEqual(pt, { x: 960, y: 1072 });
+  const rowsWithFloatingTop = [
+    ...rowsWithCornerChild,
+    { lid: 3, child: false, vis: true, cls: 'TEventEditForm', ax: 700, ay: 900, w: 500, h: 180, parent: 0 },
+  ];
+  assert.deepEqual(pickMainFocusPoint(rowsWithFloatingTop), { x: 12, y: 1068 }, 'must avoid overlapping top-level floating windows as well as child panels');
+  const rowsAllOccluded = [
+    ...rowsWithFloatingTop,
+    { lid: 4, child: false, vis: true, cls: 'TLeftDockForm', ax: 0, ay: 900, w: 200, h: 180, parent: 0 },
+  ];
+  assert.equal(pickMainFocusPoint(rowsAllOccluded), null, 'must return null rather than clicking an occluded window when all 3 candidates are covered');
+  assert.equal(pickMainFocusPoint([]), null);
+
+  // 2. Pre-focuses main form before attempt 1, sends Escape only on retries (attempt > 1), succeeds on attempt 3
+  const events = [];
+  const notes = [];
+  let openCalls = 0;
+  const guest = {
+    async state() { return { state: 'engine-idle' }; },
+    async focusDesktop() { events.push('focusDesktop'); },
+    async escape() { events.push('escape'); },
+    async click(x, y) { events.push(`click:${x},${y}`); },
+  };
+  const st = await openSettingsWithFocus(guest, {
+    notes,
+    settleMs: 0,
+    dismissModals: async () => { events.push('dismiss'); },
+    tableFn: async () => rowsWithCornerChild,
+    sleepFn: async () => {},
+    openFn: async () => {
+      openCalls++;
+      events.push(`open:${openCalls}`);
+      return openCalls === 3 ? { lid: 99, cls: 'TMIDIForm' } : null;
+    },
+  });
+  assert.deepEqual(st, { lid: 99, cls: 'TMIDIForm' });
+  assert.equal(openCalls, 3);
+  assert.equal(events.indexOf('click:960,1072') < events.indexOf('open:1'), true, 'must focus TFruityLoopsMainForm before attempt 1');
+  assert.equal(events.filter((e) => e === 'escape').length, 2, 'must send Escape only on retries (attempts 2 and 3)');
+  assert.equal(notes.length, 2);
+
+  // 3. Aborts immediately without clicking/opening if engine already exited
+  let exitedOpenCalls = 0;
+  const exitedGuest = {
+    async state() { return { state: 'exited' }; },
+    async focusDesktop() { throw new Error('must not focus exited engine'); },
+    async escape() { throw new Error('must not escape exited engine'); },
+    async click() { throw new Error('must not click exited engine'); },
+  };
+  const stExited = await openSettingsWithFocus(exitedGuest, {
+    settleMs: 0,
+    dismissModals: async () => { throw new Error('must not dismiss on exited engine'); },
+    tableFn: async () => rowsWithCornerChild,
+    sleepFn: async () => {},
+    openFn: async () => { exitedOpenCalls++; return null; },
+  });
+  assert.equal(stExited, null);
+  assert.equal(exitedOpenCalls, 0);
+
+  // 4. Returns null cleanly after all 3 attempts fail
+  let failCalls = 0;
+  const stFail = await openSettingsWithFocus(guest, {
+    notes: [],
+    settleMs: 0,
+    dismissModals: async () => {},
+    tableFn: async () => rowsWithCornerChild,
+    sleepFn: async () => {},
+    openFn: async () => { failCalls++; return null; },
+  });
+  assert.equal(stFail, null);
+  assert.equal(failCalls, 3);
 });
