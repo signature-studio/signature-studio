@@ -3792,7 +3792,6 @@ int ss_gdi_memdc_caps(uint64_t h, uint32_t idx, int32_t *out)
 #define GDI_WHY_DRAW   "drawing with the selected pen and brush needs the rasterizer: the page gives the effect, not the pixels GDI writes"
 #define GDI_WHY_PIXEL  "this pixel transfer or read-back is not one of FillRect, PatBlt and BitBlt(SRCCOPY) between DIB sections: the conversions and the bytes GDI writes are not on the pages, and a device-dependent bitmap keeps no pixels"
 #define GDI_WHY_GLYPH  "glyph rasterization needs the font files and the rasterizer: not modelled"
-#define GDI_WHY_TEXT   "text metrics and extents need the glyph data of the font: not modelled"
 #define GDI_WHY_REGION "clip regions and region objects are not modelled: BitBlt, PatBlt and FillRect assume that no clip region exists"
 #define GDI_WHY_PAL    "the system palette and the colour matching of palettes are not on the pages for this virtual display"
 #define GDI_WHY_ORG    "the final translation origin of a memory DC is not on the page"
@@ -4690,9 +4689,312 @@ uint64_t ss_gdi_dc_font(uint64_t hdc)
 #define GDI_TEXT_STOP(Name, Why) void ss_imp_##Name(void) { if (ss_text_hook) ss_text_hook(#Name, R[1]); ss_stop(#Name, Why " (decision 0111)"); }
 GDI_TEXT_STOP(ExtTextOutW, GDI_WHY_GLYPH)
 GDI_TEXT_STOP(TextOutW, GDI_WHY_GLYPH)
-GDI_TEXT_STOP(GetTextMetricsW, GDI_WHY_TEXT)
-GDI_TEXT_STOP(GetTextExtentPoint32W, GDI_WHY_TEXT)
-GDI_TEXT_STOP(GetTextExtentPointW, GDI_WHY_TEXT)
+extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size) __attribute__((weak));
+
+/* ---- Text metrics and extents from the substitute font (#1711) ----
+ * GetTextMetricsW, GetTextExtentPoint32W and GetTextExtentPointW answer from the TrueType tables (head, hhea, hmtx, OS/2, cmap) of the
+ * substitute that the seed holds for the face of the DC's font (lift/harness/seeds/os-fonts/README.md). The choices here are PROVISIONAL,
+ * each one where the pages give no value:
+ *  - the face: the family names of text_seed_rows, each the Windows name of the file the README gives (arial.ttf is Arial, and so on).
+ *    Any other face has no substitute on the table (Segoe UI, MS Sans Serif, the stock system font of decision 0066): it stops by name.
+ *  - the table holds the Regular face only: lfWeight 600 or more (bold) and lfItalic stop by name; lfWidth other than 0 (stretched widths)
+ *    and lfHeight 0 (the default height) stop too.
+ *  - lfHeight below 0 is the em size in pixels (MM_TEXT); above 0 it is the cell height, and the em size follows from the OS/2 win metrics.
+ *  - every value is round(v * ppem / unitsPerEm), halves away from zero (unhinted advances; hinting is not modelled). The width of a string
+ *    is the sum of its rounded advances.
+ *  - a character that the font does not map (cmap format 4, glyph 0) stops by name: no width is made up.
+ *  - lfCharSet: ANSI or DEFAULT (the charset of the face is reported then), or the charset of the face (the CJK faces).
+ *  - an OS/2 table of version below 2 has no usFirstCharIndex, usLastCharIndex, usDefaultChar and usBreakChar: those are 0x20, 0xFF, 0x3F, 0x20.
+ *  - the pitch bit of tmPitchAndFamily names a variable pitch (the winGDI.h naming): it is set unless post.isFixedPitch is nonzero. */
+typedef struct {
+    const char *face;
+    const char *file;
+    uint8_t charset;
+} text_seed_row;
+
+static const text_seed_row text_seed_rows[] = {
+    { "Arial", "arial.ttf", 0 },              /* LiberationSans-Regular.ttf, metric-compatible with Arial (S-font-arial) */
+    { "Tahoma", "tahoma.ttf", 0 },            /* DejaVuSans.ttf (S-font-tahoma) */
+    { "Lucida Console", "lucon.ttf", 0 },     /* DejaVuSansMono.ttf, the monospaced face (S-font-lucon) */
+    { "MS Gothic", "msgothic.ttc", 128 },     /* NotoSansCJKjp-subset-msgothic.ttc (S-font-msgothic): SHIFTJIS_CHARSET */
+    { "Malgun Gothic", "malgun.ttf", 129 },   /* NotoSansCJKkr-subset-malgun.ttf (M5): HANGUL_CHARSET */
+    { "Microsoft YaHei", "msyh.ttc", 134 },   /* NotoSansCJKsc-subset-msyh.ttc (M5): GB2312_CHARSET */
+};
+
+typedef struct {
+    const uint8_t *b;                          /* the file; the volume keeps its bytes until the next write to it */
+    uint64_t n;
+    uint64_t head, hhea, hmtx, os2, post, cmap4;    /* offsets in b of the tables and of the format-4 cmap subtable */
+    uint32_t nhm, upem;
+    int32_t ppem;
+    uint8_t charset;
+} text_font;
+
+static const uint8_t *tf_at(const char *api, const text_font *f, uint64_t off, uint64_t len)
+{
+    if (off > f->n || f->n - off < len) ss_stop(api, "the substitute font is shorter than its tables say (the seed file is damaged)");
+    return f->b + off;
+}
+
+static uint64_t tf_be(const uint8_t *p, unsigned len)
+{
+    uint64_t v = 0;
+
+    for (unsigned i = 0; i < len; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+static uint64_t tf_u(const char *api, const text_font *f, uint64_t off, unsigned len) { return tf_be(tf_at(api, f, off, len), len); }
+
+static uint64_t tf_table(const char *api, const text_font *f, const char *tag)
+{
+    uint64_t base = 0, nt;
+    char why[80];
+
+    if (f->n >= 4 && memcmp(f->b, "ttcf", 4) == 0) base = tf_u(api, f, 12, 4);
+    nt = tf_u(api, f, base + 4, 2);
+    for (uint64_t i = 0; i < nt; i++) {
+        const uint8_t *r = tf_at(api, f, base + 12 + 16 * i, 16);
+        if (memcmp(r, tag, 4) == 0) {
+            uint64_t off = tf_be(r + 8, 4);
+
+            tf_at(api, f, off, tf_be(r + 12, 4));
+            return off;
+        }
+    }
+    snprintf(why, sizeof why, "the substitute font has no %s table (the seed file is damaged)", tag);
+    ss_stop(api, why);
+}
+
+static uint64_t tf_cmap4(const char *api, const text_font *f, uint64_t cm)
+{
+    uint64_t nsub = tf_u(api, f, cm + 2, 2), sub = 0;
+
+    for (uint64_t i = 0; i < nsub; i++) {
+        const uint8_t *r = tf_at(api, f, cm + 4 + 8 * i, 8);
+        uint64_t pid = tf_be(r, 2), eid = tf_be(r + 2, 2), off = cm + tf_be(r + 4, 4);
+
+        if (pid == 3 && eid == 1) { sub = off; break; }
+        if (pid == 0 && sub == 0) sub = off;
+    }
+    if (sub == 0) ss_stop(api, "the substitute font has no Unicode cmap subtable");
+    if (tf_u(api, f, sub, 2) != 4) ss_stop(api, "the Unicode cmap of the substitute font is not format 4 (not modelled)");
+    return sub;
+}
+
+static void tf_open(const char *api, const uint8_t *b, uint64_t n, text_font *f)
+{
+    f->b = b;
+    f->n = n;
+    f->head = tf_table(api, f, "head");
+    f->hhea = tf_table(api, f, "hhea");
+    f->hmtx = tf_table(api, f, "hmtx");
+    f->os2 = tf_table(api, f, "OS/2");
+    f->post = tf_table(api, f, "post");
+    f->cmap4 = tf_cmap4(api, f, tf_table(api, f, "cmap"));
+    f->upem = (uint32_t)tf_u(api, f, f->head + 18, 2);
+    f->nhm = (uint32_t)tf_u(api, f, f->hhea + 34, 2);
+    if (f->upem == 0 || f->nhm == 0) ss_stop(api, "the substitute font has no units per em or no horizontal metrics (the seed file is damaged)");
+}
+
+/* The glyph of a UTF-16 unit (cmap format 4, segment search), 0 when the font does not map it. */
+static uint32_t tf_glyph(const char *api, const text_font *f, uint32_t c)
+{
+    uint64_t s = f->cmap4, segx2 = tf_u(api, f, s + 6, 2);
+    uint64_t ends = s + 14, starts = ends + segx2 + 2, deltas = starts + segx2, ros = deltas + segx2;
+
+    for (uint64_t i = 0; i < segx2 / 2; i++) {
+        uint32_t end = (uint32_t)tf_u(api, f, ends + 2 * i, 2), start, delta, ro, g;
+
+        if (end < c) continue;
+        start = (uint32_t)tf_u(api, f, starts + 2 * i, 2);
+        if (start > c) return 0;
+        delta = (uint32_t)tf_u(api, f, deltas + 2 * i, 2);
+        ro = (uint32_t)tf_u(api, f, ros + 2 * i, 2);
+        if (ro == 0) return (c + delta) & 0xFFFFu;
+        g = (uint32_t)tf_u(api, f, ros + 2 * i + ro + 2 * (c - start), 2);
+        return g ? (g + delta) & 0xFFFFu : 0;
+    }
+    return 0;
+}
+
+static int64_t tf_scale(const text_font *f, int64_t v)
+{
+    int64_t num = v * f->ppem, half = (int64_t)f->upem / 2;
+
+    return num >= 0 ? (num + half) / (int64_t)f->upem : -((-num + half) / (int64_t)f->upem);
+}
+
+static int64_t tf_height(const char *api, const text_font *f)
+{
+    return tf_scale(f, (int64_t)tf_u(api, f, f->os2 + 74, 2)) + tf_scale(f, (int64_t)tf_u(api, f, f->os2 + 76, 2));
+}
+
+static int32_t lf_i32(const uint8_t lf[SS_GDI_LOGFONTW_SIZE], unsigned off)
+{
+    return (int32_t)(uint32_t)(lf[off] | (lf[off + 1] << 8) | (lf[off + 2] << 16) | ((uint32_t)lf[off + 3] << 24));
+}
+
+/* The row whose face name is lfFaceName (case-insensitive, the whole name), or NULL. */
+static const text_seed_row *text_row_for(const uint8_t lf[SS_GDI_LOGFONTW_SIZE])
+{
+    for (size_t i = 0; i < sizeof text_seed_rows / sizeof text_seed_rows[0]; i++) {
+        const char *face = text_seed_rows[i].face;
+
+        for (unsigned k = 0; k < 32; k++) {
+            uint16_t c = (uint16_t)(lf[28 + 2 * k] | (lf[29 + 2 * k] << 8));
+
+            if (face[k] == 0) {
+                if (c == 0) return &text_seed_rows[i];
+                break;
+            }
+            if (ss_w_fold(c) != ss_w_fold((uint16_t)(unsigned char)face[k])) break;
+        }
+    }
+    return NULL;
+}
+
+/* The file C:\Windows\Fonts\<name> of the virtual volume: 1 and its bytes, or 0 (not on the volume, or no volume is linked). */
+static int tf_file(const char *name, const uint8_t **data, uint64_t *size)
+{
+    static const char dir[] = "C:\\Windows\\Fonts\\";
+    uint16_t w[64];
+    size_t i = 0;
+
+    if (!ss_vfs_peek_file) return 0;
+    for (size_t k = 0; dir[k]; k++) w[i++] = (uint16_t)(unsigned char)dir[k];
+    for (size_t k = 0; name[k]; k++) w[i++] = (uint16_t)(unsigned char)name[k];
+    w[i] = 0;
+    return ss_vfs_peek_file(w, data, size) == 1;
+}
+
+/* The font the DC answers for: the LOGFONTW of the font selected into hdc (copied into lf) and the substitute's tables. Every other case stops. */
+static void tf_for_dc(const char *api, uint64_t hdc, uint8_t lf[SS_GDI_LOGFONTW_SIZE], text_font *f)
+{
+    uint64_t hfont = ss_gdi_dc_font(hdc), size = 0;
+    const text_seed_row *row;
+    const uint8_t *data = NULL;
+    int64_t h, num;
+    uint64_t winsum;
+
+    if (hfont == 0) ss_stop(api, "hdc is not a DC of this table (decision 0108): no font of the DC can be read");
+    if (!ss_gdi_font_logfont(hfont, lf)) ss_stop(api, "the font selected into hdc is a stock font (the system font, face Segoe UI): the table of substitutes has no font for it (decision 0236)");
+    h = lf_i32(lf, 0);
+    if (h == 0) ss_stop(api, "lfHeight 0 (the default height) is not on the pages");
+    if (lf_i32(lf, 4) != 0) ss_stop(api, "lfWidth other than 0 (stretched glyph widths) is not modelled");
+    if (lf_i32(lf, 16) >= 600) ss_stop(api, "lfWeight 600 or more (bold): the table of substitutes holds the Regular face only (os-fonts/README.md)");
+    if (lf[20] != 0) ss_stop(api, "lfItalic: the table of substitutes holds the Regular face only (os-fonts/README.md)");
+    row = text_row_for(lf);
+    if (row == NULL) ss_stop(api, "lfFaceName is not on the table of substitutes (lift/harness/seeds/os-fonts/README.md): no font is made up for it");
+    if (lf[23] != 0 && lf[23] != 1 && lf[23] != row->charset) ss_stop(api, "lfCharSet is neither ANSI, DEFAULT nor the charset of the face: no substitute for it is on the table");
+    if (!tf_file(row->file, &data, &size)) ss_stop(api, "the substitute font file is not on the virtual volume (lift/harness/seeds/vfs-seed-idle1.tsv)");
+    tf_open(api, data, size, f);
+    f->charset = lf[23] == 1 ? row->charset : lf[23];
+    if (h < 0) {
+        f->ppem = (int32_t)-h;
+    } else {
+        winsum = tf_u(api, f, f->os2 + 74, 2) + tf_u(api, f, f->os2 + 76, 2);
+        num = h * (int64_t)f->upem;
+        f->ppem = winsum == 0 ? 0 : (int32_t)((num + (int64_t)winsum / 2) / (int64_t)winsum);
+    }
+    if (f->ppem < 1) ss_stop(api, "the em size of lfHeight is below one pixel for this font (not modelled)");
+}
+
+static void tf_put_tm(const char *api, const text_font *f, const uint8_t lf[SS_GDI_LOGFONTW_SIZE], uint64_t p)
+{
+    int64_t winA = (int64_t)tf_u(api, f, f->os2 + 74, 2), winD = (int64_t)tf_u(api, f, f->os2 + 76, 2);
+    int64_t height = tf_height(api, f), asc = tf_scale(f, winA), desc = tf_scale(f, winD);
+    int64_t lead = (int16_t)tf_u(api, f, f->hhea + 4, 2) - (int16_t)tf_u(api, f, f->hhea + 6, 2) + (int16_t)tf_u(api, f, f->hhea + 8, 2) - (winA + winD);
+    int64_t ext = lead > 0 ? tf_scale(f, lead) : 0, internal = height - f->ppem, xavg = (int16_t)tf_u(api, f, f->os2 + 2, 2);
+    uint64_t cls = (tf_u(api, f, f->os2 + 30, 2) >> 8) & 0xFFu, ver = tf_u(api, f, f->os2, 2);
+    uint64_t first = 0x20, last = 0xFF, def = 0x3F, brk = 0x20, family;
+    int fixed = tf_u(api, f, f->post + 12, 4) != 0;
+    uint8_t pitch;
+
+    if (internal < 0) internal = 0;
+    if (xavg < 0) xavg = 0;
+    if (ver >= 2) {
+        first = tf_u(api, f, f->os2 + 64, 2);
+        last = tf_u(api, f, f->os2 + 66, 2);
+        def = tf_u(api, f, f->os2 + 90, 2);
+        brk = tf_u(api, f, f->os2 + 92, 2);
+    }
+    family = fixed ? 0x30 : (cls >= 1 && cls <= 7) ? 0x10 : cls == 8 ? 0x20 : 0;
+    pitch = (uint8_t)((fixed ? 0 : 1) | 0x04 | family);
+    ss_st(p, 4, (uint32_t)(int32_t)height);
+    ss_st(p + 4, 4, (uint32_t)(int32_t)asc);
+    ss_st(p + 8, 4, (uint32_t)(int32_t)desc);
+    ss_st(p + 12, 4, (uint32_t)(int32_t)internal);
+    ss_st(p + 16, 4, (uint32_t)(int32_t)ext);
+    ss_st(p + 20, 4, (uint32_t)tf_scale(f, xavg));
+    ss_st(p + 24, 4, (uint32_t)tf_scale(f, (int64_t)tf_u(api, f, f->hhea + 10, 2)));
+    ss_st(p + 28, 4, tf_u(api, f, f->os2 + 4, 2));
+    ss_st(p + 32, 4, 0);
+    ss_st(p + 36, 4, (uint32_t)SS_GDC_LOGPIXELSX);
+    ss_st(p + 40, 4, (uint32_t)SS_GDC_LOGPIXELSY);
+    ss_st(p + 44, 2, first);
+    ss_st(p + 46, 2, last);
+    ss_st(p + 48, 2, def);
+    ss_st(p + 50, 2, brk);
+    ss_st(p + 52, 1, 0);
+    ss_st(p + 53, 1, lf[21] != 0);
+    ss_st(p + 54, 1, lf[22] != 0);
+    ss_st(p + 55, 1, pitch);
+    ss_st(p + 56, 1, f->charset);
+}
+
+static void tf_extent(const char *api, uint64_t hdc, uint64_t s, int64_t c, uint64_t psz)
+{
+    uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    text_font f;
+    int64_t cx = 0;
+
+    if (psz == 0) ss_stop(api, "psizl is NULL: the page does not define it");
+    if (c < 0 || (c > 0 && s == 0)) ss_stop(api, "lpString is NULL or cchString is negative: the page does not define it");
+    tf_for_dc(api, hdc, lf, &f);
+    for (int64_t i = 0; i < c; i++) {
+        uint32_t ch = (uint32_t)ss_ld(s + 2u * (uint64_t)i, 2), g = tf_glyph(api, &f, ch);
+        char why[120];
+
+        if (g == 0) {
+            snprintf(why, sizeof why, "U+%04X is not mapped by the substitute font: no width is made up for it", ch);
+            ss_stop(api, why);
+        }
+        cx += tf_scale(&f, (int64_t)tf_u(api, &f, f.hmtx + 4u * (g < f.nhm ? g : f.nhm - 1u), 2));
+    }
+    ss_st(psz, 4, (uint32_t)(int32_t)cx);
+    ss_st(psz + 4, 4, (uint32_t)(int32_t)tf_height(api, &f));
+    R[0] = 1;
+}
+
+void ss_imp_GetTextMetricsW(void)
+{
+    static const char api[] = "GetTextMetricsW";
+    uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    text_font f;
+
+    ss_gdi_check_thread(api);
+    if (R[2] == 0) ss_stop(api, "lptm is NULL: the page does not define it");
+    tf_for_dc(api, R[1], lf, &f);
+    tf_put_tm(api, &f, lf, R[2]);
+    R[0] = 1;
+}
+
+void ss_imp_GetTextExtentPoint32W(void)
+{
+    static const char api[] = "GetTextExtentPoint32W";
+
+    ss_gdi_check_thread(api);
+    tf_extent(api, R[1], R[2], (int32_t)(uint32_t)R[8], R[9]);
+}
+
+void ss_imp_GetTextExtentPointW(void)
+{
+    static const char api[] = "GetTextExtentPointW";
+
+    ss_gdi_check_thread(api);
+    tf_extent(api, R[1], R[2], (int32_t)(uint32_t)R[8], R[9]);
+}
 /* gdi32!RectVisible: BOOL f(HDC hdc rcx, const RECT *lprect rdx). Decision 0191 (PROVISIONAL; decision 0284: no longer opt-in -- until then only a build with the layer-4 marker row of harness/seeds/ia2-imports.txt, else the stop of decision 0111;
  * wall ia2-W27: Options > Manage accounts). Learn (wingdi.h, "RectVisible function"): "determines whether any part of the specified rectangle lies within the clipping region of a device context"; the rectangle is in
  * logical coordinates; the return value is nonzero when "some portion of the rectangle lies within the clipping region", zero otherwise. The clipping region of a DC here is what BitBlt and FillRect use: the visible

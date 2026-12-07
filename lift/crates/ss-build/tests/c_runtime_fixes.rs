@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1678,6 +1679,524 @@ fn run_memdc_caps_suite(dpr: Option<&str>, want_dpi: &str) {
 fn memdc_get_device_caps_answers_dpi_and_bitmap_caps() {
     run_memdc_caps_suite(None, "96");
     run_memdc_caps_suite(Some("20000"), "192");
+}
+
+const C_GDI_TEXT_HARNESS: &str = r#"
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ss_runtime.h"
+#include "ss_env.h"
+#include "ss_imports.h"
+#include "ss_gdc.h"
+#include "ss_gdi.h"
+
+uint64_t R[16];
+
+static int g_expect_stop;
+static jmp_buf g_stop_jmp;
+static char g_stop_api[64];
+static char g_stop_why[512];
+static char **g_argv;
+
+void ss_stop(const char *api, const char *why)
+{
+    if (g_expect_stop) {
+        snprintf(g_stop_api, sizeof g_stop_api, "%s", api ? api : "");
+        snprintf(g_stop_why, sizeof g_stop_why, "%s", why ? why : "");
+        longjmp(g_stop_jmp, 1);
+    }
+    fprintf(stderr, "UNEXPECTED ss_stop(%s): %s\n", api ? api : "", why ? why : "");
+    abort();
+}
+
+void ss_warn(const char *api, uint64_t value)
+{
+    (void)api;
+    (void)value;
+}
+
+uint16_t ss_w_fold(uint16_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + ('a' - 'A')) : c;
+}
+
+void ss_set_last_error(uint32_t code)
+{
+    (void)code;
+}
+
+int ss_win_api_trace_on(void)
+{
+    return 0;
+}
+
+static const char *seed_dir;
+
+static const struct { const char *guest; const char *host; } seed_files[] = {
+    { "arial.ttf", "LiberationSans-Regular.ttf" },
+    { "tahoma.ttf", "DejaVuSans.ttf" },
+    { "lucon.ttf", "DejaVuSansMono.ttf" },
+    { "msgothic.ttc", "NotoSansCJKjp-subset-msgothic.ttc" },
+    { "malgun.ttf", "NotoSansCJKkr-subset-malgun.ttf" },
+    { "msyh.ttc", "NotoSansCJKsc-subset-msyh.ttc" },
+};
+
+/* The volume of this harness: the six substitute files of the seed, by their guest names (ss_vfs.h, ss_vfs_peek_file). */
+int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_t *size)
+{
+    static const char dir[] = "C:\\Windows\\Fonts\\";
+    static uint8_t *cache[6];
+    static uint64_t cache_size[6];
+    char name[64], path[1024];
+    size_t n = strlen(dir), k, i;
+
+    for (i = 0; i < n; i++) if (wpath[i] != (uint16_t)dir[i]) return 0;
+    for (k = 0; wpath[n + k] && k + 1 < sizeof name; k++) {
+        if (wpath[n + k] > 0x7f) return 0;
+        name[k] = (char)wpath[n + k];
+    }
+    name[k] = 0;
+    for (i = 0; i < sizeof seed_files / sizeof seed_files[0]; i++) {
+        FILE *fp;
+        long len;
+
+        if (strcmp(seed_files[i].guest, name) != 0) continue;
+        if (cache[i] == NULL) {
+            snprintf(path, sizeof path, "%s/%s", seed_dir, seed_files[i].host);
+            fp = fopen(path, "rb");
+            if (fp == NULL) return 0;
+            if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+            len = ftell(fp);
+            rewind(fp);
+            cache[i] = malloc((size_t)len);
+            if (cache[i] == NULL || fread(cache[i], 1, (size_t)len, fp) != (size_t)len) { fclose(fp); return 0; }
+            fclose(fp);
+            cache_size[i] = (uint64_t)len;
+        }
+        *data = cache[i];
+        *size = cache_size[i];
+        return 1;
+    }
+    return 0;
+}
+
+static void put_i32(uint8_t *p, int32_t v)
+{
+    uint32_t u = (uint32_t)v;
+    memcpy(p, &u, 4);
+}
+
+static int32_t get_i32(const uint8_t *p)
+{
+    int32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+/* argv: seed directory, face, lfHeight, lfWeight, lfItalic, lfCharSet, the text as hexadecimal UTF-16 units separated by commas. */
+static void run_case(void)
+{
+    static uint8_t lf[SS_GDI_LOGFONTW_SIZE];
+    static uint8_t tm[60];
+    static uint8_t sz[8];
+    static uint16_t str[256];
+    uint64_t dc, font;
+    int64_t n = 0;
+    const char *p;
+
+    seed_dir = g_argv[1];
+    memset(lf, 0, sizeof lf);
+    put_i32(lf, (int32_t)atol(g_argv[3]));
+    put_i32(lf + 16, (int32_t)atol(g_argv[4]));
+    lf[20] = (uint8_t)atoi(g_argv[5]);
+    lf[23] = (uint8_t)atoi(g_argv[6]);
+    for (size_t k = 0; g_argv[2][k] && k < 31; k++) lf[28 + 2 * k] = (uint8_t)g_argv[2][k];
+    for (p = g_argv[7]; *p; ) {
+        char *end;
+        unsigned long v = strtoul(p, &end, 16);
+
+        if (end == p) break;
+        str[n++] = (uint16_t)v;
+        p = *end == ',' ? end + 1 : end;
+    }
+
+    R[1] = 0;
+    ss_imp_CreateCompatibleDC();
+    dc = R[0];
+    R[1] = (uint64_t)(uintptr_t)lf;
+    ss_imp_CreateFontIndirectW();
+    font = R[0];
+    R[1] = dc;
+    R[2] = font;
+    ss_imp_SelectObject();
+
+    R[1] = dc;
+    R[2] = (uint64_t)(uintptr_t)tm;
+    ss_imp_GetTextMetricsW();
+    printf("TM height=%d ascent=%d descent=%d internal=%d external=%d ave=%d max=%d weight=%d overhang=%d first=%u last=%u default=%u break=%u italic=%u underlined=%u struckout=%u pitch=%u charset=%u\n",
+           get_i32(tm), get_i32(tm + 4), get_i32(tm + 8), get_i32(tm + 12), get_i32(tm + 16), get_i32(tm + 20), get_i32(tm + 24), get_i32(tm + 28), get_i32(tm + 32),
+           (unsigned)(tm[44] | (tm[45] << 8)), (unsigned)(tm[46] | (tm[47] << 8)), (unsigned)(tm[48] | (tm[49] << 8)), (unsigned)(tm[50] | (tm[51] << 8)),
+           tm[52], tm[53], tm[54], tm[55], tm[56]);
+
+    memset(sz, 0, sizeof sz);
+    R[1] = dc;
+    R[2] = (uint64_t)(uintptr_t)str;
+    R[8] = (uint64_t)n;
+    R[9] = (uint64_t)(uintptr_t)sz;
+    ss_imp_GetTextExtentPoint32W();
+    printf("EXT cx=%d cy=%d\n", get_i32(sz), get_i32(sz + 4));
+
+    memset(sz, 0, sizeof sz);
+    R[1] = dc;
+    R[2] = (uint64_t)(uintptr_t)str;
+    R[8] = (uint64_t)n;
+    R[9] = (uint64_t)(uintptr_t)sz;
+    ss_imp_GetTextExtentPointW();
+    printf("EXTW cx=%d cy=%d\n", get_i32(sz), get_i32(sz + 4));
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    g_argv = argv;
+    g_expect_stop = 1;
+    if (setjmp(g_stop_jmp) == 0) {
+        run_case();
+    } else {
+        printf("STOP api=%s why=%s\n", g_stop_api, g_stop_why);
+    }
+    g_expect_stop = 0;
+    return 0;
+}
+"#;
+
+/* A TrueType face of the seed, read the way the runtime reads it (the test's own parser; the expected values come from these tables). */
+struct SeedFont {
+    data: Vec<u8>,
+    head: usize,
+    hhea: usize,
+    hmtx: usize,
+    os2: usize,
+    post: usize,
+    cmap4: usize,
+}
+
+struct Expect {
+    height: i64,
+    ascent: i64,
+    descent: i64,
+    internal: i64,
+    external: i64,
+    ave: i64,
+    max: i64,
+    weight: i64,
+    pitch: i64,
+    fixed: bool,
+    cx: i64,
+}
+
+fn u16_at(d: &[u8], o: usize) -> i64 {
+    i64::from(u16::from_be_bytes([d[o], d[o + 1]]))
+}
+
+fn i16_at(d: &[u8], o: usize) -> i64 {
+    i64::from(i16::from_be_bytes([d[o], d[o + 1]]))
+}
+
+fn u32_at(d: &[u8], o: usize) -> usize {
+    u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize
+}
+
+/// round(v * ppem / upem), halves away from zero.
+fn scale(v: i64, ppem: i64, upem: i64) -> i64 {
+    let num = v * ppem;
+    let half = upem / 2;
+    if num >= 0 {
+        (num + half) / upem
+    } else {
+        -((-num + half) / upem)
+    }
+}
+
+impl SeedFont {
+    fn load(path: &Path) -> SeedFont {
+        let data = fs::read(path).expect("read the substitute font of the seed");
+        let base = if data.starts_with(b"ttcf") {
+            u32_at(&data, 12)
+        } else {
+            0
+        };
+        let nt = u16_at(&data, base + 4) as usize;
+        let find = |tag: &[u8]| -> usize {
+            (0..nt)
+                .find_map(|i| {
+                    let r = base + 12 + 16 * i;
+                    (&data[r..r + 4] == tag).then(|| u32_at(&data, r + 8))
+                })
+                .unwrap_or_else(|| panic!("no {} table", String::from_utf8_lossy(tag)))
+        };
+        let (head, hhea, hmtx, os2, post, cmap) = (
+            find(b"head"),
+            find(b"hhea"),
+            find(b"hmtx"),
+            find(b"OS/2"),
+            find(b"post"),
+            find(b"cmap"),
+        );
+        let nsub = u16_at(&data, cmap + 2) as usize;
+        let mut cmap4 = 0;
+        for i in 0..nsub {
+            let r = cmap + 4 + 8 * i;
+            let (pid, eid, off) = (u16_at(&data, r), u16_at(&data, r + 2), cmap + u32_at(&data, r + 4));
+            if pid == 3 && eid == 1 {
+                cmap4 = off;
+                break;
+            }
+            if pid == 0 && cmap4 == 0 {
+                cmap4 = off;
+            }
+        }
+        assert_eq!(u16_at(&data, cmap4), 4, "the Unicode cmap of the seed font is format 4");
+        SeedFont {
+            data,
+            head,
+            hhea,
+            hmtx,
+            os2,
+            post,
+            cmap4,
+        }
+    }
+
+    fn upem(&self) -> i64 {
+        u16_at(&self.data, self.head + 18)
+    }
+
+    fn nhm(&self) -> usize {
+        u16_at(&self.data, self.hhea + 34) as usize
+    }
+
+    fn glyph(&self, c: u16) -> u16 {
+        let d = &self.data;
+        let s = self.cmap4;
+        let segx2 = u16_at(d, s + 6) as usize;
+        let (ends, starts) = (s + 14, s + 14 + segx2 + 2);
+        let (deltas, ros) = (starts + segx2, starts + 2 * segx2);
+        for i in 0..segx2 / 2 {
+            if (u16_at(d, ends + 2 * i) as u16) < c {
+                continue;
+            }
+            let start = u16_at(d, starts + 2 * i) as u16;
+            if start > c {
+                return 0;
+            }
+            let delta = u16_at(d, deltas + 2 * i) as u16;
+            let ro = u16_at(d, ros + 2 * i) as usize;
+            if ro == 0 {
+                return c.wrapping_add(delta);
+            }
+            let g = u16_at(d, ros + 2 * i + ro + 2 * usize::from(c - start)) as u16;
+            return if g == 0 { 0 } else { g.wrapping_add(delta) };
+        }
+        0
+    }
+
+    fn advance(&self, g: u16) -> i64 {
+        let i = usize::from(g).min(self.nhm() - 1);
+        u16_at(&self.data, self.hmtx + 4 * i)
+    }
+
+    fn expected(&self, lf_height: i64, text: &[u16]) -> Expect {
+        let d = &self.data;
+        let upem = self.upem();
+        let (win_a, win_d) = (u16_at(d, self.os2 + 74), u16_at(d, self.os2 + 76));
+        let ppem = if lf_height < 0 {
+            -lf_height
+        } else {
+            (lf_height * upem + (win_a + win_d) / 2) / (win_a + win_d)
+        };
+        let sc = |v: i64| scale(v, ppem, upem);
+        let ascent = sc(win_a);
+        let descent = sc(win_d);
+        let height = ascent + descent;
+        let lead = i16_at(d, self.hhea + 4) - i16_at(d, self.hhea + 6) + i16_at(d, self.hhea + 8) - (win_a + win_d);
+        let fixed = u32_at(d, self.post + 12) != 0;
+        let cls = (u16_at(d, self.os2 + 30) >> 8) & 0xFF;
+        let family = if fixed {
+            0x30
+        } else if (1..=7).contains(&cls) {
+            0x10
+        } else if cls == 8 {
+            0x20
+        } else {
+            0
+        };
+        Expect {
+            height,
+            ascent,
+            descent,
+            internal: (height - ppem).max(0),
+            external: if lead > 0 { sc(lead) } else { 0 },
+            ave: sc(i16_at(d, self.os2 + 2).max(0)),
+            max: sc(u16_at(d, self.hhea + 10)),
+            weight: u16_at(d, self.os2 + 4),
+            pitch: (if fixed { 0 } else { 1 }) | 4 | family,
+            fixed,
+            cx: text.iter().map(|&c| sc(self.advance(self.glyph(c)))).sum(),
+        }
+    }
+}
+
+fn run_gdi_text(bin: &Path, seed: &Path, face: &str, height: i64, weight: i64, italic: u8, text: &[u16]) -> String {
+    let units: Vec<String> = text.iter().map(|u| format!("{u:x}")).collect();
+    let args = vec![
+        seed.display().to_string(),
+        face.to_string(),
+        height.to_string(),
+        weight.to_string(),
+        italic.to_string(),
+        "0".to_string(),
+        units.join(","),
+    ];
+    let run = Command::new(bin)
+        .args(&args)
+        .output()
+        .expect("run compiled GDI text test");
+    assert!(
+        run.status.success(),
+        "GDI text test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8_lossy(&run.stdout).into_owned()
+}
+
+fn fields(out: &str, prefix: &str) -> HashMap<String, i64> {
+    let line = out
+        .lines()
+        .find(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no `{prefix}` line in:\n{out}"));
+    line.split_whitespace()
+        .skip(1)
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            Some((k.to_string(), v.parse().ok()?))
+        })
+        .collect()
+}
+
+#[test]
+fn gdi_text_metrics_from_font_seed() {
+    let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/seeds/os-fonts");
+    let pid = std::process::id();
+    let base = env::temp_dir().join(format!("ss_gdi_text_{pid}"));
+    let c_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    let _cleanup = TempFiles(vec![c_path.clone(), bin_path.clone()]);
+
+    fs::write(&c_path, C_GDI_TEXT_HARNESS).expect("write C GDI text harness");
+    let compile = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-attributes",
+            "-Wno-deprecated-declarations",
+            "-Wno-maybe-uninitialized",
+        ])
+        .arg(format!("-I{}", runtime_dir.display()))
+        .arg(&c_path)
+        .arg(runtime_dir.join("ss_gdc.c"))
+        .arg(runtime_dir.join("ss_gdi.c"))
+        .arg(runtime_dir.join("ss_raster.c"))
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc to compile GDI text test");
+    assert!(
+        compile.status.success(),
+        "cc failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr),
+    );
+
+    let ascii: Vec<u16> = "Hello, World! 0123".encode_utf16().collect();
+    let check = |face: &str, file: &str, height: i64, text: &[u16]| {
+        let font = SeedFont::load(&seed.join(file));
+        let out = run_gdi_text(&bin_path, &seed, face, height, 0, 0, text);
+        assert!(!out.contains("STOP "), "{face} {height}: the call stopped:\n{out}");
+        let e = font.expected(height, text);
+        let tm = fields(&out, "TM ");
+        assert_eq!(tm["height"], e.height, "{face} {height}: tmHeight");
+        assert_eq!(tm["ascent"], e.ascent, "{face} {height}: tmAscent");
+        assert_eq!(tm["descent"], e.descent, "{face} {height}: tmDescent");
+        assert_eq!(tm["internal"], e.internal, "{face} {height}: tmInternalLeading");
+        assert_eq!(tm["external"], e.external, "{face} {height}: tmExternalLeading");
+        assert_eq!(tm["ave"], e.ave, "{face} {height}: tmAveCharWidth");
+        assert_eq!(tm["max"], e.max, "{face} {height}: tmMaxCharWidth");
+        assert_eq!(tm["weight"], e.weight, "{face} {height}: tmWeight");
+        assert_eq!(tm["pitch"], e.pitch, "{face} {height}: tmPitchAndFamily");
+        assert_eq!(tm["italic"], 0, "{face} {height}: tmItalic");
+        let ext = fields(&out, "EXT ");
+        assert_eq!(ext["cx"], e.cx, "{face} {height}: GetTextExtentPoint32W cx");
+        assert_eq!(ext["cy"], e.height, "{face} {height}: GetTextExtentPoint32W cy");
+        assert_eq!(
+            fields(&out, "EXTW "),
+            ext,
+            "{face} {height}: GetTextExtentPointW answers as GetTextExtentPoint32W"
+        );
+        e.fixed
+    };
+
+    for height in [-16, -27, 20] {
+        check("Arial", "LiberationSans-Regular.ttf", height, &ascii);
+    }
+    assert!(
+        check(
+            "Lucida Console",
+            "DejaVuSansMono.ttf",
+            -20,
+            &"Monospace iIlL".encode_utf16().collect::<Vec<u16>>()
+        ),
+        "DejaVu Sans Mono has equal advances"
+    );
+    check(
+        "Tahoma",
+        "DejaVuSans.ttf",
+        -13,
+        &"Tahoma 0123".encode_utf16().collect::<Vec<u16>>(),
+    );
+    check(
+        "MS Gothic",
+        "NotoSansCJKjp-subset-msgothic.ttc",
+        -18,
+        &"Aあ日".encode_utf16().collect::<Vec<u16>>(),
+    );
+
+    let stops = [
+        ("Segoe UI", 0, 0, "Hi", "GetTextMetricsW", "not on the table"),
+        ("Arial", 700, 0, "Hi", "GetTextMetricsW", "bold"),
+        ("Arial", 0, 1, "Hi", "GetTextMetricsW", "lfItalic"),
+        ("Arial", 0, 0, "\u{4e00}", "GetTextExtentPoint32W", "U+4E00"),
+    ];
+    for (face, weight, italic, text, api, why) in stops {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let out = run_gdi_text(&bin_path, &seed, face, -16, weight, italic, &text);
+        let stop = out
+            .lines()
+            .find(|l| l.starts_with("STOP "))
+            .unwrap_or_else(|| panic!("{face}: no stop:\n{out}"));
+        assert!(stop.contains(&format!("api={api} ")), "{face}: {stop}");
+        assert!(stop.contains(why), "{face}: {stop}");
+    }
 }
 
 #[test]
