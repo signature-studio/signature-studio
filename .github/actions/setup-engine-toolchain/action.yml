@@ -1,5 +1,5 @@
 name: Setup Engine Rust & Bare WASI-LLVM Toolchain
-description: Restores rust-ss-build-v2 (all lift release binaries) and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
+description: Restores rust-ss-build-v3 (all lift release binaries) and wasm-tc caches (conditional emsdk fallback) and runs Rust/app prebuild gates.
 inputs:
   r2-key-id:
     description: R2 cache access key ID
@@ -10,7 +10,8 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: runs-on/cache@v5.0.7
+    - id: rust-cache
+      uses: runs-on/cache@v5.0.7
       env:
         AWS_ACCESS_KEY_ID: ${{ inputs.r2-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-key }}
@@ -24,8 +25,8 @@ runs:
           lift/target/wasm32-unknown-unknown/release
           lift/crates/ss-interp/target/wasm32-unknown-unknown/release
           ~/.cargo/registry/cache
-        key: rust-ss-build-v2-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**') }}
-        restore-keys: rust-ss-build-v2-
+        key: rust-ss-build-v3-${{ hashFiles('lift/Cargo.toml', 'lift/Cargo.lock', 'lift/crates/**', 'ci/external-installers.txt') }}
+        restore-keys: rust-ss-build-v3-
     - id: wasm-tc
       uses: runs-on/cache@v5.0.7
       env:
@@ -39,6 +40,8 @@ runs:
       with:
         version: 7.0.0
     - shell: bash
+      env:
+        RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
       run: |
         [ "${{ steps.wasm-tc.outputs.cache-hit }}" = "true" ] || bash tools/harness-v2/extract-wasm-tc.sh
         test -d "$RUNNER_TEMP/wasm-tc/share/wasi-sysroot/include/c++/v1" && test -d "$RUNNER_TEMP/wasm-tc/lib/clang"

@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -986,6 +986,86 @@ try {
   const exitPos = flowSrc.indexOf('if (results.length !== 4 || !results.every(flowPasses)) process.exitCode = 1;');
   ok('Wave 14: welcome-flow main() writes all JSONL lines before setting process.exitCode = 1 on !flowPasses',
     stdoutPos > 0 && exitPos > stdoutPos);
+
+  // (n) Wave 18: formatEngineStopStderr preserves plugin/exit/stop/returnAddress/message/evidence ahead of lastEngine + stop-report headers, and selectFailEngineLogLines filters routine probes
+  ok('Wave 18: formatEngineStopStderr returns empty string for null/non-object',
+    formatEngineStopStderr('Autogun', null) === '' && formatEngineStopStderr('Autogun', undefined) === '');
+
+  const stopFmt = formatEngineStopStderr('Fruity Parametric EQ 2', {
+    exit: { reason: 'stopped', code: 134 },
+    stop: 'abort: unimplemented syscall',
+    returnAddress: '0xc8df6f2',
+    message: 'aborted at 0xc8df6f2 in Fruity Parametric EQ 2',
+    evidence: 'unhandled import FooBar',
+    lastEngine: ['fle: init ok', 'fle: crash'],
+    report: [
+      'sigengine: == stop: returned from entry',
+      'sigengine: == stop: aborted (code 134)',
+      'sigengine: runtime message: aborted at 0xc8df6f2',
+      'sigengine: abort kind: wasm-trap',
+      'sigengine: guest registers at the stop',
+      '  rax=0x1 rbx=0x2',
+      'sigengine: guest stack at rsp=0x7ff000: 0xc8df6f2 0x11223344',
+    ],
+  });
+  const stopLines = stopFmt.trim().split('\n');
+  const headLine = stopLines[0] ?? '';
+  ok('Wave 18: formatEngineStopStderr places plugin, exit, stop, returnAddress, message, evidence ahead of lastEngine',
+    headLine.startsWith('engine stop: plugin "Fruity Parametric EQ 2", exit {"reason":"stopped","code":134}') &&
+    headLine.includes('stop "abort: unimplemented syscall"') &&
+    headLine.includes('returnAddress "0xc8df6f2"') &&
+    headLine.includes('message "aborted at 0xc8df6f2 in Fruity Parametric EQ 2"') &&
+    headLine.includes('evidence "unhandled import FooBar"') &&
+    headLine.indexOf('returnAddress') < headLine.indexOf('lastEngine'),
+    headLine);
+  ok('Wave 18: formatEngineStopStderr emits bounded stop-report header lines and skips register noise & normal returned-from-entry lines',
+    stopLines.includes('sigengine: == stop: aborted (code 134)') &&
+    stopLines.includes('sigengine: runtime message: aborted at 0xc8df6f2') &&
+    stopLines.includes('sigengine: abort kind: wasm-trap') &&
+    stopLines.includes('sigengine: guest stack at rsp=0x7ff000: 0xc8df6f2 0x11223344') &&
+    !stopLines.some((l) => l.includes('returned from entry')) &&
+    !stopLines.some((l) => l.includes('rax=0x1')),
+    JSON.stringify(stopLines));
+
+  const dupEvFmt = formatEngineStopStderr('Autogun', {
+    exit: { reason: 'stopped', code: 0 },
+    stop: 'ExitProcess',
+    returnAddress: '0x1121e3d2',
+    message: 'same detail',
+    evidence: 'same detail',
+    lastEngine: [],
+    report: [],
+  });
+  ok('Wave 18: formatEngineStopStderr omits duplicate evidence when equal to message',
+    dupEvFmt.includes('message "same detail"') && !dupEvFmt.includes('evidence '),
+    dupEvFmt);
+
+  const filteredLog = selectFailEngineLogLines([
+    '[err] memory-usage: 512MB',
+    '[err] missing-path: C:\\FL\\foo.ini',
+    '[err] missing-proc: kernel32!Foo',
+    '[err] enum-dir: C:\\FL\\empty',
+    '[err] webview2: unavailable',
+    '[err] env: USERNAME',
+    '[err] fle: ExitProcess(0) at 0x1121e3d2',
+    'sigengine: == stop: ExitProcess(0)',
+  ], 40);
+  ok('Wave 18: selectFailEngineLogLines drops memory-usage and routine Win32/WebView2 probes while preserving real crash lines',
+    filteredLog.length === 2 &&
+    filteredLog[0] === '[err] fle: ExitProcess(0) at 0x1121e3d2' &&
+    filteredLog[1] === 'sigengine: == stop: ExitProcess(0)',
+    JSON.stringify(filteredLog));
+
+  const probeOnlyLog = selectFailEngineLogLines([
+    '[err] memory-usage: 128MB',
+    '[err] missing-path: C:\\FL\\a.ini',
+    '[err] missing-proc: user32!Bar',
+  ], 2);
+  ok('Wave 18: selectFailEngineLogLines falls back to non-memory lines when every line is a routine probe',
+    probeOnlyLog.length === 2 &&
+    probeOnlyLog[0] === '[err] missing-path: C:\\FL\\a.ini' &&
+    probeOnlyLog[1] === '[err] missing-proc: user32!Bar',
+    JSON.stringify(probeOnlyLog));
 }
 
 console.log(failed === 0 ? 'ok   spec/plugin-run.test.mjs: 全部通った' : `FAIL spec/plugin-run.test.mjs: ${failed} 件`);
