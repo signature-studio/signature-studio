@@ -1147,6 +1147,20 @@ ok "Wave 20: model-router [err]-prefixed window/boot telemetry allowlist + two-t
   fi
 )" true
 
+ok "Wave 21: plugin-run defers all uninstantiated scene (c) candidate fail outputs including unrelated-plugin engineStop (reportAttemptOutput, deferUninstantiatedFail, zero deferNonStopFail compat shim)" "$(
+  runjs="$top/tools/plugin-run/run.mjs"
+  if grep -qF 'export function reportAttemptOutput' "$runjs" &&
+    grep -qF 'if (capture.sceneLine) stderr(capture.sceneLine);' "$runjs" &&
+    grep -qF 'if (capture.stopText) stderr(capture.stopText);' "$runjs" &&
+    grep -qF 'if (deferUninstantiatedFail && !instantiated)' "$runjs" &&
+    grep -qF ' (stopped before target instantiated)' "$runjs" &&
+    ! grep -qF 'deferNonStopFail' "$runjs"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0

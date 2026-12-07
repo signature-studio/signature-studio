@@ -27,8 +27,9 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, reportAttemptOutput, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
+const { extractJudgeDiagnostics } = await import(pathToFileURL(path.join(ROOT, 'tools/harness-v2/model-router.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
 const run = (args) => spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8', timeout: 60000 });
@@ -1137,88 +1138,393 @@ try {
     probeOnlyLog[1] === '[err] missing-proc: user32!Bar',
     JSON.stringify(probeOnlyLog));
 
-  // (o) Wave 20: selectTargetAttempt + emitFailCapture defer non-stop candidate fail dumps/PNGs until final target fails
+  // (o) Wave 20 + Wave 21: reportAttemptOutput + selectTargetAttempt + emitFailCapture defer ALL uninstantiated scene (c) candidate fail outputs (including engineStop from unrelated plugins in a demo .flp) until the target's final outcome fails
   {
     const written = [];
     const stderrChunks = [];
-    const fakeEmit = (cap) => emitFailCapture(cap, {
+    const fakeIo = {
       stderr: (s) => stderrChunks.push(s),
       writeFile: (p, buf) => written.push({ p, len: buf.length }),
+    };
+    const fakeEmit = (cap) => emitFailCapture(cap, fakeIo);
+    const makeStop = (addr, lastEng) => ({
+      exit: { reason: 'stopped', code: 134, message: '' },
+      stop: { lastEngine: lastEng, stopLine: '== stop: aborted (code 134)', abortKind: 'wasm-trap', memoryBytes: 67108864 },
+      returnAddress: addr,
+      message: `aborted at ${addr}`,
+      evidence: null,
+      lastEngine: [lastEng],
+      report: [
+        'sigengine: == stop: aborted (code 134)',
+        'sigengine: abort kind: wasm-trap',
+        `sigengine: guest stack at rsp: ${addr} 0x00000000`,
+      ],
     });
 
-    // Case 1: Candidate #1 misses (instantiated=false, engineStop=null) and defers fail capture; Candidate #2 passes -> ZERO fail log / ZERO PNG emitted
+    // Direct test 1: emitFailCapture writes sceneLine -> stopText -> PNG + logLines -> runLine in order
+    emitFailCapture({
+      sceneLine: 'scene (c): step1 ERROR timed out\n',
+      stopText: formatEngineStopStderr('Fruity Bass Boost', makeStop('0x11aa22bb', 'fle: LoadLibraryW("d3d8.dll") failed')),
+      png: Buffer.from('PNG-ORDER'),
+      shotPath: '.tmp-plugin-run-fail-order.png',
+      logLines: ['[err] fle: LoadLibraryW("d3d8.dll") failed'],
+      runLine: 'run: Fruity Bass Boost (effects.fruity-bass-boost) scene (c) scene error, instantiated false, processed false, elapsedMs 1200\n',
+    }, fakeIo);
+    const orderJoined = stderrChunks.join('');
+    ok('Wave 21: emitFailCapture emits sceneLine, stopText, logLines, and runLine in chronological order and writes PNG',
+      written.length === 1 && written[0].p === '.tmp-plugin-run-fail-order.png' &&
+      orderJoined.indexOf('scene (c): step1 ERROR timed out') >= 0 &&
+      orderJoined.indexOf('scene (c): step1 ERROR timed out') < orderJoined.indexOf('engine stop: plugin "Fruity Bass Boost"') &&
+      orderJoined.indexOf('engine stop: plugin "Fruity Bass Boost"') < orderJoined.indexOf('engine log (last 1') &&
+      orderJoined.indexOf('engine log (last 1') < orderJoined.indexOf('run: Fruity Bass Boost'),
+      orderJoined);
+
+    // Direct test 2: reportAttemptOutput defers uninstantiated candidate even when engineStop !== null (emits ONLY neutral skip line)
+    written.length = 0;
+    stderrChunks.length = 0;
+    let capturedDeferred = null;
+    const phantomStop = makeStop('0x12ede6a2', 'fle: unrelated plugin abort');
+    const repDeferredStop = reportAttemptOutput({
+      targetName: 'Frequency Splitter',
+      sceneKind: 'c',
+      instantiated: false,
+      engineStop: phantomStop,
+      sceneLine: 'scene (c): opened demo.flp ERROR timed out waiting for plugin\n',
+      stopText: formatEngineStopStderr('Frequency Splitter', phantomStop),
+      failCapture: { png: Buffer.from('PHANTOM'), shotPath: '.tmp-plugin-run-fail-frequency-splitter.png', logLines: ['[err] fle: unrelated plugin abort'] },
+      runLine: 'run: Frequency Splitter (effects.frequency-splitter) scene (c) scene error, instantiated false, processed false, elapsedMs 900\n',
+      deferUninstantiatedFail: true,
+      onDeferredFail: (cap) => { capturedDeferred = cap; },
+      ...fakeIo,
+    });
+    ok('Wave 21: reportAttemptOutput defers uninstantiated scene (c) candidate even with engineStop !== null and emits only neutral skip line',
+      repDeferredStop.deferred === true &&
+      written.length === 0 &&
+      stderrChunks.length === 1 &&
+      stderrChunks[0] === 'scene (c) candidate skipped (Frequency Splitter): did not ask for plugin (stopped before target instantiated)\n' &&
+      capturedDeferred !== null &&
+      capturedDeferred.stopText.includes('returnAddress "0x12ede6a2"') &&
+      capturedDeferred.sceneLine.includes('ERROR timed out') &&
+      capturedDeferred.logLines?.[0] === '[err] fle: unrelated plugin abort',
+      JSON.stringify({ repDeferredStop, written, stderrChunks, capturedDeferred }));
+
+    // Direct test 3: reportAttemptOutput without engineStop omits parenthetical suffix on skip line
+    written.length = 0;
+    stderrChunks.length = 0;
+    const repDeferredNoStop = reportAttemptOutput({
+      targetName: 'Fruity Balance',
+      sceneKind: 'c',
+      instantiated: false,
+      engineStop: null,
+      sceneLine: 'scene (c): opened demo.flp\n',
+      stopText: '',
+      failCapture: { png: Buffer.from('MISS'), shotPath: '.tmp-plugin-run-fail-fruity-balance.png', logLines: ['[err] c-miss'] },
+      runLine: 'run: Fruity Balance (effects.fruity-balance) scene (c) scene error, instantiated false, processed false, elapsedMs 800\n',
+      deferUninstantiatedFail: true,
+      onDeferredFail: () => {},
+      ...fakeIo,
+    });
+    ok('Wave 21: reportAttemptOutput omits stop suffix on skip line when engineStop is null',
+      repDeferredNoStop.deferred === true &&
+      written.length === 0 &&
+      stderrChunks.length === 1 &&
+      stderrChunks[0] === 'scene (c) candidate skipped (Fruity Balance): did not ask for plugin\n',
+      JSON.stringify({ repDeferredNoStop, stderrChunks }));
+
+    // Direct test 4: reportAttemptOutput emits immediately when instantiated === true (even if deferUninstantiatedFail === true) OR when deferUninstantiatedFail === false (scene (d))
+    written.length = 0;
+    stderrChunks.length = 0;
+    let calledDeferred = false;
+    const realStop = makeStop('0x11aa22bb', 'fle: LoadLibraryW("d3d8.dll") failed');
+    const repImmediateInst = reportAttemptOutput({
+      targetName: 'Fruity Bass Boost',
+      sceneKind: 'c',
+      instantiated: true,
+      engineStop: realStop,
+      sceneLine: 'scene (c): opened target.flp\n',
+      stopText: formatEngineStopStderr('Fruity Bass Boost', realStop),
+      failCapture: { png: Buffer.from('REAL'), shotPath: '.tmp-plugin-run-fail-fruity-bass-boost.png', logLines: ['[err] fle: LoadLibraryW("d3d8.dll") failed'] },
+      runLine: 'run: Fruity Bass Boost (effects.fruity-bass-boost) scene (c) scene error, instantiated true, processed false, elapsedMs 1100\n',
+      deferUninstantiatedFail: true,
+      onDeferredFail: () => { calledDeferred = true; },
+      ...fakeIo,
+    });
+    ok('Wave 21: reportAttemptOutput emits immediately when instantiated === true with engineStop !== null',
+      repImmediateInst.deferred === false &&
+      calledDeferred === false &&
+      written.length === 1 &&
+      stderrChunks.join('').includes('returnAddress "0x11aa22bb"') &&
+      stderrChunks.join('').includes('LoadLibraryW("d3d8.dll") failed'),
+      JSON.stringify({ repImmediateInst, calledDeferred, written, stderrChunks }));
+
+    written.length = 0;
+    stderrChunks.length = 0;
+    const repImmediateSceneD = reportAttemptOutput({
+      targetName: 'Fruity Bass Boost',
+      sceneKind: 'd',
+      instantiated: false,
+      engineStop: realStop,
+      sceneLine: 'scene (d): opened renamed.flp\n',
+      stopText: formatEngineStopStderr('Fruity Bass Boost', realStop),
+      failCapture: { png: Buffer.from('REAL-D'), shotPath: '.tmp-plugin-run-fail-fruity-bass-boost.png', logLines: ['[err] fle: LoadLibraryW("d3d8.dll") failed'] },
+      runLine: 'run: Fruity Bass Boost (effects.fruity-bass-boost) scene (d) scene error, instantiated false, processed false, elapsedMs 1100\n',
+      deferUninstantiatedFail: false,
+      onDeferredFail: () => { calledDeferred = true; },
+      ...fakeIo,
+    });
+    ok('Wave 21: reportAttemptOutput emits immediately during scene (d) (deferUninstantiatedFail === false) even when instantiated === false',
+      repImmediateSceneD.deferred === false &&
+      calledDeferred === false &&
+      written.length === 1 &&
+      stderrChunks.join('').includes('returnAddress "0x11aa22bb"'),
+      JSON.stringify({ repImmediateSceneD, calledDeferred, written, stderrChunks }));
+
+    // Case 1: Candidate #1 misses with engineStop !== null (unrelated plugin crash) and Candidate #2 passes -> ZERO phantom engine stop / fail log / PNG emitted
+    written.length = 0;
+    stderrChunks.length = 0;
     const resPass = await selectTargetAttempt({
       pluginName: 'Fruity Balance',
       candidates: ['cand1.flp', 'cand2.flp'],
       scene: 'auto',
       emitCapture: fakeEmit,
-      attemptCandidate: async (p, { deferNonStopFail, onDeferredFail }) => {
+      attemptCandidate: async (p, { deferUninstantiatedFail, onDeferredFail }) => {
         if (p === 'cand1.flp') {
-          if (deferNonStopFail) {
-            onDeferredFail({
-              png: Buffer.from('PNG1'),
-              shotPath: '.tmp-plugin-run-fail-fruity-balance.png',
-              logLines: ['[err] fle: act1-net\t#85\t-> HTTP 401 (186 bytes)'],
-              runLine: 'run: Fruity Balance scene (c) scene error, instantiated false, processed false\n',
-            });
-          }
-          return { plugin: 'Fruity Balance', instantiated: false, processed: false, error: 'did not ask', engineStop: null };
+          reportAttemptOutput({
+            targetName: 'Fruity Balance',
+            sceneKind: 'c',
+            instantiated: false,
+            engineStop: phantomStop,
+            sceneLine: 'scene (c): cand1 ERROR stopped\n',
+            stopText: formatEngineStopStderr('Fruity Balance', phantomStop),
+            failCapture: { png: Buffer.from('PNG1'), shotPath: '.tmp-plugin-run-fail-fruity-balance.png', logLines: ['[err] fle: unrelated plugin abort'] },
+            runLine: 'run: Fruity Balance scene (c) scene error, instantiated false, processed false\n',
+            deferUninstantiatedFail,
+            onDeferredFail,
+            ...fakeIo,
+          });
+          return { plugin: 'Fruity Balance', instantiated: false, processed: false, error: 'did not ask', engineStop: phantomStop };
         }
+        reportAttemptOutput({
+          targetName: 'Fruity Balance',
+          sceneKind: 'c',
+          instantiated: true,
+          engineStop: null,
+          sceneLine: 'scene (c): cand2 ok\n',
+          stopText: '',
+          failCapture: null,
+          runLine: 'run: Fruity Balance scene (c) scene ok, instantiated true, processed true\n',
+          deferUninstantiatedFail,
+          onDeferredFail,
+          ...fakeIo,
+        });
         return { plugin: 'Fruity Balance', instantiated: true, processed: true, error: null, engineStop: null };
       },
       attemptFallback: async () => { throw new Error('must not run scene (d) when scene (c) candidate #2 asked'); },
     });
-    ok('Wave 20: selectTargetAttempt discards candidate #1 deferred fail log and PNG when candidate #2 passes',
-      passes(resPass) && resPass.sceneFile === 'cand2.flp' && written.length === 0 && stderrChunks.length === 0,
-      JSON.stringify({ resPass, written, stderrChunks }));
+    const passStderr = stderrChunks.join('');
+    ok('Wave 20/21: selectTargetAttempt discards candidate #1 deferred engineStop/fail log/PNG when candidate #2 passes',
+      passes(resPass) && resPass.sceneFile === 'cand2.flp' && written.length === 0 &&
+      !passStderr.includes('engine stop:') && !passStderr.includes('0x12ede6a2') &&
+      passStderr.includes('candidate skipped (Fruity Balance): did not ask for plugin (stopped before target instantiated)'),
+      JSON.stringify({ resPass, written, passStderr }));
 
-    // Case 2: scene='c' and ALL candidates miss -> flushes ONLY the last candidate's deferred fail log and PNG
+    // Case 2: Candidate #1 misses with phantom engineStop !== null and Candidate #2 instantiates and hits real engineStop -> ONLY Candidate #2 emitted
+    written.length = 0;
+    stderrChunks.length = 0;
+    const resRealStop = await selectTargetAttempt({
+      pluginName: 'Fruity Bass Boost',
+      candidates: ['cand1.flp', 'cand2.flp'],
+      scene: 'auto',
+      emitCapture: fakeEmit,
+      attemptCandidate: async (p, { deferUninstantiatedFail, onDeferredFail }) => {
+        if (p === 'cand1.flp') {
+          reportAttemptOutput({
+            targetName: 'Fruity Bass Boost',
+            sceneKind: 'c',
+            instantiated: false,
+            engineStop: phantomStop,
+            sceneLine: 'scene (c): cand1\n',
+            stopText: formatEngineStopStderr('Fruity Bass Boost', phantomStop),
+            failCapture: { png: Buffer.from('PHANTOM'), shotPath: '.tmp-plugin-run-fail-cand1.png', logLines: ['[err] phantom'] },
+            runLine: 'run: Fruity Bass Boost cand1 scene error\n',
+            deferUninstantiatedFail,
+            onDeferredFail,
+            ...fakeIo,
+          });
+          return { plugin: 'Fruity Bass Boost', instantiated: false, processed: false, error: 'did not ask', engineStop: phantomStop };
+        }
+        reportAttemptOutput({
+          targetName: 'Fruity Bass Boost',
+          sceneKind: 'c',
+          instantiated: true,
+          engineStop: realStop,
+          sceneLine: 'scene (c): cand2\n',
+          stopText: formatEngineStopStderr('Fruity Bass Boost', realStop),
+          failCapture: { png: Buffer.from('REAL2'), shotPath: '.tmp-plugin-run-fail-cand2.png', logLines: ['[err] fle: LoadLibraryW("d3d8.dll") failed'] },
+          runLine: 'run: Fruity Bass Boost cand2 scene error, instantiated true, processed false\n',
+          deferUninstantiatedFail,
+          onDeferredFail,
+          ...fakeIo,
+        });
+        return { plugin: 'Fruity Bass Boost', instantiated: true, processed: false, error: null, engineStop: realStop };
+      },
+      attemptFallback: async () => { throw new Error('must not run scene (d) when candidate #2 instantiated'); },
+    });
+    const realStopStderr = stderrChunks.join('');
+    ok('Wave 21: selectTargetAttempt discards candidate #1 phantom stop when candidate #2 instantiates and hits real engineStop',
+      !passes(resRealStop) && resRealStop.sceneFile === 'cand2.flp' &&
+      written.length === 1 && written[0].p === '.tmp-plugin-run-fail-cand2.png' &&
+      realStopStderr.includes('returnAddress "0x11aa22bb"') &&
+      !realStopStderr.includes('0x12ede6a2'),
+      JSON.stringify({ written, realStopStderr }));
+
+    // Case 3: scene='c' and ALL candidates miss (Candidate #2 has engineStop !== null) -> flushes ONLY Candidate #2's stopText + sceneLine + logLines + runLine + PNG
+    written.length = 0;
+    stderrChunks.length = 0;
     const resFailC = await selectTargetAttempt({
       pluginName: 'Fruity Balance',
       candidates: ['cand1.flp', 'cand2.flp'],
       scene: 'c',
       emitCapture: fakeEmit,
-      attemptCandidate: async (p, { onDeferredFail }) => {
-        onDeferredFail({
-          png: Buffer.from(`PNG-${p}`),
-          shotPath: `.tmp-plugin-run-fail-${p}.png`,
-          logLines: [`[err] tail from ${p}`],
+      attemptCandidate: async (p, { deferUninstantiatedFail, onDeferredFail }) => {
+        const stop = p === 'cand2.flp' ? phantomStop : null;
+        reportAttemptOutput({
+          targetName: 'Fruity Balance',
+          sceneKind: 'c',
+          instantiated: false,
+          engineStop: stop,
+          sceneLine: `scene (c): ${p}\n`,
+          stopText: stop ? formatEngineStopStderr('Fruity Balance', stop) : '',
+          failCapture: { png: Buffer.from(`PNG-${p}`), shotPath: `.tmp-plugin-run-fail-${p}.png`, logLines: [`[err] tail from ${p}`] },
           runLine: `run: Fruity Balance (${p}) scene error\n`,
+          deferUninstantiatedFail,
+          onDeferredFail,
+          ...fakeIo,
         });
-        return { plugin: 'Fruity Balance', instantiated: false, processed: false, error: `missed ${p}`, engineStop: null };
+        return { plugin: 'Fruity Balance', instantiated: false, processed: false, error: `missed ${p}`, engineStop: stop };
       },
       attemptFallback: async () => { throw new Error('must not run scene (d) when scene=c'); },
     });
-    ok('Wave 20: selectTargetAttempt flushes final candidate deferred fail log and PNG when all scene (c) candidates fail',
+    const failCStderr = stderrChunks.join('');
+    ok('Wave 20/21: selectTargetAttempt flushes final candidate deferred stopText, sceneLine, logLines, runLine, and PNG when all scene (c) candidates fail',
       !passes(resFailC) &&
       written.length === 1 && written[0].p === '.tmp-plugin-run-fail-cand2.flp.png' &&
-      stderrChunks.some((s) => s.includes('[err] tail from cand2.flp')) &&
-      stderrChunks.some((s) => s.includes('run: Fruity Balance (cand2.flp) scene error')) &&
-      !stderrChunks.some((s) => s.includes('cand1.flp')),
-      JSON.stringify({ written, stderrChunks }));
+      failCStderr.includes('scene (c): cand2.flp') &&
+      failCStderr.includes('returnAddress "0x12ede6a2"') &&
+      failCStderr.includes('[err] tail from cand2.flp') &&
+      failCStderr.includes('run: Fruity Balance (cand2.flp) scene error') &&
+      !failCStderr.includes('[err] tail from cand1.flp') &&
+      !failCStderr.includes('scene (c): cand1.flp'),
+      JSON.stringify({ written, failCStderr }));
 
-    // Case 3: scene='auto' where all scene (c) candidates miss, and scene (d) passes -> discards scene (c) deferred capture
+    // Case 4 (live #1683): scene='auto' where 2 scene (c) candidates hit unrelated plugin stops at 0x12ede6a2 and scene (d) passes -> ZERO phantom stops or fail PNGs
     written.length = 0;
     stderrChunks.length = 0;
     const resAutoDPass = await selectTargetAttempt({
-      pluginName: 'Autogun',
-      candidates: ['cand1.flp'],
+      pluginName: 'Frequency Splitter',
+      candidates: ['demo1.flp', 'demo2.flp'],
       scene: 'auto',
       emitCapture: fakeEmit,
-      attemptCandidate: async (p, { onDeferredFail }) => {
-        onDeferredFail({ png: Buffer.from('PNG1'), shotPath: '.tmp-plugin-run-fail-autogun.png', logLines: ['[err] c-miss'], runLine: 'run: c-miss\n' });
-        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'missed', engineStop: null };
+      attemptCandidate: async (p, { deferUninstantiatedFail, onDeferredFail }) => {
+        reportAttemptOutput({
+          targetName: 'Frequency Splitter',
+          sceneKind: 'c',
+          instantiated: false,
+          engineStop: phantomStop,
+          sceneLine: `scene (c): ${p} ERROR did not reach engine-idle\n`,
+          stopText: formatEngineStopStderr('Frequency Splitter', phantomStop),
+          failCapture: { png: Buffer.from(`PNG-${p}`), shotPath: '.tmp-plugin-run-fail-frequency-splitter.png', logLines: ['[err] fle: unrelated plugin abort'] },
+          runLine: `run: Frequency Splitter (${p}) scene (c) scene error, instantiated false, processed false\n`,
+          deferUninstantiatedFail,
+          onDeferredFail,
+          ...fakeIo,
+        });
+        return { plugin: 'Frequency Splitter', instantiated: false, processed: false, error: 'missed', engineStop: phantomStop };
       },
-      attemptFallback: async (tried) => ({
-        ran: true,
-        row: { plugin: 'Autogun', instantiated: true, processed: true, error: null, engineStop: null, sceneKind: 'd', sceneFile: null, candidatesTried: tried },
-      }),
+      attemptFallback: async (tried) => {
+        reportAttemptOutput({
+          targetName: 'Frequency Splitter',
+          sceneKind: 'd',
+          instantiated: true,
+          engineStop: null,
+          sceneLine: 'scene (d): ok\n',
+          stopText: '',
+          failCapture: null,
+          runLine: 'run: Frequency Splitter (effects.frequency-splitter) scene (d) scene ok, instantiated true, processed true\n',
+          deferUninstantiatedFail: false,
+          ...fakeIo,
+        });
+        return {
+          ran: true,
+          row: { plugin: 'Frequency Splitter', instantiated: true, processed: true, error: null, engineStop: null, sceneKind: 'd', sceneFile: null, candidatesTried: tried },
+        };
+      },
     });
-    ok('Wave 20: selectTargetAttempt discards scene (c) deferred fail capture when scene (d) passes',
-      passes(resAutoDPass) && written.length === 0 && stderrChunks.length === 0,
-      JSON.stringify({ resAutoDPass, written, stderrChunks }));
+    const autoDPassStderr = stderrChunks.join('');
+    ok('Wave 20/21: selectTargetAttempt discards scene (c) uninstantiated phantom stops and PNG when scene (d) passes (live #1683)',
+      passes(resAutoDPass) && written.length === 0 &&
+      !autoDPassStderr.includes('engine stop:') && !autoDPassStderr.includes('0x12ede6a2') &&
+      !autoDPassStderr.includes('ERROR did not reach engine-idle'),
+      JSON.stringify({ resAutoDPass, written, autoDPassStderr }));
 
-    // Case 4: scene='auto' where all scene (c) candidates miss and scene (d) cannot run (ran=false) -> flushes scene (c) deferred capture
+    // Case 5 (live #1684 + model-router end-to-end): scene='auto' where scene (c) candidates hit phantom stops at 0x12ede6a2 and scene (d) hits the real Fruity Bass Boost LoadLibraryW("d3d8.dll") stop at 0x11aa22bb -> ZERO phantom stops in stderr OR extractJudgeDiagnostics
+    written.length = 0;
+    stderrChunks.length = 0;
+    const resAutoDFail = await selectTargetAttempt({
+      pluginName: 'Fruity Bass Boost',
+      candidates: ['demo1.flp', 'demo2.flp'],
+      scene: 'auto',
+      emitCapture: fakeEmit,
+      attemptCandidate: async (p, { deferUninstantiatedFail, onDeferredFail }) => {
+        reportAttemptOutput({
+          targetName: 'Fruity Bass Boost',
+          sceneKind: 'c',
+          instantiated: false,
+          engineStop: phantomStop,
+          sceneLine: `scene (c): ${p} ERROR timed out\n`,
+          stopText: formatEngineStopStderr('Fruity Bass Boost', phantomStop),
+          failCapture: { png: Buffer.from(`PHANTOM-${p}`), shotPath: '.tmp-plugin-run-fail-fruity-bass-boost.png', logLines: ['[err] fle: unrelated plugin abort'] },
+          runLine: `run: Fruity Bass Boost (${p}) scene (c) scene error, instantiated false, processed false\n`,
+          deferUninstantiatedFail,
+          onDeferredFail,
+          ...fakeIo,
+        });
+        return { plugin: 'Fruity Bass Boost', instantiated: false, processed: false, error: 'missed', engineStop: phantomStop };
+      },
+      attemptFallback: async (tried) => {
+        reportAttemptOutput({
+          targetName: 'Fruity Bass Boost',
+          sceneKind: 'd',
+          instantiated: true,
+          engineStop: realStop,
+          sceneLine: 'scene (d): opened renamed.flp\n',
+          stopText: formatEngineStopStderr('Fruity Bass Boost', realStop),
+          failCapture: { png: Buffer.from('REAL-D'), shotPath: '.tmp-plugin-run-fail-fruity-bass-boost.png', logLines: ['[err] fle: LoadLibraryW("d3d8.dll") failed'] },
+          runLine: 'run: Fruity Bass Boost (effects.fruity-bass-boost) scene (d) scene error, instantiated true, processed false\n',
+          deferUninstantiatedFail: false,
+          ...fakeIo,
+        });
+        return {
+          ran: true,
+          row: { plugin: 'Fruity Bass Boost', instantiated: true, processed: false, error: null, engineStop: realStop, sceneKind: 'd', sceneFile: null, candidatesTried: tried },
+        };
+      },
+    });
+    const autoDFailStderr = stderrChunks.join('');
+    // Pad with neutral lines (> maxLines) like a real multi-plugin judge.txt to also confirm the skip line never matches JUDGE_DIAG_FAIL_RE
+    const paddedJudge = `${autoDFailStderr}\n${Array.from({ length: 25 }, (_, i) => `info: subsequent step ${i}`).join('\n')}\njudge: 失敗\n`;
+    const judgeDiag = extractJudgeDiagnostics(paddedJudge, { maxLines: 16, maxChars: 2400 });
+    ok('Wave 21: live #1684 end-to-end discards scene (c) phantom 0x12ede6a2 stops and preserves 100% of real scene (d) d3d8.dll diagnostics in stderr and extractJudgeDiagnostics',
+      !passes(resAutoDFail) &&
+      written.length === 1 && written[0].len === Buffer.from('REAL-D').length &&
+      !autoDFailStderr.includes('0x12ede6a2') &&
+      !judgeDiag.includes('0x12ede6a2') &&
+      !judgeDiag.includes('candidate skipped') &&
+      judgeDiag.includes('returnAddress "0x11aa22bb"') &&
+      judgeDiag.includes('LoadLibraryW("d3d8.dll") failed'),
+      JSON.stringify({ written, judgeDiag }));
+
+    // Case 6: scene='auto' where scene (c) candidate hits uninstantiated engineStop and scene (d) cannot run (ran=false) -> flushes scene (c) stopText + capture
     written.length = 0;
     stderrChunks.length = 0;
     const resAutoDNoTemplate = await selectTargetAttempt({
@@ -1226,20 +1532,35 @@ try {
       candidates: ['cand1.flp'],
       scene: 'auto',
       emitCapture: fakeEmit,
-      attemptCandidate: async (p, { onDeferredFail }) => {
-        onDeferredFail({ png: Buffer.from('PNG1'), shotPath: '.tmp-plugin-run-fail-autogun.png', logLines: ['[err] c-miss'], runLine: 'run: c-miss\n' });
-        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'missed', engineStop: null };
+      attemptCandidate: async (p, { deferUninstantiatedFail, onDeferredFail }) => {
+        reportAttemptOutput({
+          targetName: 'Autogun',
+          sceneKind: 'c',
+          instantiated: false,
+          engineStop: phantomStop,
+          sceneLine: 'scene (c): cand1\n',
+          stopText: formatEngineStopStderr('Autogun', phantomStop),
+          failCapture: { png: Buffer.from('PNG1'), shotPath: '.tmp-plugin-run-fail-autogun.png', logLines: ['[err] c-miss'] },
+          runLine: 'run: c-miss\n',
+          deferUninstantiatedFail,
+          onDeferredFail,
+          ...fakeIo,
+        });
+        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'missed', engineStop: phantomStop };
       },
       attemptFallback: async (tried) => ({
         ran: false,
         row: { plugin: 'Autogun', instantiated: false, processed: false, error: 'no template', engineStop: null, sceneKind: null, sceneFile: null, candidatesTried: tried },
       }),
     });
-    ok('Wave 20: selectTargetAttempt flushes scene (c) deferred capture when scene (d) cannot run (ran=false)',
-      !passes(resAutoDNoTemplate) && written.length === 1 && stderrChunks.some((s) => s.includes('[err] c-miss')),
-      JSON.stringify({ written, stderrChunks }));
+    const noTmplStderr = stderrChunks.join('');
+    ok('Wave 20/21: selectTargetAttempt flushes scene (c) deferred stopText and capture when scene (d) cannot run (ran=false)',
+      !passes(resAutoDNoTemplate) && written.length === 1 &&
+      noTmplStderr.includes('returnAddress "0x12ede6a2"') &&
+      noTmplStderr.includes('[err] c-miss'),
+      JSON.stringify({ written, noTmplStderr }));
 
-    // Case 5: Candidate #1 defers, Candidate #2 hits immediate engineStop (does NOT call onDeferredFail) -> must NOT flush stale Candidate #1 capture
+    // Case 7: Candidate #1 defers, Candidate #2 does NOT call onDeferredFail -> must NOT flush stale Candidate #1 capture
     written.length = 0;
     stderrChunks.length = 0;
     await selectTargetAttempt({
@@ -1249,16 +1570,21 @@ try {
       emitCapture: fakeEmit,
       attemptCandidate: async (p, { onDeferredFail }) => {
         if (p === 'cand1.flp') {
-          onDeferredFail({ png: Buffer.from('STALE1'), shotPath: '.tmp-plugin-run-fail-stale.png', logLines: ['[err] stale-1'], runLine: 'run: stale-1\n' });
+          onDeferredFail({ png: Buffer.from('STALE1'), shotPath: '.tmp-plugin-run-fail-stale.png', sceneLine: 'scene (c): stale\n', stopText: 'engine stop: stale\n', logLines: ['[err] stale-1'], runLine: 'run: stale-1\n' });
           return { plugin: 'Autogun', instantiated: false, processed: false, error: 'missed', engineStop: null };
         }
-        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'stopped', engineStop: { exit: { reason: 'stopped', code: 134 } } };
+        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'stopped', engineStop: phantomStop };
       },
       attemptFallback: async () => { throw new Error('unused'); },
     });
-    ok('Wave 20: selectTargetAttempt clears pendingFail before each candidate so an immediate crash on candidate #2 is never overwritten by candidate #1',
+    ok('Wave 20/21: selectTargetAttempt clears pendingFail before each candidate so candidate #1 stale capture is never flushed after candidate #2',
       written.length === 0 && stderrChunks.length === 0,
       JSON.stringify({ written, stderrChunks }));
+
+    // Structural invariant (L-103/L-108): deferUninstantiatedFail replaces deferNonStopFail cleanly with zero legacy alias
+    ok('Wave 21: tools/plugin-run/run.mjs uses deferUninstantiatedFail && !instantiated with zero deferNonStopFail compat shim (L-103/L-108)',
+      /deferUninstantiatedFail && !instantiated/.test(runSrc) &&
+      !/deferNonStopFail/.test(runSrc));
   }
 }
 

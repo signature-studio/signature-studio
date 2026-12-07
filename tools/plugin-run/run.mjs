@@ -817,9 +817,11 @@ async function engineStopNow(ev) {
   return engineStopOf(await lines(), snap?.exit ?? null);
 }
 
-/** Writes a deferred fail capture (PNG screenshot + filtered engine log + run summary line) once a target's final outcome fails. */
+/** Writes a fail capture (scene/engine-stop stderr + PNG screenshot + filtered engine log + run summary line). */
 export function emitFailCapture(capture, { stderr = (s) => process.stderr.write(s), writeFile = fs.writeFileSync } = {}) {
   if (!capture || typeof capture !== 'object') return false;
+  if (capture.sceneLine) stderr(capture.sceneLine);
+  if (capture.stopText) stderr(capture.stopText);
   if (capture.png && capture.shotPath) writeFile(capture.shotPath, capture.png);
   if (Array.isArray(capture.logLines) && capture.logLines.length > 0) {
     stderr(`engine log (last ${capture.logLines.length}, routine probes/memory-usage filtered):\n${capture.logLines.join('\n')}\n`);
@@ -828,7 +830,39 @@ export function emitFailCapture(capture, { stderr = (s) => process.stderr.write(
   return true;
 }
 
-/** Runs one plug-in target across scene (c) candidates and optional scene (d) fallback, deferring non-stop candidate fail dumps/screenshots until the target's final outcome fails so a plugin that passes on a later candidate never pollutes stderr or leaves .tmp-plugin-run-fail-*.png behind. */
+/** Emits or defers one measureOnce attempt's stderr/PNG diagnostics so an uninstantiated scene (c) candidate (even when an unrelated plugin in the demo .flp triggers engineStop) never pollutes stderr or disk unless the target's final outcome fails. */
+export function reportAttemptOutput({
+  targetName,
+  sceneKind,
+  instantiated,
+  engineStop,
+  sceneLine = '',
+  stopText = '',
+  failCapture = null,
+  runLine = '',
+  deferUninstantiatedFail = false,
+  onDeferredFail = null,
+  stderr = (s) => process.stderr.write(s),
+  writeFile = fs.writeFileSync,
+}) {
+  const payload = {
+    png: failCapture?.png ?? null,
+    shotPath: failCapture?.shotPath ?? null,
+    logLines: failCapture?.logLines ?? null,
+    sceneLine,
+    stopText,
+    runLine,
+  };
+  if (deferUninstantiatedFail && !instantiated) {
+    onDeferredFail?.(payload);
+    stderr(`scene (${sceneKind}) candidate skipped (${targetName}): did not ask for plugin${engineStop ? ' (stopped before target instantiated)' : ''}\n`);
+    return { deferred: true };
+  }
+  emitFailCapture(payload, { stderr, writeFile });
+  return { deferred: false };
+}
+
+/** Runs one plug-in target across scene (c) candidates and optional scene (d) fallback, deferring all uninstantiated candidate fail outputs (including engineStop from unrelated plugins in a demo .flp) until the target's final outcome fails so a plugin that later runs in scene (c) or (d) never pollutes stderr or leaves stray .tmp-plugin-run-fail-*.png behind. */
 export async function selectTargetAttempt({
   pluginName,
   candidates,
@@ -844,7 +878,7 @@ export async function selectTargetAttempt({
   const { index, row, last } = await firstAsking(candidates, (p) => {
     pendingFail = null;
     return attemptCandidate(p, {
-      deferNonStopFail: true,
+      deferUninstantiatedFail: true,
       onDeferredFail: (cap) => { pendingFail = cap; },
     });
   });
@@ -862,11 +896,11 @@ export async function selectTargetAttempt({
 }
 
 /** one launch: the plug-in's DLL named by `target`, in the scene given ({kind:'c' or 'd', projectPath}), from the navigation to the end of the scene; returns the JSON line's object */
-async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = false, onDeferredFail = null } = {}) {
+async function measureOnce(port, target, scene, shotDir, { deferUninstantiatedFail = false, onDeferredFail = null } = {}) {
   const out = blankRow(target.name, null);
   const wasmRe = wasmReadRe(target.stem);
   const root = fs.mkdtempSync(path.join(repo, '.tmp-plugin-run-'));
-  let chrome = null, cdp = null, targetId = null, failCapture = null;
+  let chrome = null, cdp = null, targetId = null, failCapture = null, sceneLine = '', stopText = '';
   try {
     chrome = await launchChrome({ profile: path.join(root, 'profile'), extraArgs: ISOLATION });
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
@@ -907,10 +941,10 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
       out.nonSilentQuanta = sc.block?.numbers?.nonSilentQuanta ?? null;
       out.quantaWhilePlaying = sc.block?.numbers?.quantaWhilePlaying ?? null;
       out.error = sc.error ?? (out.instantiated ? null : `the guest did not ask for ${target.name} in scene (${scene.kind}) (no ${wasmRe} read with requested=1); state ${sc.state}`);
-      process.stderr.write(`scene (${scene.kind}): ${sc.steps.join('; ')}${sc.error ? ` ERROR ${sc.error}` : ''}\n`);
+      sceneLine = `scene (${scene.kind}): ${sc.steps.join('; ')}${sc.error ? ` ERROR ${sc.error}` : ''}\n`;
     }
     out.engineStop = await engineStopNow(ev);
-    if (out.engineStop) process.stderr.write(formatEngineStopStderr(target.name, out.engineStop));
+    if (out.engineStop) stopText = formatEngineStopStderr(target.name, out.engineStop);
     if (out.error !== null || !out.processed || out.engineStop !== null) {
       const s = await S('Page.captureScreenshot', { format: 'png' }).catch(() => null);
       const rawLines = await ev('window.__app.engineLog()').catch(() => null);
@@ -919,7 +953,6 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
         png: s ? Buffer.from(s.data, 'base64') : null,
         shotPath: path.join(shotDir, `.tmp-plugin-run-fail-${target.folder.toLowerCase().replace(/\s+/g, '-')}.png`),
         logLines: lines && lines.length > 0 ? lines : null,
-        runLine: null,
       };
     }
   } catch (e) {
@@ -931,14 +964,18 @@ async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = fa
     fs.rmSync(root, { recursive: true, force: true });
   }
   const runLine = `run: ${target.name} (${target.key}) scene (${scene.kind}) ${out.error === null ? 'scene ok' : 'scene error'}, instantiated ${out.instantiated}, processed ${out.processed}, elapsedMs ${out.elapsedMs}\n`;
-  if (deferNonStopFail && !out.instantiated && out.engineStop === null) {
-    const deferred = failCapture ? { ...failCapture, runLine } : { png: null, shotPath: null, logLines: null, runLine };
-    onDeferredFail?.(deferred);
-    process.stderr.write(`scene (${scene.kind}) candidate skipped (${target.name}): did not ask for plugin\n`);
-  } else {
-    if (failCapture) emitFailCapture(failCapture);
-    process.stderr.write(runLine);
-  }
+  reportAttemptOutput({
+    targetName: target.name,
+    sceneKind: scene.kind,
+    instantiated: out.instantiated,
+    engineStop: out.engineStop,
+    sceneLine,
+    stopText,
+    failCapture,
+    runLine,
+    deferUninstantiatedFail,
+    onDeferredFail,
+  });
   return out;
 }
 
