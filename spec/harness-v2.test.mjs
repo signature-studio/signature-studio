@@ -10175,3 +10175,70 @@ test('Wave 19: extractJudgeDiagnostics filters benign filedlg/act1-net/pixel tel
   assert.match(diag, /\[err\] filedlg: the volume did not take the chosen file .*: cancelled/, 'real filedlg cancelled failure must be preserved');
   assert.equal(diag.includes('first non-background pixel'), false, 'decision-0126 pixel runtime message must be stripped as noise');
 });
+
+test('Wave 20: extractJudgeDiagnostics strips [err]-prefixed window dumps and 4 verified benign boot/window lines, preserves holds>=1/pthread_mutex_lock/fle: warn, and enforces two-tier priority so Tier-1 crash lines cannot be evicted by Tier-2 [err] chatter', () => {
+  // 1. Exact fail-closed filtering on [err]-prefixed window dumps and the 4 verified lift/runtime boot/window lines
+  const bootNoiseSample = [
+    ...Array.from({ length: 12 }, (_, i) => `info: pre-run step ${i}`),
+    '[err]   window table: 9 entries, 9 live; top-level windows in z-order, top first:',
+    '[err]     handle 0x7f990020 lid 8 class "TLightweightLayeredControl" title "" rect (922, 309, 334 x 476)',
+    '[err]     handle 0x7f990024 lid 9 class "TPUtilWindow" title "" rect (0, 0, 0 x 0)',
+    '[err] surface of top-level window lid 8: 334x476',
+    '[err] first non-background pixel on a drawing surface (decision 0126): lid 8',
+    '[err] first drawing call discarded because its window is not visible (decision 0126, S-draw-hidden): BitBlt into the surface of top-level window lid 14; function entries since the program began: 0',
+    '[err] input: WM_DISPLAYCHANGE 1836x1056 dpi 96 to 27 top-level windows',
+    '[err] fle: display-change: thread 0 holds 0 libc mutex(es); guest stack at rsp: 86a11e',
+    '[err] fle: webview2 area: 280598 pixels given the desk colour when the surface of lid 14 was made (Issue #1483)',
+    '[err] fle: webview2 area: 280598 pixels given the desk colour after a write to lid 14 (Issue #1483)',
+    // Fail-closed lines that MUST survive:
+    '[err] fle: warn: RegCreateKeyExW: empty component in "Software\\Image-Line\\Shared\\" (caller 0x5af704)',
+    '[err] fle: display-change: thread 0 holds 1 libc mutex(es); guest stack at rsp: 86a11e',
+    '[err] fle: pthread_mutex_lock: thread 0 holds 1 libc mutex(es); guest stack at rsp: 99a11e',
+    ...Array.from({ length: 8 }, (_, i) => `info: post-run step ${i}`),
+    'judge: 受け入れコマンドが失敗した',
+  ].join('\n');
+  const bootDiag = extractJudgeDiagnostics(bootNoiseSample, { maxLines: 15, maxChars: 3200 });
+  assert.equal(bootDiag.includes('window table:'), false);
+  assert.equal(bootDiag.includes('TLightweightLayeredControl'), false);
+  assert.equal(bootDiag.includes('TPUtilWindow'), false);
+  assert.equal(bootDiag.includes('surface of top-level window'), false);
+  assert.equal(bootDiag.includes('first non-background pixel'), false);
+  assert.equal(bootDiag.includes('S-draw-hidden'), false);
+  assert.equal(bootDiag.includes('WM_DISPLAYCHANGE'), false);
+  assert.equal(bootDiag.includes('holds 0 libc mutex(es)'), false);
+  assert.equal(bootDiag.includes('webview2 area:'), false);
+  assert.match(bootDiag, /\[err\] fle: warn: RegCreateKeyExW/);
+  assert.match(bootDiag, /\[err\] fle: display-change: thread 0 holds 1 libc mutex\(es\);/);
+  assert.match(bootDiag, /\[err\] fle: pthread_mutex_lock: thread 0 holds 1 libc mutex\(es\);/);
+
+  // 2. Two-tier priority under BOTH line-count AND char-budget pressure:
+  // Autogun Tier-1 crash lines followed by 40 distinct verbose Tier-2 [err] lines (exceeding both maxLines=20 and maxChars=2200)
+  // MUST retain Autogun's engine stop, returnAddress, == stop:, abort kind:, guest stack at rsp, and run: processed false in chronological order!
+  const floodSample = [
+    ...Array.from({ length: 10 }, (_, i) => `info: setup ${i}`),
+    'engine stop: plugin "Autogun", exit {"reason":"stopped","code":134}, stop "== stop: SIGABRT", returnAddress "0x13251be2", stopLastEngine "fle: ExitProcess(0)"',
+    'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
+    'sigengine: runtime message: SomeAPI: unimplemented feature XYZ',
+    'sigengine: abort kind: (not a runtime message)',
+    'sigengine: guest stack at rsp (return address): 0x13251be2 0x4df7b0e0',
+    'run: Autogun (generators.autogun.autogun_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 12275.4',
+    ...Array.from({ length: 40 }, (_, i) => `[err] fle: warn: distinct trailing warning #${i} detail=${'x'.repeat(110)}`),
+    'loadavg 2.31 2.23 3.08, nproc 4',
+    'judge: 起動確認の結果: {"state":"engine-idle","error":null,"standIn":false,"elapsedMs":12192}',
+    'judge: 受け入れコマンドが失敗した',
+  ].join('\n');
+  const floodDiag = extractJudgeDiagnostics(floodSample, { maxLines: 20, maxChars: 2200 });
+  assert.ok(floodDiag.length <= 2200, `floodDiag must stay <= 2200 chars (got ${floodDiag.length})`);
+  assert.match(floodDiag, /plugin "Autogun".*returnAddress "0x13251be2"/);
+  assert.match(floodDiag, /sigengine: == stop: SIGABRT/);
+  assert.match(floodDiag, /sigengine: runtime message: SomeAPI: unimplemented feature XYZ/);
+  assert.match(floodDiag, /sigengine: abort kind: \(not a runtime message\)/);
+  assert.match(floodDiag, /sigengine: guest stack at rsp.*0x13251be2/);
+  assert.match(floodDiag, /run: Autogun .*processed false/);
+  assert.match(floodDiag, /judge: 受け入れコマンドが失敗した/);
+  assert.ok(
+    floodDiag.indexOf('engine stop: plugin "Autogun"') < floodDiag.indexOf('run: Autogun') &&
+    floodDiag.indexOf('run: Autogun') < floodDiag.indexOf('judge: 受け入れコマンドが失敗した'),
+    'chronological ordering must be preserved across Tier-1 + Tier-2 + tail',
+  );
+});

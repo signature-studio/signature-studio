@@ -27,7 +27,7 @@ try {
   console.log(`FAIL 道具が読めない: ${e.message.split('\n')[0]}`);
   process.exit(1);
 }
-const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
+const { keyOf, effectRows, resolveNames, projectFor, wasmReadRe, isPlayFailure, playFailuresOf, candidatesFor, passes, sceneProjectFor, engineStopOf, formatEngineStopStderr, selectFailEngineLogLines, emitFailCapture, selectTargetAttempt, openProjectInDialog, FILE_DLG_WAIT_STATE_EXPR, FILE_DLG_DIAG_EXPR } = m;
 const flp = await import(pathToFileURL(path.join(ROOT, 'tools/plugin-run/flp.mjs')).href);
 
 // 1) 存在しない名前は 1 で止まる(標準出力は空。バンドルの場所は読まれないので、在るディレクトリを渡す)
@@ -1092,6 +1092,17 @@ try {
     '[err] fle: act1-net\t#71\tHttpOpenRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> handle 0x7ffab10000c8',
     '[err] fle: act1-net\t#72\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> HTTP 200 (1024 bytes)',
     '[err] fle: act1-net\t#73\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\theaders=NULL\tflags=0',
+    '[err]   window table: 9 entries, 9 live; top-level windows in z-order, top first:',
+    '[err]     handle 0x7f990020 lid 8 class "TLightweightLayeredControl" title ""',
+    '[err] first non-background pixel on a drawing surface (decision 0126): lid 8',
+    '[err] first drawing call discarded because its window is not visible (decision 0126, S-draw-hidden): BitBlt into the surface of top-level window lid 14; function entries since the program began: 0',
+    '[err] input: WM_DISPLAYCHANGE 1836x1056 dpi 96 to 27 top-level windows',
+    '[err] fle: display-change: thread 0 holds 0 libc mutex(es); guest stack at rsp: 86a11e',
+    '[err] fle: webview2 area: 280598 pixels given the desk colour when the surface of lid 14 was made (Issue #1483)',
+    '[err] fle: webview2 area: 280598 pixels given the desk colour after a write to lid 14 (Issue #1483)',
+    '[err] fle: display-change: thread 0 holds 1 libc mutex(es); guest stack at rsp: 86a11e',
+    '[err] fle: pthread_mutex_lock: thread 0 holds 1 libc mutex(es); guest stack at rsp: 99a11e',
+    '[err] fle: warn: RegCreateKeyExW: empty component in "Software\\Image-Line\\Shared\\" (caller 0x5af704)',
     '[err] fle: act1-net\t#74\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> HTTP 404 (0 bytes)',
     '[err] fle: act1-net\t#75\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> error 12007',
     '[err] fle: act1-net\t#76\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> HTTP 500 (64 bytes)',
@@ -1100,16 +1111,19 @@ try {
     '[err] fle: ExitProcess(0) at 0x1121e3d2',
     'sigengine: == stop: ExitProcess(0)',
   ], 40);
-  ok('Wave 18/19: selectFailEngineLogLines drops memory-usage, routine probes, benign filedlg/act1-net 2xx/handle/InternetOpenUrlW-entry telemetry while preserving filedlg cancelled, InternetOpenUrlW & HttpEndRequestW 4xx/5xx/errors, and real crash lines',
-    filteredLog.length === 8 &&
+  ok('Wave 18/19/20: selectFailEngineLogLines drops benign boot/window/display-change(0)/webview2-area/filedlg/act1-net telemetry while preserving holds>=1, pthread_mutex_lock, fle: warn, filedlg cancelled, act1-net failures, and real crash lines',
+    filteredLog.length === 11 &&
     filteredLog[0].includes('filedlg: the volume did not take the chosen file') &&
-    filteredLog[1].includes('InternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> HTTP 404') &&
-    filteredLog[2].includes('InternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> error 12007') &&
-    filteredLog[3].includes('-> HTTP 500') &&
-    filteredLog[4].includes('-> error 12007') &&
-    filteredLog[5].includes('-> start failed (12029)') &&
-    filteredLog[6] === '[err] fle: ExitProcess(0) at 0x1121e3d2' &&
-    filteredLog[7] === 'sigengine: == stop: ExitProcess(0)',
+    filteredLog[1].includes('holds 1 libc mutex(es)') &&
+    filteredLog[2].includes('fle: pthread_mutex_lock:') &&
+    filteredLog[3].includes('fle: warn: RegCreateKeyExW') &&
+    filteredLog[4].includes('InternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> HTTP 404') &&
+    filteredLog[5].includes('InternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> error 12007') &&
+    filteredLog[6].includes('-> HTTP 500') &&
+    filteredLog[7].includes('-> error 12007') &&
+    filteredLog[8].includes('-> start failed (12029)') &&
+    filteredLog[9] === '[err] fle: ExitProcess(0) at 0x1121e3d2' &&
+    filteredLog[10] === 'sigengine: == stop: ExitProcess(0)',
     JSON.stringify(filteredLog));
 
   const probeOnlyLog = selectFailEngineLogLines([
@@ -1122,6 +1136,130 @@ try {
     probeOnlyLog[0] === '[err] missing-path: C:\\FL\\a.ini' &&
     probeOnlyLog[1] === '[err] missing-proc: user32!Bar',
     JSON.stringify(probeOnlyLog));
+
+  // (o) Wave 20: selectTargetAttempt + emitFailCapture defer non-stop candidate fail dumps/PNGs until final target fails
+  {
+    const written = [];
+    const stderrChunks = [];
+    const fakeEmit = (cap) => emitFailCapture(cap, {
+      stderr: (s) => stderrChunks.push(s),
+      writeFile: (p, buf) => written.push({ p, len: buf.length }),
+    });
+
+    // Case 1: Candidate #1 misses (instantiated=false, engineStop=null) and defers fail capture; Candidate #2 passes -> ZERO fail log / ZERO PNG emitted
+    const resPass = await selectTargetAttempt({
+      pluginName: 'Fruity Balance',
+      candidates: ['cand1.flp', 'cand2.flp'],
+      scene: 'auto',
+      emitCapture: fakeEmit,
+      attemptCandidate: async (p, { deferNonStopFail, onDeferredFail }) => {
+        if (p === 'cand1.flp') {
+          if (deferNonStopFail) {
+            onDeferredFail({
+              png: Buffer.from('PNG1'),
+              shotPath: '.tmp-plugin-run-fail-fruity-balance.png',
+              logLines: ['[err] fle: act1-net\t#85\t-> HTTP 401 (186 bytes)'],
+              runLine: 'run: Fruity Balance scene (c) scene error, instantiated false, processed false\n',
+            });
+          }
+          return { plugin: 'Fruity Balance', instantiated: false, processed: false, error: 'did not ask', engineStop: null };
+        }
+        return { plugin: 'Fruity Balance', instantiated: true, processed: true, error: null, engineStop: null };
+      },
+      attemptFallback: async () => { throw new Error('must not run scene (d) when scene (c) candidate #2 asked'); },
+    });
+    ok('Wave 20: selectTargetAttempt discards candidate #1 deferred fail log and PNG when candidate #2 passes',
+      passes(resPass) && resPass.sceneFile === 'cand2.flp' && written.length === 0 && stderrChunks.length === 0,
+      JSON.stringify({ resPass, written, stderrChunks }));
+
+    // Case 2: scene='c' and ALL candidates miss -> flushes ONLY the last candidate's deferred fail log and PNG
+    const resFailC = await selectTargetAttempt({
+      pluginName: 'Fruity Balance',
+      candidates: ['cand1.flp', 'cand2.flp'],
+      scene: 'c',
+      emitCapture: fakeEmit,
+      attemptCandidate: async (p, { onDeferredFail }) => {
+        onDeferredFail({
+          png: Buffer.from(`PNG-${p}`),
+          shotPath: `.tmp-plugin-run-fail-${p}.png`,
+          logLines: [`[err] tail from ${p}`],
+          runLine: `run: Fruity Balance (${p}) scene error\n`,
+        });
+        return { plugin: 'Fruity Balance', instantiated: false, processed: false, error: `missed ${p}`, engineStop: null };
+      },
+      attemptFallback: async () => { throw new Error('must not run scene (d) when scene=c'); },
+    });
+    ok('Wave 20: selectTargetAttempt flushes final candidate deferred fail log and PNG when all scene (c) candidates fail',
+      !passes(resFailC) &&
+      written.length === 1 && written[0].p === '.tmp-plugin-run-fail-cand2.flp.png' &&
+      stderrChunks.some((s) => s.includes('[err] tail from cand2.flp')) &&
+      stderrChunks.some((s) => s.includes('run: Fruity Balance (cand2.flp) scene error')) &&
+      !stderrChunks.some((s) => s.includes('cand1.flp')),
+      JSON.stringify({ written, stderrChunks }));
+
+    // Case 3: scene='auto' where all scene (c) candidates miss, and scene (d) passes -> discards scene (c) deferred capture
+    written.length = 0;
+    stderrChunks.length = 0;
+    const resAutoDPass = await selectTargetAttempt({
+      pluginName: 'Autogun',
+      candidates: ['cand1.flp'],
+      scene: 'auto',
+      emitCapture: fakeEmit,
+      attemptCandidate: async (p, { onDeferredFail }) => {
+        onDeferredFail({ png: Buffer.from('PNG1'), shotPath: '.tmp-plugin-run-fail-autogun.png', logLines: ['[err] c-miss'], runLine: 'run: c-miss\n' });
+        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'missed', engineStop: null };
+      },
+      attemptFallback: async (tried) => ({
+        ran: true,
+        row: { plugin: 'Autogun', instantiated: true, processed: true, error: null, engineStop: null, sceneKind: 'd', sceneFile: null, candidatesTried: tried },
+      }),
+    });
+    ok('Wave 20: selectTargetAttempt discards scene (c) deferred fail capture when scene (d) passes',
+      passes(resAutoDPass) && written.length === 0 && stderrChunks.length === 0,
+      JSON.stringify({ resAutoDPass, written, stderrChunks }));
+
+    // Case 4: scene='auto' where all scene (c) candidates miss and scene (d) cannot run (ran=false) -> flushes scene (c) deferred capture
+    written.length = 0;
+    stderrChunks.length = 0;
+    const resAutoDNoTemplate = await selectTargetAttempt({
+      pluginName: 'Autogun',
+      candidates: ['cand1.flp'],
+      scene: 'auto',
+      emitCapture: fakeEmit,
+      attemptCandidate: async (p, { onDeferredFail }) => {
+        onDeferredFail({ png: Buffer.from('PNG1'), shotPath: '.tmp-plugin-run-fail-autogun.png', logLines: ['[err] c-miss'], runLine: 'run: c-miss\n' });
+        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'missed', engineStop: null };
+      },
+      attemptFallback: async (tried) => ({
+        ran: false,
+        row: { plugin: 'Autogun', instantiated: false, processed: false, error: 'no template', engineStop: null, sceneKind: null, sceneFile: null, candidatesTried: tried },
+      }),
+    });
+    ok('Wave 20: selectTargetAttempt flushes scene (c) deferred capture when scene (d) cannot run (ran=false)',
+      !passes(resAutoDNoTemplate) && written.length === 1 && stderrChunks.some((s) => s.includes('[err] c-miss')),
+      JSON.stringify({ written, stderrChunks }));
+
+    // Case 5: Candidate #1 defers, Candidate #2 hits immediate engineStop (does NOT call onDeferredFail) -> must NOT flush stale Candidate #1 capture
+    written.length = 0;
+    stderrChunks.length = 0;
+    await selectTargetAttempt({
+      pluginName: 'Autogun',
+      candidates: ['cand1.flp', 'cand2.flp'],
+      scene: 'c',
+      emitCapture: fakeEmit,
+      attemptCandidate: async (p, { onDeferredFail }) => {
+        if (p === 'cand1.flp') {
+          onDeferredFail({ png: Buffer.from('STALE1'), shotPath: '.tmp-plugin-run-fail-stale.png', logLines: ['[err] stale-1'], runLine: 'run: stale-1\n' });
+          return { plugin: 'Autogun', instantiated: false, processed: false, error: 'missed', engineStop: null };
+        }
+        return { plugin: 'Autogun', instantiated: false, processed: false, error: 'stopped', engineStop: { exit: { reason: 'stopped', code: 134 } } };
+      },
+      attemptFallback: async () => { throw new Error('unused'); },
+    });
+    ok('Wave 20: selectTargetAttempt clears pendingFail before each candidate so an immediate crash on candidate #2 is never overwritten by candidate #1',
+      written.length === 0 && stderrChunks.length === 0,
+      JSON.stringify({ written, stderrChunks }));
+  }
 }
 
 console.log(failed === 0 ? 'ok   spec/plugin-run.test.mjs: 全部通った' : `FAIL spec/plugin-run.test.mjs: ${failed} 件`);
