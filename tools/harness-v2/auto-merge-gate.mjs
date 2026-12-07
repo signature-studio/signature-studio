@@ -23,6 +23,18 @@ export const CHECK_BUILD_DEPENDABOT_ENGINE = 'Build Dependabot Rust & App (Zero-
 export const CHECK_BUNDLE_DEPENDABOT_ENGINE = 'Bundle Dependabot Engine (Zero-emsdk Cached)';
 export const CHECK_VERIFY_DEPENDABOT_ENGINE = 'Verify Dependabot Engine Bundle (Trusted Main)';
 export const CHECK_LLM_REVIEW = 'LLM Code Review';
+export const LLM_REVIEW_CHECK_NAMES = new Set([
+  CHECK_LLM_REVIEW,
+  'Submit LLM Review Verdict',
+  'resolve',
+]);
+const LLM_REVIEW_CHECK_NAMES_LOWER = new Set([...LLM_REVIEW_CHECK_NAMES].map((n) => n.toLowerCase()));
+
+export function isLlmReviewCheck(name = '', run = null) {
+  const lower = String(name ?? '').trim().toLowerCase();
+  if (!LLM_REVIEW_CHECK_NAMES_LOWER.has(lower)) return false;
+  return String(run?.app?.slug ?? '').trim().toLowerCase() === 'github-actions';
+}
 export const CHECK_BUILD_ENGINE = 'Build Engine & Bundle (Zero-emsdk Cached)';
 export const ENGINE_E2E_CHECKS = [
   'Tier-1 E2E (smoke-dpr1)',
@@ -382,6 +394,39 @@ export function evaluateAutoMerge({
   if (changesRequestedBy.length > 0) {
     return { action: 'block', reason: `changes requested by: ${changesRequestedBy.join(', ')}` };
   }
+  const scope = detectPrScope(files);
+  if (isWorkerPr && isConflictingPr(pr)) {
+    const issueNumber = extractWorkerIssueNumber(headRef);
+    if (issueNumber) {
+      if (enforcedChecks === null) {
+        return {
+          action: 'wait',
+          reason: 'waiting: branch protection rules unavailable (fail-closed; re-run auto-merge job to retry)',
+          waitKind: 'lookup',
+          settleable: true,
+        };
+      }
+      const hasMergeQueue = Boolean(enforcedChecks.hasMergeQueue);
+      if (hasMergeQueue && mergeQueueLookupFailed) {
+        return {
+          action: 'wait',
+          reason: 'waiting: mergeQueueEntry lookup unavailable (fail-closed; re-run auto-merge job to retry)',
+          waitKind: 'lookup',
+          settleable: true,
+        };
+      }
+      return {
+        action: 'merge-conflict',
+        reason: `PR #${pr.number ?? '?'} (${headRef}) has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge and requesting merge-conflict recovery`,
+        issueNumber,
+        prNumber: Number(pr.number ?? 0) || null,
+        headSha,
+        approvedBy,
+        scope,
+        hasMergeQueue,
+      };
+    }
+  }
   const latest = latestCheckRunsByName(checkRuns);
   const externalLatest = dependabotPr ? latestCheckRunsByName(externalCheckRuns) : new Map();
   if (approvedBy.length === 0 || (dependabotPr && !approvedBy.includes(REVIEW_BOT_LOGIN))) {
@@ -415,8 +460,12 @@ export function evaluateAutoMerge({
     };
   }
 
-  const scope = detectPrScope(files);
   const required = requiredChecksForScope(scope);
+  const ocPmApprovedOnHead = approvedBy.includes(REVIEW_BOT_LOGIN);
+  const hasPendingLlmReviewCheck = [latest, externalLatest].some((runMap) =>
+    [...runMap.entries()].some(([name, run]) => isLlmReviewCheck(name, run) && run.status !== 'completed'),
+  );
+  const llmReviewSatisfiedByApproval = !dependabotPr && ocPmApprovedOnHead && !hasPendingLlmReviewCheck;
 
   const failing = [];
   const pendingNonCodeQl = [];
@@ -443,6 +492,9 @@ export function evaluateAutoMerge({
           pendingNonCodeQl.push(name);
         }
       } else if (FAILING_CONCLUSIONS.has(String(run.conclusion ?? '').toLowerCase())) {
+        if (isLlmReviewCheck(name, run) && llmReviewSatisfiedByApproval && !enforcedChecks?.requiredContexts?.has(name)) {
+          continue;
+        }
         failing.push(`${name}=${run.conclusion}`);
       }
     }
@@ -475,6 +527,11 @@ export function evaluateAutoMerge({
       if (failedOrPendingRun || !approvedBy.includes(REVIEW_BOT_LOGIN)) {
         missingOrUnmet.push(name);
       }
+      continue;
+    }
+    if (name === CHECK_LLM_REVIEW) {
+      if (llmReviewSatisfiedByApproval || isSuccessRun(latest.get(name))) continue;
+      missingOrUnmet.push(name);
       continue;
     }
     if (dependabotPr) {
@@ -542,19 +599,6 @@ export function evaluateAutoMerge({
     };
   }
   if (isConflictingPr(pr)) {
-    const issueNumber = isWorkerPr ? extractWorkerIssueNumber(headRef) : null;
-    if (isWorkerPr && issueNumber) {
-      return {
-        action: 'merge-conflict',
-        reason: `PR #${pr.number ?? '?'} (${headRef}) has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge and requesting merge-conflict recovery`,
-        issueNumber,
-        prNumber: Number(pr.number ?? 0) || null,
-        headSha,
-        approvedBy,
-        scope,
-        hasMergeQueue,
-      };
-    }
     return {
       action: 'block',
       reason: `PR has merge conflicts with ${baseRef} (DIRTY/CONFLICTING); skipping auto-merge`,
@@ -961,6 +1005,13 @@ export function runCheckAndMerge({
   return { ...result, polls: polls + 1, mergeOutcome, conflictNotification };
 }
 
+export function autoMergeExitCode(decision = {}) {
+  if (decision?.action === 'wait' && (decision.waitKind === 'lookup' || decision.waitKind === 'mergeable')) {
+    return 1;
+  }
+  return 0;
+}
+
 function main(argv) {
   const [cmd, prNum, headSha, selfCheckName = ''] = argv;
   if (cmd !== 'check-and-merge' || !prNum || !headSha) {
@@ -1000,7 +1051,13 @@ function main(argv) {
       : {}),
   };
   console.log(JSON.stringify(output, null, 2));
-  return 0;
+  const exitCode = autoMergeExitCode(decision);
+  if (exitCode !== 0) {
+    process.stderr.write(
+      `auto-merge-gate: settle loop exhausted on transient waitKind=${decision.waitKind}; exiting ${exitCode} to trigger cooldown-gated auto-merge:recheck\n`,
+    );
+  }
+  return exitCode;
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

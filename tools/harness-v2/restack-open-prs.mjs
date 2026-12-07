@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  HOLD_MERGE_LABEL,
   evaluateLivePrAutoMerge,
   extractWorkerIssueNumber,
   fetchEnforcedBranchChecks,
@@ -21,6 +22,7 @@ const SHA_RE = /^[0-9a-f]{40}$/i;
 const RETARGET_CLOCK_SKEW_MS = 60 * 1000;
 const RETARGET_WINDOW_MS = 30 * 60 * 1000;
 const DEFAULT_MERGEABLE_POLL_DELAYS_MS = [5000, 5000, 5000];
+export const DEFAULT_MAX_TOTAL_POLL_MS = 90_000;
 
 function sleepSync(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return;
@@ -55,15 +57,23 @@ const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $cursor: String) 
   }
 }`;
 
-export function extractMergedParentBranches(closedPrs = [], pushedShas = new Set()) {
+export function extractMergedParentBranches(
+  closedPrs = [],
+  pushedShas = new Set(),
+  { openBaseRefs = null, openHeadRefs = null } = {},
+) {
+  const baseRefs = openBaseRefs instanceof Set ? openBaseRefs : openBaseRefs ? new Set(openBaseRefs) : null;
+  const headRefs = openHeadRefs instanceof Set ? openHeadRefs : openHeadRefs ? new Set(openHeadRefs) : null;
   const parents = new Map();
   for (const pr of closedPrs) {
     if (!pr?.merged_at) continue;
     if (String(pr.base?.ref ?? '') !== 'main') continue;
-    const mergeSha = String(pr.merge_commit_sha ?? '');
-    if (!mergeSha || !pushedShas.has(mergeSha)) continue;
     const headRef = String(pr.head?.ref ?? '');
     if (!headRef || headRef === 'main') continue;
+    const mergeSha = String(pr.merge_commit_sha ?? '');
+    const matchedPush = Boolean(mergeSha && pushedShas.has(mergeSha));
+    const matchedOpenBase = Boolean(baseRefs && baseRefs.has(headRef) && !(headRefs && headRefs.has(headRef)));
+    if (!matchedPush && !matchedOpenBase) continue;
     const mergedAtMs = Date.parse(String(pr.merged_at));
     if (!Number.isFinite(mergedAtMs)) continue;
     const prev = parents.get(headRef);
@@ -269,8 +279,8 @@ export function selectMergeReadyCandidates({ repo = '', openPrs = [], skipNumber
   return candidates;
 }
 
-function isStuckArmedConflict(livePr, headSha, { repo = '', hasMergeQueue = false } = {}) {
-  if (!livePr || livePr.auto_merge == null) return false;
+export function isStuckWorkerConflict(livePr, headSha, { repo = '', hasMergeQueue = false } = {}) {
+  if (!livePr) return false;
   if (hasMergeQueue ? livePr.mergeQueueEntry !== null : livePr.mergeQueueEntry != null) return false;
   if (String(livePr.state ?? '').toLowerCase() !== 'open' || livePr.draft) return false;
   if (String(livePr.base?.ref ?? '') !== 'main') return false;
@@ -278,9 +288,10 @@ function isStuckArmedConflict(livePr, headSha, { repo = '', hasMergeQueue = fals
   const baseRepo = String(livePr.base?.repo?.full_name ?? '');
   if (!headRepo || headRepo !== baseRepo || (repo && headRepo !== repo)) return false;
   if (String(livePr.head?.sha ?? '') !== headSha) return false;
+  if (!extractWorkerIssueNumber(livePr.head?.ref ?? '')) return false;
   if (String(livePr.user?.login ?? '') !== WORKER_BOT_LOGIN) return false;
   const labels = (livePr.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name));
-  if (labels.includes('hold-merge')) return false;
+  if (labels.includes(HOLD_MERGE_LABEL)) return false;
   return isConflictingPr(livePr);
 }
 
@@ -292,6 +303,7 @@ export function enqueueMergeReadyPrs({
   enforcedChecks = undefined,
   sleepFn = sleepSync,
   mergeablePollDelaysMs = DEFAULT_MERGEABLE_POLL_DELAYS_MS,
+  maxTotalPollMs = DEFAULT_MAX_TOTAL_POLL_MS,
   nowMs = Date.now(),
 } = {}) {
   const candidates = selectMergeReadyCandidates({ repo, openPrs, skipNumbers });
@@ -299,6 +311,7 @@ export function enqueueMergeReadyPrs({
   const resolvedEnforced =
     enforcedChecks !== undefined ? enforcedChecks : fetchEnforcedBranchChecks(repo, 'main', { execGh });
   const results = [];
+  let totalPollMs = 0;
   for (const c of candidates) {
     try {
       let evalRes;
@@ -313,18 +326,25 @@ export function enqueueMergeReadyPrs({
         });
         const needsMergeablePoll =
           evalRes.decision?.waitKind === 'mergeable' ||
-          (c.autoMergeArmed && evalRes.pr && isUnknownMergeability(evalRes.pr));
+          (evalRes.decision?.action !== 'skip' &&
+            evalRes.decision?.waitKind !== 'lookup' &&
+            Boolean(evalRes.pr && isUnknownMergeability(evalRes.pr)));
         if (!needsMergeablePoll || poll >= mergeablePollDelaysMs.length) break;
-        sleepFn(mergeablePollDelaysMs[poll]);
+        const remainingPollMs = maxTotalPollMs - totalPollMs;
+        if (!Number.isFinite(remainingPollMs) || remainingPollMs <= 0) break;
+        const delayMs = Math.min(mergeablePollDelaysMs[poll], remainingPollMs);
+        if (!Number.isFinite(delayMs) || delayMs <= 0) break;
+        sleepFn(delayMs);
+        totalPollMs += delayMs;
       }
       const { decision, mergeArgs, pr: livePr } = evalRes;
       const issueNumber =
         decision?.action === 'merge-conflict'
           ? decision.issueNumber
-          : c.autoMergeArmed &&
-              decision?.action === 'wait' &&
+          : resolvedEnforced !== null &&
               decision?.waitKind !== 'lookup' &&
-              isStuckArmedConflict(livePr, c.headSha, { repo, hasMergeQueue: Boolean(resolvedEnforced?.hasMergeQueue) })
+              (decision?.action === 'wait' || decision?.action === 'block') &&
+              isStuckWorkerConflict(livePr, c.headSha, { repo, hasMergeQueue: Boolean(resolvedEnforced.hasMergeQueue) })
             ? extractWorkerIssueNumber(c.headRef)
             : null;
       if (issueNumber) {
@@ -346,7 +366,7 @@ export function enqueueMergeReadyPrs({
           reason:
             decision?.action === 'merge-conflict'
               ? decision.reason
-              : `PR #${c.number} (${c.headRef}) has auto-merge armed while CONFLICTING/DIRTY with main; requesting merge-conflict recovery`,
+              : `PR #${c.number} (${c.headRef}) is CONFLICTING/DIRTY with main (${decision?.action ?? 'unknown'}); requesting merge-conflict recovery`,
         });
         continue;
       }
@@ -403,8 +423,17 @@ function main(argv) {
   }
   const pushedShas = fetchPushedShas(repo, beforeSha, afterSha);
   const closedPrs = ghApiJson(`repos/${repo}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100`);
-  const mergedParents = extractMergedParentBranches(Array.isArray(closedPrs) ? closedPrs : [], pushedShas);
   const openPrs = fetchOpenPrsGraphql(repo);
+  const openBaseRefs = new Set(
+    openPrs.map((p) => String(p?.baseRefName ?? '')).filter((b) => b && b !== 'main'),
+  );
+  const openHeadRefs = new Set(
+    openPrs.map((p) => String(p?.headRefName ?? '')).filter(Boolean),
+  );
+  const mergedParents = extractMergedParentBranches(Array.isArray(closedPrs) ? closedPrs : [], pushedShas, {
+    openBaseRefs,
+    openHeadRefs,
+  });
   const targets = mergedParents.size > 0 ? selectRestackTargets({ repo, mergedParents, openPrs }) : [];
   const results = applyRestackTargets(repo, targets);
   const restackedNumbers = new Set(targets.map((t) => t.number));

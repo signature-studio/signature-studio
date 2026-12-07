@@ -47,15 +47,19 @@ export function isTrustedIssueUser(user) {
   return user.type === 'Bot' && user.login === WORKER_BOT_LOGIN;
 }
 
-export function isTriggerSuperseded(comments, triggerCommentId) {
+export function isTriggerSuperseded(comments, triggerCommentId, { sendback = false } = {}) {
   if (typeof triggerCommentId !== 'number' || !Array.isArray(comments)) return false;
   for (const c of comments) {
     if (typeof c?.id !== 'number' || c.id <= triggerCommentId) continue;
     if (c.user?.type !== 'Bot') continue;
     const login = c.user?.login;
     const body = String(c.body ?? '').trim();
-    if (login === BRIDGE_BOT_LOGIN && parseTriggerComment(c).ok) {
-      return true;
+    if (login === BRIDGE_BOT_LOGIN) {
+      const parsed = parseTriggerComment(c);
+      // Plain `run` is rejected on open-PR issues (and serialized with sendback by agent-v2.yml concurrency), so it must not supersede a sendback trigger.
+      if (parsed.ok && (!sendback || parsed.sendback)) {
+        return true;
+      }
     }
     if (login === WORKER_BOT_LOGIN && body.startsWith('<!-- harness-v2:status:in-progress')) {
       return true;
@@ -94,7 +98,7 @@ function state(repo, n, ctx = {}) {
   const comments = ctx.triggerCommentId
     ? JSON.parse(gh('api', '--paginate', '--slurp', `repos/${repo}/issues/${n}/comments?per_page=100`)).flat()
     : [];
-  const superseded = isTriggerSuperseded(comments, ctx.triggerCommentId);
+  const superseded = isTriggerSuperseded(comments, ctx.triggerCommentId, { sendback });
   let openAgentPrs = 0;
   if (!sendback) {
     const owner = String(repo).split('/')[0];

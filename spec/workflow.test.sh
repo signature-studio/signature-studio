@@ -1147,6 +1147,60 @@ ok "Wave 20: model-router [err]-prefixed window/boot telemetry allowlist + two-t
   fi
 )" true
 
+ok "Wave 22 (L-119): edge-triggered kill-switch resume governance + N1-A/N2-B/N2-D/N4-A/N5-A harness & workflow hardening" "$(
+  amg="$top/tools/harness-v2/auto-merge-gate.mjs"
+  rop="$top/tools/harness-v2/restack-open-prs.mjs"
+  lrjs="$top/tools/harness-v2/llm-review.mjs"
+  mat="$top/tools/harness-v2/mint-app-token.sh"
+  stjs="$top/tools/select-targets.mjs"
+  pbts="$top/pm-work/project-bridge/src/index.ts"
+  ag_lines=$(wc -l < "$WF/agent-v2.yml" | tr -d ' ')
+  eb_lines=$(wc -l < "$WF/engine-build.yml" | tr -d ' ')
+  jq_ok=$(jq -s -r '
+    .[0] as $ag | .[1] as $eb |
+    [
+      ($ag.jobs.worker["timeout-minutes"] == 135),
+      ([$ag.jobs["open-pr"].steps[] | (.run // "") | select(contains("git push")) | contains("git merge-tree --write-tree \"origin/$BASE_BRANCH\" HEAD") and contains("[ \"$mt_rc\" -eq 1 ]") and contains("<!-- harness-v2:restack-conflict pr=#$pr_num -->")] | (length == 1) and all),
+      ($eb.jobs["restack-children"].concurrency == "restack-children"),
+      (($eb.concurrency["cancel-in-progress"] // "") | (contains("push") | not))
+    ] | all
+  ' "$AJ" "$T/engine-build.yml.json")
+  lr_order_ok=$(node --input-type=module -e '
+    import fs from "node:fs";
+    const s = fs.readFileSync(process.argv[1], "utf8");
+    const iFn = s.indexOf("export function extractLinkedIssueNumber");
+    const body = s.slice(iFn, iFn + 450);
+    const iBranch = body.indexOf("^agent\\/issue-");
+    const iClose = body.indexOf("closes|fixes|resolves");
+    console.log(iBranch > 0 && iClose > iBranch);
+  ' "$lrjs")
+  if [ "$ag_lines" -le 400 ] && [ "$eb_lines" -le 360 ] && [ "$jq_ok" = "true" ] && [ "$lr_order_ok" = "true" ] &&
+    bash -n "$mat" &&
+    grep -qF 'export function isLlmReviewCheck' "$amg" &&
+    grep -qF 'export function autoMergeExitCode' "$amg" &&
+    grep -qF 'HOLD_MERGE_LABEL' "$rop" &&
+    grep -qF 'export function isStuckWorkerConflict' "$rop" &&
+    ! grep -qF "'hold-merge'" "$rop" &&
+    ! grep -qF 'isStuckArmedConflict' "$rop" &&
+    grep -qF 'openBaseRefs' "$rop" &&
+    grep -qF 'for attempt in 1 2 3; do' "$mat" &&
+    grep -qF 'sleep $((attempt * 2))' "$mat" &&
+    grep -qF 'isTriggerSuperseded(comments, ctx.triggerCommentId, { sendback })' "$stjs" &&
+    ! grep -qE 'KILL_SWITCH_KV\??\.(put|delete)' "$pbts" &&
+    grep -qE $'^L-119\t2026-12-07\t' "$top/pm-work/ledger/instructions.tsv" &&
+    grep -qF 'L-119' "$top/AGENTS.md" &&
+    grep -qF 'BRIDGE_STATE_KV' "$top/AGENTS.md" &&
+    grep -qF 'reconcileKillSwitchResume' "$top/AGENTS.md" &&
+    grep -qF 'L-119' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'BRIDGE_STATE_KV' "$top/pm-work/AGENTS.md" &&
+    grep -qF 'L-119' "$top/docs/HARNESS_V2.md" &&
+    grep -qF 'Wave 22' "$top/docs/HARNESS_V2.md"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
 # 11. Node syntax & unit tests for Harness V2 modules, perf-gate, task-accept, select-targets, ab-gates, e2e tests
 for js in "$top"/tools/harness-v2/*.mjs "$top"/tools/perf-gate/*.mjs "$top"/tools/select-targets.mjs "$top"/tools/task-accept.mjs "$top"/tools/ab/gates.mjs; do
   ok "node --check $(basename "$js")" "$(node --check "$js" >/dev/null 2>&1; echo $?)" 0

@@ -222,11 +222,11 @@ function isDependabotPr(pr = {}) {
 export function extractLinkedIssueNumber(pr = {}) {
   const headRef = String(pr.head?.ref ?? pr.headRefName ?? '');
   if (isDependabotPr(pr)) return null;
-  const body = String(pr.body ?? '');
-  const closeMatch = /\b(?:closes|fixes|resolves)\s+#(\d+)\b/i.exec(body);
-  if (closeMatch) return Number(closeMatch[1]);
-  const branchMatch = /^agent\/issue-(\d+)$/.exec(headRef);
+  const branchMatch = /^agent\/issue-([1-9]\d*)$/.exec(headRef);
   if (branchMatch) return Number(branchMatch[1]);
+  const body = String(pr.body ?? '');
+  const closeMatch = /\b(?:closes|fixes|resolves)\s+#([1-9]\d*)\b/i.exec(body);
+  if (closeMatch) return Number(closeMatch[1]);
   return null;
 }
 

@@ -9,7 +9,7 @@ PM（計画・運用規律・状態管理ブリッジ・指示台帳）の資料
 | `AGENTS.md` | PM・ハーネス運用規律（`L-116`: キルスイッチ必須手順、プロダクトチケット不干渉境界、イベントチェーン無デッドエンド原則、継続的改善↔監視ループ、ドキュメント衛生） |
 | `plan.md` | 現行ロードマップの正本（完成までに達成する課題一覧、`L-033`）。`pm-triage.yml` が現行 `HEAD` と照合して参照する |
 | `project-bridge/` | GitHub Project `#3` 状態管理ブリッジ（Cloudflare Workers、`oc-bridge`） |
-| `ledger/instructions.tsv` | 依頼者の指示一覧（`L-001`〜`L-116`） |
+| `ledger/instructions.tsv` | 依頼者の指示一覧（`L-001`〜`L-119`） |
 
 ## 歴史的アーカイブ（参照専用・HEAD 未検証の転記禁止）
 
