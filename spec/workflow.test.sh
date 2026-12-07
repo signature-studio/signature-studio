@@ -852,18 +852,18 @@ ok "Wave 9: pr-review build-diff + paginated --prior-reviews wiring, llm-review 
   fi
 )" true
 
-ok "Wave 10: rust-ss-build-v2 caches all 4 lift release binaries + worker fail-safe build, x64 Shared\\*.dll pre-extraction, plugin-run dialog hardening, r15/r12 diagnostics, pm-triage plugin target dedupe" "$(
+ok "Wave 10: rust-ss-build-v3 caches all 4 lift release binaries + worker fail-safe build, x64 Shared\\*.dll pre-extraction, plugin-run dialog hardening, r15/r12 diagnostics, pm-triage plugin target dedupe" "$(
   cache_ok=$(jq -s -r '
     .[0] as $set | .[1] as $rew | .[2] as $dw |
-    ([$set.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v2-"))] | .[0]) as $sc |
-    ([$rew.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v2-"))] | .[0]) as $rc |
-    ([$dw.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v2-"))] | .[0]) as $dc |
+    ([$set.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v3-"))] | .[0]) as $sc |
+    ([$rew.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v3-"))] | .[0]) as $rc |
+    ([$dw.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v3-"))] | .[0]) as $dc |
     [
       ($sc != null and $rc != null and $dc != null),
-      ($sc.with["restore-keys"] == "rust-ss-build-v2-" and $rc.with["restore-keys"] == "rust-ss-build-v2-"),
+      ($sc.with["restore-keys"] == "rust-ss-build-v3-" and $rc.with["restore-keys"] == "rust-ss-build-v3-"),
       ($sc.with.path == $rc.with.path),
       ($sc.with.path | contains("lift/target/release/ss-build") and contains("lift/target/release/ss-wasmgen") and contains("lift/target/release/ss-pe") and contains("lift/target/release/ss-decode")),
-      ([ $set, $rew, $dw ] | tostring | test("rust-ss-build-(?!v2)") | not),
+      ([ $set, $rew, $dw ] | tostring | test("rust-ss-build-(?!v3)") | not),
       ([$rew.runs.steps[] | .run // ""] | join("\n") | contains("exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL") and contains("steps.rust-cache.outputs.cache-hit") and contains("lift/target/release/ss-wasmgen") and contains("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL cargo build --release --locked --manifest-path lift/Cargo.toml"))
     ] | all
   ' "$T/act-setup-engine-toolchain.json" "$T/act-restore-engine-worker.json" "$T/act-deploy-worker.json")
@@ -1060,6 +1060,44 @@ ok "Wave 17: shared extractJudgeDiagnostics/formatAttemptFailureExcerpt, report 
     grep -qF 'extract-judge-diag "$art_dir/judge.txt"' "$rwa" &&
     grep -qF 'formatAttemptFailureExcerpt' "$pmjs" &&
     grep -qF 'post_comment_idempotent "$n" "<!-- harness-v2:decompose-request -->" "$RUN_URL"' "$rsr"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 18: rust-ss-build-v3 + hyb-cache-v2 whole-second mtime normalization & exact-hit cargo skip, plugin-run stop-address stderr + probe filtering, model-router composite stop dedupe" "$(
+  pre="$top/tools/harness-v2/run-engine-pre.sh"
+  runjs="$top/tools/plugin-run/run.mjs"
+  mrjs="$top/tools/harness-v2/model-router.mjs"
+  rew_lines=$(wc -l < "$top/.github/actions/restore-engine-worker/action.yml" | tr -d ' ')
+  jq_ok=$(jq -s -r '
+    .[0] as $set | .[1] as $sea | .[2] as $rew | .[3] as $dw |
+    ([$set.runs.steps[] | select(.id == "rust-cache" and ((.with.key // "") | startswith("rust-ss-build-v3-")))] | .[0]) as $set_rc |
+    ([$rew.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v3-"))] | .[0]) as $rew_rc |
+    ([$dw.runs.steps[] | select((.with.key // "") | startswith("rust-ss-build-v3-"))] | .[0]) as $dw_rc |
+    ([$set.runs.steps[] | select((.env.RUST_CACHE_HIT // "") == "${{ steps.rust-cache.outputs.cache-hit }}" and ((.run // "") | contains("bash tools/harness-v2/run-engine-pre.sh")))] | length == 1) as $set_env_ok |
+    ([$sea.runs.steps[] | select((.with.key // "") | startswith("hyb-cache-v2-"))] | .[0]) as $sea_hyb |
+    ([$rew.runs.steps[] | select((.with.key // "") | startswith("hyb-cache-v2-"))] | .[0]) as $rew_hyb |
+    [
+      ($set_rc != null and $rew_rc != null and $dw_rc != null),
+      ($set_rc.with.key == $rew_rc.with.key and $rew_rc.with.key == $dw_rc.with.key),
+      ($set_rc.with.key | contains("'\''ci/external-installers.txt'\''")),
+      $set_env_ok,
+      ($sea_hyb != null and $rew_hyb != null),
+      ($sea_hyb.with["restore-keys"] == "hyb-cache-v2-" and $rew_hyb.with["restore-keys"] == "hyb-cache-v2-"),
+      ($sea_hyb.with.key == $rew_hyb.with.key),
+      ([ $sea, $rew ] | tostring | test("hyb-cache-(?!v2)") | not),
+      ([$rew.runs.steps[] | .run // ""] | join("\n") | contains("touch -d \"@$(stat -c %Y \"$b\")\" \"$b\""))
+    ] | all
+  ' "$T/act-setup-engine-toolchain.json" "$T/act-setup-engine-assets.json" "$T/act-restore-engine-worker.json" "$T/act-deploy-worker.json")
+  if [ "$rew_lines" -le 120 ] && [ "$jq_ok" = "true" ] &&
+    grep -qF 'if [ "${RUST_CACHE_HIT:-}" = "true" ] && [ -x lift/target/release/ss-build ] && [ -x lift/target/release/ss-wasmgen ] && [ -x lift/target/release/ss-pe ] && [ -x lift/target/release/ss-decode ]; then' "$pre" &&
+    grep -qF 'touch -d "@$(stat -c %Y "$bin")" "$bin"' "$pre" &&
+    grep -qF 'export function formatEngineStopStderr' "$runjs" &&
+    grep -qF 'export function selectFailEngineLogLines' "$runjs" &&
+    grep -qF 'function engineStopDedupeKey' "$mrjs" &&
+    grep -qF '== stop:(?!\s*returned from entry\b)|runtime message:|abort kind:|guest stack at rsp' "$mrjs"; then
     echo true
   else
     echo false

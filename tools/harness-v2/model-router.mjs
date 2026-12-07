@@ -641,9 +641,23 @@ const JUDGE_NOISE_WINDOW_RE =
 const JUDGE_NOISE_ASSET_LIST_RE = /\brequested=(?:true|false)\b.*\brequested=(?:true|false)\b/i;
 const JUDGE_TRUNC_MARKER_RE = /^\.\.\.\s*\(earlier output truncated\)$/i;
 const JUDGE_DIAG_FAIL_RE =
-  /(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:)|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^engine stop:|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
-const JUDGE_ENGINE_STOP_KEY_RE = /^engine stop:\s*(exit\s+\{[^}]*\})/i;
+  /(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:)|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^engine stop:|^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:|abort kind:|guest stack at rsp\b)|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
+const JUDGE_ENGINE_STOP_RE = /^engine stop:/i;
+const JUDGE_ENGINE_STOP_PLUGIN_RE = /\bplugin\s+("(?:[^"\\]|\\.)*")/;
+const JUDGE_ENGINE_STOP_EXIT_RE = /\bexit\s+(null|\{[^}]*\})/;
+const JUDGE_ENGINE_STOP_STOP_RE = /\bstop\s+("(?:[^"\\]|\\.)*")/;
+const JUDGE_ENGINE_STOP_RET_RE = /\breturnAddress\s+("(?:[^"\\]|\\.)*")/;
 const JUDGE_REGS_KEY_RE = /^\[err\]\s+fle:\s*regs\b/i;
+
+function engineStopDedupeKey(trimmed) {
+  if (!JUDGE_ENGINE_STOP_RE.test(trimmed)) return null;
+  const plugin = JUDGE_ENGINE_STOP_PLUGIN_RE.exec(trimmed)?.[1] ?? '';
+  const exit = JUDGE_ENGINE_STOP_EXIT_RE.exec(trimmed)?.[1] ?? '';
+  const stop = JUDGE_ENGINE_STOP_STOP_RE.exec(trimmed)?.[1] ?? '';
+  const ret = JUDGE_ENGINE_STOP_RET_RE.exec(trimmed)?.[1] ?? '';
+  if (!plugin && !exit && !stop && !ret) return null;
+  return `engine stop:${plugin}|${exit}|${stop}|${ret}`;
+}
 const DIFF_REVIEW_PASS_RE = /##\s*Harness V2 Independent Diff Review:\s*PASS\b/i;
 const DIFF_REVIEW_NON_PASS_RE = /\b(?:BLOCKED|FAIL|VIOLATION)\b/i;
 
@@ -704,12 +718,11 @@ export function extractJudgeDiagnostics(rawText = '', { maxLines = 35, maxChars 
       const l = filtered[i];
       const trimmed = l.trimStart();
       if (JUDGE_DIAG_FAIL_RE.test(trimmed)) {
-        const stopMatch = JUDGE_ENGINE_STOP_KEY_RE.exec(trimmed);
-        const key = stopMatch
-          ? `engine stop: ${stopMatch[1]}`
-          : JUDGE_REGS_KEY_RE.test(trimmed)
+        const stopKey = engineStopDedupeKey(trimmed);
+        const key = stopKey
+          ?? (JUDGE_REGS_KEY_RE.test(trimmed)
             ? '[err] fle: regs'
-            : l;
+            : l);
         lastFailByKey.set(key, i);
       }
     }

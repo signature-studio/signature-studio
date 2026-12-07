@@ -9991,3 +9991,125 @@ test('Wave 17: report-worker-attempt.sh uses extract-judge-diag (filtering spam,
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Wave 18: extractJudgeDiagnostics preserves distinct multi-plugin engine stop returnAddress/stop & stop-report headers while collapsing identical repeats', () => {
+  const sample = [
+    ...Array.from({ length: 20 }, (_, i) => `info: build progress step ${i}`),
+    'sigengine: == stop: returned from entry',
+    'engine stop: plugin "Plugin A", exit {"reason":"stopped","code":134}, stop "aborted", returnAddress "0xc8df6f2", message "crash A", lastEngine ["fle: a1"]',
+    'sigengine: == stop: aborted (code 134)',
+    'sigengine: runtime message: crash A',
+    'sigengine: abort kind: trap',
+    'sigengine: guest stack at rsp=0x1000: 0xc8df6f2 0x11111111',
+    ...Array.from({ length: 10 }, (_, i) => `info: retry progress ${i}`),
+    'engine stop: plugin "Plugin A", exit {"reason":"stopped","code":134}, stop "aborted", returnAddress "0xc8df6f2", message "crash A", lastEngine ["fle: a2"]',
+    'engine stop: plugin "Plugin B", exit {"reason":"stopped","code":134}, stop "ExitProcess", returnAddress "0x1121e3d2", message "crash B", lastEngine ["fle: b1"]',
+    'sigengine: guest stack at rsp=0x2000: 0x1121e3d2 0x22222222',
+    'engine stop: plugin "Plugin C", exit {"reason":"stopped","code":134}, stop "aborted", returnAddress "0x12ede6a2", message "crash C", lastEngine ["fle: c1"]',
+    'engine stop: exit {"reason":"stopped","code":134}, lastEngine ["legacy-1"]',
+    'engine stop: exit {"reason":"stopped","code":134}, lastEngine ["legacy-2"]',
+    ...Array.from({ length: 6 }, (_, i) => `info: cleanup line ${i}`),
+    'judge: 受け入れコマンドが失敗した',
+  ].join('\n');
+  const diag = extractJudgeDiagnostics(sample, { maxLines: 25, maxChars: 3200 });
+  assert.equal(diag.includes('returned from entry'), false, 'normal returned-from-entry line must not be treated as a failure header');
+  assert.match(diag, /plugin "Plugin A".*returnAddress "0xc8df6f2"/);
+  assert.match(diag, /plugin "Plugin B".*returnAddress "0x1121e3d2"/);
+  assert.match(diag, /plugin "Plugin C".*returnAddress "0x12ede6a2"/);
+  assert.equal((diag.match(/plugin "Plugin A"/g) || []).length, 1, 'identical Plugin A repeats should collapse to last occurrence');
+  assert.match(diag, /fle: a2/);
+  assert.equal(diag.includes('fle: a1'), false);
+  assert.match(diag, /sigengine: == stop: aborted \(code 134\)/);
+  assert.match(diag, /sigengine: runtime message: crash A/);
+  assert.match(diag, /sigengine: abort kind: trap/);
+  assert.match(diag, /sigengine: guest stack at rsp=0x1000: 0xc8df6f2/);
+  assert.match(diag, /sigengine: guest stack at rsp=0x2000: 0x1121e3d2/);
+  assert.equal(diag.includes('legacy-1'), false, 'legacy repeats without plugin/returnAddress still collapse');
+  assert.match(diag, /legacy-2/);
+});
+
+test('Wave 18: run-engine-pre.sh skips cargo build --release on exact rust-ss-build-v3 hit and normalizes built binary mtimes to exact whole seconds on miss', () => {
+  const tmp = fs.mkdtempSync(path.join(repo, '.tmp-wave18-pre-'));
+  try {
+    const workDir = path.join(tmp, 'ws');
+    const relDir = path.join(workDir, 'lift/target/release');
+    const stubBin = path.join(tmp, 'stub-bin');
+    const tcDir = path.join(tmp, 'runner-temp/wasm-tc/bin');
+    const logFile = path.join(tmp, 'cmd.log');
+    const ghPath = path.join(tmp, 'github-path');
+    fs.mkdirSync(relDir, { recursive: true });
+    fs.mkdirSync(stubBin, { recursive: true });
+    fs.mkdirSync(tcDir, { recursive: true });
+    fs.writeFileSync(ghPath, '');
+    const bins = ['ss-build', 'ss-wasmgen', 'ss-pe', 'ss-decode'];
+
+    // Stub rustup, npm, clang++, wasm-ld, and cargo (cargo build --release writes fresh binaries with sub-second mtimes)
+    fs.writeFileSync(path.join(stubBin, 'rustup'), '#!/usr/bin/env bash\necho "rustup $*" >> "$CMD_LOG"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(stubBin, 'npm'), '#!/usr/bin/env bash\necho "npm $*" >> "$CMD_LOG"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(tcDir, 'clang++'), '#!/usr/bin/env bash\necho "clang++ stub"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(tcDir, 'wasm-ld'), '#!/usr/bin/env bash\necho "wasm-ld stub"\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(stubBin, 'cargo'),
+      [
+        '#!/usr/bin/env bash',
+        'echo "cargo $*" >> "$CMD_LOG"',
+        'if [ "$1" = "build" ]; then',
+        '  for b in ss-build ss-wasmgen ss-pe ss-decode; do',
+        '    printf "#!/usr/bin/env bash\\nexit 0\\n" > "lift/target/release/$b"',
+        '    chmod +x "lift/target/release/$b"',
+        '    touch -d "@1765000123.456789123" "lift/target/release/$b"',
+        '  done',
+        'fi',
+      ].join('\n') + '\n',
+      { mode: 0o755 },
+    );
+
+    const runPre = (rustCacheHit) =>
+      spawnSync('bash', [path.join(repo, 'tools/harness-v2/run-engine-pre.sh')], {
+        cwd: workDir,
+        encoding: 'utf8',
+        env: {
+          PATH: `${stubBin}:${process.env.PATH}`,
+          RUNNER_TEMP: path.join(tmp, 'runner-temp'),
+          GITHUB_PATH: ghPath,
+          CMD_LOG: logFile,
+          RUST_CACHE_HIT: rustCacheHit,
+        },
+      });
+
+    // Case 1: Cache miss -> runs cargo build --release and normalizes all 4 binaries' mtime to .000000000
+    const miss = runPre('false');
+    assert.equal(miss.status, 0, miss.stderr);
+    const missLog = fs.readFileSync(logFile, 'utf8');
+    assert.match(missLog, /cargo build --release --locked --manifest-path lift\/Cargo\.toml/);
+    for (const b of bins) {
+      const p = path.join(relDir, b);
+      const st = spawnSync('stat', ['-c', '%Y %y', p], { encoding: 'utf8' });
+      assert.equal(st.status, 0);
+      assert.match(st.stdout, /^1765000123 .*\.000000000 /, `${b} mtime must be normalized to exact whole second: ${st.stdout}`);
+    }
+
+    // Case 2: Exact cache hit with all 4 binaries executable -> skips cargo build --release and preserves mtime
+    fs.writeFileSync(logFile, '');
+    const hit = runPre('true');
+    assert.equal(hit.status, 0, hit.stderr);
+    assert.match(hit.stdout, /exact rust-ss-build-v3 cache hit; skipping redundant cargo build --release/);
+    const hitLog = fs.readFileSync(logFile, 'utf8');
+    assert.equal(hitLog.includes('cargo build --release'), false, 'must skip cargo build --release on exact cache hit');
+    assert.match(hitLog, /cargo test --locked --manifest-path lift\/Cargo\.toml -p ss-build/);
+    assert.match(hitLog, /cargo test --locked --manifest-path lift\/crates\/ss-interp\/Cargo\.toml/);
+    const stAfter = spawnSync('stat', ['-c', '%Y %y', path.join(relDir, 'ss-wasmgen')], { encoding: 'utf8' });
+    assert.match(stAfter.stdout, /^1765000123 .*\.000000000 /);
+
+    // Case 3: Cache hit flag true but a binary is missing -> falls back to cargo build --release and normalizes mtimes
+    fs.unlinkSync(path.join(relDir, 'ss-decode'));
+    fs.writeFileSync(logFile, '');
+    const partial = runPre('true');
+    assert.equal(partial.status, 0, partial.stderr);
+    assert.match(fs.readFileSync(logFile, 'utf8'), /cargo build --release --locked --manifest-path lift\/Cargo\.toml/);
+    const stPartial = spawnSync('stat', ['-c', '%Y %y', path.join(relDir, 'ss-decode')], { encoding: 'utf8' });
+    assert.match(stPartial.stdout, /^1765000123 .*\.000000000 /);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

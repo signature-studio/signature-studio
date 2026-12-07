@@ -20,6 +20,13 @@ export PATH="$RUNNER_TEMP/wasm-tc/bin:$PATH"
 
 npm ci --prefix app
 npm run build --prefix app
-cargo build --release --locked --manifest-path lift/Cargo.toml
+if [ "${RUST_CACHE_HIT:-}" = "true" ] && [ -x lift/target/release/ss-build ] && [ -x lift/target/release/ss-wasmgen ] && [ -x lift/target/release/ss-pe ] && [ -x lift/target/release/ss-decode ]; then
+  echo "run-engine-pre: exact rust-ss-build-v3 cache hit; skipping redundant cargo build --release to preserve ss-wasmgen mtime"
+else
+  cargo build --release --locked --manifest-path lift/Cargo.toml
+  for bin in lift/target/release/ss-build lift/target/release/ss-wasmgen lift/target/release/ss-pe lift/target/release/ss-decode; do
+    [ -e "$bin" ] && touch -d "@$(stat -c %Y "$bin")" "$bin"
+  done
+fi
 cargo test --locked --manifest-path lift/Cargo.toml -p ss-build
 cargo test --locked --manifest-path lift/crates/ss-interp/Cargo.toml

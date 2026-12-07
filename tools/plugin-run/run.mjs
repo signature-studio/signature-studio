@@ -292,6 +292,43 @@ export function engineStopOf(lines, exit) {
   return { ...stopOf(lines, exit), lastEngine };
 }
 
+const ROUTINE_ENGINE_PROBE_RE = /^\[err\]\s+(?:missing-path:|missing-proc:|enum-dir:|webview2:|env:)/i;
+const STOP_REPORT_HEADER_RE = /^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:|abort kind:|guest stack at rsp\b)/i;
+
+/** Formats a compact stderr stop summary placing plugin, exit, stop, returnAddress, message, and evidence ahead of lastEngine, followed by bounded stop-report header lines so judge.txt/.handoff.md preserve the real crashing DLL address. */
+export function formatEngineStopStderr(pluginName, engineStop) {
+  if (!engineStop || typeof engineStop !== 'object') return '';
+  const parts = [];
+  if (pluginName) parts.push(`plugin ${JSON.stringify(String(pluginName))}`);
+  parts.push(`exit ${JSON.stringify(engineStop.exit)}`);
+  if (engineStop.stop) parts.push(`stop ${JSON.stringify(String(engineStop.stop).slice(0, 120))}`);
+  if (engineStop.returnAddress) parts.push(`returnAddress ${JSON.stringify(String(engineStop.returnAddress))}`);
+  const msg = engineStop.message ? String(engineStop.message).slice(0, 160) : '';
+  if (msg) parts.push(`message ${JSON.stringify(msg)}`);
+  const evText = engineStop.evidence ? String(engineStop.evidence).slice(0, 160) : '';
+  if (evText && evText !== msg) parts.push(`evidence ${JSON.stringify(evText)}`);
+  parts.push(`lastEngine ${JSON.stringify(engineStop.lastEngine)}`);
+  const lines = [`engine stop: ${parts.join(', ')}`];
+  if (Array.isArray(engineStop.report)) {
+    const headers = engineStop.report
+      .map((l) => String(l ?? '').trim())
+      .filter((l) => STOP_REPORT_HEADER_RE.test(l))
+      .slice(0, 6)
+      .map((l) => l.slice(0, 240));
+    for (const h of headers) lines.push(h);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** Selects up to `limit` tail engine log lines on failure, filtering memory-usage and routine Win32/WebView2 probes (falling back to non-memory lines only if everything was filtered). */
+export function selectFailEngineLogLines(rawLines, limit = 40) {
+  if (!Array.isArray(rawLines) || rawLines.length === 0) return [];
+  const nonMem = rawLines.map((l) => String(l ?? '')).filter((l) => !/memory-usage/.test(l));
+  if (nonMem.length === 0) return [];
+  const filtered = nonMem.filter((l) => !ROUTINE_ENGINE_PROBE_RE.test(l.trimStart()));
+  return (filtered.length > 0 ? filtered : nonMem).slice(-limit);
+}
+
 /** a result line with nothing measured (the fields of the JSON line, in their order) */
 const blankRow = (plugin, error) => ({ plugin, instantiated: false, processed: false, error, elapsedMs: null, playFailures: [], outputRms: null, nonSilentQuanta: null, quantaWhilePlaying: null, engineStop: null });
 
@@ -816,12 +853,13 @@ async function measureOnce(port, target, scene, shotDir) {
       process.stderr.write(`scene (${scene.kind}): ${sc.steps.join('; ')}${sc.error ? ` ERROR ${sc.error}` : ''}\n`);
     }
     out.engineStop = await engineStopNow(ev);
-    if (out.engineStop) process.stderr.write(`engine stop: exit ${JSON.stringify(out.engineStop.exit)}, lastEngine ${JSON.stringify(out.engineStop.lastEngine)}\n`);
+    if (out.engineStop) process.stderr.write(formatEngineStopStderr(target.name, out.engineStop));
     if (out.error !== null || !out.processed || out.engineStop !== null) {
       const s = await S('Page.captureScreenshot', { format: 'png' }).catch(() => null);
       if (s) fs.writeFileSync(path.join(shotDir, `.tmp-plugin-run-fail-${target.folder.toLowerCase().replace(/\s+/g, '-')}.png`), Buffer.from(s.data, 'base64'));
-      const lines = await ev('window.__app.engineLog().filter((l) => !/memory-usage/.test(l)).slice(-40)').catch(() => null);
-      if (lines) process.stderr.write(`engine log (last 40, the memory-usage lines left out):\n${lines.join('\n')}\n`);
+      const rawLines = await ev('window.__app.engineLog()').catch(() => null);
+      const lines = Array.isArray(rawLines) ? selectFailEngineLogLines(rawLines, 40) : null;
+      if (lines && lines.length > 0) process.stderr.write(`engine log (last ${lines.length}, routine probes/memory-usage filtered):\n${lines.join('\n')}\n`);
     }
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 1200);
