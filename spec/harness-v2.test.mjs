@@ -10113,3 +10113,65 @@ test('Wave 18: run-engine-pre.sh skips cargo build --release on exact rust-ss-bu
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Wave 19: extractJudgeDiagnostics filters benign filedlg/act1-net/pixel telemetry, deduplicates repeated act1-net error bursts under eviction pressure, and preserves filedlg cancelled, act1-net errors, and earlier plugin returnAddress', () => {
+  // Simulate live #1688 (47748656067) under real eviction pressure (> maxLines):
+  // Autogun stops at 0x13251be2, followed by 30 real tab-delimited act1-net lines (20 benign handle/HTTP-200 + 10 repeated -> error 12007 + 1 distinct -> start failed),
+  // benign filedlg telemetry + real filedlg cancelled failure, and enough trailing lines to force lastFailByKey / keptFailIndices eviction.
+  const act1Burst = [];
+  for (let i = 0; i < 10; i++) {
+    const base = 60 + i * 3;
+    act1Burst.push(`[err] fle: act1-net\t#${base}\tInternetConnectW\thost=streamer.image-line.com\tport=443\t-> handle 0x7ffab10000${base}`);
+    act1Burst.push(`[err] fle: act1-net\t#${base + 1}\tHttpOpenRequestW\turl=https://streamer.image-line.com/stream/download?<${285 + i}>\tverb=GET\t-> handle 0x7ffab10000${base + 1}`);
+    act1Burst.push(`[err] fle: act1-net\t#${base + 2}\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<${285 + i}>\tverb=GET\t-> error 12007`);
+  }
+  const sample1688 = [
+    ...Array.from({ length: 12 }, (_, i) => `info: plugin-run setup line ${i}`),
+    'engine stop: plugin "Autogun", exit {"reason":"stopped","code":134}, stop "== stop: SIGABRT (runtime abort, see runtime message)", returnAddress "0x13251be2", stopLastEngine "fle: ExitProcess(0)", lastEngine ["fle: ExitProcess(0)"]',
+    'sigengine: == stop: SIGABRT (runtime abort, see runtime message)',
+    'sigengine: runtime message: first non-background pixel on a drawing surface (decision 0126): lid 42 top=TFruityLoopsMainForm 1920x1080 rgba=(52,58,64,255)',
+    'sigengine: guest stack at rsp (return address, 4 shadow slots, then stack arguments): 0x13251be2 0x4e01c860',
+    '[err] fle: ExitProcess: the program asked to end the process (exit code 0); stopped here, not exited',
+    'run: Autogun (generators.autogun.autogun_x64.dll) scene (c) scene ok, instantiated true, processed false, elapsedMs 8662.1',
+    ...act1Burst,
+    '[err] fle: act1-net\t#90\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<299>\tverb=GET\t-> HTTP 200 (512 bytes)',
+    '[err] fle: act1-net\t#91\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\theaders=NULL\tflags=0',
+    '[err] fle: act1-net\t#92\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> HTTP 404 (0 bytes)',
+    '[err] fle: act1-net\t#93\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> error 12007',
+    '[err] fle: act1-net\t#94\tHttpEndRequestW\turl=https://streamer.image-line.com/other\tverb=POST\t-> start failed (12029)',
+    '[err] fle: act1-net\t#95\tHttpEndRequestW\turl=https://streamer.image-line.com/broken\tverb=GET\t-> HTTP 500 (64 bytes)',
+    "[err] filedlg: THE SELECTION WAS GIVEN BY THE HARNESS (SS_FILEDLG_PICK_FILE), standing for the user's input; it is not the engine's output: C:\\demo.flp",
+    "[err] filedlg: THE SELECTION WAS MADE BY THE PERSON AT THE PAGE (1 item); the file stays in this tab's memory, it is not uploaded",
+    '[err] filedlg: the volume did not take the chosen file (3: 1 invalid path, 2 directory, 3 open, 4 over 256 MiB, 5 a directory component is a file): cancelled',
+    'run: Fruity Balance (effects.fruity-balance.fruity_balance_x64.dll) scene (c) scene error, instantiated false, processed false, elapsedMs 8589.7',
+    ...Array.from({ length: 12 }, (_, i) => `info: post-run summary line ${i}`),
+    'judge: 受け入れコマンドが失敗した',
+  ].join('\n');
+
+  // maxLines=22 ensures filtered.length (>35) exceeds lineCap so lastFailByKey/keptFailIndices runs;
+  // without filtering benign act1-net (handle/2xx/InternetOpenUrlW-entry) and deduplicating -> error 12007 bursts, >30 act1-net lines would completely evict Autogun.
+  const diag = extractJudgeDiagnostics(sample1688, { maxLines: 22, maxChars: 3200 });
+  assert.ok(diag.length <= 3200, `diag must stay <= 3200 chars (got ${diag.length})`);
+  assert.match(diag, /plugin "Autogun".*returnAddress "0x13251be2"/);
+  assert.match(diag, /stopLastEngine "fle: ExitProcess\(0\)"/);
+  assert.match(diag, /sigengine: == stop: SIGABRT/);
+  assert.match(diag, /sigengine: guest stack at rsp.*0x13251be2/);
+  assert.match(diag, /\[err\] fle: ExitProcess:/);
+  assert.match(diag, /run: Autogun .*processed false/);
+  assert.match(diag, /run: Fruity Balance .*processed false/);
+  assert.equal(diag.includes('-> handle 0x'), false, 'benign act1-net handle lines must be filtered');
+  assert.equal(diag.includes('-> HTTP 200'), false, 'benign act1-net HTTP 2xx lines must be filtered');
+  assert.equal(diag.includes('headers=NULL\tflags=0'), false, 'benign InternetOpenUrlW entry trace must be filtered');
+  const httpEndErrMatches = diag.match(/HttpEndRequestW[^\n]*-> error 12007/g) || [];
+  assert.equal(httpEndErrMatches.length, 1, '10 repeated HttpEndRequestW -> error 12007 lines must collapse to 1 line');
+  assert.match(diag, /fle: act1-net\t#89\tHttpEndRequestW.*-> error 12007/, 'latest repeated HttpEndRequestW error line must be kept');
+  assert.equal(diag.includes('fle: act1-net\t#62\t'), false, 'earlier repeated act1-net error line must be collapsed');
+  assert.match(diag, /fle: act1-net\t#92\tInternetOpenUrlW.*-> HTTP 404 \(0 bytes\)/, 'InternetOpenUrlW HTTP 4xx failure must survive eviction');
+  assert.match(diag, /fle: act1-net\t#93\tInternetOpenUrlW.*-> error 12007/, 'InternetOpenUrlW -> error failure must survive eviction');
+  assert.match(diag, /fle: act1-net\t#94\tHttpEndRequestW.*-> start failed \(12029\)/, 'distinct act1-net start failed error must be preserved');
+  assert.match(diag, /fle: act1-net\t#95\tHttpEndRequestW.*-> HTTP 500 \(64 bytes\)/, 'act1-net HTTP 5xx failure must survive eviction');
+  assert.equal(diag.includes('THE SELECTION WAS GIVEN BY THE HARNESS'), false, 'benign harness filedlg telemetry must be filtered');
+  assert.equal(diag.includes('THE SELECTION WAS MADE BY THE PERSON'), false, 'benign user filedlg telemetry must be filtered');
+  assert.match(diag, /\[err\] filedlg: the volume did not take the chosen file .*: cancelled/, 'real filedlg cancelled failure must be preserved');
+  assert.equal(diag.includes('first non-background pixel'), false, 'decision-0126 pixel runtime message must be stripped as noise');
+});

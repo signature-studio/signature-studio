@@ -637,17 +637,27 @@ export function shouldGenerateHandoff({ attempts = 0, comments = [], prReviews =
 }
 
 const JUDGE_NOISE_WINDOW_RE =
-  /^\s*(?:handle 0x[0-9a-f]+\s+lid \d+\s+class "|surface of top-level window lid \d+:|first non-background pixel on a drawing surface\b|window table:\s+\d+ entries\b)|^sigengine:\s+the host object is at\b/i;
+  /^\s*(?:handle 0x[0-9a-f]+\s+lid \d+\s+class "|surface of top-level window lid \d+:|first non-background pixel on a drawing surface\b|window table:\s+\d+ entries\b|\[err\]\s+(?:filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)))|^(?:sigengine:\s+)?runtime message:\s+first non-background pixel\b|^sigengine:\s+the host object is at\b/i;
 const JUDGE_NOISE_ASSET_LIST_RE = /\brequested=(?:true|false)\b.*\brequested=(?:true|false)\b/i;
 const JUDGE_TRUNC_MARKER_RE = /^\.\.\.\s*\(earlier output truncated\)$/i;
 const JUDGE_DIAG_FAIL_RE =
-  /(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:)|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^engine stop:|^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:|abort kind:|guest stack at rsp\b)|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
+  /(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:|filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b))|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^engine stop:|^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:(?!\s*first non-background pixel\b)|abort kind:|guest stack at rsp\b)|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
 const JUDGE_ENGINE_STOP_RE = /^engine stop:/i;
 const JUDGE_ENGINE_STOP_PLUGIN_RE = /\bplugin\s+("(?:[^"\\]|\\.)*")/;
 const JUDGE_ENGINE_STOP_EXIT_RE = /\bexit\s+(null|\{[^}]*\})/;
 const JUDGE_ENGINE_STOP_STOP_RE = /\bstop\s+("(?:[^"\\]|\\.)*")/;
 const JUDGE_ENGINE_STOP_RET_RE = /\breturnAddress\s+("(?:[^"\\]|\\.)*")/;
 const JUDGE_REGS_KEY_RE = /^\[err\]\s+fle:\s*regs\b/i;
+const JUDGE_ACT1_NET_RE = /^\[err\]\s+fle:\s+act1-net\b/i;
+
+function act1NetDedupeKey(trimmed) {
+  if (!JUDGE_ACT1_NET_RE.test(trimmed)) return null;
+  return trimmed
+    .replace(/\s+#\d+\s+/, '\t')
+    .replace(/\?<\d+>/g, '?<len>')
+    .replace(/\(\d+ bytes\)/g, '(<bytes>)')
+    .replace(/\b0x[0-9a-f]+\b/gi, '0xHEX');
+}
 
 function engineStopDedupeKey(trimmed) {
   if (!JUDGE_ENGINE_STOP_RE.test(trimmed)) return null;
@@ -720,6 +730,7 @@ export function extractJudgeDiagnostics(rawText = '', { maxLines = 35, maxChars 
       if (JUDGE_DIAG_FAIL_RE.test(trimmed)) {
         const stopKey = engineStopDedupeKey(trimmed);
         const key = stopKey
+          ?? act1NetDedupeKey(trimmed)
           ?? (JUDGE_REGS_KEY_RE.test(trimmed)
             ? '[err] fle: regs'
             : l);

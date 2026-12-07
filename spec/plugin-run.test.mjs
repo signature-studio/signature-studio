@@ -987,20 +987,26 @@ try {
   ok('Wave 14: welcome-flow main() writes all JSONL lines before setting process.exitCode = 1 on !flowPasses',
     stdoutPos > 0 && exitPos > stdoutPos);
 
-  // (n) Wave 18: formatEngineStopStderr preserves plugin/exit/stop/returnAddress/message/evidence ahead of lastEngine + stop-report headers, and selectFailEngineLogLines filters routine probes
-  ok('Wave 18: formatEngineStopStderr returns empty string for null/non-object',
+  // (n) Wave 18 + Wave 19: formatEngineStopStderr reads real EngineStop object { lastEngine, stopLine, abortKind, memoryBytes } (zero string compat shim), prioritizes stop/returnAddress/stopLastEngine ahead of lastEngine, drops decision-0126 pixel telemetry, and selectFailEngineLogLines filters routine probes + act1-net + filedlg
+  ok('Wave 18/19: formatEngineStopStderr returns empty string for null/non-object',
     formatEngineStopStderr('Autogun', null) === '' && formatEngineStopStderr('Autogun', undefined) === '');
 
   const stopFmt = formatEngineStopStderr('Fruity Parametric EQ 2', {
     exit: { reason: 'stopped', code: 134 },
-    stop: 'abort: unimplemented syscall',
+    stop: {
+      lastEngine: 'fle: RtlUnwindEx missing --seh-handler',
+      stopLine: '== stop: aborted (code 134)',
+      abortKind: 'wasm-trap',
+      memoryBytes: 67108864,
+    },
     returnAddress: '0xc8df6f2',
     message: 'aborted at 0xc8df6f2 in Fruity Parametric EQ 2',
     evidence: 'unhandled import FooBar',
-    lastEngine: ['fle: init ok', 'fle: crash'],
+    lastEngine: ['fle: init ok', 'fle: RtlUnwindEx missing --seh-handler'],
     report: [
       'sigengine: == stop: returned from entry',
       'sigengine: == stop: aborted (code 134)',
+      'sigengine: runtime message: first non-background pixel on a drawing surface (decision 0126): lid 7',
       'sigengine: runtime message: aborted at 0xc8df6f2',
       'sigengine: abort kind: wasm-trap',
       'sigengine: guest registers at the stop',
@@ -1010,33 +1016,64 @@ try {
   });
   const stopLines = stopFmt.trim().split('\n');
   const headLine = stopLines[0] ?? '';
-  ok('Wave 18: formatEngineStopStderr places plugin, exit, stop, returnAddress, message, evidence ahead of lastEngine',
+  ok('Wave 18/19: formatEngineStopStderr reads EngineStop object cleanly (zero [object Object]) and places plugin, exit, stop, returnAddress, stopLastEngine ahead of message/evidence/lastEngine',
+    !headLine.includes('[object Object]') &&
     headLine.startsWith('engine stop: plugin "Fruity Parametric EQ 2", exit {"reason":"stopped","code":134}') &&
-    headLine.includes('stop "abort: unimplemented syscall"') &&
+    headLine.includes('stop "== stop: aborted (code 134) (wasm-trap)"') &&
     headLine.includes('returnAddress "0xc8df6f2"') &&
+    headLine.includes('stopLastEngine "fle: RtlUnwindEx missing --seh-handler"') &&
     headLine.includes('message "aborted at 0xc8df6f2 in Fruity Parametric EQ 2"') &&
     headLine.includes('evidence "unhandled import FooBar"') &&
-    headLine.indexOf('returnAddress') < headLine.indexOf('lastEngine'),
+    headLine.indexOf('returnAddress') < headLine.indexOf('stopLastEngine') &&
+    headLine.indexOf('stopLastEngine') < headLine.indexOf('lastEngine'),
     headLine);
-  ok('Wave 18: formatEngineStopStderr emits bounded stop-report header lines and skips register noise & normal returned-from-entry lines',
+  ok('Wave 18/19: formatEngineStopStderr emits bounded stop-report headers and skips register noise, returned-from-entry, and pixel-evidence runtime messages',
     stopLines.includes('sigengine: == stop: aborted (code 134)') &&
     stopLines.includes('sigengine: runtime message: aborted at 0xc8df6f2') &&
     stopLines.includes('sigengine: abort kind: wasm-trap') &&
     stopLines.includes('sigengine: guest stack at rsp=0x7ff000: 0xc8df6f2 0x11223344') &&
     !stopLines.some((l) => l.includes('returned from entry')) &&
+    !stopLines.some((l) => l.includes('first non-background pixel')) &&
     !stopLines.some((l) => l.includes('rax=0x1')),
     JSON.stringify(stopLines));
 
+  // End-to-end with REAL engineStopOf(lines, exit) output (matching live #1688 Autogun + #1683 decision-0126 pixel telemetry)
+  const realEngineStop = engineStopOf(
+    [
+      'first non-background pixel on a drawing surface (decision 0126): lid 42 top=TFruityLoopsMainForm 1920x1080 rgba=(52,58,64,255)',
+      '[err] fle: ExitProcess(0)',
+      'sigengine: == stop: ExitProcess(0)',
+      'sigengine: runtime message: first non-background pixel on a drawing surface (decision 0126): lid 42 top=TFruityLoopsMainForm 1920x1080',
+      'sigengine: abort kind: exit-process',
+      'sigengine: guest stack at rsp (return address of the call): 0x13251be2 0x00000000',
+    ],
+    { reason: 'stopped', code: 0, message: '' },
+  );
+  const realFmt = formatEngineStopStderr('Autogun', realEngineStop);
+  const realLines = realFmt.trim().split('\n');
+  const realHead = realLines[0] ?? '';
+  ok('Wave 19: formatEngineStopStderr on real engineStopOf() output has zero [object Object], fits <300 chars, drops pixel telemetry, and preserves stop/returnAddress/stopLastEngine/stack',
+    !realFmt.includes('[object Object]') &&
+    !realFmt.includes('first non-background pixel') &&
+    realHead.length < 300 &&
+    realHead.includes('plugin "Autogun"') &&
+    realHead.includes('stop "== stop: ExitProcess(0) (exit-process)"') &&
+    realHead.includes('returnAddress "0x13251be2"') &&
+    realHead.includes('stopLastEngine "fle: ExitProcess(0)"') &&
+    realLines.includes('sigengine: == stop: ExitProcess(0)') &&
+    realLines.includes('sigengine: guest stack at rsp (return address of the call): 0x13251be2 0x00000000'),
+    realFmt);
+
   const dupEvFmt = formatEngineStopStderr('Autogun', {
     exit: { reason: 'stopped', code: 0 },
-    stop: 'ExitProcess',
+    stop: { lastEngine: 'fle: ExitProcess(0)', stopLine: '== stop: ExitProcess(0)', abortKind: null, memoryBytes: null },
     returnAddress: '0x1121e3d2',
     message: 'same detail',
     evidence: 'same detail',
     lastEngine: [],
     report: [],
   });
-  ok('Wave 18: formatEngineStopStderr omits duplicate evidence when equal to message',
+  ok('Wave 18/19: formatEngineStopStderr omits duplicate evidence when equal to message',
     dupEvFmt.includes('message "same detail"') && !dupEvFmt.includes('evidence '),
     dupEvFmt);
 
@@ -1047,13 +1084,32 @@ try {
     '[err] enum-dir: C:\\FL\\empty',
     '[err] webview2: unavailable',
     '[err] env: USERNAME',
+    '[err] filedlg: THE SELECTION WAS GIVEN BY THE HARNESS (SS_FILEDLG_PICK_FILE), standing for the user\'s input; it is not the engine\'s output: C:\\demo.flp',
+    '[err] filedlg: THE SELECTION WAS MADE BY THE PERSON AT THE PAGE (1 item); the file stays in this tab\'s memory, it is not uploaded',
+    '[err] filedlg: THE SAVE TARGET WAS MADE BY THE PERSON AT THE PAGE (1 item); the file stays in this tab\'s memory, it is not uploaded',
+    '[err] filedlg: the volume did not take the chosen file (3: 1 invalid path, 2 directory, 3 open, 4 over 256 MiB, 5 a directory component is a file): cancelled',
+    '[err] fle: act1-net\t#70\tInternetConnectW\thost=streamer.image-line.com\tport=443\t-> handle 0x7ffab10000c4',
+    '[err] fle: act1-net\t#71\tHttpOpenRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> handle 0x7ffab10000c8',
+    '[err] fle: act1-net\t#72\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> HTTP 200 (1024 bytes)',
+    '[err] fle: act1-net\t#73\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\theaders=NULL\tflags=0',
+    '[err] fle: act1-net\t#74\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> HTTP 404 (0 bytes)',
+    '[err] fle: act1-net\t#75\tInternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> error 12007',
+    '[err] fle: act1-net\t#76\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> HTTP 500 (64 bytes)',
+    '[err] fle: act1-net\t#77\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> error 12007',
+    '[err] fle: act1-net\t#78\tHttpEndRequestW\turl=https://streamer.image-line.com/stream/download?<287>\tverb=GET\t-> start failed (12029)',
     '[err] fle: ExitProcess(0) at 0x1121e3d2',
     'sigengine: == stop: ExitProcess(0)',
   ], 40);
-  ok('Wave 18: selectFailEngineLogLines drops memory-usage and routine Win32/WebView2 probes while preserving real crash lines',
-    filteredLog.length === 2 &&
-    filteredLog[0] === '[err] fle: ExitProcess(0) at 0x1121e3d2' &&
-    filteredLog[1] === 'sigengine: == stop: ExitProcess(0)',
+  ok('Wave 18/19: selectFailEngineLogLines drops memory-usage, routine probes, benign filedlg/act1-net 2xx/handle/InternetOpenUrlW-entry telemetry while preserving filedlg cancelled, InternetOpenUrlW & HttpEndRequestW 4xx/5xx/errors, and real crash lines',
+    filteredLog.length === 8 &&
+    filteredLog[0].includes('filedlg: the volume did not take the chosen file') &&
+    filteredLog[1].includes('InternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> HTTP 404') &&
+    filteredLog[2].includes('InternetOpenUrlW\turl=https://streamer.image-line.com/feed\tverb=GET\t-> error 12007') &&
+    filteredLog[3].includes('-> HTTP 500') &&
+    filteredLog[4].includes('-> error 12007') &&
+    filteredLog[5].includes('-> start failed (12029)') &&
+    filteredLog[6] === '[err] fle: ExitProcess(0) at 0x1121e3d2' &&
+    filteredLog[7] === 'sigengine: == stop: ExitProcess(0)',
     JSON.stringify(filteredLog));
 
   const probeOnlyLog = selectFailEngineLogLines([
@@ -1061,7 +1117,7 @@ try {
     '[err] missing-path: C:\\FL\\a.ini',
     '[err] missing-proc: user32!Bar',
   ], 2);
-  ok('Wave 18: selectFailEngineLogLines falls back to non-memory lines when every line is a routine probe',
+  ok('Wave 18/19: selectFailEngineLogLines falls back to non-memory lines when every line is a routine probe',
     probeOnlyLog.length === 2 &&
     probeOnlyLog[0] === '[err] missing-path: C:\\FL\\a.ini' &&
     probeOnlyLog[1] === '[err] missing-proc: user32!Bar',

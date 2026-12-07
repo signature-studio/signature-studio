@@ -292,21 +292,34 @@ export function engineStopOf(lines, exit) {
   return { ...stopOf(lines, exit), lastEngine };
 }
 
-const ROUTINE_ENGINE_PROBE_RE = /^\[err\]\s+(?:missing-path:|missing-proc:|enum-dir:|webview2:|env:)/i;
-const STOP_REPORT_HEADER_RE = /^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:|abort kind:|guest stack at rsp\b)/i;
+const ROUTINE_ENGINE_PROBE_RE = /^\[err\]\s+(?:missing-path:|missing-proc:|enum-dir:|webview2:|env:|filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b))/i;
+const PIXEL_EVIDENCE_RE = /^(?:(?:sigengine:\s*)?runtime message:\s*)?first non-background pixel\b/i;
+const STOP_REPORT_HEADER_RE = /^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:(?!\s*first non-background pixel\b)|abort kind:|guest stack at rsp\b)/i;
 
-/** Formats a compact stderr stop summary placing plugin, exit, stop, returnAddress, message, and evidence ahead of lastEngine, followed by bounded stop-report header lines so judge.txt/.handoff.md preserve the real crashing DLL address. */
+/** Formats a compact stderr stop summary from engineStopOf() (where stop is an EngineStop object { lastEngine, stopLine, abortKind, memoryBytes } or null), placing plugin, exit, stop, returnAddress, and stopLastEngine ahead of message/evidence/lastEngine and filtering decision-0126 pixel telemetry so judge.txt/.handoff.md preserve the real crashing DLL address within the 300-char line clip. */
 export function formatEngineStopStderr(pluginName, engineStop) {
   if (!engineStop || typeof engineStop !== 'object') return '';
   const parts = [];
   if (pluginName) parts.push(`plugin ${JSON.stringify(String(pluginName))}`);
   parts.push(`exit ${JSON.stringify(engineStop.exit)}`);
-  if (engineStop.stop) parts.push(`stop ${JSON.stringify(String(engineStop.stop).slice(0, 120))}`);
+  const stopObj = engineStop.stop && typeof engineStop.stop === 'object' ? engineStop.stop : null;
+  const stopLine = stopObj?.stopLine ? String(stopObj.stopLine).slice(0, 120) : '';
+  const abortKind = stopObj?.abortKind ? String(stopObj.abortKind).slice(0, 60) : '';
+  const stopLabel = stopLine && abortKind && !stopLine.includes(abortKind)
+    ? `${stopLine} (${abortKind})`.slice(0, 140)
+    : (stopLine || abortKind);
+  if (stopLabel) parts.push(`stop ${JSON.stringify(stopLabel)}`);
   if (engineStop.returnAddress) parts.push(`returnAddress ${JSON.stringify(String(engineStop.returnAddress))}`);
-  const msg = engineStop.message ? String(engineStop.message).slice(0, 160) : '';
-  if (msg) parts.push(`message ${JSON.stringify(msg)}`);
-  const evText = engineStop.evidence ? String(engineStop.evidence).slice(0, 160) : '';
-  if (evText && evText !== msg) parts.push(`evidence ${JSON.stringify(evText)}`);
+  const stopLastEngine = stopObj?.lastEngine ? String(stopObj.lastEngine).slice(0, 160) : '';
+  if (stopLastEngine) parts.push(`stopLastEngine ${JSON.stringify(stopLastEngine)}`);
+  const rawMsg = engineStop.message ? String(engineStop.message) : '';
+  const msg = PIXEL_EVIDENCE_RE.test(rawMsg)
+    ? (rawMsg.match(/\[import\s+[^\]]+\]/)?.[0] ?? '')
+    : rawMsg.slice(0, 160);
+  if (msg && msg !== stopLastEngine && msg !== stopLabel) parts.push(`message ${JSON.stringify(msg)}`);
+  const rawEv = engineStop.evidence ? String(engineStop.evidence) : '';
+  const evText = PIXEL_EVIDENCE_RE.test(rawEv) ? '' : rawEv.slice(0, 160);
+  if (evText && evText !== msg && evText !== stopLastEngine) parts.push(`evidence ${JSON.stringify(evText)}`);
   parts.push(`lastEngine ${JSON.stringify(engineStop.lastEngine)}`);
   const lines = [`engine stop: ${parts.join(', ')}`];
   if (Array.isArray(engineStop.report)) {
