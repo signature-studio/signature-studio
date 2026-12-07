@@ -8,6 +8,9 @@
     {
       "binding": "KILL_SWITCH_KV",
     },
+    {
+      "binding": "BRIDGE_STATE_KV",
+    },
   ],
   "triggers": {
     "crons": ["*/2 * * * *"],

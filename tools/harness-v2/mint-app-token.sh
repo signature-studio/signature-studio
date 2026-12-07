@@ -6,7 +6,7 @@ _mint_app_token_cleanup() {
 }
 
 _mint_app_token_main() {
-  local v="0.2.3" f b e
+  local v="0.2.3" f b e attempt git_cfg gh_cfg
   : "${APP_CLIENT_ID:?APP_CLIENT_ID is required}"
   : "${APP_PRIVATE_KEY:?APP_PRIVATE_KEY is required}"
   : "${APP_INSTALLATION_ID:?APP_INSTALLATION_ID is required}"
@@ -26,12 +26,27 @@ _mint_app_token_main() {
       '{default: "worker", identities: {worker: {clientId: $c, privateKey: $k, installationId: $i}}}' \
       > ~/.config/botid/config.json
   )
-  "$b/botid" issue 2>/dev/null
-  e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}")
+  git_cfg=""
+  gh_cfg=""
+  for attempt in 1 2 3; do
+    if "$b/botid" issue 2>/dev/null \
+      && e=$("$b/botid" env --format json --cwd "${GITHUB_WORKSPACE:-$PWD}") \
+      && git_cfg=$(printf '%s' "$e" | jq -er .GIT_CONFIG_GLOBAL) \
+      && gh_cfg=$(printf '%s' "$e" | jq -er .GH_CONFIG_DIR); then
+      break
+    fi
+    git_cfg=""
+    gh_cfg=""
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 2))
+    else
+      rm -f ~/.config/botid/config.json
+      echo "mint-app-token: botid failed after 3 attempts" >&2
+      return 1
+    fi
+  done
   rm -f ~/.config/botid/config.json
-  export GIT_CONFIG_GLOBAL GH_CONFIG_DIR
-  GIT_CONFIG_GLOBAL=$(printf '%s' "$e" | jq -r .GIT_CONFIG_GLOBAL)
-  GH_CONFIG_DIR=$(printf '%s' "$e" | jq -r .GH_CONFIG_DIR)
+  export GIT_CONFIG_GLOBAL="$git_cfg" GH_CONFIG_DIR="$gh_cfg"
 }
 
 _mint_app_token_main

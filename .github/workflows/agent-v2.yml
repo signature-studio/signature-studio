@@ -63,7 +63,7 @@ jobs:
     needs: select-and-route
     if: success() && needs.select-and-route.outputs.claimed != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 135
     permissions:
       contents: read
       issues: read
@@ -277,6 +277,13 @@ jobs:
           if [ -n "$existing" ] && [ "$cur_base" = "$BASE_BRANCH" ]; then gh pr edit "$existing" --repo "$GH_REPO" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi
           git push --force-with-lease origin "HEAD:refs/heads/$branch"
           if [ -z "$existing" ]; then gh pr create --repo "$GH_REPO" --base "$BASE_BRANCH" --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; elif [ "$cur_base" != "$BASE_BRANCH" ]; then gh pr edit "$existing" --repo "$GH_REPO" --base "$BASE_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md"; fi
+          if git fetch --no-tags origin "refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH"; then
+            mt_rc=0; git merge-tree --write-tree "origin/$BASE_BRANCH" HEAD >/dev/null 2>&1 || mt_rc=$?
+            if [ "$mt_rc" -eq 1 ]; then
+              pr_num=${existing:-$(gh pr list --repo "$GH_REPO" --head "$branch" --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].number // empty' || echo "")}
+              if [[ "$pr_num" =~ ^[1-9][0-9]*$ ]]; then gh issue comment "$ISSUE" --repo "$GH_REPO" --body "<!-- harness-v2:restack-conflict pr=#$pr_num --> PR #$pr_num conflicts with latest $BASE_BRANCH at creation; requesting merge-conflict recovery." || echo "::warning::open-pr: failed to post restack-conflict comment on issue #$ISSUE for PR #$pr_num"; else echo "::warning::open-pr: conflict detected against origin/$BASE_BRANCH but PR number could not be resolved"; fi
+            elif [ "$mt_rc" -ne 0 ]; then echo "::warning::open-pr: git merge-tree exited $mt_rc"; fi
+          else echo "::warning::open-pr: failed to refresh origin/$BASE_BRANCH; skipping conflict check"; fi
 
   diff-review:
     name: Independent Diff-Reviewer #${{ matrix.issue }} (Immutable main rules)

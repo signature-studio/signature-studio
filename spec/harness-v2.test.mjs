@@ -101,7 +101,10 @@ import {
   CHECK_VERIFY_DEPENDABOT_ENGINE,
   ENGINE_E2E_CHECKS,
   FAST_SETTLING_CHECKS,
+  HOLD_MERGE_LABEL,
+  LLM_REVIEW_CHECK_NAMES,
   MERGE_CONFLICT_DEDUPE_WINDOW_MS,
+  autoMergeExitCode,
   buildMergeCommandArgs,
   dependabotExternalWorkflows,
   detectPrScope,
@@ -116,6 +119,7 @@ import {
   isDependabotAllowedFiles,
   isDependabotPr,
   isFastSettlingWait,
+  isLlmReviewCheck,
   isNonBlockingPreviewCheck,
   isTrustedHumanActor,
   isUnknownMergeability,
@@ -128,13 +132,22 @@ import {
   touchesReviewGateFiles,
 } from '../tools/harness-v2/auto-merge-gate.mjs';
 import {
+  DEFAULT_MAX_TOTAL_POLL_MS,
   applyRestackTargets,
   enqueueMergeReadyPrs,
   extractMergedParentBranches,
+  isStuckWorkerConflict,
   restackExitCode,
   selectMergeReadyCandidates,
   selectRestackTargets,
 } from '../tools/harness-v2/restack-open-prs.mjs';
+import {
+  BRIDGE_LLM_SENDBACK_MARKER,
+  BRIDGE_MERGE_CONFLICT_MARKER,
+  BRIDGE_RUN_MARKER,
+  BRIDGE_SENDBACK_MARKER,
+  isTriggerSuperseded,
+} from '../tools/select-targets.mjs';
 import {
   collectQueuePrNumbersUpToHead,
   evaluateMergeGroupTrust,
@@ -8111,7 +8124,7 @@ test('Wave 6: DIRTY PR self-healing (auto-merge-gate + restack-open-prs), unboun
     ],
   );
 
-  // Armed DIRTY PR with a pending non-CodeQL check still self-heals via isStuckArmedConflict, while mergeQueueEntry lookup failure fails closed
+  // Armed DIRTY PR with a pending non-CodeQL check still self-heals via isStuckWorkerConflict, while mergeQueueEntry lookup failure fails closed
   const armedDirtyPr = [
     { number: 1670, isDraft: false, baseRefName: 'main', headRefName: 'agent/issue-1669', headRefOid: sha, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', headRepository: { nameWithOwner: repoFull }, baseRepository: { nameWithOwner: repoFull }, mergeQueueEntry: null, autoMergeRequest: { enabledAt: '2026-12-05T15:26:18Z' } },
   ];
@@ -10241,4 +10254,532 @@ test('Wave 20: extractJudgeDiagnostics strips [err]-prefixed window dumps and 4 
     floodDiag.indexOf('run: Autogun') < floodDiag.indexOf('judge: 受け入れコマンドが失敗した'),
     'chronological ordering must be preserved across Tier-1 + Tier-2 + tail',
   );
+});
+
+test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-A conflicting worker PRs & restack-open-prs, N5-A autoMergeExitCode, N2-B branch-first issue link, N1-A sendback supersession & mint-app-token 3x retry', () => {
+  const repoFull = 'signature-studio/signature-studio';
+  const sha = 'a'.repeat(40);
+  const oldSha = 'b'.repeat(40);
+  const enforced = {
+    requiredContexts: new Set(['Merge Gate (app-ci)']),
+    hasMergeQueue: true,
+    hasCodeScanningCodeQl: true,
+  };
+  const baseWorkerPr = {
+    number: 1705,
+    state: 'open',
+    draft: false,
+    base: { ref: 'main', repo: { full_name: repoFull } },
+    head: { ref: 'agent/issue-1702', sha, repo: { full_name: repoFull } },
+    user: { login: WORKER_BOT_LOGIN },
+    labels: [],
+    mergeQueueEntry: null,
+  };
+  const okRun = (name, id = 1) => ({ id, name, status: 'completed', conclusion: 'success' });
+  const failRun = (name, id = 2, conclusion = 'failure') => ({ id, name, status: 'completed', conclusion });
+  const pendingRun = (name, id = 3) => ({ id, name, status: 'in_progress', conclusion: null });
+  const appFiles = [{ filename: 'app/src/main.ts' }];
+  const appCiGreen = [
+    okRun(CHECK_TIER0, 10),
+    okRun('Merge Gate (app-ci)', 11),
+    okRun('CodeQL', 12),
+    ...APP_E2E_CHECKS.map((n, i) => okRun(n, 20 + i)),
+  ];
+  const ocPmApproved = [{ id: 1, state: 'APPROVED', commit_id: sha, user: { login: REVIEW_BOT_LOGIN, type: 'Bot' } }];
+  const humanApproved = [{ id: 2, state: 'APPROVED', commit_id: sha, user: { login: 'pycabbage', type: 'User' } }];
+
+  // 1. N2-D: oc-pm APPROVED on headSha with no pending review check satisfies CHECK_LLM_REVIEW and ignores stale github-actions review failures (non-Dependabot PRs only)
+  const ghApp = { app: { slug: 'github-actions' } };
+  assert.equal(LLM_REVIEW_CHECK_NAMES.has(CHECK_LLM_REVIEW), true);
+  for (const reviewName of [CHECK_LLM_REVIEW, 'Submit LLM Review Verdict', 'resolve']) {
+    assert.equal(isLlmReviewCheck(reviewName), false, `${reviewName} without app must fail closed`);
+    assert.equal(isLlmReviewCheck(reviewName, {}), false, `${reviewName} with empty app must fail closed`);
+    assert.equal(isLlmReviewCheck(reviewName, ghApp), true, `${reviewName} from github-actions must match`);
+    assert.equal(isLlmReviewCheck(reviewName, { app: { slug: 'third-party-scanner' } }), false, `${reviewName} from third-party app must fail closed`);
+  }
+  assert.equal(isLlmReviewCheck(CHECK_TIER0, ghApp), false);
+
+  // Non-github-actions or missing-app review-named failing check MUST still block even when oc-pm approved headSha
+  for (const badRun of [
+    { ...failRun('resolve', 35, 'failure'), app: { slug: 'third-party-scanner' } },
+    failRun('resolve', 36, 'failure'),
+    { ...failRun(CHECK_LLM_REVIEW, 37, 'failure'), app: { slug: 'third-party-scanner' } },
+    failRun(CHECK_LLM_REVIEW, 38, 'failure'),
+  ]) {
+    const blockedReviewName = evaluateAutoMerge({
+      pr: baseWorkerPr,
+      files: appFiles,
+      reviews: ocPmApproved,
+      checkRuns: [...appCiGreen, badRun],
+      enforcedChecks: enforced,
+    });
+    assert.equal(blockedReviewName.action, 'block');
+  }
+
+  // L-110 Dependabot PR with oc-pm APPROVED and a completed failed LLM Code Review MUST still block (never bypassed by N2-D)
+  const depPrFailedLlm = evaluateAutoMerge({
+    pr: {
+      ...baseWorkerPr,
+      number: 1715,
+      user: { login: DEPENDABOT_LOGIN },
+      head: { ref: 'dependabot/npm_and_yarn/app/vite-7.0.0', sha, repo: { full_name: repoFull } },
+    },
+    files: ['app/package.json', 'app/package-lock.json'],
+    reviews: ocPmApproved,
+    checkRuns: [
+      okRun(CHECK_TIER0, 10),
+      okRun('Merge Gate (app-ci)', 11),
+      okRun('CodeQL', 12),
+      { ...failRun(CHECK_LLM_REVIEW, 30, 'failure'), ...ghApp },
+    ],
+    externalCheckRuns: [
+      okRun(CHECK_TIER0, 50),
+      ...APP_E2E_CHECKS.map((n, i) => okRun(n, 60 + i)),
+    ],
+    enforcedChecks: enforced,
+  });
+  assert.equal(depPrFailedLlm.action, 'block');
+
+  const staleReviewApproved = evaluateAutoMerge({
+    pr: baseWorkerPr,
+    files: appFiles,
+    reviews: ocPmApproved,
+    checkRuns: [
+      ...appCiGreen,
+      { ...failRun(CHECK_LLM_REVIEW, 30, 'failure'), ...ghApp },
+      { ...failRun('Submit LLM Review Verdict', 31, 'cancelled'), ...ghApp },
+      { ...failRun('resolve', 32, 'timed_out'), ...ghApp },
+    ],
+    enforcedChecks: enforced,
+  });
+  assert.equal(staleReviewApproved.action, 'merge-now');
+
+  const absentReviewRunApproved = evaluateAutoMerge({
+    pr: baseWorkerPr,
+    files: appFiles,
+    reviews: ocPmApproved,
+    checkRuns: appCiGreen,
+    enforcedChecks: enforced,
+  });
+  assert.equal(absentReviewRunApproved.action, 'merge-now');
+
+  // Pending review check MUST still wait even when oc-pm already approved headSha
+  for (const reviewName of [CHECK_LLM_REVIEW, 'Submit LLM Review Verdict', 'resolve']) {
+    const pendingRes = evaluateAutoMerge({
+      pr: baseWorkerPr,
+      files: appFiles,
+      reviews: ocPmApproved,
+      checkRuns: [...appCiGreen, { ...pendingRun(reviewName, 40), ...ghApp }],
+      enforcedChecks: enforced,
+    });
+    assert.equal(pendingRes.action, 'wait', `pending ${reviewName} must wait even after oc-pm approval`);
+  }
+
+  // Without oc-pm approval on headSha (human-only or stale SHA), failing/absent CHECK_LLM_REVIEW must NOT merge
+  const humanOnlyFailedLlm = evaluateAutoMerge({
+    pr: baseWorkerPr,
+    files: appFiles,
+    reviews: humanApproved,
+    checkRuns: [...appCiGreen, failRun(CHECK_LLM_REVIEW, 30)],
+    enforcedChecks: enforced,
+  });
+  assert.equal(humanOnlyFailedLlm.action, 'block');
+  const humanOnlyMissingLlm = evaluateAutoMerge({
+    pr: baseWorkerPr,
+    files: appFiles,
+    reviews: humanApproved,
+    checkRuns: appCiGreen,
+    enforcedChecks: enforced,
+  });
+  assert.equal(humanOnlyMissingLlm.action, 'wait');
+  const staleShaApproved = evaluateAutoMerge({
+    pr: baseWorkerPr,
+    files: appFiles,
+    reviews: [{ id: 1, state: 'APPROVED', commit_id: oldSha, user: { login: REVIEW_BOT_LOGIN, type: 'Bot' } }],
+    checkRuns: [...appCiGreen, failRun(CHECK_LLM_REVIEW, 30)],
+    enforcedChecks: enforced,
+  });
+  assert.equal(staleShaApproved.action, 'wait');
+  assert.equal(staleShaApproved.waitKind, 'review');
+
+  // Non-review failing check MUST still block even when oc-pm approved
+  const realCiFail = evaluateAutoMerge({
+    pr: baseWorkerPr,
+    files: appFiles,
+    reviews: ocPmApproved,
+    checkRuns: [...appCiGreen.slice(1), failRun(CHECK_TIER0, 99), failRun(CHECK_LLM_REVIEW, 30)],
+    enforcedChecks: enforced,
+  });
+  assert.equal(realCiFail.action, 'block');
+
+  // 2. N4-A (auto-merge-gate.mjs): conflicting worker PR returns merge-conflict immediately even with failing/missing checks or missing review
+  for (const [label, reviews, checkRuns] of [
+    ['missing-checks-no-review', [], []],
+    ['failing-ci-checks', ocPmApproved, [failRun(CHECK_TIER0, 1)]],
+    ['pending-ci-checks', ocPmApproved, [pendingRun(CHECK_TIER0, 1)]],
+  ]) {
+    const res = evaluateAutoMerge({
+      pr: { ...baseWorkerPr, mergeable: false, mergeable_state: 'dirty' },
+      files: appFiles,
+      reviews,
+      checkRuns,
+      enforcedChecks: enforced,
+    });
+    assert.equal(res.action, 'merge-conflict', label);
+    assert.equal(res.issueNumber, 1702, label);
+    assert.equal(res.prNumber, 1705, label);
+  }
+  const conflictNoRules = evaluateAutoMerge({
+    pr: { ...baseWorkerPr, mergeable: false, mergeable_state: 'dirty' },
+    files: appFiles,
+    reviews: [],
+    checkRuns: [],
+    enforcedChecks: null,
+  });
+  assert.equal(conflictNoRules.action, 'wait');
+  assert.equal(conflictNoRules.waitKind, 'lookup');
+  const conflictMqFail = evaluateAutoMerge({
+    pr: { ...baseWorkerPr, mergeable: false, mergeable_state: 'dirty' },
+    files: appFiles,
+    reviews: [],
+    checkRuns: [],
+    enforcedChecks: enforced,
+    mergeQueueLookupFailed: true,
+  });
+  assert.equal(conflictMqFail.action, 'wait');
+  assert.equal(conflictMqFail.waitKind, 'lookup');
+
+  // 3. N4-A (restack-open-prs.mjs): HOLD_MERGE_LABEL ('do-not-merge'), isStuckWorkerConflict (unarmed + block/wait), UNKNOWN poll for all candidates, openBaseRefs rescue
+  assert.equal(HOLD_MERGE_LABEL, 'do-not-merge');
+  const unarmedDirtyPr = { ...baseWorkerPr, auto_merge: null, mergeable: false, mergeable_state: 'dirty' };
+  assert.equal(isStuckWorkerConflict(unarmedDirtyPr, sha, { repo: repoFull, hasMergeQueue: true }), true);
+  assert.equal(isStuckWorkerConflict({ ...unarmedDirtyPr, labels: [{ name: 'hold-merge' }] }, sha, { repo: repoFull, hasMergeQueue: true }), true);
+  assert.equal(isStuckWorkerConflict({ ...unarmedDirtyPr, labels: [{ name: HOLD_MERGE_LABEL }] }, sha, { repo: repoFull, hasMergeQueue: true }), false);
+  assert.equal(isStuckWorkerConflict({ ...unarmedDirtyPr, mergeQueueEntry: undefined }, sha, { repo: repoFull, hasMergeQueue: true }), false);
+  assert.equal(isStuckWorkerConflict({ ...unarmedDirtyPr, mergeQueueEntry: { id: 'MQE_1' } }, sha, { repo: repoFull, hasMergeQueue: true }), false);
+
+  const nowMs = Date.parse('2026-12-08T01:00:00Z');
+  let pr1705Polls = 0;
+  const unarmedComments = [];
+  const unarmedSleeps = [];
+  const unarmedOpenPrs = [
+    {
+      number: 1705,
+      isDraft: false,
+      baseRefName: 'main',
+      headRefName: 'agent/issue-1702',
+      headRefOid: sha,
+      mergeable: 'UNKNOWN',
+      mergeStateStatus: 'UNKNOWN',
+      headRepository: { nameWithOwner: repoFull },
+      baseRepository: { nameWithOwner: repoFull },
+      mergeQueueEntry: null,
+      autoMergeRequest: null,
+    },
+    {
+      number: 1706,
+      isDraft: false,
+      baseRefName: 'main',
+      headRefName: 'agent/issue-1703',
+      headRefOid: sha,
+      mergeable: 'CONFLICTING',
+      mergeStateStatus: 'DIRTY',
+      headRepository: { nameWithOwner: repoFull },
+      baseRepository: { nameWithOwner: repoFull },
+      mergeQueueEntry: null,
+      autoMergeRequest: null,
+    },
+  ];
+  const unarmedResults = enqueueMergeReadyPrs({
+    repo: repoFull,
+    openPrs: unarmedOpenPrs,
+    enforcedChecks: enforced,
+    sleepFn: (ms) => unarmedSleeps.push(ms),
+    mergeablePollDelaysMs: [10, 10],
+    nowMs,
+    execGh: (args) => {
+      if (args[0] === 'issue' && args[1] === 'comment') {
+        unarmedComments.push({ issue: args[2], body: args[args.indexOf('--body') + 1] });
+        return '';
+      }
+      const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      if (p === `repos/${repoFull}/pulls/1705`) {
+        pr1705Polls++;
+        return JSON.stringify({
+          ...baseWorkerPr,
+          auto_merge: null,
+          mergeable: pr1705Polls === 1 ? null : false,
+          mergeable_state: pr1705Polls === 1 ? 'unknown' : 'dirty',
+        });
+      }
+      if (p === `repos/${repoFull}/pulls/1706`) {
+        return JSON.stringify({
+          ...baseWorkerPr,
+          number: 1706,
+          head: { ref: 'agent/issue-1703', sha, repo: { full_name: repoFull } },
+          labels: [{ name: HOLD_MERGE_LABEL }],
+          auto_merge: null,
+          mergeable: false,
+          mergeable_state: 'dirty',
+        });
+      }
+      if (p.includes('/files')) return JSON.stringify([appFiles]);
+      // CHANGES_REQUESTED makes evaluateAutoMerge return 'block' — restack-open-prs MUST still poll UNKNOWN -> DIRTY and notify!
+      if (p.includes('/reviews')) {
+        return JSON.stringify([[{ id: 5, state: 'CHANGES_REQUESTED', commit_id: sha, user: { login: REVIEW_BOT_LOGIN, type: 'Bot' } }]]);
+      }
+      if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: [failRun(CHECK_TIER0, 1)] }]);
+      if (p.includes('/comments')) return JSON.stringify([[]]);
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      throw new Error(`unexpected restack gh call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(pr1705Polls, 2, 'unarmed PR with UNKNOWN mergeability + CHANGES_REQUESTED must poll until DIRTY');
+  assert.deepEqual(unarmedSleeps, [10]);
+  assert.equal(unarmedComments.length, 1);
+  assert.equal(unarmedComments[0].issue, '1702');
+  assert.match(unarmedComments[0].body, /^<!-- harness-v2:restack-conflict pr=#1705 -->/);
+  assert.deepEqual(
+    unarmedResults.map((r) => [r.number, r.status]),
+    [
+      [1705, 'conflict-notified'],
+      [1706, 'skip'],
+    ],
+  );
+
+  // Cumulative maxTotalPollMs cap bounds UNKNOWN polling across many open worker PRs
+  assert.equal(DEFAULT_MAX_TOTAL_POLL_MS, 90_000);
+  const cappedSleeps = [];
+  const cappedOpenPrs = [1711, 1712, 1713].map((num, idx) => ({
+    number: num,
+    isDraft: false,
+    baseRefName: 'main',
+    headRefName: `agent/issue-${1710 + idx}`,
+    headRefOid: sha,
+    mergeable: 'UNKNOWN',
+    mergeStateStatus: 'UNKNOWN',
+    headRepository: { nameWithOwner: repoFull },
+    baseRepository: { nameWithOwner: repoFull },
+    mergeQueueEntry: null,
+    autoMergeRequest: null,
+  }));
+  const cappedResults = enqueueMergeReadyPrs({
+    repo: repoFull,
+    openPrs: cappedOpenPrs,
+    enforcedChecks: enforced,
+    sleepFn: (ms) => cappedSleeps.push(ms),
+    mergeablePollDelaysMs: [10, 10],
+    maxTotalPollMs: 25,
+    nowMs,
+    execGh: (args) => {
+      const p = String(args.find((a) => String(a).startsWith('repos/')) ?? '');
+      const m = /\/pulls\/(\d+)$/.exec(p);
+      if (m) {
+        const num = Number(m[1]);
+        return JSON.stringify({
+          ...baseWorkerPr,
+          number: num,
+          head: { ref: `agent/issue-${1710 + (num - 1711)}`, sha, repo: { full_name: repoFull } },
+          auto_merge: null,
+          mergeable: null,
+          mergeable_state: 'unknown',
+        });
+      }
+      if (p.includes('/files')) return JSON.stringify([appFiles]);
+      if (p.includes('/reviews')) return JSON.stringify([ocPmApproved]);
+      if (p.includes('/check-runs')) return JSON.stringify([{ check_runs: appCiGreen }]);
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return JSON.stringify({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      throw new Error(`unexpected capped restack gh call: ${args.join(' ')}`);
+    },
+  });
+  assert.deepEqual(cappedSleeps, [10, 10, 5]);
+  assert.equal(cappedSleeps.reduce((a, b) => a + b, 0), 25);
+  assert.deepEqual(cappedResults.map((r) => [r.number, r.status]), [[1711, 'wait'], [1712, 'wait'], [1713, 'wait']]);
+
+  // Stacked child PR still targeting a merged parent branch is rescued via openBaseRefs even when parent's push was skipped by concurrency,
+  // while a reused branch name that belongs to a currently-open PR (openHeadRefs) is NOT misclassified as a merged parent
+  const rescuedParents = extractMergedParentBranches(
+    [
+      { number: 1700, merged_at: '2026-12-08T00:00:00Z', merge_commit_sha: oldSha, base: { ref: 'main' }, head: { ref: 'agent/issue-1600' } },
+      { number: 1701, merged_at: '2026-12-08T00:01:00Z', merge_commit_sha: 'c'.repeat(40), base: { ref: 'main' }, head: { ref: 'agent/issue-1601' } },
+      { number: 1702, merged_at: '2026-12-08T00:02:00Z', merge_commit_sha: 'd'.repeat(40), base: { ref: 'main' }, head: { ref: 'agent/issue-1602' } },
+    ],
+    new Set([sha]),
+    { openBaseRefs: new Set(['agent/issue-1600', 'agent/issue-1602']), openHeadRefs: new Set(['agent/issue-1602']) },
+  );
+  assert.deepEqual([...rescuedParents.keys()], ['agent/issue-1600']);
+
+  // 4. N5-A (auto-merge-gate.mjs / run-auto-merge.sh): exhausted lookup/mergeable exits 1, normal checks/review/block/skip/merge exits 0
+  assert.equal(autoMergeExitCode({ action: 'wait', waitKind: 'lookup' }), 1);
+  assert.equal(autoMergeExitCode({ action: 'wait', waitKind: 'mergeable' }), 1);
+  assert.equal(autoMergeExitCode({ action: 'wait', waitKind: 'checks' }), 0);
+  assert.equal(autoMergeExitCode({ action: 'wait', waitKind: 'review' }), 0);
+  assert.equal(autoMergeExitCode({ action: 'block', reason: 'failing' }), 0);
+  assert.equal(autoMergeExitCode({ action: 'skip', reason: 'draft' }), 0);
+  assert.equal(autoMergeExitCode({ action: 'merge-conflict', issueNumber: 1702 }), 0);
+  assert.equal(autoMergeExitCode({ action: 'merge-now' }), 0);
+  assert.equal(autoMergeExitCode({ action: 'arm-auto' }), 0);
+  let clock = 0;
+  const exhaustedLookup = runCheckAndMerge({
+    repo: repoFull,
+    prNum: 1705,
+    headSha: sha,
+    evaluate: () => ({ decision: { action: 'wait', waitKind: 'lookup', settleable: true, reason: 'unavailable' }, mergeArgs: null }),
+    sleepFn: (ms) => { clock += ms; },
+    nowFn: () => clock,
+    maxSettleMs: 100,
+    pollDelaysMs: [50, 50],
+  });
+  assert.equal(autoMergeExitCode(exhaustedLookup.decision), 1);
+
+  // 5. N2-B (llm-review.mjs): agent/issue-N headRef takes precedence over PR body Closes/Fixes/Resolves #M
+  assert.equal(
+    extractLinkedIssueNumber({
+      head: { ref: 'agent/issue-1702' },
+      body: 'Related cleanup; fixes #999 and closes #1702',
+    }),
+    1702,
+  );
+  assert.equal(
+    extractLinkedIssueNumber({
+      headRefName: 'agent/issue-1690',
+      body: 'Resolves #1234',
+    }),
+    1690,
+  );
+  assert.equal(extractLinkedIssueNumber({ head: { ref: 'feat/manual' }, body: 'Closes #1596' }), 1596);
+  assert.equal(extractLinkedIssueNumber({ head: { ref: 'dependabot/npm_and_yarn/vite-7' }, body: 'Closes #1596' }), null);
+
+  // 6. N1-A (select-targets.mjs): non-sendback run marker must NOT supersede sendback trigger
+  const bridgeBot = { type: 'Bot', login: BRIDGE_BOT_LOGIN };
+  const workerBot = { type: 'Bot', login: WORKER_BOT_LOGIN };
+  assert.equal(
+    isTriggerSuperseded(
+      [
+        { id: 200, user: bridgeBot, body: BRIDGE_LLM_SENDBACK_MARKER },
+        { id: 201, user: bridgeBot, body: BRIDGE_RUN_MARKER },
+      ],
+      200,
+      { sendback: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isTriggerSuperseded(
+      [
+        { id: 200, user: bridgeBot, body: BRIDGE_SENDBACK_MARKER },
+        { id: 201, user: bridgeBot, body: BRIDGE_MERGE_CONFLICT_MARKER },
+      ],
+      200,
+      { sendback: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isTriggerSuperseded(
+      [
+        { id: 200, user: bridgeBot, body: BRIDGE_SENDBACK_MARKER },
+        { id: 201, user: workerBot, body: '<!-- harness-v2:status:in-progress -->' },
+      ],
+      200,
+      { sendback: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isTriggerSuperseded(
+      [
+        { id: 200, user: bridgeBot, body: BRIDGE_RUN_MARKER },
+        { id: 201, user: bridgeBot, body: BRIDGE_RUN_MARKER },
+      ],
+      200,
+      { sendback: false },
+    ),
+    true,
+  );
+
+  // 7. N1-A (mint-app-token.sh): 3x retry with 2s/4s backoff around botid issue & env, cleans up config.json on both success and failure
+  const tmpMint = fs.mkdtempSync(path.join(repo, '.tmp-mint-retry-'));
+  try {
+    const fakeHome = path.join(tmpMint, 'home');
+    const fakeBin = path.join(tmpMint, 'bin');
+    const runnerTemp = path.join(tmpMint, 'rt');
+    const botidDir = path.join(runnerTemp, 'botid-bin');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(botidDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBin, 'sleep'),
+      '#!/usr/bin/env bash\necho "$1" >> "$TEST_SLEEP_LOG"\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(botidDir, 'botid'),
+      [
+        '#!/usr/bin/env bash',
+        'if [ "$1" = "issue" ]; then',
+        '  n=$(($(cat "$TEST_COUNT_FILE" 2>/dev/null || echo 0) + 1))',
+        '  echo "$n" > "$TEST_COUNT_FILE"',
+        '  [ "$n" -ge "$TEST_SUCCEED_ON" ] || exit 1',
+        '  exit 0',
+        'fi',
+        'if [ "$1" = "env" ]; then',
+        '  printf \'{"GIT_CONFIG_GLOBAL":"%s/gitcfg","GH_CONFIG_DIR":"%s/ghcfg"}\\n\' "$RUNNER_TEMP" "$RUNNER_TEMP"',
+        '  exit 0',
+        'fi',
+        'exit 1',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const runMint = (succeedOn, tag) => {
+      const sleepLog = path.join(tmpMint, `sleep-${tag}.log`);
+      const countFile = path.join(tmpMint, `count-${tag}.txt`);
+      const res = spawnSync(
+        'bash',
+        [
+          '-euo',
+          'pipefail',
+          '-c',
+          '. "$1"; printf "%s|%s\\n" "$GIT_CONFIG_GLOBAL" "$GH_CONFIG_DIR"',
+          '_',
+          path.join(repo, 'tools/harness-v2/mint-app-token.sh'),
+        ],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            HOME: fakeHome,
+            RUNNER_TEMP: runnerTemp,
+            PATH: `${fakeBin}:${process.env.PATH}`,
+            APP_CLIENT_ID: 'Iv1.test',
+            APP_PRIVATE_KEY: 'dummy-pem',
+            APP_INSTALLATION_ID: '12345',
+            TEST_SLEEP_LOG: sleepLog,
+            TEST_COUNT_FILE: countFile,
+            TEST_SUCCEED_ON: String(succeedOn),
+          },
+        },
+      );
+      const sleeps = fs.existsSync(sleepLog) ? fs.readFileSync(sleepLog, 'utf8').trim().split('\n').filter(Boolean) : [];
+      const configLeft = fs.existsSync(path.join(fakeHome, '.config/botid/config.json'));
+      return { status: res.status, stdout: res.stdout.trim(), stderr: res.stderr.trim(), sleeps, configLeft };
+    };
+
+    const okOnThird = runMint(3, 'ok3');
+    assert.equal(okOnThird.status, 0, okOnThird.stderr);
+    assert.equal(okOnThird.stdout, `${runnerTemp}/gitcfg|${runnerTemp}/ghcfg`);
+    assert.deepEqual(okOnThird.sleeps, ['2', '4']);
+    assert.equal(okOnThird.configLeft, false);
+
+    const failAllThree = runMint(4, 'fail3');
+    assert.equal(failAllThree.status, 1);
+    assert.deepEqual(failAllThree.sleeps, ['2', '4']);
+    assert.equal(failAllThree.configLeft, false);
+  } finally {
+    fs.rmSync(tmpMint, { recursive: true, force: true });
+  }
 });
