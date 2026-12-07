@@ -292,7 +292,7 @@ export function engineStopOf(lines, exit) {
   return { ...stopOf(lines, exit), lastEngine };
 }
 
-const ROUTINE_ENGINE_PROBE_RE = /^\[err\]\s+(?:missing-path:|missing-proc:|enum-dir:|webview2:|env:|filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b))/i;
+const ROUTINE_ENGINE_PROBE_RE = /^\[err\]\s+(?:missing-path:|missing-proc:|enum-dir:|webview2:|env:|window table:\s+\d+ entries\b|handle 0x[0-9a-f]+\s+lid \d+\s+class "|surface of top-level window lid \d+:|first non-background pixel on a drawing surface\b|first drawing call discarded because its window is not visible \(decision 0126, S-draw-hidden\):|input:\s+WM_DISPLAYCHANGE\s+\d+x\d+\s+dpi\s+\d+\s+to\s+\d+\s+top-level windows\b|fle:\s+display-change:\s+thread\s+\d+\s+holds\s+0\s+libc mutex\(es\);|fle:\s+webview2 area:\s+\d+\s+pixels given the desk colour (?:when the surface of lid \d+ was made|after a write to lid \d+) \(Issue #1483\)|filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b))/i;
 const PIXEL_EVIDENCE_RE = /^(?:(?:sigengine:\s*)?runtime message:\s*)?first non-background pixel\b/i;
 const STOP_REPORT_HEADER_RE = /^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:(?!\s*first non-background pixel\b)|abort kind:|guest stack at rsp\b)/i;
 
@@ -817,12 +817,56 @@ async function engineStopNow(ev) {
   return engineStopOf(await lines(), snap?.exit ?? null);
 }
 
+/** Writes a deferred fail capture (PNG screenshot + filtered engine log + run summary line) once a target's final outcome fails. */
+export function emitFailCapture(capture, { stderr = (s) => process.stderr.write(s), writeFile = fs.writeFileSync } = {}) {
+  if (!capture || typeof capture !== 'object') return false;
+  if (capture.png && capture.shotPath) writeFile(capture.shotPath, capture.png);
+  if (Array.isArray(capture.logLines) && capture.logLines.length > 0) {
+    stderr(`engine log (last ${capture.logLines.length}, routine probes/memory-usage filtered):\n${capture.logLines.join('\n')}\n`);
+  }
+  if (capture.runLine) stderr(capture.runLine);
+  return true;
+}
+
+/** Runs one plug-in target across scene (c) candidates and optional scene (d) fallback, deferring non-stop candidate fail dumps/screenshots until the target's final outcome fails so a plugin that passes on a later candidate never pollutes stderr or leaves .tmp-plugin-run-fail-*.png behind. */
+export async function selectTargetAttempt({
+  pluginName,
+  candidates,
+  scene,
+  formatSceneFile = (p) => p,
+  attemptCandidate,
+  attemptFallback,
+  emitCapture = emitFailCapture,
+}) {
+  const withScene = (r, sceneKind, sceneFile, candidatesTried) => ({ ...r, sceneKind, sceneFile, candidatesTried });
+  if (scene === 'd') return (await attemptFallback(0)).row;
+  let pendingFail = null;
+  const { index, row, last } = await firstAsking(candidates, (p) => {
+    pendingFail = null;
+    return attemptCandidate(p, {
+      deferNonStopFail: true,
+      onDeferredFail: (cap) => { pendingFail = cap; },
+    });
+  });
+  if (index >= 0) return withScene(row, 'c', formatSceneFile(candidates[index]), index + 1);
+  if (scene === 'c') {
+    if (last === null) return withScene(blankRow(pluginName, `no .flp names ${pluginName} (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources`), null, null, 0);
+    emitCapture(pendingFail);
+    return withScene({ ...last, error: `${last.error}; scene (c) tried ${candidates.length} candidate(s)` }, null, null, candidates.length);
+  }
+  const fallback = await attemptFallback(candidates.length);
+  if (fallback.ran === false) emitCapture(pendingFail);
+  const r = fallback.row;
+  if (r.sceneKind === 'd') return r;
+  return { ...r, error: `${r.error}; scene (c) tried ${candidates.length} candidate(s)` };
+}
+
 /** one launch: the plug-in's DLL named by `target`, in the scene given ({kind:'c' or 'd', projectPath}), from the navigation to the end of the scene; returns the JSON line's object */
-async function measureOnce(port, target, scene, shotDir) {
+async function measureOnce(port, target, scene, shotDir, { deferNonStopFail = false, onDeferredFail = null } = {}) {
   const out = blankRow(target.name, null);
   const wasmRe = wasmReadRe(target.stem);
   const root = fs.mkdtempSync(path.join(repo, '.tmp-plugin-run-'));
-  let chrome = null, cdp = null, targetId = null;
+  let chrome = null, cdp = null, targetId = null, failCapture = null;
   try {
     chrome = await launchChrome({ profile: path.join(root, 'profile'), extraArgs: ISOLATION });
     cdp = new Cdp(chrome.version.webSocketDebuggerUrl);
@@ -869,10 +913,14 @@ async function measureOnce(port, target, scene, shotDir) {
     if (out.engineStop) process.stderr.write(formatEngineStopStderr(target.name, out.engineStop));
     if (out.error !== null || !out.processed || out.engineStop !== null) {
       const s = await S('Page.captureScreenshot', { format: 'png' }).catch(() => null);
-      if (s) fs.writeFileSync(path.join(shotDir, `.tmp-plugin-run-fail-${target.folder.toLowerCase().replace(/\s+/g, '-')}.png`), Buffer.from(s.data, 'base64'));
       const rawLines = await ev('window.__app.engineLog()').catch(() => null);
       const lines = Array.isArray(rawLines) ? selectFailEngineLogLines(rawLines, 40) : null;
-      if (lines && lines.length > 0) process.stderr.write(`engine log (last ${lines.length}, routine probes/memory-usage filtered):\n${lines.join('\n')}\n`);
+      failCapture = {
+        png: s ? Buffer.from(s.data, 'base64') : null,
+        shotPath: path.join(shotDir, `.tmp-plugin-run-fail-${target.folder.toLowerCase().replace(/\s+/g, '-')}.png`),
+        logLines: lines && lines.length > 0 ? lines : null,
+        runLine: null,
+      };
     }
   } catch (e) {
     out.error = String(e?.message ?? e).slice(0, 1200);
@@ -882,7 +930,15 @@ async function measureOnce(port, target, scene, shotDir) {
     else if (chrome) chrome.proc.kill('SIGKILL');
     fs.rmSync(root, { recursive: true, force: true });
   }
-  process.stderr.write(`run: ${target.name} (${target.key}) scene (${scene.kind}) ${out.error === null ? 'scene ok' : 'scene error'}, instantiated ${out.instantiated}, processed ${out.processed}, elapsedMs ${out.elapsedMs}\n`);
+  const runLine = `run: ${target.name} (${target.key}) scene (${scene.kind}) ${out.error === null ? 'scene ok' : 'scene error'}, instantiated ${out.instantiated}, processed ${out.processed}, elapsedMs ${out.elapsedMs}\n`;
+  if (deferNonStopFail && !out.instantiated && out.engineStop === null) {
+    const deferred = failCapture ? { ...failCapture, runLine } : { png: null, shotPath: null, logLines: null, runLine };
+    onDeferredFail?.(deferred);
+    process.stderr.write(`scene (${scene.kind}) candidate skipped (${target.name}): did not ask for plugin\n`);
+  } else {
+    if (failCapture) emitFailCapture(failCapture);
+    process.stderr.write(runLine);
+  }
   return out;
 }
 
@@ -897,36 +953,39 @@ export async function firstAsking(candidates, attempt) {
   return { index: -1, row: null, last };
 }
 
-/** scene (d) (Issue #1524): the project made from a template (or demo project for generators, sceneProjectFor), opened as scene (c) opens its project; one line */
+/** scene (d) (Issue #1524): the project made from a template (or demo project for generators, sceneProjectFor), opened as scene (c) opens its project; returns { ran, row } */
 async function measureSceneD(port, t, roots, workDir, tried) {
   const kind = t.key.startsWith('generators.') ? 'generator' : 'effect';
   const slotLabel = kind === 'generator' ? 'channel rack generator plug-in' : 'mixer insert plug-in';
   const made = sceneProjectFor(t.name, roots, workDir, { kind });
   if (!made) {
     const where = kind === 'generator' ? 'Data/Templates or Data/Demo projects' : 'Data/Templates';
-    return { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`), sceneKind: null, sceneFile: null, candidatesTried: tried };
+    return { ran: false, row: { ...blankRow(t.name, `no project under host-extra/resources or host/resources (${where}) has a ${slotLabel} to rename to ${t.name}`), sceneKind: null, sceneFile: null, candidatesTried: tried } };
   }
   process.stderr.write(`scene (d) for ${t.name}: ${path.relative(repo, made.template)}, its first ${slotLabel} renamed (EV_NEW_PLUGIN 212 preserved, EV_PLUGIN_PARAMS 213 stripped)\n`);
   const r = await measureOnce(port, t, { kind: 'd', projectPath: made.project }, repo);
-  return { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried };
+  return { ran: true, row: { ...r, sceneKind: r.instantiated ? 'd' : null, sceneFile: null, candidatesTried: tried } };
 }
 
 /** one plug-in's line (Issue #1524): scene (c) over the candidates (the first that asks for the plug-in is kept), then scene (d) when the scene is auto and no candidate asks */
 async function measureTarget(port, t, roots, scene, workDir) {
-  const withScene = (r, sceneKind, sceneFile, candidatesTried) => ({ ...r, sceneKind, sceneFile, candidatesTried });
-  if (scene === 'd') return measureSceneD(port, t, roots, workDir, 0);
-  const cands = candidatesFor(t.name, roots, MAX_CANDIDATES);
-  process.stderr.write(`scene (c) for ${t.name}: ${cands.length ? cands.map((p) => path.relative(repo, p)).join(' | ') : 'no .flp names it (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources'}\n`);
-  const { index, row, last } = await firstAsking(cands, (p) => measureOnce(port, t, { kind: 'c', projectPath: p }, repo));
-  if (index >= 0) return withScene(row, 'c', path.relative(repo, cands[index]), index + 1);
-  if (scene === 'c') {
-    if (last === null) return withScene(blankRow(t.name, `no .flp names ${t.name} (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources`), null, null, 0);
-    return withScene({ ...last, error: `${last.error}; scene (c) tried ${cands.length} candidate(s)` }, null, null, cands.length);
+  const cands = scene === 'd' ? [] : candidatesFor(t.name, roots, MAX_CANDIDATES);
+  if (scene !== 'd') {
+    process.stderr.write(`scene (c) for ${t.name}: ${cands.length ? cands.map((p) => path.relative(repo, p)).join(' | ') : 'no .flp names it (UTF-16LE or ASCII, at a name boundary) under host-extra/resources or host/resources'}\n`);
   }
-  process.stderr.write(`scene (d) for ${t.name}: ${cands.length ? `no candidate of ${cands.length} asked for it` : 'no candidate names it'}\n`);
-  const r = await measureSceneD(port, t, roots, workDir, cands.length);
-  if (r.sceneKind === 'd') return r;
-  return { ...r, error: `${r.error}; scene (c) tried ${cands.length} candidate(s)` };
+  return selectTargetAttempt({
+    pluginName: t.name,
+    candidates: cands,
+    scene,
+    formatSceneFile: (p) => path.relative(repo, p),
+    attemptCandidate: (p, opts) => measureOnce(port, t, { kind: 'c', projectPath: p }, repo, opts),
+    attemptFallback: async (tried) => {
+      if (scene !== 'd') {
+        process.stderr.write(`scene (d) for ${t.name}: ${cands.length ? `no candidate of ${cands.length} asked for it` : 'no candidate names it'}\n`);
+      }
+      return measureSceneD(port, t, roots, workDir, tried);
+    },
+  });
 }
 
 async function main() {

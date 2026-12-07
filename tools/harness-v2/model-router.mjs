@@ -636,12 +636,30 @@ export function shouldGenerateHandoff({ attempts = 0, comments = [], prReviews =
   return extractReviewFeedback(comments, prReviews).length > 0;
 }
 
-const JUDGE_NOISE_WINDOW_RE =
-  /^\s*(?:handle 0x[0-9a-f]+\s+lid \d+\s+class "|surface of top-level window lid \d+:|first non-background pixel on a drawing surface\b|window table:\s+\d+ entries\b|\[err\]\s+(?:filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)))|^(?:sigengine:\s+)?runtime message:\s+first non-background pixel\b|^sigengine:\s+the host object is at\b/i;
+const JUDGE_BENIGN_WINDOW_BODY =
+  String.raw`handle 0x[0-9a-f]+\s+lid \d+\s+class "|` +
+  String.raw`surface of top-level window lid \d+:|` +
+  String.raw`first non-background pixel on a drawing surface\b|` +
+  String.raw`window table:\s+\d+ entries\b`;
+const JUDGE_BENIGN_BOOT_TELEMETRY_BODY =
+  String.raw`filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|` +
+  String.raw`fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)|` +
+  String.raw`first drawing call discarded because its window is not visible \(decision 0126, S-draw-hidden\):|` +
+  String.raw`input:\s+WM_DISPLAYCHANGE\s+\d+x\d+\s+dpi\s+\d+\s+to\s+\d+\s+top-level windows\b|` +
+  String.raw`fle:\s+display-change:\s+thread\s+\d+\s+holds\s+0\s+libc mutex\(es\);|` +
+  String.raw`fle:\s+webview2 area:\s+\d+\s+pixels given the desk colour (?:when the surface of lid \d+ was made|after a write to lid \d+) \(Issue #1483\)`;
+const JUDGE_NOISE_WINDOW_RE = new RegExp(
+  String.raw`^\s*(?:\[err\]\s+)?(?:${JUDGE_BENIGN_WINDOW_BODY})|^\s*\[err\]\s+(?:${JUDGE_BENIGN_BOOT_TELEMETRY_BODY})|^(?:sigengine:\s+)?runtime message:\s+first non-background pixel\b|^sigengine:\s+the host object is at\b`,
+  'i',
+);
 const JUDGE_NOISE_ASSET_LIST_RE = /\brequested=(?:true|false)\b.*\brequested=(?:true|false)\b/i;
 const JUDGE_TRUNC_MARKER_RE = /^\.\.\.\s*\(earlier output truncated\)$/i;
-const JUDGE_DIAG_FAIL_RE =
-  /(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:|filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b))|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^engine stop:|^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:(?!\s*first non-background pixel\b)|abort kind:|guest stack at rsp\b)|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
+const JUDGE_TIER1_FAIL_RE =
+  /(?:^engine stop:|^(?:sigengine:\s*)?(?:== stop:(?!\s*returned from entry\b)|runtime message:(?!\s*first non-background pixel\b)|abort kind:|guest stack at rsp\b)|^run:\s+.*(?:processed false|instantiated false|scene error|engine stop|error\b)|^judge:\s+|^Diff in .+:\d+:|^error(?:\[E\d+\])?:\s+(?!null\b|none\b|false\b|0\b)|^##\[error\]|^[×✖]\s+\S|(?<!\b0\s)(?<![-_])\b(?:FAIL|FAILED)\b(?![-_])|\b(?:ok false|not ok \d+|AssertionError|FATAL:|panicked at|timed out|did not reach engine-idle|error\[E\d+\]|error TS\d+|SyntaxError:|TypeError:|ReferenceError:|RangeError:|UnhandledPromiseRejection|ECONNREFUSED|ENOENT:|Format issues found|Found [1-9]\d* warnings? and \d+ errors?|Found \d+ warnings? and [1-9]\d* errors?|Found [1-9]\d* errors?))/i;
+const JUDGE_DIAG_FAIL_RE = new RegExp(
+  String.raw`(?:^\[err\]\s+(?!missing-path:|missing-proc:|enum-dir:|webview2:|env:|${JUDGE_BENIGN_WINDOW_BODY}|${JUDGE_BENIGN_BOOT_TELEMETRY_BODY})|${JUDGE_TIER1_FAIL_RE.source})`,
+  'i',
+);
 const JUDGE_ENGINE_STOP_RE = /^engine stop:/i;
 const JUDGE_ENGINE_STOP_PLUGIN_RE = /\bplugin\s+("(?:[^"\\]|\\.)*")/;
 const JUDGE_ENGINE_STOP_EXIT_RE = /\bexit\s+(null|\{[^}]*\})/;
@@ -717,9 +735,13 @@ export function extractJudgeDiagnostics(rawText = '', { maxLines = 35, maxChars 
   const lineCap = Math.max(1, Number(maxLines) || 35);
   const charCap = Math.max(120, Number(maxChars) || 3200);
 
-  let selected = [];
+  let selectedEntries = [];
   if (filtered.length <= lineCap) {
-    selected = filtered.slice();
+    selectedEntries = filtered.map((line, idx) => ({
+      idx,
+      line,
+      tier: JUDGE_TIER1_FAIL_RE.test(line.trimStart()) ? 1 : 2,
+    }));
   } else {
     const tailCount = Math.min(filtered.length, Math.max(4, Math.floor(lineCap / 6)));
     const tailStart = filtered.length - tailCount;
@@ -737,39 +759,67 @@ export function extractJudgeDiagnostics(rawText = '', { maxLines = 35, maxChars 
         lastFailByKey.set(key, i);
       }
     }
-    const failIndices = Array.from(lastFailByKey.values()).sort((a, b) => a - b);
+    const tier1Indices = [];
+    const tier2Indices = [];
+    for (const idx of lastFailByKey.values()) {
+      if (JUDGE_TIER1_FAIL_RE.test(filtered[idx].trimStart())) tier1Indices.push(idx);
+      else tier2Indices.push(idx);
+    }
+    tier1Indices.sort((a, b) => a - b);
+    tier2Indices.sort((a, b) => a - b);
     const maxFailBeforeTail = Math.max(0, lineCap - tailCount);
-    const keptFailIndices = failIndices.length > maxFailBeforeTail
-      ? failIndices.slice(-maxFailBeforeTail)
-      : failIndices;
-    for (const idx of keptFailIndices) selected.push(filtered[idx]);
-    for (let i = tailStart; i < filtered.length; i++) selected.push(filtered[i]);
+    const keptTier1 = tier1Indices.length > maxFailBeforeTail
+      ? tier1Indices.slice(-maxFailBeforeTail)
+      : tier1Indices;
+    const rem = Math.max(0, maxFailBeforeTail - keptTier1.length);
+    const keptTier2 = rem === 0
+      ? []
+      : tier2Indices.length > rem
+        ? tier2Indices.slice(-rem)
+        : tier2Indices;
+    const keptFailEntries = [
+      ...keptTier1.map((idx) => ({ idx, line: filtered[idx], tier: 1 })),
+      ...keptTier2.map((idx) => ({ idx, line: filtered[idx], tier: 2 })),
+    ].sort((a, b) => a.idx - b.idx);
+    selectedEntries = [
+      ...keptFailEntries,
+      ...Array.from({ length: filtered.length - tailStart }, (_, off) => {
+        const idx = tailStart + off;
+        return { idx, line: filtered[idx], tier: 0 };
+      }),
+    ];
   }
 
-  let truncated = anyLineClipped || selected.length < filtered.length;
+  let truncated = anyLineClipped || selectedEntries.length < filtered.length;
   const prefix = '... (earlier output truncated)\n';
-  const joined = selected.join('\n');
+  const joined = selectedEntries.map((e) => e.line).join('\n');
   if (joined.length + (truncated ? prefix.length : 0) <= charCap) {
     return truncated ? `${prefix}${joined}` : joined;
   }
   const budget = Math.max(80, charCap - prefix.length);
-  const kept = [];
+  const keptEntries = [];
   let used = 0;
-  for (let i = selected.length - 1; i >= 0; i--) {
-    const line = selected[i];
-    const add = kept.length === 0 ? line.length : line.length + 1;
-    if (used + add > budget) {
-      if (kept.length === 0) {
-        kept.push(Array.from(line).slice(-budget).join(''));
+  // Reserve char budget in strict priority order: tail (tier 0) -> structural crash/result lines (tier 1) -> supporting [err] lines (tier 2), newest first within each tier, then restore chronological order.
+  for (const tier of [0, 1, 2]) {
+    for (let i = selectedEntries.length - 1; i >= 0; i--) {
+      const entry = selectedEntries[i];
+      if (entry.tier !== tier) continue;
+      const add = keptEntries.length === 0 ? entry.line.length : entry.line.length + 1;
+      if (used + add > budget) {
+        truncated = true;
+        continue;
       }
-      truncated = true;
-      break;
+      keptEntries.push(entry);
+      used += add;
     }
-    kept.push(line);
-    used += add;
   }
-  kept.reverse();
-  return truncated ? `${prefix}${kept.join('\n')}` : kept.join('\n');
+  if (keptEntries.length === 0 && selectedEntries.length > 0) {
+    const last = selectedEntries[selectedEntries.length - 1];
+    keptEntries.push({ idx: last.idx, line: Array.from(last.line).slice(-budget).join(''), tier: last.tier });
+    truncated = true;
+  }
+  keptEntries.sort((a, b) => a.idx - b.idx);
+  return `${prefix}${keptEntries.map((e) => e.line).join('\n')}`;
 }
 
 function stripCodeFence(text = '') {

@@ -1109,16 +1109,38 @@ ok "Wave 19: plugin-run EngineStop object formatting (zero string shim) + benign
   mrjs="$top/tools/harness-v2/model-router.mjs"
   r21="$top/tools/e2e/scenarios/regression/r21-welcome-ui-crash-crawl.mjs"
   if grep -qF 'PIXEL_EVIDENCE_RE' "$runjs" &&
-    grep -qF 'filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)' "$runjs" &&
+    grep -qF 'filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b' "$runjs" &&
+    grep -qF 'fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)' "$runjs" &&
     grep -qF 'stopObj?.stopLine' "$runjs" &&
     grep -qF 'stopLastEngine' "$runjs" &&
     ! grep -qF "typeof engineStop.stop === 'string'" "$runjs" &&
-    grep -qF 'filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b|fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)' "$mrjs" &&
+    grep -qF 'filedlg:\s+THE\s+(?:SELECTION|SAVE TARGET)\s+WAS\s+(?:GIVEN BY THE HARNESS|MADE BY THE PERSON)\b' "$mrjs" &&
+    grep -qF 'fle:\s+act1-net\b.*(?:->\s*(?:handle\s+0x[0-9a-f]+|HTTP\s+2\d\d\b)|\tInternetOpenUrlW\t[^\n]*\theaders=(?:given|NULL)\tflags=(?:0x[0-9a-f]+|0)\b)' "$mrjs" &&
     grep -qF 'function act1NetDedupeKey' "$mrjs" &&
     grep -qF 'runtime message:\s+first non-background pixel\b' "$mrjs" &&
     grep -qF 'export const SETTINGS_OPEN_ATTEMPTS = 3;' "$r21" &&
     grep -qF 'export function pickMainFocusPoint' "$r21" &&
     grep -qF 'export async function openSettingsWithFocus' "$r21"; then
+    echo true
+  else
+    echo false
+  fi
+)" true
+
+ok "Wave 20: model-router [err]-prefixed window/boot telemetry allowlist + two-tier crash priority (JUDGE_TIER1_FAIL_RE), plugin-run boot telemetry allowlist + deferred candidate fail capture (emitFailCapture/selectTargetAttempt)" "$(
+  runjs="$top/tools/plugin-run/run.mjs"
+  mrjs="$top/tools/harness-v2/model-router.mjs"
+  if grep -qF 'JUDGE_BENIGN_WINDOW_BODY' "$mrjs" &&
+    grep -qF 'JUDGE_BENIGN_BOOT_TELEMETRY_BODY' "$mrjs" &&
+    grep -qF 'JUDGE_TIER1_FAIL_RE' "$mrjs" &&
+    grep -qF 'holds\s+0\s+libc mutex\(es\);' "$mrjs" &&
+    grep -qF 'when the surface of lid \d+ was made|after a write to lid \d+' "$mrjs" &&
+    grep -qF 'S-draw-hidden' "$mrjs" &&
+    grep -qF 'WM_DISPLAYCHANGE' "$mrjs" &&
+    grep -qF 'holds\s+0\s+libc mutex\(es\);' "$runjs" &&
+    grep -qF 'when the surface of lid \d+ was made|after a write to lid \d+' "$runjs" &&
+    grep -qF 'export function emitFailCapture' "$runjs" &&
+    grep -qF 'export async function selectTargetAttempt' "$runjs"; then
     echo true
   else
     echo false
