@@ -2058,7 +2058,7 @@ mod tests {
         wave.unwrap()
     }
 
-    /// The counts of the second wave with the Data (Issue #1478): the lazy files of the manifest, the lazy rows of the seed table (one stream each) and the seed rows
+    /// The counts of the second wave with the Data (Issue #1478): the lazy files of the manifest, the file rows of the seed table (one stream each) and the seed rows
     /// fit the limits that the sources name (manifest.ts maxItems, ss_vfs.c LAZY_MAX_STREAMS, vfs_lazy.h VL_REG_MAX, vfs_seed.h VS_MAX_ENTRIES).
     /// A file that a folder's data.tsv of lift/plugins has (#1439, #1443) is counted once, by its guest path, as the DLLs are (second_wave_dlls).
     #[test]
@@ -2096,15 +2096,21 @@ mod tests {
         .unwrap();
         let seed = seed_table(&fixed_seed, &dlls, &data);
         let plugins: BTreeSet<&str> = dlls.iter().map(|d| d.plugin.as_str()).collect();
-        let seed_rows = seed
+        let plugin_rows = 5 * plugins.len();
+        let rows: Vec<&str> = seed
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .collect();
+        let seed_rows = rows.len() + plugin_rows;
+        let file_rows = rows
+            .iter()
+            .filter(|l| {
+                l.split('\t')
+                    .nth(1)
+                    .is_some_and(|h| h != "-" && !h.starts_with("@lazy:"))
+            })
             .count()
-            + plugins.len();
-        let lazy_rows = seed
-            .lines()
-            .filter(|l| l.split('\t').nth(1).is_some_and(|h| h.starts_with(LAZY_FILE)))
-            .count();
+            + plugin_rows;
         let pairs: Vec<(&Dll, u64)> = dlls.iter().map(|d| (d, 0u64)).collect();
         let fixed_pack = read_text(concat!(env!("CARGO_MANIFEST_DIR"), "/../../harness/web/pack.args")).unwrap();
         let pack = pack_args(&fixed_pack, &pairs, &data).unwrap();
@@ -2134,10 +2140,10 @@ mod tests {
             "lazy: { type: 'array', maxItems: ",
         )
         .unwrap();
-        eprintln!("plugins: with the second wave's Data: lazy items {lazy_items} of {items}; seed rows {seed_rows} of {entries}; lazy rows {lazy_rows} of {} streams", streams.min(reg));
+        eprintln!("plugins: with the second wave's Data: lazy items {lazy_items} of {items}; seed rows {seed_rows} of {entries}; file rows {file_rows} of {} streams", streams.min(reg));
         assert!(
-            lazy_rows <= streams.min(reg),
-            "the lazy rows of the seed table are one stream each"
+            file_rows <= streams.min(reg),
+            "the file rows of the seed table are one stream each"
         );
         assert!(seed_rows <= entries, "the seed table's rows");
         assert!(lazy_items <= items, "the lazy files of the manifest");

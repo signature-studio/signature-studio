@@ -19,7 +19,7 @@
  *               by name before the guest runs; a mismatch stops the run by name at that read.
  * Decision 0129 (PROVISIONAL, an extension of this mechanism): a line whose guest path ends with a backslash and whose two other fields are both the single character '-' makes the directory (and the
  * directories above it) without any file in it: the installed product has directories that hold files this list does not give, and the guest looks at the directory itself (GetFileAttributesW,
- * FindFirstFileW). The limit of entries is VS_MAX_ENTRIES (2,048 since decision 0129; it was 256).
+ * FindFirstFileW). The limit of entries is VS_MAX_ENTRIES (4,096 since #1605; 2,048 since decision 0129; it was 256).
  * Success prints "vfs seed:" lines on stdout. Any failure prints "vfs-seed: ..." on stderr and vfs_seed_from_env() returns -1 (the
  * caller exits 2 before the guest runs).
  *
@@ -43,7 +43,7 @@
 #define VFS_SEED_ENV "SS_VFS_SEED"
 #define VFS_SEED_ROOT_ENV "SS_VFS_SEED_ROOT"
 
-#define VS_MAX_ENTRIES 2048   /* decision 0129: was 256 */
+#define VS_MAX_ENTRIES 4096   /* #1605: was 2048 (the second wave's Data makes about 2,190 rows); decision 0129: was 256 */
 #define VS_MAX_FILE_BYTES (UINT64_C(64) << 20)
 #define VS_GUEST_MAX 259        /* UTF-16 code units of a guest path (decision 0178: the list is UTF-8, so a path of up to 259 units can take 3 bytes per unit) */
 #define VS_GUEST_BYTES (VS_GUEST_MAX * 3 + 1)
