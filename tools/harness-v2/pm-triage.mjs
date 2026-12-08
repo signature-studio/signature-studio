@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// tools/harness-v2/pm-triage.mjs collect-open | collect-decompose | precheck | build-prompt | validate | apply
-// Event-driven Actions PM issue-filing controller (zero schedule, zero sticky session).
-// Enforces per-run JSON sanity cap (L-117: zero artificial open/24h caps), Japanese-safe duplicate
-// suppression, non-trivial single-line ```accept validation, proactive hot-file serialization,
-// live pre-create validation, and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
+// tools/harness-v2/pm-triage.mjs collect-open | collect-closed | collect-open-prs | collect-decompose | precheck | build-prompt | validate | apply
+// Event-driven Actions PM backlog-repair & issue-filing controller (zero schedule, zero sticky session).
+// Enforces canonical action="apply"|"noop" (L-121), per-run JSON sanity caps (L-117: zero artificial open/24h caps),
+// Japanese-safe duplicate suppression with target-scoped aborted-split retry exemption, non-trivial single-line ```accept
+// validation, explicit-prerequisite-only blocked_by/blocked_by_local DAG links, autonomous unblocks & sequential, pre-checked splits,
+// live pre-apply validation, and Project #3 placement (Ready when unblocked per L-039(6), Backlog when blocked).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -16,7 +17,15 @@ import { DECOMPOSE_REQUEST_MARKER, SENDBACK_MARKER, formatAttemptFailureExcerpt,
 export const PM_MARKER = '<!-- harness-v2:pm-triage -->';
 export const PM_DECOMPOSED_MARKER_PREFIX = '<!-- harness-v2:pm-decomposed';
 export const PM_REPLENISHED_MARKER_PREFIX = '<!-- harness-v2:pm-replenished';
+export const PM_UNBLOCKED_MARKER_PREFIX = '<!-- harness-v2:pm-unblocked';
+export const PM_SPLIT_MARKER_PREFIX = '<!-- harness-v2:pm-split';
+export const PM_SPLIT_CHILD_MARKER_PREFIX = '<!-- harness-v2:pm-split-from';
+export const PM_SPLIT_ABORTED_MARKER_PREFIX = '<!-- harness-v2:pm-split-aborted';
+export const PM_SPLIT_ABORTED_RE = /<!-- harness-v2:pm-split-aborted\s+target=#(\d+)\s*-->/;
 export const MAX_ISSUES_PER_RUN = 20;
+export const MAX_UNBLOCKS_PER_RUN = 15;
+export const MAX_SPLITS_PER_RUN = 5;
+export const MAX_GITHUB_ISSUE_BODY_CHARS = 65536;
 export const MAX_DECOMPOSE_PER_ISSUE = 1;
 export const MAX_ISSUES_PER_DECOMPOSE = 1;
 export const CLOSED_DEDUP_WINDOW = 100;
@@ -166,7 +175,20 @@ query($owner: String!, $name: String!, $endCursor: String) {
         title
         body
         createdAt
+        author { login __typename }
+        issueType { name }
+        comments(last: 20) {
+          totalCount
+          nodes {
+            author { login __typename }
+            body
+          }
+        }
         blockedBy(first: 20) {
+          pageInfo { hasNextPage }
+          nodes { number state }
+        }
+        blocking(first: 20) {
           pageInfo { hasNextPage }
           nodes { number state }
         }
@@ -186,6 +208,23 @@ query($owner: String!, $name: String!) {
         createdAt
         closedAt
         stateReason
+        author { login __typename }
+      }
+    }
+  }
+}
+`;
+const Q_OPEN_PRS = `
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        body
+        headRefName
+        headRefOid
       }
     }
   }
@@ -1135,6 +1174,21 @@ export function validateReferencedRepoPaths(
   return { ok: true, invalidPaths: [], existingPaths };
 }
 
+function normalizeGraphqlIssueAuthor(author) {
+  if (!author || typeof author !== 'object') return null;
+  const rawLogin = String(author.login ?? '').trim();
+  if (!rawLogin) return null;
+  const typename = String(author.__typename ?? '');
+  if (typename === 'Bot') {
+    const login = rawLogin.endsWith('[bot]') ? rawLogin : `${rawLogin}[bot]`;
+    return { type: 'Bot', login };
+  }
+  if (typename === 'User') {
+    return { type: 'User', login: rawLogin };
+  }
+  return { type: typename, login: rawLogin };
+}
+
 function isTrustedIssueAuthor(user) {
   if (!user || typeof user.login !== 'string') return false;
   if (user.type === 'User') return TRUSTED_OPERATOR_LOGINS.has(user.login);
@@ -1179,8 +1233,27 @@ export function countPmDecomposedComments(comments = []) {
   return count;
 }
 
+const PM_DECOMPOSED_PREREQ_RE = /<!--\s*harness-v2:pm-decomposed\s+prereq=#(\d+)\s*-->/g;
+
+export function extractPmDecomposedPrereqs(comments = []) {
+  if (!Array.isArray(comments)) return [];
+  const prereqs = new Set();
+  for (const c of comments) {
+    if (!c || typeof c !== 'object') continue;
+    const actor = c.user;
+    if (!actor || actor.type !== 'Bot' || actor.login !== WORKER_BOT_LOGIN) continue;
+    const body = String(c.body ?? '');
+    for (const m of body.matchAll(PM_DECOMPOSED_PREREQ_RE)) {
+      const num = Number(m[1]);
+      if (Number.isInteger(num) && num > 0) prereqs.add(num);
+    }
+  }
+  return [...prereqs].sort((a, b) => a - b);
+}
+
 export function inferHotFiles(issue = {}) {
-  const combined = `${issue?.title ?? ''}\n${issue?.body ?? ''}`;
+  const scopedBody = stripNonGoalsSections(issue?.body ?? '');
+  const combined = `${issue?.title ?? ''}\n${scopedBody}`;
   const paths = extractReferencedPaths(combined);
   const hot = new Set();
   const haystack = `${combined}\n${paths.join('\n')}`;
@@ -1193,12 +1266,95 @@ export function inferHotFiles(issue = {}) {
 }
 
 function toIssueEntry(item) {
-  if (typeof item === 'string') return { title: item, body: '', stateReason: null };
+  if (typeof item === 'string') return { title: item, body: '', stateReason: null, trustedAuthor: undefined };
   return {
     title: String(item?.title ?? ''),
     body: String(item?.body ?? ''),
     stateReason: item?.stateReason ? String(item.stateReason).trim().toUpperCase() : null,
+    trustedAuthor: item?.trustedAuthor,
   };
+}
+
+const PM_SPLIT_SUPERSEDED_RE = /<!-- harness-v2:pm-split\s+superseded-by=#\d+(?:,#\d+)*\s*-->/;
+const HARNESS_COMMENT_MARKER_RE = /<!--\s*harness-v2:/i;
+const PM_MARKER_EXACT_RE = /<!-- harness-v2:pm-triage -->/g;
+const PM_SPLIT_CHILD_EXACT_RE = /<!-- harness-v2:pm-split-from #\d+ -->/g;
+
+function hasDisallowedHarnessMarker(text = '', { allowPmMarker = false, allowSplitChildMarker = false } = {}) {
+  let stripped = String(text ?? '');
+  if (allowPmMarker) stripped = stripped.replace(PM_MARKER_EXACT_RE, '');
+  if (allowSplitChildMarker) stripped = stripped.replace(PM_SPLIT_CHILD_EXACT_RE, '');
+  return HARNESS_COMMENT_MARKER_RE.test(stripped);
+}
+
+export function isSupersededSplitMonolith(entry) {
+  return (
+    entry?.stateReason === 'NOT_PLANNED' &&
+    PM_SPLIT_SUPERSEDED_RE.test(String(entry?.body ?? '')) &&
+    entry?.trustedAuthor === true
+  );
+}
+
+export function extractAbortedSplitTarget(entry) {
+  if (entry?.stateReason !== 'NOT_PLANNED' || entry?.trustedAuthor !== true) return null;
+  const m = PM_SPLIT_ABORTED_RE.exec(String(entry?.body ?? ''));
+  if (!m) return null;
+  const num = Number(m[1]);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+export function appendSplitMarkerToBody(body = '', splitMarker = '') {
+  const base = String(body ?? '').trimEnd();
+  const marker = String(splitMarker ?? '').trim();
+  if (!marker) return base.slice(0, MAX_GITHUB_ISSUE_BODY_CHARS);
+  const alreadyStamped =
+    (PM_SPLIT_SUPERSEDED_RE.test(marker) && PM_SPLIT_SUPERSEDED_RE.test(base)) ||
+    (PM_SPLIT_ABORTED_RE.test(marker) && PM_SPLIT_ABORTED_RE.test(base)) ||
+    base.includes(marker);
+  if (alreadyStamped) {
+    return base.length <= MAX_GITHUB_ISSUE_BODY_CHARS ? base : base.slice(0, MAX_GITHUB_ISSUE_BODY_CHARS);
+  }
+  if (!base) return marker.slice(0, MAX_GITHUB_ISSUE_BODY_CHARS);
+  const combined = `${base}\n\n${marker}`;
+  if (combined.length <= MAX_GITHUB_ISSUE_BODY_CHARS) return combined;
+  const suffix = `\n\n... [truncated]\n\n${marker}`;
+  const headBudget = Math.max(0, MAX_GITHUB_ISSUE_BODY_CHARS - suffix.length);
+  return `${base.slice(0, headBudget).trimEnd()}${suffix}`.slice(0, MAX_GITHUB_ISSUE_BODY_CHARS);
+}
+
+const MULTI_PLUGIN_MONOLITH_TITLE_RE =
+  /(?:第\s*\d+\s*段\s*(?:[BG]\d|\d+\s*件)|(?:未着地|残り)\s*(?:[2-9]|\d{2,})\s*件)/i;
+const FRUITY_WRAPPER_RE = /fruity[\s_-]*wrapper/i;
+const EXTERNAL_VST3_PLUGIN_RES = [/serum\s*2/i, /\bvital\b/i, /\bott\b/i, /fresh\s*air/i, /\bgclip\b/i, /kilohearts/i];
+
+export function detectBacklogAlerts(issue = {}, linkedPrs = []) {
+  const alerts = [];
+  const openBlockers = Array.isArray(issue?.openBlockers) ? issue.openBlockers : [];
+  const commentsCount = Number(issue?.commentsCount ?? 0);
+  const title = String(issue?.title ?? '');
+  const body = String(issue?.body ?? '');
+  const scopedBody = stripNonGoalsSections(body);
+  const acceptCmd = extractSingleAcceptCommand(body) ?? '';
+  const pluginTargets = extractPluginRunTargets(acceptCmd, title);
+  const extInTitle = EXTERNAL_VST3_PLUGIN_RES.filter((re) => re.test(title)).length;
+  const extInScoped = EXTERNAL_VST3_PLUGIN_RES.filter((re) => re.test(`${title}\n${scopedBody}`)).length;
+
+  if (openBlockers.length > 0 && (commentsCount === 0 || openBlockers.length >= 2)) {
+    alerts.push('STALE_BLOCKED');
+  }
+  if (
+    pluginTargets.length >= 2 ||
+    MULTI_PLUGIN_MONOLITH_TITLE_RE.test(title) ||
+    (FRUITY_WRAPPER_RE.test(title) && extInTitle >= 1) ||
+    extInScoped >= 2
+  ) {
+    alerts.push('MULTI_PLUGIN_BATCH');
+  }
+  const hasOpenPr = Array.isArray(linkedPrs) && linkedPrs.length > 0;
+  if (commentsCount >= 15 && !hasOpenPr) {
+    alerts.push('HIGH_CHURN');
+  }
+  return alerts;
 }
 
 function tokenizeShellWords(segment = '') {
@@ -1371,21 +1527,6 @@ function hasDistinctTitleSubjects(titleA, titleB) {
   return false;
 }
 
-export function inferHotFileBlockers(candidate = {}, openIssues = []) {
-  const candidateHot = new Set(inferHotFiles(candidate).hotFiles);
-  if (candidateHot.size === 0) return [];
-  const blockers = new Set();
-  for (const issue of openIssues) {
-    if (!issue || issue.pull_request) continue;
-    const num = Number(issue.number);
-    if (!Number.isInteger(num)) continue;
-    if (inferHotFiles(issue).hotFiles.some((hf) => candidateHot.has(hf))) {
-      blockers.add(num);
-    }
-  }
-  return [...blockers].sort((a, b) => a - b);
-}
-
 export function issueSimilarity(a, b) {
   const ea = toIssueEntry(a);
   const eb = toIssueEntry(b);
@@ -1536,6 +1677,49 @@ export function checkBudget({
   };
 }
 
+function validateRationaleText(rawRationale, contextLabel) {
+  if (typeof rawRationale !== 'string') {
+    return { ok: false, error: `${contextLabel} rationale must be a string` };
+  }
+  const rationale = rawRationale.trim();
+  if (rationale.length < 10 || rationale.length > 1000) {
+    return { ok: false, error: `${contextLabel} rationale length out of bounds (10..1000)` };
+  }
+  if (hasDisallowedHarnessMarker(rationale)) {
+    return {
+      ok: false,
+      error: `${contextLabel} rationale contains reserved harness marker (<!-- harness-v2:...)`,
+    };
+  }
+  const legacyHit = LEGACY_FL_NAME_RE.exec(rationale);
+  if (legacyHit || rationale.includes('[retired-legacy-name]')) {
+    const token = legacyHit ? legacyHit[0].trim() : '[retired-legacy-name]';
+    return {
+      ok: false,
+      error: `${contextLabel} rationale contains retired legacy naming (${JSON.stringify(token)}); expected Signature Studio / ss-* naming (L-104)`,
+    };
+  }
+  return { ok: true, rationale };
+}
+
+function validateBlockedByLocalIndices(rawLocal, idx, contextLabel) {
+  if (rawLocal === undefined) return { ok: true, indices: [] };
+  if (!Array.isArray(rawLocal)) {
+    return { ok: false, error: `${contextLabel} blocked_by_local must be an array` };
+  }
+  const indices = new Set();
+  for (const raw of rawLocal) {
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw >= idx) {
+      return {
+        ok: false,
+        error: `${contextLabel} blocked_by_local index ${JSON.stringify(raw)} out of bounds (must be integer 0 <= j < ${idx})`,
+      };
+    }
+    indices.add(raw);
+  }
+  return { ok: true, indices: [...indices].sort((a, b) => a - b) };
+}
+
 export function validatePmPlan(
   rawPlan,
   {
@@ -1557,17 +1741,25 @@ export function validatePmPlan(
   const reason = String(rawPlan.reason ?? '').trim();
   if (!reason) return { ok: false, error: 'reason must be a non-empty string' };
   if (action === 'noop') {
-    return { ok: true, action: 'noop', reason: reason.slice(0, 1000), issues: [], ...decomposeMeta };
+    return { ok: true, action: 'noop', reason: reason.slice(0, 1000), issues: [], unblocks: [], splits: [], ...decomposeMeta };
   }
-  if (action !== 'create') {
+  if (action !== 'apply') {
     return { ok: false, error: `invalid action: ${JSON.stringify(rawPlan.action)}` };
   }
   const budget = checkBudget({ openIssues, triggerPr, decomposeTarget });
   if (!budget.allow) {
-    return { ok: true, action: 'noop', reason: `suppressed by budget cap: ${budget.reason}`, issues: [], ...decomposeMeta };
+    return {
+      ok: true,
+      action: 'noop',
+      reason: `suppressed by budget cap: ${budget.reason}`,
+      issues: [],
+      unblocks: [],
+      splits: [],
+      ...decomposeMeta,
+    };
   }
   const rawMode = rawPlan.mode === undefined || rawPlan.mode === null ? '' : String(rawPlan.mode).trim().toLowerCase();
-  let effectiveMode = 'create';
+  let effectiveMode = 'apply';
   if (isDecompose) {
     if (rawMode === 'replenish') {
       if (!budget.canReplenish) {
@@ -1582,37 +1774,454 @@ export function validatePmPlan(
   } else if (rawMode) {
     return { ok: false, error: `mode ${JSON.stringify(rawPlan.mode)} is only permitted on decompose-request events` };
   }
-  if (!Array.isArray(rawPlan.issues) || rawPlan.issues.length === 0) {
-    return { ok: false, error: 'action=create requires a non-empty issues array' };
+
+  if (rawPlan.issues !== undefined && !Array.isArray(rawPlan.issues)) {
+    return { ok: false, error: 'issues must be an array' };
   }
-  if (rawPlan.issues.length > budget.remainingSlots) {
-    return { ok: false, error: `proposed ${rawPlan.issues.length} issues exceeds remaining slot limit (${budget.remainingSlots})` };
+  if (rawPlan.unblocks !== undefined && !Array.isArray(rawPlan.unblocks)) {
+    return { ok: false, error: 'unblocks must be an array' };
+  }
+  if (rawPlan.splits !== undefined && !Array.isArray(rawPlan.splits)) {
+    return { ok: false, error: 'splits must be an array' };
+  }
+  const rawIssues = rawPlan.issues ?? [];
+  const rawUnblocks = rawPlan.unblocks ?? [];
+  const rawSplits = rawPlan.splits ?? [];
+
+  if (isDecompose) {
+    if (rawUnblocks.length > 0 || rawSplits.length > 0) {
+      return { ok: false, error: 'unblocks and splits are not permitted on decompose-request events' };
+    }
+    if (rawIssues.length === 0) {
+      return { ok: false, error: 'decompose/replenish requires 1 issue in issues array' };
+    }
+    if (rawIssues.length > budget.remainingSlots) {
+      return { ok: false, error: `proposed ${rawIssues.length} issues exceeds remaining slot limit (${budget.remainingSlots})` };
+    }
+  } else {
+    if (rawIssues.length + rawUnblocks.length + rawSplits.length === 0) {
+      return { ok: false, error: 'action=apply requires at least one of issues, unblocks, or splits' };
+    }
+    if (rawUnblocks.length > MAX_UNBLOCKS_PER_RUN) {
+      return { ok: false, error: `proposed ${rawUnblocks.length} unblocks exceeds limit (${MAX_UNBLOCKS_PER_RUN})` };
+    }
+    if (rawSplits.length > MAX_SPLITS_PER_RUN) {
+      return { ok: false, error: `proposed ${rawSplits.length} splits exceeds limit (${MAX_SPLITS_PER_RUN})` };
+    }
+    const splitReplacementCount = rawSplits.reduce(
+      (sum, s) => sum + (Array.isArray(s?.replacements) ? s.replacements.length : 0),
+      0,
+    );
+    const totalProposedCreated = rawIssues.length + splitReplacementCount;
+    if (totalProposedCreated > budget.remainingSlots) {
+      return {
+        ok: false,
+        error: `proposed ${totalProposedCreated} issues exceeds remaining slot limit (${budget.remainingSlots})`,
+      };
+    }
   }
 
-  const existingEntries = [
-    ...openIssues.filter((i) => !i?.pull_request).map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
-    ...openPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') })),
-    ...closedIssues
-      .filter((i) => !i?.pull_request)
-      .slice(0, CLOSED_DEDUP_WINDOW)
-      .map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? ''), stateReason: i?.stateReason ?? null })),
-  ];
   const openNonPrIssues = openIssues.filter((i) => !i?.pull_request);
+  const openByNum = new Map();
+  for (const i of openNonPrIssues) {
+    const num = Number(i.number);
+    if (Number.isInteger(num) && num > 0) openByNum.set(num, i);
+  }
+  const openPrsByIssue = new Map();
+  for (const p of openPrs) {
+    const ref = String(p?.headRefName ?? '');
+    const m = /^agent\/issue-(\d+)$/.exec(ref);
+    if (!m) continue;
+    const issueNum = Number(m[1]);
+    if (!openPrsByIssue.has(issueNum)) openPrsByIssue.set(issueNum, []);
+    openPrsByIssue.get(issueNum).push(p);
+  }
+
+  // Pass 1: validate split targets & headers so splitTargetNums is complete for unblocks/blocked_by checks
+  const splitTargetNums = new Set();
+  const splitSpecs = [];
+  for (let si = 0; si < rawSplits.length; si++) {
+    const s = rawSplits[si];
+    if (!s || typeof s !== 'object' || Array.isArray(s)) {
+      return { ok: false, error: `splits[${si}] must be an object` };
+    }
+    if (typeof s.target_issue !== 'number' || !Number.isInteger(s.target_issue) || s.target_issue <= 0) {
+      return { ok: false, error: `splits[${si}].target_issue must be a positive integer` };
+    }
+    const targetIssue = s.target_issue;
+    if (splitTargetNums.has(targetIssue)) {
+      return { ok: false, error: `duplicate split target_issue #${targetIssue}` };
+    }
+    const targetOpen = openByNum.get(targetIssue);
+    if (!targetOpen) {
+      return { ok: false, error: `split target_issue #${targetIssue} is not an open non-PR issue` };
+    }
+    if (targetOpen.trustedAuthor !== true) {
+      return { ok: false, error: `split target_issue #${targetIssue} author is not trusted` };
+    }
+    if (targetOpen.issueType !== 'Task') {
+      return { ok: false, error: `split target_issue #${targetIssue} type is not Task (${targetOpen.issueType || 'none'})` };
+    }
+    const linkedPrs = openPrsByIssue.get(targetIssue) ?? [];
+    if (linkedPrs.length > 0) {
+      return {
+        ok: false,
+        error: `split target_issue #${targetIssue} has open PR(s) (${linkedPrs.map((p) => `#${p.number}`).join(', ')}) on agent/issue-${targetIssue}`,
+      };
+    }
+    if (targetOpen.blockingTruncated === true) {
+      return {
+        ok: false,
+        error: `split target_issue #${targetIssue} blocking dependents list is truncated (blockingTruncated=true); fail-closed to prevent unblocking dependents prematurely`,
+      };
+    }
+    if (targetOpen.blockedTruncated === true) {
+      return {
+        ok: false,
+        error: `split target_issue #${targetIssue} blocked_by list is truncated (blockedTruncated=true); fail-closed to prevent dropping inherited prerequisites`,
+      };
+    }
+    if (s.drop_target_blockers !== undefined && !Array.isArray(s.drop_target_blockers)) {
+      return { ok: false, error: `split target_issue #${targetIssue} drop_target_blockers must be an array` };
+    }
+    const targetCurrentBlockers = new Set((targetOpen.openBlockers ?? []).map(Number).filter(Number.isInteger));
+    const targetProtectedPrereqs = new Set((targetOpen.decomposedPrereqs ?? []).map(Number).filter(Number.isInteger));
+    const dropSet = new Set();
+    for (const b of s.drop_target_blockers ?? []) {
+      if (typeof b !== 'number' || !Number.isInteger(b) || b <= 0) {
+        return {
+          ok: false,
+          error: `split target_issue #${targetIssue} drop_target_blockers entry ${JSON.stringify(b)} must be a positive integer`,
+        };
+      }
+      if (b === targetIssue) {
+        return {
+          ok: false,
+          error: `split target_issue #${targetIssue} drop_target_blockers cannot reference self #${targetIssue}`,
+        };
+      }
+      if (!targetCurrentBlockers.has(b)) {
+        return {
+          ok: false,
+          error: `split target_issue #${targetIssue} drop_target_blockers entry #${b} is not currently in openBlockers`,
+        };
+      }
+      if (targetProtectedPrereqs.has(b)) {
+        return {
+          ok: false,
+          error: `split target_issue #${targetIssue} drop_target_blockers cannot drop protected pm-decomposed prerequisite #${b} (${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${b} -->)`,
+        };
+      }
+      dropSet.add(b);
+    }
+    const dropTargetBlockers = [...dropSet].sort((a, b) => a - b);
+    const targetBody = String(targetOpen.body ?? '');
+    const targetAccept = extractSingleAcceptCommand(targetBody) ?? '';
+    const targetPluginCount = extractPluginRunTargets(targetAccept, targetOpen.title).length;
+    const targetCommentsCount = Number(targetOpen.commentsCount ?? 0);
+    if (targetBody.includes(PM_SPLIT_CHILD_MARKER_PREFIX) && targetPluginCount < 2 && targetCommentsCount < 10) {
+      return {
+        ok: false,
+        error: `split target_issue #${targetIssue} is already a split child (${PM_SPLIT_CHILD_MARKER_PREFIX}) with <2 plugins and <10 comments (anti-churn guard)`,
+      };
+    }
+    const ratCheck = validateRationaleText(s.rationale, `split #${targetIssue}`);
+    if (!ratCheck.ok) return ratCheck;
+    if (!Array.isArray(s.replacements) || s.replacements.length < 2) {
+      return { ok: false, error: `split #${targetIssue} requires replacements array with length >= 2` };
+    }
+    splitTargetNums.add(targetIssue);
+    splitSpecs.push({
+      targetIssue,
+      targetOpen,
+      targetProtectedPrereqs,
+      dropTargetBlockers,
+      rationale: ratCheck.rationale,
+      replacements: s.replacements,
+    });
+  }
+
+  // Pass 2: validate unblocks (must not collide with splitTargetNums)
+  const seenUnblockNums = new Set();
+  const unblockedByIssue = new Map();
+  const validatedUnblocks = [];
+  for (let ui = 0; ui < rawUnblocks.length; ui++) {
+    const u = rawUnblocks[ui];
+    if (!u || typeof u !== 'object' || Array.isArray(u)) {
+      return { ok: false, error: `unblocks[${ui}] must be an object` };
+    }
+    if (typeof u.issue !== 'number' || !Number.isInteger(u.issue) || u.issue <= 0) {
+      return { ok: false, error: `unblocks[${ui}].issue must be a positive integer` };
+    }
+    const issueNum = u.issue;
+    if (seenUnblockNums.has(issueNum)) {
+      return { ok: false, error: `duplicate unblock target issue #${issueNum}` };
+    }
+    if (splitTargetNums.has(issueNum)) {
+      return { ok: false, error: `issue #${issueNum} cannot appear in both unblocks and splits` };
+    }
+    const openIssue = openByNum.get(issueNum);
+    if (!openIssue) {
+      return { ok: false, error: `unblock issue #${issueNum} is not an open non-PR issue` };
+    }
+    if (openIssue.trustedAuthor !== true) {
+      return { ok: false, error: `unblock issue #${issueNum} author is not trusted` };
+    }
+    if (openIssue.issueType !== 'Task') {
+      return { ok: false, error: `unblock issue #${issueNum} type is not Task (${openIssue.issueType || 'none'})` };
+    }
+    if (!Array.isArray(u.remove_blockers) || u.remove_blockers.length === 0) {
+      return { ok: false, error: `unblock issue #${issueNum} requires non-empty remove_blockers array` };
+    }
+    const removeSet = new Set();
+    for (const b of u.remove_blockers) {
+      if (typeof b !== 'number' || !Number.isInteger(b) || b <= 0) {
+        return { ok: false, error: `unblock issue #${issueNum} remove_blockers entry ${JSON.stringify(b)} must be a positive integer` };
+      }
+      if (b === issueNum) {
+        return { ok: false, error: `unblock issue #${issueNum} cannot remove self #${issueNum}` };
+      }
+      removeSet.add(b);
+    }
+    const removeBlockers = [...removeSet].sort((a, b) => a - b);
+    const currentBlockers = new Set((openIssue.openBlockers ?? []).map(Number).filter(Number.isInteger));
+    for (const b of removeBlockers) {
+      if (!currentBlockers.has(b)) {
+        return {
+          ok: false,
+          error: `unblock issue #${issueNum}: blocker #${b} is not currently in openBlockers`,
+        };
+      }
+    }
+    const protectedPrereqs = new Set((openIssue.decomposedPrereqs ?? []).map(Number).filter(Number.isInteger));
+    for (const b of removeBlockers) {
+      if (protectedPrereqs.has(b)) {
+        return {
+          ok: false,
+          error: `unblock issue #${issueNum}: blocker #${b} is a protected pm-decomposed prerequisite (${PM_DECOMPOSED_MARKER_PREFIX} prereq=#${b} -->) and cannot be removed`,
+        };
+      }
+    }
+    const ratCheck = validateRationaleText(u.rationale, `unblock #${issueNum}`);
+    if (!ratCheck.ok) return ratCheck;
+    seenUnblockNums.add(issueNum);
+    unblockedByIssue.set(issueNum, removeSet);
+    validatedUnblocks.push({ issue: issueNum, remove_blockers: removeBlockers, rationale: ratCheck.rationale });
+  }
+
+  // Pass 2.5: forbid cross-split dependency edges (all split targets in one plan must be mutually independent)
+  // and ensure every open dependent of a split target is detached in unblocks
+  for (const spec of splitSpecs) {
+    const crossSplitBlockers = (spec.targetOpen.openBlockers ?? [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n !== spec.targetIssue && splitTargetNums.has(n))
+      .sort((a, b) => a - b);
+    if (crossSplitBlockers.length > 0) {
+      return {
+        ok: false,
+        error: `split target_issue #${spec.targetIssue} has cross-split open blocker(s) (${crossSplitBlockers.map((n) => `#${n}`).join(', ')}); split targets in a single plan must be mutually independent`,
+      };
+    }
+    const openDependents = (spec.targetOpen.openBlocking ?? [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 0);
+    const crossSplitDependents = openDependents
+      .filter((depNum) => depNum !== spec.targetIssue && splitTargetNums.has(depNum))
+      .sort((a, b) => a - b);
+    if (crossSplitDependents.length > 0) {
+      return {
+        ok: false,
+        error: `split target_issue #${spec.targetIssue} has cross-split open blocking dependent(s) (${crossSplitDependents.map((n) => `#${n}`).join(', ')}); split targets in a single plan must be mutually independent`,
+      };
+    }
+    const remainingDeps = openDependents.filter(
+      (depNum) => !unblockedByIssue.get(depNum)?.has(spec.targetIssue),
+    );
+    if (remainingDeps.length > 0) {
+      return {
+        ok: false,
+        error: `split target_issue #${spec.targetIssue} still blocks open dependent(s) (${remainingDeps.map((n) => `#${n}`).join(', ')}); include spurious dependents in unblocks (removing #${spec.targetIssue}) in this same plan so dependent edges are detached when splitting`,
+      };
+    }
+  }
+
+  const openPrEntries = openPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') }));
+  const closedDedupEntries = closedIssues
+    .filter((i) => !i?.pull_request)
+    .slice(0, CLOSED_DEDUP_WINDOW)
+    .map((i) => ({
+      title: String(i.title ?? ''),
+      body: String(i.body ?? ''),
+      stateReason: i?.stateReason ? String(i.stateReason).trim().toUpperCase() : null,
+      trustedAuthor: i?.trustedAuthor,
+    }));
+
   const isDecomposeLink = effectiveMode === 'decompose';
   const isReplenishMode = effectiveMode === 'replenish';
   const excludedCycleNums = isDecomposeLink
     ? new Set([targetNum, ...(decomposeTarget.blockingDependents ?? []).map(Number).filter(Number.isInteger)])
     : new Set();
-  const hotEligibleOpenIssues = isDecomposeLink
-    ? openNonPrIssues.filter((i) => !excludedCycleNums.has(Number(i.number)))
-    : openNonPrIssues;
-  const openIssueNums = new Set(hotEligibleOpenIssues.map((i) => Number(i.number)));
-
-  const validated = [];
+  const validBlockerOpenNums = new Set(
+    openNonPrIssues
+      .map((i) => Number(i.number))
+      .filter((n) => Number.isInteger(n) && n > 0 && !excludedCycleNums.has(n) && !splitTargetNums.has(n)),
+  );
+  // Pass 3: validate splits[*].replacements strictly (fail-closed if ANY replacement fails or duplicates; explicit blocked_by + inherited target blockers ONLY per L-121)
   const acceptedEntries = [];
+  const validatedSplits = [];
+  for (const spec of splitSpecs) {
+    const dropSet = new Set(spec.dropTargetBlockers);
+    const inheritedBlockers = [
+      ...new Set(
+        (spec.targetOpen.openBlockers ?? [])
+          .map(Number)
+          .filter(
+            (n) =>
+              Number.isInteger(n) &&
+              n > 0 &&
+              n !== spec.targetIssue &&
+              !splitTargetNums.has(n) &&
+              (spec.targetProtectedPrereqs.has(n) || !dropSet.has(n)),
+          ),
+      ),
+    ].sort((a, b) => a - b);
+    const splitClosedDedupEntries = closedDedupEntries.filter(
+      (c) => extractAbortedSplitTarget(c) !== spec.targetIssue,
+    );
+    const splitExistingEntries = [
+      ...openNonPrIssues
+        .filter((i) => Number(i.number) !== spec.targetIssue)
+        .map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
+      ...openPrEntries,
+      ...splitClosedDedupEntries,
+    ];
+    const validatedReplacements = [];
+    const splitChildMarker = `${PM_SPLIT_CHILD_MARKER_PREFIX} #${spec.targetIssue} -->`;
+    for (let idx = 0; idx < spec.replacements.length; idx++) {
+      const rep = spec.replacements[idx];
+      if (!rep || typeof rep !== 'object' || Array.isArray(rep)) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement[${idx}] must be an object` };
+      }
+      const title = String(rep.title ?? '').trim();
+      const body = String(rep.body ?? '').trim();
+      const size = String(rep.size ?? 'L').trim().toUpperCase();
+      if (title.length < 10 || title.length > 160) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement title length out of bounds (10..160): ${title}` };
+      }
+      if (!VALID_SIZES.includes(size)) {
+        return { ok: false, error: `split #${spec.targetIssue} invalid size ${JSON.stringify(size)}; expected ${VALID_SIZES.join('/')}` };
+      }
+      if (hasDisallowedHarnessMarker(title) || hasDisallowedHarnessMarker(body)) {
+        return {
+          ok: false,
+          error: `split #${spec.targetIssue} replacement "${title}" contains reserved harness marker (<!-- harness-v2:...)`,
+        };
+      }
+      const acceptCmd = extractSingleAcceptCommand(body);
+      if (!acceptCmd) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" missing valid single-line \`\`\`accept block` };
+      }
+      const acceptCheck = validateAcceptCommand(acceptCmd);
+      if (!acceptCheck.ok) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${acceptCheck.reason}` };
+      }
+      const legacyHit = LEGACY_FL_NAME_RE.exec(title) ?? LEGACY_FL_NAME_RE.exec(body);
+      if (legacyHit || title.includes('[retired-legacy-name]') || body.includes('[retired-legacy-name]')) {
+        const token = legacyHit ? legacyHit[0].trim() : '[retired-legacy-name]';
+        return {
+          ok: false,
+          error: `split #${spec.targetIssue} replacement "${title}" contains retired legacy naming (${JSON.stringify(token)}); expected Signature Studio / ss-* naming (L-104)`,
+        };
+      }
+      const candidate = { title, body };
+      const pathCheck = validateReferencedRepoPaths(candidate, repoRoot, { requireAtLeastOne: true });
+      if (!pathCheck.ok) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${pathCheck.reason}` };
+      }
+      const granularityCheck = validateL037Granularity(candidate, { repoRoot });
+      if (!granularityCheck.ok) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" rejected: ${granularityCheck.reason}` };
+      }
+      if (rep.blocked_by !== undefined && !Array.isArray(rep.blocked_by)) {
+        return { ok: false, error: `split #${spec.targetIssue} replacement "${title}" blocked_by must be an array` };
+      }
+      const crossSplitTargets = Array.isArray(rep.blocked_by)
+        ? [
+            ...new Set(
+              rep.blocked_by
+                .map(Number)
+                .filter((n) => Number.isInteger(n) && n !== spec.targetIssue && splitTargetNums.has(n)),
+            ),
+          ].sort((a, b) => a - b)
+        : [];
+      if (crossSplitTargets.length > 0) {
+        return {
+          ok: false,
+          error: `split #${spec.targetIssue} replacement "${title}" blocked_by cannot reference other split target(s) (${crossSplitTargets.map((n) => `#${n}`).join(', ')}) being closed in this plan`,
+        };
+      }
+      const explicitBlockedBy = Array.isArray(rep.blocked_by)
+        ? rep.blocked_by.map(Number).filter((n) => Number.isInteger(n) && validBlockerOpenNums.has(n))
+        : [];
+      const blockedBy = [...new Set([...explicitBlockedBy, ...inheritedBlockers])].sort((a, b) => a - b);
+      const localCheck = validateBlockedByLocalIndices(
+        rep.blocked_by_local,
+        idx,
+        `split #${spec.targetIssue} replacement "${title}"`,
+      );
+      if (!localCheck.ok) return localCheck;
+      const duplicate = [...splitExistingEntries, ...acceptedEntries].find((entry) => issueSimilarity(candidate, entry).isDuplicate);
+      if (duplicate) {
+        return {
+          ok: false,
+          error: `split #${spec.targetIssue} replacement "${title}" duplicates existing issue "${duplicate.title}"`,
+        };
+      }
+      let finalBody = body;
+      if (!finalBody.includes(PM_SPLIT_CHILD_MARKER_PREFIX)) {
+        finalBody = `${finalBody}\n\n${splitChildMarker}`;
+      }
+      if (!finalBody.includes(PM_MARKER)) {
+        finalBody = `${finalBody}\n\n${PM_MARKER}`;
+      }
+      if (finalBody.length > MAX_GITHUB_ISSUE_BODY_CHARS) {
+        return {
+          ok: false,
+          error: `split #${spec.targetIssue} replacement "${title}" body exceeds GitHub limit (${finalBody.length} > ${MAX_GITHUB_ISSUE_BODY_CHARS})`,
+        };
+      }
+      acceptedEntries.push(candidate);
+      validatedReplacements.push({
+        title,
+        type: 'Task',
+        size,
+        blocked_by: blockedBy,
+        blocked_by_local: localCheck.indices,
+        body: finalBody,
+      });
+    }
+    validatedSplits.push({
+      target_issue: spec.targetIssue,
+      rationale: spec.rationale,
+      drop_target_blockers: spec.dropTargetBlockers,
+      replacements: validatedReplacements,
+    });
+  }
+
+  // Pass 4: validate top-level issues (explicit blocked_by + blocked_by_local ONLY; automatic hot-file blocking abolished per L-121)
+  const existingEntries = [
+    ...openNonPrIssues.map((i) => ({ title: String(i.title ?? ''), body: String(i.body ?? '') })),
+    ...openPrEntries,
+    ...closedDedupEntries,
+  ];
+  const validatedIssues = [];
   const rejected = [];
-  for (const item of rawPlan.issues) {
-    if (!item || typeof item !== 'object') return { ok: false, error: 'issue entry must be an object' };
+  const rawIdxToValidatedIdx = new Map();
+  for (let rawIdx = 0; rawIdx < rawIssues.length; rawIdx++) {
+    const item = rawIssues[rawIdx];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, error: 'issue entry must be an object' };
+    }
     const title = String(item.title ?? '').trim();
     const body = String(item.body ?? '').trim();
     const size = String(item.size ?? 'L').trim().toUpperCase();
@@ -1621,6 +2230,12 @@ export function validatePmPlan(
     }
     if (!VALID_SIZES.includes(size)) {
       return { ok: false, error: `invalid size ${JSON.stringify(size)}; expected ${VALID_SIZES.join('/')}` };
+    }
+    if (hasDisallowedHarnessMarker(title) || hasDisallowedHarnessMarker(body)) {
+      return {
+        ok: false,
+        error: `issue "${title}" contains reserved harness marker (<!-- harness-v2:...)`,
+      };
     }
     const acceptCmd = extractSingleAcceptCommand(body);
     if (!acceptCmd) {
@@ -1652,36 +2267,73 @@ export function validatePmPlan(
       rejected.push(`issue "${title}" duplicates existing issue "${duplicate.title}"`);
       continue;
     }
-    const explicitBlockedBy = Array.isArray(item.blocked_by)
-      ? item.blocked_by.map(Number).filter((n) => Number.isInteger(n) && openIssueNums.has(n))
+    if (item.blocked_by !== undefined && !Array.isArray(item.blocked_by)) {
+      return { ok: false, error: `issue "${title}" blocked_by must be an array` };
+    }
+    const citedSplitTargets = Array.isArray(item.blocked_by)
+      ? [...new Set(item.blocked_by.map(Number).filter((n) => Number.isInteger(n) && splitTargetNums.has(n)))].sort(
+          (a, b) => a - b,
+        )
       : [];
-    const inferredHotBlockers = inferHotFileBlockers(candidate, hotEligibleOpenIssues);
-    const blockedBy = [...new Set([...explicitBlockedBy, ...inferredHotBlockers])].sort((a, b) => a - b);
-    if (isReplenishMode && blockedBy.length > 0) {
+    if (citedSplitTargets.length > 0) {
       return {
         ok: false,
-        error: `replenish issue "${title}" must be unblocked (collides with open issue(s): ${blockedBy.map((n) => `#${n}`).join(', ')})`,
+        error: `issue "${title}" blocked_by cannot reference split target(s) (${citedSplitTargets.map((n) => `#${n}`).join(', ')}) being closed in this plan`,
+      };
+    }
+    const explicitBlockedBy = Array.isArray(item.blocked_by)
+      ? item.blocked_by.map(Number).filter((n) => Number.isInteger(n) && validBlockerOpenNums.has(n))
+      : [];
+    const blockedBy = [...new Set(explicitBlockedBy)].sort((a, b) => a - b);
+    const localCheck = validateBlockedByLocalIndices(item.blocked_by_local, rawIdx, `issue "${title}"`);
+    if (!localCheck.ok) return localCheck;
+    const skippedLocalRefs = localCheck.indices.filter((j) => !rawIdxToValidatedIdx.has(j));
+    if (skippedLocalRefs.length > 0) {
+      rejected.push(
+        `issue "${title}" blocked_by_local index ${skippedLocalRefs.join(', ')} references a skipped/rejected sibling issue`,
+      );
+      continue;
+    }
+    const remappedLocal = localCheck.indices.map((j) => rawIdxToValidatedIdx.get(j));
+    if (
+      isReplenishMode &&
+      (blockedBy.length > 0 || remappedLocal.length > 0 || (Array.isArray(item.blocked_by) && item.blocked_by.length > 0))
+    ) {
+      return {
+        ok: false,
+        error: `replenish issue "${title}" must be unblocked (collides with open issue(s): ${blockedBy.map((n) => `#${n}`).join(', ') || 'explicit blocked_by'})`,
+      };
+    }
+    const finalBody = body.includes(PM_MARKER) ? body : `${body}\n\n${PM_MARKER}`;
+    if (finalBody.length > MAX_GITHUB_ISSUE_BODY_CHARS) {
+      return {
+        ok: false,
+        error: `issue "${title}" body exceeds GitHub limit (${finalBody.length} > ${MAX_GITHUB_ISSUE_BODY_CHARS})`,
       };
     }
     acceptedEntries.push(candidate);
-    validated.push({
+    rawIdxToValidatedIdx.set(rawIdx, validatedIssues.length);
+    validatedIssues.push({
       title,
       type: 'Task',
       size,
       blocked_by: blockedBy,
-      body: body.includes(PM_MARKER) ? body : `${body}\n\n${PM_MARKER}`,
+      blocked_by_local: remappedLocal,
+      body: finalBody,
     });
   }
 
-  if (validated.length === 0) {
-    return { ok: false, error: rejected.join('; ') || 'no valid issues proposed' };
+  if (validatedIssues.length + validatedUnblocks.length + validatedSplits.length === 0) {
+    return { ok: false, error: rejected.join('; ') || 'no valid actions proposed' };
   }
   return {
     ok: true,
-    action: 'create',
+    action: 'apply',
     ...(isDecompose ? { mode: effectiveMode } : {}),
     reason: reason.slice(0, 1000),
-    issues: validated,
+    issues: validatedIssues,
+    unblocks: validatedUnblocks,
+    splits: validatedSplits,
     ...decomposeMeta,
     ...(rejected.length > 0 ? { skipped: rejected } : {}),
   };
@@ -1706,7 +2358,7 @@ export function clipInstructionsTail(instructionsTail = '', maxChars = MAX_INSTR
 function formatSnapshotSummaries(snapshot = {}) {
   const prByIssue = new Map();
   for (const p of snapshot.openPrs ?? []) {
-    const ref = String(p?.headRefName ?? p?.head?.ref ?? '');
+    const ref = String(p?.headRefName ?? '');
     const m = /^agent\/issue-(\d+)$/.exec(ref);
     if (!m) continue;
     const issueNum = Number(m[1]);
@@ -1715,6 +2367,7 @@ function formatSnapshotSummaries(snapshot = {}) {
     if (!prByIssue.has(issueNum)) prByIssue.set(issueNum, []);
     prByIssue.get(issueNum).push(prNum);
   }
+  const auditLines = [];
   const openSummary =
     (snapshot.openIssues ?? [])
       .filter((i) => !i?.pull_request)
@@ -1736,25 +2389,54 @@ function formatSnapshotSummaries(snapshot = {}) {
         const stateTag = blockerLabel ? ` [${blockerLabel}]` : ' [RUNNABLE]';
         const linkedPrs = prByIssue.get(Number(i.number)) ?? [];
         const prTag = linkedPrs.length > 0 ? ` [${linkedPrs.map((n) => `PR #${n}`).join(', ')} open]` : '';
-        return `- #${i.number}: ${i.title}${hint}${stateTag}${prTag}`;
+        const blockingNums = Array.isArray(i.openBlocking) ? i.openBlocking : [];
+        const blockingTag =
+          blockingNums.length > 0
+            ? ` [blocking: ${blockingNums.map((n) => `#${n}`).join(', ')}${i.blockingTruncated ? ', ...' : ''}]`
+            : i.blockingTruncated === true
+              ? ' [blocking: ...]'
+              : '';
+        const commentsCount = Number(i.commentsCount ?? 0);
+        const commentsTag = i.commentsCount !== undefined ? ` [comments=${commentsCount}]` : '';
+        const isEligibleForAudit = i.trustedAuthor === true && i.issueType === 'Task';
+        const alerts = isEligibleForAudit ? detectBacklogAlerts(i, linkedPrs) : [];
+        const alertTag = alerts.length > 0 ? ` [ALERTS: ${alerts.join(', ')}]` : '';
+        if (alerts.length > 0) {
+          const bPart = blockerNums.length > 0 ? `, blocked_by=[${blockerNums.map((n) => `#${n}`).join(', ')}]` : '';
+          const dPart = blockingNums.length > 0 ? `, blocking=[${blockingNums.map((n) => `#${n}`).join(', ')}]` : '';
+          const pPart = linkedPrs.length > 0 ? `, open_prs=[${linkedPrs.map((n) => `#${n}`).join(', ')}]` : '';
+          auditLines.push(`- #${i.number} [${alerts.join(', ')}]: ${i.title} (comments=${commentsCount}${bPart}${dPart}${pPart})`);
+        }
+        return `- #${i.number}: ${i.title}${hint}${stateTag}${prTag}${blockingTag}${commentsTag}${alertTag}`;
       })
       .join('\n') || '(none)';
+  const backlogAuditSummary =
+    auditLines.join('\n') || '(none — no stale-blocked, multi-plugin-batch, or high-churn anomalies detected)';
   const closedSummary =
     (snapshot.closedIssues ?? [])
       .filter((i) => !i?.pull_request)
       .slice(0, CLOSED_DEDUP_WINDOW)
       .map((i) => {
-        const reason = String(i?.stateReason ?? '').trim().toUpperCase();
-        const tag = reason === 'COMPLETED' || reason === 'NOT_PLANNED' ? ` [${reason}]` : '';
+        const entry = toIssueEntry(i);
+        const abortedTarget = extractAbortedSplitTarget(entry);
+        const reason = entry.stateReason ?? '';
+        const tag =
+          abortedTarget != null
+            ? ` [ABORTED_SPLIT_RETRYABLE target=#${abortedTarget}]`
+            : isSupersededSplitMonolith(entry)
+              ? ' [NOT_PLANNED/SUPERSEDED]'
+              : reason === 'COMPLETED' || reason === 'NOT_PLANNED'
+                ? ` [${reason}]`
+                : '';
         return `- #${i.number}${tag}: ${i.title}`;
       })
       .join('\n') || '(none)';
   const openPrSummary =
     (snapshot.openPrs ?? [])
-      .map((p) => `- PR #${p.number} (${p.headRefName ?? p.head?.ref ?? ''}): ${p.title}`)
+      .map((p) => `- PR #${p.number} (${p.headRefName ?? ''}): ${p.title}`)
       .join('\n') || '(none)';
   const recentCommitsSummary = formatRecentMainCommits(snapshot.recentMainCommits);
-  return { openSummary, closedSummary, openPrSummary, recentCommitsSummary };
+  return { openSummary, backlogAuditSummary, closedSummary, openPrSummary, recentCommitsSummary };
 }
 
 export function formatDecomposeComments(comments = []) {
@@ -1803,27 +2485,27 @@ export function buildDecomposePrompt({ agentsMd = '', planMd = '', instructionsT
     `Trigger: non-halting decompose-request on Issue #${targetNum} (${target.title ?? ''}) after repeated failures (worker continues running on OPENCODE_MODEL per L-117).`,
     `Limit: at most ${budget.remainingSlots} prerequisite Task issue (open=${budget.openTaskCount}, runnable=${budget.runnableOpenCount}, no artificial open/24h cap per L-117).`,
     '',
-    '### Evidence-Grounded Decomposition Rules (L-115)',
+    '### Evidence-Grounded Decomposition Rules (L-115/L-121)',
     '1. Inspect the repository files directly (read-only) at current HEAD and verify every failure claim against real code before deciding. Treat `pm-work/findings/*.md` and `pm-work/issue-drafts/` strictly as historical snapshots (often predating `main` refactors) — NEVER copy technical premises (imports, codegen flags, dead fallbacks, symbol names) from them without verifying directly against current `lift/`/`app/` source code.',
-    `2. Propose AT MOST 1 concrete prerequisite unblocking Task (\`"action":"create"\` with 1 issue) ONLY when the failure/review logs AND current HEAD source code prove a concrete, out-of-scope architectural/runtime/build blocker that MUST land before Issue #${targetNum} can succeed (e.g., a shared VFS/runtime/toolchain limit or shared crash outside #${targetNum}'s scope).`,
+    `2. Propose AT MOST 1 concrete prerequisite unblocking Task (\`"action":"apply"\` with 1 issue in \`issues\`, and \`"unblocks":[]\`, \`"splits":[]\`) ONLY when the failure/review logs AND current HEAD source code prove a concrete, out-of-scope architectural/runtime/build blocker that MUST land before Issue #${targetNum} can succeed (e.g., a shared VFS/runtime/toolchain limit or shared crash outside #${targetNum}'s scope). Note: \`unblocks\` and \`splits\` are NOT permitted on decompose-request events.`,
     ...(budget.canReplenish
       ? [
-          `3. Queue starvation fallback (\`otherRunnable === 0\`, excluding #${targetNum}): if no out-of-scope prerequisite exists, you MAY return \`"action":"create","mode":"replenish"\` with <=1 independent unblocked Task (\`"blocked_by":[]\`) from \`pm-work/plan.md\` not linking #${targetNum} and not touching open-issue shared hot files (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}); else \`{"action":"noop","reason":"...","issues":[]}\`.`,
+          `3. Queue starvation fallback (\`otherRunnable === 0\`, excluding #${targetNum}): if no out-of-scope prerequisite exists, you MAY return \`"action":"apply","mode":"replenish"\` with 1 independent unblocked Task (\`"blocked_by":[]\`, \`"blocked_by_local":[]\`, \`"unblocks":[]\`, \`"splits":[]\`) from \`pm-work/plan.md\` not linking #${targetNum}; else \`{"action":"noop","reason":"...","issues":[],"unblocks":[],"splits":[]}\`.`,
         ]
       : [
-          '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[]}` — NEVER file vague, speculative, or busywork tickets.',
+          '3. If NO verifiable out-of-scope prerequisite exists (for example: bug inside the issue own scope, unverified assumption, missing diagnostics, transient/tooling error, or already covered by an open issue/PR), you MUST return `{"action":"noop","reason":"...","issues":[],"unblocks":[],"splits":[]}` — NEVER file vague, speculative, or busywork tickets.',
         ]),
     '4. Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a new file inside an existing repository directory) and you MUST include at least one concrete existing repository file path; hallucinated paths are deterministically rejected.',
     '5. Size calibration (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Calibrate honestly: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — file C-4 built-in plugin onboarding strictly as 1 plugin per `M` Task rather than 3–4+ plugin batches that exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork, pure `.tsv` `not covered` reason-text edits, or investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」 — perform all code reading, existence checks, and root-cause investigation yourself during this read-only planning run and file only concrete implementation/fix Tasks, or return `noop`). The body MUST be self-contained: Verified Blocker Evidence from #' + targetNum + ', Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE single-line non-trivial ```accept block (same rules as normal PM planning: real `npm`/`cargo`/`node --test`/`tools/`/`guard/`/`spec/`/`ss-build`/`npx` command; for pure `lift/plugins/<slug>/plugin.tsv` C-4 tasks that do NOT modify `lift/crates/`, invoke prebuilt `lift/target/release/ss-build` directly in `accept` and omit redundant `cargo build --release --locked --manifest-path lift/Cargo.toml` because `restore-engine-worker` already restores all 4 `ss-*` binaries and recompiling `ss-wasmgen` changes its mtime, invalidating the 608 MB `hyb-cache`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — target specific `--only <id[,id]>` scenarios or fast unit/coverage tests like `node --test tools/e2e/test/coverage.test.mjs`, since full-area E2E runs in Tier-1 CI; NEVER `true`, `:`, `echo`, bare `ls`/`test -f`, non-failing `||`, unquoted `|` without `set -o pipefail`, background `&`, `!`, or `if`/`while`/`until`).',
     `6. Do NOT list #${targetNum} (or its dependents) in \`blocked_by\` — the harness links #${targetNum} blocked_by your prerequisite, moves #${targetNum} to Backlog when not In progress, and re-ignites #${targetNum} (Backlog or In review) once the prerequisite closes.`,
-    '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-118); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
-    `8. If the prerequisite touches any shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) already touched by an UNRELATED open Issue (excluding #${targetNum} and its dependents), list that open Issue number in \`blocked_by\`.`,
+    '7. Use standard modern Japanese IT terms (no coined jargon), normalized Signature Studio naming (L-104: `ss-*`, `lift/out-app/bundle/raw/ss-Oz`), and follow AGENTS.md (L-103..L-121); NEVER copy retired legacy identifiers or `[retired-legacy-name]` placeholders from historical `pm-work/issue-drafts/` or `pm-work/findings/` — always verify all identifiers directly against current `lift/`, `app/`, `inputs/`, and `tools/`.',
+    `8. Explicit technical prerequisites ONLY (L-121 supersedes L-117 automatic hot-file blocking): automatic hot-file blocking is abolished across all paths — \`inferHotFiles\` (Non-Goals stripped) is strictly a read-only prompt hint (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}), and GitHub Merge Queue + \`restack-open-prs.mjs\` + \`clean_merge\` resolve file overlaps. List \`blocked_by\` ONLY for genuine technical prerequisites (excluding #${targetNum} and its dependents).`,
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block:',
     '```json',
     '{',
-    '  "action": "noop" | "create",',
+    '  "action": "noop" | "apply",',
     '  "reason": "Concrete evidence-based explanation of why filing a prerequisite or returning noop",',
     '  "issues": [',
     '    {',
@@ -1896,8 +2578,8 @@ export function buildRetryPrompt({ originalPrompt = '', priorOutput = '', valida
     '```',
     '',
     '### Required Fix',
-    '- Fix the exact error above (for example: replace any retired L-104 legacy identifier with the real Signature Studio symbol verified in HEAD, fix non-existent repository paths, fix the single-line ```accept command, avoid hot-file collisions in replenish mode, avoid duplicate titles, bundle micro-E2E rows into a coherent whole-area Task of >= 5 uncovered features with no `not covered` reason-edit escape hatch, or perform code reading/root-cause investigation directly and convert any check/investigation-only title into a concrete fix/implementation Task per L-118).',
-    '- If no valid non-duplicate Task can satisfy all constraints, return `{"action":"noop","reason":"...","issues":[]}`.',
+    '- Fix the exact error above (for example: use `"action":"apply"` or `"action":"noop"` — NEVER `"create"`; never emit reserved `<!-- harness-v2:...` markers in titles, bodies, or rationales; replace any retired L-104 legacy identifier with the real Signature Studio symbol verified in HEAD; fix non-existent repository paths; fix the single-line ```accept command; ensure `unblocks` target trusted-author open `Task` issues with currently attached non-`pm-decomposed` blockers and `rationale` 10..1000 chars; ensure `splits` target mutually-independent trusted-author open `Task` issues with zero cross-split dependency edges, zero open worker PRs, `blockedTruncated=false`, and `blockingTruncated=false`, have `>=2` valid non-duplicate replacements with concrete existing paths, `blocked_by_local` indices `0 <= j < ownIndex`, only list currently attached non-`pm-decomposed` blockers in `drop_target_blockers`, detach spurious open dependents in `unblocks`, and do not re-split non-churning split children; ensure replenish tasks have empty `blocked_by` and `blocked_by_local`; avoid duplicate titles; bundle micro-E2E rows into a coherent whole-area Task of >= 5 uncovered features with no `not covered` reason-edit escape hatch; or perform code reading/root-cause investigation directly and convert any check/investigation-only title into a concrete fix/implementation Task per L-118).',
+    '- If no valid non-duplicate action can satisfy all constraints, return `{"action":"noop","reason":"...","unblocks":[],"splits":[],"issues":[]}`.',
     '- Respond with ONLY a single valid ```json code block.',
     '',
   ].join('\n');
@@ -1907,39 +2589,66 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
   if (snapshot?.decomposeTarget != null) {
     return buildDecomposePrompt({ agentsMd, planMd, instructionsTail, snapshot });
   }
-  const { openSummary, closedSummary, openPrSummary, recentCommitsSummary } = formatSnapshotSummaries(snapshot);
+  const { openSummary, backlogAuditSummary, closedSummary, openPrSummary, recentCommitsSummary } =
+    formatSnapshotSummaries(snapshot);
   const budget = checkBudget({
     openIssues: snapshot.openIssues ?? [],
     triggerPr: snapshot.triggerPr ?? null,
   });
 
   return [
-    'You are the stateless, read-only Event-Driven PM Planner for Signature Studio.',
+    'You are the stateless, read-only Event-Driven Autonomous PM Planner & Backlog Repairer for Signature Studio.',
     `Trigger: ${snapshot.trigger ?? 'issue/pr closed'}.`,
-    `Per-run response limit: up to ${budget.remainingSlots} new Task issue(s) this run (L-117: zero artificial open-task or 24h caps; parallelize disjoint milestones cleanly across available runners).`,
+    `Per-run response limits: up to ${MAX_UNBLOCKS_PER_RUN} \`unblocks\`, up to ${MAX_SPLITS_PER_RUN} \`splits\`, and up to ${budget.remainingSlots} total newly created Task issues (\`issues.length + sum(splits[*].replacements.length) <= ${budget.remainingSlots}\`; L-117: zero artificial open-task or 24h caps).`,
     `Queue health: runnable=${budget.runnableOpenCount}, blocked=${budget.blockedTaskCount}, totalOpen=${budget.openTaskCount} (maxNew=${budget.remainingSlots}).`,
     '',
-    '### Planning Rules',
-    '1. Only propose new Task issues for genuine, concrete unaddressed milestones in pm-work/plan.md or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]` or `[NOT_PLANNED]` — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
-    '2. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-4 built-in plugins, C-5 external VST3 plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. File genuine, independent, unblocked milestones from `pm-work/plan.md` (up to `maxNew` per run) whose edited files do not collide with open issues\' shared hot files so they enter `Ready` immediately. Return `{"action":"noop","reason":"...","issues":[]}` when all ready/unblocked roadmap tracks are already covered by open issues/PRs or verified done.',
-    '3. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — ALWAYS file C-4 built-in plugin onboarding as 1 plugin per `M` Task rather than 3–4+ plugin batches that systematically exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
-    '4. Every Task body MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; for pure `lift/plugins/<slug>/plugin.tsv` C-4 tasks that do NOT modify `lift/crates/`, invoke prebuilt `lift/target/release/ss-build` directly in `accept` and omit redundant `cargo build --release --locked --manifest-path lift/Cargo.toml`, because `restore-engine-worker` already restores all 4 `ss-*` binaries and recompiling `ss-wasmgen` changes its mtime, invalidating the 608 MB `hyb-cache`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); hallucinated paths are deterministically rejected.',
-    '5. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
-    '6. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-118).',
-    '7. Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); treat `pm-work/issue-drafts/` or `pm-work/findings/` (`pm-work/findings/*.md`) strictly as historical snapshots (often predating `main` refactors) — NEVER copy retired legacy names, `[retired-legacy-name]` placeholders, or unverified technical premises (imports, codegen flags, dead fallbacks) from them into issue titles, bodies, or accept blocks; always verify all symbols, paths, and technical claims directly against current `lift/`, `app/`, `inputs/`, and `tools/` code before filing.',
-    `8. Proactive file-overlap serialization (CRITICAL): ANY mention of a shared hot file (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) ANYWHERE in an issue's title or body deterministically attaches \`blocked_by\` to every open Issue citing that file (placing the new Task in \`Backlog\`, NOT \`Ready\`). When a new Task genuinely edits a shared hot file already touched by an open Issue, list that open Issue number in \`blocked_by\`. Conversely, when a Task does NOT edit a shared hot file (e.g., single-plugin \`lift/plugins/<slug>/plugin.tsv\` tasks), you MUST NOT mention \`plugins.rs\` or other unrelated hot files anywhere in its title or body — reference non-hot pointer files such as \`lift/plugins/sytrus/plugin.tsv\`, \`inputs/plugin-classes.tsv\`, \`inputs/plugin-hooks.tsv\`, \`tools/place-plugin-dlls.mjs\`, and \`tools/plugin-run/run.mjs\` instead.`,
+    '### Autonomous Backlog Repair & Planning Priority (L-121)',
+    'Execute repairs and filings in this strict priority order using `"action": "apply"` (or `"action": "noop"` when nothing needs repair or filing):',
+    '1. **PRIORITY 1 — `unblocks` (Anti-Deadlock Repair)**: Audit EVERY `[STALE_BLOCKED]` or `[BLOCKED by ...]` trusted-author open `Task` issue in `## Backlog Health Audit (Action Required)` and `## Current Open Issues` against real `HEAD` source code. Proactively remove spurious or non-prerequisite `blocked_by` edges (such as legacy hot-file auto-blocks caused by Non-Goals mentions or unrelated monoliths blocking independent fixes). NEVER attempt to remove harness-created `pm-decomposed` prerequisite links (`<!-- harness-v2:pm-decomposed prereq=#P -->`). Removing the last open blocker automatically promotes `Backlog` -> `Ready`.',
+    '2. **PRIORITY 2 — `splits` (Monolith Decomposition)**: Follow `pm-work/plan.md` priorities (C-5 external VST3 staged foundation + parallel per-plugin integration first, then C-4 legacy multi-plugin batch decomposition into 1 plugin per `M` Task) to proactively split mutually-independent oversized `[MULTI_PLUGIN_BATCH]` and `[HIGH_CHURN]` trusted-author open `Task` monoliths into `>= 2` right-sized, 70m-completable replacement Tasks (pre-checked before any mutation, with all replacements created before detaching coupled dependents & closing `target_issue` as `not_planned`, forbidding cross-split dependency edges within one plan, refusing targets with any open worker PR, live Status outside `Backlog`/`Ready`/unassigned, `blockedTruncated=true`, or `blockingTruncated=true`, and protecting non-churning split children). Every replacement inherits the split target\'s open `blocked_by` edges by default (preserving prerequisites across splits); supply optional `drop_target_blockers: [...]` ONLY for verified non-prerequisite stale blockers on the target — NEVER permitted on `pm-decomposed` prerequisites (`<!-- harness-v2:pm-decomposed prereq=#P -->`), which are unconditionally inherited. When splitting `#T` that shows `[blocking: #D1, #D2]` in `## Current Open Issues`, include `#D1, #D2` in `unblocks` (removing `#T`) in the same plan whenever those edges are spurious hot-file artifacts (coupled `#D -> #T` unblocks defer until split `#T` commits; splitting `#T` with remaining uncovered open dependents is rejected fail-closed). Use `blocked_by_local: [0]` inside `replacements` for staged foundations -> parallel dependents, and NEVER write reserved `<!-- harness-v2:...` markers into titles, bodies, or rationales.',
+    '3. **PRIORITY 3 — `issues` (New Missing Roadmap Milestones)**: Only propose new Task issues for genuine, concrete unaddressed milestones in `pm-work/plan.md` or recent owner instructions that are NOT already covered by an open Issue, open PR, or recently closed Issue. Closed issues are labeled `[COMPLETED]`, `[NOT_PLANNED]`, `[NOT_PLANNED/SUPERSEDED]`, or `[ABORTED_SPLIT_RETRYABLE target=#T]` (re-splitting still-open `#T` exempts its own aborted-split compensations) — do NOT re-file a human-rejected `[NOT_PLANNED]` ticket unless explicitly directed by `pm-work/plan.md` or a newer owner instruction; always verify against `HEAD` files and `Recent main Commits` below before filing.',
+    '4. Actively parallelize disjoint milestones (L-117): prioritize C-1〜C-6 core product engineering (P3/P2/P1, C-5 external VST3 plugins, C-4 built-in plugins, C-3 resources/fixes) strictly ahead of E2E coverage tracks. Return `{"action":"noop","reason":"...","unblocks":[],"splits":[],"issues":[]}` when no backlog anomalies remain and all ready/unblocked roadmap tracks are already covered or verified done.',
+    '5. Honest size calibration & anti-busywork rules (L-037/L-118): Size MUST be `S`, `M`, `L`, or `XL` — NEVER `XS`. Use honest engineering sizing: `S` = focused real engineering fix (e.g., 「このクラッシュを修正する」, runtime/CSP/console error fix in `app/`/`lift/`), `M` = substantial single deliverable (e.g., 「このプラグインを追加する」 — ALWAYS file C-4 built-in plugin onboarding as 1 plugin per `M` Task rather than 3–4+ plugin batches that systematically exceed the ~45–60m OIDC / 70m `agent` step budget, maximizing parallel fan-out across independent `lift/plugins/<slug>/` tasks on 60 GitHub Actions runners per L-117/L-118; also coherent whole-area E2E coverage), `L`/`XL` = genuinely indivisible multi-subsystem or architectural milestone (e.g., C-5 VST3 host bridge, M3 audio worklet — NOT multi-plugin C-4 batches). NEVER file `XS` 2-second busywork: (a) NEVER peel off 1–4 micro E2E rows (E2E coverage tasks MUST explicitly enumerate >= 5 uncovered feature IDs or area/group globs such as `windows/mixer/*`, `file/*`, `settings/*`; bundle small TSVs like `file.tsv` + `settings.tsv` together), (b) NEVER file pure `.tsv` bookkeeping tasks that allow leaving rows `not covered` and rewriting reason text, and (c) NEVER file investigation/check-only tasks（「〇〇を確認する」「〇〇の症状と原因を突き止める」「〇〇を調査する」）— perform all code reading, existence verification, and root-cause investigation yourself in read-only mode during this PM run, then file only concrete implementation/fix/feature Tasks with verified root cause (or return `noop`).',
+    '6. Every Task body (both `issues` and `splits[*].replacements`) MUST be self-contained (Goal, Concrete File Pointers, Non-Goals/Invariants, and exactly ONE ```accept code block containing a single-line real verification command: `npm test`/`npm run build|lint|fmt|check|typecheck|e2e`, `cargo test|build|check|clippy|fmt|run`, `node --test`, a `tools/`/`guard/`/`spec/` script, `ss-build`, or `npx`/`vitest`/`tsc`/`oxlint`/`oxfmt`/`playwright`; for pure `lift/plugins/<slug>/plugin.tsv` C-4 tasks that do NOT modify `lift/crates/`, invoke prebuilt `lift/target/release/ss-build` directly in `accept` and omit redundant `cargo build --release --locked --manifest-path lift/Cargo.toml`, because `restore-engine-worker` already restores all 4 `ss-*` binaries and recompiling `ss-wasmgen` changes its mtime, invalidating the 608 MB `hyb-cache`; NEVER unbounded full-area `tools/e2e/run.{mjs,sh} --area <area>` without `--only <id[,id]>` or `--list` — use targeted `--only <id[,id]>` or fast unit/coverage tests such as `node --test tools/e2e/test/coverage.test.mjs` since full-area E2E runs in Tier-1 CI; NEVER trivial `true`, `:`, `echo`, bare `ls`, bare `test -f`, non-failing `||` fallbacks other than `|| exit 1`/`|| false`, unquoted `|` pipes without leading `set -o pipefail`, trailing no-ops after `;`, background `&`, early `exit 0`/`return 0`, `!` negation, or `if`/`while`/`until` branches). Every repository file path referenced in the title, body, or accept block MUST exist in the repository (or be a planned new file inside an existing repository directory, or `lift/plugins/<slug>/plugin.tsv` for a slug listed in `inputs/plugin-classes.tsv`); split replacements MUST include at least one existing repo path; hallucinated paths are deterministically rejected.',
+    '7. Newly filed issues enter GitHub Project #3 as Status=Ready immediately when unblocked (L-039), or Status=Backlog when blocked (promoted automatically to Ready when all blockers close).',
+    '8. Use standard modern Japanese IT terms (no coined jargon) and follow AGENTS.md (L-103..L-121). Use normalized Signature Studio paths and identifiers (L-104: e.g. `lift/out-app/bundle/raw/ss-Oz`, `ss-build`, `ss-interp`, `ss-engine`, `ss_*`); treat `pm-work/issue-drafts/` or `pm-work/findings/` (`pm-work/findings/*.md`) strictly as historical snapshots (often predating `main` refactors) — NEVER copy retired legacy names, `[retired-legacy-name]` placeholders, or unverified technical premises (imports, codegen flags, dead fallbacks) from them into issue titles, bodies, or accept blocks; always verify all symbols, paths, and technical claims directly against current `lift/`, `app/`, `inputs/`, and `tools/` code before filing.',
+    `9. Explicit technical prerequisites ONLY (L-121 supersedes L-117 automatic hot-file blocking): automatic hot-file blocking is abolished across all creation paths (\`issues\`, \`decompose\`, \`splits\`, \`replenish\`). \`inferHotFiles\` strips Non-Goals (\`## 非目標と不変条件\` etc.) and surfaces \`[hot files: ...]\` (${SHARED_HOT_FILES.map((f) => `\`${f}\``).join(', ')}) strictly as a read-only visibility hint; GitHub Merge Queue + \`restack-open-prs.mjs\` + \`agent-v2.yml\` \`clean_merge\` resolve file overlaps cleanly without deadlocking unrelated Tasks. Attach \`blocked_by\` (excluding split targets) and \`blocked_by_local\` (0-based indices \`0 <= j < ownIndex\`) ONLY for genuine technical prerequisites.`,
     '',
     '### Output Format (REQUIRED)',
     'Respond with ONLY a single JSON code block:',
     '```json',
     '{',
-    '  "action": "noop" | "create",',
-    '  "reason": "Concise explanation of why creating or skipping",',
+    '  "action": "noop" | "apply",',
+    '  "reason": "Concise explanation of why applying repairs/creations or returning noop",',
+    '  "unblocks": [',
+    '    {',
+    '      "issue": 123,',
+    '      "remove_blockers": [101, 102],',
+    '      "rationale": "Concrete verified explanation (10-1000 chars) of why these blockers are not technical prerequisites"',
+    '    }',
+    '  ],',
+    '  "splits": [',
+    '    {',
+    '      "target_issue": 101,',
+    '      "rationale": "Concrete explanation (10-1000 chars) of why this monolith must be split into right-sized tasks",',
+    '      "drop_target_blockers": [],',
+    '      "replacements": [',
+    '        {',
+    '          "title": "Concise replacement Task title (10-160 chars)",',
+    '          "size": "S" | "M" | "L" | "XL",',
+    '          "blocked_by": [],',
+    '          "blocked_by_local": [],',
+    '          "body": "Self-contained Markdown with concrete existing repo paths and exactly one single-line ```accept block"',
+    '        }',
+    '      ]',
+    '    }',
+    '  ],',
     '  "issues": [',
     '    {',
     '      "title": "Concise Task title (10-160 chars)",',
     '      "size": "S" | "M" | "L" | "XL",',
     '      "blocked_by": [],',
+    '      "blocked_by_local": [],',
     '      "body": "Self-contained Markdown with exactly one single-line ```accept block"',
     '    }',
     '  ]',
@@ -1947,6 +2656,9 @@ export function buildPmPrompt({ agentsMd = '', planMd = '', instructionsTail = '
     '```',
     '',
     '---',
+    '## Backlog Health Audit (Action Required)',
+    backlogAuditSummary,
+    '',
     '## Current Open Issues',
     openSummary,
     '',
@@ -2025,13 +2737,34 @@ export function mapOpenIssueNode(node) {
     .map((b) => Number(b.number))
     .filter((n) => Number.isInteger(n) && n > 0)
     .sort((a, b) => a - b);
+  const openBlocking = (node?.blocking?.nodes ?? [])
+    .filter((b) => String(b?.state ?? '').toUpperCase() === 'OPEN')
+    .map((b) => Number(b.number))
+    .filter((n) => Number.isInteger(n) && n > 0)
+    .sort((a, b) => a - b);
+  const rawCount = Number(node?.comments?.totalCount ?? 0);
+  const commentsCount = Number.isFinite(rawCount) && rawCount >= 0 ? rawCount : 0;
+  const trustedAuthor = isTrustedIssueAuthor(normalizeGraphqlIssueAuthor(node?.author));
+  const issueType =
+    typeof node?.issueType?.name === 'string' && node.issueType.name.trim() ? node.issueType.name.trim() : null;
+  const normalizedComments = (node?.comments?.nodes ?? []).map((c) => ({
+    user: normalizeGraphqlIssueAuthor(c?.author),
+    body: String(c?.body ?? ''),
+  }));
+  const decomposedPrereqs = extractPmDecomposedPrereqs(normalizedComments);
   return {
     number: Number(node?.number ?? 0),
     title: String(node?.title ?? ''),
     body: String(node?.body ?? ''),
     created_at: String(node?.createdAt ?? ''),
+    trustedAuthor,
+    issueType,
+    commentsCount,
+    decomposedPrereqs,
     openBlockers,
+    openBlocking,
     blockedTruncated: Boolean(node?.blockedBy?.pageInfo?.hasNextPage),
+    blockingTruncated: Boolean(node?.blocking?.pageInfo?.hasNextPage),
   };
 }
 
@@ -2055,6 +2788,36 @@ export function collectOpenIssues(repo, deps = {}) {
   return mapOpenIssuePages(fetchPages(owner, name));
 }
 
+export function mapOpenPrNode(node) {
+  return {
+    number: Number(node?.number ?? 0),
+    title: String(node?.title ?? ''),
+    body: String(node?.body ?? ''),
+    headRefName: String(node?.headRefName ?? ''),
+    headRefOid: String(node?.headRefOid ?? ''),
+  };
+}
+
+export function mapOpenPrPages(pages) {
+  const list = Array.isArray(pages) ? pages : pages ? [pages] : [];
+  const out = [];
+  for (const page of list) {
+    for (const node of page?.data?.repository?.pullRequests?.nodes ?? []) {
+      if (node) out.push(mapOpenPrNode(node));
+    }
+  }
+  return out;
+}
+
+export function collectOpenPrs(repo, deps = {}) {
+  const [owner, name] = String(repo ?? '').split('/');
+  if (!owner || !name) {
+    throw new Error(`invalid repo for collect-open-prs: ${repo}`);
+  }
+  const fetchPages = deps.fetchOpenPrPages ?? ((o, n) => ghGqlPaginate(Q_OPEN_PRS, { owner: o, name: n }));
+  return mapOpenPrPages(fetchPages(owner, name));
+}
+
 export function collectClosedIssues(repo, deps = {}) {
   const [owner, name] = String(repo ?? '').split('/');
   if (!owner || !name) {
@@ -2070,6 +2833,7 @@ export function collectClosedIssues(repo, deps = {}) {
     created_at: String(node?.createdAt ?? ''),
     closed_at: String(node?.closedAt ?? ''),
     stateReason: String(node?.stateReason ?? '').trim().toUpperCase() || null,
+    trustedAuthor: isTrustedIssueAuthor(normalizeGraphqlIssueAuthor(node?.author)),
   }));
 }
 
@@ -2153,9 +2917,104 @@ export function collectDecomposeTarget(repo, issueNum, eventPayload = null, deps
   };
 }
 
+const COMPENSATE_CLOSE_MAX_ATTEMPTS = 3;
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.floor(ms));
+}
+
+function isNotFoundError(err) {
+  const status = Number(err?.status ?? err?.statusCode ?? 0);
+  if (status === 404) return true;
+  const text = [err?.message, err?.stderr, err?.stdout].filter((v) => v != null).map(String).join('\n');
+  return /\b(?:HTTP\s*404|status(?:\s*code)?\s*["']?\s*[:=]?\s*["']?404)\b/i.test(text);
+}
+
+function buildSplitCompensationError(targetIssue, phase, err, { compensated = [], uncompensated = [] } = {}) {
+  const origMsg = err?.message ? String(err.message) : String(err ?? 'unknown error');
+  const compStr = compensated.map((n) => `#${n}`).join(', ');
+  const uncompStr = uncompensated
+    .map((u) => `${Number.isInteger(u.number) ? `#${u.number}` : String(u.number)}(${u.error})`)
+    .join(', ');
+  return new Error(
+    `split #${targetIssue} ${phase} failed: ${origMsg} (compensated=[${compStr}], uncompensated=[${uncompStr}])`,
+    { cause: err },
+  );
+}
+
+function compensateCreatedReplacements(
+  repo,
+  targetNum,
+  createdList,
+  reason,
+  { postIssueComment, closeIssue, addProjectItem, setProjectField, projectMeta, onCompensateRetry },
+) {
+  const compensated = [];
+  const uncompensated = [];
+  const doneOpt = projectMeta?.statusOpts?.get('Done');
+  const abortedMarker = `${PM_SPLIT_ABORTED_MARKER_PREFIX} target=#${targetNum} -->`;
+  for (const entry of createdList ?? []) {
+    const repNum = Number(entry?.number);
+    if (!Number.isInteger(repNum) || repNum <= 0) {
+      uncompensated.push({ number: entry?.number ?? null, error: 'invalid replacement issue number' });
+      continue;
+    }
+    const closedBody = appendSplitMarkerToBody(entry?.body ?? '', abortedMarker);
+    let closed = false;
+    let lastErrMsg = 'unknown closeIssue error';
+    for (let attempt = 1; attempt <= COMPENSATE_CLOSE_MAX_ATTEMPTS; attempt++) {
+      try {
+        closeIssue(repo, repNum, {
+          state: 'closed',
+          state_reason: 'not_planned',
+          body: closedBody,
+        });
+        closed = true;
+        break;
+      } catch (closeErr) {
+        lastErrMsg = closeErr?.message ? String(closeErr.message) : String(closeErr ?? 'unknown closeIssue error');
+        if (attempt < COMPENSATE_CLOSE_MAX_ATTEMPTS && typeof onCompensateRetry === 'function') {
+          try {
+            onCompensateRetry({ repo, targetNum, replacementNum: repNum, attempt, error: closeErr });
+          } catch {
+            // Best-effort retry hook
+          }
+        }
+      }
+    }
+    if (!closed) {
+      uncompensated.push({ number: repNum, error: lastErrMsg });
+      continue;
+    }
+    compensated.push(repNum);
+    try {
+      postIssueComment(
+        repo,
+        repNum,
+        `${abortedMarker}\nSplit of #${targetNum} aborted (${reason}); closing partial replacement #${repNum}.`,
+      );
+    } catch {
+      // Best-effort abort audit comment
+    }
+    if (doneOpt && entry?.node_id && projectMeta?.proj?.id && projectMeta?.statusField?.id) {
+      try {
+        const itemId = addProjectItem(projectMeta.proj.id, entry.node_id);
+        setProjectField(projectMeta.proj.id, itemId, projectMeta.statusField.id, doneOpt);
+      } catch {
+        // Best-effort Project #3 Done sync
+      }
+    }
+  }
+  return { compensated, uncompensated };
+}
+
 export function applyPlan(repo, plan, deps = {}) {
-  if (plan.action !== 'create' || !Array.isArray(plan.issues) || plan.issues.length === 0) {
-    return { applied: [], skipped: [], reason: plan.reason };
+  const planIssues = Array.isArray(plan?.issues) ? plan.issues : [];
+  const planUnblocks = Array.isArray(plan?.unblocks) ? plan.unblocks : [];
+  const planSplits = Array.isArray(plan?.splits) ? plan.splits : [];
+  if (plan?.action !== 'apply' || (planIssues.length === 0 && planUnblocks.length === 0 && planSplits.length === 0)) {
+    return { applied: [], unblocked: [], splits: [], skipped: [], reason: plan?.reason };
   }
   const isDecompose = plan.decomposeTarget != null;
   const isReplenish = String(plan.mode ?? '').trim().toLowerCase() === 'replenish';
@@ -2178,21 +3037,32 @@ export function applyPlan(repo, plan, deps = {}) {
     if (rawTriggerIssue !== targetNum) {
       throw new Error(`decomposeTarget #${targetNum} does not match trigger issue #${rawTriggerIssue}`);
     }
+    if (planUnblocks.length > 0 || planSplits.length > 0) {
+      throw new Error('unblocks and splits are not permitted on decompose-request events');
+    }
   }
 
   const repoRoot = deps.repoRoot ?? DEFAULT_REPO_ROOT;
   const fetchOpenIssues = deps.fetchOpenIssues ?? ((r) => collectOpenIssues(r));
   const fetchClosedIssues = deps.fetchClosedIssues ?? ((r) => collectClosedIssues(r));
-  const fetchOpenPrs = deps.fetchOpenPrs ?? ((r) => ghApiPaginate(`repos/${r}/pulls?state=open&per_page=100`));
+  const fetchOpenPrs = deps.fetchOpenPrs ?? ((r) => collectOpenPrs(r));
   const fetchProject =
     deps.fetchProject ?? (() => ghGql(Q_PROJECT, { login: PROJECT_ORG, number: PROJECT_NUMBER }).organization?.projectV2);
   const createIssue =
     deps.createIssue ??
     ((r, payload) => ghApi('POST', `repos/${r}/issues`, payload));
+  const closeIssue =
+    deps.closeIssue ??
+    ((r, issueNum, payload) => ghApi('PATCH', `repos/${r}/issues/${issueNum}`, payload));
+  const onCompensateRetry =
+    deps.onCompensateRetry ?? (!deps.closeIssue ? ({ attempt }) => sleepSync(attempt * 1000) : undefined);
   const fetchBlocker = deps.fetchBlocker ?? ((r, blockerNum) => ghApi('GET', `repos/${r}/issues/${blockerNum}`));
   const attachBlocker =
     deps.attachBlocker ??
     ((r, issueNum, blockerId) => ghApi('POST', `repos/${r}/issues/${issueNum}/dependencies/blocked_by`, { issue_id: blockerId }));
+  const removeBlocker =
+    deps.removeBlocker ??
+    ((r, issueNum, blockerId) => ghApi('DELETE', `repos/${r}/issues/${issueNum}/dependencies/blocked_by/${blockerId}`));
   const fetchIssue = deps.fetchIssue ?? ((r, n) => ghApi('GET', `repos/${r}/issues/${n}`));
   const fetchIssueComments =
     deps.fetchIssueComments ?? ((r, n) => ghApiPaginate(`repos/${r}/issues/${n}/comments?per_page=100`));
@@ -2256,19 +3126,759 @@ export function applyPlan(repo, plan, deps = {}) {
 
   const maxPerRun = isDecompose ? MAX_ISSUES_PER_DECOMPOSE : MAX_ISSUES_PER_RUN;
   const created = [];
+  const createdAll = [];
+  const createdByNum = new Map();
+  const closedSplitTargetNums = new Set();
+  const unblocked = [];
+  const splits = [];
   const skipped = [];
+  let totalCreated = 0;
   let decomposed = null;
   let replenished = null;
-  for (const item of plan.issues) {
-    if (created.length >= maxPerRun) {
-      skipped.push({ title: item.title, reason: `per-run cap reached (${created.length}/${maxPerRun})` });
+
+  const fetchOneBlocker = (blockerNum) => {
+    if (!deps.fetchBlocker && createdByNum.has(blockerNum)) {
+      return createdByNum.get(blockerNum);
+    }
+    const fetched = fetchBlocker(repo, blockerNum);
+    if (fetched) return fetched;
+    return createdByNum.get(blockerNum) ?? null;
+  };
+
+  const mergeUnblockedRecord = (entry) => {
+    const existing = unblocked.find((u) => u.issue === entry.issue);
+    if (existing) {
+      existing.removed = [...new Set([...existing.removed, ...entry.removed])].sort((a, b) => a - b);
+      existing.remainingOpenBlockers = entry.remainingOpenBlockers;
+      existing.promotedToReady = existing.promotedToReady || entry.promotedToReady;
+    } else {
+      unblocked.push(entry);
+    }
+  };
+
+  const executeUnblockRemoval = ({ issueNum, allowedNums, rationale, withheldReasons = [] }) => {
+    if (hasDisallowedHarnessMarker(rationale)) {
+      skipped.push({ issue: issueNum, reason: `unblock #${issueNum} rationale contains reserved harness marker` });
+      return false;
+    }
+    const liveIssue = fetchIssue(repo, issueNum);
+    if (!liveIssue || String(liveIssue.state ?? '').toLowerCase() !== 'open' || liveIssue.pull_request) {
+      skipped.push({ issue: issueNum, reason: `live issue #${issueNum} is closed or not an issue` });
+      return false;
+    }
+    if (!isTrustedIssueAuthor(liveIssue.user)) {
+      skipped.push({ issue: issueNum, reason: `live issue #${issueNum} author is not trusted` });
+      return false;
+    }
+    if ((liveIssue.type?.name ?? null) !== 'Task') {
+      skipped.push({ issue: issueNum, reason: `live issue #${issueNum} type is not Task (${liveIssue.type?.name ?? 'none'})` });
+      return false;
+    }
+    const liveComments = fetchIssueComments(repo, issueNum) ?? [];
+    const protectedPrereqs = new Set(extractPmDecomposedPrereqs(liveComments));
+    const withheldProtected = allowedNums.filter((n) => protectedPrereqs.has(n));
+    const allowedRemoveSet = new Set(allowedNums.filter((n) => !protectedPrereqs.has(n)));
+    if (allowedRemoveSet.size === 0) {
+      const reasons = [...withheldReasons];
+      if (withheldProtected.length > 0) {
+        reasons.push(`protected pm-decomposed prerequisite(s) ${withheldProtected.map((n) => `#${n}`).join(', ')}`);
+      }
+      skipped.push({
+        issue: issueNum,
+        reason: `unblock skipped on #${issueNum}: ${reasons.join('; ') || 'no removable blockers'}`,
+      });
+      return false;
+    }
+    const liveBlockers = fetchIssueBlockers(repo, issueNum) ?? [];
+    const toRemove = liveBlockers
+      .filter((b) => allowedRemoveSet.has(Number(b?.number)) && b?.id != null)
+      .sort((a, b) => Number(a.number) - Number(b.number));
+    const removed = [];
+    const alreadyGone = [];
+    for (const blocker of toRemove) {
+      try {
+        removeBlocker(repo, issueNum, blocker.id);
+        removed.push(Number(blocker.number));
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          alreadyGone.push(Number(blocker.number));
+          continue;
+        }
+        if (removed.length > 0) {
+          try {
+            postIssueComment(
+              repo,
+              issueNum,
+              `${PM_UNBLOCKED_MARKER_PREFIX} removed=${removed.map((n) => `#${n}`).join(',')} -->\nRemoved non-prerequisite \`blocked_by\` link(s) (${removed.map((n) => `#${n}`).join(', ')}) before error: ${rationale}`,
+            );
+          } catch {
+            // Best-effort audit comment before rethrowing underlying API error
+          }
+        }
+        throw err;
+      }
+    }
+    if (removed.length > 0) {
+      postIssueComment(
+        repo,
+        issueNum,
+        `${PM_UNBLOCKED_MARKER_PREFIX} removed=${removed.map((n) => `#${n}`).join(',')} -->\nRemoved non-prerequisite \`blocked_by\` link(s) (${removed.map((n) => `#${n}`).join(', ')}): ${rationale}`,
+      );
+    }
+    const remainingBlockers = toRemove.length > 0 ? (fetchIssueBlockers(repo, issueNum) ?? []) : liveBlockers;
+    const remainingOpen = remainingBlockers
+      .filter((b) => String(b?.state ?? 'open').toLowerCase() === 'open')
+      .map((b) => Number(b.number))
+      .filter((n) => Number.isInteger(n) && n > 0)
+      .sort((a, b) => a - b);
+    let promotedToReady = false;
+    if (remainingOpen.length === 0 && liveIssue.node_id) {
+      const { proj, statusField, statusOpts } = ensureProject();
+      const liveStatus = fetchProjectItemStatus(proj.id, liveIssue.node_id);
+      if (liveStatus === 'Backlog') {
+        const itemId = addProjectItem(proj.id, liveIssue.node_id);
+        setProjectField(proj.id, itemId, statusField.id, statusOpts.get('Ready'));
+        promotedToReady = true;
+      }
+    }
+    if (removed.length === 0 && !promotedToReady) {
+      skipped.push({
+        issue: issueNum,
+        reason:
+          toRemove.length === 0
+            ? `none of requested blockers remain attached to #${issueNum}`
+            : `requested blocker(s) (${alreadyGone.map((n) => `#${n}`).join(', ')}) already removed concurrently and open blockers remain on #${issueNum}`,
+      });
+      return false;
+    }
+    mergeUnblockedRecord({
+      issue: issueNum,
+      removed,
+      remainingOpenBlockers: remainingOpen,
+      promotedToReady,
+    });
+    return true;
+  };
+
+  // Phase 0: read-only split preflight BEFORE ANY Phase A unblocks mutation (forbids cross-split edges, defers coupled unblocks to Phase B commit)
+  const confirmedSplits = [];
+  const rejectedSplitTargets = new Set();
+  const eligibleUnblocks = planUnblocks.slice(0, MAX_UNBLOCKS_PER_RUN);
+  const overflowUnblocks = planUnblocks.slice(MAX_UNBLOCKS_PER_RUN);
+  if (planSplits.length > 0) {
+    const allPlanSplitTargetNums = new Set(
+      planSplits.map((s) => Number(s?.target_issue)).filter((n) => Number.isInteger(n) && n > 0),
+    );
+    const preflightOpenIssues = fetchOpenIssues(repo) ?? [];
+    const preflightClosedWindow = (fetchClosedIssues(repo) ?? [])
+      .filter((i) => !i?.pull_request)
+      .slice(0, CLOSED_DEDUP_WINDOW);
+    const preflightOpenPrs = fetchOpenPrs(repo) ?? [];
+    const preflightPrEntries = preflightOpenPrs.map((p) => ({
+      title: String(p?.title ?? ''),
+      body: String(p?.body ?? ''),
+    }));
+    const tentativeSplits = [];
+    const acceptedPreflightEntries = [];
+    let preflightCreatedBudget = 0;
+
+    for (const s of planSplits) {
+      const targetNumSplit = Number(s?.target_issue);
+      const rejectSplit = (reason) => {
+        if (Number.isInteger(targetNumSplit) && targetNumSplit > 0) rejectedSplitTargets.add(targetNumSplit);
+        skipped.push({ target_issue: s?.target_issue, reason });
+      };
+      if (tentativeSplits.length >= MAX_SPLITS_PER_RUN) {
+        rejectSplit(`per-run split cap reached (${tentativeSplits.length}/${MAX_SPLITS_PER_RUN})`);
+        continue;
+      }
+      if (hasDisallowedHarnessMarker(s?.rationale)) {
+        rejectSplit(`live split #${s?.target_issue} rationale contains reserved harness marker`);
+        continue;
+      }
+      const reps = Array.isArray(s?.replacements) ? s.replacements : [];
+      if (reps.length < 2) {
+        rejectSplit(`split #${s?.target_issue} requires >= 2 replacements`);
+        continue;
+      }
+      const target = fetchIssue(repo, targetNumSplit);
+      if (!target || String(target.state ?? '').toLowerCase() !== 'open' || target.pull_request) {
+        rejectSplit(`live split target #${targetNumSplit} is closed or not an issue`);
+        continue;
+      }
+      if (!isTrustedIssueAuthor(target.user)) {
+        rejectSplit(`live split target #${targetNumSplit} author is not trusted`);
+        continue;
+      }
+      if ((target.type?.name ?? null) !== 'Task') {
+        rejectSplit(`live split target #${targetNumSplit} type is not Task (${target.type?.name ?? 'none'})`);
+        continue;
+      }
+      if (!target.node_id) {
+        rejectSplit(`live split target #${targetNumSplit} missing node_id (cannot verify Project #3 Status)`);
+        continue;
+      }
+      const targetBranch = `agent/issue-${targetNumSplit}`;
+      const targetPrs = preflightOpenPrs.filter((p) => String(p?.headRefName ?? '') === targetBranch);
+      if (targetPrs.length > 0) {
+        rejectSplit(
+          `live open PR(s) exist on ${targetBranch} (${targetPrs.map((p) => `#${p.number}`).join(', ')})`,
+        );
+        continue;
+      }
+      const { proj, sizeOpts } = ensureProject();
+      const liveStatus = fetchProjectItemStatus(proj.id, target.node_id) ?? null;
+      if (liveStatus !== 'Backlog' && liveStatus !== 'Ready' && liveStatus !== null) {
+        rejectSplit(
+          `live split target #${targetNumSplit} Project #3 Status is "${liveStatus}" (only Backlog/Ready/unassigned may be split)`,
+        );
+        continue;
+      }
+      const dropTargetBlockers = Array.isArray(s?.drop_target_blockers)
+        ? [...new Set(s.drop_target_blockers.map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+        : [];
+      const liveTargetComments = fetchIssueComments(repo, targetNumSplit) ?? [];
+      const liveTargetProtectedPrereqs = new Set(extractPmDecomposedPrereqs(liveTargetComments));
+      const forbiddenDrops = dropTargetBlockers.filter((n) => liveTargetProtectedPrereqs.has(n)).sort((a, b) => a - b);
+      if (forbiddenDrops.length > 0) {
+        rejectSplit(
+          `live split #${targetNumSplit} drop_target_blockers cannot drop protected pm-decomposed prerequisite(s) (${forbiddenDrops.map((n) => `#${n}`).join(', ')})`,
+        );
+        continue;
+      }
+      const liveTargetBlockers = fetchIssueBlockers(repo, targetNumSplit) ?? [];
+      const openTargetBlockers = liveTargetBlockers
+        .filter((b) => String(b?.state ?? 'open').toLowerCase() === 'open')
+        .map((b) => Number(b?.number))
+        .filter((n) => Number.isInteger(n) && n > 0 && n !== targetNumSplit);
+      const crossSplitBlockers = [...new Set(openTargetBlockers.filter((n) => allPlanSplitTargetNums.has(n)))].sort((a, b) => a - b);
+      if (crossSplitBlockers.length > 0) {
+        rejectSplit(
+          `live split target #${targetNumSplit} has cross-split open blocker(s) (${crossSplitBlockers.map((n) => `#${n}`).join(', ')}); split targets must be mutually independent`,
+        );
+        continue;
+      }
+      if (reps.length > maxPerRun - preflightCreatedBudget) {
+        rejectSplit(
+          `split #${targetNumSplit} requires ${reps.length} replacements, exceeding remaining per-run budget (${maxPerRun - preflightCreatedBudget})`,
+        );
+        continue;
+      }
+      for (const rep of reps) {
+        if (!sizeOpts.get(rep.size)) {
+          throw new Error(`Project ${PROJECT_ORG}/${PROJECT_NUMBER} Size field missing option "${rep.size}"`);
+        }
+      }
+      const effectiveOpenMinusTarget = preflightOpenIssues.filter(
+        (i) => !i?.pull_request && Number(i.number) !== targetNumSplit,
+      );
+      const splitClosedWindow = preflightClosedWindow.filter(
+        (c) => extractAbortedSplitTarget(toIssueEntry(c)) !== targetNumSplit,
+      );
+      const livePool = [
+        ...mergeByNumber(effectiveOpenMinusTarget, splitClosedWindow),
+        ...preflightPrEntries,
+        ...acceptedPreflightEntries,
+      ];
+      let precheckFailure = null;
+      const splitBatchEntries = [];
+      for (let idx = 0; idx < reps.length; idx++) {
+        const rep = reps[idx];
+        if (
+          hasDisallowedHarnessMarker(rep.title) ||
+          hasDisallowedHarnessMarker(rep.body, { allowPmMarker: true, allowSplitChildMarker: true })
+        ) {
+          precheckFailure = `live split #${targetNumSplit} replacement "${rep.title}" contains reserved harness marker`;
+          break;
+        }
+        const pathCheck = validateReferencedRepoPaths(rep, repoRoot, { requireAtLeastOne: true });
+        if (!pathCheck.ok) {
+          precheckFailure = `live split #${targetNumSplit} replacement "${rep.title}" ${pathCheck.reason}`;
+          break;
+        }
+        const localCheck = validateBlockedByLocalIndices(
+          rep.blocked_by_local,
+          idx,
+          `live split #${targetNumSplit} replacement "${rep.title}"`,
+        );
+        if (!localCheck.ok) {
+          precheckFailure = localCheck.error;
+          break;
+        }
+        const liveDup = [...livePool, ...splitBatchEntries].find((existing) => issueSimilarity(rep, existing).isDuplicate);
+        if (liveDup) {
+          precheckFailure = `live split #${targetNumSplit} replacement "${rep.title}" duplicates "${liveDup.title}"`;
+          break;
+        }
+        splitBatchEntries.push({ title: rep.title, body: rep.body });
+      }
+      if (precheckFailure) {
+        rejectSplit(precheckFailure);
+        continue;
+      }
+      const liveBlocking = fetchIssueBlocking(repo, targetNumSplit) ?? [];
+      const openDependents = liveBlocking
+        .filter((d) => String(d?.state ?? 'open').toLowerCase() === 'open')
+        .map((d) => Number(d?.number))
+        .filter((n) => Number.isInteger(n) && n > 0)
+        .sort((a, b) => a - b);
+      const crossSplitDependents = [
+        ...new Set(openDependents.filter((n) => n !== targetNumSplit && allPlanSplitTargetNums.has(n))),
+      ].sort((a, b) => a - b);
+      if (crossSplitDependents.length > 0) {
+        rejectSplit(
+          `live split target #${targetNumSplit} has cross-split open blocking dependent(s) (${crossSplitDependents.map((n) => `#${n}`).join(', ')}); split targets must be mutually independent`,
+        );
+        continue;
+      }
+      tentativeSplits.push({ spec: s, target, reps, openDependents, dropTargetBlockers });
+      acceptedPreflightEntries.push(...splitBatchEntries);
+      preflightCreatedBudget += reps.length;
+    }
+
+    // Determine which (dependentIssue, blockerNum) edges eligible unblocks can legitimately detach when Phase B commits
+    const tentativeTargetNums = new Set(tentativeSplits.map((x) => Number(x.spec.target_issue)));
+    const plannedDetachSet = new Set();
+    for (const u of eligibleUnblocks) {
+      if (hasDisallowedHarnessMarker(u?.rationale)) continue;
+      const relevantBlockers = (u?.remove_blockers ?? [])
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && tentativeTargetNums.has(n));
+      if (relevantBlockers.length === 0) continue;
+      const liveDep = fetchIssue(repo, u.issue);
+      if (
+        !liveDep ||
+        String(liveDep.state ?? '').toLowerCase() !== 'open' ||
+        liveDep.pull_request ||
+        !isTrustedIssueAuthor(liveDep.user) ||
+        (liveDep.type?.name ?? null) !== 'Task'
+      ) {
+        continue;
+      }
+      const depComments = fetchIssueComments(repo, u.issue) ?? [];
+      const protectedPrereqs = new Set(extractPmDecomposedPrereqs(depComments));
+      for (const b of relevantBlockers) {
+        if (!protectedPrereqs.has(b)) {
+          plannedDetachSet.add(`${u.issue}:${b}`);
+        }
+      }
+    }
+
+    // Confirm mutually-independent splits whose open dependents are all covered by valid deferred coupled unblocks
+    for (const cand of tentativeSplits) {
+      const tNum = Number(cand.spec.target_issue);
+      const unresolved = cand.openDependents.filter((depNum) => !plannedDetachSet.has(`${depNum}:${tNum}`));
+      if (unresolved.length === 0) {
+        confirmedSplits.push(cand);
+      } else {
+        rejectedSplitTargets.add(tNum);
+        skipped.push({
+          target_issue: tNum,
+          reason: `live split target #${tNum} still blocks open dependent(s) (${unresolved.map((n) => `#${n}`).join(', ')})`,
+        });
+      }
+    }
+  }
+
+  // Partition eligible unblocks into Phase A independent unblocks vs Phase B deferred split-coupled unblocks
+  const confirmedSplitTargetNums = new Set(confirmedSplits.map((c) => Number(c.spec.target_issue)));
+  const deferredUnblocksBySplitTarget = new Map();
+  for (const u of eligibleUnblocks) {
+    const requestedNums = [...new Set((u.remove_blockers ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+    const withheldSplitTargets = requestedNums.filter((n) => rejectedSplitTargets.has(n));
+    const coupledSplitTargets = requestedNums.filter((n) => confirmedSplitTargetNums.has(n));
+    const independentBlockers = requestedNums.filter(
+      (n) => !rejectedSplitTargets.has(n) && !confirmedSplitTargetNums.has(n),
+    );
+    for (const tNum of coupledSplitTargets) {
+      if (!deferredUnblocksBySplitTarget.has(tNum)) deferredUnblocksBySplitTarget.set(tNum, []);
+      deferredUnblocksBySplitTarget.get(tNum).push({ issue: u.issue, rationale: u.rationale });
+    }
+    if (independentBlockers.length === 0) {
+      if (coupledSplitTargets.length === 0) {
+        const reasons = [];
+        if (withheldSplitTargets.length > 0) {
+          reasons.push(`split target(s) ${withheldSplitTargets.map((n) => `#${n}`).join(', ')} failed preflight`);
+        }
+        skipped.push({
+          issue: u.issue,
+          reason: `unblock skipped on #${u.issue}: ${reasons.join('; ') || 'no removable blockers'}`,
+        });
+      }
+      continue;
+    }
+    // Phase A: execute independent (non-split-coupled) unblocks now
+    executeUnblockRemoval({
+      issueNum: u.issue,
+      allowedNums: independentBlockers,
+      rationale: u.rationale,
+      withheldReasons:
+        withheldSplitTargets.length > 0
+          ? [`split target(s) ${withheldSplitTargets.map((n) => `#${n}`).join(', ')} failed preflight`]
+          : [],
+    });
+  }
+  for (const u of overflowUnblocks) {
+    skipped.push({
+      issue: u.issue,
+      reason: `per-run unblock cap reached (${MAX_UNBLOCKS_PER_RUN}/${MAX_UNBLOCKS_PER_RUN})`,
+    });
+  }
+
+  // Phase B: execute confirmed mutually-independent splits (pre-create live re-check -> create replacements with compensation -> late live re-check with compensation -> close target -> commit deferred coupled unblocks)
+  let splitsDone = 0;
+  for (const cand of confirmedSplits) {
+    const { spec: s, target, reps, dropTargetBlockers } = cand;
+    const deferredForTarget = deferredUnblocksBySplitTarget.get(s.target_issue) ?? [];
+    const deferredDepNums = new Set(deferredForTarget.map((d) => d.issue));
+    const skipSplitWithDeferred = (reason, compensation = undefined) => {
+      skipped.push({
+        target_issue: s.target_issue,
+        reason,
+        ...(Array.isArray(compensation?.compensated) ? { compensated: compensation.compensated } : {}),
+      });
+      for (const d of deferredForTarget) {
+        skipped.push({
+          issue: d.issue,
+          reason: `coupled unblock #${d.issue} -> #${s.target_issue} withheld because split #${s.target_issue} did not commit (${reason})`,
+        });
+      }
+    };
+
+    if (splitsDone >= MAX_SPLITS_PER_RUN) {
+      skipSplitWithDeferred(`per-run split cap reached (${splitsDone}/${MAX_SPLITS_PER_RUN})`);
+      continue;
+    }
+    if (reps.length > maxPerRun - totalCreated) {
+      skipSplitWithDeferred(
+        `split #${s.target_issue} requires ${reps.length} replacements, exceeding remaining per-run budget (${maxPerRun - totalCreated})`,
+      );
+      continue;
+    }
+
+    const { proj, statusField, sizeField, statusOpts, sizeOpts } = ensureProject();
+    const targetBranch = `agent/issue-${s.target_issue}`;
+
+    // Step 1: pre-create live re-check (target state, Project #3 Status, open PRs, live dependents, protected prereqs)
+    const preTarget = fetchIssue(repo, s.target_issue);
+    const preStatus = preTarget?.node_id ? (fetchProjectItemStatus(proj.id, preTarget.node_id) ?? null) : null;
+    const preOpenPrs = (fetchOpenPrs(repo) ?? []).filter((p) => String(p?.headRefName ?? '') === targetBranch);
+    if (
+      !preTarget ||
+      String(preTarget.state ?? '').toLowerCase() !== 'open' ||
+      preTarget.pull_request ||
+      !isTrustedIssueAuthor(preTarget.user) ||
+      (preTarget.type?.name ?? null) !== 'Task' ||
+      !preTarget.node_id ||
+      (preStatus !== 'Backlog' && preStatus !== 'Ready' && preStatus !== null) ||
+      preOpenPrs.length > 0
+    ) {
+      skipSplitWithDeferred(
+        preOpenPrs.length > 0
+          ? `live split target #${s.target_issue} gained open PR(s) (${preOpenPrs.map((p) => `#${p.number}`).join(', ')}) before replacement creation`
+          : preStatus !== 'Backlog' && preStatus !== 'Ready' && preStatus !== null
+            ? `live split target #${s.target_issue} Project #3 Status changed to "${preStatus}" before replacement creation`
+            : `live split target #${s.target_issue} is no longer eligible before replacement creation`,
+      );
+      continue;
+    }
+    const preBlocking = fetchIssueBlocking(repo, s.target_issue) ?? [];
+    const preUncoveredDeps = preBlocking
+      .filter((d) => String(d?.state ?? 'open').toLowerCase() === 'open')
+      .map((d) => Number(d?.number))
+      .filter((n) => Number.isInteger(n) && n > 0 && !deferredDepNums.has(n))
+      .sort((a, b) => a - b);
+    if (preUncoveredDeps.length > 0) {
+      skipSplitWithDeferred(
+        `live split target #${s.target_issue} still blocks uncovered open dependent(s) before replacement creation (${preUncoveredDeps.map((n) => `#${n}`).join(', ')})`,
+      );
+      continue;
+    }
+    const liveTargetCommentsPre = fetchIssueComments(repo, s.target_issue) ?? [];
+    const liveTargetProtectedPre = new Set(extractPmDecomposedPrereqs(liveTargetCommentsPre));
+    const dropSet = new Set(dropTargetBlockers ?? []);
+    const forbiddenDropsPre = [...dropSet].filter((n) => liveTargetProtectedPre.has(n)).sort((a, b) => a - b);
+    if (forbiddenDropsPre.length > 0) {
+      skipSplitWithDeferred(
+        `live split #${s.target_issue} drop_target_blockers cannot drop protected pm-decomposed prerequisite(s) (${forbiddenDropsPre.map((n) => `#${n}`).join(', ')})`,
+      );
+      continue;
+    }
+    const liveTargetBlockersPre = fetchIssueBlockers(repo, s.target_issue) ?? [];
+    const liveInheritedBlockers = [
+      ...new Set(
+        liveTargetBlockersPre
+          .filter((b) => String(b?.state ?? 'open').toLowerCase() === 'open')
+          .map((b) => Number(b?.number))
+          .filter(
+            (n) =>
+              Number.isInteger(n) &&
+              n > 0 &&
+              n !== s.target_issue &&
+              !closedSplitTargetNums.has(n) &&
+              !confirmedSplitTargetNums.has(n) &&
+              (liveTargetProtectedPre.has(n) || !dropSet.has(n)),
+          ),
+      ),
+    ].sort((a, b) => a - b);
+
+    // Step 2: create all replacements sequentially (compensate partial replacements if any call throws)
+    const splitCreated = [];
+    const createdForCompensation = [];
+    const rollbackSplitInMemory = (compensatedNums) => {
+      const compSet = new Set(compensatedNums);
+      for (let i = createdAll.length - 1; i >= 0; i--) {
+        if (compSet.has(createdAll[i]?.number)) createdAll.splice(i, 1);
+      }
+      for (const n of compensatedNums) createdByNum.delete(n);
+    };
+    try {
+      for (let idx = 0; idx < reps.length; idx++) {
+        const rep = reps[idx];
+        const extBlockers = (rep.blocked_by ?? [])
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n > 0 && n !== s.target_issue && !closedSplitTargetNums.has(n) && !confirmedSplitTargetNums.has(n));
+        const localBlockers = (rep.blocked_by_local ?? [])
+          .map((j) => splitCreated[j]?.number)
+          .filter((n) => Number.isInteger(n) && n > 0);
+        const requestedBlockers = [...new Set([...extBlockers, ...localBlockers, ...liveInheritedBlockers])].sort((a, b) => a - b);
+        const issue = createIssue(repo, {
+          title: rep.title,
+          body: rep.body,
+          type: rep.type ?? 'Task',
+        });
+        createdForCompensation.push({
+          number: issue.number,
+          node_id: issue.node_id,
+          body: issue.body ?? rep.body ?? '',
+        });
+        const openBlockers = attachLiveOpenBlockers(
+          requestedBlockers,
+          fetchOneBlocker,
+          (blockerId) => attachBlocker(repo, issue.number, blockerId),
+        );
+        const itemId = addProjectItem(proj.id, issue.node_id);
+        setProjectField(proj.id, itemId, sizeField.id, sizeOpts.get(rep.size));
+        let targetStatus = selectInitialProjectStatus({ blockedBy: openBlockers });
+        setProjectField(proj.id, itemId, statusField.id, statusOpts.get(targetStatus));
+        if (targetStatus === 'Backlog' && shouldPromoteAfterBacklogWrite(openBlockers, fetchOneBlocker)) {
+          targetStatus = 'Ready';
+          setProjectField(proj.id, itemId, statusField.id, statusOpts.get('Ready'));
+        }
+        const entry = {
+          number: issue.number,
+          id: issue.id,
+          node_id: issue.node_id,
+          title: rep.title,
+          body: rep.body,
+          created_at: issue.created_at ?? new Date().toISOString(),
+          size: rep.size,
+          status: targetStatus,
+          openBlockers,
+          blockedTruncated: false,
+        };
+        splitCreated.push(entry);
+        createdAll.push(entry);
+        createdByNum.set(issue.number, { number: issue.number, id: issue.id, state: 'open' });
+        totalCreated++;
+      }
+    } catch (err) {
+      const compensation = compensateCreatedReplacements(
+        repo,
+        s.target_issue,
+        createdForCompensation,
+        err?.message ? String(err.message) : 'replacement creation error',
+        { postIssueComment, closeIssue, addProjectItem, setProjectField, projectMeta, onCompensateRetry },
+      );
+      rollbackSplitInMemory(compensation.compensated);
+      throw buildSplitCompensationError(s.target_issue, 'replacement creation', err, compensation);
+    }
+
+    // Step 3: late live re-check right before closing target & committing coupled unblocks (compensates partial replacements on abort)
+    const splitNums = splitCreated.map((c) => c.number);
+    const splitMarker = `${PM_SPLIT_MARKER_PREFIX} superseded-by=${splitNums.map((n) => `#${n}`).join(',')} -->`;
+    const freshTarget = fetchIssue(repo, s.target_issue);
+    const freshStatus = freshTarget?.node_id ? (fetchProjectItemStatus(proj.id, freshTarget.node_id) ?? null) : null;
+    const freshOpenPrs = (fetchOpenPrs(repo) ?? []).filter((p) => String(p?.headRefName ?? '') === targetBranch);
+    const freshBlocking = fetchIssueBlocking(repo, s.target_issue) ?? [];
+    const freshBlockedDeps = freshBlocking
+      .filter((d) => String(d?.state ?? 'open').toLowerCase() === 'open')
+      .map((d) => Number(d?.number))
+      .filter((n) => Number.isInteger(n) && n > 0)
+      .sort((a, b) => a - b);
+    const freshUncoveredDeps = freshBlockedDeps.filter((n) => !deferredDepNums.has(n));
+    const freshProtectedCoupledDeps = freshBlockedDeps.filter((depNum) => {
+      if (!deferredDepNums.has(depNum)) return false;
+      const depComments = fetchIssueComments(repo, depNum) ?? [];
+      return extractPmDecomposedPrereqs(depComments).includes(s.target_issue);
+    });
+    if (
+      !freshTarget ||
+      String(freshTarget.state ?? '').toLowerCase() !== 'open' ||
+      freshTarget.pull_request ||
+      (freshStatus !== 'Backlog' && freshStatus !== 'Ready' && freshStatus !== null) ||
+      freshOpenPrs.length > 0 ||
+      freshUncoveredDeps.length > 0 ||
+      freshProtectedCoupledDeps.length > 0
+    ) {
+      const lateAbortReason =
+        freshOpenPrs.length > 0
+          ? `live split target #${s.target_issue} gained open PR(s) (${freshOpenPrs.map((p) => `#${p.number}`).join(', ')}) before close; target left open`
+          : freshStatus !== 'Backlog' && freshStatus !== 'Ready' && freshStatus !== null
+            ? `live split target #${s.target_issue} Project #3 Status changed to "${freshStatus}" before close; target left open`
+            : freshProtectedCoupledDeps.length > 0
+              ? `live split target #${s.target_issue} became a protected pm-decomposed prerequisite on dependent(s) (${freshProtectedCoupledDeps.map((n) => `#${n}`).join(', ')}) before close; target left open`
+              : freshUncoveredDeps.length > 0
+                ? `live split target #${s.target_issue} gained uncovered open dependent(s) (${freshUncoveredDeps.map((n) => `#${n}`).join(', ')}) before close; target left open`
+                : `live split target #${s.target_issue} closed before closeIssue`;
+      const compensation = compensateCreatedReplacements(
+        repo,
+        s.target_issue,
+        createdForCompensation,
+        lateAbortReason,
+        { postIssueComment, closeIssue, addProjectItem, setProjectField, projectMeta, onCompensateRetry },
+      );
+      rollbackSplitInMemory(compensation.compensated);
+      totalCreated = Math.max(0, totalCreated - compensation.compensated.length);
+      if (compensation.uncompensated.length > 0) {
+        throw buildSplitCompensationError(
+          s.target_issue,
+          'late abort compensation',
+          new Error(lateAbortReason),
+          compensation,
+        );
+      }
+      skipSplitWithDeferred(lateAbortReason, compensation);
+      continue;
+    }
+
+    // Step 4: close target FIRST (re-verifying target state if closeIssue throws so a post-commit transport error
+    // never destroys replacements, while a verifiably-open target triggers compensation and an unverifiable state
+    // fails closed without closing replacements), then post superseded audit comment & best-effort Done sync,
+    // BEFORE committing deferred coupled unblocks
+    try {
+      closeIssue(repo, s.target_issue, {
+        state: 'closed',
+        state_reason: 'not_planned',
+        body: appendSplitMarkerToBody(freshTarget.body ?? target.body, splitMarker),
+      });
+    } catch (closeErr) {
+      let verifyTarget = null;
+      let verifyErr = null;
+      try {
+        verifyTarget = fetchIssue(repo, s.target_issue);
+      } catch (err) {
+        verifyErr = err;
+      }
+      const verifiedState = String(verifyTarget?.state ?? '').toLowerCase();
+      if (verifiedState === 'closed') {
+        // Transport/timeout error occurred after server committed close; proceed without compensating replacements
+      } else if (verifiedState === 'open') {
+        const compensation = compensateCreatedReplacements(
+          repo,
+          s.target_issue,
+          createdForCompensation,
+          closeErr?.message ? String(closeErr.message) : 'target close error',
+          { postIssueComment, closeIssue, addProjectItem, setProjectField, projectMeta, onCompensateRetry },
+        );
+        rollbackSplitInMemory(compensation.compensated);
+        throw buildSplitCompensationError(s.target_issue, 'target close', closeErr, compensation);
+      } else {
+        const closeMsg = closeErr?.message ? String(closeErr.message) : String(closeErr ?? 'unknown closeIssue error');
+        const verifyMsg = verifyErr
+          ? (verifyErr?.message ? String(verifyErr.message) : String(verifyErr))
+          : `unexpected state ${JSON.stringify(verifyTarget?.state ?? null)}`;
+        const repList = splitNums.map((n) => `#${n}`).join(', ');
+        throw new Error(
+          `split #${s.target_issue} target close failed (${closeMsg}) and live target state verification failed (${verifyMsg}); leaving created replacement(s) [${repList}] open to prevent scope loss`,
+          { cause: closeErr },
+        );
+      }
+    }
+    try {
+      postIssueComment(
+        repo,
+        s.target_issue,
+        `${splitMarker}\nSuperseded by right-sized Task(s): ${splitNums.map((n) => `#${n}`).join(', ')}\n\nRationale: ${s.rationale}`,
+      );
+    } catch {
+      // Best-effort post-close superseded audit comment; target is already closed with splitMarker stamped in body
+    }
+    if (statusOpts.get('Done') && target.node_id) {
+      try {
+        const targetItemId = addProjectItem(proj.id, target.node_id);
+        setProjectField(proj.id, targetItemId, statusField.id, statusOpts.get('Done'));
+      } catch {
+        // Best-effort post-close Project #3 Done sync; oc-bridge also moves closed issues to Done on issues:closed
+      }
+    }
+    closedSplitTargetNums.add(s.target_issue);
+    for (const d of deferredForTarget) {
+      executeUnblockRemoval({
+        issueNum: d.issue,
+        allowedNums: [s.target_issue],
+        rationale: d.rationale,
+      });
+    }
+    splits.push({
+      target_issue: s.target_issue,
+      created: splitCreated.map(({ number, title, size, status, openBlockers }) => ({
+        number,
+        title,
+        size,
+        status,
+        blocked_by: openBlockers,
+      })),
+      rationale: s.rationale,
+    });
+    splitsDone++;
+  }
+
+  // Phase C: top-level issues (explicit blocked_by + blocked_by_local ONLY; automatic hot-file blocking abolished per L-121)
+  const issueIdxToCreatedNum = new Map();
+  for (let idx = 0; idx < planIssues.length; idx++) {
+    const item = planIssues[idx];
+    if (totalCreated >= maxPerRun) {
+      skipped.push({ title: item.title, reason: `per-run cap reached (${totalCreated}/${maxPerRun})` });
       break;
     }
+    const missingLocalIdx = (item.blocked_by_local ?? []).find((j) => !issueIdxToCreatedNum.has(j));
+    if (missingLocalIdx !== undefined) {
+      skipped.push({
+        title: item.title,
+        reason: `local prerequisite index ${missingLocalIdx} was not created`,
+      });
+      continue;
+    }
+    const closedTargetHits = [
+      ...new Set(
+        (item.blocked_by ?? [])
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && closedSplitTargetNums.has(n)),
+      ),
+    ].sort((a, b) => a - b);
+    if (closedTargetHits.length > 0) {
+      skipped.push({
+        title: item.title,
+        reason: `blocked_by references split target(s) closed in this run (${closedTargetHits.map((n) => `#${n}`).join(', ')})`,
+      });
+      continue;
+    }
+
     const liveOpenIssues = fetchOpenIssues(repo) ?? [];
     const liveClosedIssues = fetchClosedIssues(repo) ?? [];
     const liveOpenPrs = fetchOpenPrs(repo) ?? [];
-    const effectiveOpen = mergeByNumber(liveOpenIssues, created);
+    const effectiveOpen = mergeByNumber(liveOpenIssues, createdAll).filter(
+      (i) => !closedSplitTargetNums.has(Number(i.number)),
+    );
 
+    if (
+      hasDisallowedHarnessMarker(item.title) ||
+      hasDisallowedHarnessMarker(item.body, { allowPmMarker: true, allowSplitChildMarker: false })
+    ) {
+      skipped.push({ title: item.title, reason: 'live issue contains reserved harness marker' });
+      continue;
+    }
     const pathCheck = validateReferencedRepoPaths(item, repoRoot, { requireAtLeastOne: isDecompose });
     if (!pathCheck.ok) {
       skipped.push({ title: item.title, reason: `live ${pathCheck.reason}` });
@@ -2312,8 +3922,9 @@ export function applyPlan(repo, plan, deps = {}) {
       });
       break;
     }
+    const liveClosedWindow = liveClosedIssues.filter((i) => !i?.pull_request).slice(0, CLOSED_DEDUP_WINDOW);
     const livePool = [
-      ...mergeByNumber(effectiveOpen, liveClosedIssues.slice(0, CLOSED_DEDUP_WINDOW)),
+      ...mergeByNumber(effectiveOpen, liveClosedWindow),
       ...liveOpenPrs.map((p) => ({ title: String(p?.title ?? ''), body: String(p?.body ?? '') })),
     ];
     const liveDup = livePool.find((existing) => issueSimilarity(item, existing).isDuplicate);
@@ -2322,14 +3933,13 @@ export function applyPlan(repo, plan, deps = {}) {
       continue;
     }
 
-    const fetchOneBlocker = (blockerNum) => fetchBlocker(repo, blockerNum);
-    const hotCandidates =
-      isDecompose && !isReplenish
-        ? effectiveOpen.filter((entry) => !excludedCycleNums.has(Number(entry.number)))
-        : effectiveOpen;
-    const liveHotBlockers = inferHotFileBlockers(item, hotCandidates);
-    const explicitBlockers = (item.blocked_by ?? []).filter((n) => !excludedCycleNums.has(Number(n)));
-    const requestedBlockers = [...new Set([...explicitBlockers, ...liveHotBlockers])].sort((a, b) => a - b);
+    const explicitBlockers = (item.blocked_by ?? [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 0 && !excludedCycleNums.has(n) && !closedSplitTargetNums.has(n));
+    const localBlockers = (item.blocked_by_local ?? [])
+      .map((j) => issueIdxToCreatedNum.get(j))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    const requestedBlockers = [...new Set([...explicitBlockers, ...localBlockers])].sort((a, b) => a - b);
     if (isDecompose && isReplenish && requestedBlockers.length > 0) {
       const liveOpenCollision = requestedBlockers.filter((n) => {
         const blocker = fetchOneBlocker(n);
@@ -2355,7 +3965,7 @@ export function applyPlan(repo, plan, deps = {}) {
     const issue = createIssue(repo, {
       title: item.title,
       body: item.body,
-      type: item.type,
+      type: item.type ?? 'Task',
     });
     const openBlockers =
       isDecompose && isReplenish
@@ -2409,8 +4019,9 @@ export function applyPlan(repo, plan, deps = {}) {
       targetStatus = 'Ready';
       setProjectField(proj.id, itemId, statusField.id, statusOpts.get('Ready'));
     }
-    created.push({
+    const entry = {
       number: issue.number,
+      id: issue.id,
       title: item.title,
       body: item.body,
       created_at: issue.created_at ?? new Date().toISOString(),
@@ -2418,10 +4029,17 @@ export function applyPlan(repo, plan, deps = {}) {
       status: targetStatus,
       openBlockers,
       blockedTruncated: false,
-    });
+    };
+    created.push(entry);
+    createdAll.push(entry);
+    createdByNum.set(issue.number, { number: issue.number, id: issue.id, state: 'open' });
+    issueIdxToCreatedNum.set(idx, issue.number);
+    totalCreated++;
   }
   return {
     applied: created.map(({ number, title, size, status }) => ({ number, title, size, status })),
+    unblocked,
+    splits,
     ...(decomposed ? { decomposed } : {}),
     ...(replenished ? { replenished } : {}),
     ...(skipped.length > 0 ? { skipped } : {}),
@@ -2443,6 +4061,26 @@ function main(argv) {
     }
     const issues = collectOpenIssues(repo);
     process.stdout.write(`${JSON.stringify(issues)}\n`);
+    return 0;
+  }
+  if (cmd === 'collect-closed') {
+    const [repo] = rest;
+    if (!repo) {
+      process.stderr.write('usage: pm-triage.mjs collect-closed REPO\n');
+      return 2;
+    }
+    const issues = collectClosedIssues(repo);
+    process.stdout.write(`${JSON.stringify(issues)}\n`);
+    return 0;
+  }
+  if (cmd === 'collect-open-prs') {
+    const [repo] = rest;
+    if (!repo) {
+      process.stderr.write('usage: pm-triage.mjs collect-open-prs REPO\n');
+      return 2;
+    }
+    const prs = collectOpenPrs(repo);
+    process.stdout.write(`${JSON.stringify(prs)}\n`);
     return 0;
   }
   if (cmd === 'collect-decompose') {
@@ -2530,7 +4168,7 @@ function main(argv) {
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }
-  process.stderr.write('usage: pm-triage.mjs collect-open REPO | collect-decompose REPO ISSUE [EVENT] | precheck SNAP | build-prompt AGENTS PLAN INST SNAP | build-retry-prompt PROMPT RAW ERR | validate RAW SNAP | apply PLAN\n');
+  process.stderr.write('usage: pm-triage.mjs collect-open REPO | collect-closed REPO | collect-open-prs REPO | collect-decompose REPO ISSUE [EVENT] | precheck SNAP | build-prompt AGENTS PLAN INST SNAP | build-retry-prompt PROMPT RAW ERR | validate RAW SNAP | apply PLAN\n');
   return 2;
 }
 

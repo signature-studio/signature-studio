@@ -165,16 +165,25 @@ import {
   CLOSED_DEDUP_WINDOW,
   HIGH_TITLE_DUP_THRESHOLD,
   MAX_DECOMPOSE_PER_ISSUE,
+  MAX_GITHUB_ISSUE_BODY_CHARS,
   MAX_INSTRUCTIONS_CHARS,
   MAX_ISSUES_PER_DECOMPOSE,
   MAX_ISSUES_PER_RUN,
   MAX_PLAN_CHARS,
+  MAX_SPLITS_PER_RUN,
+  MAX_UNBLOCKS_PER_RUN,
   MIN_E2E_UNCOVERED_FEATURES,
   PM_DECOMPOSED_MARKER_PREFIX,
   PM_MARKER,
+  PM_SPLIT_ABORTED_MARKER_PREFIX,
+  PM_SPLIT_ABORTED_RE,
+  PM_SPLIT_CHILD_MARKER_PREFIX,
+  PM_SPLIT_MARKER_PREFIX,
+  PM_UNBLOCKED_MARKER_PREFIX,
   SHARED_HOT_FILES,
   VALID_SIZES,
   addProjectItemIdempotent,
+  appendSplitMarkerToBody,
   applyPlan,
   attachLiveOpenBlockers,
   buildDecomposePrompt,
@@ -187,9 +196,13 @@ import {
   collectClosedIssues,
   collectDecomposeTarget,
   collectOpenIssues,
+  collectOpenPrs,
   collectTransitiveDependents,
   countPmDecomposedComments,
+  detectBacklogAlerts,
+  extractAbortedSplitTarget,
   extractPluginRunTargets,
+  extractPmDecomposedPrereqs,
   extractRawReferencedPaths,
   extractReferencedPaths,
   extractSingleAcceptCommand,
@@ -197,9 +210,9 @@ import {
   formatDecomposeComments,
   formatRecentMainCommits,
   hasActiveDecomposeRequest,
-  inferHotFileBlockers,
   inferHotFiles,
   isDecomposeRequestComment,
+  isSupersededSplitMonolith,
   issueSimilarity,
   mapOpenIssueNode,
   mapOpenIssuePages,
@@ -1577,9 +1590,9 @@ test('llm-review: string-aware extractJsonBlock handles backticks/braces/arrays 
   assert.equal(validateReviewVerdict(parsedFencedBackticks).verdict, 'APPROVE');
 
   // 2. Single-line fence and pm-triage ```accept payload compatibility
-  const singleLineFenced = '```json {"action":"create","reason":"ok","issues":[{"title":"Add MIDI input","size":"M","body":"Goal\\n```accept\\nnpm test\\n```"}]}```';
+  const singleLineFenced = '```json {"action":"apply","reason":"ok","issues":[{"title":"Add MIDI input","size":"M","body":"Goal\\n```accept\\nnpm test\\n```"}]}```';
   const parsedSingleLine = extractJsonBlock(singleLineFenced);
-  assert.equal(parsedSingleLine?.action, 'create');
+  assert.equal(parsedSingleLine?.action, 'apply');
   assert.match(parsedSingleLine?.issues?.[0]?.body ?? '', /```accept/);
 
   // 3. Unfenced JSON object surrounded by prose ${{ ... }} / {bar}
@@ -2028,7 +2041,7 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
 
   const overRunCap = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Exceed per-run sanity cap',
       issues: Array.from({ length: MAX_ISSUES_PER_RUN + 1 }, (_, i) => ({
         title: `Unique roadmap batch item ${i + 1}`,
@@ -2044,7 +2057,7 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
   const validBody = '## 目的\nテスト用タスク。\n\n```accept\nnpm test --prefix app\n```';
   const dup = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Next roadmap task',
       issues: [{ title: 'FLEX_x64.dll の lift と組み込みシンセ統合', size: 'L', body: validBody }],
     },
@@ -2058,7 +2071,7 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
 
   const good = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Next unaddressed milestone',
       issues: [{ title: 'MIDI キーボード WebMIDI 入出力の統合対応', size: 'L', blocked_by: [1599, 9999], body: validBody }],
     },
@@ -2068,7 +2081,7 @@ test('pm-triage: enforces budget caps, duplicate suppression, autonomous Ready/B
     },
   );
   assert.equal(good.ok, true);
-  assert.equal(good.action, 'create');
+  assert.equal(good.action, 'apply');
   assert.equal(good.issues.length, 1);
   assert.equal(good.issues[0].status, undefined);
   assert.equal(good.issues[0].type, 'Task');
@@ -2239,7 +2252,7 @@ if (endpoint === 'graphql') {
   // L-104: reject retired FL identifiers in title/body/accept while allowing legitimate guest/plugin names with ss-Oz
   const retiredAccept = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Bundle check task',
       issues: [{ title: 'Verify extracted bundle layout for built-in plugins', size: 'M', body: '## Goal\nCheck\n```accept\nnode tools/e2e/run.mjs --scenarios smoke --bundle "$PWD/lift/out-app/bundle/raw/fl-Oz"\n```' }],
     },
@@ -2250,7 +2263,7 @@ if (endpoint === 'graphql') {
 
   const retiredTitle = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Build task',
       issues: [{ title: 'Update fl-engine pipeline with fe-build wrapper', size: 'M', body: validBody }],
     },
@@ -2261,7 +2274,7 @@ if (endpoint === 'graphql') {
 
   const guestAllowlistedOk = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Guest plugin task',
       issues: [{
         title: 'Builtin plugins fl-keys fl-slayer fruity-scratcher parity',
@@ -2276,7 +2289,7 @@ if (endpoint === 'graphql') {
   // Per-issue L-104 filtering: drop offending issue and keep valid sibling issues
   const mixedLegacyAndValid = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Mixed issues',
       issues: [
         { title: 'Update fl-engine pipeline with fe-build wrapper', size: 'M', body: validBody },
@@ -2323,7 +2336,7 @@ if (endpoint === 'graphql') {
 
   const echoedPlaceholder = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Placeholder leak',
       issues: [{ title: 'Check [retired-legacy-name] layout', size: 'M', body: validBody }],
     },
@@ -2399,7 +2412,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   // Identical or near-identical (>= 0.85) titles without disjoint wave ordinals MUST stay blocked even with disjoint paths & accept
   const identicalTitleDisjointBody = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Re-filing identical title with different body paths and accept',
       issues: [{
         title: 'トップバーのコンテキストメニューを表示する',
@@ -2422,7 +2435,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 
   const jpParticleDup = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Re-filing Japanese task with changed particle',
       issues: [{ title: 'トップバーでコンテキストメニューを表示する', size: 'L', body: validBody }],
     },
@@ -2449,7 +2462,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 
   const rewordDup = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Reworded HiDPI task',
       issues: [{ title: 'HiDPI 対応により画面のぼやけを修正する', size: 'L', body: rewordBodyB }],
     },
@@ -2465,7 +2478,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   // Open PR title dedupe blocks filing work already covered by an open PR
   const openPrDup = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Duplicate of open PR',
       issues: [{ title: 'Implement WebMIDI clock sync support for external synths', size: 'M', body: validBody }],
     },
@@ -2497,7 +2510,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   assert.deepEqual(extractWaveOrdinals('Wave 1 builtin plugins'), [1]);
   const wave2GenAllowed = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Next sequential C-4 generators wave after #1604 closes',
       issues: [{
         title: '内蔵インストゥルメント第 2 段 16 件の 1 プラグイン 1 wasm 化',
@@ -2519,7 +2532,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 
   const wave2FxAllowed = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Next sequential C-4 effects wave after #1605 closes',
       issues: [{
         title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化',
@@ -2542,7 +2555,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   // Re-filing the SAME wave ordinal (Wave 2 vs Wave 2) is still blocked as duplicate
   const sameWaveDup = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Duplicate Wave 2 filing',
       issues: [{ title: '内蔵エフェクト第 2 段 16 件を 1 プラグイン 1 wasm 化する', size: 'XL', body: validBody }],
     },
@@ -2558,7 +2571,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   // Spurious '第 2 段' / 'Wave 2' appended to a non-wave title is rejected even when body paths differ or are empty
   const spuriousWaveEmpty = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Spurious wave label on existing feature',
       issues: [{ title: 'C-6 トップバーのコンテキストメニュー実装 第 2 段', size: 'M', body: validBody }],
     },
@@ -2573,7 +2586,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 
   const spuriousWaveDisjointPath = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Spurious wave label with different paths',
       issues: [{
         title: 'C-6 トップバーのコンテキストメニュー実装 第 2 段',
@@ -2598,7 +2611,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   assert.ok(HIGH_TITLE_DUP_THRESHOLD >= 0.8 && HIGH_TITLE_DUP_THRESHOLD <= 0.85);
   const nearIdenticalTitleDisjointTargets = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Near-identical Japanese title re-filing with different paths and accept',
       issues: [{
         title: 'トップバーのコンテキストメニューを表示させる',
@@ -2622,7 +2635,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   // Distinct named plugins/subjects targeting completely disjoint files and accept commands are NOT blocked (e.g. Flanger vs Flangus, EQ vs EQ 2)
   const disjointTargetAllowed = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Distinct target module with similar phrasing',
       issues: [{
         title: 'Fruity Flangus を 1 プラグイン 1 wasm 化する',
@@ -2644,7 +2657,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 
   const distinctVersionAllowed = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Distinct versioned plugin (Parametric EQ vs Parametric EQ 2)',
       issues: [{
         title: 'Fruity Parametric EQ 2 を 1 プラグイン 1 wasm 化する',
@@ -2667,7 +2680,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   // Per-issue duplicate filtering drops only the duplicate sibling while keeping a valid sibling issue
   const mixedDupAndValid = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Mixed duplicate and valid sibling',
       issues: [
         { title: 'トップバーでコンテキストメニューを表示する', size: 'M', body: validBody },
@@ -2698,7 +2711,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 
   const hitAt100 = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Matches 100th closed issue',
       issues: [{ title: 'ピアノロールでコード進行生成機能を安定化する', size: 'L', body: validBody }],
     },
@@ -2709,7 +2722,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
 
   const outsideAt101 = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Matches 101st closed issue outside 100-issue window',
       issues: [{ title: 'サンプルブラウザの波形プレビュー描画を高速化する', size: 'L', body: validBody }],
     },
@@ -2721,7 +2734,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   assert.deepEqual(VALID_SIZES, ['S', 'M', 'L', 'XL']);
   const xsRejected = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Too granular',
       issues: [{ title: '小さなラベル文言を修正するだけのタスク', size: 'XS', body: validBody }],
     },
@@ -2732,7 +2745,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   for (const okSize of ['S', 'M', 'L', 'XL']) {
     const okPlan = validatePmPlan(
       {
-        action: 'create',
+        action: 'apply',
         reason: `Valid ${okSize} task`,
         issues: [{ title: `Channel Rack 切替時のクラッシュを修正する (${okSize})`, size: okSize, body: validBody }],
       },
@@ -2784,7 +2797,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
     assert.equal(validateAcceptCommand(badCmd).ok, false, `expected trivial accept rejection for: ${badCmd}`);
     const planRes = validatePmPlan(
       {
-        action: 'create',
+        action: 'apply',
         reason: 'Trivial accept attempt',
         issues: [{ title: '新しい MIDI ルーティング機能を実装する', size: 'M', body: `## Goal\nTest\n\`\`\`accept\n${badCmd}\n\`\`\`` }],
       },
@@ -2841,7 +2854,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   const resManyOpen = applyPlan(
     'signature-studio/signature-studio',
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Two independent issues with 25 already open',
       issues: [
         { title: 'WebMIDI デバイス入出力の統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
@@ -2889,7 +2902,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   const resRunCap = applyPlan(
     'signature-studio/signature-studio',
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Oversized plan with 21 unique issues + 1 live duplicate',
       issues: [
         { title: 'トップバーでコンテキストメニューを表示する', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` },
@@ -2915,7 +2928,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   const resPrDup = applyPlan(
     'signature-studio/signature-studio',
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Concurrent PR already opened for same feature',
       issues: [{ title: 'オーディオ書き出しで FLAC エンコーダ統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` }],
     },
@@ -2937,7 +2950,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   const resClosedDup = applyPlan(
     'signature-studio/signature-studio',
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Issue created and closed between pm-plan and pm-apply',
       issues: [{ title: 'オーディオ書き出しで FLAC エンコーダ統合対応を行う', type: 'Task', size: 'L', blocked_by: [], body: `${validBody}\n\n${PM_MARKER}` }],
     },
@@ -2955,7 +2968,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   assert.equal(resClosedDup.skipped?.length, 1);
   assert.match(resClosedDup.skipped[0].reason, /live duplicate/);
 
-  // 7. Proactive file-overlap serialization hints & prompt instructions
+  // 7. Read-only hot-file visibility hints (Non-Goals stripped) & L-121 explicit-prerequisite-only discipline (ZERO automatic hot-file blocking)
   assert.deepEqual(extractReferencedPaths('Edit app/src/engine/{worker,render-worker,desk-gl}.ts and lift/runtime/ss_desk.c.'), [
     'app/src/engine/desk-gl.ts',
     'app/src/engine/render-worker.ts',
@@ -2969,20 +2982,22 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
     body: 'Touches app/src/engine/worker.ts, lift/runtime/ss_thread.c, and lift/crates/ss-build/src/plugins.rs',
   });
   assert.deepEqual(multiHot.hotFiles, ['worker.ts', 'ss_thread.c', 'plugins.rs']);
+  const nonGoalsHot = inferHotFiles({
+    title: 'Small standalone fix',
+    body: '## 対象\n- app/src/ui/desktop.ts\n## 非目標と不変条件\n- 共有ホットファイル（worker.ts・render-worker.ts・desk-gl.ts・ss_thread.c・ss_desk.c・plugins.rs）には触れない',
+  });
+  assert.deepEqual(nonGoalsHot.hotFiles, [], 'inferHotFiles must strip Non-Goals sections before matching SHARED_HOT_FILES (L-121)');
 
-  // Deterministic hot-file blocked_by auto-attachment in validatePmPlan() and applyPlan()
   const hotOpenIssues = [
     { number: 1609, title: 'P3 Audio zero underruns', body: 'Touches app/src/engine/worker.ts and lift/runtime/ss_thread.c' },
     { number: 1599, title: 'FLEX integration', body: 'Touches lift/crates/ss-build/src/plugins.rs' },
   ];
-  assert.deepEqual(
-    inferHotFileBlockers({ title: 'Audio worker tuning', body: 'Edit app/src/engine/worker.ts' }, hotOpenIssues),
-    [1609],
-  );
-  const autoBlockedPlan = validatePmPlan(
+
+  // L-121 supersedes L-117 automatic hot-file blocking: validatePmPlan() & applyPlan() NEVER auto-attach hot-file blockers
+  const noAutoBlockPlan = validatePmPlan(
     {
-      action: 'create',
-      reason: 'Touches shared worker.ts without listing blocked_by',
+      action: 'apply',
+      reason: 'Touches shared worker.ts without technical prerequisite (Merge Queue/clean_merge handles overlap per L-121)',
       issues: [{
         title: '音声リングバッファの計測トレースを worker.ts へ統合する',
         size: 'L',
@@ -2992,23 +3007,24 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
     },
     { openIssues: hotOpenIssues, closedIssues: [], nowMs },
   );
-  assert.equal(autoBlockedPlan.ok, true);
-  assert.deepEqual(autoBlockedPlan.issues[0].blocked_by, [1609]);
+  assert.equal(noAutoBlockPlan.ok, true);
+  assert.deepEqual(noAutoBlockPlan.issues[0].blocked_by, [], 'L-121 must NOT auto-attach hot-file blockers');
 
-  // applyPlan() also serializes same-run sibling tasks sharing a hot file (task #2 blocked by task #1 -> Backlog)
+  // Same-run sibling tasks sharing desk-gl.ts stay Ready unless explicit blocked_by_local is declared
   let nextHotNum = 1950;
   const attachedHotDeps = [];
   const resHotSibling = applyPlan(
     'signature-studio/signature-studio',
     {
-      action: 'create',
-      reason: 'Two sibling tasks both touching desk-gl.ts',
+      action: 'apply',
+      reason: 'Two sibling top-level tasks both touching desk-gl.ts stay Ready under L-121 without explicit blocked_by_local',
       issues: [
         {
           title: 'WebGL2 テクスチャアップロード統計の計測を追加する',
           type: 'Task',
           size: 'M',
           blocked_by: [],
+          blocked_by_local: [],
           body: `## 対象\n- app/src/engine/desk-gl.ts\n\`\`\`accept\nnode --test app/test/unit/desk-gl.test.ts\n\`\`\`\n\n${PM_MARKER}`,
         },
         {
@@ -3016,6 +3032,7 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
           type: 'Task',
           size: 'M',
           blocked_by: [],
+          blocked_by_local: [],
           body: `## 対象\n- app/src/engine/desk-gl.ts\n\`\`\`accept\nnode tools/e2e/run.mjs --scenarios regression/r01-hidpi-edge-and-text\n\`\`\`\n\n${PM_MARKER}`,
         },
       ],
@@ -3036,8 +3053,8 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   );
   assert.equal(resHotSibling.applied.length, 2);
   assert.equal(resHotSibling.applied[0].status, 'Ready');
-  assert.equal(resHotSibling.applied[1].status, 'Backlog');
-  assert.deepEqual(attachedHotDeps, [{ issueNum: 1952, blockerId: 91951 }]);
+  assert.equal(resHotSibling.applied[1].status, 'Ready');
+  assert.deepEqual(attachedHotDeps, []);
 
   const hotPrompt = buildPmPrompt({
     snapshot: {
@@ -3053,8 +3070,9 @@ test('pm-triage anti-divergence: Japanese n-gram dedupe, 100-closed window, open
   assert.match(hotPrompt, /#1599: FLEX integration \[hot files: plugins\.rs\]/);
   assert.match(hotPrompt, /#1901: Closed item 100/);
   assert.match(hotPrompt, /set -o pipefail/);
-  assert.match(hotPrompt, /Proactive file-overlap serialization/);
-  assert.match(hotPrompt, /blocked_by/);
+  assert.match(hotPrompt, /Explicit technical prerequisites ONLY \(L-121 supersedes L-117/);
+  assert.match(hotPrompt, /Backlog Health Audit \(Action Required\)/);
+  assert.match(hotPrompt, /blocked_by_local/);
   for (const f of SHARED_HOT_FILES) {
     assert.ok(hotPrompt.includes(`\`${f}\``), `buildPmPrompt must list shared hot file ${f}`);
   }
@@ -3156,7 +3174,7 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
 
   const twoIssuesRes = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Two prereqs',
       issues: [
         { title: 'VFS シードファイル 1024 件上限を動的配列へ拡張する', size: 'L', body: validPathBody },
@@ -3170,7 +3188,7 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
 
   const hallucinatedRes = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Prereq with fake path',
       issues: [{
         title: 'VFS シードファイル 1024 件上限を動的配列へ拡張する',
@@ -3197,7 +3215,7 @@ test('pm-triage L-115/L-117 event-driven non-halting decompose-request: caps, an
   ];
   const validDecomp = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Verified 1024 seed-file limit blocks #1605',
       issues: [{ title: 'VFS シードファイル 1024 件上限を動的配列へ拡張する', size: 'L', blocked_by: [1605, 1604], body: prereqBody }],
     },
@@ -3394,9 +3412,10 @@ test('pm-triage queue-aware collect-open, L-117 uncapped open queue (zero circui
   assert.match(queuePrompt, /#1604: Generators wave 1 \[BLOCKED by #1599\]/);
   assert.match(queuePrompt, /Actively parallelize disjoint milestones \(L-117\)/);
   assert.match(queuePrompt, /pm-work\/issue-drafts\/` or `pm-work\/findings\/`/);
-  assert.match(queuePrompt, /MUST NOT mention `plugins\.rs`/);
+  assert.match(queuePrompt, /Explicit technical prerequisites ONLY/);
+  assert.match(queuePrompt, /STALE_BLOCKED/);
 
-  // 5. validateReferencedRepoPaths runs in normal create mode too: rejects hallucinated paths, accepts existing files & planned lift/plugins/<slug>/plugin.tsv
+  // 5. validateReferencedRepoPaths runs in normal apply mode too: rejects hallucinated paths, accepts existing files & planned lift/plugins/<slug>/plugin.tsv
   assert.equal(
     validateReferencedRepoPaths({ title: 'No paths', body: 'Synthetic task without paths' }, repo, { requireAtLeastOne: false }).ok,
     true,
@@ -3427,8 +3446,8 @@ test('pm-triage queue-aware collect-open, L-117 uncapped open queue (zero circui
   );
   const normalHallucinated = validatePmPlan(
     {
-      action: 'create',
-      reason: 'Hallucinated path in normal create mode',
+      action: 'apply',
+      reason: 'Hallucinated path in normal apply mode',
       issues: [{
         title: '架空ディレクトリを参照する異常タスク',
         size: 'M',
@@ -3442,7 +3461,7 @@ test('pm-triage queue-aware collect-open, L-117 uncapped open queue (zero circui
 
   const normalPlannedPlugin = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Valid Wave 2 Effects task',
       issues: [{
         title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化（Fruity dB Meter〜Transient Processor）',
@@ -3455,11 +3474,11 @@ test('pm-triage queue-aware collect-open, L-117 uncapped open queue (zero circui
   assert.equal(normalPlannedPlugin.ok, true);
   assert.deepEqual(normalPlannedPlugin.issues[0].blocked_by, [], 'disjoint plugin.tsv batch without plugins.rs mention must stay unblocked (Ready)');
 
-  // applyPlan also enforces create-mode repo path validation live
+  // applyPlan also enforces repo path validation live
   const applyHallucinated = applyPlan(
     'signature-studio/signature-studio',
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Hallucinated path in applyPlan',
       issues: [{
         title: '架空ディレクトリを参照する異常タスク',
@@ -7406,7 +7425,7 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   const nowMs = Date.parse('2026-12-05T00:00:00Z');
   const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN }, bridgeUser = { type: 'Bot', login: BRIDGE_BOT_LOGIN }, humanUser = { type: 'User', login: 'pycabbage' };
 
-  const retryPrompt = buildRetryPrompt({ originalPrompt: 'Original PM prompt', priorOutput: '{"action":"create"}', validationError: 'retired legacy naming' });
+  const retryPrompt = buildRetryPrompt({ originalPrompt: 'Original PM prompt', priorOutput: '{"action":"apply"}', validationError: 'retired legacy naming' });
   assert.match(retryPrompt, /Corrective Retry \(Attempt 2 of 2[\s\S]*retired legacy naming/);
 
   const substantiveBreaker = { user: workerUser, created_at: '2026-12-04T23:00:00Z', body: `${DECOMPOSE_REQUEST_MARKER} go` };
@@ -7423,11 +7442,13 @@ test('Wave 2A P0-5, P0-6, P1-1, P1-2: select-and-route fallback report, pm-triag
   assert.match(buildPmPrompt({ snapshot: { openIssues: starvedBoard, closedIssues: [], openPrs: [], decomposeTarget: subTarget } }), /Queue starvation fallback/);
 
   const unblockedIssue = { title: '内蔵エフェクト第 2 段 16 件の 1 プラグイン 1 wasm 化（Fruity dB Meter〜Transient Processor）', size: 'XL', blocked_by: [], body: '## 対象\n- lift/plugins/gross-beat/plugin.tsv\n- inputs/plugin-classes.tsv\n```accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" gross-beat\n```' };
-  const hotCollideIssue = { title: '内蔵エフェクト第 2 段 16 件の登録テーブル拡張タスク', size: 'L', blocked_by: [], body: '## 対象\n- lift/crates/ss-build/src/plugins.rs\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```' };
-  const validRep = validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Sub starvation fallback', issues: [unblockedIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs });
+  const unblockedHotFileIssue = { title: '内蔵エフェクト第 2 段 16 件の登録テーブル拡張タスク', size: 'L', blocked_by: [], body: '## 対象\n- lift/crates/ss-build/src/plugins.rs\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```' };
+  const explicitBlockedIssue = { ...unblockedHotFileIssue, blocked_by: [1599] };
+  const validRep = validatePmPlan({ action: 'apply', mode: 'replenish', reason: 'Sub starvation fallback', issues: [unblockedIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs });
   assert.deepEqual([validRep.ok, validRep.mode, validRep.issues.length], [true, 'replenish', 1]);
-  assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Hot collide', issues: [hotCollideIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
-  assert.equal(validatePmPlan({ action: 'create', mode: 'replenish', reason: 'Not starved', issues: [unblockedIssue] }, { openIssues: nonStarvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
+  assert.equal(validatePmPlan({ action: 'apply', mode: 'replenish', reason: 'Unblocked hot-file task allowed under L-121', issues: [unblockedHotFileIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, true);
+  assert.equal(validatePmPlan({ action: 'apply', mode: 'replenish', reason: 'Explicitly blocked', issues: [explicitBlockedIssue] }, { openIssues: starvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
+  assert.equal(validatePmPlan({ action: 'apply', mode: 'replenish', reason: 'Not starved', issues: [unblockedIssue] }, { openIssues: nonStarvedBoard, decomposeTarget: subTarget, repoRoot: repo, nowMs }).ok, false);
 
   const mockProject = () => ({ id: 'PVT_3', fields: { nodes: [{ id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] }, { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) }] } });
   const baseDeps = { triggerEvent: 'issue_comment', triggerIssueNum: '1599', repoRoot: repo, fetchClosedIssues: () => [], fetchOpenPrs: () => [], fetchProject: mockProject, fetchIssue: () => ({ number: 1599, node_id: 'I_1599', title: subTarget.title, body: subTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }), fetchIssueComments: () => [substantiveBreaker], fetchIssueBlockers: () => [], fetchIssueBlocking: () => [] };
@@ -8327,7 +8348,7 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
     const plugAccept = '\n```accept\ncargo test --locked --manifest-path lift/Cargo.toml -p ss-build\n```';
     const checkPlan = (title, body, size = 'M', extra = {}, accept = covAccept) =>
       validatePmPlan(
-        { action: 'create', reason: 'L-118 test', issues: [{ title, size, body: `${body}${accept}` }] },
+        { action: 'apply', reason: 'L-118 test', issues: [{ title, size, body: `${body}${accept}` }] },
         { openIssues: [], closedIssues: [], repoRoot: tmpRepo, ...extra },
       );
 
@@ -8343,14 +8364,12 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
       '- windows/op/move・windows/op/resize・windows/op/close・windows/op/f12 は対象外。',
       '- 画素を JS へコピーする API を app/src/ に足さない（L-107）。',
     ].join('\n');
-    for (const mode of ['create', 'replenish', 'decompose']) {
-      const r = validateL037Granularity(
-        { title: 'E2E 網羅: ウィンドウの最小化と最大化を、窓の表（矩形）で確かめる', body: `${issue1675Body}${covAccept}` },
-        { repoRoot: tmpRepo },
-      );
-      assert.equal(r.ok, false, `Check A must reject #1675 in mode=${mode}`);
-      assert.match(r.reason, /bookkeeping|not covered/i);
-    }
+    const r1675 = validateL037Granularity(
+      { title: 'E2E 網羅: ウィンドウの最小化と最大化を、窓の表（矩形）で確かめる', body: `${issue1675Body}${covAccept}` },
+      { repoRoot: tmpRepo },
+    );
+    assert.equal(r1675.ok, false, 'Check A must reject #1675');
+    assert.match(r1675.reason, /bookkeeping|not covered/i);
     assert.equal(
       validateL037Granularity(
         {
@@ -8590,24 +8609,22 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
       false,
       'coverage-titled 1-row E2E task citing app/src/main.ts must NOT bypass Check B',
     );
-    for (const mode of ['create', 'replenish', 'decompose']) {
-      assert.equal(
-        validateL037Granularity(
-          { title: 'E2E 網羅: Mixer 全 5 項目を確認する', body: `tools/e2e/features/windows.tsv の windows/mixer/* を追加する。${covAccept}` },
-          { repoRoot: tmpRepo },
-        ).ok,
-        false,
-        `Check C rejects "を確認する" suffix uniformly across all modes (mode=${mode})`,
-      );
-      assert.equal(
-        validateL037Granularity(
-          { title: 'E2E 網羅: Mixer の 5 項目をシナリオで確かめる', body: `tools/e2e/features/windows.tsv の windows/mixer/* を追加する。${covAccept}` },
-          { repoRoot: tmpRepo },
-        ).ok,
-        true,
-        `Whole-area "を確かめる" E2E task passes uniformly across all modes (mode=${mode})`,
-      );
-    }
+    assert.equal(
+      validateL037Granularity(
+        { title: 'E2E 網羅: Mixer 全 5 項目を確認する', body: `tools/e2e/features/windows.tsv の windows/mixer/* を追加する。${covAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      false,
+      'Check C rejects "を確認する" suffix',
+    );
+    assert.equal(
+      validateL037Granularity(
+        { title: 'E2E 網羅: Mixer の 5 項目をシナリオで確かめる', body: `tools/e2e/features/windows.tsv の windows/mixer/* を追加する。${covAccept}` },
+        { repoRoot: tmpRepo },
+      ).ok,
+      true,
+      'Whole-area "を確かめる" E2E task passes Check C',
+    );
     const missingFeatRepo = fs.mkdtempSync(path.join(repo, '.tmp-pm-l118-nofeat-'));
     try {
       const fc = validateL037Granularity(
@@ -8774,7 +8791,7 @@ test('Wave 8 (L-118): honest S/M/L/XL sizing and mechanical anti-XS-busywork + a
         applyPlan(
           'signature-studio/signature-studio',
           {
-            action: 'create',
+            action: 'apply',
             reason: 'L-118 S fail-closed check',
             issues: [
               {
@@ -8997,7 +9014,7 @@ test('Wave 9A: llm-review 2000-char safe trim, contextual diff fallback, prior o
   const dupTitle = '内蔵エフェクト Frequency Splitter の間接呼び出しクラッシュを修正する';
   const dupBody = 'app/src/main.ts と lift/plugins/sytrus/plugin.tsv を参考に修正する。\n```accept\nnpm --prefix app run build\n```';
   const notPlannedVerbatimBlock = validatePmPlan(
-    { action: 'create', reason: 'verbatim rejected retry', issues: [{ title: dupTitle, size: 'M', body: dupBody }] },
+    { action: 'apply', reason: 'verbatim rejected retry', issues: [{ title: dupTitle, size: 'M', body: dupBody }] },
     {
       openIssues: [],
       openPrs: [],
@@ -9008,7 +9025,7 @@ test('Wave 9A: llm-review 2000-char safe trim, contextual diff fallback, prior o
   assert.equal(notPlannedVerbatimBlock.ok, false, 'verbatim NOT_PLANNED duplicate must still be deduplicated to prevent human-rejected re-filing loops');
 
   const scopedNewAfterOldNotPlanned = validatePmPlan(
-    { action: 'create', reason: 'scoped plan.md milestone', issues: [{ title: dupTitle, size: 'M', body: dupBody }] },
+    { action: 'apply', reason: 'scoped plan.md milestone', issues: [{ title: dupTitle, size: 'M', body: dupBody }] },
     {
       openIssues: [],
       openPrs: [],
@@ -9026,7 +9043,7 @@ test('Wave 9A: llm-review 2000-char safe trim, contextual diff fallback, prior o
   assert.equal(scopedNewAfterOldNotPlanned.ok, true, 'distinct concrete plan.md task after old NOT_PLANNED ticket must be allowed');
 
   const completedBlock = validatePmPlan(
-    { action: 'create', reason: 'dup completed', issues: [{ title: dupTitle, size: 'M', body: dupBody }] },
+    { action: 'apply', reason: 'dup completed', issues: [{ title: dupTitle, size: 'M', body: dupBody }] },
     {
       openIssues: [],
       openPrs: [],
@@ -9038,7 +9055,7 @@ test('Wave 9A: llm-review 2000-char safe trim, contextual diff fallback, prior o
 
   const skippedNotPlannedLive = applyPlan(
     'signature-studio/signature-studio',
-    { action: 'create', reason: 'apply verbatim rejected', issues: [{ title: dupTitle, type: 'Task', size: 'M', body: dupBody, blocked_by: [] }] },
+    { action: 'apply', reason: 'apply verbatim rejected', issues: [{ title: dupTitle, type: 'Task', size: 'M', body: dupBody, blocked_by: [] }] },
     {
       repoRoot: repo,
       fetchOpenIssues: () => [],
@@ -9256,7 +9273,7 @@ test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope 
 
   const bothAllowed = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'File remaining single-plugin G4 instruments',
       issues: [candMobile, candMobileRack],
     },
@@ -9272,7 +9289,7 @@ test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope 
   assert.equal(issueSimilarity({ title: closedBatch1466.title, body: closedBatch1466.body }, closedBatch1466).isDuplicate, true);
   const rewordBatchRefile = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Reworded re-filing of rejected batch #1466',
       issues: [{
         title: '内蔵インストゥルメント 4: FL Keys・FL Slayer・FL Studio Mobile を、1 プラグイン 1 wasm で起動後に届ける',
@@ -9292,7 +9309,7 @@ test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope 
   assert.equal(issueSimilarity(candMobile, modernRejectedBatch).isDuplicate, true);
   const againstModernRejectedBatch = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Attempt to re-file one plugin from modern human-rejected NOT_PLANNED batch',
       issues: [candMobile],
     },
@@ -9313,7 +9330,7 @@ test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope 
   };
   const singleRefile = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Attempt to re-file human-rejected single plugin',
       issues: [candMobile],
     },
@@ -9328,7 +9345,7 @@ test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope 
   // Negative 3: Filing single-plugin FL Studio Mobile against an OPEN or COMPLETED batch #1466 MUST STILL be rejected
   const againstOpenBatch = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Duplicate of open batch',
       issues: [candMobile],
     },
@@ -9342,7 +9359,7 @@ test('Wave 10: pm-triage plugin-run target dedupe allows single-plugin re-scope 
 
   const againstCompletedBatch = validatePmPlan(
     {
-      action: 'create',
+      action: 'apply',
       reason: 'Duplicate of completed batch',
       issues: [candMobile],
     },
@@ -10782,4 +10799,2750 @@ test('Wave 22 (L-119): N2-D oc-pm approval supersedes stale review failures, N4-
   } finally {
     fs.rmSync(tmpMint, { recursive: true, force: true });
   }
+});
+
+test('Wave 24 (L-121): canonical action=apply|noop, zero inferHotFileBlockers, trusted Task unblocks & preflighted splits with inherited target blockers + drop_target_blockers + compensation, pm-decomposed prereq protection, blocked_by_local DAG, replacement-scoped split dedupe, collect-closed, and Backlog Health Audit', async () => {
+  // 1. Exports & canonical schema (zero 'create' shim, zero inferHotFileBlockers per L-121/L-103/L-108, zero dead isPrApprovedLive, extractPmDecomposedPrereqs exported)
+  const pmMod = await import('../tools/harness-v2/pm-triage.mjs');
+  assert.equal('inferHotFileBlockers' in pmMod, false, 'inferHotFileBlockers must be completely abolished (L-121/L-103/L-108)');
+  assert.equal('extractPmDecomposedPrereqs' in pmMod, true, 'extractPmDecomposedPrereqs must be exported');
+  assert.equal('isPrApprovedLive' in pmMod, false, 'dead isPrApprovedLive helper must be removed (L-103/L-108)');
+  assert.deepEqual(
+    [
+      PM_UNBLOCKED_MARKER_PREFIX,
+      PM_SPLIT_MARKER_PREFIX,
+      PM_SPLIT_CHILD_MARKER_PREFIX,
+      MAX_UNBLOCKS_PER_RUN,
+      MAX_SPLITS_PER_RUN,
+    ],
+    ['<!-- harness-v2:pm-unblocked', '<!-- harness-v2:pm-split', '<!-- harness-v2:pm-split-from', 15, 5],
+  );
+
+  const workerUser = { type: 'Bot', login: WORKER_BOT_LOGIN };
+  const humanUser = { type: 'User', login: 'pycabbage' };
+  const strangerUser = { type: 'User', login: 'stranger' };
+  const randomBotUser = { type: 'Bot', login: 'random-bot[bot]' };
+
+  const legacyCreate = validatePmPlan(
+    {
+      action: 'create',
+      reason: 'Legacy create must fail closed',
+      issues: [{ title: 'Legacy create action test task', size: 'M', body: 'app/src/main.ts\n```accept\nnpm test --prefix app\n```' }],
+    },
+    { openIssues: [], closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(legacyCreate.ok, false, 'action="create" must be rejected with zero backwards-compat shim');
+  assert.match(legacyCreate.error, /invalid action/);
+
+  const noopShape = validatePmPlan({ action: 'noop', reason: 'Nothing to do' }, { openIssues: [], closedIssues: [] });
+  assert.deepEqual(noopShape, { ok: true, action: 'noop', reason: 'Nothing to do', issues: [], unblocks: [], splits: [] });
+
+  const emptyApply = validatePmPlan(
+    { action: 'apply', reason: 'Empty apply', issues: [], unblocks: [], splits: [] },
+    { openIssues: [], closedIssues: [] },
+  );
+  assert.equal(emptyApply.ok, false);
+  assert.match(emptyApply.error, /at least one of issues, unblocks, or splits/);
+
+  // 2. inferHotFiles strips Non-Goals (#1725 regression) and acts strictly as a read-only visibility hint (L-121)
+  const issue1725 = {
+    number: 1725,
+    title: 'オーディオ UI のアイコン描画ずれを修正する',
+    body: [
+      '## 対象',
+      '- app/src/ui/desktop.ts',
+      '## 非目標と不変条件',
+      '- 共有ホットファイル（worker.ts・render-worker.ts・desk-gl.ts・ss_thread.c・ss_desk.c・plugins.rs）には触れない',
+    ].join('\n'),
+    trustedAuthor: true,
+    issueType: 'Task',
+    commentsCount: 0,
+    decomposedPrereqs: [],
+    openBlockers: [1597, 1598, 1599, 1604, 1605, 1609, 1610, 1723],
+    openBlocking: [],
+    blockedTruncated: false,
+  };
+  assert.deepEqual(inferHotFiles(issue1725).hotFiles, []);
+  assert.deepEqual(inferHotFiles(issue1725).referencedPaths, ['app/src/ui/desktop.ts']);
+
+  // 3. unblocks validation (trusted Task only, protected pm-decomposed prereq refusal, openBlockers vs blockedTruncated, rationale bounds & L-104)
+  const openBoard = [
+    issue1725,
+    {
+      number: 1598,
+      title: 'C-5 外部 VST3 プラグイン統合（Fruity Wrapper + Serum 2 / Vital / OTT）',
+      body: '## 対象\n- lift/runtime/ss_wall_wrp1.c\n- inputs/external-plugins.tsv',
+      trustedAuthor: true,
+      issueType: 'Task',
+      commentsCount: 0,
+      decomposedPrereqs: [],
+      openBlockers: [1599],
+      openBlocking: [1725],
+      blockedTruncated: false,
+    },
+    {
+      number: 1599,
+      title: 'FLEX_x64.dll の lift と組み込みシンセ統合',
+      body: '## 対象\n- lift/crates/ss-build/src/plugins.rs',
+      trustedAuthor: true,
+      issueType: 'Task',
+      commentsCount: 22,
+      decomposedPrereqs: [],
+      openBlockers: [],
+      openBlocking: [1598, 1725],
+      blockedTruncated: false,
+    },
+    {
+      number: 1730,
+      title: 'Truncated blockers test issue',
+      body: '## 対象\n- app/src/main.ts',
+      trustedAuthor: true,
+      issueType: 'Task',
+      commentsCount: 0,
+      decomposedPrereqs: [],
+      openBlockers: [1599],
+      blockedTruncated: true,
+    },
+  ];
+  assert.deepEqual(inferHotFiles(issue1725).hotFiles, []);
+
+  const validUnblockOnly = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Remove spurious hot-file blockers on #1725 and known blocker on truncated #1730',
+      unblocks: [
+        {
+          issue: 1725,
+          remove_blockers: [1599, 1598, 1598],
+          rationale: 'Issue #1725 only cites shared hot files in Non-Goals and has zero technical dependency on #1598/#1599.',
+        },
+        {
+          issue: 1730,
+          remove_blockers: [1599],
+          rationale: 'Blocker #1599 is visible in openBlockers of #1730 and unrelated to #1730.',
+        },
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(validUnblockOnly.ok, true, validUnblockOnly.error ?? '');
+  assert.deepEqual(validUnblockOnly.issues, []);
+  assert.deepEqual(validUnblockOnly.splits, []);
+  assert.deepEqual(validUnblockOnly.unblocks[0].remove_blockers, [1598, 1599]);
+  assert.deepEqual(validUnblockOnly.unblocks[1].remove_blockers, [1599]);
+
+  for (const [label, badUnblock, expectedRe] of [
+    ['closed-or-missing', [{ issue: 9999, remove_blockers: [1599], rationale: 'Missing issue rationale text ok' }], /not an open non-PR issue/],
+    ['duplicate-issue', [
+      { issue: 1725, remove_blockers: [1598], rationale: 'First unblock rationale text ok' },
+      { issue: 1725, remove_blockers: [1599], rationale: 'Second duplicate issue entry' },
+    ], /duplicate unblock target issue/],
+    ['empty-remove-blockers', [{ issue: 1725, remove_blockers: [], rationale: 'Empty remove_blockers list' }], /requires non-empty remove_blockers array/],
+    ['self-blocker', [{ issue: 1725, remove_blockers: [1725], rationale: 'Cannot unblock self reference' }], /cannot remove self/],
+    ['not-in-openBlockers', [{ issue: 1598, remove_blockers: [1609], rationale: 'Blocker #1609 is not currently attached to #1598' }], /not currently in openBlockers/],
+    ['truncated-unknown-blocker', [{ issue: 1730, remove_blockers: [1605], rationale: 'Blocker #1605 is absent from #1730 openBlockers even though blockedTruncated=true' }], /not currently in openBlockers/],
+    ['short-rationale', [{ issue: 1598, remove_blockers: [1599], rationale: 'too short' }], /rationale length out of bounds/],
+    ['legacy-rationale', [{ issue: 1598, remove_blockers: [1599], rationale: 'Uses retired fe-build name in rationale' }], /retired legacy naming/],
+    ['placeholder-rationale', [{ issue: 1598, remove_blockers: [1599], rationale: 'Echoes [retired-legacy-name] placeholder' }], /retired legacy naming/],
+  ]) {
+    const r = validatePmPlan({ action: 'apply', reason: `bad unblock ${label}`, unblocks: badUnblock }, { openIssues: openBoard, closedIssues: [] });
+    assert.equal(r.ok, false, `must reject invalid unblock (${label})`);
+    assert.match(r.error, expectedRe, `invalid unblock (${label}) error message`);
+  }
+
+  // Unblocks fail-closed on untrusted author, non-Task issueType, and protected pm-decomposed prereq
+  const untrustedOpenBoard = [
+    { ...issue1725, number: 1741, trustedAuthor: false },
+    { ...issue1725, number: 1742, trustedAuthor: undefined },
+    { ...issue1725, number: 1743, issueType: 'Feature' },
+    { ...issue1725, number: 1744, issueType: null },
+    { ...issue1725, number: 1745, decomposedPrereqs: [1599] },
+  ];
+  for (const [num, expectedRe] of [
+    [1741, /author is not trusted/],
+    [1742, /author is not trusted/],
+    [1743, /type is not Task/],
+    [1744, /type is not Task/],
+    [1745, /protected pm-decomposed prerequisite/],
+  ]) {
+    const r = validatePmPlan(
+      { action: 'apply', reason: `fail-closed unblock #${num}`, unblocks: [{ issue: num, remove_blockers: [1599], rationale: 'Attempting restricted unblock on guarded issue' }] },
+      { openIssues: untrustedOpenBoard, closedIssues: [] },
+    );
+    assert.equal(r.ok, false, `unblock #${num} must fail closed`);
+    assert.match(r.error, expectedRe);
+  }
+  assert.equal(
+    validatePmPlan(
+      { action: 'apply', reason: 'Unblocking unrelated #1598 while leaving protected #1599 intact', unblocks: [{ issue: 1745, remove_blockers: [1598], rationale: 'Only #1599 is a pm-decomposed prereq; #1598 is spurious' }] },
+      { openIssues: untrustedOpenBoard, closedIssues: [] },
+    ).ok,
+    true,
+  );
+
+  // Exceeding MAX_UNBLOCKS_PER_RUN (15) is rejected
+  const sixteenOpen = Array.from({ length: 16 }, (_, i) => ({
+    number: 2100 + i,
+    title: `Blocked ${i}`,
+    body: '',
+    trustedAuthor: true,
+    issueType: 'Task',
+    openBlockers: [1599],
+    blockedTruncated: false,
+  }));
+  const overUnblockCap = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Exceed MAX_UNBLOCKS_PER_RUN',
+      unblocks: sixteenOpen.map((o) => ({ issue: o.number, remove_blockers: [1599], rationale: 'Spurious hot-file blocker removal rationale' })),
+    },
+    { openIssues: [...sixteenOpen, openBoard[2]], closedIssues: [] },
+  );
+  assert.equal(overUnblockCap.ok, false);
+  assert.match(overUnblockCap.error, /exceeds limit \(15\)/);
+
+  // 4. splits validation (C-5 #1598 staged DAG, target blocker inheritance + drop_target_blockers + pm-decomposed protection, blockedTruncated refusal, ANY open PR refusal, trusted Task guard, anti-churn guard, <2 replacements, >MAX_SPLITS_PER_RUN, blocked_by_local bounds, combined cap)
+  const mkRep = (title, filePath, size = 'M', extras = {}) => ({
+    title,
+    size,
+    blocked_by: extras.blocked_by ?? [],
+    ...(extras.blocked_by_local !== undefined ? { blocked_by_local: extras.blocked_by_local } : {}),
+    body: [
+      `## 目的\n${title}`,
+      `## 対象\n- ${filePath}`,
+      ...(extras.nonGoals ? [`## 非目標と不変条件\n- ${extras.nonGoals}`] : []),
+      '```accept',
+      extras.accept ?? 'npm --prefix app run build',
+      '```',
+    ].join('\n\n'),
+  });
+
+  // Stage 1 Fruity Wrapper touches ss_wall_wrp1.c + plugins.rs; with drop_target_blockers: [1599] and L-121 zero hot-file auto-blocking, Stage 1 enters Ready immediately!
+  const c5Stage1 = mkRep(
+    'Fruity Wrapper_x64.dll の lift と VST3 ホスト境界基盤を統合する',
+    'lift/runtime/ss_wall_wrp1.c',
+    'L',
+    {
+      blocked_by: [1598],
+      nonGoals: 'lift/crates/ss-build/src/plugins.rs には触れない',
+      accept: 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+    },
+  );
+  const c5Serum2 = mkRep(
+    '外部 VST3 プラグイン Serum 2 を Channel Rack へ統合し E2E で検証する',
+    'inputs/external-plugins.tsv',
+    'M',
+    { blocked_by: [], blocked_by_local: [0], accept: 'node --test spec/harness-v2.test.mjs' },
+  );
+  const c5Vital = mkRep(
+    '外部 VST3 プラグイン Vital を Channel Rack へ統合し E2E で検証する',
+    'inputs/external-plugins.tsv',
+    'M',
+    { blocked_by: [], blocked_by_local: [0], accept: 'npm --prefix app run build' },
+  );
+  const validSplitPlan = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split C-5 #1598 monolith into Fruity Wrapper foundation + parallel external VST3 tasks (dropping stale #1599) and unblock #1725',
+      unblocks: [
+        {
+          issue: 1725,
+          remove_blockers: [1598, 1599],
+          rationale: 'Non-Goals hot-file mentions caused spurious blocking on #1725.',
+        },
+      ],
+      splits: [
+        {
+          target_issue: 1598,
+          rationale: '#1598 combines Fruity Wrapper host bridge with Serum 2/Vital/OTT and sat blocked behind unrelated #1599 FLEX.',
+          drop_target_blockers: [1599],
+          replacements: [c5Stage1, c5Serum2, c5Vital],
+        },
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], openPrs: [], repoRoot: repo },
+  );
+  assert.equal(validSplitPlan.ok, true, validSplitPlan.error ?? '');
+  assert.equal(validSplitPlan.splits.length, 1);
+  assert.deepEqual(validSplitPlan.splits[0].drop_target_blockers, [1599]);
+  assert.equal(validSplitPlan.splits[0].replacements.length, 3);
+  assert.deepEqual(
+    validSplitPlan.splits[0].replacements[0].blocked_by,
+    [],
+    'explicit drop_target_blockers: [1599] drops stale #1599 and strips target_issue #1598 so Stage 1 enters Ready',
+  );
+  assert.deepEqual(validSplitPlan.splits[0].replacements[1].blocked_by_local, [0]);
+  assert.deepEqual(validSplitPlan.splits[0].replacements[2].blocked_by_local, [0]);
+  assert.ok(validSplitPlan.splits[0].replacements[0].body.includes(`${PM_SPLIT_CHILD_MARKER_PREFIX} #1598 -->`));
+  assert.ok(validSplitPlan.splits[0].replacements[0].body.includes(PM_MARKER));
+
+  // Target blocker inheritance: default split WITHOUT drop_target_blockers inherits target openBlockers (#1599) onto ALL replacements,
+  // AND even when a replacement touches plugins.rs directly, L-121 NEVER auto-attaches hot-file blockers beyond explicit/inherited edges!
+  const splitInheritsTargetBlocker = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Default split without drop_target_blockers must inherit open target blocker #1599',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before splitting #1598' }],
+      splits: [
+        {
+          target_issue: 1598,
+          rationale: 'Keep #1599 inherited onto replacements by default',
+          replacements: [
+            mkRep('Fruity Wrapper_x64.dll の登録処理を plugins.rs へ追加する', 'lift/crates/ss-build/src/plugins.rs', 'L'),
+            c5Serum2,
+          ],
+        },
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], openPrs: [], repoRoot: repo },
+  );
+  assert.equal(splitInheritsTargetBlocker.ok, true, splitInheritsTargetBlocker.error ?? '');
+  assert.deepEqual(splitInheritsTargetBlocker.splits[0].replacements[0].blocked_by, [1599]);
+  assert.deepEqual(splitInheritsTargetBlocker.splits[0].replacements[1].blocked_by, [1599]);
+
+  // Target with pm-decomposed prereq #1701 + stale #1599:
+  // - default split inherits [1599, 1701]
+  // - drop_target_blockers: [1599] drops stale #1599 while unconditionally inheriting #1701
+  // - drop_target_blockers: [1701] FAILS CLOSED
+  // - blockedTruncated: true FAILS CLOSED
+  const openBoardWithDecompPrereq = [
+    issue1725,
+    { ...openBoard[1], openBlockers: [1599, 1701], decomposedPrereqs: [1701] },
+    openBoard[2],
+    { number: 1701, title: 'Verified runtime prerequisite', body: 'lift/runtime/ss_desk.c', trustedAuthor: true, issueType: 'Task', openBlockers: [], openBlocking: [1598] },
+  ];
+  const splitKeepPrereqDropStale = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Drop stale #1599 while inheriting protected pm-decomposed prereq #1701',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before splitting #1598' }],
+      splits: [{ target_issue: 1598, rationale: 'Drop stale #1599 only', drop_target_blockers: [1599], replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: openBoardWithDecompPrereq, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(splitKeepPrereqDropStale.ok, true, splitKeepPrereqDropStale.error ?? '');
+  assert.deepEqual(splitKeepPrereqDropStale.splits[0].replacements[0].blocked_by, [1701]);
+  assert.deepEqual(splitKeepPrereqDropStale.splits[0].replacements[1].blocked_by, [1701]);
+
+  const splitDropProtectedPrereq = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Attempt dropping protected pm-decomposed prereq #1701',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before splitting #1598' }],
+      splits: [{ target_issue: 1598, rationale: 'Must fail closed on protected prereq drop', drop_target_blockers: [1701], replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: openBoardWithDecompPrereq, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(splitDropProtectedPrereq.ok, false);
+  assert.match(splitDropProtectedPrereq.error, /cannot drop protected pm-decomposed prerequisite #1701/);
+
+  const splitBlockedTruncated = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split target with blockedTruncated=true must fail closed',
+      splits: [{ target_issue: 1598, rationale: 'Cannot verify all open blockers when truncated', replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: [{ ...openBoard[1], openBlocking: [], blockedTruncated: true }], closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(splitBlockedTruncated.ok, false);
+  assert.match(splitBlockedTruncated.error, /blockedTruncated=true/);
+
+  for (const [label, badDrop, expectedRe] of [
+    ['non-array', 'bad', /drop_target_blockers must be an array/],
+    ['non-int', [1.5], /must be a positive integer/],
+    ['self', [1598], /cannot reference self/],
+    ['not-in-openBlockers', [1609], /not currently in openBlockers/],
+  ]) {
+    const rDrop = validatePmPlan(
+      {
+        action: 'apply',
+        reason: `bad drop_target_blockers (${label})`,
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before split' }],
+        splits: [{ target_issue: 1598, rationale: 'Invalid drop_target_blockers validation test', drop_target_blockers: badDrop, replacements: [c5Stage1, c5Serum2] }],
+      },
+      { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+    );
+    assert.equal(rDrop.ok, false, `bad drop_target_blockers (${label}) must fail`);
+    assert.match(rDrop.error, expectedRe);
+  }
+
+  // Split with < 2 replacements (0 or 1) must be rejected in validatePmPlan
+  for (const badReps of [[], [c5Stage1]]) {
+    const rFew = validatePmPlan(
+      {
+        action: 'apply',
+        reason: `Split with ${badReps.length} replacements`,
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before split' }],
+        splits: [{ target_issue: 1598, rationale: 'Insufficient replacement count for split', replacements: badReps }],
+      },
+      { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+    );
+    assert.equal(rFew.ok, false, `split with ${badReps.length} replacements must fail`);
+    assert.match(rFew.error, /replacements array with length >= 2/);
+  }
+
+  // Exceeding MAX_SPLITS_PER_RUN (5) with 6 splits must be rejected in validatePmPlan
+  const sixSplitBoard = Array.from({ length: 6 }, (_, i) => ({
+    number: 2200 + i,
+    title: `Monolith batch ${i}`,
+    body: 'inputs/plugin-classes.tsv',
+    trustedAuthor: true,
+    issueType: 'Task',
+    commentsCount: 0,
+    openBlockers: [],
+    openBlocking: [],
+  }));
+  const overSplitCap = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Exceed MAX_SPLITS_PER_RUN (6 > 5)',
+      splits: sixSplitBoard.map((o, i) => ({
+        target_issue: o.number,
+        rationale: `Splitting monolith batch ${i} into two small tasks`,
+        replacements: [
+          mkRep(`Split batch ${i} first standalone task`, 'app/src/main.ts', 'M'),
+          mkRep(`Split batch ${i} second standalone task`, 'app/src/ui/desktop.ts', 'M'),
+        ],
+      })),
+    },
+    { openIssues: sixSplitBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(overSplitCap.ok, false);
+  assert.match(overSplitCap.error, /exceeds limit \(5\)/);
+
+  // Unblock + split targeting the SAME issue must be rejected
+  const overlapUnblockSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Overlap unblock and split',
+      unblocks: [{ issue: 1598, remove_blockers: [1599], rationale: 'Unblocking #1598 while also splitting it' }],
+      splits: [{ target_issue: 1598, rationale: 'Splitting #1598 into smaller units', replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(overlapUnblockSplit.ok, false);
+  assert.match(overlapUnblockSplit.error, /cannot appear in both unblocks and splits/);
+
+  // ANY open PR on agent/issue-1598 MUST reject split in validatePmPlan
+  const anyPrSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Attempt split with open worker PR on agent/issue-1598',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before attempting split' }],
+      splits: [{ target_issue: 1598, rationale: 'Trying to split an issue with an open worker PR', replacements: [c5Stage1, c5Serum2] }],
+    },
+    {
+      openIssues: openBoard,
+      closedIssues: [],
+      openPrs: [{ number: 1740, title: 'WIP #1598', headRefName: 'agent/issue-1598' }],
+      repoRoot: repo,
+    },
+  );
+  assert.equal(anyPrSplit.ok, false, 'split with open worker PR must fail closed');
+  assert.match(anyPrSplit.error, /has open PR\(s\)/);
+
+  // Splits fail-closed on untrusted author or non-Task issueType
+  for (const [label, overrides, expectedRe] of [
+    ['untrusted-false', { trustedAuthor: false }, /author is not trusted/],
+    ['untrusted-undef', { trustedAuthor: undefined }, /author is not trusted/],
+    ['non-task-feature', { issueType: 'Feature' }, /type is not Task/],
+    ['non-task-null', { issueType: null }, /type is not Task/],
+  ]) {
+    const r = validatePmPlan(
+      { action: 'apply', reason: `bad split target ${label}`, splits: [{ target_issue: 1598, rationale: 'Testing trusted Task guard on split target', replacements: [c5Stage1, c5Serum2] }] },
+      { openIssues: [{ ...openBoard[1], openBlocking: [], ...overrides }], closedIssues: [], repoRoot: repo },
+    );
+    assert.equal(r.ok, false, `split target ${label} must fail closed`);
+    assert.match(r.error, expectedRe);
+  }
+
+  // Anti-churn guard: split child (<2 plugins & <10 comments) rejected; >=10 comments OR >=2 plugins allowed
+  const splitChildCalm = {
+    number: 1810,
+    title: 'Single external plugin Serum 2 integration',
+    body: `## 対象\n- inputs/external-plugins.tsv\n\`\`\`accept\nnpm --prefix app run build\n\`\`\`\n\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1598 -->`,
+    trustedAuthor: true,
+    issueType: 'Task',
+    commentsCount: 4,
+    openBlockers: [],
+  };
+  const splitChildChurning = { ...splitChildCalm, number: 1811, commentsCount: 12 };
+  const splitChildMultiPlugin = {
+    ...splitChildCalm,
+    number: 1812,
+    commentsCount: 2,
+    body: `## 対象\n- inputs/plugin-classes.tsv\n\`\`\`accept\nnode tools/plugin-run/run.mjs "$PWD/lift/out-app/bundle/raw/ss-Oz" "Sytrus" "Harmor"\n\`\`\`\n\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1604 -->`,
+  };
+  const calmChildRes = validatePmPlan(
+    { action: 'apply', reason: 'Anti-churn check', splits: [{ target_issue: 1810, rationale: 'Attempting to re-split calm child', replacements: [c5Stage1, c5Vital] }] },
+    { openIssues: [splitChildCalm], closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(calmChildRes.ok, false);
+  assert.match(calmChildRes.error, /anti-churn guard/);
+  assert.equal(
+    validatePmPlan(
+      { action: 'apply', reason: 'Churning child split ok', splits: [{ target_issue: 1811, rationale: 'Split child churned past 10 comments', replacements: [c5Stage1, c5Vital] }] },
+      { openIssues: [splitChildChurning], closedIssues: [], repoRoot: repo },
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validatePmPlan(
+      { action: 'apply', reason: 'Multi-plugin child split ok', splits: [{ target_issue: 1812, rationale: 'Split child still bundles 2 plugins', replacements: [c5Stage1, c5Vital] }] },
+      { openIssues: [splitChildMultiPlugin], closedIssues: [], repoRoot: repo },
+    ).ok,
+    true,
+  );
+
+  // blocked_by_local bounds/cycle/type checks in splits AND top-level issues
+  for (const badLocal of [[0], [1], [-1], [0.5], ['0'], 'bad']) {
+    const resSplitLocal = validatePmPlan(
+      {
+        action: 'apply',
+        reason: 'Bad blocked_by_local on replacement[0]',
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before split' }],
+        splits: [
+          {
+            target_issue: 1598,
+            rationale: 'Testing invalid blocked_by_local rejection',
+            replacements: [mkRep('Stage 1 wrapper host bridge setup', 'lift/runtime/ss_wall_wrp1.c', 'L', { blocked_by_local: badLocal }), c5Serum2],
+          },
+        ],
+      },
+      { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+    );
+    assert.equal(resSplitLocal.ok, false, `split blocked_by_local=${JSON.stringify(badLocal)} must fail`);
+    assert.match(resSplitLocal.error, /blocked_by_local/);
+  }
+
+  // Split replacement missing any existing repo path or duplicating unrelated open issue fails validation (ok: false)
+  const splitMissingPath = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split replacement without repo path',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before split' }],
+      splits: [
+        {
+          target_issue: 1598,
+          rationale: 'Missing concrete repo paths on replacement',
+          replacements: [
+            c5Stage1,
+            { title: 'Vague replacement without any file path', size: 'M', body: 'Do stuff\n```accept\nnpm --prefix app run build\n```' },
+          ],
+        },
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(splitMissingPath.ok, false);
+  assert.match(splitMissingPath.error, /must reference at least one concrete repository file path/);
+  const splitDupUnrelated = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split replacement duplicates unrelated #1599 FLEX',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before split' }],
+      splits: [
+        {
+          target_issue: 1598,
+          rationale: 'Duplicate unrelated open issue inside split',
+          replacements: [c5Stage1, mkRep('FLEX_x64.dll の lift と組み込みシンセ統合', 'lift/crates/ss-build/src/plugins.rs', 'M')],
+        },
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(splitDupUnrelated.ok, false);
+  assert.match(splitDupUnrelated.error, /duplicates existing issue/);
+
+  // Combined created cap: issues.length + sum(splits[*].replacements.length) <= MAX_ISSUES_PER_RUN (20)
+  const combinedOverCap = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Combined issues + split replacements exceeds 20',
+      splits: [{ target_issue: 1598, rationale: 'Split into 3 replacements for cap test', replacements: [c5Stage1, c5Serum2, c5Vital] }],
+      issues: Array.from({ length: 18 }, (_, i) => mkRep(`Independent roadmap milestone number ${i + 100}`, 'app/src/main.ts', 'M')),
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(combinedOverCap.ok, false);
+  assert.match(combinedOverCap.error, /proposed 21 issues exceeds remaining slot limit \(20\)/);
+
+  // Decompose mode: fails closed on non-empty unblocks/splits AND never auto-blocks on hot-file mentions (L-121 supersedes L-117)
+  const decomposeReq = { user: workerUser, created_at: '2026-12-08T00:00:00Z', body: `${DECOMPOSE_REQUEST_MARKER} go` };
+  const decTarget = {
+    number: 1599,
+    node_id: 'I_1599',
+    title: 'FLEX integration',
+    body: 'lift/crates/ss-build/src/plugins.rs',
+    state: 'open',
+    pull_request: false,
+    issueType: 'Task',
+    user: humanUser,
+    decomposeComment: decomposeReq,
+    comments: [decomposeReq],
+    openBlockers: [],
+    blockingDependents: [1604],
+  };
+  const decBoardWithHot = [
+    ...openBoard,
+    { number: 1604, title: 'Dependent touching plugins.rs', body: 'lift/crates/ss-build/src/plugins.rs', trustedAuthor: true, issueType: 'Task', openBlockers: [1599] },
+    { number: 1609, title: 'P3 Audio zero underruns', body: 'Touches app/src/engine/worker.ts', trustedAuthor: true, issueType: 'Task', openBlockers: [] },
+  ];
+  const decPrereqTouchesHotFile = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Decompose prerequisite touching worker.ts & plugins.rs must NOT auto-attach hot-file blockers under L-121',
+      issues: [mkRep('worker.ts と plugins.rs の非同期ロード割り込み競合を修正する', 'app/src/engine/worker.ts\n- lift/crates/ss-build/src/plugins.rs', 'S', { accept: 'npm --prefix app run build' })],
+    },
+    { openIssues: decBoardWithHot, decomposeTarget: decTarget, repoRoot: repo },
+  );
+  assert.equal(decPrereqTouchesHotFile.ok, true, decPrereqTouchesHotFile.error ?? '');
+  assert.deepEqual(
+    decPrereqTouchesHotFile.issues[0].blocked_by,
+    [],
+    'L-121 must NOT auto-attach hot-file blockers on decompose prerequisites',
+  );
+
+  // Verify buildDecomposePrompt rule 8 & live applyPlan Phase C in decompose mode (Ready, zero hot-file auto-blocking)
+  const decPromptL121 = buildDecomposePrompt({
+    snapshot: { openIssues: decBoardWithHot, closedIssues: [], openPrs: [], decomposeTarget: decTarget },
+  });
+  assert.match(decPromptL121, /Explicit technical prerequisites ONLY \(L-121 supersedes L-117/);
+  const liveDecAttached = [];
+  const liveDecRes = applyPlan(
+    'signature-studio/signature-studio',
+    decPrereqTouchesHotFile,
+    {
+      triggerEvent: 'issue_comment',
+      triggerIssueNum: '1599',
+      repoRoot: repo,
+      fetchOpenIssues: () => decBoardWithHot,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchProject: () => ({
+        id: 'PVT_3',
+        fields: {
+          nodes: [
+            { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] },
+            { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+          ],
+        },
+      }),
+      fetchIssue: () => ({ number: 1599, node_id: 'I_1599', title: decTarget.title, body: decTarget.body, state: 'open', type: { name: 'Task' }, user: humanUser }),
+      fetchIssueComments: () => [decomposeReq],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: (_r, n) => (n === 1599 ? [{ number: 1604, state: 'open' }] : []),
+      fetchBlocker: (_r, n) => ({ number: n, id: 90000 + n, state: 'open' }),
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: (_r, p) => ({ number: 1991, id: 91991, node_id: 'I_1991', ...p }),
+      attachBlocker: (_r, issueNum, blockerId) => liveDecAttached.push({ issueNum, blockerId }),
+      postIssueComment: () => {},
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => {},
+    },
+  );
+  assert.equal(liveDecRes.applied.length, 1);
+  assert.equal(liveDecRes.applied[0].status, 'Ready');
+  assert.deepEqual(
+    liveDecAttached,
+    [{ issueNum: 1599, blockerId: 91991 }],
+    'live decompose Phase C must NOT auto-attach hot-file blockers; only link #1599 -> prereq #1991',
+  );
+
+  const forbiddenDecUnblock = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Forbidden unblock in decompose mode',
+      unblocks: [{ issue: 1725, remove_blockers: [1599], rationale: 'Not allowed during decompose-request event' }],
+      issues: [c5Stage1],
+    },
+    { openIssues: openBoard, decomposeTarget: decTarget, repoRoot: repo },
+  );
+  assert.equal(forbiddenDecUnblock.ok, false);
+  assert.match(forbiddenDecUnblock.error, /unblocks and splits are not permitted on decompose-request events/);
+  const forbiddenDecSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Forbidden split in decompose mode',
+      splits: [{ target_issue: 1598, rationale: 'Not allowed during decompose-request event', replacements: [c5Stage1, c5Serum2] }],
+      issues: [c5Stage1],
+    },
+    { openIssues: openBoard, decomposeTarget: decTarget, repoRoot: repo },
+  );
+  assert.equal(forbiddenDecSplit.ok, false);
+  assert.match(forbiddenDecSplit.error, /unblocks and splits are not permitted on decompose-request events/);
+  assert.throws(
+    () =>
+      applyPlan(
+        'signature-studio/signature-studio',
+        {
+          action: 'apply',
+          reason: 'Forbidden split in applyPlan decompose mode',
+          decomposeTarget: { number: 1599 },
+          splits: [{ target_issue: 1598, rationale: 'Should throw', replacements: [c5Stage1, c5Serum2] }],
+          issues: [c5Stage1],
+        },
+        { triggerEvent: 'issue_comment', triggerIssueNum: '1599' },
+      ),
+    /unblocks and splits are not permitted on decompose-request events/,
+  );
+
+  // 5. Top-level issues blocked_by_local remapping & graceful skipped-prereq handling alongside valid unblocks
+  const remappedLocalPlan = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Sibling 0 is duplicate (skipped), sibling 2 depends on sibling 1',
+      issues: [
+        mkRep('FLEX_x64.dll の lift と組み込みシンセ統合', 'lift/crates/ss-build/src/plugins.rs', 'M'),
+        mkRep('WebMIDI 入力ポート列挙基盤を app/src/main.ts へ実装する', 'app/src/main.ts', 'M'),
+        mkRep('WebMIDI クロック同期 UI を入力基盤の上に追加する', 'app/src/ui/desktop.ts', 'M', { blocked_by_local: [1] }),
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(remappedLocalPlan.ok, true, remappedLocalPlan.error ?? '');
+  assert.equal(remappedLocalPlan.issues.length, 2);
+  assert.deepEqual(remappedLocalPlan.issues[1].blocked_by_local, [0], 'blocked_by_local must remap across skipped siblings');
+
+  const danglingLocalPlan = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Sibling 1 depends on skipped duplicate sibling 0 (no other valid actions)',
+      issues: [
+        mkRep('FLEX_x64.dll の lift と組み込みシンセ統合', 'lift/crates/ss-build/src/plugins.rs', 'M'),
+        mkRep('FLEX 依存のプリセット検索 UI を追加する', 'app/src/ui/desktop.ts', 'M', { blocked_by_local: [0] }),
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(danglingLocalPlan.ok, false);
+  assert.match(danglingLocalPlan.error, /skipped\/rejected sibling/);
+
+  const danglingLocalWithValidUnblock = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Dangling sibling skipped cleanly so valid unblock still applies',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Valid unblock must not be aborted by skipped duplicate sibling' }],
+      issues: [
+        mkRep('FLEX_x64.dll の lift と組み込みシンセ統合', 'lift/crates/ss-build/src/plugins.rs', 'M'),
+        mkRep('FLEX 依存のプリセット検索 UI を追加する', 'app/src/ui/desktop.ts', 'M', { blocked_by_local: [0] }),
+      ],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(danglingLocalWithValidUnblock.ok, true, danglingLocalWithValidUnblock.error ?? '');
+  assert.equal(danglingLocalWithValidUnblock.unblocks.length, 1);
+  assert.equal(danglingLocalWithValidUnblock.issues.length, 0);
+  assert.equal(danglingLocalWithValidUnblock.skipped?.length, 2);
+  assert.match(danglingLocalWithValidUnblock.skipped[1], /skipped\/rejected sibling/);
+
+  // 5b. Live applyPlan Phase C blocked_by_local resolution & skipped-local-prerequisite guard
+  let phaseCNum = 1960;
+  const phaseCAttached = [];
+  const phaseCRes = applyPlan('signature-studio/signature-studio', remappedLocalPlan, {
+    repoRoot: repo,
+    fetchProject: () => ({
+      id: 'PVT_3',
+      fields: {
+        nodes: [
+          { id: 'F_STATUS', name: 'Status', options: [{ id: 'O_Ready', name: 'Ready' }, { id: 'O_Backlog', name: 'Backlog' }] },
+          { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+        ],
+      },
+    }),
+    fetchOpenIssues: () => [],
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    createIssue: (_r, payload) => {
+      const num = ++phaseCNum;
+      return { number: num, id: 90000 + num, node_id: `I_${num}`, ...payload };
+    },
+    attachBlocker: (_r, issueNum, blockerId) => phaseCAttached.push({ issueNum, blockerId }),
+    addProjectItem: (_p, nid) => `PVTI_${nid}`,
+    setProjectField: () => {},
+  });
+  assert.deepEqual(
+    phaseCRes.applied.map((a) => [a.number, a.status]),
+    [
+      [1961, 'Ready'],
+      [1962, 'Backlog'],
+    ],
+  );
+  assert.deepEqual(phaseCAttached, [{ issueNum: 1962, blockerId: 91961 }]);
+
+  const phaseCSkipMissingLocal = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Local prereq skipped live because duplicate; downstream must skip safely',
+      issues: remappedLocalPlan.issues,
+      unblocks: [],
+      splits: [],
+    },
+    {
+      repoRoot: repo,
+      fetchOpenIssues: () => [{ number: 1999, title: remappedLocalPlan.issues[0].title, body: remappedLocalPlan.issues[0].body }],
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      createIssue: () => {
+        throw new Error('must not create downstream task when local prerequisite was skipped');
+      },
+    },
+  );
+  assert.equal(phaseCSkipMissingLocal.applied.length, 0);
+  assert.equal(phaseCSkipMissingLocal.skipped?.length, 2);
+  assert.match(phaseCSkipMissingLocal.skipped[1].reason, /local prerequisite index 0 was not created/);
+
+  // 6. Live applyPlan Phase 0 (read-only split preflight), Phase A (independent unblocks), Phase B (pre-checked splits + deferred coupled unblocks), Phase C (issues)
+  const mockProjectWithDone = () => ({
+    id: 'PVT_3',
+    fields: {
+      nodes: [
+        {
+          id: 'F_STATUS',
+          name: 'Status',
+          options: [
+            { id: 'O_Ready', name: 'Ready' },
+            { id: 'O_Backlog', name: 'Backlog' },
+            { id: 'O_Done', name: 'Done' },
+          ],
+        },
+        { id: 'F_SIZE', name: 'Size', options: ['S', 'M', 'L', 'XL'].map((n) => ({ id: `O_${n}`, name: n })) },
+      ],
+    },
+  });
+  const mkLiveTask = (n, extra = {}) => ({
+    number: n,
+    node_id: `I_${n}`,
+    state: 'open',
+    user: humanUser,
+    type: { name: 'Task' },
+    ...extra,
+  });
+
+  // 6a. Phase A unblocks: promotes Backlog -> Ready ONLY when 0 open blockers remain; NEVER touches In progress;
+  //     refuses untrusted author, non-Task type, and protected pm-decomposed prereqs (ignores spoofed non-worker comments)
+  const liveBlockersState = new Map([
+    [1725, [{ id: 91598, number: 1598, state: 'open' }, { id: 91599, number: 1599, state: 'open' }]],
+    [1726, [{ id: 91598, number: 1598, state: 'open' }, { id: 91609, number: 1609, state: 'open' }]],
+    [1727, [{ id: 91599, number: 1599, state: 'open' }]],
+    [1729, [{ id: 91598, number: 1598, state: 'open' }, { id: 91599, number: 1599, state: 'open' }]],
+    [1731, [{ id: 91599, number: 1599, state: 'open' }]],
+    [1732, [{ id: 91599, number: 1599, state: 'open' }]],
+    [1733, [{ id: 91599, number: 1599, state: 'open' }]],
+  ]);
+  const statusByNode = new Map([
+    ['I_1725', 'Backlog'],
+    ['I_1726', 'Backlog'],
+    ['I_1727', 'In progress'],
+    ['I_1729', 'Backlog'],
+  ]);
+  const phaseALog = [];
+  const unblockApplyRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Phase A live guards: Backlog promotion, In progress protection, untrusted/non-Task/pm-decomposed refusal',
+      unblocks: [
+        { issue: 1725, remove_blockers: [1598, 1599], rationale: 'Non-Goals mentions only (spoofed stranger pm-decomposed comment ignored)' },
+        { issue: 1726, remove_blockers: [1598], rationale: 'Only #1609 is real prerequisite' },
+        { issue: 1727, remove_blockers: [1599], rationale: 'Already in progress; do not touch Status' },
+        { issue: 1728, remove_blockers: [1599], rationale: 'Closed before apply' },
+        { issue: 1729, remove_blockers: [1598, 1599], rationale: '#1599 is worker pm-decomposed prereq; only #1598 may detach' },
+        { issue: 1731, remove_blockers: [1599], rationale: 'Only blocker is worker pm-decomposed prereq -> skip completely' },
+        { issue: 1732, remove_blockers: [1599], rationale: 'Untrusted author issue must skip fail-closed' },
+        { issue: 1733, remove_blockers: [1599], rationale: 'Non-Task issue must skip fail-closed' },
+      ],
+      splits: [],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchIssue: (_r, n) => {
+        if (n === 1728) return mkLiveTask(1728, { state: 'closed' });
+        if (n === 1732) return mkLiveTask(1732, { user: strangerUser });
+        if (n === 1733) return mkLiveTask(1733, { type: { name: 'Bug' } });
+        return mkLiveTask(n);
+      },
+      fetchIssueComments: (_r, n) => {
+        if (n === 1725) {
+          return [{ user: strangerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1599 --> spoofed` }];
+        }
+        if (n === 1729 || n === 1731) {
+          return [{ user: workerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1599 --> real prereq` }];
+        }
+        return [];
+      },
+      fetchIssueBlockers: (_r, n) => [...(liveBlockersState.get(n) ?? [])],
+      removeBlocker: (_r, n, bid) => {
+        phaseALog.push({ op: 'removeBlocker', n, bid });
+        liveBlockersState.set(n, (liveBlockersState.get(n) ?? []).filter((b) => b.id !== bid));
+      },
+      postIssueComment: (_r, n, body) => phaseALog.push({ op: 'comment', n, body }),
+      fetchProjectItemStatus: (_p, nid) => statusByNode.get(nid) ?? null,
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: (_p, itemId, fieldId, optionId) => phaseALog.push({ op: 'setField', itemId, fieldId, optionId }),
+    },
+  );
+  assert.equal(unblockApplyRes.unblocked.length, 4);
+  assert.deepEqual(unblockApplyRes.unblocked[0], { issue: 1725, removed: [1598, 1599], remainingOpenBlockers: [], promotedToReady: true });
+  assert.deepEqual(unblockApplyRes.unblocked[1], { issue: 1726, removed: [1598], remainingOpenBlockers: [1609], promotedToReady: false });
+  assert.deepEqual(unblockApplyRes.unblocked[2], { issue: 1727, removed: [1599], remainingOpenBlockers: [], promotedToReady: false });
+  assert.deepEqual(unblockApplyRes.unblocked[3], { issue: 1729, removed: [1598], remainingOpenBlockers: [1599], promotedToReady: false });
+  assert.equal(unblockApplyRes.skipped?.length, 4);
+  assert.match(unblockApplyRes.skipped[1].reason, /protected pm-decomposed prerequisite/);
+  assert.match(unblockApplyRes.skipped[2].reason, /author is not trusted/);
+  assert.match(unblockApplyRes.skipped[3].reason, /type is not Task/);
+  assert.deepEqual(
+    phaseALog.filter((e) => e.op === 'setField'),
+    [{ op: 'setField', itemId: 'PVTI_I_1725', fieldId: 'F_STATUS', optionId: 'O_Ready' }],
+    'must promote ONLY Backlog issue with 0 remaining open blockers; NEVER touch In progress',
+  );
+  const cmt1725 = phaseALog.find((e) => e.op === 'comment' && e.n === 1725);
+  assert.ok(cmt1725?.body.startsWith(`${PM_UNBLOCKED_MARKER_PREFIX} removed=#1598,#1599 -->`));
+
+  // 6b. Phase B pre-checked split execution for C-5 #1598 with deferred coupled unblock (#1725 -> #1598):
+  //     Phase A detaches independent #1599 (#1725 stays Backlog), Phase B creates Stage 1/2 replacements,
+  //     re-checks fresh target (preserving concurrent body edit), THEN commits deferred coupled unblock (#1725 -> #1598 -> Ready) + comments & closes #1598!
+  let nextSplitNum = 1800;
+  const splitOps = [];
+  let target1598Fetches = 0;
+  const splitApplyRes = applyPlan('signature-studio/signature-studio', validSplitPlan, {
+    repoRoot: repo,
+    fetchProject: mockProjectWithDone,
+    fetchOpenIssues: () => openBoard,
+    fetchClosedIssues: () => [],
+    fetchOpenPrs: () => [],
+    fetchIssue: (_r, n) => {
+      const found = openBoard.find((o) => o.number === n);
+      if (!found) return null;
+      if (n === 1598) {
+        target1598Fetches++;
+        const body = target1598Fetches >= 3 ? `${found.body}\n\nConcurrent operator note` : found.body;
+        return mkLiveTask(n, { title: found.title, body });
+      }
+      return mkLiveTask(n, { title: found.title, body: found.body });
+    },
+    fetchIssueComments: () => [],
+    fetchIssueBlockers: (_r, n) => {
+      if (n === 1725) {
+        return [{ id: 91598, number: 1598, state: 'open' }, { id: 91599, number: 1599, state: 'open' }].filter(
+          (b) => !splitOps.some((o) => o.op === 'removeBlocker' && o.n === 1725 && o.bid === b.id),
+        );
+      }
+      return [];
+    },
+    fetchIssueBlocking: (_r, n) =>
+      n === 1598 && !splitOps.some((o) => o.op === 'removeBlocker' && o.n === 1725 && o.bid === 91598)
+        ? [{ number: 1725, state: 'open' }]
+        : [],
+    removeBlocker: (_r, n, bid) => splitOps.push({ op: 'removeBlocker', n, bid }),
+    createIssue: (_r, payload) => {
+      const num = ++nextSplitNum;
+      splitOps.push({ op: 'createIssue', num, title: payload.title });
+      return { number: num, id: 90000 + num, node_id: `I_${num}`, ...payload };
+    },
+    attachBlocker: (_r, issueNum, blockerId) => splitOps.push({ op: 'attachBlocker', issueNum, blockerId }),
+    postIssueComment: (_r, n, body) => splitOps.push({ op: 'comment', n, body }),
+    closeIssue: (_r, n, payload) => splitOps.push({ op: 'closeIssue', n, payload }),
+    fetchProjectItemStatus: () => 'Backlog',
+    addProjectItem: (_p, nid) => `PVTI_${nid}`,
+    setProjectField: (_p, itemId, fieldId, optionId) => splitOps.push({ op: 'setField', itemId, fieldId, optionId }),
+  });
+  assert.deepEqual(splitApplyRes.unblocked, [
+    { issue: 1725, removed: [1598, 1599], remainingOpenBlockers: [], promotedToReady: true },
+  ]);
+  assert.equal(splitApplyRes.splits.length, 1);
+  assert.deepEqual(
+    splitApplyRes.splits[0].created.map((c) => [c.number, c.size, c.status, c.blocked_by]),
+    [
+      [1801, 'L', 'Ready', []],
+      [1802, 'M', 'Backlog', [1801]],
+      [1803, 'M', 'Backlog', [1801]],
+    ],
+  );
+  const remove1599Idx = splitOps.findIndex((o) => o.op === 'removeBlocker' && o.n === 1725 && o.bid === 91599);
+  const lastCreateIdx = splitOps.findLastIndex((o) => o.op === 'createIssue');
+  const remove1598Idx = splitOps.findIndex((o) => o.op === 'removeBlocker' && o.n === 1725 && o.bid === 91598);
+  const promote1725Idx = splitOps.findIndex((o) => o.op === 'setField' && o.itemId === 'PVTI_I_1725' && o.optionId === 'O_Ready');
+  const splitCommentIdx = splitOps.findIndex((o) => o.op === 'comment' && o.n === 1598);
+  const splitCloseIdx = splitOps.findIndex((o) => o.op === 'closeIssue' && o.n === 1598);
+  const splitDoneIdx = splitOps.findIndex((o) => o.op === 'setField' && o.itemId === 'PVTI_I_1598' && o.optionId === 'O_Done');
+  assert.ok(
+    remove1599Idx >= 0 &&
+      remove1599Idx < lastCreateIdx &&
+      lastCreateIdx < splitCloseIdx &&
+      splitCloseIdx < splitCommentIdx &&
+      splitCommentIdx < splitDoneIdx &&
+      splitDoneIdx < remove1598Idx &&
+      remove1598Idx < promote1725Idx,
+    'independent Phase A unblock (#1599) runs before creates, then ALL replacements exist, then target close -> superseded comment -> Done succeeds BEFORE coupled unblock (#1598 -> Ready) commits',
+  );
+  const closeCall = splitOps[splitCloseIdx];
+  assert.equal(closeCall.payload.state, 'closed');
+  assert.equal(closeCall.payload.state_reason, 'not_planned');
+  assert.ok(closeCall.payload.body.includes('Concurrent operator note'), 'Phase B must re-fetch fresh target.body before closeIssue so concurrent edits are not clobbered');
+  assert.ok(closeCall.payload.body.includes(`${PM_SPLIT_MARKER_PREFIX} superseded-by=#1801,#1802,#1803 -->`));
+  assert.equal(appendSplitMarkerToBody(closeCall.payload.body, `${PM_SPLIT_MARKER_PREFIX} superseded-by=#9999 -->`), closeCall.payload.body, 'appendSplitMarkerToBody must be idempotent');
+
+  // 6b-2. Live Phase B target blocker inheritance, drop_target_blockers, pm-decomposed unconditional preservation, & late live re-check before closeIssue
+  // (a) Attempting to drop a live pm-decomposed prereq #1701 fails closed in Phase 0 (ZERO creations, ZERO close)
+  const liveDropProtectedRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Live drop of pm-decomposed prereq #1701 must fail closed',
+      unblocks: [],
+      splits: [{ ...validSplitPlan.splits[0], drop_target_blockers: [1701] }],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssue: () => mkLiveTask(1598, { title: openBoard[1].title, body: openBoard[1].body }),
+      fetchIssueComments: () => [{ user: workerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1701 --> real prereq` }],
+      fetchIssueBlockers: () => [{ id: 91701, number: 1701, state: 'open' }],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: () => { throw new Error('must not create replacements when drop_target_blockers targets pm-decomposed prereq'); },
+      closeIssue: () => { throw new Error('must not close split target when drop_target_blockers targets pm-decomposed prereq'); },
+    },
+  );
+  assert.equal(liveDropProtectedRes.splits.length, 0);
+  assert.match(liveDropProtectedRes.skipped?.[0]?.reason ?? '', /cannot drop protected pm-decomposed prerequisite\(s\) \(#1701\)/);
+
+  // (b) Live target #1598 blocked by stale #1599 + protected #1701:
+  //     - drop_target_blockers: [1599] drops stale #1599 while STILL inheriting #1701 -> all replacements Backlog blocked by #1701!
+  //     - drop_target_blockers: [] inherits BOTH #1599 and #1701 -> all replacements Backlog blocked by [1599, 1701]!
+  for (const [label, dropList, expectedStage1Blockers] of [
+    ['drop-stale-keep-protected', [1599], [1701]],
+    ['inherit-all-by-default', [], [1599, 1701]],
+  ]) {
+    let nInh = 1820;
+    const inhAttached = [];
+    const inhRes = applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: `Live split blocker inheritance (${label})`,
+        unblocks: [],
+        splits: [
+          {
+            target_issue: 1598,
+            rationale: 'Verify live target blocker inheritance & drop_target_blockers',
+            drop_target_blockers: dropList,
+            replacements: [
+              { ...mkRep('Fruity Wrapper の plugins.rs 登録処理を追加する', 'lift/crates/ss-build/src/plugins.rs', 'L', { accept: 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build' }), type: 'Task', blocked_by_local: [] },
+              { ...mkRep('WebGL2 フレームバッファ再生成エラーを desk-gl.ts で修正する', 'app/src/engine/desk-gl.ts', 'M', { accept: 'node --test app/test/unit/desk-gl.test.ts' }), type: 'Task', blocked_by_local: [0] },
+            ],
+          },
+        ],
+        issues: [],
+      },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [{ user: workerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1701 --> real prereq` }],
+        fetchIssueBlockers: () => [{ id: 91599, number: 1599, state: 'open' }, { id: 91701, number: 1701, state: 'open' }],
+        fetchBlocker: (_r, n) => ({ number: n, id: 90000 + n, state: 'open' }),
+        fetchIssueBlocking: () => [],
+        fetchProjectItemStatus: () => 'Backlog',
+        createIssue: (_r, p) => { const num = ++nInh; return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p }; },
+        attachBlocker: (_r, issueNum, blockerId) => inhAttached.push({ issueNum, blockerId }),
+        postIssueComment: () => {},
+        closeIssue: () => {},
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: () => {},
+      },
+    );
+    assert.equal(inhRes.splits.length, 1, `inheritance case ${label}`);
+    assert.deepEqual(inhRes.splits[0].created[0].blocked_by, expectedStage1Blockers, `Stage 1 inherited blockers (${label})`);
+    assert.equal(inhRes.splits[0].created[0].status, 'Backlog', `Stage 1 must be Backlog (${label})`);
+    assert.deepEqual(inhRes.splits[0].created[1].blocked_by, [...expectedStage1Blockers, 1821], `Stage 2 inherited + local blockers (${label})`);
+    assert.ok(inhAttached.some((a) => a.issueNum === 1821 && a.blockerId === 91701), `must attach protected #1701 (${label})`);
+  }
+
+  // (c) Late live re-check abort (late-open-pr / late-in-progress):
+  //     compensates ALL already-created replacements (pm-split-aborted comment + close not_planned + Done + skipped.compensated),
+  //     leaves #1598 open (ZERO comment/close on #1598), and leaves #1725 blocked (ZERO removeBlocker / ZERO Ready promotion)!
+  for (const [label, latePrs, lateStatus, expectedReasonRe] of [
+    ['late-open-pr', [{ number: 1798, title: 'Race PR', body: '', headRefName: 'agent/issue-1598' }], 'Backlog', /gained open PR\(s\) \(#1798\) before close/],
+    ['late-in-progress', [], 'In progress', /Status changed to "In progress" before close/],
+  ]) {
+    let createdCount = 0;
+    let targetCommented = false;
+    let targetClosed = false;
+    const lateCoupledRemoved = [];
+    const latePromoted = [];
+    const lateCompComments = [];
+    const lateCompClosed = [];
+    const lateRes = applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: `Late re-check with coupled unblock & compensation (${label})`,
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Deferred coupled unblock #1725 -> #1598' }],
+        splits: [validSplitPlan.splits[0]],
+        issues: [],
+      },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => (createdCount > 0 ? latePrs : []),
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: (_r, n) => (n === 1725 ? [{ id: 91598, number: 1598, state: 'open' }] : []),
+        fetchIssueBlocking: (_r, n) => (n === 1598 ? [{ number: 1725, state: 'open' }] : []),
+        fetchProjectItemStatus: (_p, nid) => (nid === 'I_1598' && createdCount > 0 ? lateStatus : 'Backlog'),
+        createIssue: (_r, p) => {
+          createdCount++;
+          const num = 1830 + createdCount;
+          return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p };
+        },
+        attachBlocker: () => {},
+        removeBlocker: (_r, n, bid) => lateCoupledRemoved.push({ n, bid }),
+        postIssueComment: (_r, n, body) => {
+          if (n === 1598) targetCommented = true;
+          else lateCompComments.push({ n, body });
+        },
+        closeIssue: (_r, n, payload) => {
+          if (n === 1598) targetClosed = true;
+          else lateCompClosed.push({ n, payload });
+        },
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: (_p, itemId, _f, optId) => { if (itemId === 'PVTI_I_1725' && optId === 'O_Ready') latePromoted.push(itemId); },
+      },
+    );
+    assert.deepEqual(lateCoupledRemoved, [], `late re-check (${label}) must NOT detach coupled #1725 -> #1598`);
+    assert.deepEqual(latePromoted, [], `late re-check (${label}) must NOT promote #1725 to Ready`);
+    assert.equal(targetCommented, false, `late re-check (${label}) must NOT comment on target #1598`);
+    assert.equal(targetClosed, false, `late re-check (${label}) must NOT close target #1598`);
+    assert.deepEqual(lateCompClosed.map((c) => [c.n, c.payload.state, c.payload.state_reason]), [
+      [1831, 'closed', 'not_planned'],
+      [1832, 'closed', 'not_planned'],
+      [1833, 'closed', 'not_planned'],
+    ], `late re-check (${label}) must compensate & close all partial replacements as not_planned`);
+    assert.ok(
+      lateCompClosed.every((c) => extractAbortedSplitTarget({ stateReason: 'NOT_PLANNED', trustedAuthor: true, body: c.payload.body }) === 1598),
+      `late re-check (${label}) must stamp pm-split-aborted target=#1598 into each compensated replacement body`,
+    );
+    assert.equal(lateCompComments.length, 3);
+    assert.ok(lateCompComments.every((c) => c.body.startsWith(`${PM_SPLIT_ABORTED_MARKER_PREFIX} target=#1598 -->`)));
+    assert.equal(lateRes.unblocked.length, 0);
+    assert.equal(lateRes.splits.length, 0);
+    assert.match(lateRes.skipped?.[0]?.reason ?? '', expectedReasonRe);
+    assert.deepEqual(lateRes.skipped?.[0]?.compensated, [1831, 1832, 1833]);
+    assert.equal('uncompensated' in (lateRes.skipped?.[0] ?? {}), false);
+  }
+
+  // 6b-3. Mid-Phase-B createIssue failure on replacement #2 with coupled unblock (#1725 -> #1598):
+  //       compensates replacement #1 (stamping pm-split-aborted in body + comment + close not_planned), leaves #1598 open & #1725 blocked, and rethrows with compensated/uncompensated + cause!
+  let midFailTargetCommented = false;
+  let midFailTargetClosed = false;
+  let midFailCreates = 0;
+  const midFailRemoved = [];
+  const midFailPromoted = [];
+  const midFailCompComments = [];
+  const midFailCompClosed = [];
+  let midFailThrown = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'Mid-Phase-B createIssue error with coupled unblock',
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Deferred coupled unblock must stay untouched on createIssue throw' }],
+        splits: [validSplitPlan.splits[0]],
+        issues: [],
+      },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: (_r, n) => (n === 1725 ? [{ id: 91598, number: 1598, state: 'open' }] : []),
+        fetchIssueBlocking: (_r, n) => (n === 1598 ? [{ number: 1725, state: 'open' }] : []),
+        fetchProjectItemStatus: () => 'Backlog',
+        createIssue: (_r, p) => {
+          midFailCreates++;
+          if (midFailCreates === 2) throw new Error('HTTP 502 Bad Gateway on replacement #2');
+          return { number: 1840 + midFailCreates, id: 91840 + midFailCreates, node_id: `I_184${midFailCreates}`, ...p };
+        },
+        attachBlocker: () => {},
+        removeBlocker: (_r, n, bid) => midFailRemoved.push({ n, bid }),
+        postIssueComment: (_r, n, body) => {
+          if (n === 1598) midFailTargetCommented = true;
+          else midFailCompComments.push({ n, body });
+        },
+        closeIssue: (_r, n, payload) => {
+          if (n === 1598) midFailTargetClosed = true;
+          else midFailCompClosed.push({ n, payload });
+        },
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: (_p, itemId, _f, optId) => { if (itemId === 'PVTI_I_1725' && optId === 'O_Ready') midFailPromoted.push(itemId); },
+      },
+    );
+  } catch (err) {
+    midFailThrown = err;
+  }
+  assert.ok(midFailThrown instanceof Error);
+  assert.match(midFailThrown.message, /HTTP 502 Bad Gateway/);
+  assert.match(midFailThrown.message, /compensated=\[#1841\], uncompensated=\[\]/);
+  assert.match(midFailThrown.cause?.message ?? '', /HTTP 502 Bad Gateway/);
+  assert.deepEqual(midFailRemoved, [], 'must NOT detach coupled #1725 -> #1598 when replacement #2 createIssue throws');
+  assert.deepEqual(midFailPromoted, [], 'must NOT promote #1725 to Ready when replacement #2 createIssue throws');
+  assert.equal(midFailTargetCommented, false, 'must NOT comment on split target when replacement #2 createIssue throws');
+  assert.equal(midFailTargetClosed, false, 'must NOT close split target when replacement #2 createIssue throws');
+  assert.equal(midFailCompClosed.length, 1);
+  assert.deepEqual([midFailCompClosed[0].n, midFailCompClosed[0].payload.state, midFailCompClosed[0].payload.state_reason], [1841, 'closed', 'not_planned']);
+  assert.equal(extractAbortedSplitTarget({ stateReason: 'NOT_PLANNED', trustedAuthor: true, body: midFailCompClosed[0].payload.body }), 1598);
+  assert.equal(midFailCompComments.length, 1);
+  assert.ok(midFailCompComments[0].body.startsWith(`${PM_SPLIT_ABORTED_MARKER_PREFIX} target=#1598 -->`));
+
+  // 6b-3b. Step 4 target closeIssue throw — re-verifies live target state before deciding commit vs compensate vs fail-closed:
+  // (a) closeIssue throws (e.g. transport timeout after commit), fetchIssue returns state='closed' ->
+  //     replacements stay OPEN (NOT compensated), superseded comment posted, coupled #1725 unblocked & promoted!
+  let committedCloseNum = 1850;
+  let committedCloseAttempted = false;
+  const committedCloseCompClosed = [];
+  const committedCloseComments = [];
+  const committedCloseRemoved = [];
+  const committedClosePromoted = [];
+  const committedCloseRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Step 4 closeIssue transport error after server commit must NOT compensate replacements',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Commit coupled unblock once #1598 is confirmed closed' }],
+      splits: [validSplitPlan.splits[0]],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssue: (_r, n) => {
+        const found = openBoard.find((o) => o.number === n);
+        if (n === 1598 && committedCloseAttempted) {
+          return mkLiveTask(1598, { state: 'closed', title: found?.title ?? '', body: found?.body ?? '' });
+        }
+        return mkLiveTask(n, { title: found?.title ?? '', body: found?.body ?? '' });
+      },
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: (_r, n) =>
+        n === 1725 && committedCloseRemoved.length === 0 ? [{ id: 91598, number: 1598, state: 'open' }] : [],
+      fetchIssueBlocking: (_r, n) => (n === 1598 && committedCloseRemoved.length === 0 ? [{ number: 1725, state: 'open' }] : []),
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: (_r, p) => { const num = ++committedCloseNum; return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p }; },
+      attachBlocker: () => {},
+      removeBlocker: (_r, n, bid) => committedCloseRemoved.push({ n, bid }),
+      postIssueComment: (_r, n, body) => committedCloseComments.push({ n, body }),
+      closeIssue: (_r, n, payload) => {
+        if (n === 1598) {
+          committedCloseAttempted = true;
+          throw new Error('ECONNRESET after server commit');
+        }
+        committedCloseCompClosed.push({ n, payload });
+      },
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: (_p, itemId, _f, optId) => { if (itemId === 'PVTI_I_1725' && optId === 'O_Ready') committedClosePromoted.push(itemId); },
+    },
+  );
+  assert.equal(committedCloseRes.splits.length, 1, 'confirmed-closed target must finalize split cleanly');
+  assert.deepEqual(committedCloseCompClosed, [], 'replacements must stay OPEN (NOT compensated) when target is verified closed');
+  assert.ok(
+    committedCloseComments.some((c) => c.n === 1598 && c.body.startsWith(`${PM_SPLIT_MARKER_PREFIX} superseded-by=#1851,#1852,#1853 -->`)),
+    'must post superseded comment on confirmed-closed target #1598',
+  );
+  assert.deepEqual(committedCloseRemoved, [{ n: 1725, bid: 91598 }], 'must commit deferred coupled unblock on confirmed-closed target');
+  assert.deepEqual(committedClosePromoted, ['PVTI_I_1725']);
+  assert.deepEqual(committedCloseRes.unblocked, [{ issue: 1725, removed: [1598], remainingOpenBlockers: [], promotedToReady: true }]);
+
+  // (b) closeIssue throws AND fetchIssue confirms target is still state='open' ->
+  //     NO superseded comment on #1598, compensates ALL replacements, keeps coupled #1725 blocked, throws with compensated/uncompensated + cause!
+  let closeErrNum = 1853;
+  let closeErrTargetCommented = false;
+  const closeErrRemoved = [];
+  const closeErrCompClosed = [];
+  let closeErrThrown = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'Step 4 target closeIssue throw with open target must compensate replacements and keep coupled #1725 blocked',
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Must not detach if closeIssue(#1598) throws and stays open' }],
+        splits: [validSplitPlan.splits[0]],
+        issues: [],
+      },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: (_r, n) => (n === 1725 ? [{ id: 91598, number: 1598, state: 'open' }] : []),
+        fetchIssueBlocking: (_r, n) => (n === 1598 ? [{ number: 1725, state: 'open' }] : []),
+        fetchProjectItemStatus: () => 'Backlog',
+        createIssue: (_r, p) => { const num = ++closeErrNum; return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p }; },
+        attachBlocker: () => {},
+        removeBlocker: (_r, n, bid) => closeErrRemoved.push({ n, bid }),
+        postIssueComment: (_r, n) => { if (n === 1598) closeErrTargetCommented = true; },
+        closeIssue: (_r, n, payload) => {
+          if (n === 1598) throw new Error('HTTP 503 Target Close Failed');
+          closeErrCompClosed.push({ n, payload });
+        },
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: () => {},
+      },
+    );
+  } catch (err) {
+    closeErrThrown = err;
+  }
+  assert.ok(closeErrThrown instanceof Error);
+  assert.match(closeErrThrown.message, /HTTP 503 Target Close Failed/);
+  assert.match(closeErrThrown.message, /compensated=\[#1854, #1855, #1856\], uncompensated=\[\]/);
+  assert.match(closeErrThrown.cause?.message ?? '', /HTTP 503 Target Close Failed/);
+  assert.equal(closeErrTargetCommented, false, 'must NOT post misleading superseded comment on #1598 when closeIssue(#1598) throws');
+  assert.deepEqual(closeErrRemoved, [], 'must NOT detach coupled #1725 -> #1598 when closeIssue(#1598) throws');
+  assert.deepEqual(closeErrCompClosed.map((c) => c.n), [1854, 1855, 1856], 'must compensate all created replacements when closeIssue(#1598) throws and target stays open');
+  assert.ok(closeErrCompClosed.every((c) => extractAbortedSplitTarget({ stateReason: 'NOT_PLANNED', trustedAuthor: true, body: c.payload.body }) === 1598));
+
+  // (c) closeIssue throws AND verification fetchIssue ALSO throws ->
+  //     replacements MUST NOT be closed (prevents permanent scope loss), explicit error names target + replacement numbers + both errors!
+  let unverifNum = 1856;
+  let unverifCloseAttempted = false;
+  let unverifTargetCommented = false;
+  const unverifRemoved = [];
+  const unverifCompClosed = [];
+  let unverifErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: 'Step 4 closeIssue + verify fetchIssue both throw -> fail closed without closing replacements',
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Must not detach when target close state is unknown' }],
+        splits: [validSplitPlan.splits[0]],
+        issues: [],
+      },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchIssue: (_r, n) => {
+          if (n === 1598 && unverifCloseAttempted) throw new Error('HTTP 504 Verify Timeout');
+          const found = openBoard.find((o) => o.number === n);
+          return mkLiveTask(n, { title: found?.title ?? '', body: found?.body ?? '' });
+        },
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: (_r, n) => (n === 1725 ? [{ id: 91598, number: 1598, state: 'open' }] : []),
+        fetchIssueBlocking: (_r, n) => (n === 1598 ? [{ number: 1725, state: 'open' }] : []),
+        fetchProjectItemStatus: () => 'Backlog',
+        createIssue: (_r, p) => { const num = ++unverifNum; return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p }; },
+        attachBlocker: () => {},
+        removeBlocker: (_r, n, bid) => unverifRemoved.push({ n, bid }),
+        postIssueComment: (_r, n) => { if (n === 1598) unverifTargetCommented = true; },
+        closeIssue: (_r, n, payload) => {
+          if (n === 1598) {
+            unverifCloseAttempted = true;
+            throw new Error('HTTP 503 Target Close Failed');
+          }
+          unverifCompClosed.push({ n, payload });
+        },
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: () => {},
+      },
+    );
+  } catch (err) {
+    unverifErr = err;
+  }
+  assert.ok(unverifErr instanceof Error);
+  assert.deepEqual(unverifCompClosed, [], 'must NOT blindly close replacements when target state cannot be verified');
+  assert.equal(unverifTargetCommented, false);
+  assert.deepEqual(unverifRemoved, []);
+  assert.match(unverifErr.message, /#1598/);
+  assert.match(unverifErr.message, /#1857, #1858, #1859/);
+  assert.match(unverifErr.message, /HTTP 503 Target Close Failed/);
+  assert.match(unverifErr.message, /HTTP 504 Verify Timeout/);
+  assert.match(unverifErr.cause?.message ?? '', /HTTP 503 Target Close Failed/);
+
+  // 6b-3c. Compensation retries (up to 3x), budget decrement, invalid rep number, & fail-closed uncompensated errors across Steps 2 & 3
+  // (i) Transient closeIssue failure on attempt 1, succeeds on attempt 2 -> compensated with 0 uncompensated + totalCreated budget restored
+  let retryCreateCount = 0;
+  let budgetFollowUpCount = 0;
+  const retryAttemptsByNum = new Map();
+  const retryHookLog = [];
+  const budgetTopics = [
+    'オーディオバッファのスレッド間コピー削減',
+    'ピアノロールのベロシティ編集ショートカット追加',
+    'ミキサーセンド経路の位相反転スイッチ実装',
+    'プレイリストクリップのフェードカーブ描画改善',
+    'チャンネルラックのグループフィルタ切替修正',
+    'ブラウザーツリーのサンプル検索インデックス更新',
+    'テンポオートメーションの補間精度向上',
+    'プロジェクト保存時のメタデータ整合性検証',
+    '波形サムネイルキャッシュのメモリ上限設定',
+    'キーボードショートカット設定のインポート対応',
+    'マスター出力メーターのピークホールド表示修正',
+    'サンプルスライサーの過渡点検出閾値調整',
+    'ステップシーケンサーのパターン複製処理改善',
+    'パターンピッカーのドラッグ並べ替え挙動修正',
+    '録音入力モニタリングの遅延補正値永続化',
+    'エフェクトスロットのバイパス状態同期修正',
+    'メトロノーム音量のプリセット復元処理追加',
+    '書き出しダイアログのビット深度選択肢検証',
+  ];
+  const eighteenTopLevelIssues = budgetTopics.map((topic, i) => ({
+    ...mkRep(topic, 'app/src/main.ts', 'M', {
+      accept: `node --test spec/harness-v2.test.mjs --test-name-pattern=budgetCheck${i}`,
+    }),
+    body: `app/src/main.ts\n\`\`\`accept\nnode --test spec/harness-v2.test.mjs --test-name-pattern=budgetCheck${i}\n\`\`\`\n\n${PM_MARKER}`,
+    type: 'Task',
+    blocked_by: [],
+    blocked_by_local: [],
+  }));
+  const retryOkRes = applyPlan(
+    'signature-studio/signature-studio',
+    { action: 'apply', reason: 'Compensation closeIssue retry attempt 1 fails -> attempt 2 succeeds and restores totalCreated budget', unblocks: [], splits: [validSplitPlan.splits[0]], issues: eighteenTopLevelIssues },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => (retryCreateCount > 0 ? [{ number: 1796, title: 'Race PR', body: '', headRefName: 'agent/issue-1598' }] : []),
+      fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: (_r, p) => {
+        if (retryCreateCount < 3) {
+          retryCreateCount++;
+          const num = 1860 + retryCreateCount;
+          return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p };
+        }
+        budgetFollowUpCount++;
+        const num = 2100 + budgetFollowUpCount;
+        return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p };
+      },
+      attachBlocker: () => {},
+      postIssueComment: () => {},
+      closeIssue: (_r, n) => {
+        const tries = (retryAttemptsByNum.get(n) ?? 0) + 1;
+        retryAttemptsByNum.set(n, tries);
+        if (n === 1861 && tries === 1) throw new Error('HTTP 502 transient close error');
+      },
+      onCompensateRetry: (info) => retryHookLog.push({ targetNum: info.targetNum, replacementNum: info.replacementNum, attempt: info.attempt }),
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => {},
+    },
+  );
+  assert.deepEqual(retryOkRes.skipped?.[0]?.compensated, [1861, 1862, 1863]);
+  assert.equal('uncompensated' in (retryOkRes.skipped?.[0] ?? {}), false, 'recovered retry must leave 0 uncompensated');
+  assert.equal(retryOkRes.applied.length, 18, 'Step 3 full compensation must decrement totalCreated so all 18 subsequent issues fit in MAX_ISSUES_PER_RUN=20');
+  assert.equal(retryAttemptsByNum.get(1861), 2);
+  assert.deepEqual(retryHookLog, [{ targetNum: 1598, replacementNum: 1861, attempt: 1 }]);
+
+  // (ii) Persistent closeIssue failure across all 3 attempts in Step 3 -> MUST throw buildSplitCompensationError (never exit 0 with orphans!)
+  let permFailCreateCount = 0;
+  const permFailTries = new Map();
+  const permFailComments = [];
+  const permFailDone = [];
+  let permFailStep3Err = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      { action: 'apply', reason: 'Compensation closeIssue fails all 3 attempts in Step 3', unblocks: [], splits: [validSplitPlan.splits[0]], issues: [] },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => (permFailCreateCount > 0 ? [{ number: 1795, title: 'Race PR', body: '', headRefName: 'agent/issue-1598' }] : []),
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: () => [],
+        fetchIssueBlocking: () => [],
+        fetchProjectItemStatus: () => 'Backlog',
+        createIssue: (_r, p) => {
+          permFailCreateCount++;
+          const num = 1870 + permFailCreateCount;
+          return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p };
+        },
+        attachBlocker: () => {},
+        postIssueComment: (_r, n, body) => permFailComments.push({ n, body }),
+        closeIssue: (_r, n) => {
+          const tries = (permFailTries.get(n) ?? 0) + 1;
+          permFailTries.set(n, tries);
+          if (n === 1872) throw new Error('HTTP 500 Persistent Close Failure');
+        },
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: (_p, itemId, _f, optId) => { if (optId === 'O_Done') permFailDone.push(itemId); },
+      },
+    );
+  } catch (err) {
+    permFailStep3Err = err;
+  }
+  assert.equal(permFailTries.get(1872), 3, 'must retry closeIssue exactly 3 times before throwing uncompensated error');
+  assert.ok(permFailStep3Err instanceof Error, 'Step 3 late abort with uncompensated replacements MUST throw (never exit 0)');
+  assert.match(permFailStep3Err.message, /gained open PR\(s\) \(#1795\) before close/);
+  assert.match(permFailStep3Err.message, /compensated=\[#1871, #1873\], uncompensated=\[#1872\(HTTP 500 Persistent Close Failure\)\]/);
+  assert.deepEqual(permFailComments.map((c) => c.n), [1871, 1873], 'must not post false closing comment on uncompensated issue');
+  assert.deepEqual(permFailDone, ['PVTI_I_1871', 'PVTI_I_1873'], 'must not mark uncompensated still-open issue as Done');
+
+  // (iii) Persistent closeIssue failure across all 3 attempts in Step 2 -> surfaced in thrown Error message + cause
+  let step2UncompCreates = 0;
+  let step2UncompCloseTries = 0;
+  let step2UncompErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      { action: 'apply', reason: 'Compensation closeIssue fails all 3 attempts in Step 2', unblocks: [], splits: [validSplitPlan.splits[0]], issues: [] },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: () => [],
+        fetchIssueBlocking: () => [],
+        fetchProjectItemStatus: () => 'Backlog',
+        createIssue: (_r, p) => {
+          step2UncompCreates++;
+          if (step2UncompCreates === 2) throw new Error('HTTP 502 Bad Gateway on replacement #2');
+          return { number: 1876, id: 91876, node_id: 'I_1876', ...p };
+        },
+        attachBlocker: () => {},
+        postIssueComment: () => {},
+        closeIssue: () => {
+          step2UncompCloseTries++;
+          throw new Error('HTTP 503 Close Unavailable');
+        },
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: () => {},
+      },
+    );
+  } catch (err) {
+    step2UncompErr = err;
+  }
+  assert.equal(step2UncompCloseTries, 3);
+  assert.ok(step2UncompErr instanceof Error);
+  assert.match(step2UncompErr.message, /HTTP 502 Bad Gateway on replacement #2/);
+  assert.match(step2UncompErr.message, /compensated=\[\], uncompensated=\[#1876\(HTTP 503 Close Unavailable\)\]/);
+  assert.match(step2UncompErr.cause?.message ?? '', /HTTP 502 Bad Gateway on replacement #2/);
+
+  // (iv) Non-integer replacement number in createdForCompensation -> recorded in uncompensated instead of silently skipped
+  let badNumCreates = 0;
+  let badNumErr = null;
+  try {
+    applyPlan(
+      'signature-studio/signature-studio',
+      { action: 'apply', reason: 'Malformed createIssue response without integer number must surface in uncompensated', unblocks: [], splits: [validSplitPlan.splits[0]], issues: [] },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => [],
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: () => [],
+        fetchIssueBlocking: () => [],
+        fetchProjectItemStatus: () => 'Backlog',
+        createIssue: (_r, p) => {
+          badNumCreates++;
+          if (badNumCreates === 1) return { number: undefined, id: 99999, node_id: 'I_BAD', ...p };
+          throw new Error('HTTP 502 Bad Gateway on replacement #2');
+        },
+        attachBlocker: () => {},
+        postIssueComment: () => {},
+        closeIssue: () => {},
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: () => {},
+      },
+    );
+  } catch (err) {
+    badNumErr = err;
+  }
+  assert.ok(badNumErr instanceof Error);
+  assert.match(badNumErr.message, /uncompensated=\[null\(invalid replacement issue number\)\]/);
+
+  // 6b-4. Live applyPlan Phase 0 caps: < 2 replacements skipped & > MAX_SPLITS_PER_RUN (6th split) skipped
+  let capSplitNum = 1880;
+  const distinctTopics = [
+    ['ピアノロールのクオンタイズ設定永続化', 'MIDI CC レーン描画の最適化'],
+    ['ミキサーインサートルーティング検証', 'センドバスのフェーダー応答改善'],
+    ['チャンネルラックのスイング比率反映', 'ステップシーケンサーのアクセント制御'],
+    ['プレイリストのオートメーションクリップ編集', 'タイムマーカー移動時のスナップ精度'],
+    ['ブラウザーツリーのタグ絞り込み検索', 'サンプルプレビュー波形のキャッシュ化'],
+    ['プロジェクト書き出し時のステム分離処理', 'テンポマップ変化点のメタデータ出力'],
+  ];
+  const sixLiveSplits = sixSplitBoard.map((o, i) => ({
+    target_issue: o.number,
+    rationale: `Live cap test split ${i}`,
+    replacements: [
+      { ...mkRep(distinctTopics[i][0], 'app/src/main.ts', 'M', { accept: `node --test spec/harness-v2.test.mjs --test-name-pattern=capA${i}` }), type: 'Task', blocked_by_local: [] },
+      { ...mkRep(distinctTopics[i][1], 'app/src/ui/desktop.ts', 'M', { accept: `node --test spec/harness-v2.test.mjs --test-name-pattern=capB${i}` }), type: 'Task', blocked_by_local: [] },
+    ],
+  }));
+  const liveSplitCapRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Live split cap and <2 replacement guard',
+      unblocks: [],
+      splits: [
+        { target_issue: 1598, rationale: 'Only 1 replacement -> skipped', replacements: [validSplitPlan.splits[0].replacements[0]] },
+        ...sixLiveSplits,
+      ],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => [...openBoard, ...sixSplitBoard],
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssue: (_r, n) => mkLiveTask(n),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: (_r, p) => { const num = ++capSplitNum; return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p }; },
+      attachBlocker: () => {},
+      postIssueComment: () => {},
+      closeIssue: () => {},
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => {},
+    },
+  );
+  assert.equal(liveSplitCapRes.splits.length, MAX_SPLITS_PER_RUN);
+  assert.equal(liveSplitCapRes.skipped?.length, 2);
+  assert.match(liveSplitCapRes.skipped[0].reason, /requires >= 2 replacements/);
+  assert.match(liveSplitCapRes.skipped[1].reason, /per-run split cap reached \(5\/5\)/);
+
+  // 6c. Split pre-check failure: if replacement[1] fails live dedupe, ZERO issues created & target NOT closed
+  let createdDuringFailedSplit = false;
+  let closedDuringFailedSplit = false;
+  const atomicFailRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Live dedupe failure on replacement[1]',
+      splits: [validSplitPlan.splits[0]],
+      unblocks: [],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchIssue: () => mkLiveTask(1598, { title: openBoard[1].title, body: openBoard[1].body }),
+      fetchOpenIssues: () => [
+        ...openBoard,
+        { number: 1850, title: c5Serum2.title, body: c5Serum2.body },
+      ],
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: () => {
+        createdDuringFailedSplit = true;
+        throw new Error('must not create partial split issues');
+      },
+      closeIssue: () => {
+        closedDuringFailedSplit = true;
+        throw new Error('must not close split target on pre-check failure');
+      },
+    },
+  );
+  assert.equal(createdDuringFailedSplit, false);
+  assert.equal(closedDuringFailedSplit, false);
+  assert.equal(atomicFailRes.splits.length, 0);
+  assert.equal(atomicFailRes.skipped?.length, 1);
+  assert.match(atomicFailRes.skipped[0].reason, /duplicates/);
+
+  // 6d. Live split target guards in applyPlan Phase 0: ANY open PR on agent/issue-1598 (canonical headRefName), live Project #3 Status outside Backlog/Ready/null, untrusted author, non-Task, missing node_id
+  for (const [label, opts, shouldSplit, expectedSkipRe] of [
+    ['open-pr-on-target', { openPrs: [{ number: 1755, title: 'WIP', body: '', headRefName: 'agent/issue-1598' }] }, false, /live open PR\(s\) exist/],
+    ['status-in-progress', { status: 'In progress' }, false, /Project #3 Status is "In progress"/],
+    ['status-in-review', { status: 'In review' }, false, /Project #3 Status is "In review"/],
+    ['status-done', { status: 'Done' }, false, /Project #3 Status is "Done"/],
+    ['status-backlog', { status: 'Backlog' }, true, null],
+    ['status-ready', { status: 'Ready' }, true, null],
+    ['status-unassigned-null', { status: null }, true, null],
+    ['untrusted-stranger', { issueExtra: { user: strangerUser } }, false, /author is not trusted/],
+    ['untrusted-random-bot', { issueExtra: { user: randomBotUser } }, false, /author is not trusted/],
+    ['untrusted-null', { issueExtra: { user: null } }, false, /author is not trusted/],
+    ['non-task-feature', { issueExtra: { type: { name: 'Feature' } } }, false, /type is not Task/],
+    ['non-task-null', { issueExtra: { type: null } }, false, /type is not Task/],
+    ['missing-node-id', { issueExtra: { node_id: null } }, false, /missing node_id/],
+  ]) {
+    let n = 1900;
+    const guardRes = applyPlan(
+      'signature-studio/signature-studio',
+      { action: 'apply', reason: `Split guard ${label}`, splits: [validSplitPlan.splits[0]], unblocks: [], issues: [] },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchIssue: () => mkLiveTask(1598, { title: openBoard[1].title, body: openBoard[1].body, ...(opts.issueExtra ?? {}) }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: () => [],
+        fetchIssueBlocking: () => [],
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => opts.openPrs ?? [],
+        fetchProjectItemStatus: () => (opts.status !== undefined ? opts.status : 'Backlog'),
+        createIssue: (_r, p) => ({ number: ++n, id: 90000 + n, node_id: `I_${n}`, ...p }),
+        attachBlocker: () => {},
+        postIssueComment: () => {},
+        closeIssue: () => {},
+        addProjectItem: (_p, nid) => `PVTI_${nid}`,
+        setProjectField: () => {},
+      },
+    );
+    assert.equal(guardRes.splits.length, shouldSplit ? 1 : 0, `split live guard case ${label}`);
+    if (!shouldSplit && expectedSkipRe) {
+      assert.match(guardRes.skipped?.[0]?.reason ?? '', expectedSkipRe, `split live guard reason ${label}`);
+    }
+  }
+
+  // 6e. Phase 0 Coupled Atomicity: if split #1598 fails preflight, Phase A MUST NOT detach #1598 from dependent #1725!
+  for (const [label, failOpts] of [
+    ['open-pr-on-target', { openPrs: [{ number: 1799, title: 'WIP', body: '', headRefName: 'agent/issue-1598' }], status: 'Backlog' }],
+    ['target-in-progress', { openPrs: [], status: 'In progress' }],
+  ]) {
+    const coupledOps = [];
+    const coupledRes = applyPlan(
+      'signature-studio/signature-studio',
+      {
+        action: 'apply',
+        reason: `Coupled atomicity (${label}): unblock #1725 removing [#1598] + split #1598`,
+        unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 only so #1598 can be split' }],
+        splits: [validSplitPlan.splits[0]],
+        issues: [],
+      },
+      {
+        repoRoot: repo,
+        fetchProject: mockProjectWithDone,
+        fetchOpenIssues: () => openBoard,
+        fetchClosedIssues: () => [],
+        fetchOpenPrs: () => failOpts.openPrs,
+        fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+        fetchIssueComments: () => [],
+        fetchIssueBlockers: (_r, n) => (n === 1725 ? [{ id: 91598, number: 1598, state: 'open' }] : []),
+        fetchIssueBlocking: (_r, n) => (n === 1598 ? [{ number: 1725, state: 'open' }] : []),
+        fetchProjectItemStatus: (_p, nid) => (nid === 'I_1598' ? failOpts.status : 'Backlog'),
+        removeBlocker: (_r, n, bid) => coupledOps.push({ op: 'removeBlocker', n, bid }),
+        postIssueComment: (_r, n, body) => coupledOps.push({ op: 'comment', n, body }),
+        setProjectField: (_p, itemId, fieldId, optionId) => coupledOps.push({ op: 'setField', itemId, fieldId, optionId }),
+        createIssue: () => { throw new Error('must not create split replacements when preflight fails'); },
+        closeIssue: () => { throw new Error('must not close split target when preflight fails'); },
+      },
+    );
+    assert.deepEqual(coupledOps, [], `coupled atomicity (${label}): ZERO Phase A mutations when split #1598 fails preflight`);
+    assert.equal(coupledRes.unblocked.length, 0);
+    assert.equal(coupledRes.splits.length, 0);
+    assert.equal(coupledRes.skipped?.length, 2);
+    assert.match(coupledRes.skipped[1].reason, /split target\(s\) #1598 failed preflight/);
+  }
+
+  // Coupled atomicity partial: #1725 unblocks [1598, 1604], split #1598 fails preflight -> #1604 still detaches while #1598 stays attached!
+  const partialOps = [];
+  const partialBlockers = new Map([
+    [1725, [{ id: 91598, number: 1598, state: 'open' }, { id: 91604, number: 1604, state: 'open' }]],
+  ]);
+  const partialCoupledRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Unblock [1598, 1604] where split #1598 fails preflight',
+      unblocks: [{ issue: 1725, remove_blockers: [1598, 1604], rationale: 'Remove spurious blockers #1598 and #1604' }],
+      splits: [validSplitPlan.splits[0]],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [{ number: 1799, title: 'WIP', body: '', headRefName: 'agent/issue-1598' }],
+      fetchIssue: (_r, n) => mkLiveTask(n),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: (_r, n) => [...(partialBlockers.get(n) ?? [])],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      removeBlocker: (_r, n, bid) => {
+        partialOps.push({ n, bid });
+        partialBlockers.set(n, (partialBlockers.get(n) ?? []).filter((b) => b.id !== bid));
+      },
+      postIssueComment: () => {},
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => {},
+    },
+  );
+  assert.deepEqual(partialOps, [{ n: 1725, bid: 91604 }], 'must detach non-failed #1604 while withholding failed split target #1598');
+  assert.deepEqual(partialCoupledRes.unblocked, [{ issue: 1725, removed: [1604], remainingOpenBlockers: [1598], promotedToReady: false }]);
+
+  // Coupled atomicity with protected pm-decomposed prereq: #1725 cannot detach #1598 -> Phase 0 rejects split #1598 -> ZERO mutations on either!
+  const protectedCoupledOps = [];
+  const protectedCoupledRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Dependent #1725 has protected pm-decomposed prereq=#1598',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Try detaching protected prereq' }],
+      splits: [validSplitPlan.splits[0]],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssue: (_r, n) => mkLiveTask(n, { title: openBoard.find((o) => o.number === n)?.title ?? '', body: openBoard.find((o) => o.number === n)?.body ?? '' }),
+      fetchIssueComments: (_r, n) => (n === 1725 ? [{ user: workerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1598 --> real prereq` }] : []),
+      fetchIssueBlockers: (_r, n) => (n === 1725 ? [{ id: 91598, number: 1598, state: 'open' }] : []),
+      fetchIssueBlocking: (_r, n) => (n === 1598 ? [{ number: 1725, state: 'open' }] : []),
+      fetchProjectItemStatus: () => 'Backlog',
+      removeBlocker: (_r, n, bid) => protectedCoupledOps.push({ op: 'removeBlocker', n, bid }),
+      createIssue: () => { throw new Error('must not create split when dependent has protected pm-decomposed prereq'); },
+      closeIssue: () => { throw new Error('must not close split when dependent has protected pm-decomposed prereq'); },
+    },
+  );
+  assert.deepEqual(protectedCoupledOps, []);
+  assert.equal(protectedCoupledRes.unblocked.length, 0);
+  assert.equal(protectedCoupledRes.splits.length, 0);
+
+  // Cross-split dependency edges (chained splits) MUST fail closed in both validatePmPlan and applyPlan Phase 0!
+  const boardChainedSplits = [
+    { number: 1598, title: 'C-5 monolith', body: 'lift/runtime/ss_wall_wrp1.c', trustedAuthor: true, issueType: 'Task', openBlockers: [], openBlocking: [1604] },
+    { number: 1604, title: 'C-4 batch', body: 'inputs/plugin-classes.tsv', trustedAuthor: true, issueType: 'Task', openBlockers: [1598], openBlocking: [] },
+  ];
+  const boardTwoSplits = [
+    { number: 1598, title: 'C-5 monolith', body: 'lift/runtime/ss_wall_wrp1.c', trustedAuthor: true, issueType: 'Task', openBlockers: [], openBlocking: [] },
+    { number: 1604, title: 'C-4 batch', body: 'inputs/plugin-classes.tsv', trustedAuthor: true, issueType: 'Task', openBlockers: [], openBlocking: [] },
+  ];
+  const chainedSplitReps = [
+    mkRep('内蔵プラグイン Sytrus 単独タスク', 'lift/plugins/sytrus/plugin.tsv\n- inputs/plugin-classes.tsv', 'M'),
+    mkRep('内蔵プラグイン Harmor 単独タスク', 'lift/plugins/harmor/plugin.tsv\n- inputs/plugin-classes.tsv', 'M'),
+  ];
+  const chainedSplitPlan = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Chained splits where #1598 blocks #1604 must fail closed',
+      splits: [
+        { target_issue: 1598, rationale: 'Split #1598 into staged C-5 tasks', replacements: [c5Stage1, c5Serum2] },
+        { target_issue: 1604, rationale: 'Split #1604 into single-plugin C-4 tasks', replacements: chainedSplitReps },
+      ],
+    },
+    { openIssues: boardChainedSplits, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(chainedSplitPlan.ok, false);
+  assert.match(chainedSplitPlan.error, /cross-split.*mutually independent/i);
+
+  const liveChainedRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Live chained splits (#1598 blocks #1604) must fail closed in Phase 0',
+      unblocks: [],
+      splits: [
+        { target_issue: 1598, rationale: 'Split #1598', replacements: [c5Stage1, c5Serum2] },
+        { target_issue: 1604, rationale: 'Split #1604', replacements: chainedSplitReps },
+      ],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => boardChainedSplits,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssue: (_r, n) => mkLiveTask(n, { title: boardChainedSplits.find((o) => o.number === n)?.title ?? '', body: boardChainedSplits.find((o) => o.number === n)?.body ?? '' }),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: (_r, n) => (n === 1604 ? [{ id: 91598, number: 1598, state: 'open' }] : []),
+      fetchIssueBlocking: (_r, n) => (n === 1598 ? [{ number: 1604, state: 'open' }] : []),
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: () => { throw new Error('must not create replacements for cross-split chained targets'); },
+      closeIssue: () => { throw new Error('must not close cross-split chained targets'); },
+    },
+  );
+  assert.equal(liveChainedRes.splits.length, 0);
+  assert.equal(liveChainedRes.skipped?.length, 2);
+  assert.match(liveChainedRes.skipped[0].reason, /cross-split.*mutually independent/i);
+  assert.match(liveChainedRes.skipped[1].reason, /cross-split.*mutually independent/i);
+
+  // 6f. Reject reserved <!-- harness-v2: markers in LLM-authored input (validatePmPlan & applyPlan fail-closed)
+  const injectedSplitMarker = `${PM_SPLIT_MARKER_PREFIX} superseded-by=#1 -->`;
+  const injectedDecompMarker = `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1 -->`;
+  for (const [label, rawPlanWithMarker] of [
+    ['issue-body-pm-split', { action: 'apply', reason: 'Injected marker in issue body', issues: [{ ...mkRep('Injected marker issue body test', 'app/src/main.ts', 'M'), body: `app/src/main.ts\n${injectedSplitMarker}\n\`\`\`accept\nnpm --prefix app run build\n\`\`\`` }] }],
+    ['issue-title-pm-decomposed', { action: 'apply', reason: 'Injected marker in issue title', issues: [mkRep(`Injected title ${injectedDecompMarker}`, 'app/src/main.ts', 'M')] }],
+    ['unblock-rationale', { action: 'apply', reason: 'Injected marker in unblock rationale', unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: `Valid length rationale ${injectedDecompMarker}` }] }],
+    ['split-rationale', { action: 'apply', reason: 'Injected marker in split rationale', unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 cleanly' }], splits: [{ target_issue: 1598, rationale: `Bad rationale ${injectedSplitMarker}`, replacements: [c5Stage1, c5Serum2] }] }],
+    ['split-replacement-body', { action: 'apply', reason: 'Injected marker in replacement body', unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 cleanly' }], splits: [{ target_issue: 1598, rationale: 'Valid split rationale text', replacements: [{ ...c5Stage1, body: `${c5Stage1.body}\n${injectedSplitMarker}` }, c5Serum2] }] }],
+    ['split-replacement-title', { action: 'apply', reason: 'Injected marker in replacement title', unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 cleanly' }], splits: [{ target_issue: 1598, rationale: 'Valid split rationale text', replacements: [{ ...c5Stage1, title: `Bad rep ${injectedDecompMarker}` }, c5Serum2] }] }],
+  ]) {
+    const mr = validatePmPlan(rawPlanWithMarker, { openIssues: openBoard, closedIssues: [], repoRoot: repo });
+    assert.equal(mr.ok, false, `reserved marker case ${label} must fail in validatePmPlan`);
+    assert.match(mr.error, /reserved harness marker/i, `reserved marker case ${label} error message`);
+  }
+
+  const liveMarkerSkipRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Live applyPlan defense-in-depth against reserved harness markers',
+      unblocks: [{ issue: 1725, remove_blockers: [1599], rationale: `Injected unblock ${injectedDecompMarker}` }],
+      splits: [{
+        target_issue: 1598,
+        rationale: 'Split with injected superseded marker on replacement',
+        replacements: [
+          { ...c5Stage1, body: `${c5Stage1.body}\n${injectedSplitMarker}\n${PM_MARKER}`, type: 'Task', blocked_by_local: [] },
+          { ...c5Serum2, body: `${c5Serum2.body}\n${PM_MARKER}`, type: 'Task', blocked_by_local: [] },
+        ],
+      }],
+      issues: [
+        { ...mkRep('Top-level issue with spoofed pm-split marker', 'app/src/main.ts', 'M'), body: `app/src/main.ts\n${injectedSplitMarker}\n\`\`\`accept\nnpm --prefix app run build\n\`\`\`\n${PM_MARKER}`, type: 'Task', blocked_by_local: [] },
+        { ...mkRep('Top-level issue with spoofed pm-split-from marker', 'app/src/ui/desktop.ts', 'M'), body: `app/src/ui/desktop.ts\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1598 -->\n\`\`\`accept\nnpm --prefix app run build\n\`\`\`\n${PM_MARKER}`, type: 'Task', blocked_by_local: [] },
+      ],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssue: (_r, n) => mkLiveTask(n),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      removeBlocker: () => { throw new Error('must not removeBlocker on injected rationale'); },
+      createIssue: () => { throw new Error('must not createIssue on injected marker'); },
+      closeIssue: () => { throw new Error('must not closeIssue on injected marker'); },
+    },
+  );
+  assert.equal(liveMarkerSkipRes.unblocked.length, 0);
+  assert.equal(liveMarkerSkipRes.splits.length, 0);
+  assert.equal(liveMarkerSkipRes.applied.length, 0);
+  assert.equal(liveMarkerSkipRes.skipped?.length, 4);
+  for (const sk of liveMarkerSkipRes.skipped) {
+    assert.match(sk.reason, /reserved harness marker/i);
+  }
+
+  // 7. Strict L-117 NOT_PLANNED preservation (zero global issueSimilarity bypass!) & replacement-scoped split target exclusion
+  const monolithTitle = `${c5Stage1.title}（Serum 2・Vital・OTT 一括）`;
+  const closedSupersededMonolith = {
+    number: 1598,
+    title: monolithTitle,
+    body: `${c5Stage1.body}\n\n${PM_SPLIT_MARKER_PREFIX} superseded-by=#1801,#1802 -->`,
+    stateReason: 'NOT_PLANNED',
+    trustedAuthor: true,
+  };
+  const exactMonolithRefile = mkRep(monolithTitle, 'lift/runtime/ss_wall_wrp1.c', 'L', {
+    accept: 'cargo test --locked --manifest-path lift/Cargo.toml -p ss-build',
+  });
+  const closedHumanRejected = {
+    number: 1546,
+    title: monolithTitle,
+    body: c5Stage1.body,
+    stateReason: 'NOT_PLANNED',
+    trustedAuthor: true,
+  };
+  const closedUntrustedSpoof = { ...closedSupersededMonolith, number: 1597, trustedAuthor: false };
+  const closedCompletedWithMarker = { ...closedSupersededMonolith, number: 1596, stateReason: 'COMPLETED' };
+
+  assert.equal(isSupersededSplitMonolith(closedSupersededMonolith), true);
+  assert.equal(isSupersededSplitMonolith(closedHumanRejected), false);
+  assert.equal(isSupersededSplitMonolith(closedUntrustedSpoof), false);
+  assert.equal(isSupersededSplitMonolith(closedCompletedWithMarker), false);
+  // No global bypass in issueSimilarity: closed NOT_PLANNED monolith STILL blocks near-identical top-level re-files per L-117!
+  assert.equal(issueSimilarity(c5Stage1, closedSupersededMonolith).isDuplicate, true, 'closed NOT_PLANNED monolith must still suppress near-identical top-level re-files (L-117)');
+  assert.equal(issueSimilarity(exactMonolithRefile, closedSupersededMonolith).isDuplicate, true);
+  assert.equal(issueSimilarity(c5Stage1, closedHumanRejected).isDuplicate, true);
+  assert.equal(issueSimilarity(c5Stage1, closedUntrustedSpoof).isDuplicate, true);
+  assert.equal(issueSimilarity(c5Stage1, closedCompletedWithMarker).isDuplicate, true);
+
+  const topLevelNearRefile = validatePmPlan(
+    { action: 'apply', reason: 'Top-level near-identical re-file against closed superseded monolith must fail (L-117)', issues: [c5Stage1] },
+    { openIssues: [], closedIssues: [closedSupersededMonolith], repoRoot: repo },
+  );
+  assert.equal(topLevelNearRefile.ok, false);
+  assert.match(topLevelNearRefile.error, /duplicates existing issue/);
+  const exactRefileRes = validatePmPlan(
+    { action: 'apply', reason: 'Exact-title re-file of superseded monolith must fail', issues: [exactMonolithRefile] },
+    { openIssues: [], closedIssues: [closedSupersededMonolith], repoRoot: repo },
+  );
+  assert.equal(exactRefileRes.ok, false);
+  assert.match(exactRefileRes.error, /duplicates existing issue/);
+  const humanRejectedRes = validatePmPlan(
+    { action: 'apply', reason: 'Blocked by human-rejected NOT_PLANNED without marker', issues: [c5Stage1] },
+    { openIssues: [], closedIssues: [closedHumanRejected], repoRoot: repo },
+  );
+  assert.equal(humanRejectedRes.ok, false);
+  assert.match(humanRejectedRes.error, /duplicates existing issue/);
+  const untrustedSpoofRes = validatePmPlan(
+    { action: 'apply', reason: 'Blocked by untrusted spoofed split marker', issues: [c5Stage1] },
+    { openIssues: [], closedIssues: [closedUntrustedSpoof], repoRoot: repo },
+  );
+  assert.equal(untrustedSpoofRes.ok, false);
+  assert.match(untrustedSpoofRes.error, /duplicates existing issue/);
+
+  // Replacement-scoped exclusion: splitting the OPEN monolith #1598 accepts its own high-overlap replacement c5Stage1!
+  const splitTargetOverlapOk = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split replacements targeting open monolith #1598 are strictly excluded from dedupe against #1598 itself',
+      splits: [{ target_issue: 1598, rationale: 'Split open monolith #1598 into staged tasks', replacements: [c5Stage1, c5Serum2] }],
+    },
+    {
+      openIssues: [{ number: 1598, title: monolithTitle, body: c5Stage1.body, trustedAuthor: true, issueType: 'Task', openBlockers: [], openBlocking: [] }],
+      closedIssues: [],
+      repoRoot: repo,
+    },
+  );
+  assert.equal(splitTargetOverlapOk.ok, true, splitTargetOverlapOk.error ?? '');
+
+  // 7b. Target-scoped aborted-split compensation marker (PM_SPLIT_ABORTED_MARKER_PREFIX / PM_SPLIT_ABORTED_RE / extractAbortedSplitTarget):
+  //     re-splitting still-open #1598 exempts trusted NOT_PLANNED replacements stamped target=#1598 ONLY for #1598's own split;
+  //     top-level issues, splits for OTHER targets (#1605), and untrusted spoofs MUST STILL reject with /duplicates existing issue/!
+  assert.equal(PM_SPLIT_ABORTED_MARKER_PREFIX, '<!-- harness-v2:pm-split-aborted');
+  assert.equal(PM_SPLIT_ABORTED_RE.test('<!-- harness-v2:pm-split-aborted target=#1598 -->'), true);
+  const abortedComp1598Stage1 = {
+    number: 1831,
+    title: c5Stage1.title,
+    body: appendSplitMarkerToBody(`${c5Stage1.body}\n\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1598 -->\n\n${PM_MARKER}`, `${PM_SPLIT_ABORTED_MARKER_PREFIX} target=#1598 -->`),
+    stateReason: 'NOT_PLANNED',
+    trustedAuthor: true,
+  };
+  const abortedComp1598Serum2 = {
+    number: 1832,
+    title: c5Serum2.title,
+    body: appendSplitMarkerToBody(`${c5Serum2.body}\n\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1598 -->\n\n${PM_MARKER}`, `${PM_SPLIT_ABORTED_MARKER_PREFIX} target=#1598 -->`),
+    stateReason: 'NOT_PLANNED',
+    trustedAuthor: true,
+  };
+  const abortedCompUntrustedSpoof = { ...abortedComp1598Stage1, number: 1833, trustedAuthor: false };
+  assert.equal(extractAbortedSplitTarget(abortedComp1598Stage1), 1598);
+  assert.equal(extractAbortedSplitTarget(abortedCompUntrustedSpoof), null);
+  assert.equal(extractAbortedSplitTarget({ ...abortedComp1598Stage1, trustedAuthor: undefined }), null);
+  assert.equal(extractAbortedSplitTarget({ ...abortedComp1598Stage1, stateReason: 'COMPLETED' }), null);
+  assert.equal(extractAbortedSplitTarget({ ...abortedComp1598Stage1, body: `${c5Stage1.body}\n<!-- harness-v2:pm-split-aborted target=#0 -->` }), null);
+  assert.equal(extractAbortedSplitTarget(closedSupersededMonolith), null);
+  assert.equal(
+    appendSplitMarkerToBody(abortedComp1598Stage1.body, `${PM_SPLIT_ABORTED_MARKER_PREFIX} target=#1598 -->`),
+    abortedComp1598Stage1.body,
+    'appendSplitMarkerToBody must be idempotent for pm-split-aborted marker',
+  );
+
+  // Positive: re-splitting still-open #1598 succeeds in BOTH validatePmPlan AND applyPlan
+  const open1598And1605 = [
+    { number: 1598, title: monolithTitle, body: 'lift/runtime/ss_wall_wrp1.c', trustedAuthor: true, issueType: 'Task', openBlockers: [], openBlocking: [] },
+    { number: 1605, title: '内蔵エフェクト一括モノリス', body: 'inputs/plugin-classes.tsv', trustedAuthor: true, issueType: 'Task', openBlockers: [], openBlocking: [] },
+  ];
+  const resplitValidateOk = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Re-splitting still-open #1598 after prior aborted-split compensation must succeed',
+      splits: [{ target_issue: 1598, rationale: 'Retry splitting still-open #1598 after aborted run', replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: open1598And1605, closedIssues: [abortedComp1598Stage1, abortedComp1598Serum2], repoRoot: repo },
+  );
+  assert.equal(resplitValidateOk.ok, true, resplitValidateOk.error ?? '');
+
+  let resplitNextNum = 1920;
+  const resplitApplyOk = applyPlan('signature-studio/signature-studio', resplitValidateOk, {
+    repoRoot: repo,
+    fetchProject: mockProjectWithDone,
+    fetchOpenIssues: () => open1598And1605,
+    fetchClosedIssues: () => [abortedComp1598Stage1, abortedComp1598Serum2],
+    fetchOpenPrs: () => [],
+    fetchIssue: (_r, n) => mkLiveTask(n, { title: open1598And1605.find((o) => o.number === n)?.title ?? '', body: open1598And1605.find((o) => o.number === n)?.body ?? '' }),
+    fetchIssueComments: () => [],
+    fetchIssueBlockers: () => [],
+    fetchIssueBlocking: () => [],
+    fetchProjectItemStatus: () => 'Backlog',
+    createIssue: (_r, p) => { const num = ++resplitNextNum; return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p }; },
+    attachBlocker: () => {},
+    postIssueComment: () => {},
+    closeIssue: () => {},
+    addProjectItem: (_p, nid) => `PVTI_${nid}`,
+    setProjectField: () => {},
+  });
+  assert.equal(resplitApplyOk.splits.length, 1, 'applyPlan Phase 0/B must allow re-splitting still-open #1598 across its own aborted compensations');
+  assert.deepEqual(resplitApplyOk.splits[0].created.map((c) => c.number), [1921, 1922]);
+
+  // Negative 1: top-level issues re-filing the same title is REJECTED in validatePmPlan & skipped in applyPlan Phase C
+  const topLevelAbortedRefile = validatePmPlan(
+    { action: 'apply', reason: 'Top-level re-file against aborted split replacement must still fail (L-117)', issues: [c5Stage1] },
+    { openIssues: open1598And1605, closedIssues: [abortedComp1598Stage1], repoRoot: repo },
+  );
+  assert.equal(topLevelAbortedRefile.ok, false);
+  assert.match(topLevelAbortedRefile.error, /duplicates existing issue/);
+  const liveTopLevelAbortedSkip = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Phase C top-level issue must not exempt aborted split replacement',
+      unblocks: [],
+      splits: [],
+      issues: [{ ...c5Stage1, body: `${c5Stage1.body}\n\n${PM_MARKER}`, type: 'Task', blocked_by: [], blocked_by_local: [] }],
+    },
+    {
+      repoRoot: repo,
+      fetchOpenIssues: () => open1598And1605,
+      fetchClosedIssues: () => [abortedComp1598Stage1],
+      fetchOpenPrs: () => [],
+      createIssue: () => { throw new Error('Phase C must not bypass NOT_PLANNED for aborted-split replacement'); },
+    },
+  );
+  assert.equal(liveTopLevelAbortedSkip.applied.length, 0);
+  assert.match(liveTopLevelAbortedSkip.skipped?.[0]?.reason ?? '', /live duplicate/);
+
+  // Negative 2: splitting a DIFFERENT target #1605 MUST NOT exempt #1598's aborted replacement (validatePmPlan + applyPlan)
+  const otherTargetSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split for #1605 must not exempt #1598 aborted replacement',
+      splits: [{ target_issue: 1605, rationale: 'Attempting to reuse #1598 aborted replacement on #1605', replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: open1598And1605, closedIssues: [abortedComp1598Stage1], repoRoot: repo },
+  );
+  assert.equal(otherTargetSplit.ok, false);
+  assert.match(otherTargetSplit.error, /duplicates existing issue/);
+  const liveOtherTargetSkip = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Phase 0 split for #1605 must not exempt #1598 aborted replacement',
+      unblocks: [],
+      splits: [{ target_issue: 1605, rationale: 'Wrong target split', replacements: resplitValidateOk.splits[0].replacements }],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => open1598And1605,
+      fetchClosedIssues: () => [abortedComp1598Stage1],
+      fetchOpenPrs: () => [],
+      fetchIssue: (_r, n) => mkLiveTask(n),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: () => { throw new Error('must not exempt #1598 aborted replacement when splitting #1605'); },
+    },
+  );
+  assert.equal(liveOtherTargetSkip.splits.length, 0);
+  assert.match(liveOtherTargetSkip.skipped?.[0]?.reason ?? '', /duplicates/);
+
+  // Negative 3: untrusted trustedAuthor=false spoofed pm-split-aborted marker MUST be rejected in validatePmPlan & applyPlan
+  const spoofAbortedSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Untrusted spoofed pm-split-aborted marker must not grant exemption',
+      splits: [{ target_issue: 1598, rationale: 'Retry #1598 against untrusted spoof', replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: open1598And1605, closedIssues: [abortedCompUntrustedSpoof], repoRoot: repo },
+  );
+  assert.equal(spoofAbortedSplit.ok, false);
+  assert.match(spoofAbortedSplit.error, /duplicates existing issue/);
+  const liveSpoofAbortedSkip = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Phase 0 must reject untrusted spoofed pm-split-aborted marker',
+      unblocks: [],
+      splits: resplitValidateOk.splits,
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchOpenIssues: () => open1598And1605,
+      fetchClosedIssues: () => [abortedCompUntrustedSpoof],
+      fetchOpenPrs: () => [],
+      fetchIssue: (_r, n) => mkLiveTask(n),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: () => { throw new Error('must not exempt untrusted spoofed pm-split-aborted marker'); },
+    },
+  );
+  assert.equal(liveSpoofAbortedSkip.splits.length, 0);
+  assert.match(liveSpoofAbortedSkip.skipped?.[0]?.reason ?? '', /duplicates/);
+
+  // 8. Rich collectOpenIssues (author/issueType/comments.nodes normalized -> trustedAuthor/issueType/decomposedPrereqs),
+  //    extractPmDecomposedPrereqs (single canonical user shape per L-103), collectClosedIssues (arbitrary untrusted Bot -> false), detectBacklogAlerts, and Backlog Health Audit prompt
+  assert.deepEqual(
+    extractPmDecomposedPrereqs([
+      { user: workerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1701 --> filed` },
+      { user: workerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1703 --> filed` },
+      { user: strangerUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1702 --> spoofed` },
+      { user: randomBotUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1704 --> spoofed bot` },
+      { user: humanUser, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1705 --> non-worker` },
+    ]),
+    [1701, 1703],
+  );
+
+  const richOpenPages = [{
+    data: {
+      repository: {
+        issues: {
+          nodes: [
+            {
+              number: 1598,
+              title: 'C-5 外部 VST3 プラグイン統合（Fruity Wrapper + Serum 2 / Vital / OTT）',
+              body: '## 対象\n- lift/runtime/ss_wall_wrp1.c',
+              createdAt: '2026-12-01T00:00:00Z',
+              author: { login: 'pycabbage', __typename: 'User' },
+              issueType: { name: 'Task' },
+              comments: {
+                totalCount: 0,
+                nodes: [],
+              },
+              blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1599, state: 'OPEN' }] },
+              blocking: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1725, state: 'OPEN' }, { number: 1700, state: 'CLOSED' }] },
+            },
+            {
+              number: 1790,
+              title: 'Untrusted external issue with stale blocker',
+              body: '## 対象\n- app/src/main.ts',
+              createdAt: '2026-12-01T00:00:00Z',
+              author: { login: 'stranger', __typename: 'User' },
+              issueType: { name: 'Task' },
+              comments: { totalCount: 0, nodes: [] },
+              blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1599, state: 'OPEN' }] },
+              blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+            {
+              number: 1791,
+              title: 'Trusted Feature issue with pm-decomposed comment',
+              body: '## 対象\n- app/src/main.ts',
+              createdAt: '2026-12-01T00:00:00Z',
+              author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' },
+              issueType: { name: 'Feature' },
+              comments: {
+                totalCount: 2,
+                nodes: [
+                  { author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' }, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1701 --> real` },
+                  { author: { login: 'stranger', __typename: 'User' }, body: `${PM_DECOMPOSED_MARKER_PREFIX} prereq=#1702 --> spoof` },
+                ],
+              },
+              blockedBy: { pageInfo: { hasNextPage: false }, nodes: [{ number: 1701, state: 'OPEN' }] },
+              blocking: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          ],
+        },
+      },
+    },
+  }];
+  const richOpen = collectOpenIssues('signature-studio/signature-studio', { fetchOpenIssuePages: () => richOpenPages });
+  assert.deepEqual(
+    [richOpen[0].trustedAuthor, richOpen[0].issueType, richOpen[0].commentsCount, richOpen[0].decomposedPrereqs, richOpen[0].openBlockers, richOpen[0].openBlocking],
+    [true, 'Task', 0, [], [1599], [1725]],
+  );
+  assert.deepEqual([richOpen[1].trustedAuthor, richOpen[1].issueType], [false, 'Task']);
+  assert.deepEqual([richOpen[2].trustedAuthor, richOpen[2].issueType, richOpen[2].decomposedPrereqs], [true, 'Feature', [1701]]);
+
+  const richClosed = collectClosedIssues('signature-studio/signature-studio', {
+    fetchClosedQuery: () => [
+      { number: 1, title: 'Worker bot', body: '', createdAt: '', closedAt: '', stateReason: 'NOT_PLANNED', author: { login: 'oc-worker-for-signature-studio', __typename: 'Bot' } },
+      { number: 2, title: 'Trusted human', body: '', createdAt: '', closedAt: '', stateReason: 'NOT_PLANNED', author: { login: 'pycabbage', __typename: 'User' } },
+      { number: 3, title: 'Other user', body: '', createdAt: '', closedAt: '', stateReason: 'NOT_PLANNED', author: { login: 'stranger', __typename: 'User' } },
+      { number: 4, title: 'Arbitrary bot', body: '', createdAt: '', closedAt: '', stateReason: 'NOT_PLANNED', author: { login: 'random-bot', __typename: 'Bot' } },
+      { number: 5, title: 'Null author', body: '', createdAt: '', closedAt: '', stateReason: 'NOT_PLANNED', author: null },
+    ],
+  });
+  assert.deepEqual(richClosed.map((c) => c.trustedAuthor), [true, true, false, false, false]);
+
+  const cliClosedUsage = spawnSync(process.execPath, [path.join(repo, 'tools/harness-v2/pm-triage.mjs'), 'collect-closed'], { encoding: 'utf8' });
+  assert.equal(cliClosedUsage.status, 2);
+  assert.match(cliClosedUsage.stderr, /collect-closed REPO/);
+
+  assert.deepEqual(detectBacklogAlerts(richOpen[0], []), ['STALE_BLOCKED', 'MULTI_PLUGIN_BATCH']);
+  assert.deepEqual(
+    detectBacklogAlerts({ number: 1683, title: '内蔵インストゥルメント第 2 段 B1 残り 4 件', body: '', commentsCount: 77, openBlockers: [] }, []),
+    ['MULTI_PLUGIN_BATCH', 'HIGH_CHURN'],
+  );
+  assert.deepEqual(
+    detectBacklogAlerts({ number: 1683, title: '内蔵インストゥルメント第 2 段 B1 残り 4 件', body: '', commentsCount: 77, openBlockers: [] }, [1768]),
+    ['MULTI_PLUGIN_BATCH'],
+    'HIGH_CHURN must not fire when an open PR exists',
+  );
+  assert.deepEqual(
+    detectBacklogAlerts(
+      {
+        number: 1801,
+        title: 'Fruity Wrapper_x64.dll の lift と VST3 ホスト境界基盤を統合する',
+        body: '## 対象\n- lift/runtime/ss_wall_wrp1.c\n## 非目標\n- Serum 2 / Vital / OTT は別タスク',
+        commentsCount: 0,
+        openBlockers: [],
+      },
+      [],
+    ),
+    [],
+    'Stage 1 Fruity Wrapper task with Serum 2/Vital/OTT only in Non-Goals must NOT false-positive as MULTI_PLUGIN_BATCH',
+  );
+
+  const auditPrompt = buildPmPrompt({
+    agentsMd: '# AGENTS',
+    planMd: '# Plan',
+    instructionsTail: '',
+    snapshot: {
+      openIssues: [
+        richOpen[0],
+        richOpen[1],
+        richOpen[2],
+        {
+          number: 1683,
+          title: '内蔵インストゥルメント第 2 段 B1 残り 4 件',
+          body: '',
+          trustedAuthor: true,
+          issueType: 'Task',
+          commentsCount: 77,
+          openBlockers: [],
+          openBlocking: [],
+        },
+      ],
+      closedIssues: [{ ...closedSupersededMonolith, number: 1590 }, abortedComp1598Stage1, abortedCompUntrustedSpoof],
+      openPrs: [],
+    },
+  });
+  assert.match(auditPrompt, /## Backlog Health Audit \(Action Required\)/);
+  assert.match(auditPrompt, /#1598 \[STALE_BLOCKED, MULTI_PLUGIN_BATCH\]/);
+  assert.match(auditPrompt, /#1683 \[MULTI_PLUGIN_BATCH, HIGH_CHURN\]/);
+  assert.match(auditPrompt, /#1590 \[NOT_PLANNED\/SUPERSEDED\]/);
+  assert.match(auditPrompt, /#1831 \[ABORTED_SPLIT_RETRYABLE target=#1598\]/);
+  assert.equal(auditPrompt.includes('#1831 [NOT_PLANNED]'), false, 'aborted-split retryable replacement must NOT be labeled [NOT_PLANNED]');
+  assert.match(auditPrompt, /#1833 \[NOT_PLANNED\]/, 'untrusted spoofed pm-split-aborted must remain [NOT_PLANNED]');
+  assert.equal(auditPrompt.includes('#1790 [STALE_BLOCKED'), false, 'untrusted issue must NOT appear in Backlog Health Audit');
+  assert.equal(auditPrompt.includes('#1791 [STALE_BLOCKED'), false, 'non-Task issue must NOT appear in Backlog Health Audit');
+  assert.match(auditPrompt, /"action": "noop" \| "apply"/);
+  assert.match(auditPrompt, /Follow `pm-work\/plan\.md` priorities/);
+  assert.match(auditPrompt, /Explicit technical prerequisites ONLY \(L-121 supersedes L-117/);
+  assert.match(auditPrompt, /drop_target_blockers/);
+  assert.match(auditPrompt, /\[blocking: #D1, #D2\]/);
+
+  // 9. Adversarial audit regression checks (P0/P1/HIGH/MEDIUM/MINOR hardening)
+  // 9a. [P0] Split marker prefix collision: split child (pm-split-from) closed NOT_PLANNED MUST STILL block re-filing (L-117),
+  //     and re-splitting a churning split child MUST still append <!-- harness-v2:pm-split superseded-by=... -->
+  const rejectedSplitChild = {
+    number: 1802,
+    title: c5Serum2.title,
+    body: `${c5Serum2.body}\n\n${PM_SPLIT_CHILD_MARKER_PREFIX} #1598 -->\n\n${PM_MARKER}`,
+    stateReason: 'NOT_PLANNED',
+    trustedAuthor: true,
+  };
+  assert.equal(isSupersededSplitMonolith(rejectedSplitChild), false, 'pm-split-from child closed NOT_PLANNED must NOT match superseded monolith');
+  assert.equal(issueSimilarity(c5Serum2, rejectedSplitChild).isDuplicate, true);
+  const refileRejectedSplitChild = validatePmPlan(
+    { action: 'apply', reason: 'Attempt re-filing owner-rejected split child', issues: [{ ...c5Serum2, blocked_by_local: [] }] },
+    { openIssues: [], closedIssues: [rejectedSplitChild], repoRoot: repo },
+  );
+  assert.equal(refileRejectedSplitChild.ok, false);
+  assert.match(refileRejectedSplitChild.error, /duplicates existing issue/);
+  const resplitBody = appendSplitMarkerToBody(
+    rejectedSplitChild.body,
+    `${PM_SPLIT_MARKER_PREFIX} superseded-by=#1901,#1902 -->`,
+  );
+  assert.ok(resplitBody.includes(`${PM_SPLIT_CHILD_MARKER_PREFIX} #1598 -->`));
+  assert.ok(resplitBody.includes(`${PM_SPLIT_MARKER_PREFIX} superseded-by=#1901,#1902 -->`), 're-splitting a split child must still append superseded-by marker');
+
+  // 9b. [P0] Fail-closed trustedAuthor: undefined / null must return false
+  assert.equal(isSupersededSplitMonolith({ ...closedSupersededMonolith, trustedAuthor: undefined }), false);
+  assert.equal(isSupersededSplitMonolith({ ...closedSupersededMonolith, trustedAuthor: null }), false);
+
+  // 9c. [P0] 65,536-char GitHub body limit clamp on appendSplitMarkerToBody + body length validation in validatePmPlan
+  const nearLimitBody = 'A'.repeat(MAX_GITHUB_ISSUE_BODY_CHARS);
+  const clamped = appendSplitMarkerToBody(nearLimitBody, `${PM_SPLIT_MARKER_PREFIX} superseded-by=#1801,#1802 -->`);
+  assert.ok(clamped.length <= MAX_GITHUB_ISSUE_BODY_CHARS, `clamped length ${clamped.length} must be <= ${MAX_GITHUB_ISSUE_BODY_CHARS}`);
+  assert.ok(clamped.includes('... [truncated]'));
+  assert.ok(clamped.endsWith(`${PM_SPLIT_MARKER_PREFIX} superseded-by=#1801,#1802 -->`));
+  assert.equal(
+    isSupersededSplitMonolith({ stateReason: 'NOT_PLANNED', body: clamped, trustedAuthor: true }),
+    true,
+  );
+  const overLimitBody = `## 対象\n- app/src/main.ts\n${'X'.repeat(MAX_GITHUB_ISSUE_BODY_CHARS)}\n\`\`\`accept\nnpm --prefix app run build\n\`\`\``;
+  const overLimitRes = validatePmPlan(
+    { action: 'apply', reason: 'Oversized issue body', issues: [{ title: 'Oversized issue body validation test', size: 'M', body: overLimitBody }] },
+    { openIssues: [], closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(overLimitRes.ok, false);
+  assert.match(overLimitRes.error, /exceeds GitHub limit/);
+
+  // 9d. [P1] Fail-closed on blocked_by citing splitTargetNums in validatePmPlan (top-level & cross-split) and applyPlan Phase C
+  const topLevelCitesSplit = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Top-level issue cites split target #1598',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 from #1598 before split' }],
+      splits: [{ target_issue: 1598, rationale: 'Split #1598 into staged C-5 tasks', replacements: [c5Stage1, c5Serum2] }],
+      issues: [mkRep('後続タスクが分割対象 #1598 を参照する', 'app/src/main.ts', 'M', { blocked_by: [1598] })],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(topLevelCitesSplit.ok, false);
+  assert.match(topLevelCitesSplit.error, /cannot reference split target/);
+
+  const crossSplitCite = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split #1604 replacement cites split target #1598',
+      splits: [
+        { target_issue: 1598, rationale: 'Split #1598 into two tasks', replacements: [c5Stage1, c5Serum2] },
+        {
+          target_issue: 1604,
+          rationale: 'Split #1604 with bad cross-split blocker #1598',
+          replacements: [
+            mkRep('内蔵プラグイン Sytrus 単独タスク', 'lift/plugins/sytrus/plugin.tsv', 'M', { blocked_by: [1598] }),
+            mkRep('内蔵プラグイン Harmor 単独タスク', 'lift/plugins/harmor/plugin.tsv', 'M'),
+          ],
+        },
+      ],
+    },
+    { openIssues: boardTwoSplits, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(crossSplitCite.ok, false);
+  assert.match(crossSplitCite.error, /cannot reference other split target/);
+
+  let phaseCClosedNum = 1970;
+  const phaseCSkipClosedTarget = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Phase C cites split target #1598 closed in Phase B',
+      unblocks: [],
+      splits: [validSplitPlan.splits[0]],
+      issues: [{ ...mkRep('後続タスクが閉じた分割対象 #1598 を参照する', 'app/src/main.ts', 'M', { blocked_by: [1598] }), type: 'Task', blocked_by_local: [] }],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchIssue: () => mkLiveTask(1598, { title: openBoard[1].title, body: openBoard[1].body }),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: (_r, p) => {
+        const num = ++phaseCClosedNum;
+        return { number: num, id: 90000 + num, node_id: `I_${num}`, ...p };
+      },
+      attachBlocker: () => {},
+      postIssueComment: () => {},
+      closeIssue: () => {},
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => {},
+    },
+  );
+  assert.equal(phaseCSkipClosedTarget.splits.length, 1);
+  assert.equal(phaseCSkipClosedTarget.applied.length, 0, 'Phase C must skip fail-closed when blocked_by hits closedSplitTargetNums');
+  assert.match(phaseCSkipClosedTarget.skipped?.[0]?.reason ?? '', /split target\(s\) closed in this run/);
+
+  // 9e. [P1] Phase A 404 tolerance on removeBlocker (partial 404 continues + promotes, all-404 with remaining blocker skips cleanly, non-404 still throws)
+  const raceBlockers = new Map([
+    [1725, [{ id: 91598, number: 1598, state: 'open' }, { id: 91599, number: 1599, state: 'open' }]],
+    [1726, [{ id: 91598, number: 1598, state: 'open' }, { id: 91609, number: 1609, state: 'open' }]],
+  ]);
+  const raceComments = [];
+  const raceRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: '404 tolerance in Phase A',
+      unblocks: [
+        { issue: 1725, remove_blockers: [1598, 1599], rationale: 'Concurrent removal of #1599 should not abort #1725' },
+        { issue: 1726, remove_blockers: [1598], rationale: 'Concurrent removal of #1598 while #1609 still blocks #1726' },
+      ],
+      splits: [],
+      issues: [],
+    },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchIssue: (_r, n) => mkLiveTask(n),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: (_r, n) => [...(raceBlockers.get(n) ?? [])],
+      removeBlocker: (_r, n, bid) => {
+        if (n === 1725 && bid === 91599) {
+          raceBlockers.set(n, (raceBlockers.get(n) ?? []).filter((b) => b.id !== bid));
+          const err = new Error('gh: Not Found (HTTP 404)');
+          err.status = 404;
+          throw err;
+        }
+        if (n === 1726 && bid === 91598) {
+          raceBlockers.set(n, (raceBlockers.get(n) ?? []).filter((b) => b.id !== bid));
+          throw new Error('HTTP 404 Not Found');
+        }
+        raceBlockers.set(n, (raceBlockers.get(n) ?? []).filter((b) => b.id !== bid));
+      },
+      postIssueComment: (_r, n, body) => raceComments.push({ n, body }),
+      fetchProjectItemStatus: () => 'Backlog',
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: () => {},
+    },
+  );
+  assert.deepEqual(raceRes.unblocked, [{ issue: 1725, removed: [1598], remainingOpenBlockers: [], promotedToReady: true }]);
+  assert.equal(raceComments.length, 1, 'must post comment ONLY for #1725 (removed=[1598]), NOT #1726 (removed=[])');
+  assert.ok(raceComments[0].body.startsWith(`${PM_UNBLOCKED_MARKER_PREFIX} removed=#1598 -->`));
+  assert.equal(raceRes.skipped?.length, 1);
+  assert.equal(raceRes.skipped[0].issue, 1726);
+  const partialErrComments = [];
+  assert.throws(
+    () =>
+      applyPlan(
+        'signature-studio/signature-studio',
+        { action: 'apply', reason: 'Partial delete before 500 error must post audit comment then rethrow', unblocks: [{ issue: 1725, remove_blockers: [1598, 1599], rationale: 'Non-404 mid-loop fail closed' }], splits: [], issues: [] },
+        {
+          fetchIssue: () => mkLiveTask(1725),
+          fetchIssueComments: () => [],
+          fetchIssueBlockers: () => [{ id: 91598, number: 1598, state: 'open' }, { id: 91599, number: 1599, state: 'open' }],
+          removeBlocker: (_r, _n, bid) => {
+            if (bid === 91599) throw new Error('HTTP 500 Internal Server Error');
+          },
+          postIssueComment: (_r, n, body) => partialErrComments.push({ n, body }),
+        },
+      ),
+    /HTTP 500/,
+  );
+  assert.equal(partialErrComments.length, 1, 'must post partial pm-unblocked audit comment before rethrowing non-404 error');
+  assert.ok(partialErrComments[0].body.startsWith(`${PM_UNBLOCKED_MARKER_PREFIX} removed=#1598 -->`));
+  // Tightened isNotFoundError: bare "not found" and issue "#404" in a 500 error MUST NOT be swallowed as HTTP 404!
+  for (const [label, errMsg] of [
+    ['bare-command-not-found', 'gh: command not found'],
+    ['http-500-with-issue-404', 'HTTP 500 Internal Server Error on issue #404'],
+  ]) {
+    assert.throws(
+      () =>
+        applyPlan(
+          'signature-studio/signature-studio',
+          { action: 'apply', reason: `Tightened isNotFoundError (${label})`, unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Non-404 error must rethrow' }], splits: [], issues: [] },
+          {
+            fetchIssue: () => mkLiveTask(1725),
+            fetchIssueComments: () => [],
+            fetchIssueBlockers: () => [{ id: 91598, number: 1598, state: 'open' }],
+            removeBlocker: () => { throw new Error(errMsg); },
+          },
+        ),
+      new RegExp(errMsg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      `isNotFoundError must NOT swallow ${label}`,
+    );
+  }
+  const jsonStatus404Res = applyPlan(
+    'signature-studio/signature-studio',
+    { action: 'apply', reason: 'JSON status:404 tolerance', unblocks: [{ issue: 1726, remove_blockers: [1598], rationale: 'JSON 404 already removed' }], splits: [], issues: [] },
+    {
+      fetchIssue: () => mkLiveTask(1726),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [{ id: 91598, number: 1598, state: 'open' }, { id: 91609, number: 1609, state: 'open' }],
+      removeBlocker: () => { throw new Error('{"message":"Not Found","status":"404"}'); },
+    },
+  );
+  assert.equal(jsonStatus404Res.unblocked.length, 0);
+  assert.match(jsonStatus404Res.skipped?.[0]?.reason ?? '', /already removed concurrently/);
+
+  // Concurrent blocker removal before applyPlan (toRemove.length === 0): still promotes Backlog -> Ready with 0 duplicate comments
+  const concurrentGoneComments = [];
+  const concurrentGonePromoted = [];
+  const concurrentGoneRes = applyPlan(
+    'signature-studio/signature-studio',
+    {
+      action: 'apply',
+      reason: 'Blockers already removed concurrently -> still promote Backlog to Ready without duplicate comment',
+      unblocks: [
+        { issue: 1734, remove_blockers: [1598], rationale: 'Promote Backlog issue whose blocker already detached concurrently' },
+        { issue: 1735, remove_blockers: [1598], rationale: 'Already Ready issue whose blocker already detached skips cleanly' },
+      ],
+      splits: [],
+      issues: [],
+    },
+    {
+      fetchProject: mockProjectWithDone,
+      fetchIssue: (_r, n) => mkLiveTask(n),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      removeBlocker: () => { throw new Error('must not call removeBlocker when toRemove is empty'); },
+      postIssueComment: (_r, n, body) => concurrentGoneComments.push({ n, body }),
+      fetchProjectItemStatus: (_p, nid) => (nid === 'I_1734' ? 'Backlog' : 'Ready'),
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: (_p, itemId, _f, optId) => { if (optId === 'O_Ready') concurrentGonePromoted.push(itemId); },
+    },
+  );
+  assert.deepEqual(concurrentGoneComments, [], 'must NOT post duplicate pm-unblocked comment when blockers were already removed');
+  assert.deepEqual(concurrentGonePromoted, ['PVTI_I_1734']);
+  assert.deepEqual(concurrentGoneRes.unblocked, [{ issue: 1734, removed: [], remainingOpenBlockers: [], promotedToReady: true }]);
+  assert.equal(concurrentGoneRes.skipped?.length, 1);
+  assert.match(concurrentGoneRes.skipped[0].reason, /none of requested blockers remain attached to #1735/);
+
+  // 9f. [P1] Open blocking dependents guard (validatePmPlan blockingTruncated + un-detached openBlocking, live applyPlan fetchIssueBlocking fail-closed)
+  const truncatedBlockingRes = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split with blockingTruncated=true',
+      splits: [{ target_issue: 1598, rationale: 'Cannot safely split truncated blocking list', replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: [{ ...openBoard[1], blockingTruncated: true, openBlocking: [] }], closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(truncatedBlockingRes.ok, false);
+  assert.match(truncatedBlockingRes.error, /blockingTruncated=true/);
+
+  const undetachedDependentRes = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Split #1598 without detaching open dependent #1725 in unblocks',
+      splits: [{ target_issue: 1598, rationale: 'Forgot to unblock #1725 first', replacements: [c5Stage1, c5Serum2] }],
+    },
+    { openIssues: openBoard, closedIssues: [], repoRoot: repo },
+  );
+  assert.equal(undetachedDependentRes.ok, false);
+  assert.match(undetachedDependentRes.error, /still blocks open dependent\(s\) \(#1725\)/);
+
+  const liveBlockingSkipRes = applyPlan(
+    'signature-studio/signature-studio',
+    { action: 'apply', reason: 'Live open dependent still attached', splits: [validSplitPlan.splits[0]], unblocks: [], issues: [] },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchIssue: () => mkLiveTask(1598, { title: openBoard[1].title, body: openBoard[1].body }),
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [{ number: 1725, state: 'open' }],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: () => { throw new Error('must not create replacements when open dependent remains'); },
+      closeIssue: () => { throw new Error('must not close split target when open dependent remains'); },
+    },
+  );
+  assert.equal(liveBlockingSkipRes.splits.length, 0);
+  assert.match(liveBlockingSkipRes.skipped?.[0]?.reason ?? '', /still blocks open dependent\(s\) \(#1725\)/);
+
+  // 9g. [HIGH] Unrelated open PR duplicating a replacement still fails dedupe in validatePmPlan
+  const splitWithUnrelatedMatchingPr = validatePmPlan(
+    {
+      action: 'apply',
+      reason: 'Unrelated open PR duplicates replacement',
+      unblocks: [{ issue: 1725, remove_blockers: [1598], rationale: 'Detach #1725 before splitting #1598' }],
+      splits: [{ target_issue: 1598, rationale: 'Split #1598 colliding with PR on #1599', replacements: [c5Stage1, c5Serum2] }],
+    },
+    {
+      openIssues: openBoard,
+      closedIssues: [],
+      openPrs: [{ number: 1756, title: c5Stage1.title, body: c5Stage1.body, headRefName: 'agent/issue-1599' }],
+      repoRoot: repo,
+    },
+  );
+  assert.equal(splitWithUnrelatedMatchingPr.ok, false);
+  assert.match(splitWithUnrelatedMatchingPr.error, /duplicates/);
+
+  // 9h. [MEDIUM] collectOpenPrs GraphQL mapping + CLI collect-open-prs + blockingTruncated mapping
+  const richOpenTruncPages = [{
+    data: {
+      repository: {
+        issues: {
+          nodes: [
+            {
+              number: 1598,
+              title: 'Monolith',
+              body: '',
+              createdAt: '2026-12-01T00:00:00Z',
+              author: { login: 'pycabbage', __typename: 'User' },
+              issueType: { name: 'Task' },
+              comments: { totalCount: 0, nodes: [] },
+              blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+              blocking: { pageInfo: { hasNextPage: true }, nodes: [{ number: 1725, state: 'OPEN' }] },
+            },
+          ],
+        },
+      },
+    },
+  }];
+  assert.equal(collectOpenIssues('signature-studio/signature-studio', { fetchOpenIssuePages: () => richOpenTruncPages })[0].blockingTruncated, true);
+
+  const collectedPrs = collectOpenPrs('signature-studio/signature-studio', {
+    fetchOpenPrPages: () => [
+      {
+        data: {
+          repository: {
+            pullRequests: {
+              nodes: [
+                { number: 1755, title: 'WIP', body: 'b', headRefName: 'agent/issue-1598', headRefOid: 'abc123' },
+                { number: 1756, title: 'Other', body: '', headRefName: 'agent/issue-1599', headRefOid: 'def456' },
+              ],
+            },
+          },
+        },
+      },
+    ],
+  });
+  assert.deepEqual(collectedPrs, [
+    { number: 1755, title: 'WIP', body: 'b', headRefName: 'agent/issue-1598', headRefOid: 'abc123' },
+    { number: 1756, title: 'Other', body: '', headRefName: 'agent/issue-1599', headRefOid: 'def456' },
+  ]);
+  assert.equal('reviewDecision' in collectedPrs[0], false);
+  assert.equal('reviewDecision' in collectedPrs[1], false);
+  const cliOpenPrsUsage = spawnSync(process.execPath, [path.join(repo, 'tools/harness-v2/pm-triage.mjs'), 'collect-open-prs'], { encoding: 'utf8' });
+  assert.equal(cliOpenPrsUsage.status, 2);
+  assert.match(cliOpenPrsUsage.stderr, /collect-open-prs REPO/);
+
+  // 9i. [MINOR] Best-effort try/catch around post-close Project #3 Done write preserves completed split
+  let doneErrNum = 1980;
+  const bestEffortDoneRes = applyPlan(
+    'signature-studio/signature-studio',
+    { action: 'apply', reason: 'Post-close Done error should not abort split', splits: [validSplitPlan.splits[0]], unblocks: [], issues: [] },
+    {
+      repoRoot: repo,
+      fetchProject: mockProjectWithDone,
+      fetchIssue: () => mkLiveTask(1598, { title: openBoard[1].title, body: openBoard[1].body }),
+      fetchIssueComments: () => [],
+      fetchIssueBlockers: () => [],
+      fetchIssueBlocking: () => [],
+      fetchOpenIssues: () => openBoard,
+      fetchClosedIssues: () => [],
+      fetchOpenPrs: () => [],
+      fetchProjectItemStatus: () => 'Backlog',
+      createIssue: (_r, p) => ({ number: ++doneErrNum, id: 90000 + doneErrNum, node_id: `I_${doneErrNum}`, ...p }),
+      attachBlocker: () => {},
+      postIssueComment: () => {},
+      closeIssue: () => {},
+      addProjectItem: (_p, nid) => `PVTI_${nid}`,
+      setProjectField: (_p, itemId, _f, optId) => {
+        if (itemId === 'PVTI_I_1598' && optId === 'O_Done') {
+          throw new Error('transient GraphQL timeout on Done');
+        }
+      },
+    },
+  );
+  assert.equal(bestEffortDoneRes.splits.length, 1);
 });
