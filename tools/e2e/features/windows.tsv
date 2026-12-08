@@ -1,16 +1,16 @@
 id	kind	name	expected	how
 windows/rack/add	rack	Channel rack: add a channel (the + under the channels)	the rack's picture changes, or a drop-down opens	click the + (rack offset from the table's rectangle), then the picture and the drop-downs are read
-windows/rack/remove	rack	Channel rack: remove a channel	a channel's row is gone from the picture	not covered: the remove item of the channel's menu is not identified
+windows/rack/remove	rack	Channel rack: remove a channel	a channel's row is gone from the picture	scenarios/windows/rack-remove.mjs
 windows/rack/mute	rack	Channel rack: mute (LED)	the LED's picture changes on each press and comes back	press the LED of row 1 twice (the picture hash of the LED area)
-windows/rack/solo	rack	Channel rack: solo	the solo LED's picture changes	not covered: the solo button's place is not identified
+windows/rack/solo	rack	Channel rack: solo	the solo LED's picture changes	scenarios/windows/rack-solo.mjs
 windows/rack/knob	rack	Channel rack: knob (drag)	the knob's picture changes when dragged	drag the knob of a row up and down (the hash of the knob area)
-windows/rack/graph-editor	rack	Channel rack: graph editor	the graph editor window opens and its value changes	not covered: the way to open the graph editor is not identified
+windows/rack/graph-editor	rack	Channel rack: graph editor	the graph editor window opens and its value changes	scenarios/windows/rack-graph-editor.mjs
 windows/rack/menu	rack	Channel rack: right-click menu	a drop-down (TQuickPopupMenuWindow) opens on a channel's name	right-click a channel's name; count the new drop-downs; Escape closes it
 windows/rack/select	rack	Channel rack: select a channel (name click)	the row's strip (the selection) changes	click a channel's name (the hash of the row strip)
 windows/step/toggle	step	Step sequencer: a step is pressed on and off	the row's steps picture changes on each press and comes back	press a step of the Channel rack twice (the hash of the row's steps)
-windows/step/open	step	Step sequencer: open the window	the Channel rack is shown in the window table	not covered: the step sequencer's own open and close are the rack's, not checked apart
-windows/playlist/tool-select	playlist	Playlist tool: select	the select tool is chosen and the grid changes with a drag	not covered: the tool buttons' places are not identified
-windows/playlist/tool-draw	playlist	Playlist tool: draw	a click places a clip	not covered as a tool choice: the clip-place scenarios use the default tool
+windows/step/open	step	Step sequencer: open the window	the Channel rack is shown in the window table	scenarios/windows/step-open.mjs
+windows/playlist/tool-select	playlist	Playlist tool: select	the select tool is chosen and the grid changes with a drag	scenarios/windows/playlist-tool-select.mjs
+windows/playlist/tool-draw	playlist	Playlist tool: draw	a click places a clip	scenarios/windows/playlist-tool-draw.mjs
 windows/playlist/tool-erase	playlist	Playlist tool: erase	a click removes a clip	not covered: the erase tool is not chosen
 windows/playlist/clip-place	playlist	Playlist clip: place (a click on the grid)	the grid's picture changes	click a cell of the grid (track and bar offsets from the table's rectangle)
 windows/playlist/clip-move	playlist	Playlist clip: move	the clip moves by the drag	not covered: the clip's drag is not measured
