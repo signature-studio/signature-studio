@@ -248,7 +248,7 @@ async function presented(guest, r) {
 }
 
 const frameRect = (pic) => rect(0, 0, pic.w, pic.h);
-async function presentedHash(guest, r) {
+export async function presentedHash(guest, r) {
   const pic = await presented(guest, r);
   return regionHash(pic, frameRect(pic));
 }

@@ -35,12 +35,12 @@ windows/piano/zoom	piano	Piano roll: zoom	the grid's picture changes	not covered
 windows/piano/undo	piano	Piano roll: Undo	a change is taken back	Ctrl+Z after a note is added; the grid is the picture before the note (piano-note-undo)
 windows/piano/redo	piano	Piano roll: Redo	a taken-back change is done again	not covered: after a note delete in the same page, Edit > #1 (menus/item/edit-1) restores the deleted note, not the note taken back by Ctrl+Z (Ctrl+Y does not redo; piano-note-redo, marked new)
 windows/mixer/insert-select	mixer	Mixer insert: select (a click)	the insert's picture changes	click an insert slot (the insert area's hash)
-windows/mixer/insert-open	mixer	Mixer insert: open	the insert's plugin window opens	not covered: the open (double click) is not measured
-windows/mixer/insert-close	mixer	Mixer insert: close	the insert's plugin window closes	not covered: no insert window is opened
+windows/mixer/insert-open	mixer	Mixer insert: open	the insert's plugin window opens	windows/mixer-insert-open
+windows/mixer/insert-close	mixer	Mixer insert: close	the insert's plugin window closes	windows/mixer-insert-close
 windows/mixer/route	mixer	Mixer: routing	the routing changes	not covered: the routing's places are not identified
-windows/mixer/fx-slot	mixer	Mixer: FX slot (choose or remove a plugin)	the slot's picture changes	not covered: the slot's menu is not measured
+windows/mixer/fx-slot	mixer	Mixer: FX slot (choose or remove a plugin)	the slot's picture changes	windows/mixer-fx-slot
 windows/mixer/fader	mixer	Mixer: fader (value)	the fader's picture changes when dragged	drag a fader up and down (the hash of the fader area)
-windows/mixer/meter	mixer	Mixer: meter	the meter's picture moves	not covered: the output is silent in the measured runs, so the meter does not move
+windows/mixer/meter	mixer	Mixer: meter	the meter's picture moves	windows/mixer-meter
 windows/browser/tab-1	browser	Browser tab 1	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
 windows/browser/tab-2	browser	Browser tab 2	the tab strip's picture changes when pressed	press the tab (the hash of the strip)
 windows/browser/tab-3	browser	Browser tab 3	the tab strip's picture changes when pressed	press slot 1, then slot 3 (files); compare hashes of the strip from the window table with the pointer off the tabs
