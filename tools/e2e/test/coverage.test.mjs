@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { computeCoverage, parseMin, parseTsv, readFeatures } from '../coverage.mjs';
+import { legacyScenario } from '../lib/scenario.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..', '..');
@@ -77,6 +78,22 @@ test('the Event editor value and close and the plugin picker value are covered b
   const c = computeCoverage({ features, rows: [{ scenarios }] });
   assert.equal(c.unknownCovers, 0);
   assert.equal(c.covered, 3);
+});
+
+test('the riff notes scenario is registered in the regression set and covers windows/piano/riff (no expectFail mark, no unknown cover)', async () => {
+  const features = readFeatures(path.join(repo, 'tools', 'e2e', 'features'));
+  const index = fs.readFileSync(path.join(repo, 'tools', 'e2e', 'scenarios', 'regression', 'index.mjs'), 'utf8');
+  assert.match(index, /^import r22 from '\.\/r22-riff-notes-added\.mjs';$/m);
+  assert.match(index, /export default \[[^\]]*\br22\b[^\]]*\];/s);
+  const { default: r22 } = await import(pathToFileURL(path.join(repo, 'tools', 'e2e', 'scenarios', 'regression', 'r22-riff-notes-added.mjs')).href);
+  const sc = legacyScenario(r22, 'regression');
+  assert.equal(sc.name, 'riff-notes-added');
+  assert.deepEqual(sc.covers, ['windows/piano/riff']);
+  assert.equal(sc.expectFail, null);
+  assert.equal(sc.expectStop, null);
+  const c = computeCoverage({ features, rows: [{ scenarios: [{ ...sc, ok: true, skipped: false }] }] });
+  assert.equal(c.unknownCovers, 0);
+  assert.equal(c.covered, 1);
 });
 
 test('each Welcome feature has an unmarked startup scenario', async () => {

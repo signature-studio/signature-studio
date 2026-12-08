@@ -29,7 +29,7 @@ windows/piano/note-add	piano	Piano roll: add a note	the note appears in the grid
 windows/piano/note-move	piano	Piano roll: move a note	the note moves by the drag	a click adds a note; the note is dragged 0.15 of the width: the old place and the new place change (piano-note-move)
 windows/piano/note-delete	piano	Piano roll: delete a note	the note is gone from the grid	a right-click on a note; the grid is the picture before the note (piano-note-delete)
 windows/piano/chord	piano	Piano roll: chord (the chord tool)	chord notes are added	not covered: the chord tool is not opened
-windows/piano/riff	piano	Piano roll: riff (the riff machine)	riff notes are added	not covered: the riff machine needs the plugin Sytrus (a Warning box in the measured runs)
+windows/piano/riff	piano	Piano roll: riff (the riff machine)	riff notes are added	TOOLS > Riff machine (F7, the TOOLS drop-down, 4 ArrowDown, Enter); Accept (the riff window's lower right) changes the Piano roll's grid by at least 5000 px (the thin lines and the cursor column left out), Cancel (the window's close box) changes none; the grid is still first; the engine is engine-idle 3 s after
 windows/piano/snap	piano	Piano roll: snap	the snap value changes	not covered: the snap's place is not identified
 windows/piano/zoom	piano	Piano roll: zoom	the grid's picture changes	not covered: the zoom's place is not identified
 windows/piano/undo	piano	Piano roll: Undo	a change is taken back	Ctrl+Z after a note is added; the grid is the picture before the note (piano-note-undo)
