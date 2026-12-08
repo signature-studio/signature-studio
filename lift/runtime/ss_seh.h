@@ -51,6 +51,8 @@ _Thread_local __attribute__((weak)) struct ss_seh_disp *ss_seh_cur = 0;
  * decisions 0020 and 0078). Neither returns. */
 void ss_seh_raise(void) __attribute__((noreturn));
 void ss_seh_unwind_ex(void) __attribute__((noreturn));
+/* ntdll!RtlPcToFileHeader, also reached through ss_proc.c (a weak reference there; without ss_seh.c it keeps the stop by name). It returns: R[0] and *R[2] hold the base of the image that contains R[1]. */
+void ss_seh_pc_to_file_header(void);
 
 /* For tests: the number of frames the last dispatch walked in pass 1, and the number of handler calls of the last pass 2. */
 unsigned ss_seh_stat_frames(void);

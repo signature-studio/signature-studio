@@ -316,7 +316,16 @@ void ss_imp_RtlUnwindEx(void)
     if (ss_seh_unwind_ex) ss_seh_unwind_ex();
     ss_stop("RtlUnwindEx", "structured exception handling is not modelled (reached only when the lifted DLL unwinds a C++ exception)");
 }
-SS_NAMED_STOP(RtlPcToFileHeader, "no image-from-address lookup is modelled (reached only on an exception path of the lifted DLL)")
+/* ntdll!RtlPcToFileHeader: the image table of ss_seh.c answers when that file is linked (weak reference, as RtlUnwindEx above; without it the stop by name keeps its text). */
+void ss_seh_pc_to_file_header(void) __attribute__((weak));
+void ss_imp_RtlPcToFileHeader(void)
+{
+    if (ss_seh_pc_to_file_header) {
+        ss_seh_pc_to_file_header();
+        return;
+    }
+    ss_stop("RtlPcToFileHeader", "no image-from-address lookup is modelled (reached only on an exception path of the lifted DLL)");
+}
 SS_NAMED_STOP(UnhandledExceptionFilter, "no exception is modelled (reached only on a fatal-error path of the lifted DLL)")
 SS_NAMED_STOP(SetUnhandledExceptionFilter, "no exception is modelled (reached only on a fatal-error path of the lifted DLL)")
 

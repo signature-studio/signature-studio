@@ -54,7 +54,6 @@ stack-size=8388608
 --wrap=pthread_mutex_unlock
 --wrap=ss_imp_LockResource
 --wrap=ss_imp_FormatMessageW
---wrap=ss_imp_RtlPcToFileHeader
 --wrap=ss_imp_AcquireSRWLockExclusive
 --wrap=ss_imp_ReleaseSRWLockExclusive
 --wrap=ss_imp_AcquireSRWLockShared
