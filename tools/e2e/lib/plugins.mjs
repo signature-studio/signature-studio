@@ -2,8 +2,8 @@
 // A plugin is put in a Mixer insert slot from the Plugin database: a slow double-click selects Insert 1 (its panel with Slot 1..10 appears at the right edge of the Mixer window);
 // a click on Slot 1 opens the picker (More plugins..., Plugin database, Categories / Simple / Tree); the Plugin database item opens the Browser's Plugin database (Installed).
 // The places are fractions of the Mixer window's size (measured at 4k-dpr1: the window is 3436 x 500 guest px). The UI is drawn at the display's scale, so the places follow the window.
-// The insertion is not reachable in this build (#1508; Issue #1550, measured at 4k-dpr1 in shard 1/11): the Installed folder lists names (the engine's enum-dir line, read from the
-// page's log) and its rows change the picture, but the entry's row is not located (its place is not measured), so insertFromDatabase stops there (no entry is chosen).
+// The insertion is not reachable in this build (#1508; Issue #1550, measured at 4k-dpr1 in shard 1/11; Issue #1785): the Installed folder's listing is a count (the engine's enum-dir
+// line, read from the page's log) and its rows change the picture, but the entry's row is not located (the listing's order and the row's place are not known), so insertFromDatabase stops there (no entry is chosen).
 // Pure parts (the row and the source of a generated scenario) come first; the runtime parts use the page's reads (window table, engine log, picture) and real mouse and key events.
 import { windowTable, openLids, newWindows, pixelHashRegion, guestText } from './common.mjs';
 import { absoluteRect } from './dump.mjs';
@@ -17,6 +17,8 @@ export const DB_ITEM = { dx: 60, dy: 30 };
 /** the Installed row of the Browser's tree, and the area under it where its rows are drawn (guest px at 4k-dpr1) */
 export const INSTALLED = { x: 70, y: 183 };
 export const INSTALLED_LIST = { x: 0, y: 200, w: 372, h: 160 };
+/** the first row's top and a row's height of that list (guest px at 4k-dpr1), measured from the picture (#1785); null until measured, so no row is located */
+export const INSTALLED_ROW = null;
 export const POPUP = 'TQuickPopupMenuWindow';
 export const MIXER = 'TFXForm';
 export const DB_TEXT = /Plugin database\\Installed/;
@@ -203,10 +205,23 @@ export async function hintSaysEmpty(guest) {
 }
 
 /**
+ * the place of a name's row in a list (guest px): the row index is the name's position in `order` (the listing's names in the engine's order), and y is the row's
+ * centre with the first row's top at row.top and each row row.height tall. shown: the whole row lies in `area`. Null when the row is not measured (row is null), the
+ * height is not positive, or the name is not in `order`.
+ */
+export function databaseRowPlace(order, name, row, area = INSTALLED_LIST) {
+  if (!Array.isArray(order) || !row || !Number.isFinite(row.top) || !(row.height > 0)) return null;
+  const index = order.indexOf(name);
+  if (index < 0) return null;
+  const top = row.top + index * row.height;
+  return { index, y: top + row.height / 2, shown: top >= area.y && top + row.height <= area.y + area.h };
+}
+
+/**
  * puts a plugin of the Plugin database into the selected Mixer insert (#1508): the picker's Plugin database item opens the Browser's Installed folder, and the
  * entry is chosen on its row. The rows are read from the picture, and a name only from a drawn row. Returns { ok, notes, results }; results.count is the listing (the
- * page's log, Issue #1550), results.insert = { drawn, located } is the row stage (located is null: the row's place is not measured yet), and results.window is written
- * after the choice (null when there is none). In this build the entry's row is not located: ok is false and the notes say so.
+ * page's log, Issue #1550), results.insert = { drawn, located } is the row stage (located: databaseRowPlace's place of the row, or null), and results.window is written
+ * after the choice (null when there is none). The row is located only from the listing's order and the measured row (INSTALLED_ROW); otherwise ok is false and the notes say why.
  */
 export async function insertFromDatabase(guest, name) {
   const db = await openPluginDatabase(guest);
@@ -220,7 +235,17 @@ export async function insertFromDatabase(guest, name) {
   const listed = results.count === null ? 'no listing of Installed in the page\'s engine log (the listing is written once per page, at its first Plugin database open)' : `the Installed folder lists ${results.count} name(s) (the engine's enum-dir line)`;
   const notes = [listed, `the rows under Installed: ${rows ? 'drawn' : 'not drawn'}`];
   if (!rows) return { ok: false, notes: [...notes, `no entry for ${name} can be chosen: the Plugin database draws no row`], results };
-  return { ok: false, notes: [...notes, `the row of ${name} is not located (its place is not measured yet)`], results };
+  // The listing's order is null: the page's log gives the Installed count only (enum-dir, #1508), and the names are not read from the picture (README: no OCR).
+  const order = null;
+  const place = databaseRowPlace(order, name, INSTALLED_ROW);
+  if (!place || !place.shown) {
+    const why = order === null ? 'the listing\'s order is not in the page\'s log (enum-dir gives counts only, #1508)' : place === null && INSTALLED_ROW === null ? 'INSTALLED_ROW is not measured (#1785)' : place === null ? `${name} is not in the listing` : 'the row lies outside the list area';
+    return { ok: false, notes: [...notes, `the row of ${name} is not located: ${why}`], results };
+  }
+  results.insert.located = place;
+  await guest.click(INSTALLED_LIST.x + Math.round(INSTALLED_LIST.w / 2), place.y);
+  await sleep(400);
+  return { ok: true, notes: [...notes, `the row of ${name} is at index ${place.index} (y ${place.y}) and is chosen`], results };
 }
 
 /** the plugin's window in the window table (a top-level window or a child, by its title or caption naming the plugin); null when there is none */
