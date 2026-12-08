@@ -63,6 +63,18 @@ export function needsOf(ms, id = '?') {
   return ms;
 }
 
+/** the covers of a scenario (feature IDs `<領域>/<種類>/<名前>`): an array of distinct feature IDs of the 13 areas; a copy is returned */
+function coversOf(covers, id) {
+  const list = covers ?? [];
+  if (!Array.isArray(list)) throw new Error(`scenario ${id}: covers is an array of feature IDs`);
+  for (const c of list) {
+    const f = FEATURE_ID.exec(String(c));
+    if (!f || !AREAS.includes(f[1])) throw new Error(`scenario ${id}: cover ${JSON.stringify(c)} must be a feature ID (<領域>/<種類>/<名前>, the area one of the 13)`);
+  }
+  if (new Set(list).size !== list.length) throw new Error(`scenario ${id}: covers repeats a feature`);
+  return [...list];
+}
+
 /**
  * defineScenario({ id, area?, covers, displays, expectFail, expectStop?, needsMs?, atStartup?, run(ctx) }).
  * id is `<領域>/<名前>` (area is its first part; `area`, when given, must agree). covers: the feature IDs the scenario checks (`<領域>/<種類>/<名前>`).
@@ -76,13 +88,7 @@ export function defineScenario(s) {
   if (!m) throw new Error(`scenario id ${JSON.stringify(s.id)}: use <領域>/<名前> (lower case, digits, hyphens)`);
   if (!AREAS.includes(m[1])) throw new Error(`scenario ${s.id}: area ${m[1]} is not one of ${AREAS.join(', ')}`);
   if (s.area !== undefined && s.area !== m[1]) throw new Error(`scenario ${s.id}: area ${s.area} does not match the id`);
-  const covers = s.covers ?? [];
-  if (!Array.isArray(covers)) throw new Error(`scenario ${s.id}: covers is an array of feature IDs`);
-  for (const c of covers) {
-    const f = FEATURE_ID.exec(String(c));
-    if (!f || !AREAS.includes(f[1])) throw new Error(`scenario ${s.id}: cover ${JSON.stringify(c)} must be a feature ID (<領域>/<種類>/<名前>, the area one of the 13)`);
-  }
-  if (new Set(covers).size !== covers.length) throw new Error(`scenario ${s.id}: covers repeats a feature`);
+  const covers = coversOf(s.covers, s.id);
   const displays = s.displays ?? DEFAULT_DISPLAYS;
   if (!Array.isArray(displays) || displays.length === 0) throw new Error(`scenario ${s.id}: displays is a non-empty array`);
   if (typeof s.run !== 'function') throw new Error(`scenario ${s.id}: run(ctx) is a function`);
@@ -91,14 +97,14 @@ export function defineScenario(s) {
   return { kind: 'scenario', id: s.id, name: s.id, area: m[1], covers: [...covers], displays: [...displays], expectFail, expectStop, needsMs: needsOf(s.needsMs, s.id), atStartup: s.atStartup === true, run: s.run };
 }
 
-/** a scenario of the older set form ({ name, expectFail, expectStop?, run, beforeLoad?, expect?, displays? }; scenarios/<set>/index.mjs, set = smoke, browser-face or regression):
- *  it has no covers, and each runs in a page of its own. displays: the names it declares (default: the three of the older form) */
+/** a scenario of the older set form ({ name, expectFail, expectStop?, run, beforeLoad?, expect?, displays?, covers? }; scenarios/<set>/index.mjs, set = smoke, browser-face or regression):
+ *  it names the features it checks in covers (none by default), and each runs in a page of its own. displays: the names it declares (default: the three of the older form) */
 export function legacyScenario(s, set = 'smoke') {
   const displays = s.displays ?? ['4k-dpr1', '4k-dpr2', '4k-random'];
   if (!Array.isArray(displays) || displays.length === 0) throw new Error(`scenario ${s.name}: displays is a non-empty array`);
   const expectFail = checkMark(s.expectFail ?? null);
   return {
-    kind: 'legacy', id: s.name, name: s.name, area: set, covers: [], displays: [...displays], expectFail,
+    kind: 'legacy', id: s.name, name: s.name, area: set, covers: coversOf(s.covers, s.name), displays: [...displays], expectFail,
     expectStop: stopMark(s.expectStop, s.name, expectFail), needsMs: 0, expect: s.expect ?? null, beforeLoad: s.beforeLoad, run: s.run,
   };
 }

@@ -1,6 +1,6 @@
 // The regression set (Issue #1408 + Project Crucible Perceptual QA & Exploratory Crash Crawl):
 // r01..r18: owner regression reports; r19..r21: active drag responsiveness/inertia/edge-glitches,
-// Mute/Solo LED wall-clock fade cadence, and Welcome/UI exploratory crash crawler.
+// Mute/Solo LED wall-clock fade cadence, and Welcome/UI exploratory crash crawler; r22: the riff machine's notes added to the Piano roll (Issue #1674).
 // A scenario's mark (expectFail) may only name an issue of ALLOWED_MARKS; run.mjs refuses any other mark.
 import r01 from './r01-hidpi-edge-and-text.mjs';
 import r02 from './r02-browser-sounds-stacking.mjs';
@@ -23,10 +23,11 @@ import r18 from './r18-startup-no-dropout-10s.mjs';
 import r19 from './r19-drag-responsiveness.mjs';
 import r20 from './r20-led-fade-cadence.mjs';
 import r21 from './r21-welcome-ui-crash-crawl.mjs';
+import r22 from './r22-riff-notes-added.mjs';
 
 export { OPEN_ISSUES as ALLOWED_MARKS } from './common.mjs';
 
 export default [
   r01, r02, r03, r04, r05, r06, r07, r08, r09, r10, r11, r12, r13, r14, r15, r16, r17, r18,
-  r19, r20, r21,
+  r19, r20, r21, r22,
 ];
