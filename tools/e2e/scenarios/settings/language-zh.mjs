@@ -8,6 +8,7 @@ export default defineScenario({
   displays: ["4k-dpr1"],
   expectFail: "new",
   expectStop: "new",
+  ownPage: true,
   run(ctx) {
     return S.languageRun(ctx, 7);
   },

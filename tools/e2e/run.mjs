@@ -22,7 +22,8 @@
 //   --report-only: the run reports and does not judge the scenarios. Exit 0 when every row is printed with all its scenario lines and its error is null (runPasses), whatever the scenarios' ok and counters
 //     (the caller checks the rows' structure, e.g. servedHeadersMatch). A row or line missing, or an error (the setup, a row), still exits 1. The log says 'report-only: exit 0'.
 // A shard (or an area) starts the page ONCE per row: the scenarios run one after another in it, each after File > New (lib/common.mjs resetProject: an empty project in the file area,
-// the project kept in the other areas, Issue #1531). Startup scenarios and the smoke set run each in a page of their own.
+// the project kept in the other areas, Issue #1531). Startup scenarios, the ownPage scenarios (Issue #1740: the display language; the shared page is closed before them)
+// and the smoke set run each in a page of their own.
 // stdout: one JSON line per display row (the JSON is written also when the run failed: its error fields say what). stderr: the log.
 // Exit 0 only when every row meets the acceptance (rowPasses, the same rule as judge.jq, lib/plan.mjs scenarioPasses): servedHeadersMatch; the scenarios; no scenario is skipped or has an error (marked or not, Issue #1528);
 // each scenario has dprOk not false (its page is at the row's DPR); each scenario that has no expectFail is ok with 0 pageErrors, 0 consoleErrors, 0 stuckToasts and 0 failedRequests;
@@ -44,7 +45,7 @@ import { bundleObjects, RAW_CACHE, startDelivery } from './lib/delivery.mjs';
 import { probeServed } from './lib/served.mjs';
 import { stopOf } from './lib/stop.mjs';
 import { AREAS, checkMarks, legacyScenario, marksOf } from './lib/scenario.mjs';
-import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
+import { areasOfOnly, budgetClock, dprMatches, erroredScenario, formatFailureDiagnostics, lateWriteGated, needsFailLog, pageGone, parseArgs, parseBudget, parseRepeat, parseShard, planScenarios, rowsFor, runPasses, scenarioResult, tailLines } from './lib/plan.mjs';
 import { resetProject, startProject } from './lib/common.mjs';
 import { readFeatures } from './coverage.mjs';
 
@@ -148,15 +149,17 @@ const RUNTIME_TELEMETRY = `(() => {
   return { presents: p, lateWriteLost: lost, postIdleLateWriteLost: postIdle };
 })()`;
 
-/** Legacy stability scenarios that strictly gate on post-first-idle audio engineLateWriteLost === 0. */
-const AUDIO_LATE_WRITE_GATED = new Set(['startup-no-dropout-10s', 'welcome-close-stability']);
+/** the counts of the page and its engine now (their totals); an ownPage scenario is judged by its difference from them, as a shared scenario is (runShared) */
+const countsOf = (det, watch, guest) => ({ pageErrors: det.pageErrors, consoleErrors: det.consoleErrors, failedRequests: det.failedRequests, stops: watch.w.stops, dumpRetries: guest.dumpRetries });
+const NO_BASE = { pageErrors: 0, consoleErrors: 0, failedRequests: 0, stops: 0, dumpRetries: 0 };
 
-/** one startup or legacy scenario: a page of its own, without opening a project first */
+/** one startup, legacy or ownPage scenario: a page of its own, without opening a project first (an ownPage scenario opens it, as the shared page does) */
 async function runFreshPage(sc, d, env, budget) {
   const { browser, browserCdp, delivery, shotsDir } = env;
   const out = scenarioResult(sc, 1, d);
   const t0 = Date.now();
   let pg = null, clock = null, sampler = null, watch = null, det = null, guest = null;
+  let base = NO_BASE;
   const frames = { n: 0, s: 0, presents: 0 };
   try {
     pg = await newPage(browser, { cssWidth: d.cssWidth, cssHeight: d.cssHeight, dpr: d.dpr, origin: delivery.origin, token: delivery.newToken(), browserCdp });
@@ -173,6 +176,12 @@ async function runFreshPage(sc, d, env, budget) {
     await installRafCounter(pg.page);
     sampler = startRafSampler(pg.page);
     watch = watchEngine(guest);
+    // an ownPage scenario starts as the shared page does (the project open, the engine idle), so that only its own state (the language) is new (Issue #1740)
+    if (sc.ownPage) {
+      const st = await startProject(guest);
+      log(`${sc.name}: project ${st.opened ? 'open' : 'not open'} (state ${st.state})`);
+      base = countsOf(det, watch, guest);
+    }
     log(`${sc.name} (${d.name}, DPR ${d.dpr}): started`);
     const r = await sc.run({ guest, page: pg.page, cdp: pg.cdp, browserCdp, browserContextId: pg.browserContextId, origin: delivery.origin, repo, budget, log: (m) => log(`  ${sc.name}: ${m}`) });
     out.ok = r.ok === true;
@@ -188,7 +197,7 @@ async function runFreshPage(sc, d, env, budget) {
     if (clock) { await clock.stop(); const st = clock.stats(); out.beginFrames = st.frames; out.beginFrameErrors = st.errors; }
     out.clock = env.clock;
     const eng = watch ? await watch.stop() : null;
-    out.dumpRetries = guest ? guest.dumpRetries : 0;
+    out.dumpRetries = guest ? guest.dumpRetries - base.dumpRetries : 0;
     const tel = pg ? await pg.page.evaluate(RUNTIME_TELEMETRY).catch(() => ({ presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 })) : { presents: null, lateWriteLost: 0, postIdleLateWriteLost: 0 };
     if (typeof tel.presents === 'number') {
       out.canvasPresentedFrames = tel.presents;
@@ -198,30 +207,30 @@ async function runFreshPage(sc, d, env, budget) {
     // Gate fresh startup and audio/stability scenarios strictly on post-first-idle audio late-write loss;
     // on non-audio UI/file-load scenarios (single-worker M1 pre-M3-B), preserve post-idle count as telemetry (`observedLateWriteLost`) without failing silent UI loads.
     const postIdleLost = tel.postIdleLateWriteLost ?? 0;
-    const gateLateWrite = sc.atStartup || sc.area === 'audio' || sc.gateLateWriteLost === true || AUDIO_LATE_WRITE_GATED.has(sc.name);
-    if (gateLateWrite) {
+    if (lateWriteGated(sc)) {
       out.engineLateWriteLost = postIdleLost;
     } else {
       out.engineLateWriteLost = 0;
       if (postIdleLost > 0) out.observedLateWriteLost = postIdleLost;
     }
-    const stopped = eng !== null && (eng.stops > 0 || out.engineState === 'error' || out.engineState === 'exited');
+    const stops = eng ? eng.stops - base.stops : 0;
+    const stopped = eng !== null && (stops > 0 || out.engineState === 'error' || out.engineState === 'exited');
     const t = pg ? await toastState(pg.page).catch(() => ({ stuck: 0, ids: [] })) : { stuck: 0, ids: [] };
     out.stuckToasts = t.stuck;
     out.stuckIds = t.ids;
     if (t.info && t.info.length > 0) out.stuckInfo = t.info;
-    out.pageErrors = det ? det.pageErrors : 0;
-    out.consoleErrors = det ? det.consoleErrors : 0;
-    out.failedRequests = det ? det.failedRequests : 0;
+    out.pageErrors = det ? det.pageErrors - base.pageErrors : 0;
+    out.consoleErrors = det ? det.consoleErrors - base.consoleErrors : 0;
+    out.failedRequests = det ? det.failedRequests - base.failedRequests : 0;
     out.details = det ? det.details.slice(0, 12) : [];
     if (eng) {
-      out.engineStops = eng.stops;
+      out.engineStops = stops;
       out.engineStuckRunning = eng.stuckRunning;
       out.engineRunningMaxMs = eng.runningMs;
       if (eng.stopReason) out.engineStopReason = eng.stopReason.slice(0, 300);
       if (out.engineState === null && eng.last) out.engineState = eng.last.state;
     }
-    out.ok = out.ok && out.error === null && out.engineLateWriteLost === 0 && out.startStalls === 0 && (eng ? !eng.stuckRunning && eng.stops === 0 : false);
+    out.ok = out.ok && out.error === null && out.engineLateWriteLost === 0 && out.startStalls === 0 && (eng ? !eng.stuckRunning && stops === 0 : false);
     out.achievedFps = frames.s > 0 ? round2(frames.n / frames.s) : 0;
     out.rafFrames = frames.n;
     out.rafSeconds = round2(frames.s);
@@ -390,7 +399,15 @@ async function runRow(d, items, env, served, budget) {
         log(`${sc.id}: skipped (the budget of ${d.name}: ${Math.round(budget.elapsedMs())} ms used, ${Math.round(budget.remainingMs())} ms left, the scenario needs ${sc.needsMs} ms)`);
         continue;
       }
-      if (sc.kind === 'legacy' || sc.atStartup) {
+      // a scenario that changes the display language runs in a page of its own (Issue #1740): the shared page is closed first, so that the shared
+      // scenarios after it start in a new page, in English (a new browser context keeps no state)
+      if (sc.ownPage && sh !== null) {
+        await closeShared(sh);
+        frames += sh.frames.n;
+        seconds += sh.frames.s;
+        sh = null;
+      }
+      if (sc.kind === 'legacy' || sc.atStartup || sc.ownPage) {
         const { result, frames: f } = await runFreshPage(sc, d, env, budget);
         row.scenarios.push({ ...result, repeat });
         frames += f.n;
