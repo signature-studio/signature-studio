@@ -238,6 +238,43 @@ export async function browserTab(guest, k) {
 }
 
 /**
+ * The Browser's tab strip is the top visible TVectorPanel directly under TSampleListForm.
+ * Its nominal shape is 352 × 36; do not confuse it with the taller content panel below.
+ */
+function browserStrip(t) {
+  const browser = childrenOfClass(t, [BROWSER]).find((c) => c.vis);
+  if (!browser) throw new Error('the Browser (TSampleListForm) is not shown');
+  const strip = childrenOfClass(t, ['TVectorPanel']).filter((c) => c.parent === browser.lid && c.vis && c.h > 0).sort((a, b) => a.y - b.y)[0];
+  const r = strip ? absoluteRect(t, strip.lid) : null;
+  if (!r) throw new Error('the Browser tab strip (the top-most TVectorPanel under the Browser) is not in the table');
+  const aspect = 352 / 36;
+  if (Math.abs(r.w / r.h - aspect) > 0.05 * aspect) throw new Error(`the Browser tab strip (lid ${strip.lid}) is ${r.w} x ${r.h}, not the 352 x 36 strip of the tabs`);
+  return r;
+}
+
+/**
+ * Probe slots 3, 6 and 7 on the actual strip. The inventory numbers eight equal
+ * press positions (as in crash-hunt), not eight distinct icons. At the default
+ * layout slot 3 hits the files icon, and slots 6 and 7 hit the cloud icon.
+ */
+export async function browserTabSlot(guest, slot) {
+  const strip = browserStrip(await windowTable(guest));
+  // Read both hashes without the mouse hovering over either tab.
+  const caption = await guest.pointAt(strip.x + strip.w / 2, strip.y - strip.h / 4);
+  const select = async (n) => {
+    const p = place(strip, (n - 0.5) / 8, 0.5);
+    await guest.click(p.x, p.y);
+    await guest.move(caption);
+    await sleep(600);
+    return hash(guest, strip);
+  };
+  const before = await select(1);
+  const after = await select(slot);
+  const changed = before !== after;
+  return done(changed, { slot, strip, changed }, [`browser slot ${slot}: strip changed ${changed}`]);
+}
+
+/**
  * the Mixer (TFXForm) is 500 guest px high at DPR 1 and 1000 at DPR 2, but its width is cut by the screen (3436 at DPR 1, 3029 at DPR 2): its parts are placed
  * by the height. mixAt: the place of a DPR 1 offset (dx from the Mixer's left, dy from its top, guest px) (Issue #1507)
  */
