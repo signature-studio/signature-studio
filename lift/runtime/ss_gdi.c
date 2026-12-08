@@ -4695,8 +4695,9 @@ extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_
  * each one where the pages give no value:
  *  - the face: the family names of text_seed_rows, each the Windows name of the file the README gives (arial.ttf is Arial, and so on).
  *    Any other face has no substitute on the table (Segoe UI, MS Sans Serif, the stock system font of decision 0066): it stops by name.
- *  - the table holds the Regular face only: lfWeight 600 or more (bold) and lfItalic stop by name; lfWidth other than 0 (stretched widths)
- *    and lfHeight 0 (the default height) stop too.
+ *  - the faces: the Regular face, and for lfWeight 600 or more the bold face of the row (Arial and Tahoma have one: the row's bold file). A face
+ *    with no bold file (Lucida Console, MS Gothic, Malgun Gothic, Microsoft YaHei) stops by name for bold. lfItalic stops by name (no italic
+ *    face on the table); lfWidth other than 0 (stretched widths) and lfHeight 0 (the default height) stop too.
  *  - lfHeight below 0 is the em size in pixels (MM_TEXT); above 0 it is the cell height, and the em size follows from the OS/2 win metrics.
  *  - every value is round(v * ppem / unitsPerEm), halves away from zero (unhinted advances; hinting is not modelled). The width of a string
  *    is the sum of its rounded advances.
@@ -4707,16 +4708,17 @@ extern int ss_vfs_peek_file(const uint16_t *wpath, const uint8_t **data, uint64_
 typedef struct {
     const char *face;
     const char *file;
+    const char *bold;                          /* the bold face of the file (lfWeight 600 or more), or NULL: no bold face on the table */
     uint8_t charset;
 } text_seed_row;
 
 static const text_seed_row text_seed_rows[] = {
-    { "Arial", "arial.ttf", 0 },              /* LiberationSans-Regular.ttf, metric-compatible with Arial (S-font-arial) */
-    { "Tahoma", "tahoma.ttf", 0 },            /* DejaVuSans.ttf (S-font-tahoma) */
-    { "Lucida Console", "lucon.ttf", 0 },     /* DejaVuSansMono.ttf, the monospaced face (S-font-lucon) */
-    { "MS Gothic", "msgothic.ttc", 128 },     /* NotoSansCJKjp-subset-msgothic.ttc (S-font-msgothic): SHIFTJIS_CHARSET */
-    { "Malgun Gothic", "malgun.ttf", 129 },   /* NotoSansCJKkr-subset-malgun.ttf (M5): HANGUL_CHARSET */
-    { "Microsoft YaHei", "msyh.ttc", 134 },   /* NotoSansCJKsc-subset-msyh.ttc (M5): GB2312_CHARSET */
+    { "Arial", "arial.ttf", "arialbd.ttf", 0 },           /* LiberationSans-Regular.ttf and -Bold.ttf, metric-compatible with Arial (S-font-arial) */
+    { "Tahoma", "tahoma.ttf", "tahomabd.ttf", 0 },        /* DejaVuSans.ttf and DejaVuSans-Bold.ttf (S-font-tahoma) */
+    { "Lucida Console", "lucon.ttf", NULL, 0 },           /* DejaVuSansMono.ttf, the monospaced face (S-font-lucon) */
+    { "MS Gothic", "msgothic.ttc", NULL, 128 },           /* NotoSansCJKjp-subset-msgothic.ttc (S-font-msgothic): SHIFTJIS_CHARSET */
+    { "Malgun Gothic", "malgun.ttf", NULL, 129 },         /* NotoSansCJKkr-subset-malgun.ttf (M5): HANGUL_CHARSET */
+    { "Microsoft YaHei", "msyh.ttc", NULL, 134 },         /* NotoSansCJKsc-subset-msyh.ttc (M5): GB2312_CHARSET */
 };
 
 typedef struct {
@@ -4873,6 +4875,7 @@ static void tf_for_dc(const char *api, uint64_t hdc, uint8_t lf[SS_GDI_LOGFONTW_
 {
     uint64_t hfont = ss_gdi_dc_font(hdc), size = 0;
     const text_seed_row *row;
+    const char *file;
     const uint8_t *data = NULL;
     int64_t h, num;
     uint64_t winsum;
@@ -4882,12 +4885,17 @@ static void tf_for_dc(const char *api, uint64_t hdc, uint8_t lf[SS_GDI_LOGFONTW_
     h = lf_i32(lf, 0);
     if (h == 0) ss_stop(api, "lfHeight 0 (the default height) is not on the pages");
     if (lf_i32(lf, 4) != 0) ss_stop(api, "lfWidth other than 0 (stretched glyph widths) is not modelled");
-    if (lf_i32(lf, 16) >= 600) ss_stop(api, "lfWeight 600 or more (bold): the table of substitutes holds the Regular face only (os-fonts/README.md)");
-    if (lf[20] != 0) ss_stop(api, "lfItalic: the table of substitutes holds the Regular face only (os-fonts/README.md)");
+    if (lf[20] != 0) ss_stop(api, "lfItalic: the table of substitutes holds no italic face (os-fonts/README.md)");
     row = text_row_for(lf);
     if (row == NULL) ss_stop(api, "lfFaceName is not on the table of substitutes (lift/harness/seeds/os-fonts/README.md): no font is made up for it");
+    if (lf_i32(lf, 16) >= 600) {
+        if (row->bold == NULL) ss_stop(api, "lfWeight 600 or more (bold): the table of substitutes has no bold face for this face (os-fonts/README.md)");
+        file = row->bold;
+    } else {
+        file = row->file;
+    }
     if (lf[23] != 0 && lf[23] != 1 && lf[23] != row->charset) ss_stop(api, "lfCharSet is neither ANSI, DEFAULT nor the charset of the face: no substitute for it is on the table");
-    if (!tf_file(row->file, &data, &size)) ss_stop(api, "the substitute font file is not on the virtual volume (lift/harness/seeds/vfs-seed-idle1.tsv)");
+    if (!tf_file(file, &data, &size)) ss_stop(api, "the substitute font file is not on the virtual volume (lift/harness/seeds/vfs-seed-idle1.tsv)");
     tf_open(api, data, size, f);
     f->charset = lf[23] == 1 ? row->charset : lf[23];
     if (h < 0) {
