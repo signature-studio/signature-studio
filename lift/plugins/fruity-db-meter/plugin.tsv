@@ -1,0 +1,2 @@
+key	guest	role	sha256	size	hook	args	omit
+effects.fruity-db-meter.fruity_db_meter_x64.dll	Plugins\Fruity\Effects\Fruity dB Meter\Fruity dB meter_x64.dll	本体	0577ee4383bb4f9037ce19ed65c8fbd18502210301130dfd20e5dee4ee135ae2	3662336	existing	--pdata	-
