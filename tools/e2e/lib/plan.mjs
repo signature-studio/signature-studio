@@ -6,6 +6,14 @@ import { areaOf, runOrder, shardOf, sortById } from './scenario.mjs';
 export const DISPLAY = { width: 3840, height: 2160, refreshHzTarget: 120 };
 export const FAIL_LOG_LINES = 200;
 const BOOLEAN_FLAGS = new Set(['list', 'report-only']);
+/** the legacy stability scenarios that strictly gate on the post-first-idle audio engineLateWriteLost === 0 */
+const AUDIO_LATE_WRITE_GATED = new Set(['startup-no-dropout-10s', 'welcome-close-stability']);
+
+/**
+ * whether a page-of-its-own scenario gates on the audio engineLateWriteLost (run.mjs runFreshPage): a startup, audio, gated or ownPage scenario (Issue #1740: an
+ * ownPage scenario is judged as a shared one is). On the other UI scenarios the count is only observed (observedLateWriteLost).
+ */
+export const lateWriteGated = (sc) => sc.atStartup === true || sc.area === 'audio' || sc.gateLateWriteLost === true || AUDIO_LATE_WRITE_GATED.has(sc.name) || sc.ownPage === true;
 
 /**
  * the areas of the IDs of `--only` (`<領域>/<名前>`), when every ID has one of the 13 areas (the scenarios are then the areas' own, with no --area or --scenarios); else null
