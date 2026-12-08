@@ -2,11 +2,12 @@
 // window table (deskDumpBase64) and the picture's hash of a part of a window (pixelHashRegion). The places are the window table's rectangles plus the offsets inside a
 // window (guest px, measured on the 3840 x 2160 guest picture; the guest picture is the same size at every DPR).
 import { absoluteRect, childrenOfClass, subtree } from './dump.mjs';
-import { closeNew, GDPR, MAIN_FORM, newWindows, openLids, openMenu, picture, pixelHashRegion, waitGone, waitTable, windowTable } from './common.mjs';
+import { closeNew, GDPR, MAIN_FORM, newWindows, openLids, openMenu, picture, pixelHashRegion, POPUP, waitGone, waitTable, windowTable } from './common.mjs';
 import { noThanks, sleep, waitStable, WELCOME } from './flow.mjs';
 import { box, boxH, place, placeH } from './layout.mjs';
-import { changedCount, noteSelectionDiff } from './picture.mjs';
-import { ensureChannelRack, ensurePianoRoll, findWin, isPianoRoll, pianoRollCentre, shiftKey, wheelAt } from './input.mjs';
+import { decodePngRgba } from './perceptual.mjs';
+import { changedCount, noteSelectionDiff, regionHash } from './picture.mjs';
+import { ensureChannelRack, ensurePianoRoll, ensurePlaylist, findWin, isPianoRoll, pianoRollCentre, shiftKey, waitFor, wheelAt } from './input.mjs';
 
 export const RACK = 'TStepSeqForm';
 export const PLAYLIST = 'TEventEditForm';
@@ -222,6 +223,226 @@ export async function playlistCell(guest, t, b) {
   await sleep(700);
   const h1 = await hash(guest, grid);
   return done(h0 !== h1, { track: t, bar: b, point: p, changed: h0 !== h1 }, [`playlist track ${t + 1} bar ${b + 1}: grid changed ${h0 !== h1}`]);
+}
+
+// These offsets were measured on the 4k-dpr1 guest picture. Locate each
+// control relative to the actual caption, popup or scroller, not the desktop.
+function controlRect(t, parent, cls) {
+  const control = t.children.find((c) => c.parent === parent && c.cls === cls && c.vis && c.w > 0 && c.h > 0);
+  if (!control) throw new Error(`${cls} is not shown under window ${parent}`);
+  return absoluteRect(t, control.lid);
+}
+
+const offset = (r, s, x, y) => ({ x: r.x + x * s, y: r.y + y * s });
+const clickAt = (guest, p) => guest.click(p.x, p.y);
+const moveTo = async (guest, p) => guest.move(await guest.pointAt(p.x, p.y));
+
+// Sample what is presented on screen. At 4k-dpr1 the screenshot and the
+// guest use the same pixel scale; clipping avoids transferring the whole desk.
+async function presented(guest, r) {
+  const d = await guest.desk();
+  const clip = { x: Math.round(d.x + r.x), y: Math.round(d.y + r.y), width: Math.round(r.w), height: Math.round(r.h), scale: 1 };
+  const { data } = await guest.send('Page.captureScreenshot', { format: 'png', clip });
+  const { width: w, height: h, rgba: bytes } = decodePngRgba(Buffer.from(data, 'base64'));
+  return { w, h, bytes, stride: w * 4 };
+}
+
+const frameRect = (pic) => rect(0, 0, pic.w, pic.h);
+async function presentedHash(guest, r) {
+  const pic = await presented(guest, r);
+  return regionHash(pic, frameRect(pic));
+}
+
+async function frontRack(guest) {
+  const w = await ensureChannelRack(guest);
+  if (!w?.rect) throw new Error('the Channel rack is not shown after F6');
+  const caption = controlRect(await windowTable(guest), w.lid, 'TNewCaption');
+  const title = place(caption, 0.58, 0.5);
+  await clickAt(guest, title);
+  return { rack: w.rect, caption, title, scale: w.rect.w / 499 };
+}
+
+async function rackMenuItem(guest, at, scale, x, y) {
+  const base = await openLids(guest);
+  await guest.rightClick(at.x, at.y, 200);
+  const menu = await waitTable(guest, async (t) => t.top.find((w) => w.cls === POPUP && !base.has(w.lid) && w.h > y * scale), 3000);
+  if (!menu) throw new Error(`no Channel rack menu containing an item at offset ${x},${y}`);
+  await clickAt(guest, offset(menu, scale, x, y));
+  return menu;
+}
+
+/** Solo is the first item of the LED's menu; only the other channels go dark. */
+export async function rackSolo(guest) {
+  const { rack, title, scale } = await frontRack(guest);
+  const target = place(rack, RACK_LAYOUT.ledX, rowY(0));
+  const led = (row) => box(rack, RACK_LAYOUT.ledX - 5 / 499, rowY(row) - 5 / 246, 10 / 499, 10 / 246);
+  const lit = async (row) => {
+    const { bytes } = await presented(guest, led(row));
+    for (let i = 0; i < bytes.length; i += 4) {
+      if (bytes[i + 1] > bytes[i] + 45 && bytes[i + 1] > bytes[i + 2] + 45) return true;
+    }
+    return false;
+  };
+  const toggle = async () => {
+    await rackMenuItem(guest, target, scale, 35, 12);
+    await moveTo(guest, title);
+  };
+  const before = await lit(0) && await lit(1);
+  if (!before) return done(false, {}, ['Solo: expected both template channels to start with their LEDs lit']);
+  await toggle();
+  const changed = Boolean(await waitFor(async () => await lit(0) && !await lit(1), 3000));
+  await toggle();
+  const restored = Boolean(await waitFor(async () => await lit(0) && await lit(1), 3000));
+  return done(changed && restored, { changed, restored }, [`Solo: the other LED changed while the soloed LED stayed lit ${changed}; restored ${restored}`]);
+}
+
+/** Delete the last template channel, then undo so the other rack tests keep all five rows. */
+export async function rackRemove(guest) {
+  const { rack, title, scale } = await frontRack(guest);
+  const name = place(rack, RACK_LAYOUT.nameX, rowY(4));
+  const label = box(rack, 114 / 499, rowY(4) - 5 / 246, 72 / 499, 10 / 246);
+  const before = await presentedHash(guest, label);
+  const menu = await rackMenuItem(guest, name, scale, 36, 274); // Delete... in the channel menu's first column.
+  const dialog = await waitTable(guest, async (t) => t.top.find((w) => w.cls === 'TMsgForm' && w.title === 'Confirm'), 4000);
+  if (!dialog) return done(false, {}, ['Delete: no Confirm dialog appeared']);
+  // OK is a painted button in the dialog, not a separate child window.
+  await clickAt(guest, place(dialog, 240 / 355, 180 / 207));
+  if (!await waitGone(guest, [dialog.lid], 4000)) return done(false, {}, ['Delete: the Confirm dialog stayed open']);
+  await moveTo(guest, title);
+  if (!await waitGone(guest, [menu.lid], 4000)) return done(false, {}, ['Delete: the channel menu stayed open after confirmation']);
+  const shorter = await waitTable(guest, async (t) => t.children.find((w) => w.cls === RACK && w.vis && w.h < rack.h), 4000);
+  const missing = await presentedHash(guest, label);
+  const removed = Boolean(shorter && Math.abs(rack.h - shorter.h - 30 * scale) <= 2 && before !== missing);
+  await guest.ctrl('KeyZ', 'z', 90);
+  const full = await waitTable(guest, async (t) => t.children.find((w) => w.cls === RACK && w.vis && w.h === rack.h), 4000);
+  const restored = Boolean(full && await waitFor(async () => missing !== await presentedHash(guest, label), 4000));
+  return done(removed && restored, { removed, restored, height: rack.h, afterDelete: shorter?.h ?? null },
+    [`Delete: fifth row disappeared ${removed} (rack ${rack.h} → ${shorter?.h ?? rack.h}px); undo restored the row ${restored}`]);
+}
+
+/** The caption's graph button opens the per-step velocity editor for the selected row. */
+export async function rackGraphEditor(guest) {
+  const { rack, caption, title, scale } = await frontRack(guest);
+  const button = offset(caption, scale, 435, 12);
+  const shown = (t) => t.children.find((w) => w.cls === 'TGraphEditorForm' && w.vis && w.w > 0 && w.h > 0);
+  if (shown(await windowTable(guest))) {
+    await clickAt(guest, button);
+    if (!await waitTable(guest, async (t) => !shown(t), 3000)) return done(false, {}, ['Graph editor was already visible and did not close']);
+  }
+  const step = rackPoint(rack, 0, 0);
+  const row = rowStepsRect(rack, 0);
+  await clickAt(guest, place(rack, 203 / 499, rowY(0))); // The row selector is immediately left of the steps.
+  await moveTo(guest, title);
+  await sleep(400);
+  const before = await presentedHash(guest, row);
+  await clickAt(guest, step); // Give the velocity graph a step to edit.
+  await clickAt(guest, button);
+  const graph = await waitTable(guest, async (t) => {
+    const w = shown(t);
+    return w && absoluteRect(t, w.lid);
+  }, 3000);
+  if (!graph) {
+    await clickAt(guest, step);
+    return done(false, {}, ['The graph button did not show TGraphEditorForm']);
+  }
+  const column = box(graph, 0, 0, 1 / 16, 0.9);
+  await moveTo(guest, title);
+  await sleep(400);
+  const initial = await presentedHash(guest, column);
+  const still = initial === await presentedHash(guest, column);
+  await guest.drag(place(graph, 0.5 / 16, 0.12), place(graph, 0.5 / 16, 0.5));
+  await moveTo(guest, title);
+  await sleep(400);
+  const changed = still && Boolean(await waitFor(async () => initial !== await presentedHash(guest, column), 3000));
+  await clickAt(guest, button);
+  const closed = await waitTable(guest, async (t) => !shown(t), 3000);
+  if (closed) await clickAt(guest, step);
+  await moveTo(guest, title);
+  await sleep(400);
+  const restored = closed && Boolean(await waitFor(async () => before === await presentedHash(guest, row), 3000));
+  return done(changed && restored, { graph, still, changed, restored },
+    [`TGraphEditorForm opened; first velocity column still ${still}, value changed by drag ${changed}; rack restored ${restored}`]);
+}
+
+/** F6 opens the step sequencer, which is hosted by the Channel rack. */
+export async function stepOpen(guest) {
+  const shown = (t) => t.children.find((w) => w.cls === RACK && w.vis && w.w > 0 && w.h > 0);
+  if (shown(await windowTable(guest))) {
+    await press(guest, 'F6');
+    if (!await waitTable(guest, async (t) => !shown(t), 3000)) return done(false, {}, ['F6 did not hide the Channel rack for the starting state']);
+  }
+  await press(guest, 'F6');
+  const rack = await waitTable(guest, async (t) => shown(t), 3000);
+  return done(Boolean(rack), { rack }, [rack ? `F6 showed ${rack.cls} (lid ${rack.lid}, ${rack.w}×${rack.h})` : `F6 did not show ${RACK}`]);
+}
+
+/** Switch tools explicitly. The marquee must highlight the clip rather than paint other cells. */
+export async function playlistTool(guest, select) {
+  const w = await ensurePlaylist(guest);
+  if (!w?.rect) throw new Error('the Playlist is not shown after F5');
+  const t = await windowTable(guest);
+  const caption = controlRect(t, w.lid, 'TNewCaption');
+  const scroll = controlRect(t, w.lid, 'TQuickScroller');
+  const s = caption.h / CAPTION_H1;
+  const title = place(caption, 0.4, 0.5);
+  await clickAt(guest, title);
+  const pencil = offset(caption, s, 66, 12);
+  const marquee = offset(caption, s, 192, 12);
+  const tools = rect(pencil.x - 10 * s, pencil.y - 10 * s, marquee.x - pencil.x + 20 * s, 20 * s);
+  const icon = (p) => rect(p.x - pencil.x, 0, 20 * s, 20 * s);
+  const icons = async () => {
+    await moveTo(guest, title);
+    await sleep(450);
+    return presented(guest, tools);
+  };
+  const sample = async () => {
+    await moveTo(guest, title);
+    await sleep(500);
+    return presented(guest, grid);
+  };
+  const switched = (a, b) => [pencil, marquee].every((p) => changedCount(a, b, icon(p)) > 0);
+  // Bar 3 on track 10, below the tracks exercised by the clip-place scenarios.
+  const point = offset(scroll, s, 160, 500);
+  const from = offset(scroll, s, 110, 464);
+  const to = offset(scroll, s, 235, 514);
+  const grid = rect(from.x, from.y, to.x - from.x, 60 * s);
+  const cell = rect(16 * s, 6 * s, 100 * s, 52 * s);
+  const min = 100 * s * s;
+  await clickAt(guest, marquee);
+  const selectMode = await icons();
+  await clickAt(guest, pencil);
+  const drawMode = await icons();
+  const empty = await sample();
+  const drawChosen = switched(selectMode, drawMode);
+  await clickAt(guest, point);
+  const drawn = await sample();
+  const placed = changedCount(empty, drawn, cell);
+  let selectChosen = false, selection = null;
+  if (select && placed >= min) {
+    await clickAt(guest, marquee);
+    selectChosen = switched(drawMode, await icons());
+    const beforeDrag = await sample();
+    await guest.drag(from, to);
+    const afterDrag = await sample();
+    selection = noteSelectionDiff(empty, beforeDrag, afterDrag, frameRect(empty));
+    await clickAt(guest, pencil);
+  }
+  if (placed >= min) {
+    // The click snaps to the grid. Erase from inside the clip, not at the snapped left edge.
+    const inside = offset(scroll, s, 190, 500);
+    await guest.click(inside.x, inside.y, { button: 'right' });
+  }
+  let left;
+  const cleaned = await waitFor(async () => {
+    const cleanup = noteSelectionDiff(empty, drawn, await sample(), cell);
+    left = cleanup.note - cleanup.erased;
+    // The track's active styling can persist: require the temporary clip's
+    // pixels to disappear, not that all pixels around it are identical again.
+    return left <= placed * 0.1;
+  }, 4000);
+  const selected = !select || (selectChosen && selection?.highlighted >= min && selection.outside < min);
+  return done(drawChosen && placed >= min && selected && cleaned === true, { drawChosen, placed, selectChosen, selection, left },
+    [`Draw chosen ${drawChosen}, clip cell changed ${placed}px; Select chosen ${selectChosen}, highlighted ${selection?.highlighted ?? 0}px; cleanup left ${left}px`]);
 }
 
 /** a Browser tab (k from 0): clicked; the tab strip's picture changes */
