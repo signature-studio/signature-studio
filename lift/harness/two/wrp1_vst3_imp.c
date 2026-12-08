@@ -144,20 +144,6 @@ void ss_imp_FreeLibraryAndExitThread(void)
 /* ---- ported from harness/vst3a/vst_env3a.c (decision 0165) ---- */
 int wrp1_vst3_range(uint64_t *base, uint64_t *size);   /* wrp1_vst3.c */
 
-/* S-vst3a-pctofileheader: ntdll!RtlPcToFileHeader(PVOID PcValue rcx, PVOID *BaseOfImage rdx): PVOID. Learn: the base address of the image that contains the PC; NULL (and *BaseOfImage = NULL) if none.
- * The plug-in's own image answers (Serum 2 builds EXCEPTION_RECORDs of pre-constructed std::exception_ptr objects in its static initialisers); any other PC goes to the runtime, which stops by name. */
-void __real_ss_imp_RtlPcToFileHeader(void);
-void __wrap_ss_imp_RtlPcToFileHeader(void)
-{
-    uint64_t pc = R[1], pb = R[2], b, s;
-    if (wrp1_vst3_range(&b, &s) && pc >= b && pc < b + s) {
-        if (pb) ss_st(pb, 8, b);
-        R[0] = b;
-        return;
-    }
-    __real_ss_imp_RtlPcToFileHeader();
-}
-
 /* S-vst3a-srw-try: TryAcquireSRWLockExclusive must answer FALSE for a held lock (Learn); the runtime stops by name when a held lock is acquired. The four Acquire/Release functions are wrapped to keep a copy of
  * "address -> mode, count"; TryAcquire answers 0 when the copy says held, otherwise it takes the lock through the runtime and answers 1. */
 #include "ss_futex.h"

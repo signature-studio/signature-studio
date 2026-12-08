@@ -31,7 +31,6 @@ pub const NORETURN_IMPORTS: &[&str] = &[
     "RtlLookupFunctionEntry",
     "RtlVirtualUnwind",
     "RtlUnwindEx",
-    "RtlPcToFileHeader",
     "UnhandledExceptionFilter",
     "SetUnhandledExceptionFilter",
     "ExitThread",

@@ -466,7 +466,7 @@ RevokeDragDrop
 RoundRect
 RtlCaptureContext
 RtlLookupFunctionEntry
-RtlPcToFileHeader=__wrap_ss_imp_RtlPcToFileHeader
+RtlPcToFileHeader
 RtlUnwindEx
 RtlVirtualUnwind
 SafeArrayAccessData

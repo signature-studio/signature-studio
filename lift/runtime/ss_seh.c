@@ -1084,6 +1084,18 @@ void ss_seh_raise_av(uint64_t fault_addr, unsigned size, int is_write)
     abort();
 }
 
+/* ntdll!RtlPcToFileHeader(PVOID PcValue rcx, PVOID *BaseOfImage rdx): PVOID. Learn: the base address of the image that contains PcValue; NULL (and *BaseOfImage = NULL) when none does.
+ * The image table above holds the exe and every real module that is mapped, so it answers for any PC that lies in one of them. */
+void ss_seh_pc_to_file_header(void)
+{
+    uint64_t pc = R[1], pb = R[2];
+    const img_t *im = img_of(pc);
+    uint64_t base = im ? im->base : 0;
+
+    if (pb) ss_st(pb, 8, base);
+    R[0] = base;
+}
+
 /* ---- RtlUnwindEx (pass 2, then the continuation at TargetIp) ---- */
 void ss_seh_unwind_ex(void)
 {
