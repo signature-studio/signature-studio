@@ -6,6 +6,7 @@ import type { FileDlgAnswer, FileDlgRequest } from './filedlg.ts';
 import type { HostFileStats } from './hostfiles.ts';
 import type { LazyFileShared } from './lazy-file.ts';
 import type { CursorPictureMsg } from './cursor-picture.ts';
+import type { DetachedWindowInfo } from './detached-report.ts';
 
 /** decision 0223: what the page hands the engine Worker for the desktop: the input ring (shared), the handshake block with the render Worker (desk-link.ts) and the port to the render Worker. The engine composes; it does not draw. */
 export interface DeskHandover {
@@ -105,6 +106,9 @@ export type ToWorker =
 /** C-2: the messages the page sends the render Worker (the canvas is drawn only here) */
 export type ToRender =
   | { cmd: 'init'; desk: RenderHandover }
+  | { cmd: 'detached-add'; lid: number; id: number; canvas: OffscreenCanvas }
+  | { cmd: 'detached-remove'; lid: number; id: number }
+  | { cmd: 'opener-visibility'; hidden: boolean }
   | { cmd: 'readback'; key: string }
   /** decision 0240 (a test aid, when the desktop is shown with WebGL): the scene drawn again and read back from the GL canvas (R, G, B, A bytes) */
   | { cmd: 'desk-gl-read' };
@@ -215,6 +219,9 @@ export type FromWorker =
   /** decision 0223: the desktop presenter's counters and the instants (performance.timeOrigin + performance.now() of the Worker) of the presents since the last report, at most every 100 ms; `windows` is the compositor's text (?debug=1 only) */
   /** decision 0272: the first minimized window that has a taskbar button, as the engine says it (ss_g3_taskbar_iconic; 0: none); sent when it changed, never by a build without the export */
   | { t: 'taskbar'; lid: number }
+  /** Issue #1597: detached roots, including hidden ones; omitted roots were docked or destroyed. */
+  | { t: 'detached'; windows: DetachedWindowInfo[] }
+  | { t: 'detached-canvas'; lid: number; id: number; ready: boolean }
   /** Issue #1362 / Multi-WebView2 isolation: per-controller WebView2 messages keyed by unique 1-based controller `id` */
   | {
       t: 'webview2';

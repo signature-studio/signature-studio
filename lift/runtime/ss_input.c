@@ -111,7 +111,7 @@ typedef struct {
     uint32_t vk, scan;
     int ext, repeat;
     uint32_t mk;            /* MK_* flags at the event (the keys and buttons the host held when it fed the event in) */
-    uint64_t hwnd;          /* decision 0267: SS_IN_SYSCMD: the window the task bar addresses */
+    uint64_t hwnd;          /* taskbar target or detached presentation root (0 for desktop hardware input) */
     uint64_t ticks;
 } hwev;
 #define EV_MAX 512u
@@ -136,34 +136,41 @@ static void note_changebits(const hwev *e)
     if (q) q->changebits |= e->kind == SS_IN_MOVE ? SS_QS_MOUSEMOVE : (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP) ? SS_QS_KEY : SS_QS_MOUSEBUTTON;
 }
 
-int ss_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data)
+static int host_mouse(uint64_t hwnd, int kind, int32_t x, int32_t y, int32_t data)
 {
     hwev *e;
     unsigned b;
 
     if (kind != SS_IN_MOVE && kind != SS_IN_BDOWN && kind != SS_IN_BUP && kind != SS_IN_WHEEL) return 0;
     /* S-pointer-clamp: the pointer cannot leave the virtual screen (the page of SetCursorPos adjusts a point outside the clip rectangle; the screen is the rectangle, as ss_win.c's setter does) */
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x > SS_GDC_HORZRES - 1) x = SS_GDC_HORZRES - 1;
-    if (y > SS_GDC_VERTRES - 1) y = SS_GDC_VERTRES - 1;
-    ss_win_host_pointer_set(x, y);
-    ss_win_pointer_get(&x, &y);
+    if (!hwnd) {
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x > SS_GDC_HORZRES - 1) x = SS_GDC_HORZRES - 1;
+        if (y > SS_GDC_VERTRES - 1) y = SS_GDC_VERTRES - 1;
+        ss_win_host_pointer_set(x, y);
+        ss_win_pointer_get(&x, &y);
+    } else {
+        ss_win_pointer_set(x, y);
+    }
     if (kind == SS_IN_MOVE && ev_n > 0) {
         hwev *tail = &evq[(ev_head + ev_n - 1u) % EV_MAX];
 
-        if (tail->kind == SS_IN_MOVE && tail->mk == mk_flags()) {
+        if (tail->kind == SS_IN_MOVE && tail->hwnd == hwnd && tail->mk == mk_flags()) {
             tail->x = x;
             tail->y = y;
             tail->ticks = clk();
             return 1;
         }
     }
-    if (kind == SS_IN_MOVE && ev_n == 0 && outq.n == 1u) {
+    if (!hwnd && kind == SS_IN_MOVE && ev_n == 0 && outq.n == 1u) {
         ss_tmsg *m = &outq.m[outq.head];
         ss_win_iview v;
 
-        if (m->msg == SS_WM_MOUSEMOVE && m->wp == mk_flags() && ss_win_input_view(m->hwnd, &v)) {
+        int hosted;
+
+        (void)ss_win_detached_group(m->hwnd, &hosted);
+        if (!hosted && m->msg == SS_WM_MOUSEMOVE && m->wp == mk_flags() && ss_win_input_view(m->hwnd, &v)) {
             m->lp = lparam_xy(x - v.ox, y - v.oy);
             m->ptx = x;
             m->pty = y;
@@ -179,6 +186,7 @@ int ss_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data)
     e = &evq[(ev_head + ev_n) % EV_MAX];
     memset(e, 0, sizeof *e);
     e->kind = kind;
+    e->hwnd = hwnd;
     e->x = x;
     e->y = y;
     e->data = data;
@@ -190,7 +198,9 @@ int ss_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data)
     return 1;
 }
 
-int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended)
+int ss_input_host_mouse(int kind, int32_t x, int32_t y, int32_t data) { return host_mouse(0, kind, x, y, data); }
+
+static int host_key(uint64_t hwnd, int kind, uint32_t vk, uint32_t scan, int extended)
 {
     hwev *e;
 
@@ -199,6 +209,7 @@ int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended)
     e = &evq[(ev_head + ev_n) % EV_MAX];
     memset(e, 0, sizeof *e);
     e->kind = kind;
+    e->hwnd = hwnd;
     ss_win_pointer_get(&e->x, &e->y);
     e->vk = vk;
     e->scan = scan;
@@ -206,6 +217,36 @@ int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended)
     e->repeat = kind == SS_IN_KDOWN && (key_async[vk] & 0x80) != 0;     /* a key that is down and goes down again: auto-repeat */
     e->ticks = clk();
     set_key(key_async, vk, kind == SS_IN_KDOWN);
+    ev_n++;
+    note_changebits(e);
+    ss_thread_wake_check();
+    return 1;
+}
+
+int ss_input_host_key(int kind, uint32_t vk, uint32_t scan, int extended) { return host_key(0, kind, vk, scan, extended); }
+
+int ss_input_host_detached(uint64_t hwnd, int kind, int32_t a, int32_t b, int32_t c)
+{
+    int32_t x, y;
+    unsigned thread;
+    hwev *e;
+
+    if (kind == SS_IN_DETACHED_HOST) return ss_win_detached_host(hwnd, a != 0);
+    if (!ss_win_detached_view(hwnd, &x, &y, &thread)) return 0;
+    if (kind >= SS_IN_MOVE && kind <= SS_IN_WHEEL) {
+        if (a < 0 || a > INT16_MAX || b < 0 || b > INT16_MAX) return 0;
+        return host_mouse(hwnd, kind, x + a, y + b, c);
+    }
+    if (kind == SS_IN_KDOWN || kind == SS_IN_KUP) return host_key(hwnd, kind, (uint32_t)a, (uint32_t)b, c);
+    if (kind != SS_IN_DETACHED_CLOSE && kind != SS_IN_DETACHED_SIZE) return 0;
+    if (kind == SS_IN_DETACHED_SIZE && (a < 1 || (uint32_t)a > SS_SCREEN_MAX_W || b < 1 || (uint32_t)b > SS_SCREEN_MAX_H)) return 0;
+    if (ev_n >= EV_MAX) return 0;
+    e = &evq[(ev_head + ev_n) % EV_MAX];
+    memset(e, 0, sizeof *e);
+    e->hwnd = hwnd;
+    e->kind = kind;
+    e->x = a;
+    e->y = b;
     ev_n++;
     note_changebits(e);
     ss_thread_wake_check();
@@ -413,25 +454,46 @@ static void out_push(unsigned thread, uint64_t hwnd, uint32_t msg, uint64_t wp, 
  * the cursor. Otherwise, the message is posted to the window that has captured the mouse." Decision 0324 (replaces S-disabled-drops of decision 0136): the window is the first of ss_win_input_hit_list, which skips a
  * disabled child (the window beneath it gets the event) and finds a disabled pop-up or top-level window itself; translate_mouse answers that one with WM_SETCURSOR(HTERROR) and gives it no mouse message (Wine 10.0,
  * window_from_point and process_mouse_message, UNOFFICIAL; Learn WindowFromPoint "does not retrieve a handle to a hidden or disabled window"; the page of mouse input says nothing about a click on a disabled window). */
-static uint64_t mouse_target(int32_t x, int32_t y, unsigned *thread, int *captured)
+static uint64_t mouse_target(uint64_t root, int32_t x, int32_t y, unsigned *thread, int *captured)
 {
     unsigned ct;
     uint64_t c = ss_win_input_capture_any(&ct);
     ss_win_iview v;
-    uint64_t h;
+    uint64_t h = 0;
 
     *captured = 0;
+    if (c) {
+        int hosted;
+        uint32_t group = ss_win_detached_group(c, &hosted);
+
+        if (root ? !hosted || SS_WIN_HANDLE_BASE + 4u * (uint64_t)group != root : hosted) c = 0;
+    }
     if (c) {
         *captured = 1;
         *thread = ct;
         return c;
     }
-    h = ss_win_input_hit(x, y);
+    if (root) (void)ss_win_input_hit_group(root, x, y, &h, 1);
+    else h = ss_win_input_hit(x, y);
     if (!h || !ss_win_input_view(h, &v)) {
         return 0;
     }
     *thread = v.owner;
     return h;
+}
+
+static uint64_t key_target(uint64_t root, unsigned *thread)
+{
+    uint64_t h = ss_win_input_key_target(thread);
+    int hosted;
+    uint32_t group = ss_win_detached_group(h, &hosted);
+    ss_win_iview v;
+
+    if (!root) return hosted ? 0 : h;
+    if (hosted && SS_WIN_HANDLE_BASE + 4u * (uint64_t)group == root) return h;
+    if (!ss_win_input_view(root, &v) || !v.visible || !v.enabled) return 0;
+    *thread = v.owner;
+    return root;
 }
 
 static int send_hittest(const char *api, uint64_t h, int32_t x, int32_t y)
@@ -469,7 +531,14 @@ static int ev_thread(const hwev *e, unsigned *thread)
 {
     int cap;
 
-    if (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP || e->kind == SS_IN_WHEEL) return ss_win_input_key_target(thread) != 0;
+    if (e->hwnd && e->kind != SS_IN_SYSCMD) {
+        int32_t x, y;
+
+        if (!ss_win_detached_view(e->hwnd, &x, &y, thread)) return 0;
+        if (e->kind == SS_IN_DETACHED_CLOSE || e->kind == SS_IN_DETACHED_SIZE) return 1;
+    }
+    if (e->kind == SS_IN_KDOWN || e->kind == SS_IN_KUP) return key_target(e->hwnd, thread) != 0;
+    if (e->kind == SS_IN_WHEEL && !e->hwnd) return ss_win_input_key_target(thread) != 0;
     if (e->kind == SS_IN_DISPLAY) {   /* decision 0212: a system event, for the GUI thread: every window of this guest is owned by thread 0 (S-display-thread, a choice) */
         *thread = 0;
         return 1;
@@ -481,7 +550,7 @@ static int ev_thread(const hwev *e, unsigned *thread)
         *thread = v.owner;
         return 1;
     }
-    return mouse_target(e->x, e->y, thread, &cap) != 0;
+    return mouse_target(e->hwnd, e->x, e->y, thread, &cap) != 0;
 }
 
 int ss_input_settled(void)
@@ -570,7 +639,7 @@ static void pointer_over_nothing(const hwev *e)
  * window ends the walk with HTERROR (decision 0324: window_from_point checks WS_DISABLED before it sends WM_NCHITTEST, for the first window as for the others). When every window answers HTTRANSPARENT
  * there is no window (Wine: the result is NULL). `first` is the window mouse_target found, `thread` its thread. Returns the window (0 = none) and its hit-test code in *ht. */
 #define HIT_LIST_MAX 64u
-static uint64_t hit_walk(int32_t x, int32_t y, uint64_t first, unsigned thread, int *ht)
+static uint64_t hit_walk(uint64_t root, int32_t x, int32_t y, uint64_t first, unsigned thread, int *ht)
 {
     uint64_t list[HIT_LIST_MAX];
     unsigned n, k;
@@ -585,7 +654,7 @@ static uint64_t hit_walk(int32_t x, int32_t y, uint64_t first, unsigned thread, 
     *ht = r;
     if (r != SS_HTTRANSPARENT) return first;      /* the common case: the first window decides (no list is made) */
     *ht = SS_HTNOWHERE;
-    n = ss_win_input_hit_list(x, y, list, HIT_LIST_MAX);
+    n = root ? ss_win_input_hit_group(root, x, y, list, HIT_LIST_MAX) : ss_win_input_hit_list(x, y, list, HIT_LIST_MAX);
     for (k = 0; k < n && list[k] != first; k++) {}
     for (k++; k < n; k++) {                         /* the windows after `first` in the list */
         ss_win_iview cv;
@@ -621,7 +690,7 @@ static void translate_mouse(const hwev *e)
 {
     unsigned tt = 0;
     int cap = 0;
-    uint64_t w = mouse_target(e->x, e->y, &tt, &cap);
+    uint64_t w = mouse_target(e->hwnd, e->x, e->y, &tt, &cap);
     uint64_t first = w;
     ss_win_iview v;
     int ht = -1;
@@ -637,7 +706,7 @@ static void translate_mouse(const hwev *e)
         /* Win32 spec: never send WM_NCHITTEST while mouse capture is active (prevents reentrant drag/knob breakage). */
         ht = SS_HTCLIENT;
     } else {
-        w = hit_walk(e->x, e->y, w, tt, &ht);
+        w = hit_walk(e->hwnd, e->x, e->y, w, tt, &ht);
         if (!w || !ss_win_input_view(w, &v)) {
             if (ss_win_api_trace_on()) hit_line(e, first, 0, ht, cap);
             pointer_over_nothing(e);
@@ -738,17 +807,17 @@ static void translate_wheel(const hwev *e)
 {
     unsigned tt = 0;
     int cap = 0, ht = -1;
-    uint64_t w = mouse_target(e->x, e->y, &tt, &cap);
+    uint64_t w = mouse_target(e->hwnd, e->x, e->y, &tt, &cap);
     ss_win_iview v;
 
     /* Windows 10/11 wheel-under-cursor routing: prefer the hovered enabled window at (e->x, e->y) so scrollable
      * panels like Settings -> General scroll even when keyboard focus is elsewhere; fall back to focus window. */
     if (w && !cap) {
-        w = hit_walk(e->x, e->y, w, tt, &ht);
+        w = hit_walk(e->hwnd, e->x, e->y, w, tt, &ht);
         if (ht == SS_HTERROR) w = 0;
     }
     if (!w || !ss_win_input_view(w, &v)) {
-        w = ss_win_input_key_target(&tt);
+        w = key_target(e->hwnd, &tt);
         if (!w || !ss_win_input_view(w, &v)) return;
     }
     out_push(v.owner, w, SS_WM_MOUSEWHEEL, ((uint64_t)(uint16_t)(int16_t)e->data << 16) | e->mk, lparam_xy(e->x, e->y), e->ticks, e->x, e->y);
@@ -757,7 +826,7 @@ static void translate_wheel(const hwev *e)
 static void translate_key(const hwev *e)
 {
     unsigned tt = 0;
-    uint64_t w = ss_win_input_key_target(&tt);
+    uint64_t w = key_target(e->hwnd, &tt);
     ss_win_iview v;
     uint32_t vk = e->vk, msg, sc = e->scan, lp;
     int down = e->kind == SS_IN_KDOWN, alt, prev;
@@ -955,9 +1024,15 @@ int ss_input_synth(unsigned t, uint64_t fh, uint32_t fmin, uint32_t fmax, int re
                 ev_n--;
                 last_consumer = t;
                 /* S-mousemove-coalesce: a move that is directly followed by another move is dropped (Windows combines consecutive WM_MOUSEMOVE messages; the Learn pages read do not say how) */
-                if (e.kind == SS_IN_MOVE && ev_n && evq[ev_head].kind == SS_IN_MOVE) continue;
+                if (e.kind == SS_IN_MOVE && ev_n && evq[ev_head].kind == SS_IN_MOVE && e.hwnd == evq[ev_head].hwnd) continue;
                 if (e.kind == SS_IN_DISPLAY) { apply_display(&e); continue; }
                 if (e.kind == SS_IN_SYSCMD) { (void)ss_win_input_send("task-bar", e.hwnd, SS_WM_SYSCOMMAND, (uint64_t)(uint32_t)e.data, 0); continue; }
+                if (e.kind == SS_IN_DETACHED_SIZE) { ss_win_detached_resize(e.hwnd, e.x, e.y); continue; }
+                if (e.kind == SS_IN_DETACHED_CLOSE) {
+                    (void)ss_win_detached_host(e.hwnd, 0);
+                    (void)ss_win_input_send("browser-window-close", e.hwnd, SS_WM_SYSCOMMAND, 0xF060u, 0);
+                    continue;
+                }
                 translate_one(&e);
             }
             continue;

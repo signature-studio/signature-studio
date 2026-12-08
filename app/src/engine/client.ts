@@ -56,6 +56,9 @@ export interface ClientEvents {
   desk?(m: Extract<FromWorker, { t: 'desk' }>): void;
   /** decision 0272: the engine's first minimized window with a taskbar button changed (0: none) */
   taskbar?(m: Extract<FromWorker, { t: 'taskbar' }>): void;
+  /** Issue #1597: the guest windows taken off their parent changed (the list; empty: none is detached any more) */
+  detached?(m: Extract<FromWorker, { t: 'detached' }>): void;
+  detachedCanvas?(m: Extract<FromWorker, { t: 'detached-canvas' }>): void;
   /** Issue #1362 / Multi-WebView2 isolation: what the engine's WebView2 model was asked */
   webview2?(m: Extract<FromWorker, { t: 'webview2' }>): void;
   /** Untruncated WebView2 host operation delivered via WasmRuntime handler */
@@ -264,6 +267,20 @@ export class EngineClient {
     }
     this.worker?.postMessage({ cmd: 'input', seq, tPage, ev } satisfies ToWorker);
   }
+
+  attachDetached(lid: number, id: number, el: HTMLCanvasElement): void {
+    if (!this.render) throw new Error('the render Worker is not running');
+    const canvas = el.transferControlToOffscreen();
+    this.render.postMessage({ cmd: 'detached-add', lid, id, canvas } satisfies ToRender, [canvas]);
+  }
+
+  removeDetached(lid: number, id: number): void {
+    this.render?.postMessage({ cmd: 'detached-remove', lid, id } satisfies ToRender);
+  }
+
+  openerVisibility(hidden: boolean): void {
+    this.render?.postMessage({ cmd: 'opener-visibility', hidden } satisfies ToRender);
+  }
   /**
    * Wake the idle engine Worker once per DOM event batch via microtask (coalesces burst pointermove events without adding up to 16.7 ms rAF wait).
    */
@@ -414,6 +431,12 @@ export class EngineClient {
         break;
       case 'taskbar':
         this.events.taskbar?.(m);
+        break;
+      case 'detached':
+        this.events.detached?.(m);
+        break;
+      case 'detached-canvas':
+        this.events.detachedCanvas?.(m);
         break;
       case 'webview2':
         this.events.webview2?.(m);

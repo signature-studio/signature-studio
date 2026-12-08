@@ -10,6 +10,7 @@ import {
   SCENE_FLAG_CHANGED,
   SCENE_FLAG_WHOLE,
   SCENE_GLASS,
+  SCENE_HOSTED,
   SCENE_HEADER_BYTES,
   SCENE_KEY,
   SCENE_LAYERED,
@@ -23,6 +24,7 @@ import {
   SCENE_VERSION,
   SCENE_WIN_BYTES,
   readScene,
+  projectScene,
   type GlDeskOptions,
   type SceneApi,
 } from '../../src/engine/desk-gl.ts';
@@ -41,6 +43,7 @@ describe('the layout is the one of lift/runtime/ss_desk.h (read from the file)',
     expect(def('SS_SCENE_KEY')).toBe(SCENE_KEY);
     expect(def('SS_SCENE_PREMUL')).toBe(SCENE_PREMUL);
     expect(def('SS_SCENE_GLASS')).toBe(SCENE_GLASS);
+    expect(def('SS_SCENE_HOSTED')).toBe(SCENE_HOSTED);
   });
   it('the structs declare the fields in the order the reader assumes', () => {
     const flat = (name: string): string =>
@@ -48,7 +51,7 @@ describe('the layout is the one of lift/runtime/ss_desk.h (read from the file)',
         .replace(/\/\*.*?\*\//g, '')
         .replace(/\s+/g, ' ');
     expect(flat('ss_scene_win')).toContain(
-      'uint32_t lid, x, y, w, h; uint32_t bits, stride; uint32_t layer, alpha, key; uint32_t fresh; uint32_t reserved; int32_t gx0, gy0, gx1, gy1; int32_t cl, ct, cr, cb;',
+      'uint32_t lid, x, y, w, h; uint32_t bits, stride; uint32_t layer, alpha, key; uint32_t fresh; uint32_t detached_lid; int32_t gx0, gy0, gx1, gy1; int32_t cl, ct, cr, cb;',
     );
     expect(flat('ss_scene_upd')).toContain('uint32_t lid; int32_t x0, y0, x1, y1;');
     expect(flat('ss_scene_scroll')).toContain('uint32_t lid; int32_t x0, y0, x1, y1, dx, dy;');
@@ -81,6 +84,7 @@ interface W {
   alpha?: number;
   key?: number;
   fresh?: boolean;
+  detachedLid?: number;
   inner?: number[];
   region?: number[];
 }
@@ -101,7 +105,7 @@ interface S {
   dy: number;
 }
 function writeScene(
-  mem: ArrayBuffer,
+  mem: ArrayBufferLike,
   ptr: number,
   o: { w?: number; h?: number; flags: number; wins: W[]; upds: U[]; scrolls?: S[]; gen?: number; bg?: number },
 ): void {
@@ -131,7 +135,7 @@ function writeScene(
       w.alpha ?? 255,
       w.key ?? 0,
       w.fresh ? 1 : 0,
-      0,
+      w.detachedLid ?? 0,
       ...(w.inner ?? [0, 0, 0, 0]),
       ...(w.region ?? [0, 0, w.w, w.h]),
     ].forEach((v, k) => dv.setInt32(b + k * 4, v, true));
@@ -184,6 +188,7 @@ describe('readScene', () => {
       alpha: 255,
       key: 0x123456,
       fresh: true,
+      detachedLid: 0,
       gx0: 0,
       gy0: 0,
       gx1: 0,
@@ -248,6 +253,8 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
           if (name === 'createFramebuffer') return { id: ++fbo };
           if (name === 'createShader' || name === 'createProgram') return {};
           if (name === 'getUniformLocation') return { name: a[1] };
+          if (name === 'getExtension' && a[0] === 'WEBGL_lose_context')
+            return { loseContext: () => calls.push(['loseContext']) };
           return undefined;
         };
       },
@@ -256,16 +263,18 @@ function fakeGl(): { gl: unknown; calls: Call[] } {
   return { gl, calls };
 }
 
-function setup(opts?: GlDeskOptions): {
+function setup(
+  opts?: GlDeskOptions,
+  mem: ArrayBufferLike = new ArrayBuffer(1 << 20),
+): {
   p: GlDeskPresenter;
-  mem: ArrayBuffer;
+  mem: ArrayBufferLike;
   calls: Call[];
   surface: { width: number; height: number };
   ctxAttrs: WebGLContextAttributes[];
   set(o: { flags: number; wins: W[]; upds: U[]; scrolls?: S[]; w?: number; h?: number; gen?: number }): void;
   api: SceneApi & { modes: number[]; resyncs: number };
 } {
-  const mem = new ArrayBuffer(1 << 20);
   const { gl, calls } = fakeGl();
   const ctxAttrs: WebGLContextAttributes[] = [];
   const surface = {
@@ -292,6 +301,52 @@ function setup(opts?: GlDeskOptions): {
   return { p, mem, calls, surface, ctxAttrs, set: (o) => writeScene(mem, 4096, o), api };
 }
 const names = (calls: Call[]): string[] => calls.map((c) => c[0]);
+
+describe('detached WebGL2 projection', () => {
+  it('moves the root and owned popup off the desktop and uploads their unchanged surfaces from shared memory', () => {
+    const mem = new SharedArrayBuffer(1 << 20);
+    const desktop = setup(undefined, mem);
+    const separate = setup(undefined, mem);
+    const root = { lid: 3, detachedLid: 3, x: -12, y: 60, w: 100, h: 50, bits: 0x8000, stride: 400 };
+    const popup = { ...root, lid: 4, x: 5, y: 70, w: 20, h: 10, bits: 0x10000, layer: SCENE_LAYERED };
+    const main = { ...root, lid: 5, detachedLid: 0, bits: 0x20000 };
+    desktop.set({ flags: SCENE_FLAG_CHANGED, wins: [main, root, popup], upds: [] });
+    expect(desktop.p.present()).toBeGreaterThan(0);
+    expect(names(desktop.calls).filter((c) => c === 'drawArrays')).toHaveLength(3);
+    desktop.calls.length = 0;
+    desktop.set({
+      flags: SCENE_FLAG_CHANGED,
+      wins: [main, { ...root, layer: SCENE_HOSTED }, { ...popup, layer: SCENE_HOSTED | SCENE_LAYERED }],
+      upds: [],
+    });
+    desktop.p.present();
+    expect(names(desktop.calls).filter((c) => c === 'drawArrays')).toHaveLength(1);
+    const sc = projectScene(readScene(mem, 4096)!, root.lid)!;
+    expect(sc.windows.map((w) => [w.lid, w.x, w.y])).toEqual([
+      [3, 0, 0],
+      [4, 17, 10],
+    ]);
+    separate.p.upload(sc);
+    expect(names(separate.calls)).not.toContain('drawArrays');
+    const uploads = separate.calls.filter((c) => c[0] === 'texSubImage2D').map((c) => c[9] as Uint8Array);
+    expect(uploads.map((v) => v.byteOffset)).toEqual([root.bits, popup.bits]);
+    expect(uploads.every((v) => v.buffer === mem)).toBe(true);
+    separate.p.commit();
+    expect(names(separate.calls).filter((c) => c === 'drawArrays')).toHaveLength(2);
+    separate.p.setLost(true);
+    expect(separate.p.upload(sc)).toBe(0);
+    separate.p.setLost(false);
+    expect(separate.p.upload(sc)).toBeGreaterThan(0);
+    separate.p.dispose();
+    expect(separate.p.commit()).toBe(0);
+    expect(names(separate.calls)).toContain('loseContext');
+    desktop.calls.length = 0;
+    desktop.set({ flags: SCENE_FLAG_CHANGED, wins: [main, root], upds: [] });
+    desktop.p.present();
+    expect(names(desktop.calls).filter((c) => c === 'drawArrays')).toHaveLength(2);
+    expect(desktop.calls.filter((c) => c[0] === 'texSubImage2D')).toHaveLength(1);
+  });
+});
 
 describe('GlDeskPresenter', () => {
   it('a canvas that gives no WebGL2 context is an error when the presenter is made, and the runtime is not switched to the scene', () => {

@@ -81,13 +81,14 @@ const char *ss_desk_describe(void);
  * surface's pixels (B, G, R, X bytes, top-down), the layering (alpha, colour key, per-pixel alpha); and the rectangles of the surfaces that were written since the previous call (ss_raster_wrote -> ss_desk_wrote), one bounding rectangle per
  * window, or the whole surface for a window that is new, has another size, or after ss_desk_resync(). Moving, restacking, showing or hiding a window changes the description and uploads no pixel. */
 #define SS_SCENE_MAGIC 0x4e454353u     /* "SCEN" */
-#define SS_SCENE_VERSION 2u
+#define SS_SCENE_VERSION 3u
 #define SS_SCENE_MAX_WINDOWS SS_DESK_MAX_WINDOWS
 #define SS_SCENE_MAX_UPDATES SS_DESK_MAX_WINDOWS
 #define SS_SCENE_MAX_SCROLLS 16u
 #define SS_SCENE_FLAG_WHOLE 1u         /* every window is described as new (the first call, a new screen size, ss_desk_resync()) */
 #define SS_SCENE_FLAG_CHANGED 2u       /* a window appeared, went, moved, was resized, restacked or re-layered since the previous call */
 #define SS_SCENE_LAYERED 8u            /* ss_scene_win.layer: the window is layered; with SS_SCENE_ALPHA / _KEY / _PREMUL the same meaning as in the compositor (LWA_ALPHA or UpdateLayeredWindow's constant alpha / LWA_COLORKEY / per-pixel alpha) */
+#define SS_SCENE_HOSTED 32u            /* draw only in the browser window for detached_lid */
 #define SS_SCENE_ALPHA 1u
 #define SS_SCENE_GLASS 16u             /* ss_scene_win.layer, not layered (decision 0244, DwmExtendFrameIntoClientArea): outside the inner box (gx0, gy0, gx1, gy1) a pixel is a premultiplied ARGB over what is below (the fourth byte is A), inside it the window is opaque */
 #define SS_SCENE_KEY 2u
@@ -98,7 +99,7 @@ typedef struct {
     uint32_t bits, stride;              /* the address of the surface's pixels in the linear memory (valid until the next call) and the bytes between two rows */
     uint32_t layer, alpha, key;         /* SS_SCENE_*, the constant alpha (0..255), the colour key as 0x00BBGGRR from the window's COLORREF */
     uint32_t fresh;                     /* 1: the texture is to be (re)allocated with this size; the window's whole surface is in the updates */
-    uint32_t reserved;
+    uint32_t detached_lid;            /* detached presentation root, even before a browser canvas is attached */
     int32_t gx0, gy0, gx1, gy1;         /* SS_SCENE_GLASS: the inner rectangle of the client area that the extended frame does not reach, in the window's own coordinates */
     int32_t cl, ct, cr, cb;             /* the box of the window region (SetWindowRgn), in the window's own coordinates, inside [0, w] x [0, h]; a pixel outside it is not drawn */
 } ss_scene_win;

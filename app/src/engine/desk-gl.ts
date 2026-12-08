@@ -6,12 +6,12 @@
 import type { DeskPresentStats, DeskState } from './desk.ts';
 
 export const SCENE_MAGIC = 0x4e454353; // bytes 'S' 'C' 'E' 'N'
-export const SCENE_VERSION = 2;
+export const SCENE_VERSION = 3;
 export const SCENE_MAX_WINDOWS = 64;
 export const SCENE_MAX_UPDATES = 64;
 export const SCENE_MAX_SCROLLS = 16;
 export const SCENE_HEADER_BYTES = 64; // 16 words: magic, version, width, height, gen, n_windows, n_updates, flags, background, n_scrolls, reserved[6]
-export const SCENE_WIN_BYTES = 80; // 20 words: lid, x, y, w, h, bits, stride, layer, alpha, key, fresh, reserved, gx0, gy0, gx1, gy1, cl, ct, cr, cb
+export const SCENE_WIN_BYTES = 80; // 20 words: lid, x, y, w, h, bits, stride, layer, alpha, key, fresh, detached lid, gx0, gy0, gx1, gy1, cl, ct, cr, cb
 export const SCENE_UPD_BYTES = 20; // 5 words: lid, x0, y0, x1, y1
 export const SCENE_SCROLL_BYTES = 28; // 7 words: lid, x0, y0, x1, y1, dx, dy
 export const SCENE_FLAG_WHOLE = 1;
@@ -21,6 +21,7 @@ export const SCENE_ALPHA = 1;
 export const SCENE_KEY = 2;
 export const SCENE_PREMUL = 4;
 export const SCENE_GLASS = 16;
+export const SCENE_HOSTED = 32;
 
 export interface SceneWin {
   lid: number;
@@ -34,6 +35,7 @@ export interface SceneWin {
   alpha: number;
   key: number;
   fresh: boolean;
+  detachedLid: number;
   gx0: number;
   gy0: number;
   gx1: number;
@@ -94,6 +96,7 @@ export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | nu
       alpha: dv.getUint32(b + 32, true),
       key: dv.getUint32(b + 36, true),
       fresh: dv.getUint32(b + 40, true) !== 0,
+      detachedLid: dv.getUint32(b + 44, true),
       gx0: dv.getInt32(b + 48, true),
       gy0: dv.getInt32(b + 52, true),
       gx1: dv.getInt32(b + 56, true),
@@ -141,6 +144,32 @@ export function readScene(buffer: ArrayBufferLike, ptr: number): SceneState | nu
     windows,
     updates,
     scrolls,
+  };
+}
+
+/** Same frozen surfaces and update records, in the coordinate space of one browser canvas. */
+export function projectScene(sc: SceneState, lid: number): SceneState | null {
+  let windows: SceneWin[],
+    width = sc.width,
+    height = sc.height;
+  if (lid === 0) {
+    if (!sc.windows.some((w) => (w.layer & SCENE_HOSTED) !== 0)) return sc;
+    windows = sc.windows.filter((w) => (w.layer & SCENE_HOSTED) === 0);
+  } else {
+    const root = sc.windows.find((w) => w.lid === lid && w.detachedLid === lid);
+    if (!root) return null;
+    width = root.w;
+    height = root.h;
+    windows = sc.windows.filter((w) => w.detachedLid === lid).map((w) => ({ ...w, x: w.x - root.x, y: w.y - root.y }));
+  }
+  const lids = new Set(windows.map((w) => w.lid));
+  return {
+    ...sc,
+    width,
+    height,
+    windows,
+    updates: sc.updates.filter((u) => lids.has(u.lid)),
+    scrolls: sc.scrolls.filter((s) => lids.has(s.lid)),
   };
 }
 
@@ -319,6 +348,7 @@ export class GlDeskPresenter {
   private readonly liveSet = new Set<number>();
   private readonly winByLid = new Map<number, SceneWin>();
   private readonly writtenRects: Rect[] = [];
+  private readonly fullUploadLids = new Set<number>();
   private lastGen = -1;
   private lastW = -1;
   private lastH = -1;
@@ -544,11 +574,12 @@ export class GlDeskPresenter {
   }
 
   /** Phase 1 (immediate on frame arrival): reads the scene, syncs window textures, applies GPU-side scroll blits, uploads dirty rects via texSubImage2D, and queues the scene for rAF-aligned commit(). */
-  upload(): number {
+  upload(snapshot?: SceneState): number {
     if (!this.memory() || this.lost) return 0;
     const t0 = this.now();
     const ptr = this.api.scene();
-    const sc = readScene(this.memory() as ArrayBufferLike, ptr);
+    const raw = snapshot ?? readScene(this.memory() as ArrayBufferLike, ptr);
+    const sc = raw && (snapshot ? raw : projectScene(raw, 0));
     const t1 = this.now();
     this.stats.composeMs += t1 - t0;
     if (!sc) return 0;
@@ -558,7 +589,7 @@ export class GlDeskPresenter {
       this.lastW = -1;
       this.lastH = -1;
       this.needDraw = true;
-      this.api.resync();
+      if (!snapshot) this.api.resync();
     }
     const changed = (sc.flags & (SCENE_FLAG_CHANGED | SCENE_FLAG_WHOLE)) !== 0;
     if (sc.updates.length === 0 && sc.scrolls.length === 0 && !changed && !this.needDraw) return 0;
@@ -566,6 +597,8 @@ export class GlDeskPresenter {
     const gl = this.gl;
     const live = this.liveSet;
     live.clear();
+    const fullUpload = this.fullUploadLids;
+    fullUpload.clear();
     for (const w of sc.windows) live.add(w.lid);
     for (const [lid, t] of this.texs)
       if (!live.has(lid)) {
@@ -593,6 +626,13 @@ export class GlDeskPresenter {
         this.stats.glCalls += 5;
         this.texs.set(w.lid, { tex, w: w.w, h: w.h });
         this.stats.texAllocs++;
+        // A surface can enter this projection without being new to the runtime. Seed the texture
+        // from the final snapshot (so neither scrolling nor earlier deltas apply to this texture).
+        if (
+          !w.fresh ||
+          !sc.updates.some((u) => u.lid === w.lid && u.x0 === 0 && u.y0 === 0 && u.x1 === w.w && u.y1 === w.h)
+        )
+          fullUpload.add(w.lid);
       }
     }
     const heap = this.u8();
@@ -602,8 +642,19 @@ export class GlDeskPresenter {
     for (const w of sc.windows) byLid.set(w.lid, w);
     const written = this.writtenRects;
     written.length = 0;
-    if (sc.scrolls.length > 0) this.applyScrolls(sc, byLid, whole, written);
-    for (const u of sc.updates) {
+    if (sc.scrolls.length > 0)
+      this.applyScrolls(
+        fullUpload.size ? { ...sc, scrolls: sc.scrolls.filter((s) => !fullUpload.has(s.lid)) } : sc,
+        byLid,
+        whole,
+        written,
+      );
+    const updates = fullUpload.size ? sc.updates.filter((u) => !fullUpload.has(u.lid)) : sc.updates;
+    for (const lid of fullUpload) {
+      const w = byLid.get(lid)!;
+      updates.push({ lid, x0: 0, y0: 0, x1: w.w, y1: w.h });
+    }
+    for (const u of updates) {
       const w = byLid.get(u.lid),
         t = this.texs.get(u.lid);
       if (!w || !t) continue;
@@ -673,6 +724,13 @@ export class GlDeskPresenter {
 
   present(): number {
     return this.upload() > 0 ? this.commit() : 0;
+  }
+
+  dispose(): void {
+    this.pending = null;
+    this.scene = null;
+    this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+    this.texs.clear();
   }
 
   /** the windows' place, size, layering, region and surfaces are not those of the picture drawn last: the arrangement changed, so the whole screen is drawn again */

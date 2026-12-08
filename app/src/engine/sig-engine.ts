@@ -20,6 +20,7 @@ import {
 } from './hostfiles.ts';
 import type { EngineInput } from './idle-driver.ts';
 import type { LazyFileSource } from './lazy-file.ts';
+import type { DetachedWindowInfo } from './detached-report.ts';
 import { hasJspi, WasmRuntime, type WasmMemoryOptions } from './wasm-runtime.ts';
 import { XmodLoader } from './xmod.ts';
 
@@ -188,9 +189,11 @@ export class SigEngine {
         ? (ex.ss_g3_taskbar_syscommand as (lid: number, cmd: number) => number)
         : null;
     const hz = typeof ex.ss_g3_hz === 'function' ? (ex.ss_g3_hz as (hz: number) => number) : null;
+    const detached = ex.ss_g3_detached_input as (hwnd: number, kind: number, a: number, b: number, c: number) => number;
     return {
       mouse: (k, x, y, d) => mouse(k, x, y, d),
       key: (k, vk, sc, e) => key(k, vk, sc, e),
+      detached: (ev) => detached(ev.hwnd, ev.kind, ev.a, ev.b, ev.c),
       clockTo: (t) => clk(t),
       ...(display ? { display: (w: number, h: number) => display(w, h) } : {}),
       ...(syscmd ? { syscommand: (lid: number, cmd: number) => syscmd(lid, cmd) } : {}),
@@ -247,6 +250,28 @@ export class SigEngine {
     if (!ex || typeof ex.ss_g3_taskbar_iconic !== 'function' || typeof ex.ss_g3_taskbar_syscommand !== 'function')
       return null;
     return (ex.ss_g3_taskbar_iconic as () => number)() >>> 0;
+  }
+
+  /** Issue #1597 (lift/harness/sigengine_idle.c ss_g3_detached_scan / ss_g3_detached_table): the visible guest windows taken off their parent, in creation order. The window table is scanned once per call. */
+  detachedWindows(): DetachedWindowInfo[] {
+    const ex = this.instance?.exports as Record<string, unknown> | undefined;
+    if (!ex || !this.memory) throw new Error('the engine has no instance (detachedWindows)');
+    const n = (ex.ss_g3_detached_scan as () => number)() >>> 0;
+    if (n === 0) return [];
+    const at = (ex.ss_g3_detached_table as () => number)() >>> 0;
+    const words = new Int32Array(this.memory.buffer, at, n * 7);
+    const out: DetachedWindowInfo[] = [];
+    for (let i = 0; i < n * 7; i += 7)
+      out.push({
+        lid: words[i]! >>> 0,
+        hwnd: words[i + 1]! >>> 0,
+        x: words[i + 2]!,
+        y: words[i + 3]!,
+        w: words[i + 4]!,
+        h: words[i + 5]!,
+        visible: words[i + 6] !== 0,
+      });
+    return out;
   }
 
   /** Issue #1385 (lift/harness/sigengine_idle.c ss_g3_main_window): the lid of the FL Studio main window (0: none), or null when the wasm has no such export */

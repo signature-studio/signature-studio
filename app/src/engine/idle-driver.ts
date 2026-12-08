@@ -11,9 +11,9 @@
 //     the engine is then resumed with that deadline in ticks (> 0 = "move the clock there");
 //   - an input that arrives while the engine is idle is given at once and cancels the timer.
 // Input that arrives before the first idle is DROPPED and counted (S-input-before-idle: what the user pointed at was the start-up picture, not the screen the click would reach a minute later).
-// Input that arrives while the engine is busy (the Worker's event loop turns at thread switches too) is queued, consecutive moves merged (S-move-merge, like the engine's own S-mousemove-coalesce), at most `maxQueue`.
+// Input that arrives while the engine is busy (the Worker's event loop turns at thread switches too) is queued, consecutive moves of one target merged (S-move-merge, like the engine's own S-mousemove-coalesce; a detached window's moves merge per window), at most `maxQueue`.
 // Nothing here touches the DOM or the wasm module: the engine's exports and the clock are passed in, so the state machine is tested without a browser (test/unit/idle-driver.test.ts).
-import { IN, type RawInput } from '../input/events.ts';
+import { sameMoveTarget, type DetachedRaw, type RawInput } from '../input/events.ts';
 
 export const TICKS_PER_MS = 10000;
 /** why the engine was resumed: an input, its deadline, the end of the session, or a page change (Issue #1362: a WebView2 page has loaded) */
@@ -26,6 +26,7 @@ export interface EngineInput {
   display?(width: number, height: number): number;
   /** decision 0272: the taskbar button of window `lid` was pressed (ss_g3_taskbar_syscommand); absent in a build that has no such export */
   syscommand?(lid: number, cmd: number): number;
+  detached?(ev: DetachedRaw): number;
   /** Issue #1402: the page's measured rate of requestAnimationFrame (ss_g3_hz); absent in a build that has no such export */
   hz?(hz: number): number;
   clockTo(ticks: number): void;
@@ -172,7 +173,7 @@ export class IdleDriver {
       return 'applied';
     }
     const last = this.queue[this.queue.length - 1];
-    if (last && ev.k === 'mouse' && ev.kind === IN.MOVE && last.ev.k === 'mouse' && last.ev.kind === IN.MOVE) {
+    if (last && sameMoveTarget(last.ev, ev)) {
       this.hooks.dropped?.(last.seq, 'merged into a later move');
       this.stats.merged++;
       this.queue[this.queue.length - 1] = { ev, seq, tPage };
@@ -351,9 +352,11 @@ export class IdleDriver {
               ? this.engine.syscommand
                 ? this.engine.syscommand(e.lid, e.cmd)
                 : 0
-              : this.engine.display
-                ? this.engine.display(e.width, e.height)
-                : 0;
+              : e.k === 'detached'
+                ? (this.engine.detached?.(e) ?? 0)
+                : this.engine.display
+                  ? this.engine.display(e.width, e.height)
+                  : 0;
       if (r === 1) {
         this.stats.injected++;
         done.push({ seq: it.seq, tPage: it.tPage, tInject: this.host.now(), ev: e });

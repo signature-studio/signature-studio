@@ -19,7 +19,8 @@
 #endif
 
 /* ---- what the host feeds in ---- */
-enum { SS_IN_MOVE = 1, SS_IN_BDOWN = 2, SS_IN_BUP = 3, SS_IN_WHEEL = 4, SS_IN_KDOWN = 5, SS_IN_KUP = 6, SS_IN_DISPLAY = 7, SS_IN_SYSCMD = 8 };
+enum { SS_IN_MOVE = 1, SS_IN_BDOWN = 2, SS_IN_BUP = 3, SS_IN_WHEEL = 4, SS_IN_KDOWN = 5, SS_IN_KUP = 6, SS_IN_DISPLAY = 7, SS_IN_SYSCMD = 8,
+       SS_IN_DETACHED_SIZE = 9, SS_IN_DETACHED_CLOSE = 10, SS_IN_DETACHED_HOST = 11 };
 #define SS_IN_BTN_L 0u
 #define SS_IN_BTN_R 1u
 #define SS_IN_BTN_M 2u
@@ -39,6 +40,14 @@ int ss_input_host_display(uint32_t w, uint32_t h);
  * SC_CLOSE into WM_CLOSE (Learn WM_SYSCOMMAND). Returns 1 when queued; 0 when `hwnd` is not a live top-level window, `cmd` is none of the four, or the event queue is full. */
 typedef struct { uint64_t hwnd; uint32_t iconic; uint32_t zoomed; uint32_t lid; uint32_t pad; } ss_taskbar_button;
 unsigned ss_win_taskbar_buttons(ss_taskbar_button *out, unsigned max);
+/* Issue #1597: detached roots, including hidden roots. Reparenting or destruction removes the root from the snapshot. HWNDs in this table fit in 32 bits. */
+typedef struct { uint32_t lid, hwnd; int32_t x, y; uint32_t w, h, visible; } ss_detached_window;
+unsigned ss_win_detached_windows(ss_detached_window *out, unsigned max);
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted);
+int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread);
+int ss_win_detached_host(uint64_t hwnd, int hosted);
+void ss_win_detached_resize(uint64_t hwnd, int32_t w, int32_t h);
+int ss_input_host_detached(uint64_t hwnd, int kind, int32_t a, int32_t b, int32_t c);
 int ss_input_host_syscommand(uint64_t hwnd, uint32_t cmd);
 /* The number of events not yet turned into messages. */
 unsigned ss_input_host_pending(void);
@@ -76,6 +85,7 @@ typedef struct {
 int ss_win_input_view(uint64_t hwnd, ss_win_iview *v);
 int ss_win_input_call_hooks(int id, unsigned thread, int ncode, uint64_t wp, uint64_t lp, const void *blob, unsigned len, uint64_t *result);   /* decision 0323: the WH_MOUSE / WH_KEYBOARD chain of the thread; 1 = a hook was called */
 unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max);   /* decision 0323: the visible windows that contain the point, children before their parent, top sibling first (the first one is what ss_win_input_hit gives); the count */
+unsigned ss_win_input_hit_group(uint64_t root, int32_t x, int32_t y, uint64_t *out, unsigned max);
 uint64_t ss_win_input_hit(int32_t x, int32_t y);                 /* the first window of ss_win_input_hit_list (decision 0324: a disabled pop-up is found, the window beneath a disabled child is), 0 = none */
 uint64_t ss_win_input_send(const char *api, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);
 void ss_win_input_showwindow(const char *api, uint64_t hwnd, int cmd);   /* decision 0267: the ShowWindow that DefWindowProcW makes of WM_SYSCOMMAND SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE */

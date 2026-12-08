@@ -32,6 +32,7 @@ int ss_win_window_region_box(uint64_t hwnd, int32_t *l, int32_t *t, int32_t *r, 
 int ss_win_has_unc_paint(void) __attribute__((weak));
 int ss_win_paint_active(void) __attribute__((weak));
 int ss_il_drag_overlay(int32_t *x, int32_t *y, uint32_t *alpha, const ss_rsurf **surf) __attribute__((weak));
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted) __attribute__((weak));
 
 /* the size of the virtual screen as ss_desk_scene took it (ss_screen.h, decision 0212: a value of the run, and it can change while the engine runs); the origin of the screen is (SS_MONITOR_LEFT, SS_MONITOR_TOP).
  * The picture (ss_desk_compose) has the size it was allocated with, PW_ x PH_: the scene may take a new size before a compose follows (Issue #1541), and the picture must not be written with the scene's size. */
@@ -44,6 +45,8 @@ static uint32_t PW_, PH_;
 
 typedef struct {
     uint32_t lid;
+    uint32_t detached_lid;
+    int hosted;
     int32_t x, y;                       /* the window's origin on the screen */
     uint32_t w, h;                      /* the size of its surface */
     uint32_t layered, lflags, alpha, key;
@@ -392,7 +395,8 @@ static void paint(const ss_desk_rect *r, int whole)
 static int same_win(const dwin *a, const dwin *b)
 {
     return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h && a->layered == b->layered && a->lflags == b->lflags && a->alpha == b->alpha && a->key == b->key && a->surf == b->surf
-        && a->cl == b->cl && a->ct == b->ct && a->cr == b->cr && a->cb == b->cb && a->gx0 == b->gx0 && a->gy0 == b->gy0 && a->gx1 == b->gx1 && a->gy1 == b->gy1;
+        && a->cl == b->cl && a->ct == b->ct && a->cr == b->cr && a->cb == b->cb && a->gx0 == b->gx0 && a->gy0 == b->gy0 && a->gx1 == b->gx1 && a->gy1 == b->gy1
+        && a->detached_lid == b->detached_lid && a->hosted == b->hosted;
 }
 
 /* UTF-16 units -> printable ASCII for the text of ss_desk_describe: a unit outside 0x20..0x7e, and the quote and the backslash, become '?' (a test reads the line back with a regular expression) */
@@ -419,7 +423,7 @@ static void names_of(uint64_t hwnd, char *cls, size_t cls_cap, char *title, size
 /* decision 0392: the window list of ss_win_input_toplevels holds at most this many top-level windows (ss_win.c SIB_MAX, 4096, its one limit); a list of this length may have been cut, so it stops by name */
 #define DESK_LIST_MAX 4096u
 
-static void gather(void)
+static void gather(int scene)
 {
     static uint64_t hs[DESK_LIST_MAX];
     unsigned n = ss_win_input_toplevels(hs, DESK_LIST_MAX);
@@ -437,6 +441,8 @@ static void gather(void)
         s = ss_raster_surface_peek(v.lid);
         if (!s || !s->bits || s->bpp != 32 || s->width == 0 || s->height == 0) continue;
         memset(w, 0, sizeof *w);
+        if (ss_win_detached_group) w->detached_lid = ss_win_detached_group(hs[k], &w->hosted);
+        if (!scene && w->hosted) continue;
         w->lid = v.lid;
         w->hwnd = hs[k];
         w->x = v.ox;
@@ -595,7 +601,7 @@ EMSCRIPTEN_KEEPALIVE const ss_desk_state *ss_desk_compose(void)
     st.height = PH_;
     st.stride = PW_ * 4u;
     st.pixels = (uint32_t)(uintptr_t)pic;
-    gather();
+    gather(0);
     diff_damage();
     if (need_full) {
         ndmg = 0;
@@ -959,7 +965,7 @@ EMSCRIPTEN_KEEPALIVE const ss_scene *ss_desk_scene(void)
         n_pend_scrolls = 0;
         while (n_sh) sh_drop(n_sh - 1);     /* the browser starts again: every window is sent whole */
     }
-    gather();
+    gather(1);
     for (i = 0; i < n_sh;) {
         unsigned q;
 
@@ -1010,7 +1016,8 @@ EMSCRIPTEN_KEEPALIVE const ss_scene *ss_desk_scene(void)
         o->alpha = c->alpha;
         o->key = c->key;
         o->fresh = fresh;
-        o->reserved = 0;
+        o->detached_lid = c->detached_lid;
+        if (c->hosted) o->layer |= SS_SCENE_HOSTED;
         if (!c->layered && (c->lflags & LF_GLASS)) o->layer |= SS_SCENE_GLASS;
         o->gx0 = c->gx0;
         o->gy0 = c->gy0;
@@ -1096,4 +1103,3 @@ EMSCRIPTEN_KEEPALIVE const ss_scene *ss_desk_scene(void)
     nprev = ncur;
     return &sc;
 }
-

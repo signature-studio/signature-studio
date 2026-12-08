@@ -22,6 +22,8 @@ export interface DesktopInputOptions {
   rect(): ViewRect;
   /** decision 0212: the size of the guest's screen now (default: 1920 x 1080, input/events.ts SCREEN) */
   screen?: () => { width: number; height: number };
+  /** A detached canvas belongs to a different document and must not restore focus automatically. */
+  document?: Document;
 }
 
 type AnyListener = (e: never) => void;
@@ -34,6 +36,9 @@ export interface DesktopInput {
 }
 
 export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): DesktopInput {
+  const doc = opts.document ?? document;
+  const win = opts.document?.defaultView ?? window;
+  const origin = opts.document ? win.performance.timeOrigin : TIME_ORIGIN;
   let from = 'init';
   let meta: InputMeta | undefined;
   const tracker = new InputTracker((r) => opts.onRaw(r, from, meta));
@@ -123,13 +128,13 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
         (to ? pressed === to || to.contains(pressed) || (pressed.contains?.(to) ?? false) : !el.contains(pressed)));
     if (byUser) return;
     setTimeout(() => {
-      const a = document.activeElement;
-      if (opts.enabled() && a !== el && (to ? a === to : a === null || a === document.body))
+      const a = doc.activeElement;
+      if (opts.enabled() && a !== el && (to ? a === to : a === null || a === doc.body))
         el.focus({ preventScroll: true });
     }, 0);
   };
   const onVisibility = (): void => {
-    if (document.visibilityState === 'hidden') release();
+    if (doc.visibilityState === 'hidden') release();
   };
   const stop = (e: Event): void => {
     if (opts.enabled()) e.preventDefault();
@@ -140,7 +145,7 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
   const withMeta = (type: string, fn: AnyListener): AnyListener =>
     stamped.has(type)
       ? (((e: Event): void => {
-          meta = { tEvent: TIME_ORIGIN + e.timeStamp, tListener: TIME_ORIGIN + performance.now() };
+          meta = { tEvent: origin + e.timeStamp, tListener: TIME_ORIGIN + performance.now() };
           try {
             (fn as (e: Event) => void)(e);
           } finally {
@@ -167,20 +172,22 @@ export function attachDesktopInput(el: HTMLElement, opts: DesktopInputOptions): 
     o,
   ]);
   for (const [t, f, o] of added) el.addEventListener(t, f as EventListener, o);
-  window.addEventListener('blur', release);
-  el.addEventListener('focusout', onDesktopFocusOut);
-  document.addEventListener('pointerdown', notePress, true);
-  document.addEventListener('keydown', noteTab, true);
-  document.addEventListener('visibilitychange', onVisibility);
+  win.addEventListener('blur', release);
+  if (!opts.document) {
+    el.addEventListener('focusout', onDesktopFocusOut);
+    doc.addEventListener('pointerdown', notePress, true);
+    doc.addEventListener('keydown', noteTab, true);
+  }
+  doc.addEventListener('visibilitychange', onVisibility);
   return {
     tracker,
     detach() {
       for (const [t, f, o] of added) el.removeEventListener(t, f as EventListener, o);
-      window.removeEventListener('blur', release);
+      win.removeEventListener('blur', release);
       el.removeEventListener('focusout', onDesktopFocusOut);
-      document.removeEventListener('pointerdown', notePress, true);
-      document.removeEventListener('keydown', noteTab, true);
-      document.removeEventListener('visibilitychange', onVisibility);
+      doc.removeEventListener('pointerdown', notePress, true);
+      doc.removeEventListener('keydown', noteTab, true);
+      doc.removeEventListener('visibilitychange', onVisibility);
     },
   };
 }

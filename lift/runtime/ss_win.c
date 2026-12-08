@@ -108,6 +108,11 @@ typedef struct {
     uint64_t userdata;                          /* decision 0119: GWLP_USERDATA ("Its value is initially zero") */
     int msgonly;                                /* decision 0121: a message-only window (hWndParent HWND_MESSAGE at creation) */
     uint32_t owner;                             /* decision 0122: the index of the guest thread that created the window (Learn: the window belongs to the thread that created it) */
+    int detached;                               /* Issue #1597: a dockable panel is a top-level window */
+    int detached_hosted;                        /* an independent browser canvas has presented this root */
+    uint64_t detached_menu_root;                /* presentation owner of a guest menu (not its Win32 owner) */
+    int64_t former_dock_root;                   /* root index + 1 when a docked panel's HWND is destroyed */
+    uint64_t destroyed_at;
     /* Decision 0123 (PROVISIONAL), the window-management state (docs/decisions/0123-window-model-and-walls.md; R1..R10 of docs/investigations/detach-window.md section 3.2). STATE ONLY: nothing is drawn. */
     uint32_t lid;                               /* R5: the logical window id (never reused); the handle is a separate value (tab index) */
     int64_t parent;                             /* R1: the parent window of a WS_CHILD window (index), -1 = none (top-level: the desktop is the parent) */
@@ -145,6 +150,7 @@ typedef struct {
 
 static win *tab;
 static uint64_t tab_n, tab_cap;
+static int64_t fg_window = -1;
 static uint32_t ss_win_tab_lock;
 static int64_t ss_win_owner_tid;
 static uint32_t buffered_paint_init_count;     /* decision 0119: BufferedPaintInit calls not yet matched by BufferedPaintUnInit (the latter is not answered) */
@@ -1532,6 +1538,42 @@ void ss_imp_ImmSetOpenStatus(void)
  * 0; WM_CREATE 0 continues, 0xFFFFFFFFFFFFFFFF fails (NULL). Any other value stops (Learn says "should return"; the pages do not say
  * what another value means). A failed window stays in the table as not live; no WM_DESTROY / WM_NCDESTROY / WM_GETMINMAXINFO /
  * WM_SIZE / WM_MOVE / WM_SHOWWINDOW / WM_PARENTNOTIFY / WM_WINDOWPOS* is sent (decision 0071). */
+static int atom_named(uint16_t atom, const char *name)
+{
+    uint16_t wide[SS_CLASS_NAME_MAX_UNITS + 1], len;
+    size_t n = strlen(name);
+
+    if (!ss_class_name_of(atom, wide, &len) || len != n) return 0;
+    for (size_t i = 0; i < n; i++) if (wide[i] != (uint8_t)name[i]) return 0;
+    return 1;
+}
+
+/* The guest's VCL recreates its HWND on a change between WS_CHILD and WS_POPUP. The detached
+ * Playlist/Piano roll (TEventEditForm) and Mixer (TFXForm) are owned by the main form. Other
+ * dockable forms (including wrappers) are recognized by a just-destroyed child of the same
+ * class in that hierarchy, not by treating every owned dialog or popup as a detached panel. */
+static int detached_popup(uint64_t idx)
+{
+    const win *w = &tab[idx];
+    int64_t owner = w->owner_win;
+    uint64_t now;
+
+    if (!(w->style & SS_WS_POPUP) || !(w->exstyle & 0x00010000u) /* WS_EX_CONTROLPARENT */ ||
+        owner < 0 || !atom_named(tab[owner].atom, "TFruityLoopsMainForm")) return 0;
+    if (atom_named(w->atom, "TEventEditForm") || atom_named(w->atom, "TFXForm")) return 1;
+    now = clk_now();
+    for (uint64_t ago = 0; idx > 0 && ago < 128; ago++) {
+        win *old = &tab[--idx];
+
+        if (old->atom == w->atom && old->owner == w->owner && old->former_dock_root == owner + 1 &&
+            now - old->destroyed_at <= 250u * SS_TICKS_PER_MS) {
+            old->former_dock_root = 0;         /* one replacement, not another instance of this form later */
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void ss_imp_CreateWindowExW(void)
 {
     static const char api[] = "CreateWindowExW";
@@ -1675,6 +1717,13 @@ void ss_imp_CreateWindowExW(void)
     tab[idx].live = 1;
     tab[idx].msgonly = msg_form;
     tab[idx].owner = ss_thread_current ? ss_thread_current() : 0u;
+    tab[idx].detached = detached_popup(idx);
+    if (!cw_is_child && (style & SS_WS_POPUP) && fg_window >= 0 && tab[fg_window].live && atom_named(atom, "TQuickPopupMenuWindow")) {
+        int hosted;
+        uint32_t lid = ss_win_detached_group(handle_of(fg_window), &hosted);
+
+        if (hosted) tab[idx].detached_menu_root = SS_WIN_HANDLE_BASE + (uint64_t)SS_WIN_HANDLE_STEP * lid;
+    }
     tab[idx].x = (int32_t)x;
     tab[idx].y = (int32_t)y;
     tab[idx].cx = (int32_t)cx;
@@ -4809,6 +4858,8 @@ void ss_imp_SetParent(void)
     zl_remove(c);
     tab[c].parent = np;
     tab[c].owner_win = -1;
+    tab[c].detached = np < 0;
+    tab[c].detached_hosted = 0;
     if (np >= 0 && !(tab[c].style & SS_WS_CHILD) && !(tab[c].style & SS_WS_POPUP)) { /* nothing: the styles are not modified */ }
     z_place(c, 0, -1);
     if (is_visible(c) && tab[c].pcx > 0 && tab[c].pcy > 0) {
@@ -4882,7 +4933,6 @@ void ss_imp_GetWindowTextW(void)
  * The foreground window is global. There is no real input: nothing changes these values except the calls below and the destruction, hiding or disabling of a window. */
 #define MAXT 256u
 static struct { int64_t focus, active, capture; } inp[MAXT];
-static int64_t fg_window = -1;
 static int inp_init;
 
 static void inp_ensure(void)
@@ -5438,6 +5488,10 @@ static void destroy_tree(const char *api, int64_t i)
         if (paint_active_depth > 0u) paint_active_depth--;
     }
     zl_remove(i);
+    if (tab[i].parent >= 0) {
+        tab[i].former_dock_root = root_of(i) + 1;
+        tab[i].destroyed_at = clk_now();
+    }
     tab[i].live = 0;
     tab[i].destroyed = 1;
     tab[i].visible = 0;
@@ -7941,7 +7995,7 @@ void ss_imp_RedrawWindow(void)
  * list, with everything below it, so the window beneath it, its parent, is found (Wine 10.0, server/window.c is_point_in_window: "disabled child"); the children of any other disabled window are not looked at
  * (get_window_children_from_point: "if point is in client area, and window is not minimized or disabled, check children"), so a disabled pop-up or top-level window is found itself, and ss_input.c answers it
  * with HTERROR (window_from_point: "If window is minimized or disabled, return at once"). Learn WindowFromPoint: "does not retrieve a handle to a hidden or disabled window". */
-static unsigned hit_list_rec(int64_t parent, int32_t px, int32_t py, uint64_t *out, unsigned max, unsigned n)
+static unsigned hit_list_rec(int64_t parent, int32_t px, int32_t py, uint64_t *out, unsigned max, unsigned n, uint32_t group)
 {
     int64_t idx[SIB_MAX];
     uint32_t cnt = siblings(parent, idx, SIB_MAX), k;
@@ -7951,13 +8005,19 @@ static unsigned hit_list_rec(int64_t parent, int32_t px, int32_t py, uint64_t *o
         int32_t ox, oy;
 
         if (!tab[i].live || !(tab[i].style & SS_WS_VISIBLE) || tab[i].iconic) continue;
+        if (parent < 0) {
+            int hosted;
+            uint32_t lid = ss_win_detached_group(handle_of(i), &hosted);
+
+            if (group ? lid != group : hosted) continue;
+        }
         if ((tab[i].style & (SS_WS_POPUP | SS_WS_CHILD | SS_WS_DISABLED)) == (SS_WS_CHILD | SS_WS_DISABLED)) continue;      /* decision 0324: a disabled child, and what is below it */
         if (tab[i].parent >= 0) client_origin(tab[i].parent, &ox, &oy);
         else ox = oy = 0;
         if (px < ox + tab[i].px || py < oy + tab[i].py || px >= ox + tab[i].px + tab[i].pcx || py >= oy + tab[i].py + tab[i].pcy) continue;
         if (!in_window_region(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
         if (hit_transparent_at(i, px - ox - tab[i].px, py - oy - tab[i].py)) continue;
-        if (!(tab[i].style & SS_WS_DISABLED)) n = hit_list_rec(i, px, py, out, max, n);      /* decision 0324: the children of a disabled window are not looked at */
+        if (!(tab[i].style & SS_WS_DISABLED)) n = hit_list_rec(i, px, py, out, max, n, group);      /* decision 0324: the children of a disabled window are not looked at */
         if (n < max) out[n++] = handle_of(i);
     }
     return n;
@@ -7966,7 +8026,15 @@ static unsigned hit_list_rec(int64_t parent, int32_t px, int32_t py, uint64_t *o
 unsigned ss_win_input_hit_list(int32_t x, int32_t y, uint64_t *out, unsigned max)
 {
     if (!tab_n || max == 0) return 0;
-    return hit_list_rec(-1, x, y, out, max, 0);
+    return hit_list_rec(-1, x, y, out, max, 0, 0);
+}
+
+unsigned ss_win_input_hit_group(uint64_t root, int32_t x, int32_t y, uint64_t *out, unsigned max)
+{
+    int64_t i = live_index(root);
+
+    if (i < 0 || !tab[i].detached_hosted) return 0;
+    return hit_list_rec(-1, x, y, out, max, 0, tab[i].lid);
 }
 
 uint64_t ss_win_input_hit(int32_t x, int32_t y)
@@ -8050,6 +8118,73 @@ unsigned ss_win_taskbar_buttons(ss_taskbar_button *out, unsigned max)
         out[c].iconic = tab[k].iconic != 0;
         out[c].zoomed = tab[k].zoomed != 0;
         out[c].lid = tab[k].lid;
+        c++;
+    }
+    return c;
+}
+
+/* Issue #1597: a detached top-level window and its owned popups share a presentation and an input domain. */
+uint32_t ss_win_detached_group(uint64_t hwnd, int *hosted)
+{
+    int64_t i = live_index(hwnd);
+    unsigned hops = 0;
+
+    *hosted = 0;
+    if (i >= 0) i = root_of(i);
+    while (i >= 0 && tab[i].live && hops++ < tab_n) {
+        if (tab[i].detached) {
+            *hosted = tab[i].detached_hosted;
+            return tab[i].lid;
+        }
+        i = tab[i].detached_menu_root ? live_index(tab[i].detached_menu_root) : tab[i].owner_win;
+    }
+    return 0;
+}
+
+int ss_win_detached_view(uint64_t hwnd, int32_t *x, int32_t *y, unsigned *thread)
+{
+    int64_t i = live_index(hwnd);
+
+    if (i < 0 || !tab[i].detached_hosted || !is_visible(i) || tab[i].iconic) return 0;
+    client_origin(i, x, y);
+    *thread = tab[i].owner;
+    return 1;
+}
+
+int ss_win_detached_host(uint64_t hwnd, int hosted)
+{
+    int64_t i = live_index(hwnd);
+
+    if (i < 0 || !tab[i].detached) return 0;
+    if (hosted && (!is_visible(i) || tab[i].iconic)) return 0;
+    if (tab[i].detached_hosted != hosted) {
+        tab[i].detached_hosted = hosted;
+        if (ss_desk_mark_dirty) ss_desk_mark_dirty();
+    }
+    return 1;
+}
+
+void ss_win_detached_resize(uint64_t hwnd, int32_t w, int32_t h)
+{
+    int64_t i = live_index(hwnd);
+
+    if (i < 0 || !tab[i].detached_hosted || (tab[i].pcx == w && tab[i].pcy == h)) return;
+    apply_pos("browser-window-resize", i, 0, 0, 0, w, h, SS_SWP_NOMOVE | SS_SWP_NOZORDER | SS_SWP_NOACTIVATE);
+}
+
+unsigned ss_win_detached_windows(ss_detached_window *out, unsigned max)
+{
+    unsigned c = 0;
+    uint64_t k;
+
+    for (k = 0; k < tab_n && c < max; k++) {
+        if (!tab[k].live || !tab[k].detached) continue;
+        out[c].lid = tab[k].lid;
+        out[c].hwnd = (uint32_t)handle_of((int64_t)k);
+        client_origin((int64_t)k, &out[c].x, &out[c].y);
+        out[c].w = (uint32_t)tab[k].pcx;
+        out[c].h = (uint32_t)tab[k].pcy;
+        out[c].visible = is_visible((int64_t)k) && !tab[k].iconic;
         c++;
     }
     return c;

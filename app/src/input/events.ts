@@ -1,6 +1,18 @@
 // The raw input events the page sends to the engine Worker, in the vocabulary of lift/runtime/ss_input.h (decision 0136: the page makes NO Windows message; the engine's own input thread turns a raw event into
 // the hit test, WM_NCHITTEST, WM_SETCURSOR, WM_MOUSEACTIVATE and WM_MOUSEMOVE / WM_*BUTTON* / WM_KEY* when the owning thread retrieves it).
-export const IN = { MOVE: 1, BDOWN: 2, BUP: 3, WHEEL: 4, KDOWN: 5, KUP: 6, DISPLAY: 7, SYSCMD: 8 } as const;
+export const IN = {
+  MOVE: 1,
+  BDOWN: 2,
+  BUP: 3,
+  WHEEL: 4,
+  KDOWN: 5,
+  KUP: 6,
+  DISPLAY: 7,
+  SYSCMD: 8,
+  DETACHED_SIZE: 9,
+  DETACHED_CLOSE: 10,
+  DETACHED_HOST: 11,
+} as const;
 /** the system commands the page may send (Learn WM_SYSCOMMAND; lift/runtime/ss_input.h ss_input_host_syscommand accepts SC_MINIMIZE 0xF020, SC_MAXIMIZE 0xF030, SC_CLOSE 0xF060 and SC_RESTORE 0xF120) */
 export const SC = { CLOSE: 0xf060, RESTORE: 0xf120 } as const;
 /** SS_IN_BTN_L / R / M: note that the DOM numbers its buttons 0 = left, 1 = MIDDLE, 2 = right and its `buttons` mask 1 = left, 2 = RIGHT, 4 = MIDDLE */
@@ -21,9 +33,12 @@ export type KeyRaw = { k: 'key'; kind: typeof IN.KDOWN | typeof IN.KUP; vk: numb
 export type DisplayRaw = { k: 'display'; kind: typeof IN.DISPLAY; width: number; height: number };
 /** decision 0272: the taskbar button of window `lid` was pressed (lift/runtime/ss_input.h SS_IN_SYSCMD: the engine sends WM_SYSCOMMAND(cmd) to the window when its thread next retrieves messages). `lid` is the number the engine itself reported (ss_g3_taskbar_iconic); the page names no window */
 export type SyscmdRaw = { k: 'syscmd'; kind: typeof IN.SYSCMD; lid: number; cmd: number };
-export type RawInput = MouseRaw | KeyRaw | DisplayRaw | SyscmdRaw;
+/** One record addressed to a detached guest root. Operands are local physical x/y/data, vk/scan/ext, or width/height/0. */
+export type DetachedRaw = { k: 'detached'; hwnd: number; kind: number; a: number; b: number; c: number };
+export type RawInput = MouseRaw | KeyRaw | DisplayRaw | SyscmdRaw | DetachedRaw;
 
 export const describeRaw = (r: RawInput): string => {
+  if (r.k === 'detached') return `detached input ${r.kind} for HWND ${r.hwnd} (${r.a}, ${r.b}, ${r.c})`;
   if (r.k === 'display') return `display change to ${r.width}x${r.height}`;
   if (r.k === 'syscmd') return `system command 0x${r.cmd.toString(16)} for window ${r.lid}`;
   if (r.k === 'key')
@@ -38,3 +53,13 @@ export const describeRaw = (r: RawInput): string => {
           : `wheel ${r.data}`;
   return `${name} at screen (${r.x}, ${r.y})`;
 };
+
+/** a pointer move: of the desktop (a mouse record) or of one detached window (a detached record with the mouse's move kind) */
+export const isPointerMove = (ev: RawInput): ev is MouseRaw | DetachedRaw =>
+  (ev.k === 'mouse' || ev.k === 'detached') && ev.kind === IN.MOVE;
+
+/** S-move-merge: `later` replaces `first` only when both are moves of the same target (the desktop, or the same detached window) */
+export const sameMoveTarget = (first: RawInput, later: RawInput): boolean =>
+  isPointerMove(first) &&
+  isPointerMove(later) &&
+  (first.k === 'mouse' ? later.k === 'mouse' : later.k === 'detached' && later.hwnd === first.hwnd);
