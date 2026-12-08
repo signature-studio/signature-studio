@@ -1,6 +1,6 @@
 /* Event objects (docs/decisions/0050-event-sync.md; the pages read are listed in docs/investigations/event-sync-run.md).
- * An event is {manual-reset or auto-reset, signaled or not}; the table has one entry per CreateEventW
- * call and an entry is never reused. A case the Microsoft pages leave open, and every case this runtime does not
+ * An event is {manual-reset or auto-reset, signaled or not}; the table has one entry per created object (a named event
+ * that CreateEventW opens again shares its entry) and an entry is never reused. A case the Microsoft pages leave open, and every case this runtime does not
  * implement, stops the run through ss_stop (ss_env.h); where a page says a function fails without naming the error
  * code, the code set here is a runtime choice and is marked "assumption".
  * Decision 0122: with cooperative guest threads (ss_thread.c) a wait that is not satisfied blocks the calling thread and runs the others; the
@@ -35,18 +35,22 @@ static void fail(uint32_t err, uint64_t ret)
 typedef struct {
     uint8_t manual;     /* 1: manual-reset, 0: auto-reset */
     uint8_t signaled;
-    uint8_t live;       /* 0 once the handle is closed (the object is destroyed with its last handle: one handle here) */
+    uint8_t live;       /* 0 once the object is destroyed (its last handle closed) */
     uint8_t is_sem;     /* 1: counting semaphore, 0: event/mutex */
     int32_t sem_count;
     int32_t sem_max;
-    int32_t mutex_name; /* index into mutex_names[], or -1 when unnamed / not a named mutex */
+    int32_t mutex_name; /* index into mutex_names[], or -1 when unnamed */
+    uint32_t opens;     /* handles of the object not closed yet: 1, or more for a named event opened again (the same handle value) */
 } ev_ent;
 
+/* The name table of named events and mutexes (the two kinds share one namespace, Learn CreateEventW). */
 #define MUTEX_NAMES_MAX 64u
 typedef struct {
     uint16_t *name;
     size_t len;
-    uint32_t refs;
+    uint32_t refs;      /* live objects that hold the name (a named event is one object) */
+    uint8_t is_event;   /* 1: the name of an event (obj), 0: the name of a mutex */
+    int64_t obj;        /* the index of the event of an event name, else -1 */
 } mutex_name_ent;
 static mutex_name_ent mutex_names[MUTEX_NAMES_MAX];
 
@@ -142,6 +146,12 @@ static int event_close_hook(uint64_t h)
         fail(SS_W32_ERR_INVALID_HANDLE, 0);
         return 1;
     }
+    if (evs[i].opens > 1u) {
+        evs[i].opens--;
+        ss_spin_unlock(&ss_ev_lock);
+        R[0] = 1;
+        return 1;
+    }
     evs[i].live = 0;
     if (evs[i].mutex_name >= 0) {
         int32_t m = evs[i].mutex_name;
@@ -194,23 +204,29 @@ static ev_ent *event_arg(const char *api, uint64_t h, uint64_t fail_ret)
  * (CreateEventW): bManualReset TRUE makes a manual-reset event, FALSE an auto-reset event; bInitialState TRUE starts it
  * signaled; the return value is the handle. A BOOL is a 32-bit value (the guest passes edx = 0xFFFFFFFF), so only the low
  * DWORD of the register counts (inference from the type; the page does not give the width).
- *  - implemented: unnamed (lpName NULL), default security (lpEventAttributes NULL).
- *  - not implemented, stop: a name (named events, ERROR_ALREADY_EXISTS and the shared namespace need an object table
- *    across kinds) and a security attributes structure.
- * The last error is left alone on success (the page says nothing about changing it; ERROR_ALREADY_EXISTS needs a name). */
+ *  - implemented: unnamed (lpName NULL) and named (lpName), default security (lpEventAttributes NULL).
+ *  - named (ev_make_named, the name table of CreateMutexW): a live event of the name gives the same handle again with
+ *    ERROR_ALREADY_EXISTS (Learn), and a name of a mutex fails with ERROR_INVALID_HANDLE (Learn: the kinds share one
+ *    namespace). The object is destroyed with its last CloseHandle (opens counts the handles, see ev_ent).
+ *  - not implemented, stop: a security attributes structure, and more names than MUTEX_NAMES_MAX.
+ * READINGS (no page for these): the name is compared as written, case sensitive (Learn), so "Global\X" and "X" are two
+ * names here (the namespace prefixes are not split; "Kernel Object Namespaces" is not read). CreateSemaphoreW does not read
+ * lpName (existing behavior), so a semaphore never takes a name and a name collision with a semaphore is not seen.
+ * The last error is left alone for an unnamed event; a named call sets it to 0 or ERROR_ALREADY_EXISTS, as CreateMutexW does. */
 /* Issue #1502: one line per event call while the thread trace is on (the exit of the page; the trace is off otherwise). v: the state (create, set, reset, signaled), the time-out (wait) or the result (done) */
 static void ev_trace(const char *what, uint64_t h, uint32_t v)
 {
     if (ss_thread_trace_event) ss_thread_trace_event(what, h, v);
 }
 
-/* A new object of the table (the handle is returned in R[0] by the callers); stops when the table is full. */
-static uint64_t ev_make(const char *api, uint32_t manual, uint32_t initial)
+static uint64_t ev_handle(int64_t i)
 {
-    uint64_t h;
-    uint32_t sig;
+    return SS_EVENT_HANDLE_BASE + 4u * (uint64_t)(i + 1);
+}
 
-    ss_spin_lock(&ss_ev_lock);
+/* A new object at the end of the table; the caller holds ss_ev_lock (a stop releases it first). Returns its index. */
+static int64_t ev_new_locked(const char *api, uint32_t manual, uint32_t initial)
+{
     hook_once();
     if (evs_n == evs_cap) {
         uint64_t nc = evs_cap ? evs_cap * 2 : 16;
@@ -234,11 +250,100 @@ static uint64_t ev_make(const char *api, uint32_t manual, uint32_t initial)
     evs[evs_n].sem_count = 0;
     evs[evs_n].sem_max = 0;
     evs[evs_n].mutex_name = -1;
-    sig = evs[evs_n].signaled;
+    evs[evs_n].opens = 1u;
     evs_n++;
     evs_live++;
-    h = SS_EVENT_HANDLE_BASE + 4u * evs_n;
+    return (int64_t)evs_n - 1;
+}
+
+/* A new unnamed object of the table (the handle is returned in R[0] by the callers); stops when the table is full. */
+static uint64_t ev_make(const char *api, uint32_t manual, uint32_t initial)
+{
+    int64_t i;
+    uint32_t sig;
+    uint64_t h;
+
+    ss_spin_lock(&ss_ev_lock);
+    i = ev_new_locked(api, manual, initial);
+    sig = evs[i].signaled;
+    h = ev_handle(i);
     ss_spin_unlock(&ss_ev_lock);
+    ev_trace("create", h, sig);
+    return h;
+}
+
+/* The lpName of CreateEventW and CreateMutexW as a wide string (at most 259 units, as before). An empty string is not defined by the pages and stops. */
+static uint16_t *ev_name_read(const char *api, uint64_t name, size_t *nl)
+{
+    uint16_t *nm = ss_w_read_alloc(api, name, 259u, nl);
+
+    if (*nl == 0) {
+        free(nm);
+        ss_stop(api, "lpName is an empty string: the page does not define it");
+    }
+    return nm;
+}
+
+/* A named event or mutex (CreateEventW, CreateMutexW with lpName), decided by the name table under ss_ev_lock. A name of the
+ * other kind returns 0 (the caller fails with ERROR_INVALID_HANDLE, Learn CreateEventW and CreateMutexW). A live event name
+ * returns its handle again with one more open; the arguments of the call are ignored (Learn CreateEventW). A live mutex name
+ * gives a new mutex object that shares the name (refs + 1). A new name gives a new object (a mutex is an auto-reset object,
+ * signaled at the start, as CreateMutexW describes). *exists is set when the name was live. nm is freed here unless stored. */
+static uint64_t ev_make_named(const char *api, int is_event, uint32_t manual, uint32_t initial, uint16_t *nm, size_t nl, int *exists)
+{
+    unsigned i;
+    int32_t slot = -1, free_slot = -1;
+    int64_t obj;
+    uint32_t sig;
+    uint64_t h;
+
+    ss_spin_lock(&ss_ev_lock);
+    for (i = 0; i < MUTEX_NAMES_MAX; i++) {
+        if (mutex_names[i].name == NULL) {
+            if (free_slot < 0) free_slot = (int32_t)i;
+            continue;
+        }
+        if (mutex_names[i].len == nl && memcmp(mutex_names[i].name, nm, nl * sizeof *nm) == 0) {
+            slot = (int32_t)i;
+            break;
+        }
+    }
+    if (slot >= 0) {
+        if (mutex_names[slot].is_event != (uint8_t)(is_event != 0)) {
+            ss_spin_unlock(&ss_ev_lock);
+            free(nm);
+            return 0;
+        }
+        *exists = 1;
+        if (is_event) {
+            obj = mutex_names[slot].obj;
+            evs[obj].opens++;
+            h = ev_handle(obj);
+            ss_spin_unlock(&ss_ev_lock);
+            free(nm);
+            return h;
+        }
+        mutex_names[slot].refs++;
+    } else {
+        if (free_slot < 0) {
+            ss_spin_unlock(&ss_ev_lock);
+            free(nm);
+            ss_stop(api, "more named events and mutexes than the run keeps (MUTEX_NAMES_MAX)");
+        }
+        slot = free_slot;
+        mutex_names[slot].name = nm;
+        mutex_names[slot].len = nl;
+        mutex_names[slot].refs = 1u;
+        mutex_names[slot].is_event = (uint8_t)(is_event != 0);
+        mutex_names[slot].obj = -1;
+    }
+    obj = is_event ? ev_new_locked(api, manual, initial) : ev_new_locked(api, 0, 1);
+    evs[obj].mutex_name = slot;
+    if (is_event) mutex_names[slot].obj = obj;
+    sig = evs[obj].signaled;
+    h = ev_handle(obj);
+    ss_spin_unlock(&ss_ev_lock);
+    if (*exists) free(nm);
     ev_trace("create", h, sig);
     return h;
 }
@@ -248,11 +353,25 @@ void ss_imp_CreateEventW(void)
     static const char api[] = "CreateEventW";
     uint64_t attrs = R[1], name = R[9];
     uint32_t manual = (uint32_t)R[2], initial = (uint32_t)R[8];
+    uint16_t *nm;
+    size_t nl = 0;
+    uint64_t h;
+    int exists = 0;
 
     ss_event_check_thread(api);
     if (attrs != 0) ss_stop(api, "lpEventAttributes is not NULL (security descriptors and inheritance are not implemented)");
-    if (name != 0) ss_stop(api, "a named event is not implemented");
-    R[0] = ev_make(api, manual, initial);
+    if (name == 0) {
+        R[0] = ev_make(api, manual, initial);
+        return;
+    }
+    nm = ev_name_read(api, name, &nl);
+    h = ev_make_named(api, 1, manual, initial, nm, nl, &exists);
+    if (h == 0) {
+        fail(SS_W32_ERR_INVALID_HANDLE, 0);
+        return;
+    }
+    R[0] = h;
+    ss_set_last_error(exists ? SS_W32_ERR_ALREADY_EXISTS : 0u);
 }
 
 /* kernel32!CreateMutexW (Issue #1501, Phase B: the Plugin Manager's start creates a mutex). HANDLE f(lpMutexAttributes rcx, BOOL bInitialOwner edx, LPCWSTR lpName r8). Learn (CreateMutexW): the
@@ -260,59 +379,29 @@ void ss_imp_CreateEventW(void)
  * Modelled as an auto-reset object of the event table (CreateEventW's table), signaled at the start: a wait takes it (WaitForSingleObject) and ReleaseMutex gives it back. READINGS (no page for these):
  * bInitialOwner is not used (the owner's wait succeeds at once, and no other thread waits for a mutex held across a wait: the cooperative threads switch only at waits, a mutex held across one is not
  * modelled); a name is reference-counted across live handles (up to MUTEX_NAMES_MAX active names) and released when its last handle is closed via CloseHandle, so relaunching a program gets a fresh mutex.
+ * A name of a named event fails with ERROR_INVALID_HANDLE (Learn; ev_make_named: the two kinds share the name table).
  * Stops: lpMutexAttributes not NULL (security is not implemented), a name of 0 units (the page does not say), a name longer than MAX_PATH - 1, a name table that is full. */
 void ss_imp_CreateMutexW(void)
 {
     static const char api[] = "CreateMutexW";
     uint64_t attrs = R[1], name = R[8];
-    uint16_t *nm = NULL;
+    uint16_t *nm;
     size_t nl = 0;
     uint64_t h;
     int exists = 0;
 
     ss_event_check_thread(api);
     if (attrs != 0) ss_stop(api, "lpMutexAttributes is not NULL (security descriptors and inheritance are not implemented)");
-    if (name != 0) {
-        nm = ss_w_read_alloc(api, name, 259u, &nl);
-        if (nl == 0) {
-            free(nm);
-            ss_stop(api, "lpName is an empty string: the page does not define it");
-        }
+    if (name == 0) {
+        R[0] = ev_make(api, 0, 1);
+        ss_set_last_error(0u);
+        return;
     }
-    h = ev_make(api, 0, 1);
-    if (nm != NULL) {
-        unsigned i;
-        int32_t slot = -1, free_slot = -1;
-        int64_t ev_i;
-
-        ss_spin_lock(&ss_ev_lock);
-        for (i = 0; i < MUTEX_NAMES_MAX; i++) {
-            if (mutex_names[i].name == NULL) {
-                if (free_slot < 0) free_slot = (int32_t)i;
-                continue;
-            }
-            if (mutex_names[i].len == nl && memcmp(mutex_names[i].name, nm, nl * sizeof *nm) == 0) {
-                exists = 1;
-                slot = (int32_t)i;
-                mutex_names[i].refs++;
-                break;
-            }
-        }
-        if (!exists) {
-            if (free_slot < 0) {
-                ss_spin_unlock(&ss_ev_lock);
-                free(nm);
-                ss_stop(api, "more named mutexes than the run keeps (MUTEX_NAMES_MAX)");
-            }
-            slot = free_slot;
-            mutex_names[slot].name = nm;
-            mutex_names[slot].len = nl;
-            mutex_names[slot].refs = 1u;
-        }
-        ev_i = ev_index(h);
-        if (ev_i >= 0) evs[ev_i].mutex_name = slot;
-        ss_spin_unlock(&ss_ev_lock);
-        if (exists) free(nm);
+    nm = ev_name_read(api, name, &nl);
+    h = ev_make_named(api, 0, 0, 1, nm, nl, &exists);
+    if (h == 0) {
+        fail(SS_W32_ERR_INVALID_HANDLE, 0);
+        return;
     }
     R[0] = h;
     ss_set_last_error(exists ? SS_W32_ERR_ALREADY_EXISTS : 0u);
@@ -374,6 +463,8 @@ void ss_imp_CreateSemaphoreW(void)
     evs[evs_n].is_sem = 1;
     evs[evs_n].sem_count = init_count;
     evs[evs_n].sem_max = max_count;
+    evs[evs_n].mutex_name = -1;
+    evs[evs_n].opens = 1u;
     evs_n++;
     evs_live++;
     h = SS_EVENT_HANDLE_BASE + 4u * evs_n;
