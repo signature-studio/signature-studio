@@ -92,7 +92,7 @@ export class SigEngine {
     const root = this.options.root;
     const hostFiles = new HostFiles(() => this.memory);
     this.hostFiles = hostFiles;
-    // Issue #1342: the separate wasm modules of the real modules (xmod.ts); the engine reaches it through ss_js_xmod_load and env.ss_xmod_dispatch_imp
+    // Separate plugins are loaded via ss_js_xmod_load and called through env.ss_xmod_table.
     const xmod = new XmodLoader(
       root,
       assets.lazy ?? [],

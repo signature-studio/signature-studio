@@ -1,6 +1,6 @@
 // The host imports the guest calls from wasm_instantiated to its first idle: per name, the number of calls and the time inside them (a call that calls back into the guest counts its time too).
-// Counted: the functions of the imports' env and wasi_snapshot_preview1 objects that are put there before the separate modules' forwarders (the glue's and hostfiles.ts's). Not counted: the f_<va> imports
-// (xmod.ts): the guest calls them without a JavaScript frame, and a counter there would be a frame. The return values and the order of the calls are those of the function called.
+// Counted: host functions in env and wasi_snapshot_preview1. The engine calls separate plugins through a Wasm table, not a host function.
+// The return values and the order of the calls are those of the function called.
 // At most MAX_NAMES names have a row of their own; the other names share the row '(others)'. The counting is kept for the start-up only (finish() at the first idle).
 export interface ImportCallRow {
   name: string;
@@ -15,7 +15,7 @@ export class StartupImportCounts {
   private counting = false;
   private readonly rows = new Map<string, { calls: number; ms: number }>();
 
-  /** puts the counters over the functions of the imports (before the forwarders are added) */
+  /** puts the counters over the functions of the imports (before the engine is instantiated) */
   wrap(imports: WebAssembly.Imports): void {
     const seen = new Set<object>();
     for (const k of ['env', 'wasi_snapshot_preview1']) {

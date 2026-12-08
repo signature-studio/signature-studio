@@ -685,7 +685,7 @@ async function runPthread(init: PthreadWorkerInit): Promise<void> {
     wasi_snapshot_preview1: wasi as WebAssembly.ModuleImports,
   };
   installHostFiles(imports, hostFiles);
-  installXmod(imports, module, xmodLoader);
+  installXmod(imports, WebAssembly.Module.imports(module), xmodLoader);
 
   try {
     instance = await WebAssembly.instantiate(module, imports);

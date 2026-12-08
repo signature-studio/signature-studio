@@ -4,7 +4,7 @@
 //! hybrid: ss-wasmgen with the addresses of the link map of the C part; wasm-opt -Oz of each direct module; wasm-merge of the direct modules,
 //! then into the C part; the output has no import of module c and no import of a lifted function (f_<va>) from env.
 //! --separate NAMES (Issue #1342): the named modules are not merged; each is written to --separate-dir as <DLL stem>.wasm, a module of its own
-//! that the page instantiates, without a names section (its table is wasm-func-names-<module>.tsv in the work directory). Its functions are the C part's f_<va> imports (the page supplies them), its imports are the C part's exports.
+//! that the page instantiates, without a names section (its table is wasm-func-names-<module>.tsv in the work directory). The engine calls its xmod_call export through env.ss_xmod_table; its imports are the C part's exports.
 //! A module whose list is missing or empty is skipped (as the shell did). The lists are lowered-<module>.txt in --lists, one VA per line.
 //! The merges keep the names (-g): the table of the function names (names_table) is written to the work directory, and the output has no names section.
 
@@ -176,8 +176,15 @@ fn leb(b: &[u8], i: &mut usize) -> Result<u64, String> {
     }
 }
 
-/// The function imports of a wasm module as (module, name), in the order of the import section (what wasm_c_imports.py reads).
-fn function_imports(b: &[u8]) -> Result<Vec<(String, String)>, String> {
+#[derive(PartialEq, Eq)]
+enum ImportKind {
+    Function,
+    FuncrefTable,
+    Other,
+}
+
+/// The imports of a wasm module as (module, name, kind), in import section order.
+fn imports(b: &[u8]) -> Result<Vec<(String, String, ImportKind)>, String> {
     if b.len() < 8 || &b[..4] != b"\0asm" {
         return Err("not a wasm module".into());
     }
@@ -203,41 +210,57 @@ fn function_imports(b: &[u8]) -> Result<Vec<(String, String)>, String> {
                 let name = name_of(&mut i)?;
                 let kind = *b.get(i).ok_or("truncated import")?;
                 i += 1;
-                match kind {
+                let kind = match kind {
                     0 => {
                         leb(b, &mut i)?;
-                        out.push((module, name));
+                        ImportKind::Function
                     }
-                    1 => {
-                        i += 1;
+                    1 | 2 => {
+                        let ty = if kind == 1 {
+                            let ty = *b.get(i).ok_or("truncated table import")?;
+                            i += 1;
+                            Some(ty)
+                        } else {
+                            None
+                        };
                         let flag = *b.get(i).ok_or("truncated import")?;
                         i += 1;
                         leb(b, &mut i)?;
                         if flag & 1 != 0 {
                             leb(b, &mut i)?;
                         }
-                    }
-                    2 => {
-                        let flag = *b.get(i).ok_or("truncated import")?;
-                        i += 1;
-                        leb(b, &mut i)?;
-                        if flag & 1 != 0 {
-                            leb(b, &mut i)?;
+                        if ty == Some(0x70) {
+                            ImportKind::FuncrefTable
+                        } else {
+                            ImportKind::Other
                         }
                     }
-                    3 => i += 2,
+                    3 => {
+                        i += 2;
+                        ImportKind::Other
+                    }
                     4 => {
                         i += 1;
                         leb(b, &mut i)?;
+                        ImportKind::Other
                     }
                     _ => return Err(format!("unknown import kind {kind}")),
-                }
+                };
+                out.push((module, name, kind));
             }
             return Ok(out);
         }
         i = end;
     }
     Ok(out)
+}
+
+fn function_imports(b: &[u8]) -> Result<Vec<(String, String)>, String> {
+    Ok(imports(b)?
+        .into_iter()
+        .filter(|(_, _, kind)| *kind == ImportKind::Function)
+        .map(|(m, n, _)| (m, n))
+        .collect())
 }
 
 /// A section of a wasm module: its id, the offsets of its first byte and of its end, and its payload.
@@ -561,6 +584,54 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
+/// A separate module imports the C part's functions and exports xmod_call to be registered in the engine's table.
+fn check_separate_module(name: &str, b: &[u8], c_exports: &BTreeSet<String>) -> Result<(), String> {
+    for (m, n) in function_imports(b)? {
+        if m != "c" {
+            return Err(format!("the separate module {name} imports {m}.{n}: a separate module imports only the C part (module c), so no call reaches another separate module"));
+        }
+        if !c_exports.contains(&n) && !c_exports.contains(&format!("__wrap_{n}")) {
+            return Err(format!(
+                "the separate module {name} imports c.{n}, which the C part does not export"
+            ));
+        }
+    }
+    if !function_exports(b)?.iter().any(|n| n == "xmod_call") {
+        return Err(format!("the separate module {name} does not export xmod_call"));
+    }
+    Ok(())
+}
+
+/// The only plugin-call import is the funcref table. The C and router edges must be resolved by the merge.
+fn check_merged_imports(b: &[u8]) -> Result<(), String> {
+    let mut tables = 0;
+    let mut functions = 0;
+    for (m, n, kind) in imports(b)? {
+        if m == "env" && n == "ss_xmod_table" && kind == ImportKind::FuncrefTable {
+            tables += 1;
+            continue;
+        }
+        if m == "c"
+            || m == "xmod"
+            || ((m == "env" || m.starts_with('d'))
+                && (n.starts_with("f_")
+                    || n.starts_with("direct_call_")
+                    || n.starts_with("direct_seh_body_")
+                    || n.starts_with("ss_xmod_")))
+        {
+            return Err(format!("the merged module still imports {m}.{n}"));
+        }
+        if kind == ImportKind::Function {
+            functions += 1;
+        }
+    }
+    if tables != 1 {
+        return Err(format!("expected one env.ss_xmod_table funcref import, found {tables}"));
+    }
+    println!("hybrid imports: {functions} host functions, 1 xmod funcref table, 0 xmod functions");
+    Ok(())
+}
+
 fn hybrid(args: &[String]) -> Result<(), String> {
     let o = opts(args)?;
     let modules = read_modules(req(&o, "modules")?)?;
@@ -759,6 +830,9 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         return Err(format!("separate module {name} is not a module with a list"));
     }
     let merged = work.join("merged.wasm");
+    let router = work.join("xmod.wat");
+    std::fs::write(&router, include_str!("xmod.wat")).map_err(|e| format!("{}: {e}", router.display()))?;
+    let router = router.display().to_string();
     if lists.is_none() {
         let mut argv = features;
         argv.push("--rename-export-conflicts".into());
@@ -768,6 +842,7 @@ fn hybrid(args: &[String]) -> Result<(), String> {
         }
         argv.push(c_part.to_string());
         argv.push("c".into());
+        argv.extend([router, "xmod".into()]);
         argv.extend(["-o".into(), merged.display().to_string()]);
         run_tool("wasm-merge of direct modules and C part", merge_bin, &argv)?;
     } else {
@@ -787,50 +862,21 @@ fn hybrid(args: &[String]) -> Result<(), String> {
             "env".into(),
             c_part.to_string(),
             "c".into(),
+            router,
+            "xmod".into(),
             "-o".into(),
             merged.display().to_string(),
         ]);
         run_tool("wasm-merge into the C part", merge_bin, &argv)?;
     }
     let bytes = std::fs::read(&merged).map_err(|e| e.to_string())?;
-    let imps = function_imports(&bytes)?;
-    if let Some((_, bad)) = imps.iter().find(|(m, _)| m == "c") {
-        return Err(format!("the merged module still imports c.{bad}"));
-    }
-    // Issue #1342: a lifted function of a separate module is the one import of env that the merged module keeps (the page supplies it)
+    check_merged_imports(&bytes)?;
     let c_exports: BTreeSet<String> = function_exports(&std::fs::read(c_part).map_err(|e| format!("{c_part}: {e}"))?)?
         .into_iter()
         .collect();
-    let mut provided: BTreeSet<String> = BTreeSet::new();
     for dst in &separated {
         let b = std::fs::read(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-        for (m, n) in function_imports(&b)? {
-            if m != "c" {
-                return Err(format!("the separate module {} imports {m}.{n}: a separate module imports only the C part (module c), so no call reaches another separate module", dst.display()));
-            }
-            if !c_exports.contains(&n) && !c_exports.contains(&format!("__wrap_{n}")) {
-                return Err(format!(
-                    "the separate module {} imports c.{n}, which the C part does not export",
-                    dst.display()
-                ));
-            }
-        }
-        let exps = function_exports(&b)?;
-        if !exps.iter().any(|n| n == "xmod_call" || n.starts_with("f_")) {
-            return Err(format!(
-                "the separate module {} exports neither xmod_call nor f_<va>",
-                dst.display()
-            ));
-        }
-        provided.extend(exps.into_iter().filter(|n| n.starts_with("f_")));
-    }
-    if let Some((m, bad)) = imps.iter().find(|(m, n)| {
-        (m == "env" || m.starts_with('d'))
-            && ((n.starts_with("f_") && !provided.contains(n))
-                || n.starts_with("direct_call_")
-                || n.starts_with("direct_seh_body_"))
-    }) {
-        return Err(format!("the merged module still imports {m}.{bad}"));
+        check_separate_module(&dst.display().to_string(), &b, &c_exports)?;
     }
     std::fs::write(work.join(FUNC_NAMES), names_table(&bytes)?).map_err(|e| format!("{FUNC_NAMES}: {e}"))?;
     let shipped = without_names(&bytes)?;
@@ -874,6 +920,75 @@ mod tests {
 
     fn sec(id: u8, body: &[u8]) -> Vec<u8> {
         [&[id, body.len() as u8][..], body].concat()
+    }
+
+    /// A module with one type (no parameters, no results), the function imports `imports` (module, name), and the function exports `exports`.
+    fn module_with(imports: &[(&str, &str)], exports: &[&str]) -> Vec<u8> {
+        let mut imp = vec![imports.len() as u8];
+        for (m, n) in imports {
+            imp.extend(
+                [
+                    &[m.len() as u8][..],
+                    m.as_bytes(),
+                    &[n.len() as u8][..],
+                    n.as_bytes(),
+                    &[0, 0],
+                ]
+                .concat(),
+            );
+        }
+        let mut exp = vec![exports.len() as u8];
+        for n in exports {
+            exp.extend([&[n.len() as u8][..], n.as_bytes(), &[0, 0]].concat());
+        }
+        [
+            &b"\0asm\x01\0\0\0"[..],
+            &sec(1, &[1, 0x60, 0, 0]),
+            &sec(2, &imp),
+            &sec(7, &exp),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn the_merged_module_imports_only_a_funcref_table_for_separate_calls() {
+        let table = |ty| {
+            [
+                &b"\0asm\x01\0\0\0"[..],
+                &sec(2, &[&b"\x01\x03env\x0dss_xmod_table\x01"[..], &[ty, 0, 1]].concat()),
+            ]
+            .concat()
+        };
+        assert_eq!(check_merged_imports(&table(0x70)), Ok(()));
+        assert!(check_merged_imports(&table(0x6f)).is_err());
+        assert!(check_merged_imports(&module_with(&[], &[])).is_err());
+        let old = module_with(&[("env", "ss_xmod_dispatch_imp")], &[]);
+        assert!(check_merged_imports(&old).is_err());
+        let unresolved = module_with(&[("xmod", "ss_xmod_route")], &[]);
+        assert!(check_merged_imports(&unresolved).is_err());
+        let lifted = module_with(&[("env", "f_40")], &[]);
+        assert_eq!(
+            check_merged_imports(&lifted),
+            Err("the merged module still imports env.f_40".to_string())
+        );
+        let direct = module_with(&[("dfle", "direct_seh_body_fle")], &[]);
+        assert!(check_merged_imports(&direct).is_err());
+    }
+
+    #[test]
+    fn a_separate_module_exports_xmod_call_and_imports_only_the_c_part() {
+        let c_exports: BTreeSet<String> = ["ss_hyb_slice".to_string()].into();
+        let accepted = module_with(&[("c", "ss_hyb_slice")], &["xmod_call"]);
+        assert_eq!(check_separate_module("fruity.wasm", &accepted, &c_exports), Ok(()));
+        let without_call = module_with(&[("c", "ss_hyb_slice")], &["f_40"]);
+        assert_eq!(
+            check_separate_module("fruity.wasm", &without_call, &c_exports),
+            Err("the separate module fruity.wasm does not export xmod_call".to_string())
+        );
+        let other_module = module_with(&[("d", "direct_call_x")], &["xmod_call"]);
+        assert!(check_separate_module("fruity.wasm", &other_module, &c_exports).is_err());
+        let missing = module_with(&[("c", "missing")], &["xmod_call"]);
+        assert!(check_separate_module("fruity.wasm", &missing, &c_exports).is_err());
     }
 
     #[test]
